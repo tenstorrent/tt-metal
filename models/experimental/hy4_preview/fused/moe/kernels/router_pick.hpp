@@ -105,17 +105,19 @@ inline void cut_rows(
     }
 }
 
-// (program.py router_scan) The scan buffer of a router core (HY4_SCANBUF, a host-zeroed L1 tensor at the same address
-// on every core): the 8 columns' FP32 score tiles (slot c written by router core c; this core's own slot is not
-// used: its tile is in its output buffer), the selection bias of all 256 experts (read from the hub at every
-// launch), 8 tag words (tag c set by core c behind its tile; this core's own tag stays 1: it is the source of the
-// tag writes, at the destination's offset in the 16-byte word), and the half list the NCRISC hands the BRISC.
+// (program.py router_scan) What a router core holds for the scan. In a circular buffer of the router cores alone
+// (HY4_SCAN_CB: program-allocated, so one address on all of them; data only, read after its tag): the 8 columns' FP32
+// score tiles (slot c written by router core c; a core's own slot is not used: its tile is in its output buffer)
+// and behind them the selection bias of all 256 experts (read from the hub at every launch). In the row buffer (a
+// host-zeroed tensor): the tags, in the tag words of its receive slots (tag c set by core c behind its tile and
+// cleared by the reader; a core's own tag word is the source of its tag writes, at the destination's offset in
+// the 16-byte word), and the half list the NCRISC hands the BRISC, in the first send slot.
 constexpr uint32_t SCAN_TILES = 0;
 constexpr uint32_t SCAN_TILE_BYTES = ROW_TILE_BYTES_F32;
 constexpr uint32_t SCAN_BIAS = 8 * SCAN_TILE_BYTES;
-constexpr uint32_t SCAN_TAGS = SCAN_BIAS + 1024;
-constexpr uint32_t SCAN_HALF = SCAN_TAGS + 64;
-constexpr uint32_t SCANBUF_BYTES = SCAN_HALF + 128;
+constexpr uint32_t SCAN_BYTES = SCAN_BIAS + 1024;
+constexpr uint32_t scan_tag(uint32_t rowbuf, uint32_t c) { return rowbuf + ROW_RECV + c * ROW_SLOT + ROW_LIST_BYTES; }
+constexpr uint32_t scan_half(uint32_t rowbuf) { return rowbuf + ROW_SEND; }
 
 // Column c's 32 experts of row `row` into `best` (K entries, best first, ties to the lower id: columns are scanned
 // in ascending order). `tile`: the column's FP32 score tile; `bias`: all experts' Q30 biases; `tag`: the word the

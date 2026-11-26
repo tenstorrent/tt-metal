@@ -139,11 +139,12 @@ MAX_PACKET = 16384
 GATE_UP_KB = 48  # K tiles per gate | up block: 96 tiles = 55296 B = 4 packets of 13824 B
 IDLE = 0xFFFF  # CFG_INDEX of a core that runs a role's kernels with no work (kernels/moe_common.hpp)
 ROWBUF_WORDS = (2 * ROWS * 112 + 64) // 4  # kernels/router_pick.hpp ROWBUF_BYTES
-SCANBUF_WORDS = (8 * ROW_TILE_F32 + 1024 + 64 + 128) // 4  # kernels/router_pick.hpp SCANBUF_BYTES
+SCAN_BYTES = 8 * ROW_TILE_F32 + 1024  # kernels/router_pick.hpp SCAN_BYTES
 EVENT_WORDS = 96  # probe "events": words per core (0..63 a core's own events, 64..79 counter_dump.cpp, 80.. down cores)
 ROW_IDLE = 0xFFFF  # row_mask: what the picks buffer holds as the ids of a row that does not decode (weights 0)
 
 CB_X, CB_META, CB_ACT, CB_PART, CB_CTL, CB_W, CB_SC, CB_OUT = 0, 1, 2, 3, 4, 5, 6, 16
+CB_SCAN = 7  # router cores, router_scan: the columns' score tiles and the bias (kernels/router_pick.hpp)
 # RoutedExperts(fidelity=...): "custom_mm" is the tree's LoFi matmul as the kernels were written; the others run the
 # expert matmuls through hifi_mm (fused/fidelity/kernels/hifi_mm.h, GUIDE.md) with (passes, phase step) and add the
 # split accumulators in FP32. "p02" (the multiplier's phases 0 and 2) takes a BFP4 weight and a BF16 row operand
@@ -436,11 +437,11 @@ class RoutedExperts:
         # order). The products are the same whole BF16 x BF16 products; the order of the FP32 additions differs.
         assert router_mm in ("matmul", "hifi4", "hifi4_plain"), router_mm
         self.router_mm = router_mm
-        # router_prefetch: K tiles of the router's weights (a multiple of 48, at most 192; 0 = off, as it was) a
+        # router_prefetch: K tiles of the router's weights (a multiple of 48 or of 32, at most 192; 0 = off) a
         # router core's reader buffers from the kernel's START instead of streaming after x has arrived: the weights do
         # not depend on x and a chip waits 24 to 138 us for it. The reader then streams whatever happens and the
         # compute kernel always takes every block (ROUTER_DRAIN), also when the start word never came.
-        assert router_prefetch % 48 == 0 and 0 <= router_prefetch <= K_TILES, router_prefetch
+        assert (router_prefetch % 48 == 0 or router_prefetch % 32 == 0) and 0 <= router_prefetch <= K_TILES, router_prefetch
         self.router_prefetch = router_prefetch
         # router_prefetch_delay: wall-clock cycles (1350 per us) the prefetching reader waits after its kernel's start
         # before its first read. For a chip whose other cores read DRAM at the launch: on the layer program's root the
@@ -589,19 +590,6 @@ class RoutedExperts:
                 ),
             )
             assert self.rowbuf.buffer_address() % 16 == 0
-        if self.router_scan:  # the router cores' scan buffers (kernels/router_pick.hpp)
-            self.scanbuf = ttnn.from_torch(
-                torch.zeros(n_cores, SCANBUF_WORDS, dtype=torch.int32),
-                dtype=ttnn.uint32,
-                layout=ttnn.ROW_MAJOR_LAYOUT,
-                device=device,
-                memory_config=ttnn.MemoryConfig(
-                    ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
-                    ttnn.BufferType.L1,
-                    ttnn.ShardSpec(self.grid_crs, [1, SCANBUF_WORDS], ttnn.ShardOrientation.ROW_MAJOR),
-                ),
-            )
-            assert self.scanbuf.buffer_address() % 16 == 0
         if "events" in self.probes:
             self.events = ttnn.from_torch(
                 torch.zeros(n_cores, EVENT_WORDS, dtype=torch.int32),
@@ -738,8 +726,6 @@ class RoutedExperts:
             io.append(self.trail)
         if self.router_rows:
             io.append(self.rowbuf)
-        if self.router_scan:
-            io.append(self.scanbuf)
         if not self.router:
             hub_rt[self.hub.x][self.hub.y] = [self.x.buffer_address(), self.meta.buffer_address(), status_addr]
             given_def = self._relay_defines() + (self._probe_defines() if self.fin_count == "relay" else [])
@@ -812,6 +798,18 @@ class RoutedExperts:
         program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
         return program, io + ([self.out] if isinstance(self.out, ttnn.Tensor) else [])
 
+    def _router_ring(self):
+        """The router cores' weight ring: (K tiles a block, K tiles a matmul call, blocks, blocks in flight)."""
+        kb = 8
+        rb = 16 if self.router_prefetch else kb
+        # (a call's tiles must not straddle the ring's end, and the 192 K tiles are whole calls: 48 a call when the
+        # ring is a multiple of 48, else 32)
+        kc = (48 if self.router_prefetch % 48 == 0 else 32) if self.router_prefetch else kb
+        ring = self.router_prefetch // rb if self.router_prefetch else 4
+        flight = 3 if self.router_prefetch else 2
+        assert flight + 2 <= ring <= 15, f"router_prefetch {self.router_prefetch}: a ring of {ring} blocks"
+        return rb, kc, ring, flight
+
     def _router_kernels(self, kernel, cbs, mc, hub_noc, h_crs, reader_cfg, writer_cfg, status_addr):
         """The hub with the router and the router cores: core c streams column c of the router weights (BF16 tiles,
         bank c, blocks of 8 K tiles = one 16 KB packet) and computes the 32 experts' scores for the 8 rows."""
@@ -822,15 +820,11 @@ class RoutedExperts:
         # tiles in blocks of 16 (two packets), 4 in flight
         # (compute takes kc K tiles a call: 8 as it was; 48 with the prefetch, whose ring holds whole such blocks:
         # a call costs about 0.3 us beside its tiles, and 24 calls were 13 us for the 192 tiles, logs mlpt_rt_rpre*)
-        rb = 16 if self.router_prefetch else kb
-        kc = 48 if self.router_prefetch else kb
-        ring = self.router_prefetch // rb if self.router_prefetch else 4
-        flight = 3 if self.router_prefetch else 2
-        assert flight + 2 <= ring <= 15, f"router_prefetch {self.router_prefetch}: a ring of {ring} blocks"
-        cbs += [
-            self._cb(CB_W, r_crs, ttnn.bfloat16, bf16_tile, ring * rb),
-            self._cb(CB_OUT, r_crs, ttnn.float32, ROW_TILE_F32, 1, row_tile=True),
-        ]
+        rb, kc, ring, flight = self._router_ring()
+        cbs.append(self._cb(CB_W, r_crs, ttnn.bfloat16, bf16_tile, ring * rb))
+        cbs.append(self._cb(CB_OUT, r_crs, ttnn.float32, ROW_TILE_F32, 1, row_tile=True))
+        if self.router_scan:
+            cbs.append(self._cb(CB_SCAN, r_crs, ttnn.uint32, SCAN_BYTES, 1))
         rdef = [("ROUTER_CANDIDATES", "1")] if self.router_candidates else []
         if self.router_rows:
             rdef.append(("ROUTER_ROWS", "1"))
@@ -882,9 +876,9 @@ class RoutedExperts:
             w_def.append(("ROUTER_CUT2", "1"))
             r_cut = [("STREAM_THEN_CUT", "1"), ("HY4_ROWBUF", f"{self.rowbuf.buffer_address()}u")]
             if self.router_scan:  # (the NCRISC's half of the scan in place of its half of the cut)
-                scan_def = ("HY4_SCANBUF", f"{self.scanbuf.buffer_address()}u")
+                scan_def = ("HY4_SCAN_CB", str(CB_SCAN))
                 w_def += [("ROUTER_SCAN", "1"), scan_def]
-                r_cut = [("STREAM_THEN_SCAN", "1"), scan_def]
+                r_cut = [("STREAM_THEN_SCAN", "1"), scan_def, ("HY4_ROWBUF", f"{self.rowbuf.buffer_address()}u")]
                 for c in self.r_cores:  # the reader's compile-time args from 15: the router cores' NoC x, y
                     n = self._noc(c)
                     reader_ct += [n.x, n.y]

@@ -244,11 +244,10 @@ void kernel_main() {
             invalidate_l1_cache();
             constexpr uint32_t peers_ct = 15;
             constexpr uint32_t K = 8;
-            const uint32_t scan = HY4_SCANBUF;
+            const uint32_t scan = get_write_ptr(HY4_SCAN_CB);  // (never pushed: the buffer's base)
+            const uint32_t rowbuf = HY4_ROWBUF;
             const int32_t* bias = reinterpret_cast<const int32_t*>(scan + hy4moe::SCAN_BIAS);
-            volatile tt_l1_ptr uint32_t* tags =
-                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scan + hy4moe::SCAN_TAGS);
-            const uint32_t tag = scan + hy4moe::SCAN_TAGS + 4 * index;  // (set by the BRISC: the tag writes' source)
+            const uint32_t tag = hy4moe::scan_tag(rowbuf, index);  // (set by the BRISC: the tag writes' source)
             bool sending = true;
             for (uint32_t p = ROWS / 2; p < ROWS; ++p) {
                 if (p == index || !sending) {
@@ -282,10 +281,10 @@ void kernel_main() {
                     reinterpret_cast<const uint32_t*>(
                         c == index ? tile : scan + hy4moe::SCAN_TILES + c * hy4moe::SCAN_TILE_BYTES),
                     bias,
-                    c == index ? nullptr : &tags[c]);
+                    c == index ? nullptr : reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::scan_tag(rowbuf, c)));
             }
             volatile tt_l1_ptr uint32_t* half =
-                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scan + hy4moe::SCAN_HALF);
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::scan_half(rowbuf));
             for (uint32_t j = 0; j < K; ++j) {
                 half[3 * j] = static_cast<uint32_t>(best[j].key);
                 half[3 * j + 1] = static_cast<uint32_t>(best[j].score);

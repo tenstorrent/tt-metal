@@ -43,6 +43,7 @@ OPTIONS = {
     "hubgo": dict(_ROWS, router_cut2=True, fin_count="relay", row_mask=True, hub_go="write"),
     "both": dict(_ROWS, router_cut2=True, fin_count="relay", row_mask=True, fin_scale_early=True, hub_go="write"),
     "scan": dict(_ROWS, router_cut2=True, fin_count="relay", row_mask=True, router_scan=True),
+    "p128": dict(_ROWS, router_cut2=True, fin_count="relay", row_mask=True, router_prefetch=128),
     "three": dict(
         _ROWS,
         router_cut2=True,
@@ -51,6 +52,7 @@ OPTIONS = {
         fin_scale_early=True,
         hub_go="write",
         router_scan=True,
+        router_prefetch=128,
     ),
 }
 MASK = 0x5A

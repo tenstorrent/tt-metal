@@ -96,8 +96,10 @@ def moe_defaults(arena: bool) -> dict:
         HY4_MLP_ROW_MASK=0|1         row_mask: MlpLayer.set_rows(mask); every row decodes until it is called
         HY4_MLP_RELAY=0|1            fin_count="relay": the hub is the only multicaster of activation tiles
         HY4_MLP_ROUTER_MM=matmul|hifi4_plain
-        HY4_MLP_ROUTER_PREFETCH=<K tiles, 0 = off>   default 144 in the arena form (the form fused/model runs), 0 in
-                                     the form with tensors of its own: its L1 has no room for the weight ring
+        HY4_MLP_ROUTER_PREFETCH=<K tiles, 0 = off>   default 128 in the arena form (the form fused/model runs), 0 in
+                                     the form with tensors of its own: its L1 has no room for the weight ring.
+                                     (144 is 3,200 B over L1 on a router core in the 78-layer model: 576,640 B of
+                                     tensors there, and the ring makes the router core the largest buffer set)
         HY4_MLP_ROUTER_ROWS=0|1      the top 8 of row r on router core r
         HY4_MLP_ROUTER_CUT2=0|1      both data-movement RISCs of a router core cut (needs ROUTER_ROWS)
         HY4_MLP_SCALE_EARLY=0|1      a finisher builds its next slot's scale tile as soon as there is room
@@ -109,7 +111,7 @@ def moe_defaults(arena: bool) -> dict:
         row_mask=flag("HY4_MLP_ROW_MASK", True),
         fin_count="relay" if flag("HY4_MLP_RELAY", True) else "atomic",
         router_mm=os.environ.get("HY4_MLP_ROUTER_MM", "hifi4_plain"),
-        router_prefetch=int(os.environ.get("HY4_MLP_ROUTER_PREFETCH", "144" if arena else "0")),
+        router_prefetch=int(os.environ.get("HY4_MLP_ROUTER_PREFETCH", "128" if arena else "0")),
         router_rows=flag("HY4_MLP_ROUTER_ROWS", True),
         fin_scale_early=flag("HY4_MLP_SCALE_EARLY", SCALE_EARLY_DEFAULT),
     )
