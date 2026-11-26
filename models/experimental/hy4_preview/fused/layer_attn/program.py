@@ -157,7 +157,9 @@ AP_TILES = L.LATENT // L.TILE  # 18 pool tiles: 16 of k_pass, 2 of k_rope
     AP_ROWS,
     AP_POS,
     AP_FRAMES,
-) = range(20)
+    AP_STK,  # (append_stack) the 16 pass tiles stacked four to a tile
+    AP_WSTK,  # (append_stack) the norm's weight in that layout
+) = range(22)
 KV_STORE_KERNELS = Path(__file__).parent.parent / "kv_store" / "kernels"
 # the index-key append of a full-indexer layer (PLAN.md section 20): a core of its own beside the append core (its
 # kernels run beside the latent row's, not behind them), its arena ranges (the 4 key tiles' landing; kept for tests:
@@ -433,13 +435,13 @@ def _cb_roles(kernel):
         return push, pop | set(run)
     if name == "attn_query_hub.cpp":
         return {named["cb_land"]}, {named["cb_sum"]}
-    if name == "attn_append_dm.cpp":
-        return set(ct[:5]), set()
+    if name == "attn_append_dm.cpp":  # (append_stack: two more, the stacked tiles and the stacked weight)
+        return set(ct[:7]), set()
     if name == "attn_append_write.cpp":
         return set(), set(ct[:4])
     if name == "attn_append_compute.cpp":  # raw, w, cs, mean, one in; e4m3, scale, rope, keep out; the rest its own
         own = set(ct[5:10]) | {ct[12], ct[13], ct[15]}
-        return own | {ct[10], ct[11], ct[14], ct[16]}, set(ct[:5]) | own
+        return own | {ct[10], ct[11], ct[14], ct[16]}, set(ct[:5]) | own | set(ct[18:])
     if name == "attn_key_dm.cpp":
         return set(ct[:6]), set()
     if name == "attn_key_write.cpp":
@@ -572,6 +574,7 @@ class AttnLayer:
         sink_args=False,
         append=None,
         append_keep=True,
+        append_stack=None,
         reader_frames=False,
         latent_scale=None,
         rows=L.ROWS,
@@ -614,6 +617,14 @@ class AttnLayer:
         # "nearest" (PLAN.md section 17). append_keep: the finished BF16 rows stay in the append core's arena.
         assert append in (None, "truncate", "nearest"), append
         self.append, self.append_keep = append, append_keep
+        # append_stack (HY4_ATTN_APPEND_STACK=1; 8 token rows): the append core's compute kernel works on the 16 pass
+        # tiles stacked four to a tile from its third step on (attn_append_compute.cpp HY4A_APPEND_STACK): a quarter
+        # of the tile operations of the norm's multiplies and of the FP8 cast, every token row's bits unchanged.
+        if append_stack is None:
+            import os as _os
+
+            append_stack = _os.environ.get("HY4_ATTN_APPEND_STACK") == "1"
+        self.append_stack = bool(append_stack) and append is not None and rows == L.ROWS
         # reader_frames: sparse_mla's row reader takes its addresses from fused/kv_store's frame tables (identity
         # tables on today's store) instead of the slot arithmetic
         self.reader_frames = reader_frames
@@ -1556,6 +1567,8 @@ class AttnLayer:
             cb(AP_ROWS, ttnn.uint32, sm.cfg.row_stride, self.rows),
             cb(AP_POS, ttnn.uint32, 64, 1),
         ]
+        if self.append_stack:
+            cbs += [cb(AP_STK, ttnn.bfloat16, bf16, 4), cb(AP_WSTK, ttnn.bfloat16, bf16, 4)]
         frames = ttnn.cb_descriptor_from_sharded_tensor(AP_FRAMES, ttnn.get_device_tensors(self.frames.tensor)[chip])
         cbs.append(frames)
         n_pool = sum(1 for c in topo.chips if (L.pool_of(topo.chip(c), self.full) or ("", 0))[0] == "kv")
@@ -1574,6 +1587,8 @@ class AttnLayer:
         # (16 rows: the feeder's and the writer's row tile and row count; the compute kernel works on standard
         # 32-row tiles and has no row count)
         rows_def = [] if self.rows == L.ROWS else [("HY4A_APPEND_ROWS", str(self.rows))]
+        stack_def = [("HY4A_APPEND_STACK", "1")] if self.append_stack else []
+        stack_ct = [AP_STK, AP_WSTK] if self.append_stack else []
         kernels = [
             self._dm(
                 "attn_append_dm.cpp",
@@ -1581,15 +1596,15 @@ class AttnLayer:
                 feed,
                 ttnn.DataMovementProcessor.RISCV_0,
                 ttnn.NOC.NOC_0,
-                ct=[AP_RAW, AP_W, AP_CS, AP_MEAN, AP_ONE],
-                defines=rows_def,
+                ct=[AP_RAW, AP_W, AP_CS, AP_MEAN, AP_ONE] + stack_ct,
+                defines=rows_def + stack_def,
             ),
             ttnn.KernelDescriptor(
                 kernel_source=str(KERNEL_DIR / "attn_append_write.cpp"),
                 core_ranges=cores,
                 compile_time_args=[AP_E4M3, AP_SCALE, AP_ROPE, AP_KEEP, AP_ROWS, AP_POS, AP_FRAMES],
                 runtime_args=write,
-                defines=self.defines + rows_def,
+                defines=self.defines + rows_def + stack_def,
                 config=ttnn.DataMovementConfigDescriptor(
                     processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1
                 ),
@@ -1617,8 +1632,9 @@ class AttnLayer:
                     AP_INVS,
                     AP_E4M3,
                     eps,
-                ],
-                defines=[("HY4A_FP8_NEAREST", "1")] if self.append == "nearest" else [],
+                ]
+                + stack_ct,
+                defines=([("HY4A_FP8_NEAREST", "1")] if self.append == "nearest" else []) + stack_def,
                 config=ttnn.ComputeConfigDescriptor(
                     math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
                 ),
