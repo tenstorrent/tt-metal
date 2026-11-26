@@ -109,6 +109,7 @@ ROOT_PREFETCH_DELAY16 = int(float(os.environ.get("HY4_MLP_ROOT_DELAY_US", "24"))
 # (site_fetch.py), instead of fetching them at its start. Off unless set: the caller must run that fetch
 # (fused/model: inside P2; MlpLayer.fetch_program for a program of its own).
 SITE_RESIDENT_DEFAULT = os.environ.get("HY4_MLP_SITE_RESIDENT", "0") == "1"
+HUB_EARLY_DEFAULT = os.environ.get("HY4_MLP_HUB_EARLY", "0") == "1"
 # us the fetch of the NEXT attention site (into the chain's arena range, by the root's reduce cores: what the site
 # reader's tail did) waits after the launch. HY4_MLP_CHAIN_HOLD_US.
 CHAIN_HOLD_US = float(os.environ.get("HY4_MLP_CHAIN_HOLD_US", "0"))
@@ -498,6 +499,10 @@ class MlpLayer:
                 cores = [(c.x, c.y) for c in self.site.cores]
                 self.f = f if f is not None else tp.core_buffer(mesh_device, cores, self.payload // len(cores))
         self._check_cores()
+        # hub_early (HY4_MLP_HUB_EARLY=1 / 0): the MoE hub's bias copy (layer_args: 256 runtime arguments) and its
+        # clearing of 336 status words before the hub waits for x instead of between x's arrival and its multicast
+        # (kernels/mlp_hub.cpp, fused/moe hub_router.cpp hy4_moe_hub_early). MoE layers only.
+        self.hub_early = HUB_EARLY_DEFAULT
         self.site_resident = SITE_RESIDENT_DEFAULT if site_resident is None else bool(site_resident)
         assert not self.site_resident or rows == L.ROWS, "site_resident: the 8-row program"
         self.site_offset = None  # where the resident site's data lie in the site cores' buffer space (a built program)
@@ -684,6 +689,8 @@ class MlpLayer:
         assert str(hub.kernel_source).endswith("hub.cpp" if self.dense else "hub_router.cpp"), hub.kernel_source
         hub.kernel_source = str(KERNEL_DIR / "mlp_hub.cpp")
         hub.defines = list(hub.defines) + t.defines + ([("HY4_MLP_GIVEN", "1")] if self.dense else [])
+        if self.hub_early and not self.dense:
+            hub.defines = list(hub.defines) + [("HY4_HUB_EARLY", "1")]
         hub.compiler_include_paths = [str(moe.KERNEL_DIR), str(tp.KERNEL_DIR)]
         if self.dense:
             rt = [op.x.buffer_address(), op.meta.buffer_address(), op.status.buffer_address()]
