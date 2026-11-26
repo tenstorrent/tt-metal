@@ -122,11 +122,32 @@ async def main(args):
                     "texts": [r["text"][:60] for r in rs][:2],
                 },
             )  # fmt: skip
+            return prompts[0], rs[0]["text"]
 
+        first_burst = None
         if args.users:
-            await burst("users_at_once", args.users, seed=100)
+            first_burst = await burst("users_at_once", args.users, seed=100)
         if args.more:
             await burst("more_than_rows", args.more, seed=200)
+        if args.again:
+            # greedy text is a function of the prompt alone: the long prompt once more (now its full frames are a
+            # prefix-cache hit and only the rest is prefilled) and the first burst's first user ALONE must give
+            # what they gave before (fresh from position 0; among seven other rows)
+            same = {}
+            if args.long_tokens:
+                r3 = await chat(session, base, first, args.answer_tokens, **extra)
+                same["long_prompt_again"] = {
+                    "equal": r3["text"] == r1["text"], "cached_tokens": ((r3["usage"] or {}).get("prompt_tokens_details") or {}).get("cached_tokens"),
+                    "ttft_s": r3["ttft_s"], "error": r3["error"],
+                }  # fmt: skip
+            if first_burst:
+                prompt, before = first_burst
+                r4 = await chat(session, base, prompt, args.tokens, ignore_eos=True, **extra)
+                same["burst_user_alone"] = {
+                    "equal": r4["text"] == before, "tokens_per_s_after_first": rate(r4), "ttft_s": r4["ttft_s"],
+                    "cached_tokens": ((r4["usage"] or {}).get("prompt_tokens_details") or {}).get("cached_tokens"), "error": r4["error"],
+                }  # fmt: skip
+            say("again", same)
         if args.steady:
             # every user already prefilled (the bursts above cached these prompts' full frames or the prompts are
             # short): a long generation of all users at once, the decode loop alone
@@ -164,6 +185,7 @@ if __name__ == "__main__":
     ap.add_argument("--user-tokens", type=int, default=5000, help="about this many prompt tokens per concurrent user")
     ap.add_argument("--tokens", type=int, default=48, help="output tokens of a concurrent user (ignore_eos)")
     ap.add_argument("--steady", type=int, default=0, help="then: this many tokens for each user at once, short prompts")
+    ap.add_argument("--again", action="store_true", help="the long prompt and one burst user once more: the same text?")
     ap.add_argument("--reasoning-effort", default="no_think")
     ap.add_argument("--check-prompt", default="", help="the checkpoint directory: compare the prompt's tokens with our encoder's")
     ap.add_argument("--stats", default="", help="the engine class's counter file (HY4_VLLM_STATS)")

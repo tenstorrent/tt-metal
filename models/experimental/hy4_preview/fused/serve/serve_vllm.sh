@@ -52,6 +52,7 @@ export HY4_HF_MODEL=${HY4_HF_MODEL:-/mnt/data/zni/models/Hy4-preview}
 export HY4_DECODE_WEIGHT_CACHE=${HY4_DECODE_WEIGHT_CACHE:-/mnt/data/zni/hy4/decode-cache/weights}
 export PREFILL_TTNN_CACHE=${PREFILL_TTNN_CACHE:-/mnt/data/zni/hy4/prefill-cache/weights}
 export HY4_MOE_STREAMS=${HY4_MOE_STREAMS:-/mnt/data/zni/hy4/kernel/weights/moe}
+export HY4_MTP_STREAMS=${HY4_MTP_STREAMS:-/mnt/data/zni/hy4/kernel/weights/moe_mtp}  # (a model with draft_steps)
 export TT_METAL_OPERATION_TIMEOUT_SECONDS=${TT_METAL_OPERATION_TIMEOUT_SECONDS:-120}
 export HY4_ROPE_PAIRING=${HY4_ROPE_PAIRING:-interleaved}
 export TOKENIZERS_PARALLELISM=false
