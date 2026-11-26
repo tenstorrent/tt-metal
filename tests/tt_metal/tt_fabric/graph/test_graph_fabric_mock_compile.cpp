@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <map>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -176,6 +177,22 @@ TEST_F(GraphFabricInterDomain, PerimeterLeavesTheDomain) {
 
     const auto api_ports = internal::get_inter_domain_ports(*mesh);
     EXPECT_EQ(api_ports.size(), ports.size());
+    // every routed port on a plane the domain routes on owns it
+    std::map<uint32_t, std::pair<size_t, size_t>> owned_by_plane;  // plane -> (routed, owning)
+    for (const auto& port : api_ports) {
+        if (port.has_router) {
+            auto& [routed, owning] = owned_by_plane[port.plane];
+            ++routed;
+            owning += port.owns_plane;
+        }
+    }
+    for (const auto& [plane, counts] : owned_by_plane) {
+        std::cout << "plane " << plane << ": " << counts.first << " routed ports, " << counts.second << " own it"
+                  << std::endl;
+    }
+    if (const auto it = owned_by_plane.find(0); it != owned_by_plane.end()) {
+        EXPECT_EQ(it->second.second, it->second.first) << "a routed port on plane 0 owns no plane";
+    }
     // a port on Z gets a router only where the stock inter-mesh boundary router it would reuse can be built
     const bool z_ports_get_routers = stock_z_boundary_router_fits(
         tt::tt_metal::MetalContext::instance().get_control_plane().get_fabric_context().get_builder_context()
