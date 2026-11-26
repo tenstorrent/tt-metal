@@ -197,6 +197,12 @@ TABLE = {
         "every layer; races in a replayed trace), cycled<N> = reduce_scatter_minimal_async on N semaphore sets in "
         "turn (tp_reduce.py)",
     ),
+    "TRACE_RS_SYNC": Setting(
+        True,
+        None,
+        "in a captured trace, a device sync before each TP reduce_scatter: without it replays race when chips run out "
+        "of step (wrong sums in a few % of replays); costs ~17 ms per 5120-token chunk",
+    ),
     "MOE_OVERLAP": Setting(
         "shared_dispatch",
         ("off", "shared_dispatch"),

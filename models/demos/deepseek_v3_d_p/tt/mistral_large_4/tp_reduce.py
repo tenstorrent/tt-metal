@@ -7,11 +7,14 @@ ttnn.reduce_scatter keeps one set of global semaphores per compiled program, so 
 shares it. Its ring kernels reset those semaphores to 0 at the end of a launch; in a replayed trace a fast chip's
 credits for the next call can arrive first and are lost or counted early (wrong sums, not a hang). TP_REDUCE_SCATTER
 "cycled<N>" runs reduce_scatter_minimal_async on N semaphore sets taken in turn, so back-to-back calls never share one.
+That cuts the race about 4x but does not remove it; TRACE_RS_SYNC (a device sync before each call in a captured trace)
+does, for either op.
 """
 
 from __future__ import annotations
 
 import ttnn
+from models.demos.deepseek_v3_d_p.tt.mistral_large_4 import sub_device
 from models.demos.deepseek_v3_d_p.tt.mistral_large_4.settings import settings
 
 _sets = {}  # (id(mesh), depth) -> [next index, [(rs semaphores, barrier semaphore)]]
@@ -31,6 +34,8 @@ def _next(mesh, depth: int):
 
 def reduce_scatter(x: ttnn.Tensor, *, cluster_axis: int, num_links: int, topology) -> ttnn.Tensor:
     """Sum over cluster_axis, scattered on dim 3."""
+    if settings.get("TRACE_RS_SYNC") and sub_device.capturing():
+        sub_device.cut_capture("sync")
     mode = settings.get("TP_REDUCE_SCATTER")
     if mode == "stock":
         return ttnn.reduce_scatter(x, dim=3, cluster_axis=cluster_axis, num_links=num_links, topology=topology)

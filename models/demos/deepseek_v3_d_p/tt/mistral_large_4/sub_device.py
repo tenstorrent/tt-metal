@@ -94,13 +94,18 @@ class Trace:
 def begin_capture(mesh, cq_id=0, segmented=False):
     """ttnn.begin_trace_capture, or (MOE_OVERLAP on, or ``segmented``) a segmented Trace that the overlap's load /
     clear and the caller's cut_capture split."""
-    if not enabled() and not segmented:
+    if not enabled() and not segmented and not settings.get("TRACE_RS_SYNC"):
         return ttnn.begin_trace_capture(mesh, cq_id=cq_id)
     assert not _capturing, "one capture at a time"
     t = Trace(mesh, cq_id)
     t.tid = ttnn.begin_trace_capture(mesh, cq_id=cq_id)
     _capturing.append(t)
     return t
+
+
+def capturing() -> bool:
+    """A segmented capture is in progress (cut_capture applies)."""
+    return bool(_capturing)
 
 
 def cut_capture(kind="cut") -> None:
