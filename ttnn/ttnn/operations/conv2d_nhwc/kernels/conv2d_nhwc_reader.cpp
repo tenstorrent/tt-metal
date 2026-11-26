@@ -72,9 +72,19 @@ constexpr uint32_t cache_cols = get_named_compile_time_arg_val("cache_cols");
 constexpr uint32_t k_band_tiles = get_named_compile_time_arg_val("k_band_tiles");
 constexpr uint32_t n_band_tiles = get_named_compile_time_arg_val("n_band_tiles");
 constexpr uint32_t act_tile_bytes = get_named_compile_time_arg_val("act_tile_bytes");
+constexpr uint32_t cb_window_staging = get_named_compile_time_arg_val("cb_window_staging");
+constexpr uint32_t in_page_bytes = get_named_compile_time_arg_val("in_page_bytes");
+constexpr uint32_t window_staging_px = get_named_compile_time_arg_val("window_staging_px");
+constexpr uint32_t window_staging_depth = get_named_compile_time_arg_val("window_staging_depth");
+constexpr uint32_t num_dram_banks_host = get_named_compile_time_arg_val("num_dram_banks");
 constexpr uint32_t w_tile_bytes = get_named_compile_time_arg_val("w_tile_bytes");
 
 constexpr uint32_t num_main_k_blocks = num_tap_groups * chunks_per_tap;
+static_assert(!is_window || num_dram_banks_host == NUM_DRAM_BANKS, "host/device DRAM bank count mismatch");
+static_assert(!is_window || window_staging_px % NUM_DRAM_BANKS == 0, "staging segment must be whole bank runs");
+static_assert(!is_window || window_staging_depth == 2, "the bank-run fill alternates two staging halves");
+constexpr uint32_t staging_run_pages = window_staging_px / NUM_DRAM_BANKS;
+constexpr uint32_t staging_buf_bytes = window_staging_px * in_page_bytes;
 constexpr uint32_t slot_bytes = tap_stride * e_act;                     // one tap slot / window slot
 constexpr uint32_t panel_row_bytes = k_block_chunk_tiles * 32 * e_act;  // one pixel row of a panel
 constexpr uint32_t panel_pages = k_block_chunk_tiles;
@@ -140,7 +150,11 @@ void kernel_main() {
     zero_l1(fill_base, slot_bytes + (has_bias ? ones_panel_bytes : 0));
     zero_l1(rows_base, im2col_rows_depth * block_m_tiles * block_k_tiles * act_tile_bytes);
     uint32_t win_base = 0;
+    uint32_t staging_base = 0;
+    uint32_t stage_sel = 0;
     if constexpr (is_window) {
+        staging_base = get_write_ptr(cb_window_staging);
+        ASSERT(staging_base % 64 == 0);
         win_base = get_write_ptr(cb_window_cache);
         ASSERT(win_base % 64 == 0);
         zero_l1(win_base, cache_rows * cache_cols * slot_bytes);
@@ -217,22 +231,63 @@ void kernel_main() {
                 if (kb == 0 && (m_block != cached_m_block || band != cached_band)) {
                     const uint32_t need_rows = (mb.valid_h - 1) * s_h + (k_h - 1) * d_h + 1;
                     const uint32_t need_cols = (mb.valid_w - 1) * s_w + (k_w - 1) * d_w + 1;
+                    // Bank-run fill: in a DRAM-interleaved RM tensor pages p, p+B, p+2B, ... (B = DRAM banks)
+                    // are contiguous in one bank, so each window-row segment of window_staging_px sticks
+                    // is fetched with B bank-run reads (instead of one small read per stick) into a
+                    // double-buffered staging area, then placed into the slots with local L1 copies.
+                    const uint32_t c_a = iw_base < 0 ? static_cast<uint32_t>(-iw_base) : 0;
+                    const int32_t c_b_s = static_cast<int32_t>(img_w) - iw_base;
+                    uint32_t c_b = c_b_s < 0 ? 0 : static_cast<uint32_t>(c_b_s);
+                    if (c_b > need_cols) {
+                        c_b = need_cols;
+                    }
                     for (uint32_t r = 0; r < need_rows; ++r) {
                         const int32_t ih = ih_base + static_cast<int32_t>(r);
-                        const bool row_in = ih >= 0 && ih < static_cast<int32_t>(img_h);
-                        uint32_t slot = win_base + r * cache_cols * slot_bytes;
-                        for (uint32_t c = 0; c < need_cols; ++c, slot += slot_bytes) {
-                            const int32_t iw = iw_base + static_cast<int32_t>(c);
-                            if (row_in && iw >= 0 && iw < static_cast<int32_t>(img_w)) {
-                                const uint32_t page = img_page0 + static_cast<uint32_t>(ih) * img_w + iw;
-                                noc_async_read(
-                                    in_acc.get_noc_addr(page, c_lo * e_act), slot + lead * e_act, vcin * e_act);
-                            } else {
-                                noc_async_read(get_noc_addr(zero_row), slot, slot_bytes);
+                        const bool row_in = ih >= 0 && ih < static_cast<int32_t>(img_h) && c_a < c_b;
+                        const uint32_t slot_row = win_base + r * cache_cols * slot_bytes;
+                        // out-of-bounds slots: explicit zero copy on every fill (they face real weights)
+                        for (uint32_t c = 0; c < need_cols; ++c) {
+                            if (!row_in || c < c_a || c >= c_b) {
+                                noc_async_read(get_noc_addr(zero_row), slot_row + c * slot_bytes, slot_bytes);
                             }
                         }
-                        noc_async_read_barrier();  // one barrier per window row
+                        if (!row_in) {
+                            continue;
+                        }
+                        const uint32_t row_page = img_page0 + static_cast<uint32_t>(ih) * img_w;
+                        for (uint32_t seg0 = c_a; seg0 < c_b; seg0 += window_staging_px) {
+                            const uint32_t n = (c_b - seg0) < window_staging_px ? (c_b - seg0) : window_staging_px;
+                            const uint32_t stage = staging_base + stage_sel * staging_buf_bytes;
+                            stage_sel ^= 1;
+                            const uint32_t page0 =
+                                row_page + static_cast<uint32_t>(iw_base + static_cast<int32_t>(seg0));
+                            const uint32_t nb = n < NUM_DRAM_BANKS ? n : NUM_DRAM_BANKS;
+                            for (uint32_t k = 0; k < nb; ++k) {
+                                const uint32_t cnt = (n - k + NUM_DRAM_BANKS - 1) / NUM_DRAM_BANKS;
+                                ASSERT(
+                                    cnt < 2 || in_acc.get_noc_addr(page0 + k + NUM_DRAM_BANKS) ==
+                                                   in_acc.get_noc_addr(page0 + k) + in_page_bytes);
+                                noc_async_read(
+                                    in_acc.get_noc_addr(page0 + k),
+                                    stage + k * staging_run_pages * in_page_bytes,
+                                    cnt * in_page_bytes);
+                            }
+                            // DRAM data must land before the local copies read it; this barrier also
+                            // retires the previous segment's local copies out of the other staging half.
+                            noc_async_read_barrier();
+                            for (uint32_t idx = 0; idx < n; ++idx) {
+                                const uint32_t k = idx % NUM_DRAM_BANKS;
+                                const uint32_t m = idx / NUM_DRAM_BANKS;
+                                noc_async_read(
+                                    get_noc_addr(stage + (k * staging_run_pages + m) * in_page_bytes + c_lo * e_act),
+                                    slot_row + (seg0 + idx) * slot_bytes + lead * e_act,
+                                    vcin * e_act);
+                            }
+                        }
                     }
+                    // One barrier for the whole fill: every window read lands before the first gather
+                    // copy reads a slot.
+                    noc_async_read_barrier();
                     cached_m_block = m_block;
                     cached_band = band;
                 }

@@ -33,6 +33,7 @@ CB_IM2COL_TILES = 3  # compute -> compute: tilized A K-block
 CB_WEIGHT_TILES = 4  # reader -> compute: W K-block x n-block
 CB_MATMUL_PARTIALS = 5  # compute: spill/reload + final block (SubblockMajor)
 CB_OUTPUT_ROWS = 6  # compute -> writer: untilized tile-rows
+CB_WINDOW_STAGING = 7  # reader-private: bank-run DRAM staging for the window fill (R1)
 
 # --- Block-schedule constants (op_design.md §Axes / §Buffer-depth knobs) -----
 BLOCK_IMAGES = 1
@@ -41,6 +42,9 @@ IM2COL_ROWS_DEPTH = 2
 WEIGHT_DEPTH = 2
 OUTPUT_ROWS_DEPTH = 2
 WINDOW_CACHE_DEPTH = 1
+WINDOW_STAGING_DEPTH = 2  # alternating halves: DRAM bank runs into one while the other drains
+WINDOW_STAGING_TARGET_BYTES = 16 * 1024  # per half; sets window_staging_px (bank-run length)
+WINDOW_STAGING_MAX_RUN = 8  # pages per bank run cap
 # Share of the allocatable worker L1 the CB set may use (headroom for anything
 # else resident in L1 alongside the program).
 L1_BUDGET_FRACTION = 0.85
@@ -107,7 +111,18 @@ def _spatial_shape(g, regime, block_m):
     return best[1], best[2]
 
 
-def _l1_total(g, regime, bh, bw, block_n, block_k, has_bias, t_act, t_w, t_p, t_out):
+def _in_page_bytes(g):
+    """Aligned DRAM page (one pixel stick) of the activation."""
+    return _cdiv(g.C_in * g.e_act, g.gather_align) * g.gather_align
+
+
+def _staging_px(g, num_banks):
+    """window_staging_px: sticks per staging half = num_banks bank runs of equal length."""
+    run = max(1, min(WINDOW_STAGING_MAX_RUN, WINDOW_STAGING_TARGET_BYTES // (_in_page_bytes(g) * num_banks)))
+    return num_banks * run
+
+
+def _l1_total(g, regime, bh, bw, block_n, block_k, has_bias, t_act, t_w, t_p, t_out, num_banks=8):
     """The l1_ledger.md closed-form per-core footprint."""
     taps, chunk = _k_split(g, block_k)
     bk = taps * chunk
@@ -117,6 +132,7 @@ def _l1_total(g, regime, bh, bw, block_n, block_k, has_bias, t_act, t_w, t_p, t_
     total = 0
     if regime == "window":
         total += WINDOW_CACHE_DEPTH * rows * cols * slot
+        total += WINDOW_STAGING_DEPTH * _staging_px(g, num_banks) * _in_page_bytes(g)
     total += slot + has_bias * chunk * t_act  # fill constants
     total += (IM2COL_ROWS_DEPTH + 1) * bm * bk * t_act
     total += WEIGHT_DEPTH * bk * block_n * t_w
@@ -125,34 +141,75 @@ def _l1_total(g, regime, bh, bw, block_n, block_k, has_bias, t_act, t_w, t_p, t_
     return total
 
 
-def _solve(g, regime, num_cores, budget, has_bias, tiles):
-    """Steps 1-2 (+3) of op_design.md §Extent selection. Returns a Plan or None."""
+# --- Extent-solve cost model (relative units: one LoFi 32x32x32 tile-matmul) ------
+# The design's step-2 shrink order (k, then n, then m) collapses block_n to 1 on wide-N
+# shapes, which multiplies the A re-gather + re-tilize by N_band_tiles and forces 1-wide
+# subblocks (measured 5x off the roofline). The solve instead searches the same three knobs
+# (block_m, block_n, block_k) over every L1-feasible combination and keeps the one with the
+# smallest modelled per-core time: compute (matmul + tilize + spill/reload + untilize) vs the
+# chip-wide DRAM time of the per-m-block weight re-read (the term a larger block_m amortizes).
+TILIZE_COST = 2.0  # per A tile tilized
+SPILL_COST = 1.0  # per partial tile packed+reloaded (x2 for fp32 partials)
+UNTILIZE_COST = 1.0  # per output tile
+DRAM_BYTES_PER_UNIT = 4096.0  # chip-wide DRAM bytes moved per cost unit
+
+
+def _candidates_m(m_cap):
+    out, v = [], 1
+    while v <= m_cap:
+        out.append(v)
+        v = v + 1 if v < 16 else int(v * 1.15) + 1
+    if m_cap not in out:
+        out.append(m_cap)
+    return out
+
+
+def _candidates_k(g):
+    ks = {g.K_band_tiles}
+    ks.update(t * g.tap_tiles for t in range(1, g.num_taps + 1))
+    c = g.tap_tiles
+    while c > 1:
+        c = -(-c // 2)
+        ks.add(c)
+    return sorted(k for k in ks if 1 <= k <= g.K_band_tiles)
+
+
+def _solve(g, regime, num_cores, budget, has_bias, tiles, fidelity_phases=4, fp32_dest=True, num_banks=8):
+    """op_design.md §Extent selection: coarsest L1-feasible (block_m, block_n, block_k) by cost."""
     t_act, t_w, t_p, t_out = tiles
     m_tiles_total = g.N * _cdiv(g.H_out * g.W_out, 32)
-    if m_tiles_total * g.num_bands < num_cores:  # R10 occupancy n-split
-        n_split = _cdiv(num_cores, m_tiles_total * g.num_bands)
-        block_n = max(1, _cdiv(g.N_band_tiles, n_split))
-    else:
-        block_n = g.N_band_tiles
-    num_n_blocks = _cdiv(g.N_band_tiles, block_n)
-    block_m = max(1, _cdiv(m_tiles_total * g.num_bands * num_n_blocks, num_cores))
-    block_k = g.K_band_tiles
-    k_floor = min(g.K_band_tiles, 4)
-
-    def fits(bm, bn, bk):
-        bh, bw = _spatial_shape(g, regime, bm)
-        return _l1_total(g, regime, bh, bw, bn, bk, has_bias, t_act, t_w, t_p, t_out) <= budget
-
-    while not fits(block_m, block_n, block_k):
-        if block_k > k_floor:
-            block_k = max(k_floor, block_k // 2)
-        elif block_n > 1:
-            block_n = max(1, block_n // 2)
-        elif block_m > 1:
-            block_m -= 1
-        else:
-            return None
-    bh, bw = _spatial_shape(g, regime, block_m)
+    m_cap = max(1, _cdiv(m_tiles_total * g.num_bands, num_cores))  # one unit per core at most
+    k_real = g.K_band_tiles + has_bias
+    bn_cands = sorted({_cdiv(g.N_band_tiles, d) for d in range(1, g.N_band_tiles + 1)})
+    shapes = {bm: _spatial_shape(g, regime, bm) for bm in _candidates_m(m_cap)}
+    best = None
+    for bm_target, (bh, bw) in shapes.items():
+        bm = _cdiv(bh * bw, 32)
+        m_blocks = g.N * _cdiv(g.H_out, bh) * _cdiv(g.W_out, bw)
+        for bn in bn_cands:
+            nnb = _cdiv(g.N_band_tiles, bn)
+            units = m_blocks * g.num_bands * nnb
+            upc = _cdiv(units, num_cores)
+            sb_h, sb_w = _subblock(bm, bn, fp32_dest)
+            for bk in _candidates_k(g):
+                if _l1_total(g, regime, bh, bw, bn, bk, has_bias, t_act, t_w, t_p, t_out, num_banks) > budget:
+                    continue
+                taps, chunk = _k_split(g, bk)
+                bk_eff = taps * chunk
+                nkb = _cdiv(g.num_taps, taps) * _cdiv(g.tap_tiles, chunk) + has_bias
+                mm = bm * bn * k_real * fidelity_phases * (1.0 + 1.0 / (sb_h * sb_w))
+                tz = nkb * bm * bk_eff * TILIZE_COST
+                spill = (nkb - 1) * bm * bn * SPILL_COST * (2.0 if fp32_dest else 1.0)
+                unt = bm * bn * UNTILIZE_COST
+                compute = upc * (mm + tz + spill + unt)
+                dram = units * nkb * bk_eff * bn * t_w / DRAM_BYTES_PER_UNIT
+                cost = max(compute, dram) + 0.25 * min(compute, dram)
+                key = (cost, -bm * bn * bk_eff)
+                if best is None or key < best[0]:
+                    best = (key, bh, bw, bn, bk_eff)
+    if best is None:
+        return None
+    _, bh, bw, block_n, block_k = best
     taps, chunk = _k_split(g, block_k)
     rows, cols = _cache_extent(g, bh, bw)
     return Plan(
@@ -166,23 +223,25 @@ def _solve(g, regime, num_cores, budget, has_bias, tiles):
         block_k_tiles=taps * chunk,
         cache_rows=rows,
         cache_cols=cols,
-        l1_bytes=_l1_total(g, regime, bh, bw, block_n, block_k, has_bias, t_act, t_w, t_p, t_out),
+        l1_bytes=_l1_total(g, regime, bh, bw, block_n, block_k, has_bias, t_act, t_w, t_p, t_out, num_banks),
     )
 
 
-def select_plan(g, num_cores, budget, has_bias, tiles):
+def select_plan(g, num_cores, budget, has_bias, tiles, fidelity_phases=4, fp32_dest=True, num_banks=8):
     """Regime-selection function (op_design.md §Regimes) + extent solve."""
     overlap = (g.kH - 1) * g.d_h >= g.s_h or (g.kW - 1) * g.d_w >= g.s_w
     forced = os.environ.get(FORCE_REGIME_ENV, "").strip().lower()
     if overlap and forced != "direct":
         t_act, t_w, t_p, t_out = tiles
         min_bw = min(g.W_out, 32)
-        min_fp = _l1_total(g, "window", 1, min_bw, 1, min(g.K_band_tiles, 4), has_bias, t_act, t_w, t_p, t_out)
+        min_fp = _l1_total(
+            g, "window", 1, min_bw, 1, min(g.K_band_tiles, 4), has_bias, t_act, t_w, t_p, t_out, num_banks
+        )
         if min_fp <= budget:
-            plan = _solve(g, "window", num_cores, budget, has_bias, tiles)
+            plan = _solve(g, "window", num_cores, budget, has_bias, tiles, fidelity_phases, fp32_dest, num_banks)
             if plan is not None:
                 return plan
-    plan = _solve(g, "direct", num_cores, budget, has_bias, tiles)
+    plan = _solve(g, "direct", num_cores, budget, has_bias, tiles, fidelity_phases, fp32_dest, num_banks)
     if plan is None:
         raise RuntimeError("conv2d_nhwc: no block extents fit the L1 budget")
     return plan
@@ -201,6 +260,14 @@ def _subblock(block_m, block_n, fp32_dest):
     return best
 
 
+_FIDELITY_PHASES = {
+    ttnn.MathFidelity.LoFi: 1,
+    ttnn.MathFidelity.HiFi2: 2,
+    ttnn.MathFidelity.HiFi3: 3,
+    ttnn.MathFidelity.HiFi4: 4,
+}
+
+
 def _partials_dtype(fp32_dest):
     return ttnn.float32 if fp32_dest else ttnn.bfloat16
 
@@ -217,7 +284,21 @@ def create_program_descriptor(g, input_tensor, weight_tensor, bias_tensor, outpu
     grid = device.compute_with_storage_grid_size()
     num_cores_avail = grid.x * grid.y
     budget = int(ttnn.get_max_worker_l1_unreserved_size() * L1_BUDGET_FRACTION)
-    plan = select_plan(g, num_cores_avail, budget, has_bias, (t_act, t_w, t_p, t_out))
+    dram_grid = device.dram_grid_size()
+    num_banks = dram_grid.x * dram_grid.y  # interleaved DRAM banks (checked against NUM_DRAM_BANKS on device)
+    plan = select_plan(
+        g,
+        num_cores_avail,
+        budget,
+        has_bias,
+        (t_act, t_w, t_p, t_out),
+        _FIDELITY_PHASES[compute_cfg.math_fidelity],
+        fp32_dest,
+        num_banks,
+    )
+    staging_px = _staging_px(g, num_banks)
+    in_page_bytes = _in_page_bytes(g)
+    assert in_page_bytes == input_tensor.buffer_aligned_page_size()
 
     # --- derived (§Extent selection step 4) ---------------------------------
     num_h_blks = _cdiv(g.H_out, plan.block_h_out)
@@ -268,6 +349,7 @@ def create_program_descriptor(g, input_tensor, weight_tensor, bias_tensor, outpu
         cbs.insert(
             0, cb(CB_WINDOW_CACHE, act_dtype, slot_bytes, WINDOW_CACHE_DEPTH * plan.cache_rows * plan.cache_cols)
         )
+        cbs.append(cb(CB_WINDOW_STAGING, act_dtype, in_page_bytes, WINDOW_STAGING_DEPTH * staging_px))
 
     # --- shared named CT args (single source of truth for every knob) --------
     common = dict(
@@ -278,6 +360,11 @@ def create_program_descriptor(g, input_tensor, weight_tensor, bias_tensor, outpu
         cb_weight_tiles=CB_WEIGHT_TILES,
         cb_matmul_partials=CB_MATMUL_PARTIALS,
         cb_output_rows=CB_OUTPUT_ROWS,
+        cb_window_staging=CB_WINDOW_STAGING,
+        in_page_bytes=in_page_bytes,
+        window_staging_px=staging_px,
+        window_staging_depth=WINDOW_STAGING_DEPTH,
+        num_dram_banks=num_banks,
         im2col_rows_depth=IM2COL_ROWS_DEPTH,
         is_window=1 if plan.regime == "window" else 0,
         img_n=g.N,
