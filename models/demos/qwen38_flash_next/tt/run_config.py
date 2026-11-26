@@ -143,7 +143,10 @@ PREFIX_CACHE_ENV = "QWEN38_PREFIX_CACHE"
 PREFIX_CACHE_SNAPSHOTS_ENV = "QWEN38_PREFIX_CACHE_SNAPSHOTS"
 # Speculative verify steps run the GDN recurrence of all k + 1 inputs in one program that keeps every prefix state in a
 # slot (tt/fused/gdn_verify.py, tt/gdn_slots.py), instead of k + 1 gdn_decode calls, state snapshots and a commit.
-# Off by default: its kernels have never run on the Galaxy (phase99 Round 2: unvalidated, never compiled).
+# Off by default until a 48-layer run passes with it: on the Galaxy the GDN verify kernels are bitwise equal to
+# gdn_decode (2026-11-24) and the 4-layer stack with the PLE / attention rows on equals off (2026-11-26), but the 48-layer
+# bench failed on the P3 attention path's fused-projection sentinel (fixed in 785ec7ad39, not yet re-run). Turn it on
+# when run_hw.sh e2e48_scan passes.
 SPEC_GDN_SCAN_ENV = "QWEN38_SPEC_GDN_SCAN"
 # A traced speculative step merges its greedy ids on device (needs device_token_feedback, whose merge it uses): the
 # verify trace copies its picks into the MTP head's ids, so the MTP replay follows the verify replay without a host
@@ -474,8 +477,8 @@ class RunConfig:
     # (T 1.0, top_k 20, top_p 0.95) within sampling noise.
     device_sampling: bool = False
     # The verify-row paths of a verify step (SPEC_GDN_SCAN_ENV): the GDN prefix-slot scan with the conv over all rows,
-    # the PLE over all rows, the attention's projections over all rows. Off until validated on the Galaxy: the
-    # gdn_verify kernels have never compiled, and none of these paths has run on the device.
+    # the PLE over all rows, the attention's projections over all rows. Off until a 48-layer run passes with it
+    # (SPEC_GDN_SCAN_ENV: the reason and the Galaxy status).
     spec_gdn_scan: bool = False
     # A speculative step's picks, drafts and MTP chain merged and fed on device (SPEC_DEVICE_FEEDBACK_ENV); takes effect
     # with device_token_feedback.
