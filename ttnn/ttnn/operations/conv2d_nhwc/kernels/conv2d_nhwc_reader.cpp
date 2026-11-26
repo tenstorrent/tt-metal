@@ -15,6 +15,13 @@
 // than one NoC burst (a 32-pixel run), which rules out the stateful set_read_state/read_with_state
 // pair for the general case.
 //
+// Sharded input (BLOCK / WIDTH, R8 / R9 option A): the window fill assembles each pixel's band
+// channels from the channel slices of the shard grid (the row gather; halo pixels in another
+// grid row's shard are reached the same way). Own slice: read in place from cb_input_shard (backed
+// on this core's shard). Other cores' slices: remote L1 reads through the sharded accessor.
+// The input is immutable during the op, so no semaphore is needed. Slices are shard_ch*e_act
+// bytes (a multiple of the 16 B L1 alignment), so (dst % 16) == (src % 16) holds by lead[b].
+//
 // NoC congruence (BH DRAM reads compare modulo 64): every slot / panel row is a multiple of
 // 64 B and band channels sit at slot offset lead[b] (the same function as conv_geometry()), so
 // (dst % 64) == (src % 64) holds as long as the CB bases are 64-B aligned (asserted under --dev).
@@ -78,6 +85,12 @@ constexpr uint32_t window_staging_px = get_named_compile_time_arg_val("window_st
 constexpr uint32_t window_staging_depth = get_named_compile_time_arg_val("window_staging_depth");
 constexpr uint32_t num_dram_banks_host = get_named_compile_time_arg_val("num_dram_banks");
 constexpr uint32_t w_tile_bytes = get_named_compile_time_arg_val("w_tile_bytes");
+constexpr uint32_t cb_input_shard = get_named_compile_time_arg_val("cb_input_shard");
+constexpr bool is_sharded = get_named_compile_time_arg_val("is_sharded") != 0;
+constexpr uint32_t shard_px = get_named_compile_time_arg_val("shard_px");
+constexpr uint32_t shard_ch = get_named_compile_time_arg_val("shard_ch");
+constexpr uint32_t num_slices = get_named_compile_time_arg_val("num_slices");
+static_assert(!is_sharded || is_window, "sharded input is gathered through the R1 window");
 
 constexpr uint32_t num_main_k_blocks = num_tap_groups * chunks_per_tap;
 static_assert(!is_window || num_dram_banks_host == NUM_DRAM_BANKS, "host/device DRAM bank count mismatch");
@@ -135,6 +148,8 @@ void kernel_main() {
     const uint32_t b_addr = get_arg_val<uint32_t>(2);
     const uint32_t first_unit = get_arg_val<uint32_t>(3);
     const uint32_t num_units = get_arg_val<uint32_t>(4);
+    [[maybe_unused]] const uint32_t own_shard_row = get_arg_val<uint32_t>(5);  // 0xFFFFFFFF: no shard
+    [[maybe_unused]] const uint32_t own_slice = get_arg_val<uint32_t>(6);
 
     constexpr auto in_args = TensorAccessorArgs<0>();
     constexpr auto w_args = TensorAccessorArgs<in_args.next_compile_time_args_offset()>();
@@ -155,9 +170,16 @@ void kernel_main() {
     uint32_t win_base = 0;
     uint32_t staging_base = 0;
     uint32_t stage_sel = 0;
-    if constexpr (is_window) {
+    [[maybe_unused]] uint32_t shard_base = 0;
+    if constexpr (is_sharded) {
+        if (own_shard_row != 0xFFFFFFFFu) {
+            shard_base = get_read_ptr(cb_input_shard);
+        }
+    } else if constexpr (is_window) {
         staging_base = get_write_ptr(cb_window_staging);
         ASSERT(staging_base % 64 == 0);
+    }
+    if constexpr (is_window) {
         win_base = get_write_ptr(cb_window_cache);
         ASSERT(win_base % 64 == 0);
         zero_l1(win_base, cache_rows * cache_cols * slot_bytes);
@@ -174,6 +196,11 @@ void kernel_main() {
             }
         }
     }
+
+    // Sharded row gather: per-slice source / destination offset / size of the current shard run.
+    [[maybe_unused]] uint64_t sl_src[is_sharded ? num_slices : 1];
+    [[maybe_unused]] uint32_t sl_dst[is_sharded ? num_slices : 1];
+    [[maybe_unused]] uint32_t sl_bytes[is_sharded ? num_slices : 1];
 
     uint32_t cached_m_block = 0xFFFFFFFFu, cached_band = 0xFFFFFFFFu;
 
@@ -258,6 +285,50 @@ void kernel_main() {
                             continue;
                         }
                         const uint32_t row_page = img_page0 + static_cast<uint32_t>(ih) * img_w;
+                        if constexpr (is_sharded) {
+                            // Row gather, pixel-outer / slice-inner: consecutive reads target different
+                            // source cores, so the many small slice reads are served in parallel. A
+                            // slice's intersection with the band is the same for every pixel, and
+                            // consecutive pixels of one pixel-row shard sit at in_page_bytes stride, so
+                            // the per-slice source base is resolved once per shard run (no per-read
+                            // accessor walk).
+                            const uint32_t s_lo = c_lo / shard_ch;
+                            const uint32_t n_sl = (c_lo + vcin - 1) / shard_ch - s_lo + 1;
+                            uint32_t px = row_page + static_cast<uint32_t>(iw_base + static_cast<int32_t>(c_a));
+                            uint32_t dst_px = slot_row + c_a * slot_bytes + (lead - c_lo) * e_act;
+                            uint32_t left = c_b - c_a;
+                            while (left > 0) {
+                                const uint32_t px_row = px / shard_px;
+                                const uint32_t px_local = px - px_row * shard_px;
+                                uint32_t run = shard_px - px_local;
+                                if (run > left) {
+                                    run = left;
+                                }
+                                for (uint32_t si = 0; si < n_sl; ++si) {
+                                    const uint32_t sl = s_lo + si;
+                                    const uint32_t ch0 = sl * shard_ch;
+                                    const uint32_t a = ch0 > c_lo ? ch0 : c_lo;
+                                    const uint32_t b =
+                                        (ch0 + shard_ch) < (c_lo + vcin) ? (ch0 + shard_ch) : (c_lo + vcin);
+                                    sl_src[si] = (px_row == own_shard_row && sl == own_slice)
+                                                     ? get_noc_addr(shard_base + px_local * in_page_bytes)
+                                                     : in_acc.get_noc_addr(px * num_slices + sl);
+                                    sl_src[si] += (a - ch0) * e_act;
+                                    sl_dst[si] = a * e_act;
+                                    sl_bytes[si] = (b - a) * e_act;
+                                }
+                                for (uint32_t k = 0; k < run; ++k) {
+                                    for (uint32_t si = 0; si < n_sl; ++si) {
+                                        noc_async_read(sl_src[si], dst_px + sl_dst[si], sl_bytes[si]);
+                                        sl_src[si] += in_page_bytes;
+                                    }
+                                    dst_px += slot_bytes;
+                                }
+                                px += run;
+                                left -= run;
+                            }
+                            continue;
+                        }
                         for (uint32_t seg0 = c_a; seg0 < c_b; seg0 += window_staging_px) {
                             const uint32_t n = (c_b - seg0) < window_staging_px ? (c_b - seg0) : window_staging_px;
                             const uint32_t stage = staging_base + stage_sel * staging_buf_bytes;

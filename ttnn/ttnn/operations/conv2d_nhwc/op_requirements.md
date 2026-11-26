@@ -30,7 +30,7 @@
 - **Compute config**: honored verbatim. `default_compute_kernel_config()` = HiFi4, fp32_dest_acc_en=True. With fp32 DEST, the partials CB is `UnpackToDestFp32` (verifier fix).
 - **Golden baseline**: 11 / 11 in-scope cells pass. 36 xfail_expected, 0 loud (`verifier_report.json`).
 
-### [ ] Refinement 1 — Channel-sliced shard placements: BLOCK_SHARDED + WIDTH_SHARDED
+### [x] Refinement 1 — Channel-sliced shard placements: BLOCK_SHARDED + WIDTH_SHARDED
 
 **Goal**: add `ttnn.TensorMemoryLayout.BLOCK_SHARDED` and `ttnn.TensorMemoryLayout.WIDTH_SHARDED` to `SUPPORTED["memory_layout"]`, consumed natively from the L1 shards. This is the op-design regime R8 (BLOCK), with WIDTH as its one-pixel-band instance (R9 option A).
 - Grid rows own pixel bands and grid columns own C_in slices.

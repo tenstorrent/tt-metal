@@ -33,7 +33,8 @@ CB_IM2COL_TILES = 3  # compute -> compute: tilized A K-block
 CB_WEIGHT_TILES = 4  # reader -> compute: W K-block x n-block
 CB_MATMUL_PARTIALS = 5  # compute: spill/reload + final block (SubblockMajor)
 CB_OUTPUT_ROWS = 6  # compute -> writer: untilized tile-rows
-CB_WINDOW_STAGING = 7  # reader-private: bank-run DRAM staging for the window fill (R1)
+CB_WINDOW_STAGING = 7  # reader-private: bank-run DRAM staging for the window fill (R1, interleaved)
+CB_INPUT_SHARD = 8  # zero-copy over this core's own activation shard (BLOCK / WIDTH sharded input)
 NUM_CIRCULAR_BUFFERS = 64  # length of ComputeConfigDescriptor.unpack_to_dest_mode (one entry per CB index)
 
 # --- Block-schedule constants (op_design.md §Axes / §Buffer-depth knobs) -----
@@ -61,6 +62,54 @@ FORCE_REGIME_ENV = "TT_CONV2D_NHWC_FORCE_REGIME"
 
 def _cdiv(a, b):
     return -(-a // b)
+
+
+NO_SHARD = 0xFFFFFFFF  # reader RT-arg sentinel: this core holds no activation shard
+
+
+@dataclass
+class ShardMap:
+    """Address map of a channel-sliced (BLOCK / WIDTH) activation, from input_tensor.shard_spec.
+
+    The sharded RM buffer's page is one pixel's channel slice (shard_ch channels); pages are
+    numbered pixel-major, page = pixel * num_slices + slice. `own` maps a logical core to the
+    (pixel-row shard, channel slice) it holds, so the reader can take its own slice from the
+    shard-backed CB instead of a NoC read through the accessor."""
+
+    shard_px: int = 1
+    shard_ch: int = 1
+    num_slices: int = 1
+    page_bytes: int = 0
+    own: dict = None
+
+
+def _shard_map(g, input_tensor):
+    if not g.sharded:
+        return ShardMap(own={})
+    spec = input_tensor.memory_config().shard_spec
+    shard_px, shard_ch = int(spec.shape[0]), int(spec.shape[1])
+    num_slices = _cdiv(g.C_in, shard_ch)
+    num_rows = _cdiv(g.N * g.H * g.W, shard_px)
+    own = {}
+    ml = input_tensor.memory_config().memory_layout
+    if ml == ttnn.TensorMemoryLayout.BLOCK_SHARDED:
+        start = spec.grid.bounding_box().start
+        for core in ttnn.corerange_to_cores(spec.grid, None, True):
+            row, sl = core.y - start.y, core.x - start.x
+            if row < num_rows and sl < num_slices:
+                own[(core.x, core.y)] = (row, sl)
+    else:  # WIDTH_SHARDED: one pixel-row shard, slices over the grid cores in row-major order
+        assert num_rows == 1
+        for sl, core in enumerate(ttnn.corerange_to_cores(spec.grid, None, True)):
+            if sl < num_slices:
+                own[(core.x, core.y)] = (0, sl)
+    return ShardMap(
+        shard_px=shard_px,
+        shard_ch=shard_ch,
+        num_slices=num_slices,
+        page_bytes=input_tensor.buffer_aligned_page_size(),
+        own=own,
+    )
 
 
 @dataclass
@@ -151,7 +200,8 @@ def _cb_layout(g, regime, bh, bw, block_n, block_k, has_bias, t_act, t_w, t_p, t
     if regime == "window":
         rows, cols = _cache_extent(g, bh, bw)
         layout[CB_WINDOW_CACHE] = (slot, WINDOW_CACHE_DEPTH * rows * cols)
-        layout[CB_WINDOW_STAGING] = (_in_page_bytes(g), WINDOW_STAGING_DEPTH * _staging_px(g, num_banks))
+        if not g.sharded:  # sharded: slots are filled straight from the L1 shards, no DRAM staging
+            layout[CB_WINDOW_STAGING] = (_in_page_bytes(g), WINDOW_STAGING_DEPTH * _staging_px(g, num_banks))
     return layout
 
 
@@ -252,6 +302,13 @@ def select_plan(g, num_cores, budget, has_bias, tiles, fidelity_phases, fp32_des
     """Regime-selection function (op_design.md §Regimes) + extent solve."""
     overlap = (g.kH - 1) * g.d_h >= g.s_h or (g.kW - 1) * g.d_w >= g.s_w
     forced = os.environ.get(FORCE_REGIME_ENV, "").strip().lower()
+    if g.sharded:
+        # Channel-sliced shards: the window fill is the one place that assembles a pixel's full C_in
+        # from its per-core channel slices (the row gather), so the sharded path is always R1.
+        plan = _solve(g, "window", num_cores, budget, has_bias, tiles, fidelity_phases, fp32_dest, num_banks)
+        if plan is None:
+            raise RuntimeError("conv2d_nhwc: no window block extents fit the L1 budget (sharded input)")
+        return plan
     if overlap and forced != "direct":
         t_act, t_w, t_p, t_out = tiles
         min_bw = min(g.W_out, 32)
@@ -318,7 +375,8 @@ def create_program_descriptor(g, input_tensor, weight_tensor, bias_tensor, outpu
         num_banks,
     )
     staging_px = _staging_px(g, num_banks)
-    in_page_bytes = _in_page_bytes(g)
+    shard = _shard_map(g, input_tensor)
+    in_page_bytes = shard.page_bytes if g.sharded else _in_page_bytes(g)
     assert in_page_bytes == input_tensor.buffer_aligned_page_size()
 
     # --- derived (§Extent selection step 4) ---------------------------------
@@ -383,6 +441,11 @@ def create_program_descriptor(g, input_tensor, weight_tensor, bias_tensor, outpu
         cb_matmul_partials=CB_MATMUL_PARTIALS,
         cb_output_rows=CB_OUTPUT_ROWS,
         cb_window_staging=CB_WINDOW_STAGING,
+        cb_input_shard=CB_INPUT_SHARD,
+        is_sharded=1 if g.sharded else 0,
+        shard_px=shard.shard_px,
+        shard_ch=shard.shard_ch,
+        num_slices=shard.num_slices,
         in_page_bytes=in_page_bytes,
         window_staging_px=staging_px,
         window_staging_depth=WINDOW_STAGING_DEPTH,
@@ -457,7 +520,8 @@ def create_program_descriptor(g, input_tensor, weight_tensor, bias_tensor, outpu
     b_addr = bias_tensor.buffer_address() if bias_tensor is not None else 0
     out_addr = output_tensor.buffer_address()
     for core, first, count in assignment:
-        reader_rt[core.x][core.y] = [in_addr, w_addr, b_addr, first, count]
+        own_row, own_slice = shard.own.get((core.x, core.y), (NO_SHARD, NO_SHARD))
+        reader_rt[core.x][core.y] = [in_addr, w_addr, b_addr, first, count, own_row, own_slice]
         writer_rt[core.x][core.y] = [out_addr, first, count]
         compute_rt[core.x][core.y] = [count]
 
@@ -501,4 +565,7 @@ def create_program_descriptor(g, input_tensor, weight_tensor, bias_tensor, outpu
         runtime_args=compute_rt,
         config=cfg,
     )
+    if g.sharded:
+        # Zero-copy: the own shard is consumed in place (globally allocated over the input buffer).
+        cbs.append(ttnn.cb_descriptor_from_sharded_tensor(CB_INPUT_SHARD, input_tensor))
     return ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs)
