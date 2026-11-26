@@ -138,7 +138,7 @@ class HostSpecDevice(HostSpec):
         self.forced, self.step_rows, self.drafts, self.chain = [None] * 8, {}, None, []
         m.draft_block = types.SimpleNamespace(set_forced=lambda tokens: setattr(self, "forced", list(tokens)))
         m.draft_steps = [None] * steps
-        m.set_step_rows = lambda rows: setattr(self, "step_rows", dict(rows))
+        m.set_step_rows = lambda rows, advance=None: setattr(self, "step_rows", dict(rows))
         m.read_drafts = lambda: self.drafts
         m.read_draft_steps = lambda: self.chain
         self.oracle_at = None  # (key, the row's position in the verify pass, depth 0 ..) -> the id to give

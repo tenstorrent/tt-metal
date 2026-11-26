@@ -96,7 +96,10 @@ def spec_pass_device(blocks, model, layout, convs, limits=None, stop=(), want_lo
         for g, (first, n) in plan.blocks.items():
             if len(convs[g].forced) <= n:  # (no forced token is left behind the pass: the next block takes drafts)
                 tops[first + n - 1] = plan.rows[first + n - 1].position
-        model.set_step_rows(tops)
+        advance = [1] * len(plan.rows)  # (Blocks.step's: a block's rows advance by its width on the device)
+        for first, n in plan.blocks.values():
+            advance[first : first + n] = [n] * n
+        model.set_step_rows(tops, advance)
         lap("draft steps: positions, RoPE, selection tables")
     out = blocks.step(plan, want_logits=want_logits)
     ids, logits = out if want_logits else (out, None)

@@ -82,6 +82,13 @@ class Blocks:
                     model.bind_row(r, row.position)
                 else:
                     model._next[r] = row.position  # (a model without tables: reset_row / its own steps only)
+        if getattr(model, "feed", None) is not None:
+            # the rows of a block advance by its width on the device: a next block of the same width behind an
+            # all-accepted one then needs no write of the step page
+            advance = [1] * len(plan.rows)
+            for first, n in plan.blocks.values():
+                advance[first : first + n] = [n] * n
+            model.set_advance(advance)
         if probe is not None:
             ids = model.step_probed(tokens, positions, after=probe)
             return (ids, model.read_logits()) if want_logits else ids

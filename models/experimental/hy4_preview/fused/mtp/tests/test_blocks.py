@@ -54,6 +54,8 @@ REPLAYS = int(os.environ.get("HY4_BLK_REPLAYS", "20"))
 PHASES = os.environ.get("HY4_BLK_PHASES", "plain,time,b4_oracle,b4_mixed,b2_mixed").split(",")
 # "0": the model built WITHOUT frame tables (DecodeModel(tables=False): the slot arithmetic): phases plain and time, 8 conversations only
 FRAMES = os.environ.get("HY4_BLK_FRAMES", "1") == "1"
+# "0": DecodeModel(feed=False): the host writes the pass's ids, positions, RoPE tiles and contexts (the form before)
+FEED = os.environ.get("HY4_BLK_FEED", "1") == "1"
 # "long": 8 windows of the longest recording, for prompts above the top-k (2048), where a selection is made by scores
 SEQS = os.environ.get("HY4_BLK_SEQS", "mixed")
 KEEP_DIR = os.environ.get("HY4_BLK_KEEP", "/mnt/data/zni/hy4/kernel/goal50/draft/plain")
@@ -214,7 +216,7 @@ def keep_plain(model, truth, kept, label):
     """The plain run's generated tokens, the logits of its last generated rows and the last full layer's selection of
     its last pass, kept per variant of the build (frame tables / no frame tables; before the trunk's
     Stack gave the scan its rank there was a third, "norank": goal50/draft/NOTES.md), and compared with the variants already kept: the same rows on the same stores must give the same bits."""
-    variant = "frames" if FRAMES else "noframes"
+    variant = ("frames" if FRAMES else "noframes") + ("_feed" if FEED else "")
     name = lambda v: os.path.join(KEEP_DIR, f"plain_L{LAYERS}_{SPLIT}_{SEQS}_P{PROMPT}_G{GEN}_{v}.pt")
     os.makedirs(KEEP_DIR, exist_ok=True)
     last = [sorted(k)[-min(GEN, 6) :] for k in kept]
@@ -224,7 +226,7 @@ def keep_plain(model, truth, kept, label):
         "selection": model.read_selection(),
     }
     torch.save(mine, name(variant))
-    for other in ("frames", "noframes"):
+    for other in ("frames", "noframes", "frames_feed", "noframes_feed"):
         if other == variant or not os.path.isfile(name(other)):
             continue
         old = torch.load(name(other), weights_only=False)
@@ -240,17 +242,13 @@ def keep_plain(model, truth, kept, label):
 
 
 def time_pass(model):
-    t0 = time.perf_counter()
-    for _ in range(REPLAYS):
-        ttnn.execute_trace(model.mesh, model.trace_id, cq_id=0, blocking=False)
-    ttnn.synchronize_device(model.mesh)
-    return 1e3 * (time.perf_counter() - t0) / REPLAYS
+    return model.time_pass(REPLAYS)
 
 
 def run_time(blocks, truth, label):
     """The three passes at the plain run's last positions. Returns {name: (ms a pass, mean union)}."""
     model = blocks.model
-    assert model.trace_id is not None
+    assert model._trace_id is not None
     base = PROMPT + GEN - 4  # positions base .. base + 3 hold committed tokens whose rows the plain run wrote
     one = P.Layout.uniform(8, 1)
     configs = {
@@ -314,12 +312,19 @@ def run_time(blocks, truth, label):
 @galaxy
 def test_blocks(mesh_device):
     label = (
-        f"blocks [{LAYERS} layers, {SPLIT}, prompt {PROMPT}, generated {GEN}{'' if FRAMES else ', no frame tables'}"
+        f"blocks [{LAYERS} layers, {SPLIT}, prompt {PROMPT}, generated {GEN}{'' if FRAMES else ', no frame tables'}{', inputs on the device' if FEED else ', inputs from the host'}"
         f"{'' if SEQS == 'mixed' else ', sequences ' + SEQS}]"
     )
     seqs = sequences()
     model = DecodeModel(
-        mesh_device, layers=LAYERS, max_positions=8192, trace=True, keep_logits=True, mlp_split=SPLIT, tables=FRAMES
+        mesh_device,
+        layers=LAYERS,
+        max_positions=8192,
+        trace=True,
+        keep_logits=True,
+        mlp_split=SPLIT,
+        tables=FRAMES,
+        feed=FEED,
     )
     blocks = Blocks(model)
     if is_mock():

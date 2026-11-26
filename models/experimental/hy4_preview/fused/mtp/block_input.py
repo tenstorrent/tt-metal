@@ -308,13 +308,14 @@ class DeviceBlockInput:
         self.tin.launch(ids, self.force)
         Stack.launch([("post", *self.post), ("hidden", *self.proj), ("gather", *self.gather)])
 
-    def launch_step(self, step: int, ids) -> None:
-        """Queue draft step ``step``'s (0: the first step behind the fill) four programs. ids: the id tensor the
-        draft head before it wrote."""
+    def launch_step(self, i: int, ids, step=None) -> None:
+        """Queue draft step ``i``'s (0: the first step behind the fill) four programs. ids: the id tensor the
+        draft head before it wrote. step: the draft step's StepInputs (ends_fused.py): its kernel then runs on every
+        chip in the IN program and makes the step's positions and RoPE tiles from the step's page."""
         from models.experimental.hy4_preview.fused.model.program import Stack
 
-        self.tin.launch(ids)
-        Stack.launch([("post", *self.post), ("hidden", *self.step_projs[step]), ("gather", *self.gather)])
+        self.tin.launch(ids, step=step)
+        Stack.launch([("post", *self.post), ("hidden", *self.step_projs[i]), ("gather", *self.gather)])
 
     def read_status(self) -> dict:
         """What is not at rest behind a pass: the units' status words of every chip (empty: at rest)."""

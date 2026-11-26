@@ -64,6 +64,8 @@ WIDTH = int(os.environ.get("HY4_SPEC_WIDTH", "2"))
 # "blocks": once a round's prompts are through, its passes go through the serving loop's call
 # (DecodeModel.decode_blocks with fused/serve/engine.py Block objects) instead of spec_loop.spec_pass_device
 API = os.environ.get("HY4_SPEC_API", "loop")
+# "0": DecodeModel(feed=False): the host writes the pass's ids, positions, RoPE tiles and contexts (the form before)
+FEED = os.environ.get("HY4_SPEC_FEED", "1") == "1"
 assert STEPS == 0 or INPUT == "device", "draft steps run in the pass's trace: HY4_SPEC_INPUT=device"
 REPLAYS = 20
 TRACE_REGION = 64 << 20
@@ -76,6 +78,8 @@ galaxy = pytest.mark.parametrize(
 
 
 CLOCK = {}  # the host's seconds by part of a speculative pass with the draft inside the trace
+STEP_WRITES = "its draft steps' writes"
+API_CLOCK = {"calls": 0, "the call": 0.0, STEP_WRITES: 0.0}  # DecodeModel.decode_blocks on the host
 
 
 def prompts():
@@ -103,7 +107,11 @@ def blocks_pass(model, layout, convs, limits):
         assert not c.forced
         blocks.append(Block(tuple(range(first, first + n)), c.token, c.position, tuple(c.drafts[: n - 1]), layout.widths[g] - 1))
         groups.append(g)
+    t0, before = time.perf_counter(), model.host_s.get("step rows", 0.0)
     results = [BlockResult(*r) for r in model.decode_blocks(blocks)]
+    API_CLOCK["calls"] += 1
+    API_CLOCK["the call"] += time.perf_counter() - t0
+    API_CLOCK[STEP_WRITES] += model.host_s.get("step rows", 0.0) - before
     ids = list(model._last)
     verdicts = P.verify_pass(plan, convs, ids, limits)
     for g, b, r in zip(groups, blocks, results):
@@ -221,11 +229,7 @@ def arm_all(blocks, model, seqs, got, slots, width=2):
 
 
 def time_verify(model):
-    t0 = time.perf_counter()
-    for _ in range(REPLAYS):
-        ttnn.execute_trace(model.mesh, model.trace_id, cq_id=0, blocking=False)
-    ttnn.synchronize_device(model.mesh)
-    return 1e3 * (time.perf_counter() - t0) / REPLAYS
+    return model.time_pass(REPLAYS)
 
 
 @galaxy
@@ -233,11 +237,11 @@ def test_spec_chain(mesh_device):
     selection = "its own table" if OWN_TABLE else "the last full layer's"
     label = (
         f"spec chain [{LAYERS} layers + the MTP layer, {SPLIT}, generated {GEN}, recordings {NAMES}, the draft's selection "
-        f"{selection}, block input on the {INPUT}, {STEPS} draft steps in the trace, groups of {WIDTH} rows]"
+        f"{selection}, block input on the {INPUT}, {STEPS} draft steps in the trace, groups of {WIDTH} rows, inputs {'on the device' if FEED else 'from the host'}]"
     )
     seqs = prompts()
     model = SpecDecodeModel(
-        mesh_device, layers=LAYERS, max_positions=8192, trace=True, keep_logits=False, mlp_split=SPLIT
+        mesh_device, layers=LAYERS, max_positions=8192, trace=True, keep_logits=False, mlp_split=SPLIT, feed=FEED
     )
     blocks = Blocks(model)
     if INPUT == "device":
@@ -322,6 +326,15 @@ def test_spec_chain(mesh_device):
             f"{sf['per_pass_ms']:.1f} ms, a plain one {pf['per_pass_ms']:.1f} ms; the block input's units at rest: "
             f"{model.draft_block.read_status() or 'yes'}"
         )
+        if API_CLOCK["calls"]:
+            calls = API_CLOCK["calls"]
+            logger.info(
+                f"HY4_G50D {label} DecodeModel.decode_blocks, the serving loop's call, {calls} passes (while generating; up to "
+                f"{per_round} conversations): {1e3 * API_CLOCK['the call'] / calls:.3f} ms a call on the host, of which its draft "
+                f"steps' writes (step pages / positions and RoPE, the selection tables) "
+                f"{1e3 * API_CLOCK[STEP_WRITES] / calls:.3f} ms; the host's writes of the pass's "
+                f"inputs over the whole test: {model.feed.writes if model.feed is not None else 'every pass (feed=False)'}"
+            )
         n_passes = max(CLOCK.pop("passes", 1), 1)
         logger.info(
             f"HY4_G50D {label} HOST WORK of a speculative pass, ms a pass over {n_passes} passes: "
