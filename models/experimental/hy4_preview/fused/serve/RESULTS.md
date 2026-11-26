@@ -1206,3 +1206,104 @@ rows, prefill 993 ms, draft 5.2 ms, steps 9.3 ms, the measured acceptance, 325 f
 - `fused/model/ends_fused.py`: the token table and the embedding table held once (13.1).
 - The layout rule: `policy.deal_rows` has one draft cost; a cost for a block's third row (the steps) is in the
   emulation (`step_pass_s`) and not in the rule.
+
+
+## 14. Round six (2026-11-26): the range form and every row's chain, like for like with round five
+
+### 14.1 What changed in the engine
+- The trunk's draft form taken as it is (869325b1763): `PoolDraftModel`, the fill's table and its per-pass write,
+  the `_load_mtp` override are gone; the model is `DecodeModel(mtp=True)` with `set_draft_input(block, steps)` (the
+  range form, the chain every live row runs); `PrefillDecodeModel.decode_blocks` hands `Block.start` to
+  `dm.set_draft_starts` (a page of 64 B a chip, written when a row is bound to another request).
+- The emulation and the layout rule in the device's form (`config.py`, `engine.py`, `scheduler.py`,
+  `sim_blocks.py`): the draft tail is in EVERY pass of a model with drafts (`draft_always`: no row and no block
+  pays for it in the rule); any anchor hands on what the next block can use (`chain_whole` False); a third and a
+  fourth row cost what rows cost (`step_pass_s` 0); the default acceptance is `prefilled` (the host control behind
+  a prefilled prompt: 0.79 / 1.27 / 1.53), and the rule's gains are the configured histogram's.
+- Mock (g50e_r6_blocks_mock) and the board at 6 layers (g50e_r6_blocks_L6, 18:39): 18 of 18 requests equal token
+  for token with and without blocks; the decode call 8.06 ms with blocks (11.42 in 13.2), 4.79 without; blocks
+  of 3 and 4 rows 181 of 555 (13 in 13.2).
+
+### 14.2 78 layers through the server (log g50e_serve_r6; one server life 18:43 to 19:46; built in 815 s)
+The configuration of 13.3 (56 shared layers, default range, pool 325 frames, ratio 1:4, rule short, `draft_steps=2`).
+The 66,530-token prompt and its second turn right. The text with blocks against the same requests without: 9 of 9
+rounds equal. Tokens a pass and conversation / the pass on the host (13.3's in brackets):
+
+| conversations | one row | blocks of 2 | blocks up to 4 |
+|---|---|---|---|
+| 2 | 1.000 / 31.6 ms | 1.778 / 34.4 ms (37.6) | 2.388 / 37.2 ms (2.302 / 48.2) |
+| 3 | 1.000 / 32.2 ms | 1.791 / 36.0 ms (39.0) | 2.115 / 37.2 ms (2.051 / 48.8) |
+| 4 | 1.000 / 32.9 ms | 1.773 / 36.9 ms (40.2) | 1.823 / 37.7 ms (1.798 / 42.8) |
+
+### 14.3 The runs of record: AgentX ci, 8 users, the store cleared before each (M)
+**Per user avg / p50 / p90; 50 required.**
+
+| | round six | round five (13.4) |
+|---|---|---|
+| blocks of 2 (`g50e_r6_b2`, 18:58 to 19:22) | **29.91 / 29.90 / 42.22** | 29.00 / 31.20 / 40.02 |
+| blocks up to 4 (`g50e_r6_b4`, 19:22 to 19:46) | **34.90 / 31.63 / 57.74** | 27.48 / 26.06 / 40.25 |
+
+| | blocks of 2 | blocks up to 4 | round five: of 2; up to 4 |
+|---|---|---|---|
+| requests, failed; total tokens/s | 120, 0; 79.8 | 120, 0; 79.8 | 115, 0; 68.2 and 109, 0; 60.9 |
+| TTFT avg / p50 / p90 | 2.66 / 1.96 / 4.50 s | 2.64 / 1.87 / 4.82 s | 2.57 / 1.51 / 5.12; 2.66 / 1.56 / 4.79 |
+| requests of 1,000 tokens and more; under 200 | 25.3 (13); 31.9 (64) | 26.6 (13); 38.2 (64) | 23.0; 31.0 and 25.3; 30.2 |
+| tokens a pass and conversation | 1.326 | **1.457** | 1.324; 1.360 |
+| blocks by rows | 1: 40,904; 2: 25,674 | 1: 45,210; 2: 6,453; 3: 4,590; 4: 10,101 | 3 and 4 rows: 13 % (here 22 %) |
+| draft 1 accepted | 21,676 of 25,674: 0.844 | 17,210 of 21,144: **0.814** | 0.825; 0.819 |
+| draft 2 accepted, given 1 | | 9,036 of 12,211: **0.740** | 0.726 |
+| draft 3 accepted, given 2 | | 4,091 of 6,728: **0.608** | 0.687 (behind whole blocks only) |
+| IN THE PROFILING PHASE (`analyze_run.py`): | | | |
+| the decode pass on the host; rows a pass | 38.10 ms; 4.93 | **39.04 ms; 6.15** | 41.69 ms; 4.94 and 49.45 ms; 5.79 |
+| decode passes; their share of the wall | 18,265; 76.4 % | 18,075; 76.6 % | 17,230; 78.0 % and 14,505; 78.7 % |
+| prefill passes; a pass; share of the wall | 207; 960 ms; **21.8 %** | 208; 959 ms; **21.7 %** | 205; 960 ms; 21.4 % and 195; 959 ms; 20.5 % |
+| evictions; store at the end | 0; 2.51 of 2.66 M | 0; 2.51 of 2.66 M | 0; 2.53 of 2.66 M |
+
+(The prefill pass is 960 ms in the profiling phase and 992 ms over the whole client run: the warm-up's passes are
+the long contexts'.) The device closed cleanly at 19:46.
+- Blocks up to 4 gained 7.4 per user on round five (the pass with drafts 39.0 ms instead of 49.5, blocks of 3 and
+  4 rows 22 % of the blocks instead of 13 %); blocks of 2 gained 0.9 (the pass 38.1 instead of 41.7 ms; two runs
+  of one configuration differ by about 1).
+- Acceptance on AgentX's text by depth, the chain every row runs: 0.814 / 0.740 / 0.608 (A_1 / A_2 / A_3 0.81 /
+  1.42 / 1.78), above the host control behind a prefilled prompt (0.79 / 1.27 / 1.53).
+- 71 % of the blocks are one row: a request's first pass, the requests the rule gives no second row (the long
+  ones while short ones decode), and passes with more than four conversations.
+
+### 14.4 What is between this run and 50 (S; `goal50/engine/r6/distance.py`, `distance.txt`)
+The simulator calibrated on the run: the pass 37.8 ms at 3.55 rows (39.04 at the run's 6.15), the prefill pass 959
+ms, the measured acceptance by depth, 325 frames, rule short. It gives 37.9 / 33.8 / 69.0 where the client measured
+34.90 / 31.63 / 57.74 (blocks of 2: 30.5 against 29.91): **every line below is the simulator's and reads 8 % high.**
+
+| | per user avg / p50 / p90 (S) | avg x 0.92 |
+|---|---|---|
+| the run as measured | 37.9 / 33.8 / 69.0 | 34.9 |
+| ONE lever: the prefill pass 905 ms (45 shared layers again, once the two token tables are sharded) | 38.6 / 34.5 / 68.6 | 35.5 |
+| the MTP layer with the prompt's entries (0.87 / 1.61 / 2.20: the prefill stack running it) | 40.6 / 37.7 / 79.4 | 37.4 |
+| 16-row passes (the MLP rows measured, the attention half as assumed in 12.3) | 42.0 / 43.8 / 62.7 | 38.6 |
+| the prefill pass 0.7 / 0.5 / 0.25 s | 39.7 / 40.6 / 43.5 (avg) | 36.5 / 37.4 / 40.0 |
+| the decode pass 30 ms (at 3.55 rows) | 48.1 / 42.4 / 85.5 | 44.3 |
+| the decode pass 25 ms | 56.3 / 51.1 / 100.0 | **51.8** |
+| the decode pass 20 ms | 64.4 / 54.6 / 127.9 | **59.2** |
+| TOGETHER: prompt entries + prefill 905 ms | 42.2 / 43.0 / 81.0 | 38.8 |
+| prompt entries + prefill 905 ms + 16 rows | 48.2 / 48.9 / 73.9 | 44.3 |
+| the pass 30 ms + prefill 905 ms (8 rows, the measured acceptance) | 49.6 / 48.0 / 86.9 | 45.6 |
+| the pass 30 ms + prefill 905 ms + prompt entries, 8 rows | 50.8 / 45.8 / 96.3 | 46.7 |
+| the pass 30 ms + prefill 905 ms + prompt entries, 16 rows | 56.9 / 56.2 / 91.0 | **52.3** |
+| the pass 30 ms + prefill 0.5 s (8 rows, the measured acceptance) | 53.7 / 52.7 / 85.2 | 49.4 |
+| the pass 30 ms + prefill 0.5 s + prompt entries, 8 rows; 16 rows | 59.2; 62.1 (avg) | **54.5; 57.1** |
+| the pass 25 ms + prefill 905 ms (8 rows, the measured acceptance) | 58.5 / 55.9 / 105.4 | **53.8** |
+
+Reading: the decode pass is the lever (7.8 ms off it are worth 9 per user; the prefill pass's 54 ms are worth
+0.6, the prompt's entries 2.5, 16-row passes 3.7). 50 is a 25 ms pass alone, or a 30 ms pass with 16-row passes
+and the prompt's entries, or a 30 ms pass with the prefill pass at 0.5 s and the prompt's entries.
+
+### 14.5 The longer kernel config ring and the serving form (mock; `tests/test_serving_ring.py`)
+The serving pass (tables, the MTP layer, the fill and two draft steps: L1 tensors 592,000 B a core against the
+plain model's 574,656) does NOT fit a ring 16,384 B longer: the first program's static buffers end 7,616 B above
+the lowest L1 tensor (log g50e_r6_sring_mock). With 8,192 B more it fits by 576 B and gains nothing: the replay of
+the 78-layer serving trace (323 launches, 24 of them the draft tail) records a stall on the program directly
+before at 64 launches with the default ring (9 of them in the tail), 88 with 8,192 B more, 1 with 16,384 B more (0
+to 4 over 40 draws of the sizes). With `HY4_MLP_ROLE_BUFFERS=1` (the MoE's large buffers per role) every program
+fits the 16,384 B and the engine's own mock passes (g50e_r6_sring_mock_role, g50e_r6_blocks_mock_ring: the copies,
+the restore, 18 of 18 requests equal). `PrefillDecodeModel.open` and the test's fixture open the mesh with
+`program.worker_l1_size()`.
