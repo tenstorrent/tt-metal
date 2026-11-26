@@ -52,6 +52,8 @@ PROMPT = int(os.environ.get("HY4_BLK_PROMPT", "96"))
 GEN = int(os.environ.get("HY4_BLK_GEN", "64"))
 REPLAYS = int(os.environ.get("HY4_BLK_REPLAYS", "20"))
 PHASES = os.environ.get("HY4_BLK_PHASES", "plain,time,b4_oracle,b4_mixed,b2_mixed").split(",")
+# "0": the model built WITHOUT the readers' frame tables (the trunk's form): phases plain and time, 8 conversations only
+FRAMES = os.environ.get("HY4_BLK_FRAMES", "1") == "1"
 REC = os.environ.get("HY4_MTP_REC", "/mnt/data/zni/hy4/kernel/goal50/mtp/rec")
 BOS = 120000
 TRACE_REGION = 64 << 20
@@ -213,6 +215,8 @@ def run_time(blocks, truth, label):
         "4 blocks of 2": (P.Layout.uniform(8, 2), [0, 2, 4, 6], [0, 2, 4, 6]),
         "8 conversations again": (one, list(range(8)), list(range(8))),
     }
+    if not blocks.framed:
+        configs = {k: v for k, v in configs.items() if k.startswith("8 conversations")}
     out = {}
     for name, (layout, conv_ids, slots) in configs.items():
         blocks.bind_layout(layout, slots)
@@ -227,7 +231,7 @@ def run_time(blocks, truth, label):
         known = [
             (ids[r], truth[conv_ids[row.group]][row.position + 1])
             for r, row in enumerate(plan.rows)
-            if row.position + 1 < len(truth[conv_ids[row.group]])
+            if row.token is not None and row.position + 1 < len(truth[conv_ids[row.group]])
         ]
         unions = probe.union()
         per_group = [
@@ -245,6 +249,13 @@ def run_time(blocks, truth, label):
             f"group's rows alone (mean over layers) {per_group}; greedy token = the plain run's next token on "
             f"{sum(a == b for a, b in known)} of {len(known)} rows whose next token is known"
         )
+    if not blocks.framed:
+        logger.info(
+            f"HY4_G50D {label} TIME SUMMARY ({LAYERS} layers, {SPLIT}, context {base + 1}, readers WITHOUT frame tables): 8 "
+            f"conversations {out['8 conversations'][0]:.3f} ms at a union of {out['8 conversations'][1]:.1f}; again "
+            f"{out['8 conversations again'][0]:.3f} ms"
+        )
+        return out
     a, b, c = out["8 conversations"], out["2 blocks of 4"], out["4 blocks of 2"]
     logger.info(
         f"HY4_G50D {label} TIME SUMMARY ({LAYERS} layers, {SPLIT}, context {base + 1}): 8 conversations {a[0]:.3f} ms at a union of "
@@ -257,20 +268,25 @@ def run_time(blocks, truth, label):
 
 @galaxy
 def test_blocks(mesh_device):
-    label = f"blocks [{LAYERS} layers, {SPLIT}, prompt {PROMPT}, generated {GEN}]"
+    label = f"blocks [{LAYERS} layers, {SPLIT}, prompt {PROMPT}, generated {GEN}{'' if FRAMES else ', no frame tables'}]"
     seqs = sequences()
-    with frame_readers():
-        model = DecodeModel(
-            mesh_device, layers=LAYERS, max_positions=8192, trace=True, keep_logits=True, mlp_split=SPLIT
-        )
+    build = lambda: DecodeModel(
+        mesh_device, layers=LAYERS, max_positions=8192, trace=True, keep_logits=True, mlp_split=SPLIT
+    )
+    if FRAMES:
+        with frame_readers():
+            model = build()
+    else:
+        model = build()
     blocks = Blocks(model)
     if is_mock():
         one, four = P.Layout.uniform(8, 1), P.Layout.uniform(8, 4)
         blocks.step(P.plan_pass(one, [P.Conv.start(s[:2]) for s in seqs]))
-        blocks.bind_layout(four, [1, 5])
-        blocks.step(P.plan_pass(four, [P.Conv.start(seqs[0][:8]), P.Conv.start(seqs[4][:8])]))
+        if FRAMES:
+            blocks.bind_layout(four, [1, 5])
+            blocks.step(P.plan_pass(four, [P.Conv.start(seqs[0][:8]), P.Conv.start(seqs[4][:8])]))
         logger.info(
-            f"HY4_G50D {label}: built with the readers' frame tables on and compiled on the mock: {len(model.programs) + 2} "
+            f"HY4_G50D {label}: built {'with' if FRAMES else 'WITHOUT'} the readers' frame tables and compiled on the mock: {len(model.programs) + 2} "
             f"programs a step, L1 tensors {model.st.l1_bytes()} B per core"
         )
         return
@@ -279,6 +295,8 @@ def test_blocks(mesh_device):
     if "time" in PHASES:
         results["time"] = run_time(blocks, truth, label)
     mixed = lambda c, p, k: (p * 7 + c * 3) % (k + 1)
+    if not FRAMES:
+        return
     if "b4_oracle" in PHASES:
         results["b4_oracle"] = run_blocks(
             blocks, "B4 ORACLE", P.Layout.uniform(8, 4), [0, 4], [1, 5], truth, kept, lambda c, p, k: k, label

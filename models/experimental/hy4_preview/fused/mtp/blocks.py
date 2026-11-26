@@ -57,7 +57,14 @@ class Blocks:
         self.model, st = model, model.st
         self.st = st
         a, af, scan = st.a, st.af, st.scan
-        assert a.sm.frame_tables is not None and scan.frame_tables is not None, "build the model in frame_readers()"
+        self.slots = list(range(model.rows))
+        # (a model built outside frame_readers(): the readers' slot arithmetic, row r on slot r only; for the
+        # like-for-like time of a pass without the readers' frame tables)
+        self.framed = a.sm.frame_tables is not None
+        if not self.framed:
+            assert scan.frame_tables is None
+            return
+        assert scan.frame_tables is not None, "build the model in frame_readers()"
         assert model.programs is None, "before the model's first step (the scan's descriptors are built there)"
         self.latent, self.keys = a.append_geometry(), af.key_geometry
         assert a.sm.geometry == self.latent and scan.geometry == self.keys, "the readers' stores are the appends'"
@@ -71,13 +78,15 @@ class Blocks:
             return plain(slots=slots, rank=rank)
 
         scan.descriptor = descriptor
-        self.slots = list(range(model.rows))
 
     def bind(self, slots) -> None:
         """slots[r]: the store slot (a conversation's rows: user ``slots[r]`` of the slot-major stores) row r appends
         to and reads. Rows of a group get the same slot. In place: four L1 tensors."""
         st, n = self.st, self.model.rows
         assert len(slots) == n and all(0 <= s < n for s in slots), slots
+        if not self.framed:
+            assert list(slots) == list(range(n)), "without the readers' frame tables row r is on slot r"
+            return
         latent = [self.latent.identity_table(s) for s in slots]
         keys = [self.keys.identity_table(s) for s in slots]
         st.a.set_frames(latent)  # the latent append (both program sets: one tensor)

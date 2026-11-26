@@ -20,6 +20,14 @@ acceptance study replayed its long recording: reference/indexer.py's keys, queri
 indexer weights, a draft row's entries competing with the cached ones).
 
     python -m models.experimental.hy4_preview.fused.mtp.host_reference --out <dir> C=<seq.pt> E=<seq.pt> ...
+
+``--formats device``: the HOST CONTROL of the device run: the same computation with the values the fused layer
+computes with where a host model of the format exists (fused/model tests/test_control_rows.py): the block input,
+the two norms' outputs, the attention's output and the layer's output rounded to BF16, the cache rows through the
+pack that rounds to nearest (4 power-of-two scales a row, e4m3; BF16 RoPE part), the routed experts as ONE BFP4
+term, the shared expert as two. Not modelled: the projections' BFP8 streams and fidelity, the index keys' BFP8,
+the BF16 scores of the selection, the merge chain's rounding. With ``--compare <dir>`` it prints, per recording,
+its drafts against the fp32 files of that directory: what the formats alone cost.
 """
 
 from __future__ import annotations
@@ -94,6 +102,57 @@ class SelMTP(M.Hy4MTP):
         return F.linear(out * attn.gate(a), attn.o_proj)
 
 
+class DeviceFormats(SelMTP):
+    """SelMTP with the device's value formats (the module's text)."""
+
+    @staticmethod
+    def bf16(v):
+        return v.to(torch.bfloat16).float()
+
+    def convert_experts(self, threads=16):
+        from concurrent.futures import ThreadPoolExecutor
+
+        from models.experimental.hy4_preview.fused.model.tests.test_control_rows import expert_value
+
+        mlp = self.mlp
+        I = mlp.cfg.intermediate_size
+
+        def one(e):
+            gu, dn = expert_value(mlp.gate_up_proj.data[e].float(), mlp.down_proj.data[e].float(), "b4")
+            mlp.gate_up_proj.data[e], mlp.down_proj.data[e] = gu, dn
+
+        with ThreadPoolExecutor(threads) as pool:
+            list(pool.map(one, range(mlp.cfg.num_experts)))
+        sh = mlp.shared
+        gu, dn = expert_value(torch.cat((sh.gate_proj.data, sh.up_proj.data), dim=0).float(), sh.down_proj.data.float(), "b4+b4")
+        sh.gate_proj.data, sh.up_proj.data, sh.down_proj.data = gu[: gu.shape[0] // 2], gu[gu.shape[0] // 2 :], dn
+        assert I * mlp.cfg.n_shared_experts == gu.shape[0] // 2
+
+    def project(self, hidden, embeds, positions):
+        return self.bf16(super().project(hidden, embeds, positions))
+
+    def latent(self, x, positions):
+        from models.experimental.hy4_preview.fused.model.tests.test_control_rows import store
+        from models.experimental.hy4_preview.reference.attention import rms_norm, rope_cos_sin
+
+        a = self.bf16(rms_norm(x, self.input_layernorm, self.cfg.decoder.norm_eps))
+        cos, sin = rope_cos_sin(positions, self.self_attn.cfg)
+        q_resid, k_pass, k_rope = self.self_attn.latent(a, cos, sin)
+        row = store(torch.cat([k_pass, k_rope], dim=-1).float(), "near")
+        return a, q_resid, torch.cat([row, self.indexer.keys(a, cos, sin)], dim=-1), cos, sin
+
+    def finish(self, x, attn_out, record=None):
+        from models.experimental.hy4_preview.reference.attention import rms_norm
+
+        a = x + self.bf16(attn_out)
+        m_in = self.bf16(rms_norm(a, self.post_attention_layernorm, self.cfg.decoder.norm_eps))
+        weights, indices = self.mlp.route(m_in)
+        m = self.mlp.routed(m_in, self.mlp.dense_weights(weights, indices).to(m_in.dtype)) + self.mlp.shared(m_in)
+        if record is not None:
+            record.update(mlp_in=m_in, router_weights=weights, router_indices=indices)
+        return self.bf16(rms_norm(a + self.bf16(m), self.final_layernorm, self.cfg.norm_eps))
+
+
 def top_margin(out, head, chunk=256):
     """(greedy ids [R], top-1 margin [R]) of lm_head(out)."""
     ids, margins = [], []
@@ -141,12 +200,18 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--depth", type=int, default=3)
     ap.add_argument("--threads", type=int, default=16)
+    ap.add_argument("--formats", default="fp32", choices=("fp32", "device"))
+    ap.add_argument("--compare", default=None, help="a directory of fp32 files: the drafts of this run against them")
     ap.add_argument("recordings", nargs="+", help="<name>=<seq.pt>")
     args = ap.parse_args()
     torch.set_num_threads(args.threads)
     os.makedirs(args.out, exist_ok=True)
     t0 = time.perf_counter()
-    layer = SelMTP.from_checkpoint()
+    layer = (DeviceFormats if args.formats == "device" else SelMTP).from_checkpoint()
+    if args.formats == "device":
+        t1 = time.perf_counter()
+        layer.convert_experts(args.threads)
+        print(f"HY4_G50D control: the experts as BFP4 terms in {time.perf_counter() - t1:.0f} s", flush=True)
     emb, head = hf_harness.checkpoint_tensors(["model.embed_tokens.weight", "lm_head.weight"], None, None)
     head = head.float()
     print(f"HY4_G50D reference: the layer, the embedding and the head loaded in {time.perf_counter() - t0:.0f} s", flush=True)
@@ -161,6 +226,27 @@ def main():
             f"{[round(float((a >= j).float().mean()), 3) for j in (1, 2, 3)]} ({time.perf_counter() - t1:.0f} s)",
             flush=True,
         )
+        if args.compare:
+            ref = torch.load(os.path.join(args.compare, f"{name}.pt"), weights_only=False)
+            N, S = ref["prompt_len"], ref["d1"].numel()
+            same = res["d1"] == ref["d1"]
+            wrong = (~same).nonzero().flatten()
+            margin = ref["margin1"]
+            bins = [(0, 0.5), (0.5, 2), (2, 5), (5, 1e9)]
+            by = [(int(((margin >= lo) & (margin < hi) & same).sum()), int(((margin >= lo) & (margin < hi)).sum())) for lo, hi in bins]
+            eq = [int((res["drafts"][:, : j + 1] == ref["drafts"][:, : j + 1]).all(dim=1).sum()) for j in range(args.depth)]
+            pccs = torch.nn.functional.cosine_similarity(
+                res["out"].float() - res["out"].float().mean(-1, keepdim=True), ref["out"].float() - ref["out"].float().mean(-1, keepdim=True), dim=-1
+            )
+            A = lambda acc: [round(float(acc.clamp(max=j).float().mean()), 3) for j in range(1, args.depth + 1)]
+            print(
+                f"HY4_G50D control {name} [{args.formats}] against fp32: draft 1 equal on {int(same.sum())} of {S} positions "
+                f"({int(same[N - 1 :].sum())} of {S - N + 1} decode rows); by the fp32 top-1 margin (below 0.5, 0.5 to 2, 2 to 5, above 5) "
+                f"{by}; the largest fp32 margin where they differ {float(margin[wrong].max()) if wrong.numel() else 0.0:.3f}; drafts "
+                f"1 / 1-2 / 1-3 equal at {eq} of {ref['anchors'].numel()} anchors; A_1 / A_2 / A_3 {A(res['accepted'])} against fp32 "
+                f"{A(ref['accepted'])}; the layer's output pcc min {float(pccs.min()):.5f} mean {float(pccs.mean()):.5f}",
+                flush=True,
+            )
 
 
 if __name__ == "__main__":
