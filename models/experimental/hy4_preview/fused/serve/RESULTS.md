@@ -830,3 +830,20 @@ for the board before the run: 20.0 / 20.7 / 24.0). Built in 557 s (09:12 to 09:2
   told to stop and its teardown reported "Device 0: Timeout (120000 ms) waiting for physical cores to finish: 15-3,
   15-2". The board is down (goal50/engine/NOTES.md 09:29 has what ran before it and what differs from the two
   AgentX runs that completed on the same client trajectories).
+
+### 11.7 The timeout of 11.6 read from the code and the logs (CPU; `goal50/engine/HANG_r2.md`)
+- The pass that did not return: the 62nd of the client's seventh warm-up request (positions [249,856, 253,952) of a
+  433,790-token prompt): a full chunk, no padding, no fork, nothing copied in. The same prompt's same pass completed
+  in g50_ax2 and in g50e_L78_agentx (the client's seven warm-up prompts are the same in all three runs), and the
+  sixth request had passed that position in the same process.
+- DRAM: no overlap in any of the three runs, and none can come from a smaller decode range or a larger pool: the
+  pool is allocated before the stack's capture and the range is held by the ballast during it; the decode side is
+  allocated with every other free block plugged ("outside the range: {}" in all three logs); the capture had the
+  same free DRAM in all three (1,740 to 1,748 MiB, the largest block 1,488 to 1,495; its tensors 366 to 671 MB).
+  `PrefillDecodeModel` now asserts it at every build (`work_area_check`: no buffer allocated after the capture lies
+  in the DRAM that was free at the capture).
+- `prefill_first` is the one difference that changes the order of programs: the hung pass was the 281st pass +
+  restore in a row with no decode pass between (106 at most in the runs that completed). No reader of the state
+  that this leaves different is known.
+- Cause: not established (an address overlap and the chunk are ruled out; left are `prefill_first`'s long run of
+  passes and an intermittent fault: one such timeout in about 1,850 passes today).
