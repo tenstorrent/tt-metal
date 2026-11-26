@@ -517,7 +517,7 @@ ttnn::device_operation::ProgramArtifacts PaddedSliceTileProgramFactory::create_p
     };
 
     // ---- Kernels ----
-    // The Metal 2.0 fork of sliding_window/halo's pack_untilize compute kernel. Its binding and argument
+    // The Metal 2.0 pack_untilize compute kernel (moved here from halo). Its binding and argument
     // names (dfb::src, dfb::out0, tiles_per_row, block_size, total_blocks) are the fork's interface,
     // inherited here. The kernel packs alternate blocks into dfb::out0 / dfb::out1; without the fork's
     // SEPARATE_OUT1 define both names are the one untilized DFB, as this factory always configured it.
@@ -526,7 +526,7 @@ ttnn::device_operation::ProgramArtifacts PaddedSliceTileProgramFactory::create_p
     // 16-bit double-buffered Dest.
     KernelSpec untilize_compute_kernel{
         .unique_id = COMPUTE,
-        .source = "ttnn/cpp/ttnn/operations/sliding_window/halo/device/kernels/compute/pack_untilize_metal2.cpp",
+        .source = "ttnn/cpp/ttnn/operations/experimental/padded_slice/device/kernels/compute/pack_untilize_metal2.cpp",
         .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
         .dfb_bindings =
             {
