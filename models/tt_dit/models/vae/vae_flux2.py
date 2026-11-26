@@ -12,7 +12,7 @@ import torch
 
 import ttnn
 
-from ...layers.conv2d import configure_conv2d, warm_fixed_slice_flatten
+from ...layers.conv2d import configure_conv2d, warm_dram_slice_flatten, warm_fixed_slice_flatten
 from ...layers.linear import Linear
 from ...layers.module import Module, ModuleList, Parameter
 from ...parallel.config import Flux2VaeParallelConfig
@@ -145,6 +145,9 @@ class Flux2VaeDecoder(Module):
         configure_conv2d(self.up_blocks[1].upsampler, dram_slice_area=128 * 256)
         configure_conv2d(self.up_blocks[2].resnets[0].conv1, dram_slice_area=128 * 256)
         configure_conv2d(self.conv_out, dram_slice_area=(512 + 64) * 256)
+        # The sliced convs end with a tiled reshape at every width per chip that is not whole tiles, which the
+        # warm size (1024x1024) does not have at any level.
+        warm_dram_slice_flatten(ctx.device)
         # Fixed 2D slices for every conv, which supersede the slicing above: each conv then runs as slices of one
         # output size per level at every image size, and adds no program-cache entries at a new size. Their
         # flatten's entries are built here, one per channel count, as the warm size never runs it.
