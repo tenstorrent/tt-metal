@@ -37,12 +37,14 @@ SENDER, LW, LE, LO = (6, 9), (6, 0), (6, 1), (6, 2)
 GROUP = [(5, g) for g in range(8)]
 RECT = ((5, 0), (6, 9))  # the arena's cores, one range: shard index = (y - 0) * 2 + (x - 5)
 PIECE = 2 * 17 * 512  # 17,408
-SLOTS = 9
-# sender core: 9 staging slots | 8 stage-2 slots. Group core: east, west, column piece | the column landing (two
+# (the layer's sender core has room for 4 slots beside the 8 stage-2 slots and X5's staging: the default here)
+SLOTS = int(os.environ.get("HY4_X4Q_SLOTS", "4"))
+assert 3 <= SLOTS <= 9
+# sender core: the staging slots | 8 stage-2 slots. Group core: east, west, column piece | the column landing (two
 # pieces). (6, 0), (6, 1): 8 pieces; (6, 2): one. Every core: the words at A_W
 A_SLOTS, A_STAGE2 = 0, SLOTS * PIECE
 A_OUT, A_COL_LAND = 0, 3 * PIECE
-A_W = (SLOTS + 8) * PIECE  # 295,936
+A_W = (9 + 8) * PIECE  # 295,936
 A_PARSE = A_W + 1024
 ARENA = 303_104
 # words (uint32 index from A_W). Sender core: ready, served, status, 4 stamps, 8 stage-1 counts, 8 stage-2 counts,

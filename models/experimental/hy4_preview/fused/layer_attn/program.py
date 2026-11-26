@@ -1324,6 +1324,7 @@ class AttnLayer:
                 Sender.bit(op_x3),
             ],
             named_ct=[("cb_land", CB_LAND), ("cb_sum", CB_SUM), ("land_pages", land_pages)],
+            defines=[("HY4A_LANE_FOLD", "1")] if self.lane_fold else [],
         )
         hub_set = tp.core_set([QUERY_HUB])
         land = ttnn.cb_descriptor_from_sharded_tensor(
