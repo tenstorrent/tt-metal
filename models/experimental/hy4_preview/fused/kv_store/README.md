@@ -32,6 +32,9 @@ trace. `engine.py` `Engine` (the store's own class of 2026-11-20, prefill side o
 Measured on the board (M), 6 layers, 32 chips, traced, experts tp8g4 (logs `g50e_tables_L6`, `g50e_tables_L6_frames`,
 `g50e_engine_L6`; 78 layers: `serve/RESULTS.md` section 10):
 
+- NOTE: the runs of this list before 07:17 UTC compared table bindings with each other and all carried the
+  scan-rank error named under "Not done"; they were repeated with the shim (logs `g50e_m2_*`), and the form
+  with tables then equals the model WITHOUT tables and the in-place model bit for bit.
 - `DecodeModel(tables=True)`: 8 conversations in place (identity tables) / on frames elsewhere in the pool, the
   second frame below the first for half of them / continued on OTHER rows / with two rows unbound: tokens equal and
   logits equal in every bit, for the slot-major store and for the frame-major latent store (which also equals the
@@ -279,6 +282,12 @@ Unchanged from the study except where marked.
 
 State 2026-11-26 (the list of 2026-11-20 is answered in the section at the top, except its last item).
 
+- `Stack.selection_programs` / `Stack._selection_chip` (model/program.py) give the scan a layer's `slots` and no
+  `rank`; with frame tables the key reader's slot step is `geometry.slot_bytes(rank)`, so every full-indexer layer
+  would scan the FIRST one's keys (found on the board 2026-11-26: workbench + pool against the in-place model above
+  2,048 positions of context; `serve/RESULTS.md` 10.5). Until the Stack passes `rank=state.rank`,
+  `DecodeModel(tables=True)` carries a declared shim (`_scan_rank_from_slots`: the rank from the slots). With it:
+  tables = no tables and workbench + pool = in-place, bit for bit.
 - The key store frame-exact: it is 8 slots of the longest conversation because `Stack.set_indexer` and `Scan`
   take the scan's stripe rows and the slot count from the tensor's shape; a pool of F frames therefore carries
   8 M key frames and F <= 8 M (535 MiB of keys for 754 frames at M = 96; the cap bites only below M = F / 8).

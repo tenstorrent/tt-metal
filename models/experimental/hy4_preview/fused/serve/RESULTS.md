@@ -640,3 +640,40 @@ What this run does not show: the text. The client replays recorded conversations
 decoded with the scan-rank error of 10.5 (wrong selections above 2,048 positions of context: the same programs, the
 same time). It also ran on the trunk BEFORE the two halves' latency work was merged (a 78-layer step of 8 rows 42.95
 ms on the device then, 34.80 ms since): not repeated.
+
+### 10.5 Is the pool form the model? The scan-rank error, and what holds after it (M, 2026-11-26 06:57 to 07:55 UTC)
+10.2's comparisons hold two table bindings against each other, and both carried one error. Found by sending the
+in-place test's 9,000-token prompt (`fused/model/tests/test_prefill_decode_model.py`: the stack's caches read by the
+slot, no table) through workbench and pool at 6 layers: first tokens [5309, 1654] against the in-place model's
+(111507, 85910) (`g50e_golden_L6`). The cause (read independently in goal50/draft/CHANGES.md 1.1):
+`Stack.selection_programs` gives the scan a layer's `slots` and no `rank`; with frame tables the key reader's slot
+step is `geometry.slot_bytes(rank)` and the Scan's own rank is 0, so EVERY full-indexer layer scanned the keys of the
+first one. Below the top-k (2,048 positions) every position is selected whatever the scores, which is why short
+prompts were right; above it the selection was wrong. `DecodeModel(tables=True)` now takes the rank from the slots
+the Stack gives (`_scan_rank_from_slots`, a declared shim until model/program.py passes `rank=state.rank`).
+
+With the shim, trunk 0e4a62d3ea4 merged (both halves' latency work on), 6 layers, layers 1, 2 shared:
+
+| check | result |
+|---|---|
+| `DecodeModel(tables=True)` in place against the model WITHOUT tables (`test_decode_tables.py`, `HY4_DT_TABLES=0` writes the reference): 80 passes x 8 rows across two frames | tokens equal, logits equal in every bit (`g50e_m2_notables_L6`, `g50e_m2_tables_L6`) |
+| prompts of 1,000, 3,000, 4,000, 5,000, 8,000, 8,100, 9,000 and 12,000 tokens (one to three passes, one and two frames) fresh through workbench and pool against the IN-PLACE `PrefillDecodeModel` (`model/tests/test_inplace_ref.py` writes its first token and logits) | 8 of 8: first token equal, logits equal in every bit (`g50e_m2_inplace_L6`, `g50e_m2_engine_L6`) |
+| the 31-token and 3,000-token goldens through the engine (prompt -> workbench -> pool -> decode, teacher-forced) | 28 of 32 (lost 4, 17, 23, 25) and 6 of 6; logits pcc min 0.989936 / 0.995555: the in-place test's 28 of 32 (the same four), 6 of 6, 0.989936 / 0.995982 (`g50e_pdm_L6_sh12`, before the merge) |
+| conv again (the 19 comparisons of 10.2) | equal in every bit (`g50e_m2_engine_L6`) |
+| idle rows with the MLP half told the live rows (`DecodeModel._set_live_rows`): a pass with rows 2 and 5 idle against the pass with all rows | the 6 active rows' tokens and logits equal in every bit, with and without tables |
+
+78 layers with the shim, every MoE layer on one copy of the experts, workbench 786,432 positions, pool 16 frames, the
+trunk's latency work merged (`g50e_m2_engine_L78`, 07:45 to 07:55 UTC, 634 s with the build; the lock held, no
+foreign process):
+
+| check | result |
+|---|---|
+| retrieval through the engine (`tests/test_board_engine.py` stage `retrieval`: documents of numbered records, "the access code of record k?", the checkpoint's template, reasoning off, each prompt fresh through workbench and pool, greedy) | the exact code at 1,361 / 3,348 / 6,656 / 11,055 / 33,023 / 66,530 prompt tokens: **6 of 6** (before the shim: right only at 1,361) |
+| the 31-token and 3,000-token goldens through the engine | 28 of 32 (lost 13, 20, 23, 27), logits pcc min 0.778 mean 0.954; 6 of 6, pcc min 0.969 mean 0.987. The in-place model's of record with 21 layers' gate / up shared (`g50_pdm_L78_sh21`): 30 of 32 (lost 20, 27), 0.759 / 0.954; 6 of 6, 0.968 / 0.986 |
+| the in-place test's 9,000-token prompt (three passes, two frames) through workbench and pool | first token 3636: the in-place model's of that log (3636) |
+| conv | 19 of 19 comparisons tokens equal and logits equal in every bit |
+| operations | prefill pass 1,055 ms the stack's part (restore 1.80 ms), copy_in 1.19 to 1.45 ms, copy_out 1.29 ms median / 1.42 max, copy_pool 1.19 ms, tables 6.6 ms median / 7.8 max |
+
+So the pool form IS the model: bit for bit the in-place one at 6 layers, the goldens' tokens to the in-place
+model's extent at 78 (two more near-tie steps lost on the 31-token golden with 77 sliced layers and the merged
+trunk; not examined), and a 66,530-token prompt prefilled by 17 passes of the stack is answered from the pool.

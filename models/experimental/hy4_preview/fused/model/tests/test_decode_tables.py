@@ -263,3 +263,58 @@ def test_tables(mesh_device):
         assert all(v for _, v in ok), ok
     finally:
         model.close()
+
+
+@TD.galaxy
+@pytest.mark.timeout(0)
+def test_live_rows_word(mesh_device):
+    """DecodeModel._set_live_rows: the MLP half's live-row word exists as a tensor the host writes, it is written
+    when the set of active rows changes (not for the first step nor the step that is captured), and the rows that
+    stay active get the tokens and logits they get with every row live."""
+    model = DecodeModel(mesh_device, layers=TD.LAYERS, max_positions=fr.FRAME_TOKENS, trace=TD.TRACE, keep_logits=True, mlp_split=TD.SPLIT)
+    try:
+        words = model.live_row_tensors()
+        assert words, "the MoE layers' MlpLayer has no row-mask word of its own (row_mask off, or the caller's buffer)"
+        every = (1 << ROWS) - 1
+        gen = torch.Generator().manual_seed(5)
+        toks = torch.randint(0, model.vocab, (6, ROWS), generator=gen).tolist()
+        seen = []
+        for j in range(3):  # (the first step, the captured step, a replay: all rows)
+            model.step([toks[j][r] if j else toks[j][r] for r in range(ROWS)], [j] * ROWS)
+            seen.append(model._rows_mask)
+        assert seen == [every] * 3, seen
+        full = model.step(toks[3], [3] * ROWS)
+        full_logits = None if is_mock() else model.read_logits().clone()
+        live = [0, 2, 5]
+        for r in range(ROWS):
+            model.reset_row(r, keep=3)
+        part = model.step([toks[3][r] if r in live else None for r in range(ROWS)], [3] * ROWS)
+        assert model._rows_mask == sum(1 << r for r in live), hex(model._rows_mask)
+        ok = True
+        if not is_mock():
+            part_logits = model.read_logits()
+            ok = all(part[r] == full[r] and torch.equal(part_logits[r], full_logits[r]) for r in live)
+            assert not model.status(), model.status()
+        model.step([toks[4][r] if r in live else None for r in range(ROWS)], [4 if r in live else 0 for r in range(ROWS)])
+        assert model._rows_mask == sum(1 << r for r in live)  # (the same set: no write)
+        # the pass on the DEVICE (the step's trace replayed 20 times back to back, one synchronize; the inputs as the
+        # last step left them): 8 live rows, 4, 8 again
+        device_ms = {}
+        if not is_mock() and model.trace_id is not None:
+            from models.experimental.hy4_preview.fused.common import tracing
+
+            for name, rows in (("8 rows", range(ROWS)), ("4 rows", (0, 2, 4, 6)), ("8 rows again", range(ROWS))):
+                for r in range(ROWS):
+                    model.reset_row(r, keep=min(model.next_position(r), 5))
+                    model._next[r] = 5
+                model.step([toks[5][r] if r in rows else None for r in range(ROWS)], [5 if r in rows else 0 for r in range(ROWS)])
+                device_ms[name] = round(min(tracing.replay_ms(mesh_device, model.trace_id, 20) for _ in range(3)), 3)
+            assert not model.status(), model.status()
+        logger.info(
+            f"HY4_DT live rows [{TD.LAYERS} layers]: {len(words)} mask word(s); all rows for the first three steps; rows {live} "
+            f"live: word {model._rows_mask:#04x}, their tokens and logits equal to the pass with every row live: {ok}; the step "
+            f"on the device, ms a replay (20 back to back, the best of 3): {device_ms or 'not measured'}"
+        )
+        assert ok
+    finally:
+        model.close()
