@@ -24,6 +24,8 @@ buffer, the gather of the 32 shares to the root (the MLP half's transport), the 
 
 from __future__ import annotations
 
+import os
+
 import torch
 
 from models.experimental.hy4_preview.fused.mtp import weights as W
@@ -94,8 +96,9 @@ def hidden_program(device, weights: torch.Tensor, fmt="bfp8", terms=1, **kw):
 # ---------------------------------------------------------------------------------------------------------------
 # The block input on the device: four programs behind the verify pass's HEAD, every kernel an existing one
 # ---------------------------------------------------------------------------------------------------------------
-R_CONST = 1.997  # the mean 1 / RMS of the final normed hidden over the recordings' 6,802 rows (std 0.32): the first
-# form's scalar for every row (host control: A_1 0.863 against 0.872 with the row's own)
+R_CONST = float(os.environ.get("HY4_MTP_R_CONST", "1.997"))  # the mean 1 / RMS of the final normed hidden over the
+# recordings' 6,802 rows (std 0.32): the first form's scalar for every row (host control: A_1 0.863 against 0.872 with
+# the row's own). HY4_MTP_R_CONST: another trunk's (tests: 1.416 behind the 6-layer one, host_reference --prompt-rows 6)
 # the draft steps' scalars: a step's hidden is the layer's OWN output (its final_layernorm's), whose 1 / RMS is another:
 # the means over the recordings' 1,012 anchors, step 1 and step 2 (host control g50d_mtp_control_const_steps: A_2 /
 # A_3 1.585 / 2.171 with them, 1.575 / 2.122 with R_CONST at every step, 1.606 / 2.197 with the row's own scalar)
@@ -226,7 +229,10 @@ class DeviceBlockInput:
         cores = order[: len(units)]
         stream = lambda value: P.mesh_stream(
             mesh,
-            [P.host_shard(P.unit_stream(hidden_units(parts.hidden_weights(c) * value), fmt), fmt) for c in range(chips)],
+            [
+                P.host_shard(P.unit_stream(hidden_units(parts.hidden_weights(c) * value), fmt), fmt)
+                for c in range(chips)
+            ],
         )
         self.weights = [stream(v) for v in (self.scale,) + self.step_scales]  # the fill's, the steps'
         x_base = st.a.at(HUB_X)
