@@ -353,6 +353,8 @@ def identity(name, st):
     kind = name.split("[")[0]
     if "[" not in name:
         return (kind,)
+    if kind in ("scan0", "scan1", "merge0", "merge1"):  # (16 rows: one program, a block's runtime arguments)
+        return (kind[:-1],)
     state = next(s for s in st.layers if str(s.key) == name.split("[")[1][:-1])
     if kind == "p1":
         return (kind, state.full, state is st.layers[0])
@@ -393,23 +395,34 @@ def test_launch_ring(monkeypatch):
         seen.append((state["names"].pop(0), total, parts, coord, core, ks, groups, fresh, loose))
         return out
 
-    model = DM.DecodeModel.open(layers=TD.LAYERS, max_positions=16_384, check_every=0, mlp_split=TD.SPLIT)
+    # HY4_RING_ROWS=16: the 16-row model's pass (DecodeModel(rows=16))
+    n_rows = int(os.environ.get("HY4_RING_ROWS", str(ROWS)))
+    model = DM.DecodeModel.open(
+        layers=TD.LAYERS,
+        max_positions=16_384,
+        check_every=0,
+        mlp_split=TD.SPLIT,
+        **({} if n_rows == ROWS else {"rows": n_rows}),
+    )
     try:
         monkeypatch.setattr(ttnn.experimental, "prepare_generic_op", wrapped)
         st = model.st
         view = ttnn.get_memory_view(model.mesh, ttnn.BufferType.L1)
         l1 = (view.total_bytes_per_bank, view.total_bytes_allocated_per_bank)
-        model.programs = st.step_programs(first_post=True, last_post=False)
+        if n_rows == ROWS:
+            model.programs = st.step_programs(first_post=True, last_post=False)
+        else:
+            model.programs = st.step_programs16(first_post=True)
         ins = ["IN", "INb"] if getattr(model.ein, "sharded", False) else ["IN"]  # (the sharded table: two programs)
         state["names"] = ins + [name for name, _, _ in model.programs] + ["HEAD"]
-        model._inputs([1] * ROWS, [0] * ROWS)
+        model._inputs([1] * n_rows, [0] * n_rows)
         model._launch()
         assert not state["names"], state["names"]
         ids = {name: identity(name, st) for name in ins + ["HEAD"] + [n for n, _, _ in model.programs]}
         full78 = [n for n in range(78) if DM.PP.is_full(n)]
     finally:
         model.close()
-    label = f"launch ring [{TD.LAYERS} layers, experts {TD.SPLIT}, ring {RING} B]"
+    label = f"launch ring [{TD.LAYERS} layers, experts {TD.SPLIT}, ring {RING} B{'' if n_rows == ROWS else f', {n_rows} rows'}]"
     # (a program's sizes: those of its first launch, the one whose kernels were compiled)
     size_of = {}
     for name, _, parts, *_ in seen:
@@ -478,8 +491,13 @@ def test_launch_ring(monkeypatch):
         names, long = list(ins), [((n,), *size_of[(n,)]) for n in ins]
         for n in range(78):
             full = n in full78
-            chain = [("p1", full, n == 0)] + ([("scan",), ("merge",), ("cut",)] if full else [])
-            chain += [("p2", full), ("mlp", n == 0)]
+            if n_rows == ROWS:
+                chain = [("p1", full, n == 0)] + ([("scan",), ("merge",), ("cut",)] if full else [])
+                chain += [("p2", full), ("mlp", n == 0)]
+            else:  # (16 rows: the selection chain once per block of 8 rows; layer 0's dense program on each site)
+                chain = [("p1", full, n == 0)]
+                chain += [("scan",), ("merge",), ("scan",), ("merge",), ("cut",)] if full else []
+                chain += [("p2", full), ("mlp", n == 0)] + ([("mlp2",)] if n == 0 else [])
             for pid in chain:
                 names.append(f"{pid[0]}[{n}]")
                 long.append((pid, *size_of[pid]))
