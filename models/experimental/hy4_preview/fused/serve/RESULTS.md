@@ -847,3 +847,30 @@ for the board before the run: 20.0 / 20.7 / 24.0). Built in 557 s (09:12 to 09:2
   that this leaves different is known.
 - Cause: not established (an address overlap and the chunk are ruled out; left are `prefill_first`'s long run of
   passes and an intermittent fault: one such timeout in about 1,850 passes today).
+
+### 11.8 The run of record, round three (M; log `g50e_serve_r3`, run `serve_runs/g50e_r3_agentx`, 09:54 to 10:29 UTC)
+The configuration that completed in g50_ax2 (78 layers, 45 shared layers, policy 1 prefill : 4 decode, 8 users, ci,
+`MAX_CONTEXT=786432`) with ONE change, the decode range sized from use (`reserve_gb="use"`: pool 372 frames =
+3,047,424 positions instead of 319). At the build: "none of the 520 buffers allocated since [the capture] lies in
+[the DRAM free at the capture]". The server held the board 35 minutes (build 604 s, requests 63 s, the client 24
+minutes) and closed cleanly.
+
+- Before the client, through the OpenAI interface: the 66,530-token prompt answered RIGHT (`violet-onyx-9896`,
+  first token after 15.6 s), its second turn RIGHT (`kelp-ember-5683`, 0.91 s); 8 and 12 conversations at once
+  served without an error.
+- AgentX, 900 s of benchmark, client exit 0, no failed request:
+
+| | g50e_r3_agentx | g50_ax2 | the requirement |
+|---|---|---|---|
+| per user avg / p50 / p90, tokens/s | **19.0 / 19.7 / 24.2** | 18.9 / 19.5 / 24.5 | 50 |
+| tokens/s in all; requests | 59.6; 108 | 59.6; 108 | |
+| TTFT avg / p50 / p90 | 2.5 / 1.9 / 4.8 s | 2.5 / 1.4 / 5.0 s | |
+| ITL avg / p50 | 61.2 / 50.7 ms | 61.6 / 51.4 ms | |
+| profiling phase: prefill / decode share of the wall | 19.5 % (194 passes, 905 ms) / 80.0 % (18,102 passes, 39.8 ms, 3.59 rows) | 19.7 % / 79.8 % (39.5 ms, 3.55 rows) | |
+| a request's stall in its decode period | 21.4 ms a token (11.0 p50) | 22.0 (12.0 p50) | |
+| the store at the end | 2.77 M of 3.05 M positions, no eviction | 2.54 M of 2.61 M | |
+
+  (`goal50/engine/r3/g50e_r3_analysis.json`.) The figure is g50_ax2's, as it should be: the same passes at the
+  same costs; what the run adds is the text checked on the same server, 9 % of room in the store instead of 3 %,
+  and the whole client run on the range sized from use without a fault (about 700 prefill passes, the seventh
+  warm-up request's 62nd among them).
