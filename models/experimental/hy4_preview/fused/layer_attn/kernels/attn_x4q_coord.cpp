@@ -20,7 +20,11 @@
 //
 // Stage 1's pieces lie on the 8 group cores (three per core: east, west, column) once the group's count word here
 // has reached `need1`; the coordinator pulls each into one of `slots` staging slots that it uses in turn (a slot is
-// free again when the sender has reported the hand-over that used it as served) and hands it over. Stage 2's pieces
+// free again when the sender has reported the hand-over that used it as served) and hands it over. It pulls AHEAD:
+// up to two pieces of the E op and of the W op lie ready in slots while the one before them is on the link, so a
+// hand-over follows the served bit at once (the first form pulled after the served bit: 17.3 us for a row's 2 x 139
+// KB, log g50a_x4q_send_row4, one piece every 2.1 us on a link that takes 1.4); the pulls are not waited for (the
+// loop goes on while they land). Stage 2's pieces
 // are written by their merge cores straight into fixed staging slots (slot g: group g; slot `own`: the opposite
 // piece) and counted in the stage-2 word of that slot; a column op's second hand-over is made when its first has
 // been served. One op has one hand-over open at a time (the sender's rule); different ops are open side by side,
@@ -36,7 +40,11 @@
 // per stage-2 slot), piece bytes, staging slots address, number of slots, stage-2 staging address, own group, the
 // east / west / column piece's address on a group core, E op, W op, opposite op (0xFFFF: none), per group its column
 // op (0xFFFF: none), per stage-2 slot the count it needs, per group its core (NoC x | y << 16), then the 8 groups in
-// the order their stage-1 pieces are handed over.
+// the order their stage-1 pieces are handed over; then: the slots of the first region, the offset of the second
+// region from the first (the slots are two runs of the sender core's arena: X5's staging, which nothing writes
+// before ctx, and the run in front of the stage-2 slots), a core to tell when every stage-1 hand-over has been
+// served (NoC x | y << 16; 0xFFFFFFFF: none) and the address of its word (+ 1: the post hub, which may then let the
+// reduce's partial into X5's staging).
 
 #include <cstdint>
 
@@ -68,17 +76,39 @@ void kernel_main() {
     const uint32_t stage2 = get_arg_val<uint32_t>(11);
     const uint32_t own = get_arg_val<uint32_t>(12);
     constexpr uint32_t SRC = 13, E_OP = 16, W_OP = 17, OPP_OP = 18, COL_OPS = 19, NEED2 = 27, CORES = 35, ORDER = 43;
+    constexpr uint32_t REGION = 51, TELL = 53;
+    constexpr uint32_t LANES = 3, COLUMN = 2, AHEAD = 2, QUEUE = 4, BATCH = 4;
     const uint32_t lane_op[2] = {get_arg_val<uint32_t>(E_OP), get_arg_val<uint32_t>(W_OP)};
     const uint32_t opp_op = get_arg_val<uint32_t>(OPP_OP);
+    const uint32_t first_slots = get_arg_val<uint32_t>(REGION);
+    const uint32_t second_offset = get_arg_val<uint32_t>(REGION + 1);
 
     stamps[0] = get_timestamp_32b();
     volatile tt_l1_ptr uint32_t* served = at(served_address);
     served[0] = 0;
 
-    uint32_t total = (lane_op[0] != NONE ? GROUPS : 0) + (lane_op[1] != NONE ? GROUPS : 0) + (opp_op != NONE ? 1 : 0);
+    uint32_t stage1_total = (lane_op[0] != NONE ? GROUPS : 0) + (lane_op[1] != NONE ? GROUPS : 0);
+    uint32_t total = opp_op != NONE ? 1 : 0;
     for (uint32_t g = 0; g < GROUPS; ++g) {
-        total += get_arg_val<uint32_t>(COL_OPS + g) != NONE && g != own ? 2 : 0;
+        const bool has = get_arg_val<uint32_t>(COL_OPS + g) != NONE && g != own;
+        stage1_total += has ? 1 : 0;
+        total += has ? 1 : 0;
     }
+    total += stage1_total;
+
+    // the slot's offset from the ops' staging address
+    auto slot_offset = [&](uint32_t slot) {
+        return slot < first_slots ? slot * piece : second_offset + (slot - first_slots) * piece;
+    };
+    struct Piece {
+        uint32_t op, landing, slot;
+    };
+    Piece queue[LANES][QUEUE];  // pulled, not yet handed over (in the order they were pulled)
+    uint32_t queued[LANES] = {0, 0, 0};
+    Piece flying[BATCH];  // their pulls are on the NoC
+    uint32_t flying_lane[BATCH];
+    uint32_t in_flight = 0;
+    uint32_t ahead[LANES] = {0, 0, 0};  // queued or in flight, per lane
 
     bool open[MAX_OPS] = {false};  // handed over, its served bit not yet seen and taken off
     uint32_t slot_of[MAX_OPS];     // the staging slot the op's open hand-over uses (NONE: a stage-2 slot)
@@ -87,10 +117,11 @@ void kernel_main() {
     }
     uint32_t free_slots = num_slots >= 32 ? 0xFFFFFFFFu : ((1u << num_slots) - 1u);
     uint32_t ready1 = 0;          // groups whose stage-1 pieces are on their core
-    uint32_t lane_next[2] = {0};  // the E / W op's next piece, as an index of the order
-    uint32_t col_next = 0;        // the next group of the order whose column piece is to go
+    uint32_t lane_next[2] = {0};  // the E / W op's next piece to pull, as an index of the order
+    uint32_t col_next = 0;        // the next group of the order whose column piece is to be pulled
     uint32_t sent1 = 0, sent2 = 0;
-    uint32_t made = 0, closed = 0;
+    uint32_t made = 0, closed = 0, closed1 = 0;
+    bool told = false;
 
     auto hand_over = [&](uint32_t op, uint32_t landing_offset, uint32_t staging_offset, uint32_t slot) {
         volatile tt_l1_ptr uint32_t* words = at(table + 16 * op);
@@ -108,10 +139,18 @@ void kernel_main() {
             stamps[2] = get_timestamp_32b();
         }
     };
-    auto pull = [&](uint32_t g, uint32_t kind, uint32_t slot) {
+    auto pull = [&](uint32_t lane, uint32_t g, uint32_t op, uint32_t landing) {
+        const uint32_t slot = __builtin_ctz(free_slots);
+        free_slots &= ~(1u << slot);
         const uint32_t core = get_arg_val<uint32_t>(CORES + g);
         noc_async_read(
-            get_noc_addr(core & 0xFFFF, core >> 16, get_arg_val<uint32_t>(SRC + kind)), slots + slot * piece, piece);
+            get_noc_addr(core & 0xFFFF, core >> 16, get_arg_val<uint32_t>(SRC + lane)),
+            slots + slot_offset(slot),
+            piece);
+        flying[in_flight] = {op, landing, slot};
+        flying_lane[in_flight] = lane;
+        ++in_flight;
+        ++ahead[lane];
     };
 
     uint32_t polls = 0;
@@ -130,6 +169,7 @@ void kernel_main() {
                     if (slot_of[op] != NONE) {
                         free_slots |= 1u << slot_of[op];
                         slot_of[op] = NONE;
+                        ++closed1;
                     }
                     ++closed;
                 }
@@ -139,6 +179,15 @@ void kernel_main() {
                 noc_async_atomic_barrier();
                 progress = true;
             }
+        }
+        if (!told && closed1 == stage1_total) {
+            // nothing of stage 1 is in a slot any more: X5's staging may be written
+            const uint32_t core = get_arg_val<uint32_t>(TELL);
+            if (core != 0xFFFFFFFFu) {
+                noc_semaphore_inc(get_noc_addr(core & 0xFFFF, core >> 16, get_arg_val<uint32_t>(TELL + 1)), 1);
+                noc_async_atomic_barrier();
+            }
+            told = true;
         }
         // groups whose stage-1 pieces have become complete on their core
         for (uint32_t g = 0; g < GROUPS; ++g) {
@@ -151,49 +200,62 @@ void kernel_main() {
                 progress = true;
             }
         }
-        // stage 1: at most one piece per lane (east, west, column) a pass, pulled side by side
-        struct {
-            uint32_t op, landing, slot;
-        } pulled[3];
-        uint32_t n = 0;
-        for (uint32_t lane = 0; lane < 2; ++lane) {
-            const uint32_t op = lane_op[lane];
-            if (op == NONE || open[op] || lane_next[lane] >= GROUPS || free_slots == 0) {
-                continue;
+        // the pulls that have landed: their pieces are ready to be handed over
+        if (in_flight != 0 && ncrisc_noc_reads_flushed(noc_index)) {
+            for (uint32_t i = 0; i < in_flight; ++i) {
+                const uint32_t lane = flying_lane[i];
+                queue[lane][queued[lane]++] = flying[i];
             }
-            const uint32_t g = get_arg_val<uint32_t>(ORDER + lane_next[lane]) & 7u;
-            if (((ready1 >> g) & 1u) == 0) {
-                continue;
-            }
-            const uint32_t slot = __builtin_ctz(free_slots);
-            free_slots &= ~(1u << slot);
-            pull(g, lane, slot);
-            pulled[n++] = {op, g * piece, slot};
-            ++lane_next[lane];
-        }
-        while (col_next < GROUPS) {
-            const uint32_t g = get_arg_val<uint32_t>(ORDER + col_next) & 7u;
-            const uint32_t op = get_arg_val<uint32_t>(COL_OPS + g);
-            if (op == NONE || g == own) {
-                ++col_next;
-                continue;
-            }
-            if (((ready1 >> g) & 1u) != 0 && free_slots != 0) {
-                const uint32_t slot = __builtin_ctz(free_slots);
-                free_slots &= ~(1u << slot);
-                pull(g, 2, slot);
-                pulled[n++] = {op, 0, slot};
-                sent1 |= 1u << g;
-                ++col_next;
-            }
-            break;
-        }
-        if (n != 0) {
-            noc_async_read_barrier();
-            for (uint32_t i = 0; i < n; ++i) {
-                hand_over(pulled[i].op, pulled[i].landing, pulled[i].slot * piece, pulled[i].slot);
-            }
+            in_flight = 0;
             progress = true;
+        }
+        // stage 1: a lane's oldest piece goes when its op is free (a column piece: its op is, always)
+        for (uint32_t lane = 0; lane < LANES; ++lane) {
+            while (queued[lane] != 0 && !open[queue[lane][0].op]) {
+                const Piece p = queue[lane][0];
+                for (uint32_t i = 1; i < queued[lane]; ++i) {
+                    queue[lane][i - 1] = queue[lane][i];
+                }
+                --queued[lane];
+                --ahead[lane];
+                hand_over(p.op, p.landing, slot_offset(p.slot), p.slot);
+                progress = true;
+            }
+        }
+        // the next pulls, when none is on the NoC: up to AHEAD pieces a lane lie pulled or are being pulled
+        if (in_flight == 0) {
+            for (uint32_t round = 0; round < AHEAD; ++round) {
+                for (uint32_t lane = 0; lane < 2; ++lane) {
+                    const uint32_t op = lane_op[lane];
+                    if (op == NONE || lane_next[lane] >= GROUPS || ahead[lane] > round || free_slots == 0 ||
+                        in_flight == BATCH) {
+                        continue;
+                    }
+                    const uint32_t g = get_arg_val<uint32_t>(ORDER + lane_next[lane]) & 7u;
+                    if (((ready1 >> g) & 1u) == 0) {
+                        continue;
+                    }
+                    pull(lane, g, op, g * piece);
+                    ++lane_next[lane];
+                }
+                while (col_next < GROUPS) {
+                    const uint32_t g = get_arg_val<uint32_t>(ORDER + col_next) & 7u;
+                    const uint32_t op = get_arg_val<uint32_t>(COL_OPS + g);
+                    if (op == NONE || g == own) {
+                        ++col_next;
+                        continue;
+                    }
+                    if (((ready1 >> g) & 1u) != 0 && ahead[COLUMN] <= round && free_slots != 0 && in_flight < BATCH) {
+                        pull(COLUMN, g, op, 0);
+                        sent1 |= 1u << g;
+                        ++col_next;
+                    }
+                    break;
+                }
+            }
+            if (in_flight != 0) {
+                progress = true;
+            }
         }
         // stage 2: the pieces their merge cores have written into the fixed slots
         for (uint32_t g = 0; g < GROUPS; ++g) {
@@ -206,7 +268,16 @@ void kernel_main() {
                 continue;
             }
             const uint32_t need = get_arg_val<uint32_t>(NEED2 + g);
-            if (at(count2 + 4 * g)[0] < need || open[op] || (g != own && ((sent1 >> g) & 1u) == 0)) {
+            // (a column op's second hand-over: after its first has been MADE and served, not only pulled)
+            const bool first_gone = g == own || (((sent1 >> g) & 1u) != 0 && slot_of[op] == NONE);
+            bool waiting = false;
+            for (uint32_t i = 0; i < queued[COLUMN]; ++i) {
+                waiting = waiting || queue[COLUMN][i].op == op;
+            }
+            for (uint32_t i = 0; i < in_flight; ++i) {
+                waiting = waiting || flying[i].op == op;
+            }
+            if (at(count2 + 4 * g)[0] < need || open[op] || !first_gone || waiting) {
                 continue;
             }
             if (need != 0) {

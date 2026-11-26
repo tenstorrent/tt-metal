@@ -218,8 +218,11 @@ X4Q_LW, X4Q_LE, X4Q_LO = (6, 0), (6, 1), (6, 2)  # landings: the west neighbour'
 # was, the column partner's two pieces where the row landing was, the quad's normalised result behind them
 A_X4Q_PIECES, A_X4Q_COL, A_X4Q_FIN = A_M_COL, A_M_ROW, A_M_ROW + 2 * X4Q_PIECE
 A_X4Q_LAND, A_X4Q_LOCAL = 0, 32_768  # (6, 0..3): a landing; a final core's local partial
-X4Q_SLOTS = 4  # sender core: 4 staging slots used in turn, then the 8 stage-2 slots, behind X5's staging
-assert A_COL + (X4Q_SLOTS + 8) * X4Q_PIECE == ARENA_BYTES and A_X4Q_PIECES + 4 * X4Q_PIECE == A_X4Q_COL
+# sender core: 9 staging slots used in turn, 5 in X5's staging (the post hub writes it only when the coordinator has
+# said that stage 1 has left the slots) and 4 behind it, then the 8 stage-2 slots
+X4Q_SLOTS_A, X4Q_SLOTS_B = 5, 4
+assert X4Q_SLOTS_A * X4Q_PIECE <= A_COL and A_COL + (X4Q_SLOTS_B + 8) * X4Q_PIECE == ARENA_BYTES
+assert A_X4Q_PIECES + 4 * X4Q_PIECE == A_X4Q_COL
 W_FIN = 10  # a merge core's word 10 (the post hub alone counts ctx in its own): its quad's result has landed
 W_HAND = 32  # the sender core's hand-over words (collective_sender.cpp HY4_COLLECTIVE_HANDOVERS), 4 per op
 WORDS16 = W_HAND + 4 * 16
@@ -2053,7 +2056,7 @@ class AttnLayer:
                 self.post.done_units(0),
                 self.post.done_address(0),
                 self.at(lay.post_out),
-                len(MERGE),
+                len(MERGE) + int(quad),  # (x4="quad": and the coordinator, when stage 1 has left X5's staging)
                 self.noc_word(PRE_HUB),
                 self.at(lay.pre_out) + P.PRE_GATE * lay.row_tile,
                 P.PRE_GATE_TILES * lay.row_tile,
@@ -2157,7 +2160,7 @@ class AttnLayer:
         if coord != topo.root:
             t.reduce_ops(sender, coord)
         chunk = min(t.chunk, X4Q_PIECE)
-        slots, stage2 = self.at(A_COL), self.at(A_COL + X4Q_SLOTS * X4Q_PIECE)
+        slots, stage2 = self.at(lay.staging), self.at(A_COL + X4Q_SLOTS_B * X4Q_PIECE)
         land = self.at(A_X4Q_LAND)
         op = lambda core, slot, counter, dst, n: sender.op(
             slots, X4Q_PIECE, chunk, core, slot, self.aword(counter), [unicast(dst)], own=False, handovers=n
@@ -2173,13 +2176,14 @@ class AttnLayer:
         rt = ttnn.RuntimeArgs()
         rt[sx][sy] = (
             [ready, self.aword(W_SERVED), self.aword(W_HAND), self.aword(W_ASTATUS), t.word_address(tp.W_STAMP)]
-            + [self.aword(W_CGROUP), L.ROWS, self.aword(0), X4Q_PIECE, slots, X4Q_SLOTS, stage2, r]
+            + [self.aword(W_CGROUP), L.ROWS, self.aword(0), X4Q_PIECE, slots, X4Q_SLOTS_A + X4Q_SLOTS_B, stage2, r]
             + [self.at(A_X4Q_PIECES + k * X4Q_PIECE) for k in (1, 3, 2)]
             + [e_op, w_op, opp_op]
             + [col_ops.get(g, NONE) for g in range(8)]
             + [2 if g == r else 1 for g in range(8)]
             + [noc(m) for m in MERGE]
             + order
+            + [X4Q_SLOTS_A, A_COL - lay.staging, noc(POST_HUB), self.aword(W_CTX)]
         )
         desc.kernels = list(desc.kernels) + [
             self._dm(

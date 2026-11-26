@@ -37,8 +37,8 @@ SENDER, LW, LE, LO = (6, 9), (6, 0), (6, 1), (6, 2)
 GROUP = [(5, g) for g in range(8)]
 RECT = ((5, 0), (6, 9))  # the arena's cores, one range: shard index = (y - 0) * 2 + (x - 5)
 PIECE = 2 * 17 * 512  # 17,408
-# (the layer's sender core has room for 4 slots beside the 8 stage-2 slots and X5's staging: the default here)
-SLOTS = int(os.environ.get("HY4_X4Q_SLOTS", "4"))
+# (the layer's sender core has 9: 5 in X5's staging, which nothing writes before ctx, and 4 in front of the stage-2 slots)
+SLOTS = int(os.environ.get("HY4_X4Q_SLOTS", "9"))
 assert 3 <= SLOTS <= 9
 # sender core: the staging slots | 8 stage-2 slots. Group core: east, west, column piece | the column landing (two
 # pieces). (6, 0), (6, 1): 8 pieces; (6, 2): one. Every core: the words at A_W
@@ -133,6 +133,7 @@ def build(mesh_device, rung, parse_only):
             + [0] * 8
             + [noc(g) for g in GROUP]
             + order_of(r)
+            + [SLOTS, 0, 0xFFFFFFFF, 0]
         )
         dm = lambda source, cores, args, defines: ttnn.KernelDescriptor(
             kernel_source=os.path.join(KERNELS, source),
