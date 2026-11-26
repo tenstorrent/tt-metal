@@ -201,6 +201,18 @@ class SparseMla:
         # HY4_SM_CONV_BATCH=1 in the environment: 4)
         self.conv_batch = 4 if os.environ.get("HY4_SM_CONV_BATCH") == "1" else 0
         self.blocks = sblocks(cfg)
+        # fwd_counts (HY4_SM_FWD_COUNTS=1; 8 token rows): the attention cores' kernels take the counts from the block's
+        # first K sender instead of reading the count row from DRAM themselves (kernels/sm_dm.hpp read_counts
+        # SM_FWD_COUNTS): a persistent page of 16 words on every reader and attention core
+        self.fwd_counts = None
+        if os.environ.get("HY4_SM_FWD_COUNTS") == "1" and cfg.users <= cfg.groups:
+            from models.experimental.hy4_preview.fused.layer_common import transport as _tp
+
+            self.count_page = _tp.core_buffer(
+                device, [c for blk in self.blocks for c in blk.readers + blk.attention], 64, ttnn.uint32, width=16
+            )
+            ttnn.synchronize_device(device)
+            self.fwd_counts = _tp.address(self.count_page)
         grid = device.compute_with_storage_grid_size()
         noc = lambda c: device.worker_core_from_logical_core(ttnn.CoreCoord(*c))
         self.coords = []  # per S-block: reader 0 and attention group 0, NoC coordinates (kernels/sm_common.hpp)
@@ -696,6 +708,7 @@ class SparseMla:
         stamp_r = (
             [("SM_STAMP_R", f"{layer_io.stamps}u")] if layer_io is not None and layer_io.stamps is not None else []
         )
+        fwd = [("SM_FWD_COUNTS", f"{self.fwd_counts}u")] if self.fwd_counts is not None else []
         kernels = self._reader_kernels(
             kv, sel, layer, fidelity=convert_fidelity, defines=defines, ranges=ranges, counts=counts, stamp=stamp_r
         ) + [
@@ -704,7 +717,7 @@ class SparseMla:
                 core_ranges=self.readers,
                 compile_time_args=sel_ct,
                 named_compile_time_args=named_r,
-                defines=list(defines) + self.mcast_defines + k_defines + stamp_r,
+                defines=list(defines) + self.mcast_defines + k_defines + stamp_r + fwd,
                 common_runtime_args=[sel.buffer_address()] + self.coords + k_args,
                 config=_dm(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.NOC_0),
             ),
@@ -723,6 +736,7 @@ class SparseMla:
                         named_compile_time_args=named_a,
                         defines=defines
                         + k_defines
+                        + (fwd + [("SM_FWD_TAKE", "9")] if fwd else [])
                         + (
                             [("SM_STAMP", f"{layer_io.stamps}u")]
                             if layer_io is not None and layer_io.stamps is not None
@@ -736,7 +750,7 @@ class SparseMla:
                         core_ranges=cores,
                         compile_time_args=io_ct,
                         named_compile_time_args=named_a,
-                        defines=io_defines,
+                        defines=io_defines + (fwd + [("SM_FWD_TAKE", "8")] if fwd else []),
                         common_runtime_args=io_rt,
                         config=_dm(ttnn.DataMovementProcessor.RISCV_1, io_noc),
                     ),

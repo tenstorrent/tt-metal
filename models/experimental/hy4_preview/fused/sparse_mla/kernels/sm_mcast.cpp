@@ -70,6 +70,20 @@ void kernel_main() {
 
     volatile tt_l1_ptr uint32_t* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_ready);
     const uint64_t rect = get_noc_multicast_addr(at.att_x, at.att_y, at.att_x + 3, at.att_y + 1, 0);
+#ifdef SM_FWD_COUNTS
+    // (sm_dm.hpp read_counts: the S-block's first K sender hands its counts to the block's attention cores; words
+    // 0..7 the counts, 8 and 9 the two kernels' words; the bytes land in address order, the counts before the words)
+    if (conv == 0) {
+        static_assert(USERS <= 8, "the forwarded count page holds 8 counts");
+        volatile tt_l1_ptr uint32_t* page = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(SM_FWD_COUNTS);
+        for (uint32_t u = 0; u < 8; ++u) {
+            page[u] = u < USERS ? counts[u] : 0;
+        }
+        page[8] = 1;
+        page[9] = 1;
+        noc_async_write_multicast(SM_FWD_COUNTS, rect | SM_FWD_COUNTS, 48, DESTS);
+    }
+#endif
     const uint32_t slab_bytes = DHt * get_tile_size(cb_kout);
     const uint32_t k_base = get_write_ptr(cb_k);  // nothing is ever pushed to cb_k on this core
 
@@ -153,6 +167,9 @@ void kernel_main() {
         }
 #endif
     });
+#ifdef SM_FWD_COUNTS
+    noc_async_write_barrier();  // (the count page's write, when the S-block had no chunk to send behind it)
+#endif
     noc_async_atomic_barrier();
     noc_semaphore_set(ready, 0);  // every increment has been waited for: zero again for the next launch
 #ifdef SM_MCAST_TIMING
