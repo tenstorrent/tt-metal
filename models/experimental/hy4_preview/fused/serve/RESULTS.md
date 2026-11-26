@@ -1307,3 +1307,58 @@ to 4 over 40 draws of the sizes). With `HY4_MLP_ROLE_BUFFERS=1` (the MoE's large
 fits the 16,384 B and the engine's own mock passes (g50e_r6_sring_mock_role, g50e_r6_blocks_mock_ring: the copies,
 the restore, 18 of 18 requests equal). `PrefillDecodeModel.open` and the test's fixture open the mesh with
 `program.worker_l1_size()`.
+
+### 14.6 The slow fifth of the run with blocks up to 4 (`goal50/engine/r6/tail.py` on the server's records; `policies.py`, S)
+`g50e_r6_b4`, the 120 requests of the profiling phase by fifths of the client's per-user figure (p5 8.9, p10 16.9,
+p25 21.9, p50 32.1, p75 48.8, p90 57.8); a request's stall = its decode period less its passes x the decode pass:
+the time its rows stood while the device ran prefill passes (and tables, copies).
+
+| fifth | per user (range) | output tokens, median | tokens a pass | decode period, median | stall, share of the period | prefill passes met |
+|---|---|---|---|---|---|---|
+| 1 | 14.6 (5.8 .. 20.9) | 274 | 1.29 | 22.1 s | **39.8 %** | 21.0 |
+| 2 | 23.8 (21.2 .. 26.1) | 330 | 1.24 | 14.7 s | 29.5 % | 11.3 |
+| 3 | 32.5 (26.3 .. 39.5) | 405 | 1.63 | 13.2 s | 20.7 % | 2.8 |
+| 4 | 45.3 (39.9 .. 49.8) | 128 | 2.03 | 3.1 s | 16.2 % | 1.0 |
+| 5 | 58.3 (50.2 .. 85.7) | 132 | 2.31 | 2.3 s | none | 0 |
+
+Both guesses hold, and for the same requests: the slow two fifths decode for 15 to 22 s, so they meet 11 to 21
+prefill passes of 0.96 s each (ratio 1:4: while a prompt is being prefilled a decoding row gets 4 passes in 1.12 s),
+AND they are the requests the short rule gives no spare row (1.24 to 1.29 tokens a pass; 16 of the slowest 24 have
+under 1.2; they are the 200-to-1,000-token and longer outputs). Without any stall the same passes would give a
+mean of 44.1 instead of 34.9. What lifts them, in the simulator calibrated on this run (mean; p5 / p10 / p25 / p50;
+TTFT p50 / p90; every figure reads 8 % high):
+
+| | mean | p5 / p10 / p25 / p50 | TTFT p50 / p90 |
+|---|---|---|---|
+| the run: ratio 1:4, rule short | 37.9 | 11.0 / 13.8 / 21.7 / 33.8 | 2.0 / 5.5 s |
+| rule equal (rows for every request) | 28.7 | 8.7 / 14.4 / 19.6 / 24.5 | 1.3 / 4.4 s |
+| rule short on 16-row passes | 42.0 | 13.3 / 15.3 / 29.4 / 43.8 | 2.0 / 5.7 s |
+| ratio 1:8; 1:16; 1:32 | 39.0; 39.2; 40.1 | p10 17.4; 19.4; 21.1 | p90 8.7; 16.9; 25.2 s |
+| decode first, a prefill waits at most 0.5 s; 2 s; 5 s | 41.2; 41.7; 45.2 | p10 19.3; 20.5; 24.5 | 2.5 / 8.2; 4.0 / 12.6; 7.0 / 15.6 s |
+| the prefill pass 0.5 s | 40.6 | 14.9 / 19.5 / 24.1 / 39.0 | 0.6 / 3.2 s |
+
+Rows do not lift the slow fifth (the equal rule moves p10 by 0.6 and costs the mean 9; 16-row passes lift the
+middle); the interleave does: decode passes first while any row decodes, a waiting prefill at most 0.5 s, is worth 3
+on the mean and 5 on p10 for 0.5 s of median first-token time. Not run on the board.
+
+### 14.7 The new settings on the board (the ring 16,384 B longer, `HY4_MLP_ROLE_BUFFERS=1`, trunk a9c927db160): NOT completed
+- 6 layers (log g50e_r6_ring_L6, 20:32): passed; 18 of 18 requests equal with and without blocks; the decode call
+  4.46 ms without blocks (4.79), 7.74 with (8.06). First board run of the per-role buffers on the 8-row layout.
+- 78 layers (log g50e_serve_r6n; the configuration of 14.2 with the two changes; built in 579 s, ready 21:26:05; the
+  decode side 8,355 MiB of the 9,244 MiB range, pool 325 frames): the retrieval prompt and its second turn right;
+  the text with blocks against without: 9 of 9 rounds equal; the pass on the host:
+
+  | conversations | one row | blocks of 2 | blocks up to 4 |
+  |---|---|---|---|
+  | 2 | 27.7 ms (31.6 in 14.2) | 31.5 ms (34.4) | 34.2 ms (37.2) |
+  | 3 | 28.4 ms (32.2) | 32.7 ms (36.0) | 34.2 ms (37.2) |
+  | 4 | 29.1 ms (32.9) | 34.1 ms (36.9) | 34.1 ms (37.7) |
+
+  3 to 4 ms off every pass.
+- **The AgentX run did not complete: at 21:34:09, 7 minutes into the client's warm-up, the prefill stack's traced
+  pass timed out ("TIMEOUT: device timeout, potential hang detected, the device is unrecoverable", in
+  `prefill_chunk`'s replay; the 335th prefill pass of the server's life, after 1,079 decode passes and 35 requests,
+  ratio 1:4).** No per-user figure. The same kind of failure as 11.6 (the stack's traced pass, in the warm-up's long
+  run of prefill passes), in another configuration; the four runs of record of 13.4 and 14.3 and the two before
+  them ran the default ring without it. What this server had and they had not: the shorter worker L1 (the ring),
+  the per-role MoE buffers, the trunk's new Stack defaults. Not analysed further.
