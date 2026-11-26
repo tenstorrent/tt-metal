@@ -219,7 +219,7 @@ call: gate/up 226.5 MB + down 113.2 MB (42.5 MB on every bank: even) + x 16 / 32
 
 | M | reads end | last y | steady DRAM | gate/up MM / span | x wait | floor (bytes / 510) |
 |---|---|---|---|---|---|---|
-| 80 | ~750 us | ~800 | 490-520 GB/s | 744 / 751 | 353 | 717 |
+| 80 | ~750 us | ~800 | 482 GB/s reads (494 with y) | 744 / 751 | 353 | 717 |
 | 160 | ~800 | ~898 | ~486 | 835 / 842 | 284 | 766 |
 | 240 | ~886 | ~995 | ~459 | 922 / 930 | 170 | 813 |
 | 320 | ~970 | ~1117 | ~420 (350-480) | 1036 / 1046 | 70 | 861 |
@@ -289,9 +289,18 @@ Measured first (baseline, FLAT_ZZ_PROBES, per-core sums of ZZ-GU-EW / ZZ-GU-EX o
 
 The weight-wait spread is not unfairness: the cores that wait long for weights wait that much less for x, and the
 sum is the same on all 64 cores (the snake and the shared DRAM couple them; the sum is span - compute). At M 80 the
-DRAM already streams 490-520 GB/s in steady state, at M 320 the gate/up math is the bound. A token only reorders the
+DRAM streams 482 GB/s of reads in steady state (94.5% of 510; see the correction below), at M 320 the gate/up math is the bound. A token only reorders the
 same bytes inside a bank, so it can't raise either bound. It does add handoff gaps, and blocking for a landing-slot
 grant while holding the token can deadlock (the holder's NCRISC also forwards the x snake). Not implemented.
 Where an arbitration token could still matter: across streams (x helper reads / down weights vs gate/up weights on a
 bank, e.g. the M 80 tail where the last expert's down weights land in a late burst). That is a priority question,
 not intra-bank fairness.
+
+CORRECTION (M 80 steady-state DRAM): "490-520 GB/s" was read off by eye from the 12 us bins, which include y writes.
+Re-measured (zz_hist.py, bins 49-692 us): reads 482 GB/s mean (per-bin 411-532), reads + y writes 494. A single bin
+can show more than the 510 ceiling because bytes are counted when the reader sees its read retire (not when DRAM serves
+it) and each core's bins are aligned to the nearest 12 us; the mean over many bins is reliable (the totals match the
+call's bytes: 365.9 MB). So the steady state has ~5.5% headroom (~36 us over 49-704 us), plus the end of the reads
+(704-765 us at ~190 GB/s) and the first bin. The low read bins (411-455) are the ones with y write bursts (35-44 GB/s)
+and down-weight bursts: they come from mixing streams, not from unfairness among the gate/up readers, so the token
+assessment stands.
