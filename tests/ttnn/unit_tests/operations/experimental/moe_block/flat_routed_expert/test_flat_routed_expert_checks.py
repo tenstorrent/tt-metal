@@ -218,7 +218,7 @@ class _BlockCfg:
         self.op = op
 
     def __call__(self, *a, **k):
-        return self.op(*a, down_fp32=True, **k)
+        return self.op(*a, down_fp32=True, y_row_major=os.environ.get("FLAT_YRM") == "1", **k)
 
     def close(self):
         self.op.close()

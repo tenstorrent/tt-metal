@@ -104,7 +104,9 @@ struct State<true, in_flight> {
         // arrive (the gate releases the ports / accumulators that grant only after every writer)
         if (const uint32_t zero_bytes = moe_block_args::arg(args + kArgZeroBytes); zero_bytes != 0) {
             const uint32_t gate_xy = moe_block_args::arg(args + kArgZeroGateXY);
-            const uint32_t gate_words = moe_block_args::arg(args + kArgZeroGateWords);
+            // (MEASUREMENT, pseudo ports: the gate is the port's semaphore 0, at this core's semaphore 0 address)
+            const uint32_t gate_words =
+                zz::pseudo_ports ? get_semaphore(0) - 8 : moe_block_args::arg(args + kArgZeroGateWords);
             const uint64_t zeros = get_noc_addr(MEM_ZEROS_BASE);
             for (uint32_t done = 0; done < zero_bytes; done += MEM_ZEROS_SIZE) {
                 const uint32_t bytes = zero_bytes - done < MEM_ZEROS_SIZE ? zero_bytes - done : MEM_ZEROS_SIZE;
@@ -330,7 +332,7 @@ private:
         }
         // this tile's table page: (destination, header word) per row
         const uint32_t page = first_row / 32, table_l1 = state.words + kWordsTablePageBytes;
-        if (page != state.cached_table_page) {
+        if (zz::pseudo_ports == 0 && page != state.cached_table_page) {
             const auto table = TensorAccessor(flat_acc::y_table, state.table_address, kTablePageBytes);
             noc_async_read(table.get_noc_addr(page), table_l1, kTablePageBytes);
             noc_async_read_barrier();
@@ -343,8 +345,12 @@ private:
         invalidate_l1_cache();
         // the unit: the tile's next rows while their destinations have granted slots for them
         uint32_t unit_end = state.tile_rows_issued;
+        // (MEASUREMENT, pseudo ports: destination row % ports, no table)
+        auto destination_of = [&](uint32_t row) {
+            return zz::pseudo_ports ? (first_row + row) % state.destinations : table_destination(table_rows[2 * row]);
+        };
         for (; unit_end < rows; ++unit_end) {
-            const uint32_t d = table_destination(table_rows[2 * unit_end]);
+            const uint32_t d = destination_of(unit_end);
             if (state.grants[d] - state.grants_before[d] < state.rows_issued[d] + unit_rows[d] + 1) {
 #ifdef ZZ_TIMING
                 zz_block_d = d;
@@ -365,8 +371,8 @@ private:
                 for (uint32_t word = 0; word < fmt::kTrailerBytes / 4; ++word) {
                     trailer[word] = 0;
                 }
-                trailer[fmt::kTrailerHeader] = table_rows[2 * row + 1];
-                trailer[fmt::kTrailerWeight] = table_weight_bits(table_rows[2 * row]);
+                trailer[fmt::kTrailerHeader] = zz::pseudo_ports ? first_row + row : table_rows[2 * row + 1];
+                trailer[fmt::kTrailerWeight] = zz::pseudo_ports ? 0u : table_weight_bits(table_rows[2 * row]);
                 trailer[fmt::kTrailerFlagLow] = 1;
                 trailer[fmt::kTrailerFlagHigh] = 1;
             }
@@ -376,7 +382,7 @@ private:
             asm volatile("fence" ::: "memory");
         }
         for (uint32_t row = state.tile_rows_issued; row < unit_end; ++row) {
-            const uint32_t d = table_destination(table_rows[2 * row]);
+            const uint32_t d = destination_of(row);
             const uint32_t slot =
                 state.dest_first_slot[d] + (state.rows_issued[d] % state.dest_slots[d]) * state.slot_stride;
             ++state.rows_issued[d];

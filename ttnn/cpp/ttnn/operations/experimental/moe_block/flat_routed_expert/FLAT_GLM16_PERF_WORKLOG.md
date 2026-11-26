@@ -452,3 +452,36 @@ Measured, then removed (switches not kept):
 The floor gains (to -7%) do not reach the real runs: M 80 / 320 are bound by the DRAM (the ridge), and at M 480 only
 6-block calls show a gain (~-1.5 .. -3%, at the noise's edge) - which would need x blocks of 48 K tiles (super-blocks
 of 48, the relays' and the snake's block size with them). Not pursued.
+
+## Pseudo combine on one chip (FLAT_PSEUDO_PORTS=P, with FLAT_BLOCK_CFG=1)
+
+The standalone op built in the fused op's hand-off mode (with_combine_overlap(cfg, plan, y_l1 = true)): the 32 down
+cores' y writers hand every token row (row-major bf16, each writer its 6 columns = 384 B, the column-0 writer the
+32-byte trailer) into an injection-ring slot of one of P pseudo ports (kernels/zz_pseudo_port.cpp) on free cores,
+row % P (no row table). A port grants slots to every writer (cumulative grant words in the writers' L1: the last
+16 KB of the arena, which the plan grows by that under the switch), takes row n once all 32 writers' landed counters
+cover it, "sends" it (a NoC write of the slot into its own L1 - the hop to the link's Ethernet core; no fabric), grants
+again in batches (FLAT_PSEUDO_BATCH, 4), S slots (FLAT_PSEUDO_SLOTS, 32). Gate: semaphore 0 on port 0 (the writers
+count in after zeroing their words); end: every writer reported every local expert (the collector counts on port 0).
+
+GLM-5.3 4x4, us (block cfg: fp32 down, no x ring fill):
+
+| M | y dropped (ISO 256) | pseudo combine, 8 ports | row-major y to DRAM | bfp8 tile y to DRAM |
+|---|---|---|---|---|
+| 80 | 767.8 | 775.5 | 818.6 | 792.5 |
+| 160 | 835.1 | 856.1 | 932.7 | - |
+| 320 | 994.4 | 1094.9 | 1125.4 | 1055.1 |
+| 480 | 1356.5 | 1471.6 | 1441.9 | 1381.8 |
+
+Ports 4 / 8 (M 320: 1632.7 / 1616.4 before the end fix below), slots 64, grant batch 16: no change - the ports are not
+the bound. M 320 probes, y dropped -> pseudo: down span 996 -> 1058, its h wait 178 -> 152, weight wait 72 -> 95 (the
+NCRISC hands rows off between its weight reads), down busy ~746 -> ~811; gate/up span 947 -> 969, last h 976 -> 1037.
+The hand-off's cost sits on the down cores: the row-major pack-untilize, no custom_mm there (below), the per-row
+hand-off on the weight-reading NCRISC.
+(A first version ended each port with 2000 more loop passes over 32 counters: ~500 us of tail - M 320 1616 us; now a
+2 us timed settle.) Not modeled: the fabric, the accumulators (1/16 of the rows stay on chip), the real row table.
+
+Found on the way - fixed: down custom_mm (a422d59e9ce) hung with row-major y (pack_untilize_dest after custom_mm's
+DEST output; fp32 DEST, GLM-5.3 4x4 2560) - the fused op's configuration; no single-chip test runs row-major y. custom_mm
+is now taken only with tile y. FLAT_BLOCK_CFG=1 FLAT_YRM=1 (the checks test: row-major y too): accuracy 6/6 GLM 4x4
+(PCC 0.99839-0.99841), M 80 819.4 us.

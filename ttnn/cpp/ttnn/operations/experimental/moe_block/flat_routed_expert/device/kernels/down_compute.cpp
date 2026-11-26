@@ -97,7 +97,8 @@ void compute_schedule() {
         row_major_y ? largest_divisor(columns, dest_tiles) : (columns < dest_tiles ? columns : dest_tiles);
     static_assert(!row_major_y || columns % pass_columns == 0);
 
-    constexpr bool cmm = down_custom_mm && pass_columns == columns;
+    // (not with row-major y: custom_mm's DEST output with pack_untilize_dest hangs - GLM-5.3 4x4 2560, fp32 DEST)
+    constexpr bool cmm = down_custom_mm && !row_major_y && pass_columns == columns;
     compute_kernel_hw_startup<SrcOrder::Reverse>(h_cb, weight_cb, out_cb);
     if constexpr (cmm) {
         custom_mm_block_init(h_cb, weight_cb, out_cb, columns);

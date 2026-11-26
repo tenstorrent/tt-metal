@@ -870,6 +870,10 @@ FlatRoutedExpertPlan make_plan(
     p.schedule_page_offset = al(std::max({gu_bytes, dn_bytes, relay_bytes}));
     p.dynamic_counts_offset = p.schedule_page_offset + al(p.schedule_page_bytes);
     p.arena_tiles = (p.dynamic_counts_offset + al(p.dynamic_counts_bytes) + 2047) / 2048;
+    // (MEASUREMENT ONLY, FLAT_PSEUDO_PORTS: 16 KB more arena - the pseudo combine's y writer words, at its old end)
+    if (exp_env("FLAT_PSEUDO_PORTS") > 0) {
+        p.arena_tiles += 8;
+    }
     p.gate_up_arena_bytes = gu_bytes;
     p.down_arena_bytes = dn_bytes;
     p.relay_arena_bytes = relay_bytes;

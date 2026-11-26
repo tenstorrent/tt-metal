@@ -29,6 +29,9 @@ inline constexpr uint32_t dn_d0 = get_named_compile_time_arg_val("zz_dn_d0");
 inline constexpr uint32_t dn_d1 = get_named_compile_time_arg_val("zz_dn_d1");
 // gate/up weight reads in flight during the first load (host FLAT_GU_RIF0, 0: the plan's; measurement)
 inline constexpr uint32_t gu_rif0 = get_named_compile_time_arg_val("zz_gu_rif0");
+// pseudo combine (host FLAT_PSEUDO_PORTS=P): the y writers hand rows to P pseudo ports, row % P, no row table;
+// the zero gate is semaphore 0 on port 0 (kernels/zz_pseudo_port.cpp)
+inline constexpr uint32_t pseudo_ports = get_named_compile_time_arg_val("zz_pseudo_ports");
 }  // namespace zz
 
 #define ZZ_COUNTER(name) [[maybe_unused]] uint32_t name = 0

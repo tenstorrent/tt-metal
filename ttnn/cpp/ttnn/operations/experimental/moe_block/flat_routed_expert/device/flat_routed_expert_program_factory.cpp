@@ -430,6 +430,8 @@ FlatProgramHandles add_flat_routed_expert_program(
     options["zz_dn_d0"] = std::getenv("FLAT_DN_D0") ? uint32_t(std::atoi(std::getenv("FLAT_DN_D0"))) : 0u;
     options["zz_dn_d1"] = std::getenv("FLAT_DN_D1") ? uint32_t(std::atoi(std::getenv("FLAT_DN_D1"))) : 0u;
     options["zz_gu_rif0"] = std::getenv("FLAT_GU_RIF0") ? uint32_t(std::atoi(std::getenv("FLAT_GU_RIF0"))) : 0u;
+    options["zz_pseudo_ports"] =
+        cfg.y_l1 && std::getenv("FLAT_PSEUDO_PORTS") ? uint32_t(std::atoi(std::getenv("FLAT_PSEUDO_PORTS"))) : 0u;
     options["zz_iso"] =
         std::getenv("FLAT_ISO") ? uint32_t(std::atoi(std::getenv("FLAT_ISO"))) : 0u;  // (MEASUREMENT ONLY)
     options["zz_flat_probes"] = std::getenv("FLAT_ZZ_PROBES") != nullptr && std::getenv("FLAT_ZZ_PROBES")[0] == '1';
@@ -1037,6 +1039,122 @@ std::vector<tt::tt_metal::CoreCoord> flat_y_writers(const FlatRoutedExpertPlan& 
     return out;
 }
 
+// MEASUREMENT ONLY (FLAT_PSEUDO_PORTS=P, FLAT_PSEUDO_SLOTS=S, FLAT_PSEUDO_BATCH=B): a pseudo combine on one chip. The
+// program is built in the combine's hand-off mode (with_combine_overlap, y_l1): the y writers hand every token row to
+// one of P pseudo ports (kernels/zz_pseudo_port.cpp) on free cores (the grid's top rows first, as the real ports sit
+// beside the Ethernet cores), into an S-slot injection ring; each port "sends" a row as a NoC write into its own L1.
+// Everything in the arena's address range: the writers' words in the down cores' unused arena tail, the ports' rings
+// at the arena's start on the port cores (no other buffer there during the call). Returns the extra address patches.
+static std::vector<FlatAddrPatch> add_pseudo_combine(
+    tt::tt_metal::ProgramDescriptor& desc,
+    tt::tt_metal::distributed::MeshDevice& mesh_device,
+    const FlatRoutedExpertConfig& cfg,
+    const FlatRoutedExpertPlan& p,
+    const FlatProgramHandles& handles) {
+    using namespace tt::tt_metal;
+    const uint32_t P = std::atoi(std::getenv("FLAT_PSEUDO_PORTS"));
+    const uint32_t S = std::getenv("FLAT_PSEUDO_SLOTS") ? std::atoi(std::getenv("FLAT_PSEUDO_SLOTS")) : 32u;
+    const uint32_t B = std::getenv("FLAT_PSEUDO_BATCH") ? std::atoi(std::getenv("FLAT_PSEUDO_BATCH")) : 4u;
+    const uint32_t W = static_cast<uint32_t>(handles.y_writers.size());
+    TT_FATAL(
+        P >= 1 && P <= 32 && S >= 2 && B >= 1 && W >= 1 && W <= 32, "pseudo combine: P {} S {} B {} W {}", P, S, B, W);
+    auto al = [](uint32_t n) { return (n + 63) / 64 * 64; };
+    const uint32_t row_bytes = p.hidden_tiles * 64, stride = al(row_bytes + 32);
+    const uint32_t ring_off = 0, landed_off = al(S * stride), counts_off = landed_off + 256,
+                   scratch_off = counts_off + 512, port_end = scratch_off + stride;
+    // (the writers' words: the last 16 KB of the arena, which the plan grows by that under FLAT_PSEUDO_PORTS)
+    const uint32_t words_off = p.arena_tiles * 2048 - 16384;
+    TT_FATAL(
+        words_off >= p.dynamic_counts_offset + p.dynamic_counts_bytes, "pseudo combine: no arena tail for the words");
+    TT_FATAL(
+        port_end <= p.schedule_page_offset,
+        "pseudo combine: ports {} past the arena's free range {}",
+        port_end,
+        p.schedule_page_offset);
+    // the ports: free cores, top rows first
+    const auto grid = mesh_device.compute_with_storage_grid_size();
+    const auto taken = p.arena_cores();
+    std::vector<CoreCoord> free_cores;
+    for (uint32_t y = 0; y < grid.y; ++y) {
+        for (uint32_t x = 0; x < grid.x; ++x) {
+            if (std::none_of(taken.begin(), taken.end(), [&](const CoreCoord& c) { return c.x == x && c.y == y; })) {
+                free_cores.emplace_back(x, y);
+            }
+        }
+    }
+    TT_FATAL(free_cores.size() >= P, "pseudo combine: {} free cores < {} ports", free_cores.size(), P);
+    std::vector<CoreCoord> ports(free_cores.begin(), free_cores.begin() + P);
+    std::string where;
+    for (const auto& c : ports) {
+        where += c.str() + " ";
+    }
+    log_info(
+        tt::LogOp,
+        "pseudo combine: {} ports {}({} slots of {} B, grant batch {}), {} writers",
+        P,
+        where,
+        S,
+        stride,
+        B,
+        W);
+    auto noc_xy = [&](const CoreCoord& c) {
+        const auto v = mesh_device.worker_core_from_logical_core(c);
+        return static_cast<uint32_t>(v.x) | static_cast<uint32_t>(v.y) << 16;
+    };
+    // the writers' report + hand-off args (the address args patched below)
+    FlatCombineReport report;
+    const auto v0 = mesh_device.worker_core_from_logical_core(ports[0]);
+    report.collector = CoreCoord(v0.x, v0.y);
+    report.counts_addr = 0;
+    report.l1_args = {P, stride, 0, 0, 0, noc_xy(ports[0]), 0, 256};
+    for (uint32_t d = 0; d < P; ++d) {
+        const auto v = mesh_device.worker_core_from_logical_core(ports[d]);
+        for (uint32_t a : {static_cast<uint32_t>(v.x), static_cast<uint32_t>(v.y), 0u, S, 0u}) {
+            report.l1_args.push_back(a);
+        }
+    }
+    set_flat_combine_report(desc, handles, cfg, report);
+    std::vector<FlatAddrPatch> patches;
+    const uint32_t r = handles.y_report_arg, l1 = r + kFlatReportArgs;
+    for (const auto& [k, core] : handles.y_writers) {
+        patches.push_back({k, core, r + 2, FlatAddr::Arena, counts_off});
+        patches.push_back({k, core, l1 + 3, FlatAddr::Arena, words_off});
+        for (uint32_t d = 0; d < P; ++d) {
+            const uint32_t at = l1 + 8 + 5 * d;
+            patches.push_back({k, core, at + 2, FlatAddr::Arena, ring_off});
+            patches.push_back({k, core, at + 4, FlatAddr::Arena, landed_off});
+        }
+    }
+    // the port kernel and its semaphores (0: the gate on port 0, 1: release / done)
+    KernelDescriptor kd;
+    kd.kernel_source = std::string(KDIR) + "zz_pseudo_port.cpp";
+    kd.source_type = KernelDescriptor::SourceType::FILE_PATH;
+    kd.core_ranges = rect_ranges(ports);
+    kd.opt_level = KernelBuildOptLevel::O2;
+    kd.config = DataMovementConfigDescriptor{
+        .processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0, .noc_mode = NOC_MODE::DM_DEDICATED_NOC};
+    const auto kp = add_kernel(desc, std::move(kd));
+    for (uint32_t q = 0; q < P; ++q) {
+        std::vector<uint32_t> a = {0, 0, 0, 0, q, P, W, S, stride, row_bytes + 32, 0, cfg.experts_per_chip, B};
+        for (const auto& c : ports) {
+            a.push_back(noc_xy(c));
+        }
+        for (const auto& [k, core] : handles.y_writers) {
+            a.push_back(noc_xy(core));
+        }
+        set_runtime_args(desc.kernels[kp], ports[q], a);
+        patches.push_back({kp, ports[q], 0, FlatAddr::Arena, ring_off});
+        patches.push_back({kp, ports[q], 1, FlatAddr::Arena, landed_off});
+        patches.push_back({kp, ports[q], 2, FlatAddr::Arena, counts_off});
+        patches.push_back({kp, ports[q], 3, FlatAddr::Arena, scratch_off});
+        patches.push_back({kp, ports[q], 10, FlatAddr::Arena, words_off});
+    }
+    for (uint32_t id : {0u, 1u}) {
+        desc.semaphores.push_back(SemaphoreDescriptor{.id = id, .core_ranges = rect_ranges(ports), .initial_value = 0});
+    }
+    return patches;
+}
+
 FlatRoutedExpertProgramFactory::cached_mesh_workload_t FlatRoutedExpertProgramFactory::create_mesh_workload(
     const FlatRoutedExpertParams& cfg,
     const ttnn::MeshCoordinateRangeSet& tensor_coords,
@@ -1048,8 +1166,16 @@ FlatRoutedExpertProgramFactory::cached_mesh_workload_t FlatRoutedExpertProgramFa
     for (const auto& range : tensor_coords.ranges()) {
         // (every chip's program is the same: one program for the range)
         tt::tt_metal::ProgramDescriptor desc;
-        const auto handles =
-            add_flat_routed_expert_program(desc, mesh_device, cfg, *flat_routed_expert_plan(mesh_device, cfg), t);
+        const auto& plan = *flat_routed_expert_plan(mesh_device, cfg);
+        // (MEASUREMENT ONLY: FLAT_PSEUDO_PORTS=P - a pseudo combine, add_pseudo_combine)
+        const bool pseudo = std::getenv("FLAT_PSEUDO_PORTS") && std::atoi(std::getenv("FLAT_PSEUDO_PORTS")) > 0;
+        const auto cfg_used = pseudo ? with_combine_overlap(cfg, plan, true) : cfg;
+        auto handles = add_flat_routed_expert_program(desc, mesh_device, cfg_used, plan, t);
+        if (pseudo) {
+            for (const auto& patch : add_pseudo_combine(desc, mesh_device, cfg_used, plan, handles)) {
+                handles.patches.push_back(patch);
+            }
+        }
         // (the args stay runtime args: every address arg is rewritten on a hit, the descriptor holds offsets only)
         ProgramAddresses addresses;
         for (const auto& patch : handles.patches) {
