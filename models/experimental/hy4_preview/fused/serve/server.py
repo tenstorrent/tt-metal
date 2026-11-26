@@ -202,6 +202,21 @@ class Server:
     async def stats_json(self, request):
         return web.json_response(self.stats())
 
+    async def clear_store(self, request):
+        """POST /admin/clear_store: every stored conversation is forgotten once no request is being served (GET
+        /stats then shows kv_conversations 0)."""
+        self.scheduler.clear_store()
+        return web.json_response({"asked": True})
+
+    async def block_max(self, request):
+        """POST /admin/block_max?value=N: verify blocks of up to N rows from the next decode pass on (1: none)."""
+        try:
+            value = int(request.query["value"])
+        except (KeyError, ValueError):
+            return web.json_response({"error": "value=<rows of the widest block>"}, status=400)
+        self.scheduler.set_block_max(value)
+        return web.json_response({"block_max_asked": value, "engine_max_block": getattr(self.scheduler.engine, "max_block", 1)})
+
     async def metrics(self, request):
         s = self.stats()
         lines = []
@@ -232,6 +247,8 @@ class Server:
         app.router.add_get("/v1/models", self.models)
         app.router.add_get("/health", self.health)
         app.router.add_get("/stats", self.stats_json)
+        app.router.add_post("/admin/block_max", self.block_max)
+        app.router.add_post("/admin/clear_store", self.clear_store)
         app.router.add_get("/metrics", self.metrics)
 
         async def on_start(app):

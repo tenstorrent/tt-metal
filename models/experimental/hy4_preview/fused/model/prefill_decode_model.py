@@ -270,8 +270,10 @@ class PrefillDecodeModel:
             reserve = int(float(reserve_gb if reserve_gb is not None else RESERVE_GB.get(self.layers, 16.5)) * (1 << 30))
             if reserve_gb is None:  # (the shared layers' two streams are not allocated inside the range)
                 reserve -= len(self.shared_layers) * SHARED_MB << 20
-        if self.draft_steps is not None and reserve_gb is None:
+        if self.draft_steps is not None and (reserve_gb is None or reserve_gb == "use"):
             reserve += DRAFT_MB << 20
+            if reserve_gb == "use":  # (the base was measured before the pass's inputs were held on the device: the
+                reserve += 128 * int(max_positions)  # RoPE table, 128 B a position; the default range has the room)
         banks = RS.dram_view(mesh_device)["banks"]
         try:
             if is_mock():
