@@ -1195,8 +1195,10 @@ static std::vector<FlatAddrPatch> add_pseudo_tile_combine(
     const uint32_t WORK = std::getenv("FLAT_PSEUDO_WORK") ? std::atoi(std::getenv("FLAT_PSEUDO_WORK")) : 0u;
     const uint32_t W = static_cast<uint32_t>(p.down_cores.size());
     auto al = [](uint32_t n) { return (n + 63) / 64 * 64; };
-    constexpr uint32_t kYTile = 1088;  // (y: bfp8 tiles)
-    const uint32_t stride = al(p.hidden_tiles * kYTile);
+    // (y: bfp8 tiles; FLAT_PSEUDO_TBYTES=2048 - bf16-sized tiles, timing only)
+    const uint32_t kYTile = std::getenv("FLAT_PSEUDO_TBYTES") ? std::atoi(std::getenv("FLAT_PSEUDO_TBYTES")) : 1088u;
+    const uint32_t stride = p.hidden_tiles * kYTile;
+    TT_FATAL(stride % 64 == 0, "pseudo tile combine: slot stride {}", stride);
     const uint32_t ring_off = 0, landed_off = al(S * stride), port_end = landed_off + 256;
     const uint32_t words_off = p.arena_tiles * 2048 - 16384;
     TT_FATAL(P >= 1 && P <= 32 && S >= 1 && W <= 32, "pseudo tile combine: P {} S {} W {}", P, S, W);

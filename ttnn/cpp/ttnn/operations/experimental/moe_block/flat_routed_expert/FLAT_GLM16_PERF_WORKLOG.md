@@ -561,3 +561,8 @@ not done here) and grants the slot again; the writers end by counting in on port
 port work a row tile 1.2-3.4% (the last row tiles' work after the expert ends, 4 slots a port). What moved: no
 pack-untilize on the down cores (custom_mm stays), one write and one landed count a writer a row tile instead of a row,
 no per-row grant checks or trailers on the down NCRISC (the BRISC writes, as for DRAM y).
+
+bf16-sized tiles (FLAT_PSEUDO_TBYTES=2048, timing only: 6 x 2048 B a writer a row tile, 393 KB row-tile slots, 3 a
+port), us: 16 experts M 320 1016.8 (bfp8, 3 slots: 1009.8; + 30000 cycles a row tile 1033.9), M 480 1377.4 (1367.9;
+1408.0); 64 experts M 320 3797.5 (3795.2; 3821.5), M 480 5126.4 (5068.6; 5125.6). bf16 tiles cost 0-1.1% over
+bfp8 and 1.0-1.9% over no y: the hand-off can keep the fused op's bf16 precision.

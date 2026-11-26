@@ -200,9 +200,12 @@ void kernel_main() {
                 if (pt_grants[d] < pt_issued[d] + 1) {
                     break;  // (no slot yet: the rest of the sub-block on a later pass)
                 }
-                const uint32_t slot = pt_ring + (pt_issued[d] % pt_slots) * pt_stride + col0 * out_page;
+                // (the slot's tile size: stride / hidden tiles - 1088 bfp8, or 2048 for the bf16-sized emulation, which
+                // reads past this row tile's bfp8 tiles: timing only)
+                const uint32_t pt_tile = pt_stride / ht;
+                const uint32_t slot = pt_ring + (pt_issued[d] % pt_slots) * pt_stride + col0 * pt_tile;
                 const uint32_t xy = pt_xy(d);
-                noc_async_write(src + pt_r * pcd * out_page, get_noc_addr(xy & 0xFFFF, xy >> 16, slot), pcd * out_page);
+                noc_async_write(src + pt_r * pcd * out_page, get_noc_addr(xy & 0xFFFF, xy >> 16, slot), pcd * pt_tile);
                 ++pt_issued[d];
                 ++pt_pend[d];
             }
