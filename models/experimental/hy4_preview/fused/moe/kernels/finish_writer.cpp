@@ -141,6 +141,9 @@ void kernel_main() {
     uint32_t pushed = 0;
     uint32_t sent = 0;
     uint32_t spins = 0;
+#ifdef FIN_SCALE_EARLY
+    uint32_t scaled = 0;  // slots of this core whose scale tile is in the buffer
+#endif
     bool send_failed = false;
 #if defined(FIN_COUNT_WRITE) || defined(FIN_RELAY)
     uint32_t delivered = 0;  // activation tiles this core has delivered: its counter's value on every core
@@ -312,7 +315,29 @@ void kernel_main() {
             sent += k * P;
             continue;
         }
+#ifdef FIN_SCALE_EARLY
+        // (program.py fin_scale_early) The scale tile of this core's next slot is built as soon as the buffer has
+        // room for it: the weights are known since the release, and the 256 word stores (3.4 us) otherwise stand
+        // between the slot's first partial sum and its first unit. Last in the chip's expert phase that is the last
+        // slot's: its finisher has been idle for tens of microseconds when its partial sums come.
+        if (scaled < n_slots && cb_pages_reservable_at_back(cb_sc, 1)) {
+            const uint32_t slot = f + scaled * NF;
+            volatile tt_l1_ptr uint32_t* t = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_sc));
+            for (uint32_t r = 0; r < ROWS; ++r) {
+                const uint32_t v = static_cast<uint32_t>(w[r * hy4moe::MAX_SLOTS + slot]) << 16;  // BF16 -> FP32
+                for (uint32_t c = 0; c < 16; ++c) {
+                    t[r * 16 + c] = v;           // face 0, row r
+                    t[(ROWS + r) * 16 + c] = v;  // face 1, row r
+                }
+            }
+            cb_push_back(cb_sc, 1);
+            ++scaled;
+            continue;
+        }
+        if (pushed < n_units && pushed / P < scaled) {
+#else
         if (pushed < n_units && (pushed % P != 0 || cb_pages_reservable_at_back(cb_sc, 1))) {
+#endif
             const uint32_t slot = f + (pushed / P) * NF;
             const uint32_t u = slot * P + pushed % P;
             invalidate_l1_cache();
@@ -321,6 +346,7 @@ void kernel_main() {
                 HY4_FIN_PROF_MARK(3)
                 timed_out = timed_out || ctr_part[u] < S;
                 spins = 0;
+#ifndef FIN_SCALE_EARLY
                 if (pushed % P == 0) {  // the slot's scale tile: row r = w[r][slot]
                     volatile tt_l1_ptr uint32_t* t =
                         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_sc));
@@ -334,6 +360,7 @@ void kernel_main() {
                     }
                     cb_push_back(cb_sc, 1);
                 }
+#endif
                 cb_push_back(cb_part, 2 * S);
                 ++pushed;
                 continue;

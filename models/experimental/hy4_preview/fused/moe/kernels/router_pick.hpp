@@ -105,4 +105,47 @@ inline void cut_rows(
     }
 }
 
+// (program.py router_scan) The scan buffer of a router core (HY4_SCANBUF, a host-zeroed L1 tensor at the same address
+// on every core): the 8 columns' FP32 score tiles (slot c written by router core c; this core's own slot is not
+// used: its tile is in its output buffer), the selection bias of all 256 experts (read from the hub at every
+// launch), 8 tag words (tag c set by core c behind its tile; this core's own tag stays 1: it is the source of the
+// tag writes, at the destination's offset in the 16-byte word), and the half list the NCRISC hands the BRISC.
+constexpr uint32_t SCAN_TILES = 0;
+constexpr uint32_t SCAN_TILE_BYTES = ROW_TILE_BYTES_F32;
+constexpr uint32_t SCAN_BIAS = 8 * SCAN_TILE_BYTES;
+constexpr uint32_t SCAN_TAGS = SCAN_BIAS + 1024;
+constexpr uint32_t SCAN_HALF = SCAN_TAGS + 64;
+constexpr uint32_t SCANBUF_BYTES = SCAN_HALF + 128;
+
+// Column c's 32 experts of row `row` into `best` (K entries, best first, ties to the lower id: columns are scanned
+// in ascending order). `tile`: the column's FP32 score tile; `bias`: all experts' Q30 biases; `tag`: the word the
+// column's core sets behind its tile (waited for, bounded, and cleared), or null for this core's own tile. False
+// when the tag did not come: the slot is scanned as it is.
+template <uint32_t K>
+inline bool scan_column(
+    Candidate* best,
+    uint32_t c,
+    uint32_t row,
+    const uint32_t* tile,
+    const int32_t* bias,
+    volatile tt_l1_ptr uint32_t* tag) {
+    bool ok = true;
+    if (tag != nullptr) {
+        ok = wait_ge(tag, 1);
+        invalidate_l1_cache();
+    }
+    for (uint32_t face = 0; face < 2; ++face) {
+        const uint32_t* w = tile + (face * ROWS + row) * 16;
+        const uint32_t e0 = c * 32 + face * 16;
+        for (uint32_t j = 0; j < 16; ++j) {
+            const int32_t sc = q30(w[j]);
+            insert_candidate<K>(best, sc + bias[e0 + j], sc, e0 + j);
+        }
+    }
+    if (tag != nullptr) {
+        tag[0] = 0;  // seen: cleared for the next launch
+    }
+    return ok;
+}
+
 }  // namespace hy4moe

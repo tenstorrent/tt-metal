@@ -139,6 +139,7 @@ MAX_PACKET = 16384
 GATE_UP_KB = 48  # K tiles per gate | up block: 96 tiles = 55296 B = 4 packets of 13824 B
 IDLE = 0xFFFF  # CFG_INDEX of a core that runs a role's kernels with no work (kernels/moe_common.hpp)
 ROWBUF_WORDS = (2 * ROWS * 112 + 64) // 4  # kernels/router_pick.hpp ROWBUF_BYTES
+SCANBUF_WORDS = (8 * ROW_TILE_F32 + 1024 + 64 + 128) // 4  # kernels/router_pick.hpp SCANBUF_BYTES
 EVENT_WORDS = 96  # probe "events": words per core (0..63 a core's own events, 64..79 counter_dump.cpp, 80.. down cores)
 ROW_IDLE = 0xFFFF  # row_mask: what the picks buffer holds as the ids of a row that does not decode (weights 0)
 
@@ -381,6 +382,9 @@ class RoutedExperts:
         router_mm="matmul",
         router_prefetch=0,
         router_prefetch_delay=0,
+        fin_scale_early=False,
+        hub_go="atomic",
+        router_scan=False,
         router_rows=False,
         router_cut2=False,
     ):
@@ -444,6 +448,18 @@ class RoutedExperts:
         # log g50m_lat_full), which is 10 us on every chip's x.
         assert router_prefetch_delay == 0 or router_prefetch, "router_prefetch_delay is a form of router_prefetch"
         self.router_prefetch_delay = int(router_prefetch_delay)
+        # fin_scale_early: a finisher builds the scale tile of its next slot as soon as its buffer has room (the
+        # weights are in the meta page since the release) instead of when the slot's first partial sum arrives: the
+        # 256 word stores are 3.4 us in front of the chip's last slot (kernels/finish_writer.cpp FIN_SCALE_EARLY).
+        self.fin_scale_early = bool(fin_scale_early)
+        # hub_go (with router): "atomic" (as it was): the hub waits for the acknowledgements of x (of the meta page)
+        # on all cores and then issues the router cores' start word (the release) as a multicast atomic increment,
+        # whose acknowledgements it waits for too. "write": each word is a 4-byte multicast write of 1 issued right
+        # behind the data through the same command buffer (kernels/moe_dm.hpp grid_mcast_word; the pattern of the
+        # relay's counters): the cores read the data only after they have seen the word, and the word cannot overtake
+        # the data. The words' readers compare (>= 1) and clear, so a value is as good as a count.
+        assert hub_go in ("atomic", "write") and (hub_go == "atomic" or router), hub_go
+        self.hub_go = hub_go
         # router_rows (with router_candidates): the top 8 of row r is finished on router core r, the 8 rows at once,
         # instead of one after the other on the hub (kernels/router_writer.cpp ROUTER_ROWS, router_pick.hpp). The
         # merge and the weight arithmetic are the hub's, statement for statement: the same picks, order and weights.
@@ -456,6 +472,13 @@ class RoutedExperts:
         # a count from a control word nobody writes in that form: kernels/stream_reader.cpp, STREAM_FIXED. The two
         # run together.)
         self.router_cut2 = router_cut2
+        # router_scan (with router_cut2): router core r finishes row r from all 256 scores. Every core sends its
+        # score tile to the other seven and each of its two data-movement RISCs takes the 8 best of the row over
+        # four columns (kernels/router_writer.cpp ROUTER_SCAN, stream_reader.cpp STREAM_THEN_SCAN, router_pick.hpp
+        # scan_column): the same keys in the same order, so the same picks and weights, with about 30 insertions a
+        # RISC in place of about 76 and no merge of 64 candidates.
+        assert not router_scan or (router_cut2 and ROWS == 8), "router_scan is a form of router_cut2"
+        self.router_scan = bool(router_scan)
         # probes: measurement only. "fin_prof" (with the HY4_TIMING define): every finisher leaves where its time
         # went in its own sync words (read_fin_prof). "router_noread": the router cores' stream reader hands compute
         # whatever its ring holds without reading (the scores are then meaningless: what the scores cost without
@@ -566,6 +589,19 @@ class RoutedExperts:
                 ),
             )
             assert self.rowbuf.buffer_address() % 16 == 0
+        if self.router_scan:  # the router cores' scan buffers (kernels/router_pick.hpp)
+            self.scanbuf = ttnn.from_torch(
+                torch.zeros(n_cores, SCANBUF_WORDS, dtype=torch.int32),
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=device,
+                memory_config=ttnn.MemoryConfig(
+                    ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+                    ttnn.BufferType.L1,
+                    ttnn.ShardSpec(self.grid_crs, [1, SCANBUF_WORDS], ttnn.ShardOrientation.ROW_MAJOR),
+                ),
+            )
+            assert self.scanbuf.buffer_address() % 16 == 0
         if "events" in self.probes:
             self.events = ttnn.from_torch(
                 torch.zeros(n_cores, EVENT_WORDS, dtype=torch.int32),
@@ -702,6 +738,8 @@ class RoutedExperts:
             io.append(self.trail)
         if self.router_rows:
             io.append(self.rowbuf)
+        if self.router_scan:
+            io.append(self.scanbuf)
         if not self.router:
             hub_rt[self.hub.x][self.hub.y] = [self.x.buffer_address(), self.meta.buffer_address(), status_addr]
             given_def = self._relay_defines() + (self._probe_defines() if self.fin_count == "relay" else [])
@@ -755,7 +793,8 @@ class RoutedExperts:
                 ([("HY4_FIN_PROF", "1")] if "fin_prof" in self.probes else []) + self._probe_defines()
                 + ([("FIN_COUNT_WRITE", "1")] if self.fin_count.startswith("write") else [])
                 + ([("FIN_COUNT_FLUSH", "1")] if self.fin_count.endswith("_flush") else [])
-                + ([("FIN_RELAY", "1")] if self.fin_count == "relay" else []),
+                + ([("FIN_RELAY", "1")] if self.fin_count == "relay" else [])
+                + ([("FIN_SCALE_EARLY", "1")] if self.fin_scale_early else []),
             ),  # fmt: skip
             kernel("finish_compute.cpp", f_crs, fin_cc, [], compute_cfg),
         ]
@@ -821,6 +860,8 @@ class RoutedExperts:
             r_end = c_def_end = []
         if self.row_mask:
             hub_def.append(("HY4_ROW_MASK", f"{self.rows.buffer_address()}u"))
+        if self.hub_go == "write":
+            hub_def.append(("HUB_GO_WRITE", "1"))
         hub_ct = [CB_X, CB_META, K_TILES * ROW_TILE] + mc
         hub_ct += [len(self.r_cores), self.num_experts, 8, round(2.827 * 65536)]
         hub_ct += [self.expert_base, self.expert_count, self.n_plain, self.plain_id0]
@@ -840,6 +881,13 @@ class RoutedExperts:
         if self.router_cut2:
             w_def.append(("ROUTER_CUT2", "1"))
             r_cut = [("STREAM_THEN_CUT", "1"), ("HY4_ROWBUF", f"{self.rowbuf.buffer_address()}u")]
+            if self.router_scan:  # (the NCRISC's half of the scan in place of its half of the cut)
+                scan_def = ("HY4_SCANBUF", f"{self.scanbuf.buffer_address()}u")
+                w_def += [("ROUTER_SCAN", "1"), scan_def]
+                r_cut = [("STREAM_THEN_SCAN", "1"), scan_def]
+                for c in self.r_cores:  # the reader's compile-time args from 15: the router cores' NoC x, y
+                    n = self._noc(c)
+                    reader_ct += [n.x, n.y]
         else:
             r_cut = []
         if "router_stamps" in self.probes:
