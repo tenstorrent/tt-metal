@@ -96,3 +96,12 @@ def test_post(device):
     if P.MOCK:
         return
     _compare("post chip 13", default, layer)
+
+
+def test_post_unicast(device):
+    """The post group with the value units' tiles handed to the o_proj units by unicasts, against the default."""
+    default = run_post(device, 13, "bfp8", 1, **FID_KW)[0]
+    layer = run_post(device, 13, "bfp8", 1, **FID_KW, **LAYER_FORM, act_unicast=True)[0]
+    if P.MOCK:
+        return
+    _compare("post chip 13, unicast hand-over", default, layer)

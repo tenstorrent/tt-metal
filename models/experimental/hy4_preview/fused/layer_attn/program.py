@@ -558,6 +558,7 @@ class AttnLayer:
         site_chain=None,
         lane_fold=None,
         act_unicast=None,
+        post_unicast=None,
     ):
         """parse_only: every chip's sender is built parse-only (layer_common Sender(parse_page=...)): it writes its
         argument table as it read it to arena offset A_PARSE on the sender core and sends nothing; ``parsed`` then
@@ -759,6 +760,11 @@ class AttnLayer:
         if act_unicast is None:
             act_unicast = os.environ.get("HY4_ATTN_ACT_UNICAST") == "1"
         self.act_unicast = bool(act_unicast)
+        # post_unicast: the same for the post group (its 4 value units to its 16 o_proj units: 16 writes of 2 KB a
+        # value unit instead of one multicast). None: the environment's HY4_ATTN_POST_UNICAST ("1": on).
+        if post_unicast is None:
+            post_unicast = os.environ.get("HY4_ATTN_POST_UNICAST") == "1"
+        self.post_unicast = bool(post_unicast)
         self.proj_kw = dict(
             fmt=fmt,
             defines=list(proj_defines)
@@ -996,6 +1002,7 @@ class AttnLayer:
             cores=POST_CORES,
             o_ct=POST_O_CT,
             stream=held("post"),
+            act_unicast=self.post_unicast,
             **rows_kw,
         )
         self._programs = {}
