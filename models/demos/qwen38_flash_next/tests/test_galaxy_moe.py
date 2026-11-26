@@ -1056,6 +1056,24 @@ def test_decode_matmul_configs_bfp4_match_default(mesh_device, expert_weights):
     assert hf >= BFP4_MIN_PCC, f"{expert_weights}: PCC {hf:.4f} vs HF"
 
 
+# The routed experts' cache files perf/prebuild_expert_cache.py writes, and their checkpoint tensors.
+ROUTED_EXPERT_CACHE_FILES = ("experts_gate_packed", "experts_up_packed", "experts_down")
+ROUTED_EXPERT_TENSORS = ("experts.gate_up_proj", "experts.down_proj")
+
+
+class _NoRoutedExpertReads:
+    """A layer's MoE state dict whose routed-expert tensors may not be read (the build must take them from its cache);
+    every other tensor reads through."""
+
+    def __init__(self, sd):
+        self._sd = sd
+
+    def __getitem__(self, key):
+        if key in ROUTED_EXPERT_TENSORS:
+            raise AssertionError(f"read the checkpoint's {key}: a prebuilt routed-expert cache file was not used")
+        return self._sd[key]
+
+
 @torch.no_grad()
 @parametrize_galaxy()
 def test_prebuilt_expert_cache_matches_checkpoint(mesh_device, tmp_path):
@@ -1073,7 +1091,13 @@ def test_prebuilt_expert_cache_matches_checkpoint(mesh_device, tmp_path):
     sd = Qwen4ExpCheckpoint(model).layer(0).sub("layers.0.mlp.")
     cfg = ref.text_config()
     moe_cfg = _moe_config(cfg, cfg.num_experts, decode_l1=True, decode_glue=True, expert_weights="bfp4")
-    from_cache = Qwen38MoE(mesh_device, moe_cfg, sd, cache_dir=Path(prebuilt))
+    for name in ROUTED_EXPERT_CACHE_FILES:
+        assert (Path(prebuilt) / f"{name}_dtype_BFLOAT4_B_layout_TILE.tensorbin").is_file(), f"no prebuilt {name}"
+    # The prebuilt build must take every routed-expert weight from the prebuilt files: a read of the routed experts'
+    # checkpoint tensors would regenerate a missing file and still match. The other weights (router, shared expert)
+    # are not prebuilt and come from the checkpoint.
+    guarded = _NoRoutedExpertReads(sd)
+    from_cache = Qwen38MoE(mesh_device, moe_cfg, guarded, cache_dir=Path(prebuilt))
     from_ckpt = Qwen38MoE(mesh_device, moe_cfg, sd, cache_dir=tmp_path)
     rows, tokens = mesh_device.shape[0], mesh_device.shape[1]
     x = to_rows(mesh_device, torch.randn(rows, 1, tokens, cfg.hidden_size).to(torch.bfloat16))
