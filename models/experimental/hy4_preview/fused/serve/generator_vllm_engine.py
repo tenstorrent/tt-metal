@@ -71,7 +71,7 @@ from models.experimental.hy4_preview.fused.serve.generator_vllm import MODEL_ARG
 
 DEFAULT_MODEL = "models.experimental.hy4_preview.fused.model.prefill_decode_model:PrefillDecodeModel"
 POOL_ENV, STATS_ENV = "HY4_VLLM_POOL_FRAMES", "HY4_VLLM_STATS"
-RULE_ENV, DRAFT_S_ENV = "HY4_VLLM_BLOCK_RULE", "HY4_VLLM_DRAFT_PASS_S"
+RULE_ENV, DRAFT_S_ENV, DEAL_LOG_ENV = "HY4_VLLM_BLOCK_RULE", "HY4_VLLM_DRAFT_PASS_S", "HY4_VLLM_DEAL_LOG"
 FRAME = 8192  # positions of a pool frame (kv_store/frames.py FRAME_TOKENS) = the vLLM block size
 ROWS = 8  # decode rows of a pass
 _IGNORED = {"page_tables_per_layer", "prompt_tokens", "output_tokens", "finishing_slots", "rope_deltas_all_users"}
@@ -115,6 +115,9 @@ class HYV4EngineForCausalLM:
         # verify blocks (a model built with draft_steps=; a launch with --speculative-config, see spec_plan)
         "supports_spec_decode": True,
         "spec_requirements": ("device_propose",),
+        # decode_forward(output_budgets=): each row's remaining output tokens, for the row rule "short" (a plugin
+        # that does not know the key never passes the keyword: the rule is then "young")
+        "decode_output_budgets": True,
     }
     decode_input_update_contract = 1
 
@@ -144,9 +147,12 @@ class HYV4EngineForCausalLM:
         self._extra, self._dealt = {}, None  # row -> the rows dealt to its blocks; the live rows they were dealt for
         self._turn = 0
         self._born = [None] * self.rows  # per slot: the position of the request's first decode step
-        self.block_rule = os.environ.get(RULE_ENV, "young")
-        assert self.block_rule in ("young", "equal"), f"{RULE_ENV}={self.block_rule}: young | equal"
+        # auto: "short" when the plugin hands the rows' output budgets (decode_output_budgets), else "young"
+        self.block_rule = os.environ.get(RULE_ENV, "auto")
+        assert self.block_rule in ("auto", "short", "young", "equal"), f"{RULE_ENV}={self.block_rule}"
         self._deal_cfg = None
+        self._deal_log = os.environ.get(DEAL_LOG_ENV)  # a JSON line a deal (tests: what was dealt, from what)
+        self.deals = {"short": 0, "young": 0, "equal": 0}
         self.blocks, self.accepted = {}, {}  # blocks by rows; by (drafts, accepted)
         self.count = {k: 0 for k in ("prefill_steps", "prefill_passes", "prefill_tokens", "decode_steps", "decode_passes", "first_token_passes", "rows_in_passes", "copy_in", "copy_out", "frames_copied", "tables", "split_steps", "logit_reads", "onehot_steps", "block_passes", "tokens_committed", "drafts_cut")}  # fmt: skip
         self.busy_s = {"prefill": 0.0, "decode": 0.0, "copy": 0.0, "tables": 0.0, "prefill_call": 0.0, "decode_call": 0.0}
@@ -346,15 +352,19 @@ class HYV4EngineForCausalLM:
         return ids, logits
 
     # ---- verify blocks -----------------------------------------------------------------------------------------
-    def _deal(self, live: list, generated: list) -> None:
-        """The row rule (the serving loop's: policy.deal_rows): every live conversation has its row; a further row
-        of the pass goes where weight x expected commit is largest, as long as it raises the pass's weighted tokens
-        a second (the measured acceptance, the pass's cost by its live rows, what a pass with drafts costs more).
-        The weights are the loop's rule "young", 1 / (128 + the tokens the request has so far): the client's
-        per-user figure is a mean over requests, so a row is worth most on the request that has just started
-        (the loop's "short", by the request's output limit, needs a number the plugin does not hand a model);
-        HY4_VLLM_BLOCK_RULE=equal: equal blocks first. A conversation keeps its rows until the set of live rows
-        changes (every row of a block carries the conversation's frame list: a new deal is a table write)."""
+    def _deal(self, live: list, generated: list, limits: list = None) -> None:
+        """The row rule (the serving loop's: policy.deal_rows, as scheduler.Scheduler._layout calls it): every live
+        conversation has its row; a further row of the pass goes where weight x expected commit is largest, as long
+        as it raises the pass's weighted tokens a second (the measured acceptance, the pass's cost by its live
+        rows, what a pass with drafts costs more). The weights (policy.block_weights):
+          "short"  1 / the request's output limit: the client's per-user figure is a mean over requests, so a row is
+                   worth most on the request with the fewest tokens. ``limits``: per live row, from the plugin's
+                   ``output_budgets`` (the tokens left) plus the tokens the request has so far.
+          "young"  1 / (128 + the tokens the request has so far): needs no limit.
+          "equal"  equal blocks first.
+        HY4_VLLM_BLOCK_RULE=auto (the default): "short" when every live row's limit is known, else "young".
+        A conversation keeps its rows until the set of live rows changes (every row of a block carries the
+        conversation's frame list: a new deal is a table write), as the loop deals where its tables change."""
         if self._dealt == live:
             return
         from models.experimental.hy4_preview.fused.serve import policy
@@ -364,22 +374,38 @@ class HYV4EngineForCausalLM:
             cfg = ServeConfig(rows=self.rows, pass_rows=True)
             self._deal_cfg = (cfg, accept_ge(cfg.accept), float(os.environ.get(DRAFT_S_ENV, "0.005")))
         cfg, gains, draft_s = self._deal_cfg
-        weights = policy.block_weights(self.block_rule, [1] * len(live), generated, cfg.block_young)
+        known = limits is not None and all(v is not None for v in limits)
+        rule = self.block_rule
+        if rule == "auto" or (rule == "short" and not known):
+            rule = "short" if known else "young"
+        weights = policy.block_weights(rule, limits if known else [1] * len(live), generated, cfg.block_young)
         width = policy.deal_rows(len(live), self.rows, 1 + self._cap, gains, cfg.decode_cost, draft_s, self._turn, weights)
+        if self._deal_log:
+            with open(self._deal_log, "a") as f:
+                f.write(json.dumps({
+                    "live": live, "born": [self._born[row] for row in live], "generated": generated, "limits": limits,
+                    "rule": rule, "block_max": 1 + self._cap, "rotate": self._turn, "draft_s": draft_s, "width": width,
+                }) + "\n")  # fmt: skip
         self._turn += 1
+        self.deals[rule] += 1
         free = [row for row in range(self.rows) if row not in live]
         self._extra = {row: [free.pop(0) for _ in range(w - 1)] for row, w in zip(live, width)}
         self._dealt = list(live)
 
-    def _block_pass(self, steps: dict, drafts: dict):
+    def _block_pass(self, steps: dict, drafts: dict, left: dict = None):
         """One pass of verify blocks. steps = {row: (frames, token, position)}, drafts = {row: (ids ..)} the drafts
-        sent for the row (none: a block of one row). Returns {row: (accepted, tokens)}; the drafts the device made
-        behind each block's last token are kept for propose_draft_tokens. A conversation whose block has fewer
-        rows than drafts verifies the first of them only (the others count as rejected)."""
+        sent for the row (none: a block of one row), left = {row: the output tokens the request may still take}
+        (the plugin's output_budgets; None or a row missing: not known). Returns {row: (accepted, tokens)}; the
+        drafts the device made behind each block's last token are kept for propose_draft_tokens. A conversation
+        whose block has fewer rows than drafts verifies the first of them only (the others count as rejected), and
+        no block is wider than the tokens its request may still take (as the loop cuts it)."""
         from models.experimental.hy4_preview.fused.serve.engine import Block
 
-        live = sorted(steps)
-        self._deal(live, [max(steps[row][2] - (self._born[row] if self._born[row] is not None else 0), 0) for row in live])
+        live, left = sorted(steps), left or {}
+        # the tokens a request has so far: the step runs its last one, at ``position``; the first sat at ``born``
+        generated = [max(steps[row][2] + 1 - (self._born[row] if self._born[row] is not None else 0), 0) for row in live]
+        limits = [None if left.get(row) is None else left[row] + g for row, g in zip(live, generated)]
+        self._deal(live, generated, limits)
         wanted = [[] for _ in range(self.rows)]
         for row in live:
             for r in [row] + self._extra[row]:
@@ -395,6 +421,8 @@ class HYV4EngineForCausalLM:
             frames, token, position = steps[row]
             mine = tuple(int(t) for t in drafts.get(row, ()))
             room = min(len(self._extra[row]), (len(frames) * FRAME - 1 - position))  # (rows; positions the table maps)
+            if left.get(row) is not None:
+                room = min(room, max(left[row] - 1, 0))  # (a block of d drafts commits up to d + 1 tokens)
             if len(mine) > room:
                 self.count["drafts_cut"] += len(mine) - room
                 mine = mine[:room]
@@ -542,7 +570,7 @@ class HYV4EngineForCausalLM:
         return out
 
     # ---- decode ------------------------------------------------------------------------------------------------
-    def decode_forward(self, tokens, start_pos, page_table=None, kv_cache=None, enable_trace=False, read_from_device=True, slot_remap=None, sampling_params=None, reload_inputs=True, reload_page_table=False, reload_sampling_params=False, reset_sampling_state=False, spec_mode=None, num_valid_drafts=None, accepted_counts=None, **kwargs):  # fmt: skip
+    def decode_forward(self, tokens, start_pos, page_table=None, kv_cache=None, enable_trace=False, read_from_device=True, slot_remap=None, sampling_params=None, reload_inputs=True, reload_page_table=False, reload_sampling_params=False, reset_sampling_state=False, spec_mode=None, num_valid_drafts=None, accepted_counts=None, output_budgets=None, **kwargs):  # fmt: skip
         """One step: row i runs tokens[i, 0] at start_pos[i] (-1: idle) on page_table[i]'s frames. Returns int32
         ids [B] when the plugin samples on the device, else float32 logits [B, 1, V]; idle rows are 0.
         The verify call of a speculating launch (``spec_mode``; tokens and start_pos [B, 1 + K], column 0 the last
@@ -578,7 +606,11 @@ class HYV4EngineForCausalLM:
             if spec_mode is not None:
                 counts = _ints(num_valid_drafts, B)
                 given = {row: _ints(tokens[row, 1 : 1 + counts[row]]) for row in steps if counts[row]}
-            done = self._block_pass(steps, given)
+            left = None
+            if output_budgets is not None:  # (the fork's decode_output_budgets: -1 = no request / no limit)
+                budgets = _ints(output_budgets, B)
+                left = {row: budgets[row] for row in steps if budgets[row] >= 0}
+            done = self._block_pass(steps, given, left)
             self.count["decode_steps"] += 1
             self.busy_s["decode_call"] += time.perf_counter() - t_call
             self._write_stats()
@@ -637,6 +669,7 @@ class HYV4EngineForCausalLM:
             "logits": self.supports_logits,
             "max_block": self.max_block,
             "block_rule": self.block_rule,
+            "deals": dict(self.deals),
             "blocks_by_rows": {str(k): v for k, v in sorted(self.blocks.items())},
             "accepted": {f"{k[0]}:{k[1]}": v for k, v in sorted(self.accepted.items())},
         }
