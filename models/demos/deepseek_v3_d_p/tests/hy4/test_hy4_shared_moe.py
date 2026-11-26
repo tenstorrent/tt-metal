@@ -170,11 +170,25 @@ def test_hy4_sliced_moe(mesh_device, device_params, sp_axis):
     cache = base.CACHE_ROOT / f"layer{layer}_bfp4_{mesh_device.shape[0]}x{mesh_device.shape[1]}_sp{sp_axis}"
     cache.mkdir(parents=True, exist_ok=True)
 
+    def dram_free():
+        return int(ttnn.get_memory_view(mesh_device, ttnn.BufferType.DRAM).total_bytes_free_per_bank) * 8 / 1e6
+
+    free = [dram_free()]
     shared = shared_tensors(mesh_device, w["gate_up"], w["down"])
+    free.append(dram_free())
     layers = {}
+    layers["sliced"] = build(mesh_device, device_params, sp_axis, w, S, H, cache, layer, shared=shared)
+    free.append(dram_free())
     if WHOLE:
         layers["whole"] = build(mesh_device, device_params, sp_axis, w, S, H, cache, layer)
-    layers["sliced"] = build(mesh_device, device_params, sp_axis, w, S, H, cache, layer, shared=shared)
+        free.append(dram_free())
+        layers = {"whole": layers["whole"], "sliced": layers["sliced"]}
+    logger.info(
+        f"HY4_G50S DRAM a chip, layer {layer}: the shared tensors (64 routed entries: gate | up and down) "
+        f"{free[0] - free[1]:.1f} MB; the sliced layer's own tensors (gate, shared expert, tables) "
+        f"{free[1] - free[2]:.1f} MB"
+        + (f"; the whole-expert layer {free[2] - free[3]:.1f} MB (the same and its 8 whole experts)" if WHOLE else "")
+    )
     del w
 
     got, ms = {}, {}

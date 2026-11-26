@@ -73,6 +73,24 @@ class SharedExpertTensors:
         return gate, up, down
 
 
+# Layers whose routed experts run sliced when the prefill stack is built: {global layer index: SharedExpertTensors}.
+# Empty (the default): the stack as it is. Whoever owns the shared tensors registers them BEFORE building the stack
+# (tt_prefill_block.py hands TtMoe ``registered(layer_idx)``) and clears the registry when the tensors go.
+_REGISTRY: dict = {}
+
+
+def register(layer_idx: int, tensors: SharedExpertTensors) -> None:
+    _REGISTRY[int(layer_idx)] = tensors
+
+
+def registered(layer_idx: int):
+    return _REGISTRY.get(int(layer_idx))
+
+
+def clear() -> None:
+    _REGISTRY.clear()
+
+
 class TtSlicedRoutedExperts:
     """The routed half of a MoE layer on SharedExpertTensors: forward(x, scores, indices) -> routed output."""
 
@@ -214,8 +232,10 @@ class TtSlicedRoutedExperts:
         )
         return out
 
-    def gather_rows(self, x_rm, row_index, batch: int = 8):
-        """[cap, emb] bf16 row-major: x's rows at the rows of their local picks."""
+    def gather_rows(self, x_rm, row_index, batch: int = 8, processors: int = 1):
+        """[cap, emb] bf16 row-major: x's rows at the rows of their local picks. Every core takes a range of the
+        tokens; with ``processors`` 2 its two data-movement processors take half of it each (NoC 0 and NoC 1): that
+        form compiles on the mock and has NOT run on the board (the measured form is 1)."""
         out = ttnn.allocate_tensor_on_device(
             ttnn.Shape([self.cap, self.emb_dim]),
             ttnn.bfloat16,
@@ -224,31 +244,44 @@ class TtSlicedRoutedExperts:
             ttnn.DRAM_MEMORY_CONFIG,
         )
         gx, gy = self.grid
-        n_cores = gx * gy
+        n_movers = gx * gy * processors
         row_bytes, index_page = 2 * self.emb_dim, _page(4 * self.topk)
-        assert row_bytes % DRAM_ALIGNMENT == 0
-        max_tokens = -(-self.tokens // n_cores)
+        assert row_bytes % DRAM_ALIGNMENT == 0 and processors in (1, 2)
+        max_tokens = -(-self.tokens // n_movers)
         scratch = max_tokens * index_page + batch * row_bytes + 64
         cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, gy - 1))])
-        rt = ttnn.RuntimeArgs()
-        for y in range(gy):
-            for x in range(gx):
-                i = y * gx + x
-                rt[x][y] = [i * self.tokens // n_cores, (i + 1) * self.tokens // n_cores]
-        kernel = ttnn.KernelDescriptor(
-            kernel_source=str(KERNEL_DIR / "shared_gather.cpp"),
-            core_ranges=cores,
-            compile_time_args=[CB_SCRATCH, row_bytes, self.topk, self.cap, index_page, batch, max_tokens],
-            runtime_args=rt,
-            common_runtime_args=[x_rm.buffer_address(), row_index.buffer_address(), out.buffer_address()],
-            config=self._dm(),
-        )
-        cb = ttnn.CBDescriptor(
-            total_size=scratch,
-            core_ranges=cores,
-            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=CB_SCRATCH, data_format=ttnn.uint32, page_size=scratch)],
-        )
-        self._run([x_rm, row_index, out], ttnn.ProgramDescriptor(kernels=[kernel], semaphores=[], cbs=[cb]))
+        dm = ttnn.DataMovementConfigDescriptor
+        configs = [
+            dm(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0),
+            dm(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1),
+        ]
+        kernels, cbs = [], []
+        for p in range(processors):
+            rt = ttnn.RuntimeArgs()
+            for y in range(gy):
+                for x in range(gx):
+                    i = (y * gx + x) * processors + p
+                    rt[x][y] = [i * self.tokens // n_movers, (i + 1) * self.tokens // n_movers]
+            kernels.append(
+                ttnn.KernelDescriptor(
+                    kernel_source=str(KERNEL_DIR / "shared_gather.cpp"),
+                    core_ranges=cores,
+                    compile_time_args=[CB_SCRATCH + p, row_bytes, self.topk, self.cap, index_page, batch, max_tokens],
+                    runtime_args=rt,
+                    common_runtime_args=[x_rm.buffer_address(), row_index.buffer_address(), out.buffer_address()],
+                    config=configs[p],
+                )
+            )
+            cbs.append(
+                ttnn.CBDescriptor(
+                    total_size=scratch,
+                    core_ranges=cores,
+                    format_descriptors=[
+                        ttnn.CBFormatDescriptor(buffer_index=CB_SCRATCH + p, data_format=ttnn.uint32, page_size=scratch)
+                    ],
+                )
+            )
+        self._run([x_rm, row_index, out], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
         return out
 
     # ----------------------------------------------------------------------------------------------- forward

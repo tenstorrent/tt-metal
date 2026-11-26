@@ -8,6 +8,7 @@
 // local picks (a row index of `cap` or more is a pick of another chip's expert: skipped).
 //
 // compile-time args: [cb, row_bytes, topk, cap, index_page, batch, max_tokens]
+// A core runs it on one data-movement processor or on both (each its own scratch buffer and half of the tokens).
 // runtime args (per core): [t0, t1];  common runtime args: [x, row index, dispatch buffer] addresses
 
 #include <stdint.h>

@@ -75,6 +75,12 @@ def _check_ffn_2d_axis(model_cfg, mesh_device, tp_axis: int) -> None:
         )
 
 
+def _hy4_shared_experts(layer_idx):
+    from models.demos.deepseek_v3_d_p.tt.hy4 import shared_experts
+
+    return shared_experts.registered(layer_idx)
+
+
 class TtPrefillBlock(LightweightModule):
     """
     Single transformer block for DeepSeek V3 prefill.
@@ -691,6 +697,9 @@ class TtPrefillBlock(LightweightModule):
             weight_cache_path=weight_cache_path,
             layer_idx=layer_idx,
             overlap_shared_expert_with_dispatch=overlap_shared_expert_with_dispatch,
+            # Hy4 switch, off unless a layer's tensors were registered before the stack was built
+            # (tt/hy4/shared_experts.py register): that layer's routed experts run sliced on them.
+            hy4_shared_experts=_hy4_shared_experts(layer_idx),
             routing_use_l1_small_for_semaphores=routing_use_l1_small_for_semaphores,
             is_balanced=is_balanced,
             sp_axis=sp_axis,
