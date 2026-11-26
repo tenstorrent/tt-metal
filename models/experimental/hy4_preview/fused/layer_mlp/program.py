@@ -81,13 +81,20 @@ REDUCE_SETS = {  # reduce cores: (of a head, of the root)
 }
 REDUCE_CORES = int(os.environ.get("HY4_MLP_REDUCE", "8"))
 REDUCE, ROOT_REDUCE = REDUCE_SETS[REDUCE_CORES]
-# HY4_MLP_PAIR_SUM=1: the reduce cores sum their landings two slots at a time through the FPU
-# (fused/layer_common Transport(pair_sum=True)); default 0: slot by slot in the SFPU, as it was.
-PAIR_SUM = os.environ.get("HY4_MLP_PAIR_SUM", "0") == "1"
+# HY4_MLP_PAIR_SUM=1 / 0: the reduce cores sum their landings two slots at a time through the FPU
+# (fused/layer_common Transport(pair_sum=True)) / slot by slot in the SFPU, as it was. Unset: off at 8 rows (the
+# half as it was), on at 16 rows. Measured on 32 chips (logs g50m_r16_lat, g50m_r16_pair_lat): 8 rows, union 48:
+# 194.2 -> 186.1 us; 16 rows, 8 users x 2, union 83: 313.5 -> 297.5. F is then not the host's Float32 sum bit for
+# bit: 6 to 8 % of its elements differ, three quarters of those by one BFloat16 step, rms 1.0e-3 of F's (one more
+# rounding's worth); against exact arithmetic on the BFP4 weights F stays at pcc 1.00000.
+PAIR_SUM = {"1": True, "0": False}.get(os.environ.get("HY4_MLP_PAIR_SUM", ""))
 # us the root's router cores wait after the launch before they prefetch the router's weights (the site fetches its fn
 # pages from DRAM first: with 0 the site took 43 us instead of 33; 16 is the shortest of 0 / 10 / 16 / 22 / 28 that
 # gives the 33 back, log g50m_root_delay). HY4_MLP_ROOT_DELAY_US.
 ROOT_PREFETCH_DELAY = int(float(os.environ.get("HY4_MLP_ROOT_DELAY_US", "16")) * 1350)
+# (16 rows: the root's TWO sites fetch at the launch; of 8 / 16 / 24 / 32 us the site takes 51.2 / 51.4 / 41.7 / 42.4
+# us and the half 298.0 / 297.9 / 288.7 / 290.1, log g50m_r16_pair_layers: 24 unless the variable says otherwise)
+ROOT_PREFETCH_DELAY16 = int(float(os.environ.get("HY4_MLP_ROOT_DELAY_US", "24")) * 1350)
 
 
 def moe_defaults(arena: bool) -> dict:
@@ -249,8 +256,8 @@ class MlpLayer:
             core's 1/16 (12,288 B) on each core of the FIRST site (the attention half's 16-row F layout; ``f``),
             and no post-mix (fused/ihc_site does not take such an F apart).
         f (16 rows, out_split False): F's buffer; made here when None.
-        pair_sum: the reduce cores' sums two slots at a time through the FPU (Transport(pair_sum=); default: the
-            module's PAIR_SUM, HY4_MLP_PAIR_SUM). A caller's own transport decides for itself.
+        pair_sum: the reduce cores' sums two slots at a time through the FPU (Transport(pair_sum=); default:
+            HY4_MLP_PAIR_SUM, else off at 8 rows and on at 16). A caller's own transport decides for itself.
         shared_with: another MlpLayer, built first with the larger row count and its own arena: the other program
             set of the same layers ("the 8-row programs on the 16-row layout"). This one then uses that one's arena
             at its offsets, its site and the site's rows, its hub's small tensors (scores, picks, bias, status, the
@@ -284,6 +291,7 @@ class MlpLayer:
         assert not wide or (not dense and split != "tp32"), "16 rows: a MoE layer in a grouped split"
         heads, roots = reduce_cores if reduce_cores is not None else ((REDUCE16, ROOT_REDUCE) if wide else (REDUCE, ROOT_REDUCE))
         self.reduce, self.root_reduce = [tuple(c) for c in heads], [tuple(c) for c in roots]
+        self.pair_sum = pair_sum if pair_sum is not None else (PAIR_SUM if PAIR_SUM is not None else wide)
         # dense: layer 0's FFN as DENSE_SLICES always-on plain slots of two BFP4 terms each (fused/moe/prepare.py
         # dense_experts), no router: the slots are the same on every step and are written to the hubs' meta buffers
         self.dense = dense
@@ -334,7 +342,7 @@ class MlpLayer:
                 timing=timing,
                 arena=(self.arena, a_map),
                 x_address=x.buffer_address(),
-                pair_sum=PAIR_SUM if pair_sum is None else pair_sum,
+                pair_sum=self.pair_sum,
             )
         defines = list(moe_defines) + ([("HY4_TIMING", "1")] if timing else [])
         # the MoE piece's measured best: rectangular placement, 4 down cores per bank, the router cores cutting
@@ -391,7 +399,8 @@ class MlpLayer:
         if kwargs.get("router_prefetch") and "router_prefetch_delay" not in kwargs:
             # the root's router cores start their prefetch when the site has fetched its fn pages (the site reads
             # them from DRAM at the launch: together the site took 43.1 us instead of 33.3, log g50m_lat_full)
-            delay = ROOT_PREFETCH_DELAY if root_prefetch_delay_us is None else int(root_prefetch_delay_us * 1350)
+            default = ROOT_PREFETCH_DELAY16 if wide else ROOT_PREFETCH_DELAY
+            delay = default if root_prefetch_delay_us is None else int(root_prefetch_delay_us * 1350)
             root_kwargs["router_prefetch_delay"] = delay
         # 16 rows: the second site's cores leave the root's MoE placement (their working cores to idle ones)
         self.site2_cores = []
@@ -418,7 +427,7 @@ class MlpLayer:
                 root_reduce_cores=self.root_reduce,
                 wait_limit=wait_limit,
                 timing=timing,
-                pair_sum=PAIR_SUM if pair_sum is None else pair_sum,
+                pair_sum=self.pair_sum,
             )
         # (a caller's transport names its own reduce cores: they are this half's)
         self.reduce = [tuple(c) for c in self.t.reduce_cores((-1, -1))]

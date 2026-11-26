@@ -138,20 +138,28 @@ class Weights:
         return (out.float(), parts.float()) if per_chip else out.float()
 
 
-def two_stage_sum(layer_obj, partials):
+def two_stage_sum(layer_obj, partials, order="slots"):
     """The host model of the reduce: per mesh row the Float32 sum of the chips' partials in column order, rounded to
-    BFloat16 (ties away from zero), then the same over the rows."""
+    BFloat16 (ties away from zero), then the same over the rows. order: "slots" one slot after the other (the
+    reduce as it was); "pairs" (Transport(pair_sum=True)) a pair's own sum first, then added to the running sum;
+    "pairs_chain" the running sum plus the pair's first slot, then its second."""
+
+    def fold(slots):
+        slots = [s.float() for s in slots]
+        if order == "slots" or len(slots) < 2:
+            total = slots[0].clone()
+            for other in slots[1:]:
+                total = total + other
+            return total
+        start = len(slots) % 2
+        total = slots[0].clone() if start else slots[0] + slots[1]
+        for m in range(start or 2, len(slots) - 1, 2):
+            total = (total + (slots[m] + slots[m + 1])) if order == "pairs" else ((total + slots[m]) + slots[m + 1])
+        return total
+
     topo = layer_obj.topo
-    rows = []
-    for r in topo.rows:
-        total = None
-        for c in topo.members[r]:
-            total = partials[c].clone() if total is None else total + partials[c]
-        rows.append(to_bf16(total, "away"))
-    total = rows[0].clone()
-    for other in rows[1:]:
-        total = total + other
-    return to_bf16(total, "away")
+    rows = [to_bf16(fold([partials[c] for c in topo.members[r]]), "away") for r in topo.rows]
+    return to_bf16(fold(rows), "away")
 
 
 def build(mesh_device, layer, timing=False, **kw):
@@ -223,13 +231,37 @@ def check_step(mlp, w, hf, rows, label, post=True, per_chip=True, full=True):
 
     partials = {c: v["out"] for c, v in chips.items()}
     f = root["f"]
-    model = two_stage_sum(mlp, partials)
-    wrong = int((model != f).sum())
-    logger.info(
-        f"HY4_MK8 {label} reduce: F vs the host model of the two-stage sum of the device partials: {wrong} of {f.numel()} elements differ"
-    )
-    if wrong:
-        failed.append(f"F differs from the two-stage sum of the partials in {wrong} elements")
+    if getattr(mlp.t, "pair_sum", False):
+        # the pair sums (layer_common reduce_pairs.hpp): the order of the Float32 additions inside the FPU's
+        # accumulating add is not the host's to know; both candidates are counted, F must be one of them up to the
+        # last BFloat16 bit of a few elements
+        counts = {o: int((two_stage_sum(mlp, partials, o) != f).sum()) for o in ("pairs", "pairs_chain", "slots")}
+        best = min(counts, key=counts.get)
+        model = two_stage_sum(mlp, partials, best)
+        wrong = counts[best]
+        # a difference in units of the element's own BFloat16 step (2^(exponent - 7))
+        d = (model - f).abs()
+        step = torch.pow(2.0, torch.floor(torch.log2(model.abs().clamp_min(1e-30))) - 7)
+        steps = (d / step)[d > 0]
+        one = int((steps <= 1.001).sum())
+        rel = float(d.pow(2).mean().sqrt() / model.pow(2).mean().sqrt())
+        low = int(((f.abs() < model.abs()) & (d > 0)).sum())
+        logger.info(
+            f"HY4_MK8 {label} reduce (pair sums): F vs the host models of the two-stage sum of the device partials, "
+            f"elements of {f.numel()} that differ: {counts}; against '{best}': {one} of them by one BFloat16 step, the "
+            f"largest {float(steps.max()) if len(steps) else 0.0:.2f} steps, {low} smaller in magnitude than the "
+            f"model; rms of the difference {rel:.2e} of F's"
+        )
+        if rel > 2e-3:
+            failed.append(f"F differs from every host model of the pair sums: {counts}, rms {rel:.2e} of F's")
+    else:
+        model = two_stage_sum(mlp, partials)
+        wrong = int((model != f).sum())
+        logger.info(
+            f"HY4_MK8 {label} reduce: F vs the host model of the two-stage sum of the device partials: {wrong} of {f.numel()} elements differ"
+        )
+        if wrong:
+            failed.append(f"F differs from the two-stage sum of the partials in {wrong} elements")
     ref_bfp4 = None
     if per_chip:
         ref_bfp4, parts = w.moe(

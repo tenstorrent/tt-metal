@@ -425,6 +425,29 @@ def test_latency(mesh_device, prog, timing):
 
 
 @galaxy
+@pytest.mark.parametrize("delay", [8, 16, 24, 32], ids=lambda d: f"d{d}")
+def test_root_delay(mesh_device, delay):
+    """16 rows: the root's router cores start their prefetch ``delay`` us after the launch
+    (MlpLayer(root_prefetch_delay_us)); the root's two sites fetch their fn pages from DRAM at the launch. Stamped
+    build, 16 rows of 8 users x 2: the root's site, its router phase, the half."""
+    if is_mock():
+        pytest.skip("needs the board")
+    mlp, _ = build(mesh_device, timing=True, root_prefetch_delay_us=delay)
+    name, picks = latency_cases("r16")[0]
+    mlp.set_streams(crafted_streams(picks, mlp.rows))
+    mlp.set_f(torch.zeros(mlp.rows, HIDDEN))
+    mlp.set_rows((1 << len(picks)) - 1)
+    g50.run_checked(mlp, f"root delay {delay}")
+    eight = tracing.traced_ms(mesh_device, lambda: mlp.run(post=True), calls=8)["replay_ms"] * 1e3
+    s = g50.lat.stages(mlp)
+    logger.info(
+        f"HY4_R16 root delay {delay} us, {name}: {eight:.1f} us per call (stamped build); root site {s['site']:.1f}, "
+        f"x on the root's hub at {s['x_root']:.1f}, router phase root {s['router_root']:.1f} max "
+        f"{s['router_max']:.1f}, slowest chip x-to-partial {s['slowest'][1]:.1f}, F written {s['f']:.1f}"
+    )
+
+
+@galaxy
 def test_dump(mesh_device):
     """After a launch that did not end (the same job, no -x): what it left in L1 (moe/tests/l1_dump.py)."""
     l1_dump.run_dump(mesh_device)

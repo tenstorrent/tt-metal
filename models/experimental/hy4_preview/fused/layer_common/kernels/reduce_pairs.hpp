@@ -10,7 +10,7 @@
 //
 // Here a tile's first pair is one element-wise add of two unpacked tiles (SrcA + SrcB -> the Float32 DEST) and
 // every further pair one accumulating add (DEST += SrcA + SrcB): 4 unpack pairs and 4 FPU adds a tile for 8 slots,
-// up to 8 tiles of a part side by side in DEST and one pack each. The order of the Float32 additions is
+// up to 4 tiles of a part side by side in DEST and one pack each. The order of the Float32 additions is
 //     ((s0 + s1) + (s2 + s3)) + (s4 + s5) ...      (a pair's own sum first, as the FPU forms it)
 // which is not sum_slots' ((s0 + s1) + s2) + ...: the two can differ in the last Float32 bit before the one rounding
 // to BFloat16 (the slots are BFloat16 values, so a pair's sum is exact in Float32; the accumulating adds round).
@@ -32,7 +32,9 @@ namespace hy4l {
 // `cb` holds members * tiles pages (slot after slot); reserves and pushes `tiles` pages of cb_out. The caller pops
 // `cb`. Both buffers BFloat16, Float32 DEST accumulation.
 ALWI void sum_pairs(uint32_t cb, uint32_t members, uint32_t tiles, uint32_t cb_out) {
-    constexpr uint32_t BLOCK = 8;  // Float32 tiles DEST holds
+    // Float32 tiles side by side in DEST. 4, not 8: with 8 the first run on the board (log g50m_r16_xfer_pair_row)
+    // gave tiles 0..3 of every part the sums of tiles 4..7 (DEST indices 4..7 fell on 0..3) and the rest right.
+    constexpr uint32_t BLOCK = 4;
     cb_reserve_back(cb_out, tiles);
     for (uint32_t t0 = 0; t0 < tiles; t0 += BLOCK) {
         const uint32_t w = tiles - t0 < BLOCK ? tiles - t0 : BLOCK;
