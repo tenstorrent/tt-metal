@@ -219,8 +219,9 @@ MODULE_TIMEOUT_S = CHILD_TIMEOUT_S
 
 def _run_module_on_ranks(module: str, mgd: str, env: dict, results: str, ranks: int = 2) -> None:
     """Run the tt-run test module ``module`` whole on the ``ranks`` ranks ``mgd`` describes on this host, and require
-    every one of its tests to pass on every rank: none may fail or skip. Each rank reports its outcome in a file in ``results`` (the
-    ``pytest_sessionfinish`` of this directory's conftest), since tt-run can interleave the ranks' output lines."""
+    every one of its tests to pass on every rank: none may fail or skip. Each rank reports its outcome in a file in
+    ``results`` (the ``pytest_sessionfinish`` of this directory's conftest), since tt-run can interleave the ranks'
+    output lines."""
     if TT_RUN is None:
         pytest.skip("tt-run is not installed")
     if not os.path.isfile(mgd):

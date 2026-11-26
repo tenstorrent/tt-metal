@@ -352,7 +352,7 @@ def save(
         user_header = check_json("header", header or {})
         train_state = capture_train_state(scheduler=scheduler, dataloader=dataloader, rng=rng, rank=rank)
         # Read off the open mesh, no device work: checked across the ranks once the phase has passed.
-        holding = mesh_holding() if ranks is not None else None
+        holding = mesh_holding() if group.subset else None
         return target, user_header, train_state, holding
 
     # In a phase of its own, before any device work: resharding the FSDP modules frees a gathered module's full
@@ -360,8 +360,7 @@ def save(
     # every rank before any rank reshards, or the ranks would go on with different modules gathered and, on a mesh
     # they share, different device allocations.
     ckpt_dir, user_header, train_state, holding = group.phase("checking the arguments", check)
-    if ranks is not None:
-        group.require_whole_meshes(*holding)
+    group.require_whole_meshes(holding)
 
     def collect():
         reshard_fsdp_modules(model)

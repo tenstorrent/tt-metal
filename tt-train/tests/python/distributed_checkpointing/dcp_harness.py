@@ -110,17 +110,25 @@ def ranks_in_step(where: str) -> None:
 
 @contextlib.contextmanager
 def two_rank_world(mesh_shape: tuple[int, int], tag: str, what: str):
-    """For a tt-run module: open this rank's view of ``mesh_shape`` with axes ``("dp", "tp")`` and TP, and a directory
-    both ranks see (``DCP_SHARED_TMP``, else the system temporary directory), emptied before and removed after.
-    Yields ``(rank, root)``; skips without two ranks."""
+    """``rank_world`` of two ranks, each with its view of ``mesh_shape``."""
+    with rank_world(2, lambda rank: mesh_shape, tag, what) as world:
+        yield world
+
+
+@contextlib.contextmanager
+def rank_world(size: int, mesh_shape_of, tag: str, what: str):
+    """For a tt-run module of ``size`` ranks: open this rank's view of its mesh, ``mesh_shape_of(rank)``, with axes
+    ``("dp", "tp")`` and TP, and a directory every rank sees (``DCP_SHARED_TMP``, else the system temporary directory),
+    emptied before and removed after. Yields ``(rank, root)``; skips without ``size`` ranks."""
     if not ttnn.using_distributed_env():
         pytest.skip(f"needs {what}; launch with tt-run")
-    ttml.open_device_mesh(ttml.Mesh(mesh_shape, ("dp", "tp")))
+    if not ttnn.distributed_context_is_initialized():
+        ttnn.init_distributed_context()
+    if int(ttnn.distributed_context_get_size()) != size:
+        pytest.skip(f"needs exactly {size} ranks, launched with {int(ttnn.distributed_context_get_size())}")
+    rank = int(ttnn.distributed_context_get_rank())
+    ttml.open_device_mesh(ttml.Mesh(mesh_shape_of(rank), ("dp", "tp")))
     try:
-        size = int(ttnn.distributed_context_get_size())
-        if size != 2:
-            pytest.skip(f"needs exactly two ranks, launched with {size}")
-        rank = int(ttnn.distributed_context_get_rank())
         ctx = ttml.autograd.AutoContext.get_instance()
         ctx.initialize_parallelism_context(ttml.autograd.DistributedConfig(enable_ddp=False, enable_tp=True))
         root = os.path.join(os.environ.get("DCP_SHARED_TMP", tempfile.gettempdir()), f"dcp-{tag}-{os.getuid()}")

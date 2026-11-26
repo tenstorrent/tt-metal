@@ -309,7 +309,7 @@ def test_a_rank_that_placed_its_tensors_says_so_when_another_rank_fails(two_rank
 
 def test_differing_dataloaders_are_stored_per_rank(two_ranks, expect_error):
     """Data-parallel loaders keep a position (a seed, a shard) of their own: the ranks' differing states are stored
-    per world rank, and each rank restores its own. A rank that saved without a dataloader has no state to restore,
+    per rank, and each rank restores its own. A rank that saved without a dataloader has no state to restore,
     which a strict load with one refuses on every rank. A rank that passes no scheduler while the other passes one is
     refused by a strict load on both ranks, since every rank restores the one stored scheduler state; a load that is
     not strict leaves the scheduler and dataloader state stored for that rank unread, with a warning."""

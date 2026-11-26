@@ -96,7 +96,7 @@ if latest is not None:
 | `read_header(ckpt_dir)` | The `header=` dict passed to `save`, without a device. |
 | `read_index(ckpt_dir)` | The checkpoint's index, without a device. |
 | `read_train_state(ckpt_dir)` | The stored scheduler, dataloader and RNG state, without a device. |
-| `capture_rng(rank=None)` / `restore_rng(state, rank=None)` | Capture or restore this process's generators (ttml, `ttml.init`, Python, NumPy, torch when imported) outside a save or load, under the entry of position `rank`; by default the process's rank in its current context. |
+| `capture_rng(position=None, *, ranks=None)` / `restore_rng(state, position=None, *, ranks=None)` | Capture or restore this process's generators (ttml, `ttml.init`, Python, NumPy, torch when imported) outside a save or load, under the entry of `position`; by default the process's position in the group `ranks` lists, as `save` and `load` number it. |
 | `CheckpointError` | Base class of every checkpoint failure. |
 | `CheckpointFatalError` | An exchange between the ranks failed; end the job (section 4). |
 | `IncompleteCheckpointError` | A staging directory, or a missing, truncated or malformed `index.json` or `header.json`. |
@@ -262,9 +262,17 @@ as ranks that call different collectives do. A listed rank's mesh must be held b
 checks before any device work: a rank outside the list that shares a mesh would never join the FSDP reshard or a
 load's device allocations. The directory must be on a filesystem every host sees.
 
+**Rank numbers in a group.** The coordinator numbers the ranks of a save or load by their position in the group: with
+`ranks=`, rank 0 is the first rank listed, and an error from such a group says so. Rank 0 is the one that merges and
+finalizes.
+
 **Its own communicator.** The ranks of a save or load exchange their metadata on an MPI communicator of their own,
-which the listed ranks (or every rank of the context) create together on their first save or load and keep. Other MPI
-traffic between the same ranks, on the world communicator or any other, never mixes with it.
+which they make together on their first save or load and keep: every rank of the context duplicates the context's
+communicator, and listed ranks make one of their own with `create_sub_context`, which the other ranks take no part in.
+Other MPI traffic between the same ranks, on the world communicator or any other, never mixes with it, with one
+exception for listed ranks: when they make their communicator, on their first save or load together, no
+point-to-point message with tag 0 may be outstanding between them. tt-metal makes it under tag 0, and Open MPI matches
+that against such a message, which makes the save or load fail or hang.
 
 ```mermaid
 sequenceDiagram
@@ -478,8 +486,8 @@ sub-context saves to its own directory: a trainer at world ranks 4 to 7 writes `
 state under positions 0 to 3. So does a group listed with `ranks=`: ranks 0, 3 and 5 store theirs under positions 0, 1
 and 2. A load restores to each rank the state stored at its position, and the index lists every file by exact name, so
 a trainer resumes exactly on other world ranks, alone at 0 to 3 or beside rollout ranks placed elsewhere.
-`dcp.capture_rng` and `dcp.restore_rng` take the position as `rank`, by default the process's rank in its current
-context.
+`dcp.capture_rng` and `dcp.restore_rng` take the position as `position`, by default the process's position in the
+group their `ranks=` lists, as `save` and `load` number it.
 
 A group of another size than the saving one still loads every tensor, but each rank's per-rank state then comes from
 the rank that held its position under another layout, and the state stored for positions past the group's size is not

@@ -25,7 +25,9 @@ rank 0 merges the ranks' parts into one ``index.json`` (``_coordinator``). A fai
 the same error class. When the world also holds ranks that do not train (the rollout ranks of an asynchronous GRPO
 run), ``ranks=`` lists the ranks that save or load: only they call it, every one of them with the same list, and the
 others never hear of it. A listed rank must share its mesh with listed ranks only. The ranks exchange their metadata
-on a communicator of their own, so other MPI traffic between the same ranks never mixes with it. Per-rank state (the
+on a communicator of their own, so other MPI traffic between the same ranks never mixes with it, except that no
+point-to-point message with tag 0 may be outstanding between listed ranks when they make it, on their first save or
+load together (see ``_coordinator``). Per-rank state (the
 generators, a dataloader whose state differs between ranks) is keyed by the rank's position in that group, so a
 checkpoint resumes on any world ranks. A single process is the group of one and takes the same path.
 

@@ -74,12 +74,14 @@ def this_world_rank() -> int:
     return 0
 
 
-def this_context_rank() -> int:
-    """This process's rank in its current context (its own sub-context in a split launch); 0 when no distributed
-    context is initialized. It is the process's position in a save or load of the whole context."""
-    if ttnn.distributed_context_is_initialized():
-        return int(ttnn.distributed_context_get_rank())
-    return 0
+def this_position(ranks=None) -> int:
+    """This process's position in the group ``ranks`` lists, as ``save`` and ``load`` number it: its index in
+    ``ranks`` (ranks of its current context), or its rank in the current context when ``ranks`` is ``None``; 0 without
+    a distributed context. A ``ranks`` without this process is a ``ValueError``."""
+    from ._coordinator import context_rank_and_size, group_members  # here: _coordinator imports this module
+
+    rank, size = context_rank_and_size()
+    return group_members(ranks, rank, size).index(rank)
 
 
 def _mt19937_text_tokens() -> int:
@@ -87,13 +89,13 @@ def _mt19937_text_tokens() -> int:
     return len(ttml.autograd.AutoContext.get_instance().get_generator_state().split())
 
 
-def capture_rng(rank: int | None = None) -> dict:
-    """The state of every generator this process draws from, as JSON, under ``rank``'s entry: ttml, python, numpy,
-    ttml.init and torch when it is imported. A multi-rank save merges every rank's entry into one block, keyed by the
-    ranks' positions in the saving group. By default ``rank`` is this process's rank in its current context, its
-    position when the whole context saves; pass its position in ``ranks=`` to match a save of a subset."""
-    rank = this_context_rank() if rank is None else int(rank)
-    return {"format": RNG_FORMAT, "ranks": {str(rank): capture_process_rng()}}
+def capture_rng(position: int | None = None, *, ranks=None) -> dict:
+    """The state of every generator this process draws from, as JSON, under the entry of ``position``: ttml, python,
+    numpy, ttml.init and torch when it is imported. A multi-rank save merges every rank's entry into one block, keyed
+    by the ranks' positions in the saving group. By default ``position`` is this process's position in the group
+    ``ranks`` lists, as ``save(ranks=...)`` numbers it (every rank of the current context when ``ranks`` is None)."""
+    position = this_position(ranks) if position is None else int(position)
+    return {"format": RNG_FORMAT, "ranks": {str(position): capture_process_rng()}}
 
 
 def capture_process_rng() -> dict:
@@ -151,21 +153,29 @@ def _check_rng_format(state: dict) -> None:
         raise CheckpointError(f"RNG state format {state['format']!r} is not a version number") from None
     if version > RNG_FORMAT:
         raise VersionError(f"RNG state format {version} is newer than this reader ({RNG_FORMAT})")
+    bad = sorted(str(k) for k in state["ranks"] if not _is_position(k))
+    if bad:
+        raise CheckpointError(f"the RNG block's entries are keyed by position, a decimal number, not {bad}")
 
 
-def restore_rng(state: dict, rank: int | None = None) -> list[str]:
-    """Restore the generators ``capture_rng`` recorded for ``rank`` (by default this process's rank in its current
-    context, as ``capture_rng`` takes it); returns the names restored (``rng.ttml``, ``rng.python``, ``rng.numpy``,
-    ``rng.ttml_init``, ``rng.torch``). A rank without an entry keeps its generators, with a warning; torch's is restored
-    only when torch is imported."""
-    rank = this_context_rank() if rank is None else int(rank)
+def _is_position(key) -> bool:
+    """Whether ``key`` is a position as save writes it: the decimal digits of a non-negative int."""
+    return isinstance(key, str) and key.isascii() and key.isdigit()
+
+
+def restore_rng(state: dict, position: int | None = None, *, ranks=None) -> list[str]:
+    """Restore the generators ``capture_rng`` recorded for ``position`` (by default this process's position in the
+    group ``ranks`` lists, as ``capture_rng`` takes it); returns the names restored (``rng.ttml``, ``rng.python``,
+    ``rng.numpy``, ``rng.ttml_init``, ``rng.torch``). A position without an entry keeps its generators, with a warning;
+    torch's is restored only when torch is imported."""
+    position = this_position(ranks) if position is None else int(position)
     _check_rng_format(state)
-    ranks = state["ranks"]
-    own = ranks.get(str(rank))
+    entries = state["ranks"]
+    own = entries.get(str(position))
     if own is None:
         warnings.warn(
-            f"the checkpoint has no RNG state for rank {rank} (it has ranks {sorted(ranks, key=int)}); keeping the "
-            "current generators",
+            f"the checkpoint has no RNG state for position {position} (it has positions {sorted(entries, key=int)}); "
+            "keeping the current generators",
             stacklevel=2,
         )
         return []
@@ -344,6 +354,11 @@ def passed_components(*, scheduler=None, dataloader=None) -> int:
     return sum(bit for name, bit in _PASSED_BITS if components[name] is not None)
 
 
+def any_dataloader(passed: list[int]) -> bool:
+    """Whether any rank passes a dataloader, from every rank's ``passed_components``."""
+    return any(bits & dict(_PASSED_BITS)["dataloader"] for bits in passed)
+
+
 def check_schedulers_agree(passed: list[int]) -> None:
     """A strict load's refusal of ranks that disagree on passing a scheduler, from every rank's
     ``passed_components``, so every rank raises alike. The checkpoint stores one scheduler state, which every rank
@@ -375,19 +390,19 @@ def warn_unread_train_state(state: dict, passed: list[int], *, scheduler=None, d
             )
 
 
-def warn_other_group_size(state: dict, saved: int, size: int, *, rng: bool) -> None:
+def warn_other_group_size(state: dict, saved: int, size: int, *, rng: bool, dataloader: bool) -> None:
     """Warn, once per load (rank 0 calls it), when a group of another size than the saving one restores per-rank
-    state: the generators (with ``rng``) and a dataloader stored per rank go by position, so each rank restores the
-    state of the saving rank at its position, which ran another layout, and the state stored for positions past the
-    group's size is not restored."""
+    state: the generators (with ``rng``) and a dataloader stored per rank (when some rank passes a ``dataloader``) go
+    by position, so each rank restores the state of the saving rank at its position, which ran another layout, and the
+    state stored for positions past the group's size is not restored. A load that restores neither stays quiet."""
     if saved == size:
         return
     stored = {"generators": state.get("rng", {}).get("ranks", {}) if rng else {}}
-    stored["dataloader state"] = state.get(DATALOADER_RANKS, {})
+    stored["dataloader state"] = state.get(DATALOADER_RANKS, {}) if dataloader else {}
     per_rank = [name for name, entries in stored.items() if entries]
     if not per_rank:
         return
-    unread = sorted({int(k) for entries in stored.values() for k in entries if str(k).isdigit() and int(k) >= size})
+    unread = sorted({int(k) for entries in stored.values() for k in entries if _is_position(k) and int(k) >= size})
     message = (
         f"the checkpoint was saved by {saved} rank(s) and is loaded by {size}: each rank restores the "
         f"{' and '.join(per_rank)} of the saving rank at its position, which ran another layout"
