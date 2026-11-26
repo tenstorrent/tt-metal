@@ -27,7 +27,9 @@ conv   conversations of random tokens through the store (kv_store KvStore) and t
        (two passes in the workbench, the restore, a copy into the pool) between two of their passes.
 golden (HY4_BE_STAGES=golden,...; HY4_GOLDEN_DIR's 31-token and 3,000-token decode goldens of the depth): the first
        two parts of fused/model/tests/test_prefill_decode_model.py on the engine (prompt -> workbench -> pool ->
-       decode, teacher-forced): tokens and logits against the goldens, next to that test's in-place figures.
+       decode, teacher-forced): tokens and logits against the goldens, next to that test's in-place figures; then
+       prompts of 1,000 to 12,000 tokens against the IN-PLACE model's first token and logits of the same prompts
+       (fused/model/tests/test_inplace_ref.py writes them).
 sched  tests/test_scheduler.py's contract (the prefix of a pass is in the workbench; a request joins decode only
        after its copy-out; first step = last prompt token at position N - 1, then consecutive positions; never more
        steps than rows; tables written before the first pass after a binding change) asserted on the real engine
@@ -302,29 +304,44 @@ def goldens(eng, label):
             pcc_s.append(pcc(short["logits"][j].float(), logits[0]))
             if k < T_l:
                 pcc_l.append(pcc(long["logits"][k].float(), logits[1]))
-    # that test's parts 3 and 4: its 9,000-token prompt (three passes, two frames) and its 8,790-token second-turn
-    # prompt, each fresh through the workbench: the first token, to hold against the IN-PLACE model's of that test's
-    # log (the stack's caches read by the slot, no table): HY4_BE_INPLACE_TOKENS="<first>,<second>" asserts them
-    first = (ids_l[:N_l] * 3)[:9000]
-    second = first[:6000] + ids_s[:N_s] * 90
+    # prompts of several lengths (prefixes of the long golden's prompt repeated), each fresh through the workbench and
+    # decoded one step alone: the first token and the logits against the IN-PLACE model's of the same prompts
+    # (fused/model/tests/test_inplace_ref.py's file, HY4_BE_INPLACE_FILE: the stack's caches read by the slot, no table)
     store.unbind(0)
     store.unbind(1)
-    multi = []
-    for key, row, prompt in (("first", 2, first), ("second", 3, second)):
-        bring(key, row, prompt, 4)
-        got, _ = one({row: (prompt[-1], len(prompt) - 1)})
-        multi.append(got[row])
+    multi, ref = {}, None
+    path = os.environ.get("HY4_BE_INPLACE_FILE", f"generated/hy4_preview/logs/g50e_inplace_L{TD.LAYERS}.pt")
+    if not is_mock() and os.path.exists(path):
+        ref = torch.load(path)
+    lengths = sorted(ref["rows"]) if ref is not None else [9000]
+    base = ids_l[:N_l] * (max(lengths) // N_l + 1)
+    for i, length in enumerate(lengths):
+        prompt, row = base[:length], 2 + i % (ROWS - 2)
+        if store.binding[row] is not None:
+            old = store.binding[row]
+            store.unbind(row)
+            store.end(old, cached=0)
+            store.evict(old)
+        bring(("len", length), row, prompt, 4)
+        got, logits = one({row: (prompt[-1], length - 1)})
+        multi[length] = (got[row], None if logits is None else logits[row].clone())
     if is_mock():
         return
     lost = [j for j in range(T_s) if got_s[j] != want_s[j]]
     same_l = sum(a == b for a, b in zip(got_l, want_l))
     status = model.status()
-    inplace = [int(v) for v in os.environ.get("HY4_BE_INPLACE_TOKENS", "").split(",") if v]
+    inplace = []
+    if ref is not None:
+        for length in lengths:
+            r, (tok, lg) = ref["rows"][length], multi[length]
+            inplace.append(
+                (length, tok, r["token"], bool(torch.equal(lg, r["logits"])), round(float(pcc(r["logits"].float(), lg.float())), 6))
+            )
     logger.info(
-        f"HY4_BE {label} golden: the 9,000-token prompt (3 passes, 2 frames) and the 8,790-token one, first tokens through "
-        f"workbench and pool {multi}; the in-place model's (tests/test_prefill_decode_model.py, no tables): {inplace or 'not given'}"
+        f"HY4_BE {label} golden: prompts fresh through workbench and pool against the in-place model ({path}: "
+        f"{'not there' if ref is None else {k: ref[k] for k in ('layers', 'shared', 'max_seq')}}): (length, first token, the "
+        f"in-place model's, logits equal in every bit, pcc) {inplace or {k: v[0] for k, v in multi.items()}}"
     )
-    assert not inplace or multi == inplace, (multi, inplace)
     logger.info(
         f"HY4_BE {label} golden: ROW 0 (31-token prompt, workbench -> pool; row 1 prefilled after its step {half - 1}): token = "
         f"the golden's on {T_s - len(lost)} of {T_s} steps (lost {lost}); logits pcc min {min(pcc_s):.6f} mean "
@@ -333,6 +350,7 @@ def goldens(eng, label):
     )
     assert not status, status
     assert same_l >= len(got_l) - 1 and len(lost) <= T_s // 4, (lost, same_l)
+    assert all(tok == want for _, tok, want, _, _ in inplace), [v[:3] for v in inplace]
 
 
 # ----------------------------------------------------------------------------------------------------------- sched
