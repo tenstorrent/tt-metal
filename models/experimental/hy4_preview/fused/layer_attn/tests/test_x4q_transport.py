@@ -41,6 +41,7 @@ PIECE = 2 * 17 * 512  # 17,408
 SLOTS = int(os.environ.get("HY4_X4Q_SLOTS", "9"))
 assert 3 <= SLOTS <= 9
 CHUNK = int(os.environ.get("HY4_X4Q_CHUNK", str(17 * 512)))
+PARTS = int(os.environ.get("HY4_X4Q_PARTS", "2"))  # hand-overs a piece (2: one packet each)
 # sender core: the staging slots | 8 stage-2 slots. Group core: east, west, column piece | the column landing (two
 # pieces). (6, 0), (6, 1): 8 pieces; (6, 2): one. Every core: the words at A_W
 A_SLOTS, A_STAGE2 = 0, SLOTS * PIECE
@@ -77,7 +78,7 @@ def core_index(core):
 
 
 def order_of(r):
-    return [(r + k) % 8 for k in range(8)]
+    return [(r + k) % 8 for k in (0, 1, -1, 2, -2, 3, -3, 4)]
 
 
 def build(mesh_device, rung, parse_only):
@@ -113,16 +114,16 @@ def build(mesh_device, rung, parse_only):
         ctrl = word(W_CTRL)
         # (a two-chip row: the east neighbour is the west one as well; it then gets the E op only)
         if east in chips and east != coord:
-            ops["e"] = s.op(base + A_SLOTS, PIECE, chunk, LW, base, ctrl, [unicast(east)], own=False, handovers=8)
+            ops["e"] = s.op(base + A_SLOTS, PIECE, chunk, LW, base, ctrl, [unicast(east)], own=False, handovers=8 * PARTS)
         if west in chips and west not in (coord, east):
-            ops["w"] = s.op(base + A_SLOTS, PIECE, chunk, LE, base, ctrl, [unicast(west)], own=False, handovers=8)
+            ops["w"] = s.op(base + A_SLOTS, PIECE, chunk, LE, base, ctrl, [unicast(west)], own=False, handovers=8 * PARTS)
         for g in range(8):
             if g != r and (g, c) in chips:
                 ops["col"][g] = s.op(
-                    base + A_SLOTS, PIECE, chunk, GROUP[r], base + A_COL_LAND, ctrl, [unicast((g, c))], own=False, handovers=2
+                    base + A_SLOTS, PIECE, chunk, GROUP[r], base + A_COL_LAND, ctrl, [unicast((g, c))], own=False, handovers=2 * PARTS
                 )
         if opp in chips and opp not in (coord, east, west):
-            ops["opp"] = s.op(base + A_SLOTS, PIECE, chunk, LO, base, ctrl, [unicast(opp)], own=False)
+            ops["opp"] = s.op(base + A_SLOTS, PIECE, chunk, LO, base, ctrl, [unicast(opp)], own=False, handovers=PARTS)
         if not s.ops:
             continue
         s.finish(desc)
@@ -137,7 +138,7 @@ def build(mesh_device, rung, parse_only):
             + [0] * 8
             + [noc(g) for g in GROUP]
             + order_of(r)
-            + [SLOTS, 0, 0xFFFFFFFF, 0]
+            + [SLOTS, 0, 0xFFFFFFFF, 0, PARTS]
         )
         dm = lambda source, cores, args, defines: ttnn.KernelDescriptor(
             kernel_source=os.path.join(KERNELS, source),
@@ -153,14 +154,14 @@ def build(mesh_device, rung, parse_only):
         # the watches: how many arrivals each landing core of this chip gets
         need = {}
         if west in chips and west != coord:  # (the west neighbour's E op lands on LW)
-            need[LW] = 8
+            need[LW] = 8 * PARTS
         if east in chips and east not in (coord, west):
-            need[LE] = 8
+            need[LE] = 8 * PARTS
         if opp in chips and opp not in (coord, east, west):
-            need[LO] = 1
+            need[LO] = PARTS
         for g in range(8):
             if g != r and (g, c) in chips:
-                need[GROUP[g]] = 2
+                need[GROUP[g]] = 2 * PARTS
         needs[coord] = need
         if need and not parse_only:
             rt = ttnn.RuntimeArgs()

@@ -8,8 +8,10 @@
 // The wait is bounded (HY4L_WAIT_LIMIT polls without progress): the code and how many arrivals were seen go into this
 // core's status word and the kernel ends; the readers run into their own bounded waits.
 //
-// Runtime args: the counter's word, arrivals expected, then per arrival two targets: core (NoC x | y << 16;
-// 0xFFFFFFFF: none), mask word | bit << 8.
+// A piece arrives in `per` hand-overs (attn_x4q_coord.cpp): it is told when its last one has been counted.
+//
+// Runtime args: the counter's word, pieces expected, hand-overs a piece, then per piece two targets: core (NoC
+// x | y << 16; 0xFFFFFFFF: none), mask word | bit << 8.
 
 #include <cstdint>
 
@@ -20,11 +22,12 @@
 void kernel_main() {
     const uint32_t w = get_arg_val<uint32_t>(0);
     const uint32_t expected = get_arg_val<uint32_t>(1);
-    constexpr uint32_t TARGETS = 2, HEAD = 2;
+    const uint32_t per = get_arg_val<uint32_t>(2);
+    constexpr uint32_t TARGETS = 2, HEAD = 3;
     uint32_t told = 0, polls = 0;
     while (told < expected) {
         invalidate_l1_cache();
-        const uint32_t have = hy4a::word(w)[0];
+        const uint32_t have = hy4a::word(w)[0] / per;
         if (have > told) {
             for (; told < have && told < expected; ++told) {
                 for (uint32_t i = 0; i < TARGETS; ++i) {
@@ -45,6 +48,6 @@ void kernel_main() {
     }
     noc_async_atomic_barrier();
     if (told != 0) {
-        hy4a::take_word(w, told);
+        hy4a::take_word(w, told * per);
     }
 }

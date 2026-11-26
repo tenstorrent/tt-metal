@@ -84,7 +84,8 @@ void kernel_main() {
         // X4's four-link form (program.py _p2_quad): the column partner of mesh row `index` lands two pieces here,
         // the first for the two opposite-chain cores, the second for the two final-chain cores (4 arguments behind
         // the merge cores; 0xFFFFFFFF: none): bit `index` of their A_COLMASK
-        if (col && hy4a::word(hy4a::A_COLARR)[0] > col_seen) {
+        // (a piece arrives in `per` hand-overs, the argument behind the four cores)
+        if (col && hy4a::word(hy4a::A_COLARR)[0] >= (col_seen + 1) * get_arg_val<uint32_t>(MERGE + N + 4)) {
             for (uint32_t i = 0; i < 2; ++i) {
                 const uint32_t core = get_arg_val<uint32_t>(MERGE + N + 2 * col_seen + i);
                 if (core != 0xFFFFFFFFu) {
@@ -93,7 +94,7 @@ void kernel_main() {
                 }
             }
             if (++col_seen == 2) {
-                hy4a::take_word(hy4a::A_COLARR, 2);
+                hy4a::take_word(hy4a::A_COLARR, 2 * get_arg_val<uint32_t>(MERGE + N + 4));
                 col = false;
             }
             progress = true;

@@ -48,6 +48,7 @@ schedule that takes the operands whole) on BFP8 weights (layout.stored); the lan
 from __future__ import annotations
 
 import contextlib
+import os
 import dataclasses
 
 from pathlib import Path
@@ -223,6 +224,9 @@ A_X4Q_LAND, A_X4Q_LOCAL = 0, 32_768  # (6, 0..3): a landing; a final core's loca
 X4Q_SLOTS_A, X4Q_SLOTS_B = 5, 4
 assert X4Q_SLOTS_A * X4Q_PIECE <= A_COL and A_COL + (X4Q_SLOTS_B + 8) * X4Q_PIECE == ARENA_BYTES
 assert A_X4Q_PIECES + 4 * X4Q_PIECE == A_X4Q_COL
+X4Q_STEPS = [0, 1, -1, 2, -2, 3, -3, 4]  # the order of the groups, as mesh rows from the chip's own
+X4Q_PARTS = int(os.environ.get("HY4_ATTN_X4Q_PARTS", "2"))  # hand-overs a piece: 2 = one fabric packet (a partial) each
+assert X4Q_PARTS in (1, 2)
 W_FIN = 10  # a merge core's word 10 (the post hub alone counts ctx in its own): its quad's result has landed
 W_HAND = 32  # the sender core's hand-over words (collective_sender.cpp HY4_COLLECTIVE_HANDOVERS), 4 per op
 WORDS16 = W_HAND + 4 * 16
@@ -1860,7 +1864,7 @@ class AttnLayer:
             if quad:  # no row landing here; the column partner's first arrival is for the opposite chains' cores,
                 # its second for the final chains'
                 more = [self.noc_word(k) if has_opp else 0xFFFFFFFF for k in X4Q_OPP]
-                more += [self.noc_word(k) for k in X4Q_FINAL]
+                more += [self.noc_word(k) for k in X4Q_FINAL] + [X4Q_PARTS]
             rt[x][y] = head + [att(b, i) for b in range(len(sm.blocks))] + merge_words + more
         relay = "attn_relay16.cpp" if r16 else "attn_relay.cpp"
         relay_defines = ([("HY4A_EARLY_Q", "1")] if self.early_q else []) + ([("HY4A_X4Q", "1")] if quad else [])
@@ -2112,13 +2116,14 @@ class AttnLayer:
     def x4q_order(self, r):
         """The 8 head groups in the order the chips of mesh row ``r`` hand their stage-1 pieces over: their own
         group's first (its row merge is the first operand of every final chain of the row, and the column partners
-        need nothing of it), then down the column."""
-        return [(r + k) % 8 for k in range(8)]
+        need nothing of it), then the column partners one row down, one row up, two down, two up, ... (the column
+        pieces go north and south in turn)."""
+        return [(r + k) % 8 for k in X4Q_STEPS]
 
     def x4q_col_sources(self, r, rows):
         """The column partners (mesh rows) of the chip of mesh row ``r`` in the order their pieces for it are handed
         over (x4q_order of each): the one fixed sequence its column chains merge in."""
-        return [g for g in ((r - k) % 8 for k in range(1, 8)) if g in rows]
+        return [g for g in ((r - k) % 8 for k in X4Q_STEPS[1:]) if g in rows]
 
     def x4q_partners(self, coord):
         """(east neighbour, west neighbour, opposite chip) of the chip at ``coord`` in its mesh row, None for one
@@ -2164,7 +2169,7 @@ class AttnLayer:
         slots, stage2 = self.at(lay.staging), self.at(A_COL + X4Q_SLOTS_B * X4Q_PIECE)
         land = self.at(A_X4Q_LAND)
         op = lambda core, slot, counter, dst, n: sender.op(
-            slots, X4Q_PIECE, chunk, core, slot, self.aword(counter), [unicast(dst)], own=False, handovers=n
+            slots, X4Q_PIECE, chunk, core, slot, self.aword(counter), [unicast(dst)], own=False, handovers=n * X4Q_PARTS
         )
         e_op = op(X4Q_LW, land, W_ROWARR, east, 8) if has_e else NONE
         w_op = op(X4Q_LE, land, W_ROWARR, west, 8) if has_w else NONE
@@ -2184,7 +2189,7 @@ class AttnLayer:
             + [2 if g == r else 1 for g in range(8)]
             + [noc(m) for m in MERGE]
             + order
-            + [X4Q_SLOTS_A, A_COL - lay.staging, noc(POST_HUB), self.aword(W_CTX)]
+            + [X4Q_SLOTS_A, A_COL - lay.staging, noc(POST_HUB), self.aword(W_CTX), X4Q_PARTS]
         )
         desc.kernels = list(desc.kernels) + [
             self._dm(
@@ -2207,7 +2212,7 @@ class AttnLayer:
         if relays:
             rt = ttnn.RuntimeArgs()
             for core, arrivals in relays.items():
-                args = [W_ROWARR, len(arrivals)]
+                args = [W_ROWARR, len(arrivals), X4Q_PARTS]
                 for targets in arrivals:
                     targets = list(targets) + [(absent, 0)] * (2 - len(targets))
                     args += [v for pair in targets for v in pair]
