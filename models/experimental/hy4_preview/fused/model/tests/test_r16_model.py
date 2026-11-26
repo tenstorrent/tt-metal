@@ -125,6 +125,9 @@ def test_rows():
     rows = N_ROWS
     convs = list(range(2 * ROWS)) if rows == 2 * ROWS else list(range(ROWS * HALF, ROWS * HALF + ROWS))
     text = texts()
+    keep = min(STEPS, int(os.environ.get("HY4_R16_KEEP", "24")))  # passes (the last ones) whose logits are kept
+    probe = int(os.environ.get("HY4_R16_PROBE", "0"))  # the first passes program by program (a first board run)
+    prefixes = [int(v) for v in os.environ.get("HY4_R16_PREFIXES", "").split(",") if v]
     label = f"rows [{TD.LAYERS} layers, experts {TD.SPLIT}, {rows} rows, conversations {convs[0]}..{convs[-1]}, {STEPS} passes]"
     model = DM.DecodeModel.open(
         layers=TD.LAYERS,
@@ -136,16 +139,36 @@ def test_rows():
         **({"rows": rows} if rows != ROWS else {}),
     )
     try:
-        mesh = model.mesh
+        mesh, st = model.mesh, model.st
+        view = ttnn.get_memory_view(mesh, ttnn.BufferType.L1)
+        logger.info(
+            f"HY4_R16 {label}: built; L1 tensors {view.total_bytes_allocated_per_bank} of {view.total_bytes_per_bank} B "
+            f"a core; inputs {'on the device (feed)' if model.feed is not None else 'written by the host'}"
+        )
         ids, logits, ms = [], [], []
         t0 = time.perf_counter()
         for s in range(STEPS):
             t1 = time.perf_counter()
-            out, lg = model.step([text[c][s] for c in convs], [s] * rows, want_logits=True)
+            tokens, positions = [text[c][s] for c in convs], [s] * rows
+            kept = s >= STEPS - keep
+            if s < probe:
+                seen = []
+
+                def after(name):
+                    seen.append(name)
+                    logger.info(f"HY4_R16 {label}: pass {s}: program {name} ended on every chip")
+
+                out = model.step_probed(tokens, positions, after)
+                lg = model.read_logits() if kept else None
+            elif kept:
+                out, lg = model.step(tokens, positions, want_logits=True)
+            else:
+                out, lg = model.step(tokens, positions), None
             ms.append(1e3 * (time.perf_counter() - t1))
             ids.append([int(v) for v in out])
-            logits.append(lg.float().clone())
-            if s < 3 or s == STEPS - 1:
+            if lg is not None:
+                logits.append(lg.float().clone())
+            if s < 3 or s == STEPS - 1 or s % 512 == 511:
                 status = model.status()
                 logger.info(f"HY4_R16 {label}: pass {s}: ids {out}; {ms[-1]:.1f} ms on the host; status {status or 'at rest'}")
                 assert not status, status
@@ -154,38 +177,79 @@ def test_rows():
             "convs": convs,
             "ids": torch.tensor(ids),
             "logits": torch.stack(logits),
+            "first_kept": STEPS - keep,
             "layers": TD.LAYERS,
             "rows": rows,
         }
         torch.save(result, OUT)
-        logger.info(f"HY4_R16 {label}: ids and logits of {STEPS} passes saved to {OUT}")
+        logger.info(f"HY4_R16 {label}: ids of {STEPS} passes and logits of the last {keep} saved to {OUT}")
+        compare(result, label)
         # the pass's trace alone: all rows, then fewer live rows (the last rows idle)
-        if model.trace_id is not None:
+        tokens = [text[c][STEPS] for c in convs]
+        if model._trace_id is not None:
             lives = [int(v) for v in os.environ.get("HY4_R16_LIVE", str(rows)).split(",") if v]
-            tokens = [text[c][STEPS] for c in convs]
             for live in lives:
                 model._inputs([tokens[r] if r < live else None for r in range(rows)], [STEPS] * rows)
-                rounds = []
-                for _ in range(3):
-                    ttnn.synchronize_device(mesh)
-                    t1 = time.perf_counter()
-                    for _ in range(20):
-                        ttnn.execute_trace(mesh, model._trace_id, cq_id=0, blocking=False)
-                    ttnn.synchronize_device(mesh)
-                    rounds.append(1e3 * (time.perf_counter() - t1) / 20)
+                rounds = [model.time_pass(20) for _ in range(3)]
                 status = model.status()
                 logger.info(
                     f"HY4_R16 {label}: the pass's trace alone with {live} of {rows} rows live: "
                     f"{' / '.join(f'{v:.3f}' for v in rounds)} ms (20 replays a round); status {status or 'at rest'}"
                 )
                 assert not status, status
-        compare(result, label)
+        # the layers one by one: a trace of IN | layers 0..k-1 for each k (the difference of two is a layer with its
+        # launch gaps); needs the host-written inputs (HY4_DM_FEED=0: a replay is then the same pass)
+        if prefixes:
+            from models.experimental.hy4_preview.fused.model.program import Stack
+
+            assert model.feed is None, "HY4_R16_PREFIXES: HY4_DM_FEED=0 (a replay must be the same pass)"
+            model._inputs(tokens, [STEPS] * rows)
+            layer_of = lambda name: int(name.split("[")[1].rstrip("]"))
+            got = {}
+            for k in [0] + prefixes:
+                progs = [p for p in model.programs if layer_of(p[0]) < k]
+
+                def launch():
+                    model._launch_in()
+                    Stack.launch(progs)
+
+                launch()
+                ttnn.synchronize_device(mesh)
+                tid = ttnn.begin_trace_capture(mesh, cq_id=0)
+                try:
+                    launch()
+                finally:
+                    ttnn.end_trace_capture(mesh, tid, cq_id=0)
+                rounds = []
+                for _ in range(3):
+                    ttnn.synchronize_device(mesh)
+                    t1 = time.perf_counter()
+                    for _ in range(20):
+                        ttnn.execute_trace(mesh, tid, cq_id=0, blocking=False)
+                    ttnn.synchronize_device(mesh)
+                    rounds.append(1e3 * (time.perf_counter() - t1) / 20)
+                ttnn.release_trace(mesh, tid)
+                got[k] = min(rounds)
+                kinds = {}
+                for name, _, _ in progs:
+                    if layer_of(name) == k - 1:
+                        kinds[name.split("[")[0]] = 1
+                logger.info(
+                    f"HY4_R16 {label}: PREFIX IN | layers 0..{k - 1}: {' / '.join(f'{v:.3f}' for v in rounds)} ms"
+                    + (
+                        ""
+                        if k == 0
+                        else f"; layer {k - 1} ({' | '.join(kinds)}) = {1e3 * (got[k] - got[max(j for j in got if j < k)]):.1f} us"
+                        f" over prefix {max(j for j in got if j < k)}"
+                    )
+                )
     finally:
         model.close()
 
 
 def compare(mine, label):
-    """This run's rows against the same conversations of the runs named by HY4_R16_REF."""
+    """This run's rows against the same conversations of the runs named by HY4_R16_REF: the ids of every pass, the
+    logits of the passes both kept."""
     for path in REF:
         if not os.path.exists(path):
             logger.info(f"HY4_R16 {label}: no reference file {path}")
@@ -193,6 +257,7 @@ def compare(mine, label):
         ref = torch.load(path)
         common = [c for c in mine["convs"] if c in ref["convs"]]
         steps = min(mine["ids"].shape[0], ref["ids"].shape[0])
+        first = max(mine["first_kept"], ref["first_kept"])
         same = total = 0
         low, lows, flips = 1.0, [], []
         for c in common:
@@ -200,18 +265,22 @@ def compare(mine, label):
             worst = 1.0
             for s in range(steps):
                 total += 1
-                la, lb = mine["logits"][s, a], ref["logits"][s, b]
-                worst = min(worst, pcc(la, lb))
-                if int(mine["ids"][s, a]) == int(ref["ids"][s, b]):
-                    same += 1
-                else:
+                equal = int(mine["ids"][s, a]) == int(ref["ids"][s, b])
+                same += int(equal)
+                margin = None
+                if s >= first:
+                    la = mine["logits"][s - mine["first_kept"], a]
+                    lb = ref["logits"][s - ref["first_kept"], b]
+                    worst = min(worst, pcc(la, lb))
                     top = torch.topk(lb, 2).values
-                    flips.append((c, s, int(mine["ids"][s, a]), int(ref["ids"][s, b]), round(float(top[0] - top[1]), 3)))
+                    margin = round(float(top[0] - top[1]), 3)
+                if not equal:
+                    flips.append((c, s, int(mine["ids"][s, a]), int(ref["ids"][s, b]), margin))
             lows.append(round(worst, 6))
             low = min(low, worst)
         logger.info(
             f"HY4_R16 {label}: against {os.path.basename(path)} ({ref['rows']} rows a pass), conversations "
-            f"{common[0]}..{common[-1]}, {steps} passes: ids equal {same} of {total}; logits pcc min {low:.6f} "
-            f"(per conversation {lows}); differing ids (conversation, pass, mine, reference, the reference's top-1 "
-            f"margin): {flips[:12]}{' ...' if len(flips) > 12 else ''}"
+            f"{common[0]}..{common[-1]}, {steps} passes: ids equal {same} of {total}; logits of passes {first}.."
+            f"{steps - 1}: pcc min {low:.6f} (per conversation {lows}); differing ids (conversation, pass, mine, "
+            f"reference, the reference's top-1 margin): {flips[:16]}{' ...' if len(flips) > 16 else ''}"
         )

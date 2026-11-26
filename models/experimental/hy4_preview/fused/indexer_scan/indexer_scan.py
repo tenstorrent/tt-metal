@@ -734,7 +734,8 @@ class Cut:
 
     A Scan of several blocks (Scan(blocks=2): 16 token rows): ONE program for all of its users, user u of block b on
     the scan core of (u, bank b); a cut page per block (``cuts_of[b]``: what that block's merge wrote, its 8 words);
-    the table has 1 + blocks * users rows (kernels/cut.cpp HY4_CUT_BLOCKS)."""
+    the table has 1 + blocks * users rows and user 0's core collects every user's count (kernels/cut.cpp
+    HY4_CUT_BLOCKS: only the cut word's index differs from the one-block text; a semaphore per user: 16)."""
 
     def __init__(self, scan: Scan):
         assert scan.cfg.mode == "tree"
@@ -782,10 +783,9 @@ class Cut:
         scan, cfg, mesh = self.scan, self.cfg, self.mesh_device
         user_cores = self.user_cores()
         cores = _core_set(user_cores)
-        # (the collector of a block: the core of its first user)
-        collectors = [
-            mesh.worker_core_from_logical_core(ttnn.CoreCoord(*user_cores[b * cfg.users])) for b in range(self.blocks)
-        ]
+        users = len(user_cores)
+        assert users <= 16, "a program has 16 semaphores: one per user of the table"
+        collector = mesh.worker_core_from_logical_core(ttnn.CoreCoord(*user_cores[0]))
 
         def cb(index, page, pages):
             return ttnn.CBDescriptor(
@@ -813,24 +813,22 @@ class Cut:
                     user * BANKS * 2,
                     cuts[block][d].buffer_address(),
                     table[d].buffer_address(),
-                    collectors[block].x,
-                    collectors[block].y,
+                    collector.x,
+                    collector.y,
                 ]
             desc = ttnn.ProgramDescriptor(
                 kernels=[
                     ttnn.KernelDescriptor(
                         kernel_source=f"{KERNELS}/cut.cpp",
                         core_ranges=cores,
-                        compile_time_args=[cfg.users, cfg.chunks_per_bank.bit_length() - 1],
+                        compile_time_args=[users, cfg.chunks_per_bank.bit_length() - 1],
                         runtime_args=rt,
                         defines=[("HY4_CUT_BLOCKS", str(self.blocks))] if self.blocks > 1 else [],
                         config=ttnn.WriterConfigDescriptor(),
                         compiler_include_paths=[str(KERNEL_DIR)],
                     )
                 ],
-                semaphores=[
-                    ttnn.SemaphoreDescriptor(id=u, core_ranges=cores, initial_value=0) for u in range(cfg.users)
-                ],
+                semaphores=[ttnn.SemaphoreDescriptor(id=u, core_ranges=cores, initial_value=0) for u in range(users)],
                 cbs=[cb(0, WORD_TILE_BYTES, 2), cb(1, TOPK * 4, 1), cb(2, 64, 1)],
             )
             mesh_desc[ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(*coord), ttnn.MeshCoordinate(*coord))] = desc
