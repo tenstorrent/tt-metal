@@ -23,6 +23,7 @@ from models.common.utility_functions import comp_pcc
 from models.experimental.alpamayo2_edge.host.generation import mask_logits
 from models.experimental.alpamayo2_edge.reference.model import VisionLanguageModel
 from models.experimental.alpamayo2_edge.tests.common import (
+    is_most_likely,
     NAV_TEXT,
     assert_pcc,
     driving_prompt,
@@ -94,7 +95,7 @@ def test_model(device):
             tokens, expected = greedy(reference, prompt)
             logger.info(f"{nav_text!r}: reference chain of thought {load_tokenizer().decode(tokens)!r}")
             first = tt_model.prefill(prompt)
-            decoded = [tt_model.decode(token) for token in tokens[:-1]]
+            decoded = [tt_model.decode_and_draw(token) for token in tokens[:-1]]
             actual = [first] + [logits for logits, _ in decoded]
 
             for step, (reference_logits, logits) in enumerate(zip(expected, actual)):
@@ -104,10 +105,17 @@ def test_model(device):
                     top_token(logits) == tokens[step]
                 ), f"step {step}: token {top_token(logits)}, reference {tokens[step]}"
             for step, (logits, drawn) in enumerate(decoded, start=1):
-                assert drawn == top_token(logits), f"step {step}: drawn {drawn}, most likely {top_token(logits)}"
+                assert is_most_likely(logits, drawn), f"step {step}: drew {drawn}, most likely {top_token(logits)}"
+
+            # Drawn at upstream's temperature and top-p after the greedy steps above: the same seed
+            # repeats its chain of thought, and no draw is a trajectory code or end-of-text.
+            sampled = [tt_model.generate(prompt, max_new_tokens=MAX_COT_TOKENS, seed=7).tokens for _ in range(2)]
+            assert sampled[0] == sampled[1], f"seed 7 drew {sampled[0]}, then {sampled[1]}"
+            allowed = mask_logits(torch.zeros(text_config().vocab_size), prompt_config()) == 0
+            assert all(allowed[token] for token in sampled[0]), f"drew a masked token in {sampled[0]}"
 
             # The same chain of thought with every token after the first drawn on device and fed to
             # the next step there; generate decodes the last token too, past the rows checked.
             generated = tt_model.generate(prompt, max_new_tokens=MAX_COT_TOKENS, temperature=0)
-            assert generated == tokens, f"generated {generated}, reference {tokens}"
+            assert generated.tokens == tokens, f"generated {generated.tokens}, reference {tokens}"
             check_kv_cache(tt_model, reference, len(prompt) + len(tokens) - 1)

@@ -8,7 +8,6 @@ from models.experimental.alpamayo2_edge.tt.model_config import matmul_compute_co
 from models.experimental.alpamayo2_edge.tt.text.model_config import (
     DECODE_FC1_MATMUL,
     DECODE_FC2_MATMUL,
-    DECODE_MEMORY_CONFIG,
     PREFILL_FC1_MATMUL,
     PREFILL_FC2_MATMUL,
     PREFILL_MEMORY_CONFIG,
@@ -68,12 +67,11 @@ class TtTextMLP(LightweightModule):
         return out
 
     def forward_decode(self, x):
-        """One token's rows ``x`` ``[1, 1, DECODE_ROWS, hidden]``; does not consume ``x``. fc1's output stays
-        width-sharded, the layout fc2 reads, and the relu and square overwrite it in one op."""
+        """One token's rows ``x`` ``[1, 1, DECODE_ROWS, hidden]``, sharded as the decode residual, as is the
+        output; does not consume ``x``. fc1's output stays width-sharded, the layout fc2 reads, and the relu and
+        square overwrite it in one op."""
         h = self.fc1_decode(x)
         ttnn.unary_chain(h, RELU_SQUARE, output_tensor=h)
-        out_sharded = self.fc2_decode(h)
+        out = self.fc2_decode(h)
         ttnn.deallocate(h)
-        out = ttnn.sharded_to_interleaved(out_sharded, DECODE_MEMORY_CONFIG)
-        ttnn.deallocate(out_sharded)
         return out

@@ -9,7 +9,7 @@ import ttnn
 
 class TtTrace:
     """A device-only ``step`` that returns a tensor or a tuple of them, replayed from a trace; each call
-    returns ``to_host`` of the outputs.
+    returns ``to_host`` of the outputs, given the call's keyword arguments.
 
     ``step`` reads its inputs from device tensors its owner overwrites from the host between calls.
     Every buffer a replay reads must be allocated before the capture: a replay writes its
@@ -31,18 +31,18 @@ class TtTrace:
         self.trace_id = None
         self.output = None
 
-    def __call__(self):
+    def __call__(self, **to_host_kwargs):
         if not self.compiled:
             output = self.step()
             self.compiled = True
-            out = self.to_host(output)
+            out = self.to_host(output, **to_host_kwargs)
             for tensor in _tensors(output):
                 ttnn.deallocate(tensor)
             return out
         if self.trace_id is None:
             self._capture()
         ttnn.execute_trace(self.device, self.trace_id, cq_id=0, blocking=False)
-        return self.to_host(self.output)
+        return self.to_host(self.output, **to_host_kwargs)
 
     def _capture(self):
         trace_id = ttnn.begin_trace_capture(self.device, cq_id=0)

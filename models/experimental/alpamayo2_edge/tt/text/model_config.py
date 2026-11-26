@@ -5,15 +5,16 @@
 """Layouts of the TTNN language model per mode.
 
 Prefill runs the prompt in chunks of rows, each through every layer before the next, so one
-chunk's activations stay in L1; decode runs one new token, padded to a tile row. Matmul weights
-are shared by both modes: bfloat8_b, tiled in DRAM, at the precision settings of
-``tt/model_config.py``.
+chunk's activations stay in L1; decode runs one new token, padded to a tile row. Each mode keeps its
+own copy of the matmul weights, bfloat8_b in DRAM at the precision settings of ``tt/model_config.py``:
+prefill reads them interleaved, decode and the lm_head width-sharded over the DRAM banks
+(``TtDecodeLinear``).
 """
 
 import math
 
 import ttnn
-from models.experimental.alpamayo2_edge.tt.matmul_config import DecodeMatmulConfig, MatmulConfig
+from models.experimental.alpamayo2_edge.tt.matmul_config import DEST_TILES, DecodeMatmulConfig, MatmulConfig
 from models.experimental.alpamayo2_edge.tt.model_config import TILE
 
 # Whatever the prefill reads or builds over the whole prompt: the frames' patches, the token ids and
@@ -75,16 +76,65 @@ def check_measured_configs(device_grid):
     )
 
 
-# Measured per matmul on a P100 for one decode token, with the activation and output on 32 cores so fc1's
-# output is the layout fc2 reads.
-DECODE_QKV_MATMUL = DecodeMatmulConfig(input_cores=32, workers_per_bank=4, in0_block_w=1)
-DECODE_O_PROJ_MATMUL = DecodeMatmulConfig(input_cores=32, workers_per_bank=3, in0_block_w=2)
-DECODE_FC1_MATMUL = DecodeMatmulConfig(input_cores=32, workers_per_bank=4, in0_block_w=1)
-DECODE_FC2_MATMUL = DecodeMatmulConfig(input_cores=32, workers_per_bank=3, in0_block_w=2)
-# The lm_head runs on the vocabulary in this many column chunks: a whole vocabulary's output does not fit a
-# core's L1, and more chunks measured slower.
+# Decode's residual stream is width-sharded over this many cores of the grid's first row. One row keeps the
+# shard grid a rectangle, which the sharded RMSNorm needs; the decode matmuls read and write the same layout.
+DECODE_RESIDUAL_CORES = 8
+# The MLP intermediate's cores: fc1 writes it there and fc2 reads it from there, and its relu and square
+# run on them, the fastest core count measured for that op.
+DECODE_MLP_CORES = 32
+# Cores per DRAM bank and input blocks measured per matmul on a P100 for one decode token, with the
+# activation on the residual's cores (the MLP's on DECODE_MLP_CORES), within a microsecond of the
+# fastest input core count for each.
+DECODE_QKV_MATMUL = DecodeMatmulConfig(input_cores=DECODE_RESIDUAL_CORES, workers_per_bank=4, in0_block_w=2)
+DECODE_O_PROJ_MATMUL = DecodeMatmulConfig(input_cores=DECODE_RESIDUAL_CORES, workers_per_bank=2, in0_block_w=2)
+DECODE_FC1_MATMUL = DecodeMatmulConfig(
+    input_cores=DECODE_RESIDUAL_CORES, workers_per_bank=4, in0_block_w=1, output_cores=DECODE_MLP_CORES
+)
+DECODE_FC2_MATMUL = DecodeMatmulConfig(
+    input_cores=DECODE_MLP_CORES, workers_per_bank=3, in0_block_w=2, output_cores=DECODE_RESIDUAL_CORES
+)
+# The fewest column chunks of the vocabulary whose lm_head output fits a core's L1. Every chunk runs with
+# LM_HEAD_MATMUL; its input core count is the one measured fastest on a P100, so the final norm's output
+# is resharded to it.
 LM_HEAD_CHUNKS = 2
 LM_HEAD_MATMUL = DecodeMatmulConfig(input_cores=64, workers_per_bank=3, in0_block_w=2)
+
+
+def width_sharded_memory_config(device, width: int, cores: int) -> ttnn.MemoryConfig:
+    """``[DECODE_ROWS, width]`` width-sharded in L1 over the first ``cores`` cores, row by row."""
+    grid = ttnn.num_cores_to_corerangeset(cores, device.compute_with_storage_grid_size(), row_wise=True)
+    return ttnn.create_sharded_memory_config(
+        shape=(DECODE_ROWS, width // cores),
+        core_grid=grid,
+        strategy=ttnn.ShardStrategy.WIDTH,
+        orientation=ttnn.ShardOrientation.ROW_MAJOR,
+        use_height_and_width_as_shard_shape=True,
+    )
+
+
+def decode_residual_memory_config(device, hidden: int) -> ttnn.MemoryConfig:
+    assert DECODE_RESIDUAL_CORES <= device.compute_with_storage_grid_size().x, "the residual's cores span one row"
+    return width_sharded_memory_config(device, hidden, DECODE_RESIDUAL_CORES)
+
+
+def decode_norm_program_config(hidden: int) -> ttnn.LayerNormShardedMultiCoreProgramConfig:
+    """The RMSNorm over the decode residual's shards, writing the same shards."""
+    block_w = hidden // TILE // DECODE_RESIDUAL_CORES
+    return ttnn.LayerNormShardedMultiCoreProgramConfig(
+        compute_with_storage_grid_size=(DECODE_RESIDUAL_CORES, 1),
+        subblock_w=max(w for w in range(1, DEST_TILES + 1) if block_w % w == 0),
+        block_h=DECODE_ROWS // TILE,
+        block_w=block_w,
+        inplace=False,
+    )
+
+
+def decode_norm_kwargs(device, hidden: int) -> dict:
+    """``TtTextRMSNorm``'s layout arguments for the decode residual: its shards in, the same shards out."""
+    return {
+        "memory_config": decode_residual_memory_config(device, hidden),
+        "program_config": decode_norm_program_config(hidden),
+    }
 
 
 def prefill_rows(prompt_len: int) -> int:

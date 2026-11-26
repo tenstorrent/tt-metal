@@ -15,6 +15,7 @@ import torch
 
 from models.experimental.alpamayo2_edge.host.generation import mask_logits
 from models.experimental.alpamayo2_edge.tests.common import (
+    is_most_likely,
     NAV_TEXT,
     assert_pcc,
     driving_prompt,
@@ -77,6 +78,6 @@ def test_prefill_trace(device):
             assert_pcc(expected, logits, LOGITS_PCC)
             token = top_token(expected)
             assert top_token(logits) == token, f"{path}: token {top_token(logits)}, reference {token}"
-            decoded, drawn = tt_model.decode(token)
+            decoded, drawn = tt_model.decode_and_draw(token)
             assert_pcc(reference.decode(token), decoded, LOGITS_PCC)
-            assert drawn == top_token(decoded), f"{path}: drawn {drawn}, most likely {top_token(decoded)}"
+            assert is_most_likely(decoded, drawn), f"{path}: drew {drawn}, most likely {top_token(decoded)}"

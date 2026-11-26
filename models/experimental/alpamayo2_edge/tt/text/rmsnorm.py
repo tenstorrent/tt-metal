@@ -15,12 +15,13 @@ class TtTextRMSNorm(LightweightModule):
         self.compute_config = norm_compute_config(device)
         self.weight = as_norm_weight(state_dict[f"{prefix}weight"], device)
 
-    def forward(self, x, memory_config):
-        """Does not consume ``x``."""
+    def forward(self, x, memory_config, program_config=None):
+        """Does not consume ``x``. A sharded ``x`` takes a sharded ``program_config`` and keeps its shards."""
         return ttnn.rms_norm(
             x,
             epsilon=self.eps,
             weight=self.weight,
             memory_config=memory_config,
+            program_config=program_config,
             compute_kernel_config=self.compute_config,
         )

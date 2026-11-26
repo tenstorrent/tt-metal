@@ -21,31 +21,33 @@ from models.experimental.alpamayo2_edge.tt.text.model_config import DECODE_MEMOR
 
 # The most candidates ttnn.sampling draws from.
 TOP_K = 32
+# The masked logits row folds into this many rows, so one top-k finds every row's TOP_K candidates at
+# once; FOLD_ROWS * TOP_K candidates is a power-of-two count of tiles, as ttnn.sampling takes them.
+FOLD_ROWS = TILE
 
 
-def host_settings(temperature: float, top_p: float) -> list[ttnn.Tensor]:
-    """``TtTokenSampler``'s ``k``, ``p`` and inverse temperature for one drawing setting, on host."""
+def _row_major(t: torch.Tensor, dtype, device=None) -> ttnn.Tensor:
+    return ttnn.from_torch(t, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+
+
+def _host_settings(temperature: float, top_p: float) -> list[ttnn.Tensor]:
+    """``k``, ``p`` and the inverse temperature for one drawing setting, on host."""
     greedy = temperature == 0
     return [
-        ttnn.from_torch(
-            torch.tensor([1 if greedy else TOP_K], dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT
-        ),
-        ttnn.from_torch(torch.tensor([top_p]), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT),
-        ttnn.from_torch(
-            torch.tensor([1.0 if greedy else 1 / temperature]), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT
-        ),
+        _row_major(torch.tensor([1 if greedy else TOP_K], dtype=torch.int32), ttnn.uint32),
+        _row_major(torch.tensor([top_p]), ttnn.bfloat16),
+        _row_major(torch.tensor([1.0 if greedy else 1 / temperature]), ttnn.bfloat16),
     ]
 
 
-def host_seed(seed: int) -> ttnn.Tensor:
-    """A step's seed as ``TtTokenSampler.seed`` takes it, on host."""
-    return ttnn.from_torch(torch.tensor([seed], dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
-
-
 class TtTokenSampler:
-    """Draws the next token from a logits row ``[1, 1, 1, vocab]`` row-major and writes it to ``token``, ``[1, DECODE_ROWS]`` uint32 repeated over the rows, the layout ``embed``
-    reads, so the next decode step reads it on device. The host writes ``settings`` (``host_settings``)
-    before a chain of thought and ``seed`` before every step.
+    """Draws the next token from a logits row ``[1, 1, 1, vocab]`` row-major into ``token``:
+    ``[1, DECODE_ROWS]`` uint32, the token repeated over the rows, as ``embed`` reads it, so the next
+    decode step reads it on device.
+
+    Its device inputs are written from the host through ``set_settings`` (before a chain of thought;
+    greedy until then), ``set_seed`` (before every step) and ``set_token`` (a token of the host's own);
+    every one is allocated here, before any trace that reads it is captured.
     """
 
     def __init__(self, device, config: PromptConfig, vocab: int):
@@ -56,24 +58,33 @@ class TtTokenSampler:
             device=device,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
-
-        def row_major(t, dtype):
-            return ttnn.from_torch(t, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
-
-        self.token = row_major(torch.zeros(1, DECODE_ROWS, dtype=torch.int32), ttnn.uint32)
-        self.seed = row_major(torch.zeros(1, dtype=torch.int32), ttnn.uint32)
-        # The masked row folds into DECODE_ROWS rows, so one top-k over all of them finds each row's
-        # candidates at once; a row's offset maps a candidate back to its vocabulary id.
-        assert vocab % (DECODE_ROWS * TILE) == 0, f"{vocab} columns do not fold into {DECODE_ROWS} rows of tiles"
-        self.fold = vocab // DECODE_ROWS
-        offsets = (torch.arange(DECODE_ROWS, dtype=torch.int32) * self.fold)[:, None].expand(DECODE_ROWS, TOP_K)
+        self.token = _row_major(torch.zeros(1, DECODE_ROWS, dtype=torch.int32), ttnn.uint32, device)
+        self.seed = _row_major(torch.zeros(1, dtype=torch.int32), ttnn.uint32, device)
+        assert vocab % (FOLD_ROWS * TILE) == 0, f"{vocab} columns do not fold into {FOLD_ROWS} rows of tiles"
+        self.fold = vocab // FOLD_ROWS
+        offsets = (torch.arange(FOLD_ROWS, dtype=torch.int32) * self.fold)[:, None].expand(FOLD_ROWS, TOP_K)
         self.row_offsets = ttnn.from_torch(
             offsets[None, None].contiguous(), dtype=ttnn.int32, layout=ttnn.TILE_LAYOUT, device=device
         )
         # One user: the token's row.
         self.core = ttnn.num_cores_to_corerangeset(1, device.compute_with_storage_grid_size(), row_wise=True)
-        self.user = row_major(torch.zeros(1, dtype=torch.int32), ttnn.uint32)
-        self.settings = [ttnn.to_device(t, device) for t in host_settings(1.0, 1.0)]
+        self.user = _row_major(torch.zeros(1, dtype=torch.int32), ttnn.uint32, device)
+        self.settings = [ttnn.to_device(t, device) for t in _host_settings(0, 1.0)]
+        self.current_settings = (0, 1.0)
+
+    def set_settings(self, temperature: float, top_p: float):
+        if (temperature, top_p) != self.current_settings:
+            for host, device_setting in zip(_host_settings(temperature, top_p), self.settings):
+                ttnn.copy_host_to_device_tensor(host, device_setting)
+            self.current_settings = (temperature, top_p)
+
+    def set_seed(self, seed: int):
+        ttnn.copy_host_to_device_tensor(_row_major(torch.tensor([seed], dtype=torch.int32), ttnn.uint32), self.seed)
+
+    def set_token(self, token: int):
+        """Makes ``token`` the next decode step's input."""
+        host = _row_major(torch.full((1, DECODE_ROWS), token, dtype=torch.int32), ttnn.uint32)
+        ttnn.copy_host_to_device_tensor(host, self.token)
 
     def __call__(self, logits: ttnn.Tensor) -> ttnn.Tensor:
         """Writes the token to ``token`` and returns a copy ``[1, DECODE_ROWS]``. Does not consume ``logits``."""
@@ -88,7 +99,7 @@ class TtTokenSampler:
     def _draw(self, row):
         """The drawn token ``[1, 1, 1, 1]``: each folded row's top-k, then sampling over all of them."""
         folded = ttnn.to_layout(
-            ttnn.reshape(row, (1, 1, DECODE_ROWS, self.fold)), ttnn.TILE_LAYOUT, memory_config=DECODE_MEMORY_CONFIG
+            ttnn.reshape(row, (1, 1, FOLD_ROWS, self.fold)), ttnn.TILE_LAYOUT, memory_config=DECODE_MEMORY_CONFIG
         )
         values, indices = ttnn.topk(folded, k=TOP_K, dim=-1)
         ttnn.deallocate(folded)
@@ -96,7 +107,7 @@ class TtTokenSampler:
         ttnn.deallocate(indices)
         ids = ttnn.add(local, self.row_offsets, dtype=ttnn.int32)
         ttnn.deallocate(local)
-        candidates = DECODE_ROWS * TOP_K
+        candidates = FOLD_ROWS * TOP_K
         values_rm = ttnn.to_layout(values, ttnn.ROW_MAJOR_LAYOUT)
         ttnn.deallocate(values)
         flat_values = ttnn.to_layout(ttnn.reshape(values_rm, (1, 1, 1, candidates)), ttnn.TILE_LAYOUT)

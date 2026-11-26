@@ -29,7 +29,6 @@ from models.experimental.alpamayo2_edge.tests.common import (
 from models.experimental.alpamayo2_edge.tt.text.kv_cache import TtLayerKVCache
 from models.experimental.alpamayo2_edge.tt.text.model import TtLanguageModel
 from models.experimental.alpamayo2_edge.tt.text.model_config import (
-    DECODE_MEMORY_CONFIG,
     DECODE_ROWS,
     KV_PAGE_ROWS,
     PREFILL_INPUT_MEMORY_CONFIG,
@@ -37,6 +36,8 @@ from models.experimental.alpamayo2_edge.tt.text.model_config import (
     PREFILL_ROW_ALIGN,
     prefill_chunk_spans,
     prefill_rows,
+    decode_norm_kwargs,
+    decode_residual_memory_config,
 )
 from models.experimental.alpamayo2_edge.tt.text.prefill import PrefillChunk
 from models.experimental.alpamayo2_edge.tt.text.rope import TtDecodeRope, host_prefill_tables
@@ -93,13 +94,17 @@ def mode_rows(x: torch.Tensor, mode: str) -> torch.Tensor:
     return x[:prompt_len] if mode == "prefill" else x[prompt_len:]
 
 
-def mode_memory_config(mode: str):
-    return PREFILL_MEMORY_CONFIG if mode == "prefill" else DECODE_MEMORY_CONFIG
+def norm_kwargs(mode: str, device) -> dict:
+    """``TtTextRMSNorm``'s layout arguments for a mode's activations, as the decoder layer passes them."""
+    if mode == "prefill":
+        return {"memory_config": PREFILL_MEMORY_CONFIG}
+    return decode_norm_kwargs(device, text_config().hidden_size)
 
 
 def rows_to_device(x: torch.Tensor, device, mode: str) -> ttnn.Tensor:
     """``[n, d]`` -> ``[1, 1, rows, d]`` bf16 tiles: prefill pads the prompt to the rows it runs and
-    keeps it where the language model reads its input, decode pads one token to its rows."""
+    keeps it where the language model reads its input, decode pads one token to its rows and shards
+    them as the decode residual."""
     rows = prefill_rows(x.shape[0]) if mode == "prefill" else DECODE_ROWS
     x = torch.nn.functional.pad(x, (0, 0, 0, rows - x.shape[0]))
     return ttnn.from_torch(
@@ -107,7 +112,9 @@ def rows_to_device(x: torch.Tensor, device, mode: str) -> ttnn.Tensor:
         dtype=ttnn.bfloat16,
         layout=ttnn.TILE_LAYOUT,
         device=device,
-        memory_config=PREFILL_INPUT_MEMORY_CONFIG if mode == "prefill" else DECODE_MEMORY_CONFIG,
+        memory_config=(
+            PREFILL_INPUT_MEMORY_CONFIG if mode == "prefill" else decode_residual_memory_config(device, x.shape[-1])
+        ),
     )
 
 

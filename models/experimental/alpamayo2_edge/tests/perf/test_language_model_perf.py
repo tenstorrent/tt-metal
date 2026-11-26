@@ -118,10 +118,13 @@ def test_decode_perf(device):
     rope = TtDecodeRope(device, text_config(), prompt_len + UNTIMED_STEPS + DECODE_STEPS)
     decode = TtTracedDecode(device, tt_model, rope, TtTokenSampler(device, prompt_config(), tt_model.vocab))
 
-    def step(index: int, **kwargs) -> tuple[int, torch.Tensor | None]:
-        return decode(index, decode_position(index, rope_delta), index, temperature=TEMPERATURE, top_p=TOP_P, **kwargs)
+    def step(index: int, **kwargs) -> tuple[torch.Tensor | None, int]:
+        # Any seed works; the cache index gives each step its own.
+        return decode(
+            index, decode_position(index, rope_delta), seed=index, temperature=TEMPERATURE, top_p=TOP_P, **kwargs
+        )
 
-    assert_pcc(expected, step(prompt_len, token=token, read_logits=True)[1], LOGITS_PCC)
+    assert_pcc(expected, step(prompt_len, token=token, read_logits=True)[0], LOGITS_PCC)
     # The timed steps decode the tokens drawn on device, as a chain of thought does.
     step(prompt_len + 1)
     try:

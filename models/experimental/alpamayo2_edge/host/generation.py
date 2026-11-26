@@ -2,7 +2,8 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""Chain-of-thought generation on the host, shared by the PyTorch reference and the TTNN model.
+"""Chain-of-thought generation on the host, for the PyTorch reference and the TTNN model's ``decode``.
+The TTNN model's own ``generate`` draws on device with the same masking and settings.
 
 Follows ``Alpamayo2Edge.sample_trajectories_from_data`` in NVlabs ``alpamayo2-edge``: the
 logits never pick a trajectory code or end-of-text, so the chain of thought ends only at
@@ -27,7 +28,8 @@ MAX_NEW_TOKENS = 256
 @dataclass
 class Generation:
     tokens: list[int]
-    logits: list[torch.Tensor]  # float32 [vocab] that each token was drawn from
+    # float32 [vocab] that each token was drawn from; empty when they were drawn on device.
+    logits: list[torch.Tensor]
     # The chain of thought reached the trajectory expert's start token.
     finished: bool
 

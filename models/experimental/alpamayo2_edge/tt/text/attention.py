@@ -107,8 +107,8 @@ class TtTextAttention(LightweightModule):
         return out
 
     def forward_decode(self, x, cos, sin, cache_index, cache: TtLayerKVCache):
-        """``x`` ``[1, 1, DECODE_ROWS, hidden]`` holds the token in row 0; ``cache_index`` is an int32 device
-        tensor ``[1]``. Does not consume ``x``."""
+        """``x`` ``[1, 1, DECODE_ROWS, hidden]`` holds the token in row 0, sharded as the decode residual, as is
+        the output; ``cache_index`` is an int32 device tensor ``[1]``. Does not consume ``x``."""
         qkv_sharded = self.qkv_decode(x)
         qkv = ttnn.sharded_to_interleaved(qkv_sharded, DECODE_MEMORY_CONFIG)
         ttnn.deallocate(qkv_sharded)
@@ -149,8 +149,6 @@ class TtTextAttention(LightweightModule):
         ttnn.deallocate(attn_sharded)
         concat_interleaved = ttnn.sharded_to_interleaved(concat, DECODE_MEMORY_CONFIG)
         ttnn.deallocate(concat)
-        out_sharded = self.o_proj_decode(concat_interleaved)
+        out = self.o_proj_decode(concat_interleaved)
         ttnn.deallocate(concat_interleaved)
-        out = ttnn.sharded_to_interleaved(out_sharded, DECODE_MEMORY_CONFIG)
-        ttnn.deallocate(out_sharded)
         return out

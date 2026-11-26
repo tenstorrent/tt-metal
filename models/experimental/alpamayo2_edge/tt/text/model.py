@@ -16,6 +16,8 @@ from models.experimental.alpamayo2_edge.tt.text.model_config import (
     LM_HEAD_CHUNKS,
     LM_HEAD_MATMUL,
     PREFILL_MEMORY_CONFIG,
+    decode_norm_kwargs,
+    decode_residual_memory_config,
     prefill_chunk_spans,
 )
 from models.experimental.alpamayo2_edge.tt.text.prefill import PrefillChunk
@@ -29,7 +31,8 @@ class TtLanguageModel(LightweightModule):
     the reference's ``TextModel`` and ``LanguageModel`` in one module.
 
     Both modes take input embeddings: ``embed`` looks up token ids, and the caller puts image
-    tokens in a prompt's image rows. Both return the next token's logits as one row-major row.
+    tokens in a prompt's image rows. Prefill returns the next token's logits as one row-major row;
+    decode also returns the token its sampler draws from them.
     """
 
     def __init__(self, device, config, state_dict, lm_head_state_dict, max_cache_len: int):
@@ -39,6 +42,8 @@ class TtLanguageModel(LightweightModule):
             TtTextDecoderLayer(device, config, state_dict, f"layers.{i}.") for i in range(config.num_hidden_layers)
         ]
         self.norm = TtTextRMSNorm(device, config, state_dict, "norm.")
+        self.residual_memory_config = decode_residual_memory_config(device, config.hidden_size)
+        self.decode_norm = decode_norm_kwargs(device, config.hidden_size)
         lm_head = linear_weight(lm_head_state_dict, "")
         vocab = lm_head.shape[1]
         chunk = vocab // LM_HEAD_CHUNKS
@@ -89,11 +94,12 @@ class TtLanguageModel(LightweightModule):
         return sum(chunk.n for chunk in self.lm_head)
 
     def _next_token_logits(self, x) -> ttnn.Tensor:
-        """The logits of row 0 of ``x`` ``[1, 1, TILE, hidden]`` in L1, ``[1, 1, 1, vocab]`` row-major in DRAM:
-        reading one row back moves a 32nd of the tile row. Consumes ``x``."""
-        normed = self.norm(x, DECODE_MEMORY_CONFIG)
+        """The logits of row 0 of ``x`` ``[1, 1, TILE, hidden]``, sharded as the decode residual, as
+        ``[1, 1, 1, vocab]`` row-major in DRAM: reading one row back moves a 32nd of the tile row.
+        Consumes ``x``."""
+        normed = self.norm(x, **self.decode_norm)
         ttnn.deallocate(x)
-        sharded = ttnn.interleaved_to_sharded(normed, self.lm_head[0].input_memory_config)
+        sharded = ttnn.to_memory_config(normed, self.lm_head[0].input_memory_config)
         ttnn.deallocate(normed)
         rows = []
         for chunk in self.lm_head:
@@ -134,7 +140,9 @@ class TtLanguageModel(LightweightModule):
             last_token_selector, h, memory_config=DECODE_MEMORY_CONFIG, compute_kernel_config=self.compute_config
         )
         ttnn.deallocate(h)
-        return self._next_token_logits(last)
+        last_sharded = ttnn.interleaved_to_sharded(last, self.residual_memory_config)
+        ttnn.deallocate(last)
+        return self._next_token_logits(last_sharded)
 
     def decode(self, x, cos, sin, cache_index, sampler: TtTokenSampler) -> tuple[ttnn.Tensor, ttnn.Tensor]:
         """Writes the token in row 0 of ``x`` ``[1, 1, DECODE_ROWS, hidden]`` at ``cache_index``. Consumes ``x``.
@@ -142,7 +150,9 @@ class TtLanguageModel(LightweightModule):
         Returns the logits after the token, ``[1, 1, 1, vocab]`` row-major in DRAM, and the token
         ``sampler`` draws from them, which it also writes to its ``token``.
         """
+        residual = ttnn.interleaved_to_sharded(x, self.residual_memory_config)
+        ttnn.deallocate(x)
         for layer, cache in zip(self.layers, self.caches):
-            x = layer.forward_decode(x, cos, sin, cache_index, cache)
-        logits = self._next_token_logits(x)
+            residual = layer.forward_decode(residual, cos, sin, cache_index, cache)
+        logits = self._next_token_logits(residual)
         return logits, sampler(logits)

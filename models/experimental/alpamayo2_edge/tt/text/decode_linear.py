@@ -16,19 +16,7 @@ import ttnn
 from models.common.lightweightmodule import LightweightModule
 from models.experimental.alpamayo2_edge.tt.matmul_config import DecodeMatmulConfig
 from models.experimental.alpamayo2_edge.tt.model_config import TILE, WEIGHT_DTYPE, matmul_compute_config
-from models.experimental.alpamayo2_edge.tt.text.model_config import DECODE_ROWS
-
-
-def width_sharded_memory_config(device, width: int, cores: int) -> ttnn.MemoryConfig:
-    """``[DECODE_ROWS, width]`` width-sharded in L1 over the first ``cores`` cores, row by row."""
-    grid = ttnn.num_cores_to_corerangeset(cores, device.compute_with_storage_grid_size(), row_wise=True)
-    return ttnn.create_sharded_memory_config(
-        shape=(DECODE_ROWS, width // cores),
-        core_grid=grid,
-        strategy=ttnn.ShardStrategy.WIDTH,
-        orientation=ttnn.ShardOrientation.ROW_MAJOR,
-        use_height_and_width_as_shard_shape=True,
-    )
+from models.experimental.alpamayo2_edge.tt.text.model_config import DECODE_ROWS, width_sharded_memory_config
 
 
 class TtDecodeLinear(LightweightModule):
@@ -36,9 +24,13 @@ class TtDecodeLinear(LightweightModule):
         """``weight`` is ``[in, out]``."""
         super().__init__()
         self.k, self.n = weight.shape
+        output_cores = config.output_cores or config.input_cores
         assert (
             self.k % (TILE * config.input_cores) == 0
         ), f"{self.k} inputs do not split over {config.input_cores} cores"
+        # The matmul writes its output on as many cores as its per-core width fills, which is output_cores
+        # only when the output tiles split evenly over them.
+        assert self.n % (TILE * output_cores) == 0, f"{self.n} outputs do not split over {output_cores} cores"
         banks = device.dram_grid_size().x
         # The DRAM shards cover the output columns padded to a whole tile per bank; the tensor keeps its width.
         shard_width = math.ceil(self.n / (TILE * banks)) * TILE
@@ -59,7 +51,7 @@ class TtDecodeLinear(LightweightModule):
         self.program_config = ttnn.MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig(
             in0_block_w=config.in0_block_w,
             per_core_M=DECODE_ROWS // TILE,
-            per_core_N=math.ceil(self.n / TILE / config.input_cores),
+            per_core_N=self.n // TILE // output_cores,
             fused_activation=None,
             num_workers_per_dram_bank=config.workers_per_bank,
             use_multicore_pipeline=True,
@@ -69,7 +61,13 @@ class TtDecodeLinear(LightweightModule):
     def forward(self, x):
         """``x`` ``[1, 1, DECODE_ROWS, in]``, L1 interleaved or already sharded as ``input_memory_config``;
         returns ``[1, 1, DECODE_ROWS, out]`` width-sharded in L1. Does not consume ``x``."""
-        sharded = x if x.is_sharded() else ttnn.interleaved_to_sharded(x, self.input_memory_config)
+        if x.is_sharded():
+            assert (
+                x.memory_config() == self.input_memory_config
+            ), f"input sharded as {x.memory_config()}, the matmul reads {self.input_memory_config}"
+            sharded = x
+        else:
+            sharded = ttnn.interleaved_to_sharded(x, self.input_memory_config)
         out = ttnn.linear(
             sharded,
             self.weight,

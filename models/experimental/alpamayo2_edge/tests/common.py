@@ -22,6 +22,7 @@ from loguru import logger
 from models.common.utility_functions import comp_pcc
 from models.experimental.alpamayo2_edge.config import PromptConfig, TextConfig, VisionConfig
 from models.experimental.alpamayo2_edge.host.cameras import CAMERA_FRAME_COUNTS
+from models.experimental.alpamayo2_edge.host.generation import mask_logits
 from models.experimental.alpamayo2_edge.host.prompt import Observation, Prompt, build_prompt
 from models.experimental.alpamayo2_edge.reference.model import VisionLanguageModel
 from models.experimental.alpamayo2_edge.weights import load_hf_config, load_tokenizer
@@ -56,6 +57,13 @@ def text_config() -> TextConfig:
 @lru_cache
 def prompt_config() -> PromptConfig:
     return PromptConfig.from_hf_config(load_hf_config())
+
+
+def is_most_likely(logits: torch.Tensor, token: int) -> bool:
+    """Whether ``token`` has the highest allowed logit: bf16 logits can tie at the top, and a device top-k
+    need not break the tie the way the host's argmax does."""
+    allowed = mask_logits(logits.float(), prompt_config())
+    return bool(allowed[token] == allowed.max())
 
 
 @lru_cache

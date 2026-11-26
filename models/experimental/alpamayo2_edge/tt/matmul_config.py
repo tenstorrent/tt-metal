@@ -98,9 +98,11 @@ def largest_subblock(block_h: int, block_w: int) -> tuple[int, int]:
 
 @dataclass(frozen=True)
 class DecodeMatmulConfig:
-    """``input_cores`` is the activation's and output's shard count, ``workers_per_bank`` the cores
-    reading each DRAM bank, ``in0_block_w`` the input tiles per streamed weight block."""
+    """``input_cores`` is the activation's shard count and ``output_cores`` the output's, the input's when
+    unset; ``workers_per_bank`` the cores reading each DRAM bank, ``in0_block_w`` the input tiles per
+    streamed weight block."""
 
     input_cores: int
     workers_per_bank: int
     in0_block_w: int
+    output_cores: int | None = None
