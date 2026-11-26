@@ -151,3 +151,38 @@
   - TILE output;
   - BLOCK-sharded input;
   - a ragged unit split (padding steps).
+
+## Refinement 4 — HEIGHT_SHARDED placement + reflect / replicate / circular padding
+- Date: 2026-11-26
+- What was done:
+  - **HEIGHT_SHARDED (design regime R7)** added to `SUPPORTED["memory_layout"]`. It is the one-column instance of the Refinement 1 shard gather: `_shard_map` gained a HEIGHT branch (one channel slice holding every channel, pixel-row shards over the grid cores in row-major order). Everything else is reused unchanged: the own shard is read in place from `cb_input_shard` (`ttnn.cb_descriptor_from_sharded_tensor`, zero-copy, never a `TensorAccessor` re-read of the own shard), halo pixels in neighbour shards come through the remote-read path, and RM and TILE (R12) shards, every dtype, relu, bias, the R4 weight multicast and the extent solve all work as they do for BLOCK / WIDTH.
+  - **Padding modes** `reflect` / `replicate` / `circular` added to `SUPPORTED["padding_mode"]`. This is a knob-turn on the out-of-bounds coordinate map, done inside the gather, once per path:
+    - `map_coord()` in `kernels/conv2d_nhwc_common.hpp` (CT `pad_mode`, torch semantics: reflect `−x` / `2(D−1)−x`, replicate clamp, circular `±D`), shared by the reader and compute.
+    - R1 window fill: an out-of-image window row reads its mapped image row; out-of-image columns read their mapped pixel. Interleaved RM: one DRAM read of the band channels per mapped pixel (DRAM-congruent through `lead`). HEIGHT / BLOCK / WIDTH: per channel slice, own shard in place or a remote L1 read (a mapped pixel can live in a non-neighbour shard: circular wrap, reflect at an image edge).
+    - TILE input (R12): the fetched tile range per window row is widened to cover the mapped columns; `fill_tiles()` derives the same count on both reader and compute. `place_rows` also places the out-of-image slots whose mapped pixel lies in the current tile column.
+    - R2 direct gather: maps `(ih, iw)` instead of the zero copy.
+    - Zeros mode compiles to exactly the previous code (`if constexpr`).
+  - `validate`-side domain checks in the entry point: reflect pads `< H/W`, circular pads `<= H/W` (torch's domain).
+  - Reused: the R1/R2/R12 gathers, the shard-gather remote-read path, `cb_input_shard`, all CBs. Added: the HEIGHT shard-map branch, `map_coord` + the padding-aware `fill_tiles`, the `read_pixel` mapped-pixel read in the fill, and the `pad_mode` CT arg. No new CB or kernel file.
+- Accuracy achieved: every golden HEIGHT cell and padding cell passes its tolerance gate (`helpers.TOLERANCES`; LoFi / HiFi2 cells PCC-gated). The unit padding / HEIGHT cases (bf16 + fp32 DEST, HiFi4) pass PCC ≥ 0.995 and rel-RMS ≤ 0.05 on (1,12,40,32) asymmetric pads, (2,10,14,24) stride 2, (1,9,11,16) dilation 2, on every path.
+- Golden test progress: HEIGHT cells 22/22 (002, 006, 008–013, 018, 024, 026, 030–038, 040, 044); padding cells 045 (BLOCK + reflect), 046 (WIDTH + replicate), 047 (interleaved TILE + circular) pass; BLOCK / WIDTH / conv-027 / conv-043 regression slice 13/13. xfail_expected is now 0 (SUPPORTED == TARGET on every axis). The 11 interleaved RM zero-padding cells were not re-run here: their path differs only by `if constexpr`-elided code and the unit suite (218 passed) covers it.
+- Measured device time (one fresh run each, `--profile`), HEIGHT vs the same shape DRAM-interleaved:
+
+  | Cell | HEIGHT (µs) | interleaved (µs) | bar (µs) |
+  |---|---|---|---|
+  | conv-002 | 750 | 758 | 665.8 |
+  | conv-006 | 424 | 438 | 332.9 |
+  | conv-008 (bf8 TILE, LoFi, relu) | 209 | 238 | 83.2 |
+  | conv-009 (bf8 TILE, LoFi, relu) | 198 | 247 | 41.6 |
+  | conv-010 | 35.6 | — | 54.7 (met) |
+
+  Other HEIGHT cells: 011 9.0, 012 46.3, 013 87.7, 018 90.3, 024 378, 026 1011, 030 292, 031 7.5, 032 83.6, 033 15.4, 034 47.7, 035 115, 036 94.4, 037 40.3, 038 3.2, 040 39.4, 044 13.5.
+- Findings (perf, not done here):
+  - Ablation: stubbing every sharded-fill NoC read saves 40 µs on conv-002 (5%) and 44 µs on conv-006 (10%). So on the RM HEIGHT cells the shard gather is a minor term; matmul + weight delivery bind (Refinement 5's lever). The flat unit split is not shard-aligned (the solve picks ~5×32-pixel column-strip m-blocks for the lowest halo), so most window reads are remote L1. A shard-aligned split (full-width row bands) would make them local but roughly double the halo. It is bounded by that 5–10%, so it was not built.
+  - On conv-008 the same stub saves 51 µs, but it saves the same on the interleaved TILE path (238 → 157). That cost is the per-tile-block fetch + barrier + untilize round trip of R12, not shard locality. It is Refinement 7's lever: feed resident shard tiles to the untilize directly / pointwise without the window.
+- Issues encountered: the tracy (`--profile`) wrapper drops `-k` expressions that contain spaces (collects 0 items and silently reuses no CSV); use space-free filters.
+- Tests added: `tests/ttnn/unit_tests/operations/conv2d_nhwc/test_conv2d_nhwc_padding_height.py`:
+  - 72 padding cases: 3 modes × 3 geometries × 8 paths. The paths are interleaved window, forced R2 direct, interleaved TILE, HEIGHT RM / TILE, BLOCK RM / TILE and WIDTH RM. Many small HEIGHT shards mean the circular / reflect reads cross non-neighbour shards.
+  - 4 HEIGHT zero-padding cases: fp32 halo, bf8 TILE relu, grouped, and pointwise RM→TILE.
+  - An env-gated HEIGHT vs interleaved perf probe (`CONV2D_NHWC_PERF_PROBE=1`).
+  - Negative control: mapping reflect to replicate fails all 24 reflect cases numerically.

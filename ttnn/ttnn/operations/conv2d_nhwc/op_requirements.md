@@ -133,7 +133,7 @@ Expected to also recover conv-004, 007, 019 and 025.
 
   Not done here: each is a scheme change beyond this refinement's budget.
 
-### [ ] Refinement 4 — HEIGHT_SHARDED placement + reflect / replicate / circular padding
+### [x] Refinement 4 — HEIGHT_SHARDED placement + reflect / replicate / circular padding
 
 **Goal**:
 - Add `ttnn.TensorMemoryLayout.HEIGHT_SHARDED` to `SUPPORTED["memory_layout"]` (design regime R7).

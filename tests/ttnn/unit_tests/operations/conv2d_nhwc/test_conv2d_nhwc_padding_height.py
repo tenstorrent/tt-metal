@@ -12,6 +12,8 @@ gathers. The geometries have asymmetric pads and many small HEIGHT shards, so a 
 reflection reads a pixel from a non-neighbour shard.
 """
 
+import os
+
 import pytest
 import ttnn
 
@@ -107,3 +109,24 @@ def test_height_sharded(device, case):
         extras={"math_fidelity": fidelity},
         **_axes(_ML.HEIGHT_SHARDED, layout, "zeros", dtype=dtype, out_layout=out_layout, bias=bias, act=act),
     )
+
+
+# Env-gated placement perf probe (run under scripts/run_safe_pytest.sh --profile): the golden HEIGHT
+# perf shapes on HEIGHT_SHARDED vs DRAM interleaved, to price the HEIGHT gather against the
+# interleaved bank-run window fill.
+_PERF = [
+    ("c002", ((1, 130, 256, 256), 512, (3, 3), (1, 1), (0, 0, 1, 1), (1, 1), 1), _BF16, _RM, "none", _MF.HiFi4),
+    ("c006", ((1, 130, 256, 256), 256, (3, 3), (1, 1), (0, 0, 1, 1), (1, 1), 1), _BF16, _RM, "none", _MF.HiFi4),
+    ("c008", ((1, 128, 256, 256), 256, (3, 3), (1, 1), (1, 1, 1, 1), (1, 1), 1), _BF8, _TILE, "relu", _MF.LoFi),
+    ("c009", ((1, 256, 512, 64), 128, (3, 3), (1, 1), (1, 1, 1, 1), (1, 1), 1), _BF8, _TILE, "relu", _MF.LoFi),
+]
+
+
+@pytest.mark.skipif(not os.environ.get("CONV2D_NHWC_PERF_PROBE"), reason="perf probe (CONV2D_NHWC_PERF_PROBE=1)")
+@pytest.mark.parametrize("memory_layout", [_ML.HEIGHT_SHARDED, _ML.INTERLEAVED], ids=["height", "interleaved"])
+@pytest.mark.parametrize("case", _PERF, ids=[c[0] for c in _PERF])
+def test_height_perf_probe(device, case, memory_layout):
+    _, geometry, dtype, layout, act, fidelity = case
+    axes = _axes(memory_layout, layout, "zeros", dtype=dtype, bias="no_bias", act=act)
+    axes["weight_dtype"] = dtype
+    run_conv2d_nhwc(geometry, device=device, extras={"math_fidelity": fidelity}, **axes)

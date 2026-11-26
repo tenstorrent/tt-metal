@@ -100,8 +100,9 @@ INPUT_TAGGERS = {
 
 
 # ---------------------------------------------------------------------------
-# 2. SUPPORTED — R1 window cache + R2 direct gather; DRAM interleaved / BLOCK / WIDTH shards;
-#    RM or TILE (R12) activations and outputs; float / block-float dtypes; fused ReLU
+# 2. SUPPORTED — R1 window cache + R2 direct gather; DRAM interleaved / HEIGHT / BLOCK / WIDTH shards;
+#    RM or TILE (R12) activations and outputs; float / block-float dtypes; fused ReLU;
+#    zeros / reflect / replicate / circular padding (mapped coordinate read inside the gather)
 # ---------------------------------------------------------------------------
 
 SUPPORTED = {
@@ -232,7 +233,7 @@ def validate(
         if mem.buffer_type != ttnn.BufferType.DRAM:
             raise UnsupportedAxisValue("conv2d_nhwc: INTERLEAVED activations are read from DRAM only")
     else:
-        # Channel-sliced shards (R8 / R9 option A) are consumed from L1 in place.
+        # Shards (HEIGHT R7, BLOCK / WIDTH R8 / R9 option A) are consumed from L1 in place.
         if mem.buffer_type != ttnn.BufferType.L1 or mem.shard_spec is None:
             raise UnsupportedAxisValue("conv2d_nhwc: sharded activations must be L1 shards with a shard spec")
         if mem.shard_spec.orientation != ttnn.ShardOrientation.ROW_MAJOR:
@@ -313,7 +314,7 @@ class ConvGeometry:
     num_taps: int
     K_band_tiles: int
     N_band_tiles: int
-    sharded: bool  # activation lives in L1 shards (BLOCK / WIDTH): gather from shards, not DRAM
+    sharded: bool  # activation lives in L1 shards (HEIGHT / BLOCK / WIDTH): gather from shards, not DRAM
     tiled: bool  # TILE-layout activation (R12): the window is filled from untilized input tiles
 
 
