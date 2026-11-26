@@ -128,8 +128,22 @@ class DeviceFormats(SelMTP):
         sh.gate_proj.data, sh.up_proj.data, sh.down_proj.data = gu[: gu.shape[0] // 2], gu[gu.shape[0] // 2 :], dn
         assert I * mlp.cfg.n_shared_experts == gu.shape[0] // 2
 
+    # "table": the block input in the form proposed for the device (goal50/draft/CHANGES.md section 3): the embedding
+    # half a BF16 table row T[t] = E enorm(emb[t]), the hidden half H' h (hnorm's weight folded into H, the sum BF16)
+    # times the row's scalar r = rsqrt(mean(h^2) + eps), added in fp32 on the root
+    input_form = "x"
+
     def project(self, hidden, embeds, positions):
-        return self.bf16(super().project(hidden, embeds, positions))
+        if self.input_form != "table":
+            return self.bf16(super().project(hidden, embeds, positions))
+        from models.experimental.hy4_preview.reference.attention import rms_norm
+
+        C, eps = hidden.shape[-1], self.cfg.norm_eps
+        embeds = torch.where((positions == 0)[:, None], torch.zeros_like(embeds), embeds)
+        table = self.bf16(F.linear(rms_norm(embeds.float(), self.enorm, eps), self.eh_proj[:, :C]))
+        h = hidden.float()
+        r = torch.rsqrt(h.pow(2).mean(-1, keepdim=True) + eps)
+        return table + r * self.bf16(F.linear(h, self.eh_proj[:, C:] * self.hnorm))
 
     def latent(self, x, positions):
         from models.experimental.hy4_preview.fused.model.tests.test_control_rows import store
@@ -202,15 +216,16 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--depth", type=int, default=3)
     ap.add_argument("--threads", type=int, default=16)
-    ap.add_argument("--formats", default="fp32", choices=("fp32", "device"))
+    ap.add_argument("--formats", default="fp32", choices=("fp32", "device", "device-table"))
     ap.add_argument("--compare", default=None, help="a directory of fp32 files: the drafts of this run against them")
     ap.add_argument("recordings", nargs="+", help="<name>=<seq.pt>")
     args = ap.parse_args()
     torch.set_num_threads(args.threads)
     os.makedirs(args.out, exist_ok=True)
     t0 = time.perf_counter()
-    layer = (DeviceFormats if args.formats == "device" else SelMTP).from_checkpoint()
-    if args.formats == "device":
+    layer = (SelMTP if args.formats == "fp32" else DeviceFormats).from_checkpoint()
+    if args.formats != "fp32":
+        layer.input_form = "table" if args.formats == "device-table" else "x"
         t1 = time.perf_counter()
         layer.convert_experts(args.threads)
         print(f"HY4_G50D control: the experts as BFP4 terms in {time.perf_counter() - t1:.0f} s", flush=True)

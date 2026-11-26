@@ -77,7 +77,13 @@ def run_fill(model, refs, names, label):
             if x[r] is not None:
                 drafts[r][q] = ids[r]
         if q % OUT_EVERY == OUT_EVERY - 1 or q < 2:
+            t1 = time.perf_counter()
             out = model.read_output()
+            if q < 2:
+                logger.info(
+                    f"HY4_G50D {label} fill pass {q}: drafts {ids}; reading the layer's output from the root's hub took "
+                    f"{time.perf_counter() - t1:.2f} s"
+                )
             for r, n in enumerate(names):
                 if x[r] is not None:
                     out_pcc[r].append((q, pcc(refs[n]["out"][q].float(), out[r])))
