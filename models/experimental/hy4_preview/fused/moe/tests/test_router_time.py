@@ -290,17 +290,9 @@ def report(label, samples):
     return last
 
 
-# the variants that stall a chip (row_mask together with router_cut2): built only for the run that looks for the cause
-STALLS = {name for name, (kw, _) in VARIANTS.items() if kw.get("row_mask") and kw.get("router_cut2")}
-
-
 @pytest.mark.parametrize("device_params", [{"trace_region_size": TRACE_REGION}], indirect=True)
 @pytest.mark.parametrize("variant", list(VARIANTS))
 def test_router_time(device, variant):
-    if variant in STALLS and os.environ.get("HY4_MOE_ALLOW_MASK_CUT2") != "1":
-        pytest.skip(
-            "row_mask with router_cut2 stalls a chip (fused/moe/README.md); HY4_MOE_ALLOW_MASK_CUT2=1 to run it"
-        )
     op, w_gu, w_dn = build(device, variant)
     _, checked = VARIANTS[variant]
     x, picks = crafted(UNION)

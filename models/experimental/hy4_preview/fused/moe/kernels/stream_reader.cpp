@@ -73,6 +73,10 @@ void kernel_main() {
     // (program.py router_prefetch: the router's weights) The one item is streamed whatever happens and from the
     // kernel's start: nothing here depends on the layer's input, and the compute kernel takes every block.
     [[maybe_unused]] volatile tt_l1_ptr uint32_t* unused_ctl = ctl;
+#ifdef HY4_PROBE_CTL_ZERO  // (test only, probe "ctl_zero": the worst leftover in the control words nobody writes here)
+    ctl[0] = 0;
+    ctl[1] = 0;
+#endif
     const uint32_t total = pb;
 #else
     // BRISC saw the hub's release (or gave up): ctl[0] = U
@@ -87,7 +91,17 @@ void kernel_main() {
         return;
     }
 #if PLAIN_TERMS > 1
+#if defined(STREAM_FIXED) && !defined(HY4_PROBE_PLAIN_CTL)
+    // A fixed item (the router's weights) has no plain form. Its count used to come from the control word like the
+    // experts': in the prefetch form (STREAM_EARLY) the core's BRISC writes no control words, so the word was what
+    // an earlier program had left at that address. A zero made the one item a plain slot: twice the blocks, which
+    // the compute kernel never takes, and this reader waited for room in its ring for ever (the stall of the
+    // layer program's root on 2026-11-20 and 2026-11-26; a non-zero leftover, such as the 0xFFFFFFFF of a launch
+    // without the prefetch, passed).
+    constexpr uint32_t first_plain = 0xFFFFFFFFu;
+#else
     const uint32_t first_plain = ctl[1];  // slots from here on are stored as PLAIN_TERMS consecutive entries
+#endif
 #endif
 
     const uint64_t w_base = get_noc_addr_from_bank_id<true>(bank_id, w_addr);

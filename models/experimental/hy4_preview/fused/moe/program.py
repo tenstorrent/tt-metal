@@ -445,14 +445,9 @@ class RoutedExperts:
         # router_cut2 (with router_rows): a router core's NCRISC, idle once the weights are in, cuts the upper half
         # of the rows while its BRISC cuts and sends the lower half (the cut of 256 candidates is 19 us on one RISC).
         assert not router_cut2 or router_rows, "router_cut2 is a form of router_rows"
-        # NOT TOGETHER WITH row_mask. Every build that had both stalled a chip at its first launch (one chip, twice,
-        # with either expert fidelity; the root alone in the layer program; logs mlpt_all_solo, mlpt_x1_allopt_p02,
-        # mlpt_b1_allopt_custom: a device timeout with no status word), while each passes without the other in every
-        # form tried. The cause is not found (README.md). HY4_MOE_ALLOW_MASK_CUT2=1 lifts the guard for the run that
-        # looks for it.
-        assert not (router_cut2 and row_mask) or os.environ.get("HY4_MOE_ALLOW_MASK_CUT2") == "1", (
-            "row_mask with router_cut2 stalls a chip (cause not found, fused/moe/README.md): build without one of them"
-        )
+        # (The stall once pinned on row_mask together with router_cut2 was neither's: router_prefetch's reader took
+        # a count from a control word nobody writes in that form: kernels/stream_reader.cpp, STREAM_FIXED. The two
+        # run together.)
         self.router_cut2 = router_cut2
         # probes: measurement only. "fin_prof" (with the HY4_TIMING define): every finisher leaves where its time
         # went in its own sync words (read_fin_prof). "router_noread": the router cores' stream reader hands compute
@@ -466,9 +461,12 @@ class RoutedExperts:
         # "stream_stamps" (with router_stamps, not router_cut2): the router cores' reader leaves its clock when its
         # last block is pushed and when compute has taken every block (read_stream_steps).
         # "late_x" (test only): the hub sends x 60 us after its start, as in the layer program.
+        # "ctl_zero" (test only): a router core's prefetching reader zeroes its control words first, the worst an
+        # earlier program can have left there; "plain_ctl" (test only, with ctl_zero: it does not end): the reader
+        # takes the plain-slot count from that word, as it did before 2026-11-26.
         # "trail": every data-movement RISC leaves where it is in 16 words of its core (self.trail, read_trail; HY4_MARK
         # in the kernels): for a dump of L1 after a launch that did not end.
-        assert set(probes) <= {"fin_prof", "router_noread", "events", "router_stamps", "no_start", "end_marks", "stream_stamps", "late_x", "trail"}, probes
+        assert set(probes) <= {"fin_prof", "router_noread", "events", "router_stamps", "no_start", "end_marks", "stream_stamps", "late_x", "trail", "ctl_zero", "plain_ctl"}, probes
         assert "stream_stamps" not in probes or ("router_stamps" in probes and not router_cut2)
         self.probes = tuple(probes)
         self.bias_correction = bias_correction
@@ -849,6 +847,10 @@ class RoutedExperts:
         if self.router_prefetch:
             r_reader_def.append(("STREAM_EARLY", "1"))
         r_reader_def += r_end + r_cut
+        if "ctl_zero" in self.probes:
+            r_reader_def.append(("HY4_PROBE_CTL_ZERO", "1"))
+        if "plain_ctl" in self.probes:
+            r_reader_def.append(("HY4_PROBE_PLAIN_CTL", "1"))
         if "stream_stamps" in self.probes:
             r_reader_def.append(("STREAM_STAMPS", "1"))
             w_def.append(("STREAM_STAMPS", "1"))
