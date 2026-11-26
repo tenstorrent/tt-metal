@@ -19,6 +19,7 @@ from models.demos.qwen38_flash_next.tests import hf_reference as ref
 from models.demos.qwen38_flash_next.tests.galaxy import assert_rows_match, parametrize_galaxy, pcc, per_device, to_rows
 from models.demos.qwen38_flash_next.tt.moe import (
     COMPUTE_HIFI2,
+    ROUTER_FUSED_TAIL,
     MoEConfig,
     Qwen38MoE,
     down_program_config,
@@ -805,3 +806,89 @@ def test_routed_decode_frees_intermediates_in_trace(mesh_device, decode_glue, de
         ttnn.release_trace(mesh_device, trace_id)
     assert _allocated_per_bank(mesh_device) == baseline, "allocations left behind after the trace"
     assert set(moe._weight_selectors) == prebuilt, "a weight selector was built after startup"
+
+
+# The decode router tail as one program (tt/fused/router_tail.py, MoEConfig.fused_router_tail). The fused tail
+# picks the top-k of the FP32 softmax probabilities, so near-tied experts (logit gap below FUSED_TAIL_TIE) may swap
+# against HF; every other token must pick HF's set exactly.
+FUSED_TAIL_TIE = 1e-3
+FUSED_TAIL_WEIGHTS_MIN_PCC = 0.999
+
+
+def _serving_decode_setup(mesh_device, tokens, **overrides):
+    """The serving decode MoE (multicore router, fused shared expert, decode L1 / glue), and the same MoE with the fused
+    router tail."""
+    cfg, hf_moe, default, x, x_tt = _setup(
+        mesh_device, 512, tokens, multicore_router=True, fused_shared_expert=True, decode_l1=True, decode_glue=True
+    )
+    fused = Qwen38MoE(
+        mesh_device, dataclasses.replace(default.cfg, fused_router_tail=True, **overrides), ref.state_dict(hf_moe)
+    )
+    return cfg, hf_moe, default, fused, x, x_tt
+
+
+@torch.no_grad()
+@parametrize_galaxy()
+@pytest.mark.parametrize("tokens", [1, 4], ids=["decode1", "slot-decode"])
+def test_fused_router_tail_matches_hf(mesh_device, tokens):
+    """The fused router tail's ids and weights vs the HF router, and the MoE block on them vs HF."""
+    cfg, hf_moe, default, fused, x, x_tt = _serving_decode_setup(mesh_device, tokens)
+    k = cfg.num_experts_per_tok
+    idx_tt, w_tt = fused.route(x_tt)
+    assert fused.router_calls[ROUTER_FUSED_TAIL] == 1, "the decode route did not take the fused tail"
+    assert idx_tt.layout == ttnn.ROW_MAJOR_LAYOUT and idx_tt.dtype == ttnn.uint16, "ids not in the dispatch's form"
+    idx = per_device(mesh_device, idx_tt).long()  # [rows, cols, N, k]
+    w = per_device(mesh_device, w_tt)
+    rows, cols = mesh_device.shape
+    swapped = 0
+    for r in range(rows):
+        logits, _w_ref, idx_ref = ref.router(hf_moe, x[r])
+        top = logits.sort(-1, descending=True).values
+        probs = logits.softmax(-1)
+        # The device router matmul's logits differ from HF's FP32 ones by the bf16 input rounding: near the top-k cutoff
+        # the same 2 bf16 ulp tolerance as test_moe_router_selects_hf_experts, at least FUSED_TAIL_TIE.
+        cutoff_bf16 = top[:, k - 1].to(torch.bfloat16)
+        ulp = (
+            torch.nextafter(cutoff_bf16, torch.full_like(cutoff_bf16, float("inf"))).float() - cutoff_bf16.float()
+        ).abs()
+        tolerances = torch.clamp(2.0 * ulp, min=FUSED_TAIL_TIE)
+        for c in range(cols):
+            assert torch.equal(idx[r, c], idx[r, 0]), f"row {r}: column {c} routes differently"
+        for n in range(tokens):
+            got = idx[r, 0, n]
+            assert got.unique().numel() == k and int(got.max()) < cfg.num_experts, f"row {r} token {n}: bad ids {got}"
+            tol = tolerances[n]
+            if top[n, k - 1] - top[n, k] > tol:
+                assert set(got.tolist()) == set(idx_ref[n].tolist()), f"row {r} token {n}: expert set differs from HF"
+            else:
+                swapped += int(set(got.tolist()) != set(idx_ref[n].tolist()))
+                assert torch.all(logits[n, got] >= top[n, k - 1] - tol), f"row {r} token {n}: not a top-k"
+            expected = probs[n, got] / probs[n, got].sum()
+            assert pcc(w[r, 0, n], expected) >= FUSED_TAIL_WEIGHTS_MIN_PCC, f"row {r} token {n}: weights"
+    actual = per_device(mesh_device, fused.forward(x_tt))
+    reference = torch.stack([ref.run_moe(hf_moe, x[r], indices=idx[r, 0]) for r in range(rows)])
+    assert_rows_match(actual, reference, 0.99, f"MoE with the fused router tail N={tokens}")
+    print(f"TEN102_ROUTER_TAIL N={tokens}: near-tied tokens with another expert set than HF: {swapped}")
+
+
+@torch.no_grad()
+@parametrize_galaxy(trace_region_size=MOE_TRACE_REGION_BYTES)
+def test_fused_router_tail_in_trace(mesh_device):
+    """The MoE with the fused router tail captured in a trace and replayed equals the eager call, and the default
+    selection's MoE within the bf16 rounding of the weights."""
+    tokens = 4
+    _cfg, _hf, default, fused, _x, x_tt = _serving_decode_setup(mesh_device, tokens)
+    eager = per_device(mesh_device, fused.forward(x_tt))
+    trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+    traced = fused.forward(x_tt)
+    ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
+    for _ in range(3):
+        ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=True)
+        assert torch.equal(per_device(mesh_device, traced), eager), "trace replay differs from the eager call"
+    ttnn.release_trace(mesh_device, trace_id)
+    ttnn.deallocate(traced)
+    baseline = per_device(mesh_device, default.forward(x_tt))
+    rows, cols = mesh_device.shape
+    worst = min(pcc(eager[r, c], baseline[r, c]) for r in range(rows) for c in range(cols))
+    print(f"TEN102_ROUTER_TAIL trace: replay == eager; vs the multicore router worst PCC {worst:.6f}")
+    assert worst >= 0.99, f"fused tail vs the multicore router: PCC {worst:.6f}"
