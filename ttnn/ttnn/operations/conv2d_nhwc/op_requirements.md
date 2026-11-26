@@ -87,7 +87,7 @@ All of it must work on every placement path that exists at that point: interleav
 - The skill's precision-matrix unit tests pass on interleaved and on BLOCK / WIDTH placements.
 - The acceptance suite is green and the loud verifier categories are 0.
 
-### [ ] Refinement 3 — Speed up the perf-flagged FLUX interleaved 3×3 profile (conv2d-001)
+### [x] Refinement 3 — Speed up the perf-flagged FLUX interleaved 3×3 profile (conv2d-001)
 
 **Type**: perf
 
@@ -119,6 +119,19 @@ Relevant levers from `ttnn/ttnn/operations/examples/master.md`:
   - one BLOCK and one WIDTH cell from R1, and one TILE / bf8 cell from R2
 
 Expected to also recover conv-004, 007, 019 and 025.
+
+**Outcome**:
+- **conv-001**: 2206 → **1563 µs** (0.71×, 0.60 of roofline). Bar 1331.5 not reached. rel-RMS 0.00107, unchanged. Golden and unit suites green.
+- **Also recovered**: conv-004 4426 → 2712, 007 1162 → 766, 019 4893 → 3582, 023 8853 → 4909, 025 9729 → 7866, 028 934 → 680, 016 71.5 → 36 µs. No guard cell is slower outside the ~2% noise band.
+- **Levers**: (1) packer L1 accumulation, fixed: the helper leaves L1-acc armed, which corrupted the next tilize. This alone was 2213 → 2083. (2) R4 weight multicast with lockstep padding steps, plus a mcast-aware extent solve. The multicast is gated on weight-dominated plans, because on 1×1 / small-C_out cells the lockstep cost 7–10%.
+- **Ablations**: before R3 the binding stages were the weight DRAM re-read (377 MB, −512 µs when stubbed) and the matmul. Now, at the chosen plan (2,32,8,24), stubbing weight delivery saves ≈300 µs and stubbing the matmul saves ≈230 µs; with every payload stubbed the floor is ≈610 µs. That floor is window halo / activation DRAM traffic plus the output write, with unit fill/drain not overlapped.
+- **Remaining bottleneck**: per-core NoC ingress of the multicast weights (`mcast_units × W_band` ≈ 22 MB per core at bm=2), balanced against the activation halo at larger bm. A rotating injector measured flat, so the injector's DRAM read is not the bound.
+- **Next steps**:
+  - weight residency per n-group, so a core never re-receives the band (needs a 2-D split);
+  - a double-buffered window, overlapping the next m-block's fill with compute (lamp L2 / L5);
+  - `dst_full_sync_en`-style larger subblocks for matmul efficiency.
+
+  Not done here: each is a scheme change beyond this refinement's budget.
 
 ### [ ] Refinement 4 — HEIGHT_SHARDED placement + reflect / replicate / circular padding
 

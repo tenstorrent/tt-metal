@@ -94,3 +94,60 @@
 - Measured device time (one fresh run each, `--profile`): 014 90.7 µs (bar 23.3), 015 149.4 µs (bar 34.7), 016 70.1 µs (bar 28.2), 017 61.9 µs (bar 13.7), 021 1120 µs (bar 170.7), 027 1269 µs (bar 870.3), 039 27.7 µs, 041 25.6 µs, 042 485 µs, 043 441 µs. The Panoptic BLOCK cells are 2.5–4.5× off their latency bars; Refinement 7 owns them. Likely levers (not measured here): for pointwise TILE input the window round trip (untilize → window → gather → tilize) can be replaced by feeding the input tiles to the matmul directly; weight multicast (R5); fewer cores per m-block on tiny shapes.
 - Issues encountered: helper gaps worked around in the kernel (documented at the compute kernel head): `OutWithRelu` never disarms the packer ReLU and arms it before the pre-K-block hook; the Out target's interm→out pack-format swap is gated on fp32 DEST.
 - Tests added: `tests/ttnn/unit_tests/operations/conv2d_nhwc/test_conv2d_nhwc_layouts.py` — 20 cases through the golden runner: all four layout pairs; bf16 / fp32 / bf8_b / bf4_b activations, weights and outputs; relu with RM and TILE output; 16-bit DEST with bf8 TILE output; W and C_out not multiples of 32; depthwise (multi-band) TILE input; a conv-043-like 16×16 patchify; interleaved R1 / R2, BLOCK and WIDTH TILE shards.
+
+## Refinement 3 — Speed up the perf-flagged FLUX interleaved 3×3 profile (conv2d-001)
+- Date: 2026-11-26
+- What was done:
+  - **Packer L1 accumulation (lamp L1) turned on.** `PACKER_L1_ACC = 1`. Root cause of the earlier wrong results / Inf: `matmul_block` arms the packer's L1 accumulation at its own packs and never disarms it. The next K-block's pre-hook tilize (and the TILE-input untilize) therefore *accumulated* onto stale CB contents. The compute kernel now disarms it (`pack_reconfig_l1_acc(0)`) at the top of the pre-K-block hook and after the matmul, before `reblock_and_untilize`. K-blocks accumulate in place in `cb_matmul_partials` in the partials format (fp32 under fp32 DEST), with no reload. conv-001: 2213 → 2083 µs.
+  - **R4 weight multicast** (design regime R4, previously deferred), in the reader.
+    - `load_weight_block` was factored out.
+    - When every unit streams the same weight sequence (one band, one n-block) and every grid core holds a unit, one injector reads each weight K-block from DRAM. It multicasts the block into the same `cb_weight_tiles` slot on every core, using the kernel_lib mcast helper (`McastArgs` / `ttnn.Mcast`, pre-handshake).
+    - Step `s` lands in slot `s mod weight_depth` on every core, so the landing address is identical everywhere.
+    - Cores with fewer units than `mcast_units` run receive-only padding steps. These reserve the whole weight CB, so compute has drained every slot first, and push nothing.
+    - Knobs: `WEIGHT_MCAST` (0 = per-core reads) and `WEIGHT_MCAST_ROTATE`. Rotating injectors measured flat (1584 vs 1550 µs), so the default is a fixed injector on the last core.
+  - **Mcast-aware extent solve.** The per-core-read plan is solved as before. If its weight re-read bytes exceed the activation + output bytes (`_weight_dominated`), a second solve runs over the multicast-eligible plans only. That solve has the weight term removed and adds the activation traffic (window halo per fill / direct re-gather per unit), a per-unit overhead and a per-step lockstep cost (`UNIT_OVERHEAD_COST = 200`, `MCAST_STEP_COST = 50`, calibrated on conv-001 / 004 / 007 / 005).
+    - Without the gate and the extra terms, the solve chose 1-row / 64-px blocks. conv-005 regressed 1.20×, conv-042 2.8× and 1024²×96→3 1.44×.
+    - Without the gate, multicast at the old plans still cost 7–10% on the 1×1 / tiny-C_out cells, where the weights are a few tens of KB.
+  - Reused: the reader's weight read, the weight CB and its depth, the extent solve, `split_work_to_cores`. Added: the multicast channel and its padding steps, the `Plan.weight_mcast` flag, the gate, and the mcast cost branch.
+- Accuracy achieved: conv-001 PCC = 0.9999994, relative RMS = 0.00107 (before: ≈ 0.0011), shape (1, 258, 512, 256) → 256, 3×3, bf16, HiFi4, fp32 DEST. The precision-baseline unit test passes unchanged; L1 accumulation in fp32 is lossless.
+- Golden test progress: the golden test_golden.py cells this run can reach (every non-HEIGHT cell) all pass: 22 passed, 3 xfail_expected (padding modes, Refinement 4). test_regression.py 16 / 16.
+- Measured device time, one fresh run each, `--profile`, before (Refinement 2) → after:
+
+  | Cell | Before (µs) | After (µs) | Ratio |
+  |---|---|---|---|
+  | conv-001 (perf target) | 2206 | **1563** | 0.71× |
+  | conv-003 | 1244 | 1252 | flat |
+  | conv-004 | 4426 | 2712 | 0.61× |
+  | conv-005 | 1856 | 1825 | 0.98× |
+  | conv-007 | 1162 | 766 | 0.66× |
+  | conv-019 | 4893 | 3582 | 0.73× |
+  | conv-020 | 3236 | 2647 | 0.82× |
+  | 1024²×256→64 1×1 | 4764 | 4666 | 0.98× |
+  | conv-023 | 8853 | 4909 | 0.55× |
+  | conv-025 | 9729 | 7866 | 0.81× |
+  | conv-027 | 1296 | 1282 | flat |
+  | 1024²×96→3 | 2318 | 2078 | 0.90× |
+  | conv-043 | 440 | 441 | flat |
+  | conv-016 (BLOCK) | 71.5 | 36.1 | 0.50× |
+  | conv-028 (BLOCK) | 934 | 680 | 0.73× |
+  | conv-042 (WIDTH) | 487 | 482 | flat |
+  | other BLOCK cells | — | — | within ±2% (re-measured) |
+
+  The bar (1331.5 µs) is not reached.
+- Bottleneck now:
+  - Ablations at conv-001's chosen plan (2,32,8,24): stubbing weight delivery saves ≈300 µs and stubbing the matmul ≈230 µs. With every payload stubbed, the floor is ≈610 µs: activation halo DRAM traffic, the output write, and unit fill/drain that is not overlapped.
+  - The weight term is now per-core NoC ingress: each core receives `mcast_units × W_band` ≈ 22 MB. It trades against the activation halo when block_m grows.
+  - Next levers (scheme changes, not done):
+    - per-n-group weight residency on a 2-D split;
+    - a double-buffered window to overlap the next fill (lamp L2 / L5);
+    - larger matmul subblocks.
+- Issues encountered:
+  - The helper's packer L1-acc state leak (see above). It is documented at the compute kernel head and worked around in the kernel; the helper itself is unchanged.
+  - The first mcast-aware cost model regressed four cells by picking tiny blocks. Fixed with the weight-dominated gate and the activation / overhead terms.
+- Tests added: `tests/ttnn/unit_tests/operations/conv2d_nhwc/test_conv2d_nhwc_weight_mcast.py`, 6 cases. Each asserts that the multicast plan was selected (descriptor semaphores) and checks the output through the golden runner. Covered:
+  - bias K-block in the stream;
+  - fp32 and bf16 DEST;
+  - fp32 activation;
+  - TILE output;
+  - BLOCK-sharded input;
+  - a ragged unit split (padding steps).

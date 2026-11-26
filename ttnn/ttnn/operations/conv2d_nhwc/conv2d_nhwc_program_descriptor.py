@@ -55,6 +55,14 @@ INPUT_ROWS_DEPTH = 2  # TILE input: compute untilizes ahead while the reader pla
 # non-matmul pack (the helper leaves it armed after a spill, which corrupted the next K-block's
 # tilize when this was first tried). 0 = software spill/reload (UnpackToDestFp32 reload).
 PACKER_L1_ACC = 1
+# Design regime R4: one injector core reads each weight K-block from DRAM and multicasts it to the
+# whole grid whenever every unit streams the same weight sequence (see _weight_mcast_applies).
+# 0 = every core re-reads its weights from DRAM per unit (the R4 stepping stone).
+WEIGHT_MCAST = 1
+# Injector placement: True = every grid core takes turns (step s is injected by core s mod cores), so
+# the per-step DRAM read is spread over the grid and the next step's read overlaps this step's
+# multicast; False = one fixed injector reads every step.
+WEIGHT_MCAST_ROTATE = False
 WINDOW_STAGING_DEPTH = 2  # alternating halves: DRAM bank runs into one while the other drains
 WINDOW_STAGING_TARGET_BYTES = 16 * 1024  # per half; sets window_staging_px (bank-run length)
 WINDOW_STAGING_MAX_RUN = 8  # pages per bank run cap
@@ -137,6 +145,7 @@ class Plan:
     cache_rows: int
     cache_cols: int
     l1_bytes: int
+    weight_mcast: bool = False  # R4: weights read once + multicast (plan solved by the mcast cost model)
 
 
 @dataclass(frozen=True)
@@ -274,6 +283,12 @@ SPILL_COST = 1.0  # per partial tile packed+reloaded (x FP32_SPILL_FACTOR for fp
 FP32_SPILL_FACTOR = 2.0  # fp32 partials: 2x bytes (4.0 was measured: no plan change, no device-ns change)
 UNTILIZE_COST = 1.0  # per output tile
 DRAM_BYTES_PER_UNIT = 4096.0  # chip-wide DRAM bytes moved per cost unit
+# Mcast-aware solve only (R4): with the weight re-read gone, block_m no longer pays for itself through
+# the weight term, so this model also prices what a small block costs — the activation DRAM traffic
+# (window halo per fill / direct re-gather per unit) and a fixed per-unit pipeline fill + drain, and
+# the per-K-block lockstep round of the multicast.
+UNIT_OVERHEAD_COST = 200.0  # per unit (window/gather fill + untilize/write drain not overlapped)
+MCAST_STEP_COST = 50.0  # per weight step (semaphore round + slowest-core skew)
 
 
 def _candidates_m(m_cap):
@@ -296,8 +311,39 @@ def _candidates_k(g):
     return sorted(k for k in ks if 1 <= k <= g.K_band_tiles)
 
 
-def _solve(g, regime, num_cores, budget, has_bias, fm, fidelity_phases, num_banks):
-    """op_design.md §Extent selection: coarsest L1-feasible (block_m, block_n, block_k) by cost."""
+def _weight_mcast_applies(g, num_units, num_n_blocks, num_cores):
+    """R4 weight multicast: every unit must stream the identical weight K-block sequence (one band,
+    one n-block) and every grid core must hold a unit (the receiver set is the whole grid rectangle;
+    cores with fewer units run receive-only padding steps)."""
+    return bool(WEIGHT_MCAST) and g.num_bands == 1 and num_n_blocks == 1 and num_units >= num_cores
+
+
+def _act_bytes(g, regime, bh, bw, bm, m_blocks, units):
+    """Activation bytes the gather pulls: one window fill per (m_block, band) (R1, reused across the
+    m-block's n-block units), or the full K-wide gather of every unit's pixels (R2)."""
+    if regime == "window":
+        rows, cols = _cache_extent(g, bh, bw)
+        return m_blocks * g.num_bands * rows * cols * g.band_cin * g.e_act
+    return units * bm * 32 * g.num_taps * g.band_cin * g.e_act
+
+
+def _weight_dominated(g, plan, has_bias, fm):
+    """R4 gate: the per-unit weight re-read of `plan` moves more DRAM bytes than the activation it
+    gathers plus the output it writes — only then does removing it outweigh the multicast lockstep."""
+    m_blocks = g.N * _cdiv(g.H_out, plan.block_h_out) * _cdiv(g.W_out, plan.block_w_out)
+    units = m_blocks * g.num_bands * _cdiv(g.N_band_tiles, plan.block_n_tiles)
+    nkb = _cdiv(g.num_taps, plan.k_block_taps) * _cdiv(g.tap_tiles, plan.k_block_chunk_tiles) + has_bias
+    w_bytes = units * nkb * plan.block_k_tiles * plan.block_n_tiles * fm.t_w
+    act = _act_bytes(g, plan.regime, plan.block_h_out, plan.block_w_out, plan.block_m_tiles, m_blocks, units)
+    out_bytes = g.N * g.H_out * g.W_out * g.num_bands * g.band_cout * fm.t_out // 1024
+    return w_bytes > act + out_bytes
+
+
+def _solve(g, regime, num_cores, budget, has_bias, fm, fidelity_phases, num_banks, mcast=False):
+    """op_design.md §Extent selection: coarsest L1-feasible (block_m, block_n, block_k) by cost.
+
+    mcast=False: the per-core weight re-read model (every plan). mcast=True: only plans the R4 weight
+    multicast applies to, priced with the multicast's own terms (see UNIT_OVERHEAD_COST)."""
     fp32_dest = fm.fp32_dest
     m_tiles_total = g.N * _cdiv(g.H_out * g.W_out, 32)
     m_cap = max(1, _cdiv(m_tiles_total * g.num_bands, num_cores))  # one unit per core at most
@@ -327,7 +373,14 @@ def _solve(g, regime, num_cores, budget, has_bias, fm, fidelity_phases, num_bank
                 if fm.in_tiled:  # window fill = untilize of the band tiles of every window row
                     rows, cols = _cache_extent(g, bh, bw)
                     tz += rows * (_cdiv(cols, 32) + 1) * fm.in_ct_block * UNTILIZE_COST / nnb
-                dram = units * nkb * bk_eff * bn * fm.t_w / DRAM_BYTES_PER_UNIT
+                if mcast:
+                    if not _weight_mcast_applies(g, units, nnb, num_cores):
+                        continue
+                    compute += upc * (UNIT_OVERHEAD_COST + nkb * MCAST_STEP_COST)
+                    act = _act_bytes(g, regime, bh, bw, bm, m_blocks, units)
+                    dram = (act + upc * nkb * bk_eff * bn * fm.t_w) / DRAM_BYTES_PER_UNIT  # weights read once
+                else:
+                    dram = units * nkb * bk_eff * bn * fm.t_w / DRAM_BYTES_PER_UNIT
                 cost = max(compute, dram) + 0.25 * min(compute, dram)
                 key = (cost, -bm * bn * bk_eff)
                 if best is None or key < best[0]:
@@ -349,7 +402,18 @@ def _solve(g, regime, num_cores, budget, has_bias, fm, fidelity_phases, num_bank
         cache_rows=rows,
         cache_cols=cols,
         l1_bytes=_l1_total(g, regime, bh, bw, block_n, block_k, has_bias, fm, num_banks),
+        weight_mcast=mcast,
     )
+
+
+def _solve_with_mcast(g, regime, num_cores, budget, has_bias, fm, fidelity_phases, num_banks):
+    """Per-core-read plan, replaced by the mcast-aware plan when its weight re-read dominates."""
+    plan = _solve(g, regime, num_cores, budget, has_bias, fm, fidelity_phases, num_banks)
+    if plan is not None and WEIGHT_MCAST and _weight_dominated(g, plan, has_bias, fm):
+        mplan = _solve(g, regime, num_cores, budget, has_bias, fm, fidelity_phases, num_banks, mcast=True)
+        if mplan is not None:
+            return mplan
+    return plan
 
 
 def select_plan(g, num_cores, budget, has_bias, fm, fidelity_phases, num_banks):
@@ -360,7 +424,7 @@ def select_plan(g, num_cores, budget, has_bias, fm, fidelity_phases, num_banks):
         # Channel-sliced shards: the window fill is the one place that assembles a pixel's full C_in
         # from its per-core channel slices (the row gather), so the sharded path is always R1.
         # TILE input (R12): pixels exist only after the on-device untilize, which feeds the window.
-        plan = _solve(g, "window", num_cores, budget, has_bias, fm, fidelity_phases, num_banks)
+        plan = _solve_with_mcast(g, "window", num_cores, budget, has_bias, fm, fidelity_phases, num_banks)
         if plan is None:
             raise RuntimeError("conv2d_nhwc: no window block extents fit the L1 budget (sharded / TILE input)")
         return plan
@@ -368,10 +432,10 @@ def select_plan(g, num_cores, budget, has_bias, fm, fidelity_phases, num_banks):
         min_bw = min(g.W_out, 32)
         min_fp = _l1_total(g, "window", 1, min_bw, 1, min(g.K_band_tiles, 4), has_bias, fm, num_banks)
         if min_fp <= budget:
-            plan = _solve(g, "window", num_cores, budget, has_bias, fm, fidelity_phases, num_banks)
+            plan = _solve_with_mcast(g, "window", num_cores, budget, has_bias, fm, fidelity_phases, num_banks)
             if plan is not None:
                 return plan
-    plan = _solve(g, "direct", num_cores, budget, has_bias, fm, fidelity_phases, num_banks)
+    plan = _solve_with_mcast(g, "direct", num_cores, budget, has_bias, fm, fidelity_phases, num_banks)
     if plan is None:
         raise RuntimeError("conv2d_nhwc: no block extents fit the L1 budget")
     return plan
@@ -469,6 +533,9 @@ def create_program_descriptor(g, input_tensor, weight_tensor, bias_tensor, outpu
             assignment.append((core, start, per_core))
             start += per_core
     assert start == num_units
+    weight_mcast = plan.weight_mcast
+    assert not weight_mcast or _weight_mcast_applies(g, num_units, num_n_blocks, num_cores_avail)
+    mcast_units = max(per_core for _, _, per_core in assignment)
 
     # --- CBs (sizes from _cb_layout: the same function the extent solve budgets) ---
     bm, bn, bk = plan.block_m_tiles, plan.block_n_tiles, plan.block_k_tiles
@@ -563,6 +630,9 @@ def create_program_descriptor(g, input_tensor, weight_tensor, bias_tensor, outpu
         n_band_tiles=g.N_band_tiles,
         act_tile_bytes=t_act,
         w_tile_bytes=t_w,
+        weight_mcast=1 if weight_mcast else 0,
+        mcast_units=mcast_units,
+        weight_depth=WEIGHT_DEPTH,
         out_tile_bytes=t_out,
         packer_l1_acc=PACKER_L1_ACC,
         out_subblock_h=sb_h,
@@ -648,4 +718,17 @@ def create_program_descriptor(g, input_tensor, weight_tensor, bias_tensor, outpu
     if g.sharded:
         # Zero-copy: the own shard is consumed in place (globally allocated over the input buffer).
         cbs.append(ttnn.cb_descriptor_from_sharded_tensor(CB_INPUT_SHARD, input_tensor))
-    return ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs)
+    descriptor = ttnn.ProgramDescriptor(cbs=cbs)
+    if weight_mcast:
+        # One group = the whole grid (every core holds a unit). A fixed injector is the last core: it is
+        # in the smaller-unit group when the split is ragged, which offsets its extra read + mcast.
+        if WEIGHT_MCAST_ROTATE:
+            sender_cfg = ttnn.McastRotatingSenderConfig()
+        else:
+            sender_cfg = ttnn.McastExplicitFixedSenderConfig([assignment[-1][0]])
+        w_mcast = ttnn.Mcast(device, ttnn.McastConfig(handshake=True), all_cores, all_cores.num_cores(), sender_cfg)
+        w_mcast.attach(descriptor, "weight_mcast", [reader], 0)
+    else:
+        ttnn.attach_absent_mcast(reader, "weight_mcast")
+    descriptor.kernels = [reader, writer, compute]
+    return descriptor

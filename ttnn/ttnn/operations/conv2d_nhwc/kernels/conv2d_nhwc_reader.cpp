@@ -22,6 +22,13 @@
 // The input is immutable during the op, so no semaphore is needed. Slices are shard_ch*e_act
 // bytes (a multiple of the 16 B L1 alignment), so (dst % 16) == (src % 16) holds by lead[b].
 //
+// Weight multicast (design regime R4, CT weight_mcast): when every unit streams the same weight
+// K-block sequence (one band, one n-block) and every grid core holds units, ONE injector core (fixed, or rotating
+// per step) reads each weight K-block from DRAM and multicasts it into the same cb_weight_tiles slot on every core
+// (mcast helper, pre-handshake: each receiver acks once its slot is reserved). Cores walk the weight
+// stream in lockstep — step s lands in slot s % weight_depth on every core — so a core with fewer
+// units than mcast_units runs receive-only padding steps (no push) after its real units.
+//
 // NoC congruence (BH DRAM reads compare modulo 64): every slot / panel row is a multiple of
 // 64 B and band channels sit at slot offset lead[b] (the same function as conv_geometry()), so
 // (dst % 64) == (src % 64) holds as long as the CB bases are 64-B aligned (asserted under --dev).
@@ -29,7 +36,14 @@
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/noc.h"
+#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/noc_semaphore.h"
+#include "api/dataflow/endpoints.h"
+#include "api/tensor/noc_traits.h"
 #include "api/debug/assert.h"
+#include "hostdevcommon/common_values.hpp"
+#include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.hpp"
 #include "ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_common.hpp"
 
 namespace {
@@ -86,6 +100,9 @@ constexpr uint32_t window_staging_px = get_named_compile_time_arg_val("window_st
 constexpr uint32_t window_staging_depth = get_named_compile_time_arg_val("window_staging_depth");
 constexpr uint32_t num_dram_banks_host = get_named_compile_time_arg_val("num_dram_banks");
 constexpr uint32_t w_tile_bytes = get_named_compile_time_arg_val("w_tile_bytes");
+constexpr bool weight_mcast = get_named_compile_time_arg_val("weight_mcast") != 0;
+constexpr uint32_t mcast_units = get_named_compile_time_arg_val("mcast_units");
+constexpr uint32_t weight_depth = get_named_compile_time_arg_val("weight_depth");
 constexpr uint32_t cb_input_shard = get_named_compile_time_arg_val("cb_input_shard");
 constexpr bool is_sharded = get_named_compile_time_arg_val("is_sharded") != 0;
 constexpr uint32_t shard_px = get_named_compile_time_arg_val("shard_px");
@@ -124,6 +141,7 @@ constexpr uint32_t panel_bytes = panel_pages * act_tile_bytes;
 constexpr uint32_t k_block_pages = block_m_tiles * block_k_tiles;  // = block_m_tiles * k_block_taps * panel_pages
 static_assert(k_block_pages == block_m_tiles * k_block_taps * panel_pages, "K-block = panels x panel width");
 constexpr uint32_t weight_block_pages = block_k_tiles * block_n_tiles;
+constexpr uint32_t weight_block_bytes = weight_block_pages * w_tile_bytes;
 constexpr uint32_t ones_panel_bytes = k_block_chunk_tiles * act_tile_bytes;
 // Run copy: a run of consecutive output pixels in one output row is contiguous in the window
 // when s_w == 1 and a panel carries a whole tap slot.
@@ -137,6 +155,43 @@ FORCE_INLINE void zero_l1(uint32_t dst, uint32_t bytes) {
         noc_async_read(zeros, dst, n);
         dst += n;
         bytes -= n;
+    }
+}
+
+// load_weight_block: issue the DRAM reads of K-block kb's weight (or bias) tiles for n_block of band
+// into w_base (K-block-local tile-row-major, row stride block_n_tiles). No barrier.
+template <typename WAcc, typename BAcc>
+FORCE_INLINE void load_weight_block(
+    const WAcc& w_acc, const BAcc& b_acc, uint32_t kb, uint32_t n_block, uint32_t band, uint32_t w_base) {
+    const bool is_bias_block = has_bias && kb >= num_main_k_blocks;
+    const uint32_t tap_group = is_bias_block ? 0 : kb / chunks_per_tap;
+    const uint32_t chunk = is_bias_block ? 0 : kb - tap_group * chunks_per_tap;
+    const uint32_t taps_left = num_taps - tap_group * k_block_taps;
+    const uint32_t real_taps = taps_left < k_block_taps ? taps_left : k_block_taps;
+    const uint32_t chunk_left = tap_tiles - chunk * k_block_chunk_tiles;
+    const uint32_t real_chunk = chunk_left < k_block_chunk_tiles ? chunk_left : k_block_chunk_tiles;
+    for (uint32_t nl = 0; nl < block_n_tiles; ++nl) {
+        const uint32_t nt = n_block * block_n_tiles + nl;
+        if (nt >= n_band_tiles) {
+            break;  // ragged n-block: nominal pages pushed, padded columns never written out
+        }
+        if (is_bias_block) {
+            if constexpr (has_bias) {
+                noc_async_read(b_acc.get_noc_addr(band * n_band_tiles + nt), w_base + nl * w_tile_bytes, w_tile_bytes);
+            }
+        } else {
+            for (uint32_t lt = 0; lt < real_taps; ++lt) {
+                const uint32_t t = tap_group * k_block_taps + lt;
+                for (uint32_t c = 0; c < real_chunk; ++c) {
+                    const uint32_t kt = t * tap_tiles + chunk * k_block_chunk_tiles + c;
+                    const uint32_t local_k = lt * k_block_chunk_tiles + c;
+                    noc_async_read(
+                        w_acc.get_noc_addr((band * k_band_tiles + kt) * n_band_tiles + nt),
+                        w_base + (local_k * block_n_tiles + nl) * w_tile_bytes,
+                        w_tile_bytes);
+                }
+            }
+        }
     }
 }
 
@@ -159,6 +214,36 @@ void kernel_main() {
     const auto in_acc = TensorAccessor(in_args, in_addr);
     const auto w_acc = TensorAccessor(w_args, w_addr, w_tile_bytes);
     [[maybe_unused]] const auto b_acc = TensorAccessor(b_args, b_addr, w_tile_bytes);
+
+    // Weight multicast channel (absent unless weight_mcast): attached after the reader's own args.
+    constexpr auto w_mcast = dataflow_kernel_lib::McastArgs<
+        get_named_compile_time_arg_val("weight_mcast_ct_offset"),
+        get_named_compile_time_arg_val("weight_mcast_rt_offset")>();
+    static_assert(w_mcast.active == weight_mcast, "weight_mcast CT flag and the attached channel disagree");
+    Noc noc;
+    auto w_sender = w_mcast.optional_sender(noc);
+    auto w_receiver = w_mcast.optional_receiver(noc);
+    const uint32_t w_cb_base = get_write_ptr(cb_weight_tiles);
+    // Weight step s (global, identical on every core) lands in slot s % weight_depth. Its injector —
+    // a fixed core, or the rotating sender whose phase is s — reads the K-block from DRAM into that
+    // slot; finish_weight_step broadcasts it (every core's slot has the same address), every other
+    // core acks + waits for it.
+    auto injects = [&](uint32_t step) -> bool {
+        if constexpr (weight_mcast) {
+            return w_mcast.should_send(step);
+        } else {
+            return true;  // no multicast: every core reads its own weights
+        }
+    };
+    auto finish_weight_step = [&](uint32_t step, uint32_t w_base) {
+        if constexpr (weight_mcast) {
+            if (w_mcast.should_send(step)) {
+                w_sender->send(w_base, w_base, weight_block_bytes);
+            } else {
+                w_receiver->receive(step);
+            }
+        }
+    };
 
     // ---- one-time init: zero the private constants, the window and the panel ring ----------------
     const uint32_t fill_base = get_write_ptr(cb_fill_constants);
@@ -236,29 +321,12 @@ void kernel_main() {
             // ---- load_weight_block: issued first (independent of the window fill) ----------------
             cb_reserve_back(cb_weight_tiles, weight_block_pages);
             const uint32_t w_base = get_write_ptr(cb_weight_tiles);
-            for (uint32_t nl = 0; nl < block_n_tiles; ++nl) {
-                const uint32_t nt = n_block * block_n_tiles + nl;
-                if (nt >= n_band_tiles) {
-                    break;  // ragged n-block: nominal pages pushed, padded columns never written out
-                }
-                if (is_bias_block) {
-                    if constexpr (has_bias) {
-                        noc_async_read(
-                            b_acc.get_noc_addr(band * n_band_tiles + nt), w_base + nl * w_tile_bytes, w_tile_bytes);
-                    }
-                } else {
-                    for (uint32_t lt = 0; lt < real_taps; ++lt) {
-                        const uint32_t t = tap_group * k_block_taps + lt;
-                        for (uint32_t c = 0; c < real_chunk; ++c) {
-                            const uint32_t kt = t * tap_tiles + chunk * k_block_chunk_tiles + c;
-                            const uint32_t local_k = lt * k_block_chunk_tiles + c;
-                            noc_async_read(
-                                w_acc.get_noc_addr((band * k_band_tiles + kt) * n_band_tiles + nt),
-                                w_base + (local_k * block_n_tiles + nl) * w_tile_bytes,
-                                w_tile_bytes);
-                        }
-                    }
-                }
+            const uint32_t w_step = u * num_k_blocks + kb;
+            if (injects(w_step)) {
+                load_weight_block(w_acc, b_acc, kb, n_block, band, w_base);
+            }
+            if constexpr (weight_mcast) {
+                ASSERT(w_base == w_cb_base + (w_step % weight_depth) * weight_block_bytes);
             }
 
             // ---- fill_window_block (R1): once per (m_block, band) change -----------------------
@@ -520,8 +588,27 @@ void kernel_main() {
                 }
             }
             noc_async_read_barrier();  // weight block + every panel of the K-block have landed
+            finish_weight_step(w_step, w_base);
             cb_push_back(cb_weight_tiles, weight_block_pages);
             cb_push_back(cb_im2col_rows, k_block_pages);
+        }
+    }
+
+    // Receive-only padding steps: keep the lockstep weight stream going until every core has walked
+    // mcast_units units. Nothing is pushed (compute has no unit here); the full-CB reservation waits
+    // until compute has drained every slot, so the landing slot is never one still being read.
+    if constexpr (weight_mcast) {
+        for (uint32_t u = num_units; u < mcast_units; ++u) {
+            for (uint32_t kb = 0; kb < num_k_blocks; ++kb) {
+                cb_reserve_back(cb_weight_tiles, weight_depth * weight_block_pages);
+                const uint32_t w_step = u * num_k_blocks + kb;
+                const uint32_t w_base = w_cb_base + (w_step % weight_depth) * weight_block_bytes;
+                if (injects(w_step)) {
+                    load_weight_block(w_acc, b_acc, kb, 0, 0, w_base);
+                    noc_async_read_barrier();
+                }
+                finish_weight_step(w_step, w_base);
+            }
         }
     }
 }
