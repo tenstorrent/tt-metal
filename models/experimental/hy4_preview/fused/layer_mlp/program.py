@@ -67,9 +67,8 @@ PAYLOAD = 2 * L.ROWS * HIDDEN  # [8, 6144] BF16
 
 # Cores (PLAN.md section 2). The MoE piece's rectangular placement leaves (5, 6..8), (6, 8), (6, 9) free.
 SENDER = (6, 9)
-# The reduce cores of a head: HY4_MLP_REDUCE=4 (default) the half as it was (4 cores, a part of the payload is 12
-# tiles);
-# 8: the two rows of the first side that no DRAM bank owns (the MoE piece's idle gate|up and down cores
+# The reduce cores of a head: HY4_MLP_REDUCE=4 the half as it was (4 cores, a part of the payload is 12 tiles);
+# 8 (default since 2026-11-26: the transport alone 62.1 -> 53.0 us, log g50m_xfer_lat): the two rows of the first side that no DRAM bank owns (the MoE piece's idle gate|up and down cores
 # there run nothing on a head: _kernel_cores), a 4 x 2 rectangle, and on the root the four cores the site leaves
 # free beside the column it had. A part is then 6 tiles, so both stage sums and every landing halve. The sets of the
 # heads and of the root share no core (fused/model checks that the MLP half's cores are distinct).
@@ -80,10 +79,53 @@ REDUCE_SETS = {  # reduce cores: (of a head, of the root)
         [(4, 6), (4, 7), (4, 8), (4, 9), (5, 8), (6, 8), (11, 8), (11, 9)],
     ),
 }
-REDUCE_CORES = int(os.environ.get("HY4_MLP_REDUCE", "4"))
+REDUCE_CORES = int(os.environ.get("HY4_MLP_REDUCE", "8"))
 REDUCE, ROOT_REDUCE = REDUCE_SETS[REDUCE_CORES]
-# cycles (1350 per us) the root's router cores wait before they prefetch the router's weights: HY4_MLP_ROOT_DELAY_US
-ROOT_PREFETCH_DELAY = int(float(os.environ.get("HY4_MLP_ROOT_DELAY_US", "0")) * 1350)
+# us the root's router cores wait after the launch before they prefetch the router's weights (the site fetches its fn
+# pages from DRAM first: with 0 the site took 43 us instead of 33; 16 is the shortest of 0 / 10 / 16 / 22 / 28 that
+# gives the 33 back, log g50m_root_delay). HY4_MLP_ROOT_DELAY_US.
+ROOT_PREFETCH_DELAY = int(float(os.environ.get("HY4_MLP_ROOT_DELAY_US", "16")) * 1350)
+
+
+def moe_defaults(arena: bool) -> dict:
+    """The time options a MoE MlpLayer is built with (fused/moe RoutedExperts) unless the caller's ``moe_kwargs`` say
+    otherwise. Since 2026-11-26 the set measured on 32 chips (245.0 -> 215.6 us at a union of 48, 262.6 -> 196.3 with
+    an idle row masked out; goal50 log g50m_lat_full), each switch with an environment variable:
+
+        HY4_MLP_OPTS=base            none of them: the half as it was (also 4 reduce cores needs HY4_MLP_REDUCE=4)
+        HY4_MLP_ROW_MASK=0|1         row_mask: MlpLayer.set_rows(mask); every row decodes until it is called
+        HY4_MLP_RELAY=0|1            fin_count="relay": the hub is the only multicaster of activation tiles
+        HY4_MLP_ROUTER_MM=matmul|hifi4_plain
+        HY4_MLP_ROUTER_PREFETCH=<K tiles, 0 = off>   default 128 in the arena form (the form fused/model runs), 0 in
+                                     the form with tensors of its own: its L1 has no room for the weight ring.
+                                     (144 is 3,200 B over L1 on a router core in the 78-layer model: 576,640 B of
+                                     tensors there, and the ring makes the router core the largest buffer set)
+        HY4_MLP_ROUTER_ROWS=0|1      the top 8 of row r on router core r
+        HY4_MLP_ROUTER_CUT2=0|1      both data-movement RISCs of a router core cut (needs ROUTER_ROWS)
+        HY4_MLP_SCALE_EARLY=0|1      a finisher builds its next slot's scale tile as soon as there is room
+        HY4_MLP_HUB_GO=atomic|write  the router cores' start word and the release as multicast writes behind the data
+        HY4_MLP_ROUTER_SCAN=0|1      a router core finishes its row from all 256 scores (needs ROUTER_CUT2)
+    HY4_MLP_ROOT_DELAY_US and HY4_MLP_REDUCE (module constants above) are the other two."""
+    if os.environ.get("HY4_MLP_OPTS", "full") == "base":
+        return {}
+    flag = lambda name, default: os.environ.get(name, "1" if default else "0") == "1"
+    out = dict(
+        row_mask=flag("HY4_MLP_ROW_MASK", True),
+        fin_count="relay" if flag("HY4_MLP_RELAY", True) else "atomic",
+        router_mm=os.environ.get("HY4_MLP_ROUTER_MM", "hifi4_plain"),
+        router_prefetch=int(os.environ.get("HY4_MLP_ROUTER_PREFETCH", "128" if arena else "0")),
+        router_rows=flag("HY4_MLP_ROUTER_ROWS", True),
+        fin_scale_early=flag("HY4_MLP_SCALE_EARLY", SCALE_EARLY_DEFAULT),
+    )
+    out["router_cut2"] = out["router_rows"] and flag("HY4_MLP_ROUTER_CUT2", True)
+    out["hub_go"] = os.environ.get("HY4_MLP_HUB_GO", HUB_GO_DEFAULT)
+    out["router_scan"] = out["router_cut2"] and flag("HY4_MLP_ROUTER_SCAN", ROUTER_SCAN_DEFAULT)
+    return out
+
+
+SCALE_EARLY_DEFAULT = False
+HUB_GO_DEFAULT = "atomic"
+ROUTER_SCAN_DEFAULT = True
 ROOT_FINISHERS = [(4, y) for y in range(6)]
 ROOT_ROUTER = [(11, y) for y in range(8)]
 SITE = dict(num_cores=16, origin=(5, 0), per_row=2, cb_base=32)
@@ -231,7 +273,15 @@ class MlpLayer:
             # (_group_args). The buffers are sized for the worst chip: 64 picks in one group and the plain slot.
             count = E // self.groups[1]
             kwargs.update(expert_count=count, plain_id0=count)
+        if not dense:  # the time options (moe_defaults); the caller's moe_kwargs win, switch by switch
+            kwargs.update(moe_defaults(arena=bool(arena) or transport is not None))
         kwargs.update(moe_kwargs or {})
+        if not kwargs.get("router_rows"):
+            kwargs.pop("router_cut2", None)  # (a form of router_rows)
+        if not kwargs.get("router_cut2"):
+            kwargs.pop("router_scan", None)  # (a form of router_cut2)
+        if not kwargs.get("router_prefetch"):
+            kwargs.pop("router_prefetch_delay", None)
         self.layer_args = layer_args
         if layer_args:
             kwargs.update(stream_rt=True, bias_rt=not dense)
