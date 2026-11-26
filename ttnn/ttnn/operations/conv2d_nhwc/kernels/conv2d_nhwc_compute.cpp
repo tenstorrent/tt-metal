@@ -41,6 +41,7 @@ constexpr uint32_t num_tap_groups = get_named_compile_time_arg_val("num_tap_grou
 constexpr uint32_t num_k_blocks = get_named_compile_time_arg_val("num_k_blocks");
 constexpr uint32_t out_subblock_h = get_named_compile_time_arg_val("out_subblock_h");
 constexpr uint32_t out_subblock_w = get_named_compile_time_arg_val("out_subblock_w");
+constexpr bool packer_l1_acc = get_named_compile_time_arg_val("packer_l1_acc") != 0;
 
 constexpr uint32_t in0_num_subblocks = block_m_tiles / out_subblock_h;
 constexpr uint32_t in1_num_subblocks = block_n_tiles / out_subblock_w;
@@ -89,7 +90,7 @@ void kernel_main() {
     for (uint32_t unit = 0; unit < num_units; ++unit) {
         matmul_block<
             /*transpose=*/false,
-            /*packer_l1_acc=*/false,
+            packer_l1_acc,
             LastBlockTarget::Interm,
             OutputCBLayout::SubblockMajor,
             matmul_config::InitMode::ShortAfterPreKBlock,

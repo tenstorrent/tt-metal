@@ -42,6 +42,12 @@ IM2COL_ROWS_DEPTH = 2
 WEIGHT_DEPTH = 2
 OUTPUT_ROWS_DEPTH = 2
 WINDOW_CACHE_DEPTH = 1
+# Lamp L1: accumulate K-blocks in L1 with the packer instead of software spill/reload.
+# Parked at 0: with LastBlockTarget::Interm and out_buf == interm_buf (cb_matmul_partials) the
+# helper's L1-acc path produced wrong results / Inf on every acceptance geometry (measured), so the
+# knob stays live but off until the partials-CB layout it needs (separate out/interm regions or
+# caller_owns_pack_target + TileRowMajor) is built.
+PACKER_L1_ACC = 0
 WINDOW_STAGING_DEPTH = 2  # alternating halves: DRAM bank runs into one while the other drains
 WINDOW_STAGING_TARGET_BYTES = 16 * 1024  # per half; sets window_staging_px (bank-run length)
 WINDOW_STAGING_MAX_RUN = 8  # pages per bank run cap
@@ -412,6 +418,7 @@ def create_program_descriptor(g, input_tensor, weight_tensor, bias_tensor, outpu
         act_tile_bytes=t_act,
         w_tile_bytes=t_w,
         out_tile_bytes=t_out,
+        packer_l1_acc=PACKER_L1_ACC,
         out_subblock_h=sb_h,
         out_subblock_w=sb_w,
     )

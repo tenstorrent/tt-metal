@@ -1,0 +1,3 @@
+{"event":"tool_use","tool":"Agent","subagent":"ttnn-static-analyzer","description":"Static analysis of conv2d kernels","ts":"2026-11-26T17:10:59+00:00"}
+{"event":"test_run","result":"pass","detail":"acceptance 54/54 + debug 9/9 repeatedly; 11/11 in-scope golden pass x2; two unreproduced sporadic corruptions (multi_tile_3x3 bf16 HiFi4 fp32acc once; conv-003 Inf once followed by MMIO timeout)","ts":"2026-11-26T17:10:59+00:00"}
+{"event":"hypothesis","detail":"static analyzer: no structural kernel issue; candidate = BH fast-tilize uninit vs fp32 DEST ALU bit race (llk_math_fast_tilize.h), or device health","ts":"2026-11-26T17:10:59+00:00"}
