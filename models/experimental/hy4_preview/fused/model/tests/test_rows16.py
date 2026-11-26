@@ -25,18 +25,37 @@ from models.experimental.hy4_preview.fused.sparse_mla import layout as SL
 from models.experimental.hy4_preview.fused.sparse_mla.tests import harness as hs
 
 
-def build(mesh_device, layers, crafted=False, extra_sites=(), extra_gammas=(), small_streams=None, **kw):
+def build(
+    mesh_device,
+    layers,
+    crafted=False,
+    extra_sites=(),
+    extra_gammas=(),
+    small_streams=None,
+    pairs=False,
+    moe_from=None,
+    **kw,
+):
     """A Stack(rows16=True) of ``layers`` shared-indexer MoE layers with random parameters and zero expert weights
     (placeholder streams on the mock), a cache of 8 users for the 8-row sets and one of 16 users for the 16-row
     sets. extra_sites / extra_gammas: further entries of the site table (the head's). small_streams=True: the
-    placeholder streams on the board too (a test that launches no MLP program)."""
+    placeholder streams on the board too (a test that launches no MLP program).
+    pairs: users 8 + u of the 16-user cache hold the rows of user u of the 8-user cache and select the same rows:
+    token rows u and 8 + u of a 16-row pass read what token row u of an 8-row step reads (tests/test_chain16.py).
+    moe_from: layer n's MLP half is checkpoint layer moe_from + n's (its prepared expert streams, its router weight
+    and bias) in place of zero experts under a random router."""
     g = torch.Generator().manual_seed(1)
     st = Stack(mesh_device, rows16=True, mlp_split="tp8g4", **kw)
     st.set_sites(
         [random_site(g) for _ in range(2 * layers)] + list(extra_sites),
         [torch.ones(A.HIDDEN) for _ in range(2 * layers)] + list(extra_gammas),
     )
-    if is_mock() if small_streams is None else small_streams:
+    real = moe_from is not None and not is_mock()
+    if real:
+        from models.experimental.hy4_preview.fused.projections import prepare as PP
+
+        small = zero = None
+    elif is_mock() if small_streams is None else small_streams:
         small = lambda: ML.to_device_stream(mesh_device, torch.zeros(64, 256))
     else:  # (the board reads the picked experts: zero streams of the layout's size, one pair for all layers)
         from models.experimental.hy4_preview.fused.layer_mlp.tests import test_split as ts
@@ -45,6 +64,11 @@ def build(mesh_device, layers, crafted=False, extra_sites=(), extra_gammas=(), s
         small = None
     for n in range(layers):
         ref, _, _ = random_reference(n, False)
+        router = torch.eye(256, A.HIDDEN) if crafted else torch.randn(256, A.HIDDEN, generator=g) * 0.01
+        bias = torch.zeros(256)
+        if real:
+            name = f"model.layers.{moe_from + n}.mlp.gate."
+            router, bias = PP.checkpoint_tensors([name + "weight", name + "e_score_correction_bias"])
         st.add_layer(
             n,
             L.layer_weights(ref.weights(), None),
@@ -53,18 +77,26 @@ def build(mesh_device, layers, crafted=False, extra_sites=(), extra_gammas=(), s
             2 * n + 1,
             cache_layer=n,
             # (crafted: expert e reads hidden channel e, so that crafted streams give the picks a test wants)
-            router_weight=torch.eye(256, A.HIDDEN) if crafted else torch.randn(256, A.HIDDEN, generator=g) * 0.01,
-            router_bias=torch.zeros(256),
-            streams=(small(), small()) if small is not None else zero,
+            router_weight=router,
+            router_bias=bias,
+            streams=None if real else ((small(), small()) if small is not None else zero),
+            moe_layer=moe_from + n if real else None,
         )
         logger.info(f"HY4_R16M mock: layer {n} added, L1 tensors {st.l1_bytes()} B per core")
     for users, set_cache in ((ROWS, st.set_cache), (2 * ROWS, st.set_cache16)):
         cfg = SL.SparseMlaConfig(rows_per_slot=64, num_layers=layers, users=users)
-        latent, rope = hs.random_latents(cfg.users * layers, cfg.rows_per_slot, cfg, seed=3)
+        if pairs:  # (slot = user x layers + layer: the 8 users' slots, then the same again)
+            latent, rope = hs.random_latents(ROWS * layers, cfg.rows_per_slot, cfg, seed=3)
+            latent, rope = (torch.cat([v] * (users // ROWS)) for v in (latent, rope))
+        else:
+            latent, rope = hs.random_latents(cfg.users * layers, cfg.rows_per_slot, cfg, seed=3)
         packed = hs.pack_rows(mesh_device, latent[:, None], rope[:, None])
         kv = ttnn.to_memory_config(packed, hs.kv_memory_config(mesh_device, cfg))
         ttnn.deallocate(packed)
-        sel = hs.make_selection(mesh_device, cfg, [hs.spread_ids(cfg, 8, seed=20 + u) for u in range(cfg.users)])
+        user = (lambda u: u % ROWS) if pairs else (lambda u: u)
+        sel = hs.make_selection(
+            mesh_device, cfg, [hs.spread_ids(cfg, 8, seed=20 + user(u)) for u in range(cfg.users)]
+        )
         set_cache(cfg, kv, sel)
     _, _, cos, sin = tables(2 * ROWS)
     st.set_rope(cos[:ROWS], sin[:ROWS])

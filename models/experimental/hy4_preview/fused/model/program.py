@@ -61,7 +61,35 @@ C_CHECKS, C_FOUND, C_SEEN, C_TIMEOUTS, C_POLLS, C_RUNS = range(6)
 HIDDEN = A.HIDDEN
 PAYLOAD = A.PAYLOAD  # x and F: [8, 6144] BF16
 # arena ranges the MLP half uses (the attention's own are in layer_attn/program.py)
-MLP_STAGING, MLP_LANDING1, MLP_LANDING2 = A.A_STAGING, A.A_LANDING1, A.A_LANDING2  # sender / reduce cores
+MLP_STAGING, MLP_LANDING1 = A.A_STAGING, A.A_LANDING1  # sender / reduce cores
+
+
+def mlp_landing2(lay) -> int:
+    """Where the MLP half's stage-2 landing starts in the arena of the root's reduce cores. Two of those cores have a
+    role of the attention half whose arena words must be at rest between programs: (5, 8) is the post group's hub
+    (its parameter page and status words) and (6, 8) the attention's sender (the zero page behind Xa's statistic
+    tile). The stage-1 landing [0, a mesh row's parts) lies over data ranges of both (the post hub's x and output
+    buffer, X1's / X5's staging), which P1 / P2 write before they read them; the stage-2 landing must start behind
+    the post hub's status words (and with that behind Xa's and X3's staging on the sender core), where the sender
+    core has only P2's staging slots. With the attention's own offset (98,304: its reduce cores are other cores) the
+    8 slots of the root's stage 2 ran over [98,304, 196,608): the post hub's status words held F data after every
+    MLP program (the hub zeroes them before its first wait and reads only its run counter there, and no post unit
+    reads the parameter page's scales, so P2's results were right; a check of the words at rest was not)."""
+    import os
+
+    if os.environ.get("HY4_MLP_LANDING2") == "attn":  # (the placement as it was, for a run that shows the overlay)
+        return lay.landing2
+    return -(-max(lay.landing2, *mlp_landing2_floor(lay)) // 4096) * 4096
+
+
+def mlp_landing2_floor(lay):
+    """(the end of the post hub's status words, the end of X3's staging on the attention's sender core) of a layout."""
+    from models.experimental.hy4_preview.fused.projections import program as PJ
+
+    return lay.post_status + 4 * PJ.STATUS_WORDS, lay.x3 + lay.query_out * (lay.cap // lay.rows)
+
+
+MLP_LANDING2 = 126_976  # mlp_landing2 of the 8-row layout
 HUB_X, HUB_OUT = 0, PAYLOAD  # the MoE hub core
 
 
@@ -225,12 +253,16 @@ class Stack:
         # the MLP half's ranges of the arena and its reduce cores: the module's constants on the 8-row layout; on
         # the 16-row layout the same starts with the 16-row payload (x and out of both sets from the same offsets)
         lay = attn.lay
-        self.mlp_ranges = {"staging": lay.staging, "landing1": lay.landing1, "landing2": lay.landing2}
+        self.mlp_ranges = {"staging": lay.staging, "landing1": lay.landing1, "landing2": mlp_landing2(lay)}
         self.hub_x, self.hub_out = HUB_X, (M.PAYLOAD16 if rows16 else HUB_OUT)
         self.mlp_reduce = list(M.REDUCE16 if rows16 else M.REDUCE)
         self.arena_bytes = lay.arena
         assert rows16 or (self.mlp_ranges, self.arena_bytes) == (
-            {"staging": MLP_STAGING, "landing1": MLP_LANDING1, "landing2": MLP_LANDING2},
+            {
+                "staging": MLP_STAGING,
+                "landing1": MLP_LANDING1,
+                "landing2": MLP_LANDING2 if self.mlp_ranges["landing2"] != lay.landing2 else A.A_LANDING2,
+            },
             A.ARENA_BYTES,
         )
         self.mt16 = self.mlp16 = None
@@ -289,6 +321,13 @@ class Stack:
         rows, cols = self.topo.mesh_shape
         parts = len(self.mlp_reduce)
         r, arena = self.mlp_ranges, self.arena_bytes
+        lay = self.a.lay
+        # the root's stage-2 landing: clear of the post hub's parameter page and status words and of Xa's and X3's
+        # staging on the attention's sender core (both are reduce cores of the root: mlp_landing2)
+        post_end, x3_end = mlp_landing2_floor(lay)
+        if r["landing2"] != lay.landing2:  # (HY4_MLP_LANDING2=attn: the overlay, on purpose)
+            assert r["landing2"] >= post_end or A.POST_HUB not in M.ROOT_REDUCE
+            assert r["landing2"] >= x3_end or A.SENDER not in M.ROOT_REDUCE
         for payload in (PAYLOAD, M.PAYLOAD16) if self.rows16 else (PAYLOAD,):
             part = payload // parts
             assert r["staging"] + payload <= arena
@@ -368,7 +407,9 @@ class Stack:
                 site=self.site,
                 site_tensors=dict(streams=a16.streams, f=a16.site_f, y=a16.y, xn=a16.xn),
                 site2=a16.site2,
-                site2_tensors=dict(streams=v["x"], y=v["y"], xn=v["xn"]),
+                # (F of token rows 8..15: the second site's range of the arena, where P2 at 16 rows leaves the
+                # attention's and this program leaves its own: each site's leading post-mix reads its rows there)
+                site2_tensors=dict(streams=v["x"], y=v["y"], xn=v["xn"], f=v["f"]),
                 transport=self._transport16,
                 hub_tensors=hub,
                 split=self.mlp_split,
@@ -610,12 +651,11 @@ class Stack:
 
     def layer_programs16(self, state, post=False, mlp_post=False):
         """rows16: [(name, io, MeshProgramDescriptor)] of the layer's 16-row P1, P2 and MLP program.
-        post: P1's leading post-mix of the layer before's F (fused/layer_attn asserts at 16 rows: not built there).
-        mlp_post: the MLP program's leading post-mix of the attention's F. The MLP half has it (each site's
-        post-mix on its own 8 rows of F), but P2 at 16 rows leaves its F as [16, 32] tiles on the first site's
-        cores, not as the two sites' rows: until that changes a 16-row MLP program in a step runs WITHOUT the
-        attention's contribution (mlp_post=False), i.e. the three programs run in turn on one layout but are not a
-        layer. goal50/mlp/NEEDS_ATTN_16.md has the interface. No canary kernel in the 16-row programs yet."""
+        post: P1's leading post-mix of the layer before's F; mlp_post: the MLP program's leading post-mix of the
+        attention's F. Both are each site's post-mix on its own 8 rows of F: rows 0..7 in the first site's F tensor,
+        rows 8..15 in the second site's range of the arena (P2's post units and the MLP's down cores write their
+        output split by row block). With both set the three programs are a layer of a chain (step_programs16).
+        No canary kernel in the 16-row programs yet."""
         a = self.a16
         self._use16(state)
         p1 = a.p1(post=post)
@@ -624,6 +664,16 @@ class Stack:
         io, desc = state.mlp16.program(post=bool(mlp_post))
         io = [t for t in io if not isinstance(t, Alias)]
         return [("p1", *p1), ("p2", *p2), ("mlp", io, desc)]
+
+    def step_programs16(self, first_post=True):
+        """rows16: every program of a 16-row pass over the layers, in order: per layer P1 (with the leading post-mix
+        from the second layer on, or on the first too: first_post, the embedding as F: EndsIn(rows=16)), P2, the MLP
+        program with its leading post-mix. Every layer must have 16-row sets (a shared-indexer MoE layer today)."""
+        out = []
+        for n, state in enumerate(self.layers):
+            for name, io, desc in self.layer_programs16(state, post=first_post or n > 0, mlp_post=True):
+                out.append((f"{name}[{state.key}]", io, desc))
+        return out
 
     def _use(self, state):
         a = self._set_of(state)

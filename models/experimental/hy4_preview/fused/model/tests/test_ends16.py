@@ -44,15 +44,15 @@ RUNGS = {"solo": [(0, 0)], "all": None}
 VOCAB = int(os.environ.get("HY4_FENDS_VOCAB", "4096"))
 
 
-def root_site2(st, name, image=None):
+def root_site2(st, name, image=None, bf16=False):
     """A range of the second site in the root's arena as a [32, w] page matrix over its cores ("x": the streams,
-    "coef": the coefficient pages)."""
+    "coef": the coefficient pages, "f" / "xn": BF16 rows pages)."""
     a16 = st.a16
     image = a16.read_arena(st.topo.root) if image is None else image
     lay = a16.lay
     return torch.cat(
         [
-            A.bytes_pages(a16.arena_bytes(image, (c.x, c.y), getattr(lay, "s2_" + name), lay.s2_sizes[name]))
+            A.bytes_pages(a16.arena_bytes(image, (c.x, c.y), getattr(lay, "s2_" + name), lay.s2_sizes[name]), bf16)
             for c in a16.site2.cores
         ],
         dim=1,
@@ -63,9 +63,9 @@ def read_sites(st):
     """(F [16, C], streams [16, 4, C], post coefficients of every core of both sites [2, K, 8, 4])."""
     m16, a16 = st.mlp16, st.a16
     root = st.topo.chip(st.topo.root)
-    rows = lambda t: ihc_layout.pages_to_rows(ttnn.to_torch(ttnn.get_device_tensors(t)[root]).float()[0, 0])
-    f = torch.cat((rows(a16.site_f), rows(m16.site2_tensors["f"])))
     image = a16.read_arena(st.topo.root)
+    assert m16.site2_tensors["f"] is a16.site2_views["f"], "the second site's F rows: one range for both halves"
+    f = a16.read_root(image)["f"]
     streams = torch.cat((st.read_streams(), ihc_layout.pages_to_streams(root_site2(st, "x", image))))
     page1 = ttnn.to_torch(ttnn.get_device_tensors(st.site.coef)[root]).float()[0, 0]
     page2 = root_site2(st, "coef", image)
@@ -83,7 +83,7 @@ def scribble(mesh, st, seed):
     """Other values in everything IN must write: both sites' F, streams and coefficient pages."""
     g = torch.Generator().manual_seed(seed)
     st.a16.scribble_site2(seed)  # (random bytes over the second site's ranges, its coefficient page included)
-    st.mlp16.set_f(torch.randn(R, C, generator=g))
+    st.a16.set_f(torch.randn(R, C, generator=g))
     st.set_streams(torch.randn(R, 4, C, generator=g))
     page = torch.randn(1, 1, 32, 32 * st.site.K, generator=g)
     host = ttnn.from_torch(
@@ -183,18 +183,7 @@ def build_head(mesh, coords, shard):
 
 def root_x(st):
     """x [16, C] as the two sites left it (BF16): rows 0..7 the first site's tensor, rows 8..15 the second's range."""
-    a16 = st.a16
-    root = st.topo.chip(st.topo.root)
-    first = ihc_layout.pages_to_rows(ttnn.to_torch(ttnn.get_device_tensors(a16.xn)[root]).float()[0, 0])
-    lay, image = a16.lay, a16.read_arena(st.topo.root)
-    second = torch.cat(
-        [
-            A.bytes_pages(a16.arena_bytes(image, (c.x, c.y), lay.s2_xn, lay.s2_sizes["xn"]), True)
-            for c in a16.site2.cores
-        ],
-        dim=1,
-    )
-    return torch.cat((first, ihc_layout.pages_to_rows(second)))
+    return st.a16.read_root(st.a16.read_arena(st.topo.root))["x"]
 
 
 @galaxy
@@ -229,7 +218,7 @@ def test_head16(mesh_device, rung):
         )
         return
     st.set_streams(streams)
-    st.mlp16.set_f(torch.zeros(R, C))  # (the leading post-mix adds post x 0)
+    st.a16.set_f(torch.zeros(R, C))  # (the leading post-mix adds post x 0)
     head.launch(ids, kept)
     ttnn.synchronize_device(mesh)
     status = st.status()
