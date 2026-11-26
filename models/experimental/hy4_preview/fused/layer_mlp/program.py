@@ -82,6 +82,8 @@ REDUCE_SETS = {  # reduce cores: (of a head, of the root)
 }
 REDUCE_CORES = int(os.environ.get("HY4_MLP_REDUCE", "4"))
 REDUCE, ROOT_REDUCE = REDUCE_SETS[REDUCE_CORES]
+# cycles (1350 per us) the root's router cores wait before they prefetch the router's weights: HY4_MLP_ROOT_DELAY_US
+ROOT_PREFETCH_DELAY = int(float(os.environ.get("HY4_MLP_ROOT_DELAY_US", "0")) * 1350)
 ROOT_FINISHERS = [(4, y) for y in range(6)]
 ROOT_ROUTER = [(11, y) for y in range(8)]
 SITE = dict(num_cores=16, origin=(5, 0), per_row=2, cb_base=32)
@@ -151,6 +153,7 @@ class MlpLayer:
         split="tp32",
         shared_group=prepare.GROUP_SHARED,
         arena=None,
+        root_prefetch_delay_us=None,
     ):
         """For a caller that chains layers (fused/model); every default is the half as it was:
         layer_args: ONE MlpLayer serves many layers: the expert and router streams' addresses and the router's bias
@@ -242,9 +245,13 @@ class MlpLayer:
             self._hub_names += ("rows",)
         # (the root's instance takes the first one's hub tensors: given to it at once, nothing to free)
         root_tensors = {name: getattr(self.op, name) for name in self._hub_names}
-        self.op_root = moe.RoutedExperts(
-            mesh_device, share, defines=defines, hub_tensors=root_tensors, **dict(kwargs, gate_up_per_bank=root_gate_up)
-        )
+        root_kwargs = dict(kwargs, gate_up_per_bank=root_gate_up)
+        if kwargs.get("router_prefetch") and "router_prefetch_delay" not in kwargs:
+            # the root's router cores start their prefetch when the site has fetched its fn pages (the site reads
+            # them from DRAM at the launch: together the site took 43.1 us instead of 33.3, log g50m_lat_full)
+            delay = ROOT_PREFETCH_DELAY if root_prefetch_delay_us is None else int(root_prefetch_delay_us * 1350)
+            root_kwargs["router_prefetch_delay"] = delay
+        self.op_root = moe.RoutedExperts(mesh_device, share, defines=defines, hub_tensors=root_tensors, **root_kwargs)
         self._adopt_root()
         hub = (self.op.hub.x, self.op.hub.y)
         if transport is not None:

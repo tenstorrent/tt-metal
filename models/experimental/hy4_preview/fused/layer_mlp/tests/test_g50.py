@@ -471,6 +471,34 @@ def test_latency(mesh_device, opt, timing):
 
 
 @galaxy
+@pytest.mark.parametrize("delay", [0, 10, 16, 22, 28], ids=lambda d: f"d{d}")
+def test_root_delay(mesh_device, delay):
+    """The root's router cores start their prefetch ``delay`` us after the launch (MlpLayer(root_prefetch_delay_us)):
+    the root's site (it fetches its fn pages from DRAM at the launch), the root's router phase, the half. Option
+    set HY4_G50_DELAY_OPT (default "fast"), the recorded union of 48, stamped build."""
+    if is_mock():
+        pytest.skip("needs the board")
+    opt = os.environ.get("HY4_G50_DELAY_OPT", "fast")
+    mlp, _ = build(mesh_device, opt, timing=True, root_prefetch_delay_us=delay)
+    name, rows, decoding = cases()[0]
+    label = f"root delay {delay} us {SPLIT} {opt} {name}"
+    set_case(mlp, rows, decoding)
+    run_checked(mlp, label, post=True)
+    check_picks(mlp, rows, decoding, label)
+    run = lambda: mlp.run(post=True)
+    eight = tracing.traced_ms(mesh_device, run, calls=8)["replay_ms"] * 1e3
+    assert not mlp.status(), f"{label}: words not at rest"
+    s = lat.stages(mlp)
+    logger.info(
+        f"HY4_G50 {label}: {eight:.1f} us per call (8 calls per trace, stamped build); root site {s['site']:.1f}; x on "
+        f"the root's hub at {s['x_root']:.1f}; router phase root {s['router_root']:.1f} max {s['router_max']:.1f} "
+        f"[MoE hub on the root: x sent {s['moe_hub_root'][0]:.1f}, scores in {s['moe_hub_root'][1]:.1f}, released "
+        f"{s['moe_hub_root'][2]:.1f}]; slowest chip {s['slowest'][0]} x-to-partial {s['slowest'][1]:.1f}; F written "
+        f"{s['f']:.1f}; X6 {s['x6']:.1f}"
+    )
+
+
+@galaxy
 @pytest.mark.parametrize("opt", list(OPTIONS))
 def test_chips(mesh_device, opt):
     if is_mock():

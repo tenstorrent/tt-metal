@@ -73,6 +73,16 @@ void kernel_main() {
     // (program.py router_prefetch: the router's weights) The one item is streamed whatever happens and from the
     // kernel's start: nothing here depends on the layer's input, and the compute kernel takes every block.
     [[maybe_unused]] volatile tt_l1_ptr uint32_t* unused_ctl = ctl;
+#ifdef STREAM_EARLY_DELAY
+    // (program.py router_prefetch_delay) this core's wall clock: the first read waits until other cores of the chip
+    // have fetched what they read from DRAM at the launch (the layer program's root: the iHC site's fn pages)
+    {
+        const uint32_t delay_t0 = *reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
+        while (*reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L) - delay_t0 <
+               STREAM_EARLY_DELAY) {
+        }
+    }
+#endif
 #ifdef HY4_PROBE_CTL_ZERO  // (test only, probe "ctl_zero": the worst leftover in the control words nobody writes here)
     ctl[0] = 0;
     ctl[1] = 0;

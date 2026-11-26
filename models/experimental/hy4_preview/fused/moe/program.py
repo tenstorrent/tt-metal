@@ -380,6 +380,7 @@ class RoutedExperts:
         fin_count="atomic",
         router_mm="matmul",
         router_prefetch=0,
+        router_prefetch_delay=0,
         router_rows=False,
         router_cut2=False,
     ):
@@ -437,6 +438,12 @@ class RoutedExperts:
         # compute kernel always takes every block (ROUTER_DRAIN), also when the start word never came.
         assert router_prefetch % 48 == 0 and 0 <= router_prefetch <= K_TILES, router_prefetch
         self.router_prefetch = router_prefetch
+        # router_prefetch_delay: wall-clock cycles (1350 per us) the prefetching reader waits after its kernel's start
+        # before its first read. For a chip whose other cores read DRAM at the launch: on the layer program's root the
+        # prefetch of the 8 router cores slowed the iHC site's fetch of its fn pages by 10 us (site 33.3 -> 43.1 us,
+        # log g50m_lat_full), which is 10 us on every chip's x.
+        assert router_prefetch_delay == 0 or router_prefetch, "router_prefetch_delay is a form of router_prefetch"
+        self.router_prefetch_delay = int(router_prefetch_delay)
         # router_rows (with router_candidates): the top 8 of row r is finished on router core r, the 8 rows at once,
         # instead of one after the other on the hub (kernels/router_writer.cpp ROUTER_ROWS, router_pick.hpp). The
         # merge and the weight arithmetic are the hub's, statement for statement: the same picks, order and weights.
@@ -846,6 +853,8 @@ class RoutedExperts:
         r_reader_def = [("STREAM_FIXED", "1")] + ([("HY4_NO_READ", "1")] if "router_noread" in self.probes else [])
         if self.router_prefetch:
             r_reader_def.append(("STREAM_EARLY", "1"))
+        if self.router_prefetch_delay:
+            r_reader_def.append(("STREAM_EARLY_DELAY", f"{self.router_prefetch_delay}u"))
         r_reader_def += r_end + r_cut
         if "ctl_zero" in self.probes:
             r_reader_def.append(("HY4_PROBE_CTL_ZERO", "1"))
