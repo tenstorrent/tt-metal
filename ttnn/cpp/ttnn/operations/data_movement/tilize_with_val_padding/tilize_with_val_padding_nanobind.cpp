@@ -36,6 +36,11 @@ void bind_tilize_with_val_padding(nb::module_& mod) {
                 dtype (ttnn.DataType, optional): Data type of the output. Defaults to `None`, which keeps the input dtype, or gives ``FLOAT32`` for a ``FP8_E4M3`` input. A ``BFLOAT16`` or ``FLOAT32`` input can give a ``BFLOAT16``, ``FLOAT32``, ``BFLOAT8_B`` or ``BFLOAT4_B`` output. For an integer input it must be `None` or the input's dtype.
                 use_multicore (bool, optional): Whether to use multicore. Defaults to `True`.
                 sub_core_grids (ttnn.CoreRangeSet, optional): Cores to run the operation on. Defaults to `None`, which lets the operation choose its cores.
+                runtime_shapes (bool, optional): One program serves every shape with the same last dims and rank,
+                    at more host time per call, for an interleaved input and output of rank 4 or less padded only
+                    in the last two dims, with use_multicore, rows of at most 32 tiles (wider rows can take the
+                    block factory, depending on the shape) and enough L1 for a tile row. Other calls keep a
+                    program per shape. Defaults to `False`.
 
             Returns:
                 ttnn.Tensor: the output tensor, in TILE layout with 32x32 tiles. Its shape is the input's, and its padded shape is `output_tensor_shape`. For an input with no elements, `output_tensor_shape` must have no elements either, and it is the output's shape.
@@ -75,7 +80,8 @@ void bind_tilize_with_val_padding(nb::module_& mod) {
             const std::optional<MemoryConfig>&,
             std::optional<DataType>,
             bool,
-            const std::optional<CoreRangeSet>&>(&ttnn::tilize_with_val_padding),
+            const std::optional<CoreRangeSet>&,
+            bool>(&ttnn::tilize_with_val_padding),
         nb::arg("input_tensor"),
         nb::arg("output_tensor_shape"),
         nb::arg("pad_value"),
@@ -83,7 +89,8 @@ void bind_tilize_with_val_padding(nb::module_& mod) {
         nb::arg("memory_config") = nb::none(),
         nb::arg("dtype") = nb::none(),
         nb::arg("use_multicore") = true,
-        nb::arg("sub_core_grids") = nb::none());
+        nb::arg("sub_core_grids") = nb::none(),
+        nb::arg("runtime_shapes") = false);
 }
 
 void bind_tilize_with_zero_padding(nb::module_& mod) {
