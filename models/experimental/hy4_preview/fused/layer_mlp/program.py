@@ -94,7 +94,10 @@ PAIR_SUM = {"1": True, "0": False}.get(os.environ.get("HY4_MLP_PAIR_SUM", ""))
 # us the root's router cores wait after the launch before they prefetch the router's weights (the site fetches its fn
 # pages from DRAM first: with 0 the site took 43 us instead of 33; 16 is the shortest of 0 / 10 / 16 / 22 / 28 that
 # gives the 33 back, log g50m_root_delay). HY4_MLP_ROOT_DELAY_US.
-ROOT_PREFETCH_DELAY = int(float(os.environ.get("HY4_MLP_ROOT_DELAY_US", "16")) * 1350)
+# In the 6-layer model (the site with a real post-mix and the site chain's tail fetch; g50r_map_L6_aps / _d8 / _d24 /
+# _d32): with 8 / 16 / 24 / 32 us the site takes 39 / 40 / 36 / 35 us, X1' 12.9 / 13.1 / 13.8 / 16.3 and the 6-layer
+# step 3.067 / 3.070 / 3.054 / 3.060 ms: 24 since 2026-11-26 round two (16 before).
+ROOT_PREFETCH_DELAY = int(float(os.environ.get("HY4_MLP_ROOT_DELAY_US", "24")) * 1350)
 # (16 rows: the root's TWO sites fetch at the launch; of 8 / 16 / 24 / 32 us the site takes 51.2 / 51.4 / 41.7 / 42.4
 # us and the half 298.0 / 297.9 / 288.7 / 290.1, log g50m_r16_pair_layers: 24 unless the variable says otherwise)
 ROOT_PREFETCH_DELAY16 = int(float(os.environ.get("HY4_MLP_ROOT_DELAY_US", "24")) * 1350)

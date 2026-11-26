@@ -55,7 +55,9 @@ from models.experimental.hy4_preview.fused.moe import layout as ML
 
 KERNEL_DIR = Path(__file__).parent / "kernels"
 ROWS = ML.ROWS
-ATTN_PAIR_SUM_DEFAULT = "0"
+# (on since 2026-11-26 round two: the 6-layer step 3.169 -> 3.069 ms, tokens against the goldens unchanged:
+# g50r_map_L6 / g50r_map_L6_aps, g50r_aps_dm6_P31; HY4_ATTN_PAIR_SUM=0: P2's sums slot by slot, as they were)
+ATTN_PAIR_SUM_DEFAULT = "1"
 # the canary's words on the MLP half's sender core of a head (kernels/canary.cpp): row 0 the check inside P2, row 1
 # the check inside the MLP program, rows 2 and 3 their scratch
 CANARY_CORE = M.SENDER
