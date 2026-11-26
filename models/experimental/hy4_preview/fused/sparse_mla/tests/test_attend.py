@@ -389,7 +389,7 @@ def test_attend_ranges(device, case, fidelity):
     failed = []
     for name in ("ranges", "counts"):
         differ = [int((a != b).sum()) for a, b in zip(got["table"], got[name])]
-        users = [int((a != b).reshape(cfg.users, -1).any(-1).sum()) for a, b in zip(got["table"][:3], got[name][:3])]
+        users = (got["table"][1] != got[name][1]).reshape(cfg.users, -1).any(-1).nonzero().flatten().tolist()
         print(
             f"HY4_SM ranges {case}: the {name} form against the table form: elements of (O, m, s, status) that differ "
             f"{differ} (token rows with a difference {users}); rows per token row {[int(l.numel()) for l in lists]}"
