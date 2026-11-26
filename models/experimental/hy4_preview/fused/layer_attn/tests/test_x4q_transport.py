@@ -40,6 +40,7 @@ PIECE = 2 * 17 * 512  # 17,408
 # (the layer's sender core has 9: 5 in X5's staging, which nothing writes before ctx, and 4 in front of the stage-2 slots)
 SLOTS = int(os.environ.get("HY4_X4Q_SLOTS", "9"))
 assert 3 <= SLOTS <= 9
+CHUNK = int(os.environ.get("HY4_X4Q_CHUNK", str(17 * 512)))
 # sender core: the staging slots | 8 stage-2 slots. Group core: east, west, column piece | the column landing (two
 # pieces). (6, 0), (6, 1): 8 pieces; (6, 2): one. Every core: the words at A_W
 A_SLOTS, A_STAGE2 = 0, SLOTS * PIECE
@@ -103,8 +104,11 @@ def build(mesh_device, rung, parse_only):
             parse_page=base + A_PARSE if parse_only else None,
             handovers=word(W_TABLE),
         )
+        # a fabric packet takes 12,352 B here. A piece as packets of that size is 12,352 + 5,056 B, and the sender,
+        # which serves a hand-over to its end, waits for the link to take the first packet before it can queue the
+        # second; HY4_X4Q_CHUNK sets the packet (default: a partial, 8,704 B, two equal packets a piece)
         max_payload = ttnn.get_tt_fabric_max_payload_size_bytes()
-        chunk = min(max_payload - max_payload % 64, PIECE)
+        chunk = min(max_payload - max_payload % 64, PIECE, CHUNK)
         ops = dict(e=NONE, w=NONE, opp=NONE, col=[NONE] * 8)
         ctrl = word(W_CTRL)
         # (a two-chip row: the east neighbour is the west one as well; it then gets the E op only)

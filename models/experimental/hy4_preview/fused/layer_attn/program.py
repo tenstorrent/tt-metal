@@ -2159,7 +2159,8 @@ class AttnLayer:
         )
         if coord != topo.root:
             t.reduce_ops(sender, coord)
-        chunk = min(t.chunk, X4Q_PIECE)
+        # (a packet = a partial: a piece is two equal packets; tests/test_x4q_transport.py says why)
+        chunk = min(t.chunk, PART)
         slots, stage2 = self.at(lay.staging), self.at(A_COL + X4Q_SLOTS_B * X4Q_PIECE)
         land = self.at(A_X4Q_LAND)
         op = lambda core, slot, counter, dst, n: sender.op(
