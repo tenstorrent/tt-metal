@@ -29,6 +29,11 @@ void bind_untilize_with_unpadding(nb::module_& mod) {
             memory_config (ttnn.MemoryConfig, optional): Memory configuration of the output. Defaults to `None`, which uses the input tensor's memory configuration. The operation can derive a sharded output's shard shape from the output shape instead of taking it from ``memory_config``, and a HEIGHT_SHARDED, WIDTH_SHARDED or BLOCK_SHARDED input whose memory layout matches the output's keeps its own core grid.
             use_multicore (bool, optional): Whether to use multicore. Defaults to `True`.
             sub_core_grids (ttnn.CoreRangeSet, optional): Cores to run the operation on. Defaults to `None`, which lets the operation choose its cores. It needs an interleaved input.
+            runtime_shapes (bool, optional): One program serves every shape with the same last dim and rank, at
+                more host time per call, for an interleaved input and output of rank 4 or less unpadded only in
+                the last two dims, with use_multicore, rows of at most 32 tiles (wider rows can take the block
+                factory, depending on the shape) and enough L1 for a tile row. Other calls keep a program per
+                shape. Defaults to `False`.
 
         Returns:
             ttnn.Tensor: the output tensor, in ROW_MAJOR layout with the input's dtype. A ``BFLOAT8_B`` or MX input gives a ``BFLOAT16`` output.
@@ -68,7 +73,8 @@ void bind_untilize_with_unpadding(nb::module_& mod) {
         nb::kw_only(),
         nb::arg("memory_config") = nb::none(),
         nb::arg("use_multicore") = true,
-        nb::arg("sub_core_grids") = nb::none());
+        nb::arg("sub_core_grids") = nb::none(),
+        nb::arg("runtime_shapes") = false);
 }
 
 }  // namespace ttnn::operations::data_movement::detail
