@@ -89,6 +89,16 @@ SHARED_MB = 167
 POOL_MARGIN_MB = {6: 64, 78: 128}
 
 
+def trace_region(mesh_device) -> str:
+    """The trace region's use, MB a chip: "used of size" (every captured trace lives there; a capture that does not
+    fit ends in a fatal error at its end)."""
+    try:
+        v = ttnn.get_memory_view(mesh_device, ttnn.BufferType.TRACE)
+        return f"{v.total_bytes_allocated_per_bank * v.num_banks >> 20} of {v.total_bytes_per_bank * v.num_banks >> 20} MB"
+    except Exception as error:  # (a measurement: never the reason a build fails)
+        return f"not known ({error})"
+
+
 class PrefillDecodeModel:
     rows: int = ROWS
     supports_rewind: bool = True
@@ -186,7 +196,7 @@ class PrefillDecodeModel:
                     f"HY4_PDM the stack's capture ({max_positions} positions a slot, {1 if self.pooled else ROWS} slots): "
                     f"{free} MB of DRAM a chip free before it (the largest block {view['largest'] * banks >> 20} MB), its "
                     f"temporaries took at least {peak.mb} MB at their worst ({peak.samples} samples of the allocator); "
-                    f"the pass's work area is assumed to be {need} MB"
+                    f"the pass's work area is assumed to be {need} MB; trace region after it: {trace_region(mesh_device)}"
                 )
                 self.pf = StackPrefill(runtime, caches, mesh_device, pb.MESH, trace=True)
             before = RS.buffers(mesh_device, "DRAM")
@@ -249,7 +259,7 @@ class PrefillDecodeModel:
                 f"{prefill_layout} built in {t_stack:.0f} s, decode model and both captures in {time.perf_counter() - t1:.0f} s "
                 f"({used * banks >> 20} MB a chip of a {reserve >> 20} MB reserve; experts of layers "
                 f"{self.shared_layers or 'none'} in one copy); {self.restore.summary()}; "
-                f"DRAM a chip {pb.dram(mesh_device)}"
+                f"DRAM a chip {pb.dram(mesh_device)}; trace region with every capture: {trace_region(mesh_device)}"
             )
         except BaseException:
             self.close()

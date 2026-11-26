@@ -8,8 +8,9 @@ workbench, the fused decode model on a pool of frames) on the 8x4 mesh.
     TT_METAL_OPERATION_TIMEOUT_SECONDS=30 pytest <this file> -x
 
 Env: HY4_DM_LAYERS (6 | 78), HY4_DM_SPLIT (tp8g4), HY4_BE_MAX_SEQ (32768: the workbench and the longest conversation),
-HY4_BE_POOL (16 frames: 12 the store's, 4 for the references), HY4_BE_STAGES ("conv,sched"), HY4_PDM_SHARED,
-HY4_BE_STEPS (6 decode steps a check).
+HY4_BE_POOL (16 frames: 12 the store's, 4 for the references), HY4_BE_STAGES ("conv,sched"; "none": build and close),
+HY4_PDM_SHARED (layers with one copy of the experts), HY4_BE_STEPS (6 decode steps a check), HY4_BE_TRACE_MB (the
+trace region; default the model's 256).
 
 conv   conversations of random tokens through the store (kv_store KvStore) and the ONE workbench, as the loop does
        it (begin, copy_in, passes, copy_out, bind, write_tables, decode passes, unbind, end with trim):
@@ -22,7 +23,8 @@ conv   conversations of random tokens through the store (kv_store KvStore) and t
        Then every prompt is prefilled ALONE from position 0 in the workbench, copied out to frames in order that the
        store never had, and decoded alone: tokens and logits against the store's run of the same prompt, bit for bit.
        C before its eviction against C after it likewise. At the end the conversations the store still holds decode
-       TOGETHER in the same passes, each against its run alone.
+       TOGETHER in the same passes, each against its run alone; and once more with a prefill of ANOTHER conversation
+       (two passes in the workbench, the restore, a copy into the pool) between two of their passes.
 sched  tests/test_scheduler.py's contract (the prefix of a pass is in the workbench; a request joins decode only
        after its copy-out; first step = last prompt token at position N - 1, then consecutive positions; never more
        steps than rows; tables written before the first pass after a binding change) asserted on the real engine
@@ -63,7 +65,7 @@ REF = 4  # pool frames the store does not manage: the references'
 
 galaxy = pytest.mark.parametrize(
     "device_params, mesh_device",
-    [(dict(pb.device_params(), trace_region_size=TRACE_REGION), TD.MESH)],
+    [(dict(pb.device_params(), trace_region_size=int(os.environ.get("HY4_BE_TRACE_MB", TRACE_REGION >> 20)) << 20), TD.MESH)],
     indirect=True,
     ids=["8x4"],
 )
@@ -127,12 +129,15 @@ def conversations(eng, label):
         prompts[key] = list(prompt)
         return grant
 
-    def decode(steps_of, tables):
-        """Free-running greedy, STEPS passes: steps_of {row: prompt}. Returns {row: (ids, logits [STEPS, vocab])}."""
+    def decode(steps_of, tables, between=None):
+        """Free-running greedy, STEPS passes: steps_of {row: prompt}. Returns {row: (ids, logits [STEPS, vocab])}.
+        between: called after half of the passes (something else uses the device in the middle of the rows' turns)."""
         eng.write_tables(tables)
         state = {row: (int(p[-1]), len(p) - 1) for row, p in steps_of.items()}
         out = {row: ([], []) for row in steps_of}
-        for _ in range(STEPS):
+        for j in range(STEPS):
+            if between is not None and j == STEPS // 2:
+                between()
             steps = [(row, tok, pos) for row, (tok, pos) in state.items()]
             t0 = time.perf_counter()
             ids, logits = (model.decode(steps), None) if is_mock() else model.decode(steps, want_logits=True)
@@ -216,6 +221,19 @@ def conversations(eng, label):
     together = decode({row: prompts[key] for row, key in enumerate(held)}, store.tables())
     for row, key in enumerate(held):
         same(f"{key} among {len(held)} rows of one pass against {key} alone", runs[latest[key]][1], together[row])
+
+    # the same rows again, and in the middle of their turns a prefill of ANOTHER conversation in the workbench (two
+    # passes: the stack's programs write over the step's L1 and the tables; then the restore) and a copy into the pool
+    other = rand(CHUNK + 500)
+
+    def a_prefill():
+        for start in range(0, len(other), CHUNK):
+            eng.prefill_pass(start, min(start + CHUNK, len(other)), other)
+        eng.copy_out([(0, ref_frames[0])])
+
+    broken = decode({row: prompts[key] for row, key in enumerate(held)}, store.tables(), between=a_prefill)
+    for row, key in enumerate(held):
+        same(f"{key} with a prefill of another conversation between its passes against {key} alone", runs[latest[key]][1], broken[row])
         store.unbind(row)
         store.end(key, cached=len(prompts[key]), trim=True)
     store.check()
