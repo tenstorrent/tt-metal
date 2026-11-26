@@ -43,15 +43,15 @@ PREFILL_CHUNK_ROWS = 2048
 KV_PAGE_ROWS = 256
 
 
-# Measured per matmul on a P100 on 2048- and 1280-row chunks (fc1 on 1024-row passes) with the input
-# and output in L1 interleaved, where ttnn's own choice is up to 20x slower. The grid's 8 or 10 rows
-# of cores take a chunk's tile rows, its 11 columns the output columns. On a whole 2048-row chunk no
-# 2D multicast fc1 fits its circular buffers in L1, so fc1 runs the chunk in passes of at most
-# ``max_rows``, and its fp32 accumulation buffer covers ``out_block_h`` of a core's tile rows at a
+# Measured per matmul on a P100 on 2048- and 1280-row chunks with the input and output in L1
+# interleaved, where ttnn's own choice is up to 20x slower. The grid's 10 rows of cores take a
+# chunk's tile rows, its 11 columns the output columns. On a whole 2048-row chunk no 2D multicast fc1
+# fits its circular buffers in L1, so fc1 runs the chunk in passes of at most ``max_rows``, 4 tile
+# rows per core either way, and its fp32 accumulation buffer covers ``out_block_h`` of them at a
 # time, which leaves room for the decoder's residual stream and normed input in L1.
 PREFILL_QKV_MATMUL = MatmulConfig(in0_block_w=8, transpose_mcast=False, grid=(11, 10))
 PREFILL_O_PROJ_MATMUL = MatmulConfig(in0_block_w=8, transpose_mcast=False, grid=(11, 10))
-PREFILL_FC1_MATMUL = MatmulConfig(in0_block_w=4, transpose_mcast=False, grid=(11, 8), max_rows=1024, out_block_h=2)
+PREFILL_FC1_MATMUL = MatmulConfig(in0_block_w=4, transpose_mcast=False, grid=(11, 10), max_rows=1280, out_block_h=2)
 PREFILL_FC2_MATMUL = MatmulConfig(in0_block_w=8, transpose_mcast=False, grid=(11, 10))
 
 
