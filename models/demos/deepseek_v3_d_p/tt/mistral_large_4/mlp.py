@@ -17,6 +17,7 @@ import torch
 import ttnn
 from models.demos.deepseek_v3_d_p.tt.mistral_large_4 import mm_configs, tp_gather
 from models.demos.deepseek_v3_d_p.tt.mistral_large_4.layout import TP_AXIS
+from models.demos.deepseek_v3_d_p.tt.mistral_large_4 import tp_reduce
 from models.demos.deepseek_v3_d_p.tt.mistral_large_4.settings import settings
 
 
@@ -113,8 +114,8 @@ class TtMlp:
 
     def reduce(self, part: ttnn.Tensor, topology=None) -> ttnn.Tensor:
         """Sums the 4 TP partials (reduce_scatter over TP) -> [1, 1, S/8, H/4], bf16 (fp32 with RESIDUAL_FP32_IN)."""
-        y = ttnn.reduce_scatter(
-            part, dim=3, cluster_axis=TP_AXIS, num_links=settings.get("NUM_LINKS"), topology=topology or _topology()
+        y = tp_reduce.reduce_scatter(
+            part, cluster_axis=TP_AXIS, num_links=settings.get("NUM_LINKS"), topology=topology or _topology()
         )
         ttnn.deallocate(part)
         if y.dtype != ttnn.bfloat16 and not settings.get("RESIDUAL_FP32_IN"):

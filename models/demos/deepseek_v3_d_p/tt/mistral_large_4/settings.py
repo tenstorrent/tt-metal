@@ -190,6 +190,13 @@ TABLE = {
         ("auto", "tuned"),
         "the indexer's wk / wq_b / wproj matmuls with mm_configs.py's 2D rule (get_indexer) or ttnn's choice",
     ),
+    "TP_REDUCE_SCATTER": Setting(
+        "stock",
+        ("stock", "cycled2", "cycled4"),
+        "the layer outputs' TP reduce_scatter: stock = ttnn.reduce_scatter (one semaphore set per program, shared by "
+        "every layer; races in a replayed trace), cycled<N> = reduce_scatter_minimal_async on N semaphore sets in "
+        "turn (tp_reduce.py)",
+    ),
     "MOE_OVERLAP": Setting(
         "shared_dispatch",
         ("off", "shared_dispatch"),

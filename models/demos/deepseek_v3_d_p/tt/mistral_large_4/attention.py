@@ -49,6 +49,7 @@ from models.demos.deepseek_v3_d_p.tt.mistral_large_4.rope import (
     rope_tables,
     select_split,
 )
+from models.demos.deepseek_v3_d_p.tt.mistral_large_4 import tp_reduce
 from models.demos.deepseek_v3_d_p.tt.mistral_large_4.settings import settings
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import init_kvpe_cache
 
@@ -825,8 +826,8 @@ class TtAttention:
             memory_config=mm_configs.out_memory("wo"),
         )
         ttnn.deallocate(oc)
-        y = ttnn.reduce_scatter(
-            part, dim=3, cluster_axis=TP_AXIS, num_links=settings.get("NUM_LINKS"), topology=_topology()
+        y = tp_reduce.reduce_scatter(
+            part, cluster_axis=TP_AXIS, num_links=settings.get("NUM_LINKS"), topology=_topology()
         )
         ttnn.deallocate(part)
         if y.dtype != ttnn.bfloat16 and not settings.get("RESIDUAL_FP32_IN"):

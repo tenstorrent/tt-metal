@@ -544,8 +544,9 @@ def _meta_suite(model, tokens, seq: int, chunk: int, layers, eager_final: dict, 
     return res
 
 
-# ML4_E2E_SYNC_VARIANTS="reduce_scatter;all_gather,high_bw_all_gather;...": per variant, one more capture with a trace
-# segment ending (and the device synchronizing at every replay) before every call of those ops, then
+# ML4_E2E_SYNC_VARIANTS="reduce_scatter;all_gather,high_bw_all_gather;env:KEY=VALUE;...": per variant, one more
+# capture with a trace segment ending (and the device synchronizing at every replay) before every call of those ops,
+# and env:KEY=VALUE set while capturing, then
 # ML4_E2E_VARIANT_REPEATS replays per chunk vs eager. A family whose sync removes the race is one end of it.
 _SYNC_OPS = {
     "all_gather": ("", "all_gather"),
@@ -566,60 +567,84 @@ def _sync_variants(model, mesh, meta, state, layers, h_in, tokens, seq, chunk, e
     spec = os.environ.get("ML4_E2E_SYNC_VARIANTS", "")
     reps = int(os.environ.get("ML4_E2E_VARIANT_REPEATS", "200"))
     for variant in [v for v in spec.split(";") if v]:
-        patched, counts = [], {}
-        for name in variant.split(","):
-            where, attr = _SYNC_OPS[name]
-            obj = ttnn
-            for part in [p for p in where.split(".") if p]:
-                obj = getattr(obj, part)
-            orig = getattr(obj, attr)
-
-            def wrapped(*a, _orig=orig, _name=name, **k):
-                counts[_name] = counts.get(_name, 0) + 1
-                sub_device.cut_capture("sync")
-                return _orig(*a, **k)
-
-            setattr(obj, attr, wrapped)
-            patched.append((obj, attr, orig))
-        meta.write(0, 0, chunk)
-        h = model.embed(tokens[:chunk], start=0)
-        ttnn.copy(h, h_in)
-        model.free(h)
-        ttnn.synchronize_device(mesh)
-        tid = sub_device.begin_capture(mesh, segmented=True)
+        names = variant.split(",")
+        env = dict(n[4:].split("=", 1) for n in names if n.startswith("env:"))
+        ops = [n for n in names if not n.startswith("env:")]
+        saved = {k: os.environ.get(k) for k in env}
+        os.environ.update(env)
+        out = {"chunks": {}}
         try:
-            final = model.forward_meta(h_in, state, layers)
+            ref = eager_final
+            if env:  # eager first under the env: compiles and allocates outside the capture, and is the reference
+                ref = {}
+                for c in range(seq // chunk):
+                    meta.write(0, c * chunk, (c + 1) * chunk)
+                    h = model.embed(tokens[c * chunk : (c + 1) * chunk], start=c * chunk)
+                    f = model.forward_meta(h, state, layers)
+                    model.free(h)
+                    ref[c] = model.to_host(f)[:chunk]
+                    model.free(f)
+                out["eager_vs_stock_eager"] = {c: _same(ref[c], eager_final[c]) for c in ref}
+            patched, counts = [], {}
+            for name in ops:
+                where, attr = _SYNC_OPS[name]
+                obj = ttnn
+                for part in [p for p in where.split(".") if p]:
+                    obj = getattr(obj, part)
+                orig = getattr(obj, attr)
+
+                def wrapped(*a, _orig=orig, _name=name, **k):
+                    counts[_name] = counts.get(_name, 0) + 1
+                    sub_device.cut_capture("sync")
+                    return _orig(*a, **k)
+
+                setattr(obj, attr, wrapped)
+                patched.append((obj, attr, orig))
+            meta.write(0, 0, chunk)
+            h = model.embed(tokens[:chunk], start=0)
+            ttnn.copy(h, h_in)
+            model.free(h)
+            ttnn.synchronize_device(mesh)
+            tid = sub_device.begin_capture(mesh, segmented=True)
+            try:
+                final = model.forward_meta(h_in, state, layers)
+            finally:
+                sub_device.end_capture(mesh, tid)
+                for obj, attr, orig in patched:
+                    setattr(obj, attr, orig)
+            out.update(syncs=counts, segments=sub_device.last_segments)
+            try:
+                for c in range(seq // chunk):
+                    start = c * chunk
+                    meta.write(0, start, start + chunk)
+                    h = model.embed(tokens[start : start + chunk], start=start)
+                    ttnn.copy(h, h_in)
+                    model.free(h)
+                    bad, pccs, runs = 0, [], []
+                    for _ in range(reps):
+                        t = time.time()
+                        sub_device.execute(mesh, tid)
+                        ttnn.synchronize_device(mesh)
+                        runs.append(time.time() - t)
+                        r = _same(model.to_host(final)[:chunk], ref[c])
+                        bad += not r["equal"]
+                        pccs.append(r["pcc"])
+                    out["chunks"][c] = {
+                        "replays": reps,
+                        "unequal": bad,
+                        "min_pcc": min(pccs),
+                        "seconds": round(statistics.median(runs), 4),
+                    }
+                    print(f"sync variant {variant} chunk {c}: {bad}/{reps} unequal", flush=True)
+            finally:
+                sub_device.release(mesh, tid)
         finally:
-            sub_device.end_capture(mesh, tid)
-            for obj, attr, orig in patched:
-                setattr(obj, attr, orig)
-        out = {"syncs": counts, "segments": sub_device.last_segments, "chunks": {}}
-        try:
-            for c in range(seq // chunk):
-                start = c * chunk
-                meta.write(0, start, start + chunk)
-                h = model.embed(tokens[start : start + chunk], start=start)
-                ttnn.copy(h, h_in)
-                model.free(h)
-                bad, pccs, runs = 0, [], []
-                for _ in range(reps):
-                    t = time.time()
-                    sub_device.execute(mesh, tid)
-                    ttnn.synchronize_device(mesh)
-                    runs.append(time.time() - t)
-                    r = _same(model.to_host(final)[:chunk], eager_final[c])
-                    bad += not r["equal"]
-                    pccs.append(r["pcc"])
-                out["chunks"][c] = {
-                    "replays": reps,
-                    "unequal": bad,
-                    "min_pcc": min(pccs),
-                    "seconds": round(statistics.median(runs), 4),
-                }
-                print(f"sync variant {variant} chunk {c}: {bad}/{reps} unequal", flush=True)
-        finally:
-            sub_device.release(mesh, tid)
-        res.setdefault("sync_variants", {})[variant] = out
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+            res.setdefault("sync_variants", {})[variant] = out
 
 
 @pytest.mark.timeout(25200)  # weight load plus waiting on the CPU golden, which runs alongside
