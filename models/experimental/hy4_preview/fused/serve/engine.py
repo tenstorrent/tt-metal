@@ -201,7 +201,7 @@ class EmulatedEngine:
             if self.cfg.chain_whole and a < k:  # (the device: the chain is the block's LAST row's)
                 n = min(n, 1)
             drafts = (0,) * n  # (ids of no use: the text is the filler's)
-            drafting = drafting or b.want > 0
+            drafting = drafting or b.want > 0 or (self.cfg.draft_always and self.max_block > 1)
             stepping = stepping or b.want > 1
             out.append(BlockResult(a, tokens, drafts))
         cost = self.cfg.decode_cost(live) + (self.cfg.draft_pass_s if drafting else 0.0)

@@ -22,7 +22,7 @@ import numpy as np
 from models.experimental.hy4_preview.fused.kv_store.frames import FRAME_TOKENS, KINDS, UNMAPPED, Geometry
 from models.experimental.hy4_preview.fused.kv_store.manager import KvStore, PrefixIndex
 from models.experimental.hy4_preview.fused.serve import policy as pol
-from models.experimental.hy4_preview.fused.serve.config import ServeConfig, accept_ge
+from models.experimental.hy4_preview.fused.serve.config import ServeConfig
 from models.experimental.hy4_preview.fused.serve.engine import Block
 
 
@@ -166,7 +166,8 @@ class Scheduler:
         self.block_max = min(cfg.block_max, getattr(engine, "max_block", 1)) if hasattr(engine, "decode_blocks") else 1
         self._block_max_next = None  # set_block_max: applied by the loop before its next decode pass
         self._clear_asked = False  # clear_store: applied by the loop when nothing is being served
-        self._accept_ge = accept_ge(cfg.accept)
+        hist = cfg.hist()  # (the rule's gains: of the histogram the configuration names or gives)
+        self._accept_ge = tuple(sum(hist[k:]) / sum(hist) for k in (1, 2, 3))
         self._rotate = 0
         self.c = {  # counters
             "submitted": 0, "admitted": 0, "done": 0, "cancelled": 0, "rejected": 0, "tokens": 0, "prompt_tokens": 0,
@@ -596,8 +597,8 @@ class Scheduler:
             self.cfg.block_rule, [r.max_new for r in users], [r.generated for r in users], self.cfg.block_young
         )
         width = pol.deal_rows(
-            len(users), self.cfg.rows, self.block_max, self._accept_ge, self.engine.pass_cost, self.cfg.draft_pass_s,
-            self._rotate, weights,
+            len(users), self.cfg.rows, self.block_max, self._accept_ge, self.engine.pass_cost,
+            0.0 if self.cfg.draft_always else self.cfg.draft_pass_s, self._rotate, weights,
         )
         self._rotate += 1
         self.c["layouts"] += 1

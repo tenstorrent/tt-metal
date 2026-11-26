@@ -646,9 +646,7 @@ def blocks(model, label):
             f"{stats['decode_passes']} decode passes ({stats['rows_served']} rows), {sum(result['passes'])} request-passes: "
             f"{tokens / max(1, sum(result['passes'])):.3f} tokens a pass and request; blocks by rows "
             f"{stats['blocks_by_rows']}, by drafts:accepted {stats['blocks_drafts_accepted']}; table writes "
-            f"{stats['table_writes']}, the fill's table {getattr(model.dm, 'fill_writes', 0)} writes "
-            f"({1e3 * getattr(model.dm, 'fill_s', 0.0) / max(1, getattr(model.dm, 'fill_writes', 0)):.2f} ms each); "
-            f"operations {result['calls']}; {result['seconds']:.0f} s"
+            f"{stats['table_writes']}; operations {result['calls']}; {result['seconds']:.0f} s"
         )
     a, b = runs["plain"]["out"], runs["blocks"]["out"]
     differ = [i for i, (x, y) in enumerate(zip(a, b)) if x != y]

@@ -35,6 +35,12 @@ ACCEPT_HIST = {
     "agentx": (78, 71, 74, 283),  # texts A + L (AgentX-style): A_1 / A_2 / A_3 = 0.85 / 1.55 / 2.11
     "all": (130, 139, 145, 598),  # all four texts: 0.87 / 1.61 / 2.20
     "L": (63, 54, 50, 86),  # the reasoning-heavy text: 0.75 / 1.29 / 1.63
+    # the device's form behind a PREFILLED prompt: the MTP layer has entries from the first decode position on only
+    # (the stack does not run it over the prompt). Host control on the four recordings, the chain every row runs
+    # (goal50/draft/NOTES.md round three): 0.786 / 1.271 / 1.525 (0.86 / 1.58 / 2.14 with the prompt's entries)
+    "prefilled": (214, 301, 231, 254),
+    # AgentX on the board, round five (RESULTS.md 13.4; the chain of the block's last row): 0.82 / 1.41 / 1.82
+    "board_r5": (181, 224, 186, 409),
 }
 
 
@@ -82,9 +88,11 @@ class ServeConfig:
     decode_pass_s: float = 0.043
     pass_rows: bool = False
     # Verify blocks (fused/mtp): a conversation may hold up to block_max rows of a pass (1: none), the rows behind its
-    # first one carry drafts; a pass with drafts costs draft_pass_s more (the MTP layer's pass and its head: 0.63 ms
-    # measured on the board at 78 layers, goal50/draft/NOTES.md; 1.7 ms was the estimate before); the accepted
-    # drafts of a block are drawn from ACCEPT_HIST[accept].
+    # first one carry drafts; the accepted drafts of a block are drawn from ACCEPT_HIST[accept]. The draft tail (the
+    # fill and two draft steps on every live row, in the pass's trace) costs draft_pass_s; on the device it is in
+    # EVERY pass of a model built with drafts (draft_always: no row and no block pays for it; False: only a pass in
+    # which a block wants drafts). 2.4 ms is an estimate from the draft notes' pieces (the fill 1.2 ms, a step 0.4
+    # to 0.6); a pass measured on a model with drafts already holds it (then 0).
     block_max: int = 1
     # The rows of a pass (policy.deal_rows): "short": a row is worth 1 / the request's output limit (the fewest
     # tokens first; the limit is the length where the client asks for exact lengths, as AgentX does with
@@ -94,15 +102,15 @@ class ServeConfig:
     # short 43.1 / 44.5 per user avg / p50, young 39.9 / 40.6, equal 31.5 / 28.6 (RESULTS.md 12.4).
     block_rule: str = "short"
     block_young: int = 128
-    draft_pass_s: float = 0.00063
-    accept: str = "agentx"
+    draft_pass_s: float = 0.0024
+    draft_always: bool = True
+    accept: str = "prefilled"
     accept_seed: int = 1
-    # The device's form of the chain (fused/model DecodeModel.decode_blocks): only a block that was accepted WHOLE
-    # hands on more than one draft (its last row's draft steps); any other block hands on one (its anchor's fill).
-    # False: every block hands on what the next one can use.
+    # The chain. False (the device's form since round six: every live row runs the draft steps): any anchor hands
+    # on what the next block can use. True (round five's): only a block accepted WHOLE hands on more than one draft.
     chain_whole: bool = False
-    # what a pass costs more when a block wants more than one draft (the draft steps; on the board today the host
-    # writes a selection table a step)
+    # what a pass costs more when a block wants more than one draft (round five: a host-written selection table a
+    # step, 9.3 ms; 0 with the range form: a third and a fourth row cost what rows cost, decode_cost)
     step_pass_s: float = 0.0
     # the histogram itself (blocks of depth 3 with 0 / 1 / 2 / 3 drafts accepted) in place of ACCEPT_HIST[accept]
     accept_hist: tuple = ()

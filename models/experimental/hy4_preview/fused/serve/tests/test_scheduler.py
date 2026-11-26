@@ -413,7 +413,7 @@ def test_layout_weighs_a_row_against_the_pass():
         assert live <= 16 and max(widths) - min(widths) <= 1 and max(widths) <= 4
         assert [row for r in fake for row in r.block_rows] == list(range(live))  # consecutive from row 0
         rate = lambda w: (len(w) + sum(sum(ge[: x - 1]) for x in w)) / (
-            cfg.decode_cost(sum(w)) + (cfg.draft_pass_s if sum(w) > len(w) else 0.0)
+            cfg.decode_cost(sum(w)) + cfg.draft_pass_s  # (the tail is in every pass: draft_always)
         )
         if live < 16 and min(widths) < 4:  # one more row on the smallest block would not have paid
             more = sorted(widths)
@@ -541,4 +541,10 @@ def test_drawn_acceptance_is_the_measured_histogram():
     eng._spend = lambda kind, seconds: spent.append(seconds)
     eng.decode_blocks([Block((0,), 7, 100), Block((1,), 7, 100)])
     eng.decode_blocks([Block((0,), 7, 100, (), 1), Block((1,), 7, 100)])
-    assert spent == [cfg.decode_cost(2), cfg.decode_cost(2) + cfg.draft_pass_s] and cfg.draft_pass_s == 0.00063
+    assert cfg.draft_always and spent == [cfg.decode_cost(2) + cfg.draft_pass_s] * 2  # (the tail is in every pass)
+    eng2 = EmulatedEngine(ServeConfig.load(time_scale=0.0, rows=16, block_max=4, pass_rows=True, draft_always=False))
+    spent.clear()
+    eng2._spend = lambda kind, seconds: spent.append(seconds)
+    eng2.decode_blocks([Block((0,), 7, 100), Block((1,), 7, 100)])
+    eng2.decode_blocks([Block((0,), 7, 100, (), 1), Block((1,), 7, 100)])
+    assert spent == [cfg.decode_cost(2), cfg.decode_cost(2) + cfg.draft_pass_s]

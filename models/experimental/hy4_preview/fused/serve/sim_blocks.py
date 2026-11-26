@@ -35,7 +35,7 @@ from pathlib import Path
 from models.experimental.hy4_preview.fused.serve import sim_policy
 import random
 
-from models.experimental.hy4_preview.fused.serve.config import ServeConfig, accept_ge
+from models.experimental.hy4_preview.fused.serve.config import ServeConfig
 from models.experimental.hy4_preview.fused.serve.sim_policy import PolicySim, base, pol
 
 COMMIT = {1: 1.0, 2: 1.87, 4: 3.20}  # tokens a pass a verify block of that many rows commits (expected)
@@ -194,10 +194,13 @@ class BlockSim(PolicySim):
 
     def _measured_pass(self, users):
         cfg = self.cfg
+        if getattr(self, "_ge", None) is None:  # the rule's gains: of the histogram the drafts are drawn from
+            h = cfg.hist()
+            self._ge = tuple(sum(h[k:]) / sum(h) for k in (1, 2, 3))
         dt = 0.0
         if self.tables_dirty:  # the binding changed: the rows are dealt again, the tables written
             dealt = pol.deal_rows(
-                len(users), cfg.rows, self.verify, accept_ge(cfg.accept), cfg.decode_cost, cfg.draft_pass_s, self._rot,
+                len(users), cfg.rows, self.verify, self._ge, cfg.decode_cost, 0.0 if cfg.draft_always else cfg.draft_pass_s, self._rot,
                 pol.block_weights(cfg.block_rule, [u.req.osl for u in users], [u.out for u in users], cfg.block_young),
             )
             self._rot += 1
@@ -213,7 +216,8 @@ class BlockSim(PolicySim):
         for u in users:  # cut to the drafts there are (none in a request's first pass) and to the tokens left
             width[id(u)] = max(1, min(u.dealt, 1 + getattr(u, "drafts", 0), int(u.req.osl - u.out)))
         live = sum(width.values())
-        dt += cfg.decode_cost(live) + (cfg.draft_pass_s if any(u.dealt > 1 for u in users) else 0.0)  # the drafter
+        tail = (cfg.draft_always and self.verify > 1) or any(u.dealt > 1 for u in users)
+        dt += cfg.decode_cost(live) + (cfg.draft_pass_s if tail else 0.0)  # the drafter
         dt += cfg.step_pass_s if any(u.dealt > 2 for u in users) else 0.0  # (a block wants more than one draft)
         self.busy = True
         self.n_pass += 1
