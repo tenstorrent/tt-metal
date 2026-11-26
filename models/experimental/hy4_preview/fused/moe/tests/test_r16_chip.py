@@ -9,6 +9,7 @@ with) in the two forms of program.py that 16 token rows need:
              on the cores that read it, at one address (the relay's multicasts confined to the down rectangles)
     rows16   16 rows, RoutedExperts(rows=16): [16, 32] row tiles through hifi_mm16, one pass of the weights for the 16
              rows, router core c finishing rows c and c + 8
+    split16  the same with out_split: the output buffer as two 8-row payloads of [8, 32] row tiles
 
     HY4_MOCK=1 pytest <this file>
     HY4_MOE_BOARD=1 TT_METAL_OPERATION_TIMEOUT_SECONDS=15 pytest <this file> -x -k "role8 and mixed and plain"
@@ -33,10 +34,10 @@ from models.experimental.hy4_preview.fused.moe.tests.test_g50_chip import option
 from models.experimental.hy4_preview.fused.moe.tests.test_group_chip import COUNT, E, SHARE
 from models.experimental.hy4_preview.fused.moe.tests.test_routed import ROUNDED_PCC, check, random_share_weights
 
-FORMS = {"role8": dict(rows=8, role_buffers=True), "rows16": dict(rows=16)}
+FORMS = {"role8": dict(rows=8, role_buffers=True), "rows16": dict(rows=16), "split16": dict(rows=16, out_split=True)}
 # the masks of the later launches: 8 rows as test_g50_chip.py; 16 rows: 9 live rows (the smallest pass that needs the
 # 16-row program), then alternate rows of both blocks
-MASKS = {"role8": [0x5A], "rows16": [0x01FF, 0xA55A]}
+MASKS = {"role8": [0x5A], "rows16": [0x01FF, 0xA55A], "split16": [0x01FF, 0xA55A]}
 LAUNCHES = int(os.environ.get("HY4_G50_LAUNCHES", "4"))
 BASE = 192
 
@@ -125,7 +126,7 @@ def test_chip(device, form, case, plain):
     masks = [(1 << rows) - 1] * (LAUNCHES - len(MASKS[form])) + MASKS[form]
     for launch, mask in enumerate(masks[-LAUNCHES:]):
         op.set_rows(mask)
-        stale = ttnn.from_torch(
+        stale = ttnn.from_torch(  # (what the output buffer holds before the run: a zero partial is one the chip wrote)
             torch.full((L.K_TILES, 2 * 16 * rows), 3.0), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT
         )
         ttnn.copy_host_to_device_tensor(stale, op.out)

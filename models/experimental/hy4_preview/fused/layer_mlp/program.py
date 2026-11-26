@@ -420,7 +420,10 @@ class MlpLayer:
                 timing=timing,
                 pair_sum=PAIR_SUM if pair_sum is None else pair_sum,
             )
-        assert self.t.payload_bytes == self.payload and self.t.parts == len(self.reduce) == len(self.root_reduce)
+        # (a caller's transport names its own reduce cores: they are this half's)
+        self.reduce = [tuple(c) for c in self.t.reduce_cores((-1, -1))]
+        self.root_reduce = [tuple(c) for c in self.t.reduce_cores(self.topo.root)]
+        assert self.t.payload_bytes == self.payload, (self.t.payload_bytes, self.payload)
         self.cfg = IHCConfig(dim=HIDDEN)
         self.site = site if site is not None else IhcSite(mesh_device, self.cfg, f_dtype=ttnn.bfloat16, **SITE)
         given = site_tensors or {}
