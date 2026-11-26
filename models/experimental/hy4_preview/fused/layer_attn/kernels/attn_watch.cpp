@@ -17,8 +17,17 @@
 void kernel_main() {
     const uint32_t need = get_arg_val<uint32_t>(0);
     hy4l::stamp(0);
+#ifdef HY4A_EARLY_Q
+    // (the arrivals are counted per source in words 0..3: `need` is the mask of the sources that take part)
+    for (uint32_t j = 0; j < 4; ++j) {
+        if (((need >> j) & 1u) != 0 && hy4a::wait_word(j, 1, hy4a::ST_QARR)) {
+            hy4a::take_word(j, 1);
+        }
+    }
+#else
     if (need != 0 && hy4a::wait_word(hy4a::A_QARR, need, hy4a::ST_QARR)) {
         hy4a::take_word(hy4a::A_QARR, need);
     }
+#endif
     hy4l::stamp(1);
 }

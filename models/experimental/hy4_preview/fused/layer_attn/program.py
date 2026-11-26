@@ -551,6 +551,7 @@ class AttnLayer:
         unit_scale_one=None,
         site_kw=None,
         col_order=None,
+        early_queries=None,
     ):
         """parse_only: every chip's sender is built parse-only (layer_common Sender(parse_page=...)): it writes its
         argument table as it read it to arena offset A_PARSE on the sender core and sends nothing; ``parsed`` then
@@ -790,6 +791,15 @@ class AttnLayer:
         # None: the environment's HY4_ATTN_COL_ORDER, else "index".
         import os as _os
 
+        # early_queries (8 rows on an 8-row layout): X3's arrivals are counted per source chip (words 0..3 of the
+        # landing core instead of W_QARR) and P2's attention cores read a chip's pieces of their query pages when
+        # that chip's queries have landed (attn_relay.cpp HY4A_EARLY_Q, sm_attn_io.cpp SM_LAYER_EARLY) instead of
+        # all 288 pieces a page after the last landing. None: the environment's HY4_ATTN_EARLY_Q ("1": on).
+        # What reads W_QARR from outside (fused/model: the canary's counters, test_chain's filter of P1's leftovers)
+        # must then look at words 0..3 of the landing cores.
+        if early_queries is None:
+            early_queries = _os.environ.get("HY4_ATTN_EARLY_Q") == "1"
+        self.early_q = bool(early_queries) and rows == L.ROWS and self.lay.cap == L.ROWS
         self.col_order = col_order or _os.environ.get("HY4_ATTN_COL_ORDER", "index")
         assert self.col_order in ("index", "rot", "alt"), self.col_order
         self._check_cores()
@@ -1150,7 +1160,7 @@ class AttnLayer:
             min(t.chunk, query_out),
             MERGE[chip // 4],
             self.at(lay.m_query) + (chip % 4) * query_out,
-            self.aword(W_QARR),
+            self.aword(chip % 4 if self.early_q else W_QARR),
             routes,
             own=True,
         )
@@ -1347,13 +1357,13 @@ class AttnLayer:
         if self.timing and self.watch_x3 and not root:  # measurement: the last landing of each head group's queries
             rt = ttnn.RuntimeArgs()
             for g, (x, y) in enumerate(MERGE):
-                rt[x][y] = [sum(1 for c in topo.chips if topo.chip(c) // 4 == g)]
+                rt[x][y] = [self.q_sources(g) if self.early_q else sum(1 for c in topo.chips if topo.chip(c) // 4 == g)]
             desc.kernels = list(desc.kernels) + [
                 ttnn.KernelDescriptor(
                     kernel_source=str(KERNEL_DIR / "attn_watch.cpp"),
                     core_ranges=rect_set((MERGE[0], MERGE[-1])),
                     runtime_args=rt,
-                    defines=self.defines,
+                    defines=self.defines + ([("HY4A_EARLY_Q", "1")] if self.early_q else []),
                     config=ttnn.DataMovementConfigDescriptor(
                         processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0
                     ),
@@ -1673,6 +1683,10 @@ class AttnLayer:
         cols = [k for k in range(self.topo.mesh_shape[1]) if k != c and (r, k) in self.topo.chips]
         return rows, cols
 
+    def q_sources(self, group):
+        """The mask of the chips of head group ``group`` (mesh row) that take part: bit j = the chip of column j."""
+        return sum(1 << (self.topo.chip(c) % 4) for c in self.topo.chips if self.topo.chip(c) // 4 == group)
+
     def col_sequence(self, r):
         """The 7 other head groups (mesh rows of the column) in the order the chip of mesh row ``r`` serves its
         column ops of X4 (AttnLayer(col_order=))."""
@@ -1728,6 +1742,7 @@ class AttnLayer:
             mask=tp.address(self.mask) if r16 else None,
             # (timing: the io kernels' stamps in the attention cores' transport stamp words, which nothing else uses)
             stamps=t.word_address(tp.W_STAMP) if self.timing else None,
+            early=self.early_q,
         )
         d = sm.attend_program(self.kv, self.sel, self.q, self.out, self.cache_layer, layer_io=lio, chip=chip)
         desc.kernels = list(desc.kernels) + list(d.kernels)
@@ -1736,10 +1751,14 @@ class AttnLayer:
         rt = ttnn.RuntimeArgs()
         for i, (x, y) in enumerate(MERGE):
             q_need = 0 if self.p2_alone else sum(1 for cc in topo.chips if topo.chip(cc) // 4 == i)
+            if self.early_q:  # (the mask of the sources to wait for; the others' bits go out at once)
+                q_need = 0 if self.p2_alone else self.q_sources(i)
             head = [q_need, int(stage == "all" and i in rows), int(stage == "all" and i in cols), i]
             rt[x][y] = head + [att(b, i) for b in range(len(sm.blocks))] + merge_words
         relay = "attn_relay16.cpp" if r16 else "attn_relay.cpp"
-        desc.kernels = list(desc.kernels) + [self._dm(relay, merge_set, rt, b0, ttnn.NOC.NOC_0)]
+        desc.kernels = list(desc.kernels) + [
+            self._dm(relay, merge_set, rt, b0, ttnn.NOC.NOC_0, defines=[("HY4A_EARLY_Q", "1")] if self.early_q else [])
+        ]
         io = [self.kv, self.sel, self.q, self.out] + sm.io_extra() + ([self.mask] if r16 else [])
         if stage != "all":
             return desc, io
@@ -2283,6 +2302,8 @@ class AttnLayer:
             for i in range(words.shape[0]):
                 core = (i % self.grid[0], i // self.grid[0])
                 want = {W_QARR: landed.get(MERGE.index(core), 0)} if p1_only and core in MERGE else {}
+                if want and self.early_q:  # (one count per source chip, in words 0..3)
+                    want = {j: 1 for j in range(4) if (self.q_sources(MERGE.index(core)) >> j) & 1}
                 bad = {w: hex(int(words[i][w])) for w in REST_WORDS if int(words[i][w]) != want.get(w, 0)}
                 if bad:
                     out[(coord, core, "attn")] = bad
@@ -2430,7 +2451,9 @@ class AttnLayer:
             for g, core in enumerate(MERGE):
                 raw = b"".join(bf16_bytes(L.to_row_tiles(q_lat[h])) for h in range(8 * g, 8 * g + 8))
                 updates[(coord, core)] = [(self.lay.m_query, raw)]
-                if not self.p2_alone:  # (p2_alone: the relays wait for no arrival count and take none)
+                if not self.p2_alone and self.early_q:
+                    words[(coord, core)] = {j: 1 for j in range(4) if (self.q_sources(g) >> j) & 1}
+                elif not self.p2_alone:  # (p2_alone: the relays wait for no arrival count and take none)
                     words[(coord, core)] = {W_QARR: sum(1 for cc in self.topo.chips if self.topo.chip(cc) // 4 == g)}
             gate = (self.lay.pre_out + P.PRE_GATE * self.lay.row_tile, bf16_bytes(L.to_row_tiles(gates[coord])))
             updates[(coord, PRE_HUB)] = [gate]

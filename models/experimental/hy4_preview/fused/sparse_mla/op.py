@@ -143,7 +143,11 @@ class LayerIo:
         keep_out=False,
         mask=None,
         stamps=None,
+        early=False,
     ):
+        # early: the go word carries one bit per source chip of the head group, and an attention core reads a
+        # chip's pieces of its query pages when that chip's bit appears (kernels/sm_attn_io.cpp SM_LAYER_EARLY)
+        self.early = bool(early)
         # stamps (measurement): L1 address, the same on every attention core, of 4 persistent words for the io
         # kernel's wall-clock stamps (kernels/sm_attn_io.cpp SM_STAMP); None: none, the kernel's text as it is
         self.stamps = None if stamps is None else int(stamps)
@@ -587,6 +591,9 @@ class SparseMla:
             io_defines += [("SM_LAYER", "1")] + ([("SM_LAYER_OUT", "1")] if layer_io.keep_out else [])
             if layer_io.stamps is not None:
                 io_defines += [("SM_STAMP", f"{layer_io.stamps}u")]
+            if layer_io.early:
+                assert not layer_rows, "the early query assembly: 8 token rows"
+                io_defines += [("SM_LAYER_EARLY", "1")]
             sender = noc(layer_io.sender_core)
             io_rt += [layer_io.own_group, sender.x, sender.y]
             for core in layer_io.merge_cores:
