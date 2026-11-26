@@ -237,6 +237,9 @@ class Stack:
                     act_unicast=True,
                     post_unicast=True,
                     site_chain=True,
+                    # (the lane-sum fold of Xa's statistic tiles: the half 226.4 -> 219.4 us, the attention
+                    # implementer's ladder to 32 chips; an 8-row layout only; HY4_ATTN_LANE_FOLD=0: without it)
+                    lane_fold=os.environ.get("HY4_ATTN_LANE_FOLD", "1") != "0",
                 )
             self._attn_kwargs = dict(
                 chips=chips,
