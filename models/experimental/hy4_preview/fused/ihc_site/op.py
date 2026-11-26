@@ -100,6 +100,9 @@ class SiteTable:
     gamma: object = (
         None  # the norms' weights, one per site (site_table(gammas=...)); None: NormOut.gamma is an L1 tensor
     )
+    # constants pages per site: 1, or K (IhcSite(fetch2=True)): site s's page for core k is page s K + k, so that
+    # the K cores read K pages spread over the DRAM banks instead of the same page K times
+    const_copies: int = 1
 
 
 @dataclass
@@ -196,6 +199,7 @@ class IhcSite:
         sem_base: int = 0,
         coef: View = None,
         stat: View = None,
+        fetch2: bool = None,
     ):
         """per_row: site cores per grid row (the site is a rectangle of cores, row major). cb_base / sem_base: added
         to every CB id (0..10, 16..22) and semaphore id (0..2) of the site's programs, for a program that has other
@@ -246,6 +250,11 @@ class IhcSite:
         # and the writer leave wall-clock stamps of the fetch and of what they see of the compute's stages
         # (kernels/ihc_site.cpp HY4_IHC_FETCH_STAMPS); None: no stamps, the kernels' text as it is
         self.fetch_stamps = None
+        # fetch2 (a site table in DRAM): both data-movement processors of a site core fetch its fn^T pages, half
+        # each over its own NoC, and every core has its own copy of the site's constants page in the table
+        # (kernels/ihc_site.cpp fetch2). The compute kernel is the same; results are bit-equal. Default: the
+        # environment's HY4_IHC_FETCH2 ("1": on), else off.
+        self.fetch2 = os.environ.get("HY4_IHC_FETCH2") == "1" if fetch2 is None else bool(fetch2)
 
     # ------------------------------------------------------------------ tensors
     def _memory_config(self, width):
@@ -301,7 +310,10 @@ class IhcSite:
         from here: no L1 tensor per norm)."""
         w_dtype = self._fn_pages(sites[0][0])[1]
         w = torch.cat([self._fn_pages(fn)[0] for fn, _, _ in sites], dim=1)
-        const = torch.cat([layout.const_page(base, scale, self.cfg, self.lanes) for _, base, scale in sites], dim=1)
+        copies = self.K if self.fetch2 else 1
+        const = torch.cat(
+            [layout.const_page(base, scale, self.cfg, self.lanes).repeat(1, copies) for _, base, scale in sites], dim=1
+        )
 
         def dram(matrix, dtype):
             return ttnn.from_torch(
@@ -317,7 +329,9 @@ class IhcSite:
             assert len(gammas) == len(sites)
             rows = [layout.rows_to_pages(g.float().reshape(1, -1).expand(layout.ROWS, -1)) for g in gammas]
             gamma = dram(torch.cat(rows, dim=1), ttnn.float32)
-        return SiteTable(w=dram(w, w_dtype), const=dram(const, ttnn.float32), sites=len(sites), gamma=gamma)
+        return SiteTable(
+            w=dram(w, w_dtype), const=dram(const, ttnn.float32), sites=len(sites), gamma=gamma, const_copies=copies
+        )
 
     def gamma_to_device(self, weight: torch.Tensor):
         """An RMSNorm weight [C] -> its fp32 rows pages (NormOut.gamma)."""
@@ -489,6 +503,7 @@ class IhcSite:
             ("cb_gamma", CB_GAMMA),
             ("cb_xn", CB_XN),
             ("norm_wait_limit", norm_out.wait_limit if norm_out is not None else 0),
+            ("fetch2", int(site_dram and do_pre and self.fetch2)),
         ]
         config = ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi4,
@@ -512,12 +527,15 @@ class IhcSite:
             per_page = 4 if self.sfpu_proj else 1  # fn pages per streams page
             pages = per_page * self.C // 32  # fn pages of one site
             g_pages = self.C // 4 // 32  # rows pages of one site's gamma
+            copies = getattr(table, "const_copies", 1)
+            assert copies == (K if self.fetch2 else 1), "the site table was made by a site of another fetch2"
             site_args = lambda k: [
                 table.w.buffer_address(),
                 table.const.buffer_address(),
                 params.index * pages + k * per_page * self.px,
-                params.index,
+                params.index * copies + (k if copies > 1 else 0),
             ] + ([table.gamma.buffer_address(), params.index * g_pages + k * self.py] if gamma_dram else [])
+        fetch_half = site_dram and do_pre and self.fetch2
         shard = self.py * 2048  # a core's BF16 shard of the rows
         blocked = norm_out is not None and do_pre and norm_out.block is not None
         if blocked:  # (row blocks: the staging holds [8 * blocks, 32] tiles; two more arguments)
@@ -541,13 +559,18 @@ class IhcSite:
             ncrisc_args=[
                 (c, [int(k == 0), first.x, first.y, last.x, last.y] + site_args(k)) for k, c in enumerate(self.cores)
             ],
-            brisc_args=[(c, [k, root.x, root.y] + peers + norm_args(k)) for k, c in enumerate(self.cores)],
+            # (fetch2: the writer's two arguments for its half of the fetch, behind the norm's)
+            brisc_args=[
+                (c, [k, root.x, root.y] + peers + norm_args(k) + (site_args(k)[0:3:2] if fetch_half else []))
+                for k, c in enumerate(self.cores)
+            ],
             trisc_args=[(c, [int(k == 0)]) for k, c in enumerate(self.cores)],
         )
         kernel = UnifiedKernelDescriptor(
             kernel_source=KERNEL,
             core_ranges=self.grid,
             ncrisc_compile_time_args=reader_ct,
+            brisc_compile_time_args=reader_ct if fetch_half else [],
             ncrisc_named_compile_time_args=ct,
             brisc_named_compile_time_args=ct,
             trisc_named_compile_time_args=ct,

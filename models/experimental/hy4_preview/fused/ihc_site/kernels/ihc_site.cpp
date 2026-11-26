@@ -127,6 +127,13 @@ constexpr bool site_dram = get_named_compile_time_arg_val("site_dram") == 1;
 // norm_out with the norm's weight in a third DRAM tensor of all sites (its rows pages, per site): the reader fetches
 // this core's pages into cb_gamma, which is then a buffer of the program instead of an L1 tensor of one norm
 constexpr bool gamma_dram = get_named_compile_time_arg_val("gamma_dram") == 1;
+// site_dram with both data-movement processors fetching (op.py IhcSite(fetch2=True)): the reader takes the first
+// half of this core's fn^T pages, the writer the second half over the other NoC, and the constants page is a copy of
+// this core's own in the table (the K cores then read K pages over the DRAM banks instead of one page K times). The
+// writer counts its half into this core's own sem_coef before anything else can (the root's multicasts follow every
+// core's projection), so the reader's waits on that semaphore are one higher.
+constexpr bool fetch2 = get_named_compile_time_arg_val("fetch2") == 1;
+constexpr uint32_t own_half = fetch2 ? 1 : 0;
 // latency breakdown only: every kernel returns at once, which leaves the cost of launching the program on the
 // site cores
 constexpr bool empty_program = get_named_compile_time_arg_val("empty_program") == 1;
@@ -181,7 +188,8 @@ FORCE_INLINE void fetch_site() {
     const uint32_t page0 = get_arg_val<uint32_t>(7);
     cb_reserve_back(cb_w, w_tiles);
     const uint32_t dst = get_write_ptr(cb_w);
-    for (uint32_t i = 0; i < w_pages; ++i) {
+    constexpr uint32_t mine = fetch2 ? w_pages / 2 : w_pages;  // (fetch2: the writer reads pages mine .. w_pages - 1)
+    for (uint32_t i = 0; i < mine; ++i) {
         noc_async_read(weights.get_noc_addr(page0 + i), dst + i * w_page, w_page);
     }
     if constexpr (gamma_dram) {
@@ -195,6 +203,10 @@ FORCE_INLINE void fetch_site() {
         }
     }
     noc_async_read_barrier();
+    if constexpr (fetch2) {
+        // the writer's half: one count from this core's own writer, after its read barrier
+        noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_coef)), 1);
+    }
 #ifdef HY4_IHC_FETCH_STAMPS
     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(HY4_IHC_FETCH_STAMPS)[2] = get_timestamp_32b();
 #endif
@@ -255,7 +267,8 @@ void kernel_main() {
                         get_noc_multicast_addr(xs, ys, xe, ye, get_semaphore(sem_coef)), 1, K - 1);
                     noc_async_atomic_barrier();
                 } else {
-                    noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_coef)), 1);
+                    noc_semaphore_wait_min(
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_coef)), 1 + own_half);
                     present(cb_coef2, 1);
                 }
             }
@@ -287,7 +300,8 @@ void kernel_main() {
                     noc_async_atomic_barrier();
                 }
             } else {
-                noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_coef)), 2);
+                noc_semaphore_wait_min(
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_coef)), 2 + own_half);
             }
             present(cb_stat_in, 1);
         }
@@ -296,8 +310,38 @@ void kernel_main() {
 
 #elif defined(COMPILE_FOR_BRISC)
 
+// fetch2: the second half of this core's fn^T pages of the site, into the place the reader reserved for them in cb_w
+// (a buffer of the program: both processors see it at its start address before anything is pushed), then one count
+// into this core's own sem_coef, which the reader waits for before it pushes the buffer. A template on the position
+// of the tensor accessor arguments, as the reader's. Runtime args `arg`, `arg + 1`: the address of the fn^T tensor,
+// this core's first fn^T page of the site.
+template <uint32_t Base>
+FORCE_INLINE void fetch_half(uint32_t arg) {
+    constexpr uint32_t w_page = sfpu_proj ? 4096 : 2048;
+    constexpr uint32_t w_pages = sfpu_proj ? 4 * px : px;
+    constexpr auto w_args = TensorAccessorArgs<Base>();
+    const auto weights = TensorAccessor(w_args, get_arg_val<uint32_t>(arg), w_page);
+    const uint32_t page0 = get_arg_val<uint32_t>(arg + 1);
+    const uint32_t dst = get_write_ptr(cb_w);
+    for (uint32_t i = w_pages / 2; i < w_pages; ++i) {
+        noc_async_read(weights.get_noc_addr(page0 + i), dst + i * w_page, w_page);
+    }
+    noc_async_read_barrier();
+    noc_semaphore_inc(get_noc_addr(get_semaphore(sem_coef)), 1);
+    noc_async_atomic_barrier();
+}
+
 void kernel_main() {
     [[maybe_unused]] const uint32_t started = norm_out ? get_timestamp_32b() : 0;
+    if constexpr (fetch2 && site_dram && do_pre && !probe && !empty_program) {
+        // runtime args behind the norm's (3 + 2 K, then 7 with norm_out, 2 more with row blocks)
+#ifdef HY4_IHC_ROW_BLOCK
+        constexpr uint32_t block_args = 2;
+#else
+        constexpr uint32_t block_args = 0;
+#endif
+        fetch_half<0>(3 + 2 * K + (norm_out ? 7 + block_args : 0));
+    }
     if constexpr (do_pre && !probe && !empty_program && (stop_after == 0 || stop_after >= 3)) {
         // runtime args: [index of this core, root noc x, root noc y, (noc x, noc y) of every site core]
         const uint32_t index = get_arg_val<uint32_t>(0);
