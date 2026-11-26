@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "ckernel_sfpu_converter.h"
@@ -12,6 +13,8 @@
 
 #include "ckernel_sfpu_piecewise_rational.h"
 #include "cmath_common.h"
+#include "ckernel_sfpu_operand.h"
+#include "ckernel_sfpu_srcs.h"
 
 namespace ckernel::sfpu {
 
@@ -23,10 +26,10 @@ namespace ckernel::sfpu {
 // ======================================================================
 
 #ifdef INP_FLOAT32
-constexpr uint32_t DIGAMMA_NUM_DEGREE = 10;
-constexpr uint32_t DIGAMMA_DEN_DEGREE = 9;
-constexpr uint32_t DIGAMMA_NUM_SEGMENTS = 2;
-constexpr uint32_t DIGAMMA_LUT_SIZE = 45;
+constexpr std::uint32_t DIGAMMA_NUM_DEGREE = 10;
+constexpr std::uint32_t DIGAMMA_DEN_DEGREE = 9;
+constexpr std::uint32_t DIGAMMA_NUM_SEGMENTS = 2;
+constexpr std::uint32_t DIGAMMA_LUT_SIZE = 45;
 constexpr std::array<float, 45> DIGAMMA_LUT = {
     {1.0000000000e-02f,  5.1005000000e+01f, 1.0200000000e+02f, -4.2596286535e-01f, -1.2459139824e+00f,
      -7.0374596119e-01f, 3.5418295860e-01f, 3.9686101675e-01f, 1.0760356486e-01f,  1.1159370653e-02f,
@@ -40,10 +43,10 @@ constexpr std::array<float, 45> DIGAMMA_LUT = {
 
 #else
 
-constexpr uint32_t DIGAMMA_NUM_DEGREE = 6;
-constexpr uint32_t DIGAMMA_DEN_DEGREE = 5;
-constexpr uint32_t DIGAMMA_NUM_SEGMENTS = 1;
-constexpr uint32_t DIGAMMA_LUT_SIZE = 15;
+constexpr std::uint32_t DIGAMMA_NUM_DEGREE = 6;
+constexpr std::uint32_t DIGAMMA_DEN_DEGREE = 5;
+constexpr std::uint32_t DIGAMMA_NUM_SEGMENTS = 1;
+constexpr std::uint32_t DIGAMMA_LUT_SIZE = 15;
 // Layout: [range_lo, range_hi], then num coeffs a0..a6 (ascending degree), then den coeffs b0..b5.
 constexpr std::array<float, 15> DIGAMMA_LUT = {
     {1.0000000000e-02f,
@@ -64,10 +67,16 @@ constexpr std::array<float, 15> DIGAMMA_LUT = {
 
 #endif
 
-template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
-inline void calculate_digamma() {
-    for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat x = sfpi::dst_reg[0];
+/** @brief Digamma math policy, shared by Dest and SrcS. */
+struct DigammaMath {
+    using value_type = sfpi::vFloat;
+
+    static void init_op() {
+        // The reciprocal's Newton seed takes vConstFloatPrgm0/1/2; all three stay reserved for it.
+        _init_reciprocal_<false /*APPROXIMATION_MODE*/>();
+    }
+
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat x) {
         // Piecewise-rational LUT, fit on [0.01, 102].
         sfpi::vFloat result =
             piecewise_rational_eval<DIGAMMA_NUM_DEGREE, DIGAMMA_DEN_DEGREE, DIGAMMA_NUM_SEGMENTS, DIGAMMA_LUT_SIZE>(
@@ -100,17 +109,33 @@ inline void calculate_digamma() {
         }
         v_endif;
 
-        sfpi::dst_reg[0] = result;
+        return result;
+    }
+};
+
+/**
+ * @brief Digamma of a Dest span in place.
+ *
+ * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
+ * @note Call @ref digamma_init before this.
+ */
+template <bool APPROXIMATION_MODE, int ITERATIONS = 8, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+inline void calculate_digamma() {
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    for (int d = 0; d < ITERATIONS; d++) {
+        calculate_unary_operands<DigammaMath, 1 /*ITERATIONS*/>(Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
 
+/** @brief SrcS digamma op type; Sfpi only. */
+template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
+using DigammaSrcs = SrcsUnary<DigammaMath, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
+
 template <bool APPROXIMATION_MODE>
 void digamma_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
-    // sfpu_reciprocal_init programs vConstFloatPrgm0/1/2 with the reciprocal's Newton seed;
-    // all three stay reserved for it, so digamma must not repurpose Prgm1/Prgm2.
-    _init_reciprocal_<false>();
+    DigammaMath::init_op();
 }
 
 }  // namespace ckernel::sfpu

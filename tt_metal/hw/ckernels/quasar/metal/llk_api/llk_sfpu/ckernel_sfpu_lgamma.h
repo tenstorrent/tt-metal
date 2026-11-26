@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "ckernel_sfpu_log.h"
@@ -13,19 +14,26 @@
 #include "sfpi.h"
 #include "ckernel_sfpu_log.h"
 #include "ckernel_sfpu_recip.h"
+#include "ckernel_sfpu_operand.h"
+#include "ckernel_sfpu_srcs.h"
 
 namespace ckernel::sfpu {
 
-template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
-inline void calculate_lgamma_stirling() {
-    constexpr float LOG_SQRT_2PI = 0.9189385332046727f;
+/** @brief Lgamma (Stirling) math policy, shared by Dest and SrcS. */
+template <bool IS_FP32>
+struct LgammaStirlingMath {
+    using value_type = sfpi::vFloat;
 
-    // Minimal coefficients for 0-3 ULP
-    constexpr float r0 = 0.0833333333f;   // 1/12
-    constexpr float r1 = -0.0027777777f;  // -1/360
+    static void init_op() {
+        // Newton-Raphson constant of the inline reciprocal.
+        _init_reciprocal_<false /*APPROXIMATION_MODE*/>();
+    }
 
-    for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat in = sfpi::dst_reg[0];
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat in) {
+        constexpr float LOG_SQRT_2PI = 0.9189385332046727f;
+        constexpr float r0 = 0.0833333333f;   // 1/12
+        constexpr float r1 = -0.0027777777f;  // -1/360
+
         sfpi::vFloat z = in;
 
         // 1. Reflection for x < 0.5
@@ -46,23 +54,49 @@ inline void calculate_lgamma_stirling() {
 
         // reflection adjustment for inputs < 0.5 are done in calculate_lgamma_adjusted.
 
-        if constexpr (!is_fp32_dest_acc_en) {
+        if constexpr (!IS_FP32) {
             res = sfpi::convert<sfpi::vFloat16b>(res, sfpi::RoundMode::Nearest);
         }
 
-        sfpi::dst_reg[0] = res;
+        return res;
+    }
+};
+
+/**
+ * @brief Lgamma (Stirling) of a Dest span in place.
+ *
+ * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
+ * @note Call @ref lgamma_stirling_init before this.
+ */
+template <
+    bool APPROXIMATION_MODE,
+    bool is_fp32_dest_acc_en,
+    int ITERATIONS = 8,
+    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+inline void calculate_lgamma_stirling() {
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    // Minimal coefficients for 0-3 ULP
+    for (int d = 0; d < ITERATIONS; d++) {
+        calculate_unary_operands<LgammaStirlingMath<is_fp32_dest_acc_en>, 1 /*ITERATIONS*/>(Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
 
+/** @brief SrcS lgamma (Stirling) op type; Sfpi only. */
+template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
+using LgammaStirlingSrcs = SrcsUnary<
+    LgammaStirlingMath<SrcsLayout<LAYOUT>::is_32bit>,
+    LAYOUT,
+    resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
+
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
 inline void calculate_lgamma_adjusted(
-    const uint dst_index_in0,  // lgamma_stirling result
-    const uint dst_index_in1,  // log|sin(pi * frac(x))| with integer adjustments
-    const uint dst_index_in2,  // input x
-    const uint dst_index_out) {
+    const std::uint32_t dst_index_in0,  // lgamma_stirling result
+    const std::uint32_t dst_index_in1,  // log|sin(pi * frac(x))| with integer adjustments
+    const std::uint32_t dst_index_in2,  // input x
+    const std::uint32_t dst_index_out) {
     // size of each tile in Dest is 64/SFP_DESTREG_STRIDE = 32 rows when using sfpi to load/store
-    constexpr uint dst_tile_size_sfpi = 32;
+    constexpr std::uint32_t dst_tile_size_sfpi = 32;
     constexpr float ln_pi = 1.1447298858f;
 
     for (int d = 0; d < ITERATIONS; d++) {
@@ -97,10 +131,10 @@ inline void calculate_lgamma_adjusted(
 
 template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
 inline void calculate_lgamma_stirling_fp32(
-    const uint dst_index_in0, const uint dst_index_in1, const uint dst_index_out) {
+    const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     constexpr float LOG_SQRT_2PI = 0.9189385332046727f;
     constexpr float LOG_SQRT_PI = 0.57236494f;  // lgamma(0.5) = ln(sqrt(pi))
-    constexpr uint dst_tile_size_sfpi = 32;
+    constexpr std::uint32_t dst_tile_size_sfpi = 32;
 
     // Minimal coefficients for 0-3 ULP
     constexpr float r0 = 0.0833333333f;   // 1/12

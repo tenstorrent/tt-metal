@@ -11,6 +11,8 @@
 #include "ckernel_sfpu_exp.h"
 #include "ckernel_sfpu_recip.h"
 #include "cmath_common.h"
+#include "ckernel_sfpu_operand.h"
+#include "ckernel_sfpu_srcs.h"
 
 namespace ckernel::sfpu {
 
@@ -35,13 +37,18 @@ namespace ckernel::sfpu {
  *
  * Saturation: For x >= 8.0, mish(x) is approximated as x.
  */
-template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
-inline void calculate_mish() {
-    constexpr float SAT_HI = 8.0f;
+/** @brief Mish math policy, shared by Dest and SrcS. */
+template <bool APPROXIMATION_MODE, bool IS_FP32>
+struct MishMath {
+    using value_type = sfpi::vFloat;
 
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat x = sfpi::dst_reg[0];
+    static void init_op() {
+        // Newton-Raphson constant of the inline reciprocal.
+        _init_reciprocal_<APPROXIMATION_MODE>();
+    }
+
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat x) {
+        constexpr float SAT_HI = 8.0f;
 
         // x >= SAT_HI: mish(x) ≈ x
         sfpi::vFloat result = x;
@@ -49,9 +56,9 @@ inline void calculate_mish() {
         v_if(x < SAT_HI) {
             sfpi::vFloat u;
             if constexpr (APPROXIMATION_MODE) {
-                u = _sfpu_exp_21f_bf16_<is_fp32_dest_acc_en>(x);
+                u = _sfpu_exp_21f_bf16_<IS_FP32>(x);
             } else {
-                u = _sfpu_exp_accurate_<is_fp32_dest_acc_en>(x);
+                u = _sfpu_exp_accurate_<IS_FP32>(x);
             }
 
             // denominator = (1 + u)^2 + 1 = u^2 + 2u + 2
@@ -61,7 +68,7 @@ inline void calculate_mish() {
             sfpi::vFloat inv_denom;
             if constexpr (APPROXIMATION_MODE) {
                 inv_denom = _sfpu_reciprocal_<0>(denom);
-            } else if constexpr (is_fp32_dest_acc_en) {
+            } else if constexpr (IS_FP32) {
                 inv_denom = _sfpu_reciprocal_<2>(denom);
             } else {
                 inv_denom = _sfpu_reciprocal_<1>(denom);
@@ -73,20 +80,47 @@ inline void calculate_mish() {
             }
             v_else {
                 // Stable for x < 0: output x * u(u+2) / denom is itself small
-                sfpi::vFloat numer = u * (u + 2.0f);
-                result = x * (numer * inv_denom);
+                sfpi::vFloat number = u * (u + 2.0f);
+                result = x * (number * inv_denom);
             }
             v_endif;
         }
         v_endif;
 
-        if constexpr (!is_fp32_dest_acc_en) {
+        if constexpr (!IS_FP32) {
             result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
         }
-        sfpi::dst_reg[0] = result;
+        return result;
+    }
+};
+
+/**
+ * @brief Mish of a Dest span in place.
+ *
+ * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
+ * @note Call @ref mish_init before this.
+ */
+template <
+    bool APPROXIMATION_MODE,
+    bool is_fp32_dest_acc_en,
+    int ITERATIONS = 8,
+    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+inline void calculate_mish() {
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+#pragma GCC unroll 8
+    for (int d = 0; d < ITERATIONS; d++) {
+        calculate_unary_operands<MishMath<APPROXIMATION_MODE, is_fp32_dest_acc_en>, 1 /*ITERATIONS*/>(
+            Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
+
+/** @brief SrcS mish op type; Sfpi only. */
+template <sfpi::DataLayout LAYOUT, bool APPROXIMATION_MODE = false, SfpuImpl IMPL = SfpuImpl::Sfpi>
+using MishSrcs = SrcsUnary<
+    MishMath<APPROXIMATION_MODE, SrcsLayout<LAYOUT>::is_32bit>,
+    LAYOUT,
+    resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 template <bool APPROXIMATION_MODE>
 inline void mish_init() {

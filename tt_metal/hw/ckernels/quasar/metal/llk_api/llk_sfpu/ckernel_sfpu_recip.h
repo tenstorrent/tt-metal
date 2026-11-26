@@ -11,6 +11,8 @@
 #include "cmath_common.h"
 #include "llk_math_eltwise_unary_sfpu_init.h"
 #include "sfpi.h"
+#include "ckernel_sfpu_operand.h"
+#include "ckernel_sfpu_srcs.h"
 
 namespace ckernel {
 namespace sfpu {
@@ -61,6 +63,24 @@ inline void _init_reciprocal_() {
 }
 
 /**
+ * @brief Reciprocal math policy, shared by Dest and SrcS.
+ *
+ * @tparam APPROXIMATION_MODE: LUT only, no Newton refinement.
+ * @tparam EN_32BIT_DEST: 32-bit register; refines the LUT seed unless APPROXIMATION_MODE.
+ */
+template <bool APPROXIMATION_MODE, bool EN_32BIT_DEST>
+struct RecipMath {
+    using value_type = sfpi::vFloat;
+
+    static void init_op() { _init_reciprocal_<APPROXIMATION_MODE>(); }
+
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat val) {
+        constexpr int max_iter = (!EN_32BIT_DEST || APPROXIMATION_MODE) ? 0 : 2;
+        return _sfpu_reciprocal_<max_iter>(val);
+    }
+};
+
+/**
  * @brief Compute the reciprocal (1/x) in-place over a Dest tile.
  *
  * Quasar exposes exactly two implementations: an approximate reciprocal from the HW nonlinear
@@ -73,19 +93,30 @@ inline void _init_reciprocal_() {
  * @tparam EN_32BIT_DEST: is_fp32_dest_acc_en; when true and not APPROXIMATION_MODE, run the
  *         Newton-Raphson refinement for a full-precision 32-bit Dest result.
  * @tparam ITERATIONS: Number of SFPU loop iterations over the Dest tile.
+ * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
  * @note Call @ref recip_init with matching template args first — it programs the Newton-Raphson
  *       constant (vConstFloatPrgm0) that @ref _sfpu_reciprocal_ refines with.
  */
-template <bool APPROXIMATION_MODE, bool EN_32BIT_DEST, int ITERATIONS = SFPU_ITERATIONS>
+template <
+    bool APPROXIMATION_MODE,
+    bool EN_32BIT_DEST,
+    int ITERATIONS = SFPU_ITERATIONS,
+    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_reciprocal() {
-    constexpr int max_iter = (!EN_32BIT_DEST || APPROXIMATION_MODE) ? 0 : 2;
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat val = sfpi::dst_reg[0];  // load x from dest (SFPLOAD)
-        sfpi::dst_reg[0] = _sfpu_reciprocal_<max_iter>(val);
+        calculate_unary_operands<RecipMath<APPROXIMATION_MODE, EN_32BIT_DEST>, 1 /*ITERATIONS*/>(Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
+
+/** @brief SrcS reciprocal op type; Sfpi only. */
+template <sfpi::DataLayout LAYOUT, bool APPROXIMATION_MODE = false, SfpuImpl IMPL = SfpuImpl::Sfpi>
+using RecipSrcs = SrcsUnary<
+    RecipMath<APPROXIMATION_MODE, SrcsLayout<LAYOUT>::is_32bit>,
+    LAYOUT,
+    resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 template <bool APPROXIMATION_MODE, bool EN_32BIT_DEST /*maybe_unused*/>
 void recip_init() {

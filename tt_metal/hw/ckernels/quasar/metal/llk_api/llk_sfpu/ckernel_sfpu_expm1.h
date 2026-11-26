@@ -9,6 +9,8 @@
 #include "ckernel_sfpu_exp.h"
 #include "cmath_common.h"
 #include "ckernel_sfpu_polyval.h"
+#include "ckernel_sfpu_operand.h"
+#include "ckernel_sfpu_srcs.h"
 
 /*
  * The expm1(x) code is derived from code by Norbert Juffa.
@@ -176,30 +178,59 @@ sfpi_inline sfpi::vFloat _sfpu_expm1_(sfpi::vFloat a) {
     return r;
 }
 
-template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS>
-inline void calculate_expm1() {
-    for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat x = sfpi::dst_reg[0];
-        sfpi::vFloat y = _sfpu_expm1_<is_fp32_dest_acc_en>(x);
-        if constexpr (!is_fp32_dest_acc_en) {
+/** @brief Expm1 (exp(x) - 1) math policy, shared by Dest and SrcS. */
+template <bool IS_FP32>
+struct Expm1Math {
+    using value_type = sfpi::vFloat;
+
+    static void init_op() {
+        sfpi::vConstFloatPrgm0 = 1.442695f;  // log2(e) == 1 / ln(2)
+        if constexpr (IS_FP32) {
+            sfpi::vConstFloatPrgm1 = -0.693145752f;    // -ln(2)_hi
+            sfpi::vConstFloatPrgm2 = 1.666667163e-1f;  // c1
+        } else {
+            sfpi::vConstFloatPrgm1 = -0.6931471805599453f;  // -ln(2)
+            sfpi::vConstFloatPrgm2 = 1.666259766e-01f;      // c1
+        }
+    }
+
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat x) {
+        sfpi::vFloat y = _sfpu_expm1_<IS_FP32>(x);
+        if constexpr (!IS_FP32) {
             y = sfpi::convert<sfpi::vFloat16b>(y, sfpi::RoundMode::Nearest);
         }
-        sfpi::dst_reg[0] = y;
+        return y;
+    }
+};
+
+/**
+ * @brief Expm1 (exp(x) - 1) of a Dest span in place.
+ *
+ * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
+ * @note Call @ref expm1_init before this.
+ */
+template <
+    bool APPROXIMATION_MODE,
+    bool is_fp32_dest_acc_en,
+    int ITERATIONS,
+    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+inline void calculate_expm1() {
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    for (int d = 0; d < ITERATIONS; d++) {
+        calculate_unary_operands<Expm1Math<is_fp32_dest_acc_en>, 1 /*ITERATIONS*/>(Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
 
+/** @brief SrcS expm1 op type; Sfpi only. */
+template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
+using Expm1Srcs =
+    SrcsUnary<Expm1Math<SrcsLayout<LAYOUT>::is_32bit>, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
+
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
 void expm1_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
-    sfpi::vConstFloatPrgm0 = 1.442695f;  // log2(e) == 1 / ln(2)
-    if constexpr (is_fp32_dest_acc_en) {
-        sfpi::vConstFloatPrgm1 = -0.693145752f;    // -ln(2)_hi
-        sfpi::vConstFloatPrgm2 = 1.666667163e-1f;  // c1
-    } else {
-        sfpi::vConstFloatPrgm1 = -0.6931471805599453f;  // -ln(2)
-        sfpi::vConstFloatPrgm2 = 1.666259766e-01f;      // c1
-    }
+    Expm1Math<is_fp32_dest_acc_en>::init_op();
 }
 
 }  // namespace ckernel::sfpu

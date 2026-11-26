@@ -9,11 +9,19 @@
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "cmath_common.h"
+#include "ckernel_sfpu_operand.h"
+#include "ckernel_sfpu_srcs.h"
 
 using namespace sfpi;
 
 namespace ckernel {
 namespace sfpu {
+
+/** @brief Abs math policy, shared by Dest and SrcS. */
+struct AbsMath {
+    using value_type = sfpi::vFloat;
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat x) { return sfpi::abs(x); }
+};
 
 inline void abs_init() {
     // calculate_abs_int32 advances Dest through ADDR_MOD_6 on its store (the SFPU load/store addr_mod
@@ -25,15 +33,27 @@ inline void abs_init() {
 // Whether BF16 DEST runs the generated abs kernel as one call over the whole tile.
 inline constexpr bool abs_bf16_whole_tile = false;
 
-template <bool APPROXIMATION_MODE, int ITERATIONS = 8, bool is_fp32_dest_acc_en = true>
+/**
+ * @brief Float abs of a Dest span in place.
+ *
+ * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
+ */
+template <
+    bool APPROXIMATION_MODE,
+    int ITERATIONS = 8,
+    bool is_fp32_dest_acc_en = true,
+    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_abs() {
-    // SFPU microcode
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
     for (int d = 0; d < ITERATIONS; d++) {
-        vFloat v = dst_reg[0];
-        dst_reg[0] = sfpi::abs(v);
-        dst_reg++;
+        calculate_unary_operands<AbsMath, 1 /*ITERATIONS*/>(Operand{}, Operand{});
+        sfpi::dst_reg++;
     }
 }
+
+/** @brief SrcS abs op type; Sfpi only. */
+template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
+using AbsSrcs = SrcsUnary<AbsMath, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 // Replay window of the row body: recorded into replay bank 0 on every call (the bank mac, gcd and
 // binary max/min record into), so an op that records into those slots at init time must be

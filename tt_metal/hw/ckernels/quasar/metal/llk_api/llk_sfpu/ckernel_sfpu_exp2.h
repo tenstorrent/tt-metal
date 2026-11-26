@@ -11,6 +11,8 @@
 #include "ckernel_sfpu_exp.h"
 #include "cmath_common.h"
 #include "sfpi.h"
+#include "ckernel_sfpu_operand.h"
+#include "ckernel_sfpu_srcs.h"
 
 namespace ckernel::sfpu {
 
@@ -128,30 +130,57 @@ sfpi_inline sfpi::vFloat _sfpu_exp2_bf16_(sfpi::vFloat x) {
 // Whether BF16 DEST runs the generated exp2 kernel as one call over the whole tile.
 inline constexpr bool exp2_bf16_whole_tile = false;
 
-template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
-inline void calculate_exp2() {
-    for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat v = sfpi::dst_reg[0];
+/** @brief Exp2 (2^x) math policy, shared by Dest and SrcS. */
+template <bool IS_FP32>
+struct Exp2Math {
+    using value_type = sfpi::vFloat;
 
-        if constexpr (is_fp32_dest_acc_en) {
-            sfpi::dst_reg[0] = _sfpu_exp2_fp32_accurate_(v);
-        } else {
-            sfpi::dst_reg[0] = _sfpu_exp2_bf16_(v);
+    static void init_op() {
+        if constexpr (IS_FP32) {
+            // Coefficients for minimax polynomial.
+            sfpi::vConstFloatPrgm0 = 0x1.62e42ep-1f;
+            sfpi::vConstFloatPrgm1 = 0x1.ebfba0p-3f;
+            sfpi::vConstFloatPrgm2 = 0x1.c6afd8p-5f;
         }
+    }
 
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat v) {
+        if constexpr (IS_FP32) {
+            return _sfpu_exp2_fp32_accurate_(v);
+        } else {
+            return _sfpu_exp2_bf16_(v);
+        }
+    }
+};
+
+/**
+ * @brief Exp2 of a Dest span in place.
+ *
+ * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
+ * @note Call @ref exp2_init before this.
+ */
+template <
+    bool APPROXIMATION_MODE,
+    bool is_fp32_dest_acc_en,
+    int ITERATIONS = 8,
+    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+inline void calculate_exp2() {
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    for (int d = 0; d < ITERATIONS; d++) {
+        calculate_unary_operands<Exp2Math<is_fp32_dest_acc_en>, 1 /*ITERATIONS*/>(Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
 
+/** @brief SrcS exp2 op type; Sfpi only. */
+template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
+using Exp2Srcs =
+    SrcsUnary<Exp2Math<SrcsLayout<LAYOUT>::is_32bit>, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
+
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
 inline void exp2_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
-    if constexpr (is_fp32_dest_acc_en) {
-        // Coefficients for minimax polynomial.
-        sfpi::vConstFloatPrgm0 = 0x1.62e42ep-1f;
-        sfpi::vConstFloatPrgm1 = 0x1.ebfba0p-3f;
-        sfpi::vConstFloatPrgm2 = 0x1.c6afd8p-5f;
-    }
+    Exp2Math<is_fp32_dest_acc_en>::init_op();
 }
 
 }  // namespace ckernel::sfpu

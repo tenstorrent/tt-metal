@@ -36,6 +36,8 @@
 #include "ckernel_defs.h"
 #include "ckernel_sfpu_log.h"
 #include "cmath_common.h"
+#include "ckernel_sfpu_operand.h"
+#include "ckernel_sfpu_srcs.h"
 
 namespace ckernel {
 namespace sfpu {
@@ -129,20 +131,60 @@ sfpi_inline sfpi::vFloat calculate_log1p_fp32(sfpi::vFloat a) {
 }
 
 /**
+ * @brief Log1p math policy, shared by Dest and SrcS.
+ *
+ * @tparam IS_FP32: 32-bit register; false rounds the result to bfloat16.
+ */
+template <bool IS_FP32>
+struct Log1pMath {
+    using value_type = sfpi::vFloat;
+
+    static void init_op() {
+        const float LOG_TWO = 0.693147182f;       // 0x1.62e430p-1
+        const float TWO_TO_M23 = 1.19209290e-7f;  // 0x1.0p-23
+        // e represents k << 23 rather than k, so pre-fold the 2^(-23) factor into
+        // the constant used for the final exponent contribution.
+        sfpi::vConstFloatPrgm0 = LOG_TWO * TWO_TO_M23;
+
+        if constexpr (IS_FP32) {
+            // Stored separately because the tuned fp32 m^3 and m^4 coefficients are
+            // no longer the shared exact 1/3 and -1/4 values used in the bf16 path.
+            sfpi::vConstFloatPrgm1 = -0x1.00001ap-2f;
+            sfpi::vConstFloatPrgm2 = 0x1.555572p-2f;
+        } else {
+            // Horner coefficients used by bf16 polynomial
+            sfpi::vConstFloatPrgm1 = 0x1.744p-2f;
+            sfpi::vConstFloatPrgm2 = -0x1.008p-1f;
+        }
+    }
+
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat x) {
+        sfpi::vFloat result = calculate_log1p_fp32<IS_FP32>(x);
+        if constexpr (!IS_FP32) {
+            result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
+        }
+        return result;
+    }
+};
+
+/**
  * @tparam APPROXIMATION_MODE Ignored
  * @tparam FAST_APPROX Ignored
  * @tparam is_fp32_dest_acc_en If true, DEST registers are fp32, and output does not need to be rounded to bfloat16
  * @tparam ITERATIONS Number of iterations for given face
+ * @tparam LAYOUT SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config
  */
-template <bool APPROXIMATION_MODE, bool FAST_APPROX, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
+template <
+    bool APPROXIMATION_MODE,
+    bool FAST_APPROX,
+    bool is_fp32_dest_acc_en,
+    int ITERATIONS = 8,
+    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_log1p() {
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat result = calculate_log1p_fp32<is_fp32_dest_acc_en>(sfpi::dst_reg[0]);
-        if constexpr (!is_fp32_dest_acc_en) {
-            result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
-        }
-        sfpi::dst_reg[0] = result;
+        calculate_unary_operands<Log1pMath<is_fp32_dest_acc_en>, 1 /*ITERATIONS*/>(Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
@@ -155,23 +197,13 @@ inline void calculate_log1p() {
 template <bool APPROXIMATION_MODE, bool FAST_APPROX, bool is_fp32_dest_acc_en>
 inline void log1p_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
-    const float LOG_TWO = 0.693147182f;       // 0x1.62e430p-1
-    const float TWO_TO_M23 = 1.19209290e-7f;  // 0x1.0p-23
-    // e represents k << 23 rather than k, so pre-fold the 2^(-23) factor into
-    // the constant used for the final exponent contribution.
-    sfpi::vConstFloatPrgm0 = LOG_TWO * TWO_TO_M23;
-
-    if constexpr (is_fp32_dest_acc_en) {
-        // Stored separately because the tuned fp32 m^3 and m^4 coefficients are
-        // no longer the shared exact 1/3 and -1/4 values used in the bf16 path.
-        sfpi::vConstFloatPrgm1 = -0x1.00001ap-2f;
-        sfpi::vConstFloatPrgm2 = 0x1.555572p-2f;
-    } else {
-        // Horner coefficients used by bf16 polynomial
-        sfpi::vConstFloatPrgm1 = 0x1.744p-2f;
-        sfpi::vConstFloatPrgm2 = -0x1.008p-1f;
-    }
+    Log1pMath<is_fp32_dest_acc_en>::init_op();
 }
+
+/** @brief SrcS log1p op type; Sfpi only. */
+template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
+using Log1pSrcs =
+    SrcsUnary<Log1pMath<SrcsLayout<LAYOUT>::is_32bit>, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 }  // namespace sfpu
 }  // namespace ckernel

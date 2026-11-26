@@ -28,7 +28,39 @@ sfpi_inline auto sfpu_operand_access(int index) {
     }
 }
 
+// MATH::setup(): the values a math policy keeps for a whole row loop. False when the policy has none.
+template <typename MATH, typename = void>
+inline constexpr bool has_setup = false;
+template <typename MATH>
+inline constexpr bool has_setup<MATH, std::void_t<decltype(&MATH::setup)>> = true;
+
+struct NoSetup {};
+
+// MATH::apply on one row; a policy with setup() takes its value as the first argument.
+template <typename MATH, typename Setup, typename... Values>
+sfpi_inline auto math_apply([[maybe_unused]] const Setup& setup, Values... values) {
+    if constexpr (has_setup<MATH>) {
+        return MATH::apply(setup, values...);
+    } else {
+        return MATH::apply(values...);
+    }
+}
+
 }  // namespace detail
+
+/**
+ * @brief The value a math policy keeps for a row loop: MATH::setup() when the policy has one, else an empty value.
+ *
+ * @note Take it once before the rows; apply() gets it as its first argument.
+ */
+template <typename MATH>
+sfpi_inline auto math_setup() {
+    if constexpr (detail::has_setup<MATH>) {
+        return MATH::setup();
+    } else {
+        return detail::NoSetup{};
+    }
+}
 
 /**
  * @brief Load/store policy between a register LAYOUT and a VALUE vector type.
@@ -82,37 +114,56 @@ private:
  * @brief output[d] = MATH::apply(input[d]) for d < ITERATIONS, on Dest or SrcS operands.
  *
  * @tparam MATH: Math policy with a static apply().
+ * @param setup: The value of @ref math_setup for MATH, taken by the caller before its rows.
  */
-template <typename MATH, int ITERATIONS, typename Input, typename Output>
-sfpi_inline void calculate_unary_operands(const Input& input, const Output& output) {
+template <typename MATH, int ITERATIONS, typename Setup, typename Input, typename Output>
+sfpi_inline void calculate_unary_operands(const Setup& setup, const Input& input, const Output& output) {
     static_assert(ITERATIONS > 0, "A unary SFPU op requires at least one SFPI access");
+    static_assert(std::is_same_v<Setup, decltype(math_setup<MATH>())>, "setup must be the value of math_setup<MATH>()");
     static_assert(
-        std::is_same_v<decltype(MATH::apply(std::declval<typename Input::value_type>())), typename Output::value_type>,
+        std::is_same_v<
+            decltype(detail::math_apply<MATH>(setup, std::declval<typename Input::value_type>())),
+            typename Output::value_type>,
         "MATH::apply must map the input operand's value type to the output operand's value type");
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        output.store(d, MATH::apply(input.load(d)));
+        output.store(d, detail::math_apply<MATH>(setup, input.load(d)));
     }
+}
+
+/** @brief @ref calculate_unary_operands that takes the setup itself; for a call that covers the whole row loop. */
+template <typename MATH, int ITERATIONS, typename Input, typename Output>
+sfpi_inline void calculate_unary_operands(const Input& input, const Output& output) {
+    calculate_unary_operands<MATH, ITERATIONS>(math_setup<MATH>(), input, output);
 }
 
 /**
  * @brief output[d] = MATH::apply(input0[d], input1[d]) for d < ITERATIONS, on Dest or SrcS operands.
  *
  * @tparam MATH: Math policy with a static apply().
+ * @param setup: The value of @ref math_setup for MATH, taken by the caller before its rows.
  */
-template <typename MATH, int ITERATIONS, typename Input0, typename Input1, typename Output>
-sfpi_inline void calculate_binary_operands(const Input0& input0, const Input1& input1, const Output& output) {
+template <typename MATH, int ITERATIONS, typename Setup, typename Input0, typename Input1, typename Output>
+sfpi_inline void calculate_binary_operands(
+    const Setup& setup, const Input0& input0, const Input1& input1, const Output& output) {
     static_assert(ITERATIONS > 0, "A binary SFPU op requires at least one SFPI access");
+    static_assert(std::is_same_v<Setup, decltype(math_setup<MATH>())>, "setup must be the value of math_setup<MATH>()");
     static_assert(
         std::is_same_v<
-            decltype(MATH::apply(
-                std::declval<typename Input0::value_type>(), std::declval<typename Input1::value_type>())),
+            decltype(detail::math_apply<MATH>(
+                setup, std::declval<typename Input0::value_type>(), std::declval<typename Input1::value_type>())),
             typename Output::value_type>,
         "MATH::apply must map the input operands' value types to the output operand's value type");
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        output.store(d, MATH::apply(input0.load(d), input1.load(d)));
+        output.store(d, detail::math_apply<MATH>(setup, input0.load(d), input1.load(d)));
     }
+}
+
+/** @brief @ref calculate_binary_operands that takes the setup itself; for a call that covers the whole row loop. */
+template <typename MATH, int ITERATIONS, typename Input0, typename Input1, typename Output>
+sfpi_inline void calculate_binary_operands(const Input0& input0, const Input1& input1, const Output& output) {
+    calculate_binary_operands<MATH, ITERATIONS>(math_setup<MATH>(), input0, input1, output);
 }
 
 }  // namespace ckernel::sfpu

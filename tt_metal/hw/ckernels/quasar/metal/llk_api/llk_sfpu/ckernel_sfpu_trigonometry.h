@@ -15,6 +15,8 @@
 #include "ckernel_sfpu_log.h"
 #include "ckernel_sfpu_polyval.h"
 #include "sfpi.h"
+#include "ckernel_sfpu_operand.h"
+#include "ckernel_sfpu_srcs.h"
 
 namespace ckernel::sfpu {
 
@@ -216,32 +218,46 @@ inline void calculate_tangent() {
     }
 }
 
-template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS>
-inline void calculate_sine() {
+/** @brief Coefficients of sin(a) = a + a^3 (C0 + a^2 (C1 + a^2 (C2 + a^2 C3))) on [0, PI/2], per precision. */
+template <bool IS_FP32>
+struct SinePolynomial {
+    sfpi::vFloat C2 = -0x1.8b10a4p-13f;
+    sfpi::vFloat C1 = 0x1.10c2a2p-7f;
+    sfpi::vFloat C0 = -0x1.5554a4p-3f;
+};
+template <>
+struct SinePolynomial<true> {
+    sfpi::vFloat C3 = 0x1.5dc908p-19f;
+    sfpi::vFloat C2 = -0x1.9f70fp-13f;
+    sfpi::vFloat C1 = 0x1.110edap-7f;
+    sfpi::vFloat C0 = -0x1.55554cp-3f;
+};
+
+/** @brief Sine math policy, shared by Dest and SrcS. */
+template <bool IS_FP32>
+struct SineMath {
+    using value_type = sfpi::vFloat;
+
+    // Kept in registers across the rows.
+    using Setup = SinePolynomial<IS_FP32>;
+
+    static void init_op() {
+        // P2 and P3 of four-part Cody-Waite reduction by PI.
+        sfpi::vConstFloatPrgm0 = -0x1.51p-21f;
+        sfpi::vConstFloatPrgm1 = -0x1.0b4612p-33f;
+
+        sfpi::vConstFloatPrgm2 = FRAC_1_PI;
+    }
+
+    sfpi_inline static Setup setup() { return {}; }
+
     // 1. Reduce argument using a four-stage Cody-Waite reduction to the interval [-PI/2, PI/2].
     // 2. Use odd symmetry (sin(-x) = -sin(x)) via quadrant/sign tracking.
     // 3. Evaluate sin(a) = a + a^3 (C0 + a^2 (C1 + a^2 (C2 + a^2 C3))) on [0, PI/2].
-
-    // Constants for four-stage Cody-Waite reduction with -PI = P0 + P1 + vConstFloatPrgm0 + vConstFloatPrgm1
-    const float P0 = -0x1.92p+1f;   // representable as bf16
-    const float P1 = -0x1.fbp-11f;  // representable as fp16
-
-    sfpi::vFloat C3, C2, C1, C0;
-
-    // Coefficients are chosen per destination precision target for sin(a) on [0, PI/2].
-    if (is_fp32_dest_acc_en) {
-        C3 = 0x1.5dc908p-19f;
-        C2 = -0x1.9f70fp-13f;
-        C1 = 0x1.110edap-7f;
-        C0 = -0x1.55554cp-3f;
-    } else {
-        C2 = -0x1.8b10a4p-13f;
-        C1 = 0x1.10c2a2p-7f;
-        C0 = -0x1.5554a4p-3f;
-    }
-
-    for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat v = sfpi::dst_reg[0];
+    sfpi_inline static sfpi::vFloat apply(const Setup& setup, sfpi::vFloat v) {
+        // Four-stage Cody-Waite reduction: P0 + P1 + vConstFloatPrgm0 + vConstFloatPrgm1.
+        constexpr float P0 = -0x1.92p+1f;   // representable as bf16
+        constexpr float P1 = -0x1.fbp-11f;  // representable as fp16
 
         // Workaround for SFPI's insistence on generating SFPADDI+SFPMUL instead of SFPLOADI+SFPMAD here.
         sfpi::vFloat rounding_bias = sfpi::sFloat16b(0x1.8p23f);
@@ -271,53 +287,83 @@ inline void calculate_sine() {
         a = sfpi::as<sfpi::vFloat>(sfpi::as<sfpi::vInt>(a) ^ q);
 
         sfpi::vFloat r;
-        if (is_fp32_dest_acc_en) {
-            r = C3 * s + C2;
-            r = r * s + C1;
+        if constexpr (IS_FP32) {
+            r = setup.C3 * s + setup.C2;
+            r = r * s + setup.C1;
             sfpi::vFloat c = a * s;
-            r = r * s + C0;
+            r = r * s + setup.C0;
             r = r * c + a;
         } else {
-            r = C2 * s + C1;
+            r = setup.C2 * s + setup.C1;
             sfpi::vFloat c = a * s;
-            r = r * s + C0;
+            r = r * s + setup.C0;
             r = r * c + a;
             r = sfpi::convert<sfpi::vFloat16b>(r, sfpi::RoundMode::Nearest);
         }
-        sfpi::dst_reg[0] = r;
+        return r;
+    }
+};
+
+/**
+ * @brief Sine of a Dest span in place.
+ *
+ * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
+ * @note Call @ref sine_init before this.
+ */
+template <
+    bool APPROXIMATION_MODE,
+    bool is_fp32_dest_acc_en,
+    int ITERATIONS,
+    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+inline void calculate_sine() {
+    using Math = SineMath<is_fp32_dest_acc_en>;
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    const auto setup = math_setup<Math>();
+    for (int d = 0; d < ITERATIONS; d++) {
+        calculate_unary_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
 
-template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS>
-inline void calculate_cosine() {
+/** @brief SrcS sine op type; Sfpi only. */
+template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
+using SineSrcs =
+    SrcsUnary<SineMath<SrcsLayout<LAYOUT>::is_32bit>, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
+
+/** @brief C0..C2 of the sin(a) polynomial as cosine uses it, per precision; C3 does not fit in a register there. */
+template <bool IS_FP32>
+struct CosinePolynomial {
+    sfpi::vFloat C2 = IS_FP32 ? -0x1.9f70fp-13f : -0x1.8b10a4p-13f;
+    sfpi::vFloat C1 = IS_FP32 ? 0x1.110edap-7f : 0x1.10c2a2p-7f;
+    sfpi::vFloat C0 = IS_FP32 ? -0x1.55554cp-3f : -0x1.5554a4p-3f;
+};
+
+/** @brief Cosine math policy, shared by Dest and SrcS. */
+template <bool IS_FP32>
+struct CosineMath {
+    using value_type = sfpi::vFloat;
+
+    // Kept in registers across the rows.
+    using Setup = CosinePolynomial<IS_FP32>;
+
+    static void init_op() {
+        // P2 and P3 of four-part Cody-Waite reduction by PI/2.
+        sfpi::vConstFloatPrgm0 = -0x1.51p-22f;
+        sfpi::vConstFloatPrgm1 = -0x1.0b4612p-34f;
+
+        sfpi::vConstFloatPrgm2 = FRAC_1_PI;
+    }
+
+    sfpi_inline static Setup setup() { return {}; }
+
     // 1. Build an odd quadrant index j for PI/2-based reduction.
     // 2. Reduce to a in [-PI/2, PI/2] and fold sign from the quadrant parity.
     // 3. Evaluate sin(a) polynomial and use identity cos(x) = sin(x + PI/2).
-
-    // Constants for four-stage Cody-Waite reduction with -PI/2 = P0 + P1 + vConstFloatPrgm0 + vConstFloatPrgm1
-    const float P0 = -0x1.92p+0f;   // representable as bf16
-    const float P1 = -0x1.fbp-12f;  // representable as fp16
-
-    sfpi::vFloat C2, C1, C0;
-    float C3;  // Cannot keep this in a register in 7.73.0, which
-               // removes -1.0f constant. After sfpi 7.73.0
-               // lands we'll have vConstFloatPrgm3 to hold this value
-
-    if constexpr (is_fp32_dest_acc_en) {
-        // Constants for sin(a) = a + a^3 (C0 + a^2 (C1 + a^2 (C2 + a^2 C3))) on [0, PI/2].
-        C3 = 0x1.5dc908p-19f;
-        C2 = -0x1.9f70fp-13f;
-        C1 = 0x1.110edap-7f;
-        C0 = -0x1.55554cp-3f;
-    } else {
-        C2 = -0x1.8b10a4p-13f;
-        C1 = 0x1.10c2a2p-7f;
-        C0 = -0x1.5554a4p-3f;
-    }
-
-    for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat v = sfpi::dst_reg[0];
+    sfpi_inline static sfpi::vFloat apply(const Setup& setup, sfpi::vFloat v) {
+        // Four-stage Cody-Waite reduction: P0 + P1 + vConstFloatPrgm0 + vConstFloatPrgm1.
+        constexpr float P0 = -0x1.92p+0f;      // representable as bf16
+        constexpr float P1 = -0x1.fbp-12f;     // representable as fp16
+        constexpr float C3 = 0x1.5dc908p-19f;  // fp32 only
 
         // Start from j = v * (1 / PI) + 0.5; after bias-round and 2*j - 1, j is an odd quadrant index.
         sfpi::vFloat inv_pi = sfpi::vConstFloatPrgm2;
@@ -352,23 +398,48 @@ inline void calculate_cosine() {
         a = sfpi::as<sfpi::vFloat>(sfpi::as<sfpi::vInt>(a) ^ q);
 
         sfpi::vFloat r;
-        if constexpr (is_fp32_dest_acc_en) {
-            r = C3 * s + C2;
-            r = r * s + C1;
+        if constexpr (IS_FP32) {
+            r = C3 * s + setup.C2;
+            r = r * s + setup.C1;
             sfpi::vFloat c = a * s;
-            r = r * s + C0;
+            r = r * s + setup.C0;
             r = r * c + a;
         } else {
-            r = C2 * s + C1;
+            r = setup.C2 * s + setup.C1;
             sfpi::vFloat c = a * s;
-            r = r * s + C0;
+            r = r * s + setup.C0;
             r = r * c + a;
             r = sfpi::convert<sfpi::vFloat16b>(r, sfpi::RoundMode::Nearest);
         }
-        sfpi::dst_reg[0] = r;
+        return r;
+    }
+};
+
+/**
+ * @brief Cosine of a Dest span in place.
+ *
+ * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
+ * @note Call @ref cosine_init before this.
+ */
+template <
+    bool APPROXIMATION_MODE,
+    bool is_fp32_dest_acc_en,
+    int ITERATIONS,
+    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+inline void calculate_cosine() {
+    using Math = CosineMath<is_fp32_dest_acc_en>;
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    const auto setup = math_setup<Math>();
+    for (int d = 0; d < ITERATIONS; d++) {
+        calculate_unary_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
+
+/** @brief SrcS cosine op type; Sfpi only. */
+template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
+using CosineSrcs =
+    SrcsUnary<CosineMath<SrcsLayout<LAYOUT>::is_32bit>, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 sfpi_inline sfpi::vFloat sfpu_atan_fp32(sfpi::vFloat x) {
     sfpi::vFloat r;
@@ -424,17 +495,24 @@ sfpi_inline sfpi::vFloat sfpu_atan_fp32(sfpi::vFloat x) {
     return r;
 }
 
-template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS>
-inline void calculate_atan() {
-    for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat in = sfpi::dst_reg[0];
+/** @brief Atan math policy, shared by Dest and SrcS. */
+template <bool IS_FP32>
+struct AtanMath {
+    using value_type = sfpi::vFloat;
+
+    static void init_op() {
+        sfpi::vConstFloatPrgm1 = 0x1.999384p-3f;
+        sfpi::vConstFloatPrgm2 = -0x1.555552p-2f;
+    }
+
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat in) {
         sfpi::vFloat result;
 
         // The fp32 body is both faster and more accurate than the former bf16-only path
         // (_sfpu_reciprocal_<2>, fp32 coefficient pairs, NaN guard): run it for every dest mode
         // and round once for a 16-bit Dest.
         result = sfpu_atan_fp32(in);
-        if constexpr (!is_fp32_dest_acc_en) {
+        if constexpr (!IS_FP32) {
             // The fp32 body's copysgn hands a NaN the input's sign; the former 16-bit path returned
             // +qNaN. Keep that: |atan| is at most pi/2, so the only non-finite result is a NaN.
             // Quasar: sfpi::is_finite spelled out (its nearby() compare leaves the lane mask
@@ -444,10 +522,33 @@ inline void calculate_atan() {
             result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
         }
 
-        sfpi::dst_reg[0] = result;
+        return result;
+    }
+};
+
+/**
+ * @brief Atan of a Dest span in place.
+ *
+ * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
+ * @note Call @ref atan_init before this.
+ */
+template <
+    bool APPROXIMATION_MODE,
+    bool is_fp32_dest_acc_en,
+    int ITERATIONS,
+    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+inline void calculate_atan() {
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    for (int d = 0; d < ITERATIONS; d++) {
+        calculate_unary_operands<AtanMath<is_fp32_dest_acc_en>, 1 /*ITERATIONS*/>(Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
+
+/** @brief SrcS atan op type; Sfpi only. */
+template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
+using AtanSrcs =
+    SrcsUnary<AtanMath<SrcsLayout<LAYOUT>::is_32bit>, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 sfpi_inline sfpi::vFloat sfpu_asin_fp32(sfpi::vFloat x) {
     sfpi::lreg_pressure _;
@@ -549,24 +650,51 @@ sfpi_inline sfpi::vFloat sfpu_acos_fp32(sfpi::vFloat x) {
     return r;
 }
 
-template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
-inline void calculate_asin() {
-    for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat in = sfpi::dst_reg[0];
+/** @brief Asin math policy, shared by Dest and SrcS. */
+template <bool IS_FP32>
+struct AsinMath {
+    using value_type = sfpi::vFloat;
+
+    static void init_op() { asin_acos_init<IS_FP32>(); }
+
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat in) {
         sfpi::vFloat result;
 
         // The fp32 body is both faster and more accurate than the former bf16-only path
         // (sfpu_sqrt_custom, fp32 coefficient pairs): run it for every dest mode and round once
         // for a 16-bit Dest.
         result = sfpu_asin_fp32(in);
-        if constexpr (!is_fp32_dest_acc_en) {
+        if constexpr (!IS_FP32) {
             result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
         }
 
-        sfpi::dst_reg[0] = result;
+        return result;
+    }
+};
+
+/**
+ * @brief Asin of a Dest span in place.
+ *
+ * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
+ * @note Call @ref asin_init before this.
+ */
+template <
+    bool APPROXIMATION_MODE,
+    bool is_fp32_dest_acc_en,
+    int ITERATIONS = 8,
+    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+inline void calculate_asin() {
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    for (int d = 0; d < ITERATIONS; d++) {
+        calculate_unary_operands<AsinMath<is_fp32_dest_acc_en>, 1 /*ITERATIONS*/>(Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
+
+/** @brief SrcS asin op type; Sfpi only. */
+template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
+using AsinSrcs =
+    SrcsUnary<AsinMath<SrcsLayout<LAYOUT>::is_32bit>, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 // asin/acos route through the endpoint sqrt in both dest modes, so the bare inits prime its
 // program registers as well (asin_acos_init ignores its template parameter).
@@ -583,24 +711,51 @@ inline void acos_init() {
 // Whether BF16 DEST runs the generated acos kernel as one call over the whole tile.
 inline constexpr bool acos_bf16_whole_tile = false;
 
-template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
-inline void calculate_acos() {
-    for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat in = sfpi::dst_reg[0];
+/** @brief Acos math policy, shared by Dest and SrcS. */
+template <bool IS_FP32>
+struct AcosMath {
+    using value_type = sfpi::vFloat;
+
+    static void init_op() { asin_acos_init<IS_FP32>(); }
+
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat in) {
         sfpi::vFloat result;
 
         // The fp32 body is both faster and more accurate than the former bf16-only path
         // (sfpu_sqrt_custom, fp32 coefficient pairs): run it for every dest mode and round once
         // for a 16-bit Dest.
         result = sfpu_acos_fp32(in);
-        if constexpr (!is_fp32_dest_acc_en) {
+        if constexpr (!IS_FP32) {
             result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
         }
 
-        sfpi::dst_reg[0] = result;
+        return result;
+    }
+};
+
+/**
+ * @brief Acos of a Dest span in place.
+ *
+ * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
+ * @note Call @ref acos_init before this.
+ */
+template <
+    bool APPROXIMATION_MODE,
+    bool is_fp32_dest_acc_en,
+    int ITERATIONS = 8,
+    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+inline void calculate_acos() {
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    for (int d = 0; d < ITERATIONS; d++) {
+        calculate_unary_operands<AcosMath<is_fp32_dest_acc_en>, 1 /*ITERATIONS*/>(Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
+
+/** @brief SrcS acos op type; Sfpi only. */
+template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
+using AcosSrcs =
+    SrcsUnary<AcosMath<SrcsLayout<LAYOUT>::is_32bit>, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 // computes exp(abs(x))/4 without overflow
 template <bool is_fp32_dest_acc_en>
@@ -652,27 +807,63 @@ sfpi_inline sfpi::vFloat _sfpu_quarter_exp_abs_(sfpi::vFloat x) {
 }
 
 // t = exp(a); cosh(a) = 0.5 * (t + 1/t)
-template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS>
-inline void calculate_cosh() {
-    for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat x = sfpi::dst_reg[0];
+/** @brief Cosh math policy, shared by Dest and SrcS. */
+template <bool IS_FP32>
+struct CoshMath {
+    using value_type = sfpi::vFloat;
+
+    static void init_op() {
+        sfpi::vConstFloatPrgm0 = 1.442695f;  // log2(e) == 1 / ln(2)
+        if constexpr (IS_FP32) {
+            sfpi::vConstFloatPrgm1 = -0.693145752f;   // -ln(2)_hi
+            sfpi::vConstFloatPrgm2 = 4.99999851e-1f;  // c2
+        } else {
+            sfpi::vConstFloatPrgm1 = -0.6931471805599453f;  // -ln(2)
+            sfpi::vConstFloatPrgm2 = 0.500122011f;          // c2
+        }
+    }
+
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat x) {
         sfpi::vFloat a = sfpi::setsgn(x, 0);
-        sfpi::vFloat q = _sfpu_quarter_exp_abs_<is_fp32_dest_acc_en>(a);
-        sfpi::vFloat r = _sfpu_reciprocal_gt0_<is_fp32_dest_acc_en>(q);
+        sfpi::vFloat q = _sfpu_quarter_exp_abs_<IS_FP32>(a);
+        sfpi::vFloat r = _sfpu_reciprocal_gt0_<IS_FP32>(q);
         sfpi::vFloat y = q + q;
         r *= 0.125f;
         sfpi::vInt q_exp = sfpi::exexp(q);
         v_if(q_exp < 24) { y += r; }
         v_endif;
 
-        if constexpr (!is_fp32_dest_acc_en) {
+        if constexpr (!IS_FP32) {
             y = sfpi::convert<sfpi::vFloat16b>(y, sfpi::RoundMode::Nearest);
         }
 
-        sfpi::dst_reg[0] = y;
+        return y;
+    }
+};
+
+/**
+ * @brief Cosh of a Dest span in place.
+ *
+ * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
+ * @note Call @ref cosh_init before this.
+ */
+template <
+    bool APPROXIMATION_MODE,
+    bool is_fp32_dest_acc_en,
+    int ITERATIONS,
+    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+inline void calculate_cosh() {
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    for (int d = 0; d < ITERATIONS; d++) {
+        calculate_unary_operands<CoshMath<is_fp32_dest_acc_en>, 1 /*ITERATIONS*/>(Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
+
+/** @brief SrcS cosh op type; Sfpi only. */
+template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
+using CoshSrcs =
+    SrcsUnary<CoshMath<SrcsLayout<LAYOUT>::is_32bit>, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 // computes expm1(abs(x))/4 without overflow
 template <bool is_fp32_dest_acc_en>
@@ -749,38 +940,69 @@ sfpi_inline sfpi::vFloat _sfpu_sinh_(sfpi::vFloat x) {
     return sfpi::copysgn(y, x);
 }
 
-template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS>
-inline void calculate_sinh() {
-    for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat y = _sfpu_sinh_<is_fp32_dest_acc_en>(sfpi::dst_reg[0]);
+/** @brief Sinh math policy, shared by Dest and SrcS. */
+template <bool IS_FP32>
+struct SinhMath {
+    using value_type = sfpi::vFloat;
 
-        if constexpr (!is_fp32_dest_acc_en) {
+    static void init_op() {
+        sfpi::vConstFloatPrgm0 = 1.442695f;  // log2(e) == 1 / ln(2)
+        if constexpr (IS_FP32) {
+            sfpi::vConstFloatPrgm1 = -0.693145752f;    // -ln(2)_hi
+            sfpi::vConstFloatPrgm2 = 1.666667163e-1f;  // c1
+        } else {
+            sfpi::vConstFloatPrgm1 = -0.6931471805599453f;  // -ln(2)
+            sfpi::vConstFloatPrgm2 = 1.666259766e-01f;      // c1
+        }
+    }
+
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat x) {
+        sfpi::vFloat y = _sfpu_sinh_<IS_FP32>(x);
+
+        if constexpr (!IS_FP32) {
             y = sfpi::convert<sfpi::vFloat16b>(y, sfpi::RoundMode::Nearest);
         }
 
-        sfpi::dst_reg[0] = y;
+        return y;
+    }
+};
+
+/**
+ * @brief Sinh of a Dest span in place.
+ *
+ * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
+ * @note Call @ref sinh_init before this.
+ */
+template <
+    bool APPROXIMATION_MODE,
+    bool is_fp32_dest_acc_en,
+    int ITERATIONS,
+    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+inline void calculate_sinh() {
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    for (int d = 0; d < ITERATIONS; d++) {
+        calculate_unary_operands<SinhMath<is_fp32_dest_acc_en>, 1 /*ITERATIONS*/>(Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
 
+/** @brief SrcS sinh op type; Sfpi only. */
+template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
+using SinhSrcs =
+    SrcsUnary<SinhMath<SrcsLayout<LAYOUT>::is_32bit>, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
+
 template <bool APPROXIMATION_MODE>
 void sine_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
-    // P2 and P3 of four-part Cody-Waite reduction by PI.
-    sfpi::vConstFloatPrgm0 = -0x1.51p-21f;
-    sfpi::vConstFloatPrgm1 = -0x1.0b4612p-33f;
-
-    sfpi::vConstFloatPrgm2 = FRAC_1_PI;
+    // The constants do not depend on the register width.
+    SineMath<false /*IS_FP32*/>::init_op();
 }
 
 template <bool APPROXIMATION_MODE>
 void cosine_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
-    // P2 and P3 of four-part Cody-Waite reduction by PI/2.
-    sfpi::vConstFloatPrgm0 = -0x1.51p-22f;
-    sfpi::vConstFloatPrgm1 = -0x1.0b4612p-34f;
-
-    sfpi::vConstFloatPrgm2 = FRAC_1_PI;
+    // The constants do not depend on the register width.
+    CosineMath<false /*IS_FP32*/>::init_op();
 }
 
 template <bool APPROXIMATION_MODE>
@@ -796,27 +1018,13 @@ void tangent_init() {
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
 void cosh_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
-    sfpi::vConstFloatPrgm0 = 1.442695f;  // log2(e) == 1 / ln(2)
-    if constexpr (is_fp32_dest_acc_en) {
-        sfpi::vConstFloatPrgm1 = -0.693145752f;   // -ln(2)_hi
-        sfpi::vConstFloatPrgm2 = 4.99999851e-1f;  // c2
-    } else {
-        sfpi::vConstFloatPrgm1 = -0.6931471805599453f;  // -ln(2)
-        sfpi::vConstFloatPrgm2 = 0.500122011f;          // c2
-    }
+    CoshMath<is_fp32_dest_acc_en>::init_op();
 }
 
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
 void sinh_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
-    sfpi::vConstFloatPrgm0 = 1.442695f;  // log2(e) == 1 / ln(2)
-    if constexpr (is_fp32_dest_acc_en) {
-        sfpi::vConstFloatPrgm1 = -0.693145752f;    // -ln(2)_hi
-        sfpi::vConstFloatPrgm2 = 1.666667163e-1f;  // c1
-    } else {
-        sfpi::vConstFloatPrgm1 = -0.6931471805599453f;  // -ln(2)
-        sfpi::vConstFloatPrgm2 = 1.666259766e-01f;      // c1
-    }
+    SinhMath<is_fp32_dest_acc_en>::init_op();
 }
 
 // Both dest modes run sfpu_atan_fp32, which reads its two lowest polynomial coefficients
@@ -824,8 +1032,7 @@ void sinh_init() {
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
 void atan_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
-    sfpi::vConstFloatPrgm1 = 0x1.999384p-3f;
-    sfpi::vConstFloatPrgm2 = -0x1.555552p-2f;
+    AtanMath<is_fp32_dest_acc_en>::init_op();
 }
 
 template <bool APPROXIMATION_MODE>
@@ -979,13 +1186,19 @@ inline constexpr bool acosh_bf16_whole_tile = false;
 // LOG1P_LARGE is the threshold past which x^2 - 1 == x^2 to working precision and
 // acosh(x) == ln(2x) to <1 ulp; using log1p(2x - 1) also dodges the x^2 overflow
 // that makes the classic form return +inf for x >= ~1.84e19.
-template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS>
-inline void calculate_acosh() {
-    constexpr float LOG1P_LARGE = 268435456.0f;  // 2^28
-    constexpr float LN2 = 0.6931471805599453f;
-    // SFPU microcode
-    for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat inp = sfpi::dst_reg[0];
+/** @brief Acosh math policy, shared by Dest and SrcS. */
+template <bool IS_FP32>
+struct AcoshMath {
+    using value_type = sfpi::vFloat;
+
+    static void init_op() {
+        // log1p owns the program registers.
+        log1p_init<false /*APPROXIMATION_MODE*/, false /*FAST_APPROX*/, IS_FP32>();
+    }
+
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat inp) {
+        constexpr float LOG1P_LARGE = 268435456.0f;  // 2^28
+        constexpr float LN2 = 0.6931471805599453f;
 
         // Build the log1p argument per region, clamping the out-of-domain lanes
         // (x < 1) to a safe value so the shared log1p runs over the whole vector.
@@ -999,14 +1212,14 @@ inline void calculate_acosh() {
         //                                                    x^2-1 cancellation)
         // The large region falls through the predicated block and keeps arg = x-1.
         sfpi::vFloat arg = inp - 1.0f;
-        v_if(inp < LOG1P_LARGE) { arg = arg + _sfpu_sqrt_ge0_<is_fp32_dest_acc_en>((inp + 1.0f) * arg); }
+        v_if(inp < LOG1P_LARGE) { arg = arg + _sfpu_sqrt_ge0_<IS_FP32>((inp + 1.0f) * arg); }
         v_endif;
 
         // [FIX] Pass arg directly to log1p. The prior code round-tripped through
         // dst_reg[0] (store arg, reload), but on Quasar that mid-kernel Dest
         // store->reload returns the STALE pre-store value, so log1p ran on the
         // original input instead of the reduced arg (acosh collapsed to ~ln(1+x)).
-        sfpi::vFloat res = calculate_log1p_fp32<is_fp32_dest_acc_en>(arg);
+        sfpi::vFloat res = calculate_log1p_fp32<IS_FP32>(arg);
         // Large region carries the extra ln(2) from acosh(x) ~= LN2 + ln(x).
         v_if(inp >= LOG1P_LARGE) { res = res + LN2; }
         v_endif;
@@ -1016,13 +1229,37 @@ inline void calculate_acosh() {
         v_elseif(inp < 1.0f) { res = std::numeric_limits<float>::quiet_NaN(); }
         v_endif;
 
-        if constexpr (!is_fp32_dest_acc_en) {
+        if constexpr (!IS_FP32) {
             res = sfpi::convert<sfpi::vFloat16b>(res, sfpi::RoundMode::Nearest);
         }
-        sfpi::dst_reg[0] = res;
+        return res;
+    }
+};
+
+/**
+ * @brief Acosh of a Dest span in place.
+ *
+ * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
+ * @note Call @ref init_inverse_hyperbolic before this.
+ */
+template <
+    bool APPROXIMATION_MODE,
+    bool is_fp32_dest_acc_en,
+    int ITERATIONS,
+    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+inline void calculate_acosh() {
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    // SFPU microcode
+    for (int d = 0; d < ITERATIONS; d++) {
+        calculate_unary_operands<AcoshMath<is_fp32_dest_acc_en>, 1 /*ITERATIONS*/>(Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
+
+/** @brief SrcS acosh op type; Sfpi only. */
+template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
+using AcoshSrcs =
+    SrcsUnary<AcoshMath<SrcsLayout<LAYOUT>::is_32bit>, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 // Whether BF16 DEST runs the generated asinh kernel as one call over the whole tile.
 inline constexpr bool asinh_bf16_whole_tile = false;
@@ -1038,12 +1275,20 @@ inline constexpr bool asinh_bf16_whole_tile = false;
 // so the log1p argument never loses precision through a subtract-1 cancellation;
 // the large region exits the x^2 regime entirely so |x| up to fp32 max no longer
 // overflows (the old x^2 + 1 produced +inf at ~1.84e19).
-template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS>
-inline void calculate_asinh() {
-    constexpr float LOG1P_LARGE = 268435456.0f;  // 2^28
-    constexpr float LN2 = 0.6931471805599453f;
-    // SFPU microcode
-    for (int d = 0; d < ITERATIONS; d++) {
+/** @brief Asinh math policy, shared by Dest and SrcS. */
+template <bool IS_FP32>
+struct AsinhMath {
+    using value_type = sfpi::vFloat;
+
+    static void init_op() {
+        // log1p owns the program registers.
+        log1p_init<false /*APPROXIMATION_MODE*/, false /*FAST_APPROX*/, IS_FP32>();
+    }
+
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat inp) {
+        constexpr float LOG1P_LARGE = 268435456.0f;  // 2^28
+        constexpr float LN2 = 0.6931471805599453f;
+
         // Keep only the original input live across the body (matching calculate_acosh,
         // which compiles within the SFPU reload budget). a = |x| and x2 = x*x are
         // recomputed inline rather than held in their own long-lived registers:
@@ -1053,7 +1298,6 @@ inline void calculate_asinh() {
         // Build the per-region log1p argument over |x|, clamp |x| < 0.75 lanes to a
         // safe value, run the shared log1p, then overwrite the |x| < 0.75 lanes with
         // the direct polynomial. Sign is restored from inp.
-        sfpi::vFloat inp = sfpi::dst_reg[0];
 
         // Mid/large region (|x| >= 0.75): asinh(|x|) = log1p(arg). The large
         // sub-region drops the x^2 term (LN2 + log1p(|x| - 1)) to dodge fp32
@@ -1065,14 +1309,14 @@ inline void calculate_asinh() {
         sfpi::vFloat arg = 0.0f;
         v_if(sfpi::abs(inp) >= LOG1P_LARGE) { arg = sfpi::abs(inp) - 1.0f; }
         v_elseif(sfpi::abs(inp) >= 0.75f) {
-            sfpi::vFloat root = _sfpu_sqrt_ge0_<is_fp32_dest_acc_en>(inp * inp + 1.0f);
-            arg = sfpi::abs(inp) + (inp * inp) * _sfpu_reciprocal_gt0_<is_fp32_dest_acc_en>(1.0f + root);
+            sfpi::vFloat root = _sfpu_sqrt_ge0_<IS_FP32>(inp * inp + 1.0f);
+            arg = sfpi::abs(inp) + (inp * inp) * _sfpu_reciprocal_gt0_<IS_FP32>(1.0f + root);
         }
         v_endif;
 
         // [FIX] Pass arg directly to log1p (see acosh): the Quasar mid-kernel Dest
         // store->reload returns the stale pre-store value.
-        sfpi::vFloat res = calculate_log1p_fp32<is_fp32_dest_acc_en>(arg);
+        sfpi::vFloat res = calculate_log1p_fp32<IS_FP32>(arg);
         v_if(sfpi::abs(inp) >= LOG1P_LARGE) { res = res + LN2; }
         v_endif;
 
@@ -1094,13 +1338,37 @@ inline void calculate_asinh() {
         // res is asinh(|x|) >= 0; restore the original sign.
         res = sfpi::copysgn(res, inp);
 
-        if constexpr (!is_fp32_dest_acc_en) {
+        if constexpr (!IS_FP32) {
             res = sfpi::convert<sfpi::vFloat16b>(res, sfpi::RoundMode::Nearest);
         }
-        sfpi::dst_reg[0] = res;
+        return res;
+    }
+};
+
+/**
+ * @brief Asinh of a Dest span in place.
+ *
+ * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
+ * @note Call @ref init_inverse_hyperbolic before this.
+ */
+template <
+    bool APPROXIMATION_MODE,
+    bool is_fp32_dest_acc_en,
+    int ITERATIONS,
+    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+inline void calculate_asinh() {
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    // SFPU microcode
+    for (int d = 0; d < ITERATIONS; d++) {
+        calculate_unary_operands<AsinhMath<is_fp32_dest_acc_en>, 1 /*ITERATIONS*/>(Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
+
+/** @brief SrcS asinh op type; Sfpi only. */
+template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
+using AsinhSrcs =
+    SrcsUnary<AsinhMath<SrcsLayout<LAYOUT>::is_32bit>, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 // atanh(x) = 0.5 * log((1 + x) / (1 - x)), reformulated as
 // 0.5 * log1p(2 * x / (1 - x)) to remove the cancellation at x -> 0 and the
@@ -1110,11 +1378,17 @@ inline void calculate_asinh() {
 //   else      -> sign(x) * 0.5 * log1p(2 * a / (1 - a)),  a = |x|
 // Working with a = |x| keeps 1 - a positive (away from 0 except at the |x| == 1
 // boundary, handled separately), and the sign is restored at the end.
-template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS>
-inline void calculate_atanh() {
-    // SFPU microcode
-    for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat inp = sfpi::dst_reg[0];
+/** @brief Atanh math policy, shared by Dest and SrcS. */
+template <bool IS_FP32>
+struct AtanhMath {
+    using value_type = sfpi::vFloat;
+
+    static void init_op() {
+        // log1p owns the program registers; the reciprocal used is self-contained.
+        log1p_init<false /*APPROXIMATION_MODE*/, false /*FAST_APPROX*/, IS_FP32>();
+    }
+
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat inp) {
         sfpi::vFloat a = sfpi::abs(inp);
 
         // Clamp |x| >= 1 lanes to 0 so the interior formula stays finite there;
@@ -1127,9 +1401,9 @@ inline void calculate_atanh() {
         sfpi::vFloat den = 1.0f - a;
         // [FIX] Pass arg directly to log1p (see acosh): the Quasar mid-kernel Dest
         // store->reload returns the stale pre-store value.
-        sfpi::vFloat arg = (a + a) * _sfpu_reciprocal_gt0_<is_fp32_dest_acc_en>(den);
+        sfpi::vFloat arg = (a + a) * _sfpu_reciprocal_gt0_<IS_FP32>(den);
 
-        sfpi::vFloat res = calculate_log1p_fp32<is_fp32_dest_acc_en>(arg);
+        sfpi::vFloat res = calculate_log1p_fp32<IS_FP32>(arg);
         res = sfpi::copysgn(0.5f * res, inp);
 
         // Boundary fix-ups: |x| == 1 -> +/-inf, |x| > 1 -> NaN. abs(inp) is
@@ -1142,13 +1416,37 @@ inline void calculate_atanh() {
         }
         v_endif;
 
-        if constexpr (!is_fp32_dest_acc_en) {
+        if constexpr (!IS_FP32) {
             res = sfpi::convert<sfpi::vFloat16b>(res, sfpi::RoundMode::Nearest);
         }
-        sfpi::dst_reg[0] = res;
+        return res;
+    }
+};
+
+/**
+ * @brief Atanh of a Dest span in place.
+ *
+ * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
+ * @note Call @ref init_atanh before this.
+ */
+template <
+    bool APPROXIMATION_MODE,
+    bool is_fp32_dest_acc_en,
+    int ITERATIONS,
+    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+inline void calculate_atanh() {
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    // SFPU microcode
+    for (int d = 0; d < ITERATIONS; d++) {
+        calculate_unary_operands<AtanhMath<is_fp32_dest_acc_en>, 1 /*ITERATIONS*/>(Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
+
+/** @brief SrcS atanh op type; Sfpi only. */
+template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
+using AtanhSrcs =
+    SrcsUnary<AtanhMath<SrcsLayout<LAYOUT>::is_32bit>, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
 void init_inverse_hyperbolic() {
@@ -1162,9 +1460,7 @@ void init_inverse_hyperbolic() {
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
 void init_atanh() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
-    // atanh routes through calculate_log1p_fp32; the reciprocal it uses is the
-    // self-contained _sfpu_reciprocal_gt0_, so log1p owns the program registers.
-    log1p_init<APPROXIMATION_MODE, false, is_fp32_dest_acc_en>();
+    AtanhMath<is_fp32_dest_acc_en>::init_op();
 }
 
 // Single entry points for the trigonometry / inverse-hyperbolic family, matching

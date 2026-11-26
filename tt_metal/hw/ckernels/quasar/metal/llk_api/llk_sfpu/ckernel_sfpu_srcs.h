@@ -57,6 +57,16 @@ struct SrcsLayout {
                                                                                : p_sfpu::sfpmem::FP16B;
 };
 
+namespace detail {
+
+// MATH::init_op(): programs the constants apply() reads. False when the math policy has none.
+template <typename MATH, typename = void>
+inline constexpr bool has_init_op = false;
+template <typename MATH>
+inline constexpr bool has_init_op<MATH, std::void_t<decltype(&MATH::init_op)>> = true;
+
+}  // namespace detail
+
 /**
  * @brief CRTP base for unary SrcS ops; Op supplies calculate().
  *
@@ -90,6 +100,12 @@ struct SrcsUnary {
 template <typename MATH, sfpi::DataLayout LAYOUT>
 struct SrcsUnary<MATH, LAYOUT, SfpuImpl::Sfpi> : SfpuSrcsUnaryOp<SrcsUnary<MATH, LAYOUT, SfpuImpl::Sfpi>> {
     using Layout = SrcsLayout<LAYOUT>;
+
+    static void init_op() {
+        if constexpr (detail::has_init_op<MATH>) {
+            MATH::init_op();
+        }
+    }
 
     sfpi_inline static void calculate() {
         using Operand = SfpuOperand<SfpuReg::SrcS, SfpiFormat<LAYOUT, typename Layout::value_type>>;
@@ -131,6 +147,12 @@ struct SrcsBinary {
 template <typename MATH, sfpi::DataLayout LAYOUT>
 struct SrcsBinary<MATH, LAYOUT, SfpuImpl::Sfpi> : SfpuSrcsBinaryOp<SrcsBinary<MATH, LAYOUT, SfpuImpl::Sfpi>> {
     using Layout = SrcsLayout<LAYOUT>;
+
+    static void init_op() {
+        if constexpr (detail::has_init_op<MATH>) {
+            MATH::init_op();
+        }
+    }
 
     sfpi_inline static void calculate() {
         using Operand = SfpuOperand<SfpuReg::SrcS, SfpiFormat<LAYOUT, typename Layout::value_type>>;

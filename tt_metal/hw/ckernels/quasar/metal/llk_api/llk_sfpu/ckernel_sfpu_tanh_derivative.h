@@ -7,7 +7,9 @@
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "ckernel_sfpu_exp.h"
+#include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_polyval.h"
+#include "ckernel_sfpu_srcs.h"
 #include "cmath_common.h"
 #include "sfpi.h"
 
@@ -131,10 +133,15 @@ constexpr float SECH2_POLY_C10 = 6.33840343077387569082e-02f;
 constexpr float CORE_REGION_LIMIT = 3.0f;   // Polynomial ↔ exp boundary
 constexpr float TAIL_REGION_LIMIT = 45.0f;  // Exp ↔ zero saturation boundary
 
-template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
-inline void calculate_tanh_derivative_sech2() {
-    for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat val = sfpi::dst_reg[0];
+/**
+ * @brief Tanh derivative (sech^2) math policy, shared by Dest and SrcS.
+ *
+ * @tparam IS_FP32: 32-bit register; false rounds the result to bfloat16.
+ */
+template <bool IS_FP32>
+struct TanhDerivativeMath {
+    using value_type = sfpi::vFloat;
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat val) {
         sfpi::vFloat result = 0.0f;
 
         // sech²(x) is an even function: sech²(-x) = sech²(x)
@@ -168,14 +175,38 @@ inline void calculate_tanh_derivative_sech2() {
         v_endif;
 
         // Explicit RNE rounding for BF16 output — SFPSTORE truncates toward zero by default.
-        if constexpr (!is_fp32_dest_acc_en) {
+        if constexpr (!IS_FP32) {
             result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
         }
 
-        sfpi::dst_reg[0] = result;
+        return result;
+    }
+};
+
+/**
+ * @brief Tanh derivative of a Dest span in place.
+ *
+ * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
+ */
+template <
+    bool APPROXIMATION_MODE,
+    bool is_fp32_dest_acc_en,
+    int ITERATIONS = 8,
+    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+inline void calculate_tanh_derivative_sech2() {
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    for (int d = 0; d < ITERATIONS; d++) {
+        calculate_unary_operands<TanhDerivativeMath<is_fp32_dest_acc_en>, 1 /*ITERATIONS*/>(Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
+
+/** @brief SrcS tanh derivative op type; Sfpi only. */
+template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
+using TanhDerivativeSrcs = SrcsUnary<
+    TanhDerivativeMath<SrcsLayout<LAYOUT>::is_32bit>,
+    LAYOUT,
+    resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 template <bool APPROXIMATION_MODE>
 inline void tanh_derivative_sech2_init() {
