@@ -1,0 +1,103 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""``engine.Engine`` on the device: the six operations of the serving loop on
+``fused/model/prefill_decode_model.py`` ``PrefillDecodeModel(pool_frames=)`` (the prefill stack in a workbench, the
+fused decode model on a pool of frames through frame tables).
+
+    engine = BoardEngine.open(layers=78, max_positions=262144, pool_frames="auto", ...)   # on the thread that owns the device
+    sched = Scheduler(cfg, engine, eos_id=...)       # the store's size and the longest context come from the engine
+    ...
+    engine.close()                                   # the same thread
+
+Every operation returns after the device has finished it. Nothing here imports ttnn before ``open`` (the serving
+loop's modules stay importable without it).
+"""
+
+from __future__ import annotations
+
+import time
+from typing import Sequence
+
+
+class BoardEngine:
+    def __init__(self, model):
+        """model: a PrefillDecodeModel in the workbench + pool form."""
+        assert getattr(model, "pooled", False), "PrefillDecodeModel(pool_frames=): the workbench + pool form"
+        self.model = model
+        self.rows, self.chunk = model.rows, model.prefill_chunk
+        self.pool_frames = model.pool_frames  # frames of 8,192 positions the store manages
+        self.bench_frames = model.bench_frames
+        self.max_context = model.max_positions  # prompt + output of one conversation
+        self.busy_s = {"prefill": 0.0, "decode": 0.0, "copy": 0.0, "tables": 0.0}
+        self.count = {
+            "prefill": 0, "decode": 0, "copy_in": 0, "copy_out": 0, "copy_pool": 0, "tables": 0, "tables_skipped": 0,
+        }  # fmt: skip
+        self.frames_copied = 0
+        self.late_s = 0.0
+        self.last = {}  # operation -> seconds of its last call
+        self._written = [[] for _ in range(self.rows)]  # the rows' frames as the device's tables hold them
+        self.tables_written = None
+
+    @classmethod
+    def open(cls, **kwargs) -> "BoardEngine":
+        """Open the mesh and build the model (PrefillDecodeModel.open's arguments; pool_frames defaults to "auto")."""
+        from models.experimental.hy4_preview.fused.model.prefill_decode_model import PrefillDecodeModel
+
+        kwargs.setdefault("pool_frames", "auto")
+        return cls(PrefillDecodeModel.open(**kwargs))
+
+    def close(self) -> None:
+        self.model.close()
+
+    def _spent(self, kind: str, name: str, t0: float) -> None:
+        seconds = time.perf_counter() - t0
+        self.busy_s[kind] += seconds
+        self.count[name] += 1
+        self.last[name] = seconds
+
+    # ---- the six operations --------------------------------------------------------------------------------------
+    def copy_in(self, pairs: Sequence[tuple]) -> None:
+        t0 = time.perf_counter()
+        self.model.copy_in(pairs)
+        self.frames_copied += len(pairs)
+        self._spent("copy", "copy_in", t0)
+
+    def copy_out(self, pairs: Sequence[tuple]) -> None:
+        t0 = time.perf_counter()
+        self.model.copy_out(pairs)
+        self.frames_copied += len(pairs)
+        self._spent("copy", "copy_out", t0)
+
+    def copy_pool(self, pairs: Sequence[tuple]) -> None:
+        t0 = time.perf_counter()
+        self.model.copy_pool(pairs)
+        self.frames_copied += len(pairs)
+        self._spent("copy", "copy_pool", t0)
+
+    def prefill_pass(self, start: int, end: int, ids) -> None:
+        t0 = time.perf_counter()
+        self.model.prefill_bench(ids, start, end)
+        self._spent("prefill", "prefill", t0)
+
+    def write_tables(self, tables: dict) -> None:
+        """``KvStore.tables()``: its "frames" (per decode row the conversation's pool frames) become the device's
+        tables. A row that lost its conversation keeps its old table on the device until the next write that binds
+        a row: it idles, and an idle row neither reads nor appends."""
+        frames = [list(f) for f in tables["frames"]]
+        assert len(frames) == self.rows
+        self.tables_written = tables
+        if all(not new or new == old for new, old in zip(frames, self._written)):
+            self.count["tables_skipped"] += 1
+            return
+        t0 = time.perf_counter()
+        self.model.set_tables(frames)
+        self._written = frames
+        self._spent("tables", "tables", t0)
+
+    def decode_pass(self, steps: Sequence[tuple]) -> list:
+        assert 0 < len(steps) <= self.rows
+        t0 = time.perf_counter()
+        out = self.model.decode(steps)
+        self._spent("decode", "decode", t0)
+        return out

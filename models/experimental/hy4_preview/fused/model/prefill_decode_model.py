@@ -30,6 +30,28 @@ inside ``prefill``: the caller never sees a state in which a step may not run.
 
 What a row holds after the warm-up: token 0's rows at positions 0 and 1, which the first prefill pass or step of a
 conversation overwrites.
+
+The workbench + pool form (``pool_frames=``; fused/kv_store, fused/serve/RESULTS.md section 5): the stack's caches are
+ONE user slot of max_positions positions, the WORKBENCH, in which every prefill pass runs; every conversation lives in
+a POOL of frames of 8,192 positions (two tensors of ours: the latent rows frame-major, the index keys 8 slots of
+max_positions, which is what Stack.set_indexer takes; kv_store/frames.py Store), and the decode model reads and
+appends pool frames through the rows' frame tables (DecodeModel(tables=True)). The interface is then
+
+    model.copy_in(pairs)                 [(pool frame, workbench frame)]: a conversation's prefix into the workbench
+    model.prefill_bench(ids, start, end) ONE pass of the stack in the workbench (then the restore trace)
+    model.copy_out(pairs)                [(workbench frame, pool frame)]: the frames the passes wrote
+    model.copy_pool(pairs)               [(pool frame, pool frame)]
+    model.set_tables(frames)             per decode row the pool frames of its conversation, in order
+    model.decode(steps)                  [(row, token, position)] -> the next token of each
+
+each one atomic use of the device (it returns after the device has finished). Start-up order in this form: a. as above
+with one user; b. the ballast; b2. the pool allocated (pool_frames="auto": what is free less the pass's work area);
+c. the stack's capture; d. as above on the pool, then the three copies (a KvCopy program a kind, launched once and
+captured as one trace a copy). The copies are compiled with every L1 tensor of the decode step allocated, so their
+circular buffers end below the lowest of them (the dispatcher's check at compile, asserted here once more): they
+write none of the step's L1 and need no restore. The frame tables are L1 tensors the stack's programs do write over:
+they are marked "per step" (the restore leaves them alone, its image never goes stale by a binding) and written
+again before the first decode pass after a prefill pass.
 """
 
 from __future__ import annotations
@@ -40,6 +62,8 @@ from loguru import logger
 
 import ttnn
 from models.experimental.hy4_preview.fused.common import tracing
+from models.experimental.hy4_preview.fused.kv_store import device as kv_device
+from models.experimental.hy4_preview.fused.kv_store import frames as kv_frames
 from models.experimental.hy4_preview.fused.model import reserve as RS
 from models.experimental.hy4_preview.fused.model.decode_model import MESH, DecodeModel
 from models.experimental.hy4_preview.fused.model.program import ROWS, is_mock
@@ -59,6 +83,9 @@ PREFILL_WORK_MB = {6: 256, 78: 960}
 SHARED_WORK_MB = 400
 # DRAM a chip a shared layer's gate | up tensor takes outside the decode range (116,785,536 B)
 SHARED_GATE_UP_MB = 112
+# pool_frames="auto": DRAM a chip left free beyond the pass's work area (the stack's per-pass input tensors and whatever
+# the allocator cannot use)
+POOL_MARGIN_MB = {6: 64, 78: 128}
 
 
 class PrefillDecodeModel:
@@ -80,8 +107,14 @@ class PrefillDecodeModel:
         check_every=64,
         stores=None,
         shared_layers=(),
+        pool_frames=None,
     ):
-        """shared_layers: MoE layers whose routed experts exist ONCE: their gate | up tensor (fused/moe/prepare.py
+        """pool_frames: None: every row's conversation in place in the stack's caches (8 rows of max_positions).
+        A number or "auto": the workbench + pool form (the module docstring): the stack's caches are one slot of
+        max_positions positions, the pool has that many frames of 8,192 positions ("auto": what the DRAM has free
+        beside the stack, the decode range and a pass's work area; at most 8 x max_positions / 8,192: the key store's
+        frames), and max_positions is the longest conversation (the scan's stripe rows).
+        shared_layers: MoE layers whose routed experts exist ONCE: their gate | up tensor (fused/moe/prepare.py
         format 2, under HY4_MOE_SHARED) is loaded first, the stack reads it through per-expert views (its MoE of
         that layer runs sliced: tt/hy4/shared_experts.py) and the decode model streams the same tensor. Every MoE
         layer of the decode side is then in the shared order (expert_order="shared"); experts tp8g4 only.
@@ -93,6 +126,11 @@ class PrefillDecodeModel:
         self.mesh, self.layers = mesh_device, int(layers)
         self.bridge = self.reserve = self.pf = self.restore = self.restore_trace = self.dm = None
         self.passes, self.prefill_s, self.restore_s = 0, 0.0, 0.0
+        self.pooled = pool_frames is not None
+        self.bench = self.pool = self.copies = None
+        self.pool_frames = self.bench_frames = 0
+        self._tables_stale = False
+        self.copy_s, self.copy_frames, self.table_s, self.table_writes = 0.0, 0, 0.0, 0
         self.shared_layers = sorted(int(n) for n in shared_layers)
         self.shared = {}  # layer -> {"gate_up": tensor, "down": the stack's own down slices}
         assert all(0 < n < self.layers for n in self.shared_layers), (self.shared_layers, self.layers)
@@ -111,7 +149,7 @@ class PrefillDecodeModel:
                 self.bridge = pb.PrefillBridge(
                     mesh_device,
                     num_layers=self.layers,
-                    num_users=ROWS,
+                    num_users=1 if self.pooled else ROWS,
                     max_seq_len=int(max_positions),
                     use_trace=True,
                     layout=prefill_layout,
@@ -123,9 +161,16 @@ class PrefillDecodeModel:
                 stores = (self.bridge.kv_caches.kvpe.storage, self.bridge.kv_caches.index)
             t_stack = time.perf_counter() - t0
             self.reserve = RS.DramReserve(mesh_device, reserve // banks)
+            need = PREFILL_WORK_MB.get(self.layers, 960) + (SHARED_WORK_MB if self.shared_layers else 0)
+            if self.pooled:
+                stores = self._make_pool(stores, int(max_positions), pool_frames, need)
             if not is_mock():
-                free, need = RS.dram_view(mesh_device)["free"] * banks >> 20, PREFILL_WORK_MB.get(self.layers, 960)
-                need += SHARED_WORK_MB if self.shared_layers else 0
+                view = RS.dram_view(mesh_device)
+                free = view["free"] * banks >> 20
+                assert not self.pooled or view["largest"] * banks >> 20 >= need, (
+                    f"the largest free DRAM block is {view['largest'] * banks >> 20} MB a chip beside the pool; a "
+                    f"prefill pass works in {need} MB: fewer pool frames"
+                )
                 assert free >= need, (
                     f"{free} MB of DRAM a chip is free beside the stack ({max_positions} positions a row) and a "
                     f"{reserve >> 20} MB range; a prefill pass works in {need} MB: fewer positions or a smaller range"
@@ -149,6 +194,7 @@ class PrefillDecodeModel:
                 append="truncate",
                 latent_scale=LATENT_SCALE,
                 stores=stores,
+                tables=self.pooled,
                 **(
                     dict(expert_order="shared", shared_streams={n: t["gate_up"] for n, t in self.shared.items()})
                     if self.shared_layers
@@ -159,6 +205,8 @@ class PrefillDecodeModel:
             # the warm-up inside the range: pass 1 compiles the step; the restore program; pass 2 is the step's capture
             dm.step([0] * ROWS, [0] * ROWS)
             self._mark_per_step([0] * ROWS, [1] * ROWS)
+            if self.pooled:  # (the frame tables: written again after every prefill pass, not the restore's)
+                dm.st.hw.mark_per_step(*dm.table_tensors())
             self.restore = dm.st.make_restore()
             self.restore.launch()  # (compiled here, before the step's capture; the step is at rest: it changes nothing)
             ttnn.synchronize_device(mesh_device)
@@ -166,12 +214,23 @@ class PrefillDecodeModel:
                 self.restore_trace, _ = tracing.capture(mesh_device, self.restore.launch)
                 ttnn.synchronize_device(mesh_device)
             dm.step([0] * ROWS, [1] * ROWS)
+            if self.pooled:
+                self._make_copies()
+                dm.set_tables([None] * ROWS)  # (no row has a conversation: every table unmapped)
             used, outside = self.reserve.close(before)
             assert not outside, f"DRAM tensors of the decode side outside the reserved range: {outside}"
             status = {} if is_mock() else dm.status()
             assert not status, f"the warm-up left a status: {str(status)[:600]}"
             for r in range(ROWS):
                 dm.reset_row(r)
+            if self.pooled:
+                logger.info(
+                    f"HY4_PDM workbench + pool: workbench {self.bench_frames} frames ({self.bench_frames * kv_frames.FRAME_TOKENS} "
+                    f"positions), pool {self.pool_frames} frames ({self.pool_frames * kv_frames.FRAME_TOKENS} positions; latent "
+                    f"store {self.pool[0][1].slots} x {self.pool[0][1].cap}, key store {self.pool[1][1].slots} x {self.pool[1][1].cap}: "
+                    f"{sum(st.bytes_per_chip() for _, st in self.pool) >> 20} MB a chip), the longest conversation "
+                    f"{self.max_positions} positions; copies: {self.copy_summary}"
+                )
             logger.info(
                 f"HY4_PDM PrefillDecodeModel: {self.layers} layers, {self.max_positions} positions a row, prefill stack "
                 f"{prefill_layout} built in {t_stack:.0f} s, decode model and both captures in {time.perf_counter() - t1:.0f} s "
@@ -220,6 +279,176 @@ class PrefillDecodeModel:
             if e.writes != before.get(a):
                 e.per_step = True
 
+    # ------------------------------------------------------------------------------------------ workbench + pool
+    def _kinds(self):
+        from models.experimental.hy4_preview.fused.projections import prepare as PP
+
+        full = sum(PP.is_full(n) for n in range(self.layers))
+        lat = kv_frames.Kind(
+            "latent", self.layers, kv_frames.LATENT.width, kv_frames.LATENT.shard_bytes, kv_frames.LATENT.row_stride
+        )
+        return lat, kv_frames.Kind("index", full, kv_frames.INDEX.width, kv_frames.INDEX.shard_bytes, 0)
+
+    def _make_pool(self, bench, max_positions, pool_frames, need_mb):
+        """The pool's two tensors, allocated before the stack's capture (so that no temporary of the capture lies
+        in them) and after the ballast. bench: the stack's two cache tensors (one user slot). Returns the pool
+        tensors (the decode model's stores)."""
+        mesh = self.mesh
+        banks = RS.dram_view(mesh)["banks"]
+        lat, idx = self._kinds()
+        frames = -(-max_positions // kv_frames.FRAME_TOKENS)
+        self.bench = [(t, kv_frames.Store.of(kind, tuple(t.shape))) for t, kind in zip(bench, (lat, idx))]
+        assert all((st.slots, st.cap) == (1, frames) for _, st in self.bench), (
+            f"the workbench is one user slot of {frames} frames: {[tuple(t.shape) for t in bench]}"
+        )
+        self.bench_frames = frames
+        keys = kv_frames.Store(idx, ROWS, frames)  # (8 slots of max_positions: Stack.set_indexer's shape)
+        if pool_frames == "auto":
+            view = RS.dram_view(mesh)
+            margin = POOL_MARGIN_MB.get(self.layers, 128)
+            room = min(view["free"] * banks - (need_mb + margin << 20), view["largest"] * banks) - keys.bytes_per_chip()
+            pool_frames = min(room // lat.frame_bytes_per_chip, keys.frames)
+            assert pool_frames >= ROWS, (
+                f"{view['free'] * banks >> 20} MB of DRAM a chip free beside the stack and the decode range: no room "
+                f"for a pool beside a pass's {need_mb} MB and the key store's {keys.bytes_per_chip() >> 20} MB"
+            )
+        pool_frames = int(pool_frames)
+        assert 0 < pool_frames <= keys.frames, (
+            f"{pool_frames} pool frames: the key store has 8 x {frames} = {keys.frames} (8 slots of the longest conversation)"
+        )
+        latent = kv_frames.Store(lat, pool_frames, 1)  # (frame-major: a frame a slot)
+        self.pool = [
+            (kv_device.allocate(mesh, latent.geometry, latent.slots), latent),
+            (kv_device.allocate(mesh, keys.geometry, keys.slots), keys),
+        ]
+        self.pool_frames = pool_frames
+        ttnn.synchronize_device(mesh)
+        logger.info(
+            f"HY4_PDM pool allocated: {pool_frames} frames (latent {latent.bytes_per_chip() >> 20} MB, keys "
+            f"{keys.bytes_per_chip() >> 20} MB a chip); DRAM a chip {pb.dram(mesh)}"
+        )
+        return self.pool[0][0], self.pool[1][0]
+
+    def _make_copies(self):
+        """The three copies, each a KvCopy program a kind (a kind's frame numbers are its own tensor's: Store.number),
+        launched once with an empty plan and captured as ONE trace a copy. After the decode step's L1 tensors exist:
+        the dispatcher refuses a program whose circular buffers reach an allocated L1 tensor, so a copy that compiles
+        here writes none of them (asserted below from the buffers' sizes as well)."""
+        from models.experimental.hy4_preview.fused.kv_store.copy import KvCopy
+
+        mesh = self.mesh
+        self.copies, sizes = {}, {}
+        for name, (src, dst) in (
+            ("in", (self.pool, self.bench)),
+            ("out", (self.bench, self.pool)),
+            ("pool", (self.pool, self.pool)),
+        ):
+            ops = []
+            for (s_t, s_st), (d_t, d_st) in zip(src, dst):
+                op = KvCopy(mesh, [(s_t, s_st.geometry, d_t, d_st.geometry)])
+                op.check(s_st.slots, d_st.slots)
+                op.set_pairs([])
+                op.compile() if is_mock() else op()
+                ops.append(op)
+                # (its buffers: two plan pages, depth + write_batch packets of the kind)
+                sizes[name] = max(
+                    sizes.get(name, 0),
+                    2 * 4 * 512 + (op.depth + op.write_batch) * (s_st.kind.shard_bytes // op.packets(s_st.kind)),
+                )
+            ttnn.synchronize_device(mesh)
+            trace = None
+            if not is_mock():
+                trace, _ = tracing.capture(mesh, lambda ops=ops: [op() for op in ops])
+                ttnn.synchronize_device(mesh)
+            self.copies[name] = (ops, trace, [st for _, st in src], [st for _, st in dst])
+        lowest = min((a for (kind, a) in RS.buffers(mesh, "L1")), default=None)
+        self.copy_summary = (
+            f"3 traces of 2 programs; a copy's circular buffers take at most {max(sizes.values())} B of a copier core's "
+            f"L1 from its start, the lowest L1 tensor is at {lowest}"
+        )
+
+    def _copy(self, name, pairs) -> None:
+        assert self.pooled, "PrefillDecodeModel(pool_frames=)"
+        from models.experimental.hy4_preview.fused.kv_store.copy import MAX_PAIRS
+
+        ops, trace, src, dst = self.copies[name]
+        pairs = [(int(a), int(b)) for a, b in pairs]
+        t0 = time.perf_counter()
+        for first in range(0, len(pairs), MAX_PAIRS):
+            part = pairs[first : first + MAX_PAIRS]
+            for op, s_st, d_st in zip(ops, src, dst):
+                op.set_pairs([(s_st.number(a), d_st.number(b)) for a, b in part])
+            if not is_mock():
+                ttnn.execute_trace(self.mesh, trace, cq_id=0, blocking=False)
+                ttnn.synchronize_device(self.mesh)
+        self.copy_s += time.perf_counter() - t0
+        self.copy_frames += len(pairs)
+
+    def copy_in(self, pairs) -> None:
+        """[(pool frame, workbench frame)]: frames of the pool into the workbench (a conversation's prefix before a
+        pass that starts above 0)."""
+        self._copy("in", pairs)
+
+    def copy_out(self, pairs) -> None:
+        """[(workbench frame, pool frame)]: the frames the passes wrote, into the conversation's pool frames. None
+        of them may be in the table of a row that decodes meanwhile (nothing decodes meanwhile: one device)."""
+        self._copy("out", pairs)
+
+    def copy_pool(self, pairs) -> None:
+        """[(pool frame, pool frame)]: inside the pool (a fork); no frame both read and written."""
+        self._copy("pool", pairs)
+
+    def prefill_bench(self, ids, start: int, end: int) -> None:
+        """ONE pass of the prefill stack in the workbench: tokens ids[start:end] at positions [start, end); start a
+        multiple of prefill_grid, 0 < end - start <= prefill_chunk; the workbench holds [0, start) of the same
+        conversation (earlier passes, or copy_in). Then the restore trace: the decode step may run."""
+        assert self.pooled, "PrefillDecodeModel(pool_frames=)"
+        assert start % self.prefill_grid == 0 and 0 < end - start <= self.prefill_chunk, (start, end)
+        assert end <= len(ids) and end <= self.bench_frames * kv_frames.FRAME_TOKENS, (end, len(ids), self.bench_frames)
+        if is_mock():
+            return
+        t0 = time.perf_counter()
+        self.pf(0, start, end, ids)
+        t1 = time.perf_counter()
+        assert not self.restore.stale(), "the restore image is stale: a stored L1 tensor was written since it was made"
+        ttnn.execute_trace(self.mesh, self.restore_trace, cq_id=0, blocking=False)
+        ttnn.synchronize_device(self.mesh)
+        t2 = time.perf_counter()
+        self.passes, self.prefill_s, self.restore_s = (
+            self.passes + 1,
+            self.prefill_s + t1 - t0,
+            self.restore_s + t2 - t1,
+        )
+        self._tables_stale = True  # (the stack's programs write over the L1 the tables are in)
+
+    def set_tables(self, frames) -> None:
+        """frames[r]: the pool frames of decode row r's conversation in order; None or []: no conversation."""
+        assert self.pooled, "PrefillDecodeModel(pool_frames=)"
+        self.table_s += self.dm.set_tables(frames)
+        self.table_writes += 1
+        self._tables_stale = False
+
+    def decode(self, steps, want_logits: bool = False):
+        """One decode pass. steps: (row, input token, position) of the active rows, a row at most once; the row's
+        conversation is the one set_tables bound it to, and it holds positions [0, position) (the pass writes row
+        ``position`` of every layer into the pool). Returns the next token of each step, in order (with
+        want_logits: also the pass's logits [8, vocab], by row)."""
+        assert self.pooled, "PrefillDecodeModel(pool_frames=)"
+        if self._tables_stale:
+            self.table_s += self.dm.rewrite_tables()
+            self.table_writes += 1
+            self._tables_stale = False
+        tokens, positions = [None] * ROWS, [0] * ROWS
+        for row, token, position in steps:
+            assert tokens[row] is None, f"row {row} twice in one pass"
+            if self.dm.next_position(row) != int(position):
+                self.dm.bind_row(row, int(position))
+            tokens[row], positions[row] = int(token), int(position)
+        out = self.dm.step(tokens, positions, want_logits)
+        ids, logits = out if want_logits else (out, None)
+        ids = [ids[row] for row, _, _ in steps]
+        return (ids, logits) if want_logits else ids
+
     # ------------------------------------------------------------------------------------------ the interface
     def reset_row(self, row: int, keep: int = 0) -> None:
         self.dm.reset_row(row, keep)
@@ -232,6 +461,7 @@ class PrefillDecodeModel:
         multiple of prefill_grid, 0 < end - start <= prefill_chunk, and the row holds ids[:start] at positions
         [0, start) already. No row decodes meanwhile. Afterwards the row holds [0, end) and its next position is
         ``end``; the decode step's L1 state is restored."""
+        assert not self.pooled, "the workbench + pool form: prefill_bench"
         assert 0 <= row < ROWS, row
         assert start % self.prefill_grid == 0 and 0 < end - start <= self.prefill_chunk, (start, end)
         assert end <= len(ids) and end < self.max_positions, (end, len(ids), self.max_positions)
@@ -311,6 +541,9 @@ class PrefillDecodeModel:
         from models.experimental.hy4_preview.fused.model import hostwrites
 
         steps = []
+        for _, trace, _, _ in (self.copies or {}).values():
+            if trace is not None:
+                steps.append(lambda trace=trace: ttnn.release_trace(self.mesh, trace))
         if self.restore_trace is not None:
             steps.append(lambda: ttnn.release_trace(self.mesh, self.restore_trace))
         if self.dm is not None:
@@ -328,13 +561,20 @@ class PrefillDecodeModel:
             self.shared = {}
 
         steps.append(free_shared)
+
+        def free_pool():
+            for tensor, _ in self.pool or []:
+                ttnn.deallocate(tensor)
+            self.pool = None
+
+        steps.append(free_pool)
         errors = []
         for step in steps:
             try:
                 step()
             except Exception as error:  # (keep going: a half-released model must not stop the mesh from closing)
                 errors.append(f"{getattr(step, '__name__', 'step')}: {error}")
-        self.restore_trace = self.dm = self.reserve = self.bridge = None
+        self.restore_trace = self.dm = self.reserve = self.bridge = self.copies = None
         if getattr(self, "_opened", False):
             self._opened = False
             for submesh in self.mesh.get_submeshes():
