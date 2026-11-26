@@ -28,6 +28,15 @@
 #define HY4_SPIN_LIMIT 10000000u
 #endif
 
+// Probe "trail" (program.py; HY4_TRAIL: the L1 address of 16 host-zeroed words on every core): a data-movement RISC
+// leaves where it is by a plain local store, for a dump of L1 after a launch that did not end. Words 0..3 the
+// BRISC's (0: its last mark), 4..7 the NCRISC's (4: its last mark). Never used from a compute thread.
+#ifdef HY4_TRAIL
+#define HY4_MARK(word, value) (*reinterpret_cast<volatile uint32_t*>(HY4_TRAIL + 4 * (word)) = (value))
+#else
+#define HY4_MARK(word, value)
+#endif
+
 namespace hy4moe {
 
 // Hand-over words: 16 uint32 per core in a host-zeroed L1 buffer at the same address on every core (HY4_SYNC, a

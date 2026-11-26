@@ -1,0 +1,108 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The routing weights of a row's picks, for the router cores that finish a row themselves (router_writer.cpp
+// ROUTER_ROWS): the arithmetic of hub_router.cpp step 3, statement for statement, so that a row finished here has
+// the bits the hub would have given it.
+
+#pragma once
+
+#include <stdint.h>
+
+#include "moe_dm.hpp"
+
+namespace hy4moe {
+
+// value v * 2^-frac -> BF16 bits, round to nearest (hub_router.cpp to_bf16)
+inline uint16_t pick_to_bf16(uint64_t v, int32_t frac) {
+    if (v == 0) {
+        return 0;
+    }
+    int32_t msb = 63 - __builtin_clzll(v);
+    const int32_t shift = msb - 7;
+    uint32_t m =
+        shift > 0 ? static_cast<uint32_t>((v + (1ull << (shift - 1))) >> shift) : static_cast<uint32_t>(v << -shift);
+    if (m >= 0x100) {
+        m >>= 1;
+        msb += 1;
+    }
+    return static_cast<uint16_t>(((127 + msb - frac) << 7) | (m & 0x7F));
+}
+
+// weights[j] = score[j] / sum(scores) * scale as BF16 bits: Q24 scores, the quotient by long division in 32 bits
+// (Q23). scores: the picks' Q30 scores.
+template <uint32_t K>
+inline void pick_weights(const int32_t* sq, uint32_t scale_q16, uint16_t* out) {
+    uint32_t sum = 0;
+    uint32_t v[K];
+    for (uint32_t j = 0; j < K; ++j) {
+        v[j] = static_cast<uint32_t>(sq[j]) >> 6;
+        if (v[j] > 0xFFFFFF) {
+            v[j] = 0xFFFFFF;
+        }
+        sum += v[j];
+    }
+    for (uint32_t j = 0; j < K; ++j) {
+        uint32_t q = 0;
+        if (sum > 0) {
+            uint32_t n = v[j] << 8;
+            q = n / sum;
+            uint32_t rem = n - q * sum;
+            for (uint32_t step = 0; step < 3; ++step) {
+                rem <<= 5;
+                const uint32_t d = rem / sum;
+                q = (q << 5) | d;
+                rem -= d * sum;
+            }
+        }
+        out[j] = pick_to_bf16(static_cast<uint64_t>(q) * scale_q16, 39);
+    }
+}
+
+// A column's K best experts of rows [r0, r1), by score + bias (Q30): best first, ties to the lower id, into the
+// rows' send slots of the row buffer, each with its tag set (router_writer.cpp ROUTER_ROWS). `tile`: this core's FP32
+// score tile ([ROWS, 32]: face 0 rows, then face 1 rows); `bias`: its 32 experts' Q30 biases. No NoC access: either
+// data-movement RISC of the core can run it (ROUTER_CUT2: the BRISC takes the lower half of the rows, the NCRISC,
+// idle once the weights are in, the upper half).
+template <uint32_t K>
+inline void cut_rows(
+    const uint32_t* tile, const int32_t* bias, uint32_t column, uint32_t rowbuf, uint32_t r0, uint32_t r1);
+
+// The row buffer of a router core (HY4_ROWBUF, a host-zeroed L1 tensor at the same address on every core):
+//   0     ROWS receive slots of ROW_SLOT bytes: slot c = column c's K candidates of THIS core's row, then a tag word
+//         the sender sets to 1 with a second write and this core clears once it has merged
+//   +     ROWS send slots: this core's candidates of row r for the core of row r (the same layout, tag 1)
+//   +     48 bytes: this core's row result [K ids | K weights] uint16 on its way to the hub's picks buffer
+constexpr uint32_t ROW_LIST_BYTES = 96;  // K (8) candidates of 12 bytes
+constexpr uint32_t ROW_SLOT = 112;       // the list and 16 bytes for the tag: a multiple of 16
+constexpr uint32_t ROW_RECV = 0;
+constexpr uint32_t ROW_SEND = ROWS * ROW_SLOT;
+constexpr uint32_t ROW_PICKS = 2 * ROWS * ROW_SLOT;
+constexpr uint32_t ROWBUF_BYTES = ROW_PICKS + 64;
+
+constexpr uint32_t SEM_CUT_GO = 5;    // BRISC -> NCRISC of a router core: the score tile's address (0xFFFFFFFF: none)
+constexpr uint32_t SEM_CUT_DONE = 6;  // NCRISC -> BRISC: its rows' lists are in the send slots
+
+template <uint32_t K>
+inline void cut_rows(
+    const uint32_t* tile, const int32_t* bias, uint32_t column, uint32_t rowbuf, uint32_t r0, uint32_t r1) {
+    for (uint32_t r = r0; r < r1; ++r) {
+        const uint32_t slot = rowbuf + ROW_SEND + r * ROW_SLOT;
+        Candidate* best = reinterpret_cast<Candidate*>(slot);
+        for (uint32_t j = 0; j < K; ++j) {
+            best[j].key = INT32_MIN;
+            best[j].score = 0;
+            best[j].id = 0;
+        }
+        for (uint32_t face = 0; face < 2; ++face) {
+            const uint32_t* w = tile + (face * ROWS + r) * 16;
+            for (uint32_t j = 0; j < 16; ++j) {
+                const int32_t s = q30(w[j]);
+                insert_candidate<K>(best, s + bias[face * 16 + j], s, column * 32 + face * 16 + j);
+            }
+        }
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot + ROW_LIST_BYTES)[0] = 1;  // the tag
+    }
+}
+
+}  // namespace hy4moe

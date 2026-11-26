@@ -16,6 +16,7 @@
 //    (0 where the row did not pick it); then n_plain always-on plain slots (the shared expert) with weight 1.
 // 5. The meta page goes to every core by multicast, then SEM_GO releases the expert cores.
 // The per-row picks (ids, BF16 weights) are left in the picks buffer for the host: [ROWS][K ids | K weights] uint16.
+// With HY4_ROW_MASK (the L1 address of a host-written word on this core) only the rows whose bit is set take part.
 //
 // runtime args: [x_addr, status_addr, scores_addr, bias_addr, picks_addr, candidates_addr (ROUTER_CANDIDATES)]
 // compile-time args: [cb_x, cb_meta, x_bytes, mc_x0, mc_y0, mc_x1, mc_y1, mc_dests, router_cores, E, K, scale_q16,
@@ -25,6 +26,9 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "moe_dm.hpp"
+#ifdef FIN_RELAY_HUB
+#include "fin_relay.hpp"
+#endif
 
 namespace {
 // value v * 2^-frac -> BF16 bits, round to nearest
@@ -101,6 +105,18 @@ void kernel_main() {
     const uint32_t t0 = hy4moe::now();
 #endif
 
+#ifdef HY4_PROBE_LATE_X
+    // (test only, probe "late_x": this core's wall clock, a data-movement kernel) x goes out HY4_PROBE_LATE_X cycles
+    // after this kernel started, as in the layer program, where x arrives tens of microseconds after the launch:
+    // the router cores' readers have then filled their ring and are parked on it.
+    {
+        const uint32_t late_t0 = *reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
+        while (*reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L) - late_t0 <
+               HY4_PROBE_LATE_X) {
+        }
+    }
+#endif
+    HY4_MARK(0, 0xA001);  // sending x
     // 1. x to every core; the router cores start
     // Every NOC wait is bounded: a hub that cannot send says so in the status words and ends; the other cores then
     // give up on their own bounded waits.
@@ -109,9 +125,13 @@ void kernel_main() {
         failed = 1;
     } else if (!hy4moe::writes_flushed()) {
         failed = 4;
+#ifdef HY4_PROBE_NO_START  // (test only: the router cores never get their start word and run into their bound)
+    }
+#else
     } else if (!hy4moe::grid_mcast_inc(mc_x0, mc_y0, mc_x1, mc_y1, hy4moe::sem(hy4moe::SEM_X), 1, mc_dests)) {
         failed = 3;
     }
+#endif
     if (failed) {
         status[hy4moe::ST_HUB] = failed;
         return;
@@ -120,6 +140,17 @@ void kernel_main() {
 #ifdef HY4_TIMING
     status[hy4moe::ST_HUB_TIMING] = hy4moe::now() - t0;
 #endif
+#ifdef ROUTER_ROWS
+    // (program.py router_rows) the meta page is cleared while the router cores work: the union is all that is left
+    // to this core once their rows are in
+    {
+        volatile tt_l1_ptr uint32_t* early = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta_l1);
+        for (uint32_t i = 0; i < hy4moe::META_BYTES / 4; ++i) {
+            early[i] = 0;
+        }
+    }
+#endif
+    HY4_MARK(0, 0xA002);  // waiting for the router cores
     // 2. the scores
     volatile tt_l1_ptr uint32_t* delivered =
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(hy4moe::SEM_SCORES));
@@ -135,7 +166,16 @@ void kernel_main() {
     [[maybe_unused]] const int32_t* bias = reinterpret_cast<const int32_t*>(bias_addr);
     volatile tt_l1_ptr uint16_t* picks = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(picks_addr);
 
+    HY4_MARK(0, 0xA003);  // the router cores are in: union
     // 3. per row: top-K by score + bias (Q30), weights
+#ifdef HY4_ROW_MASK
+    // The rows that decode in this pass: the set bits of a host-written word of this core's L1 (program.py row_mask).
+    // A row whose bit is clear picks nothing: it is left out of the union, its weight is 0 on every slot (the plain
+    // slots too) and its picks read 0xFFFF, so the cores do no work for it and its output row is zero.
+    const uint32_t row_mask = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(HY4_ROW_MASK)[0];
+#else
+    constexpr uint32_t row_mask = 0xFFFFFFFFu;
+#endif
     uint32_t mask[E / 32];
     for (uint32_t i = 0; i < E / 32; ++i) {
         mask[i] = 0;
@@ -143,6 +183,30 @@ void kernel_main() {
     uint16_t row_id[ROWS][K];
     uint16_t row_w[ROWS][K];
     for (uint32_t r = 0; r < ROWS; ++r) {
+        if (!((row_mask >> r) & 1)) {
+            for (uint32_t j = 0; j < K; ++j) {
+                row_id[r][j] = 0xFFFF;  // (outside every chip's expert range: it never enters the union)
+                row_w[r][j] = 0;
+                picks[r * 2 * K + j] = 0xFFFF;
+                picks[r * 2 * K + K + j] = 0;
+            }
+            continue;
+        }
+#ifdef ROUTER_ROWS
+        // router core r finished row r: [K ids | K weights] is in the picks buffer (router_writer.cpp)
+        (void)scale_q16;
+#ifdef ROUTER_CANDIDATES
+        (void)cand_addr;
+#endif
+        for (uint32_t j = 0; j < K; ++j) {
+            const uint32_t e = picks[r * 2 * K + j];
+            row_id[r][j] = static_cast<uint16_t>(e);
+            row_w[r][j] = picks[r * 2 * K + K + j];
+            if (e < E) {
+                mask[e >> 5] |= 1u << (e & 31);
+            }
+        }
+#else
         hy4moe::Candidate best[K];
         for (uint32_t j = 0; j < K; ++j) {
             best[j].key = INT32_MIN;
@@ -204,13 +268,16 @@ void kernel_main() {
             picks[r * 2 * K + j] = row_id[r][j];
             picks[r * 2 * K + K + j] = row_w[r][j];
         }
+#endif  // ROUTER_ROWS
     }
 
     // 4. the union (this chip's experts), per-row weights by slot, the plain slots
+#ifndef ROUTER_ROWS
     volatile tt_l1_ptr uint32_t* meta = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta_l1);
     for (uint32_t i = 0; i < hy4moe::META_BYTES / 4; ++i) {
         meta[i] = 0;
     }
+#endif
     volatile tt_l1_ptr uint16_t* meta16 = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(meta_l1);
     volatile tt_l1_ptr uint16_t* w16 = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(meta_l1 + hy4moe::META_W);
     uint8_t slot_of[E];
@@ -233,13 +300,14 @@ void kernel_main() {
     for (uint32_t i = 0; i < n_plain && U < hy4moe::MAX_SLOTS; ++i) {
         meta16[1 + U] = static_cast<uint16_t>(plain_id0 + i);
         for (uint32_t r = 0; r < ROWS; ++r) {
-            w16[r * hy4moe::MAX_SLOTS + U] = 0x3F80;  // BF16 1.0
+            w16[r * hy4moe::MAX_SLOTS + U] = ((row_mask >> r) & 1) ? 0x3F80 : 0;  // BF16 1.0
         }
         ++U;
     }
     meta16[0] = static_cast<uint16_t>(U);
     meta16[hy4moe::META_N_PLAIN / 2] = static_cast<uint16_t>(n_plain);
 
+    HY4_MARK(0, 0xA004 | (U << 16));  // sending the meta page and the release
     // 5. the meta page to every core, then the release
     if (!hy4moe::grid_mcast_write(meta_l1, mc_x0, mc_y0, mc_x1, mc_y1, meta_l1, hy4moe::META_BYTES, mc_dests)) {
         failed = 2;
@@ -251,7 +319,38 @@ void kernel_main() {
         failed = 4;
     }
     status[hy4moe::ST_HUB] = failed;
+    HY4_MARK(0, 0xA005 | (failed << 16));  // released
+#ifdef FIN_RELAY_HUB
+    // (program.py fin_count="relay") this core forwards the finishers' activation tiles: kernels/fin_relay.hpp
+#ifdef HY4_HUB_RELEASED_HOOK
+    HY4_HUB_RELEASED_HOOK
+#endif
 #ifdef HY4_TIMING
     status[hy4moe::ST_HUB_TIMING + 2] = hy4moe::now() - t0;
 #endif
+    if (!failed && !hy4moe::relay_activations(
+                       meta_l1,
+                       get_write_ptr(FIN_RELAY_CB_ACT),
+                       FIN_RELAY_NF,
+                       FIN_RELAY_SL,
+                       FIN_RELAY_P,
+                       U,
+                       mc_x0,
+                       mc_y0,
+                       mc_x1,
+                       mc_y1,
+                       mc_dests,
+#ifdef HY4_TIMING
+                       &status[hy4moe::ST_HUB_TIMING + 3])) {
+#else
+                       nullptr)) {
+#endif
+        status[hy4moe::ST_HUB] = 6;
+    }
+#else
+#ifdef HY4_TIMING
+    status[hy4moe::ST_HUB_TIMING + 2] = hy4moe::now() - t0;
+#endif
+#endif
+    HY4_MARK(0, 0xA0FF);  // the MoE hub's part ended
 }

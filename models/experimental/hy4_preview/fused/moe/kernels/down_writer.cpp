@@ -51,7 +51,9 @@ void kernel_main() {
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta_l1 + hy4moe::META_CTR_ACT);
 
     uint32_t U = 0;
+    HY4_MARK(0, 0xE001);  // waiting for the release
     const bool released = hy4moe::wait_release();
+    HY4_MARK(0, 0xE002 | (static_cast<uint32_t>(released) << 16));
     if (released) {
         U = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(meta_l1)[0];
         if (U > hy4moe::MAX_SLOTS || idle) {
@@ -75,11 +77,37 @@ void kernel_main() {
     const uint32_t t0 = hy4moe::now();
     uint32_t t_first = t0;
 #endif
+#if defined(HY4_EVENTS) && defined(HY4_TIMING)
+    // Measurement only (probe "events"): what this core reads in the finishers' delivery counters. Words 80.. of its
+    // probe words, kept over the launches (the host clears them): [80] times a counter was seen lower than before
+    // within a launch, [81] times a counter did not end at its expected total (its finisher's slots x P),
+    // [82] launches, [83] counters checked at the end, [84 + f] the counters as last seen.
+    volatile tt_l1_ptr uint32_t* ev_ctr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(HY4_EVENTS + 4 * 80);
+    uint32_t ev_seen[NF];
+    for (uint32_t f = 0; f < NF; ++f) {
+        ev_seen[f] = 0;
+    }
+    uint32_t ev_back = 0;
+#endif
     for (uint32_t i = 0; i < U; ++i) {
         if (!timed_out) {  // after one timeout nothing is waited for any more: the program only has to end
+#if defined(HY4_EVENTS) && defined(HY4_TIMING)
+            // (the wait of wait_ge, with every value read on the way compared against the one before)
+            bool arrived = false;
+            for (uint32_t spin = 0; spin < HY4_SPIN_LIMIT && !arrived; ++spin) {
+                invalidate_l1_cache();
+                const uint32_t v = ctr_fin[i % NF];
+                ev_back += v < ev_seen[i % NF];
+                ev_seen[i % NF] = v;
+                arrived = v >= (i / NF + 1) * P;
+            }
+            timed_out = !arrived;
+#else
             timed_out = !hy4moe::wait_ge(&ctr_fin[i % NF], (i / NF + 1) * P);
+#endif
         }
         cb_push_back(cb_act, P);
+        HY4_MARK(1, i + 1);  // slots whose activation tiles were handed to compute
 #ifdef HY4_TIMING
         if (i == 0) {
             t_first = hy4moe::now();
@@ -87,6 +115,22 @@ void kernel_main() {
 #endif
     }
 
+#if defined(HY4_EVENTS) && defined(HY4_TIMING)
+    if (U > 0) {
+        invalidate_l1_cache();
+        uint32_t ev_wrong = 0;
+        for (uint32_t f = 0; f < NF; ++f) {
+            const uint32_t v = ctr_fin[f];
+            ev_back += v < ev_seen[f];
+            ev_wrong += v != (U > f ? (U - f + NF - 1) / NF : 0) * P;
+            ev_ctr[4 + f] = v;
+        }
+        ev_ctr[0] = ev_ctr[0] + ev_back;
+        ev_ctr[1] = ev_ctr[1] + ev_wrong;
+        ev_ctr[2] = ev_ctr[2] + 1;
+        ev_ctr[3] = ev_ctr[3] + NF;
+    }
+#endif
     if (idle) {
         if (timed_out) {
             hy4moe::report(hub_x, hub_y, status_addr, hy4moe::ST_DOWN, 1, meta_l1 + hy4moe::META_SCRATCH);
@@ -95,6 +139,7 @@ void kernel_main() {
     }
     const uint64_t out_noc = get_noc_addr(hub_x, hub_y, out_addr + col0 * hy4moe::ROW_TILE_BYTES);
     uint32_t src = get_write_ptr(cb_out);
+    HY4_MARK(0, 0xE003);  // waiting for the output tiles
     if (U > 0) {
         cb_wait_front(cb_out, cols);
         src = get_read_ptr(cb_out);
@@ -131,4 +176,5 @@ void kernel_main() {
             send_failed ? 3 : (released ? 2 : 1),
             meta_l1 + hy4moe::META_SCRATCH);
     }
+    HY4_MARK(0, 0xE0FF);  // ended
 }

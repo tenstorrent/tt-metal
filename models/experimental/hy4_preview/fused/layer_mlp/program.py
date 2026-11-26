@@ -44,6 +44,7 @@ to BF16 once per reduce stage; F is BF16.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import numpy as np
@@ -66,8 +67,23 @@ PAYLOAD = 2 * L.ROWS * HIDDEN  # [8, 6144] BF16
 
 # Cores (PLAN.md section 2). The MoE piece's rectangular placement leaves (5, 6..8), (6, 8), (6, 9) free.
 SENDER = (6, 9)
-REDUCE = [(5, 6), (5, 7), (5, 8), (6, 8)]
-ROOT_REDUCE = [(4, 6), (4, 7), (4, 8), (4, 9)]
+# The reduce cores of a head: HY4_MLP_REDUCE=4 (default) the half as it was (4 cores, a part of the payload is 12
+# tiles);
+# 8: the two rows of the first side that no DRAM bank owns (the MoE piece's idle gate|up and down cores
+# there run nothing on a head: _kernel_cores), a 4 x 2 rectangle, and on the root the four cores the site leaves
+# free beside the column it had. A part is then 6 tiles, so both stage sums and every landing halve. The sets of the
+# heads and of the root share no core (fused/model checks that the MLP half's cores are distinct).
+REDUCE_SETS = {  # reduce cores: (of a head, of the root)
+    4: ([(5, 6), (5, 7), (5, 8), (6, 8)], [(4, 6), (4, 7), (4, 8), (4, 9)]),
+    8: (
+        [(x, y) for y in (5, 6) for x in (0, 1, 2, 3)],
+        [(4, 6), (4, 7), (4, 8), (4, 9), (5, 8), (6, 8), (11, 8), (11, 9)],
+    ),
+}
+REDUCE_CORES = int(os.environ.get("HY4_MLP_REDUCE", "4"))
+REDUCE, ROOT_REDUCE = REDUCE_SETS[REDUCE_CORES]
+# cycles (1350 per us) the root's router cores wait before they prefetch the router's weights: HY4_MLP_ROOT_DELAY_US
+ROOT_PREFETCH_DELAY = int(float(os.environ.get("HY4_MLP_ROOT_DELAY_US", "0")) * 1350)
 ROOT_FINISHERS = [(4, y) for y in range(6)]
 ROOT_ROUTER = [(11, y) for y in range(8)]
 SITE = dict(num_cores=16, origin=(5, 0), per_row=2, cb_base=32)
@@ -137,6 +153,7 @@ class MlpLayer:
         split="tp32",
         shared_group=prepare.GROUP_SHARED,
         arena=None,
+        root_prefetch_delay_us=None,
     ):
         """For a caller that chains layers (fused/model); every default is the half as it was:
         layer_args: ONE MlpLayer serves many layers: the expert and router streams' addresses and the router's bias
@@ -222,11 +239,19 @@ class MlpLayer:
         self._hub_names = ("x", "out", "meta", "status") + (
             ("scores", "bias", "picks", "cand") if self.op.router else ()
         )
+        # moe_kwargs row_mask=True: the rows that decode in a pass (set_rows; the MoE hub's word, on every chip)
+        self.row_mask = bool(getattr(self.op, "row_mask", False))
+        if self.row_mask:
+            self._hub_names += ("rows",)
         # (the root's instance takes the first one's hub tensors: given to it at once, nothing to free)
         root_tensors = {name: getattr(self.op, name) for name in self._hub_names}
-        self.op_root = moe.RoutedExperts(
-            mesh_device, share, defines=defines, hub_tensors=root_tensors, **dict(kwargs, gate_up_per_bank=root_gate_up)
-        )
+        root_kwargs = dict(kwargs, gate_up_per_bank=root_gate_up)
+        if kwargs.get("router_prefetch") and "router_prefetch_delay" not in kwargs:
+            # the root's router cores start their prefetch when the site has fetched its fn pages (the site reads
+            # them from DRAM at the launch: together the site took 43.1 us instead of 33.3, log g50m_lat_full)
+            delay = ROOT_PREFETCH_DELAY if root_prefetch_delay_us is None else int(root_prefetch_delay_us * 1350)
+            root_kwargs["router_prefetch_delay"] = delay
+        self.op_root = moe.RoutedExperts(mesh_device, share, defines=defines, hub_tensors=root_tensors, **root_kwargs)
         self._adopt_root()
         hub = (self.op.hub.x, self.op.hub.y)
         if transport is not None:
@@ -258,6 +283,8 @@ class MlpLayer:
         self.table = None
         self.w_gate_up = self.w_down = None
         self._programs = {}
+        if self.row_mask and isinstance(self.op.rows, ttnn.Tensor):  # (a caller's own buffer: the caller writes it)
+            self.set_rows((1 << L.ROWS) - 1)
         ttnn.synchronize_device(mesh_device)
 
     # ------------------------------------------------------------------------------------------ construction
@@ -275,13 +302,30 @@ class MlpLayer:
     def _check_cores(self):
         xy = lambda cores: {(c.x, c.y) for c in cores}
         hub = {(self.op.hub.x, self.op.hub.y)}
-        for name, op, extra in (
-            ("chip", self.op, set(REDUCE) | {SENDER}),
-            ("root", self.op_root, set(ROOT_REDUCE) | {SENDER} | xy(self.site.cores)),
+        self._role_cores = {
+            id(op): (list(op.g_kernel_cores), list(op.d_kernel_cores)) for op in (self.op, self.op_root)
+        }
+        for name, op, coord, extra in (
+            ("chip", self.op, None, {SENDER}),
+            ("head", self.op, "head", set(REDUCE) | {SENDER}),
+            ("root", self.op_root, "root", set(ROOT_REDUCE) | {SENDER} | xy(self.site.cores)),
         ):
-            used = xy(op.g_kernel_cores) | xy(op.d_kernel_cores) | xy(op.fin) | xy(op.r_cores)
+            g, d = self._kernel_cores(op, head=coord is not None)
+            # a head's reduce cores may take idle cores of the MoE roles (they run nothing there), never working ones
+            assert not ((xy(op.all_g) | xy(op.all_d)) & extra), f"{name}: a reduce core is a working MoE core"
+            used = xy(g) | xy(d) | xy(op.fin) | xy(op.r_cores)
             assert not (used & hub) and not (used & extra) and not (hub & extra), f"{name}: core roles overlap"
             assert len(xy(op.fin)) == op.NF and len(xy(op.r_cores)) == (op.router_cols if op.router else 0)
+
+    def _kernel_cores(self, op, head):
+        """The cores that run the MoE piece's gate|up and down kernels on a chip: the piece's (working cores and the
+        idle ones that complete the rectangles), on a head without the idle ones its reduce cores take."""
+        g, d = self._role_cores[id(op)]
+        if not head:
+            return g, d
+        taken = set(ROOT_REDUCE if op is self.op_root else REDUCE)
+        keep = lambda cores: [c for c in cores if (c.x, c.y) not in taken]
+        return keep(g), keep(d)
 
     def group(self, coord):
         """Grouped split: (group, slice) of the chip at ``coord``: its mesh column and its mesh row."""
@@ -371,6 +415,7 @@ class MlpLayer:
         root = coord == topo.root
         op = self.op_root if root else self.op
         self._group_args(op, coord)
+        op.g_kernel_cores, op.d_kernel_cores = self._kernel_cores(op, head=topo.is_head(coord))
         desc, io = op.descriptor(self.w_gate_up, self.w_down)
         hub = desc.kernels[0]
         assert str(hub.kernel_source).endswith("hub.cpp" if self.dense else "hub_router.cpp"), hub.kernel_source
@@ -481,6 +526,17 @@ class MlpLayer:
         """[8, 4, 6144] -> the root's streams (written to every chip: only the root's are used)."""
         pages = ihc_layout.streams_to_pages(x).reshape(1, 1, 32, -1)
         ttnn.copy_host_to_device_tensor(replicated(self.mesh, pages, ttnn.float32, ttnn.TILE_LAYOUT), self.streams)
+
+    def set_rows(self, mask):
+        """moe_kwargs row_mask=True: the rows that decode in the next passes, bit r = row r, to every chip's hub (it
+        stays until the next call; all rows at construction). A row whose bit is clear picks no experts and its row
+        of F is zero."""
+        assert self.row_mask and 0 <= mask < 1 << L.ROWS, mask
+        assert isinstance(
+            self.op.rows, ttnn.Tensor
+        ), "the mask word is the caller's buffer (hub_tensors): write it there"
+        words = torch.full((1, 16), mask, dtype=torch.int32)
+        ttnn.copy_host_to_device_tensor(replicated(self.mesh, words, ttnn.uint32), self.op.rows)
 
     def set_f(self, f):
         """[8, 6144] -> the site's F tensor (the output of the sublayer before, for program(post=True))."""

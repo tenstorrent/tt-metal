@@ -24,6 +24,63 @@
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "moe_dm.hpp"
+#ifdef FIN_RELAY
+#include "fin_relay.hpp"
+#endif
+
+#ifdef FIN_COUNT_WRITE
+// (program.py fin_count="write") This finisher's delivery counter goes to every core as a multicast WRITE of its
+// new value instead of a multicast atomic increment. This core is the counter's only writer, so the value is its
+// own running total; the down cores only compare it (>=).
+// Why (one chip, union of 48, per-multicast stamps): with six finishers 68 multicasts in 24 replays took 5 to 65 us
+// to issue, every one of them in the wait for the atomic command buffer (the increment before it had not left),
+// while the other finishers issued 3 to 22 multicasts of their own; the writes of the tiles, from the same cores
+// over the same rectangle, never waited (0 of 1107), and with a single finisher nothing waits (0 of 360). The
+// lagging finisher sets the end of the chip's expert phase: median 88, up to 127 us against 61 for the stream
+// (logs mlpt_rt_ev6, mlpt_rt_ev1, mlpt_hist). What in the NoC holds a multicast atomic back behind other cores'
+// multicasts is not known; an atomic needs all four memory ports of a recipient at once
+// (noc_nonblocking_api.h noc_fast_multicast_atomic_increment), which a plain write does not.
+// The source is this core's own copy of the counter (the same address as the destination: a NoC write takes its
+// data at the destination's offset in the 16-byte word). It is rewritten only once the write command buffer is
+// free again, i.e. after the write before it has taken its data.
+FORCE_INLINE bool fin_count_write(
+    uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t counter_addr, uint32_t total, uint32_t dests) {
+    if (!hy4moe::write_buf_free()) {  // (the tiles of this batch have left this core's L1)
+        return false;
+    }
+#ifdef FIN_COUNT_FLUSH  // (fin_count="write_flush") only once every core has acknowledged the tiles
+    if (!hy4moe::writes_flushed()) {
+        return false;
+    }
+#endif
+    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(counter_addr)[0] = total;
+    noc_async_write_multicast_one_packet(counter_addr, hy4moe::grid_mcast_addr(x0, y0, x1, y1, counter_addr), 4, dests);
+    return true;
+}
+#endif
+
+#ifdef FIN_RELAY
+// (program.py fin_count="relay"; kernels/fin_relay.hpp) A batch of this finisher's slots to the hub, which
+// multicasts them: the tiles into the hub's copy of the activation buffer, then this core's running total into the
+// hub's copy of its delivery counter, both by unicast writes through the one command buffer. False when a write
+// could not be issued in time.
+FORCE_INLINE bool fin_relay_tiles(uint32_t src, uint32_t hub_x, uint32_t hub_y, uint32_t dst, uint32_t bytes) {
+    if (!hy4moe::write_buf_free()) {
+        return false;
+    }
+    noc_async_write(src, get_noc_addr(hub_x, hub_y, dst), bytes);
+    return true;
+}
+FORCE_INLINE bool fin_relay_count(uint32_t meta_l1, uint32_t hub_x, uint32_t hub_y, uint32_t counter, uint32_t total) {
+    if (!hy4moe::write_buf_free()) {  // (the tiles have left this core's L1, and the count before has left the stage)
+        return false;
+    }
+    const uint32_t stage = hy4moe::relay_stage(meta_l1, counter);
+    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(stage)[0] = total;
+    noc_async_write(stage, get_noc_addr(hub_x, hub_y, counter), 4);
+    return true;
+}
+#endif
 
 void kernel_main() {
 #ifdef HY4_LAUNCH_ONLY  // measurement only: what launching this program costs
@@ -60,7 +117,9 @@ void kernel_main() {
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta_l1 + hy4moe::META_CTR_PART);
 
     uint32_t U = 0;
+    HY4_MARK(0, 0xF001);  // waiting for the release
     const bool released = hy4moe::wait_release();
+    HY4_MARK(0, 0xF002 | (static_cast<uint32_t>(released) << 16));
     if (released) {
         U = meta16[0];
         if (U > hy4moe::MAX_SLOTS) {
@@ -83,15 +142,50 @@ void kernel_main() {
     uint32_t sent = 0;
     uint32_t spins = 0;
     bool send_failed = false;
+#if defined(FIN_COUNT_WRITE) || defined(FIN_RELAY)
+    uint32_t delivered = 0;  // activation tiles this core has delivered: its counter's value on every core
+#endif
 #ifdef HY4_TIMING
     const uint32_t t0 = hy4moe::now();
     uint32_t t_first = t0;
+#endif
+#if defined(HY4_FIN_PROF) && defined(HY4_TIMING)
+// Measurement only: where this loop's time goes, in cycles, left in this core's own sync words 12..15 (nothing
+// is sent): in the multicast of activation tiles (the wait for the command buffers included), waiting for a
+// unit's partial sums, waiting for compute (nothing to push, nothing to send); the rest is the pushes.
+#define HY4_FIN_PROF_ON 1
+    uint32_t prof[3] = {0, 0, 0};  // multicast, partials, compute
+    uint32_t prof_batches = 0;
+    uint32_t prof_largest = 0;
+    uint32_t prof_last = t0;
+    uint32_t prof_kind = 3;  // what the iteration that just ended was: 0..2 as above, 3 a push
+#define HY4_FIN_PROF_MARK(kind)                      \
+    {                                                \
+        const uint32_t prof_now = hy4moe::now();     \
+        if (prof_kind < 3) {                         \
+            prof[prof_kind] += prof_now - prof_last; \
+        }                                            \
+        prof_last = prof_now;                        \
+        prof_kind = (kind);                          \
+    }
+#else
+#define HY4_FIN_PROF_MARK(kind)
+#endif
+#if defined(HY4_EVENTS) && defined(HY4_TIMING)
+    // Measurement only: the wall clock of every multicast of this core, in cycles after its release, left in this
+    // core's words of the probe buffer at HY4_EVENTS (64 words a core, local stores): [count | per multicast: the
+    // slot's tiles seen ready, the write issued, the increment issued, slots in it].
+    volatile tt_l1_ptr uint32_t* events = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(HY4_EVENTS);
+    uint32_t n_events = 0;
+    events[0] = 0;
+    events[62] = meta_l1;  // (for counter_dump.cpp: the meta page is at the same address in its program)
 #endif
     // Neither hand-over to compute may block here: compute needs this loop to take its activation tiles (cb_act_out)
     // before it can free a scale tile (cb_sc), so both are only attempted when they cannot wait.
     // Unit n of this core is pair n % P of slot f + (n / P) * NF. A slot's P activation tiles go out together.
     while (sent < n_units) {
         if (sent < pushed && cb_pages_available_at_front(cb_act_out, P)) {
+            HY4_FIN_PROF_MARK(0)
             // Every slot compute has finished goes out in one multicast (as far as the tiles are contiguous in the
             // ring), so a busy NOC makes the batches larger instead of the queue longer. This finisher's n-th slot
             // is slot f + n * NF; its tiles are tiles (f * SL + n) * P .. of the activation buffer.
@@ -104,7 +198,88 @@ void kernel_main() {
             }
             // (bounded: a finisher that cannot send stops sending; the down cores give up on their own. The
             // increment follows the tiles on the same NOC and virtual channel, so it lands after them.)
+#if defined(HY4_EVENTS) && defined(HY4_TIMING)
+            const uint32_t ev_ready = hy4moe::now() - t0;
+            uint32_t ev_write = ev_ready;
+#ifdef FIN_RELAY
             if (!send_failed) {
+                send_failed = !fin_relay_tiles(
+                    get_read_ptr(cb_act_out),
+                    hub_x,
+                    hub_y,
+                    act_l1 + (f * SL + n0) * P * hy4moe::ROW_TILE_BYTES,
+                    k * P * hy4moe::ROW_TILE_BYTES);
+                ev_write = hy4moe::now() - t0;
+                delivered += k * P;
+                send_failed =
+                    send_failed ||
+                    !fin_relay_count(meta_l1, hub_x, hub_y, meta_l1 + hy4moe::META_CTR_ACT + 4 * f, delivered);
+            }
+#else
+            if (!send_failed) {
+                send_failed = !hy4moe::grid_mcast_write(
+                    get_read_ptr(cb_act_out),
+                    mc_x0,
+                    mc_y0,
+                    mc_x1,
+                    mc_y1,
+                    act_l1 + (f * SL + n0) * P * hy4moe::ROW_TILE_BYTES,
+                    k * P * hy4moe::ROW_TILE_BYTES,
+                    mc_dests);
+                ev_write = hy4moe::now() - t0;
+#ifdef FIN_COUNT_WRITE
+                delivered += k * P;
+                send_failed =
+                    send_failed ||
+                    !fin_count_write(
+                        mc_x0, mc_y0, mc_x1, mc_y1, meta_l1 + hy4moe::META_CTR_ACT + 4 * f, delivered, mc_dests);
+#else
+#ifdef FIN_COUNT_FLUSH  // (fin_count="atomic_flush") the increment only once every core has acknowledged the tiles
+                send_failed = send_failed || !hy4moe::writes_flushed();
+#endif
+                send_failed = send_failed ||
+                              !hy4moe::grid_mcast_inc(
+                                  mc_x0, mc_y0, mc_x1, mc_y1, meta_l1 + hy4moe::META_CTR_ACT + 4 * f, k * P, mc_dests);
+#endif
+            }
+#endif  // FIN_RELAY
+            if (n_events < 15) {
+                events[1 + 4 * n_events] = ev_ready;
+                events[2 + 4 * n_events] = ev_write;
+                events[3 + 4 * n_events] = hy4moe::now() - t0;
+                events[4 + 4 * n_events] = k;
+                events[0] = ++n_events;
+            }
+#else
+#ifdef FIN_RELAY
+            if (!send_failed) {
+                delivered += k * P;
+                send_failed =
+                    !fin_relay_tiles(
+                        get_read_ptr(cb_act_out),
+                        hub_x,
+                        hub_y,
+                        act_l1 + (f * SL + n0) * P * hy4moe::ROW_TILE_BYTES,
+                        k * P * hy4moe::ROW_TILE_BYTES) ||
+                    !fin_relay_count(meta_l1, hub_x, hub_y, meta_l1 + hy4moe::META_CTR_ACT + 4 * f, delivered);
+            }
+#else
+            if (!send_failed) {
+#ifdef FIN_COUNT_WRITE
+                delivered += k * P;
+                send_failed =
+                    !hy4moe::grid_mcast_write(
+                        get_read_ptr(cb_act_out),
+                        mc_x0,
+                        mc_y0,
+                        mc_x1,
+                        mc_y1,
+                        act_l1 + (f * SL + n0) * P * hy4moe::ROW_TILE_BYTES,
+                        k * P * hy4moe::ROW_TILE_BYTES,
+                        mc_dests) ||
+                    !fin_count_write(
+                        mc_x0, mc_y0, mc_x1, mc_y1, meta_l1 + hy4moe::META_CTR_ACT + 4 * f, delivered, mc_dests);
+#else
                 send_failed = !hy4moe::grid_mcast_write(
                                   get_read_ptr(cb_act_out),
                                   mc_x0,
@@ -114,10 +289,21 @@ void kernel_main() {
                                   act_l1 + (f * SL + n0) * P * hy4moe::ROW_TILE_BYTES,
                                   k * P * hy4moe::ROW_TILE_BYTES,
                                   mc_dests) ||
+#ifdef FIN_COUNT_FLUSH
+                              !hy4moe::writes_flushed() ||
+#endif
                               !hy4moe::grid_mcast_inc(
                                   mc_x0, mc_y0, mc_x1, mc_y1, meta_l1 + hy4moe::META_CTR_ACT + 4 * f, k * P, mc_dests);
+#endif
             }
+#endif  // FIN_RELAY
+#endif
             cb_pop_front(cb_act_out, k * P);
+            HY4_MARK(1, (sent + k * P) | (n_units << 16));  // units sent | units of this core
+#ifdef HY4_FIN_PROF_ON
+            ++prof_batches;
+            prof_largest = k > prof_largest ? k : prof_largest;
+#endif
 #ifdef HY4_TIMING
             if (sent == 0) {
                 t_first = hy4moe::now();
@@ -132,6 +318,7 @@ void kernel_main() {
             invalidate_l1_cache();
             // after one timeout nothing is waited for any more: the program only has to end
             if (ctr_part[u] >= S || timed_out || spins >= HY4_SPIN_LIMIT) {
+                HY4_FIN_PROF_MARK(3)
                 timed_out = timed_out || ctr_part[u] < S;
                 spins = 0;
                 if (pushed % P == 0) {  // the slot's scale tile: row r = w[r][slot]
@@ -152,9 +339,25 @@ void kernel_main() {
                 continue;
             }
             ++spins;  // waiting for the unit's partials
+            HY4_FIN_PROF_MARK(1)
+        } else {
+            HY4_FIN_PROF_MARK(2)
         }
     }
+#ifdef HY4_FIN_PROF_ON
+    HY4_FIN_PROF_MARK(3) {
+        volatile tt_l1_ptr uint32_t* words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(12));
+        words[0] = prof[0];
+        words[1] = prof[1];
+        words[2] = prof[2];
+        words[3] = prof_batches | (prof_largest << 16);
+    }
+#endif
+#if defined(FIN_COUNT_WRITE) || defined(FIN_RELAY)
+    send_failed = !hy4moe::writes_flushed() || send_failed;  // (the last counter write is acknowledged)
+#else
     send_failed = !hy4moe::atomics_flushed() || send_failed;
+#endif
 #ifdef HY4_TIMING
     hy4moe::report_timing(hub_x, hub_y, status_addr, t_first - t0, hy4moe::now() - t0, meta_l1 + hy4moe::META_SCRATCH);
 #endif
@@ -167,4 +370,5 @@ void kernel_main() {
             send_failed ? 3 : (released ? 2 : 1),
             meta_l1 + hy4moe::META_SCRATCH);
     }
+    HY4_MARK(0, 0xF0FF);  // ended
 }
