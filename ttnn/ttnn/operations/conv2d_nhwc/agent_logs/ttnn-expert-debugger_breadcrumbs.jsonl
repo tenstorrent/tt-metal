@@ -1,0 +1,2 @@
+{"event":"stress","details":"stress probe 240 fixed + 300 fresh-data executions of 6 geometries in one process: 0 mismatches (bitwise + vs torch)","ts":"2026-11-26T17:32:00+00:00"}
+{"event":"result","details":"no repro on chip 1: 23 golden runs (253 in-scope case executions) + 540 stress executions (240 fixed-input bitwise, 300 fresh-data vs torch+bitwise). Inconclusive; points at chip-0 specific / environmental cause.","ts":"2026-11-26T17:57:08+00:00"}
