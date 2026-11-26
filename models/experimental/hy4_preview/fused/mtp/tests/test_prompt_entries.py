@@ -26,9 +26,10 @@ Stages (HY4_PE_STAGES, in this order):
   soak    HY4_PE_SOAK prefill passes in a row, a decode pass of the conversation's blocks behind each: the same block
           gives the same ids and drafts every time, status at rest
 Env: HY4_PE_LAYERS (6 | 78), HY4_PE_SPLIT, HY4_PDM_SHARED, HY4_PE_MAX_SEQ, HY4_PE_POOL, HY4_PE_ENTRIES (1),
-HY4_PE_REC (C: a recording of goal50/mtp/rec) or HY4_PE_PROMPT (a .pt with ``input_ids``: the whole of it is the
-prompt), HY4_PE_ROWS (the host's rows), HY4_PE_GEN (64), HY4_PE_MARGINS (1: the deepest draft's top-1 margin from the
-draft head's hub). Lines start with HY4_PE.
+HY4_PE_REC (C: recordings of goal50/mtp/rec, comma separated; stages rows and drafts run for each) and HY4_PE_PROMPT
+(.pt files with ``input_ids``, the whole of each is a prompt: stage drafts for each, behind the recordings),
+HY4_PE_ROWS (the host's rows), HY4_PE_GEN (64), HY4_PE_MARGINS (1: the deepest draft's top-1 margin from the draft
+head's hub). time and soak run once, on the last prompt. Lines start with HY4_PE.
 """
 
 import os
@@ -56,8 +57,8 @@ POOL = int(os.environ.get("HY4_PE_POOL", "8"))
 ENTRIES = os.environ.get("HY4_PE_ENTRIES", "1") == "1"
 STAGES = os.environ.get("HY4_PE_STAGES", "rows,drafts").split(",")
 REC = os.environ.get("HY4_MTP_REC", "/mnt/data/zni/hy4/kernel/goal50/mtp/rec")
-NAME = os.environ.get("HY4_PE_REC", "C")
-PROMPT = os.environ.get("HY4_PE_PROMPT", "")
+NAMES = [v for v in os.environ.get("HY4_PE_REC", "C").split(",") if v]
+PROMPTS = [v for v in os.environ.get("HY4_PE_PROMPT", "").split(",") if v]
 ROWS_REF = os.environ.get("HY4_PE_ROWS", "/mnt/data/zni/hy4/kernel/goal50/draft/ref_rows")
 GEN = int(os.environ.get("HY4_PE_GEN", "64"))
 WINDOWS = [int(v) for v in os.environ.get("HY4_PE_WINDOWS", "").split(",") if v]
@@ -204,6 +205,112 @@ def feed(model, rows, ids, first, last, hub=None):
     return own, drafts
 
 
+def one_prompt(model, label, rows, FA, FB, hub, name, ids, N, has_rows):
+    """Stages rows and drafts for one prompt: ids[:N] (a recording has the tokens behind it too)."""
+    n_layers = model.layers
+    if "rows" in STAGES and ENTRIES and has_rows:
+        ref = torch.load(f"{ROWS_REF}/{name}_rows_L{n_layers}.pt", weights_only=False)
+        assert [int(t) for t in ref["input_ids"][: N + 1]] == ids[: N + 1], "the host's rows are another prompt's"
+        # (N + 1 positions: the level's row of position N - 1 takes the recorded token at N from the chunk's own
+        # input; the row of the LAST position of a pass is made with the pass's pad token: not compared)
+        times = prefill(model, ids[: N + 1], N + 1)
+        host = model.bridge.read_host()
+        got, want = host.latent(0, n_layers, N), ref["rows"][:N].float()
+        lat = 512  # (k_pass | k_rope: 512 + 64)
+        p_lat, p_rope = row_pcc(got[:, :lat], want[:, :lat]), row_pcc(got[:, lat:], want[:, lat:])
+        rel = (got - want).norm(dim=-1) / want.norm(dim=-1)
+        worst = int(p_lat.argmin())
+        logger.info(
+            f"HY4_PE {label} ROWS of {name}'s {N} prompt positions, the level's slot {n_layers} of the workbench against the "
+            f"host's (fp32): latent part pcc min {float(p_lat.min()):.6f} (position {worst}) mean {float(p_lat.mean()):.6f}; "
+            f"RoPE part pcc min {float(p_rope.min()):.6f} mean {float(p_rope.mean()):.6f}; |difference| / |row| mean "
+            f"{float(rel.mean()):.4f} max {float(rel.max()):.4f}; rows' RMS device {float(got.pow(2).mean().sqrt()):.4f} host "
+            f"{float(want.pow(2).mean().sqrt()):.4f}; positions 0, 1, {N - 1}: pcc {[round(float(p_lat[i]), 5) for i in (0, 1, N - 1)]}; "
+            f"the trunk's last slot against the level's (they must differ): pcc "
+            f"{pcc(host.latent(0, n_layers - 1, N), got):.4f}; passes {[round(t, 2) for t in times]} s"
+        )
+        from models.experimental.hy4_preview.tt import frames as F
+
+        keys = host.index_key(0, n_layers, N)
+        want_k = F.index_to_device(ref["index_keys"][:N].float(), 64)
+        p_key = row_pcc(keys, want_k)
+        logger.info(
+            f"HY4_PE {label} ROWS: the level's index keys (the index cache's last slot) against the host's: pcc min "
+            f"{float(p_key.min()):.6f} mean {float(p_key.mean()):.6f}"
+        )
+        assert float(p_lat.mean()) > 0.99 and float(p_rope.mean()) > 0.99, "the level's rows are not the layer's"
+
+    if "drafts" in STAGES:
+        times = prefill(model, ids[:N], N)  # (as the serving loop: the prompt alone)
+        model.copy_out([(k, FA[k]) for k in range(fr.frames_for(N))])
+        model.set_tables([FA if r in rows else None for r in range(ROWS)])
+        arms = (
+            [("own", N - 1)] + [(f"w{w}", max(0, N - 1 - w)) for w in WINDOWS] + ([("level", None)] if ENTRIES else [])
+        )
+        runs = {}
+        for arm, start in arms:
+            tokens, anchors, passes, call_s = generate(model, rows, ids, N, GEN, start, hub if arm == "level" else None)
+            runs[arm] = (tokens, anchors, passes)
+            by = {}
+            for q, (d, _) in sorted(anchors.items()):
+                by[len(d)] = by.get(len(d), 0) + 1
+            status = model.status()
+            logger.info(
+                f"HY4_PE {label} DRAFTS {name} ({N} prompt tokens through the stack in {len(times)} passes of "
+                f"{sum(times) / len(times):.2f} s) arm {arm} (the layer's entries from position "
+                f"{0 if start is None else start}): {GEN} tokens in {passes} passes: {GEN / passes:.3f} tokens a pass; "
+                f"{1e3 * call_s:.2f} ms a call; anchors by drafts handed on {by}; status {status or 'at rest'}"
+                + (
+                    f"; the hub's top id = the device's deepest draft at "
+                    f"{sum(h[0] == d[-1] for d, h in anchors.values() if h is not None)} of "
+                    f"{sum(h is not None for _, h in anchors.values())} anchors"
+                    if arm == "level" and hub is not None
+                    else ""
+                )
+            )
+            assert not status, status
+            assert tokens == runs["own"][0], f"arm {arm}: the committed tokens differ from arm own's"
+        if FED and ENTRIES:
+            tokens, anchors, _ = runs["level"]
+            line = ids[:N] + tokens
+            model.set_tables([FB if r in rows else None for r in range(ROWS)])
+            t0 = time.perf_counter()
+            feed(model, rows, line, 0, N - 1)
+            own, fed = feed(model, rows, line, N - 1, len(line) - 1, hub)
+            same_tokens = sum(own[q] == line[q + 1] for q in own if own[q] is not None)
+            common = [q for q in sorted(anchors) if q in fed and anchors[q][0]]
+            eq = [
+                (
+                    sum(anchors[q][0][:d] == fed[q][0][:d] for q in common if len(anchors[q][0]) >= d),
+                    sum(len(anchors[q][0]) >= d for q in common),
+                )
+                for d in (1, 2, 3)
+            ]
+            first = {}
+            for q in common:
+                a, b = anchors[q][0], fed[q][0][: len(anchors[q][0])]
+                d = next((i for i in range(len(a)) if a[i] != b[i]), None)
+                if d is not None:
+                    first[d + 1] = first.get(d + 1, 0) + 1
+            deep = [
+                (q, anchors[q][1], fed[q][1]) for q in common if anchors[q][1] is not None and fed[q][1] is not None
+            ]
+            differ = [(q, round(a[1], 2), round(b[1], 2)) for q, a, b in deep if a[0] != b[0]]
+            margins = sorted(a[1] for _, a, _ in deep)
+            status = model.status()
+            logger.info(
+                f"HY4_PE {label} DRAFTS {name} arm fed (the prompt's {N - 1} positions by decode passes of {len(rows)} forced rows, "
+                f"then arm level's {len(tokens)} tokens forced; {time.perf_counter() - t0:.0f} s): the model's own token = "
+                f"arm level's on {same_tokens} of {len(own)} generated positions; the drafts at arm level's {len(common)} "
+                f"anchors against arm level's: equal at depth 1 / 1-2 / 1-3 on {eq} (equal, anchors with that many); the "
+                f"first draft that differs is draft {dict(sorted(first.items()))}; the deepest draft where both arms' hub "
+                f"was read ({len(deep)} anchors): differs at {len(differ)}: (position, level's top-1 margin, fed's) "
+                f"{differ[:24]}; level's margins there over all {len(margins)}: median "
+                f"{margins[len(margins) // 2] if margins else None}; status {status or 'at rest'}"
+            )
+            assert not status, status
+
+
 @galaxy
 @pytest.mark.timeout(0)
 def test_prompt_entries(mesh_device):
@@ -213,15 +320,21 @@ def test_prompt_entries(mesh_device):
         + (f", layers {SHARED[0]}..{SHARED[-1]} ({len(SHARED)}) on one copy of the experts" if SHARED else "")
         + f", drafts: the fill and 2 steps, the stack's MTP level {'ON' if ENTRIES else 'off'}]"
     )
-    if PROMPT:
-        seq = torch.load(PROMPT, weights_only=False)
-        ids = [int(t) for t in seq["input_ids"]]
-        N, name = len(ids), os.path.basename(PROMPT)
-    else:
-        seq = torch.load(f"{REC}/{NAME}/seq0_greedy.pt", weights_only=False)
-        ids, N, name = [int(t) for t in seq["input_ids"]], int(seq["prompt_len"]), NAME
+    work = []  # (name, ids, prompt tokens, the host has its rows)
+    for rec in NAMES:
+        seq = torch.load(f"{REC}/{rec}/seq0_greedy.pt", weights_only=False)
+        work.append((rec, [int(t) for t in seq["input_ids"]], int(seq["prompt_len"]), True))
+    for path in PROMPTS:
+        seq = torch.load(path, weights_only=False)
+        work.append((os.path.basename(path), [int(t) for t in seq["input_ids"]], int(seq["input_ids"].numel()), False))
+    assert work, "HY4_PE_REC or HY4_PE_PROMPT"
     assert ENTRIES or not WINDOWS, "a window of prompt entries needs the level"
-    assert N + GEN + 8 <= MAX_SEQ and fr.frames_for(N + GEN + 8) * (2 if FED and "drafts" in STAGES else 1) <= POOL
+    longest = max(n for _, _, n, _ in work)
+    assert longest + GEN + 8 <= MAX_SEQ, (longest, GEN, MAX_SEQ)
+    assert fr.frames_for(longest + GEN + 8) * (2 if FED and ENTRIES and "drafts" in STAGES else 1) <= POOL, (
+        longest,
+        POOL,
+    )
     t0 = time.perf_counter()
     model = PrefillDecodeModel(
         mesh,
@@ -239,9 +352,10 @@ def test_prompt_entries(mesh_device):
         f"{model.capture_free_mb} MB free before it and took at least {model.capture_peak_mb} MB"
     )
     try:
-        frames = fr.frames_for(N + GEN + 8)
+        frames = fr.frames_for(longest + GEN + 8)
         FA, FB = list(range(frames)), list(range(frames, 2 * frames))
         rows = list(range(model.max_block))
+        name, ids, N, _ = work[0]
         if is_mock():  # (the programs of every kind of pass compile; nothing runs)
             model.set_tables([FA if r in rows else None for r in range(ROWS)])
             generate(model, rows, ids, N, 6, None)
@@ -249,112 +363,9 @@ def test_prompt_entries(mesh_device):
             logger.info(f"HY4_PE {label}: the mock compiled the pool, the copies and the passes (free and forced)")
             return
         hub = Hub(model) if MARGINS else None
-
-        if "rows" in STAGES and ENTRIES:
-            ref = torch.load(f"{ROWS_REF}/{name}_rows_L{n_layers}.pt", weights_only=False)
-            assert [int(t) for t in ref["input_ids"][: N + 1]] == ids[: N + 1], "the host's rows are another prompt's"
-            # (N + 1 positions: the level's row of position N - 1 takes the recorded token at N from the chunk's own
-            # input; the row of the LAST position of a pass is made with the pass's pad token: not compared)
-            times = prefill(model, ids[: N + 1], N + 1)
-            host = model.bridge.read_host()
-            got, want = host.latent(0, n_layers, N), ref["rows"][:N].float()
-            lat = 512  # (k_pass | k_rope: 512 + 64)
-            p_lat, p_rope = row_pcc(got[:, :lat], want[:, :lat]), row_pcc(got[:, lat:], want[:, lat:])
-            rel = (got - want).norm(dim=-1) / want.norm(dim=-1)
-            worst = int(p_lat.argmin())
-            logger.info(
-                f"HY4_PE {label} ROWS of {name}'s {N} prompt positions, the level's slot {n_layers} of the workbench against the "
-                f"host's (fp32): latent part pcc min {float(p_lat.min()):.6f} (position {worst}) mean {float(p_lat.mean()):.6f}; "
-                f"RoPE part pcc min {float(p_rope.min()):.6f} mean {float(p_rope.mean()):.6f}; |difference| / |row| mean "
-                f"{float(rel.mean()):.4f} max {float(rel.max()):.4f}; rows' RMS device {float(got.pow(2).mean().sqrt()):.4f} host "
-                f"{float(want.pow(2).mean().sqrt()):.4f}; positions 0, 1, {N - 1}: pcc {[round(float(p_lat[i]), 5) for i in (0, 1, N - 1)]}; "
-                f"the trunk's last slot against the level's (they must differ): pcc "
-                f"{pcc(host.latent(0, n_layers - 1, N), got):.4f}; passes {[round(t, 2) for t in times]} s"
-            )
-            from models.experimental.hy4_preview.tt import frames as F
-
-            keys = host.index_key(0, n_layers, N)
-            want_k = F.index_to_device(ref["index_keys"][:N].float(), 64)
-            p_key = row_pcc(keys, want_k)
-            logger.info(
-                f"HY4_PE {label} ROWS: the level's index keys (the index cache's last slot) against the host's: pcc min "
-                f"{float(p_key.min()):.6f} mean {float(p_key.mean()):.6f}"
-            )
-            assert float(p_lat.mean()) > 0.99 and float(p_rope.mean()) > 0.99, "the level's rows are not the layer's"
-
-        if "drafts" in STAGES:
-            times = prefill(model, ids[:N], N)  # (as the serving loop: the prompt alone)
-            model.copy_out([(k, FA[k]) for k in range(fr.frames_for(N))])
-            model.set_tables([FA if r in rows else None for r in range(ROWS)])
-            arms = (
-                [("own", N - 1)]
-                + [(f"w{w}", max(0, N - 1 - w)) for w in WINDOWS]
-                + ([("level", None)] if ENTRIES else [])
-            )
-            runs = {}
-            for arm, start in arms:
-                tokens, anchors, passes, call_s = generate(
-                    model, rows, ids, N, GEN, start, hub if arm == "level" else None
-                )
-                runs[arm] = (tokens, anchors, passes)
-                by = {}
-                for q, (d, _) in sorted(anchors.items()):
-                    by[len(d)] = by.get(len(d), 0) + 1
-                status = model.status()
-                logger.info(
-                    f"HY4_PE {label} DRAFTS {name} ({N} prompt tokens through the stack in {len(times)} passes of "
-                    f"{sum(times) / len(times):.2f} s) arm {arm} (the layer's entries from position "
-                    f"{0 if start is None else start}): {GEN} tokens in {passes} passes: {GEN / passes:.3f} tokens a pass; "
-                    f"{1e3 * call_s:.2f} ms a call; anchors by drafts handed on {by}; status {status or 'at rest'}"
-                    + (
-                        f"; the hub's top id = the device's deepest draft at "
-                        f"{sum(h[0] == d[-1] for d, h in anchors.values() if h is not None)} of "
-                        f"{sum(h is not None for _, h in anchors.values())} anchors"
-                        if arm == "level" and hub is not None
-                        else ""
-                    )
-                )
-                assert not status, status
-                assert tokens == runs["own"][0], f"arm {arm}: the committed tokens differ from arm own's"
-            if FED and ENTRIES:
-                tokens, anchors, _ = runs["level"]
-                line = ids[:N] + tokens
-                model.set_tables([FB if r in rows else None for r in range(ROWS)])
-                t0 = time.perf_counter()
-                feed(model, rows, line, 0, N - 1)
-                own, fed = feed(model, rows, line, N - 1, len(line) - 1, hub)
-                same_tokens = sum(own[q] == line[q + 1] for q in own if own[q] is not None)
-                common = [q for q in sorted(anchors) if q in fed and anchors[q][0]]
-                eq = [
-                    (
-                        sum(anchors[q][0][:d] == fed[q][0][:d] for q in common if len(anchors[q][0]) >= d),
-                        sum(len(anchors[q][0]) >= d for q in common),
-                    )
-                    for d in (1, 2, 3)
-                ]
-                first = {}
-                for q in common:
-                    a, b = anchors[q][0], fed[q][0][: len(anchors[q][0])]
-                    d = next((i for i in range(len(a)) if a[i] != b[i]), None)
-                    if d is not None:
-                        first[d + 1] = first.get(d + 1, 0) + 1
-                deep = [
-                    (q, anchors[q][1], fed[q][1]) for q in common if anchors[q][1] is not None and fed[q][1] is not None
-                ]
-                differ = [(q, round(a[1], 2), round(b[1], 2)) for q, a, b in deep if a[0] != b[0]]
-                margins = sorted(a[1] for _, a, _ in deep)
-                status = model.status()
-                logger.info(
-                    f"HY4_PE {label} DRAFTS {name} arm fed (the prompt's {N - 1} positions by decode passes of {len(rows)} forced rows, "
-                    f"then arm level's {len(tokens)} tokens forced; {time.perf_counter() - t0:.0f} s): the model's own token = "
-                    f"arm level's on {same_tokens} of {len(own)} generated positions; the drafts at arm level's {len(common)} "
-                    f"anchors against arm level's: equal at depth 1 / 1-2 / 1-3 on {eq} (equal, anchors with that many); the "
-                    f"first draft that differs is draft {dict(sorted(first.items()))}; the deepest draft where both arms' hub "
-                    f"was read ({len(deep)} anchors): differs at {len(differ)}: (position, level's top-1 margin, fed's) "
-                    f"{differ[:24]}; level's margins there over all {len(margins)}: median "
-                    f"{margins[len(margins) // 2] if margins else None}; status {status or 'at rest'}"
-                )
-                assert not status, status
+        for name, ids, N, has_rows in work:
+            one_prompt(model, label, rows, FA, FB, hub, name, ids, N, has_rows)
+        name, ids, N, _ = work[-1]
 
         if "time" in STAGES:
             reps = [
