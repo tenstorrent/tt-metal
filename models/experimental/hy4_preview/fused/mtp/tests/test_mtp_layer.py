@@ -30,7 +30,7 @@ import pytest
 import torch
 from loguru import logger
 
-from models.experimental.hy4_preview.fused.model.program import is_mock
+from models.experimental.hy4_preview.fused.model.program import is_mock, worker_l1_size
 from models.experimental.hy4_preview.fused.mtp import plan as P
 from models.experimental.hy4_preview.fused.mtp.layer_model import HIDDEN, BlockInput, MtpLayerModel
 from models.experimental.hy4_preview.tests.common import pcc
@@ -51,7 +51,7 @@ DEPTH = 3
 TRACE_REGION = 64 << 20
 galaxy = pytest.mark.parametrize(
     "device_params, mesh_device",
-    [(dict(pb.device_params(), trace_region_size=TRACE_REGION), MESH)],
+    [(dict(pb.device_params(), trace_region_size=TRACE_REGION, worker_l1_size=worker_l1_size()), MESH)],
     indirect=True,
     ids=["8x4"],
 )

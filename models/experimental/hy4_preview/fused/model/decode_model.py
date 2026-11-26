@@ -78,12 +78,32 @@ MESH = (8, 4)
 TRACE_REGION = 64 << 20  # what the tests open the mesh with
 
 
-def mesh_requirements() -> dict:
+# The longest extra of the kernel config ring the DRAFT form's L1 leaves (mtp=True with frame tables and
+# set_draft_input: tensors 584,448 B a core under the MoE program's 826,752 B of buffers): 128 B less than
+# program.RING_EXTRA. The replay of the trace's layout (fused/mtp/tests/test_draft_ring.py) gives the 78-layer pass
+# with drafts one stalled launch of 323 for 16,192 .. 16,576 B (64 on the default ring).
+DRAFT_RING_EXTRA = 16_256
+
+
+def ring_worker_l1(draft: bool = False) -> int:
+    """ttnn.open_mesh_device(worker_l1_size=) for the fused decode: program.worker_l1_size() (the ring RING_EXTRA or
+    HY4_RING_EXTRA bytes longer than the device's default); for the draft form at most DRAFT_RING_EXTRA longer."""
+    from models.experimental.hy4_preview.fused.model.program import DEFAULT_WORKER_L1, worker_l1_size
+
+    size = worker_l1_size()
+    return max(size, DEFAULT_WORKER_L1 - DRAFT_RING_EXTRA) if draft else size
+
+
+def mesh_requirements(draft: bool = False) -> dict:
     """What the 8x4 mesh must be opened with for a DecodeModel (what tests/test_decode_model.py's fixture and
     DecodeModel.open do), as data: a caller that opens the mesh itself (a vLLM plugin class) passes the same.
-    Everything not named is the device's default (worker_l1_size; dispatch cores: type WORKER, axis COL, which is
-    what tt_py_test_utils_common.device_params.get_updated_device_params gives on Blackhole without a
-    fabric_tensix_config)."""
+    Everything not named is the device's default (dispatch cores: type WORKER, axis COL, which is what
+    tt_py_test_utils_common.device_params.get_updated_device_params gives on Blackhole without a
+    fabric_tensix_config). worker_l1_size: fused/model/program.py worker_l1_size(): every core's kernel config ring
+    16,384 B longer than the device's default (and its allocatable L1 that much shorter): with the default ring
+    about every fourth launch of a pass's trace is recorded with a stall on the program before it (19 us each:
+    goal50/model2/REQUEST_RING.md); HY4_RING_EXTRA=0 gives the default ring. draft: for a model with the draft form
+    (mtp=True, set_draft_input): ring_worker_l1(draft=True)."""
     from models.experimental.hy4_preview.tt import prefill_bridge as pb
 
     return {
@@ -97,7 +117,7 @@ def mesh_requirements() -> dict:
         "fabric_max_packet_payload_size_bytes": pb.fabric_payload_size(),  # (12,352: the sender's ops are sized by it)
         "l1_small_size": pb.SHARED_L1_SMALL,  # 32,768
         "trace_region_size": TRACE_REGION,  # (with trace=True; a step's trace is far smaller)
-        "worker_l1_size": None,
+        "worker_l1_size": ring_worker_l1(draft),
         "dispatch_core_type": "WORKER",
         "dispatch_core_axis": "COL",
     }
@@ -152,6 +172,7 @@ class DecodeModel:
         mtp=False,
         mtp_streams=None,
         feed=None,
+        shard_tables=False,
     ):
         """layers: the checkpoint's first ``layers`` layers with the model's head (78: the model; fewer: the cut
         models the reference's goldens are recorded for). max_positions: rounded up to frames of 8,192.
@@ -193,7 +214,11 @@ class DecodeModel:
         forced ids only for rows whose token is not the device's own: a free-running pass makes no host write.
         False: the host writes ids, positions, RoPE tiles and contexts before every pass (the form before).
         None (the default): True, unless the environment says HY4_DM_FEED=0 (a like-for-like run of the host form
-        through a caller that does not pass the argument)."""
+        through a caller that does not pass the argument).
+        shard_tables: the embedding table, and the draft form's token table (fused/mtp block_input.py), held ONCE on
+        the mesh, sharded by token id (ends_fused.py EndsIn(sharded=True): chip c the rows of its 1/32 of the
+        vocabulary; the pass's rows reach the root through the MLP transport): 1.438 GB of DRAM a chip back a table
+        for + 36 us a launch of IN. False: the environment's HY4_IN_SHARDED decides (EndsIn's own default)."""
         assert (
             rope_pairing() == "interleaved"
         ), "this checkpoint's RoPE pairing is interleaved: HY4_ROPE_PAIRING=interleaved"
@@ -290,7 +315,8 @@ class DecodeModel:
         table, head_w = PP.checkpoint_tensors(["model.embed_tokens.weight", "lm_head.weight"])
         self.vocab = int(table.shape[0])
         assert self.vocab == EF.VOCAB_PER_CHIP * mesh_device.get_num_devices(), self.vocab
-        self.ein = EF.EndsIn(st, table)
+        self.ein = EF.EndsIn(st, table, sharded=True if shard_tables else None)
+        self.shard_tables = bool(self.ein.sharded)
         stream = EF.head_stream(mesh_device, lambda c: head_w[c * EF.VOCAB_PER_CHIP : (c + 1) * EF.VOCAB_PER_CHIP])
         self.head = EF.EndsHead(st, 2 * self.layers, stream, K=1)
         self.ids_in, self.ids_out = EF.id_tensor(mesh_device), EF.id_tensor(mesh_device)
@@ -570,7 +596,10 @@ class DecodeModel:
         from models.experimental.hy4_preview.tt import prefill_bridge as pb
         from tt_py_test_utils_common.device_params import get_updated_device_params
 
-        params = get_updated_device_params(dict(pb.device_params(), trace_region_size=int(trace_region_size)))
+        # (the longer kernel config ring: mesh_requirements; a caller's own value in pb.device_params stays)
+        params = dict(pb.device_params(), trace_region_size=int(trace_region_size))
+        params.setdefault("worker_l1_size", ring_worker_l1(bool(kwargs.get("mtp"))))
+        params = get_updated_device_params(params)
         fabric_config, reliability = params.pop("fabric_config"), params.pop("reliability_mode")
         router = params.pop("fabric_router_config")
         ttnn.set_fabric_config(
@@ -945,9 +974,12 @@ class DecodeModel:
             device=mesh,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
+        # chain "rows" with the inputs on the device: a step's RoPE tiles ARE the pass's (its kernel in the step's IN
+        # program writes them right before the step's P1; the pass's next IN writes them again): no L1 of a step's own
+        shared = self.feed is not None and self.draft_chain == "rows"
         step = {
-            "rope": tp.core_buffer(mesh, [A.QUERY_HUB], 2 * a.lay.row_tile),
-            "cs": dram(tuple(a.cs.shape), ttnn.bfloat16, ttnn.TILE_LAYOUT),
+            "rope": a.rope if shared else tp.core_buffer(mesh, [A.QUERY_HUB], 2 * a.lay.row_tile),
+            "cs": a.cs if shared else dram(tuple(a.cs.shape), ttnn.bfloat16, ttnn.TILE_LAYOUT),
             "positions": dram(tuple(a.positions.shape), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT),
             # (the range form reads no table: the step's selection is its positions page and the starts page)
             "sel": None if self.draft_ranges else dram((1, 1, 1 + ROWS, self.cfg.topk), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT),
