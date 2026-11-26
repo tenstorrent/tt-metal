@@ -40,8 +40,10 @@ def test_sub_context_of_this_rank_alone(world):
     sub.barrier()
 
 
-def test_current_world_refuses_before_initialization():
-    # A fresh interpreter outside any MPI launch: this test process may already have initialized the context.
+def test_current_world_refuses_before_initialization(release_metal_env):
+    # A fresh interpreter outside any MPI launch: this test process may already have initialized the context. The
+    # child imports ttml, which waits for any device this process still holds: release them first.
+    release_metal_env()
     env = {k: v for k, v in os.environ.items() if not k.startswith(("OMPI_", "PMIX_", "PRTE_", "TT_RUN_"))}
     code = (
         "import ttml, ttnn\n"
