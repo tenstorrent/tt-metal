@@ -16,7 +16,8 @@ L1 / glue / matmul configs on):
   shared     Qwen38MoE._shared_partial
 
 plus `routed-l1`: the routed part with the L1 intermediates kept up to m = 128 (k <= 3), an A/B of the decode_l1
-limit (the split stays slices + concat: a view needs m = 32).
+limit (the split stays slices + concat: a view needs m = 32). Since 2026-11-26 the default keeps L1 to 128 rows too
+(tt/moe.py L1_ROUTED_MAX_ROWS, from this A/B), so both targets now run the same path.
 
 Random weights: today's routed path computes all local experts for every dispatched row whatever the routing, so its
 cost does not depend on which experts are picked. Prints `MOE_VERIFY_ROWS ...` lines; per extra input over the 48

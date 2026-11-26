@@ -85,6 +85,11 @@ COMPUTE_SOFTMAX_FP32 = ttnn.types.BlackholeComputeKernelConfig(
 DOWN_GRID_COLS, DOWN_GRID_ROWS = 10, 8
 DOWN_IN0_BLOCK_W = 10
 DOWN_MAX_TOKENS_PER_ROW = 128  # largest swept N
+# The routed path's intermediates stay in L1 up to this many dispatched rows: a decode step's 32 (one tile row), and a
+# speculative verify step's 32 (k + 1) up to k = 3. Measured on the Galaxy 2026-11-26 (test_galaxy_moe_verify_rows,
+# routed vs routed-l1): 0.662 / 0.755 / 0.833 -> 0.624 / 0.667 / 0.732 ms per layer at 64 / 96 / 128 rows (DRAM -> L1),
+# i.e. -1.8 / -4.2 / -4.8 ms per 48-layer step; it fit in L1 next to the decode step's other buffers.
+L1_ROUTED_MAX_ROWS = 4 * ttnn.TILE_SIZE
 MAX_SUBBLOCK_TILES = 4  # out_subblock_h * out_subblock_w limit with fp32 dest accumulation
 
 
@@ -789,9 +794,9 @@ class Qwen38MoE:
         return self._weight_selectors[n]
 
     def _routed_memory_config(self, m):
-        """Where the routed path keeps its intermediates for m dispatched rows: L1 at decode (decode_l1, at most one
-        tile row), else DRAM."""
-        return ttnn.L1_MEMORY_CONFIG if self.cfg.decode_l1 and m <= ttnn.TILE_SIZE else ttnn.DRAM_MEMORY_CONFIG
+        """Where the routed path keeps its intermediates for m dispatched rows: L1 at decode and at a speculative
+        verify step's few rows per user (decode_l1, at most L1_ROUTED_MAX_ROWS), else DRAM."""
+        return ttnn.L1_MEMORY_CONFIG if self.cfg.decode_l1 and m <= L1_ROUTED_MAX_ROWS else ttnn.DRAM_MEMORY_CONFIG
 
     def _routed_partial(self, x, indices, weights):
         """Routed experts of this column for the row's N tokens -> [1,1,N,H] partial (sum over columns = output)."""

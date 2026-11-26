@@ -327,6 +327,9 @@ def test_moe_block_matches_hf(mesh_device, n_experts, tokens, multicore_router):
     [
         pytest.param(1, id="decode"),  # 8 dispatched rows: L1, k-sum matmul, slices (not one full tile row)
         pytest.param(4, id="slot-decode"),  # 32 dispatched rows: L1, k-sum matmul, the expert split as a view
+        # A speculative verify step's k + 1 rows per user (L1 up to 128 dispatched rows since 2026-11-26, slices):
+        pytest.param(8, id="verify-k1"),  # 64 dispatched rows
+        pytest.param(16, id="verify-k3"),  # 128 dispatched rows
         pytest.param(32, id="decode32"),  # 256 dispatched rows: DRAM, k-sum matmul, slices
     ],
 )
