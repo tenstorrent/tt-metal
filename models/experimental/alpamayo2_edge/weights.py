@@ -24,6 +24,9 @@ VISION_PREFIX = "vlm.model.visual."
 PROJECTOR_PREFIX = "vlm.model.projector."
 TEXT_PREFIX = "vlm.model.language_model."
 LM_HEAD_PREFIX = "vlm.lm_head."
+EXPERT_PREFIX = "expert.expert."
+ACTION_IN_PROJ_PREFIX = "expert.action_in_proj."
+ACTION_OUT_PROJ_PREFIX = "expert.action_out_proj."
 _INDEX = "model.safetensors.index.json"
 
 
@@ -91,3 +94,11 @@ def text_state_dicts(config: TextConfig) -> tuple[dict, dict]:
     """The language model's and ``lm_head``'s state dicts, down to ``config``'s decoder layers."""
     text = checkpoint_state_dict(TEXT_PREFIX, "layers.", config.num_hidden_layers)
     return text, checkpoint_state_dict(LM_HEAD_PREFIX)
+
+
+@lru_cache
+def expert_state_dicts(config: TextConfig) -> tuple[dict, dict, dict]:
+    """The action expert's decoder, action input projection and action output projection state dicts,
+    down to ``config``'s decoder layers."""
+    decoder = checkpoint_state_dict(EXPERT_PREFIX, "layers.", config.num_hidden_layers)
+    return decoder, checkpoint_state_dict(ACTION_IN_PROJ_PREFIX), checkpoint_state_dict(ACTION_OUT_PROJ_PREFIX)

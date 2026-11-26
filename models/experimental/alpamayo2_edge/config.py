@@ -2,7 +2,8 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""Alpamayo 2 Edge vision tower, projector, language model and prompt settings, read from the HF config.
+"""Alpamayo 2 Edge vision tower, projector, language model, action expert and prompt settings, read from
+the HF config.
 
 Shared by the PyTorch reference and the TTNN model.
 """
@@ -78,7 +79,20 @@ class TextConfig:
 
     @classmethod
     def from_hf_config(cls, config: dict, num_hidden_layers: int | None = None) -> "TextConfig":
-        text = config["vlm_config"]["text_config"]
+        return cls._from_text_config(config["vlm_config"]["text_config"], num_hidden_layers)
+
+    @classmethod
+    def expert_from_hf_config(cls, config: dict, num_hidden_layers: int | None = None) -> "TextConfig":
+        """The action expert's decoder: the language model's architecture, narrower, with as many layers;
+        layer i reads the language model's layer i KV cache, so the KV head geometry is the same."""
+        expert = cls._from_text_config(config["expert_config"]["llm_config"], num_hidden_layers)
+        language_model = cls.from_hf_config(config, num_hidden_layers)
+        for field in ("num_hidden_layers", "num_key_value_heads", "head_dim"):
+            assert getattr(expert, field) == getattr(language_model, field), f"the expert's {field} differs"
+        return expert
+
+    @classmethod
+    def _from_text_config(cls, text: dict, num_hidden_layers: int | None) -> "TextConfig":
         assert text["hidden_act"] == "relu2", text["hidden_act"]
         assert not text["attention_bias"] and not text["mlp_bias"], "the TTNN model has no projection biases"
         assert not text["tie_word_embeddings"], "the reference loads lm_head separately"
@@ -98,6 +112,40 @@ class TextConfig:
             rope_theta=float(rope["rope_theta"]),
             mrope_section=tuple(rope["mrope_section"]),
             vocab_size=text["vocab_size"],
+        )
+
+
+@dataclass(frozen=True)
+class ActionConfig:
+    """The action expert's tokens, their input projection and the flow sampler: one token per waypoint,
+    an action of ``action_dim`` values each, integrated over ``flow_steps`` Euler steps."""
+
+    n_waypoints: int = 64
+    action_dim: int = 2
+    fourier_feats: int = 20
+    max_freq: float = 100.0
+    in_proj_hidden: int = 512
+    in_proj_layers: int = 2
+    in_proj_norm_eps: float = 1e-5
+    flow_steps: int = 10
+
+    @classmethod
+    def from_hf_config(cls, config: dict) -> "ActionConfig":
+        expert = config["expert_config"]
+        assert expert[
+            "expert_non_causal_attention"
+        ], "the expert attends to its tokens and the cache without a causal mask"
+        flow = expert["diffusion_cfg"]
+        assert flow["int_method"] == "euler", flow["int_method"]
+        assert not flow["use_classifier_free_guidance"], "the expert runs one velocity per step"
+        in_proj = expert["action_in_proj_cfg"]
+        return cls(
+            n_waypoints=expert["action_space_cfg"]["n_waypoints"],
+            fourier_feats=in_proj["num_fourier_feats"],
+            max_freq=float(in_proj["max_freq"]),
+            in_proj_hidden=in_proj["hidden_size"],
+            in_proj_layers=in_proj["num_enc_layers"],
+            flow_steps=flow.get("num_inference_steps", cls.flow_steps),
         )
 
 
