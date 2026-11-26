@@ -8,6 +8,8 @@
 //   1. wait (bounded) for the layer input x in this core's x buffer: word W_X, counted by the root chip's sender
 //      (fused/layer_common/transport.py); take the count off.
 //   2. the MoE piece's hub: x to every core, router, union, meta page, release of the expert cores.
+//      (HY4_HUB_EARLY: what of its start needs no x, the layer's bias out of the runtime arguments and its status
+//      words, is done before step 1's wait: hub_router.cpp hy4_moe_hub_early)
 //   3. wait (bounded) until the chip's partial output is complete in this core's output buffer: the piece's word
 //      SEM_OUT has one count per working down core.
 //   4. hand the partial on (hy4l::feed_reduce): to this chip's sender core, or into this chip's own reduce cores'
@@ -58,6 +60,10 @@ void kernel_main() {
     HY4_MARK(2, 0x1000);  // waiting for x
     volatile tt_l1_ptr uint32_t* runs = hy4l::word(hy4l::W_RUNS);
     runs[0] = runs[0] + 1;
+#ifdef HY4_HUB_EARLY
+    // (MlpLayer(hub_early=True)) the MoE hub's bias copy and status clear while x is on its way
+    hy4_moe_hub_early();
+#endif
     if (hy4l::wait_word(hy4l::W_X, 1, hy4l::ST_X)) {
         hy4l::take_word(hy4l::W_X, 1);
     }

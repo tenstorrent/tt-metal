@@ -58,6 +58,19 @@ ROWS = ML.ROWS
 # (on since 2026-11-26 round two: the 6-layer step 3.169 -> 3.069 ms, tokens against the goldens unchanged:
 # g50r_map_L6 / g50r_map_L6_aps, g50r_aps_dm6_P31; HY4_ATTN_PAIR_SUM=0: P2's sums slot by slot, as they were)
 ATTN_PAIR_SUM_DEFAULT = "1"
+# the attention half's two switches of 2026-11-26 afternoon (Stack: the fast defaults' append_stack; set_indexer's
+# windowed merge), each with its environment switch. On since the 6-layer check of 16:20 UTC: golden prompt 31 224 of
+# 256 tokens, logits pcc min 0.992737 mean 0.996725, control 240; prompt 3000 48 of 48, 0.995662 / 0.997141: every
+# figure the same with and without them (g50x_dm6_P31_sw, g50x_dm6_P3000_sw / _base); the 6-layer step at the AgentX
+# shape 2.970 -> 2.804 ms (g50x_map_L6_ring24 / g50x_map_L6_sw_ring24, both with a 24 KB longer kernel config ring).
+ATTN_APPEND_STACK_DEFAULT = "1"
+TOPK_WIN_DEFAULT = "1"
+# the MLP program's site on resident data (fused/layer_mlp MlpLayer(site_resident=), site_fetch.py). On since
+# 2026-11-26 17:50 UTC: one chip bit-equal with the fetching site (g50x_sr_equal_solo); the 6-layer model: golden
+# prompts 31 and 3000 with the same tokens and logits (g50x_dm6_P31_res, g50x_dm6_P3000_res), the MLP program's site
+# 35 -> 20 us, the step 2.787 -> 2.704 ms (g50x_map_L6_res_ring24). An MLP program of the Stack then needs its
+# layer's P2 before it (step_programs / layer_programs give that order).
+MLP_SITE_RESIDENT_DEFAULT = "1"
 # the canary's words on the MLP half's sender core of a head (kernels/canary.cpp): row 0 the check inside P2, row 1
 # the check inside the MLP program, rows 2 and 3 their scratch
 CANARY_CORE = M.SENDER
@@ -66,6 +79,25 @@ HIDDEN = A.HIDDEN
 PAYLOAD = A.PAYLOAD  # x and F: [8, 6144] BF16
 # arena ranges the MLP half uses (the attention's own are in layer_attn/program.py)
 MLP_STAGING, MLP_LANDING1 = A.A_STAGING, A.A_LANDING1  # sender / reduce cores
+
+
+# ---- the kernel config ring (tests/test_launch_ring.py has the mechanism and the replay of the host's layout) ---------
+# A Blackhole core's ring of kernel binaries and launch data lies between MEM_MAP_END (41,888) and the start of the
+# worker L1: 70,688 B by default. The three programs of a layer need 80.5 KB of binaries, so on the default ring
+# about every fourth launch of a pass's trace is recorded with a stall on the program directly before it (19 us in
+# series with the pass, each). A mesh opened with ``worker_l1_size=worker_l1_size()`` has a ring RING_EXTRA bytes
+# longer and every core RING_EXTRA bytes less allocatable L1.
+DEFAULT_RING = 70_688
+DEFAULT_WORKER_L1 = 1536 * 1024 - 41_888 - DEFAULT_RING  # 1,460,288
+RING_EXTRA = 16_384
+
+
+def worker_l1_size(extra=None) -> int:
+    """What to open the 8x4 mesh with (ttnn.open_mesh_device(worker_l1_size=)) for a kernel config ring ``extra``
+    bytes longer than the default (None: HY4_RING_EXTRA, else RING_EXTRA; 0: the default ring)."""
+    extra = int(os.environ.get("HY4_RING_EXTRA", RING_EXTRA)) if extra is None else int(extra)
+    assert extra >= 0 and extra % 64 == 0, extra
+    return DEFAULT_WORKER_L1 - extra
 
 
 def mlp_landing2(lay) -> int:
@@ -240,6 +272,10 @@ class Stack:
                     # (the lane-sum fold of Xa's statistic tiles: the half 226.4 -> 219.4 us, the attention
                     # implementer's ladder to 32 chips; an 8-row layout only; HY4_ATTN_LANE_FOLD=0: without it)
                     lane_fold=os.environ.get("HY4_ATTN_LANE_FOLD", "1") != "0",
+                    # (the latent append's multiplies and FP8 cast on 4 stacked tiles: bit-equal rows by
+                    # construction, the attention implementer's ladder to 32 chips, the half with the append 237.9
+                    # -> 230.4 us; HY4_ATTN_APPEND_STACK=0: without it)
+                    append_stack=os.environ.get("HY4_ATTN_APPEND_STACK", ATTN_APPEND_STACK_DEFAULT) != "0",
                 )
             self._attn_kwargs = dict(
                 chips=chips,
@@ -274,7 +310,22 @@ class Stack:
         lay = attn.lay
         self.mlp_ranges = {"staging": lay.staging, "landing1": lay.landing1, "landing2": mlp_landing2(lay)}
         self.hub_x, self.hub_out = HUB_X, (M.PAYLOAD16 if rows16 else HUB_OUT)
-        self.mlp_reduce = list(M.REDUCE16 if rows16 else M.REDUCE)
+        # (HY4_MLP_ROLE_BUFFERS=1 on the 8-row layout: the MoE's large buffers per role, fused/layer_mlp moe_defaults;
+        # a head's reduce cores are then the ones outside the down columns, as on the 16-row layout)
+        self.mlp_role_buffers = bool(M.moe_defaults(arena=True).get("role_buffers"))
+        # MlpLayer(site_resident=True) (HY4_MLP_SITE_RESIDENT=1): us the fetch of the MLP site's data waits after
+        # P2's launch on the root (the root's row readers and post units read DRAM at P2's start; the fetch has
+        # until P2's end). HY4_MLP_SITE_FETCH_HOLD_US.
+        self.site_fetch_hold_us = float(os.environ.get("HY4_MLP_SITE_FETCH_HOLD_US", "30"))
+        # (with the attention's site chain only: the resident form names its buffers through the chain's ranges, and
+        # the next attention site's fetch moves from the MLP site's tail to the root's reduce cores)
+        self.mlp_site_resident = (
+            not rows16
+            and not parse_only
+            and bool(getattr(attn, "site_chain", False))
+            and os.environ.get("HY4_MLP_SITE_RESIDENT", MLP_SITE_RESIDENT_DEFAULT) != "0"
+        )
+        self.mlp_reduce = list(M.REDUCE16 if rows16 or self.mlp_role_buffers else M.REDUCE)
         self.arena_bytes = lay.arena
         assert rows16 or (self.mlp_ranges, self.arena_bytes) == (
             {
@@ -495,6 +546,9 @@ class Stack:
                 transport=self._transport,
                 hub_tensors=hub,
                 split="tp32" if dense else self.mlp_split,
+                # (the MLP program's site on resident data, its fetch riding in the layer's P2: _site_fetch_in_p2; an
+                # 8-row layout only; HY4_MLP_SITE_RESIDENT=0: the site fetches at its start, as it did)
+                site_resident=self.mlp_site_resident,
                 **({} if dense or not self.moe_defines else {"moe_defines": list(self.moe_defines)}),
                 **extra,
             )
@@ -677,8 +731,18 @@ class Stack:
         )
         self.scan = isc.Scan(self.mesh, cfg, keys, [u * self.full_layers for u in range(ROWS)])
         self.cut = isc.Cut(self.scan)
+        # (the full-indexer layers' merge in two rounds, the first at the thresholds of two windows of 2048 keys:
+        # fused/merges TopkMergeHub(windows=True), the attention implementer's: on real consecutive tokens at 6
+        # layers 9,015 merges a chip without one cut outside the windows, tokens and logits identical, the
+        # full-indexer half 365.9 -> 354.9 us. HY4_TOPK_WIN=0: the three rounds of ``bits``)
+        self.topk_win = os.environ.get("HY4_TOPK_WIN", TOPK_WIN_DEFAULT) != "0"
         self.merge = tm.TopkMergeHub(
-            self.mesh, users=ROWS, bits=tuple(bits), survivors=self.scan.out, cuts=self.cut.cuts
+            self.mesh,
+            users=ROWS,
+            bits=tuple(bits),
+            survivors=self.scan.out,
+            cuts=self.cut.cuts,
+            **({"windows": True} if self.topk_win else {}),
         )
         af.set_keys(keys, 0, self.full_layers)
         af.set_scan(self.scan)
@@ -763,6 +827,11 @@ class Stack:
         (measurement: next to a 16-row pass, which has no post-mix yet): the MLP program without its own."""
         a = self._set_of(state)
         self._use(state)
+        m = state.mlp
+        mlp_built = None
+        if getattr(m, "site_resident", False):
+            # (the MLP program first: P2's fetch of the MLP site's data needs the place the MLP program gives them)
+            mlp_built = self._mlp_program(m, mlp_post)
         a._p2_chip = self._p2_chip
         try:
             p1 = a.p1(post=post)
@@ -775,14 +844,22 @@ class Stack:
                 self.audits.append((state.key, "p1", coord, a.feed_audit("p1", coord)))
                 self.audits.append((state.key, "p2", coord, a.feed_audit("p2", coord)))
         a._programs = {}
-        m = state.mlp
+        io, desc = mlp_built if mlp_built is not None else self._mlp_program(m, mlp_post)
+        return [("p1", *p1)] + (self.selection_programs(state) if state.full else []) + [("p2", *p2), ("mlp", io, desc)]
+
+    def _mlp_program(self, m, mlp_post):
+        """(io, MeshProgramDescriptor) of the layer's MLP program as this module assembles it (the canary on the heads;
+        the timing build's stamp words of the resident site's relay)."""
+        if getattr(m, "site_resident", False) and self.timing:
+            # (the attention transport's stamp words of the root's reduce cores: nothing else writes them in the
+            # MLP program)
+            m.fetch_stamps = self.a.t.word_address(tp.W_STAMP)
         m._chip_program = lambda coord, post_: self._mlp_chip(m, coord, post_)
         try:
             io, desc = m.program(post=bool(mlp_post))
         finally:
             del m._chip_program
-        io = [t for t in io if not isinstance(t, Alias)]
-        return [("p1", *p1)] + (self.selection_programs(state) if state.full else []) + [("p2", *p2), ("mlp", io, desc)]
+        return [t for t in io if not isinstance(t, Alias)], desc
 
     def selection_programs(self, state):
         """[(name, io, MeshProgramDescriptor)] of a full layer's scan, merge and cut, between its P1 and its P2. The
@@ -863,7 +940,39 @@ class Stack:
         if stage == "all" and self._has_canary(coord):
             desc.kernels = list(desc.kernels) + [self._canary_kernel("p2")]
             io = io + [self.canary]
+        m = self._current.mlp
+        if stage == "all" and tuple(coord) == self.topo.root and getattr(m, "site_resident", False):
+            io = io + self._site_fetch_in_p2(desc, m)
         return desc, io
+
+    def _site_fetch_in_p2(self, desc, m):
+        """MlpLayer(site_resident=True): the fetch of the layer's MLP site data rides in the root's P2 (fused/layer_mlp
+        site_fetch.py). On the root's site cores P2 leaves the first data-movement processor idle on one column (its
+        reduce cores and four cores without a role); each of those fetches its own data and relays those of the merge
+        core of its grid row. The data go where the MLP program built for this layer has its site's buffers
+        (``m.site_offset``: the MLP program is built before P2, layer_programs). Returns the io tensors to add."""
+        if m.site_offset is None:  # (a caller that builds P2 alone: the audits)
+            self._mlp_chip(m, self.topo.root, True)
+        site = [(c.x, c.y) for c in self.site.cores]
+        taken = set()
+        for kernel in desc.kernels:
+            cfg = kernel.config
+            if isinstance(cfg, ttnn.WriterConfigDescriptor) or (
+                isinstance(cfg, ttnn.DataMovementConfigDescriptor)
+                and cfg.processor == ttnn.DataMovementProcessor.RISCV_0
+            ):
+                taken |= {(c.x, c.y) for c in ttnn.corerange_to_cores(kernel.core_ranges)}
+        free = [c for c in site if c not in taken]
+        busy = [c for c in site if c in taken]
+        assert free, "P2 leaves no site core's first processor idle"
+        fetchers = {c: [c] for c in free}
+        for c in busy:  # (the idle core of the same grid row, else the one with the fewest)
+            same = [f for f in free if f[1] == c[1]]
+            fetchers[min(same or free, key=lambda f: len(fetchers[f]))].append(c)
+        stamps = self.mt.word_address(tp.W_STAMP) if self.timing else None
+        return m._fetch().append_riding(
+            desc, self._current.site_mlp, m.site_offset, fetchers, hold_us=self.site_fetch_hold_us, stamps=stamps
+        )
 
     def _mlp_chip(self, m, coord, post):
         desc, io = type(m)._chip_program(m, coord, post)

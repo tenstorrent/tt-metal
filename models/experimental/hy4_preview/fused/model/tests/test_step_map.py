@@ -18,6 +18,9 @@ the attention reads 2,048 rows a row as at the AgentX contexts; the scan's conte
             pass, x at the hub, the release, the chip's partial, F written (the MLP's reduce core); every chip's hub
             stamps (router phase, expert phase); the expert union. P1's stamps do not survive P2 (the same cores'
             words), so P1 with the selection chain of a full layer is what is left of the layer.
+  bounds    (HY4_MAP_BOUNDS=0: without) per mapped layer two more traces, one that ends with its P1 and one with
+            its P2: the root's clock from the F of the MLP program before to P1's first instruction, through P1's
+            stages to P2's first instruction: every program boundary of the layer.
   HEAD      the hubs' stamps of the step's trace; IN alone as a trace.
 
 Lines start with HY4_MAP.
@@ -42,6 +45,7 @@ FEED = int(os.environ.get("HY4_MAP_FEED", "2100"))
 CYCLE_US = 1.0 / 1350
 _default = ",".join(str(k) for k in range(1, TD.LAYERS + 1)) if TD.LAYERS <= 8 else ""
 PREFIXES = [int(v) for v in os.environ.get("HY4_MAP_PREFIXES", _default).split(",") if v]
+BOUNDS = os.environ.get("HY4_MAP_BOUNDS", "1") != "0"
 
 
 def us(a, b):
@@ -72,14 +76,27 @@ def replays(mesh, trace, rounds=3, n=20):
     return out
 
 
+HOLD = "generated/hy4_preview/map_hold"  # (relative to the tree the job runs in)
+
+
 @pytest.mark.timeout(0)
 def test_step_map(monkeypatch):
+    # a queued job is withdrawn without killing anything: while this file exists the test skips before it opens
+    # the mesh (a job that waits for the board's lock reads this file only when its turn comes)
+    if os.path.exists(HOLD):
+        pytest.skip(f"{HOLD} exists: this map job was withdrawn")
     monkeypatch.setattr(DM, "Stack", TimedStack)
+    # (the pass's inputs written by the host, as in every map so far: the test sets them with _inputs and replays the
+    # pass's trace; DecodeModel's device-held inputs would make every replay the NEXT pass)
+    monkeypatch.setenv("HY4_DM_FEED", "0")
+    from models.experimental.hy4_preview.fused.model.tests.test_launch_ring import ring_extra
+
+    extra = ring_extra(monkeypatch)  # (HY4_RING_EXTRA: a longer kernel config ring)
     text = [int(t) for t in TD.golden_of(3000)["input_ids"]]
     feed = FEED if not is_mock() else 2
     assert len(text) >= feed + 7 * 37 + 1
     feeds = [text[37 * r :] for r in range(ROWS)]
-    label = f"step map [{TD.LAYERS} layers, experts {TD.SPLIT}, {feed} positions fed]"
+    label = f"step map [{TD.LAYERS} layers, experts {TD.SPLIT}, {feed} positions fed{f', ring + {extra} B' if extra else ''}]"
     model = DM.DecodeModel.open(layers=TD.LAYERS, max_positions=16_384, check_every=0, mlp_split=TD.SPLIT)
     st, mesh = model.st, model.mesh
     try:
@@ -227,6 +244,80 @@ def test_step_map(monkeypatch):
         )
         status = model.status()
         assert not status, status
+        # ---- the program boundaries of each mapped layer on the ROOT's clock (HY4_MAP_BOUNDS=0: without): a trace
+        # IN | the layers before | P1 and one through the layer's P2. The MLP program of the layer before leaves its
+        # F-written stamps on the root's reduce cores (the MLP transport's words: P1 and P2 do not touch them), P1
+        # its site's and its hubs' stamps (the attention transport's words: P2 overwrites them, so P1 is read from the
+        # trace that ends with it), P2 its first stamp on the merge core (5, 0). A trace is a prefix of the step's
+        # trace, so a launch the host recorded with a stall (test_launch_ring.py) has it in each of them.
+        if BOUNDS and rows:
+            by_key = {r["layer"]: r for r in rows}
+            for k in PREFIXES:
+                state = st.layers[k - 1]
+                a = st._set_of(state)
+                before = [p for n in order[: k - 1] for p in by_layer[n]]
+                mine = by_layer[state.key]
+                # (the trace through P2 first; the one that ends with P1 last and ONCE: its X3 arrivals are taken by
+                # nobody, so the attention set's words are zeroed behind it, as its own P1 tests do)
+                cut_at = {"p2": len(mine) - 1, "p1": 1}
+                got = {}
+                for upto, count in cut_at.items():
+                    programs = before + mine[:count]
+
+                    def launch():
+                        model.ein.launch(model.ids_in)
+                        Stack.launch(programs)
+
+                    trace = capture(launch)
+                    ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
+                    ttnn.synchronize_device(mesh)
+                    ttnn.release_trace(mesh, trace)
+                    aw, mw = a.t.read_words(), mt.read_words()
+                    if upto == "p1":
+                        a.reset_words()
+                    got[upto] = dict(
+                        f_prev=[five(mt, mw, root, c)[3] for c in mt.reduce_cores(root)],
+                        site=five(a.t, aw, root, (st.site.cores[0].x, st.site.cores[0].y)),
+                        pre=five(a.t, aw, root, A.PRE_HUB),
+                        qry=five(a.t, aw, root, A.QUERY_HUB),
+                    )
+                g1, g2 = got["p1"], got["p2"]
+                f0 = g1["f_prev"][0]
+                spread = max(us(f0, v) for v in g1["f_prev"]) if k > 1 else 0.0
+                r = by_key[state.key]
+                logger.info(
+                    f"HY4_MAP {label} BOUNDS layer {state.key} ({r['kind']}), the root's clock, us: "
+                    + (
+                        f"the MLP program before: F written on reduce core 0 -> on the last of the 8 {spread:.1f} -> "
+                        f"P1's first instruction (site core 0) {us(f0, g1['site'][0]):.1f}; "
+                        if k > 1
+                        else "the first layer (IN before it); "
+                    )
+                    + f"P1: site start -> x staged, the broadcast's op ready {us(g1['site'][0], g1['site'][1]):.1f} "
+                    f"-> x in the root's pre hub {us(g1['site'][0], g1['pre'][1]):.1f} -> Xa handed "
+                    f"{us(g1['site'][0], g1['pre'][4]):.1f} -> Xa complete {us(g1['site'][0], g1['qry'][1]):.1f} -> "
+                    f"X3 handed {us(g1['site'][0], g1['qry'][4]):.1f}; "
+                    + (
+                        f"the MLP program before's F -> P2's first instruction (merge core (5, 0)) "
+                        f"{us(g2['f_prev'][0], g2['site'][0]):.1f}, so P1's start -> P2's start "
+                        f"{us(g2['f_prev'][0], g2['site'][0]) - us(f0, g1['site'][0]):.1f} and X3 handed on the root "
+                        f"-> P2's start "
+                        f"{us(g2['f_prev'][0], g2['site'][0]) - us(f0, g1['site'][0]) - us(g1['site'][0], g1['qry'][4]):.1f}"
+                        f"{' (the scan, the merge and the cut in it)' if state.full else ''}; "
+                        if k > 1
+                        else ""
+                    )
+                    + f"P2's F written -> the MLP program's first instruction {r['gap1']:.1f}; the layer on the root's "
+                    f"clock, F to F: "
+                    + (
+                        f"{us(g2['f_prev'][0], g2['site'][0]) + r['p2'] + r['gap1'] + r['mlp']:.1f} (the prefixes' "
+                        f"difference {r['layer_us']:.1f})"
+                        if k > 1
+                        else "-"
+                    )
+                )
+            status = model.status()
+            assert not status, status
         # ---- the attention half's own stage table for the last prefix's set (its test's reader; its owner's lines)
         if rows:
             try:
