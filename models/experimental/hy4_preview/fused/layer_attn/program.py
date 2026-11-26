@@ -573,7 +573,7 @@ class AttnLayer:
         merge_fp32=True,
         sink_args=False,
         append=None,
-        append_keep=True,
+        append_keep=None,
         append_stack=None,
         reader_frames=False,
         latent_scale=None,
@@ -616,7 +616,15 @@ class AttnLayer:
         # e4m3 pack when P1 writes it on the owner chips: "truncate" (the prefill stack's pack, bit for bit) or
         # "nearest" (PLAN.md section 17). append_keep: the finished BF16 rows stay in the append core's arena.
         assert append in (None, "truncate", "nearest"), append
-        self.append, self.append_keep = append, append_keep
+        # (append_keep None: kept, unless the environment says HY4_ATTN_APPEND_KEEP=0. The kept rows are read by tests
+        # only (read_append, read_key); keeping them is 36 NoC copies of the append core's writer and 12 of the key
+        # core's behind their DRAM writes, at the end of the chain that is P1's last kernel on a chip: tests/
+        # test_read_timeline.py "P1 -> P2")
+        if append_keep is None:
+            import os as _os
+
+            append_keep = _os.environ.get("HY4_ATTN_APPEND_KEEP", "1") != "0"
+        self.append, self.append_keep = append, bool(append_keep)
         # append_stack (HY4_ATTN_APPEND_STACK=1; 8 token rows): the append core's compute kernel works on the 16 pass
         # tiles stacked four to a tile from its third step on (attn_append_compute.cpp HY4A_APPEND_STACK): a quarter
         # of the tile operations of the norm's multiplies and of the FP8 cast, every token row's bits unchanged.
