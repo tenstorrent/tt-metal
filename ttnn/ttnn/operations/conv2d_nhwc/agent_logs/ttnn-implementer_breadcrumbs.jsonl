@@ -13,3 +13,4 @@
 {"event":"test_run","result":"pass","details":"layouts 20/20, golden in-scope 11/11, unit regression 98 passed 3 skipped, golden regression + conv-003/029 18/18","ts":"2026-11-26T19:16:47+00:00"}
 {"event":"test_run","status":"pass","test":"golden -k HEIGHT","detail":"22/22 HEIGHT cells pass after _shard_map HEIGHT branch","ts":"2026-11-26T20:23:11+00:00"}
 {"event":"test_run","status":"pass","test":"test_conv2d_nhwc_padding_height.py + golden padding cells","detail":"76/76 unit, golden 045/046/047 pass; negative control (reflect->replicate) fails 24/24 numerically","ts":"2026-11-26T20:26:59+00:00"}
+{"event":"refinement_complete","refinement":4,"outcome":"[x]","detail":"HEIGHT 22/22, padding 3/3, unit 218 pass; HEIGHT <= interleaved device time on 002/006/008/009","ts":"2026-11-26T20:33:26+00:00"}
