@@ -461,6 +461,30 @@ def test_block_max_changed_while_serving():
     assert sched.fatal is None
 
 
+def test_policy_changed_while_serving():
+    """set_policy between passes: the loop goes on with the new rule (decode first: while a row decodes a waiting
+    prefill is held back, at most max_wait_s), every request gets its tokens."""
+    import time
+
+    cfg, eng, sched, client = make(kv_tokens=64 * FRAME, policy="ratio", policy_k=4)
+    assert sched.policy.describe().startswith("ratio")
+    rng = np.random.default_rng(15)
+    first = [client.send(rng.integers(0, 120000, 9000).astype(np.int32), 30, ignore_eos=True) for _ in range(3)]
+    assert client.wait(*first) == ["length"] * 3
+    sched.set_policy("decode_first", max_wait_s=0.5)
+    for _ in range(4000):
+        if sched.policy.describe().startswith("decode_first"):
+            break
+        time.sleep(0.001)
+    assert sched.policy.describe() == "decode_first(max_wait 0.5 s)"
+    second = [client.send(rng.integers(0, 120000, 9000).astype(np.int32), 30, ignore_eos=True) for _ in range(5)]
+    assert client.wait(*second) == ["length"] * 5
+    assert all(len(client.out[r.rid]) == 30 for r in first + second)
+    sched.store.check()
+    sched.stop()
+    assert sched.fatal is None
+
+
 def test_clear_store_between_two_measurements():
     """clear_store: once nothing is served every conversation is forgotten: the same prompt is new again."""
     import time
