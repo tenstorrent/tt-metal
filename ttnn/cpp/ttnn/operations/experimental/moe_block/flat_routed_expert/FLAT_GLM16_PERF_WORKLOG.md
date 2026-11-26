@@ -566,3 +566,26 @@ bf16-sized tiles (FLAT_PSEUDO_TBYTES=2048, timing only: 6 x 2048 B a writer a ro
 port), us: 16 experts M 320 1016.8 (bfp8, 3 slots: 1009.8; + 30000 cycles a row tile 1033.9), M 480 1377.4 (1367.9;
 1408.0); 64 experts M 320 3797.5 (3795.2; 3821.5), M 480 5126.4 (5068.6; 5125.6). bf16 tiles cost 0-1.1% over
 bfp8 and 1.0-1.9% over no y: the hand-off can keep the fused op's bf16 precision.
+
+### Different ports send different tokens: the tile hand-off needs forwarding
+
+The routing planner (moe_head routing_planner.hpp ~760) orders an expert's rows by (token, source chip): neighbouring
+rows have different home chips, and a row's port is its home's first hop and a link rotated by its accumulator - a
+row tile's 32 rows go to nearly every port. With the tile hand-off the receiving port must untilize and forward the
+rows that are other ports'. Emulated (FLAT_PSEUDO_FWD: after a row tile's work, n row-sized (12 KB) writes into the
+other ports' scratch, round robin, then the grant; timing only), bf16 tiles, 3 slots, 8 ports, us:
+
+| | no forwarding | 28 of 32 rows (today's order) | NOC1 ports, 28 | NOC1, 8 of 32 | NOC1, 4 of 32 | row hand-off |
+|---|---|---|---|---|---|---|
+| 16 experts M 80 | 777.7 | 793.9 | - | - | - | 778.9 |
+| 16 experts M 320 | 1016.1 (NOC1 1006.8) | 1125.7 | 1095.9 | 1012.5 | 1014.9 | 1064.9 |
+| 16 experts M 480 | 1374.0 | 1481.8 | - | 1372.2 | 1370.9 | 1450.3 |
+| 64 experts M 320 | 3800.3 (NOC1 3780.7) | 4149.8 | 4004.2 | 3761.4 | 3768.9 | 3981.9 |
+| 64 experts M 480 | 5098.5 | 5661.5 | - | 5131.3 | 5134.8 | 5433.4 |
+
+Forwarding 7/8 of the rows (~55 MB port to port at M 320, across the gate/up rectangle between the ports' two sides
+of the grid) costs more than the tile hand-off saves; a quarter or less is free. So the tile hand-off needs the
+planner to order an expert's rows by destination (port, then token): every row tile then has one port but the ones
+at a destination's run boundary (at M 320 ~40 rows a port and expert: ~1/4 of the rows forwarded; fewer at larger M,
+more at small M). Nothing downstream depends on the row order: the accumulators' snapped int sums are order-free, x is
+gathered by the token index, the flat expert computes rows in any order.

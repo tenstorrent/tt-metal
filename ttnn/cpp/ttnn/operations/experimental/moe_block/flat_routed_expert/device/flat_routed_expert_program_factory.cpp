@@ -1199,9 +1199,15 @@ static std::vector<FlatAddrPatch> add_pseudo_tile_combine(
     const uint32_t kYTile = std::getenv("FLAT_PSEUDO_TBYTES") ? std::atoi(std::getenv("FLAT_PSEUDO_TBYTES")) : 1088u;
     const uint32_t stride = p.hidden_tiles * kYTile;
     TT_FATAL(stride % 64 == 0, "pseudo tile combine: slot stride {}", stride);
-    const uint32_t ring_off = 0, landed_off = al(S * stride), port_end = landed_off + 256;
+    // (FLAT_PSEUDO_FWD=1: each port forwards (P - 1) x 32 / P rows a row tile to the others, timing only)
+    // (FLAT_PSEUDO_FWD=n > 1: n rows a row tile instead - rows ordered by destination, only the boundary tiles split)
+    const uint32_t fwd_env = std::getenv("FLAT_PSEUDO_FWD") ? std::atoi(std::getenv("FLAT_PSEUDO_FWD")) : 0u;
+    const bool fwd = fwd_env != 0;
+    const uint32_t row_bytes = p.hidden_tiles * 64;
+    const uint32_t ring_off = 0, landed_off = al(S * stride), fwd_off = landed_off + 256,
+                   port_end = fwd_off + al(row_bytes);
     const uint32_t words_off = p.arena_tiles * 2048 - 16384;
-    TT_FATAL(P >= 1 && P <= 32 && S >= 1 && W <= 32, "pseudo tile combine: P {} S {} W {}", P, S, W);
+    TT_FATAL(P >= 2 && P <= 32 && S >= 1 && W <= 32, "pseudo tile combine: P {} S {} W {}", P, S, W);
     TT_FATAL(
         port_end <= p.schedule_page_offset, "pseudo tile combine: ports {} past {}", port_end, p.schedule_page_offset);
     TT_FATAL(words_off >= p.dynamic_counts_offset + p.dynamic_counts_bytes, "pseudo tile combine: no arena tail");
@@ -1249,8 +1255,12 @@ static std::vector<FlatAddrPatch> add_pseudo_tile_combine(
     kd.source_type = KernelDescriptor::SourceType::FILE_PATH;
     kd.core_ranges = rect_ranges(ports);
     kd.opt_level = KernelBuildOptLevel::O2;
+    // (FLAT_PSEUDO_PORT_NOC1=1: the ports on NOC1 - their grants and forwarding)
+    const bool port_noc1 = std::getenv("FLAT_PSEUDO_PORT_NOC1") && std::getenv("FLAT_PSEUDO_PORT_NOC1")[0] == '1';
     kd.config = DataMovementConfigDescriptor{
-        .processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0, .noc_mode = NOC_MODE::DM_DEDICATED_NOC};
+        .processor = DataMovementProcessor::RISCV_0,
+        .noc = port_noc1 ? NOC::NOC_1 : NOC::NOC_0,
+        .noc_mode = NOC_MODE::DM_DEDICATED_NOC};
     const auto kp = add_kernel(desc, std::move(kd));
     for (uint32_t q = 0; q < P; ++q) {
         std::vector<uint32_t> a = {0, q, P, W, S, 0, WORK};
@@ -1260,6 +1270,12 @@ static std::vector<FlatAddrPatch> add_pseudo_tile_combine(
         for (const auto& c : p.down_cores) {  // (writer index = the down core's index: down_core_writer arg 9)
             a.push_back(noc_xy(c));
         }
+        const uint32_t tail = static_cast<uint32_t>(a.size());
+        for (uint32_t v : {0u, stride, fwd_env > 1 ? fwd_env : (fwd ? 32 * (P - 1) / P : 0u), row_bytes, 0u}) {
+            a.push_back(v);
+        }
+        patches.push_back({kp, ports[q], tail, FlatAddr::Arena, ring_off});
+        patches.push_back({kp, ports[q], tail + 4, FlatAddr::Arena, fwd_off});
         set_runtime_args(desc.kernels[kp], ports[q], a);
         patches.push_back({kp, ports[q], 0, FlatAddr::Arena, landed_off});
         patches.push_back({kp, ports[q], 5, FlatAddr::Arena, words_off});

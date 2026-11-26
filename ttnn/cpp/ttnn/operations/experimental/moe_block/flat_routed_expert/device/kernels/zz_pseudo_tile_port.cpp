@@ -14,7 +14,10 @@
 // landed count; port 0 then sets the others' semaphore 1 to 2; a port ends once it has taken every landed row tile.
 //
 // Runtime args: 0 landed counters (L1), 1 port index, 2 ports, 3 writers, 4 slots, 5 the writers' words address, 6 work
-// cycles a row tile, 7.. ports' noc xy (x | y << 16), then the writers' noc xy
+// cycles a row tile, 7.. ports' noc xy (x | y << 16), then the writers' noc xy, then: the ring (L1), the slot stride,
+// rows forwarded a row tile, row bytes, the forward scratch (L1, alike on every port). Forwarding (timing only): after
+// a row tile's work, its rows that other ports send - (P - 1) / P of them, the real combine's rows of a row tile being
+// spread over every port - go one NoC write each into the next ports' scratch, round robin, before the slot is granted.
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
@@ -29,6 +32,10 @@ void kernel_main() {
     const uint32_t work = get_arg_val<uint32_t>(6);
     constexpr uint32_t kPortXy = 7;
     const uint32_t writer_xy = kPortXy + ports;
+    const uint32_t tail = writer_xy + writers;
+    const uint32_t ring = get_arg_val<uint32_t>(tail), stride = get_arg_val<uint32_t>(tail + 1);
+    const uint32_t fwd_rows = get_arg_val<uint32_t>(tail + 2), row_bytes = get_arg_val<uint32_t>(tail + 3);
+    const uint32_t fwd_scratch = get_arg_val<uint32_t>(tail + 4);
     auto xy_addr = [](uint32_t xy, uint32_t addr) { return get_noc_addr(xy & 0xFFFF, xy >> 16, addr); };
 
     volatile tt_l1_ptr uint32_t* landed = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(landed_addr);
@@ -73,6 +80,16 @@ void kernel_main() {
                 const uint32_t t0 = get_timestamp_32b();
                 while (get_timestamp_32b() - t0 < work) {
                 }
+            }
+            for (uint32_t r = 0; r < fwd_rows; ++r) {
+                const uint32_t q = (port + 1 + r % (ports - 1)) % ports;
+                noc_async_write(
+                    ring + (taken % slots) * stride + (r % 16) * row_bytes,
+                    xy_addr(get_arg_val<uint32_t>(kPortXy + q), fwd_scratch),
+                    row_bytes);
+            }
+            if (fwd_rows != 0) {
+                noc_async_write_barrier();
             }
             ++taken;
             grant(1);
