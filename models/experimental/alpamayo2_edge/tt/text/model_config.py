@@ -81,6 +81,10 @@ DECODE_QKV_MATMUL = DecodeMatmulConfig(input_cores=32, workers_per_bank=4, in0_b
 DECODE_O_PROJ_MATMUL = DecodeMatmulConfig(input_cores=32, workers_per_bank=3, in0_block_w=2)
 DECODE_FC1_MATMUL = DecodeMatmulConfig(input_cores=32, workers_per_bank=4, in0_block_w=1)
 DECODE_FC2_MATMUL = DecodeMatmulConfig(input_cores=32, workers_per_bank=3, in0_block_w=2)
+# The lm_head runs on the vocabulary in this many column chunks: a whole vocabulary's output does not fit a
+# core's L1, and more chunks measured slower.
+LM_HEAD_CHUNKS = 2
+LM_HEAD_MATMUL = DecodeMatmulConfig(input_cores=64, workers_per_bank=3, in0_block_w=2)
 
 
 def prefill_rows(prompt_len: int) -> int:

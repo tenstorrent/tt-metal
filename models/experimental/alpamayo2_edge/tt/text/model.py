@@ -7,17 +7,20 @@ import torch
 import ttnn
 from models.common.lightweightmodule import LightweightModule
 from models.experimental.alpamayo2_edge.tt.model_config import TILE, matmul_compute_config
+from models.experimental.alpamayo2_edge.tt.text.decode_linear import TtDecodeLinear
 from models.experimental.alpamayo2_edge.tt.text.decoder_layer import TtTextDecoderLayer
 from models.experimental.alpamayo2_edge.tt.text.kv_cache import TtLayerKVCache
 from models.experimental.alpamayo2_edge.tt.text.model_config import (
     DECODE_MEMORY_CONFIG,
     DECODE_ROWS,
+    LM_HEAD_CHUNKS,
+    LM_HEAD_MATMUL,
     PREFILL_MEMORY_CONFIG,
     prefill_chunk_spans,
 )
 from models.experimental.alpamayo2_edge.tt.text.prefill import PrefillChunk
 from models.experimental.alpamayo2_edge.tt.text.rmsnorm import TtTextRMSNorm
-from models.experimental.alpamayo2_edge.tt.weights import as_weight, linear_weight
+from models.experimental.alpamayo2_edge.tt.weights import linear_weight
 
 
 class TtLanguageModel(LightweightModule):
@@ -35,7 +38,16 @@ class TtLanguageModel(LightweightModule):
             TtTextDecoderLayer(device, config, state_dict, f"layers.{i}.") for i in range(config.num_hidden_layers)
         ]
         self.norm = TtTextRMSNorm(device, config, state_dict, "norm.")
-        self.lm_head = as_weight(linear_weight(lm_head_state_dict, ""), device)
+        lm_head = linear_weight(lm_head_state_dict, "")
+        vocab = lm_head.shape[1]
+        chunk = vocab // LM_HEAD_CHUNKS
+        assert (
+            chunk * LM_HEAD_CHUNKS == vocab and chunk % TILE == 0
+        ), f"{vocab} columns do not split into {LM_HEAD_CHUNKS}"
+        self.lm_head = [
+            TtDecodeLinear(device, lm_head[:, i * chunk : (i + 1) * chunk].contiguous(), LM_HEAD_MATMUL)
+            for i in range(LM_HEAD_CHUNKS)
+        ]
         self.caches = [TtLayerKVCache(device, config, max_cache_len) for _ in range(config.num_hidden_layers)]
         self.compute_config = matmul_compute_config(device)
         # Converted on the host first: ``as_tensor`` straight to the device stalls on a row-major table this large.
@@ -76,14 +88,23 @@ class TtLanguageModel(LightweightModule):
         reading one row back moves a 32nd of the tile row. Consumes ``x``."""
         normed = self.norm(x, DECODE_MEMORY_CONFIG)
         ttnn.deallocate(x)
-        logits = ttnn.linear(
-            normed, self.lm_head, memory_config=ttnn.DRAM_MEMORY_CONFIG, compute_kernel_config=self.compute_config
-        )
+        sharded = ttnn.interleaved_to_sharded(normed, self.lm_head[0].input_memory_config)
         ttnn.deallocate(normed)
-        row = ttnn.untilize_with_unpadding(
-            logits, output_tensor_end=(0, 0, 0, logits.shape[-1] - 1), memory_config=ttnn.DRAM_MEMORY_CONFIG
-        )
-        ttnn.deallocate(logits)
+        rows = []
+        for chunk in self.lm_head:
+            logits = chunk(sharded)
+            interleaved = ttnn.sharded_to_interleaved(logits, DECODE_MEMORY_CONFIG)
+            ttnn.deallocate(logits)
+            rows.append(
+                ttnn.untilize_with_unpadding(
+                    interleaved, output_tensor_end=(0, 0, 0, chunk.n - 1), memory_config=DECODE_MEMORY_CONFIG
+                )
+            )
+            ttnn.deallocate(interleaved)
+        ttnn.deallocate(sharded)
+        row = ttnn.concat(rows, dim=-1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        for chunk_row in rows:
+            ttnn.deallocate(chunk_row)
         return row
 
     def prefill(self, x, chunks: list[PrefillChunk], last_token_selector: ttnn.Tensor) -> ttnn.Tensor:
