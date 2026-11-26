@@ -87,6 +87,55 @@ void kernel_main() {
     volatile tt_l1_ptr uint16_t* sent = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(cb_vectors));
     volatile tt_l1_ptr uint16_t* ahead =
         reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(cb_vectors) + vector_bytes);
+#ifdef HY4_TOPK_WIN
+    // The windowed first round (topk_merge.hpp): round 0 counts at the windows' 67 thresholds, round 1 the 64
+    // classes of the bucket the hub names (64 keys in a window: exact). The same hand-overs and waits as below.
+    static_assert(rounds == 2 && bits[1] == 6 && hy4_topk::win_valid(HY4_TOPK_WIN_NEG, HY4_TOPK_WIN_POS));
+    constexpr uint32_t neg = HY4_TOPK_WIN_NEG, pos = HY4_TOPK_WIN_POS, n1 = 1u << bits[1];
+    uint32_t recounts = 0;
+    hy4_topk::count_vector_win(words, sent, neg, pos, seen);
+    uint32_t guess = seen ? hy4_topk::win_bucket(share_key, neg, pos) : 0;
+    sent[hy4_topk::WIN_N + 1] = static_cast<uint16_t>(guess);
+    st[ST_STAMPS + 2] = hy4_collective::now();
+    WAYPOINT("TUSW");
+    noc_async_write(reinterpret_cast<uint32_t>(sent), staging_noc, vector_bytes);
+    noc_async_write_barrier();
+    noc_semaphore_inc(hub_counter, 1);
+    noc_async_atomic_barrier();
+    uint32_t base = hy4_topk::win_threshold(guess, neg, pos), shift = hy4_topk::win_shift(guess);
+    hy4_topk::count_vector(words, ahead, base, shift, n1, sent[guess + 1], sent[guess]);
+    {
+        WAYPOINT("TUGW");
+        uint32_t got = 0;
+        if (hy4_collective::wait_min(state + 4 * ST_GO, 1, got)) {
+            noc_semaphore_inc(own_counter, 0u - 1u);
+            noc_async_atomic_barrier();
+        }
+        invalidate_l1_cache();
+        const uint32_t bucket = st[ST_RECORD] < hy4_topk::WIN_N ? st[ST_RECORD] : hy4_topk::WIN_N - 1;
+        if (bucket == guess) {
+            volatile tt_l1_ptr uint16_t* swap = sent;
+            sent = ahead;
+            ahead = swap;
+        } else {
+            const uint32_t lo = sent[bucket + 1];
+            const uint32_t hi = sent[bucket];
+            base = hy4_topk::win_threshold(bucket, neg, pos);
+            shift = hy4_topk::win_shift(bucket);
+            hy4_topk::count_vector(words, sent, base, shift, n1, lo, hi);
+            ++recounts;
+        }
+        const uint32_t top = base + (n1 << shift);
+        guess = (seen == 0 || share_key < base) ? 0 : (share_key >= top ? n1 - 1 : (share_key - base) >> shift);
+        sent[n1 + 1] = static_cast<uint16_t>(guess);
+        st[ST_STAMPS + 3] = hy4_collective::now();
+        WAYPOINT("TUSW");
+        noc_async_write(reinterpret_cast<uint32_t>(sent), staging_noc, vector_bytes);
+        noc_async_write_barrier();
+        noc_semaphore_inc(hub_counter, 1);
+        noc_async_atomic_barrier();
+    }
+#else
     uint32_t base = 0, shift = 16, guess = 0, recounts = 0;
     for (uint32_t r = 0; r < rounds; ++r) {
         const uint32_t n = 1u << bits[r];
@@ -136,6 +185,7 @@ void kernel_main() {
                 sent[guess]);
         }
     }
+#endif
 
     // The hub's result: words 0..3 of the state tile.
     WAYPOINT("TURW");
