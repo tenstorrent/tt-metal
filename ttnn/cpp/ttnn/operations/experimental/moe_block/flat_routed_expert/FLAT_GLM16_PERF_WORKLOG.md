@@ -485,3 +485,31 @@ Found on the way - fixed: down custom_mm (a422d59e9ce) hung with row-major y (pa
 DEST output; fp32 DEST, GLM-5.3 4x4 2560) - the fused op's configuration; no single-chip test runs row-major y. custom_mm
 is now taken only with tile y. FLAT_BLOCK_CFG=1 FLAT_YRM=1 (the checks test: row-major y too): accuracy 6/6 GLM 4x4
 (PCC 0.99839-0.99841), M 80 819.4 us.
+
+## The hand-off's cost at 64 experts a chip, and its trailers spread over the writers
+
+Pseudo combine (8 ports, block cfg) against y dropped (ISO 256), 64 GLM-5.3 experts a chip (1x4, TEMP cases):
+M 80 2948.0 / 2939.2, M 320 4081.9 / 3777.0 (+8.1%), M 480 5437.5 / 5037.3 (+7.9%) - the same ~8% as at 16 experts:
+it scales with the rows, not a tail.
+
+Its parts (16 experts, M 320, us; noise ~+-5): tile y, no writes 1003.0; row-major y packed, no writes (ISO 256 now
+also drops the row-major writes) 1030.1 - the down cores' pack-untilize and no custom_mm there, down busy ~746 ->
+~812; the hand-off's protocol without its data (ISO 512) 1041.3; with the data 1093.9-1097.3. Of the data: half-size
+rows (emulated) 1093.9, one write a writer a unit (writer-major slots, emulated) 1085.4, the ports sending nothing
+1091.5, the down NoCs swapped 1110.7 - not the bytes, the packets, the ports or the route. Trailers not written (ISO
+4096): 1048.3. The column-0 writer wrote every row's 32-byte trailer (staged, plus a write a row), the hand-off's
+slowest writer - and a port takes a row only once every writer has landed it.
+
+Fix: hand-off arg 4 (kArgTrailerWriters, unused before) W > 0: writer w writes the trailers of rows r with r % W == w
+(every writer reads the row table page already); 0 keeps the column-0 writer (the real combine passes 0 - setting it
+there is the change to make). The pseudo combine passes W (FLAT_PSEUDO_TRAILERS=0: the old way):
+
+| | column-0 writer | spread | y dropped |
+|---|---|---|---|
+| 16 experts, M 80 / 320 / 480 | 774.4 / 1111.2 / 1467.7 | 778.9 / 1064.1 / 1449.9 | 767.8 / 994.4 / 1356.5 |
+| 64 experts, M 80 / 320 / 480 | 2946.6 / 4207.3 / 5575.9 | 2956.0 / 3976.1 / 5417.3 | 2939.2 / 3777.0 / 5037.3 |
+
+(The column-0 runs at 64 experts vary: M 320 4081.9 and 4207.3 in two sessions.) Left after it: 16 experts M 320 +70
+us (+27 the row-major down compute, ~+11 the protocol, the rest the data), 64 experts M 320 +199 (+5.3%), M 480 +380
+(+7.5%). custom_mm with row-major y still hangs with pack_untilize_dest_init ahead of the custom_mm init too - not
+solved; down stays on matmul_block with row-major y.

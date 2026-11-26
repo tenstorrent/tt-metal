@@ -1106,7 +1106,9 @@ static std::vector<FlatAddrPatch> add_pseudo_combine(
     const auto v0 = mesh_device.worker_core_from_logical_core(ports[0]);
     report.collector = CoreCoord(v0.x, v0.y);
     report.counts_addr = 0;
-    report.l1_args = {P, stride, 0, 0, 0, noc_xy(ports[0]), 0, 256};
+    // (arg 4, the trailer writers: FLAT_PSEUDO_TRAILERS=0 - the column-0 writer writes every trailer; else all W)
+    const bool spread = !(std::getenv("FLAT_PSEUDO_TRAILERS") && std::getenv("FLAT_PSEUDO_TRAILERS")[0] == '0');
+    report.l1_args = {P, stride, 0, 0, spread ? W : 0u, noc_xy(ports[0]), 0, 256};
     for (uint32_t d = 0; d < P; ++d) {
         const auto v = mesh_device.worker_core_from_logical_core(ports[d]);
         for (uint32_t a : {static_cast<uint32_t>(v.x), static_cast<uint32_t>(v.y), 0u, S, 0u}) {
@@ -1135,7 +1137,10 @@ static std::vector<FlatAddrPatch> add_pseudo_combine(
         .processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0, .noc_mode = NOC_MODE::DM_DEDICATED_NOC};
     const auto kp = add_kernel(desc, std::move(kd));
     for (uint32_t q = 0; q < P; ++q) {
-        std::vector<uint32_t> a = {0, 0, 0, 0, q, P, W, S, stride, row_bytes + 32, 0, cfg.experts_per_chip, B};
+        // (FLAT_PSEUDO_SEND=0: the ports send nothing)
+        const bool send = !(std::getenv("FLAT_PSEUDO_SEND") && std::getenv("FLAT_PSEUDO_SEND")[0] == '0');
+        std::vector<uint32_t> a = {
+            0, 0, 0, 0, q, P, W, S, stride, send ? row_bytes + 32 : 0u, 0, cfg.experts_per_chip, B};
         for (const auto& c : ports) {
             a.push_back(noc_xy(c));
         }

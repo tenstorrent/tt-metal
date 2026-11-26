@@ -98,6 +98,7 @@ void compute_schedule() {
     static_assert(!row_major_y || columns % pass_columns == 0);
 
     // (not with row-major y: custom_mm's DEST output with pack_untilize_dest hangs - GLM-5.3 4x4 2560, fp32 DEST)
+    // (also hangs with the untilize init ahead of custom_mm's)
     constexpr bool cmm = down_custom_mm && !row_major_y && pass_columns == columns;
     compute_kernel_hw_startup<SrcOrder::Reverse>(h_cb, weight_cb, out_cb);
     if constexpr (cmm) {

@@ -47,6 +47,8 @@ constexpr uint32_t kArgDestinations = 0;      // destinations (0: nothing to han
 constexpr uint32_t kArgSlotStride = 1;        // bytes between a destination's slots
 constexpr uint32_t kArgTable = 2;             // the row table's address (DRAM, flat_acc::y_table)
 constexpr uint32_t kArgWords = 3;             // this core's words (layout below)
+constexpr uint32_t kArgTrailerWriters =
+    4;  // W > 0: writer w writes the trailers of rows r with r % W == w (0: column 0's)
 constexpr uint32_t kArgZeroGateXY = 5;        // the combine's zero gate core: noc x | noc y << 16
 constexpr uint32_t kArgZeroGateWords = 6;     // its words' address (combine_zero_gate.hpp)
 constexpr uint32_t kArgZeroBytes = 7;         // bytes of this core's words to zero each call (0: none)
@@ -70,7 +72,7 @@ struct State {};  // (not running with the combine: nothing)
 
 template <uint32_t in_flight>
 struct State<true, in_flight> {
-    uint32_t destinations = 0, slot_stride = 0, words = 0, writer_index = 0, table_address = 0;
+    uint32_t destinations = 0, slot_stride = 0, words = 0, writer_index = 0, table_address = 0, trailer_writers = 0;
     uint32_t cached_table_page = 0xFFFFFFFF;
     uint32_t dest_x[kMaxDestinations], dest_y[kMaxDestinations], dest_first_slot[kMaxDestinations];
     uint32_t dest_slots[kMaxDestinations], dest_landed[kMaxDestinations];
@@ -88,6 +90,7 @@ struct State<true, in_flight> {
         slot_stride = moe_block_args::arg(args + kArgSlotStride);
         table_address = moe_block_args::arg(args + kArgTable);
         words = moe_block_args::arg(args + kArgWords);
+        trailer_writers = moe_block_args::arg(args + kArgTrailerWriters);
         writer_index = moe_block_args::arg(flat_options::combine_writer_index_arg);
         for (uint32_t d = 0; d < destinations; ++d) {
             const uint32_t at = args + kArgFirstDestination + kDestinationArgs * d;
@@ -239,7 +242,7 @@ struct RowMajorYWriter {
             }
         } else {
             const uint32_t trid = first_trid + issued % in_flight;
-            for (uint32_t row = 0; row < rows; ++row) {
+            for (uint32_t row = 0; (zz::iso & 256) == 0 && row < rows; ++row) {  // (MEASUREMENT ISO 256: no y writes)
                 noc_async_write_one_packet_with_trid(
                     source + row * segment_bytes,
                     y.get_noc_addr(first_row + row, column_offset, y_noc),
@@ -362,10 +365,19 @@ private:
         if (unit_end == state.tile_rows_issued) {
             return UnitIssued::None;
         }
-        // the trailers in flight (column-0 writer): 32 rows of a unit each
+        // the trailers in flight (column-0 writer, or with trailer_writers W writer r % W's): 32 rows of a unit each.
+        // One writer writing every row's trailer is the hand-off's slowest writer, and a row is taken only once every
+        // writer has landed it (GLM-5.3 4x4 M 320, pseudo combine: 1093.9 us, 1048.3 without the trailer writes)
+        auto writes_trailer = [&](uint32_t row) {
+            return state.trailer_writers == 0 ? column_offset == 0
+                                              : (first_row + row) % state.trailer_writers == state.writer_index;
+        };
         const uint32_t stage = state.words + kWordsTrailerStageBytes + unit * 32 * fmt::kTrailerBytes;
-        if (column_offset == 0) {
+        if (state.trailer_writers != 0 || column_offset == 0) {
             for (uint32_t row = state.tile_rows_issued; row < unit_end; ++row) {
+                if (!writes_trailer(row)) {
+                    continue;
+                }
                 volatile tt_l1_ptr uint32_t* trailer =
                     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(stage + row * fmt::kTrailerBytes);
                 for (uint32_t word = 0; word < fmt::kTrailerBytes / 4; ++word) {
@@ -386,6 +398,9 @@ private:
             const uint32_t slot =
                 state.dest_first_slot[d] + (state.rows_issued[d] % state.dest_slots[d]) * state.slot_stride;
             ++state.rows_issued[d];
+            if constexpr ((zz::iso & 512) != 0) {  // (MEASUREMENT ISO 512: the hand-off's protocol without its data)
+                continue;
+            }
             noc_async_write_one_packet_with_trid(
                 source + row * segment_bytes,
                 get_noc_addr(state.dest_x[d], state.dest_y[d], slot + column_offset, y_noc),
@@ -394,7 +409,7 @@ private:
                 write_cmd_buf,
                 y_noc,
                 y_vc);
-            if (column_offset == 0) {  // its trailer, staged above, after the row's H bf16
+            if (writes_trailer(row) && (zz::iso & 4096) == 0) {  // its trailer, staged above (ISO 4096: not written)
                 noc_async_write_one_packet_with_trid(
                     stage + row * fmt::kTrailerBytes,
                     get_noc_addr(state.dest_x[d], state.dest_y[d], slot + hidden_tiles * 64, y_noc),

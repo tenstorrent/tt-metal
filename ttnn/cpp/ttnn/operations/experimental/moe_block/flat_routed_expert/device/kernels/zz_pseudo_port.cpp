@@ -100,7 +100,9 @@ void kernel_main() {
             DPRINT("P{} taken {} m {} l0 {} l31 {} c0 {}\n", port, taken, m, landed[0], landed[writers - 1], counts[0]);
         }
         while (taken < m) {
-            noc_async_write(ring + (taken % slots) * stride, sink, send_bytes);
+            if (send_bytes != 0) {
+                noc_async_write(ring + (taken % slots) * stride, sink, send_bytes);
+            }
             ++taken;
             ++pending;
         }
