@@ -82,6 +82,21 @@ def pool_frames_env() -> int:
     return int(value)
 
 
+def mock_bench(mesh_device, layers: int, max_positions: int):
+    """On the mock mesh PrefillDecodeModel builds no prefill stack and takes the workbench from its caller
+    (``stores=``): two tensors of the stack's layout for one slot (serve/tests/test_board_engine.py mock_bench)."""
+    from models.experimental.hy4_preview.fused.kv_store import device as kv_device
+    from models.experimental.hy4_preview.fused.kv_store import frames as fr
+    from models.experimental.hy4_preview.fused.projections import prepare as PP
+
+    full = sum(PP.is_full(n) for n in range(layers))
+    lat = fr.Kind("latent", layers, fr.LATENT.width, fr.LATENT.shard_bytes, fr.LATENT.row_stride)
+    idx = fr.Kind("index", full, fr.INDEX.width, fr.INDEX.shard_bytes, 0)
+    return tuple(
+        kv_device.allocate(mesh_device, fr.Store(kind, 1, max_positions // FRAME).geometry, 1) for kind in (lat, idx)
+    )
+
+
 class HYV4EngineForCausalLM:
     model_capabilities = {
         "supports_chunked_prefill": True,  # a chunk is a pass of the prefill stack
@@ -96,6 +111,9 @@ class HYV4EngineForCausalLM:
         "supports_async_decode": False,  # every decode carries the host's tokens, positions and page table
         "output_tokens_per_step": 1,
         "fabric_config": mesh_fabric(),
+        # verify blocks (a model built with draft_steps=; a launch with --speculative-config, see spec_plan)
+        "supports_spec_decode": True,
+        "spec_requirements": ("device_propose",),
     }
     decode_input_update_contract = 1
 
@@ -117,7 +135,14 @@ class HYV4EngineForCausalLM:
         self._bench = {}  # workbench frame -> (pool frame, version) it equals
         self._tables = [[] for _ in range(self.rows)]  # the rows' frame lists as the device's tables hold them
         self._onehot_said, self._split = False, False
-        self.count = {k: 0 for k in ("prefill_steps", "prefill_passes", "prefill_tokens", "decode_steps", "decode_passes", "first_token_passes", "rows_in_passes", "copy_in", "copy_out", "frames_copied", "tables", "split_steps", "logit_reads", "onehot_steps")}  # fmt: skip
+        # verify blocks: rows of the widest block (1: the model has no drafts)
+        self.max_block = int(getattr(model, "max_block", 1))
+        self._start = [None] * self.rows  # per slot: the request's first decode position (the drafter's first entry)
+        self._kept = [None] * self.rows  # per slot: (position of the last committed token, its id, the drafts behind it)
+        self._extra, self._dealt = {}, None  # row -> the rows dealt to its blocks; the live rows they were dealt for
+        self._turn = 0
+        self.blocks, self.accepted = {}, {}  # blocks by rows; by (drafts, accepted)
+        self.count = {k: 0 for k in ("prefill_steps", "prefill_passes", "prefill_tokens", "decode_steps", "decode_passes", "first_token_passes", "rows_in_passes", "copy_in", "copy_out", "frames_copied", "tables", "split_steps", "logit_reads", "onehot_steps", "block_passes", "tokens_committed", "drafts_cut")}  # fmt: skip
         self.busy_s = {"prefill": 0.0, "decode": 0.0, "copy": 0.0, "tables": 0.0, "prefill_call": 0.0, "decode_call": 0.0}
         self._stats_path, self._stats_at, self._t0 = os.environ.get(STATS_ENV), 0.0, time.time()
 
@@ -136,11 +161,15 @@ class HYV4EngineForCausalLM:
         frames = pool_frames_env()
         args.setdefault("max_positions", -(-int(max_seq_len) // FRAME) * FRAME)
         args.setdefault("pool_frames", frames)
+        if os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH") and MODEL_ENV not in os.environ:
+            args.setdefault("stores", mock_bench(mesh_device, int(args.get("layers", 78)), args["max_positions"]))
+            args["shared_layers"] = ()  # (the mock loads no shared expert tensors)
         t0 = time.perf_counter()
         model = factory(mesh_device, **args)
         logger.info(
             f"HY4_VLLM engine class: model built in {time.perf_counter() - t0:.0f} s: pool {model.pool_frames} frames, "
-            f"workbench {model.bench_frames} frames, {model.max_positions} positions a conversation, arguments {args}"
+            f"workbench {model.bench_frames} frames, {model.max_positions} positions a conversation, arguments "
+            f"{ {k: v for k, v in args.items() if k != 'stores'} }"
         )
         return cls(model, int(max_batch_size), int(max_seq_len), frames)
 
@@ -151,6 +180,28 @@ class HYV4EngineForCausalLM:
         """The KV budget in tokens BEFORE the plugin's headroom (one block a sequence): the plugin's block pool then
         has exactly the pool's frames as block ids, block 0 (vLLM's null block) = pool frame 0, never used."""
         return (pool_frames_env() - int(max_num_seqs)) * FRAME
+
+    @classmethod
+    def spec_plan(cls, vllm_config, max_num_seqs, requested_k):
+        """Speculative admission (the plugin's docs/SPEC_DECODE_CONTRACT.md): verify blocks of a model built with
+        ``draft_steps`` (HY4_VLLM_MODEL_ARGS): up to 1 + draft_steps drafts a conversation. The device accepts
+        itself (``fused_sample``), drafts in the same pass (``device_propose``, no hidden handle), and a step
+        without drafts is the ordinary decode call."""
+        from vllm_tt_plugin.spec_decode import SpecPlan, SpecReject
+
+        steps = json.loads(os.environ.get(MODEL_ARGS_ENV, "{}")).get("draft_steps")
+        if steps is None:
+            return SpecReject(reason=f"the model is built without drafts ({MODEL_ARGS_ENV} has no draft_steps)", supported_k=())
+        k = min(int(requested_k), 1 + int(steps))
+        return SpecPlan(
+            effective_k=k,
+            lanes_per_request=1,  # (a conversation's block takes the rows a pass has free: 1 .. 1 + k)
+            extra_bytes_per_seq=0,
+            extra_bytes_per_token=0,
+            accept_modes=("fused_sample",),
+            drafter_state="internal",
+            supports_narrow_decode=True,
+        )
 
     def allocate_kv_cache(self, shape, dtype, num_layers):
         """shape = (num_blocks, heads, block_size, head_size): the blocks are the pool's frames, already allocated
@@ -176,10 +227,24 @@ class HYV4EngineForCausalLM:
         self.model.close()
 
     def release_request(self, slot):
-        """Nothing to free: the request's frames are vLLM's blocks."""
+        """The request's frames are vLLM's blocks; its drafts and its drafter's start go with it."""
+        if 0 <= int(slot) < self.rows:
+            self._start[int(slot)] = self._kept[int(slot)] = None
 
     def note_state_slots_moved(self, moves):
-        """Nothing moved: a decode row's conversation is its page-table row, written again when it differs."""
+        """The move itself was applied by the decode that carried ``slot_remap`` (_remap)."""
+
+    def _remap(self, slot_remap) -> None:
+        """Destination slot i reads what the old slot slot_remap[i] had (the whole permutation at once)."""
+        if slot_remap is None:
+            return
+        remap = _ints(slot_remap)
+        if remap == list(range(len(remap))):
+            return
+        assert sorted(remap) == list(range(len(remap))) and len(remap) <= self.rows, f"slot_remap {remap}"
+        start, kept = list(self._start), list(self._kept)
+        for slot, source in enumerate(remap):
+            self._start[slot], self._kept[slot] = start[source], kept[source]
 
     # ---- the device ----------------------------------------------------------------------------------------------
     def _frames(self, page_row, need: int) -> list:
@@ -273,6 +338,108 @@ class HYV4EngineForCausalLM:
                     self.count["logit_reads"] += 1
         return ids, logits
 
+    # ---- verify blocks -----------------------------------------------------------------------------------------
+    def _deal(self, live: list) -> None:
+        """The row rule: the rows a pass has free are dealt to the live conversations one each in turn (at most
+        max_block - 1 a conversation), and a conversation keeps its rows until the set of live rows changes (every
+        row of a block carries the conversation's frame list: a new deal is a table write)."""
+        if self._dealt == live:
+            return
+        free = [row for row in range(self.rows) if row not in live]
+        self._extra = {row: [] for row in live}
+        order = live[self._turn % len(live) :] + live[: self._turn % len(live)]
+        self._turn += 1
+        while free and any(len(self._extra[row]) < self.max_block - 1 for row in live):
+            for row in order:
+                if free and len(self._extra[row]) < self.max_block - 1:
+                    self._extra[row].append(free.pop(0))
+        self._dealt = list(live)
+
+    def _block_pass(self, steps: dict, drafts: dict):
+        """One pass of verify blocks. steps = {row: (frames, token, position)}, drafts = {row: (ids ..)} the drafts
+        sent for the row (none: a block of one row). Returns {row: (accepted, tokens)}; the drafts the device made
+        behind each block's last token are kept for propose_draft_tokens. A conversation whose block has fewer
+        rows than drafts verifies the first of them only (the others count as rejected)."""
+        from models.experimental.hy4_preview.fused.serve.engine import Block
+
+        live = sorted(steps)
+        self._deal(live)
+        wanted = [[] for _ in range(self.rows)]
+        for row in live:
+            for r in [row] + self._extra[row]:
+                wanted[r] = list(steps[row][0])
+        if wanted != self._tables:
+            t0 = time.perf_counter()
+            self.model.set_tables(wanted)
+            self.busy_s["tables"] += time.perf_counter() - t0
+            self.count["tables"] += 1
+            self._tables = wanted
+        blocks = []
+        for row in live:
+            frames, token, position = steps[row]
+            mine = tuple(int(t) for t in drafts.get(row, ()))
+            room = min(len(self._extra[row]), (len(frames) * FRAME - 1 - position))  # (rows; positions the table maps)
+            if len(mine) > room:
+                self.count["drafts_cut"] += len(mine) - room
+                mine = mine[:room]
+            want = max(min(len(self._extra[row]), self.max_block - 1, len(frames) * FRAME - 2 - position - len(mine)), 0)
+            start = self._start[row] if self._start[row] is not None else position
+            blocks.append(Block((row, *self._extra[row][: len(mine)]), token, position, mine, want, start))
+        t0 = time.perf_counter()
+        results = self.model.decode_blocks(blocks)
+        self.busy_s["decode"] += time.perf_counter() - t0
+        self.count["decode_passes"] += 1
+        self.count["block_passes"] += 1
+        self.count["rows_in_passes"] += sum(len(b.rows) for b in blocks)
+        out = {}
+        for block, (accepted, tokens, made) in zip(blocks, results):
+            row, frames = block.rows[0], steps[block.rows[0]][0]
+            accepted, tokens, made = int(accepted), tuple(int(t) for t in tokens), tuple(int(t) for t in made)
+            assert len(tokens) == accepted + 1 <= len(block.rows), (accepted, tokens, block)
+            last = block.position + len(block.drafts) + len(made) + 1  # (the verify's rows, the drafter's behind them)
+            for f in {frames[min(p // FRAME, len(frames) - 1)] for p in range(block.position, last + 1)}:
+                self._version[f] += 1
+            self._kept[row] = (block.position + accepted + 1, tokens[-1], made)
+            out[row] = (accepted, tokens)
+            self.count["tokens_committed"] += accepted + 1
+            self.blocks[len(block.rows)] = self.blocks.get(len(block.rows), 0) + 1
+            key = (len(block.drafts), accepted)
+            self.accepted[key] = self.accepted.get(key, 0) + 1
+        self._split = False
+        return out
+
+    def _drafting(self, steps: dict, on_device: bool) -> bool:
+        """Whether this step runs as verify blocks: a model with drafts, a device-sampled step, and no two rows
+        that share a frame under different lists (those run in separate plain passes)."""
+        if self.max_block <= 1 or not on_device:
+            return False
+        seen = set()
+        for frames, _, _ in steps.values():
+            if seen & set(frames):
+                return False
+            seen |= set(frames)
+        return True
+
+    def propose_draft_tokens(self, num_drafts, committed_tokens, committed_positions, accepted_counts, hidden=None):
+        """The drafts for the next step: what the device's drafter made in the pass that just ran, behind each
+        row's last committed token (checked: the same token at the same position), nothing for the others."""
+        from vllm_tt_plugin.spec_decode import PLACEHOLDER_TOKEN_ID, DraftOutput
+
+        B, K = int(committed_tokens.shape[0]), int(num_drafts)
+        ids = torch.full((B, K), PLACEHOLDER_TOKEN_ID, dtype=torch.int32)
+        valid = torch.zeros(B, dtype=torch.int32)
+        counts = _ints(accepted_counts, B)
+        for row in range(min(B, self.rows)):
+            kept, c = self._kept[row], counts[row]
+            if kept is None or not kept[2] or not 1 <= c <= committed_tokens.shape[1]:
+                continue
+            if int(committed_positions[row, c - 1]) != kept[0] or int(committed_tokens[row, c - 1]) != kept[1]:
+                continue
+            n = min(len(kept[2]), K)
+            ids[row, :n] = torch.tensor(kept[2][:n], dtype=torch.int32)
+            valid[row] = n
+        return DraftOutput(draft_token_ids=ids, num_valid=valid)
+
     def _step(self, steps: dict, host_sampled: bool):
         """A decode step for the plugin: ({row: id}, {row: logits [V] float32} or None). A host-sampled step of a
         model without logits answers with one-hot logits of the argmax."""
@@ -336,6 +503,8 @@ class HYV4EngineForCausalLM:
                 position = stop
             if final[i]:
                 firsts[slots[i]] = (frames, int(tokens[i, end - 1]), end - 1)
+                # (the drafter's entries: from the first position a block pass runs; the pass below is a plain one)
+                self._start[slots[i]], self._kept[slots[i]] = end, None
         self.count["prefill_steps"] += 1
         on_device = sampling_params is not None
         ids, logits = {}, None
@@ -354,9 +523,14 @@ class HYV4EngineForCausalLM:
         return out
 
     # ---- decode ------------------------------------------------------------------------------------------------
-    def decode_forward(self, tokens, start_pos, page_table=None, kv_cache=None, enable_trace=False, read_from_device=True, slot_remap=None, sampling_params=None, reload_inputs=True, reload_page_table=False, reload_sampling_params=False, reset_sampling_state=False, **kwargs):  # fmt: skip
+    def decode_forward(self, tokens, start_pos, page_table=None, kv_cache=None, enable_trace=False, read_from_device=True, slot_remap=None, sampling_params=None, reload_inputs=True, reload_page_table=False, reload_sampling_params=False, reset_sampling_state=False, spec_mode=None, num_valid_drafts=None, accepted_counts=None, **kwargs):  # fmt: skip
         """One step: row i runs tokens[i, 0] at start_pos[i] (-1: idle) on page_table[i]'s frames. Returns int32
-        ids [B] when the plugin samples on the device, else float32 logits [B, 1, V]; idle rows are 0."""
+        ids [B] when the plugin samples on the device, else float32 logits [B, 1, V]; idle rows are 0.
+        The verify call of a speculating launch (``spec_mode``; tokens and start_pos [B, 1 + K], column 0 the last
+        committed token, columns 1 .. num_valid_drafts[i] the row's drafts): one pass of verify blocks; returns a
+        VerifyOutput in the ``fused_sample`` form (the tokens the device committed for each row and their count).
+        ``accepted_counts`` selects nothing here: what a block wrote above its accepted rows is rewritten by the
+        next block before anything reads it."""
         if "reset_batch" in kwargs:
             raise TypeError("decode_forward: reset_batch belongs to the reload contract's version 0; this class declares 1")
         unknown = set(kwargs) - _IGNORED
@@ -364,10 +538,14 @@ class HYV4EngineForCausalLM:
             raise TypeError(f"decode_forward: unsupported arguments {sorted(unknown)}")
         if not reload_inputs:
             raise ValueError("decode_forward(reload_inputs=False): every pass takes the host's tokens and positions")
+        if spec_mode is not None and (spec_mode != "fused_sample" or self.max_block <= 1):
+            raise ValueError(f"decode_forward(spec_mode={spec_mode!r}): this class verifies in the fused_sample form, with a model built with draft_steps (max_block {self.max_block})")
         t_call = time.perf_counter()
+        self._remap(slot_remap)
         B = int(tokens.shape[0])
         assert B <= self.rows, f"{B} decode rows for {self.rows} rows a pass"
-        positions = _ints(start_pos, B)
+        wide = start_pos.dim() == 2 if hasattr(start_pos, "dim") else False
+        positions = _ints(start_pos[:, 0] if wide else start_pos, B)
         steps = {}
         for row, position in enumerate(positions):
             if position < 0:
@@ -375,11 +553,46 @@ class HYV4EngineForCausalLM:
             assert position < self.max_positions, f"row {row}: position {position} of {self.max_positions}"
             steps[row] = (self._frames(page_table[row], position // FRAME + 1), int(tokens[row, 0]), position)
         assert steps, "a decode without a live row"
-        on_device = sampling_params is not None
+        on_device = sampling_params is not None or spec_mode is not None
+        if self._drafting(steps, on_device):
+            given = {}
+            if spec_mode is not None:
+                counts = _ints(num_valid_drafts, B)
+                given = {row: _ints(tokens[row, 1 : 1 + counts[row]]) for row in steps if counts[row]}
+            done = self._block_pass(steps, given)
+            self.count["decode_steps"] += 1
+            self.busy_s["decode_call"] += time.perf_counter() - t_call
+            self._write_stats()
+            if spec_mode is None:
+                out = torch.zeros(B, dtype=torch.int32)
+                for row, (_, committed) in done.items():
+                    out[row] = committed[0]
+                return out
+            from vllm_tt_plugin.spec_decode import PLACEHOLDER_TOKEN_ID, VerifyOutput
+
+            ids = torch.full((B, int(tokens.shape[1])), PLACEHOLDER_TOKEN_ID, dtype=torch.int32)
+            ids[:, 0] = 0  # (every row commits its column 0, a padding row included)
+            count = torch.ones(B, dtype=torch.int32)
+            for row, (_, committed) in done.items():
+                ids[row, : len(committed)] = torch.tensor(committed, dtype=torch.int32)
+                count[row] = len(committed)
+            return VerifyOutput(spec_mode="fused_sample", accepted_token_ids=ids, accepted_counts=count)
+        for row, (_, _, position) in steps.items():  # (a plain pass: no drafts behind it, and the drafter's
+            self._kept[row] = None  # entries are taken to start again behind it)
+            self._start[row] = position + 1
+        self._dealt = None
         ids, logits = self._step(steps, not on_device)
         self.count["decode_steps"] += 1
         self.busy_s["decode_call"] += time.perf_counter() - t_call
         self._write_stats()
+        if spec_mode is not None:  # (a verify that could not run as blocks: one token a row, as a rejected block)
+            from vllm_tt_plugin.spec_decode import PLACEHOLDER_TOKEN_ID, VerifyOutput
+
+            out = torch.full((B, int(tokens.shape[1])), PLACEHOLDER_TOKEN_ID, dtype=torch.int32)
+            out[:, 0] = 0
+            for row, token in ids.items():
+                out[row, 0] = token
+            return VerifyOutput(spec_mode="fused_sample", accepted_token_ids=out, accepted_counts=torch.ones(B, dtype=torch.int32))
         if on_device:
             out = torch.zeros(B, dtype=torch.int32)
             for row, token in ids.items():
@@ -403,6 +616,9 @@ class HYV4EngineForCausalLM:
             "rows_a_pass": round(c["rows_in_passes"] / c["decode_passes"], 2) if c["decode_passes"] else None,
             "pool_frames": self.pool_frames,
             "logits": self.supports_logits,
+            "max_block": self.max_block,
+            "blocks_by_rows": {str(k): v for k, v in sorted(self.blocks.items())},
+            "accepted": {f"{k[0]}:{k[1]}": v for k, v in sorted(self.accepted.items())},
         }
 
     def _write_stats(self, force: bool = False) -> None:

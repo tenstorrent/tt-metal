@@ -68,7 +68,8 @@ async def main():
 
     n = args.tokens
     timeout = aiohttp.ClientTimeout(total=1800)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
+    # (a connection a request: uvicorn closes an idle keep-alive connection after 5 s, which a reuse can race)
+    async with aiohttp.ClientSession(timeout=timeout, connector=aiohttp.TCPConnector(force_close=True)) as session:
         base = args.base_url
         # 1
         long = rand(args.long)

@@ -52,8 +52,12 @@ class ScriptedPoolModel:
     pooled = True
     _opened = False  # (as a device model built on a mesh someone else opened)
 
-    def __init__(self, mesh_device=None, max_positions=65536, pool_frames=64, vocab=120832, pass_s=0.0, prefill_s=0.0, keep_logits=False, **ignored):  # fmt: skip
+    def __init__(self, mesh_device=None, max_positions=65536, pool_frames=64, vocab=120832, pass_s=0.0, prefill_s=0.0, keep_logits=False, draft_steps=None, draft_miss=5, **ignored):  # fmt: skip
         self.mesh = mesh_device
+        # the draft form: blocks of up to 2 + draft_steps rows; a draft is wrong once in ``draft_miss`` positions
+        self.max_block = 1 if draft_steps is None else 2 + int(draft_steps)
+        self.draft_miss = int(draft_miss)
+        self.block_stats = {"blocks": 0, "rows": 0, "committed": 0}
         self.max_positions = -(-int(max_positions) // FRAME) * FRAME
         self.bench_frames = self.max_positions // FRAME
         self.pool_frames = int(pool_frames)
@@ -147,6 +151,57 @@ class ScriptedPoolModel:
         if self.pass_s:
             time.sleep(self.pass_s)
         return (out, logits) if want_logits else out
+
+    def decode_blocks(self, blocks) -> list:
+        """One pass of verify blocks (serve/engine.py Block): row j of a block runs the block's token (j = 0) or its
+        draft j at position P + j and WRITES it there, right or wrong, as the device does; the leading drafts that
+        equal the model's own tokens are accepted. Returns [(accepted, tokens, drafts)]: the drafts behind the last
+        committed token are this stand-in's guesses (the model's own token, except where it is made wrong), as many
+        as the block wanted, and only one behind a block that was not accepted whole (the device's chain form)."""
+        assert self.max_block > 1, "a model without drafts"
+        seen, out = set(), []
+        assert blocks, "a pass without a block"
+        for b in blocks:
+            rows, drafts = [int(r) for r in b.rows], [int(t) for t in b.drafts]
+            assert len(rows) == 1 + len(drafts) <= self.max_block, (rows, drafts, self.max_block)
+            assert not (set(rows) & seen) and len(set(rows)) == len(rows), f"rows {rows} twice in one pass"
+            seen |= set(rows)
+            table = self.tables[rows[0]]
+            assert all(self.tables[r] == table for r in rows), f"the rows {rows} of a block carry different frame lists"
+            P, k = int(b.position), len(drafts)
+            assert int(b.start) <= P + 1 and (P + k) // FRAME < len(table), (b.start, P, k, len(table))
+            history = np.concatenate([self.pool[f] for f in table[: (P + k) // FRAME + 1]])[:P]
+            assert (history >= 0).all(), f"rows {rows}: a position below {P} was never written on frames {table}"
+            history = [int(t) for t in history]
+            inputs = [int(b.token)] + drafts
+            tokens, accepted = [], 0
+            for j, token in enumerate(inputs):  # every row runs and writes; the accepted prefix is what counts
+                position = P + j
+                self.pool[table[position // FRAME]][position % FRAME] = token
+            for j, token in enumerate(inputs):
+                history.append(token)
+                tokens.append(pool_token(history))
+                if j < k and drafts[j] == tokens[-1]:
+                    accepted += 1
+                else:
+                    break
+            n = min(int(b.want), self.max_block - 1)
+            if accepted < k:
+                n = min(n, 1)
+            made, ahead = [], history + [tokens[-1]]
+            for _ in range(n):
+                right = pool_token(ahead)
+                guess = right if right % self.draft_miss else LOW + (right - LOW + 1) % SPAN
+                made.append(guess)
+                ahead.append(guess)
+            out.append((accepted, tuple(tokens), tuple(made)))
+            self.block_stats["blocks"] += 1
+            self.block_stats["rows"] += len(rows)
+            self.block_stats["committed"] += accepted + 1
+        self.calls["decode"] += 1
+        if self.pass_s:
+            time.sleep(self.pass_s)
+        return out
 
     def close(self) -> None:
         assert self.closed == 0, "closed twice"
