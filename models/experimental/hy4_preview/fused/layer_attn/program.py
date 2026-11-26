@@ -557,6 +557,7 @@ class AttnLayer:
         early_queries=None,
         site_chain=None,
         lane_fold=None,
+        act_unicast=None,
     ):
         """parse_only: every chip's sender is built parse-only (layer_common Sender(parse_page=...)): it writes its
         argument table as it read it to arena offset A_PARSE on the sender core and sends nothing; ``parsed`` then
@@ -752,6 +753,12 @@ class AttnLayer:
         # site by 6.7 us; x reaches the root's pre hub about 50 us after the start, the stream of a unit takes
         # under 20). The environment's HY4_ATTN_ROOT_HOLD_US, else 26 with whole-stream rings and 0 without.
         self.root_hold_us = float(os.environ.get("HY4_ATTN_ROOT_HOLD_US", "26" if self.proj_ring == "all" else "0"))
+        # act_unicast: the query group's nope units hand their tiles to their head's absorption units by unicasts
+        # (fused/projections ProjProgram(act_unicast=True)) instead of four multicasts over the group's rectangle at
+        # the same moment. None: the environment's HY4_ATTN_ACT_UNICAST ("1": on).
+        if act_unicast is None:
+            act_unicast = os.environ.get("HY4_ATTN_ACT_UNICAST") == "1"
+        self.act_unicast = bool(act_unicast)
         self.proj_kw = dict(
             fmt=fmt,
             defines=list(proj_defines)
@@ -976,6 +983,7 @@ class AttnLayer:
             QUERY_HUB,
             dict(x=lay.q_x, out=lay.q_out, stat=lay.q_out, meta=lay.q_meta, status=lay.q_status),
             stream=held("query"),
+            act_unicast=self.act_unicast,
             **rows_kw,
         )
         self.post = self._group(

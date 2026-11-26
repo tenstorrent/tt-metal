@@ -80,6 +80,16 @@ def test_query(device):
     _compare("query chip 13", default, layer)
 
 
+def test_query_unicast(device):
+    """The query group with the nope units' tiles handed to their head's absorption units by unicasts
+    (ProjProgram(act_unicast=True)), against the default program."""
+    default = run_query(device, 13, "bfp8", 1, **FID_KW)[0]
+    layer = run_query(device, 13, "bfp8", 1, **FID_KW, **LAYER_FORM, act_unicast=True)[0]
+    if P.MOCK:
+        return
+    _compare("query chip 13, unicast hand-over", default, layer)
+
+
 def test_post(device):
     default = run_post(device, 13, "bfp8", 1, **FID_KW)[0]
     layer = run_post(device, 13, "bfp8", 1, **FID_KW, **LAYER_FORM)[0]
