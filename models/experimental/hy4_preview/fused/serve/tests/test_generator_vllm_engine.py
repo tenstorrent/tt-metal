@@ -281,3 +281,88 @@ def test_the_free_rows_go_to_the_youngest_conversations():
     wide, _ = make(draft_steps=2)  # blocks of up to four rows: the youngest is dealt first, and deepest
     wide._deal([0, 1], [2000, 5])
     assert len(wide._extra[1]) == 3 and 1 <= len(wide._extra[0]) <= 3
+
+
+def test_the_short_rule_deals_what_the_serving_loop_deals():
+    """With the requests' output limits known the class deals by the loop's rule "short": for random sets of
+    decoding requests its rows equal scheduler.Scheduler._layout's (the loop's own method on its own requests)."""
+    from models.experimental.hy4_preview.fused.serve.vllm_check_deal import loop_widths
+
+    rng, differ = random.Random(8), 0
+    for case in range(60):
+        block_max = rng.choice((2, 4))
+        m, _ = make(draft_steps=block_max - 2)
+        users = rng.randint(1, 8)
+        live = sorted(rng.sample(range(8), users))
+        limits = [rng.choice((16, 40, 150, 600, 4000)) + rng.randrange(8) for _ in live]
+        generated = [rng.randrange(1, limit) for limit in limits]
+        m._turn = rotate = rng.randrange(20)
+        m._deal(live, generated, limits)
+        width = [1 + len(m._extra[row]) for row in live]
+        assert m.deals["short"] == 1 and sum(width) <= 8
+        assert width == loop_widths(limits, generated, block_max, rotate, 0.005), (case, limits, generated)
+        differ += width != loop_widths(limits, generated, block_max, rotate, 0.005, rule="young")
+        rows = [row for extra in m._extra.values() for row in extra]
+        assert len(set(rows)) == len(rows) and not set(rows) & set(live)
+    assert differ > 5  # (the rule matters: "young" would deal other rows in many of the cases)
+
+
+def test_the_output_budgets_reach_the_deal_and_cut_a_block():
+    """decode_forward(output_budgets=) (the plugin's decode_output_budgets): the limit of a request is its budget
+    plus the tokens it has; the request with the smaller limit gets the spare rows; a block is no wider than the
+    tokens its request may still take; without the keyword the rule is "young"."""
+    spec = pytest.importorskip("vllm_tt_plugin.spec_decode")
+    assert HYV4EngineForCausalLM.model_capabilities["decode_output_budgets"] is True
+    K = 1
+    m, blocks = make(draft_steps=0)
+    rng = random.Random(9)
+    prompts = {row: rand(rng, 400 + 50 * row) for row in range(7)}  # seven conversations: one spare row
+    limits = {row: 900 for row in prompts}
+    limits[4] = 12  # the short one
+    frames = {row: frames_for(blocks, len(p)) for row, p in prompts.items()}
+    done = {row: [prefill(m, p, frames[row], slot=row)] for row, p in prompts.items()}
+    drafts = {row: [] for row in prompts}
+
+    def step(with_budgets=True):
+        B = 8
+        tokens = torch.full((B, 1 + K), spec.PLACEHOLDER_TOKEN_ID, dtype=torch.int32)
+        pos = torch.full((B, 1 + K), -1, dtype=torch.int32)
+        valid, tables, budgets = torch.zeros(B, dtype=torch.int32), [[] for _ in range(B)], torch.full((B,), -1, dtype=torch.int32)
+        tokens[:, 0] = 0
+        for row, p in prompts.items():
+            at = len(p) + len(done[row]) - 1
+            tokens[row, 0], tables[row], valid[row] = done[row][-1], frames[row], len(drafts[row])
+            pos[row, : 1 + len(drafts[row])] = torch.arange(at, at + 1 + len(drafts[row]), dtype=torch.int32)
+            budgets[row] = limits[row] - len(done[row])
+            if drafts[row]:
+                tokens[row, 1 : 1 + len(drafts[row])] = torch.tensor(drafts[row], dtype=torch.int32)
+        extra = {"output_budgets": budgets} if with_budgets else {}
+        out = m.decode_forward(tokens=tokens, start_pos=pos, page_table=page(tables), kv_cache=None, spec_mode="fused_sample", num_valid_drafts=valid, accepted_counts=torch.ones(B, dtype=torch.int32), **extra)  # fmt: skip
+        committed = torch.full((B, 1 + K), spec.PLACEHOLDER_TOKEN_ID, dtype=torch.int32)
+        where = torch.full((B, 1 + K), -1, dtype=torch.int32)
+        for row, p in prompts.items():
+            c = int(out.accepted_counts[row])
+            at = len(p) + len(done[row]) - 1
+            took = [int(v) for v in out.accepted_token_ids[row, :c]]
+            done[row] += took
+            committed[row, :c] = torch.tensor(took, dtype=torch.int32)
+            where[row] = torch.arange(at + 1, at + 2 + K, dtype=torch.int32)
+        proposal = m.propose_draft_tokens(K, committed, where, out.accepted_counts)
+        for row in prompts:
+            drafts[row] = [int(v) for v in proposal.draft_token_ids[row, : int(proposal.num_valid[row])]]
+
+    step()
+    assert m.deals == {"short": 1, "young": 0, "equal": 0}
+    assert {row: len(extra) for row, extra in m._extra.items()} == {0: 0, 1: 0, 2: 0, 3: 0, 4: 1, 5: 0, 6: 0}
+    while len(done[4]) < limits[4]:
+        before = len(done[4])
+        step()
+        assert len(done[4]) - before <= limits[4] - before  # never past its limit
+    assert len(done[4]) == limits[4] and done[4] == expected(prompts[4], limits[4])
+    assert m.blocks.get(2, 0) >= 3  # the short request ran in blocks of two
+    for row, p in prompts.items():
+        assert done[row] == expected(p, len(done[row]))
+    # the same class under a plugin that passes no budgets: the rule "young"
+    m._dealt = None
+    step(with_budgets=False)
+    assert m.deals["young"] == 1
