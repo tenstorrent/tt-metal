@@ -17,9 +17,10 @@ inputs here are bf16-representable, because the forward only takes bf16 q / k / 
 sees exactly the values its saved forward was computed from.
 
 Pinned here:
-1. Every gradient against a float64 autograd oracle of the token-by-token recurrence, with the saved forward
-   of the float64 chunked reference forward (fed in, so the backward is tested apart from the forward's own
-   error; test_chunk_gated_delta_rule_op.py runs the two together), including a Qwen3.8-sized shape with head-major d_out.
+1. Every gradient against float64 autograd through ttnn's recurrent golden (through the float64 chunked reference
+   forward at long sequences, where it agrees with the golden to 1e-15), with the saved forward of the float64
+   chunked reference forward (fed in, so the backward is tested apart from the forward's own error;
+   test_chunk_gated_delta_rule_op.py runs the two together), including the Qwen3.8 TP4 shape with head-major d_out.
 2. Two live input sets at one shape each get their own answer from one cached program.
 3. Shape-contract violations raise before dispatch.
 4. Highly correlated keys within a chunk (the case a truncated Neumann-series inverse gets wrong without any
@@ -59,16 +60,16 @@ import torch.nn.functional as F
 
 import ttnn
 import ttml
+from tests.ttnn.utils_for_testing import assert_numeric_metrics
 
 # conftest.py puts this directory on sys.path (pytest.ini uses --import-mode=importlib).
 from chunk_gated_delta_rule_reference import (  # noqa: E402
     DECAY_GATE,
-    QWEN_SHAPE,
+    QWEN_TP4_SHAPE,
     STRONG_GATE,
     WEAK_GATE,
-    assert_close,
     chunked_forward,
-    recurrent_vjp,
+    reference_vjp,
 )
 
 pytestmark = pytest.mark.requires_device
@@ -156,19 +157,12 @@ def _build_inputs(shape, state_mode, dtype, seed=42, gate_scale=WEAK_GATE, bf16_
     return {n: None if t is None else t.to(TORCH_DTYPE[dtype]).double() for n, t in x.items()}
 
 
-def _sum_key_heads(grads, shape):
-    """dq/dk of the repeated per-value-head q/k -> per key head."""
-    B, T, HK, HV, K, V = shape
-    dq, dk = (d.reshape(B, T, HK, HV // HK, K).sum(3) for d in grads[:2])
-    return (dq, dk, *grads[2:])
-
-
-def _oracle(x, shape, scale=None):
-    """float64 gradients of the token-by-token recurrence; dq/dk summed over each key head's value heads."""
-    G = shape[3] // shape[2]
-    grads = recurrent_vjp(
-        x["q"].repeat_interleave(G, dim=2),
-        x["k"].repeat_interleave(G, dim=2),
+def _oracle(x, shape, scale=None, chunk_size=None):
+    """float64 gradients, by autograd through ttnn's recurrent golden, or through the chunked reference forward when
+    `chunk_size` is given (autograd through the golden runs out of memory at long T)."""
+    return reference_vjp(
+        x["q"],
+        x["k"],
         x["v"],
         x["g"],
         x["beta"],
@@ -176,30 +170,8 @@ def _oracle(x, shape, scale=None):
         d_final_state=x["dht"],
         initial_state=x["h0"],
         scale=scale,
-    )
-    return _sum_key_heads(grads, shape)
-
-
-def _chunked_oracle(x, shape, chunk_size):
-    """The same gradients through the chunked forward: far less autograd memory at long T."""
-    G = shape[3] // shape[2]
-    names = ("q", "k", "v", "g", "beta", "h0")
-    leaves = {n: x[n].clone().requires_grad_(True) for n in names if x[n] is not None}
-    rep = lambda t: t.repeat_interleave(G, dim=2)
-    o, final_state, *_ = chunked_forward(
-        rep(leaves["q"]),
-        rep(leaves["k"]),
-        leaves["v"],
-        leaves["g"],
-        leaves["beta"],
-        initial_state=leaves.get("h0"),
         chunk_size=chunk_size,
     )
-    loss = (o * x["do"]).sum()
-    if x["dht"] is not None:
-        loss = loss + (final_state * x["dht"]).sum()
-    loss.backward()
-    return tuple(leaves[n].grad if n in leaves else None for n in names)
 
 
 def _dev(t, device, dtype):
@@ -285,26 +257,21 @@ def _run_ttml_fw(x, shape, chunk_size, device, gate_dtype=ttnn.bfloat16, scale=N
     q/k/v are rounded to bf16 and the gates to `gate_dtype`, the values the forward would see; h0 matches x.
     Layouts are the forward's: h [B*HV, NC, K, V], v_new [B*HV, 1, T, V], A [B*HV, 1, T, C], all fp32.
     Feeding the reference keeps the backward tests independent of the forward's own error."""
-    B, T, HK, HV, K, V = shape
-    G = HV // HK
     rnd = lambda t, dt: t.to(TORCH_DTYPE[dt]).double()
-    rep = lambda t: rnd(t, ttnn.bfloat16).repeat_interleave(G, dim=2)
-    _, _, h, v_new, _, a = chunked_forward(
-        rep(x["q"]),
-        rep(x["k"]),
+    _, _, h, v_new, a = chunked_forward(
+        rnd(x["q"], ttnn.bfloat16),
+        rnd(x["k"], ttnn.bfloat16),
         rnd(x["v"], ttnn.bfloat16),
         rnd(x["g"], gate_dtype),
         rnd(x["beta"], gate_dtype),
-        initial_state=x["h0"],
         chunk_size=chunk_size,
+        initial_state=x["h0"],
         scale=scale,
     )
-    NC = T // chunk_size
-    heads = lambda t: t.permute(0, 2, 1, 3).reshape(B * HV, 1, T, t.shape[-1])
     return {
-        "h": _dev(h.transpose(1, 2).reshape(B * HV, NC, K, V), device, ttnn.float32),
-        "v_new": _dev(heads(v_new), device, ttnn.float32),
-        "a": _dev(heads(a), device, ttnn.float32),
+        "h": _dev(h, device, ttnn.float32),
+        "v_new": _dev(v_new.unsqueeze(1), device, ttnn.float32),
+        "a": _dev(a.unsqueeze(1), device, ttnn.float32),
     }
 
 
@@ -334,7 +301,15 @@ def _check_grads(got, expected, shape, dtype, *, bounds=None, gate_dtype=None, s
         host = ttnn.to_torch(dev_t).double()
         assert tuple(host.shape) == shapes[name], f"{name}: shape {tuple(host.shape)} != {shapes[name]}"
         pcc_min, rms_max = (bounds or {}).get(name, (PCC_MIN, RMS_MAX))
-        assert_close(name, host, exp.reshape(host.shape), pcc_min=pcc_min, rms_max=rms_max)
+        passed, message = assert_numeric_metrics(
+            exp.reshape(host.shape),
+            host,
+            pcc_threshold=pcc_min,
+            frobenius_threshold=rms_max,
+            check_allclose=False,
+            assert_on_fail=False,
+        )
+        assert passed, f"{name}: {message}"
 
 
 @pytest.mark.parametrize("shape,chunk_size", SHAPES, ids=SHAPE_IDS)
@@ -445,17 +420,17 @@ def test_long_sequence_error_does_not_grow(device):
     0.3% .. 0.8% relative RMS)."""
     shape, chunk_size, dtype = (1, 4096, 1, 2, 64, 64), 64, ttnn.float32
     x = _build_inputs(shape, "with_h0_and_dht", dtype, gate_scale=0.0)
-    _check_grads(_run_ttml(x, shape, chunk_size, dtype, device), _chunked_oracle(x, shape, chunk_size), shape, dtype)
+    _check_grads(_run_ttml(x, shape, chunk_size, dtype, device), _oracle(x, shape, chunk_size=chunk_size), shape, dtype)
 
 
 def test_qwen_shape_saved_forward_head_major_d_out(device):
-    """The training path at a Qwen3.8 per-chip shape: flat inputs, head-major d_out, saved forward."""
-    shape, chunk_size = QWEN_SHAPE
+    """The training path at the Qwen3.8 TP4 per-chip shape, T = 1024: flat inputs, head-major d_out, saved forward."""
+    shape, chunk_size = QWEN_TP4_SHAPE
     dtype = ttnn.bfloat16
     x = _build_inputs(shape, "with_h0_and_dht", dtype)
     saved = _run_ttml_fw(x, shape, chunk_size, device)
     got = _run_ttml(x, shape, chunk_size, dtype, device, do_head_major=True, saved=saved)
-    _check_grads(got, _chunked_oracle(x, shape, chunk_size), shape, dtype)
+    _check_grads(got, _oracle(x, shape, chunk_size=chunk_size), shape, dtype)
 
 
 # Qwen3.8 per chip on 4-way tensor parallelism: 4 key heads, 12 value heads, K = V = 128, sequence 8192
@@ -470,7 +445,7 @@ def test_qwen_tp4_per_chip_shape_vs_oracle(chunk_size, device):
     x = _build_inputs(TP4_SHAPE, "with_h0", ttnn.bfloat16)
     saved = _run_ttml_fw(x, TP4_SHAPE, chunk_size, device)
     got = _run_ttml(x, TP4_SHAPE, chunk_size, ttnn.bfloat16, device, do_head_major=True, saved=saved)
-    _check_grads(got, _chunked_oracle(x, TP4_SHAPE, chunk_size), TP4_SHAPE, ttnn.bfloat16)
+    _check_grads(got, _oracle(x, TP4_SHAPE, chunk_size=chunk_size), TP4_SHAPE, ttnn.bfloat16)
 
 
 def test_fp32_gates_with_bf16_inputs(device):
@@ -516,7 +491,7 @@ def test_many_items_per_core(dtype, device):
     shape, chunk_size = MANY_ITEMS_SHAPE
     x = _build_inputs(shape, "with_h0", dtype)
     got = _run_ttml(x, shape, chunk_size, dtype, device)
-    _check_grads(got, _chunked_oracle(x, shape, chunk_size), shape, dtype)
+    _check_grads(got, _oracle(x, shape, chunk_size=chunk_size), shape, dtype)
 
 
 @pytest.mark.parametrize("shape,chunk_size", [SHAPES[1], SHAPES[2]], ids=[SHAPE_IDS[1], SHAPE_IDS[2]])
