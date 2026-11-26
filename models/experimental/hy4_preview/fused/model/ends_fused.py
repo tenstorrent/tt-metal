@@ -461,8 +461,11 @@ class StepFeed:
     ``ids``: the id tensor the HEAD writes (EndsHead.program(ids_out)). A free-running pass (every live row's token
     the device's own, positions one on) writes nothing."""
 
-    def __init__(self, ein, step, ids, root_chip=0):
+    def __init__(self, ein, step, ids, root_chip=0, head_clears=False):
+        """head_clears: the HEAD program is launched with ``force=feed.force`` (EndsHead.program(force=)): the root
+        zeroes the forced ids behind the pass's ids, and ``queued`` writes nothing."""
         self.ein, self.step, self.ids, self.rows = ein, step, ids, step.rows
+        self.head_clears = bool(head_clears)
         self.force = id_tensor(ein.mesh)
         self.fed = [None] * self.rows  # the ids the device holds for the next pass (None: unknown)
         self._forced = False
@@ -480,10 +483,10 @@ class StepFeed:
             self.writes["page"] += 1
 
     def queued(self) -> None:
-        if self._forced:
+        if self._forced and not self.head_clears:
             write_ids(self.force, [None] * self.rows)
-            self._forced = False
             self.writes["clear"] += 1
+        self._forced = False
         self.step.queued()
 
     def read(self):
@@ -703,7 +706,7 @@ class EndsHead:
         self.a_land1 = self.a_slots + UNITS * self.list_bytes
         self.a_land2 = self.a_land1 + cols * self.list_bytes
         self.a_scratch = self.a_land2 + rows * self.list_bytes
-        self.a_end = self.a_scratch + 3 * self.list_bytes + 64
+        self.a_end = self.a_scratch + 3 * self.list_bytes + 128  # (the id page, a zero page for program(force=))
         assert wide or (self.a_logits, self.a_slots) == (A_LOGITS, A_SLOTS)
         assert (
             self.a_end <= st.arena_bytes and st.alias_hub and self.mt.x_address == self.a.at(0)
@@ -806,7 +809,7 @@ class EndsHead:
         mode = MODE_ROOT if coord == topo.root else (MODE_HEAD if topo.is_head(coord) else MODE_CHIP)
         return mode, topo.n1(coord), topo.idx1(coord), topo.n2, topo.idx2(coord)
 
-    def _chip_program(self, coord, ids_out, kept):
+    def _chip_program(self, coord, ids_out, kept, force=None):
         st, mt, a, topo = self.st, self.mt, self.a, self.topo
         coord = tuple(coord)
         root = coord == topo.root
@@ -872,6 +875,9 @@ class EndsHead:
         ]
         if own_slot2:  # (bring-up: the one chip as a head: its list is the sender's second op, see below)
             hub_args[12], hub_args[14] = mt.staging_address + mt.payload_bytes, Sender.bit(1)
+        if force is not None:  # (head_hub.cpp HY4_HEAD_FORCE: the root clears the pass's forced ids)
+            hub_args.append(force.buffer_address())
+            defines.append(("HY4_HEAD_FORCE", "1"))
         hub_rt = ttnn.RuntimeArgs()
         hub_rt[hx][hy] = hub_args
         hub_ct = (
@@ -934,7 +940,7 @@ class EndsHead:
             ),
         ]
         desc = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
-        io = [self.stream, self.sync, ids_out] + ([kept] if kept is not None else [])
+        io = [self.stream, self.sync, ids_out] + [t for t in (kept, force) if t is not None]
         if root:
             sender_noc, staging, ready, bit = mt.x_source_args()
             norm = lambda xn, **blocks: NormOut(
@@ -1021,13 +1027,14 @@ class EndsHead:
     def _keep_like(self):
         return self._like
 
-    def program(self, ids_out, kept=None):
+    def program(self, ids_out, kept=None, force=None):
         """(io tensors, MeshProgramDescriptor). ids_out: the id tensor the root writes the rows' tokens to; kept: a
-        logits_tensor the units also write their tiles to (None: the hub's L1 range only)."""
+        logits_tensor the units also write their tiles to (None: the hub's L1 range only); force: the forced-id
+        tensor the pass's IN program read: the root's hub zeroes it behind the ids (StepFeed(head_clears=True))."""
         mesh_desc = ttnn.MeshProgramDescriptor()
         io = list(self.mt.io())
         for coord in self.topo.chips:
-            desc, chip_io = self._chip_program(coord, ids_out, kept)
+            desc, chip_io = self._chip_program(coord, ids_out, kept, force)
             io += chip_io
             mesh_desc[ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(*coord), ttnn.MeshCoordinate(*coord))] = desc
         unique = []
@@ -1036,8 +1043,8 @@ class EndsHead:
                 unique.append(t)
         return unique, mesh_desc
 
-    def launch(self, ids_out, kept=None):
-        io, desc = self.program(ids_out, kept)
+    def launch(self, ids_out, kept=None, force=None):
+        io, desc = self.program(ids_out, kept, force)
         (ttnn.experimental.prepare_generic_op if tp.is_mock() else ttnn.generic_op)(io, desc)
 
     # ------------------------------------------------------------------------------------------ host side

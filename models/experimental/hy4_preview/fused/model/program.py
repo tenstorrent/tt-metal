@@ -39,6 +39,7 @@ shared-indexer form on a selection table the host wrote.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -54,6 +55,7 @@ from models.experimental.hy4_preview.fused.moe import layout as ML
 
 KERNEL_DIR = Path(__file__).parent / "kernels"
 ROWS = ML.ROWS
+ATTN_PAIR_SUM_DEFAULT = "0"
 # the canary's words on the MLP half's sender core of a head (kernels/canary.cpp): row 0 the check inside P2, row 1
 # the check inside the MLP program, rows 2 and 3 their scratch
 CANARY_CORE = M.SENDER
@@ -254,6 +256,14 @@ class Stack:
         self.rows16 = bool(rows16)
         if not rows16:
             self.a16 = None
+        # the attention half's X5 through the reduce's pair sums (fused/layer_common Transport(pair_sum=): this
+        # half's kernels on the attention's transport, as MlpLayer sets them on the MLP's): the root's stage-2 sum
+        # of P2 is 13.4 us from "landed" to "F written" slot by slot (g50r_map_L6) against 1.4 us in the MLP program.
+        # HY4_ATTN_PAIR_SUM=1 / 0.
+        self.attn_pair_sum = os.environ.get("HY4_ATTN_PAIR_SUM", ATTN_PAIR_SUM_DEFAULT) != "0"
+        for one in (self.a, self.a16):
+            if one is not None and self._attn_kwargs is not None:
+                one.t.pair_sum = self.attn_pair_sum
         # the MLP half's ranges of the arena and its reduce cores: the module's constants on the 8-row layout; on
         # the 16-row layout the same starts with the 16-row payload (x and out of both sets from the same offsets)
         lay = attn.lay
@@ -645,6 +655,7 @@ class Stack:
         slots, _, stripe_rows, dim = tuple(keys.shape)
         assert slots == ROWS * full_layers and dim == isc.KEY_DIM, (tuple(keys.shape), full_layers)
         self.af = af = A.AttnLayer(self.mesh, full=True, index_query=True, host=a, **self._attn_kwargs)
+        af.t.pair_sum = self.attn_pair_sum
         for name in ("rope", "cs", "positions"):
             ttnn.deallocate(getattr(af, name))
             setattr(af, name, getattr(a, name))

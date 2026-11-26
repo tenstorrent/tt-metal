@@ -161,7 +161,8 @@ class FedDecodeModel(DecodeModel):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.sin = EF.StepInputs.of_stack(self.st, self.max_positions)  # <- __init__
-        self.feed = EF.StepFeed(self.ein, self.sin, self.ids_out, root_chip=self.root)  # <- __init__
+        clears = os.environ.get("HY4_SI_HEAD_CLEARS", "1") == "1"  # (0: the host clears the forced ids)
+        self.feed = EF.StepFeed(self.ein, self.sin, self.ids_out, root_chip=self.root, head_clears=clears)  # <-
         ttnn.synchronize_device(self.mesh)
         self.fed, self.fed_trace, self.fed_passes, self.sync = False, None, 0, True
 
@@ -196,7 +197,8 @@ class FedDecodeModel(DecodeModel):
             self.programs = self.st.step_programs(first_post=True, last_post=False)
         self.ein.launch(self.ids_out, self.feed.force, step=self.sin)  # <- (was: self.ein.launch(self.ids_in))
         type(self.st).launch(self.programs)
-        self.head.launch(self.ids_out, self.kept)
+        # <- (was: self.head.launch(self.ids_out, self.kept))
+        self.head.launch(self.ids_out, self.kept, force=self.feed.force if self.feed.head_clears else None)
 
     def _step(self, tokens, positions, after=None):
         if not self.fed:
