@@ -93,6 +93,7 @@ FLAG_COARSE = 8  # the windowed first round: the cut lies outside the windows (k
 WINDOWS = (0x3C00, 0xBC00)
 WIN_BUCKETS, WIN_SHIFT, WIN_N = 32, 6, 67
 WIN_DEFAULT = os.environ.get("HY4_TOPK_WIN") == "1"  # every hub merge with the windowed first round
+WIN_HUBS = []  # the windowed hub merges built in this process
 CB_SURVIVOR, CB_PAYLOAD, CB_PAGE = 0, 1, 2
 SENDER_CORE = (0, 0)
 USER_CORE = (1, 0)  # user u on (1 + u, 0)
@@ -678,6 +679,8 @@ class TopkMergeHub(TopkMerge):
         )
         ttnn.synchronize_device(mesh_device)
         self._descriptors = {}
+        if self.windows is not None:
+            WIN_HUBS.append(self)  # (tests/win_stats.py reads their counters after a test)
 
     def _kernel(self, source, cores, ct, rt, defines):
         return ttnn.KernelDescriptor(
@@ -809,6 +812,22 @@ class TopkMergeHub(TopkMerge):
     def bytes_moved(self) -> dict:
         per_use = self.site.bytes_per_use()
         return {k: len(self.bits) * v if k != "routes" else v for k, v in per_use.items()}
+
+    def read_stats(self) -> dict:
+        """The windowed first round's counters since the state was last zeroed (kernels/topk_hub.cpp), per chip:
+        ``merges`` [members], ``coarse`` [members, users] (merges whose cut lay outside the windows), ``all``
+        [members, users] (merges in which everything was kept)."""
+        assert self.windows is not None
+        ttnn.synchronize_device(self.mesh_device)
+        state = ttnn.get_device_tensors(self.state)
+        out = {"merges": [], "coarse": [], "all": []}
+        for coord in self.coords:
+            hub = ttnn.to_torch(state[self.device_index[coord]]).reshape(1 + self.users, TILE, TILE)[0]
+            hub = hub.to(torch.int64) & 0xFFFFFFFF
+            out["merges"].append(hub[3, 8])
+            out["coarse"].append(hub[3, : self.users])
+            out["all"].append(hub[4, : self.users])
+        return {k: torch.stack(v) for k, v in out.items()}
 
 
 def last_reaching_reference(total, n: int, want: int, hint: int):

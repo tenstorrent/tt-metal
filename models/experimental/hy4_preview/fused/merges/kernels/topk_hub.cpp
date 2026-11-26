@@ -250,6 +250,20 @@ void kernel_main() {
     }
     noc_async_write(get_write_ptr(cb_records), get_noc_addr_from_bank_id<true>(0, cuts_addr), 64);
     noc_async_write_barrier();
+#ifdef HY4_TOPK_WIN
+    // counters for the host (never read by a kernel; zeroed with the state tile): words 48 + u = merges of user u
+    // whose cut lay outside the windows (FLAG_COARSE), 64 + u = merges in which everything was kept (FLAG_ALL),
+    // 56 = merges
+    for (uint32_t u = 0; u < users; ++u) {
+        if (flags[u] & hy4_topk::FLAG_COARSE) {
+            st[48 + u] = st[48 + u] + 1;
+        }
+        if (flags[u] & hy4_topk::FLAG_ALL) {
+            st[64 + u] = st[64 + u] + 1;
+        }
+    }
+    st[56] = st[56] + 1;
+#endif
     st[ST_STATUS] = status;
     st[ST_STAMPS + 7] = hy4_collective::now();
     WAYPOINT("THDN");
