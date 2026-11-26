@@ -828,7 +828,13 @@ class Stack:
         # of the arena on the hub core: a 16-row model's tensors and the 16-row MoE program's buffers do not fit a
         # core without it (goal50/r16/DESIGN.md section 3). HY4_R16_MERGE_LANDING=own: the tile column.)
         in_arena = os.environ.get("HY4_R16_MERGE_LANDING", "arena") == "arena"
-        start, room = self._merge_landing(tm.USER_CORE)
+        # HY4_R16_SEL_FUSE=1 (off by default; mock only so far): the merge of rows 0..7 runs in ONE program with the
+        # scan of rows 8..15 (selection_programs16): its cores then lie outside the 64 scan cores: grid row 8 (post
+        # unit cores, the post hub and the attention's sender among them: none has a role between P1 and P2, and the
+        # merge's kernels use program buffers, their state tile and the hub's landing only).
+        self.sel_fuse = os.environ.get("HY4_R16_SEL_FUSE", "0") == "1"
+        place = dict(sender_core=(0, 8), hub_core=(1, 8)) if self.sel_fuse else {}
+        start, room = self._merge_landing(place.get("hub_core", tm.USER_CORE))
         self.merge = tm.TopkMergeHub(
             self.mesh,
             users=ROWS,
@@ -837,7 +843,12 @@ class Stack:
             cuts=self.cut.cuts_of[0],
             **({"windows": True} if self.topk_win else {}),
             **({"landing": (a16.arena, start)} if in_arena else {}),
+            **place,
         )
+        if self.sel_fuse:
+            taken = set(self.scan.cores) | {(c.x, c.y) for c in a16.site.cores}
+            mine = {self.merge.sender_core, self.merge.hub_core} | set(self.merge.user_cores)
+            assert not (taken & mine), f"the merge's cores {sorted(taken & mine)} are scan or site cores"
         site = self.merge.site
         assert not in_arena or site.landing_tiles * site.tile_bytes <= room, (site.landing_tiles, room)
         af.set_keys(keys, 0, self.full_layers)
@@ -1014,12 +1025,32 @@ class Stack:
             ]
             self._sel_descs["cut"] = cut.descriptor()
         slots = [u * self.full_layers + state.rank for u in range(scan.total)]
+        # (the io list of a merge run: its own tensors with the block's cut page in place of the first block's)
+        merge_io = lambda b: [t for t in merge.io_tensors() if t is not merge.cuts] + [cut.cuts_of[b]]
         out = []
-        for b in range(scan.blocks):
-            out.append((f"scan{b}", scan.io_tensors(), scan.descriptor(slots=slots, rank=state.rank, block=b)))
-            # (the io list of a run: the merge's own tensors with the block's cut page in place of the first block's)
-            io = [t for t in merge.io_tensors() if t is not merge.cuts] + [cut.cuts_of[b]]
-            out.append((f"merge{b}", io, self._sel_descs["merge16"][b]))
+        if getattr(self, "sel_fuse", False):
+            # scan of rows 0..7 | scan of rows 8..15 WITH the merge of rows 0..7 (one program a chip: the scan's
+            # kernels on the 64 scan cores, the merge's on its own) | merge of rows 8..15 | cut
+            from models.experimental.hy4_preview.fused.collective import collective as cl
+
+            out.append(("scan0", scan.io_tensors(), scan.descriptor(slots=slots, rank=state.rank, block=0)))
+            both = ttnn.MeshProgramDescriptor()
+            for coord in scan.coords:
+                desc = ttnn.ProgramDescriptor(kernels=[], semaphores=[], cbs=[])
+                scan.append_to(desc, coord, slots=slots, rank=state.rank, block=1)
+                frag = cl.Fragment(
+                    self.mesh, coord, desc, merge.sender_core, [merge.hub_core], merge.wait_limit, timing=merge.timing
+                )
+                merge.append_to(desc, frag, coord, user_base=0, cuts=cut.cuts_of[0])
+                frag.finish()
+                both[ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(*coord), ttnn.MeshCoordinate(*coord))] = desc
+            io = scan.io_tensors() + [t for t in merge_io(0) if not any(t is u for u in scan.io_tensors())]
+            out.append(("scan1merge0", io, both))
+            out.append(("merge1", merge_io(1), self._sel_descs["merge16"][1]))
+        else:
+            for b in range(scan.blocks):
+                out.append((f"scan{b}", scan.io_tensors(), scan.descriptor(slots=slots, rank=state.rank, block=b)))
+                out.append((f"merge{b}", merge_io(b), self._sel_descs["merge16"][b]))
         out.append(("cut", cut._io(), self._sel_descs["cut"]))
         return out
 
