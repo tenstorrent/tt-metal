@@ -1346,7 +1346,8 @@ def verify_rows_inputs(ops, conv, beta_all, g_all, n, users, dims, gate=None, me
     gdn_verify program's inputs). Held users get beta = g = 0 (the identity step) on every input."""
     Nk, Nv, Dk, Dv, kd = dims
     rows, C = n * users, conv.shape[-1]
-    lead = tuple(conv.shape[:-1])  # every row; the channel slices are on the last dim (tile-aligned: kd = 512)
+    # Every row (ttnn.Shape takes no slice: tuple first); the channel slices are on the last dim (tile-aligned).
+    lead = tuple(conv.shape)[:-1]
     q = ops.reshape(ops.slice(conv, (0, 0, 0), (*lead, kd)), (rows, Nk, Dk))
     k = ops.reshape(ops.slice(conv, (0, 0, kd), (*lead, 2 * kd)), (rows, Nk, Dk))
     v = ops.reshape(ops.slice(conv, (0, 0, 2 * kd), (*lead, C)), (rows, Nv, Dv))
