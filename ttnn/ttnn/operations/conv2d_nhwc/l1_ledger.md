@@ -1,0 +1,100 @@
+# L1 Ledger: conv2d_nhwc (Phase 0, regimes R1 window-cache / R2 direct)
+
+Schema and audits: `.claude/references/l1-footprint-discipline.md`. Block axes, from `op_design.md` §Blocking Model:
+
+- `n` (block extent 1 image)
+- `h_out` (`block_h_out`)
+- `w_out` (`block_w_out`)
+- `c_out` (`block_n_tiles`)
+- `band` (extent 1)
+- `tap` (`k_block_taps`)
+- `c_in` (`k_block_chunk_tiles`)
+
+The M tile-row count `block_m_tiles = ceil(block_h_out·block_w_out/32)` and the K-block width `block_k_tiles = k_block_taps·k_block_chunk_tiles` are derived from these.
+
+Tile bytes: `T_act = ttnn.tile_size(act dtype)`, `T_w = ttnn.tile_size(weight_dtype)`, `T_p = tile_size(Float32 if fp32_dest_acc_en else bfloat16)`, `T_out = tile_size(output_dtype)`.
+
+## Inventory decisions (Rule 1 / Rule 3, before any solve)
+
+| Candidate buffer | Decision | Why |
+|------------------|----------|-----|
+| bias epilogue tiles (matmul out → bias add → untilize) | **eliminated** | Bias is folded into K as one extra K-block (ones column in A, bias tile-row in W). There is no epilogue phase, so no CB. |
+| separate "biased output tiles" CB between the matmul and the untilize | **eliminated** | pack-into-destination: the matmul's last K-block packs into `cb_matmul_partials`, which the untilize reads directly |
+| `cb_output_tiles` for RM output | not created | `reblock_and_untilize` packs row-major straight into `cb_output_rows` |
+| row-major and tilized A in one CB (in-place tilize) | rejected | `tilize` requires distinct input/output CBs (`tilize_helpers.hpp:99`: output "must differ from input_dfb") |
+| window cache vs `cb_im2col_rows` aliasing | rejected | concurrent lifetimes: the window is read by every gather of the m-block while panels stream |
+| `cb_im2col_tiles` vs `cb_matmul_partials` aliasing | rejected | concurrent: the partials stay live across all K-blocks while each K-block's tiles stream |
+| `cb_matmul_partials` vs `cb_output_rows` aliasing | rejected | `reblock_and_untilize` reads partials and writes rows concurrently (distinct CBs required); differing page formats |
+| `cb_window_cache` in R2 | not allocated | no window in R2 |
+
+## Ledger
+
+| CB | Capacity (pages) | Live set | Axis accounting | Page format | Producer | Consumer | Lifetime | Shares with / why not |
+|----|------------------|----------|-----------------|-------------|----------|----------|----------|-----------------------|
+| `cb_window_cache` (R1 only; page = one slot of `tap_stride·e_act` B) | `cache_rows·cache_cols` = `((block_h_out−1)s_h + (kH−1)d_h + 1) · ((block_w_out−1)s_w + (kW−1)d_w + 1)` | the full capacity: every slot is read by some tap of the m-block | `{n: spans → 1 image, h_out: spans → affine((block_h_out−1)s_h+(kH−1)d_h+1), w_out: spans → affine((block_w_out−1)s_w+(kW−1)d_w+1), c_out: streams (reused across n-blocks), band: spans → 1 band's slice, tap: spans (the window covers all taps), c_in: spans → tap_stride}` | act dtype (raw RM bytes, never through DEST) | reader | reader | per (m_block, band) | none: read concurrently with all panel gathers and weight streaming. Depth 1 (lamp L5 measures 2). |
+| `cb_fill_constants` (page = `T_act`) | `ceil(tap_tiles/32) + has_bias·k_block_chunk_tiles` | the full capacity (zero row + ones-panel), constant | `{n: streams, h_out: streams, w_out: streams, c_out: streams, band: streams, tap: streams, c_in: spans → zero row tap_stride, ones-panel k_block_chunk_tiles}` | act dtype (written by RISC/NoC, never through DEST) | reader | reader | whole program | none: constant source read throughout. Could share with nothing, since every other buffer is live concurrently. |
+| `cb_im2col_rows` (page = `T_act`) | `im2col_rows_depth · block_m_tiles · block_k_tiles` | `block_m_tiles·block_k_tiles` (one K-block) while compute tilizes; capacity is 2× | `{n: spans → 1, h_out: spans → via block_m_tiles, w_out: spans → via block_m_tiles, c_out: streams (re-gathered per n-block), band: spans → 1, tap: spans → k_block_taps, c_in: spans → k_block_chunk_tiles}` | act dtype (RM, before DEST) | reader | compute | per K-block | No sharing. The 2× over the live set is double buffering (gather k+1 overlaps tilize k), an explicit pipelining decision. |
+| `cb_im2col_tiles` (page = `T_act`) | `block_m_tiles · block_k_tiles` | `block_m_tiles·block_k_tiles` (tilize fills the whole K-block before the matmul starts) | `{n: spans → 1, h_out: spans → via block_m_tiles, w_out: spans → via block_m_tiles, c_out: streams, band: spans → 1, tap: spans → k_block_taps, c_in: spans → k_block_chunk_tiles}` | act dtype. The tilize output is an unpack source for the matmul, not a DEST spill; fp32 act is kept as Float32 tiles, which the unpacker reads as tf32. | compute | compute | per K-block | none: concurrent with partials (live across K) and with `cb_im2col_rows` (next K-block being gathered) |
+| `cb_weight_tiles` (page = `T_w`) | `weight_depth · block_k_tiles · block_n_tiles` | `block_k_tiles·block_n_tiles`; capacity 2× | `{n: streams, h_out: streams, w_out: streams, c_out: spans → block_n_tiles, band: spans → 1, tap: spans → k_block_taps, c_in: spans → k_block_chunk_tiles}` | weight dtype (bias tile-row shares it, since prepare_conv2d_bias emits `weight_dtype`) | reader | compute | per K-block | No sharing. 2× is double buffering (DRAM fetch k+1 overlaps the matmul k, and the next unit's first block lands during the window fill). |
+| `cb_matmul_partials` (page = `T_p`) | `block_m_tiles · block_n_tiles` | `block_m_tiles·block_n_tiles` (the whole output block is live across all K-blocks) | `{n: spans → 1, h_out: spans → via block_m_tiles, w_out: spans → via block_m_tiles, c_out: spans → block_n_tiles, band: spans → 1, tap: streams (accumulated), c_in: streams (accumulated)}` | Float32 when `fp32_dest_acc_en`, else Float16_b. It follows the DEST width, never the input dtype; a wider page under 16-bit DEST would be audit-2 waste. | compute | compute | per unit | none: concurrent with every input CB; `reblock_and_untilize` reads it while writing `cb_output_rows` (distinct CBs required) |
+| `cb_output_rows` (page = `T_out`) | `output_rows_depth · block_n_tiles` | `block_n_tiles` (one tile-row, `reblock_untilize_helpers.inl:68`); capacity 2× | `{n: streams, h_out: streams (one tile-row at a time), w_out: streams, c_out: spans → block_n_tiles, band: spans → 1, tap: streams, c_in: streams}` | output dtype (the packer converts from DEST) | compute | writer | per tile-row | No sharing. 2× is double buffering (writer DRAM writes overlap the next tile-row's untilize). |
+
+## Symbol table (every non-block parameter in a capacity expression)
+
+| Symbol | Bound | Predicate establishing it |
+|--------|-------|---------------------------|
+| `kH, kW, s_h, s_w, d_h, d_w` | Any. They enter only through `cache_rows`/`cache_cols`. | R1 predicate `r1_min_footprint_fits()` evaluates the total below at minimum extents; when it fails, R2 is selected and no window exists |
+| `tap_stride` (`tap_tiles`) | `align_up(max lead + band_cin, 32)`, unbounded in C_in, but it enters only the window (R1-gated) and `cb_fill_constants` (`ceil(tap_tiles/32)` pages, ≤ 1 + C_in/1024) | Window: the R1 predicate. Fill row: bounded by C_in/1024 tiles (4 pages at C_in = 4096). The extent solve includes it, and K-block chunking (`k_block_chunk_tiles ≤ block_k_tiles`) keeps every other CB independent of C_in. |
+| `has_bias` | {0, 1} | — |
+| depths `im2col_rows_depth`, `weight_depth`, `output_rows_depth` | 2 each (Phase 0 constants) | host constants |
+| `T_act, T_w, T_p, T_out` | ≤ 4096 B (fp32 tile) | dtype set |
+| `l1_budget_bytes` | the device's allocatable L1 per core | device query |
+| `N, H, W, H_out, W_out, C_in, C_out, G` | **unbounded, and appear in no capacity expression** | — (only in trip counts and the unit count) |
+
+## Total per-core footprint
+
+```
+L1 = R1 · cache_rows(block_h_out)·cache_cols(block_w_out)·tap_stride·e_act          # scales with h_out, w_out extents (product of affine) and C_in
+   + (ceil(tap_tiles/32) + has_bias·k_block_chunk_tiles)·T_act                       # constant / panel width
+   + (im2col_rows_depth + 1)·block_m_tiles·block_k_tiles·T_act                        # scales with block_m × block_k
+   + weight_depth·block_k_tiles·block_n_tiles·T_w                                     # scales with block_k × block_n
+   + block_m_tiles·block_n_tiles·T_p                                                  # scales with block_m × block_n
+   + output_rows_depth·block_n_tiles·T_out                                            # scales with block_n
+   ≤ l1_budget_bytes
+```
+
+The extent solve (`op_design.md` §Extent selection) is a bounded search over this expression. Shrink order: `block_k_tiles` (floor `min(K_band_tiles, 4)`), then `block_n_tiles`, then `block_m_tiles`, then R1→R2. It runs only after the inventory above is minimal.
+
+Worked example, conv-001 (bf16, fp32 DEST, `tap_stride = 256`, `N_band_tiles = 8`). At `block_m_tiles = 16` (`block_h_out = 16`, `block_w_out = 32`), `block_n_tiles = 4`, `block_k_tiles = 4`:
+
+| Term | Size |
+|------|------|
+| window | 18·34·512 B = 313 KB |
+| fill | 4 KB |
+| im2col rows + tiles | 3·16·4·2 KB = 384 KB |
+| weights | 2·4·4·2 KB = 64 KB |
+| partials | 16·4·4 KB = 256 KB |
+| output rows | 2·4·2 KB = 16 KB |
+| **total** | **≈ 1.04 MB** |
+
+# Data-movement budget (chosen split: pixels × bands × n-blocks across cores, per-core weight reads)
+
+| Tensor | DRAM crossings | Why that many | Cross-core traffic added |
+|--------|----------------|---------------|--------------------------|
+| activation | R1: `halo = Σ_blocks cache_rows·cache_cols / (H·W)` (≈1.1–1.3 for 3×3 s1 at Phase 0 extents), × the number of cores sharing an m-block under R10 (1 when M fills the grid). R2 non-overlap: 1 (only the needed sticks). R2 fallback: `kH·kW/(s_h·s_w)`. | The window is resident per m-block and reused across all taps and the core's n-blocks. The halo is re-read per block (rolling window R5 deferred). | none (local L1 copies only) |
+| weight | `num_m_blocks` (each m-block's units read the band's full `K_band × N_band` once across its n-blocks) | The weight is reuse-shared across pixels and re-fetched per m-block (stepping stone). A larger `block_m` lowers it, which is why the solve shrinks `block_m` last. | none |
+| bias | `num_m_blocks` (one tile-row per unit) | same as the weight | none |
+| output | 1 | written once per valid pixel × channel slice | none |
+
+Totals per tier (conv-001 at the extents above, ~130 cores):
+
+| Tier | Total |
+|------|-------|
+| DRAM | activation ≈ 1.2·67.6 MB ≈ 81 MB; weights ≈ 256 m-blocks·1.18 MB ≈ 302 MB; output 67.1 MB; **≈ 450 MB** |
+| Cross-core | 0 |
+| Core-local L1 | im2col panel copies ≈ 9·A·num_n_blocks ≈ 1.2 GB, spread over all cores, plus tilize reads of the same bytes |
+
+> Cheapest-traffic split considered: **pixels across cores + weight read-once-and-multicast (R4)**.
+> Delta: DRAM −(num_m_blocks − 1)·W per band (conv-001: ≈ −301 MB, from ≈450 MB to ≈150 MB). Cross-core: +W·(cores − 1) multicast bytes (≈153 MB of NoC payload) and one semaphore round per K-block.
+> Implemented: pixels × bands × n-blocks with per-core weight reads (R1/R2).
+> Deferred because R4 is the bounded successor layered onto this exact structure. Every core already walks the band's K-blocks in one fixed `(tap, chunk)` order through a separate double-buffered weight CB, so the injector/receiver protocol replaces only the weight-read half of the reader and leaves the gather, compute and writer untouched (blocking-model §5 stepping stone). It is recorded as regime row R4 in `op_design.md`.
