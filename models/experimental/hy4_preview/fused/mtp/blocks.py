@@ -53,7 +53,9 @@ def frame_readers():
 class Blocks:
     """``model``: a DecodeModel built inside ``frame_readers()``, before its first step."""
 
-    def __init__(self, model):
+    def __init__(self, model, rank_fix=True):
+        """rank_fix=False (a measurement only): the scan's descriptors as Stack.selection_programs builds them, every
+        full layer on the keys of rank 0."""
         self.model, st = model, model.st
         self.st = st
         a, af, scan = st.a, st.af, st.scan
@@ -77,7 +79,8 @@ class Blocks:
                 assert list(slots) == [u * full + rank for u in range(len(slots))], slots
             return plain(slots=slots, rank=rank)
 
-        scan.descriptor = descriptor
+        if rank_fix:
+            scan.descriptor = descriptor
 
     def bind(self, slots) -> None:
         """slots[r]: the store slot (a conversation's rows: user ``slots[r]`` of the slot-major stores) row r appends
