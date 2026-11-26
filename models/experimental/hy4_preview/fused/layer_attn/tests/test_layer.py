@@ -648,6 +648,8 @@ def test_latency(mesh_device):
     for timing in (False, True):
         # (HY4_ATTN_APPEND: with P1's append of the 8 new rows, each on another owner chip)
         kw = dict(append=APPEND, append_keep=False) if APPEND else {}
+        if os.environ.get("HY4_TEST_LANE_FOLD") == "1":  # (the folded lane sum: tests/test_lane_fold.py has its rungs)
+            kw["lane_fold"] = True
         case = Case2(mesh_device, counts=counts, timing=timing, keep_out=False, **kw)
         a = case.a
         # every user's 2048 picks spread at random over the 32 chips: Binomial(2048, 1 / 32) rows per chip and user

@@ -888,12 +888,17 @@ class AttnLayer:
         # landing (chip c: face c % 4 of page c / 4; the op sends the tile's 1,024 B instead of a 4 KB page) and the
         # hub's compute kernel adds only the lane sums (attn_lane_sum.cpp HY4A_LANE_FOLD): 8 unpacks and 64 unit
         # adds instead of 32 and 31 full-tile adds. Another order of the Float32 adds than chip order.
-        # NOT TO BE ENABLED as it is: it passed in P1 alone (one chip and 32 chips, 1,100 traced runs, 6 us faster),
-        # and the first P1 + P2 trace with it on 32 chips left one chip stalled without a bound and the Galaxy had to
-        # be reset (2026-11-26 02:56 UTC, log g50a_fold_a; the suspect is this kernel's compute side on the query hub
-        # core, which is an attention core of sparse_mla in P2). It has no environment switch: only an explicit
-        # argument turns it on, and that needs a one-chip chain P1 | P2 | P1 alone first.
-        self.lane_fold = bool(lane_fold) and rows == L.ROWS
+        # History: it passed in P1 alone, and the first P1 + P2 trace with it on 32 chips left one chip stalled and the
+        # Galaxy had to be reset (2026-11-26 02:56 UTC, log g50a_fold_a; the cause was never established). Since then
+        # (tests/test_lane_fold.py; logs g50b_fold_*, g50b_foldr_*, each job alone with a 15 s operation timeout): the
+        # chain P1 | scan | merge | cut | P2 with the fold passed on one chip (19,216 traced steps), a row pair, a
+        # column pair and a column of 8 (4,816 each) and 32 chips (1,456), without and with the Stack's switches, and
+        # the half's traced latency, the test that hung, passed with it (219.4 us against 226.4). The hub's wait for
+        # the folded sum is bounded (attn_query_hub.cpp, status 0xF01D). Off by default; HY4_ATTN_LANE_FOLD=1 turns it
+        # on where the argument is not given.
+        if lane_fold is None:
+            lane_fold = _os.environ.get("HY4_ATTN_LANE_FOLD") == "1"
+        self.lane_fold = bool(lane_fold) and rows == L.ROWS and self.lay.cap == L.ROWS  # (never run on a 16-row layout)
         # cb_over (HY4_ATTN_CB_OVER; default: on a 16-row layout): P2's attention cores hold their query pages and
         # partial buffers in the arena, in the range no core of the S-blocks has a role in: above the pre hub's, the
         # query hub's, the second site's and the idx cores' ranges (the pre hub's gate and the second site's streams
