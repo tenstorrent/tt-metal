@@ -564,6 +564,28 @@ def stage_times(case, label):
                 f"HY4_MK8A {label} stages, attention cores (us; per chip its slowest core): {name}: min {min(v):.1f} "
                 f"median {statistics.median(v):.1f} max {max(v):.1f}"
             )
+    # the reader cores (sparse_mla sm_reader.cpp / sm_mcast.cpp SM_STAMP_R): 0 start, 1 the count row read, 2 the last
+    # row read landed, 3 the first converted slab there, word 15 the core's K landed on the attention cores; per chip
+    # its slowest reader core
+    rd_rows = {
+        "count row read": [],
+        "rows landed from DRAM": [],
+        "first slab converted": [],
+        "K landed on the attention cores": [],
+    }
+    signed_us = lambda d: ((d + (1 << 31)) % (1 << 32) - (1 << 31)) * CYCLE_NS / 1e3
+    for c in a.topo.chips:
+        per = [five(c, core) for blk in a.sm.blocks for core in blk.readers]
+        per = [s for s in per if s[1] != 0 and s[2] != 0 and s[3] != 0 and s[4] != 0]
+        if per:
+            for name, i in zip(rd_rows, (1, 2, 3, 4)):
+                rd_rows[name].append(max(signed_us(s[i] - s[0]) for s in per))
+    for name, v in rd_rows.items():
+        if v:
+            logger.info(
+                f"HY4_MK8A {label} stages, reader cores (us after the core's start; per chip its slowest core): {name}: "
+                f"min {min(v):.1f} median {statistics.median(v):.1f} max {max(v):.1f}"
+            )
     red = five(a.topo.root, a.t.reduce_cores(a.topo.root)[0])
     logger.info(
         f"HY4_MK8A {label} stages, root reduce core (us after its start): stage 1 landed {us(red[1] - red[0]):.1f}, "

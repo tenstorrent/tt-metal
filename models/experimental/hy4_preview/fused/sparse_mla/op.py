@@ -197,6 +197,9 @@ class SparseMla:
         # landing core's two interfaces serve half each. Both kernels only issue unicast transactions.
         # None: the environment's HY4_SM_SPLIT_NOC ("1": on), else off.
         self.split_noc = os.environ.get("HY4_SM_SPLIT_NOC") == "1" if split_noc is None else bool(split_noc)
+        # conv_batch: tiles a DEST section of the converter's scale multiply (0: one, the kernel's text as it was;
+        # HY4_SM_CONV_BATCH=1 in the environment: 4)
+        self.conv_batch = 4 if os.environ.get("HY4_SM_CONV_BATCH") == "1" else 0
         self.blocks = sblocks(cfg)
         grid = device.compute_with_storage_grid_size()
         noc = lambda c: device.worker_core_from_logical_core(ttnn.CoreCoord(*c))
@@ -397,7 +400,9 @@ class SparseMla:
                 kernel_source=KERNEL_DIR + "sm_convert.cpp",
                 core_ranges=self.readers,
                 named_compile_time_args=named,
-                defines=list(defines),
+                # (conv_batch: the scale multiply of a slab in DEST sections of 4 tiles, kernels/sm_convert.cpp
+                # SM_CONV_BATCH; the same tiles bit for bit)
+                defines=list(defines) + ([("SM_CONV_BATCH", str(self.conv_batch))] if self.conv_batch else []),
                 config=compute,
             ),
         ]
