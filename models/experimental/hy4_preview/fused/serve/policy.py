@@ -147,3 +147,46 @@ def rows_wanted(bound, ready, rows: int, burst: int, generated=lambda r: r.gener
         return (2, r.admit_seq, 0)
 
     return sorted(list(bound) + list(ready), key=key)[:rows], key
+
+
+def deal_rows(
+    users: int, rows: int, block_max: int, gains, cost, draft_s: float = 0.0, rotate: int = 0, weights=None
+) -> list:
+    """Rows of a pass for ``users`` decoding requests (verify blocks): every request one row; a further row goes
+    where it adds most (weight x the row's expected commit; ties from ``rotate`` on) as long as it raises the
+    weighted tokens a second of the pass: (value + the row's) / (the pass with one more live row) > value / (the
+    pass as it is). ``gains[d]``: the expected commit of a block's row d + 2 (P(at least d + 1 drafts accepted));
+    ``cost(live)``: seconds of a pass with that many live rows; ``draft_s``: what a pass with any draft row costs
+    more; ``weights``: one a request (None: all equal).
+    Equal weights: a row's gain falls with the block's depth, so the request with the fewest rows is next (equal
+    blocks first): the sum of the requests' rates in the pass is the largest there is, every request gets the same.
+    Weights 1 / (the request's output length): the client's per-user figure is the mean over REQUESTS of
+    tokens / decode time, a second saved is worth rate / decode time to it, so a row is worth most on the request
+    with the fewest tokens; the long requests keep one row while rows are short."""
+    width, live = [1] * users, users
+    w = [1.0] * users if weights is None else [float(x) for x in weights]
+    value = sum(w)
+    total = lambda n: cost(n) + (draft_s if n > users else 0.0)
+    while users and live < rows:
+        free = [j for j in range(users) if width[j] < block_max]
+        if not free:
+            break
+        i = max(free, key=lambda j: (w[j] * gains[width[j] - 1], -((j - rotate) % users)))
+        gain = w[i] * gains[width[i] - 1]
+        if (value + gain) / total(live + 1) <= value / total(live):
+            break
+        width[i] += 1
+        live += 1
+        value += gain
+    return width
+
+
+def block_weights(rule: str, limits, generated, young: int = 128):
+    """deal_rows' weights for the decoding requests by rule: "equal" None; "short" 1 / output limit; "young"
+    1 / (young + tokens so far)."""
+    if rule == "short":
+        return [1.0 / max(1, m) for m in limits]
+    if rule == "young":
+        return [1.0 / (young + g) for g in generated]
+    assert rule == "equal", rule
+    return None

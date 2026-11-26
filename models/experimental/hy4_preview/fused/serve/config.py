@@ -13,6 +13,57 @@ import json
 from dataclasses import asdict, dataclass, fields, replace
 
 
+# ---- a decode pass as a function of its live rows (pass_rows=True), from the measured halves ---------------------
+# The MLP half, us a MoE layer (goal50/mlp/NOTES.md, the lead's figures of 2026-11-26): the 8-row program at 4 / 7 / 8
+# live rows, the 16-row program at 8 / 10 / 12 / 16.
+MLP_US = {8: {4: 153.0, 7: 173.0, 8: 192.0}, 16: {8: 227.0, 10: 254.0, 12: 264.0, 16: 288.0}}
+MOE_LAYERS, LAYERS = 77, 78
+# The attention half, us a layer, 8-row program: what is left of the 78-layer step of 8 rows (34.80 ms on the device)
+# after the MLP half and the head: (34,800 - 77 x 192 - 1,100) / 78. ASSUMED not to change with the live rows (it has
+# no row mask). The 16-row program: + 12 us a layer (the site stage, layer_attn PLAN: "the site stage at 16 rows costs
+# 12 us more") and, ASSUMED from the one measurement there is (16 rows in one P2 202.6 us against 124.0 for 8: x 1.63),
+# + 63 % of the half spread evenly over the rows above 8.
+ATTN_US = 242.0
+ATTN16_SITE_US = 12.0
+ATTN16_FULL = 1.63
+# The pass in the loop the costs are calibrated on: 39.54 ms at 3.55 rows a pass on the 8-row program (the board run
+# g50_ax2, serve/RESULTS.md 11.1). ``decode_pass_s`` is the pass AT THAT POINT; every other row count and the 16-row
+# program follow by the measured differences, and a faster pass scales the whole function.
+CAL_PASS_S, CAL_ROWS = 0.03954, 3.55
+# Accepted drafts of a block of depth 3, anchors with 0 / 1 / 2 / 3 accepted (goal50/mtp/ACCEPTANCE.md section 3)
+ACCEPT_HIST = {
+    "agentx": (78, 71, 74, 283),  # texts A + L (AgentX-style): A_1 / A_2 / A_3 = 0.85 / 1.55 / 2.11
+    "all": (130, 139, 145, 598),  # all four texts: 0.87 / 1.61 / 2.20
+    "L": (63, 54, 50, 86),  # the reasoning-heavy text: 0.75 / 1.29 / 1.63
+}
+
+
+def _interp(table: dict, x: float) -> float:
+    """Piecewise linear through the measured points; below the first and above the last by the nearest slope."""
+    keys = sorted(table)
+    for a, b in zip(keys, keys[1:]):
+        if x <= b or b == keys[-1]:
+            return table[a] + (table[b] - table[a]) * (x - a) / (b - a)
+    return table[keys[0]]
+
+
+def layer_us(rows: float, program: int) -> float:
+    """us of the device a layer's two halves take with ``rows`` live rows on the 8-row or the 16-row program."""
+    mlp = _interp(MLP_US[program], max(rows, 1.0))
+    attn = ATTN_US
+    if program == 16:
+        attn += ATTN16_SITE_US + ATTN_US * (ATTN16_FULL - 1.0) * max(rows - 8.0, 0.0) / 8.0
+    return attn + mlp * MOE_LAYERS / LAYERS
+
+
+def accept_ge(name: str) -> tuple:
+    """(P(at least 1 draft accepted), P(at least 2), P(at least 3)): the marginal commits of a block's 2nd, 3rd and
+    4th row."""
+    h = ACCEPT_HIST[name]
+    n = sum(h)
+    return tuple(sum(h[d:]) / n for d in (1, 2, 3))
+
+
 @dataclass(frozen=True)
 class ServeConfig:
     # ---- the device ----------------------------------------------------------------------------------------------
@@ -26,8 +77,26 @@ class ServeConfig:
     prefill_pass_s: float = 0.4295120039221853
     prefill_per_token_s: float = 2.9795943533562176e-05
     prefill_per_context_token_s: float = 2.1051760900738702e-07
-    # A decode pass, whatever the number of active rows.
+    # A decode pass, whatever the number of active rows (pass_rows False), or the pass at CAL_ROWS live rows of the
+    # 8-row program (pass_rows True: decode_cost follows the live rows and the program by the measured halves).
     decode_pass_s: float = 0.043
+    pass_rows: bool = False
+    # Verify blocks (fused/mtp): a conversation may hold up to block_max rows of a pass (1: none), the rows behind its
+    # first one carry drafts; a pass with drafts costs draft_pass_s more (the MTP layer's pass and its head: 0.63 ms
+    # measured on the board at 78 layers, goal50/draft/NOTES.md; 1.7 ms was the estimate before); the accepted
+    # drafts of a block are drawn from ACCEPT_HIST[accept].
+    block_max: int = 1
+    # The rows of a pass (policy.deal_rows): "short": a row is worth 1 / the request's output limit (the fewest
+    # tokens first; the limit is the length where the client asks for exact lengths, as AgentX does with
+    # ignore_eos; equal limits make it the equal rule); "young": 1 / (block_young + the tokens it has so far), which
+    # needs no knowledge of the length; "equal": equal blocks first. Dealt where the binding changes (dealing again
+    # every 8 or 32 passes gave nothing in the simulator). The real client at 8 users, 16 rows, blocks up to 4:
+    # short 43.1 / 44.5 per user avg / p50, young 39.9 / 40.6, equal 31.5 / 28.6 (RESULTS.md 12.4).
+    block_rule: str = "short"
+    block_young: int = 128
+    draft_pass_s: float = 0.00063
+    accept: str = "agentx"
+    accept_seed: int = 1
     # Store copies (host-bound launches on 32 chips): fixed + per frame. Fitted to the store's replay log: copy-in
     # 2.3 ms at 10 frames per request, copy-out 2.9 ms at 3.2 frames, 0.085 ms per frame (untraced 12 -> 64 frames).
     copy_in_s: float = 0.00145
@@ -62,6 +131,14 @@ class ServeConfig:
 
     def prefill_cost(self, start: int, end: int) -> float:
         return self.prefill_pass_s + self.prefill_per_token_s * (end - start) + self.prefill_per_context_token_s * start
+
+    def decode_cost(self, live_rows: int) -> float:
+        """Seconds of a decode pass with ``live_rows`` rows in use (drafts not included)."""
+        if not self.pass_rows:
+            return self.decode_pass_s
+        program = 16 if self.rows > 8 else 8
+        fixed = CAL_PASS_S - LAYERS * layer_us(CAL_ROWS, 8) * 1e-6  # the ends, the host's writes, the loop
+        return (fixed + LAYERS * layer_us(live_rows, program) * 1e-6) * self.decode_pass_s / CAL_PASS_S
 
     def copy_cost(self, frames: int, out: bool) -> float:
         return (self.copy_out_s if out else self.copy_in_s) + self.copy_per_frame_s * frames
