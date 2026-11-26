@@ -779,7 +779,7 @@ together; the workload is this ONE ci run's 113 requests (its trees and gaps), t
 ### 11.4 The pool for the same DRAM, and the engine's own cost per prefill pass
 - The decode range from what the decode side uses: 3,138 MiB with every MoE layer shared (`g50e_engine_L78`),
   8,484 MiB with 45 (g50_ax2: + 32 x 167.06), 16,002 MiB with none. `PrefillDecodeModel` now reserves that + 192 MiB
-  (8,675 MiB at 45 layers; the rule before left 897 MiB unused): + 706 MiB = 52 frames at 45 layers (M: 11.6).
+  (8,675 MiB at 45 layers; the rule before left 897 MiB unused): 372 frames instead of 319 at 45 layers (M: 11.6).
 - The key store frame-exact: `goal50/engine/PATCH_KEYSTORE.md` has the exact change of `Stack.set_indexer` (two
   arguments, the slot assert) and of `Scan.__init__` (the shape assert), no kernel. At 45 layers: 313 MiB = 22
   frames, and the cap of 8 x 96 frames goes. Not applied (not my files).
@@ -795,3 +795,38 @@ together; the workload is this ONE ci run's 113 requests (its trees and gaps), t
   trace (`restore.py` has the hook for it); a new kernel on the board for 5 ms of 905: not built. Putting the tables
   into the restore's image instead was looked at and is worse: `Restore.refresh()` re-reads every registered host
   tensor at each binding change.
+
+### 11.5 The real client against the EMULATED engine at g50_ax2's costs (M, CPU; run `serve_runs/g50e_emu_ax2`)
+`CONCURRENCY=8 MAX_CONTEXT=786432 run_agentx.sh g50e_emu_ax2 ci decode_pass_s=0.03954 prefill_pass_s=0.905
+prefill_per_token_s=0 prefill_per_context_token_s=0 table_write_s=0.0055 copy_in_s=0.00173 copy_out_s=0.00173
+copy_per_frame_s=0 kv_tokens=2613248 max_context=786432 policy=ratio policy_k=4`:
+
+| | per user avg / p50 / p90 | tokens/s | requests | TTFT avg / p50 / p90 | ITL avg / p50 |
+|---|---|---|---|---|---|
+| the board, g50_ax2 | 18.9 / 19.5 / 24.5 | 59.6 | 108 | 2.5 / 1.4 / 5.0 s | 61.6 / 51.4 ms |
+| emulated engine, real client | 19.9 / 20.8 / 25.1 | 65.5 | 111 | 2.3 / 1.6 / 4.2 s | 60.6 / 48.2 ms |
+| simulator | 19.6 / 20.8 / 25.3 | 62.3 | 109 | - / 1.4 / 4.2 s | |
+
+The emulated run is 5 % above the board on the average (1.0 token/s), 6 % on the median, 2.5 % on the p90, and the
+simulator agrees with it to 0.3. What neither has: a decode pass that is longer with more live rows and longer
+contexts (the emulation charges the mean, 39.54 ms, to every pass; the requests that decode beside many others pay
+more on the board, and the per-user figure is an average over requests), and the host's jitter. So: a figure from
+the emulator or the simulator x 0.95 is what the board gives, at these costs.
+
+### 11.6 The run of record on the board (M; log `g50e_serve_r2`, run `serve_runs/g50e_r2_agentx`): NOT completed
+Trunk d342d4c930a + round two (no shim; the Stack passes the scan its rank), 78 layers, 45 shared layers, the decode
+range from use (8,675 MiB for 8,484 used), `pool_frames="auto"` = 372 frames = 3,047,424 positions beside the
+786,432-position workbench, policy `prefill_first` (11.3: the simulator's + 1.5 tokens/s a user over 1:4; predicted
+for the board before the run: 20.0 / 20.7 / 24.0). Built in 557 s (09:12 to 09:21 UTC).
+
+- The retrieval requests through the OpenAI interface, all RIGHT (8 of 8): the 66,530-token prompt
+  (`violet-onyx-9896`; first token after 15.5 s) and its second turn (65,536 tokens from the store, 0.90 s); 3,348,
+  11,055 and 33,023 prompt tokens and their second turns, the two longer ones as FORKS of the first conversation
+  (8,192 and 32,768 tokens copied inside the pool). 8 users at once: 16.5 s (21.0 s at 1:4), 25.7 tokens/s a user
+  after its first token; 12 at once: 25.8 s. 58 prefill passes at 883 ms, 209 decode passes at 37.5 ms.
+- The AgentX client: NO FIGURE. At 09:29:02, 6.4 minutes into its warm-up, a prefill pass of the stack (its trace
+  replay; about the 345th pass of the process) ran into the 120 s operation timeout: "TIMEOUT: device timeout,
+  potential hang detected, the device is unrecoverable". The loop ended, the client exited with 1, the server was
+  told to stop and its teardown reported "Device 0: Timeout (120000 ms) waiting for physical cores to finish: 15-3,
+  15-2". The board is down (goal50/engine/NOTES.md 09:29 has what ran before it and what differs from the two
+  AgentX runs that completed on the same client trajectories).
