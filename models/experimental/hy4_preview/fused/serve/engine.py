@@ -24,20 +24,23 @@ class Block(NamedTuple):
     """A conversation's rows of one decode pass (fused/mtp/plan.py: a verify block). ``rows[0]`` runs the last
     committed token ``token`` at ``position`` P; ``rows[j]`` runs ``drafts[j - 1]``, the draft of the token at
     P + j, at position P + j (visible length P + j + 1). len(rows) == 1 + len(drafts); a block of one row is a
-    plain decode step. All rows are bound to the conversation's frames (the tables)."""
+    plain decode step. All rows are bound to the conversation's frames (the tables). ``want``: the drafts the
+    conversation's next block can use (its rows in the layout - 1); a pass in which no block wants any needs no
+    draft pass behind it."""
 
     rows: tuple
     token: int
     position: int
     drafts: tuple = ()
+    want: int = 0
 
 
 class BlockResult(NamedTuple):
     """What a pass did for one block. ``accepted``: a, the leading drafts that were right (drafts[j] == the model's
     token after row j). ``tokens``: the a + 1 tokens the pass commits, at positions P + 1 .. P + a + 1 (row j's
     greedy token for j = 0 .. a); the conversation's next block starts at P + a + 1 with tokens[-1].
-    ``drafts``: the drafter's tokens behind tokens[-1] (positions P + a + 2, ..), as many as it gives (0: none: the
-    next block is one row). The cache rows the pass wrote at P + a + 1 .. P + len(rows) - 1 are STALE: nothing
+    ``drafts``: the drafter's tokens behind tokens[-1] (positions P + a + 2, ..), as many as the block wanted or
+    fewer (0: none: the next block is one row). The cache rows the pass wrote at P + a + 1 .. P + len(rows) - 1 are STALE: nothing
     reads them (every reader is bounded by its row's visible length) and the next block rewrites them."""
 
     accepted: int
@@ -191,8 +194,8 @@ class EmulatedEngine:
             tokens = tuple(self._next(b.rows[0]) for _ in range(a + 1))
             self.block_rows[1 + k] = self.block_rows.get(1 + k, 0) + 1
             self.accepted[(k, a)] = self.accepted.get((k, a), 0) + 1
-            drafts = (0,) * (self.max_block - 1)  # (the drafter always proposes max_block - 1 tokens; ids of no use)
-            drafting = drafting or self.max_block > 1
+            drafts = (0,) * min(b.want, self.max_block - 1)  # (ids of no use: the text is the filler's)
+            drafting = drafting or b.want > 0
             out.append(BlockResult(a, tokens, drafts))
         self._spend("decode", self.cfg.decode_cost(live) + (self.cfg.draft_pass_s if drafting else 0.0))
         return out

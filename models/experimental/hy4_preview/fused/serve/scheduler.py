@@ -496,7 +496,7 @@ class Scheduler:
             blocks = []
             for r in active:
                 w = max(1, min(r.width, 1 + len(r.drafts), r.max_new - r.generated))
-                blocks.append(Block(r.block_rows[:w], r.next_token, r.n - 1 + r.generated, tuple(r.drafts[: w - 1])))
+                blocks.append(Block(r.block_rows[:w], r.next_token, r.n - 1 + r.generated, tuple(r.drafts[: w - 1]), r.width - 1))
             results = self.engine.decode_blocks(blocks)
             committed = [res.tokens for res in results]
             for r, b, res in zip(active, blocks, results):

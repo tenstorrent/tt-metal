@@ -213,7 +213,7 @@ class BlockSim(PolicySim):
         for u in users:  # cut to the drafts there are (none in a request's first pass) and to the tokens left
             width[id(u)] = max(1, min(u.dealt, 1 + getattr(u, "drafts", 0), int(u.req.osl - u.out)))
         live = sum(width.values())
-        dt += cfg.decode_cost(live) + (cfg.draft_pass_s if self.verify > 1 else 0.0)
+        dt += cfg.decode_cost(live) + (cfg.draft_pass_s if any(u.dealt > 1 for u in users) else 0.0)  # the drafter
         self.busy = True
         self.n_pass += 1
         self.rows_served += live
@@ -232,7 +232,7 @@ class BlockSim(PolicySim):
                 d = self._rng.choices((0, 1, 2, 3), weights=ACCEPT_HIST[cfg.accept])[0]
                 gain = min(1 + min(w - 1, d), run.req.osl - run.out)
                 run.out += gain
-                run.drafts = self.verify - 1
+                run.drafts = run.dealt - 1
                 emitted += gain
                 if run.first is None:
                     run.first = self.now

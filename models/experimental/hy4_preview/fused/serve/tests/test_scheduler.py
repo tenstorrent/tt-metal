@@ -463,11 +463,17 @@ def test_drawn_acceptance_is_the_measured_histogram():
     eng = EmulatedEngine(cfg, filler_ids=list(range(1000, 1100)))
     got = [0, 0, 0, 0]
     for _ in range(4000):
-        (res,) = eng.decode_blocks([Block((0, 1, 2, 3), 7, 100, (1, 2, 3))])
+        (res,) = eng.decode_blocks([Block((0, 1, 2, 3), 7, 100, (1, 2, 3), 3)])
         got[res.accepted] += 1
         assert len(res.tokens) == res.accepted + 1 and len(res.drafts) == 3
     hist = ACCEPT_HIST[cfg.accept]
     for a in range(4):
         assert abs(got[a] / 4000 - hist[a] / sum(hist)) < 0.03, (got, hist)
     (res,) = eng.decode_blocks([Block((0, 1), 7, 100, (1,))])  # a block of one draft accepts at most one
-    assert res.accepted <= 1
+    assert res.accepted <= 1 and res.drafts == ()  # it wanted no drafts: none come back
+    # the draft pass is charged only behind a pass in which a block wants drafts
+    spent = []
+    eng._spend = lambda kind, seconds: spent.append(seconds)
+    eng.decode_blocks([Block((0,), 7, 100), Block((1,), 7, 100)])
+    eng.decode_blocks([Block((0,), 7, 100, (), 1), Block((1,), 7, 100)])
+    assert spent == [cfg.decode_cost(2), cfg.decode_cost(2) + cfg.draft_pass_s] and cfg.draft_pass_s == 0.00063
