@@ -56,6 +56,24 @@ def picks_of(st, state, rows):
     return words[:rows, :8].clone()
 
 
+def margins_of(st, state, rows):
+    """Per row the gap between the 8th and the 9th best expert of the layer's last MLP program by the device's own
+    scores (sigmoid, FP32, from the root's hub) with the layer's bias: what a pick that differs has to be measured
+    against (a dense layer: none)."""
+    if state.mlp.dense:
+        return torch.full((rows,), float("inf"))
+    from models.experimental.hy4_preview.fused.moe import layout as ML
+
+    m = state.mlp if rows == ROWS else state.mlp16
+    root = st.topo.chip(st.topo.root)
+    raw = ttnn.to_torch(ttnn.get_device_tensors(m.op.scores)[root]).float().flatten()
+    cols = m.op.router_cols
+    scores = ML.from_row_tiles(raw[: cols * 32 * rows].reshape(cols, 32 * rows), rows)
+    bias = torch.tensor(state.mlp_state["bias_values"], dtype=torch.float64) / (1 << 30)
+    best = torch.sort(scores.double() + bias, dim=-1, descending=True).values
+    return (best[:, 7] - best[:, 8]).float()
+
+
 def streams_of(st, rows):
     if rows == ROWS:
         return st.read_streams()
@@ -99,6 +117,7 @@ def test_chain16(mesh_device):
     a16, m16, m8 = st.a16, st.mlp16, st.mlps[False]
     assert m16 is not None, "a MoE layer: the 16-row transport and the HEAD's"
     root = st.topo.chip(st.topo.root)
+    margins16, margins8 = [], {0: [], 1: []}
 
     def wide():
         """The 16-row pass, a layer at a time; (picks per layer [16, 8], streams [16, 4, C], logits, ids)."""
@@ -113,6 +132,7 @@ def test_chain16(mesh_device):
             if not is_mock():
                 ttnn.synchronize_device(mesh)
                 picks.append(picks_of(st, state, R))
+                margins16.append(margins_of(st, state, R))
         streams = None if is_mock() else streams_of(st, R)
         head16.launch(out16, kept16)
         if is_mock():
@@ -133,6 +153,7 @@ def test_chain16(mesh_device):
             if not is_mock():
                 ttnn.synchronize_device(mesh)
                 picks.append(picks_of(st, state, ROWS))
+                margins8[half].append(margins_of(st, state, ROWS))
         streams = None if is_mock() else streams_of(st, ROWS)
         head8.launch(out8, kept8)
         if is_mock():
@@ -168,7 +189,13 @@ def test_chain16(mesh_device):
         top2 = torch.topk(logits8[q], 2).values
         margin = float(top2[0] - top2[1])
         err = float((logits8[q] - logits16[r]).abs().max())
-        lines.append((r, layers_same, round(p_stream, 6), round(p_logit, 6), tok16[r] == tok8[q], round(margin, 4)))
+        gaps = [
+            None if layers_same[n] else (round(float(margins8[h][n][q]), 6), round(float(margins16[n][r]), 6))
+            for n in range(LAYERS)
+        ]
+        lines.append(
+            (r, layers_same, round(p_stream, 6), round(p_logit, 6), tok16[r] == tok8[q], round(margin, 4), gaps)
+        )
         if all(layers_same):
             same_picks_rows += 1
             if tok16[r] == tok8[q]:
@@ -188,11 +215,69 @@ def test_chain16(mesh_device):
         logger.info(
             f"HY4_C16 row {l[0]}: picks equal per layer {l[1]}, streams pcc {l[2]}, logits pcc {l[3]}, token equal "
             f"{l[4]} (the 8-row step's top-1 margin {l[5]})"
+            + (
+                ""
+                if all(l[1])
+                else f"; where the picks differ, the gap between the 8th and the 9th expert's score (8-row step, "
+                f"16-row pass) per layer {l[6]}"
+            )
         )
     assert same_picks_rows >= R // 2, "most rows' picks differ: not near ties"
     assert all(l[3] > 0.999 for l in with_picks), "logits of a row with the same picks"
     assert all(abs(f[3]) < 4 * f[4] for f in flips), f"a token differs beyond a near tie: {flips}"
     assert repeat
+    # each pass as ONE trace on its last inputs: 20 replays behind one synchronize, three times
+    import time
+
+    def traced(launch):
+        trace = ttnn.begin_trace_capture(mesh, cq_id=0)
+        launch()
+        ttnn.end_trace_capture(mesh, trace, cq_id=0)
+        out = []
+        for _ in range(3):
+            ttnn.synchronize_device(mesh)
+            t0 = time.perf_counter()
+            for _ in range(20):
+                ttnn.execute_trace(mesh, trace, cq_id=0, blocking=False)
+            ttnn.synchronize_device(mesh)
+            out.append(1e3 * (time.perf_counter() - t0) / 20)
+        ttnn.release_trace(mesh, trace)
+        return out
+
+    def pass16():
+        ein16.launch(ids16)
+        Stack.launch(st.step_programs16(first_post=True))
+        head16.launch(out16, kept16)
+
+    def pass8():
+        ein8.launch(ids8)
+        Stack.launch(st.step_programs(first_post=True, last_post=False))
+        head8.launch(out8, kept8)
+
+    a16.set_mask(0xFFFF)
+    m16.set_rows((1 << R) - 1)
+    st.set_rope(cos, sin)
+    ttnn.synchronize_device(mesh)
+    t16 = traced(pass16)
+    status16 = st.status()
+    m8.set_rows((1 << ROWS) - 1)
+    st.set_rope(cos[:ROWS], sin[:ROWS])
+    ttnn.synchronize_device(mesh)
+    t8 = traced(pass8)
+    status8 = st.status()
+    unions = [
+        (len(set(picks16[n].flatten().tolist())), len(set(halves[0][0][n].flatten().tolist())))
+        for n in range(LAYERS)
+        if not st.layers[n].mlp.dense
+    ]
+    logger.info(
+        f"HY4_C16 {label}: each pass as ONE trace (IN | layers | HEAD; the attention sets without the fast switches "
+        f"on the 16-row layout), ms a replay: 16 rows {[round(v, 3) for v in t16]}, 8 rows on the same layout "
+        f"{[round(v, 3) for v in t8]}: ratio {min(t16) / min(t8):.3f} for twice the rows; expert unions of the MoE "
+        f"layers (16-row pass, 8-row step on rows 0..7) {unions}; status after the replays "
+        f"{status16 or 'at rest'} / {status8 or 'at rest'}"
+    )
+    assert not status16 and not status8
 
 
 @galaxy
