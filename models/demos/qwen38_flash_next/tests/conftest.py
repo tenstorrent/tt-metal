@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""Qwen3.8-Flash-Next test setup: default to the Blackhole Galaxy 4x8 torus mesh graph descriptor.
+"""Qwen3.8-Flash-Next test setup: default to the Blackhole Galaxy 4x8 torus mesh graph descriptor, and to bf8
+routed-expert weights.
 
 Under TT_METAL_SIMULATOR every ttnn.deallocate synchronizes its device first (sim.install_ordered_deallocate).
 Hardware runs are untouched.
@@ -18,5 +19,10 @@ os.environ.setdefault(
         / "tt_metal/fabric/mesh_graph_descriptors/single_bh_galaxy_torus_xy_graph_descriptor.textproto"
     ),
 )
+
+# Serving takes the bfp4 routed-expert weights by default (QWEN38_MOE_EXPERT_WEIGHTS, tt/run_config.py). The model and
+# decoder-layer tests compare against HF at bf8-level tolerances, so they build bf8 experts unless the variable is set;
+# the bfp4 formats have their own tests (test_galaxy_moe.py, MoEConfig dtypes set explicitly).
+os.environ.setdefault("QWEN38_MOE_EXPERT_WEIGHTS", "bf8")
 
 install_ordered_deallocate()

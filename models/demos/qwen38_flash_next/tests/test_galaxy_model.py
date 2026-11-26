@@ -46,6 +46,14 @@ users. Same self-consistency check as test_model_real_weights: each user's prefi
 one prefill of its whole sequence (per user median PCC >= 0.98, top-1 agreement >= 0.98), and the next-token
 perplexity must be that of a working language model.
 
+test_model_real_weights_bfp4_traced (opt-in, QWEN38_REAL_WEIGHTS=1): the serving default, bfloat4_b routed experts
+(QWEN38_MOE_EXPERT_WEIGHTS, which tests/conftest.py otherwise sets to bf8), through the serving path: all 48 layers,
+32 users of 1024-token prompts, the generator's startup (every prefill variant, every QSA width's decode trace), then
+prefill and teacher-forced traced decode. Same self-consistency check as test_model_real_weights on one user per mesh
+row (the prefill's last-token logits and each traced decode step against one prefill of the whole sequence: per user
+median PCC >= 0.98, top-1 agreement >= 0.98), no trace captured after startup, and the perplexity of a working
+language model.
+
 test_model_real_weights_matches_hf (opt-in, QWEN38_REAL_WEIGHTS=1): the numerical reference with the checkpoint's
 weights. The first QWEN38_HF_N_LAYERS layers (default 4: GDN, GDN + PLE, GDN, attention) against HF with the same
 weights on the host, on the same text: a 128-token (dense), 1920-token (long_dense, below the QSA budget) or
@@ -68,7 +76,7 @@ import ttnn
 from models.demos.qwen38_flash_next.sim import ON_SIMULATOR
 from models.demos.qwen38_flash_next.tests import hf_reference as ref
 from models.demos.qwen38_flash_next.tests.galaxy import parametrize_galaxy, pcc
-from models.demos.qwen38_flash_next.tt.generator import Qwen38FlashNextGenerator
+from models.demos.qwen38_flash_next.tt.generator import Qwen38FlashNextGenerator, user_slots
 from models.demos.qwen38_flash_next.tt.model import PREFILL_CHUNK, Qwen38FlashNextModel
 from models.demos.qwen38_flash_next.tt.model_config import Qwen38FlashNextModelArgs
 from models.demos.qwen38_flash_next.tt.qsa_indexer import IndexerConfig
@@ -656,6 +664,64 @@ def test_model_real_weights_serving(mesh_device):
     targets = torch.cat([seq[n : n + reference[u].shape[0] - 1] for u, (_, n, seq) in enumerate(users)])
     perplexity = math.exp(torch.nn.functional.cross_entropy(logits, targets).item())
     print(f"perplexity {perplexity:.2f}")
+    assert perplexity < MAX_PERPLEXITY, f"perplexity {perplexity:.2f} >= {MAX_PERPLEXITY}"
+
+
+BFP4_PROMPT_LEN = 1024
+BFP4_DECODE_STEPS = 32
+
+
+@torch.no_grad()
+@parametrize_galaxy()
+@pytest.mark.timeout(2 * 3600)
+@_HW
+@pytest.mark.skipif(os.environ.get("QWEN38_REAL_WEIGHTS") != "1", reason="opt-in: QWEN38_REAL_WEIGHTS=1 (~360 GB)")
+def test_model_real_weights_bfp4_traced(mesh_device, monkeypatch):
+    from models.demos.qwen38_flash_next.tt.moe import expert_weights_name
+    from models.demos.qwen38_flash_next.tt.run_config import MOE_EXPERT_WEIGHTS_ENV
+
+    monkeypatch.setenv(MOE_EXPERT_WEIGHTS_ENV, "bfp4")  # the serving default; tests/conftest.py sets bf8 otherwise
+    prompt_len, steps = BFP4_PROMPT_LEN, BFP4_DECODE_STEPS
+    longest = prompt_len + steps
+    generator = Qwen38FlashNextGenerator.from_pretrained(
+        mesh_device, max_seq_len=-(-(longest + 1) // PREFILL_CHUNK) * PREFILL_CHUNK
+    )
+    model = generator.model
+    formats = {expert_weights_name(layer.moe.cfg) for layer in model.layers if getattr(layer, "moe", None) is not None}
+    assert formats == {"bfp4"}, f"the MoE layers were built with {formats}, not bfp4"
+
+    users = generator.batch_size
+    tokens = _text_rows(users, longest)
+
+    # Reference: one prefill over each checked user's whole sequence, from its last prompt token on. The checked users
+    # are one per mesh row (column 0), in the slots the generator gives them. It runs before the startup: its
+    # all-logits prefill is not a serving program, and no new program may run once the decode traces are captured.
+    slots = user_slots(users, model.rows, model.cols)
+    checked = list(range(model.rows))
+    reference = _prefill_all(model, [slots[u] for u in checked], tokens[checked])[:, prompt_len - 1 :]
+    assert torch.isfinite(reference).all(), "non-finite reference logits"
+
+    generator.trace = True
+    generator.warm_up()  # every prefill variant and every QSA width's decode trace, as the server starts (ends all users)
+    captures = generator._decode_trace.events()["captures"]
+    assert captures > 0, "the startup captured no decode trace"
+
+    # The serving path: prefill all users, then teacher-forced decode steps on the captured traces.
+    got = [generator.prefill_forward(tokens[:, :prompt_len])[checked]]
+    for step in range(steps):
+        got.append(generator.decode_forward(tokens[:, prompt_len + step])[checked])
+    actual = torch.stack(got, dim=1)
+    assert generator._decode_trace.events()["captures"] == captures, "decode captured a trace after startup"
+    generator.release_trace()
+
+    _assert_window(actual, reference[:, : steps + 1], "bfp4 prefill + traced decode")
+    nll = torch.nn.functional.cross_entropy(
+        reference[:, :-1].reshape(-1, reference.shape[-1]), tokens[checked, prompt_len:longest].reshape(-1)
+    )
+    perplexity = math.exp(nll.item())
+    print(
+        f"bfp4, {len(model.layers)} layers: perplexity {perplexity:.2f} over {steps} positions x {len(checked)} users"
+    )
     assert perplexity < MAX_PERPLEXITY, f"perplexity {perplexity:.2f} >= {MAX_PERPLEXITY}"
 
 

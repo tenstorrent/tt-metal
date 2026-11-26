@@ -39,7 +39,7 @@ def test_defaults_without_any_variable():
         "moe_decode_l1": True,
         "moe_decode_glue": True,
         "fused_router_tail": True,
-        "moe_expert_weights": "bf8",
+        "moe_expert_weights": "bfp4",
         "fused_projections": True,
         "ngram_preload": True,
         "ngram_preload_wait_s": 300,
@@ -90,13 +90,13 @@ def test_each_switch_reads_its_variable(env, field):
 
 
 def test_the_expert_weight_format(expect_error):
-    """QWEN38_MOE_EXPERT_WEIGHTS picks the routed experts' dtypes (gate / up, down) through MoEConfig.from_args; bf8
+    """QWEN38_MOE_EXPERT_WEIGHTS picks the routed experts' dtypes (gate / up, down) through MoEConfig.from_args; bfp4
     when unset; an unknown name raises. The names are the ones tt/moe.py knows."""
     import ttnn
     from models.demos.qwen38_flash_next.tt.moe import DEFAULT_EXPERT_WEIGHTS, EXPERT_WEIGHTS, expert_weights_name
 
     assert set(rc.EXPERT_WEIGHT_FORMATS) == set(EXPERT_WEIGHTS)
-    assert RunConfig().moe_expert_weights == DEFAULT_EXPERT_WEIGHTS == "bf8"
+    assert RunConfig().moe_expert_weights == DEFAULT_EXPERT_WEIGHTS == "bfp4"
     assert RunConfig.from_env({rc.MOE_EXPERT_WEIGHTS_ENV: ""}) == RunConfig()
     expected = {
         "bf8": (ttnn.bfloat8_b, ttnn.bfloat8_b),

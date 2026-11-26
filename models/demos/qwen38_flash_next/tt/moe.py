@@ -59,7 +59,7 @@ EXPERT_WEIGHTS = {
     "bfp4": (ttnn.bfloat4_b, ttnn.bfloat4_b),
     "bfp4-gate-up": (ttnn.bfloat4_b, ttnn.bfloat8_b),
 }
-DEFAULT_EXPERT_WEIGHTS = "bf8"
+DEFAULT_EXPERT_WEIGHTS = "bfp4"
 
 
 def expert_weights_name(cfg):

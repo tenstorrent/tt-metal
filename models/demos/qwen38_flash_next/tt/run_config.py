@@ -17,7 +17,7 @@ module is the only Flash-Next code that reads these environment variables (tests
 | QWEN38_MOE_DECODE_L1          | decode MoE routed-path intermediates in L1 | 1       |
 | QWEN38_MOE_DECODE_GLUE        | decode MoE: split view, k-sum as a matmul  | 1       |
 | QWEN38_FUSED_ROUTER_TAIL      | decode MoE router tail as one program      | 1       |
-| QWEN38_MOE_EXPERT_WEIGHTS     | routed experts: bf8 / bfp4 / bfp4-gate-up  | bf8     |
+| QWEN38_MOE_EXPERT_WEIGHTS     | routed experts: bf8 / bfp4 / bfp4-gate-up  | bfp4    |
 | QWEN38_FUSED_PROJ             | fused attention / GDN input projections    | 1       |
 | QWEN38_NGRAM_PRELOAD          | n-gram table into the page cache at start  | 1       |
 | QWEN38_NGRAM_PRELOAD_WAIT_S   | most seconds startup waits for the preload | 300     |
@@ -82,7 +82,7 @@ MOE_DECODE_GLUE_ENV = "QWEN38_MOE_DECODE_GLUE"
 FUSED_ROUTER_TAIL_ENV = "QWEN38_FUSED_ROUTER_TAIL"
 # The routed experts' weight format (tt/moe.py EXPERT_WEIGHTS): bf8 (gate / up / down bf8_b), bfp4 (all
 # bfp4_b) or bfp4-gate-up (gate / up bfp4_b, down bf8_b). Decode and the sparse prefill read the same weights, so one
-# format serves both and no second copy is kept. bf8 until the accuracy evaluation passes for a bfp4 format.
+# format serves both and no second copy is kept. bfp4 by default: mmlu_pro shows no accuracy loss against bf8.
 MOE_EXPERT_WEIGHTS_ENV = "QWEN38_MOE_EXPERT_WEIGHTS"
 EXPERT_WEIGHT_FORMATS = ("bf8", "bfp4", "bfp4-gate-up")
 # One input-projection matmul per layer: the GDN's [qkv | z | a | b] and the one-user-per-chip attention's
@@ -297,8 +297,8 @@ def env_int(name, default, environ=None):
 
 
 def expert_weights(environ=None):
-    """The routed experts' weight format (QWEN38_MOE_EXPERT_WEIGHTS), bf8 when unset; another value raises."""
-    raw = _environ(environ).get(MOE_EXPERT_WEIGHTS_ENV) or "bf8"
+    """The routed experts' weight format (QWEN38_MOE_EXPERT_WEIGHTS), bfp4 when unset; another value raises."""
+    raw = _environ(environ).get(MOE_EXPERT_WEIGHTS_ENV) or "bfp4"
     if raw not in EXPERT_WEIGHT_FORMATS:
         raise ValueError(f"{MOE_EXPERT_WEIGHTS_ENV}={raw!r}: expected one of {', '.join(EXPERT_WEIGHT_FORMATS)}")
     return raw
@@ -373,7 +373,7 @@ class RunConfig:
     moe_decode_l1: bool = True
     moe_decode_glue: bool = True
     fused_router_tail: bool = True
-    moe_expert_weights: str = "bf8"
+    moe_expert_weights: str = "bfp4"
     fused_projections: bool = True
     ngram_preload: bool = True
     ngram_preload_wait_s: int = DEFAULT_NGRAM_PRELOAD_WAIT_S
