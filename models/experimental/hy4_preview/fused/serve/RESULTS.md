@@ -597,11 +597,13 @@ decode model's own weights 12 minutes with other jobs' compiles on the host).
 A user's rate while others are prefilled is the policy's: 4 decode passes (0.19 s) per prefill pass (1.04 s) give
 3.3 tokens/s; a row alone decodes at 21 to 23 tokens/s.
 
-THE ANSWER WAS NOT RIGHT. Asked for record 500's code (`violet-onyx-9896`) the model wrote text in the document's
-manner ("Record 1484: the depot at grid 1485; its access code is its access code is grid 1492 ..."); the second
-turn likewise. The engine's part of this is settled by 10.2 (a conversation through the store decodes bit for bit
-as the same prompt prefilled alone) and by the goldens through the engine (10.5); what a 66 K-token prompt
-prefilled by 17 passes of the stack and decoded by the fused step SHOULD give has no golden. See 10.5.
+THE ANSWER WAS NOT RIGHT, and that was a defect of this run, found afterwards (10.5): asked for record 500's code
+(`violet-onyx-9896`) the model wrote text in the document's manner ("Record 1484: the depot at grid 1485; its access
+code is its access code is grid 1492 ..."). Shorter documents through the same server (`acc_*.json`): 1,361 prompt
+tokens right, 3,348 a near miss, 6,656 and 11,055 wrong, 33,023 an end-of-sequence at once. With frame tables on,
+every full-indexer layer's scan read the FIRST full layer's keys (10.5), so a context above the top-k of 2,048
+positions selected the wrong rows. The timings of this section and of 10.4 are those of the same programs doing the
+same work; the text is not the model's.
 
 ### 10.4 The AgentX client against the board (M; run `serve_runs/g50e_L78_agentx`, 2026-11-26 06:25 to 06:51 UTC)
 The server of 10.3 (78 layers, pool 6.18 M positions, workbench 786,432, policy 1 prefill : 4 decode, rows kept to
@@ -634,4 +636,7 @@ positions and fixed rows, and nothing was evicted at 2.67 M of 6.18 M. (2) Half 
 (1.09 s a pass with every MoE layer sliced; 748 ms with 21): the per-user figure is the decode pass (49 ms: 20
 tokens/s alone) cut by the passes that stall the rows, as AGENTX_8USERS.md's reading (2) says. (3) The store's own
 operations are 1.3 s of 1,529 s (0.09 %).
-What this run does not show: the text. The client replays recorded conversations and counts tokens; see 10.5.
+What this run does not show: the text. The client replays recorded conversations and counts tokens, and this run
+decoded with the scan-rank error of 10.5 (wrong selections above 2,048 positions of context: the same programs, the
+same time). It also ran on the trunk BEFORE the two halves' latency work was merged (a 78-layer step of 8 rows 42.95
+ms on the device then, 34.80 ms since): not repeated.

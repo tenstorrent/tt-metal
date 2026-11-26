@@ -154,12 +154,14 @@ def test_tables(mesh_device):
             for r in rows:
                 model._next[r] = position
             model.step(tokens, [position if r in rows else 0 for r in range(ROWS)])  # (the mask written, if it changes)
+            every, model.check_every = model.check_every, 0  # (a status() read is 0.4 s: none inside the timed passes)
             t0 = time.perf_counter()
             for _ in range(replays):
                 for r in rows:
                     model._next[r] = position
                 model.step(tokens, [position if r in rows else 0 for r in range(ROWS)])
-            return 1e3 * (time.perf_counter() - t0) / replays
+            model.check_every = every
+            return round(1e3 * (time.perf_counter() - t0) / replays, 3)
 
         # A: in place
         in_place = [[CAP * r, CAP * r + 1] for r in range(ROWS)]
