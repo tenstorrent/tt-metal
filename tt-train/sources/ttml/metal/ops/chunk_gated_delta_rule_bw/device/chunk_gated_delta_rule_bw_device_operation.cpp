@@ -9,14 +9,12 @@
 
 #include "chunk_gated_delta_rule_bw_program_factory.hpp"
 #include "metal/common/tensor_validation.hpp"
+#include "metal/ops/chunk_gated_delta_rule_bw/chunk_gated_delta_rule_bw.hpp"
 #include "ttnn/device_operation.hpp"
 
 namespace ttml::metal::ops::chunk_gated_delta_rule_bw::device {
 
 namespace {
-
-// The g/beta gather reads head h as column h of a single tile column, so HV must fit one tile.
-constexpr uint32_t kMaxValueHeads = tt::constants::TILE_WIDTH;
 
 constexpr const char* kOp = "chunk_gated_delta_rule_bw";
 
@@ -123,7 +121,10 @@ void ChunkGatedDeltaRuleBackwardDeviceOperation::validate_on_program_cache_miss(
         tensor_args.g.logical_shape(),
         tensor_args.beta.logical_shape());
     TT_FATAL(
-        HV >= 1 && HV <= kMaxValueHeads, "chunk_gated_delta_rule_bw: HV={} must be in [1, {}]", HV, kMaxValueHeads);
+        HV >= 1 && HV <= kChunkGatedDeltaRuleBwMaxValueHeads,
+        "chunk_gated_delta_rule_bw: HV={} must be in [1, {}]",
+        HV,
+        kChunkGatedDeltaRuleBwMaxValueHeads);
 
     const uint32_t C = args.chunk_size;
     TT_FATAL(C == 32U || C == 64U, "chunk_gated_delta_rule_bw: chunk_size must be 32 or 64, got {}", C);
@@ -189,12 +190,7 @@ void ChunkGatedDeltaRuleBackwardDeviceOperation::validate_on_program_cache_miss(
           std::tuple{&tensor_args.v_new, "v_new", &v_new_shape},
           std::tuple{&tensor_args.a, "a", &a_shape}}) {
         check_device_tensor(*tensor, kOp, name, dram_tile({tt::tt_metal::DataType::FLOAT32}));
-        TT_FATAL(
-            tensor->logical_shape() == *shape,
-            "chunk_gated_delta_rule_bw: {} must be {}, got {}",
-            name,
-            *shape,
-            tensor->logical_shape());
+        check_shape(*tensor, kOp, name, *shape);
     }
 }
 
@@ -208,10 +204,12 @@ spec_return_value_t ChunkGatedDeltaRuleBackwardDeviceOperation::compute_output_s
     const auto& out_mem = args.output_memory_config;
 
     spec_return_value_t specs;
-    // dq/dk: one [B,1,T,HK*K] plane per value head of a key head; the caller sums the G planes.
+    // dq/dk: one [B,1,T,HK*K] plane per value head of a key head; the caller sums the G planes, in FLOAT32 when
+    // G > 1 so the sum is rounded to q's dtype once.
     const ttnn::Shape dqk_shape({geo.G * geo.B, 1U, geo.T, geo.HK * geo.K});
-    specs.emplace_back(dqk_shape, layout(dtype, out_mem));
-    specs.emplace_back(dqk_shape, layout(dtype, out_mem));
+    const auto dqk_dtype = geo.dqk_f32() ? tt::tt_metal::DataType::FLOAT32 : dtype;
+    specs.emplace_back(dqk_shape, layout(dqk_dtype, out_mem));
+    specs.emplace_back(dqk_shape, layout(dqk_dtype, out_mem));
     specs.emplace_back(tensor_args.v.logical_shape(), layout(dtype, out_mem));
     // dg and dbeta come back in the gates' dtype and dh0 in the state's: the fp32 accumulators are rounded once,
     // to the dtype the caller keeps them in.

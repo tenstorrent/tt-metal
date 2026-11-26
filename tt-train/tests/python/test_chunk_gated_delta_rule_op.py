@@ -324,3 +324,14 @@ def test_forward_without_backward_matches_and_does_not_poison_the_cache(grad_mod
     _check("o", o, o_ref)
     for name in NAMES:
         _check(f"d{name}", grads[name], g_ref[name])
+
+
+def test_too_many_value_heads_fail_before_the_forward(expect_error):
+    """HV > 32 (48 for Qwen3.8 at TP = 1) is rejected by the op itself, before the forward runs and saves its
+    state, not by the backward's device op afterwards.  Without gradients the forward still runs."""
+    shape, chunk_size = (1, 32, 1, 48, 32, 32), 32
+    x = _build_inputs(shape, with_h0=False, seed=4)
+    with expect_error(RuntimeError, "the backward takes at most 32 value heads, got HV=48"):
+        _forward_only(_leaves(x, shape), chunk_size, shape[4])
+    out = _forward_only(_leaves(x, shape, needs_grad=()), chunk_size, shape[4])
+    _check("o", out.to_numpy(), _oracle(x, shape)[0])

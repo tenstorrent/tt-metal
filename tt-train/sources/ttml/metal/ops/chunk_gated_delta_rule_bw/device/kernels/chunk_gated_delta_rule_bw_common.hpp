@@ -13,7 +13,8 @@
 // [32 tokens x 32 dims] of ONE head and every block moves as whole pages:
 //   q, k        [B, 1, T, HK*K]      v, do   [B, 1, T, HV*V]      g, beta [B, 1, T, HV]
 //   (rank-3 [B, T, X] pages identically; do may instead be head-major [B*HV, 1, T, V])
-//   dq, dk      [G*B, 1, T, HK*K]    plane g holds value head hk*G + g; the host sums the G planes
+//   dq, dk      [G*B, 1, T, HK*K]    plane g holds value head hk*G + g; the host sums the G planes (fp32 when
+//                                    G > 1, else q's dtype)
 //   dv          [B, 1, T, HV*V]      dg, dbeta [B, 1, T, HV]  (the gate dtype)
 //   h0, dht, dh0 [B, HV, K, V]       dh0 is in h0's dtype
 //   saved h [B*HV, NC, K, V], v_new [B*HV, 1, T, V], A [B*HV, 1, T, C] (f32), the forward's outputs:
@@ -76,8 +77,11 @@ constexpr uint32_t DO_HEAD_MAJOR = get_compile_time_arg_val(38);  // d_out is [B
 constexpr uint32_t GATE_ESZ = get_compile_time_arg_val(39);
 // dh0 element bytes: the dtype of the initial state (BF16 or FP32, independent of q's); 4 without one.
 constexpr uint32_t STATE_ESZ = get_compile_time_arg_val(40);
+// dq / dk leave as fp32 planes (1 when G > 1): the host sums each key head's G planes before the one rounding
+// to q's dtype.
+constexpr uint32_t DQK_F32 = get_compile_time_arg_val(41);
 
-constexpr uint32_t CT_ACC_BASE = 41;
+constexpr uint32_t CT_ACC_BASE = 42;
 
 constexpr uint32_t CHUNK = Ct * 32;
 constexpr uint32_t CtCt = Ct * Ct;
@@ -133,15 +137,17 @@ constexpr uint32_t cb_vecb = 28;
 constexpr uint32_t cb_vecc = 29;
 constexpr uint32_t cb_egr = 30;
 constexpr uint32_t cb_gegr = 31;
+// dq / dk egress: cb_gegr in q's dtype, or cb_egr (fp32) under DQK_F32, each with its uniform push size.
+constexpr uint32_t cb_dqk = DQK_F32 ? cb_egr : cb_gegr;
+constexpr uint32_t DQK_BLK = DQK_F32 ? MAXBLK : MAXBLK_G;
 
 // cb_const block offsets (tiles): NUM_CONST_MASKS [C,C] mask blocks, then the scale and zero tiles.
 constexpr uint32_t CST_LT = 0;          // lower-triangular ones, diagonal included
 constexpr uint32_t CST_NSTRICT = CtCt;  // -1 on the strictly-lower triangle
 constexpr uint32_t CST_UT = 2 * CtCt;   // upper-triangular ones, diagonal included
-constexpr uint32_t CST_EYE = 3 * CtCt;
-constexpr uint32_t CST_SLT = 4 * CtCt;  // strictly-lower ones (the decay-span operand of L)
-constexpr uint32_t CST_SUT = 5 * CtCt;  // strictly-upper ones (exclusive reverse cumsum)
-static_assert(NUM_CONST_MASKS == 6, "cb_const mask layout above assumes six [C,C] mask blocks");
+constexpr uint32_t CST_SLT = 3 * CtCt;  // strictly-lower ones (the decay-span operand of L)
+constexpr uint32_t CST_SUT = 4 * CtCt;  // strictly-upper ones (exclusive reverse cumsum)
+static_assert(NUM_CONST_MASKS == 5, "cb_const mask layout above assumes five [C,C] mask blocks");
 constexpr uint32_t CST_SCALE = NUM_CONST_MASKS * CtCt;     // column 0 == scale (stride-0 COL vector)
 constexpr uint32_t CST_ZERO = NUM_CONST_MASKS * CtCt + 1;  // all zeros
 

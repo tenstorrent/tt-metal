@@ -35,7 +35,7 @@ using chunk_gated_delta_rule_common::kL1KernelConfigReserve;
 
 // Named-block counts inside the three multi-slot CBs; the kernels derive every slot offset from the
 // same values (chunk_gated_delta_rule_bw_common.hpp).
-constexpr uint32_t kNumConstMasks = 6U;  // LT, NSTRICT, UT, EYE, SLT, SUT
+constexpr uint32_t kNumConstMasks = 5U;  // LT, NSTRICT, UT, SLT, SUT
 constexpr uint32_t kNumVecASlots = 5U;   // decay, gamma, w, beta, dc1
 constexpr uint32_t kNumVecBSlots = 9U;   // stage-G column accumulators
 
@@ -409,6 +409,7 @@ tt::tt_metal::ProgramDescriptor ChunkGatedDeltaRuleBackwardProgramFactory::creat
         static_cast<uint32_t>(d_out_is_head_major(tensor_args)),
         static_cast<uint32_t>(tensor_args.g.element_size()),
         has_h0 ? static_cast<uint32_t>(tensor_args.initial_state->element_size()) : 4U,
+        static_cast<uint32_t>(geo.dqk_f32()),
     };
 
     const auto& scratch = outputs[kScratch];

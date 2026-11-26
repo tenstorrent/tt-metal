@@ -30,7 +30,8 @@ Pinned here:
 7. Strong gates (|cumsum(g)| in the hundreds within a chunk) still match the oracle.
 8. FLOAT32 gates with BFLOAT16 q/k/v/d_out (the forward's dtype contract) match the oracle.  dg / dbeta come
    back in the gates' dtype and dh0 in the state's, whatever q's is: the fp32 accumulators are rounded once,
-   so the bf16 gradients are exactly the fp32 ones rounded to bf16.
+   so the bf16 gradients are exactly the fp32 ones rounded to bf16.  With G > 1 so are dq and dk: the G
+   value-head planes of a key head are summed in fp32 before the rounding.
 9. Weak gates (the default here) keep the inter-chunk state carry observable; one decaying-gate case
    covers the other regime.  See `WEAK_GATE`.
 10. An explicit `scale` is checked against the oracle in absolute terms, not only by correlation.
@@ -485,6 +486,22 @@ def test_dg_dbeta_dh0_follow_the_gate_and_state_dtypes(dtype, device):
             assert torch.equal(host, ref), f"gate {gate} state {state}: {name} is not the fp32 gradient rounded once"
 
 
+@pytest.mark.parametrize("shape,chunk_size", [SHAPES[2], SHAPES[3]], ids=[SHAPE_IDS[2], SHAPE_IDS[3]])
+def test_bf16_dq_dk_with_gva_are_rounded_once(shape, chunk_size, device):
+    """With G > 1 a key head's dq / dk sum G value-head contributions, which are summed in fp32 and rounded once.
+    The inputs are bf16-representable, so the fp32 and bf16 backwards see the same values, and the bf16 dq and dk
+    are exactly the fp32 ones rounded to nearest even.  dv is left out: it is rounded once too, but by the packer,
+    whose ties differ from torch's in about 0.3% of the elements (1 ulp)."""
+    x = _build_inputs(shape, "with_h0_and_dht", ttnn.bfloat16)
+    saved = _run_ttml_fw(x, shape, chunk_size, device)
+    wide = _run_ttml(x, shape, chunk_size, ttnn.float32, device, saved=saved)
+    narrow = _run_ttml(x, shape, chunk_size, ttnn.bfloat16, device, saved=saved)
+    for name, w, n in zip(GRAD_NAMES[:2], wide, narrow):
+        assert n.dtype == ttnn.bfloat16, f"{name} is {n.dtype}"
+        ref = ttnn.to_torch(w).to(torch.bfloat16)
+        assert torch.equal(ttnn.to_torch(n), ref), f"{name} is not the fp32 gradient rounded once"
+
+
 @pytest.mark.parametrize("dtype", DTYPES, ids=DTYPE_IDS)
 def test_many_items_per_core(dtype, device):
     """Items > cores at Vb > 1.  The fp32 row has the tight tolerance that a slightly corrupted dg fails."""
@@ -669,7 +686,7 @@ def _bad_input(name, device):
         ("h0_dtype", "initial_state has unsupported dtype BFLOAT8_B"),
         ("h0_shape", re.escape("initial_state must be Shape([1, 1, 32, 32]), got Shape([1, 1, 64, 32])")),
         ("dht_shape", re.escape("d_final_state must be Shape([1, 1, 32, 32]), got Shape([1, 2, 32, 32])")),
-        ("h_shape", re.escape("h must be Shape([1, 2, 32, 32]), got Shape([1, 1, 32, 32])")),
+        ("h_shape", re.escape("h shape Shape([1, 1, 32, 32]) must be Shape([1, 2, 32, 32])")),
         ("h_dtype", "h has unsupported dtype BFLOAT16"),
     ],
 )

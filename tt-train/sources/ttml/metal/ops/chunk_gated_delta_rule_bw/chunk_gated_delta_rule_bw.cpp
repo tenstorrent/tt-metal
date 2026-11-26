@@ -13,8 +13,9 @@ namespace ttml::metal {
 
 namespace {
 
-// [G*B, 1, T, X] planes -> [B, 1, T, X], summing the G copies each key head received.
-ttnn::Tensor sum_value_head_planes(const ttnn::Tensor& planes, uint32_t G) {
+// [G*B, 1, T, X] planes -> [B, 1, T, X] in `dtype`, summing the G copies each key head received.  With G > 1 the
+// planes are FLOAT32 and the sum is rounded to `dtype` once.
+ttnn::Tensor sum_value_head_planes(const ttnn::Tensor& planes, uint32_t G, tt::tt_metal::DataType dtype) {
     if (G == 1U) {
         return planes;
     }
@@ -27,6 +28,9 @@ ttnn::Tensor sum_value_head_planes(const ttnn::Tensor& planes, uint32_t G) {
         /* keep_dim */ true,
         /* output_mem_config */ planes.memory_config(),
         /* compute_kernel_config */ core::ComputeKernelConfig::precise());
+    if (summed.dtype() != dtype) {
+        summed = ttnn::typecast(summed, dtype);
+    }
     return ttnn::reshape(summed, ttnn::Shape({B, 1U, s[2], s[3]}));
 }
 
@@ -87,7 +91,7 @@ std::vector<std::optional<ttnn::Tensor>> chunk_gated_delta_rule_bw(
 
     const uint32_t G = outputs[kDq].logical_shape()[0] / q.logical_shape()[0];
     const auto like_q = [&](const ttnn::Tensor& planes) {
-        auto summed = sum_value_head_planes(planes, G);
+        auto summed = sum_value_head_planes(planes, G, q.dtype());
         return q.logical_shape().rank() == 4U ? summed : ttnn::reshape(summed, q.logical_shape());
     };
     const auto pick = [](bool needed, const ttnn::Tensor& t) -> std::optional<ttnn::Tensor> {
