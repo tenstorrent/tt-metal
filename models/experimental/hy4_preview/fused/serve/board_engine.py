@@ -38,6 +38,9 @@ class BoardEngine:
         self.last = {}  # operation -> seconds of its last call
         self._written = [[] for _ in range(self.rows)]  # the rows' frames as the device's tables hold them
         self.tables_written = None
+        self.rows_in_passes = 0
+        self.block_rows, self.accepted = {}, {}  # blocks by their rows; by (drafts, drafts accepted)
+        self._cost = None
 
     @classmethod
     def open(cls, **kwargs) -> "BoardEngine":
@@ -102,4 +105,35 @@ class BoardEngine:
         t0 = time.perf_counter()
         out = self.model.decode(steps)
         self._spent("decode", "decode", t0)
+        self.rows_in_passes += len(steps)
         return out
+
+    # ---- verify blocks (a model built with draft_steps=) -----------------------------------------------------------
+    @property
+    def max_block(self) -> int:
+        return self.model.max_block
+
+    def decode_blocks(self, blocks) -> list:
+        """One pass of verify blocks: the model's draft inside the pass (fused/model DecodeModel.decode_blocks)."""
+        from models.experimental.hy4_preview.fused.serve.engine import BlockResult
+
+        live = sum(len(b.rows) for b in blocks)
+        assert 0 < live <= self.rows
+        t0 = time.perf_counter()
+        out = [BlockResult(*r) for r in self.model.decode_blocks(blocks)]
+        self._spent("decode", "decode", t0)
+        self.rows_in_passes += live
+        for b, r in zip(blocks, out):  # (the scheduler's statistics: blocks by rows, by (drafts, accepted))
+            self.block_rows[len(b.rows)] = self.block_rows.get(len(b.rows), 0) + 1
+            key = (len(b.drafts), r.accepted)
+            self.accepted[key] = self.accepted.get(key, 0) + 1
+        return out
+
+    def pass_cost(self, live_rows: int) -> float:
+        """Seconds of a pass with that many rows in use: the measured pass by its live rows (serve/config.py: the
+        8-row program's MLP half by live rows, the rest of the loop's pass), what the scheduler weighs a row against."""
+        from models.experimental.hy4_preview.fused.serve.config import ServeConfig
+
+        if self._cost is None:
+            self._cost = ServeConfig(rows=self.rows, pass_rows=True)
+        return self._cost.decode_cost(live_rows)

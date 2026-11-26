@@ -26,13 +26,16 @@ class Block(NamedTuple):
     P + j, at position P + j (visible length P + j + 1). len(rows) == 1 + len(drafts); a block of one row is a
     plain decode step. All rows are bound to the conversation's frames (the tables). ``want``: the drafts the
     conversation's next block can use (its rows in the layout - 1); a pass in which no block wants any needs no
-    draft pass behind it."""
+    draft pass behind it. ``start``: the position of the request's first decode pass (its last prompt token's):
+    the drafter has an entry of its own for the positions from there on only (the prompt below it came from the
+    prefill stack, which does not run the drafter's layer)."""
 
     rows: tuple
     token: int
     position: int
     drafts: tuple = ()
     want: int = 0
+    start: int = 0
 
 
 class BlockResult(NamedTuple):

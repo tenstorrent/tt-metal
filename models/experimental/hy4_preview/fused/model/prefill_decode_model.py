@@ -56,8 +56,10 @@ again before the first decode pass after a prefill pass.
 
 from __future__ import annotations
 
+import os
 import time
 
+import torch
 from loguru import logger
 
 import ttnn
@@ -65,6 +67,7 @@ from models.experimental.hy4_preview.fused.common import tracing
 from models.experimental.hy4_preview.fused.kv_store import device as kv_device
 from models.experimental.hy4_preview.fused.kv_store import frames as kv_frames
 from models.experimental.hy4_preview.fused.model import reserve as RS
+from models.experimental.hy4_preview.fused.model import decode_model as DM
 from models.experimental.hy4_preview.fused.model.decode_model import MESH, DecodeModel
 from models.experimental.hy4_preview.fused.model.program import ROWS, is_mock
 from models.experimental.hy4_preview.tt import prefill_bridge as pb
@@ -94,6 +97,98 @@ SHARED_MB = 167
 # pool_frames="auto": DRAM a chip left free beyond the pass's work area (the stack's per-pass input tensors and whatever
 # the allocator cannot use)
 POOL_MARGIN_MB = {6: 64, 78: 128}
+
+
+# The draft form (draft_steps=): DRAM a chip it adds inside the decode range. The block input's token table (vocab x
+# 6,144 BF16: 1,409 MiB, a replicated mesh tensor of which only the root's copy is read), the MTP layer's expert
+# streams (as any MoE layer's: 167 MiB) and projection streams, the block input's hidden half, the selection tables
+# and pages of the fill and the steps. The pool's latent frames get one more layer slot (the MTP layer's cache).
+DRAFT_MB = 1700
+# the MTP layer's experts in the shared order (goal50/engine/r5/prepare_mtp_shared.py: fused/moe prepare.py format 2)
+MTP_SHARED_STREAMS = os.environ.get("HY4_MTP_SHARED_STREAMS", "/mnt/data/zni/hy4/kernel/weights/moe_mtp_shared")
+MTP_TABLE_DIR = os.environ.get("HY4_MTP_TABLE_DIR", "/mnt/data/zni/hy4/kernel/weights/mtp")
+
+
+class PoolDraftModel(DecodeModel):
+    """DecodeModel(mtp=True) for conversations whose prompt came from the prefill stack, beside a stack that shares
+    experts. Two things the base model does not do (they belong there once the pieces exist):
+
+    1. The stack does not run the MTP layer, so the layer has an entry of its own only for the positions DECODE passes
+       ran: from ``draft_start[r]`` of row r's conversation on (the request's first decode position). The base
+       model's fill reads the selection the backbone's last full-indexer layer left, i.e. prompt positions, where
+       the layer's cache slot holds whatever the frame's last owner left. Here the fill reads a table of its own
+       (``LayerState.sel``, as a draft step does), which the host writes before a pass whose draft rows changed
+       (``set_fill_rows``: 74 KB a chip, the cost of a step's table), and the steps' tables start at the same
+       position (``_selection_shards``). A row that wants no draft has a count of 0: its fill reads nothing.
+       Until sparse_mla has the range form (goal50/draft/REQUESTS.md B4a: start and top from two pages).
+    2. With expert_order="shared" (the stack reads some layers' experts from the same tensors) every MoE layer of
+       the Stack is compiled for the shared order: the MTP layer's own streams are then the shared-order files."""
+
+    def __init__(self, *args, **kwargs):
+        self.fill_sel = None
+        self.draft_start = [0] * ROWS
+        self._fill_rows = None
+        self.fill_writes, self.fill_s = 0, 0.0
+        super().__init__(*args, mtp=True, **kwargs)
+
+    def _load_mtp(self):
+        if self.expert_order == "present":
+            return super()._load_mtp()
+        from models.experimental.hy4_preview.fused.moe import shared as MS
+        from models.experimental.hy4_preview.fused.mtp import weights as MW
+
+        sites = self.mtp_sites()
+        attention, _, sink = MW.attention_weights()
+        weight, bias = MW.router()
+        self.st.add_layer(
+            self.layers,
+            DM.L.layer_weights(attention, None, None),
+            sink,
+            sites["attn"],
+            sites["mlp"],
+            cache_layer=self.layers,
+            dense=False,
+            router_weight=weight,
+            router_bias=bias,
+            streams=[MS.own_stream(self.mesh, MW.MTP_LAYER, kind, root=MTP_SHARED_STREAMS) for kind in MS.KINDS],
+        )
+
+    def set_draft_input(self, block, steps: int = 0) -> None:
+        super().set_draft_input(block, steps)
+        self.fill_sel = ttnn.from_torch(
+            torch.zeros(1, 1, 1 + ROWS, self.cfg.topk, dtype=torch.int32),
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=self.mesh,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        self.mtp_state.sel = self.fill_sel  # (before the layer's programs are built: at the first step)
+        self._fill_rows = {}
+
+    def _selection_shards(self, visible):
+        clamped = [
+            None if span is None else (max(int(span[0]), min(self.draft_start[r], int(span[1]))), int(span[1]))
+            for r, span in enumerate(visible)
+        ]
+        return super()._selection_shards(clamped)
+
+    def set_fill_rows(self, rows: dict) -> float:
+        """Which rows' fill reads the layer's entries in the next pass: {row: its position}. Such a row reads the
+        entries of positions max(draft_start[row], position - topk + 1) .. position; every other row none. One
+        host write of the table (74 KB a chip) when the set is not what the chips hold. Returns its seconds."""
+        want = {int(r): (int(p), self.draft_start[int(r)]) for r, p in rows.items()}
+        if want == self._fill_rows:
+            return 0.0
+        t0 = time.perf_counter()
+        visible = [None] * ROWS
+        for r, (position, _) in want.items():
+            visible[r] = (max(0, position - self.cfg.topk + 1), position)
+        host = ttnn.from_host_shards(self._selection_shards(visible), self.mesh.shape)
+        ttnn.copy_host_to_device_tensor(host, self.fill_sel)
+        self._fill_rows = want
+        self.fill_writes += 1
+        self.fill_s += time.perf_counter() - t0
+        return time.perf_counter() - t0
 
 
 def trace_region(mesh_device) -> str:
@@ -127,6 +222,7 @@ class PrefillDecodeModel:
         shared_layers=(),
         pool_frames=None,
         work_mb=None,
+        draft_steps=None,
     ):
         """pool_frames: None: every row's conversation in place in the stack's caches (8 rows of max_positions).
         A number or "auto": the workbench + pool form (the module docstring): the stack's caches are one slot of
@@ -140,6 +236,11 @@ class PrefillDecodeModel:
         them through per-expert views (its MoE of that layer runs sliced: tt/hy4/shared_experts.py; it loads no
         expert weights of its own for the layer) and the decode model streams the same two tensors. Every MoE layer
         of the decode side is then in the shared order (expert_order="shared"); experts tp8g4 only.
+        draft_steps: None: no drafts. 0, 1 or 2: the DRAFT FORM (the workbench + pool form only): the decode model
+        with the MTP layer and the block input on the device (PoolDraftModel, fused/mtp block_input.py), the fill and
+        that many draft steps in the pass's trace: ``decode_blocks`` runs verify blocks of up to ``max_block`` = 2 +
+        draft_steps rows. The pool's latent frames then have one more layer slot (the layer's cache) and the decode
+        range is DRAFT_MB larger.
         max_positions: positions a row holds (frames of 8,192); the stack's caches are allocated for 8 rows of it
         (1,805 B a position a chip over the 78 + 21 layer slots). reserve_gb: the DRAM range of the decode side, per
         chip (default by depth; "use": what the decode side uses plus RESERVE_HEADROOM_MB). stores: only on the mock, where no stack is built: two tensors of the stack's
@@ -149,6 +250,8 @@ class PrefillDecodeModel:
         self.bridge = self.reserve = self.pf = self.restore = self.restore_trace = self.dm = None
         self.passes, self.prefill_s, self.restore_s = 0, 0.0, 0.0
         self.pooled = pool_frames is not None
+        self.draft_steps = None if draft_steps is None else int(draft_steps)
+        assert self.draft_steps is None or (self.pooled and 0 <= self.draft_steps <= 2), "the draft form: the pool, 0 .. 2 steps"
         self.bench = self.pool = self.copies = None
         self.pool_frames = self.bench_frames = 0
         self._tables_stale = False
@@ -167,6 +270,8 @@ class PrefillDecodeModel:
             reserve = int(float(reserve_gb if reserve_gb is not None else RESERVE_GB.get(self.layers, 16.5)) * (1 << 30))
             if reserve_gb is None:  # (the shared layers' two streams are not allocated inside the range)
                 reserve -= len(self.shared_layers) * SHARED_MB << 20
+        if self.draft_steps is not None and reserve_gb is None:
+            reserve += DRAFT_MB << 20
         banks = RS.dram_view(mesh_device)["banks"]
         try:
             if is_mock():
@@ -225,7 +330,7 @@ class PrefillDecodeModel:
             self.reserve.plug()
             self.reserve.open()
             t1 = time.perf_counter()
-            self.dm = dm = DecodeModel(
+            self.dm = dm = (DecodeModel if self.draft_steps is None else PoolDraftModel)(
                 mesh_device,
                 layers=self.layers,
                 max_positions=int(max_positions),
@@ -247,6 +352,8 @@ class PrefillDecodeModel:
                 ),
             )
             self.max_positions, self.supports_logits = dm.max_positions, dm.supports_logits
+            if self.draft_steps is not None:
+                self._make_draft()
             # the warm-up inside the range: pass 1 compiles the step; the restore program; pass 2 is the step's capture
             dm.step([0] * ROWS, [0] * ROWS)
             self._mark_per_step([0] * ROWS, [1] * ROWS)
@@ -371,6 +478,9 @@ class PrefillDecodeModel:
         lat, idx = self._kinds()
         frames = -(-max_positions // kv_frames.FRAME_TOKENS)
         self.bench = [(t, kv_frames.Store.of(kind, tuple(t.shape))) for t, kind in zip(bench, (lat, idx))]
+        if self.draft_steps is not None:  # (the pool's frames: one more layer slot, the MTP layer's cache; a copy
+            # between the workbench and the pool moves the stack's 78 and leaves that slot as it is)
+            lat = kv_frames.Kind("latent", lat.layers + 1, lat.width, lat.shard_bytes, lat.row_stride)
         assert all((st.slots, st.cap) == (1, frames) for _, st in self.bench), (
             f"the workbench is one user slot of {frames} frames: {[tuple(t.shape) for t in bench]}"
         )
@@ -403,6 +513,49 @@ class PrefillDecodeModel:
             f"{keys.bytes_per_chip() >> 20} MB a chip); DRAM a chip {pb.dram(mesh)}"
         )
         return self.pool[0][0], self.pool[1][0]
+
+    def _make_draft(self):
+        """The draft form's tensors, inside the decode range and before the first step: the block input on the
+        device (the token table through the model's IN kernel, the hidden half's 32 programs, the gather) and the
+        fill's and the steps' own tensors (PoolDraftModel.set_draft_input). The block input's parameter pages are
+        L1 tensors the host writes once: they are in the registry before the restore is made."""
+        from models.experimental.hy4_preview.fused.mtp import block_input as BI
+        from models.experimental.hy4_preview.fused.projections import prepare as PP
+
+        t0 = time.perf_counter()
+        parts = BI.Parts()
+        cached = os.path.isfile(os.path.join(MTP_TABLE_DIR, BI.TABLE_FILE))
+        embedding = None if cached else PP.checkpoint_tensors(["model.embed_tokens.weight"])[0]
+        table = BI.token_table(parts, embedding, MTP_TABLE_DIR)
+        self.dm.set_draft_input(BI.DeviceBlockInput(self.dm, parts, table), steps=self.draft_steps)
+        ttnn.synchronize_device(self.mesh)
+        logger.info(
+            f"HY4_PDM draft form: the block input on the device and {self.draft_steps} draft steps (blocks of up to "
+            f"{self.dm.max_block} rows) in {time.perf_counter() - t0:.0f} s; DRAM a chip {pb.dram(self.mesh)}"
+        )
+
+    @property
+    def max_block(self) -> int:
+        """Rows of the widest verify block (1: the model has no drafts)."""
+        return 1 if self.draft_steps is None else self.dm.max_block
+
+    def decode_blocks(self, blocks) -> list:
+        """One decode pass of verify blocks (fused/serve/engine.py Block): DecodeModel.decode_blocks on the pool.
+        Every row of a block is bound to the block's conversation (set_tables with the same frames). Returns
+        [(accepted, tokens, drafts)] in order."""
+        assert self.pooled and self.draft_steps is not None, "PrefillDecodeModel(pool_frames=, draft_steps=)"
+        if self._tables_stale:
+            self.table_s += self.dm.rewrite_tables()
+            self.table_writes += 1
+            self._tables_stale = False
+        dm, fill = self.dm, {}
+        for b in blocks:
+            for j, row in enumerate(b.rows):
+                dm.draft_start[row] = int(getattr(b, "start", 0))
+                if b.want:  # (any row of the block may be its anchor: the last row whose token was right)
+                    fill[row] = int(b.position) + j
+        dm.set_fill_rows(fill)
+        return dm.decode_blocks(blocks)
 
     def _make_copies(self):
         """The three copies, each a KvCopy program a kind (a kind's frame numbers are its own tensor's: Store.number),
@@ -514,6 +667,11 @@ class PrefillDecodeModel:
             self.table_s += self.dm.rewrite_tables()
             self.table_writes += 1
             self._tables_stale = False
+        if self.draft_steps is not None:  # (a plain pass of a model with drafts: no row's fill or step reads)
+            self.dm.set_fill_rows({})
+            self.dm.set_advance(None)
+            if self.dm.draft_steps:
+                self.dm.set_step_rows({})
         tokens, positions = [None] * ROWS, [0] * ROWS
         for row, token, position in steps:
             assert tokens[row] is None, f"row {row} twice in one pass"
