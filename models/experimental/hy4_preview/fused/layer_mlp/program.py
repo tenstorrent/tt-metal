@@ -103,6 +103,8 @@ def moe_defaults(arena: bool) -> dict:
         HY4_MLP_ROUTER_ROWS=0|1      the top 8 of row r on router core r
         HY4_MLP_ROUTER_CUT2=0|1      both data-movement RISCs of a router core cut (needs ROUTER_ROWS)
         HY4_MLP_SCALE_EARLY=0|1      a finisher builds its next slot's scale tile as soon as there is room
+        HY4_MLP_HUB_GO=atomic|write  the router cores' start word and the release as multicast writes behind the data
+        HY4_MLP_ROUTER_SCAN=0|1      a router core finishes its row from all 256 scores (needs ROUTER_CUT2)
     HY4_MLP_ROOT_DELAY_US and HY4_MLP_REDUCE (module constants above) are the other two."""
     if os.environ.get("HY4_MLP_OPTS", "full") == "base":
         return {}
@@ -116,10 +118,14 @@ def moe_defaults(arena: bool) -> dict:
         fin_scale_early=flag("HY4_MLP_SCALE_EARLY", SCALE_EARLY_DEFAULT),
     )
     out["router_cut2"] = out["router_rows"] and flag("HY4_MLP_ROUTER_CUT2", True)
+    out["hub_go"] = os.environ.get("HY4_MLP_HUB_GO", HUB_GO_DEFAULT)
+    out["router_scan"] = out["router_cut2"] and flag("HY4_MLP_ROUTER_SCAN", ROUTER_SCAN_DEFAULT)
     return out
 
 
 SCALE_EARLY_DEFAULT = False
+HUB_GO_DEFAULT = "atomic"
+ROUTER_SCAN_DEFAULT = True
 ROOT_FINISHERS = [(4, y) for y in range(6)]
 ROOT_ROUTER = [(11, y) for y in range(8)]
 SITE = dict(num_cores=16, origin=(5, 0), per_row=2, cb_base=32)
@@ -272,6 +278,8 @@ class MlpLayer:
         kwargs.update(moe_kwargs or {})
         if not kwargs.get("router_rows"):
             kwargs.pop("router_cut2", None)  # (a form of router_rows)
+        if not kwargs.get("router_cut2"):
+            kwargs.pop("router_scan", None)  # (a form of router_cut2)
         if not kwargs.get("router_prefetch"):
             kwargs.pop("router_prefetch_delay", None)
         self.layer_args = layer_args
