@@ -14,8 +14,8 @@ come out ROW_MAJOR uint16, the form all_to_all_dispatch takes.
 
 Ported from upstream models/demos/blackhole/qwen38_flash_next/ttnn/fused/router_tail (Apache-2.0). Changes for this
 tree: the top-k local sort copy (kernels/router_tail/topk_lanes.h) is regenerated from this tree's LLK
-(topk_lanes_gen.py); exp_live.h runs the full exp_tile<false> (this LLK lacks the per-face SFPU address step);
-bcast inits use the *_init_short names; the placement avoids the decode linears' storage cores and the DRAM bank
+(topk_lanes_gen.py); exp_live.h runs the precise exp on the core's live token rows only, as upstream (its
+_sfpu_check_ call takes this tree's two template arguments); bcast inits use the *_init_short names; the placement avoids the decode linears' storage cores and the DRAM bank
 reader cores, without the moe_compute drain core (moe_compute is not used here).
 
 The top-k LLK sorts a tile's 32 token columns in four independent passes of eight tokens; there is one core per pass
