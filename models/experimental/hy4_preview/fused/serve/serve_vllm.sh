@@ -19,8 +19,12 @@
 #
 # Env:
 #   HY4_VLLM_CLASS      engine (default): generator_vllm_engine.HYV4EngineForCausalLM (the prefill stack, the pool,
-#                       the fused decode model); decode: generator_vllm.HYV4ForCausalLM (decode-only: a prompt is fed
-#                       token by token); or module.path:Class
+#                       the fused decode model); topup: generator_vllm_topup.HYV4EngineTopUp (the same, and the lower
+#                       half of a freed frame copied instead of prefilled again); decode: generator_vllm.HYV4ForCausalLM
+#                       (decode-only: a prompt is fed token by token); or module.path:Class
+#   verify blocks       HY4_VLLM_MODEL_ARGS with "draft_steps" and, as an argument,
+#                       --speculative-config '{"method": "custom_class", "model": "vllm_tt_plugin.model_owned_drafter",
+#                       "num_speculative_tokens": 1}'; HY4_VLLM_BLOCK_RULE young (default) | equal
 #   HY4_VLLM_MODEL, HY4_VLLM_MODEL_ARGS     the class's model factory and its keyword arguments (JSON)
 #   HY4_VLLM_MOCK=1     the simulated 32-chip mesh (TT_METAL_MOCK_CLUSTER_DESC_PATH): no board, no lock
 #   HY4_KTREE           the tt-metal worktree with the model's Python and kernels (default: this file's)
@@ -31,7 +35,7 @@
 #   TRACE_REGION        bytes (default 268435456), GEN_CONFIG (--override-generation-config JSON), REASONING (1)
 #   HY4_LOCK_WAIT=0     do not wait for the lock; tests only: HY4_LOGS, HY4_LOCK, HY4_QUIET_CMD
 set -u
-[ $# -ge 1 ] || { sed -n '5,31p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+[ $# -ge 1 ] || { sed -n '5,36p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 name=$1; PORT=${2:-18770}
 shift $(( $# >= 2 ? 2 : 1 ))
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -65,6 +69,7 @@ export VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS=${VLLM_WORKER_SHUTDOWN_TIMEOUT_SECON
 export OMP_NUM_THREADS=${OMP_NUM_THREADS:-8}
 case "${HY4_VLLM_CLASS:-engine}" in
     engine) cls=models.experimental.hy4_preview.fused.serve.generator_vllm_engine:HYV4EngineForCausalLM ;;
+    topup) cls=models.experimental.hy4_preview.fused.serve.generator_vllm_topup:HYV4EngineTopUp ;;
     decode) cls=models.experimental.hy4_preview.fused.serve.generator_vllm:HYV4ForCausalLM ;;
     *) cls=$HY4_VLLM_CLASS ;;
 esac
