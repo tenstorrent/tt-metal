@@ -658,9 +658,12 @@ class PrefillDecodeModel:
         it; the mesh is then this object's to close."""
         from tt_py_test_utils_common.device_params import get_updated_device_params
 
-        # (the kernel config ring 16 KB longer: fused/model/program.py worker_l1_size; goal50/model2/REQUEST_RING.md)
+        # (HY4_RING_EXTRA=16384: the kernel config ring that much longer, fused/model/program.py worker_l1_size,
+        # goal50/model2/REQUEST_RING.md. The DEFAULT ring unless it is set: the one serving life on the longer ring,
+        # g50e_serve_r6n, ended in a device timeout of the stack's traced pass that is not explained.)
+        ring = int(os.environ.get("HY4_RING_EXTRA", "0"))
         params = get_updated_device_params(
-            dict(pb.device_params(), trace_region_size=int(trace_region_size), worker_l1_size=worker_l1_size())
+            dict(pb.device_params(), trace_region_size=int(trace_region_size), worker_l1_size=worker_l1_size(ring))
         )
         fabric_config, reliability = params.pop("fabric_config"), params.pop("reliability_mode")
         router = params.pop("fabric_router_config")
