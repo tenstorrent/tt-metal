@@ -76,6 +76,44 @@ def replays(mesh, trace, rounds=3, n=20):
     return out
 
 
+CORES = os.environ.get("HY4_MAP_CORES", "0") == "1"
+
+
+def core_times(st, state, label, hubs, x2p):
+    """HY4_MAP_CORES=1: the MoE cores' own reports of the layer's MLP program (the timing build: every gate | up,
+    down and finisher core's cycles from the hub's release to its first hand-over and to its end, fused/moe
+    read_timing) on the root, the chip with the median and the chip with the longest expert phase: per role the
+    median and the largest "end", and the core-time between the release and each core's end against the role's
+    window (cores x the slowest core's end): how long the role's cores are loaded and how much of that they work."""
+    root = st.topo.root
+    order = sorted(x2p, key=x2p.get)
+    pick = {"root": root, "median chip": order[len(order) // 2], "slowest chip": order[-1]}
+    for what, coord in pick.items():
+        op = state.mlp.op_root if tuple(coord) == root else state.mlp.op
+        t = ttnn.get_device_tensors(op.status)[st.topo.chip(coord)]
+        words = [int(v) & 0xFFFFFFFF for v in ttnn.to_torch(t).flatten().tolist()]
+
+        def core(c):
+            n = op._noc(c)
+            i = 16 + 2 * ((n.y - 2) * 16 + n.x)
+            return words[i] * CYCLE_US, words[i + 1] * CYCLE_US
+
+        parts = []
+        for role, cores in (("gate|up", op.all_g), ("down", op.all_d), ("finisher", list(op.fin))):
+            got = [core(c) for c in cores]
+            ends = sorted(e for _, e in got)
+            firsts = sorted(f for f, _ in got)
+            parts.append(
+                f"{role} ({len(cores)} cores): first hand-over median {statistics.median(firsts):.1f}, end median "
+                f"{statistics.median(ends):.1f} min {ends[0]:.1f} max {ends[-1]:.1f} us after the release"
+            )
+        v = hubs[coord]
+        logger.info(
+            f"HY4_MAP {label} CORES layer {state.key} {what} {coord}: hub x arrived -> release "
+            f"{us(v[1], v[2]):.1f}, release -> partial complete {us(v[2], v[3]):.1f}; " + "; ".join(parts)
+        )
+
+
 HOLD = "generated/hy4_preview/map_hold"  # (relative to the tree the job runs in)
 
 
@@ -189,6 +227,11 @@ def test_step_map(monkeypatch):
                 union = len(set((picks.to(torch.int32) & 0xFFFF)[:ROWS, :8].flatten().tolist()))
             x2p = {c: us(v[1], v[3]) for c, v in hubs.items()}
             slow = max(x2p, key=x2p.get)
+            if CORES and not state.mlp.dense:
+                try:
+                    core_times(st, state, label, hubs, x2p)
+                except Exception as e:  # (a reader added for the overlap study: its lines must not cost the map)
+                    logger.info(f"HY4_MAP {label}: the MoE cores' reader did not run: {type(e).__name__}: {e}")
             rows.append(
                 dict(
                     layer=state.key,
