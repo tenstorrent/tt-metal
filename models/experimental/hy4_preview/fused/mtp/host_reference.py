@@ -56,6 +56,11 @@ class SelMTP(M.Hy4MTP):
     # that attends, the attention mass (mean over heads) on the entries of each bin, with its indexer's picks ("all"
     # allowed entries when it has none to make)
     age_bins = None
+    # step_select: "own": a draft step's row selects with its own query (the reference); "fill": it reads the picks
+    # the first pass's row at its anchor made (the device's chain "rows": a step's P2 is the fill's). Only where the
+    # layer selects, and only in a subclass that knows its depth (DeviceFormats.depth_now).
+    step_select = "own"
+    _fill_picks = None
 
     def _check_length(self, length: int) -> None:
         return  # the selection is made here
@@ -78,7 +83,11 @@ class SelMTP(M.Hy4MTP):
         allowed = torch.arange(P)[None, :] < visible[:, None]
         extra_allowed = torch.ones(R, E, dtype=torch.bool)
         topk = self.cfg.decoder.index_topk
-        if int(allowed.sum(1).max()) + E > topk and self.select == "newest":
+        in_step = getattr(self, "depth_now", 0) > 0
+        kept = self._fill_picks if in_step and self.step_select == "fill" else None
+        if kept is not None and all(int(v) in kept for v in visible):
+            allowed = torch.stack([kept[int(v)] for v in visible])
+        elif int(allowed.sum(1).max()) + E > topk and self.select == "newest":
             first = (visible - (topk - E)).clamp(min=0)  # (the row's own entry and its draft rows' are the newest)
             allowed = allowed & (torch.arange(P)[None, :] >= first[:, None])
         elif int(allowed.sum(1).max()) + E > topk:
@@ -92,6 +101,11 @@ class SelMTP(M.Hy4MTP):
             picks = scores.topk(min(topk, scores.shape[-1]), dim=-1).indices
             selected = torch.zeros_like(scores, dtype=torch.bool).scatter_(1, picks, True)
             allowed, extra_allowed = selected[:, :P] & allowed, selected[:, P:]
+            if not in_step and not E and self.step_select == "fill":
+                if self._fill_picks is None:
+                    self._fill_picks = {}
+                for r, v in enumerate(visible):
+                    self._fill_picks[int(v)] = allowed[r].clone()
         q = attn.queries(q_resid, cos, sin)
         keys, values = attn.keys_values(*cache_latent[:, :W].split([c.kv_lora_rank, c.qk_rope_head_dim], dim=-1))
         logits = torch.matmul(q, keys.transpose(-1, -2)) * c.scaling
@@ -355,6 +369,18 @@ def main():
         help="above 2,048 entries: the layer's own indexer, or the newest 2,048 (the device's range form)",
     )
     ap.add_argument("--ages", action="store_true", help="the first pass's attention mass by the entries' age")
+    ap.add_argument(
+        "--step-select",
+        default="own",
+        choices=("own", "fill"),
+        help="a draft step selects with its own query, or reads the first pass's picks at its anchor",
+    )
+    ap.add_argument(
+        "--r-const",
+        type=float,
+        default=None,
+        help="device-table-const: the first form's scalar (default: the mean over the recordings given)",
+    )
     ap.add_argument("recordings", nargs="+", help="<name>=<seq.pt>")
     args = ap.parse_args()
     torch.set_num_threads(args.threads)
@@ -362,6 +388,7 @@ def main():
     t0 = time.perf_counter()
     layer = (SelMTP if args.formats == "fp32" else DeviceFormats).from_checkpoint()
     layer.select = args.select
+    layer.step_select = args.step_select
     if args.formats != "fp32":
         layer.input_form = {"device": "x", "device-table": "table", "device-table-const": "table-const"}[args.formats]
         if layer.input_form == "table-const":
@@ -370,7 +397,7 @@ def main():
                 h = torch.load(item.split("=", 1)[1], weights_only=False)["hidden"].float()
                 rs.append(torch.rsqrt(h.pow(2).mean(-1) + layer.cfg.norm_eps))
             rs = torch.cat(rs)
-            layer.r_const = float(rs.mean())
+            layer.r_const = float(rs.mean()) if args.r_const is None else float(args.r_const)
             print(
                 f"HY4_G50D control: 1 / RMS of the final normed hidden over {rs.numel()} rows: mean {float(rs.mean()):.5f}, "
                 f"std {float(rs.std()):.5f}, min {float(rs.min()):.5f}, max {float(rs.max()):.5f}; the mean is used for every row",
@@ -419,6 +446,7 @@ def main():
         t1 = time.perf_counter()
         if args.ages:
             layer.age_bins, layer.age_mass = [0, 1, 16, 64, 256, 1024, 2048, 4096], []
+        layer._fill_picks = None
         res = run(layer, emb, head, path, args.depth, cache_start=args.cache_start, window=args.window)
         if args.ages:
             N = int(res["prompt_len"])
