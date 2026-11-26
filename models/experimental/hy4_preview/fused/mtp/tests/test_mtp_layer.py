@@ -120,7 +120,7 @@ def report_fill(refs, names, drafts, out_pcc, lengths, label):
             for lo, hi in bins
         ]
         # acceptance of draft 1 on the recorded tokens: the row at q drafts the token at q + 2
-        rows = torch.arange(N - 1, min(S, ids.numel() - 2))
+        rows = torch.arange(min(N - 1, S), min(S, ids.numel() - 2))  # (none in a first run of a few positions)
         if rows.numel():
             acc_dev = float((drafts[r][rows] == ids[rows + 2]).float().mean())
             acc_ref = float((ref["d1"][rows] == ids[rows + 2]).float().mean())
