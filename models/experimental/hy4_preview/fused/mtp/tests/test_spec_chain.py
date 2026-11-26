@@ -66,6 +66,9 @@ WIDTH = int(os.environ.get("HY4_SPEC_WIDTH", "2"))
 API = os.environ.get("HY4_SPEC_API", "loop")
 # "0": DecodeModel(feed=False): the host writes the pass's ids, positions, RoPE tiles and contexts (the form before)
 FEED = os.environ.get("HY4_SPEC_FEED", "1") == "1"
+# DecodeModel(check_every=): 0: no status read between passes (0.42 s each: the host's times of a pass are then the
+# pass's own); the status is read at the end of every run either way
+CHECK = int(os.environ.get("HY4_SPEC_CHECK", "64"))
 assert STEPS == 0 or INPUT == "device", "draft steps run in the pass's trace: HY4_SPEC_INPUT=device"
 REPLAYS = 20
 TRACE_REGION = 64 << 20
@@ -241,7 +244,7 @@ def test_spec_chain(mesh_device):
     )
     seqs = prompts()
     model = SpecDecodeModel(
-        mesh_device, layers=LAYERS, max_positions=8192, trace=True, keep_logits=False, mlp_split=SPLIT, feed=FEED
+        mesh_device, layers=LAYERS, max_positions=8192, trace=True, keep_logits=False, mlp_split=SPLIT, feed=FEED, check_every=CHECK
     )
     blocks = Blocks(model)
     if INPUT == "device":

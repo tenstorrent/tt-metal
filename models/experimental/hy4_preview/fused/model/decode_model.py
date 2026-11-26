@@ -55,6 +55,7 @@ follow it).
 from __future__ import annotations
 
 import contextlib
+import os
 import time
 
 import torch
@@ -150,7 +151,7 @@ class DecodeModel:
         tables=False,
         mtp=False,
         mtp_streams=None,
-        feed=True,
+        feed=None,
     ):
         """layers: the checkpoint's first ``layers`` layers with the model's head (78: the model; fewer: the cut
         models the reference's goldens are recorded for). max_positions: rounded up to frames of 8,192.
@@ -189,7 +190,9 @@ class DecodeModel:
         chip keeps and advances itself, the ids from the HEAD's ``ids_out`` of the pass before unless the host
         forces a row. The host then writes the page only when a row's position is not what the chips hold and the
         forced ids only for rows whose token is not the device's own: a free-running pass makes no host write.
-        False: the host writes ids, positions, RoPE tiles and contexts before every pass (the form before)."""
+        False: the host writes ids, positions, RoPE tiles and contexts before every pass (the form before).
+        None (the default): True, unless the environment says HY4_DM_FEED=0 (a like-for-like run of the host form
+        through a caller that does not pass the argument)."""
         assert (
             rope_pairing() == "interleaved"
         ), "this checkpoint's RoPE pairing is interleaved: HY4_ROPE_PAIRING=interleaved"
@@ -292,12 +295,15 @@ class DecodeModel:
         self.ids_in, self.ids_out = EF.id_tensor(mesh_device), EF.id_tensor(mesh_device)
         # feed=True: the step pages, the RoPE table (128 B a position, DRAM) and the host's side of them
         self.sin = self.feed = None
+        if feed is None:
+            feed = os.environ.get("HY4_DM_FEED", "1") != "0"
         if feed:
             self.sin = EF.StepInputs.of_stack(st, self.max_positions)
             self.feed = EF.StepFeed(self.ein, self.sin, self.ids_out, root_chip=st.topo.chip(st.topo.root))
         self._advance = None  # set_advance: what each row's position advances by after a pass (None: 1)
         self._foreign = False  # the pass's trace was handed out: someone may have replayed it (trace_id)
         self._pass = None  # the last pass's (tokens, positions): time_pass
+        self._force_left = False  # the forced ids of the pass before were not cleared behind it (_inputs)
         self.kept = EF.logits_tensor(mesh_device) if keep_logits else None
         # the draft pass (mtp=True): the MTP layer's LayerState, its selection table and its head
         self.mtp_state = self.draft_sel = self.draft_head = self.draft_ids = None
@@ -617,7 +623,16 @@ class DecodeModel:
             if advance != self.sin.steps:
                 self.sin.write(pos, steps=advance)
                 self.feed.writes["page"] += 1
+            if self._force_left and not any(t is not None and self.feed.fed[r] != t for r, t in enumerate(self._pass[0])):
+                EF.write_ids(self.feed.force, [None] * ROWS)  # (forced ids of the pass before; this pass forces none)
+                self.feed.writes["clear"] += 1
+            self._force_left = False
             self.feed.inputs(*self._pass)
+            if self._advance is not None and self.feed._forced:
+                # rows in verify blocks (set_advance): every pass forces its rows' tokens again (no row of a block
+                # takes the id the HEAD wrote for it), and a pass that forces any row writes all the forced words:
+                # the clearing write behind the pass is left out
+                self.feed._forced, self._force_left = False, True
         else:
             self.ein.write_ids(self.ids_in, [int(tokens[r]) if active[r] else 0 for r in range(ROWS)])
             st.set_positions([IDLE if p is None else p for p in pos])
@@ -671,7 +686,7 @@ class DecodeModel:
         if self.feed is not None:
             EF.write_ids(self.feed.force, [None] * ROWS)
             self.sin.steps, self.sin.passes = keep, self.sin.passes + replays
-            self._foreign = True
+            self._foreign, self._force_left = True, False
         return ms
 
     def live_row_tensors(self) -> list:
