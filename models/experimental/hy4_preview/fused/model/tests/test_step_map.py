@@ -79,6 +79,9 @@ def replays(mesh, trace, rounds=3, n=20):
 @pytest.mark.timeout(0)
 def test_step_map(monkeypatch):
     monkeypatch.setattr(DM, "Stack", TimedStack)
+    # (the pass's inputs written by the host, as in every map so far: the test sets them with _inputs and replays the
+    # pass's trace; DecodeModel's device-held inputs would make every replay the NEXT pass)
+    monkeypatch.setenv("HY4_DM_FEED", "0")
     from models.experimental.hy4_preview.fused.model.tests.test_launch_ring import ring_extra
 
     extra = ring_extra(monkeypatch)  # (HY4_RING_EXTRA: a longer kernel config ring)

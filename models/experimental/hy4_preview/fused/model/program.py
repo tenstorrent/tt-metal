@@ -58,6 +58,10 @@ ROWS = ML.ROWS
 # (on since 2026-11-26 round two: the 6-layer step 3.169 -> 3.069 ms, tokens against the goldens unchanged:
 # g50r_map_L6 / g50r_map_L6_aps, g50r_aps_dm6_P31; HY4_ATTN_PAIR_SUM=0: P2's sums slot by slot, as they were)
 ATTN_PAIR_SUM_DEFAULT = "1"
+# the attention half's two switches of 2026-11-26 afternoon (Stack: the fast defaults' append_stack; set_indexer's
+# windowed merge), each with its environment switch
+ATTN_APPEND_STACK_DEFAULT = "0"
+TOPK_WIN_DEFAULT = "0"
 # the canary's words on the MLP half's sender core of a head (kernels/canary.cpp): row 0 the check inside P2, row 1
 # the check inside the MLP program, rows 2 and 3 their scratch
 CANARY_CORE = M.SENDER
@@ -240,6 +244,10 @@ class Stack:
                     # (the lane-sum fold of Xa's statistic tiles: the half 226.4 -> 219.4 us, the attention
                     # implementer's ladder to 32 chips; an 8-row layout only; HY4_ATTN_LANE_FOLD=0: without it)
                     lane_fold=os.environ.get("HY4_ATTN_LANE_FOLD", "1") != "0",
+                    # (the latent append's multiplies and FP8 cast on 4 stacked tiles: bit-equal rows by
+                    # construction, the attention implementer's ladder to 32 chips, the half with the append 237.9
+                    # -> 230.4 us; HY4_ATTN_APPEND_STACK=0: without it)
+                    append_stack=os.environ.get("HY4_ATTN_APPEND_STACK", ATTN_APPEND_STACK_DEFAULT) != "0",
                 )
             self._attn_kwargs = dict(
                 chips=chips,
@@ -684,8 +692,18 @@ class Stack:
         )
         self.scan = isc.Scan(self.mesh, cfg, keys, [u * self.full_layers for u in range(ROWS)])
         self.cut = isc.Cut(self.scan)
+        # (the full-indexer layers' merge in two rounds, the first at the thresholds of two windows of 2048 keys:
+        # fused/merges TopkMergeHub(windows=True), the attention implementer's: on real consecutive tokens at 6
+        # layers 9,015 merges a chip without one cut outside the windows, tokens and logits identical, the
+        # full-indexer half 365.9 -> 354.9 us. HY4_TOPK_WIN=0: the three rounds of ``bits``)
+        self.topk_win = os.environ.get("HY4_TOPK_WIN", TOPK_WIN_DEFAULT) != "0"
         self.merge = tm.TopkMergeHub(
-            self.mesh, users=ROWS, bits=tuple(bits), survivors=self.scan.out, cuts=self.cut.cuts
+            self.mesh,
+            users=ROWS,
+            bits=tuple(bits),
+            survivors=self.scan.out,
+            cuts=self.cut.cuts,
+            **({"windows": True} if self.topk_win else {}),
         )
         af.set_keys(keys, 0, self.full_layers)
         af.set_scan(self.scan)
