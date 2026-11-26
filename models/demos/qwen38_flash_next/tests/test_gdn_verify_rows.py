@@ -154,11 +154,16 @@ def _user_window(window, b):
 
 
 def _state(slots, seed=5):
-    """live K taps and ahead rows: the ahead rows start as junk no sel = 0 reaches."""
+    """live K taps [1, USERS, C] and the ahead slots [slots - 1, USERS, C]: junk no sel = 0 reaches."""
     g = torch.Generator().manual_seed(seed)
     live = [_bf16(torch.randn(1, USERS, C, generator=g)) for _ in range(TAPS)]
-    ahead = _bf16(torch.randn(1, (slots - 1) * USERS, C, generator=g))
+    ahead = _bf16(torch.randn(slots - 1, USERS, C, generator=g))
     return live, ahead
+
+
+def _flat(out):
+    """conv_verify_rows' [n, USERS, C] -> the same rows token-major [1, n * USERS, C]."""
+    return out.reshape(1, -1, out.shape[-1])
 
 
 # ------------------------------------------------------------------------------------------------ selection
@@ -217,10 +222,11 @@ def test_one_pass_from_the_live_window_equals_the_per_token_steps(n):
     expected, after = _chain(live, qkv, n, taps)
     ops = TorchOps()
     out = conv_verify_rows(ops, live, ahead, _select(torch.zeros(USERS, dtype=torch.long), slots), qkv, taps, n, USERS)
-    assert torch.equal(out, expected)
+    assert tuple(out.shape) == (n, USERS, C)
+    assert torch.equal(_flat(out), expected)
     for j in range(TAPS):
         assert torch.equal(live[j], after[0][j])  # slot 0: the window after input 0
-    assert torch.equal(ahead[:, : (n - 1) * USERS], qkv[:, USERS:])  # slots 1 .. n - 1: inputs 1 .. n - 1
+    assert torch.equal(ahead[: n - 1], qkv[0, USERS:].reshape(n - 1, USERS, C))  # slots 1 .. n - 1: inputs 1 .. n - 1
 
 
 def test_k_0_is_the_plain_decode_step():
@@ -234,7 +240,7 @@ def test_k_0_is_the_plain_decode_step():
     out = conv_verify_rows(
         TorchOps(), live, ahead, _select(torch.zeros(USERS, dtype=torch.long), 4), qkv, taps, 1, USERS
     )
-    assert torch.equal(out, expected)
+    assert torch.equal(_flat(out), expected)
     assert all(torch.equal(a, b) for a, b in zip(live, plain))
 
 
@@ -253,7 +259,7 @@ def test_passes_with_random_accepts_held_users_and_short_passes_follow_the_kept_
         expected, after = _chain(truth, qkv, n, taps)
         ops = TorchOps()
         out = conv_verify_rows(ops, live, ahead, _select(sel, slots), qkv, taps, n, USERS, keep=_keep(active))
-        assert torch.equal(out, expected), f"step {step}: outputs"  # held users' rows too (unused, but defined)
+        assert torch.equal(_flat(out), expected), f"step {step}: outputs"  # held users' rows too (unused, but defined)
         kept = torch.randint(1, n + 1, (USERS,), generator=gen)
         for b in range(USERS):
             if active[b]:
@@ -262,12 +268,12 @@ def test_passes_with_random_accepts_held_users_and_short_passes_follow_the_kept_
         sel = selection_after_commit(kept[None], active[None])[0]
         start = conv_start_window(TorchOps(), live, ahead, _select(sel, slots))  # what the next pass starts from
         for b in range(USERS):
-            assert torch.equal(start[0, b::USERS], _user_window(truth, b)), f"step {step}, user {b}"
+            assert torch.equal(start[:, b], _user_window(truth, b)), f"step {step}, user {b}"
     window = conv_start_window(TorchOps(), live, ahead, _select(sel, slots))  # settle
     write_live_window(TorchOps(), window, live, USERS)
     assert all(torch.equal(a, b) for a, b in zip(live, truth))
     start = conv_start_window(TorchOps(), live, ahead, _select(torch.zeros(USERS, dtype=torch.long), slots))
-    assert all(torch.equal(start[:, j * USERS : (j + 1) * USERS], truth[j]) for j in range(TAPS))
+    assert all(torch.equal(start[j : j + 1], truth[j]) for j in range(TAPS))
 
 
 def test_a_held_user_keeps_its_live_window_bitwise():
