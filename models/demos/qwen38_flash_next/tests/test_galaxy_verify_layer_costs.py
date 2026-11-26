@@ -182,10 +182,17 @@ def test_verify_pass_costs_by_part(mesh_device, k):
 
     gdn = mean([n for n, (kd, _) in extra.items() if n.endswith(".mixer") and kd.startswith("gdn")])
     attn = mean([n for n, (kd, _) in extra.items() if n.endswith(".mixer") and kd.startswith("attention")])
+    # Per layer: its whole forward minus its own mixer, MoE and PLE term (the PLE is counted once, separately).
+    layers = [n for n in extra if n.endswith(".layer")]
     rest = (
-        mean([n for n, (kd, _) in extra.items() if n.endswith(".layer")])
-        - mean([n for n, _ in extra.items() if n.endswith(".mixer")])
-        - mean([n for n, _ in extra.items() if n.endswith(".moe")])
+        sum(
+            extra[n][1]
+            - sum(extra[p][1] for p in (n[: -len("layer")] + s for s in ("mixer", "moe", "ple")) if p in extra)
+            for n in layers
+        )
+        / len(layers)
+        if layers
+        else 0.0
     )
     ple = sum(e for n, (_, e) in extra.items() if n.endswith(".ple"))
     per_pass = sum(extra[n][1] for n in ("unpack", "rows", "embed", "head"))
