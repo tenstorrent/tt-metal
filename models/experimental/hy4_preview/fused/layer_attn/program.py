@@ -1260,8 +1260,18 @@ class AttnLayer:
 
         desc = ttnn.ProgramDescriptor(kernels=[], semaphores=[], cbs=[])
         io = []
-        # the pre group
-        self.pre.reader_hold_us = self.query.reader_hold_us = self.root_hold_us if root else 0.0
+        # (site_chain: the MLP program before this P1 left this site's data in the arena)
+        resident = (
+            root
+            and self.site_chain
+            and post
+            and self.rows == L.ROWS
+            and self.site_index >= 1
+            and self.site.chain_next(self.site_index - 1) == self.site_index
+        )
+        # the pre group (the root's unit streams wait while its site fetches; a resident site fetches nothing and
+        # hands x over about 15 us earlier, so nothing is held then)
+        self.pre.reader_hold_us = self.query.reader_hold_us = self.root_hold_us if root and not resident else 0.0
         d, _ = self.pre.descriptor()
         self._wrap_hub(
             self.pre,
@@ -1393,13 +1403,6 @@ class AttnLayer:
                 desc.semaphores = list(desc.semaphores) + list(s_desc.semaphores)
                 io += s_io
         elif root:
-            # (site_chain: the MLP program before this P1 left this site's data in the arena)
-            resident = (
-                self.site_chain
-                and post
-                and self.site_index >= 1
-                and self.site.chain_next(self.site_index - 1) == self.site_index
-            )
             s_io, s_desc = self.site.program(
                 self.streams,
                 f=self.f if post else None,
