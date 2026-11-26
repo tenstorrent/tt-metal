@@ -91,7 +91,7 @@ class ServeConfig:
     # ignore_eos; equal limits make it the equal rule); "young": 1 / (block_young + the tokens it has so far), which
     # needs no knowledge of the length; "equal": equal blocks first. Dealt where the binding changes (dealing again
     # every 8 or 32 passes gave nothing in the simulator). The real client at 8 users, 16 rows, blocks up to 4:
-    # short 43.1 / 44.5 per user avg / p50, young 41.1 / 43.7, equal 31.5 / 28.6 (RESULTS.md 12.5).
+    # short 43.1 / 44.5 per user avg / p50, young 39.9 / 40.6, equal 31.5 / 28.6 (RESULTS.md 12.4).
     block_rule: str = "short"
     block_young: int = 128
     draft_pass_s: float = 0.00063

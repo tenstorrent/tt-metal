@@ -532,15 +532,15 @@ class Scheduler:
                     break
 
     def _layout(self) -> None:
-        """Deal the rows of a pass to the bound requests (verify blocks). Every request has one row; a further row
-        goes to the request with the fewest rows (ties from a start that rotates from layout to layout) as long as
-        it raises the tokens a second of the pass: (commits + the row's expected commit) / (the pass with one more
-        live row) > commits / (the pass as it is). The expected commit of a block's 2nd, 3rd, 4th row is the measured
-        P(at least 1, 2, 3 drafts accepted); the pass's cost is the engine's (``pass_cost``), the drafter's once.
-        Equal blocks first is what maximises the sum of the users' rates (a row's gain falls with the block's depth),
-        so it is the rule for the per-user AVERAGE, and it keeps the median at the average. Blocks are consecutive
-        rows from row 0 in the order of the binding (fused/mtp/plan.py Layout: a block's rows on different S-blocks,
-        rows 0 .. 7 filled first)."""
+        """Deal the rows of a pass to the bound requests (verify blocks): policy.deal_rows. Every request has one
+        row; a further row goes where weight x expected commit is largest (ties from a start that rotates from
+        layout to layout) as long as it raises the pass's weighted tokens a second. The expected commit of a block's
+        2nd, 3rd, 4th row is the measured P(at least 1, 2, 3 drafts accepted); the pass's cost is the engine's
+        (``pass_cost``), the drafter's once. The weights are ``cfg.block_rule`` (policy.block_weights): by the
+        request's output limit ("short", the rule for the client's per-user average: a mean over requests), by the
+        tokens it has so far ("young"), or none ("equal": the request with the fewest rows is next). Blocks are
+        consecutive rows from row 0 in the order of the binding (fused/mtp/plan.py Layout: a block's rows on
+        different S-blocks, rows 0 .. 7 filled first)."""
         users = [r for r in self.rows if r is not None]
         if not users:
             return
