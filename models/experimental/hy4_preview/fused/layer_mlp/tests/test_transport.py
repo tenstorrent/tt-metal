@@ -83,7 +83,9 @@ def read_chip(tensor, chip):
 
 
 class Setup:
-    def __init__(self, mesh_device, rung, timing=False, wait_limit=30_000_000, payload=None, pair_sum=False):
+    def __init__(
+        self, mesh_device, rung, timing=False, wait_limit=30_000_000, payload=None, pair_sum=False, split=False
+    ):
         """payload: bytes of x and of a partial (default PAYLOAD: 8 rows; 16 rows: twice that). pair_sum:
         Transport(pair_sum=True)."""
         self.mesh = mesh_device
@@ -109,6 +111,23 @@ class Setup:
             mesh_device, site_set(), self.payload // len(sites), width=self.payload // len(sites) // 2
         )
         self.targets = [sites[k * per : (k + 1) * per] for k in range(parts)]
+        # split (a 16-row payload): F as two 8-row payloads, rows 0..7 on the first site's cores (self.f, half the
+        # bytes a core) and rows 8..15 on the second site's (0..3, 4..7) (Transport.add_reduce(f_split=))
+        self.split, self.f2 = split, None
+        if split:
+            sites2 = [(x, y) for y in range(4, 8) for x in range(4)]
+            shard = self.payload // 2 // len(sites)
+            ttnn.deallocate(self.f)
+            self.f = tp.core_buffer(mesh_device, site_set(), shard, width=shard // 2)
+            self.f2 = tp.core_buffer(mesh_device, sites2, shard, width=shard // 2)
+            self.io, self.desc = self.t.xfer_program(
+                self.source,
+                self.partial,
+                f_split=((sites, tp.address(self.f)), (sites2, tp.address(self.f2))),
+            )
+            self.io = self.io + [self.f, self.f2]
+            self.chips = mesh_device.get_num_devices()
+            return
         self.io, self.desc = self.t.xfer_program(self.source, self.partial, self.targets, tp.address(self.f))
         self.chips = mesh_device.get_num_devices()
 
@@ -138,6 +157,12 @@ class Setup:
         ]
         want = sum(partial[self.topo.chip(c)] for c in self.topo.chips)
         got = self.read_f()
+        if self.split:
+            # the sum as [16, 32] tiles (two 256-value rows a tile here: face 0, face 1; a face's first half is rows
+            # 0..7) -> the two blocks' [8, 32] tiles, block 0's then block 1's
+            p = want.reshape(-1, 2, 2, 128)  # [tile, face, block, 128 values]
+            want = torch.cat((p[:, :, 0].reshape(-1, 256), p[:, :, 1].reshape(-1, 256)))
+            got = torch.cat((got, read_chip(self.f2, self.topo.chip(self.topo.root)).reshape(-1, 256)))
         diff = int((got != want).sum())
         logger.info(
             f"HY4_MK8 xfer {label}: {len(self.topo.chips)} chips, x bit-equal on {len(self.topo.chips) - len(wrong_x)} of "

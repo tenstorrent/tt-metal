@@ -375,10 +375,15 @@ class Transport:
             )
             assert op == k
 
-    def add_reduce(self, desc, coord, f_targets=None, f_address=0):
+    def add_reduce(self, desc, coord, f_targets=None, f_address=0, f_split=None):
         """Append the reduce cores' kernels and buffers of a head. The root's write F to ``f_targets``: per reduce
         core the logical cores that take its part in equal pieces, at ``f_address`` on each (one address, or a list
-        with one per reduce core: parts that go to different buffers)."""
+        with one per reduce core: parts that go to different buffers).
+        f_split (a payload of [16, 32] row tiles: 16 token rows): ((cores of block 0, address), (cores of block 1,
+        address)): the root writes F as TWO 8-row payloads of [8, 32] row tiles, rows 0..7 to the first core list
+        and rows 8..15 to the second (each list in payload order, equal shares: the layer's two sites, 6,144 B a
+        core with 16 cores), every tile's four half faces by a write of their own (kernels/reduce_dm.cpp
+        HY4L_F_SPLIT). In place of f_targets / f_address."""
         coord = tuple(coord)
         topo = self.topo
         assert topo.is_head(coord)
@@ -419,8 +424,22 @@ class Transport:
             cbs.append(scratch(CB_SUM))
         ct = [CB_S1, CB_SUM, CB_S2, CB_F, self.tiles, n1, n2, int(root)]
         rt = ttnn.RuntimeArgs()
+        split = root and f_split is not None
+        if split:
+            (cores0, address0), (cores1, address1) = f_split
+            part_tiles = self.part_bytes // 1024  # [16, 32] row tiles of a part
+            assert len(cores0) == len(cores1) and (self.payload_bytes // 1024) % len(cores0) == 0
+            shard = self.payload_bytes // 1024 // len(cores0)  # [8, 32] tiles of a block a target core holds
         for k, (x, y) in enumerate(cores):
-            if root:
+            if split:
+                first = k * part_tiles
+                mine = range(first // shard, (first + part_tiles - 1) // shard + 1)
+                rt[x][y] = (
+                    [part_tiles, shard, first, int(address0), int(address1)]
+                    + [self.noc_word(tuple(cores0[j])) for j in mine]
+                    + [self.noc_word(tuple(cores1[j])) for j in mine]
+                )
+            elif root:
                 targets = list(f_targets[k]) if f_targets else []
                 piece = self.part_bytes // len(targets) if targets else 0
                 assert not targets or piece * len(targets) == self.part_bytes
@@ -440,7 +459,7 @@ class Transport:
                 core_ranges=crs,
                 compile_time_args=ct,
                 runtime_args=rt,
-                defines=self.defines,
+                defines=self.defines + ([("HY4L_F_SPLIT", "1")] if split else []),
                 config=ttnn.DataMovementConfigDescriptor(
                     processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1
                 ),
@@ -461,7 +480,7 @@ class Transport:
         desc.kernels = list(desc.kernels) + kernels
 
     # ------------------------------------------------------------------------------------------ the transport alone
-    def xfer_program(self, source, partial, f_targets=None, f_address=0):
+    def xfer_program(self, source, partial, f_targets=None, f_address=0, f_split=None):
         """The MeshProgramDescriptor of the two steps with no compute between them (kernels/xfer_hub.cpp):
         ``source`` (on the root's hub core) is broadcast into every chip's x buffer, and every chip's ``partial`` (on
         its hub core, filled by the host) is summed to the root. Returns (io tensors, descriptor)."""
@@ -491,7 +510,7 @@ class Transport:
                 )
             ]
             if topo.is_head(coord):
-                self.add_reduce(desc, coord, f_targets, f_address)
+                self.add_reduce(desc, coord, f_targets, f_address, f_split=f_split)
             self.add_sender(desc, coord)
             mesh_desc[ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(*coord), ttnn.MeshCoordinate(*coord))] = desc
         return self.io() + [source, partial], mesh_desc

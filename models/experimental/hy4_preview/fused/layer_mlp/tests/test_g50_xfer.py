@@ -31,6 +31,9 @@ galaxy = tt.galaxy
 # cores sum two slots at a time through the FPU (layer_common Transport(pair_sum=True)).
 ROWS = int(os.environ.get("HY4_XFER_ROWS", "8"))
 PAIR_SUM = os.environ.get("HY4_XFER_PAIR_SUM", "0") == "1"
+# HY4_XFER_SPLIT=1 (16 rows): F written as two 8-row payloads, one per site (Transport.add_reduce(f_split=)).
+# HY4_XFER_REDUCE16=1: 16 reduce cores a head (the attention half's count at 16 rows: a part is 12 tiles).
+SPLIT = os.environ.get("HY4_XFER_SPLIT", "0") == "1"
 
 
 def setup(mesh_device, cores, rung, timing=False):
@@ -38,7 +41,7 @@ def setup(mesh_device, cores, rung, timing=False):
     if ROWS == 16:
         assert cores == 8
         tt.REDUCE = list(REDUCE16)
-    return tt.Setup(mesh_device, rung, timing=timing, payload=tt.PAYLOAD * ROWS // 8, pair_sum=PAIR_SUM)
+    return tt.Setup(mesh_device, rung, timing=timing, payload=tt.PAYLOAD * ROWS // 8, pair_sum=PAIR_SUM, split=SPLIT)
 
 
 @galaxy
