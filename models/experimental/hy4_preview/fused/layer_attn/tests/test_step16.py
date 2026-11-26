@@ -300,35 +300,44 @@ def test_alternation(mesh_device, rung):
         f"(again, turn 0, turn 1) {d16} of {f16[0].numel()}; 8-row steps (turns 1, 2) {d8} of {f8[0].numel()}"
     )
 
-    def pair():
-        a8.run_p1()
-        a8.run_p2()
-        a16.run_p1()
-        a16.run_p2()
+    def pair(first, second):
+        def run_pair():
+            for a in (first, second):
+                a.run_p1()
+                a.run_p2()
 
+        return run_pair
+
+    # The two sets share the first site's F tensor (F at 16 rows is two 8-row payloads, rows 0..7 where the 8-row
+    # set's F is), so after a trace the first site holds the F of the step that ran LAST: the trace is run in both
+    # orders, and each order's last step is the one whose F is compared whole (of the 16-row step that ran first,
+    # rows 8..15, which the 8-row step does not write).
     replays = int(os.environ.get("HY4_ATTN_REPLAYS", "20")) if chips is None else 0
-    t8, t16 = [], []
-    trace_id = None
-    if replays:
+    t8, t16, t16_high = [], [], []
+    for order in ((a8, a16), (a16, a8)) if replays else ():
         # (a capture records the programs and launches nothing: the senders' counts of closed hand-overs say so)
-        trace_id, _ = tracing.capture(mesh_device, pair)
-    try:
-        for _ in range(replays):
-            ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=True)
-            ttnn.synchronize_device(mesh_device)
-            case8.launches += 1
-            case16.launches += 1
-            t8.append(differ(read_f(case8), f8[0]))
-            t16.append(differ(read_f(case16), f16[0]))
-    finally:
-        if trace_id is not None:
+        trace_id, _ = tracing.capture(mesh_device, pair(*order))
+        try:
+            for _ in range(replays):
+                ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=True)
+                ttnn.synchronize_device(mesh_device)
+                case8.launches += 1
+                case16.launches += 1
+                if order[1] is a16:
+                    t16.append(differ(read_f(case16), f16[0]))
+                else:
+                    t8.append(differ(read_f(case8), f8[0]))
+                    t16_high.append(differ(read_f(case16)[8:], f16[0][8:]))
+        finally:
             ttnn.release_trace(mesh_device, trace_id)
     status = {**a8.status(), **a16.status()}
     logger.info(
-        f"HY4_MK8A alternation {rung}: [8-row step, 16-row step] as one trace, {replays} replays: replays whose 8-row F "
-        f"differs from the untraced one {sum(1 for d in t8 if d)}, whose 16-row F differs {sum(1 for d in t16 if d)}; "
-        f"words after the replays: {status or 'at rest'}"
+        f"HY4_MK8A alternation {rung}: [8-row step, 16-row step] and [16-row step, 8-row step] as one trace each, "
+        f"{replays} replays: replays whose 16-row F (it ran last) differs from the untraced one "
+        f"{sum(1 for d in t16 if d)}; whose 8-row F (it ran last) differs {sum(1 for d in t8 if d)}, whose 16-row "
+        f"rows 8..15 before it differ {sum(1 for d in t16_high if d)}; words after the replays: {status or 'at rest'}"
     )
+    t16 = t16 + t16_high
     if replays:
         check_p2(case16, "all", f"alternation {rung} after the traced replays: 16 rows")
     for case in (case8, case16):
