@@ -52,7 +52,7 @@ void py_module_types(nb::module_& m) {
     nb::class_<ttml::core::distributed::SocketManager>(py_distributed, "SocketManager");
     // Expose SocketType enum (not exposed by ttnn)
     ttml::nanobind::util::export_enum<ttnn::distributed::SocketType>(py_distributed);
-    // Expose multihost DistributedContext under core.distributed as a non-owning type (not exposed by ttnn)
+    // Expose multihost DistributedContext under core.distributed (ttnn binds free functions only, not the class)
     nb::class_<tt::tt_metal::distributed::multihost::DistributedContext>(py_distributed, "DistributedContext");
 
     // TTProfiler binding
@@ -331,7 +331,9 @@ void py_module(nb::module_& m) {
         py_dist_ctx.def("size", [](DistributedContext& self) { return *self.size(); });
         py_dist_ctx.def("rank", [](DistributedContext& self) { return *self.rank(); });
         // The collectives below block until every rank of the context joins, so they release the GIL like send and
-        // recv do: other Python threads of this process keep running meanwhile.
+        // recv do: other Python threads of this process keep running meanwhile. Two threads must still not run
+        // collectives, or make sub-contexts or duplicates, on one context at the same time; a second thread needs a
+        // duplicate() of its own, made beforehand.
         py_dist_ctx.def("barrier", [](DistributedContext& self) {
             nb::gil_scoped_release release;
             self.barrier();
