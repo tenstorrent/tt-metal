@@ -1,0 +1,55 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""One speculative pass with the host as the relay (spec_model.SpecDecodeModel; k = 1 first): the verify pass of the
+plan's blocks, the accept walk, then the MTP layer's pass over the same rows, whose output at each block's anchor row
+is the conversation's draft for the next pass. Host only; the model, the binding and the block input are arguments,
+so the same loop runs on the board and on the host test's models.
+
+    blocks       ``step(plan, want_logits=) -> ids [, logits]``            (blocks.Blocks)
+    model        ``read_hidden() -> [rows, hidden]`` of the last verify pass; ``draft_pass(x, visible) -> ids``
+    block_input  ``(hidden [R, hidden], tokens [R], positions [R]) -> x [R, hidden]``   (layer_model.BlockInput)
+
+What the device will do itself later, and where it is here: the accept walk (plan.verify), the block input (the
+host computes it from the hidden it reads back), the relay of the next pass's tokens and positions (the plan).
+"""
+
+from __future__ import annotations
+
+import torch
+
+from models.experimental.hy4_preview.fused.mtp import plan as P
+
+WINDOW = 2048  # entries of the MTP layer a row sees: the newest ones (the layer's top-k)
+
+
+def spec_pass(blocks, model, block_input, layout, convs, limits=None, stop=(), want_logits=False, start=None):
+    """convs[g]: group g's conversation (None: idle). start[g]: the first position of the conversation the MTP
+    layer has an entry for (default 0: its passes ran from the conversation's start).
+    Returns (plan, ids, logits or None, {group: Verdict}, drafts): every conversation stands behind its committed
+    tokens, with one draft when its next token is the model's to choose."""
+    plan = P.plan_pass(layout, convs)
+    out = blocks.step(plan, want_logits=want_logits)
+    ids, logits = out if want_logits else (out, None)
+    verdicts = P.verify_pass(plan, convs, ids, limits, stop)
+    hidden = model.read_hidden()
+    x = torch.zeros(len(plan.rows), hidden.shape[-1])
+    visible, anchors = [None] * len(plan.rows), {}
+    for g, v in verdicts.items():
+        first, n = plan.blocks[g]
+        lo = 0 if start is None else start[g]
+        for j in range(n):
+            # every row of the block appends the layer's entry at its position; a row above the committed ones
+            # leaves a stale entry there, which the next pass's row at that position writes again
+            q = v.position + j
+            visible[first + j] = (max(lo, q - WINDOW + 1), q)
+        if v.fill:
+            rows = [first + j for j, _, _ in v.fill]
+            x[rows] = block_input(hidden[rows], [t for _, _, t in v.fill], [q for _, q, _ in v.fill]).float()
+            anchors[g] = rows[-1]
+    drafts = model.draft_pass(x, visible)
+    for g, v in verdicts.items():
+        conv = convs[g]
+        if g in anchors and not conv.forced and not v.stopped:
+            conv.drafts = (int(drafts[anchors[g]]),)
+    return plan, ids, logits, verdicts, drafts

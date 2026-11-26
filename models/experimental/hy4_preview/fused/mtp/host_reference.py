@@ -1,0 +1,287 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""reference/mtp.py on recorded sequences, fp32, host only: what the MTP layer on the device (layer_model.py) is fed
+and compared with (MTP.md 4e step 3).
+
+A recording (goal50/mtp/gen_rec.py) holds ``input_ids`` [S + 1], ``prompt_len`` and ``hidden`` [S, 6144], the
+backbone's final normed hidden of every position. Per recording this writes <out>/<name>.pt:
+
+    x        [S, 6144] BF16   the block's input of every position: eh_proj(cat(enorm(emb(x_{q+1})), hnorm(h_q)))
+    out      [S, 6144] BF16   the layer's output of every position (the first pass over the whole sequence)
+    d1       [S]              greedy(lm_head(out)): draft 1 after every position; margin1 [S]: its top-1 margin
+    anchors  [A]              the positions N - 1 .. S - depth - 1
+    drafts   [A, depth]       vLLM's proposal after each anchor (reference/mtp.py draft)
+    step_out [depth, A, 6144] BF16   the outputs behind them (step_out[0] = out[anchors])
+    accepted [A]              leading drafts equal to the recorded tokens
+
+Above ``index_topk`` (2048) positions the layer's own DSA indexer selects each row's keys (``SelMTP``, as the
+acceptance study replayed its long recording: reference/indexer.py's keys, queries and scores with the layer's
+indexer weights, a draft row's entries competing with the cached ones).
+
+    python -m models.experimental.hy4_preview.fused.mtp.host_reference --out <dir> C=<seq.pt> E=<seq.pt> ...
+
+``--formats device``: the HOST CONTROL of the device run: the same computation with the values the fused layer
+computes with where a host model of the format exists (fused/model tests/test_control_rows.py): the block input,
+the two norms' outputs, the attention's output and the layer's output rounded to BF16, the cache rows through the
+pack that rounds to nearest (4 power-of-two scales a row, e4m3; BF16 RoPE part), the routed experts as ONE BFP4
+term, the shared expert as two. Not modelled: the projections' BFP8 streams and fidelity, the index keys' BFP8,
+the BF16 scores of the selection, the merge chain's rounding. With ``--compare <dir>`` it prints, per recording,
+its drafts against the fp32 files of that directory: what the formats alone cost.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import time
+
+import torch
+import torch.nn.functional as F
+
+from models.experimental.hy4_preview.reference import hf_harness
+from models.experimental.hy4_preview.reference import mtp as M
+from models.experimental.hy4_preview.reference.attention import rope_pairing
+
+
+class SelMTP(M.Hy4MTP):
+    """reference/mtp.py's layer with its own indexer run where a row sees more than index_topk entries. The index key
+    rides behind the latent in the cache row, so fill / step / draft are the base class's."""
+
+    rows_per_chunk = 192
+
+    def _check_length(self, length: int) -> None:
+        return  # the selection is made here
+
+    def latent(self, x, positions):
+        a, q_resid, latent, cos, sin = super().latent(x, positions)
+        return a, q_resid, torch.cat([latent, self.indexer.keys(a, cos, sin)], dim=-1), cos, sin
+
+    def attend(self, a, q_resid, cos, sin, cache_latent, visible, extra=()):
+        out = []
+        for lo in range(0, a.shape[0], self.rows_per_chunk):
+            s = slice(lo, lo + self.rows_per_chunk)
+            out.append(self._attend(a[s], q_resid[s], cos[s], sin[s], cache_latent, visible[s], [e[s] for e in extra]))
+        return torch.cat(out, dim=0)
+
+    def _attend(self, a, q_resid, cos, sin, cache_latent, visible, extra):
+        attn, c = self.self_attn, self.self_attn.cfg
+        W = c.kv_lora_rank + c.qk_rope_head_dim
+        R, P, E = a.shape[0], cache_latent.shape[0], len(extra)
+        allowed = torch.arange(P)[None, :] < visible[:, None]
+        extra_allowed = torch.ones(R, E, dtype=torch.bool)
+        topk = self.cfg.decoder.index_topk
+        if int(allowed.sum(1).max()) + E > topk:
+            iq = self.indexer.queries(q_resid, cos, sin)  # [R, heads, 128]
+            w = self.indexer.head_weights(a)  # [R, heads]
+            scores = self.indexer.scores(iq, w, cache_latent[:, W:]).masked_fill(~allowed, float("-inf"))
+            if E:
+                ek = torch.stack([e[:, W:] for e in extra], dim=1).float()
+                per_head = F.relu(torch.einsum("rhd,red->rhe", iq.float(), ek))
+                scores = torch.cat([scores, torch.einsum("rh,rhe->re", w, per_head)], dim=-1)
+            picks = scores.topk(min(topk, scores.shape[-1]), dim=-1).indices
+            selected = torch.zeros_like(scores, dtype=torch.bool).scatter_(1, picks, True)
+            allowed, extra_allowed = selected[:, :P] & allowed, selected[:, P:]
+        q = attn.queries(q_resid, cos, sin)
+        keys, values = attn.keys_values(*cache_latent[:, :W].split([c.kv_lora_rank, c.qk_rope_head_dim], dim=-1))
+        logits = torch.matmul(q, keys.transpose(-1, -2)) * c.scaling
+        low = torch.finfo(logits.dtype).min
+        parts, extra_values = [logits.masked_fill(~allowed[None], low)], []
+        for i, latent in enumerate(extra):
+            k, v = attn.keys_values(*latent[:, :W].split([c.kv_lora_rank, c.qk_rope_head_dim], dim=-1))
+            e = (q * k).sum(-1, keepdim=True) * c.scaling
+            parts.append(e.masked_fill(~extra_allowed[None, :, i : i + 1], low))
+            extra_values.append(v)
+        parts.append(attn.learnable_sink_param.to(logits.dtype).reshape(-1, 1, 1).expand(-1, R, -1))
+        combined = torch.cat(parts, dim=-1)
+        probs = F.softmax(combined - combined.max(dim=-1, keepdim=True).values, dim=-1)
+        out = torch.matmul(probs[..., :P], values)
+        for i, v in enumerate(extra_values):
+            out = out + probs[..., P + i : P + i + 1] * v
+        out = out.transpose(0, 1).reshape(R, -1)
+        return F.linear(out * attn.gate(a), attn.o_proj)
+
+
+class DeviceFormats(SelMTP):
+    """SelMTP with the device's value formats (the module's text)."""
+
+    @staticmethod
+    def bf16(v):
+        return v.to(torch.bfloat16).float()
+
+    def convert_experts(self, threads=16):
+        from concurrent.futures import ThreadPoolExecutor
+
+        from models.experimental.hy4_preview.fused.model.tests.test_control_rows import expert_value
+
+        mlp = self.mlp
+        I = mlp.cfg.intermediate_size
+
+        def one(e):
+            gu, dn = expert_value(mlp.gate_up_proj.data[e].float(), mlp.down_proj.data[e].float(), "b4")
+            mlp.gate_up_proj.data[e], mlp.down_proj.data[e] = gu, dn
+
+        with ThreadPoolExecutor(threads) as pool:
+            list(pool.map(one, range(mlp.cfg.num_experts)))
+        sh = mlp.shared
+        gu, dn = expert_value(torch.cat((sh.gate_proj.data, sh.up_proj.data), dim=0).float(), sh.down_proj.data.float(), "b4+b4")
+        sh.gate_proj.data, sh.up_proj.data, sh.down_proj.data = gu[: gu.shape[0] // 2], gu[gu.shape[0] // 2 :], dn
+        assert I * mlp.cfg.n_shared_experts == gu.shape[0] // 2
+
+    # "table": the block input in the form proposed for the device (goal50/draft/CHANGES.md section 3): the embedding
+    # half a BF16 table row T[t] = E enorm(emb[t]), the hidden half H' h (hnorm's weight folded into H, the sum BF16)
+    # times the row's scalar r = rsqrt(mean(h^2) + eps), added in fp32 on the root
+    input_form = "x"
+    r_const = None
+
+    def project(self, hidden, embeds, positions):
+        if self.input_form == "x":
+            return self.bf16(super().project(hidden, embeds, positions))
+        from models.experimental.hy4_preview.reference.attention import rms_norm
+
+        C, eps = hidden.shape[-1], self.cfg.norm_eps
+        embeds = torch.where((positions == 0)[:, None], torch.zeros_like(embeds), embeds)
+        table = self.bf16(F.linear(rms_norm(embeds.float(), self.enorm, eps), self.eh_proj[:, :C]))
+        h = hidden.float()
+        r = torch.rsqrt(h.pow(2).mean(-1, keepdim=True) + eps)
+        if self.input_form == "table-const":
+            # ONE scalar for every row in place of the row's 1 / RMS (r_const: the mean over the recordings' rows):
+            # the device then needs no per-row statistic, the scalar is folded into H'
+            r = torch.full_like(r, self.r_const)
+        return table + r * self.bf16(F.linear(h, self.eh_proj[:, C:] * self.hnorm))
+
+    def latent(self, x, positions):
+        from models.experimental.hy4_preview.fused.model.tests.test_control_rows import store
+        from models.experimental.hy4_preview.reference.attention import rms_norm, rope_cos_sin
+
+        a = self.bf16(rms_norm(x, self.input_layernorm, self.cfg.decoder.norm_eps))
+        cos, sin = rope_cos_sin(positions, self.self_attn.cfg)
+        q_resid, k_pass, k_rope = self.self_attn.latent(a, cos, sin)
+        row = store(torch.cat([k_pass, k_rope], dim=-1).float(), "near")
+        return a, q_resid, torch.cat([row, self.indexer.keys(a, cos, sin)], dim=-1), cos, sin
+
+    def finish(self, x, attn_out, record=None):
+        from models.experimental.hy4_preview.reference.attention import rms_norm
+
+        a = x + self.bf16(attn_out)
+        m_in = self.bf16(rms_norm(a, self.post_attention_layernorm, self.cfg.decoder.norm_eps))
+        weights, indices = self.mlp.route(m_in)
+        m = self.mlp.routed(m_in, self.mlp.dense_weights(weights, indices).to(m_in.dtype)) + self.mlp.shared(m_in)
+        if record is not None:
+            record.update(mlp_in=m_in, router_weights=weights, router_indices=indices)
+        return self.bf16(rms_norm(a + self.bf16(m), self.final_layernorm, self.cfg.norm_eps))
+
+
+def top_margin(out, head, chunk=256):
+    """(greedy ids [R], top-1 margin [R]) of lm_head(out)."""
+    ids, margins = [], []
+    for lo in range(0, out.shape[0], chunk):
+        top = F.linear(out[lo : lo + chunk].float(), head).topk(2, dim=-1)
+        ids.append(top.indices[:, 0])
+        margins.append(top.values[:, 0] - top.values[:, 1])
+    return torch.cat(ids), torch.cat(margins)
+
+
+def run(layer, emb, head, seq, depth=3, dtype=torch.bfloat16):
+    """seq: a recording (its file's path, or the dict). dtype: what the row tensors are kept as."""
+    if not isinstance(seq, dict):
+        seq = torch.load(seq, weights_only=False)
+    assert seq.get("rope_pairing") == rope_pairing() == "interleaved", (seq.get("rope_pairing"), rope_pairing())
+    ids, N = seq["input_ids"], seq["prompt_len"]
+    hidden = seq["hidden"].float()
+    S = hidden.shape[0]
+    assert ids.numel() == S + 1
+    nxt = ids[1 : S + 1]
+    with torch.no_grad():
+        x = layer.project(hidden, emb[nxt].float(), torch.arange(S))
+        anchors = torch.arange(N - 1, S - depth)
+        rec = []
+        drafts, step_out = M.draft(layer, emb, head, hidden, nxt, depth, anchors, rec)
+        out = layer.fill(hidden, emb[nxt].float())[0]
+        assert torch.equal(out[anchors], step_out[0])
+        d1, margin1 = top_margin(out, head)
+    assert torch.equal(d1[anchors], drafts[:, 0])
+    return {
+        "input_ids": ids,
+        "prompt_len": N,
+        "x": x.to(dtype),
+        "out": out.to(dtype),
+        "d1": d1,
+        "margin1": margin1,
+        "anchors": anchors,
+        "drafts": drafts,
+        "step_out": step_out.to(dtype),
+        "accepted": M.accepted_lengths(drafts, ids, anchors),
+        "router": rec[0]["router_indices"],  # [S, 8]: the layer's own router on the first pass
+    }
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--depth", type=int, default=3)
+    ap.add_argument("--threads", type=int, default=16)
+    ap.add_argument("--formats", default="fp32", choices=("fp32", "device", "device-table", "device-table-const"))
+    ap.add_argument("--compare", default=None, help="a directory of fp32 files: the drafts of this run against them")
+    ap.add_argument("recordings", nargs="+", help="<name>=<seq.pt>")
+    args = ap.parse_args()
+    torch.set_num_threads(args.threads)
+    os.makedirs(args.out, exist_ok=True)
+    t0 = time.perf_counter()
+    layer = (SelMTP if args.formats == "fp32" else DeviceFormats).from_checkpoint()
+    if args.formats != "fp32":
+        layer.input_form = {"device": "x", "device-table": "table", "device-table-const": "table-const"}[args.formats]
+        if layer.input_form == "table-const":
+            rs = []
+            for item in args.recordings:
+                h = torch.load(item.split("=", 1)[1], weights_only=False)["hidden"].float()
+                rs.append(torch.rsqrt(h.pow(2).mean(-1) + layer.cfg.norm_eps))
+            rs = torch.cat(rs)
+            layer.r_const = float(rs.mean())
+            print(
+                f"HY4_G50D control: 1 / RMS of the final normed hidden over {rs.numel()} rows: mean {float(rs.mean()):.5f}, "
+                f"std {float(rs.std()):.5f}, min {float(rs.min()):.5f}, max {float(rs.max()):.5f}; the mean is used for every row",
+                flush=True,
+            )
+        t1 = time.perf_counter()
+        layer.convert_experts(args.threads)
+        print(f"HY4_G50D control: the experts as BFP4 terms in {time.perf_counter() - t1:.0f} s", flush=True)
+    emb, head = hf_harness.checkpoint_tensors(["model.embed_tokens.weight", "lm_head.weight"], None, None)
+    head = head.float()
+    print(f"HY4_G50D reference: the layer, the embedding and the head loaded in {time.perf_counter() - t0:.0f} s", flush=True)
+    for item in args.recordings:
+        name, path = item.split("=", 1)
+        t1 = time.perf_counter()
+        res = run(layer, emb, head, path, args.depth)
+        torch.save(res, os.path.join(args.out, f"{name}.pt"))
+        a = res["accepted"]
+        print(
+            f"HY4_G50D reference {name}: {res['x'].shape[0]} positions, {a.numel()} anchors, accepted >= 1, 2, 3 on "
+            f"{[round(float((a >= j).float().mean()), 3) for j in (1, 2, 3)]} ({time.perf_counter() - t1:.0f} s)",
+            flush=True,
+        )
+        if args.compare:
+            ref = torch.load(os.path.join(args.compare, f"{name}.pt"), weights_only=False)
+            N, S = ref["prompt_len"], ref["d1"].numel()
+            same = res["d1"] == ref["d1"]
+            wrong = (~same).nonzero().flatten()
+            margin = ref["margin1"]
+            bins = [(0, 0.5), (0.5, 2), (2, 5), (5, 1e9)]
+            by = [(int(((margin >= lo) & (margin < hi) & same).sum()), int(((margin >= lo) & (margin < hi)).sum())) for lo, hi in bins]
+            eq = [int((res["drafts"][:, : j + 1] == ref["drafts"][:, : j + 1]).all(dim=1).sum()) for j in range(args.depth)]
+            pccs = torch.nn.functional.cosine_similarity(
+                res["out"].float() - res["out"].float().mean(-1, keepdim=True), ref["out"].float() - ref["out"].float().mean(-1, keepdim=True), dim=-1
+            )
+            A = lambda acc: [round(float(acc.clamp(max=j).float().mean()), 3) for j in range(1, args.depth + 1)]
+            print(
+                f"HY4_G50D control {name} [{args.formats}] against fp32: draft 1 equal on {int(same.sum())} of {S} positions "
+                f"({int(same[N - 1 :].sum())} of {S - N + 1} decode rows); by the fp32 top-1 margin (below 0.5, 0.5 to 2, 2 to 5, above 5) "
+                f"{by}; the largest fp32 margin where they differ {float(margin[wrong].max()) if wrong.numel() else 0.0:.3f}; drafts "
+                f"1 / 1-2 / 1-3 equal at {eq} of {ref['anchors'].numel()} anchors; A_1 / A_2 / A_3 {A(res['accepted'])} against fp32 "
+                f"{A(ref['accepted'])}; the layer's output pcc min {float(pccs.min()):.5f} mean {float(pccs.mean()):.5f}",
+                flush=True,
+            )
+
+
+if __name__ == "__main__":
+    main()
