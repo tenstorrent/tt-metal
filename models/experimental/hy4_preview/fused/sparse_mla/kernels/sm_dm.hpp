@@ -72,21 +72,32 @@ inline __attribute__((always_inline)) void apply_row_mask(uint32_t* counts) {
 // this chip's index. The rows a
 // token row attends to on this chip are then sm::row_range (sm_common.hpp): nothing is read from the selection
 // table. `scratch`: 64 bytes of L1. Every kernel of the op computes the same counts from the same two pages.
+// 16 users (16 token rows): the positions page's 16 words are all positions, the starts page holds token row u's
+// start in word u, and each page is read WHOLE into a 64-byte word of its own: `scratch` is then 128 bytes.
 template <uint32_t USERS>
 inline __attribute__((always_inline)) void read_ranges(uint32_t scratch, uint32_t* counts, uint32_t* firsts) {
-    static_assert(USERS <= 8, "the range form reads its two pages of 8 words into 64 bytes");
+    static_assert(USERS <= 8 || USERS == 16, "the range form: two half pages of 8 words, or two pages of 16");
+    constexpr uint32_t STARTS = USERS <= 8 ? 8 : 16;  // the scratch word of token row 0's start
     volatile tt_l1_ptr uint32_t* page = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch);
-    noc_async_read(
-        get_noc_addr_from_bank_id<true>(0, get_common_arg_val<uint32_t>(SM_RANGES)), scratch, USERS * sizeof(uint32_t));
-    noc_async_read(
-        get_noc_addr_from_bank_id<true>(0, get_common_arg_val<uint32_t>(SM_RANGES + 1) + 32),
-        scratch + 32,
-        USERS * sizeof(uint32_t));
+    if constexpr (USERS <= 8) {
+        noc_async_read(
+            get_noc_addr_from_bank_id<true>(0, get_common_arg_val<uint32_t>(SM_RANGES)),
+            scratch,
+            USERS * sizeof(uint32_t));
+        noc_async_read(
+            get_noc_addr_from_bank_id<true>(0, get_common_arg_val<uint32_t>(SM_RANGES + 1) + 32),
+            scratch + 32,
+            USERS * sizeof(uint32_t));
+    } else {
+        noc_async_read(get_noc_addr_from_bank_id<true>(0, get_common_arg_val<uint32_t>(SM_RANGES)), scratch, 64);
+        noc_async_read(
+            get_noc_addr_from_bank_id<true>(0, get_common_arg_val<uint32_t>(SM_RANGES + 1)), scratch + 64, 64);
+    }
     noc_async_read_barrier();
     invalidate_l1_cache();
     const uint32_t chip = get_common_arg_val<uint32_t>(SM_RANGES + 2);
     for (uint32_t u = 0; u < USERS; ++u) {
-        const Range r = row_range(page[u], page[8 + u], chip, COUNT_CAP);
+        const Range r = row_range(page[u], page[STARTS + u], chip, COUNT_CAP);
         counts[u] = clamp_count(r.n);
         if (firsts != nullptr) {
             firsts[u] = r.first;

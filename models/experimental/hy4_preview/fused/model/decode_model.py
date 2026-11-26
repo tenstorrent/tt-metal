@@ -260,6 +260,7 @@ class DecodeModel:
                 append=append,
                 **({} if latent_scale is None else {"latent_scale": float(latent_scale)}),
                 **({"reader_frames": True} if self.tables else {}),
+                **self._attn_fast16(),
             ),
             mlp_split=mlp_split,
             moe_defines=self._shared_defines() if expert_order == "shared" else (),
@@ -386,7 +387,7 @@ class DecodeModel:
         if self.mtp:
             self.mtp_state = st.layers[self.layers]
             assert len(st.layers) == self.layers + 1 and not self.mtp_state.full
-            self.draft_head = EF.EndsHead(st, self.mtp_sites()["head"], stream, K=1)
+            self.draft_head = EF.EndsHead(st, self.mtp_sites()["head"], stream, K=1, **r16)
             self.draft_ids = EF.id_tensor(mesh_device)
         ttnn.synchronize_device(mesh_device)
         if zero and self.own_stores:
@@ -409,6 +410,16 @@ class DecodeModel:
             f"{', the MTP layer as layer ' + str(self.layers) if self.mtp else ''}, built in {time.perf_counter() - t0:.0f} s; "
             f"L1 tensors {st.l1_bytes()} B per core"
         )
+
+    def _attn_fast16(self) -> dict:
+        """16 rows: the projection groups' switches that the Stack leaves off on a 16-row layout until they have run
+        there (program.py: "pass them in attn_kwargs"), by name in HY4_R16_ATTN_FAST (a comma list of proj_ring,
+        act_unicast, post_unicast; default none): for the runs that prove and measure them."""
+        names = [v for v in os.environ.get("HY4_R16_ATTN_FAST", "").split(",") if v]
+        assert self.rows != ROWS or not names, "HY4_R16_ATTN_FAST: DecodeModel(rows=16)"
+        known = {"proj_ring": "all", "act_unicast": True, "post_unicast": True}
+        assert all(n in known for n in names), names
+        return {n: known[n] for n in names}
 
     # ------------------------------------------------------------------------------------------ weights
     def _load(self):
@@ -821,10 +832,13 @@ class DecodeModel:
         st, mesh = self.st, self.mesh
         if self.programs is None:
             if self.mtp:  # (the Stack holds one more layer: the verify pass is the backbone's)
+                of = (
+                    (lambda state: st.layer_programs(state, post=True))
+                    if self.rows == ROWS
+                    else (lambda state: st.layer_programs16(state, post=True, mlp_post=True))
+                )
                 self.programs = [
-                    (f"{name}[{state.key}]", io, desc)
-                    for state in st.layers[: self.layers]
-                    for name, io, desc in st.layer_programs(state, post=True)
+                    (f"{name}[{state.key}]", io, desc) for state in st.layers[: self.layers] for name, io, desc in of(state)
                 ]
             elif self.rows != ROWS:
                 self.programs = st.step_programs16(first_post=True)
@@ -1003,9 +1017,10 @@ class DecodeModel:
         self.draft_chain = chain or ("rows" if self.draft_ranges else "last")
         assert self.draft_chain in ("rows", "last") and (self.draft_chain == "last" or self.draft_ranges), chain
         if self.draft_ranges:
-            a = self.st._set_of(self.mtp_state)
+            a = self._draft_set()
             self.draft_starts_page = a.page16([0] * self.rows, starts=True)
-            self.draft_idle = a.page16([IDLE] * self.rows + [0] * self.rows)  # (a positions page on which no row appends)
+            # (a positions page on which no row appends)
+            self.draft_idle = a.page16([IDLE] * self.rows + [0] * (16 - self.rows))
         self.draft_steps = [self._new_draft_step() for _ in range(int(steps))]
         if self.draft_steps:
             self._write_step_rows({})
@@ -1016,7 +1031,7 @@ class DecodeModel:
         from models.experimental.hy4_preview.fused.layer_attn import program as A
         from models.experimental.hy4_preview.fused.layer_common import transport as tp
 
-        mesh, a = self.mesh, self.st._set_of(self.mtp_state)
+        mesh, a = self.mesh, self._draft_set()
         dram = lambda shape, dtype, layout: ttnn.from_torch(
             torch.zeros(shape, dtype=torch.float32 if dtype == ttnn.bfloat16 else torch.int32),
             dtype=dtype,
@@ -1043,16 +1058,28 @@ class DecodeModel:
             # kernel in the step's IN program. No L1 tensor of a step is then written by the host.
             targets = dict(rope=step["rope"], positions=step["positions"], cs=step["cs"], step=None)
             step["sin"] = EF.StepInputs(
-                mesh, A.QUERY_HUB, targets, self.max_positions, chips=list(self.st.topo.chips), table=self.sin.table
+                mesh,
+                A.QUERY_HUB,
+                targets,
+                self.max_positions,
+                chips=list(self.st.topo.chips),
+                table=self.sin.table,
+                **({} if self.rows == ROWS else {"rows": self.rows}),
             )
         return step
+
+    def _draft_set(self):
+        """The AttnLayer (program set) the MTP layer's P1 and P2 are built with: the Stack's 8-row set, or (16 rows)
+        its 16-row set."""
+        st = self.st
+        return st._set_of(self.mtp_state) if self.rows == ROWS else st._set16_of(self.mtp_state)
 
     @contextlib.contextmanager
     def _as_step(self, step, positions=None):
         """The MTP layer's program set with a draft step's tensors in place of the pass's: the AttnLayer takes
         ``positions``, ``cs`` and ``rope`` from its attributes whenever it writes them or builds a descriptor, the
         Stack the layer's selection table from the LayerState."""
-        a, state = self.st._set_of(self.mtp_state), self.mtp_state
+        a, state = self._draft_set(), self.mtp_state
         keep = (a.rope, a.cs, a.positions, state.sel)
         a.rope, a.cs, state.sel = step["rope"], step["cs"], step["sel"]
         a.positions = step["positions"] if positions is None else positions
@@ -1132,7 +1159,8 @@ class DecodeModel:
         if starts == self._starts_page:
             return
         assert all(0 <= v < self.max_positions for v in starts), starts
-        page = torch.tensor([0] * 8 + starts, dtype=torch.int32).reshape(1, 1, 1, 16)
+        # (8 rows: the starts in words 8..15; 16 rows: in words 0..15: AttnLayer.page16(starts=True))
+        page = torch.tensor([0] * (16 - self.rows) + starts, dtype=torch.int32).reshape(1, 1, 1, 16)
         host = ttnn.from_torch(
             page, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh)
         )
@@ -1166,14 +1194,14 @@ class DecodeModel:
         """The 8 rows' drafts of the last pass (set_draft_input): row r's is its greedy id of the token two
         positions behind its own; of use for the anchor row of a block (the last row whose token was right)."""
         assert self.draft_block is not None
-        return EF.read_ids(self.draft_ids, chip=self.root)
+        return EF.read_ids(self.draft_ids, chip=self.root, rows=self.rows)
 
     def read_draft_steps(self) -> list:
         """Per draft step the 8 rows' ids: step i's id of a row that ran it (set_step_rows) is the draft of the
         token 2 + i positions behind the row's own; None for a row that did not run it."""
         out = []
         for step, live in zip(self.draft_steps, self._step_live):
-            ids = EF.read_ids(step["ids"], chip=self.root) if live else [None] * self.rows
+            ids = EF.read_ids(step["ids"], chip=self.root, rows=self.rows) if live else [None] * self.rows
             out.append([ids[r] if r in live else None for r in range(self.rows)])
         return out
 
@@ -1270,12 +1298,16 @@ class DecodeModel:
         them. Its P1 is built to FETCH its site's entry (not to read it from the site chain's arena range: programs
         that are not an MLP program lie between layer N - 1's and this P1)."""
         st, state = self.st, self.mtp_state
-        a = st._set_of(state)
+        a = self._draft_set()
         chain, a.site_chain = a.site_chain, False
         if self.draft_block is not None and self.draft_ranges:
             a.set_ranges(self.draft_starts_page)  # (top: a.positions as it is now: the pass's page, or a step's own)
         try:
-            return [(f"{name}[mtp]", io, desc) for name, io, desc in st.layer_programs(state, post=post)]
+            if self.rows != ROWS:  # (16 rows: the layer's 16-row programs; each site's leading post-mix)
+                progs = st.layer_programs16(state, post=post, mlp_post=True)
+            else:
+                progs = st.layer_programs(state, post=post)
+            return [(f"{name}[mtp]", io, desc) for name, io, desc in progs]
         finally:
             a.site_chain = chain
             a.set_ranges(None)

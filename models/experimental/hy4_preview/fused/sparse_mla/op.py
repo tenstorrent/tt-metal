@@ -348,7 +348,8 @@ class SparseMla:
             _cb(readers, R_LAT, bf16, 2048, cfg.vdht),
             _cb(readers, R_CTRL, bf16, 16, 4),
             _cb(readers, R_IDX, bf16, self.idx_scratch_bytes, 1),
-            _cb(readers, R_HDR, bf16, 64, 1),
+            # (16 users: 128 B: the range form reads its two pages whole, sm_dm.hpp read_ranges)
+            _cb(readers, R_HDR, bf16, 64 if cfg.users <= 8 else 128, 1),
         ] + (
             [ttnn.cb_descriptor_from_sharded_tensor(R_FRAMES, self._frames_tensor(chip))]
             if self.geometry is not None
@@ -645,8 +646,8 @@ class SparseMla:
                 _tiny_cb(att, A_TMP_O, cfg.vdht),
                 _tiny_cb(att, A_TMP_MS, 1),
                 _cb(att, A_CTRL, ttnn.bfloat16, 64, 1),
-                _cb(att, A_HDR_IO, ttnn.bfloat16, 64, 1),
-                _cb(att, A_HDR_K, ttnn.bfloat16, 64, 1),
+                _cb(att, A_HDR_IO, ttnn.bfloat16, 64 if users <= 8 else 128, 1),
+                _cb(att, A_HDR_K, ttnn.bfloat16, 64 if users <= 8 else 128, 1),
             ]
         )
 

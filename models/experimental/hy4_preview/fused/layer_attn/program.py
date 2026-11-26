@@ -1138,12 +1138,13 @@ class AttnLayer:
     def page16(self, values=None, starts=False):
         """A DRAM tensor of one page of 16 uint32 on every chip (the form of the positions page): for set_ranges'
         starts and set_sel_counts' counts. values: 8 or 16 ints, or per chip a list of them (default zeros).
-        starts=True: the STARTS page of set_ranges: 8 values, token row u's in word 8 + u (words 0..7 are not read)."""
+        starts=True: the STARTS page of set_ranges: 8 values, token row u's in word 8 + u (words 0..7 are not read);
+        a 16-row layer: 16 values, token row u's in word u (sparse_mla sm_dm.hpp read_ranges at 16 users)."""
         if values is None:
             values = [0] * 16
         if starts:
-            assert not isinstance(values[0], (list, tuple)) and len(values) == 8
-            values = [0] * 8 + list(values)
+            assert not isinstance(values[0], (list, tuple)) and len(values) == self.rows
+            values = [0] * (16 - self.rows) + list(values)
         chips = int(self.mesh.shape[0]) * int(self.mesh.shape[1])
         per_chip = values if isinstance(values[0], (list, tuple)) else [values] * chips
         shards = []

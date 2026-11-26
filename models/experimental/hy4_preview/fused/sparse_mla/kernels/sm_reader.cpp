@@ -98,7 +98,9 @@ void kernel_main() {
     (void)header;
     (void)early_ids;
     uint32_t firsts[sm::MAX_USERS];
-    static_assert(CHUNK * sizeof(uint32_t) >= 64, "the scratch page's id part holds the two pages of the range form");
+    static_assert(
+        CHUNK * sizeof(uint32_t) >= (USERS <= 8 ? 64 : 128),
+        "the scratch page's id part holds the two pages of the range form");
     sm::read_ranges<USERS>(reinterpret_cast<uint32_t>(ids), counts, firsts);
 #else
 #ifdef SM_COUNTS

@@ -118,11 +118,75 @@ def test_mock():
 
 
 @pytest.mark.timeout(0)
+def test_mock_draft():
+    """The draft form at 16 rows on the mock: DecodeModel(rows=16, tables=True, mtp=True) with the block input on the
+    device and HY4_R16_DRAFT_STEPS draft steps (default 2) in the pass; passes of 4 blocks of 4 rows through
+    decode_blocks. Every program compiled; the L1 that is left."""
+    if not is_mock():
+        pytest.skip("the mock's compile and size check")
+    from models.experimental.hy4_preview.fused.mtp import block_input as BI
+    from models.experimental.hy4_preview.fused.serve.engine import Block
+
+    steps = int(os.environ.get("HY4_R16_DRAFT_STEPS", "2"))
+    model = DM.DecodeModel.open(
+        layers=TD.LAYERS, rows=16, max_positions=16_384, check_every=0, mlp_split=TD.SPLIT, tables=True, mtp=True
+    )
+    try:
+        st, mesh = model.st, model.mesh
+        parts = BI.Parts()
+        table = torch.zeros(model.vocab, BI.HIDDEN, dtype=torch.bfloat16)
+        model.set_draft_input(BI.DeviceBlockInput(model, parts, table), steps=steps)
+        model.set_draft_starts([0] * 16)
+        width = model.max_block
+        groups = 16 // width
+        model.set_tables([model.identity_frames(width * (r // width)) for r in range(16)])
+        view = ttnn.get_memory_view(mesh, ttnn.BufferType.L1)
+        tensors, core = view.total_bytes_allocated_per_bank, view.total_bytes_per_bank
+        position = 0
+        for n in range(3):
+            blocks = [
+                Block(
+                    rows=tuple(range(width * g, width * g + width)),
+                    token=1,
+                    position=position,
+                    drafts=(1,) * (width - 1),
+                    want=width - 1,
+                )
+                for g in range(groups)
+            ]
+            out = model.decode_blocks(blocks)
+            position += 1 + out[0][0]
+        logger.info(
+            f"HY4_R16 mock draft [{TD.LAYERS} layers + the MTP layer, 16 rows, {steps} draft steps, blocks of {width}]: "
+            f"{len(model.programs) + 2} programs of the verify pass + 4 of the block input + {len(model.draft_programs) + 1} "
+            f"of the draft + {len(model.draft_steps)} steps compiled; three passes of {groups} blocks through "
+            f"decode_blocks: {out}; L1 tensors {tensors} of {core} B a core ({core - tensors} for a program's own buffers; "
+            f"the 16-row MoE program takes 636,544)"
+        )
+    finally:
+        model.close()
+
+
+@pytest.mark.timeout(0)
 def test_rows():
+    """HY4_R16_RUNS (default: the one run HY4_R16_ROWS / HY4_R16_HALF name): a comma list of runs of this ONE job,
+    each with a mesh of its own, in order: "8.0" / "8.1": the 8-row model on conversations 0..7 / 8..15, "16": the
+    16-row model. A run's file is HY4_R16_OUT + "_<run>.pt"; every later run is compared with the earlier ones'."""
     if is_mock():
         pytest.skip("needs the board")
-    assert OUT, "HY4_R16_OUT=<file>: where this run's ids and logits go"
-    rows = N_ROWS
+    assert OUT, "HY4_R16_OUT=<file prefix>: where the runs' ids and logits go"
+    runs = [v for v in os.environ.get("HY4_R16_RUNS", "").split(",") if v]
+    if not runs:
+        runs = ["16" if N_ROWS == 2 * ROWS else f"8.{HALF}"]
+    done = []
+    for run in runs:
+        rows, half = (2 * ROWS, 0) if run == "16" else (ROWS, int(run.split(".")[1]))
+        path = f"{OUT}_{run}.pt"
+        one_run(rows, half, path, REF + done)
+        done.append(path)
+
+
+def one_run(rows, HALF, OUT, REF):
     convs = list(range(2 * ROWS)) if rows == 2 * ROWS else list(range(ROWS * HALF, ROWS * HALF + ROWS))
     text = texts()
     keep = min(STEPS, int(os.environ.get("HY4_R16_KEEP", "24")))  # passes (the last ones) whose logits are kept
@@ -183,7 +247,7 @@ def test_rows():
         }
         torch.save(result, OUT)
         logger.info(f"HY4_R16 {label}: ids of {STEPS} passes and logits of the last {keep} saved to {OUT}")
-        compare(result, label)
+        compare(result, label, REF)
         # the pass's trace alone: all rows, then fewer live rows (the last rows idle)
         tokens = [text[c][STEPS] for c in convs]
         if model._trace_id is not None:
@@ -247,10 +311,10 @@ def test_rows():
         model.close()
 
 
-def compare(mine, label):
-    """This run's rows against the same conversations of the runs named by HY4_R16_REF: the ids of every pass, the
+def compare(mine, label, refs):
+    """This run's rows against the same conversations of the runs in the files ``refs``: the ids of every pass, the
     logits of the passes both kept."""
-    for path in REF:
+    for path in refs:
         if not os.path.exists(path):
             logger.info(f"HY4_R16 {label}: no reference file {path}")
             continue

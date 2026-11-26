@@ -162,6 +162,14 @@ class DeviceBlockInput:
         self.model, st, mesh = model, model.st, model.mesh
         self.st, self.mesh = st, mesh
         assert model.mtp and st.alias_hub and st.mt is not None
+        # 16 token rows (DecodeModel(rows=16)): the 16-row sets' transport, attention layer and hub ranges; IN on the
+        # token table at 16 rows; the hidden half's units with [16, 32] row tiles; the gather's root writes F as two
+        # 8-row payloads, each site's own rows (Transport.add_reduce(f_split=)); the post-mix on both sites.
+        R = int(getattr(model, "rows", ROWS))
+        wide = R != ROWS
+        self.rows = R
+        t_set, a_set = (st.mt16, st.a16) if wide else (st.mt, st.a)
+        hub_out = st.hub_out if wide else None
         chips = mesh.get_num_devices()
         assert chips == CHIPS and tuple(table.shape) == (model.vocab, HIDDEN)
         # 1. the token table through the model's IN kernel
@@ -172,7 +180,8 @@ class DeviceBlockInput:
         # and landings (the gather below uses them behind tin), the root's xn rows (the site's norm output: nothing
         # of the block input reads it); the hub's x range, which the hidden half reads, is not written.
         self.sharded = bool(getattr(model.ein, "sharded", False)) if sharded is None else bool(sharded)
-        self.tin = EF.EndsIn(st, table, sharded=self.sharded)
+        assert not (wide and self.sharded), "the sharded token table: 8 rows"
+        self.tin = EF.EndsIn(st, table, sharded=self.sharded, **({"rows": R} if wide else {}))
         site = st.site
         post = torch.zeros(ROWS, 4)
         post[:, 0] = 1.0
@@ -187,13 +196,16 @@ class DeviceBlockInput:
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
         self.force = EF.id_tensor(mesh)
-        self._forced = [None] * ROWS
+        self._forced = [None] * R
         # 3. the hidden half. Input: the chip's 6 tiles of the hub's x range; output: the hub's output range (both in
         # the arena, as the MoE's); the parameter page, the statistic tile and the status words small tensors on the hub
         from models.experimental.hy4_preview.fused.model.program import HUB_OUT
 
         hub = tuple(st.hub)
-        tiles, tile_bytes = COLUMNS // L.TILE, 2 * L.TILE * ROWS
+        tiles, tile_bytes = COLUMNS // L.TILE, 2 * L.TILE * R
+        if hub_out is None:
+            hub_out = HUB_OUT
+        payload = PAYLOAD * (R // ROWS)
         # L1 (the model has little: with the kernel config ring 16 KB longer the draft form was 7,616 B short): ONE
         # parameter page (1,536 B), host-written once: the rows' scalar 1. The fill's and the steps' scalars are in
         # their WEIGHTS (a stream of H' times the scalar each: DRAM). No statistic buffer (a unit writes one only
@@ -202,7 +214,7 @@ class DeviceBlockInput:
         self.meta = tp.core_buffer(mesh, [hub], 2 * L.META_IN_WORDS, ttnn.uint16, width=L.META_IN_WORDS)
         ttnn.copy_host_to_device_tensor(
             ttnn.from_torch(
-                L.meta_words(scale=torch.ones(ROWS)).reshape(1, -1),
+                L.meta_words(scale=torch.ones(R), **({"rows": R} if wide else {})).reshape(1, -1),
                 dtype=ttnn.uint16,
                 layout=ttnn.ROW_MAJOR_LAYOUT,
                 mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
@@ -211,10 +223,10 @@ class DeviceBlockInput:
         )
         self.scale = float(scale)
         self.step_scales = tuple(float(v) for v in step_scales)
-        self.status_offset = -(-max(model.head.a_end, HUB_OUT + PAYLOAD) // 4096) * 4096
+        self.status_offset = -(-max(model.head.a_end, hub_out + payload) // 4096) * 4096
         self.status_bytes = 4 * P.STATUS_WORDS
         assert self.status_offset + self.status_bytes <= st.arena_bytes
-        status_address = st.a.at(self.status_offset)
+        status_address = a_set.at(self.status_offset)
         grid = mesh.compute_with_storage_grid_size()
         units = hidden_units(parts.hidden_weights(0))
         # the units' cores: the grid's cores column by column from the far side of the hub's column (any cores do: the
@@ -229,7 +241,7 @@ class DeviceBlockInput:
             [P.host_shard(P.unit_stream(hidden_units(parts.hidden_weights(c) * value), fmt), fmt) for c in range(chips)],
         )
         self.weights = [stream(v) for v in (self.scale,) + self.step_scales]  # the fill's, the steps'
-        x_base = st.a.at(HUB_X)
+        x_base = a_set.at(HUB_X)
         self.op = P.ProjProgram(
             mesh,
             units,
@@ -240,13 +252,14 @@ class DeviceBlockInput:
             hub=hub,
             hub_buffers={
                 "x": x_base,
-                "out": st.a.at(HUB_OUT),
+                "out": a_set.at(hub_out),
                 "stat": status_address,  # (never written: no unit has FIN_STAT)
                 "meta": tp.address(self.meta),
                 "status": status_address,
             },
             weights=self.weights[0],
             fidelity=fidelity,
+            **({"rows": R} if wide else {}),
         )
         rows, cols = tuple(mesh.shape)
 
@@ -259,18 +272,25 @@ class DeviceBlockInput:
                 desc, io = self.op.descriptor()
                 coord = ttnn.MeshCoordinate(c // cols, c % cols)
                 proj[ttnn.MeshCoordinateRange(coord, coord)] = desc
-            io = [t for t in io if not any(t is w for w in self.weights)] + [weights, st.a.arena, self.meta]
+            io = [t for t in io if not any(t is w for w in self.weights)] + [weights, a_set.arena, self.meta]
             return (io, proj)
 
         self.proj = hidden(self.weights[0])
         self.step_projs = [hidden(w) for w in self.weights[1:]]
-        self.out_address = st.a.at(HUB_OUT)
+        self.out_address = a_set.at(hub_out)
         # 4. the gather: the transport alone (Transport.xfer_program's body, with the root's source an address: the
         # hub's own x range)
-        t = st.mt
+        t = t_set
         sites = [(c.x, c.y) for c in st.site.cores]
         per = len(sites) // t.parts
         targets = [sites[k * per : (k + 1) * per] for k in range(t.parts)]
+        f_split = None
+        if wide:  # (the units' partial is [16, 32] row tiles: the root's reduce cores write each site its 8 rows)
+            a16 = st.a16
+            f_split = (
+                (sites, st.a.f.buffer_address()),
+                ([(c.x, c.y) for c in a16.site2.cores], a16.at(a16.lay.s2_f)),
+            )
         gather = ttnn.MeshProgramDescriptor()
         hx, hy = t.hub_core
         for coord in t.topo.chips:
@@ -295,13 +315,15 @@ class DeviceBlockInput:
                     compiler_include_paths=t.include_paths,
                 )
             ]
-            if t.topo.is_head(coord):
+            if t.topo.is_head(coord) and f_split is not None:
+                t.add_reduce(desc, coord, f_split=f_split if coord == t.topo.root else None)
+            elif t.topo.is_head(coord):
                 t.add_reduce(desc, coord, targets, st.a.f.buffer_address())
             t.add_sender(desc, coord)
             gather[ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(*coord), ttnn.MeshCoordinate(*coord))] = desc
-        self.gather = ([x for x in t.io() if x is not None] + [st.a.arena, st.a.f], gather)
-        # 2. the site's post-mix alone on the root
-        self.post = model.mtp_state.mlp.post_program()
+        self.gather = ([x for x in t.io() if x is not None] + [a_set.arena, st.a.f], gather)
+        # 2. the site's post-mix alone on the root (16 rows: both sites', each on its own rows of F)
+        self.post = (model.mtp_state.mlp16 if wide else model.mtp_state.mlp).post_program()
         ttnn.synchronize_device(mesh)
 
     def set_forced(self, tokens) -> None:
@@ -335,7 +357,7 @@ class DeviceBlockInput:
         in the hub core's arena: a host read of every chip's arena (tests; not for a serving loop)."""
         import numpy as np
 
-        a, out = self.st.a, {}
+        a, out = (self.st.a16 if self.rows != 8 else self.st.a), {}
         for coord in self.st.topo.chips:
             raw = a.arena_bytes(a.read_arena(coord), tuple(self.st.hub), self.status_offset, self.status_bytes)
             words = [int(v) for v in np.frombuffer(raw, dtype=np.uint32)]

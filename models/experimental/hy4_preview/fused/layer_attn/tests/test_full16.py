@@ -319,7 +319,8 @@ def test_rung(mesh_device, rung):
             f"HY4_F16 {label} step {step}: status {got['status'] or 'at rest'}; pcc {({k: round(v, 6) for k, v in worst.items()})}; "
             f"bit-equal to the 8-row runs {({k: f'{bits[k]} of {total[k]}' for k in bits})}"
         )
-        for k in ("qt others", "mult", "context"):
+        # (what no chip that takes part computes must be the same bits in both sets; the head weights are chip 22's)
+        for k in ("qt others", "context") + (() if 22 in present else ("mult",)):
             if bits[k] != total[k]:
                 failed.append(f"step {step}: {k}: {bits[k]} of {total[k]} bit-equal to the 8-row runs")
         if worst["qt own vs 8-row"] < 0.999 or worst["qt own vs golden"] < 0.99 or worst["rot vs 8-row"] < 0.999:
