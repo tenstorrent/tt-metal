@@ -277,9 +277,15 @@ class Layout:
         # pre hub
         self.pre_x = 0
         self.pre_out = P.PRE_X_TILES * t
+        if cap != L.ROWS:
+            # (a 16-row layout: the hub's output first, x behind it. The gate in the output is the one thing of the
+            # pre hub that P2 reads; below 114,688 it is clear of the range P2's K buffer is laid over: cb_over)
+            self.pre_out = 32_768
         self.pre_stat = self.pre_out + (P.PRE_IDX + P.IDX_TILES) * t
         self.pre_meta = self.pre_stat + 2 * t
         self.pre_status = self.pre_meta + 1536
+        if cap != L.ROWS:
+            self.pre_x = -(-(self.pre_status + 4 * P.STATUS_WORDS) // 4096) * 4096
         # query hub
         self.q_x = 0
         self.q_out = P.QUERY_X_TILES * t
@@ -328,7 +334,7 @@ class Layout:
             merge=merge,
             query=query,
             post=post,
-            pre=self.pre_status + 4 * P.STATUS_WORDS,
+            pre=max(self.pre_status + 4 * P.STATUS_WORDS, self.pre_x + P.PRE_X_TILES * t),
             attention=k * PART,
         )
         if cap != L.ROWS:
@@ -695,7 +701,7 @@ class AttnLayer:
                 self.arena,
                 {"staging": self.lay.staging, "landing1": self.lay.landing1, "landing2": self.lay.landing2},
             ),
-            x_address=self.at(A_PRE_X),
+            x_address=self.at(self.lay.pre_x),
         )
         self.defines = self.t.defines + [("HY4A_WORDS", f"{self.words_address}u")]
         if self.mask is not None:
@@ -888,6 +894,24 @@ class AttnLayer:
         # core, which is an attention core of sparse_mla in P2). It has no environment switch: only an explicit
         # argument turns it on, and that needs a one-chip chain P1 | P2 | P1 alone first.
         self.lane_fold = bool(lane_fold) and rows == L.ROWS
+        # cb_over (HY4_ATTN_CB_OVER; default: on a 16-row layout): P2's attention cores hold their query pages and
+        # partial buffers in the arena, in the range no core of the S-blocks has a role in: above the pre hub's, the
+        # query hub's, the second site's and the idx cores' ranges (the pre hub's gate and the second site's streams
+        # stay through P2; the rest is P1's and is written again by the next P1). The largest buffer set of the layer
+        # is an attention core's in P2 (772,800 B at 16 rows, 729,792 B for the 8-row set), and on the 16-row layout
+        # it does not fit beside the serving model's tensors; this takes 212,992 / 204,800 B off it.
+        lay = self.lay
+        self.cb_over = None
+        if lay.cap != L.ROWS and _os.environ.get("HY4_ATTN_CB_OVER", "1") == "1":
+            # what an S-block core keeps through P2 on a 16-row layout: an attention core's final partials
+            # [0, 17,408), the second site's rows (.. s2_end), the pre hub's gate (in its output, below s2_end).
+            # The K buffer (two chunks, 294,912 B: the largest buffer of the reader cores and of the attention
+            # cores) goes to the arena's end, a partial buffer between the second site's end and it.
+            k_bytes = 2 * (128 // L.TILE) * (L.LATENT // L.TILE) * 2048
+            k_at = lay.arena - k_bytes
+            low = -(-max(lay.s2_end, lay.pre_stat + 2 * lay.row_tile) // 4096) * 4096
+            assert lay.pre_out >= lay.cap // L.ROWS * PART and k_at >= low, (lay.pre_out, k_at, low)
+            self.cb_over = dict(k=k_at, small=(low, k_at - low))
         self.col_order = col_order or _os.environ.get("HY4_ATTN_COL_ORDER", "index")
         assert self.col_order in ("index", "rot", "alt"), self.col_order
         if self.x4 in ("col2", "push"):  # (two lanes: the nearest partner on each side first, so every chip ends together)
@@ -1872,6 +1896,9 @@ class AttnLayer:
             stamps=t.word_address(tp.W_STAMP) if self.timing else None,
             early=self.early_q,
             x4q=(c, [self.at(A_X4Q_PIECES + k * X4Q_PIECE) for k in range(4)]) if self.x4 == "quad" else None,
+            # (cb_over: the attention cores' query pages and partial buffers in the arena's range above every role
+            # an S-block core has in P1 or keeps through P2)
+            over=self.cb_over,
             # (the grant word: an attention core's word 7, which has no other use there)
             push=self.aword(W_COLMASK) if push and stage == "all" else None,
         )

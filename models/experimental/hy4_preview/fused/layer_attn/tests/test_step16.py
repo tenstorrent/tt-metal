@@ -169,6 +169,44 @@ def test_rung(mesh_device, rung, mask):
 
 @galaxy
 @pytest.mark.parametrize("rung", ["solo", "galaxy"])
+def test_post_chain(mesh_device, rung):
+    """P1 | P2 | P1(post=True) at 16 rows, every row live: the F that P2's reduce left on the root's two sites (rows
+    0..7 in the first site's F tensor, rows 8..15 in the second site's range of the arena) is what the next P1's
+    leading post-mix adds to each site's streams. Checked: P2's checks on the step, then the root's y of all 16 rows
+    after P1(post=True) against the reference pre-mix of the reference post-mix of the streams with the DEVICE's F."""
+    from models.experimental.hy4_preview.fused.ihc_site.op import golden_post
+
+    case = StepCase(mesh_device, chips=RUNGS[rung], rows=16, mask=0xFFFF, wait_limit=FIRST_WAIT)
+    a = case.a
+    case.inputs()
+    case.step()
+    if A.is_mock():
+        a.run_p1(post=True)
+        return
+    ttnn.synchronize_device(mesh_device)
+    check_p2(case, "all", f"step16 post chain {rung}")
+    f = a.read_root()["f"].clone()
+    a.run_p1(post=True)
+    ttnn.synchronize_device(mesh_device)
+    site = site_params(1)
+    _, _, post, _ = golden_pre(a.cfg, *site, case.streams)
+    mixed = golden_post(a.cfg, case.streams, f, post)
+    want, _, _, _ = golden_pre(a.cfg, *site, mixed)
+    plain, _, _, _ = golden_pre(a.cfg, *site, case.streams)
+    got = a.read_root(a.read_arena(a.topo.root))["y"]
+    err = [(got[rows] - want[rows]).abs().max().item() for rows in (slice(0, 8), slice(8, 16))]
+    moved = [(want[rows] - plain[rows]).abs().max().item() for rows in (slice(0, 8), slice(8, 16))]
+    logger.info(
+        f"HY4_MK8A step16 post chain {rung}: F of the step max_abs {f.abs().max():.3e} (rows 8..15 "
+        f"{f[8:].abs().max():.3e}); y after P1(post=True) against the reference on the device's F: max_abs "
+        f"{err[0]:.3e} (rows 0..7), {err[1]:.3e} (rows 8..15); the post-mix moves y by {moved[0]:.3e} / {moved[1]:.3e}"
+    )
+    assert max(err) < 1e-4 * max(1.0, want.abs().max().item()) and min(moved) > 100 * max(err), (err, moved)
+    a.reset_words()
+
+
+@galaxy
+@pytest.mark.parametrize("rung", ["solo", "galaxy"])
 def test_scribble(mesh_device, rung):
     """The second site's rows are ranges of the root's ARENA, which the model keeps out of its restore image as
     scratch: "every range is written by a step before the step reads it" (PLAN.md 19.15). The proof for those
