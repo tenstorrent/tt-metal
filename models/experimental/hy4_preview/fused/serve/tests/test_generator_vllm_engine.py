@@ -1,0 +1,228 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""generator_vllm_engine.HYV4EngineForCausalLM over the stand-in pool model (scripted_pool.ScriptedPoolModel), the
+class's methods called with the keywords the plugin's documentation names; no vLLM, no ttnn, no device. What a
+request must receive is ``scripted_pool.expected(prompt, n)``: any wrong frame, stale workbench or missing table
+write changes the tokens or trips the stand-in's checks. (The same class under the real ``vllm serve`` on the mock
+mesh: tests/run_vllm_mock_check.sh.)
+
+    python -m pytest -c /dev/null --noconftest -p no:cacheprovider models/experimental/hy4_preview/fused/serve/tests/test_generator_vllm_engine.py
+"""
+
+import random
+
+import numpy as np
+import pytest
+import torch
+
+from models.experimental.hy4_preview.fused.serve.generator_vllm_engine import FRAME, HYV4EngineForCausalLM
+from models.experimental.hy4_preview.fused.serve.scripted_pool import LOW, SPAN, ScriptedPoolModel, expected
+
+CHUNK, WIDTH = 4096, 8  # a pass of the stack; frames a page-table row has
+
+
+class Blocks:
+    """vLLM's block pool, as much of it as these tests need: ids from 1 (0 is the null block), whole blocks."""
+
+    def __init__(self, count):
+        self.free = list(range(1, count))
+
+    def take(self, n):
+        out, self.free = self.free[:n], self.free[n:]
+        assert len(out) == n, "the test's pool is too small"
+        return out
+
+
+def make(pool=40, **model_args):
+    model = ScriptedPoolModel(max_positions=WIDTH * FRAME, pool_frames=pool, **model_args)
+    return HYV4EngineForCausalLM(model, 8, WIDTH * FRAME, pool), Blocks(pool)
+
+
+def page(frames_by_row):
+    table = torch.zeros(len(frames_by_row), WIDTH, dtype=torch.int32)
+    for i, frames in enumerate(frames_by_row):
+        table[i, : len(frames)] = torch.tensor(frames, dtype=torch.int32)
+    return table
+
+
+def rand(rng, n):
+    return [LOW + rng.randrange(SPAN) for _ in range(n)]
+
+
+def chunk(m, prompt, frames, slot, start, end, sampling=True):
+    """One prefill step of one row: prompt[start:end]. Returns the first output id when the chunk ends the prompt."""
+    final = end == len(prompt)
+    out = m.prefill_forward(
+        tokens=torch.tensor([prompt[:end]], dtype=torch.int32), start_pos=np.array([start]), prompt_lens=np.array([end]),
+        page_table=page([frames]), kv_cache=None, empty_slots=[slot],
+        sampling_params=object() if (sampling and final) else None,
+        next_token_ids=torch.tensor([-1 if final else prompt[end]], dtype=torch.int64),
+    )  # fmt: skip
+    if not final:
+        return None
+    return int(out[0]) if sampling else int(out[0, 0].argmax())
+
+
+def prefill(m, prompt, frames, slot, start=0, sampling=True):
+    """The prompt from ``start`` in steps of one pass, as the plugin sends chunks. Returns the first output id."""
+    out = None
+    while start < len(prompt):
+        end = min(start + CHUNK, len(prompt))
+        out = chunk(m, prompt, frames, slot, start, end, sampling)
+        start = end
+    return out
+
+
+def decode(m, rows, sampling=True):
+    """One decode step. rows = {row: (frames, token, position)}. Returns {row: id}."""
+    B = 8
+    tokens, pos = torch.zeros(B, 1, dtype=torch.int32), torch.full((B,), -1, dtype=torch.int32)
+    tables = [[] for _ in range(B)]
+    for row, (frames, token, position) in rows.items():
+        tokens[row, 0], pos[row], tables[row] = token, position, frames
+    out = m.decode_forward(tokens=tokens, start_pos=pos, page_table=page(tables), kv_cache=None, sampling_params=object() if sampling else None)  # fmt: skip
+    return {row: int(out[row]) if sampling else int(out[row, 0].argmax()) for row in rows}
+
+
+def generate(m, convs, n, sampling=True):
+    """convs = {row: (frames, prompt, first id)}: n - 1 more tokens for each, all rows in every step."""
+    outs = {row: [first] for row, (_, _, first) in convs.items()}
+    for _ in range(n - 1):
+        got = decode(m, {row: (frames, outs[row][-1], len(prompt) + len(outs[row]) - 1) for row, (frames, prompt, _) in convs.items()}, sampling)  # fmt: skip
+        for row, token in got.items():
+            outs[row].append(token)
+    return outs
+
+
+def frames_for(blocks, tokens):
+    return blocks.take(-(-(tokens + 64) // FRAME))
+
+
+def test_a_prompt_in_chunks_then_decode():
+    m, blocks = make()
+    rng = random.Random(1)
+    prompt = rand(rng, 20000)
+    frames = frames_for(blocks, len(prompt))
+    first = prefill(m, prompt, frames, slot=0)
+    out = generate(m, {0: (frames, prompt, first)}, 12)[0]
+    assert out == expected(prompt, 12)
+    assert m.count["prefill_passes"] == 5 and m.count["copy_in"] == 0 and m.count["copy_out"] == 5
+    assert m.count["first_token_passes"] == 1 and m.count["decode_passes"] == 12
+
+
+def test_two_prompts_whose_chunks_alternate_share_the_workbench():
+    m, blocks = make()
+    rng = random.Random(2)
+    a, b = rand(rng, 13000), rand(rng, 9500)
+    fa, fb = frames_for(blocks, len(a)), frames_for(blocks, len(b))
+    firsts, pos = {}, {"a": 0, "b": 0}
+    while pos["a"] < len(a) or pos["b"] < len(b):  # one chunk of each in turn: the workbench changes hands
+        for name, prompt, frames, slot in (("a", a, fa, 0), ("b", b, fb, 1)):
+            if pos[name] < len(prompt):
+                end = min(pos[name] + CHUNK, len(prompt))
+                firsts[name] = chunk(m, prompt, frames, slot, pos[name], end)
+                pos[name] = end
+    outs = generate(m, {0: (fa, a, firsts["a"]), 1: (fb, b, firsts["b"])}, 10)
+    assert outs[0] == expected(a, 10) and outs[1] == expected(b, 10)
+    assert m.count["copy_in"] >= 3  # every return to a conversation above its first pass copies its frames in
+
+
+def test_a_second_turn_over_cached_frames_and_a_fork_of_a_running_conversation():
+    m, blocks = make()
+    rng = random.Random(3)
+    prompt = rand(rng, 20000)
+    frames = frames_for(blocks, len(prompt))
+    first = prefill(m, prompt, frames, slot=0)
+    out = generate(m, {0: (frames, prompt, first)}, 8)[0]
+    # the next turn: vLLM hits the two full frames and gives new blocks for the rest; the prefill starts at 16,384
+    turn2 = prompt + out + rand(rng, 3000)
+    frames2 = frames[:2] + blocks.take(2)
+    first2 = prefill(m, turn2, frames2, slot=1, start=2 * FRAME)
+    passes = m.count["decode_passes"]
+    # ... while the first conversation generates on: two rows whose lists share frames and differ
+    # (its last token has not been run yet: it is the next step's input, at the position behind the others)
+    outs = generate(m, {0: (frames, prompt + out[:-1], out[-1]), 1: (frames2, turn2, first2)}, 6)
+    assert outs[1] == expected(turn2, 6)
+    assert outs[0] == expected(prompt, 13)[7:]
+    assert m.count["split_steps"] == 5 and m.count["decode_passes"] - passes == 10  # two passes a step
+
+
+def test_host_sampled_steps_get_logits_or_one_hot_logits():
+    for keep in (True, False):
+        m, blocks = make(keep_logits=keep)
+        rng = random.Random(4)
+        prompt = rand(rng, 5000)
+        frames = frames_for(blocks, len(prompt))
+        first = prefill(m, prompt, frames, slot=2, sampling=False)
+        out = generate(m, {2: (frames, prompt, first)}, 6, sampling=False)[2]
+        assert out == expected(prompt, 6)
+        assert (m.count["logit_reads"] > 0) == keep and (m.count["onehot_steps"] > 0) == (not keep)
+
+
+def test_a_prefill_step_of_two_short_prompts_and_an_intermediate_chunk():
+    m, blocks = make()
+    rng = random.Random(5)
+    a, b, c = rand(rng, 900), rand(rng, 1500), rand(rng, 9000)
+    fa, fb, fc = (frames_for(blocks, len(p)) for p in (a, b, c))
+    T = max(len(a), len(b))
+    tokens = torch.zeros(2, T, dtype=torch.int32)
+    tokens[0, : len(a)], tokens[1, : len(b)] = torch.tensor(a), torch.tensor(b)
+    out = m.prefill_forward(
+        tokens=tokens, start_pos=np.array([0, 0]), prompt_lens=np.array([len(a), len(b)]), page_table=page([fa, fb]),
+        kv_cache=None, empty_slots=[3, 5], sampling_params=object(), next_token_ids=torch.tensor([-1, -1]),
+    )  # fmt: skip
+    assert [int(v) for v in out] == [expected(a, 1)[0], expected(b, 1)[0]]
+    # an intermediate chunk alone: host-sampled by the plugin, its output is not read
+    out = m.prefill_forward(
+        tokens=torch.tensor([c[:CHUNK]], dtype=torch.int32), start_pos=np.array([0]), prompt_lens=np.array([CHUNK]),
+        page_table=page([fc]), kv_cache=None, empty_slots=[0], next_token_ids=torch.tensor([c[CHUNK]]),
+    )  # fmt: skip
+    assert tuple(out.shape) == (1, 1, 120832)
+    first = prefill(m, c, fc, slot=0, start=CHUNK)
+    outs = generate(m, {3: (fa, a, expected(a, 1)[0]), 5: (fb, b, expected(b, 1)[0]), 0: (fc, c, first)}, 5)
+    assert outs[3] == expected(a, 5) and outs[5] == expected(b, 5) and outs[0] == expected(c, 5)
+
+
+def test_verify_blocks_through_the_speculative_contract():
+    spec = pytest.importorskip("vllm_tt_plugin.spec_decode")
+    K = 3
+    m, blocks = make(draft_steps=2)
+    rng = random.Random(6)
+    prompts = {0: rand(rng, 5000), 1: rand(rng, 700)}
+    frames = {row: frames_for(blocks, len(p)) for row, p in prompts.items()}
+    done = {row: [prefill(m, p, frames[row], slot=row)] for row, p in prompts.items()}
+    drafts = {row: [] for row in prompts}
+    steps = 0
+    while min(len(v) for v in done.values()) < 40:
+        B = 8
+        tokens = torch.full((B, 1 + K), spec.PLACEHOLDER_TOKEN_ID, dtype=torch.int32)
+        pos = torch.full((B, 1 + K), -1, dtype=torch.int32)
+        valid, tables = torch.zeros(B, dtype=torch.int32), [[] for _ in range(B)]
+        tokens[:, 0] = 0
+        for row, p in prompts.items():
+            at = len(p) + len(done[row]) - 1
+            tokens[row, 0], tables[row], valid[row] = done[row][-1], frames[row], len(drafts[row])
+            pos[row, : 1 + len(drafts[row])] = torch.arange(at, at + 1 + len(drafts[row]), dtype=torch.int32)
+            if drafts[row]:
+                tokens[row, 1 : 1 + len(drafts[row])] = torch.tensor(drafts[row], dtype=torch.int32)
+        out = m.decode_forward(tokens=tokens, start_pos=pos, page_table=page(tables), kv_cache=None, spec_mode="fused_sample", num_valid_drafts=valid, accepted_counts=torch.ones(B, dtype=torch.int32))  # fmt: skip
+        assert isinstance(out, spec.VerifyOutput) and out.spec_mode == "fused_sample"
+        committed = torch.full((B, 1 + K), spec.PLACEHOLDER_TOKEN_ID, dtype=torch.int32)
+        where = torch.full((B, 1 + K), -1, dtype=torch.int32)
+        for row, p in prompts.items():
+            c = int(out.accepted_counts[row])
+            took = [int(v) for v in out.accepted_token_ids[row, :c]]
+            assert 1 <= c <= 1 + len(drafts[row]) and took[: c - 1] == drafts[row][: c - 1]
+            at = len(p) + len(done[row]) - 1
+            done[row] += took
+            committed[row, :c] = torch.tensor(took, dtype=torch.int32)
+            where[row] = torch.arange(at + 1, at + 2 + K, dtype=torch.int32)
+        proposal = m.propose_draft_tokens(K, committed, where, out.accepted_counts)
+        for row in prompts:
+            drafts[row] = [int(v) for v in proposal.draft_token_ids[row, : int(proposal.num_valid[row])]]
+        steps += 1
+    for row, p in prompts.items():
+        assert done[row] == expected(p, len(done[row]))
+    assert steps < 30 and m.blocks.get(4, 0) > 0  # two conversations on eight rows: blocks of up to four rows
+    assert m.count["tokens_committed"] > m.count["decode_steps"] * 2
