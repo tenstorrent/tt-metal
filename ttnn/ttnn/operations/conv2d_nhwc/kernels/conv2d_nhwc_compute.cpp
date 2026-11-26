@@ -72,8 +72,12 @@ constexpr uint32_t num_main_k_blocks = num_tap_groups * chunks_per_tap;
 // tilize_im2col_block: block_m_tiles * k_block_taps panels of k_block_chunk_tiles tiles each, in
 // (tile-row, tap) order, so the tilized K-block is tile-row-major with row stride block_k_tiles.
 // With TILE input, K-block 0 of a window-refilling unit first runs untilize_window_tiles.
+// Lookahead: the fill of the NEXT unit is untilized before this unit's last K-block (the reader issues
+// that fill right after pushing this unit's last gather, so its placement and the next unit's first
+// gather then overlap this unit's last matmul instead of following it).
 struct TilizeIm2colBlock {
-    uint32_t window_tile_blocks = 0;
+    uint32_t window_tile_blocks = 0;  // this unit's own fill (first unit of the core only)
+    uint32_t next_tile_blocks = 0;    // the next unit's fill, untilized before the last K-block
     ALWI void operator()(uint32_t block, uint32_t /*num_blocks*/, bool /*is_last*/) const {
         if constexpr (packer_l1_acc) {
             // The helper leaves the packer's L1 accumulation armed after a K-block's spill (it
@@ -84,6 +88,9 @@ struct TilizeIm2colBlock {
         if constexpr (in_tiled) {
             if (block == 0 && window_tile_blocks > 0) {
                 compute_kernel_lib::untilize<in_ct_block, cb_input_tiles, cb_input_rows>(window_tile_blocks);
+            }
+            if (block == num_k_blocks - 1 && next_tile_blocks > 0) {
+                compute_kernel_lib::untilize<in_ct_block, cb_input_tiles, cb_input_rows>(next_tile_blocks);
             }
         }
         if constexpr (get_named_compile_time_arg_val("ablate") & 32) {
@@ -151,14 +158,22 @@ void kernel_main() {
     for (uint32_t u = 0; u < num_units; ++u) {
         TilizeIm2colBlock pre_k_block{};
         if constexpr (in_tiled) {
-            const uint32_t unit = first_unit + u;
-            if (conv2d_nhwc::unit_fills_window(unit, u)) {
+            auto fill_blocks = [&](uint32_t local) -> uint32_t {
+                const uint32_t unit = first_unit + local;
+                if (local >= num_units || !conv2d_nhwc::unit_fills_window(unit, local)) {
+                    return 0;
+                }
                 const auto mb = conv2d_nhwc::decode_m_block(conv2d_nhwc::unit_m_block(unit));
-                pre_k_block.window_tile_blocks = conv2d_nhwc::fill_tiles(conv2d_nhwc::fill_extent(mb)).count;
+                return conv2d_nhwc::fill_tiles(conv2d_nhwc::fill_extent(mb)).count;
+            };
+            if (u == 0) {
+                pre_k_block.window_tile_blocks = fill_blocks(0);
             }
+            pre_k_block.next_tile_blocks = fill_blocks(u + 1);
         }
         if constexpr (ablate & 1) {
             pre_k_block.window_tile_blocks = 0;
+            pre_k_block.next_tile_blocks = 0;
         }
         if constexpr (ablate & 4) {
             if constexpr (in_tiled && !(ablate & 1)) {

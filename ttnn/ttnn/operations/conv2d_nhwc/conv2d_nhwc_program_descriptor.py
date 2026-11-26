@@ -18,7 +18,7 @@ named compile-time arg; every CB size and trip count derives from them.
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import ttnn
@@ -53,11 +53,13 @@ WEIGHT_MCAST_DEPTHS = (2, 3)
 OUTPUT_ROWS_DEPTH = 2
 WINDOW_CACHE_DEPTH = 1
 # TILE input (R12) fill: the reader hands compute the window's input tile-blocks (in_ct_block tiles
-# each) FILL_BATCH_TILES at a time (one barrier + one place pass per batch instead of a reader <->
-# compute round trip per block); both rings hold FILL_RING_BATCHES batches so batch b is read while
-# compute untilizes b-1 and the reader places b-2.
+# each) FILL_BATCH_TILES at a time (one barrier per batch instead of a reader <-> compute round trip
+# per block; conv-009 8 / 16 / 32 / 64 tiles: 156 / 147 / 139 / 135 us with two-batch rings).
+# cb_input_tiles holds a whole fill (capped at FILL_TILES_RING_MAX_BYTES) so all of a fill's reads are
+# issued while compute still runs the previous unit; cb_input_rows holds FILL_RING_BATCHES batches.
 FILL_BATCH_TILES = 16
 FILL_RING_BATCHES = 2
+FILL_TILES_RING_MAX_BYTES = 256 * 1024
 # Lamp L1: accumulate K-blocks in L1 with the packer instead of software spill/reload (lossless:
 # fp32 partials accumulate in fp32). The compute kernel disarms the packer's L1 acc before every
 # non-matmul pack (the helper leaves it armed after a spill, which corrupted the next K-block's
@@ -77,6 +79,11 @@ WEIGHT_MCAST_ROTATE = False
 # 685 us, 2 groups 685 us, 5 groups 950 us — one injector already pushes a whole K-block per step, so
 # splitting the receiver set does not shorten a step. Kept as a live knob at 1.
 WEIGHT_MCAST_GROUPS = 1
+# Refinement 7: multicast also when there are fewer units than grid cores (small-M cells such as the
+# Panoptic BLOCK 1x1 / 3x3 profile, where every core re-read the whole weight matrix from DRAM). The
+# receiver set is then the cores that hold a unit (split_work_to_cores gives each one unit: at most
+# two row-major rectangles). 0 = per-core weight reads below one unit per core.
+WEIGHT_MCAST_PARTIAL_GRID = 1
 # Injector prefetch (reader CT weight_prefetch): issue step s+1's DRAM read before multicasting step s.
 WEIGHT_MCAST_PREFETCH = 0
 WINDOW_STAGING_DEPTH = 2  # alternating halves: DRAM bank runs into one while the other drains
@@ -241,6 +248,10 @@ def _cache_extent(g, bh, bw):
 def _spatial_shape(g, regime, block_m):
     """Step 3 of the extent selection: (block_h_out, block_w_out) for a target block_m."""
     px = 32 * block_m
+    _fbw = dict(kv.split("=") for kv in os.environ.get("TT_CONV2D_NHWC_FORCE", "").split(",") if kv).get("bw")
+    if _fbw:
+        bw = min(g.W_out, int(_fbw))
+        return max(1, min(g.H_out, px // bw)), bw
     if regime == "direct":
         bw = min(g.W_out, px)
         bh = max(1, min(g.H_out, px // bw))
@@ -270,8 +281,16 @@ def _fill_batch(fm):
     return max(1, FILL_BATCH_TILES // fm.in_ct_block)
 
 
-def _fill_ring_blocks(fm):
+def _fill_rows_ring(fm):
     return FILL_RING_BATCHES * _fill_batch(fm)
+
+
+def _fill_tiles_ring(fm, cache_rows, cache_cols):
+    """cb_input_tiles blocks: a whole fill (window rows x input tile-columns its columns can span),
+    capped at FILL_TILES_RING_MAX_BYTES, never below one batch."""
+    whole = cache_rows * (_cdiv(cache_cols - 1, 32) + 1)
+    cap = max(1, FILL_TILES_RING_MAX_BYTES // (fm.in_ct_block * fm.t_in))
+    return max(_fill_batch(fm), min(whole, cap))
 
 
 def _pointwise_direct(g, regime, fm):
@@ -334,9 +353,8 @@ def _cb_layout(g, regime, bh, bw, block_n, block_k, has_bias, fm, num_banks, wei
         rows, cols = _cache_extent(g, bh, bw)
         layout[CB_WINDOW_CACHE] = (slot, WINDOW_CACHE_DEPTH * rows * cols)
         if fm.in_tiled:
-            ring = _fill_ring_blocks(fm) * fm.in_ct_block
-            layout[CB_INPUT_TILES] = (fm.t_in, ring)
-            layout[CB_INPUT_ROWS] = (t_act, ring)
+            layout[CB_INPUT_TILES] = (fm.t_in, _fill_tiles_ring(fm, rows, cols) * fm.in_ct_block)
+            layout[CB_INPUT_ROWS] = (t_act, _fill_rows_ring(fm) * fm.in_ct_block)
         elif not g.sharded:  # sharded: slots are filled straight from the L1 shards, no DRAM staging
             layout[CB_WINDOW_STAGING] = (_in_page_bytes(g), WINDOW_STAGING_DEPTH * _staging_px(g, num_banks))
     return layout
@@ -403,7 +421,12 @@ def _weight_mcast_applies(g, num_units, num_n_blocks, num_cores):
     """R4 weight multicast: every unit must stream the identical weight K-block sequence (one band,
     one n-block) and every grid core must hold a unit (the receiver set is the whole grid rectangle;
     cores with fewer units run receive-only padding steps)."""
-    return bool(WEIGHT_MCAST) and g.num_bands == 1 and num_n_blocks == 1 and num_units >= num_cores
+    return (
+        bool(WEIGHT_MCAST)
+        and g.num_bands == 1
+        and num_n_blocks == 1
+        and (num_units >= num_cores or WEIGHT_MCAST_PARTIAL_GRID)
+    )
 
 
 def _weight_resident(g, num_n_blocks, num_k_blocks, weight_depth, weight_mcast=False):
@@ -427,16 +450,54 @@ def _act_bytes(g, regime, bh, bw, bm, m_blocks, units):
     return units * bm * 32 * g.num_taps * g.band_cin * g.e_act
 
 
-def _weight_dominated(g, plan, has_bias, fm):
+def _plan_nkb(g, plan, has_bias):
+    return _cdiv(g.num_taps, plan.k_block_taps) * _cdiv(g.tap_tiles, plan.k_block_chunk_tiles) + has_bias
+
+
+def _with_resident_weights(g, plan, has_bias, fm, num_banks, budget):
+    """Refinement 7: the same plan with resident weights (weight_depth = num_k_blocks) when it streams
+    one identical K-block sequence per unit and the whole sequence fits the L1 budget — each core
+    then reads every weight K-block once instead of once per unit (conv-009: 26 MB of per-unit
+    re-reads of a 78 KB weight). Block extents are unchanged, so it can only remove DRAM reads."""
+    nkb = _plan_nkb(g, plan, has_bias)
+    nnb = _cdiv(g.N_band_tiles, plan.block_n_tiles)
+    if (
+        not WEIGHT_RESIDENT
+        or plan.weight_mcast
+        or g.num_bands != 1
+        or nnb != 1
+        or _weight_resident(g, nnb, nkb, plan.weight_depth)
+    ):
+        return plan
+    depth = nkb  # > WEIGHT_DEPTH here (depth 2 already covers nkb in {1, 2})
+    l1 = _l1_total(
+        g,
+        plan.regime,
+        plan.block_h_out,
+        plan.block_w_out,
+        plan.block_n_tiles,
+        plan.block_k_tiles,
+        has_bias,
+        fm,
+        num_banks,
+        depth,
+    )
+    if l1 > budget:
+        return plan
+    return replace(plan, weight_depth=depth, l1_bytes=l1)
+
+
+def _weight_dominated(g, plan, has_bias, fm, num_cores):
     """R4 gate: the per-unit weight re-read of `plan` moves more DRAM bytes than the activation it
-    gathers plus the output it writes — only then does removing it outweigh the multicast lockstep."""
+    gathers plus the output it writes — only then does removing it outweigh the multicast lockstep.
+    Resident weights are read once per core, not once per unit."""
     m_blocks = g.N * _cdiv(g.H_out, plan.block_h_out) * _cdiv(g.W_out, plan.block_w_out)
     units = m_blocks * g.num_bands * _cdiv(g.N_band_tiles, plan.block_n_tiles)
-    nkb = _cdiv(g.num_taps, plan.k_block_taps) * _cdiv(g.tap_tiles, plan.k_block_chunk_tiles) + has_bias
-    if _pointwise_direct(g, plan.regime, fm) and _weight_resident(
-        g, _cdiv(g.N_band_tiles, plan.block_n_tiles), nkb, plan.weight_depth
-    ):
-        return False  # nothing is re-read per unit (solve-side pricing is scoped to pointwise plans)
+    nkb = _plan_nkb(g, plan, has_bias)
+    if _weight_resident(g, _cdiv(g.N_band_tiles, plan.block_n_tiles), nkb, plan.weight_depth):
+        if _pointwise_direct(g, plan.regime, fm):
+            return False  # nothing is re-read per unit (solve-side pricing is scoped to pointwise plans)
+        units = min(units, num_cores)
     w_bytes = units * nkb * plan.block_k_tiles * plan.block_n_tiles * fm.t_w
     act = _act_bytes(g, plan.regime, plan.block_h_out, plan.block_w_out, plan.block_m_tiles, m_blocks, units)
     out_bytes = g.N * g.H_out * g.W_out * g.num_bands * g.band_cout * fm.t_out // 1024
@@ -463,7 +524,12 @@ def _solve(g, regime, num_cores, budget, has_bias, fm, fidelity_phases, num_bank
             units = m_blocks * g.num_bands * nnb
             upc = _cdiv(units, num_cores)
             sb_h, sb_w = _subblock(bm, bn, fp32_dest)
+            _force = dict(kv.split("=") for kv in os.environ.get("TT_CONV2D_NHWC_FORCE", "").split(",") if kv)
+            if "bm" in _force and int(_force["bm"]) != bm or "bn" in _force and int(_force["bn"]) != bn:
+                continue
             for bk in k_cands or _candidates_k(g):
+                if "bk" in _force and int(_force["bk"]) != bk:
+                    continue
                 for depth in WEIGHT_MCAST_DEPTHS if mcast else (WEIGHT_DEPTH,):
                     l1 = _l1_total(g, regime, bh, bw, bn, bk, has_bias, fm, num_banks, depth)
                     if l1 > budget:
@@ -532,7 +598,9 @@ def _solve_with_mcast(g, regime, num_cores, budget, has_bias, fm, fidelity_phase
         plan = _solve(g, regime, num_cores, budget, has_bias, fm, fidelity_phases, num_banks, k_cands=[g.tap_tiles])
     if plan is None:
         plan = _solve(g, regime, num_cores, budget, has_bias, fm, fidelity_phases, num_banks)
-    if plan is not None and WEIGHT_MCAST and _weight_dominated(g, plan, has_bias, fm):
+    if plan is not None:
+        plan = _with_resident_weights(g, plan, has_bias, fm, num_banks, budget)
+    if plan is not None and WEIGHT_MCAST and _weight_dominated(g, plan, has_bias, fm, num_cores):
         mplan = _solve(g, regime, num_cores, budget, has_bias, fm, fidelity_phases, num_banks, mcast=True)
         if mplan is not None:
             return mplan
@@ -807,7 +875,8 @@ def create_program_descriptor(
         in_ct=_cdiv(g.C_in, 32),
         in_ct_block=fm.in_ct_block,
         fill_batch=_fill_batch(fm),
-        fill_ring_blocks=_fill_ring_blocks(fm),
+        fill_tiles_ring=_fill_tiles_ring(fm, plan.cache_rows, plan.cache_cols) if g.tiled else 1,
+        fill_rows_ring=_fill_rows_ring(fm),
         in_tile_bytes=fm.t_in,
         out_tiled=1 if out_tiled else 0,
         row_pitch=_cdiv(plan.block_w_out, 32) * 32 if out_tiled else 0,

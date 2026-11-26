@@ -132,12 +132,15 @@ constexpr uint32_t row_pitch = get_named_compile_time_arg_val("row_pitch");
 constexpr uint32_t pad_mode = conv2d_nhwc::c_pad_mode;
 constexpr uint32_t rows_row_bytes = in_ct_block * 32 * e_act;  // one untilized pixel row
 // TILE-input fill handshake granularity (host knob FILL_BATCH_TILES): blocks of in_ct_block tiles per
-// reader barrier / compute hand-off; cb_input_tiles / cb_input_rows hold fill_ring_blocks blocks.
+// reader barrier / compute hand-off. cb_input_tiles holds fill_tiles_ring blocks (up to a whole fill),
+// cb_input_rows fill_rows_ring blocks (two batches).
 constexpr uint32_t fill_batch = get_named_compile_time_arg_val("fill_batch");
-constexpr uint32_t fill_ring_blocks = get_named_compile_time_arg_val("fill_ring_blocks");
+constexpr uint32_t fill_tiles_ring = get_named_compile_time_arg_val("fill_tiles_ring");
+constexpr uint32_t fill_rows_ring = get_named_compile_time_arg_val("fill_rows_ring");
 constexpr uint32_t tiles_block_bytes = in_ct_block * in_tile_bytes;
 constexpr uint32_t rows_block_bytes = 32 * rows_row_bytes;  // one untilized block = 32 pixel rows
-static_assert(fill_batch >= 1 && fill_ring_blocks >= 2 * fill_batch, "fill rings hold two batches");
+static_assert(
+    !in_tiled || (fill_batch >= 1 && fill_tiles_ring >= fill_batch && fill_rows_ring >= fill_batch), "fill rings");
 // One band covers every input channel tile: an untilized row is exactly one window slot.
 constexpr bool whole_row_copy = in_tiled && num_bands == 1 && rows_row_bytes == tap_stride * e_act;
 static_assert(!is_sharded || is_window, "sharded input is gathered through the R1 window");
@@ -426,11 +429,13 @@ void kernel_main() {
                     // block are placed into the slots meanwhile.
                     [[maybe_unused]] const conv2d_nhwc::FillTiles ft = conv2d_nhwc::fill_tiles(fx);
                     [[maybe_unused]] const uint32_t ct0 = c_lo / 32;
-                    // Batched (fill_batch blocks per handshake): batch b's tile reads are issued and
-                    // pushed, then batch b-1's untilized rows are placed while compute untilizes b.
-                    [[maybe_unused]] uint32_t cur_n = 0, prev_n = 0;
-                    [[maybe_unused]] uint32_t cur_slot_row[fill_batch], cur_wt[fill_batch];
-                    [[maybe_unused]] uint32_t prev_slot_row[fill_batch], prev_wt[fill_batch];
+                    // Batched fill: blocks are read fill_batch at a time (one barrier + push per batch)
+                    // into the tiles ring, which can hold the whole fill, so every read of a fill is
+                    // issued before any placement waits on compute (compute is typically still in the
+                    // previous unit's matmul). Pushed-but-unplaced blocks queue in pq_*; the oldest batch
+                    // is placed only when the ring cannot take the next batch, or at the end of the fill.
+                    [[maybe_unused]] uint32_t cur_n = 0, pq_head = 0, pq_n = 0;
+                    [[maybe_unused]] uint32_t pq_slot_row[fill_tiles_ring], pq_wt[fill_tiles_ring];
                     [[maybe_unused]] auto place_rows = [&](uint32_t slot_row, uint32_t wt, uint32_t rows_base) {
                         const int32_t t0 = static_cast<int32_t>(wt * 32);
                         const int32_t a = fx.iw_base + static_cast<int32_t>(c_a);
@@ -478,24 +483,25 @@ void kernel_main() {
                             }
                         }
                     };
-                    // Place the previous batch: wait for its untilized blocks, copy them into the slots
-                    // (one barrier), pop per block (a pop never crosses the CB end).
-                    [[maybe_unused]] auto place_prev_batch = [&]() {
-                        if (prev_n == 0) {
-                            return;
-                        }
-                        cb_wait_front(cb_input_rows, prev_n * in_ct_block);
-                        for (uint32_t i = 0; i < prev_n; ++i) {
-                            place_rows(prev_slot_row[i], prev_wt[i], fill_rows_base + fill_rows_rd * rows_block_bytes);
-                            fill_rows_rd = fill_rows_rd + 1 == fill_ring_blocks ? 0 : fill_rows_rd + 1;
+                    // Place the oldest queued batch: wait for its untilized blocks, copy them into the
+                    // slots (one barrier), pop per block (a pop never crosses the CB end).
+                    [[maybe_unused]] auto place_oldest_batch = [&]() {
+                        const uint32_t n = pq_n < fill_batch ? pq_n : fill_batch;
+                        cb_wait_front(cb_input_rows, n * in_ct_block);
+                        for (uint32_t i = 0; i < n; ++i) {
+                            const uint32_t q =
+                                pq_head + i < fill_tiles_ring ? pq_head + i : pq_head + i - fill_tiles_ring;
+                            place_rows(pq_slot_row[q], pq_wt[q], fill_rows_base + fill_rows_rd * rows_block_bytes);
+                            fill_rows_rd = fill_rows_rd + 1 == fill_rows_ring ? 0 : fill_rows_rd + 1;
                         }
                         noc_async_read_barrier();
-                        for (uint32_t i = 0; i < prev_n; ++i) {
+                        for (uint32_t i = 0; i < n; ++i) {
                             cb_pop_front(cb_input_rows, in_ct_block);
                         }
-                        prev_n = 0;
+                        pq_head = pq_head + n < fill_tiles_ring ? pq_head + n : pq_head + n - fill_tiles_ring;
+                        pq_n -= n;
                     };
-                    // Retire the current batch's tile reads, hand them to compute, place the previous batch.
+                    // Retire the current batch's tile reads and hand them to compute.
                     [[maybe_unused]] auto flush_batch = [&]() {
                         if (cur_n == 0) {
                             return;
@@ -504,12 +510,7 @@ void kernel_main() {
                         for (uint32_t i = 0; i < cur_n; ++i) {
                             cb_push_back(cb_input_tiles, in_ct_block);
                         }
-                        place_prev_batch();
-                        for (uint32_t i = 0; i < cur_n; ++i) {
-                            prev_slot_row[i] = cur_slot_row[i];
-                            prev_wt[i] = cur_wt[i];
-                        }
-                        prev_n = cur_n;
+                        pq_n += cur_n;
                         cur_n = 0;
                     };
                     // Padding modes (RM input): one mapped image pixel (page px) -> one window slot.
@@ -571,10 +572,13 @@ void kernel_main() {
                             for (uint32_t wt = ft.wt_lo; wt <= ft.wt_hi; ++wt) {
                                 const uint32_t tr = tr_row + wt;
                                 if (cur_n == 0) {
+                                    while (pq_n + fill_batch > fill_tiles_ring) {
+                                        place_oldest_batch();
+                                    }
                                     cb_reserve_back(cb_input_tiles, fill_batch * in_ct_block);
                                 }
                                 const uint32_t tiles_dst = fill_tiles_base + fill_tiles_wr * tiles_block_bytes;
-                                fill_tiles_wr = fill_tiles_wr + 1 == fill_ring_blocks ? 0 : fill_tiles_wr + 1;
+                                fill_tiles_wr = fill_tiles_wr + 1 == fill_tiles_ring ? 0 : fill_tiles_wr + 1;
                                 for (uint32_t i = 0; i < in_ct_block; ++i) {
                                     const uint32_t ct = (ct0 + i) < in_ct ? (ct0 + i) : (in_ct - 1);
                                     uint64_t src;
@@ -592,8 +596,12 @@ void kernel_main() {
                                     }
                                     noc_async_read(src, tiles_dst + i * in_tile_bytes, in_tile_bytes);
                                 }
-                                cur_slot_row[cur_n] = slot_row;
-                                cur_wt[cur_n] = wt;
+                                {
+                                    uint32_t q = pq_head + pq_n + cur_n;
+                                    q = q < fill_tiles_ring ? q : q - fill_tiles_ring;
+                                    pq_slot_row[q] = slot_row;
+                                    pq_wt[q] = wt;
+                                }
                                 if (++cur_n == fill_batch) {
                                     flush_batch();
                                 }
@@ -680,7 +688,9 @@ void kernel_main() {
                     }
                     if constexpr (in_tiled) {
                         flush_batch();
-                        place_prev_batch();
+                        while (pq_n > 0) {
+                            place_oldest_batch();
+                        }
                     }
                     // One barrier for the whole fill: every window read lands before the first gather
                     // copy reads a slot.
