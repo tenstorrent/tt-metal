@@ -186,9 +186,6 @@ static_assert(k_block_pages == block_m_tiles * k_block_taps * panel_pages, "K-bl
 constexpr uint32_t weight_block_pages = block_k_tiles * block_n_tiles;
 constexpr uint32_t weight_block_bytes = weight_block_pages * w_tile_bytes;
 constexpr uint32_t ones_panel_bytes = k_block_chunk_tiles * act_tile_bytes;
-// Run copy: a run of consecutive output pixels in one output row is contiguous in the window
-// when s_w == 1 and a panel carries a whole tap slot.
-constexpr uint32_t ablate = get_named_compile_time_arg_val("ablate");
 // The CB the reader hands compute one A K-block in: RM panels to tilize, or (tile-direct) the tiles.
 constexpr uint32_t cb_a_block = tile_direct ? get_named_compile_time_arg_val("cb_im2col_tiles") : cb_im2col_rows;
 constexpr uint32_t a_tiles_per_row = row_pitch / 32 > 0 ? row_pitch / 32 : 1;
@@ -202,6 +199,9 @@ constexpr uint32_t a_tiles_per_row = row_pitch / 32 > 0 ? row_pitch / 32 : 1;
 //    slot (C_in not a multiple of 32, or several bands) must the rest of the slot start at zero.
 constexpr bool zero_im2col_ring = get_named_compile_time_arg_val("zero_im2col_ring") != 0;
 constexpr bool window_slots_full = whole_row_copy || (num_bands == 1 && c_in * e_act == slot_bytes);
+
+// Run copy: a run of consecutive output pixels in one output row is contiguous in the window
+// when s_w == 1 and a panel carries a whole tap slot.
 constexpr bool run_copy = is_window && s_w == 1 && chunks_per_tap == 1;
 // Otherwise (strided / chunked window gather) every pixel is its own small local copy: issued with the
 // stateful one-packet read (size + source core set once per panel) to cut the per-read issue cost.
@@ -335,7 +335,7 @@ void kernel_main() {
     ASSERT(fill_base % 64 == 0);
     ASSERT(tile_direct || rows_base % 64 == 0);
     zero_l1(fill_base, slot_bytes + (has_bias ? ones_panel_bytes : 0));
-    if constexpr (zero_im2col_ring && !(ablate & 64)) {
+    if constexpr (zero_im2col_ring) {
         zero_l1(rows_base, im2col_rows_depth * k_block_pages * act_tile_bytes);
     }
     uint32_t win_base = 0;
@@ -360,7 +360,7 @@ void kernel_main() {
     if constexpr (is_window) {
         win_base = get_write_ptr(cb_window_cache);
         ASSERT(win_base % 64 == 0);
-        if constexpr (!window_slots_full && !(ablate & 64)) {
+        if constexpr (!window_slots_full) {
             zero_l1(win_base, cache_rows * cache_cols * slot_bytes);
         }
     }
@@ -417,7 +417,7 @@ void kernel_main() {
             const uint32_t w_base = get_write_ptr(cb_weight_tiles);
             const uint32_t w_step = u * num_k_blocks + kb;
             // With prefetch, step s may have been read during step s-1 (it lands before this barrier).
-            if (!(ablate & 16) && !(weight_prefetch && prefetched_step == w_step) && injects(w_step) &&
+            if (!(weight_prefetch && prefetched_step == w_step) && injects(w_step) &&
                 !(weight_resident && w_step >= weight_depth)) {
                 load_weight_block(w_acc, b_acc, kb, n_block, band, w_base);
             }
@@ -564,8 +564,7 @@ void kernel_main() {
                         // face real weights). TILE input places mapped pixels from the untilized rows.
                         for (uint32_t c = 0; c < need_cols; ++c) {
                             if (!row_in || c < c_a || c >= c_b) {
-                                if constexpr (ablate & 128) {
-                                } else if constexpr (pad_mode == conv2d_nhwc::PAD_ZEROS) {
+                                if constexpr (pad_mode == conv2d_nhwc::PAD_ZEROS) {
                                     noc_async_read(get_noc_addr(zero_row), slot_row + c * slot_bytes, slot_bytes);
                                 } else if constexpr (!in_tiled) {
                                     read_pixel(
@@ -579,9 +578,6 @@ void kernel_main() {
                             continue;
                         }
                         if constexpr (in_tiled) {
-                            if constexpr (ablate & 1) {
-                                continue;
-                            }
                             const uint32_t tr_row = (mb.n * img_h + ih_src) * in_wt;
                             for (uint32_t wt = ft.wt_lo; wt <= ft.wt_hi; ++wt) {
                                 const uint32_t tr = tr_row + wt;
@@ -767,7 +763,7 @@ void kernel_main() {
                         if (lt == 0) {
                             noc_async_read(get_noc_addr(ones_panel), panel, ones_panel_bytes);
                         }
-                    } else if (!(ablate & 2) && !bank_run && t < num_taps && q0 < q1) {
+                    } else if (!bank_run && t < num_taps && q0 < q1) {
                         const uint32_t i = t / k_w;
                         const uint32_t j = t - i * k_w;
                         const uint32_t chunk_off = chunk * k_block_chunk_tiles * 32 * e_act;
@@ -887,9 +883,7 @@ void kernel_main() {
                     prefetched_step = w_step + 1;
                 }
             }
-            if constexpr (!(ablate & 16)) {
-                finish_weight_step(w_step, w_base);
-            }
+            finish_weight_step(w_step, w_base);
             cb_push_back(cb_weight_tiles, weight_block_pages);
             cb_push_back(cb_a_block, k_block_pages);
         }
@@ -898,7 +892,7 @@ void kernel_main() {
     // Receive-only padding steps: keep the lockstep weight stream going until every core has walked
     // mcast_units units. Nothing is pushed (compute has no unit here); the full-CB reservation waits
     // until compute has drained every slot, so the landing slot is never one still being read.
-    if constexpr (weight_mcast && !(ablate & 16)) {
+    if constexpr (weight_mcast) {
         for (uint32_t u = num_units; u < mcast_units; ++u) {
             for (uint32_t kb = 0; kb < num_k_blocks; ++kb) {
                 cb_reserve_back(cb_weight_tiles, weight_depth * weight_block_pages);

@@ -282,3 +282,54 @@
   - conv-005 is DRAM-throughput-bound at about 360 GB/s combined (peak 512). Reader-only reached about 300 GB/s even with 32 KB bank runs, so per-read size is no longer the limit. The likely limit is NoC0 link congestion near the DRAM columns.
   - Next lever: split reads across both NoCs. This needs a second producer handshake or `DM_DYNAMIC_NOC`, not done here.
 - Tests added: `test_conv2d_nhwc_pointwise.py`, 8 cases: ragged bank groups + bias (two weight slots), multi-image-row blocks, multi-row coalesced writes, ragged w-block; bf16 and fp32. Each asserts the bank-run path was selected.
+
+## Refinement 7 — Speed up the perf-flagged Panoptic-DeepLab profile (conv2d-008, conv2d-009; then the latency-bound 010–017)
+- Date: 2026-11-26
+- What was done (first located by ablation on conv-008 / 009, with temporary stub switches since removed; baseline 209 / 199 µs):
+  - **One-time zeroing** (reader). `zero_l1` issued one 512 B read per 512 B, about 15–20 µs at kernel start on 008 / 009 (all-stubbed floor 25 / 29 µs → 5 / 14 µs without it). Now:
+    - it zeroes the first 512 B from MEM_ZEROS, then doubles the zeroed prefix with local copies;
+    - `cb_im2col_rows` is zeroed only where a byte can be read before it is written: the direct gather, or TILE output with `W_out % 32 ≠ 0` (host CT `zero_im2col_ring`);
+    - the window is zeroed only when the band channels do not fill a slot (`window_slots_full`).
+  - **Batched TILE-input fill.** The reader hands compute `fill_batch = 16 / in_ct_block` blocks per barrier instead of making a reader ↔ compute round trip per block. Block indices are tracked locally, so a batch may wrap the CB while pushes and pops stay per block. `cb_input_tiles` holds up to a whole fill (≤ 256 KB), so every read of the next fill is issued while compute still runs the previous unit. Knobs: `FILL_BATCH_TILES`, `FILL_RING_BATCHES`, `FILL_TILES_RING_MAX_BYTES`.
+  - **Untilize lookahead** (compute). The next unit's fill is untilized in the pre-hook of this unit's last K-block, so the reader's placement and the next first gather overlap this unit's last matmul. The reader's order is unchanged.
+  - **Partial-grid weight multicast** (`WEIGHT_MCAST_PARTIAL_GRID`). When there are fewer units than cores (the BLOCK cells, 64 units), the receiver set is the cores holding a unit. Before this, every core re-read the whole weight from DRAM (conv-015: 40 MB). Gated on ≥ 2 receivers and a per-core stream ≤ 8 MB (`MCAST_PARTIAL_MAX_STREAM_BYTES`): conv-021's 24.8 MB stream to 16 cores measured 1304 µs vs 1112 µs.
+  - **Resident-weight upgrade** (`_with_resident_weights`). When a chosen non-multicast plan streams one K-block sequence and `weight_depth = num_k_blocks` fits, the weights are read once per core (conv-009: 26 MB → 8.6 MB). `_weight_dominated` prices resident plans per core, and a resident weight ≤ 64 KB never takes the multicast (`MCAST_MIN_RESIDENT_WEIGHT_BYTES`; conv-012 measured 20.3 µs per-core vs 26.1 µs multicast).
+  - **Tile-direct regime "tiles"** (`TILE_DIRECT`, `_tile_direct_applies`). Applies to 1×1 / stride 1 / no padding on TILE input + TILE output, W and C_in 32-aligned, one band, no bias. The input tiles are the A tiles, so the reader copies them (coalesced per shard run) straight into `cb_im2col_tiles`. There is no window, fill, untilize, gather or tilize. `_act_bytes` counts no DRAM for an L1-sharded input.
+  - **Stateful packet gather.** The strided / chunked window gather issues its per-pixel copies with `noc_async_read_one_packet_set_state` / `_with_state`. Size and source are set once per panel, and the copy address advances incrementally (conv-013: 48.8 → 42.5 µs).
+  - Reused: the R1 window fill, the R4 multicast channel, the resident-weight reader path (R6), `_cb_layout` / `_l1_total`, and the matmul / tilize / untilize helpers. Added: the fill rings and queue, the lookahead hook, the tiles regime (reader branch + layout), the zeroing gates, the multicast / resident gates, and the env-gated plan log (`TT_CONV2D_NHWC_LOG_PLAN`).
+- Measured device time (µs; one fresh `--profile` run each, all 47 golden cells; R6 baseline → now):
+
+  | Cell | Before | After | Bar |
+  |---|---|---|---|
+  | **conv-008** | 205.3 | **174.0** | 83.2 |
+  | **conv-009** | 198.7 | **134.1** | 41.6 |
+  | conv-010 | 34.2 | 31.9 | 54.7 ✓ |
+  | conv-011 | 9.0 | 8.4 | 21.3 ✓ |
+  | conv-012 | 47.9 | 20.0 | 189.5 ✓ |
+  | conv-013 | 86.4 | 42.7 | 26.9 |
+  | conv-014 | 91.0 | 24.0 | 23.3 |
+  | conv-015 | 147.7 | 45.2 | 34.7 |
+  | conv-016 | 34.6 | 21.9 | 28.2 ✓ |
+  | conv-017 | 62.0 | 23.0 | 13.7 |
+
+  Other cells moved too:
+  - Faster: 003 1246 → 901, 026 1012 → 755, 043 441 → 270, 046 62 → 34, 035 115 → 82, 029 2115 → 1866, 028 588 → 515, 024 380 → 341, 030 282 → 237, 032 85 → 64, 036 93 → 74, 040 40 → 31, 033 14.6 → 7.7.
+  - No cell is slower by more than the ~2% noise band. 021 / 031 / 038 regressed under an ungated partial-grid multicast, so the gate above was added, and they are back to 1071 / 7.0 / 3.3.
+- Accuracy achieved: PCC 0.99976–0.99983, relative RMS 0.020–0.024 on conv-008, 009 and 012–017 (bf8 / LoFi / fp32 acc). Numerics are unchanged by construction: tile-direct feeds the same bf8 values the untilize → tilize path produced.
+- Golden test progress:
+  - The perf-probe runner (same `run_conv2d_nhwc`, same tolerances) passes all 47 golden cells.
+  - `test_golden.py -k TILE` passes 39 / 39.
+  - Unit directory: 236 passed, 58 skipped (env-gated perf probes), plus the 5 new cases.
+- Issues encountered:
+  - The first ablation hook for the fill hung (the compute stub still untilized), which was fixed in the hook.
+  - Tile-direct first chose 512 tiny n-split units without multicast on conv-016 (34 → 96 µs), because its activation was priced as DRAM traffic. Fixed with sharded act = 0 in `_act_bytes`.
+  - Full-sync DEST (to get 2×4 subblocks under fp32 acc) measured worse everywhere (it loses fast tilize and pack / math overlap); not kept.
+- Findings / remaining headroom:
+  - **conv-008** (174 µs): compute-only (tilize + matmul + L1-acc packs) measures 114 µs, reader-only 84 µs, and the multicast weights add ≈ 20 µs. The weight stream is delivered once per unit (2 units / core); keeping the whole 627 KB weight resident under the multicast would halve it, but needs the lockstep to skip re-delivery.
+  - **conv-009** (134 µs) is output-DRAM-heavy (17.8 MB bf8 output to DRAM interleaved) and tilize-heavy: 702 A tiles per core vs only 4 N-tiles of reuse.
+  - The fill is still serialized behind compute, because the untilize needs the compute engine. HEIGHT-shard locality is not used: 32-column strip m-blocks pull most window tiles from remote shards and fetch 3 tile-columns for 34 columns.
+  - Next levers, not done because each is a scheme change:
+    - shard-aligned flat m-blocks with a per-core window (one fill per core, mostly local reads);
+    - a rolling window across vertically consecutive units;
+    - L1-sharded output.
+- Tests added: `test_conv2d_nhwc_tile_direct.py`, 5 cases. They cover interleaved bf16 (ragged H and C_out), interleaved bf8 + relu, HEIGHT, BLOCK (one K-block row split over several shard runs) and WIDTH. Each asserts that regime "tiles" was selected.

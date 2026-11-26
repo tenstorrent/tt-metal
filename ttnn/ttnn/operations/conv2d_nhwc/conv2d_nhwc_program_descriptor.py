@@ -84,6 +84,7 @@ WEIGHT_MCAST_GROUPS = 1
 # receiver set is then the cores that hold a unit (split_work_to_cores gives each one unit: at most
 # two row-major rectangles). 0 = per-core weight reads below one unit per core.
 WEIGHT_MCAST_PARTIAL_GRID = 1
+MCAST_PARTIAL_MAX_STREAM_BYTES = 8 * 1024 * 1024
 # A resident weight (read once per core) at most this large never takes the multicast: conv-012's
 # 8.7 KB weight measured 20.3 us per-core vs 26.1 us multicast.
 MCAST_MIN_RESIDENT_WEIGHT_BYTES = 64 * 1024
@@ -256,10 +257,6 @@ def _spatial_shape(g, regime, block_m):
     px = 32 * block_m
     if regime == "tiles":  # whole input tile-rows: bw is a multiple of 32 (W_out % 32 == 0)
         bw = min(g.W_out, px)
-        return max(1, min(g.H_out, px // bw)), bw
-    _fbw = dict(kv.split("=") for kv in os.environ.get("TT_CONV2D_NHWC_FORCE", "").split(",") if kv).get("bw")
-    if _fbw:
-        bw = min(g.W_out, int(_fbw))
         return max(1, min(g.H_out, px // bw)), bw
     if regime == "direct":
         bw = min(g.W_out, px)
@@ -435,16 +432,18 @@ def _candidates_k(g):
     return sorted(k for k in ks if 1 <= k <= g.K_band_tiles)
 
 
-def _weight_mcast_applies(g, num_units, num_n_blocks, num_cores):
+def _weight_mcast_applies(g, num_units, num_n_blocks, num_cores, stream_bytes):
     """R4 weight multicast: every unit must stream the identical weight K-block sequence (one band,
-    one n-block) and every grid core must hold a unit (the receiver set is the whole grid rectangle;
-    cores with fewer units run receive-only padding steps)."""
-    return (
-        bool(WEIGHT_MCAST)
-        and g.num_bands == 1
-        and num_n_blocks == 1
-        and (num_units >= num_cores or WEIGHT_MCAST_PARTIAL_GRID)
-    )
+    one n-block). With every grid core holding a unit the receiver set is the whole grid (cores with
+    fewer units run receive-only padding steps); with fewer units than cores (WEIGHT_MCAST_PARTIAL_GRID)
+    it is the cores holding one unit each — at least two of them, and only while one injector's whole
+    weight stream (`stream_bytes` = units per core x K-blocks x block bytes) stays small enough that
+    the injector is not the bound (conv-021: 24.8 MB to 16 cores measured 1304 us vs 1112 us)."""
+    if not (WEIGHT_MCAST and g.num_bands == 1 and num_n_blocks == 1):
+        return False
+    if num_units >= num_cores:
+        return True
+    return bool(WEIGHT_MCAST_PARTIAL_GRID) and num_units >= 2 and stream_bytes <= MCAST_PARTIAL_MAX_STREAM_BYTES
 
 
 def _weight_resident(g, num_n_blocks, num_k_blocks, weight_depth, weight_mcast=False):
@@ -547,12 +546,7 @@ def _solve(g, regime, num_cores, budget, has_bias, fm, fidelity_phases, num_bank
             units = m_blocks * g.num_bands * nnb
             upc = _cdiv(units, num_cores)
             sb_h, sb_w = _subblock(bm, bn, fp32_dest)
-            _force = dict(kv.split("=") for kv in os.environ.get("TT_CONV2D_NHWC_FORCE", "").split(",") if kv)
-            if "bm" in _force and int(_force["bm"]) != bm or "bn" in _force and int(_force["bn"]) != bn:
-                continue
             for bk in k_cands or _candidates_k(g):
-                if "bk" in _force and int(_force["bk"]) != bk:
-                    continue
                 for depth in WEIGHT_MCAST_DEPTHS if mcast else (WEIGHT_DEPTH,):
                     l1 = _l1_total(g, regime, bh, bw, bn, bk, has_bias, fm, num_banks, depth)
                     if l1 > budget:
@@ -565,7 +559,7 @@ def _solve(g, regime, num_cores, budget, has_bias, fm, fidelity_phases, num_bank
                     spill = (nkb - 1) * bm * bn * SPILL_COST * (FP32_SPILL_FACTOR if fp32_dest else 1.0)
                     unt = bm * bn * UNTILIZE_COST
                     if mcast:
-                        if not _weight_mcast_applies(g, units, nnb, num_cores):
+                        if not _weight_mcast_applies(g, units, nnb, num_cores, upc * nkb * bk_eff * bn * fm.t_w):
                             continue
                         # Lockstep: every weight step costs max(compute, delivery) (see MCAST_BYTES_PER_UNIT).
                         step_compute = (mm + tz + spill) / nkb + MCAST_STEP_COST
@@ -798,8 +792,11 @@ def create_program_descriptor(
             start += per_core
     assert start == num_units
     weight_mcast = plan.weight_mcast
-    assert not weight_mcast or _weight_mcast_applies(g, num_units, num_n_blocks, num_cores_avail)
     mcast_units = max(per_core for _, _, per_core in assignment)
+    bk_w_bytes = plan.block_k_tiles * plan.block_n_tiles * t_w  # one weight K-block
+    assert not weight_mcast or _weight_mcast_applies(
+        g, num_units, num_n_blocks, num_cores_avail, mcast_units * num_k_blocks * bk_w_bytes
+    )
     if os.environ.get(LOG_PLAN_ENV):
         print(
             f"conv2d_nhwc plan: {plan} units={num_units} cores={len(assignment)} upc={mcast_units} nkb={num_k_blocks}"
@@ -934,7 +931,6 @@ def create_program_descriptor(
         bank_run_piece=max(1, BANK_RUN_PIECE_BYTES // in_page_bytes),
         out_write_batch=_out_write_batch(g, plan.regime, bm, fm) if bank_run else 1,
         zero_im2col_ring=int(plan.regime == "direct" or (out_tiled and g.W_out % 32 != 0)),
-        ablate=int(os.environ.get("TT_CONV2D_NHWC_ABLATE", "0")),
     )
     named = list(common.items())
 

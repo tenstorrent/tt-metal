@@ -214,7 +214,7 @@ conv-022 (1×1, 0.27 of roofline) shares the path.
 
 **Outcome**: conv2d-005 went from 1845.6 to 1084 µs (median of 3 runs), under the 1123.7 µs bar (0.73 of the roofline). The pointwise cells sharing the path also moved: conv2d-022 4676.8 → 1640 µs, conv2d-027 1271 → 517 µs. Two levers did it. (1) The bank-run pointwise gather: the m-block's rows are ordered bank-major, so the reader fetches each bank's pages of the block as one run (8 KB pieces, round-robin over the banks), and the writer stores each group with one write per 4-tile-row batch. (2) Resident weights: the per-unit re-read of 64 MB of weights is gone. The op is now DRAM-throughput-bound. Ablations before the resident-weight lever: reader-only 866 µs (about 300 GB/s), writer-only 600 µs (about 220 GB/s), compute-only 411 µs. With reads and writes sharing DRAM, the op moves about 360 GB/s against a 512 GB/s peak. Next I would try splitting the DRAM reads across both NoCs (half the bank groups issued from BRISC, or `DM_DYNAMIC_NOC`) to cut the link congestion near the DRAM columns. I did not try it here: it needs a second producer into `cb_im2col_rows` (a semaphore handshake) or a NoC-mode change, and the bar was already met.
 
-### [ ] Refinement 7 — Speed up the perf-flagged Panoptic-DeepLab profile (conv2d-008, conv2d-009; then the latency-bound 010–017)
+### [x] Refinement 7 — Speed up the perf-flagged Panoptic-DeepLab profile (conv2d-008, conv2d-009; then the latency-bound 010–017)
 
 **Type**: perf
 
@@ -238,3 +238,24 @@ If 008 / 009 and the latency-bound group turn out to need different levers, file
 - Measured device-ns improves on conv2d-008 and conv2d-009 toward their bars, and the soft precision gate (PCC-only below HiFi4) still holds.
 - The golden suite is green.
 - There is no regression across the guard set: one per kernel path × layout × placement.
+
+**Outcome**:
+- **Measured** (device µs, R6 → now): conv-008 205 → **174**, conv-009 199 → **134** (bars 83.2 / 41.6, not reached); 013 86 → 43, 014 91 → 24, 015 148 → 45, 016 35 → **22** (bar met), 017 62 → 23, 012 48 → 20. 010 and 011 improved slightly.
+- **Guard set**: all 47 golden cells pass, and none is slower beyond noise. Many 3×3 cells got faster (003 −28%, 026 −25%, 043 −39%).
+- **Levers**:
+  - init-zeroing removal / doubling;
+  - a batched, whole-fill-ring TILE fill plus untilize lookahead;
+  - partial-grid weight multicast (gated);
+  - a resident-weight upgrade;
+  - the tile-direct regime for pointwise TILE input;
+  - stateful packet reads in the strided gather.
+- **Bottleneck now**:
+  - 008: compute-only 114 µs (tilize + LoFi matmul + fp32 L1-acc packs) plus about 20 µs of per-unit multicast weight re-delivery.
+  - 009: compute (702 tilized A tiles per core against 4 N-tiles of reuse) plus 17.8 MB of DRAM output.
+  - In both, the TILE fill is still serialized behind compute, because only the compute engine can untilize.
+- **Next**:
+  - shard-aligned flat m-blocks with one per-core window (mostly local, no repeated halo);
+  - a rolling window;
+  - multicast weights kept resident across units.
+
+  Not done: each is a scheme change beyond this refinement.
