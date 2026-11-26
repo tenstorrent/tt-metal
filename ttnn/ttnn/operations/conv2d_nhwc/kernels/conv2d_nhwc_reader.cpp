@@ -143,8 +143,16 @@ static_assert(
     !in_tiled || (fill_batch >= 1 && fill_tiles_ring >= fill_batch && fill_rows_ring >= fill_batch), "fill rings");
 // One band covers every input channel tile: an untilized row is exactly one window slot.
 constexpr bool whole_row_copy = in_tiled && num_bands == 1 && rows_row_bytes == tap_stride * e_act;
-static_assert(!is_sharded || is_window, "sharded input is gathered through the R1 window");
-static_assert(!in_tiled || is_window, "TILE input is gathered through the R1 window");
+// Tile-direct (host regime "tiles", CT tile_direct): a 1x1 / stride-1 / unpadded conv on TILE input
+// whose M-tiles are whole input tile-rows — the input tiles already ARE the matmul's A tiles, so the
+// reader copies them straight into cb_im2col_tiles (no window fill, untilize, gather or tilize).
+constexpr bool tile_direct = get_named_compile_time_arg_val("tile_direct") != 0;
+static_assert(!is_sharded || is_window || tile_direct, "sharded input is gathered through the R1 window");
+static_assert(!in_tiled || is_window || tile_direct, "TILE input is gathered through the R1 window");
+static_assert(
+    !tile_direct || (in_tiled && !is_window && row_pitch % 32 == 0 && row_pitch > 0 && num_taps == 1 &&
+                     num_bands == 1 && !has_bias),
+    "tile-direct: pointwise TILE input with the row-pitch output map");
 
 constexpr uint32_t num_main_k_blocks = num_tap_groups * chunks_per_tap;
 static_assert(!is_window || num_dram_banks_host == NUM_DRAM_BANKS, "host/device DRAM bank count mismatch");
@@ -181,6 +189,9 @@ constexpr uint32_t ones_panel_bytes = k_block_chunk_tiles * act_tile_bytes;
 // Run copy: a run of consecutive output pixels in one output row is contiguous in the window
 // when s_w == 1 and a panel carries a whole tap slot.
 constexpr uint32_t ablate = get_named_compile_time_arg_val("ablate");
+// The CB the reader hands compute one A K-block in: RM panels to tilize, or (tile-direct) the tiles.
+constexpr uint32_t cb_a_block = tile_direct ? get_named_compile_time_arg_val("cb_im2col_tiles") : cb_im2col_rows;
+constexpr uint32_t a_tiles_per_row = row_pitch / 32 > 0 ? row_pitch / 32 : 1;
 // One-time zeroing (only where a byte can be read before it is written):
 //  * cb_im2col_rows: the direct gather writes only a pixel's band channels (the panel's lead / K-pad
 //    columns stay as initialized), and a partly valid TILE output tile-row stores its padding rows;
@@ -192,6 +203,9 @@ constexpr uint32_t ablate = get_named_compile_time_arg_val("ablate");
 constexpr bool zero_im2col_ring = get_named_compile_time_arg_val("zero_im2col_ring") != 0;
 constexpr bool window_slots_full = whole_row_copy || (num_bands == 1 && c_in * e_act == slot_bytes);
 constexpr bool run_copy = is_window && s_w == 1 && chunks_per_tap == 1;
+// Otherwise (strided / chunked window gather) every pixel is its own small local copy: issued with the
+// stateful one-packet read (size + source core set once per panel) to cut the per-read issue cost.
+constexpr bool packet_copy = is_window && !run_copy && k_block_chunk_tiles * 32 * e_act <= NOC_MAX_BURST_SIZE;
 
 // Zero an L1 range over the NoC (never a RISC store loop): the first MEM_ZEROS_SIZE bytes come from
 // the hardware zero region, then the zeroed prefix is doubled with local copies (log2 steps, one
@@ -317,9 +331,9 @@ void kernel_main() {
     const uint32_t fill_base = get_write_ptr(cb_fill_constants);
     const uint32_t zero_row = fill_base;                 // slot_bytes of zeros
     const uint32_t ones_panel = fill_base + slot_bytes;  // 32 rows of [1, 0, ..., 0]
-    const uint32_t rows_base = get_write_ptr(cb_im2col_rows);
+    [[maybe_unused]] const uint32_t rows_base = tile_direct ? 0 : get_write_ptr(cb_im2col_rows);
     ASSERT(fill_base % 64 == 0);
-    ASSERT(rows_base % 64 == 0);
+    ASSERT(tile_direct || rows_base % 64 == 0);
     zero_l1(fill_base, slot_bytes + (has_bias ? ones_panel_bytes : 0));
     if constexpr (zero_im2col_ring && !(ablate & 64)) {
         zero_l1(rows_base, im2col_rows_depth * k_block_pages * act_tile_bytes);
@@ -339,7 +353,7 @@ void kernel_main() {
     // TILE-input fill rings (block = in_ct_block tiles): written / read at locally tracked block
     // indices so a batch may wrap the CB end; pushes and pops stay per block.
     [[maybe_unused]] uint32_t fill_tiles_base = 0, fill_rows_base = 0, fill_tiles_wr = 0, fill_rows_rd = 0;
-    if constexpr (in_tiled) {
+    if constexpr (in_tiled && is_window) {
         fill_tiles_base = get_write_ptr(cb_input_tiles);
         fill_rows_base = get_read_ptr(cb_input_rows);
     }
@@ -703,9 +717,47 @@ void kernel_main() {
             // ---- gather_im2col_block: block_m_tiles x k_block_taps panels -------------------------
             // One reservation, one barrier and one push per K-block (the block factor sets the
             // synchronization grouping); panels sit at (mt * k_block_taps + lt) * panel_pages.
-            cb_reserve_back(cb_im2col_rows, k_block_pages);
-            const uint32_t k_block_base = get_write_ptr(cb_im2col_rows);
-            for (uint32_t mt = 0; mt < block_m_tiles; ++mt) {
+            cb_reserve_back(cb_a_block, k_block_pages);
+            const uint32_t k_block_base = get_write_ptr(cb_a_block);
+            if constexpr (tile_direct) {
+                // M-tile mt = output tile-row (h0 + r, w0 / 32 + wl) = input tile-row tr; its K-block
+                // tiles are channel tiles [ct0, ct0 + real_chunk) at (mt * block_k_tiles + c). Runs of
+                // channel tiles inside one shard are contiguous: one read per run.
+                const uint32_t ct0 = chunk * k_block_chunk_tiles;
+                for (uint32_t mt = 0; mt < block_m_tiles; ++mt) {
+                    const uint32_t r = mt / a_tiles_per_row;
+                    const uint32_t wl = mt - r * a_tiles_per_row;
+                    if (r >= mb.valid_h || wl * 32 >= mb.valid_w) {
+                        continue;  // padding tile-row: its output tile-row is never stored
+                    }
+                    const uint32_t tr = (mb.n * img_h + mb.h0 + r) * in_wt + mb.w0 / 32 + wl;
+                    const uint32_t dst = k_block_base + mt * block_k_tiles * in_tile_bytes;
+                    for (uint32_t c = 0; c < real_chunk;) {
+                        const uint32_t ct = ct0 + c;
+                        uint32_t n = 1;
+                        uint64_t src;
+                        if constexpr (is_sharded) {
+                            const uint32_t sh_row = tr / shard_px;
+                            const uint32_t sh_col = ct / shard_ch;
+                            n = (sh_col + 1) * shard_ch - ct;
+                            if (n > real_chunk - c) {
+                                n = real_chunk - c;
+                            }
+                            src = (sh_row == own_shard_row && sh_col == own_slice)
+                                      ? get_noc_addr(
+                                            shard_base +
+                                            ((tr - sh_row * shard_px) * shard_ch + (ct - sh_col * shard_ch)) *
+                                                in_tile_bytes)
+                                      : in_acc.get_noc_addr(tr * in_ct + ct);
+                        } else {
+                            src = in_acc.get_noc_addr(tr * in_ct + ct);
+                        }
+                        noc_async_read(src, dst + c * in_tile_bytes, n * in_tile_bytes);
+                        c += n;
+                    }
+                }
+            }
+            for (uint32_t mt = 0; mt < (tile_direct ? 0 : block_m_tiles); ++mt) {
                 const uint32_t q0 = mt * 32;
                 const uint32_t q1 = (q0 + 32) < valid_px ? (q0 + 32) : valid_px;
                 for (uint32_t lt = 0; lt < k_block_taps; ++lt) {
@@ -728,9 +780,30 @@ void kernel_main() {
                             c = 0;
                             ++r;
                         }
+                        if constexpr (packet_copy) {
+                            // Every per-pixel copy of this panel has the same size and source core.
+                            noc_async_read_one_packet_set_state(get_noc_addr(win_base), copy_bytes);
+                        }
                         while (q < q1) {
                             const uint32_t dst = panel + (q - q0) * panel_row_bytes;
-                            if constexpr (is_window) {
+                            if constexpr (packet_copy) {
+                                // The rest of this block row: sources s_w slots apart, one panel row each.
+                                uint32_t run = mb.valid_w - c;
+                                if (run > q1 - q) {
+                                    run = q1 - q;
+                                }
+                                uint32_t src = win_base +
+                                               ((r * s_h + i * d_h) * cache_cols + (c * s_w + j * d_w)) * slot_bytes +
+                                               chunk_off;
+                                uint32_t d = dst;
+                                for (uint32_t k = 0; k < run; ++k) {
+                                    noc_async_read_one_packet_with_state(src, d);
+                                    src += s_w * slot_bytes;
+                                    d += panel_row_bytes;
+                                }
+                                q += run;
+                                c += run;
+                            } else if constexpr (is_window) {
                                 const uint32_t slot_idx = (r * s_h + i * d_h) * cache_cols + (c * s_w + j * d_w);
                                 const uint32_t src = win_base + slot_idx * slot_bytes + chunk_off;
                                 if constexpr (run_copy) {
@@ -818,7 +891,7 @@ void kernel_main() {
                 finish_weight_step(w_step, w_base);
             }
             cb_push_back(cb_weight_tiles, weight_block_pages);
-            cb_push_back(cb_im2col_rows, k_block_pages);
+            cb_push_back(cb_a_block, k_block_pages);
         }
     }
 

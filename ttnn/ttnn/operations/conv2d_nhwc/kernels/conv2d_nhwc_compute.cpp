@@ -64,6 +64,8 @@ constexpr bool fuse_relu = get_named_compile_time_arg_val("fuse_relu") != 0;
 constexpr uint32_t cb_input_tiles = get_named_compile_time_arg_val("cb_input_tiles");
 constexpr uint32_t cb_input_rows = get_named_compile_time_arg_val("cb_input_rows");
 constexpr uint32_t in_ct_block = get_named_compile_time_arg_val("in_ct_block");
+// Tile-direct (host regime "tiles"): the reader delivers the A tiles themselves; no untilize / tilize.
+constexpr bool tile_direct = get_named_compile_time_arg_val("tile_direct") != 0;
 
 constexpr uint32_t in0_num_subblocks = block_m_tiles / out_subblock_h;
 constexpr uint32_t in1_num_subblocks = block_n_tiles / out_subblock_w;
@@ -85,7 +87,7 @@ struct TilizeIm2colBlock {
             // onto stale CB contents. Disarm it; the helper re-arms it for the next spill.
             pack_reconfig_l1_acc(0);
         }
-        if constexpr (in_tiled) {
+        if constexpr (in_tiled && !tile_direct) {
             if (block == 0 && window_tile_blocks > 0) {
                 compute_kernel_lib::untilize<in_ct_block, cb_input_tiles, cb_input_rows>(window_tile_blocks);
             }
@@ -93,7 +95,8 @@ struct TilizeIm2colBlock {
                 compute_kernel_lib::untilize<in_ct_block, cb_input_tiles, cb_input_rows>(next_tile_blocks);
             }
         }
-        if constexpr (get_named_compile_time_arg_val("ablate") & 32) {
+        if constexpr (tile_direct) {
+        } else if constexpr (get_named_compile_time_arg_val("ablate") & 32) {
             constexpr uint32_t n = block_m_tiles * block_k_tiles;
             cb_wait_front(cb_im2col_rows, n);
             cb_pop_front(cb_im2col_rows, n);
@@ -157,7 +160,7 @@ void kernel_main() {
     constexpr uint32_t ablate = get_named_compile_time_arg_val("ablate");
     for (uint32_t u = 0; u < num_units; ++u) {
         TilizeIm2colBlock pre_k_block{};
-        if constexpr (in_tiled) {
+        if constexpr (in_tiled && !tile_direct) {
             auto fill_blocks = [&](uint32_t local) -> uint32_t {
                 const uint32_t unit = first_unit + local;
                 if (local >= num_units || !conv2d_nhwc::unit_fills_window(unit, local)) {

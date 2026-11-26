@@ -84,6 +84,9 @@ WEIGHT_MCAST_GROUPS = 1
 # receiver set is then the cores that hold a unit (split_work_to_cores gives each one unit: at most
 # two row-major rectangles). 0 = per-core weight reads below one unit per core.
 WEIGHT_MCAST_PARTIAL_GRID = 1
+# A resident weight (read once per core) at most this large never takes the multicast: conv-012's
+# 8.7 KB weight measured 20.3 us per-core vs 26.1 us multicast.
+MCAST_MIN_RESIDENT_WEIGHT_BYTES = 64 * 1024
 # Injector prefetch (reader CT weight_prefetch): issue step s+1's DRAM read before multicasting step s.
 WEIGHT_MCAST_PREFETCH = 0
 WINDOW_STAGING_DEPTH = 2  # alternating halves: DRAM bank runs into one while the other drains
@@ -109,6 +112,9 @@ OUTPUT_WRITE_BATCH = 4
 # its K-block across units, so the reader reads every block once per core instead of once per unit.
 # 0 = re-read per unit.
 WEIGHT_RESIDENT = 1
+# Refinement 7 regime "tiles" (_tile_direct_applies): pointwise TILE-input convs read the input tiles
+# straight into the matmul's A CB instead of untilize -> window -> gather -> tilize. 0 = window path.
+TILE_DIRECT = 1
 # Share of the allocatable worker L1 the CB set may use (headroom for anything
 # else resident in L1 alongside the program).
 L1_BUDGET_FRACTION = 0.85
@@ -248,6 +254,9 @@ def _cache_extent(g, bh, bw):
 def _spatial_shape(g, regime, block_m):
     """Step 3 of the extent selection: (block_h_out, block_w_out) for a target block_m."""
     px = 32 * block_m
+    if regime == "tiles":  # whole input tile-rows: bw is a multiple of 32 (W_out % 32 == 0)
+        bw = min(g.W_out, px)
+        return max(1, min(g.H_out, px // bw)), bw
     _fbw = dict(kv.split("=") for kv in os.environ.get("TT_CONV2D_NHWC_FORCE", "").split(",") if kv).get("bw")
     if _fbw:
         bw = min(g.W_out, int(_fbw))
@@ -341,6 +350,15 @@ def _cb_layout(g, regime, bh, bw, block_n, block_k, has_bias, fm, num_banks, wei
     # RM output: reblock_and_untilize pushes one tile-row (block_n tiles) at a time. TILE output: the
     # TileRowMajor matmul pushes one subblock row group (out_subblock_h tile-rows) at a time.
     out_group = _subblock(bm, block_n, fm.fp32_dest)[0] if fm.out_tiled else _out_write_batch(g, regime, bm, fm)
+    if regime == "tiles":
+        # Tile-direct: the reader delivers the A tiles (input format) double-buffered per K-block.
+        return {
+            CB_FILL_CONSTANTS: (slot, 1),
+            CB_IM2COL_TILES: (fm.t_in, IM2COL_ROWS_DEPTH * bm * bk),
+            CB_WEIGHT_TILES: (t_w, weight_depth * bk * block_n),
+            CB_MATMUL_PARTIALS: (t_p, bm * block_n),
+            CB_OUTPUT_ROWS: (t_out, OUTPUT_ROWS_DEPTH * out_group * block_n),
+        }
     layout = {
         CB_FILL_CONSTANTS: (slot + has_bias * chunk * t_act, 1),  # zero row + bias ones-panel
         CB_IM2COL_ROWS: (t_act, IM2COL_ROWS_DEPTH * bm * bk),
@@ -441,12 +459,15 @@ def _weight_resident(g, num_n_blocks, num_k_blocks, weight_depth, weight_mcast=F
     )
 
 
-def _act_bytes(g, regime, bh, bw, bm, m_blocks, units):
+def _act_bytes(g, regime, bh, bw, bm, m_blocks, units, t_in=0):
     """Activation bytes the gather pulls: one window fill per (m_block, band) (R1, reused across the
     m-block's n-block units), or the full K-wide gather of every unit's pixels (R2)."""
     if regime == "window":
         rows, cols = _cache_extent(g, bh, bw)
         return m_blocks * g.num_bands * rows * cols * g.band_cin * g.e_act
+    if regime == "tiles":
+        # Input tiles of every unit (re-read per n-block); an L1-sharded input moves no DRAM bytes.
+        return 0 if g.sharded else units * bm * g.K_band_tiles * t_in
     return units * bm * 32 * g.num_taps * g.band_cin * g.e_act
 
 
@@ -497,9 +518,11 @@ def _weight_dominated(g, plan, has_bias, fm, num_cores):
     if _weight_resident(g, _cdiv(g.N_band_tiles, plan.block_n_tiles), nkb, plan.weight_depth):
         if _pointwise_direct(g, plan.regime, fm):
             return False  # nothing is re-read per unit (solve-side pricing is scoped to pointwise plans)
+        if nkb * plan.block_k_tiles * plan.block_n_tiles * fm.t_w <= MCAST_MIN_RESIDENT_WEIGHT_BYTES:
+            return False  # one small read per core: the multicast lockstep would cost more (conv-012)
         units = min(units, num_cores)
     w_bytes = units * nkb * plan.block_k_tiles * plan.block_n_tiles * fm.t_w
-    act = _act_bytes(g, plan.regime, plan.block_h_out, plan.block_w_out, plan.block_m_tiles, m_blocks, units)
+    act = _act_bytes(g, plan.regime, plan.block_h_out, plan.block_w_out, plan.block_m_tiles, m_blocks, units, fm.t_in)
     out_bytes = g.N * g.H_out * g.W_out * g.num_bands * g.band_cout * fm.t_out // 1024
     return w_bytes > act + out_bytes
 
@@ -538,7 +561,7 @@ def _solve(g, regime, num_cores, budget, has_bias, fm, fidelity_phases, num_bank
                     bk_eff = taps * chunk
                     nkb = _cdiv(g.num_taps, taps) * _cdiv(g.tap_tiles, chunk) + has_bias
                     mm = bm * bn * k_real * fidelity_phases * (1.0 + 1.0 / (sb_h * sb_w))
-                    tz = nkb * bm * bk_eff * TILIZE_COST
+                    tz = 0.0 if regime == "tiles" else nkb * bm * bk_eff * TILIZE_COST
                     spill = (nkb - 1) * bm * bn * SPILL_COST * (FP32_SPILL_FACTOR if fp32_dest else 1.0)
                     unt = bm * bn * UNTILIZE_COST
                     if mcast:
@@ -549,7 +572,7 @@ def _solve(g, regime, num_cores, budget, has_bias, fm, fidelity_phases, num_bank
                         step_compute += MCAST_SHALLOW_STALL if depth <= WEIGHT_DEPTH else 0.0
                         step_delivery = MCAST_STEP_LATENCY + bk_eff * bn * fm.t_w / MCAST_BYTES_PER_UNIT
                         compute = upc * (nkb * max(step_compute, step_delivery) + unt + UNIT_OVERHEAD_COST)
-                        act = _act_bytes(g, regime, bh, bw, bm, m_blocks, units)
+                        act = _act_bytes(g, regime, bh, bw, bm, m_blocks, units, fm.t_in)
                         dram = (act + upc * nkb * bk_eff * bn * fm.t_w) / DRAM_BYTES_PER_UNIT  # weights read once
                         tail = num_cores * bm * bn * fm.t_out / OUT_TAIL_BYTES_PER_UNIT
                     else:
@@ -607,10 +630,30 @@ def _solve_with_mcast(g, regime, num_cores, budget, has_bias, fm, fidelity_phase
     return plan
 
 
+def _tile_direct_applies(g, has_bias, fm):
+    """Refinement 7 regime "tiles": a 1x1 / stride-1 / unpadded conv on TILE input with TILE output,
+    32-aligned W and C_in, one band, no bias — every output tile-row's A tiles are input tiles."""
+    return bool(
+        TILE_DIRECT
+        and g.tiled
+        and fm.out_tiled
+        and (g.kH, g.kW, g.s_h, g.s_w) == (1, 1, 1, 1)
+        and (g.pt, g.pb, g.pl, g.pr) == (0, 0, 0, 0)
+        and g.num_bands == 1
+        and not has_bias
+        and g.C_in % 32 == 0
+        and g.W % 32 == 0
+    )
+
+
 def select_plan(g, num_cores, budget, has_bias, fm, fidelity_phases, num_banks):
     """Regime-selection function (op_design.md §Regimes) + extent solve."""
     overlap = (g.kH - 1) * g.d_h >= g.s_h or (g.kW - 1) * g.d_w >= g.s_w
     forced = os.environ.get(FORCE_REGIME_ENV, "").strip().lower()
+    if _tile_direct_applies(g, has_bias, fm):
+        plan = _solve_with_mcast(g, "tiles", num_cores, budget, has_bias, fm, fidelity_phases, num_banks)
+        if plan is not None:
+            return plan
     if g.sharded or g.tiled:
         # Channel-sliced shards: the window fill is the one place that assembles a pixel's full C_in
         # from its per-core channel slices (the row gather), so the sharded path is always R1.
@@ -769,7 +812,7 @@ def create_program_descriptor(
         CB_WINDOW_CACHE: act_dtype,
         CB_FILL_CONSTANTS: act_dtype,
         CB_IM2COL_ROWS: act_dtype,
-        CB_IM2COL_TILES: act_dtype,
+        CB_IM2COL_TILES: in_dtype if plan.regime == "tiles" else act_dtype,
         CB_WEIGHT_TILES: w_dtype,
         CB_MATMUL_PARTIALS: p_dtype,
         CB_OUTPUT_ROWS: out_dtype,
@@ -815,6 +858,7 @@ def create_program_descriptor(
         num_dram_banks=num_banks,
         im2col_rows_depth=IM2COL_ROWS_DEPTH,
         is_window=1 if plan.regime == "window" else 0,
+        tile_direct=1 if plan.regime == "tiles" else 0,
         img_n=g.N,
         img_h=g.H,
         img_w=g.W,
