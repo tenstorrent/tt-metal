@@ -20,6 +20,7 @@ from models.experimental.alpamayo2_edge.tt.text.model_config import (
 )
 from models.experimental.alpamayo2_edge.tt.text.prefill import PrefillChunk
 from models.experimental.alpamayo2_edge.tt.text.rmsnorm import TtTextRMSNorm
+from models.experimental.alpamayo2_edge.tt.text.sampling import TtTokenSampler
 from models.experimental.alpamayo2_edge.tt.weights import linear_weight
 
 
@@ -83,6 +84,10 @@ class TtLanguageModel(LightweightModule):
         selector[0, 0, 0, prompt_len - 1 - start] = 1.0
         return ttnn.from_torch(selector, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
 
+    @property
+    def vocab(self) -> int:
+        return sum(chunk.n for chunk in self.lm_head)
+
     def _next_token_logits(self, x) -> ttnn.Tensor:
         """The logits of row 0 of ``x`` ``[1, 1, TILE, hidden]`` in L1, ``[1, 1, 1, vocab]`` row-major in DRAM:
         reading one row back moves a 32nd of the tile row. Consumes ``x``."""
@@ -131,11 +136,13 @@ class TtLanguageModel(LightweightModule):
         ttnn.deallocate(h)
         return self._next_token_logits(last)
 
-    def decode(self, x, cos, sin, cache_index) -> ttnn.Tensor:
+    def decode(self, x, cos, sin, cache_index, sampler: TtTokenSampler) -> tuple[ttnn.Tensor, ttnn.Tensor]:
         """Writes the token in row 0 of ``x`` ``[1, 1, DECODE_ROWS, hidden]`` at ``cache_index``. Consumes ``x``.
 
-        Returns the logits after the token, ``[1, 1, 1, vocab]`` row-major in DRAM.
+        Returns the logits after the token, ``[1, 1, 1, vocab]`` row-major in DRAM, and the token
+        ``sampler`` draws from them, which it also writes to its ``token``.
         """
         for layer, cache in zip(self.layers, self.caches):
             x = layer.forward_decode(x, cos, sin, cache_index, cache)
-        return self._next_token_logits(x)
+        logits = self._next_token_logits(x)
+        return logits, sampler(logits)

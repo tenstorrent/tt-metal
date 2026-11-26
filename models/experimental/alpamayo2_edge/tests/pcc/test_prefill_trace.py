@@ -77,4 +77,6 @@ def test_prefill_trace(device):
             assert_pcc(expected, logits, LOGITS_PCC)
             token = top_token(expected)
             assert top_token(logits) == token, f"{path}: token {top_token(logits)}, reference {token}"
-            assert_pcc(reference.decode(token), tt_model.decode(token), LOGITS_PCC)
+            decoded, drawn = tt_model.decode(token)
+            assert_pcc(reference.decode(token), decoded, LOGITS_PCC)
+            assert drawn == top_token(decoded), f"{path}: drawn {drawn}, most likely {top_token(decoded)}"

@@ -11,7 +11,7 @@ replay's logits are checked after the signposted region.
 
 ``test_decode_perf``: after an untraced prefill, the first decode step compiles and is the PCC
 gate, the next one captures the trace, and ``DECODE_STEPS`` steps replay it between the
-signposts, each at the next cache index.
+signposts, each at the next cache index on the token the step before drew on device.
 
 Run under ``python -m tracy -p -r -v -m pytest ...`` with ``-k`` for one of them, and report the
 ops CSV with ``tt-perf-report --tracing-mode``.
@@ -21,8 +21,9 @@ import pytest
 import torch
 
 import ttnn
+from models.experimental.alpamayo2_edge.host.generation import TEMPERATURE, TOP_P
 from models.experimental.alpamayo2_edge.host.mrope import decode_position
-from models.experimental.alpamayo2_edge.tests.common import assert_pcc, driving_prompt, text_config
+from models.experimental.alpamayo2_edge.tests.common import assert_pcc, driving_prompt, prompt_config, text_config
 from models.experimental.alpamayo2_edge.tests.text_common import (
     LOGITS_PCC,
     cache_len,
@@ -38,6 +39,7 @@ from models.experimental.alpamayo2_edge.tests.text_common import (
 from models.experimental.alpamayo2_edge.tt.text.model import TtLanguageModel
 from models.experimental.alpamayo2_edge.tt.text.model_config import prefill_rows
 from models.experimental.alpamayo2_edge.tt.text.rope import TtDecodeRope
+from models.experimental.alpamayo2_edge.tt.text.sampling import TtTokenSampler
 from models.experimental.alpamayo2_edge.tt.text.traced_decode import TtTracedDecode
 
 DECODE_STEPS = 8
@@ -114,12 +116,13 @@ def test_decode_perf(device):
 
     rope_delta = driving_prompt().rope_delta
     rope = TtDecodeRope(device, text_config(), prompt_len + UNTIMED_STEPS + DECODE_STEPS)
-    decode = TtTracedDecode(device, tt_model, rope)
+    decode = TtTracedDecode(device, tt_model, rope, TtTokenSampler(device, prompt_config(), tt_model.vocab))
 
-    def step(index: int) -> torch.Tensor:
-        return decode(token, index, decode_position(index, rope_delta))
+    def step(index: int, **kwargs) -> tuple[int, torch.Tensor | None]:
+        return decode(index, decode_position(index, rope_delta), index, temperature=TEMPERATURE, top_p=TOP_P, **kwargs)
 
-    assert_pcc(expected, step(prompt_len), LOGITS_PCC)
+    assert_pcc(expected, step(prompt_len, token=token, read_logits=True)[1], LOGITS_PCC)
+    # The timed steps decode the tokens drawn on device, as a chain of thought does.
     step(prompt_len + 1)
     try:
         ttnn.synchronize_device(device)

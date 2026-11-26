@@ -93,7 +93,9 @@ def test_model(device):
             prompt = driving_prompt(nav_text, seed)
             tokens, expected = greedy(reference, prompt)
             logger.info(f"{nav_text!r}: reference chain of thought {load_tokenizer().decode(tokens)!r}")
-            actual = [tt_model.prefill(prompt)] + [tt_model.decode(token) for token in tokens[:-1]]
+            first = tt_model.prefill(prompt)
+            decoded = [tt_model.decode(token) for token in tokens[:-1]]
+            actual = [first] + [logits for logits, _ in decoded]
 
             for step, (reference_logits, logits) in enumerate(zip(expected, actual)):
                 logger.info(f"step {step}")
@@ -101,4 +103,11 @@ def test_model(device):
                 assert (
                     top_token(logits) == tokens[step]
                 ), f"step {step}: token {top_token(logits)}, reference {tokens[step]}"
+            for step, (logits, drawn) in enumerate(decoded, start=1):
+                assert drawn == top_token(logits), f"step {step}: drawn {drawn}, most likely {top_token(logits)}"
+
+            # The same chain of thought with every token after the first drawn on device and fed to
+            # the next step there; generate decodes the last token too, past the rows checked.
+            generated = tt_model.generate(prompt, max_new_tokens=MAX_COT_TOKENS, temperature=0)
+            assert generated == tokens, f"generated {generated}, reference {tokens}"
             check_kv_cache(tt_model, reference, len(prompt) + len(tokens) - 1)

@@ -4,14 +4,12 @@
 
 from typing import Callable
 
-import torch
-
 import ttnn
 
 
 class TtTrace:
-    """A device-only ``step`` that returns one tensor, replayed from a trace; each call returns the
-    output's host copy.
+    """A device-only ``step`` that returns a tensor or a tuple of them, replayed from a trace; each call
+    returns ``to_host`` of the outputs.
 
     ``step`` reads its inputs from device tensors its owner overwrites from the host between calls.
     Every buffer a replay reads must be allocated before the capture: a replay writes its
@@ -25,7 +23,7 @@ class TtTrace:
     shapes changed.
     """
 
-    def __init__(self, device, step: Callable[[], ttnn.Tensor], to_host: Callable[[ttnn.Tensor], torch.Tensor]):
+    def __init__(self, device, step: Callable[[], ttnn.Tensor | tuple], to_host: Callable[..., object]):
         self.device = device
         self.step = step
         self.to_host = to_host
@@ -33,12 +31,13 @@ class TtTrace:
         self.trace_id = None
         self.output = None
 
-    def __call__(self) -> torch.Tensor:
+    def __call__(self):
         if not self.compiled:
             output = self.step()
             self.compiled = True
             out = self.to_host(output)
-            ttnn.deallocate(output)
+            for tensor in _tensors(output):
+                ttnn.deallocate(tensor)
             return out
         if self.trace_id is None:
             self._capture()
@@ -59,10 +58,15 @@ class TtTrace:
     def release(self):
         if self.trace_id is not None:
             ttnn.release_trace(self.device, self.trace_id)
-            ttnn.deallocate(self.output)
+            for tensor in _tensors(self.output):
+                ttnn.deallocate(tensor)
             self.trace_id = None
             self.output = None
 
     def reset(self):
         self.release()
         self.compiled = False
+
+
+def _tensors(output) -> tuple:
+    return output if isinstance(output, tuple) else (output,)
