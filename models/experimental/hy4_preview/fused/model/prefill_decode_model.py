@@ -76,8 +76,9 @@ LATENT_SCALE = 1.0430  # (fused/README.md "Accuracy": the stack's truncating pac
 RESERVE_GB = {6: 3.0, 78: 16.5}  # (78 layers: 15,709 MB with experts tp32, 16,002 MB with tp8g4)
 # The range sized from what the decode side USES (experts tp8g4), MiB a chip: what it takes with every MoE layer
 # shared, plus a layer's two expert streams for every MoE layer that is not, plus headroom. Measured: 3,138 MiB with
-# 77 shared layers (g50e_engine_L78), 8,484 MiB with 45 (g50_ax2: 3,138 + 32 x 167.06), 16,002 MiB with none. The rule
-# before this (16.5 GiB less 167 MiB a shared layer) left 897 MiB of the range unused: 63 pool frames.
+# 77 shared layers (g50e_engine_L78), 8,484 MiB with 45 (g50_ax2: 3,138 + 32 x 167.06), 16,002 MiB with none. The
+# default rule (16.5 GiB less 167 MiB a shared layer) leaves 897 MiB of the range unused: 63 pool frames. Asked for
+# with reserve_gb="use" (the one run with it, g50e_serve_r2, ended in a device timeout whose cause is not known).
 RESERVE_USED_MB = {78: (3138, 167.06)}
 RESERVE_HEADROOM_MB = 192
 # DRAM a chip one prefill pass works in, outside the range (the trace's own tensors: its capture needs them free, and
@@ -141,7 +142,7 @@ class PrefillDecodeModel:
         of the decode side is then in the shared order (expert_order="shared"); experts tp8g4 only.
         max_positions: positions a row holds (frames of 8,192); the stack's caches are allocated for 8 rows of it
         (1,805 B a position a chip over the 78 + 21 layer slots). reserve_gb: the DRAM range of the decode side, per
-        chip (default by depth). stores: only on the mock, where no stack is built: two tensors of the stack's
+        chip (default by depth; "use": what the decode side uses plus RESERVE_HEADROOM_MB). stores: only on the mock, where no stack is built: two tensors of the stack's
         layout (tests)."""
         t0 = time.perf_counter()
         self.mesh, self.layers = mesh_device, int(layers)
@@ -157,13 +158,15 @@ class PrefillDecodeModel:
         self.shared = None  # moe/shared.py SharedLayers: the shared layers' gate | up and down tensors
         assert all(0 < n < self.layers for n in self.shared_layers), (self.shared_layers, self.layers)
         assert not self.shared_layers or mlp_split == "tp8g4", "shared experts are the 8-chip-group layout's"
-        reserve = int(float(reserve_gb if reserve_gb is not None else RESERVE_GB.get(self.layers, 16.5)) * (1 << 30))
-        if reserve_gb is None and self.layers in RESERVE_USED_MB and mlp_split == "tp8g4":
+        if reserve_gb == "use":  # (the range from what the decode side uses: RESERVE_USED_MB)
+            assert self.layers in RESERVE_USED_MB and mlp_split == "tp8g4", (self.layers, mlp_split)
             base, a_layer = RESERVE_USED_MB[self.layers]
             own = self.layers - 1 - len(self.shared_layers)  # (MoE layers whose streams the decode side holds itself)
             reserve = int(base + own * a_layer + RESERVE_HEADROOM_MB) << 20
-        elif reserve_gb is None:  # (the shared layers' two streams are not allocated inside the range)
-            reserve -= len(self.shared_layers) * SHARED_MB << 20
+        else:
+            reserve = int(float(reserve_gb if reserve_gb is not None else RESERVE_GB.get(self.layers, 16.5)) * (1 << 30))
+            if reserve_gb is None:  # (the shared layers' two streams are not allocated inside the range)
+                reserve -= len(self.shared_layers) * SHARED_MB << 20
         banks = RS.dram_view(mesh_device)["banks"]
         try:
             if is_mock():
@@ -189,6 +192,10 @@ class PrefillDecodeModel:
                 need = int(work_mb)
             if self.pooled:
                 stores = self._make_pool(stores, int(max_positions), pool_frames, need)
+            # Where the stack's capture can put its tensors: the DRAM that is free NOW (the ballast and the pool are
+            # allocated). Every replay writes through those addresses, so nothing allocated after the capture may
+            # lie there: checked below, when the decode side and the store's programs exist (work_area_check).
+            self._capture_free = self._free_dram()
             if not is_mock():
                 view = RS.dram_view(mesh_device)
                 free = view["free"] * banks >> 20
@@ -260,6 +267,12 @@ class PrefillDecodeModel:
                 dm.set_tables([None] * ROWS)  # (no row has a conversation: every table unmapped)
             used, outside = self.reserve.close(before)
             assert not outside, f"DRAM tensors of the decode side outside the reserved range: {outside}"
+            self._at_capture = before
+            inside = self.work_area_check()
+            assert not inside, (
+                f"DRAM buffers allocated after the stack's capture lie where the capture's tensors can be (a replay "
+                f"writes over them): {inside[:6]}"
+            )
             status = {} if is_mock() else dm.status()
             assert not status, f"the warm-up left a status: {str(status)[:600]}"
             for r in range(ROWS):
@@ -276,7 +289,10 @@ class PrefillDecodeModel:
                 f"HY4_PDM PrefillDecodeModel: {self.layers} layers, {self.max_positions} positions a row, prefill stack "
                 f"{prefill_layout} built in {t_stack:.0f} s, decode model and both captures in {time.perf_counter() - t1:.0f} s "
                 f"({used * banks >> 20} MB a chip of a {reserve >> 20} MB reserve; experts of layers "
-                f"{self.shared_layers or 'none'} in one copy); {self.restore.summary()}; "
+                f"{self.shared_layers or 'none'} in one copy); the DRAM free at the stack's capture: {len(self._capture_free)} "
+                f"blocks a bank, {sum(min(hi, self._bank_bytes()) - lo for lo, hi in self._capture_free if lo < self._bank_bytes()) * banks >> 20} MB a chip, "
+                f"none of the {len(RS.buffers(mesh_device, 'DRAM')) - len(before)} buffers allocated since lies in them; "
+                f"{self.restore.summary()}; "
                 f"DRAM a chip {pb.dram(mesh_device)}; trace region with every capture: {trace_region(mesh_device)}"
             )
         except BaseException:
@@ -308,6 +324,33 @@ class PrefillDecodeModel:
         for a, e in hw.live().items():
             if e.writes != before.get(a):
                 e.per_step = True
+
+    # ------------------------------------------------------------------------------------------ the capture's DRAM
+    def _free_dram(self):
+        """[(address, end)] of the free DRAM inside a bank (first chip; every chip allocates alike): the gaps between
+        the allocated buffers, and everything above the last one."""
+        taken = sorted((a, a + size) for (_, a), size in RS.buffers(self.mesh, "DRAM").items())
+        gaps, at = [], 0
+        for a, b in taken:
+            if a > at:
+                gaps.append((at, a))
+            at = max(at, b)
+        return gaps + [(at, 1 << 62)]
+
+    def _bank_bytes(self) -> int:
+        v = ttnn.get_memory_view(self.mesh, ttnn.BufferType.DRAM)
+        return int(v.total_bytes_per_bank)
+
+    def work_area_check(self) -> list:
+        """The DRAM buffers allocated since the stack's capture that intersect the DRAM that was free at the capture
+        (where the trace's own tensors are: every replay writes there): [(address, bytes a bank)]. Must be empty
+        when the device is at rest (during a prefill pass the pass's input and metadata record are there, by the
+        stack's design: they are copied into the trace's persistent inputs before the replay)."""
+        now = RS.buffers(self.mesh, "DRAM")
+        new = [(a, size) for (name, a), size in now.items() if (name, a) not in self._at_capture]
+        return sorted(
+            (a, size) for a, size in new if any(a < hi and lo < a + size for lo, hi in self._capture_free)
+        )
 
     # ------------------------------------------------------------------------------------------ workbench + pool
     def _kinds(self):
