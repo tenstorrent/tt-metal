@@ -81,8 +81,9 @@ PREFILL_WORK_MB = {6: 256, 78: 960}
 # With layers whose experts the stack reads sliced from the shared tensors: the sliced path's work tensors are larger
 # (a dispatch buffer of 226 MB, the op's output and its untilized copy; arithmetic from the shapes, not a capture)
 SHARED_WORK_MB = 400
-# DRAM a chip a shared layer's gate | up tensor takes outside the decode range (116,785,536 B)
-SHARED_GATE_UP_MB = 112
+# DRAM a chip a shared layer's two tensors take outside the decode range (gate | up 116,785,536 B + down 58,392,576 B;
+# rounded down: the range is the decode side's without them)
+SHARED_MB = 167
 # pool_frames="auto": DRAM a chip left free beyond the pass's work area (the stack's per-pass input tensors and whatever
 # the allocator cannot use)
 POOL_MARGIN_MB = {6: 64, 78: 128}
@@ -114,10 +115,11 @@ class PrefillDecodeModel:
         max_positions positions, the pool has that many frames of 8,192 positions ("auto": what the DRAM has free
         beside the stack, the decode range and a pass's work area; at most 8 x max_positions / 8,192: the key store's
         frames), and max_positions is the longest conversation (the scan's stripe rows).
-        shared_layers: MoE layers whose routed experts exist ONCE: their gate | up tensor (fused/moe/prepare.py
-        format 2, under HY4_MOE_SHARED) is loaded first, the stack reads it through per-expert views (its MoE of
-        that layer runs sliced: tt/hy4/shared_experts.py) and the decode model streams the same tensor. Every MoE
-        layer of the decode side is then in the shared order (expert_order="shared"); experts tp8g4 only.
+        shared_layers: MoE layers whose routed experts exist ONCE (fused/moe/shared.py SharedLayers): their gate | up
+        and down tensors (fused/moe/prepare.py format 2, under HY4_SHARED_STREAMS) are loaded first, the stack reads
+        them through per-expert views (its MoE of that layer runs sliced: tt/hy4/shared_experts.py; it loads no
+        expert weights of its own for the layer) and the decode model streams the same two tensors. Every MoE layer
+        of the decode side is then in the shared order (expert_order="shared"); experts tp8g4 only.
         max_positions: positions a row holds (frames of 8,192); the stack's caches are allocated for 8 rows of it
         (1,805 B a position a chip over the 78 + 21 layer slots). reserve_gb: the DRAM range of the decode side, per
         chip (default by depth). stores: only on the mock, where no stack is built: two tensors of the stack's
@@ -133,12 +135,12 @@ class PrefillDecodeModel:
         self.copy_s, self.copy_frames, self.table_s, self.table_writes = 0.0, 0, 0.0, 0
         self.capture_free_mb = self.capture_peak_mb = None
         self.shared_layers = sorted(int(n) for n in shared_layers)
-        self.shared = {}  # layer -> {"gate_up": tensor, "down": the stack's own down slices}
+        self.shared = None  # moe/shared.py SharedLayers: the shared layers' gate | up and down tensors
         assert all(0 < n < self.layers for n in self.shared_layers), (self.shared_layers, self.layers)
         assert not self.shared_layers or mlp_split == "tp8g4", "shared experts are the 8-chip-group layout's"
         reserve = int(float(reserve_gb if reserve_gb is not None else RESERVE_GB.get(self.layers, 16.5)) * (1 << 30))
-        if reserve_gb is None:  # (the shared layers' gate | up streams are not allocated inside the range)
-            reserve -= len(self.shared_layers) * SHARED_GATE_UP_MB << 20
+        if reserve_gb is None:  # (the shared layers' two streams are not allocated inside the range)
+            reserve -= len(self.shared_layers) * SHARED_MB << 20
         banks = RS.dram_view(mesh_device)["banks"]
         try:
             if is_mock():
@@ -155,10 +157,7 @@ class PrefillDecodeModel:
                     use_trace=True,
                     layout=prefill_layout,
                 )
-                try:
-                    self.bridge.build()
-                finally:
-                    self._unregister_shared()
+                self.bridge.build()
                 stores = (self.bridge.kv_caches.kvpe.storage, self.bridge.kv_caches.index)
             t_stack = time.perf_counter() - t0
             self.reserve = RS.DramReserve(mesh_device, reserve // banks)
@@ -207,7 +206,10 @@ class PrefillDecodeModel:
                 stores=stores,
                 tables=self.pooled,
                 **(
-                    dict(expert_order="shared", shared_streams={n: t["gate_up"] for n, t in self.shared.items()})
+                    dict(
+                        expert_order="shared",
+                        shared_streams={n: (self.shared.gate_up(n), self.shared.down(n)) for n in self.shared_layers},
+                    )
                     if self.shared_layers
                     else {}
                 ),
@@ -255,29 +257,18 @@ class PrefillDecodeModel:
 
     def _load_shared(self):
         """The shared layers' tensors, loaded before anything else of either model, and registered for the stack's
-        build (tt/hy4/shared_experts.py: the prefill block builds a registered layer's MoE sliced)."""
+        build (tt/hy4/shared_experts.py: the prefill block builds a registered layer's MoE sliced on views of them).
+        The registry is cleared when the tensors go (close)."""
         if not self.shared_layers:
             return
-        import os
+        from models.experimental.hy4_preview.fused.moe.shared import SharedLayers
 
-        from models.demos.deepseek_v3_d_p.tt.hy4 import shared_experts
-        from models.experimental.hy4_preview.fused.moe import prepare as MP
-
-        root = os.environ.get("HY4_MOE_SHARED", MP.DEFAULT_OUT)
-        for n in self.shared_layers:
-            self.shared[n] = MP.load_shared(self.mesh, root, n, "tp8g4", kinds=("gate_up", "down"))
-            shared_experts.register(
-                n, shared_experts.SharedExpertTensors(self.shared[n]["gate_up"], self.shared[n]["down"])
-            )
+        self.shared = SharedLayers(self.mesh, self.shared_layers)
+        self.shared.register()
         logger.info(
-            f"HY4_PDM shared experts: layers {self.shared_layers} loaded from {root}; DRAM a chip {pb.dram(self.mesh)}"
+            f"HY4_PDM shared experts: layers {self.shared_layers} loaded from {self.shared.root} (gate | up and down, "
+            f"{self.shared.bytes_per_chip() >> 20} MB a chip); DRAM a chip {pb.dram(self.mesh)}"
         )
-
-    def _unregister_shared(self):
-        if self.shared_layers:
-            from models.demos.deepseek_v3_d_p.tt.hy4 import shared_experts
-
-            shared_experts.clear()
 
     def _mark_per_step(self, tokens, positions):
         """The L1 tensors the host writes before EVERY step: found by writing a step's inputs once more and seeing which
@@ -566,10 +557,9 @@ class PrefillDecodeModel:
             steps.append(self.bridge.close)
 
         def free_shared():
-            for tensors in self.shared.values():
-                for tensor in tensors.values():
-                    ttnn.deallocate(tensor)
-            self.shared = {}
+            if self.shared is not None:
+                self.shared.close()
+            self.shared = None
 
         steps.append(free_shared)
 

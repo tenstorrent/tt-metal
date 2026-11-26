@@ -15,7 +15,7 @@
 # Ready when /health answers 200 (nothing listens while the engine is built: 4 minutes at 6 layers, 18 at 78); a
 # waiter must also watch the pid (kill -0): a failed build ends the process.
 # The log is /mnt/data/zni/hy4/logs/<log-name>.log (appended).
-# Env: HY4_KTREE, HY4_KBUILD, HY4_LOCK_WAIT, HY4_MOE_STREAMS, HY4_MOE_SHARED; tests only: HY4_LOGS, HY4_LOCK, HY4_QUIET_CMD.
+# Env: HY4_KTREE, HY4_KBUILD, HY4_LOCK_WAIT, HY4_MOE_STREAMS, HY4_SHARED_STREAMS; tests only: HY4_LOGS, HY4_LOCK, HY4_QUIET_CMD.
 set -u
 [ $# -ge 1 ] || { sed -n '5,18p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 name=$1; PORT=${2:-18760}

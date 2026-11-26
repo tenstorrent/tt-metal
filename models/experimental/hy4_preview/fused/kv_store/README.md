@@ -6,6 +6,49 @@
 The design is `fused/README.md` (sections 0, 1, 4 option 3, 7, appendix). State: 2026-11-20
 00:37 UTC. (M) measured on this Galaxy, (S) simulated, (E) estimate.
 
+## 2026-11-26: decode on the store, and the engine behind the serving loop
+
+What the sections below call "not done" (decode reading a pool the store filled; the six operations as separate
+calls; a pool-to-pool copy; traced copies) exists since 2026-11-26. Where:
+
+| what | where |
+|---|---|
+| a tensor as a POOL of frames, whatever its shape (`Store`: slots of `cap` frames, frame number and table entry of pool frame f) | `frames.py` |
+| the decode model on pool stores through frame tables: `DecodeModel(tables=True)`, `set_tables`, `bind_row` | `fused/model/decode_model.py`, `fused/model/tests/test_decode_tables.py` |
+| the prefill stack in a WORKBENCH (its caches: one user slot) + the pool + the decode model, the three copies as `KvCopy` programs captured as traces: `PrefillDecodeModel(pool_frames=)` | `fused/model/prefill_decode_model.py` |
+| the six operations of `serve/engine.py` `Engine` on it: `BoardEngine` | `fused/serve/board_engine.py`, `fused/serve/tests/test_board_engine.py` |
+| the serving loop on it through the OpenAI interface: `server.py --engine board`, `serve_engine_board.sh` | `fused/serve/` (RESULTS.md section 10) |
+| the DRAM a capture takes at its worst, sampled | `dram_peak.py` |
+
+The pool as built (the trunk's kernels, nothing edited outside `kv_store/`, `serve/` and the two model files): the
+latent store is frame-major, `[F x layers, 1, 256, 656]`, F frames; the key store is `[8 x full layers, 1, M x 256,
+128]`, 8 slots of the longest conversation (M frames), because that is the one shape `Stack.set_indexer` and
+`Scan` take (the scan's stripe rows are the bound of a conversation AND come from the tensor's shape); under frame
+tables each of its 8 M (slot, frame) places is a frame of its own, so F <= 8 M. Pool frame f is frame f of both. The
+two kinds number their frames differently (`Store.number`), so a copy is one `KvCopy` program a kind, both in one
+trace. `engine.py` `Engine` (the store's own class of 2026-11-20, prefill side only) is unchanged and still what
+`tests/test_engine.py` runs; the serving loop uses `BoardEngine`.
+
+Measured on the board (M), 6 layers, 32 chips, traced, experts tp8g4 (logs `g50e_tables_L6`, `g50e_tables_L6_frames`,
+`g50e_engine_L6`; 78 layers: `serve/RESULTS.md` section 10):
+
+- `DecodeModel(tables=True)`: 8 conversations in place (identity tables) / on frames elsewhere in the pool, the
+  second frame below the first for half of them / continued on OTHER rows / with two rows unbound: tokens equal and
+  logits equal in every bit, for the slot-major store and for the frame-major latent store (which also equals the
+  slot-major run bit for bit).
+- `BoardEngine`: 10 turns of 7 conversations of 300 to 30,000 tokens through the store and the one workbench (second
+  turns that restart at 4,096 and 8,192 over frames copied in, an eviction by hand and the re-prefill into other
+  frames, an eviction by the manager, a fork copied inside the pool), each decoded alone and compared with the
+  same prompt prefilled alone from position 0 into frames in order: tokens equal, logits equal in every bit, 10 of
+  10; four conversations in one pass against each alone: equal in every bit.
+- Costs of one operation (host seconds from call to the device's end, 32 chips): copy_in 0.69 to 0.87 ms (1 frame),
+  copy_out 1.07 ms median, 1.35 max (1 to 4 frames), copy_pool 0.87 ms, the four table tensors 6.6 ms median (8.8
+  max) per binding change, the restore after a prefill pass 1.5 ms. On 2026-11-20 a copy cost 2 to 3 ms untraced.
+- A copy needs no restore: it is compiled after the decode step's L1 tensors exist, and the dispatcher refuses a
+  program whose circular buffers reach an allocated L1 tensor (37,888 B of buffers from the start of a copier
+  core's L1; the lowest L1 tensor at 955,264). The frame tables ARE written over by the stack's programs: they are
+  marked "per step" for the restore and written again before the first decode pass after a prefill pass.
+
 ## What exists
 
 | file | what it is | evidence |

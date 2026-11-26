@@ -47,6 +47,9 @@ STORE = os.environ.get("HY4_DT_STORE", "slots")
 FRAMES = int(os.environ.get("HY4_DT_FRAMES", "32"))
 STEPS = int(os.environ.get("HY4_DT_STEPS", "80"))
 MORE = int(os.environ.get("HY4_DT_MORE", "12"))
+# "shared": every MoE layer's gate | up and down streams in the shared order (DecodeModel(expert_order="shared"),
+# tp8g4); its logits must be those of the present order, bit for bit (the saved file)
+ORDER = os.environ.get("HY4_DT_ORDER", "present")
 CAP = 4  # frames a slot: max_positions 32,768
 SAVED = Path(os.environ.get("HY4_DT_SAVED", f"generated/hy4_preview/logs/g50e_tables_L{TD.LAYERS}.pt"))
 
@@ -60,6 +63,7 @@ def build(mesh):
         check_every=TD.CHECK_EVERY,
         mlp_split=TD.SPLIT,
         tables=True,
+        **({"expert_order": "shared"} if ORDER == "shared" else {}),
     )
     if STORE == "slots":
         return DecodeModel(mesh, **kw)
@@ -110,7 +114,7 @@ def same(label, what, a, b, rows_a=range(ROWS), rows_b=range(ROWS)):
 @pytest.mark.timeout(0)
 def test_tables(mesh_device):
     mesh = mesh_device
-    label = f"DecodeModel(tables=True) [{TD.LAYERS} layers, store {STORE}, {'ONE trace a step' if TD.TRACE else 'untraced'}, experts {TD.SPLIT}]"
+    label = f"DecodeModel(tables=True) [{TD.LAYERS} layers, store {STORE}, {'ONE trace a step' if TD.TRACE else 'untraced'}, experts {TD.SPLIT}, expert order {ORDER}]"
     t0 = time.perf_counter()
     model = build(mesh)
     lat, key = model.lat_store, model.key_store
@@ -185,14 +189,17 @@ def test_tables(mesh_device):
         assert is_mock() or not model.status(), model.status()
         ok.append(("D two rows unbound", same(label, "D (rows 2 and 5 unbound and idle) against all rows", d0, d, some, some)))
         if not is_mock():
-            if STORE == "slots":
+            if STORE == "slots" and ORDER == "present":
                 SAVED.parent.mkdir(parents=True, exist_ok=True)
                 torch.save({"tokens": tokens_of, "ids": a[0], "logits": a[1], "start": start}, SAVED)
             elif SAVED.exists():
                 saved = torch.load(SAVED)
                 if saved["tokens"] == tokens_of and saved["start"] == start:
                     ok.append(
-                        ("A against the slots form's A", same(label, f"A against {SAVED}", (saved["ids"], saved["logits"]), a))
+                        (
+                            "A against the saved A (slots, present order)",
+                            same(label, f"A against {SAVED}", (saved["ids"], saved["logits"]), a),
+                        )
                     )
         logger.info(
             f"HY4_DT {label}: a pass {pass_ms:.1f} ms on the host; set_tables (4 L1 tensors, 32 chips) "

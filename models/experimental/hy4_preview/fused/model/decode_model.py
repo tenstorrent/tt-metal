@@ -167,11 +167,12 @@ class DecodeModel:
         taken over with adopt_row.
         latent_scale: AttnLayer(latent_scale=): the scalar for rows a truncating pack wrote; only with
         append="truncate" (the rows this model appends are then cut the same way).
-        expert_order: "present", or "shared": every MoE layer's gate | up stream in the order the prefill stack's
-        expert views read (fused/moe/prepare.py format 2, kernels under HY4_GATE_UP_SHARED; split tp8g4), its files
-        under HY4_MOE_SHARED (default: beside the format-1 files). shared_streams: {layer: gate | up tensor} of
-        layers whose tensor someone else loaded (the one copy the prefill stack reads too): taken as they are,
-        never freed here.
+        expert_order: "present", or "shared": every MoE layer's gate | up AND down streams in the order the prefill
+        stack's expert views read (fused/moe/prepare.py format 2; the kernels under HY4_GATE_UP_SHARED and
+        HY4_DOWN_SHARED, fused/moe/shared.py DEFINES; split tp8g4), from the files under HY4_SHARED_STREAMS.
+        shared_streams: {layer: (gate | up tensor, down tensor)} of layers whose tensors someone else loaded (the
+        one copy the prefill stack reads too, moe/shared.py SharedLayers): taken as they are, never freed here; the
+        other MoE layers' tensors are loaded here (moe/shared.py own_stream).
         tables: the stores are read and written through frame tables (the module docstring; set_tables, bind_row).
         With stores=: the latent store [slots x layers, 1, cap x 256, 656] for any slots and cap, the key store
         [8 x full layers, 1, max_positions / 32, 128]."""
@@ -205,7 +206,7 @@ class DecodeModel:
                 **({"reader_frames": True} if self.tables else {}),
             ),
             mlp_split=mlp_split,
-            moe_defines=[("HY4_GATE_UP_SHARED", "1")] if expert_order == "shared" else (),
+            moe_defines=self._shared_defines() if expert_order == "shared" else (),
         )
         # the two stores (allocated here, zeroed after every L1 tensor of the step exists)
         lat = kv_frames.Kind(
@@ -339,27 +340,23 @@ class DecodeModel:
                     f"HY4_MF DecodeModel: layer {n} loaded ({time.perf_counter() - t0:.0f} s), L1 tensors {st.l1_bytes()} B per core"
                 )
 
+    @staticmethod
+    def _shared_defines():
+        from models.experimental.hy4_preview.fused.moe import shared as MS
+
+        return [MS.DEFINES["gate_up"], MS.DEFINES["down"]]
+
     def _shared_order_streams(self, n):
-        """(gate | up in the shared order, down as it is) of MoE layer n: the gate | up tensor handed in
-        (shared_streams) or loaded from the format-2 files; the down stream from the layer's format-1 file."""
-        import os
+        """[gate | up, down] of MoE layer n in the shared order: the tensors handed in (shared_streams: the one copy
+        the prefill stack reads too) or this model's own, loaded from the same files."""
+        from models.experimental.hy4_preview.fused.moe import shared as MS
 
-        from models.experimental.hy4_preview.fused.moe import layout as ML
-        from models.experimental.hy4_preview.fused.moe import prepare as MP
-
-        mesh, split = self.mesh, self.mlp_split
-        gate_up = self.shared_streams.get(n)
-        if gate_up is None:
-            root = os.environ.get("HY4_MOE_SHARED", MP.DEFAULT_OUT)
-            gate_up = MP.load_shared(mesh, root, n, split, kinds=("gate_up",))["gate_up"]
-        MP.check_stamp(MP.DEFAULT_OUT, n, split, dense=False, shared_group=MP.GROUP_SHARED)
-        shards = [
-            ttnn.load_tensor(str(MP.stream_paths(MP.DEFAULT_OUT, n, split, chip)[1]))
-            for chip in range(mesh.get_num_devices())
-        ]
-        host = ttnn.from_host_shards(shards, mesh.shape)
-        down = ttnn.to_device(host, mesh, memory_config=ML.stream_memory_config(shards[0].shape[-2]))
-        return [gate_up, down]
+        assert self.mlp_split == MS.SPLIT, (self.mlp_split, MS.SPLIT)
+        handed = self.shared_streams.get(n)
+        if handed is not None:
+            gate_up, down = handed
+            return [gate_up, down]
+        return [MS.own_stream(self.mesh, n, kind) for kind in MS.KINDS]
 
     # ------------------------------------------------------------------------------------------ the interface
     def reset_row(self, row: int, keep: int = 0) -> None:
