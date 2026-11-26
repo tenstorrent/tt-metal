@@ -262,17 +262,16 @@ def one_run(rows, HALF, OUT, REF):
                 )
                 assert not status, status
         # the layers one by one: a trace of IN | layers 0..k-1 for each k (the difference of two is a layer with its
-        # launch gaps); needs the host-written inputs (HY4_DM_FEED=0: a replay is then the same pass)
+        # launch gaps), and one that ends with layer k-1's P2 (the layer's attention half with its selection chain |
+        # its MLP program); needs the host-written inputs (HY4_DM_FEED=0: a replay is then the same pass)
         if prefixes:
             from models.experimental.hy4_preview.fused.model.program import Stack
 
             assert model.feed is None, "HY4_R16_PREFIXES: HY4_DM_FEED=0 (a replay must be the same pass)"
             model._inputs(tokens, [STEPS] * rows)
             layer_of = lambda name: int(name.split("[")[1].rstrip("]"))
-            got = {}
-            for k in [0] + prefixes:
-                progs = [p for p in model.programs if layer_of(p[0]) < k]
 
+            def timed(progs):
                 def launch():
                     model._launch_in()
                     Stack.launch(progs)
@@ -293,20 +292,30 @@ def one_run(rows, HALF, OUT, REF):
                     ttnn.synchronize_device(mesh)
                     rounds.append(1e3 * (time.perf_counter() - t1) / 20)
                 ttnn.release_trace(mesh, tid)
+                return rounds
+
+            got = {0: min(timed([]))}
+            logger.info(f"HY4_R16 {label}: PREFIX IN alone: {got[0]:.3f} ms")
+            for k in prefixes:
+                whole = [p for p in model.programs if layer_of(p[0]) < k]
+                mine = [p[0].split("[")[0] for p in whole if layer_of(p[0]) == k - 1]
+                cut_at = max(i for i, p in enumerate(whole) if layer_of(p[0]) == k - 1 and p[0].startswith("p2["))
+                to_p2 = timed(whole[: cut_at + 1])
+                rounds = timed(whole)
                 got[k] = min(rounds)
-                kinds = {}
-                for name, _, _ in progs:
-                    if layer_of(name) == k - 1:
-                        kinds[name.split("[")[0]] = 1
+                below = max(j for j in got if j < k)
                 logger.info(
-                    f"HY4_R16 {label}: PREFIX IN | layers 0..{k - 1}: {' / '.join(f'{v:.3f}' for v in rounds)} ms"
+                    f"HY4_R16 {label}: PREFIX IN | layers 0..{k - 1}: {' / '.join(f'{v:.3f}' for v in rounds)} ms; "
+                    f"layer {k - 1} ({' | '.join(mine)}): {1e3 * (got[k] - got[below]):.1f} us over prefix {below}"
                     + (
-                        ""
-                        if k == 0
-                        else f"; layer {k - 1} ({' | '.join(kinds)}) = {1e3 * (got[k] - got[max(j for j in got if j < k)]):.1f} us"
-                        f" over prefix {max(j for j in got if j < k)}"
+                        f" = up to its P2's end {1e3 * (min(to_p2) - got[below]):.1f} + its MLP program(s) "
+                        f"{1e3 * (got[k] - min(to_p2)):.1f}"
+                        if below == k - 1
+                        else ""
                     )
                 )
+            status = model.status()
+            logger.info(f"HY4_R16 {label}: after the prefix traces: status {status or 'at rest'}")
     finally:
         model.close()
 
