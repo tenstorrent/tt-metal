@@ -28,7 +28,7 @@
 #                       (default /mnt/data/zni/hy4/kernel/tt-metal-py312)
 #   MAX_LEN (65536), SEQS (8), BLOCK (8192: a pool frame), MNBT (4096: one pass of the prefill stack a step),
 #   TT_EXTRA            JSON merged into --additional-config's "tt" (decode_interleave_*, sample_on_device_mode, ...)
-#   TRACE_REGION        bytes (default 268435456), GEN_CONFIG (--override-generation-config JSON)
+#   TRACE_REGION        bytes (default 268435456), GEN_CONFIG (--override-generation-config JSON), REASONING (1)
 #   HY4_LOCK_WAIT=0     do not wait for the lock; tests only: HY4_LOGS, HY4_LOCK, HY4_QUIET_CMD
 set -u
 [ $# -ge 1 ] || { sed -n '5,31p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
@@ -81,11 +81,12 @@ EOF
 GEN_CONFIG=${GEN_CONFIG:-'{"temperature": 0.0, "max_new_tokens": null}'}
 ARGS=(serve "$HY4_HF_MODEL" --served-model-name tencent/Hy4-preview --port "$PORT"
       --data-parallel-size 1 --max-num-seqs "$SEQS" --max-model-len "$MAX_LEN" --block-size "$BLOCK"
-      --reasoning-parser hy_v4 --tool-call-parser hy_v4 --enable-auto-tool-choice
       --additional-config "$TT" --override-generation-config "$GEN_CONFIG" --enable-prompt-tokens-details)
 if [ "${HY4_VLLM_CLASS:-engine}" != decode ]; then
     ARGS+=(--enable-chunked-prefill --max-num-batched-tokens "$MNBT" --enable-prefix-caching)
 fi
+# REASONING=0: no reasoning / tool-call parsers (everything the model writes is streamed as content, as server.py does)
+[ "${REASONING:-1}" = 1 ] && ARGS+=(--reasoning-parser hy_v4 --tool-call-parser hy_v4 --enable-auto-tool-choice)
 ARGS+=("$@")
 
 if [ "$MOCK" = 1 ]; then
