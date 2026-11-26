@@ -12,10 +12,14 @@
 
 namespace ttml::metal {
 
+// The g / beta gather reads value head h as column h of one tile, so the backward takes at most a tile width of
+// value heads.
+inline constexpr uint32_t kChunkGatedDeltaRuleBwMaxValueHeads = tt::constants::TILE_WIDTH;
+
 // Which gradients the caller will read.  The fused kernel computes and writes every one of them (they
 // share the dh recurrence); an entry that is false only skips the host work that follows it: the
-// reduction of dq / dk over each key head's value heads (G > 1 costs a `ttnn::sum` dispatch each), and
-// the returned optional is left empty.
+// reduction of dq / dk over each key head's value heads (G > 1 costs a `ttnn::sum` and a `ttnn::typecast`
+// dispatch each), and the returned optional is left empty.
 struct ChunkGatedDeltaRuleBwNeeds {
     bool dq = true;
     bool dk = true;
@@ -51,8 +55,9 @@ struct ChunkGatedDeltaRuleBwNeeds {
 //
 // Returns {dq, dk, dv, dg, dbeta, dh0} with the shapes of {q, k, v, g, beta, initial_state}: dq, dk and dv in
 // q's dtype, dg and dbeta in the gates' dtype and dh0 in initial_state's.  The kernel accumulates all of them
-// in fp32 and rounds once, on the way out.  dh0 is nullopt when initial_state is, and every entry that
-// `needs` clears is nullopt.
+// in fp32 and rounds once, on the way out.  With G > 1, dq and dk leave the kernel as one FLOAT32 plane per
+// value head, which are summed in fp32 and then rounded once (the planes take G times dq's DRAM, in FLOAT32).
+// dh0 is nullopt when initial_state is, and every entry that `needs` clears is nullopt.
 std::vector<std::optional<ttnn::Tensor>> chunk_gated_delta_rule_bw(
     const ttnn::Tensor& q,
     const ttnn::Tensor& k,

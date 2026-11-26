@@ -47,6 +47,16 @@ autograd::TensorPtr chunk_gated_delta_rule(
     // The saved state only feeds the backward; skip writing it when no backward node will exist.
     const bool save_for_backward = autograd::ctx().get_gradient_mode() != autograd::GradMode::DISABLED &&
                                    autograd::any_requires_grad(q, k, v, g, beta, initial_state);
+    // Reject a head count the backward cannot take before the forward runs and saves its state.
+    if (save_for_backward) {
+        const uint32_t HV = g->get_value().logical_shape()[-1];
+        TT_FATAL(
+            HV <= metal::kChunkGatedDeltaRuleBwMaxValueHeads,
+            "chunk_gated_delta_rule: the backward takes at most {} value heads, got HV={}; run without gradients "
+            "or shard the heads",
+            metal::kChunkGatedDeltaRuleBwMaxValueHeads,
+            HV);
+    }
     auto fw = chunk_gated_delta_rule_fw_composite(
         q->get_value(),
         k->get_value(),

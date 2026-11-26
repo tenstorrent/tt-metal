@@ -546,7 +546,7 @@ TEST_F(ChunkGatedDeltaRuleBwTest, RejectsSavedTensorsFromAnotherChunkSize) {
     const Dims d{1, 64, 1, 1, 32, 32, 32};
     auto in = zero_inputs(d);
     in.a = zero_inputs(Dims{1, 64, 1, 1, 32, 32, 64}).a;  // [1, 1, 64, 64]: saved with chunk 64, called with 32
-    expect_rejected([&] { call_backward(in, d.K, d.C); }, "a must be");
+    expect_rejected([&] { call_backward(in, d.K, d.C); }, "a shape");
 }
 
 TEST_F(ChunkGatedDeltaRuleBwTest, RejectsMismatchedGateDtypes) {

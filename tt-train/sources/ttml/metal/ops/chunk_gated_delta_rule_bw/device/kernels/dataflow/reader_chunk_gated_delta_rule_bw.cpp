@@ -26,26 +26,25 @@ static __attribute__((noipa)) void store_f32(uint32_t addr, uint32_t elem, float
     p[elem] = value;
 }
 
-// Six [C,C] mask blocks, a scale tile and a zero tile (the last tile), built once per core.  The whole
-// block is zero-filled over the NoC first (which also makes the zero tile); only the non-zero lanes are
-// then written.
+// Five [C,C] mask blocks, a scale tile and a zero tile (the last tile), built once per core.  build_cc
+// zero-fills each mask block over the NoC; the scale and zero tiles get the same fill here, then only
+// the non-zero lanes are written.
 void build_constant_tiles(uint32_t scale_bits) {
     using chunk_gated_delta_rule_common::build_cc;
     using chunk_gated_delta_rule_common::FP32_NEG_ONE_BITS;
     constexpr uint32_t f32_tile = 32 * 32 * 4;
     constexpr uint32_t nconst = NCONST;
-    static_assert(CST_ZERO + 1 == nconst, "the zero tile is the last cb_const tile");
+    static_assert(CST_SCALE + 1 == CST_ZERO && CST_ZERO + 1 == nconst, "scale then zero are the last cb_const tiles");
 
     cb_reserve_back(cb_const, nconst);
     const uint32_t cbase = get_write_ptr(cb_const);
-    fill_tile_zeros(cbase, nconst * f32_tile);
+    fill_tile_zeros(cbase + CST_SCALE * f32_tile, 2 * f32_tile);
     noc_async_read_barrier();
 
     build_cc(cb_const, CST_LT, Ct, [](uint32_t r, uint32_t c) { return c <= r; });
     // NSTRICT carries -1 so both consumers of the strict mask (A and dA) come out already negated.
     build_cc(cb_const, CST_NSTRICT, Ct, [](uint32_t r, uint32_t c) { return c < r; }, FP32_NEG_ONE_BITS);
     build_cc(cb_const, CST_UT, Ct, [](uint32_t r, uint32_t c) { return c >= r; });
-    build_cc(cb_const, CST_EYE, Ct, [](uint32_t r, uint32_t c) { return c == r; });
     build_cc(cb_const, CST_SLT, Ct, [](uint32_t r, uint32_t c) { return c < r; });
     build_cc(cb_const, CST_SUT, Ct, [](uint32_t r, uint32_t c) { return c > r; });
 
