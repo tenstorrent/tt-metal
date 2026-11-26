@@ -7,7 +7,12 @@ import torch
 import ttnn
 from models.common.lightweightmodule import LightweightModule
 from models.experimental.alpamayo2_edge.host.expert_inputs import expert_cache_start
-from models.experimental.alpamayo2_edge.tt.expert.model_config import EXPERT_MEMORY_CONFIG, sdpa_expert_program_config
+from models.experimental.alpamayo2_edge.tt.expert.model_config import (
+    EXPERT_MEMORY_CONFIG,
+    EXPERT_O_PROJ_MATMUL,
+    EXPERT_QKV_MATMUL,
+    sdpa_expert_program_config,
+)
 from models.experimental.alpamayo2_edge.tt.model_config import matmul_compute_config, sdpa_compute_config
 from models.experimental.alpamayo2_edge.tt.text.kv_cache import TtLayerKVCache
 from models.experimental.alpamayo2_edge.tt.weights import as_weight, linear_weight
@@ -26,10 +31,13 @@ class TtExpertAttention(LightweightModule):
         self.device = device
         self.num_heads = config.num_attention_heads
         self.num_kv_heads = config.num_key_value_heads
-        self.scale = config.head_dim**-0.5
-        qkv = torch.cat([linear_weight(state_dict, f"{prefix}{name}_proj") for name in ("q", "k", "v")], dim=1)
+        # The queries carry the softmax scale, so SDPA runs at scale 1: at any other scale it rescales the mask
+        # into a new tensor on every call. The rotary embedding is linear, so it keeps the scale.
+        q = linear_weight(state_dict, f"{prefix}q_proj") * config.head_dim**-0.5
+        qkv = torch.cat([q] + [linear_weight(state_dict, f"{prefix}{name}_proj") for name in ("k", "v")], dim=1)
         self.qkv = as_weight(qkv, device)
         self.o_proj = as_weight(linear_weight(state_dict, f"{prefix}o_proj"), device)
+        self.grid = device.compute_with_storage_grid_size()
         self.matmul_compute_config = matmul_compute_config(device)
         self.sdpa_compute_config = sdpa_compute_config(device)
 
@@ -38,7 +46,11 @@ class TtExpertAttention(LightweightModule):
         ``[1, 1, n_waypoints, cache rows]`` (``host_expert_mask``). Does not consume ``x``."""
         rows = x.shape[-2]
         qkv = ttnn.linear(
-            x, self.qkv, memory_config=EXPERT_MEMORY_CONFIG, compute_kernel_config=self.matmul_compute_config
+            x,
+            self.qkv,
+            program_config=EXPERT_QKV_MATMUL.program_config(rows, self.qkv.shape[-1], self.grid),
+            memory_config=EXPERT_MEMORY_CONFIG,
+            compute_kernel_config=self.matmul_compute_config,
         )
         q, k, v = ttnn.experimental.nlp_create_qkv_heads(
             qkv,
@@ -63,7 +75,7 @@ class TtExpertAttention(LightweightModule):
             cache.values,
             is_causal=False,
             attn_mask=mask,
-            scale=self.scale,
+            scale=1.0,
             program_config=sdpa_expert_program_config(self.device, rows),
             compute_kernel_config=self.sdpa_compute_config,
             memory_config=EXPERT_MEMORY_CONFIG,
@@ -72,7 +84,11 @@ class TtExpertAttention(LightweightModule):
         concat = ttnn.experimental.nlp_concat_heads(attn, memory_config=EXPERT_MEMORY_CONFIG)
         ttnn.deallocate(attn)
         out = ttnn.linear(
-            concat, self.o_proj, memory_config=EXPERT_MEMORY_CONFIG, compute_kernel_config=self.matmul_compute_config
+            concat,
+            self.o_proj,
+            program_config=EXPERT_O_PROJ_MATMUL.program_config(rows, self.o_proj.shape[-1]),
+            memory_config=EXPERT_MEMORY_CONFIG,
+            compute_kernel_config=self.matmul_compute_config,
         )
         ttnn.deallocate(concat)
         return out

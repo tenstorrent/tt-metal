@@ -8,9 +8,9 @@ from models.experimental.alpamayo2_edge.config import ActionConfig, TextConfig
 from models.experimental.alpamayo2_edge.tt.expert.action_in_proj import TtActionInProj
 from models.experimental.alpamayo2_edge.tt.expert.decoder_layer import TtExpertDecoderLayer
 from models.experimental.alpamayo2_edge.tt.expert.model_config import ACTION_DTYPE, EXPERT_MEMORY_CONFIG
+from models.experimental.alpamayo2_edge.tt.expert.rmsnorm import TtExpertRMSNorm
 from models.experimental.alpamayo2_edge.tt.model_config import matmul_compute_config
 from models.experimental.alpamayo2_edge.tt.text.kv_cache import TtLayerKVCache
-from models.experimental.alpamayo2_edge.tt.text.rmsnorm import TtTextRMSNorm
 from models.experimental.alpamayo2_edge.tt.weights import as_bias, as_weight, linear_weight
 
 
@@ -33,7 +33,7 @@ class TtActionExpert(LightweightModule):
             TtExpertDecoderLayer(device, config, decoder_state_dict, f"layers.{i}.")
             for i in range(config.num_hidden_layers)
         ]
-        self.norm = TtTextRMSNorm(device, config, decoder_state_dict, "norm.")
+        self.norm = TtExpertRMSNorm(device, config, decoder_state_dict, "norm.")
         self.action_out_proj = as_weight(linear_weight(out_proj_state_dict, ""), device)
         self.action_out_bias = as_bias(out_proj_state_dict["bias"], device)
         self.compute_config = matmul_compute_config(device)
@@ -44,7 +44,7 @@ class TtActionExpert(LightweightModule):
         h = self.action_in_proj(x, step)
         for layer, cache in zip(self.layers, caches, strict=True):
             h = layer(h, cos, sin, mask, cache)
-        normed = self.norm(h, EXPERT_MEMORY_CONFIG)
+        normed = self.norm(h)
         ttnn.deallocate(h)
         v = ttnn.linear(
             normed,

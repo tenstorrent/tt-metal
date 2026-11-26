@@ -2,8 +2,8 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""Matmul program configs: the 2D multicast ones the vision tower and the prefill share, and the
-DRAM-sharded decode ones."""
+"""Matmul program configs: the 2D multicast ones the vision tower, the prefill and the action expert share,
+the 1D multicast ones of the expert, and the DRAM-sharded decode ones."""
 
 import math
 from dataclasses import dataclass
@@ -79,6 +79,33 @@ class MatmulConfig:
             transpose_mcast=self.transpose_mcast,
             fused_activation=fused_activation,
             fuse_batch=self.max_rows is None,
+        )
+
+
+@dataclass(frozen=True)
+class Matmul1DConfig:
+    """One matmul's 1D multicast program config: the input goes to every core, and each core writes
+    ``per_core_N`` output tile columns of all the rows."""
+
+    per_core_N: int
+    in0_block_w: int
+
+    def program_config(self, rows: int, n: int, grid: ttnn.CoreCoord):
+        """For ``rows`` rows and ``n`` output columns, on cores of ``grid``."""
+        mt, nt = rows // TILE, n // TILE
+        cores = math.ceil(nt / self.per_core_N)
+        assert cores <= grid.x * grid.y, f"{cores} cores for {nt} output tile columns exceed the {grid.x}x{grid.y} grid"
+        subblock_h, subblock_w = largest_subblock(mt, self.per_core_N)
+        return ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+            compute_with_storage_grid_size=grid,
+            in0_block_w=self.in0_block_w,
+            out_subblock_h=subblock_h,
+            out_subblock_w=subblock_w,
+            per_core_M=mt,
+            per_core_N=self.per_core_N,
+            fuse_batch=True,
+            fused_activation=None,
+            mcast_in0=True,
         )
 
 
