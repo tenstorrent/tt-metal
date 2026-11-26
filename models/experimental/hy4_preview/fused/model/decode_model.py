@@ -37,6 +37,16 @@ rewrites row N - 1 and gives the first new token). The prefill stack's pack cuts
 this model's own append rounds, so such a model is built with ``append="truncate", latent_scale=1.0430`` (every row of a
 context then has the same bias and the one scalar in the weights answers it) until the stack's pack rounds.
 
+Through frame tables (``tables=True``): the row readers, both appends and the scan take the address of a stripe row
+from fused/kv_store's frame table of the token row (128 frame bases a row, L1 tensors the host rewrites) instead of the
+slot arithmetic, so the two stores are POOLS of frames of 8,192 positions and a token row serves whatever conversation
+``set_tables`` binds it to: frames anywhere in the pool, in any order. The stores may then have another shape than
+8 slots of ``max_positions`` (kv_store/frames.py Store): the latent store any number of slots of any capacity (one frame
+a slot: a frame-major pool); the key store 8 slots of ``max_positions`` (what Stack.set_indexer and the scan take: its
+stripe rows are the bound of a conversation's length), every (slot, frame) of it a pool frame. Frame f of the pool is
+frame f of both stores. At start every row has the identity table of a slot-major store (row r: the frames of slot r),
+under which the model is the one without tables, byte for byte.
+
 The RoPE pairing is the process's (HY4_ROPE_PAIRING, reference/attention.py rope_pairing): this checkpoint's is
 "interleaved", and the constructor refuses any other (the weight streams, the tables and the stored rows' order all
 follow it).
@@ -136,6 +146,7 @@ class DecodeModel:
         stores=None,
         expert_order="present",
         shared_streams=None,
+        tables=False,
     ):
         """layers: the checkpoint's first ``layers`` layers with the model's head (78: the model; fewer: the cut
         models the reference's goldens are recorded for). max_positions: rounded up to frames of 8,192.
@@ -160,7 +171,10 @@ class DecodeModel:
         expert views read (fused/moe/prepare.py format 2, kernels under HY4_GATE_UP_SHARED; split tp8g4), its files
         under HY4_MOE_SHARED (default: beside the format-1 files). shared_streams: {layer: gate | up tensor} of
         layers whose tensor someone else loaded (the one copy the prefill stack reads too): taken as they are,
-        never freed here."""
+        never freed here.
+        tables: the stores are read and written through frame tables (the module docstring; set_tables, bind_row).
+        With stores=: the latent store [slots x layers, 1, cap x 256, 656] for any slots and cap, the key store
+        [8 x full layers, 1, max_positions / 32, 128]."""
         assert (
             rope_pairing() == "interleaved"
         ), "this checkpoint's RoPE pairing is interleaved: HY4_ROPE_PAIRING=interleaved"
@@ -179,12 +193,17 @@ class DecodeModel:
         assert 1 <= self.frames <= kv_frames.TABLE_FRAMES
         self.max_positions = self.frames * kv_frames.FRAME_TOKENS
         self.acfg = AttentionConfig()
+        self.tables = bool(tables)
         self.st = st = Stack(
             mesh_device,
             fidelity=fidelity,
             moe_fidelity=moe_fidelity,
             wait_limit=wait_limit,
-            attn_kwargs=dict(append=append, **({} if latent_scale is None else {"latent_scale": float(latent_scale)})),
+            attn_kwargs=dict(
+                append=append,
+                **({} if latent_scale is None else {"latent_scale": float(latent_scale)}),
+                **({"reader_frames": True} if self.tables else {}),
+            ),
             mlp_split=mlp_split,
             moe_defines=[("HY4_GATE_UP_SHARED", "1")] if expert_order == "shared" else (),
         )
@@ -199,17 +218,45 @@ class DecodeModel:
             self.keys = kv_device.allocate(mesh_device, kv_frames.Geometry.contiguous(idx, self.frames), ROWS)
         else:
             self.kv, self.keys = stores
-            for tensor, kind in ((self.kv, lat), (self.keys, idx)):
-                geometry = kv_frames.Geometry.contiguous(kind, self.frames)
-                assert tuple(tensor.shape) == geometry.tensor_shape(ROWS), (
-                    f"the {kind.name} store handed in is {tuple(tensor.shape)}; {ROWS} rows of {self.max_positions} "
-                    f"positions over {kind.layers} layers are {geometry.tensor_shape(ROWS)}"
-                )
-                kv_device.check_layout(tensor, geometry, ROWS)
-        st.set_indexer(self.keys, len(self.full))
+        # the two stores as pools of frames (without tables: 8 slots of max_positions each, read by the slot)
+        self.lat_store = kv_frames.Store.of(lat, tuple(self.kv.shape))
+        self.key_store = kv_frames.Store.of(idx, tuple(self.keys.shape))
+        assert (self.key_store.slots, self.key_store.cap) == (ROWS, self.frames), (
+            f"the index-key store is {tuple(self.keys.shape)}; {ROWS} slots of {self.max_positions} positions over "
+            f"{idx.layers} full layers are {kv_frames.Store(idx, ROWS, self.frames).tensor_shape()}"
+        )
+        assert self.tables or (self.lat_store.slots, self.lat_store.cap) == (ROWS, self.frames), (
+            f"the latent store is {tuple(self.kv.shape)}; without tables it is {ROWS} slots of {self.max_positions} "
+            f"positions over {lat.layers} layers: {kv_frames.Store(lat, ROWS, self.frames).tensor_shape()}"
+        )
+        for tensor, store in ((self.kv, self.lat_store), (self.keys, self.key_store)):
+            kv_device.check_layout(tensor, store.geometry, store.slots)
+            store.base(store.frames - 1)  # (asserts that the last frame's base fits a table entry)
+        self.pool_frames = min(self.lat_store.frames, self.key_store.frames)
+        if self.tables:
+            from models.experimental.hy4_preview.fused.indexer_scan import indexer_scan as isc
+
+            # (Scan takes its keys through frame tables when its module's FRAMES_DEFAULT is set: the scan's own switch
+            # for "every Scan through tables", HY4_SCAN_FRAMES=1 at import; set here for the one Scan set_indexer makes)
+            was, isc.FRAMES_DEFAULT = isc.FRAMES_DEFAULT, True
+            try:
+                st.set_indexer(self.keys, len(self.full))
+            finally:
+                isc.FRAMES_DEFAULT = was
+            assert st.scan.frame_tables is not None and st.scan.geometry == self.key_store.geometry
+        else:
+            st.set_indexer(self.keys, len(self.full))
         self._load()
-        self.cfg = SL.SparseMlaConfig(rows_per_slot=self.frames * kv_frames.FRAME_ROWS, num_layers=self.layers)
+        self.cfg = SL.SparseMlaConfig(rows_per_slot=self.lat_store.cap * kv_frames.FRAME_ROWS, num_layers=self.layers)
         st.set_cache(self.cfg, self.kv)
+        self._bound = None
+        if self.tables:
+            assert st.a.sm.frame_tables is not None and st.a.sm.geometry == self.lat_store.geometry
+            assert st.a.append_geometry() == self.lat_store.geometry
+            assert st.af.key_geometry == self.key_store.geometry and st.af.frames is st.a.frames
+            # what the pieces wrote at their start (identity tables of a slot-major store), as the binding: row r on
+            # the frames of slot r of each store (the same pool frames in both only for a store of 8 slots of max_positions)
+            self._bound = [None] * ROWS
         # the ends: the embedding table, the LM head's streams
         table, head_w = PP.checkpoint_tensors(["model.embed_tokens.weight", "lm_head.weight"])
         self.vocab = int(table.shape[0])
@@ -332,6 +379,56 @@ class DecodeModel:
         assert 0 <= row < ROWS and 0 <= int(position) < self.max_positions, (row, position, self.max_positions)
         self._next[row] = int(position)
 
+    # ------------------------------------------------------------------------------------------ frame tables
+    def table_tensors(self) -> list:
+        """The four L1 tensors that hold the rows' frame tables: the row readers' and the latent append's (latent
+        store), the key append's and the scan's (key store)."""
+        assert self.tables, "DecodeModel(tables=True)"
+        st = self.st
+        return [st.a.sm.frame_tables.tensor, st.a.frames.tensor, st.af.key_frames.tensor, st.scan.frame_tables.tensor]
+
+    def identity_frames(self, row: int) -> list:
+        """The pool frames of slot ``row`` of a store of 8 slots of max_positions (the binding without tables)."""
+        assert self.lat_store.cap == self.key_store.cap and self.lat_store.slots >= ROWS
+        return self.key_store.frames_of_slot(row)
+
+    def set_tables(self, frame_ids) -> float:
+        """Bind the rows: frame_ids[r] = the pool frames of row r's conversation in order (frame k holds its
+        positions [8,192 k, 8,192 k + 8,192)), at most max_positions / 8,192 of them; None or [] = no conversation
+        (the row must idle). Writes the four table tensors (a host write into L1 on every chip; the step's programs
+        read them in place, traced or not). A frame may be in one row's table only. Returns the seconds it took.
+        The rows' positions are not touched: bind_row."""
+        assert self.tables, "DecodeModel(tables=True)"
+        assert len(frame_ids) == ROWS, len(frame_ids)
+        t0 = time.perf_counter()
+        ids = [[int(f) for f in (row or [])] for row in frame_ids]
+        flat = [f for row in ids for f in row]
+        assert len(set(flat)) == len(flat), "a frame is in two rows' tables"
+        assert all(0 <= f < self.pool_frames for f in flat), (max(flat, default=0), self.pool_frames)
+        assert all(len(row) <= self.frames for row in ids), ([len(row) for row in ids], self.frames)
+        latent = [v for row in ids for v in self.lat_store.table(row)]
+        keys = [v for row in ids for v in self.key_store.table(row)]
+        st = self.st
+        st.a.sm.frame_tables.write(latent)
+        st.a.frames.write(latent)
+        st.af.key_frames.write(keys)
+        st.scan.frame_tables.write(keys)
+        ttnn.synchronize_device(self.mesh)
+        self._bound = ids
+        return time.perf_counter() - t0
+
+    def rewrite_tables(self) -> float:
+        """The tables as set_tables last wrote them, written again (after something else wrote over this L1)."""
+        assert self._bound is not None and all(b is not None for b in self._bound), "set_tables first"
+        return self.set_tables(self._bound)
+
+    def bind_row(self, row: int, position: int) -> None:
+        """Row ``row``'s next position is ``position``: its table's frames hold positions [0, position) of its
+        conversation (written by this model's steps on any row, or by someone else into the pool)."""
+        assert self.tables, "DecodeModel(tables=True)"
+        assert 0 <= row < ROWS and 0 <= int(position) < self.max_positions, (row, position, self.max_positions)
+        self._next[row] = int(position)
+
     def step(self, tokens, positions, want_logits: bool = False):
         """One pass. tokens[r] None: row r is idle. An active row r runs token tokens[r] at position positions[r]
         (0 after reset_row, then one more each call), appends its latent row and index key in every layer, and gets
@@ -398,6 +495,11 @@ class DecodeModel:
                     p == self._next[r]
                 ), f"row {r}: position {p}, its next one is {self._next[r]} (reset_row starts a row at 0)"
                 assert p < self.max_positions, f"row {r}: position {p} is beyond the {self.max_positions} a row holds"
+                if self._bound is not None and self._bound[r] is not None:
+                    # (an append to a frame the table does not map is skipped by the kernels: the row would lose it)
+                    assert p < len(self._bound[r]) * kv_frames.FRAME_TOKENS, (
+                        f"row {r}: position {p} is beyond the {len(self._bound[r])} frames its table maps"
+                    )
                 assert 0 <= int(tokens[r]) < self.vocab, f"row {r}: token id {tokens[r]}"
         pos = [int(positions[r]) if active[r] else None for r in range(ROWS)]
         st = self.st
