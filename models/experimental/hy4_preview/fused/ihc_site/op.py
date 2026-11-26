@@ -269,6 +269,13 @@ class IhcSite:
         # one request per 4 KB page spread over the banks. The compute kernel is the same; results are bit-equal.
         # Default: the environment's HY4_IHC_STREAM ("1": on), else off.
         self.stream_table = os.environ.get("HY4_IHC_STREAM") == "1" if stream_table is None else bool(stream_table)
+        # chain (set_chain): where a site program's tail leaves the NEXT site's data, and which site that is. A
+        # program of site i with a norm_out and a paged DRAM table then also fetches site chain_next(i)'s constants
+        # page, norm weight pages and fn^T pages to ``chain["address"]`` on every site core when its own work is
+        # done, and program(resident=True) of that next site takes them from there as L1 data (no fetch at its
+        # start). None: no program has a tail.
+        self.chain = None
+        self.chain_next = lambda index: None
 
     # ------------------------------------------------------------------ tensors
     def _memory_config(self, width):
@@ -420,6 +427,27 @@ class IhcSite:
         """1 / RMS(y) per token row [T]."""
         return layout.stat_from_page(self._matrix(self.stat)[:, :32], T)
 
+    def chain_bytes(self) -> int:
+        """Bytes per site core of one site's data as a tail leaves it: constants page | py gamma pages | fn^T pages."""
+        return (1 + self.py + 4 * self.px) * PAGE
+
+    def set_chain(self, tensor, offset, address, next_site, io=None):
+        """The chain's buffer: ``chain_bytes()`` at ``offset`` of ``tensor`` (one chip's device tensor over a core
+        set that contains the site cores; ``address``: the L1 address of that offset; ``io``: the mesh tensor it is
+        a shard of) and ``next_site(index)`` -> the site whose data the program of site ``index`` leaves there, or
+        None. The range must be free on the site cores from the end of a program with a tail to the end of the
+        next site's projection."""
+        assert self.sfpu_proj and not self.stream_table, "the chain: the paged table, the SFPU projection"
+        f32 = ttnn.float32
+        io = tensor if io is None else io
+        self.chain = dict(
+            address=int(address),
+            const=View(tensor, offset, PAGE, f32, io),
+            gamma=View(tensor, offset + PAGE, self.py * PAGE, f32, io),
+            w=View(tensor, offset + (1 + self.py) * PAGE, 4 * self.px * PAGE, f32, io),
+        )
+        self.chain_next = next_site
+
     # ------------------------------------------------------------------ programs
     def _cb(self, index, tensor, tile=(32, 32), dtype=ttnn.float32):
         if isinstance(tensor, View):
@@ -453,11 +481,32 @@ class IhcSite:
         debug=False,
         empty=False,
         norm_out: NormOut = None,
+        resident=False,
     ):
         """The program descriptor and its io tensors. f: post-mix; params (and y): pre-mix. debug (tests): every
         core also leaves its scratch page in self.dbg (layout.debug_from_page). norm_out: the pre-mix also applies
-        the norm and hands the result to the chip's sender core (NormOut)."""
+        the norm and hands the result to the chip's sender core (NormOut).
+        resident (set_chain; params a SiteRef): the site's data is in the chain's buffer, left there by the tail
+        of the program before (the caller knows that it was): it is read as L1 data, nothing is fetched."""
         do_post, do_pre = f is not None, params is not None
+        tail = None  # the site whose data this program's tail fetches into the chain's buffer
+        if resident:
+            assert self.chain is not None and isinstance(params, SiteRef) and do_pre
+            if norm_out is not None and norm_out.gamma is None:
+                assert params.table.gamma is not None, "NormOut(gamma=None) needs site_table(gammas=...)"
+                import dataclasses
+
+                norm_out = dataclasses.replace(norm_out, gamma=self.chain["gamma"])
+            params = SiteParams(w=self.chain["w"], const=self.chain["const"])
+        elif (
+            self.chain is not None
+            and isinstance(params, SiteRef)
+            and not getattr(params.table, "stream", False)
+            and not (probe or empty or stop_after)
+        ):
+            tail = self.chain_next(params.index)
+            if tail is not None and not 0 <= tail < params.table.sites:
+                tail = None  # (the last site of the table has no next one)
         assert do_post or do_pre
         K = self.K
         b = self.cb_base
@@ -575,6 +624,7 @@ class IhcSite:
             ("norm_wait_limit", norm_out.wait_limit if norm_out is not None else 0),
             ("fetch2", int(site_dram and do_pre and self.fetch2)),
             ("stream_table", int(bool(stream))),
+            ("prefetch", int(tail is not None)),
         ]
         config = ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi4,
@@ -588,7 +638,7 @@ class IhcSite:
         config.unpack_to_dest_mode = modes
         root, first, last = self.noc[0], self.noc[0], self.noc[-1]
         peers = [v for p in self.noc for v in (p.x, p.y)]
-        reader_ct, site_args = [], lambda k: []
+        reader_ct, site_args, tail_args = [], lambda k: [], lambda k: []
         if stream:
             assert 0 <= params.index < table.sites and self.stream_table, "a stream table: IhcSite(stream_table=True)"
             assert table.run_bytes == (1 + self.py + 4 * self.px) * PAGE and table.slots == -(-K // self.STREAM_BANKS)
@@ -610,6 +660,13 @@ class IhcSite:
             g_pages = self.C // 4 // 32  # rows pages of one site's gamma
             copies = getattr(table, "const_copies", 1)
             assert copies == (K if self.fetch2 else 1), "the site table was made by a site of another fetch2"
+            # (the tail's arguments behind the site's own: where to, the other site's fn^T, constants and gamma pages)
+            tail_args = lambda k: (
+                []
+                if tail is None
+                else [self.chain["address"], tail * pages + k * per_page * self.px, tail * copies + (k if copies > 1 else 0)]
+                + ([tail * g_pages + k * self.py] if gamma_dram else [])
+            )
             site_args = lambda k: [
                 table.w.buffer_address(),
                 table.const.buffer_address(),
@@ -638,7 +695,8 @@ class IhcSite:
         )
         per_core = PerCoreRuntimeArgsDescriptor(
             ncrisc_args=[
-                (c, [int(k == 0), first.x, first.y, last.x, last.y] + site_args(k)) for k, c in enumerate(self.cores)
+                (c, [int(k == 0), first.x, first.y, last.x, last.y] + site_args(k) + tail_args(k))
+                for k, c in enumerate(self.cores)
             ],
             # (fetch2: the writer's two arguments for its half of the fetch, behind the norm's)
             brisc_args=[

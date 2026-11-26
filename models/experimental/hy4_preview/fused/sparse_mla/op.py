@@ -621,7 +621,12 @@ class SparseMla:
                         core_ranges=cores,
                         compile_time_args=sel_ct,
                         named_compile_time_args=named_a,
-                        defines=defines,
+                        defines=defines
+                        + (
+                            [("SM_STAMP", f"{layer_io.stamps}u")]
+                            if layer_io is not None and layer_io.stamps is not None
+                            else []
+                        ),
                         common_runtime_args=[sel.buffer_address()] + self.coords,
                         config=_dm(ttnn.DataMovementProcessor.RISCV_0, k_noc),
                     ),

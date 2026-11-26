@@ -107,6 +107,9 @@ A_M_QUERY = 0  # 4 chips x 36 tiles: the absorbed queries of the head group, [ch
 A_M_COL, A_M_ROW = 73_728, 143_360  # one source's 8 partials each: the column partner's, the row partner's
 # sender core in P2: two column staging slots and the row staging behind the transport's staging
 A_COL, A_ROW_STAGE = 98_304, 237_568
+# site cores of the root (P2's merge and reduce cores), from an MLP program to the end of the next P1's site: the
+# next attention site's data (AttnLayer(site_chain=True)); P1 lands queries below it on the merge cores
+A_CHAIN = 73_728
 # post hub
 A_POST_X, A_POST_OUT, A_POST_META, A_POST_STATUS = 0, 24_576, 122_880, 124_416
 # attention cores: the final partial of (user = S-block, head group), [max / sum tile | 16 O tiles]
@@ -552,6 +555,7 @@ class AttnLayer:
         site_kw=None,
         col_order=None,
         early_queries=None,
+        site_chain=None,
     ):
         """parse_only: every chip's sender is built parse-only (layer_common Sender(parse_page=...)): it writes its
         argument table as it read it to arena offset A_PARSE on the sender core and sends nothing; ``parsed`` then
@@ -707,6 +711,27 @@ class AttnLayer:
             self.f = tp.core_buffer(mesh_device, rect_set((f_cores[0], f_cores[-1])), self.lay.payload // len(f_cores))
         self.gamma = self.table = None
         self.site_index = 0
+        # site_chain (8 rows on an 8-row layout; the model's table: site 2 n the attention's, 2 n + 1 the MLP's of
+        # layer n): the site's fetch of fn^T off P1's critical path. The site program of an MLP site (the MLP half
+        # runs it through this same IhcSite object) also fetches, when its own work is done, the NEXT attention
+        # site's constants, norm weight and fn^T pages into a range of the arena on the site cores (fused/ihc_site
+        # IhcSite.set_chain), and P1 with post=True reads them from there (program(resident=True)). The range,
+        # A_CHAIN .. + 212,992 B, is free on the site cores (the merge and reduce cores of P2) from the MLP program to
+        # the end of P1's site: P1 itself uses only the query landing below it there. P1 with post=False (the first
+        # layer of a step: no MLP program before it) fetches as before. None: the environment's HY4_IHC_CHAIN
+        # ("1": on). NOT for a P1 that follows anything but an MLP program whose site has the tail (this piece's
+        # own tests run P1 with post=False).
+        import os as _os2
+
+        if site_chain is None:
+            site_chain = _os2.environ.get("HY4_IHC_CHAIN") == "1"
+        self.site_chain = bool(site_chain) and rows == L.ROWS and self.lay.cap == L.ROWS
+        if self.site_chain and host is None:
+            assert A_CHAIN + self.site.chain_bytes() <= ARENA_BYTES and A_CHAIN >= A_M_COL
+            arena_root = ttnn.get_device_tensors(self.arena)[self.topo.chip(self.topo.root)]
+            self.site.set_chain(
+                arena_root, A_CHAIN, self.at(A_CHAIN), lambda index: index + 1 if index % 2 == 1 else None, io=self.arena
+            )
 
         # proj_ring: the projection units' weight ring (fused/projections ProjProgram(ring=)): "all" = every unit
         # holds its whole stream before its release (the units wait for a cross-chip step that takes longer than the
@@ -1343,12 +1368,20 @@ class AttnLayer:
                 desc.semaphores = list(desc.semaphores) + list(s_desc.semaphores)
                 io += s_io
         elif root:
+            # (site_chain: the MLP program before this P1 left this site's data in the arena)
+            resident = (
+                self.site_chain
+                and post
+                and self.site_index >= 1
+                and self.site.chain_next(self.site_index - 1) == self.site_index
+            )
             s_io, s_desc = self.site.program(
                 self.streams,
                 f=self.f if post else None,
                 params=SiteRef(self.table, self.site_index),
                 y=self.y,
                 norm_out=self._norm_out(),
+                resident=resident,
             )
             desc.kernels = list(desc.kernels) + list(s_desc.kernels)
             desc.cbs = list(desc.cbs) + list(s_desc.cbs)

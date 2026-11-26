@@ -37,6 +37,7 @@ from models.experimental.hy4_preview.fused.common import tracing
 from models.experimental.hy4_preview.fused.layer_attn import program as A
 from models.experimental.hy4_preview.fused.layer_attn.tests.test_p1 import (
     ALL,
+    CYCLE_NS,
     cb_report,
     gain,
     galaxy,
@@ -498,7 +499,15 @@ def stage_times(case, label):
         )
     # the attention cores' io kernels (sparse_mla sm_attn_io.cpp SM_STAMP): 0 start, 1 go for the queries, 2 the
     # query pages assembled, 3 the final partial counted; per chip the slowest attention core
-    att_rows = {"go for the queries": [], "query pages assembled after the go": [], "final partial after the pages": []}
+    # (word 15, the fifth: the K receiver's stamp of the S-block's last chunk published)
+    att_rows = {
+        "go for the queries": [],
+        "query pages assembled after the go": [],
+        "final partial after the pages": [],
+        "the latest core of the chip: its query pages assembled": [],
+        "the latest core of the chip: its rows (K) published": [],
+        "the latest core of the chip: its final partial": [],
+    }
     for c in a.topo.chips:
         per = [five(c, core) for blk in a.sm.blocks for core in blk.attention]
         per = [s for s in per if s[3] != 0]
@@ -506,6 +515,12 @@ def stage_times(case, label):
             att_rows["go for the queries"].append(max(us(s[1] - s[0]) for s in per))
             att_rows["query pages assembled after the go"].append(max(us(s[2] - s[1]) for s in per))
             att_rows["final partial after the pages"].append(max(us(s[3] - s[2]) for s in per))
+            last = max(per, key=lambda s: us(s[3] - s[0]))
+            att_rows["the latest core of the chip: its query pages assembled"].append(us(last[2] - last[0]))
+            if last[4] != 0:
+                signed = ((last[4] - last[0] + (1 << 31)) % (1 << 32) - (1 << 31)) * CYCLE_NS / 1e3
+                att_rows["the latest core of the chip: its rows (K) published"].append(signed)
+            att_rows["the latest core of the chip: its final partial"].append(us(last[3] - last[0]))
     for name, v in att_rows.items():
         if v:
             logger.info(

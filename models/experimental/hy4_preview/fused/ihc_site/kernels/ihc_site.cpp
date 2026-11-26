@@ -139,6 +139,11 @@ constexpr uint32_t own_half = fetch2 ? 1 : 0;
 // to back, 2 site cores a bank. The reader takes the run as NoC packets of the largest size instead of one
 // request per 4 KB page spread over all banks (which bounds the fetch of the paged table: 96 requests a bank).
 constexpr bool stream_table = get_named_compile_time_arg_val("stream_table") == 1;
+// site_dram, the paged table: when this core's own work is done its reader also fetches ANOTHER site's pages (the
+// constants page, the norm's weight pages with gamma_dram, the fn^T pages) to a caller-given L1 address, back to
+// back: the data the NEXT site program reads as L1 tensors (op.py IhcSite.chain: the program that follows this
+// one in a step finds its site's data resident instead of fetching it on its critical path).
+constexpr bool prefetch = get_named_compile_time_arg_val("prefetch") == 1;
 // latency breakdown only: every kernel returns at once, which leaves the cost of launching the program on the
 // site cores
 constexpr bool empty_program = get_named_compile_time_arg_val("empty_program") == 1;
@@ -171,6 +176,33 @@ FORCE_INLINE void present(uint32_t cb, uint32_t pages) {
 // the site's constants page. The constants first (the compute starts with them); fn^T is not needed before the
 // projection. gamma_dram: runtime args 9, 10: address of the gamma tensor, this core's first gamma page of the site;
 // its py pages are read with fn^T (the norm is the last stage).
+// The tail (prefetch). Runtime args from `arg`: the L1 address the pages go to, the other site's first fn^T page of
+// this core, its constants page, and with gamma_dram its first gamma page of this core.
+template <uint32_t Base>
+FORCE_INLINE void prefetch_site(uint32_t arg) {
+    constexpr uint32_t w_page = sfpu_proj ? 4096 : 2048;
+    constexpr uint32_t w_pages = sfpu_proj ? 4 * px : px;
+    constexpr auto w_args = TensorAccessorArgs<Base>();
+    constexpr auto c_args = TensorAccessorArgs<w_args.next_compile_time_args_offset()>();
+    const uint32_t dst = get_arg_val<uint32_t>(arg);
+    const auto consts = TensorAccessor(c_args, get_arg_val<uint32_t>(6), 4096);
+    noc_async_read(consts.get_noc_addr(get_arg_val<uint32_t>(arg + 2)), dst, 4096);
+    if constexpr (gamma_dram) {
+        constexpr auto g_args = TensorAccessorArgs<c_args.next_compile_time_args_offset()>();
+        const auto gammas = TensorAccessor(g_args, get_arg_val<uint32_t>(9), 4096);
+        const uint32_t g0 = get_arg_val<uint32_t>(arg + 3);
+        for (uint32_t i = 0; i < py; ++i) {
+            noc_async_read(gammas.get_noc_addr(g0 + i), dst + (1 + i) * 4096, 4096);
+        }
+    }
+    const auto weights = TensorAccessor(w_args, get_arg_val<uint32_t>(5), w_page);
+    const uint32_t page0 = get_arg_val<uint32_t>(arg + 1);
+    for (uint32_t i = 0; i < w_pages; ++i) {
+        noc_async_read(weights.get_noc_addr(page0 + i), dst + (1 + py) * 4096 + i * w_page, w_page);
+    }
+    noc_async_read_barrier();
+}
+
 template <uint32_t Base>
 FORCE_INLINE void fetch_site() {
     constexpr uint32_t w_page = sfpu_proj ? 4096 : 2048;
@@ -347,6 +379,10 @@ void kernel_main() {
                     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_coef)), 2 + own_half);
             }
             present(cb_stat_in, 1);
+        }
+        if constexpr (prefetch && site_dram && !stream_table) {
+            // (behind this core's last hand-over to its compute kernel: nothing of this site waits for it)
+            prefetch_site<0>(gamma_dram ? 11 : 9);
         }
     }
 }
