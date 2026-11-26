@@ -14,15 +14,18 @@ the firmware end of its last; what the firmware durations do not cover is idle t
 waiting for the host to dispatch the next op. Host overhead is the host wall time of the phase minus the device span
 of the slowest chip.
 
-  python models/demos/qwen38_flash_next/perf/analyze_profile.py <bench out dir> [--ops-csv <report.csv>]
+  python models/demos/qwen38_flash_next/perf/analyze_profile.py <bench out dir> [--ops-csv <report.csv>] \
+      [--module hyper_connection ...]
 
-Without --ops-csv, the newest report under $TT_METAL_HOME/generated/profiler/reports is used. Writes
+--module also breaks a module down by op, first input shape (both operands for a matmul) and math fidelity, each row
+on its slowest chip. Without --ops-csv, the newest report under $TT_METAL_HOME/generated/profiler/reports is used. Writes
 profile_analysis.json and profile_analysis.md into the bench output directory.
 """
 
 import argparse
 import json
 import os
+import re
 from collections import defaultdict
 from pathlib import Path
 
@@ -41,6 +44,30 @@ OP_TO_OP = "OP TO OP LATENCY [ns]"
 HOST = "HOST DURATION [ns]"
 FW_START = "DEVICE FW START CYCLE"
 FW_END = "DEVICE FW END CYCLE"
+FIDELITY = "MATH FIDELITY"
+
+
+def _logical(v):
+    """A shape cell of the ops report, "4096[4096]" (padded[logical]) -> "4096"; empty -> None."""
+    s = str(v).strip()
+    if s in ("", "nan", "None"):
+        return None
+    m = re.search(r"\[(\d+)\]", s)
+    return m.group(1) if m else s
+
+
+def _shapes(df):
+    """Per op: its first input's logical Y x X, and " x " the second input's for a matmul (both operands matter)."""
+
+    def shape(i):
+        y = df.get(f"INPUT_{i}_Y_PAD[LOGICAL]", pd.Series([None] * len(df), index=df.index)).map(_logical)
+        x = df.get(f"INPUT_{i}_X_PAD[LOGICAL]", pd.Series([None] * len(df), index=df.index)).map(_logical)
+        return [f"{a}x{b}" if a and b else "" for a, b in zip(y, x)]
+
+    first, second = shape(0), shape(1)
+    return [
+        f"{a} x {b}" if b and "matmul" in str(code).lower() else a for code, a, b in zip(df["OP CODE"], first, second)
+    ]
 
 
 def latest_ops_csv():
@@ -63,9 +90,13 @@ def attribute(df):
     for col in (KERNEL, FW, OP_TO_OP, HOST, FW_START, FW_END):
         df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0.0)
     cols = ("OP CODE", "OP TYPE", "DEVICE ID", KERNEL, FW, OP_TO_OP, HOST, FW_START, FW_END)
+    shapes = _shapes(df)
+    fidelity = df.get(FIDELITY, pd.Series([""] * len(df), index=df.index)).fillna("").astype(str)
     phases = defaultdict(list)
     phase, stack = None, []
-    for code, op_type, device, kernel, fw, gap, host, start, end in zip(*(df[c] for c in cols)):
+    for code, op_type, device, kernel, fw, gap, host, start, end, shape, fid in zip(
+        *(df[c] for c in cols), shapes, fidelity
+    ):
         if op_type == "signpost":
             kind, _, name = _signpost(code).partition(" ")
             if kind == PHASE_BEGIN:
@@ -92,12 +123,39 @@ def attribute(df):
                 "host_ns": host,
                 "fw_start_cycle": start,
                 "fw_end_cycle": end,
+                "shape": shape,
+                "fidelity": fid,
             }
         )
     return {p: pd.DataFrame(rows) for p, rows in phases.items()}
 
 
-def analyze_phase(ops, wall_s=None):
+def module_ops(ops, module):
+    """A module's device time by op, first input shape and math fidelity (collectives excluded: they are "ccl"): each
+    row's total on its slowest chip, sorted by it, with its share of the module's slowest-chip time."""
+    mine = ops[ops["category"] == module]
+    if mine.empty:
+        return []
+    module_ns = mine.groupby("device")["kernel_ns"].sum().max()
+    keys = ["op", "shape", "fidelity"]
+    per = mine.groupby([*keys, "device"]).agg(total_ns=("kernel_ns", "sum"), calls=("kernel_ns", "size"))
+    per = per.reset_index()
+    worst = per.loc[per.groupby(keys)["total_ns"].idxmax()]
+    return [
+        {
+            "op": r.op,
+            "shape": r.shape,
+            "fidelity": r.fidelity,
+            "calls_per_chip": int(r.calls),
+            "total_ms": r.total_ns / 1e6,
+            "mean_us": r.total_ns / r.calls / 1e3,
+            "share_pct": 100.0 * r.total_ns / module_ns if module_ns else None,
+        }
+        for r in worst.sort_values("total_ns", ascending=False).itertuples()
+    ]
+
+
+def analyze_phase(ops, wall_s=None, modules_detail=()):
     chips = ops.groupby("device")
     per_chip = ops.groupby(["device", "category"])["kernel_ns"].sum().unstack(fill_value=0.0)
     chip_kernel = chips["kernel_ns"].sum()
@@ -168,6 +226,7 @@ def analyze_phase(ops, wall_s=None):
         "op_to_op_median_us": float(gaps.median()) / 1e3 if len(gaps) else None,
         "host_wall_ms": None if wall_s is None else wall_s * 1e3,
         "host_overhead_ms": None if wall_s is None or span_ms is None else wall_s * 1e3 - span_ms,
+        "module_ops": {m: module_ops(ops, m) for m in modules_detail},
     }
 
 
@@ -234,6 +293,19 @@ def markdown(result):
                 f"| {i} | `{o['op']}` | {o['category']} | {o['calls_per_chip']} | {_f(o['total_ms'])} | "
                 f"{_f(o['mean_us'], 1)} | {_f(o['share_pct'], 1)}% |"
             )
+        for module, rows in r.get("module_ops", {}).items():
+            lines += [
+                "",
+                f"Ops of `{module}` (slowest chip per row; share of the module's time):",
+                "",
+                "| op | input shape | fidelity | calls per chip | total ms | mean us | share |",
+                "|---|---|---|--:|--:|--:|--:|",
+            ]
+            lines += [
+                f"| `{o['op']}` | {o['shape']} | {o['fidelity']} | {o['calls_per_chip']} | {_f(o['total_ms'])} | "
+                f"{_f(o['mean_us'], 1)} | {_f(o['share_pct'], 1)}% |"
+                for o in rows
+            ]
         lines.append("")
     return "\n".join(lines)
 
@@ -246,6 +318,13 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("bench_dir", type=Path, help="bench.py --profile output directory (has profile.json)")
     p.add_argument("--ops-csv", type=Path, help="Tracy ops report (default: the newest one)")
+    p.add_argument(
+        "--module",
+        action="append",
+        default=[],
+        choices=CATEGORIES,
+        help="also break this module down by op, input shape and fidelity (repeatable)",
+    )
     a = p.parse_args(argv)
     ops_csv = a.ops_csv or latest_ops_csv()
     meta = json.loads((a.bench_dir / "profile.json").read_text())
@@ -255,7 +334,7 @@ def main(argv=None):
     result = {
         "ops_csv": str(ops_csv),
         "profile": meta,
-        "phases": {p: analyze_phase(ops, meta["host_wall_s"].get(p)) for p, ops in phases.items()},
+        "phases": {p: analyze_phase(ops, meta["host_wall_s"].get(p), a.module) for p, ops in phases.items()},
     }
     (a.bench_dir / "profile_analysis.json").write_text(json.dumps(result, indent=2) + "\n")
     md = markdown(result)
