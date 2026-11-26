@@ -1039,3 +1039,210 @@ def test_fabric_router_config_follows_the_fabric2d_switch(monkeypatch, fabric2d)
         assert config is None
     else:
         assert config.max_packet_payload_size_bytes == FABRIC2D_MAX_PAYLOAD_BYTES
+
+
+def test_prefill_cache_dispatch_with_empty_save_plans():
+    """vLLM's empty save plans must not disable prefill replay."""
+    from unittest.mock import Mock
+
+    from models.demos.qwen38_flash_next.tt.model import Qwen38FlashNextModel
+
+    model = object.__new__(Qwen38FlashNextModel)
+    model.slot_prefill_cache_enabled = True
+    model._prefill_slots_cached = Mock(return_value={0: "cached"})
+    model._prefill_slots_eager = Mock(return_value={0: "eager"})
+
+    prompts = {0: [1, 2, 3]}
+
+    # vLLM passes a non-empty outer dictionary even without snapshots.
+    result = model.prefill_slots(
+        prompts,
+        start=0,
+        save_at={0: {}},
+    )
+    assert result == {0: "cached"}
+    model._prefill_slots_cached.assert_called_once()
+    model._prefill_slots_eager.assert_not_called()
+
+    model._prefill_slots_cached.reset_mock()
+    model._prefill_slots_eager.reset_mock()
+
+    # Real snapshot requests must retain eager semantics.
+    result = model.prefill_slots(
+        prompts,
+        start=0,
+        save_at={0: {128: {"gdn"}}},
+    )
+    assert result == {0: "eager"}
+    model._prefill_slots_cached.assert_not_called()
+    model._prefill_slots_eager.assert_called_once()
+
+    model._prefill_slots_cached.reset_mock()
+    model._prefill_slots_eager.reset_mock()
+
+    # Prefix resume must also remain eager.
+    result = model.prefill_slots(
+        prompts,
+        start=128,
+        save_at={0: {}},
+    )
+    assert result == {0: "eager"}
+    model._prefill_slots_cached.assert_not_called()
+    model._prefill_slots_eager.assert_called_once()
+
+
+@pytest.fixture
+def prefill_cache_startup(traced, monkeypatch):
+    """Record startup ordering without allocating device buffers."""
+    events = []
+    model = traced.model
+    model.slot_prefill_cache_enabled = True
+
+    warm_prefill = model.warm_up_prefill
+
+    def record_prefill():
+        events.append("prefill_capture")
+        return warm_prefill()
+
+    def record_decode_capture(trace):
+        events.append("decode_capture")
+        trace.warm_ups += 1
+
+    monkeypatch.setattr(model, "warm_up_prefill", record_prefill)
+    monkeypatch.setattr(
+        model,
+        "release_slot_prefill_trace_cache",
+        lambda: events.append("prefill_release"),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        RecordingTrace,
+        "warm_up_programs",
+        lambda self: events.append("decode_programs"),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        RecordingTrace,
+        "prepare_capture_inputs",
+        lambda self: events.append("decode_inputs"),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        RecordingTrace,
+        "release",
+        lambda self: events.append("decode_release"),
+        raising=False,
+    )
+    monkeypatch.setattr(RecordingTrace, "warm_up", record_decode_capture)
+
+    return traced, events
+
+
+def test_prefill_warmup_reserves_decode_inputs_before_capture(
+    prefill_cache_startup,
+):
+    wrapper, events = prefill_cache_startup
+
+    wrapper.warmup_model_prefill(enable_trace=False)
+    prepared = wrapper._decode_trace
+
+    wrapper.warmup_model_prefill(enable_trace=False)
+    wrapper.warmup_model_decode(enable_trace=True)
+
+    assert events == [
+        "decode_programs",
+        "decode_inputs",
+        "prefill_capture",
+        "decode_capture",
+    ]
+    assert wrapper._decode_trace is prepared
+    assert len(RecordingTrace.instances) == 1
+    assert not wrapper.model.slots.live.any()
+
+
+def test_prefill_warmup_without_trace_cache(prefill_cache_startup):
+    wrapper, events = prefill_cache_startup
+    wrapper.model.slot_prefill_cache_enabled = False
+
+    wrapper.warmup_model_prefill(enable_trace=False)
+
+    assert wrapper._decode_trace is None
+    assert events == ["prefill_capture"]
+
+    wrapper.warmup_model_decode(enable_trace=True)
+
+    assert events == ["prefill_capture", "decode_capture"]
+
+
+def test_failed_prefill_warmup_releases_prepared_decode_inputs(prefill_cache_startup, monkeypatch, expect_error):
+    wrapper, events = prefill_cache_startup
+
+    def fail():
+        events.append("prefill_capture")
+        raise RuntimeError("prefill capture failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(wrapper.model, "warm_up_prefill", fail)
+
+        with expect_error(RuntimeError, "prefill capture failed"):
+            wrapper.warmup_model_prefill(enable_trace=False)
+
+    assert events == [
+        "decode_programs",
+        "decode_inputs",
+        "prefill_capture",
+        "prefill_release",
+        "decode_release",
+    ]
+    assert wrapper._decode_trace is None
+    assert not wrapper.already_warmed_up_prefill
+    assert not wrapper.model.slots.live.any()
+
+    events.clear()
+    wrapper.warmup_model_prefill(enable_trace=False)
+    wrapper.warmup_model_decode(enable_trace=True)
+
+    assert events == [
+        "decode_programs",
+        "decode_inputs",
+        "prefill_capture",
+        "decode_capture",
+    ]
+
+
+def test_failed_decode_capture_invalidates_prefill_cache(prefill_cache_startup, monkeypatch, expect_error):
+    wrapper, events = prefill_cache_startup
+
+    wrapper.warmup_model_prefill(enable_trace=False)
+
+    def fail(self):
+        events.append("decode_capture")
+        raise RuntimeError("decode capture failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(RecordingTrace, "warm_up", fail)
+
+        with expect_error(RuntimeError, "decode capture failed"):
+            wrapper.warmup_model_decode(enable_trace=True)
+
+    assert events == [
+        "decode_programs",
+        "decode_inputs",
+        "prefill_capture",
+        "decode_capture",
+        "prefill_release",
+        "decode_release",
+    ]
+    assert wrapper._decode_trace is None
+    assert not wrapper.already_warmed_up_prefill
+
+    events.clear()
+    wrapper.warmup_model_prefill(enable_trace=False)
+    wrapper.warmup_model_decode(enable_trace=True)
+
+    assert events == [
+        "decode_programs",
+        "decode_inputs",
+        "prefill_capture",
+        "decode_capture",
+    ]

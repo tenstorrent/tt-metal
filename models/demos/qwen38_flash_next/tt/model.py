@@ -91,8 +91,23 @@ PREFILL_CHUNK = 128
 # out of L1 in the GDN conv1d above ~3K tokens, and the MoE's per-call DRAM grows with the tokens.
 PREFILL_CHUNK_TOKENS = 2048
 # One user per chip: prompt tokens per user and prefill pass (a mesh row carries its 4 users' chunks side by side).
-SLOT_PREFILL_CHUNK_TOKENS = 1024
-SLOT_PREFILL_TRACE_LENGTHS = (128, 256, 512, 1024)
+SLOT_PREFILL_CHUNK_TOKENS = 2048
+# Supported physical lengths for startup slot-prefill trace capture.
+# Extend this tuple only when startup captures and validates additional shapes.
+SLOT_PREFILL_TRACE_LENGTHS = (128, 256, 512, 1024, 2048)
+
+
+def slot_prefill_trace_shape(passes):
+    """Return the supported trace length for a single-pass slot prefill.
+
+    None means the request is not eligible for cached prefill.
+    """
+    if len(passes) != 1:
+        return None
+    start, n = passes[0]
+    if start != 0 or n not in SLOT_PREFILL_TRACE_LENGTHS:
+        return None
+    return n
 
 
 def prefill_passes(total, prefill_chunk):
@@ -1301,9 +1316,13 @@ class Qwen38FlashNextModel:
             self._slot_prefill_trace_cache = None
 
     def prefill_slots(self, prompts, all_logits=False, start=0, save_at=None):
-        """Dispatch slot prefill to TEN-64 cache or upstream prefix-aware eager prefill."""
-        if self.slot_prefill_cache_enabled and start == 0 and not save_at:
-            return self._prefill_slots_cached(prompts, all_logits=all_logits)
+        """Dispatch slot prefill to prefill trace cache or upstream prefix-aware eager prefill."""
+        # vLLM passes {slot: plan.saves} even when no snapshots are
+        # requested. Only non-empty per-slot save plans require eager
+        # execution; never bypass actual prefix snapshot writes.
+        has_snapshot_requests = any(bool(plan) for plan in (save_at or {}).values())
+        if self.slot_prefill_cache_enabled and start == 0 and not has_snapshot_requests:
+            return self._prefill_slots_cached(prompts, all_logits=all_logits, save_at=save_at)
 
         return self._prefill_slots_eager(
             prompts,
@@ -1475,12 +1494,16 @@ class Qwen38FlashNextModel:
         for s, (q, kinds) in at.items():  # valid only once every layer wrote its state (an exception leaves none)
             index.complete(chips[s], entries[s], q, kinds)
 
-    def _prefill_slots_cached(self, prompts, all_logits=False):
+    def _prefill_slots_cached(self, prompts, all_logits=False, save_at=None):
         """New users {slot: token ids [L]} (tt/slots.py: slot cols * r + c is chip (r, c)), prefilled together from
         position 0; every other slot keeps its state. -> {slot: logits [vocab] of its last prompt token}, or with
         all_logits {slot: logits [L, vocab] of every prompt token} (tests: ~1 MB of host logits per token and user).
         Their prompts go through the layers in passes of prefill_chunk tokens per user (fewer at the end, a multiple
         of PREFILL_CHUNK), user c's tokens in segment c of its mesh row; a user drops out after its last token."""
+
+        assert save_at is None or all(
+            not plan for plan in save_at.values()
+        ), "snapshot-writing prefills must not reach the cache path"
 
         if not self.slot_prefill_cache_enabled:
             return self._prefill_slots_eager(prompts, all_logits=all_logits)
@@ -1513,25 +1536,28 @@ class Qwen38FlashNextModel:
             total = int(lengths.max())
             passes = prefill_passes(total, self.prefill_chunk)
 
-            if len(passes) != 1 or passes[0] != (0, 128):
+            trace_length = slot_prefill_trace_shape(passes)
+            if trace_length is None:
                 return self._prefill_slots_eager(prompts, all_logits=all_logits)
 
             new = table.grid({slot: 1 for slot in prompts}, 0).bool()
-            valid = lengths.clamp(0, 128) * new
-            ends = new & (lengths > 0) & (lengths <= 128)
-            sig = signature(0, 128, valid, ends)
+            valid = lengths.clamp(0, trace_length) * new
+            ends = new & (lengths > 0) & (lengths <= trace_length)
+            sig = signature(0, trace_length, valid, ends)
 
             if cache is None or cache.get(sig) is None:
                 return self._prefill_slots_eager(prompts, all_logits=all_logits)
 
         if getattr(self, "_slot_prefill_trace_cache", None) is None:
-            self._slot_prefill_trace_cache = SlotPrefillTraceCache(self.mesh)
+            self._slot_prefill_trace_cache = SlotPrefillTraceCache(
+                self.mesh, max_entries=len(SLOT_PREFILL_TRACE_LENGTHS)
+            )
 
         table = self.slots
         assert table is not None, "prefill_slots needs slot_users=True"
         assert prompts, "no prompts"
 
-        # TEN-64: cached prefill is currently restricted to isolated
+        # cached prefill is currently restricted to isolated
         # requests. Preserve existing users through the eager path.
         # This must run before table.start() and restart_users().
         if self.slot_prefill_cache_enabled:
@@ -1554,31 +1580,13 @@ class Qwen38FlashNextModel:
         logits = {}
         every = {s: [] for s in prompts}
         passes = prefill_passes(total, self.prefill_chunk)
+        trace_length = slot_prefill_trace_shape(passes)
         # Before anything of the prefill runs (restart_users included).
         keys = self.ensure_warm(self._prefill_programs(passes, lengths, new, all_logits))
         programs = self._program_count()
         created_prefill_trace = False
-        # TEN-64: never capture a new prefill trace during serving.
-        # Uncached signatures use the eager path instead.
-        if (
-            self.slot_prefill_cache_enabled
-            and not getattr(self, "_slot_prefill_capture_allowed", False)
-            and not getattr(self, "_slot_prefill_warming", False)
-        ):
-            from .slot_prefill_trace import signature
-
-            cache = getattr(self, "_slot_prefill_trace_cache", None)
-            cache_hit = False
-
-            if len(passes) == 1 and passes[0][0] == 0 and passes[0][1] in SLOT_PREFILL_TRACE_LENGTHS:
-                n = passes[0][1]
-                valid = lengths.clamp(0, n) * new
-                ends = new & (lengths > 0) & (lengths <= n)
-
-                cache_hit = cache is not None and cache.get(signature(0, n, valid, ends)) is not None
-
-            if not cache_hit:
-                return self._prefill_slots_eager(prompts, all_logits=all_logits)
+        # Serving eligibility and cache signature were already checked
+        # before state mutation. No second lookup is required here.
 
         table.start(prompts)
         for layer in self.layers:
@@ -1644,7 +1652,7 @@ class Qwen38FlashNextModel:
                                 for tensor in tensors.values():
                                     ttnn.deallocate(tensor)
 
-                # TEN-64: prepare PLE inputs before executing layers.
+                # prepare PLE inputs before executing layers.
                 # N-gram hashing and device uploads must not occur
                 # inside TTNN trace capture.
                 ple_embeddings = {}
@@ -1727,23 +1735,13 @@ class Qwen38FlashNextModel:
                     ple_inputs=prepared_ple.embeddings,
                     ple_selectors=prepared_ple.selectors,
                     gdn_inputs=prepared_gdn.inputs,
-                    force_prepared_gdn=(
-                        self.slot_prefill_cache_enabled
-                        and len(passes) == 1
-                        and start == 0
-                        and n in SLOT_PREFILL_TRACE_LENGTHS
-                    ),
+                    force_prepared_gdn=(self.slot_prefill_cache_enabled and trace_length == n and start == 0),
                 )
-                # TEN-64: experimental, single-chunk production cache. Off by default.
+                # experimental, single-chunk production cache. Off by default.
                 # Only one pass is supported: per-call buffer dictionaries can otherwise
                 # alias different passes and invalidate captured device addresses.
 
-                use_prefill_trace_cache = (
-                    self.slot_prefill_cache_enabled
-                    and len(passes) == 1
-                    and start == 0
-                    and n in SLOT_PREFILL_TRACE_LENGTHS
-                )
+                use_prefill_trace_cache = self.slot_prefill_cache_enabled and trace_length == n and start == 0
                 h_owned_by_trace = False
                 if use_prefill_trace_cache:
                     from .slot_prefill_trace import signature
@@ -1783,66 +1781,107 @@ class Qwen38FlashNextModel:
                             # buffers or trace state inconsistent.
                             cache.invalidate(sig)
                             raise
-                        logger.debug(f"TEN-64: CACHE HIT trace_id={entry.controller.trace.trace_id}")
+                        logger.debug(f"PREFILL CACHE HIT trace_id={entry.controller.trace.trace_id}")
                     else:
                         if not capture_allowed:
                             raise RuntimeError("Late prefill trace capture blocked: cache miss during serving")
                         # Only startup warm-up may create a captured graph.
-                        entry = cache.create(sig)
+                        prepare_only = getattr(self, "_slot_prefill_prepare_only", False)
+                        entry = cache.entries.get(sig)
+                        already_prepared = entry is not None
+
+                        if prepare_only and already_prepared:
+                            raise RuntimeError("Duplicate prefill trace preparation")
+
+                        if not prepare_only and not already_prepared:
+                            raise RuntimeError("Prefill trace inputs must be prepared before capture")
+
+                        if entry is None:
+                            entry = cache.create(sig)
+
                         try:
-                            for layer in self.layers:
-                                if layer.is_linear:
-                                    continue
-                                indexer = layer.attention.indexer
-                                rope_key = indexer.prepare_trace_block_rope(start, n)
-                                entry.prepared_rope_keys.append((indexer, rope_key))
+                            if not already_prepared:
+                                for layer in self.layers:
+                                    if layer.is_linear:
+                                        continue
+                                    indexer = layer.attention.indexer
+                                    rope_key = indexer.prepare_trace_block_rope(start, n)
+                                    entry.prepared_rope_keys.append((indexer, rope_key))
 
-                            # TEN-64: warm up production prefill before trace capture.
-                            from .slot_prefill_trace import SlotPrefillStateSnapshot
+                            if not already_prepared:
+                                entry.buffers.register(
+                                    persistent_inputs,
+                                    persistent_chunks,
+                                    persistent_gdn,
+                                    persistent_ple,
+                                )
 
-                            snapshot = SlotPrefillStateSnapshot(self)
-                            warm = None
-                            try:
-                                warm = self._run_slot_layers(step)
+                                # Ownership now belongs to the cache. Clear the
+                                # caller's mappings so its finally block cannot
+                                # release buffers still referenced by the trace.
+                                persistent_inputs = {}
+                                persistent_chunks = {}
+                                persistent_gdn = {}
+                                persistent_ple = {}
+
+                            else:
+                                entry.buffers.refresh(
+                                    persistent_inputs,
+                                    persistent_chunks,
+                                    persistent_gdn,
+                                    persistent_ple,
+                                    mesh=self.mesh,
+                                    ratio=ratio,
+                                )
                                 ttnn.synchronize_device(self.mesh)
-                            finally:
+                                release_request_inputs()
+
+                                step.ids_device = entry.buffers.inputs[n].ids_device
+                                step.cos = entry.buffers.inputs[n].cos
+                                step.sin = entry.buffers.inputs[n].sin
+                                step.chunk = entry.buffers.chunks[n]
+                                step.gdn_inputs = entry.buffers.gdn[gdn_key].inputs
+                                step.ple_inputs = entry.buffers.ple[ple_key].embeddings
+                                step.ple_selectors = entry.buffers.ple[ple_key].selectors
+
+                            if not already_prepared:
+                                # warm up production prefill before trace capture.
+                                from .slot_prefill_trace import SlotPrefillStateSnapshot
+
+                                snapshot = SlotPrefillStateSnapshot(self)
+                                warm = None
                                 try:
-                                    # Restore state even when warmup fails.
+                                    warm = self._run_slot_layers(step)
                                     ttnn.synchronize_device(self.mesh)
-                                    snapshot.restore()
+
+                                    # Retain an output allocated before any
+                                    # native trace becomes active.
+                                    entry.buffers.register_output(warm)
+                                    warm = None
+
+                                    # Compile the output copy before capture.
+                                    entry.buffers.run_into_output(lambda: ttnn.clone(entry.buffers.output))
                                     ttnn.synchronize_device(self.mesh)
                                 finally:
-                                    if warm is not None:
-                                        ttnn.deallocate(warm)
-                                    snapshot.release()
+                                    try:
+                                        # Restore state even when warmup fails.
+                                        ttnn.synchronize_device(self.mesh)
+                                        snapshot.restore()
+                                        ttnn.synchronize_device(self.mesh)
+                                    finally:
+                                        if warm is not None:
+                                            ttnn.deallocate(warm)
+                                        snapshot.release()
 
-                            # TEN-64: capture executes the graph and mutates model
-                            # state. Restore the pre-capture state so the following
-                            # replay advances the request exactly once.
-                            # TEN-64: capture is currently validated only
-                            # when no unrelated slots are live.
+                            # Capture is supported only when no unrelated
+                            # slots are live.
                             other_live = table.live.clone()
                             for slot in prompts:
                                 other_live[table.chip(slot)] = False
                             if bool(other_live.any()):
-                                raise RuntimeError("TEN-64 cached prefill capture requires isolated slots")
+                                raise RuntimeError("Cached prefill trace capture requires isolated slots")
 
-                            entry.buffers.register(
-                                persistent_inputs,
-                                persistent_chunks,
-                                persistent_gdn,
-                                persistent_ple,
-                            )
-
-                            # Ownership now belongs to the cache. Clear the
-                            # caller's mappings so its finally block cannot
-                            # release buffers still referenced by the trace.
-                            persistent_inputs = {}
-                            persistent_chunks = {}
-                            persistent_gdn = {}
-                            persistent_ple = {}
-
-                            # TEN-64: warm persistent-buffer refresh operations
+                            # warm persistent-buffer refresh operations
                             # before the first replay. These operations run
                             # outside trace capture and preserve destination
                             # addresses referenced by the captured graph.
@@ -1858,16 +1897,20 @@ class Qwen38FlashNextModel:
 
                             # Eager warm-up has compiled the required kernels.
                             # Capture and replay must not introduce new programs.
+                            if prepare_only:
+                                self._mark_warm(keys)
+                                return {}
+
                             capture_programs = self._program_count()
 
                             # Trace capture records commands without executing inference.
                             # The following replay advances recurrent state exactly once.
                             entry.controller.capture(
                                 sig,
-                                lambda: self._run_slot_layers(step),
+                                lambda: entry.buffers.run_into_output(lambda: self._run_slot_layers(step)),
                             )
 
-                            # TEN-64: execute the captured graph before
+                            # execute the captured graph before
                             # consuming its output. Capture alone must not
                             # be treated as a completed inference.
                             replayed = entry.controller.replay(sig)
@@ -1879,7 +1922,7 @@ class Qwen38FlashNextModel:
                             created_prefill_trace = True
                             h = replayed
                             h_owned_by_trace = True
-                            logger.debug(f"TEN-64: CACHE CAPTURE trace_id={entry.controller.trace.trace_id}")
+                            logger.debug(f"PREFILL CACHE CAPTURE trace_id={entry.controller.trace.trace_id}")
                         except BaseException:
                             cache.invalidate()
                             raise
@@ -1914,7 +1957,7 @@ class Qwen38FlashNextModel:
         self._mark_warm(keys)
 
         if created_prefill_trace:
-            # The initial TEN-64 trace construction may compile
+            # The initial trace construction may compile
             # previously unseen programs. Capture/replay has its
             # own program-count check; subsequent requests retain
             # the normal ensure_warm safety check.
@@ -2179,7 +2222,7 @@ class Qwen38FlashNextModel:
         attention = [layer.attention for layer in self.layers if not layer.is_linear]
         runs = split_runs = 0
         try:
-            for call_idx, prompts in enumerate(calls):
+            for prompts in calls:
                 self.prefill_slots({s: torch.zeros(n, dtype=torch.long) for s, n in prompts.items()})
                 table.live[:] = False
             for key, (start, n) in qsa.items():
@@ -2222,16 +2265,42 @@ class Qwen38FlashNextModel:
             if self.decode_trace is not None and self.decode_trace.traces:
                 raise RuntimeError("Prefill warm-up capture attempted after decode tracing")
 
-            capture_slot = 2 if self.rows * self.cols > 2 else 0
-            lengths_to_capture = [n for n in (128,) if n <= self.prefill_chunk and n < self.args.max_seq_len]
+            # Capture the isolated-request topology at slot 0.
+            # Other slot topologies fall back to eager prefill.
+            capture_slot = 0
+            lengths_to_capture = [
+                n for n in SLOT_PREFILL_TRACE_LENGTHS if n <= self.prefill_chunk and n < self.args.max_seq_len
+            ]
 
             self._slot_prefill_capture_allowed = True
             try:
+                self._slot_prefill_prepare_only = True
                 for n in lengths_to_capture:
                     self.prefill_slots({capture_slot: torch.zeros(n, dtype=torch.long)})
                     if bool(table.live[table.chip(capture_slot)]):
                         table.free(capture_slot)
+
+                self._slot_prefill_prepare_only = False
+
+                cache = getattr(self, "_slot_prefill_trace_cache", None)
+
+                if lengths_to_capture:
+                    if cache is None or len(cache.entries) != len(lengths_to_capture):
+                        raise AssertionError("Startup prefill trace preparation incomplete")
+
+                    for entry in cache.entries.values():
+                        if entry.ready or entry.controller.trace.trace_id is not None:
+                            raise AssertionError("Prefill trace captured during preparation phase")
+
+                for n in lengths_to_capture:
+                    self.prefill_slots({capture_slot: torch.zeros(n, dtype=torch.long)})
+                    if bool(table.live[table.chip(capture_slot)]):
+                        table.free(capture_slot)
+            except BaseException:
+                self.release_slot_prefill_trace_cache()
+                raise
             finally:
+                self._slot_prefill_prepare_only = False
                 self._slot_prefill_capture_allowed = False
                 if bool(table.live[table.chip(capture_slot)]):
                     table.free(capture_slot)

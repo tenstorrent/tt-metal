@@ -105,7 +105,7 @@ def test_trace_replay_before_capture_fails(expect_error):
         controller.replay(sig)
 
 
-def test_ten64_cache_lifecycle():
+def test_slot_prefill_cache_lifecycle():
     from models.demos.qwen38_flash_next.tt.slot_prefill_trace import SlotPrefillTraceCache
 
     cache = SlotPrefillTraceCache(mesh=None)
@@ -119,25 +119,58 @@ def test_ten64_cache_lifecycle():
     assert cache.entry is None
 
 
-def test_ten64_cache_retains_multiple_entries():
+def test_slot_prefill_cache_retains_multiple_entries():
     from models.demos.qwen38_flash_next.tt.slot_prefill_trace import SlotPrefillTraceCache
 
-    cache = SlotPrefillTraceCache(mesh=None)
-    first = cache.create("signature-A")
-    second = cache.create("signature-B")
+    mesh = object()
+    lengths = (128, 256, 512, 1024, 2048)
+    cache = SlotPrefillTraceCache(mesh, max_entries=len(lengths))
+    entries = {}
+    released = []
 
-    assert second is not first
-    assert cache.entries["signature-A"] is first
-    assert cache.entries["signature-B"] is second
-    assert len(cache.entries) == 2
+    class Buffer:
+        def __init__(self, length):
+            self.length = length
 
-    cache.release()
+        def free(self):
+            released.append(self.length)
 
-    assert cache.entries == {}
-    assert cache.entry is None
+    with patch("models.demos.qwen38_flash_next.tt.slot_prefill_trace.ttnn") as mock:
+        mock.begin_trace_capture.side_effect = list(range(1, len(lengths) + 1))
+
+        for length in lengths:
+            sig = signature(
+                0,
+                length,
+                torch.tensor([[length]]),
+                torch.tensor([[True]]),
+            )
+            entry = cache.create(sig)
+            entry.buffers.register({length: Buffer(length)}, {}, {}, {})
+            entry.controller.capture(sig, lambda: object())
+            entry.ready = True
+            entries[length] = entry
+
+        assert len(cache.entries) == len(lengths)
+        assert len({id(e.buffers) for e in entries.values()}) == len(lengths)
+        assert len({e.controller.trace.trace_id for e in entries.values()}) == len(lengths)
+
+        for length in (*lengths, 128):
+            entry = entries[length]
+            assert cache.get(entry.signature) is entry
+            assert entry.controller.replay(entry.signature) is entry.controller.trace.output
+
+        assert mock.execute_trace.call_count == len(lengths) + 1
+
+        cache.release()
+
+        assert mock.release_trace.call_count == len(lengths)
+        assert sorted(released) == list(lengths)
+        assert cache.entries == {}
+        assert cache.entry is None
 
 
-def test_ten64_cache_capacity(expect_error):
+def test_slot_prefill_cache_capacity(expect_error):
     pass
 
     from models.demos.qwen38_flash_next.tt.slot_prefill_trace import SlotPrefillTraceCache
@@ -155,7 +188,7 @@ def test_ten64_cache_capacity(expect_error):
     cache.release()
 
 
-def test_ten64_cache_duplicate_signature(expect_error):
+def test_slot_prefill_cache_duplicate_signature(expect_error):
     pass
 
     from models.demos.qwen38_flash_next.tt.slot_prefill_trace import SlotPrefillTraceCache
@@ -171,7 +204,7 @@ def test_ten64_cache_duplicate_signature(expect_error):
     cache.release()
 
 
-def test_ten64_cache_release_idempotent():
+def test_slot_prefill_cache_release_idempotent():
     from models.demos.qwen38_flash_next.tt.slot_prefill_trace import SlotPrefillTraceCache
 
     cache = SlotPrefillTraceCache(mesh=None)
@@ -183,7 +216,7 @@ def test_ten64_cache_release_idempotent():
     assert cache.entry is None
 
 
-def test_ten64_trace_release_order(monkeypatch):
+def test_slot_prefill_trace_release_order(monkeypatch):
     from models.demos.qwen38_flash_next.tt import slot_prefill_trace as mod
 
     events = []
@@ -219,7 +252,7 @@ def test_ten64_trace_release_order(monkeypatch):
     assert cache.entry is None
 
 
-def test_ten64_trace_release_failure_preserves_buffers(monkeypatch, expect_error):
+def test_slot_prefill_trace_release_failure_preserves_buffers(monkeypatch, expect_error):
     from models.demos.qwen38_flash_next.tt import slot_prefill_trace as mod
 
     events = []
@@ -253,7 +286,7 @@ def test_ten64_trace_release_failure_preserves_buffers(monkeypatch, expect_error
     assert entry.buffers.inputs
 
 
-def test_ten64_buffer_owner_copies_mapping():
+def test_slot_prefill_buffer_owner_copies_mapping():
     from models.demos.qwen38_flash_next.tt.slot_prefill_trace import PersistentSlotPrefillBuffers
 
     events = []
@@ -272,7 +305,7 @@ def test_ten64_buffer_owner_copies_mapping():
     assert events == ["freed"]
 
 
-def test_ten64_buffer_owner_rejects_reregistration(expect_error):
+def test_slot_prefill_buffer_owner_rejects_reregistration(expect_error):
     from models.demos.qwen38_flash_next.tt.slot_prefill_trace import PersistentSlotPrefillBuffers
 
     owner = PersistentSlotPrefillBuffers()
@@ -282,7 +315,7 @@ def test_ten64_buffer_owner_rejects_reregistration(expect_error):
     assert 128 in owner.inputs
 
 
-def test_ten64_buffer_owner_rejects_register_after_release(expect_error):
+def test_slot_prefill_buffer_owner_rejects_register_after_release(expect_error):
     from models.demos.qwen38_flash_next.tt.slot_prefill_trace import PersistentSlotPrefillBuffers
 
     owner = PersistentSlotPrefillBuffers()
@@ -291,7 +324,7 @@ def test_ten64_buffer_owner_rejects_register_after_release(expect_error):
         owner.register({}, {}, {}, {})
 
 
-def test_ten64_buffer_release_retry_after_failure(expect_error):
+def test_slot_prefill_buffer_release_retry_after_failure(expect_error):
     from models.demos.qwen38_flash_next.tt.slot_prefill_trace import PersistentSlotPrefillBuffers
 
     events = []
@@ -318,7 +351,7 @@ def test_ten64_buffer_release_retry_after_failure(expect_error):
     assert events == ["first", "second", "second"]
 
 
-def test_ten64_cache_invalidation_failure_keeps_old_entry(monkeypatch, expect_error):
+def test_slot_prefill_cache_invalidation_failure_keeps_old_entry(monkeypatch, expect_error):
     from models.demos.qwen38_flash_next.tt import slot_prefill_trace as mod
 
     mesh = object()
@@ -355,7 +388,7 @@ def test_ten64_cache_invalidation_failure_keeps_old_entry(monkeypatch, expect_er
     cache.release()
 
 
-def test_ten64_shared_rope_reference_count(monkeypatch):
+def test_slot_prefill_shared_rope_reference_count(monkeypatch):
     from models.demos.qwen38_flash_next.tt import slot_attention as mod
 
     # Exercise the ownership implementation without allocating device tensors.
@@ -390,3 +423,433 @@ def test_ten64_shared_rope_reference_count(monkeypatch):
     assert released == [cos, sin]
     assert key not in indexer._prepared_trace_rope
     assert key not in indexer._prepared_trace_rope_refs
+
+
+def test_supported_slot_prefill_trace_shapes():
+    from models.demos.qwen38_flash_next.tt.model import (
+        SLOT_PREFILL_CHUNK_TOKENS,
+        SLOT_PREFILL_TRACE_LENGTHS,
+        prefill_passes,
+        slot_prefill_trace_shape,
+    )
+
+    assert SLOT_PREFILL_TRACE_LENGTHS == (128, 256, 512, 1024, 2048)
+
+    for length in SLOT_PREFILL_TRACE_LENGTHS:
+        passes = prefill_passes(length, SLOT_PREFILL_CHUNK_TOKENS)
+        assert passes == [(0, length)]
+        assert slot_prefill_trace_shape(passes) == length
+
+
+def test_unsupported_slot_prefill_trace_shapes():
+    from models.demos.qwen38_flash_next.tt.model import prefill_passes, slot_prefill_trace_shape
+
+    for length in (384, 640, 768, 896):
+        assert slot_prefill_trace_shape(prefill_passes(length, 1024)) is None
+
+    assert slot_prefill_trace_shape(prefill_passes(1152, 1024)) is None
+    assert slot_prefill_trace_shape([(128, 128)]) is None
+    assert slot_prefill_trace_shape([]) is None
+
+
+def test_sparse_qsa_trace_constants(monkeypatch):
+    from types import SimpleNamespace
+
+    from models.demos.qwen38_flash_next.tt import slot_attention as mod
+
+    indexer = object.__new__(mod.SlotQSAIndexer)
+    indexer.mesh = object()
+    indexer._rope_offset = 0
+
+    uploaded = []
+    released = []
+
+    def upload(*args):
+        tensor = object()
+        uploaded.append(tensor)
+        return tensor
+
+    indexer.cfg = SimpleNamespace(
+        compress_ratio=4,
+        block_topk=64,
+        dense_rows=256,
+        budget=256,
+        index_width=260,
+        n_heads=4,
+        rope=SimpleNamespace(rows=lambda *args: (upload(), upload())),
+    )
+
+    indexer._put_float = upload
+    indexer._put_indices = upload
+
+    monkeypatch.setattr(mod.ttnn, "deallocate", released.append)
+
+    keys = {}
+
+    for length in (256, 512, 1024):
+        keys[length] = indexer.prepare_trace_block_rope(0, length)
+
+    sparse = indexer._prepared_trace_sparse
+
+    assert sparse[keys[256]] == ({}, {})
+
+    for length in (512, 1024):
+        queries, tails = sparse[keys[length]]
+
+        assert queries
+        assert (256, length) in tails
+
+        before = len(uploaded)
+
+        for lo, hi in queries:
+            tensor, borrowed = indexer._prefill_query_positions(lo, hi, start=0, end=length)
+            assert borrowed
+            assert tensor is queries[(lo, hi)]
+
+        assert indexer._prefill_tails(256, length) is tails[(256, length)]
+
+        assert len(uploaded) == before
+
+    before = len(uploaded)
+
+    assert indexer.prepare_trace_block_rope(0, 512) == keys[512]
+
+    assert len(uploaded) == before
+
+    indexer.release_trace_block_rope(keys[512])
+    assert not released
+    assert keys[512] in sparse
+
+    indexer.release_trace_block_rope(keys[512])
+    assert keys[512] not in sparse
+    assert keys[1024] in sparse
+
+    indexer.release_trace_block_rope(keys[256])
+    indexer.release_trace_block_rope(keys[1024])
+
+    assert not sparse
+    assert not indexer._prepared_trace_rope
+    assert not indexer._prepared_trace_rope_refs
+
+    assert len(released) == len(uploaded)
+    assert set(released) == set(uploaded)
+
+
+def test_sparse_qsa_eager_query_positions():
+    from models.demos.qwen38_flash_next.tt import slot_attention as mod
+
+    indexer = object.__new__(mod.SlotQSAIndexer)
+
+    expected = object()
+    indexer._put_float = lambda *args: expected
+
+    tensor, borrowed = indexer._prefill_query_positions(256, 512)
+
+    assert tensor is expected
+    assert not borrowed
+
+
+def test_persistent_prefill_output_address(monkeypatch):
+    from models.demos.qwen38_flash_next.tt import slot_prefill_trace as mod
+
+    events = []
+    output = object()
+    temporary = object()
+
+    monkeypatch.setattr(
+        mod.ttnn,
+        "copy",
+        lambda src, dst: events.append(("copy", src, dst)),
+    )
+    monkeypatch.setattr(
+        mod.ttnn,
+        "deallocate",
+        lambda tensor: events.append(("free", tensor)),
+    )
+
+    buffers = mod.PersistentSlotPrefillBuffers()
+    buffers.register({}, {}, {}, {})
+    buffers.register_output(output)
+
+    for _ in range(3):
+        result = buffers.run_into_output(lambda: temporary)
+        assert result is output
+        assert buffers.output is output
+
+    assert (
+        events
+        == [
+            ("copy", temporary, output),
+            ("free", temporary),
+        ]
+        * 3
+    )
+
+    buffers.release()
+    assert events[-1] == ("free", output)
+    assert buffers.output is None
+
+    buffers.release()
+    assert events.count(("free", output)) == 1
+
+
+def test_persistent_prefill_output_release_order(monkeypatch):
+    from models.demos.qwen38_flash_next.tt import slot_prefill_trace as mod
+
+    events = []
+    mesh = object()
+    output = object()
+
+    monkeypatch.setattr(
+        mod.ttnn,
+        "begin_trace_capture",
+        lambda *args, **kwargs: 17,
+    )
+    monkeypatch.setattr(
+        mod.ttnn,
+        "end_trace_capture",
+        lambda *args, **kwargs: None,
+    )
+    monkeypatch.setattr(
+        mod.ttnn,
+        "synchronize_device",
+        lambda *args, **kwargs: events.append("sync"),
+    )
+    monkeypatch.setattr(
+        mod.ttnn,
+        "release_trace",
+        lambda *args, **kwargs: events.append("release_trace"),
+    )
+    monkeypatch.setattr(
+        mod.ttnn,
+        "deallocate",
+        lambda tensor: events.append(("free", tensor)),
+    )
+
+    buffers = mod.PersistentSlotPrefillBuffers()
+    buffers.register({}, {}, {}, {})
+    buffers.register_output(output)
+
+    controller = mod.PersistentSlotPrefillTraceController(mesh)
+    controller.capture("signature", lambda: buffers.output)
+    controller.release_with_buffers(buffers)
+
+    assert events == [
+        "sync",
+        "release_trace",
+        ("free", output),
+    ]
+
+
+def test_signature_accepts_padded_completed_prompts():
+    ends = torch.tensor([[True, False], [False, False]])
+
+    for length in (128, 256, 512, 1024):
+        captured = signature(
+            0,
+            length,
+            torch.tensor([[length, 0], [0, 0]]),
+            ends,
+        )
+
+        for actual in range(length - 127, length + 1):
+            requested = signature(
+                0,
+                length,
+                torch.tensor([[actual, 0], [0, 0]]),
+                ends,
+            )
+
+            assert requested == captured
+            assert hash(requested) == hash(captured)
+
+
+def test_padded_signature_preserves_slot_topology():
+    a = signature(
+        0,
+        128,
+        torch.tensor([[128, 0], [0, 0]]),
+        torch.tensor([[True, False], [False, False]]),
+    )
+
+    for valid in (
+        [[0, 100], [0, 0]],
+        [[0, 0], [100, 0]],
+        [[100, 0], [100, 0]],
+        [[100, 100], [0, 0]],
+    ):
+        valid = torch.tensor(valid)
+        assert a != signature(0, 128, valid, valid > 0)
+
+
+def test_padded_signature_preserves_continuation_lengths():
+    a = signature(
+        128,
+        128,
+        torch.tensor([[128]]),
+        torch.tensor([[True]]),
+    )
+    b = signature(
+        128,
+        128,
+        torch.tensor([[100]]),
+        torch.tensor([[True]]),
+    )
+    assert a != b
+
+
+def test_padded_prefill_trace_shapes():
+    from models.demos.qwen38_flash_next.tt.model import prefill_passes, slot_prefill_trace_shape
+
+    for actual, expected in (
+        (1, 128),
+        (100, 128),
+        (127, 128),
+        (129, 256),
+        (180, 256),
+        (255, 256),
+        (500, 512),
+        (1000, 1024),
+        (1024, 1024),
+        (257, None),
+        (384, None),
+        (768, None),
+        (896, None),
+        (1025, None),
+    ):
+        assert slot_prefill_trace_shape(prefill_passes(actual, 1024)) == expected
+
+
+def test_trace_replays_padded_completed_prompt():
+    mesh = object()
+    controller = SlotPrefillTrace(mesh)
+
+    captured = signature(
+        0,
+        128,
+        torch.tensor([[128]]),
+        torch.tensor([[True]]),
+    )
+    requested = signature(
+        0,
+        128,
+        torch.tensor([[127]]),
+        torch.tensor([[True]]),
+    )
+
+    with patch("models.demos.qwen38_flash_next.tt.slot_prefill_trace.ttnn") as mock:
+        mock.begin_trace_capture.return_value = 42
+
+        controller.capture(captured, lambda: "output")
+        assert controller.replay(requested) == "output"
+
+        mock.begin_trace_capture.assert_called_once()
+        mock.execute_trace.assert_called_once_with(mesh, 42, cq_id=0, blocking=True)
+        controller.release()
+
+
+def test_signature_accepts_padded_completed_prompts():
+    ends = torch.tensor([[True, False], [False, False]])
+
+    for length in (128, 256, 512, 1024):
+        captured = signature(
+            0,
+            length,
+            torch.tensor([[length, 0], [0, 0]]),
+            ends,
+        )
+
+        for actual in range(length - 127, length + 1):
+            requested = signature(
+                0,
+                length,
+                torch.tensor([[actual, 0], [0, 0]]),
+                ends,
+            )
+
+            assert requested == captured
+            assert hash(requested) == hash(captured)
+
+
+def test_padded_signature_preserves_slot_topology():
+    a = signature(
+        0,
+        128,
+        torch.tensor([[128, 0], [0, 0]]),
+        torch.tensor([[True, False], [False, False]]),
+    )
+
+    for valid in (
+        [[0, 100], [0, 0]],
+        [[0, 0], [100, 0]],
+        [[100, 0], [100, 0]],
+        [[100, 100], [0, 0]],
+    ):
+        valid = torch.tensor(valid)
+        assert a != signature(0, 128, valid, valid > 0)
+
+
+def test_padded_signature_preserves_continuation_lengths():
+    a = signature(
+        128,
+        128,
+        torch.tensor([[128]]),
+        torch.tensor([[True]]),
+    )
+    b = signature(
+        128,
+        128,
+        torch.tensor([[100]]),
+        torch.tensor([[True]]),
+    )
+    assert a != b
+
+
+def test_padded_prefill_trace_shapes():
+    from models.demos.qwen38_flash_next.tt.model import prefill_passes, slot_prefill_trace_shape
+
+    for actual, expected in (
+        (1, 128),
+        (100, 128),
+        (127, 128),
+        (129, 256),
+        (180, 256),
+        (255, 256),
+        (500, 512),
+        (1000, 1024),
+        (1024, 1024),
+        (257, None),
+        (384, None),
+        (768, None),
+        (896, None),
+        (1025, None),
+    ):
+        assert slot_prefill_trace_shape(prefill_passes(actual, 1024)) == expected
+
+
+def test_trace_replays_padded_completed_prompt():
+    mesh = object()
+    controller = SlotPrefillTrace(mesh)
+
+    captured = signature(
+        0,
+        128,
+        torch.tensor([[128]]),
+        torch.tensor([[True]]),
+    )
+    requested = signature(
+        0,
+        128,
+        torch.tensor([[127]]),
+        torch.tensor([[True]]),
+    )
+
+    with patch("models.demos.qwen38_flash_next.tt.slot_prefill_trace.ttnn") as mock:
+        mock.begin_trace_capture.return_value = 42
+
+        controller.capture(captured, lambda: "output")
+        assert controller.replay(requested) == "output"
+
+        mock.begin_trace_capture.assert_called_once()
+        mock.execute_trace.assert_called_once_with(mesh, 42, cq_id=0, blocking=True)
+        controller.release()

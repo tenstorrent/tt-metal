@@ -14,17 +14,17 @@ class PersistentSlotPLEInputs:
     @staticmethod
     def _validate_collection(current, incoming):
         if set(current) != set(incoming):
-            raise ValueError("TEN-64 PLE layer keys changed")
+            raise ValueError("PLE layer keys changed")
         for layer in current:
             dst_group, src_group = current[layer], incoming[layer]
             if set(dst_group) != set(src_group):
-                raise ValueError(f"TEN-64 PLE tensor keys changed: {layer}")
+                raise ValueError(f"PLE tensor keys changed: {layer}")
             for name, dst in dst_group.items():
                 src = src_group[name]
                 if dst is None or src is None:
-                    raise RuntimeError(f"TEN-64 missing PLE tensor: {layer}/{name}")
+                    raise RuntimeError(f"missing PLE tensor: {layer}/{name}")
                 if dst.shape != src.shape or dst.dtype != src.dtype or dst.layout != src.layout:
-                    raise ValueError(f"TEN-64 incompatible PLE tensor: {layer}/{name}")
+                    raise ValueError(f"incompatible PLE tensor: {layer}/{name}")
 
     @staticmethod
     def _copy_collection(current, incoming):

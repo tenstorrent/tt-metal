@@ -918,7 +918,7 @@ def test_full_model_trace_capture(mesh_device):
 
             return wrapped
 
-        # TEN-64: compile the exact trace path before capture.
+        # compile the exact trace path before capture.
         trace_warm = model._prefill_chunk(
             tokens,
             0,
@@ -934,7 +934,7 @@ def test_full_model_trace_capture(mesh_device):
         model.reset_state()
         ttnn.synchronize_device(mesh_device)
 
-        # TEN-64: restore PLE history after reset, before trace capture.
+        # restore PLE history after reset, before trace capture.
         for layer in model.layers:
             if layer.ple is None:
                 continue
@@ -958,7 +958,7 @@ def test_full_model_trace_capture(mesh_device):
                 ),
             )
 
-        print("TEN64: exact capture-path warmup complete", flush=True)
+        print("exact capture-path warmup complete", flush=True)
 
         ttnn.synchronize_device(mesh_device)
         capture_start = time.perf_counter()
@@ -1162,7 +1162,7 @@ def test_two_chunk_trace_capture_continuity(mesh_device):
     for warm_start in (0, chunk_size):
         warm_tokens = tokens[:, warm_start : warm_start + chunk_size]
 
-        # TEN-64: allocate KV slots before warmup and capture.
+        # allocate KV slots before warmup and capture.
         kv_count = 0
         for layer in model.layers:
             attention = getattr(layer, "attention", None)
@@ -1171,7 +1171,7 @@ def test_two_chunk_trace_capture_continuity(mesh_device):
                 kv_cache.prepare_trace_write()
                 kv_count += 1
         ttnn.synchronize_device(mesh_device)
-        print(f"TEN64_KV_SLOTS_PREPARED={kv_count}", flush=True)
+        print(f"KV_SLOTS_PREPARED={kv_count}", flush=True)
 
         warm_output = model.prefill_chunk_persistent(
             warm_tokens,
@@ -1193,7 +1193,7 @@ def test_two_chunk_trace_capture_continuity(mesh_device):
 
     print("TRACE_CONTINUITY warmup complete", flush=True)
 
-    # TEN-64: verify persistent eager against standard eager before tracing.
+    # verify persistent eager against standard eager before tracing.
     probe_tokens = tokens[:, :chunk_size]
 
     probe_residual = model.prefill_chunk_persistent(
@@ -1220,10 +1220,10 @@ def test_two_chunk_trace_capture_continuity(mesh_device):
         _assert_rows_pcc(
             probe_logits,
             eager_boundary,
-            "TEN64 persistent eager at start=0",
+            "persistent eager at start=0",
             min_pcc=0.9999,
         )
-        print("TEN64_PERSISTENT_EAGER_PASS", flush=True)
+        print("PERSISTENT_EAGER_PASS", flush=True)
     finally:
         # Reset even if numerical parity fails.
         model.reset_state()
@@ -1296,7 +1296,7 @@ def test_two_chunk_trace_capture_continuity(mesh_device):
                             ),
                         )
 
-                # TEN-64: prepare block-key RoPE outside capture.
+                # prepare block-key RoPE outside capture.
                 prepared_qsa_rope = []
                 if start:
                     for layer in model.layers:
@@ -1331,7 +1331,7 @@ def test_two_chunk_trace_capture_continuity(mesh_device):
                         prepared_qsa_rope.append((indexer, cos, sin))
 
                     print(
-                        f"TEN64_QSA_ROPE_PREPARED={len(prepared_qsa_rope)}",
+                        f"QSA_ROPE_PREPARED={len(prepared_qsa_rope)}",
                         flush=True,
                     )
 
@@ -1367,7 +1367,7 @@ def test_two_chunk_trace_capture_continuity(mesh_device):
                         )
                     )
 
-                # TEN-64: execute the captured trace before validating output.
+                # execute the captured trace before validating output.
                 capture_ms = (time.perf_counter() - capture_start_time) * 1000
                 replay_start_time = time.perf_counter()
                 captured = capture.replay(blocking=True)
@@ -1375,7 +1375,7 @@ def test_two_chunk_trace_capture_continuity(mesh_device):
                 replay_ms = (time.perf_counter() - replay_start_time) * 1000
 
                 print(
-                    f"TEN64_PERF start={start} "
+                    f"PREFILL_TRACE_PERF start={start} "
                     f"capture_ms={capture_ms:.3f} "
                     f"replay_ms={replay_ms:.3f} "
                     f"tokens_per_second={rows * chunk_size / (replay_ms / 1000):.1f}",
@@ -1431,3 +1431,172 @@ def test_two_chunk_trace_capture_continuity(mesh_device):
 
     finally:
         inputs.free()
+
+
+@torch.no_grad()
+@parametrize_galaxy(trace_region_size=int(os.environ.get("QWEN38_TRACE_REGION_SIZE", str(700 << 20))))
+@pytest.mark.timeout(4 * 3600)
+@_HW
+@pytest.mark.skipif(
+    os.environ.get("QWEN38_REAL_WEIGHTS") != "1",
+    reason="opt-in: QWEN38_REAL_WEIGHTS=1",
+)
+def test_model_real_weights_prefill_cache(mesh_device):
+    """Validate cached prefills and live decode traces on the full checkpoint."""
+    from unittest.mock import patch
+
+    from transformers import AutoTokenizer
+
+    from models.demos.qwen38_flash_next.tt.qwen38_vllm import Qwen38FlashNextForCausalLM
+
+    generator = Qwen38FlashNextGenerator.from_pretrained(
+        mesh_device,
+        n_layers=48,
+        max_seq_len=1152,
+    )
+    model = generator.model
+
+    tokenizer = AutoTokenizer.from_pretrained(os.environ["HF_MODEL"])
+    text = tokenizer(
+        json.loads(TEXT.read_text())[0]["prompt"],
+        return_tensors="pt",
+    ).input_ids[0]
+
+    cases = (
+        (128, 128),
+        (127, 128),
+        (255, 256),
+        (500, 512),
+        (1001, 1024),
+        (1024, 1024),
+        (384, None),
+        (128, 128),
+    )
+
+    slot = 0
+    r, c = model.slots.chip(slot)
+    active = torch.zeros(model.rows, model.cols, dtype=torch.bool)
+    active[r, c] = True
+    tokens = torch.zeros(model.rows, model.cols, dtype=torch.long)
+
+    wrapper = Qwen38FlashNextForCausalLM(model, per_lane=model.cols)
+
+    reference = []
+    sequences = [_passage(text, length + 2, i) for i, (length, _) in enumerate(cases)]
+
+    try:
+        # Establish eager references before creating any traces.
+        model.slot_prefill_cache_enabled = False
+
+        for (length, _), seq in zip(cases, sequences):
+            if bool(model.slots.live[r, c]):
+                model.slots.free(slot)
+
+            logits = model.prefill_slots({slot: seq[:length]})[slot]
+
+            expected = [logits.clone()]
+
+            for token in seq[length:]:
+                tokens[r, c] = token
+                decoded = model.decode_slots(tokens, active)
+                expected.append(decoded[r, c].clone())
+
+            reference.append(expected)
+            model.slots.free(slot)
+
+        # Exercise the actual serving startup sequence.
+        model.slot_prefill_cache_enabled = True
+
+        wrapper.warmup_model_prefill(enable_trace=False)
+        wrapper.warmup_model_decode(enable_trace=False)
+        wrapper.warmup_model_decode(enable_trace=True)
+
+        trace = wrapper._decode_trace
+        assert trace is not None
+        assert trace.traces
+
+        cache = model._slot_prefill_trace_cache
+        assert cache is not None
+
+        entries = {sig.length: entry for sig, entry in cache.entries.items()}
+
+        assert set(entries) == {128, 256, 512, 1024}
+        assert all(entry.ready for entry in entries.values())
+
+        prefill_ids = {n: entry.controller.trace.trace_id for n, entry in entries.items()}
+        decode_ids = {width: record[0] for width, record in trace.traces.items()}
+
+        print(f"48-layer prefill traces: {prefill_ids}", flush=True)
+        print(f"48-layer decode traces: {decode_ids}", flush=True)
+
+        for i, ((length, physical), seq) in enumerate(zip(cases, sequences)):
+            if bool(model.slots.live[r, c]):
+                model.slots.free(slot)
+
+            from contextlib import ExitStack
+
+            with ExitStack() as stack:
+                replays = {
+                    n: stack.enter_context(
+                        patch.object(
+                            entry.controller,
+                            "replay",
+                            wraps=entry.controller.replay,
+                        )
+                    )
+                    for n, entry in entries.items()
+                }
+
+                logits = model.prefill_slots({slot: seq[:length]})[slot]
+
+                for n, replay in replays.items():
+                    assert replay.call_count == int(n == physical)
+
+            actual = [logits]
+
+            assert int(model.slots.position[r, c]) == length
+
+            for step, token in enumerate(seq[length:]):
+                tokens[r, c] = token
+                decoded = trace.decode(tokens, active)
+                actual.append(decoded[r, c].clone())
+
+                assert int(model.slots.position[r, c]) == length + step + 1
+
+            for step, (got, expected) in enumerate(zip(actual, reference[i])):
+                assert torch.isfinite(got).all()
+                score = pcc(got, expected)
+
+                print(
+                    f"48-layer length={length}, trace={physical}, " f"step={step}, PCC={score:.6f}",
+                    flush=True,
+                )
+
+                assert score >= REAL_MEDIAN_PCC
+
+            assert model._slot_prefill_trace_cache is cache
+            assert len(cache.entries) == len(prefill_ids)
+
+            assert {n: entry.controller.trace.trace_id for n, entry in entries.items()} == prefill_ids
+
+            assert {width: record[0] for width, record in trace.traces.items()} == decode_ids
+
+            print(
+                f"PASS: 48-layer prefill length {length}, " f"trace={physical}, two decode steps",
+                flush=True,
+            )
+
+        print(
+            "PASS: 48-layer serving prefill cache validation",
+            flush=True,
+        )
+
+    finally:
+        model.release_slot_prefill_trace_cache()
+
+        if wrapper._decode_trace is not None:
+            wrapper._decode_trace.release()
+            wrapper._decode_trace = None
+
+        if bool(model.slots.live[r, c]):
+            model.slots.free(slot)

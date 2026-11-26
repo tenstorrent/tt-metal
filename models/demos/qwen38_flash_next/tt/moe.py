@@ -881,7 +881,7 @@ class Qwen38MoE:
     def forward(self, x):
         sparse = self.uses_sparse_experts(x.shape[-2])
         if sparse:
-            self.sparse.check_tokens(x.shape[-2])
+            self.sparse.check_tokens(x.shape[-2])  # before any op, so a refused pass leaves nothing allocated
 
         indices, weights = self.route(x)
 

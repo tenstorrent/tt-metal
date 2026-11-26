@@ -227,7 +227,7 @@ class Qwen38QSAIndexer:
         lengths); decode passes False, as every step has a new position, and frees them."""
         positions = range(positions.start + self._rope_offset, positions.stop + self._rope_offset, positions.step)
         key = (positions.start, positions.stop, positions.step)
-        # TEN-64: allow explicitly prepared RoPE tensors during trace
+        # allow explicitly prepared RoPE tensors during trace
         # capture, including the non-caching block-key path.
         trace_rope = getattr(self, "_prepared_trace_rope", {})
         if key in trace_rope:
@@ -577,6 +577,10 @@ class Qwen38QSAIndexer:
         """Candidate blocks a sparse prefill chunk of `padded` rows from `start` scores: every block up to its end."""
         return (start + padded) // self.cfg.compress_ratio
 
+    def _prefill_query_positions(self, lo, hi, *, start=None, end=None):
+        """Return query positions and whether the tensor is borrowed."""
+        return self._put_float(torch.arange(lo, hi), (1, 1, -1, 1)), False
+
     def _sparse_block_tokens(self, q, block_k, start, first, end):
         """Block selection of the queries first .. end - 1. q [1, n_heads, T_pad, head_dim] the chunk's queries (from
         position start), block_k [1, 1, n_blocks, head_dim] every block up to the chunk's end
@@ -602,9 +606,10 @@ class Qwen38QSAIndexer:
             else:
                 kept = ttnn.slice(scores, (0, 0, lo - start - a, 0), (1, 1, hi - start - a, n_blocks))
                 ttnn.deallocate(scores)
-            query = self._put_float(torch.arange(lo, hi), (1, 1, -1, 1))
+            query, borrowed = self._prefill_query_positions(lo, hi, start=start, end=end)
             unseen = ttnn.gt(last_token, query)
-            ttnn.deallocate(query)
+            if not borrowed:
+                ttnn.deallocate(query)
             candidates = ttnn.where(unseen, float("-inf"), kept)
             ttnn.deallocate(unseen)
             ttnn.deallocate(kept)

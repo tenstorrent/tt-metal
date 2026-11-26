@@ -33,6 +33,8 @@ from models.demos.qwen38_flash_next.tt.qsa_indexer import (
     SENTINEL,
     IndexerConfig,
     Qwen38QSAIndexer,
+    group_rows,
+    score_groups,
     tail_rows,
 )
 from models.demos.qwen38_flash_next.tt.slots import SKIP, per_chip, per_chip_positions
@@ -98,17 +100,17 @@ class PrefillChunk:
     def copy_from(self, source):
         """Validate all metadata tensors before copying into trace-owned buffers."""
         if self.length != source.length:
-            raise ValueError("TEN-64 chunk length changed")
+            raise ValueError("chunk length changed")
         if self.valid.shape != source.valid.shape:
-            raise ValueError("TEN-64 chunk grid shape changed")
+            raise ValueError("chunk grid shape changed")
         pairs = []
         for name in ("rows", "blocks", "tail", "keep"):
             dst = getattr(self, name)
             src = getattr(source, name)
             if dst is None or src is None:
-                raise RuntimeError(f"TEN-64 missing chunk tensor: {name}")
+                raise RuntimeError(f"missing chunk tensor: {name}")
             if dst.shape != src.shape or dst.dtype != src.dtype or dst.layout != src.layout:
-                raise ValueError(f"TEN-64 incompatible chunk tensor: {name}")
+                raise ValueError(f"incompatible chunk tensor: {name}")
             pairs.append((src, dst))
         for src, dst in pairs:
             ttnn.copy(src, dst)
@@ -226,6 +228,60 @@ class SlotQSAIndexer(Qwen38QSAIndexer):
     # No device constant made by a prefill outlives the call: a prefill runs between decode trace replays, and a
     # tensor allocated after a capture may sit where the trace keeps its temporaries (a replay overwrites it). The
     # block-key RoPE rows and the tail rows are therefore built per call instead of kept in the base class's caches.
+    def _prepare_sparse_trace_constants(self, start, length):
+        """Allocate sparse QSA constants outside trace capture."""
+        c = self.cfg
+        end = start + length
+
+        if end // c.compress_ratio <= c.block_topk:
+            return {}, {}
+
+        align = c.compress_ratio * ttnn.TILE_SIZE
+        padded = -(-length // align) * align
+        first = max(start, c.dense_rows)
+        n_blocks = self._prefill_blocks(start, padded)
+        rows = group_rows(c.n_heads, n_blocks)
+
+        queries = {}
+        tails = {}
+
+        try:
+            for _, _, lo, hi in score_groups(start, first, end, padded, rows):
+                queries[(lo, hi)] = self._put_float(torch.arange(lo, hi), (1, 1, -1, 1))
+
+            tails[(first, end)] = self._put_indices(
+                tail_rows(
+                    first,
+                    end,
+                    c.compress_ratio,
+                    c.index_width - c.budget,
+                )
+            )
+        except BaseException:
+            for tensor in (*queries.values(), *tails.values()):
+                ttnn.deallocate(tensor)
+            raise
+
+        return queries, tails
+
+    def _prefill_query_positions(self, lo, hi, *, start=None, end=None):
+        """Borrow constants only from the matching prefill shape."""
+        if start is not None and end is not None:
+            offset = self._rope_offset
+            key = (
+                start + offset,
+                end + offset,
+                self.cfg.compress_ratio,
+            )
+            prepared = getattr(self, "_prepared_trace_sparse", {})
+            if key in prepared:
+                queries, _ = prepared[key]
+                if (lo, hi) not in queries:
+                    raise RuntimeError(f"Missing prepared QSA query range {(lo, hi)} " f"for prefill shape {key}")
+                return queries[(lo, hi)], True
+
+        return super()._prefill_query_positions(lo, hi, start=start, end=end)
+
     def prepare_trace_block_rope(self, start, length):
         """Upload block-key RoPE before TTNN trace capture.
 
@@ -262,6 +318,21 @@ class SlotQSAIndexer(Qwen38QSAIndexer):
                 ),
             )
 
+        sparse = getattr(self, "_prepared_trace_sparse", None)
+        if sparse is None:
+            sparse = {}
+            self._prepared_trace_sparse = sparse
+
+        if key not in sparse:
+            try:
+                sparse[key] = self._prepare_sparse_trace_constants(start, length)
+            except BaseException:
+                if refs.get(key, 0) == 0:
+                    cos, sin = prepared.pop(key)
+                    ttnn.deallocate(cos)
+                    ttnn.deallocate(sin)
+                raise
+
         refs[key] = refs.get(key, 0) + 1
         return key
 
@@ -296,17 +367,36 @@ class SlotQSAIndexer(Qwen38QSAIndexer):
             del prepared[item]
             refs.pop(item, None)
 
+            queries, tails = getattr(self, "_prepared_trace_sparse", {}).pop(item, ({}, {}))
+
+            for tensor in (*queries.values(), *tails.values()):
+                ttnn.deallocate(tensor)
+
     def _block_keys(self, k, start=0, cache_rope=True, rope=None):
         return super()._block_keys(k, start=start, cache_rope=False, rope=rope)
 
     def _prefill_tails(self, t0, t1):
         """Tail index rows of the queries t0 .. t1 - 1, uploaded for this call (_sparse_indices frees them)."""
+        for _, tails in getattr(self, "_prepared_trace_sparse", {}).values():
+            tensor = tails.get((t0, t1))
+            if tensor is not None:
+                return tensor
+
         c = self.cfg
         return self._put_indices(tail_rows(t0, t1, c.compress_ratio, c.index_width - c.budget))
 
     def _sparse_indices(self, block_tokens, tails):
         out = super()._sparse_indices(block_tokens, tails)
-        ttnn.deallocate(tails)
+
+        borrowed = any(
+            tails is tensor
+            for _, prepared in getattr(self, "_prepared_trace_sparse", {}).values()
+            for tensor in prepared.values()
+        )
+
+        if not borrowed:
+            ttnn.deallocate(tails)
+
         return out
 
     def _prefill_blocks(self, start, padded):

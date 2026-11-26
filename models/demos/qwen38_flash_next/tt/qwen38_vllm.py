@@ -513,6 +513,12 @@ class Qwen38FlashNextForCausalLM:
         model = self.model
         logger.info("Qwen3.8-Flash-Next warmup: every prefill program variant and one decode step")
         try:
+            if getattr(model, "slot_prefill_cache_enabled", False):
+                if self._decode_trace is None:
+                    self._decode_trace = SlotDecodeTrace(model)
+                self._decode_trace.warm_up_programs()
+                self._decode_trace.prepare_capture_inputs()
+
             model.warm_up_prefill()
             length = min(PREFILL_CHUNK, model.args.max_seq_len - 1)
             token = model.prefill_slots({0: torch.zeros(length, dtype=torch.long)})[0].argmax()
@@ -521,11 +527,25 @@ class Qwen38FlashNextForCausalLM:
             tokens = torch.zeros(model.rows, model.cols, dtype=torch.long)
             tokens[0, 0] = token
             model.decode_slots(tokens, active)
+        except BaseException:
+            self._release_failed_warmup()
+            raise
         finally:
             model.slots.live[:] = False  # the warm-up's pad users, also when it fails
             if getattr(model, "prefix_cache", None) is not None:  # nothing of the warm-up is a prefix of a request
                 model.prefix_cache.clear()
         self.already_warmed_up_prefill = True
+
+    def _release_failed_warmup(self):
+        """Release startup traces in dependency order before retrying."""
+        if getattr(self.model, "slot_prefill_cache_enabled", False):
+            self.model.release_slot_prefill_trace_cache()
+
+        if self._decode_trace is not None:
+            self._decode_trace.release()
+            self._decode_trace = None
+
+        self.already_warmed_up_prefill = False
 
     def sample_on_device_mode(self):
         """Token selection as the server runs it: 'unsupported' (this class declares no device sampling; vllm-tt-plugin
@@ -567,7 +587,11 @@ class Qwen38FlashNextForCausalLM:
         if self._decode_trace is None:
             self._decode_trace = SlotDecodeTrace(self.model)
         logger.info("Qwen3.8-Flash-Next warmup: capturing the decode traces of every QSA width")
-        self._decode_trace.warm_up()
+        try:
+            self._decode_trace.warm_up()
+        except BaseException:
+            self._release_failed_warmup()
+            raise
 
     # vLLM ``VllmModelForTextGeneration`` protocol shim, as in gemma4's generator_vllm: vLLM has no upstream
     # qwen4_exp model, so its ``runner_type == "generate"`` check inspects this class and looks for these methods.

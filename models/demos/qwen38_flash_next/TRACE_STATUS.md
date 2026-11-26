@@ -46,7 +46,7 @@
 - Double-buffered n-gram overlap.
 - Trace memory optimization and broader performance benchmarking.
 
-These remaining items do not block merging the currently validated, conservatively gated TEN-64 functionality. Unsupported or unvalidated configurations continue to use the eager prefill path.
+These remaining items do not block merging the currently validated, conservatively gated prefill trace functionality. Unsupported or unvalidated configurations continue to use the eager prefill path.
 
 ## Safety policy
 

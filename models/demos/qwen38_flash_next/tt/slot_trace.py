@@ -68,6 +68,7 @@ class SlotDecodeTrace:
         assert model.slots is not None, "a traced slot decode needs slot_users=True"
         self.model = model
         self.traces = {}  # QSA width -> (trace id, SlotDecodeInputs, device outputs of decode_slots_device)
+        self._prepared_capture_inputs = {}  # Allocated before prefill trace capture
         self.captured = []  # widths in capture order (a later capture of a width means it was released before)
         self.releases = 0  # times live traces were released (release: teardown only)
         self.replays = {}  # QSA width -> replayed steps
@@ -224,6 +225,37 @@ class SlotDecodeTrace:
         """Capture the traces of every QSA width now (capture_all) rather than on the first step."""
         return self.capture_all()
 
+    def prepare_capture_inputs(self):
+        """Allocate persistent decode inputs before prefill trace capture."""
+        model = self.model
+        widths = [w for w in model.decode_widths() if w not in self.traces and w not in self._prepared_capture_inputs]
+
+        if not widths:
+            return {"widths": []}
+
+        if self.traces:
+            raise RuntimeError("Cannot allocate new decode inputs while decode traces are alive")
+
+        idle = torch.zeros(model.rows, model.cols, dtype=torch.bool)
+        tokens = torch.zeros(model.rows, model.cols, dtype=torch.long)
+        allocated = {}
+
+        try:
+            if model.device_token_feedback:
+                model.feed_token_ids(tokens, self.token_ids, idle)
+
+            for w in widths:
+                inp = SlotDecodeInputs(token_ids=self.token_ids)
+                allocated[w] = inp
+                model.decode_inputs(tokens, idle, inputs=inp, width=w)
+        except BaseException:
+            for inp in allocated.values():
+                inp.free()
+            raise
+
+        self._prepared_capture_inputs.update(allocated)
+        return {"widths": widths}
+
     def capture_all(self):
         """Capture the trace of every QSA width a decode can take (Qwen38FlashNextModel.decode_widths) that is not
         captured yet. -> {"widths": captured now, "seconds", "trace_bytes": {width: bytes per chip}}"""
@@ -233,7 +265,7 @@ class SlotDecodeTrace:
     def warm_up_programs(self):
         """Compile every decode width without capturing a trace.
 
-        This must run before TEN-64 prefill trace capture. All device
+        This must run before prefill trace capture. All device
         inputs are temporary and model state is restored afterward.
         """
         model = self.model
@@ -242,9 +274,15 @@ class SlotDecodeTrace:
 
         idle = torch.zeros(model.rows, model.cols, dtype=torch.bool)
         tokens = torch.zeros(model.rows, model.cols, dtype=torch.long)
-        inputs = {w: SlotDecodeInputs() for w in widths}
+        inputs = {
+            w: SlotDecodeInputs(token_ids=self.token_ids)
+            for w in widths
+        }
 
         try:
+            if model.device_token_feedback:
+                model.feed_token_ids(tokens, self.token_ids, idle)
+
             saved = self._save_state()
             try:
                 for w in widths:
@@ -266,17 +304,18 @@ class SlotDecodeTrace:
             for inp in inputs.values():
                 inp.free()
 
+        self.token_ids.invalidate()
         model._mark_warm(keys)
         return {"widths": widths}
 
     def _capture(self, *widths):
         """Capture these widths: allocate the inputs of all of them, compile all of them, then capture each, so that
         no program compiles while a trace exists and no trace's inputs come after (inside) another trace's
-        temporaries. The token ids every width shares (token_ids, with the model's device_token_feedback) are
-        allocated first, so they too sit before any trace's temporaries. All or nothing: when any width fails (a step
-        that raises, a trace the trace region cannot hold), every trace this call captured, the failing one included,
-        and every input it allocated (the shared token ids too when no trace is left) are freed before the error
-        propagates, so no native trace or device buffer outlives the attempt."""
+        temporaries. Shared token IDs are allocated before capture.
+        On failure, newly allocated inputs and captured traces are released.
+        Previously prepared inputs remain owned by the controller until
+        startup cleanup releases the prefill cache and those inputs.
+        """
         model = self.model
         if not widths:
             return {"widths": [], "seconds": 0.0, "trace_bytes": {}}
@@ -287,7 +326,10 @@ class SlotDecodeTrace:
         keys = model.ensure_warm({("decode", w) for w in widths})
         idle = torch.zeros(model.rows, model.cols, dtype=torch.bool)
         tokens = torch.zeros(model.rows, model.cols, dtype=torch.long)
-        inputs = {w: SlotDecodeInputs(token_ids=self.token_ids) for w in widths}
+        prepared_widths = set(widths) & set(self._prepared_capture_inputs)
+        inputs = {
+            w: (self._prepared_capture_inputs.pop(w) if w in prepared_widths else SlotDecodeInputs(token_ids=self.token_ids)) for w in widths
+        }
         done = []  # widths this call captured
         try:
             if model.device_token_feedback:
@@ -295,8 +337,10 @@ class SlotDecodeTrace:
             saved = self._save_state()
             try:
                 for w in widths:
-                    # Allocates the trace's inputs; a replay writes into them from the host (no program to compile).
-                    model.decode_inputs(tokens, idle, inputs=inputs[w], width=w)
+                    if w not in prepared_widths:
+                        # Legacy capture: allocate and initialize inputs here.
+                        # Prepared inputs already have their device buffers.
+                        model.decode_inputs(tokens, idle, inputs=inputs[w], width=w)
                 for w in widths:
                     if ("decode", w) in previously_warm:
                         continue
@@ -315,6 +359,9 @@ class SlotDecodeTrace:
                 self._capture_one(w, inputs[w])
                 done.append(w)
         except BaseException:
+            # Prepared inputs predate the prefill trace. Keep their
+            # ownership until startup cleanup releases that trace.
+            self._prepared_capture_inputs.update({w: inputs.pop(w) for w in prepared_widths})
             self._roll_back(done, inputs)
             raise
         # The captures ran the step, which with device_token_feedback writes the ids too: what the tensor holds is no
@@ -381,7 +428,8 @@ class SlotDecodeTrace:
                 inp.free()
             except Exception as err:  # noqa: BLE001 - logged; the capture error propagates
                 logger.error(f"rolling back the decode traces: freeing the inputs of QSA width {w} failed: {err!r}")
-        if not self.traces:  # no trace left that reads the shared token ids
+        if not self.traces and not self._prepared_capture_inputs:
+            # No captured or prepared inputs reference the shared token IDs.
             try:
                 self.token_ids.free()
             except Exception as err:  # noqa: BLE001 - logged; the capture error propagates
@@ -456,4 +504,7 @@ class SlotDecodeTrace:
             for t in outputs:
                 ttnn.deallocate(t)
         self.traces = {}
+        for inp in self._prepared_capture_inputs.values():
+            inp.free()
+        self._prepared_capture_inputs.clear()
         self.token_ids.free()
