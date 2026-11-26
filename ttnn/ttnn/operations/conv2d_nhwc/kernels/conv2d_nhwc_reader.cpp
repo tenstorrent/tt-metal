@@ -103,6 +103,13 @@ constexpr uint32_t w_tile_bytes = get_named_compile_time_arg_val("w_tile_bytes")
 constexpr bool weight_mcast = get_named_compile_time_arg_val("weight_mcast") != 0;
 constexpr uint32_t mcast_units = get_named_compile_time_arg_val("mcast_units");
 constexpr uint32_t weight_depth = get_named_compile_time_arg_val("weight_depth");
+// Weight prefetch (multicast only): the injector issues the DRAM read of step s+1 into its slot right
+// after step s's barrier and before multicasting step s, so the read overlaps the multicast (the mcast
+// issue loop holds this RISC until the whole block is injected). Opportunistic: only when the s+1
+// slot is already free (two blocks reservable), so weight_depth >= 2. Parked off (host
+// WEIGHT_MCAST_PREFETCH = 0): measured flat on conv-002 and +3-4% on conv-001 / 006.
+constexpr bool weight_prefetch = weight_mcast && get_named_compile_time_arg_val("weight_prefetch") != 0;
+static_assert(!weight_prefetch || weight_depth >= 2, "weight prefetch needs a second weight slot");
 constexpr uint32_t cb_input_shard = get_named_compile_time_arg_val("cb_input_shard");
 constexpr bool is_sharded = get_named_compile_time_arg_val("is_sharded") != 0;
 constexpr uint32_t shard_px = get_named_compile_time_arg_val("shard_px");
@@ -246,6 +253,20 @@ void kernel_main() {
         }
     };
 
+    // Multicast lockstep: every core walks mcast_units * num_k_blocks weight steps (one band, one
+    // n-block, so a step's K-block depends only on step % num_k_blocks).
+    constexpr uint32_t total_w_steps = mcast_units * num_k_blocks;
+    // weight_prefetch: issue the next step's DRAM read (injector only) into its own slot. The caller
+    // holds a reservation covering that slot (two blocks at a real step, the whole CB at a padding step).
+    auto prefetch_weight_step = [&](uint32_t next_step) {
+        if constexpr (weight_prefetch) {
+            if (next_step < total_w_steps && injects(next_step)) {
+                const uint32_t slot = w_cb_base + (next_step % weight_depth) * weight_block_bytes;
+                load_weight_block(w_acc, b_acc, next_step % num_k_blocks, 0, 0, slot);
+            }
+        }
+    };
+
     // ---- one-time init: zero the private constants, the window and the panel ring ----------------
     const uint32_t fill_base = get_write_ptr(cb_fill_constants);
     const uint32_t zero_row = fill_base;                 // slot_bytes of zeros
@@ -291,6 +312,7 @@ void kernel_main() {
     [[maybe_unused]] uint32_t sl_bytes[is_sharded ? num_slices : 1];
 
     uint32_t cached_m_block = 0xFFFFFFFFu, cached_band = 0xFFFFFFFFu;
+    [[maybe_unused]] uint32_t prefetched_step = 0xFFFFFFFFu;  // weight step whose DRAM read was prefetched
 
     for (uint32_t u = 0; u < num_units; ++u) {
         const uint32_t unit = first_unit + u;
@@ -323,7 +345,8 @@ void kernel_main() {
             cb_reserve_back(cb_weight_tiles, weight_block_pages);
             const uint32_t w_base = get_write_ptr(cb_weight_tiles);
             const uint32_t w_step = u * num_k_blocks + kb;
-            if (injects(w_step)) {
+            // With prefetch, step s may have been read during step s-1 (it lands before this barrier).
+            if (!(weight_prefetch && prefetched_step == w_step) && injects(w_step)) {
                 load_weight_block(w_acc, b_acc, kb, n_block, band, w_base);
             }
             if constexpr (weight_mcast) {
@@ -659,6 +682,16 @@ void kernel_main() {
                 }
             }
             noc_async_read_barrier();  // weight block + every panel of the K-block have landed
+            if constexpr (weight_prefetch) {
+                // Opportunistic: only when the s+1 slot is already free (compute has released it), so
+                // the multicast of step s never waits on this core's own compute.
+                if (w_step + 1 < total_w_steps && injects(w_step + 1) &&
+                    cb_pages_reservable_at_back(cb_weight_tiles, 2 * weight_block_pages)) {
+                    cb_reserve_back(cb_weight_tiles, 2 * weight_block_pages);
+                    prefetch_weight_step(w_step + 1);
+                    prefetched_step = w_step + 1;
+                }
+            }
             finish_weight_step(w_step, w_base);
             cb_push_back(cb_weight_tiles, weight_block_pages);
             cb_push_back(cb_im2col_rows, k_block_pages);
@@ -674,9 +707,17 @@ void kernel_main() {
                 cb_reserve_back(cb_weight_tiles, weight_depth * weight_block_pages);
                 const uint32_t w_step = u * num_k_blocks + kb;
                 const uint32_t w_base = w_cb_base + (w_step % weight_depth) * weight_block_bytes;
-                if (injects(w_step)) {
+                if (weight_prefetch && prefetched_step == w_step) {
+                    noc_async_read_barrier();  // this step's block was prefetched during the previous step
+                } else if (injects(w_step)) {
                     load_weight_block(w_acc, b_acc, kb, 0, 0, w_base);
                     noc_async_read_barrier();
+                }
+                if constexpr (weight_prefetch) {
+                    if (w_step + 1 < total_w_steps && injects(w_step + 1)) {
+                        prefetch_weight_step(w_step + 1);  // the whole CB is reserved: its slot is free
+                        prefetched_step = w_step + 1;
+                    }
                 }
                 finish_weight_step(w_step, w_base);
             }

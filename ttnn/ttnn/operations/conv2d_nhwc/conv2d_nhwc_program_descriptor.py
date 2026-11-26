@@ -45,7 +45,11 @@ NUM_CIRCULAR_BUFFERS = 64  # length of ComputeConfigDescriptor.unpack_to_dest_mo
 BLOCK_IMAGES = 1
 BLOCK_BANDS = 1
 IM2COL_ROWS_DEPTH = 2
-WEIGHT_DEPTH = 2
+WEIGHT_DEPTH = 2  # per-core weight reads; also the shallowest multicast depth
+# R4 multicast: weight_depth is a solved knob over these depths (Plan.weight_depth). A third slot lets
+# the injector's DRAM read + multicast of step s+1 run while compute works through steps s-1 and s
+# instead of one step (measured conv-002 at bm=2: 740 -> 695 us; conv-006 at bm=5: 426 -> 407 us).
+WEIGHT_MCAST_DEPTHS = (2, 3)
 OUTPUT_ROWS_DEPTH = 2
 WINDOW_CACHE_DEPTH = 1
 INPUT_TILES_DEPTH = 2  # TILE input: the reader fetches the next tile-block while compute untilizes
@@ -63,6 +67,14 @@ WEIGHT_MCAST = 1
 # the per-step DRAM read is spread over the grid and the next step's read overlaps this step's
 # multicast; False = one fixed injector reads every step.
 WEIGHT_MCAST_ROTATE = False
+# Fixed-injector multicast groups: the grid is split row-major into this many equal groups (each a
+# band of whole grid rows), each with its own injector (the group's first core) reading the same
+# K-block from DRAM. Every group runs its own lockstep. Measured on conv-002 (bm=2, depth 3): 1 group
+# 685 us, 2 groups 685 us, 5 groups 950 us — one injector already pushes a whole K-block per step, so
+# splitting the receiver set does not shorten a step. Kept as a live knob at 1.
+WEIGHT_MCAST_GROUPS = 1
+# Injector prefetch (reader CT weight_prefetch): issue step s+1's DRAM read before multicasting step s.
+WEIGHT_MCAST_PREFETCH = 0
 WINDOW_STAGING_DEPTH = 2  # alternating halves: DRAM bank runs into one while the other drains
 WINDOW_STAGING_TARGET_BYTES = 16 * 1024  # per half; sets window_staging_px (bank-run length)
 WINDOW_STAGING_MAX_RUN = 8  # pages per bank run cap
@@ -153,6 +165,7 @@ class Plan:
     cache_cols: int
     l1_bytes: int
     weight_mcast: bool = False  # R4: weights read once + multicast (plan solved by the mcast cost model)
+    weight_depth: int = WEIGHT_DEPTH  # cb_weight_tiles depth in K-blocks (solved for multicast plans)
 
 
 @dataclass(frozen=True)
@@ -238,7 +251,7 @@ def _staging_px(g, num_banks):
     return num_banks * run
 
 
-def _cb_layout(g, regime, bh, bw, block_n, block_k, has_bias, fm, num_banks):
+def _cb_layout(g, regime, bh, bw, block_n, block_k, has_bias, fm, num_banks, weight_depth=WEIGHT_DEPTH):
     """Single source of truth for every CB's (page_size, num_pages), keyed by CB index.
 
     Both the extent solve (via `_l1_total`, the l1_ledger.md closed-form total) and the
@@ -257,7 +270,7 @@ def _cb_layout(g, regime, bh, bw, block_n, block_k, has_bias, fm, num_banks):
         CB_FILL_CONSTANTS: (slot + has_bias * chunk * t_act, 1),  # zero row + bias ones-panel
         CB_IM2COL_ROWS: (t_act, IM2COL_ROWS_DEPTH * bm * bk),
         CB_IM2COL_TILES: (t_act, bm * bk),
-        CB_WEIGHT_TILES: (t_w, WEIGHT_DEPTH * bk * block_n),
+        CB_WEIGHT_TILES: (t_w, weight_depth * bk * block_n),
         CB_MATMUL_PARTIALS: (t_p, bm * block_n),
         CB_OUTPUT_ROWS: (t_out, OUTPUT_ROWS_DEPTH * out_group * block_n),
     }
@@ -272,9 +285,9 @@ def _cb_layout(g, regime, bh, bw, block_n, block_k, has_bias, fm, num_banks):
     return layout
 
 
-def _l1_total(g, regime, bh, bw, block_n, block_k, has_bias, fm, num_banks):
+def _l1_total(g, regime, bh, bw, block_n, block_k, has_bias, fm, num_banks, weight_depth=WEIGHT_DEPTH):
     """The l1_ledger.md closed-form per-core footprint (sum over `_cb_layout`)."""
-    layout = _cb_layout(g, regime, bh, bw, block_n, block_k, has_bias, fm, num_banks)
+    layout = _cb_layout(g, regime, bh, bw, block_n, block_k, has_bias, fm, num_banks, weight_depth)
     return sum(page * pages for page, pages in layout.values())
 
 
@@ -296,6 +309,17 @@ DRAM_BYTES_PER_UNIT = 4096.0  # chip-wide DRAM bytes moved per cost unit
 # the per-K-block lockstep round of the multicast.
 UNIT_OVERHEAD_COST = 200.0  # per unit (window/gather fill + untilize/write drain not overlapped)
 MCAST_STEP_COST = 50.0  # per weight step (semaphore round + slowest-core skew)
+# Refinement 5 (lockstep model). One injector pushes each K-block to the whole grid, so a weight step
+# takes at least its delivery time: MCAST_STEP_LATENCY + K-block bytes / MCAST_BYTES_PER_UNIT. Fitted
+# on conv-002 (bm=2, depth 3) with the matmul stubbed: 256 / 128 / 64 KB steps took 11.6 / 7.4 / 4.8 us
+# (DRAM read + multicast + handshake: ~3.2 us + ~30 GB/s). A step costs max(its compute, its delivery). With only two weight slots the delivery of
+# step s+1 overlaps one compute step, adding MCAST_SHALLOW_STALL per step (measured ~1 us/step).
+# All cores finish their last unit together (lockstep), so that unit's output write is a drain that
+# nothing overlaps: OUT_TAIL_BYTES_PER_UNIT (conv-002 bm=5: 17.6 MB in ~73 us, writer-stub ablation).
+MCAST_STEP_LATENCY = 160.0
+MCAST_BYTES_PER_UNIT = 280.0
+MCAST_SHALLOW_STALL = 100.0
+OUT_TAIL_BYTES_PER_UNIT = 2048.0
 
 
 def _candidates_m(m_cap):
@@ -367,34 +391,39 @@ def _solve(g, regime, num_cores, budget, has_bias, fm, fidelity_phases, num_bank
             upc = _cdiv(units, num_cores)
             sb_h, sb_w = _subblock(bm, bn, fp32_dest)
             for bk in _candidates_k(g):
-                if _l1_total(g, regime, bh, bw, bn, bk, has_bias, fm, num_banks) > budget:
-                    continue
-                taps, chunk = _k_split(g, bk)
-                bk_eff = taps * chunk
-                nkb = _cdiv(g.num_taps, taps) * _cdiv(g.tap_tiles, chunk) + has_bias
-                mm = bm * bn * k_real * fidelity_phases * (1.0 + 1.0 / (sb_h * sb_w))
-                tz = nkb * bm * bk_eff * TILIZE_COST
-                spill = (nkb - 1) * bm * bn * SPILL_COST * (FP32_SPILL_FACTOR if fp32_dest else 1.0)
-                unt = bm * bn * UNTILIZE_COST
-                compute = upc * (mm + tz + spill + unt)
-                if fm.in_tiled:  # window fill = untilize of the band tiles of every window row
-                    rows, cols = _cache_extent(g, bh, bw)
-                    tz += rows * (_cdiv(cols, 32) + 1) * fm.in_ct_block * UNTILIZE_COST / nnb
-                if mcast:
-                    if not _weight_mcast_applies(g, units, nnb, num_cores):
+                for depth in WEIGHT_MCAST_DEPTHS if mcast else (WEIGHT_DEPTH,):
+                    l1 = _l1_total(g, regime, bh, bw, bn, bk, has_bias, fm, num_banks, depth)
+                    if l1 > budget:
                         continue
-                    compute += upc * (UNIT_OVERHEAD_COST + nkb * MCAST_STEP_COST)
-                    act = _act_bytes(g, regime, bh, bw, bm, m_blocks, units)
-                    dram = (act + upc * nkb * bk_eff * bn * fm.t_w) / DRAM_BYTES_PER_UNIT  # weights read once
-                else:
-                    dram = units * nkb * bk_eff * bn * fm.t_w / DRAM_BYTES_PER_UNIT
-                cost = max(compute, dram) + 0.25 * min(compute, dram)
-                key = (cost, -bm * bn * bk_eff)
-                if best is None or key < best[0]:
-                    best = (key, bh, bw, bn, bk_eff)
+                    taps, chunk = _k_split(g, bk)
+                    bk_eff = taps * chunk
+                    nkb = _cdiv(g.num_taps, taps) * _cdiv(g.tap_tiles, chunk) + has_bias
+                    mm = bm * bn * k_real * fidelity_phases * (1.0 + 1.0 / (sb_h * sb_w))
+                    tz = nkb * bm * bk_eff * TILIZE_COST
+                    spill = (nkb - 1) * bm * bn * SPILL_COST * (FP32_SPILL_FACTOR if fp32_dest else 1.0)
+                    unt = bm * bn * UNTILIZE_COST
+                    if mcast:
+                        if not _weight_mcast_applies(g, units, nnb, num_cores):
+                            continue
+                        # Lockstep: every weight step costs max(compute, delivery) (see MCAST_BYTES_PER_UNIT).
+                        step_compute = (mm + tz + spill) / nkb + MCAST_STEP_COST
+                        step_compute += MCAST_SHALLOW_STALL if depth <= WEIGHT_DEPTH else 0.0
+                        step_delivery = MCAST_STEP_LATENCY + bk_eff * bn * fm.t_w / MCAST_BYTES_PER_UNIT
+                        compute = upc * (nkb * max(step_compute, step_delivery) + unt + UNIT_OVERHEAD_COST)
+                        act = _act_bytes(g, regime, bh, bw, bm, m_blocks, units)
+                        dram = (act + upc * nkb * bk_eff * bn * fm.t_w) / DRAM_BYTES_PER_UNIT  # weights read once
+                        tail = num_cores * bm * bn * fm.t_out / OUT_TAIL_BYTES_PER_UNIT
+                    else:
+                        compute = upc * (mm + tz + spill + unt)
+                        dram = units * nkb * bk_eff * bn * fm.t_w / DRAM_BYTES_PER_UNIT
+                        tail = 0.0
+                    cost = max(compute, dram) + 0.25 * min(compute, dram) + tail
+                    key = (cost, -bm * bn * bk_eff, depth)
+                    if best is None or key < best[0]:
+                        best = (key, bh, bw, bn, bk_eff, depth)
     if best is None:
         return None
-    _, bh, bw, block_n, block_k = best
+    _, bh, bw, block_n, block_k, depth = best
     taps, chunk = _k_split(g, block_k)
     rows, cols = _cache_extent(g, bh, bw)
     return Plan(
@@ -408,8 +437,9 @@ def _solve(g, regime, num_cores, budget, has_bias, fm, fidelity_phases, num_bank
         block_k_tiles=taps * chunk,
         cache_rows=rows,
         cache_cols=cols,
-        l1_bytes=_l1_total(g, regime, bh, bw, block_n, block_k, has_bias, fm, num_banks),
+        l1_bytes=_l1_total(g, regime, bh, bw, block_n, block_k, has_bias, fm, num_banks, depth),
         weight_mcast=mcast,
+        weight_depth=depth,
     )
 
 
@@ -565,7 +595,9 @@ def create_program_descriptor(
         CB_INPUT_TILES: in_dtype,
         CB_INPUT_ROWS: act_dtype,
     }
-    layout = _cb_layout(g, plan.regime, plan.block_h_out, plan.block_w_out, bn, bk, has_bias, fm, num_banks)
+    layout = _cb_layout(
+        g, plan.regime, plan.block_h_out, plan.block_w_out, bn, bk, has_bias, fm, num_banks, plan.weight_depth
+    )
     assert sum(p * n for p, n in layout.values()) == plan.l1_bytes
     cbs = [
         ttnn.CBDescriptor(
@@ -645,7 +677,8 @@ def create_program_descriptor(
         w_tile_bytes=t_w,
         weight_mcast=1 if weight_mcast else 0,
         mcast_units=mcast_units,
-        weight_depth=WEIGHT_DEPTH,
+        weight_depth=plan.weight_depth,
+        weight_prefetch=WEIGHT_MCAST_PREFETCH,
         out_tile_bytes=t_out,
         packer_l1_acc=PACKER_L1_ACC,
         out_subblock_h=sb_h,
@@ -734,13 +767,18 @@ def create_program_descriptor(
         cbs.append(ttnn.cb_descriptor_from_sharded_tensor(CB_INPUT_SHARD, input_tensor))
     descriptor = ttnn.ProgramDescriptor(cbs=cbs)
     if weight_mcast:
-        # One group = the whole grid (every core holds a unit). A fixed injector is the last core: it is
-        # in the smaller-unit group when the split is ragged, which offsets its extra read + mcast.
+        # Receiver groups = WEIGHT_MCAST_GROUPS row-major bands of the grid (every core holds a unit).
+        # Fixed injector = each group's first (top-left) core: NoC0 multicast runs +x/+y, so from the
+        # rectangle's origin it fans straight into its group (from the bottom-right corner it wraps the
+        # torus through the other rows: conv-002 bm=2 depth 3 measured 711 us vs 685 us).
+        cores = ttnn.corerange_to_cores(all_cores, None, True)
+        groups = WEIGHT_MCAST_GROUPS if len(cores) % WEIGHT_MCAST_GROUPS == 0 else 1
+        group_size = len(cores) // groups
         if WEIGHT_MCAST_ROTATE:
             sender_cfg = ttnn.McastRotatingSenderConfig()
         else:
-            sender_cfg = ttnn.McastExplicitFixedSenderConfig([assignment[-1][0]])
-        w_mcast = ttnn.Mcast(device, ttnn.McastConfig(handshake=True), all_cores, all_cores.num_cores(), sender_cfg)
+            sender_cfg = ttnn.McastExplicitFixedSenderConfig([cores[k * group_size] for k in range(groups)])
+        w_mcast = ttnn.Mcast(device, ttnn.McastConfig(handshake=True), all_cores, group_size, sender_cfg)
         w_mcast.attach(descriptor, "weight_mcast", [reader], 0)
     else:
         ttnn.attach_absent_mcast(reader, "weight_mcast")

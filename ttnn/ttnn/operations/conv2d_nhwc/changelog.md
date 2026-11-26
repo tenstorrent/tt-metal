@@ -186,3 +186,56 @@
   - 4 HEIGHT zero-padding cases: fp32 halo, bf8 TILE relu, grouped, and pointwise RM→TILE.
   - An env-gated HEIGHT vs interleaved perf probe (`CONV2D_NHWC_PERF_PROBE=1`).
   - Negative control: mapping reflect to replicate fails all 24 reflect cases numerically.
+
+## Refinement 5 — Speed up the perf-flagged FLUX HEIGHT_SHARDED profile (conv2d-002): weight read-once + multicast
+- Date: 2026-11-26
+- Starting point: the read-once + multicast variant (design regime R4) already existed from Refinement 3, and conv-002 / conv-006 already ran on it (plan bm=5, bn=all of N, bk=one tap, weight depth 2, one fixed injector on the last core). This refinement measured what binds that topology and reworked its delivery and its plan.
+- Measured bottleneck at the start (conv-002, 759 µs; ablations, one fresh run each):
+  - Ideal HiFi4 matmul at this split is ≈ 546 µs (max 10 M-tiles per core × 16 × 72).
+  - Stubbing weight delivery saved 55 µs, the tilize 29 µs, and the writer 73 µs.
+  - The writer saving is the unoverlapped tail: lockstep makes every core finish its last unit together, so that unit's output (17.6 MB at bm=5) drains with nothing to overlap it.
+  - Smaller m-blocks shrink the tail but are weight-delivery-bound. With the matmul stubbed, one injector delivers a 256 / 128 / 64 KB step in 11.6 / 7.4 / 4.8 µs (≈ 3.2 µs + 30 GB/s).
+- What was done:
+  - **Weight depth is a solved knob for multicast plans.** `Plan.weight_depth` is searched over `WEIGHT_MCAST_DEPTHS = (2, 3)` inside the L1 budget (`_cb_layout` / `_l1_total` take the depth; the CT arg `weight_depth` and the CB size derive from it). A third slot gives the step s+1 delivery two compute steps to land instead of one.
+  - **Lockstep cost model (mcast solve only).** Each weight step costs max(step compute, step delivery = `MCAST_STEP_LATENCY` + bytes / `MCAST_BYTES_PER_UNIT`), plus `MCAST_SHALLOW_STALL` per step at depth 2, plus the last unit's output drain (`OUT_TAIL_BYTES_PER_UNIT`). Constants are calibrated on the stub fit and the writer ablation above. The per-core-read solve is unchanged and so are its plans: a dead TILE-input `tz` adjustment that was computed after its only use is removed, with no behavior change.
+  - **Injector placement**: each group's first (top-left) core instead of the last core. NoC0 multicast runs +x/+y, so from the rectangle's origin it fans straight into the grid. From the bottom-right corner it wraps the torus. conv-002 at the new plan: 711 → 685 µs; conv-010 at its unchanged plan: 35.5 → 34.5 µs.
+  - **Parked live knobs** (correct, unit-tested at their non-default value, defaults are byte-identical):
+    - `WEIGHT_MCAST_PREFETCH = 0` (reader CT `weight_prefetch`): the injector issues step s+1's DRAM read before multicasting step s, opportunistically when the slot is already free. Measured flat on conv-002 (692 vs 693 µs) and +3–4% on conv-001 / 006. A blocking version (reserve two slots) regressed conv-028 by 36% because the send waited on the injector's own compute. So the DRAM read is not the serial term of a step.
+    - `WEIGHT_MCAST_GROUPS = 1`: the grid splits into row-band receiver groups, each with its own first-core injector. conv-002 measured 685 µs with 2 groups and 950 µs with 5 groups. One injector pushes the whole block per step either way, so the step does not get shorter.
+  - Reused: the R4 multicast channel, `load_weight_block`, the padding steps, the extent solve and `_cb_layout`. Added: the depth dimension of the solve, the lockstep / tail cost terms, the group / sender selection, the prefetch path (parked) and the perf-probe test.
+- Measured device time (µs, one fresh `--profile` run each, before → after). These are all the cells whose plan or injector changed; non-mcast cells keep identical plans and code:
+
+  | Cell | Before | After | Plan change |
+  |---|---|---|---|
+  | **conv-002** (target, bar 665.8) | 751.9 | **684.5** (0.91×) | bm 5→2, depth 3 |
+  | **conv-006** (bar 332.9) | 409.1 | **389.1** (0.95×) | bm 5→2, bk 8→16, depth 3 |
+  | conv-001 | 1555.7 | 1494.0 | bk 24→16, depth 3 |
+  | conv-004 | 2712.4 | 2538.0 | depth 3 |
+  | conv-007 | 766.7 | 699.4 | bm 5→3, depth 3 |
+  | conv-008 | 207.1 | 206.6 | depth 3 |
+  | conv-010 | 35.5 (3-run median) | 34.0 | injector only |
+  | conv-018 | 95.9 | 88.8 | bk 10→5 |
+  | conv-019 | 3584.6 | 3547.1 | bm 3→2, depth 3 |
+  | conv-023 | 4894.8 | 4108.2 | bm 1→2, bk 3→2, depth 3 |
+  | conv-025 | 7859.7 | 7350.3 | depth 3 |
+  | conv-026 | 1022.8 | 1005.0 | bm 10→4, bk 13→25, depth 3 |
+  | conv-028 (BLOCK) | 678.9 | 586.9 | bm 1→2, bk 12→6, depth 3 |
+  | conv-034 | 47.8 | 47.0 | depth 3 |
+  | conv-036 | 93.0 | 89.7 | bm 4→3, depth 3 |
+  | conv-045 | 69.6 | 66.9 | bk 20→12 |
+  | conv-047 | 61.6 | 53.6 | bk 27→9 |
+
+  A first calibration (latency 320) moved conv-010 to bm=2. That measured +4.5% (3-run medians 35.5 → 37.1), because 4 vs 3 M-tiles per core outweigh one fewer step. Halving the latency term returned it to its old plan.
+- Accuracy achieved: conv-002 and conv-006 PCC ≈ 1.0 (rounds to 1.0000000), relative RMS 0.00107 (bf16, HiFi4, fp32 DEST). All 17 changed cells plus conv-003 / 005 / 042 pass `helpers.TOLERANCES` through the golden runner.
+- Golden test progress: changed-cell slice 20 / 20 through the golden runner. test_golden.py for conv-001 / 002 / 006: 3 / 3. Unit directory: 228 passed, 58 skipped (env-gated perf probes).
+- Findings / remaining headroom (not done here):
+  - conv-002 at 684.5 µs is 2.8% over the 665.8 µs bar. At bm=2 / depth 3 weight delivery (524 µs with the matmul stubbed) and the matmul (≈ 546 µs ideal) are **balanced**, so both have to shrink.
+  - Where to shorten delivery:
+    - A step is bound by one injector pushing the whole K-block, not by DRAM (prefetch flat) or by aggregate links (groups flat).
+    - Next lever: two concurrent injectors, each multicasting half of the block to the whole grid. This needs a split ack/wait receive: the helper's `receive()` acks and waits in one call, so two cross-sending channels deadlock.
+    - A dedicated non-computing injector measured 701 µs (worse) on conv-002, but 1438 vs 1494 µs on conv-001. It could be path-gated in a later round.
+  - conv-006 (389 vs 332.9 µs) has the same structure at half the N; its tilize and tail are a larger share.
+- Issues encountered: under `--profile` a host-side exception still reports PASS and leaves no CSV row for the op. Every number above comes from a session whose profiled op count matched the requested case ids; one early number from a broken experiment was discarded.
+- Tests added:
+  - `test_conv2d_nhwc_weight_mcast.py::test_conv2d_nhwc_weight_mcast_knobs`, 10 cases: depth 2 / 3, prefetch at depth 2 and 3 (bias K-block, ragged padding steps), and 2 groups, each on the wide and the ragged geometry. Each asserts the multicast plan and the solved depth.
+  - `test_conv2d_nhwc_perf_guard.py`: an env-gated (`CONV2D_NHWC_PERF_PROBE=1`) device-perf probe over any golden case by id.

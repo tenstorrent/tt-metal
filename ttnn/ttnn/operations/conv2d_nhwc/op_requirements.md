@@ -163,7 +163,7 @@ Expected to also recover conv-004, 007, 019 and 025.
 - Unit tests cover each padding mode on interleaved and on a sharded placement, including circular across shard boundaries.
 - The acceptance suite is green and the loud categories are 0.
 
-### [ ] Refinement 5 — Speed up the perf-flagged FLUX HEIGHT_SHARDED profile (conv2d-002): weight read-once + multicast
+### [x] Refinement 5 — Speed up the perf-flagged FLUX HEIGHT_SHARDED profile (conv2d-002): weight read-once + multicast
 
 **Type**: perf
 
@@ -181,6 +181,16 @@ Validate by building the variant and measuring device-ns, not by a remove-one-st
 - Measured device-ns on conv2d-002 (and conv-006) improves toward the bar, and the golden suite is green.
 - There is no regression across the guard set: one per kernel path × layout × placement. That means interleaved R1 (conv-001) and R2 (conv-005), HEIGHT (conv-002), BLOCK (conv-028), WIDTH, and TILE / bf8 (conv-008).
 - Interleaved conv-001 / 003 / 004 are expected to improve as well. Report them.
+
+**Outcome**:
+- Measured: conv-002 751.9 → 684.5 µs (0.91×, bar 665.8) and conv-006 409.1 → 389.1 µs. Every multicast cell got faster or stayed flat: conv-001 1556 → 1494, conv-004 2712 → 2538, conv-028 679 → 587, conv-023 4895 → 4108. conv-003 runs per-core reads; its plan and code are unchanged.
+- Levers:
+  - The read-once multicast already existed (Refinement 3). It now gets a solved weight depth (2 or 3).
+  - A lockstep cost model: each step costs max(compute, delivery), plus the last unit's output drain. It moves conv-002 from bm 5 to bm 2.
+  - First-core injectors.
+  - Prefetch and receiver groups are parked as live knobs (both measured flat).
+- Bottleneck now: at conv-002's plan, weight delivery (524 µs with the matmul stubbed) and the matmul (≈ 546 µs ideal) are balanced. One injector pushes each 256 KB step in ≈ 11.6 µs (≈ 3.2 µs + 30 GB/s).
+- Next, not done: two concurrent injectors each multicasting half a K-block. This needs a split ack/wait receive in the mcast helper; with the current combined call, two cross-sending channels deadlock. A dedicated non-computing injector could be path-gated (conv-001 −4%, conv-002 +2%).
 
 ### [ ] Refinement 6 — Speed up the perf-flagged DRAM-bound pointwise profile (conv2d-005)
 

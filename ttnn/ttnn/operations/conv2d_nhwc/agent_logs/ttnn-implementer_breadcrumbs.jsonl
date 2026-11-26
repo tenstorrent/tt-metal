@@ -14,3 +14,7 @@
 {"event":"test_run","status":"pass","test":"golden -k HEIGHT","detail":"22/22 HEIGHT cells pass after _shard_map HEIGHT branch","ts":"2026-11-26T20:23:11+00:00"}
 {"event":"test_run","status":"pass","test":"test_conv2d_nhwc_padding_height.py + golden padding cells","detail":"76/76 unit, golden 045/046/047 pass; negative control (reflect->replicate) fails 24/24 numerically","ts":"2026-11-26T20:26:59+00:00"}
 {"event":"refinement_complete","refinement":4,"outcome":"[x]","detail":"HEIGHT 22/22, padding 3/3, unit 218 pass; HEIGHT <= interleaved device time on 002/006/008/009","ts":"2026-11-26T20:33:26+00:00"}
+{"event":"hypothesis","text":"conv-002 bound by matmul (~546us ideal) + unoverlapped last-unit output drain (writer stub -73us) + weight lockstep (-55us); smaller m-blocks cut the tail but hit one-injector delivery (~11.6us per 256KB step)","ts":"2026-11-26T21:29:03+00:00"}
+{"event":"fix_applied","text":"weight_depth solved over (2,3) for mcast plans; lockstep step=max(compute,delivery)+tail cost model; first-core injector; prefetch + groups parked knobs","ts":"2026-11-26T21:29:03+00:00"}
+{"event":"test_run","status":"pass","test":"tests/ttnn/unit_tests/operations/conv2d_nhwc/","details":"228 passed 58 skipped; golden runner 20/20 changed cells; test_golden conv-001/002/006 3/3","ts":"2026-11-26T21:29:03+00:00"}
+{"event":"test_run","status":"pass","test":"--profile perf_guard","details":"conv-002 751.9->684.5us, conv-006 409.1->389.1us, all 17 changed mcast cells faster or flat","ts":"2026-11-26T21:29:03+00:00"}

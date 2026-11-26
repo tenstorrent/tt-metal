@@ -71,3 +71,53 @@ def test_conv2d_nhwc_weight_mcast(
         extras={"math_fidelity": fidelity},
     )
     assert seen and seen[-1] > 0, "expected the R4 weight-multicast plan (multicast semaphores) for this shape"
+
+
+# Refinement 5: the multicast knobs. weight_depth is solved over WEIGHT_MCAST_DEPTHS (pinned here to
+# one depth); WEIGHT_MCAST_PREFETCH (parked at 0) prefetches the injector's next DRAM read, including
+# into the receive-only padding steps; WEIGHT_MCAST_GROUPS (parked at 1) splits the grid into row bands,
+# each with its own first-core injector. Each knob must stay correct at its non-default setting.
+KNOBS = [
+    ("depth2", (2,), 0, 1),
+    ("depth3", (3,), 0, 1),
+    ("depth3_prefetch", (3,), 1, 1),
+    ("depth2_prefetch", (2,), 1, 1),
+    ("depth3_groups2", (3,), 0, 2),
+]
+
+
+@pytest.mark.parametrize("knob_id,depths,prefetch,groups", KNOBS, ids=[k[0] for k in KNOBS])
+@pytest.mark.parametrize("geometry", [_G_WIDE, _G_RAGGED], ids=["wide", "ragged"])
+def test_conv2d_nhwc_weight_mcast_knobs(device, monkeypatch, knob_id, depths, prefetch, groups, geometry):
+    import torch
+
+    monkeypatch.setattr(pd, "WEIGHT_MCAST_DEPTHS", depths)
+    monkeypatch.setattr(pd, "WEIGHT_MCAST_PREFETCH", prefetch)
+    monkeypatch.setattr(pd, "WEIGHT_MCAST_GROUPS", groups)
+    plans = []
+    real_select = pd.select_plan
+
+    def spy(*args, **kwargs):
+        plan = real_select(*args, **kwargs)
+        plans.append(plan)
+        return plan
+
+    monkeypatch.setattr(pd, "select_plan", spy)
+    torch.manual_seed(7)
+    run_conv2d_nhwc(
+        geometry,
+        dtype=_BF16,
+        weight_dtype=_BF16,
+        output_dtype=_BF16,
+        layout=_RM,
+        output_layout=_RM,
+        memory_layout=_ML.INTERLEAVED,
+        fp32_dest_acc_en=True,
+        bias_mode="with_bias",
+        padding_mode="zeros",
+        activation="none",
+        device=device,
+        extras={"math_fidelity": _MF.HiFi4},
+    )
+    assert plans and plans[-1].weight_mcast, "expected the R4 weight-multicast plan for this shape"
+    assert plans[-1].weight_depth == depths[0]
