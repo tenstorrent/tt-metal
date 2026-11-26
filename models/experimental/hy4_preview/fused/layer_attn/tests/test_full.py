@@ -387,7 +387,7 @@ class FullQueryCase(FullCase):
     host_query = False
     PLANT = 3.0  # a planted key's estimated score, in units of the best other visible row's
 
-    def __init__(self, mesh_device, chips=None, timing=False, keep_out=True):
+    def __init__(self, mesh_device, chips=None, timing=False, keep_out=True, **kw):
         from models.experimental.hy4_preview.fused.projections.tests.harness import random_reference
 
         self.ref, _, self.indexer = random_reference(0, True)
@@ -402,6 +402,7 @@ class FullQueryCase(FullCase):
             full=True,
             append="truncate",
             index_query=True,
+            **kw,
         )
         a = self.a
         a.set_keys(self.keys, 0, 1)
