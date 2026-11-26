@@ -15,6 +15,7 @@ device time the op is expected to take there.
 Weights: flat_cases.weight_sets (seeded random, N_W sets round-robin over the experts)."""
 
 import importlib.util
+import os
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -207,6 +208,22 @@ def _inputs(case):
     return x, c_, r_, gids, list(zip(offs, counts))
 
 
+# (MEASUREMENT: FLAT_BLOCK_CFG=1 - the flat expert as routed_experts_combine configures it: fp32 down DEST, no x ring
+# fill; y still written to DRAM - FLAT_ISO=256 drops those writes)
+BLOCK_CFG = os.environ.get("FLAT_BLOCK_CFG") == "1"
+
+
+class _BlockCfg:
+    def __init__(self, op):
+        self.op = op
+
+    def __call__(self, *a, **k):
+        return self.op(*a, down_fp32=True, **k)
+
+    def close(self):
+        self.op.close()
+
+
 def _setup(case, device):
     """(op, device inputs, host inputs, weight sets)."""
     md = cases.MODELS[case.model]
@@ -222,7 +239,10 @@ def _setup(case, device):
         n_global=md["E"],
         act=md["act"],
         pin=1,
+        layout={"x_ring_fill": False} if BLOCK_CFG else None,
     )
+    if BLOCK_CFG:
+        op = _BlockCfg(op)
     args = (_rm(x, ttnn.bfloat16, device), _rm(c_, ttnn.uint32, device), _rm(r_, ttnn.uint32, device))
     logger.info(f"{case.id}: {len(gids)} experts, rows {[c for _, c in spans]} (total {sum(c for _, c in spans)})")
     return op, args, (x, spans), wsets

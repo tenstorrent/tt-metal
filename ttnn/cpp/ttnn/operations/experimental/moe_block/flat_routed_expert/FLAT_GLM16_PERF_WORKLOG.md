@@ -375,3 +375,34 @@ test_flat_routed_expert.py + _xh 25/25.
   the start no better (a group's first load is twice the bytes a core), an expert's weights a core doubled (the L1 the
   3-load ring shows the plan is short of), the 40 / 24-core rectangles uneven, the down cores regrouped or shared.
   Not built.
+
+## The flat expert as the block runs it (single-chip proxy): FLAT_BLOCK_CFG=1
+
+routed_experts_combine configures the flat expert with `down_fp32=True` (fp32 DEST, full sync) and
+`x_ring_fill=False` (x ring 24 blocks, not 28: the combine's landing pool takes that L1), and its y goes row-major
+to the combine's cores over L1 / NoC, not DRAM. The checks test's FLAT_BLOCK_CFG=1 runs the first two; FLAT_ISO=256
+drops the y DRAM writes (the combine's NoC traffic is not modeled). PCC 0.99839 (fp32 down) against 0.99819.
+
+| GLM-5.3 4x4 | standalone | block cfg | block cfg, no y DRAM | block cfg, down custom_mm off |
+|---|---|---|---|---|
+| M 80 | 798.1 | 792.5 | 765.9 | 795.9 |
+| M 320 | 1054.3 | 1055.1 | 998.6 | 1058.6 |
+| M 480 | 1376.0 | 1381.8 | 1366.8 | 1391.9 |
+
+M 320, block cfg without y DRAM (probes): gate/up span 945, x wait 55 / weight wait 39 a core (entry 0: 23 / 33, the
+others 2-4 / 0.4); entry 0 101 us, later entries 51-61; the first load lands at 69 us (RPUSHL median), the first x
+block at 21 (X0); down span 994, h wait 177, last h at 975. DRAM reads 453 GB/s mean over the steady bins (404 MB of
+reads in the call): still near the mixed-stream ceiling.
+
+Start experiments here (M 320, block cfg, no y DRAM; base 999.1):
+
+| change | us |
+|---|---|
+| RIF0 4 + start cap off / RIF0 4 / down held back 0, 60 / all three | 999.0 / 997.4 / 998.9 / 1001.1 |
+| x preloaded 1 / 2 + RIF0 4, cap off | 999.4 / 993.1 |
+| weights preloaded 1 load / 2 loads | 965.3 / 952.4 |
+| weights 1 + x 1 / weights 2 + x 2 | 964.4 / 939.9 |
+
+Same as standalone: a faster start is paid back later (the call's reads still run at ~89% of 510 in steady state);
+only bytes taken out of the call's window move it (-34 / -47 us with 1 / 2 weight loads preloaded, -59 with x too).
+The block's levers stay the dispatch-time preload and x written as bfp8 rows by the dispatch (-32 MB of reads).
