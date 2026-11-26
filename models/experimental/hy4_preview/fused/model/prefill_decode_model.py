@@ -49,7 +49,7 @@ TRACE_REGION = 256 << 20  # the stack's trace (145 MB at 78 layers) and the deco
 LATENT_SCALE = 1.0430  # (fused/README.md "Accuracy": the stack's truncating pack)
 # DRAM a chip the decode side takes at a depth, measured (the range is asked for with some room): 6 layers 2,420 MB,
 # 78 layers 15,710 MB
-RESERVE_GB = {6: 3.0, 78: 16.5}
+RESERVE_GB = {6: 3.0, 78: 16.5}  # (78 layers: 15,709 MB with experts tp32, 16,002 MB with tp8g4)
 # DRAM a chip one prefill pass works in, outside the range (the trace's own tensors: its capture needs them free, and
 # every replay writes them, so nothing else may ever live there). Measured at 78 layers, tp32: a capture with 1,018 MB
 # free passed, one with 845 MB ran out in the middle of the capture, after which the mesh could not be closed.
@@ -71,7 +71,7 @@ class PrefillDecodeModel:
         keep_logits=False,
         prefill_layout="tp32",
         reserve_gb=None,
-        mlp_split="tp32",
+        mlp_split="tp8g4",
         check_every=64,
         stores=None,
     ):
