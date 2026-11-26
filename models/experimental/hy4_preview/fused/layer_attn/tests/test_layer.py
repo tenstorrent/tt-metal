@@ -719,3 +719,72 @@ def test_latency(mesh_device):
             f"HY4_MK8A layer latency [{FID}{', append ' + APPEND if APPEND else ''}]: the attention half for 8 rows, traced: {out[(False, 8)]:.1f} us per step with 8 "
             f"steps per trace, {out[(False, 1)]:.1f} as a trace of its own (with stamps {out[(True, 8)]:.1f})"
         )
+
+
+# the RANGE form of the selection (AttnLayer.set_ranges; sparse_mla attend_program(ranges=): request B4a of the draft
+# chain): (top, start) per token row: a row past the top-k (the newest 2,048 positions: 128 rows on 16 chips), rows
+# bound late (start above 0), a short row, an idle row, a start above the top, a row with one position
+RANGE_TOPS = [30000, 9000, 700, 4500, 0xFFFFFFFF, 20000, 127, 2047]
+RANGE_STARTS = [0, 8500, 0, 4500, 0, 20001, 100, 0]
+
+
+@galaxy
+@pytest.mark.parametrize("rung", ["solo", "galaxy"])
+def test_ranges(mesh_device, rung):
+    """P2 with the selection as RANGES against the same rows as tables: per chip the table of the stripe rows the
+    chip owns of every token row's positions [max(start, top + 1 - 2048), top] (computed position by position on
+    the host), then set_ranges with the two pages and no table: F bit-equal (fixed order), words at rest. Then the
+    count page (set_sel_counts) with the tables' id rows and zeroed count rows: F bit-equal again."""
+    from models.experimental.hy4_preview.fused.sparse_mla.tests.test_ranges_host import expected
+
+    chips = [(0, 0)] if rung == "solo" else None
+    case = Case2(mesh_device, chips=chips, keep_out=False, append="truncate", append_keep=False, fixed_order=True)
+    a, cfg = case.a, case.cfg
+    lists = [[expected(t, s, c, cfg.topk) for t, s in zip(RANGE_TOPS, RANGE_STARTS)] for c in range(CHIPS)]
+    assert max((max(l) for per in lists for l in per if l), default=0) < cfg.rows_per_slot
+
+    def tables(zero_counts):
+        shards = []
+        for per in lists:
+            t = SL.selection_table(cfg, [torch.tensor(l, dtype=torch.long) for l in per])
+            if zero_counts:
+                t = t.clone()
+                t[0] = 0
+            shards.append(ttnn.from_torch(t[None, None], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT))
+        return ttnn.to_device(
+            ttnn.from_host_shards(shards, mesh_device.shape), mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG
+        )
+
+    def run(label):
+        case.prefill()
+        ttnn.synchronize_device(mesh_device)
+        a.run_p2()
+        if A.is_mock():
+            return None
+        ttnn.synchronize_device(mesh_device)
+        status = a.status()
+        assert not status, f"{label}: words not at rest: {status}"
+        return a.read_root()["f"].clone()
+
+    sel, sel_ids = tables(False), tables(True)
+    a.set_cache(cfg, case.kv, sel, 0, keep_out=False)
+    f_table = run("table form")
+    a.set_cache(cfg, case.kv, sel_ids, 0, keep_out=False)
+    a.set_positions(RANGE_TOPS)
+    starts = a.page16(RANGE_STARTS, starts=True)
+    a.set_ranges(starts)
+    f_ranges = run("range form")
+    counts = a.page16([[len(l) for l in per] for per in lists])
+    a.set_sel_counts(counts)
+    f_counts = run("count page")
+    if A.is_mock():
+        return
+    bits = lambda t: t.to(torch.bfloat16).view(torch.int16)
+    d_r, d_c = int((bits(f_table) != bits(f_ranges)).sum()), int((bits(f_table) != bits(f_counts)).sum())
+    rows = [sum(len(per[u]) for c, per in enumerate(lists) if rung == "galaxy" or c == 0) for u in range(cfg.users)]
+    logger.info(
+        f"HY4_MK8A ranges {rung}: F of P2 with the range form against the table form of the same rows: {d_r} of "
+        f"{f_table.numel()} elements differ; with the count page: {d_c}; rows a token row over the chips that take "
+        f"part {rows}; F rms {float(f_table.float().pow(2).mean().sqrt()):.3e}"
+    )
+    assert d_r == 0 and d_c == 0, (d_r, d_c)

@@ -20,7 +20,7 @@ from loguru import logger
 
 from models.experimental.hy4_preview.fused.common import tracing
 from models.experimental.hy4_preview.fused.layer_attn import program as A
-from models.experimental.hy4_preview.fused.layer_attn.tests.test_full import FullCase, run_and_check
+from models.experimental.hy4_preview.fused.layer_attn.tests.test_full import FullCase, FullQueryCase, run_and_check
 from models.experimental.hy4_preview.fused.layer_attn.tests.test_p1 import galaxy
 
 CALLS = int(os.environ.get("HY4_FOLD_CALLS", "8"))
@@ -38,7 +38,10 @@ RUNGS = {
 
 
 def chain(mesh_device, fold, chips, where):
-    case = FullCase(mesh_device, chips=chips, lane_fold=fold)
+    # HY4_CHAIN_CASE=query: the full layer's own P1 (latent append, key append, index query: FullQueryCase), e.g. for
+    # the stacked append (HY4_ATTN_APPEND_STACK=1) in a chain
+    cls = FullQueryCase if os.environ.get("HY4_CHAIN_CASE") == "query" else FullCase
+    case = cls(mesh_device, chips=chips, lane_fold=fold)
     assert case.a.lane_fold == fold
     if A.is_mock():
         case.compile()

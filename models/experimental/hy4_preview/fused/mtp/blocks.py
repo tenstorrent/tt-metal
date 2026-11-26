@@ -37,6 +37,9 @@ class Blocks:
         self.model, self.st = model, model.st
         self.slots = list(range(model.rows))
         self.framed = bool(getattr(model, "tables", False))
+        # the pool frames of a conversation key ("slot"): the identity by default; a test of the paged form sets
+        # another one-to-one map (any frames, in any order)
+        self.frames_of = model.identity_frames if self.framed else None
 
     def bind(self, slots) -> None:
         """slots[r]: the store slot (a conversation: the frames ``model.identity_frames(slot)``) row r appends to and
@@ -46,7 +49,7 @@ class Blocks:
         if not self.framed:
             assert list(slots) == list(range(n)), "without frame tables row r is on slot r"
             return
-        ids = [model.identity_frames(s) for s in slots]
+        ids = [self.frames_of(s) for s in slots]
         model.set_tables(ids)  # (rows of a group carry the same frame list)
         self.slots = list(slots)
 
