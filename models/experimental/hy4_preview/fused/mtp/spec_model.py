@@ -77,6 +77,8 @@ class SpecDecodeModel(DecodeModel):
         self.draft_programs = None
         self.draft_trace = None
         self.draft_passes = 0
+        # seconds the host spent in each part of the relay (a measurement: what has to move to the device first)
+        self.host_s = {"hidden read": 0.0, "streams": 0.0, "selection": 0.0, "draft pass and its ids": 0.0}
         ttnn.synchronize_device(mesh_device)
 
     # ------------------------------------------------------------------------------------------ weights
@@ -133,8 +135,11 @@ class SpecDecodeModel(DecodeModel):
     def read_hidden(self) -> torch.Tensor:
         """[8, 6144]: the rows' final normed hidden of the last verify pass, as the HEAD's hub on the root took it
         (BF16 values). A host read of the root's arena."""
+        t0 = time.perf_counter()
         ttnn.synchronize_device(self.mesh)
-        return self.head.read_hub(self.st.topo.root)["x"]
+        x = self.head.read_hub(self.st.topo.root)["x"]
+        self.host_s["hidden read"] += time.perf_counter() - t0
+        return x
 
     # ------------------------------------------------------------------------------------------ the draft pass
     def selection_shards(self, visible):
@@ -173,11 +178,16 @@ class SpecDecodeModel(DecodeModel):
         The first call launches program by program (it compiles), the second is captured as a trace of its own and
         is that trace's first replay, later ones are replays (a model built with trace=True)."""
         st, mesh = self.st, self.mesh
+        t0 = time.perf_counter()
         streams = torch.zeros(ROWS, 4, HIDDEN)
         streams[:, 0] = x.float()
         st.set_streams(streams)
+        t1 = time.perf_counter()
         host = ttnn.from_host_shards(self.selection_shards(visible), mesh.shape)
         ttnn.copy_host_to_device_tensor(host, self.draft_sel)
+        t2 = time.perf_counter()
+        self.host_s["streams"] += t1 - t0
+        self.host_s["selection"] += t2 - t1
         if not self.traced or self.draft_passes == 0 or is_mock():
             self._draft_launch()
         elif self.draft_trace is None:
@@ -193,7 +203,9 @@ class SpecDecodeModel(DecodeModel):
         if is_mock():
             return [0] * ROWS
         ttnn.synchronize_device(mesh)
-        return EF.read_ids(self.draft_ids, chip=self.root)
+        ids = EF.read_ids(self.draft_ids, chip=self.root)
+        self.host_s["draft pass and its ids"] += time.perf_counter() - t2
+        return ids
 
     def time_draft(self, replays=20) -> float:
         """ms of one draft pass on the device: the draft trace ``replays`` times back to back, one synchronize."""

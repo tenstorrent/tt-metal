@@ -149,6 +149,11 @@ def test_spec_chain(mesh_device):
     verify_ms = [time_verify(model) for _ in range(3)]
     spec, sf = run(blocks, model, block_input, seqs, list(range(n, 2 * n)), True, label + " spec")
     draft_ms = [model.time_draft(REPLAYS) for _ in range(3)]
+    relay = {k: round(1e3 * v / max(model.draft_passes, 1), 2) for k, v in model.host_s.items()}
+    logger.info(
+        f"HY4_G50D {label} RELAY on the host, ms a pass over {model.draft_passes} draft passes: {relay}; the whole speculative "
+        f"pass {sf['per_pass_ms']:.1f} ms against the plain pass's {pf['per_pass_ms']:.1f} ms (both with their host work)"
+    )
     same = [sum(a == b for a, b in zip(x, y)) for x, y in zip(spec, plain)]
     first = [next((i for i, (a, b) in enumerate(zip(x, y)) if a != b), None) for x, y in zip(spec, plain)]
     rate = []
