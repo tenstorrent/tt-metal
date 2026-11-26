@@ -38,7 +38,13 @@ logits, which its host sampler samples, as soon as one row wants anything else (
 logprobs, structured output, logit bias ...). A temperature is therefore honoured, not ignored, at the price of one
 logits read per pass. A model without ``supports_logits`` serves greedy requests only and fails loudly on the others.
 
-Nothing here imports ttnn or vllm; the plugin's objects are used through the attributes its documentation names.
+Nothing here imports vllm; the plugin's objects are used through the attributes its documentation names. ttnn is
+touched in one place: ``mesh_fabric`` asks the device tree for the mesh's fabric configuration, and gives None where
+there is no ttnn (host tests).
+
+Run under ``vllm serve``: ``serve_vllm.sh`` with HY4_VLLM_CLASS=decode (2026-11-26, vLLM 0.33: one chat completion on
+the mock mesh and on the board at 6 layers; the golden's 31-token prompt gives the tokens of the model's own free
+run). The class on the real engine (the prefill stack, the pool) is ``generator_vllm_engine.py``.
 """
 
 from __future__ import annotations
