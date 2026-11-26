@@ -69,6 +69,7 @@ class MtpLayerModel(DecodeModel):
         """kwargs: DecodeModel's (max_positions, trace, keep_logits, mlp_split, ..). streams_root: where the layer's
         expert streams are (weights.prepare_experts; default $HY4_MTP_STREAMS)."""
         assert "layers" not in kwargs and "stores" not in kwargs
+        kwargs.setdefault("feed", False)  # (this model's rows are x rows the host writes per pass: _inputs below)
         self.streams_root = streams_root or os.environ.get(W.STREAMS_ENV, W.DEFAULT_STREAMS)
         super().__init__(mesh_device, layers=1, **kwargs)
         st = self.st
