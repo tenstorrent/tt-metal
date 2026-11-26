@@ -720,6 +720,11 @@ class AttnLayer:
         if unit_scale_one is None:
             unit_scale_one = os.environ.get("HY4_ATTN_SCALE_ONE", "1") != "0"
         self.unit_scale_one = bool(unit_scale_one)
+        # root_hold_us: on the root chip the pre and query units' weight streams start this long after P1's start
+        # (the site fetches fn^T from the same DRAM banks first: with whole-stream rings the units' reads delayed the
+        # site by 6.7 us; x reaches the root's pre hub about 50 us after the start, the stream of a unit takes
+        # under 20). The environment's HY4_ATTN_ROOT_HOLD_US, else 26 with whole-stream rings and 0 without.
+        self.root_hold_us = float(os.environ.get("HY4_ATTN_ROOT_HOLD_US", "26" if self.proj_ring == "all" else "0"))
         self.proj_kw = dict(
             fmt=fmt,
             defines=list(proj_defines)
@@ -1201,6 +1206,7 @@ class AttnLayer:
         desc = ttnn.ProgramDescriptor(kernels=[], semaphores=[], cbs=[])
         io = []
         # the pre group
+        self.pre.reader_hold_us = self.query.reader_hold_us = self.root_hold_us if root else 0.0
         d, _ = self.pre.descriptor()
         self._wrap_hub(
             self.pre,
@@ -1682,6 +1688,13 @@ class AttnLayer:
                     seq.append(g)
         return seq
 
+    def col_arrivals(self, r):
+        """The 7 other mesh rows in the order their chips serve the chip of mesh row ``r`` in X4's column stage (by
+        the place of ``r`` in each one's col_sequence, ties by index): the order a merge core takes its column
+        partners in under fixed_order."""
+        n = self.topo.mesh_shape[0]
+        return sorted((s for s in range(n) if s != r), key=lambda s: (self.col_sequence(s).index(r), s))
+
     def _p2_chip(self, coord, stage):
         topo, t, sm = self.topo, self.t, self.sm
         coord = tuple(coord)
@@ -1837,6 +1850,7 @@ class AttnLayer:
                 ]
                 + merge_words
                 + sink_words
+                + (self.col_arrivals(r) if self.fixed_order and not r16 else [])
             )
         # what the merge kernel's unpack side waits for against what its data-movement kernel pushes in EVERY
         # outcome (feed_audit): cb_in gets exactly n_col + n_row partials (attn_merge_dm.cpp pull_stage tops up to

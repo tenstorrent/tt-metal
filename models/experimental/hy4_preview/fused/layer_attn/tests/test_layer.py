@@ -706,6 +706,9 @@ def test_latency(mesh_device):
         assert not status, f"words not at rest after the traces: {status}"
         if timing:
             stage_times(case, f"layer latency [{FID}] P2")
+            from models.experimental.hy4_preview.fused.layer_attn.tests.test_p1 import unit_times
+
+            unit_times(a, [a.topo.root, a.topo.chips[-1]], [("post", a.post)], f"layer latency [{FID}] P2")
         ttnn.deallocate(case.kv)
         ttnn.deallocate(case.sel)
         a.release()

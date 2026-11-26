@@ -57,6 +57,14 @@ constexpr uint32_t PART_BYTES = PART_TILES * TINY;  // 8,704
 constexpr uint32_t PIECE = 32;                      // one row of a face
 constexpr uint32_t MERGE_ARGS = 12;
 constexpr uint32_t SINK_ARGS = MERGE_ARGS + 8;  // HY4A_SINK_ARGS: the sink peer's max of the chip's 8 heads (BF16 bits)
+// HY4A_FIXED_ORDER: behind those, the 7 column partners (mesh rows) in the order this chip takes them: the order in
+// which the column's chips serve this chip (program.py col_arrivals), so that the fixed sequence is the expected
+// order of arrival whatever order the chips serve their column ops in
+#ifdef HY4A_SINK_ARGS
+constexpr uint32_t SEQ_ARGS = SINK_ARGS + 8;
+#else
+constexpr uint32_t SEQ_ARGS = SINK_ARGS;
+#endif
 
 FORCE_INLINE uint64_t core_addr(uint32_t core, uint32_t address) {
     return get_noc_addr(core & 0xFFFF, core >> 16, address);
@@ -77,24 +85,54 @@ inline bool wait_pages(uint32_t cb, uint32_t pages) {
 // of `mask` have; if the bounded wait runs out, what is missing is delivered as the buffer holds it. The merge
 // kernel waits for count * PART_TILES tiles of cb_in in this stage and must get them whatever happens (a compute
 // kernel left waiting cannot be recovered without a board reset: fused/README.md, fourth batch).
-inline void pull_stage(uint32_t w, uint32_t mask, uint32_t address, uint32_t user, uint32_t code, uint32_t count) {
+// seq_arg: the runtime argument index of the stage's fixed sequence of partners (HY4A_FIXED_ORDER; 0: index order).
+inline void pull_stage(
+    uint32_t w,
+    uint32_t mask,
+    uint32_t address,
+    uint32_t user,
+    uint32_t code,
+    uint32_t count,
+    [[maybe_unused]] uint32_t seq_arg = 0) {
 #ifdef HY4A_FIXED_ORDER
-    // HY4A_FIXED_ORDER (PLAN.md section 19.14): the partners in index order whatever order they land in (the stage
-    // waits for the lowest one still missing), by attn_order.hpp's loop, which the host test runs: one sequence of
-    // merges on every replay of a traced step. The counts delivered and the status are those of the loop below.
+    // HY4A_FIXED_ORDER (PLAN.md section 19.14): the partners in ONE fixed sequence whatever order they land in (the
+    // stage waits for the first one of the sequence still missing), by attn_order.hpp's loop, which the host test
+    // runs: one sequence of merges on every replay of a traced step. The loop works on positions in the sequence
+    // (bit p = the sequence's p-th partner of this stage): index order when no sequence is given. The counts
+    // delivered and the status are those of the loop below.
     {
+        uint32_t seq[8];
+        uint32_t n = 0;
+        for (uint32_t i = 0; i < 8 && n < 8; ++i) {
+            const uint32_t r = seq_arg != 0 ? (i < 7 ? get_arg_val<uint32_t>(seq_arg + i) & 7u : 8u) : i;
+            if (r < 8 && ((mask >> r) & 1u) != 0) {
+                bool again = false;
+                for (uint32_t k = 0; k < n; ++k) {
+                    again = again || seq[k] == r;
+                }
+                if (!again) {
+                    seq[n++] = r;
+                }
+            }
+        }
+        const uint32_t positions = (1u << n) - 1u;
         const uint32_t missing = attn_order::stage<true>(
-            mask,
+            positions,
             count,
             HY4L_WAIT_LIMIT,
             [&]() {
                 invalidate_l1_cache();
-                return hy4a::word(w)[0];
+                const uint32_t word = hy4a::word(w)[0];
+                uint32_t seen = 0;
+                for (uint32_t p = 0; p < n; ++p) {
+                    seen |= ((word >> seq[p]) & 1u) << p;
+                }
+                return seen;
             },
-            [&](uint32_t r) {
+            [&](uint32_t p) {
                 cb_reserve_back(cb_in, PART_TILES);
                 noc_async_read(
-                    core_addr(get_arg_val<uint32_t>(MERGE_ARGS + r), address + user * PART_BYTES),
+                    core_addr(get_arg_val<uint32_t>(MERGE_ARGS + seq[p]), address + user * PART_BYTES),
                     get_write_ptr(cb_in),
                     PART_BYTES);
                 noc_async_read_barrier();
@@ -104,8 +142,12 @@ inline void pull_stage(uint32_t w, uint32_t mask, uint32_t address, uint32_t use
                 cb_reserve_back(cb_in, PART_TILES);
                 cb_push_back(cb_in, PART_TILES);
             });
-        if (missing != 0) {
-            hy4a::fail(code, missing);
+        if (missing != 0 || n != static_cast<uint32_t>(__builtin_popcount(mask))) {
+            uint32_t partners = 0;
+            for (uint32_t p = 0; p < n; ++p) {
+                partners |= ((missing >> p) & 1u) << seq[p];
+            }
+            hy4a::fail(code, partners);
         } else if (mask != 0) {
             hy4a::take_word(w, mask);
         }
@@ -202,7 +244,11 @@ void kernel_main() {
     hy4l::stamp(1);
 
     if constexpr (n_col > 0) {
+#ifdef HY4A_FIXED_ORDER
+        pull_stage(hy4a::A_COLMASK, col_mask, col_landing, user, hy4a::ST_COL, n_col, SEQ_ARGS);
+#else
         pull_stage(hy4a::A_COLMASK, col_mask, col_landing, user, hy4a::ST_COL, n_col);
+#endif
     }
     hy4l::stamp(2);
 

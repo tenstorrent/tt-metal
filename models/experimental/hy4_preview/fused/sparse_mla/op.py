@@ -160,7 +160,7 @@ class LayerIo:
 
 
 class SparseMla:
-    def __init__(self, cfg: SparseMlaConfig, device, k_first: bool = False, frames=None):
+    def __init__(self, cfg: SparseMlaConfig, device, k_first: bool = False, frames=None, split_noc=None):
         """k_first: declare the K buffer before the readers' own buffers. It is one buffer over readers and
         attention cores, and a buffer over several core ranges starts above everything declared before it on any of
         them: declared after the readers' 406,720 B it leaves a hole of that size on every attention core
@@ -168,6 +168,13 @@ class SparseMla:
         self.cfg = cfg
         self.device = device
         self.k_first = k_first
+        # split_noc: the attention cores' two data-movement kernels swap their NoCs on the S-blocks of the right
+        # half (io kernel NOC_0, K receiver NOC_1; the left half as it was: io NOC_1, K receiver NOC_0). In the
+        # layer form every attention core of a head group reads its query pieces from ONE landing core (2,304
+        # requests of 32 B a group, which that core's NoC interface serves at about 9 ns each): with the swap the
+        # landing core's two interfaces serve half each. Both kernels only issue unicast transactions.
+        # None: the environment's HY4_SM_SPLIT_NOC ("1": on), else off.
+        self.split_noc = os.environ.get("HY4_SM_SPLIT_NOC") == "1" if split_noc is None else bool(split_noc)
         self.blocks = sblocks(cfg)
         grid = device.compute_with_storage_grid_size()
         noc = lambda c: device.worker_core_from_logical_core(ttnn.CoreCoord(*c))
@@ -184,6 +191,11 @@ class SparseMla:
         # both reader columns whole, also the cores that hold no reader: rectangles launch faster than single cores
         self.readers = core_set([(x0, y) for x0 in (X0_LEFT, X0_RIGHT) for y in range(cfg.groups)])
         self.attention = core_set([c for blk in self.blocks for c in blk.attention])
+        half = len(self.blocks) // 2
+        self.att_half = [
+            core_set([c for blk in self.blocks[:half] for c in blk.attention]),
+            core_set([c for blk in self.blocks[half:] for c in blk.attention]),
+        ]
         self.both = core_set(
             [(x0, y) for x0 in (X0_LEFT, X0_RIGHT) for y in range(cfg.groups)]
             + [c for blk in self.blocks for c in blk.attention]
@@ -589,24 +601,34 @@ class SparseMla:
                 common_runtime_args=[sel.buffer_address()] + self.coords,
                 config=_dm(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.NOC_0),
             ),
-            ttnn.KernelDescriptor(
-                kernel_source=KERNEL_DIR + "sm_krecv.cpp",
-                core_ranges=att,
-                compile_time_args=sel_ct,
-                named_compile_time_args=named_a,
-                defines=defines,
-                common_runtime_args=[sel.buffer_address()] + self.coords,
-                config=_dm(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.NOC_0),
-            ),
-            ttnn.KernelDescriptor(
-                kernel_source=KERNEL_DIR + "sm_attn_io.cpp",
-                core_ranges=att,
-                compile_time_args=io_ct,
-                named_compile_time_args=named_a,
-                defines=io_defines,
-                common_runtime_args=io_rt,
-                config=_dm(ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.NOC_1),
-            ),
+            *[
+                kernel
+                for cores, (k_noc, io_noc) in (
+                    zip(self.att_half, ((ttnn.NOC.NOC_0, ttnn.NOC.NOC_1), (ttnn.NOC.NOC_1, ttnn.NOC.NOC_0)))
+                    if self.split_noc
+                    else [(att, (ttnn.NOC.NOC_0, ttnn.NOC.NOC_1))]
+                )
+                for kernel in (
+                    ttnn.KernelDescriptor(
+                        kernel_source=KERNEL_DIR + "sm_krecv.cpp",
+                        core_ranges=cores,
+                        compile_time_args=sel_ct,
+                        named_compile_time_args=named_a,
+                        defines=defines,
+                        common_runtime_args=[sel.buffer_address()] + self.coords,
+                        config=_dm(ttnn.DataMovementProcessor.RISCV_0, k_noc),
+                    ),
+                    ttnn.KernelDescriptor(
+                        kernel_source=KERNEL_DIR + "sm_attn_io.cpp",
+                        core_ranges=cores,
+                        compile_time_args=io_ct,
+                        named_compile_time_args=named_a,
+                        defines=io_defines,
+                        common_runtime_args=io_rt,
+                        config=_dm(ttnn.DataMovementProcessor.RISCV_1, io_noc),
+                    ),
+                )
+            ],
             ttnn.KernelDescriptor(
                 kernel_source=KERNEL_DIR + "sm_attn.cpp",
                 core_ranges=att,

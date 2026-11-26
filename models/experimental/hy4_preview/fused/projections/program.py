@@ -111,6 +111,7 @@ def recommended_fidelity(fmt, left7):
 
 
 CYCLE_NS = 1.0  # wall-clock cycles of HY4_TIMING are 1 ns on Blackhole (1 GHz reference)
+WALL_CLOCK_MHZ = 1350  # the cores' wall clock counts AICLK cycles (the layer tests' stamps: 1350 MHz)
 
 
 @dataclass
@@ -350,6 +351,9 @@ class ProjProgram:
         if hub_buffers is None:
             self.set_params()
         self._program = None
+        # microseconds the units' weight streams wait after the program's start (proj_reader.cpp hold_cycles; a
+        # caller sets it before descriptor(): fused/layer_attn on the root chip, whose site fetches from DRAM first)
+        self.reader_hold_us = 0.0
 
     def hub_buffer_bytes(self):
         """Bytes of each hub buffer (what `hub_buffers` addresses must have room for)."""
@@ -472,7 +476,13 @@ class ProjProgram:
             r_rt, w_rt, c_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
             for i in members:
                 u, c = self.units[i], self.core_of[i]
-                r_rt[c.x][c.y] = [self.weights.buffer_address(), self.bank_of[i], vcs[i], self.offset_of[i]]
+                r_rt[c.x][c.y] = [
+                    self.weights.buffer_address(),
+                    self.bank_of[i],
+                    vcs[i],
+                    self.offset_of[i],
+                    int(round(self.reader_hold_us * WALL_CLOCK_MHZ)),
+                ]
                 w_rt[c.x][c.y] = [
                     u.out_tile,
                     out_addr,
