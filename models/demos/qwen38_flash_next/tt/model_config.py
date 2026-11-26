@@ -14,6 +14,7 @@ Qwen36ModelArgs parses applies unchanged. On top of it this class:
 """
 
 import functools
+import math
 import os
 from collections import OrderedDict
 from pathlib import Path
@@ -201,8 +202,8 @@ class Qwen38FlashNextModelArgs(Qwen36ModelArgs):
             raise ValueError(
                 "QWEN38_GDN_DRAM_READERS shards the folded [qkv | z | a | b] weight: needs QWEN38_FUSED_PROJ=1"
             )
-        qkvzab_tiles = -(-(-(-self.gdn_qkvzab_dim_tp // tpc.TILE_SIZE)) // tpc.DRAM_CORES)
-        qkvzab_n = -(-qkvzab_tiles // readers) * readers * tpc.DRAM_CORES * tpc.TILE_SIZE
+        qkvzab_tiles_per_bank = math.ceil(math.ceil(self.gdn_qkvzab_dim_tp / tpc.TILE_SIZE) / tpc.DRAM_CORES)
+        qkvzab_n = math.ceil(qkvzab_tiles_per_bank / readers) * readers * tpc.DRAM_CORES * tpc.TILE_SIZE
         self.gdn_qkvzab_padded_dim_tp = qkvzab_n
         self.gdn_qkvzab_weight_memcfg = tpc.create_dram_sharded_mem_config(self.dim, qkvzab_n)
         self.gdn_qkvzab_progcfg = tpc.create_dram_sharded_matmul_program_config(1, self.dim, qkvzab_n)
