@@ -503,8 +503,11 @@ class MlpLayer:
         # clearing of 336 status words before the hub waits for x instead of between x's arrival and its multicast
         # (kernels/mlp_hub.cpp, fused/moe hub_router.cpp hy4_moe_hub_early). MoE layers only.
         self.hub_early = HUB_EARLY_DEFAULT
-        self.site_resident = SITE_RESIDENT_DEFAULT if site_resident is None else bool(site_resident)
-        assert not self.site_resident or rows == L.ROWS, "site_resident: the 8-row program"
+        # (the environment's default: the 8-row program on its own layout only; asked for by argument, anything else
+        # is refused)
+        plain = rows == L.ROWS and not root_free and shared_with is None
+        self.site_resident = (SITE_RESIDENT_DEFAULT and plain) if site_resident is None else bool(site_resident)
+        assert not self.site_resident or plain, "site_resident: the 8-row program on the first site of its own layout"
         self.site_offset = None  # where the resident site's data lie in the site cores' buffer space (a built program)
         self.chain_hold_us = CHAIN_HOLD_US
         self.fetch_stamps = None  # (measurement) an L1 address of 4 words on the root's reduce cores for the relay

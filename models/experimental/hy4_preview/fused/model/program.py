@@ -510,6 +510,8 @@ class Stack:
                 transport=self._transport,
                 hub_tensors=hub,
                 split="tp32" if dense else self.mlp_split,
+                # (the resident site's fetch rides in the 8-row P2 of an 8-row layout: not on a rows16 Stack)
+                **({"site_resident": False} if self.rows16 else {}),
                 **({} if dense or not self.moe_defines else {"moe_defines": list(self.moe_defines)}),
                 **extra,
             )
@@ -912,7 +914,8 @@ class Stack:
         reduce cores and four cores without a role); each of those fetches its own data and relays those of the merge
         core of its grid row. The data go where the MLP program built for this layer has its site's buffers
         (``m.site_offset``: the MLP program is built before P2, layer_programs). Returns the io tensors to add."""
-        assert m.site_offset is not None, "the layer's MLP program is built before its P2"
+        if m.site_offset is None:  # (a caller that builds P2 alone: the audits)
+            self._mlp_chip(m, self.topo.root, True)
         site = [(c.x, c.y) for c in self.site.cores]
         taken = set()
         for kernel in desc.kernels:
