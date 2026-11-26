@@ -546,10 +546,13 @@ def unit_times(a, chips, groups, label):
             by_kind = {}
             for u, cyc in zip(prog.units, prog.unit_cycles(status)):
                 by_kind.setdefault(u.name.split(".")[-1].rstrip("0123456789"), []).append(us(cyc))
+            # (a unit's slot of the report is 2 words at 16 + 2 ((NoC y - 2) * 16 + NoC x): a slot another core's
+            # report or nothing wrote shows as 0 or as a raw clock value: those are counted, not shown)
+            shown = {k: sorted(round(x, 1) for x in v if 0 < x < 1000) for k, v in by_kind.items()}
+            odd = {k: sum(1 for x in v if not 0 < x < 1000) for k, v in by_kind.items()}
             logger.info(
-                f"HY4_MK8A {label} chip {c} {name} units, us from the release to the last hand-over (min / max per kind): "
-                f"{ {k: (round(min(v), 1), round(max(v), 1)) for k, v in by_kind.items()} }; the hub's send "
-                f"{us(status[8]):.1f} us"
+                f"HY4_MK8A {label} chip {c} {name} units, us from the release to the last hand-over, per kind: {shown} "
+                f"(slots without a value: {odd}); the hub's send {us(status[8]):.1f} us"
             )
 
 

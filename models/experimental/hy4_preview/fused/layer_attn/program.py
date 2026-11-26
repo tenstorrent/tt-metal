@@ -556,6 +556,7 @@ class AttnLayer:
         col_order=None,
         early_queries=None,
         site_chain=None,
+        lane_fold=None,
     ):
         """parse_only: every chip's sender is built parse-only (layer_common Sender(parse_page=...)): it writes its
         argument table as it read it to arena offset A_PARSE on the sender core and sends nothing; ``parsed`` then
@@ -825,6 +826,14 @@ class AttnLayer:
         if early_queries is None:
             early_queries = _os.environ.get("HY4_ATTN_EARLY_Q") == "1"
         self.early_q = bool(early_queries) and rows == L.ROWS and self.lay.cap == L.ROWS
+        # lane_fold (8 rows): four chips' statistic tiles of Xa land in one Float32 page of the query hub's lane
+        # landing (chip c: face c % 4 of page c / 4; the op sends the tile's 1,024 B instead of a 4 KB page) and the
+        # hub's compute kernel adds only the lane sums (attn_lane_sum.cpp HY4A_LANE_FOLD): 8 unpacks and 64 unit
+        # adds instead of 32 and 31 full-tile adds. Another order of the Float32 adds than chip order.
+        # None: the environment's HY4_ATTN_LANE_FOLD ("1": on).
+        if lane_fold is None:
+            lane_fold = _os.environ.get("HY4_ATTN_LANE_FOLD") == "1"
+        self.lane_fold = bool(lane_fold) and rows == L.ROWS
         self.col_order = col_order or _os.environ.get("HY4_ATTN_COL_ORDER", "index")
         assert self.col_order in ("index", "rot", "alt"), self.col_order
         self._check_cores()
@@ -1169,12 +1178,13 @@ class AttnLayer:
             routes,
             own=True,
         )
+        stat_bytes = STAT_PAGE // 4 if self.lane_fold else STAT_PAGE
         op_stat = sender.op(
             self.at(lay.xa) + 4 * row_tile,
-            STAT_PAGE,
-            STAT_PAGE,
+            stat_bytes,
+            stat_bytes,
             QUERY_HUB,
-            self.at(lay.q_lanes) + chip * STAT_PAGE,
+            self.at(lay.q_lanes) + self.lane_slot(chip),
             self.aword(W_LANES),
             routes,
             own=True,
@@ -1267,6 +1277,7 @@ class AttnLayer:
         desc.cbs = list(desc.cbs) + list(d.cbs)
         io += [self.pre.weights, self.pre.go]
         # the query group, and the lane sum on its hub core
+        land_pages = CHIPS // 4 if self.lane_fold else CHIPS
         d, _ = self.query.descriptor()
         self._wrap_hub(
             self.query,
@@ -1285,11 +1296,14 @@ class AttnLayer:
                 ready,
                 Sender.bit(op_x3),
             ],
-            named_ct=[("cb_land", CB_LAND), ("cb_sum", CB_SUM), ("land_pages", CHIPS)],
+            named_ct=[("cb_land", CB_LAND), ("cb_sum", CB_SUM), ("land_pages", land_pages)],
         )
         hub_set = tp.core_set([QUERY_HUB])
         land = ttnn.cb_descriptor_from_sharded_tensor(
-            CB_LAND, ttnn.get_device_tensors(self.arena)[chip], address_offset=lay.q_lanes, total_size=CHIPS * STAT_PAGE
+            CB_LAND,
+            ttnn.get_device_tensors(self.arena)[chip],
+            address_offset=lay.q_lanes,
+            total_size=land_pages * STAT_PAGE,
         )
         land.core_ranges = hub_set
         f32 = lambda cb: [ttnn.CBFormatDescriptor(buffer_index=cb, data_format=ttnn.float32, page_size=STAT_PAGE)]
@@ -1304,11 +1318,12 @@ class AttnLayer:
         lane_sum = ttnn.KernelDescriptor(
             kernel_source=str(KERNEL_DIR / "attn_lane_sum.cpp"),
             core_ranges=hub_set,
-            compile_time_args=[CB_LAND, CB_SUM, CHIPS],
+            compile_time_args=[CB_LAND, CB_SUM, land_pages],
             config=compute,
+            defines=[("HY4A_LANE_FOLD", "1")] if self.lane_fold else [],
             compiler_include_paths=self.include_paths,
         )
-        self.feeds[("p1", coord)] = [("attn_lane_sum.cpp", "lane landing", CHIPS, CHIPS)]
+        self.feeds[("p1", coord)] = [("attn_lane_sum.cpp", "lane landing", land_pages, land_pages)]
         desc.kernels = list(desc.kernels) + list(d.kernels) + [lane_sum]
         desc.cbs = list(desc.cbs) + list(d.cbs) + [land, total]
         io += [self.query.weights, self.query.go]
@@ -1715,6 +1730,12 @@ class AttnLayer:
         rows = [g for g in range(self.topo.mesh_shape[0]) if g != r and (g, c) in self.topo.chips]
         cols = [k for k in range(self.topo.mesh_shape[1]) if k != c and (r, k) in self.topo.chips]
         return rows, cols
+
+    def lane_slot(self, chip):
+        """Where chip ``chip``'s statistic tile lands in the query hub's lane landing, in bytes from its start."""
+        if self.lane_fold:
+            return (chip // 4) * STAT_PAGE + (chip % 4) * (STAT_PAGE // 4)
+        return chip * STAT_PAGE
 
     def q_sources(self, group):
         """The mask of the chips of head group ``group`` (mesh row) that take part: bit j = the chip of column j."""
@@ -2430,6 +2451,8 @@ class AttnLayer:
         pre_out = tiles(PRE_HUB, lay.pre_out, P.PRE_IDX)
         stat = bytes_f32(self.arena_bytes(image, PRE_HUB, lay.pre_stat, 2 * rt)).reshape(2, n_rows, 16)
         lanes = bytes_f32(self.arena_bytes(image, QUERY_HUB, lay.q_lanes, CHIPS * STAT_PAGE)).reshape(CHIPS, 4, 16, 16)
+        if self.lane_fold:  # (chip c: face c % 4 of page c / 4; as [chip][its face alone])
+            lanes = lanes[: CHIPS // 4].reshape(CHIPS, 1, 16, 16)
         q_out = tiles(QUERY_HUB, lay.q_out, L.HEADS_PER_CHIP * P.LAT_TILES)
         group = self.topo.chip(coord) // 4
         landing = tiles(MERGE[group], lay.m_query, 4 * L.HEADS_PER_CHIP * P.LAT_TILES)
@@ -2450,11 +2473,11 @@ class AttnLayer:
         """What an ABSENT chip ``coord`` would have landed in Xa, as arena updates for every chip that takes part:
         its q_a tiles [8, 64] (BF16 values) and its lane sums [8, 8] (fp32)."""
         chip = self.topo.chip(coord)
-        page = torch.zeros(4, 16, 16)
+        page = torch.zeros(1 if self.lane_fold else 4, 16, 16)
         page[0, : self.rows, 0::2] = lanes.float()
         items = [
             (self.lay.q_x + 2 * chip * self.lay.row_tile, bf16_bytes(L.to_row_tiles(q_a))),
-            (self.lay.q_lanes + chip * STAT_PAGE, page.numpy().astype(np.float32).tobytes()),
+            (self.lay.q_lanes + self.lane_slot(chip), page.numpy().astype(np.float32).tobytes()),
         ]
         return {(c, QUERY_HUB): list(items) for c in self.topo.chips}
 
