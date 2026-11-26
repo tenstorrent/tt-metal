@@ -159,8 +159,10 @@ def test_block_device(mesh_device, parts):
     rest = float(streams[:, 1:].abs().max())
     scale = BI.R_CONST
     exact = scale * (hidden @ parts.Hf.t())
-    rounded = scale * sum(
-        hidden[:, c * BI.COLUMNS : (c + 1) * BI.COLUMNS] @ L.stored_stream(parts.hidden_weights(c), "bfp8", 1, False)
+    # (the scalar is folded into the stored weights: DeviceBlockInput's stream of the fill)
+    rounded = sum(
+        hidden[:, c * BI.COLUMNS : (c + 1) * BI.COLUMNS]
+        @ L.stored_stream(parts.hidden_weights(c) * scale, "bfp8", 1, False)
         for c in range(BI.CHIPS)
     )
     a = check(f"{label} F vs exact arithmetic on the stored weights", rounded, f, prefix="HY4_G50D")

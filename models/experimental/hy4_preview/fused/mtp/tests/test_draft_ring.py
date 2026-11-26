@@ -9,6 +9,10 @@ programs (the block input's, the MTP layer's, the draft heads', per draft step a
 
     HY4_MOCK=1 HY4_RING_FORM=draft pytest <this file>          (mock only: nothing runs)
 
+Run it ALONE, one pytest process (as test_launch_ring.py): a kernel's binaries are found by the files its compile
+rewrites, and a kernel an earlier test of the same process compiled is not compiled again ("no binary of .. was
+written while its program was prepared").
+
 HY4_RING_FORM   plain   DecodeModel as it is (no frame tables)
                 tables  DecodeModel(tables=True)
                 draft   DecodeModel(tables=True, mtp=True) with set_draft_input(block, steps=2): ranges, chain "rows"
