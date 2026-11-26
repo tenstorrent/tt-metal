@@ -74,6 +74,12 @@ LATENT_SCALE = 1.0430  # (fused/README.md "Accuracy": the stack's truncating pac
 # DRAM a chip the decode side takes at a depth, measured (the range is asked for with some room): 6 layers 2,420 MB,
 # 78 layers 15,710 MB
 RESERVE_GB = {6: 3.0, 78: 16.5}  # (78 layers: 15,709 MB with experts tp32, 16,002 MB with tp8g4)
+# The range sized from what the decode side USES (experts tp8g4), MiB a chip: what it takes with every MoE layer
+# shared, plus a layer's two expert streams for every MoE layer that is not, plus headroom. Measured: 3,138 MiB with
+# 77 shared layers (g50e_engine_L78), 8,484 MiB with 45 (g50_ax2: 3,138 + 32 x 167.06), 16,002 MiB with none. The rule
+# before this (16.5 GiB less 167 MiB a shared layer) left 897 MiB of the range unused: 63 pool frames.
+RESERVE_USED_MB = {78: (3138, 167.06)}
+RESERVE_HEADROOM_MB = 192
 # DRAM a chip one prefill pass works in, outside the range (the trace's own tensors: its capture needs them free, and
 # every replay writes them, so nothing else may ever live there). Measured at 78 layers, tp32: a capture with 1,018 MB
 # free passed, one with 845 MB ran out in the middle of the capture, after which the mesh could not be closed.
@@ -152,7 +158,11 @@ class PrefillDecodeModel:
         assert all(0 < n < self.layers for n in self.shared_layers), (self.shared_layers, self.layers)
         assert not self.shared_layers or mlp_split == "tp8g4", "shared experts are the 8-chip-group layout's"
         reserve = int(float(reserve_gb if reserve_gb is not None else RESERVE_GB.get(self.layers, 16.5)) * (1 << 30))
-        if reserve_gb is None:  # (the shared layers' two streams are not allocated inside the range)
+        if reserve_gb is None and self.layers in RESERVE_USED_MB and mlp_split == "tp8g4":
+            base, a_layer = RESERVE_USED_MB[self.layers]
+            own = self.layers - 1 - len(self.shared_layers)  # (MoE layers whose streams the decode side holds itself)
+            reserve = int(base + own * a_layer + RESERVE_HEADROOM_MB) << 20
+        elif reserve_gb is None:  # (the shared layers' two streams are not allocated inside the range)
             reserve -= len(self.shared_layers) * SHARED_MB << 20
         banks = RS.dram_view(mesh_device)["banks"]
         try:

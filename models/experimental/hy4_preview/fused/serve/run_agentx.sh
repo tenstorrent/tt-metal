@@ -6,7 +6,7 @@
 #   run_agentx.sh <run name> <ci|full> [FIELD=VALUE ...]        (ServeConfig overrides, e.g. decode_pass_s=0.0263)
 # Env: PORT (default 18741), CPUS (taskset list, default 24-31,56-63), DURATION (seconds, overrides the mode's),
 #      RUNS (default /mnt/data/zni/hy4/serve_runs), CLIENT_TIMEOUT (seconds), NICE (default 10),
-#      CONCURRENCY (client lanes; replaces the kit's 16 in the argv).
+#      CONCURRENCY (client lanes; replaces the kit's 16 in the argv), MAX_CONTEXT (replaces its --max-context-length).
 # The client is the MiMo kit's (read only): /mnt/data/zni/mm/agentx (venv, InferenceX, HF cache of the traces);
 # its argv comes from the kit's agentx_cmd.py. HF is offline; the Hy4 tokenizer is served to the client from a
 # local hub cache ($RUNS/hf_hub, tokenizer files copied from the model directory), because the client refuses
@@ -34,6 +34,7 @@ for i in $(seq 60); do curl -sf -m 2 http://127.0.0.1:$PORT/health > /dev/null &
 log "server ready: $(head -1 $OUT/server/server.out)"
 mapfile -t AX < <(PYTHONPATH=$TTI $TTIPY $AGENTX/agentx_cmd.py $MODE 127.0.0.1:$PORT tencent/Hy4-preview tencent/Hy4-preview $OUT/agentx ${DURATION:-})
 if [ -n "${CONCURRENCY:-}" ]; then for i in "${!AX[@]}"; do [ "${AX[$i]}" = "--concurrency" ] && AX[$((i+1))]=$CONCURRENCY; done; fi
+if [ -n "${MAX_CONTEXT:-}" ]; then for i in "${!AX[@]}"; do [ "${AX[$i]}" = "--max-context-length" ] && AX[$((i+1))]=$MAX_CONTEXT; done; fi
 log "client: ${AX[*]:2}"
 cd $OUT
 HF_HOME=$AGENTX/hf HF_HUB_CACHE=$RUNS/hf_hub HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 TOKENIZERS_PARALLELISM=false OMP_NUM_THREADS=1 \

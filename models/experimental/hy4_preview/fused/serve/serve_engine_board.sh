@@ -4,7 +4,9 @@
 #
 # The serving loop on the real engine (server.py --engine board: the paged KV store, the prefill stack in a workbench,
 # the fused decode model on pool frames) as a long-running BOARD job: it holds the Galaxy lock for as long as the
-# server process lives. serve_board.sh's steps (environment, lock, quiet check, exec with the lock's fd open).
+# server process lives. serve_board.sh's steps (environment, lock, quiet check, exec with the lock's fd open); the
+# quiet check is for the DEVICE only (no holder of /dev/tenstorrent, no foreign tmux): others' queued or mock pytest
+# processes do not stop a start.
 #
 #   serve_engine_board.sh <log-name> [port] [server.py arguments ...]
 #
@@ -57,7 +59,18 @@ else
     if [ -n "$busy" ]; then
         quiet="the Galaxy is in use by another user:"$'\n'"$busy"; rc=75
     else
-        quiet=$(/mnt/data/zni/hy4/kernel/board_quiet.sh "$tree" 2>&1); rc=$?
+        # (nobody else on the DEVICE: no process holds /dev/tenstorrent, no foreign tmux session jw*. Other
+        # worktrees' pytest processes that wait for the lock or run on the mock hold no device and do not count:
+        # with board_quiet.sh's rule for them the server could not start while anyone queued behind it)
+        quiet=""; rc=0
+        for d in /proc/[0-9]*; do
+            if ls -l $d/fd 2>/dev/null | grep -q "/dev/tenstorrent"; then
+                quiet="$quiet"$'\n'"pid ${d#/proc/} holds /dev/tenstorrent: $(tr '\0' ' ' < $d/cmdline 2>/dev/null | cut -c1-140)"; rc=75
+            fi
+        done
+        jw=$(tmux ls 2>/dev/null | grep -E "^jw" | cut -c1-80)
+        [ -n "$jw" ] && { quiet="$quiet"$'\n'"tmux $jw"; rc=75; }
+        [ $rc -eq 0 ] && quiet="quiet at $(date -u +%H:%M:%S) (no device holder, no foreign tmux)"
     fi
 fi
 if [ $rc -ne 0 ]; then
