@@ -177,6 +177,19 @@ class Stack:
             import os
 
             defaults = dict(sink_args=True, fixed_order=os.environ.get("HY4_FIXED_ORDER", "1") != "0")
+            if os.environ.get("HY4_ATTN_FAST", "1") != "0":
+                # (the attention half's switches of 2026-11-26, each measured on 32 chips: whole-stream rings, X4's
+                # column order rotated, query pages assembled while X3 lands, the query and post groups' hand-overs
+                # by unicasts, the next attention site's data fetched by the MLP program's site: the half 280.7 ->
+                # 226.1 us in this configuration, a 78-layer step 43.9 -> 38.9 ms. HY4_ATTN_FAST=0: as before)
+                defaults.update(
+                    proj_ring="all",
+                    col_order="rot",
+                    early_queries=True,
+                    act_unicast=True,
+                    post_unicast=True,
+                    site_chain=True,
+                )
             self._attn_kwargs = dict(
                 chips=chips,
                 fidelity=fidelity,
@@ -534,7 +547,9 @@ class Stack:
         else:  # finished: the reduce cores have staged the row sum (the MLP's last read of its stage-1 landing)
             done = [a.noc_word(M.SENDER), mt.word_address(tp.W_READY), sum(Sender.bit(k) for k in range(len(M.REDUCE)))]
             overlap = [c for c in A.MERGE if c in M.REDUCE]  # landing cores of the next P1's X3
-            counters = [(a.noc_word(c), a.aword(A.W_QARR)) for c in overlap]
+            # (with early queries X3's arrivals are counted per source chip in words 0..3 of the landing core)
+            arrival = list(range(4)) if a.early_q else [A.W_QARR]
+            counters = [(a.noc_word(c), a.aword(w)) for c in overlap for w in arrival]
             words, scratch, processor, noc = base + 64, base + 192, ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.NOC_1
         assert scratch % 16 == 0
         rt = ttnn.RuntimeArgs()
