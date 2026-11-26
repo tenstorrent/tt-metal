@@ -24,7 +24,8 @@ Pinned here:
 2. Two live input sets at one shape each get their own answer from one cached program.
 3. Shape-contract violations raise before dispatch.
 4. Highly correlated keys within a chunk (the case a truncated Neumann-series inverse gets wrong without any
-   NaN) match the oracle: the inverse comes from the forward's exact forward substitution.
+   NaN) match the oracle, with the saved A from the float64 reference (solve_triangular) and from the device
+   forward (chunk_gdn_prep's forward substitution).
 5. Head-major d_out [B*HV, 1, T, V] and rank-3 [B, T, X] inputs give bit-identical gradients.
 6. Several items per core at Vb > 1 (every CB keeps a uniform push size across items).
 7. Strong gates (|cumsum(g)| in the hundreds within a chunk) still match the oracle.
@@ -46,9 +47,10 @@ Pinned here:
     program cached.
 
 Tolerances: every gradient must reach PCC >= `PCC_MIN` and a relative RMS error <= `RMS_MAX`, for both
-dtypes.  Measured on Blackhole over all cases here the worst relative RMS is 1.0e-2 (`dg` at strong
-gates; 8.8e-3 elsewhere) and the worst PCC is 0.99998; the bf16 rounding of the output alone is
-2^-8, so the bounds sit about 2x above the measurement.
+dtypes.  Measured on Blackhole against the golden over all cases here but the correlated keys (which bound dg on
+its own, `CORRELATED_DG_BOUNDS`) the worst relative RMS is 7.2e-3 (`dg` at scale 0.3; 5.8e-3 for any other
+gradient, `dbeta` at the TP4 shape) and the worst PCC is 0.99999; the bf16 rounding of the output alone is 2^-8,
+so the bounds sit about 3x above the measurement.
 """
 
 from __future__ import annotations
@@ -90,9 +92,9 @@ SHAPES = [
 ]
 SHAPE_IDS = [f"B{s[0]}_T{s[1]}_HK{s[2]}_HV{s[3]}_K{s[4]}_V{s[5]}_c{c}" for s, c in SHAPES]
 
-# Qwen3.8 linear attention on a 2-way tensor-parallel chip: 16/48 key/value heads globally.
-# 512 items, so every core runs several, and K = V = 64 at chunk 64 solves to Vb = 2.
-MANY_ITEMS_SHAPE = ((2, 2048, 2, 8, 64, 64), 64)
+# The factory splits V into blocks until B*HV*NVB reaches the core count, so Vb > 1 needs B*HV*Vt above it.
+# B*HV = 160 with Vt = 2 is above both 110 and 130 cores: Vb = 2, and 320 items, so every core runs several.
+MANY_ITEMS_SHAPE = ((5, 128, 2, 32, 64, 64), 64)
 
 # More shapes: GVA at G = 4, 8 and 32 (HV = 8, 16, 32), and K > V.
 COVERAGE_SHAPES = [
@@ -103,13 +105,14 @@ COVERAGE_SHAPES = [
 ]
 COVERAGE_IDS = [f"B{s[0]}_T{s[1]}_HK{s[2]}_HV{s[3]}_K{s[4]}_V{s[5]}_c{c}" for s, c in COVERAGE_SHAPES]
 
-# (K, V, chunk): one row per V-block geometry the L1 budget produces (Vt tiles of V, Vb of them per block).
-# The values below were read off the factory when the rows were chosen; a budget change that moves a row to
-# another Vb leaves the row valid and only makes this comment stale.
+# (K, V, chunk): one row per V-block geometry the L1 budget produces (Vt tiles of V, Vb of them per block), run at
+# B*HV = 72 (`BLOCK_BATCH_HEADS`): fewer heads would leave the grid idle and the factory would pick Vb = 1 for every
+# row.  The values below were read off the factory on Blackhole (110 cores; 130 give the same); a budget change that
+# moves a row to another Vb leaves the row valid and only makes this comment stale.
 #   K=32  V=32   c32: Vt 1 Vb 1      K=32  V=128 c32: Vt 4 Vb 4 (the whole of V)
-#   K=64  V=192  c64: Vt 6 Vb 3      K=96  V=96  c64: Vt 3 Vb 1, odd Kt
-#   K=128 V=256  c32: Vt 8 Vb 4      K=192 V=192 c32: Vt 6 Vb 2
-#   K=256 V=256  c32: Vt 8 Vb 1      K=160 V=160 c32: Vt 5 Vb 1, prime Vt
+#   K=64  V=192  c64: Vt 6 Vb 3      K=96  V=96  c64: Vt 3 Vb 3 (the whole of V), odd Kt
+#   K=128 V=256  c32: Vt 8 Vb 4      K=192 V=192 c32: Vt 6 Vb 3
+#   K=256 V=256  c32: Vt 8 Vb 2      K=160 V=160 c32: Vt 5 Vb 1, prime Vt
 BLOCK_SHAPES = [
     (32, 32, 32),
     (32, 128, 32),
@@ -121,6 +124,7 @@ BLOCK_SHAPES = [
     (160, 160, 32),
 ]
 BLOCK_IDS = [f"K{k}_V{v}_c{c}" for k, v, c in BLOCK_SHAPES]
+BLOCK_BATCH_HEADS = (3, 24)  # B, HV: B*HV*2 is above the core count, so only L1 bounds Vb
 
 
 @pytest.fixture(scope="module")
@@ -276,6 +280,24 @@ def _run_ttml_fw(x, shape, chunk_size, device, gate_dtype=ttnn.bfloat16, scale=N
     }
 
 
+def _run_device_fw(x, shape, chunk_size, device):
+    """The saved forward from the device forward (ttml's chunk_gated_delta_rule_fw_composite), bf16 inputs: A is the
+    forward's own UT inverse, chunk_gdn_prep's t_inv, where `_run_ttml_fw` feeds the reference's."""
+    B, T, HK, HV, K, V = shape
+    bf16 = lambda t: _dev(t.reshape(B, 1, T, -1), device, ttnn.bfloat16)
+    _, _, h, v_new, a = ttml.ops.chunk_gated_delta_rule.chunk_gated_delta_rule_fw_composite(
+        bf16(x["q"]),
+        bf16(x["k"]),
+        bf16(x["v"]),
+        bf16(x["g"]),
+        bf16(x["beta"]),
+        K,
+        initial_state=_dev(x["h0"], device, ttnn.float32),
+        chunk_size=chunk_size,
+    )
+    return {"h": h, "v_new": v_new, "a": a}
+
+
 def _out_shapes(shape):
     B, T, HK, HV, K, V = shape
     return {
@@ -315,8 +337,17 @@ def _check_grads(got, expected, shape, dtype, *, bounds=None, gate_dtype=None, s
 
 @pytest.mark.parametrize("shape,chunk_size", SHAPES, ids=SHAPE_IDS)
 @pytest.mark.parametrize("dtype", [ttnn.float32, ttnn.bfloat16], ids=["fp32", "bf16"])
-@pytest.mark.parametrize("state_mode", ["do_only", "with_h0", "with_h0_and_dht", "dht_only"])
-def test_vs_oracle(shape, chunk_size, dtype, state_mode, device):
+def test_vs_oracle(shape, chunk_size, dtype, device):
+    x = _build_inputs(shape, "with_h0_and_dht", dtype)
+    _check_grads(_run_ttml(x, shape, chunk_size, dtype, device), _oracle(x, shape), shape, dtype)
+
+
+# Each state mode compiles its own program, so the other three run on one shape: GVA at G = 3 with batch 2, where
+# the per-(batch, head) state offsets matter.
+@pytest.mark.parametrize("dtype", [ttnn.float32, ttnn.bfloat16], ids=["fp32", "bf16"])
+@pytest.mark.parametrize("state_mode", ["do_only", "with_h0", "dht_only"])
+def test_state_modes_vs_oracle(state_mode, dtype, device):
+    shape, chunk_size = SHAPES[3]
     x = _build_inputs(shape, state_mode, dtype)
     _check_grads(_run_ttml(x, shape, chunk_size, dtype, device), _oracle(x, shape), shape, dtype)
 
@@ -391,27 +422,34 @@ def test_coverage_shapes_vs_oracle(shape, chunk_size, dtype, device):
 @pytest.mark.parametrize("dtype", DTYPES, ids=DTYPE_IDS)
 @pytest.mark.parametrize("K,V,chunk_size", BLOCK_SHAPES, ids=BLOCK_IDS)
 def test_block_shapes_vs_oracle(K, V, chunk_size, dtype, device):
-    shape = (1, 2 * chunk_size, 1, 2, K, V)
+    B, HV = BLOCK_BATCH_HEADS
+    shape = (B, 2 * chunk_size, 1, HV, K, V)
     x = _build_inputs(shape, "with_h0_and_dht", dtype)
-    _check_grads(_run_ttml(x, shape, chunk_size, dtype, device), _oracle(x, shape), shape, dtype)
+    got = _run_ttml(x, shape, chunk_size, dtype, device)
+    _check_grads(got, _oracle(x, shape, chunk_size=chunk_size), shape, dtype)
 
 
 # At key correlation 0.99 and chunk 64 (measured on Blackhole) dq, dk, dv, dbeta and dh0 keep their usual
 # accuracy (relative RMS <= 8e-3), while dg, which differentiates through the inverse of the ill-conditioned
-# I + N, falls to PCC 0.9990 / relative RMS 2.9e-2 (0.9978 / 3.8e-2 at 0.999).  The bound below sits about 1.7x
-# above that; a wrong inverse puts every gradient far outside the default bounds, not only dg.
+# I + N, falls to PCC 0.99937 / relative RMS 2.5e-2 with the reference's A (0.99666 / 4.5e-2 at 0.999), and to
+# 0.99976 / 1.2e-2 with the forward's.  The bound below sits about 2x above the worst of these; a wrong inverse
+# puts every gradient far outside the default bounds, not only dg.
 CORRELATED_DG_BOUNDS = {"dg": (0.998, 0.05)}
 
 
+@pytest.mark.parametrize("saved_by", ["reference", "forward"])
 @pytest.mark.parametrize("key_corr", [0.9, 0.99], ids=["corr_0.9", "corr_0.99"])
 @pytest.mark.parametrize("shape,chunk_size", [SHAPES[1], SHAPES[2]], ids=[SHAPE_IDS[1], SHAPE_IDS[2]])
-def test_correlated_keys_vs_oracle(shape, chunk_size, key_corr, device):
+def test_correlated_keys_vs_oracle(shape, chunk_size, key_corr, saved_by, device):
     """Keys that nearly share one direction make N = strictly_lower(k_beta k^T . L) large, so its inverse is
     the hard part.  A truncated Neumann series loses all of its accuracy there while every gradient stays
-    finite and merely wrong; the saved A comes from the forward's exact substitution and does not."""
+    finite and merely wrong.  The saved A is the float64 reference's (solve_triangular), or the device forward's
+    own (chunk_gdn_prep's substitution); the backward reads A and never inverts, so this pins its use of an
+    ill-conditioned inverse, and with the forward's A the inverse the training path actually saves."""
     dtype = ttnn.float32
     x = _build_inputs(shape, "with_h0_and_dht", dtype, key_corr=key_corr)
-    got = _run_ttml(x, shape, chunk_size, dtype, device)
+    saved = (_run_ttml_fw if saved_by == "reference" else _run_device_fw)(x, shape, chunk_size, device)
+    got = _run_ttml(x, shape, chunk_size, dtype, device, saved=saved)
     _check_grads(got, _oracle(x, shape), shape, dtype, bounds=CORRELATED_DG_BOUNDS)
 
 

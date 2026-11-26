@@ -30,7 +30,7 @@ constexpr auto kBF16 = ttnn::DataType::BFLOAT16;
 constexpr auto kF32 = ttnn::DataType::FLOAT32;
 
 // Gradients are accumulated in fp32 and rounded once to bf16 on the way out; the Python tests measure a worst
-// relative error of 1e-2 (dg) against the same oracle.
+// relative error of 7.2e-3 (dg) against the same recurrence (ttnn's golden).
 constexpr float kMaxRelativeL2 = 2e-2F;
 
 struct Dims {
@@ -78,7 +78,9 @@ Problem make_problem(const Dims& d, bool with_state, bool with_d_final, uint32_t
     l2_normalize_rows(p.q, d.K);
     l2_normalize_rows(p.k, d.K);
     p.v = random_vector(tokens * d.HV * d.V, rng, -1.0F, 1.0F);
-    p.g = random_vector(tokens * d.HV, rng, -0.35F, -0.05F);  // log-space decay
+    // Log-space decay as weak as the Python tests' WEAK_GATE (about -0.016 per token): a chunk keeps e^-0.5 .. e^-1 of
+    // the state, so a scan that drops or doubles the carried dS fails.
+    p.g = random_vector(tokens * d.HV, rng, -0.03F, -0.002F);
     p.beta = random_vector(tokens * d.HV, rng, 0.2F, 0.9F);
     p.d_out = random_vector(tokens * d.HV * d.V, rng, -1.0F, 1.0F);
     const size_t state = static_cast<size_t>(d.B) * d.HV * d.K * d.V;
@@ -223,7 +225,7 @@ struct DeviceProblem {
     std::optional<ttnn::Tensor> h0, d_final;
 };
 
-DeviceProblem upload(Problem& p, bool head_major_d_out) {
+DeviceProblem upload(Problem& p, bool head_major_d_out, ttnn::DataType gate_dtype = kF32) {
     auto* device = &ttml::autograd::ctx().get_device();
     const auto& [B, T, HK, HV, K, V, C] = p.d;
     const auto bf16 = [&](std::vector<float>& x, const ttnn::Shape& shape) {
@@ -236,11 +238,14 @@ DeviceProblem upload(Problem& p, bool head_major_d_out) {
         x = to_host(t);
         return t;
     };
+    const auto gate = [&](std::vector<float>& x, const ttnn::Shape& shape) {
+        return gate_dtype == kBF16 ? bf16(x, shape) : f32(x, shape);
+    };
     auto q = bf16(p.q, ttnn::Shape({B, 1U, T, HK * K}));
     auto k = bf16(p.k, ttnn::Shape({B, 1U, T, HK * K}));
     auto v = bf16(p.v, ttnn::Shape({B, 1U, T, HV * V}));
-    auto g = f32(p.g, ttnn::Shape({B, 1U, T, HV}));
-    auto beta = f32(p.beta, ttnn::Shape({B, 1U, T, HV}));
+    auto g = gate(p.g, ttnn::Shape({B, 1U, T, HV}));
+    auto beta = gate(p.beta, ttnn::Shape({B, 1U, T, HV}));
     auto d_out = bf16(p.d_out, ttnn::Shape({B, 1U, T, HV * V}));  // also rounds the host copy
     if (head_major_d_out) {
         // [B, T, HV*V] -> [B*HV, 1, T, V]
@@ -353,6 +358,7 @@ struct AccuracyCase {
     bool with_state;
     bool with_d_final;
     bool head_major_d_out;
+    ttnn::DataType gate_dtype = kF32;
 };
 
 class ChunkGatedDeltaRuleBwAccuracyTest : public ChunkGatedDeltaRuleBwTest,
@@ -361,16 +367,23 @@ class ChunkGatedDeltaRuleBwAccuracyTest : public ChunkGatedDeltaRuleBwTest,
 TEST_P(ChunkGatedDeltaRuleBwAccuracyTest, MatchesRecurrentOracle) {
     const auto& c = GetParam();
     auto problem = make_problem(c.dims, c.with_state, c.with_d_final, /*seed=*/11U);
-    const auto dp = upload(problem, c.head_major_d_out);
+    const auto dp = upload(problem, c.head_major_d_out, c.gate_dtype);
 
     const auto fw = run_forward(dp, c.dims);
     const auto grads = run_backward(dp, c.dims, fw, std::nullopt, dp.d_final);
 
+    // dq, dk, dv come back in q's dtype, dg and dbeta in the gates' and dh0 in the initial state's (FLOAT32 here).
+    const std::vector<ttnn::DataType> dtypes = {kBF16, kBF16, kBF16, c.gate_dtype, c.gate_dtype, kF32};
+    for (size_t i = 0; i < grads.size(); ++i) {
+        if (grads[i].has_value()) {
+            EXPECT_EQ(grads[i]->dtype(), dtypes[i]) << "gradient " << i;
+        }
+    }
     const auto ref = reference_vjp(problem, default_scale(c.dims.K));
     expect_all_gradients_close(ref, grads, c.with_state);
 }
 
-// {B, T, HK, HV, K, V, C}, with_state, with_d_final, head_major_d_out
+// {B, T, HK, HV, K, V, C}, with_state, with_d_final, head_major_d_out[, gate_dtype]
 INSTANTIATE_TEST_SUITE_P(
     Cases,
     ChunkGatedDeltaRuleBwAccuracyTest,
@@ -378,7 +391,9 @@ INSTANTIATE_TEST_SUITE_P(
         AccuracyCase{{1, 128, 1, 1, 32, 32, 32}, false, false, false},  // one head, no optional inputs
         AccuracyCase{{1, 128, 2, 4, 64, 64, 32}, true, true, false},    // GVA G=2, both states
         AccuracyCase{{2, 128, 1, 3, 64, 64, 64}, true, false, true},    // GVA G=3, batch 2, chunk 64, head-major d_out
-        AccuracyCase{{1, 128, 2, 2, 64, 128, 64}, false, true, false}));  // K != V
+        AccuracyCase{{1, 128, 2, 2, 64, 128, 64}, false, true, false},  // K != V
+        // 320 items, more than the 110 or 130 cores, at Vb = 2 (B*HV*Vt is over the core count), with bf16 gates.
+        AccuracyCase{{5, 64, 2, 32, 64, 64, 32}, true, true, false, kBF16}));
 
 // Heads per chip of the Qwen3.8 TP=4 shape (4 key heads, 12 value heads, K = V = 128) at a sequence the double
 // precision oracle handles in seconds; the full 8192 tokens are covered by the Python test.
@@ -418,29 +433,31 @@ TEST_F(ChunkGatedDeltaRuleBwTest, NeedsClearsOnlyTheRequestedGradients) {
 
 // A program-cache hit must read the new run's buffers and the new scale: the first run's tensors stay alive so the
 // second run's land elsewhere, and `scale` is a runtime argument that the override has to refresh.  A different
-// attribute that is baked into the program (d_final_state present) must miss.
+// attribute that is baked into the program (d_final_state present) must miss.  Every count is read just before the
+// backward, after the uploads and the forward, which add programs of their own (the bf16 d_final upload does).
 TEST_F(ChunkGatedDeltaRuleBwTest, ProgramCacheHitReadsNewBuffersAndScale) {
     auto* device = &ttml::autograd::ctx().get_device();
     const Dims dims{1, 128, 1, 1, 32, 32, 32};  // G == 1: the host-side sum over value heads adds no program
+    const auto entries = [&] { return device->num_program_cache_entries(); };
 
     auto problem_a = make_problem(dims, false, false, /*seed=*/21U);
     const auto dp_a = upload(problem_a, false);
     const auto fw_a = run_forward(dp_a, dims);
     const auto grads_a = run_backward(dp_a, dims, fw_a);
-    const auto entries_after_first = device->num_program_cache_entries();
 
     auto problem_b = make_problem(dims, false, false, /*seed=*/22U);
     const auto dp_b = upload(problem_b, false);
     const auto fw_b = run_forward(dp_b, dims);
     ASSERT_NE(dp_a.q.buffer()->address(), dp_b.q.buffer()->address());
+    const auto before_b = entries();
     const auto grads_b = run_backward(dp_b, dims, fw_b);
-    EXPECT_EQ(device->num_program_cache_entries(), entries_after_first) << "the second run must hit the cache";
+    EXPECT_EQ(entries(), before_b) << "the second run must hit the cache";
     expect_all_gradients_close(reference_vjp(problem_b, default_scale(dims.K)), grads_b, false);
 
     // Same buffers, new scale: still a hit, and the gradients follow the new scale.
     const float scale = 0.25F;
     const auto grads_scaled = run_backward(dp_b, dims, fw_b, scale);
-    EXPECT_EQ(device->num_program_cache_entries(), entries_after_first) << "scale is a runtime argument";
+    EXPECT_EQ(entries(), before_b) << "scale is a runtime argument";
     // h, v_new and A do not depend on the scale (it only multiplies q in the output), so the saved forward is reused.
     expect_all_gradients_close(reference_vjp(problem_b, scale), grads_scaled, false);
 
@@ -448,8 +465,9 @@ TEST_F(ChunkGatedDeltaRuleBwTest, ProgramCacheHitReadsNewBuffersAndScale) {
     auto problem_c = make_problem(dims, false, true, /*seed=*/23U);
     const auto dp_c = upload(problem_c, false);
     const auto fw_c = run_forward(dp_c, dims);
+    const auto before_c = entries();
     run_backward(dp_c, dims, fw_c, std::nullopt, dp_c.d_final);
-    EXPECT_GT(device->num_program_cache_entries(), entries_after_first) << "d_final_state must miss the cache";
+    EXPECT_GT(entries(), before_c) << "d_final_state must miss the cache";
 }
 
 // ---- validation: every case perturbs one thing of otherwise valid (all-zero) inputs ----
