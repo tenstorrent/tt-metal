@@ -27,22 +27,43 @@ CALLS = int(os.environ.get("HY4_FOLD_CALLS", "8"))
 REPEATS = int(os.environ.get("HY4_FOLD_REPEATS", "60"))
 
 
-@galaxy
-@pytest.mark.parametrize("fold", [False, True], ids=["plain", "fold"])
-def test_chain(mesh_device, fold):
-    case = FullCase(mesh_device, chips=[(0, 0)], lane_fold=fold)
+# the rungs of the chain: one chip (the default, as the first job ran it), then meshes with the merge between scan and
+# cut (P1 | scan | merge | cut | P2): select with -k "rung and <name> and fold"
+RUNGS = {
+    "pair": [(0, 0), (0, 1)],
+    "pair_col": [(0, 0), (1, 0)],
+    "col8": [(r, 0) for r in range(8)],
+    "galaxy": None,
+}
+
+
+def chain(mesh_device, fold, chips, where):
+    case = FullCase(mesh_device, chips=chips, lane_fold=fold)
     assert case.a.lane_fold == fold
     if A.is_mock():
         case.compile()
         return
-    run_and_check(case, f"lane fold={fold} one chip", guarded=True)
-    run_and_check(case, f"lane fold={fold} one chip step 2")
+    run_and_check(case, f"lane fold={fold} {where}", guarded=True)
+    run_and_check(case, f"lane fold={fold} {where} step 2")
     r = tracing.traced_ms(mesh_device, case.step, repeats=REPEATS, rounds=3, calls=CALLS)
     steps = CALLS * (2 + 3 * REPEATS)
     status = case.a.status()
     logger.info(
-        f"HY4_G50A lane fold={fold}, one chip, P1 | scan | cut | P2 chained: {steps} traced steps, "
-        f"{r['replay_ms'] * 1e3:.1f} us a step; words after them: {status or 'at rest'}"
+        f"HY4_G50A lane fold={fold}, {where}, P1 | scan |{'' if len(case.scan_coords) == 1 else ' merge |'} cut | P2 "
+        f"chained: {steps} traced steps, {r['replay_ms'] * 1e3:.1f} us a step; words after them: {status or 'at rest'}"
     )
-    run_and_check(case, f"lane fold={fold} one chip after {steps} chained steps", step=False)
+    run_and_check(case, f"lane fold={fold} {where} after {steps} chained steps", step=False)
     assert not status, status
+
+
+@galaxy
+@pytest.mark.parametrize("fold", [False, True], ids=["plain", "fold"])
+def test_chain(mesh_device, fold):
+    chain(mesh_device, fold, [(0, 0)], "one chip")
+
+
+@galaxy
+@pytest.mark.parametrize("fold", [False, True], ids=["plain", "fold"])
+@pytest.mark.parametrize("rung", list(RUNGS))
+def test_rung(mesh_device, rung, fold):
+    chain(mesh_device, fold, RUNGS[rung], rung)
