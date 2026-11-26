@@ -164,6 +164,8 @@ class Scheduler:
         # verify blocks: an engine that has them (max_block > 1, decode_blocks, pass_cost) and a configuration that
         # asks for them; the marginal commits of a block's 2nd, 3rd, 4th row for the layout's rule
         self.block_max = min(cfg.block_max, getattr(engine, "max_block", 1)) if hasattr(engine, "decode_blocks") else 1
+        self._block_max_next = None  # set_block_max: applied by the loop before its next decode pass
+        self._clear_asked = False  # clear_store: applied by the loop when nothing is being served
         self._accept_ge = accept_ge(cfg.accept)
         self._rotate = 0
         self.c = {  # counters
@@ -241,10 +243,33 @@ class Scheduler:
             for req in list(self.wait_kv) + list(self.pfq) + list(self.ready) + [r for r in self.rows if r is not None]:
                 req.emit(None, "error: the device thread stopped")
 
+    def clear_store(self) -> None:
+        """From any thread: forget every stored conversation as soon as no request is being served (a second
+        measurement in the same process starts as the first did: nothing cached, nothing known)."""
+        self._clear_asked = True
+        self._wake.set()
+
+    def _apply_clear(self) -> None:
+        if any(r is not None for r in self.rows) or self.pfq or self.ready or self.wait_kv or self.bench is not None:
+            return  # (requests in flight: when they are done)
+        for conv in list(self.store.conversations.values()):
+            if conv.pins or conv.row is not None:
+                return
+        for key in list(self.store.conversations):
+            self.store.evict(key)
+            self.store.forget(key)
+        self.index = ChainIndex(self.cfg.chunk)
+        self.prompts = {}
+        self._clear_asked = False
+        self._kv_dirty = True
+        self.c["store_clears"] = self.c.get("store_clears", 0) + 1
+
     def _loop(self) -> None:
         while not self._stop:
             self._wake.clear()
             self._take_incoming()
+            if self._clear_asked:
+                self._apply_clear()
             self._drop_cancelled()
             self._admit()
             view = self._view()
@@ -441,7 +466,28 @@ class Scheduler:
         self.rows[row] = None
         req.row = None
 
+    def set_block_max(self, value: int) -> None:
+        """From any thread: verify blocks of up to ``value`` rows from the loop's next decode pass on (1: none; at
+        most what the engine has). The requests in decode keep their place; their drafts are dropped and the tables
+        written again (by the rows of the new layout)."""
+        self._block_max_next = int(value)
+        self._wake.set()
+
+    def _apply_block_max(self) -> None:
+        value, self._block_max_next = self._block_max_next, None
+        limit = getattr(self.engine, "max_block", 1) if hasattr(self.engine, "decode_blocks") else 1
+        value = max(1, min(value, limit))
+        if value == self.block_max:
+            return
+        self.block_max = value
+        for r in self.rows:
+            if r is not None:
+                r.drafts, r.width, r.block_rows = (), 1, (r.row,)
+        self._tables_written = None  # (written before the next pass: by slot, or by the rows of a layout)
+
     def _decode_pass(self) -> None:
+        if self._block_max_next is not None:
+            self._apply_block_max()
         q = self.cfg.row_quantum
         burst = self.cfg.first_burst
         full = all(r is not None for r in self.rows)
@@ -496,7 +542,9 @@ class Scheduler:
             blocks = []
             for r in active:
                 w = max(1, min(r.width, 1 + len(r.drafts), r.max_new - r.generated))
-                blocks.append(Block(r.block_rows[:w], r.next_token, r.n - 1 + r.generated, tuple(r.drafts[: w - 1]), r.width - 1))
+                blocks.append(
+                    Block(r.block_rows[:w], r.next_token, r.n - 1 + r.generated, tuple(r.drafts[: w - 1]), r.width - 1, r.n - 1)
+                )
             results = self.engine.decode_blocks(blocks)
             committed = [res.tokens for res in results]
             for r, b, res in zip(active, blocks, results):

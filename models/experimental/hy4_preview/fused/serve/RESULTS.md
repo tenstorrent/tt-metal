@@ -1068,3 +1068,141 @@ Which combinations still reach 50 (cells within 5 % of 50 are not safe: the simu
 - The engine side still to write when the device has blocks: `BoardEngine.decode_blocks` (block input and drafts
   on the device, the accept walk's result back per conversation, `Block.want` to skip the draft pass) and
   `pass_cost` from measured passes of the built program.
+
+
+## 13. Round five (2026-11-26): verify blocks on the board
+
+### 13.1 The draft form in the engine (`model/prefill_decode_model.py`, `serve/board_engine.py`, `kv_store/copy.py`)
+- `PrefillDecodeModel(pool_frames=, draft_steps=0 | 1 | 2)`: the decode model with the MTP layer, the block input
+  on the device and that many draft steps in the pass's trace (`set_draft_input` inside the range, before the first
+  step and before `make_restore`); `decode_blocks(blocks)`, `max_block`. `BoardEngine.decode_blocks` / `max_block` /
+  `pass_cost` (the measured pass by live rows of `config.py`). The scheduler's `Block` carries `start`, the
+  request's first decode position.
+- The pool's latent frames have one more layer slot (the MTP layer's cache: 79 slots, a frame 13.58 MiB a chip
+  instead of 13.41); a copy between the workbench (78) and the pool moves the stack's 78 and leaves that slot
+  (`KvCopy`: the two stores may differ in layer slots).
+- Two things the trunk's `DecodeModel(mtp=True)` does not do and serving needs; here in a subclass of mine
+  (`PoolDraftModel`), to be moved into `decode_model.py`:
+  1. A prefilled prompt has NO entries of the MTP layer (the stack does not run it), and the trunk's fill reads the
+     selection the backbone's last full-indexer layer left: prompt positions, where the pool's slot 78 holds what
+     the frame's last owner left. Here the fill reads a table of its own with the positions [the request's first
+     decode position, the row's own], host-written before a pass whose draft rows changed (74 KB a chip; 2.3 ms at
+     6 layers), and the steps' tables start at the same position. It goes with sparse_mla's range form
+     (goal50/draft/REQUESTS.md B4a), which needs the start as a page written when a row is bound.
+  2. With shared experts every MoE layer of the Stack is compiled for the shared order; `_load_mtp` asserts the
+     present order. The MTP layer's experts in the shared order: `goal50/engine/r5/prepare_mtp_shared.py` (fused/moe
+     prepare.py format 2), `/mnt/data/zni/hy4/kernel/weights/moe_mtp_shared` (HY4_MTP_SHARED_STREAMS).
+- The restore after a prefill pass: the block input's parameter pages are host-written L1 and are in the registry
+  before the restore is made (11 stored tensors, 39 zeroed ranges at 6 and at 78 layers); nothing of the draft form
+  is host-written L1 per pass (feed=True); the fill's and the steps' tables are DRAM inside the range.
+- DRAM the draft form takes a chip, inside the decode range (mock at 6 layers with and without it: 4,055 against
+  2,442 MiB): **1,613 MiB**: the token table 1,407 MiB, the MTP layer's experts 167, the rest 39. At 78 layers with
+  56 shared layers the decode side takes 8,356 MiB of a 9,244 MiB range (`DRAFT_MB` = 1,700 added to the range).
+  **The token table is on EVERY chip** (a replicated mesh tensor through the model's IN kernel) and only the root
+  reads it, as with the embedding table (1,407 MiB more). To hold it once: either a DRAM allocation on one chip
+  that a mesh program's root kernel may address (a mesh tensor has one address range on every chip: not there
+  today), or the table sharded by token id over the 32 chips (44 MiB a chip, as the head's stream is) with the
+  owning chip sending the row to the root (8 rows of 12 KB a pass on the transport: a kernel pair in the model's IN
+  program). Each table held once gives back 1,363 MiB a chip: 100 pool frames, 0.82 M positions.
+- The pool that is left. With 45 shared layers and the default range: 319 frames -> about 178 (1.46 M positions).
+  Simulator, no blocks, 8 users: 319 frames 19.7 per user and no eviction; 246 frames 17.9 (5 evictions, 76 requests
+  instead of 108); 189 frames 7.0 (15 evictions, 14 requests, the first token after 200 s). So the draft form does
+  not fit beside 45 shared layers: the runs below have **56 shared layers** (1 .. 56), default range: pool 325
+  frames (2.66 M), the prefill pass 993 ms (905 with 45).
+
+### 13.2 Mock and 6 layers (logs g50e_r5_blocks_mock, g50e_r5_blocks_L6; `tests/test_board_engine.py` stage `blocks`)
+The same 18 requests through the Scheduler twice on the real engine (prompts of 300 to 9,000 tokens through the
+stack, second turns of two of them, ten at once; a scheduler and a store of its own each time): one row a
+conversation, then blocks of up to 4 rows (rule short); the block contract asserted on every call (rows disjoint,
+every row of a block bound to the block's frames on the device, no row above the frames, accepted + 1 tokens).
+- Mock (draft_steps=2): 558 tokens in 202 passes without blocks, in 118 with (the mock's ids are all equal:
+  every draft "accepted", 3.42 tokens a pass and request): the walk, the chain, the layouts.
+- **Board, 6 layers, layers 1, 2 shared, first run: passed.** 558 tokens in 202 passes without blocks, in 201 with
+  (937 rows; a 6-layer backbone's drafts: 3 of 356 accepted): **18 of 18 requests equal token for token**; status at
+  rest; store check. The decode call 4.77 ms without blocks, 11.42 ms with (the fill's table 2.34 ms a write and
+  the steps' two tables). 33 prefill passes of 55 ms with the restore behind each.
+
+### 13.3 78 layers through the server (log g50e_serve_r5; runs `serve_runs/g50e_r5*`; one server life 15:12 to 16:14)
+`serve_engine_board.sh` with `draft_steps=2`, shared layers 1 .. 56, `--set block_max=4 block_rule=short
+draft_pass_s=0.005 policy=ratio policy_k=4`; built in 654 s; pool 325 frames; trace region 145 of 256 MB. Driver
+`goal50/engine/r5/serve78_r5.sh`. New in the server: `POST /admin/block_max?value=N` (the widest block from the next
+pass on) and `POST /admin/clear_store` (every conversation forgotten once nothing is served: the second
+measurement starts as the first).
+- Requests with blocks up to 4 (`engine_requests.py`): the 66,530-token prompt **right** ("violet-onyx-9896"), its
+  second turn **right**; 8 at once and 12 at once served, no error; 1,297 tokens in 216 decode passes (289 without
+  blocks in 11.8).
+- The text with blocks against the same requests without (`r5/same_text.py`: 3, 2 and 4 conversations at once, 160
+  tokens each, greedy; one row a conversation, blocks of 2, blocks up to 4): **9 of 9 rounds equal on every
+  request.** Tokens a pass and conversation / the pass on the host:
+
+  | conversations | one row | blocks of 2 | blocks up to 4 |
+  |---|---|---|---|
+  | 2 | 1.000 / 31.7 ms | 1.778 / 37.6 ms | 2.302 / 48.2 ms |
+  | 3 | 1.000 / 32.3 ms | 1.791 / 39.0 ms | 2.051 / 48.8 ms |
+  | 4 | 1.000 / 32.9 ms | 1.773 / 40.2 ms | 1.798 / 42.8 ms (the rows are spent: blocks of 2) |
+
+  Draft 1 accepted 212 of 264, 140 of 177, 279 of 356 (0.79). A conversation alone in blocks of 2: 46 tokens/s;
+  two in blocks of 4: 48; one row: 31. (The plain pass is 32 ms here where it was 38.4 in 11.8: the pass's inputs
+  are on the device since.) A pass with drafts costs 5 to 6 ms more than a plain one with the same rows (the
+  fill's table 4.3, the tail 1.1, the reads); with draft steps 9 to 10 ms more again (their two tables).
+
+### 13.4 The runs of record: AgentX ci, 8 users, on the board, with blocks (M; the store cleared before each)
+**Per user avg / p50 / p90; 50 required.**
+
+| | the board | emulated in 12.4, same settings | no blocks (11.8, an older trunk) |
+|---|---|---|---|
+| blocks of 2 (`g50e_r5_b2`, 15:25 to 15:49) | **29.00 / 31.20 / 40.02** | 29.62 / 29.55 / 43.39 | 18.97 / 19.71 / 24.18 |
+| blocks up to 4 (`g50e_r5_b4`, 15:49 to 16:14) | **27.48 / 26.06 / 40.25** | 38.51 / 33.85 / 71.53 | |
+
+| | blocks of 2 | blocks up to 4 |
+|---|---|---|
+| requests, failed; total tokens/s | 115, 0; 68.2 | 109, 0; 60.9 |
+| TTFT avg / p50 / p90 | 2.57 / 1.51 / 5.12 s | 2.66 / 1.56 / 4.79 s |
+| requests of 1,000 tokens and more; under 200 | 23.0 (10); 31.0 (64) | 25.3 (8); 30.2 (63) |
+| decode pass on the host (whole client run) | 41.74 ms, 4.95 rows, 3.55 conversations | 49.55 ms, 5.80 rows, 3.85 conversations |
+| tokens a pass and conversation | 1.324 | 1.360 |
+| blocks by rows | 1: 37,630; 2: 24,354 | 1: 40,504; 2: 9,388; 3: 2,129; 4: 5,099 |
+| **draft 1 accepted** | 20,084 of 24,354: **0.825** | 13,612 of 16,616: **0.819** |
+| **draft 2 accepted, given 1** | | 4,592 of 6,322: **0.726** |
+| **draft 3 accepted, given 2** | | 2,341 of 3,406: **0.687** |
+| prefill passes; a pass; share of the wall | 710; 993 ms; 48.4 % | 702; 992 ms; 47.8 % |
+| store at the end; evictions | 2.50 of 2.66 M; 0 | 2.49 of 2.66 M; 0 |
+
+The device closed cleanly at 16:14 (no timeout in the server's life of 62 minutes).
+- Acceptance on AgentX's text is the study's "entries of decode rows only" line or better (0.80 / 1.32 / 1.60 for
+  A_1 / A_2 / A_3 there; here 0.82 / 1.41 / 1.82 from the three depths): the synthetic prompts do not hurt it.
+- Blocks of 2 give the emulated figure (29.0 against 29.6) by two differences that cancel: a pass with drafts
+  costs the host 5 ms more than the emulation's 0.63 ms (the fill's selection table, which a prefilled prompt
+  needs until the range form exists), and the plain pass on this trunk is about 4 ms shorter at AgentX's contexts
+  than the 39.5 ms the emulation was calibrated on; the prefill pass is 993 ms instead of 905 (56 shared layers),
+  the first draft accepted 0.825 instead of 0.846.
+- Blocks up to 4 are 11 below the emulated figure and 1.5 below blocks of 2, in this order of size (simulator with
+  the measured parameters, `goal50/engine/r5/sim_board.json`): the draft steps' two selection tables, 8 ms on every
+  pass in which a block wants more than one draft (49.6 against 41.7 ms a pass; without them 33.1 simulated
+  against 29.7 with); the fill's table (without any table 35.6); the chain's form: only a block accepted whole
+  hands on three drafts, any other one, so blocks of 3 and 4 rows are 13 % of the blocks (the emulation handed on
+  three every time: 37.6); the deeper drafts' acceptance (0.73 and 0.69 given the one before, 0.83 and 0.79 in the
+  emulation's histogram). The rule does not know what a third row costs today (it weighs the measured row costs
+  and one draft cost): with the tables it should not deal one.
+- No run without blocks on this trunk: the simulator at this trunk's pass (35.8 ms at 3.55 rows, from the run of
+  blocks of 2) gives 21.7, so blocks of 2 are worth about 7 per user today.
+- With the range form in place (no host table for the fill or the steps), the simulator at the measured
+  acceptance gives 31 with blocks of 2 and 36 with blocks up to 4 on 8 rows (38 on the 16-row program): the pass
+  and the prefill pass are what is left between that and 50 (12.5).
+
+### 13.5 The emulation after the board (`config.py`, `engine.py`, `sim_blocks.py`)
+`chain_whole` (more than one draft only behind a block accepted whole), `step_pass_s` (what a pass with draft
+steps costs more), `accept_hist` (a histogram as a setting). With the board's parameters (pass 35.8 ms at 3.55
+rows, prefill 993 ms, draft 5.2 ms, steps 9.3 ms, the measured acceptance, 325 frames) the simulator gives 28.5 /
+28.4 / 42.4 for blocks of 2 (board 29.00 / 31.20 / 40.02) and 29.7 / 28.9 / 45.6 for blocks up to 4 (board 27.48 /
+26.06 / 40.25).
+
+### 13.6 Not done, and what is needed outside these files
+- Not run: AgentX without blocks on this trunk; the range from use with the draft form; `prefill_first`.
+- `fused/model/decode_model.py`: `PoolDraftModel`'s two points (13.1) belong there: a per-row first position for the
+  fill's and the steps' selection, and the MTP layer's streams in the shared order.
+- `fused/sparse_mla` (the range form, B4a): `start` must be a per-row page written when the row is bound (the
+  request's first decode position), for the fill as well as for the steps: then no host table is left in a pass.
+- `fused/model/ends_fused.py`: the token table and the embedding table held once (13.1).
+- The layout rule: `policy.deal_rows` has one draft cost; a cost for a block's third row (the steps) is in the
+  emulation (`step_pass_s`) and not in the rule.
