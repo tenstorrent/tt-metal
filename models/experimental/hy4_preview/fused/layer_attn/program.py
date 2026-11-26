@@ -825,6 +825,9 @@ class AttnLayer:
             fmt=fmt,
             defines=list(proj_defines)
             + ([("HY4_TIMING", "1")] if timing else [])
+            # (timing: the units' stream and release stamps in their cores' transport stamp words: proj_reader.cpp,
+            # proj_writer.cpp HY4_RD_STAMP; a unit core runs no kernel that stamps there)
+            + ([("HY4_RD_STAMP", f"{self.t.word_address(tp.W_STAMP)}u")] if timing else [])
             + ([("HY4_UNIT_SCALE_ONE", "1")] if self.unit_scale_one else []),
         )
         if self.proj_ring is not None:

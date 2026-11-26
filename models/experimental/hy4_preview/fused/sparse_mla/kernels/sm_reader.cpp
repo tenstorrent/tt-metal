@@ -12,6 +12,9 @@
 // Per chunk with own slabs the converter gets one control page [own slabs]; CTRL_END ends the stream.
 //
 // SM_READ_ONLY (read-rate measurement): the rows are read into the slab buffer and dropped, nothing is handed on.
+// SM_STAMP_R (measurement; the define's value is the L1 address, the same on every reader core, of persistent words):
+// wall clock, low word: 0 this kernel's start, 1 the count row (and the early ids) read, 2 the last row read landed.
+// Words 3 and 7 are sm_mcast.cpp's.
 // SM_ROLE_FROM_ARGS: the S-block index is runtime argument 0 (any set of cores, one converter per S-block).
 
 #include <stdint.h>
@@ -28,6 +31,12 @@
 void kernel_main() {
 #ifdef SM_NOP
     return;
+#endif
+#ifdef SM_STAMP_R
+    volatile tt_l1_ptr uint32_t* stamps_r = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(SM_STAMP_R);
+    stamps_r[0] = get_timestamp_32b();
+    stamps_r[1] = 0;
+    stamps_r[2] = 0;
 #endif
     constexpr uint32_t cb_rows = get_named_compile_time_arg_val("cb_rows");
     constexpr uint32_t cb_scale = get_named_compile_time_arg_val("cb_scale");
@@ -123,6 +132,9 @@ void kernel_main() {
 #endif
 #endif
 
+#ifdef SM_STAMP_R
+    stamps_r[1] = get_timestamp_32b();
+#endif
     sm::for_each_chunk<USERS, GROUPS, CHUNK>(counts, block, [&](uint32_t u, uint32_t c, uint32_t valid) {
         const uint32_t own = sm::own_slabs<NCONV>(sm::ceil_div(valid, sm::TILE_ROWS), conv);
         if (own == 0) {
@@ -174,6 +186,9 @@ void kernel_main() {
                 noc_async_read_one_packet(src, dst + r * STRIDE, STRIDE);
             }
             noc_async_read_barrier();
+#ifdef SM_STAMP_R
+            stamps_r[2] = get_timestamp_32b();
+#endif
 #ifndef SM_READ_ONLY
             volatile tt_l1_ptr uint32_t* packed = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst);
             volatile tt_l1_ptr uint32_t* scales =

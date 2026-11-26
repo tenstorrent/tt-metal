@@ -367,7 +367,9 @@ class SparseMla:
             return [("SM_COUNTS", f"{at}u")], [int(counts)]
         return [], []
 
-    def _reader_kernels(self, kv, sel, layer, fidelity=ttnn.MathFidelity.LoFi, defines=(), ranges=None, counts=None):
+    def _reader_kernels(
+        self, kv, sel, layer, fidelity=ttnn.MathFidelity.LoFi, defines=(), ranges=None, counts=None, stamp=()
+    ):
         """The row reader and the converter on every reader core. ``fidelity`` is the converter's scale multiply:
         a power-of-two scale times a 4-bit significand is exact at any fidelity (tests/test_read_rows.py)."""
         named = self._reader_named()
@@ -383,7 +385,10 @@ class SparseMla:
                 core_ranges=self.readers,
                 compile_time_args=list(ttnn.TensorAccessorArgs(sel).get_compile_time_args()),
                 named_compile_time_args=named,
-                defines=list(defines) + ([("SM_FRAMES", "1")] if self.geometry is not None else []) + form_defines,
+                defines=list(defines)
+                + ([("SM_FRAMES", "1")] if self.geometry is not None else [])
+                + form_defines
+                + list(stamp),
                 common_runtime_args=[kv.buffer_address(), sel.buffer_address(), layer] + form_args,
                 config=_dm(ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.NOC_1),
                 **({"compiler_include_paths": [KV_STORE_KERNELS]} if self.geometry is not None else {}),
@@ -661,6 +666,9 @@ class SparseMla:
             io_defines += [("SM_LAYER", "1")] + ([("SM_LAYER_OUT", "1")] if layer_io.keep_out else [])
             if layer_io.stamps is not None:
                 io_defines += [("SM_STAMP", f"{layer_io.stamps}u")]
+                # (HY4_SM_STAMP_LAST_GO=1: stamp 1 is the LAST source's go of the early query assembly, not the first)
+                if os.environ.get("HY4_SM_STAMP_LAST_GO") == "1":
+                    io_defines += [("SM_STAMP_LAST_GO", "1")]
             if layer_io.early:
                 assert not layer_rows, "the early query assembly: 8 token rows"
                 io_defines += [("SM_LAYER_EARLY", "1")]
@@ -678,15 +686,20 @@ class SparseMla:
         k_defines, k_args = self._selection_form(ranges, counts, 1 + len(self.coords))
         io_form_defines, io_form_args = self._selection_form(ranges, counts, len(io_rt))
         io_defines, io_rt = io_defines + io_form_defines, io_rt + io_form_args
+        # (measurement: the reader cores' stamps, kernels/sm_reader.cpp and sm_mcast.cpp SM_STAMP_R, in the same words
+        # of their cores as the attention cores' io stamps)
+        stamp_r = (
+            [("SM_STAMP_R", f"{layer_io.stamps}u")] if layer_io is not None and layer_io.stamps is not None else []
+        )
         kernels = self._reader_kernels(
-            kv, sel, layer, fidelity=convert_fidelity, defines=defines, ranges=ranges, counts=counts
+            kv, sel, layer, fidelity=convert_fidelity, defines=defines, ranges=ranges, counts=counts, stamp=stamp_r
         ) + [
             ttnn.KernelDescriptor(
                 kernel_source=KERNEL_DIR + "sm_mcast.cpp",
                 core_ranges=self.readers,
                 compile_time_args=sel_ct,
                 named_compile_time_args=named_r,
-                defines=list(defines) + self.mcast_defines + k_defines,
+                defines=list(defines) + self.mcast_defines + k_defines + stamp_r,
                 common_runtime_args=[sel.buffer_address()] + self.coords + k_args,
                 config=_dm(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.NOC_0),
             ),

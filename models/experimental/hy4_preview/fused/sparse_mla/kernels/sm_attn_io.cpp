@@ -31,8 +31,8 @@
 // are read after the last landing; it takes the four bits off the word when it has all. The bounded wait as
 // before: when it runs out the pieces still missing are read as the landing holds them (status flag 32).
 // SM_STAMP (measurement; the define's value is the L1 address, the same on every core, of 4 persistent words):
-// wall clock, low word: 0 this kernel's start, 1 the go for the queries seen, 2 the pages' pieces all landed, 3 the
-// core's final partial counted.
+// wall clock, low word: 0 this kernel's start, 1 the go for the queries seen (SM_LAYER_EARLY: the first source's;
+// with SM_STAMP_LAST_GO the last source's), 2 the pages' pieces all landed, 3 the core's final partial counted.
 
 #include <stdint.h>
 
@@ -286,9 +286,13 @@ void kernel_main() {
                 for (uint32_t j = 0; seen != 0 && j < SOURCES; ++j) {
                     if ((seen >> j) & 1u) {
 #ifdef SM_STAMP
+#ifdef SM_STAMP_LAST_GO
+                        stamps[1] = get_timestamp_32b();  // (every source's go: the last one's stays)
+#else
                         if (got == 0) {
                             stamps[1] = get_timestamp_32b();  // (the first source's go)
                         }
+#endif
 #endif
                         read_source(j);
                         got |= 1u << j;

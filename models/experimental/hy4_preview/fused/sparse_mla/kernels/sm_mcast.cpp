@@ -18,6 +18,10 @@
 // launch time each on these cores (tests/test_latency.py test_launch_shapes). They are zero between launches:
 // whoever waits on one sets it back to zero when it has seen every increment.
 
+//
+// SM_STAMP_R (measurement, as sm_reader.cpp's: the address of persistent words of this core): wall clock, low word:
+// 3 this core's first converted slab is there, 7 its last chunk's slabs have landed on the attention cores.
+
 #include <stdint.h>
 
 #include "api/dataflow/dataflow_api.h"
@@ -27,6 +31,11 @@
 void kernel_main() {
 #ifdef SM_NOP
     return;
+#endif
+#ifdef SM_STAMP_R
+    volatile tt_l1_ptr uint32_t* stamps_r = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(SM_STAMP_R);
+    stamps_r[3] = 0;
+    stamps_r[7] = 0;
 #endif
     constexpr uint32_t cb_k = get_named_compile_time_arg_val("cb_k");
     constexpr uint32_t cb_kout = get_named_compile_time_arg_val("cb_kout");
@@ -91,6 +100,11 @@ void kernel_main() {
         for (uint32_t i = 0; i < own; ++i) {
             cb_wait_front(cb_kout, DHt);
             const uint32_t src = get_read_ptr(cb_kout);
+#ifdef SM_STAMP_R
+            if (stamps_r[3] == 0) {
+                stamps_r[3] = get_timestamp_32b();
+            }
+#endif
 #ifdef SM_MCAST_TIMING
             if (i == 0) {
                 tm[0] = get_timestamp_32b();
@@ -117,6 +131,11 @@ void kernel_main() {
         tm[1] = get_timestamp_32b();
 #endif
         noc_async_write_barrier();  // every slab has landed before the receivers are told
+#ifdef SM_STAMP_R
+        if (own) {
+            stamps_r[7] = get_timestamp_32b();
+        }
+#endif
 #ifdef SM_MCAST_TIMING
         tm[2] = get_timestamp_32b();
 #endif

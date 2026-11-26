@@ -19,6 +19,10 @@
 //   caller whose chip reads something more urgent from DRAM at the program's start holds the units' streams back
 //   (fused/layer_attn: the root chip's site fetches fn^T while its units would fill their rings).
 // compile-time args: [cb_w, n_blocks, block_tiles, block_bytes, n_pk, ring_blocks, extra_in_flight]
+//
+// HY4_RD_STAMP (measurement; the define's value is the L1 address, the same on every unit core, of 4 persistent
+// words): wall clock, low word: 0 the stream's first read issued (after the hold), 1 its last block pushed (every
+// read landed; a stream that stopped: the stop). Words 2, 3 are proj_writer.cpp's.
 
 #include <stdint.h>
 
@@ -68,6 +72,9 @@ void kernel_main() {
     static_assert(pkt * n_pk == block_bytes && pkt <= NOC_MAX_BURST_SIZE, "a block is n_pk equal packets");
     static_assert(ring_blocks >= extra_in_flight + 2 && ring_blocks <= 15, "ring size (one transaction id per block)");
 
+#ifdef HY4_RD_STAMP
+    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(HY4_RD_STAMP)[0] = get_timestamp_32b();
+#endif
     const uint32_t cb_base = get_write_ptr(cb_w);  // the ring's first block (nothing reserved yet)
     const uint32_t cb_end = cb_base + ring_blocks * block_bytes;
     const uint64_t w_base = get_noc_addr_from_bank_id<true>(bank_id, w_addr);
@@ -119,4 +126,7 @@ void kernel_main() {
         trid_to_wait = trid_to_wait == ring_blocks ? 1 : trid_to_wait + 1;
         --in_flight;
     }
+#ifdef HY4_RD_STAMP
+    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(HY4_RD_STAMP)[1] = get_timestamp_32b();
+#endif
 }
