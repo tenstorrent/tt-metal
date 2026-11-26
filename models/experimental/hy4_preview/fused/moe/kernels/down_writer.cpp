@@ -12,6 +12,9 @@
 //    buffer in the hub's L1; then the hub's semaphore SEM_OUT is incremented. With an empty union the tiles are
 //    zeros.
 //
+// With HY4_DOWN_SHARED (layout.py order "shared") the core's columns are every 8th one, bank + 8 * (index * cols + c):
+// its tiles go out one by one.
+//
 // The core's bank and index are its sync words (moe_common.hpp CFG_*).
 // compile-time args: [cb_meta, cb_ctl, cb_act, cb_out, P, cols, hub_x, hub_y, NF, out_addr, status_addr, cols_per_bank]
 
@@ -28,11 +31,17 @@ void kernel_main() {
 #endif
     constexpr uint32_t out_addr = get_compile_time_arg_val(9);
     constexpr uint32_t status_addr = get_compile_time_arg_val(10);
-    constexpr uint32_t cols_per_bank = get_compile_time_arg_val(11);
+    [[maybe_unused]] constexpr uint32_t cols_per_bank = get_compile_time_arg_val(11);
     invalidate_l1_cache();
     // this core's first output tile: its bank's columns, then its index among the bank's down cores
+#ifdef HY4_DOWN_SHARED
+    constexpr uint32_t col_step = 8;  // DRAM banks: the bank's columns are bank, bank + 8, ..
+    const uint32_t col0 =
+        hy4moe::cfg(hy4moe::CFG_BANK) + col_step * hy4moe::cfg(hy4moe::CFG_INDEX) * get_compile_time_arg_val(5);
+#else
     const uint32_t col0 =
         hy4moe::cfg(hy4moe::CFG_BANK) * cols_per_bank + hy4moe::cfg(hy4moe::CFG_INDEX) * get_compile_time_arg_val(5);
+#endif
     const bool idle = hy4moe::cfg(hy4moe::CFG_INDEX) == hy4moe::CFG_IDLE;  // no columns: nothing to do
 
     constexpr uint32_t cb_meta = get_compile_time_arg_val(0);
@@ -150,11 +159,27 @@ void kernel_main() {
         }
     }
     // (bounded NOC waits: a core that cannot send reports it and ends)
+#ifdef HY4_DOWN_SHARED
+    bool send_failed = false;
+    for (uint32_t c = 0; c < cols && !send_failed; ++c) {  // tile c is output column col0 + 8 c
+        send_failed = !hy4moe::write_buf_free();
+        if (!send_failed) {
+            noc_async_write(
+                src + c * hy4moe::ROW_TILE_BYTES,
+                out_noc + c * col_step * hy4moe::ROW_TILE_BYTES,
+                hy4moe::ROW_TILE_BYTES);
+        }
+    }
+    if (!send_failed) {
+        send_failed = !hy4moe::writes_flushed() || !hy4moe::atomic_buf_free();
+    }
+#else
     bool send_failed = !hy4moe::write_buf_free();
     if (!send_failed) {
         noc_async_write(src, out_noc, cols * hy4moe::ROW_TILE_BYTES);
         send_failed = !hy4moe::writes_flushed() || !hy4moe::atomic_buf_free();
     }
+#endif
     if (U > 0) {
         cb_pop_front(cb_out, cols);
     }

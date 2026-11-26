@@ -44,6 +44,11 @@ LAYER = int(os.environ.get("HY4_SHARE_LAYER", "1"))
 SHARED = os.environ.get("HY4_SHARED_STREAMS", "/mnt/data/zni/hy4/kernel/goal50/share/moe_shared")
 DUMP = Path(os.environ.get("HY4_SHARE_DUMP", "/mnt/data/zni/hy4/kernel/goal50/share/dump"))
 ROUTED = 64
+ORDER_DEFINES = {
+    "paired": [],
+    "shared": [("HY4_GATE_UP_SHARED", "1")],
+    "shared_all": [("HY4_GATE_UP_SHARED", "1"), ("HY4_DOWN_SHARED", "1")],
+}
 
 
 def dram_free(mesh_device):
@@ -114,19 +119,24 @@ def prefill_op_on_views(mesh_device, w_gate_up, w_down, layer, chips=(0, 6, 31),
 
 @galaxy
 @pytest.mark.parametrize("rung", list(RUNGS))
-@pytest.mark.parametrize("order", ["shared", "paired"])
+@pytest.mark.parametrize("order", ["shared", "paired", "shared_all"])
 def test_decode_shared(mesh_device, order, rung):
+    """order shared: gate | up in the shared order; shared_all: the down stream as well (HY4_DOWN_SHARED: decode
+    reads BOTH shared tensors, no stream of its own); paired: the present order."""
     layer = LAYER
     hf = golden_layer(layer)
     w = Weights(layer)
-    shared = order == "shared"
+    shared = order != "paired"
     free0 = dram_free(mesh_device)
     if shared:
         tensors = prepare.load_shared(mesh_device, SHARED, layer, GROUPED, kinds=("gate_up", "down"))
         free1 = dram_free(mesh_device)
         w_gate_up = tensors["gate_up"]
-        _, w_down = load_streams(mesh_device, layer, split=GROUPED)  # (decode's own down: format 1)
-        ttnn.deallocate(_)
+        if order == "shared_all":
+            w_down = tensors["down"]
+        else:
+            _, w_down = load_streams(mesh_device, layer, split=GROUPED)  # (decode's own down: format 1)
+            ttnn.deallocate(_)
     else:
         w_gate_up, w_down = load_streams(mesh_device, layer, split=GROUPED)
     if free0 is not None and shared:
@@ -140,7 +150,7 @@ def test_decode_shared(mesh_device, order, rung):
         chips=RUNGS[rung],
         wait_limit=FIRST_WAIT,
         split=GROUPED,
-        moe_defines=[("HY4_GATE_UP_SHARED", "1")] if shared else [],
+        moe_defines=ORDER_DEFINES[order],
         **ARENA,
     )
     mlp.set_layer(layer, [w.site], 0, w.gamma, w.router_w, w.router_b, streams=(w_gate_up, w_down))
@@ -158,13 +168,85 @@ def test_decode_shared(mesh_device, order, rung):
     f = mlp.read_root()["f"]
     DUMP.mkdir(parents=True, exist_ok=True)
     torch.save(f, DUMP / f"f_L{layer}_{rung}_{order}.pt")
-    other = DUMP / f"f_L{layer}_{rung}_{'paired' if shared else 'shared'}.pt"
-    if other.is_file():
-        o = torch.load(other)
-        logger.info(
-            f"HY4_G50S decode MLP half {rung} L{layer}: F of the shared order against F of the present order: "
-            f"{int((o != f).sum())} of {f.numel()} elements differ, max {(o - f).abs().max().item():.3e}"
-        )
-        assert torch.equal(o, f), "the two orders hold the same tiles"
+    for name in ORDER_DEFINES:
+        other = DUMP / f"f_L{layer}_{rung}_{name}.pt"
+        if name != order and other.is_file():
+            o = torch.load(other)
+            logger.info(
+                f"HY4_G50S decode MLP half {rung} L{layer}: F of order {order} against F of order {name}: "
+                f"{int((o != f).sum())} of {f.numel()} elements differ, max {(o - f).abs().max().item():.3e}"
+            )
+            assert torch.equal(o, f), "the orders hold the same tiles"
     if shared and RUNGS[rung] is None:
         prefill_op_on_views(mesh_device, w_gate_up, tensors["down"], layer)
+
+
+@galaxy
+def test_shared_layers(mesh_device):
+    """fused/moe/shared.py: the tensors of a list of layers from the format-2 files, each once, and the registry the
+    prefill stack's block builder reads."""
+    from models.demos.deepseek_v3_d_p.tt.hy4 import shared_experts as stack
+    from models.experimental.hy4_preview.fused.moe import shared as SH
+
+    free0 = dram_free(mesh_device)
+    layers = SH.SharedLayers(mesh_device, [LAYER], root=SHARED)
+    assert LAYER in layers and stack.registered(LAYER) is None
+    layers.register()
+    t = stack.registered(LAYER)
+    assert t is not None and t.gate_up is layers.gate_up(LAYER) and t.down is layers.down(LAYER) and t.routed == ROUTED
+    gate, up, down = t.views(L.HIDDEN)
+    stride = 2 * L.HIDDEN // 32 * 576
+    assert gate[5].buffer_address() == t.gate_up.buffer_address() + 5 * stride
+    assert up[5].buffer_address() == t.gate_up.buffer_address() + 5 * stride + stride // 2
+    if free0 is not None:
+        used = free0 - dram_free(mesh_device)
+        logger.info(
+            f"HY4_G50S SharedLayers([{LAYER}]): {used / 1e6:.1f} MB of DRAM a chip ({layers.bytes_per_chip() / 1e6:.1f} "
+            f"MB by its shapes); 3 x {ROUTED} views, no allocation"
+        )
+        assert used == layers.bytes_per_chip()
+    layers.close()
+    assert stack.registered(LAYER) is None
+
+
+@galaxy
+@pytest.mark.parametrize("order", list(ORDER_DEFINES))
+def test_decode_shared_latency(mesh_device, order):
+    """The MLP half on the 32 chips as layer_mlp/tests/test_split.py test_latency times it (zero expert weights, the
+    crafted router replaying recorded picks, 8 calls per trace), with the streams of each order: what the shared
+    orders cost a decode layer. One job runs the three orders one after the other."""
+    from models.experimental.hy4_preview.fused.common import tracing
+    from models.experimental.hy4_preview.fused.layer_mlp.program import E, HIDDEN
+    from models.experimental.hy4_preview.fused.layer_mlp.tests.test_mlp_layer import site_params
+    from models.experimental.hy4_preview.fused.layer_mlp.tests.test_split import crafted_streams, recorded_cases, zero_streams
+
+    mlp = MlpLayer(mesh_device, split=GROUPED, wait_limit=FIRST_WAIT, moe_defines=ORDER_DEFINES[order], **ARENA)
+    if is_mock():
+        streams = tuple(L.to_device_stream(mesh_device, torch.zeros(64, 256)) for _ in range(2))
+    else:
+        w_gate_up, w_down = zero_streams(mesh_device, GROUPED)  # (zeros: either order of gate | up)
+        if order == "shared_all":
+            ttnn.deallocate(w_down)
+            w_down = L.to_device_shared(mesh_device, torch.zeros(66 * 256, L.HIDDEN))
+        streams = (w_gate_up, w_down)
+    mlp.set_layer(1, [site_params(1)], 0, torch.ones(HIDDEN), torch.eye(E, HIDDEN), torch.zeros(E), streams=streams)
+    if is_mock():
+        mlp.run(post=True)
+        return
+    out = {}
+    for U, (picks, groups, where, standing) in dict(recorded_cases()).items():
+        U = len({e for row in picks for e in row})
+        mlp.set_streams(crafted_streams(picks))
+        mlp.set_f(torch.zeros(L.ROWS, HIDDEN))
+        ttnn.synchronize_device(mesh_device)
+        run = lambda: mlp.run(post=True)
+        run()
+        ttnn.synchronize_device(mesh_device)
+        status = mlp.status()
+        assert not status, f"U={U}: words not at rest: {status}"
+        ids = mlp.read_chip(mlp.topo.root)["ids"]
+        assert all(sorted(ids[r].tolist()) == sorted(picks[r]) for r in range(L.ROWS)), f"U={U}: picks {ids.tolist()}"
+        best = min(tracing.traced_ms(mesh_device, run, calls=8)["replay_ms"] * 1e3 for _ in range(3))
+        assert not mlp.status()
+        out[f"U={U} groups {groups}"] = round(best, 1)
+    logger.info(f"HY4_G50S decode MLP half latency, order {order}, us per call (8 calls per trace, min of 3 traces): {out}")
