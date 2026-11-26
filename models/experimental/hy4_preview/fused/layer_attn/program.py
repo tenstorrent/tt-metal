@@ -547,6 +547,9 @@ class AttnLayer:
         key_dry=False,
         index_query=False,
         fixed_order=False,
+        proj_ring=None,
+        unit_scale_one=None,
+        site_kw=None,
     ):
         """parse_only: every chip's sender is built parse-only (layer_common Sender(parse_page=...)): it writes its
         argument table as it read it to arena offset A_PARSE on the sender core and sends nothing; ``parsed`` then
@@ -656,7 +659,8 @@ class AttnLayer:
 
         self.cfg = IHCConfig(dim=HIDDEN)
         if host is None:
-            self.site = IhcSite(mesh_device, self.cfg, f_dtype=ttnn.bfloat16, **SITE)
+            # (site_kw: further IhcSite arguments, e.g. fetch2=True)
+            self.site = IhcSite(mesh_device, self.cfg, f_dtype=ttnn.bfloat16, **SITE, **(site_kw or {}))
             self.xn = self.site.empty_rows(ttnn.bfloat16)
             self.y = self.site.empty_rows(ttnn.float32)
             self.site_f = self.site.empty_rows(ttnn.bfloat16)  # the site's own F rows (8 rows)
@@ -691,6 +695,7 @@ class AttnLayer:
                     coef=view("coef", f32),
                     stat=view("stat", f32),
                     **SITE2,
+                    **(site_kw or {}),
                 )
             # F at 16 rows is twice the site's row tensor (the site at 16 rows is rung (c)): a buffer of its own on
             # the site's cores, a core's share of the payload each, in the reduce's order
@@ -701,7 +706,27 @@ class AttnLayer:
         self.gamma = self.table = None
         self.site_index = 0
 
-        self.proj_kw = dict(fmt=fmt, defines=list(proj_defines) + ([("HY4_TIMING", "1")] if timing else []))
+        # proj_ring: the projection units' weight ring (fused/projections ProjProgram(ring=)): "all" = every unit
+        # holds its whole stream before its release (the units wait for a cross-chip step that takes longer than the
+        # stream); None: the environment's HY4_ATTN_RING ("all" or "3": the piece's default ring of 3 blocks).
+        # unit_scale_one: the units' constant page is built before the release (proj_writer.cpp HY4_UNIT_SCALE_ONE:
+        # the three hubs here always give a row scale of 1); None: on unless HY4_ATTN_SCALE_ONE=0.
+        import os
+
+        if proj_ring is None:
+            proj_ring = os.environ.get("HY4_ATTN_RING", "3")
+        self.proj_ring = "all" if proj_ring == "all" else None
+        if unit_scale_one is None:
+            unit_scale_one = os.environ.get("HY4_ATTN_SCALE_ONE", "1") != "0"
+        self.unit_scale_one = bool(unit_scale_one)
+        self.proj_kw = dict(
+            fmt=fmt,
+            defines=list(proj_defines)
+            + ([("HY4_TIMING", "1")] if timing else [])
+            + ([("HY4_UNIT_SCALE_ONE", "1")] if self.unit_scale_one else []),
+        )
+        if self.proj_ring is not None:
+            self.proj_kw["ring"] = self.proj_ring
         if fidelity != "custom_mm":
             self.proj_kw["fidelity"] = fidelity
         self.pre = self.query = self.post = None

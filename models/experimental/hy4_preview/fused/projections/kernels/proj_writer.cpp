@@ -15,6 +15,11 @@
 //    written when the word equals their number), or by multicast to every core's activation buffer (then the group's
 //    counter is incremented by multicast). A statistic tile (FIN_STAT) goes to the hub's statistic buffer.
 //
+// HY4_UNIT_SCALE_ONE (a define; fused/layer_attn sets it: its hubs give every unit a row scale of 1, the input
+// arrives normalised): the constant page is built BEFORE the wait for the release, with 1.0 for the scales and zero
+// lanes, so that after the release only the 64 lane sums of a FIN_NORM / FIN_NORM_ROPE unit are copied (the page's
+// 512 word stores are otherwise between the release and the unit's matmul: about 3 us).
+//
 // Every wait on another core and on the NOC is bounded (proj_dm.hpp): a unit that times out reports in the hub's
 // status words and carries on with what it has, so the program always ends.
 //
@@ -70,6 +75,27 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* go = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(go_addr);
     volatile tt_l1_ptr uint32_t* ctr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta_l1 + hy4proj::META_CTR);
 
+#ifdef HY4_UNIT_SCALE_ONE
+    constexpr bool has_lanes = fin == hy4proj::FIN_NORM || fin == hy4proj::FIN_NORM_ROPE;
+    if constexpr (has_const) {
+        volatile tt_l1_ptr uint32_t* page = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_sc));
+#if ROWS == 8
+        for (uint32_t i = 0; i < ROWS * 16; ++i) {
+            page[i] = 0x3F800000u;  // 1.0f: face 0 row r = scale[r]
+        }
+        for (uint32_t i = ROWS * 16; i < 2 * ROWS * 16; ++i) {
+            page[i] = 0;  // rows 8 + r: the lane sums (below, for the units that read them)
+        }
+#else
+        for (uint32_t i = 0; i < ROWS * 16; ++i) {
+            page[i] = 0x3F800000u;
+        }
+        for (uint32_t i = 0; i < ROWS * 16; ++i) {
+            page[512 + i] = 0;
+        }
+#endif
+    }
+#endif
     const bool released = hy4proj::wait_ge(go, 1);
     if (released) {
         go[0] = 0;  // consumed: the word is zero again for the next run
@@ -86,6 +112,25 @@ void kernel_main() {
     const uint32_t t0 = hy4proj::now();
 #endif
 
+#ifdef HY4_UNIT_SCALE_ONE
+    if constexpr (has_const) {
+        if constexpr (has_lanes) {
+            volatile tt_l1_ptr uint32_t* page = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_sc));
+            volatile tt_l1_ptr uint32_t* lanes =
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta_l1 + hy4proj::PARAM_LANES);
+            for (uint32_t r = 0; r < ROWS; ++r) {
+                for (uint32_t l = 0; l < hy4proj::LANES; ++l) {
+#if ROWS == 8
+                    page[(8 + r) * 16 + 2 * l] = lanes[r * hy4proj::LANES + l];
+#else
+                    page[512 + r * 16 + 2 * l] = lanes[r * hy4proj::LANES + l];
+#endif
+                }
+            }
+        }
+        cb_push_back(cb_sc, 1);
+    }
+#else
     if constexpr (has_const) {
         // FP32 [32, 32] page: face 0 row r = scale[r] on all 16 columns; row 8 + r = the lane sums of token row r on
         // the even columns
@@ -115,6 +160,7 @@ void kernel_main() {
         }
         cb_push_back(cb_sc, 1);
     }
+#endif
 
     bool timed_out = false;
     if (wait_idx != hy4proj::NO_WAIT) {

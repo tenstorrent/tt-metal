@@ -4,14 +4,17 @@
 // The hub of the query group in program P1 of the attention half (fused/layer_attn/program.py): the projections
 // piece's hub (proj_hub.cpp, included as it is) between the small all-gather Xa and the all-to-all X3.
 //
+//   0. before any wait (nothing of it needs Xa): the RoPE tiles of the rows' positions (cos | sin, a host-written
+//      tensor on this core) go behind q_a in the x buffer (Xa lands on the tiles before them); the row scales of the
+//      parameter page are 1; the piece's hub prepares (hy4_proj_hub_prepare: its status words, the copy of the
+//      parameter page into the page it multicasts).
 //   1. wait (bounded) until every chip's two q_a tiles are in this core's x buffer (word A_QA, counted by the
 //      chips' senders) and every chip's statistic tile is in the lane landing (A_LANES); take the counts off.
 //   2. the lane landing goes to this core's compute kernel (attn_lane_sum.cpp), which adds the chips' tiles in
-//      Float32; the 8 x 8 lane sums of the result go into the parameter page (the query units take
-//      rsqrt(sum / 2048 + eps) of them), the row scales are 1.
-//   3. the RoPE tiles of the rows' positions (cos | sin, a host-written tensor on this core) go behind q_a in the x
-//      buffer.
-//   4. the piece's hub: x and the parameter page to the group's cores, release.
+//      Float32; the 8 x 8 lane sums of the result go into the page the hub multicasts (the query units take
+//      rsqrt(sum / 2048 + eps) of them).
+//   4. the piece's hub: x and the page to the group's cores, release (hy4_proj_hub_send). The lane sums then go
+//      into the parameter page as well (what a host reads; nothing on the chip does).
 //   5. wait (bounded) for the output units; X3: the absorbed queries of the chip's 2 heads go to the sender core,
 //      then the op's ready bit.
 // A wait that runs out leaves its code in this core's status word and the kernel carries on, so the program ends.
@@ -55,6 +58,20 @@ void kernel_main() {
     hy4l::stamp(0);
     volatile tt_l1_ptr uint32_t* runs = hy4a::word(hy4a::A_RUNS);
     runs[0] = runs[0] + 1;
+    volatile tt_l1_ptr uint32_t* meta_host = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta_in);
+    meta_host[0] = 1;
+    for (uint32_t r = 0; r < ROWS; ++r) {
+        meta_host[hy4proj::PARAM_SCALE / 4 + r] = 0x3F800000u;  // 1.0f
+    }
+    {
+        volatile tt_l1_ptr uint32_t* src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rope_addr);
+        volatile tt_l1_ptr uint32_t* dst =
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(x_addr + rope_tile * hy4proj::ROW_TILE_BYTES);
+        for (uint32_t i = 0; i < 2 * hy4proj::ROW_TILE_BYTES / 4; ++i) {
+            dst[i] = src[i];
+        }
+    }
+    hy4_proj_hub_prepare();
     if (hy4a::wait_word(hy4a::A_QA, chips, hy4a::ST_QA)) {
         hy4a::take_word(hy4a::A_QA, chips);
     }
@@ -66,29 +83,24 @@ void kernel_main() {
     cb_reserve_back(cb_land, land_pages);
     cb_push_back(cb_land, land_pages);
     cb_wait_front(cb_sum, 1);
+    // the sum is a Float32 [32, 32] tile whose first face holds the chips' [8, 16] face 0: row r, even columns
+    volatile tt_l1_ptr uint32_t* sum = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_sum));
     {
-        // the sum is a Float32 [32, 32] tile whose first face holds the chips' [8, 16] face 0: row r, even columns
-        volatile tt_l1_ptr uint32_t* sum = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_sum));
-        volatile tt_l1_ptr uint32_t* meta = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta_in);
-        meta[0] = 1;
+        volatile tt_l1_ptr uint32_t* meta = hy4_proj_hub_meta();
         for (uint32_t r = 0; r < ROWS; ++r) {
-            meta[hy4proj::PARAM_SCALE / 4 + r] = 0x3F800000u;  // 1.0f
             for (uint32_t l = 0; l < hy4proj::LANES; ++l) {
                 meta[hy4proj::PARAM_LANES / 4 + r * hy4proj::LANES + l] = sum[r * 16 + 2 * l];
             }
         }
     }
-    cb_pop_front(cb_sum, 1);
-    {
-        volatile tt_l1_ptr uint32_t* src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rope_addr);
-        volatile tt_l1_ptr uint32_t* dst =
-            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(x_addr + rope_tile * hy4proj::ROW_TILE_BYTES);
-        for (uint32_t i = 0; i < 2 * hy4proj::ROW_TILE_BYTES / 4; ++i) {
-            dst[i] = src[i];
+    hy4l::stamp(2);
+    hy4_proj_hub_send();
+    for (uint32_t r = 0; r < ROWS; ++r) {
+        for (uint32_t l = 0; l < hy4proj::LANES; ++l) {
+            meta_host[hy4proj::PARAM_LANES / 4 + r * hy4proj::LANES + l] = sum[r * 16 + 2 * l];
         }
     }
-    hy4l::stamp(2);
-    hy4_proj_hub_main();
+    cb_pop_front(cb_sum, 1);
     hy4l::wait_address(done_addr, n_out, hy4a::ST_UNITS);
     hy4l::stamp(3);
 
