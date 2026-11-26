@@ -36,6 +36,7 @@ def test_defaults_without_any_variable():
         "multicore_router": True,
         "fused_shared_expert": True,
         "fused_hc": True,
+        "fused_hc_prefill": False,
         "moe_decode_l1": True,
         "moe_decode_glue": True,
         "fused_projections": True,
@@ -65,6 +66,7 @@ def test_defaults_without_any_variable():
         (rc.MULTICORE_ROUTER_ENV, "multicore_router"),
         (rc.FUSED_SHARED_EXPERT_ENV, "fused_shared_expert"),
         (rc.FUSED_HC_ENV, "fused_hc"),
+        (rc.FUSED_HC_PREFILL_ENV, "fused_hc_prefill"),
         (rc.MOE_DECODE_L1_ENV, "moe_decode_l1"),
         (rc.MOE_DECODE_GLUE_ENV, "moe_decode_glue"),
         (rc.FUSED_PROJ_ENV, "fused_projections"),
@@ -312,7 +314,7 @@ def _layer(linear, decode_fused=False, ple=None, kv_dtype=None, sparse_prefill=F
         if linear
         else SimpleNamespace(kv_dtype=kv_dtype)
     )
-    hc = SimpleNamespace(fused=False)
+    hc = SimpleNamespace(fused=False, fused_prefill=False)
     moe = SimpleNamespace(cfg=cfg, router_path=ROUTER_TOPK)
     return SimpleNamespace(is_linear=linear, attention=attention, moe=moe, ple=ple, attn_hc=hc, mlp_hc=hc)
 
@@ -358,6 +360,7 @@ def test_active_config_reads_the_built_model(monkeypatch):
         "router": "topk",
         "fused_shared_expert": "off",
         "fused_hc": "off",
+        "fused_hc_prefill": "off",
         "moe_decode_l1": "off",
         "moe_decode_glue": "off",
         "fused_projections": "off",

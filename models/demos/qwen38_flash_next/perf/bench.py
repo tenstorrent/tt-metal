@@ -240,6 +240,7 @@ class Runner:
         self.osl = osl
         self.device_tokens = device_tokens  # decode steps pick greedy tokens on device (no logits readback)
         self.sampling = sampling  # UserParams: decode steps sample (generator.decode_forward(sampling=...))
+        self.prefill_issue_s = None  # the last prefill's host part (Qwen38FlashNextModel.last_prefill_issue_s)
 
     def iteration(self, tokens, users, guard=None, recorder=None, counter=None):
         """One prefill + osl - 1 decode steps -> timings. guard teacher-forces and checks the logits; recorder
@@ -248,9 +249,11 @@ class Runner:
         if counter:
             counter.reset()
         t0 = time.perf_counter()
+        gen.model.last_prefill_issue_s = None
         logits = gen.prefill_forward(tokens)
         nxt = logits.argmax(-1)
         prefill_s = time.perf_counter() - t0
+        self.prefill_issue_s = gen.model.last_prefill_issue_s  # the host's part (None off the eager slot prefill)
         counts = {"prefill": counter.counts.copy()} if counter else None
         self._observe(0, logits, guard, recorder)
         steps = []
@@ -448,6 +451,8 @@ def run_matrix(a, mesh, generator, tokenizer, out, rows, n_layers):
                     prefill_s, steps, _ = runner.iteration(tokens, users, guard=guard, recorder=recorder)
                     timed_steps += len(steps)
                     m = metrics(isl, users, prefill_s, steps)
+                    issue = runner.prefill_issue_s
+                    m["prefill_issue_ms"] = None if issue is None else 1e3 * issue
                     runs.append({"isl": isl, "batch": users, "trace": trace, "rep": rep, **m})
                     if guard:
                         accuracy.append(guard.result())
@@ -455,6 +460,7 @@ def run_matrix(a, mesh, generator, tokenizer, out, rows, n_layers):
                         recorded[isl] = recorder.case()
                     print(
                         f"  rep {rep}: ttft {m['ttft_ms']:.1f} ms, decode {m['decode_ms_per_step'] or 0:.1f} ms/step"
+                        + ("" if issue is None else f", prefill host issue {1e3 * issue:.1f} ms")
                         + (f", min PCC {accuracy[-1]['min_pcc']}" if guard else ""),
                         flush=True,
                     )
@@ -476,7 +482,10 @@ def run_matrix(a, mesh, generator, tokenizer, out, rows, n_layers):
                 print(f"  prefill path: {config['prefill_path']}", flush=True)
                 config.update(
                     status="ok",
-                    metrics={k: stats.summarize([r.get(k) for r in runs]) for k in (*METRICS, "decode_step_p90_ms")},
+                    metrics={
+                        k: stats.summarize([r.get(k) for r in runs])
+                        for k in (*METRICS, "decode_step_p90_ms", "prefill_issue_ms")
+                    },
                     memory=memory(mesh),
                     runs=runs,
                     accuracy=_accuracy_summary(accuracy) if gold else None,

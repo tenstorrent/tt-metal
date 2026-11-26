@@ -14,6 +14,7 @@ module is the only Flash-Next code that reads these environment variables (tests
 | QWEN38_MULTICORE_ROUTER       | multicore TopK MoE router                  | 1       |
 | QWEN38_FUSED_SHARED_EXPERT    | shared expert gate/up/scale as one linear  | 1       |
 | QWEN38_FUSED_HC               | fused hyper-connection programs in decode  | 1       |
+| QWEN38_FUSED_HC_PREFILL       | fused hyper-connection write in prefill    | 0       |
 | QWEN38_MOE_DECODE_L1          | decode MoE routed-path intermediates in L1 | 1       |
 | QWEN38_MOE_DECODE_GLUE        | decode MoE: split view, k-sum as a matmul  | 1       |
 | QWEN38_FUSED_PROJ             | fused attention / GDN input projections    | 1       |
@@ -69,6 +70,9 @@ MULTICORE_ROUTER_ENV = "QWEN38_MULTICORE_ROUTER"
 FUSED_SHARED_EXPERT_ENV = "QWEN38_FUSED_SHARED_EXPERT"
 # The hyper-connections' fused decode programs (tt/fused/), HyperConnection(fused=...).
 FUSED_HC_ENV = "QWEN38_FUSED_HC"
+# The fused write (tt/fused/hc_write.py) in prefill too, HyperConnection(fused_prefill=...): bitwise the chain; off until
+# Galaxy-validated in the model (TEN-120).
+FUSED_HC_PREFILL_ENV = "QWEN38_FUSED_HC_PREFILL"
 # Decode MoE (MoEConfig.decode_l1 / decode_glue): the routed path's intermediates in L1, and fewer ops between its big
 # ops (the expert split of the activations as a view, the routing-weighted sum over k as one matmul).
 MOE_DECODE_L1_ENV = "QWEN38_MOE_DECODE_L1"
@@ -126,6 +130,7 @@ SWITCH_ENVS = (
     MULTICORE_ROUTER_ENV,
     FUSED_SHARED_EXPERT_ENV,
     FUSED_HC_ENV,
+    FUSED_HC_PREFILL_ENV,
     MOE_DECODE_L1_ENV,
     MOE_DECODE_GLUE_ENV,
     FUSED_PROJ_ENV,
@@ -346,8 +351,9 @@ class RunConfig:
     multicore_router: bool = True
     fused_shared_expert: bool = True
     # The hyper-connection read / write of a decode step as 3 fused programs instead of ~33 ttnn ops (TEN-80); prefill
-    # keeps the op chain.
+    # has its own switch, fused_hc_prefill.
     fused_hc: bool = True
+    fused_hc_prefill: bool = False
     moe_decode_l1: bool = True
     moe_decode_glue: bool = True
     fused_projections: bool = True
@@ -432,6 +438,7 @@ class RunConfig:
             multicore_router=env_flag(MULTICORE_ROUTER_ENV, default=True, environ=environ),
             fused_shared_expert=env_flag(FUSED_SHARED_EXPERT_ENV, default=True, environ=environ),
             fused_hc=fused_hc,
+            fused_hc_prefill=env_flag(FUSED_HC_PREFILL_ENV, environ=environ),
             moe_decode_l1=env_flag(MOE_DECODE_L1_ENV, default=True, environ=environ),
             moe_decode_glue=env_flag(MOE_DECODE_GLUE_ENV, default=True, environ=environ),
             fused_projections=env_flag(FUSED_PROJ_ENV, default=True, environ=environ),
@@ -451,10 +458,10 @@ class RunConfig:
 
     def apply_to_args(self, args):
         """The decoder layer reads the GDN, MoE and hyper-connection switches from the ModelArgs (args.gdn_decode_fused
-        into Qwen38GatedDeltaNet(decode_fused=...), the moe_* fields into MoEConfig.from_args, args.hc_fused into
-        HyperConnection(fused=...), decode_matmul_configs into the MoE, QSA indexer, GDN and attention decode configs,
-        args.boundary_fused into the layer's DecodeBoundary); the weight loaders and layers read
-        args.fused_input_proj, the model args.fused_candidates."""
+        into Qwen38GatedDeltaNet(decode_fused=...), the moe_* fields into MoEConfig.from_args, args.hc_fused and
+        args.hc_fused_prefill into HyperConnection(fused=..., fused_prefill=...), decode_matmul_configs into the MoE,
+        QSA indexer, GDN and attention decode configs, args.boundary_fused into the layer's DecodeBoundary); the weight
+        loaders and layers read args.fused_input_proj, the model args.fused_candidates."""
         args.gdn_decode_fused = self.gdn_decode_fused
         args.fused_input_proj = self.fused_projections
         args.ngram_preload = self.ngram_preload
@@ -464,6 +471,7 @@ class RunConfig:
         args.moe_multicore_router = self.multicore_router
         args.moe_fused_shared_expert = self.fused_shared_expert
         args.hc_fused = self.fused_hc
+        args.hc_fused_prefill = self.fused_hc_prefill
         args.moe_decode_l1 = self.moe_decode_l1
         args.moe_decode_glue = self.moe_decode_glue
         args.boundary_fused = self.fused_boundary
@@ -576,6 +584,9 @@ def active_config(model, traced, sample_on_device=False):
         "router": _same(getattr(layer.moe, "router_path", "unknown") for layer in layers) or "n/a",
         "fused_shared_expert": _on_off(_same(c.fused_shared_expert for c in moe)),
         "fused_hc": _on_off(_same(hc.fused for layer in layers for hc in (layer.attn_hc, layer.mlp_hc))),
+        "fused_hc_prefill": _on_off(
+            _same(getattr(hc, "fused_prefill", False) for layer in layers for hc in (layer.attn_hc, layer.mlp_hc))
+        ),
         "moe_decode_l1": _on_off(_same(c.decode_l1 for c in moe)),
         "moe_decode_glue": _on_off(_same(c.decode_glue for c in moe)),
         # One input-projection matmul per GDN ([qkv | z | a | b]) and attention ([q | k | v | gate]) layer.

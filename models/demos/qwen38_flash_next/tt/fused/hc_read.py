@@ -384,9 +384,10 @@ def hc_read_a(h, scale, w_di, streams, eps, inject, write=None):
 
 
 def write_supports(h, y, gains, streams):
-    """Whether the write stage takes these operands: those of the separate write (hc_write.supports: one tile row of
-    interleaved bf16 TILE, y one stream wide, one gains tile), y in bf16 or fp32 (WRITE_BLOCK_DTYPES)."""
-    return hc_write.supports(h, y, gains, streams, block_dtypes=WRITE_BLOCK_DTYPES)
+    """Whether the write stage takes these operands: one tile row (decode) of those of the separate write
+    (hc_write.supports: interleaved bf16 TILE, y one stream wide, one gains tile), y in bf16 or fp32
+    (WRITE_BLOCK_DTYPES)."""
+    return fp.is_row_tile(h) and hc_write.supports(h, y, gains, streams, block_dtypes=WRITE_BLOCK_DTYPES)
 
 
 B_KERNELS = {k: fp.kernel_source(NAME, f"gate_{k}.cpp") for k in ("reader", "compute", "writer")}

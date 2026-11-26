@@ -27,16 +27,19 @@ GDN / attention / MoE blocks; weights replicated on all 32 chips. Same code for 
 
 With fused=True (QWEN38_FUSED_HC, tt/run_config.py), a decode step (one tile row) runs the read as two programs
 (tt/fused/hc_read.py: norm, W_di, act and gains, then gate and stream sum; the chain's rounding points, not its summation
-order) and the write as one (tt/fused/hc_write.py, bitwise equal to the chain below); prefill keeps the chain.
+order) and the write as one (tt/fused/hc_write.py, bitwise equal to the chain below). A prefill runs the same fused
+write (any number of tile rows) with fused_prefill (QWEN38_FUSED_HC_PREFILL) and keeps the chain for the read.
 """
 
 from pathlib import Path
 
 import torch
+from loguru import logger
 
 import ttnn
 from models.demos.qwen38_flash_next.sim import PACKER_L1_ACC
 from models.demos.qwen38_flash_next.tt.fused import hc_read, hc_write
+from models.demos.qwen38_flash_next.tt.fused import program as fp
 
 TILE = ttnn.TILE_SIZE
 
@@ -131,13 +134,45 @@ def expand_streams(x, hc_count):
     return ttnn.concat([x] * hc_count, dim=-1)
 
 
+_LOGGED_WRITE_PATHS = set()
+
+
+def _operand(t):
+    return f"{tuple(t.shape)} {t.dtype} {t.layout} {t.memory_config()}"
+
+
+def _log_write_path(takes, h, y, gains):
+    """Once per distinct operand set: whether the fused write took it (fused on), with each operand's shape, dtype,
+    layout and memory config, so a run shows why it fell back to the chain."""
+    key = (takes, _operand(h), _operand(y), _operand(gains))
+    if key in _LOGGED_WRITE_PATHS:
+        return
+    _LOGGED_WRITE_PATHS.add(key)
+    path = "fused write" if takes else "fused write NOT taken (chain)"
+    logger.info(f"hyper-connection {path}: h {key[1]} | y {key[2]} | gains {key[3]}")
+
+
 class HyperConnection:
-    def __init__(self, mesh, hidden, hc_count, hc_lowrank, sd, eps=1e-6, combine=True, cache_dir=None, fused=False):
+    def __init__(
+        self,
+        mesh,
+        hidden,
+        hc_count,
+        hc_lowrank,
+        sd,
+        eps=1e-6,
+        combine=True,
+        cache_dir=None,
+        fused=False,
+        fused_prefill=False,
+    ):
         """sd: HF weights relative to the module (hc_norm.weight, input_mix_weight_down.weight,
         input_mix_weight_up.weight and, with combine, block_inject_weight.weight); a lazy mapping is read only
         for uncached weights. combine=False builds the final hyper_connection_mixer (no injection).
         cache_dir: device-weight cache directory (e.g. args.layer_cache_dir(i) / "attn_hyper_connection").
-        fused: the fused decode programs (tt/fused/) where they take the operands, the chain otherwise."""
+        fused: the fused decode programs (tt/fused/) where they take the operands, the chain otherwise.
+        fused_prefill: the fused write (tt/fused/hc_write.py) for a prefill (more than one tile row) too."""
+        self.fused_prefill = fused_prefill
         self.mesh = mesh
         self.norm_scale = self.norm_scale_all = None  # norm_scale_all: the fused read's (see fused)
         self.hidden = hidden
@@ -322,7 +357,11 @@ class HyperConnection:
         # addcmul and the fused write take one dtype: the GDN blocks return their all-reduced output in fp32 (prefill
         # and decode), rounded to bf16 here first on both paths, so they stay bitwise equal.
         y_cast = ttnn.typecast(y, h.dtype) if y.dtype != h.dtype else y
-        if self.fused and hc_write.supports(h, y_cast, gains, self.hc_count):
+        fused = self.fused if fp.is_row_tile(h) else self.fused_prefill
+        takes = fused and hc_write.supports(h, y_cast, gains, self.hc_count)
+        if fused:
+            _log_write_path(takes, h, y_cast, gains)
+        if takes:
             out = hc_write.hc_write(h, y_cast, gains, self.hc_count)
         else:
             inj = ttnn.linear(gains, self.inject_expand, compute_kernel_config=COMPUTE_HIFI4)  # 2 sigmoid(.) per stream

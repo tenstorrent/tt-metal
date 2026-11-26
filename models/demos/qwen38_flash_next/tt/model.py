@@ -1373,8 +1373,12 @@ class Qwen38FlashNextModel:
         else:
             for layer in self.layers:
                 layer.restart_users(new)
+        # The host's part of the prefill: until the layers of every pass are enqueued (the logits readback waits for
+        # the device). Close to the whole prefill time when the host issuing ops is the limit (perf/bench.py prints it).
+        issue_s = 0.0
         try:
             for begin, n in passes:
+                issue_t0 = time.perf_counter()
                 valid = (lengths - begin).clamp(0, n) * new
                 ends = new & (lengths > begin) & (lengths <= begin + n)
                 ids = torch.zeros(self.rows, self.cols, n, dtype=torch.long)
@@ -1387,6 +1391,7 @@ class Qwen38FlashNextModel:
                 step = SlotPass("prefill", ids, valid, cos=cos, sin=sin, chunk=chunk)
                 try:
                     h = self._run_slot_layers(step)
+                    issue_s += time.perf_counter() - issue_t0
                 finally:
                     chunk.free()
                     ttnn.deallocate(cos)
@@ -1407,6 +1412,7 @@ class Qwen38FlashNextModel:
                 self._save_snapshots({s: (begin + n, qs[begin + n]) for s, qs in save_at.items() if begin + n in qs})
         finally:
             _free_prefill_caches(attention)
+            self.last_prefill_issue_s = issue_s
         table.position[new] = lengths[new]
         self._mark_warm(keys)
         if index is not None:

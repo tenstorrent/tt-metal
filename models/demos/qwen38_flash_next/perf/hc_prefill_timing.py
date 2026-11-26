@@ -6,7 +6,7 @@ row its host buffers grow past 250 GB): the real Flash-Next dims (4 streams x 25
 One layer runs two hyper-connections: attention (block output y in fp32, as the GDN returns it) and MoE (y in bf16),
 each forward_pre then forward_post. For each --tokens N (rows per chip) it prints
 - the layer's wall time (median of --reps, synchronized), and per 4 layers and per 48,
-- each top-level TT-NN op of the layer timed alone (synchronize before and after: device time plus a fixed ~0.3 ms
+- each top-level TT-NN op of the layer timed alone, with its host part (until the call returned) (synchronize before and after: device time plus a fixed ~0.3 ms
   of dispatch and synchronization, so compare across --tokens: what grows with N is device work), by op and input
   shape, slowest first. Pipelined, the layer's 59 ops cost ~0.12 ms each at small N (2026-11-25: 7.3 ms per layer at
   1024 and 2048 rows, 12.8 ms at 4096).
@@ -44,6 +44,7 @@ def _hc(mesh, cfg, seed, fused):
         ref.state_dict(ref.hyper_connection(cfg)),
         eps=cfg.rms_norm_eps,
         fused=fused,
+        fused_prefill=fused,
     )
 
 
@@ -73,6 +74,7 @@ class OpTimer:
     def __init__(self, mesh):
         self.mesh = mesh
         self.times = defaultdict(list)
+        self.host = defaultdict(list)  # until the op returned, before the synchronization
         self._depth = 0
         self._originals = []
 
@@ -92,12 +94,15 @@ class OpTimer:
                     shape = next((tuple(a[0].shape) for a in args if isinstance(a, (list, tuple)) and a), ())
                 ttnn.synchronize_device(timer.mesh)
                 timer._depth += 1
+                key = (op.python_fully_qualified_name, shape)
                 t0 = time.perf_counter()
                 try:
-                    return _original(op, *args, **kwargs)
+                    result = _original(op, *args, **kwargs)
+                    timer.host[key].append(time.perf_counter() - t0)  # returned: the host's part of the launch
+                    return result
                 finally:
                     ttnn.synchronize_device(timer.mesh)
-                    timer.times[(op.python_fully_qualified_name, shape)].append(time.perf_counter() - t0)
+                    timer.times[key].append(time.perf_counter() - t0)
                     timer._depth -= 1
 
             cls.__call__ = wrapped
@@ -133,6 +138,7 @@ def measure(mesh, cfg, tokens, reps, fused):
                 "shape": "x".join(map(str, shape[-2:])),
                 "calls": calls,
                 "ms": statistics.median(ts) * calls * 1e3,
+                "host_ms": statistics.median(timer.host[(name, shape)]) * calls * 1e3,
             }
         )
     ops.sort(key=lambda o: -o["ms"])
@@ -146,17 +152,22 @@ def report(r):
     print(f"\nN={r['tokens']} rows per chip, fused={r['fused']}")
     print(f"  layer (2 hyper-connections): {ms:.2f} ms; per 4 layers {4 * ms:.1f} ms; per 48 layers {48 * ms:.0f} ms")
     print(f"  ops timed alone (sum {op_sum:.2f} ms per layer, {4 * op_sum:.1f} per 4 layers):")
-    print(f"  {'op':<28}{'input':>14}{'calls':>7}{'ms/layer':>10}{'ms/4 layers':>13}{'share':>8}")
+    print(f"  {'op':<28}{'input':>14}{'calls':>7}{'ms/layer':>10}{'host ms':>9}{'ms/4 layers':>13}{'share':>8}")
     for o in r["ops"]:
         share = 100 * o["ms"] / op_sum if op_sum else 0
-        print(f"  {o['op']:<28}{o['shape']:>14}{o['calls']:>7}{o['ms']:>10.2f}{4 * o['ms']:>13.2f}{share:>7.1f}%")
+        print(
+            f"  {o['op']:<28}{o['shape']:>14}{o['calls']:>7}{o['ms']:>10.2f}{o['host_ms']:>9.2f}{4 * o['ms']:>13.2f}"
+            f"{share:>7.1f}%"
+        )
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--tokens", type=int, nargs="+", default=[4096], help="rows per chip (the prefill length per row)")
     p.add_argument("--reps", type=int, default=5)
-    p.add_argument("--fused", action="store_true", help="the fused hc_read/hc_write where they support the shape")
+    p.add_argument(
+        "--fused", action="store_true", help="the fused programs where they take the shape (prefill: the write)"
+    )
     p.add_argument("--out", default="generated/hc_prefill_timing")
     a = p.parse_args()
     cfg = ref.text_config()

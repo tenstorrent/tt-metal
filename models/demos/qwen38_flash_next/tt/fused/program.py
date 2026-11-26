@@ -40,6 +40,15 @@ def is_row_tile(tensor):
     return len(shape) == 4 and shape[:2] == (1, 1) and 1 <= shape[-2] <= TILE and padded[-2] == TILE
 
 
+def tile_rows(tensor):
+    """The tile rows of tensor [1, 1, rows, W] (rows padded to a multiple of 32), or None for any other shape: the
+    activation form of decode (one tile row) and prefill (N / 32)."""
+    shape, padded = tuple(tensor.shape), tuple(tensor.padded_shape)
+    if len(shape) != 4 or shape[:2] != (1, 1) or shape[-2] < 1 or padded[-2] % TILE:
+        return None
+    return padded[-2] // TILE
+
+
 @dataclass(frozen=True)
 class CoreWork:
     core: ttnn.CoreCoord
@@ -86,7 +95,7 @@ def cb_descriptor(index, dtype, pages, cores):
     )
 
 
-def _kernel(source, cores, compile_time_args, runtime_args, config, named):
+def _kernel(source, cores, compile_time_args, runtime_args, config, named, common_runtime_args=()):
     return ttnn.KernelDescriptor(
         kernel_source=source,
         source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
@@ -95,22 +104,29 @@ def _kernel(source, cores, compile_time_args, runtime_args, config, named):
         named_compile_time_args=[(str(k), int(v)) for k, v in dict(named).items()],
         defines=[],
         runtime_args=[(core, [int(a) for a in args]) for core, args in runtime_args],
+        common_runtime_args=[int(a) for a in common_runtime_args],
         config=config,
     )
 
 
-def reader_kernel(source, cores, compile_time_args, runtime_args, named=()):
-    return _kernel(source, cores, compile_time_args, runtime_args, ttnn.ReaderConfigDescriptor(), named)
+def reader_kernel(source, cores, compile_time_args, runtime_args, named=(), common_runtime_args=()):
+    """common_runtime_args: the same on every core (get_common_arg_val), e.g. buffer addresses, so a cached descriptor
+    takes new tensors by setting them alone."""
+    config = ttnn.ReaderConfigDescriptor()
+    return _kernel(source, cores, compile_time_args, runtime_args, config, named, common_runtime_args)
 
 
-def writer_kernel(source, cores, compile_time_args, runtime_args, named=()):
-    return _kernel(source, cores, compile_time_args, runtime_args, ttnn.WriterConfigDescriptor(), named)
+def writer_kernel(source, cores, compile_time_args, runtime_args, named=(), common_runtime_args=()):
+    config = ttnn.WriterConfigDescriptor()
+    return _kernel(source, cores, compile_time_args, runtime_args, config, named, common_runtime_args)
 
 
 CB_COUNT = 64  # NUM_CIRCULAR_BUFFERS (the maximum over architectures): the length unpack_to_dest_mode must have
 
 
-def compute_kernel(source, cores, runtime_args, named=(), *, fp32_dest=False, unpack_to_dest_fp32=()):
+def compute_kernel(
+    source, cores, runtime_args, named=(), *, fp32_dest=False, unpack_to_dest_fp32=(), common_runtime_args=()
+):
     """unpack_to_dest_fp32: CB indices unpacked straight into an fp32 dest (exact fp32, for SFPU math on them); the
     FPU path would truncate fp32 inputs to tf32."""
     config = ttnn.ComputeConfigDescriptor(
@@ -122,7 +138,7 @@ def compute_kernel(source, cores, runtime_args, named=(), *, fp32_dest=False, un
             modes[cb] = ttnn.UnpackToDestMode.UnpackToDestFp32
         vector = getattr(ttnn, "VectorUnpackToDestMode", None) or ttnn._ttnn.program_descriptor.VectorUnpackToDestMode
         config.unpack_to_dest_mode = vector(modes)
-    return _kernel(source, cores, [], runtime_args, config, named)
+    return _kernel(source, cores, [], runtime_args, config, named, common_runtime_args)
 
 
 def semaphore(id, cores, initial=0):

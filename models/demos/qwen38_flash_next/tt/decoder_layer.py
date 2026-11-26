@@ -181,6 +181,7 @@ class Qwen38FlashNextDecoderLayer:
                 eps=args.norm_eps,
                 cache_dir=None if cache_dir is None else cache_dir / name,
                 fused=getattr(args, "hc_fused", False),
+                fused_prefill=getattr(args, "hc_fused_prefill", False),
             )
 
         self.attn_hc = hc("attn_hyper_connection")
