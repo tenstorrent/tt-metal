@@ -44,9 +44,15 @@ Measured on the board (M), 6 layers, 32 chips, traced, experts tp8g4 (logs `g50e
 - Costs of one operation (host seconds from call to the device's end, 32 chips): copy_in 0.69 to 0.87 ms (1 frame),
   copy_out 1.07 ms median, 1.35 max (1 to 4 frames), copy_pool 0.87 ms, the four table tensors 6.6 ms median (8.8
   max) per binding change, the restore after a prefill pass 1.5 ms. On 2026-11-20 a copy cost 2 to 3 ms untraced.
+- At 78 layers with every MoE layer on one copy of the experts (`g50e_engine_L78`, `g50e_serve_L78b`): the same
+  test, 19 of 19 comparisons equal in every bit; copy_in / copy_out / copy_pool 1.05 to 1.31 ms, the tables 5.8 to
+  6.4 ms median, a prefill pass 1,060 ms, a decode pass 45.7 ms. The pool beside a 786,432-position workbench:
+  754 frames = 6.18 M positions (the latent store 10,108 MiB, the key store 8 x 96 frames 535 MiB a chip).
 - A copy needs no restore: it is compiled after the decode step's L1 tensors exist, and the dispatcher refuses a
   program whose circular buffers reach an allocated L1 tensor (37,888 B of buffers from the start of a copier
-  core's L1; the lowest L1 tensor at 955,264). The frame tables ARE written over by the stack's programs: they are
+  core's L1; the lowest L1 tensor at 955,264). Read back on the device (`serve/tests/test_copies_l1.py`, `g50e_cl1_L6`):
+  after the three copies no registered L1 tensor differs on any chip; after a prefill pass without the restore 1,184
+  (tensor, chip) pairs do. The frame tables ARE written over by the stack's programs: they are
   marked "per step" for the restore and written again before the first decode pass after a prefill pass.
 
 ## What exists
@@ -271,11 +277,17 @@ Unchanged from the study except where marked.
 
 ## Not done
 
-- End to end with DECODE: the engine stops where the prompt rows are in the pool; no decode kernel has read a
-  pool the engine filled, and the manager's row binding was only exercised by a stub.
-- The engine's copies and table writes are not traced (host-bound, 9 ms per request); `max_new` reservation and
-  `trim` were not exercised on the board; one workbench, one prefill at a time.
-- The patch is not applied (PATCH.md); `attend_program` and the layer program were not run with it; 16 rows not run.
+State 2026-11-26 (the list of 2026-11-20 is answered in the section at the top, except its last item).
+
+- The key store frame-exact: it is 8 slots of the longest conversation because `Stack.set_indexer` and `Scan`
+  take the scan's stripe rows and the slot count from the tensor's shape; a pool of F frames therefore carries
+  8 M key frames and F <= 8 M (535 MiB of keys for 754 frames at M = 96; the cap bites only below M = F / 8).
+  Needs `set_indexer(keys, full_layers, stripe_rows=, frames=(Geometry, rank))` and `Scan`'s shape assert on the
+  geometry: model/program.py and indexer_scan, not this piece's.
+- The table write is four host writes into L1 on 32 chips, 6 ms at 78 layers per binding change (a write that
+  only unbinds rows is skipped). One DRAM binding tensor copied into the four by a small program would make it a
+  trace replay; not built.
+- More than one conversation per prefill pass (one workbench slot per user of the pass); `max_new` is reserved at
+  `begin` for the whole request (the loop's `trim` gives it back at the end).
 - Partial eviction (dropping only tail frames), prefix sharing between conversations (frames are never shared;
-  `fork` copies), a layer-major pool (`Geometry.contiguous(kind, frames)` with one user: supported by the
-  arithmetic and the copy, would keep 3-block scan packets for adjacent frames; not needed by the measurements).
+  `fork` copies), 16 decode rows.

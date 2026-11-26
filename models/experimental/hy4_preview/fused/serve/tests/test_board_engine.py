@@ -25,6 +25,9 @@ conv   conversations of random tokens through the store (kv_store KvStore) and t
        C before its eviction against C after it likewise. At the end the conversations the store still holds decode
        TOGETHER in the same passes, each against its run alone; and once more with a prefill of ANOTHER conversation
        (two passes in the workbench, the restore, a copy into the pool) between two of their passes.
+golden (HY4_BE_STAGES=golden,...; HY4_GOLDEN_DIR's 31-token and 3,000-token decode goldens of the depth): the first
+       two parts of fused/model/tests/test_prefill_decode_model.py on the engine (prompt -> workbench -> pool ->
+       decode, teacher-forced): tokens and logits against the goldens, next to that test's in-place figures.
 sched  tests/test_scheduler.py's contract (the prefix of a pass is in the workbench; a request joins decode only
        after its copy-out; first step = last prompt token at position N - 1, then consecutive positions; never more
        steps than rows; tables written before the first pass after a binding change) asserted on the real engine
@@ -247,6 +250,91 @@ def conversations(eng, label):
     assert all(v for _, v in ok), [w for w, v in ok if not v]
 
 
+# ---------------------------------------------------------------------------------------------------------- golden
+def goldens(eng, label):
+    """tests/test_prefill_decode_model.py's first two parts on the engine: the 31-token golden's prompt by one prefill
+    pass in the workbench, copied out, on row 0; after half of its golden steps the 3,000-token golden's prompt the
+    same way on row 1 (a prefill between row 0's passes); then both rows in the same passes. Teacher-forced (the
+    golden's own input ids); tokens and logits against the goldens."""
+    from models.experimental.hy4_preview.tests.common import pcc
+
+    model = eng.model
+    short, long = TD.golden_of(31), TD.golden_of(3000)
+    ids_s, N_s, T_s = [int(t) for t in short["input_ids"]], short["meta"]["prompt_len"], short["meta"]["steps"]
+    ids_l, N_l, T_l = [int(t) for t in long["input_ids"]], long["meta"]["prompt_len"], long["meta"]["steps"]
+    want_s = [int(v) for v in short["cached_logits_argmax"][:T_s]]
+    want_l = [int(v) for v in long["cached_logits_argmax"][:T_l]]
+    store = KvStore(POOL - REF, rows=ROWS)
+
+    def bring(key, row, prompt, steps):
+        assert store.begin(key, len(prompt) + steps) is not None
+        for start in range(0, len(prompt), CHUNK):
+            eng.prefill_pass(start, min(start + CHUNK, len(prompt)), prompt)
+        eng.copy_out(store.copy_out(key, 0, len(prompt)))
+        store.bind(row, key)
+        eng.write_tables(store.tables())
+
+    def one(feed):
+        steps = [(row, tok, pos) for row, (tok, pos) in feed.items()]
+        if is_mock():
+            return dict(zip(feed, model.decode(steps))), None
+        ids, logits = model.decode(steps, want_logits=True)
+        return dict(zip(feed, ids)), logits.clone()
+
+    bring("short", 0, ids_s[:N_s], T_s)
+    got_s, pcc_s, got_l, pcc_l, half = [], [], [], [], T_s // 2
+    for j in range(half):
+        got, logits = one({0: (ids_s[N_s - 1 + j], N_s - 1 + j)})
+        got_s.append(got[0])
+        if logits is not None:
+            pcc_s.append(pcc(short["logits"][j].float(), logits[0]))
+    bring("long", 1, ids_l[:N_l], T_l)
+    for j in range(half, T_s):
+        k = j - half
+        feed = {0: (ids_s[N_s - 1 + j], N_s - 1 + j)}
+        if k < T_l:
+            feed[1] = (ids_l[N_l - 1 + k], N_l - 1 + k)
+        got, logits = one(feed)
+        got_s.append(got[0])
+        if k < T_l:
+            got_l.append(got[1])
+        if logits is not None:
+            pcc_s.append(pcc(short["logits"][j].float(), logits[0]))
+            if k < T_l:
+                pcc_l.append(pcc(long["logits"][k].float(), logits[1]))
+    # that test's parts 3 and 4: its 9,000-token prompt (three passes, two frames) and its 8,790-token second-turn
+    # prompt, each fresh through the workbench: the first token, to hold against the IN-PLACE model's of that test's
+    # log (the stack's caches read by the slot, no table): HY4_BE_INPLACE_TOKENS="<first>,<second>" asserts them
+    first = (ids_l[:N_l] * 3)[:9000]
+    second = first[:6000] + ids_s[:N_s] * 90
+    store.unbind(0)
+    store.unbind(1)
+    multi = []
+    for key, row, prompt in (("first", 2, first), ("second", 3, second)):
+        bring(key, row, prompt, 4)
+        got, _ = one({row: (prompt[-1], len(prompt) - 1)})
+        multi.append(got[row])
+    if is_mock():
+        return
+    lost = [j for j in range(T_s) if got_s[j] != want_s[j]]
+    same_l = sum(a == b for a, b in zip(got_l, want_l))
+    status = model.status()
+    inplace = [int(v) for v in os.environ.get("HY4_BE_INPLACE_TOKENS", "").split(",") if v]
+    logger.info(
+        f"HY4_BE {label} golden: the 9,000-token prompt (3 passes, 2 frames) and the 8,790-token one, first tokens through "
+        f"workbench and pool {multi}; the in-place model's (tests/test_prefill_decode_model.py, no tables): {inplace or 'not given'}"
+    )
+    assert not inplace or multi == inplace, (multi, inplace)
+    logger.info(
+        f"HY4_BE {label} golden: ROW 0 (31-token prompt, workbench -> pool; row 1 prefilled after its step {half - 1}): token = "
+        f"the golden's on {T_s - len(lost)} of {T_s} steps (lost {lost}); logits pcc min {min(pcc_s):.6f} mean "
+        f"{sum(pcc_s) / len(pcc_s):.6f}. ROW 1 (3,000-token prompt): token = the golden's on {same_l} of {len(got_l)} steps; "
+        f"logits pcc min {min(pcc_l):.6f} mean {sum(pcc_l) / len(pcc_l):.6f}; status {status or 'at rest'}"
+    )
+    assert not status, status
+    assert same_l >= len(got_l) - 1 and len(lost) <= T_s // 4, (lost, same_l)
+
+
 # ----------------------------------------------------------------------------------------------------------- sched
 class Checked(Timed):
     """The device's contract (tests/test_scheduler.py CheckedEngine) asserted on every call of the real engine."""
@@ -426,6 +514,8 @@ def test_board_engine(mesh_device):
     )
     logger.info(f"HY4_BE {label}: built in {time.perf_counter() - t0:.0f} s; DRAM a chip {pb.dram(mesh)}")
     try:
+        if "golden" in STAGES:
+            goldens(Timed(model), label)
         if "conv" in STAGES:
             conversations(Timed(model), label)
         if "sched" in STAGES:

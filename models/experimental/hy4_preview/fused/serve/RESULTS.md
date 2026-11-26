@@ -576,3 +576,62 @@ tp8g4, the step one trace. The job held the Galaxy lock for its whole run; no fo
   3,138 MiB of the 4,037 reserved; the stack's capture took at least 366 MB at its worst (sampled) with 10,856 MiB
   free before it; the trace region holds 146 MB (the stack's 142). Build: the stack 168 s, the decode model and
   the captures 581 s.
+
+### 10.3 The server on the real engine at 78 layers (M; log `g50e_serve_L78b`, run `serve_runs/g50e_L78_agentx`)
+`serve_engine_board.sh g50e_serve_L78b 18760 --engine-arg layers=78 --engine-arg max_positions=786432 --engine-arg
+check_every=512 --engine-arg reserve_gb=3.3 --engine-arg shared_layers=[1..77] --set policy=ratio --set policy_k=4`:
+every MoE layer on one copy of the experts, workbench 786,432 positions, `pool_frames="auto"` = **754 frames =
+6,176,768 positions** (goal50/engine/MEMORY_PLAN.md has the DRAM account). Built in 14 minutes (the stack 80 s; the
+decode model's own weights 12 minutes with other jobs' compiles on the host).
+
+`engine_requests.py --long-tokens 60000 --users 8 --more 12 --tokens 64` (`requests.json`), 22 of 22 served, no error:
+
+| request | figures |
+|---|---|
+| a prompt of 66,530 tokens (1,500 numbered records, "the access code of record 500?", `reasoning_effort=no_think`) | first token after 18.2 s (17 passes), 48 tokens in 2.05 s after it (23.4 tokens/s alone) |
+| its second turn, 66,604 tokens | 65,536 tokens found in the store (`cached_tokens`), 1 pass, first token after 1.06 s |
+| 8 users at once, 5,541 to 5,571 prompt tokens each (2 passes each, one after the other), 64 tokens each | 22.2 s for all; first tokens after 2.1 to 19.2 s; 3.6 to 21.4 tokens/s a user after its first token (mean 8.4); 23.1 tokens/s in all |
+| 12 conversations at once (more than rows) | 32.1 s; 3.4 to 20.9 tokens/s a user (mean 6.7); 23.9 tokens/s in all |
+| the engine's time over these 22 requests (`/stats`) | 58 prefill passes 60.0 s (1,035 ms each), 368 decode passes 17.2 s (46.7 ms each), 23 copies 24.7 ms (1.07 ms each, 38 frames), 21 table writes 241.5 ms (11.5 ms each; 15 more needed no device write), the loop's own Python 0.10 s |
+
+A user's rate while others are prefilled is the policy's: 4 decode passes (0.19 s) per prefill pass (1.04 s) give
+3.3 tokens/s; a row alone decodes at 21 to 23 tokens/s.
+
+THE ANSWER WAS NOT RIGHT. Asked for record 500's code (`violet-onyx-9896`) the model wrote text in the document's
+manner ("Record 1484: the depot at grid 1485; its access code is its access code is grid 1492 ..."); the second
+turn likewise. The engine's part of this is settled by 10.2 (a conversation through the store decodes bit for bit
+as the same prompt prefilled alone) and by the goldens through the engine (10.5); what a 66 K-token prompt
+prefilled by 17 passes of the stack and decoded by the fused step SHOULD give has no golden. See 10.5.
+
+### 10.4 The AgentX client against the board (M; run `serve_runs/g50e_L78_agentx`, 2026-11-26 06:25 to 06:51 UTC)
+The server of 10.3 (78 layers, pool 6.18 M positions, workbench 786,432, policy 1 prefill : 4 decode, rows kept to
+the end of a request); the client `run_agentx_client.sh g50e_L78_agentx ci 18760` with `CONCURRENCY=8` and
+`MAX_CONTEXT=786432` (it replaces the kit's `--max-context-length 1048576`: the client drops trajectories whose peak
+context is above it), 900 s of benchmark after its warm-up of 31 requests (9.3 minutes: every lane's first request
+prefills its whole context). Client exit 0, no failed request. The 22 requests of 10.3 ran before it on the same
+server; nothing else used the device.
+
+| | the board, real engine | emulated "today" (AGENTX_8USERS.md: 47 ms pass, 0.8 M positions) | emulated "kv2" (47 ms, 2 M) |
+|---|---|---|---|
+| output tokens/s per user (`Output Token Throughput Per User`), avg / p50 / p90 | **15.4 / 16.2 / 19.9** | 14.5 / 13.3 / 21.2 | 16.3 / 18.4 / 21.2 |
+| output tokens/s in all | 33.0 | 3.9 | 27.6 |
+| requests in the 900 s | 94 | 11 | 82 |
+| time to first token, avg / p50 / p90 | 3.0 / 2.3 / 5.8 s | - / 305 / 358 s | - / 1.5 / 18.7 s |
+| inter-token latency, avg / p50 | 77.5 / 61.8 ms | 94 / 75 ms | 77 / 54 ms |
+| prompt tokens a request, avg / p50 / max | 122,895 / 71,648 / 518,402 | | |
+| prompt tokens not prefilled again (`cached_tokens`) | 95.8 % | | |
+
+The server over the client's whole run (warm-up included; `stats_at_start.json` to `stats_at_end.json`, 1,529 s):
+130 requests admitted (20 new conversations, 110 continued in place, no fork), 125 done and 5 cancelled by the
+client at its end, none refused; 681 prefill passes in 744.9 s (1,094 ms each: 49 % of the wall), 15,049 decode
+passes in 740.5 s (49.2 ms each, 3.7 rows a pass: 55,379 tokens), 110 copy-ins and 130 copy-outs of 2,465 frames in
+0.45 s (1.9 ms a copy, 10 frames on average), 92 table writes in 0.87 s (9.5 ms each; 131 more only unbound rows),
+the loop's own Python 3.7 s, idle 38.6 s. The store: 326 frames at its peak (2.67 M positions, 41 conversations)
+of 754; no eviction, no wait for room, nothing prefilled again.
+
+Reading. (1) With the pool the run does not collapse: 94 requests against the 11 of the emulation with 0.8 M
+positions and fixed rows, and nothing was evicted at 2.67 M of 6.18 M. (2) Half of the device's time is prefill
+(1.09 s a pass with every MoE layer sliced; 748 ms with 21): the per-user figure is the decode pass (49 ms: 20
+tokens/s alone) cut by the passes that stall the rows, as AGENTX_8USERS.md's reading (2) says. (3) The store's own
+operations are 1.3 s of 1,529 s (0.09 %).
+What this run does not show: the text. The client replays recorded conversations and counts tokens; see 10.5.
