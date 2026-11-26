@@ -54,6 +54,7 @@ import ttnn
 from models.experimental.hy4_preview.fused.ihc_site.op import IhcSite, NormOut, SiteRef
 from models.experimental.hy4_preview.fused.ihc_site import layout as ihc_layout
 from models.experimental.hy4_preview.fused.layer_common import transport as tp
+from models.experimental.hy4_preview.fused.layer_mlp import site_fetch as sf
 from models.experimental.hy4_preview.fused.moe import layout as L
 from models.experimental.hy4_preview.fused.moe import prepare
 from models.experimental.hy4_preview.fused.moe import program as moe
@@ -101,6 +102,21 @@ ROOT_PREFETCH_DELAY = int(float(os.environ.get("HY4_MLP_ROOT_DELAY_US", "24")) *
 # (16 rows: the root's TWO sites fetch at the launch; of 8 / 16 / 24 / 32 us the site takes 51.2 / 51.4 / 41.7 / 42.4
 # us and the half 298.0 / 297.9 / 288.7 / 290.1, log g50m_r16_pair_layers: 24 unless the variable says otherwise)
 ROOT_PREFETCH_DELAY16 = int(float(os.environ.get("HY4_MLP_ROOT_DELAY_US", "24")) * 1350)
+
+
+# HY4_MLP_SITE_RESIDENT=1 (MlpLayer(site_resident=True); 8 rows): the root's site reads its data (constants, norm
+# weight, fn^T) as L1 data that a fetch in an EARLIER program left in the site cores' program-buffer space
+# (site_fetch.py), instead of fetching them at its start. Off unless set for a layer of its own: the caller must run
+# that fetch (MlpLayer.fetch_program for a program of its own). fused/model's Stack asks for it by argument (its
+# fetch rides in P2) unless HY4_MLP_SITE_RESIDENT=0.
+SITE_RESIDENT_DEFAULT = os.environ.get("HY4_MLP_SITE_RESIDENT", "0") == "1"
+# (on since 2026-11-26 17:50 UTC: the root alone and 32 chips with the half's own checks, g50x_he_solo / g50x_he_first;
+# the 6-layer model: router phase 29.1 to 30.1 -> 26.3 to 27.1 us, the step 2.804 -> 2.787 ms, g50x_map_L6_he_ring24;
+# golden prompts 31 and 3000 as before, g50x_dm6_P31_res / g50x_dm6_P3000_res. HY4_MLP_HUB_EARLY=0: as it was)
+HUB_EARLY_DEFAULT = os.environ.get("HY4_MLP_HUB_EARLY", "1") != "0"
+# us the fetch of the NEXT attention site (into the chain's arena range, by the root's reduce cores: what the site
+# reader's tail did) waits after the launch. HY4_MLP_CHAIN_HOLD_US.
+CHAIN_HOLD_US = float(os.environ.get("HY4_MLP_CHAIN_HOLD_US", "0"))
 
 
 def moe_defaults(arena: bool) -> dict:
@@ -244,8 +260,16 @@ class MlpLayer:
         pair_sum=None,
         out_split=None,
         root_free=None,
+        site_resident=None,
     ):
         """For a caller that chains layers (fused/model); every default is the half as it was:
+        site_resident (8 rows; default HY4_MLP_SITE_RESIDENT, else off): the root's site runs in fused/ihc_site's
+            resident form on data an EARLIER program's fetch left in the site cores' program-buffer space
+            (site_fetch.py): its three data buffers are program buffers behind every other buffer of the root's
+            site cores (``site_offset`` after the program was built). The site table must hold the norms' weights
+            (set_layer(gamma=None)). The site reader then has no tail: when the shared site has a chain
+            (fused/layer_attn site_chain), the root's reduce cores fetch the next attention site into the chain's
+            arena range instead (their first processor is idle in this program).
         root_free (8 rows): cores of the root that the MoE piece's placement must leave to other kernels of the
             program (their working cores move to idle cores of their role, as at 16 rows): the cores of ``site``
             when the program's site is not the default one. fused/model runs the dense FFN of a 16-row pass as two
@@ -295,6 +319,11 @@ class MlpLayer:
         self.mesh = mesh_device
         self.topo = tp.Topology(tuple(mesh_device.shape), root, chips)
         self.timing = timing
+        # (site_resident: the environment's default for the 8-row program on its own layout only; asked for by
+        # argument, anything else is refused)
+        plain = rows == L.ROWS and not root_free and shared_with is None
+        self.site_resident = (SITE_RESIDENT_DEFAULT and plain) if site_resident is None else bool(site_resident)
+        assert not self.site_resident or plain, "site_resident: the 8-row program on the first site of its own layout"
         assert rows in (L.ROWS, ROWS16), rows
         self.rows = rows
         self.payload = 2 * rows * HIDDEN
@@ -411,6 +440,10 @@ class MlpLayer:
             # the root's router cores start their prefetch when the site has fetched its fn pages (the site reads
             # them from DRAM at the launch: together the site took 43.1 us instead of 33.3, log g50m_lat_full)
             default = ROOT_PREFETCH_DELAY16 if wide else ROOT_PREFETCH_DELAY
+            if self.site_resident and "HY4_MLP_ROOT_DELAY_US" not in os.environ:
+                # (the resident site reads nothing from DRAM at the launch, and x reaches the root's hub 15 us
+                # earlier: held back, the root's router phase was 35.1 us against 29.0, log g50x_sr_lat_solo)
+                default = 0
             delay = default if root_prefetch_delay_us is None else int(root_prefetch_delay_us * 1350)
             root_kwargs["router_prefetch_delay"] = delay
         # 16 rows: the second site's cores leave the root's MoE placement (their working cores to idle ones)
@@ -479,6 +512,13 @@ class MlpLayer:
                 cores = [(c.x, c.y) for c in self.site.cores]
                 self.f = f if f is not None else tp.core_buffer(mesh_device, cores, self.payload // len(cores))
         self._check_cores()
+        # hub_early (HY4_MLP_HUB_EARLY=1 / 0): the MoE hub's bias copy (layer_args: 256 runtime arguments) and its
+        # clearing of 336 status words before the hub waits for x instead of between x's arrival and its multicast
+        # (kernels/mlp_hub.cpp, fused/moe hub_router.cpp hy4_moe_hub_early). MoE layers only.
+        self.hub_early = HUB_EARLY_DEFAULT
+        self.site_offset = None  # where the resident site's data lie in the site cores' buffer space (a built program)
+        self.chain_hold_us = CHAIN_HOLD_US
+        self.fetch_stamps = None  # (measurement) an L1 address of 4 words on the root's reduce cores for the relay
         self.gamma = None
         self.table = None
         self.w_gate_up = self.w_down = None
@@ -660,6 +700,8 @@ class MlpLayer:
         assert str(hub.kernel_source).endswith("hub.cpp" if self.dense else "hub_router.cpp"), hub.kernel_source
         hub.kernel_source = str(KERNEL_DIR / "mlp_hub.cpp")
         hub.defines = list(hub.defines) + t.defines + ([("HY4_MLP_GIVEN", "1")] if self.dense else [])
+        if self.hub_early and not self.dense:
+            hub.defines = list(hub.defines) + [("HY4_HUB_EARLY", "1")]
         hub.compiler_include_paths = [str(moe.KERNEL_DIR), str(tp.KERNEL_DIR)]
         if self.dense:
             rt = [op.x.buffer_address(), op.meta.buffer_address(), op.status.buffer_address()]
@@ -720,19 +762,94 @@ class MlpLayer:
                 desc.semaphores = list(desc.semaphores) + list(s_desc.semaphores)
                 io = io + s_io
         elif root:
-            s_io, s_desc = self.site.program(
-                self.streams,
-                f=self.f if post else None,
-                params=SiteRef(self.table, self.site_index),
-                y=self.y,
-                norm_out=self._norm_out(),
-            )
+            s_io, s_desc, resident_cbs = self._site_program(post)
             desc.kernels = list(desc.kernels) + list(s_desc.kernels)
             desc.cbs = list(desc.cbs) + list(s_desc.cbs)
             desc.semaphores = list(desc.semaphores) + list(s_desc.semaphores)
             io = io + s_io
         t.add_sender(desc, coord)
+        if root and self.site_resident:
+            io = io + self._place_resident(desc, resident_cbs)
         return desc, io
+
+    def _site_program(self, post):
+        """(io, descriptor, resident buffers) of the root's site. site_resident: the site in fused/ihc_site's resident
+        form, its three data buffers (constants page, norm weight, fn^T: the order of a site's run) taken out of
+        the descriptor and returned as program buffers for _place_resident."""
+        site = self.site
+        kwargs = dict(
+            f=self.f if post else None,
+            params=SiteRef(self.table, self.site_index),
+            y=self.y,
+            norm_out=self._norm_out(),
+        )
+        if not self.site_resident:
+            return (*site.program(self.streams, **kwargs), [])
+        assert self.gamma is None and self.table.gamma is not None, "site_resident: the norm's weight in the site table"
+        had = (site.chain, site.chain_next)
+        if site.chain is None:
+            # (the resident form names its data as ranges of an L1 tensor: any that holds a site's bytes on the site
+            # cores will do for the descriptor, the three buffers are replaced below)
+            assert self.arena is not None, "site_resident without a chain on the site: MlpLayer(arena=True)"
+            root_arena = ttnn.get_device_tensors(self.arena)[self.topo.chip(self.topo.root)]
+            site.set_chain(root_arena, 0, 0, lambda index: None, io=self.arena)
+        try:
+            s_io, s_desc = site.program(self.streams, resident=True, **kwargs)
+        finally:
+            site.chain, site.chain_next = had
+        b = site.cb_base
+        ids = (b + 5, b + 10, b + 2)  # CB_CONST, CB_GAMMA, CB_W of fused/ihc_site op.py
+        by_id = {int(cb.format_descriptors[0].buffer_index): cb for cb in s_desc.cbs}
+        sizes = (sf.PAGE, site.py * sf.PAGE, 4 * site.px * sf.PAGE)
+        assert [by_id[i].total_size for i in ids] == list(sizes), [by_id[i].total_size for i in ids]
+        resident = [
+            ttnn.CBDescriptor(
+                total_size=by_id[i].total_size,
+                core_ranges=site.grid,
+                format_descriptors=list(by_id[i].format_descriptors),
+            )
+            for i in ids
+        ]
+        s_desc.cbs = [cb for cb in s_desc.cbs if int(cb.format_descriptors[0].buffer_index) not in ids]
+        return s_io, s_desc, resident
+
+    def _fetch(self):
+        if getattr(self, "_site_fetch", None) is None or self._site_fetch.table is not self.table:
+            self._site_fetch = sf.SiteFetch(self.mesh, self.site, self.table)
+        return self._site_fetch
+
+    def _place_resident(self, desc, resident_cbs):
+        """site_resident, the root's program complete but for these: the site's three data buffers LAST on the site
+        cores (so that nothing of this program lies behind them and their place is this program's alone to fix:
+        ``site_offset``), and the fetch of the next attention site into the site's chain range by the root's reduce
+        cores, when the site has a chain. Returns the io tensors to add."""
+        site_cores = [(c.x, c.y) for c in self.site.cores]
+        ends = sf.cb_ends(desc)
+        self.site_offset = max(ends.get(c, 0) for c in site_cores)
+        desc.cbs = list(desc.cbs) + list(resident_cbs)
+        site = self.site
+        nxt = site.chain_next(self.site_index) if site.chain is not None else None
+        if nxt is None or not 0 <= nxt < self.table.sites:
+            return []
+        return self._fetch().append_relay(
+            desc, nxt, site.chain["address"], self.root_reduce, hold_us=self.chain_hold_us, stamps=self.fetch_stamps
+        )
+
+    def fetch_program(self, post=False, hold_us=0.0):
+        """site_resident: the fetch of this layer's site data as a program of its own on the root (what fused/model
+        runs inside P2): (io, MeshProgramDescriptor). After it the program(post) of the same layer finds its site's
+        data in place."""
+        assert self.site_resident
+        self.program(post)  # (fixes site_offset)
+        io, desc = self._fetch().own_descriptor(self.site_index, self.site_offset, hold_us=hold_us)
+        mesh_desc = ttnn.MeshProgramDescriptor()
+        root = ttnn.MeshCoordinate(*self.topo.root)
+        mesh_desc[ttnn.MeshCoordinateRange(root, root)] = desc
+        return io, mesh_desc
+
+    def run_fetch(self, post=False):
+        io, desc = self.fetch_program(post)
+        (ttnn.experimental.prepare_generic_op if is_mock() else ttnn.generic_op)(io, desc)
 
     def layer_state(self):
         """layer_args: what set_layer left, to be put back with use() before another layer's descriptors are built."""

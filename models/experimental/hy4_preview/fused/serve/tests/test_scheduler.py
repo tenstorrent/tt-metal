@@ -422,6 +422,71 @@ def test_layout_weighs_a_row_against_the_pass():
         assert rate(widths) >= rate([1] * users) - 1e-12
 
 
+def test_block_max_changed_while_serving():
+    """set_block_max between passes: the requests in decode go on, one row a conversation or in blocks, and every
+    request gets exactly its tokens."""
+    import time
+
+    cfg, eng, sched, client = make_blocks(start=False, rows=8, block_max=4, kv_tokens=64 * FRAME)
+    sched.set_block_max(1)
+    rng = np.random.default_rng(13)
+    asked = 30000
+    reqs = [client.send(rng.integers(0, 120000, 4100 + 300 * i).astype(np.int32), asked, ignore_eos=True) for i in range(2)]
+    sched.start()
+    seen = lambda: len(eng.blocks_seen)
+
+    def wait(cond):
+        for _ in range(200000):
+            if cond():
+                return
+            time.sleep(0.0005)
+        raise AssertionError("the loop did not get there")
+
+    wait(lambda: min(r.generated for r in reqs) >= 50)
+    assert seen() == 0 and sched.block_max == 1  # one row a conversation so far
+    sched.set_block_max(4)
+    wait(lambda: seen() >= 50)
+    sched.set_block_max(1)
+    wait(lambda: sched.block_max == 1)
+    mark, at = seen(), min(r.generated for r in reqs)
+    wait(lambda: min(r.generated for r in reqs) >= at + 50)
+    assert seen() == mark
+    sched.set_block_max(2)
+    assert client.wait(*reqs) == ["length"] * 2
+    assert all(r.generated == asked == len(client.out[r.rid]) for r in reqs)
+    assert max(len(b.rows) for p in eng.blocks_seen[:mark] for b, _ in p) == 4
+    assert seen() > mark and max(len(b.rows) for p in eng.blocks_seen[mark:] for b, _ in p) == 2
+    sched.store.check()
+    sched.stop()
+    assert sched.fatal is None
+
+
+def test_clear_store_between_two_measurements():
+    """clear_store: once nothing is served every conversation is forgotten: the same prompt is new again."""
+    import time
+
+    cfg, eng, sched, client = make(kv_tokens=16 * FRAME)
+    rng = np.random.default_rng(14)
+    ids = rng.integers(0, 120000, 9000).astype(np.int32)
+    a = client.send(ids, 5)
+    client.wait(a)
+    b = client.send(ids, 5)
+    client.wait(b)
+    assert (a.kind, b.kind, b.passes) == ("new", "continue", 0) and sched.stats()["kv_conversations"] == 1
+    sched.clear_store()
+    for _ in range(4000):
+        if sched.stats()["kv_conversations"] == 0:
+            break
+        time.sleep(0.001)
+    assert sched.stats()["kv_conversations"] == 0 and sched.stats()["kv_used_tokens"] == 0
+    c = client.send(ids, 5)
+    client.wait(c)
+    assert (c.kind, c.passes) == ("new", 3)
+    sched.store.check()
+    sched.stop()
+    assert sched.fatal is None
+
+
 def test_layout_by_length():
     """The rules that weigh a row by the request: "short" (1 / output limit) and "young" (1 / (128 + tokens so far))
     give the rows to the requests with the fewest tokens; a long one keeps one row where a further row would cost

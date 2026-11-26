@@ -48,6 +48,33 @@ inline uint16_t to_bf16(uint64_t v, int32_t frac) {
 }
 }  // namespace
 
+#ifdef HY4_HUB_EARLY
+// (fused/layer_mlp/kernels/mlp_hub.cpp, MlpLayer(hub_early=True)) What of this hub's start needs no x, as a function
+// the layer's hub calls BEFORE it waits for x: the layer's bias out of the runtime arguments (E words), the status
+// words to zero (16 + 2 x 160 words), the output count. Where they stand in kernel_main they run between x's arrival
+// and its multicast to the chip's cores: about 600 word stores on the pass's critical path on every chip.
+static inline void hy4_moe_hub_early() {
+#ifdef HY4_BIAS_ARG
+    {
+        constexpr uint32_t E = get_compile_time_arg_val(9);
+        volatile tt_l1_ptr uint32_t* bias_words =
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(3));
+        for (uint32_t e = 0; e < E; ++e) {
+            bias_words[e] = get_arg_val<uint32_t>(HY4_BIAS_ARG + e);
+        }
+    }
+#endif
+    invalidate_l1_cache();
+    volatile tt_l1_ptr uint32_t* status = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(1));
+    const uint32_t runs = status[hy4moe::ST_RUNS];
+    for (uint32_t i = 0; i < hy4moe::ST_WORDS; ++i) {
+        status[i] = 0;
+    }
+    status[hy4moe::ST_RUNS] = runs + 1;
+    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(hy4moe::SEM_OUT))[0] = 0;
+}
+#endif
+
 void kernel_main() {
 #ifdef HY4_LAUNCH_ONLY  // measurement only: what launching this program costs
     return;
@@ -74,9 +101,10 @@ void kernel_main() {
     constexpr uint32_t K = get_compile_time_arg_val(10);
     constexpr uint32_t scale_q16 = get_compile_time_arg_val(11);
     constexpr uint32_t expert_base = get_compile_time_arg_val(12);
-#ifdef HY4_BIAS_ARG
+#if defined(HY4_BIAS_ARG) && !defined(HY4_HUB_EARLY)
     // The layer's selection bias as E runtime arguments (Q30 words) from this index on: copied into the bias buffer
     // before x goes out, so before the router cores or this core read it (one program for many layers).
+    // (HY4_HUB_EARLY: hy4_moe_hub_early did it, and the status words below, before x arrived)
     {
         volatile tt_l1_ptr uint32_t* bias_words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(bias_addr);
         for (uint32_t e = 0; e < E; ++e) {
@@ -94,6 +122,7 @@ void kernel_main() {
 
     invalidate_l1_cache();
     volatile tt_l1_ptr uint32_t* status = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(status_addr);
+#ifndef HY4_HUB_EARLY
     const uint32_t runs = status[hy4moe::ST_RUNS];
     for (uint32_t i = 0; i < hy4moe::ST_WORDS; ++i) {
         status[i] = 0;
@@ -101,6 +130,7 @@ void kernel_main() {
     status[hy4moe::ST_RUNS] = runs + 1;
     // the down cores count themselves here at the end; whoever consumes the output takes the count from zero
     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(hy4moe::SEM_OUT))[0] = 0;
+#endif
 #ifdef HY4_TIMING
     const uint32_t t0 = hy4moe::now();
 #endif

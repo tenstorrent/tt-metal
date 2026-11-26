@@ -140,9 +140,18 @@ class DeviceFormats(SelMTP):
         self.depth_now = 0
         return super().fill(*args, **kw)
 
-    def step(self, *args, **kw):
+    # appendless: a draft step attends the cache's entries up to its ANCHOR only: not its own entry, not the entries
+    # of the draft steps before it (the device form in which every row of a block runs the steps at once and no step
+    # writes the cache: goal50/draft/CHANGES.md section 13)
+    appendless = False
+
+    def step(self, hidden, embeds, positions, cache, visible, extra=(), record=None):
         self.depth_now += 1
-        return super().step(*args, **kw)
+        if not self.appendless:
+            return super().step(hidden, embeds, positions, cache, visible, extra, record)
+        x = self.project(hidden, embeds, positions)
+        a, q_resid, latent, cos, sin = self.latent(x, positions)
+        return self.finish(x, self.attend(a, q_resid, cos, sin, cache.latent, visible, ()), record), latent
 
     def project(self, hidden, embeds, positions):
         if self.input_form == "x":
@@ -194,8 +203,24 @@ def top_margin(out, head, chunk=256):
     return torch.cat(ids), torch.cat(margins)
 
 
-def run(layer, emb, head, seq, depth=3, dtype=torch.bfloat16):
-    """seq: a recording (its file's path, or the dict). dtype: what the row tensors are kept as."""
+def draft_from(mtp, embedding, lm_head, hidden, next_tokens, depth, anchors, start):
+    """reference/mtp.py ``draft`` with the layer's cache starting at position ``start`` (the positions before it
+    have no entry: a prompt that came from the prefill stack; start = the first position a decode pass ran)."""
+    S = hidden.shape[0]
+    out, cache = mtp.fill(hidden[start:], embedding[next_tokens[start:]].float(), positions=torch.arange(start, S))
+    out = out[anchors - start]
+    drafts, outputs, extra = [M.greedy(out, lm_head)], [out], []
+    for j in range(1, depth):
+        out, latent = mtp.step(out, embedding[drafts[-1]].float(), anchors + j, cache, anchors - start + 1, extra)
+        extra.append(latent)
+        drafts.append(M.greedy(out, lm_head))
+        outputs.append(out)
+    return torch.stack(drafts, dim=1), torch.stack(outputs)
+
+
+def run(layer, emb, head, seq, depth=3, dtype=torch.bfloat16, cache_start=False, window=0):
+    """seq: a recording (its file's path, or the dict). dtype: what the row tensors are kept as. cache_start: the
+    layer's cache starts at the first decode position (prompt_len - 1) instead of 0."""
     if not isinstance(seq, dict):
         seq = torch.load(seq, weights_only=False)
     assert seq.get("rope_pairing") == rope_pairing() == "interleaved", (seq.get("rope_pairing"), rope_pairing())
@@ -208,8 +233,15 @@ def run(layer, emb, head, seq, depth=3, dtype=torch.bfloat16):
         x = layer.project(hidden, emb[nxt].float(), torch.arange(S))
         anchors = torch.arange(N - 1, S - depth)
         rec = []
-        drafts, step_out = M.draft(layer, emb, head, hidden, nxt, depth, anchors, rec)
-        out = layer.fill(hidden, emb[nxt].float())[0]
+        if cache_start:
+            first = max(0, N - 1 - int(window))  # (``window`` prompt positions before it have entries too)
+            drafts, step_out = draft_from(layer, emb, head, hidden, nxt, depth, anchors, first)
+            out = torch.zeros_like(hidden)
+            out[first:] = layer.fill(hidden[first:], emb[nxt[first:]].float(), positions=torch.arange(first, S))[0]
+            rec = [{"router_indices": None}]
+        else:
+            drafts, step_out = M.draft(layer, emb, head, hidden, nxt, depth, anchors, rec)
+            out = layer.fill(hidden, emb[nxt].float())[0]
         assert torch.equal(out[anchors], step_out[0])
         d1, margin1 = top_margin(out, head)
     assert torch.equal(d1[anchors], drafts[:, 0])
@@ -241,6 +273,9 @@ def main():
         help="device-table-const: the constant scalars of draft steps 1, 2 (a,b), or 'auto': the mean 1 / RMS of the "
         "fp32 files' step outputs (--compare); default: the first pass's constant at every step",
     )
+    ap.add_argument("--cache-start", action="store_true", help="the layer's cache starts at the first decode position")
+    ap.add_argument("--window", type=int, default=0, help="--cache-start: that many prompt positions before it have entries")
+    ap.add_argument("--appendless", action="store_true", help="draft steps attend the entries up to their anchor only")
     ap.add_argument("recordings", nargs="+", help="<name>=<seq.pt>")
     args = ap.parse_args()
     torch.set_num_threads(args.threads)
@@ -272,6 +307,7 @@ def main():
                 layer.r_steps = [float(v) for v in args.step_scalars.split(",")]
             if layer.r_steps is not None:
                 print(f"HY4_G50D control: the draft steps' scalars {[round(v, 4) for v in layer.r_steps]}", flush=True)
+        layer.appendless = bool(args.appendless)
         t1 = time.perf_counter()
         layer.convert_experts(args.threads)
         print(f"HY4_G50D control: the experts as BFP4 terms in {time.perf_counter() - t1:.0f} s", flush=True)
@@ -281,7 +317,7 @@ def main():
     for item in args.recordings:
         name, path = item.split("=", 1)
         t1 = time.perf_counter()
-        res = run(layer, emb, head, path, args.depth)
+        res = run(layer, emb, head, path, args.depth, cache_start=args.cache_start, window=args.window)
         torch.save(res, os.path.join(args.out, f"{name}.pt"))
         a = res["accepted"]
         print(
@@ -302,6 +338,20 @@ def main():
                 res["out"].float() - res["out"].float().mean(-1, keepdim=True), ref["out"].float() - ref["out"].float().mean(-1, keepdim=True), dim=-1
             )
             A = lambda acc: [round(float(acc.clamp(max=j).float().mean()), 3) for j in range(1, args.depth + 1)]
+            # by the anchor's distance from the first decode position (the cache's age when it starts there)
+            dist = res["anchors"] - (N - 1)
+            bins = [(0, 16), (16, 64), (64, 1 << 30)]
+            by_age = [
+                (f"{lo}..{min(hi, int(dist.max()) + 1) - 1}", A(res["accepted"][(dist >= lo) & (dist < hi)]), A(ref["accepted"][(dist >= lo) & (dist < hi)]))
+                for lo, hi in bins
+                if bool(((dist >= lo) & (dist < hi)).any())
+            ]
+            print(
+                f"HY4_G50D control {name} [{args.formats}{f', cache from the first decode position - {args.window}' if args.cache_start else ''}"
+                f"{', steps attend up to their anchor only' if args.appendless else ''}]: A_1 / A_2 / A_3 by the anchor's distance "
+                f"from the first decode position (this run, fp32 with the whole cache): {by_age}",
+                flush=True,
+            )
             print(
                 f"HY4_G50D control {name} [{args.formats}] against fp32: draft 1 equal on {int(same.sum())} of {S} positions "
                 f"({int(same[N - 1 :].sum())} of {S - N + 1} decode rows); by the fp32 top-1 margin (below 0.5, 0.5 to 2, 2 to 5, above 5) "

@@ -97,6 +97,15 @@ class ServeConfig:
     draft_pass_s: float = 0.00063
     accept: str = "agentx"
     accept_seed: int = 1
+    # The device's form of the chain (fused/model DecodeModel.decode_blocks): only a block that was accepted WHOLE
+    # hands on more than one draft (its last row's draft steps); any other block hands on one (its anchor's fill).
+    # False: every block hands on what the next one can use.
+    chain_whole: bool = False
+    # what a pass costs more when a block wants more than one draft (the draft steps; on the board today the host
+    # writes a selection table a step)
+    step_pass_s: float = 0.0
+    # the histogram itself (blocks of depth 3 with 0 / 1 / 2 / 3 drafts accepted) in place of ACCEPT_HIST[accept]
+    accept_hist: tuple = ()
     # Store copies (host-bound launches on 32 chips): fixed + per frame. Fitted to the store's replay log: copy-in
     # 2.3 ms at 10 frames per request, copy-out 2.9 ms at 3.2 frames, 0.085 ms per frame (untraced 12 -> 64 frames).
     copy_in_s: float = 0.00145
@@ -131,6 +140,9 @@ class ServeConfig:
 
     def prefill_cost(self, start: int, end: int) -> float:
         return self.prefill_pass_s + self.prefill_per_token_s * (end - start) + self.prefill_per_context_token_s * start
+
+    def hist(self) -> tuple:
+        return tuple(self.accept_hist) or ACCEPT_HIST[self.accept]
 
     def decode_cost(self, live_rows: int) -> float:
         """Seconds of a decode pass with ``live_rows`` rows in use (drafts not included)."""

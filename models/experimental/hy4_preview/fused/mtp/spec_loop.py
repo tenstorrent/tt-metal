@@ -113,7 +113,8 @@ def spec_pass_device(blocks, model, layout, convs, limits=None, stop=(), want_lo
         if v.fill and not conv.forced and not v.stopped:
             row = first + v.fill[-1][0]
             mine = [int(drafts[row])]
-            if row == first + n - 1:  # the anchor is the block's last row: its chain is the conversation's
+            # the anchor row ran the steps: every row does (chain "rows"), or it is the block's last row
+            if getattr(model, "draft_chain", "last") == "rows" or row == first + n - 1:
                 for ids_i in chain:
                     if ids_i[row] is None:
                         break

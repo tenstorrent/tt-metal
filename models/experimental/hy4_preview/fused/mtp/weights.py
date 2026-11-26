@@ -28,6 +28,10 @@ MTP_LAYER = 78  # the layer slot behind the backbone's 78
 PREFIX = "model.mtp_layers.0."
 STREAMS_ENV = "HY4_MTP_STREAMS"  # where the layer's expert streams are (prepare_experts' --out)
 DEFAULT_STREAMS = os.environ.get(STREAMS_ENV, "generated/hy4_preview/moe_streams_mtp")
+# the layer's experts in the SHARED order (a model with expert_order="shared": fused/moe prepare.py format 2 of layer
+# 78, made by goal50/engine/r5/prepare_mtp_shared.py)
+SHARED_STREAMS_ENV = "HY4_MTP_SHARED_STREAMS"
+DEFAULT_SHARED_STREAMS = os.environ.get(SHARED_STREAMS_ENV, "/mnt/data/zni/hy4/kernel/weights/moe_mtp_shared")
 
 
 def tensors(names):

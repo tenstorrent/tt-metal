@@ -17,7 +17,7 @@ import random
 import time
 from typing import NamedTuple, Protocol, Sequence
 
-from models.experimental.hy4_preview.fused.serve.config import ACCEPT_HIST, ServeConfig
+from models.experimental.hy4_preview.fused.serve.config import ServeConfig
 
 
 class Block(NamedTuple):
@@ -26,13 +26,16 @@ class Block(NamedTuple):
     P + j, at position P + j (visible length P + j + 1). len(rows) == 1 + len(drafts); a block of one row is a
     plain decode step. All rows are bound to the conversation's frames (the tables). ``want``: the drafts the
     conversation's next block can use (its rows in the layout - 1); a pass in which no block wants any needs no
-    draft pass behind it."""
+    draft pass behind it. ``start``: the position of the request's first decode pass (its last prompt token's):
+    the drafter has an entry of its own for the positions from there on only (the prompt below it came from the
+    prefill stack, which does not run the drafter's layer)."""
 
     rows: tuple
     token: int
     position: int
     drafts: tuple = ()
     want: int = 0
+    start: int = 0
 
 
 class BlockResult(NamedTuple):
@@ -106,7 +109,7 @@ class EmulatedEngine:
         # verify blocks: the accepted drafts of a block of depth 3 drawn per block from the measured histogram
         self.max_block = cfg.block_max
         self._rng = random.Random(cfg.accept_seed)
-        self._hist = ACCEPT_HIST[cfg.accept]
+        self._hist = cfg.hist()
         self.rows_in_passes = 0  # live rows over all decode passes
         self.block_rows = {}  # rows of a block -> blocks run
         self.accepted = {}  # (drafts of a block, accepted) -> blocks
@@ -185,7 +188,7 @@ class EmulatedEngine:
         assert 0 < live <= self.rows and len(set(seen)) == live, (live, self.rows)
         self.count["decode"] += 1
         self.rows_in_passes += live
-        out, drafting = [], False
+        out, drafting, stepping = [], False, False
         for b in blocks:
             k = len(b.drafts)
             assert len(b.rows) == 1 + k <= self.max_block, (len(b.rows), k, self.max_block)
@@ -194,8 +197,13 @@ class EmulatedEngine:
             tokens = tuple(self._next(b.rows[0]) for _ in range(a + 1))
             self.block_rows[1 + k] = self.block_rows.get(1 + k, 0) + 1
             self.accepted[(k, a)] = self.accepted.get((k, a), 0) + 1
-            drafts = (0,) * min(b.want, self.max_block - 1)  # (ids of no use: the text is the filler's)
+            n = min(b.want, self.max_block - 1)
+            if self.cfg.chain_whole and a < k:  # (the device: the chain is the block's LAST row's)
+                n = min(n, 1)
+            drafts = (0,) * n  # (ids of no use: the text is the filler's)
             drafting = drafting or b.want > 0
+            stepping = stepping or b.want > 1
             out.append(BlockResult(a, tokens, drafts))
-        self._spend("decode", self.cfg.decode_cost(live) + (self.cfg.draft_pass_s if drafting else 0.0))
+        cost = self.cfg.decode_cost(live) + (self.cfg.draft_pass_s if drafting else 0.0)
+        self._spend("decode", cost + (self.cfg.step_pass_s if stepping else 0.0))
         return out

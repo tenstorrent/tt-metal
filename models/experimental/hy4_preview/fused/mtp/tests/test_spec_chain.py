@@ -69,6 +69,24 @@ FEED = os.environ.get("HY4_SPEC_FEED", "1") == "1"
 # DecodeModel(check_every=): 0: no status read between passes (0.42 s each: the host's times of a pass are then the
 # pass's own); the status is read at the end of every run either way
 CHECK = int(os.environ.get("HY4_SPEC_CHECK", "64"))
+# "0": the draft's selections in the forms before the range form (the fill: the table the verify pass's last
+# full-indexer layer left; a step: a table the host writes before every pass)
+RANGES = os.environ.get("HY4_SPEC_RANGES", "1") == "1"
+# which rows run the draft steps (DecodeModel.set_draft_input(chain=)): "rows" (every live row; the default with the
+# range form) or "last" (a block's last row: the chain of a block accepted whole)
+CHAIN = os.environ.get("HY4_SPEC_CHAIN", "rows" if RANGES else "last")
+# DecodeModel(expert_order=): "shared": every MoE layer, the MTP layer too, on its shared-order streams (the form of
+# a model beside a prefill stack that shares experts; HY4_SHARED_STREAMS, HY4_MTP_SHARED_STREAMS)
+ORDER = os.environ.get("HY4_SPEC_ORDER", "present")
+# the paged form as serving has it: every conversation STARTS at position START (the layer has no entry below it:
+# the starts page of the range form; the stores hold zeros there) and HY4_SPEC_FRAMES=scatter binds it to pool frames
+# that are not its slot's, in another order (HY4_SPEC_MAXPOS=16384: two frames a conversation; START = 8100 with a
+# prompt of 200 crosses the frame boundary at 8,192)
+START = int(os.environ.get("HY4_SPEC_START", "0"))
+SCATTER = os.environ.get("HY4_SPEC_FRAMES", "identity") == "scatter"
+MAXPOS = int(os.environ.get("HY4_SPEC_MAXPOS", "8192"))
+# the drafts every run handed on are kept per form of the draft's selection and compared with the other form's
+KEEP_DIR = os.environ.get("HY4_SPEC_KEEP", "/mnt/data/zni/hy4/kernel/goal50/draft/plain")
 assert STEPS == 0 or INPUT == "device", "draft steps run in the pass's trace: HY4_SPEC_INPUT=device"
 REPLAYS = 20
 TRACE_REGION = 64 << 20
@@ -108,7 +126,9 @@ def blocks_pass(model, layout, convs, limits):
     for g, (first, n) in plan.blocks.items():
         c = convs[g]
         assert not c.forced
-        blocks.append(Block(tuple(range(first, first + n)), c.token, c.position, tuple(c.drafts[: n - 1]), layout.widths[g] - 1))
+        blocks.append(
+            Block(tuple(range(first, first + n)), c.token, c.position, tuple(c.drafts[: n - 1]), layout.widths[g] - 1)
+        )
         groups.append(g)
     t0, before = time.perf_counter(), model.host_s.get("step rows", 0.0)
     results = [BlockResult(*r) for r in model.decode_blocks(blocks)]
@@ -126,15 +146,24 @@ def blocks_pass(model, layout, convs, limits):
     return plan, ids, None, verdicts, None
 
 
+def conv_at(tokens):
+    """A conversation that begins with ``tokens`` at position START."""
+    conv = P.Conv.start(tokens)
+    conv.position = conv.written = START
+    return conv
+
+
 def run(blocks, model, block_input, seqs, slots, drafting, label, width=2):
     """The conversations as groups of ``width`` rows on ``slots``. drafting: the draft pass after every verify pass.
     Returns (generated tokens per conversation, facts)."""
     layout = P.Layout.uniform(8, width, groups=len(seqs))
     blocks.bind_layout(layout, slots)
-    convs = [P.Conv.start(s) for s in seqs]
+    convs = [conv_at(s) for s in seqs]
     left, got = [GEN] * len(seqs), [[] for _ in seqs]
     hist = [dict() for _ in seqs]
-    history, chains = [list(s[:1]) for s in seqs], [dict() for _ in seqs]  # committed tokens; anchor -> drafts handed on
+    history, chains = [list(s[:1]) for s in seqs], [
+        dict() for _ in seqs
+    ]  # committed tokens; anchor -> drafts handed on
     passes, gen_passes, t0, host = 0, [0] * len(seqs), time.perf_counter(), {"verify": 0.0, "relay": 0.0}
     api_passes = [0]  # passes that went through DecodeModel.decode_blocks
     while any(left):
@@ -193,6 +222,8 @@ def run(blocks, model, block_input, seqs, slots, drafting, label, width=2):
 def against_reference(chains, history):
     """Per conversation, by draft depth: (drafts equal to the fp32 reference's at the same anchor, drafts compared)."""
     out = []
+    if START:
+        return None
     for name, mine, tokens in zip(NAMES, chains, history):
         path = f"{REF}/{name}.pt"
         if not os.path.isfile(path):
@@ -210,6 +241,43 @@ def against_reference(chains, history):
     return out
 
 
+def keep_chains(chains, history, label):
+    """The drafts handed on (per conversation {anchor: drafts}) kept for this form of the draft's selection (range /
+    tables, the chain's form, the frames) and compared with the kept runs that should give the same drafts: the
+    other form of the selection, and the same form on the other frames (identity / scattered: the same rows of the
+    same conversations through other pool frames)."""
+    variant = ("ranges" if RANGES else "tables") + ("_rows" if CHAIN == "rows" else "")
+    order = "" if ORDER == "present" else f"_{ORDER}"
+    name = lambda v, scatter=SCATTER: os.path.join(
+        KEEP_DIR,
+        f"chains_L{LAYERS}_{SPLIT}_{'-'.join(NAMES)}_P{PROMPT}_G{GEN}_W{WIDTH}_S{STEPS}_at{START}_M{MAXPOS}"
+        f"_{'scatter_' if scatter else ''}{v}{order}.pt",
+    )
+    os.makedirs(KEEP_DIR, exist_ok=True)
+    torch.save({"chains": chains, "history": history}, name(variant))
+    others = [("tables" if variant == "ranges" else "ranges", SCATTER), (variant, not SCATTER)]
+    for other, scatter in others:
+        path = name(other, scatter)
+        if not os.path.isfile(path):
+            continue
+        old = torch.load(path, weights_only=False)
+        rows = []
+        for mine, theirs, h, ho in zip(chains, old["chains"], history, old["history"]):
+            both = sorted(set(mine) & set(theirs))
+            depth = max([len(mine[a]) for a in both] + [1])
+            equal = [
+                sum(1 for a in both if len(mine[a]) > j and len(theirs[a]) > j and mine[a][j] == theirs[a][j])
+                for j in range(depth)
+            ]
+            had = [sum(1 for a in both if len(mine[a]) > j and len(theirs[a]) > j) for j in range(depth)]
+            rows.append((len(mine), len(theirs), len(both), list(zip(equal, had)), h == ho))
+        logger.info(
+            f"HY4_G50D {label} DRAFTS [{variant}{', scattered frames' if SCATTER else ''}] against [{other}"
+            f"{', scattered frames' if scatter else ''}] ({path}), per conversation (anchors here, anchors there, anchors in "
+            f"both, by depth 1 .. (drafts equal, drafts in both), the committed texts equal): {rows}"
+        )
+
+
 def arm_all(blocks, model, seqs, got, slots, width=2):
     """One more pass with ALL rows live: every conversation as a block of ``width`` at its last positions but one
     (the committed tokens as the block's rows: positions the run wrote; the pass rewrites them with the same rows).
@@ -221,7 +289,7 @@ def arm_all(blocks, model, seqs, got, slots, width=2):
     for s, g in zip(seqs, got):
         hist = list(s) + list(g)
         q = len(hist) - width - 1
-        convs.append(P.Conv(position=q, token=hist[q], drafts=tuple(hist[q + 1 : q + width])))
+        convs.append(P.Conv(position=START + q, token=hist[q], drafts=tuple(hist[q + 1 : q + width])))
     plan = P.plan_pass(layout, convs)
     if model.draft_block is not None:
         model.draft_block.set_forced([None] * 8)
@@ -240,13 +308,25 @@ def test_spec_chain(mesh_device):
     selection = "its own table" if OWN_TABLE else "the last full layer's"
     label = (
         f"spec chain [{LAYERS} layers + the MTP layer, {SPLIT}, generated {GEN}, recordings {NAMES}, the draft's selection "
-        f"{selection}, block input on the {INPUT}, {STEPS} draft steps in the trace, groups of {WIDTH} rows, inputs {'on the device' if FEED else 'from the host'}]"
+        f"{selection}, block input on the {INPUT}, {STEPS} draft steps in the trace, groups of {WIDTH} rows, inputs {'on the device' if FEED else 'from the host'}, the draft's selection "
+        f"{'in the range form' if RANGES else 'by tables'}, chain {CHAIN}{', experts in the shared order' if ORDER == 'shared' else ''}"
+        f"{f', conversations from position {START}' if START else ''}{', scattered pool frames' if SCATTER else ''}]"
     )
     seqs = prompts()
     model = SpecDecodeModel(
-        mesh_device, layers=LAYERS, max_positions=8192, trace=True, keep_logits=False, mlp_split=SPLIT, feed=FEED, check_every=CHECK
+        mesh_device,
+        layers=LAYERS,
+        max_positions=MAXPOS,
+        trace=True,
+        keep_logits=False,
+        mlp_split=SPLIT,
+        feed=FEED,
+        check_every=CHECK,
+        expert_order=ORDER,
     )
     blocks = Blocks(model)
+    if SCATTER:  # conversation key s on the frames of slot 7 - s, last frame first
+        blocks.frames_of = lambda s: list(reversed(model.identity_frames(7 - s)))
     if INPUT == "device":
         from models.experimental.hy4_preview.fused.mtp import block_input as BI
         from models.experimental.hy4_preview.fused.projections import prepare as PP
@@ -256,13 +336,14 @@ def test_spec_chain(mesh_device):
             table = torch.zeros(model.vocab, HIDDEN, dtype=torch.bfloat16)
         else:
             table = BI.token_table(parts, PP.checkpoint_tensors(["model.embed_tokens.weight"])[0], WEIGHTS)
-        model.set_draft_input(BI.DeviceBlockInput(model, parts, table), steps=STEPS)
+        model.set_draft_input(BI.DeviceBlockInput(model, parts, table), steps=STEPS, ranges=RANGES, chain=CHAIN)
+        model.set_draft_starts([START] * 8)
     per_round = 8 // WIDTH  # conversations of the speculative run at a time
     if is_mock() and INPUT == "device":
         some = seqs[:per_round]
         layout = P.Layout.uniform(8, WIDTH, groups=len(some))
         blocks.bind_layout(layout, list(range(len(some))))
-        convs = [P.Conv.start(s[:3]) for s in some]
+        convs = [conv_at(s[:3]) for s in some]
         widths = []
         for i in range(6):  # (the mock's ids are 0: forced blocks, then blocks of the drafts the walk hands on)
             if API == "blocks" and not any(c.forced for c in convs):
@@ -307,7 +388,14 @@ def test_spec_chain(mesh_device):
     for lo in range(0, n, per_round):  # (rounds of the conversations the 8 rows hold at WIDTH rows each)
         hi = min(lo + per_round, n)
         got, facts = run(
-            blocks, model, block_input, seqs[lo:hi], list(range(n + lo, n + hi)), True, f"{label} spec {NAMES[lo:hi]}", WIDTH
+            blocks,
+            model,
+            block_input,
+            seqs[lo:hi],
+            list(range(n + lo, n + hi)),
+            True,
+            f"{label} spec {NAMES[lo:hi]}",
+            WIDTH,
         )
         spec += got
         if sf is None:
@@ -335,7 +423,7 @@ def test_spec_chain(mesh_device):
                 f"HY4_G50D {label} DecodeModel.decode_blocks, the serving loop's call, {calls} passes (while generating; up to "
                 f"{per_round} conversations): {1e3 * API_CLOCK['the call'] / calls:.3f} ms a call on the host, of which its draft "
                 f"steps' writes (step pages / positions and RoPE, the selection tables) "
-                f"{1e3 * API_CLOCK[STEP_WRITES] / calls:.3f} ms; the host's writes of the pass's "
+                f"{1e3 * API_CLOCK[STEP_WRITES] / calls:.3f} ms; writes of the starts page {getattr(model, 'starts_writes', 0)}; the host's writes of the pass's "
                 f"inputs over the whole test: {model.feed.writes if model.feed is not None else 'every pass (feed=False)'}"
             )
         n_passes = max(CLOCK.pop("passes", 1), 1)
@@ -393,6 +481,7 @@ def test_spec_chain(mesh_device):
             ]
         )
     total_passes = sum(sf["gen_passes"])
+    keep_chains(sf["chains"], sf["history"], label)
     against = against_reference(sf["chains"], sf["history"])
     if against:
         logger.info(
