@@ -4,7 +4,7 @@
 """Verify blocks on the decode model as it is (MTP.md 4e step 1; fused/mtp/blocks.py): 8 rows of a pass as two blocks
 of 4 consecutive positions of two conversations, and as four blocks of 2, against 8 rows of 8 conversations.
 
-One model (fused/model DecodeModel, traced, built with the readers' frame tables on), phases in this order:
+One model (fused/model DecodeModel(tables=True), traced), phases in this order:
 
   plain      8 conversations, one a row (identity tables): HY4_BLK_PROMPT tokens of each forced, then HY4_BLK_GEN
              tokens generated greedily on the device. Its tokens are the truth of everything below; the logits of
@@ -41,7 +41,7 @@ import ttnn
 from models.experimental.hy4_preview.fused.model.decode_model import DecodeModel
 from models.experimental.hy4_preview.fused.model.program import is_mock
 from models.experimental.hy4_preview.fused.mtp import plan as P
-from models.experimental.hy4_preview.fused.mtp.blocks import Blocks, frame_readers
+from models.experimental.hy4_preview.fused.mtp.blocks import Blocks
 from models.experimental.hy4_preview.tests.common import pcc
 from models.experimental.hy4_preview.tt import prefill_bridge as pb
 
@@ -52,10 +52,8 @@ PROMPT = int(os.environ.get("HY4_BLK_PROMPT", "96"))
 GEN = int(os.environ.get("HY4_BLK_GEN", "64"))
 REPLAYS = int(os.environ.get("HY4_BLK_REPLAYS", "20"))
 PHASES = os.environ.get("HY4_BLK_PHASES", "plain,time,b4_oracle,b4_mixed,b2_mixed").split(",")
-# "0": the model built WITHOUT the readers' frame tables (the trunk's form): phases plain and time, 8 conversations only
+# "0": the model built WITHOUT frame tables (DecodeModel(tables=False): the slot arithmetic): phases plain and time, 8 conversations only
 FRAMES = os.environ.get("HY4_BLK_FRAMES", "1") == "1"
-# "0" (a measurement): frame tables on, but the scan's descriptors without the rank (blocks.Blocks(rank_fix=False))
-RANK_FIX = os.environ.get("HY4_BLK_RANK_FIX", "1") == "1"
 # "long": 8 windows of the longest recording, for prompts above the top-k (2048), where a selection is made by scores
 SEQS = os.environ.get("HY4_BLK_SEQS", "mixed")
 KEEP_DIR = os.environ.get("HY4_BLK_KEEP", "/mnt/data/zni/hy4/kernel/goal50/draft/plain")
@@ -214,9 +212,9 @@ def run_blocks(blocks, name, layout, conv_ids, slots, truth, kept, right, label)
 
 def keep_plain(model, truth, kept, label):
     """The plain run's generated tokens, the logits of its last generated rows and the last full layer's selection of
-    its last pass, kept per variant of the build (frame tables with the scan's rank / without the rank / no frame
-    tables), and compared with the variants already kept: the same rows on the same stores must give the same bits."""
-    variant = ("frames" if RANK_FIX else "norank") if FRAMES else "noframes"
+    its last pass, kept per variant of the build (frame tables / no frame tables; before the trunk's
+    Stack gave the scan its rank there was a third, "norank": goal50/draft/NOTES.md), and compared with the variants already kept: the same rows on the same stores must give the same bits."""
+    variant = "frames" if FRAMES else "noframes"
     name = lambda v: os.path.join(KEEP_DIR, f"plain_L{LAYERS}_{SPLIT}_{SEQS}_P{PROMPT}_G{GEN}_{v}.pt")
     os.makedirs(KEEP_DIR, exist_ok=True)
     last = [sorted(k)[-min(GEN, 6) :] for k in kept]
@@ -226,7 +224,7 @@ def keep_plain(model, truth, kept, label):
         "selection": model.read_selection(),
     }
     torch.save(mine, name(variant))
-    for other in ("frames", "norank", "noframes"):
+    for other in ("frames", "noframes"):
         if other == variant or not os.path.isfile(name(other)):
             continue
         old = torch.load(name(other), weights_only=False)
@@ -317,18 +315,13 @@ def run_time(blocks, truth, label):
 def test_blocks(mesh_device):
     label = (
         f"blocks [{LAYERS} layers, {SPLIT}, prompt {PROMPT}, generated {GEN}{'' if FRAMES else ', no frame tables'}"
-        f"{'' if RANK_FIX else ', the scan WITHOUT its rank'}{'' if SEQS == 'mixed' else ', sequences ' + SEQS}]"
+        f"{'' if SEQS == 'mixed' else ', sequences ' + SEQS}]"
     )
     seqs = sequences()
-    build = lambda: DecodeModel(
-        mesh_device, layers=LAYERS, max_positions=8192, trace=True, keep_logits=True, mlp_split=SPLIT
+    model = DecodeModel(
+        mesh_device, layers=LAYERS, max_positions=8192, trace=True, keep_logits=True, mlp_split=SPLIT, tables=FRAMES
     )
-    if FRAMES:
-        with frame_readers():
-            model = build()
-    else:
-        model = build()
-    blocks = Blocks(model, rank_fix=RANK_FIX)
+    blocks = Blocks(model)
     if is_mock():
         one, four = P.Layout.uniform(8, 1), P.Layout.uniform(8, 4)
         blocks.step(P.plan_pass(one, [P.Conv.start(s[:2]) for s in seqs]))
@@ -347,7 +340,7 @@ def test_blocks(mesh_device):
         results["time"] = run_time(blocks, truth, label)
     # (right drafts 0 .. k, changing with the position: a multiplicative hash, so that no accepted count repeats itself)
     mixed = lambda c, p, k: ((p + 3 * c) * 2654435761 >> 9) % (k + 1)
-    if not FRAMES or not RANK_FIX:
+    if not FRAMES:
         return
     if "b4_oracle" in PHASES:
         results["b4_oracle"] = run_blocks(

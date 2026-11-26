@@ -1,11 +1,10 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Verify blocks on fused/model/decode_model.py DecodeModel as it is (MTP.md 4e step 1): several rows of a pass run
-consecutive positions of ONE conversation. No kernel and no file of the model is changed; this module is what the
-host has to do around it.
+"""Verify blocks on fused/model/decode_model.py DecodeModel(tables=True) as it is (MTP.md 4e step 1): several rows
+of a pass run consecutive positions of ONE conversation. No kernel and no file of the model is changed.
 
-What the model's own programs already do for a block:
+What the model's own programs do for a block:
   the append    every layer's P1 writes each row's latent row (and a full layer its index key) at the row's own
                 position through the row's FRAME TABLE (fused/kv_store), so rows with equal tables write
                 consecutive rows of one conversation; rows of one 32-row key block are patched into ONE read of the
@@ -15,89 +14,60 @@ What the model's own programs already do for a block:
   the order     a chip's append has drained before its P1 ends and the readers start in P2, so row j reads what
                 rows 0 .. j of the same pass wrote
 
-What the host writes (``Blocks``):
-  the frame tables   four tensors (the latent append's, the key append's, sparse_mla's row reader's, the scan's key
-                     reader's): the same table in every row of a group. The two readers take frame tables only
-                     behind their switches (HY4_SM_FRAMES / HY4_SCAN_FRAMES, off by default): ``frame_readers()``
-                     turns them on around the model's construction.
-  the positions      DecodeModel.step wants a row's position to be the row's own next one (one conversation a row):
-                     ``Blocks.step`` sets the rows' next positions from the plan before the pass.
-  the scan's rank    with frame tables the scan's key reader takes the layer's slot step from ``rank``, and
-                     Stack.selection_programs passes ``slots`` only: every full layer would scan the keys of rank 0.
-                     ``Blocks`` wraps the Scan's descriptor so that the rank follows the slots (the one-line change
-                     for fused/model/program.py is in the notes).
+What the model's interface gives (used here): ``tables=True`` (the readers, both appends and the scan through frame
+tables), ``identity_frames`` / its two ``Store`` objects (a conversation's pool frames and a table from them),
+``table_tensors`` (the four L1 tensors), ``bind_row(row, position)`` (a row's next position).
+
+What it does not give, and ``Blocks`` does by hand:
+  one conversation on several rows   ``DecodeModel.set_tables`` asserts "a frame is in two rows' tables" (one row a
+                conversation). ``Blocks.bind`` writes the same four tensors from the same Store tables without that
+                assertion when rows share frames (and calls set_tables itself when none do).
+  a block's positions                the model's bookkeeping is one next position a ROW: ``Blocks.step`` calls
+                bind_row for every row of the plan before the pass (row j of a block at P + j).
 """
 
 from __future__ import annotations
-
-from contextlib import contextmanager
 
 import ttnn
 from models.experimental.hy4_preview.fused.mtp import plan as P
 
 
-@contextmanager
-def frame_readers():
-    """Every SparseMla and Scan built inside reads through frame tables (identity tables until ``Blocks.bind``)."""
-    from models.experimental.hy4_preview.fused.indexer_scan import indexer_scan as isc
-    from models.experimental.hy4_preview.fused.sparse_mla import op as sm_op
-
-    before = sm_op.FRAMES_DEFAULT, isc.FRAMES_DEFAULT
-    sm_op.FRAMES_DEFAULT = isc.FRAMES_DEFAULT = True
-    try:
-        yield
-    finally:
-        sm_op.FRAMES_DEFAULT, isc.FRAMES_DEFAULT = before
-
-
 class Blocks:
-    """``model``: a DecodeModel built inside ``frame_readers()``, before its first step."""
+    """``model``: a DecodeModel. Built with tables=True: rows may share a conversation (``bind``). Built without:
+    row r is slot r (the like-for-like time of a pass without the readers' frame tables)."""
 
-    def __init__(self, model, rank_fix=True):
-        """rank_fix=False (a measurement only): the scan's descriptors as Stack.selection_programs builds them, every
-        full layer on the keys of rank 0."""
-        self.model, st = model, model.st
-        self.st = st
-        a, af, scan = st.a, st.af, st.scan
+    def __init__(self, model):
+        self.model, self.st = model, model.st
         self.slots = list(range(model.rows))
-        # (a model built outside frame_readers(): the readers' slot arithmetic, row r on slot r only; for the
-        # like-for-like time of a pass without the readers' frame tables)
-        self.framed = a.sm.frame_tables is not None
-        if not self.framed:
-            assert scan.frame_tables is None
-            return
-        assert scan.frame_tables is not None, "build the model in frame_readers()"
-        assert model.programs is None, "before the model's first step (the scan's descriptors are built there)"
-        self.latent, self.keys = a.append_geometry(), af.key_geometry
-        assert a.sm.geometry == self.latent and scan.geometry == self.keys, "the readers' stores are the appends'"
-        assert af.frames is a.frames
-        full, plain = st.full_layers, scan.descriptor
-
-        def descriptor(slots=None, rank=None):
-            if rank is None and slots is not None:
-                rank = slots[0] % full  # (Stack.selection_programs: slots[u] = u * full_layers + the layer's rank)
-                assert list(slots) == [u * full + rank for u in range(len(slots))], slots
-            return plain(slots=slots, rank=rank)
-
-        if rank_fix:
-            scan.descriptor = descriptor
+        self.framed = bool(getattr(model, "tables", False))
 
     def bind(self, slots) -> None:
-        """slots[r]: the store slot (a conversation's rows: user ``slots[r]`` of the slot-major stores) row r appends
-        to and reads. Rows of a group get the same slot. In place: four L1 tensors."""
-        st, n = self.st, self.model.rows
+        """slots[r]: the store slot (a conversation: the frames ``model.identity_frames(slot)``) row r appends to and
+        reads. Rows of a group get the same slot. In place: four L1 tensors."""
+        model, n = self.model, self.model.rows
         assert len(slots) == n and all(0 <= s < n for s in slots), slots
         if not self.framed:
-            assert list(slots) == list(range(n)), "without the readers' frame tables row r is on slot r"
+            assert list(slots) == list(range(n)), "without frame tables row r is on slot r"
             return
-        latent = [self.latent.identity_table(s) for s in slots]
-        keys = [self.keys.identity_table(s) for s in slots]
-        st.a.set_frames(latent)  # the latent append (both program sets: one tensor)
-        st.af.set_key_frames(keys)  # the key append of the full layers
-        st.a.sm.set_frames(latent)  # sparse_mla's row reader
-        st.scan.set_frames(keys)  # the scan's key reader
-        ttnn.synchronize_device(self.model.mesh)
+        ids = [model.identity_frames(s) for s in slots]
+        if len(set(slots)) == n:
+            model.set_tables(ids)  # (the model's own call: no two rows share a frame)
+        else:
+            latent = [v for row in ids for v in model.lat_store.table(row)]
+            keys = [v for row in ids for v in model.key_store.table(row)]
+            st = self.st
+            assert [t is u for t, u in zip(model.table_tensors(), self._tensors())] == [True] * 4
+            st.a.sm.frame_tables.write(latent)  # sparse_mla's row reader
+            st.a.frames.write(latent)  # the latent append (both program sets: one tensor)
+            st.af.key_frames.write(keys)  # the key append of the full layers
+            st.scan.frame_tables.write(keys)  # the scan's key reader
+            ttnn.synchronize_device(model.mesh)
+            model._bound = ids  # (what the model's own position check reads: the frames a row's table maps)
         self.slots = list(slots)
+
+    def _tensors(self):
+        st = self.st
+        return [st.a.sm.frame_tables.tensor, st.a.frames.tensor, st.af.key_frames.tensor, st.scan.frame_tables.tensor]
 
     def bind_layout(self, layout: P.Layout, group_slots) -> None:
         """Group g of the layout on store slot group_slots[g]; rows behind the last group keep a slot of their own
@@ -127,7 +97,10 @@ class Blocks:
         tokens, positions = plan.tokens(), [0 if r.token is None else r.position for r in plan.rows]
         for r, row in enumerate(plan.rows):
             if row.token is not None:
-                model._next[r] = row.position  # (the model's own bookkeeping is one conversation a row)
+                if self.framed:
+                    model.bind_row(r, row.position)
+                else:
+                    model._next[r] = row.position  # (a model without tables: reset_row / its own steps only)
         if probe is not None:
             ids = model.step_probed(tokens, positions, after=probe)
             return (ids, model.read_logits()) if want_logits else ids
