@@ -381,7 +381,14 @@ def test_attend_ranges(device, case, fidelity):
     if hs.MOCK:
         return
     check_partials(cfg, got["table"], rows, lists, q_lat, sink, layer, f"ranges {case} table form", floor=0.99, op=op)
+    failed = []
     for name in ("ranges", "counts"):
         differ = [int((a != b).sum()) for a, b in zip(got["table"], got[name])]
-        print(f"HY4_SM ranges {case}: the {name} form against the table form: elements of (O, m, s) that differ {differ}; rows per token row {[int(l.numel()) for l in lists]}")
-        assert not any(differ), (case, name, differ)
+        users = [int((a != b).reshape(cfg.users, -1).any(-1).sum()) for a, b in zip(got["table"][:3], got[name][:3])]
+        print(
+            f"HY4_SM ranges {case}: the {name} form against the table form: elements of (O, m, s, status) that differ "
+            f"{differ} (token rows with a difference {users}); rows per token row {[int(l.numel()) for l in lists]}"
+        )
+        if any(differ):
+            failed.append((name, differ))
+    assert not failed, (case, failed)
