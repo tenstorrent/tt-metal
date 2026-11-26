@@ -174,6 +174,35 @@ def p2_rows(label, a, words, root):
     tab.log()
 
 
+def boundary_rows(label, a, st, words1, mlp1, words2, mlp2, root):
+    """P1's end and P2's start on each chip's own clock. The two traces are the same programs up to P1, and the MLP
+    program of the layer before leaves its hub's "partial handed on" stamp in the MLP transport's words, which
+    neither P1 nor P2 touches: an event of the trace that ends with P1 and one of the trace through P2 are each
+    taken against that stamp of their own run (two runs: about a microsecond of jitter between them)."""
+    tab = Table(label + " P1 -> P2", root)
+    hub = tuple(st.hub)
+    for c in a.topo.chips:
+        ref1 = five(st.mt, mlp1, c, hub)[4]
+        ref2 = five(st.mt, mlp2, c, hub)[4]
+        ph, qh = five(a.t, words1, c, A.PRE_HUB), five(a.t, words1, c, A.QUERY_HUB)
+        p2 = five(a.t, words2, c, A.POST_HUB)[0]
+        at = [five(a.t, words2, c, core) for blk in a.sm.blocks for core in blk.attention]
+        at = [w for w in at if w[3] != 0]
+        t_p2 = us(ref2, p2)
+        tab.add("the MLP program before: its hub's partial handed on to P1's start (pre hub)", c, us(ref1, ph[0]))
+        tab.add("P1's start (pre hub) to P2's start (post hub)", c, t_p2 - us(ref1, ph[0]))
+        tab.add("x landed to P2's start", c, t_p2 - us(ref1, ph[1]))
+        tab.add("X3 HANDED TO THE SENDER to P2's start (the sender's service and close, the append, the launch)", c, t_p2 - us(ref1, qh[4]))
+        if a.append is not None:
+            ap = five(a.t, words1, c, A.APPEND)
+            if ap[4] != 0:
+                tab.add("the append's rows written to P2's start (near 0: the append is P1's last kernel)", c, t_p2 - us(ref1, ap[4]))
+        if at:
+            tab.add("X3 handed to the sender (this chip) to the last source's go on its attention cores", c, max(us(ref2, w[1]) for w in at) - us(ref1, qh[4]))
+            tab.add("X3 handed to the sender (this chip) to its final partial (latest core)", c, max(us(ref2, w[3]) for w in at) - us(ref1, qh[4]))
+    tab.log()
+
+
 @pytest.mark.timeout(0)
 def test_read_timeline(monkeypatch):
     monkeypatch.setattr(DM, "Stack", TimedStack)
@@ -222,13 +251,16 @@ def test_read_timeline(monkeypatch):
             # (through P2 first; the trace that ends with P1 last: its X3 arrivals are taken by nobody, so the
             # attention set's words are zeroed behind it, as test_step_map.py does)
             run(before + mine[: len(mine) - 1])
-            p2_rows(lab, a, a.t.read_words(), root)
+            words2, mlp2 = a.t.read_words(), st.mt.read_words()
+            p2_rows(lab, a, words2, root)
             status = model.status()
             assert not status, status
             run(before + mine[:1])
-            words = a.t.read_words()
+            words, mlp1 = a.t.read_words(), st.mt.read_words()
             a.reset_words()
             p1_rows(lab, a, words, root, site_core)
+            if k >= 1:
+                boundary_rows(lab, a, st, words, mlp1, words2, mlp2, root)
         status = model.status()
         assert not status, status
     finally:
