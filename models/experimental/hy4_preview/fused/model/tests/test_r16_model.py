@@ -316,6 +316,38 @@ def one_run(rows, HALF, OUT, REF):
                 )
             status = model.status()
             logger.info(f"HY4_R16 {label}: after the prefix traces: status {status or 'at rest'}")
+        # a decode golden on EVERY row at once (HY4_R16_GOLDEN: its prompt length; "": none): the rows start again at
+        # position 0, the golden's tokens are fed, the golden's steps are compared
+        gold = os.environ.get("HY4_R16_GOLDEN", "31")
+        if gold:
+            g = TD.golden_of(int(gold))
+            n, g_steps, g_ids = g["meta"]["prompt_len"], g["meta"]["steps"], g["input_ids"]
+            for r in range(rows):
+                model.reset_row(r)
+            hits, low, agree, flips = 0, 1.0, 0, []
+            for s in range(n - 1 + g_steps):
+                j = s - (n - 1)
+                if j < 0:
+                    model.step([int(g_ids[s])] * rows, [s] * rows)
+                    continue
+                out, lg = model.step([int(g_ids[s])] * rows, [s] * rows, want_logits=True)
+                want = int(g["cached_logits_argmax"][j])
+                ref = g["logits"][j].float()
+                top = torch.topk(ref, 2).values
+                agree += int(len(set(out)) == 1)
+                for r in range(rows):
+                    hits += int(out[r] == want)
+                    low = min(low, pcc(ref, lg[r].float()))
+                    if out[r] != want:
+                        flips.append((r, j, out[r], want, round(float(top[0] - top[1]), 3)))
+            status = model.status()
+            logger.info(
+                f"HY4_R16 {label}: GOLDEN prompt {gold} on all {rows} rows from position 0: tokens = the golden's "
+                f"{hits} of {rows * g_steps}; logits pcc min {low:.6f}; the rows agree with each other on {agree} of "
+                f"{g_steps} steps; differing (row, step, mine, golden, the golden's top-1 margin): {flips[:10]}"
+                f"{' ...' if len(flips) > 10 else ''}; status {status or 'at rest'}"
+            )
+            assert not status, status
     finally:
         model.close()
 
