@@ -636,9 +636,10 @@ class Stack:
         state.mlp.use(state.mlp_state)
         self._current = state
 
-    def layer_programs(self, state, post: bool, audit: bool = False):
+    def layer_programs(self, state, post: bool, audit: bool = False, mlp_post: bool = True):
         """[(name, io tensors, MeshProgramDescriptor)] of the layer's P1, P2 and MLP program. post: P1's leading
-        pass also does the post-mix of the F on the site cores (a layer before left it)."""
+        pass also does the post-mix of the F on the site cores (a layer before left it). mlp_post=False
+        (measurement: next to a 16-row pass, which has no post-mix yet): the MLP program without its own."""
         a = self._set_of(state)
         self._use(state)
         a._p2_chip = self._p2_chip
@@ -656,7 +657,7 @@ class Stack:
         m = state.mlp
         m._chip_program = lambda coord, post_: self._mlp_chip(m, coord, post_)
         try:
-            io, desc = m.program(post=True)
+            io, desc = m.program(post=bool(mlp_post))
         finally:
             del m._chip_program
         io = [t for t in io if not isinstance(t, Alias)]
@@ -911,26 +912,34 @@ class Stack:
     def read_root(self):
         return self.a.read_root()
 
-    def read_mlp_chip(self, state, coord, image=None):
+    def read_mlp_chip(self, state, coord, image=None, rows=ROWS):
         """A chip's MoE hub buffers after the layer's MLP program: x as it arrived [8, 6144], the chip's partial
-        output [8, 6144], and on a MoE layer the router's scores [8, 256], picks [8, 8] and weights [8, 8]."""
-        a, op = self.a, state.mlp.op
+        output [8, 6144], and on a MoE layer the router's scores [8, 256], picks [8, 8] and weights [8, 8].
+        rows=16 (rows16): after the layer's 16-row MLP program ([16, ..])."""
+        m = state.mlp if rows == ROWS else state.mlp16
+        a, op = self.a, m.op
         chip = self.topo.chip(coord)
         image = a.read_arena(coord) if image is None else image
-        tiles = lambda off: ML.from_row_tiles(
-            A.bytes_bf16(a.arena_bytes(image, self.hub, off, PAYLOAD), (PAYLOAD // 512, 256))
-        )
+        payload = 2 * rows * HIDDEN
+        raw = lambda off: A.bytes_bf16(a.arena_bytes(image, self.hub, off, payload), (payload // 512, 256))
         dev = lambda t: ttnn.to_torch(ttnn.get_device_tensors(t)[chip])
-        if self.alias_hub:
-            out = {"x": tiles(self.hub_x), "out": tiles(self.hub_out)}
+        if rows != ROWS:  # ([16, 32] row tiles; the output as the MoE piece laid it out: out_split)
+            out = {
+                "x": ML.from_row_tiles(raw(self.hub_x).reshape(ML.K_TILES, -1), rows),
+                "out": op.out_rows(raw(self.hub_out)),
+            }
+        elif self.alias_hub:
+            out = {"x": ML.from_row_tiles(raw(self.hub_x)), "out": ML.from_row_tiles(raw(self.hub_out))}
         else:
             out = {"x": ML.from_row_tiles(dev(op.x).float()), "out": ML.from_row_tiles(dev(op.out).float())}
-        if state.mlp.dense:
+        if m.dense:
             return out
-        picks = dev(op.picks).to(torch.int32) & 0xFFFF
+        # (a set that shares the other's hub tensors: its rows and tiles are their first bytes)
+        picks = (dev(op.picks).to(torch.int32) & 0xFFFF)[:rows]
+        scores = dev(op.scores).float().flatten()[: op.router_cols * 32 * rows].reshape(op.router_cols, 32 * rows)
         return {
             **out,
-            "scores": ML.from_row_tiles(dev(op.scores).float()),
+            "scores": ML.from_row_tiles(scores, rows),
             "ids": picks[:, :8],
             "weights": picks[:, 8:].contiguous().to(torch.int16).view(torch.bfloat16).float(),
         }

@@ -25,7 +25,7 @@ from models.experimental.hy4_preview.fused.sparse_mla import layout as SL
 from models.experimental.hy4_preview.fused.sparse_mla.tests import harness as hs
 
 
-def build(mesh_device, layers, **kw):
+def build(mesh_device, layers, crafted=False, **kw):
     """A Stack(rows16=True) of ``layers`` shared-indexer MoE layers with random parameters and zero expert weights
     (placeholder streams on the mock), a cache of 8 users for the 8-row sets and one of 16 users for the 16-row
     sets."""
@@ -48,7 +48,8 @@ def build(mesh_device, layers, **kw):
             2 * n,
             2 * n + 1,
             cache_layer=n,
-            router_weight=torch.randn(256, A.HIDDEN, generator=g) * 0.01,
+            # (crafted: expert e reads hidden channel e, so that crafted streams give the picks a test wants)
+            router_weight=torch.eye(256, A.HIDDEN) if crafted else torch.randn(256, A.HIDDEN, generator=g) * 0.01,
             router_bias=torch.zeros(256),
             streams=(small(), small()) if small is not None else zero,
         )
@@ -160,7 +161,8 @@ def test_turns(mesh_device):
             Stack.launch(st.layer_programs16(state))
         ttnn.synchronize_device(mesh_device)
         status = st.status()
-        chips = {c: m16.read_chip(c) for c in st.topo.chips}
+        logger.info(f"HY4_R16M turn {turn}: after the 16-row pass: status {status or 'all at rest'}")
+        chips = {c: st.read_mlp_chip(st.layers[-1], c, rows=2 * ROWS) for c in st.topo.chips}
         first = chips[st.topo.root]
         same_x = sum(torch.equal(v["x"], first["x"]) for v in chips.values())
         same_ids = sum(torch.equal(v["ids"], first["ids"]) for v in chips.values())
@@ -191,3 +193,58 @@ def test_turns(mesh_device):
         )
         assert not status, status
         assert same_x == len(chips)
+
+
+@galaxy
+def test_latency(mesh_device):
+    """The board: a 16-row pass next to an 8-row pass on the same Stack(rows16=True), 6 shared-indexer MoE layers,
+    each pass ONE trace (20 replays behind one synchronize). Both WITHOUT post-mixes (a 16-row pass has none yet:
+    Stack.layer_programs16), so every layer sees the streams the host wrote and the crafted router replays the
+    same picks in every layer: 16 rows of 8 users x 2 (union 83) and 8 rows of the half's case of record (union
+    48), zero expert weights, random attention weights and cache rows, the attention sets without the fast
+    switches. Not a step: no ends, no full-indexer layer, no dense layer 0."""
+    if is_mock():
+        pytest.skip("needs the board")
+    from models.experimental.hy4_preview.fused.common import tracing
+    from models.experimental.hy4_preview.fused.layer_mlp.tests import test_r16 as r16
+    from models.experimental.hy4_preview.fused.layer_mlp.tests import test_split as ts
+
+    layers = 6
+    st = build(mesh_device, layers, crafted=True, wait_limit=100_000_000)
+    wide, narrow = r16.block_cases()["8x2"][0], ts.recorded_cases()[48][0]
+    st.a16.set_mask(0xFFFF)
+    st.mlp16.set_rows(0xFFFF)
+    st.mlps[False].set_rows((1 << ROWS) - 1)
+    out = {}
+    for rows, picks, programs in (
+        (2 * ROWS, wide, lambda: [p for state in st.layers for p in st.layer_programs16(state)]),
+        (
+            ROWS,
+            narrow,
+            lambda: [p for state in st.layers for p in st.layer_programs(state, post=False, mlp_post=False)],
+        ),
+    ):
+        st.set_streams(r16.crafted_streams(picks, rows))
+        ttnn.synchronize_device(mesh_device)
+        progs = programs()
+        run = lambda: Stack.launch(progs)
+        run()
+        ttnn.synchronize_device(mesh_device)
+        status = st.status()
+        assert not status, status
+        ms = tracing.traced_ms(mesh_device, run, calls=1)["replay_ms"]
+        status = st.status()
+        assert not status, status
+        ids = st.read_mlp_chip(st.layers[-1], st.topo.root, rows=rows)["ids"]
+        got = [sorted(ids[r].tolist()) for r in range(rows)]
+        assert got == [sorted(r) for r in picks], f"{rows} rows: the last layer's picks {got}"
+        out[rows] = ms
+        logger.info(
+            f"HY4_R16M latency: a pass of {rows} rows, {layers} shared MoE layers ({len(progs)} programs: P1, P2, MLP "
+            f"a layer, no post-mixes), union {len({e for r in picks for e in r})} in every layer: {ms:.3f} ms a "
+            f"replay = {1e3 * ms / layers:.1f} us a layer; the last layer's picks as crafted; status at rest"
+        )
+    logger.info(
+        f"HY4_R16M latency summary: 16 rows {out[2 * ROWS]:.3f} ms, 8 rows on the same layout {out[ROWS]:.3f} ms: "
+        f"ratio {out[2 * ROWS] / out[ROWS]:.2f}"
+    )
