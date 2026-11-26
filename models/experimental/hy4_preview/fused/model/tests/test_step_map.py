@@ -76,8 +76,15 @@ def replays(mesh, trace, rounds=3, n=20):
     return out
 
 
+HOLD = "generated/hy4_preview/map_hold"  # (relative to the tree the job runs in)
+
+
 @pytest.mark.timeout(0)
 def test_step_map(monkeypatch):
+    # a queued job is withdrawn without killing anything: while this file exists the test skips before it opens
+    # the mesh (a job that waits for the board's lock reads this file only when its turn comes)
+    if os.path.exists(HOLD):
+        pytest.skip(f"{HOLD} exists: this map job was withdrawn")
     monkeypatch.setattr(DM, "Stack", TimedStack)
     # (the pass's inputs written by the host, as in every map so far: the test sets them with _inputs and replays the
     # pass's trace; DecodeModel's device-held inputs would make every replay the NEXT pass)
