@@ -50,6 +50,10 @@ MORE = int(os.environ.get("HY4_DT_MORE", "12"))
 # "shared": every MoE layer's gate | up and down streams in the shared order (DecodeModel(expert_order="shared"),
 # tp8g4); its logits must be those of the present order, bit for bit (the saved file)
 ORDER = os.environ.get("HY4_DT_ORDER", "present")
+# "0": the model WITHOUT frame tables (today's readers: the slot arithmetic), phases A, C0 and D only: its A is saved as
+# the reference every form with tables is held against (HY4_DT_REF), bit for bit
+TABLES = os.environ.get("HY4_DT_TABLES", "1") != "0"
+REF = Path(os.environ.get("HY4_DT_REF", f"generated/hy4_preview/logs/g50e_notables_L{TD.LAYERS}.pt"))
 CAP = 4  # frames a slot: max_positions 32,768
 SAVED = Path(os.environ.get("HY4_DT_SAVED", f"generated/hy4_preview/logs/g50e_tables_L{TD.LAYERS}.pt"))
 
@@ -62,7 +66,7 @@ def build(mesh):
         keep_logits=True,
         check_every=TD.CHECK_EVERY,
         mlp_split=TD.SPLIT,
-        tables=True,
+        tables=TABLES,
         **({"expert_order": "shared"} if ORDER == "shared" else {}),
     )
     if STORE == "slots":
@@ -114,7 +118,7 @@ def same(label, what, a, b, rows_a=range(ROWS), rows_b=range(ROWS)):
 @pytest.mark.timeout(0)
 def test_tables(mesh_device):
     mesh = mesh_device
-    label = f"DecodeModel(tables=True) [{TD.LAYERS} layers, store {STORE}, {'ONE trace a step' if TD.TRACE else 'untraced'}, experts {TD.SPLIT}, expert order {ORDER}]"
+    label = f"DecodeModel(tables={TABLES}) [{TD.LAYERS} layers, store {STORE}, {'ONE trace a step' if TD.TRACE else 'untraced'}, experts {TD.SPLIT}, expert order {ORDER}]"
     t0 = time.perf_counter()
     model = build(mesh)
     lat, key = model.lat_store, model.key_store
@@ -130,15 +134,38 @@ def test_tables(mesh_device):
         ok = []
 
         def bind(frames_of, position):
+            if not TABLES:  # (no table: a row is its slot; only the in-place binding, its position set directly)
+                assert all(f is None or f == in_place[r] for r, f in enumerate(frames_of))
+                for r in range(ROWS):
+                    model._next[r] = position
+                return 0.0
             seconds = model.set_tables(frames_of)
             for r in range(ROWS):
                 if frames_of[r]:
                     model.bind_row(r, position)
             return seconds
 
+        def live_rows_ms(rows, position, replays=40):
+            """ms a pass, the passes queued back to back by step(): the same token at the same position again and
+            again (a rewind a pass; what a pass costs with these rows live and the others idle)."""
+            if is_mock() or not TD.TRACE:
+                return None
+            tokens = [int(tokens_of[r][0]) if r in rows else None for r in range(ROWS)]
+            for r in rows:
+                model._next[r] = position
+            model.step(tokens, [position if r in rows else 0 for r in range(ROWS)])  # (the mask written, if it changes)
+            t0 = time.perf_counter()
+            for _ in range(replays):
+                for r in rows:
+                    model._next[r] = position
+                model.step(tokens, [position if r in rows else 0 for r in range(ROWS)])
+            return 1e3 * (time.perf_counter() - t0) / replays
+
         # A: in place
         in_place = [[CAP * r, CAP * r + 1] for r in range(ROWS)]
-        if STORE == "slots":
+        if not TABLES:
+            bind(in_place, start)
+        elif STORE == "slots":
             assert all(model.identity_frames(r)[:2] == in_place[r] for r in range(ROWS))
             for r in range(ROWS):  # (the tables the pieces wrote at their start: nothing written here)
                 model.bind_row(r, start)
@@ -148,38 +175,41 @@ def test_tables(mesh_device):
         a = run(model, tokens_of, start, STEPS, 0)
         pass_ms = 1e3 * (time.perf_counter() - t0) / STEPS
         assert is_mock() or not model.status(), model.status()
-        # B: frames from elsewhere, the second below the first for the odd rows
-        scattered = []
-        for r in range(ROWS):
-            first, second = CAP * ((r + 3) % ROWS) + 3, CAP * ((5 * r + 1) % ROWS) + 2
-            scattered.append([first, second] if r % 2 == 0 else [second, first])
-        assert len({f for row in scattered for f in row}) == 2 * ROWS
-        assert not {f for row in scattered for f in row} & {f for row in in_place for f in row}
-        write_s = [bind(scattered, start)]
-        b = run(model, tokens_of, start, STEPS, 0)
-        assert is_mock() or not model.status(), model.status()
-        ok.append(("B frames elsewhere against A", same(label, "B (frames elsewhere in the pool) against A (in place)", a, b)))
+        write_s = []
+        if TABLES:
+            # B: frames from elsewhere, the second below the first for the odd rows
+            scattered = []
+            for r in range(ROWS):
+                first, second = CAP * ((r + 3) % ROWS) + 3, CAP * ((5 * r + 1) % ROWS) + 2
+                scattered.append([first, second] if r % 2 == 0 else [second, first])
+            assert len({f for row in scattered for f in row}) == 2 * ROWS
+            assert not {f for row in scattered for f in row} & {f for row in in_place for f in row}
+            write_s.append(bind(scattered, start))
+            b = run(model, tokens_of, start, STEPS, 0)
+            assert is_mock() or not model.status(), model.status()
+            ok.append(("B frames elsewhere against A", same(label, "B (frames elsewhere in the pool) against A (in place)", a, b)))
         # C0: A continued in place
         write_s.append(bind(in_place, start + STEPS))
         c0 = run(model, tokens_of, start, MORE, STEPS)
-        # C: B continued, every conversation on another row
-        moved = [scattered[(r + 1) % ROWS] for r in range(ROWS)]
-        write_s.append(bind(moved, start + STEPS))
-        c = run(model, [tokens_of[(r + 1) % ROWS] for r in range(ROWS)], start, MORE, STEPS)
-        assert is_mock() or not model.status(), model.status()
-        ok.append(
-            (
-                "C on another row against C0",
-                same(
-                    label,
-                    "C (B's conversations continued on other rows) against C0 (A's continued in place)",
-                    c0,
-                    c,
-                    rows_a=[(r + 1) % ROWS for r in range(ROWS)],
-                    rows_b=range(ROWS),
-                ),
+        if TABLES:
+            # C: B continued, every conversation on another row
+            moved = [scattered[(r + 1) % ROWS] for r in range(ROWS)]
+            write_s.append(bind(moved, start + STEPS))
+            c = run(model, [tokens_of[(r + 1) % ROWS] for r in range(ROWS)], start, MORE, STEPS)
+            assert is_mock() or not model.status(), model.status()
+            ok.append(
+                (
+                    "C on another row against C0",
+                    same(
+                        label,
+                        "C (B's conversations continued on other rows) against C0 (A's continued in place)",
+                        c0,
+                        c,
+                        rows_a=[(r + 1) % ROWS for r in range(ROWS)],
+                        rows_b=range(ROWS),
+                    ),
+                )
             )
-        )
         # D: two rows without a table, idle
         write_s.append(bind(in_place, start + STEPS + MORE))
         d0 = run(model, tokens_of, start, 1, STEPS + MORE)
@@ -188,8 +218,31 @@ def test_tables(mesh_device):
         d = run(model, tokens_of, start, 1, STEPS + MORE, rows=some)
         assert is_mock() or not model.status(), model.status()
         ok.append(("D two rows unbound", same(label, "D (rows 2 and 5 unbound and idle) against all rows", d0, d, some, some)))
+        # the MLP half is told the live rows (DecodeModel._set_live_rows): a pass of 8 live rows against one of 4
+        bind(in_place, start + STEPS + MORE)
+        ms8 = live_rows_ms(list(range(ROWS)), start + STEPS + MORE)
+        ms4 = live_rows_ms([0, 2, 4, 6], start + STEPS + MORE)
+        ms8b = live_rows_ms(list(range(ROWS)), start + STEPS + MORE)
+        logger.info(
+            f"HY4_DT {label}: a traced pass on the host, 40 back to back: 8 live rows {ms8} ms, 4 live rows {ms4} ms, 8 "
+            f"again {ms8b} ms; the MLP half's live-row word on the device: {model._rows_mask:#04x}"
+        )
         if not is_mock():
-            if STORE == "slots" and ORDER == "present":
+            if not TABLES:
+                REF.parent.mkdir(parents=True, exist_ok=True)
+                torch.save({"tokens": tokens_of, "ids": a[0], "logits": a[1], "start": start}, REF)
+            elif REF.exists():
+                ref = torch.load(REF)
+                if ref["tokens"] == tokens_of and ref["start"] == start:
+                    ok.append(
+                        (
+                            "A against the model WITHOUT tables",
+                            same(label, f"A against the model without frame tables ({REF})", (ref["ids"], ref["logits"]), a),
+                        )
+                    )
+            if not TABLES:
+                pass
+            elif STORE == "slots" and ORDER == "present":
                 SAVED.parent.mkdir(parents=True, exist_ok=True)
                 torch.save({"tokens": tokens_of, "ids": a[0], "logits": a[1], "start": start}, SAVED)
             elif SAVED.exists():

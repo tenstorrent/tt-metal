@@ -30,6 +30,8 @@ golden (HY4_BE_STAGES=golden,...; HY4_GOLDEN_DIR's 31-token and 3,000-token deco
        decode, teacher-forced): tokens and logits against the goldens, next to that test's in-place figures; then
        prompts of 1,000 to 12,000 tokens against the IN-PLACE model's first token and logits of the same prompts
        (fused/model/tests/test_inplace_ref.py writes them).
+retrieval (HY4_BE_STAGES=...,retrieval; HY4_BE_RETRIEVE: prompt sizes): a measurement of the model through the
+       engine: "the access code of record k?" over documents of 1,200 to 60,000 tokens; logged, nothing asserted.
 sched  tests/test_scheduler.py's contract (the prefix of a pass is in the workbench; a request joins decode only
        after its copy-out; first step = last prompt token at position N - 1, then consecutive positions; never more
        steps than rows; tables written before the first pass after a binding change) asserted on the real engine
@@ -353,6 +355,54 @@ def goldens(eng, label):
     assert all(tok == want for _, tok, want, _, _ in inplace), [v[:3] for v in inplace]
 
 
+# ------------------------------------------------------------------------------------------------------- retrieval
+def retrieval(eng, label):
+    """A measurement of the MODEL through the engine, not a check of the engine: documents of numbered records of
+    several lengths (serve/engine_requests.py document), "the access code of record k?", the checkpoint's chat template
+    with reasoning off; each prompt fresh through the workbench and the pool, greedy decode. Logged: is the code in
+    the answer. (A 6-layer model's answers have no meaning.)"""
+    from models.experimental.hy4_preview.fused.serve import engine_requests as ER
+    from models.experimental.hy4_preview.fused.serve.prompt import PromptEncoder
+
+    model = eng.model
+    enc = PromptEncoder(os.environ.get("HY4_HF_MODEL", "/mnt/data/zni/models/Hy4-preview"))
+    store = KvStore(POOL - REF, rows=ROWS)
+    lengths = [int(v) for v in os.environ.get("HY4_BE_RETRIEVE", "1200,3000,6000,10000,30000,60000").split(",")]
+    answer_tokens, out = 28, []
+    for i, tokens in enumerate(lengths):
+        records = max(tokens // 40, 30)
+        text, codes = ER.document(records, seed=3)
+        k = records // 3
+        body = {
+            "messages": [{"role": "user", "content": f"{text}\n\nWhat is the access code of record {k}? Answer with the code only."}],
+            "reasoning_effort": "no_think",
+        }
+        ids = [int(v) for v in enc.prepare(body).ids]
+        n = len(ids)
+        if n + answer_tokens > min(model.max_positions, store.capacity_tokens):
+            out.append((n, "not run: longer than the workbench or the store"))
+            continue
+        key = ("doc", i)
+        assert store.begin(key, n + answer_tokens) is not None
+        for start in range(0, n, CHUNK):
+            eng.prefill_pass(start, min(start + CHUNK, n), ids)
+        eng.copy_out(store.copy_out(key, 0, n))
+        store.bind(0, key)
+        eng.write_tables(store.tables())
+        detok, text_out, tok, pos = enc.detokenizer(), "", ids[-1], n - 1
+        for _ in range(answer_tokens):
+            (tok,) = eng.decode_pass([(0, tok, pos)])
+            pos += 1
+            if tok == enc.eos_id:
+                break
+            text_out += detok.step(tok)
+        store.unbind(0)
+        store.end(key, cached=0)
+        store.evict(key)
+        out.append((n, codes[k] in text_out, codes[k], text_out[:90]))
+    logger.info(f"HY4_BE {label} retrieval (prompt tokens, the code is in the answer, the code, the answer): {out}")
+
+
 # ----------------------------------------------------------------------------------------------------------- sched
 class Checked(Timed):
     """The device's contract (tests/test_scheduler.py CheckedEngine) asserted on every call of the real engine."""
@@ -534,6 +584,8 @@ def test_board_engine(mesh_device):
     try:
         if "golden" in STAGES:
             goldens(Timed(model), label)
+        if "retrieval" in STAGES:
+            retrieval(Timed(model), label)
         if "conv" in STAGES:
             conversations(Timed(model), label)
         if "sched" in STAGES:

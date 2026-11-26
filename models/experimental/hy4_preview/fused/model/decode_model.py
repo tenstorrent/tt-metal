@@ -245,6 +245,7 @@ class DecodeModel:
             finally:
                 isc.FRAMES_DEFAULT = was
             assert st.scan.frame_tables is not None and st.scan.geometry == self.key_store.geometry
+            self._scan_rank_from_slots(st.scan, len(self.full))
         else:
             st.set_indexer(self.keys, len(self.full))
         self._load()
@@ -278,6 +279,9 @@ class DecodeModel:
         self.steps = 0
         self._next = [0] * ROWS
         self._last = None
+        # the MLP half's live rows (MlpLayer.set_rows: bit r = row r decodes; an idle row then picks no experts): what
+        # the device holds, None: not known (written again at the next pass). All rows at construction.
+        self._rows_mask = (1 << ROWS) - 1
         logger.info(
             f"HY4_MF DecodeModel: {self.layers} layers ({len(self.full)} full-indexer: {self.full[:6]}{'...' if len(self.full) > 6 else ''}), "
             f"{self.max_positions} positions a row ({self.frames} frames), append {append}"
@@ -377,6 +381,32 @@ class DecodeModel:
         self._next[row] = int(position)
 
     # ------------------------------------------------------------------------------------------ frame tables
+    @staticmethod
+    def _scan_rank_from_slots(scan, full_layers):
+        """A SHIM for model/program.py, to go when the Stack passes the rank itself: Stack.selection_programs and
+        Stack._selection_chip give the scan a layer's ``slots`` (user * full_layers + rank) and no ``rank``. Without
+        frame tables the key reader's slot comes from the slots; WITH them it comes from ``rank`` alone
+        (indexer_scan.py append_to: slot_offset = geometry.slot_bytes(rank)), which then stays the Scan's own, 0: every
+        full-indexer layer would scan the keys of the FIRST one (found on the board: goal50/engine/NOTES.md, log
+        g50e_golden_L6; read independently in goal50/draft/CHANGES.md 1.1). Here the rank is taken from the slots
+        whenever a caller gives slots and no rank; a caller that gives the rank is left alone."""
+        append_to, descriptor = scan.append_to, scan.descriptor
+
+        def rank_of(slots, rank):
+            if rank is None and slots is not None:
+                rank = int(slots[0]) % int(full_layers)
+                assert list(slots) == [u * int(full_layers) + rank for u in range(len(slots))], slots
+            return rank
+
+        scan.append_to = lambda desc, coord, semaphore_base=0, slots=None, rank=None: append_to(
+            desc, coord, semaphore_base, slots=slots, rank=rank_of(slots, rank)
+        )
+        scan.descriptor = lambda slots=None, rank=None: descriptor(slots=slots, rank=rank_of(slots, rank))
+        logger.warning(
+            "HY4_MF DecodeModel(tables=True): the scan's rank is taken from the slots the Stack gives it (a shim for "
+            "Stack.selection_programs, which passes no rank: without it every full layer scans the first one's keys)"
+        )
+
     def table_tensors(self) -> list:
         """The four L1 tensors that hold the rows' frame tables: the row readers' and the latent append's (latent
         store), the key append's and the scan's (key store)."""
@@ -505,7 +535,35 @@ class DecodeModel:
         cos, sin = rope_cos_sin(torch.tensor([0 if p is None else p for p in pos]), self.acfg)
         st.set_rope(*frames.rope_tables(cos, sin))
         st.set_contexts([0 if p is None else p + 1 for p in pos])
+        self._set_live_rows(active)
         return active
+
+    def live_row_tensors(self) -> list:
+        """The MLP halves' row-mask words that are device tensors of their own (the host writes them: _set_live_rows)."""
+        out = []
+        for m in self.st.mlps.values():
+            rows = getattr(getattr(m, "op", None), "rows", None)
+            if getattr(m, "row_mask", False) and isinstance(rows, ttnn.Tensor):
+                out.append(rows)
+        return out
+
+    def _set_live_rows(self, active) -> None:
+        """Tell the MLP half which rows decode in this pass (one host write to all chips, one word for every MoE
+        layer), only when the set differs from what the device holds. The first step (it compiles) and the step that
+        is captured run with all rows; the write is made here, with the pass's other inputs: after the pass before
+        has completed (step synchronizes) and before this one is queued or captured."""
+        mask = sum(1 << r for r in range(ROWS) if active[r])
+        if self.steps < (2 if self.traced else 1):
+            mask = (1 << ROWS) - 1
+        if mask == self._rows_mask:
+            return
+        wrote = False
+        for dense in (False, True):  # (the MoE layers' object; layer 0's dense FFN only if it has the mask)
+            m = self.st.mlps.get(dense)
+            if m is not None and getattr(m, "row_mask", False) and isinstance(getattr(m.op, "rows", None), ttnn.Tensor):
+                m.set_rows(mask)
+                wrote = True
+        self._rows_mask = mask if wrote else (1 << ROWS) - 1
 
     def _launch(self, after=None):
         """IN, the layers' programs, HEAD. after(name): called after each program has ended on every chip (the

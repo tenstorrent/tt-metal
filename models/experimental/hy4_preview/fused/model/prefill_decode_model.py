@@ -235,6 +235,9 @@ class PrefillDecodeModel:
             self._mark_per_step([0] * ROWS, [1] * ROWS)
             if self.pooled:  # (the frame tables: written again after every prefill pass, not the restore's)
                 dm.st.hw.mark_per_step(*dm.table_tensors())
+            # (the MLP half's live-row word: the host writes it when the set of active rows changes; kept out of the
+            # restore's image, which would be stale after every such write, and written again after a prefill pass)
+            dm.st.hw.mark_per_step(*dm.live_row_tensors())
             self.restore = dm.st.make_restore()
             self.restore.launch()  # (compiled here, before the step's capture; the step is at rest: it changes nothing)
             ttnn.synchronize_device(mesh_device)
@@ -439,6 +442,7 @@ class PrefillDecodeModel:
             self.restore_s + t2 - t1,
         )
         self._tables_stale = True  # (the stack's programs write over the L1 the tables are in)
+        self.dm._rows_mask = None  # (and over the live-row word: written again with the next pass's inputs)
 
     def set_tables(self, frames) -> None:
         """frames[r]: the pool frames of decode row r's conversation in order; None or []: no conversation."""
@@ -502,6 +506,7 @@ class PrefillDecodeModel:
             self.prefill_s + t1 - t0,
             self.restore_s + t2 - t1,
         )
+        self.dm._rows_mask = None  # (the live-row word is not the restore's: written again with the next pass's inputs)
         self.dm.adopt_row(row, end)
 
     # ------------------------------------------------------------------------------------------ host views
