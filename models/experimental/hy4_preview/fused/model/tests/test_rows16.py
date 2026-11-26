@@ -26,12 +26,19 @@ from models.experimental.hy4_preview.fused.sparse_mla.tests import harness as hs
 
 
 def build(mesh_device, layers, **kw):
-    """A Stack(rows16=True) of ``layers`` shared-indexer MoE layers with random parameters and placeholder streams,
-    a cache of 8 users for the 8-row sets and one of 16 users for the 16-row sets."""
+    """A Stack(rows16=True) of ``layers`` shared-indexer MoE layers with random parameters and zero expert weights
+    (placeholder streams on the mock), a cache of 8 users for the 8-row sets and one of 16 users for the 16-row
+    sets."""
     g = torch.Generator().manual_seed(1)
     st = Stack(mesh_device, rows16=True, mlp_split="tp8g4", **kw)
     st.set_sites([random_site(g) for _ in range(2 * layers)], [torch.ones(A.HIDDEN) for _ in range(2 * layers)])
-    small = lambda: ML.to_device_stream(mesh_device, torch.zeros(64, 256))
+    if is_mock():
+        small = lambda: ML.to_device_stream(mesh_device, torch.zeros(64, 256))
+    else:  # (the board reads the picked experts: zero streams of the layout's size, one pair for all layers)
+        from models.experimental.hy4_preview.fused.layer_mlp.tests import test_split as ts
+
+        zero = ts.zero_streams(mesh_device, "tp8g4")
+        small = None
     for n in range(layers):
         ref, _, _ = random_reference(n, False)
         st.add_layer(
@@ -43,7 +50,7 @@ def build(mesh_device, layers, **kw):
             cache_layer=n,
             router_weight=torch.randn(256, A.HIDDEN, generator=g) * 0.01,
             router_bias=torch.zeros(256),
-            streams=(small(), small()),
+            streams=(small(), small()) if small is not None else zero,
         )
         logger.info(f"HY4_R16M mock: layer {n} added, L1 tensors {st.l1_bytes()} B per core")
     for users, set_cache in ((ROWS, st.set_cache), (2 * ROWS, st.set_cache16)):
@@ -126,3 +133,61 @@ def test_mock(mesh_device, layers):
             f"({core - worst[0] - tensors} free)"
         )
     a._programs, a16._programs = {}, {}
+
+
+@galaxy
+def test_turns(mesh_device):
+    """The board: the two program sets in turn on one layout, untraced, the host reading between the passes: a
+    16-row pass (per layer P1, P2, MLP), an 8-row step, a 16-row pass with 9 rows decoding, an 8-row step. Random
+    attention weights and cache rows, zero expert weights. Checked after every pass: every hand-over word of both
+    halves and both sets at rest; the MLP program's x bit-equal on all 32 chips and its picks the same on all of
+    them (the last layer). What this does NOT check: any value against a reference (the 16-row pass is not a layer
+    chain yet: Stack.layer_programs16)."""
+    if is_mock():
+        pytest.skip("needs the board")
+    layers = 2
+    st = build(mesh_device, layers, wait_limit=100_000_000)
+    a16, m16 = st.a16, st.mlp16
+    g = torch.Generator().manual_seed(7)
+    # (the attention's mask stays at all rows: a row it masks must also have a zero count in the selection table,
+    # which this random cache does not arrange; the MLP half's mask is its own word)
+    a16.set_mask(0xFFFF)
+    for turn, mask in enumerate((0xFFFF, 0x01FF)):
+        m16.set_rows(mask)
+        st.set_streams(torch.randn(2 * ROWS, 4, A.HIDDEN, generator=g))
+        ttnn.synchronize_device(mesh_device)
+        for state in st.layers:
+            Stack.launch(st.layer_programs16(state))
+        ttnn.synchronize_device(mesh_device)
+        status = st.status()
+        chips = {c: m16.read_chip(c) for c in st.topo.chips}
+        first = chips[st.topo.root]
+        same_x = sum(torch.equal(v["x"], first["x"]) for v in chips.values())
+        same_ids = sum(torch.equal(v["ids"], first["ids"]) for v in chips.values())
+        live = bin(mask).count("1")
+        logger.info(
+            f"HY4_R16M turn {turn}: a 16-row pass of {layers} layers ({3 * layers} programs), {live} rows decoding: "
+            f"status {status or 'all at rest'}; the last MLP program's x bit-equal on {same_x} of {len(chips)} "
+            f"chips, picks identical on {same_ids}; x rms {first['x'].pow(2).mean().sqrt():.3f}; rows with picks "
+            f"{int((first['ids'][:, 0] != 0xFFFF).sum())}"
+        )
+        assert not status, status
+        assert same_x == len(chips) and same_ids == len(chips)
+        assert int((first["ids"][:, 0] != 0xFFFF).sum()) == live
+        # an 8-row step on the same layout
+        st.mlps[False].set_rows((1 << ROWS) - 1)
+        st.set_streams(torch.randn(ROWS, 4, A.HIDDEN, generator=g))
+        ttnn.synchronize_device(mesh_device)
+        Stack.launch(st.step_programs())
+        ttnn.synchronize_device(mesh_device)
+        status = st.status()
+        chips = {c: st.read_mlp_chip(st.layers[-1], c) for c in st.topo.chips}
+        first = chips[st.topo.root]
+        same_x = sum(torch.equal(v["x"], first["x"]) for v in chips.values())
+        logger.info(
+            f"HY4_R16M turn {turn}: an 8-row step on the 16-row layout ({3 * layers + 1} programs): status "
+            f"{status or 'all at rest'}; the last MLP program's x bit-equal on {same_x} of {len(chips)} chips; "
+            f"canary {st.canary_summary()}"
+        )
+        assert not status, status
+        assert same_x == len(chips)

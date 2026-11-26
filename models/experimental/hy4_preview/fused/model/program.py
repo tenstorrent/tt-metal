@@ -187,7 +187,9 @@ class Stack:
             import os
 
             defaults = dict(sink_args=True, fixed_order=os.environ.get("HY4_FIXED_ORDER", "1") != "0")
-            if os.environ.get("HY4_ATTN_FAST", "1") != "0":
+            # (rows16: the attention sets as the attention half has run them on a 16-row layout, without the
+            # switches below, until they are proven there: pass them in attn_kwargs to turn them on)
+            if os.environ.get("HY4_ATTN_FAST", "1") != "0" and not rows16:
                 # (the attention half's switches of 2026-11-26, each measured on 32 chips: whole-stream rings, X4's
                 # column order rotated, query pages assembled while X3 lands, the query and post groups' hand-overs
                 # by unicasts, the next attention site's data fetched by the MLP program's site: the half 280.7 ->
