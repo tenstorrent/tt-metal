@@ -243,32 +243,39 @@ def against_reference(chains, history):
 
 def keep_chains(chains, history, label):
     """The drafts handed on (per conversation {anchor: drafts}) kept for this form of the draft's selection (range /
-    tables) and compared with the other form's of the same run: the same rows read must give the same drafts."""
+    tables, the chain's form, the frames) and compared with the kept runs that should give the same drafts: the
+    other form of the selection, and the same form on the other frames (identity / scattered: the same rows of the
+    same conversations through other pool frames)."""
     variant = ("ranges" if RANGES else "tables") + ("_rows" if CHAIN == "rows" else "")
-    name = lambda v: os.path.join(
+    order = "" if ORDER == "present" else f"_{ORDER}"
+    name = lambda v, scatter=SCATTER: os.path.join(
         KEEP_DIR,
-        f"chains_L{LAYERS}_{SPLIT}_{'-'.join(NAMES)}_P{PROMPT}_G{GEN}_W{WIDTH}_S{STEPS}_at{START}_{'scatter_' if SCATTER else ''}{v}.pt",
+        f"chains_L{LAYERS}_{SPLIT}_{'-'.join(NAMES)}_P{PROMPT}_G{GEN}_W{WIDTH}_S{STEPS}_at{START}_M{MAXPOS}"
+        f"_{'scatter_' if scatter else ''}{v}{order}.pt",
     )
     os.makedirs(KEEP_DIR, exist_ok=True)
     torch.save({"chains": chains, "history": history}, name(variant))
-    other = "tables" if variant == "ranges" else "ranges"
-    if not os.path.isfile(name(other)):
-        return
-    old = torch.load(name(other), weights_only=False)
-    rows = []
-    for mine, theirs, h, ho in zip(chains, old["chains"], history, old["history"]):
-        both = sorted(set(mine) & set(theirs))
-        depth = max([len(mine[a]) for a in both] + [1])
-        equal = [
-            sum(1 for a in both if len(mine[a]) > j and len(theirs[a]) > j and mine[a][j] == theirs[a][j])
-            for j in range(depth)
-        ]
-        had = [sum(1 for a in both if len(mine[a]) > j and len(theirs[a]) > j) for j in range(depth)]
-        rows.append((len(mine), len(theirs), len(both), list(zip(equal, had)), h == ho))
-    logger.info(
-        f"HY4_G50D {label} DRAFTS [{variant}] against [{other}] ({name(other)}), per conversation (anchors here, anchors "
-        f"there, anchors in both, by depth 1 .. (drafts equal, drafts in both), the committed texts equal): {rows}"
-    )
+    others = [("tables" if variant == "ranges" else "ranges", SCATTER), (variant, not SCATTER)]
+    for other, scatter in others:
+        path = name(other, scatter)
+        if not os.path.isfile(path):
+            continue
+        old = torch.load(path, weights_only=False)
+        rows = []
+        for mine, theirs, h, ho in zip(chains, old["chains"], history, old["history"]):
+            both = sorted(set(mine) & set(theirs))
+            depth = max([len(mine[a]) for a in both] + [1])
+            equal = [
+                sum(1 for a in both if len(mine[a]) > j and len(theirs[a]) > j and mine[a][j] == theirs[a][j])
+                for j in range(depth)
+            ]
+            had = [sum(1 for a in both if len(mine[a]) > j and len(theirs[a]) > j) for j in range(depth)]
+            rows.append((len(mine), len(theirs), len(both), list(zip(equal, had)), h == ho))
+        logger.info(
+            f"HY4_G50D {label} DRAFTS [{variant}{', scattered frames' if SCATTER else ''}] against [{other}"
+            f"{', scattered frames' if scatter else ''}] ({path}), per conversation (anchors here, anchors there, anchors in "
+            f"both, by depth 1 .. (drafts equal, drafts in both), the committed texts equal): {rows}"
+        )
 
 
 def arm_all(blocks, model, seqs, got, slots, width=2):
