@@ -37,6 +37,11 @@
 
 void kernel_main() {
     const uint32_t per_core_block_cnt = get_arg(args::per_core_block_cnt);
+    // A program over the whole grid leaves the cores past the work idle; the
+    // helper asserts at least one block.
+    if (per_core_block_cnt == 0) {
+        return;
+    }
     constexpr uint32_t per_core_block_tile_cnt = get_arg(args::per_core_block_tile_cnt);
 
     compute_kernel_hw_startup(dfb::in, dfb::out);
