@@ -92,10 +92,10 @@ class HYV4EngineTopUp(HYV4EngineForCausalLM):
             self._appended(frames, position, position)
         return super()._passes(steps, want_logits)
 
-    def _block_pass(self, steps: dict, drafts: dict):
+    def _block_pass(self, steps: dict, drafts: dict, left: dict = None):
         for row, (frames, _, position) in steps.items():  # (the verify's rows and the drafter's behind them)
             self._appended(frames, position, position + 2 * self.max_block)
-        return super()._block_pass(steps, drafts)
+        return super()._block_pass(steps, drafts, left)
 
     def stats(self) -> dict:
         return dict(super().stats(), halves_on_record=len(self._halves))
