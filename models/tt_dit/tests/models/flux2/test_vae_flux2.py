@@ -59,46 +59,13 @@ def _torch_decode_reference(torch_model: reference.AutoencoderKLFlux2, inp: torc
         return torch_model.decode(z).sample  # [B, 3, H, W]
 
 
-def prep_data(
-    vae_parallel_config: Flux2VaeParallelConfig,
-    inp: torch.Tensor,
-    mesh_device: ttnn.Device,
-    tt_model: Flux2VaeDecoder,
-) -> ttnn.Tensor:
-    # inp: [B, C*p^2, H_t, W_t] patchified latent in torch.
-    # Convert to patchified token format [B, H_t*W_t, C*p^2].
+def prep_data(inp: torch.Tensor, tt_model: Flux2VaeDecoder) -> ttnn.Tensor:
+    # inp is the [B, C*p^2, H_t, W_t] patchified latent in torch. It is turned
+    # into the patchified tokens [B, H_t*W_t, C*p^2] that
+    # preprocess_and_unpatchify accepts on the host.
     inp_flat = inp.permute(0, 2, 3, 1).flatten(1, 2)
-
-    if vae_parallel_config.h_parallel is not None:
-        tt_latents = tensor.from_torch(
-            inp_flat,
-            device=mesh_device,
-            mesh_axes=(None, vae_parallel_config.h_parallel.mesh_axis, None),
-        )
-    else:
-        tt_latents = tensor.from_torch(inp_flat, device=mesh_device)
-
     p = Flux2VaeDecoder._PATCH_SIZE
-    height_for_unp = inp.shape[2] * p
-    width_for_unp = inp.shape[3] * p
-
-    tt_latents = tt_model.preprocess_and_unpatchify(
-        tt_latents,
-        height=height_for_unp,
-        width=width_for_unp,
-    )
-
-    # W-sharding can only be applied after unpatchify because H and W are interleaved
-    # in the patchified token dimension.
-    if vae_parallel_config.w_parallel is not None:
-        tt_latents = ttnn.mesh_partition(
-            tt_latents,
-            dim=2,
-            cluster_axis=vae_parallel_config.w_parallel.mesh_axis,
-            memory_config=tt_latents.memory_config(),
-        )
-
-    return tt_latents
+    return tt_model.preprocess_and_unpatchify(inp_flat, height=inp.shape[2] * p, width=inp.shape[3] * p)
 
 
 @pytest.mark.parametrize(
@@ -117,8 +84,8 @@ def prep_data(
     ("batch_size", "height", "width"),
     # 1088x1184 gives 34 x 74 latent pixels per device on 2x4, not whole tiles
     # for the group norm.
-    [(1, 1024, 1024), (1, 1088, 1184), (2, 1024, 1184)],
-    ids=["1024", "1088x1184", "batch2_1024x1184"],
+    [(1, 1024, 1024), (1, 1024, 1184), (1, 1056, 1024), (1, 1088, 1184), (2, 1024, 1184)],
+    ids=["1024", "1024x1184", "1056x1024", "1088x1184", "batch2_1024x1184"],
 )
 # The VAE splits rows over mesh axis 1, and channels (tp_h) or columns (h_w)
 # over axis 0.
@@ -145,6 +112,12 @@ def test_vae_flux2_decoder(
     ccl_manager = CCLManager(mesh_device, topology=ttnn.Topology.Linear)
     vae_parallel_config = Flux2VaeParallelConfig.from_axes(mesh_device, tp_axis=tp_axis, h_axis=h_axis, w_axis=w_axis)
 
+    # The decoder splits whole latent rows. 1056x1024 has 132 latent rows, which
+    # split over 4 devices but not over 8.
+    h_factor = vae_parallel_config.h_parallel.factor if vae_parallel_config.h_parallel is not None else 1
+    if (height // 8) % h_factor != 0:
+        pytest.skip(f"{height // 8} latent rows do not split into whole latent rows per device")
+
     z_channels = torch_model.config.latent_channels
     patch_size = 2
     vae_scale_factor = 8
@@ -166,7 +139,7 @@ def test_vae_flux2_decoder(
 
     torch_output = _torch_decode_reference(torch_model, inp)  # [B, 3, H, W]
 
-    tt_inp = prep_data(vae_parallel_config, inp, mesh_device, tt_model=tt_model)
+    tt_inp = prep_data(inp, tt_model)
     tt_out = tt_model.forward(tt_inp)
     ttnn.synchronize_device(mesh_device)
 
