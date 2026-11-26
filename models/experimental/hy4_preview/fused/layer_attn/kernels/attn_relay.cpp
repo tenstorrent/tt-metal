@@ -100,8 +100,11 @@ void kernel_main() {
             progress = true;
         }
 #else
-        if (col && hy4a::word(hy4a::A_COLARR)[0] >= 1) {
-            hy4a::take_word(hy4a::A_COLARR, 1);
+#ifndef HY4A_COL_PARTS
+#define HY4A_COL_PARTS 1u  // (program.py x4="col2": the column partner's payload comes in this many hand-overs)
+#endif
+        if (col && hy4a::word(hy4a::A_COLARR)[0] >= HY4A_COL_PARTS) {
+            hy4a::take_word(hy4a::A_COLARR, HY4A_COL_PARTS);
             to_all(MERGE, hy4a::A_COLMASK, 1u << index);
             col = false;
             progress = true;
