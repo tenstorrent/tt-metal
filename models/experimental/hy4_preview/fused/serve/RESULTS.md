@@ -874,3 +874,197 @@ minutes) and closed cleanly.
   same costs; what the run adds is the text checked on the same server, 9 % of room in the store instead of 3 %,
   and the whole client run on the range sized from use without a fault (about 700 prefill passes, the seventh
   warm-up request's 62nd among them).
+
+
+## 12. Round four (2026-11-26, CPU only): verify blocks in the serving loop
+
+Read first: `fused/mtp/plan.py` and its host tests (the bookkeeping of blocks: `Layout`, `Conv`, `plan_pass`, the
+accept walk `verify`, stale rows, forced tokens) and `goal50/draft/CHANGES.md` section 8. The loop keeps to that
+contract and does not import `fused/mtp`; 12.7 says what differs. Nothing here ran on the board.
+
+### 12.1 The protocol (`engine.py`)
+An engine that has blocks says so with `max_block` > 1 and two more operations:
+
+    decode_blocks(blocks) -> [BlockResult]     one pass; blocks = [Block(rows, token, position, drafts, want)]
+    pass_cost(live_rows) -> seconds            what the scheduler weighs a further row against
+
+`Block`: the conversation's rows of the pass (`rows[0]` runs the last committed token at position P, `rows[j]` the
+draft of the token at P + j; `len(rows) == 1 + len(drafts)`; one row = a plain step); `want` = the drafts its next
+block can use (a pass in which no block wants any needs no draft pass behind it). `BlockResult(accepted, tokens,
+drafts)`: a = the leading drafts that were right, the a + 1 tokens the pass commits (positions P + 1 .. P + a + 1),
+and the drafter's tokens for the next block. An engine without them (`BoardEngine` today) is driven with
+`decode_pass` as before: `block_max` is then 1 whatever the configuration asks.
+
+### 12.2 The scheduler
+- Rows. A conversation keeps ONE binding slot (`KvStore.bind` unchanged). The rows of a pass are dealt
+  (`policy.deal_rows`) only where the tables are written anyway (a request took or left a slot): every request one
+  row; a further row goes where weight x expected commit is largest, as long as it raises the pass's weighted
+  tokens a second: (value + the row's) / (the pass with one more live row) > value / (the pass as it is). The
+  expected commit of a block's 2nd / 3rd / 4th row = the measured P(at least 1 / 2 / 3 drafts accepted) (0.85 / 0.71
+  / 0.56 on the AgentX-style texts); the pass's cost is the engine's. Blocks are consecutive rows from row 0 in
+  binding order (plan.py `Layout`). A layout costs nothing extra: one table write per change of binding, as today.
+- The weights are the rule (`block_rule`):
+  - `short` (the default): 1 / the request's output limit. The client's per-user figure is the mean over REQUESTS
+    of tokens / decode time; a second saved is worth rate / decode time to it, so a row is worth most on the request
+    with the fewest tokens. AgentX sends `ignore_eos` with `max_tokens` = the recorded length (159 of 161 requests
+    of the board run of record ended at their limit), so the limit IS the length; with equal limits the rule is
+    the equal one. The lengths are what makes it matter: p10 / p50 / p90 / max of the output lengths 87 / 162 /
+    1,217 / 26,571 tokens (mean 833): a few long requests hold rows nearly all the time.
+  - `young`: 1 / (128 + the tokens the request has so far): the same idea without knowing the length.
+  - `equal`: equal blocks first (a row's gain falls with the block's depth, so this maximises the pass's tokens).
+  What a pass looks like at today's costs (rows per request; the pass; tokens/s of each request while it decodes):
+
+  | decoding | 8 rows, blocks of 2 | 8 rows, up to 4 | 16 rows, up to 4 | no blocks |
+  |---|---|---|---|---|
+  | 1 | 2; 39.4 ms; 46.9 | 4; 40.4; 77.0 | 4; 42.9; 72.5 | 26.2 |
+  | 2 equal | 2 2; 40.4; 45.7 | 4 4; 43.4; 71.7 | 4 4; 47.0; 66.1 | 25.8 |
+  | 4 equal | 2 2 2 2; 43.4; 42.5 | 2 2 2 2; 43.4; 42.5 | 4 4 4 4; 63.6; 48.9 | 25.1 |
+  | 4: two of 150 tokens, two of 3,000 (short) | 2 2 1 1; 41.4; 44.6, 24.1 | 3 3 1 1; 43.4; 58.8, 23.0 | 4 4 1 1; 52.1; 59.7, 19.2 | 25.1 |
+  | 6 equal | 2 2 1 1 1 1; 43.4; 29.5 | the same | 3 3 3 3 2 2; 63.6; 36.4 | 24.5 |
+  | 8 | 1 x 8; 42.8; 23.4 | the same | 2 x 8; 63.6; 29.0 | 23.4 |
+
+- A pass. A request's block is what the layout gave it, cut to the drafts there are (none in its first pass, or in
+  the pass after its block grew: the drafter runs behind a verify) and to the tokens it may still take (so no row
+  writes above position n + max_new - 1: the frames reserved at admission). Its tokens are committed in order;
+  each is emitted to the client as it is committed (several SSE chunks from one pass: the server's per-token path
+  as it is).
+- Stop conditions inside a block: the stop token (unless `ignore_eos`) or `max_tokens` ends the request at that
+  token; what the pass committed behind it is dropped, nothing of it reaches the client.
+- The store: nothing has to happen for the rows of rejected drafts (or of tokens dropped behind a stop): the
+  conversation's length is the committed one (the scheduler's `n - 1 + generated`), every reader is bounded by its
+  row's visible length, and the next block rewrites those rows before any row reads them. What the tables must
+  do: every row of a block carries the conversation's frames (the scheduler hands `tables["frames_by_row"]` and
+  `tables["blocks"]` to the engine; `BoardEngine.write_tables` writes by row when they are there).
+  `DecodeModel.set_tables` must accept one frame list in several rows: that file is with the MTP work this round
+  (12.7).
+- Tests (`tests/test_scheduler.py`, 17 more than before the round, CPU): every request gets exactly its tokens on
+  8 and 16 rows with blocks of 2 and 4 under the three rules; the block contract on a checking engine (rows
+  disjoint and bound, a conversation's blocks at consecutive positions by what was committed, its first block one
+  row, no row above its frames or its limit); a stop inside a block; the layouts (2 2 2 2 for 4 on 8; 3 3 2; 4 4;
+  one row each for 8; on the 16-row program the dealing stops where a row would lower the pass's rate; by length:
+  4 1 4 for limits 30 / 2,000 / 30 on 16 rows, the long request with the rows when it is alone); the drawn
+  acceptance against the histogram; the draft pass charged only behind a pass that wants drafts.
+
+### 12.3 The emulated engine with drafts (`engine.EmulatedEngine`, `config.py`)
+- Acceptance: per block the accepted count of a depth-3 block is DRAWN from the measured histogram of anchors with
+  0 / 1 / 2 / 3 accepted (goal50/mtp/ACCEPTANCE.md section 3; default `accept="agentx"`: texts A + L, 78 / 71 / 74 /
+  283, i.e. A_1 / A_2 / A_3 = 0.85 / 1.55 / 2.11; "all": 130 / 139 / 145 / 598 = 0.87 / 1.61 / 2.20, which is what the
+  MTP layer gives at device precision; "L": 63 / 54 / 50 / 86); a block of k drafts accepts min(k, the draw).
+  Consecutive blocks are drawn independently. The board's chain with blocks of 2 committed 1.835 tokens a pass and
+  conversation (goal50/draft/NOTES.md); the emulation's full block of 2 commits 1.846.
+- The draft pass: 0.63 ms, MEASURED on the board at 78 layers (1.7 ms, the estimate, in the runs marked so).
+  This is the drafter on the device. The board's chain today relays through the host (hidden read, selection,
+  streams: 30.5 ms a pass in the draft notes); with that charged the rule declines nearly every block and the
+  simulator gives 19.8 with blocks of 2 on 8 rows (19.7 without blocks); 10 ms a pass 20.9, 5 ms 23.7, 0.63 ms 24.6.
+- The pass by its live rows (`pass_rows=True`, `ServeConfig.decode_cost`): MEASURED, the MLP half a MoE layer: 153 /
+  173 / 192 us at 4 / 7 / 8 live rows of the 8-row program, 227 / 254 / 264 / 288 us at 8 / 10 / 12 / 16 of the
+  16-row program (linear between, the nearest slope outside); a block's rows cost what other rows cost (measured
+  on the board: 8 conversations 36.65 ms, 4 blocks of 2 36.26, 2 blocks of 4 35.76). ASSUMED, the attention half:
+  242 us a layer on the 8-row program whatever the live rows (it has no row mask; the figure is what is left of
+  the 34.80 ms step); on the 16-row program + 12 us a layer (the site stage, layer_attn PLAN) and + 63 % of the
+  half at 16 rows, linear in the rows above 8 (from the one measurement there is: 16 rows in one P2 202.6 us
+  against 124.0 for 8). The rest of a pass (ends, host writes, the loop) is what makes the pass 39.54 ms at 3.55
+  rows, the board's figure in the loop. Result: 38.2 / 39.8 / 42.8 ms at 1 / 4 / 8 rows of the 8-row program; 46.4 /
+  51.5 / 55.2 / 63.0 ms at 8 / 10 / 12 / 16 rows of the 16-row program: a full 16-row pass is 1.47 x a full 8-row
+  pass (round two assumed 1.3), and a 16-row program with 8 live rows 1.08 x. `decode_pass_s` scales the whole
+  function ("an 8-row pass of 30 ms" = 30 ms at the same 3.55 rows).
+
+### 12.4 The REAL client against the emulated engine (M on CPU; `run_agentx.sh`, ci, 8 users, 900 s)
+Costs: prefill pass 0.905 s, table write 5.5 ms, copies 1.73 ms, pool 3.05 M, ratio 1:4, the pass model of 12.3,
+acceptance "agentx", draft pass 0.63 ms. Runs `serve_runs/g50e_r4_*` (`goal50/engine/r4/client_table.txt` has all
+26 with their server counters; two runs of one configuration differ by about 1). **Per user avg / p50 / p90; 50 required.**
+
+| | today's costs (pass 39.54 ms) | an 8-row pass of 30 ms |
+|---|---|---|
+| no blocks, 8 rows | 19.44 / 20.34 / 24.58 | 25.80 / 27.54 / 32.39 |
+| blocks of 2, 8-row passes, rule short | 29.62 / 29.55 / 43.39 | 38.52 / 36.23 / 57.34 |
+| blocks of 2, 8-row passes, rule equal | 25.28 / 22.78 / 41.66 | 33.12 / 29.69 / 55.79 |
+| blocks up to 4, 16-row passes, rule short | 43.07 / 44.46 / 63.15 | **54.37 / 54.15 / 83.44** |
+| blocks up to 4, 16-row passes, rule young | 39.86 / 40.58 / 63.17 | **52.77 / 52.69 / 85.87** |
+| blocks up to 4, 16-row passes, rule equal | 31.46 / 28.58 / 50.74 | 39.94 / 37.64 / 66.89 |
+| blocks up to 4, 8-row passes, rule short | 38.51 / 33.85 / 71.53 | 48.61 / 42.49 / 87.28 |
+
+Further runs: rule equal, blocks up to 4 on 16 rows at a 25 ms pass 45.25 / 41.74 / 79.66; at a 20 ms pass with the
+prefill pass at 0.25 s 71.56 / 70.02 / 102.20 (both with the draft pass at 1.7 ms). The same six configurations
+with the draft pass at 1.7 ms: 0 to 4 % lower (equal 24.87, 30.57, 31.69, 38.41; short 29.56, 42.75, 37.93, 52.26;
+young on 16 rows 41.05, 51.97).
+- No blocks at today's costs is the board's run of record again (19.0 / 19.7 / 24.2 measured, 19.44 here).
+- What the rule does (16 rows, up to 4, today's costs; equal -> short): average 31.5 -> 43.1, median 28.6 -> 44.5,
+  p90 50.7 -> 63.2, p10 17.7 -> 18.4, the slowest request 8.6 -> 10.8; requests of 1,000 tokens and more 29.2 ->
+  27.1 (14 of them), requests under 200 tokens 31.4 -> 49.5 (66); the client's total 84.9 -> 84.2 tokens/s; rows a
+  pass 9.39 -> 8.16, the pass 52.0 -> 49.6 ms. The long requests lose 7 %: they keep one row, and the pass they
+  share is shorter.
+- The equal rule keeps the median BELOW the average here (28.6 against 31.5), the short rule puts it at the
+  average or above (44.5 against 43.1): the median request is a short one.
+- Streaming: for every request of the block runs the client's count of output tokens = the tokens the server
+  committed (148 of 148 and 162 of 162 requests of the first two block runs); every request ended at its limit,
+  none above it. Per block (16 rows, equal): 2.51 tokens; rows of rejected drafts 17 % of the rows.
+
+### 12.5 The simulator's table on the measured costs (S; `goal50/engine/r4/sweep.py`, `sweep_{equal,short,young}.txt`)
+`sim_blocks.py` with the loop's own rule, the pass by its live rows, the drawn acceptance, the draft pass 0.63 ms.
+Two corrections to round two's table besides the costs: (1) the WORKLOAD. The client is a closed loop: a faster
+server is sent more requests (108 in 900 s without blocks, 147 with blocks at a 30 ms pass, 238 at 20 ms), and
+g50_ax2's 113 recorded requests ran out in every cell that was faster than the run they came from, leaving the
+simulator fewer users than the client has (16 rows up to 4 at today's costs: 35.3 on that workload, 32.9 on a long
+one, 31.5 by the client). The table below is on the 239 requests of the fastest emulated run. (2) the rule.
+Against the client's runs of 12.4 the simulator is now 0 to 5 % high (none 19.7 / 26.0 against 19.44 / 25.80; short
+on 16 rows 44.7 / 54.6 against 43.07 / 54.37; equal on 16 rows 32.9 / 41.3 against 31.46 / 39.94); a cell moves by
+about 1 from one run of it to the next. Per user avg (p50); columns: prefill pass 0.905 / 0.7 / 0.5 / 0.25 s.
+**Bold: 50 or more.**
+
+Rule short:
+
+| rows, blocks | pass 39.54 ms | 30 ms | 25 ms | 20 ms |
+|---|---|---|---|---|
+| 8, none | 19.7 (20.7) / 20.7 / 21.3 / 22.7 | 26.0 (27.1) / 26.8 / 27.9 / 29.6 | 30.8 (31.8) / 31.6 / 33.0 / 35.1 | 36.5 (37.2) / 38.2 / 40.2 / 43.7 |
+| 8, of 2 | 30.5 (32.1) / 32.0 / 32.3 / 35.1 | 39.7 (38.3) / 40.4 / 43.8 / 47.5 | 46.5 (45.3) / 48.8 / **52.7** / **57.0** | **59.1 (61.1)** / **60.6** / **63.4** / **69.9** |
+| 8, up to 4 | 38.6 (32.8) / 41.5 / 42.2 / 43.4 | 48.5 (41.7) / **50.0** / **56.6** / **61.6** | **60.5 (61.4)** / **63.3** / **69.1** / **80.2** | **74.2 (66.6)** / **73.3** / **75.0** / **89.5** |
+| 16, of 2 | 30.7 (32.6) / 31.5 / 32.9 / 34.3 | 39.4 (42.4) / 39.6 / 41.7 / 44.4 | 44.6 (46.7) / 47.0 / 48.9 / **54.7** | **54.1 (55.2)** / **57.4** / **60.5** / **66.5** |
+| 16, up to 4 | 44.7 (47.0) / 45.9 / 46.6 / **50.0** | **54.6 (50.2)** / **58.3** / **61.0** / **66.5** | **65.2 (60.1)** / **67.6** / **72.5** / **78.8** | **78.3 (77.8)** / **78.5** / **84.5** / **93.2** |
+
+Rule equal:
+
+| rows, blocks | pass 39.54 ms | 30 ms | 25 ms | 20 ms |
+|---|---|---|---|---|
+| 8, of 2 | 24.6 (23.0) / 26.4 / 28.3 / 29.8 | 33.4 (30.2) / 34.4 / 36.5 / 39.7 | 39.1 (36.1) / 40.3 / 42.8 / 48.8 | 46.9 (44.8) / **50.1** / **55.5** / **63.6** |
+| 8, up to 4 | 28.2 (23.0) / 29.0 / 30.5 / 32.3 | 35.6 (30.2) / 37.3 / 39.5 / 44.1 | 40.3 (35.7) / 44.6 / 45.7 / **52.7** | **53.9 (44.8)** / **56.6** / **61.2** / **68.6** |
+| 16, of 2 | 26.9 (28.2) / 28.4 / 29.5 / 31.5 | 35.1 (35.8) / 36.9 / 37.6 / 40.9 | 40.0 (41.0) / 41.2 / 45.5 / **50.3** | 48.4 (49.4) / **52.0** / **56.0** / **63.4** |
+| 16, up to 4 | 32.9 (30.0) / 33.6 / 35.2 / 37.0 | 41.3 (38.4) / 41.9 / 45.1 / **51.7** | 46.8 (43.6) / **50.3** / **55.1** / **60.7** | **57.7 (49.6)** / **62.0** / **65.7** / **77.5** |
+
+Which combinations still reach 50 (cells within 5 % of 50 are not safe: the simulator's margin):
+- With the equal rule and the measured 16-row cost, at today's prefill pass: only a 20 ms pass with blocks up to
+  4 (57.7 on 16 rows, 53.9 on 8). Round two's "16 rows, 4-row blocks, a 30 ms pass" (56.4 with x 1.3 on the short
+  workload) is 41.3, 39.94 by the client; its "25 ms pass" 46.8, 45.25 by the client.
+- With the short rule: blocks up to 4 on 16-row passes from a 30 ms pass at today's prefill pass (54.6; the client
+  54.37 / 54.15); blocks up to 4 on 8-row passes from a 25 ms pass (60.5), or a 30 ms pass with the prefill pass at
+  0.5 s (56.6); blocks of 2 from a 20 ms pass (59.1 on 8 rows, 54.1 on 16), or a 25 ms pass with the prefill pass at
+  0.25 s (57.0 / 54.7). At today's pass nothing reaches 50: 44.7 with blocks up to 4 on 16 rows, 50.0 in the cell
+  with the prefill pass at 0.25 s (not safe).
+- Without blocks nothing reaches 50, as before (43.7 at a 20 ms pass with the prefill pass at 0.25 s).
+- Blocks up to 4 on the 8-row program give 86 to 93 % of the 16-row program's average under the short rule (38.6 /
+  48.5 / 60.5 against 44.7 / 54.6 / 65.2 at 39.5 / 30 / 25 ms; the client 38.51 and 48.61 against 43.07 and 54.37):
+  3.5 requests decode at a time, the short ones take the spare rows, and the 8-row pass is the cheaper one. The
+  median is what the 16-row program adds: 33.85 / 42.49 on 8 rows against 44.46 / 54.15.
+
+### 12.6 What was assumed, what was not done
+- The attention half's cost on the 16-row program (12.3) is one measurement extended; the MLP half is measured.
+- Acceptance is drawn per block from the A + L histogram, blocks independent; the draft pass is the device's 0.63
+  ms with NO host relay (12.3 says what a relay does).
+- The emulated engine returns a fixed text: the drafts' ids, the model's tokens and the stop token play no part
+  beyond the unit tests.
+- `short` relies on `max_tokens` being the length (AgentX with `ignore_eos`); `young` does not and gave 39.86 /
+  52.77 where `short` gave 43.07 / 54.37 (41.05 / 51.97 against 42.75 / 52.26 with the draft pass at 1.7 ms).
+- Not run: anything on the board. `BoardEngine` has no
+  `decode_blocks`: with it the loop runs one row a conversation, as in the run of record.
+
+### 12.7 Needed outside these files
+- `fused/mtp/plan.py`: nothing has to change for the serving loop. The loop's layout is `plan.Layout(rows, widths)`
+  with the widths of `policy.deal_rows` (`Layout.spread` deals equal widths without the cost of a row or the
+  request's length: not the rule to use); `plan.verify`'s limit and stop are the loop's, except that the loop does
+  not send the stop token to the client.
+- `DecodeModel.set_tables` (with the MTP work this round): rows of one block carry the SAME frame list; the assert
+  "a frame is in two rows' tables" has to hold between different lists only. `BoardEngine.write_tables` already
+  passes `tables["frames_by_row"]` when the scheduler gives it.
+- The engine side still to write when the device has blocks: `BoardEngine.decode_blocks` (block input and drafts
+  on the device, the accept walk's result back per conversation, `Block.want` to skip the draft pass) and
+  `pass_cost` from measured passes of the built program.

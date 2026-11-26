@@ -280,3 +280,200 @@ def test_pool_is_capped_at_what_a_table_addresses():
     assert sched.store.num_frames == n
     sched.start()
     sched.stop()
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Verify blocks (fused/mtp): several rows of a pass for one conversation, several tokens a pass
+# ---------------------------------------------------------------------------------------------------------------
+class CheckedBlocks(CheckedEngine):
+    """The block contract asserted on every pass: rows disjoint and within the pass, a block's rows = 1 + its drafts
+    and at most max_block, every row of a block bound to the block's conversation by the tables written last, a
+    conversation's blocks at consecutive positions by what the pass before committed, its first block one row."""
+
+    def __init__(self, cfg):
+        super().__init__(cfg)
+        self.blocks_seen, self.next_at, self.tables = [], {}, None
+
+    def write_tables(self, tables):
+        self.tables = tables
+        super().write_tables(tables)
+
+    def decode_blocks(self, blocks):
+        rows = [r for b in blocks for r in b.rows]
+        assert len(set(rows)) == len(rows) <= self.rows
+        by_first = {v[0]: (slot, v) for slot, v in self.tables["blocks"].items()}
+        for b in blocks:
+            assert 1 <= len(b.rows) == 1 + len(b.drafts) <= self.max_block
+            slot, dealt = by_first[b.rows[0]]
+            assert b.rows == dealt[: len(b.rows)], "a block's rows are the first of what the layout dealt it"
+            frames = self.tables["frames"][slot]
+            assert frames and all(self.tables["frames_by_row"][r] == frames for r in dealt)
+            assert (b.position + len(b.rows)) <= len(frames) * FRAME, "a row above the conversation's frames"
+            if b.position in self.next_at:  # the conversation goes on where the pass before left it
+                assert self.next_at.pop(b.position) == b.token
+            else:
+                assert len(b.rows) == 1, "a conversation's first block has no draft"
+        out = super().decode_blocks(blocks)
+        for b, res in zip(blocks, out):
+            self.next_at[b.position + len(res.tokens)] = res.tokens[-1]
+        self.blocks_seen.append([(b, res) for b, res in zip(blocks, out)])
+        self.ops.append(("blocks", len(rows)))
+        return out
+
+
+def make_blocks(start=True, eos_id=None, **kw):
+    cfg = ServeConfig.load(time_scale=0.0, pass_rows=True, **kw)
+    eng = CheckedBlocks(cfg)
+    sched = Scheduler(cfg, eng, eos_id=eos_id)
+    if start:
+        sched.start()
+    return cfg, eng, sched, Client(sched)
+
+
+@pytest.mark.parametrize(
+    "rows, block_max, rule",
+    [(8, 2, "equal"), (8, 4, "equal"), (16, 2, "equal"), (16, 4, "equal"), (8, 4, "short"), (16, 4, "short"), (8, 2, "young"), (16, 4, "young")],
+)
+def test_blocks_tokens_and_contract(rows, block_max, rule):
+    cfg, eng, sched, client = make_blocks(start=False, rows=rows, block_max=block_max, block_rule=rule, kv_tokens=64 * FRAME)
+    rng = np.random.default_rng(8)
+    wants = [37, 5, 64, 1, 2, 50, 23, 41, 3, 60, 17]
+    reqs = [client.send(rng.integers(0, 120000, 4100 + 300 * i).astype(np.int32), m, ignore_eos=True) for i, m in enumerate(wants)]
+    sched.start()
+    assert client.wait(*reqs) == ["length"] * len(reqs)
+    for r, m in zip(reqs, wants):  # exactly the tokens asked for, whatever a block committed beyond them
+        assert r.generated == m == len(client.out[r.rid])
+        assert r.passes_decode <= m
+    for pass_ in eng.blocks_seen:  # no row above the last position a request may write
+        for b, res in pass_:
+            owner = [r for r in reqs if r.n - 1 <= b.position < r.n - 1 + r.max_new]
+            assert len(owner) == 1 and b.position + len(b.rows) <= owner[0].n + owner[0].max_new
+    s = sched.stats()
+    assert s["rows_served"] == eng.rows_in_passes == sum(n for op, n in [o for o in eng.ops if o[0] == "blocks"])
+    assert s["draft_rows"] > 0 and 0 < s["drafts_accepted"] <= s["draft_rows"]
+    assert max(len(b.rows) for p in eng.blocks_seen for b, _ in p) == block_max
+    assert s["tokens"] == sum(wants) and s["decode_passes"] < sum(wants)  # several tokens a pass
+    sched.store.check()
+    sched.stop()
+    assert sched.fatal is None
+
+
+def test_blocks_stop_inside_a_block():
+    """The stop token ends a request in the middle of a block: nothing behind it reaches the client."""
+    eos = 1005  # one of the emulated engine's filler ids
+    cfg, eng, sched, client = make_blocks(start=False, eos_id=eos, rows=8, block_max=4, kv_tokens=64 * FRAME)
+    rng = np.random.default_rng(9)
+    reqs = [client.send(rng.integers(0, 120000, 4100 + 300 * i).astype(np.int32), 400) for i in range(3)]
+    keep = client.send(rng.integers(0, 120000, 5300).astype(np.int32), 30, ignore_eos=True)
+    sched.start()
+    answers = client.wait(*reqs, keep)
+    assert answers[:3] == ["stop"] * 3 and answers[3] == "length"
+    for r in reqs:
+        assert eos not in client.out.get(r.rid, []) and r.generated == len(client.out.get(r.rid, [])) + 1 < 400
+    assert len(client.out[keep.rid]) == 30
+    sched.store.check()
+    sched.stop()
+    assert sched.fatal is None
+
+
+@pytest.mark.parametrize(
+    "rows, block_max, users, want",
+    [(8, 2, 4, [2, 2, 2, 2]), (8, 4, 3, [3, 3, 2]), (8, 4, 2, [4, 4]), (8, 2, 8, [1] * 8), (8, 4, 5, [2, 2, 2, 1, 1])],
+)
+def test_layout_deals_equal_blocks_first(rows, block_max, users, want):
+    """The rows of a pass: every request one, then the further rows one at a time to the smallest block, as long as
+    a row raises the pass's tokens a second (on the 8-row program every spare row does, at the measured costs)."""
+    cfg, eng, sched, client = make_blocks(start=False, rows=rows, block_max=block_max, kv_tokens=64 * FRAME)
+    rng = np.random.default_rng(10)
+    reqs = [client.send(rng.integers(0, 120000, 4100 + 300 * i).astype(np.int32), 200, ignore_eos=True) for i in range(users)]
+    sched.start()
+    client.wait(*reqs)
+    full = [p for p in eng.blocks_seen if len(p) == users and all(len(b.drafts) + 1 >= 1 for b, _ in p)]
+    widths = sorted((len(b.rows) for b, _ in max(full, key=lambda p: sum(len(b.rows) for b, _ in p))), reverse=True)
+    assert widths == want, widths
+    sched.stop()
+    assert sched.fatal is None
+
+
+def test_layout_weighs_a_row_against_the_pass():
+    """On the 16-row program a row above 8 costs every row of the pass time: the layout stops where a further row
+    would lower the pass's tokens a second; blocks differ by one row at most."""
+    from models.experimental.hy4_preview.fused.serve.config import accept_ge
+
+    cfg, eng, sched, client = make_blocks(start=False, rows=16, block_max=4, kv_tokens=64 * FRAME)
+    ge = accept_ge(cfg.accept)
+    for users in range(1, 13):
+        sched.rows = [None] * cfg.rows
+        fake = [type("R", (), {"row": i, "max_new": 100, "generated": 0})() for i in range(users)]
+        for i, r in enumerate(fake):
+            sched.rows[i] = r
+        sched._layout()
+        widths = [r.width for r in fake]
+        live = sum(widths)
+        assert live <= 16 and max(widths) - min(widths) <= 1 and max(widths) <= 4
+        assert [row for r in fake for row in r.block_rows] == list(range(live))  # consecutive from row 0
+        rate = lambda w: (len(w) + sum(sum(ge[: x - 1]) for x in w)) / (
+            cfg.decode_cost(sum(w)) + (cfg.draft_pass_s if sum(w) > len(w) else 0.0)
+        )
+        if live < 16 and min(widths) < 4:  # one more row on the smallest block would not have paid
+            more = sorted(widths)
+            more[0] += 1
+            assert rate(more) <= rate(widths) + 1e-12, (users, widths)
+        assert rate(widths) >= rate([1] * users) - 1e-12
+
+
+def test_layout_by_length():
+    """The rules that weigh a row by the request: "short" (1 / output limit) and "young" (1 / (128 + tokens so far))
+    give the rows to the requests with the fewest tokens; a long one keeps one row where a further row would cost
+    the short ones more than it gives; with equal lengths both are the equal rule."""
+    from models.experimental.hy4_preview.fused.serve import policy as pol
+    from models.experimental.hy4_preview.fused.serve.config import accept_ge
+
+    ge = accept_ge("agentx")
+    for rows in (8, 16):
+        cfg = ServeConfig.load(rows=rows, block_max=4, pass_rows=True)
+        deal = lambda users, weights, bm=4: pol.deal_rows(users, rows, bm, ge, cfg.decode_cost, cfg.draft_pass_s, 0, weights)
+        short = pol.block_weights("short", [30, 2000, 30], [0, 0, 0])
+        assert deal(3, short) == ([4, 1, 3] if rows == 8 else [4, 1, 4])
+        young = pol.block_weights("young", [4000] * 3, [5, 3000, 40])
+        assert deal(3, young) == ([4, 1, 3] if rows == 8 else [4, 1, 4])
+        assert pol.block_weights("equal", [30, 2000], [0, 0]) is None
+        for users in range(1, 9):
+            assert deal(users, [1 / 300] * users) == deal(users, None)
+    # through the scheduler: the short request's block is the deep one while both decode
+    cfg, eng, sched, client = make_blocks(start=False, rows=8, block_max=4, block_rule="short", kv_tokens=64 * FRAME)
+    rng = np.random.default_rng(12)
+    long_ = client.send(rng.integers(0, 120000, 4100).astype(np.int32), 3000, ignore_eos=True)
+    short_ = client.send(rng.integers(0, 120000, 4400).astype(np.int32), 60, ignore_eos=True)
+    sched.start()
+    assert client.wait(long_, short_) == ["length"] * 2
+    both = [p for p in eng.blocks_seen if len(p) == 2]
+    assert both and all(p[0][0].position < 4399 <= p[1][0].position for p in both)  # the long one first (slot 0)
+    assert max(len(p[0][0].rows) for p in both) == 1 and max(len(p[1][0].rows) for p in both) == 4
+    assert max(len(b.rows) for p in eng.blocks_seen if len(p) == 1 for b, _ in p) == 4  # alone, the long one has the rows
+    sched.stop()
+    assert sched.fatal is None
+
+
+def test_drawn_acceptance_is_the_measured_histogram():
+    from models.experimental.hy4_preview.fused.serve.config import ACCEPT_HIST
+    from models.experimental.hy4_preview.fused.serve.engine import Block
+
+    cfg = ServeConfig.load(time_scale=0.0, rows=16, block_max=4, pass_rows=True)
+    eng = EmulatedEngine(cfg, filler_ids=list(range(1000, 1100)))
+    got = [0, 0, 0, 0]
+    for _ in range(4000):
+        (res,) = eng.decode_blocks([Block((0, 1, 2, 3), 7, 100, (1, 2, 3), 3)])
+        got[res.accepted] += 1
+        assert len(res.tokens) == res.accepted + 1 and len(res.drafts) == 3
+    hist = ACCEPT_HIST[cfg.accept]
+    for a in range(4):
+        assert abs(got[a] / 4000 - hist[a] / sum(hist)) < 0.03, (got, hist)
+    (res,) = eng.decode_blocks([Block((0, 1), 7, 100, (1,))])  # a block of one draft accepts at most one
+    assert res.accepted <= 1 and res.drafts == ()  # it wanted no drafts: none come back
+    # the draft pass is charged only behind a pass in which a block wants drafts
+    spent = []
+    eng._spend = lambda kind, seconds: spent.append(seconds)
+    eng.decode_blocks([Block((0,), 7, 100), Block((1,), 7, 100)])
+    eng.decode_blocks([Block((0,), 7, 100, (), 1), Block((1,), 7, 100)])
+    assert spent == [cfg.decode_cost(2), cfg.decode_cost(2) + cfg.draft_pass_s] and cfg.draft_pass_s == 0.00063

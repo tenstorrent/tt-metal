@@ -82,10 +82,24 @@ void kernel_main() {
 
     cb_reserve_back(cb_land, land_pages);
     cb_push_back(cb_land, land_pages);
+#ifdef HY4A_LANE_FOLD
+    // (the folded lane sum: this wait is bounded. If the sum does not come, the code goes into the status word, the
+    // lane sums stay what the parameter page held and the program's data-movement side ends; a compute kernel that is
+    // stuck is still there, but nothing else waits on it)
+    bool summed = false;
+    for (uint32_t polls = 0; polls < HY4L_WAIT_LIMIT && !summed; ++polls) {
+        summed = cb_pages_available_at_front(cb_sum, 1);
+    }
+    if (!summed) {
+        hy4a::fail(hy4a::ST_LANES, 0xF01D);
+    }
+#else
+    constexpr bool summed = true;
     cb_wait_front(cb_sum, 1);
+#endif
     // the sum is a Float32 [32, 32] tile whose first face holds the chips' [8, 16] face 0: row r, even columns
     volatile tt_l1_ptr uint32_t* sum = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_sum));
-    {
+    if (summed) {
         volatile tt_l1_ptr uint32_t* meta = hy4_proj_hub_meta();
         for (uint32_t r = 0; r < ROWS; ++r) {
             for (uint32_t l = 0; l < hy4proj::LANES; ++l) {
@@ -95,12 +109,14 @@ void kernel_main() {
     }
     hy4l::stamp(2);
     hy4_proj_hub_send();
-    for (uint32_t r = 0; r < ROWS; ++r) {
+    for (uint32_t r = 0; summed && r < ROWS; ++r) {
         for (uint32_t l = 0; l < hy4proj::LANES; ++l) {
             meta_host[hy4proj::PARAM_LANES / 4 + r * hy4proj::LANES + l] = sum[r * 16 + 2 * l];
         }
     }
-    cb_pop_front(cb_sum, 1);
+    if (summed) {
+        cb_pop_front(cb_sum, 1);
+    }
     hy4l::wait_address(done_addr, n_out, hy4a::ST_UNITS);
     hy4l::stamp(3);
 
