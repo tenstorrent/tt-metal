@@ -88,6 +88,9 @@ constexpr uint32_t staging_buf_bytes = window_staging_px * in_page_bytes;
 constexpr uint32_t slot_bytes = tap_stride * e_act;                     // one tap slot / window slot
 constexpr uint32_t panel_row_bytes = k_block_chunk_tiles * 32 * e_act;  // one pixel row of a panel
 constexpr uint32_t panel_pages = k_block_chunk_tiles;
+constexpr uint32_t panel_bytes = panel_pages * act_tile_bytes;
+constexpr uint32_t k_block_pages = block_m_tiles * block_k_tiles;  // = block_m_tiles * k_block_taps * panel_pages
+static_assert(k_block_pages == block_m_tiles * k_block_taps * panel_pages, "K-block = panels x panel width");
 constexpr uint32_t weight_block_pages = block_k_tiles * block_n_tiles;
 constexpr uint32_t ones_panel_bytes = k_block_chunk_tiles * act_tile_bytes;
 // Run copy: a run of consecutive output pixels in one output row is contiguous in the window
@@ -148,7 +151,7 @@ void kernel_main() {
     ASSERT(fill_base % 64 == 0);
     ASSERT(rows_base % 64 == 0);
     zero_l1(fill_base, slot_bytes + (has_bias ? ones_panel_bytes : 0));
-    zero_l1(rows_base, im2col_rows_depth * block_m_tiles * block_k_tiles * act_tile_bytes);
+    zero_l1(rows_base, im2col_rows_depth * k_block_pages * act_tile_bytes);
     uint32_t win_base = 0;
     uint32_t staging_base = 0;
     uint32_t stage_sel = 0;
@@ -294,13 +297,15 @@ void kernel_main() {
             }
 
             // ---- gather_im2col_block: block_m_tiles x k_block_taps panels -------------------------
-            bool weights_pushed = false;
+            // One reservation, one barrier and one push per K-block (the block factor sets the
+            // synchronization grouping); panels sit at (mt * k_block_taps + lt) * panel_pages.
+            cb_reserve_back(cb_im2col_rows, k_block_pages);
+            const uint32_t k_block_base = get_write_ptr(cb_im2col_rows);
             for (uint32_t mt = 0; mt < block_m_tiles; ++mt) {
                 const uint32_t q0 = mt * 32;
                 const uint32_t q1 = (q0 + 32) < valid_px ? (q0 + 32) : valid_px;
                 for (uint32_t lt = 0; lt < k_block_taps; ++lt) {
-                    cb_reserve_back(cb_im2col_rows, panel_pages);
-                    const uint32_t panel = get_write_ptr(cb_im2col_rows);
+                    const uint32_t panel = k_block_base + (mt * k_block_taps + lt) * panel_bytes;
                     const uint32_t t = tap_group * k_block_taps + lt;
                     if (is_bias_block) {
                         if (lt == 0) {
@@ -361,14 +366,11 @@ void kernel_main() {
                             }
                         }
                     }
-                    noc_async_read_barrier();
-                    if (!weights_pushed) {
-                        cb_push_back(cb_weight_tiles, weight_block_pages);  // its reads completed above
-                        weights_pushed = true;
-                    }
-                    cb_push_back(cb_im2col_rows, panel_pages);
                 }
             }
+            noc_async_read_barrier();  // weight block + every panel of the K-block have landed
+            cb_push_back(cb_weight_tiles, weight_block_pages);
+            cb_push_back(cb_im2col_rows, k_block_pages);
         }
     }
 }

@@ -34,6 +34,7 @@ CB_WEIGHT_TILES = 4  # reader -> compute: W K-block x n-block
 CB_MATMUL_PARTIALS = 5  # compute: spill/reload + final block (SubblockMajor)
 CB_OUTPUT_ROWS = 6  # compute -> writer: untilized tile-rows
 CB_WINDOW_STAGING = 7  # reader-private: bank-run DRAM staging for the window fill (R1)
+NUM_CIRCULAR_BUFFERS = 64  # length of ComputeConfigDescriptor.unpack_to_dest_mode (one entry per CB index)
 
 # --- Block-schedule constants (op_design.md §Axes / §Buffer-depth knobs) -----
 BLOCK_IMAGES = 1
@@ -128,23 +129,36 @@ def _staging_px(g, num_banks):
     return num_banks * run
 
 
-def _l1_total(g, regime, bh, bw, block_n, block_k, has_bias, t_act, t_w, t_p, t_out, num_banks=8):
-    """The l1_ledger.md closed-form per-core footprint."""
+def _cb_layout(g, regime, bh, bw, block_n, block_k, has_bias, t_act, t_w, t_p, t_out, num_banks):
+    """Single source of truth for every CB's (page_size, num_pages), keyed by CB index.
+
+    Both the extent solve (via `_l1_total`, the l1_ledger.md closed-form total) and the
+    program descriptor's CB allocation read this one function, so a knob change (block
+    extent, buffer depth, staging size) lands in exactly one place.
+    """
     taps, chunk = _k_split(g, block_k)
     bk = taps * chunk
     bm = _cdiv(bh * bw, 32)
-    rows, cols = _cache_extent(g, bh, bw)
     slot = g.tap_stride * g.e_act
-    total = 0
+    layout = {
+        CB_FILL_CONSTANTS: (slot + has_bias * chunk * t_act, 1),  # zero row + bias ones-panel
+        CB_IM2COL_ROWS: (t_act, IM2COL_ROWS_DEPTH * bm * bk),
+        CB_IM2COL_TILES: (t_act, bm * bk),
+        CB_WEIGHT_TILES: (t_w, WEIGHT_DEPTH * bk * block_n),
+        CB_MATMUL_PARTIALS: (t_p, bm * block_n),
+        CB_OUTPUT_ROWS: (t_out, OUTPUT_ROWS_DEPTH * block_n),
+    }
     if regime == "window":
-        total += WINDOW_CACHE_DEPTH * rows * cols * slot
-        total += WINDOW_STAGING_DEPTH * _staging_px(g, num_banks) * _in_page_bytes(g)
-    total += slot + has_bias * chunk * t_act  # fill constants
-    total += (IM2COL_ROWS_DEPTH + 1) * bm * bk * t_act
-    total += WEIGHT_DEPTH * bk * block_n * t_w
-    total += bm * block_n * t_p
-    total += OUTPUT_ROWS_DEPTH * block_n * t_out
-    return total
+        rows, cols = _cache_extent(g, bh, bw)
+        layout[CB_WINDOW_CACHE] = (slot, WINDOW_CACHE_DEPTH * rows * cols)
+        layout[CB_WINDOW_STAGING] = (_in_page_bytes(g), WINDOW_STAGING_DEPTH * _staging_px(g, num_banks))
+    return layout
+
+
+def _l1_total(g, regime, bh, bw, block_n, block_k, has_bias, t_act, t_w, t_p, t_out, num_banks):
+    """The l1_ledger.md closed-form per-core footprint (sum over `_cb_layout`)."""
+    layout = _cb_layout(g, regime, bh, bw, block_n, block_k, has_bias, t_act, t_w, t_p, t_out, num_banks)
+    return sum(page * pages for page, pages in layout.values())
 
 
 # --- Extent-solve cost model (relative units: one LoFi 32x32x32 tile-matmul) ------
@@ -155,7 +169,8 @@ def _l1_total(g, regime, bh, bw, block_n, block_k, has_bias, t_act, t_w, t_p, t_
 # smallest modelled per-core time: compute (matmul + tilize + spill/reload + untilize) vs the
 # chip-wide DRAM time of the per-m-block weight re-read (the term a larger block_m amortizes).
 TILIZE_COST = 2.0  # per A tile tilized
-SPILL_COST = 1.0  # per partial tile packed+reloaded (x2 for fp32 partials)
+SPILL_COST = 1.0  # per partial tile packed+reloaded (x FP32_SPILL_FACTOR for fp32 partials)
+FP32_SPILL_FACTOR = 2.0  # fp32 partials: 2x bytes (4.0 was measured: no plan change, no device-ns change)
 UNTILIZE_COST = 1.0  # per output tile
 DRAM_BYTES_PER_UNIT = 4096.0  # chip-wide DRAM bytes moved per cost unit
 
@@ -180,7 +195,7 @@ def _candidates_k(g):
     return sorted(k for k in ks if 1 <= k <= g.K_band_tiles)
 
 
-def _solve(g, regime, num_cores, budget, has_bias, tiles, fidelity_phases=4, fp32_dest=True, num_banks=8):
+def _solve(g, regime, num_cores, budget, has_bias, tiles, fidelity_phases, fp32_dest, num_banks):
     """op_design.md §Extent selection: coarsest L1-feasible (block_m, block_n, block_k) by cost."""
     t_act, t_w, t_p, t_out = tiles
     m_tiles_total = g.N * _cdiv(g.H_out * g.W_out, 32)
@@ -205,7 +220,7 @@ def _solve(g, regime, num_cores, budget, has_bias, tiles, fidelity_phases=4, fp3
                 nkb = _cdiv(g.num_taps, taps) * _cdiv(g.tap_tiles, chunk) + has_bias
                 mm = bm * bn * k_real * fidelity_phases * (1.0 + 1.0 / (sb_h * sb_w))
                 tz = nkb * bm * bk_eff * TILIZE_COST
-                spill = (nkb - 1) * bm * bn * SPILL_COST * (2.0 if fp32_dest else 1.0)
+                spill = (nkb - 1) * bm * bn * SPILL_COST * (FP32_SPILL_FACTOR if fp32_dest else 1.0)
                 unt = bm * bn * UNTILIZE_COST
                 compute = upc * (mm + tz + spill + unt)
                 dram = units * nkb * bk_eff * bn * t_w / DRAM_BYTES_PER_UNIT
@@ -233,7 +248,7 @@ def _solve(g, regime, num_cores, budget, has_bias, tiles, fidelity_phases=4, fp3
     )
 
 
-def select_plan(g, num_cores, budget, has_bias, tiles, fidelity_phases=4, fp32_dest=True, num_banks=8):
+def select_plan(g, num_cores, budget, has_bias, tiles, fidelity_phases, fp32_dest, num_banks):
     """Regime-selection function (op_design.md §Regimes) + extent solve."""
     overlap = (g.kH - 1) * g.d_h >= g.s_h or (g.kW - 1) * g.d_w >= g.s_w
     forced = os.environ.get(FORCE_REGIME_ENV, "").strip().lower()
@@ -330,32 +345,33 @@ def create_program_descriptor(g, input_tensor, weight_tensor, bias_tensor, outpu
             start += per_core
     assert start == num_units
 
-    # --- CBs ------------------------------------------------------------------
-    slot_bytes = g.tap_stride * g.e_act
+    # --- CBs (sizes from _cb_layout: the same function the extent solve budgets) ---
     bm, bn, bk = plan.block_m_tiles, plan.block_n_tiles, plan.block_k_tiles
     chunk = plan.k_block_chunk_tiles
-
-    def cb(index, dtype, page_size, num_pages):
-        return ttnn.CBDescriptor(
+    cb_dtype = {
+        CB_WINDOW_CACHE: act_dtype,
+        CB_FILL_CONSTANTS: act_dtype,
+        CB_IM2COL_ROWS: act_dtype,
+        CB_IM2COL_TILES: act_dtype,
+        CB_WEIGHT_TILES: w_dtype,
+        CB_MATMUL_PARTIALS: p_dtype,
+        CB_OUTPUT_ROWS: out_dtype,
+        CB_WINDOW_STAGING: act_dtype,
+    }
+    layout = _cb_layout(
+        g, plan.regime, plan.block_h_out, plan.block_w_out, bn, bk, has_bias, t_act, t_w, t_p, t_out, num_banks
+    )
+    assert sum(p * n for p, n in layout.values()) == plan.l1_bytes
+    cbs = [
+        ttnn.CBDescriptor(
             total_size=page_size * num_pages,
             core_ranges=all_cores,
-            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=index, data_format=dtype, page_size=page_size)],
+            format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=index, data_format=cb_dtype[index], page_size=page_size)
+            ],
         )
-
-    fill_bytes = slot_bytes + has_bias * chunk * t_act
-    cbs = [
-        cb(CB_FILL_CONSTANTS, act_dtype, fill_bytes, 1),
-        cb(CB_IM2COL_ROWS, act_dtype, t_act, IM2COL_ROWS_DEPTH * bm * bk),
-        cb(CB_IM2COL_TILES, act_dtype, t_act, bm * bk),
-        cb(CB_WEIGHT_TILES, w_dtype, t_w, WEIGHT_DEPTH * bk * bn),
-        cb(CB_MATMUL_PARTIALS, p_dtype, t_p, bm * bn),
-        cb(CB_OUTPUT_ROWS, out_dtype, t_out, OUTPUT_ROWS_DEPTH * bn),
+        for index, (page_size, num_pages) in sorted(layout.items())
     ]
-    if plan.regime == "window":
-        cbs.insert(
-            0, cb(CB_WINDOW_CACHE, act_dtype, slot_bytes, WINDOW_CACHE_DEPTH * plan.cache_rows * plan.cache_cols)
-        )
-        cbs.append(cb(CB_WINDOW_STAGING, act_dtype, in_page_bytes, WINDOW_STAGING_DEPTH * staging_px))
 
     # --- shared named CT args (single source of truth for every knob) --------
     common = dict(
@@ -451,6 +467,15 @@ def create_program_descriptor(g, input_tensor, weight_tensor, bias_tensor, outpu
     cfg.math_approx_mode = bool(compute_cfg.math_approx_mode)
     if hasattr(compute_cfg, "dst_full_sync_en"):
         cfg.dst_full_sync_en = bool(compute_cfg.dst_full_sync_en)
+    if fp32_dest:
+        # cb_matmul_partials is only ever read by copy_tile (the matmul helper's K-block reload and
+        # reblock_and_untilize), never by an FPU srcA/srcB consumer, so it may be unpacked straight
+        # into fp32 DEST. Without the tag every spill/reload truncates the running K-sum to TF32
+        # (measured: fp32 rel-RMS 3-4x stock ttnn.matmul, with a downward ratio bias growing with
+        # the number of K-blocks).
+        modes = [ttnn.UnpackToDestMode.Default] * NUM_CIRCULAR_BUFFERS
+        modes[CB_MATMUL_PARTIALS] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        cfg.unpack_to_dest_mode = modes
 
     reader = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "conv2d_nhwc_reader.cpp"),

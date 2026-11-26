@@ -1,0 +1,1093 @@
+{
+  "summary": {
+    "total": 63,
+    "supported_pass": 11,
+    "supported_fail": 0,
+    "supported_marked_xfail": 0,
+    "supported_skipped": 0,
+    "supported_other": 0,
+    "xfail_expected": 36,
+    "xpass_drift": 0,
+    "xfail_wrong_mode": 0,
+    "xfail_other": 0,
+    "invalid_skipped": 0,
+    "invalid_unexpected": 0,
+    "infeasible_skipped": 0,
+    "no_axes_found": 16
+  },
+  "by_category": {
+    "supported_pass": [
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_golden.py::test_op_loose[N1_H258_W512_Ci256_Co256_k3x3_s1x1_p0.0.1.1_d1x1_g1-activation=none-bias_mode=no_bias-channel_alignment=tile_aligned-dilation_mode=unit-dtype=BFLOAT16-fp32_dest_acc_en=True-groups_mode=dense-kernel_mode=windowed-layout=ROW_MAJOR-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-output_layout=ROW_MAJOR-padding_mode=zeros-stride_mode=unit-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "output_dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "INTERLEAVED",
+          "fp32_dest_acc_en": true,
+          "bias_mode": "no_bias",
+          "padding_mode": "zeros",
+          "activation": "none",
+          "channel_alignment": "tile_aligned",
+          "kernel_mode": "windowed",
+          "stride_mode": "unit",
+          "groups_mode": "dense",
+          "dilation_mode": "unit"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_golden.py::test_op_loose[N1_H514_W1024_Ci64_Co128_k3x3_s1x1_p0.0.1.1_d1x1_g1-activation=none-bias_mode=no_bias-channel_alignment=tile_aligned-dilation_mode=unit-dtype=BFLOAT16-fp32_dest_acc_en=True-groups_mode=dense-kernel_mode=windowed-layout=ROW_MAJOR-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-output_layout=ROW_MAJOR-padding_mode=zeros-stride_mode=unit-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "output_dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "INTERLEAVED",
+          "fp32_dest_acc_en": true,
+          "bias_mode": "no_bias",
+          "padding_mode": "zeros",
+          "activation": "none",
+          "channel_alignment": "tile_aligned",
+          "kernel_mode": "windowed",
+          "stride_mode": "unit",
+          "groups_mode": "dense",
+          "dilation_mode": "unit"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_golden.py::test_op_loose[N1_H514_W1024_Ci128_Co256_k3x3_s1x1_p0.0.1.1_d1x1_g1-activation=none-bias_mode=no_bias-channel_alignment=tile_aligned-dilation_mode=unit-dtype=BFLOAT16-fp32_dest_acc_en=True-groups_mode=dense-kernel_mode=windowed-layout=ROW_MAJOR-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-output_layout=ROW_MAJOR-padding_mode=zeros-stride_mode=unit-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "output_dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "INTERLEAVED",
+          "fp32_dest_acc_en": true,
+          "bias_mode": "no_bias",
+          "padding_mode": "zeros",
+          "activation": "none",
+          "channel_alignment": "tile_aligned",
+          "kernel_mode": "windowed",
+          "stride_mode": "unit",
+          "groups_mode": "dense",
+          "dilation_mode": "unit"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_golden.py::test_op_loose[N1_H512_W1024_Ci256_Co128_k1x1_s1x1_p0.0.0.0_d1x1_g1-activation=none-bias_mode=no_bias-channel_alignment=tile_aligned-dilation_mode=unit-dtype=BFLOAT16-fp32_dest_acc_en=True-groups_mode=dense-kernel_mode=pointwise-layout=ROW_MAJOR-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-output_layout=ROW_MAJOR-padding_mode=zeros-stride_mode=unit-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "output_dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "INTERLEAVED",
+          "fp32_dest_acc_en": true,
+          "bias_mode": "no_bias",
+          "padding_mode": "zeros",
+          "activation": "none",
+          "channel_alignment": "tile_aligned",
+          "kernel_mode": "pointwise",
+          "stride_mode": "unit",
+          "groups_mode": "dense",
+          "dilation_mode": "unit"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_golden.py::test_op_loose[N1_H258_W512_Ci128_Co256_k3x3_s1x1_p0.0.1.1_d1x1_g1-activation=none-bias_mode=no_bias-channel_alignment=tile_aligned-dilation_mode=unit-dtype=BFLOAT16-fp32_dest_acc_en=True-groups_mode=dense-kernel_mode=windowed-layout=ROW_MAJOR-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-output_layout=ROW_MAJOR-padding_mode=zeros-stride_mode=unit-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "output_dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "INTERLEAVED",
+          "fp32_dest_acc_en": true,
+          "bias_mode": "no_bias",
+          "padding_mode": "zeros",
+          "activation": "none",
+          "channel_alignment": "tile_aligned",
+          "kernel_mode": "windowed",
+          "stride_mode": "unit",
+          "groups_mode": "dense",
+          "dilation_mode": "unit"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_golden.py::test_op_loose[N1_H512_W288_Ci512_Co256_k3x3_s1x1_p1.1.1.1_d1x1_g1-activation=none-bias_mode=with_bias-channel_alignment=tile_aligned-dilation_mode=unit-dtype=BFLOAT16-fp32_dest_acc_en=True-groups_mode=dense-kernel_mode=windowed-layout=ROW_MAJOR-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-output_layout=ROW_MAJOR-padding_mode=zeros-stride_mode=unit-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "output_dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "INTERLEAVED",
+          "fp32_dest_acc_en": true,
+          "bias_mode": "with_bias",
+          "padding_mode": "zeros",
+          "activation": "none",
+          "channel_alignment": "tile_aligned",
+          "kernel_mode": "windowed",
+          "stride_mode": "unit",
+          "groups_mode": "dense",
+          "dilation_mode": "unit"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_golden.py::test_op_loose[N1_H1024_W1024_Ci128_Co64_k3x3_s1x1_p1.1.1.1_d1x1_g1-activation=none-bias_mode=with_bias-channel_alignment=tile_aligned-dilation_mode=unit-dtype=BFLOAT16-fp32_dest_acc_en=True-groups_mode=dense-kernel_mode=windowed-layout=ROW_MAJOR-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-output_layout=ROW_MAJOR-padding_mode=zeros-stride_mode=unit-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "output_dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "INTERLEAVED",
+          "fp32_dest_acc_en": true,
+          "bias_mode": "with_bias",
+          "padding_mode": "zeros",
+          "activation": "none",
+          "channel_alignment": "tile_aligned",
+          "kernel_mode": "windowed",
+          "stride_mode": "unit",
+          "groups_mode": "dense",
+          "dilation_mode": "unit"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_golden.py::test_op_loose[N1_H1024_W1024_Ci256_Co64_k1x1_s1x1_p0.0.0.0_d1x1_g1-activation=none-bias_mode=with_bias-channel_alignment=tile_aligned-dilation_mode=unit-dtype=BFLOAT16-fp32_dest_acc_en=True-groups_mode=dense-kernel_mode=pointwise-layout=ROW_MAJOR-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-output_layout=ROW_MAJOR-padding_mode=zeros-stride_mode=unit-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "output_dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "INTERLEAVED",
+          "fp32_dest_acc_en": true,
+          "bias_mode": "with_bias",
+          "padding_mode": "zeros",
+          "activation": "none",
+          "channel_alignment": "tile_aligned",
+          "kernel_mode": "pointwise",
+          "stride_mode": "unit",
+          "groups_mode": "dense",
+          "dilation_mode": "unit"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_golden.py::test_op_loose[N1_H128_W128_Ci1152_Co1152_k3x3_s1x1_p1.1.1.1_d1x1_g1-activation=none-bias_mode=with_bias-channel_alignment=tile_aligned-dilation_mode=unit-dtype=BFLOAT16-fp32_dest_acc_en=True-groups_mode=dense-kernel_mode=windowed-layout=ROW_MAJOR-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-output_layout=ROW_MAJOR-padding_mode=zeros-stride_mode=unit-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "output_dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "INTERLEAVED",
+          "fp32_dest_acc_en": true,
+          "bias_mode": "with_bias",
+          "padding_mode": "zeros",
+          "activation": "none",
+          "channel_alignment": "tile_aligned",
+          "kernel_mode": "windowed",
+          "stride_mode": "unit",
+          "groups_mode": "dense",
+          "dilation_mode": "unit"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_golden.py::test_op_loose[N1_H1024_W1024_Ci256_Co128_k3x3_s1x1_p1.1.1.1_d1x1_g1-activation=none-bias_mode=with_bias-channel_alignment=tile_aligned-dilation_mode=unit-dtype=BFLOAT16-fp32_dest_acc_en=True-groups_mode=dense-kernel_mode=windowed-layout=ROW_MAJOR-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-output_layout=ROW_MAJOR-padding_mode=zeros-stride_mode=unit-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "output_dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "INTERLEAVED",
+          "fp32_dest_acc_en": true,
+          "bias_mode": "with_bias",
+          "padding_mode": "zeros",
+          "activation": "none",
+          "channel_alignment": "tile_aligned",
+          "kernel_mode": "windowed",
+          "stride_mode": "unit",
+          "groups_mode": "dense",
+          "dilation_mode": "unit"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_golden.py::test_op_loose[N1_H1024_W1024_Ci96_Co3_k3x3_s1x1_p1.1.1.1_d1x1_g1-activation=none-bias_mode=with_bias-channel_alignment=c_out_unaligned-dilation_mode=unit-dtype=BFLOAT16-fp32_dest_acc_en=True-groups_mode=dense-kernel_mode=windowed-layout=ROW_MAJOR-memory_layout=INTERLEAVED-output_dtype=FLOAT32-output_layout=ROW_MAJOR-padding_mode=zeros-stride_mode=unit-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "output_dtype": "FLOAT32",
+          "layout": "ROW_MAJOR",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "INTERLEAVED",
+          "fp32_dest_acc_en": true,
+          "bias_mode": "with_bias",
+          "padding_mode": "zeros",
+          "activation": "none",
+          "channel_alignment": "c_out_unaligned",
+          "kernel_mode": "windowed",
+          "stride_mode": "unit",
+          "groups_mode": "dense",
+          "dilation_mode": "unit"
+        },
+        "status": "passed"
+      }
+    ],
+    "xfail_expected": [
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_golden.py::test_op_loose[N1_H130_W256_Ci256_Co512_k3x3_s1x1_p0.0.1.1_d1x1_g1-activation=none-bias_mode=no_bias-channel_alignment=tile_aligned-dilation_mode=unit-dtype=BFLOAT16-fp32_dest_acc_en=True-groups_mode=dense-kernel_mode=windowed-layout=ROW_MAJOR-memory_layout=HEIGHT_SHARDED-output_dtype=BFLOAT16-output_layout=ROW_MAJOR-padding_mode=zeros-stride_mode=unit-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "output_dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "HEIGHT_SHARDED",
+          "fp32_dest_acc_en": true,
+          "bias_mode": "no_bias",
+          "padding_mode": "zeros",
+          "activation": "none",
+          "channel_alignment": "tile_aligned",
+          "kernel_mode": "windowed",
+          "stride_mode": "unit",
+          "groups_mode": "dense",
+          "dilation_mode": "unit"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_golden.py::test_op_loose[N1_H130_W256_Ci256_Co256_k3x3_s1x1_p0.0.1.1_d1x1_g1-activation=none-bias_mode=no_bias-channel_alignment=tile_aligned-dilation_mode=unit-dtype=BFLOAT16-fp32_dest_acc_en=True-groups_mode=dense-kernel_mode=windowed-layout=ROW_MAJOR-memory_layout=HEIGHT_SHARDED-output_dtype=BFLOAT16-output_layout=ROW_MAJOR-padding_mode=zeros-stride_mode=unit-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "output_dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "HEIGHT_SHARDED",
+          "fp32_dest_acc_en": true,
+          "bias_mode": "no_bias",
+          "padding_mode": "zeros",
+          "activation": "none",
+          "channel_alignment": "tile_aligned",
+          "kernel_mode": "windowed",
+          "stride_mode": "unit",
+          "groups_mode": "dense",
+          "dilation_mode": "unit"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_golden.py::test_op_loose[N1_H128_W256_Ci256_Co256_k3x3_s1x1_p1.1.1.1_d1x1_g1-activation=relu-bias_mode=no_bias-channel_alignment=tile_aligned-dilation_mode=unit-dtype=BFLOAT8_B-fp32_dest_acc_en=True-groups_mode=dense-kernel_mode=windowed-layout=TILE-memory_layout=HEIGHT_SHARDED-output_dtype=BFLOAT8_B-output_layout=TILE-padding_mode=zeros-stride_mode=unit-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "weight_dtype": "BFLOAT8_B",
+          "output_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "output_layout": "TILE",
+          "memory_layout": "HEIGHT_SHARDED",
+          "fp32_dest_acc_en": true,
+          "bias_mode": "no_bias",
+          "padding_mode": "zeros",
+          "activation": "relu",
+          "channel_alignment": "tile_aligned",
+          "kernel_mode": "windowed",
+          "stride_mode": "unit",
+          "groups_mode": "dense",
+          "dilation_mode": "unit"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_golden.py::test_op_loose[N1_H256_W512_Ci64_Co128_k3x3_s1x1_p1.1.1.1_d1x1_g1-activation=relu-bias_mode=no_bias-channel_alignment=tile_aligned-dilation_mode=unit-dtype=BFLOAT8_B-fp32_dest_acc_en=True-groups_mode=dense-kernel_mode=windowed-layout=TILE-memory_layout=HEIGHT_SHARDED-output_dtype=BFLOAT8_B-output_layout=TILE-padding_mode=zeros-stride_mode=unit-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "weight_dtype": "BFLOAT8_B",
+          "output_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "output_layout": "TILE",
+          "memory_layout": "HEIGHT_SHARDED",
+          "fp32_dest_acc_en": true,
+          "bias_mode": "no_bias",
+          "padding_mode": "zeros",
+          "activation": "relu",
+          "channel_alignment": "tile_aligned",
+          "kernel_mode": "windowed",
+          "stride_mode": "unit",
+          "groups_mode": "dense",
+          "dilation_mode": "unit"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_golden.py::test_op_loose[N1_H66_W128_Ci32_Co256_k3x3_s1x1_p0.0.1.1_d1x1_g1-activation=none-bias_mode=no_bias-channel_alignment=tile_aligned-dilation_mode=unit-dtype=BFLOAT16-fp32_dest_acc_en=True-groups_mode=dense-kernel_mode=windowed-layout=ROW_MAJOR-memory_layout=HEIGHT_SHARDED-output_dtype=BFLOAT16-output_layout=ROW_MAJOR-padding_mode=zeros-stride_mode=unit-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "output_dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "HEIGHT_SHARDED",
+          "fp32_dest_acc_en": true,
+          "bias_mode": "no_bias",
+          "padding_mode": "zeros",
+          "activation": "none",
+          "channel_alignment": "tile_aligned",
+          "kernel_mode": "windowed",
+          "stride_mode": "unit",
+          "groups_mode": "dense",
+          "dilation_mode": "unit"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_golden.py::test_op_loose[N1_H64_W128_Ci32_Co32_k1x1_s1x1_p0.0.0.0_d1x1_g1-activation=none-bias_mode=no_bias-channel_alignment=tile_aligned-dilation_mode=unit-dtype=BFLOAT16-fp32_dest_acc_en=True-groups_mode=dense-kernel_mode=pointwise-layout=ROW_MAJOR-memory_layout=HEIGHT_SHARDED-output_dtype=BFLOAT16-output_layout=ROW_MAJOR-padding_mode=zeros-stride_mode=unit-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "output_dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "HEIGHT_SHARDED",
+          "fp32_dest_acc_en": true,
+          "bias_mode": "no_bias",
+          "padding_mode": "zeros",
+          "activation": "none",
+          "channel_alignment": "tile_aligned",
+          "kernel_mode": "pointwise",
+          "stride_mode": "unit",
+          "groups_mode": "dense",
+          "dilation_mode": "unit"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_golden.py::test_op_loose[N1_H128_W256_Ci256_Co19_k1x1_s1x1_p0.0.0.0_d1x1_g1-activation=relu-bias_mode=no_bias-channel_alignment=c_out_unaligned-dilation_mode=unit-dtype=BFLOAT8_B-fp32_dest_acc_en=True-groups_mode=dense-kernel_mode=pointwise-layout=TILE-memory_layout=HEIGHT_SHARDED-output_dtype=BFLOAT8_B-output_layout=TILE-padding_mode=zeros-stride_mode=unit-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "weight_dtype": "BFLOAT8_B",
+          "output_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "output_layout": "TILE",
+          "memory_layout": "HEIGHT_SHARDED",
+          "fp32_dest_acc_en": true,
+          "bias_mode": "no_bias",
+          "padding_mode": "zeros",
+          "activation": "relu",
+          "channel_alignment": "c_out_unaligned",
+          "kernel_mode": "pointwise",
+          "stride_mode": "unit",
+          "groups_mode": "dense",
+          "dilation_mode": "unit"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_golden.py::test_op_loose[N1_H128_W256_Ci128_Co128_k3x3_s2x2_p1.1.1.1_d1x1_g1-activation=relu-bias_mode=no_bias-channel_alignment=tile_aligned-dilation_mode=unit-dtype=BFLOAT8_B-fp32_dest_acc_en=True-groups_mode=dense-kernel_mode=windowed-layout=TILE-memory_layout=HEIGHT_SHARDED-output_dtype=BFLOAT8_B-output_layout=TILE-padding_mode=zeros-stride_mode=strided-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "weight_dtype": "BFLOAT8_B",
+          "output_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "output_layout": "TILE",
+          "memory_layout": "HEIGHT_SHARDED",
+          "fp32_dest_acc_en": true,
+          "bias_mode": "no_bias",
+          "padding_mode": "zeros",
+          "activation": "relu",
+          "channel_alignment": "tile_aligned",
+          "kernel_mode": "windowed",
+          "stride_mode": "strided",
+          "groups_mode": "dense",
+          "dilation_mode": "unit"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_golden.py::test_op_loose[N1_H32_W64_Ci1280_Co256_k1x1_s1x1_p0.0.0.0_d1x1_g1-activation=relu-bias_mode=no_bias-channel_alignment=tile_aligned-dilation_mode=unit-dtype=BFLOAT8_B-fp32_dest_acc_en=True-groups_mode=dense-kernel_mode=pointwise-layout=TILE-memory_layout=BLOCK_SHARDED-output_dtype=BFLOAT8_B-output_layout=TILE-padding_mode=zeros-stride_mode=unit-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "weight_dtype": "BFLOAT8_B",
+          "output_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "output_layout": "TILE",
+          "memory_layout": "BLOCK_SHARDED",
+          "fp32_dest_acc_en": true,
+          "bias_mode": "no_bias",
+          "padding_mode": "zeros",
+          "activation": "relu",
+          "channel_alignment": "tile_aligned",
+          "kernel_mode": "pointwise",
+          "stride_mode": "unit",
+          "groups_mode": "dense",
+          "dilation_mode": "unit"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_golden.py::test_op_loose[N1_H32_W64_Ci256_Co256_k3x3_s1x1_p1.1.1.1_d1x1_g1-activation=relu-bias_mode=no_bias-channel_alignment=tile_aligned-dilation_mode=unit-dtype=BFLOAT8_B-fp32_dest_acc_en=True-groups_mode=dense-kernel_mode=windowed-layout=TILE-memory_layout=BLOCK_SHARDED-output_dtype=BFLOAT8_B-output_layout=TILE-padding_mode=zeros-stride_mode=unit-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "weight_dtype": "BFLOAT8_B",
+          "output_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "output_layout": "TILE",
+          "memory_layout": "BLOCK_SHARDED",
+          "fp32_dest_acc_en": true,
+          "bias_mode": "no_bias",
+          "padding_mode": "zeros",
+          "activation": "relu",
+          "channel_alignment": "tile_aligned",
+          "kernel_mode": "windowed",
+          "stride_mode": "unit",
+          "groups_mode": "dense",
+          "dilation_mode": "unit"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_golden.py::test_op_loose[N1_H64_W128_Ci512_Co256_k1x1_s1x1_p0.0.0.0_d1x1_g1-activation=relu-bias_mode=no_bias-channel_alignment=tile_aligned-dilation_mode=unit-dtype=BFLOAT8_B-fp32_dest_acc_en=True-groups_mode=dense-kernel_mode=pointwise-layout=TILE-memory_layout=BLOCK_SHARDED-output_dtype=BFLOAT8_B-output_layout=TILE-padding_mode=zeros-stride_mode=unit-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "weight_dtype": "BFLOAT8_B",
+          "output_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "output_layout": "TILE",
+          "memory_layout": "BLOCK_SHARDED",
+          "fp32_dest_acc_en": true,
+          "bias_mode": "no_bias",
+          "padding_mode": "zeros",
+          "activation": "relu",
+          "channel_alignment": "tile_aligned",
+          "kernel_mode": "pointwise",
+          "stride_mode": "unit",
+          "groups_mode": "dense",
+          "dilation_mode": "unit"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_golden.py::test_op_loose[N1_H32_W64_Ci256_Co1024_k1x1_s1x1_p0.0.0.0_d1x1_g1-activation=none-bias_mode=no_bias-channel_alignment=tile_aligned-dilation_mode=unit-dtype=BFLOAT8_B-fp32_dest_acc_en=True-groups_mode=dense-kernel_mode=pointwise-layout=TILE-memory_layout=BLOCK_SHARDED-output_dtype=BFLOAT8_B-output_layout=TILE-padding_mode=zeros-stride_mode=unit-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "weight_dtype": "BFLOAT8_B",
+          "output_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "output_layout": "TILE",
+          "memory_layout": "BLOCK_SHARDED",
+          "fp32_dest_acc_en": true,
+          "bias_mode": "no_bias",
+          "padding_mode": "zeros",
+          "activation": "none",
+          "channel_alignment": "tile_aligned",
+          "kernel_mode": "pointwise",
+          "stride_mode": "unit",
+          "groups_mode": "dense",
+          "dilation_mode": "unit"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_golden.py::test_op_loose[N1_H64_W64_Ci640_Co640_k1x1_s1x1_p0.0.0.0_d1x1_g1-activation=none-bias_mode=with_bias-channel_alignment=tile_aligned-dilation_mode=unit-dtype=BFLOAT16-fp32_dest_acc_en=True-groups_mode=dense-kernel_mode=pointwise-layout=ROW_MAJOR-memory_layout=HEIGHT_SHARDED-output_dtype=BFLOAT16-output_layout=ROW_MAJOR-padding_mode=zeros-stride_mode=unit-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "output_dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "HEIGHT_SHARDED",
+          "fp32_dest_acc_en": true,
+          "bias_mode": "with_bias",
+          "padding_mode": "zeros",
+          "activation": "none",
+          "channel_alignment": "tile_aligned",
+          "kernel_mode": "pointwise",
+          "stride_mode": "unit",
+          "groups_mode": "dense",
+          "dilation_mode": "unit"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_golden.py::test_op_loose[N2_H16_W16_Ci1920_Co1280_k3x3_s1x1_p1.1.1.1_d1x1_g1-activation=none-bias_mode=with_bias-channel_alignment=tile_aligned-dilation_mode=unit-dtype=BFLOAT16-fp32_dest_acc_en=False-groups_mode=dense-kernel_mode=windowed-layout=ROW_MAJOR-memory_layout=BLOCK_SHARDED-output_dtype=BFLOAT16-output_layout=ROW_MAJOR-padding_mode=zeros-stride_mode=unit-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "output_dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "BLOCK_SHARDED",
+          "fp32_dest_acc_en": false,
+          "bias_mode": "with_bias",
+          "padding_mode": "zeros",
+          "activation": "none",
+          "channel_alignment": "tile_aligned",
+          "kernel_mode": "windowed",
+          "stride_mode": "unit",
+          "groups_mode": "dense",
+          "dilation_mode": "unit"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_golden.py::test_op_loose[N6_H184_W320_Ci64_Co64_k3x3_s1x1_p1.1.1.1_d1x1_g1-activation=relu-bias_mode=no_bias-channel_alignment=tile_aligned-dilation_mode=unit-dtype=BFLOAT16-fp32_dest_acc_en=False-groups_mode=dense-kernel_mode=windowed-layout=ROW_MAJOR-memory_layout=HEIGHT_SHARDED-output_dtype=BFLOAT16-output_layout=ROW_MAJOR-padding_mode=zeros-stride_mode=unit-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "output_dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "HEIGHT_SHARDED",
+          "fp32_dest_acc_en": false,
+          "bias_mode": "no_bias",
+          "padding_mode": "zeros",
+          "activation": "relu",
+          "channel_alignment": "tile_aligned",
+          "kernel_mode": "windowed",
+          "stride_mode": "unit",
+          "groups_mode": "dense",
+          "dilation_mode": "unit"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_golden.py::test_op_loose[N1_H512_W512_Ci3_Co64_k7x7_s2x2_p3.3.3.3_d1x1_g1-activation=relu-bias_mode=no_bias-channel_alignment=c_in_unaligned-dilation_mode=unit-dtype=BFLOAT16-fp32_dest_acc_en=False-groups_mode=dense-kernel_mode=windowed-layout=ROW_MAJOR-memory_layout=HEIGHT_SHARDED-output_dtype=BFLOAT16-output_layout=ROW_MAJOR-padding_mode=zeros-stride_mode=strided-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "output_dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "HEIGHT_SHARDED",
+          "fp32_dest_acc_en": false,
+          "bias_mode": "no_bias",
+          "padding_mode": "zeros",
+          "activation": "relu",
+          "channel_alignment": "c_in_unaligned",
+          "kernel_mode": "windowed",
+          "stride_mode": "strided",
+          "groups_mode": "dense",
+          "dilation_mode": "unit"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_golden.py::test_op_loose[N6_H116_W200_Ci512_Co128_k1x1_s1x1_p0.0.0.0_d1x1_g1-activation=none-bias_mode=no_bias-channel_alignment=tile_aligned-dilation_mode=unit-dtype=BFLOAT16-fp32_dest_acc_en=True-groups_mode=dense-kernel_mode=pointwise-layout=ROW_MAJOR-memory_layout=INTERLEAVED-output_dtype=BFLOAT16-output_layout=ROW_MAJOR-padding_mode=zeros-stride_mode=unit-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "output_dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "INTERLEAVED",
+          "fp32_dest_acc_en": true,
+          "bias_mode": "no_bias",
+          "padding_mode": "zeros",
+          "activation": "none",
+          "channel_alignment": "tile_aligned",
+          "kernel_mode": "pointwise",
+          "stride_mode": "unit",
+          "groups_mode": "dense",
+          "dilation_mode": "unit"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_golden.py::test_op_loose[N1_H128_W128_Ci384_Co384_k3x3_s1x1_p1.1.1.1_d1x1_g1-activation=none-bias_mode=with_bias-channel_alignment=tile_aligned-dilation_mode=unit-dtype=BFLOAT16-fp32_dest_acc_en=True-groups_mode=dense-kernel_mode=windowed-layout=ROW_MAJOR-memory_layout=BLOCK_SHARDED-output_dtype=FLOAT32-output_layout=ROW_MAJOR-padding_mode=zeros-stride_mode=unit-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "output_dtype": "FLOAT32",
+          "layout": "ROW_MAJOR",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "BLOCK_SHARDED",
+          "fp32_dest_acc_en": true,
+          "bias_mode": "with_bias",
+          "padding_mode": "zeros",
+          "activation": "none",
+          "channel_alignment": "tile_aligned",
+          "kernel_mode": "windowed",
+          "stride_mode": "unit",
+          "groups_mode": "dense",
+          "dilation_mode": "unit"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_golden.py::test_op_loose[N1_H512_W512_Ci3_Co32_k3x3_s2x2_p0.1.0.1_d1x1_g1-activation=none-bias_mode=no_bias-channel_alignment=c_in_unaligned-dilation_mode=unit-dtype=BFLOAT16-fp32_dest_acc_en=True-groups_mode=dense-kernel_mode=windowed-layout=ROW_MAJOR-memory_layout=HEIGHT_SHARDED-output_dtype=BFLOAT16-output_layout=ROW_MAJOR-padding_mode=zeros-stride_mode=strided-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "output_dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "HEIGHT_SHARDED",
+          "fp32_dest_acc_en": true,
+          "bias_mode": "no_bias",
+          "padding_mode": "zeros",
+          "activation": "none",
+          "channel_alignment": "c_in_unaligned",
+          "kernel_mode": "windowed",
+          "stride_mode": "strided",
+          "groups_mode": "dense",
+          "dilation_mode": "unit"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_golden.py::test_op_loose[N1_H1_W1_Ci576_Co144_k1x1_s1x1_p0.0.0.0_d1x1_g1-activation=relu-bias_mode=with_bias-channel_alignment=c_out_unaligned-dilation_mode=unit-dtype=BFLOAT16-fp32_dest_acc_en=True-groups_mode=dense-kernel_mode=pointwise-layout=ROW_MAJOR-memory_layout=HEIGHT_SHARDED-output_dtype=BFLOAT16-output_layout=ROW_MAJOR-padding_mode=zeros-stride_mode=unit-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "output_dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "HEIGHT_SHARDED",
+          "fp32_dest_acc_en": true,
+          "bias_mode": "with_bias",
+          "padding_mode": "zeros",
+          "activation": "relu",
+          "channel_alignment": "c_out_unaligned",
+          "kernel_mode": "pointwise",
+          "stride_mode": "unit",
+          "groups_mode": "dense",
+          "dilation_mode": "unit"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_golden.py::test_op_loose[N1_H160_W160_Ci64_Co64_k3x3_s1x1_p1.1.1.1_d1x1_g1-activation=relu-bias_mode=no_bias-channel_alignment=tile_aligned-dilation_mode=unit-dtype=BFLOAT16-fp32_dest_acc_en=True-groups_mode=dense-kernel_mode=windowed-layout=ROW_MAJOR-memory_layout=HEIGHT_SHARDED-output_dtype=BFLOAT16-output_layout=ROW_MAJOR-padding_mode=zeros-stride_mode=unit-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "output_dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "HEIGHT_SHARDED",
+          "fp32_dest_acc_en": true,
+          "bias_mode": "no_bias",
+          "padding_mode": "zeros",
+          "activation": "relu",
+          "channel_alignment": "tile_aligned",
+          "kernel_mode": "windowed",
+          "stride_mode": "unit",
+          "groups_mode": "dense",
+          "dilation_mode": "unit"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_golden.py::test_op_loose[N1_H32_W32_Ci240_Co80_k1x1_s1x1_p0.0.0.0_d1x1_g1-activation=none-bias_mode=no_bias-channel_alignment=both_unaligned-dilation_mode=unit-dtype=BFLOAT16-fp32_dest_acc_en=False-groups_mode=dense-kernel_mode=pointwise-layout=ROW_MAJOR-memory_layout=HEIGHT_SHARDED-output_dtype=BFLOAT16-output_layout=ROW_MAJOR-padding_mode=zeros-stride_mode=unit-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "output_dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "HEIGHT_SHARDED",
+          "fp32_dest_acc_en": false,
+          "bias_mode": "no_bias",
+          "padding_mode": "zeros",
+          "activation": "none",
+          "channel_alignment": "both_unaligned",
+          "kernel_mode": "pointwise",
+          "stride_mode": "unit",
+          "groups_mode": "dense",
+          "dilation_mode": "unit"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_golden.py::test_op_loose[N1_H128_W128_Ci16_Co128_k3x3_s1x1_p1.1.1.1_d1x1_g1-activation=none-bias_mode=with_bias-channel_alignment=c_in_unaligned-dilation_mode=unit-dtype=BFLOAT16-fp32_dest_acc_en=True-groups_mode=dense-kernel_mode=windowed-layout=ROW_MAJOR-memory_layout=HEIGHT_SHARDED-output_dtype=BFLOAT16-output_layout=ROW_MAJOR-padding_mode=zeros-stride_mode=unit-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "output_dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "HEIGHT_SHARDED",
+          "fp32_dest_acc_en": true,
+          "bias_mode": "with_bias",
+          "padding_mode": "zeros",
+          "activation": "none",
+          "channel_alignment": "c_in_unaligned",
+          "kernel_mode": "windowed",
+          "stride_mode": "unit",
+          "groups_mode": "dense",
+          "dilation_mode": "unit"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_golden.py::test_op_loose[N1_H32_W32_Ci256_Co512_k3x3_s1x1_p1.1.1.1_d1x1_g1-activation=relu-bias_mode=with_bias-channel_alignment=tile_aligned-dilation_mode=unit-dtype=BFLOAT16-fp32_dest_acc_en=False-groups_mode=dense-kernel_mode=windowed-layout=ROW_MAJOR-memory_layout=HEIGHT_SHARDED-output_dtype=BFLOAT16-output_layout=ROW_MAJOR-padding_mode=zeros-stride_mode=unit-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "output_dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "HEIGHT_SHARDED",
+          "fp32_dest_acc_en": false,
+          "bias_mode": "with_bias",
+          "padding_mode": "zeros",
+          "activation": "relu",
+          "channel_alignment": "tile_aligned",
+          "kernel_mode": "windowed",
+          "stride_mode": "unit",
+          "groups_mode": "dense",
+          "dilation_mode": "unit"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_golden.py::test_op_loose[N6_H48_W80_Ci128_Co128_k3x3_s1x1_p1.1.1.1_d1x1_g1-activation=relu-bias_mode=no_bias-channel_alignment=tile_aligned-dilation_mode=unit-dtype=BFLOAT16-fp32_dest_acc_en=False-groups_mode=dense-kernel_mode=windowed-layout=ROW_MAJOR-memory_layout=HEIGHT_SHARDED-output_dtype=BFLOAT16-output_layout=ROW_MAJOR-padding_mode=zeros-stride_mode=unit-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "output_dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "HEIGHT_SHARDED",
+          "fp32_dest_acc_en": false,
+          "bias_mode": "no_bias",
+          "padding_mode": "zeros",
+          "activation": "relu",
+          "channel_alignment": "tile_aligned",
+          "kernel_mode": "windowed",
+          "stride_mode": "unit",
+          "groups_mode": "dense",
+          "dilation_mode": "unit"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_golden.py::test_op_loose[N1_H16_W16_Ci1152_Co320_k1x1_s1x1_p0.0.0.0_d1x1_g1-activation=none-bias_mode=no_bias-channel_alignment=tile_aligned-dilation_mode=unit-dtype=BFLOAT16-fp32_dest_acc_en=True-groups_mode=dense-kernel_mode=pointwise-layout=ROW_MAJOR-memory_layout=HEIGHT_SHARDED-output_dtype=BFLOAT16-output_layout=ROW_MAJOR-padding_mode=zeros-stride_mode=unit-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "output_dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "HEIGHT_SHARDED",
+          "fp32_dest_acc_en": true,
+          "bias_mode": "no_bias",
+          "padding_mode": "zeros",
+          "activation": "none",
+          "channel_alignment": "tile_aligned",
+          "kernel_mode": "pointwise",
+          "stride_mode": "unit",
+          "groups_mode": "dense",
+          "dilation_mode": "unit"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_golden.py::test_op_loose[N1_H1_W1_Ci40_Co144_k1x1_s1x1_p0.0.0.0_d1x1_g1-activation=none-bias_mode=with_bias-channel_alignment=both_unaligned-dilation_mode=unit-dtype=BFLOAT16-fp32_dest_acc_en=False-groups_mode=dense-kernel_mode=pointwise-layout=ROW_MAJOR-memory_layout=HEIGHT_SHARDED-output_dtype=BFLOAT16-output_layout=ROW_MAJOR-padding_mode=zeros-stride_mode=unit-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "output_dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "HEIGHT_SHARDED",
+          "fp32_dest_acc_en": false,
+          "bias_mode": "with_bias",
+          "padding_mode": "zeros",
+          "activation": "none",
+          "channel_alignment": "both_unaligned",
+          "kernel_mode": "pointwise",
+          "stride_mode": "unit",
+          "groups_mode": "dense",
+          "dilation_mode": "unit"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_golden.py::test_op_loose[N1_H16_W16_Ci64_Co64_k3x3_s1x1_p1.1.1.1_d1x1_g1-activation=relu-bias_mode=with_bias-channel_alignment=tile_aligned-dilation_mode=unit-dtype=BFLOAT16-fp32_dest_acc_en=False-groups_mode=dense-kernel_mode=windowed-layout=ROW_MAJOR-memory_layout=BLOCK_SHARDED-output_dtype=BFLOAT16-output_layout=ROW_MAJOR-padding_mode=zeros-stride_mode=unit-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "output_dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "BLOCK_SHARDED",
+          "fp32_dest_acc_en": false,
+          "bias_mode": "with_bias",
+          "padding_mode": "zeros",
+          "activation": "relu",
+          "channel_alignment": "tile_aligned",
+          "kernel_mode": "windowed",
+          "stride_mode": "unit",
+          "groups_mode": "dense",
+          "dilation_mode": "unit"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_golden.py::test_op_loose[N1_H32_W32_Ci216_Co216_k3x3_s1x1_p1.1.1.1_d1x1_g9-activation=none-bias_mode=no_bias-channel_alignment=both_unaligned-dilation_mode=unit-dtype=FLOAT32-fp32_dest_acc_en=True-groups_mode=grouped-kernel_mode=windowed-layout=ROW_MAJOR-memory_layout=HEIGHT_SHARDED-output_dtype=BFLOAT4_B-output_layout=TILE-padding_mode=zeros-stride_mode=unit-weight_dtype=BFLOAT4_B]",
+        "axes": {
+          "dtype": "FLOAT32",
+          "weight_dtype": "BFLOAT4_B",
+          "output_dtype": "BFLOAT4_B",
+          "layout": "ROW_MAJOR",
+          "output_layout": "TILE",
+          "memory_layout": "HEIGHT_SHARDED",
+          "fp32_dest_acc_en": true,
+          "bias_mode": "no_bias",
+          "padding_mode": "zeros",
+          "activation": "none",
+          "channel_alignment": "both_unaligned",
+          "kernel_mode": "windowed",
+          "stride_mode": "unit",
+          "groups_mode": "grouped",
+          "dilation_mode": "unit"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_golden.py::test_op_loose[N1_H20_W20_Ci200_Co200_k3x3_s1x1_p1.1.1.1_d1x1_g200-activation=none-bias_mode=with_bias-channel_alignment=both_unaligned-dilation_mode=unit-dtype=BFLOAT4_B-fp32_dest_acc_en=True-groups_mode=depthwise-kernel_mode=windowed-layout=TILE-memory_layout=BLOCK_SHARDED-output_dtype=FLOAT32-output_layout=TILE-padding_mode=zeros-stride_mode=unit-weight_dtype=FLOAT32]",
+        "axes": {
+          "dtype": "BFLOAT4_B",
+          "weight_dtype": "FLOAT32",
+          "output_dtype": "FLOAT32",
+          "layout": "TILE",
+          "output_layout": "TILE",
+          "memory_layout": "BLOCK_SHARDED",
+          "fp32_dest_acc_en": true,
+          "bias_mode": "with_bias",
+          "padding_mode": "zeros",
+          "activation": "none",
+          "channel_alignment": "both_unaligned",
+          "kernel_mode": "windowed",
+          "stride_mode": "unit",
+          "groups_mode": "depthwise",
+          "dilation_mode": "unit"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_golden.py::test_op_loose[N1_H120_W120_Ci48_Co56_k3x3_s1x1_p0.0.0.0_d4x4_g1-activation=none-bias_mode=no_bias-channel_alignment=both_unaligned-dilation_mode=dilated-dtype=BFLOAT16-fp32_dest_acc_en=True-groups_mode=dense-kernel_mode=windowed-layout=ROW_MAJOR-memory_layout=WIDTH_SHARDED-output_dtype=BFLOAT16-output_layout=ROW_MAJOR-padding_mode=zeros-stride_mode=unit-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "output_dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "WIDTH_SHARDED",
+          "fp32_dest_acc_en": true,
+          "bias_mode": "no_bias",
+          "padding_mode": "zeros",
+          "activation": "none",
+          "channel_alignment": "both_unaligned",
+          "kernel_mode": "windowed",
+          "stride_mode": "unit",
+          "groups_mode": "dense",
+          "dilation_mode": "dilated"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_golden.py::test_op_loose[N1_H512_W672_Ci3_Co32_k16x16_s16x16_p0.0.0.0_d1x1_g1-activation=none-bias_mode=with_bias-channel_alignment=c_in_unaligned-dilation_mode=unit-dtype=BFLOAT8_B-fp32_dest_acc_en=True-groups_mode=dense-kernel_mode=patchify-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT8_B-output_layout=TILE-padding_mode=zeros-stride_mode=strided-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "weight_dtype": "BFLOAT16",
+          "output_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "output_layout": "TILE",
+          "memory_layout": "INTERLEAVED",
+          "fp32_dest_acc_en": true,
+          "bias_mode": "with_bias",
+          "padding_mode": "zeros",
+          "activation": "none",
+          "channel_alignment": "c_in_unaligned",
+          "kernel_mode": "patchify",
+          "stride_mode": "strided",
+          "groups_mode": "dense",
+          "dilation_mode": "unit"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_golden.py::test_op_loose[N1_H28_W28_Ci320_Co256_k1x1_s2x1_p1.1.0.0_d1x1_g1-activation=none-bias_mode=no_bias-channel_alignment=tile_aligned-dilation_mode=unit-dtype=FLOAT32-fp32_dest_acc_en=True-groups_mode=dense-kernel_mode=pointwise-layout=ROW_MAJOR-memory_layout=HEIGHT_SHARDED-output_dtype=BFLOAT4_B-output_layout=TILE-padding_mode=zeros-stride_mode=asymmetric-weight_dtype=BFLOAT4_B]",
+        "axes": {
+          "dtype": "FLOAT32",
+          "weight_dtype": "BFLOAT4_B",
+          "output_dtype": "BFLOAT4_B",
+          "layout": "ROW_MAJOR",
+          "output_layout": "TILE",
+          "memory_layout": "HEIGHT_SHARDED",
+          "fp32_dest_acc_en": true,
+          "bias_mode": "no_bias",
+          "padding_mode": "zeros",
+          "activation": "none",
+          "channel_alignment": "tile_aligned",
+          "kernel_mode": "pointwise",
+          "stride_mode": "asymmetric",
+          "groups_mode": "dense",
+          "dilation_mode": "unit"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_golden.py::test_op_loose[N1_H56_W56_Ci128_Co128_k3x3_s1x1_p1.1.1.1_d1x1_g1-activation=none-bias_mode=with_bias-channel_alignment=tile_aligned-dilation_mode=unit-dtype=BFLOAT4_B-fp32_dest_acc_en=True-groups_mode=dense-kernel_mode=windowed-layout=TILE-memory_layout=BLOCK_SHARDED-output_dtype=FLOAT32-output_layout=TILE-padding_mode=reflect-stride_mode=unit-weight_dtype=FLOAT32]",
+        "axes": {
+          "dtype": "BFLOAT4_B",
+          "weight_dtype": "FLOAT32",
+          "output_dtype": "FLOAT32",
+          "layout": "TILE",
+          "output_layout": "TILE",
+          "memory_layout": "BLOCK_SHARDED",
+          "fp32_dest_acc_en": true,
+          "bias_mode": "with_bias",
+          "padding_mode": "reflect",
+          "activation": "none",
+          "channel_alignment": "tile_aligned",
+          "kernel_mode": "windowed",
+          "stride_mode": "unit",
+          "groups_mode": "dense",
+          "dilation_mode": "unit"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_golden.py::test_op_loose[N1_H16_W64_Ci32_Co64_k3x3_s1x1_p1.1.1.1_d1x1_g1-activation=none-bias_mode=no_bias-channel_alignment=tile_aligned-dilation_mode=unit-dtype=BFLOAT16-fp32_dest_acc_en=True-groups_mode=dense-kernel_mode=windowed-layout=ROW_MAJOR-memory_layout=WIDTH_SHARDED-output_dtype=BFLOAT16-output_layout=ROW_MAJOR-padding_mode=replicate-stride_mode=unit-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "output_dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR",
+          "output_layout": "ROW_MAJOR",
+          "memory_layout": "WIDTH_SHARDED",
+          "fp32_dest_acc_en": true,
+          "bias_mode": "no_bias",
+          "padding_mode": "replicate",
+          "activation": "none",
+          "channel_alignment": "tile_aligned",
+          "kernel_mode": "windowed",
+          "stride_mode": "unit",
+          "groups_mode": "dense",
+          "dilation_mode": "unit"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_golden.py::test_op_loose[N1_H80_W80_Ci96_Co96_k3x3_s1x1_p1.1.1.1_d1x1_g1-activation=none-bias_mode=with_bias-channel_alignment=tile_aligned-dilation_mode=unit-dtype=BFLOAT8_B-fp32_dest_acc_en=True-groups_mode=dense-kernel_mode=windowed-layout=TILE-memory_layout=INTERLEAVED-output_dtype=BFLOAT8_B-output_layout=TILE-padding_mode=circular-stride_mode=unit-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "weight_dtype": "BFLOAT16",
+          "output_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "output_layout": "TILE",
+          "memory_layout": "INTERLEAVED",
+          "fp32_dest_acc_en": true,
+          "bias_mode": "with_bias",
+          "padding_mode": "circular",
+          "activation": "none",
+          "channel_alignment": "tile_aligned",
+          "kernel_mode": "windowed",
+          "stride_mode": "unit",
+          "groups_mode": "dense",
+          "dilation_mode": "unit"
+        },
+        "status": "xfail"
+      }
+    ],
+    "no_axes_found": [
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_regression.py::test_uniform_input[N1_H8_W8_Ci32_Co32_k3]",
+        "test_name": "test_uniform_input[N1_H8_W8_Ci32_Co32_k3]",
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_regression.py::test_uniform_input[N1_H28_W28_Ci64_Co64_k3]",
+        "test_name": "test_uniform_input[N1_H28_W28_Ci64_Co64_k3]",
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_regression.py::test_uniform_input[N2_H14_W14_Ci64_Co64_k3]",
+        "test_name": "test_uniform_input[N2_H14_W14_Ci64_Co64_k3]",
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_regression.py::test_small_magnitude_input[N1_H8_W8_Ci32_Co32_k3]",
+        "test_name": "test_small_magnitude_input[N1_H8_W8_Ci32_Co32_k3]",
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_regression.py::test_small_magnitude_input[N1_H28_W28_Ci64_Co64_k3]",
+        "test_name": "test_small_magnitude_input[N1_H28_W28_Ci64_Co64_k3]",
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_regression.py::test_small_magnitude_input[N2_H14_W14_Ci64_Co64_k3]",
+        "test_name": "test_small_magnitude_input[N2_H14_W14_Ci64_Co64_k3]",
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_regression.py::test_large_magnitude_input[N1_H8_W8_Ci32_Co32_k3]",
+        "test_name": "test_large_magnitude_input[N1_H8_W8_Ci32_Co32_k3]",
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_regression.py::test_large_magnitude_input[N1_H28_W28_Ci64_Co64_k3]",
+        "test_name": "test_large_magnitude_input[N1_H28_W28_Ci64_Co64_k3]",
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_regression.py::test_large_magnitude_input[N2_H14_W14_Ci64_Co64_k3]",
+        "test_name": "test_large_magnitude_input[N2_H14_W14_Ci64_Co64_k3]",
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_regression.py::test_positive_only_input[N1_H8_W8_Ci32_Co32_k3]",
+        "test_name": "test_positive_only_input[N1_H8_W8_Ci32_Co32_k3]",
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_regression.py::test_positive_only_input[N1_H28_W28_Ci64_Co64_k3]",
+        "test_name": "test_positive_only_input[N1_H28_W28_Ci64_Co64_k3]",
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_regression.py::test_positive_only_input[N2_H14_W14_Ci64_Co64_k3]",
+        "test_name": "test_positive_only_input[N2_H14_W14_Ci64_Co64_k3]",
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_regression.py::test_negative_only_input[N1_H8_W8_Ci32_Co32_k3]",
+        "test_name": "test_negative_only_input[N1_H8_W8_Ci32_Co32_k3]",
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_regression.py::test_negative_only_input[N1_H28_W28_Ci64_Co64_k3]",
+        "test_name": "test_negative_only_input[N1_H28_W28_Ci64_Co64_k3]",
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_regression.py::test_negative_only_input[N2_H14_W14_Ci64_Co64_k3]",
+        "test_name": "test_negative_only_input[N2_H14_W14_Ci64_Co64_k3]",
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/conv2d_nhwc/test_regression.py::test_identity_weight",
+        "test_name": "test_identity_weight",
+        "status": "passed"
+      }
+    ]
+  }
+}
