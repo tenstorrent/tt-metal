@@ -161,3 +161,70 @@ def test_moe_rows_bitwise_vs_plain(mesh_device, k):
     assert diff.max().item() <= 0.05 * b.abs().max().item() + 1e-3, "verify-shape MoE rows far from plain decode's"
     for t in (big, small, out_big, out_small):
         ttnn.deallocate(t)
+
+
+def _chip0(t):
+    return ttnn.to_torch(ttnn.get_device_tensors(t)[0])
+
+
+def _diff(a, b):
+    a, b = a.float(), b.float()
+    d = (a - b).abs()
+    return f"bitwise={bool(torch.equal(a, b))} differing={int((d > 0).sum())}/{d.numel()} max={d.max().item():.3e}"
+
+
+@torch.no_grad()
+@parametrize_galaxy()
+@pytest.mark.parametrize("k", [1, 3])
+def test_moe_rows_bitwise_by_stage(mesh_device, k):
+    """Where the verify-shape MoE leaves the plain step's rounding (test_moe_rows_bitwise_vs_plain: 75 / 10240 values
+    differ at every k, before and after the row-tiled down projection): the same 4 tokens per mesh row through each
+    stage at the plain shape (4 tokens per row) and as the first rows of a width-k verify call, compared on chip 0.
+    Stages: router (indices, weights), the combine output (each token's k expert outputs: dispatch + gate / up + down
+    + combine), the routing-weight sum (weighted_sum_over_k), the routed partial, the shared partial, their sum and the
+    cross-column all_reduce (forward). Prints MOE_STAGE lines; asserts nothing."""
+    from models.demos.qwen38_flash_next.tt import moe as moe_module
+
+    rows = mesh_device.shape[0]
+    cfg, moe = _serving_moe(mesh_device)
+    u = USERS_PER_ROW
+    n = u * (k + 1)
+    host = torch.randn(rows, 1, n, cfg.hidden_size).to(torch.bfloat16)
+    shapes = {"verify": to_rows(mesh_device, host), "plain": to_rows(mesh_device, host[:, :, :u].contiguous())}
+    seen = {}
+    real_sum = moe_module.weighted_sum_over_k
+
+    def capture(combined, weights, expand, mask, memory_config):
+        seen["combined"] = _chip0(combined)  # ROW_MAJOR [k, 1, N, H]
+        out = real_sum(combined, weights, expand, mask, memory_config)
+        seen["weighted_sum"] = _chip0(out)
+        return out
+
+    moe_module.weighted_sum_over_k = capture
+    got = {}
+    try:
+        for name, x in shapes.items():
+            seen.clear()
+            indices, weights = moe.route(x)
+            routed = moe._routed_partial(x, indices, weights)
+            shared = moe._shared_partial(x)
+            total = ttnn.add(routed, shared, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            out = moe.forward(x)
+            got[name] = {
+                "router indices": _chip0(indices)[..., :u, :],
+                "router weights": _chip0(weights)[..., :u, :],
+                "expert outputs (combine)": seen["combined"][:, :, :u],
+                "routing-weight sum": seen["weighted_sum"][..., :u, :],
+                "routed partial": _chip0(routed)[..., :u, :],
+                "shared partial": _chip0(shared)[..., :u, :],
+                "routed + shared": _chip0(total)[..., :u, :],
+                "all_reduce (forward)": _chip0(out)[..., :u, :],
+            }
+            for t in (indices, weights, routed, shared, total, out):
+                ttnn.deallocate(t)
+    finally:
+        moe_module.weighted_sum_over_k = real_sum
+    for stage in got["plain"]:
+        print(f"MOE_STAGE k={k} stage={stage!r}: {_diff(got['verify'][stage], got['plain'][stage])}", flush=True)
+    for x in shapes.values():
+        ttnn.deallocate(x)
