@@ -330,6 +330,9 @@ def test_alternation(mesh_device, rung):
                     t16_high.append(differ(read_f(case16)[8:], f16[0][8:]))
         finally:
             ttnn.release_trace(mesh_device, trace_id)
+        # (the checks of the step that ran last, on what the last replay left)
+        last = case16 if order[1] is a16 else case8
+        check_p2(last, "all", f"alternation {rung} after the traced replays ending in {last.a.rows} rows")
     status = {**a8.status(), **a16.status()}
     logger.info(
         f"HY4_MK8A alternation {rung}: [8-row step, 16-row step] and [16-row step, 8-row step] as one trace each, "
@@ -338,8 +341,6 @@ def test_alternation(mesh_device, rung):
         f"rows 8..15 before it differ {sum(1 for d in t16_high if d)}; words after the replays: {status or 'at rest'}"
     )
     t16 = t16 + t16_high
-    if replays:
-        check_p2(case16, "all", f"alternation {rung} after the traced replays: 16 rows")
     for case in (case8, case16):
         ttnn.deallocate(case.kv)
         ttnn.deallocate(case.sel)
