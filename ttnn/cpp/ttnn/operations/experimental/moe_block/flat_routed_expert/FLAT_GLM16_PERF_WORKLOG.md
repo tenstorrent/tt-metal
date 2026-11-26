@@ -406,3 +406,24 @@ Start experiments here (M 320, block cfg, no y DRAM; base 999.1):
 Same as standalone: a faster start is paid back later (the call's reads still run at ~89% of 510 in steady state);
 only bytes taken out of the call's window move it (-34 / -47 us with 1 / 2 weight loads preloaded, -59 with x too).
 The block's levers stay the dispatch-time preload and x written as bfp8 rows by the dispatch (-32 MB of reads).
+
+## 64 GLM-5.3 experts a chip (a 1x4 stage, TEMP test cases glm53-1x4-{2560,10240,15360}: M 80 / 320 / 480)
+
+Accuracy as at 16 (worst expert PCC 0.99817-0.99819). Bytes: weights 64 x 21.23 MB = 1358.9 MB; x bf16 rows 62.9 /
+251.7 / 377.5 MB; y bfp8 33.4 / 133.7 / 200.5 MB. FLOPs 6 H I a row an expert: 386.5 / 1546.2 / 2319.3 GFLOP. Math
+peak 96 cores x 4096 FLOP / cycle x 1.35 GHz = 530.8 TFLOP/s.
+
+| M | standalone us | DRAM GB/s (% 512) | math % | block cfg, no y DRAM us | DRAM GB/s (%) | math % | math floor (ISO 511) | DRAM floor (/510, std / no y) |
+|---|---|---|---|---|---|---|---|---|
+| 80 | 3066.4 | 474.6 (92.7) | 23.7 | 2941.8 | 483.3 (94.4) | 24.8 | 1039.3 | 2853 / 2788 |
+| 320 | 3883.3 | 449.2 (87.7) | 75.0 | 3777.5 | 426.4 (83.3) | 77.1 | 3390.1 | 3420 / 3158 |
+| 480 | 5082.6 | 381.1 (74.4) | 86.0 | 5067.0 | 342.7 (66.9) | 86.2 | 4949.4 | 3798 / 3405 |
+
+The same at 16 experts a chip (standalone): M 80 797 us, 459 GB/s (89.7%), math 22.8%; M 320 1054, 416 GB/s (81.3%),
+69.1%; M 480 ~1366, 354 GB/s (69.2%), 80.0%. More experts a chip amortize the call's start and tail (~70-100 us).
+Against the larger floor: M 80 1.075x (block 1.055x), M 320 1.135x (1.114x - the ridge: DRAM 3420 vs math 3390), M 480
+1.027x (1.024x).
+
+The math floor itself (M 320, ISO 511 probes): gate/up matmul time (ZZ-GU-MM) 3406 us for 260736 tile matmuls a core
+= 17.64 cycles a tile, against 16.66 in the one-core custom_mm bench and 16 ideal (FLOP ideal 2913 us). At large M and
+many experts that in-op matmul rate is what is left (-6% to the bench's rate).
