@@ -41,6 +41,8 @@ from models.experimental.alpamayo2_edge.tt.text.rope import TtDecodeRope
 from models.experimental.alpamayo2_edge.tt.text.traced_decode import TtTracedDecode
 
 DECODE_STEPS = 8
+# Decode steps before the timed ones: the PCC gate, which compiles, and the trace capture.
+UNTIMED_STEPS = 2
 # Headroom for the prefill's recorded commands, not a measured size.
 DEVICE_PARAMS = pytest.mark.parametrize("device_params", [{"trace_region_size": 256 << 20}], indirect=True)
 
@@ -53,7 +55,7 @@ def expected_logits() -> torch.Tensor:
     return reference_lm().lm_head(hidden[inputs.prompt_len - 1 :])
 
 
-def prefilled_model(device) -> tuple[TtLanguageModel, ttnn.Tensor, list, ttnn.Tensor]:
+def model_and_prefill_inputs(device) -> tuple[TtLanguageModel, ttnn.Tensor, list, ttnn.Tensor]:
     """The model and the prompt's prefill inputs on device: embeddings, chunks and last-token selector."""
     prompt_len = prompt_and_next_token().prompt_len
     tt_model = TtLanguageModel(device, text_config(), text_state_dict(), lm_head_state_dict(), cache_len(prompt_len))
@@ -70,9 +72,10 @@ def test_prefill_perf(device):
     from tracy import signpost
 
     expected = expected_logits()[0]
-    tt_model, x, chunks, selector = prefilled_model(device)
+    tt_model, x, chunks, selector = model_and_prefill_inputs(device)
 
-    # The prefill consumes its input embeddings; each run takes a copy, which costs one DRAM copy.
+    # The prefill consumes its input embeddings, so each run takes a copy. The copy is part of the
+    # trace, so the ops report shows a clone the model itself does not run.
     def prefill():
         return tt_model.prefill(ttnn.clone(x), chunks, selector)
 
@@ -105,12 +108,12 @@ def test_decode_perf(device):
     prompt_len = inputs.prompt_len
     token = int(inputs.ids[prompt_len])
     expected = expected_logits()[1]
-    tt_model, x, chunks, selector = prefilled_model(device)
-    assert prompt_len + 2 + DECODE_STEPS <= cache_len(prompt_len), "the decode steps run past the cache"
+    tt_model, x, chunks, selector = model_and_prefill_inputs(device)
+    assert prompt_len + UNTIMED_STEPS + DECODE_STEPS <= cache_len(prompt_len), "the decode steps run past the cache"
     ttnn.deallocate(tt_model.prefill(x, chunks, selector))
 
     rope_delta = driving_prompt().rope_delta
-    rope = TtDecodeRope(device, text_config(), prompt_len + DECODE_STEPS + 2)
+    rope = TtDecodeRope(device, text_config(), prompt_len + UNTIMED_STEPS + DECODE_STEPS)
     decode = TtTracedDecode(device, tt_model, rope)
 
     def step(index: int) -> torch.Tensor:
@@ -123,7 +126,7 @@ def test_decode_perf(device):
         ttnn.ReadDeviceProfiler(device)
         signpost("start")
         for i in range(DECODE_STEPS):
-            step(prompt_len + 2 + i)
+            step(prompt_len + UNTIMED_STEPS + i)
         signpost("stop")
     finally:
         decode.release()

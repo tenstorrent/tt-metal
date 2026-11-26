@@ -124,10 +124,10 @@ PATCHES_PER_TOKEN = 4
 MERGED_GROUP_ROWS = GROUP_SEQ_LEN // PATCHES_PER_TOKEN
 
 # Block sizes measured per matmul on a P100, on a GROUP_SEQ_LEN-row group with the model's
-# L1 load. out_subblock_h is 1: a taller subblock must span the whole per-core width, and every
-# per-core width here is at least the 4 tiles the fp32 destination holds. A 1152-wide
-# output is 36 tiles, which 9 cores split evenly and 10 or 11 do not, so those matmuls
-# use 9 columns or rows of cores.
+# L1 load. out_subblock_h is 1: a sharded output's taller subblock must span the whole
+# per-core width, and every per-core width here is at least the 4 tiles the fp32
+# destination holds. A 1152-wide output is 36 tiles, which 9 cores split evenly and 10 or
+# 11 do not, so those matmuls use 9 columns or rows of cores.
 # Four passes of a quarter group each, the fastest measured; unrelated to the projector's
 # 2x2 merge.
 PATCH_EMBED_MATMUL = MatmulConfig(

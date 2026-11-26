@@ -15,6 +15,7 @@ from models.experimental.alpamayo2_edge.tt.text.model_config import (
     PREFILL_QKV_MATMUL,
     decode_heads_memory_config,
     sdpa_decode_program_config,
+    prefill_grid,
     sdpa_prefill_program_config,
 )
 from models.experimental.alpamayo2_edge.tt.text.kv_cache import TtLayerKVCache
@@ -31,6 +32,7 @@ class TtTextAttention(LightweightModule):
     def __init__(self, device, config, state_dict, prefix):
         super().__init__()
         self.device = device
+        self.prefill_grid = prefill_grid(device)
         self.num_heads = config.num_attention_heads
         self.num_kv_heads = config.num_key_value_heads
         self.head_dim = config.head_dim
@@ -53,7 +55,7 @@ class TtTextAttention(LightweightModule):
             x,
             self.qkv,
             memory_config=PREFILL_MEMORY_CONFIG,
-            program_config=PREFILL_QKV_MATMUL.program_config(rows, self.qkv_width),
+            program_config=PREFILL_QKV_MATMUL.program_config(rows, self.qkv_width, self.prefill_grid),
             compute_kernel_config=self.matmul_compute_config,
         )
         q, k, v = ttnn.experimental.nlp_create_qkv_heads(
@@ -91,7 +93,7 @@ class TtTextAttention(LightweightModule):
             concat,
             self.o_proj,
             memory_config=PREFILL_MEMORY_CONFIG,
-            program_config=PREFILL_O_PROJ_MATMUL.program_config(rows, self.hidden),
+            program_config=PREFILL_O_PROJ_MATMUL.program_config(rows, self.hidden, self.prefill_grid),
             compute_kernel_config=self.matmul_compute_config,
         )
         ttnn.deallocate(concat)

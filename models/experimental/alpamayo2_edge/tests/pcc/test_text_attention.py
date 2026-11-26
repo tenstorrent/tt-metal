@@ -32,7 +32,7 @@ def cached_rows(cache: TtLayerKVCache, start: int, end: int) -> tuple[torch.Tens
 
 
 # Prompt prefixes by how their prefill rows split into chunks: one partial chunk; a 128-row last chunk
-# that is not a whole SDPA key chunk; one full chunk ending on the prompt's last token; the whole prompt.
+# that is not a whole SDPA query or key chunk; one full chunk ending on the prompt's last token; the whole prompt.
 PREFIX_LENGTHS = {"one-chunk": 1000, "short-last-chunk": 2100, "full-chunk": 2048, "prompt": None}
 
 

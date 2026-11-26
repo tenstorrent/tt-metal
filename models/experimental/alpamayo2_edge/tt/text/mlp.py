@@ -2,19 +2,19 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-import math
-
 import ttnn
 from models.common.lightweightmodule import LightweightModule
-from models.experimental.alpamayo2_edge.tt.model_config import TILE, matmul_compute_config
+from models.experimental.alpamayo2_edge.tt.model_config import matmul_compute_config
 from models.experimental.alpamayo2_edge.tt.text.model_config import (
     DECODE_MEMORY_CONFIG,
     PREFILL_FC1_MATMUL,
     PREFILL_FC2_MATMUL,
     PREFILL_MEMORY_CONFIG,
+    prefill_grid,
 )
 from models.experimental.alpamayo2_edge.tt.weights import as_weight, linear_weight
 
+# A program config's fused_activation takes the op, not the string ``ttnn.linear`` takes.
 RELU = ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU)
 
 
@@ -28,6 +28,7 @@ class TtTextMLP(LightweightModule):
         self.hidden = config.hidden_size
         self.intermediate = config.intermediate_size
         self.compute_config = matmul_compute_config(device)
+        self.prefill_grid = prefill_grid(device)
 
     def forward_prefill(self, x):
         """One prefill chunk ``x`` ``[1, 1, rows, hidden]``; does not consume ``x``.
@@ -36,14 +37,14 @@ class TtTextMLP(LightweightModule):
         the relu fused; the square overwrites fc1's output so one intermediate is live.
         """
         rows = x.shape[-2]
-        passes = math.ceil(rows / PREFILL_FC1_MATMUL.max_rows)
-        pass_rows = rows // passes
-        assert pass_rows * passes == rows and pass_rows % TILE == 0, f"{rows} rows do not split into {passes} passes"
+        passes, pass_rows = PREFILL_FC1_MATMUL.passes(rows)
         h = ttnn.linear(
             ttnn.reshape(x, (1, passes, pass_rows, self.hidden)),
             self.fc1,
             memory_config=PREFILL_MEMORY_CONFIG,
-            program_config=PREFILL_FC1_MATMUL.program_config(pass_rows, self.intermediate, fused_activation=RELU),
+            program_config=PREFILL_FC1_MATMUL.program_config(
+                pass_rows, self.intermediate, self.prefill_grid, fused_activation=RELU
+            ),
             compute_kernel_config=self.compute_config,
         )
         ttnn.square(h, output_tensor=h)
@@ -52,7 +53,7 @@ class TtTextMLP(LightweightModule):
             h,
             self.fc2,
             memory_config=PREFILL_MEMORY_CONFIG,
-            program_config=PREFILL_FC2_MATMUL.program_config(rows, self.hidden),
+            program_config=PREFILL_FC2_MATMUL.program_config(rows, self.hidden, self.prefill_grid),
             compute_kernel_config=self.compute_config,
         )
         ttnn.deallocate(h)

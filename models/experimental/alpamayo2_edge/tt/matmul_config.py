@@ -10,7 +10,8 @@ from dataclasses import dataclass
 import ttnn
 from models.experimental.alpamayo2_edge.tt.model_config import TILE
 
-# Output tiles the fp32 destination register holds, the bound on an output subblock.
+# Output tiles the destination register holds with fp32 accumulation (``fp32_dest_acc_en`` in
+# ``matmul_compute_config``), the bound on an output subblock.
 DEST_TILES = 4
 
 
@@ -18,16 +19,16 @@ DEST_TILES = 4
 class MatmulConfig:
     """One matmul's 2D multicast program config.
 
-    With ``transpose_mcast`` the rows run along the grid's x axis and the output
-    columns along y, matching the residual grid's column-major shards; otherwise
-    the other way round. Without a ``grid`` it runs on the residual grid. Without an
-    ``out_subblock_w`` the output subblock is the largest that divides a core's block,
-    so one config serves blocks of several heights. ``max_rows`` runs the rows in
-    equal passes of at most that many, as the batch dimension of the reshaped input.
-    ``out_block_h`` splits each core's output block into row blocks of its greatest
-    common divisor with the block's tile rows, so the fp32 accumulation buffer covers
-    one row block. ``sharded_output`` writes the output block-sharded on the residual
-    grid.
+    With ``transpose_mcast`` the rows run along the grid's x axis and the output columns
+    along y; otherwise the other way round. Without a ``grid`` it runs on the grid passed
+    to ``program_config``: the vision tower's residual grid or the text prefill's whole
+    grid. Without an ``out_subblock_w`` the output subblock is the largest that divides a
+    core's output row block, so one config serves blocks of several heights. ``max_rows``
+    runs the rows in the equal passes of ``passes``, which the caller makes the batch
+    dimension of the reshaped input. ``out_block_h`` splits each core's output block into
+    row blocks of its greatest common divisor with the block's tile rows, so the fp32
+    accumulation buffer covers one row block. ``sharded_output`` writes the output
+    block-sharded on the residual grid.
     """
 
     in0_block_w: int
@@ -41,10 +42,21 @@ class MatmulConfig:
     def __post_init__(self):
         # The sharded output spec covers all rows as one pass.
         assert not (self.max_rows and self.sharded_output), "max_rows cannot be combined with sharded_output"
+        # ttnn takes a sharded output's subblock taller than one tile only if it spans the core's whole
+        # width, which the largest-subblock choice does not guarantee.
+        assert self.out_subblock_w or not self.sharded_output, "a sharded output needs an explicit out_subblock_w"
 
-    def program_config(self, rows: int, n: int, residual: ttnn.CoreGrid | None = None, fused_activation=None):
-        assert self.grid or residual, "a config without a grid runs on the residual grid"
-        grid = self.grid or (residual.x, residual.y)
+    def passes(self, rows: int) -> tuple[int, int]:
+        """``(passes, rows per pass)``: the fewest equal passes of whole tiles, at most ``max_rows`` each."""
+        passes = math.ceil(rows / self.max_rows) if self.max_rows else 1
+        pass_rows = rows // passes
+        assert pass_rows * passes == rows and pass_rows % TILE == 0, f"{rows} rows do not split into {passes} passes"
+        return passes, pass_rows
+
+    def program_config(self, rows: int, n: int, grid: ttnn.CoreGrid | None = None, fused_activation=None):
+        """For ``rows`` rows of one pass and ``n`` output columns, on ``self.grid`` or else ``grid``."""
+        assert self.grid or grid, "a config without a grid runs on the grid passed in"
+        grid = self.grid or (grid.x, grid.y)
         mt, nt = rows // TILE, n // TILE
         m_cores, n_cores = grid if self.transpose_mcast else grid[::-1]
         per_core_M = math.ceil(mt / m_cores)

@@ -193,8 +193,8 @@ def reference_layer_inputs(layer: int = 0) -> dict[str, torch.Tensor]:
 
 
 def cache_len(prompt_len: int) -> int:
-    """KV cache rows for a prompt and its decoded token: the prefill rows plus one padding unit, so a
-    token decoded after an aligned prompt still has a row, in whole cache pages."""
+    """KV cache rows for a prompt and its decoded token: the prefill rows plus ``PREFILL_ROW_ALIGN``
+    rows, so a token decoded after a prompt that fills its padded rows still has a row, in whole cache pages."""
     return math.ceil((prefill_rows(prompt_len) + PREFILL_ROW_ALIGN) / KV_PAGE_ROWS) * KV_PAGE_ROWS
 
 

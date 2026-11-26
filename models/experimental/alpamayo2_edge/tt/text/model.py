@@ -63,8 +63,8 @@ class TtLanguageModel(LightweightModule):
     @staticmethod
     def host_last_token_selector(prompt_len: int, rows: int) -> ttnn.Tensor:
         """Picks the prompt's last token out of a ``rows``-row prefill's last chunk, on host: ``[1, 1, TILE,
-        last chunk rows]``, row 0 one-hot at the token's row. A prompt pads to a whole SDPA query chunk
-        and a prefill chunk spans several, so the last token is always in the last chunk."""
+        last chunk rows]``, row 0 one-hot at the token's row. A prompt pads to a multiple of
+        ``PREFILL_ROW_ALIGN`` rows, fewer than a prefill chunk, so the last token is always in the last chunk."""
         start, chunk_rows = prefill_chunk_spans(rows)[-1]
         assert start < prompt_len <= rows, f"a {prompt_len}-token prompt does not end in the last chunk of {rows} rows"
         selector = torch.zeros(1, 1, TILE, chunk_rows)

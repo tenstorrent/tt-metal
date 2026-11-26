@@ -28,10 +28,11 @@ DECODE_ROWS = TILE
 MAX_CACHE_LEN = 4096
 # Prefill pads the prompt to a multiple of these rows. Causal attention keeps the padding rows out of
 # every prompt row. Their cache rows lie past the prompt, and each decode step writes its own row before
-# decode attention reads up to it, so no step reads a padding row.
+# decode attention reads up to it, so no step reads a padding row. A multiple of 128 rows splits into
+# fc1's two equal passes of whole tiles (``PREFILL_FC1_MATMUL.passes``).
 PREFILL_ROW_ALIGN = 128
-# Measured on a P100 over the driving prompt's chunks: a chunk's few query blocks leave cores idle at
-# smaller query chunks. A last chunk shorter than a query chunk runs as one partial block.
+# Measured on a P100 over the driving prompt's chunks. A last chunk shorter than a query chunk runs as
+# one partial block.
 SDPA_PREFILL_Q_CHUNK = 256
 SDPA_PREFILL_K_CHUNK = 256
 # Rows of a prefill chunk, bounded by L1: the MLP's 9216-wide intermediate of a chunk is its largest
@@ -44,15 +45,34 @@ KV_PAGE_ROWS = 256
 
 
 # Measured per matmul on a P100 on 2048- and 1280-row chunks with the input and output in L1
-# interleaved, where ttnn's own choice is up to 20x slower. The grid's 10 rows of cores take a
-# chunk's tile rows, its 11 columns the output columns. On a whole 2048-row chunk no 2D multicast fc1
-# fits its circular buffers in L1, so fc1 runs the chunk in passes of at most ``max_rows``, 4 tile
-# rows per core either way, and its fp32 accumulation buffer covers ``out_block_h`` of them at a
-# time, which leaves room for the decoder's residual stream and normed input in L1.
-PREFILL_QKV_MATMUL = MatmulConfig(in0_block_w=8, transpose_mcast=False, grid=(11, 10))
-PREFILL_O_PROJ_MATMUL = MatmulConfig(in0_block_w=8, transpose_mcast=False, grid=(11, 10))
-PREFILL_FC1_MATMUL = MatmulConfig(in0_block_w=4, transpose_mcast=False, grid=(11, 10), max_rows=1280, out_block_h=2)
-PREFILL_FC2_MATMUL = MatmulConfig(in0_block_w=8, transpose_mcast=False, grid=(11, 10))
+# interleaved. They run on the device's whole grid
+# (``prefill_grid``): its rows of cores take a chunk's tile rows, its columns the output columns. On
+# a whole 2048-row chunk no 2D multicast fc1 fits its circular buffers in L1, so fc1 runs the chunk in
+# passes of at most ``max_rows``, and its fp32 accumulation buffer covers ``out_block_h`` of a core's
+# tile rows at a time, which leaves room for the decoder's residual stream and normed input in L1.
+PREFILL_QKV_MATMUL = MatmulConfig(in0_block_w=8, transpose_mcast=False)
+PREFILL_O_PROJ_MATMUL = MatmulConfig(in0_block_w=8, transpose_mcast=False)
+PREFILL_FC1_MATMUL = MatmulConfig(in0_block_w=4, transpose_mcast=False, max_rows=1280, out_block_h=2)
+PREFILL_FC2_MATMUL = MatmulConfig(in0_block_w=8, transpose_mcast=False)
+# Tile rows per core of an fc1 pass on a P100 (1280 rows over 10 core rows), the most measured to fit.
+PREFILL_FC1_TILE_ROWS_PER_CORE = 4
+
+
+def prefill_grid(device) -> ttnn.CoreGrid:
+    """The prefill matmuls' grid: every core of the device (11 x 10 on a P100)."""
+    grid = device.compute_with_storage_grid_size()
+    check_measured_configs(grid)
+    return ttnn.CoreGrid(x=grid.x, y=grid.y)
+
+
+def check_measured_configs(device_grid):
+    """The prefill matmul configs are measured on a P100; fail here, not inside an op, on a grid where
+    fc1's passes hold more tile rows per core than were measured to fit in L1."""
+    tile_rows = math.ceil(PREFILL_FC1_MATMUL.max_rows // TILE / device_grid.y)
+    assert tile_rows <= PREFILL_FC1_TILE_ROWS_PER_CORE, (
+        f"fc1 passes of {PREFILL_FC1_MATMUL.max_rows} rows hold {tile_rows} tile rows per core over "
+        f"{device_grid.y} core rows, more than the {PREFILL_FC1_TILE_ROWS_PER_CORE} measured to fit in L1"
+    )
 
 
 def prefill_rows(prompt_len: int) -> int:

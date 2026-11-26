@@ -32,10 +32,9 @@ class TtVisionLinear(LightweightModule):
     def forward(self, x):
         """Does not consume ``x``."""
         rows = x.shape[-2]
-        chunk = min(rows, self.config.max_rows or rows)
-        assert rows % chunk == 0, f"{rows} rows do not split into passes of {chunk}"
-        if rows > chunk:
-            x = ttnn.reshape(x, (1, rows // chunk, chunk, self.k))
+        passes, pass_rows = self.config.passes(rows)
+        if passes > 1:
+            x = ttnn.reshape(x, (1, passes, pass_rows, self.k))
         out = ttnn.linear(
             x,
             self.weight,
@@ -46,9 +45,9 @@ class TtVisionLinear(LightweightModule):
                 if self.config.sharded_output
                 else ACTIVATION_MEMORY_CONFIG
             ),
-            program_config=self.config.program_config(chunk, self.n, self.residual, self.activation),
+            program_config=self.config.program_config(pass_rows, self.n, self.residual, self.activation),
             compute_kernel_config=self.compute_config,
         )
-        if rows > chunk:
+        if passes > 1:
             out = ttnn.reshape(out, (1, 1, rows, self.n))
         return out
