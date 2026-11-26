@@ -65,8 +65,11 @@ inline __attribute__((always_inline)) void apply_row_mask(uint32_t* counts) {
 #endif
 #ifdef SM_RANGES
 // SM_RANGES = the index, in the kernel's common runtime arguments, of three words: the address of the positions page
-// (one DRAM page of 16 words: the token rows' own positions, 0xFFFFFFFF an idle row), the address of the starts
-// page (16 words: the first position the layer has an entry for, per token row) and this chip's index. The rows a
+// (one DRAM page of 16 words: the token rows' own positions in words 0..7, 0xFFFFFFFF an idle row), the address of
+// the starts page (16 words: the first position the layer has an entry for, token row u's in word 8 + u: the SECOND
+// half of the page, so that both halves are read into one 64-byte scratch at the offset they have in their page; a
+// read from DRAM into another offset of the 64-byte word delivered the page's other half: log g50b_rng_one4) and
+// this chip's index. The rows a
 // token row attends to on this chip are then sm::row_range (sm_common.hpp): nothing is read from the selection
 // table. `scratch`: 64 bytes of L1. Every kernel of the op computes the same counts from the same two pages.
 template <uint32_t USERS>
@@ -76,7 +79,7 @@ inline __attribute__((always_inline)) void read_ranges(uint32_t scratch, uint32_
     noc_async_read(
         get_noc_addr_from_bank_id<true>(0, get_common_arg_val<uint32_t>(SM_RANGES)), scratch, USERS * sizeof(uint32_t));
     noc_async_read(
-        get_noc_addr_from_bank_id<true>(0, get_common_arg_val<uint32_t>(SM_RANGES + 1)),
+        get_noc_addr_from_bank_id<true>(0, get_common_arg_val<uint32_t>(SM_RANGES + 1) + 32),
         scratch + 32,
         USERS * sizeof(uint32_t));
     noc_async_read_barrier();

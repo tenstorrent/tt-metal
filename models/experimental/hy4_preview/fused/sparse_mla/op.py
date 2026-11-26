@@ -482,8 +482,8 @@ class SparseMla:
         """ranges (default None: the selection table as it is): (positions page address, starts page address, chip
         index): the RANGE form of the selection. A token row attends to the newest positions [max(start, top + 1 -
         topk), top] of its conversation, top = its own position (word u of the positions page: one DRAM page of 16
-        uint32, 0xFFFFFFFF an idle row), start = word u of the starts page (the first position the layer has an
-        entry for); every kernel computes the chip's first stripe row and count from the two pages
+        uint32, 0xFFFFFFFF an idle row), start = word 8 + u of the starts page (the first position the layer has an
+        entry for; the page's second half: kernels/sm_dm.hpp read_ranges); every kernel computes the chip's first stripe row and count from the two pages
         (kernels/sm_common.hpp row_range) and ``sel`` is not read (it only gives the accessor its arguments).
         counts (default None): the address of a count page of its own (one DRAM page of 16 uint32) read instead of
         the table's row 0; the id rows come from ``sel``.

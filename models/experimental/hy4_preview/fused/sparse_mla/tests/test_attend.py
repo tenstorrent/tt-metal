@@ -366,7 +366,8 @@ def test_attend_ranges(device, case, fidelity):
     table[0] = 0
     sel_ids = hs.to_dev(table.reshape(1, 1, 1 + cfg.users, cfg.topk), device, ttnn.uint32)  # the ids without the counts
     # (the pages are held until the test ends: an address of a freed tensor is the next tensor's)
-    pos_page, start_page, count_page = page(tops), page(starts), page([int(l.numel()) for l in lists])
+    # (the starts page has its 8 values in words 8..15)
+    pos_page, start_page, count_page = page(tops), page([0] * 8 + starts), page([int(l.numel()) for l in lists])
     forms = {
         "table": (sel, {}),
         "ranges": (sel_ids, dict(ranges=(pos_page.buffer_address(), start_page.buffer_address(), chip))),

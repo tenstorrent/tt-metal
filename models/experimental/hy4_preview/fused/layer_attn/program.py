@@ -1124,11 +1124,15 @@ class AttnLayer:
         if self.append is not None:
             self.set_frames()
 
-    def page16(self, values=None):
+    def page16(self, values=None, starts=False):
         """A DRAM tensor of one page of 16 uint32 on every chip (the form of the positions page): for set_ranges'
-        starts and set_sel_counts' counts. values: 8 or 16 ints, or per chip a list of them (default zeros)."""
+        starts and set_sel_counts' counts. values: 8 or 16 ints, or per chip a list of them (default zeros).
+        starts=True: the STARTS page of set_ranges: 8 values, token row u's in word 8 + u (words 0..7 are not read)."""
         if values is None:
             values = [0] * 16
+        if starts:
+            assert not isinstance(values[0], (list, tuple)) and len(values) == 8
+            values = [0] * 8 + list(values)
         chips = int(self.mesh.shape[0]) * int(self.mesh.shape[1])
         per_chip = values if isinstance(values[0], (list, tuple)) else [values] * chips
         shards = []
@@ -1146,8 +1150,8 @@ class AttnLayer:
         ranges=): token row u attends to the newest positions [max(start_u, top_u + 1 - 2048), top_u] of its
         conversation; top_u is its own position, word u of ``self.positions`` AS IT IS WHEN THE DESCRIPTOR IS BUILT
         (the appends' page: 0xFFFFFFFF an idle row; give a layer its own positions tensor by setting the attribute
-        before p2), start_u word u of ``starts`` (page16: the first position the layer has an entry for, written
-        when a row is bound). The selection table is then not read in P2 (set_cache's ``sel`` only gives the
+        before p2), start_u word 8 + u of ``starts`` (page16(values, starts=True): the first position the layer has an
+        entry for, written when a row is bound; a host write of 64 B a chip, the 8 values in words 8..15). The selection table is then not read in P2 (set_cache's ``sel`` only gives the
         accessors their arguments). None: the table form again. Like ``sel`` this is not a LayerSet field: whoever
         builds a layer's P2 sets it before."""
         self.range_start, self.sel_counts = starts, None
