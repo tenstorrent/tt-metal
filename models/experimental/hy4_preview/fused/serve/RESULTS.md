@@ -513,3 +513,66 @@ every request and counts what the server reports in `usage`; a server that follo
 those tokens (mean 923 to 1,086 per completed request in the runs above, depending on which requests finish). More
 tokens per request would mean ignoring `max_completion_tokens`. What does move the total is the number of lanes
 (1,690 with 32) and anything that shortens the client's own gaps, which the server does not control.
+
+
+## 10. The real engine behind the loop (2026-11-26, on the board)
+
+Section 5's table ("what is missing behind it today") is answered by `board_engine.BoardEngine` on
+`fused/model/prefill_decode_model.py` `PrefillDecodeModel(pool_frames=)`: the prefill stack's caches are ONE user slot,
+the workbench; every conversation lives in a pool of frames of 8,192 positions; the fused decode model reads and
+appends pool frames through the rows' frame tables (`DecodeModel(tables=True)`); the three copies are `KvCopy` programs
+replayed as traces. `server.py --engine board` (launcher `serve_engine_board.sh`: the Galaxy lock for the server's
+life, the device in the main thread, SIGTERM closes it) drives it with the unchanged `Scheduler`, which now takes the
+pool's frames and the longest context from the engine. Changes to the loop itself: `KvStore.tables()` also gives the
+rows' frames (the engine makes its own tables: its pool tensors are not both frame-major, kv_store/README.md);
+`Scheduler.run_here` / `request_stop`; a submit after the loop ended is answered at once; `max_tokens` is cut to
+what is left of the context instead of refusing a prompt that fits; `/health` is 503 once the device loop has died.
+
+(M) = measured on the Galaxy in the named log. Everything at 6 layers is a cut model (its text has no meaning).
+
+### 10.1 What was shown, in the order of the steps
+| step | what | result |
+|---|---|---|
+| 2 | `fused/model/tests/test_decode_tables.py`: 8 conversations across two frames each, in place (identity tables) / on frames elsewhere in the pool / continued on other rows / two rows unbound | tokens equal, logits equal in every bit; slot-major stores (`g50e_tables_L6`), frame-major latent store (`g50e_tables_L6_frames`, also equal to the slot-major run), shared expert order (`g50e_tables_L6_shared`); 6 layers, traced, tp8g4 (M) |
+| 3, 4 | `tests/test_board_engine.py` conv: 10 turns of 7 conversations (300 to 30,000 tokens) through the store and the one workbench: appends that restart at 4,096 and 8,192, an eviction and the re-prefill into other frames, an LRU eviction, a fork; each decoded and compared with the same prompt prefilled alone | tokens equal, logits equal in every bit, 10 of 10; four conversations in one pass, and the same with a prefill of another conversation between their passes: equal in every bit (6 layers: `g50e_engine_L6`, `g50e_engine_L6_b`; 78 layers: 10.2) (M) |
+| 4 | the same test, sched: `tests/test_scheduler.py`'s contract asserted on the real engine under the real `Scheduler` (first and second turns, a fork, a prompt cached whole, 10 requests through 8 rows, a pool too small: waits, evictions, a re-prefill) | passed (same logs) (M) |
+| 3 | `tests/test_copies_l1.py`: the copies write nothing of the decode step's L1 (read back on 32 chips), a prefill pass without the restore does | 10.2 |
+| 5 | `server.py --engine board` + `engine_requests.py` through the OpenAI interface: a long prompt, its second turn, 8 users at once, 12 conversations at once | 6 layers: 22 of 22 requests served, the second turn continued with 20,480 of 22,119 prompt tokens not prefilled again (`g50e_serve_L6`, run `serve_runs/g50e_L6_a`); 78 layers: 10.3 (M) |
+| 6 | the AgentX client, 8 users, `ci` | 10.4 |
+
+### 10.2 The engine at 78 layers (M; log `g50e_engine_L78`, 2026-11-26 05:44 to 05:59 UTC)
+`tests/test_board_engine.py` with all 77 MoE layers on ONE copy of the experts (gate / up and down shared with the
+stack, `HY4_PDM_SHARED=1,...,77`), workbench 786,432 positions, key store 8 x 96 frames, a pool of 16 frames, experts
+tp8g4, the step one trace. The job held the Galaxy lock for its whole run; no foreign process.
+
+- conv: 19 of 19 comparisons tokens equal and logits equal in every bit: the 10 turns against the same prompt
+  prefilled alone into frames in order, C after its eviction against C before, 4 conversations in one pass against
+  each alone, the same 4 with a prefill of another conversation (two passes, the restore, a copy) between their
+  passes. sched: the contract passed (20 requests, 39 prefill passes, 120 decode passes, 25 table writes of which
+  6 needed no device write: they only unbound rows).
+- The store's operations, host seconds from the call to the device's end, 32 chips:
+
+  | operation | 78 layers | 6 layers (`g50e_engine_L6_b`) |
+  |---|---|---|
+  | `copy_in` (1 frame: 14.8 MB a chip) | 1.06 to 1.14 ms | 0.44 to 0.60 ms |
+  | `copy_out` (1 to 4 frames) | 1.11 ms median, 1.31 max | 0.66 to 0.97 ms median, 1.20 max |
+  | `copy_pool` (1 frame) | 1.05 to 1.17 ms | 0.44 to 0.76 ms |
+  | `write_tables` (four L1 tensors: readers, latent append, key append, scan) | 5.8 to 6.4 ms median, 7.2 max | 3.7 to 5.0 ms median |
+  | `prefill_pass` | 1,087 ms (the stack's part 1,060 ms, every MoE layer sliced; the restore 1.67 ms) | 59 ms (restore 1.43 ms) |
+  | `decode_pass` | 45.7 ms median (54.6 ms when the logits are read back; 525 ms when `status()` is read, every 64th here) | 5.2 ms |
+
+  A copy at 78 layers is two programs (latent 78 slots, keys 21 slots a frame) in one trace plus two plan writes;
+  per frame it is the device's 0.09 ms (kv_store/README.md), the rest is the host. `emulated` charges 1.5 to 2.9
+  ms + 0.085 ms a frame for a copy and 3.6 ms for a table write (`ServeConfig`): the copies are cheaper than
+  emulated, a table write costs 6 ms.
+- `tests/test_copies_l1.py` (6 layers, `g50e_cl1_L6`): after the three copies none of the L1 tensors the host
+  registered differs on any of the 32 chips and the four table tensors hold what was written; a decode pass before
+  and after them is equal in every bit. The control, a prefill pass WITHOUT the restore: 1,184 (tensor, chip)
+  pairs differ and all four table tensors are overwritten; after the restore and the tables written again the
+  decode pass is equal in every bit. So a copy needs no restore, and the tables are written again after every
+  prefill pass (they are "per step" for the restore, so a binding never makes its image stale).
+- DRAM a chip at 78 layers (the same log): the 77 layers' shared tensors 12,863 MiB; with the workbench (1.42 GB),
+  the key store (535 MiB) and a 16-frame latent pool, 21.45 GB allocated and 12.33 GB free; the decode range uses
+  3,138 MiB of the 4,037 reserved; the stack's capture took at least 366 MB at its worst (sampled) with 10,856 MiB
+  free before it; the trace region holds 146 MB (the stack's 142). Build: the stack 168 s, the decode model and
+  the captures 581 s.
