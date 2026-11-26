@@ -13,3 +13,15 @@ import ttnn
 
 EXPERT_MEMORY_CONFIG = ttnn.L1_MEMORY_CONFIG
 ACTION_DTYPE = ttnn.float32
+# The action tokens are one query chunk; key chunks are a first setting, not measured.
+SDPA_EXPERT_Q_CHUNK = 64
+SDPA_EXPERT_K_CHUNK = 256
+
+
+def sdpa_expert_program_config(device):
+    return ttnn.SDPAProgramConfig(
+        compute_with_storage_grid_size=device.compute_with_storage_grid_size(),
+        q_chunk_size=SDPA_EXPERT_Q_CHUNK,
+        k_chunk_size=SDPA_EXPERT_K_CHUNK,
+        exp_approx_mode=False,
+    )

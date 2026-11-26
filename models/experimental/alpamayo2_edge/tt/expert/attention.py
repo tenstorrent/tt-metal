@@ -1,0 +1,78 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+
+# SPDX-License-Identifier: Apache-2.0
+
+import torch
+
+import ttnn
+from models.common.lightweightmodule import LightweightModule
+from models.experimental.alpamayo2_edge.tt.expert.inputs import expert_cache_start
+from models.experimental.alpamayo2_edge.tt.expert.model_config import EXPERT_MEMORY_CONFIG, sdpa_expert_program_config
+from models.experimental.alpamayo2_edge.tt.model_config import matmul_compute_config, sdpa_compute_config
+from models.experimental.alpamayo2_edge.tt.text.kv_cache import TtLayerKVCache
+from models.experimental.alpamayo2_edge.tt.weights import as_weight, linear_weight
+
+
+class TtExpertAttention(LightweightModule):
+    """``reference/expert.ExpertAttention``: the action tokens attend, without a causal mask, to the
+    language model's cache of the same layer up to the end of the chain of thought and to themselves.
+
+    Their keys and values go to the last cache rows (``expert_cache_start``); the next flow step
+    overwrites them, and the cache below the chain of thought is untouched.
+    """
+
+    def __init__(self, device, config, state_dict, prefix):
+        super().__init__()
+        self.device = device
+        self.num_heads = config.num_attention_heads
+        self.num_kv_heads = config.num_key_value_heads
+        self.scale = config.head_dim**-0.5
+        qkv = torch.cat([linear_weight(state_dict, f"{prefix}{name}_proj") for name in ("q", "k", "v")], dim=1)
+        self.qkv = as_weight(qkv, device)
+        self.o_proj = as_weight(linear_weight(state_dict, f"{prefix}o_proj"), device)
+        self.matmul_compute_config = matmul_compute_config(device)
+        self.sdpa_compute_config = sdpa_compute_config(device)
+
+    def forward(self, x, cos, sin, mask, cache: TtLayerKVCache):
+        """``x`` ``[1, 1, n_waypoints, hidden]``; ``cos``, ``sin`` ``[1, 1, n_waypoints, head_dim]``; ``mask``
+        ``[1, 1, n_waypoints, cache rows]`` (``host_expert_mask``). Does not consume ``x``."""
+        rows = x.shape[-2]
+        qkv = ttnn.linear(
+            x, self.qkv, memory_config=EXPERT_MEMORY_CONFIG, compute_kernel_config=self.matmul_compute_config
+        )
+        q, k, v = ttnn.experimental.nlp_create_qkv_heads(
+            qkv,
+            num_heads=self.num_heads,
+            num_kv_heads=self.num_kv_heads,
+            transpose_k_heads=False,
+            memory_config=EXPERT_MEMORY_CONFIG,
+        )
+        ttnn.deallocate(qkv)
+        q_rot = ttnn.experimental.rotary_embedding_hf(q, cos, sin, compute_kernel_config=self.matmul_compute_config)
+        k_rot = ttnn.experimental.rotary_embedding_hf(k, cos, sin, compute_kernel_config=self.matmul_compute_config)
+        ttnn.deallocate(q)
+        ttnn.deallocate(k)
+        start = expert_cache_start(cache.keys.shape[2], rows)
+        ttnn.fill_cache(cache.keys, k_rot, 0, update_idx=start)
+        ttnn.fill_cache(cache.values, v, 0, update_idx=start)
+        ttnn.deallocate(k_rot)
+        ttnn.deallocate(v)
+        attn = ttnn.transformer.scaled_dot_product_attention(
+            q_rot,
+            cache.keys,
+            cache.values,
+            is_causal=False,
+            attn_mask=mask,
+            scale=self.scale,
+            program_config=sdpa_expert_program_config(self.device),
+            compute_kernel_config=self.sdpa_compute_config,
+            memory_config=EXPERT_MEMORY_CONFIG,
+        )
+        ttnn.deallocate(q_rot)
+        concat = ttnn.experimental.nlp_concat_heads(attn, memory_config=EXPERT_MEMORY_CONFIG)
+        ttnn.deallocate(attn)
+        out = ttnn.linear(
+            concat, self.o_proj, memory_config=EXPERT_MEMORY_CONFIG, compute_kernel_config=self.matmul_compute_config
+        )
+        ttnn.deallocate(concat)
+        return out
