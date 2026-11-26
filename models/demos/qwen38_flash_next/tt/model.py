@@ -3137,7 +3137,9 @@ class Qwen38FlashNextModel:
         assert len(inputs) == n, f"{len(inputs)} input sets for {n} inputs per slot"
         assert not (active[..., 0] & ~self.slots.live).any(), "verify of a slot without a user"
         start = self.slots.position
+        t0 = time.perf_counter()
         ngram, contexts = self._verify_ngram(tokens, active[..., 0])
+        t1 = time.perf_counter()
         position_rows, token_rows = [], []
         for t, view in enumerate(inputs.sets):
             takes = active[..., t]
@@ -3150,8 +3152,18 @@ class Qwen38FlashNextModel:
             input_ngram = {i: values[:, :, t] for i, values in ngram.items()}
             fields = self.token_fields(tokens[..., t], takes, ngram=input_ngram, with_ids=True)
             token_rows.append(self.verify_token_pack().host(fields))
+        t2 = time.perf_counter()
         host = packed_host_tensor(self.mesh, pack_verify_sets(position_rows, token_rows))
+        t3 = time.perf_counter()
         inputs.write(self.mesh, host, self.decode_pack().width, self.verify_token_pack().width)
+        # Where the host time goes (spec_trace split_summary): the n-gram lookups, the position / token fields and
+        # their packs, the mesh host tensor (shard per chip), the write.
+        inputs.last_times = {
+            "inputs_ngram_ms": 1e3 * (t1 - t0),
+            "inputs_fields_ms": 1e3 * (t2 - t1),
+            "inputs_host_tensor_ms": 1e3 * (t3 - t2),
+            "inputs_write_ms": 1e3 * (time.perf_counter() - t3),
+        }
         return contexts
 
     def _verify_ngram(self, tokens, active):

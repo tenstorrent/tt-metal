@@ -106,7 +106,13 @@ class SlotVerifyTrace:
         model.slots.position[active] += k + 1
         self.replays[width] = self.replays.get(width, 0) + 1
         self.step_times.append(
-            {"inputs_ms": 1e3 * (t1 - t0), "verify_ms": 1e3 * (t2 - t1), "mtp_ms": 1e3 * (t3 - t2), "commit_ms": 0.0}
+            {
+                "inputs_ms": 1e3 * (t1 - t0),
+                "verify_ms": 1e3 * (t2 - t1),
+                "mtp_ms": 1e3 * (t3 - t2),
+                "commit_ms": 0.0,
+                **getattr(entry["inputs"], "last_times", {}),
+            }
         )
         self._pending = (width, start, active, contexts)
         return picks
@@ -188,6 +194,18 @@ class SlotVerifyTrace:
         out = {"steps": len(steps), "commit_rate": sum(s["commit_ms"] > 0 for s in steps) / len(steps)}
         for key in ("inputs_ms", "verify_ms", "mtp_ms", "commit_ms", "select_ms"):
             out[key] = statistics.median(s.get(key, 0.0) for s in steps)  # select_ms: part of commit_ms
+        # Parts of inputs_ms (Qwen38FlashNextModel.verify_inputs) and the MTP chain after the step (DeviceChain).
+        for key in (
+            "inputs_ngram_ms",
+            "inputs_fields_ms",
+            "inputs_host_tensor_ms",
+            "inputs_write_ms",
+            "chain_enqueue_ms",
+            "chain_wait_read_ms",
+        ):
+            values = [s[key] for s in steps if key in s]
+            if values:
+                out[key] = statistics.median(values)
         out["step_ms"] = statistics.median(
             s["inputs_ms"] + s["verify_ms"] + s["mtp_ms"] + s["commit_ms"] for s in steps
         )
@@ -461,6 +479,7 @@ class DeviceChain:
     def start(self, chain, first, active):
         """first int [rows, cols]: draft 1 of every user, depth 2's input tokens."""
         trace = self.trace
+        self._t0 = time.perf_counter()
         trace.model.feed_token_ids(first, trace.chain_token_ids, active)
         self.enqueued = []
 
@@ -480,9 +499,15 @@ class DeviceChain:
         """After the last enqueue: one wait, then each depth's drafts int64 [rows, cols]."""
         model = self.trace.model
         assert list(depths) == self.enqueued, f"collect {list(depths)}, enqueued {self.enqueued}"
+        t1 = time.perf_counter()
         ttnn.event_synchronize(ttnn.record_event(model.mesh, DECODE_CQ))
         self.reads += 1
-        return [model._greedy_ids_host(model.mtp_depth_ids[d - 2]) for d in depths]
+        out = [model._greedy_ids_host(model.mtp_depth_ids[d - 2]) for d in depths]
+        steps = getattr(self.trace, "step_times", None)
+        if steps:  # this chain follows the last verify step: its host time and its wait + read
+            self.trace.step_times[-1]["chain_enqueue_ms"] = 1e3 * (t1 - getattr(self, "_t0", t1))
+            self.trace.step_times[-1]["chain_wait_read_ms"] = 1e3 * (time.perf_counter() - t1)
+        return out
 
 
 def _free_compiled(step_inputs):
