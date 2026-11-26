@@ -50,6 +50,10 @@ LATENT_SCALE = 1.0430  # (fused/README.md "Accuracy": the stack's truncating pac
 # DRAM a chip the decode side takes at a depth, measured (the range is asked for with some room): 6 layers 2,420 MB,
 # 78 layers 15,710 MB
 RESERVE_GB = {6: 3.0, 78: 16.5}
+# DRAM a chip one prefill pass works in, outside the range (the trace's own tensors: its capture needs them free, and
+# every replay writes them, so nothing else may ever live there). Measured at 78 layers, tp32: a capture with 1,018 MB
+# free passed, one with 845 MB ran out in the middle of the capture, after which the mesh could not be closed.
+PREFILL_WORK_MB = {6: 256, 78: 960}
 
 
 class PrefillDecodeModel:
@@ -100,6 +104,11 @@ class PrefillDecodeModel:
             t_stack = time.perf_counter() - t0
             self.reserve = RS.DramReserve(mesh_device, reserve // banks)
             if not is_mock():
+                free, need = RS.dram_view(mesh_device)["free"] * banks >> 20, PREFILL_WORK_MB.get(self.layers, 960)
+                assert free >= need, (
+                    f"{free} MB of DRAM a chip is free beside the stack ({max_positions} positions a row) and a "
+                    f"{reserve >> 20} MB range; a prefill pass works in {need} MB: fewer positions or a smaller range"
+                )
                 runtime, caches = self.bridge.runtime, self.bridge.kv_caches
                 runtime.capture_trace(caches)
                 ttnn.synchronize_device(mesh_device)
