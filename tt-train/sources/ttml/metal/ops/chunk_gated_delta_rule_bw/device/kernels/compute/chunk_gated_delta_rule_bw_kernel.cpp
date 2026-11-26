@@ -438,14 +438,15 @@ static __attribute__((noipa)) void egress_vec4(uint32_t cbg, uint32_t g0) {
     COPY_BLK(cb_veca, cb_egr, VA_W, 3 * Ct, Ct);
     cb_push_back(cb_egr, MAXBLK);
 }
-// A gradient that leaves in the input dtype (dq, dk), through cb_gegr.  dg, dbeta and dh0 leave as exact
-// fp32 through cb_egr (egress_f32): the writer rounds them to the gate / state dtype.
-static __attribute__((noipa)) void egress_grad(uint32_t cbi, uint32_t i0, uint32_t n) {
-    cb_reserve_back(cb_gegr, MAXBLK_G);
-    pack_reconfig_data_format(cb_gegr);
-    COPY_BLK(cbi, cb_gegr, i0, 0, n);
+// dq / dk leave through cb_dqk: in the input dtype, or as fp32 planes under DQK_F32 (G > 1) that the host sums
+// before rounding once.  dg, dbeta and dh0 leave as exact fp32 through cb_egr (egress_f32): the writer rounds
+// them to the gate / state dtype.
+static __attribute__((noipa)) void egress_dqk(uint32_t cbi, uint32_t i0, uint32_t n) {
+    cb_reserve_back(cb_dqk, DQK_BLK);
+    pack_reconfig_data_format(cb_dqk);
+    COPY_BLK(cbi, cb_dqk, i0, 0, n);
     pack_reconfig_data_format(cb_egr);
-    cb_push_back(cb_gegr, MAXBLK_G);
+    cb_push_back(cb_dqk, DQK_BLK);
 }
 
 // L[t,s] = exp(sum_{s<j<=t} g[j]) for s <= t, 0 above, from the f32 g column
@@ -763,11 +764,11 @@ void kernel_main() {
         p_mbc(cb_kc, cb_veca, cb_kc, 0, VA_GAMMA, Ct, Kt, 1, 0);
         mm_ip(cb_cc, cb_kb, cb_kf, 0, 0, Ct, Ct, Kt);
         PADD(cb_kc, cb_kf, cb_kc, 0, 0, CtKt, 0);
-        cb_reserve_back(cb_gegr, MAXBLK_G);
-        pack_reconfig_data_format(cb_gegr);
-        mul_bcol(cb_kc, cb_const, cb_gegr, 0, CST_SCALE, 0, Ct, Kt, 0);
+        cb_reserve_back(cb_dqk, DQK_BLK);
+        pack_reconfig_data_format(cb_dqk);
+        mul_bcol(cb_kc, cb_const, cb_dqk, 0, CST_SCALE, 0, Ct, Kt, 0);
         pack_reconfig_data_format(cb_egr);
-        cb_push_back(cb_gegr, MAXBLK_G);
+        cb_push_back(cb_dqk, DQK_BLK);
 
         // ---- dk_beta = W @ k - ndU * gamma -----------------------------
         mm_ip(cb_cd, cb_kb, cb_kc, 0, 0, Ct, Ct, Kt);
@@ -794,7 +795,7 @@ void kernel_main() {
         PADD(cb_kf, cb_kd, cb_kf, 0, 0, CtKt, 0);
         p_mbc(cb_kc, cb_veca, cb_kd, 0, VA_BETA, Ct, Kt, 1, 0);
         PADD(cb_kf, cb_kd, cb_kf, 0, 0, CtKt, 0);
-        egress_grad(cb_kf, 0, CtKt);
+        egress_dqk(cb_kf, 0, CtKt);
 
         // ---- dGamma = sum(dS . S) --------------------------------------
         // cb_sb holds the accumulated [Kt,1] column; transpose it into cb_sa

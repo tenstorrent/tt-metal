@@ -9,7 +9,8 @@
 //   Stage S : drains dS / dv_new / dh0, then sends one sem_scan increment to every
 //             core holding stage-G work in the group it just scanned (Barrier 2 fan-out).
 //   Stage G : the five gradients.
-// dq, dk and dv leave in q's dtype through cb_gegr.  dg, dbeta and dh0 leave as exact fp32 blocks through
+// dv leaves in q's dtype through cb_gegr, and so do dq / dk unless DQK_F32 (G > 1) sends them as fp32 planes
+// through cb_egr for the host to sum and round once.  dg, dbeta and dh0 leave as exact fp32 blocks through
 // cb_egr and are converted here to the gate dtype (dg, dbeta) and the initial state's dtype (dh0), so the
 // fp32 accumulators are rounded at most once, to the dtype the caller asked for.
 // ALL prep increments are issued before ANY wait anywhere in the program, so the rendezvous cannot
@@ -26,6 +27,7 @@ constexpr uint32_t f32_tile = 32 * 32 * 4;
 constexpr uint32_t in_tile = 32 * 32 * ESZ;
 constexpr uint32_t gate_tile = 32 * 32 * GATE_ESZ;
 constexpr uint32_t state_tile = 32 * 32 * STATE_ESZ;
+constexpr uint32_t dqk_tile = DQK_F32 ? f32_tile : in_tile;
 
 // The bfloat16 nearest to an fp32 value (ties to even), as its 16 bits.
 FORCE_INLINE uint16_t f32_bits_to_bf16(uint32_t bits) {
@@ -85,7 +87,7 @@ static __attribute__((noipa)) void drain_strided(
     cb_pop_front(cb_egr, MAXBLK);
 }
 
-// A [Ct, dn] gradient block of head h into a token-major [N,1,T,Hx*D] output, as Ct*dn whole pages.
+// A [Ct, dn] gradient block of head h into a token-major [N,1,T,Hx*D] output, as Ct*dn whole pages of `tb` bytes.
 template <typename ACC>
 static __attribute__((noipa)) void write_flat_block(
     const ACC& acc,
@@ -96,11 +98,11 @@ static __attribute__((noipa)) void write_flat_block(
     uint32_t h,
     uint32_t dt,
     uint32_t d0,
-    uint32_t dn) {
+    uint32_t dn,
+    uint32_t tb) {
     for (uint32_t r = 0; r < Ct; ++r) {
         for (uint32_t j = 0; j < dn; ++j) {
-            noc_async_write(
-                src + (r * dn + j) * in_tile, acc.get_noc_addr(flat_page(n, tt0 + r, hx_dt, h, dt, d0 + j)), in_tile);
+            noc_async_write(src + (r * dn + j) * tb, acc.get_noc_addr(flat_page(n, tt0 + r, hx_dt, h, dt, d0 + j)), tb);
         }
     }
 }
@@ -187,8 +189,8 @@ void kernel_main() {
     constexpr auto dh0a = TensorAccessorArgs<dba.next_compile_time_args_offset()>();
 
     const auto sc_acc = TensorAccessor(sca, sc_addr, f32_tile);
-    const auto dq_acc = TensorAccessor(dqa, dq_addr, in_tile);
-    const auto dk_acc = TensorAccessor(dka, dk_addr, in_tile);
+    const auto dq_acc = TensorAccessor(dqa, dq_addr, dqk_tile);
+    const auto dk_acc = TensorAccessor(dka, dk_addr, dqk_tile);
     const auto dv_acc = TensorAccessor(dva, dv_addr, in_tile);
     const auto dg_acc = TensorAccessor(dga, dg_addr, gate_tile);
     const auto db_acc = TensorAccessor(dba, dbeta_addr, gate_tile);
@@ -308,25 +310,25 @@ void kernel_main() {
 
         for (uint32_t vb = 0; vb < NVB; ++vb) {
             cb_wait_front(cb_gegr, MAXBLK_G);
-            write_flat_block(dv_acc, get_read_ptr(cb_gegr), b, tt0, gH * Vt, h, Vt, vb * Vb, Vb);
+            write_flat_block(dv_acc, get_read_ptr(cb_gegr), b, tt0, gH * Vt, h, Vt, vb * Vb, Vb, in_tile);
             noc_async_write_barrier();
             cb_pop_front(cb_gegr, MAXBLK_G);
         }
 
         // Drain order mirrors the compute kernel's push order: dv (per V block), dq, dbeta, dk, dg.
-        cb_wait_front(cb_gegr, MAXBLK_G);
-        write_flat_block(dq_acc, get_read_ptr(cb_gegr), plane, tt0, gHK * Kt, hk, Kt, 0, Kt);
+        cb_wait_front(cb_dqk, DQK_BLK);
+        write_flat_block(dq_acc, get_read_ptr(cb_dqk), plane, tt0, gHK * Kt, hk, Kt, 0, Kt, dqk_tile);
         noc_async_write_barrier();
-        cb_pop_front(cb_gegr, MAXBLK_G);
+        cb_pop_front(cb_dqk, DQK_BLK);
 
         cb_wait_front(cb_egr, MAXBLK);
         scatter_scalars(db_acc, get_read_ptr(cb_egr), wstage, b, t0, h);
         cb_pop_front(cb_egr, MAXBLK);
 
-        cb_wait_front(cb_gegr, MAXBLK_G);
-        write_flat_block(dk_acc, get_read_ptr(cb_gegr), plane, tt0, gHK * Kt, hk, Kt, 0, Kt);
+        cb_wait_front(cb_dqk, DQK_BLK);
+        write_flat_block(dk_acc, get_read_ptr(cb_dqk), plane, tt0, gHK * Kt, hk, Kt, 0, Kt, dqk_tile);
         noc_async_write_barrier();
-        cb_pop_front(cb_gegr, MAXBLK_G);
+        cb_pop_front(cb_dqk, DQK_BLK);
 
         cb_wait_front(cb_egr, MAXBLK);
         scatter_scalars(dg_acc, get_read_ptr(cb_egr), wstage, b, t0, h);

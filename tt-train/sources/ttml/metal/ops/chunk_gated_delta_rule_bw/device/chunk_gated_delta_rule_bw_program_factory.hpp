@@ -23,6 +23,12 @@ struct Geometry {
     // Tile-index bases of the per-item blocks inside the f32 scratch tensor.
     uint32_t sc_kcd{}, sc_p{}, sc_vec{}, sc_u{}, sc_c{}, sc_ds{}, sc_dvnew{};
     uint32_t scratch_tiles{};
+
+    // With G > 1 the dq / dk planes are FLOAT32, so the G per-value-head contributions are summed before the one
+    // rounding to q's dtype.
+    bool dqk_f32() const {
+        return G > 1U;
+    }
 };
 
 Geometry make_geometry(const operation_attributes_t& args, const tensor_args_t& tensor_args);
