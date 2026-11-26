@@ -959,3 +959,57 @@ def test_query_rows(mesh_device, case):
         f"{words} of {got[(False, 'tree')]['word'].numel()} words of the top-2048 differ ({valid} valid picks)"
     )
     assert differ == 0 and words == 0, (case, differ, words)
+
+
+@one_chip
+@pytest.mark.parametrize("case", ["u8-r4096-random-ragged", "u8-r32768-random-agentx", "u1-r32768-checkpoint-full"])
+@pytest.mark.parametrize("centred", [False, True], ids=["plain", "centred"])
+def test_fast_setup(mesh_device, case, centred):
+    """ScanConfig(fast_setup=True) (scan_reader.cpp under HY4_SCAN_FAST_SETUP: the query and the zeros of the mask
+    and centre tiles read with the step page; data movement only): the same inputs through both forms in one
+    process, twice each (the second run finds the buffers as the first left them): the score tiles and the chip's
+    top-2048 bit-equal; then the scan alone as a trace, both forms, 8 calls a trace."""
+    users, rows, kind, ctx_kind = CASES[case]
+    if isc.is_mock():
+        for fast in (False, True):
+            zeros = isc.keys_to_device(mesh_device, torch.zeros(users * SLOTS_PER_USER, rows, isc.KEY_DIM))
+            build(mesh_device, users, rows, "tree", zeros, fast_setup=fast).compile()
+        return
+    keys, q, w = (random_case if kind == "random" else checkpoint_case)(users, rows, seed=len(case) + rows)
+    contexts = contexts_for(users, rows, ctx_kind)
+    keys_tensor = isc.keys_to_device(mesh_device, keys)
+    visible = torch.stack(
+        [torch.arange(rows) < isc.visible_rows(c, CHIP, NUM_CHIPS, CHIP_BLOCK, rows) for c in contexts]
+    )
+    qt, s = isc.device_query(q, w)
+    centres = torch.full((users,), 0.25 if centred else 0.0)
+    got, us = {}, {}
+    for fast in (False, True):
+        for mode in ("scores", "tree"):
+            scan = build(mesh_device, users, rows, mode, keys_tensor, fast_setup=fast)
+            assert scan.cfg.fast_setup == fast
+            scan.set_query(qt, s)
+            scan.set_contexts(contexts, centres)
+            for run in range(2):
+                scan()
+                ttnn.synchronize_device(mesh_device)
+                got[(fast, mode, run)] = scan.read_scores() if mode == "scores" else scan.read()["word"]
+            if mode == "tree":
+                us[fast] = 1e3 * tracing.traced_ms(mesh_device, lambda: scan(), calls=8)["replay_ms"]
+                ttnn.synchronize_device(mesh_device)
+                got[(fast, mode, 2)] = scan.read()["word"]
+    bits = lambda t: t.bfloat16().view(torch.int16)
+    differ = sum(
+        int((bits(got[(False, "scores", 0)]) != bits(got[(fast, "scores", run)]))[visible].sum())
+        for fast in (False, True)
+        for run in (0, 1)
+    )
+    words = sum(
+        int((got[(False, "tree", 0)] != got[(fast, "tree", run)]).sum()) for fast in (False, True) for run in (0, 1, 2)
+    )
+    logger.info(
+        f"HY4_SCAN {case} {'centred' if centred else 'plain'} fast setup against the default reader: {differ} visible "
+        f"scores differ in their BF16 bits, {words} words of the top-2048 differ (two runs and a traced one of each "
+        f"form); the scan alone, 8 calls a trace: {us[False]:.1f} us default, {us[True]:.1f} us fast setup"
+    )
+    assert differ == 0 and words == 0, (case, differ, words)
