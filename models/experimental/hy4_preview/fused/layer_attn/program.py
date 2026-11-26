@@ -839,6 +839,7 @@ class AttnLayer:
         self.sink_peer = None
         self.cache_layer = 0
         self.kv_norm = self.cs = self.positions = self.frames = None
+        self.range_start = self.sel_counts = None  # (set_ranges / set_sel_counts)
         self.kv_norm_eps = 1e-6
         if append is not None:
             dram = lambda shape, dtype, layout: ttnn.from_torch(
@@ -1122,6 +1123,42 @@ class AttnLayer:
         self._programs = {}
         if self.append is not None:
             self.set_frames()
+
+    def page16(self, values=None):
+        """A DRAM tensor of one page of 16 uint32 on every chip (the form of the positions page): for set_ranges'
+        starts and set_sel_counts' counts. values: 8 or 16 ints, or per chip a list of them (default zeros)."""
+        if values is None:
+            values = [0] * 16
+        chips = int(self.mesh.shape[0]) * int(self.mesh.shape[1])
+        per_chip = values if isinstance(values[0], (list, tuple)) else [values] * chips
+        shards = []
+        for v in per_chip:
+            page = torch.zeros(16, dtype=torch.int64)
+            page[: len(v)] = torch.as_tensor(list(v), dtype=torch.int64)
+            page = torch.where(page >= 1 << 31, page - (1 << 32), page).to(torch.int32).reshape(1, 1, 1, 16)
+            shards.append(ttnn.from_torch(page, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT))
+        return ttnn.to_device(
+            ttnn.from_host_shards(shards, self.mesh.shape), self.mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG
+        )
+
+    def set_ranges(self, starts):
+        """The RANGE form of the selection for the P2 descriptors built from here on (sparse_mla attend_program
+        ranges=): token row u attends to the newest positions [max(start_u, top_u + 1 - 2048), top_u] of its
+        conversation; top_u is its own position, word u of ``self.positions`` AS IT IS WHEN THE DESCRIPTOR IS BUILT
+        (the appends' page: 0xFFFFFFFF an idle row; give a layer its own positions tensor by setting the attribute
+        before p2), start_u word u of ``starts`` (page16: the first position the layer has an entry for, written
+        when a row is bound). The selection table is then not read in P2 (set_cache's ``sel`` only gives the
+        accessors their arguments). None: the table form again. Like ``sel`` this is not a LayerSet field: whoever
+        builds a layer's P2 sets it before."""
+        self.range_start, self.sel_counts = starts, None
+        self._programs = {k: v for k, v in self._programs.items() if k[0] != "p2"}
+
+    def set_sel_counts(self, counts):
+        """The count row of the selection from a page of its own (page16: word u = token row u's count on the chip)
+        instead of row 0 of the table; the id rows stay the table's (e.g. a static identity table for contexts below
+        the top-k, of which only the counts move). None: the table's row 0 again."""
+        self.sel_counts, self.range_start = counts, None
+        self._programs = {k: v for k, v in self._programs.items() if k[0] != "p2"}
 
     def set_sink(self, sink, new=False):
         """sink [64]: the layer's per-head sink logit. The merge cores of a chip get the peer of the chip's head
@@ -1923,7 +1960,16 @@ class AttnLayer:
             # (the grant word: an attention core's word 7, which has no other use there)
             push=self.aword(W_COLMASK) if push and stage == "all" else None,
         )
-        d = sm.attend_program(self.kv, self.sel, self.q, self.out, self.cache_layer, layer_io=lio, chip=chip)
+        dev_addr = lambda tensor: ttnn.get_device_tensors(tensor)[chip].buffer_address()
+        ranges = counts = None
+        if self.range_start is not None:  # the range form of the selection (set_ranges)
+            assert self.positions is not None, "the range form takes a row's own position from the appends' page"
+            ranges = (dev_addr(self.positions), dev_addr(self.range_start), chip)
+        elif self.sel_counts is not None:  # the count row from a page of its own (set_sel_counts)
+            counts = dev_addr(self.sel_counts)
+        d = sm.attend_program(
+            self.kv, self.sel, self.q, self.out, self.cache_layer, layer_io=lio, chip=chip, ranges=ranges, counts=counts
+        )
         desc.kernels = list(desc.kernels) + list(d.kernels)
         desc.cbs = list(desc.cbs) + list(d.cbs)
         # relays on the landing cores

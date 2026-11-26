@@ -63,12 +63,59 @@ inline __attribute__((always_inline)) void apply_row_mask(uint32_t* counts) {
 }
 
 #endif
+#ifdef SM_RANGES
+// SM_RANGES = the index, in the kernel's common runtime arguments, of three words: the address of the positions page
+// (one DRAM page of 16 words: the token rows' own positions, 0xFFFFFFFF an idle row), the address of the starts
+// page (16 words: the first position the layer has an entry for, per token row) and this chip's index. The rows a
+// token row attends to on this chip are then sm::row_range (sm_common.hpp): nothing is read from the selection
+// table. `scratch`: 64 bytes of L1. Every kernel of the op computes the same counts from the same two pages.
+template <uint32_t USERS>
+inline __attribute__((always_inline)) void read_ranges(uint32_t scratch, uint32_t* counts, uint32_t* firsts) {
+    static_assert(USERS <= 8, "the range form reads its two pages of 8 words into 64 bytes");
+    volatile tt_l1_ptr uint32_t* page = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch);
+    noc_async_read(
+        get_noc_addr_from_bank_id<true>(0, get_common_arg_val<uint32_t>(SM_RANGES)), scratch, USERS * sizeof(uint32_t));
+    noc_async_read(
+        get_noc_addr_from_bank_id<true>(0, get_common_arg_val<uint32_t>(SM_RANGES + 1)),
+        scratch + 32,
+        USERS * sizeof(uint32_t));
+    noc_async_read_barrier();
+    invalidate_l1_cache();
+    const uint32_t chip = get_common_arg_val<uint32_t>(SM_RANGES + 2);
+    for (uint32_t u = 0; u < USERS; ++u) {
+        const Range r = row_range(page[u], page[8 + u], chip, COUNT_CAP);
+        counts[u] = clamp_count(r.n);
+        if (firsts != nullptr) {
+            firsts[u] = r.first;
+        }
+    }
+#ifdef SM_MASK
+    apply_row_mask<USERS>(counts);
+#endif
+}
+#endif
+
 // The per-user valid counts, row 0 of the selection table, through `scratch_cb` (one page, never pushed).
+// (SM_RANGES: the counts of the range form; SM_COUNTS = the index, in the common runtime arguments, of the address
+// of a count page of its own, one DRAM page of 16 words, read instead of the table's row 0.)
 template <uint32_t USERS, typename Accessor>
 inline __attribute__((always_inline)) void read_counts(const Accessor& sel, uint32_t scratch_cb, uint32_t* counts) {
     cb_reserve_back(scratch_cb, 1);
     volatile tt_l1_ptr uint32_t* hdr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(scratch_cb));
+#ifdef SM_RANGES
+    (void)sel;
+    read_ranges<USERS>(reinterpret_cast<uint32_t>(hdr), counts, nullptr);
+    return;
+#endif
+#ifdef SM_COUNTS
+    (void)sel;
+    noc_async_read(
+        get_noc_addr_from_bank_id<true>(0, get_common_arg_val<uint32_t>(SM_COUNTS)),
+        reinterpret_cast<uint32_t>(hdr),
+        USERS * sizeof(uint32_t));
+#else
     noc_async_read(sel.get_noc_addr(0), reinterpret_cast<uint32_t>(hdr), USERS * sizeof(uint32_t));
+#endif
     noc_async_read_barrier();
     for (uint32_t u = 0; u < USERS; ++u) {
         counts[u] = clamp_count(hdr[u]);

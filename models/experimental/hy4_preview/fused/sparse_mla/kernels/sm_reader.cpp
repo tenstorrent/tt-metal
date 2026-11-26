@@ -88,19 +88,39 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* header = ids + 2 * CHUNK;
     const bool early = block < USERS;
 
+    static_assert(get_named_compile_time_arg_val("topk") == sm::COUNT_CAP);
+    uint32_t counts[sm::MAX_USERS];
+#ifdef SM_RANGES
+    // The range form (sm_dm.hpp read_ranges): a row's ids on this chip are first .. first + n - 1, computed from the
+    // positions page and the starts page; the selection table is not read.
+    (void)sel;
+    (void)early;
+    (void)header;
+    (void)early_ids;
+    uint32_t firsts[sm::MAX_USERS];
+    static_assert(CHUNK * sizeof(uint32_t) >= 64, "the scratch page's id part holds the two pages of the range form");
+    sm::read_ranges<USERS>(reinterpret_cast<uint32_t>(ids), counts, firsts);
+#else
+#ifdef SM_COUNTS
+    // (the count row from a page of its own, the id rows from the table)
+    noc_async_read(
+        get_noc_addr_from_bank_id<true>(0, get_common_arg_val<uint32_t>(SM_COUNTS)),
+        reinterpret_cast<uint32_t>(header),
+        USERS * sizeof(uint32_t));
+#else
     noc_async_read(sel.get_noc_addr(0), reinterpret_cast<uint32_t>(header), USERS * sizeof(uint32_t));
+#endif
     if (early) {
         noc_async_read(sel.get_noc_addr(1 + block), reinterpret_cast<uint32_t>(early_ids), CHUNK * sizeof(uint32_t));
     }
     noc_async_read_barrier();
     // (clamped to the table's capacity like every other reader of the count row: sm_dm.hpp COUNT_CAP)
-    static_assert(get_named_compile_time_arg_val("topk") == sm::COUNT_CAP);
-    uint32_t counts[sm::MAX_USERS];
     for (uint32_t u = 0; u < USERS; ++u) {
         counts[u] = sm::clamp_count(header[u]);
     }
 #ifdef SM_MASK
     sm::apply_row_mask<USERS>(counts);
+#endif
 #endif
 
     sm::for_each_chunk<USERS, GROUPS, CHUNK>(counts, block, [&](uint32_t u, uint32_t c, uint32_t valid) {
@@ -108,6 +128,10 @@ void kernel_main() {
         if (own == 0) {
             return;
         }
+#ifdef SM_RANGES
+        const uint32_t id0 = firsts[u] + c * CHUNK;  // the chunk's first stripe row
+#define SM_ROW_ID(i) (id0 + (i))
+#else
         volatile tt_l1_ptr uint32_t* idx = early_ids;
         if (!(early && u == block && c == 0)) {
             idx = ids;
@@ -117,6 +141,8 @@ void kernel_main() {
                 valid * sizeof(uint32_t));
             noc_async_read_barrier();
         }
+#define SM_ROW_ID(i) (idx[(i)])
+#endif
 #ifndef SM_READ_ONLY
         cb_reserve_back(cb_ctrl, 1);
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_ctrl))[0] = own;
@@ -137,12 +163,12 @@ void kernel_main() {
             const uint32_t dst = get_write_ptr(cb_rows);
             for (uint32_t r = 0; r < rows; ++r) {
 #ifndef SM_FRAMES
-                const uint32_t page = page_base + idx[first + r];
+                const uint32_t page = page_base + SM_ROW_ID(first + r);
                 const uint64_t src = get_noc_addr_from_bank_id<true>(
                     sm::kv_row_bank<BANKS, SHARD_ROWS>(page),
                     kv_addr + sm::kv_row_offset<BANKS, SHARD_ROWS>(page, STRIDE));
 #else
-                const kv_frames::Loc at = kv_frames::locate(frame_table, frame_layer_bytes, idx[first + r], STRIDE);
+                const kv_frames::Loc at = kv_frames::locate(frame_table, frame_layer_bytes, SM_ROW_ID(first + r), STRIDE);
                 const uint64_t src = get_noc_addr_from_bank_id<true>(at.bank, kv_addr + at.offset);
 #endif
                 noc_async_read_one_packet(src, dst + r * STRIDE, STRIDE);

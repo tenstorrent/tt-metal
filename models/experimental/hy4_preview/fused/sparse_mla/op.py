@@ -355,7 +355,19 @@ class SparseMla:
             else []
         )
 
-    def _reader_kernels(self, kv, sel, layer, fidelity=ttnn.MathFidelity.LoFi, defines=()):
+    @staticmethod
+    def _selection_form(ranges, counts, at):
+        """(defines, extra common runtime arguments) of a kernel whose common arguments end at index ``at``: the
+        range form (ranges = (positions page address, starts page address, chip index): kernels/sm_dm.hpp
+        SM_RANGES) or the count page of its own (counts = its address: SM_COUNTS), or neither."""
+        assert ranges is None or counts is None
+        if ranges is not None:
+            return [("SM_RANGES", f"{at}u")], [int(v) for v in ranges]
+        if counts is not None:
+            return [("SM_COUNTS", f"{at}u")], [int(counts)]
+        return [], []
+
+    def _reader_kernels(self, kv, sel, layer, fidelity=ttnn.MathFidelity.LoFi, defines=(), ranges=None, counts=None):
         """The row reader and the converter on every reader core. ``fidelity`` is the converter's scale multiply:
         a power-of-two scale times a 4-bit significand is exact at any fidelity (tests/test_read_rows.py)."""
         named = self._reader_named()
@@ -364,14 +376,15 @@ class SparseMla:
         modes = [_pd.UnpackToDestMode.Default] * 64
         modes[R_ROWS] = _pd.UnpackToDestMode.UnpackToDestFp32  # FP8 unpacks into a 32-bit DEST
         compute.unpack_to_dest_mode = _pd.VectorUnpackToDestMode(modes)
+        form_defines, form_args = self._selection_form(ranges, counts, 3)
         return [
             ttnn.KernelDescriptor(
                 kernel_source=KERNEL_DIR + "sm_reader.cpp",
                 core_ranges=self.readers,
                 compile_time_args=list(ttnn.TensorAccessorArgs(sel).get_compile_time_args()),
                 named_compile_time_args=named,
-                defines=list(defines) + ([("SM_FRAMES", "1")] if self.geometry is not None else []),
-                common_runtime_args=[kv.buffer_address(), sel.buffer_address(), layer],
+                defines=list(defines) + ([("SM_FRAMES", "1")] if self.geometry is not None else []) + form_defines,
+                common_runtime_args=[kv.buffer_address(), sel.buffer_address(), layer] + form_args,
                 config=_dm(ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.NOC_1),
                 **({"compiler_include_paths": [KV_STORE_KERNELS]} if self.geometry is not None else {}),
             ),
@@ -463,8 +476,18 @@ class SparseMla:
         nop: bool = False,
         layer_io: LayerIo = None,
         chip=None,
+        ranges=None,
+        counts=None,
     ):
-        """q:   [1, 1, users * head_groups, q_page_values] BF16 ROW_MAJOR; page (u, g) = the absorbed queries of
+        """ranges (default None: the selection table as it is): (positions page address, starts page address, chip
+        index): the RANGE form of the selection. A token row attends to the newest positions [max(start, top + 1 -
+        topk), top] of its conversation, top = its own position (word u of the positions page: one DRAM page of 16
+        uint32, 0xFFFFFFFF an idle row), start = word u of the starts page (the first position the layer has an
+        entry for); every kernel computes the chip's first stripe row and count from the two pages
+        (kernels/sm_common.hpp row_range) and ``sel`` is not read (it only gives the accessor its arguments).
+        counts (default None): the address of a count page of its own (one DRAM page of 16 uint32) read instead of
+        the table's row 0; the id rows come from ``sel``.
+        q:   [1, 1, users * head_groups, q_page_values] BF16 ROW_MAJOR; page (u, g) = the absorbed queries of
                 head group g of user u as DHt [8, 32] tiles (queries_to_pages).
         out: [1, 1, users * head_groups, out_page_values] BF16 ROW_MAJOR; page (u, g) = the partial of user u,
                 heads 8g .. 8g + 7 (pages_to_partials).
@@ -652,14 +675,19 @@ class SparseMla:
                 assert not layer_rows and len(layer_io.merge_cores) == cfg.groups, "the pair pieces: 8 token rows"
                 io_defines += [("SM_LAYER_X4Q", "1")]
                 io_rt += [layer_io.x4q[0]] + layer_io.x4q[1]
-        kernels = self._reader_kernels(kv, sel, layer, fidelity=convert_fidelity, defines=defines) + [
+        k_defines, k_args = self._selection_form(ranges, counts, 1 + len(self.coords))
+        io_form_defines, io_form_args = self._selection_form(ranges, counts, len(io_rt))
+        io_defines, io_rt = io_defines + io_form_defines, io_rt + io_form_args
+        kernels = self._reader_kernels(
+            kv, sel, layer, fidelity=convert_fidelity, defines=defines, ranges=ranges, counts=counts
+        ) + [
             ttnn.KernelDescriptor(
                 kernel_source=KERNEL_DIR + "sm_mcast.cpp",
                 core_ranges=self.readers,
                 compile_time_args=sel_ct,
                 named_compile_time_args=named_r,
-                defines=list(defines) + self.mcast_defines,
-                common_runtime_args=[sel.buffer_address()] + self.coords,
+                defines=list(defines) + self.mcast_defines + k_defines,
+                common_runtime_args=[sel.buffer_address()] + self.coords + k_args,
                 config=_dm(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.NOC_0),
             ),
             *[
@@ -676,12 +704,13 @@ class SparseMla:
                         compile_time_args=sel_ct,
                         named_compile_time_args=named_a,
                         defines=defines
+                        + k_defines
                         + (
                             [("SM_STAMP", f"{layer_io.stamps}u")]
                             if layer_io is not None and layer_io.stamps is not None
                             else []
                         ),
-                        common_runtime_args=[sel.buffer_address()] + self.coords,
+                        common_runtime_args=[sel.buffer_address()] + self.coords + k_args,
                         config=_dm(ttnn.DataMovementProcessor.RISCV_0, k_noc),
                     ),
                     ttnn.KernelDescriptor(
