@@ -133,6 +133,16 @@ class DeviceFormats(SelMTP):
     # times the row's scalar r = rsqrt(mean(h^2) + eps), added in fp32 on the root
     input_form = "x"
     r_const = None
+    r_steps = None
+    depth_now = 0  # 0: the first pass; j: draft step j
+
+    def fill(self, *args, **kw):
+        self.depth_now = 0
+        return super().fill(*args, **kw)
+
+    def step(self, *args, **kw):
+        self.depth_now += 1
+        return super().step(*args, **kw)
 
     def project(self, hidden, embeds, positions):
         if self.input_form == "x":
@@ -146,8 +156,10 @@ class DeviceFormats(SelMTP):
         r = torch.rsqrt(h.pow(2).mean(-1, keepdim=True) + eps)
         if self.input_form == "table-const":
             # ONE scalar for every row in place of the row's 1 / RMS (r_const: the mean over the recordings' rows):
-            # the device then needs no per-row statistic, the scalar is folded into H'
-            r = torch.full_like(r, self.r_const)
+            # the device then needs no per-row statistic, the scalar is folded into H'. r_steps: the scalars of the
+            # draft steps (their hidden is the layer's own output, whose RMS is another), by step
+            c = self.r_const if not self.depth_now or self.r_steps is None else self.r_steps[self.depth_now - 1]
+            r = torch.full_like(r, c)
         return table + r * self.bf16(F.linear(h, self.eh_proj[:, C:] * self.hnorm))
 
     def latent(self, x, positions):
@@ -223,6 +235,12 @@ def main():
     ap.add_argument("--threads", type=int, default=16)
     ap.add_argument("--formats", default="fp32", choices=("fp32", "device", "device-table", "device-table-const"))
     ap.add_argument("--compare", default=None, help="a directory of fp32 files: the drafts of this run against them")
+    ap.add_argument(
+        "--step-scalars",
+        default=None,
+        help="device-table-const: the constant scalars of draft steps 1, 2 (a,b), or 'auto': the mean 1 / RMS of the "
+        "fp32 files' step outputs (--compare); default: the first pass's constant at every step",
+    )
     ap.add_argument("recordings", nargs="+", help="<name>=<seq.pt>")
     args = ap.parse_args()
     torch.set_num_threads(args.threads)
@@ -243,6 +261,17 @@ def main():
                 f"std {float(rs.std()):.5f}, min {float(rs.min()):.5f}, max {float(rs.max()):.5f}; the mean is used for every row",
                 flush=True,
             )
+            if args.step_scalars == "auto":
+                outs = [
+                    torch.load(os.path.join(args.compare, f"{item.split('=', 1)[0]}.pt"), weights_only=False)["step_out"]
+                    for item in args.recordings
+                ]
+                rs = torch.cat([torch.rsqrt(o.float().pow(2).mean(-1) + layer.cfg.norm_eps) for o in outs], dim=1)
+                layer.r_steps = [float(v) for v in rs.mean(1)[: args.depth - 1]]
+            elif args.step_scalars:
+                layer.r_steps = [float(v) for v in args.step_scalars.split(",")]
+            if layer.r_steps is not None:
+                print(f"HY4_G50D control: the draft steps' scalars {[round(v, 4) for v in layer.r_steps]}", flush=True)
         t1 = time.perf_counter()
         layer.convert_experts(args.threads)
         print(f"HY4_G50D control: the experts as BFP4 terms in {time.perf_counter() - t1:.0f} s", flush=True)

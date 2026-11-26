@@ -96,6 +96,10 @@ def hidden_program(device, weights: torch.Tensor, fmt="bfp8", terms=1, **kw):
 # ---------------------------------------------------------------------------------------------------------------
 R_CONST = 1.997  # the mean 1 / RMS of the final normed hidden over the recordings' 6,802 rows (std 0.32): the first
 # form's scalar for every row (host control: A_1 0.863 against 0.872 with the row's own)
+# the draft steps' scalars: a step's hidden is the layer's OWN output (its final_layernorm's), whose 1 / RMS is another:
+# the means over the recordings' 1,012 anchors, step 1 and step 2 (host control g50d_mtp_control_const_steps: A_2 /
+# A_3 1.585 / 2.171 with them, 1.575 / 2.122 with R_CONST at every step, 1.606 / 2.197 with the row's own scalar)
+R_STEPS = (1.574, 1.420)
 TABLE_FILE = "mtp_token_table_bf16.pt"
 
 
@@ -130,9 +134,22 @@ class DeviceBlockInput:
                                  again, which changes nothing, then every chip's partial summed to the root): F =
                                  r (h H'^T) on the root's site cores
     The MTP layer's P1 with post=True then adds F: stream 0 = T[token] + r (h H'^T), the block input.
-    No kernel of its own."""
+    No kernel of its own.
 
-    def __init__(self, model, parts: Parts, table: torch.Tensor, fmt="bfp8", scale=R_CONST, fidelity="recommended"):
+    A DRAFT STEP's block input is the same four programs behind the draft head (``launch_step(i, ids)``): the ids
+    the draft head before it wrote, no forced tokens, the hub's x what that head broadcast (the layer's own
+    output), and the step's own scalar (``step_scales``: a parameter page a step, R_STEPS)."""
+
+    def __init__(
+        self,
+        model,
+        parts: Parts,
+        table: torch.Tensor,
+        fmt="bfp8",
+        scale=R_CONST,
+        fidelity="recommended",
+        step_scales=R_STEPS,
+    ):
         import ttnn
         from models.experimental.hy4_preview.fused.ihc_site import layout as ihc_layout
         from models.experimental.hy4_preview.fused.layer_common import transport as tp
@@ -169,19 +186,25 @@ class DeviceBlockInput:
 
         hub = tuple(st.hub)
         tiles, tile_bytes = COLUMNS // L.TILE, 2 * L.TILE * ROWS
-        self.meta = tp.core_buffer(mesh, [hub], 2 * L.META_IN_WORDS, ttnn.uint16, width=L.META_IN_WORDS)
+        def page(value):  # a parameter page: the rows' scalar
+            meta = tp.core_buffer(mesh, [hub], 2 * L.META_IN_WORDS, ttnn.uint16, width=L.META_IN_WORDS)
+            words = L.meta_words(scale=torch.full((ROWS,), float(value)))
+            ttnn.copy_host_to_device_tensor(
+                ttnn.from_torch(
+                    words.reshape(1, -1),
+                    dtype=ttnn.uint16,
+                    layout=ttnn.ROW_MAJOR_LAYOUT,
+                    mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+                ),
+                meta,
+            )
+            return meta
+
+        self.meta = page(scale)
+        self.step_scales = tuple(float(v) for v in step_scales)
+        self.step_metas = [page(v) for v in self.step_scales]
         self.stat = tp.core_buffer(mesh, [hub], 2 * tile_bytes, ttnn.float32, width=256)
         self.status = tp.core_buffer(mesh, [hub], 4 * P.STATUS_WORDS, ttnn.uint32, width=16)
-        words = L.meta_words(scale=torch.full((ROWS,), float(scale)))
-        ttnn.copy_host_to_device_tensor(
-            ttnn.from_torch(
-                words.reshape(1, -1),
-                dtype=ttnn.uint16,
-                layout=ttnn.ROW_MAJOR_LAYOUT,
-                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
-            ),
-            self.meta,
-        )
         grid = mesh.compute_with_storage_grid_size()
         units = hidden_units(parts.hidden_weights(0))
         # the units' cores: the grid's cores column by column from the far side of the hub's column (any cores do: the
@@ -213,15 +236,21 @@ class DeviceBlockInput:
             weights=P.mesh_stream(mesh, shards),
             fidelity=fidelity,
         )
-        proj = ttnn.MeshProgramDescriptor()
-        io = None
         rows, cols = tuple(mesh.shape)
-        for c in range(chips):  # the chip's columns of h: tiles 6 c .. 6 c + 5 of the hub's x range
-            self.op.hub_addr["x"] = x_base + c * tiles * tile_bytes
-            desc, io = self.op.descriptor()
-            coord = ttnn.MeshCoordinate(c // cols, c % cols)
-            proj[ttnn.MeshCoordinateRange(coord, coord)] = desc
-        self.proj = (list(io) + [st.a.arena, self.meta, self.stat, self.status], proj)
+
+        def hidden(meta):  # the 32 chips' programs with the parameter page ``meta``
+            proj = ttnn.MeshProgramDescriptor()
+            io = None
+            self.op.hub_addr["meta"] = tp.address(meta)
+            for c in range(chips):  # the chip's columns of h: tiles 6 c .. 6 c + 5 of the hub's x range
+                self.op.hub_addr["x"] = x_base + c * tiles * tile_bytes
+                desc, io = self.op.descriptor()
+                coord = ttnn.MeshCoordinate(c // cols, c % cols)
+                proj[ttnn.MeshCoordinateRange(coord, coord)] = desc
+            return (list(io) + [st.a.arena, meta, self.stat, self.status], proj)
+
+        self.proj = hidden(self.meta)
+        self.step_projs = [hidden(m) for m in self.step_metas]
         self.out_address = st.a.at(HUB_OUT)
         # 4. the gather: the transport alone (Transport.xfer_program's body, with the root's source an address: the
         # hub's own x range)
@@ -278,6 +307,14 @@ class DeviceBlockInput:
 
         self.tin.launch(ids, self.force)
         Stack.launch([("post", *self.post), ("hidden", *self.proj), ("gather", *self.gather)])
+
+    def launch_step(self, step: int, ids) -> None:
+        """Queue draft step ``step``'s (0: the first step behind the fill) four programs. ids: the id tensor the
+        draft head before it wrote."""
+        from models.experimental.hy4_preview.fused.model.program import Stack
+
+        self.tin.launch(ids)
+        Stack.launch([("post", *self.post), ("hidden", *self.step_projs[step]), ("gather", *self.gather)])
 
     def read_status(self) -> dict:
         """What is not at rest behind a pass: the units' status words of every chip (empty: at rest)."""

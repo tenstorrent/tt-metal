@@ -65,7 +65,12 @@ def spec_pass_device(blocks, model, layout, convs, limits=None, stop=(), want_lo
     the pass's inputs (and, for rows whose next token is forced, that token for the fill), launches ONE pass and
     reads two id tensors: the verify's and the drafts'. Returns (plan, ids, logits or None, {group: Verdict},
     drafts). clock: a dict that receives the host's seconds by part (plan, forced tokens, the pass with its input
-    writes and the id read, the drafts' read, the walk)."""
+    writes and the id read, the drafts' read, the walk).
+
+    A model with draft steps (set_draft_input(block, steps=)): the LAST row of every block behind which no forced
+    token is left runs them (the host writes the steps' positions, RoPE and selection tables before the pass); when every
+    draft of the block was right that row is the anchor, and the steps' ids there are the conversation's drafts
+    2, .. of the next block. Otherwise the next block has the fill's draft alone."""
     import time
 
     t = [time.perf_counter()]
@@ -85,15 +90,31 @@ def spec_pass_device(blocks, model, layout, convs, limits=None, stop=(), want_lo
                 forced[first + j] = ahead[j]
     model.draft_block.set_forced(forced)
     lap("forced tokens")
+    steps = len(getattr(model, "draft_steps", ()))
+    if steps:
+        tops = {}
+        for g, (first, n) in plan.blocks.items():
+            if len(convs[g].forced) <= n:  # (no forced token is left behind the pass: the next block takes drafts)
+                tops[first + n - 1] = plan.rows[first + n - 1].position
+        model.set_step_rows(tops)
+        lap("draft steps: positions, RoPE, selection tables")
     out = blocks.step(plan, want_logits=want_logits)
     ids, logits = out if want_logits else (out, None)
     lap("the pass: its input writes, the replay, the id read")
     drafts = model.read_drafts()
+    chain = model.read_draft_steps() if steps else []
     lap("drafts read")
     verdicts = P.verify_pass(plan, convs, ids, limits, stop)
     for g, v in verdicts.items():
-        conv, (first, _) = convs[g], plan.blocks[g]
+        conv, (first, n) = convs[g], plan.blocks[g]
         if v.fill and not conv.forced and not v.stopped:
-            conv.drafts = (int(drafts[first + v.fill[-1][0]]),)
+            row = first + v.fill[-1][0]
+            mine = [int(drafts[row])]
+            if row == first + n - 1:  # the anchor is the block's last row: its chain is the conversation's
+                for ids_i in chain:
+                    if ids_i[row] is None:
+                        break
+                    mine.append(int(ids_i[row]))
+            conv.drafts = tuple(mine)
     lap("accept walk")
     return plan, ids, logits, verdicts, drafts

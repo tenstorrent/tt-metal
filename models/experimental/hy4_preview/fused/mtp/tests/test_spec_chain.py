@@ -18,6 +18,11 @@ verify pass and the draft pass on the device (each its trace, 20 replays back to
     rarely right, the chain's mechanics are what is tested; 78: the figure)   HY4_SPEC_SPLIT (tp8g4)
     HY4_SPEC_PROMPT (0: each recording's own prompt + 8 tokens of its answer; n: the first n tokens of each)
     HY4_SPEC_GEN (48)   HY4_MTP_REC   HY4_MTP_STREAMS
+    HY4_SPEC_INPUT=device   the block input on the device, the draft inside the pass's trace
+    HY4_SPEC_STEPS (0; 1, 2: with INPUT=device)   draft steps in the trace, the device's own draft ids fed back: the
+          last row of each block runs them, and when every draft of the block was right the next block has 1 + STEPS
+          drafts.   HY4_SPEC_WIDTH (2; up to 4)   rows a conversation's group has in the speculative run: 8 / WIDTH
+          conversations at a time (the recordings in rounds of that many)
 Lines start with HY4_G50D.
 """
 
@@ -51,6 +56,15 @@ OWN_TABLE = os.environ.get("HY4_SPEC_OWN_TABLE", "0") == "1"
 # .set_draft_input: no host between verify and draft); "host" (default): the host as the relay
 INPUT = os.environ.get("HY4_SPEC_INPUT", "host")
 WEIGHTS = os.environ.get("HY4_MTP_TABLE_DIR", "/mnt/data/zni/hy4/kernel/weights/mtp")
+STEPS = int(os.environ.get("HY4_SPEC_STEPS", "0"))
+# the fp32 reference's drafts of the recordings (host_reference.py's files): the device's drafts are compared with them
+# at every anchor up to which the device's tokens are the recording's
+REF = os.environ.get("HY4_SPEC_REF", "/mnt/data/zni/hy4/kernel/goal50/draft/ref")
+WIDTH = int(os.environ.get("HY4_SPEC_WIDTH", "2"))
+# "blocks": once a round's prompts are through, its passes go through the serving loop's call
+# (DecodeModel.decode_blocks with fused/serve/engine.py Block objects) instead of spec_loop.spec_pass_device
+API = os.environ.get("HY4_SPEC_API", "loop")
+assert STEPS == 0 or INPUT == "device", "draft steps run in the pass's trace: HY4_SPEC_INPUT=device"
 REPLAYS = 20
 TRACE_REGION = 64 << 20
 galaxy = pytest.mark.parametrize(
@@ -76,23 +90,55 @@ def prompts():
     return out
 
 
-def run(blocks, model, block_input, seqs, slots, drafting, label):
-    """The conversations as groups of 2 rows on ``slots``. drafting: the draft pass after every verify pass.
+def blocks_pass(model, layout, convs, limits):
+    """spec_loop.spec_pass_device's pass through DecodeModel.decode_blocks (no conversation has a forced token
+    left). The call's results are checked against plan.verify's walk of the same ids, which also moves the
+    conversations on; the drafts handed on are the call's."""
+    from models.experimental.hy4_preview.fused.serve.engine import Block, BlockResult
+
+    plan = P.plan_pass(layout, convs)
+    blocks, groups = [], []
+    for g, (first, n) in plan.blocks.items():
+        c = convs[g]
+        assert not c.forced
+        blocks.append(Block(tuple(range(first, first + n)), c.token, c.position, tuple(c.drafts[: n - 1]), layout.widths[g] - 1))
+        groups.append(g)
+    results = [BlockResult(*r) for r in model.decode_blocks(blocks)]
+    ids = list(model._last)
+    verdicts = P.verify_pass(plan, convs, ids, limits)
+    for g, b, r in zip(groups, blocks, results):
+        v = verdicts[g]
+        assert r.accepted == v.accepted and (v.stopped or r.tokens == v.tokens), (g, r, v)
+        assert len(r.drafts) <= b.want and (is_mock() or len(r.drafts) >= 1), (g, r)
+        if not v.stopped:
+            convs[g].drafts = r.drafts
+    return plan, ids, None, verdicts, None
+
+
+def run(blocks, model, block_input, seqs, slots, drafting, label, width=2):
+    """The conversations as groups of ``width`` rows on ``slots``. drafting: the draft pass after every verify pass.
     Returns (generated tokens per conversation, facts)."""
-    layout = P.Layout.uniform(8, 2, groups=len(seqs))
+    layout = P.Layout.uniform(8, width, groups=len(seqs))
     blocks.bind_layout(layout, slots)
     convs = [P.Conv.start(s) for s in seqs]
     left, got = [GEN] * len(seqs), [[] for _ in seqs]
     hist = [dict() for _ in seqs]
+    history, chains = [list(s[:1]) for s in seqs], [dict() for _ in seqs]  # committed tokens; anchor -> drafts handed on
     passes, gen_passes, t0, host = 0, [0] * len(seqs), time.perf_counter(), {"verify": 0.0, "relay": 0.0}
+    api_passes = [0]  # passes that went through DecodeModel.decode_blocks
     while any(left):
         active = [c if left[g] else None for g, c in enumerate(convs)]
         t1 = time.perf_counter()
-        if drafting and INPUT == "device":
+        if drafting and INPUT == "device" and API == "blocks" and not any(c is not None and c.forced for c in active):
+            plan, ids, _, verdicts, _ = blocks_pass(model, layout, active, left)
+            api_passes[0] += 1
+        elif drafting and INPUT == "device":
             plan, ids, _, verdicts, _ = spec_loop.spec_pass_device(blocks, model, layout, active, left, clock=CLOCK)
             CLOCK["passes"] = CLOCK.get("passes", 0) + 1
         elif INPUT == "device":  # (the plain run of a model whose pass always carries the draft tail)
             model.draft_block.set_forced([None] * 8)
+            if model.draft_steps:
+                model.set_step_rows({})
             plan = P.plan_pass(layout, active)
             ids = blocks.step(plan)
             verdicts = P.verify_pass(plan, active, ids, left)
@@ -114,6 +160,9 @@ def run(blocks, model, block_input, seqs, slots, drafting, label):
                     hist[g][(n, v.accepted)] = hist[g].get((n, v.accepted), 0) + 1
             got[g] += v.generated
             left[g] -= len(v.generated)
+            history[g] += v.tokens
+            if drafting and active[g].drafts:
+                chains[g][v.anchor] = tuple(active[g].drafts)
         if passes % 256 == 0:
             logger.info(f"HY4_G50D {label}: {passes} passes, {time.perf_counter() - t0:.0f} s; left {left}")
     status = model.status()
@@ -122,25 +171,51 @@ def run(blocks, model, block_input, seqs, slots, drafting, label):
         "passes": passes,
         "gen_passes": gen_passes,
         "hist": hist,
+        "chains": chains,
+        "api_passes": api_passes[0],
+        "history": history,
         "seconds": time.perf_counter() - t0,
         "per_pass_ms": 1e3 * (time.perf_counter() - t0) / passes,
     }
 
 
-def arm_all(blocks, model, seqs, got, slots):
-    """One more pass with ALL rows live: every conversation as a block of 2 at its last two positions but one (the
-    committed tokens as the block's rows: positions the run wrote; the pass rewrites them with the same rows). The
-    model's trace then holds the 8-row pass, for the device times."""
-    layout = P.Layout.uniform(8, 2, groups=len(seqs))
+def against_reference(chains, history):
+    """Per conversation, by draft depth: (drafts equal to the fp32 reference's at the same anchor, drafts compared)."""
+    out = []
+    for name, mine, tokens in zip(NAMES, chains, history):
+        path = f"{REF}/{name}.pt"
+        if not os.path.isfile(path):
+            return None
+        ref = torch.load(path, weights_only=False)
+        ids, first = [int(v) for v in ref["input_ids"]], int(ref["anchors"][0])
+        counts = [[0, 0] for _ in range(ref["drafts"].shape[1])]
+        for anchor, drafts in mine.items():
+            i = anchor - first
+            if 0 <= i < ref["drafts"].shape[0] and tokens[: anchor + 2] == ids[: anchor + 2]:
+                for j, d in enumerate(drafts[: len(counts)]):
+                    counts[j][0] += int(d == int(ref["drafts"][i, j]))
+                    counts[j][1] += 1
+        out.append([tuple(c) for c in counts])
+    return out
+
+
+def arm_all(blocks, model, seqs, got, slots, width=2):
+    """One more pass with ALL rows live: every conversation as a block of ``width`` at its last positions but one
+    (the committed tokens as the block's rows: positions the run wrote; the pass rewrites them with the same rows).
+    The model's trace then holds the 8-row pass, for the device times. A model with draft steps: every block's last
+    row runs them."""
+    layout = P.Layout.uniform(8, width, groups=len(seqs))
     blocks.bind_layout(layout, slots)
     convs = []
     for s, g in zip(seqs, got):
         hist = list(s) + list(g)
-        q = len(hist) - 3
-        convs.append(P.Conv(position=q, token=hist[q], drafts=(hist[q + 1],)))
+        q = len(hist) - width - 1
+        convs.append(P.Conv(position=q, token=hist[q], drafts=tuple(hist[q + 1 : q + width])))
     plan = P.plan_pass(layout, convs)
     if model.draft_block is not None:
         model.draft_block.set_forced([None] * 8)
+        if model.draft_steps:
+            model.set_step_rows({first + n - 1: plan.rows[first + n - 1].position for first, n in plan.blocks.values()})
     ids = blocks.step(plan)
     return plan, ids
 
@@ -158,7 +233,7 @@ def test_spec_chain(mesh_device):
     selection = "its own table" if OWN_TABLE else "the last full layer's"
     label = (
         f"spec chain [{LAYERS} layers + the MTP layer, {SPLIT}, generated {GEN}, recordings {NAMES}, the draft's selection "
-        f"{selection}, block input on the {INPUT}]"
+        f"{selection}, block input on the {INPUT}, {STEPS} draft steps in the trace, groups of {WIDTH} rows]"
     )
     seqs = prompts()
     model = SpecDecodeModel(
@@ -174,16 +249,25 @@ def test_spec_chain(mesh_device):
             table = torch.zeros(model.vocab, HIDDEN, dtype=torch.bfloat16)
         else:
             table = BI.token_table(parts, PP.checkpoint_tensors(["model.embed_tokens.weight"])[0], WEIGHTS)
-        model.set_draft_input(BI.DeviceBlockInput(model, parts, table))
+        model.set_draft_input(BI.DeviceBlockInput(model, parts, table), steps=STEPS)
+    per_round = 8 // WIDTH  # conversations of the speculative run at a time
     if is_mock() and INPUT == "device":
-        layout = P.Layout.uniform(8, 2, groups=len(seqs))
-        blocks.bind_layout(layout, list(range(len(seqs))))
-        convs = [P.Conv.start(s[:6]) for s in seqs]
-        for _ in range(2):
-            spec_loop.spec_pass_device(blocks, model, layout, convs)
+        some = seqs[:per_round]
+        layout = P.Layout.uniform(8, WIDTH, groups=len(some))
+        blocks.bind_layout(layout, list(range(len(some))))
+        convs = [P.Conv.start(s[:3]) for s in some]
+        widths = []
+        for i in range(6):  # (the mock's ids are 0: forced blocks, then blocks of the drafts the walk hands on)
+            if API == "blocks" and not any(c.forced for c in convs):
+                plan = blocks_pass(model, layout, convs, None)[0]
+            else:
+                plan = spec_loop.spec_pass_device(blocks, model, layout, convs)[0]
+            widths.append([n for _, n in plan.blocks.values()])
+        arm_all(blocks, model, some, [[0] * 8 for _ in some], list(range(len(some))), WIDTH)
         logger.info(
             f"HY4_G50D {label}: built and compiled on the mock, the draft inside the pass: {len(model.programs) + 2} programs of "
-            f"the verify pass + 4 of the block input + {len(model.draft_programs) + 1} of the draft; L1 tensors "
+            f"the verify pass + 4 of the block input + {len(model.draft_programs) + 1} of the draft + {len(model.draft_steps)} "
+            f"steps of 4 + {len(model.draft_programs) + 1}; block widths of the passes {widths}; L1 tensors "
             f"{model.st.l1_bytes()} B per core"
         )
         return
@@ -212,7 +296,23 @@ def test_spec_chain(mesh_device):
         f"its host work); passes that generated, per conversation {pf['gen_passes']}"
     )
     verify_ms = [time_verify(model) for _ in range(3)]
-    spec, sf = run(blocks, model, block_input, seqs, list(range(n, 2 * n)), True, label + " spec")
+    spec, sf = [], None
+    for lo in range(0, n, per_round):  # (rounds of the conversations the 8 rows hold at WIDTH rows each)
+        hi = min(lo + per_round, n)
+        got, facts = run(
+            blocks, model, block_input, seqs[lo:hi], list(range(n + lo, n + hi)), True, f"{label} spec {NAMES[lo:hi]}", WIDTH
+        )
+        spec += got
+        if sf is None:
+            sf = facts
+        else:
+            for k in ("passes", "seconds", "api_passes"):
+                sf[k] += facts[k]
+            sf["gen_passes"] += facts["gen_passes"]
+            sf["hist"] += facts["hist"]
+            sf["chains"] += facts["chains"]
+            sf["history"] += facts["history"]
+            sf["per_pass_ms"] = 1e3 * sf["seconds"] / sf["passes"]
     if INPUT == "device":
         draft_ms, relay = [float("nan")], {}
         logger.info(
@@ -234,7 +334,16 @@ def test_spec_chain(mesh_device):
             f"HY4_G50D {label} RELAY on the host, ms a pass over {model.draft_passes} draft passes: {relay}; the whole "
             f"speculative pass {sf['per_pass_ms']:.1f} ms against the plain pass's {pf['per_pass_ms']:.1f} ms (both with their host work)"
         )
-    # the device times with all 8 rows live (4 blocks of 2)
+    # the device times with all 8 rows live (4 blocks of 2; with WIDTH 4 also 2 blocks of 4, on the same trace)
+    if WIDTH != 2 and n >= per_round:
+        lo = n - per_round
+        planw, _ = arm_all(blocks, model, seqs[lo:], spec[lo:], list(range(n + lo, 2 * n)), WIDTH)
+        wide_ms = [time_verify(model) for _ in range(3)]
+        logger.info(
+            f"HY4_G50D {label} DEVICE TIME, 8 ROWS LIVE ({per_round} blocks of {WIDTH} at positions "
+            f"{sorted(set(planw.positions()))}; the blocks' last rows run the {STEPS} draft steps): the pass's trace {REPLAYS} "
+            f"times back to back, 3 times: {[round(v, 3) for v in wide_ms]} ms (verify + block input + draft + steps in ONE trace)"
+        )
     plan8, _ = arm_all(blocks, model, seqs, spec, list(range(n, 2 * n)))
     full_ms = [time_verify(model) for _ in range(3)]
     if INPUT == "host":
@@ -254,19 +363,34 @@ def test_spec_chain(mesh_device):
     )
     same = [sum(a == b for a, b in zip(x, y)) for x, y in zip(spec, plain)]
     first = [next((i for i, (a, b) in enumerate(zip(x, y)) if a != b), None) for x, y in zip(spec, plain)]
-    rate = []
+    rate, depth = [], []
     for g in range(n):
         h = sf["hist"][g]
-        drafted = sum(v for (rows, _), v in h.items() if rows == 2)
-        accepted = sum(v for (rows, a), v in h.items() if rows == 2 and a == 1)
+        drafted = sum(v * (rows - 1) for (rows, _), v in h.items())
+        accepted = sum(v * a for (rows, a), v in h.items())
         rate.append((accepted, drafted, round(GEN / max(sf["gen_passes"][g], 1), 3)))
+        # by depth j = 1 ..: (blocks whose draft j was accepted, blocks that had a draft j)
+        depth.append(
+            [
+                (sum(v for (rows, a), v in h.items() if a >= j), sum(v for (rows, a), v in h.items() if rows > j))
+                for j in range(1, WIDTH)
+            ]
+        )
     total_passes = sum(sf["gen_passes"])
+    against = against_reference(sf["chains"], sf["history"])
+    if against:
+        logger.info(
+            f"HY4_G50D {label} DRAFTS AGAINST THE fp32 REFERENCE's ({REF}; anchors up to which the device's tokens are the "
+            f"recording's), per conversation by depth 1 .. (equal, compared): {against}; the reference's are computed from the "
+            f"recorded fp32 hidden, the device's from its own"
+        )
     logger.info(
-        f"HY4_G50D {label} SPEC (groups of 2 rows, the MTP layer's draft "
+        f"HY4_G50D {label} SPEC (groups of {WIDTH} rows, {STEPS} draft steps, the MTP layer's draft "
         f"{'INSIDE every pass: one trace, no host between verify and draft' if INPUT == 'device' else 'after every pass, the host as the relay'}): {sf['passes']} "
         f"passes, {sf['seconds']:.0f} s on the host ({sf['per_pass_ms']:.0f} ms a pass with the relay's host work); generated tokens "
-        f"equal to the plain run's per conversation {same} of {GEN} (first that differs: {first}); per conversation (drafts "
-        f"accepted, blocks with a draft, tokens a pass while generating) {rate}; all: {n * GEN} tokens in {total_passes} "
+        f"equal to the plain run's per conversation {same} of {GEN} (first that differs: {first}); passes through "
+        f"DecodeModel.decode_blocks (the serving loop's call) {sf['api_passes']}; per conversation (drafts "
+        f"accepted, drafts verified, tokens a pass while generating) {rate}; by draft depth 1 .. (accepted, blocks that had it) {depth}; all: {n * GEN} tokens in {total_passes} "
         f"conversation-passes = {n * GEN / total_passes:.3f} tokens a pass and conversation (plain: 1.000); blocks by (rows, "
         f"accepted) per conversation {sf['hist']}"
     )

@@ -54,6 +54,7 @@ follow it).
 
 from __future__ import annotations
 
+import contextlib
 import time
 
 import torch
@@ -287,6 +288,9 @@ class DecodeModel:
         self.mtp_state = self.draft_sel = self.draft_head = self.draft_ids = None
         self.draft_programs = self.draft_trace = self.draft_block = None
         self.draft_passes = 0
+        self.draft_steps = []  # set_draft_input(steps=): per draft step its tensors and programs
+        self._step_rows = None
+        self._step_live = []  # per draft step the rows that run it in the next pass (set_step_rows)
         # (seconds the host spent in each part of a host-fed draft pass: what has to move to the device)
         self.host_s = {"hidden read": 0.0, "streams": 0.0, "selection": 0.0, "draft pass and its ids": 0.0}
         if self.mtp:
@@ -752,28 +756,130 @@ class DecodeModel:
     # Its input today comes from the host (draft_pass(x, ..): the block input computed from read_hidden()); its
     # selection is the table the backbone's last full-indexer layer left in the verify pass (every position up to
     # the row's own while the context fits the top-k), or a table the host writes (visible=).
-    def set_draft_input(self, block) -> None:
+    def set_draft_input(self, block, steps: int = 0) -> None:
         """The draft pass INSIDE the pass (no host between the verify and the draft): ``block`` (fused/mtp
         block_input.py DeviceBlockInput) computes the layer's block input on the device from the HEAD's ids and the
         hidden the HEAD broadcast; behind it the MTP layer's P1 (with the post-mix of that input), P2, MLP and the
         draft head run in the same launch sequence, hence in the same trace. Before the first step. ``step`` then
-        returns the verify's ids as before and ``read_drafts`` the pass's drafts."""
+        returns the verify's ids as before and ``read_drafts`` the pass's drafts.
+
+        steps (0 .. 2): DRAFT STEPS behind it in the same trace, the device's own draft ids fed back: step i is the
+        same tail once more (the block input from the ids and the hub's x the draft head before it left, the layer,
+        the draft head) with the STEP's rows one position further: its own positions, RoPE tiles and selection
+        table, which the host writes before the pass (``set_step_rows``: which rows run the steps is known before
+        the pass; every other row idles in them and appends nothing). ``read_draft_steps`` returns their ids."""
         assert self.mtp and self.steps == 0 and self.programs is None and self.draft_passes == 0
-        assert self.mtp_state.sel is None
+        assert self.mtp_state.sel is None and 0 <= int(steps) <= len(block.step_projs), steps
         self.draft_block = block
+        self.draft_steps = [self._new_draft_step() for _ in range(int(steps))]
+        if self.draft_steps:
+            self.set_step_rows({})
+
+    def _new_draft_step(self) -> dict:
+        """A draft step's own tensors: what the MTP layer's P1 and P2 take from the pass's (positions, the RoPE tiles
+        of the query hub and of the append, the selection table) and the id tensor its head writes."""
+        from models.experimental.hy4_preview.fused.layer_attn import program as A
+        from models.experimental.hy4_preview.fused.layer_common import transport as tp
+
+        mesh, a = self.mesh, self.st._set_of(self.mtp_state)
+        dram = lambda shape, dtype, layout: ttnn.from_torch(
+            torch.zeros(shape, dtype=torch.float32 if dtype == ttnn.bfloat16 else torch.int32),
+            dtype=dtype,
+            layout=layout,
+            device=mesh,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        return {
+            "rope": tp.core_buffer(mesh, [A.QUERY_HUB], 2 * a.lay.row_tile),
+            "cs": dram(tuple(a.cs.shape), ttnn.bfloat16, ttnn.TILE_LAYOUT),
+            "positions": dram(tuple(a.positions.shape), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT),
+            "sel": dram((1, 1, 1 + ROWS, self.cfg.topk), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT),
+            "ids": EF.id_tensor(mesh),
+            "programs": None,
+        }
+
+    @contextlib.contextmanager
+    def _as_step(self, step):
+        """The MTP layer's program set with a draft step's tensors in place of the pass's: the AttnLayer takes
+        ``positions``, ``cs`` and ``rope`` from its attributes whenever it writes them or builds a descriptor, the
+        Stack the layer's selection table from the LayerState."""
+        a, state = self.st._set_of(self.mtp_state), self.mtp_state
+        keep = (a.rope, a.cs, a.positions, state.sel)
+        a.rope, a.cs, a.positions, state.sel = step["rope"], step["cs"], step["positions"], step["sel"]
+        try:
+            yield a
+        finally:
+            a.rope, a.cs, a.positions, state.sel = keep
+
+    def set_step_rows(self, rows: dict) -> float:
+        """Which rows run the pass's draft steps: {row: the position it runs in the verify pass}. Step i (1 ..) runs
+        such a row at position + i on the layer's own output and draft of step i - 1 (the fill is step 0), appends
+        the layer's entry there and reads the entries of the newest ``topk`` positions up to it. A row whose step
+        position lies beyond what its table maps idles from that step on. For a row's chain to be of use the row
+        must be its block's anchor (the last row whose token was right): the caller gives each block's LAST row and
+        uses the chain when every draft of the block was accepted. Three host writes a step (positions 64 B, RoPE
+        2 x 1 KB, the selection table 74 KB a chip); returns the seconds they took. Before a pass."""
+        assert self.draft_steps, "set_draft_input(block, steps=1 or 2)"
+        rows = {int(r): int(p) for r, p in rows.items()}
+        if rows == self._step_rows:
+            return 0.0
+        t0 = time.perf_counter()
+        self._step_live = []
+        for i, step in enumerate(self.draft_steps, start=1):
+            pos, visible = [IDLE] * ROWS, [None] * ROWS
+            for r, p in rows.items():
+                q = p + i
+                limit = self.max_positions
+                if self._bound is not None and self._bound[r] is not None:
+                    limit = min(limit, len(self._bound[r]) * kv_frames.FRAME_TOKENS)
+                if q < limit:
+                    pos[r], visible[r] = q, (max(0, q - self.cfg.topk + 1), q)
+            cos, sin = rope_cos_sin(torch.tensor([0 if p == IDLE else p for p in pos]), self.acfg)
+            with self._as_step(step) as a:
+                a.set_positions(pos)
+                a.set_rope(*frames.rope_tables(cos, sin))
+            host = ttnn.from_host_shards(self._selection_shards(visible), self.mesh.shape)
+            ttnn.copy_host_to_device_tensor(host, step["sel"])
+            self._step_live.append({r for r in range(ROWS) if pos[r] != IDLE})
+        self._step_rows = rows
+        self.host_s["step rows"] = self.host_s.get("step rows", 0.0) + time.perf_counter() - t0
+        return time.perf_counter() - t0
 
     def _draft_tail(self):
         if self.draft_programs is None:
             self.draft_programs = self._draft_programs(post=True)
+            for step in self.draft_steps:
+                with self._as_step(step):  # (the MLP program is the fill's: nothing of it is the step's own)
+                    step["programs"] = self._draft_programs(post=True)[:2] + self.draft_programs[2:]
         self.draft_block.launch(self.ids_out)
         Stack.launch(self.draft_programs)
         self.draft_head.launch(self.draft_ids, None)
+        ids = self.draft_ids
+        for i, step in enumerate(self.draft_steps):
+            self.draft_block.launch_step(i, ids)
+            Stack.launch(step["programs"])
+            ids = step["ids"]
+            self.draft_head.launch(ids, None)
 
     def read_drafts(self) -> list:
         """The 8 rows' drafts of the last pass (set_draft_input): row r's is its greedy id of the token two
         positions behind its own; of use for the anchor row of a block (the last row whose token was right)."""
         assert self.draft_block is not None
         return EF.read_ids(self.draft_ids, chip=self.root)
+
+    def read_draft_steps(self) -> list:
+        """Per draft step the 8 rows' ids: step i's id of a row that ran it (set_step_rows) is the draft of the
+        token 2 + i positions behind the row's own; None for a row that did not run it."""
+        out = []
+        for step, live in zip(self.draft_steps, self._step_live):
+            ids = EF.read_ids(step["ids"], chip=self.root) if live else [None] * ROWS
+            out.append([ids[r] if r in live else None for r in range(ROWS)])
+        return out
+
+    @property
+    def max_block(self) -> int:
+        """Rows of the widest verify block a pass's drafts can feed: 1 + the drafts a pass makes (fill + steps)."""
+        return 1 + (self.draft_block is not None) + len(self.draft_steps)
 
     def decode_blocks(self, blocks) -> list:
         """ONE pass of verify blocks with the draft inside it (set_draft_input), in the serving loop's terms
@@ -783,9 +889,11 @@ class DecodeModel:
         rows 1 .., at P + 1 ..), ``want`` (drafts the next block can use). The rows of a block must carry the same
         frame list (set_tables); rows of no block idle. Returns per block (accepted, tokens, drafts): a = the leading
         drafts that equal the model's token one row before; the a + 1 committed tokens (rows 0 .. a's greedy ids);
-        the next block's drafts (today at most ONE: the MTP layer's id at the anchor row a).
-        The host's part of the pass is this method: the rows' positions, one ``step`` (its input writes, the trace,
-        the id read), the drafts' read, the walk."""
+        the next block's drafts: the MTP layer's id at the anchor row a, and, when the anchor is the block's LAST
+        row (every draft was right) and the model has draft steps, the steps' ids of that row behind it (at most
+        ``want`` in all, ``max_block`` - 1).
+        The host's part of the pass is this method: the rows' positions, the step rows' three writes a step, one
+        ``step`` (its input writes, the trace, the id read), the drafts' reads, the walk."""
         assert self.draft_block is not None, "DecodeModel(mtp=True).set_draft_input first"
         tokens, positions = [None] * ROWS, [0] * ROWS
         for b in blocks:
@@ -796,14 +904,26 @@ class DecodeModel:
                 positions[r] = int(b.position) + j
                 self.bind_row(r, positions[r])
         self.draft_block.set_forced([None] * ROWS)
+        if self.draft_steps:
+            self.set_step_rows({b.rows[-1]: positions[b.rows[-1]] for b in blocks if int(b.want) > 1})
         ids = self.step(tokens, positions)
-        drafts = self.read_drafts() if any(b.want for b in blocks) else None
+        want = any(b.want for b in blocks)
+        drafts = self.read_drafts() if want else None
+        chain = self.read_draft_steps() if want and self._step_rows else []
         out = []
         for b in blocks:
             a = 0
             while a < len(b.drafts) and int(b.drafts[a]) == ids[b.rows[a]]:
                 a += 1
-            nxt = (int(drafts[b.rows[a]]),) if b.want and drafts is not None else ()
+            nxt = ()
+            if b.want and drafts is not None:
+                nxt = (int(drafts[b.rows[a]]),)
+                if a == len(b.drafts):  # (the anchor is the block's last row: its chain is the conversation's)
+                    for c in chain:
+                        if c[b.rows[a]] is None:
+                            break
+                        nxt += (int(c[b.rows[a]]),)
+                nxt = nxt[: int(b.want)]
             out.append((a, tuple(ids[r] for r in b.rows[: a + 1]), nxt))
         return out
 
@@ -834,7 +954,8 @@ class DecodeModel:
                 tables[c, 0, r] = ids.numel()
                 tables[c, 1 + r, : ids.numel()] = ids.to(torch.int32)
         return [
-            ttnn.from_torch(tables[c][None, None], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT) for c in range(chips)
+            ttnn.from_torch(tables[c][None, None], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
+            for c in range(chips)
         ]
 
     def _draft_programs(self, post: bool):
