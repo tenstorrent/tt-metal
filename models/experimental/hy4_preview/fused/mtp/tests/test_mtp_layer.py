@@ -17,6 +17,7 @@ files: the block inputs x, the outputs, the drafts).
 
     HY4_MOCK=1 ... pytest <this file>                 builds and compiles
     HY4_MTP_REF (the reference files' directory)  HY4_MTP_STREAMS (the layer's expert streams)
+    HY4_MTP_X (another directory's x rows: the table form of the block input)
     HY4_MTPL_RECS (C,E,A,L)  HY4_MTPL_POSITIONS (0: all; n: only the first n positions of each: a first run)
     HY4_MTPL_SPLIT (tp8g4)  HY4_MTPL_OUT_EVERY (32)  HY4_MTPL_CHAIN (0)  HY4_MTPL_ANCHORS (0: all)
 Lines start with HY4_G50D.
@@ -37,6 +38,9 @@ from models.experimental.hy4_preview.tt import prefill_bridge as pb
 
 MESH = (8, 4)
 REF = os.environ.get("HY4_MTP_REF", "/mnt/data/zni/hy4/kernel/goal50/draft/ref")
+# the rows' x from the files of ANOTHER directory (host_reference.py --formats device-table: the block input in the
+# table form), everything else still against REF's fp32 files
+X_DIR = os.environ.get("HY4_MTP_X")
 RECS = os.environ.get("HY4_MTPL_RECS", "C,E,A,L").split(",")
 POSITIONS = int(os.environ.get("HY4_MTPL_POSITIONS", "0"))
 SPLIT = os.environ.get("HY4_MTPL_SPLIT", "tp8g4")
@@ -60,6 +64,9 @@ def references():
         if not os.path.isfile(path):
             pytest.skip(f"no reference file {path} (fused/mtp/host_reference.py)")
         refs[name] = torch.load(path, weights_only=False)
+        if X_DIR:
+            refs[name]["x"] = torch.load(os.path.join(X_DIR, f"{name}.pt"), weights_only=False)["x"]
+            assert refs[name]["x"].shape == refs[name]["out"].shape
     return refs
 
 
@@ -199,7 +206,7 @@ def run_chain(model, refs, names, block_input, lengths, label):
 
 @galaxy
 def test_mtp_layer(mesh_device):
-    label = f"MTP layer as a fused layer [{SPLIT}, recordings {RECS}]"
+    label = f"MTP layer as a fused layer [{SPLIT}, recordings {RECS}{', x from ' + X_DIR if X_DIR else ''}]"
     model = MtpLayerModel(mesh_device, max_positions=8192, trace=True, keep_logits=True, mlp_split=SPLIT)
     if is_mock():
         x = [torch.zeros(HIDDEN)] * 4 + [None] * 4
