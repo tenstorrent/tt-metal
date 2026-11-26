@@ -434,6 +434,8 @@ class RunTimeOptions {
 
     // SoC descriptor of the emulated chip; empty means the architecture's default descriptor
     std::string emule_soc_desc_path;
+    // TT_METAL_EMULE_MODE is set; the target is Emule unless TT_METAL_SIMULATOR is set too
+    bool emule_mode_requested = false;
 
     // Cluster id handed to UMD topology discovery; unset means UMD uses the OS hostname
     std::optional<std::string> cluster_id;
