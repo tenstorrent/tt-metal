@@ -517,7 +517,7 @@ class Stack:
             self._sel_descs["merge"], self._sel_descs["cut"] = merge.descriptor(), cut.descriptor()
         slots = [u * self.full_layers + state.rank for u in range(ROWS)]
         return [
-            ("scan", scan.io_tensors(), scan.descriptor(slots=slots)),
+            ("scan", scan.io_tensors(), scan.descriptor(slots=slots, rank=state.rank)),
             ("merge", merge.io_tensors(), self._sel_descs["merge"]),
             ("cut", cut._io(), self._sel_descs["cut"]),
         ]
@@ -529,7 +529,7 @@ class Stack:
 
         new = lambda: ttnn.ProgramDescriptor(kernels=[], semaphores=[], cbs=[])
         slots = [u * self.full_layers + state.rank for u in range(ROWS)]
-        scan = self.scan.append_to(new(), coord, slots=slots)
+        scan = self.scan.append_to(new(), coord, slots=slots, rank=state.rank)
         merge, hub = new(), self.merge
         frag = cl.Fragment(self.mesh, coord, merge, hub.sender_core, [hub.hub_core], hub.wait_limit, timing=hub.timing)
         hub.append_to(merge, frag, coord)
