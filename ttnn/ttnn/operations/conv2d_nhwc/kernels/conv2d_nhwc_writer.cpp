@@ -117,6 +117,9 @@ void kernel_main() {
                         if (ct >= out_ct || nt_base + nl >= n_band_tiles) {
                             break;
                         }
+                        if constexpr (get_named_compile_time_arg_val("ablate") & 8) {
+                            continue;
+                        }
                         noc_async_write(
                             l1 + nl * out_page_bytes, out_acc.get_noc_addr(tr * out_ct + ct), out_page_bytes);
                     }

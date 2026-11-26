@@ -131,6 +131,13 @@ constexpr uint32_t in_tile_bytes = get_named_compile_time_arg_val("in_tile_bytes
 constexpr uint32_t row_pitch = get_named_compile_time_arg_val("row_pitch");
 constexpr uint32_t pad_mode = conv2d_nhwc::c_pad_mode;
 constexpr uint32_t rows_row_bytes = in_ct_block * 32 * e_act;  // one untilized pixel row
+// TILE-input fill handshake granularity (host knob FILL_BATCH_TILES): blocks of in_ct_block tiles per
+// reader barrier / compute hand-off; cb_input_tiles / cb_input_rows hold fill_ring_blocks blocks.
+constexpr uint32_t fill_batch = get_named_compile_time_arg_val("fill_batch");
+constexpr uint32_t fill_ring_blocks = get_named_compile_time_arg_val("fill_ring_blocks");
+constexpr uint32_t tiles_block_bytes = in_ct_block * in_tile_bytes;
+constexpr uint32_t rows_block_bytes = 32 * rows_row_bytes;  // one untilized block = 32 pixel rows
+static_assert(fill_batch >= 1 && fill_ring_blocks >= 2 * fill_batch, "fill rings hold two batches");
 // One band covers every input channel tile: an untilized row is exactly one window slot.
 constexpr bool whole_row_copy = in_tiled && num_bands == 1 && rows_row_bytes == tap_stride * e_act;
 static_assert(!is_sharded || is_window, "sharded input is gathered through the R1 window");
@@ -170,16 +177,35 @@ constexpr uint32_t weight_block_bytes = weight_block_pages * w_tile_bytes;
 constexpr uint32_t ones_panel_bytes = k_block_chunk_tiles * act_tile_bytes;
 // Run copy: a run of consecutive output pixels in one output row is contiguous in the window
 // when s_w == 1 and a panel carries a whole tap slot.
+constexpr uint32_t ablate = get_named_compile_time_arg_val("ablate");
+// One-time zeroing (only where a byte can be read before it is written):
+//  * cb_im2col_rows: the direct gather writes only a pixel's band channels (the panel's lead / K-pad
+//    columns stay as initialized), and a partly valid TILE output tile-row stores its padding rows;
+//    host flag zero_im2col_ring. The window gather always copies whole slots / chunks, and rows past
+//    valid_px only feed output rows nobody stores.
+//  * cb_window_cache: every fill rewrites each slot it uses — out-of-bounds slots with the zero row,
+//    in-image slots with the band channels at lead; only when those channels do not cover the whole
+//    slot (C_in not a multiple of 32, or several bands) must the rest of the slot start at zero.
+constexpr bool zero_im2col_ring = get_named_compile_time_arg_val("zero_im2col_ring") != 0;
+constexpr bool window_slots_full = whole_row_copy || (num_bands == 1 && c_in * e_act == slot_bytes);
 constexpr bool run_copy = is_window && s_w == 1 && chunks_per_tap == 1;
 
-// Zero an L1 range from the hardware zero region (512 B at a time, NoC — never a RISC store loop).
+// Zero an L1 range over the NoC (never a RISC store loop): the first MEM_ZEROS_SIZE bytes come from
+// the hardware zero region, then the zeroed prefix is doubled with local copies (log2 steps, one
+// barrier each) instead of one 512 B read per 512 B (the per-512 B loop cost 15-20 us at kernel start
+// on the Panoptic cells). Returns with every read retired.
 FORCE_INLINE void zero_l1(uint32_t dst, uint32_t bytes) {
-    const uint64_t zeros = get_noc_addr(MEM_ZEROS_BASE);
-    while (bytes > 0) {
-        const uint32_t n = bytes < MEM_ZEROS_SIZE ? bytes : MEM_ZEROS_SIZE;
-        noc_async_read(zeros, dst, n);
-        dst += n;
-        bytes -= n;
+    if (bytes == 0) {
+        return;
+    }
+    const uint32_t first = bytes < MEM_ZEROS_SIZE ? bytes : MEM_ZEROS_SIZE;
+    noc_async_read(get_noc_addr(MEM_ZEROS_BASE), dst, first);
+    noc_async_read_barrier();
+    for (uint32_t done = first; done < bytes;) {
+        const uint32_t n = (bytes - done) < done ? (bytes - done) : done;
+        noc_async_read(get_noc_addr(dst), dst + done, n);
+        noc_async_read_barrier();
+        done += n;
     }
 }
 
@@ -292,7 +318,9 @@ void kernel_main() {
     ASSERT(fill_base % 64 == 0);
     ASSERT(rows_base % 64 == 0);
     zero_l1(fill_base, slot_bytes + (has_bias ? ones_panel_bytes : 0));
-    zero_l1(rows_base, im2col_rows_depth * k_block_pages * act_tile_bytes);
+    if constexpr (zero_im2col_ring && !(ablate & 64)) {
+        zero_l1(rows_base, im2col_rows_depth * k_block_pages * act_tile_bytes);
+    }
     uint32_t win_base = 0;
     uint32_t staging_base = 0;
     uint32_t stage_sel = 0;
@@ -305,10 +333,19 @@ void kernel_main() {
         staging_base = get_write_ptr(cb_window_staging);
         ASSERT(staging_base % 64 == 0);
     }
+    // TILE-input fill rings (block = in_ct_block tiles): written / read at locally tracked block
+    // indices so a batch may wrap the CB end; pushes and pops stay per block.
+    [[maybe_unused]] uint32_t fill_tiles_base = 0, fill_rows_base = 0, fill_tiles_wr = 0, fill_rows_rd = 0;
+    if constexpr (in_tiled) {
+        fill_tiles_base = get_write_ptr(cb_input_tiles);
+        fill_rows_base = get_read_ptr(cb_input_rows);
+    }
     if constexpr (is_window) {
         win_base = get_write_ptr(cb_window_cache);
         ASSERT(win_base % 64 == 0);
-        zero_l1(win_base, cache_rows * cache_cols * slot_bytes);
+        if constexpr (!window_slots_full && !(ablate & 64)) {
+            zero_l1(win_base, cache_rows * cache_cols * slot_bytes);
+        }
     }
     noc_async_read_barrier();
     if constexpr (has_bias) {
@@ -363,7 +400,7 @@ void kernel_main() {
             const uint32_t w_base = get_write_ptr(cb_weight_tiles);
             const uint32_t w_step = u * num_k_blocks + kb;
             // With prefetch, step s may have been read during step s-1 (it lands before this barrier).
-            if (!(weight_prefetch && prefetched_step == w_step) && injects(w_step) &&
+            if (!(ablate & 16) && !(weight_prefetch && prefetched_step == w_step) && injects(w_step) &&
                 !(weight_resident && w_step >= weight_depth)) {
                 load_weight_block(w_acc, b_acc, kb, n_block, band, w_base);
             }
@@ -389,11 +426,12 @@ void kernel_main() {
                     // block are placed into the slots meanwhile.
                     [[maybe_unused]] const conv2d_nhwc::FillTiles ft = conv2d_nhwc::fill_tiles(fx);
                     [[maybe_unused]] const uint32_t ct0 = c_lo / 32;
-                    [[maybe_unused]] bool pend = false;
-                    [[maybe_unused]] uint32_t pend_slot_row = 0, pend_wt = 0;
-                    [[maybe_unused]] auto place_rows = [&](uint32_t slot_row, uint32_t wt) {
-                        cb_wait_front(cb_input_rows, in_ct_block);
-                        const uint32_t rows_base = get_read_ptr(cb_input_rows);
+                    // Batched (fill_batch blocks per handshake): batch b's tile reads are issued and
+                    // pushed, then batch b-1's untilized rows are placed while compute untilizes b.
+                    [[maybe_unused]] uint32_t cur_n = 0, prev_n = 0;
+                    [[maybe_unused]] uint32_t cur_slot_row[fill_batch], cur_wt[fill_batch];
+                    [[maybe_unused]] uint32_t prev_slot_row[fill_batch], prev_wt[fill_batch];
+                    [[maybe_unused]] auto place_rows = [&](uint32_t slot_row, uint32_t wt, uint32_t rows_base) {
                         const int32_t t0 = static_cast<int32_t>(wt * 32);
                         const int32_t a = fx.iw_base + static_cast<int32_t>(c_a);
                         const int32_t b = fx.iw_base + static_cast<int32_t>(c_b);
@@ -439,8 +477,40 @@ void kernel_main() {
                                 }
                             }
                         }
+                    };
+                    // Place the previous batch: wait for its untilized blocks, copy them into the slots
+                    // (one barrier), pop per block (a pop never crosses the CB end).
+                    [[maybe_unused]] auto place_prev_batch = [&]() {
+                        if (prev_n == 0) {
+                            return;
+                        }
+                        cb_wait_front(cb_input_rows, prev_n * in_ct_block);
+                        for (uint32_t i = 0; i < prev_n; ++i) {
+                            place_rows(prev_slot_row[i], prev_wt[i], fill_rows_base + fill_rows_rd * rows_block_bytes);
+                            fill_rows_rd = fill_rows_rd + 1 == fill_ring_blocks ? 0 : fill_rows_rd + 1;
+                        }
                         noc_async_read_barrier();
-                        cb_pop_front(cb_input_rows, in_ct_block);
+                        for (uint32_t i = 0; i < prev_n; ++i) {
+                            cb_pop_front(cb_input_rows, in_ct_block);
+                        }
+                        prev_n = 0;
+                    };
+                    // Retire the current batch's tile reads, hand them to compute, place the previous batch.
+                    [[maybe_unused]] auto flush_batch = [&]() {
+                        if (cur_n == 0) {
+                            return;
+                        }
+                        noc_async_read_barrier();
+                        for (uint32_t i = 0; i < cur_n; ++i) {
+                            cb_push_back(cb_input_tiles, in_ct_block);
+                        }
+                        place_prev_batch();
+                        for (uint32_t i = 0; i < cur_n; ++i) {
+                            prev_slot_row[i] = cur_slot_row[i];
+                            prev_wt[i] = cur_wt[i];
+                        }
+                        prev_n = cur_n;
+                        cur_n = 0;
                     };
                     // Padding modes (RM input): one mapped image pixel (page px) -> one window slot.
                     // Interleaved: one DRAM read of the band's channels. Sharded: per channel slice,
@@ -479,7 +549,8 @@ void kernel_main() {
                         // face real weights). TILE input places mapped pixels from the untilized rows.
                         for (uint32_t c = 0; c < need_cols; ++c) {
                             if (!row_in || c < c_a || c >= c_b) {
-                                if constexpr (pad_mode == conv2d_nhwc::PAD_ZEROS) {
+                                if constexpr (ablate & 128) {
+                                } else if constexpr (pad_mode == conv2d_nhwc::PAD_ZEROS) {
                                     noc_async_read(get_noc_addr(zero_row), slot_row + c * slot_bytes, slot_bytes);
                                 } else if constexpr (!in_tiled) {
                                     read_pixel(
@@ -493,11 +564,17 @@ void kernel_main() {
                             continue;
                         }
                         if constexpr (in_tiled) {
+                            if constexpr (ablate & 1) {
+                                continue;
+                            }
                             const uint32_t tr_row = (mb.n * img_h + ih_src) * in_wt;
                             for (uint32_t wt = ft.wt_lo; wt <= ft.wt_hi; ++wt) {
                                 const uint32_t tr = tr_row + wt;
-                                cb_reserve_back(cb_input_tiles, in_ct_block);
-                                const uint32_t tiles_dst = get_write_ptr(cb_input_tiles);
+                                if (cur_n == 0) {
+                                    cb_reserve_back(cb_input_tiles, fill_batch * in_ct_block);
+                                }
+                                const uint32_t tiles_dst = fill_tiles_base + fill_tiles_wr * tiles_block_bytes;
+                                fill_tiles_wr = fill_tiles_wr + 1 == fill_ring_blocks ? 0 : fill_tiles_wr + 1;
                                 for (uint32_t i = 0; i < in_ct_block; ++i) {
                                     const uint32_t ct = (ct0 + i) < in_ct ? (ct0 + i) : (in_ct - 1);
                                     uint64_t src;
@@ -515,14 +592,11 @@ void kernel_main() {
                                     }
                                     noc_async_read(src, tiles_dst + i * in_tile_bytes, in_tile_bytes);
                                 }
-                                noc_async_read_barrier();
-                                cb_push_back(cb_input_tiles, in_ct_block);
-                                if (pend) {
-                                    place_rows(pend_slot_row, pend_wt);
+                                cur_slot_row[cur_n] = slot_row;
+                                cur_wt[cur_n] = wt;
+                                if (++cur_n == fill_batch) {
+                                    flush_batch();
                                 }
-                                pend = true;
-                                pend_slot_row = slot_row;
-                                pend_wt = wt;
                             }
                             continue;
                         }
@@ -605,9 +679,8 @@ void kernel_main() {
                         }
                     }
                     if constexpr (in_tiled) {
-                        if (pend) {
-                            place_rows(pend_slot_row, pend_wt);
-                        }
+                        flush_batch();
+                        place_prev_batch();
                     }
                     // One barrier for the whole fill: every window read lands before the first gather
                     // copy reads a slot.
@@ -632,7 +705,7 @@ void kernel_main() {
                         if (lt == 0) {
                             noc_async_read(get_noc_addr(ones_panel), panel, ones_panel_bytes);
                         }
-                    } else if (!bank_run && t < num_taps && q0 < q1) {
+                    } else if (!(ablate & 2) && !bank_run && t < num_taps && q0 < q1) {
                         const uint32_t i = t / k_w;
                         const uint32_t j = t - i * k_w;
                         const uint32_t chunk_off = chunk * k_block_chunk_tiles * 32 * e_act;
@@ -731,7 +804,9 @@ void kernel_main() {
                     prefetched_step = w_step + 1;
                 }
             }
-            finish_weight_step(w_step, w_base);
+            if constexpr (!(ablate & 16)) {
+                finish_weight_step(w_step, w_base);
+            }
             cb_push_back(cb_weight_tiles, weight_block_pages);
             cb_push_back(cb_im2col_rows, k_block_pages);
         }
@@ -740,7 +815,7 @@ void kernel_main() {
     // Receive-only padding steps: keep the lockstep weight stream going until every core has walked
     // mcast_units units. Nothing is pushed (compute has no unit here); the full-CB reservation waits
     // until compute has drained every slot, so the landing slot is never one still being read.
-    if constexpr (weight_mcast) {
+    if constexpr (weight_mcast && !(ablate & 16)) {
         for (uint32_t u = num_units; u < mcast_units; ++u) {
             for (uint32_t kb = 0; kb < num_k_blocks; ++kb) {
                 cb_reserve_back(cb_weight_tiles, weight_depth * weight_block_pages);

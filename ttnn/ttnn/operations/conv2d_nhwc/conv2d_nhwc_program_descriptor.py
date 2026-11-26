@@ -52,8 +52,12 @@ WEIGHT_DEPTH = 2  # per-core weight reads; also the shallowest multicast depth
 WEIGHT_MCAST_DEPTHS = (2, 3)
 OUTPUT_ROWS_DEPTH = 2
 WINDOW_CACHE_DEPTH = 1
-INPUT_TILES_DEPTH = 2  # TILE input: the reader fetches the next tile-block while compute untilizes
-INPUT_ROWS_DEPTH = 2  # TILE input: compute untilizes ahead while the reader places the previous block
+# TILE input (R12) fill: the reader hands compute the window's input tile-blocks (in_ct_block tiles
+# each) FILL_BATCH_TILES at a time (one barrier + one place pass per batch instead of a reader <->
+# compute round trip per block); both rings hold FILL_RING_BATCHES batches so batch b is read while
+# compute untilizes b-1 and the reader places b-2.
+FILL_BATCH_TILES = 16
+FILL_RING_BATCHES = 2
 # Lamp L1: accumulate K-blocks in L1 with the packer instead of software spill/reload (lossless:
 # fp32 partials accumulate in fp32). The compute kernel disarms the packer's L1 acc before every
 # non-matmul pack (the helper leaves it armed after a spill, which corrupted the next K-block's
@@ -103,6 +107,7 @@ WEIGHT_RESIDENT = 1
 L1_BUDGET_FRACTION = 0.85
 
 FORCE_REGIME_ENV = "TT_CONV2D_NHWC_FORCE_REGIME"
+LOG_PLAN_ENV = "TT_CONV2D_NHWC_LOG_PLAN"  # debug: print the solved plan per call
 
 
 def _cdiv(a, b):
@@ -260,6 +265,15 @@ def _spatial_shape(g, regime, block_m):
     return best[1], best[2]
 
 
+def _fill_batch(fm):
+    """TILE-input fill: in_ct_block-tile blocks per reader / compute hand-off (FILL_BATCH_TILES)."""
+    return max(1, FILL_BATCH_TILES // fm.in_ct_block)
+
+
+def _fill_ring_blocks(fm):
+    return FILL_RING_BATCHES * _fill_batch(fm)
+
+
 def _pointwise_direct(g, regime, fm):
     """Geometry half of the bank-run gate (_bank_run_applies): 1x1 / stride-1 / unpadded, one band,
     RM interleaved input gathered directly, RM output."""
@@ -320,8 +334,9 @@ def _cb_layout(g, regime, bh, bw, block_n, block_k, has_bias, fm, num_banks, wei
         rows, cols = _cache_extent(g, bh, bw)
         layout[CB_WINDOW_CACHE] = (slot, WINDOW_CACHE_DEPTH * rows * cols)
         if fm.in_tiled:
-            layout[CB_INPUT_TILES] = (fm.t_in, INPUT_TILES_DEPTH * fm.in_ct_block)
-            layout[CB_INPUT_ROWS] = (t_act, INPUT_ROWS_DEPTH * fm.in_ct_block)
+            ring = _fill_ring_blocks(fm) * fm.in_ct_block
+            layout[CB_INPUT_TILES] = (fm.t_in, ring)
+            layout[CB_INPUT_ROWS] = (t_act, ring)
         elif not g.sharded:  # sharded: slots are filled straight from the L1 shards, no DRAM staging
             layout[CB_WINDOW_STAGING] = (_in_page_bytes(g), WINDOW_STAGING_DEPTH * _staging_px(g, num_banks))
     return layout
@@ -674,6 +689,10 @@ def create_program_descriptor(
     weight_mcast = plan.weight_mcast
     assert not weight_mcast or _weight_mcast_applies(g, num_units, num_n_blocks, num_cores_avail)
     mcast_units = max(per_core for _, _, per_core in assignment)
+    if os.environ.get(LOG_PLAN_ENV):
+        print(
+            f"conv2d_nhwc plan: {plan} units={num_units} cores={len(assignment)} upc={mcast_units} nkb={num_k_blocks}"
+        )
 
     # --- CBs (sizes from _cb_layout: the same function the extent solve budgets) ---
     bm, bn, bk = plan.block_m_tiles, plan.block_n_tiles, plan.block_k_tiles
@@ -787,6 +806,8 @@ def create_program_descriptor(
         in_wt=_cdiv(g.W, 32),
         in_ct=_cdiv(g.C_in, 32),
         in_ct_block=fm.in_ct_block,
+        fill_batch=_fill_batch(fm),
+        fill_ring_blocks=_fill_ring_blocks(fm),
         in_tile_bytes=fm.t_in,
         out_tiled=1 if out_tiled else 0,
         row_pitch=_cdiv(plan.block_w_out, 32) * 32 if out_tiled else 0,
@@ -799,6 +820,8 @@ def create_program_descriptor(
         weight_resident=int(_weight_resident(g, num_n_blocks, num_k_blocks, plan.weight_depth, weight_mcast)),
         bank_run_piece=max(1, BANK_RUN_PIECE_BYTES // in_page_bytes),
         out_write_batch=_out_write_batch(g, plan.regime, bm, fm) if bank_run else 1,
+        zero_im2col_ring=int(plan.regime == "direct" or (out_tiled and g.W_out % 32 != 0)),
+        ablate=int(os.environ.get("TT_CONV2D_NHWC_ABLATE", "0")),
     )
     named = list(common.items())
 

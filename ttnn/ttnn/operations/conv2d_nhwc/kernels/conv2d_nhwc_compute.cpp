@@ -86,7 +86,16 @@ struct TilizeIm2colBlock {
                 compute_kernel_lib::untilize<in_ct_block, cb_input_tiles, cb_input_rows>(window_tile_blocks);
             }
         }
-        compute_kernel_lib::tilize<k_block_chunk_tiles, cb_im2col_rows, cb_im2col_tiles>(block_m_tiles * k_block_taps);
+        if constexpr (get_named_compile_time_arg_val("ablate") & 32) {
+            constexpr uint32_t n = block_m_tiles * block_k_tiles;
+            cb_wait_front(cb_im2col_rows, n);
+            cb_pop_front(cb_im2col_rows, n);
+            cb_reserve_back(cb_im2col_tiles, n);
+            cb_push_back(cb_im2col_tiles, n);
+        } else {
+            compute_kernel_lib::tilize<k_block_chunk_tiles, cb_im2col_rows, cb_im2col_tiles>(
+                block_m_tiles * k_block_taps);
+        }
     }
 };
 
@@ -138,6 +147,7 @@ void kernel_main() {
     constexpr auto shape = MatmulBlockShape::of(
         in0_num_subblocks, in1_num_subblocks, out_subblock_h, out_subblock_w, block_k_tiles, num_k_blocks);
 
+    constexpr uint32_t ablate = get_named_compile_time_arg_val("ablate");
     for (uint32_t u = 0; u < num_units; ++u) {
         TilizeIm2colBlock pre_k_block{};
         if constexpr (in_tiled) {
@@ -147,7 +157,29 @@ void kernel_main() {
                 pre_k_block.window_tile_blocks = conv2d_nhwc::fill_tiles(conv2d_nhwc::fill_extent(mb)).count;
             }
         }
-        if constexpr (out_tiled) {
+        if constexpr (ablate & 1) {
+            pre_k_block.window_tile_blocks = 0;
+        }
+        if constexpr (ablate & 4) {
+            if constexpr (in_tiled && !(ablate & 1)) {
+                const uint32_t unit = first_unit + u;
+                if (conv2d_nhwc::unit_fills_window(unit, u)) {
+                    const auto mb = conv2d_nhwc::decode_m_block(conv2d_nhwc::unit_m_block(unit));
+                    compute_kernel_lib::untilize<in_ct_block, cb_input_tiles, cb_input_rows>(
+                        conv2d_nhwc::fill_tiles(conv2d_nhwc::fill_extent(mb)).count);
+                }
+            }
+            for (uint32_t kb = 0; kb < num_k_blocks; ++kb) {
+                cb_wait_front(cb_im2col_rows, block_m_tiles * block_k_tiles);
+                cb_pop_front(cb_im2col_rows, block_m_tiles * block_k_tiles);
+                cb_wait_front(cb_weight_tiles, block_k_tiles * block_n_tiles);
+                cb_pop_front(cb_weight_tiles, block_k_tiles * block_n_tiles);
+            }
+            for (uint32_t mt = 0; mt < block_m_tiles; ++mt) {
+                cb_reserve_back(cb_output_rows, block_n_tiles);
+                cb_push_back(cb_output_rows, block_n_tiles);
+            }
+        } else if constexpr (out_tiled) {
             matmul_block<
                 /*transpose=*/false,
                 packer_l1_acc,
