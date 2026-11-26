@@ -71,6 +71,7 @@ from models.experimental.hy4_preview.fused.serve.generator_vllm import MODEL_ARG
 
 DEFAULT_MODEL = "models.experimental.hy4_preview.fused.model.prefill_decode_model:PrefillDecodeModel"
 POOL_ENV, STATS_ENV = "HY4_VLLM_POOL_FRAMES", "HY4_VLLM_STATS"
+RULE_ENV, DRAFT_S_ENV = "HY4_VLLM_BLOCK_RULE", "HY4_VLLM_DRAFT_PASS_S"
 FRAME = 8192  # positions of a pool frame (kv_store/frames.py FRAME_TOKENS) = the vLLM block size
 ROWS = 8  # decode rows of a pass
 _IGNORED = {"page_tables_per_layer", "prompt_tokens", "output_tokens", "finishing_slots", "rope_deltas_all_users"}
@@ -142,6 +143,10 @@ class HYV4EngineForCausalLM:
         self._kept = [None] * self.rows  # per slot: (position of the last committed token, its id, the drafts behind it)
         self._extra, self._dealt = {}, None  # row -> the rows dealt to its blocks; the live rows they were dealt for
         self._turn = 0
+        self._born = [None] * self.rows  # per slot: the position of the request's first decode step
+        self.block_rule = os.environ.get(RULE_ENV, "young")
+        assert self.block_rule in ("young", "equal"), f"{RULE_ENV}={self.block_rule}: young | equal"
+        self._deal_cfg = None
         self.blocks, self.accepted = {}, {}  # blocks by rows; by (drafts, accepted)
         self.count = {k: 0 for k in ("prefill_steps", "prefill_passes", "prefill_tokens", "decode_steps", "decode_passes", "first_token_passes", "rows_in_passes", "copy_in", "copy_out", "frames_copied", "tables", "split_steps", "logit_reads", "onehot_steps", "block_passes", "tokens_committed", "drafts_cut")}  # fmt: skip
         self.busy_s = {"prefill": 0.0, "decode": 0.0, "copy": 0.0, "tables": 0.0, "prefill_call": 0.0, "decode_call": 0.0}
@@ -230,7 +235,7 @@ class HYV4EngineForCausalLM:
     def release_request(self, slot):
         """The request's frames are vLLM's blocks; its drafts and its drafter's start go with it."""
         if 0 <= int(slot) < self.rows:
-            self._start[int(slot)] = self._kept[int(slot)] = None
+            self._start[int(slot)] = self._kept[int(slot)] = self._born[int(slot)] = None
 
     def note_state_slots_moved(self, moves):
         """The move itself was applied by the decode that carried ``slot_remap`` (_remap)."""
@@ -243,9 +248,10 @@ class HYV4EngineForCausalLM:
         if remap == list(range(len(remap))):
             return
         assert sorted(remap) == list(range(len(remap))) and len(remap) <= self.rows, f"slot_remap {remap}"
-        start, kept = list(self._start), list(self._kept)
+        start, kept, born = list(self._start), list(self._kept), list(self._born)
         for slot, source in enumerate(remap):
-            self._start[slot], self._kept[slot] = start[source], kept[source]
+            self._start[slot], self._kept[slot], self._born[slot] = start[source], kept[source], born[source]
+        self._dealt = None  # (the rows' conversations changed places)
 
     # ---- the device ----------------------------------------------------------------------------------------------
     def _frames(self, page_row, need: int) -> list:
@@ -340,20 +346,29 @@ class HYV4EngineForCausalLM:
         return ids, logits
 
     # ---- verify blocks -----------------------------------------------------------------------------------------
-    def _deal(self, live: list) -> None:
-        """The row rule: the rows a pass has free are dealt to the live conversations one each in turn (at most
-        max_block - 1 a conversation), and a conversation keeps its rows until the set of live rows changes (every
-        row of a block carries the conversation's frame list: a new deal is a table write)."""
+    def _deal(self, live: list, generated: list) -> None:
+        """The row rule (the serving loop's: policy.deal_rows): every live conversation has its row; a further row
+        of the pass goes where weight x expected commit is largest, as long as it raises the pass's weighted tokens
+        a second (the measured acceptance, the pass's cost by its live rows, what a pass with drafts costs more).
+        The weights are the loop's rule "young", 1 / (128 + the tokens the request has so far): the client's
+        per-user figure is a mean over requests, so a row is worth most on the request that has just started
+        (the loop's "short", by the request's output limit, needs a number the plugin does not hand a model);
+        HY4_VLLM_BLOCK_RULE=equal: equal blocks first. A conversation keeps its rows until the set of live rows
+        changes (every row of a block carries the conversation's frame list: a new deal is a table write)."""
         if self._dealt == live:
             return
-        free = [row for row in range(self.rows) if row not in live]
-        self._extra = {row: [] for row in live}
-        order = live[self._turn % len(live) :] + live[: self._turn % len(live)]
+        from models.experimental.hy4_preview.fused.serve import policy
+        from models.experimental.hy4_preview.fused.serve.config import ServeConfig, accept_ge
+
+        if self._deal_cfg is None:
+            cfg = ServeConfig(rows=self.rows, pass_rows=True)
+            self._deal_cfg = (cfg, accept_ge(cfg.accept), float(os.environ.get(DRAFT_S_ENV, "0.005")))
+        cfg, gains, draft_s = self._deal_cfg
+        weights = policy.block_weights(self.block_rule, [1] * len(live), generated, cfg.block_young)
+        width = policy.deal_rows(len(live), self.rows, 1 + self._cap, gains, cfg.decode_cost, draft_s, self._turn, weights)
         self._turn += 1
-        while free and any(len(self._extra[row]) < self._cap for row in live):
-            for row in order:
-                if free and len(self._extra[row]) < self._cap:
-                    self._extra[row].append(free.pop(0))
+        free = [row for row in range(self.rows) if row not in live]
+        self._extra = {row: [free.pop(0) for _ in range(w - 1)] for row, w in zip(live, width)}
         self._dealt = list(live)
 
     def _block_pass(self, steps: dict, drafts: dict):
@@ -364,7 +379,7 @@ class HYV4EngineForCausalLM:
         from models.experimental.hy4_preview.fused.serve.engine import Block
 
         live = sorted(steps)
-        self._deal(live)
+        self._deal(live, [max(steps[row][2] - (self._born[row] if self._born[row] is not None else 0), 0) for row in live])
         wanted = [[] for _ in range(self.rows)]
         for row in live:
             for r in [row] + self._extra[row]:
@@ -507,7 +522,8 @@ class HYV4EngineForCausalLM:
             if final[i]:
                 firsts[slots[i]] = (frames, int(tokens[i, end - 1]), end - 1)
                 # (the drafter's entries: from the first position a block pass runs; the pass below is a plain one)
-                self._start[slots[i]], self._kept[slots[i]] = end, None
+                self._start[slots[i]], self._kept[slots[i]], self._born[slots[i]] = end, None, end
+                self._dealt = None  # (a conversation joins: the rows are dealt again at the next block pass)
         self.count["prefill_steps"] += 1
         on_device = sampling_params is not None
         ids, logits = {}, None
@@ -620,6 +636,7 @@ class HYV4EngineForCausalLM:
             "pool_frames": self.pool_frames,
             "logits": self.supports_logits,
             "max_block": self.max_block,
+            "block_rule": self.block_rule,
             "blocks_by_rows": {str(k): v for k, v in sorted(self.blocks.items())},
             "accepted": {f"{k[0]}:{k[1]}": v for k, v in sorted(self.accepted.items())},
         }

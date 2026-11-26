@@ -264,3 +264,20 @@ def test_the_lower_half_of_a_freed_frame_is_copied_instead_of_prefilled_again():
     first5 = prefill(m, again, frames5, slot=4, start=3 * FRAME)
     assert generate(m, {4: (frames5, again, first5)}, 4)[4] == expected(again, 4) and out4 == expected(long, 4)
     assert m.count["topups"] == 2
+
+
+def test_the_free_rows_go_to_the_youngest_conversations():
+    """The row rule (policy.deal_rows with the loop's rule "young"): six conversations on eight rows, blocks of two:
+    the two free rows go to the two requests with the fewest tokens so far, and stay until the live rows change."""
+    m, _ = make(draft_steps=0)
+    live, generated = [0, 1, 2, 3, 4, 5], [500, 3, 900, 40, 7, 1000]
+    m._deal(live, generated)
+    assert {row: len(extra) for row, extra in m._extra.items()} == {0: 0, 1: 1, 2: 0, 3: 0, 4: 1, 5: 0}
+    assert sorted(m._extra[1] + m._extra[4]) == [6, 7]
+    m._deal(live, [0, 9000, 0, 0, 9000, 0])  # the same live rows: no new deal (no table write)
+    assert len(m._extra[1]) == 1 and len(m._extra[4]) == 1
+    m._deal([0, 1, 2], [500, 3, 900])  # three left: every one gets its second row
+    assert {row: len(extra) for row, extra in m._extra.items()} == {0: 1, 1: 1, 2: 1}
+    wide, _ = make(draft_steps=2)  # blocks of up to four rows: the youngest is dealt first, and deepest
+    wide._deal([0, 1], [2000, 5])
+    assert len(wide._extra[1]) == 3 and 1 <= len(wide._extra[0]) <= 3
