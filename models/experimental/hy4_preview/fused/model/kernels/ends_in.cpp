@@ -77,6 +77,27 @@ void kernel_main() {
         noc_async_read(consts.get_noc_addr(p), streams_addr + p * PAGE, PAGE);
     }
     noc_async_read(consts.get_noc_addr(x_pages), coef_addr, PAGE);
+#ifdef HY4_IN_LOCAL
+    // (EndsIn(sharded=True)) The slice is in this core's L1 already: the gather program before this one brought
+    // the pass's 8 table rows to the root (kernels/embed_hub.cpp) and its reduce cores wrote each row's two halves
+    // to the two site cores that spread them. Runtime argument 2 is the slice's L1 address here; no id is read.
+    {
+        noc_async_read_barrier();
+        uint32_t local_src = table_addr;
+        for (uint32_t d = 0; d < peers; ++d) {
+            const uint32_t xy = get_arg_val<uint32_t>(9 + d);
+            for (uint32_t t = 0; t < tiles; ++t) {
+                for (uint32_t h = 0; h < 2; ++h) {
+                    const uint32_t dst = f_addr + t * 512 + (8 * h + row) * PIECE;
+                    noc_async_write_one_packet(local_src, get_noc_addr(xy & 0xFFFF, xy >> 16, dst), PIECE);
+                    local_src += PIECE;
+                }
+            }
+        }
+        noc_async_write_barrier();
+        return;
+    }
+#endif
     const auto ids = TensorAccessor(ids_args, ids_addr, IDS);
     const auto forced = TensorAccessor(ids_args, force_addr, IDS);
     noc_async_read(ids.get_noc_addr(0), scratch, IDS);

@@ -59,21 +59,35 @@ def root_coef(st, core=0):
 
 
 @galaxy
+@pytest.mark.parametrize("form", ["one", "sharded"])
 @pytest.mark.parametrize("rung", list(RUNGS))
-def test_in(mesh_device, rung):
+def test_in(mesh_device, rung, form):
+    """form "sharded": EndsIn(sharded=True), the table held once on the mesh (chip c the rows of tokens [c V / 32,
+    (c + 1) V / 32)), a launch the gather program and the root's spread. On the root alone ("solo") the tokens are
+    the root's own (its shard), and a token of another chip must give a ZERO row (no chip brings it)."""
     mesh = mesh_device
     coords = RUNGS[rung]
+    sharded = form == "sharded"
     st = build_random(mesh, 2, **({} if coords is None else {"chips": coords}))
     table = random_table(VOCAB)
+    from models.experimental.hy4_preview.tt import prefill_bridge as pb
+
+    dram0 = pb.dram(mesh)["allocated_gb"]
     t0 = time.perf_counter()
-    ein = EF.EndsIn(st, table)
+    ein = EF.EndsIn(st, table, sharded=sharded)
     ttnn.synchronize_device(mesh)
+    logger.info(
+        f"HY4_MK11 fused ends IN [{rung} {form}]: the table of {VOCAB} x {C} BF16 takes "
+        f"{(pb.dram(mesh)['allocated_gb'] - dram0) * 1e3:.1f} MB of a chip's DRAM (with the constants and the id page)"
+    )
+    # (sharded on the root alone: only the root's tokens can come)
+    VOCAB_HERE = VOCAB // mesh.get_num_devices() if sharded and coords is not None else VOCAB
     logger.info(
         f"HY4_MK11 fused ends IN [{rung}]: table {VOCAB} x {C} BF16 to the device in {time.perf_counter() - t0:.1f} s; a core "
         f"moves {ein.slice} B of a token's row as {ein.slice // EF.PIECE} pieces to {ein.half} cores; L1 tensors {st.l1_bytes()} B per core"
     )
     g = torch.Generator().manual_seed(21)
-    tokens = [int(v) for v in torch.randint(0, VOCAB, (8,), generator=g)]
+    tokens = [int(v) for v in torch.randint(0, VOCAB_HERE, (8,), generator=g)]
     ids = EF.id_tensor(mesh, tokens)
     force = EF.id_tensor(mesh)
     post = st.layers[-1].mlp.post_program()
@@ -83,7 +97,7 @@ def test_in(mesh_device, rung):
         ein.launch(ids, force)
         Stack.launch([("post", *post)])
         logger.info(
-            f"HY4_MK11 fused ends IN [{rung}]: compiled on the mock; program-cache entries {mesh.num_program_cache_entries()}"
+            f"HY4_MK11 fused ends IN [{rung} {form}]: compiled on the mock; program-cache entries {mesh.num_program_cache_entries()}"
         )
         return
     ttnn.synchronize_device(mesh)
@@ -92,7 +106,7 @@ def test_in(mesh_device, rung):
     streams = st.read_streams()
     pre, coef_post = root_coef(st)
     logger.info(
-        f"HY4_MK11 fused ends IN [{rung}]: F equal to the table's rows {torch.equal(f, want)} (max abs {float((f - want).abs().max()):.3e}); "
+        f"HY4_MK11 fused ends IN [{rung} {form}]: F equal to the table's rows {torch.equal(f, want)} (max abs {float((f - want).abs().max()):.3e}); "
         f"streams zero {not bool(streams.any())}; coefficients post = 1 {bool((coef_post == 1).all())}, pre = 0 {not bool(pre.any())}"
     )
     assert torch.equal(f, want), "F is not the embedding rows"
@@ -104,7 +118,7 @@ def test_in(mesh_device, rung):
     streams = st.read_streams()
     expanded = ihc_expand(want.unsqueeze(0), 4)[0]
     logger.info(
-        f"HY4_MK11 fused ends IN [{rung}]: after the site's post program the 4 streams equal the embedding row: {torch.equal(streams, expanded)}"
+        f"HY4_MK11 fused ends IN [{rung} {form}]: after the site's post program the 4 streams equal the embedding row: {torch.equal(streams, expanded)}"
     )
     assert torch.equal(streams, expanded)
     # forced rows and an id outside the table
@@ -114,7 +128,7 @@ def test_in(mesh_device, rung):
     with pytest.raises(AssertionError):  # allow-pytest.raises: host-side check
         ein.write_ids(ids, fed)
     host = [None] * 8
-    host[2], host[5] = (tokens[2] + 1) % VOCAB, (tokens[5] + 7) % VOCAB
+    host[2], host[5] = (tokens[2] + 1) % VOCAB_HERE, (tokens[5] + 7) % VOCAB_HERE
     ein.write_ids(force, host, forced=True)
     scribble(mesh, st, seed=6)
     ein.launch(ids, force)
@@ -123,7 +137,7 @@ def test_in(mesh_device, rung):
     now[2], now[5], now[6] = host[2], host[5], 0
     f = st.a.read_root()["f"]
     logger.info(
-        f"HY4_MK11 fused ends IN [{rung}]: with rows 2 and 5 forced and row 6's id outside the table: F as expected {torch.equal(f, ein.host_f(table, now))}"
+        f"HY4_MK11 fused ends IN [{rung} {form}]: with rows 2 and 5 forced and row 6's id outside the table: F as expected {torch.equal(f, ein.host_f(table, now))}"
     )
     assert torch.equal(f, ein.host_f(table, now))
     status = st.status()
@@ -133,11 +147,42 @@ def test_in(mesh_device, rung):
         ein.launch(ids)
     ttnn.synchronize_device(mesh)
     logger.info(
-        f"HY4_MK11 fused ends IN [{rung}]: 20 launches back to back, untraced: {(time.perf_counter() - t0) / 20 * 1e6:.0f} us each from the host"
+        f"HY4_MK11 fused ends IN [{rung} {form}]: 20 launches back to back, untraced: {(time.perf_counter() - t0) / 20 * 1e6:.0f} us each from the host"
     )
     f = st.a.read_root()["f"]
     fed[6] = 0
     assert torch.equal(f, ein.host_f(table, fed))
+    if sharded and coords is not None:
+        # a token of another chip's shard on the root alone: nobody holds it here, its row of F is zero
+        other = list(fed)
+        other[3] = VOCAB_HERE + 17
+        EF.write_ids(ids, other)
+        ein.launch(ids)
+        ttnn.synchronize_device(mesh)
+        f = st.a.read_root()["f"]
+        want = ein.host_f(table, other)
+        want[3] = 0.0
+        logger.info(
+            f"HY4_MK11 fused ends IN [{rung} {form}]: row 3 with a token of chip 1's shard on the root alone: its F "
+            f"row zero {not bool(f[3].any())}, the other rows the table's {torch.equal(f, want)}"
+        )
+        assert torch.equal(f, want)
+        EF.write_ids(ids, fed)
+    # the pass's IN as a trace (8 launches a trace, 20 replays, the best of three rounds)
+    from models.experimental.hy4_preview.fused.common import tracing
+
+    eight = tracing.traced_ms(mesh, lambda: ein.launch(ids), calls=8)["replay_ms"] * 1e3
+    one = tracing.traced_ms(mesh, lambda: ein.launch(ids), calls=1)["replay_ms"] * 1e3
+    f = st.a.read_root()["f"]
+    status = st.status()
+    logger.info(
+        f"HY4_MK11 fused ends IN [{rung} {form}] LATENCY: {eight:.1f} us a launch with 8 a trace, {one:.1f} us as a "
+        f"trace of its own; F after the traces the table's rows {torch.equal(f, ein.host_f(table, fed))}; status "
+        f"{status or 'at rest'}"
+    )
+    assert torch.equal(f, ein.host_f(table, fed)) and not status
+
+
 
 
 # ------------------------------------------------------------------------------------------------ HEAD

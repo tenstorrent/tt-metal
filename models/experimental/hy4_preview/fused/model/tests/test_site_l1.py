@@ -52,7 +52,7 @@ def test_site_l1(monkeypatch):
         view = ttnn.get_memory_view(model.mesh, ttnn.BufferType.L1)
         bank, tensors = view.total_bytes_per_bank, view.total_bytes_allocated_per_bank
         site = [(c.x, c.y) for c in st.site.cores]
-        programs = [("IN", *model.ein.program(model.ids_in))]
+        programs = [(f"IN{'b' * n}", *one) for n, one in enumerate(model.ein.programs(model.ids_in))]
         programs += st.step_programs(first_post=True, last_post=False)
         programs += [("HEAD", *model.head.program(model.ids_out, model.kept))]
         label = f"site L1 [{TD.LAYERS} layers, experts {TD.SPLIT}{f', ring + {extra} B' if extra else ''}]"

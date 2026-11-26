@@ -400,11 +400,12 @@ def test_launch_ring(monkeypatch):
         view = ttnn.get_memory_view(model.mesh, ttnn.BufferType.L1)
         l1 = (view.total_bytes_per_bank, view.total_bytes_allocated_per_bank)
         model.programs = st.step_programs(first_post=True, last_post=False)
-        state["names"] = ["IN"] + [name for name, _, _ in model.programs] + ["HEAD"]
+        ins = ["IN", "INb"] if getattr(model.ein, "sharded", False) else ["IN"]  # (the sharded table: two programs)
+        state["names"] = ins + [name for name, _, _ in model.programs] + ["HEAD"]
         model._inputs([1] * ROWS, [0] * ROWS)
         model._launch()
         assert not state["names"], state["names"]
-        ids = {name: identity(name, st) for name in ["IN", "HEAD"] + [n for n, _, _ in model.programs]}
+        ids = {name: identity(name, st) for name in ins + ["HEAD"] + [n for n, _, _ in model.programs]}
         full78 = [n for n in range(78) if DM.PP.is_full(n)]
     finally:
         model.close()
@@ -474,7 +475,7 @@ def test_launch_ring(monkeypatch):
     )
     # ---- the 78-layer step's trace from the same programs (the checkpoint's full-indexer layers; layer 0 dense)
     if TD.LAYERS != 78 and {("p1", False, False), ("p1", True, False), ("p1", True, True)} <= set(size_of):
-        names, long = ["IN"], [(("IN",), *size_of[("IN",)])]
+        names, long = list(ins), [((n,), *size_of[(n,)]) for n in ins]
         for n in range(78):
             full = n in full78
             chain = [("p1", full, n == 0)] + ([("scan",), ("merge",), ("cut",)] if full else [])
