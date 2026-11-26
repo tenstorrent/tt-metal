@@ -36,7 +36,7 @@ def test_defaults_without_any_variable():
         "multicore_router": True,
         "fused_shared_expert": True,
         "fused_hc": True,
-        "fused_hc_prefill": False,
+        "fused_hc_prefill": True,
         "moe_decode_l1": True,
         "moe_decode_glue": True,
         "fused_projections": True,
