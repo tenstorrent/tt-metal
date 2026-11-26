@@ -25,14 +25,18 @@ from models.experimental.hy4_preview.fused.sparse_mla import layout as SL
 from models.experimental.hy4_preview.fused.sparse_mla.tests import harness as hs
 
 
-def build(mesh_device, layers, crafted=False, **kw):
+def build(mesh_device, layers, crafted=False, extra_sites=(), extra_gammas=(), small_streams=None, **kw):
     """A Stack(rows16=True) of ``layers`` shared-indexer MoE layers with random parameters and zero expert weights
     (placeholder streams on the mock), a cache of 8 users for the 8-row sets and one of 16 users for the 16-row
-    sets."""
+    sets. extra_sites / extra_gammas: further entries of the site table (the head's). small_streams=True: the
+    placeholder streams on the board too (a test that launches no MLP program)."""
     g = torch.Generator().manual_seed(1)
     st = Stack(mesh_device, rows16=True, mlp_split="tp8g4", **kw)
-    st.set_sites([random_site(g) for _ in range(2 * layers)], [torch.ones(A.HIDDEN) for _ in range(2 * layers)])
-    if is_mock():
+    st.set_sites(
+        [random_site(g) for _ in range(2 * layers)] + list(extra_sites),
+        [torch.ones(A.HIDDEN) for _ in range(2 * layers)] + list(extra_gammas),
+    )
+    if is_mock() if small_streams is None else small_streams:
         small = lambda: ML.to_device_stream(mesh_device, torch.zeros(64, 256))
     else:  # (the board reads the picked experts: zero streams of the layout's size, one pair for all layers)
         from models.experimental.hy4_preview.fused.layer_mlp.tests import test_split as ts

@@ -6,6 +6,8 @@
     EndsIn    (root chip only, before layer 0's P1) token ids -> their embedding rows as the iHC site's F tensor, the
               streams zeroed, the coefficient page "post = 1": P1(post=True) of layer 0 then leaves the 4 streams
               equal to the embedding row. kernels/ends_in.cpp on the root's site cores; data movement only.
+              rows=16 (a Stack(rows16=True)): the same on both sites of the root, rows 0..7 on the first, rows
+              8..15 on the second (the 16-row layout's second site, its F rows the 16-row MLP program's).
 
 Token ids live in DRAM (L1 does not survive a prefill pass): 16 uint32 per tensor, words 0..7 the 8 rows. A launch
 names the tensor it reads (``ids``) and a second one of forced ids (``force``: word r = id | 1 << 31 takes row r's
@@ -67,20 +69,32 @@ def write_ids(tensor, ids, forced=False, vocab=None):
     ttnn.copy_host_to_device_tensor(ttnn.from_torch(words, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT), tensor)
 
 
-def read_ids(tensor, chip=0):
+def read_ids(tensor, chip=0, rows=ROWS):
     words = ttnn.to_torch(ttnn.get_device_tensors(tensor)[chip]).to(torch.int64).flatten() & 0xFFFFFFFF
-    return [int(v) for v in words[:ROWS]]
+    return [int(v) for v in words[:rows]]
+
+
+def _address(t) -> int:
+    """The L1 address of a site tensor on a site core: a tensor's, or a View's (a range of another tensor)."""
+    return t.tensor.buffer_address() + t.offset if hasattr(t, "offset") else t.buffer_address()
 
 
 class EndsIn:
     """``stack``: the Stack whose site this writes (its F, streams and coefficient page). ``table``: the embedding
     table [vocab, hidden], BF16 values (a torch tensor; any float dtype), or a device tensor made by ``table_tensor``.
+    ``rows``: 8, or 16 on a Stack(rows16=True) with a MoE layer (the 16-row sets' two sites).
     """
 
-    def __init__(self, stack, table):
+    def __init__(self, stack, table, rows=ROWS):
         self.st, self.mesh = stack, stack.mesh
         site = stack.site
         self.site = site
+        self.rows = int(rows)
+        assert self.rows in (ROWS, 2 * ROWS)
+        if self.rows != ROWS:
+            assert stack.rows16 and stack.mlp16 is not None, "16 rows: a Stack(rows16=True) with a MoE layer"
+            site2 = stack.a16.site2
+            assert (site2.K, site2.C, site2.px, site2.lanes) == (site.K, site.C, site.px, site.lanes)
         K, C = site.K, site.C
         assert K % 2 == 0 and (K // 2) % ROWS == 0, f"{K} site cores: each half must hold the 8 token rows"
         self.tiles = C // 32 // K  # 32-column tiles of an F shard
@@ -130,51 +144,70 @@ class EndsIn:
             out.append((k % ROWS, other * self.tiles * 2 * PIECE, list(range(other, other + self.half))))
         return out
 
+    def sites(self):
+        """[(IhcSite, its streams, coefficient page and F rows (tensors or Views), its first token row)]: the root's
+        site; at 16 rows also the second one, whose F rows are the 16-row MLP program's."""
+        st = self.st
+        out = [(self.site, st.a.streams, self.site.coef, st.a.f, 0)]
+        if self.rows != ROWS:
+            a16, m16 = st.a16, st.mlp16
+            assert st.a.f is a16.site_f and m16.f is a16.site_f, "the first site's F rows: one tensor for both sets"
+            out.append((a16.site2, a16.site2_views["x"], a16.site2.coef, m16.site2_tensors["f"], ROWS))
+        return out
+
     def program(self, ids, force=None, step=None):
         """(io tensors, MeshProgramDescriptor): the root alone. ids / force: id tensors (id_tensor).
         step: a StepInputs: the program then covers every chip of it: its kernel on each (the pass's positions,
         contexts and RoPE tiles from the chip's page), beside the gather on the root."""
         site, st = self.site, self.st
         force = force if force is not None else self.no_force
-        streams, coef, f = st.a.streams, site.coef, st.a.f
         ct = list(ttnn.TensorAccessorArgs(self.table).get_compile_time_args())
         ct += list(ttnn.TensorAccessorArgs(ids).get_compile_time_args())
         ct += list(ttnn.TensorAccessorArgs(self.consts).get_compile_time_args())
         ct += [CB_SCRATCH, site.px, self.slice, self.half, self.tiles, self.row_bytes, self.vocab]
-        rt = ttnn.RuntimeArgs()
-        xy = [n.x | (n.y << 16) for n in site.noc]
-        for k, (core, (row, offset, peers)) in enumerate(zip(site.cores, self.assignment())):
-            rt[core.x][core.y] = [
-                row,
-                offset,
-                self.table.buffer_address(),
-                ids.buffer_address(),
-                force.buffer_address(),
-                self.consts.buffer_address(),
-                streams.buffer_address(),
-                coef.buffer_address(),
-                f.buffer_address(),
-            ] + [xy[p] for p in peers]
-        kernel = ttnn.KernelDescriptor(
-            kernel_source=str(KERNEL_DIR / "ends_in.cpp"),
-            core_ranges=site.grid,
-            compile_time_args=ct,
-            runtime_args=rt,
-            defines=[],
-            config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0),
-        )
-        scratch = ttnn.CBDescriptor(
-            total_size=64 + 2 * 4 * ID_WORDS + self.slice,
-            core_ranges=site.grid,
-            format_descriptors=[
-                ttnn.CBFormatDescriptor(
-                    buffer_index=CB_SCRATCH, data_format=ttnn.uint32, page_size=64 + 2 * 4 * ID_WORDS + self.slice
-                )
-            ],
-        )
-        desc = ttnn.ProgramDescriptor(kernels=[kernel], semaphores=[], cbs=[scratch])
+        desc = ttnn.ProgramDescriptor(kernels=[], semaphores=[], cbs=[])
+        io = [self.table, ids, force, self.consts]
+        for one, streams, coef, f, row0 in self.sites():
+            rt = ttnn.RuntimeArgs()
+            xy = [n.x | (n.y << 16) for n in one.noc]
+            for k, (core, (row, offset, peers)) in enumerate(zip(one.cores, self.assignment())):
+                rt[core.x][core.y] = [
+                    row,
+                    offset,
+                    self.table.buffer_address(),
+                    ids.buffer_address(),
+                    force.buffer_address(),
+                    self.consts.buffer_address(),
+                    _address(streams),
+                    _address(coef),
+                    _address(f),
+                ] + [xy[p] for p in peers]
+            kernel = ttnn.KernelDescriptor(
+                kernel_source=str(KERNEL_DIR / "ends_in.cpp"),
+                core_ranges=one.grid,
+                compile_time_args=ct,
+                runtime_args=rt,
+                # (the second site's cores take the ids of token rows 8..15)
+                defines=[("HY4_IN_ROW0", str(row0))] if row0 else [],
+                config=ttnn.DataMovementConfigDescriptor(
+                    processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0
+                ),
+            )
+            scratch = ttnn.CBDescriptor(
+                total_size=64 + 2 * 4 * ID_WORDS + self.slice,
+                core_ranges=one.grid,
+                format_descriptors=[
+                    ttnn.CBFormatDescriptor(
+                        buffer_index=CB_SCRATCH, data_format=ttnn.uint32, page_size=64 + 2 * 4 * ID_WORDS + self.slice
+                    )
+                ],
+            )
+            desc.kernels = list(desc.kernels) + [kernel]
+            desc.cbs = list(desc.cbs) + [scratch]
+            # (a View's tensor is one chip's shard of a mesh tensor: the mesh tensor is the program's io tensor)
+            io += [t.io if hasattr(t, "offset") else t for t in (streams, coef, f)]
+        io = [t for n, t in enumerate(io) if isinstance(t, ttnn.Tensor) and not any(t is u for u in io[:n])]
         mesh_desc = ttnn.MeshProgramDescriptor()
-        io = [self.table, ids, force, self.consts, streams, coef, f]
         if step is None:
             root = ttnn.MeshCoordinate(*st.topo.root)
             mesh_desc[ttnn.MeshCoordinateRange(root, root)] = desc
@@ -192,7 +225,7 @@ class EndsIn:
         (ttnn.experimental.prepare_generic_op if tp.is_mock() else ttnn.generic_op)(io, desc)
 
     def host_f(self, table: torch.Tensor, tokens) -> torch.Tensor:
-        """What F must hold after a launch: the rows of ``tokens`` [8, hidden] (BF16 values as fp32)."""
+        """What F must hold after a launch: the rows of ``tokens`` [rows, hidden] (BF16 values as fp32)."""
         return table[torch.as_tensor(list(tokens), dtype=torch.long)].float()
 
 
@@ -526,10 +559,10 @@ def head_stream(mesh_device, shards):
     return ttnn.to_device(host, mesh_device, memory_config=ML.stream_memory_config(rows))
 
 
-def logits_tensor(mesh_device):
-    """A kept copy of a step's logits: per chip 120 pages of one FP32 [8, 32] row tile (DRAM)."""
+def logits_tensor(mesh_device, rows=ROWS):
+    """A kept copy of a step's logits: per chip 120 pages of one FP32 [rows, 32] row tile (DRAM)."""
     return ttnn.from_torch(
-        torch.zeros(1, 1, COLS, ROW_TILE_F32 // 4),
+        torch.zeros(1, 1, COLS, ROW_TILE_F32 // 4 * (rows // ROWS)),
         dtype=ttnn.float32,
         layout=ttnn.ROW_MAJOR_LAYOUT,
         device=mesh_device,
@@ -538,19 +571,20 @@ def logits_tensor(mesh_device):
 
 
 def read_logits(kept, chips=None) -> torch.Tensor:
-    """[chips, 8, 3776] fp32 of the kept tensor (chips: linear indices, default all)."""
+    """[chips, rows, 3776] fp32 of the kept tensor (chips: linear indices, default all); rows from its page size."""
     tensors = ttnn.get_device_tensors(kept)
+    rows = int(tuple(kept.shape)[-1]) * 4 // ROW_TILE_F32 * ROWS
     out = []
     for c in range(len(tensors)) if chips is None else chips:
-        tiles = ttnn.to_torch(tensors[c]).float().reshape(COLS, ROW_TILE_F32 // 4)
-        out.append(ML.from_row_tiles(tiles)[:, :VOCAB_PER_CHIP])
+        tiles = ttnn.to_torch(tensors[c]).float().reshape(COLS, -1)
+        out.append((ML.from_row_tiles(tiles) if rows == ROWS else ML.from_row_tiles(tiles, rows))[:, :VOCAB_PER_CHIP])
     return torch.stack(out)
 
 
-def unit_cores(mesh_device, exclude_columns=(5, 6)):
+def unit_cores(mesh_device, exclude_columns=(5, 6), exclude_cores=()):
     """[(core (x, y), bank, index in the bank)] of the 64 unit cores, the same on every chip: each DRAM bank takes
     UNITS_PER_BANK cores in turn, nearest its NOC0 endpoint first (the MoE piece's "side" rule), outside the
-    columns of the site, the hub and the sender."""
+    columns of the site, the hub and the sender (and outside ``exclude_cores``: at 16 rows the second site's)."""
     grid = mesh_device.compute_with_storage_grid_size()
     anchors = MP.bank_anchors(mesh_device)
     cols = sorted({a.x for a in anchors})
@@ -561,7 +595,8 @@ def unit_cores(mesh_device, exclude_columns=(5, 6)):
         segment = range(ax, later[0] if later else grid.x)
         return (0 if x in segment else 1, (y - ay) % grid.y, (x - ax) % grid.x)
 
-    cells = [(x, y) for x in range(grid.x) for y in range(grid.y) if x not in exclude_columns]
+    skip = {tuple(c) for c in exclude_cores}
+    cells = [(x, y) for x in range(grid.x) for y in range(grid.y) if x not in exclude_columns and (x, y) not in skip]
     order = {b: sorted(cells, key=lambda c: cost(b, *c)) for b in range(BANKS)}
     used, out = set(), {b: [] for b in range(BANKS)}
     for _ in range(UNITS_PER_BANK):
@@ -578,6 +613,9 @@ class EndsHead:
     ``stack``: a Stack with at least one layer (its MLP half's transport, hub core and site are used as they are).
     ``site_index``: the head's entry in the Stack's site table (head_site; its gamma the final norm's weight).
     ``stream``: head_stream(...). ``K``: candidates per row (1: greedy).
+    ``rows``: 8, or 16 on a Stack(rows16=True) with a MoE layer: the 16-row sets' transport, arena and two sites; x,
+    the logits tiles and the lists are those of 16 rows ([16, 32] row tiles; head_compute.cpp through hifi_mm16);
+    the units keep clear of the second site's cores (the same placement on every chip).
     ``virtual``: bring-up on ONE chip with partners written by the host: {"mode": MODE_HEAD | MODE_ROOT, "n1", "idx1",
     "n2", "idx2"}: the hub merges landings of that size; a head's op to the root goes into slot idx2 of ITS OWN
     stage-2 landing (an own copy: no fabric connection)."""
@@ -587,7 +625,7 @@ class EndsHead:
         arrival counts into its words. land1 / land2: {slot index: (keys [8, K], ids [8, K])}."""
         import numpy as np
 
-        st, mt = self.st, self.mt
+        mt = self.mt
         updates = []
         for base, slots in ((self.a_land1, land1 or {}), (self.a_land2, land2 or {})):
             for i, (keys, ids) in slots.items():
@@ -598,7 +636,7 @@ class EndsHead:
                     .astype(np.uint32)
                 )
                 updates.append((base + i * self.list_bytes, pairs.tobytes()))
-        st.a.write_arena({(tuple(coord), self.hub): updates})
+        self.a.write_arena({(tuple(coord), self.hub): updates})
         gx = self.grid[0]
         shards = []
         for chip in range(self.mesh.get_num_devices()):
@@ -639,31 +677,40 @@ class EndsHead:
         )
         return [int(v) for v in page.flatten()[: len(want)]], list(want)
 
-    def __init__(self, stack, site_index, stream, K=1, virtual=None, wait_limit=None):
+    def __init__(self, stack, site_index, stream, K=1, virtual=None, wait_limit=None, rows=ROWS):
         self.st, self.mesh = stack, stack.mesh
         st = stack
         assert st.mt is not None and st.hub is not None, "add a layer first: the HEAD uses the MLP half's transport"
         assert 1 <= K <= 16
         self.K, self.site_index, self.stream, self.virtual = int(K), int(site_index), stream, virtual
-        self.list_bytes = ROWS * K * PAIR
-        self.topo, self.mt, self.hub = st.topo, st.mt, tuple(st.hub)
+        self.rows = int(rows)
+        assert self.rows in (ROWS, 2 * ROWS)
+        wide = self.rows != ROWS
+        assert not wide or (st.rows16 and st.mt16 is not None), "16 rows: a Stack(rows16=True) with a MoE layer"
+        self.row_tile, self.row_tile_f32 = ROW_TILE * (self.rows // ROWS), ROW_TILE_F32 * (self.rows // ROWS)
+        self.list_bytes = self.rows * K * PAIR
+        # the program set's transport and attention layer (the arena is one for both sets)
+        self.mt, self.a = (st.mt16, st.a16) if wide else (st.mt, st.a)
+        self.topo, self.hub = st.topo, tuple(st.hub)
         self.wait_limit = int(wait_limit or st.wait_limit)
         from models.experimental.hy4_preview.fused.layer_mlp import program as M
-        from models.experimental.hy4_preview.fused.layer_attn import program as A
 
         self.sender_core = M.SENDER
         rows, cols = self.topo.mesh_shape
-        # arena ranges on the hub core
-        self.a_slots = A_SLOTS
+        # arena ranges on the hub core: x at 0 (the MLP half's hub x buffer), the logits behind it
+        self.a_logits = K_TILES * self.row_tile
+        self.a_slots = self.a_logits + COLS * self.row_tile_f32
         self.a_land1 = self.a_slots + UNITS * self.list_bytes
         self.a_land2 = self.a_land1 + cols * self.list_bytes
         self.a_scratch = self.a_land2 + rows * self.list_bytes
         self.a_end = self.a_scratch + 3 * self.list_bytes + 64
+        assert wide or (self.a_logits, self.a_slots) == (A_LOGITS, A_SLOTS)
         assert (
-            self.a_end <= A.ARENA_BYTES and st.alias_hub and self.mt.x_address == st.a.at(0)
+            self.a_end <= st.arena_bytes and st.alias_hub and self.mt.x_address == self.a.at(0)
         ), "the hub's arena ranges"
-        self.units = unit_cores(self.mesh)
-        taken = {(c.x, c.y) for c in st.site.cores} | {self.hub, tuple(self.sender_core)}
+        site2 = [(c.x, c.y) for c in st.a16.site2.cores] if wide else []
+        self.units = unit_cores(self.mesh, exclude_cores=site2)
+        taken = {(c.x, c.y) for c in st.site.cores} | {self.hub, tuple(self.sender_core)} | set(site2)
         assert not taken & {c for c, _, _ in self.units}, "a unit core has another role"
         grid = self.mesh.compute_with_storage_grid_size()
         self.grid = (grid.x, grid.y)
@@ -671,7 +718,8 @@ class EndsHead:
         self.unit_crs = tp.core_set([c for c, _, _ in self.units])
         self.sync = tp.core_buffer(self.mesh, self.grid_crs, 64, ttnn.uint32, width=16)
         self._write_sync()
-        self._like = logits_tensor(self.mesh)  # (its accessor arguments stand in when a launch keeps no logits)
+        # (its accessor arguments stand in when a launch keeps no logits)
+        self._like = logits_tensor(self.mesh, self.rows)
         self.parsed = {}
         ttnn.synchronize_device(self.mesh)
 
@@ -759,30 +807,36 @@ class EndsHead:
         return mode, topo.n1(coord), topo.idx1(coord), topo.n2, topo.idx2(coord)
 
     def _chip_program(self, coord, ids_out, kept):
-        st, mt, a, topo = self.st, self.mt, self.st.a, self.topo
+        st, mt, a, topo = self.st, self.mt, self.a, self.topo
         coord = tuple(coord)
         root = coord == topo.root
+        wide = self.rows != ROWS
+        ROW_TILE, ROW_TILE_F32 = self.row_tile, self.row_tile_f32  # (the module's are the 8-row tiles)
         mode, n1, idx1, n2, idx2 = self._roles(coord)
         hub_noc = self._noc(self.hub)
         lo, hi = self._noc((0, 0)), self._noc((self.grid[0] - 1, self.grid[1] - 1))
         mc = [lo.x, lo.y, hi.x, hi.y, self.grid[0] * self.grid[1] - 1]
         defines = [
-            ("ROWS", str(ROWS)),
+            ("ROWS", str(self.rows)),
             ("HY4_SYNC", f"{self.sync.buffer_address()}u"),
             ("HY4_SPIN_LIMIT", f"{self.wait_limit}u"),
         ]
         dm = ttnn.DataMovementConfigDescriptor
         writer_cfg = dm(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1)
         reader_cfg = dm(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0)
+        # (16 rows: head_compute.cpp runs hifi_mm16, which sets the four phases itself: the MoE router's
+        # configuration at 16 rows)
         hifi4 = ttnn.ComputeConfigDescriptor(
-            math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
+            math_fidelity=ttnn.MathFidelity.LoFi if wide else ttnn.MathFidelity.HiFi4,
+            fp32_dest_acc_en=True,
+            math_approx_mode=False,
         )
         includes = [str(MP.KERNEL_DIR), str(tp.KERNEL_DIR)]
 
         def cb(index, cores, dtype, page, pages, row_tile=False):
             kwargs = dict(buffer_index=index, data_format=dtype, page_size=page)
             if row_tile:
-                kwargs["tile"] = ttnn.TileDescriptor(ttnn.Tile([ROWS, 32]))
+                kwargs["tile"] = ttnn.TileDescriptor(ttnn.Tile([self.rows, 32]))
             return ttnn.CBDescriptor(
                 total_size=page * pages, core_ranges=cores, format_descriptors=[ttnn.CBFormatDescriptor(**kwargs)]
             )
@@ -829,7 +883,7 @@ class EndsHead:
         unit_rt = ttnn.RuntimeArgs()
         for (x, y), _, _ in self.units:
             unit_rt[x][y] = [
-                a.at(A_LOGITS),
+                a.at(self.a_logits),
                 a.at(self.a_slots),
                 mt.word_address(tp.W_GATHER),
                 kept.buffer_address() if kept is not None else 0,
@@ -883,9 +937,10 @@ class EndsHead:
         io = [self.stream, self.sync, ids_out] + ([kept] if kept is not None else [])
         if root:
             sender_noc, staging, ready, bit = mt.x_source_args()
-            norm = NormOut(
+            norm = lambda xn, **blocks: NormOut(
+                **blocks,
                 gamma=None,
-                xn=a.xn,
+                xn=xn,
                 sender=sender_noc,
                 staging=staging,
                 ready=ready,
@@ -894,13 +949,27 @@ class EndsHead:
                 status=mt.word_address(tp.W_STATUS),
                 wait_limit=mt.wait_limit,
             )
-            s_io, s_desc = st.site.program(
-                a.streams, f=a.f, params=SiteRef(st.table, self.site_index), y=a.y, norm_out=norm
-            )
-            desc.kernels = list(desc.kernels) + list(s_desc.kernels)
-            desc.cbs = list(desc.cbs) + list(s_desc.cbs)
-            desc.semaphores = list(desc.semaphores) + list(s_desc.semaphores)
-            io = io + s_io
+            if wide:
+                # two sites side by side, one per row block, each with the post-mix of its own F rows (the 16-row
+                # MLP program's form: layer_mlp/program.py _chip_program); both count their shards on site core 0
+                # of the first, which makes the broadcast's op ready
+                m16, v = st.mlp16, st.a16.site2_views
+                first = st.site.cores[0]
+                gather = dict(blocks=2, gather_core=mt.noc_word((first.x, first.y)))
+                passes = [
+                    (st.site, a.streams, a.y, m16.f, norm(a.xn, block=0, **gather)),
+                    (st.a16.site2, v["x"], v["y"], m16.site2_tensors["f"], norm(v["xn"], block=1, **gather)),
+                ]
+            else:
+                passes = [(st.site, a.streams, a.y, a.f, norm(a.xn))]
+            for site, streams, y, f, norm_out in passes:
+                s_io, s_desc = site.program(
+                    streams, f=f, params=SiteRef(st.table, self.site_index), y=y, norm_out=norm_out
+                )
+                desc.kernels = list(desc.kernels) + list(s_desc.kernels)
+                desc.cbs = list(desc.cbs) + list(s_desc.cbs)
+                desc.semaphores = list(desc.semaphores) + list(s_desc.semaphores)
+                io = io + s_io
         # the chip's sender: the root's broadcast of x; another chip's one op with its list
         sender = Sender(
             self.mesh,
@@ -973,22 +1042,24 @@ class EndsHead:
 
     # ------------------------------------------------------------------------------------------ host side
     def read_hub(self, coord, image=None):
-        """A chip's hub ranges after a run: x [8, 6144] as it arrived, the logits [8, 3776] the units wrote, the units'
-        lists [units, 8, K, 2], the scratch lists [3, 8, K, 2] (chip, row, all) as (key, id) int64."""
+        """A chip's hub ranges after a run: x [rows, 6144] as it arrived, the logits [rows, 3776] the units wrote, the
+        units' lists [units, rows, K, 2], the scratch lists [3, rows, K, 2] (chip, row, all) as (key, id) int64."""
         import numpy as np
 
-        a = self.st.a
+        a = self.a
         image = a.read_arena(coord) if image is None else image
         raw = lambda off, n: a.arena_bytes(image, self.hub, off, n)
         from models.experimental.hy4_preview.fused.layer_attn.program import bytes_bf16, bytes_f32
 
-        x = ML.from_row_tiles(bytes_bf16(raw(0, K_TILES * ROW_TILE), (K_TILES, ROW_TILE // 2)))
-        logits = ML.from_row_tiles(bytes_f32(raw(A_LOGITS, COLS * ROW_TILE_F32)).reshape(COLS, ROW_TILE_F32 // 4))[
+        ROW_TILE, ROW_TILE_F32 = self.row_tile, self.row_tile_f32
+        tiles = (lambda t: ML.from_row_tiles(t)) if self.rows == ROWS else (lambda t: ML.from_row_tiles(t, self.rows))
+        x = tiles(bytes_bf16(raw(0, K_TILES * ROW_TILE), (K_TILES, ROW_TILE // 2)))
+        logits = tiles(bytes_f32(raw(self.a_logits, COLS * ROW_TILE_F32)).reshape(COLS, ROW_TILE_F32 // 4))[
             :, :VOCAB_PER_CHIP
         ]
         pairs = lambda off, n: torch.from_numpy(
             np.frombuffer(raw(off, n * self.list_bytes), dtype=np.uint32).astype(np.int64)
-        ).reshape(n, ROWS, self.K, 2)
+        ).reshape(n, self.rows, self.K, 2)
         return {"x": x, "logits": logits, "slots": pairs(self.a_slots, UNITS), "lists": pairs(self.a_scratch, 3)}
 
 
