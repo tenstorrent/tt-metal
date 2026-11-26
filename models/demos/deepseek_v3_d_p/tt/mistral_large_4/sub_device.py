@@ -76,11 +76,12 @@ class Trace:
         self.tid = None
 
     def split(self, kind, payload):
+        """kind: "load" / "clear" a manager, "cut" (a segment boundary only) or "sync" (replays synchronize there)."""
         ttnn.end_trace_capture(self.mesh, self.tid, cq_id=self.cq_id)
         self.program.append(("trace", self.tid))
         if kind == "load":
             self.mesh.load_sub_device_manager(payload)
-        else:
+        elif kind == "clear":
             self.mesh.clear_loaded_sub_device_manager()
         self.program.append((kind, payload))
         self.tid = ttnn.begin_trace_capture(self.mesh, cq_id=self.cq_id)
@@ -90,15 +91,22 @@ class Trace:
         return sum(1 for k, _ in self.program if k == "trace")
 
 
-def begin_capture(mesh, cq_id=0):
-    """ttnn.begin_trace_capture, or (MOE_OVERLAP on) a segmented Trace that the overlap's load / clear split."""
-    if not enabled():
+def begin_capture(mesh, cq_id=0, segmented=False):
+    """ttnn.begin_trace_capture, or (MOE_OVERLAP on, or ``segmented``) a segmented Trace that the overlap's load /
+    clear and the caller's cut_capture split."""
+    if not enabled() and not segmented:
         return ttnn.begin_trace_capture(mesh, cq_id=cq_id)
     assert not _capturing, "one capture at a time"
     t = Trace(mesh, cq_id)
     t.tid = ttnn.begin_trace_capture(mesh, cq_id=cq_id)
     _capturing.append(t)
     return t
+
+
+def cut_capture(kind="cut") -> None:
+    """Ends the current segment of the capture in progress: "cut" only, or "sync" (each replay synchronizes there)."""
+    assert kind in ("cut", "sync")
+    _capturing[-1].split(kind, None)
 
 
 def end_capture(mesh, handle, cq_id=0) -> None:
@@ -124,8 +132,10 @@ def execute(mesh, handle, cq_id=0, blocking=False) -> None:
             ttnn.execute_trace(mesh, payload, cq_id=handle.cq_id, blocking=False)
         elif kind == "load":
             mesh.load_sub_device_manager(payload)
-        else:
+        elif kind == "clear":
             mesh.clear_loaded_sub_device_manager()
+        elif kind == "sync":
+            ttnn.synchronize_device(mesh)
     if blocking:
         ttnn.synchronize_device(mesh)
 
@@ -143,7 +153,7 @@ def release(mesh, handle) -> None:
             elif kind == "load":
                 mesh.load_sub_device_manager(payload)
                 loaded = True
-            else:
+            elif kind == "clear":
                 mesh.clear_loaded_sub_device_manager()
                 loaded = False
     finally:

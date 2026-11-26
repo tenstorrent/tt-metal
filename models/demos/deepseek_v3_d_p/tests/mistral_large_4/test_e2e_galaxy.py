@@ -453,11 +453,20 @@ def _meta_suite(model, tokens, seq: int, chunk: int, layers, eager_final: dict, 
     ttnn.synchronize_device(mesh)
     dram0 = _dram_mb(mesh)
     t0 = time.time()
-    tid = sub_device.begin_capture(mesh)
+    # ML4_E2E_TRACE_SPLIT: "layer" ends a trace segment after every layer, "layer_sync" also synchronizes the device
+    # there at every replay (a race across layer boundaries goes away with the second, not the first)
+    split = os.environ.get("ML4_E2E_TRACE_SPLIT", "")
+    assert split in ("", "layer", "layer_sync"), split
+    cut = None
+    if split:
+        res["trace_split"] = split
+        cut = lambda k, i: sub_device.cut_capture("sync" if split == "layer_sync" else "cut")  # noqa: E731
+    tid = sub_device.begin_capture(mesh, segmented=bool(split))
     try:
-        final = model.forward_meta(h_in, state, layers)
+        final = model.forward_meta(h_in, state, layers, after_layer=cut)
     finally:
         sub_device.end_capture(mesh, tid)
+    res["trace_segments"] = sub_device.last_segments if split or sub_device.enabled() else 1
     res["capture_seconds"] = round(time.time() - t0, 2)
     res["trace_dram_mb"] = round(_dram_mb(mesh) - dram0, 1)
 
