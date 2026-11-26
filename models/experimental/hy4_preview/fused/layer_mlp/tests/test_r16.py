@@ -202,9 +202,8 @@ def step(mlp, w, hf, rows, label, masks=()):
     mlp.set_rows((1 << mlp.rows) - 1)
     mlp.set_streams(hf["streams_mid"][rows].float())
     g50.run_checked(mlp, label)
-    for mask in masks:
+    for mask in masks:  # (a masked step is compared with the step before it, which has every row decoding)
         g50.masked_step(mlp, mask, label)
-    if masks:
         g50.run_checked(mlp, label + " again with every row")
     if mlp.out_split:
         mlp.run_post()
