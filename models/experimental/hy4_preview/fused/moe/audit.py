@@ -135,8 +135,7 @@ def router_feed_audit(op, x_arrived=True):
     and compute returns at once; with it the reader streams every block whatever happens and compute takes every
     block (ROUTER_DRAIN)."""
     r = 1 if x_arrived else 0
-    kb = 48 if op.router_prefetch else 8  # compute's block
-    rb = 16 if op.router_prefetch else kb  # the reader's
+    rb, kb, _, _ = op._router_ring()  # the reader's block, compute's (K tiles a matmul call)
     stream = 1 if op.router_prefetch else r
     rows = [
         ("router_compute", "cb_x", K_TILES * r, K_TILES * r),  # router_writer.cpp pushes x when it saw the start
@@ -148,7 +147,8 @@ def router_feed_audit(op, x_arrived=True):
     if op.router_prefetch:
         # the ring holds whole blocks of the reader and of compute, and the two cannot wait for each other: with p
         # tiles pushed and not yet taken, the reader waits (cb_reserve_back of 4 of its blocks, 64 tiles) only while
-        # p > ring - 64 and compute (cb_wait_front of 48) only while p < 48: both at once needs ring < 112
-        assert op.router_prefetch % rb == 0 and op.router_prefetch % kb == 0
-        assert op.router_prefetch >= 64 + 48, op.router_prefetch
+        # p > ring - 64 and compute (cb_wait_front of its block: 48, or 32) only while p < that: both at once needs
+        # ring < 64 + compute's block
+        assert op.router_prefetch % rb == 0 and op.router_prefetch % kb == 0 and K_TILES % kb == 0
+        assert op.router_prefetch >= 64 + kb, op.router_prefetch
     return rows

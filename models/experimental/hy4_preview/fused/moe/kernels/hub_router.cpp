@@ -116,6 +116,7 @@ void kernel_main() {
         }
     }
 #endif
+    HY4_MARK(3, x_l1);    // (program.py role_buffers: every role's large buffer starts at one address)
     HY4_MARK(0, 0xA001);  // sending x
     // 1. x to every core; the router cores start
     // Every NOC wait is bounded: a hub that cannot send says so in the status words and ends; the other cores then
@@ -123,6 +124,24 @@ void kernel_main() {
     uint32_t failed = 0;
     if (!hy4moe::grid_mcast_write(x_addr, mc_x0, mc_y0, mc_x1, mc_y1, x_l1, x_bytes, mc_dests)) {
         failed = 1;
+#ifdef HUB_GO_WRITE
+        // (program.py hub_go="write") the start word follows x through the same command buffer: no wait for the
+        // acknowledgements of 98 KB on 119 cores in front of it. Staging: bytes 48.. of the meta scratch (the relay's
+        // are 32..47), at each word's offset in the 16-byte word.
+#ifndef HY4_PROBE_NO_START
+    } else if (!hy4moe::grid_mcast_word(
+                   mc_x0,
+                   mc_y0,
+                   mc_x1,
+                   mc_y1,
+                   hy4moe::sem(hy4moe::SEM_X),
+                   1,
+                   ((meta_l1 + hy4moe::META_SCRATCH) & ~15u) + 48u + (hy4moe::sem(hy4moe::SEM_X) & 15u),
+                   mc_dests)) {
+        failed = 3;
+#endif
+    }
+#else
     } else if (!hy4moe::writes_flushed()) {
         failed = 4;
 #ifdef HY4_PROBE_NO_START  // (test only: the router cores never get their start word and run into their bound)
@@ -131,6 +150,7 @@ void kernel_main() {
     } else if (!hy4moe::grid_mcast_inc(mc_x0, mc_y0, mc_x1, mc_y1, hy4moe::sem(hy4moe::SEM_X), 1, mc_dests)) {
         failed = 3;
     }
+#endif
 #endif
     if (failed) {
         status[hy4moe::ST_HUB] = failed;
@@ -311,6 +331,21 @@ void kernel_main() {
     // 5. the meta page to every core, then the release
     if (!hy4moe::grid_mcast_write(meta_l1, mc_x0, mc_y0, mc_x1, mc_y1, meta_l1, hy4moe::META_BYTES, mc_dests)) {
         failed = 2;
+#ifdef HUB_GO_WRITE
+        // the release follows the meta page through the same command buffer (grid_mcast_word); the acknowledgements
+        // are waited for after the release stamp (below, or at the end of the relay), off the cores' path
+    } else if (!hy4moe::grid_mcast_word(
+                   mc_x0,
+                   mc_y0,
+                   mc_x1,
+                   mc_y1,
+                   hy4moe::sem(hy4moe::SEM_GO),
+                   1,
+                   ((meta_l1 + hy4moe::META_SCRATCH) & ~15u) + 48u + (hy4moe::sem(hy4moe::SEM_GO) & 15u),
+                   mc_dests)) {
+        failed = 3;
+    }
+#else
     } else if (!hy4moe::writes_flushed()) {
         failed = 4;
     } else if (!hy4moe::grid_mcast_inc(mc_x0, mc_y0, mc_x1, mc_y1, hy4moe::sem(hy4moe::SEM_GO), 1, mc_dests)) {
@@ -318,6 +353,7 @@ void kernel_main() {
     } else if (!hy4moe::atomics_flushed()) {
         failed = 4;
     }
+#endif
     status[hy4moe::ST_HUB] = failed;
     HY4_MARK(0, 0xA005 | (failed << 16));  // released
 #ifdef FIN_RELAY_HUB
@@ -350,6 +386,11 @@ void kernel_main() {
 #else
 #ifdef HY4_TIMING
     status[hy4moe::ST_HUB_TIMING + 2] = hy4moe::now() - t0;
+#endif
+#ifdef HUB_GO_WRITE
+    if (!failed && !hy4moe::writes_flushed()) {
+        status[hy4moe::ST_HUB] = 4;
+    }
 #endif
 #endif
     HY4_MARK(0, 0xA0FF);  // the MoE hub's part ended

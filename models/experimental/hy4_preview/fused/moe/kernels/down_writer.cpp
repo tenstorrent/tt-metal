@@ -60,7 +60,8 @@ void kernel_main() {
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta_l1 + hy4moe::META_CTR_ACT);
 
     uint32_t U = 0;
-    HY4_MARK(0, 0xE001);  // waiting for the release
+    HY4_MARK(3, get_write_ptr(cb_act));  // (program.py role_buffers: every role's large buffer starts at one address)
+    HY4_MARK(0, 0xE001);                 // waiting for the release
     const bool released = hy4moe::wait_release();
     HY4_MARK(0, 0xE002 | (static_cast<uint32_t>(released) << 16));
     if (released) {
@@ -159,7 +160,41 @@ void kernel_main() {
         }
     }
     // (bounded NOC waits: a core that cannot send reports it and ends)
+#if defined(HY4_OUT_SPLIT)
+    // (program.py rows=16 with out_split) The output buffer holds the 16 rows as TWO 8-row payloads, rows 0..7 and
+    // behind them rows 8..15, each as [8, 32] row tiles (what the 8-row program leaves for its 8 rows: the layer's
+    // two sites then each take their own rows as they do at 8 rows). A [16, 32] tile is two faces of 16 rows: each
+    // face's two halves go to their payload by a write of their own (4 writes of 4 ROWS bytes a tile in place of one
+    // of the core's tiles).
+    static_assert(ROWS == 16, "out_split: 16 token rows");
+    constexpr uint32_t half = hy4moe::ROW_TILE_BYTES / 4;  // 8 rows x 16 columns of BF16
+    constexpr uint32_t block_bytes = 192 * 2 * half;       // an 8-row payload: 192 tiles of [8, 32]
 #ifdef HY4_DOWN_SHARED
+    constexpr uint32_t split_step = col_step;
+#else
+    constexpr uint32_t split_step = 1;
+#endif
+    bool send_failed = false;
+    for (uint32_t c = 0; c < cols && !send_failed; ++c) {
+        const uint32_t tile = src + c * hy4moe::ROW_TILE_BYTES;
+        const uint32_t column = col0 + c * split_step;
+        for (uint32_t piece = 0; piece < 4 && !send_failed; ++piece) {  // piece = 2 face + block
+            const uint32_t face = piece >> 1;
+            const uint32_t block = piece & 1;
+            send_failed = !hy4moe::write_buf_free();
+            if (!send_failed) {
+                noc_async_write(
+                    tile + piece * half,
+                    get_noc_addr(hub_x, hub_y, out_addr + block * block_bytes + column * 2 * half + face * half),
+                    half);
+            }
+        }
+    }
+    (void)out_noc;
+    if (!send_failed) {
+        send_failed = !hy4moe::writes_flushed() || !hy4moe::atomic_buf_free();
+    }
+#elif defined(HY4_DOWN_SHARED)
     bool send_failed = false;
     for (uint32_t c = 0; c < cols && !send_failed; ++c) {  // tile c is output column col0 + 8 c
         send_failed = !hy4moe::write_buf_free();

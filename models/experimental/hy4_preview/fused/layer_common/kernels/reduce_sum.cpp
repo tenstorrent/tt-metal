@@ -13,6 +13,12 @@
 #include "api/compute/compute_kernel_hw_startup.h"
 
 #include "collective_compute.hpp"
+#ifdef HY4L_SUM_PAIRS  // (transport.py Transport(pair_sum=True)) two slots at a time through the FPU
+#include "reduce_pairs.hpp"
+#define HY4L_SUM hy4l::sum_pairs
+#else
+#define HY4L_SUM hy4_collective::sum_slots
+#endif
 
 constexpr uint32_t cb_s1 = get_compile_time_arg_val(0);
 constexpr uint32_t cb_sum = get_compile_time_arg_val(1);
@@ -26,11 +32,11 @@ constexpr bool is_root = get_compile_time_arg_val(7) == 1;
 void kernel_main() {
     compute_kernel_hw_startup(cb_s1, cb_sum);
     cb_wait_front(cb_s1, n1 * tiles);
-    hy4_collective::sum_slots(cb_s1, n1, tiles, cb_sum);
+    HY4L_SUM(cb_s1, n1, tiles, cb_sum);
     cb_pop_front(cb_s1, n1 * tiles);
     if constexpr (is_root) {
         cb_wait_front(cb_s2, n2 * tiles);
-        hy4_collective::sum_slots(cb_s2, n2, tiles, cb_f);
+        HY4L_SUM(cb_s2, n2, tiles, cb_f);
         cb_pop_front(cb_s2, n2 * tiles);
     }
 }

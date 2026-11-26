@@ -39,7 +39,8 @@ void kernel_main() {
 
     volatile tt_l1_ptr uint32_t* ctl = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_ctl));
     volatile tt_l1_ptr uint32_t* start = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(hy4moe::SEM_X));
-    HY4_MARK(0, 0xB001);  // waiting for x
+    HY4_MARK(3, get_write_ptr(cb_x));  // (program.py role_buffers: every role's large buffer starts at one address)
+    HY4_MARK(0, 0xB001);               // waiting for x
     const uint32_t released = hy4moe::wait_ge(start, 1) ? 1 : 0;
     HY4_MARK(0, 0xB002 | (released << 16));  // x seen (or given up)
     if (released) {
@@ -63,7 +64,315 @@ void kernel_main() {
     ckernel::mailbox_write(ckernel::ThreadId::UnpackThreadId, released);
     ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, released);
     ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, released);
-#ifdef ROUTER_ROWS
+#if defined(ROUTER_SCAN) && ROWS == 16
+    // (program.py rows=16 with router_scan) The scan below for 16 token rows on the same 8 router cores: core c
+    // finishes rows c and c + 8. A score tile is [16, 32] FP32 (2048 B); it goes to the other seven cores as before
+    // (this RISC to the cores 0..3, the NCRISC to 4..7), then each RISC takes the K best of BOTH rows over its four
+    // columns (a column's tag is waited for and cleared once, with the first row), the NCRISC leaves two half lists
+    // (the first two send slots of the row buffer), and this RISC merges, computes the weights and writes the two
+    // rows into the hub's picks buffer (two staging words, 64 bytes apart: the two destinations are 16 K bytes
+    // apart, so they share their offset in the 16-byte word).
+    if (released) {
+        constexpr uint32_t K = 8;
+        constexpr uint32_t NR = hy4moe::ROWS_PER_CORE;
+        constexpr uint32_t COLS = hy4moe::ROUTER_COLS;
+        constexpr uint32_t bias_addr = get_compile_time_arg_val(7);
+        constexpr uint32_t picks_addr = get_compile_time_arg_val(9);
+        constexpr uint32_t scale_q16 = get_compile_time_arg_val(10);
+        constexpr uint32_t status_addr = get_compile_time_arg_val(11);
+        constexpr uint32_t peers_ct = 12;
+        const uint32_t scratch = get_write_ptr(cb_ctl);
+        const uint32_t rowbuf = HY4_ROWBUF;
+        const uint32_t scan = get_write_ptr(HY4_SCAN_CB);  // (never pushed: the buffer's base)
+        cb_push_back(cb_x, x_tiles);                       // written by the hub's multicast
+        // every expert's bias, from the hub's table while compute runs
+        noc_async_read(get_noc_addr(hub_x, hub_y, bias_addr), scan + hy4moe::SCAN_BIAS, 1024);
+        HY4_MARK(0, 0xB003);  // waiting for the score tile
+        cb_wait_front(cb_out, 1);
+        HY4_MARK(0, 0xB004);  // the score tile is there; waiting for the bias
+#if defined(HY4_TIMING) && defined(ROUTER_STAMPS)
+        t_scores = hy4moe::now();
+#endif
+        noc_async_read_barrier();
+        HY4_MARK(0, 0xB005);  // sending the tile, scanning
+        invalidate_l1_cache();
+        const uint32_t tile = get_read_ptr(cb_out);
+        const int32_t* bias = reinterpret_cast<const int32_t*>(scan + hy4moe::SCAN_BIAS);
+        auto tag_of = [&](uint32_t c) {
+            return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::scan_tag(rowbuf, c));
+        };
+        tag_of(column)[0] = 1;  // (this core's own tag: the source of its tag writes)
+#if defined(HY4_TIMING) && defined(ROUTER_STAMPS)
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(12))[0] = hy4moe::now() - t0;
+#endif
+        volatile tt_l1_ptr uint32_t* cut_go =
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(hy4moe::SEM_CUT_GO));
+        volatile tt_l1_ptr uint32_t* cut_done =
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(hy4moe::SEM_CUT_DONE));
+        cut_done[0] = 0;
+        cut_go[0] = tile;  // the NCRISC starts on the tile's address
+        bool sending = true;
+        // (the tile to a core, then the tag through the same command buffer to the same core: it lands after it)
+        auto send_tile = [&](uint32_t p) {
+            if (p == column || !sending) {
+                return;
+            }
+            const uint32_t px = kernel_compile_time_args[peers_ct + 2 * p];
+            const uint32_t py = kernel_compile_time_args[peers_ct + 2 * p + 1];
+            const uint32_t tag = hy4moe::scan_tag(rowbuf, column);
+            sending = hy4moe::write_buf_free();
+            if (sending) {
+                noc_async_write(
+                    tile,
+                    get_noc_addr(px, py, scan + hy4moe::SCAN_TILES + column * hy4moe::SCAN_TILE_BYTES),
+                    hy4moe::SCAN_TILE_BYTES);
+                sending = hy4moe::write_buf_free();
+            }
+            if (sending) {
+                noc_async_write(tag, get_noc_addr(px, py, tag), 4);
+            }
+        };
+        auto column_tile = [&](uint32_t c) {
+            return reinterpret_cast<const uint32_t*>(
+                c == column ? tile : scan + hy4moe::SCAN_TILES + c * hy4moe::SCAN_TILE_BYTES);
+        };
+        for (uint32_t p = 0; p < COLS / 2; ++p) {
+            send_tile(p);
+        }
+        hy4moe::Candidate best[NR][K];
+        for (uint32_t i = 0; i < NR; ++i) {
+            for (uint32_t j = 0; j < K; ++j) {
+                best[i][j].key = INT32_MIN;
+                best[i][j].score = 0;
+                best[i][j].id = 0;
+            }
+        }
+        bool all = true;
+        auto scan_columns = [&](uint32_t c0, uint32_t c1) {
+            for (uint32_t c = c0; c < c1; ++c) {
+                for (uint32_t i = 0; i < NR; ++i) {  // (the column's tag: waited for and cleared with the first row)
+                    all = hy4moe::scan_column<K>(
+                              best[i],
+                              c,
+                              column + i * COLS,
+                              column_tile(c),
+                              bias,
+                              (c == column || i > 0) ? nullptr : tag_of(c)) &&
+                          all;
+                }
+            }
+        };
+        scan_columns(0, COLS / 2);
+#if defined(HY4_TIMING) && defined(ROUTER_STAMPS)
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(13))[0] = hy4moe::now() - t0;
+#endif
+        HY4_MARK(0, 0xB006);  // its half scanned; waiting for the NCRISC's
+        if (hy4moe::wait_ge(cut_done, 1)) {
+            invalidate_l1_cache();
+            for (uint32_t i = 0; i < NR; ++i) {
+                volatile tt_l1_ptr uint32_t* half = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+                    hy4moe::scan_half(rowbuf) + i * hy4moe::ROW_SLOT);
+                for (uint32_t j = 0; j < K; ++j) {  // (ids above this RISC's: an equal key stays behind)
+                    hy4moe::insert_candidate<K>(
+                        best[i],
+                        static_cast<int32_t>(half[3 * j]),
+                        static_cast<int32_t>(half[3 * j + 1]),
+                        half[3 * j + 2]);
+                }
+            }
+        } else {
+            cut_go[0] = 0;  // (the NCRISC gave up before it was asked: its half is done here)
+            for (uint32_t p = COLS / 2; p < COLS; ++p) {
+                send_tile(p);
+            }
+            scan_columns(COLS / 2, COLS);
+            hy4moe::report(hub_x, hub_y, status_addr, hy4moe::ST_ROUTER, 8, scratch);
+        }
+        cut_done[0] = 0;
+#if defined(HY4_TIMING) && defined(ROUTER_STAMPS)
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(14))[0] = hy4moe::now() - t0;
+#endif
+        HY4_MARK(0, 0xB007 | (static_cast<uint32_t>(all) << 16));  // weights, the rows' results to the hub
+        for (uint32_t i = 0; i < NR; ++i) {
+            int32_t sq[K];
+            uint16_t weights[K];
+            for (uint32_t j = 0; j < K; ++j) {
+                sq[j] = best[i][j].score;
+            }
+            hy4moe::pick_weights<K>(sq, scale_q16, weights);
+            // row `column + i COLS` of [ROWS][K ids | K weights] uint16
+            const uint32_t dst = picks_addr + (column + i * COLS) * 4 * K;
+            const uint32_t stage = rowbuf + hy4moe::ROW_PICKS + 64 * i + (dst & 15u);  // (congruent mod 16 with dst)
+            volatile tt_l1_ptr uint16_t* out = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(stage);
+            for (uint32_t j = 0; j < K; ++j) {
+                out[j] = static_cast<uint16_t>(best[i][j].id);
+                out[K + j] = weights[j];
+            }
+            if (hy4moe::write_buf_free()) {
+                noc_async_write(stage, get_noc_addr(hub_x, hub_y, dst), 4 * K);
+            }
+        }
+#if defined(HY4_TIMING) && defined(ROUTER_STAMPS)
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(15))[0] = hy4moe::now() - t0;
+#endif
+        if (hy4moe::write_buf_free()) {  // the FP32 scores, for the host
+            noc_async_write(
+                tile,
+                get_noc_addr(hub_x, hub_y, scores_addr + column * hy4moe::ROW_TILE_BYTES_F32),
+                hy4moe::ROW_TILE_BYTES_F32);
+            hy4moe::writes_flushed();  // (every write out of the tile has taken its data before it is popped)
+        }
+        cb_pop_front(cb_out, 1);
+        if (!all || !sending) {
+            hy4moe::report(hub_x, hub_y, status_addr, hy4moe::ST_ROUTER, all ? 5 : 6, scratch);
+        }
+    }
+#elif defined(ROUTER_SCAN)
+    // (program.py router_scan; with ROUTER_ROWS and ROUTER_CUT2 defined: the hub's side and the two hand-over words
+    // are theirs) Router core r finishes row r from ALL 256 scores: every core sends its score tile to the other
+    // seven (the tile, then a tag word, plain writes; this RISC to the cores 0..3, the NCRISC to 4..7), then this
+    // RISC takes the K best of its row over the columns 0..3 and the NCRISC over 4..7 (router_pick.hpp scan_column:
+    // the hub's keys and order), and this RISC merges the two halves, computes the weights and writes the row into
+    // the hub's picks buffer. Against ROUTER_ROWS with ROUTER_CUT2: 256 candidates a core as before, but one list
+    // of K over 128 candidates a RISC (about 30 insertions) in place of four lists of K over 32 (about 76), and no
+    // merge of 64.
+    if (released) {
+        constexpr uint32_t K = 8;
+        constexpr uint32_t bias_addr = get_compile_time_arg_val(7);
+        constexpr uint32_t picks_addr = get_compile_time_arg_val(9);
+        constexpr uint32_t scale_q16 = get_compile_time_arg_val(10);
+        constexpr uint32_t status_addr = get_compile_time_arg_val(11);
+        constexpr uint32_t peers_ct = 12;
+        const uint32_t scratch = get_write_ptr(cb_ctl);
+        const uint32_t rowbuf = HY4_ROWBUF;
+        const uint32_t scan = get_write_ptr(HY4_SCAN_CB);  // (never pushed: the buffer's base)
+        cb_push_back(cb_x, x_tiles);                       // written by the hub's multicast
+        // every expert's bias, from the hub's table while compute runs
+        noc_async_read(get_noc_addr(hub_x, hub_y, bias_addr), scan + hy4moe::SCAN_BIAS, 1024);
+        HY4_MARK(0, 0xB003);  // waiting for the score tile
+        cb_wait_front(cb_out, 1);
+        HY4_MARK(0, 0xB004);  // the score tile is there; waiting for the bias
+#if defined(HY4_TIMING) && defined(ROUTER_STAMPS)
+        t_scores = hy4moe::now();
+#endif
+        noc_async_read_barrier();
+        HY4_MARK(0, 0xB005);  // sending the tile, scanning
+        invalidate_l1_cache();
+        const uint32_t tile = get_read_ptr(cb_out);
+        const int32_t* bias = reinterpret_cast<const int32_t*>(scan + hy4moe::SCAN_BIAS);
+        auto tag_of = [&](uint32_t c) {
+            return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::scan_tag(rowbuf, c));
+        };
+        tag_of(column)[0] = 1;  // (this core's own tag: the source of its tag writes)
+#if defined(HY4_TIMING) && defined(ROUTER_STAMPS)
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(12))[0] = hy4moe::now() - t0;
+#endif
+        volatile tt_l1_ptr uint32_t* cut_go =
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(hy4moe::SEM_CUT_GO));
+        volatile tt_l1_ptr uint32_t* cut_done =
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(hy4moe::SEM_CUT_DONE));
+        cut_done[0] = 0;
+        cut_go[0] = tile;  // the NCRISC starts on the tile's address
+        bool sending = true;
+        // (the tile to a core, then the tag through the same command buffer to the same core: it lands after it)
+        auto send_tile = [&](uint32_t p) {
+            if (p == column || !sending) {
+                return;
+            }
+            const uint32_t px = kernel_compile_time_args[peers_ct + 2 * p];
+            const uint32_t py = kernel_compile_time_args[peers_ct + 2 * p + 1];
+            const uint32_t tag = hy4moe::scan_tag(rowbuf, column);
+            sending = hy4moe::write_buf_free();
+            if (sending) {
+                noc_async_write(
+                    tile,
+                    get_noc_addr(px, py, scan + hy4moe::SCAN_TILES + column * hy4moe::SCAN_TILE_BYTES),
+                    hy4moe::SCAN_TILE_BYTES);
+                sending = hy4moe::write_buf_free();
+            }
+            if (sending) {
+                noc_async_write(tag, get_noc_addr(px, py, tag), 4);
+            }
+        };
+        auto column_tile = [&](uint32_t c) {
+            return reinterpret_cast<const uint32_t*>(
+                c == column ? tile : scan + hy4moe::SCAN_TILES + c * hy4moe::SCAN_TILE_BYTES);
+        };
+        for (uint32_t p = 0; p < ROWS / 2; ++p) {
+            send_tile(p);
+        }
+        hy4moe::Candidate best[K];
+        for (uint32_t j = 0; j < K; ++j) {
+            best[j].key = INT32_MIN;
+            best[j].score = 0;
+            best[j].id = 0;
+        }
+        bool all = true;
+        for (uint32_t c = 0; c < ROWS / 2; ++c) {
+            all =
+                hy4moe::scan_column<K>(best, c, column, column_tile(c), bias, c == column ? nullptr : tag_of(c)) && all;
+        }
+#if defined(HY4_TIMING) && defined(ROUTER_STAMPS)
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(13))[0] = hy4moe::now() - t0;
+#endif
+        HY4_MARK(0, 0xB006);  // its half scanned; waiting for the NCRISC's
+        if (hy4moe::wait_ge(cut_done, 1)) {
+            invalidate_l1_cache();
+            volatile tt_l1_ptr uint32_t* half =
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::scan_half(rowbuf));
+            for (uint32_t j = 0; j < K; ++j) {  // (ids above this RISC's: an equal key stays behind)
+                hy4moe::insert_candidate<K>(
+                    best, static_cast<int32_t>(half[3 * j]), static_cast<int32_t>(half[3 * j + 1]), half[3 * j + 2]);
+            }
+        } else {
+            cut_go[0] = 0;  // (the NCRISC gave up before it was asked: its half is done here)
+            for (uint32_t p = ROWS / 2; p < ROWS; ++p) {
+                send_tile(p);
+            }
+            for (uint32_t c = ROWS / 2; c < ROWS; ++c) {
+                all =
+                    hy4moe::scan_column<K>(best, c, column, column_tile(c), bias, c == column ? nullptr : tag_of(c)) &&
+                    all;
+            }
+            hy4moe::report(hub_x, hub_y, status_addr, hy4moe::ST_ROUTER, 8, scratch);
+        }
+        cut_done[0] = 0;
+#if defined(HY4_TIMING) && defined(ROUTER_STAMPS)
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(14))[0] = hy4moe::now() - t0;
+#endif
+        HY4_MARK(0, 0xB007 | (static_cast<uint32_t>(all) << 16));  // weights, the row's result to the hub
+        int32_t sq[K];
+        uint16_t weights[K];
+        for (uint32_t j = 0; j < K; ++j) {
+            sq[j] = best[j].score;
+        }
+        hy4moe::pick_weights<K>(sq, scale_q16, weights);
+        const uint32_t dst = picks_addr + column * 4 * K;  // row `column` of [ROWS][K ids | K weights] uint16
+        const uint32_t stage = rowbuf + hy4moe::ROW_PICKS + (dst & 15u);  // (congruent mod 16 with the destination)
+        volatile tt_l1_ptr uint16_t* out = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(stage);
+        for (uint32_t j = 0; j < K; ++j) {
+            out[j] = static_cast<uint16_t>(best[j].id);
+            out[K + j] = weights[j];
+        }
+        if (hy4moe::write_buf_free()) {
+            noc_async_write(stage, get_noc_addr(hub_x, hub_y, dst), 4 * K);
+        }
+#if defined(HY4_TIMING) && defined(ROUTER_STAMPS)
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(15))[0] = hy4moe::now() - t0;
+#endif
+        if (hy4moe::write_buf_free()) {  // the FP32 scores, for the host
+            noc_async_write(
+                tile,
+                get_noc_addr(hub_x, hub_y, scores_addr + column * hy4moe::ROW_TILE_BYTES_F32),
+                hy4moe::ROW_TILE_BYTES_F32);
+            hy4moe::writes_flushed();  // (every write out of the tile has taken its data before it is popped)
+        }
+        cb_pop_front(cb_out, 1);
+        if (!all || !sending) {
+            hy4moe::report(hub_x, hub_y, status_addr, hy4moe::ST_ROUTER, all ? 5 : 6, scratch);
+        }
+    }
+#elif defined(ROUTER_ROWS)
     // (program.py router_rows) The top K of row r is finished on router core r instead of on the hub, the 8 rows at
     // once: every router core cuts its 32 experts to the K best of each row (as with ROUTER_CANDIDATES), hands row
     // r's list to core r (a write of the list, then a write of a tag word: plain writes, no atomics), core r merges

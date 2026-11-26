@@ -1,0 +1,594 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""serve/board_engine.py BoardEngine (the six operations of the serving loop on the device: the prefill stack in a
+workbench, the fused decode model on a pool of frames) on the 8x4 mesh.
+
+    HY4_MOCK=1 pytest <this file>                      (the decode side and the copies compiled; no stack, nothing runs)
+    TT_METAL_OPERATION_TIMEOUT_SECONDS=30 pytest <this file> -x
+
+Env: HY4_DM_LAYERS (6 | 78), HY4_DM_SPLIT (tp8g4), HY4_BE_MAX_SEQ (32768: the workbench and the longest conversation),
+HY4_BE_POOL (16 frames: 12 the store's, 4 for the references), HY4_BE_STAGES ("conv,sched"; "none": build and close),
+HY4_PDM_SHARED (layers with one copy of the experts), HY4_BE_STEPS (6 decode steps a check), HY4_BE_TRACE_MB (the
+trace region; default the model's 256).
+
+conv   conversations of random tokens through the store (kv_store KvStore) and the ONE workbench, as the loop does
+       it (begin, copy_in, passes, copy_out, bind, write_tables, decode passes, unbind, end with trim):
+         first turns of A (5,000 tokens), B (9,500: two frames), C (20,000: three), D (300)
+         second turns: A + 700 (the passes restart at 4,096 over one frame copied in), B + 3,000 (restart at 8,192)
+         C evicted by hand, E (12,000) takes its frames, C again (prefilled again, into other frames)
+         G (30,000: four frames, more than is free): the store evicts the least recently used
+         F: a fork of B (its first 8,192 tokens copied inside the pool, then 600 tokens of its own)
+       Every decode is free-running greedy from the last prompt token, ALONE in its pass, tokens and logits kept.
+       Then every prompt is prefilled ALONE from position 0 in the workbench, copied out to frames in order that the
+       store never had, and decoded alone: tokens and logits against the store's run of the same prompt, bit for bit.
+       C before its eviction against C after it likewise. At the end the conversations the store still holds decode
+       TOGETHER in the same passes, each against its run alone; and once more with a prefill of ANOTHER conversation
+       (two passes in the workbench, the restore, a copy into the pool) between two of their passes.
+golden (HY4_BE_STAGES=golden,...; HY4_GOLDEN_DIR's 31-token and 3,000-token decode goldens of the depth): the first
+       two parts of fused/model/tests/test_prefill_decode_model.py on the engine (prompt -> workbench -> pool ->
+       decode, teacher-forced): tokens and logits against the goldens, next to that test's in-place figures; then
+       prompts of 1,000 to 12,000 tokens against the IN-PLACE model's first token and logits of the same prompts
+       (fused/model/tests/test_inplace_ref.py writes them).
+retrieval (HY4_BE_STAGES=...,retrieval; HY4_BE_RETRIEVE: prompt sizes): a measurement of the model through the
+       engine: "the access code of record k?" over documents of 1,200 to 60,000 tokens; logged, nothing asserted.
+sched  tests/test_scheduler.py's contract (the prefix of a pass is in the workbench; a request joins decode only
+       after its copy-out; first step = last prompt token at position N - 1, then consecutive positions; never more
+       steps than rows; tables written before the first pass after a binding change) asserted on the real engine
+       under the real Scheduler: first turns, second turns, a fork, a prompt cached whole, more requests than rows,
+       a pool too small (waits, evictions, a re-prefill).
+Lines start with HY4_BE.
+"""
+
+import os
+import threading
+import time
+
+import numpy as np
+import pytest
+import torch
+from loguru import logger
+
+from models.experimental.hy4_preview.fused.kv_store import device as kv_device
+from models.experimental.hy4_preview.fused.kv_store import frames as fr
+from models.experimental.hy4_preview.fused.kv_store.manager import KvStore
+from models.experimental.hy4_preview.fused.model.prefill_decode_model import TRACE_REGION, PrefillDecodeModel
+from models.experimental.hy4_preview.fused.model.program import ROWS, is_mock
+from models.experimental.hy4_preview.fused.model.tests import test_decode_model as TD
+from models.experimental.hy4_preview.fused.projections import prepare as PP
+from models.experimental.hy4_preview.fused.serve.board_engine import BoardEngine
+from models.experimental.hy4_preview.fused.serve.config import ServeConfig
+from models.experimental.hy4_preview.fused.serve.scheduler import Request, Scheduler
+from models.experimental.hy4_preview.tt import prefill_bridge as pb
+
+MAX_SEQ = int(os.environ.get("HY4_BE_MAX_SEQ", "32768"))
+POOL = int(os.environ.get("HY4_BE_POOL", "16"))
+STAGES = os.environ.get("HY4_BE_STAGES", "conv,sched").split(",")
+SHARED = [int(v) for v in os.environ.get("HY4_PDM_SHARED", "").split(",") if v]
+STEPS = int(os.environ.get("HY4_BE_STEPS", "6"))
+SPLIT = os.environ.get("HY4_DM_SPLIT", "tp8g4")
+CHUNK, FRAME = fr.PERIOD, fr.FRAME_TOKENS
+REF = 4  # pool frames the store does not manage: the references'
+
+galaxy = pytest.mark.parametrize(
+    "device_params, mesh_device",
+    [(dict(pb.device_params(), trace_region_size=int(os.environ.get("HY4_BE_TRACE_MB", TRACE_REGION >> 20)) << 20), TD.MESH)],
+    indirect=True,
+    ids=["8x4"],
+)
+
+
+def mock_bench(mesh, layers):
+    full = sum(PP.is_full(n) for n in range(layers))
+    lat = fr.Kind("latent", layers, fr.LATENT.width, fr.LATENT.shard_bytes, fr.LATENT.row_stride)
+    idx = fr.Kind("index", full, fr.INDEX.width, fr.INDEX.shard_bytes, 0)
+    return tuple(
+        kv_device.allocate(mesh, fr.Store(kind, 1, MAX_SEQ // FRAME).geometry, 1) for kind in (lat, idx)
+    )
+
+
+class Timed(BoardEngine):
+    """Every call's seconds, by operation, with its size."""
+
+    def __init__(self, model):
+        super().__init__(model)
+        self.calls = {}
+
+    def _spent(self, kind, name, t0):
+        super()._spent(kind, name, t0)
+        self.calls.setdefault(name, []).append(self.last[name])
+
+    def summary(self):
+        out = {}
+        for name, v in self.calls.items():
+            v = sorted(v)
+            out[name] = f"{len(v)} x, median {1e3 * v[len(v) // 2]:.2f} ms, max {1e3 * v[-1]:.2f} ms"
+        return out
+
+
+# ------------------------------------------------------------------------------------------------------------ conv
+def conversations(eng, label):
+    model = eng.model
+    store = KvStore(POOL - REF, rows=ROWS)
+    gen = torch.Generator().manual_seed(11)
+    rand = lambda n: torch.randint(0, model.dm.vocab, (n,), generator=gen).tolist()
+    max_new = STEPS + 2
+    runs, prompts, notes = {}, {}, []
+
+    def request(key, prompt, shared=None):
+        """A request's way to "ready", as scheduler.Scheduler does it."""
+        n = len(prompt)
+        grant = store.begin(key, n + max_new, shared_prefix=shared)
+        assert grant is not None, f"{key}: no room in the pool"
+        passes = 0
+        if n > grant.restart:
+            pairs = store.copy_in(key, grant.restart)
+            if pairs:
+                eng.copy_in(pairs)
+            for start in range(grant.restart, n, CHUNK):
+                eng.prefill_pass(start, min(start + CHUNK, n), prompt)
+                passes += 1
+            eng.copy_out(store.copy_out(key, grant.restart, n))
+        notes.append(
+            f"{key}: {n} tokens, restart {grant.restart}, {passes} passes, frames {store.conversation(key).frames}"
+            + (f", prefilled again {grant.reprefill}" if grant.reprefill else "")
+        )
+        prompts[key] = list(prompt)
+        return grant
+
+    def decode(steps_of, tables, between=None):
+        """Free-running greedy, STEPS passes: steps_of {row: prompt}. Returns {row: (ids, logits [STEPS, vocab])}.
+        between: called after half of the passes (something else uses the device in the middle of the rows' turns)."""
+        eng.write_tables(tables)
+        state = {row: (int(p[-1]), len(p) - 1) for row, p in steps_of.items()}
+        out = {row: ([], []) for row in steps_of}
+        for j in range(STEPS):
+            if between is not None and j == STEPS // 2:
+                between()
+            steps = [(row, tok, pos) for row, (tok, pos) in state.items()]
+            t0 = time.perf_counter()
+            ids, logits = (model.decode(steps), None) if is_mock() else model.decode(steps, want_logits=True)
+            eng._spent("decode", "decode", t0)
+            for (row, _, pos), tok in zip(steps, ids):
+                out[row][0].append(tok)
+                if logits is not None:
+                    out[row][1].append(logits[row].clone())
+                state[row] = (tok, pos + 1)
+        return {row: (ids, torch.stack(lg) if lg else None) for row, (ids, lg) in out.items()}
+
+    def decode_alone(key, row):
+        store.bind(row, key)
+        got = decode({row: prompts[key]}, store.tables())[row]
+        store.unbind(row)
+        store.end(key, cached=len(prompts[key]), trim=True)
+        return got
+
+    def turn(key, prompt, row, shared=None, name=None):
+        request(key, prompt, shared)
+        runs[name or key] = (list(prompt), decode_alone(key, row))
+
+    A, B, C, D = rand(5000), rand(9500), rand(20000), rand(300)
+    turn("A", A, 0, name="A1")
+    turn("B", B, 1, name="B1")
+    turn("C", C, 2, name="C1")
+    turn("D", D, 3, name="D1")
+    A2, B2 = A + rand(700), B + rand(3000)
+    turn("A", A2, 4, shared=len(A), name="A2")
+    turn("B", B2, 5, shared=len(B), name="B2")
+    store.evict("C")
+    turn("E", rand(12000), 6, name="E1")
+    turn("C", C, 7, shared=len(C), name="C2")  # (nothing of it is cached: prefilled again from 0)
+    assert store.stats.reprefill_tokens >= len(C) // CHUNK * CHUNK or is_mock()
+    before = store.stats.evictions
+    turn("G", rand(30000), 0, name="G1")
+    assert store.stats.evictions > before, "G fits without an eviction: the pool is larger than the script assumes"
+    # a fork of B: the first frame copied inside the pool, then tokens of its own
+    Fp = B2[: FRAME + 100] + rand(500)
+    src = store.conversation("B")
+    assert src is not None and src.frames, "B was evicted: the script's order of use changed"
+    src.pins += 1
+    pairs = store.fork("B", "F", FRAME + 100)
+    src.pins -= 1
+    assert pairs, "the fork got no frames"
+    eng.copy_pool(pairs)
+    notes.append(f"F: fork of B, pool pairs {pairs}")
+    turn("F", Fp, 1, name="F1")
+    store.check()
+    logger.info(f"HY4_BE {label} conv: " + "; ".join(notes))
+
+    # every prompt alone from position 0, into frames in order that the store never had
+    ok = []
+
+    def same(what, a, b):
+        ids = a[0] == b[0]
+        bits = a[1] is None or torch.equal(a[1], b[1])
+        worst = 0.0 if a[1] is None else float((a[1] - b[1]).abs().max())
+        ok.append((what, ids and bits))
+        logger.info(
+            f"HY4_BE {label} conv {what}: tokens equal {ids} ({a[0]} / {b[0]}); logits equal in every bit {bits} "
+            f"(largest difference {worst})"
+        )
+
+    ref_frames = list(range(POOL - REF, POOL))
+    for name, (prompt, got) in runs.items():
+        n = len(prompt)
+        for start in range(0, n, CHUNK):
+            eng.prefill_pass(start, min(start + CHUNK, n), prompt)
+        frames = ref_frames[: fr.frames_for(n + max_new)]
+        eng.copy_out([(k, f) for k, f in enumerate(frames[: fr.frames_for(n)])])
+        ref = decode({ROWS - 1: prompt}, {"frames": [[]] * (ROWS - 1) + [frames]})[ROWS - 1]
+        same(f"{name} ({n} tokens) through the store against prefilled alone into frames {frames[: fr.frames_for(n)]}", got, ref)
+    same("C after its eviction (other frames) against C before", runs["C1"][1], runs["C2"][1])
+    # the conversations the store still holds, together in the same passes
+    held = [k for k in ("A", "B", "C", "E", "G", "F") if store.conversation(k) is not None and store.conversation(k).frames]
+    latest = {"A": "A2", "B": "B2", "C": "C2", "E": "E1", "G": "G1", "F": "F1"}
+    for row, key in enumerate(held):
+        assert store.begin(key, len(prompts[key]) + max_new) is not None
+        store.bind(row, key)
+    together = decode({row: prompts[key] for row, key in enumerate(held)}, store.tables())
+    for row, key in enumerate(held):
+        same(f"{key} among {len(held)} rows of one pass against {key} alone", runs[latest[key]][1], together[row])
+
+    # the same rows again, and in the middle of their turns a prefill of ANOTHER conversation in the workbench (two
+    # passes: the stack's programs write over the step's L1 and the tables; then the restore) and a copy into the pool
+    other = rand(CHUNK + 500)
+
+    def a_prefill():
+        for start in range(0, len(other), CHUNK):
+            eng.prefill_pass(start, min(start + CHUNK, len(other)), other)
+        eng.copy_out([(0, ref_frames[0])])
+
+    broken = decode({row: prompts[key] for row, key in enumerate(held)}, store.tables(), between=a_prefill)
+    for row, key in enumerate(held):
+        same(f"{key} with a prefill of another conversation between its passes against {key} alone", runs[latest[key]][1], broken[row])
+        store.unbind(row)
+        store.end(key, cached=len(prompts[key]), trim=True)
+    store.check()
+    status = {} if is_mock() else model.status()
+    logger.info(
+        f"HY4_BE {label} conv: store {vars(store.stats)}; operations {eng.summary()}; passes {model.passes}, the stack's part "
+        f"{1e3 * model.prefill_s / max(model.passes, 1):.1f} ms a pass, the restore {1e3 * model.restore_s / max(model.passes, 1):.2f} ms; "
+        f"status {'at rest' if not status else status}; checks failed: {[w for w, v in ok if not v]}"
+    )
+    assert not status, status
+    assert all(v for _, v in ok), [w for w, v in ok if not v]
+
+
+# ---------------------------------------------------------------------------------------------------------- golden
+def goldens(eng, label):
+    """tests/test_prefill_decode_model.py's first two parts on the engine: the 31-token golden's prompt by one prefill
+    pass in the workbench, copied out, on row 0; after half of its golden steps the 3,000-token golden's prompt the
+    same way on row 1 (a prefill between row 0's passes); then both rows in the same passes. Teacher-forced (the
+    golden's own input ids); tokens and logits against the goldens."""
+    from models.experimental.hy4_preview.tests.common import pcc
+
+    model = eng.model
+    short, long = TD.golden_of(31), TD.golden_of(3000)
+    ids_s, N_s, T_s = [int(t) for t in short["input_ids"]], short["meta"]["prompt_len"], short["meta"]["steps"]
+    ids_l, N_l, T_l = [int(t) for t in long["input_ids"]], long["meta"]["prompt_len"], long["meta"]["steps"]
+    want_s = [int(v) for v in short["cached_logits_argmax"][:T_s]]
+    want_l = [int(v) for v in long["cached_logits_argmax"][:T_l]]
+    store = KvStore(POOL - REF, rows=ROWS)
+
+    def bring(key, row, prompt, steps):
+        assert store.begin(key, len(prompt) + steps) is not None
+        for start in range(0, len(prompt), CHUNK):
+            eng.prefill_pass(start, min(start + CHUNK, len(prompt)), prompt)
+        eng.copy_out(store.copy_out(key, 0, len(prompt)))
+        store.bind(row, key)
+        eng.write_tables(store.tables())
+
+    def one(feed):
+        steps = [(row, tok, pos) for row, (tok, pos) in feed.items()]
+        if is_mock():
+            return dict(zip(feed, model.decode(steps))), None
+        ids, logits = model.decode(steps, want_logits=True)
+        return dict(zip(feed, ids)), logits.clone()
+
+    bring("short", 0, ids_s[:N_s], T_s)
+    got_s, pcc_s, got_l, pcc_l, half = [], [], [], [], T_s // 2
+    for j in range(half):
+        got, logits = one({0: (ids_s[N_s - 1 + j], N_s - 1 + j)})
+        got_s.append(got[0])
+        if logits is not None:
+            pcc_s.append(pcc(short["logits"][j].float(), logits[0]))
+    bring("long", 1, ids_l[:N_l], T_l)
+    for j in range(half, T_s):
+        k = j - half
+        feed = {0: (ids_s[N_s - 1 + j], N_s - 1 + j)}
+        if k < T_l:
+            feed[1] = (ids_l[N_l - 1 + k], N_l - 1 + k)
+        got, logits = one(feed)
+        got_s.append(got[0])
+        if k < T_l:
+            got_l.append(got[1])
+        if logits is not None:
+            pcc_s.append(pcc(short["logits"][j].float(), logits[0]))
+            if k < T_l:
+                pcc_l.append(pcc(long["logits"][k].float(), logits[1]))
+    # prompts of several lengths (prefixes of the long golden's prompt repeated), each fresh through the workbench and
+    # decoded one step alone: the first token and the logits against the IN-PLACE model's of the same prompts
+    # (fused/model/tests/test_inplace_ref.py's file, HY4_BE_INPLACE_FILE: the stack's caches read by the slot, no table)
+    store.unbind(0)
+    store.unbind(1)
+    multi, ref = {}, None
+    path = os.environ.get("HY4_BE_INPLACE_FILE", f"generated/hy4_preview/logs/g50e_inplace_L{TD.LAYERS}.pt")
+    if not is_mock() and os.path.exists(path):
+        ref = torch.load(path)
+    lengths = sorted(ref["rows"]) if ref is not None else [9000]
+    base = ids_l[:N_l] * (max(lengths) // N_l + 1)
+    for i, length in enumerate(lengths):
+        prompt, row = base[:length], 2 + i % (ROWS - 2)
+        if store.binding[row] is not None:
+            old = store.binding[row]
+            store.unbind(row)
+            store.end(old, cached=0)
+            store.evict(old)
+        bring(("len", length), row, prompt, 4)
+        got, logits = one({row: (prompt[-1], length - 1)})
+        multi[length] = (got[row], None if logits is None else logits[row].clone())
+    if is_mock():
+        return
+    lost = [j for j in range(T_s) if got_s[j] != want_s[j]]
+    same_l = sum(a == b for a, b in zip(got_l, want_l))
+    status = model.status()
+    inplace = []
+    if ref is not None:
+        for length in lengths:
+            r, (tok, lg) = ref["rows"][length], multi[length]
+            inplace.append(
+                (length, tok, r["token"], bool(torch.equal(lg, r["logits"])), round(float(pcc(r["logits"].float(), lg.float())), 6))
+            )
+    logger.info(
+        f"HY4_BE {label} golden: prompts fresh through workbench and pool against the in-place model ({path}: "
+        f"{'not there' if ref is None else {k: ref[k] for k in ('layers', 'shared', 'max_seq')}}): (length, first token, the "
+        f"in-place model's, logits equal in every bit, pcc) {inplace or {k: v[0] for k, v in multi.items()}}"
+    )
+    logger.info(
+        f"HY4_BE {label} golden: ROW 0 (31-token prompt, workbench -> pool; row 1 prefilled after its step {half - 1}): token = "
+        f"the golden's on {T_s - len(lost)} of {T_s} steps (lost {lost}); logits pcc min {min(pcc_s):.6f} mean "
+        f"{sum(pcc_s) / len(pcc_s):.6f}. ROW 1 (3,000-token prompt): token = the golden's on {same_l} of {len(got_l)} steps; "
+        f"logits pcc min {min(pcc_l):.6f} mean {sum(pcc_l) / len(pcc_l):.6f}; status {status or 'at rest'}"
+    )
+    assert not status, status
+    assert same_l >= len(got_l) - 1 and len(lost) <= T_s // 4, (lost, same_l)
+    assert all(tok == want for _, tok, want, _, _ in inplace), [v[:3] for v in inplace]
+
+
+# ------------------------------------------------------------------------------------------------------- retrieval
+def retrieval(eng, label):
+    """A measurement of the MODEL through the engine, not a check of the engine: documents of numbered records of
+    several lengths (serve/engine_requests.py document), "the access code of record k?", the checkpoint's chat template
+    with reasoning off; each prompt fresh through the workbench and the pool, greedy decode. Logged: is the code in
+    the answer. (A 6-layer model's answers have no meaning.)"""
+    from models.experimental.hy4_preview.fused.serve import engine_requests as ER
+    from models.experimental.hy4_preview.fused.serve.prompt import PromptEncoder
+
+    model = eng.model
+    enc = PromptEncoder(os.environ.get("HY4_HF_MODEL", "/mnt/data/zni/models/Hy4-preview"))
+    store = KvStore(POOL - REF, rows=ROWS)
+    lengths = [int(v) for v in os.environ.get("HY4_BE_RETRIEVE", "1200,3000,6000,10000,30000,60000").split(",")]
+    answer_tokens, out = 28, []
+    for i, tokens in enumerate(lengths):
+        records = max(tokens // 40, 30)
+        text, codes = ER.document(records, seed=3)
+        k = records // 3
+        body = {
+            "messages": [{"role": "user", "content": f"{text}\n\nWhat is the access code of record {k}? Answer with the code only."}],
+            "reasoning_effort": "no_think",
+        }
+        ids = [int(v) for v in enc.prepare(body).ids]
+        n = len(ids)
+        if n + answer_tokens > min(model.max_positions, store.capacity_tokens):
+            out.append((n, "not run: longer than the workbench or the store"))
+            continue
+        key = ("doc", i)
+        assert store.begin(key, n + answer_tokens) is not None
+        for start in range(0, n, CHUNK):
+            eng.prefill_pass(start, min(start + CHUNK, n), ids)
+        eng.copy_out(store.copy_out(key, 0, n))
+        store.bind(0, key)
+        eng.write_tables(store.tables())
+        detok, text_out, tok, pos = enc.detokenizer(), "", ids[-1], n - 1
+        for _ in range(answer_tokens):
+            (tok,) = eng.decode_pass([(0, tok, pos)])
+            pos += 1
+            if tok == enc.eos_id:
+                break
+            text_out += detok.step(tok)
+        store.unbind(0)
+        store.end(key, cached=0)
+        store.evict(key)
+        out.append((n, codes[k] in text_out, codes[k], text_out[:90]))
+    logger.info(f"HY4_BE {label} retrieval (prompt tokens, the code is in the answer, the code, the answer): {out}")
+
+
+# ----------------------------------------------------------------------------------------------------------- sched
+class Checked(Timed):
+    """The device's contract (tests/test_scheduler.py CheckedEngine) asserted on every call of the real engine."""
+
+    def __init__(self, model):
+        super().__init__(model)
+        self.ops, self.bench_upto, self.seen, self.dirty = [], 0, [], False
+
+    def copy_in(self, pairs):
+        assert [b for _, b in pairs] == list(range(len(pairs)))
+        self.bench_upto = len(pairs) * FRAME
+        self.ops.append(("copy_in", len(pairs)))
+        super().copy_in(pairs)
+
+    def prefill_pass(self, start, end, ids):
+        assert start <= self.bench_upto or start == 0, "the prefix of this pass is not in the workbench"
+        self.bench_upto = end
+        self.ops.append(("prefill", start, end))
+        super().prefill_pass(start, end, ids)
+
+    def copy_out(self, pairs):
+        assert pairs, "an empty copy-out"
+        self.ops.append(("copy_out", len(pairs)))
+        self.bench_upto = 0
+        super().copy_out(pairs)
+
+    def write_tables(self, tables):
+        self.ops.append(("tables",))
+        self.frames_now = [list(f) for f in tables["frames"]]
+        super().write_tables(tables)
+
+    def decode_pass(self, steps):
+        rows = [r for r, _, _ in steps]
+        assert len(set(rows)) == len(rows) and len(rows) <= self.rows
+        for row, _, position in steps:  # the row's table (as last written) maps the frame the pass appends to
+            assert position < len(self.frames_now[row]) * FRAME, (row, position, self.frames_now[row])
+            assert self.model.dm._bound[row] == self.frames_now[row], (row, self.model.dm._bound[row], self.frames_now[row])
+        self.seen.append(list(steps))
+        self.ops.append(("decode", len(steps)))
+        return super().decode_pass(steps)
+
+
+class Client:
+    def __init__(self, sched):
+        self.sched, self.out, self.done = sched, {}, {}
+        self.cv = threading.Condition()
+
+    def send(self, ids, max_new, **kw):
+        req = None
+
+        def emit(tok, fin):
+            with self.cv:
+                if tok is not None:
+                    self.out.setdefault(req.rid, []).append(tok)
+                else:
+                    self.done[req.rid] = fin
+                    self.cv.notify_all()
+
+        req = Request(np.asarray(ids, dtype=np.int32), max_new, emit, **kw)
+        self.sched.submit(req)
+        return req
+
+    def wait(self, *reqs, timeout=900):
+        with self.cv:
+            assert self.cv.wait_for(lambda: all(r.rid in self.done for r in reqs), timeout), "requests did not end"
+        return [self.done[r.rid] for r in reqs]
+
+
+def scheduled(model, label):
+    """The Scheduler's loop in THIS thread (the device's), the script of requests in another."""
+    eng = Checked(model)
+    eng.pool_frames = POOL - REF - 4  # 8 frames: small enough for the script to fill
+    cfg = ServeConfig.load(policy="ratio", policy_k=3, queue="fifo")
+    sched = Scheduler(cfg, eng)
+    client = Client(sched)
+    vocab = model.dm.vocab
+    result = {}
+
+    def script():
+        try:
+            rng = np.random.default_rng(5)
+            new = lambda n: rng.integers(0, vocab, n).astype(np.int32)
+            convs = [new(n) for n in (5000, 9000, 300)]
+            first = [client.send(c, 5 + i) for i, c in enumerate(convs)]
+            assert client.wait(*first) == ["length"] * 3, [client.done[r.rid] for r in first]
+            for i, r in enumerate(first):
+                assert len(client.out[r.rid]) == 5 + i and r.kind == "new" and r.restart == 0
+                assert r.passes == -(-r.n // CHUNK)
+            convs = [np.concatenate([c, new(700)]) for c in convs]
+            second = [client.send(c, 3) for c in convs]
+            assert client.wait(*second) == ["length"] * 3
+            for c, r, f in zip(convs, second, first):
+                if f.n >= CHUNK:
+                    assert r.kind == "continue" and r.key == f.key and r.shared == f.n
+                    assert r.restart == f.n // CHUNK * CHUNK and r.passes == -(-(r.n - r.restart) // CHUNK)
+                else:
+                    assert r.kind == "new"
+            short = np.concatenate([convs[1][: CHUNK + 100], new(900)])
+            r = client.send(short, 2)
+            client.wait(r)
+            assert r.kind == "fork" and r.shared == CHUNK and r.restart == CHUNK and eng.count["copy_pool"] == 1
+            again = client.send(short, 2)
+            client.wait(again)
+            assert again.kind == "continue" and again.passes == 0 and again.shared == again.n
+            # more requests than rows, in one burst
+            mark = len(eng.seen)
+            burst = [client.send(new(4100 + 10 * i), 30) for i in range(10)]
+            assert client.wait(*burst) == ["length"] * 10
+            seen = eng.seen[mark:]
+            assert max(len(s) for s in seen) <= ROWS
+            first_steps = {(int(q.ids[-1]), q.n - 1) for q in burst}
+            per_row = {}
+            for steps in seen:
+                for row, tok, pos in steps:
+                    per_row.setdefault(row, []).append((tok, pos))
+            starts = [s for v in per_row.values() for s in v if s in first_steps]
+            assert len(starts) == 10, len(starts)
+            for v in per_row.values():
+                for (t0, p0), (t1, p1) in zip(v, v[1:]):
+                    assert p1 == p0 + 1 or (t1, p1) in first_steps
+            assert sum(len(s) for s in seen) == 10 * 30
+            rows_most = max(len(s) for s in seen)
+            # a conversation larger than what is free: the least recently used go; one of them comes back
+            big = client.send(new(3 * FRAME + 10), 4)
+            assert client.wait(big) == ["length"]
+            evictions = sched.store.stats.evictions
+            assert evictions > 0
+            back = client.send(np.concatenate([convs[0], new(50)]), 4)
+            assert client.wait(back) == ["length"]
+            too_big = client.send(new(9 * FRAME), 4)
+            (answer,) = client.wait(too_big)
+            assert answer.startswith("error"), answer
+            result.update(ok=True, evictions=evictions, back=back.kind, burst_passes=len(seen), burst_rows_most=rows_most)
+        except BaseException as e:
+            import traceback
+
+            result.update(ok=False, error=f"{type(e).__name__}: {e}", trace=traceback.format_exc())
+        finally:
+            sched.request_stop()
+
+    t = threading.Thread(target=script, name="script", daemon=True)
+    t.start()
+    sched.run_here()
+    t.join(60)
+    stats = sched.stats()
+    logger.info(
+        f"HY4_BE {label} sched: {result}; done {stats['done']}, prefill passes {stats['prefill_passes']}, decode passes "
+        f"{stats['decode_passes']} ({stats['rows_served']} row steps), table writes {stats['table_writes']} "
+        f"(on the device {eng.count['tables']}, skipped {eng.count['tables_skipped']}), forks {stats['forks']}, continued "
+        f"{stats['continued']}, after eviction {stats['after_eviction']}, store {stats['store']}; operations {eng.summary()}; "
+        f"loop fatal: {sched.fatal}"
+    )
+    assert sched.fatal is None, sched.fatal
+    assert result.get("ok"), result.get("trace", result)
+    sched.store.check()
+    status = {} if is_mock() else model.status()
+    assert not status, status
+
+
+@galaxy
+@pytest.mark.timeout(0)
+def test_board_engine(mesh_device):
+    mesh, n = mesh_device, TD.LAYERS
+    label = f"BoardEngine [{n} layers, experts {SPLIT}, workbench {MAX_SEQ} positions, pool {POOL} frames" + (
+        f", layers {SHARED} on one copy of the experts]" if SHARED else "]"
+    )
+    t0 = time.perf_counter()
+    model = PrefillDecodeModel(
+        mesh,
+        layers=n,
+        max_positions=MAX_SEQ,
+        keep_logits=True,
+        mlp_split=SPLIT,
+        stores=mock_bench(mesh, n) if is_mock() else None,
+        shared_layers=() if is_mock() else SHARED,
+        pool_frames=POOL,
+    )
+    logger.info(f"HY4_BE {label}: built in {time.perf_counter() - t0:.0f} s; DRAM a chip {pb.dram(mesh)}")
+    try:
+        if "golden" in STAGES:
+            goldens(Timed(model), label)
+        if "retrieval" in STAGES:
+            retrieval(Timed(model), label)
+        if "conv" in STAGES:
+            conversations(Timed(model), label)
+        if "sched" in STAGES:
+            scheduled(model, label)
+    finally:
+        model.close()

@@ -59,16 +59,44 @@ from models.experimental.hy4_preview.tests.common import pcc
 
 SPLIT = "tp8g4"
 FIDELITY = "p02"
-_ROWS = dict(router_mm="hifi4_plain", router_prefetch=144, router_rows=True)
+# (every set names every switch: MlpLayer's own defaults are the "full" set since 2026-11-26)
+_OFF = dict(
+    row_mask=False,
+    fin_count="atomic",
+    router_mm="matmul",
+    router_prefetch=0,
+    router_rows=False,
+    router_cut2=False,
+    fin_scale_early=False,
+    hub_go="atomic",
+    router_scan=False,
+)
+_ROWS = dict(_OFF, router_mm="hifi4_plain", router_prefetch=144, router_rows=True)
 OPTIONS = {
-    "base": {},
-    "mask": dict(row_mask=True),
-    "relay": dict(fin_count="relay"),
+    "base": dict(_OFF),
+    "mask": dict(_OFF, row_mask=True),
+    "relay": dict(_OFF, fin_count="relay"),
     "rows": dict(_ROWS),
     "router": dict(_ROWS, router_cut2=True),
     "all": dict(_ROWS, row_mask=True, fin_count="relay"),
     "fast": dict(_ROWS, router_cut2=True, fin_count="relay"),
     "full": dict(_ROWS, router_cut2=True, fin_count="relay", row_mask=True),
+    "scale": dict(_ROWS, router_cut2=True, fin_count="relay", row_mask=True, fin_scale_early=True),
+    "hubgo": dict(_ROWS, router_cut2=True, fin_count="relay", row_mask=True, hub_go="write"),
+    "both": dict(_ROWS, router_cut2=True, fin_count="relay", row_mask=True, fin_scale_early=True, hub_go="write"),
+    "scan": dict(_ROWS, router_cut2=True, fin_count="relay", row_mask=True, router_scan=True),
+    "p128": dict(_ROWS, router_cut2=True, fin_count="relay", row_mask=True, router_prefetch=128),
+    "three": dict(
+        _ROWS,
+        router_cut2=True,
+        fin_count="relay",
+        row_mask=True,
+        fin_scale_early=True,
+        hub_go="write",
+        router_scan=True,
+        router_prefetch=128,
+    ),
+    "default": {},  # MlpLayer's own defaults (layer_mlp/program.py moe_defaults, the environment)
 }
 MASK = 0x5A
 UNION = 48
@@ -156,12 +184,13 @@ def masked_step(mlp, mask, label):
     decoding: the decoding rows' picks and F rows as before, the masked rows' picks ROW_IDLE and their F rows zero."""
     ids0, w0, _, _ = read_picks(mlp)
     f0 = mlp.read_root()["f"]
+    n_rows = getattr(mlp, "rows", L.ROWS)  # (8, or 16: MlpLayer(rows=16))
     mlp.set_rows(mask)
     run_checked(mlp, f"{label} mask {mask:#04x}")
     ids, w, same, n = read_picks(mlp)
     f = mlp.read_root()["f"]
-    active = [r for r in range(L.ROWS) if (mask >> r) & 1]
-    idle = [r for r in range(L.ROWS) if not (mask >> r) & 1]
+    active = [r for r in range(n_rows) if (mask >> r) & 1]
+    idle = [r for r in range(n_rows) if not (mask >> r) & 1]
     failed = []
     if same != n:
         failed.append(f"picks identical on {same} of {n} chips")
@@ -184,7 +213,7 @@ def masked_step(mlp, mask, label):
         failed.append(f"a masked row of F is not zero ({idle_max})")
     if active and pcc(f0[active], f[active]) < 0.99999:
         failed.append("the decoding rows of F moved")
-    mlp.set_rows((1 << L.ROWS) - 1)
+    mlp.set_rows((1 << n_rows) - 1)
     assert not failed, f"{label} mask {mask:#04x}: " + "; ".join(failed)
 
 
@@ -313,6 +342,9 @@ def sample(mlp):
     words = t.read_words()
     hub = (mlp.op.hub.x, mlp.op.hub.y)
     status = ttnn.get_device_tensors(mlp.op.status)
+    steps = "router_stamps" in mlp.op.probes and mlp.op.router_rows
+    sync = {False: ttnn.get_device_tensors(mlp.op.sync), True: ttnn.get_device_tensors(mlp.op_root.sync)}
+    gx = mlp.t.grid[0]
     out = {}
     for coord in topo.chips:
         w = t.core_words(words[coord], hub)
@@ -337,6 +369,9 @@ def sample(mlp):
             "down": max(end(op.d_cores[b]) for b in op.banks),
             "router_cores": [core(c) for c in op.r_cores],
         }
+        if steps:  # per router core: us after x to (the bias in hand, lists cut and sent, the others' lists in, sent)
+            w = ttnn.to_torch(sync[coord == topo.root][topo.chip(coord)]).reshape(-1, 16).to(torch.int64) & 0xFFFFFFFF
+            out[coord]["router_steps"] = [[us(v) for v in w[c.y * gx + c.x, 12:16]] for c in op.r_cores]
     return out
 
 
@@ -401,6 +436,14 @@ def analyse(samples, root, label):
         logger.info(
             f"HY4_G50 {label} router cores (us after x on the core): score tile median {t1.median():.1f} max "
             f"{t1.max():.1f}; end median {t2.median():.1f} max {t2.max():.1f}"
+        )
+    if "router_steps" in samples[0][chips[0]]:
+        st = torch.tensor([core for s in samples for c in chips for core in s[c]["router_steps"]])
+        logger.info(
+            f"HY4_G50 {label} router cores' steps (us after x on the core; median / max over cores, chips and "
+            f"samples): the tile and the bias in hand {st[:, 0].median():.1f} / {st[:, 0].max():.1f}; lists cut and sent "
+            f"{st[:, 1].median():.1f} / {st[:, 1].max():.1f}; the other columns' lists in {st[:, 2].median():.1f} / "
+            f"{st[:, 2].max():.1f}; the row's result sent {st[:, 3].median():.1f} / {st[:, 3].max():.1f}"
         )
     return out
 
@@ -566,6 +609,38 @@ def test_cores(mesh_device):
             f"HY4_G50 cores {name} chip (rows y = 0.. of x = 0..; G gate|up, g idle gate|up, D down, d idle down, F "
             f"finisher, R router, H hub, S sender, + reduce, s site): {rows}; free {free}"
         )
+
+
+@galaxy
+def test_set_rows(mesh_device):
+    """MlpLayer.set_rows(mask): the host's time for the call (N calls, each followed by nothing; one synchronize at
+    the end), and for the call followed by a blocking launch against the launch alone. Option set: MlpLayer's
+    defaults."""
+    import time
+
+    mlp, _ = build(mesh_device, "default")
+    if is_mock():
+        mlp.set_rows(MASK)
+        mlp.run(post=True)
+        return
+    name, rows, decoding = cases()[0]
+    set_case(mlp, rows, decoding)
+    run_checked(mlp, "set_rows", post=True)
+    n = 200
+    ttnn.synchronize_device(mesh_device)
+    t0 = time.perf_counter()
+    for i in range(n):
+        mlp.set_rows(0xFF if i % 2 else 0x7F)
+    t1 = time.perf_counter()
+    ttnn.synchronize_device(mesh_device)
+    t2 = time.perf_counter()
+    mlp.set_rows(0xFF)
+    ttnn.synchronize_device(mesh_device)
+    logger.info(
+        f"HY4_G50 set_rows: {n} calls (a [1, 16] uint32 host tensor replicated to the hub core of all "
+        f"{mesh_device.get_num_devices()} chips, command queue 0): {(t1 - t0) / n * 1e6:.0f} us of host time a call to "
+        f"enqueue, {(t2 - t0) / n * 1e6:.0f} us a call with the queue drained"
+    )
 
 
 @galaxy
