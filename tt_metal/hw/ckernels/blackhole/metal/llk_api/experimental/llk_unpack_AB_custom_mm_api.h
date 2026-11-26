@@ -65,6 +65,9 @@ inline void llk_unpack_AB_custom_mm_init(
  * @param tile_index_1: First weight tile, relative to operand1's read pointer.
  * @param kt_dim: Inner dimension in tiles, 1 or more. Above 255, operand0's page must be exactly two in0 faces.
  * @param ct_dim: Output width in tiles, 1 to 34.
+ * @param rt_dim: in0 tile-rows; above 1 only with a [32, 32] in0 tile.
+ * @param in0_k_step: in0 tiles between consecutive k-tiles (1: [rt_dim, kt_dim] row-major; above 1, a [32, 32] in0
+ *                    tile only: k-tile-major, tile-row r's k-tile k at r + k * in0_k_step).
  * @note Call @ref llk_unpack_AB_custom_mm_init first.
  * @note On the math thread, pair with @ref llk_math_custom_mm.
  */
@@ -76,7 +79,8 @@ inline void llk_unpack_AB_custom_mm(
     const std::uint32_t tile_index_1,
     const std::uint32_t kt_dim,
     const std::uint32_t ct_dim = 1,
-    const std::uint32_t rt_dim = 1) {
+    const std::uint32_t rt_dim = 1,
+    const std::uint32_t in0_k_step = 1) {
     SAN_HOOK(unsupported());
     // Swap operands, for matmul operand0 goes to SrcB and operand1 goes to SrcA
     const std::uint32_t operandA_id = get_operand_id(operand1);
@@ -106,5 +110,6 @@ inline void llk_unpack_AB_custom_mm(
         kt_dim,
         ct_dim,
         rt_dim,
-        full_in0);
+        full_in0,
+        in0_k_step);
 }

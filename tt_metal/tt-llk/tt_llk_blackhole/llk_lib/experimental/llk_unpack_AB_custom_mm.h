@@ -334,6 +334,11 @@ inline void _llk_unpack_AB_custom_mm_run_(
  *                     the dense two-face in0 stride, see @ref _llk_unpack_AB_custom_mm_run_.
  * @param kt_dim: Inner dimension in tiles, 1 or more.
  * @param ct_dim: Output width in tiles; must match the init, whose MOP bakes it in.
+ * @param rt_dim: in0 tile-rows, see the init; above 1 only with a [32, 32] in0 tile.
+ * @param full_in0: in0 is a [32, 32] tile (from the init's face_r_dim).
+ * @param in0_k_step: in0 tiles between consecutive k-tiles, 1 or more; above 1 only with a [32, 32] in0 tile. 1: in0
+ *                    is [rt_dim, kt_dim] tiles row-major (tile-row r at r * kt_dim); above 1: k-tile-major, tile-row r's
+ *                    k-tile k at r + k * in0_k_step (the tile-rows adjacent), as an activation stored [kt][rows].
  * @note Call @ref _llk_unpack_AB_custom_mm_init_ first.
  * @note On the math thread, pair with @ref _llk_math_custom_mm_.
  */
@@ -347,10 +352,12 @@ inline void _llk_unpack_AB_custom_mm_(
     const std::uint32_t tile_size_b,
     const std::uint32_t kt_dim,
     const std::uint32_t ct_dim,
-    const std::uint32_t rt_dim = 1,
-    const bool full_in0        = false)
+    const std::uint32_t rt_dim     = 1,
+    const bool full_in0            = false,
+    const std::uint32_t in0_k_step = 1)
 {
     LLK_ASSERT(rt_dim == 1 || full_in0, "custom_mm: rt_dim above 1 needs a [32, 32] in0 tile");
+    LLK_ASSERT(in0_k_step == 1 || (full_in0 && in0_k_step >= 1), "custom_mm: an in0 k step above 1 needs a [32, 32] in0 tile");
     volatile std::uint32_t* cfg = get_cfg_pointer();
 
     const std::uint32_t block_increment = read_transposed ? kt_dim * tile_size_a : tile_size_a;
@@ -358,6 +365,9 @@ inline void _llk_unpack_AB_custom_mm_(
 
     const std::uint32_t address_a = base_address_a + tile_size_a * tile_index_a;
     const std::uint32_t address_b = base_address_b + tile_size_b * tile_index_b;
+    // the in0 steps: to the next k-tile, to the next tile-row
+    const std::uint32_t k_step_b   = tile_size_b * in0_k_step;
+    const std::uint32_t row_step_b = in0_k_step == 1 ? kt_dim * tile_size_b : tile_size_b;
 
     // One pass over the weights per in0 tile-row (in0 [rt_dim, kt_dim] tiles, row-major): every weight tile is
     // unpacked rt_dim times, every in0 tile once
@@ -367,6 +377,6 @@ inline void _llk_unpack_AB_custom_mm_(
         wait_for_next_context(1);
         reset_config_context();
 
-        _llk_unpack_AB_custom_mm_run_(cfg, address_a, address_b + r * kt_dim * tile_size_b, tile_size_b, block_increment, inner_increment, kt_dim, full_in0);
+        _llk_unpack_AB_custom_mm_run_(cfg, address_a, address_b + r * row_step_b, k_step_b, block_increment, inner_increment, kt_dim, full_in0);
     }
 }

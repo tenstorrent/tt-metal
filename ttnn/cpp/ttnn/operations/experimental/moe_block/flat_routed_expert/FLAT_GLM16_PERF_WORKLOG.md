@@ -339,3 +339,23 @@ Why: at M 320 the call moves 438.7 MB (gate/up 226.5, down 113.2, x 64, y 35) = 
 floor of 893 - both near-binding, so a faster start is paid back in DRAM contention later. Only fewer bytes in the
 call's window (the preload during dispatch) moved it (weights preloaded: 1008). Multicast start not built. The
 switches stay as measurements (FLAT_DN_D0 / FLAT_DN_D1, FLAT_GU_RIF0).
+
+## custom_mm for the down matmul (on by default at LoFi; FLAT_DN_CMM=0 off)
+
+The down matmul per core: h [rows, 64 K tiles] @ W_down [64, 6 columns]; h arrives k-tile-major ([K][row tiles]), so
+the custom_mm unpack got an in0 k step (`in0_k_step`, a [32, 32] in0 tile only: tile-row r's k-tile k at r + k x step;
+LLK `_llk_unpack_AB_custom_mm_`, `llk_unpack_AB_custom_mm`, `custom_mm_block` / `custom_mm_block_unpack`). One call a
+weight block (kt = its K tiles, ct = 6, one DEST pass), instead of 64 matmul_block calls a row. Taken only when the
+columns fit one pass (row-major y passes: unchanged).
+
+| GLM-5.3 4x4 | off | on |
+|---|---|---|
+| M 80 | 798.4 | 797.1 |
+| M 320 | 1058.8 | 1053.2 (-0.5%) |
+| M 480 | 1382.4 | 1356.3 (-1.9%) |
+| math floor (FLAT_ISO=511) M 320 / 480 | 894.4 / 1280.8 | 893.2 / 1276.3 |
+
+PCC identical (0.99819 at M 320). The floor does not move: gate/up sets it (gate/up custom_mm off: floor 994.9 /
+1412.8), down was just under it (~93% of gate/up's tile matmuls a core). The gain is the shorter down tail and the
+down cores' share of the large-M call. Tests: test_flat_routed_expert_checks.py non-perf 56/56,
+test_flat_routed_expert.py + _xh 25/25.

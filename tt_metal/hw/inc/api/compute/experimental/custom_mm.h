@@ -33,6 +33,7 @@ namespace ckernel {
  * in0 tile shape: [{1, 2, 4, 8}, 32], or [32, 32] (with a [32, 32] in1, no transpose, the Default layout, no finalize)
  * in1 tile shape: [32, 32], or [32, 16] ([16, 32] with transpose) for an N = 16 * ct_dim output of [M, 16] tiles
  * rt_dim: 1, or 1 or more with a [32, 32] in0 tile (in0 [rt_dim, kt_dim] tiles row-major, output tile (r, c) at dst_index + r * ct_dim + c)
+ * in0_k_step (custom_mm_block / custom_mm_block_unpack): in0 tiles between consecutive k-tiles, default 1; above 1 with a [32, 32] in0 tile only: in0 k-tile-major, tile-row r's k-tile k at in0_tile_index + r + k * in0_k_step
  * ct_dim: any integer from 1 to 34, as long as the output tiles fit in DEST (see CustomMmDestLayout)
  * kt_dim: any integer of 1 or more; above 255, the in0 CB page must be exactly the in0 tile's two faces
  * fidelity: LoFi only
@@ -85,6 +86,7 @@ ALWI void custom_mm_block_init(
  * in0 tile shape: [{1, 2, 4, 8}, 32], or [32, 32] (with a [32, 32] in1, no transpose, the Default layout, no finalize)
  * in1 tile shape: [32, 32], or [32, 16] ([16, 32] with transpose) for an N = 16 * ct_dim output of [M, 16] tiles
  * rt_dim: 1, or 1 or more with a [32, 32] in0 tile (in0 [rt_dim, kt_dim] tiles row-major, output tile (r, c) at dst_index + r * ct_dim + c)
+ * in0_k_step (custom_mm_block / custom_mm_block_unpack): in0 tiles between consecutive k-tiles, default 1; above 1 with a [32, 32] in0 tile only: in0 k-tile-major, tile-row r's k-tile k at in0_tile_index + r + k * in0_k_step
  * ct_dim: any integer from 1 to 34, as long as the output tiles fit in DEST (see CustomMmDestLayout)
  * kt_dim: any integer of 1 or more; above 255, the in0 CB page must be exactly the in0 tile's two faces
  * fidelity: LoFi only
@@ -127,6 +129,7 @@ ALWI void custom_mm_block_init_short(
  * in0 tile shape: [{1, 2, 4, 8}, 32], or [32, 32] (with a [32, 32] in1, no transpose, the Default layout, no finalize)
  * in1 tile shape: [32, 32], or [32, 16] ([16, 32] with transpose) for an N = 16 * ct_dim output of [M, 16] tiles
  * rt_dim: 1, or 1 or more with a [32, 32] in0 tile (in0 [rt_dim, kt_dim] tiles row-major, output tile (r, c) at dst_index + r * ct_dim + c)
+ * in0_k_step (custom_mm_block / custom_mm_block_unpack): in0 tiles between consecutive k-tiles, default 1; above 1 with a [32, 32] in0 tile only: in0 k-tile-major, tile-row r's k-tile k at in0_tile_index + r + k * in0_k_step
  * ct_dim: any integer from 1 to 34, as long as the output tiles fit in DEST (see CustomMmDestLayout)
  * kt_dim: any integer of 1 or more; above 255, the in0 CB page must be exactly the in0 tile's two faces
  * fidelity: LoFi only
@@ -160,9 +163,10 @@ ALWI void custom_mm_block(
     const std::uint32_t dst_index,
     const std::uint32_t kt_dim,
     const std::uint32_t ct_dim = 1,
-    const std::uint32_t rt_dim = 1) {
+    const std::uint32_t rt_dim = 1,
+    const std::uint32_t in0_k_step = 1) {
     UNPACK((llk_unpack_AB_custom_mm<read_transposed>(
-        in0_cb_id, in1_cb_id, in0_tile_index, in1_tile_index, kt_dim, ct_dim, rt_dim)));
+        in0_cb_id, in1_cb_id, in0_tile_index, in1_tile_index, kt_dim, ct_dim, rt_dim, in0_k_step)));
     MATH((llk_math_custom_mm<layout, finalize>(in0_cb_id, in1_cb_id, dst_index, kt_dim, ct_dim, rt_dim)));
 }
 
@@ -177,6 +181,7 @@ ALWI void custom_mm_block(
  * in0 tile shape: [{1, 2, 4, 8}, 32], or [32, 32] (with a [32, 32] in1, no transpose, the Default layout, no finalize)
  * in1 tile shape: [32, 32], or [32, 16] ([16, 32] with transpose) for an N = 16 * ct_dim output of [M, 16] tiles
  * rt_dim: 1, or 1 or more with a [32, 32] in0 tile (in0 [rt_dim, kt_dim] tiles row-major, output tile (r, c) at dst_index + r * ct_dim + c)
+ * in0_k_step (custom_mm_block / custom_mm_block_unpack): in0 tiles between consecutive k-tiles, default 1; above 1 with a [32, 32] in0 tile only: in0 k-tile-major, tile-row r's k-tile k at in0_tile_index + r + k * in0_k_step
  * ct_dim: any integer from 1 to 34, as long as the output tiles fit in DEST (see CustomMmDestLayout)
  * kt_dim: any integer of 1 or more; above 255, the in0 CB page must be exactly the in0 tile's two faces
  * fidelity: LoFi only
@@ -203,9 +208,10 @@ ALWI void custom_mm_block_unpack(
     const std::uint32_t in1_tile_index,
     const std::uint32_t kt_dim,
     const std::uint32_t ct_dim = 1,
-    const std::uint32_t rt_dim = 1) {
+    const std::uint32_t rt_dim = 1,
+    const std::uint32_t in0_k_step = 1) {
     UNPACK((llk_unpack_AB_custom_mm<read_transposed>(
-        in0_cb_id, in1_cb_id, in0_tile_index, in1_tile_index, kt_dim, ct_dim, rt_dim)));
+        in0_cb_id, in1_cb_id, in0_tile_index, in1_tile_index, kt_dim, ct_dim, rt_dim, in0_k_step)));
 }
 
 // clang-format off
@@ -219,6 +225,7 @@ ALWI void custom_mm_block_unpack(
  * in0 tile shape: [{1, 2, 4, 8}, 32], or [32, 32] (with a [32, 32] in1, no transpose, the Default layout, no finalize)
  * in1 tile shape: [32, 32], or [32, 16] ([16, 32] with transpose) for an N = 16 * ct_dim output of [M, 16] tiles
  * rt_dim: 1, or 1 or more with a [32, 32] in0 tile (in0 [rt_dim, kt_dim] tiles row-major, output tile (r, c) at dst_index + r * ct_dim + c)
+ * in0_k_step (custom_mm_block / custom_mm_block_unpack): in0 tiles between consecutive k-tiles, default 1; above 1 with a [32, 32] in0 tile only: in0 k-tile-major, tile-row r's k-tile k at in0_tile_index + r + k * in0_k_step
  * ct_dim: any integer from 1 to 34, as long as the output tiles fit in DEST (see CustomMmDestLayout)
  * kt_dim: any integer of 1 or more; above 255, the in0 CB page must be exactly the in0 tile's two faces
  * fidelity: LoFi only

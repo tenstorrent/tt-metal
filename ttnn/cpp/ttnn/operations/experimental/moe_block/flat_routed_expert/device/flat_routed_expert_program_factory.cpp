@@ -397,6 +397,10 @@ FlatProgramHandles add_flat_routed_expert_program(
     // gate/up matmul as custom_mm with a full [32, 32] in0 tile: bit-identical to matmul_block_k, 16.65 vs 18.14
     // cycles a tile matmul for the 2 x 2 x 8 block alone (GLM-5.3 4x4 M 320 / 480 -2.5% / -7.2%). (FLAT_GU_CMM=0: off)
     options["gate_up_custom_mm"] = std::getenv("FLAT_GU_CMM") == nullptr || std::getenv("FLAT_GU_CMM")[0] != '0';
+    // the down matmul on custom_mm too (one call a weight block, h k-tile-major: in0 k step = the row tiles), LoFi only
+    // (FLAT_DN_CMM=0: off)
+    options["down_custom_mm"] = cfg.math_fidelity == static_cast<uint32_t>(MathFidelity::LoFi) &&
+                                (std::getenv("FLAT_DN_CMM") == nullptr || std::getenv("FLAT_DN_CMM")[0] != '0');
     options["gate_up_skip_activation"] =
         std::getenv("FLAT_GU_SKIP_ACT") != nullptr && std::getenv("FLAT_GU_SKIP_ACT")[0] == '1';  // (MEASUREMENT ONLY)
     options["gate_up_w_brisc"] =

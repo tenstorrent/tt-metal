@@ -20,6 +20,7 @@
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/matmul.h"
+#include "api/compute/experimental/custom_mm.h"
 #include "api/compute/pack.h"
 #include "api/compute/pack_untilize.h"
 #include "flat_options.hpp"
@@ -47,6 +48,9 @@ constexpr uint32_t h_tiles = k_tiles * row_tiles;
 constexpr uint32_t in0_block_k_tiles = k_tiles % 8 == 0 ? 8 : k_tiles % 4 == 0 ? 4 : k_tiles % 2 == 0 ? 2 : 1;
 constexpr uint32_t dest_tiles = compute_kernel_lib::DEST_AUTO_LIMIT;
 constexpr bool reads_per_load = flat_options::down_weights_per_load;
+// custom_mm with a full [32, 32] in0 tile (named arg down_custom_mm, host FLAT_DN_CMM=0 off): one call a weight block,
+// kt = the block's K tiles, ct = all the core's columns (one DEST pass), h read k-tile-major (in0 k step row_tiles)
+constexpr bool down_custom_mm = get_named_compile_time_arg_val("down_custom_mm") != 0;
 static_assert(columns <= 16 && k_tiles % k_tiles_per_block == 0 && k_tiles % in0_block_k_tiles == 0);
 static_assert(ring_blocks >= blocks_per_expert);
 static_assert(!reads_per_load || ring_blocks == flat_options::gate_up_ring_regions * blocks_per_expert);
@@ -93,8 +97,13 @@ void compute_schedule() {
         row_major_y ? largest_divisor(columns, dest_tiles) : (columns < dest_tiles ? columns : dest_tiles);
     static_assert(!row_major_y || columns % pass_columns == 0);
 
+    constexpr bool cmm = down_custom_mm && pass_columns == columns;
     compute_kernel_hw_startup<SrcOrder::Reverse>(h_cb, weight_cb, out_cb);
-    matmul_block_init(h_cb, weight_cb, false, pass_columns, 1, in0_block_k_tiles);
+    if constexpr (cmm) {
+        custom_mm_block_init(h_cb, weight_cb, out_cb, columns);
+    } else {
+        matmul_block_init(h_cb, weight_cb, false, pass_columns, 1, in0_block_k_tiles);
+    }
     if constexpr (row_major_y) {
         pack_untilize_dest_init<pass_columns, columns>(out_cb);
     }
@@ -143,8 +152,30 @@ void compute_schedule() {
                     matmul_block_init(h_cb, weight_cb, false, width, 1, in0_block_k_tiles);
                 }
                 tile_regs_acquire();
+                if constexpr (cmm) {
+                    for (uint32_t block = 0; block < blocks_per_expert; ++block) {
+                        const uint32_t block_offset =
+                            reads_per_load
+                                ? weight_block_in_region(load * blocks_per_expert + block, region_first_slot + block)
+                                : weight_block(entry * blocks_per_expert + block);
+                        custom_mm_block(
+                            h_cb,
+                            weight_cb,
+                            row + block * k_tiles_per_block * row_tiles,
+                            block_offset,
+                            0,
+                            k_tiles_per_block,
+                            columns,
+                            1,
+                            row_tiles);
+                        if (frees_weights && row == rows - 1) {
+                            cb_pop_front(weight_cb, block_tiles);
+                            ++blocks_freed;
+                        }
+                    }
+                }
                 uint32_t block_offset = 0;
-                for (uint32_t k = 0; k < k_tiles; ++k) {
+                for (uint32_t k = 0; !cmm && k < k_tiles; ++k) {
                     const uint32_t block = k / k_tiles_per_block;
                     if (k % k_tiles_per_block == 0) {
                         block_offset = reads_per_load ? weight_block_in_region(
