@@ -61,6 +61,9 @@ galaxy = pytest.mark.parametrize(
 )
 
 
+CLOCK = {}  # the host's seconds by part of a speculative pass with the draft inside the trace
+
+
 def prompts():
     out = []
     for name in NAMES:
@@ -86,7 +89,8 @@ def run(blocks, model, block_input, seqs, slots, drafting, label):
         active = [c if left[g] else None for g, c in enumerate(convs)]
         t1 = time.perf_counter()
         if drafting and INPUT == "device":
-            plan, ids, _, verdicts, _ = spec_loop.spec_pass_device(blocks, model, layout, active, left)
+            plan, ids, _, verdicts, _ = spec_loop.spec_pass_device(blocks, model, layout, active, left, clock=CLOCK)
+            CLOCK["passes"] = CLOCK.get("passes", 0) + 1
         elif INPUT == "device":  # (the plain run of a model whose pass always carries the draft tail)
             model.draft_block.set_forced([None] * 8)
             plan = P.plan_pass(layout, active)
@@ -218,6 +222,11 @@ def test_spec_chain(mesh_device):
             f"{sf['per_pass_ms']:.1f} ms, a plain one {pf['per_pass_ms']:.1f} ms; the block input's units at rest: "
             f"{model.draft_block.read_status() or 'yes'}"
         )
+        n_passes = max(CLOCK.pop("passes", 1), 1)
+        logger.info(
+            f"HY4_G50D {label} HOST WORK of a speculative pass, ms a pass over {n_passes} passes: "
+            f"{ {k: round(1e3 * v / n_passes, 3) for k, v in CLOCK.items()} }"
+        )
     else:
         draft_ms = [model.time_draft(REPLAYS) for _ in range(3)]
         relay = {k: round(1e3 * v / max(model.draft_passes, 1), 2) for k, v in model.host_s.items()}
@@ -253,7 +262,8 @@ def test_spec_chain(mesh_device):
         rate.append((accepted, drafted, round(GEN / max(sf["gen_passes"][g], 1), 3)))
     total_passes = sum(sf["gen_passes"])
     logger.info(
-        f"HY4_G50D {label} SPEC (groups of 2 rows, the MTP layer's draft after every pass, the host as the relay): {sf['passes']} "
+        f"HY4_G50D {label} SPEC (groups of 2 rows, the MTP layer's draft "
+        f"{'INSIDE every pass: one trace, no host between verify and draft' if INPUT == 'device' else 'after every pass, the host as the relay'}): {sf['passes']} "
         f"passes, {sf['seconds']:.0f} s on the host ({sf['per_pass_ms']:.0f} ms a pass with the relay's host work); generated tokens "
         f"equal to the plain run's per conversation {same} of {GEN} (first that differs: {first}); per conversation (drafts "
         f"accepted, blocks with a draft, tokens a pass while generating) {rate}; all: {n * GEN} tokens in {total_passes} "

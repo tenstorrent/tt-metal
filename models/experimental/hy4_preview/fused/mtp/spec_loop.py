@@ -60,12 +60,23 @@ def spec_pass(
     return plan, ids, logits, verdicts, drafts
 
 
-def spec_pass_device(blocks, model, layout, convs, limits=None, stop=(), want_logits=False):
+def spec_pass_device(blocks, model, layout, convs, limits=None, stop=(), want_logits=False, clock=None):
     """spec_pass for a model whose draft pass runs inside the pass (DecodeModel.set_draft_input): the host writes
     the pass's inputs (and, for rows whose next token is forced, that token for the fill), launches ONE pass and
     reads two id tensors: the verify's and the drafts'. Returns (plan, ids, logits or None, {group: Verdict},
-    drafts)."""
+    drafts). clock: a dict that receives the host's seconds by part (plan, forced tokens, the pass with its input
+    writes and the id read, the drafts' read, the walk)."""
+    import time
+
+    t = [time.perf_counter()]
+
+    def lap(name):
+        t.append(time.perf_counter())
+        if clock is not None:
+            clock[name] = clock.get(name, 0.0) + t[-1] - t[-2]
+
     plan = P.plan_pass(layout, convs)
+    lap("plan")
     forced = [None] * len(plan.rows)
     for g, (first, n) in plan.blocks.items():
         ahead = convs[g].forced
@@ -73,12 +84,16 @@ def spec_pass_device(blocks, model, layout, convs, limits=None, stop=(), want_lo
             if j < len(ahead):
                 forced[first + j] = ahead[j]
     model.draft_block.set_forced(forced)
+    lap("forced tokens")
     out = blocks.step(plan, want_logits=want_logits)
     ids, logits = out if want_logits else (out, None)
+    lap("the pass: its input writes, the replay, the id read")
     drafts = model.read_drafts()
+    lap("drafts read")
     verdicts = P.verify_pass(plan, convs, ids, limits, stop)
     for g, v in verdicts.items():
         conv, (first, _) = convs[g], plan.blocks[g]
         if v.fill and not conv.forced and not v.stopped:
             conv.drafts = (int(drafts[first + v.fill[-1][0]]),)
+    lap("accept walk")
     return plan, ids, logits, verdicts, drafts

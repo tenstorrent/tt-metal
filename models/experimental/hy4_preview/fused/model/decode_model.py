@@ -775,6 +775,38 @@ class DecodeModel:
         assert self.draft_block is not None
         return EF.read_ids(self.draft_ids, chip=self.root)
 
+    def decode_blocks(self, blocks) -> list:
+        """ONE pass of verify blocks with the draft inside it (set_draft_input), in the serving loop's terms
+        (fused/serve/engine.py Block / BlockResult; ``BoardEngine.decode_blocks`` is
+        ``[BlockResult(*r) for r in model.decode_blocks(blocks)]``). blocks: objects with ``rows`` (the block's
+        token rows, in order), ``token`` (the last committed token, at ``position`` P), ``drafts`` (the tokens of
+        rows 1 .., at P + 1 ..), ``want`` (drafts the next block can use). The rows of a block must carry the same
+        frame list (set_tables); rows of no block idle. Returns per block (accepted, tokens, drafts): a = the leading
+        drafts that equal the model's token one row before; the a + 1 committed tokens (rows 0 .. a's greedy ids);
+        the next block's drafts (today at most ONE: the MTP layer's id at the anchor row a).
+        The host's part of the pass is this method: the rows' positions, one ``step`` (its input writes, the trace,
+        the id read), the drafts' read, the walk."""
+        assert self.draft_block is not None, "DecodeModel(mtp=True).set_draft_input first"
+        tokens, positions = [None] * ROWS, [0] * ROWS
+        for b in blocks:
+            assert len(b.rows) == 1 + len(b.drafts), (b.rows, b.drafts)
+            for j, r in enumerate(b.rows):
+                assert tokens[r] is None, f"row {r} is in two blocks"
+                tokens[r] = int(b.token) if j == 0 else int(b.drafts[j - 1])
+                positions[r] = int(b.position) + j
+                self.bind_row(r, positions[r])
+        self.draft_block.set_forced([None] * ROWS)
+        ids = self.step(tokens, positions)
+        drafts = self.read_drafts() if any(b.want for b in blocks) else None
+        out = []
+        for b in blocks:
+            a = 0
+            while a < len(b.drafts) and int(b.drafts[a]) == ids[b.rows[a]]:
+                a += 1
+            nxt = (int(drafts[b.rows[a]]),) if b.want and drafts is not None else ()
+            out.append((a, tuple(ids[r] for r in b.rows[: a + 1]), nxt))
+        return out
+
     def read_hidden(self):
         """[8, 6144]: the rows' final normed hidden of the last verify pass, as the HEAD's hub on the root took it
         (BF16 values). A host read of the root's arena (20 ms)."""
