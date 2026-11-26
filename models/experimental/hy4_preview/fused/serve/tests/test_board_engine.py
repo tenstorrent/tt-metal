@@ -53,7 +53,7 @@ from models.experimental.hy4_preview.fused.kv_store import device as kv_device
 from models.experimental.hy4_preview.fused.kv_store import frames as fr
 from models.experimental.hy4_preview.fused.kv_store.manager import KvStore
 from models.experimental.hy4_preview.fused.model.prefill_decode_model import TRACE_REGION, PrefillDecodeModel
-from models.experimental.hy4_preview.fused.model.program import ROWS, is_mock
+from models.experimental.hy4_preview.fused.model.program import ROWS, is_mock, worker_l1_size
 from models.experimental.hy4_preview.fused.model.tests import test_decode_model as TD
 from models.experimental.hy4_preview.fused.projections import prepare as PP
 from models.experimental.hy4_preview.fused.serve.board_engine import BoardEngine
@@ -77,7 +77,16 @@ REF = 4  # pool frames the store does not manage: the references'
 
 galaxy = pytest.mark.parametrize(
     "device_params, mesh_device",
-    [(dict(pb.device_params(), trace_region_size=int(os.environ.get("HY4_BE_TRACE_MB", TRACE_REGION >> 20)) << 20), TD.MESH)],
+    [
+        (
+            dict(
+                pb.device_params(),
+                trace_region_size=int(os.environ.get("HY4_BE_TRACE_MB", TRACE_REGION >> 20)) << 20,
+                worker_l1_size=worker_l1_size(),  # (the longer kernel config ring, as PrefillDecodeModel.open)
+            ),
+            TD.MESH,
+        )
+    ],
     indirect=True,
     ids=["8x4"],
 )

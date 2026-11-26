@@ -67,7 +67,7 @@ from models.experimental.hy4_preview.fused.kv_store import device as kv_device
 from models.experimental.hy4_preview.fused.kv_store import frames as kv_frames
 from models.experimental.hy4_preview.fused.model import reserve as RS
 from models.experimental.hy4_preview.fused.model.decode_model import MESH, DecodeModel
-from models.experimental.hy4_preview.fused.model.program import ROWS, is_mock
+from models.experimental.hy4_preview.fused.model.program import ROWS, is_mock, worker_l1_size
 from models.experimental.hy4_preview.tt import prefill_bridge as pb
 
 TRACE_REGION = 256 << 20  # the stack's trace (145 MB at 78 layers) and the decode step's
@@ -658,7 +658,10 @@ class PrefillDecodeModel:
         it; the mesh is then this object's to close."""
         from tt_py_test_utils_common.device_params import get_updated_device_params
 
-        params = get_updated_device_params(dict(pb.device_params(), trace_region_size=int(trace_region_size)))
+        # (the kernel config ring 16 KB longer: fused/model/program.py worker_l1_size; goal50/model2/REQUEST_RING.md)
+        params = get_updated_device_params(
+            dict(pb.device_params(), trace_region_size=int(trace_region_size), worker_l1_size=worker_l1_size())
+        )
         fabric_config, reliability = params.pop("fabric_config"), params.pop("reliability_mode")
         router = params.pop("fabric_router_config")
         ttnn.set_fabric_config(
