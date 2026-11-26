@@ -42,8 +42,18 @@ constexpr uint32_t cb_pos = get_compile_time_arg_val(3);
 constexpr uint32_t cb_frames = get_compile_time_arg_val(4);
 
 namespace {
+#ifdef HY4A_KEY_ROWS
+// (a pass of HY4A_KEY_ROWS = 16 token rows: 16 positions, 16 frame tables, 16 block pages; the packed keys are tile
+// rows 0..15 of the 4 BFP8 tiles (faces 0 and 1); the keep area's info is 32 words: the groups, then where[16])
+constexpr uint32_t USERS = HY4A_KEY_ROWS;
+constexpr uint32_t TINY = 64 * HY4A_KEY_ROWS, TILE16 = 2048;
+constexpr uint32_t INFO_BYTES = 128;
+static_assert(HY4A_KEY_ROWS == 16, "a row tile is [8, 32] or [16, 32]");
+#else
 constexpr uint32_t USERS = 8;
 constexpr uint32_t TINY = 512, TILE16 = 2048;
+constexpr uint32_t INFO_BYTES = 64;
+#endif
 // this core's status word (attn_common.hpp A_STATUS): two token rows of the pass go to the same stripe row of one
 // block; low bits: the two token rows, u | v << 8. The pass completes: the higher token row's key is the one stored.
 constexpr uint32_t ST_KEY_SAME_ROW = 0xDEu << 24;
@@ -97,7 +107,7 @@ void kernel_main() {
     noc_async_read_barrier();
 
     constexpr uint32_t K_ROT = 0, K_PACKED = key_rows::TILES * TINY, K_INFO = K_PACKED + key_rows::BLOCK_BYTES;
-    constexpr uint32_t K_BEFORE = K_INFO + 64, K_AFTER = K_BEFORE + USERS * key_rows::BLOCK_BYTES;
+    constexpr uint32_t K_BEFORE = K_INFO + INFO_BYTES, K_AFTER = K_BEFORE + USERS * key_rows::BLOCK_BYTES;
     if (keep_addr != 0) {
         volatile tt_l1_ptr uint32_t* info = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(keep_addr + K_INFO);
         info[0] = groups;

@@ -619,7 +619,10 @@ class TopkMergeHub(TopkMerge):
         wait_limit: int = cl.DEFAULT_WAIT_LIMIT,
         timing: bool = False,
         windows=None,
+        landing=None,
     ):
+        """landing: mesh_site.MeshSite(landing=): the site's landing as a range of another L1 tensor on the hub
+        core (default: the site's own tile column)."""
         rows, cols = tuple(mesh_device.shape)
         # windows (neg, pos), or True for WINDOWS (default: off, unless HY4_TOPK_WIN=1): TWO rounds, the first at the
         # thresholds of two windows of 2048 keys, the second the 64 keys of the bucket: exact wherever the cut is a
@@ -650,6 +653,7 @@ class TopkMergeHub(TopkMerge):
             landing_core=self.hub_core,
             sender_core=self.sender_core,
             name="topk_hub",
+            **({} if landing is None else {"landing": landing}),
         )
         dram = ttnn.DRAM_MEMORY_CONFIG
         self.survivors = survivors
@@ -693,9 +697,13 @@ class TopkMergeHub(TopkMerge):
             compiler_include_paths=[str(KERNEL_DIR), str(cl.KERNEL_DIR)],
         )
 
-    def append_to(self, desc, frag: cl.Fragment, coord, nop: bool = False):
-        """As TopkMerge.append_to; ``frag``'s landing cores include the hub core. Takes len(bits) sender ops."""
+    def append_to(self, desc, frag: cl.Fragment, coord, nop: bool = False, user_base: int = 0, cuts=None):
+        """As TopkMerge.append_to; ``frag``'s landing cores include the hub core. Takes len(bits) sender ops.
+        user_base, cuts (16 token rows: one run of the merge per block of 8 users, on the same cores and the same
+        site): the survivors of this run's users are those of users user_base .. user_base + users - 1 of the
+        survivor tensor, and its cut words (words 0 .. users - 1) go to the page ``cuts`` (default: the object's)."""
         mesh, users = self.mesh_device, self.users
+        cuts = self.cuts if cuts is None else cuts
         device = self.device_index[tuple(coord)]
         on_chip = lambda t: ttnn.get_device_tensors(t)[device]
         noc = lambda core: mesh.worker_core_from_logical_core(ttnn.CoreCoord(*core))
@@ -731,7 +739,7 @@ class TopkMergeHub(TopkMerge):
             user_rt[x][y] = [
                 user,
                 on_chip(self.survivors).buffer_address(),
-                user * BANKS * 2,
+                (int(user_base) + user) * BANKS * 2,
                 state,
                 xy(self.hub_core),
                 xy(self.sender_core),
@@ -740,7 +748,7 @@ class TopkMergeHub(TopkMerge):
             ]
         hx, hy = self.hub_core
         hub_rt[hx][hy] = (
-            [self.coords.index(tuple(coord)), state, on_chip(self.cuts).buffer_address(), self.vector_bytes]
+            [self.coords.index(tuple(coord)), state, on_chip(cuts).buffer_address(), self.vector_bytes]
             + [xy(core) for core in self.user_cores]
             + [0] * (8 - users)
             + [a for use in uses for a in use.core_args[(hx, hy)]]
@@ -757,14 +765,14 @@ class TopkMergeHub(TopkMerge):
         ]
         return uses
 
-    def descriptor(self, nop: bool = False):
+    def descriptor(self, nop: bool = False, user_base: int = 0, cuts=None):
         mesh_desc = ttnn.MeshProgramDescriptor()
         for coord in self.coords:
             desc = ttnn.ProgramDescriptor(kernels=[], semaphores=[], cbs=[])
             frag = cl.Fragment(
                 self.mesh_device, coord, desc, self.sender_core, [self.hub_core], self.wait_limit, timing=self.timing
             )
-            self.append_to(desc, frag, coord, nop)
+            self.append_to(desc, frag, coord, nop, user_base=user_base, cuts=cuts)
             if nop:
                 desc.kernels = list(desc.kernels) + [
                     ttnn.KernelDescriptor(

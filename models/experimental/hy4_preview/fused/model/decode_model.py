@@ -173,8 +173,15 @@ class DecodeModel:
         mtp_streams=None,
         feed=None,
         shard_tables=False,
+        rows=ROWS,
     ):
-        """layers: the checkpoint's first ``layers`` layers with the model's head (78: the model; fewer: the cut
+        """rows: 8, or 16: a pass of 16 token rows (goal50/r16/DESIGN.md): the Stack with rows16=True, its 16-row
+        program sets in every layer (a full-indexer layer: P1 | scan, merge of rows 0..7 | scan, merge of rows
+        8..15 | cut | P2 | MLP; layer 0's dense FFN as its 8-row program on each site), IN and HEAD at 16 rows, 16
+        slots in both stores, 16 rows in every per-row argument and result of this class. The pass's row masks of
+        both halves follow the live rows. Not at 16 rows: the sharded tables and an 8-row pass on the same model
+        (a 16-row model has no 8-row full-indexer set).
+        layers: the checkpoint's first ``layers`` layers with the model's head (78: the model; fewer: the cut
         models the reference's goldens are recorded for). max_positions: rounded up to frames of 8,192.
         trace: the step's programs as ONE trace (the device must be opened with a trace region):
         the first step runs program by program (it compiles), at the second the programs are captured and the step
@@ -224,6 +231,8 @@ class DecodeModel:
         ), "this checkpoint's RoPE pairing is interleaved: HY4_ROPE_PAIRING=interleaved"
         assert append in ("nearest", "truncate")
         t0 = time.perf_counter()
+        self.rows = int(rows)
+        assert self.rows in (ROWS, 2 * ROWS), rows
         self.mesh, self.layers, self.traced = mesh_device, int(layers), bool(trace)
         self.supports_logits, self.check_every, self._opened = bool(keep_logits), int(check_every), False
         self.slow_pass_s = float(slow_pass_s)
@@ -254,6 +263,7 @@ class DecodeModel:
             ),
             mlp_split=mlp_split,
             moe_defines=self._shared_defines() if expert_order == "shared" else (),
+            **({"rows16": True} if self.rows != ROWS else {}),
         )
         # the two stores (allocated here, zeroed after every L1 tensor of the step exists)
         lat = kv_frames.Kind(
@@ -266,20 +276,20 @@ class DecodeModel:
         idx = kv_frames.Kind("index", len(self.full), kv_frames.INDEX.width, kv_frames.INDEX.shard_bytes, 0)
         self.own_stores = stores is None
         if self.own_stores:
-            self.kv = kv_device.allocate(mesh_device, kv_frames.Geometry.contiguous(lat, self.frames), ROWS)
-            self.keys = kv_device.allocate(mesh_device, kv_frames.Geometry.contiguous(idx, self.frames), ROWS)
+            self.kv = kv_device.allocate(mesh_device, kv_frames.Geometry.contiguous(lat, self.frames), self.rows)
+            self.keys = kv_device.allocate(mesh_device, kv_frames.Geometry.contiguous(idx, self.frames), self.rows)
         else:
             self.kv, self.keys = stores
         # the two stores as pools of frames (without tables: 8 slots of max_positions each, read by the slot)
         self.lat_store = kv_frames.Store.of(lat, tuple(self.kv.shape))
         self.key_store = kv_frames.Store.of(idx, tuple(self.keys.shape))
-        assert (self.key_store.slots, self.key_store.cap) == (ROWS, self.frames), (
-            f"the index-key store is {tuple(self.keys.shape)}; {ROWS} slots of {self.max_positions} positions over "
-            f"{idx.layers} full layers are {kv_frames.Store(idx, ROWS, self.frames).tensor_shape()}"
+        assert (self.key_store.slots, self.key_store.cap) == (self.rows, self.frames), (
+            f"the index-key store is {tuple(self.keys.shape)}; {self.rows} slots of {self.max_positions} positions over "
+            f"{idx.layers} full layers are {kv_frames.Store(idx, self.rows, self.frames).tensor_shape()}"
         )
-        assert self.tables or (self.lat_store.slots, self.lat_store.cap) == (ROWS, self.frames), (
-            f"the latent store is {tuple(self.kv.shape)}; without tables it is {ROWS} slots of {self.max_positions} "
-            f"positions over {lat.layers} layers: {kv_frames.Store(lat, ROWS, self.frames).tensor_shape()}"
+        assert self.tables or (self.lat_store.slots, self.lat_store.cap) == (self.rows, self.frames), (
+            f"the latent store is {tuple(self.kv.shape)}; without tables it is {self.rows} slots of {self.max_positions} "
+            f"positions over {lat.layers} layers: {kv_frames.Store(lat, self.rows, self.frames).tensor_shape()}"
         )
         for tensor, store in ((self.kv, self.lat_store), (self.keys, self.key_store)):
             kv_device.check_layout(tensor, store.geometry, store.slots)
@@ -300,38 +310,64 @@ class DecodeModel:
             st.set_indexer(self.keys, len(self.full))
         self._load()
         self.cfg = SL.SparseMlaConfig(
-            rows_per_slot=self.lat_store.cap * kv_frames.FRAME_ROWS, num_layers=self.cache_layers
+            rows_per_slot=self.lat_store.cap * kv_frames.FRAME_ROWS,
+            num_layers=self.cache_layers,
+            **({"users": self.rows} if self.rows != ROWS else {}),
         )
-        st.set_cache(self.cfg, self.kv)
+        if self.rows == ROWS:
+            st.set_cache(self.cfg, self.kv)
+        else:
+            st.set_cache16(self.cfg, self.kv)
+        # the attention sets of a pass: the shared-indexer set and the full-indexer one (8 rows: Stack.a / af; 16:
+        # the 16-row sets, which share the RoPE tiles, the positions, the latent frame tables and the row mask)
+        self._a, self._af = (st.a, st.af) if self.rows == ROWS else (st.a16, st.af16)
         self._bound = None
         if self.tables:
-            assert st.a.sm.frame_tables is not None and st.a.sm.geometry == self.lat_store.geometry
-            assert st.a.append_geometry() == self.lat_store.geometry
-            assert st.af.key_geometry == self.key_store.geometry and st.af.frames is st.a.frames
+            assert self._a.sm.frame_tables is not None and self._a.sm.geometry == self.lat_store.geometry
+            assert self._a.append_geometry() == self.lat_store.geometry
+            assert self._af.key_geometry == self.key_store.geometry and self._af.frames is self._a.frames
             # what the pieces wrote at their start (identity tables of a slot-major store), as the binding: row r on
             # the frames of slot r of each store (the same pool frames in both only for a store of 8 slots of max_positions)
-            self._bound = [None] * ROWS
+            self._bound = [None] * self.rows
         # the ends: the embedding table, the LM head's streams
         table, head_w = PP.checkpoint_tensors(["model.embed_tokens.weight", "lm_head.weight"])
         self.vocab = int(table.shape[0])
         assert self.vocab == EF.VOCAB_PER_CHIP * mesh_device.get_num_devices(), self.vocab
-        self.ein = EF.EndsIn(st, table, sharded=True if shard_tables else None)
+        assert self.rows == ROWS or not shard_tables, "the sharded tables: 8 rows"
+        r16 = {} if self.rows == ROWS else {"rows": self.rows}
+        self.ein = EF.EndsIn(st, table, sharded=True if shard_tables else (None if self.rows == ROWS else False), **r16)
         self.shard_tables = bool(self.ein.sharded)
         stream = EF.head_stream(mesh_device, lambda c: head_w[c * EF.VOCAB_PER_CHIP : (c + 1) * EF.VOCAB_PER_CHIP])
-        self.head = EF.EndsHead(st, 2 * self.layers, stream, K=1)
+        self.head = EF.EndsHead(st, 2 * self.layers, stream, K=1, **r16)
         self.ids_in, self.ids_out = EF.id_tensor(mesh_device), EF.id_tensor(mesh_device)
         # feed=True: the step pages, the RoPE table (128 B a position, DRAM) and the host's side of them
         self.sin = self.feed = None
         if feed is None:
             feed = os.environ.get("HY4_DM_FEED", "1") != "0"
-        if feed:
+        if feed and self.rows == ROWS:
             self.sin = EF.StepInputs.of_stack(st, self.max_positions)
+            self.feed = EF.StepFeed(self.ein, self.sin, self.ids_out, root_chip=st.topo.chip(st.topo.root))
+        elif feed:
+            # (16 rows: the 16-row sets' tensors, the scan's 16 step pages)
+            from models.experimental.hy4_preview.fused.layer_attn import program as A
+
+            a16 = self._a
+            targets = dict(rope=a16.rope, positions=a16.positions, cs=a16.cs, step=st.scan.step)
+            self.sin = EF.StepInputs(
+                mesh_device,
+                A.QUERY_HUB,
+                targets,
+                self.max_positions,
+                rows=self.rows,
+                users=self.rows,
+                chips=list(st.topo.chips),
+            )
             self.feed = EF.StepFeed(self.ein, self.sin, self.ids_out, root_chip=st.topo.chip(st.topo.root))
         self._advance = None  # set_advance: what each row's position advances by after a pass (None: 1)
         self._foreign = False  # the pass's trace was handed out: someone may have replayed it (trace_id)
         self._pass = None  # the last pass's (tokens, positions): time_pass
         self._force_left = False  # the forced ids of the pass before were not cleared behind it (_inputs)
-        self.kept = EF.logits_tensor(mesh_device) if keep_logits else None
+        self.kept = EF.logits_tensor(mesh_device, **r16) if keep_logits else None
         # the draft pass (mtp=True): the MTP layer's LayerState, its selection table and its head
         self.mtp_state = self.draft_sel = self.draft_head = self.draft_ids = None
         self.draft_programs = self.draft_trace = self.draft_block = None
@@ -341,8 +377,8 @@ class DecodeModel:
         self.draft_chain, self.draft_idle = "last", None  # set_draft_input(chain=)
         # draft_start[r]: the first position of row r's conversation the MTP layer has an entry for (set_draft_starts,
         # or assigned by the caller: the next pass takes it); _starts_page: what the chips' starts page holds
-        self.draft_start = [0] * ROWS
-        self._starts_page, self.starts_writes = [0] * ROWS, 0
+        self.draft_start = [0] * self.rows
+        self._starts_page, self.starts_writes = [0] * self.rows, 0
         self._step_rows = None
         self._step_live = []  # per draft step the rows that run it in the next pass (set_step_rows)
         # (seconds the host spent in each part of a host-fed draft pass: what has to move to the device)
@@ -361,11 +397,11 @@ class DecodeModel:
         self.programs = None  # the layers' programs, built at the first step
         self._trace_id = None
         self.steps = 0
-        self._next = [0] * ROWS
+        self._next = [0] * self.rows
         self._last = None
         # the MLP half's live rows (MlpLayer.set_rows: bit r = row r decodes; an idle row then picks no experts): what
         # the device holds, None: not known (written again at the next pass). All rows at construction.
-        self._rows_mask = (1 << ROWS) - 1
+        self._rows_mask = (1 << self.rows) - 1
         logger.info(
             f"HY4_MF DecodeModel: {self.layers} layers ({len(self.full)} full-indexer: {self.full[:6]}{'...' if len(self.full) > 6 else ''}), "
             f"{self.max_positions} positions a row ({self.frames} frames), append {append}"
@@ -512,7 +548,7 @@ class DecodeModel:
         either way: positions below a row's next one are the only ones it reads, and its own steps append them (a
         step at position k overwrites the row's latent row and index key of position k in every layer before
         anything of that step reads them)."""
-        assert 0 <= row < ROWS and 0 <= int(keep) <= self._next[row], (row, keep, self._next[row])
+        assert 0 <= row < self.rows and 0 <= int(keep) <= self._next[row], (row, keep, self._next[row])
         self._next[row] = int(keep)
 
     def adopt_row(self, row: int, position: int) -> None:
@@ -520,7 +556,7 @@ class DecodeModel:
         stores this model was built on): its next position is ``position``. Nothing is written or checked: what the
         slots hold is the caller's word."""
         assert not self.own_stores, "adopt_row: a model built on stores=(the prefill stack's caches)"
-        assert 0 <= row < ROWS and 0 <= int(position) < self.max_positions, (row, position, self.max_positions)
+        assert 0 <= row < self.rows and 0 <= int(position) < self.max_positions, (row, position, self.max_positions)
         self._next[row] = int(position)
 
     # ------------------------------------------------------------------------------------------ frame tables
@@ -529,11 +565,16 @@ class DecodeModel:
         store), the key append's and the scan's (key store)."""
         assert self.tables, "DecodeModel(tables=True)"
         st = self.st
-        return [st.a.sm.frame_tables.tensor, st.a.frames.tensor, st.af.key_frames.tensor, st.scan.frame_tables.tensor]
+        return [
+            self._a.sm.frame_tables.tensor,
+            self._a.frames.tensor,
+            self._af.key_frames.tensor,
+            st.scan.frame_tables.tensor,
+        ]
 
     def identity_frames(self, row: int) -> list:
         """The pool frames of slot ``row`` of a store of 8 slots of max_positions (the binding without tables)."""
-        assert self.lat_store.cap == self.key_store.cap and self.lat_store.slots >= ROWS
+        assert self.lat_store.cap == self.key_store.cap and self.lat_store.slots >= self.rows
         return self.key_store.frames_of_slot(row)
 
     def set_tables(self, frame_ids) -> float:
@@ -545,7 +586,7 @@ class DecodeModel:
         frame may be in one row's table only. Returns the seconds it took. The rows' positions are not touched:
         bind_row."""
         assert self.tables, "DecodeModel(tables=True)"
-        assert len(frame_ids) == ROWS, len(frame_ids)
+        assert len(frame_ids) == self.rows, len(frame_ids)
         t0 = time.perf_counter()
         ids = [[int(f) for f in (row or [])] for row in frame_ids]
         flat = [f for row in ids for f in row]
@@ -559,9 +600,9 @@ class DecodeModel:
         latent = [v for row in ids for v in self.lat_store.table(row)]
         keys = [v for row in ids for v in self.key_store.table(row)]
         st = self.st
-        st.a.sm.frame_tables.write(latent)
-        st.a.frames.write(latent)
-        st.af.key_frames.write(keys)
+        self._a.sm.frame_tables.write(latent)
+        self._a.frames.write(latent)
+        self._af.key_frames.write(keys)
         st.scan.frame_tables.write(keys)
         ttnn.synchronize_device(self.mesh)
         self._bound = ids
@@ -576,7 +617,7 @@ class DecodeModel:
         """Row ``row``'s next position is ``position``: its table's frames hold positions [0, position) of its
         conversation (written by this model's steps on any row, or by someone else into the pool)."""
         assert self.tables, "DecodeModel(tables=True)"
-        assert 0 <= row < ROWS and 0 <= int(position) < self.max_positions, (row, position, self.max_positions)
+        assert 0 <= row < self.rows and 0 <= int(position) < self.max_positions, (row, position, self.max_positions)
         self._next[row] = int(position)
 
     def step(self, tokens, positions, want_logits: bool = False):
@@ -639,9 +680,9 @@ class DecodeModel:
 
     # ------------------------------------------------------------------------------------------ the pass
     def _inputs(self, tokens, positions):
-        assert len(tokens) == len(positions) == ROWS, (len(tokens), len(positions))
+        assert len(tokens) == len(positions) == self.rows, (len(tokens), len(positions))
         active = [t is not None for t in tokens]
-        for r in range(ROWS):
+        for r in range(self.rows):
             if active[r]:
                 p = int(positions[r])
                 assert (
@@ -654,26 +695,26 @@ class DecodeModel:
                         f"row {r}: position {p} is beyond the {len(self._bound[r])} frames its table maps"
                     )
                 assert 0 <= int(tokens[r]) < self.vocab, f"row {r}: token id {tokens[r]}"
-        pos = [int(positions[r]) if active[r] else None for r in range(ROWS)]
+        pos = [int(positions[r]) if active[r] else None for r in range(self.rows)]
         st = self.st
-        self._pass = ([int(tokens[r]) if active[r] else None for r in range(ROWS)], pos)
+        self._pass = ([int(tokens[r]) if active[r] else None for r in range(self.rows)], pos)
         if self.draft_block is not None and self.draft_ranges:
             self._sync_starts()
         if self.feed is not None:
             if self._foreign:  # (the chips' pages and ids are not known to be what the host's copies say)
-                self.sin.held, self.feed.fed, self._foreign = None, [None] * ROWS, False
+                self.sin.held, self.feed.fed, self._foreign = None, [None] * self.rows, False
                 if self.draft_steps:  # (their pages advanced with the replays too; nothing of theirs was of use)
                     rows, self._step_rows = self._step_rows, None
                     for step in self.draft_steps:
                         step["sin"].held = None
                     if self.draft_chain == "last":
                         self._write_step_rows(rows or {}, advance=self._advance)
-            advance = self._advance or [1] * ROWS
+            advance = self._advance or [1] * self.rows
             if advance != self.sin.steps:
                 self.sin.write(pos, steps=advance)
                 self.feed.writes["page"] += 1
             if self._force_left and not any(t is not None and self.feed.fed[r] != t for r, t in enumerate(self._pass[0])):
-                EF.write_ids(self.feed.force, [None] * ROWS)  # (forced ids of the pass before; this pass forces none)
+                EF.write_ids(self.feed.force, [None] * self.rows)  # (forced ids of the pass before; this pass forces none)
                 self.feed.writes["clear"] += 1
             self._force_left = False
             self.feed.inputs(*self._pass)
@@ -683,7 +724,7 @@ class DecodeModel:
                 # the clearing write behind the pass is left out
                 self.feed._forced, self._force_left = False, True
         else:
-            self.ein.write_ids(self.ids_in, [int(tokens[r]) if active[r] else 0 for r in range(ROWS)])
+            self.ein.write_ids(self.ids_in, [int(tokens[r]) if active[r] else 0 for r in range(self.rows)])
             st.set_positions([IDLE if p is None else p for p in pos])
             cos, sin = rope_cos_sin(torch.tensor([0 if p is None else p for p in pos]), self.acfg)
             st.set_rope(*frames.rope_tables(cos, sin))
@@ -700,7 +741,7 @@ class DecodeModel:
         this: bind_row / the pass's positions say where a row runs, and a pass whose positions are not what the
         chips hold writes the page (one write of 192 B to every chip)."""
         self._advance = None if advance is None else [int(v) for v in advance]
-        assert self._advance is None or len(self._advance) == ROWS
+        assert self._advance is None or len(self._advance) == self.rows
 
     @property
     def trace_id(self):
@@ -722,12 +763,12 @@ class DecodeModel:
         if self.feed is not None:
             tokens, pos = self._pass
             keep = list(self.sin.steps)
-            self.sin.write(pos, steps=[0] * ROWS)
+            self.sin.write(pos, steps=[0] * self.rows)
             self.ein.write_ids(self.feed.force, tokens, forced=True)
             for step in self.draft_steps:  # (the steps' rows stay where the pass ran them)
                 s = step["sin"]
                 back = [p if p >= EF.IDLE_FROM else p - a for p, a in zip(s.held, s.steps)]
-                s.write([None if p >= EF.IDLE_FROM else p for p in back], steps=[0] * ROWS)
+                s.write([None if p >= EF.IDLE_FROM else p for p in back], steps=[0] * self.rows)
         ttnn.synchronize_device(self.mesh)
         t0 = time.perf_counter()
         for _ in range(replays):
@@ -735,7 +776,7 @@ class DecodeModel:
         ttnn.synchronize_device(self.mesh)
         ms = 1e3 * (time.perf_counter() - t0) / replays
         if self.feed is not None:
-            EF.write_ids(self.feed.force, [None] * ROWS)
+            EF.write_ids(self.feed.force, [None] * self.rows)
             self.sin.steps, self.sin.passes = keep, self.sin.passes + replays
             self._foreign, self._force_left = True, False
         return ms
@@ -754,10 +795,17 @@ class DecodeModel:
         layer), only when the set differs from what the device holds. The first step (it compiles) and the step that
         is captured run with all rows; the write is made here, with the pass's other inputs: after the pass before
         has completed (step synchronizes) and before this one is queued or captured."""
-        mask = sum(1 << r for r in range(ROWS) if active[r])
+        mask = sum(1 << r for r in range(self.rows) if active[r])
         if self.steps < (2 if self.traced else 1):
-            mask = (1 << ROWS) - 1
+            mask = (1 << self.rows) - 1
         if mask == self._rows_mask:
+            return
+        if self.rows != ROWS:
+            # 16 rows: the attention's row mask (one word a core; an idle row also has context 0, so its count in
+            # the selection table is 0) and the 16-row MoE program's. Layer 0's dense programs have none.
+            self._a.set_mask(mask)
+            self.st.mlp16.set_rows(mask)
+            self._rows_mask = mask
             return
         wrote = False
         for dense in (False, True):  # (the MoE layers' object; layer 0's dense FFN only if it has the mask)
@@ -765,7 +813,7 @@ class DecodeModel:
             if m is not None and getattr(m, "row_mask", False) and isinstance(getattr(m.op, "rows", None), ttnn.Tensor):
                 m.set_rows(mask)
                 wrote = True
-        self._rows_mask = mask if wrote else (1 << ROWS) - 1
+        self._rows_mask = mask if wrote else (1 << self.rows) - 1
 
     def _launch(self, after=None):
         """IN, the layers' programs, HEAD. after(name): called after each program has ended on every chip (the
@@ -778,6 +826,8 @@ class DecodeModel:
                     for state in st.layers[: self.layers]
                     for name, io, desc in st.layer_programs(state, post=True)
                 ]
+            elif self.rows != ROWS:
+                self.programs = st.step_programs16(first_post=True)
             else:
                 self.programs = st.step_programs(first_post=True, last_post=False)
         if after is None:
@@ -831,14 +881,14 @@ class DecodeModel:
                     step["sin"].queued()
         self.steps += 1
         if is_mock():
-            out = [0] * ROWS
+            out = [0] * self.rows
         elif self.feed is not None:
             # (no synchronize: the read is a blocking read on the pass's command queue and returns behind it)
             out = self.feed.read()
         else:
             ttnn.synchronize_device(self.mesh)
-            out = EF.read_ids(self.ids_out, chip=self.root)
-            bad = [r for r in range(ROWS) if active[r] and not 0 <= out[r] < self.vocab]
+            out = EF.read_ids(self.ids_out, chip=self.root, rows=self.rows)
+            bad = [r for r in range(self.rows) if active[r] and not 0 <= out[r] < self.vocab]
             if bad:
                 raise RuntimeError(
                     f"DecodeModel: step {self.steps}: rows {bad} got ids outside the vocabulary: {[out[r] for r in bad]}"
@@ -850,10 +900,10 @@ class DecodeModel:
                     raise RuntimeError(
                         f"DecodeModel: step {self.steps} left a status (a wait ran out; the pass's data are not valid): {str(status)[:600]}"
                     )
-        for r in range(ROWS):
+        for r in range(self.rows):
             if active[r]:
                 self._next[r] += 1
-        self._last = [out[r] if active[r] else None for r in range(ROWS)]
+        self._last = [out[r] if active[r] else None for r in range(self.rows)]
         return list(self._last)
 
     def step_probed(self, tokens, positions, after):
@@ -869,15 +919,15 @@ class DecodeModel:
         """[8, vocab] fp32: the last step's logits (keep_logits=True)."""
         assert self.kept is not None, "DecodeModel(keep_logits=True)"
         ttnn.synchronize_device(self.mesh)
-        return EF.read_logits(self.kept).permute(1, 0, 2).reshape(ROWS, -1)
+        return EF.read_logits(self.kept).permute(1, 0, 2).reshape(self.rows, -1)
 
     def read_selection(self) -> list:
         """The selection table as the last cut left it: per row the sorted positions picked (int64)."""
         ttnn.synchronize_device(self.mesh)
-        picked = [[] for _ in range(ROWS)]
+        picked = [[] for _ in range(self.rows)]
         for d in range(self.mesh.get_num_devices()):
             counts, rows = self.st.cut.read(d)
-            for u in range(ROWS):
+            for u in range(self.rows):
                 r = rows[u, : int(counts[u])]
                 picked[u].append(
                     (r // kv_frames.STRIPE_BLOCK * kv_frames.CHIPS + d) * kv_frames.STRIPE_BLOCK
@@ -954,8 +1004,8 @@ class DecodeModel:
         assert self.draft_chain in ("rows", "last") and (self.draft_chain == "last" or self.draft_ranges), chain
         if self.draft_ranges:
             a = self.st._set_of(self.mtp_state)
-            self.draft_starts_page = a.page16([0] * ROWS, starts=True)
-            self.draft_idle = a.page16([IDLE] * ROWS + [0] * ROWS)  # (a positions page on which no row appends)
+            self.draft_starts_page = a.page16([0] * self.rows, starts=True)
+            self.draft_idle = a.page16([IDLE] * self.rows + [0] * self.rows)  # (a positions page on which no row appends)
         self.draft_steps = [self._new_draft_step() for _ in range(int(steps))]
         if self.draft_steps:
             self._write_step_rows({})
@@ -982,7 +1032,7 @@ class DecodeModel:
             "cs": a.cs if shared else dram(tuple(a.cs.shape), ttnn.bfloat16, ttnn.TILE_LAYOUT),
             "positions": dram(tuple(a.positions.shape), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT),
             # (the range form reads no table: the step's selection is its positions page and the starts page)
-            "sel": None if self.draft_ranges else dram((1, 1, 1 + ROWS, self.cfg.topk), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT),
+            "sel": None if self.draft_ranges else dram((1, 1, 1 + self.rows, self.cfg.topk), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT),
             "ids": EF.id_tensor(mesh),
             "programs": None,
             "sin": None,
@@ -1036,11 +1086,11 @@ class DecodeModel:
         same = rows == self._step_rows
         if same and (self.feed is None or not rows):
             return 0.0
-        advance = [1] * ROWS if advance is None else [int(v) for v in advance]
+        advance = [1] * self.rows if advance is None else [int(v) for v in advance]
         t0 = time.perf_counter()
         self._step_live = []
         for i, step in enumerate(self.draft_steps, start=1):
-            pos, visible = [IDLE] * ROWS, [None] * ROWS
+            pos, visible = [IDLE] * self.rows, [None] * self.rows
             for r, p in rows.items():
                 q = p + i
                 limit = self.max_positions
@@ -1059,7 +1109,7 @@ class DecodeModel:
             if not same and step["sel"] is not None:
                 host = ttnn.from_host_shards(self._selection_shards(visible), self.mesh.shape)
                 ttnn.copy_host_to_device_tensor(host, step["sel"])
-            self._step_live.append({r for r in range(ROWS) if pos[r] != IDLE})
+            self._step_live.append({r for r in range(self.rows) if pos[r] != IDLE})
         self._step_rows = rows
         self.host_s["step rows"] = self.host_s.get("step rows", 0.0) + time.perf_counter() - t0
         return time.perf_counter() - t0
@@ -1071,7 +1121,7 @@ class DecodeModel:
         ``draft_start[r]``: the next pass takes the values (range form: one host write of 64 B a chip when a value
         is not what the chips' page holds, the 8 values in words 8 .. 15; table form: the host's tables take them)."""
         starts = [int(v) for v in starts]
-        assert len(starts) == ROWS, starts
+        assert len(starts) == self.rows, starts
         if starts != self.draft_start:
             self.draft_start = starts
             self._step_rows = None  # (the steps' tables of the table form hold the starts)
@@ -1123,8 +1173,8 @@ class DecodeModel:
         token 2 + i positions behind the row's own; None for a row that did not run it."""
         out = []
         for step, live in zip(self.draft_steps, self._step_live):
-            ids = EF.read_ids(step["ids"], chip=self.root) if live else [None] * ROWS
-            out.append([ids[r] if r in live else None for r in range(ROWS)])
+            ids = EF.read_ids(step["ids"], chip=self.root) if live else [None] * self.rows
+            out.append([ids[r] if r in live else None for r in range(self.rows)])
         return out
 
     @property
@@ -1146,7 +1196,7 @@ class DecodeModel:
         The host's part of the pass is this method: the rows' positions, the step rows' three writes a step, one
         ``step`` (its input writes, the trace, the id read), the drafts' reads, the walk."""
         assert self.draft_block is not None, "DecodeModel(mtp=True).set_draft_input first"
-        tokens, positions = [None] * ROWS, [0] * ROWS
+        tokens, positions = [None] * self.rows, [0] * self.rows
         for b in blocks:
             assert len(b.rows) == 1 + len(b.drafts), (b.rows, b.drafts)
             for j, r in enumerate(b.rows):
@@ -1154,8 +1204,8 @@ class DecodeModel:
                 tokens[r] = int(b.token) if j == 0 else int(b.drafts[j - 1])
                 positions[r] = int(b.position) + j
                 self.bind_row(r, positions[r])
-        self.draft_block.set_forced([None] * ROWS)
-        advance = [1] * ROWS
+        self.draft_block.set_forced([None] * self.rows)
+        advance = [1] * self.rows
         for b in blocks:  # (every draft accepted: the next block of the same width starts len(rows) further on)
             for r in b.rows:
                 advance[r] = len(b.rows)
@@ -1196,7 +1246,7 @@ class DecodeModel:
         """visible[r]: None, or (lo, hi): row r sees the layer's entries of positions lo .. hi of its conversation.
         -> one host tensor a chip: the chip's selection table (ids = stripe rows of the conversation)."""
         topk, chips = self.cfg.topk, self.mesh.get_num_devices()
-        tables = torch.zeros(chips, 1 + ROWS, topk, dtype=torch.int32)
+        tables = torch.zeros(chips, 1 + self.rows, topk, dtype=torch.int32)
         for r, span in enumerate(visible):
             if span is None:
                 continue
@@ -1247,7 +1297,7 @@ class DecodeModel:
         assert self.draft_block is None, "this model's draft pass runs inside the pass (set_draft_input)"
         st, mesh, state = self.st, self.mesh, self.mtp_state
         t0 = time.perf_counter()
-        streams = torch.zeros(ROWS, 4, self.ein.site.C)
+        streams = torch.zeros(self.rows, 4, self.ein.site.C)
         streams[:, 0] = x.float()
         st.set_streams(streams)
         t1 = time.perf_counter()
@@ -1255,7 +1305,7 @@ class DecodeModel:
             if self.draft_sel is None:  # (indexer_scan Cut.table's form: row 0 the counts, row 1 + u row u's ids)
                 assert self.draft_programs is None, "the layer's own table: from the first draft pass on"
                 self.draft_sel = ttnn.from_torch(
-                    torch.zeros(1, 1, 1 + ROWS, self.cfg.topk, dtype=torch.int32),
+                    torch.zeros(1, 1, 1 + self.rows, self.cfg.topk, dtype=torch.int32),
                     dtype=ttnn.uint32,
                     layout=ttnn.ROW_MAJOR_LAYOUT,
                     device=mesh,
@@ -1282,7 +1332,7 @@ class DecodeModel:
             ttnn.execute_trace(mesh, self.draft_trace, cq_id=0, blocking=False)
         self.draft_passes += 1
         if is_mock():
-            return [0] * ROWS
+            return [0] * self.rows
         ttnn.synchronize_device(mesh)
         ids = EF.read_ids(self.draft_ids, chip=self.root)
         self.host_s["draft pass and its ids"] += time.perf_counter() - t2

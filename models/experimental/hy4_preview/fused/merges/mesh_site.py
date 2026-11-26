@@ -42,7 +42,12 @@ class MeshSite(cl.Site):
         dtype=ttnn.bfloat16,
         name: str = "mesh_site",
         staging: bool = True,
+        landing=None,
     ):
+        # landing (default None: a tile column of the site's own on the landing core): (L1 tensor, byte offset): the
+        # landing is that range of another L1 tensor that covers the landing core (a layer's arena: the range must
+        # be free on that core while a program with this site runs on ANY chip). One landing core only. No address
+        # space of its own; reset() does not clear it (a slot is read only after its round's arrival was counted).
         # Not Site.__init__: the slot stride and the buffer sizes differ. Every attribute Site's methods and
         # Fragment read is set here.
         self.mesh_device, self.name, self.dtype = mesh_device, name, dtype
@@ -86,7 +91,14 @@ class MeshSite(cl.Site):
         self.staging_tiles = -(-self.parts * self.slot_stride // self.tile_bytes) if staging else 1
         self.tiles = -(-self.part_bytes // self.tile_bytes)
 
-        self.landing = cl.tile_column(mesh_device, self.landing_core, self.landing_tiles, dtype, cores=self.parts)
+        self.landing_own = landing is None
+        if self.landing_own:
+            self.landing = cl.tile_column(mesh_device, self.landing_core, self.landing_tiles, dtype, cores=self.parts)
+            landing_offset = 0
+        else:
+            assert self.parts == 1, "a landing inside another tensor: one landing core"
+            self.landing, landing_offset = landing[0], int(landing[1])
+            assert landing_offset % 64 == 0
         self.ctrl = cl.tile_column(mesh_device, self.landing_core, 1, ttnn.uint32, cores=self.parts)
         self.staging = cl.tile_column(mesh_device, self.sender_core, self.staging_tiles, dtype)
         replicate = ttnn.ReplicateTensorToMesh(mesh_device)
@@ -103,13 +115,21 @@ class MeshSite(cl.Site):
             mesh_mapper=replicate,
         )
         ttnn.synchronize_device(mesh_device)
-        self.landing_address = ttnn.get_device_tensors(self.landing)[0].buffer_address()
+        self.landing_address = ttnn.get_device_tensors(self.landing)[0].buffer_address() + landing_offset
         self.ctrl_address = ttnn.get_device_tensors(self.ctrl)[0].buffer_address()
         self.staging_address = ttnn.get_device_tensors(self.staging)[0].buffer_address()
 
+    def reset(self, clear_landing: bool = True):
+        super().reset(clear_landing and self.landing_own)
+
+    def release(self):
+        for tensor in ([self.landing] if self.landing_own else []) + [self.ctrl, self.staging]:
+            ttnn.deallocate(tensor)
+
     def l1_bytes(self) -> int:
         """L1 this site takes on every core of every chip: landing and ctrl of one core, and the staging."""
-        return (self.landing_tiles + self.staging_tiles) * self.tile_bytes + cl.TILE_BYTES[ttnn.uint32]
+        own = self.landing_tiles if self.landing_own else 0
+        return (own + self.staging_tiles) * self.tile_bytes + cl.TILE_BYTES[ttnn.uint32]
 
     def routes_from(self, coord) -> list:
         """As Site.routes_from. "mesh": four multicast branches; a branch leaves through one connection (the

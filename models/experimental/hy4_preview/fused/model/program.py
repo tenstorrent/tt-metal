@@ -201,6 +201,9 @@ class LayerState:
     # and this one on the second (rows 8..15): the same streams, another site and another placement on the root
     dense2: object = None
     dense2_state: dict = None
+    # the 16-row AttnLayer the layer's 16-row P1 and P2 are built with (None: the Stack's a16; a full-indexer layer:
+    # the 16-row full set, Stack.set_indexer on a rows16 Stack)
+    a16: object = None
 
 
 class Stack:
@@ -339,6 +342,7 @@ class Stack:
         # the full-indexer layers' program set and the selection chain (set_indexer). None: every layer runs in the
         # shared-indexer form on a selection the host wrote.
         self.af = self.scan = self.cut = self.merge = self.keys = None
+        self.af16 = None  # rows16: the 16-row full-indexer set (set_indexer)
         self.full_layers = 0
         self._sel = None
         self._sel_descs = {}
@@ -586,25 +590,34 @@ class Stack:
         # a full-indexer layer (its weights carry the indexer's: projections/layout.py layer_weights(.., indexer)) is
         # built with the full program set; its rank in the key store is its place among the full layers
         full = lw is not None and bool(lw.full)
-        assert not full or self.af is not None, "a full-indexer layer: set_indexer first"
+        assert not full or self.af is not None or self.af16 is not None, "a full-indexer layer: set_indexer first"
+        # (a rows16 Stack with the indexer has no 8-row full set: a full layer then has 16-row programs only)
         a = self.af if full else self.a
         rank = sum(1 for state in self.layers if state.full)
         # rows16: a shared-indexer layer is also the 16-row attention set's (its weights first: the 8-row set, given
-        # the same object, then reads the 16-row set's streams)
-        a16 = self.a16 if (self.a16 is not None and lw is not None and not full) else None
+        # the same object, then reads the 16-row set's streams); a full-indexer layer the 16-row full set's
+        a16 = None
+        if self.a16 is not None and lw is not None:
+            a16 = self.af16 if full else self.a16
+            assert a16 is not None, "a full-indexer layer on a rows16 Stack: set_indexer first"
         if a16 is not None:
             a16.set_weights(lw, free=False)
             for name in ("pre", "query", "post"):
                 prog = getattr(a16, name)
-                if (16, name) in self._go:
+                if (16, full, name) in self._go:
                     ttnn.deallocate(prog.go)
-                    prog.go = self._go[(16, name)]
+                    prog.go = self._go[(16, full, name)]
                 else:
-                    self._go[(16, name)] = prog.go
+                    self._go[(16, full, name)] = prog.go
+            if full:
+                assert rank < self.full_layers, f"the key store has {self.full_layers} layer slots a user"
+                a16.set_key_rank(rank)
             if sink is not None:
-                a16.set_sink(sink, new=not a16.sink_args and any(state.attn16 is not None for state in self.layers))
+                a16.set_sink(
+                    sink, new=not a16.sink_args and any(self._set16_of(state) is a16 for state in self.layers)
+                )
             a16.gamma, a16.table, a16.site_index, a16.cache_layer = None, self.table, site_attn, int(cache_layer)
-        if lw is not None:
+        if lw is not None and a is not None:
             a.set_weights(lw, free=False)  # (the layer before's groups and kv norm weight belong to its set)
             for name in ("pre", "query", "post"):  # one set of go words per group for all layers of a program set
                 prog = getattr(a, name)
@@ -613,10 +626,10 @@ class Stack:
                     prog.go = self._go[(full, name)]
                 else:
                     self._go[(full, name)] = prog.go
-        if full:
+        if full and a is not None:
             assert rank < self.full_layers, f"the key store has {self.full_layers} layer slots a user"
             a.set_key_rank(rank)
-        if sink is not None:
+        if sink is not None and a is not None:
             # (the argument form keeps only the peer's values; the tensor form gets a tensor per layer)
             a.set_sink(sink, new=not a.sink_args and any(state.a is a for state in self.layers))
         m = self._mlp(dense)
@@ -630,14 +643,25 @@ class Stack:
             streams=streams,
             table=self.table,
         )
-        a.gamma, a.table, a.site_index, a.cache_layer = (
-            None,
-            self.table,
-            site_attn,
-            int(cache_layer),
-        )  # (gamma: site table)
+        if a is not None:
+            a.gamma, a.table, a.site_index, a.cache_layer = (
+                None,
+                self.table,
+                site_attn,
+                int(cache_layer),
+            )  # (gamma: site table)
         state = LayerState(
-            key, a.layer_set(), site_attn, site_mlp, int(cache_layer), m, m.layer_state(), a=a, full=full, rank=rank
+            key,
+            None if a is None else a.layer_set(),
+            site_attn,
+            site_mlp,
+            int(cache_layer),
+            m,
+            m.layer_state(),
+            a=a,
+            full=full,
+            rank=rank,
+            a16=a16,
         )
         if a16 is not None and not dense:
             # the 16-row sets of the layer: the 16-row MlpLayer is launched with the 8-row one's layer state (the
@@ -666,10 +690,21 @@ class Stack:
         ttnn.synchronize_device(self.mesh)
         return state
 
-    def set_cache16(self, cfg, kv, sel, keep_out=False):
+    def set_cache16(self, cfg, kv, sel=None, keep_out=False):
         """rows16: the KV storage and the selection table of the 16-row attention set (a SparseMlaConfig of 16
-        users; the caller's storage: the same packed rows as set_cache's, or another)."""
-        self.a16.set_cache(cfg, kv, sel, 0, keep_out=keep_out)
+        users; the caller's storage: the same packed rows as set_cache's, or another). With set_indexer the selection
+        of every layer is the cut's 16-user table and ``sel`` is not given; the 16-row full set then shares the
+        16-row set's sparse attention (one set of global semaphores, one q / out tensor)."""
+        a16, af16 = self.a16, self.af16
+        if af16 is not None:
+            assert sel is None or sel is self.cut.table, "with set_indexer the selection is the cut's table"
+            sel = self.cut.table
+        a16.set_cache(cfg, kv, sel, 0, keep_out=keep_out)
+        if af16 is not None:
+            af16.sm, af16.q, af16.out = a16.sm, a16.q, a16.out
+            af16.set_cache(cfg, kv, sel, 0, keep_out=keep_out)
+            assert af16.sm is a16.sm
+        self._sel16 = sel
 
     def set_cache(self, cfg, kv, sel=None, keep_out=False):
         """The KV storage and the selection table of every layer. A layer whose selection is its own (a context above
@@ -707,6 +742,8 @@ class Stack:
         from models.experimental.hy4_preview.fused.indexer_scan import indexer_scan as isc
         from models.experimental.hy4_preview.fused.merges import topk_merge as tm
 
+        if self.rows16:
+            return self._set_indexer16(keys, full_layers, bits)
         a = self.a
         assert self._attn_kwargs is not None, "set_indexer: the Stack makes both program sets"
         assert a.append is not None, "the full-indexer form: Stack(attn_kwargs=dict(append=...)): every layer appends"
@@ -749,10 +786,92 @@ class Stack:
         ttnn.synchronize_device(self.mesh)
         return af
 
+    def _set_indexer16(self, keys, full_layers, bits):
+        """set_indexer on a rows16 Stack: the full-indexer layers of a 16-row pass (goal50/r16/DESIGN.md).
+          af16    the 16-row full set, AttnLayer(rows=16, full=True, index_query=True, host=a16): the 16-row set's
+                  arena, words, sites, mask, RoPE tiles, cos / sin tensor, positions and latent frame tables; its
+                  own: its transport's words, its groups' go words, the key frame tables of 16 rows.
+          scan    ONE Scan of two blocks of 8 users (query, step pages, frame tables and survivors of 16 users): a
+                  full layer runs it twice on the same 64 cores, a descriptor per block
+          merge   ONE TopkMergeHub of 8 users, run once per block (its survivors' pages and its cut page per run)
+          cut     ONE Cut for the 16 users: the 16-user selection table P2 at 16 rows reads.
+        No 8-row full set is made: a full layer of this Stack has 16-row programs only (layer_programs16)."""
+        from models.experimental.hy4_preview.fused.indexer_scan import indexer_scan as isc
+        from models.experimental.hy4_preview.fused.merges import topk_merge as tm
+
+        a16, rows = self.a16, 2 * ROWS
+        assert self._attn_kwargs is not None, "set_indexer: the Stack makes the program sets"
+        assert a16.append is not None, "the full-indexer form: Stack(attn_kwargs=dict(append=...)): every layer appends"
+        assert not self.layers and self.af16 is None and self.topo.whole_mesh
+        slots, _, stripe_rows, dim = tuple(keys.shape)
+        assert slots == rows * full_layers and dim == isc.KEY_DIM, (tuple(keys.shape), full_layers)
+        self.af16 = af = A.AttnLayer(self.mesh, rows=rows, full=True, index_query=True, host=a16, **self._attn_kwargs)
+        af.t.pair_sum = self.attn_pair_sum
+        for name in ("rope", "cs", "positions"):
+            ttnn.deallocate(getattr(af, name))
+            setattr(af, name, getattr(a16, name))
+        ttnn.deallocate(af.frames.tensor)
+        af.frames = a16.frames
+        self.keys, self.full_layers = keys, int(full_layers)
+        cfg = isc.ScanConfig(
+            users=ROWS,
+            stripe_rows=stripe_rows,
+            num_chips=len(self.topo.chips),
+            chip_block=128,
+            mode="tree",
+            query_rows=True,
+        )
+        self.scan = isc.Scan(self.mesh, cfg, keys, [u * self.full_layers for u in range(rows)], blocks=2)
+        self.cut = isc.Cut(self.scan)
+        self.topk_win = os.environ.get("HY4_TOPK_WIN", TOPK_WIN_DEFAULT) != "0"
+        # (the merge site's landing, 73,728 B of address space on every core as a tile column of its own, is a range
+        # of the arena on the hub core: a 16-row model's tensors and the 16-row MoE program's buffers do not fit a
+        # core without it (goal50/r16/DESIGN.md section 3). HY4_R16_MERGE_LANDING=own: the tile column.)
+        in_arena = os.environ.get("HY4_R16_MERGE_LANDING", "arena") == "arena"
+        start, room = self._merge_landing(tm.USER_CORE)
+        self.merge = tm.TopkMergeHub(
+            self.mesh,
+            users=ROWS,
+            bits=tuple(bits),
+            survivors=self.scan.out,
+            cuts=self.cut.cuts_of[0],
+            **({"windows": True} if self.topk_win else {}),
+            **({"landing": (a16.arena, start)} if in_arena else {}),
+        )
+        site = self.merge.site
+        assert not in_arena or site.landing_tiles * site.tile_bytes <= room, (site.landing_tiles, room)
+        af.set_keys(keys, 0, self.full_layers)
+        af.set_scan(self.scan)
+        ttnn.synchronize_device(self.mesh)
+        return af
+
+    def _merge_landing(self, hub_core):
+        """rows16: (the arena offset of the merge site's landing on the merge's hub core, the bytes free there). The
+        hub core must have no arena role of its own but an attention core's: its two final partials at the arena's
+        start and, in P2, the buffers laid over the arena from ``cb_over``'s low end on (AttnLayer.cb_over). The
+        landing lies between."""
+        lay, a16 = self.a16.lay, self.a16
+        hub = tuple(hub_core)
+        roles = (
+            {A.SENDER, A.PRE_HUB, A.QUERY_HUB, A.POST_HUB, A.APPEND, A.KEY, M.SENDER, self.hub}
+            | set(A.MERGE)
+            | set(A.REDUCE16)
+            | set(A.IDX_CORES16)
+            | set(self.mlp_reduce)
+            | set(M.ROOT_REDUCE)
+            | {(c.x, c.y) for c in a16.site.cores}
+            | {(c.x, c.y) for c in a16.site2.cores}
+        )
+        assert hub not in roles, f"the merge's hub core {hub} has an arena role"
+        assert a16.cb_over is not None, "the landing's range is laid out beside AttnLayer.cb_over's"
+        start = 32_768
+        assert start >= (lay.cap // ROWS) * A.PART and start < a16.cb_over["small"][0], (start, a16.cb_over)
+        return start, a16.cb_over["small"][0] - start
+
     def set_positions(self, positions):
         """The 8 rows' positions of the pass (0xFFFFFFFF: an idle row), for the appends of both program sets (one
-        tensor)."""
-        self.a.set_positions(positions)
+        tensor). rows16 with 16 positions: the 16-row sets'."""
+        (self.a if len(positions) == ROWS else self.a16).set_positions(positions)
 
     def set_contexts(self, contexts):
         """The 8 rows' visible lengths for the scan (position + 1: a query sees the key of its own position; 0: an
@@ -764,14 +883,20 @@ class Stack:
         """The AttnLayer (program set) a layer's P1 and P2 are built with."""
         return state.a if state.a is not None else self.a
 
+    def _set16_of(self, state):
+        """rows16: the 16-row AttnLayer a layer's P1 and P2 are built with."""
+        return state.a16 if state.a16 is not None else self.a16
+
     def _use16(self, state):
         """rows16: the layer's 16-row sets as the current ones of the 16-row AttnLayer and MlpLayer."""
-        a = self.a16
+        a = self._set16_of(state)
         assert a is not None and state.attn16 is not None and (state.mlp16 or state.dense2) is not None, (
-            f"layer {state.key} has no 16-row program set (a full-indexer layer)"
+            f"layer {state.key} has no 16-row program set"
         )
         for k in A.LayerSet.FIELDS:
             setattr(a, k, getattr(state.attn16, k))
+        if getattr(self, "_sel16", None) is not None:  # (the table's address is the descriptor's: no new program)
+            a.sel = state.sel if state.sel is not None else self._sel16
         state.attn16.programs = {}
         a._programs = {}
         if state.mlp16 is not None:
@@ -788,12 +913,13 @@ class Stack:
         rows 8..15 in the second site's range of the arena (P2's post units and the MLP's down cores write their
         output split by row block). With both set the three programs are a layer of a chain (step_programs16).
         No canary kernel in the 16-row programs yet."""
-        a = self.a16
+        a = self._set16_of(state)
         self._use16(state)
         p1 = a.p1(post=post)
         p2 = a.p2()
         a._programs = {}
-        out = [("p1", *p1), ("p2", *p2)]
+        # (a full-indexer layer: the selection chain between its P1 and its P2, once per block of 8 rows)
+        out = [("p1", *p1)] + (self.selection_programs16(state) if state.full else []) + [("p2", *p2)]
         # (a dense layer: its 8-row program on the first site, then on the second: Stack._dense2)
         for name, m in (("mlp", state.mlp16),) if state.mlp16 is not None else (("mlp", state.mlp), ("mlp2", state.dense2)):
             io, desc = m.program(post=bool(mlp_post))
@@ -875,6 +1001,27 @@ class Stack:
             ("merge", merge.io_tensors(), self._sel_descs["merge"]),
             ("cut", cut._io(), self._sel_descs["cut"]),
         ]
+
+    def selection_programs16(self, state):
+        """rows16: [(name, io, MeshProgramDescriptor)] of a full layer's selection in a 16-row pass, between its P1 and
+        its P2: scan and merge of token rows 0..7, scan and merge of rows 8..15 (the same programs on the same
+        cores, on the other block's pages), then ONE cut that writes the 16-user table."""
+        assert state.full and self.scan is not None and self.scan.blocks == 2
+        scan, cut, merge = self.scan, self.cut, self.merge
+        if "merge16" not in self._sel_descs:
+            self._sel_descs["merge16"] = [
+                merge.descriptor(user_base=ROWS * b, cuts=cut.cuts_of[b]) for b in range(scan.blocks)
+            ]
+            self._sel_descs["cut"] = cut.descriptor()
+        slots = [u * self.full_layers + state.rank for u in range(scan.total)]
+        out = []
+        for b in range(scan.blocks):
+            out.append((f"scan{b}", scan.io_tensors(), scan.descriptor(slots=slots, rank=state.rank, block=b)))
+            # (the io list of a run: the merge's own tensors with the block's cut page in place of the first block's)
+            io = [t for t in merge.io_tensors() if t is not merge.cuts] + [cut.cuts_of[b]]
+            out.append((f"merge{b}", io, self._sel_descs["merge16"][b]))
+        out.append(("cut", cut._io(), self._sel_descs["cut"]))
+        return out
 
     def _selection_chip(self, state, coord):
         """[(name, ProgramDescriptor)] of the scan's and the merge's program on one chip (cb_audit, l1_report). The
@@ -1186,6 +1333,9 @@ class Stack:
         if self.a16 is not None:  # (rows16: the 16-row sets' own words; the arena's and the site's are shared)
             for k, v in self.a16.status().items():
                 out[("attn16",) + tuple(k if isinstance(k, tuple) else (k,))] = v
+            if self.af16 is not None:  # (its transport's words; the piece's words are the 16-row set's)
+                for k, v in self.af16.t.status().items():
+                    out[("attn16_full",) + tuple(k if isinstance(k, tuple) else (k,))] = v
             if self.mlp16 is not None:
                 for k, v in self.mlp16.status().items():
                     out[("mlp16",) + tuple(k if isinstance(k, tuple) else (k,))] = v

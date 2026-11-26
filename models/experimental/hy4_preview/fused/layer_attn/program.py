@@ -204,6 +204,9 @@ KEY_TILE_BYTES, KEY_BLOCK_BYTES = 1088, 4 * 1088  # a BFP8 tile; the 32-row bloc
 # tiles and write them and the row's 32 multipliers into the scan's own DRAM tensors (kernels/attn_idx_dm.cpp).
 IDX_CORES = [(11, 2), (11, 3), (11, 4), (11, 5)]
 IDX = IDX_CORES[0]  # the landing core
+# 16 token rows: 8 idx cores, two rows each ((11, 6..7): attention cores of P2; (11, 8..9): post units of P2; all four
+# carry nothing in P1). The landing core is the same.
+IDX_CORES16 = [(11, y) for y in range(2, 10)]
 W_IDX, W_IDXW, W_IDXGO = 0, 2, 10  # an idx core's words: chips' tiles landed, the head-weight tile, go to a processor
 XA_IDX_TILE = 12  # where a chip's 4 index-query tiles sit in Xa's staging, in row tiles from its start
 IDX_QUERY_BYTES = 4 * 2048  # a token row's query for the scan: 4 standard BF16 tiles
@@ -664,13 +667,12 @@ class AttnLayer:
         # (at the host's offsets), its words, its site. This layer is then the host's second program set (8 rows on
         # a 16-row layer); it owns only its transport's words, its rope tiles and its groups' go words.
         self.host = host
+        # (a 16-row set on a 16-row host: the full-indexer set of a 16-row layout, beside the host's shared-indexer set)
         assert host is None or (
-            host.mesh is mesh_device and host.rows >= rows and rows == L.ROWS
+            host.mesh is mesh_device and host.rows >= rows and (rows == L.ROWS or host.host is None)
         ), "a host has the larger layout"
         self.rows, self.lay = rows, Layout(rows, None if host is None else host.rows)
-        assert rows == L.ROWS or (
-            fidelity != "custom_mm" and not full
-        ), "16 rows: hifi_mm units; a shared-indexer layer"
+        assert rows == L.ROWS or fidelity != "custom_mm", "16 rows: hifi_mm units"
         # x4: "col" (the column stage, then the row stage: as it was); "col2" (HY4_ATTN_X4=col2; 8 rows): the same
         # stages, payloads and merges, the column ops handed to the sender in parts so that the groups that leave
         # north and those that leave south go at the same time (kernels/attn_coord2.cpp); "quad" (8 rows): all four
@@ -692,8 +694,13 @@ class AttnLayer:
         # cos | sin tiles of the rows' positions (a program set's own: a host write per pass, in its rows' tiles)
         self.rope = tp.core_buffer(mesh_device, [QUERY_HUB], 2 * self.lay.row_tile)
         # the pass's row mask (16 rows): one word, the same on every core; bit r = token row r is live
+        # (a 16-row set on a 16-row host: the host's word: one write of a pass's mask serves both sets)
         self.mask = (
-            None if rows == L.ROWS else tp.core_buffer(mesh_device, tp.grid_set(mesh_device), 64, ttnn.uint32, width=16)
+            None
+            if rows == L.ROWS
+            else host.mask
+            if host is not None
+            else tp.core_buffer(mesh_device, tp.grid_set(mesh_device), 64, ttnn.uint32, width=16)
         )
         self.parse = tp.core_buffer(mesh_device, [SENDER], Sender.PARSE_PAGE_BYTES, ttnn.uint32) if parse_only else None
         ttnn.synchronize_device(mesh_device)
@@ -768,6 +775,8 @@ class AttnLayer:
             # to the first site and the second half to the second (as fused/layer_mlp does with out_split): what
             # the MLP program's leading post-mix and P1(post=True) at 16 rows read.
             self.f2 = owner.site2_views["f"]
+            if host is not None:  # (a 16-row set on a 16-row host: the host's second site and its ranges)
+                self.site2, self.site2_views = host.site2, host.site2_views
         self.gamma = self.table = None
         self.site_index = 0
         # site_chain (8 rows on an 8-row layout; the model's table: site 2 n the attention's, 2 n + 1 the MLP's of
@@ -862,7 +871,9 @@ class AttnLayer:
         # the first idx core; the 8 data-movement processors of the 4 idx cores write the 8 token rows' query tiles into
         # ``Scan.qt`` and their 32 multipliers into the step pages (set_scan) before the chip's P1 ends.
         self.index_query = bool(index_query)
-        assert not self.index_query or (full and rows == L.ROWS), "the index query: a full layer, 8 token rows"
+        assert not self.index_query or full, "the index query: a full layer"
+        # (16 rows: 8 idx cores, the key append with HY4A_KEY_ROWS: attn_idx_dm.cpp, attn_key_dm.cpp, attn_key_write.cpp)
+        self.idx_cores = IDX_CORES if rows == L.ROWS else IDX_CORES16
         self.scan_qt = self.scan_step = None
         # idx_expect (bring-up only): the arrivals of index-query tiles the idx core waits for, instead of the chips
         # that take part (one more than can come: its wait runs out, the status path of attn_idx_dm.cpp)
@@ -870,7 +881,7 @@ class AttnLayer:
         if append is not None and full:
             from models.experimental.hy4_preview.tt import frames as tt_frames
 
-            self.key_frames = kv_device.FrameTables(mesh_device, [KEY], rows=L.ROWS)
+            self.key_frames = kv_device.FrameTables(mesh_device, [KEY], rows=rows)
             # the Hadamard matrix the keys are stored in (tt/frames.py: BF16 entries, as the prefill indexer loads it)
             self.key_h = ttnn.from_torch(
                 tt_frames.hadamard(L.IDX_DIM).reshape(1, 1, L.IDX_DIM, L.IDX_DIM),
@@ -1003,7 +1014,7 @@ class AttnLayer:
             "query": set(rect_cores(QUERY_RECT)),
             "sender": {SENDER},
             "site": site,
-            "appends and the index query": {APPEND, KEY, *IDX_CORES},
+            "appends and the index query": {APPEND, KEY, *(IDX_CORES if self.rows == L.ROWS else IDX_CORES16)},
         }
         if self.site2 is not None:
             roles["site2"] = {(c.x, c.y) for c in self.site2.cores}
@@ -1716,7 +1727,7 @@ class AttnLayer:
             cb(KY_ROT, ttnn.bfloat16, bf16, KEY_TILES),
             cb(KY_KEEP, ttnn.bfloat16, bf16, KEY_TILES),
             cb(KY_BFP, ttnn.bfloat8_b, KEY_TILE_BYTES, KEY_TILES),
-            cb(KY_BLOCKS, ttnn.uint32, KEY_BLOCK_BYTES, L.ROWS),
+            cb(KY_BLOCKS, ttnn.uint32, KEY_BLOCK_BYTES, self.rows),
             cb(KY_POS, ttnn.uint32, 64, 1),
         ]
         cbs.append(
@@ -1735,6 +1746,9 @@ class AttnLayer:
             self.at(self.lay.key_keep) if self.append_keep else 0,
         ]
         eps = int.from_bytes(np.float32(self.key_eps).tobytes(), "little")
+        # (16 rows: the feeder's and the writer's row tile and row count; the compute kernel works on standard
+        # 32-row tiles and has no row count)
+        rows_def = [] if self.rows == L.ROWS else [("HY4A_KEY_ROWS", str(self.rows))]
         kernels = [
             self._dm(
                 "attn_key_dm.cpp",
@@ -1743,13 +1757,14 @@ class AttnLayer:
                 ttnn.DataMovementProcessor.RISCV_0,
                 ttnn.NOC.NOC_0,
                 ct=[KY_RAW, KY_SUM, KY_WB, KY_CS, KY_H, KY_MEAN],
+                defines=rows_def,
             ),
             ttnn.KernelDescriptor(
                 kernel_source=str(KERNEL_DIR / "attn_key_write.cpp"),
                 core_ranges=cores,
                 compile_time_args=[KY_BFP, KY_KEEP, KY_BLOCKS, KY_POS, KY_FRAMES],
                 runtime_args=write,
-                defines=self.defines + ([("HY4A_KEY_DRY", "1")] if self.key_dry else []),
+                defines=self.defines + ([("HY4A_KEY_DRY", "1")] if self.key_dry else []) + rows_def,
                 config=ttnn.DataMovementConfigDescriptor(
                     processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1
                 ),
@@ -1793,15 +1808,18 @@ class AttnLayer:
         assert self.scan_qt is not None, "set_scan first"
         topo, lay = self.topo, self.lay
         chip = topo.chip(coord)
-        assert len(IDX_CORES) * 2 == L.ROWS and [c[0] for c in IDX_CORES] == [IDX[0]] * len(IDX_CORES)
-        cores = rect_set((IDX_CORES[0], IDX_CORES[-1]))
+        idx_cores = self.idx_cores
+        assert len(idx_cores) * 2 == self.rows and [c[0] for c in idx_cores] == [IDX[0]] * len(idx_cores)
+        assert idx_cores[0] == IDX
+        cores = rect_set((idx_cores[0], idx_cores[-1]))
+        cores_def = [] if self.rows == L.ROWS else [("HY4A_IDX_CORES", str(len(idx_cores)))]
         n_idx = len(topo.chips) if self.idx_expect is None else int(self.idx_expect)
         n_w = sum(1 for c in topo.chips if (L.pool_of(topo.chip(c), True) or ("", 0))[0] == "head_w")
         dev = lambda tensor: ttnn.get_device_tensors(tensor)[chip].buffer_address()
         assert (
             dev(self.scan_qt) % 64 == 0 and dev(self.scan_step) % 64 == 0
         ), "NoC writes: source and destination congruent mod 16"
-        nocs = [self.noc_word(c) for c in IDX_CORES]
+        nocs = [self.noc_word(c) for c in idx_cores]
         kernels = []
         for part, (proc, noc) in enumerate(
             (
@@ -1810,7 +1828,7 @@ class AttnLayer:
             )
         ):
             rt = ttnn.RuntimeArgs()
-            for k, (x, y) in enumerate(IDX_CORES):
+            for k, (x, y) in enumerate(idx_cores):
                 rt[x][y] = [
                     2 * k,
                     int(k == 0),
@@ -1824,7 +1842,7 @@ class AttnLayer:
                     dev(self.scan_qt),
                     dev(self.scan_step),
                 ] + nocs
-            kernels.append(self._dm("attn_idx_dm.cpp", cores, rt, proc, noc, ct=[part, self.rows]))
+            kernels.append(self._dm("attn_idx_dm.cpp", cores, rt, proc, noc, ct=[part, self.rows], defines=cores_def))
         return kernels, [self.scan_qt, self.scan_step]
 
     def read_parsed(self, coord, n):
@@ -2666,7 +2684,7 @@ class AttnLayer:
 
     def set_key_frames(self, tables=None):
         if tables is None:
-            tables = [self.key_geometry.identity_table(u) for u in range(L.ROWS)]
+            tables = [self.key_geometry.identity_table(u) for u in range(self.rows)]
         self.key_frames.write([v for t in tables for v in t])
 
     # ------------------------------------------------------------------------------------------ the index query
@@ -2676,7 +2694,9 @@ class AttnLayer:
         page per user; P1 writes words 16..31, the 32 head-sum multipliers = the head weights, unfolded; words 4, 5,
         the context length and the centre, stay the host's)."""
         assert self.index_query, "AttnLayer(index_query=True)"
-        assert scan.cfg.query_rows and scan.cfg.users == L.ROWS and scan.cfg.selectors == "l1", scan.cfg
+        # (16 rows: a Scan of two blocks of 8 users: 16 query and step pages, a descriptor per block)
+        assert scan.cfg.query_rows and scan.cfg.selectors == "l1", scan.cfg
+        assert scan.cfg.users * getattr(scan, "blocks", 1) == self.rows, (scan.cfg.users, self.rows)
         self.scan_qt, self.scan_step = scan.qt, scan.step
         self._programs = {k: v for k, v in self._programs.items() if k[0] != "p1"}
 
@@ -2685,7 +2705,7 @@ class AttnLayer:
         that takes part: its index head's query for the token rows [8, 128] (BF16 values, the pre group's tiles
         19..22) and, for chip 22, its pool tile, the head weights [8, 32]."""
         chip = self.topo.chip(coord)
-        items = [(self.lay.idx_land + chip * P.IDX_TILES * ROW_TILE, bf16_bytes(L.to_row_tiles(query)))]
+        items = [(self.lay.idx_land + chip * P.IDX_TILES * self.lay.row_tile, bf16_bytes(L.to_row_tiles(query)))]
         if head_w is not None:
             assert L.pool_of(chip, True)[0] == "head_w"
             items.append((self.lay.idx_w, bf16_bytes(L.to_row_tiles(head_w))))
@@ -2696,14 +2716,15 @@ class AttnLayer:
         128] (the device's frame: RoPE on the leading 64 dims, Hadamard basis); "head_w": the head-weight tile as it
         landed, [8 token rows, 32 heads]; "own": the chip's own tiles in its pre hub's output buffer, [8, 128]."""
         image = self.read_arena(coord) if image is None else image
+        rt, rows = self.lay.row_tile, self.rows
         tiles = lambda core, off, n: L.from_row_tiles(
-            bytes_bf16(self.arena_bytes(image, core, off, n * ROW_TILE), (n, ROW_TILE // 2))
+            bytes_bf16(self.arena_bytes(image, core, off, n * rt), (n, rt // 2))
         )
-        landed = tiles(IDX, self.lay.idx_land, CHIPS * P.IDX_TILES).reshape(L.ROWS, CHIPS, L.IDX_DIM).permute(1, 0, 2)
+        landed = tiles(IDX, self.lay.idx_land, CHIPS * P.IDX_TILES).reshape(rows, CHIPS, L.IDX_DIM).permute(1, 0, 2)
         return {
             "landed": landed.contiguous(),
             "head_w": tiles(IDX, self.lay.idx_w, 1),
-            "own": tiles(PRE_HUB, self.lay.pre_out + P.PRE_IDX * ROW_TILE, P.IDX_TILES),
+            "own": tiles(PRE_HUB, self.lay.pre_out + P.PRE_IDX * rt, P.IDX_TILES),
         }
 
     def key_prefill(self, coord, tile):
@@ -2711,7 +2732,7 @@ class AttnLayer:
         as arena updates for every chip that takes part: its tile of the raw key [8, 32] (BF16 values)."""
         pool = L.pool_of(self.topo.chip(coord), True)
         assert pool is not None and pool[0] == "key"
-        item = (self.lay.key_raw + pool[1] * ROW_TILE, bf16_bytes(L.to_row_tiles(tile)))
+        item = (self.lay.key_raw + pool[1] * self.lay.row_tile, bf16_bytes(L.to_row_tiles(tile)))
         return {(c, KEY): [item] for c in self.topo.chips}
 
     def read_key(self, coord, image=None):
@@ -2723,14 +2744,20 @@ class AttnLayer:
         them, "after": as DRAM holds them after the pass (read again by the writer after its writes drained)}.
         (append_keep)"""
         image = self.read_arena(coord) if image is None else image
+        rt, rows = self.lay.row_tile, self.rows
         tiles = lambda off: L.from_row_tiles(
-            bytes_bf16(self.arena_bytes(image, KEY, off, KEY_TILES * ROW_TILE), (KEY_TILES, ROW_TILE // 2))
+            bytes_bf16(self.arena_bytes(image, KEY, off, KEY_TILES * rt), (KEY_TILES, rt // 2))
         )
         raw = lambda off, n: np.frombuffer(
             self.arena_bytes(image, KEY, self.lay.key_keep + off, n), dtype=np.uint8
         ).copy()
-        info = raw(K_INFO, 64).view(np.uint32)
-        where = [None if int(w) == 0xFFFFFFFF else (int(w) & 15, int(w) & ~15) for w in info[1 : 1 + L.ROWS]]
+        # (attn_key_write.cpp's keep area: the module's K_* at 8 rows; at 16: 4 [16, 32] tiles, 32 info words, 16 slots)
+        K_ROT, K_PACKED = 0, KEY_TILES * rt
+        K_INFO = K_PACKED + KEY_BLOCK_BYTES
+        K_BEFORE = K_INFO + (64 if rows == L.ROWS else 128)
+        K_AFTER = K_BEFORE + rows * KEY_BLOCK_BYTES
+        info = raw(K_INFO, K_BEFORE - K_INFO).view(np.uint32)
+        where = [None if int(w) == 0xFFFFFFFF else (int(w) & 15, int(w) & ~15) for w in info[1 : 1 + rows]]
         groups = []
         for u, w in enumerate(where):  # (attn_key_rows.hpp group_rows: a group per distinct block, in token-row order)
             if w is None:

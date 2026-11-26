@@ -309,9 +309,24 @@ class Scan:
     )
 
     def __init__(
-        self, mesh_device, cfg: ScanConfig, keys, slots, coords=None, chip_index=None, core_of=None, frames=None
+        self,
+        mesh_device,
+        cfg: ScanConfig,
+        keys,
+        slots,
+        coords=None,
+        chip_index=None,
+        core_of=None,
+        frames=None,
+        blocks=1,
     ):
+        """blocks (default 1: the Scan as it was): the input and output tensors (query, step pages, frame tables,
+        survivors) hold ``blocks * cfg.users`` users, and a descriptor runs ONE block of cfg.users of them on the
+        same cores (append_to(block=)): 16 token rows are two runs of the 8-user program (blocks=2). ``slots`` then
+        names all of them."""
         self.mesh_device, self.cfg, self.keys = mesh_device, cfg, keys
+        self.blocks = int(blocks)
+        self.total = self.blocks * cfg.users
         self.reader_noc = ttnn.NOC.NOC_1 if cfg.reader_noc else ttnn.NOC.NOC_0
         if core_of is None:
             core_of = {
@@ -320,7 +335,7 @@ class Scan:
                 "rows": lambda: row_cores(mesh_device, cfg.users),
             }[cfg.placement]()
         self.slots = list(slots)
-        assert len(self.slots) == cfg.users
+        assert len(self.slots) == self.total
         shape = tuple(keys.shape)
         assert shape[1:] == (1, cfg.stripe_rows, KEY_DIM) and max(self.slots) < shape[0], (shape, self.slots)
         rows, cols = tuple(mesh_device.shape)
@@ -337,7 +352,7 @@ class Scan:
         # user * layers + rank, identity tables (the same bytes, the same packets). (Geometry, rank): that layout
         # (a frame-major pool), tables from set_frames.
         if frames is None and FRAMES_DEFAULT and cfg.stream_depth > 0 and cfg.stripe_rows % 256 == 0:
-            frames = (shape[0] // cfg.users, self.slots[0])  # (the awaited-read form and odd stripes stay as they are)
+            frames = (shape[0] // self.total, self.slots[0])  # (the awaited-read form and odd stripes stay as they are)
         self.geometry = self.frame_tables = None
         if frames is not None:
             from models.experimental.hy4_preview.fused.kv_store import device as kv_device
@@ -347,16 +362,16 @@ class Scan:
             assert cfg.stream_depth > 0, "the paged key stream is the pipelined one"
             if isinstance(geometry, int):
                 layers = geometry
-                assert self.slots == [u * layers + self.rank for u in range(cfg.users)], (self.slots, layers, self.rank)
+                assert self.slots == [u * layers + self.rank for u in range(self.total)], (self.slots, layers, self.rank)
                 assert cfg.stripe_rows % kv_frames.FRAME_ROWS == 0, "a frame is 256 stripe rows"
                 kind = kv_frames.Kind("index", layers, KEY_DIM, KEY_BLOCK_BYTES, 0)
                 geometry = kv_frames.Geometry.contiguous(kind, cfg.stripe_rows // kv_frames.FRAME_ROWS)
             self.geometry = geometry
-            self.frame_tables = kv_device.FrameTables(mesh_device, self.cores, rows=cfg.users)
+            self.frame_tables = kv_device.FrameTables(mesh_device, self.cores, rows=self.total)
             if geometry.frame_stride == 1:
-                self.set_frames([geometry.identity_table(u) for u in range(cfg.users)])
+                self.set_frames([geometry.identity_table(u) for u in range(self.total)])
 
-        U = cfg.users
+        U = self.total
         dram = ttnn.DRAM_MEMORY_CONFIG
         self.qt = ttnn.from_torch(
             torch.zeros((U, 1, HEADS, KEY_DIM) if cfg.query_rows else (U, 1, KEY_DIM, HEADS)),
@@ -374,9 +389,9 @@ class Scan:
         )
         # The step tensor: one 128-byte page of uint32 per user (kernels/scan_common.hpp step_*): word 4 the
         # context length, word 5 the score centre (BF16 bits), words 16..31 the 32 head-sum multipliers (BF16).
-        self._step = torch.zeros(8, 32, dtype=torch.int32)
+        self._step = torch.zeros(max(8, U), 32, dtype=torch.int32)
         self.step = ttnn.from_torch(
-            self._step.reshape(1, 1, 8, 32),
+            self._step.reshape(1, 1, -1, 32),
             dtype=ttnn.uint32,
             layout=ttnn.ROW_MAJOR_LAYOUT,
             device=mesh_device,
@@ -425,11 +440,11 @@ class Scan:
         ttnn.copy_host_to_device_tensor(host, tensor)
 
     def _write_step(self):
-        self._write(self.step, self._step.reshape(1, 1, 8, 32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+        self._write(self.step, self._step.reshape(1, 1, -1, 32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
 
     def set_query(self, qt: torch.Tensor, s: torch.Tensor):
         """qt [U, 128, 32], s [U, 32] from device_query. Rewrites the device tensors in place (a trace follows)."""
-        U = self.cfg.users
+        U = self.total
         assert tuple(qt.shape) == (U, KEY_DIM, HEADS) and tuple(s.shape) == (U, HEADS)
         if self.cfg.query_rows:  # (tile t: the heads' dims 32 t .., a head a row)
             self._write(
@@ -454,7 +469,7 @@ class Scan:
         """contexts[u]: user u sees positions [0, contexts[u]). centres[u] (optional, BF16 values): the scores of
         user u leave as BF16(score - centre); give the same centre to every chip, e.g. the user's global cut of
         the previous step. In place."""
-        users = self.cfg.users
+        users = self.total
         self.centres = torch.zeros(users) if centres is None else torch.as_tensor(centres, dtype=torch.float32)
         assert bool((self.centres.bfloat16().float() == self.centres).all()), "centres must be BF16 values"
         self._step[:users, 4] = torch.as_tensor(contexts, dtype=torch.int32)
@@ -476,17 +491,21 @@ class Scan:
         low = (bank & -bank).bit_length() - 1
         return low, bank - (1 << low)
 
-    def append_to(self, desc, coord, semaphore_base: int = 0, slots=None, rank=None):
+    def append_to(self, desc, coord, semaphore_base: int = 0, slots=None, rank=None, block=0):
         """Append this piece to ``desc``, the ProgramDescriptor of chip ``coord`` (a layer program that also holds
         other pieces): 3 kernels on the 64 scan cores, their circular buffers and 2 program semaphores with ids
         ``semaphore_base`` and ``semaphore_base + 1``. The scan cores must not carry other kernels. The caller
         passes ``io_tensors()`` to generic_op along with its own.
         slots (default: the object's): the users' slots in the key cache for THIS descriptor; rank (with frame
         tables): the layer's rank. One Scan (one query tensor, one step tensor, one survivor tensor) then serves
-        every full-indexer layer of a step, a descriptor per layer."""
+        every full-indexer layer of a step, a descriptor per layer.
+        block (Scan(blocks=)): the block of cfg.users users this descriptor runs: user u of it is user
+        block * cfg.users + u of the tensors (its step page, query pages, frame table, slot and survivor pages)."""
         cfg, mesh = self.cfg, self.mesh_device
         slots = self.slots if slots is None else list(slots)
-        assert len(slots) == cfg.users and max(slots) < tuple(self.keys.shape)[0], slots
+        assert len(slots) == self.total and max(slots) < tuple(self.keys.shape)[0], slots
+        assert 0 <= int(block) < self.blocks, (block, self.blocks)
+        first = int(block) * cfg.users  # the block's first user in the tensors
         scores_only = 1 if cfg.mode == "scores" else 0
         cores = _core_set(self.cores)
         noc = {core: mesh.worker_core_from_logical_core(ttnn.CoreCoord(*core)) for core in self.cores}
@@ -544,7 +563,7 @@ class Scan:
         reader_rt, compute_rt, writer_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         pages_per_core = cfg.score_tiles if scores_only else 2
         for user in range(cfg.users):
-            slot_offset = slots[user] * (cfg.bank_blocks * KEY_BLOCK_BYTES)
+            slot_offset = slots[first + user] * (cfg.bank_blocks * KEY_BLOCK_BYTES)
             if self.geometry is not None:  # the layer's slot step; the user's part is in its frame table
                 slot_offset = self.geometry.slot_bytes(self.rank if rank is None else rank)
             for bank in range(BANKS):
@@ -554,7 +573,7 @@ class Scan:
                     bank,
                     slot_offset,
                     self.chip_index(coord),
-                    user,
+                    first + user,
                     step.buffer_address(),
                     qt.buffer_address(),
                     sel.buffer_address(),
@@ -571,7 +590,7 @@ class Scan:
                     [receives, 0 if target is None else 1]
                     + partners
                     + ([t.x, t.y] if t is not None else [0, 0])
-                    + [out.buffer_address(), (user * BANKS + bank) * pages_per_core]
+                    + [out.buffer_address(), ((first + user) * BANKS + bank) * pages_per_core]
                 )
         kernels = [
             ttnn.KernelDescriptor(
@@ -609,13 +628,13 @@ class Scan:
         desc.semaphores = list(desc.semaphores) + ([] if cfg.ablate & 8 else semaphores)
         return desc
 
-    def descriptor(self, slots=None, rank=None):
-        """The MeshProgramDescriptor of the piece on its own: one program per chip of ``coords`` (slots, rank: see
-        append_to)."""
+    def descriptor(self, slots=None, rank=None, block=0):
+        """The MeshProgramDescriptor of the piece on its own: one program per chip of ``coords`` (slots, rank, block:
+        see append_to)."""
         mesh_desc = ttnn.MeshProgramDescriptor()
         for coord in self.coords:
             desc = self.append_to(
-                ttnn.ProgramDescriptor(kernels=[], semaphores=[], cbs=[]), coord, slots=slots, rank=rank
+                ttnn.ProgramDescriptor(kernels=[], semaphores=[], cbs=[]), coord, slots=slots, rank=rank, block=block
             )
             mesh_desc[ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(*coord), ttnn.MeshCoordinate(*coord))] = desc
         return mesh_desc
@@ -660,9 +679,9 @@ class Scan:
     def decode_scores(self, t: torch.Tensor) -> torch.Tensor:
         """The "scores" output as to_torch returns it -> [U, stripe rows] in stripe-row order."""
         cfg = self.cfg
-        t = t.float().reshape(cfg.users, BANKS, cfg.score_tiles, TILE, TILE)  # [u, bank, tile, pos, block]
+        t = t.float().reshape(self.total, BANKS, cfg.score_tiles, TILE, TILE)  # [u, bank, tile, pos, block]
         t = t.permute(0, 2, 4, 1, 3)  # [u, tile, block, bank, pos]
-        return t.reshape(cfg.users, cfg.score_tiles * TILE * BANKS * TILE)[:, : cfg.stripe_rows]
+        return t.reshape(self.total, cfg.score_tiles * TILE * BANKS * TILE)[:, : cfg.stripe_rows]
 
     def read_scores(self, device: int = 0) -> torch.Tensor:
         """mode "scores": [U, stripe rows] BF16 scores in stripe-row order (NEG where masked; rows of score
@@ -674,7 +693,7 @@ class Scan:
         """The "local" / "tree" output as to_torch returns it (int, [U * 8, 2, 32, 32]) -> see read()."""
         cfg = self.cfg
         t = t.to(torch.int64) & 0xFFFFFFFF
-        t = raw_words(t.reshape(cfg.users, BANKS, 2, TILE, TILE)).reshape(cfg.users, BANKS, 2 * TILE * TILE)
+        t = raw_words(t.reshape(self.total, BANKS, 2, TILE, TILE)).reshape(self.total, BANKS, 2 * TILE * TILE)
         words = t[..., rank_word(torch.arange(TOPK))]
         if cfg.mode == "tree":
             words = words[:, 0]
@@ -711,19 +730,27 @@ def cut_by_threshold(threshold: float, ties: int = CUT_KEEP_ALL_TIES) -> int:
 class Cut:
     """Given every user's cut, write the table the sparse row reader takes (fused/sparse_mla/layout.py
     selection_table): uint32 [1, 1, 1 + users, 2048] ROW_MAJOR, row 0 = counts, row 1 + u = user u's stripe rows,
-    best first. Runs on the users' root scan cores of a ``Scan`` in mode "tree" and reads its output."""
+    best first. Runs on the users' root scan cores of a ``Scan`` in mode "tree" and reads its output.
+
+    A Scan of several blocks (Scan(blocks=2): 16 token rows): ONE program for all of its users, user u of block b on
+    the scan core of (u, bank b); a cut page per block (``cuts_of[b]``: what that block's merge wrote, its 8 words);
+    the table has 1 + blocks * users rows (kernels/cut.cpp HY4_CUT_BLOCKS)."""
 
     def __init__(self, scan: Scan):
         assert scan.cfg.mode == "tree"
         self.scan, self.mesh_device, self.cfg = scan, scan.mesh_device, scan.cfg
-        U = self.cfg.users
-        self.cuts = ttnn.from_torch(
+        self.blocks = getattr(scan, "blocks", 1)
+        assert self.blocks <= BANKS and (self.blocks == 1 or self.cfg.users == 8), (self.blocks, self.cfg.users)
+        U = self.blocks * self.cfg.users
+        page = lambda: ttnn.from_torch(
             torch.zeros(1, 1, 1, 16, dtype=torch.int32),
             dtype=ttnn.uint32,
             layout=ttnn.ROW_MAJOR_LAYOUT,
             device=self.mesh_device,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
+        self.cuts = page()
+        self.cuts_of = [self.cuts] + [page() for _ in range(1, self.blocks)]
         self.table = ttnn.from_torch(
             torch.zeros(1, 1, 1 + U, TOPK, dtype=torch.int32),
             dtype=ttnn.uint32,
@@ -734,18 +761,31 @@ class Cut:
         self._descriptor = None
 
     def set_cuts(self, words):
-        """words[u]: cut_by_count(...) or cut_by_threshold(...). In place (a trace follows)."""
-        value = torch.zeros(16, dtype=torch.int64)
-        value[: self.cfg.users] = torch.as_tensor(words, dtype=torch.int64)
-        value = torch.where(value >= 1 << 31, value - (1 << 32), value).to(torch.int32).reshape(1, 1, 1, 16)
-        host = ttnn.from_torch(value, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
-        ttnn.copy_host_to_device_tensor(host, self.cuts)
+        """words[u]: cut_by_count(...) or cut_by_threshold(...). In place (a trace follows). (Several blocks: the
+        words of all users, block by block: each block's page gets its 8.)"""
+        words = [int(w) for w in words]
+        users = self.cfg.users
+        assert len(words) == self.blocks * users or self.blocks == 1
+        for b, cuts in enumerate(self.cuts_of):
+            value = torch.zeros(16, dtype=torch.int64)
+            mine = words[b * users : (b + 1) * users]
+            value[: len(mine)] = torch.as_tensor(mine, dtype=torch.int64)
+            value = torch.where(value >= 1 << 31, value - (1 << 32), value).to(torch.int32).reshape(1, 1, 1, 16)
+            host = ttnn.from_torch(value, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
+            ttnn.copy_host_to_device_tensor(host, cuts)
+
+    def user_cores(self):
+        """The core of every user of the table, in user order: user u of block b on the scan core of (u, bank b)."""
+        return [self.scan.core_of(u, b) for b in range(self.blocks) for u in range(self.cfg.users)]
 
     def descriptor(self):
         scan, cfg, mesh = self.scan, self.cfg, self.mesh_device
-        user_cores = [scan.core_of(u, 0) for u in range(cfg.users)]
+        user_cores = self.user_cores()
         cores = _core_set(user_cores)
-        collector = mesh.worker_core_from_logical_core(ttnn.CoreCoord(*user_cores[0]))
+        # (the collector of a block: the core of its first user)
+        collectors = [
+            mesh.worker_core_from_logical_core(ttnn.CoreCoord(*user_cores[b * cfg.users])) for b in range(self.blocks)
+        ]
 
         def cb(index, page, pages):
             return ttnn.CBDescriptor(
@@ -759,20 +799,22 @@ class Cut:
         device_index = {
             coord: i for i, coord in enumerate((r, c) for r in range(mesh.shape[0]) for c in range(mesh.shape[1]))
         }
-        survivors, cuts, table = (ttnn.get_device_tensors(t) for t in (scan.out, self.cuts, self.table))
+        survivors, table = (ttnn.get_device_tensors(t) for t in (scan.out, self.table))
+        cuts = [ttnn.get_device_tensors(t) for t in self.cuts_of]
         mesh_desc = ttnn.MeshProgramDescriptor()
         for coord in scan.coords:
             d = device_index[coord]
             rt = ttnn.RuntimeArgs()
             for user, (x, y) in enumerate(user_cores):
+                block = user // cfg.users
                 rt[x][y] = [
                     user,
                     survivors[d].buffer_address(),
                     user * BANKS * 2,
-                    cuts[d].buffer_address(),
+                    cuts[block][d].buffer_address(),
                     table[d].buffer_address(),
-                    collector.x,
-                    collector.y,
+                    collectors[block].x,
+                    collectors[block].y,
                 ]
             desc = ttnn.ProgramDescriptor(
                 kernels=[
@@ -781,6 +823,7 @@ class Cut:
                         core_ranges=cores,
                         compile_time_args=[cfg.users, cfg.chunks_per_bank.bit_length() - 1],
                         runtime_args=rt,
+                        defines=[("HY4_CUT_BLOCKS", str(self.blocks))] if self.blocks > 1 else [],
                         config=ttnn.WriterConfigDescriptor(),
                         compiler_include_paths=[str(KERNEL_DIR)],
                     )
@@ -794,7 +837,7 @@ class Cut:
         return mesh_desc
 
     def _io(self):
-        return [self.scan.out, self.cuts, self.table]
+        return [self.scan.out] + list(self.cuts_of) + [self.table]
 
     def compile(self):
         ttnn.experimental.prepare_generic_op(self._io(), self.descriptor())
@@ -807,5 +850,6 @@ class Cut:
     def read(self, device: int = 0):
         """(counts int64 [U], rows int64 [U, 2048]; only the first counts[u] entries of a row mean anything)."""
         t = ttnn.to_torch(ttnn.get_device_tensors(self.table)[device]).to(torch.int64) & 0xFFFFFFFF
-        t = t.reshape(1 + self.cfg.users, TOPK)
-        return t[0, : self.cfg.users], t[1:]
+        users = self.blocks * self.cfg.users
+        t = t.reshape(1 + users, TOPK)
+        return t[0, :users], t[1:]

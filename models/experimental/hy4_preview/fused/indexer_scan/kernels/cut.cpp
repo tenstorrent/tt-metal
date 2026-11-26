@@ -83,7 +83,17 @@ void kernel_main() {
     noc_async_read_barrier();
     invalidate_l1_cache();
 
-    const uint32_t word = cut[user];
+#ifdef HY4_CUT_BLOCKS
+    // HY4_CUT_BLOCKS (16 token rows: the selection chain ran once per block of 8 users, each run's hub wrote the
+    // block's 8 cut words into the block's OWN cut page; fused/indexer_scan Cut(blocks=2)): this core's cut word is
+    // word user % 8 of the page its runtime argument names, its count goes to its block's collector (the core of
+    // the block's first user) through semaphore user % 8, and that collector writes the block's 8 count words: the
+    // 32 B of the count row at word 8 * block. The table row is 1 + user as without the define.
+    const uint32_t slot = user & 7u;
+#else
+    const uint32_t slot = user;
+#endif
+    const uint32_t word = cut[slot];
     const uint32_t visible = count_above(words, neg_key + 0x100, false);  // scores above NEG (and its -inf padding)
     uint32_t keep;
     if (word >> 31) {
@@ -111,8 +121,19 @@ void kernel_main() {
         noc_async_write(
             get_write_ptr(cb_row), interleaved_page(table_addr, 1 + user, row_bytes), (keep * 4 + 63) & ~63u);
     }
-    noc_semaphore_inc(get_noc_addr(collector_x, collector_y, get_semaphore(user)), keep + 1);
+    noc_semaphore_inc(get_noc_addr(collector_x, collector_y, get_semaphore(slot)), keep + 1);
 
+#ifdef HY4_CUT_BLOCKS
+    if (slot == 0) {
+        // The block's 8 words of row 0 (the cut page's copy is no longer needed: its words are overwritten).
+        for (uint32_t u = 0; u < 8; ++u) {
+            volatile tt_l1_ptr uint32_t* box = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(u));
+            noc_semaphore_wait_min(box, 1);
+            cut[u] = *box - 1;
+        }
+        noc_async_write(get_write_ptr(cb_cut), get_noc_addr_from_bank_id<true>(0, table_addr + 4 * user), 32);
+    }
+#else
     if (user == 0) {
         // Row 0: the counts. Only its first 64 bytes are written.
         for (uint32_t u = 0; u < 16; ++u) {
@@ -126,6 +147,7 @@ void kernel_main() {
         }
         noc_async_write(get_write_ptr(cb_cut), interleaved_page(table_addr, 0, row_bytes), 64);
     }
+#endif
     noc_async_write_barrier();
     noc_async_atomic_barrier();
 }

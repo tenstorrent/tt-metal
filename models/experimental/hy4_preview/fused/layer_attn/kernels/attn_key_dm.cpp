@@ -37,7 +37,14 @@ constexpr uint32_t cb_h = get_compile_time_arg_val(4);
 constexpr uint32_t cb_mean = get_compile_time_arg_val(5);
 
 namespace {
+#ifdef HY4A_KEY_ROWS
+// (a pass of HY4A_KEY_ROWS = 16 token rows: the key tiles are [16, 32] tiles, whose two halves fill faces 0 and 1 of
+// a standard tile; rows 0..15 are the token rows. The compute kernel works on standard tiles and has no row count.)
+constexpr uint32_t TINY = 64 * HY4A_KEY_ROWS;
+static_assert(HY4A_KEY_ROWS == 16, "a row tile is [8, 32] or [16, 32]");
+#else
 constexpr uint32_t TINY = 512;     // one [8, 32] BF16 tile
+#endif
 constexpr uint32_t TILE16 = 2048;  // one [32, 32] BF16 tile
 constexpr uint32_t KEY = 4, ROPE = 2, WB = 2 * (KEY + ROPE), HAD = 16;
 

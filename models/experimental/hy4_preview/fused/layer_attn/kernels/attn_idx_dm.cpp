@@ -50,7 +50,13 @@ constexpr uint32_t A_IDXGO = 10;  // the master -> the processors of an idx core
 constexpr uint32_t ST_IDX = 0xDFu << 24;    // index-query tiles missing (low bits: the arrivals seen)
 constexpr uint32_t ST_IDXW = 0xE0u << 24;   // the head-weight tile missing
 constexpr uint32_t ST_IDXGO = 0xE1u << 24;  // a processor was not released
+#ifdef HY4A_IDX_CORES
+// (16 token rows: 8 idx cores, two rows each as at 8 rows; the master releases all of them)
+constexpr uint32_t IDX_CORES = HY4A_IDX_CORES;
+static_assert(HY4A_IDX_CORES == 8, "4 idx cores (8 token rows) or 8 (16)");
+#else
 constexpr uint32_t IDX_CORES = 4;
+#endif
 constexpr uint32_t PIECE = 4 * idx_rows::PIECE_WORDS;  // 32 B
 constexpr uint32_t TILE16 = 2048;                      // a standard BF16 tile
 constexpr uint32_t STEP_PAGE = 128;                    // a user's page of the scan's step tensor
