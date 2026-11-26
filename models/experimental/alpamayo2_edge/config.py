@@ -150,6 +150,37 @@ class ActionConfig:
 
 
 @dataclass(frozen=True)
+class ActionSpaceConfig:
+    """The course-heading unicycle action space the expert's actions decode in: normalized acceleration
+    and curvature per ``dt`` step, the speed estimate's smoothing, and the training rig's sideslip
+    gradient, which sets only the decoded rotations."""
+
+    accel_mean: float
+    accel_std: float
+    curvature_mean: float
+    curvature_std: float
+    dt: float = 0.1
+    v_lambda: float = 1e-6
+    v_ridge: float = 1e-4
+    slip_gradient: float = 2.5e-3
+
+    @classmethod
+    def from_hf_config(cls, config: dict) -> "ActionSpaceConfig":
+        space = config["expert_config"]["action_space_cfg"]
+        assert space["_target_"].endswith("UnicycleAccelCurvatureCourseActionSpace"), space["_target_"]
+        return cls(
+            accel_mean=space["accel_mean"],
+            accel_std=space["accel_std"],
+            curvature_mean=space["curvature_mean"],
+            curvature_std=space["curvature_std"],
+            dt=space["dt"],
+            v_lambda=space["v_lambda"],
+            v_ridge=space["v_ridge"],
+            slip_gradient=space.get("slip_gradient", cls.slip_gradient),
+        )
+
+
+@dataclass(frozen=True)
 class PromptConfig:
     """Special tokens, prompt layout and history tokenizer of the driving task."""
 

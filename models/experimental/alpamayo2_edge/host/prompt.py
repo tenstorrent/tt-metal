@@ -45,6 +45,13 @@ class Observation:
     # Ego positions at fixed steps, oldest first, in the ego frame of the newest one.
     ego_history_xyz: torch.Tensor  # float [history_steps, 3]
     nav_text: str
+    # Ego rotations at the same steps; level and straight ahead when not given.
+    ego_history_rot: torch.Tensor | None = None  # float [history_steps, 3, 3]
+
+    def history_rotations(self) -> torch.Tensor:
+        if self.ego_history_rot is not None:
+            return self.ego_history_rot
+        return torch.eye(3).expand(self.ego_history_xyz.shape[0], 3, 3)
 
 
 @dataclass
@@ -73,6 +80,7 @@ def sort_frames(observation: Observation) -> Observation:
         timestamps_us=observation.timestamps_us[order],
         ego_history_xyz=observation.ego_history_xyz,
         nav_text=observation.nav_text,
+        ego_history_rot=observation.ego_history_rot,
     )
 
 

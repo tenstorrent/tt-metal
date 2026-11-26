@@ -2,7 +2,8 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""Alpamayo 2 Edge vision-language model on device, up to the chain of thought.
+"""Alpamayo 2 Edge on device: the vision-language model up to the chain of thought, and the whole
+model, which plans a trajectory from it with the action expert.
 
 The host builds the prompt (``host/prompt.py``). ``generate`` draws the chain of thought on device
 (``tt/text/sampling.py``); ``decode`` takes a token from the host and returns the next token's
@@ -15,7 +16,15 @@ nor a decode step waits on the host.
 
 import torch
 
-from models.experimental.alpamayo2_edge.config import PromptConfig, TextConfig, VisionConfig
+from dataclasses import dataclass
+
+from models.experimental.alpamayo2_edge.config import (
+    ActionConfig,
+    ActionSpaceConfig,
+    PromptConfig,
+    TextConfig,
+    VisionConfig,
+)
 from models.experimental.alpamayo2_edge.host.generation import (
     MAX_NEW_TOKENS,
     TEMPERATURE,
@@ -25,6 +34,9 @@ from models.experimental.alpamayo2_edge.host.generation import (
 )
 from models.experimental.alpamayo2_edge.host.mrope import decode_position
 from models.experimental.alpamayo2_edge.host.prompt import Prompt
+from models.experimental.alpamayo2_edge.host.trajectory import action_to_trajectory
+from models.experimental.alpamayo2_edge.tt.expert.model import TtActionExpert
+from models.experimental.alpamayo2_edge.tt.expert.traced_flow import TtTracedFlow
 from models.experimental.alpamayo2_edge.tt.text.model import TtLanguageModel
 from models.experimental.alpamayo2_edge.tt.text.model_config import MAX_CACHE_LEN, prefill_rows
 from models.experimental.alpamayo2_edge.tt.text.rope import TtDecodeRope
@@ -32,7 +44,12 @@ from models.experimental.alpamayo2_edge.tt.text.sampling import TtTokenSampler
 from models.experimental.alpamayo2_edge.tt.text.traced_decode import TtTracedDecode
 from models.experimental.alpamayo2_edge.tt.traced_prefill import TtTracedPrefill
 from models.experimental.alpamayo2_edge.tt.vision.model import TtVisionTower
-from models.experimental.alpamayo2_edge.weights import load_hf_config, text_state_dicts, vision_state_dicts
+from models.experimental.alpamayo2_edge.weights import (
+    expert_state_dicts,
+    load_hf_config,
+    text_state_dicts,
+    vision_state_dicts,
+)
 
 
 class TtVisionLanguageModel:
@@ -159,3 +176,88 @@ class TtVisionLanguageModel:
         """Frees both traces and the prefill inputs."""
         self.prefill_step.release()
         self.decode_step.release()
+
+
+@dataclass
+class Plan:
+    """A planned trajectory: the chain of thought that conditions it, the expert's actions ``[N, 2]``, and the
+    positions ``[N, 3]`` and rotations ``[N, 3, 3]`` of the ``N`` future steps in the ego frame."""
+
+    chain_of_thought: Generation
+    actions: torch.Tensor
+    xyz: torch.Tensor
+    rotations: torch.Tensor
+
+
+class TtAlpamayo2Edge:
+    """The whole model: ``plan`` draws a prompt's chain of thought (``TtVisionLanguageModel``), runs the action
+    expert's flow over the language model's cache of it (``TtTracedFlow``), and decodes the actions into a
+    trajectory on the host (``host/trajectory.py``). Used as a context manager, it frees every trace on exit.
+    """
+
+    def __init__(
+        self,
+        vlm: TtVisionLanguageModel,
+        expert_config: TextConfig,
+        action_config: ActionConfig,
+        action_space_config: ActionSpaceConfig,
+        expert_state_dicts: tuple[dict, dict, dict],
+    ):
+        """Built before the VLM captures any trace: the flow allocates its inputs here."""
+        self.vlm = vlm
+        self.action_config = action_config
+        self.action_space_config = action_space_config
+        expert = TtActionExpert(vlm.device, expert_config, action_config, *expert_state_dicts)
+        self.flow = TtTracedFlow(vlm.device, expert, expert_config, action_config, vlm.language_model.caches)
+
+    @classmethod
+    def from_checkpoint(cls, device, vision_config: VisionConfig, text_config: TextConfig, **kwargs):
+        """The model on the checkpoint's weights and configs, down to ``text_config``'s layer count for both
+        the language model and the expert, whose layers read the language model's caches."""
+        hf_config = load_hf_config()
+        expert_config = TextConfig.expert_from_hf_config(hf_config, text_config.num_hidden_layers)
+        return cls(
+            TtVisionLanguageModel.from_checkpoint(device, vision_config, text_config, **kwargs),
+            expert_config,
+            ActionConfig.from_hf_config(hf_config),
+            ActionSpaceConfig.from_hf_config(hf_config),
+            expert_state_dicts(expert_config),
+        )
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.release()
+
+    def plan(
+        self,
+        prompt: Prompt,
+        history_xyz: torch.Tensor,
+        history_rot: torch.Tensor,
+        *,
+        max_new_tokens: int = MAX_NEW_TOKENS,
+        temperature: float = TEMPERATURE,
+        top_p: float = TOP_P,
+        seed: int = 0,
+    ) -> Plan:
+        """The trajectory after ``prompt``, whose ego history ``[T, 3]``, ``[T, 3, 3]`` is in the t0 frame. The
+        chain of thought must reach ``<|traj_future_start|>``, the expert's anchor, as upstream requires.
+        ``seed`` seeds the chain of thought and, separately, the flow's noise."""
+        chain = self.vlm.generate(
+            prompt, max_new_tokens=max_new_tokens, temperature=temperature, top_p=top_p, seed=seed
+        )
+        if not chain.finished:
+            raise ValueError(f"the chain of thought did not reach the expert's anchor in {max_new_tokens} tokens")
+        noise = torch.randn(
+            self.action_config.n_waypoints,
+            self.action_config.action_dim,
+            generator=torch.Generator().manual_seed(seed),
+        )
+        actions = self.flow(noise, self.vlm.next_index, self.vlm.rope_delta)
+        xyz, rotations = action_to_trajectory(actions, history_xyz, history_rot, self.action_space_config)
+        return Plan(chain_of_thought=chain, actions=actions, xyz=xyz, rotations=rotations)
+
+    def release(self):
+        self.vlm.release()
+        self.flow.release()
