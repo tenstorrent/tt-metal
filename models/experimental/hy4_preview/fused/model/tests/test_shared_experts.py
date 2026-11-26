@@ -168,3 +168,31 @@ def test_decode_shared(mesh_device, order, rung):
         assert torch.equal(o, f), "the two orders hold the same tiles"
     if shared and RUNGS[rung] is None:
         prefill_op_on_views(mesh_device, w_gate_up, tensors["down"], layer)
+
+
+@galaxy
+def test_shared_layers(mesh_device):
+    """fused/moe/shared.py: the tensors of a list of layers from the format-2 files, each once, and the registry the
+    prefill stack's block builder reads."""
+    from models.demos.deepseek_v3_d_p.tt.hy4 import shared_experts as stack
+    from models.experimental.hy4_preview.fused.moe import shared as SH
+
+    free0 = dram_free(mesh_device)
+    layers = SH.SharedLayers(mesh_device, [LAYER], root=SHARED)
+    assert LAYER in layers and stack.registered(LAYER) is None
+    layers.register()
+    t = stack.registered(LAYER)
+    assert t is not None and t.gate_up is layers.gate_up(LAYER) and t.down is layers.down(LAYER) and t.routed == ROUTED
+    gate, up, down = t.views(L.HIDDEN)
+    stride = 2 * L.HIDDEN // 32 * 576
+    assert gate[5].buffer_address() == t.gate_up.buffer_address() + 5 * stride
+    assert up[5].buffer_address() == t.gate_up.buffer_address() + 5 * stride + stride // 2
+    if free0 is not None:
+        used = free0 - dram_free(mesh_device)
+        logger.info(
+            f"HY4_G50S SharedLayers([{LAYER}]): {used / 1e6:.1f} MB of DRAM a chip ({layers.bytes_per_chip() / 1e6:.1f} "
+            f"MB by its shapes); 3 x {ROUTED} views, no allocation"
+        )
+        assert used == layers.bytes_per_chip()
+    layers.close()
+    assert stack.registered(LAYER) is None
