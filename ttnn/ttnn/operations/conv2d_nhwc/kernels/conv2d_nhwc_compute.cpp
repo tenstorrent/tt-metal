@@ -10,8 +10,18 @@
 //                                               ragged tap groups / chunks / the bias block)
 //   finish_output_block: reblock_and_untilize(cb_matmul_partials -> cb_output_rows)
 //
-// All CB lifecycles are owned by the helpers. cb_matmul_partials is passed as both the matmul's
-// out_buf and interm_buf (share-buffer layout): its capacity is exactly one output block.
+// RM output: cb_matmul_partials is passed as both the matmul's out_buf and interm_buf (share-buffer
+// layout, capacity one output block), then reblock_and_untilize -> cb_output_rows.
+// TILE output: LastBlockTarget::Out + TileRowMajor straight into cb_output_rows (tile pages, output
+// format), cb_matmul_partials stays the spill/reload interm; no untilize.
+// TILE input (R12): on a unit that refills the R1 window, the K-block-0 pre-hook first untilizes
+// the fill's input tile-blocks (cb_input_tiles -> cb_input_rows, window format) for the reader to
+// place into the window; the block count comes from conv2d_nhwc_common.hpp (shared with the reader).
+// ReLU: packer ReLU on the final pack only — the K-block spills, the input untilize and the im2col
+// tilize must not be clamped, so it is not LastBlockTarget::OutWithRelu (which arms the packer ReLU
+// before the last K-block's pre-hook tilize and never disarms it). TILE out: armed from the
+// last-block post-compute hook (just before each output pack), disarmed after the unit. RM out:
+// armed around reblock_and_untilize. All CB lifecycles are owned by the helpers.
 
 #include <cstdint>
 
@@ -20,6 +30,8 @@
 #include "ttnn/cpp/ttnn/kernel_lib/tilize_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/matmul_block_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/reblock_untilize_helpers.hpp"
+#include "ttnn/cpp/ttnn/kernel_lib/untilize_helpers.hpp"
+#include "ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_common.hpp"
 
 namespace {
 
@@ -42,6 +54,12 @@ constexpr uint32_t num_k_blocks = get_named_compile_time_arg_val("num_k_blocks")
 constexpr uint32_t out_subblock_h = get_named_compile_time_arg_val("out_subblock_h");
 constexpr uint32_t out_subblock_w = get_named_compile_time_arg_val("out_subblock_w");
 constexpr bool packer_l1_acc = get_named_compile_time_arg_val("packer_l1_acc") != 0;
+constexpr bool in_tiled = get_named_compile_time_arg_val("in_tiled") != 0;
+constexpr bool out_tiled = get_named_compile_time_arg_val("out_tiled") != 0;
+constexpr bool fuse_relu = get_named_compile_time_arg_val("fuse_relu") != 0;
+constexpr uint32_t cb_input_tiles = get_named_compile_time_arg_val("cb_input_tiles");
+constexpr uint32_t cb_input_rows = get_named_compile_time_arg_val("cb_input_rows");
+constexpr uint32_t in_ct_block = get_named_compile_time_arg_val("in_ct_block");
 
 constexpr uint32_t in0_num_subblocks = block_m_tiles / out_subblock_h;
 constexpr uint32_t in1_num_subblocks = block_n_tiles / out_subblock_w;
@@ -49,9 +67,31 @@ constexpr uint32_t num_main_k_blocks = num_tap_groups * chunks_per_tap;
 
 // tilize_im2col_block: block_m_tiles * k_block_taps panels of k_block_chunk_tiles tiles each, in
 // (tile-row, tap) order, so the tilized K-block is tile-row-major with row stride block_k_tiles.
+// With TILE input, K-block 0 of a window-refilling unit first runs untilize_window_tiles.
 struct TilizeIm2colBlock {
-    ALWI void operator()(uint32_t /*block*/, uint32_t /*num_blocks*/, bool /*is_last*/) const {
+    uint32_t window_tile_blocks = 0;
+    ALWI void operator()(uint32_t block, uint32_t /*num_blocks*/, bool /*is_last*/) const {
+        if constexpr (in_tiled) {
+            if (block == 0 && window_tile_blocks > 0) {
+                compute_kernel_lib::untilize<in_ct_block, cb_input_tiles, cb_input_rows>(window_tile_blocks);
+            }
+        }
         compute_kernel_lib::tilize<k_block_chunk_tiles, cb_im2col_rows, cb_im2col_tiles>(block_m_tiles * k_block_taps);
+    }
+};
+
+// Last-K-block hook (runs before each output-subblock pack; the PACK() bodies execute in order on
+// the packer thread). TILE output only: arms the packer ReLU, and with a 16-bit DEST re-points the
+// packer at the output format — the helper's last-block swap from the interm format to out_buf's
+// is gated on fp32 DEST / L1 acc, and here out (e.g. bfloat8_b) may differ from the bf16 partials.
+struct TileOutputPackPrep {
+    ALWI void operator()(uint32_t /*out_subblock_num_tiles*/) const {
+        if constexpr (!compute_kernel_lib::get_fp32_dest_acc_enabled()) {
+            pack_reconfig_data_format(cb_output_rows);
+        }
+        if constexpr (fuse_relu) {
+            pack_relu_config(ReluConfig::zero());
+        }
     }
 };
 
@@ -75,6 +115,7 @@ struct ConvKBlockInnerDim {
 
 void kernel_main() {
     const uint32_t num_units = get_arg_val<uint32_t>(0);
+    [[maybe_unused]] const uint32_t first_unit = get_arg_val<uint32_t>(1);
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_im2col_tiles, cb_weight_tiles, cb_matmul_partials);
 
@@ -87,38 +128,82 @@ void kernel_main() {
     constexpr auto shape = MatmulBlockShape::of(
         in0_num_subblocks, in1_num_subblocks, out_subblock_h, out_subblock_w, block_k_tiles, num_k_blocks);
 
-    for (uint32_t unit = 0; unit < num_units; ++unit) {
-        matmul_block<
-            /*transpose=*/false,
-            packer_l1_acc,
-            LastBlockTarget::Interm,
-            OutputCBLayout::SubblockMajor,
-            matmul_config::InitMode::ShortAfterPreKBlock,
-            InputPolicy::WaitAndPopPerKBlock,
-            InputPolicy::WaitAndPopPerKBlock,
-            NoPostCompute,
-            TilizeIm2colBlock,
-            NoPostKBlock,
-            0,
-            ConvKBlockInnerDim>(
-            im2col_tiles_buf,
-            weight_buf,
-            partials_buf,
-            partials_buf,
-            shape,
-            NoPostCompute{},
-            TilizeIm2colBlock{},
-            block_n_tiles,
-            0,
-            NoPostKBlock{},
-            ConvKBlockInnerDim{});
+    for (uint32_t u = 0; u < num_units; ++u) {
+        TilizeIm2colBlock pre_k_block{};
+        if constexpr (in_tiled) {
+            const uint32_t unit = first_unit + u;
+            if (conv2d_nhwc::unit_fills_window(unit, u)) {
+                const auto mb = conv2d_nhwc::decode_m_block(conv2d_nhwc::unit_m_block(unit));
+                pre_k_block.window_tile_blocks = conv2d_nhwc::fill_tiles(conv2d_nhwc::fill_extent(mb)).count;
+            }
+        }
+        if constexpr (out_tiled) {
+            matmul_block<
+                /*transpose=*/false,
+                packer_l1_acc,
+                LastBlockTarget::Out,
+                OutputCBLayout::TileRowMajor,
+                matmul_config::InitMode::ShortAfterPreKBlock,
+                InputPolicy::WaitAndPopPerKBlock,
+                InputPolicy::WaitAndPopPerKBlock,
+                TileOutputPackPrep,
+                TilizeIm2colBlock,
+                NoPostKBlock,
+                0,
+                ConvKBlockInnerDim>(
+                im2col_tiles_buf,
+                weight_buf,
+                output_rows_buf,
+                partials_buf,
+                shape,
+                TileOutputPackPrep{},
+                pre_k_block,
+                block_n_tiles,
+                0,
+                NoPostKBlock{},
+                ConvKBlockInnerDim{});
+            if constexpr (fuse_relu) {
+                pack_relu_config(ReluConfig::none());
+            }
+        } else {
+            matmul_block<
+                /*transpose=*/false,
+                packer_l1_acc,
+                LastBlockTarget::Interm,
+                OutputCBLayout::SubblockMajor,
+                matmul_config::InitMode::ShortAfterPreKBlock,
+                InputPolicy::WaitAndPopPerKBlock,
+                InputPolicy::WaitAndPopPerKBlock,
+                NoPostCompute,
+                TilizeIm2colBlock,
+                NoPostKBlock,
+                0,
+                ConvKBlockInnerDim>(
+                im2col_tiles_buf,
+                weight_buf,
+                partials_buf,
+                partials_buf,
+                shape,
+                NoPostCompute{},
+                pre_k_block,
+                block_n_tiles,
+                0,
+                NoPostKBlock{},
+                ConvKBlockInnerDim{});
 
-        reblock_and_untilize<out_subblock_w, block_n_tiles>(
-            in0_num_subblocks,
-            in1_num_subblocks,
-            out_subblock_h * out_subblock_w,
-            out_subblock_h,
-            partials_buf,
-            output_rows_buf);
+            if constexpr (fuse_relu) {
+                pack_relu_config(ReluConfig::zero());
+            }
+            reblock_and_untilize<out_subblock_w, block_n_tiles>(
+                in0_num_subblocks,
+                in1_num_subblocks,
+                out_subblock_h * out_subblock_w,
+                out_subblock_h,
+                partials_buf,
+                output_rows_buf);
+            if constexpr (fuse_relu) {
+                pack_relu_config(ReluConfig::none());
+            }
+        }
     }
 }

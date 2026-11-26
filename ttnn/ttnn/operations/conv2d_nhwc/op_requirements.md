@@ -58,7 +58,7 @@ WIDTH_SHARDED is the same topology with a single grid row (all pixels, a K split
 - New unit tests on bf16 and fp32 RM pass for both placements. They must cover a 3×3 window whose halo crosses pixel-band (grid-row) boundaries, a 1×1, a C_in slice that is not a multiple of 32, and a grouped and a depthwise geometry on a sharded input.
 - The acceptance suite is green and all three loud verifier categories are 0.
 
-### [ ] Refinement 2 — TILE layout, block-float dtypes and fused ReLU (the Panoptic-DeepLab form)
+### [x] Refinement 2 — TILE layout, block-float dtypes and fused ReLU (the Panoptic-DeepLab form)
 
 **Goal**:
 - Add `ttnn.TILE_LAYOUT` to `SUPPORTED["layout"]` and `SUPPORTED["output_layout"]`.

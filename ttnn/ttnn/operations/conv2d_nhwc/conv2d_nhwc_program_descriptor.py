@@ -23,6 +23,8 @@ from pathlib import Path
 
 import ttnn
 
+from .conv2d_nhwc import window_dtype
+
 KERNEL_DIR = Path(__file__).parent / "kernels"
 
 # --- CB slots (semantic names) ---------------------------------------------
@@ -35,6 +37,8 @@ CB_MATMUL_PARTIALS = 5  # compute: spill/reload + final block (SubblockMajor)
 CB_OUTPUT_ROWS = 6  # compute -> writer: untilized tile-rows
 CB_WINDOW_STAGING = 7  # reader-private: bank-run DRAM staging for the window fill (R1, interleaved)
 CB_INPUT_SHARD = 8  # zero-copy over this core's own activation shard (BLOCK / WIDTH sharded input)
+CB_INPUT_TILES = 9  # reader -> compute: TILE-input band tiles of one window row x 32 columns (R12)
+CB_INPUT_ROWS = 10  # compute -> reader: those tiles untilized (window format), placed into the window
 NUM_CIRCULAR_BUFFERS = 64  # length of ComputeConfigDescriptor.unpack_to_dest_mode (one entry per CB index)
 
 # --- Block-schedule constants (op_design.md §Axes / §Buffer-depth knobs) -----
@@ -44,6 +48,8 @@ IM2COL_ROWS_DEPTH = 2
 WEIGHT_DEPTH = 2
 OUTPUT_ROWS_DEPTH = 2
 WINDOW_CACHE_DEPTH = 1
+INPUT_TILES_DEPTH = 2  # TILE input: the reader fetches the next tile-block while compute untilizes
+INPUT_ROWS_DEPTH = 2  # TILE input: compute untilizes ahead while the reader places the previous block
 # Lamp L1: accumulate K-blocks in L1 with the packer instead of software spill/reload.
 # Parked at 0: with LastBlockTarget::Interm and out_buf == interm_buf (cb_matmul_partials) the
 # helper's L1-acc path produced wrong results / Inf on every acceptance geometry (measured), so the
@@ -84,12 +90,19 @@ class ShardMap:
 
 
 def _shard_map(g, input_tensor):
+    """For a TILE shard, shard_px / shard_ch / num_slices are in tiles (tile rows of the
+    [N*H*W_tiles*32, C] view / channel tiles) and the page is one tile."""
     if not g.sharded:
         return ShardMap(own={})
     spec = input_tensor.memory_config().shard_spec
     shard_px, shard_ch = int(spec.shape[0]), int(spec.shape[1])
-    num_slices = _cdiv(g.C_in, shard_ch)
-    num_rows = _cdiv(g.N * g.H * g.W, shard_px)
+    if g.tiled:
+        shard_px, shard_ch = shard_px // 32, shard_ch // 32
+        num_slices = _cdiv(_cdiv(g.C_in, 32), shard_ch)
+        num_rows = _cdiv(g.N * g.H * _cdiv(g.W, 32), shard_px)
+    else:
+        num_slices = _cdiv(g.C_in, shard_ch)
+        num_rows = _cdiv(g.N * g.H * g.W, shard_px)
     own = {}
     ml = input_tensor.memory_config().memory_layout
     if ml == ttnn.TensorMemoryLayout.BLOCK_SHARDED:
@@ -125,6 +138,38 @@ class Plan:
     cache_rows: int
     cache_cols: int
     l1_bytes: int
+
+
+@dataclass(frozen=True)
+class Formats:
+    """Per-call tile byte sizes + layout facts every CB size depends on (one bundle so the extent
+    solve and the CB allocation can never disagree)."""
+
+    t_act: int  # window / panel / im2col tile (window format)
+    t_w: int  # weight / bias tile
+    t_p: int  # partials tile
+    t_out: int  # output tile
+    t_in: int  # TILE-input tile (input dtype); 0 for RM input
+    in_tiled: bool
+    out_tiled: bool
+    fp32_dest: bool
+    in_ct_block: int  # TILE input: channel tiles fetched / untilized per window row x 32 columns
+
+
+def _block_m(bh, bw, out_tiled):
+    """M tiles of a (bh x bw) output block. TILE output uses the row-pitch map: every block row
+    starts a fresh matmul tile-row so each matmul tile-row is one output tile-row."""
+    return bh * _cdiv(bw, 32) if out_tiled else _cdiv(bh * bw, 32)
+
+
+def _in_ct_block(g):
+    """TILE input: input channel tiles covering one band (max over bands, a single fixed width)."""
+    best = 1
+    for b in range(g.num_bands):
+        c_lo = b * g.band_cin
+        vcin = min(g.band_cin, g.C_in - c_lo)
+        best = max(best, (c_lo + vcin - 1) // 32 - c_lo // 32 + 1)
+    return best
 
 
 def _k_split(g, block_k):
@@ -178,36 +223,43 @@ def _staging_px(g, num_banks):
     return num_banks * run
 
 
-def _cb_layout(g, regime, bh, bw, block_n, block_k, has_bias, t_act, t_w, t_p, t_out, num_banks):
+def _cb_layout(g, regime, bh, bw, block_n, block_k, has_bias, fm, num_banks):
     """Single source of truth for every CB's (page_size, num_pages), keyed by CB index.
 
     Both the extent solve (via `_l1_total`, the l1_ledger.md closed-form total) and the
     program descriptor's CB allocation read this one function, so a knob change (block
     extent, buffer depth, staging size) lands in exactly one place.
     """
+    t_act, t_w, t_p, t_out = fm.t_act, fm.t_w, fm.t_p, fm.t_out
     taps, chunk = _k_split(g, block_k)
     bk = taps * chunk
-    bm = _cdiv(bh * bw, 32)
+    bm = _block_m(bh, bw, fm.out_tiled)
     slot = g.tap_stride * g.e_act
+    # RM output: reblock_and_untilize pushes one tile-row (block_n tiles) at a time. TILE output: the
+    # TileRowMajor matmul pushes one subblock row group (out_subblock_h tile-rows) at a time.
+    out_group = _subblock(bm, block_n, fm.fp32_dest)[0] if fm.out_tiled else 1
     layout = {
         CB_FILL_CONSTANTS: (slot + has_bias * chunk * t_act, 1),  # zero row + bias ones-panel
         CB_IM2COL_ROWS: (t_act, IM2COL_ROWS_DEPTH * bm * bk),
         CB_IM2COL_TILES: (t_act, bm * bk),
         CB_WEIGHT_TILES: (t_w, WEIGHT_DEPTH * bk * block_n),
         CB_MATMUL_PARTIALS: (t_p, bm * block_n),
-        CB_OUTPUT_ROWS: (t_out, OUTPUT_ROWS_DEPTH * block_n),
+        CB_OUTPUT_ROWS: (t_out, OUTPUT_ROWS_DEPTH * out_group * block_n),
     }
     if regime == "window":
         rows, cols = _cache_extent(g, bh, bw)
         layout[CB_WINDOW_CACHE] = (slot, WINDOW_CACHE_DEPTH * rows * cols)
-        if not g.sharded:  # sharded: slots are filled straight from the L1 shards, no DRAM staging
+        if fm.in_tiled:
+            layout[CB_INPUT_TILES] = (fm.t_in, INPUT_TILES_DEPTH * fm.in_ct_block)
+            layout[CB_INPUT_ROWS] = (t_act, INPUT_ROWS_DEPTH * fm.in_ct_block)
+        elif not g.sharded:  # sharded: slots are filled straight from the L1 shards, no DRAM staging
             layout[CB_WINDOW_STAGING] = (_in_page_bytes(g), WINDOW_STAGING_DEPTH * _staging_px(g, num_banks))
     return layout
 
 
-def _l1_total(g, regime, bh, bw, block_n, block_k, has_bias, t_act, t_w, t_p, t_out, num_banks):
+def _l1_total(g, regime, bh, bw, block_n, block_k, has_bias, fm, num_banks):
     """The l1_ledger.md closed-form per-core footprint (sum over `_cb_layout`)."""
-    layout = _cb_layout(g, regime, bh, bw, block_n, block_k, has_bias, t_act, t_w, t_p, t_out, num_banks)
+    layout = _cb_layout(g, regime, bh, bw, block_n, block_k, has_bias, fm, num_banks)
     return sum(page * pages for page, pages in layout.values())
 
 
@@ -245,9 +297,9 @@ def _candidates_k(g):
     return sorted(k for k in ks if 1 <= k <= g.K_band_tiles)
 
 
-def _solve(g, regime, num_cores, budget, has_bias, tiles, fidelity_phases, fp32_dest, num_banks):
+def _solve(g, regime, num_cores, budget, has_bias, fm, fidelity_phases, num_banks):
     """op_design.md §Extent selection: coarsest L1-feasible (block_m, block_n, block_k) by cost."""
-    t_act, t_w, t_p, t_out = tiles
+    fp32_dest = fm.fp32_dest
     m_tiles_total = g.N * _cdiv(g.H_out * g.W_out, 32)
     m_cap = max(1, _cdiv(m_tiles_total * g.num_bands, num_cores))  # one unit per core at most
     k_real = g.K_band_tiles + has_bias
@@ -255,7 +307,7 @@ def _solve(g, regime, num_cores, budget, has_bias, tiles, fidelity_phases, fp32_
     shapes = {bm: _spatial_shape(g, regime, bm) for bm in _candidates_m(m_cap)}
     best = None
     for bm_target, (bh, bw) in shapes.items():
-        bm = _cdiv(bh * bw, 32)
+        bm = _block_m(bh, bw, fm.out_tiled)
         m_blocks = g.N * _cdiv(g.H_out, bh) * _cdiv(g.W_out, bw)
         for bn in bn_cands:
             nnb = _cdiv(g.N_band_tiles, bn)
@@ -263,7 +315,7 @@ def _solve(g, regime, num_cores, budget, has_bias, tiles, fidelity_phases, fp32_
             upc = _cdiv(units, num_cores)
             sb_h, sb_w = _subblock(bm, bn, fp32_dest)
             for bk in _candidates_k(g):
-                if _l1_total(g, regime, bh, bw, bn, bk, has_bias, t_act, t_w, t_p, t_out, num_banks) > budget:
+                if _l1_total(g, regime, bh, bw, bn, bk, has_bias, fm, num_banks) > budget:
                     continue
                 taps, chunk = _k_split(g, bk)
                 bk_eff = taps * chunk
@@ -273,7 +325,10 @@ def _solve(g, regime, num_cores, budget, has_bias, tiles, fidelity_phases, fp32_
                 spill = (nkb - 1) * bm * bn * SPILL_COST * (FP32_SPILL_FACTOR if fp32_dest else 1.0)
                 unt = bm * bn * UNTILIZE_COST
                 compute = upc * (mm + tz + spill + unt)
-                dram = units * nkb * bk_eff * bn * t_w / DRAM_BYTES_PER_UNIT
+                if fm.in_tiled:  # window fill = untilize of the band tiles of every window row
+                    rows, cols = _cache_extent(g, bh, bw)
+                    tz += rows * (_cdiv(cols, 32) + 1) * fm.in_ct_block * UNTILIZE_COST / nnb
+                dram = units * nkb * bk_eff * bn * fm.t_w / DRAM_BYTES_PER_UNIT
                 cost = max(compute, dram) + 0.25 * min(compute, dram)
                 key = (cost, -bm * bn * bk_eff)
                 if best is None or key < best[0]:
@@ -287,39 +342,37 @@ def _solve(g, regime, num_cores, budget, has_bias, tiles, fidelity_phases, fp32_
         regime=regime,
         block_h_out=bh,
         block_w_out=bw,
-        block_m_tiles=_cdiv(bh * bw, 32),
+        block_m_tiles=_block_m(bh, bw, fm.out_tiled),
         block_n_tiles=block_n,
         k_block_taps=taps,
         k_block_chunk_tiles=chunk,
         block_k_tiles=taps * chunk,
         cache_rows=rows,
         cache_cols=cols,
-        l1_bytes=_l1_total(g, regime, bh, bw, block_n, block_k, has_bias, t_act, t_w, t_p, t_out, num_banks),
+        l1_bytes=_l1_total(g, regime, bh, bw, block_n, block_k, has_bias, fm, num_banks),
     )
 
 
-def select_plan(g, num_cores, budget, has_bias, tiles, fidelity_phases, fp32_dest, num_banks):
+def select_plan(g, num_cores, budget, has_bias, fm, fidelity_phases, num_banks):
     """Regime-selection function (op_design.md §Regimes) + extent solve."""
     overlap = (g.kH - 1) * g.d_h >= g.s_h or (g.kW - 1) * g.d_w >= g.s_w
     forced = os.environ.get(FORCE_REGIME_ENV, "").strip().lower()
-    if g.sharded:
+    if g.sharded or g.tiled:
         # Channel-sliced shards: the window fill is the one place that assembles a pixel's full C_in
         # from its per-core channel slices (the row gather), so the sharded path is always R1.
-        plan = _solve(g, "window", num_cores, budget, has_bias, tiles, fidelity_phases, fp32_dest, num_banks)
+        # TILE input (R12): pixels exist only after the on-device untilize, which feeds the window.
+        plan = _solve(g, "window", num_cores, budget, has_bias, fm, fidelity_phases, num_banks)
         if plan is None:
-            raise RuntimeError("conv2d_nhwc: no window block extents fit the L1 budget (sharded input)")
+            raise RuntimeError("conv2d_nhwc: no window block extents fit the L1 budget (sharded / TILE input)")
         return plan
     if overlap and forced != "direct":
-        t_act, t_w, t_p, t_out = tiles
         min_bw = min(g.W_out, 32)
-        min_fp = _l1_total(
-            g, "window", 1, min_bw, 1, min(g.K_band_tiles, 4), has_bias, t_act, t_w, t_p, t_out, num_banks
-        )
+        min_fp = _l1_total(g, "window", 1, min_bw, 1, min(g.K_band_tiles, 4), has_bias, fm, num_banks)
         if min_fp <= budget:
-            plan = _solve(g, "window", num_cores, budget, has_bias, tiles, fidelity_phases, fp32_dest, num_banks)
+            plan = _solve(g, "window", num_cores, budget, has_bias, fm, fidelity_phases, num_banks)
             if plan is not None:
                 return plan
-    plan = _solve(g, "direct", num_cores, budget, has_bias, tiles, fidelity_phases, fp32_dest, num_banks)
+    plan = _solve(g, "direct", num_cores, budget, has_bias, fm, fidelity_phases, num_banks)
     if plan is None:
         raise RuntimeError("conv2d_nhwc: no block extents fit the L1 budget")
     return plan
@@ -350,14 +403,27 @@ def _partials_dtype(fp32_dest):
     return ttnn.float32 if fp32_dest else ttnn.bfloat16
 
 
-def create_program_descriptor(g, input_tensor, weight_tensor, bias_tensor, output_tensor, compute_cfg):
+def create_program_descriptor(g, input_tensor, weight_tensor, bias_tensor, output_tensor, compute_cfg, fuse_relu=False):
     device = input_tensor.device()
     has_bias = 1 if bias_tensor is not None else 0
     fp32_dest = bool(compute_cfg.fp32_dest_acc_en)
-    act_dtype, w_dtype, out_dtype = input_tensor.dtype, weight_tensor.dtype, output_tensor.dtype
+    in_dtype, w_dtype, out_dtype = input_tensor.dtype, weight_tensor.dtype, output_tensor.dtype
+    act_dtype = window_dtype(in_dtype)  # window / panels / im2col tiles (block-float -> bf16)
     p_dtype = _partials_dtype(fp32_dest)
+    out_tiled = output_tensor.layout == ttnn.TILE_LAYOUT
     t_act, t_w, t_p, t_out = (ttnn.tile_size(d) for d in (act_dtype, w_dtype, p_dtype, out_dtype))
-    e_out = output_tensor.element_size()
+    e_out = 0 if out_tiled else output_tensor.element_size()
+    fm = Formats(
+        t_act=t_act,
+        t_w=t_w,
+        t_p=t_p,
+        t_out=t_out,
+        t_in=ttnn.tile_size(in_dtype) if g.tiled else 0,
+        in_tiled=g.tiled,
+        out_tiled=out_tiled,
+        fp32_dest=fp32_dest,
+        in_ct_block=_in_ct_block(g) if g.tiled else 1,
+    )
 
     grid = device.compute_with_storage_grid_size()
     num_cores_avail = grid.x * grid.y
@@ -369,14 +435,16 @@ def create_program_descriptor(g, input_tensor, weight_tensor, bias_tensor, outpu
         num_cores_avail,
         budget,
         has_bias,
-        (t_act, t_w, t_p, t_out),
+        fm,
         _FIDELITY_PHASES[compute_cfg.math_fidelity],
-        fp32_dest,
         num_banks,
     )
     staging_px = _staging_px(g, num_banks)
     shard = _shard_map(g, input_tensor)
-    in_page_bytes = shard.page_bytes if g.sharded else _in_page_bytes(g)
+    if g.tiled:
+        in_page_bytes = fm.t_in
+    else:
+        in_page_bytes = shard.page_bytes if g.sharded else _in_page_bytes(g)
     assert in_page_bytes == input_tensor.buffer_aligned_page_size()
 
     # --- derived (§Extent selection step 4) ---------------------------------
@@ -415,10 +483,10 @@ def create_program_descriptor(g, input_tensor, weight_tensor, bias_tensor, outpu
         CB_MATMUL_PARTIALS: p_dtype,
         CB_OUTPUT_ROWS: out_dtype,
         CB_WINDOW_STAGING: act_dtype,
+        CB_INPUT_TILES: in_dtype,
+        CB_INPUT_ROWS: act_dtype,
     }
-    layout = _cb_layout(
-        g, plan.regime, plan.block_h_out, plan.block_w_out, bn, bk, has_bias, t_act, t_w, t_p, t_out, num_banks
-    )
+    layout = _cb_layout(g, plan.regime, plan.block_h_out, plan.block_w_out, bn, bk, has_bias, fm, num_banks)
     assert sum(p * n for p, n in layout.values()) == plan.l1_bytes
     cbs = [
         ttnn.CBDescriptor(
@@ -500,6 +568,19 @@ def create_program_descriptor(g, input_tensor, weight_tensor, bias_tensor, outpu
         packer_l1_acc=PACKER_L1_ACC,
         out_subblock_h=sb_h,
         out_subblock_w=sb_w,
+        # R2 layout / dtype / activation surface
+        cb_input_tiles=CB_INPUT_TILES,
+        cb_input_rows=CB_INPUT_ROWS,
+        in_tiled=1 if g.tiled else 0,
+        in_wt=_cdiv(g.W, 32),
+        in_ct=_cdiv(g.C_in, 32),
+        in_ct_block=fm.in_ct_block,
+        in_tile_bytes=fm.t_in,
+        out_tiled=1 if out_tiled else 0,
+        row_pitch=_cdiv(plan.block_w_out, 32) * 32 if out_tiled else 0,
+        out_wt=_cdiv(g.W_out, 32),
+        out_ct=_cdiv(g.C_out, 32),
+        fuse_relu=1 if fuse_relu else 0,
     )
     named = list(common.items())
 
@@ -523,7 +604,7 @@ def create_program_descriptor(g, input_tensor, weight_tensor, bias_tensor, outpu
         own_row, own_slice = shard.own.get((core.x, core.y), (NO_SHARD, NO_SHARD))
         reader_rt[core.x][core.y] = [in_addr, w_addr, b_addr, first, count, own_row, own_slice]
         writer_rt[core.x][core.y] = [out_addr, first, count]
-        compute_rt[core.x][core.y] = [count]
+        compute_rt[core.x][core.y] = [count, first]
 
     cfg = ttnn.ComputeConfigDescriptor()
     cfg.math_fidelity = compute_cfg.math_fidelity

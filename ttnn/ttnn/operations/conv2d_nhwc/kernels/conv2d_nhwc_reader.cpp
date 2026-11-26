@@ -30,6 +30,7 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/debug/assert.h"
+#include "ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_common.hpp"
 
 namespace {
 
@@ -90,7 +91,25 @@ constexpr bool is_sharded = get_named_compile_time_arg_val("is_sharded") != 0;
 constexpr uint32_t shard_px = get_named_compile_time_arg_val("shard_px");
 constexpr uint32_t shard_ch = get_named_compile_time_arg_val("shard_ch");
 constexpr uint32_t num_slices = get_named_compile_time_arg_val("num_slices");
+// TILE-layout input (R12): the window fill reads band tiles (in_ct_block wide) per in-image window
+// row and 32-column input tile-row into cb_input_tiles; compute untilizes them into cb_input_rows
+// (window format), and the fill places their pixels into the window slots. For a TILE shard,
+// shard_px / shard_ch are the shard's tile rows / tile columns.
+constexpr bool in_tiled = get_named_compile_time_arg_val("in_tiled") != 0;
+constexpr uint32_t cb_input_tiles = get_named_compile_time_arg_val("cb_input_tiles");
+constexpr uint32_t cb_input_rows = get_named_compile_time_arg_val("cb_input_rows");
+constexpr uint32_t in_wt = get_named_compile_time_arg_val("in_wt");
+constexpr uint32_t in_ct = get_named_compile_time_arg_val("in_ct");
+constexpr uint32_t in_ct_block = get_named_compile_time_arg_val("in_ct_block");
+constexpr uint32_t in_tile_bytes = get_named_compile_time_arg_val("in_tile_bytes");
+// Output-pixel -> matmul-row map: 0 = flat (row pitch valid_w); else every block row starts a new
+// group of row_pitch matmul rows (TILE output: one output tile-row per matmul tile-row).
+constexpr uint32_t row_pitch = get_named_compile_time_arg_val("row_pitch");
+constexpr uint32_t rows_row_bytes = in_ct_block * 32 * e_act;  // one untilized pixel row
+// One band covers every input channel tile: an untilized row is exactly one window slot.
+constexpr bool whole_row_copy = in_tiled && num_bands == 1 && rows_row_bytes == tap_stride * e_act;
 static_assert(!is_sharded || is_window, "sharded input is gathered through the R1 window");
+static_assert(!in_tiled || is_window, "TILE input is gathered through the R1 window");
 
 constexpr uint32_t num_main_k_blocks = num_tap_groups * chunks_per_tap;
 static_assert(!is_window || num_dram_banks_host == NUM_DRAM_BANKS, "host/device DRAM bank count mismatch");
@@ -122,23 +141,6 @@ FORCE_INLINE void zero_l1(uint32_t dst, uint32_t bytes) {
 }
 
 FORCE_INLINE uint32_t band_lead(uint32_t band) { return ((band * band_cin * e_act) % gather_align) / e_act; }
-
-struct MBlock {
-    uint32_t n, h0, w0, valid_h, valid_w;
-};
-
-FORCE_INLINE MBlock decode_m_block(uint32_t m_block) {
-    const uint32_t h_blk = m_block % num_h_blks;
-    const uint32_t rest = m_block / num_h_blks;
-    const uint32_t w_blk = rest % num_w_blks;
-    MBlock mb;
-    mb.n = rest / num_w_blks;
-    mb.h0 = h_blk * block_h_out;
-    mb.w0 = w_blk * block_w_out;
-    mb.valid_h = (out_h - mb.h0) < block_h_out ? (out_h - mb.h0) : block_h_out;
-    mb.valid_w = (out_w - mb.w0) < block_w_out ? (out_w - mb.w0) : block_w_out;
-    return mb;
-}
 
 }  // namespace
 
@@ -210,8 +212,11 @@ void kernel_main() {
         const uint32_t mb_band = unit / num_n_blocks;
         const uint32_t band = mb_band % num_bands;
         const uint32_t m_block = mb_band / num_bands;
-        const MBlock mb = decode_m_block(m_block);
-        const uint32_t valid_px = mb.valid_h * mb.valid_w;
+        const conv2d_nhwc::MBlock mb = conv2d_nhwc::decode_m_block(m_block);
+        // Matmul rows per block row: valid_w (flat) or the fixed row_pitch (TILE output). Rows
+        // [valid_w, pitch) of a block row are padding positions no output pixel maps to.
+        const uint32_t pitch = row_pitch != 0 ? row_pitch : mb.valid_w;
+        const uint32_t valid_px = mb.valid_h * pitch;
         const uint32_t lead = band_lead(band);
         const uint32_t c_lo = band * band_cin;
         const uint32_t vcin = (c_in - c_lo) < band_cin ? (c_in - c_lo) : band_cin;
@@ -259,18 +264,48 @@ void kernel_main() {
             // ---- fill_window_block (R1): once per (m_block, band) change -----------------------
             if constexpr (is_window) {
                 if (kb == 0 && (m_block != cached_m_block || band != cached_band)) {
-                    const uint32_t need_rows = (mb.valid_h - 1) * s_h + (k_h - 1) * d_h + 1;
-                    const uint32_t need_cols = (mb.valid_w - 1) * s_w + (k_w - 1) * d_w + 1;
-                    // Bank-run fill: in a DRAM-interleaved RM tensor pages p, p+B, p+2B, ... (B = DRAM banks)
-                    // are contiguous in one bank, so each window-row segment of window_staging_px sticks
-                    // is fetched with B bank-run reads (instead of one small read per stick) into a
-                    // double-buffered staging area, then placed into the slots with local L1 copies.
-                    const uint32_t c_a = iw_base < 0 ? static_cast<uint32_t>(-iw_base) : 0;
-                    const int32_t c_b_s = static_cast<int32_t>(img_w) - iw_base;
-                    uint32_t c_b = c_b_s < 0 ? 0 : static_cast<uint32_t>(c_b_s);
-                    if (c_b > need_cols) {
-                        c_b = need_cols;
-                    }
+                    const conv2d_nhwc::FillExtent fx = conv2d_nhwc::fill_extent(mb);
+                    const uint32_t need_rows = fx.need_rows;
+                    const uint32_t need_cols = fx.need_cols;
+                    const uint32_t c_a = fx.c_a;
+                    const uint32_t c_b = fx.c_b;
+                    // RM interleaved: bank-run fill. In a DRAM-interleaved RM tensor pages p, p+B, p+2B, ...
+                    // (B = DRAM banks) are contiguous in one bank, so each window-row segment of
+                    // window_staging_px sticks is fetched with B bank-run reads (instead of one small read
+                    // per stick) into a double-buffered staging area, then placed into the slots with
+                    // local L1 copies.
+                    // TILE input: per in-image row and input tile-row wt, the band's in_ct_block tiles go
+                    // to compute for untilize (one block ahead), and the untilized rows of the previous
+                    // block are placed into the slots meanwhile.
+                    [[maybe_unused]] const conv2d_nhwc::FillTiles ft = conv2d_nhwc::fill_tiles(fx);
+                    [[maybe_unused]] const uint32_t ct0 = c_lo / 32;
+                    [[maybe_unused]] bool pend = false;
+                    [[maybe_unused]] uint32_t pend_slot_row = 0, pend_wt = 0;
+                    [[maybe_unused]] auto place_rows = [&](uint32_t slot_row, uint32_t wt) {
+                        cb_wait_front(cb_input_rows, in_ct_block);
+                        const uint32_t rows_base = get_read_ptr(cb_input_rows);
+                        const int32_t t0 = static_cast<int32_t>(wt * 32);
+                        const int32_t a = fx.iw_base + static_cast<int32_t>(c_a);
+                        const int32_t b = fx.iw_base + static_cast<int32_t>(c_b);
+                        const int32_t p_lo = t0 > a ? t0 : a;
+                        const int32_t p_hi = (t0 + 32) < b ? (t0 + 32) : b;
+                        const uint32_t dst0 = slot_row + static_cast<uint32_t>(p_lo - fx.iw_base) * slot_bytes;
+                        const uint32_t src0 = rows_base + static_cast<uint32_t>(p_lo - t0) * rows_row_bytes;
+                        if constexpr (whole_row_copy) {
+                            noc_async_read(
+                                get_noc_addr(src0), dst0, static_cast<uint32_t>(p_hi - p_lo) * rows_row_bytes);
+                        } else {
+                            for (int32_t p = p_lo; p < p_hi; ++p) {
+                                const uint32_t k = static_cast<uint32_t>(p - p_lo);
+                                noc_async_read(
+                                    get_noc_addr(src0 + k * rows_row_bytes + (c_lo - ct0 * 32) * e_act),
+                                    dst0 + k * slot_bytes + lead * e_act,
+                                    vcin * e_act);
+                            }
+                        }
+                        noc_async_read_barrier();
+                        cb_pop_front(cb_input_rows, in_ct_block);
+                    };
                     for (uint32_t r = 0; r < need_rows; ++r) {
                         const int32_t ih = ih_base + static_cast<int32_t>(r);
                         const bool row_in = ih >= 0 && ih < static_cast<int32_t>(img_h) && c_a < c_b;
@@ -282,6 +317,40 @@ void kernel_main() {
                             }
                         }
                         if (!row_in) {
+                            continue;
+                        }
+                        if constexpr (in_tiled) {
+                            const uint32_t tr_row = (mb.n * img_h + static_cast<uint32_t>(ih)) * in_wt;
+                            for (uint32_t wt = ft.wt_lo; wt <= ft.wt_hi; ++wt) {
+                                const uint32_t tr = tr_row + wt;
+                                cb_reserve_back(cb_input_tiles, in_ct_block);
+                                const uint32_t tiles_dst = get_write_ptr(cb_input_tiles);
+                                for (uint32_t i = 0; i < in_ct_block; ++i) {
+                                    const uint32_t ct = (ct0 + i) < in_ct ? (ct0 + i) : (in_ct - 1);
+                                    uint64_t src;
+                                    if constexpr (is_sharded) {
+                                        const uint32_t sh_row = tr / shard_px;
+                                        const uint32_t sh_col = ct / shard_ch;
+                                        src = (sh_row == own_shard_row && sh_col == own_slice)
+                                                  ? get_noc_addr(
+                                                        shard_base + ((tr - sh_row * shard_px) * shard_ch +
+                                                                      (ct - sh_col * shard_ch)) *
+                                                                         in_tile_bytes)
+                                                  : in_acc.get_noc_addr(tr * in_ct + ct);
+                                    } else {
+                                        src = in_acc.get_noc_addr(tr * in_ct + ct);
+                                    }
+                                    noc_async_read(src, tiles_dst + i * in_tile_bytes, in_tile_bytes);
+                                }
+                                noc_async_read_barrier();
+                                cb_push_back(cb_input_tiles, in_ct_block);
+                                if (pend) {
+                                    place_rows(pend_slot_row, pend_wt);
+                                }
+                                pend = true;
+                                pend_slot_row = slot_row;
+                                pend_wt = wt;
+                            }
                             continue;
                         }
                         const uint32_t row_page = img_page0 + static_cast<uint32_t>(ih) * img_w;
@@ -359,6 +428,11 @@ void kernel_main() {
                             }
                         }
                     }
+                    if constexpr (in_tiled) {
+                        if (pend) {
+                            place_rows(pend_slot_row, pend_wt);
+                        }
+                    }
                     // One barrier for the whole fill: every window read lands before the first gather
                     // copy reads a slot.
                     noc_async_read_barrier();
@@ -388,8 +462,13 @@ void kernel_main() {
                         const uint32_t chunk_off = chunk * k_block_chunk_tiles * 32 * e_act;
                         const uint32_t copy_bytes = real_chunk * 32 * e_act;
                         uint32_t q = q0;
-                        uint32_t r = q / mb.valid_w;
-                        uint32_t c = q - r * mb.valid_w;
+                        uint32_t r = q / pitch;
+                        uint32_t c = q - r * pitch;
+                        if (c >= mb.valid_w) {  // tile-row starts in a block row's padding
+                            q += pitch - c;
+                            c = 0;
+                            ++r;
+                        }
                         while (q < q1) {
                             const uint32_t dst = panel + (q - q0) * panel_row_bytes;
                             if constexpr (is_window) {
@@ -432,6 +511,7 @@ void kernel_main() {
                                 ++c;
                             }
                             if (c == mb.valid_w) {
+                                q += pitch - mb.valid_w;  // skip the row's padding (0 when flat)
                                 c = 0;
                                 ++r;
                             }

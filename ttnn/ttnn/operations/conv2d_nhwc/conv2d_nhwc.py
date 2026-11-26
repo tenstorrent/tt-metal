@@ -100,15 +100,16 @@ INPUT_TAGGERS = {
 
 
 # ---------------------------------------------------------------------------
-# 2. SUPPORTED — Phase 0 (R1 window cache + R2 direct gather, DRAM interleaved, RM)
+# 2. SUPPORTED — R1 window cache + R2 direct gather; DRAM interleaved / BLOCK / WIDTH shards;
+#    RM or TILE (R12) activations and outputs; float / block-float dtypes; fused ReLU
 # ---------------------------------------------------------------------------
 
 SUPPORTED = {
-    "dtype": [ttnn.float32, ttnn.bfloat16],
-    "weight_dtype": [ttnn.float32, ttnn.bfloat16],
-    "output_dtype": [ttnn.float32, ttnn.bfloat16],
-    "layout": [ttnn.ROW_MAJOR_LAYOUT],
-    "output_layout": [ttnn.ROW_MAJOR_LAYOUT],
+    "dtype": [ttnn.float32, ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b],
+    "weight_dtype": [ttnn.float32, ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b],
+    "output_dtype": [ttnn.float32, ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b],
+    "layout": [ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT],
+    "output_layout": [ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT],
     "memory_layout": [
         ttnn.TensorMemoryLayout.INTERLEAVED,
         ttnn.TensorMemoryLayout.BLOCK_SHARDED,
@@ -117,7 +118,7 @@ SUPPORTED = {
     "fp32_dest_acc_en": [True, False],
     "bias_mode": ["with_bias", "no_bias"],
     "padding_mode": ["zeros"],
-    "activation": ["none"],
+    "activation": ["none", "relu"],
     "channel_alignment": ["tile_aligned", "c_in_unaligned", "c_out_unaligned", "both_unaligned"],
     "kernel_mode": ["pointwise", "patchify", "windowed"],
     "stride_mode": ["unit", "strided", "asymmetric"],
@@ -219,6 +220,12 @@ def validate(
     geom = _geometry_tuple(input_tensor.shape, out_channels, kernel_size, stride, padding, dilation, groups)
     _tag(axes, geom)
     _check_axes(axes)
+    for dt, lay, what in (
+        (axes["dtype"], axes["layout"], "activation"),
+        (axes["output_dtype"], axes["output_layout"], "output"),
+    ):
+        if dt in _BLOCK_FLOAT and lay != ttnn.TILE_LAYOUT:
+            raise UnsupportedAxisValue(f"conv2d_nhwc: block-float {what} dtype {dt} requires TILE layout")
     mem = input_tensor.memory_config()
     if mem.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED:
         if mem.buffer_type != ttnn.BufferType.DRAM:
@@ -262,6 +269,13 @@ def _validate_prepare(
 # ---------------------------------------------------------------------------
 
 _ELEM_BYTES = {ttnn.float32: 4, ttnn.bfloat16: 2}
+_BLOCK_FLOAT = (ttnn.bfloat8_b, ttnn.bfloat4_b)
+
+
+def window_dtype(input_dtype):
+    """Format of the RM activation window / im2col panels: block-float activations (TILE only)
+    are untilized to bfloat16 — they have no row-major form."""
+    return ttnn.bfloat16 if input_dtype in _BLOCK_FLOAT else input_dtype
 
 
 @dataclass(frozen=True)
@@ -299,10 +313,20 @@ class ConvGeometry:
     K_band_tiles: int
     N_band_tiles: int
     sharded: bool  # activation lives in L1 shards (BLOCK / WIDTH): gather from shards, not DRAM
+    tiled: bool  # TILE-layout activation (R12): the window is filled from untilized input tiles
 
 
 def conv_geometry(
-    input_shape, out_channels, kernel_size, stride, padding, dilation, groups, input_dtype, input_memory_config
+    input_shape,
+    out_channels,
+    kernel_size,
+    stride,
+    padding,
+    dilation,
+    groups,
+    input_dtype,
+    input_memory_config,
+    input_layout=ttnn.ROW_MAJOR_LAYOUT,
 ):
     N, H, W, C_in = (int(d) for d in input_shape)
     C_out = int(out_channels)
@@ -319,14 +343,20 @@ def conv_geometry(
     W_out = (W + pl + pr - d_w * (kW - 1) - 1) // s_w + 1
     if H_out < 1 or W_out < 1:
         raise ValueError(f"conv2d_nhwc: empty output ({H_out}x{W_out})")
-    if input_dtype not in _ELEM_BYTES:
+    tiled = input_layout == ttnn.TILE_LAYOUT
+    win_dtype = window_dtype(input_dtype)
+    if win_dtype not in _ELEM_BYTES:
         raise UnsupportedAxisValue(f"conv2d_nhwc: activation dtype {input_dtype} not supported")
-    e_act = _ELEM_BYTES[input_dtype]
-    if input_memory_config.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED and (
-        input_memory_config.buffer_type == ttnn.BufferType.DRAM
+    e_act = _ELEM_BYTES[win_dtype]  # window / panel element size
+    if (
+        not tiled
+        and input_memory_config.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
+        and input_memory_config.buffer_type == ttnn.BufferType.DRAM
     ):
+        # RM sticks are NoC-copied from DRAM into the window: DRAM alignment congruence.
         gather_align = ttnn.get_dram_alignment()
     else:
+        # L1 sources (shards, or the untilized rows of a TILE input): L1 alignment congruence.
         gather_align = ttnn.get_l1_alignment()
     Cin_g, Cout_g = C_in // G, C_out // G
     groups_per_band = 1 if G == 1 else min(G, 32 // math.gcd(Cout_g, 32))
@@ -371,6 +401,7 @@ def conv_geometry(
         K_band_tiles=num_taps * tap_tiles,
         N_band_tiles=-(-band_cout // 32),
         sharded=input_memory_config.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED,
+        tiled=tiled,
     )
 
 
@@ -412,7 +443,16 @@ def prepare_conv2d_weights(
         with_bias=False,
     )
     g = conv_geometry(
-        input_shape, C_out, kernel_size, stride, padding, dilation, groups, input_dtype, input_memory_config
+        input_shape,
+        C_out,
+        kernel_size,
+        stride,
+        padding,
+        dilation,
+        groups,
+        input_dtype,
+        input_memory_config,
+        input_layout,
     )
     if tuple(torch_weight.shape) != (C_out, g.Cin_g, g.kH, g.kW):
         raise ValueError(
@@ -473,7 +513,16 @@ def prepare_conv2d_bias(
         with_bias=True,
     )
     g = conv_geometry(
-        input_shape, C_out, kernel_size, stride, padding, dilation, groups, input_dtype, input_memory_config
+        input_shape,
+        C_out,
+        kernel_size,
+        stride,
+        padding,
+        dilation,
+        groups,
+        input_dtype,
+        input_memory_config,
+        input_layout,
     )
     N_cols = g.N_band_tiles * 32
     mat = torch.zeros(1, 1, 32, g.num_bands * N_cols, dtype=torch.float32)
@@ -530,6 +579,7 @@ def conv2d_nhwc(
 
     cfg = compute_kernel_config if compute_kernel_config is not None else default_compute_kernel_config()
     out_dtype = output_dtype if output_dtype is not None else input_tensor.dtype
+    out_layout = output_layout if output_layout is not None else input_tensor.layout
 
     g = conv_geometry(
         input_tensor.shape,
@@ -541,6 +591,7 @@ def conv2d_nhwc(
         groups,
         input_tensor.dtype,
         input_tensor.memory_config(),
+        input_tensor.layout,
     )
     exp_w = [1, 1, g.num_bands * g.K_band_tiles * 32, g.N_band_tiles * 32]
     if list(weight_tensor.padded_shape) != exp_w:
@@ -559,8 +610,9 @@ def conv2d_nhwc(
     device = input_tensor.device()
     out_mem = memory_config if memory_config is not None else ttnn.DRAM_MEMORY_CONFIG
     output_tensor = ttnn.allocate_tensor_on_device(
-        ttnn.Shape([g.N, g.H_out, g.W_out, g.C_out]), out_dtype, ttnn.ROW_MAJOR_LAYOUT, device, out_mem
+        ttnn.Shape([g.N, g.H_out, g.W_out, g.C_out]), out_dtype, out_layout, device, out_mem
     )
-    desc = create_program_descriptor(g, input_tensor, weight_tensor, bias, output_tensor, cfg)
+    fuse_relu = activation is not None and str(activation).lower() == "relu"
+    desc = create_program_descriptor(g, input_tensor, weight_tensor, bias, output_tensor, cfg, fuse_relu)
     io = [input_tensor, weight_tensor] + ([bias] if bias is not None else []) + [output_tensor]
     return ttnn.generic_op(io, desc)

@@ -13,6 +13,12 @@
 // than the image -> pixel runs per output row, or a ragged n-block whose valid bytes are narrower
 // than the CB row stride) the helper's consecutive-page / derived-width contract does not hold and
 // the run writer below is used (op_design.md "Helpers considered and rejected").
+//
+// TILE output (out_tiled): compute packs the block TileRowMajor in the output format. With the
+// row-pitch map (row_pitch = tiles_per_row * 32 matmul rows per block row) matmul tile-row mt is
+// output tile-row (n, h0 + mt / tiles_per_row, w0 / 32 + mt % tiles_per_row); its block_n_tiles
+// tiles are the output tiles of channel tiles co0 / 32 + nl (bands are 32-channel aligned whenever
+// there is more than one). Padding tile-rows / channel tiles are popped unwritten.
 
 #include <cstdint>
 
@@ -36,6 +42,15 @@ constexpr uint32_t num_w_blks = get_named_compile_time_arg_val("num_w_blks");
 constexpr uint32_t num_bands = get_named_compile_time_arg_val("num_bands");
 constexpr uint32_t num_n_blocks = get_named_compile_time_arg_val("num_n_blocks");
 
+constexpr bool out_tiled = get_named_compile_time_arg_val("out_tiled") != 0;
+constexpr uint32_t row_pitch = get_named_compile_time_arg_val("row_pitch");
+constexpr uint32_t out_wt = get_named_compile_time_arg_val("out_wt");
+constexpr uint32_t out_ct = get_named_compile_time_arg_val("out_ct");
+constexpr uint32_t n_band_tiles = get_named_compile_time_arg_val("n_band_tiles");
+constexpr uint32_t out_tile_bytes = get_named_compile_time_arg_val("out_tile_bytes");
+constexpr uint32_t tiles_per_row = row_pitch / 32;
+static_assert(!out_tiled || (row_pitch % 32 == 0 && row_pitch > 0), "TILE output needs the row-pitch map");
+
 constexpr uint32_t row_stride_bytes = block_n_tiles * 32 * e_out;  // one untilized pixel row in the CB
 constexpr bool contiguous_pixels = block_w_out == out_w;
 
@@ -48,6 +63,7 @@ void kernel_main() {
 
     constexpr auto out_args = TensorAccessorArgs<0>();
     const auto out_acc = TensorAccessor(out_args, out_addr);
+    constexpr uint32_t out_page_bytes = out_tiled ? out_tile_bytes : 0;
 
     for (uint32_t u = 0; u < num_units; ++u) {
         const uint32_t unit = first_unit + u;
@@ -74,6 +90,30 @@ void kernel_main() {
         }
         if (c_out - co0 < valid_ch) {
             valid_ch = c_out - co0;
+        }
+        if constexpr (out_tiled) {
+            const uint32_t ct_base = co0 / 32;
+            const uint32_t nt_base = n_block * block_n_tiles;
+            for (uint32_t mt = 0; mt < block_m_tiles; ++mt) {
+                cb_wait_front(cb_output_rows, block_n_tiles);
+                const uint32_t r = mt / tiles_per_row;
+                const uint32_t wl = mt - r * tiles_per_row;
+                if (r < valid_h && wl * 32 < valid_w) {
+                    const uint32_t tr = (n * out_h + h0 + r) * out_wt + w0 / 32 + wl;
+                    const uint32_t l1 = get_read_ptr(cb_output_rows);
+                    for (uint32_t nl = 0; nl < block_n_tiles; ++nl) {
+                        const uint32_t ct = ct_base + nl;
+                        if (ct >= out_ct || nt_base + nl >= n_band_tiles) {
+                            break;
+                        }
+                        noc_async_write(
+                            l1 + nl * out_page_bytes, out_acc.get_noc_addr(tr * out_ct + ct), out_page_bytes);
+                    }
+                    noc_async_writes_flushed();
+                }
+                cb_pop_front(cb_output_rows, block_n_tiles);
+            }
+            continue;
         }
         const uint32_t valid_bytes = valid_ch * e_out;
         const uint32_t pix_page0 = (n * out_h + h0) * out_w + w0;
