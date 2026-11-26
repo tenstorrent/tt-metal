@@ -137,6 +137,7 @@ class HYV4EngineForCausalLM:
         self._onehot_said, self._split = False, False
         # verify blocks: rows of the widest block (1: the model has no drafts)
         self.max_block = int(getattr(model, "max_block", 1))
+        self._cap = self.max_block - 1  # drafts a conversation: the model's, cut to the launch's K at the first proposal
         self._start = [None] * self.rows  # per slot: the request's first decode position (the drafter's first entry)
         self._kept = [None] * self.rows  # per slot: (position of the last committed token, its id, the drafts behind it)
         self._extra, self._dealt = {}, None  # row -> the rows dealt to its blocks; the live rows they were dealt for
@@ -349,9 +350,9 @@ class HYV4EngineForCausalLM:
         self._extra = {row: [] for row in live}
         order = live[self._turn % len(live) :] + live[: self._turn % len(live)]
         self._turn += 1
-        while free and any(len(self._extra[row]) < self.max_block - 1 for row in live):
+        while free and any(len(self._extra[row]) < self._cap for row in live):
             for row in order:
-                if free and len(self._extra[row]) < self.max_block - 1:
+                if free and len(self._extra[row]) < self._cap:
                     self._extra[row].append(free.pop(0))
         self._dealt = list(live)
 
@@ -382,7 +383,7 @@ class HYV4EngineForCausalLM:
             if len(mine) > room:
                 self.count["drafts_cut"] += len(mine) - room
                 mine = mine[:room]
-            want = max(min(len(self._extra[row]), self.max_block - 1, len(frames) * FRAME - 2 - position - len(mine)), 0)
+            want = max(min(len(self._extra[row]), self._cap, len(frames) * FRAME - 2 - position - len(mine)), 0)
             start = self._start[row] if self._start[row] is not None else position
             blocks.append(Block((row, *self._extra[row][: len(mine)]), token, position, mine, want, start))
         t0 = time.perf_counter()
@@ -426,6 +427,8 @@ class HYV4EngineForCausalLM:
         from vllm_tt_plugin.spec_decode import PLACEHOLDER_TOKEN_ID, DraftOutput
 
         B, K = int(committed_tokens.shape[0]), int(num_drafts)
+        if min(self.max_block - 1, K) != self._cap:  # (the launch's K: no row is dealt for a draft nobody takes)
+            self._cap, self._dealt = min(self.max_block - 1, K), None
         ids = torch.full((B, K), PLACEHOLDER_TOKEN_ID, dtype=torch.int32)
         valid = torch.zeros(B, dtype=torch.int32)
         counts = _ints(accepted_counts, B)
