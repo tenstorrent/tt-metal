@@ -184,7 +184,8 @@ class DecodeModel:
         mtp: the checkpoint's MTP layer beside the backbone, as one more layer of the same Stack ("The draft pass"
         below; needs tables=True). The latent store then has layers + 1 layer slots (the layer's cache is slot
         ``layers``; a store handed in must have them). Off: this model as it was, program for program.
-        mtp_streams: where the MTP layer's expert streams are (fused/mtp/weights.py; default $HY4_MTP_STREAMS).
+        mtp_streams: where the MTP layer's expert streams are (fused/mtp/weights.py; default $HY4_MTP_STREAMS; with
+        expert_order="shared" its shared-order files: default $HY4_MTP_SHARED_STREAMS).
         feed: the pass's per-row inputs are made on the device (ends_fused.py StepInputs / StepFeed,
         kernels/step_in.cpp in the IN program): the rows' positions, contexts and RoPE tiles from a step page each
         chip keeps and advances itself, the ids from the HEAD's ``ids_out`` of the pass before unless the host
@@ -310,8 +311,12 @@ class DecodeModel:
         self.draft_programs = self.draft_trace = self.draft_block = None
         self.draft_passes = 0
         self.draft_steps = []  # set_draft_input(steps=): per draft step its tensors and programs
-        self.draft_ranges, self.draft_starts = False, None  # set_draft_input(ranges=): the starts page
-        self._starts = [0] * ROWS  # set_draft_starts
+        self.draft_ranges, self.draft_starts_page = False, None  # set_draft_input(ranges=): the starts page
+        self.draft_chain, self.draft_idle = "last", None  # set_draft_input(chain=)
+        # draft_start[r]: the first position of row r's conversation the MTP layer has an entry for (set_draft_starts,
+        # or assigned by the caller: the next pass takes it); _starts_page: what the chips' starts page holds
+        self.draft_start = [0] * ROWS
+        self._starts_page, self.starts_writes = [0] * ROWS, 0
         self._step_rows = None
         self._step_live = []  # per draft step the rows that run it in the next pass (set_step_rows)
         # (seconds the host spent in each part of a host-fed draft pass: what has to move to the device)
@@ -431,8 +436,18 @@ class DecodeModel:
         sites = self.mtp_sites()
         attention, _, sink = MW.attention_weights()
         weight, bias = MW.router()
-        root = self.mtp_streams or os.environ.get(MW.STREAMS_ENV, MW.DEFAULT_STREAMS)
-        assert self.expert_order == "present", "the MTP layer's experts are in the present order only"
+        if self.expert_order == "present":
+            root = self.mtp_streams or os.environ.get(MW.STREAMS_ENV, MW.DEFAULT_STREAMS)
+            streams = MW.load_experts(self.mesh, self.mlp_split, root)
+        else:
+            # expert_order="shared": a Stack with shared layers compiles EVERY MoE layer for the shared order, so the
+            # MTP layer's own streams are its shared-order files (fused/moe prepare.py format 2 of layer 78:
+            # goal50/engine/r5/prepare_mtp_shared.py; mtp_streams or $HY4_MTP_SHARED_STREAMS)
+            from models.experimental.hy4_preview.fused.moe import shared as MS
+
+            assert self.mlp_split == MS.SPLIT, (self.mlp_split, MS.SPLIT)
+            root = self.mtp_streams or os.environ.get(MW.SHARED_STREAMS_ENV, MW.DEFAULT_SHARED_STREAMS)
+            streams = [MS.own_stream(self.mesh, MW.MTP_LAYER, kind, root=root) for kind in MS.KINDS]
         self.st.add_layer(
             self.layers,
             L.layer_weights(attention, None, None),
@@ -443,7 +458,7 @@ class DecodeModel:
             dense=False,
             router_weight=weight,
             router_bias=bias,
-            streams=MW.load_experts(self.mesh, self.mlp_split, root),
+            streams=streams,
         )
 
     @staticmethod
@@ -613,6 +628,8 @@ class DecodeModel:
         pos = [int(positions[r]) if active[r] else None for r in range(ROWS)]
         st = self.st
         self._pass = ([int(tokens[r]) if active[r] else None for r in range(ROWS)], pos)
+        if self.draft_block is not None and self.draft_ranges:
+            self._sync_starts()
         if self.feed is not None:
             if self._foreign:  # (the chips' pages and ids are not known to be what the host's copies say)
                 self.sin.held, self.feed.fed, self._foreign = None, [None] * ROWS, False
@@ -620,7 +637,8 @@ class DecodeModel:
                     rows, self._step_rows = self._step_rows, None
                     for step in self.draft_steps:
                         step["sin"].held = None
-                    self.set_step_rows(rows or {}, advance=self._advance)
+                    if self.draft_chain == "last":
+                        self._write_step_rows(rows or {}, advance=self._advance)
             advance = self._advance or [1] * ROWS
             if advance != self.sin.steps:
                 self.sin.write(pos, steps=advance)
@@ -641,6 +659,8 @@ class DecodeModel:
             cos, sin = rope_cos_sin(torch.tensor([0 if p is None else p for p in pos]), self.acfg)
             st.set_rope(*frames.rope_tables(cos, sin))
             st.set_contexts([0 if p is None else p + 1 for p in pos])
+        if self.draft_steps and self.draft_chain == "rows":  # (every live row runs the steps, i positions on)
+            self._write_step_rows({r: p for r, p in enumerate(pos) if p is not None}, self._advance)
         self._set_live_rows(active)
         return active
 
@@ -864,7 +884,7 @@ class DecodeModel:
     # Its input today comes from the host (draft_pass(x, ..): the block input computed from read_hidden()); its
     # selection is the table the backbone's last full-indexer layer left in the verify pass (every position up to
     # the row's own while the context fits the top-k), or a table the host writes (visible=).
-    def set_draft_input(self, block, steps: int = 0, ranges: bool = True) -> None:
+    def set_draft_input(self, block, steps: int = 0, ranges: bool = True, chain=None) -> None:
         """The draft pass INSIDE the pass (no host between the verify and the draft): ``block`` (fused/mtp
         block_input.py DeviceBlockInput) computes the layer's block input on the device from the HEAD's ids and the
         hidden the HEAD broadcast; behind it the MTP layer's P1 (with the post-mix of that input), P2, MLP and the
@@ -883,16 +903,33 @@ class DecodeModel:
         program runs (the pass's page in the fill, the step's own in a step), start = the first position the layer
         has an entry for (``set_draft_starts``: one page of 64 B a chip, written when a row is bound; 0 at first).
         No selection table is read or written then. False: the forms before (the fill reads the table the verify
-        pass's last full-indexer layer left; a step a table the host writes before every pass)."""
+        pass's last full-indexer layer left; a step a table the host writes before every pass).
+
+        chain: which rows run the draft steps, and what a step reads.
+          "rows" (the default with ranges): EVERY live row runs every step, so whichever row turns out to be its
+              block's anchor has drafts 2 .. behind its fill's draft. A step writes NOTHING to the layer's cache
+              (its P1 is built on a positions page that is idle for every row) and reads what its row's fill read:
+              the entries up to the row's own position in the verify pass (its P2 IS the fill's P2: the pass's
+              positions page), not the entries of the draft positions before it. Only its RoPE tiles are the
+              step's own (position + i). Host control (goal50/draft/NOTES.md, g50d_ctl_appendless): A_2 / A_3
+              1.579 / 2.144 against 1.585 / 2.171 with the reference's chain. No accept kernel, nothing stale in
+              the cache, nothing for the host to say per pass (the steps' rows are the pass's rows).
+          "last": only the rows ``set_step_rows`` names (a block's last row) run the steps, one position further a
+              step, appending the layer's entry there and reading up to it (the reference's chain): the chain is
+              the conversation's only when the block was accepted whole."""
         assert self.mtp and self.steps == 0 and self.programs is None and self.draft_passes == 0
         assert self.mtp_state.sel is None and 0 <= int(steps) <= len(block.step_projs), steps
         self.draft_block = block
         self.draft_ranges = bool(ranges)
+        self.draft_chain = chain or ("rows" if self.draft_ranges else "last")
+        assert self.draft_chain in ("rows", "last") and (self.draft_chain == "last" or self.draft_ranges), chain
         if self.draft_ranges:
-            self.draft_starts = self.st._set_of(self.mtp_state).page16([0] * ROWS, starts=True)
+            a = self.st._set_of(self.mtp_state)
+            self.draft_starts_page = a.page16([0] * ROWS, starts=True)
+            self.draft_idle = a.page16([IDLE] * ROWS + [0] * ROWS)  # (a positions page on which no row appends)
         self.draft_steps = [self._new_draft_step() for _ in range(int(steps))]
         if self.draft_steps:
-            self.set_step_rows({})
+            self._write_step_rows({})
 
     def _new_draft_step(self) -> dict:
         """A draft step's own tensors: what the MTP layer's P1 and P2 take from the pass's (positions, the RoPE tiles
@@ -929,13 +966,14 @@ class DecodeModel:
         return step
 
     @contextlib.contextmanager
-    def _as_step(self, step):
+    def _as_step(self, step, positions=None):
         """The MTP layer's program set with a draft step's tensors in place of the pass's: the AttnLayer takes
         ``positions``, ``cs`` and ``rope`` from its attributes whenever it writes them or builds a descriptor, the
         Stack the layer's selection table from the LayerState."""
         a, state = self.st._set_of(self.mtp_state), self.mtp_state
         keep = (a.rope, a.cs, a.positions, state.sel)
-        a.rope, a.cs, a.positions, state.sel = step["rope"], step["cs"], step["positions"], step["sel"]
+        a.rope, a.cs, state.sel = step["rope"], step["cs"], step["sel"]
+        a.positions = step["positions"] if positions is None else positions
         try:
             yield a
         finally:
@@ -954,8 +992,14 @@ class DecodeModel:
                       the same width behind an all-accepted one needs no write
           feed=False: the positions (64 B) and the RoPE tiles (2 x 1 KB of L1: host-written L1 a prefill pass's
                       restore would have to know).
-        Returns the seconds they took."""
+        Returns the seconds they took. chain="rows": nothing to say (every live row of a pass runs the steps: the
+        pass's own inputs name them): this call does nothing."""
         assert self.draft_steps, "set_draft_input(block, steps=1 or 2)"
+        if self.draft_chain == "rows":
+            return 0.0
+        return self._write_step_rows(rows, advance)
+
+    def _write_step_rows(self, rows: dict, advance=None) -> float:
         rows = {int(r): int(p) for r, p in rows.items()}
         same = rows == self._step_rows
         if same and (self.feed is None or not rows):
@@ -971,7 +1015,7 @@ class DecodeModel:
                 if self._bound is not None and self._bound[r] is not None:
                     limit = min(limit, len(self._bound[r]) * kv_frames.FRAME_TOKENS)
                 if q < limit:
-                    pos[r], visible[r] = q, (max(self._starts[r], q - self.cfg.topk + 1), q)
+                    pos[r], visible[r] = q, (max(int(self.draft_start[r]), q - self.cfg.topk + 1), q)
             if step["sin"] is not None:
                 if advance != step["sin"].steps or pos != step["sin"].held:
                     step["sin"].write([None if p == IDLE else p for p in pos], steps=advance)
@@ -991,28 +1035,41 @@ class DecodeModel:
     def set_draft_starts(self, starts) -> None:
         """starts[r]: the first position of row r's conversation the MTP layer has an entry for (0: its passes ran
         from the conversation's start; a prompt that came from the prefill stack: the first position a decode pass
-        ran). Rows of a block: the same value. When a row is bound (with set_tables); one host write of 64 B a chip
-        in the range form (the 8 values in words 8 .. 15 of the page), none in the table form (the host's tables
-        take it)."""
+        ran). Rows of a block: the same value. When a row is bound (with set_tables). The same as assigning
+        ``draft_start[r]``: the next pass takes the values (range form: one host write of 64 B a chip when a value
+        is not what the chips' page holds, the 8 values in words 8 .. 15; table form: the host's tables take them)."""
         starts = [int(v) for v in starts]
-        assert len(starts) == ROWS and all(0 <= v < self.max_positions for v in starts), starts
-        if starts == self._starts:
+        assert len(starts) == ROWS, starts
+        if starts != self.draft_start:
+            self.draft_start = starts
+            self._step_rows = None  # (the steps' tables of the table form hold the starts)
+
+    def _sync_starts(self) -> None:
+        """Before a pass: the chips' starts page as ``draft_start`` says (the range form)."""
+        starts = [int(v) for v in self.draft_start]
+        if starts == self._starts_page:
             return
-        self._starts = starts
-        if self.draft_block is not None and self.draft_ranges:
-            page = torch.tensor([0] * 8 + starts, dtype=torch.int32).reshape(1, 1, 1, 16)
-            host = ttnn.from_torch(
-                page, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh)
-            )
-            ttnn.copy_host_to_device_tensor(host, self.draft_starts)
-        self._step_rows = None  # (the steps' tables of the table form hold the starts)
+        assert all(0 <= v < self.max_positions for v in starts), starts
+        page = torch.tensor([0] * 8 + starts, dtype=torch.int32).reshape(1, 1, 1, 16)
+        host = ttnn.from_torch(
+            page, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh)
+        )
+        ttnn.copy_host_to_device_tensor(host, self.draft_starts_page)
+        self._starts_page = starts
+        self.starts_writes += 1
 
     def _draft_tail(self):
         if self.draft_programs is None:
             self.draft_programs = self._draft_programs(post=True)
             for step in self.draft_steps:
-                with self._as_step(step):  # (the MLP program is the fill's: nothing of it is the step's own)
-                    step["programs"] = self._draft_programs(post=True)[:2] + self.draft_programs[2:]
+                if self.draft_chain == "rows":
+                    # P1 with the step's RoPE tiles on a positions page that is idle for every row (no append); P2
+                    # and the MLP program are the fill's (the same rows of the cache: the pass's positions page)
+                    with self._as_step(step, positions=self.draft_idle):
+                        step["programs"] = self._draft_programs(post=True)[:1] + self.draft_programs[1:]
+                else:
+                    with self._as_step(step):  # (the MLP program is the fill's: nothing of it is the step's own)
+                        step["programs"] = self._draft_programs(post=True)[:2] + self.draft_programs[2:]
         self.draft_block.launch(self.ids_out)
         Stack.launch(self.draft_programs)
         self.draft_head.launch(self.draft_ids, None)
@@ -1085,7 +1142,7 @@ class DecodeModel:
             nxt = ()
             if b.want and drafts is not None:
                 nxt = (int(drafts[b.rows[a]]),)
-                if a == len(b.drafts):  # (the anchor is the block's last row: its chain is the conversation's)
+                if self.draft_chain == "rows" or a == len(b.drafts):  # (the anchor row ran the steps)
                     for c in chain:
                         if c[b.rows[a]] is None:
                             break
@@ -1134,7 +1191,7 @@ class DecodeModel:
         a = st._set_of(state)
         chain, a.site_chain = a.site_chain, False
         if self.draft_block is not None and self.draft_ranges:
-            a.set_ranges(self.draft_starts)  # (top: a.positions as it is now: the pass's page, or a step's own)
+            a.set_ranges(self.draft_starts_page)  # (top: a.positions as it is now: the pass's page, or a step's own)
         try:
             return [(f"{name}[mtp]", io, desc) for name, io, desc in st.layer_programs(state, post=post)]
         finally:
