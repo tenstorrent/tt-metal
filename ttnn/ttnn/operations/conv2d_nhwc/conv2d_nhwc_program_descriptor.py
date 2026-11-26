@@ -473,7 +473,13 @@ def _partials_dtype(fp32_dest):
     return ttnn.float32 if fp32_dest else ttnn.bfloat16
 
 
-def create_program_descriptor(g, input_tensor, weight_tensor, bias_tensor, output_tensor, compute_cfg, fuse_relu=False):
+# padding_mode -> kernel pad_mode code (kernels/conv2d_nhwc_common.hpp PAD_*)
+PAD_MODE_CODE = {"zeros": 0, "reflect": 1, "replicate": 2, "circular": 3}
+
+
+def create_program_descriptor(
+    g, input_tensor, weight_tensor, bias_tensor, output_tensor, compute_cfg, fuse_relu=False, padding_mode="zeros"
+):
     device = input_tensor.device()
     has_bias = 1 if bias_tensor is not None else 0
     fp32_dest = bool(compute_cfg.fp32_dest_acc_en)
@@ -657,6 +663,7 @@ def create_program_descriptor(g, input_tensor, weight_tensor, bias_tensor, outpu
         out_wt=_cdiv(g.W_out, 32),
         out_ct=_cdiv(g.C_out, 32),
         fuse_relu=1 if fuse_relu else 0,
+        pad_mode=PAD_MODE_CODE[padding_mode],
     )
     named = list(common.items())
 

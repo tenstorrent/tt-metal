@@ -118,7 +118,7 @@ SUPPORTED = {
     ],
     "fp32_dest_acc_en": [True, False],
     "bias_mode": ["with_bias", "no_bias"],
-    "padding_mode": ["zeros"],
+    "padding_mode": ["zeros", "reflect", "replicate", "circular"],
     "activation": ["none", "relu"],
     "channel_alignment": ["tile_aligned", "c_in_unaligned", "c_out_unaligned", "both_unaligned"],
     "kernel_mode": ["pointwise", "patchify", "windowed"],
@@ -594,6 +594,11 @@ def conv2d_nhwc(
         input_tensor.memory_config(),
         input_tensor.layout,
     )
+    # torch's padding-mode domain: reflect pads < the dim (single reflection), circular pads <= dim.
+    if padding_mode == "reflect" and (max(g.pt, g.pb) >= g.H or max(g.pl, g.pr) >= g.W):
+        raise ValueError("conv2d_nhwc: reflect padding must be smaller than the input H / W")
+    if padding_mode == "circular" and (max(g.pt, g.pb) > g.H or max(g.pl, g.pr) > g.W):
+        raise ValueError("conv2d_nhwc: circular padding must not exceed the input H / W")
     exp_w = [1, 1, g.num_bands * g.K_band_tiles * 32, g.N_band_tiles * 32]
     if list(weight_tensor.padded_shape) != exp_w:
         raise ValueError(
@@ -614,6 +619,6 @@ def conv2d_nhwc(
         ttnn.Shape([g.N, g.H_out, g.W_out, g.C_out]), out_dtype, out_layout, device, out_mem
     )
     fuse_relu = activation is not None and str(activation).lower() == "relu"
-    desc = create_program_descriptor(g, input_tensor, weight_tensor, bias, output_tensor, cfg, fuse_relu)
+    desc = create_program_descriptor(g, input_tensor, weight_tensor, bias, output_tensor, cfg, fuse_relu, padding_mode)
     io = [input_tensor, weight_tensor] + ([bias] if bias is not None else []) + [output_tensor]
     return ttnn.generic_op(io, desc)

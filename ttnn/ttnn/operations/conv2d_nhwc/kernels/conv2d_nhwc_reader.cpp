@@ -122,6 +122,7 @@ constexpr uint32_t in_tile_bytes = get_named_compile_time_arg_val("in_tile_bytes
 // Output-pixel -> matmul-row map: 0 = flat (row pitch valid_w); else every block row starts a new
 // group of row_pitch matmul rows (TILE output: one output tile-row per matmul tile-row).
 constexpr uint32_t row_pitch = get_named_compile_time_arg_val("row_pitch");
+constexpr uint32_t pad_mode = conv2d_nhwc::c_pad_mode;
 constexpr uint32_t rows_row_bytes = in_ct_block * 32 * e_act;  // one untilized pixel row
 // One band covers every input channel tile: an untilized row is exactly one window slot.
 constexpr bool whole_row_copy = in_tiled && num_bands == 1 && rows_row_bytes == tap_stride * e_act;
@@ -357,38 +358,101 @@ void kernel_main() {
                         const int32_t b = fx.iw_base + static_cast<int32_t>(c_b);
                         const int32_t p_lo = t0 > a ? t0 : a;
                         const int32_t p_hi = (t0 + 32) < b ? (t0 + 32) : b;
-                        const uint32_t dst0 = slot_row + static_cast<uint32_t>(p_lo - fx.iw_base) * slot_bytes;
-                        const uint32_t src0 = rows_base + static_cast<uint32_t>(p_lo - t0) * rows_row_bytes;
-                        if constexpr (whole_row_copy) {
-                            noc_async_read(
-                                get_noc_addr(src0), dst0, static_cast<uint32_t>(p_hi - p_lo) * rows_row_bytes);
-                        } else {
-                            for (int32_t p = p_lo; p < p_hi; ++p) {
-                                const uint32_t k = static_cast<uint32_t>(p - p_lo);
+                        // One untilized pixel (tile column p - t0) -> one window slot.
+                        auto place_px = [&](uint32_t col, uint32_t dst_slot) {
+                            const uint32_t src = rows_base + col * rows_row_bytes;
+                            if constexpr (whole_row_copy) {
+                                noc_async_read(get_noc_addr(src), dst_slot, rows_row_bytes);
+                            } else {
                                 noc_async_read(
-                                    get_noc_addr(src0 + k * rows_row_bytes + (c_lo - ct0 * 32) * e_act),
-                                    dst0 + k * slot_bytes + lead * e_act,
+                                    get_noc_addr(src + (c_lo - ct0 * 32) * e_act),
+                                    dst_slot + lead * e_act,
                                     vcin * e_act);
+                            }
+                        };
+                        if (p_lo < p_hi) {
+                            const uint32_t dst0 = slot_row + static_cast<uint32_t>(p_lo - fx.iw_base) * slot_bytes;
+                            if constexpr (whole_row_copy) {
+                                noc_async_read(
+                                    get_noc_addr(rows_base + static_cast<uint32_t>(p_lo - t0) * rows_row_bytes),
+                                    dst0,
+                                    static_cast<uint32_t>(p_hi - p_lo) * rows_row_bytes);
+                            } else {
+                                for (int32_t p = p_lo; p < p_hi; ++p) {
+                                    place_px(
+                                        static_cast<uint32_t>(p - t0),
+                                        dst0 + static_cast<uint32_t>(p - p_lo) * slot_bytes);
+                                }
+                            }
+                        }
+                        if constexpr (pad_mode != conv2d_nhwc::PAD_ZEROS) {
+                            // Out-of-bounds columns whose mapped pixel lies in this tile column.
+                            for (uint32_t c = 0; c < fx.need_cols; ++c) {
+                                if (c >= c_a && c < c_b) {
+                                    continue;
+                                }
+                                const int32_t m = static_cast<int32_t>(
+                                    conv2d_nhwc::map_coord(fx.iw_base + static_cast<int32_t>(c), img_w));
+                                if (m >= t0 && m < t0 + 32) {
+                                    place_px(static_cast<uint32_t>(m - t0), slot_row + c * slot_bytes);
+                                }
                             }
                         }
                         noc_async_read_barrier();
                         cb_pop_front(cb_input_rows, in_ct_block);
                     };
+                    // Padding modes (RM input): one mapped image pixel (page px) -> one window slot.
+                    // Interleaved: one DRAM read of the band's channels. Sharded: per channel slice,
+                    // from the own shard in place or a remote L1 read (a mapped pixel can live in a
+                    // non-neighbour shard: circular wrap, reflect at a band edge).
+                    [[maybe_unused]] auto read_pixel = [&](uint32_t px, uint32_t dst_slot) {
+                        if constexpr (is_sharded) {
+                            const uint32_t px_row = px / shard_px;
+                            const uint32_t px_local = px - px_row * shard_px;
+                            const uint32_t s_hi = (c_lo + vcin - 1) / shard_ch;
+                            for (uint32_t sl = c_lo / shard_ch; sl <= s_hi; ++sl) {
+                                const uint32_t ch0 = sl * shard_ch;
+                                const uint32_t a = ch0 > c_lo ? ch0 : c_lo;
+                                const uint32_t b = (ch0 + shard_ch) < (c_lo + vcin) ? (ch0 + shard_ch) : (c_lo + vcin);
+                                const uint64_t src = (px_row == own_shard_row && sl == own_slice)
+                                                         ? get_noc_addr(shard_base + px_local * in_page_bytes)
+                                                         : in_acc.get_noc_addr(px * num_slices + sl);
+                                noc_async_read(
+                                    src + (a - ch0) * e_act, dst_slot + (lead - c_lo + a) * e_act, (b - a) * e_act);
+                            }
+                        } else {
+                            noc_async_read(
+                                in_acc.get_noc_addr(px, c_lo * e_act), dst_slot + lead * e_act, vcin * e_act);
+                        }
+                    };
                     for (uint32_t r = 0; r < need_rows; ++r) {
                         const int32_t ih = ih_base + static_cast<int32_t>(r);
-                        const bool row_in = ih >= 0 && ih < static_cast<int32_t>(img_h) && c_a < c_b;
+                        // zeros: out-of-image rows are zero slots. Other padding modes: every window row
+                        // reads its mapped image row ih_src, and out-of-image columns their mapped pixel.
+                        const bool row_in = pad_mode == conv2d_nhwc::PAD_ZEROS
+                                                ? (ih >= 0 && ih < static_cast<int32_t>(img_h) && c_a < c_b)
+                                                : true;
+                        const uint32_t ih_src = conv2d_nhwc::map_coord(ih, img_h);
                         const uint32_t slot_row = win_base + r * cache_cols * slot_bytes;
-                        // out-of-bounds slots: explicit zero copy on every fill (they face real weights)
+                        // out-of-bounds slots: explicit zero copy (or mapped-pixel read) on every fill (they
+                        // face real weights). TILE input places mapped pixels from the untilized rows.
                         for (uint32_t c = 0; c < need_cols; ++c) {
                             if (!row_in || c < c_a || c >= c_b) {
-                                noc_async_read(get_noc_addr(zero_row), slot_row + c * slot_bytes, slot_bytes);
+                                if constexpr (pad_mode == conv2d_nhwc::PAD_ZEROS) {
+                                    noc_async_read(get_noc_addr(zero_row), slot_row + c * slot_bytes, slot_bytes);
+                                } else if constexpr (!in_tiled) {
+                                    read_pixel(
+                                        img_page0 + ih_src * img_w +
+                                            conv2d_nhwc::map_coord(iw_base + static_cast<int32_t>(c), img_w),
+                                        slot_row + c * slot_bytes);
+                                }
                             }
                         }
                         if (!row_in) {
                             continue;
                         }
                         if constexpr (in_tiled) {
-                            const uint32_t tr_row = (mb.n * img_h + static_cast<uint32_t>(ih)) * in_wt;
+                            const uint32_t tr_row = (mb.n * img_h + ih_src) * in_wt;
                             for (uint32_t wt = ft.wt_lo; wt <= ft.wt_hi; ++wt) {
                                 const uint32_t tr = tr_row + wt;
                                 cb_reserve_back(cb_input_tiles, in_ct_block);
@@ -421,7 +485,10 @@ void kernel_main() {
                             }
                             continue;
                         }
-                        const uint32_t row_page = img_page0 + static_cast<uint32_t>(ih) * img_w;
+                        if (c_a >= c_b) {
+                            continue;  // no in-image column (padding modes: every slot was a mapped read)
+                        }
+                        const uint32_t row_page = img_page0 + ih_src * img_w;
                         if constexpr (is_sharded) {
                             // Row gather, pixel-outer / slice-inner: consecutive reads target different
                             // source cores, so the many small slice reads are served in parallel. A
@@ -556,8 +623,12 @@ void kernel_main() {
                                     ++c;
                                 }
                             } else {
-                                const int32_t ih = static_cast<int32_t>((mb.h0 + r) * s_h + i * d_h) - pad_t;
-                                const int32_t iw = static_cast<int32_t>((mb.w0 + c) * s_w + j * d_w) - pad_l;
+                                int32_t ih = static_cast<int32_t>((mb.h0 + r) * s_h + i * d_h) - pad_t;
+                                int32_t iw = static_cast<int32_t>((mb.w0 + c) * s_w + j * d_w) - pad_l;
+                                if constexpr (pad_mode != conv2d_nhwc::PAD_ZEROS) {
+                                    ih = static_cast<int32_t>(conv2d_nhwc::map_coord(ih, img_h));
+                                    iw = static_cast<int32_t>(conv2d_nhwc::map_coord(iw, img_w));
+                                }
                                 if (ih >= 0 && ih < static_cast<int32_t>(img_h) && iw >= 0 &&
                                     iw < static_cast<int32_t>(img_w)) {
                                     // Intersect the chunk's slot positions with the band's channels.

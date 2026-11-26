@@ -31,6 +31,27 @@ constexpr uint32_t c_num_h_blks = get_named_compile_time_arg_val("num_h_blks");
 constexpr uint32_t c_num_w_blks = get_named_compile_time_arg_val("num_w_blks");
 constexpr uint32_t c_num_bands = get_named_compile_time_arg_val("num_bands");
 constexpr uint32_t c_num_n_blocks = get_named_compile_time_arg_val("num_n_blocks");
+// Padding mode (op padding_mode): 0 zeros, 1 reflect, 2 replicate, 3 circular. Non-zero modes read
+// the mapped in-bounds coordinate instead of a zero copy, in every gather path.
+constexpr uint32_t PAD_ZEROS = 0, PAD_REFLECT = 1, PAD_REPLICATE = 2, PAD_CIRCULAR = 3;
+constexpr uint32_t c_pad_mode = get_named_compile_time_arg_val("pad_mode");
+
+// Out-of-bounds image coordinate x (in [-pad, dim + pad)) -> the in-bounds coordinate it reads
+// under c_pad_mode (torch semantics: reflect excludes the edge, circular wraps once). Identity for
+// in-bounds x; never called with PAD_ZEROS for an out-of-bounds x.
+inline uint32_t map_coord(int32_t x, uint32_t dim) {
+    const int32_t d = static_cast<int32_t>(dim);
+    if (x >= 0 && x < d) {
+        return static_cast<uint32_t>(x);
+    }
+    if constexpr (c_pad_mode == PAD_REFLECT) {
+        return static_cast<uint32_t>(x < 0 ? -x : 2 * (d - 1) - x);
+    } else if constexpr (c_pad_mode == PAD_CIRCULAR) {
+        return static_cast<uint32_t>(x < 0 ? x + d : x - d);
+    } else {  // replicate (clamp)
+        return x < 0 ? 0u : static_cast<uint32_t>(d - 1);
+    }
+}
 
 struct MBlock {
     uint32_t n, h0, w0, valid_h, valid_w;
@@ -96,12 +117,33 @@ struct FillTiles {
     uint32_t count;         // untilize blocks of this fill
 };
 
+// With a non-zero padding mode every window row and column reads a (mapped) image pixel: all
+// need_rows rows are fetched, and the tile range also covers the mapped out-of-bounds columns.
 inline FillTiles fill_tiles(const FillExtent& f) {
     FillTiles t{0, 0, 0};
-    if (f.c_a < f.c_b && f.r_a < f.r_b) {
-        t.wt_lo = static_cast<uint32_t>(f.iw_base + static_cast<int32_t>(f.c_a)) / 32;
-        t.wt_hi = static_cast<uint32_t>(f.iw_base + static_cast<int32_t>(f.c_b) - 1) / 32;
-        t.count = (f.r_b - f.r_a) * (t.wt_hi - t.wt_lo + 1);
+    if constexpr (c_pad_mode == PAD_ZEROS) {
+        if (f.c_a < f.c_b && f.r_a < f.r_b) {
+            t.wt_lo = static_cast<uint32_t>(f.iw_base + static_cast<int32_t>(f.c_a)) / 32;
+            t.wt_hi = static_cast<uint32_t>(f.iw_base + static_cast<int32_t>(f.c_b) - 1) / 32;
+            t.count = (f.r_b - f.r_a) * (t.wt_hi - t.wt_lo + 1);
+        }
+    } else {
+        uint32_t lo = 0xFFFFFFFFu, hi = 0;
+        for (uint32_t c = 0; c < f.need_cols; ++c) {
+            if (c == f.c_a && f.c_a < f.c_b) {
+                c = f.c_b - 1;  // in-image run: only its ends matter
+                const uint32_t a = static_cast<uint32_t>(f.iw_base + static_cast<int32_t>(f.c_a));
+                lo = a < lo ? a : lo;
+                hi = (a + f.c_b - f.c_a - 1) > hi ? (a + f.c_b - f.c_a - 1) : hi;
+                continue;
+            }
+            const uint32_t m = map_coord(f.iw_base + static_cast<int32_t>(c), c_img_w);
+            lo = m < lo ? m : lo;
+            hi = m > hi ? m : hi;
+        }
+        t.wt_lo = lo / 32;
+        t.wt_hi = hi / 32;
+        t.count = f.need_rows * (t.wt_hi - t.wt_lo + 1);
     }
     return t;
 }
