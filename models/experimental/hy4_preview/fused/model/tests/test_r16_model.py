@@ -311,6 +311,140 @@ def one_run(rows, HALF, OUT, REF):
         model.close()
 
 
+@pytest.mark.timeout(0)
+def test_blocks():
+    """The draft form on the board (DecodeModel(tables=True, mtp=True) with the block input on the device and
+    HY4_R16_WIDTH - 2 draft steps): HY4_R16_ROWS / HY4_R16_WIDTH conversations, each on a group of WIDTH rows, a
+    prompt of HY4_R16_PROMPT tokens fed row by row, then HY4_R16_GEN tokens generated greedily through decode_blocks,
+    twice: with blocks of one row (the plain run: no draft is used) and with blocks up to WIDTH rows (the drafts the
+    pass before handed on). Checked: the generated tokens of the two runs are the same; status at rest. Timed: a
+    decode_blocks call on the host; the pass's trace alone with every row live in full blocks."""
+    if is_mock():
+        pytest.skip("needs the board")
+    from models.experimental.hy4_preview.fused.mtp import block_input as BI
+    from models.experimental.hy4_preview.fused.projections import prepare as PP
+    from models.experimental.hy4_preview.fused.serve.engine import Block
+
+    rows = N_ROWS
+    width = int(os.environ.get("HY4_R16_WIDTH", "4"))
+    n_prompt, gen = int(os.environ.get("HY4_R16_PROMPT", "32")), int(os.environ.get("HY4_R16_GEN", "48"))
+    weights = os.environ.get("HY4_MTP_TABLE_DIR", "/mnt/data/zni/hy4/kernel/weights/mtp")
+    groups = rows // width
+    label = (
+        f"blocks [{TD.LAYERS} layers + the MTP layer, experts {TD.SPLIT}, {rows} rows, {groups} conversations on groups "
+        f"of {width} rows, prompt {n_prompt}, generated {gen}]"
+    )
+    model = DM.DecodeModel.open(
+        layers=TD.LAYERS,
+        max_positions=16_384,
+        check_every=0,
+        mlp_split=TD.SPLIT,
+        tables=True,
+        mtp=True,
+        **({"rows": rows} if rows != ROWS else {}),
+    )
+    try:
+        parts = BI.Parts()
+        table = BI.token_table(parts, PP.checkpoint_tensors(["model.embed_tokens.weight"])[0], weights)
+        model.set_draft_input(BI.DeviceBlockInput(model, parts, table), steps=width - 2)
+        assert model.max_block == width, (model.max_block, width)
+        model.set_draft_starts([0] * rows)
+        view = ttnn.get_memory_view(model.mesh, ttnn.BufferType.L1)
+        logger.info(
+            f"HY4_R16 {label}: built; L1 tensors {view.total_bytes_allocated_per_bank} of {view.total_bytes_per_bank} B a core"
+        )
+        text = texts()
+        prompts = [text[c][:n_prompt] for c in range(groups)]
+        model.set_tables([model.identity_frames(width * (r // width)) for r in range(rows)])
+
+        def run(w):
+            """Greedy generation with blocks of up to ``w`` rows. -> (tokens a conversation, passes, the accepted
+            drafts' histogram, ms of a generating decode_blocks call on the host)."""
+            state = [{"P": 0, "token": p[0], "fed": 1, "drafts": (), "out": []} for p in prompts]
+            passes, hist, ms = 0, {}, []
+            while any(len(st["out"]) < gen for st in state):
+                blocks, who, generating = [], [], False
+                for g, st in enumerate(state):
+                    if len(st["out"]) >= gen:
+                        continue
+                    base = width * g
+                    if st["fed"] < n_prompt:
+                        blocks.append(Block(rows=(base,), token=st["token"], position=st["P"], drafts=(), want=0))
+                    else:
+                        d = tuple(st["drafts"][: w - 1])
+                        generating = True
+                        blocks.append(
+                            Block(
+                                rows=tuple(range(base, base + 1 + len(d))),
+                                token=st["token"],
+                                position=st["P"],
+                                drafts=d,
+                                want=w - 1,
+                            )
+                        )
+                    who.append(g)
+                t0 = time.perf_counter()
+                results = model.decode_blocks(blocks)
+                if generating:
+                    ms.append(1e3 * (time.perf_counter() - t0))
+                passes += 1
+                for g, (accepted, tokens, nxt) in zip(who, results):
+                    st = state[g]
+                    if st["fed"] < n_prompt:
+                        st["P"], st["token"], st["fed"], st["drafts"] = st["P"] + 1, prompts[g][st["fed"]], st["fed"] + 1, ()
+                    else:
+                        hist[accepted] = hist.get(accepted, 0) + 1
+                        st["out"] += [int(t) for t in tokens]
+                        st["P"], st["token"], st["drafts"] = st["P"] + accepted + 1, int(tokens[-1]), tuple(nxt)
+                if passes <= 2:
+                    status = model.status()
+                    assert not status, status
+            status = model.status()
+            assert not status, status
+            return [st["out"][:gen] for st in state], passes, hist, ms, state
+
+        plain, plain_passes, _, plain_ms, _ = run(1)
+        logger.info(
+            f"HY4_R16 {label}: the plain run (blocks of one row): {plain_passes} passes; a generating decode_blocks call "
+            f"{sum(plain_ms[2:]) / max(1, len(plain_ms[2:])):.2f} ms on the host; status at rest"
+        )
+        got, passes, hist, ms, state = run(width)
+        same = sum(int(a == b) for x, y in zip(plain, got) for a, b in zip(x, y))
+        total = sum(len(x) for x in plain)
+        gen_passes = sum(hist.values()) / max(1, groups)
+        logger.info(
+            f"HY4_R16 {label}: blocks up to {width}: generated tokens = the plain run's {same} of {total}; {passes} passes "
+            f"({plain_passes} plain); accepted drafts a block {dict(sorted(hist.items()))}: "
+            f"{sum((a + 1) * n for a, n in hist.items()) / max(1, sum(hist.values())):.3f} tokens a pass and conversation; "
+            f"a generating decode_blocks call {sum(ms[2:]) / max(1, len(ms[2:])):.2f} ms on the host; status at rest"
+        )
+        # the pass's trace alone with every row live: full blocks at the conversations' next positions (the drafts'
+        # tokens are whatever: the rows' work does not depend on them)
+        blocks = [
+            Block(
+                rows=tuple(range(width * g, width * g + width)),
+                token=st["token"],
+                position=st["P"],
+                drafts=(st["token"],) * (width - 1),
+                want=width - 1,
+            )
+            for g, st in enumerate(state)
+        ]
+        model.decode_blocks(blocks)
+        rounds = [model.time_pass(20) for _ in range(3)]
+        t0 = time.perf_counter()
+        status = model.status()
+        logger.info(
+            f"HY4_R16 {label}: THE PASS WITH DRAFTS, {rows} rows live in {groups} blocks of {width}: its trace alone "
+            f"{' / '.join(f'{v:.3f}' for v in rounds)} ms (20 replays a round); status {status or 'at rest'}; the units "
+            f"{model.draft_block.read_status() or 'at rest'}"
+        )
+        assert not status, status
+        assert same == total, f"{label}: the block run's tokens differ from the plain run's ({same} of {total})"
+    finally:
+        model.close()
+
+
 def compare(mine, label, refs):
     """This run's rows against the same conversations of the runs in the files ``refs``: the ids of every pass, the
     logits of the passes both kept."""
