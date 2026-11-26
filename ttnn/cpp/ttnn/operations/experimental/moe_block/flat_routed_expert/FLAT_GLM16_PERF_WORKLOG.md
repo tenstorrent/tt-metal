@@ -427,3 +427,28 @@ Against the larger floor: M 80 1.075x (block 1.055x), M 320 1.135x (1.114x - the
 The math floor itself (M 320, ISO 511 probes): gate/up matmul time (ZZ-GU-MM) 3406 us for 260736 tile matmuls a core
 = 17.64 cycles a tile, against 16.66 in the one-core custom_mm bench and 16 ideal (FLOP ideal 2913 us). At large M and
 many experts that in-op matmul rate is what is left (-6% to the bench's rate).
+
+## The in-op gate/up matmul rate (16 experts, M 320): where 17.6-20 cycles a tile go
+
+ZZ-GU-MM (MATH, DEST acquire to commit, the unpack-side x / weight waits included) over ZZ-GU-MMTILES:
+
+| run | MM us | cycles a tile | x + weight waits (UNPACK) | without them |
+|---|---|---|---|---|
+| floor (FLAT_ISO=511) | 870.1 | 17.78 | 28.8 + 9.4 us | ~17.0 |
+| real | 976.5 | 19.96 | 103.8 + 41.2 us | ~17.0 |
+
+custom_mm one-core bench, steady state (two rep counts differenced - single-run zones carry a start offset), rt 2 x
+ct 2: k 8 a call 16.44, k 24 16.15, k 192 16.01 cycles a tile. So of the op's ~17.0: ~0.4 is the short calls (8 K a
+call), ~0.56 the op's per-block unpack-side work (x / weight CB waits and pops, offsets); the rest of the 19.96 is
+data arriving (waits: mostly entry 0's start, then 2-4 us an entry).
+
+Measured, then removed (switches not kept):
+- FLAT_GU_KG=G (timing only, wrong results): one call a G blocks. Floor gate/up span 889.7 -> 840.2 / 831.7 / 827.5
+  (G 3 / 6 / 24). Real: M 320 1055.6 / 1049.2 (3) / 1051.3 (6) / 1053.4 (2); block cfg no y 992.4 / 994.4 (3); M 480
+  1375.7 / 1363.4 (3) / 1334.9 (6) / 1364.6 (2) - M 480 varies +-10 us run to run (1356-1376 today).
+- FLAT_GU_WG=G (correct results): x waited for / freed G blocks at a time, a call a block. Floor 889.7 -> 873.4 (3)
+  / 839.8 (24). Real: M 80 797.0 / 794.0 (3) / 795.9 (6); M 320 1054.0 / 1052.9 / 1050.8, 1060.7 (24); block cfg no y
+  998.7 / 990.3 (3); M 480 1356.5 / 1361.5 / 1346.7 (6) / 1348.9 (24).
+The floor gains (to -7%) do not reach the real runs: M 80 / 320 are bound by the DRAM (the ridge), and at M 480 only
+6-block calls show a gain (~-1.5 .. -3%, at the noise's edge) - which would need x blocks of 48 K tiles (super-blocks
+of 48, the relays' and the snake's block size with them). Not pursued.
