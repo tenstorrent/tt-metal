@@ -2464,7 +2464,7 @@ class AttnLayer:
             self.write_arena(
                 {
                     (self.topo.root, (c.x, c.y)): [
-                        (self.lay.s2_f, bf16_bytes(L.to_row_tiles(f[L.ROWS :, k * per : (k + 1) * per])).tobytes())
+                        (self.lay.s2_f, bytes(bf16_bytes(L.to_row_tiles(f[L.ROWS :, k * per : (k + 1) * per]))))
                     ]
                     for k, c in enumerate(self.site2.cores)
                 }
