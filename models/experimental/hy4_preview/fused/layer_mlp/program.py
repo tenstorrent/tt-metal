@@ -106,10 +106,14 @@ ROOT_PREFETCH_DELAY16 = int(float(os.environ.get("HY4_MLP_ROOT_DELAY_US", "24"))
 
 # HY4_MLP_SITE_RESIDENT=1 (MlpLayer(site_resident=True); 8 rows): the root's site reads its data (constants, norm
 # weight, fn^T) as L1 data that a fetch in an EARLIER program left in the site cores' program-buffer space
-# (site_fetch.py), instead of fetching them at its start. Off unless set: the caller must run that fetch
-# (fused/model: inside P2; MlpLayer.fetch_program for a program of its own).
+# (site_fetch.py), instead of fetching them at its start. Off unless set for a layer of its own: the caller must run
+# that fetch (MlpLayer.fetch_program for a program of its own). fused/model's Stack asks for it by argument (its
+# fetch rides in P2) unless HY4_MLP_SITE_RESIDENT=0.
 SITE_RESIDENT_DEFAULT = os.environ.get("HY4_MLP_SITE_RESIDENT", "0") == "1"
-HUB_EARLY_DEFAULT = os.environ.get("HY4_MLP_HUB_EARLY", "0") == "1"
+# (on since 2026-11-26 17:50 UTC: the root alone and 32 chips with the half's own checks, g50x_he_solo / g50x_he_first;
+# the 6-layer model: router phase 29.1 to 30.1 -> 26.3 to 27.1 us, the step 2.804 -> 2.787 ms, g50x_map_L6_he_ring24;
+# golden prompts 31 and 3000 as before, g50x_dm6_P31_res / g50x_dm6_P3000_res. HY4_MLP_HUB_EARLY=0: as it was)
+HUB_EARLY_DEFAULT = os.environ.get("HY4_MLP_HUB_EARLY", "1") != "0"
 # us the fetch of the NEXT attention site (into the chain's arena range, by the root's reduce cores: what the site
 # reader's tail did) waits after the launch. HY4_MLP_CHAIN_HOLD_US.
 CHAIN_HOLD_US = float(os.environ.get("HY4_MLP_CHAIN_HOLD_US", "0"))

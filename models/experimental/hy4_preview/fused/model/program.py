@@ -65,6 +65,12 @@ ATTN_PAIR_SUM_DEFAULT = "1"
 # shape 2.970 -> 2.804 ms (g50x_map_L6_ring24 / g50x_map_L6_sw_ring24, both with a 24 KB longer kernel config ring).
 ATTN_APPEND_STACK_DEFAULT = "1"
 TOPK_WIN_DEFAULT = "1"
+# the MLP program's site on resident data (fused/layer_mlp MlpLayer(site_resident=), site_fetch.py). On since
+# 2026-11-26 17:50 UTC: one chip bit-equal with the fetching site (g50x_sr_equal_solo); the 6-layer model: golden
+# prompts 31 and 3000 with the same tokens and logits (g50x_dm6_P31_res, g50x_dm6_P3000_res), the MLP program's site
+# 35 -> 20 us, the step 2.787 -> 2.704 ms (g50x_map_L6_res_ring24). An MLP program of the Stack then needs its
+# layer's P2 before it (step_programs / layer_programs give that order).
+MLP_SITE_RESIDENT_DEFAULT = "1"
 # the canary's words on the MLP half's sender core of a head (kernels/canary.cpp): row 0 the check inside P2, row 1
 # the check inside the MLP program, rows 2 and 3 their scratch
 CANARY_CORE = M.SENDER
@@ -311,6 +317,14 @@ class Stack:
         # P2's launch on the root (the root's row readers and post units read DRAM at P2's start; the fetch has
         # until P2's end). HY4_MLP_SITE_FETCH_HOLD_US.
         self.site_fetch_hold_us = float(os.environ.get("HY4_MLP_SITE_FETCH_HOLD_US", "30"))
+        # (with the attention's site chain only: the resident form names its buffers through the chain's ranges, and
+        # the next attention site's fetch moves from the MLP site's tail to the root's reduce cores)
+        self.mlp_site_resident = (
+            not rows16
+            and not parse_only
+            and bool(getattr(attn, "site_chain", False))
+            and os.environ.get("HY4_MLP_SITE_RESIDENT", MLP_SITE_RESIDENT_DEFAULT) != "0"
+        )
         self.mlp_reduce = list(M.REDUCE16 if rows16 or self.mlp_role_buffers else M.REDUCE)
         self.arena_bytes = lay.arena
         assert rows16 or (self.mlp_ranges, self.arena_bytes) == (
@@ -532,8 +546,9 @@ class Stack:
                 transport=self._transport,
                 hub_tensors=hub,
                 split="tp32" if dense else self.mlp_split,
-                # (the resident site's fetch rides in the 8-row P2 of an 8-row layout: not on a rows16 Stack)
-                **({"site_resident": False} if self.rows16 else {}),
+                # (the MLP program's site on resident data, its fetch riding in the layer's P2: _site_fetch_in_p2; an
+                # 8-row layout only; HY4_MLP_SITE_RESIDENT=0: the site fetches at its start, as it did)
+                site_resident=self.mlp_site_resident,
                 **({} if dense or not self.moe_defines else {"moe_defines": list(self.moe_defines)}),
                 **extra,
             )
