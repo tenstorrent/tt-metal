@@ -272,3 +272,26 @@ glm53-4x4 determinism (incl. M 80 / M 480) passes at defaults and with `FLAT_GU_
 - gate/up in-op math 19.4 -> 18.1 cycles a tile (~7% at large M)
 - x startup ramp (~50 us at the snake tail)
 - remove measurement switches before any PR
+
+## Per-bank read token (tt-blaze DSA indexer / deepseek_v3_b1 DRAMStreamingMatmulCompressed, tt-metal #40100): assessed, not tried
+
+The idea: the cores sharing a DRAM bank pass a semaphore token around a ring, and only the holder issues reads
+(deepseek: a batch of 3 blocks, then it increments the next core's semaphore right after issuing, before its barrier;
+blaze DSA: two anchors alternate key-batch starts so one's boundary gap falls inside the other's batch). What it
+buys: an ordered, fair stream per bank, and with 1 reader a bank a pure sequential stream (~99.7% of 512 GB/s).
+
+Measured first (baseline, FLAT_ZZ_PROBES, per-core sums of ZZ-GU-EW / ZZ-GU-EX over entries):
+
+| M | per-core weight wait min / p50 / max | weight + x wait per core | gate/up span |
+|---|---|---|---|
+| 80 | 30 / 89 / 484 us | ~480 on every core | 720-755 |
+| 320 | 25 / 40 / 121 | ~145-150 on every core | 970-1005 |
+
+The weight-wait spread is not unfairness: the cores that wait long for weights wait that much less for x, and the
+sum is the same on all 64 cores (the snake and the shared DRAM couple them; the sum is span - compute). At M 80 the
+DRAM already streams 490-520 GB/s in steady state, at M 320 the gate/up math is the bound. A token only reorders the
+same bytes inside a bank, so it can't raise either bound. It does add handoff gaps, and blocking for a landing-slot
+grant while holding the token can deadlock (the holder's NCRISC also forwards the x snake). Not implemented.
+Where an arbitration token could still matter: across streams (x helper reads / down weights vs gate/up weights on a
+bank, e.g. the M 80 tail where the last expert's down weights land in a late burst). That is a priority question,
+not intra-bank fairness.
