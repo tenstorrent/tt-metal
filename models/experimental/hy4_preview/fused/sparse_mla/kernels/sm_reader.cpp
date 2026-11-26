@@ -28,9 +28,31 @@
 #include "kv_frames.hpp"  // fused/kv_store/kernels: where a stripe row of a paged conversation is
 #endif
 
+// SM_RSTAMP (measurement; op.py SparseMla / HY4_SM_READER_STAMPS=1; the define's value: the L1 address of 16 words of
+// this core): wall clock, low word: 0 this kernel's start, 1 the counts read; for the kernel's first two slabs k = 0, 1
+// at 2 + 4 k: its 32 reads issued, landed, its scales copied (and its tail zeroed), handed to the converter.
+// Words 10..15 are sm_mcast.cpp's.
+#ifdef SM_RSTAMP
+#define SM_RS(i) reinterpret_cast<volatile tt_l1_ptr uint32_t*>(SM_RSTAMP)[(i)] = get_timestamp_32b()
+#define SM_RS_SLAB(k, j) \
+    if ((k) < 2) {       \
+        SM_RS(2 + 4 * (k) + (j)); \
+    }
+#else
+#define SM_RS(i)
+#define SM_RS_SLAB(k, j)
+#endif
+
 void kernel_main() {
 #ifdef SM_NOP
     return;
+#endif
+#ifdef SM_RSTAMP
+    for (uint32_t i = 0; i < 10; ++i) {
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(SM_RSTAMP)[i] = 0;
+    }
+    [[maybe_unused]] uint32_t rs_slab = 0;  // slabs handed to the converter so far
+    SM_RS(0);
 #endif
 #ifdef SM_STAMP_R
     volatile tt_l1_ptr uint32_t* stamps_r = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(SM_STAMP_R);
@@ -142,6 +164,7 @@ void kernel_main() {
 #ifdef SM_STAMP_R
     stamps_r[1] = get_timestamp_32b();
 #endif
+    SM_RS(1);
     sm::for_each_chunk<USERS, GROUPS, CHUNK>(counts, block, [&](uint32_t u, uint32_t c, uint32_t valid) {
         const uint32_t own = sm::own_slabs<NCONV>(sm::ceil_div(valid, sm::TILE_ROWS), conv);
         if (own == 0) {
@@ -205,8 +228,10 @@ void kernel_main() {
             const uint32_t scale_at = scale_base + (pushed % 2) * SCALE_BLOCKS * 4096;
             if (!ahead) {
                 request(i, dst);
+                SM_RS_SLAB(pushed, 0);
             }
             noc_async_read_barrier();
+            SM_RS_SLAB(pushed, 1);
 #ifdef SM_STAMP_R
             stamps_r[2] = get_timestamp_32b();
 #endif
@@ -214,6 +239,7 @@ void kernel_main() {
                     cb_pages_reservable_at_back(cb_scale, 2 * SCALE_BLOCKS);
             if (ahead) {
                 request(i + 1, rows_base + ((pushed + 1) % 2) * sm::TILE_ROWS * STRIDE);
+                SM_RS_SLAB(pushed + 1, 0);
             }
             volatile tt_l1_ptr uint32_t* packed = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst);
             volatile tt_l1_ptr uint32_t* scales = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scale_at);
@@ -227,8 +253,10 @@ void kernel_main() {
                 noc.async_write_zeros(rows_cb, (sm::TILE_ROWS - rows) * STRIDE, {.offset_bytes = rows * STRIDE});
                 noc.write_zeros_l1_barrier();
             }
+            SM_RS_SLAB(pushed, 2);
             cb_push_back(cb_rows, sm::TILE_ROWS);
             cb_push_back(cb_scale, SCALE_BLOCKS);
+            SM_RS_SLAB(pushed, 3);
             ++pushed;
         }
 #else
@@ -251,7 +279,13 @@ void kernel_main() {
 #endif
                 noc_async_read_one_packet(src, dst + r * STRIDE, STRIDE);
             }
+#ifdef SM_RSTAMP
+            SM_RS_SLAB(rs_slab, 0);
+#endif
             noc_async_read_barrier();
+#ifdef SM_RSTAMP
+            SM_RS_SLAB(rs_slab, 1);
+#endif
 #ifdef SM_STAMP_R
             stamps_r[2] = get_timestamp_32b();
 #endif
@@ -269,8 +303,15 @@ void kernel_main() {
                 noc.async_write_zeros(rows_cb, (sm::TILE_ROWS - rows) * STRIDE, {.offset_bytes = rows * STRIDE});
                 noc.write_zeros_l1_barrier();
             }
+#ifdef SM_RSTAMP
+            SM_RS_SLAB(rs_slab, 2);
+#endif
             cb_push_back(cb_rows, sm::TILE_ROWS);
             cb_push_back(cb_scale, SCALE_BLOCKS);
+#ifdef SM_RSTAMP
+            SM_RS_SLAB(rs_slab, 3);
+            ++rs_slab;
+#endif
 #endif
         }
 #endif

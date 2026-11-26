@@ -37,6 +37,16 @@ void kernel_main() {
     stamps_r[3] = 0;
     stamps_r[7] = 0;
 #endif
+#ifdef SM_RSTAMP
+    // (measurement, sm_reader.cpp SM_RSTAMP: this kernel's words: 15 the receivers' reservations seen for the first
+    // chunk; for its first two slabs k: 10 + 2 k the converted slab is there, 11 + 2 k its multicast has left the
+    // core; 14 the last chunk's writes have landed)
+    volatile tt_l1_ptr uint32_t* rs = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(SM_RSTAMP);
+    for (uint32_t i = 10; i < 16; ++i) {
+        rs[i] = 0;
+    }
+    uint32_t rs_slab = 0;
+#endif
     constexpr uint32_t cb_k = get_named_compile_time_arg_val("cb_k");
     constexpr uint32_t cb_kout = get_named_compile_time_arg_val("cb_kout");
     constexpr uint32_t cb_hdr = get_named_compile_time_arg_val("cb_hdr");
@@ -106,6 +116,11 @@ void kernel_main() {
             // the receivers' I/O kernels report it in their status pages
             noc_semaphore_inc_multicast(rect | sem_err, 16u, DESTS);
         }
+#ifdef SM_RSTAMP
+        if (chunks == 1) {
+            rs[15] = get_timestamp_32b();
+        }
+#endif
         // One slab at a time, as the converter delivers them: cb_kout is a FIFO of slabs, and the slabs of one
         // chunk need not be contiguous in it (they may straddle its wrap).
 #ifdef SM_MCAST_TIMING
@@ -114,6 +129,11 @@ void kernel_main() {
         for (uint32_t i = 0; i < own; ++i) {
             cb_wait_front(cb_kout, DHt);
             const uint32_t src = get_read_ptr(cb_kout);
+#ifdef SM_RSTAMP
+            if (rs_slab < 2) {
+                rs[10 + 2 * rs_slab] = get_timestamp_32b();
+            }
+#endif
 #ifdef SM_STAMP_R
             if (stamps_r[3] == 0) {
                 stamps_r[3] = get_timestamp_32b();
@@ -139,12 +159,23 @@ void kernel_main() {
                 }
             }
             noc_async_writes_flushed();  // the slab has left this core: the converter may reuse its memory
+#ifdef SM_RSTAMP
+            if (rs_slab < 2) {
+                rs[11 + 2 * rs_slab] = get_timestamp_32b();
+            }
+            ++rs_slab;
+#endif
             cb_pop_front(cb_kout, DHt);
         }
 #ifdef SM_MCAST_TIMING
         tm[1] = get_timestamp_32b();
 #endif
         noc_async_write_barrier();  // every slab has landed before the receivers are told
+#ifdef SM_RSTAMP
+        if (own) {
+            rs[14] = get_timestamp_32b();
+        }
+#endif
 #ifdef SM_STAMP_R
         if (own) {
             stamps_r[7] = get_timestamp_32b();

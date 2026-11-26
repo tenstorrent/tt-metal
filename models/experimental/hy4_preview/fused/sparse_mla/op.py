@@ -201,6 +201,16 @@ class SparseMla:
         # HY4_SM_CONV_BATCH=1 in the environment: 4)
         self.conv_batch = 4 if os.environ.get("HY4_SM_CONV_BATCH") == "1" else 0
         self.blocks = sblocks(cfg)
+        # reader_stamps (measurement, HY4_SM_READER_STAMPS=1): 16 words on every reader core for the reader's and the
+        # K sender's per-slab stamps (kernels/sm_reader.cpp, sm_mcast.cpp SM_RSTAMP); read_reader_stamps()
+        self.reader_stamps = None
+        if os.environ.get("HY4_SM_READER_STAMPS") == "1":
+            from models.experimental.hy4_preview.fused.layer_common import transport as _tp
+
+            self.reader_stamps = _tp.core_buffer(
+                device, [c for blk in self.blocks for c in blk.readers], 64, ttnn.uint32, width=16
+            )
+            ttnn.synchronize_device(device)
         # fwd_counts (HY4_SM_FWD_COUNTS=1; 8 token rows): the attention cores' kernels take the counts from the block's
         # first K sender instead of reading the count row from DRAM themselves (kernels/sm_dm.hpp read_counts
         # SM_FWD_COUNTS): a persistent page of 16 words on every reader and attention core
@@ -281,6 +291,18 @@ class SparseMla:
         self.timing = tp.core_buffer(self.device, self.reader_cores, 64, ttnn.uint32, width=16)
         ttnn.synchronize_device(self.device)
         self.mcast_defines = [("SM_MCAST_TIMING", f"{tp.address(self.timing)}u")]
+
+    def _rstamp(self):
+        if self.reader_stamps is None:
+            return []
+        from models.experimental.hy4_preview.fused.layer_common import transport as _tp
+
+        return [("SM_RSTAMP", f"{_tp.address(self.reader_stamps)}u")]
+
+    def read_reader_stamps(self, device_index: int = 0) -> torch.Tensor:
+        """[reader cores, 16] int64: the reader's and the K sender's per-slab stamps of the last launch."""
+        t = ttnn.to_torch(ttnn.get_device_tensors(self.reader_stamps)[device_index]).to(torch.int64) & 0xFFFFFFFF
+        return t.reshape(-1, 16)
 
     def read_mcast_timing(self, device_index: int = 0) -> torch.Tensor:
         """[reader cores (left column rows 0..7, then right), 16] int64: the K sender's words of the last launch."""
@@ -405,6 +427,7 @@ class SparseMla:
                 + ([("SM_FRAMES", "1")] if self.geometry is not None else [])
                 + form_defines
                 + list(stamp)
+                + self._rstamp()
                 # (the next own slab's rows requested before this slab's scales are copied: SM_READ_AHEAD)
                 + ([("SM_READ_AHEAD", "1")] if os.environ.get("HY4_SM_READ_AHEAD") == "1" else []),
                 common_runtime_args=[kv.buffer_address(), sel.buffer_address(), layer] + form_args,
@@ -720,7 +743,7 @@ class SparseMla:
                 core_ranges=self.readers,
                 compile_time_args=sel_ct,
                 named_compile_time_args=named_r,
-                defines=list(defines) + self.mcast_defines + k_defines + stamp_r + fwd,
+                defines=list(defines) + self.mcast_defines + k_defines + stamp_r + fwd + self._rstamp(),
                 common_runtime_args=[sel.buffer_address()] + self.coords + k_args,
                 config=_dm(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.NOC_0),
             ),

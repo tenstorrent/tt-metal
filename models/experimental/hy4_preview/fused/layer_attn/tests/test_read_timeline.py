@@ -183,6 +183,11 @@ def p2_rows(label, a, words, root):
         tab.add("post hub: ctx complete to units done", c, us(hub[1], hub[3]))
         tab.add("post hub: ctx complete to partial handed", c, us(hub[1], hub[4]))
         units_rows(tab, a, words, c, "post", a.post, hub[1], "ctx complete")
+    tab.log()
+    from models.experimental.hy4_preview.fused.layer_attn.tests.test_p2 import reader_slab_times
+
+    reader_slab_times(a, f"HY4_RT {label} P2")
+    tab = Table(label + " P2", root)
     red = five(a.t, words, root, a.t.reduce_cores(root)[0])
     tab.add("reduce core: its start to stage 1 landed", root, us(red[0], red[1]))
     tab.add("reduce core: its start to stage 2 landed", root, us(red[0], red[2]))
