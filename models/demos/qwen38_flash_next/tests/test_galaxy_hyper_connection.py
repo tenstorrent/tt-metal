@@ -7,6 +7,7 @@ Each mesh row gets its own tokens (residual streams h and block output y); every
 reference: the block input, the per-stream gains and the updated residual. The streams get different scales so
 a norm over the wrong group cannot pass.
 """
+
 import pytest
 import torch
 
@@ -24,6 +25,10 @@ TOKENS = [17, 32, 100, 128, 64, 65, 256, 257, 512]
 TOKEN_IDS = ["decode17", "decode32", "prefill100", "prefill128"]
 TOKEN_IDS += ["prefill64", "prefill65", "prefill256", "prefill257", "prefill512"]
 STREAM_SCALES = (0.5, 1.0, 2.0, 4.0)
+# The fused write (tt/fused/hc_write.py): decode batches (one tile row, one with tile padding) and prefills (several
+# tile rows, one with padding; 4096 the 1024 x 32 users bench prefill's rows per chip).
+FUSED_TOKENS = [4, 17, 32]
+FUSED_PREFILL_TOKENS = [100, 128, 4096]
 
 
 def _hc(mesh_device, cfg, hf_module, combine=True, cache_dir=None, sd=None, fused=False):
@@ -103,6 +108,25 @@ def test_final_mixer_matches_hf(mesh_device, tokens):
 
 @torch.no_grad()
 @parametrize_galaxy()
+@pytest.mark.parametrize("tokens", FUSED_PREFILL_TOKENS, ids=[f"prefill{n}" for n in FUSED_PREFILL_TOKENS])
+def test_fused_prefill_final_mixer_matches_hf(mesh_device, tokens):
+    """The final mixer (no injection) with fused_prefill: the stream norms, the activation (tt/fused/hc_act.py without
+    the inject tile) and the stream sum fused, close to the chain and matching HF."""
+    cfg = ref.text_config()
+    hf_mixer = ref.hyper_connection(cfg, seed=2, combine=False)
+    mixer = _hc(mesh_device, cfg, hf_mixer, combine=False)
+    h, _ = _inputs(mesh_device.shape[0], tokens, cfg, seed=3)
+    x_ref, _, _ = _reference(hf_mixer, h)
+    h_tt = to_rows(mesh_device, h[:, None])
+    chain = per_device(mesh_device, mixer.mix(h_tt))
+    mixer.fused_prefill = True
+    fused = per_device(mesh_device, mixer.mix(h_tt))
+    assert_rows_match(fused, chain[:, 0], 0.9999, f"fused final mixer vs chain N={tokens}")
+    assert_rows_match(fused, x_ref, PCC, f"fused final mixer vs HF N={tokens}")
+
+
+@torch.no_grad()
+@parametrize_galaxy()
 def test_expand_streams_copies_embedding(mesh_device):
     cfg = ref.text_config()
     e = torch.randn(mesh_device.shape[0], 32, cfg.hidden_size).to(torch.bfloat16)
@@ -135,12 +159,6 @@ def test_hyper_connection_loads_weights_from_device_cache(mesh_device, tmp_path)
         torch.testing.assert_close(b, a, rtol=0, atol=0)
 
 
-# The fused write (tt/fused/hc_write.py): decode batches (one tile row, one with tile padding) and prefills (several
-# tile rows, one with padding; 4096 the 1024 x 32 users bench prefill's rows per chip).
-FUSED_TOKENS = [4, 17, 32]
-FUSED_PREFILL_TOKENS = [100, 128, 4096]
-
-
 @torch.no_grad()
 @parametrize_galaxy()
 @pytest.mark.parametrize("y_dtype", [ttnn.bfloat16, ttnn.float32], ids=["bf16", "fp32"])
@@ -169,6 +187,33 @@ def test_fused_write_is_the_chain(mesh_device, tokens, y_dtype):
     fused = per_device(mesh_device, hc.forward_post(h_tt, y_tt, gains))
     torch.testing.assert_close(fused, chain, rtol=0, atol=0)
     assert_rows_match(fused, post_ref, PCC, f"fused residual update N={tokens}")
+
+
+@torch.no_grad()
+@parametrize_galaxy()
+@pytest.mark.parametrize("tokens", FUSED_PREFILL_TOKENS, ids=[f"prefill{n}" for n in FUSED_PREFILL_TOKENS])
+def test_fused_prefill_read_matches_the_chain(mesh_device, tokens):
+    """With fused_prefill, a prefill's read starts and ends in one program each (tt/fused/hc_stream_norm.py: the stream
+    RMSNorms with fp32 statistics, bf16 once; tt/fused/hc_stream_sum.py: bf16 gate * xn, the fp32 stream sum, bf16
+    once) instead of the chain's slices, norms, concat, multiply, adds and typecast: the block input and the gains stay
+    the chain's to their rounding and match HF."""
+    cfg = ref.text_config()
+    hf_hc = ref.hyper_connection(cfg)
+    hc = _hc(mesh_device, cfg, hf_hc)
+    h, y = _inputs(mesh_device.shape[0], tokens, cfg, seed=8)
+    x_ref, inj_ref, _ = _reference(hf_hc, h, y)  # the reference needs a block output; only the read is compared
+    h_tt = to_rows(mesh_device, h[:, None])
+    x_chain, gains_chain = (per_device(mesh_device, t) for t in hc.forward_pre(h_tt))
+    hc.fused_prefill = True
+    x_fused, gains_fused = (per_device(mesh_device, t) for t in hc.forward_pre(h_tt))
+    assert_rows_match(x_fused, x_chain[:, 0], 0.9999, f"fused read vs chain N={tokens}")
+    assert_rows_match(x_fused, x_ref, PCC, f"fused read vs HF N={tokens}")
+    gains = 2 * gains_fused[..., : cfg.hc_count]  # device keeps sigmoid(.), HF 2 sigmoid(.)
+    torch.testing.assert_close(gains_fused, gains_chain, atol=2e-2, rtol=0)
+    for c in range(mesh_device.shape[1]):
+        torch.testing.assert_close(gains[:, c], inj_ref, atol=2e-2, rtol=0)
+    differs = (x_fused != x_chain).float().mean().item()
+    print(f"N={tokens}: {100 * differs:.3f}% of block-input elements differ from the chain (rounding)")
 
 
 @torch.no_grad()

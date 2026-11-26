@@ -91,7 +91,8 @@ class OpTimer:
                     return _original(op, *args, **kwargs)
                 shape = next((tuple(a.shape) for a in args if isinstance(a, ttnn.Tensor)), None)
                 if shape is None:
-                    shape = next((tuple(a[0].shape) for a in args if isinstance(a, (list, tuple)) and a), ())
+                    lists = (a for a in args if isinstance(a, (list, tuple)) and a and isinstance(a[0], ttnn.Tensor))
+                    shape = next((tuple(a[0].shape) for a in lists), ())  # concat: its first input
                 ttnn.synchronize_device(timer.mesh)
                 timer._depth += 1
                 key = (op.python_fully_qualified_name, shape)
