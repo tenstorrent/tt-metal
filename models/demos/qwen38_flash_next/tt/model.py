@@ -3167,26 +3167,28 @@ class Qwen38FlashNextModel:
         return contexts
 
     def _verify_ngram(self, tokens, active):
-        """The PLE n-gram embeddings of a verify step's n inputs per user, one host lookup per user column and PLE
-        layer for all n (decode_ngram_values takes one token) -> ({PLE layer index: bf16 [rows, users, n, E]}, the
-        n-gram contexts after each input but the last, as spec_verify.ple_contexts). The active users' contexts
-        advance by the n inputs; a context is the last ngram_size - 1 tokens, so the ones in between need no lookup."""
-        n = tokens.shape[-1]
+        """The PLE n-gram embeddings of a verify step's n inputs per user, one host lookup per PLE layer for every user
+        and all n inputs (as decode_ngram_values; the table gather costs per call, not per row: one call per user
+        column cost ~4x, 11-14 ms per step on 48 layers) -> ({PLE layer index: bf16 [rows, users, n, E]}, the n-gram
+        contexts after each input but the last, as spec_verify.ple_contexts). The active users' contexts advance by the
+        n inputs; a context is the last ngram_size - 1 tokens, so the ones in between need no lookup."""
+        rows, cols, n = tokens.shape
         values, contexts = {}, [{} for _ in range(n - 1)]
+        stacked = tokens.transpose(0, 1).reshape(cols * rows, n)  # column c's users at [c * rows, (c + 1) * rows)
         for layer in self._ple_layers():
-            embs = []
+            prev_all = torch.cat([torch.as_tensor(s.token_context, dtype=torch.long) for s in layer.ple_states], dim=0)
+            emb, after = layer.ngram.forward_host(stacked, previous_context=prev_all)  # [cols * rows, n, E]
+            width = prev_all.shape[1]
+            seq = torch.cat([prev_all, stacked], dim=1)  # the context after input t: seq[:, t + 1 : ..]
             for c, state in enumerate(layer.ple_states):
-                prev = torch.as_tensor(state.token_context, dtype=torch.long)
-                emb, after = layer.ngram.forward_host(tokens[:, c, :], previous_context=prev)  # [rows, n, E]
-                embs.append(emb)
-                width = prev.shape[1]
-                seq = torch.cat([prev, tokens[:, c, :]], dim=1)  # the context after input t: seq[:, t + 1 : ..]
+                users = slice(c * rows, (c + 1) * rows)
+                prev, on = prev_all[users], active[:, c]
                 for t in range(n - 1):
                     contexts[t][(layer.layer_idx, c)] = torch.where(
-                        active[:, c, None], seq[:, t + 1 : t + 1 + width], prev
+                        on[:, None], seq[users, t + 1 : t + 1 + width], prev
                     )
-                state.token_context[active[:, c]] = after[active[:, c]].to(torch.long)
-            values[layer.layer_idx] = torch.stack(embs, dim=1).to(torch.bfloat16)  # [rows, users, n, E]
+                state.token_context[on] = after[users][on].to(torch.long)
+            values[layer.layer_idx] = emb.reshape(cols, rows, n, -1).transpose(0, 1).contiguous().to(torch.bfloat16)
         return values, contexts
 
     def verify_slots_device(self, inputs, keep=False):

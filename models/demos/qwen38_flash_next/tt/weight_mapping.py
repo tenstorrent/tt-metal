@@ -203,6 +203,7 @@ class NgramTable:
         self.dim = self._maps[0].shape[1]
         assert all(m.shape == self._maps[0].shape for m in self._maps), "n-gram shards differ in shape"
         self.num_rows = self.rows_per_shard * len(self._maps)
+        self._views = [m.view(np.ndarray) for m in self._maps]  # plain ndarrays: no np.memmap per-index overhead
 
     def byte_ranges(self):
         """(file, byte offset, bytes) of every shard's rows in its safetensors file."""
@@ -210,10 +211,11 @@ class NgramTable:
 
     def preload(self, background=True):
         """Read every shard into the page cache (NgramPreload): a decode step's ~500 random rows then come from memory,
-        not from disk (with a fresh page cache the lookup took ~110 ms per decode step of 32 users vs ~2 ms warm).
+        not from disk (with a fresh page cache the lookup took ~110 ms per decode step of 32 users vs ~2 ms warm). Then
+        maps them into this process (populate_page_tables), after the preload reports done.
         background: in a daemon thread, so that startup does not wait for it; NgramPreload.wait waits for it.
         -> the NgramPreload (done when it returns, unless background)."""
-        return NgramPreload(self.byte_ranges()).start(background=background)
+        return NgramPreload(self.byte_ranges(), after=self.populate_page_tables).start(background=background)
 
     def resident_fraction(self):
         """The share of the table's pages in the page cache now (mincore over the memory maps); None where mincore
@@ -221,15 +223,47 @@ class NgramTable:
         return resident_fraction(self._maps)
 
     def __getitem__(self, ids):
-        """ids: integer tensor of global row indices, any shape -> bf16 tensor [*ids.shape, dim]."""
-        flat = ids.reshape(-1).long()
-        assert int(flat.min()) >= 0 and int(flat.max()) < self.num_rows, "n-gram row index out of range"
-        shard, row = flat // self.rows_per_shard, flat % self.rows_per_shard
-        out = np.empty((flat.numel(), self.dim), dtype=np.uint16)
-        for s in torch.unique(shard).tolist():
-            sel = (shard == s).nonzero().flatten()
-            out[sel.numpy()] = self._maps[s][row[sel].numpy()]
+        """ids: integer tensor of global row indices, any shape -> bf16 tensor [*ids.shape, dim].
+
+        The ids sorted (sparse_rows passes them sorted already), each shard's run found by its boundaries, one slice
+        per shard hit on plain ndarray views of the maps: a decode step's ~500 rows touch ~126 of the 128 shards, and
+        a per-shard nonzero / np.memmap index cost ~12 us each (~1.5 ms per call, 2026-11-26 CPU profile)."""
+        flat = ids.reshape(-1).long().numpy()
+        out = np.empty((flat.size, self.dim), dtype=np.uint16)
+        if flat.size:
+            assert int(flat.min()) >= 0 and int(flat.max()) < self.num_rows, "n-gram row index out of range"
+            order = np.argsort(flat, kind="stable")
+            ordered = flat[order]
+            shard = ordered // self.rows_per_shard
+            row = ordered - shard * self.rows_per_shard
+            bounds = np.flatnonzero(np.diff(shard)) + 1
+            for a, b in zip(np.concatenate(([0], bounds)).tolist(), np.concatenate((bounds, [flat.size])).tolist()):
+                out[order[a:b]] = self._views[int(shard[a])][row[a:b]]
         return torch.from_numpy(out).view(torch.bfloat16).reshape(*ids.shape, self.dim)
+
+    def populate_page_tables(self):
+        """Map every page of the table into this process now (madvise MADV_POPULATE_READ, Linux >= 5.14) -> True when
+        done. The page cache holding the table is not enough: each first touch of a page by the process is a minor
+        fault (~6 us; ~500 per decode step of random rows, about half the lookup time, 2026-11-26 CPU profile). Costs
+        ~8-15 s for the 95 GiB table and ~192 MiB of page tables; pages the kernel evicts later fault in again as
+        before. Through ctypes, so the GIL is released while it runs (a background preload thread)."""
+        import ctypes
+        import ctypes.util
+        import mmap
+
+        name = ctypes.util.find_library("c")
+        if name is None:
+            return False
+        libc = ctypes.CDLL(name, use_errno=True)
+        libc.madvise.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int)
+        page = mmap.PAGESIZE
+        for m in self._maps:
+            start = m.ctypes.data - m.ctypes.data % page
+            end = m.ctypes.data + m.nbytes
+            for pos in range(start, end, POPULATE_CHUNK_BYTES):
+                if libc.madvise(pos, min(POPULATE_CHUNK_BYTES, end - pos), MADV_POPULATE_READ) != 0:
+                    return False  # an older kernel (EINVAL) or an unreadable page: lookups fault in as before
+        return True
 
 
 class ResidentNGramTable:
@@ -305,6 +339,9 @@ class ResidentNGramTable:
 PRELOAD_READ_BYTES = 64 << 20
 # The preload's progress is logged at every PRELOAD_LOG_BYTES read (~10 lines for the 95.4 GiB table).
 PRELOAD_LOG_BYTES = 10 << 30
+# madvise(2) MADV_POPULATE_READ (Linux >= 5.14): fault the table's pages into the process's page tables up front.
+MADV_POPULATE_READ = 22
+POPULATE_CHUNK_BYTES = 1 << 30
 
 
 class NgramPreload:
@@ -318,8 +355,10 @@ class NgramPreload:
     States: started (start() was called), done (the reads finished or failed: wait() returns), failed (error is set).
     bytes_read / total_bytes and seconds give progress and duration."""
 
-    def __init__(self, ranges, read_bytes=PRELOAD_READ_BYTES):
+    def __init__(self, ranges, read_bytes=PRELOAD_READ_BYTES, after=None):
         self.ranges = tuple(ranges)  # (path, byte offset, bytes)
+        self.after = after  # () -> bool, run once the reads are done and reported (NgramTable.populate_page_tables)
+        self.after_ok = None  # its result: None until it ran (or with no after / a failed preload)
         self.total_bytes = sum(n for _, _, n in self.ranges)
         self.read_bytes = read_bytes
         self.bytes_read = 0
@@ -398,8 +437,16 @@ class NgramPreload:
             self._done.set()
         if self.failed:
             logger.warning(f"n-gram table preload failed: {self.describe()}")
-        else:
-            logger.info(f"n-gram table preload done: {self.describe()}")
+            return
+        logger.info(f"n-gram table preload done: {self.describe()}")
+        if self.after is not None:
+            t1 = time.perf_counter()
+            try:
+                self.after_ok = bool(self.after())
+            except Exception as e:  # an optimisation only: lookups work without it
+                self.after_ok = False
+                logger.warning(f"n-gram table page tables not populated: {type(e).__name__}: {e}")
+            logger.info(f"n-gram table page tables populated: {self.after_ok} in {time.perf_counter() - t1:.1f} s")
 
 
 def resident_fraction(arrays, chunk_bytes=1 << 30):

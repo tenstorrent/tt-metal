@@ -184,7 +184,11 @@ def test_verify_ngram_equals_sequential_lookups():
     start = [s.token_context.clone() for s in ple.ple_states]
     tokens = torch.randint(0, 9, (rows, users, n), generator=g)
     active = torch.tensor([[True, False, True], [True, True, False]])
+    calls = []
+    real = ple.ngram.forward_host
+    ple.ngram.forward_host = lambda ids, previous_context: calls.append(ids.shape) or real(ids, previous_context)
     values, contexts = Qwen38FlashNextModel._verify_ngram(model, tokens, active)
+    assert calls == [(users * rows, n)], "one lookup per PLE layer for every user (the table gather costs per call)"
     assert values[1].shape == (rows, users, n, 3)
     for c in range(users):
         ctx = start[c].clone()
