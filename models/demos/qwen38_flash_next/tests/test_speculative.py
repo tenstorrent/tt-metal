@@ -369,3 +369,18 @@ def test_input_activity_must_be_a_prefix(monkeypatch, expect_error):
         m.verify_input_activity(takes, 3)
     broadcast = m.verify_input_activity(torch.ones(2, 4, dtype=torch.bool), 3)
     assert broadcast.shape == (2, 4, 3) and bool(broadcast.all())
+
+
+def test_bench_spec_reports_the_mean_users_rate():
+    """The bench's batch steps until its slowest user is done; the mean user's rate (per-user progress, as serving
+    and M0's per-user TPOT see it) is the full step time over the mean user's tokens per step."""
+    from types import SimpleNamespace
+
+    from models.demos.qwen38_flash_next.perf.bench_spec import mean_user_rate
+
+    gen = SimpleNamespace(last_spec_stats={"tokens_per_step_mean": 2.5})
+    spec = SimpleNamespace(decode_s=2.0, decode_steps=10)  # 200 ms per step
+    r = mean_user_rate(gen, spec, plain_ms_per_token=100.0)
+    assert r["step_ms_full"] == pytest.approx(200.0)
+    assert r["ms_per_token_mean_user"] == pytest.approx(80.0)
+    assert r["speedup_mean_user"] == pytest.approx(1.25)

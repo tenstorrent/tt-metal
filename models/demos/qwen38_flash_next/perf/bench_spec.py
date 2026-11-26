@@ -54,8 +54,9 @@ def parse(argv=None):
     p.add_argument(
         "--policy",
         default=None,
-        help="also run one generation whose step width a policy picks among --k (tt/spec_policy.py): 'cost' "
-        "(SpecPolicy, the StepCost estimates) or a k-by-live-users table such as '1-8:4,9-16:3,17-32:2'",
+        help="also run one generation whose step width a policy picks among --k (tt/spec_policy.py): 'measured' "
+        "(SpecPolicy on this run's own step time of each k), 'cost' (SpecPolicy, the StepCost estimates) or a "
+        "k-by-live-users table such as '1-8:4,9-16:3,17-32:2'",
     )
     p.add_argument("--out", type=Path, help="write the results as JSON")
     a = p.parse_args(argv)
@@ -78,6 +79,22 @@ def prompts(gen, a):
     if a.prompts == "long":
         return bench.long_text_tokens(tokenizer, a.batch, a.isl)
     return bench.text_tokens(tokenizer, a.batch, a.isl)
+
+
+def mean_user_rate(gen, spec, plain_ms_per_token):
+    """The mean user's rate of a speculative generation, as serving with per-user progress sees it: the batch here
+    steps until its slowest user is done, so tokens / steps is the slowest user's rate; the mean user gets
+    last_spec_stats' tokens_per_step_mean per step it takes (M0's TPOT is per user). -> {"tokens_per_step_mean_user",
+    "ms_per_token_mean_user", "speedup_mean_user"}."""
+    step_ms = 1e3 * spec.decode_s / max(spec.decode_steps, 1)  # the whole step: verify, MTP chain, host work
+    tokens = gen.last_spec_stats["tokens_per_step_mean"]
+    ms = step_ms / tokens
+    return {
+        "step_ms_full": step_ms,
+        "tokens_per_step_mean_user": tokens,
+        "ms_per_token_mean_user": ms,
+        "speedup_mean_user": plain_ms_per_token / ms,
+    }
 
 
 def run(gen, a):
@@ -129,11 +146,16 @@ def run(gen, a):
             "first_difference": first_difference.tolist(),
             "first_difference_median": float(first_difference.float().median()),
             "users": int(same.numel()),
+            **mean_user_rate(gen, spec, result["plain"]["ms_per_token"]),
         }
     if a.policy:
-        from models.demos.qwen38_flash_next.tt.spec_policy import KByLive, SpecPolicy
+        from models.demos.qwen38_flash_next.tt.spec_policy import KByLive, SpecPolicy, TableCost
 
-        policy = SpecPolicy(a.k) if a.policy == "cost" else KByLive(a.policy)
+        if a.policy == "measured":  # this run's own step time of each k (its fixed-k runs above), at its batch
+            table = {k: result["spec"][k]["step_ms_full"] for k in a.k}
+            policy = SpecPolicy(a.k, cost=TableCost(table))
+        else:
+            policy = SpecPolicy(a.k) if a.policy == "cost" else KByLive(a.policy)
         assert set(policy.widths) <= set(a.k), f"policy widths {policy.widths} not all in --k {a.k}"
         spec = gen.generate_speculative(ids, a.osl, max(a.k), stop_at_eos=False, drafter=a.drafter, policy=policy)
         same = (spec.tokens == plain.tokens).all(dim=1)
@@ -148,6 +170,7 @@ def run(gen, a):
             "acceptance_mean": gen.last_spec_stats["acceptance_mean"],
             "steps_per_width": gen.last_spec_stats["policy"]["steps_per_width"],
             "users": int(same.numel()),
+            **mean_user_rate(gen, spec, result["plain"]["ms_per_token"]),
         }
     return result
 
@@ -165,6 +188,14 @@ def report(result):
             f"{r['speedup']:6.2f}x  {r['users_identical']}/{r['users']}  {r.get('first_difference_median', '-')}  "
             f"{r.get('acceptance_mean', 0):.3f}/{r.get('acceptance_min', 0):.3f}"
         )
+    # The batch above steps until its slowest user is done; serving (per-user progress) gives the mean user's rate.
+    print("mean user (per-user progress): k  full step ms  tokens/step  ms/token  speedup")
+    for k, r in result["spec"].items():
+        if "ms_per_token_mean_user" in r:
+            print(
+                f"MEAN_USER {k}  {r['step_ms_full']:8.1f}  {r['tokens_per_step_mean_user']:6.2f}  "
+                f"{r['ms_per_token_mean_user']:7.1f}  {r['speedup_mean_user']:5.2f}x"
+            )
     r = result["spec"].get("policy")
     if r:
         print(
