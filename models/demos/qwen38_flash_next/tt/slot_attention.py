@@ -971,7 +971,11 @@ SLOT_ATTENTION_OPTS = AttentionOpts(full_head_rope=False)
 
 
 def verify_row(x, t):
-    """Row t of a projection over a verify pass's rows [1, heads, n, W] -> [1, heads, 1, W] (input t's)."""
+    """Row t of a projection over a verify pass's rows [1, heads, n, W] -> [1, heads, 1, W] (input t's). None stays
+    None: with the fused input projection (TEN-49) _qkv returns (qkv, gate, None), the None telling the head split
+    the layout."""
+    if x is None:
+        return None
     return ttnn.slice(x, (0, 0, t, 0), (1, x.shape[1], t + 1, x.shape[-1]))
 
 
@@ -1338,7 +1342,8 @@ class Qwen38SlotAttention(AttentionOpsMixin, TPAttention):
             if after_input is not None:
                 after_input(t)
         for p in projected:
-            ttnn.deallocate(p)
+            if p is not None:  # the fused projection's vp sentinel (verify_row)
+                ttnn.deallocate(p)
         gated = ttnn.concat(flats, dim=2, memory_config=ttnn.DRAM_MEMORY_CONFIG)  # [1, 1, n, NH * HD]
         for f in flats:
             ttnn.deallocate(f)

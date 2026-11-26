@@ -335,3 +335,11 @@ def test_layer_default_is_per_input(monkeypatch):
     slots = _Slots(2)
     assert layer._attend_verify("x", slots) == [("y", ("rows", 0)), ("y", ("rows", 1))]
     assert calls == [] and per_input == [("rows", 0), ("rows", 1)]
+
+
+def test_verify_row_keeps_the_fused_projection_sentinel():
+    """With the fused input projection (TEN-49, on by default) _qkv returns (qkv, gate, None): the P3 verify path
+    takes row t of each projection and must pass the None through (Galaxy 2026-11-26: AttributeError on it)."""
+    from models.demos.qwen38_flash_next.tt.slot_attention import verify_row
+
+    assert verify_row(None, 2) is None

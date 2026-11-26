@@ -81,12 +81,15 @@ def _per_input(att, x, steps, cols, dim):
     """T forward_decode_slots calls -> (outputs per chip [1, 1, T * cols, dim], block sum clones after each input)."""
     outs, sums = [], []
     for t, s in enumerate(steps):
-        x_t = ttnn.slice(x, (0, 0, t * cols, 0), (1, 1, (t + 1) * cols, dim))
+        # forward_decode_slots frees its input: give it a copy. At T = 1 the slice is the whole of x and may share
+        # x's buffer (an alias), so freeing it freed x and the rows path then read freed memory (segfault, 2026-11-26).
+        part = ttnn.slice(x, (0, 0, t * cols, 0), (1, 1, (t + 1) * cols, dim))
+        x_t = ttnn.clone(part)
+        if part.buffer_address() != x.buffer_address():
+            ttnn.deallocate(part)
         y = att.forward_decode_slots(x_t, s.cos, s.sin, s.rows, s.positions, s.active, qsa=s.qsa)
         outs.append(_chips(y))
         ttnn.deallocate(y)
-        if x_t is not x:
-            ttnn.deallocate(x_t)
         sums.append(ttnn.clone(att.indexer._acc))
     return [torch.cat([o[c] for o in outs], dim=2) for c in range(len(outs[0]))], sums
 
