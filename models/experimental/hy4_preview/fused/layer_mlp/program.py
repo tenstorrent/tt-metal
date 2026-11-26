@@ -240,8 +240,13 @@ class MlpLayer:
         shared_with=None,
         pair_sum=None,
         out_split=None,
+        root_free=None,
     ):
         """For a caller that chains layers (fused/model); every default is the half as it was:
+        root_free (8 rows): cores of the root that the MoE piece's placement must leave to other kernels of the
+            program (their working cores move to idle cores of their role, as at 16 rows): the cores of ``site``
+            when the program's site is not the default one. fused/model runs the dense FFN of a 16-row pass as two
+            8-row programs, the second on the second site (its rows as Views: ``site_tensors``).
         rows: token rows of a pass, 8 or 16. 16 (MoE layers, a grouped split): ONE program for 16 rows, the experts'
             and the router's weights streamed once (fused/moe RoutedExperts(rows=16): [16, 32] row tiles through
             hifi_mm16, the large buffers per role); the payload of both cross-chip steps is 196,608 B; the root runs
@@ -411,7 +416,10 @@ class MlpLayer:
             (ox, oy), per = SITE2["origin"], SITE2["per_row"]
             self.site2_cores = [(ox + i % per, oy + i // per) for i in range(SITE2["num_cores"])]
             root_kwargs["relocate"] = self._root_moves(root_gate_up, kwargs.get("down_per_bank", 4))
-        if other is not None and other.rows == rows:
+        elif root_free:
+            self.site2_cores = [tuple(c) for c in root_free]
+            root_kwargs["relocate"] = self._root_moves(root_gate_up, kwargs.get("down_per_bank", 4))
+        if other is not None and other.rows == rows and not root_free:  # (another placement: its own words)
             root_kwargs["tensors_from"] = other.op_root
         self.op_root = moe.RoutedExperts(mesh_device, share, defines=defines, hub_tensors=root_tensors, **root_kwargs)
         self._adopt_root()
@@ -667,7 +675,9 @@ class MlpLayer:
         rt += [self.n_down(coord), op.out.buffer_address()] + t.feed_args(coord)
         hub.runtime_args[op.hub.x][op.hub.y] = rt
         if topo.is_head(coord):
-            targets, f_address = None, self.f.buffer_address()
+            # (F as a View: a range of another tensor on the site's cores)
+            f = self.f
+            targets, f_address = None, tp.address(f.tensor) + f.offset if hasattr(f, "offset") else f.buffer_address()
             if root and self.out_split:
                 # F is two 8-row payloads: the first half of the reduce cores hold rows 0..7 (the first site's F
                 # rows, in its core order), the second half rows 8..15 (the second site's)
@@ -752,10 +762,10 @@ class MlpLayer:
                 desc, chip_io = self._chip_program(coord, post)
                 io += chip_io
                 mesh_desc[ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(*coord), ttnn.MeshCoordinate(*coord))] = desc
-            io = self.t.io() + io + [self.f]
+            io = self.t.io() + io + [self.f.io if hasattr(self.f, "offset") else self.f]
             unique = []
             for tensor in io:
-                if not any(tensor is u for u in unique):
+                if tensor is not None and not any(tensor is u for u in unique):
                     unique.append(tensor)
             self._programs[post] = (unique, mesh_desc)
         return self._programs[post]
