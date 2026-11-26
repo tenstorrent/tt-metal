@@ -42,13 +42,11 @@ from loguru import logger
 
 import ttnn
 from models.experimental.hy4_preview.fused.model import decode_model as DM
-from models.experimental.hy4_preview.fused.model.program import ROWS, Stack, is_mock
+from models.experimental.hy4_preview.fused.model.program import DEFAULT_RING, DEFAULT_WORKER_L1, ROWS, Stack, is_mock
 from models.experimental.hy4_preview.fused.model.tests import test_decode_model as TD
 
-# Blackhole (tt_metal/hw/inc/internal/tt-1xx/blackhole/dev_mem_map.h, bh_hal_tensix.cpp): the ring starts at MEM_MAP_END
-# (41,888) and ends where the worker L1 starts: by default at 112,576 (69 KB behind, rounded up to 64 B)
-DEFAULT_RING = 70_688
-DEFAULT_WORKER_L1 = 1536 * 1024 - 41_888 - DEFAULT_RING  # 1,460,288: what the mesh is opened with by default
+# (the ring's place and default size on Blackhole: fused/model/program.py; a test opens the mesh with the DEFAULT ring
+# unless HY4_RING_EXTRA says otherwise)
 EXTRA = int(os.environ.get("HY4_RING_EXTRA", "0"))
 RING = int(os.environ.get("HY4_RING_BYTES", str(DEFAULT_RING + EXTRA)))
 

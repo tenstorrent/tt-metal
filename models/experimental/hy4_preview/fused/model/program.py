@@ -59,9 +59,12 @@ ROWS = ML.ROWS
 # g50r_map_L6 / g50r_map_L6_aps, g50r_aps_dm6_P31; HY4_ATTN_PAIR_SUM=0: P2's sums slot by slot, as they were)
 ATTN_PAIR_SUM_DEFAULT = "1"
 # the attention half's two switches of 2026-11-26 afternoon (Stack: the fast defaults' append_stack; set_indexer's
-# windowed merge), each with its environment switch
-ATTN_APPEND_STACK_DEFAULT = "0"
-TOPK_WIN_DEFAULT = "0"
+# windowed merge), each with its environment switch. On since the 6-layer check of 16:20 UTC: golden prompt 31 224 of
+# 256 tokens, logits pcc min 0.992737 mean 0.996725, control 240; prompt 3000 48 of 48, 0.995662 / 0.997141: every
+# figure the same with and without them (g50x_dm6_P31_sw, g50x_dm6_P3000_sw / _base); the 6-layer step at the AgentX
+# shape 2.970 -> 2.804 ms (g50x_map_L6_ring24 / g50x_map_L6_sw_ring24, both with a 24 KB longer kernel config ring).
+ATTN_APPEND_STACK_DEFAULT = "1"
+TOPK_WIN_DEFAULT = "1"
 # the canary's words on the MLP half's sender core of a head (kernels/canary.cpp): row 0 the check inside P2, row 1
 # the check inside the MLP program, rows 2 and 3 their scratch
 CANARY_CORE = M.SENDER
@@ -70,6 +73,25 @@ HIDDEN = A.HIDDEN
 PAYLOAD = A.PAYLOAD  # x and F: [8, 6144] BF16
 # arena ranges the MLP half uses (the attention's own are in layer_attn/program.py)
 MLP_STAGING, MLP_LANDING1 = A.A_STAGING, A.A_LANDING1  # sender / reduce cores
+
+
+# ---- the kernel config ring (tests/test_launch_ring.py has the mechanism and the replay of the host's layout) ---------
+# A Blackhole core's ring of kernel binaries and launch data lies between MEM_MAP_END (41,888) and the start of the
+# worker L1: 70,688 B by default. The three programs of a layer need 80.5 KB of binaries, so on the default ring
+# about every fourth launch of a pass's trace is recorded with a stall on the program directly before it (19 us in
+# series with the pass, each). A mesh opened with ``worker_l1_size=worker_l1_size()`` has a ring RING_EXTRA bytes
+# longer and every core RING_EXTRA bytes less allocatable L1.
+DEFAULT_RING = 70_688
+DEFAULT_WORKER_L1 = 1536 * 1024 - 41_888 - DEFAULT_RING  # 1,460,288
+RING_EXTRA = 16_384
+
+
+def worker_l1_size(extra=None) -> int:
+    """What to open the 8x4 mesh with (ttnn.open_mesh_device(worker_l1_size=)) for a kernel config ring ``extra``
+    bytes longer than the default (None: HY4_RING_EXTRA, else RING_EXTRA; 0: the default ring)."""
+    extra = int(os.environ.get("HY4_RING_EXTRA", RING_EXTRA)) if extra is None else int(extra)
+    assert extra >= 0 and extra % 64 == 0, extra
+    return DEFAULT_WORKER_L1 - extra
 
 
 def mlp_landing2(lay) -> int:
