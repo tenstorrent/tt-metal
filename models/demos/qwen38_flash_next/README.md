@@ -224,7 +224,7 @@ Every switch that changes what the model runs is read in one place, [`tt/run_con
 | Variable | Switch | Default |
 |---|---|---|
 | `QWEN38_GDN_DECODE_FUSED` | Fused `gdn_decode` kernel for the GDN decode | `1` |
-| `QWEN38_GDN_DRAM_READERS` | GDN input projection ([qkv \| z \| a \| b]) as a DRAM-sharded decode matmul with this many readers per DRAM bank (`1`-`3`); unset: the interleaved weight. The weight is zero-padded to full bank shards. The output projection keeps the 1D decode config (`QWEN38_DECODE_MATMUL_1D`), faster there. Needs `QWEN38_FUSED_PROJ=1` | unset |
+| `QWEN38_GDN_DRAM_READERS` | GDN input projection ([qkv \| z \| a \| b]) as a DRAM-sharded decode matmul with this many readers per DRAM bank (`1`-`3`); unset: the interleaved weight. The weight is zero-padded to full bank shards. The output projection keeps the 1D decode config (`QWEN38_DECODE_MATMUL_1D`), faster there. Needs `QWEN38_FUSED_PROJ=1`. **Off by default: with 2 readers the input projection is ~20% faster (46.7 → 37.4 us per chip), but that is ~0.33 ms of an ~89 ms decode step, below the noise, and the padded weight makes prefill 1.4-2% slower. Turn it on (with `2`) only when decode is more DRAM-bound, so that the ~9 us per GDN layer shows in the full model** | unset |
 | `QWEN38_SPARSE_PREFILL` | Sparse MoE experts in prefill | `1` |
 | `QWEN38_SPARSE_MIN_TOKENS` | Fewest tokens per mesh row of a prefill pass that takes the sparse experts (a multiple of 64) | `1024` |
 | `QWEN38_MULTICORE_ROUTER` | Multicore TopK MoE router | `1` |

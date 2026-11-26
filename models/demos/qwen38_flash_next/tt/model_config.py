@@ -192,6 +192,10 @@ class Qwen38FlashNextModelArgs(Qwen36ModelArgs):
         turns it back on for the folded qkvzab weight only: the out projection keeps its interleaved weight and the 1D
         decode config (tt/decode_matmul.py), faster than DRAM-sharded there (test_profile_gdn_dram_readers).
 
+        Off by default (Task 65.4): 2 readers make the input projection ~20% faster, below the noise of a full decode
+        step, and the padded weight makes prefill 1.4-2% slower; turn it on, with 2 readers, only when decode is more
+        DRAM-bound.
+
         The prefill matmul reads a DRAM-sharded weight with partly filled last banks wrongly
         (test_gdn_dram_sharded_layout), so the qkvzab weight is zero-padded to full bank shards of a whole number of
         tiles per reader (gdn.load_gdn_qkvzab_dram_sharded, in place of the interleaved one qwen36 loads without
