@@ -226,3 +226,41 @@ def test_verify_blocks_through_the_speculative_contract():
         assert done[row] == expected(p, len(done[row]))
     assert steps < 30 and m.blocks.get(4, 0) > 0  # two conversations on eight rows: blocks of up to four rows
     assert m.count["tokens_committed"] > m.count["decode_steps"] * 2
+
+
+def test_the_lower_half_of_a_freed_frame_is_copied_instead_of_prefilled_again():
+    """generator_vllm_topup.HYV4EngineTopUp: a second turn whose prefix ends in the UPPER half of the stored
+    conversation's last frame: vLLM's hit is the full frames below; the pass over the lower half is a pool copy."""
+    from models.experimental.hy4_preview.fused.serve.generator_vllm_topup import HYV4EngineTopUp
+
+    model = ScriptedPoolModel(max_positions=WIDTH * FRAME, pool_frames=40)
+    m, blocks = HYV4EngineTopUp(model, 8, WIDTH * FRAME, 40), Blocks(40)
+    rng = random.Random(7)
+    prompt = rand(rng, 2 * FRAME + 5000)  # ends in the upper half of its third frame
+    frames = frames_for(blocks, len(prompt))
+    first = prefill(m, prompt, frames, slot=0)
+    out = generate(m, {0: (frames, prompt, first)}, 8)[0]
+    assert out == expected(prompt, 8)
+    passes = m.count["prefill_passes"]
+    turn2 = prompt + rand(rng, 2000)  # (the recorded text of a replayed conversation, not what was generated)
+    frames2 = frames[:2] + blocks.take(2)  # vLLM: the two full frames hit, new blocks behind them
+    first2 = prefill(m, turn2, frames2, slot=1, start=2 * FRAME)
+    assert generate(m, {1: (frames2, turn2, first2)}, 8)[1] == expected(turn2, 8)
+    assert m.count["topups"] == 1 and model.calls["copy_pool"] == 1
+    assert m.count["prefill_passes"] - passes == 1  # [20,480, 23,384) only; without the copy: two passes
+    # a conversation that differs inside that half is prefilled: its digest is not on record
+    other = prompt[: 2 * FRAME + 100] + rand(rng, 6000)
+    frames3 = frames[:2] + blocks.take(2)
+    first3 = prefill(m, other, frames3, slot=2, start=2 * FRAME)
+    assert generate(m, {2: (frames3, other, first3)}, 5)[2] == expected(other, 5)
+    assert m.count["topups"] == 1
+    # the first conversation generated on below the middle of a NEW frame: that frame's record, if any, is void
+    long = rand(rng, 3 * FRAME + 4096 + 50)
+    frames4 = blocks.take(5)
+    first4 = prefill(m, long, frames4, slot=3)
+    out4 = generate(m, {3: (frames4, long, first4)}, 4)[3]
+    again = long + rand(rng, 300)
+    frames5 = frames4[:3] + blocks.take(2)
+    first5 = prefill(m, again, frames5, slot=4, start=3 * FRAME)
+    assert generate(m, {4: (frames5, again, first5)}, 4)[4] == expected(again, 4) and out4 == expected(long, 4)
+    assert m.count["topups"] == 2
