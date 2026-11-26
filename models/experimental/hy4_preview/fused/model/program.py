@@ -150,6 +150,7 @@ class Stack:
         canary=True,
         parse_only=False,
         mlp_split="tp32",
+        moe_defines=(),
     ):
         """canary: the heads but the root carry kernels/canary.cpp in P2 and in the MLP program (read_canary).
         parse_only: every sender of the three programs is built parse-only (it writes its argument table as it read
@@ -158,6 +159,9 @@ class Stack:
         mlp_split: the MoE layers' expert layout (MlpLayer(split=): "tp32" or "tp8g4", fused/layer_mlp/PLAN.md section
         15); the dense FFN of layer 0 keeps tp32."""
         self.mlp_split = mlp_split
+        # (compile-time defines of the MoE layers' kernels, e.g. HY4_GATE_UP_SHARED: every MoE layer's gate | up
+        # stream is then in the order the prefill stack's views read; the dense FFN's program does not get them)
+        self.moe_defines = tuple(moe_defines)
         assert M.SITE == A.SITE, "the two halves place the root's site differently"
         assert M.PAYLOAD == A.PAYLOAD
         self.mesh = mesh_device
@@ -293,6 +297,7 @@ class Stack:
                 transport=self._transport,
                 hub_tensors=hub,
                 split="tp32" if dense else self.mlp_split,
+                **({} if dense or not self.moe_defines else {"moe_defines": list(self.moe_defines)}),
             )
         return self.mlps[dense]
 

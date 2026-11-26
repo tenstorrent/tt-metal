@@ -12,6 +12,7 @@ next to the replay alone (20 replays behind one synchronize).
 expert union is that of unrelated rows. Lines start with HY4_HS.
 """
 
+import os
 import time
 
 import pytest
@@ -24,6 +25,7 @@ from models.experimental.hy4_preview.fused.model.program import ROWS, is_mock
 from models.experimental.hy4_preview.fused.model.tests import test_decode_model as TD
 
 STEPS = 48
+ORDER = os.environ.get("HY4_DM_ORDER", "present")  # "shared": every MoE layer's gate | up in the shared order
 
 
 class Clock:
@@ -54,8 +56,10 @@ def test_host_share(monkeypatch):
     for r in range(ROWS):
         ids = [int(t) for t in texts[r % 4]["input_ids"]]
         feeds.append(ids[7 * (r // 4) :])
-    label = f"host share of a pass [{TD.LAYERS} layers, experts {TD.SPLIT}]"
-    model = DecodeModel.open(layers=TD.LAYERS, max_positions=16_384, check_every=0, mlp_split=TD.SPLIT)
+    label = f"host share of a pass [{TD.LAYERS} layers, experts {TD.SPLIT}, order {ORDER}]"
+    model = DecodeModel.open(
+        layers=TD.LAYERS, max_positions=16_384, check_every=0, mlp_split=TD.SPLIT, expert_order=ORDER
+    )
     try:
         model.step([0] * ROWS, [0] * ROWS)
         model.step([0] * ROWS, [1] * ROWS)

@@ -39,6 +39,7 @@ from models.experimental.hy4_preview.tt import prefill_bridge as pb
 
 MAX_SEQ = int(os.environ.get("HY4_PDM_MAX_SEQ", "16384"))
 LAYOUT = os.environ.get("HY4_PD_PREFILL", "tp32")
+SHARED = [int(v) for v in os.environ.get("HY4_PDM_SHARED", "").split(",") if v]  # layers with ONE copy of the experts
 
 galaxy = pytest.mark.parametrize(
     "device_params, mesh_device",
@@ -74,7 +75,10 @@ def one(model, steps_by_row):
 def test_prefill_decode_model(mesh_device):
     mesh, n = mesh_device, TD.LAYERS
     short, long = TD.golden_of(31), TD.golden_of(3000)
-    label = f"PrefillDecodeModel [{n} layers, prefill layout {LAYOUT}, experts {TD.SPLIT}, {MAX_SEQ} positions a row]"
+    label = (
+        f"PrefillDecodeModel [{n} layers, prefill layout {LAYOUT}, experts {TD.SPLIT}, {MAX_SEQ} positions a row"
+        + (f", layers {SHARED} on one copy of the experts]" if SHARED else "]")
+    )
     t0 = time.perf_counter()
     PD.MAX_SEQ = MAX_SEQ  # (mock_stores reads it)
     model = PrefillDecodeModel(
@@ -85,6 +89,7 @@ def test_prefill_decode_model(mesh_device):
         prefill_layout=LAYOUT,
         mlp_split=TD.SPLIT,
         stores=PD.mock_stores(mesh, n) if is_mock() else None,
+        shared_layers=() if is_mock() else SHARED,
     )
     logger.info(f"HY4_PDM {label}: built in {time.perf_counter() - t0:.0f} s; DRAM a chip {pb.dram(mesh)}")
     try:

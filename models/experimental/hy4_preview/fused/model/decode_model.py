@@ -134,6 +134,8 @@ class DecodeModel:
         mlp_split="tp32",
         latent_scale=None,
         stores=None,
+        expert_order="present",
+        shared_streams=None,
     ):
         """layers: the checkpoint's first ``layers`` layers with the model's head (78: the model; fewer: the cut
         models the reference's goldens are recorded for). max_positions: rounded up to frames of 8,192.
@@ -153,7 +155,12 @@ class DecodeModel:
         filled (the prefill stack's caches for 8 users of max_positions positions); nothing is zeroed. Rows are
         taken over with adopt_row.
         latent_scale: AttnLayer(latent_scale=): the scalar for rows a truncating pack wrote; only with
-        append="truncate" (the rows this model appends are then cut the same way)."""
+        append="truncate" (the rows this model appends are then cut the same way).
+        expert_order: "present", or "shared": every MoE layer's gate | up stream in the order the prefill stack's
+        expert views read (fused/moe/prepare.py format 2, kernels under HY4_GATE_UP_SHARED; split tp8g4), its files
+        under HY4_MOE_SHARED (default: beside the format-1 files). shared_streams: {layer: gate | up tensor} of
+        layers whose tensor someone else loaded (the one copy the prefill stack reads too): taken as they are,
+        never freed here."""
         assert (
             rope_pairing() == "interleaved"
         ), "this checkpoint's RoPE pairing is interleaved: HY4_ROPE_PAIRING=interleaved"
@@ -163,6 +170,10 @@ class DecodeModel:
         self.supports_logits, self.check_every, self._opened = bool(keep_logits), int(check_every), False
         self.slow_pass_s = float(slow_pass_s)
         self.mlp_split = mlp_split
+        assert expert_order in ("present", "shared")
+        assert expert_order == "present" or mlp_split == "tp8g4", "the shared expert order is the 8-chip-group layout's"
+        assert not shared_streams or expert_order == "shared"
+        self.expert_order, self.shared_streams = expert_order, dict(shared_streams or {})
         self.full = [n for n in range(self.layers) if PP.is_full(n)]
         self.frames = -(-int(max_positions) // kv_frames.FRAME_TOKENS)
         assert 1 <= self.frames <= kv_frames.TABLE_FRAMES
@@ -175,6 +186,7 @@ class DecodeModel:
             wait_limit=wait_limit,
             attn_kwargs=dict(append=append, **({} if latent_scale is None else {"latent_scale": float(latent_scale)})),
             mlp_split=mlp_split,
+            moe_defines=[("HY4_GATE_UP_SHARED", "1")] if expert_order == "shared" else (),
         )
         # the two stores (allocated here, zeroed after every L1 tensor of the step exists)
         lat = kv_frames.Kind(
@@ -263,11 +275,44 @@ class DecodeModel:
                 rw, rb = PP.checkpoint_tensors(
                     [prefix.format(n) + "mlp.gate.weight", prefix.format(n) + "mlp.gate.e_score_correction_bias"]
                 )
-            st.add_layer(n, lw, sink, 2 * n, 2 * n + 1, cache_layer=n, dense=dense, router_weight=rw, router_bias=rb)
+            st.add_layer(
+                n,
+                lw,
+                sink,
+                2 * n,
+                2 * n + 1,
+                cache_layer=n,
+                dense=dense,
+                router_weight=rw,
+                router_bias=rb,
+                streams=None if dense or self.expert_order == "present" else self._shared_order_streams(n),
+            )
             if n < 6 or n % 12 == 5 or n == n_layers - 1:
                 logger.info(
                     f"HY4_MF DecodeModel: layer {n} loaded ({time.perf_counter() - t0:.0f} s), L1 tensors {st.l1_bytes()} B per core"
                 )
+
+    def _shared_order_streams(self, n):
+        """(gate | up in the shared order, down as it is) of MoE layer n: the gate | up tensor handed in
+        (shared_streams) or loaded from the format-2 files; the down stream from the layer's format-1 file."""
+        import os
+
+        from models.experimental.hy4_preview.fused.moe import layout as ML
+        from models.experimental.hy4_preview.fused.moe import prepare as MP
+
+        mesh, split = self.mesh, self.mlp_split
+        gate_up = self.shared_streams.get(n)
+        if gate_up is None:
+            root = os.environ.get("HY4_MOE_SHARED", MP.DEFAULT_OUT)
+            gate_up = MP.load_shared(mesh, root, n, split, kinds=("gate_up",))["gate_up"]
+        MP.check_stamp(MP.DEFAULT_OUT, n, split, dense=False, shared_group=MP.GROUP_SHARED)
+        shards = [
+            ttnn.load_tensor(str(MP.stream_paths(MP.DEFAULT_OUT, n, split, chip)[1]))
+            for chip in range(mesh.get_num_devices())
+        ]
+        host = ttnn.from_host_shards(shards, mesh.shape)
+        down = ttnn.to_device(host, mesh, memory_config=ML.stream_memory_config(shards[0].shape[-2]))
+        return [gate_up, down]
 
     # ------------------------------------------------------------------------------------------ the interface
     def reset_row(self, row: int, keep: int = 0) -> None:
