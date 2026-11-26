@@ -103,6 +103,14 @@ class SiteTable:
     # constants pages per site: 1, or K (IhcSite(fetch2=True)): site s's page for core k is page s K + k, so that
     # the K cores read K pages spread over the DRAM banks instead of the same page K times
     const_copies: int = 1
+    # stream layout (IhcSite(stream_table=True)): ``w`` alone holds everything, one run per (site, core) in the
+    # core's DRAM bank (core k: bank k % 8): [constants page | py gamma pages | fn^T pages]; ``const`` and ``gamma``
+    # are None (has_gamma: the runs' gamma pages are the norms' weights, else zeros). run_bytes: bytes of a run;
+    # slots: runs a site has in one bank
+    stream: bool = False
+    run_bytes: int = 0
+    slots: int = 0
+    has_gamma: bool = False
 
 
 @dataclass
@@ -200,6 +208,7 @@ class IhcSite:
         coef: View = None,
         stat: View = None,
         fetch2: bool = None,
+        stream_table: bool = None,
     ):
         """per_row: site cores per grid row (the site is a rectangle of cores, row major). cb_base / sem_base: added
         to every CB id (0..10, 16..22) and semaphore id (0..2) of the site's programs, for a program that has other
@@ -255,6 +264,11 @@ class IhcSite:
         # (kernels/ihc_site.cpp fetch2). The compute kernel is the same; results are bit-equal. Default: the
         # environment's HY4_IHC_FETCH2 ("1": on), else off.
         self.fetch2 = os.environ.get("HY4_IHC_FETCH2") == "1" if fetch2 is None else bool(fetch2)
+        # stream_table (a site table in DRAM): site_table lays every site core's data of a site out as ONE run in
+        # ONE DRAM bank (SiteTable.stream) and the reader takes it as NoC packets of the largest size, instead of
+        # one request per 4 KB page spread over the banks. The compute kernel is the same; results are bit-equal.
+        # Default: the environment's HY4_IHC_STREAM ("1": on), else off.
+        self.stream_table = os.environ.get("HY4_IHC_STREAM") == "1" if stream_table is None else bool(stream_table)
 
     # ------------------------------------------------------------------ tensors
     def _memory_config(self, width):
@@ -308,6 +322,8 @@ class IhcSite:
         """[(fn, base, scale), ...] -> the DRAM tensors of all those sites; site s of it is SiteRef(table, s).
         gammas: per site the weight [C] of the RMSNorm that follows its pre-mix (NormOut(gamma=None) then takes it
         from here: no L1 tensor per norm)."""
+        if self.stream_table:
+            return self._stream_site_table(sites, gammas)
         w_dtype = self._fn_pages(sites[0][0])[1]
         w = torch.cat([self._fn_pages(fn)[0] for fn, _, _ in sites], dim=1)
         copies = self.K if self.fetch2 else 1
@@ -331,6 +347,59 @@ class IhcSite:
             gamma = dram(torch.cat(rows, dim=1), ttnn.float32)
         return SiteTable(
             w=dram(w, w_dtype), const=dram(const, ttnn.float32), sites=len(sites), gamma=gamma, const_copies=copies
+        )
+
+    STREAM_BANKS = 8  # DRAM banks of a chip: a stream table is one shard of pages per bank
+
+    def _stream_site_table(self, sites, gammas=None) -> SiteTable:
+        """site_table in the stream layout (SiteTable.stream): bank b holds, site after site, the runs of the site
+        cores k with k % 8 == b in core order; a run is the constants page, py pages of the norm's weight (zeros
+        without ``gammas``) and the core's fn^T pages, 4 KB pages back to back."""
+        assert self.sfpu_proj, "the stream table holds fp32 fn pages (the SFPU projection)"
+        banks, K = self.STREAM_BANKS, self.K
+        slots = -(-K // banks)
+        fn_pages = 4 * self.px  # of one core
+        run_pages = 1 + self.py + fn_pages
+        if gammas is not None:
+            assert len(gammas) == len(sites)
+        total = len(sites) * slots * run_pages
+        m = torch.zeros(total * 32, banks * 32)
+
+        def put(bank, page, block):  # a [32, 32 n] page matrix -> n pages of the bank's column from ``page`` on
+            n = block.shape[1] // 32
+            tiles = block.reshape(32, n, 32).permute(1, 0, 2).reshape(n * 32, 32)
+            m[32 * page : 32 * (page + n), 32 * bank : 32 * bank + 32] = tiles
+
+        for s, (fn, base, scale) in enumerate(sites):
+            w = self._fn_pages(fn)[0]  # [32, 32 * 4 C / 32]
+            const = layout.const_page(base, scale, self.cfg, self.lanes)
+            g = None
+            if gammas is not None:
+                g = layout.rows_to_pages(gammas[s].float().reshape(1, -1).expand(layout.ROWS, -1))
+            for k in range(K):
+                page = (s * slots + k // banks) * run_pages
+                put(k % banks, page, const)
+                if g is not None:
+                    put(k % banks, page + 1, g[:, 32 * k * self.py : 32 * (k + 1) * self.py])
+                put(k % banks, page + 1 + self.py, w[:, 32 * k * fn_pages : 32 * (k + 1) * fn_pages])
+        shard = ttnn.ShardSpec(
+            ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(banks - 1, 0))}),
+            (total * 32, 32),
+            ttnn.ShardOrientation.ROW_MAJOR,
+        )
+        config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.DRAM, shard)
+        w = ttnn.from_torch(
+            m.reshape(1, 1, *m.shape), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.device, memory_config=config
+        )
+        return SiteTable(
+            w=w,
+            const=None,
+            sites=len(sites),
+            gamma=None,
+            stream=True,
+            run_bytes=run_pages * PAGE,
+            slots=slots,
+            has_gamma=gammas is not None,
         )
 
     def gamma_to_device(self, weight: torch.Tensor):
@@ -400,8 +469,9 @@ class IhcSite:
         site_dram = isinstance(params, SiteRef)
         table = params.table if site_dram else None
         gamma_dram = do_pre and norm_out is not None and norm_out.gamma is None
+        stream = site_dram and getattr(table, "stream", False)
         assert not gamma_dram or (
-            site_dram and table.gamma is not None
+            site_dram and (table.has_gamma if stream else table.gamma is not None)
         ), "NormOut(gamma=None) needs site_table(gammas=...)"
         io = [streams, self.coef, self.stat]
         cbs = [self._cb(CB_X, streams), self._cb(CB_COEF_OUT, self.coef), self._cb(CB_STAT, self.stat)]
@@ -437,7 +507,7 @@ class IhcSite:
                     ttnn.CBDescriptor(total_size=w_bytes, core_ranges=self.grid, format_descriptors=[w_fmt]),
                     self._scratch_cb(CB_CONST, 1),
                 ]
-                io += [table.w, table.const]
+                io += [table.w] + ([] if stream else [table.const])
             else:
                 cbs += [self._cb(CB_W, params.w, tile=w_tile, dtype=w_dtype), self._cb(CB_CONST, params.const)]
                 io += [params.w, params.const]
@@ -456,7 +526,7 @@ class IhcSite:
                     self._scratch_cb(CB_GAMMA, self.py) if gamma_dram else self._cb(CB_GAMMA, norm_out.gamma),
                     self._cb(CB_XN, norm_out.xn, dtype=ttnn.bfloat16),
                 ]
-                io += [table.gamma if gamma_dram else norm_out.gamma, norm_out.xn]
+                io += ([] if gamma_dram and stream else [table.gamma if gamma_dram else norm_out.gamma]) + [norm_out.xn]
                 fp32_copies += [CB_STAT_IN, CB_GAMMA, CB_Y]
             if debug:
                 if self.dbg is None:
@@ -504,6 +574,7 @@ class IhcSite:
             ("cb_xn", CB_XN),
             ("norm_wait_limit", norm_out.wait_limit if norm_out is not None else 0),
             ("fetch2", int(site_dram and do_pre and self.fetch2)),
+            ("stream_table", int(bool(stream))),
         ]
         config = ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi4,
@@ -518,7 +589,17 @@ class IhcSite:
         root, first, last = self.noc[0], self.noc[0], self.noc[-1]
         peers = [v for p in self.noc for v in (p.x, p.y)]
         reader_ct, site_args = [], lambda k: []
-        if site_dram:
+        if stream:
+            assert 0 <= params.index < table.sites and self.stream_table, "a stream table: IhcSite(stream_table=True)"
+            assert table.run_bytes == (1 + self.py + 4 * self.px) * PAGE and table.slots == -(-K // self.STREAM_BANKS)
+            banks = self.STREAM_BANKS
+            site_args = lambda k: [
+                table.w.buffer_address(),
+                k % banks,
+                (params.index * table.slots + k // banks) * table.run_bytes,
+            ]
+        elif site_dram:
+            assert not self.stream_table, "IhcSite(stream_table=True) reads stream tables (its own site_table)"
             assert 0 <= params.index < table.sites
             reader_ct = list(ttnn.TensorAccessorArgs(table.w).get_compile_time_args())
             reader_ct += list(ttnn.TensorAccessorArgs(table.const).get_compile_time_args())
@@ -561,7 +642,13 @@ class IhcSite:
             ],
             # (fetch2: the writer's two arguments for its half of the fetch, behind the norm's)
             brisc_args=[
-                (c, [k, root.x, root.y] + peers + norm_args(k) + (site_args(k)[0:3:2] if fetch_half else []))
+                (
+                    c,
+                    [k, root.x, root.y]
+                    + peers
+                    + norm_args(k)
+                    + ((site_args(k) if stream else site_args(k)[0:3:2]) if fetch_half else []),
+                )
                 for k, c in enumerate(self.cores)
             ],
             trisc_args=[(c, [int(k == 0)]) for k, c in enumerate(self.cores)],
@@ -570,7 +657,7 @@ class IhcSite:
             kernel_source=KERNEL,
             core_ranges=self.grid,
             ncrisc_compile_time_args=reader_ct,
-            brisc_compile_time_args=reader_ct if fetch_half else [],
+            brisc_compile_time_args=reader_ct if fetch_half and not stream else [],
             ncrisc_named_compile_time_args=ct,
             brisc_named_compile_time_args=ct,
             trisc_named_compile_time_args=ct,
