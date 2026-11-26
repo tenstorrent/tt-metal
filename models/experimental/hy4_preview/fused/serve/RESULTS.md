@@ -513,3 +513,182 @@ every request and counts what the server reports in `usage`; a server that follo
 those tokens (mean 923 to 1,086 per completed request in the runs above, depending on which requests finish). More
 tokens per request would mean ignoring `max_completion_tokens`. What does move the total is the number of lanes
 (1,690 with 32) and anything that shortens the client's own gaps, which the server does not control.
+
+
+## 10. The real engine behind the loop (2026-11-26, on the board)
+
+Section 5's table ("what is missing behind it today") is answered by `board_engine.BoardEngine` on
+`fused/model/prefill_decode_model.py` `PrefillDecodeModel(pool_frames=)`: the prefill stack's caches are ONE user slot,
+the workbench; every conversation lives in a pool of frames of 8,192 positions; the fused decode model reads and
+appends pool frames through the rows' frame tables (`DecodeModel(tables=True)`); the three copies are `KvCopy` programs
+replayed as traces. `server.py --engine board` (launcher `serve_engine_board.sh`: the Galaxy lock for the server's
+life, the device in the main thread, SIGTERM closes it) drives it with the unchanged `Scheduler`, which now takes the
+pool's frames and the longest context from the engine. Changes to the loop itself: `KvStore.tables()` also gives the
+rows' frames (the engine makes its own tables: its pool tensors are not both frame-major, kv_store/README.md);
+`Scheduler.run_here` / `request_stop`; a submit after the loop ended is answered at once; `max_tokens` is cut to
+what is left of the context instead of refusing a prompt that fits; `/health` is 503 once the device loop has died.
+
+(M) = measured on the Galaxy in the named log. Everything at 6 layers is a cut model (its text has no meaning).
+
+### 10.1 What was shown, in the order of the steps
+| step | what | result |
+|---|---|---|
+| 2 | `fused/model/tests/test_decode_tables.py`: 8 conversations across two frames each, in place (identity tables) / on frames elsewhere in the pool / continued on other rows / two rows unbound | tokens equal, logits equal in every bit; slot-major stores (`g50e_tables_L6`), frame-major latent store (`g50e_tables_L6_frames`, also equal to the slot-major run), shared expert order (`g50e_tables_L6_shared`); 6 layers, traced, tp8g4 (M) |
+| 3, 4 | `tests/test_board_engine.py` conv: 10 turns of 7 conversations (300 to 30,000 tokens) through the store and the one workbench: appends that restart at 4,096 and 8,192, an eviction and the re-prefill into other frames, an LRU eviction, a fork; each decoded and compared with the same prompt prefilled alone | tokens equal, logits equal in every bit, 10 of 10; four conversations in one pass, and the same with a prefill of another conversation between their passes: equal in every bit (6 layers: `g50e_engine_L6`, `g50e_engine_L6_b`; 78 layers: 10.2) (M) |
+| 4 | the same test, sched: `tests/test_scheduler.py`'s contract asserted on the real engine under the real `Scheduler` (first and second turns, a fork, a prompt cached whole, 10 requests through 8 rows, a pool too small: waits, evictions, a re-prefill) | passed (same logs) (M) |
+| 3 | `tests/test_copies_l1.py`: the copies write nothing of the decode step's L1 (read back on 32 chips), a prefill pass without the restore does | 10.2 |
+| 5 | `server.py --engine board` + `engine_requests.py` through the OpenAI interface: a long prompt, its second turn, 8 users at once, 12 conversations at once | 6 layers: 22 of 22 requests served, the second turn continued with 20,480 of 22,119 prompt tokens not prefilled again (`g50e_serve_L6`, run `serve_runs/g50e_L6_a`); 78 layers: 10.3 (M) |
+| 6 | the AgentX client, 8 users, `ci` | 10.4 |
+
+### 10.2 The engine at 78 layers (M; log `g50e_engine_L78`, 2026-11-26 05:44 to 05:59 UTC)
+`tests/test_board_engine.py` with all 77 MoE layers on ONE copy of the experts (gate / up and down shared with the
+stack, `HY4_PDM_SHARED=1,...,77`), workbench 786,432 positions, key store 8 x 96 frames, a pool of 16 frames, experts
+tp8g4, the step one trace. The job held the Galaxy lock for its whole run; no foreign process.
+
+- conv: 19 of 19 comparisons tokens equal and logits equal in every bit: the 10 turns against the same prompt
+  prefilled alone into frames in order, C after its eviction against C before, 4 conversations in one pass against
+  each alone, the same 4 with a prefill of another conversation (two passes, the restore, a copy) between their
+  passes. sched: the contract passed (20 requests, 39 prefill passes, 120 decode passes, 25 table writes of which
+  6 needed no device write: they only unbound rows).
+- The store's operations, host seconds from the call to the device's end, 32 chips:
+
+  | operation | 78 layers | 6 layers (`g50e_engine_L6_b`) |
+  |---|---|---|
+  | `copy_in` (1 frame: 14.8 MB a chip) | 1.06 to 1.14 ms | 0.44 to 0.60 ms |
+  | `copy_out` (1 to 4 frames) | 1.11 ms median, 1.31 max | 0.66 to 0.97 ms median, 1.20 max |
+  | `copy_pool` (1 frame) | 1.05 to 1.17 ms | 0.44 to 0.76 ms |
+  | `write_tables` (four L1 tensors: readers, latent append, key append, scan) | 5.8 to 6.4 ms median, 7.2 max | 3.7 to 5.0 ms median |
+  | `prefill_pass` | 1,087 ms (the stack's part 1,060 ms, every MoE layer sliced; the restore 1.67 ms) | 59 ms (restore 1.43 ms) |
+  | `decode_pass` | 45.7 ms median (54.6 ms when the logits are read back; 525 ms when `status()` is read, every 64th here) | 5.2 ms |
+
+  A copy at 78 layers is two programs (latent 78 slots, keys 21 slots a frame) in one trace plus two plan writes;
+  per frame it is the device's 0.09 ms (kv_store/README.md), the rest is the host. `emulated` charges 1.5 to 2.9
+  ms + 0.085 ms a frame for a copy and 3.6 ms for a table write (`ServeConfig`): the copies are cheaper than
+  emulated, a table write costs 6 ms.
+- `tests/test_copies_l1.py` (6 layers, `g50e_cl1_L6`): after the three copies none of the L1 tensors the host
+  registered differs on any of the 32 chips and the four table tensors hold what was written; a decode pass before
+  and after them is equal in every bit. The control, a prefill pass WITHOUT the restore: 1,184 (tensor, chip)
+  pairs differ and all four table tensors are overwritten; after the restore and the tables written again the
+  decode pass is equal in every bit. So a copy needs no restore, and the tables are written again after every
+  prefill pass (they are "per step" for the restore, so a binding never makes its image stale).
+- DRAM a chip at 78 layers (the same log): the 77 layers' shared tensors 12,863 MiB; with the workbench (1.42 GB),
+  the key store (535 MiB) and a 16-frame latent pool, 21.45 GB allocated and 12.33 GB free; the decode range uses
+  3,138 MiB of the 4,037 reserved; the stack's capture took at least 366 MB at its worst (sampled) with 10,856 MiB
+  free before it; the trace region holds 146 MB (the stack's 142). Build: the stack 168 s, the decode model and
+  the captures 581 s.
+
+### 10.3 The server on the real engine at 78 layers (M; log `g50e_serve_L78b`, run `serve_runs/g50e_L78_agentx`)
+`serve_engine_board.sh g50e_serve_L78b 18760 --engine-arg layers=78 --engine-arg max_positions=786432 --engine-arg
+check_every=512 --engine-arg reserve_gb=3.3 --engine-arg shared_layers=[1..77] --set policy=ratio --set policy_k=4`:
+every MoE layer on one copy of the experts, workbench 786,432 positions, `pool_frames="auto"` = **754 frames =
+6,176,768 positions** (goal50/engine/MEMORY_PLAN.md has the DRAM account). Built in 14 minutes (the stack 80 s; the
+decode model's own weights 12 minutes with other jobs' compiles on the host).
+
+`engine_requests.py --long-tokens 60000 --users 8 --more 12 --tokens 64` (`requests.json`), 22 of 22 served, no error:
+
+| request | figures |
+|---|---|
+| a prompt of 66,530 tokens (1,500 numbered records, "the access code of record 500?", `reasoning_effort=no_think`) | first token after 18.2 s (17 passes), 48 tokens in 2.05 s after it (23.4 tokens/s alone) |
+| its second turn, 66,604 tokens | 65,536 tokens found in the store (`cached_tokens`), 1 pass, first token after 1.06 s |
+| 8 users at once, 5,541 to 5,571 prompt tokens each (2 passes each, one after the other), 64 tokens each | 22.2 s for all; first tokens after 2.1 to 19.2 s; 3.6 to 21.4 tokens/s a user after its first token (mean 8.4); 23.1 tokens/s in all |
+| 12 conversations at once (more than rows) | 32.1 s; 3.4 to 20.9 tokens/s a user (mean 6.7); 23.9 tokens/s in all |
+| the engine's time over these 22 requests (`/stats`) | 58 prefill passes 60.0 s (1,035 ms each), 368 decode passes 17.2 s (46.7 ms each), 23 copies 24.7 ms (1.07 ms each, 38 frames), 21 table writes 241.5 ms (11.5 ms each; 15 more needed no device write), the loop's own Python 0.10 s |
+
+A user's rate while others are prefilled is the policy's: 4 decode passes (0.19 s) per prefill pass (1.04 s) give
+3.3 tokens/s; a row alone decodes at 21 to 23 tokens/s.
+
+THE ANSWER WAS NOT RIGHT, and that was a defect of this run, found afterwards (10.5): asked for record 500's code
+(`violet-onyx-9896`) the model wrote text in the document's manner ("Record 1484: the depot at grid 1485; its access
+code is its access code is grid 1492 ..."). Shorter documents through the same server (`acc_*.json`): 1,361 prompt
+tokens right, 3,348 a near miss, 6,656 and 11,055 wrong, 33,023 an end-of-sequence at once. With frame tables on,
+every full-indexer layer's scan read the FIRST full layer's keys (10.5), so a context above the top-k of 2,048
+positions selected the wrong rows. The timings of this section and of 10.4 are those of the same programs doing the
+same work; the text is not the model's.
+
+### 10.4 The AgentX client against the board (M; run `serve_runs/g50e_L78_agentx`, 2026-11-26 06:25 to 06:51 UTC)
+The server of 10.3 (78 layers, pool 6.18 M positions, workbench 786,432, policy 1 prefill : 4 decode, rows kept to
+the end of a request); the client `run_agentx_client.sh g50e_L78_agentx ci 18760` with `CONCURRENCY=8` and
+`MAX_CONTEXT=786432` (it replaces the kit's `--max-context-length 1048576`: the client drops trajectories whose peak
+context is above it), 900 s of benchmark after its warm-up of 31 requests (9.3 minutes: every lane's first request
+prefills its whole context). Client exit 0, no failed request. The 22 requests of 10.3 ran before it on the same
+server; nothing else used the device.
+
+| | the board, real engine | emulated "today" (AGENTX_8USERS.md: 47 ms pass, 0.8 M positions) | emulated "kv2" (47 ms, 2 M) |
+|---|---|---|---|
+| output tokens/s per user (`Output Token Throughput Per User`), avg / p50 / p90 | **15.4 / 16.2 / 19.9** | 14.5 / 13.3 / 21.2 | 16.3 / 18.4 / 21.2 |
+| output tokens/s in all | 33.0 | 3.9 | 27.6 |
+| requests in the 900 s | 94 | 11 | 82 |
+| time to first token, avg / p50 / p90 | 3.0 / 2.3 / 5.8 s | - / 305 / 358 s | - / 1.5 / 18.7 s |
+| inter-token latency, avg / p50 | 77.5 / 61.8 ms | 94 / 75 ms | 77 / 54 ms |
+| prompt tokens a request, avg / p50 / max | 122,895 / 71,648 / 518,402 | | |
+| prompt tokens not prefilled again (`cached_tokens`) | 95.8 % | | |
+
+The server over the client's whole run (warm-up included; `stats_at_start.json` to `stats_at_end.json`, 1,529 s):
+130 requests admitted (20 new conversations, 110 continued in place, no fork), 125 done and 5 cancelled by the
+client at its end, none refused; 681 prefill passes in 744.9 s (1,094 ms each: 49 % of the wall), 15,049 decode
+passes in 740.5 s (49.2 ms each, 3.7 rows a pass: 55,379 tokens), 110 copy-ins and 130 copy-outs of 2,465 frames in
+0.45 s (1.9 ms a copy, 10 frames on average), 92 table writes in 0.87 s (9.5 ms each; 131 more only unbound rows),
+the loop's own Python 3.7 s, idle 38.6 s. The store: 326 frames at its peak (2.67 M positions, 41 conversations)
+of 754; no eviction, no wait for room, nothing prefilled again.
+
+Reading. (1) With the pool the run does not collapse: 94 requests against the 11 of the emulation with 0.8 M
+positions and fixed rows, and nothing was evicted at 2.67 M of 6.18 M. (2) Half of the device's time is prefill
+(1.09 s a pass with every MoE layer sliced; 748 ms with 21): the per-user figure is the decode pass (49 ms: 20
+tokens/s alone) cut by the passes that stall the rows, as AGENTX_8USERS.md's reading (2) says. (3) The store's own
+operations are 1.3 s of 1,529 s (0.09 %).
+What this run does not show: the text. The client replays recorded conversations and counts tokens, and this run
+decoded with the scan-rank error of 10.5 (wrong selections above 2,048 positions of context: the same programs, the
+same time). It also ran on the trunk BEFORE the two halves' latency work was merged (a 78-layer step of 8 rows 42.95
+ms on the device then, 34.80 ms since): not repeated.
+
+### 10.5 Is the pool form the model? The scan-rank error, and what holds after it (M, 2026-11-26 06:57 to 07:55 UTC)
+10.2's comparisons hold two table bindings against each other, and both carried one error. Found by sending the
+in-place test's 9,000-token prompt (`fused/model/tests/test_prefill_decode_model.py`: the stack's caches read by the
+slot, no table) through workbench and pool at 6 layers: first tokens [5309, 1654] against the in-place model's
+(111507, 85910) (`g50e_golden_L6`). The cause (read independently in goal50/draft/CHANGES.md 1.1):
+`Stack.selection_programs` gives the scan a layer's `slots` and no `rank`; with frame tables the key reader's slot
+step is `geometry.slot_bytes(rank)` and the Scan's own rank is 0, so EVERY full-indexer layer scanned the keys of the
+first one. Below the top-k (2,048 positions) every position is selected whatever the scores, which is why short
+prompts were right; above it the selection was wrong. `DecodeModel(tables=True)` now takes the rank from the slots
+the Stack gives (`_scan_rank_from_slots`, a declared shim until model/program.py passes `rank=state.rank`).
+
+With the shim, trunk 0e4a62d3ea4 merged (both halves' latency work on), 6 layers, layers 1, 2 shared:
+
+| check | result |
+|---|---|
+| `DecodeModel(tables=True)` in place against the model WITHOUT tables (`test_decode_tables.py`, `HY4_DT_TABLES=0` writes the reference): 80 passes x 8 rows across two frames | tokens equal, logits equal in every bit (`g50e_m2_notables_L6`, `g50e_m2_tables_L6`) |
+| prompts of 1,000, 3,000, 4,000, 5,000, 8,000, 8,100, 9,000 and 12,000 tokens (one to three passes, one and two frames) fresh through workbench and pool against the IN-PLACE `PrefillDecodeModel` (`model/tests/test_inplace_ref.py` writes its first token and logits) | 8 of 8: first token equal, logits equal in every bit (`g50e_m2_inplace_L6`, `g50e_m2_engine_L6`) |
+| the 31-token and 3,000-token goldens through the engine (prompt -> workbench -> pool -> decode, teacher-forced) | 28 of 32 (lost 4, 17, 23, 25) and 6 of 6; logits pcc min 0.989936 / 0.995555: the in-place test's 28 of 32 (the same four), 6 of 6, 0.989936 / 0.995982 (`g50e_pdm_L6_sh12`, before the merge) |
+| conv again (the 19 comparisons of 10.2) | equal in every bit (`g50e_m2_engine_L6`) |
+| idle rows with the MLP half told the live rows (`DecodeModel._set_live_rows`): a pass with rows 2 and 5 idle against the pass with all rows | the 6 active rows' tokens and logits equal in every bit, with and without tables |
+
+78 layers with the shim, every MoE layer on one copy of the experts, workbench 786,432 positions, pool 16 frames, the
+trunk's latency work merged (`g50e_m2_engine_L78`, 07:45 to 07:55 UTC, 634 s with the build; the lock held, no
+foreign process):
+
+| check | result |
+|---|---|
+| retrieval through the engine (`tests/test_board_engine.py` stage `retrieval`: documents of numbered records, "the access code of record k?", the checkpoint's template, reasoning off, each prompt fresh through workbench and pool, greedy) | the exact code at 1,361 / 3,348 / 6,656 / 11,055 / 33,023 / 66,530 prompt tokens: **6 of 6** (before the shim: right only at 1,361) |
+| the 31-token and 3,000-token goldens through the engine | 28 of 32 (lost 13, 20, 23, 27), logits pcc min 0.778 mean 0.954; 6 of 6, pcc min 0.969 mean 0.987. The in-place model's of record with 21 layers' gate / up shared (`g50_pdm_L78_sh21`): 30 of 32 (lost 20, 27), 0.759 / 0.954; 6 of 6, 0.968 / 0.986 |
+| the in-place test's 9,000-token prompt (three passes, two frames) through workbench and pool | first token 3636: the in-place model's of that log (3636) |
+| conv | 19 of 19 comparisons tokens equal and logits equal in every bit |
+| operations | prefill pass 1,055 ms the stack's part (restore 1.80 ms), copy_in 1.19 to 1.45 ms, copy_out 1.29 ms median / 1.42 max, copy_pool 1.19 ms, tables 6.6 ms median / 7.8 max |
+
+So the pool form IS the model: bit for bit the in-place one at 6 layers, the goldens' tokens to the in-place
+model's extent at 78 (two more near-tie steps lost on the 31-token golden with 77 sliced layers and the merged
+trunk; not examined), and a 66,530-token prompt prefilled by 17 passes of the stack is answered from the pool.
+
+The server again after the shim and the merge, the configuration of 10.3 (log `g50e_serve_L78c`, run
+`serve_runs/g50e_L78_fixed`; the lock held 07:59:35 to 08:09:21 UTC: build 8.3 minutes, the requests 72 s, no AgentX
+run), `engine_requests.py --long-tokens 60000 --users 8 --more 12 --tokens 64`, 22 of 22 served:
+
+| request | result |
+|---|---|
+| the 66,530-token prompt, "the access code of record 500?" | `violet-onyx-9896`: RIGHT (9 tokens, the model's own end); first token after 18.2 s |
+| its second turn (66,565 tokens, record 300) | `kelp-ember-5683`: RIGHT; 65,536 tokens from the store, one pass, first token after 1.05 s |
+| 8 users at once, 5.5 K-token prompts, 64 tokens each | 21.0 s; 3.7 to 27.1 tokens/s a user (mean 9.6); 24.4 tokens/s in all |
+| 12 conversations at once | 30.7 s; mean 7.5 tokens/s a user; 25.0 tokens/s in all |
+| the engine's time | 58 prefill passes 60.0 s (1,035 ms each); 289 decode passes 10.95 s = **37.9 ms a pass** in the loop (46.7 ms in 10.3, before the latency merge); 23 copies 23.8 ms (1.04 ms each); 21 table writes 210.8 ms (10.0 ms each) |
+
+NOT repeated after the shim and the merge: the AgentX run of 10.4 (its command is there; by the passes above its
+decode pass would be 38 ms instead of 49 ms, its prefill pass the same).

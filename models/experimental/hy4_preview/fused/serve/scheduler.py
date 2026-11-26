@@ -128,8 +128,16 @@ class Scheduler:
     def __init__(self, cfg: ServeConfig, engine, eos_id: Optional[int] = None, on_done: Optional[Callable] = None):
         self.cfg, self.engine, self.eos_id, self.on_done = cfg, engine, eos_id, on_done
         self.policy = pol.make(cfg.policy, cfg.policy_k, cfg.max_wait_s)
-        budget = min(cfg.kv_tokens, max_pool_frames() * FRAME_TOKENS)  # what a row's table can address
-        self.store = KvStore.for_budget(budget, rows=cfg.rows, on_evict=self._evicted)
+        assert (engine.rows, engine.chunk) == (cfg.rows, cfg.chunk), (engine.rows, engine.chunk, cfg.rows, cfg.chunk)
+        # an engine on the device says how many frames its pool has and how long a conversation may be (its key
+        # store and workbench); the emulated one takes the configuration's
+        self.max_context = min(cfg.max_context, getattr(engine, "max_context", cfg.max_context))
+        pool_frames = getattr(engine, "pool_frames", None)
+        if pool_frames is None:
+            budget = min(cfg.kv_tokens, max_pool_frames() * FRAME_TOKENS)  # what a row's table can address
+            self.store = KvStore.for_budget(budget, rows=cfg.rows, on_evict=self._evicted)
+        else:
+            self.store = KvStore(int(pool_frames), rows=cfg.rows, on_evict=self._evicted)
         self.index = ChainIndex(cfg.chunk)
         self.prompts = {}  # key -> ids of the prompt whose rows are valid in the pool
         self._keys = 0
@@ -160,6 +168,18 @@ class Scheduler:
     def start(self) -> None:
         self.thread.start()
 
+    def run_here(self) -> None:
+        """The loop in the CALLING thread (the one that built the engine and owns the device) until ``request_stop``;
+        requests still in flight are then ended with an error."""
+        self.thread = threading.current_thread()
+        self._run()
+        for req in list(self._incoming) + list(self.wait_kv) + list(self.pfq) + list(self.ready) + [r for r in self.rows if r is not None]:
+            req.emit(None, "error: the server is stopping")
+
+    def request_stop(self) -> None:
+        self._stop = True
+        self._wake.set()
+
     def stop(self) -> None:
         self._stop = True
         self._wake.set()
@@ -168,6 +188,9 @@ class Scheduler:
             req.emit(None, "error: the server is stopping")  # so that no HTTP handler waits for ever
 
     def submit(self, req: Request) -> None:
+        if self.fatal is not None or self._stop:  # nobody would take it: answer now
+            req.emit(None, "error: the device loop has ended")
+            return
         req.chunk = self.cfg.chunk
         self._incoming.append(req)
         self._wake.set()
@@ -241,10 +264,10 @@ class Scheduler:
         while self._incoming:
             req = self._incoming.popleft()
             self.c["submitted"] += 1
-            if req.n < 1 or req.max_new < 1 or req.n + req.max_new > self.cfg.max_context:
+            if req.n < 1 or req.max_new < 1 or req.n + req.max_new > self.max_context:
                 self.c["rejected"] += 1
                 req.state = "done"
-                req.emit(None, f"error: prompt {req.n} + max_tokens {req.max_new} is not within 1..{self.cfg.max_context}")
+                req.emit(None, f"error: prompt {req.n} + max_tokens {req.max_new} is not within 1..{self.max_context}")
                 continue
             req.state = "kv"
             self.wait_kv.append(req)

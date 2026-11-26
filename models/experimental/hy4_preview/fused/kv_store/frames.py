@@ -130,6 +130,68 @@ class Geometry:
         return shape[0] * (shape[2] // FRAME_ROWS) * self.kind.shard_bytes
 
 
+@dataclass(frozen=True)
+class Store:
+    """One tensor of a kind used as a POOL: frames numbered 0 .. frames - 1, whatever the tensor's shape.
+
+    The tensor is slot-major, ``slots`` slots of ``cap`` frames each (``[slots * layers, 1, cap * 256, width]``),
+    and what a kernel is built with is ``Geometry.contiguous(kind, cap)``: a layer step of ``cap`` shards. Pool
+    frame f is frame ``f % cap`` of slot ``f // cap``: shard ``(f // cap) * layers * cap + f % cap`` of a bank
+    (``number``), which is what a table entry and a copy plan carry. Three uses, one arithmetic:
+
+        cap == 1                 a frame-major pool of ``slots`` frames (``Geometry.pool``: the same bytes)
+        slots == 1               the prefill stack's workbench: one user slot of ``cap`` frames, frame = k
+        slots == 8, cap == C     a store of 8 user slots (the decode model's own; the key store Stack.set_indexer
+                                 takes): identity is ``frames_of_slot(u)``, and any other assignment works as well
+    """
+
+    kind: Kind
+    slots: int
+    cap: int
+
+    @property
+    def geometry(self) -> Geometry:
+        return Geometry.contiguous(self.kind, self.cap)
+
+    @property
+    def frames(self) -> int:
+        return self.slots * self.cap
+
+    def number(self, frame: int) -> int:
+        """The frame number the tensor's geometry multiplies (``Geometry.frame_base``, a copy plan's entry)."""
+        assert 0 <= frame < self.frames, (frame, self.frames)
+        return (frame // self.cap) * self.kind.layers * self.cap + frame % self.cap
+
+    def base(self, frame: int) -> int:
+        """Table entry of pool frame ``frame``: byte offset inside a bank of its layer-0 shard."""
+        base = self.number(frame) * self.kind.shard_bytes
+        assert base < UNMAPPED, f"frame {frame}: its base {base} does not fit a table entry"
+        return base
+
+    def frames_of_slot(self, slot: int) -> list[int]:
+        return list(range(slot * self.cap, (slot + 1) * self.cap))
+
+    def table(self, frame_ids) -> list[int]:
+        """One row's table (TABLE_FRAMES entries) from its conversation's pool frames in order."""
+        ids = [f for f in frame_ids if f != UNMAPPED]
+        assert len(ids) <= TABLE_FRAMES
+        return [self.base(f) for f in ids] + [UNMAPPED] * (TABLE_FRAMES - len(ids))
+
+    def tensor_shape(self) -> tuple[int, int, int, int]:
+        return (self.slots * self.kind.layers, 1, self.cap * FRAME_ROWS, self.kind.width)
+
+    def bytes_per_chip(self) -> int:
+        return self.frames * self.kind.frame_bytes_per_chip
+
+    @staticmethod
+    def of(kind: Kind, shape) -> "Store":
+        """The store a tensor of this per-chip shape is."""
+        slots, cap = shape[0] // kind.layers, shape[2] // FRAME_ROWS
+        store = Store(kind, slots, cap)
+        assert tuple(shape) == store.tensor_shape(), (tuple(shape), store.tensor_shape())
+        return store
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # The stripe: position <-> (chip, stripe row)
 # ---------------------------------------------------------------------------------------------------------------

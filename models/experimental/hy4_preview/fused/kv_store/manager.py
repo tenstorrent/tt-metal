@@ -376,8 +376,12 @@ class KvStore:
         return out
 
     def tables(self) -> dict:
-        """{"latent": ..., "index": ...}: the two tables of the pool tensors."""
-        return {kind.name: self.table(Geometry.pool(kind)) for kind in (LATENT, INDEX)}
+        """{"frames": per decode row its conversation's pool frames in order (an unbound row: none), "latent",
+        "index": the two tables of frame-major pool tensors}. An engine whose pool tensors have another shape
+        (``frames.Store``) makes its tables from "frames"."""
+        out = {"frames": [[f for f in self.frame_ids(row) if f != UNMAPPED] for row in range(self.rows)]}
+        out.update({kind.name: self.table(Geometry.pool(kind)) for kind in (LATENT, INDEX)})
+        return out
 
     def mapped_tokens(self, row: int) -> int:
         """Positions the row's conversation has frames for: an append beyond them needs ``reserve`` first."""
