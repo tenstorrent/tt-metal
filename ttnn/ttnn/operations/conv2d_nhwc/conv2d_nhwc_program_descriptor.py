@@ -50,12 +50,11 @@ OUTPUT_ROWS_DEPTH = 2
 WINDOW_CACHE_DEPTH = 1
 INPUT_TILES_DEPTH = 2  # TILE input: the reader fetches the next tile-block while compute untilizes
 INPUT_ROWS_DEPTH = 2  # TILE input: compute untilizes ahead while the reader places the previous block
-# Lamp L1: accumulate K-blocks in L1 with the packer instead of software spill/reload.
-# Parked at 0: with LastBlockTarget::Interm and out_buf == interm_buf (cb_matmul_partials) the
-# helper's L1-acc path produced wrong results / Inf on every acceptance geometry (measured), so the
-# knob stays live but off until the partials-CB layout it needs (separate out/interm regions or
-# caller_owns_pack_target + TileRowMajor) is built.
-PACKER_L1_ACC = 0
+# Lamp L1: accumulate K-blocks in L1 with the packer instead of software spill/reload (lossless:
+# fp32 partials accumulate in fp32). The compute kernel disarms the packer's L1 acc before every
+# non-matmul pack (the helper leaves it armed after a spill, which corrupted the next K-block's
+# tilize when this was first tried). 0 = software spill/reload (UnpackToDestFp32 reload).
+PACKER_L1_ACC = 1
 WINDOW_STAGING_DEPTH = 2  # alternating halves: DRAM bank runs into one while the other drains
 WINDOW_STAGING_TARGET_BYTES = 16 * 1024  # per half; sets window_staging_px (bank-run length)
 WINDOW_STAGING_MAX_RUN = 8  # pages per bank run cap

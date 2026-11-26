@@ -17,6 +17,10 @@
 // TILE input (R12): on a unit that refills the R1 window, the K-block-0 pre-hook first untilizes
 // the fill's input tile-blocks (cb_input_tiles -> cb_input_rows, window format) for the reader to
 // place into the window; the block count comes from conv2d_nhwc_common.hpp (shared with the reader).
+// Packer L1 accumulation (lamp L1, PACKER_L1_ACC): K-blocks accumulate in place in
+// cb_matmul_partials (fp32 under fp32 DEST) instead of spill + reload; the helper arms the packer's
+// L1 acc only at its own packs and never disarms it, so the pre-K-block hook and the unit tail
+// disarm it before any non-matmul pack (tilize / untilize / reblock_and_untilize).
 // ReLU: packer ReLU on the final pack only — the K-block spills, the input untilize and the im2col
 // tilize must not be clamped, so it is not LastBlockTarget::OutWithRelu (which arms the packer ReLU
 // before the last K-block's pre-hook tilize and never disarms it). TILE out: armed from the
@@ -71,6 +75,12 @@ constexpr uint32_t num_main_k_blocks = num_tap_groups * chunks_per_tap;
 struct TilizeIm2colBlock {
     uint32_t window_tile_blocks = 0;
     ALWI void operator()(uint32_t block, uint32_t /*num_blocks*/, bool /*is_last*/) const {
+        if constexpr (packer_l1_acc) {
+            // The helper leaves the packer's L1 accumulation armed after a K-block's spill (it
+            // only re-sets it at its own packs), so the tilize / untilize packs below would add
+            // onto stale CB contents. Disarm it; the helper re-arms it for the next spill.
+            pack_reconfig_l1_acc(0);
+        }
         if constexpr (in_tiled) {
             if (block == 0 && window_tile_blocks > 0) {
                 compute_kernel_lib::untilize<in_ct_block, cb_input_tiles, cb_input_rows>(window_tile_blocks);
@@ -162,6 +172,9 @@ void kernel_main() {
                 0,
                 NoPostKBlock{},
                 ConvKBlockInnerDim{});
+            if constexpr (packer_l1_acc) {
+                pack_reconfig_l1_acc(0);
+            }
             if constexpr (fuse_relu) {
                 pack_relu_config(ReluConfig::none());
             }
@@ -190,6 +203,9 @@ void kernel_main() {
                 0,
                 NoPostKBlock{},
                 ConvKBlockInnerDim{});
+            if constexpr (packer_l1_acc) {
+                pack_reconfig_l1_acc(0);
+            }
 
             if constexpr (fuse_relu) {
                 pack_relu_config(ReluConfig::zero());
