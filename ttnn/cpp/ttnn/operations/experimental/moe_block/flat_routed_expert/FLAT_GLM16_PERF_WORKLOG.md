@@ -359,3 +359,19 @@ PCC identical (0.99819 at M 320). The floor does not move: gate/up sets it (gate
 1412.8), down was just under it (~93% of gate/up's tile matmuls a core). The gain is the shorter down tail and the
 down cores' share of the large-M call. Tests: test_flat_routed_expert_checks.py non-perf 56/56,
 test_flat_routed_expert.py + _xh 25/25.
+
+## More experts at once / wider per-core blocks / a deeper weight ring: measured, no
+
+- custom_mm cycles a tile matmul (one core, bfp8 x bfp4, k 8, math thread): rt 2 x ct 2 (today's gate/up) 16.66, 1 x 2
+  17.16, 1 x 4 16.60, 2 x 4 16.33, 1 x 8 16.33. Wider blocks a core (2 pairs: two experts side by side on half the cores
+  each) buy <= 2% of the math.
+- Down at M 320 (FLAT_ZZ_PROBES): span 1045.5, h wait 244, weight wait 72 -> ~70% busy; the tail after the last h ~19 us.
+  With all data movement ablated: down span 920, h wait 119; the gate/up cores set the floor.
+- `FLAT_GU_LOADS=3` (a 3-load gate/up weight ring, the pinned down ring with it; plan switch, reverted): the arena no
+  longer fits 4-row-tile sub-blocks - the plan drops to 2 row tiles a sub-block, x ring 16: M 80 / 320 / 480 805.1 /
+  1185.6 / 1617.9 against 797.0 / 1055.7 / 1356.3.
+- Two experts side by side (the grid's gate/up cores in two groups of 32, 2 pairs a core): same DRAM bytes, same
+  FLOPs, math <= 2% (above), x snake traffic a core halved (the snake's ablated cost at M 320 is 29 us, so ~15 us),
+  the start no better (a group's first load is twice the bytes a core), an expert's weights a core doubled (the L1 the
+  3-load ring shows the plan is short of), the 40 / 24-core rectangles uneven, the down cores regrouped or shared.
+  Not built.
