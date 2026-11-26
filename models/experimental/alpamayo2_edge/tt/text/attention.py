@@ -10,6 +10,8 @@ from models.experimental.alpamayo2_edge.tt.model_config import matmul_compute_co
 from models.experimental.alpamayo2_edge.tt.weights import as_weight, linear_weight
 from models.experimental.alpamayo2_edge.tt.text.model_config import (
     DECODE_MEMORY_CONFIG,
+    DECODE_O_PROJ_MATMUL,
+    DECODE_QKV_MATMUL,
     PREFILL_MEMORY_CONFIG,
     PREFILL_O_PROJ_MATMUL,
     PREFILL_QKV_MATMUL,
@@ -18,6 +20,7 @@ from models.experimental.alpamayo2_edge.tt.text.model_config import (
     prefill_grid,
     sdpa_prefill_program_config,
 )
+from models.experimental.alpamayo2_edge.tt.text.decode_linear import TtDecodeLinear
 from models.experimental.alpamayo2_edge.tt.text.kv_cache import TtLayerKVCache
 from models.experimental.alpamayo2_edge.tt.text.prefill import PrefillChunk
 
@@ -37,10 +40,14 @@ class TtTextAttention(LightweightModule):
         self.num_kv_heads = config.num_key_value_heads
         self.head_dim = config.head_dim
         self.scale = config.head_dim**-0.5
-        self.qkv = as_weight(
-            torch.cat([linear_weight(state_dict, f"{prefix}{name}_proj") for name in ("q", "k", "v")], dim=1), device
-        )
-        self.o_proj = as_weight(linear_weight(state_dict, f"{prefix}o_proj"), device)
+        # Prefill and decode each keep their own copy of the weights: decode reads them DRAM-sharded,
+        # which the prefill matmuls' blocks do not match.
+        qkv = torch.cat([linear_weight(state_dict, f"{prefix}{name}_proj") for name in ("q", "k", "v")], dim=1)
+        o_proj = linear_weight(state_dict, f"{prefix}o_proj")
+        self.qkv = as_weight(qkv, device)
+        self.o_proj = as_weight(o_proj, device)
+        self.qkv_decode = TtDecodeLinear(device, qkv, DECODE_QKV_MATMUL)
+        self.o_proj_decode = TtDecodeLinear(device, o_proj, DECODE_O_PROJ_MATMUL)
         self.qkv_width = self.qkv.shape[-1]
         self.hidden = config.hidden_size
         self.matmul_compute_config = matmul_compute_config(device)
@@ -102,9 +109,9 @@ class TtTextAttention(LightweightModule):
     def forward_decode(self, x, cos, sin, cache_index, cache: TtLayerKVCache):
         """``x`` ``[1, 1, DECODE_ROWS, hidden]`` holds the token in row 0; ``cache_index`` is an int32 device
         tensor ``[1]``. Does not consume ``x``."""
-        qkv = ttnn.linear(
-            x, self.qkv, memory_config=DECODE_MEMORY_CONFIG, compute_kernel_config=self.matmul_compute_config
-        )
+        qkv_sharded = self.qkv_decode(x)
+        qkv = ttnn.sharded_to_interleaved(qkv_sharded, DECODE_MEMORY_CONFIG)
+        ttnn.deallocate(qkv_sharded)
         # One user: the decode head ops treat rows as users.
         qkv = ttnn.reshape(qkv, (1, 1, 1, qkv.shape[-1]), (1, 1, qkv.shape[-2], qkv.shape[-1]))
         heads_memory_config = decode_heads_memory_config(self.head_dim)
@@ -142,11 +149,8 @@ class TtTextAttention(LightweightModule):
         ttnn.deallocate(attn_sharded)
         concat_interleaved = ttnn.sharded_to_interleaved(concat, DECODE_MEMORY_CONFIG)
         ttnn.deallocate(concat)
-        out = ttnn.linear(
-            concat_interleaved,
-            self.o_proj,
-            memory_config=DECODE_MEMORY_CONFIG,
-            compute_kernel_config=self.matmul_compute_config,
-        )
+        out_sharded = self.o_proj_decode(concat_interleaved)
         ttnn.deallocate(concat_interleaved)
+        out = ttnn.sharded_to_interleaved(out_sharded, DECODE_MEMORY_CONFIG)
+        ttnn.deallocate(out_sharded)
         return out

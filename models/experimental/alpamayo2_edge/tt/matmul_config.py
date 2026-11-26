@@ -2,7 +2,8 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""2D multicast matmul program configs, shared by the vision tower and the language model."""
+"""Matmul program configs: the 2D multicast ones the vision tower and the prefill share, and the
+DRAM-sharded decode ones."""
 
 import math
 from dataclasses import dataclass
@@ -93,3 +94,13 @@ def largest_subblock(block_h: int, block_w: int) -> tuple[int, int]:
         ),
         key=lambda hw: (hw[0] * hw[1], hw[1]),
     )
+
+
+@dataclass(frozen=True)
+class DecodeMatmulConfig:
+    """``input_cores`` is the activation's and output's shard count, ``workers_per_bank`` the cores
+    reading each DRAM bank, ``in0_block_w`` the input tiles per streamed weight block."""
+
+    input_cores: int
+    workers_per_bank: int
+    in0_block_w: int

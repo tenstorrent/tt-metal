@@ -13,7 +13,7 @@ are shared by both modes: bfloat8_b, tiled in DRAM, at the precision settings of
 import math
 
 import ttnn
-from models.experimental.alpamayo2_edge.tt.matmul_config import MatmulConfig
+from models.experimental.alpamayo2_edge.tt.matmul_config import DecodeMatmulConfig, MatmulConfig
 from models.experimental.alpamayo2_edge.tt.model_config import TILE
 
 # Whatever the prefill reads or builds over the whole prompt: the frames' patches, the token ids and
@@ -73,6 +73,14 @@ def check_measured_configs(device_grid):
         f"fc1 passes of {PREFILL_FC1_MATMUL.max_rows} rows hold {tile_rows} tile rows per core over "
         f"{device_grid.y} core rows, more than the {PREFILL_FC1_TILE_ROWS_PER_CORE} measured to fit in L1"
     )
+
+
+# Measured per matmul on a P100 for one decode token, with the activation and output on 32 cores so fc1's
+# output is the layout fc2 reads.
+DECODE_QKV_MATMUL = DecodeMatmulConfig(input_cores=32, workers_per_bank=4, in0_block_w=1)
+DECODE_O_PROJ_MATMUL = DecodeMatmulConfig(input_cores=32, workers_per_bank=3, in0_block_w=2)
+DECODE_FC1_MATMUL = DecodeMatmulConfig(input_cores=32, workers_per_bank=4, in0_block_w=1)
+DECODE_FC2_MATMUL = DecodeMatmulConfig(input_cores=32, workers_per_bank=3, in0_block_w=2)
 
 
 def prefill_rows(prompt_len: int) -> int:
