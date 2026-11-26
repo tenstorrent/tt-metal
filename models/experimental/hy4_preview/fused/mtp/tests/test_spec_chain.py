@@ -34,6 +34,7 @@ import torch
 from loguru import logger
 
 import ttnn
+from models.experimental.hy4_preview.fused.model.decode_model import ring_worker_l1
 from models.experimental.hy4_preview.fused.model.program import is_mock
 from models.experimental.hy4_preview.fused.mtp import plan as P
 from models.experimental.hy4_preview.fused.mtp import spec_loop
@@ -78,6 +79,8 @@ CHAIN = os.environ.get("HY4_SPEC_CHAIN", "rows" if RANGES else "last")
 # DecodeModel(expert_order=): "shared": every MoE layer, the MTP layer too, on its shared-order streams (the form of
 # a model beside a prefill stack that shares experts; HY4_SHARED_STREAMS, HY4_MTP_SHARED_STREAMS)
 ORDER = os.environ.get("HY4_SPEC_ORDER", "present")
+# "1": DecodeModel(shard_tables=True): the embedding table and the draft form's token table sharded by token id
+SHARDED = os.environ.get("HY4_SPEC_SHARDED", "0") == "1"
 # the paged form as serving has it: every conversation STARTS at position START (the layer has no entry below it:
 # the starts page of the range form; the stores hold zeros there) and HY4_SPEC_FRAMES=scatter binds it to pool frames
 # that are not its slot's, in another order (HY4_SPEC_MAXPOS=16384: two frames a conversation; START = 8100 with a
@@ -87,12 +90,13 @@ SCATTER = os.environ.get("HY4_SPEC_FRAMES", "identity") == "scatter"
 MAXPOS = int(os.environ.get("HY4_SPEC_MAXPOS", "8192"))
 # the drafts every run handed on are kept per form of the draft's selection and compared with the other form's
 KEEP_DIR = os.environ.get("HY4_SPEC_KEEP", "/mnt/data/zni/hy4/kernel/goal50/draft/plain")
+KEEP_TAG = os.environ.get("HY4_SPEC_KEEP_TAG", "")  # (a suffix of the kept files' names: runs of one tree and sitting)
 assert STEPS == 0 or INPUT == "device", "draft steps run in the pass's trace: HY4_SPEC_INPUT=device"
 REPLAYS = 20
 TRACE_REGION = 64 << 20
 galaxy = pytest.mark.parametrize(
     "device_params, mesh_device",
-    [(dict(pb.device_params(), trace_region_size=TRACE_REGION), MESH)],
+    [(dict(pb.device_params(), trace_region_size=TRACE_REGION, worker_l1_size=ring_worker_l1(draft=True)), MESH)],
     indirect=True,
     ids=["8x4"],
 )
@@ -248,16 +252,21 @@ def keep_chains(chains, history, label):
     same conversations through other pool frames)."""
     variant = ("ranges" if RANGES else "tables") + ("_rows" if CHAIN == "rows" else "")
     order = "" if ORDER == "present" else f"_{ORDER}"
-    name = lambda v, scatter=SCATTER: os.path.join(
+    name = lambda v, scatter=SCATTER, sharded=SHARDED: os.path.join(
         KEEP_DIR,
         f"chains_L{LAYERS}_{SPLIT}_{'-'.join(NAMES)}_P{PROMPT}_G{GEN}_W{WIDTH}_S{STEPS}_at{START}_M{MAXPOS}"
-        f"_{'scatter_' if scatter else ''}{v}{order}.pt",
+        f"_{'scatter_' if scatter else ''}{v}{order}{'_sharded' if sharded else ''}{KEEP_TAG}.pt",
     )
     os.makedirs(KEEP_DIR, exist_ok=True)
     torch.save({"chains": chains, "history": history}, name(variant))
-    others = [("tables" if variant == "ranges" else "ranges", SCATTER), (variant, not SCATTER)]
-    for other, scatter in others:
-        path = name(other, scatter)
+    # (the other form of the selection; the other frames; the tables replicated / sharded by token id)
+    others = [
+        ("tables" if variant == "ranges" else "ranges", SCATTER, SHARDED),
+        (variant, not SCATTER, SHARDED),
+        (variant, SCATTER, not SHARDED),
+    ]
+    for other, scatter, sharded in others:
+        path = name(other, scatter, sharded)
         if not os.path.isfile(path):
             continue
         old = torch.load(path, weights_only=False)
@@ -272,8 +281,8 @@ def keep_chains(chains, history, label):
             had = [sum(1 for a in both if len(mine[a]) > j and len(theirs[a]) > j) for j in range(depth)]
             rows.append((len(mine), len(theirs), len(both), list(zip(equal, had)), h == ho))
         logger.info(
-            f"HY4_G50D {label} DRAFTS [{variant}{', scattered frames' if SCATTER else ''}] against [{other}"
-            f"{', scattered frames' if scatter else ''}] ({path}), per conversation (anchors here, anchors there, anchors in "
+            f"HY4_G50D {label} DRAFTS [{variant}{', scattered frames' if SCATTER else ''}{', sharded tables' if SHARDED else ''}] "
+            f"against [{other}{', scattered frames' if scatter else ''}{', sharded tables' if sharded else ''}] ({path}), per conversation (anchors here, anchors there, anchors in "
             f"both, by depth 1 .. (drafts equal, drafts in both), the committed texts equal): {rows}"
         )
 
@@ -299,6 +308,25 @@ def arm_all(blocks, model, seqs, got, slots, width=2):
     return plan, ids
 
 
+def arm_plain8(blocks, model, seqs, got, n):
+    """One more pass with 8 rows of 8 conversations, a row each (a plain pass of this model: blocks of one row): the
+    speculative run's conversations two positions before their end, and the plain run's copies of the same texts 40
+    positions earlier (other tokens, other positions: 8 unrelated rows as far as 4 texts give them)."""
+    layout = P.Layout.uniform(8, 1, groups=2 * n)
+    blocks.bind_layout(layout, list(range(n, 2 * n)) + list(range(n)))
+    convs = []
+    for back in (2, 42):
+        for s, g in zip(seqs, got):
+            hist = list(s) + list(g)
+            q = len(hist) - min(back, len(hist) // 2 + 2)
+            convs.append(P.Conv(position=START + q, token=hist[q]))
+    plan = P.plan_pass(layout, convs)
+    if model.draft_block is not None:
+        model.draft_block.set_forced([None] * 8)
+    blocks.step(plan)
+    return plan
+
+
 def time_verify(model):
     return model.time_pass(REPLAYS)
 
@@ -309,7 +337,7 @@ def test_spec_chain(mesh_device):
     label = (
         f"spec chain [{LAYERS} layers + the MTP layer, {SPLIT}, generated {GEN}, recordings {NAMES}, the draft's selection "
         f"{selection}, block input on the {INPUT}, {STEPS} draft steps in the trace, groups of {WIDTH} rows, inputs {'on the device' if FEED else 'from the host'}, the draft's selection "
-        f"{'in the range form' if RANGES else 'by tables'}, chain {CHAIN}{', experts in the shared order' if ORDER == 'shared' else ''}"
+        f"{'in the range form' if RANGES else 'by tables'}, chain {CHAIN}{', experts in the shared order' if ORDER == 'shared' else ''}{', tables sharded by token id' if SHARDED else ''}"
         f"{f', conversations from position {START}' if START else ''}{', scattered pool frames' if SCATTER else ''}]"
     )
     seqs = prompts()
@@ -323,6 +351,7 @@ def test_spec_chain(mesh_device):
         feed=FEED,
         check_every=CHECK,
         expert_order=ORDER,
+        shard_tables=SHARDED,
     )
     blocks = Blocks(model)
     if SCATTER:  # conversation key s on the frames of slot 7 - s, last frame first
@@ -447,6 +476,14 @@ def test_spec_chain(mesh_device):
             f"HY4_G50D {label} DEVICE TIME, 8 ROWS LIVE ({per_round} blocks of {WIDTH} at positions "
             f"{sorted(set(planw.positions()))}; the blocks' last rows run the {STEPS} draft steps): the pass's trace {REPLAYS} "
             f"times back to back, 3 times: {[round(v, 3) for v in wide_ms]} ms (verify + block input + draft + steps in ONE trace)"
+        )
+    if 2 * n == 8:
+        plan1 = arm_plain8(blocks, model, seqs, spec, n)
+        plain8_ms = [time_verify(model) for _ in range(3)]
+        logger.info(
+            f"HY4_G50D {label} DEVICE TIME, 8 ROWS LIVE AS 8 CONVERSATIONS OF ONE ROW (a plain pass of this model, its "
+            f"draft tail in the trace; positions {sorted(set(plan1.positions()))}): the pass's trace {REPLAYS} times back to "
+            f"back, 3 times: {[round(v, 3) for v in plain8_ms]} ms"
         )
     plan8, _ = arm_all(blocks, model, seqs, spec, list(range(n, 2 * n)))
     full_ms = [time_verify(model) for _ in range(3)]

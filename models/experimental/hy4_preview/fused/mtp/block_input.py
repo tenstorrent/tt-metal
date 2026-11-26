@@ -149,6 +149,7 @@ class DeviceBlockInput:
         scale=R_CONST,
         fidelity="recommended",
         step_scales=R_STEPS,
+        sharded=None,
     ):
         import ttnn
         from models.experimental.hy4_preview.fused.ihc_site import layout as ihc_layout
@@ -164,7 +165,14 @@ class DeviceBlockInput:
         chips = mesh.get_num_devices()
         assert chips == CHIPS and tuple(table.shape) == (model.vocab, HIDDEN)
         # 1. the token table through the model's IN kernel
-        self.tin = EF.EndsIn(st, table)
+        # sharded (None: as the model's embedding table, DecodeModel(shard_tables=)): the token table held once on the
+        # mesh, chip c the rows of its 1/32 of the vocabulary (EndsIn(sharded=True): a launch is then two programs,
+        # the gather through the MLP transport and the root's spread). What the gather writes besides F is scratch
+        # here too: the MoE hub's OUTPUT range (the hidden half writes it whole behind tin), the transport's staging
+        # and landings (the gather below uses them behind tin), the root's xn rows (the site's norm output: nothing
+        # of the block input reads it); the hub's x range, which the hidden half reads, is not written.
+        self.sharded = bool(getattr(model.ein, "sharded", False)) if sharded is None else bool(sharded)
+        self.tin = EF.EndsIn(st, table, sharded=self.sharded)
         site = st.site
         post = torch.zeros(ROWS, 4)
         post[:, 0] = 1.0
@@ -186,25 +194,27 @@ class DeviceBlockInput:
 
         hub = tuple(st.hub)
         tiles, tile_bytes = COLUMNS // L.TILE, 2 * L.TILE * ROWS
-        def page(value):  # a parameter page: the rows' scalar
-            meta = tp.core_buffer(mesh, [hub], 2 * L.META_IN_WORDS, ttnn.uint16, width=L.META_IN_WORDS)
-            words = L.meta_words(scale=torch.full((ROWS,), float(value)))
-            ttnn.copy_host_to_device_tensor(
-                ttnn.from_torch(
-                    words.reshape(1, -1),
-                    dtype=ttnn.uint16,
-                    layout=ttnn.ROW_MAJOR_LAYOUT,
-                    mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
-                ),
-                meta,
-            )
-            return meta
-
-        self.meta = page(scale)
+        # L1 (the model has little: with the kernel config ring 16 KB longer the draft form was 7,616 B short): ONE
+        # parameter page (1,536 B), host-written once: the rows' scalar 1. The fill's and the steps' scalars are in
+        # their WEIGHTS (a stream of H' times the scalar each: DRAM). No statistic buffer (a unit writes one only
+        # with FIN_STAT: the address given is never written). The status words in the hub core's ARENA behind the
+        # HEAD's ranges (the arena is scratch between programs; the units write their words in every launch).
+        self.meta = tp.core_buffer(mesh, [hub], 2 * L.META_IN_WORDS, ttnn.uint16, width=L.META_IN_WORDS)
+        ttnn.copy_host_to_device_tensor(
+            ttnn.from_torch(
+                L.meta_words(scale=torch.ones(ROWS)).reshape(1, -1),
+                dtype=ttnn.uint16,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+            ),
+            self.meta,
+        )
+        self.scale = float(scale)
         self.step_scales = tuple(float(v) for v in step_scales)
-        self.step_metas = [page(v) for v in self.step_scales]
-        self.stat = tp.core_buffer(mesh, [hub], 2 * tile_bytes, ttnn.float32, width=256)
-        self.status = tp.core_buffer(mesh, [hub], 4 * P.STATUS_WORDS, ttnn.uint32, width=16)
+        self.status_offset = -(-max(model.head.a_end, HUB_OUT + PAYLOAD) // 4096) * 4096
+        self.status_bytes = 4 * P.STATUS_WORDS
+        assert self.status_offset + self.status_bytes <= st.arena_bytes
+        status_address = st.a.at(self.status_offset)
         grid = mesh.compute_with_storage_grid_size()
         units = hidden_units(parts.hidden_weights(0))
         # the units' cores: the grid's cores column by column from the far side of the hub's column (any cores do: the
@@ -214,9 +224,11 @@ class DeviceBlockInput:
             key=lambda c: (-abs(c[0] - hub[0]), c[0], c[1]),
         )
         cores = order[: len(units)]
-        shards = [
-            P.host_shard(P.unit_stream(hidden_units(parts.hidden_weights(c)), fmt), fmt) for c in range(chips)
-        ]
+        stream = lambda value: P.mesh_stream(
+            mesh,
+            [P.host_shard(P.unit_stream(hidden_units(parts.hidden_weights(c) * value), fmt), fmt) for c in range(chips)],
+        )
+        self.weights = [stream(v) for v in (self.scale,) + self.step_scales]  # the fill's, the steps'
         x_base = st.a.at(HUB_X)
         self.op = P.ProjProgram(
             mesh,
@@ -229,28 +241,29 @@ class DeviceBlockInput:
             hub_buffers={
                 "x": x_base,
                 "out": st.a.at(HUB_OUT),
-                "stat": tp.address(self.stat),
+                "stat": status_address,  # (never written: no unit has FIN_STAT)
                 "meta": tp.address(self.meta),
-                "status": tp.address(self.status),
+                "status": status_address,
             },
-            weights=P.mesh_stream(mesh, shards),
+            weights=self.weights[0],
             fidelity=fidelity,
         )
         rows, cols = tuple(mesh.shape)
 
-        def hidden(meta):  # the 32 chips' programs with the parameter page ``meta``
+        def hidden(weights):  # the 32 chips' programs on the stream ``weights``
             proj = ttnn.MeshProgramDescriptor()
             io = None
-            self.op.hub_addr["meta"] = tp.address(meta)
+            self.op.weights = weights
             for c in range(chips):  # the chip's columns of h: tiles 6 c .. 6 c + 5 of the hub's x range
                 self.op.hub_addr["x"] = x_base + c * tiles * tile_bytes
                 desc, io = self.op.descriptor()
                 coord = ttnn.MeshCoordinate(c // cols, c % cols)
                 proj[ttnn.MeshCoordinateRange(coord, coord)] = desc
-            return (list(io) + [st.a.arena, meta, self.stat, self.status], proj)
+            io = [t for t in io if not any(t is w for w in self.weights)] + [weights, st.a.arena, self.meta]
+            return (io, proj)
 
-        self.proj = hidden(self.meta)
-        self.step_projs = [hidden(m) for m in self.step_metas]
+        self.proj = hidden(self.weights[0])
+        self.step_projs = [hidden(w) for w in self.weights[1:]]
         self.out_address = st.a.at(HUB_OUT)
         # 4. the gather: the transport alone (Transport.xfer_program's body, with the root's source an address: the
         # hub's own x range)
@@ -318,14 +331,16 @@ class DeviceBlockInput:
         Stack.launch([("post", *self.post), ("hidden", *self.step_projs[i]), ("gather", *self.gather)])
 
     def read_status(self) -> dict:
-        """What is not at rest behind a pass: the units' status words of every chip (empty: at rest)."""
-        import ttnn
+        """What is not at rest behind a pass: the units' status words of every chip (empty: at rest). The words are
+        in the hub core's arena: a host read of every chip's arena (tests; not for a serving loop)."""
+        import numpy as np
 
-        out = {}
-        for c, t in enumerate(ttnn.get_device_tensors(self.status)):
-            words = [int(v) & 0xFFFFFFFF for v in ttnn.to_torch(t).flatten().tolist()]
+        a, out = self.st.a, {}
+        for coord in self.st.topo.chips:
+            raw = a.arena_bytes(a.read_arena(coord), tuple(self.st.hub), self.status_offset, self.status_bytes)
+            words = [int(v) for v in np.frombuffer(raw, dtype=np.uint32)]
             try:
                 self.op.check_status(words)  # (the piece's own rule: word 0 is its "ran" mark)
             except AssertionError as e:
-                out[c] = str(e)[:200]
+                out[coord] = str(e)[:200]
         return out

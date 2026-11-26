@@ -104,10 +104,11 @@ def test_hidden_chip(device, parts, chip):
 # ---------------------------------------------------------------------------------------------------------------
 # The four programs of the block input on 32 chips, behind a verify pass of the model
 # ---------------------------------------------------------------------------------------------------------------
+from models.experimental.hy4_preview.fused.model.decode_model import ring_worker_l1 as _ring  # noqa: E402
 from models.experimental.hy4_preview.tt import prefill_bridge as _pb  # noqa: E402
 
 galaxy = pytest.mark.parametrize(
-    "device_params, mesh_device", [(dict(_pb.device_params(), trace_region_size=64 << 20), (8, 4))], indirect=True, ids=["8x4"]
+    "device_params, mesh_device", [(dict(_pb.device_params(), trace_region_size=64 << 20, worker_l1_size=_ring(draft=True)), (8, 4))], indirect=True, ids=["8x4"]
 )
 WEIGHTS = os.environ.get("HY4_MTP_TABLE_DIR", "/mnt/data/zni/hy4/kernel/weights/mtp")
 
