@@ -18,6 +18,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -54,7 +55,7 @@ constexpr uint32_t k_page_size = 4096;
 
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 
-// One thread per device that runs a job for its device index, so pread fans out like the dispatch pool's writes.
+// A fixed set of threads that each run a job for their own index and then wait for the next job.
 class DevicePool {
 public:
     explicit DevicePool(size_t n) {
@@ -156,7 +157,11 @@ int main(int argc, char** argv) {
         DeviceLocalBufferConfig{.page_size = k_page_size, .buffer_type = BufferType::DRAM},
         mesh_device.get());
 
-    DevicePool pool(num_devices);
+    // At least 8 readers in total, so a single device's slice is not read by one thread.
+    const size_t parts_per_slice = std::max<size_t>(1, 8 / num_devices);
+    TT_FATAL(slice % (parts_per_slice * k_page_size) == 0, "slice does not split into {} page-aligned parts", parts_per_slice);
+    const size_t part = slice / parts_per_slice;
+    DevicePool pool(num_devices * parts_per_slice);
 
     std::shared_ptr<uint8_t> anon;
     const int num_slots = mode == "staged" ? 2 : 1;
@@ -214,11 +219,14 @@ int main(int argc, char** argv) {
             if (slot_events[s].has_value()) {
                 EventSynchronize(*slot_events[s]);
             }
-            const std::function<void(size_t)> read_slice = [&](size_t d) {
+            const std::function<void(size_t)> read_slice = [&](size_t j) {
+                const size_t d = j / parts_per_slice;
+                const size_t offset = (j % parts_per_slice) * part;
                 TT_FATAL(
-                    pread(fd, staging[d][s].get(), slice, d * slice) == static_cast<ssize_t>(slice),
-                    "pread of device {} slice failed",
-                    d);
+                    pread(fd, staging[d][s].get() + offset, part, d * slice + offset) == static_cast<ssize_t>(part),
+                    "pread of device {} part at {} failed",
+                    d,
+                    offset);
             };
             pool.run_all(read_slice);
             for (size_t d = 0; d < num_devices; d++) {
