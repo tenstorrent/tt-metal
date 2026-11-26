@@ -23,6 +23,12 @@ inline constexpr uint32_t iso = get_named_compile_time_arg_val("zz_iso");
 // gate/up and down weights as already landed (not read)
 inline constexpr uint32_t pre_x = get_named_compile_time_arg_val("zz_pre_x");
 inline constexpr uint32_t pre_w = get_named_compile_time_arg_val("zz_pre_w");
+// down weight reads held back at the start (host FLAT_DN_D0 / FLAT_DN_D1, us after the reader's start): expert 0's
+// blocks / expert 1's blocks (measurement)
+inline constexpr uint32_t dn_d0 = get_named_compile_time_arg_val("zz_dn_d0");
+inline constexpr uint32_t dn_d1 = get_named_compile_time_arg_val("zz_dn_d1");
+// gate/up weight reads in flight during the first load (host FLAT_GU_RIF0, 0: the plan's; measurement)
+inline constexpr uint32_t gu_rif0 = get_named_compile_time_arg_val("zz_gu_rif0");
 }  // namespace zz
 
 #define ZZ_COUNTER(name) [[maybe_unused]] uint32_t name = 0

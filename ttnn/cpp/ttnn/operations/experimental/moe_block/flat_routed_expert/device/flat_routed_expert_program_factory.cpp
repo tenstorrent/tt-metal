@@ -421,6 +421,11 @@ FlatProgramHandles add_flat_routed_expert_program(
     // (MEASUREMENT ONLY: preload emulation, zz_probes.hpp)
     options["zz_pre_x"] = std::getenv("FLAT_PRE_X") ? uint32_t(std::atoi(std::getenv("FLAT_PRE_X"))) : 0u;
     options["zz_pre_w"] = std::getenv("FLAT_PRE_W") ? uint32_t(std::atoi(std::getenv("FLAT_PRE_W"))) : 0u;
+    // (MEASUREMENT: FLAT_DN_D0 / FLAT_DN_D1 - the down weight reader starts expert 0's / expert 1's reads that many us
+    // after its start, leaving the start's DRAM to the gate/up weights and x)
+    options["zz_dn_d0"] = std::getenv("FLAT_DN_D0") ? uint32_t(std::atoi(std::getenv("FLAT_DN_D0"))) : 0u;
+    options["zz_dn_d1"] = std::getenv("FLAT_DN_D1") ? uint32_t(std::atoi(std::getenv("FLAT_DN_D1"))) : 0u;
+    options["zz_gu_rif0"] = std::getenv("FLAT_GU_RIF0") ? uint32_t(std::atoi(std::getenv("FLAT_GU_RIF0"))) : 0u;
     options["zz_iso"] =
         std::getenv("FLAT_ISO") ? uint32_t(std::atoi(std::getenv("FLAT_ISO"))) : 0u;  // (MEASUREMENT ONLY)
     options["zz_flat_probes"] = std::getenv("FLAT_ZZ_PROBES") != nullptr && std::getenv("FLAT_ZZ_PROBES")[0] == '1';

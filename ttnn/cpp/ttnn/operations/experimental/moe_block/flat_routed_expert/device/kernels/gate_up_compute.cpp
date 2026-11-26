@@ -378,6 +378,15 @@ FORCE_INLINE void compute_sub_block_in_row_passes(
                 WAYPOINT("KXWT");
                 ZZ_WAIT(zz_x_wait, cb_wait_front(x_cb, last_g ? x_block_tiles : (block + 1) * x_block_tiles));
                 WAYPOINT("KXGO");
+                if constexpr (zz::on) {  // (startup timeline: the first x block / the first sub-block's last x block)
+                    static uint32_t zz_xb = 0;
+                    if (zz_xb == 0) {
+                        UNPACK((ZZ_EMIT("ZZ-T-X0", ZZ_NOW() - zz_t_start)));
+                    }
+                    if (++zz_xb == blocks_per_load) {
+                        UNPACK((ZZ_EMIT("ZZ-T-XL", ZZ_NOW() - zz_t_start)));
+                    }
+                }
             }
             const uint32_t x_offset = last_g ? 0 : static_cast<uint32_t>(slot_offset) * x_block_tiles;
             const uint32_t wb = first_block + block;

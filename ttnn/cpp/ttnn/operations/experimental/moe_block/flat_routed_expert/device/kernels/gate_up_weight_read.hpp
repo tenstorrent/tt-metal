@@ -26,6 +26,8 @@ constexpr uint32_t kGateUpReadFirstTrid = 8;  // (x forwarding writes use ids 1.
 // then the local semaphore flat_options::gate_up_mailbox_sem set (zero at launch)
 struct GateUpWeightReads {
     uint32_t base = 0, bank = 0, chunk = 0, blk = 0, per_e = 0, land = 0, depth = 1;
+    // (MEASUREMENT zz::gu_rif0: reads in flight during the first load; the ids cycle over ring = max(depth, rif0))
+    uint32_t ring = 1;
     uint32_t total = 0, iss = 0, done = 0, ri = 0, rd = 0, l = 0, ce = 0;
     // a block read as PIECES reads of blk / PIECES (DEPTH counts pieces in flight); iss / done count pieces, pc the
     // next piece of the block being issued
@@ -81,6 +83,7 @@ struct GateUpWeightReads {
         blk = blk_bytes;
         per_e = per_e_;
         depth = depth_;
+        ring = zz::gu_rif0 > depth ? zz::gu_rif0 : depth;
         pbytes = blk / pieces;
         total = n_load * per_e * pieces;
         loads = loads_;
@@ -95,7 +98,8 @@ struct GateUpWeightReads {
     // Issues the granted reads, publishes the landed ones; true once every chunk has landed (call with the L1 cache
     // invalidated: the grant counter is the receiver's)
     bool step() {
-        while (iss < total && iss - done < depth && *grant >= iss / pieces + 1) {
+        while (iss < total && iss - done < (zz::gu_rif0 && l == 0 ? zz::gu_rif0 : depth) &&
+               *grant >= iss / pieces + 1) {
             const uint32_t v = loads[l];
             const uint32_t src = base + ((v & 0xFF) * per_e + ce) * chunk + pc * pbytes;
             const uint32_t dst = land + (((v >> 8) & 0xFF) * per_e + ce) * blk + pc * pbytes;
@@ -109,7 +113,7 @@ struct GateUpWeightReads {
                 ++skipped;
             }
             ++iss;
-            ri = ri + 1 == depth ? 0 : ri + 1;
+            ri = ri + 1 == ring ? 0 : ri + 1;
             if (++pc == pieces) {
                 pc = 0;
                 if (++ce == per_e) {
@@ -126,7 +130,7 @@ struct GateUpWeightReads {
         while (done < iss && ncrisc_noc_read_with_transaction_id_flushed(noc_index, kGateUpReadFirstTrid + rd)) {
             ++done;
             zz::hist.add(pbytes);
-            rd = rd + 1 == depth ? 0 : rd + 1;
+            rd = rd + 1 == ring ? 0 : rd + 1;
             moved = true;
         }
         if (moved) {

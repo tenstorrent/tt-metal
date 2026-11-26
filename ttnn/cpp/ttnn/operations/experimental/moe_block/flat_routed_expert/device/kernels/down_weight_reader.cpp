@@ -117,7 +117,15 @@ void kernel_main() {
 
     zz::hist.start(0x100);
     [[maybe_unused]] uint32_t zz_bank_bytes[16] = {};
+    [[maybe_unused]] const uint32_t zz_t0 = get_timestamp_32b();
     for (uint32_t block = 0; block < total;) {
+        if constexpr (zz::dn_d0 != 0 || zz::dn_d1 != 0) {  // (MEASUREMENT: held-back start, us at 1.35 GHz)
+            const uint32_t hold =
+                block < blocks_per_expert ? zz::dn_d0 : (block < 2 * blocks_per_expert ? zz::dn_d1 : 0);
+            while (get_timestamp_32b() - zz_t0 < hold * 1350u) {
+                poll_y();
+            }
+        }
         uint32_t count = total - block < batch ? total - block : batch;
         if constexpr (reads_per_load) {
             // a batch must not straddle a load boundary: its reservation could need slots of the next load, which a

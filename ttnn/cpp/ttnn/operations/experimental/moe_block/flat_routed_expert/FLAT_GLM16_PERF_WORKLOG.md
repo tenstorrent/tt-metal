@@ -306,3 +306,36 @@ call's bytes: 365.9 MB). So the steady state has ~5.5% headroom (~36 us over 49-
 (704-765 us at ~190 GB/s) and the first bin. The low read bins (411-455) are the ones with y write bursts (35-44 GB/s)
 and down-weight bursts: they come from mixing streams, not from unfairness among the gate/up readers, so the token
 assessment stands.
+
+## The x start at M 320 (idea 3: faster first fill / one multicast at the start): measured, no gain to get
+
+New startup probes (gate_up_compute: ZZ-T-X0 the first x block, ZZ-T-XL the first sub-block's last x block, us from
+the kernel start; scratch tgrid.py). GLM-5.3 4x4 M 320, baseline:
+- x reaches the snake heads at 12.4 us and walks the snakes at ~0.5 us a hop: X0 12.4 / 21.3 / 31.9 us (min / median /
+  max; the tail cores of the 40-core snake last). A one-time multicast could take X0 to ~12 us everywhere: <= 9 us at
+  the median, first block only.
+- The first load is weight-bound, not x-bound: its first weight block lands at 7 us (RPUSH0 median), its last at 69
+  (RPUSHL), ~230 GB/s of gate/up reads with DRAM half idle (RIF 1 a core, the 8-slot start cap, ~2.6 us a 9 KB read).
+  Entry 0 spans ~100 us against ~55-60 for later entries.
+- In the first ~60 us the down weights take 150-290 GB/s (both down-ring experts, ~14 MB) - needed only from ~70 us.
+
+Experiments (perf medians, M 320; noise ~+-4 us):
+
+| change | us |
+|---|---|
+| baseline | 1052.1-1054.6 |
+| down reads held back (`FLAT_DN_D0` / `FLAT_DN_D1` us: 0/40, 0/60, 20/60, 35/70) | 1056.7, 1049.2, 1058.7, 1062.2 |
+| first load's reads in flight (`FLAT_GU_RIF0` 2 / 3 / 4) | 1055.2, 1051.1, 1050.8 |
+| RIF0 3 with the start cap 16 / off (`FLAT_W_START` 48) | 1053.2, 1051.8 |
+| x preloaded (`FLAT_PRE_X=1`), alone / + RIF0 4 / + RIF0 4, cap off | 1055.9, 1051.3, 1053.0 |
+| 2 x sub-blocks preloaded + RIF0 4, cap off | 1047.1 |
+
+- Held-back down reads free the DRAM but the gate/up reads don't take it (123-233 GB/s, DRAM at 265-347): the readers,
+  not the bank, set the start's pace.
+- RIF0 4 + no cap: gate/up reads at 342 GB/s from 12 us, DRAM at ~510, the first load lands at 46 us (from 69), entry
+  0 89 us (from 100) - and then x is the bound (entry 0 x wait 20 -> 34 us) and entry 1 slower (64 vs 55).
+- With x preloaded on top (the upper bound of any x start fix, the multicast included): <= 6 us.
+Why: at M 320 the call moves 438.7 MB (gate/up 226.5, down 113.2, x 64, y 35) = 860 us at 510 GB/s against a math
+floor of 893 - both near-binding, so a faster start is paid back in DRAM contention later. Only fewer bytes in the
+call's window (the preload during dispatch) moved it (weights preloaded: 1008). Multicast start not built. The
+switches stay as measurements (FLAT_DN_D0 / FLAT_DN_D1, FLAT_GU_RIF0).
