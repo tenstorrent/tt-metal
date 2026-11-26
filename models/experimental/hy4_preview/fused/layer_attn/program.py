@@ -311,8 +311,11 @@ class Layout:
         self.s2_xn = self.s2_y + px * 1024
         self.s2_coef = self.s2_xn + px * 512
         self.s2_stat = self.s2_coef + 4096
-        self.s2_end = self.s2_stat + 4096
-        self.s2_sizes = dict(x=px * 4096, y=px * 1024, xn=px * 512, coef=4096, stat=4096)
+        # (the second site's F rows, [8, 32] BF16 row tiles: what P2's reduce and the MLP half's write for token rows
+        # 8..15 and each site's leading post-mix reads; behind the range the 16-row pieces were laid out around)
+        self.s2_f = self.s2_stat + 4096
+        self.s2_end = self.s2_f + px * 512
+        self.s2_sizes = dict(x=px * 4096, y=px * 1024, xn=px * 512, coef=4096, stat=4096, f=px * 512)
         # the append core and the key core: the pool tiles' landing and what the core keeps for tests (8 rows: the
         # module's constants; a 16-row layout: behind the two final partials an attention core holds in P2)
         self.ap_raw = A_AP_RAW if cap == L.ROWS else 32_768
@@ -729,7 +732,9 @@ class AttnLayer:
                     arena_root, getattr(lay, "s2_" + name), lay.s2_sizes[name], dtype, self.arena
                 )
                 f32 = ttnn.float32
-                self.site2_views = dict(x=view("x", f32), y=view("y", f32), xn=view("xn", ttnn.bfloat16))
+                self.site2_views = dict(
+                    x=view("x", f32), y=view("y", f32), xn=view("xn", ttnn.bfloat16), f=view("f", ttnn.bfloat16)
+                )
                 self.site2 = IhcSite(
                     mesh_device,
                     self.cfg,
@@ -739,12 +744,13 @@ class AttnLayer:
                     **SITE2,
                     **(site_kw or {}),
                 )
-            # F at 16 rows is twice the site's row tensor (the site at 16 rows is rung (c)): a buffer of its own on
-            # the site's cores, a core's share of the payload each, in the reduce's order
-            (ox, oy), per_row = SITE["origin"], SITE["per_row"]
-            f_cores = rect_cores(((ox, oy), (ox + per_row - 1, oy + SITE["num_cores"] // per_row - 1)))
-            assert f_cores == [(k.x, k.y) for k in self.site.cores], "F: the site's cores in row-major order"
-            self.f = tp.core_buffer(mesh_device, rect_set((f_cores[0], f_cores[-1])), self.lay.payload // len(f_cores))
+            # F at 16 rows is two 8-row payloads, each site's own rows as [8, 32] row tiles: rows 0..7 in the first
+            # site's F tensor (self.f, the 8-row one), rows 8..15 in the range site2_views["f"] of the arena on the
+            # second site's cores. P2's post units write their output split by row block (proj_writer.cpp
+            # HY4_OUT_SPLIT), the reduce sums bytes, and the root's reduce cores deliver the first half of the parts
+            # to the first site and the second half to the second (as fused/layer_mlp does with out_split): what
+            # the MLP program's leading post-mix and P1(post=True) at 16 rows read.
+            self.f2 = owner.site2_views["f"]
         self.gamma = self.table = None
         self.site_index = 0
         # site_chain (8 rows on an 8-row layout; the model's table: site 2 n the attention's, 2 n + 1 the MLP's of
@@ -908,7 +914,7 @@ class AttnLayer:
         w.setdefault("pool", torch.zeros(HIDDEN, L.TILE))
         return w
 
-    def _group(self, build, units_of, lw, rect, hub, offsets, cores=None, stream=None, **kw):
+    def _group(self, build, units_of, lw, rect, hub, offsets, cores=None, stream=None, extra_defines=(), **kw):
         """A projection group for the whole mesh: its units on the first cores of ``rect`` (the hub aside), its hub
         buffers at arena ``offsets`` on ``hub``, its stream a mesh tensor with a shard per chip."""
         fmt = self.fmt
@@ -938,7 +944,7 @@ class AttnLayer:
             rect=(x0, y0, x1, y1),
             hub_buffers={k: self.at(v) for k, v in offsets.items()},
             weights=weights,
-            **self.proj_kw,
+            **dict(self.proj_kw, defines=self.proj_kw["defines"] + list(extra_defines)),
             **kw,
         )
         need = prog.hub_buffer_bytes()
@@ -1038,6 +1044,8 @@ class AttnLayer:
             o_ct=POST_O_CT,
             stream=held("post"),
             act_unicast=self.post_unicast,
+            # (16 rows: the o_proj units write the output as two 8-row payloads, rows 0..7 then rows 8..15)
+            extra_defines=[("HY4_OUT_SPLIT", f"{lay.payload // 2}u")] if self.rows != L.ROWS else [],
             **rows_kw,
         )
         self._programs = {}
@@ -1434,12 +1442,19 @@ class AttnLayer:
         if root and self.rows != L.ROWS:
             # 16 rows: two sites side by side, one per row block (PLAN.md section 19.15). The post-mix of a 16-row F
             # (its [16, 32] tiles taken apart per block) is not built.
-            assert not post, "P1 at 16 rows: the leading post-mix is not built"
             owner = self if self.host is None else self.host
             v = owner.site2_views
-            for site, streams, y, block in ((self.site, self.streams, self.y, 0), (owner.site2, v["x"], v["y"], 1)):
+            for site, streams, y, f, block in (
+                (self.site, self.streams, self.y, self.f, 0),
+                (owner.site2, v["x"], v["y"], v["f"], 1),
+            ):
+                # (post: each site's post-mix of its own rows of F, then the pre-mix and the norm, in one program)
                 s_io, s_desc = site.program(
-                    streams, params=SiteRef(self.table, self.site_index), y=y, norm_out=self._norm_out(block)
+                    streams,
+                    f=f if post else None,
+                    params=SiteRef(self.table, self.site_index),
+                    y=y,
+                    norm_out=self._norm_out(block),
                 )
                 desc.kernels = list(desc.kernels) + list(s_desc.kernels)
                 desc.cbs = list(desc.cbs) + list(s_desc.cbs)
@@ -2113,12 +2128,25 @@ class AttnLayer:
         desc.cbs = list(desc.cbs) + list(d.cbs)
         io += ([] if self.sink_args else [self.sink]) + [self.post.weights, self.post.go]
         if topo.is_head(coord):
-            targets = None
-            if root:
+            targets, f_address = None, self.f.buffer_address()
+            if root and r16:
+                # F as two 8-row payloads: the first half of the reduce cores hold rows 0..7 (the first site's F
+                # rows, in its core order), the second half rows 8..15 (the second site's range of the arena)
+                owner = self if self.host is None else self.host
+                half = t.parts // 2
+                assert t.parts % 2 == 0
+                targets, f_address = [], []
+                for site, address in ((self.site, self.f.buffer_address()), (owner.site2, self.at(lay.s2_f))):
+                    cores = [(k.x, k.y) for k in site.cores]
+                    per = len(cores) // half
+                    assert per * half == len(cores)
+                    targets += [cores[k * per : (k + 1) * per] for k in range(half)]
+                    f_address += [address] * half
+            elif root:
                 site = [(k.x, k.y) for k in self.site.cores]
                 per = len(site) // t.parts
                 targets = [site[k * per : (k + 1) * per] for k in range(t.parts)]
-            t.add_reduce(desc, coord, targets, self.f.buffer_address())
+            t.add_reduce(desc, coord, targets, f_address)
         if sender.ops:  # (the root alone has nothing to send)
             sender.finish(desc)
             self.parsed[("p2", coord)] = sender.parsed
@@ -2427,8 +2455,20 @@ class AttnLayer:
             )
 
     def set_f(self, f):
-        pages = ihc_layout.rows_to_pages(f).reshape(1, 1, 32, -1)
+        """F of the sublayer before, [rows, 6144]. 16 rows: rows 0..7 into the first site's F tensor, rows 8..15 into
+        the second site's range of the root's arena (a host write of the whole arena: bring-up rungs only)."""
+        pages = ihc_layout.rows_to_pages(f[: L.ROWS]).reshape(1, 1, 32, -1)
         ttnn.copy_host_to_device_tensor(self._replicated(pages, ttnn.bfloat16, ttnn.TILE_LAYOUT), self.f)
+        if self.rows != L.ROWS:
+            per = HIDDEN // len(self.site2.cores)
+            self.write_arena(
+                {
+                    (self.topo.root, (c.x, c.y)): [
+                        (self.lay.s2_f, bf16_bytes(L.to_row_tiles(f[L.ROWS :, k * per : (k + 1) * per])).tobytes())
+                    ]
+                    for k, c in enumerate(self.site2.cores)
+                }
+            )
 
     def set_rope(self, cos, sin):
         """The interleaved RoPE tables of the 8 rows' positions ([8, 64] each, tt/frames.py rope_tables)."""
@@ -2755,11 +2795,19 @@ class AttnLayer:
         if self.rows != L.ROWS:
             # 16 rows: F [16, 6144] from its own buffer ([16, 32] tiles in core order); y, 1 / RMS and x of rows
             # 0..7 from the first site's tensors, of rows 8..15 from the second site's ranges of the root's arena
-            raw = ttnn.to_torch(ttnn.get_device_tensors(self.f)[root]).float()
-            out = {"f": L.from_row_tiles(raw.reshape(-1, self.lay.row_tile // 2))}
-            if image is None:  # (F alone: what P2's checks read)
-                return out
+            # (F: rows 0..7 from the first site's F tensor, rows 8..15 from the second site's range of the arena)
             lay = self.lay
+            image = self.read_arena(self.topo.root) if image is None else image
+            f2 = torch.cat(
+                [
+                    L.from_row_tiles(
+                        bytes_bf16(self.arena_bytes(image, (c.x, c.y), lay.s2_f, lay.s2_sizes["f"]), (-1, ROW_TILE // 2))
+                    )
+                    for c in self.site2.cores
+                ],
+                dim=1,
+            )
+            out = {"f": torch.cat((rows(self.f), f2), dim=0)}
             part = lambda name, bf16=False: torch.cat(
                 [
                     bytes_pages(
@@ -2911,6 +2959,14 @@ class AttnLayer:
                 m[u, 8 * g : 8 * g + 8], sm_[u, 8 * g : 8 * g + 8] = part[:, 0], part[:, 1]
                 o[u, 8 * g : 8 * g + 8] = part[:, L.TILE :]
         x = hub(lay.post_x, P.POST_X_TILES)
+        if users == L.ROWS:
+            out = hub(lay.post_out, HIDDEN // L.TILE)
+        else:  # 16 rows: two 8-row payloads, rows 0..7 then rows 8..15, each as [8, 32] row tiles
+            raw = self.arena_bytes(image, POST_HUB, lay.post_out, lay.payload)
+            half = lambda k: L.from_row_tiles(
+                bytes_bf16(raw[k * lay.payload // 2 : (k + 1) * lay.payload // 2], (HIDDEN // L.TILE, ROW_TILE // 2))
+            )
+            out = torch.cat((half(0), half(1)), dim=0)
         n_ctx = L.HEADS_PER_CHIP * L.KV_LORA
         return {
             "o": o,
@@ -2918,7 +2974,7 @@ class AttnLayer:
             "sum": sm_,
             "ctx": x[:, :n_ctx].reshape(users, L.HEADS_PER_CHIP, L.KV_LORA).permute(1, 0, 2),
             "gate": x[:, n_ctx:],
-            "out": hub(lay.post_out, HIDDEN // L.TILE),
+            "out": out,
             "status": self.proj_status(image, self.post),
         }
 
