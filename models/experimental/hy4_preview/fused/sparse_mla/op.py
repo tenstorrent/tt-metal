@@ -144,7 +144,25 @@ class LayerIo:
         mask=None,
         stamps=None,
         early=False,
+        x4q=None,
+        push=None,
+        over=None,
     ):
+        # over: dict(k=offset, small=(offset, bytes)) of arena ranges that no core of the S-blocks uses in the
+        # program, or None. The K buffer (two chunks of K tiles on every reader and attention core) is then laid over
+        # the arena at ``k`` and, as far as ``small`` holds them, the attention cores' query pages and partial
+        # buffers (A_Q, A_SEND_O, A_PART_O) over that range, instead of taking the program's own circular-buffer
+        # space: the arena is one L1 tensor over the grid and an S-block core uses little of it, while these cores'
+        # buffers are the largest sets of the layer (what a 16-row step at serving does not have room for)
+        self.over = None if over is None else dict(over)
+        # push: the L1 address (the same on every attention core) of a persistent word, or None. With it a partial
+        # of another head group is written into the sender core's staging slot by the attention core itself, when
+        # that word (the grant) holds the slot's address (kernels/sm_attn_io.cpp SM_LAYER_PUSH)
+        self.push = None if push is None else int(push)
+        # x4q: (the chip's mesh column, the four piece addresses on a group's core [own, east, opposite, west]) or
+        # None. With it an attention core does not leave its partial to be pulled whole: it writes it as four pair
+        # pieces to its group's core and counts there and on the sender core (kernels/sm_attn_io.cpp SM_LAYER_X4Q)
+        self.x4q = None if x4q is None else (int(x4q[0]), [int(a) for a in x4q[1]])
         # early: the go word carries one bit per source chip of the head group, and an attention core reads a
         # chip's pieces of its query pages when that chip's bit appears (kernels/sm_attn_io.cpp SM_LAYER_EARLY)
         self.early = bool(early)
@@ -548,6 +566,7 @@ class SparseMla:
                 ("l_local", layer_io.local_word),
                 ("l_cgroup", layer_io.group_words),
                 ("tbl_layer", 3 + len(self.coords)),
+                ("l_grant", layer_io.push or 0),
             ]
         # Partials an attention core may hold before they are sent or merged: one per user. The layer form with 16
         # rows sizes the two buffers by what can be due on one S-block (its L1 is short): a partial is SENT for a
@@ -557,20 +576,48 @@ class SparseMla:
         n_send = users - roots if layer_rows else users
         n_part = users // 2 if layer_rows else users
         # (chip: in a mesh program, the chip whose frame tables lie under the readers' buffer)
+        # (LayerIo(over=): the first of these that fit, in this order, lie in the arena's range)
+        over_at, over_left = (0, 0) if layer_io is None or layer_io.over is None else layer_io.over["small"]
+        if layer_io is not None and layer_io.over is not None:
+            k_plain = k_cb
+            k_cb = ttnn.cb_descriptor_from_sharded_tensor(
+                A_K, layer_io.arena, address_offset=layer_io.over["k"], total_size=k_plain.total_size
+            )
+            k_cb.core_ranges = both
+            k_cb.format_descriptors = k_plain.format_descriptors
+        self.over_used = []
+
+        def big(index, pages):
+            nonlocal over_at, over_left
+            plain = _tiny_cb(att, index, pages)
+            if plain.total_size > over_left:
+                return plain
+            cb = ttnn.cb_descriptor_from_sharded_tensor(
+                index, layer_io.arena, address_offset=over_at, total_size=plain.total_size
+            )
+            cb.core_ranges = att
+            cb.format_descriptors = plain.format_descriptors
+            self.over_used.append((index, over_at, plain.total_size))
+            over_at, over_left = over_at + plain.total_size, over_left - plain.total_size
+            return cb
+
+        cb_q = big(A_Q, users * cfg.dht)
+        cb_send_o = big(A_SEND_O, n_send * cfg.vdht)
+        cb_part_o = big(A_PART_O, n_part * cfg.vdht)
         cbs = (
             ([k_cb] if self.k_first else [])
             + self._reader_cbs(self.readers, chip)
             + ([] if self.k_first else [k_cb])
             + [
-                _tiny_cb(att, A_Q, users * cfg.dht),
+                cb_q,
                 _tiny_cb(att, A_MASK, users),
                 # the merge partials' receive slots: one per (user, step); SM_ROWS: only the pairs in which one is due
                 _tiny_cb(att, A_MS_IN, roots * RECEIVE_SLOTS if self.rows else users * steps),
                 _tiny_cb(att, A_OUT_IN, (roots * RECEIVE_SLOTS if self.rows else users * steps) * cfg.vdht),
-                _tiny_cb(att, A_SEND_O, n_send * cfg.vdht),
+                cb_send_o,
                 _tiny_cb(att, A_SEND_MS, n_send),
                 *final_cbs,
-                _tiny_cb(att, A_PART_O, n_part * cfg.vdht),
+                cb_part_o,
                 _tiny_cb(att, A_PART_MS, n_part),
                 _tiny_cb(att, A_TMP_O, cfg.vdht),
                 _tiny_cb(att, A_TMP_MS, 1),
@@ -598,6 +645,13 @@ class SparseMla:
             io_rt += [layer_io.own_group, sender.x, sender.y]
             for core in layer_io.merge_cores:
                 io_rt += [noc(core).x, noc(core).y]
+            if layer_io.push is not None:
+                assert not layer_rows and layer_io.x4q is None, "the pushed partials: 8 token rows, whole partials"
+                io_defines += [("SM_LAYER_PUSH", "1")]
+            if layer_io.x4q is not None:
+                assert not layer_rows and len(layer_io.merge_cores) == cfg.groups, "the pair pieces: 8 token rows"
+                io_defines += [("SM_LAYER_X4Q", "1")]
+                io_rt += [layer_io.x4q[0]] + layer_io.x4q[1]
         kernels = self._reader_kernels(kv, sel, layer, fidelity=convert_fidelity, defines=defines) + [
             ttnn.KernelDescriptor(
                 kernel_source=KERNEL_DIR + "sm_mcast.cpp",

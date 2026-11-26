@@ -385,6 +385,44 @@ def test_rung16(mesh_device, rung):
 
 @galaxy
 @pytest.mark.parametrize("rung", list(RUNGS))
+def test_post16(mesh_device, rung):
+    """P1 at 16 rows WITH the leading post-mix: each of the root's two sites adds its own 8 rows of F (the first
+    site's F tensor; the second site's range of the arena) to its streams, then pre-mix and norm as before, in one
+    site program. P1 without post first (it leaves each site's post coefficients), then P1(post=True): the root's
+    y, 1 / RMS and x of all 16 rows against the reference pre-mix of the reference post-mix of the streams, and
+    every check of the rung on that x."""
+    from models.experimental.hy4_preview.fused.ihc_site.op import golden_post
+
+    hf = golden_layer(1)
+    case = Case(mesh_device, chips=RUNGS[rung], wait_limit=FIRST_WAIT, **KW16)
+    a = case.a
+    streams = streams16(hf, 0)
+    g = torch.Generator().manual_seed(7)
+    f = (0.05 * torch.randn(16, A.HIDDEN, generator=g)).to(torch.bfloat16).float()
+    _, _, r_x = case.golden_x(streams)
+    case.prefill_absent(r_x.to(torch.bfloat16).float())
+    a.set_streams(streams)
+    a.set_f(f)  # (host writes of the arena: all of them before the first program)
+    ttnn.synchronize_device(mesh_device)
+    a.run_p1()
+    if A.is_mock():
+        a.run_p1(post=True)
+        return
+    ttnn.synchronize_device(mesh_device)
+    check_p1(case, streams, f"p1 16 rows {rung} before the post-mix")
+    a.run_p1(post=True)
+    ttnn.synchronize_device(mesh_device)
+    _, _, post, _ = golden_pre(a.cfg, *case.site, streams)
+    mixed = golden_post(a.cfg, streams, f, post)
+    logger.info(
+        f"HY4_MK8A p1 16 rows {rung} post: the streams move by max_abs {(mixed - streams).abs().max():.3e} "
+        f"(rows 8..15: {(mixed - streams)[8:].abs().max():.3e})"
+    )
+    check_p1(case, mixed, f"p1 16 rows {rung} with the leading post-mix")
+
+
+@galaxy
+@pytest.mark.parametrize("rung", list(RUNGS))
 def test_parse16(mesh_device, rung):
     """test_parse for P1 at 16 rows: the senders' tables as the kernel reads them, nothing sent."""
     hf = golden_layer(1)
