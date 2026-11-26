@@ -132,9 +132,10 @@ class DeviceFormats(SelMTP):
     # half a BF16 table row T[t] = E enorm(emb[t]), the hidden half H' h (hnorm's weight folded into H, the sum BF16)
     # times the row's scalar r = rsqrt(mean(h^2) + eps), added in fp32 on the root
     input_form = "x"
+    r_const = None
 
     def project(self, hidden, embeds, positions):
-        if self.input_form != "table":
+        if self.input_form == "x":
             return self.bf16(super().project(hidden, embeds, positions))
         from models.experimental.hy4_preview.reference.attention import rms_norm
 
@@ -143,6 +144,10 @@ class DeviceFormats(SelMTP):
         table = self.bf16(F.linear(rms_norm(embeds.float(), self.enorm, eps), self.eh_proj[:, :C]))
         h = hidden.float()
         r = torch.rsqrt(h.pow(2).mean(-1, keepdim=True) + eps)
+        if self.input_form == "table-const":
+            # ONE scalar for every row in place of the row's 1 / RMS (r_const: the mean over the recordings' rows):
+            # the device then needs no per-row statistic, the scalar is folded into H'
+            r = torch.full_like(r, self.r_const)
         return table + r * self.bf16(F.linear(h, self.eh_proj[:, C:] * self.hnorm))
 
     def latent(self, x, positions):
@@ -216,7 +221,7 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--depth", type=int, default=3)
     ap.add_argument("--threads", type=int, default=16)
-    ap.add_argument("--formats", default="fp32", choices=("fp32", "device", "device-table"))
+    ap.add_argument("--formats", default="fp32", choices=("fp32", "device", "device-table", "device-table-const"))
     ap.add_argument("--compare", default=None, help="a directory of fp32 files: the drafts of this run against them")
     ap.add_argument("recordings", nargs="+", help="<name>=<seq.pt>")
     args = ap.parse_args()
@@ -225,7 +230,19 @@ def main():
     t0 = time.perf_counter()
     layer = (SelMTP if args.formats == "fp32" else DeviceFormats).from_checkpoint()
     if args.formats != "fp32":
-        layer.input_form = "table" if args.formats == "device-table" else "x"
+        layer.input_form = {"device": "x", "device-table": "table", "device-table-const": "table-const"}[args.formats]
+        if layer.input_form == "table-const":
+            rs = []
+            for item in args.recordings:
+                h = torch.load(item.split("=", 1)[1], weights_only=False)["hidden"].float()
+                rs.append(torch.rsqrt(h.pow(2).mean(-1) + layer.cfg.norm_eps))
+            rs = torch.cat(rs)
+            layer.r_const = float(rs.mean())
+            print(
+                f"HY4_G50D control: 1 / RMS of the final normed hidden over {rs.numel()} rows: mean {float(rs.mean()):.5f}, "
+                f"std {float(rs.std()):.5f}, min {float(rs.min()):.5f}, max {float(rs.max()):.5f}; the mean is used for every row",
+                flush=True,
+            )
         t1 = time.perf_counter()
         layer.convert_experts(args.threads)
         print(f"HY4_G50D control: the experts as BFP4 terms in {time.perf_counter() - t1:.0f} s", flush=True)
