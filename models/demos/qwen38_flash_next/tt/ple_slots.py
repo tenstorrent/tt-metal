@@ -108,3 +108,61 @@ def ple_settle(ops, live, ahead, sel_users, slots):
     start = ple_start_history(ops, live, ahead, sel_users, slots)
     ops.copy(start, live)
     ops.deallocate(start)
+
+
+# One-row prefix slots on dim 0 (the attention indexer's block sum: a [1, 1, 1, D] fp32 value per slot, slots that do
+# not overlap). The live value is slot 0, ahead [A, 1, 1, D] holds slots 1 .. A: every slot is one tile-native slice of
+# dim 0, where the history functions above (overlapping L-row windows on dim 2) cut tiles at row offsets, which ttnn
+# runs through row-major (untilize, op, tilize) per op (2026-11-26, the verify pass's fixed cost).
+
+
+def row_slot_start(ops, live, ahead, sel, slots):
+    """The value at each chip's slot: live [1, 1, 1, D] (slot 0), ahead [A, 1, 1, D] (slots 1 .. A), sel [1, 1, 1, 1]
+    fp32, slots: 1 + A at most -> [1, 1, 1, D], a new tensor. Exact: one 0 / 1 mask per slot, x * 1 + y * 0."""
+    D, A = live.shape[-1], ahead.shape[0]
+    start = None
+    for a in range(slots):
+        # A whole-range slice shares its input's buffer (freeing it freed the input, 2026-11-26): one slot is ahead.
+        part = live if a == 0 else ahead if A == 1 else ops.slice(ahead, (a - 1, 0, 0, 0), (a, 1, 1, D))
+        at_a = ops.eq(sel, float(a), dtype=live.dtype)
+        picked = ops.multiply(part, at_a)
+        ops.deallocate(at_a)
+        if part is not live and part is not ahead:
+            ops.deallocate(part)
+        if start is None:
+            start = picked
+        else:
+            total = ops.add(start, picked)
+            for t in (start, picked):
+                ops.deallocate(t)
+            start = total
+    return start
+
+
+def row_slot_write(ops, values, live, ahead):
+    """values: the pass's value after inputs 0 .. n - 1 (each [1, 1, 1, D]; the caller keeps them) -> value 0 into live,
+    values 1 .. n - 1 into ahead's first slots (slots past them keep stale values no sel reaches), in place."""
+    ops.copy(values[0], live)
+    n = len(values)
+    if n == 1:
+        return
+    A, D = ahead.shape[0], ahead.shape[-1]
+    assert n - 1 <= A, f"{n - 1} ahead values, {A} ahead slots"
+    parts = list(values[1:])
+    rest = None
+    if n - 1 < A:  # a shorter pass than the slots: the slots past its inputs stay as they are
+        rest = ops.slice(ahead, (n - 1, 0, 0, 0), (A, 1, 1, D))
+        parts.append(rest)
+    new = parts[0] if len(parts) == 1 else ops.concat(parts, dim=0)
+    ops.copy(new, ahead)
+    if new is not parts[0]:
+        ops.deallocate(new)
+    if rest is not None:
+        ops.deallocate(rest)
+
+
+def row_slot_settle(ops, live, ahead, sel, slots):
+    """The value at each chip's slot into live (before anything but a verify pass reads it)."""
+    start = row_slot_start(ops, live, ahead, sel, slots)
+    ops.copy(start, live)
+    ops.deallocate(start)

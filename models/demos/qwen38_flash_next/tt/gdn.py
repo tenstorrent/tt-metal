@@ -1302,8 +1302,11 @@ def conv_verify_rows(ops, live, ahead, select, qkv, taps, n, users, keep=None, m
         ops.deallocate(x_j)
     out = ops.silu(conv, memory_config=memory_config)
     ops.deallocate(conv)
-    window = ops.slice(seq, (0, 0, 0), (K, users, C))  # the window after input 0
-    ops.deallocate(seq)
+    # The window after input 0. At n = 1 it is all of seq: a whole-range slice would share seq's buffer, which the
+    # deallocate then frees (2026-11-26), so seq itself is the window.
+    window = seq if n == 1 else ops.slice(seq, (0, 0, 0), (K, users, C))
+    if window is not seq:
+        ops.deallocate(seq)
     if keep is not None:
         taken = ops.concat([keep.conv] * K, dim=0)
         held = ops.concat([keep.conv_hold] * K, dim=0)

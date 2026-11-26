@@ -28,7 +28,7 @@ from models.demos.blackhole.qwen36.tt.attention.tp import TPAttention
 from models.demos.blackhole.qwen36.utils.substate import substate
 from models.demos.qwen38_flash_next.tt.attention import AttentionOpsMixin, AttentionOpts
 from models.demos.qwen38_flash_next.tt.matmul_configs import call_program_config
-from models.demos.qwen38_flash_next.tt.ple_slots import ple_settle, ple_start_history, ple_write_slots
+from models.demos.qwen38_flash_next.tt.ple_slots import row_slot_settle, row_slot_start, row_slot_write
 from models.demos.qwen38_flash_next.tt.qsa_indexer import (
     COMPUTE_HIFI4,
     SENTINEL,
@@ -720,9 +720,9 @@ class SlotQSAIndexer(Qwen38QSAIndexer):
 
     # ------------------------------------------------- verify pass over all n rows (P4, QWEN38_SPEC_GDN_SCAN)
     # The running block sum of a verify pass in prefix slots (the GDN / PLE rule, tt/gdn_slots.py): after the pass the
-    # live sum (_acc, slot 0) holds the sum after input 0 and _acc_ahead [1, 1, k, head_dim] fp32 the sums after inputs
-    # 1 .. k; the next pass (and the settle) starts from slot sel = the user's kept inputs - 1 (GdnSlotSelection.own_sel),
-    # selected exactly (x * 1 + y * 0, tt/ple_slots.py ple_start_history with a one-row history). So the block sum needs
+    # live sum (_acc, slot 0) holds the sum after input 0 and _acc_ahead [k, 1, 1, head_dim] fp32 the sums after inputs
+    # 1 .. k (slots on dim 0: tile-native slices); the next pass (and the settle) starts from slot sel = the user's kept
+    # inputs - 1 (GdnSlotSelection.own_sel), selected exactly (x * 1 + y * 0, tt/ple_slots.py row_slot_start). So the block sum needs
     # no snapshot and no commit. Decode, prefill and the MTP chain read _acc: the model settles first (settle_slots).
 
     @property
@@ -734,12 +734,12 @@ class SlotQSAIndexer(Qwen38QSAIndexer):
         """The ahead sums of ahead_blocks inputs (zeros; grown only before any trace exists, the model checks) and the
         model's slot selection (shared with the GDN and PLE layers)."""
         self._selection = selection
-        if self.prefix_ready and self._acc_ahead.shape[-2] >= ahead_blocks:
+        if self.prefix_ready and self._acc_ahead.shape[0] >= ahead_blocks:
             return
         if self.prefix_ready:
             ttnn.deallocate(self._acc_ahead)
         self._acc_ahead = ttnn.zeros(
-            (1, 1, ahead_blocks, self.cfg.head_dim),
+            (ahead_blocks, 1, 1, self.cfg.head_dim),
             dtype=ttnn.float32,
             layout=ttnn.TILE_LAYOUT,
             device=self.mesh,
@@ -748,18 +748,18 @@ class SlotQSAIndexer(Qwen38QSAIndexer):
 
     def prefix_slot_bytes(self):
         """Device bytes of the ahead sums per chip (logical; 0 without)."""
-        return 0 if not self.prefix_ready else self._acc_ahead.shape[-2] * self.cfg.head_dim * 4
+        return 0 if not self.prefix_ready else self._acc_ahead.shape[0] * self.cfg.head_dim * 4
 
     def _start_sum(self):
         """The chip's user's sum at its slot (a new tensor; at sel = 0 the live sum's values)."""
         sel = self._selection
-        return ple_start_history(ttnn, self._acc, self._acc_ahead, sel.own_sel, sel.slots)
+        return row_slot_start(ttnn, self._acc, self._acc_ahead, sel.own_sel, sel.slots)
 
     def settle_slots(self):
         """The chip's user's sum from its selected slot into the live sum (the model writes sel = 0 afterwards)."""
         if self.prefix_ready and getattr(self, "_acc", None) is not None:
             sel = self._selection
-            ple_settle(ttnn, self._acc, self._acc_ahead, sel.own_sel, sel.slots)
+            row_slot_settle(ttnn, self._acc, self._acc_ahead, sel.own_sel, sel.slots)
 
     def verify_rows_projected(self, q_raw, k, rows):
         """The indexer of a verify pass over its n inputs at once (P4): q_raw [1, n_heads, n, head_dim], k [1, 1, n,
@@ -789,15 +789,13 @@ class SlotQSAIndexer(Qwen38QSAIndexer):
                 ttnn.deallocate(k_t)
             sums.append(s)
         ttnn.deallocate(k_taken)
-        ext = ttnn.concat(sums, dim=2)  # [1, 1, 1 + n, D]: the start sum, then the sum after each input
-        for t in sums[1:]:
-            ttnn.deallocate(t)
-        after = ttnn.slice(ext, (0, 0, 1, 0), (1, 1, 1 + n, ext.shape[-1]))
+        after = sums[1] if n == 1 else ttnn.concat(sums[1:], dim=2)  # [1, 1, n, D]: the sum after each input
         self._store_blocks(after, qsa.store_cos, qsa.store_sin, rows.store_indices)
-        ttnn.deallocate(after)
-        ple_write_slots(ttnn, ext, self._acc, self._acc_ahead, start, n)
-        ttnn.deallocate(ext)
-        ttnn.deallocate(start)
+        if after is not sums[1]:
+            ttnn.deallocate(after)
+        row_slot_write(ttnn, sums[1:], self._acc, self._acc_ahead)
+        for t in sums:  # the start sum and the sums after each input
+            ttnn.deallocate(t)
         return self._index_rows(q_raw, qsa)
 
     def _index_rows(self, q_raw, inputs):

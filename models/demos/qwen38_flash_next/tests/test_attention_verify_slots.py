@@ -207,8 +207,9 @@ def test_op_count_per_extra_input(monkeypatch):
     per_input_delta, rows_delta = per_input[1] - per_input[0], rows[1] - rows[0]
     assert per_input[2] - per_input[0] == 3 * per_input_delta
     assert rows_delta == 6, rows
-    # n = 5 = k + 1 fills every ahead slot: the slot write needs no slice + concat of the rows past the pass.
-    assert rows[2] - rows[0] == 3 * rows_delta - 2, rows
+    # n = 5 = k + 1 fills every ahead slot: the slot write needs no slice of the slots past the pass (its values still
+    # go in with one dim-0 concat, as at every n > 2).
+    assert rows[2] - rows[0] == 3 * rows_delta - 1, rows
     assert per_input_delta > 5 * rows_delta, (per_input, rows)
 
 
