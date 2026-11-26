@@ -249,13 +249,30 @@ def test_shared_views_golden_and_time(device):
         ttnn.deallocate(tx)
 
     measure(f"slices 64 x 256, group {group} slice {SLICE}", c_slices, (gate, up, down), (g, u, d))
+    # gate | up through the views of the shared tensor, down as tensors of the stack's own, DRAM ND-sharded as it
+    # places whole experts (one read a K row for a core's 18 tile columns instead of 18): the form of a layer that
+    # shares gate | up only
+    from models.demos.deepseek_v3_d_p.tt.moe.tt_routed_expert import routed_expert_weight_memory_config
+
+    down_nd = [
+        ttnn.to_device(
+            ttnn.from_torch(d[e].T.contiguous(), dtype=ttnn.bfloat4_b, layout=ttnn.TILE_LAYOUT),
+            device,
+            memory_config=routed_expert_weight_memory_config(device, L.HIDDEN, dram_nd_sharded=True),
+        )
+        for e in range(GROUP_EXPERTS)
+    ]
+    measure(f"slices 64 x 256, gate|up views, down ND-sharded own tensors", c_slices, (gate, up, down_nd), (g, u, d))
+    for t in down_nd:
+        ttnn.deallocate(t)
     lists, weights = whole_tensors(device, gate_up, down_w, ep_chip * 8)
     measure(f"whole 8 x 2048, experts {ep_chip * 8}..", c_whole, lists, weights)
     # the same rows on both forms: the slices' rows through whole experts would be 8 chips' worth; the whole
     # experts' busiest load on the slices says what the 64-expert program costs at a small load
     measure(f"slices 64 x 256 at the whole-expert chip's row count", (c_slices.float() * c_whole.sum() / c_slices.sum()).long(), (gate, up, down), (g, u, d))
     if results:
-        (a, _, _, ra), (b, _, _, rb) = list(results.values())[:2]
+        (a, _, _, ra) = list(results.values())[0]
+        (b, _, _, rb) = next(v for k, v in results.items() if k.startswith("whole"))
         logger.info(
             f"HY4_G50S step 1b: the op on 64 views of the shared tensor {a:.2f} ms for {ra} rows against {b:.2f} ms "
             f"for {rb} rows of 8 whole experts: {a / b:.2f} x"

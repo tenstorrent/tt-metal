@@ -139,7 +139,7 @@ class TtSlicedRoutedExperts:
         # x untilized per chip before the gather over the sequence axis (rows gathered) instead of after it
         self.x_row_major_gather = os.environ.get("HY4_SHARED_X_RM_GATHER", "0") == "1"
         # data-movement processors a core gives the row gather (1 or 2)
-        self.gather_processors = int(os.environ.get("HY4_SHARED_GATHER_PROCESSORS", "1"))
+        self.gather_processors = int(os.environ.get("HY4_SHARED_GATHER_PROCESSORS", "2"))
 
         # counts / region offsets over groups of `local` experts: every chip of a column gets the same values
         self.routing_setup = TtMoERoutingSetup(

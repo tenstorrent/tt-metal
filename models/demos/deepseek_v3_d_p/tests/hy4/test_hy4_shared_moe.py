@@ -123,6 +123,7 @@ def build(mesh_device, device_params, sp_axis, w, S, H, cache, layer, shared=Non
         sp_axis=sp_axis,
         shared_expert_2d_tp=True,
         hy4_shared_experts=shared,
+        hy4_shared_capacity_factor=int(os.environ.get("HY4_SHARE_CAPACITY", "4")),
     )
 
 
