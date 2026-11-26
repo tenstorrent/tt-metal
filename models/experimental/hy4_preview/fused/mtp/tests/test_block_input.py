@@ -4,10 +4,10 @@
 """The MTP layer's block input in the device's form (fused/mtp/block_input.py).
 
 test_host_form     T[t] + r (h H'^T) is reference/mtp.py's project (the checkpoint's tensors, random rows).
-test_hidden_chip   rung 1 of the hidden half on the device: ONE chip's share (192 output columns, three units of
-                   fused/projections fed by the row tiles of h, the rows' scalars in the parameter page) as a
-                   stand-alone program, on rows of a recorded final normed hidden, against exact arithmetic on the
-                   stored weights and against the fp32 share. Mock: compiled.
+test_hidden_chip   rung 1 of the hidden half on the device: ONE chip's share (its 192 input columns of h, 48 units of
+                   fused/projections, the rows' scalars in the parameter page; its partial of all 6,144 output
+                   columns) as a stand-alone program, on rows of a recorded final normed hidden, against exact
+                   arithmetic on the stored weights and against the fp32 share. Mock: compiled.
 
     HY4_BI_CHIPS (0,13,31: whose share; each runs on the one device the fixture opens)   HY4_BI_FMT (bfp8)
     HY4_PROJ_FIDELITY (the projections' tests' switch; "recommended" is what the model's groups run)
@@ -59,6 +59,10 @@ def test_host_form(parts):
     with torch.no_grad():
         want = layer.project(hidden, emb, torch.arange(1, 9))
     exact = parts.table_rows(emb) + parts.scale(hidden)[:, None] * (hidden @ parts.Hf.t())
+    by_chip = sum(
+        hidden[:, c * BI.COLUMNS : (c + 1) * BI.COLUMNS] @ parts.hidden_weights(c) for c in range(BI.CHIPS)
+    )
+    assert torch.allclose(by_chip, hidden @ parts.Hf.t(), rtol=1e-4, atol=1e-4)
     assert torch.allclose(exact, want, rtol=1e-4, atol=1e-5), float((exact - want).abs().max())
     dev = parts.host_x(hidden, emb)
     err = float((dev - want).pow(2).mean().sqrt() / want.pow(2).mean().sqrt())
@@ -77,20 +81,21 @@ def test_hidden_chip(device, parts, chip):
     hidden = recorded_rows()
     scale = parts.scale(hidden)
     op = BI.hidden_program(device, weights, fmt=fmt, terms=terms, **FID_KW)
-    op.set_x(hidden)
+    mine = hidden[:, chip * BI.COLUMNS : (chip + 1) * BI.COLUMNS]
+    op.set_x(mine)
     op.set_params(scale=scale)
     op()
     label = f"block input, hidden half, chip {chip}'s share [{FMT}{FID_TAG}]"
     if P.MOCK:
-        logger.info(f"HY4_G50D {label}: compiled on the mock: units {op.describe()}")
+        logger.info(f"HY4_G50D {label}: compiled on the mock: {len(op.units)} units")
         return
     out, _, status = op.read()
     op.check_status(status)
     done, units = op.out_units_done()
     assert done == units, (done, units)
     stored = L.stored_stream(weights.contiguous(), fmt, terms, PRE_ROUNDED)
-    exact = scale[:, None] * (hidden @ weights)
-    rounded = scale[:, None] * (hidden @ stored)
+    exact = scale[:, None] * (mine @ weights)
+    rounded = scale[:, None] * (mine @ stored)
     a = check(f"{label} vs exact arithmetic on the stored weights", rounded, out, prefix="HY4_G50D")
     b = check(f"{label} vs the fp32 share", exact, out, 0.999, prefix="HY4_G50D")
-    logger.info(f"HY4_G50D {label}: (pcc, relative rms, gain) against the stored weights {a}, against fp32 {b}; units {op.describe()}")
+    logger.info(f"HY4_G50D {label}: (pcc, relative rms, gain) against the stored weights {a}, against fp32 {b}; {len(op.units)} units")

@@ -40,7 +40,9 @@ class HostSpec(HostBlocks):
     def block_input(self, hidden, tokens, positions):
         return self.layer.project(hidden.float(), self.emb[torch.as_tensor(tokens)], torch.as_tensor(positions))
 
-    def draft_pass(self, x, visible):
+    def draft_pass(self, x, visible=None):
+        if visible is None:  # (the verify pass's own selection: every position up to the row's)
+            visible = [None if p is None else (0, p) for p in self.positions]
         layer, rows = self.layer, [r for r, v in enumerate(visible) if v is not None]
         out = [0] * len(visible)
         with torch.no_grad():
@@ -62,7 +64,7 @@ class HostSpec(HostBlocks):
         return out
 
 
-def run(spec, prompts, slots, limit, width=2):
+def run(spec, prompts, slots, limit, width=2, own_table=True):
     layout = P.Layout.uniform(8, width, groups=len(prompts))
     spec.bind_layout(layout, slots)
     convs = [P.Conv.start(p) for p in prompts]
@@ -70,7 +72,9 @@ def run(spec, prompts, slots, limit, width=2):
     history = [[p[0]] for p in prompts]
     while any(left):
         active = [c if left[g] else None for g, c in enumerate(convs)]
-        plan, ids, _, verdicts, d = spec_loop.spec_pass(spec, spec.model, spec.block_input, layout, active, left)
+        plan, ids, _, verdicts, d = spec_loop.spec_pass(
+            spec, spec.model, spec.block_input, layout, active, left, own_table=own_table
+        )
         passes += 1
         for g, v in verdicts.items():
             first, n = plan.blocks[g]
@@ -119,5 +123,5 @@ def test_spec_pass_on_the_host():
         for q in range(len(truth[gi]) - 2)
         if q % 3
     }
-    got, fast, hist, _, _ = run(spec, prompts, [1, 3, 5, 7], 20)
+    got, fast, hist, _, _ = run(spec, prompts, [1, 3, 5, 7], 20, own_table=False)
     assert got == plain and fast < passes and hist.get((2, 1), 0) > hist.get((2, 0), 0), (fast, passes, hist)

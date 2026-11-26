@@ -23,9 +23,13 @@ from models.experimental.hy4_preview.fused.mtp import plan as P
 WINDOW = 2048  # entries of the MTP layer a row sees: the newest ones (the layer's top-k)
 
 
-def spec_pass(blocks, model, block_input, layout, convs, limits=None, stop=(), want_logits=False, start=None):
+def spec_pass(
+    blocks, model, block_input, layout, convs, limits=None, stop=(), want_logits=False, start=None, own_table=True
+):
     """convs[g]: group g's conversation (None: idle). start[g]: the first position of the conversation the MTP
-    layer has an entry for (default 0: its passes ran from the conversation's start).
+    layer has an entry for (default 0: its passes ran from the conversation's start). own_table=False: the draft
+    pass reads the selection the verify pass's last full-indexer layer left (no table from the host; only with
+    start 0: the layer must have an entry for every position).
     Returns (plan, ids, logits or None, {group: Verdict}, drafts): every conversation stands behind its committed
     tokens, with one draft when its next token is the model's to choose."""
     plan = P.plan_pass(layout, convs)
@@ -47,9 +51,34 @@ def spec_pass(blocks, model, block_input, layout, convs, limits=None, stop=(), w
             rows = [first + j for j, _, _ in v.fill]
             x[rows] = block_input(hidden[rows], [t for _, _, t in v.fill], [q for _, q, _ in v.fill]).float()
             anchors[g] = rows[-1]
-    drafts = model.draft_pass(x, visible)
+    assert own_table or start is None
+    drafts = model.draft_pass(x, visible if own_table else None)
     for g, v in verdicts.items():
         conv = convs[g]
         if g in anchors and not conv.forced and not v.stopped:
             conv.drafts = (int(drafts[anchors[g]]),)
+    return plan, ids, logits, verdicts, drafts
+
+
+def spec_pass_device(blocks, model, layout, convs, limits=None, stop=(), want_logits=False):
+    """spec_pass for a model whose draft pass runs inside the pass (DecodeModel.set_draft_input): the host writes
+    the pass's inputs (and, for rows whose next token is forced, that token for the fill), launches ONE pass and
+    reads two id tensors: the verify's and the drafts'. Returns (plan, ids, logits or None, {group: Verdict},
+    drafts)."""
+    plan = P.plan_pass(layout, convs)
+    forced = [None] * len(plan.rows)
+    for g, (first, n) in plan.blocks.items():
+        ahead = convs[g].forced
+        for j in range(n):  # the token committed after row j, where it is not the model's to choose
+            if j < len(ahead):
+                forced[first + j] = ahead[j]
+    model.draft_block.set_forced(forced)
+    out = blocks.step(plan, want_logits=want_logits)
+    ids, logits = out if want_logits else (out, None)
+    drafts = model.read_drafts()
+    verdicts = P.verify_pass(plan, convs, ids, limits, stop)
+    for g, v in verdicts.items():
+        conv, (first, _) = convs[g], plan.blocks[g]
+        if v.fill and not conv.forced and not v.stopped:
+            conv.drafts = (int(drafts[first + v.fill[-1][0]]),)
     return plan, ids, logits, verdicts, drafts

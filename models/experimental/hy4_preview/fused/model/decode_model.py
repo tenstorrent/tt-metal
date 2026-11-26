@@ -147,6 +147,8 @@ class DecodeModel:
         expert_order="present",
         shared_streams=None,
         tables=False,
+        mtp=False,
+        mtp_streams=None,
     ):
         """layers: the checkpoint's first ``layers`` layers with the model's head (78: the model; fewer: the cut
         models the reference's goldens are recorded for). max_positions: rounded up to frames of 8,192.
@@ -175,7 +177,11 @@ class DecodeModel:
         other MoE layers' tensors are loaded here (moe/shared.py own_stream).
         tables: the stores are read and written through frame tables (the module docstring; set_tables, bind_row).
         With stores=: the latent store [slots x layers, 1, cap x 256, 656] for any slots and cap, the key store
-        [8 x full layers, 1, max_positions / 32, 128]."""
+        [8 x full layers, 1, max_positions / 32, 128].
+        mtp: the checkpoint's MTP layer beside the backbone, as one more layer of the same Stack ("The draft pass"
+        below; needs tables=True). The latent store then has layers + 1 layer slots (the layer's cache is slot
+        ``layers``; a store handed in must have them). Off: this model as it was, program for program.
+        mtp_streams: where the MTP layer's expert streams are (fused/mtp/weights.py; default $HY4_MTP_STREAMS)."""
         assert (
             rope_pairing() == "interleaved"
         ), "this checkpoint's RoPE pairing is interleaved: HY4_ROPE_PAIRING=interleaved"
@@ -195,6 +201,10 @@ class DecodeModel:
         self.max_positions = self.frames * kv_frames.FRAME_TOKENS
         self.acfg = AttentionConfig()
         self.tables = bool(tables)
+        self.mtp = bool(mtp)
+        assert not self.mtp or self.tables, "DecodeModel(mtp=True) reads and writes through frame tables: tables=True"
+        self.mtp_streams = mtp_streams
+        self.cache_layers = self.layers + int(self.mtp)  # layer slots of the latent store
         self.st = st = Stack(
             mesh_device,
             fidelity=fidelity,
@@ -210,7 +220,11 @@ class DecodeModel:
         )
         # the two stores (allocated here, zeroed after every L1 tensor of the step exists)
         lat = kv_frames.Kind(
-            "latent", self.layers, kv_frames.LATENT.width, kv_frames.LATENT.shard_bytes, kv_frames.LATENT.row_stride
+            "latent",
+            self.cache_layers,
+            kv_frames.LATENT.width,
+            kv_frames.LATENT.shard_bytes,
+            kv_frames.LATENT.row_stride,
         )
         idx = kv_frames.Kind("index", len(self.full), kv_frames.INDEX.width, kv_frames.INDEX.shard_bytes, 0)
         self.own_stores = stores is None
@@ -248,7 +262,9 @@ class DecodeModel:
         else:
             st.set_indexer(self.keys, len(self.full))
         self._load()
-        self.cfg = SL.SparseMlaConfig(rows_per_slot=self.lat_store.cap * kv_frames.FRAME_ROWS, num_layers=self.layers)
+        self.cfg = SL.SparseMlaConfig(
+            rows_per_slot=self.lat_store.cap * kv_frames.FRAME_ROWS, num_layers=self.cache_layers
+        )
         st.set_cache(self.cfg, self.kv)
         self._bound = None
         if self.tables:
@@ -267,6 +283,17 @@ class DecodeModel:
         self.head = EF.EndsHead(st, 2 * self.layers, stream, K=1)
         self.ids_in, self.ids_out = EF.id_tensor(mesh_device), EF.id_tensor(mesh_device)
         self.kept = EF.logits_tensor(mesh_device) if keep_logits else None
+        # the draft pass (mtp=True): the MTP layer's LayerState, its selection table and its head
+        self.mtp_state = self.draft_sel = self.draft_head = self.draft_ids = None
+        self.draft_programs = self.draft_trace = self.draft_block = None
+        self.draft_passes = 0
+        # (seconds the host spent in each part of a host-fed draft pass: what has to move to the device)
+        self.host_s = {"hidden read": 0.0, "streams": 0.0, "selection": 0.0, "draft pass and its ids": 0.0}
+        if self.mtp:
+            self.mtp_state = st.layers[self.layers]
+            assert len(st.layers) == self.layers + 1 and not self.mtp_state.full
+            self.draft_head = EF.EndsHead(st, self.mtp_sites()["head"], stream, K=1)
+            self.draft_ids = EF.id_tensor(mesh_device)
         ttnn.synchronize_device(mesh_device)
         if zero and self.own_stores:
             zero_fill(self.kv)
@@ -284,7 +311,8 @@ class DecodeModel:
         logger.info(
             f"HY4_MF DecodeModel: {self.layers} layers ({len(self.full)} full-indexer: {self.full[:6]}{'...' if len(self.full) > 6 else ''}), "
             f"{self.max_positions} positions a row ({self.frames} frames), append {append}"
-            f"{'' if latent_scale is None else f', latent_scale {latent_scale}'}, stores {'its own' if self.own_stores else 'handed in'}, experts {mlp_split}, built in {time.perf_counter() - t0:.0f} s; "
+            f"{'' if latent_scale is None else f', latent_scale {latent_scale}'}, stores {'its own' if self.own_stores else 'handed in'}, experts {mlp_split}"
+            f"{', the MTP layer as layer ' + str(self.layers) if self.mtp else ''}, built in {time.perf_counter() - t0:.0f} s; "
             f"L1 tensors {st.l1_bytes()} B per core"
         )
 
@@ -313,7 +341,17 @@ class DecodeModel:
                 "model.norm.weight",
             ]
         )
-        st.set_sites(sites + [EF.head_site(fn, base, scale)], list(gammas) + [norm_w])  # (the head's site: index 2 N)
+        head, norms = EF.head_site(fn, base, scale), list(gammas) + [norm_w]
+        if self.mtp:
+            # behind the head's site (index 2 N, as without the layer): mtp_sites()
+            from models.experimental.hy4_preview.fused.mtp import weights as MW
+
+            mtp_norms = MW.norms()
+            extra = [head, MW.residual_site(), MW.residual_site(), EF.head_site(*MW.head_site())]
+            norms += [norm_w] + [mtp_norms[k] for k in ("input_layernorm", "post_attention_layernorm", "final_layernorm")]
+        else:
+            extra = []
+        st.set_sites(sites + [head] + extra, norms)  # (the head's site: index 2 N)
         t0 = time.perf_counter()
         for n in range(n_layers):
             attention, _, indexer = PP.checkpoint_layer(n)  # (indexer: None on a shared-indexer layer)
@@ -342,6 +380,44 @@ class DecodeModel:
                 logger.info(
                     f"HY4_MF DecodeModel: layer {n} loaded ({time.perf_counter() - t0:.0f} s), L1 tensors {st.l1_bytes()} B per core"
                 )
+        if self.mtp:
+            self._load_mtp()
+
+    def mtp_sites(self) -> dict:
+        """The site-table entries of the draft pass, behind the backbone's 2 N and its head's (2 N): 2 N + 1 is a
+        second copy of the head's entry that nothing runs. It keeps the MTP layer's attention site EVEN and its MLP
+        site ODD, the parity the site chain is built on (an MLP site's program leaves the NEXT entry's data in the
+        arena; an attention site's leaves nothing): the MTP layer's MLP program then leaves the draft head's entry
+        there exactly as layer N - 1's leaves the head's."""
+        n = self.layers
+        return {"attn": 2 * n + 2, "mlp": 2 * n + 3, "head": 2 * n + 4}
+
+    def _load_mtp(self):
+        """The MTP layer as LayerState N (fused/mtp/weights.py): the backbone's kind of layer without an indexer of
+        its own in use (it reads the selection the pass names: draft_pass), its two iHC sites constants that make
+        them plain residuals, its cache layer slot N of the latent store, its experts layer 78 of fused/moe's
+        container."""
+        import os
+
+        from models.experimental.hy4_preview.fused.mtp import weights as MW
+
+        sites = self.mtp_sites()
+        attention, _, sink = MW.attention_weights()
+        weight, bias = MW.router()
+        root = self.mtp_streams or os.environ.get(MW.STREAMS_ENV, MW.DEFAULT_STREAMS)
+        assert self.expert_order == "present", "the MTP layer's experts are in the present order only"
+        self.st.add_layer(
+            self.layers,
+            L.layer_weights(attention, None, None),
+            sink,
+            sites["attn"],
+            sites["mlp"],
+            cache_layer=self.layers,
+            dense=False,
+            router_weight=weight,
+            router_bias=bias,
+            streams=MW.load_experts(self.mesh, self.mlp_split, root),
+        )
 
     @staticmethod
     def _shared_defines():
@@ -396,14 +472,20 @@ class DecodeModel:
         """Bind the rows: frame_ids[r] = the pool frames of row r's conversation in order (frame k holds its
         positions [8,192 k, 8,192 k + 8,192)), at most max_positions / 8,192 of them; None or [] = no conversation
         (the row must idle). Writes the four table tensors (a host write into L1 on every chip; the step's programs
-        read them in place, traced or not). A frame may be in one row's table only. Returns the seconds it took.
-        The rows' positions are not touched: bind_row."""
+        read them in place, traced or not). Rows may carry the SAME frame list: a group of rows on one conversation
+        (a verify block: fused/mtp/plan.py; each row of a pass must then run another position of it). Otherwise a
+        frame may be in one row's table only. Returns the seconds it took. The rows' positions are not touched:
+        bind_row."""
         assert self.tables, "DecodeModel(tables=True)"
         assert len(frame_ids) == ROWS, len(frame_ids)
         t0 = time.perf_counter()
         ids = [[int(f) for f in (row or [])] for row in frame_ids]
         flat = [f for row in ids for f in row]
-        assert len(set(flat)) == len(flat), "a frame is in two rows' tables"
+        owner = {}
+        for row in ids:
+            for f in row:
+                assert owner.setdefault(f, row) == row, "a frame is in the tables of two rows of different conversations"
+            assert len(set(row)) == len(row), "a frame twice in a row's table"
         assert all(0 <= f < self.pool_frames for f in flat), (max(flat, default=0), self.pool_frames)
         assert all(len(row) <= self.frames for row in ids), ([len(row) for row in ids], self.frames)
         latent = [v for row in ids for v in self.lat_store.table(row)]
@@ -543,11 +625,20 @@ class DecodeModel:
         host may read between programs: an untraced step only)."""
         st, mesh = self.st, self.mesh
         if self.programs is None:
-            self.programs = st.step_programs(first_post=True, last_post=False)
+            if self.mtp:  # (the Stack holds one more layer: the verify pass is the backbone's)
+                self.programs = [
+                    (f"{name}[{state.key}]", io, desc)
+                    for state in st.layers[: self.layers]
+                    for name, io, desc in st.layer_programs(state, post=True)
+                ]
+            else:
+                self.programs = st.step_programs(first_post=True, last_post=False)
         if after is None:
             self.ein.launch(self.ids_in)
             Stack.launch(self.programs)
             self.head.launch(self.ids_out, self.kept)
+            if self.draft_block is not None:
+                self._draft_tail()
             return
         self.ein.launch(self.ids_in)
         ttnn.synchronize_device(mesh)
@@ -559,6 +650,10 @@ class DecodeModel:
         self.head.launch(self.ids_out, self.kept)
         ttnn.synchronize_device(mesh)
         after("head")
+        if self.draft_block is not None:
+            self._draft_tail()
+            ttnn.synchronize_device(mesh)
+            after("draft")
 
     def _step(self, tokens, positions, after=None):
         active = self._inputs(tokens, positions)
@@ -642,6 +737,150 @@ class DecodeModel:
         return out
 
     def release_trace(self):
+        if self.draft_trace is not None:
+            ttnn.release_trace(self.mesh, self.draft_trace)
+            self.draft_trace = None
         if self.trace_id is not None:
             ttnn.release_trace(self.mesh, self.trace_id)
             self.trace_id = None
+
+    # ------------------------------------------------------------------------------------------ the draft pass
+    # DecodeModel(mtp=True). A verify pass is ``step`` as it is; rows of a group run consecutive positions of one
+    # conversation (set_tables with equal frame lists, bind_row). The draft pass runs the MTP layer over the SAME rows
+    # at the SAME positions (the positions tensor and the RoPE tiles of the verify pass stay): P1 | P2 | MLP of
+    # LayerState N and a second HEAD on its own site; a row's greedy id is its draft of the token two positions on.
+    # Its input today comes from the host (draft_pass(x, ..): the block input computed from read_hidden()); its
+    # selection is the table the backbone's last full-indexer layer left in the verify pass (every position up to
+    # the row's own while the context fits the top-k), or a table the host writes (visible=).
+    def set_draft_input(self, block) -> None:
+        """The draft pass INSIDE the pass (no host between the verify and the draft): ``block`` (fused/mtp
+        block_input.py DeviceBlockInput) computes the layer's block input on the device from the HEAD's ids and the
+        hidden the HEAD broadcast; behind it the MTP layer's P1 (with the post-mix of that input), P2, MLP and the
+        draft head run in the same launch sequence, hence in the same trace. Before the first step. ``step`` then
+        returns the verify's ids as before and ``read_drafts`` the pass's drafts."""
+        assert self.mtp and self.steps == 0 and self.programs is None and self.draft_passes == 0
+        assert self.mtp_state.sel is None
+        self.draft_block = block
+
+    def _draft_tail(self):
+        if self.draft_programs is None:
+            self.draft_programs = self._draft_programs(post=True)
+        self.draft_block.launch(self.ids_out)
+        Stack.launch(self.draft_programs)
+        self.draft_head.launch(self.draft_ids, None)
+
+    def read_drafts(self) -> list:
+        """The 8 rows' drafts of the last pass (set_draft_input): row r's is its greedy id of the token two
+        positions behind its own; of use for the anchor row of a block (the last row whose token was right)."""
+        assert self.draft_block is not None
+        return EF.read_ids(self.draft_ids, chip=self.root)
+
+    def read_hidden(self):
+        """[8, 6144]: the rows' final normed hidden of the last verify pass, as the HEAD's hub on the root took it
+        (BF16 values). A host read of the root's arena (20 ms)."""
+        t0 = time.perf_counter()
+        ttnn.synchronize_device(self.mesh)
+        x = self.head.read_hub(self.st.topo.root)["x"]
+        self.host_s["hidden read"] += time.perf_counter() - t0
+        return x
+
+    def _selection_shards(self, visible):
+        """visible[r]: None, or (lo, hi): row r sees the layer's entries of positions lo .. hi of its conversation.
+        -> one host tensor a chip: the chip's selection table (ids = stripe rows of the conversation)."""
+        topk, chips = self.cfg.topk, self.mesh.get_num_devices()
+        tables = torch.zeros(chips, 1 + ROWS, topk, dtype=torch.int32)
+        for r, span in enumerate(visible):
+            if span is None:
+                continue
+            lo, hi = int(span[0]), int(span[1])
+            assert 0 <= lo <= hi < self.max_positions and hi - lo < topk, (r, span)
+            p = torch.arange(lo, hi + 1)
+            chip = (p // kv_frames.STRIPE_BLOCK) % kv_frames.CHIPS
+            row = (p // kv_frames.PERIOD) * kv_frames.STRIPE_BLOCK + p % kv_frames.STRIPE_BLOCK
+            for c in chip.unique().tolist():
+                ids = row[chip == c]
+                tables[c, 0, r] = ids.numel()
+                tables[c, 1 + r, : ids.numel()] = ids.to(torch.int32)
+        return [
+            ttnn.from_torch(tables[c][None, None], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT) for c in range(chips)
+        ]
+
+    def _draft_programs(self, post: bool):
+        """[(name, io, descriptor)] of the MTP layer's P1, P2 and MLP program. post: P1's leading pass adds the F on
+        the site cores to the streams (a block input the device left there); False: the streams as the host wrote
+        them. Its P1 is built to FETCH its site's entry (not to read it from the site chain's arena range: programs
+        that are not an MLP program lie between layer N - 1's and this P1)."""
+        st, state = self.st, self.mtp_state
+        a = st._set_of(state)
+        chain, a.site_chain = a.site_chain, False
+        try:
+            return [(f"{name}[mtp]", io, desc) for name, io, desc in st.layer_programs(state, post=post)]
+        finally:
+            a.site_chain = chain
+
+    def _draft_launch(self):
+        if self.draft_programs is None:
+            self.draft_programs = self._draft_programs(post=False)
+        Stack.launch(self.draft_programs)
+        self.draft_head.launch(self.draft_ids, None)
+
+    def draft_pass(self, x, visible=None):
+        """The MTP layer over the rows of the last verify pass. x [8, 6144]: the rows' block inputs (a row of no
+        interest: zeros), written as the root's streams (x, 0, 0, 0). visible: None: every row reads the selection
+        the verify pass's last full-indexer layer left (right when the layer has an entry for every position of
+        the conversation); or per row None / (lo, hi), hi the row's own position: the host writes the layer's own
+        table. Returns the rows' greedy ids (the drafts), 8 ints. The first call launches program by program (it
+        compiles), the second is captured as a trace of its own and is its first replay (a model with trace=True)."""
+        assert self.mtp, "DecodeModel(mtp=True)"
+        assert self.draft_block is None, "this model's draft pass runs inside the pass (set_draft_input)"
+        st, mesh, state = self.st, self.mesh, self.mtp_state
+        t0 = time.perf_counter()
+        streams = torch.zeros(ROWS, 4, self.ein.site.C)
+        streams[:, 0] = x.float()
+        st.set_streams(streams)
+        t1 = time.perf_counter()
+        if visible is not None:
+            if self.draft_sel is None:  # (indexer_scan Cut.table's form: row 0 the counts, row 1 + u row u's ids)
+                assert self.draft_programs is None, "the layer's own table: from the first draft pass on"
+                self.draft_sel = ttnn.from_torch(
+                    torch.zeros(1, 1, 1 + ROWS, self.cfg.topk, dtype=torch.int32),
+                    dtype=ttnn.uint32,
+                    layout=ttnn.ROW_MAJOR_LAYOUT,
+                    device=mesh,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+                state.sel = self.draft_sel
+            host = ttnn.from_host_shards(self._selection_shards(visible), mesh.shape)
+            ttnn.copy_host_to_device_tensor(host, self.draft_sel)
+        else:
+            assert state.sel is None, "this model's draft pass has a table of its own: give visible="
+        t2 = time.perf_counter()
+        self.host_s["streams"] += t1 - t0
+        self.host_s["selection"] += t2 - t1
+        if not self.traced or self.draft_passes == 0 or is_mock():
+            self._draft_launch()
+        elif self.draft_trace is None:
+            self.draft_trace = ttnn.begin_trace_capture(mesh, cq_id=0)
+            try:
+                self._draft_launch()
+            finally:
+                ttnn.end_trace_capture(mesh, self.draft_trace, cq_id=0)
+            ttnn.execute_trace(mesh, self.draft_trace, cq_id=0, blocking=False)
+        else:
+            ttnn.execute_trace(mesh, self.draft_trace, cq_id=0, blocking=False)
+        self.draft_passes += 1
+        if is_mock():
+            return [0] * ROWS
+        ttnn.synchronize_device(mesh)
+        ids = EF.read_ids(self.draft_ids, chip=self.root)
+        self.host_s["draft pass and its ids"] += time.perf_counter() - t2
+        return ids
+
+    def time_draft(self, replays=20) -> float:
+        """ms of one draft pass on the device: its trace ``replays`` times back to back, one synchronize."""
+        assert self.draft_trace is not None
+        t0 = time.perf_counter()
+        for _ in range(replays):
+            ttnn.execute_trace(self.mesh, self.draft_trace, cq_id=0, blocking=False)
+        ttnn.synchronize_device(self.mesh)
+        return 1e3 * (time.perf_counter() - t0) / replays
