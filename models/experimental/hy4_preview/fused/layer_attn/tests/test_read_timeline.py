@@ -203,8 +203,19 @@ def boundary_rows(label, a, st, words1, mlp1, words2, mlp2, root):
     tab.log()
 
 
+# HY4_RT_VARIANTS: the builds measured one after the other in ONE job, ';' between them, each a ',' list of
+# environment assignments on top of the job's own ("base": none). Each is a model of its own (opened, fed, measured,
+# closed); its step's trace alone (20 replays, three times) is reported next to its tables, so that two variants are
+# a like-for-like pair of one sitting. Example: "base;HY4_ATTN_APPEND_KEEP=0".
+VARIANTS = [v for v in os.environ.get("HY4_RT_VARIANTS", "base").split(";") if v]
+
+
 @pytest.mark.timeout(0)
-def test_read_timeline(monkeypatch):
+@pytest.mark.parametrize("variant", VARIANTS)
+def test_read_timeline(monkeypatch, variant):
+    for item in [] if variant == "base" else variant.split(","):
+        name, value = item.split("=", 1)
+        monkeypatch.setenv(name, value)
     monkeypatch.setattr(DM, "Stack", TimedStack)
     monkeypatch.setenv("HY4_DM_FEED", "0")  # (the pass's inputs written by the host, as test_step_map.py)
     from models.experimental.hy4_preview.fused.model.tests.test_launch_ring import ring_extra
@@ -213,7 +224,7 @@ def test_read_timeline(monkeypatch):
     text = [int(t) for t in TD.golden_of(3000)["input_ids"]]
     feed = FEED if not is_mock() else 2
     feeds = [text[37 * r :] for r in range(ROWS)]
-    label = f"read timeline [{TD.LAYERS} layers, {feed} positions fed{f', ring + {extra} B' if extra else ''}]"
+    label = f"read timeline [{TD.LAYERS} layers, {feed} positions fed{f', ring + {extra} B' if extra else ''}] <{variant}>"
     model = DM.DecodeModel.open(layers=TD.LAYERS, max_positions=16_384, check_every=0, mlp_split=TD.SPLIT)
     st, mesh = model.st, model.mesh
     try:
@@ -227,6 +238,14 @@ def test_read_timeline(monkeypatch):
         assert not status, status
         root = st.topo.root
         model._inputs([feeds[r][feed] for r in range(ROWS)], [feed] * ROWS)
+        from models.experimental.hy4_preview.fused.model.tests.test_step_map import replays
+
+        total = replays(mesh, model.trace_id)
+        # the rows a token row has on each chip (the count row of the shared set's selection table)
+        logger.info(
+            f"HY4_RT {label}: THE STEP's trace alone (20 replays behind one synchronize, three times), ms: "
+            f"{[round(v, 3) for v in total]}; status {model.status() or 'at rest'}"
+        )
         by_layer = {}
         for name, io, desc in model.programs:
             by_layer.setdefault(int(name.split("[")[1][:-1]), []).append((name, io, desc))
