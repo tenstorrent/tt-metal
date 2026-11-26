@@ -82,8 +82,9 @@ class ServeConfig:
     decode_pass_s: float = 0.043
     pass_rows: bool = False
     # Verify blocks (fused/mtp): a conversation may hold up to block_max rows of a pass (1: none), the rows behind its
-    # first one carry drafts; a pass with drafts costs draft_pass_s more (the MTP layer's pass and its head: 1.7 ms,
-    # an estimate of goal50/draft/CHANGES.md 9); the accepted drafts of a block are drawn from ACCEPT_HIST[accept].
+    # first one carry drafts; a pass with drafts costs draft_pass_s more (the MTP layer's pass and its head: 0.63 ms
+    # measured on the board at 78 layers, goal50/draft/NOTES.md; 1.7 ms was the estimate before); the accepted
+    # drafts of a block are drawn from ACCEPT_HIST[accept].
     block_max: int = 1
     # The rows of a pass (policy.deal_rows): "equal" blocks first; "short": a row is worth 1 / the request's output
     # limit (the fewest tokens first; the limit is the length where the client asks for exact lengths, as AgentX
@@ -91,7 +92,7 @@ class ServeConfig:
     # where the binding changes (dealing again every 8 or 32 passes gave nothing in the simulator).
     block_rule: str = "equal"
     block_young: int = 128
-    draft_pass_s: float = 0.0017
+    draft_pass_s: float = 0.00063
     accept: str = "agentx"
     accept_seed: int = 1
     # Store copies (host-bound launches on 32 chips): fixed + per frame. Fitted to the store's replay log: copy-in

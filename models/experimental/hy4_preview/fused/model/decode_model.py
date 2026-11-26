@@ -396,18 +396,14 @@ class DecodeModel:
         """Bind the rows: frame_ids[r] = the pool frames of row r's conversation in order (frame k holds its
         positions [8,192 k, 8,192 k + 8,192)), at most max_positions / 8,192 of them; None or [] = no conversation
         (the row must idle). Writes the four table tensors (a host write into L1 on every chip; the step's programs
-        read them in place, traced or not). Rows with the SAME list serve one conversation (a verify block: its
-        rows at consecutive positions); otherwise a frame is in one row's table only. Returns the seconds it took.
+        read them in place, traced or not). A frame may be in one row's table only. Returns the seconds it took.
         The rows' positions are not touched: bind_row."""
         assert self.tables, "DecodeModel(tables=True)"
         assert len(frame_ids) == ROWS, len(frame_ids)
         t0 = time.perf_counter()
         ids = [[int(f) for f in (row or [])] for row in frame_ids]
-        # (a frame belongs to one conversation; several rows may serve ONE conversation, a verify block of fused/mtp:
-        # their tables are then the same list, and rows with different lists share no frame)
-        distinct = {tuple(row) for row in ids if row}
-        flat = [f for row in distinct for f in row]
-        assert len(set(flat)) == len(flat), "a frame is in the tables of two conversations"
+        flat = [f for row in ids for f in row]
+        assert len(set(flat)) == len(flat), "a frame is in two rows' tables"
         assert all(0 <= f < self.pool_frames for f in flat), (max(flat, default=0), self.pool_frames)
         assert all(len(row) <= self.frames for row in ids), ([len(row) for row in ids], self.frames)
         latent = [v for row in ids for v in self.lat_store.table(row)]
