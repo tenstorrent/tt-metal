@@ -63,10 +63,16 @@ def parse(argv=None):
     if a.drafter == "mtp":
         assert not a.random_weights, "--drafter mtp: real weights"
         if a.policy is not None:
-            assert min(a.k) >= 2, "--drafter mtp with --policy: widths >= 2 (no chain after a width-1 step)"
+            assert policy_widths(a), "--drafter mtp with --policy: a width >= 2 in --k (no chain after a width-1 step)"
     if a.max_seq_len is None:
         a.max_seq_len = -(-(a.isl + a.osl + max(a.k)) // 1024) * 1024
     return a
+
+
+def policy_widths(a):
+    """The --k widths a policy picks among: with MTP drafts only k >= 2 (a width-1 step leaves no chain for the next
+    step); the fixed-k runs still cover every --k."""
+    return [k for k in a.k if k >= 2] if a.drafter == "mtp" else list(a.k)
 
 
 def prompts(gen, a):
@@ -152,10 +158,10 @@ def run(gen, a):
         from models.demos.qwen38_flash_next.tt.spec_policy import KByLive, SpecPolicy, TableCost
 
         if a.policy == "measured":  # this run's own step time of each k (its fixed-k runs above), at its batch
-            table = {k: result["spec"][k]["step_ms_full"] for k in a.k}
-            policy = SpecPolicy(a.k, cost=TableCost(table))
+            table = {k: result["spec"][k]["step_ms_full"] for k in policy_widths(a)}
+            policy = SpecPolicy(policy_widths(a), cost=TableCost(table))
         else:
-            policy = SpecPolicy(a.k) if a.policy == "cost" else KByLive(a.policy)
+            policy = SpecPolicy(policy_widths(a)) if a.policy == "cost" else KByLive(a.policy)
         assert set(policy.widths) <= set(a.k), f"policy widths {policy.widths} not all in --k {a.k}"
         spec = gen.generate_speculative(ids, a.osl, max(a.k), stop_at_eos=False, drafter=a.drafter, policy=policy)
         same = (spec.tokens == plain.tokens).all(dim=1)

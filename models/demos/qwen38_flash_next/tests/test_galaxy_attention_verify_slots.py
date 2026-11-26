@@ -170,10 +170,12 @@ def test_attention_rows_vs_plain_steps(mesh_device, T):
         ttnn.deallocate(att.forward_verify_slots(x, rows))
 
     def per_input():
+        # T = 1: x is the one input. A full-range ttnn.slice returns a new Python tensor sharing x's buffer, so an
+        # `is not x` check does not catch it and the deallocate freed x (Galaxy 2026-11-26, T=1 TT_FATAL).
         for t, s in enumerate(steps):
-            x_t = ttnn.slice(x, (0, 0, t * cols, 0), (1, 1, (t + 1) * cols, dim))
+            x_t = x if T == 1 else ttnn.slice(x, (0, 0, t * cols, 0), (1, 1, (t + 1) * cols, dim))
             ttnn.deallocate(att.forward_decode_slots(x_t, s.cos, s.sin, s.rows, s.positions, s.active, qsa=s.qsa))
-            if x_t is not x:
+            if T > 1:
                 ttnn.deallocate(x_t)
 
     rows_ms, per_input_ms = _timed(mesh_device, rows_pass), _timed(mesh_device, per_input)
