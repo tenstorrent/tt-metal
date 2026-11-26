@@ -332,11 +332,11 @@ def test_verify_snapshots_leave_the_gdn_state_out_only_with_the_scan(scan_ready)
     assert all((w in recorded) is not scan_ready for w in layer.attention._row_conv)
 
 
-def test_the_scan_switch_is_off_by_default():
+def test_the_scan_switch_is_on_by_default():
     from models.demos.qwen38_flash_next.tt.run_config import RunConfig
 
-    assert RunConfig().spec_gdn_scan is False
-    assert RunConfig.from_env({"QWEN38_SPEC_GDN_SCAN": "1"}).spec_gdn_scan is True
+    assert RunConfig().spec_gdn_scan is True
+    assert RunConfig.from_env({"QWEN38_SPEC_GDN_SCAN": "0"}).spec_gdn_scan is False
 
 
 def test_restart_users_with_prefix_slots_zeroes_only_the_live_state(monkeypatch):

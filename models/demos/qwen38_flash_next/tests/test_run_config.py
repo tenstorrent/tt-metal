@@ -55,7 +55,7 @@ def test_defaults_without_any_variable():
         "fused_candidates": True,
         "device_token_feedback": True,
         "device_sampling": False,
-        "spec_gdn_scan": False,
+        "spec_gdn_scan": True,
         "spec_device_feedback": True,
         "kv_write_transposed": True,
     }
@@ -344,9 +344,9 @@ def test_the_switches_reach_the_model_args():
     assert not (cfg.decode_l1 or cfg.decode_glue)
     assert not args.hc_fused and not args.boundary_fused
     assert not args.fused_candidates
-    assert not args.spec_gdn_scan  # the default: off until validated on the Galaxy
-    RunConfig(spec_gdn_scan=True).apply_to_args(args)
-    assert args.spec_gdn_scan
+    assert args.spec_gdn_scan  # the default: on (Galaxy 48-layer bench, 2026-11-26)
+    RunConfig(spec_gdn_scan=False).apply_to_args(args)
+    assert not args.spec_gdn_scan
     assert args.kv_write_transposed  # the default: on (an optimization)
     RunConfig(kv_write_transposed=False).apply_to_args(args)
     assert not args.kv_write_transposed

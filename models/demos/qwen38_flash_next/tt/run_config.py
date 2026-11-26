@@ -37,7 +37,7 @@ module is the only Flash-Next code that reads these environment variables (tests
 | QWEN38_HF_OVERRIDES           | RoPE without vLLM (none: config.json's)    | YaRN    |
 | QWEN38_PREFIX_CACHE           | prefix caching on the vLLM server          | 0       |
 | QWEN38_PREFIX_CACHE_SNAPSHOTS | GDN / PLE state snapshots per user (cache) | 4       |
-| QWEN38_SPEC_GDN_SCAN          | verify rows: GDN scan, PLE, attn proj      | 0       |
+| QWEN38_SPEC_GDN_SCAN          | verify rows: GDN scan, PLE, attn proj      | 1       |
 | QWEN38_KV_WRITE_TRANSPOSED    | attention KV write: heads on dim 1         | 1       |
 | QWEN35_GDN_STATE_BF16         | bf16 GDN recurrent state (not supported)   | 0       |
 | QWEN35_GDN_DECODE_BF16        | bf16 unfused GDN decode (not supported)    | 0       |
@@ -143,10 +143,9 @@ PREFIX_CACHE_ENV = "QWEN38_PREFIX_CACHE"
 PREFIX_CACHE_SNAPSHOTS_ENV = "QWEN38_PREFIX_CACHE_SNAPSHOTS"
 # Speculative verify steps run the GDN recurrence of all k + 1 inputs in one program that keeps every prefix state in a
 # slot (tt/fused/gdn_verify.py, tt/gdn_slots.py), instead of k + 1 gdn_decode calls, state snapshots and a commit.
-# Off by default until a 48-layer run passes with it: on the Galaxy the GDN verify kernels are bitwise equal to
-# gdn_decode (2026-11-24) and the 4-layer stack with the PLE / attention rows on equals off (2026-11-26), but the 48-layer
-# bench failed on the P3 attention path's fused-projection sentinel (fixed in 785ec7ad39, not yet re-run). Turn it on
-# when run_hw.sh e2e48_scan passes.
+# On by default since the 48-layer Galaxy bench passed with it (2026-11-26, real checkpoint, ISL 1024, batch 32, MTP):
+# one extra verify input costs ~3 ms per step on device (the step-per-input path ~29 ms), and the GDN verify kernels
+# are bitwise equal to gdn_decode (2026-11-24); the 4-layer stack with the PLE / attention rows on equals off.
 SPEC_GDN_SCAN_ENV = "QWEN38_SPEC_GDN_SCAN"
 # A traced speculative step merges its greedy ids on device (needs device_token_feedback, whose merge it uses): the
 # verify trace copies its picks into the MTP head's ids, so the MTP replay follows the verify replay without a host
@@ -479,7 +478,7 @@ class RunConfig:
     # The verify-row paths of a verify step (SPEC_GDN_SCAN_ENV): the GDN prefix-slot scan with the conv over all rows,
     # the PLE over all rows, the attention's projections over all rows. Off until a 48-layer run passes with it
     # (SPEC_GDN_SCAN_ENV: the reason and the Galaxy status).
-    spec_gdn_scan: bool = False
+    spec_gdn_scan: bool = True
     # A speculative step's picks, drafts and MTP chain merged and fed on device (SPEC_DEVICE_FEEDBACK_ENV); takes effect
     # with device_token_feedback.
     spec_device_feedback: bool = True
@@ -531,7 +530,7 @@ class RunConfig:
             fused_candidates=env_flag(FUSED_CANDIDATES_ENV, default=True, environ=environ),
             device_token_feedback=env_flag(DEVICE_TOKEN_FEEDBACK_ENV, default=True, environ=environ),
             device_sampling=env_flag(DEVICE_SAMPLING_ENV, environ=environ),
-            spec_gdn_scan=env_flag(SPEC_GDN_SCAN_ENV, environ=environ),
+            spec_gdn_scan=env_flag(SPEC_GDN_SCAN_ENV, default=True, environ=environ),
             spec_device_feedback=env_flag(SPEC_DEVICE_FEEDBACK_ENV, default=True, environ=environ),
             kv_write_transposed=env_flag(KV_WRITE_TRANSPOSED_ENV, default=True, environ=environ),
         )
