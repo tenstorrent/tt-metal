@@ -223,6 +223,7 @@ class PrefillDecodeModel:
         pool_frames=None,
         work_mb=None,
         draft_steps=None,
+        prompt_entries=None,
     ):
         """pool_frames: None: every row's conversation in place in the stack's caches (8 rows of max_positions).
         A number or "auto": the workbench + pool form (the module docstring): the stack's caches are one slot of
@@ -241,6 +242,12 @@ class PrefillDecodeModel:
         that many draft steps in the pass's trace: ``decode_blocks`` runs verify blocks of up to ``max_block`` = 2 +
         draft_steps rows. The pool's latent frames then have one more layer slot (the layer's cache) and the decode
         range is DRAFT_MB larger.
+        prompt_entries (off by default; None: HY4_PROMPT_ENTRIES=1 turns it on; the draft form only): the prefill
+        stack runs its own MTP level behind the trunk (tt/prefill_bridge.py PrefillBridge(mtp_levels=1)): the
+        workbench's caches have one more layer slot (the MTP layer's entry of every prompt position) and one more
+        index slot; the copies carry the layer slot into the pool's (it has it with the draft form), and a
+        conversation's drafter then reads its layer's entries from position 0 (draft_start 0) instead of from the
+        request's first decode position. goal50/draft/PROMPT_ENTRIES.md.
         max_positions: positions a row holds (frames of 8,192); the stack's caches are allocated for 8 rows of it
         (1,805 B a position a chip over the 78 + 21 layer slots). reserve_gb: the DRAM range of the decode side, per
         chip (default by depth; "use": what the decode side uses plus RESERVE_HEADROOM_MB). stores: only on the mock, where no stack is built: two tensors of the stack's
@@ -252,6 +259,10 @@ class PrefillDecodeModel:
         self.pooled = pool_frames is not None
         self.draft_steps = None if draft_steps is None else int(draft_steps)
         assert self.draft_steps is None or (self.pooled and 0 <= self.draft_steps <= 2), "the draft form: the pool, 0 .. 2 steps"
+        if prompt_entries is None:
+            prompt_entries = os.environ.get("HY4_PROMPT_ENTRIES", "0") == "1" and self.draft_steps is not None
+        self.prompt_entries = bool(prompt_entries)
+        assert not self.prompt_entries or self.draft_steps is not None, "prompt_entries: the draft form (draft_steps=)"
         self.bench = self.pool = self.copies = None
         self.pool_frames = self.bench_frames = 0
         self._tables_stale = False
@@ -289,6 +300,7 @@ class PrefillDecodeModel:
                     max_seq_len=int(max_positions),
                     use_trace=True,
                     layout=prefill_layout,
+                    **({"mtp_levels": 1} if self.prompt_entries else {}),
                 )
                 self.bridge.build()
                 stores = (self.bridge.kv_caches.kvpe.storage, self.bridge.kv_caches.index)
@@ -479,7 +491,13 @@ class PrefillDecodeModel:
         banks = RS.dram_view(mesh)["banks"]
         lat, idx = self._kinds()
         frames = -(-max_positions // kv_frames.FRAME_TOKENS)
-        self.bench = [(t, kv_frames.Store.of(kind, tuple(t.shape))) for t, kind in zip(bench, (lat, idx))]
+        bench_kinds = (lat, idx)
+        if self.prompt_entries:  # (the stack's caches carry its MTP level's slots: a layer slot, an index slot)
+            bench_kinds = (
+                kv_frames.Kind("latent", lat.layers + 1, lat.width, lat.shard_bytes, lat.row_stride),
+                kv_frames.Kind("index", idx.layers + 1, idx.width, idx.shard_bytes, 0),
+            )
+        self.bench = [(t, kv_frames.Store.of(kind, tuple(t.shape))) for t, kind in zip(bench, bench_kinds)]
         if self.draft_steps is not None:  # (the pool's frames: one more layer slot, the MTP layer's cache; a copy
             # between the workbench and the pool moves the stack's 78 and leaves that slot as it is)
             lat = kv_frames.Kind("latent", lat.layers + 1, lat.width, lat.shard_bytes, lat.row_stride)
@@ -553,7 +571,8 @@ class PrefillDecodeModel:
         dm, fill = self.dm, {}
         for b in blocks:
             for j, row in enumerate(b.rows):
-                dm.draft_start[row] = int(getattr(b, "start", 0))
+                # (prompt_entries: the layer has its entries of the prompt too: from position 0)
+                dm.draft_start[row] = 0 if self.prompt_entries else int(getattr(b, "start", 0))
                 if b.want:  # (any row of the block may be its anchor: the last row whose token was right)
                     fill[row] = int(b.position) + j
         dm.set_fill_rows(fill)

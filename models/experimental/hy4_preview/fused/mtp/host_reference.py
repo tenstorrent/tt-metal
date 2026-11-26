@@ -109,8 +109,13 @@ class SelMTP(M.Hy4MTP):
             mass = probs[..., :P].mean(0)  # [R, P]
             age = (visible[:, None] - 1 - torch.arange(P)[None, :]).clamp(min=0)
             edges = list(self.age_bins) + [1 << 40]
-            row = [((mass * ((age >= lo) & (age < hi) & allowed)).sum(1), ((age >= lo) & (age < hi) & allowed).sum(1)) for lo, hi in zip(edges[:-1], edges[1:])]
-            self.age_mass.append((visible.clone(), torch.stack([m for m, _ in row], 1), torch.stack([n for _, n in row], 1)))
+            row = [
+                ((mass * ((age >= lo) & (age < hi) & allowed)).sum(1), ((age >= lo) & (age < hi) & allowed).sum(1))
+                for lo, hi in zip(edges[:-1], edges[1:])
+            ]
+            self.age_mass.append(
+                (visible.clone(), torch.stack([m for m, _ in row], 1), torch.stack([n for _, n in row], 1))
+            )
         out = torch.matmul(probs[..., :P], values)
         for i, v in enumerate(extra_values):
             out = out + probs[..., P + i : P + i + 1] * v
@@ -140,7 +145,9 @@ class DeviceFormats(SelMTP):
         with ThreadPoolExecutor(threads) as pool:
             list(pool.map(one, range(mlp.cfg.num_experts)))
         sh = mlp.shared
-        gu, dn = expert_value(torch.cat((sh.gate_proj.data, sh.up_proj.data), dim=0).float(), sh.down_proj.data.float(), "b4+b4")
+        gu, dn = expert_value(
+            torch.cat((sh.gate_proj.data, sh.up_proj.data), dim=0).float(), sh.down_proj.data.float(), "b4+b4"
+        )
         sh.gate_proj.data, sh.up_proj.data, sh.down_proj.data = gu[: gu.shape[0] // 2], gu[gu.shape[0] // 2 :], dn
         assert I * mlp.cfg.n_shared_experts == gu.shape[0] // 2
 
@@ -276,8 +283,55 @@ def run(layer, emb, head, seq, depth=3, dtype=torch.bfloat16, cache_start=False,
     }
 
 
+def prompt_rows(layer, emb, seq, layers, count=0):
+    """What the prefill stack's MTP level (tt/prefill_bridge.py PrefillBridge(mtp_levels=1)) writes for a prompt, on
+    the host: ``seq``'s first ``count`` positions (0: all the recording has) through HF's model truncated to
+    ``layers`` layers (BF16, the goldens' form; its final norm behind its last layer, as the stack's tail has it),
+    then, per position q: the block's input from h_q and the embedding of the token at q + 1 (reference/mtp.py
+    project), the layer's cache entry [576] (k_pass | k_rope) and its index key [128] (HF frame). The recording's
+    own ``hidden`` is the 78-layer model's: used as it is when ``layers`` is 78."""
+    if not isinstance(seq, dict):
+        seq = torch.load(seq, weights_only=False)
+    assert seq.get("rope_pairing") == rope_pairing() == "interleaved", (seq.get("rope_pairing"), rope_pairing())
+    ids = seq["input_ids"]
+    S = min(int(count) or ids.numel() - 1, ids.numel() - 1)
+    if int(layers) == 78:
+        hidden = seq["hidden"][:S].float()
+    else:
+        model = hf_harness.load_truncated_model(None, int(layers), torch.bfloat16)
+        kept = []
+        hook = model.norm.register_forward_hook(lambda m, a, o: kept.append(o[0].detach().clone()))
+        with torch.no_grad():
+            model(input_ids=ids[None, :S], use_cache=False)
+        hook.remove()
+        hidden = torch.cat(kept).float()
+        assert hidden.shape[0] == S, (tuple(hidden.shape), S)
+        del model
+    with torch.no_grad():
+        positions = torch.arange(S)
+        x = layer.project(hidden, emb[ids[1 : S + 1]].float(), positions)
+        a, _, latent, cos, sin = M.Hy4MTP.latent(layer, x, positions)
+        keys = layer.indexer.keys(a, cos, sin)
+    return {
+        "input_ids": ids[: S + 1].clone(),
+        "prompt_len": int(seq["prompt_len"]),
+        "layers": int(layers),
+        "hidden": hidden.to(torch.bfloat16),
+        "x": x.to(torch.bfloat16),
+        "rows": latent.float(),
+        "index_keys": keys.float(),
+    }
+
+
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument(
+        "--prompt-rows",
+        type=int,
+        default=0,
+        help="only the level's rows of a prompt: the trunk's depth (6 | 78); <out>/<name>_rows_L<depth>.pt",
+    )
+    ap.add_argument("--count", type=int, default=0, help="--prompt-rows: positions (0: all the recording has)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--depth", type=int, default=3)
     ap.add_argument("--threads", type=int, default=16)
@@ -290,9 +344,16 @@ def main():
         "fp32 files' step outputs (--compare); default: the first pass's constant at every step",
     )
     ap.add_argument("--cache-start", action="store_true", help="the layer's cache starts at the first decode position")
-    ap.add_argument("--window", type=int, default=0, help="--cache-start: that many prompt positions before it have entries")
+    ap.add_argument(
+        "--window", type=int, default=0, help="--cache-start: that many prompt positions before it have entries"
+    )
     ap.add_argument("--appendless", action="store_true", help="draft steps attend the entries up to their anchor only")
-    ap.add_argument("--select", default="indexer", choices=("indexer", "newest"), help="above 2,048 entries: the layer's own indexer, or the newest 2,048 (the device's range form)")
+    ap.add_argument(
+        "--select",
+        default="indexer",
+        choices=("indexer", "newest"),
+        help="above 2,048 entries: the layer's own indexer, or the newest 2,048 (the device's range form)",
+    )
     ap.add_argument("--ages", action="store_true", help="the first pass's attention mass by the entries' age")
     ap.add_argument("recordings", nargs="+", help="<name>=<seq.pt>")
     args = ap.parse_args()
@@ -317,7 +378,9 @@ def main():
             )
             if args.step_scalars == "auto":
                 outs = [
-                    torch.load(os.path.join(args.compare, f"{item.split('=', 1)[0]}.pt"), weights_only=False)["step_out"]
+                    torch.load(os.path.join(args.compare, f"{item.split('=', 1)[0]}.pt"), weights_only=False)[
+                        "step_out"
+                    ]
                     for item in args.recordings
                 ]
                 rs = torch.cat([torch.rsqrt(o.float().pow(2).mean(-1) + layer.cfg.norm_eps) for o in outs], dim=1)
@@ -331,8 +394,26 @@ def main():
         layer.convert_experts(args.threads)
         print(f"HY4_G50D control: the experts as BFP4 terms in {time.perf_counter() - t1:.0f} s", flush=True)
     emb, head = hf_harness.checkpoint_tensors(["model.embed_tokens.weight", "lm_head.weight"], None, None)
+    if args.prompt_rows:
+        for item in args.recordings:
+            name, path = item.split("=", 1)
+            t1 = time.perf_counter()
+            res = prompt_rows(layer, emb, path, args.prompt_rows, args.count)
+            torch.save(res, os.path.join(args.out, f"{name}_rows_L{args.prompt_rows}.pt"))
+            r = res["rows"]
+            print(
+                f"HY4_G50D reference {name}: the MTP level's rows of {r.shape[0]} positions behind a {args.prompt_rows}-layer trunk "
+                f"({time.perf_counter() - t1:.0f} s): 1 / RMS of the trunk's final normed hidden mean "
+                f"{float(torch.rsqrt(res['hidden'].float().pow(2).mean(-1) + layer.cfg.norm_eps).mean()):.4f}; rows' RMS latent "
+                f"{float(r[:, :512].pow(2).mean().sqrt()):.4f}, RoPE part {float(r[:, 512:].pow(2).mean().sqrt()):.4f}",
+                flush=True,
+            )
+        return
     head = head.float()
-    print(f"HY4_G50D reference: the layer, the embedding and the head loaded in {time.perf_counter() - t0:.0f} s", flush=True)
+    print(
+        f"HY4_G50D reference: the layer, the embedding and the head loaded in {time.perf_counter() - t0:.0f} s",
+        flush=True,
+    )
     for item in args.recordings:
         name, path = item.split("=", 1)
         t1 = time.perf_counter()
@@ -371,17 +452,29 @@ def main():
             wrong = (~same).nonzero().flatten()
             margin = ref["margin1"]
             bins = [(0, 0.5), (0.5, 2), (2, 5), (5, 1e9)]
-            by = [(int(((margin >= lo) & (margin < hi) & same).sum()), int(((margin >= lo) & (margin < hi)).sum())) for lo, hi in bins]
-            eq = [int((res["drafts"][:, : j + 1] == ref["drafts"][:, : j + 1]).all(dim=1).sum()) for j in range(args.depth)]
+            by = [
+                (int(((margin >= lo) & (margin < hi) & same).sum()), int(((margin >= lo) & (margin < hi)).sum()))
+                for lo, hi in bins
+            ]
+            eq = [
+                int((res["drafts"][:, : j + 1] == ref["drafts"][:, : j + 1]).all(dim=1).sum())
+                for j in range(args.depth)
+            ]
             pccs = torch.nn.functional.cosine_similarity(
-                res["out"].float() - res["out"].float().mean(-1, keepdim=True), ref["out"].float() - ref["out"].float().mean(-1, keepdim=True), dim=-1
+                res["out"].float() - res["out"].float().mean(-1, keepdim=True),
+                ref["out"].float() - ref["out"].float().mean(-1, keepdim=True),
+                dim=-1,
             )
             A = lambda acc: [round(float(acc.clamp(max=j).float().mean()), 3) for j in range(1, args.depth + 1)]
             # by the anchor's distance from the first decode position (the cache's age when it starts there)
             dist = res["anchors"] - (N - 1)
             bins = [(0, 16), (16, 64), (64, 1 << 30)]
             by_age = [
-                (f"{lo}..{min(hi, int(dist.max()) + 1) - 1}", A(res["accepted"][(dist >= lo) & (dist < hi)]), A(ref["accepted"][(dist >= lo) & (dist < hi)]))
+                (
+                    f"{lo}..{min(hi, int(dist.max()) + 1) - 1}",
+                    A(res["accepted"][(dist >= lo) & (dist < hi)]),
+                    A(ref["accepted"][(dist >= lo) & (dist < hi)]),
+                )
                 for lo, hi in bins
                 if bool(((dist >= lo) & (dist < hi)).any())
             ]

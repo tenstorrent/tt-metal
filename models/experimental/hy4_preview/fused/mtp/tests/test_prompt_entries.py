@@ -1,0 +1,464 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""The MTP layer's entries of the PROMPT, made by the prefill stack's own MTP level
+(``PrefillDecodeModel(prompt_entries=True)`` -> tt/prefill_bridge.py ``PrefillBridge(mtp_levels=1)``): the drafter of
+a conversation whose prompt came from the stack reads its layer's entries from position 0 instead of from the
+request's first decode position. goal50/draft/PROMPT_ENTRIES.md (stage A).
+
+    HY4_MOCK=1 pytest <this file>                 (the engine's side only: the pool, the copies and the decode programs
+                                                   on stores of the stack's layout with the level's slots; no stack)
+    TT_METAL_OPERATION_TIMEOUT_SECONDS=30 pytest <this file> -x
+
+The model is the serving one: the workbench + pool form with the draft form (blocks of up to 4 rows), one conversation.
+Stages (HY4_PE_STAGES, in this order):
+  rows    the level's rows of a recorded prompt (the workbench's layer slot ``layers``) against the host's
+          (fused/mtp/host_reference.py --prompt-rows: HF's model of the same depth, reference/mtp.py), and its index keys
+  drafts  the same prompt, then HY4_PE_GEN tokens through ``decode_blocks``:
+            own    the stack's prompt, the layer reading its own entries only (from the first decode position: today)
+            wN     ... and the newest N prompt entries below it (HY4_PE_WINDOWS)
+            level  ... and every prompt entry (the level's)
+          the committed tokens of every arm are the same (asserted: the verify pass decides them); tokens a pass by arm.
+            fed    (HY4_PE_FED=1) the SAME tokens with the prompt fed by decode passes (the layer's entries made by
+                   the decode model's own fill, the next token forced) and the generated tokens forced behind it: the
+                   drafts at ``level``'s anchors against ``level``'s
+  time    HY4_PE_TIME full passes of the stack, each timed (run with HY4_PE_ENTRIES=0 for the stack without the level)
+  soak    HY4_PE_SOAK prefill passes in a row, a decode pass of the conversation's blocks behind each: the same block
+          gives the same ids and drafts every time, status at rest
+Env: HY4_PE_LAYERS (6 | 78), HY4_PE_SPLIT, HY4_PDM_SHARED, HY4_PE_MAX_SEQ, HY4_PE_POOL, HY4_PE_ENTRIES (1),
+HY4_PE_REC (C: a recording of goal50/mtp/rec) or HY4_PE_PROMPT (a .pt with ``input_ids``: the whole of it is the
+prompt), HY4_PE_ROWS (the host's rows), HY4_PE_GEN (64), HY4_PE_MARGINS (1: the deepest draft's top-1 margin from the
+draft head's hub). Lines start with HY4_PE.
+"""
+
+import os
+import time
+from typing import NamedTuple
+
+import pytest
+import torch
+from loguru import logger
+
+from models.experimental.hy4_preview.fused.model import ends_fused as EF
+from models.experimental.hy4_preview.fused.kv_store import device as kv_device
+from models.experimental.hy4_preview.fused.kv_store import frames as fr
+from models.experimental.hy4_preview.fused.model.prefill_decode_model import TRACE_REGION, PrefillDecodeModel
+from models.experimental.hy4_preview.fused.model.program import ROWS, is_mock
+from models.experimental.hy4_preview.fused.model.tests import test_decode_model as TD
+from models.experimental.hy4_preview.fused.projections import prepare as PP
+from models.experimental.hy4_preview.tt import prefill_bridge as pb
+
+LAYERS = int(os.environ.get("HY4_PE_LAYERS", "6"))
+SPLIT = os.environ.get("HY4_PE_SPLIT", "tp8g4")
+SHARED = [int(v) for v in os.environ.get("HY4_PDM_SHARED", "").split(",") if v]
+MAX_SEQ = int(os.environ.get("HY4_PE_MAX_SEQ", "16384"))
+POOL = int(os.environ.get("HY4_PE_POOL", "8"))
+ENTRIES = os.environ.get("HY4_PE_ENTRIES", "1") == "1"
+STAGES = os.environ.get("HY4_PE_STAGES", "rows,drafts").split(",")
+REC = os.environ.get("HY4_MTP_REC", "/mnt/data/zni/hy4/kernel/goal50/mtp/rec")
+NAME = os.environ.get("HY4_PE_REC", "C")
+PROMPT = os.environ.get("HY4_PE_PROMPT", "")
+ROWS_REF = os.environ.get("HY4_PE_ROWS", "/mnt/data/zni/hy4/kernel/goal50/draft/ref_rows")
+GEN = int(os.environ.get("HY4_PE_GEN", "64"))
+WINDOWS = [int(v) for v in os.environ.get("HY4_PE_WINDOWS", "").split(",") if v]
+FED = os.environ.get("HY4_PE_FED", "1") == "1"
+MARGINS = os.environ.get("HY4_PE_MARGINS", "1") == "1"
+TIME = int(os.environ.get("HY4_PE_TIME", "6"))
+SOAK = int(os.environ.get("HY4_PE_SOAK", "200"))
+CHUNK, FRAME = fr.PERIOD, fr.FRAME_TOKENS
+
+galaxy = pytest.mark.parametrize(
+    "device_params, mesh_device",
+    [
+        (
+            dict(
+                pb.device_params(), trace_region_size=int(os.environ.get("HY4_PE_TRACE_MB", TRACE_REGION >> 20)) << 20
+            ),
+            TD.MESH,
+        )
+    ],
+    indirect=True,
+    ids=["8x4"],
+)
+
+
+class Block(NamedTuple):
+    """fused/serve/engine.py Block, and ``forced``: the tokens behind the block's rows where they are not the
+    model's to choose (forced[j] follows row j: the row's fill takes it; DecodeModel.decode_blocks)."""
+
+    rows: tuple
+    token: int
+    position: int
+    drafts: tuple = ()
+    want: int = 0
+    start: int = 0
+    forced: tuple = ()
+
+
+def mock_bench(mesh, layers, level):
+    """The stack's two cache tensors of one user slot, as the mock's stand-in: with the level's slots when ``level``."""
+    full = sum(PP.is_full(n) for n in range(layers))
+    lat = fr.Kind("latent", layers + level, fr.LATENT.width, fr.LATENT.shard_bytes, fr.LATENT.row_stride)
+    idx = fr.Kind("index", full + level, fr.INDEX.width, fr.INDEX.shard_bytes, 0)
+    return tuple(kv_device.allocate(mesh, fr.Store(kind, 1, MAX_SEQ // FRAME).geometry, 1) for kind in (lat, idx))
+
+
+def pcc(a, b):
+    a, b = a.float().flatten(), b.float().flatten()
+    a, b = a - a.mean(), b - b.mean()
+    return float((a @ b) / (a.norm() * b.norm() + 1e-30))
+
+
+def row_pcc(a, b):
+    a, b = a.float(), b.float()
+    a, b = a - a.mean(-1, keepdim=True), b - b.mean(-1, keepdim=True)
+    return (a * b).sum(-1) / (a.norm(dim=-1) * b.norm(dim=-1) + 1e-30)
+
+
+def prefill(model, ids, n):
+    """Positions [0, n) of ``ids`` through the stack into the workbench, a chunk a pass; the seconds of each pass.
+    A chunk's lookahead ids are ``ids``'s (0 behind its end)."""
+    times = []
+    for start in range(0, n, CHUNK):
+        t0 = time.perf_counter()
+        model.prefill_bench(ids, start, min(start + CHUNK, n))
+        times.append(time.perf_counter() - t0)
+    return times
+
+
+class Hub:
+    """The deepest draft's logits of a row, on the host: the draft head's hub on the root (the layer's final normed
+    output of the pass's LAST draft launch) times the LM head."""
+
+    def __init__(self, model):
+        from models.experimental.hy4_preview.reference import hf_harness
+
+        self.dm, self.failed = model.dm, None
+        (self.head,) = hf_harness.checkpoint_tensors(["lm_head.weight"], None, torch.float32)
+
+    def top(self, row):
+        """(id, top-1 margin) of ``row``, or None when the hub cannot be read."""
+        if self.failed is not None:
+            return None
+        try:
+            x = self.dm.draft_head.read_hub(self.dm.st.topo.root)["x"]
+            top = torch.topk(x[row].float() @ self.head.T, 2)
+            return int(top.indices[0]), float(top.values[0] - top.values[1])
+        except Exception as e:  # (a measurement beside the test: said once, not fatal)
+            self.failed = repr(e)[:300]
+            logger.info(f"HY4_PE the draft head's hub could not be read: {self.failed}")
+            return None
+
+
+def generate(model, rows, ids, n, gen, start, hub=None):
+    """``gen`` tokens behind the prompt ids[:n] (in the rows' frames), blocks of up to ``model.max_block`` rows of
+    ``rows`` through ``decode_blocks``; the layer reads its entries from ``start`` on (None: the model's
+    prompt_entries decides). Returns (tokens, anchors {position: (drafts, deepest draft's (id, margin) | None)},
+    passes, the model's seconds a call)."""
+    token, pos, drafts, out, anchors, passes, spent = int(ids[n - 1]), n - 1, (), [], {}, 0, 0.0
+    keep = model.prompt_entries
+    model.prompt_entries = keep if start is None else False
+    try:
+        while len(out) < gen:
+            w = min(1 + len(drafts), model.max_block, len(rows))
+            b = Block(
+                tuple(rows[:w]),
+                token,
+                pos,
+                tuple(drafts[: w - 1]),
+                model.max_block - 1,
+                n - 1 if start is None else start,
+            )
+            t0 = time.perf_counter()
+            ((a, tokens, nxt),) = model.decode_blocks([b])
+            spent += time.perf_counter() - t0
+            passes += 1
+            anchors[pos + a] = (
+                tuple(nxt),
+                hub.top(rows[a]) if hub is not None and len(nxt) == model.max_block - 1 else None,
+            )
+            out += [int(t) for t in tokens]
+            token, pos, drafts = int(tokens[-1]), pos + a + 1, tuple(nxt)
+    finally:
+        model.prompt_entries = keep
+    return out[:gen], anchors, passes, spent / max(passes, 1)
+
+
+def feed(model, rows, ids, first, last, hub=None):
+    """Positions [first, last) of ``ids`` by decode passes of forced tokens, len(rows) positions a pass, every row's
+    fill taking the token behind it from ``ids``: -> ({position: the model's own token there}, {position: (the
+    layer's drafts there, deepest (id, margin) | None)})."""
+    dm, own, drafts = model.dm, {}, {}
+    for p in range(first, last, len(rows)):
+        w = min(len(rows), last - p)
+        b = Block(
+            tuple(rows[:w]), int(ids[p]), p, tuple(int(t) for t in ids[p + 1 : p + w]), 1, 0,
+            tuple(int(t) for t in ids[p + 1 : p + w + 1]),
+        )  # fmt: skip
+        model.decode_blocks([b])
+        got, d1, steps = EF.read_ids(dm.ids_out, chip=dm.root), dm.read_drafts(), dm.read_draft_steps()
+        for j, r in enumerate(rows[:w]):
+            own[p + j] = int(got[r])
+            mine = (int(d1[r]),) + tuple(int(s[r]) for s in steps if s[r] is not None)
+            drafts[p + j] = (mine, hub.top(r) if hub is not None and j == w - 1 else None)
+    return own, drafts
+
+
+@galaxy
+@pytest.mark.timeout(0)
+def test_prompt_entries(mesh_device):
+    mesh, n_layers = mesh_device, LAYERS
+    label = (
+        f"[{n_layers} layers, experts {SPLIT}, workbench {MAX_SEQ} positions, pool {POOL} frames"
+        + (f", layers {SHARED[0]}..{SHARED[-1]} ({len(SHARED)}) on one copy of the experts" if SHARED else "")
+        + f", drafts: the fill and 2 steps, the stack's MTP level {'ON' if ENTRIES else 'off'}]"
+    )
+    if PROMPT:
+        seq = torch.load(PROMPT, weights_only=False)
+        ids = [int(t) for t in seq["input_ids"]]
+        N, name = len(ids), os.path.basename(PROMPT)
+    else:
+        seq = torch.load(f"{REC}/{NAME}/seq0_greedy.pt", weights_only=False)
+        ids, N, name = [int(t) for t in seq["input_ids"]], int(seq["prompt_len"]), NAME
+    assert ENTRIES or not WINDOWS, "a window of prompt entries needs the level"
+    assert N + GEN + 8 <= MAX_SEQ and fr.frames_for(N + GEN + 8) * (2 if FED and "drafts" in STAGES else 1) <= POOL
+    t0 = time.perf_counter()
+    model = PrefillDecodeModel(
+        mesh,
+        layers=n_layers,
+        max_positions=MAX_SEQ,
+        mlp_split=SPLIT,
+        stores=mock_bench(mesh, n_layers, int(ENTRIES)) if is_mock() else None,
+        shared_layers=() if is_mock() else SHARED,
+        pool_frames=POOL,
+        draft_steps=2,
+        prompt_entries=ENTRIES,
+    )
+    logger.info(
+        f"HY4_PE {label}: built in {time.perf_counter() - t0:.0f} s; DRAM a chip {pb.dram(mesh)}; the stack's capture had "
+        f"{model.capture_free_mb} MB free before it and took at least {model.capture_peak_mb} MB"
+    )
+    try:
+        frames = fr.frames_for(N + GEN + 8)
+        FA, FB = list(range(frames)), list(range(frames, 2 * frames))
+        rows = list(range(model.max_block))
+        if is_mock():  # (the programs of every kind of pass compile; nothing runs)
+            model.set_tables([FA if r in rows else None for r in range(ROWS)])
+            generate(model, rows, ids, N, 6, None)
+            feed(model, rows, ids, 0, 8)
+            logger.info(f"HY4_PE {label}: the mock compiled the pool, the copies and the passes (free and forced)")
+            return
+        hub = Hub(model) if MARGINS else None
+
+        if "rows" in STAGES and ENTRIES:
+            ref = torch.load(f"{ROWS_REF}/{name}_rows_L{n_layers}.pt", weights_only=False)
+            assert [int(t) for t in ref["input_ids"][: N + 1]] == ids[: N + 1], "the host's rows are another prompt's"
+            # (N + 1 positions: the level's row of position N - 1 takes the recorded token at N from the chunk's own
+            # input; the row of the LAST position of a pass is made with the pass's pad token: not compared)
+            times = prefill(model, ids[: N + 1], N + 1)
+            host = model.bridge.read_host()
+            got, want = host.latent(0, n_layers, N), ref["rows"][:N].float()
+            lat = 512  # (k_pass | k_rope: 512 + 64)
+            p_lat, p_rope = row_pcc(got[:, :lat], want[:, :lat]), row_pcc(got[:, lat:], want[:, lat:])
+            rel = (got - want).norm(dim=-1) / want.norm(dim=-1)
+            worst = int(p_lat.argmin())
+            logger.info(
+                f"HY4_PE {label} ROWS of {name}'s {N} prompt positions, the level's slot {n_layers} of the workbench against the "
+                f"host's (fp32): latent part pcc min {float(p_lat.min()):.6f} (position {worst}) mean {float(p_lat.mean()):.6f}; "
+                f"RoPE part pcc min {float(p_rope.min()):.6f} mean {float(p_rope.mean()):.6f}; |difference| / |row| mean "
+                f"{float(rel.mean()):.4f} max {float(rel.max()):.4f}; rows' RMS device {float(got.pow(2).mean().sqrt()):.4f} host "
+                f"{float(want.pow(2).mean().sqrt()):.4f}; positions 0, 1, {N - 1}: pcc {[round(float(p_lat[i]), 5) for i in (0, 1, N - 1)]}; "
+                f"the trunk's last slot against the level's (they must differ): pcc "
+                f"{pcc(host.latent(0, n_layers - 1, N), got):.4f}; passes {[round(t, 2) for t in times]} s"
+            )
+            from models.experimental.hy4_preview.tt import frames as F
+
+            keys = host.index_key(0, n_layers, N)
+            want_k = F.index_to_device(ref["index_keys"][:N].float(), 64)
+            p_key = row_pcc(keys, want_k)
+            logger.info(
+                f"HY4_PE {label} ROWS: the level's index keys (the index cache's last slot) against the host's: pcc min "
+                f"{float(p_key.min()):.6f} mean {float(p_key.mean()):.6f}"
+            )
+            assert float(p_lat.mean()) > 0.99 and float(p_rope.mean()) > 0.99, "the level's rows are not the layer's"
+
+        if "drafts" in STAGES:
+            times = prefill(model, ids[:N], N)  # (as the serving loop: the prompt alone)
+            model.copy_out([(k, FA[k]) for k in range(fr.frames_for(N))])
+            model.set_tables([FA if r in rows else None for r in range(ROWS)])
+            arms = (
+                [("own", N - 1)]
+                + [(f"w{w}", max(0, N - 1 - w)) for w in WINDOWS]
+                + ([("level", None)] if ENTRIES else [])
+            )
+            runs = {}
+            for arm, start in arms:
+                tokens, anchors, passes, call_s = generate(
+                    model, rows, ids, N, GEN, start, hub if arm == "level" else None
+                )
+                runs[arm] = (tokens, anchors, passes)
+                by = {}
+                for q, (d, _) in sorted(anchors.items()):
+                    by[len(d)] = by.get(len(d), 0) + 1
+                status = model.status()
+                logger.info(
+                    f"HY4_PE {label} DRAFTS {name} ({N} prompt tokens through the stack in {len(times)} passes of "
+                    f"{sum(times) / len(times):.2f} s) arm {arm} (the layer's entries from position "
+                    f"{0 if start is None else start}): {GEN} tokens in {passes} passes: {GEN / passes:.3f} tokens a pass; "
+                    f"{1e3 * call_s:.2f} ms a call; anchors by drafts handed on {by}; status {status or 'at rest'}"
+                    + (
+                        f"; the hub's top id = the device's deepest draft at "
+                        f"{sum(h[0] == d[-1] for d, h in anchors.values() if h is not None)} of "
+                        f"{sum(h is not None for _, h in anchors.values())} anchors"
+                        if arm == "level" and hub is not None
+                        else ""
+                    )
+                )
+                assert not status, status
+                assert tokens == runs["own"][0], f"arm {arm}: the committed tokens differ from arm own's"
+            if FED and ENTRIES:
+                tokens, anchors, _ = runs["level"]
+                line = ids[:N] + tokens
+                model.set_tables([FB if r in rows else None for r in range(ROWS)])
+                t0 = time.perf_counter()
+                feed(model, rows, line, 0, N - 1)
+                own, fed = feed(model, rows, line, N - 1, len(line) - 1, hub)
+                same_tokens = sum(own[q] == line[q + 1] for q in own if own[q] is not None)
+                common = [q for q in sorted(anchors) if q in fed and anchors[q][0]]
+                eq = [
+                    (
+                        sum(anchors[q][0][:d] == fed[q][0][:d] for q in common if len(anchors[q][0]) >= d),
+                        sum(len(anchors[q][0]) >= d for q in common),
+                    )
+                    for d in (1, 2, 3)
+                ]
+                first = {}
+                for q in common:
+                    a, b = anchors[q][0], fed[q][0][: len(anchors[q][0])]
+                    d = next((i for i in range(len(a)) if a[i] != b[i]), None)
+                    if d is not None:
+                        first[d + 1] = first.get(d + 1, 0) + 1
+                deep = [
+                    (q, anchors[q][1], fed[q][1]) for q in common if anchors[q][1] is not None and fed[q][1] is not None
+                ]
+                differ = [(q, round(a[1], 2), round(b[1], 2)) for q, a, b in deep if a[0] != b[0]]
+                margins = sorted(a[1] for _, a, _ in deep)
+                status = model.status()
+                logger.info(
+                    f"HY4_PE {label} DRAFTS {name} arm fed (the prompt's {N - 1} positions by decode passes of {len(rows)} forced rows, "
+                    f"then arm level's {len(tokens)} tokens forced; {time.perf_counter() - t0:.0f} s): the model's own token = "
+                    f"arm level's on {same_tokens} of {len(own)} generated positions; the drafts at arm level's {len(common)} "
+                    f"anchors against arm level's: equal at depth 1 / 1-2 / 1-3 on {eq} (equal, anchors with that many); the "
+                    f"first draft that differs is draft {dict(sorted(first.items()))}; the deepest draft where both arms' hub "
+                    f"was read ({len(deep)} anchors): differs at {len(differ)}: (position, level's top-1 margin, fed's) "
+                    f"{differ[:24]}; level's margins there over all {len(margins)}: median "
+                    f"{margins[len(margins) // 2] if margins else None}; status {status or 'at rest'}"
+                )
+                assert not status, status
+
+        if "time" in STAGES:
+            reps = [
+                int(t)
+                for t in torch.randint(0, model.dm.vocab, (2 * CHUNK,), generator=torch.Generator().manual_seed(5))
+            ]
+            times = []
+            for i in range(TIME):
+                t0 = time.perf_counter()
+                model.prefill_bench(reps, (i % 2) * CHUNK, (i % 2 + 1) * CHUNK)
+                times.append(time.perf_counter() - t0)
+            logger.info(
+                f"HY4_PE {label} TIME: {TIME} full passes of the stack (4,096 tokens each, its restore behind it): "
+                f"{[round(t, 3) for t in times]} s; min {min(times):.3f} median {sorted(times)[len(times) // 2]:.3f}; the stack's "
+                f"part {model.prefill_s / max(model.passes, 1):.3f} s a pass over all {model.passes} passes of this run"
+            )
+
+        if "soak" in STAGES:
+            n = min(N, MAX_SEQ - GEN - 8)
+            times = prefill(model, ids[:N], N)
+            model.copy_out([(k, FA[k]) for k in range(fr.frames_for(N))])
+            model.set_tables([FA if r in rows else None for r in range(ROWS)])
+            probe = Block(tuple(rows[:1]), int(ids[N - 1]), N - 1, (), model.max_block - 1, N - 1)
+            first, bad, t0 = None, [], time.perf_counter()
+            chunks = max(1, -(-N // CHUNK))
+            for i in range(SOAK):
+                c = i % chunks
+                model.prefill_bench(ids[:N], c * CHUNK, min((c + 1) * CHUNK, N))
+                got = model.decode_blocks([probe])
+                if first is None:
+                    first = got
+                elif got != first:
+                    bad.append((i, got))
+            status = model.status()
+            logger.info(
+                f"HY4_PE {label} SOAK: {SOAK} prefill passes in a row (the prompt's {chunks} chunks in turn, {n} tokens), a "
+                f"decode pass of the conversation's first block behind each: {(time.perf_counter() - t0) / SOAK:.3f} s a pair; "
+                f"the block's result {first}; passes that gave another: {bad[:8]} ({len(bad)}); status {status or 'at rest'}"
+            )
+            assert not status, status
+            assert not bad, bad[:8]
+    finally:
+        model.close()
+
+
+@galaxy
+@pytest.mark.timeout(0)
+def test_stack_level_build(mesh_device, monkeypatch):
+    """HY4_PE_STACK=1: the prefill stack ALONE with its MTP level (no decode side), as far as this mesh takes it:
+    the runtime's build (the weights: from the caches, converted from the checkpoint where missing and cached), the
+    caches' slots, the eager warm-up pass, the trace capture. On the mock nothing executes: what it shows is that the
+    level's weights convert and cache, that every program of the eager pass and of the capture compiles and fits,
+    and the Python of the level's path; which stage it reached is logged, a failure is logged and raised."""
+    if os.environ.get("HY4_PE_STACK", "0") != "1":
+        pytest.skip("HY4_PE_STACK=1")
+    import ttnn
+
+    mesh, stage, t0 = mesh_device, "build_runtime + caches + eager warm-up", time.perf_counter()
+    bridge = pb.PrefillBridge(
+        mesh,
+        num_layers=LAYERS,
+        num_users=1,
+        max_seq_len=MAX_SEQ,
+        use_trace=True,
+        layout="tp32",
+        mtp_levels=int(ENTRIES),
+    )
+    if is_mock():  # (the eager pass's sub-device programs do not load on the mock: the build without its warm-up)
+        from models.demos.deepseek_v3_d_p.tt.hy4.runtime import TtHy4Runtime
+
+        monkeypatch.setattr(TtHy4Runtime, "compile", lambda self, kv_caches: None)
+        stage = "build_runtime + caches (no warm-up: the mock)"
+    try:
+        bridge.build()
+        rt = bridge.runtime
+        logger.info(
+            f"HY4_PE stack alone [{LAYERS} layers, level {'ON' if ENTRIES else 'off'}]: built and warmed up in "
+            f"{time.perf_counter() - t0:.0f} s ({ {k: round(v, 1) for k, v in bridge.seconds.items() if isinstance(v, float)} }); "
+            f"caches (KVPE, index) slots {int(bridge.kv_caches.kvpe.storage.shape[0])}, {int(bridge.kv_caches.index.shape[0])}; "
+            f"the level's block built kv-only: {getattr(rt, '_mtp_block_kv_only', None)}; LM head: "
+            f"{getattr(rt.model, 'lm_head', None) is not None}; DRAM a chip {pb.dram(mesh)}"
+        )
+        if is_mock():
+            return
+        stage = "trace capture"
+        t1 = time.perf_counter()
+        rt.capture_trace(bridge.kv_caches)
+        ttnn.synchronize_device(mesh)
+        logger.info(
+            f"HY4_PE stack alone: the capture in {time.perf_counter() - t1:.0f} s; DRAM a chip {pb.dram(mesh)}; variants "
+            f"{sorted(getattr(getattr(rt.model, '_trace_controller', None), 'variants', None) or [])}"
+        )
+        stage = "a traced pass"
+        from models.experimental.hy4_preview.fused.kv_store.engine import StackPrefill
+
+        pf = StackPrefill(rt, bridge.kv_caches, mesh, pb.MESH, trace=True)
+        ids = [int(t) for t in torch.randint(0, 1000, (CHUNK + 600,), generator=torch.Generator().manual_seed(3))]
+        got = [pf(0, 0, CHUNK, ids), pf(0, CHUNK, CHUNK + 600, ids)]
+        logger.info(f"HY4_PE stack alone: two traced passes (4,096 and 600 tokens): {got}")
+    except BaseException as e:
+        logger.info(f"HY4_PE stack alone: FAILED at stage '{stage}': {repr(e)[:800]}")
+        raise
+    finally:
+        try:
+            bridge.close()
+        except Exception as e:
+            logger.info(f"HY4_PE stack alone: release: {repr(e)[:200]}")
