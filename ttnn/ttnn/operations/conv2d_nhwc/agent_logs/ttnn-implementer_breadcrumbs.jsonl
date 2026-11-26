@@ -11,3 +11,4 @@
 {"event":"tool_use","tool":"Skill","skill":"numeric-formats-metal","args":"","ts":"2026-11-26T19:08:22+00:00"}
 {"event":"hypothesis","text":"R2 plan: weight bf8/bf4 = CB format only; relu = packer relu set in PostComputeFn (TILE out, avoids relu on tilize/untilize packs in PreKBlockFn) or around reblock_and_untilize (RM out); TILE out = matmul Out+TileRowMajor + tile writer with row-pitch M mapping; TILE in = R12: reader reads band tiles per (window row, wt) -> compute untilize (PreKBlockFn block 0) -> reader copies rows into window slots","ts":"2026-11-26T19:08:22+00:00"}
 {"event":"test_run","result":"pass","details":"layouts 20/20, golden in-scope 11/11, unit regression 98 passed 3 skipped, golden regression + conv-003/029 18/18","ts":"2026-11-26T19:16:47+00:00"}
+{"event":"test_run","status":"pass","test":"golden -k HEIGHT","detail":"22/22 HEIGHT cells pass after _shard_map HEIGHT branch","ts":"2026-11-26T20:23:11+00:00"}

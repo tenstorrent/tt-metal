@@ -82,7 +82,7 @@ NO_SHARD = 0xFFFFFFFF  # reader RT-arg sentinel: this core holds no activation s
 
 @dataclass
 class ShardMap:
-    """Address map of a channel-sliced (BLOCK / WIDTH) activation, from input_tensor.shard_spec.
+    """Address map of a sharded (HEIGHT / BLOCK / WIDTH) activation, from input_tensor.shard_spec.
 
     The sharded RM buffer's page is one pixel's channel slice (shard_ch channels); pages are
     numbered pixel-major, page = pixel * num_slices + slice. `own` maps a logical core to the
@@ -118,6 +118,13 @@ def _shard_map(g, input_tensor):
             row, sl = core.y - start.y, core.x - start.x
             if row < num_rows and sl < num_slices:
                 own[(core.x, core.y)] = (row, sl)
+    elif ml == ttnn.TensorMemoryLayout.HEIGHT_SHARDED:
+        # HEIGHT_SHARDED (R7) = the one-column instance: one channel slice holding every channel,
+        # pixel-row shards over the grid cores in row-major order.
+        assert num_slices == 1
+        for row, core in enumerate(ttnn.corerange_to_cores(spec.grid, None, True)):
+            if row < num_rows:
+                own[(core.x, core.y)] = (row, 0)
     else:  # WIDTH_SHARDED: one pixel-row shard, slices over the grid cores in row-major order
         assert num_rows == 1
         for sl, core in enumerate(ttnn.corerange_to_cores(spec.grid, None, True)):

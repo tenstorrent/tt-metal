@@ -112,6 +112,7 @@ SUPPORTED = {
     "output_layout": [ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT],
     "memory_layout": [
         ttnn.TensorMemoryLayout.INTERLEAVED,
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
         ttnn.TensorMemoryLayout.BLOCK_SHARDED,
         ttnn.TensorMemoryLayout.WIDTH_SHARDED,
     ],
