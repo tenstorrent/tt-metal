@@ -163,8 +163,10 @@ def top_margin(out, head, chunk=256):
     return torch.cat(ids), torch.cat(margins)
 
 
-def run(layer, emb, head, path, depth=3):
-    seq = torch.load(path, weights_only=False)
+def run(layer, emb, head, seq, depth=3, dtype=torch.bfloat16):
+    """seq: a recording (its file's path, or the dict). dtype: what the row tensors are kept as."""
+    if not isinstance(seq, dict):
+        seq = torch.load(seq, weights_only=False)
     assert seq.get("rope_pairing") == rope_pairing() == "interleaved", (seq.get("rope_pairing"), rope_pairing())
     ids, N = seq["input_ids"], seq["prompt_len"]
     hidden = seq["hidden"].float()
@@ -183,13 +185,13 @@ def run(layer, emb, head, path, depth=3):
     return {
         "input_ids": ids,
         "prompt_len": N,
-        "x": x.bfloat16(),
-        "out": out.bfloat16(),
+        "x": x.to(dtype),
+        "out": out.to(dtype),
         "d1": d1,
         "margin1": margin1,
         "anchors": anchors,
         "drafts": drafts,
-        "step_out": step_out.bfloat16(),
+        "step_out": step_out.to(dtype),
         "accepted": M.accepted_lengths(drafts, ids, anchors),
         "router": rec[0]["router_indices"],  # [S, 8]: the layer's own router on the first pass
     }
