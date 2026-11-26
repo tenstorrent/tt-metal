@@ -1362,3 +1362,38 @@ on the mean and 5 on p10 for 0.5 s of median first-token time. Not run on the bo
   run of prefill passes), in another configuration; the four runs of record of 13.4 and 14.3 and the two before
   them ran the default ring without it. What this server had and they had not: the shorter worker L1 (the ring),
   the per-role MoE buffers, the trunk's new Stack defaults. Not analysed further.
+
+### 14.8 The interleave swept on the calibrated simulator (S; `goal50/engine/r7/policy_sweep.py`, `policy_sweep.txt`)
+The simulator of 14.4 (the pass 37.8 ms at 3.55 rows, prefill 959 ms, the measured acceptance, rule short, blocks up
+to 4, the client's 900 s schedule). `decode_first`: decode passes while a row decodes, a waiting prefill held at
+most W; `few_rows` (new in `policy.py`): a prefill pass only while at most N conversations decode, or once a
+prefill has waited W. Per user avg / p10 / p50 / p90; first-token time p50 / p90; the requests the client
+completes; tokens a pass and conversation. Every per-user figure reads 8 % high (14.4).
+
+| 8-row passes | per user | TTFT p50 / p90 | requests | tokens a pass and conv. |
+|---|---|---|---|---|
+| ratio 1:4 (the run) | 37.9 / 13.8 / 33.8 / 69.0 | 2.0 / 5.5 s | 120 | 1.448 |
+| decode first, W = 0.5 s | 41.2 / 19.3 / 40.6 / 69.2 | 2.5 / 8.2 s | 119 | 1.460 |
+| W = 1 s; 2 s | 41.3 / 17.9 / 40.1 / 68.8; 41.7 / 20.5 / 39.3 / 70.3 | 3.0 / 8.8; 4.0 / 12.6 s | 119; 119 | 1.471; 1.514 |
+| W = 5 s | 45.2 / 24.5 / 44.1 / 69.8 | 7.0 / 15.6 s | 110 | 1.605 |
+| W = 10 s | 48.3 / 24.5 / 45.1 / 71.2 | 12.0 / 19.3 s | 100 | 1.746 |
+| few rows, N = 2, W = 2 s | 39.9 / 19.7 / 35.4 / 68.5 | 3.7 / 7.8 s | 120 | 1.518 |
+| **N = 2, W = 5 s** | **46.7 / 23.9 / 46.2 / 71.2** | 6.1 / 10.9 s | 116 | 1.602 |
+| N = 2, W = 10 s | 50.4 / 25.0 / 50.5 / 71.7 | 11.0 / 16.3 s | 107 | 1.720 |
+| N = 4, W = 2 s; 5 s; 10 s | 40.9 / 17.7 / 36.7 / 67.7; 43.3 / 20.2 / 41.6 / 69.7; 49.2 / 24.5 / 54.8 / 71.2 | 3.0 / 7.7; 5.7 / 10.8; 5.5 / 12.9 s | 121; 118; 109 | 1.486; 1.560; 1.581 |
+
+| 16-row passes | per user | TTFT p50 / p90 | requests | tokens a pass and conv. |
+|---|---|---|---|---|
+| ratio 1:4 | 42.0 / 15.3 / 43.8 / 62.7 | 2.0 / 5.7 s | 124 | 1.850 |
+| decode first, W = 0.5 s; 5 s; 10 s | 46.3 / 25.5 / 50.0 / 63.4; 45.8 / 27.9 / 48.1 / 61.7; 47.8 / 28.8 / 49.2 / 63.7 | 2.5 / 8.3; 7.0 / 13.5; 12.0 / 20.6 s | 123; 114; 100 | 1.863; 1.957; 2.040 |
+| few rows, N = 2, W = 5 s; N = 4, W = 5 s | 45.7 / 25.1 / 47.8 / 64.3; 45.4 / 22.5 / 50.9 / 64.3 | 6.1 / 10.9; 5.0 / 8.0 s | 117; 122 | 1.943; 1.905 |
+
+Reading. (1) Holding prefill back raises the per-user figure as far as one is willing to wait for a first token:
+on 8 rows every second of hold is worth about 1 per user up to 10 s. (2) The client completes fewer requests from
+a hold of 5 s on (110 of 120 with decode first; 116 with few rows N = 2): that is where the schedule starts to be
+cut; at 10 s it loses a sixth. (3) Gathering does NOT cost tokens a pass: the figure rises with the hold (1.45 ->
+1.60 -> 1.75), because the requests that decode are let finish in fewer, undisturbed passes rather than more of
+them decoding at once. (4) On 16-row passes the hold is worth less (0.5 s already gives 46.3; nothing beats it
+clearly). (5) For 8 rows `few_rows` with N = 2, W = 5 s beats decode first with 0.5 s clearly in the simulator
+(46.7 against 41.2 on the mean, 23.9 against 19.3 on p10) for 3.6 s more median first-token time and 3 requests
+fewer: the setting taken for run B.
