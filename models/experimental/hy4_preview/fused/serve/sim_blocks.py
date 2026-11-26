@@ -33,7 +33,9 @@ import sys
 from pathlib import Path
 
 from models.experimental.hy4_preview.fused.serve import sim_policy
-from models.experimental.hy4_preview.fused.serve.config import ServeConfig
+import random
+
+from models.experimental.hy4_preview.fused.serve.config import ACCEPT_HIST, ServeConfig, accept_ge
 from models.experimental.hy4_preview.fused.serve.sim_policy import PolicySim, base, pol
 
 COMMIT = {1: 1.0, 2: 1.87, 4: 3.20}  # tokens a pass a verify block of that many rows commits (expected)
@@ -48,6 +50,11 @@ class BlockSim(PolicySim):
         self.commit = dict(COMMIT, **(commit or {}))
         self.feed_exact = feed_exact
         self.n_fed = self.fed_tokens = self.feed_passes = 0
+        # cfg.pass_rows: the loop's own form (round four): the pass follows its live rows (config.decode_cost), the
+        # rows are dealt by policy.deal_rows when the binding changes, a block's accepted drafts are drawn from
+        # the measured histogram, a pass with drafts costs cfg.draft_pass_s more
+        self._rng = random.Random(cfg.accept_seed)
+        self._rot = 0
         self.width_rows = {}  # rows a decoding request held -> row passes
 
     # ---- admission: a small delta goes to the decode rows -------------------------------------------------------
@@ -109,6 +116,8 @@ class BlockSim(PolicySim):
                 self.bound[i].row_passes = 0
                 self.tables_dirty = True
         users = [b for b in self.bound if b is not None]
+        if cfg.pass_rows:
+            return self._measured_pass(users)
         width = {id(u): 1 for u in users}
         spare = cfg.rows - len(users)
         for u in users:  # feeding requests first
@@ -164,6 +173,73 @@ class BlockSim(PolicySim):
                 run.last_t = self.now
                 if run.out >= run.req.osl - 1e-9:
                     run.out = run.req.osl
+                    finished.append(run)
+            self.tokens_out_t.append((self.now, emitted))
+            for run in finished:
+                self.bound[self.bound.index(run)] = None
+                self.tables_dirty = True
+                st = self.streams[run.skey]
+                st.busy = False
+                st.last_use = self.now
+                st.cached = run.req.isl
+                if self.cfg.trim:
+                    self.kv_used -= st.tokens - run.req.isl
+                    st.tokens = run.req.isl
+                self._returned(run)
+            if finished:
+                self._admit()
+            self._kick()
+
+        self._at(self.now + dt, done)
+
+    def _measured_pass(self, users):
+        cfg = self.cfg
+        dt = 0.0
+        if self.tables_dirty:  # the binding changed: the rows are dealt again, the tables written
+            dealt = pol.deal_rows(
+                len(users), cfg.rows, self.verify, accept_ge(cfg.accept), cfg.decode_cost, cfg.draft_pass_s, self._rot
+            )
+            self._rot += 1
+            for u, w in zip(users, dealt):
+                u.dealt = w
+            self.tables_dirty = False
+            self.passes_since_tables = 0
+            self.n_table += 1
+            if self.store_costs:
+                dt += cfg.table_write_s
+                self.t_store += cfg.table_write_s
+        width = {}
+        for u in users:  # cut to the drafts there are (none in a request's first pass) and to the tokens left
+            width[id(u)] = max(1, min(u.dealt, 1 + getattr(u, "drafts", 0), int(u.req.osl - u.out)))
+        live = sum(width.values())
+        dt += cfg.decode_cost(live) + (cfg.draft_pass_s if self.verify > 1 else 0.0)
+        self.busy = True
+        self.n_pass += 1
+        self.rows_served += live
+        self.decode_since_prefill += 1
+        self.passes_since_tables += 1
+        t0 = self.now
+
+        def done():
+            self.busy = False
+            self.t_decode += min(self.now, self.T) - t0
+            finished, emitted = [], 0.0
+            for run in users:
+                w = width[id(run)]
+                run.row_passes += 1
+                self.width_rows[w] = self.width_rows.get(w, 0) + 1
+                d = self._rng.choices((0, 1, 2, 3), weights=ACCEPT_HIST[cfg.accept])[0]
+                gain = min(1 + min(w - 1, d), run.req.osl - run.out)
+                run.out += gain
+                run.drafts = self.verify - 1
+                emitted += gain
+                if run.first is None:
+                    run.first = self.now
+                    run.max_gap = 0.0
+                else:
+                    run.max_gap = max(run.max_gap, self.now - run.last_t)
+                run.last_t = self.now
+                if run.out >= run.req.osl:
                     finished.append(run)
             self.tokens_out_t.append((self.now, emitted))
             for run in finished:

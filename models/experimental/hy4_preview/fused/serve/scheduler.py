@@ -544,20 +544,10 @@ class Scheduler:
         users = [r for r in self.rows if r is not None]
         if not users:
             return
-        n, rows = len(users), self.cfg.rows
-        cost = lambda live: self.engine.pass_cost(live) + (self.cfg.draft_pass_s if live > n else 0.0)
-        width, live, commits = [1] * n, n, float(n)
-        while live < rows:
-            order = sorted(range(n), key=lambda i: (width[i], (i - self._rotate) % n))
-            i = order[0]
-            if width[i] >= self.block_max:
-                break
-            gain = self._accept_ge[width[i] - 1]
-            if (commits + gain) / cost(live + 1) <= commits / cost(live):
-                break
-            width[i] += 1
-            live += 1
-            commits += gain
+        width = pol.deal_rows(
+            len(users), self.cfg.rows, self.block_max, self._accept_ge, self.engine.pass_cost, self.cfg.draft_pass_s,
+            self._rotate,
+        )
         self._rotate += 1
         self.c["layouts"] += 1
         first = 0

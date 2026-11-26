@@ -147,3 +147,26 @@ def rows_wanted(bound, ready, rows: int, burst: int, generated=lambda r: r.gener
         return (2, r.admit_seq, 0)
 
     return sorted(list(bound) + list(ready), key=key)[:rows], key
+
+
+def deal_rows(users: int, rows: int, block_max: int, gains, cost, draft_s: float = 0.0, rotate: int = 0) -> list:
+    """Rows of a pass for ``users`` decoding requests (verify blocks): every request one row; a further row goes to
+    the request with the fewest rows (ties from ``rotate`` on) as long as it raises the tokens a second of the pass:
+    (commits + the row's expected commit) / (the pass with one more live row) > commits / (the pass as it is).
+    ``gains[d]``: the expected commit of a block's row d + 2 (P(at least d + 1 drafts accepted)); ``cost(live)``:
+    seconds of a pass with that many live rows; ``draft_s``: what a pass with any draft row costs more.
+    A row's gain falls with the block's depth, so equal blocks first maximises the sum of the users' rates: the rule
+    for the per-user AVERAGE, and one that keeps the median at the average."""
+    width, live, commits = [1] * users, users, float(users)
+    total = lambda n: cost(n) + (draft_s if n > users else 0.0)
+    while users and live < rows:
+        i = min(range(users), key=lambda j: (width[j], (j - rotate) % users))
+        if width[i] >= block_max:
+            break
+        gain = gains[width[i] - 1]
+        if (commits + gain) / total(live + 1) <= commits / total(live):
+            break
+        width[i] += 1
+        live += 1
+        commits += gain
+    return width
