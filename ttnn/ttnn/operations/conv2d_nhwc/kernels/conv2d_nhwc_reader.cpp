@@ -141,6 +141,23 @@ static_assert(!is_window || num_dram_banks_host == NUM_DRAM_BANKS, "host/device 
 static_assert(!is_window || window_staging_px % NUM_DRAM_BANKS == 0, "staging segment must be whole bank runs");
 static_assert(!is_window || window_staging_depth == 2, "the bank-run fill alternates two staging halves");
 constexpr uint32_t staging_run_pages = window_staging_px / NUM_DRAM_BANKS;
+// Bank-run pointwise gather (conv2d_nhwc_common.hpp bank_group): one panel row = one whole input page,
+// and a K-block's panels are one contiguous range of block rows.
+constexpr bool bank_run = conv2d_nhwc::c_bank_run;
+// Resident weights (host knob WEIGHT_RESIDENT, CT weight_resident): every unit streams the identical
+// K-block sequence and weight_depth % num_k_blocks == 0, so slot s % weight_depth always receives K-block
+// s % num_k_blocks — after the first weight_depth steps each slot already holds its block and the
+// reader only re-pushes it (compute never writes cb_weight_tiles).
+constexpr bool weight_resident = get_named_compile_time_arg_val("weight_resident") != 0;
+static_assert(
+    !weight_resident || (!weight_mcast && num_n_blocks == 1 && num_bands == 1 && weight_depth % num_k_blocks == 0),
+    "resident weights need one identical K-block sequence per unit");
+constexpr uint32_t bank_run_piece = get_named_compile_time_arg_val("bank_run_piece");  // pages per read
+static_assert(
+    !bank_run || (!is_window && num_taps == 1 && chunks_per_tap == 1 && num_bands == 1),
+    "bank-run gather is the pointwise direct gather");
+static_assert(!bank_run || num_dram_banks_host == NUM_DRAM_BANKS, "host/device DRAM bank count mismatch");
+static_assert(!bank_run || in_page_bytes == k_block_chunk_tiles * 32 * e_act, "bank run: page == panel row");
 constexpr uint32_t staging_buf_bytes = window_staging_px * in_page_bytes;
 constexpr uint32_t slot_bytes = tap_stride * e_act;                     // one tap slot / window slot
 constexpr uint32_t panel_row_bytes = k_block_chunk_tiles * 32 * e_act;  // one pixel row of a panel
@@ -346,7 +363,8 @@ void kernel_main() {
             const uint32_t w_base = get_write_ptr(cb_weight_tiles);
             const uint32_t w_step = u * num_k_blocks + kb;
             // With prefetch, step s may have been read during step s-1 (it lands before this barrier).
-            if (!(weight_prefetch && prefetched_step == w_step) && injects(w_step)) {
+            if (!(weight_prefetch && prefetched_step == w_step) && injects(w_step) &&
+                !(weight_resident && w_step >= weight_depth)) {
                 load_weight_block(w_acc, b_acc, kb, n_block, band, w_base);
             }
             if constexpr (weight_mcast) {
@@ -614,7 +632,7 @@ void kernel_main() {
                         if (lt == 0) {
                             noc_async_read(get_noc_addr(ones_panel), panel, ones_panel_bytes);
                         }
-                    } else if (t < num_taps && q0 < q1) {
+                    } else if (!bank_run && t < num_taps && q0 < q1) {
                         const uint32_t i = t / k_w;
                         const uint32_t j = t - i * k_w;
                         const uint32_t chunk_off = chunk * k_block_chunk_tiles * 32 * e_act;
@@ -676,6 +694,27 @@ void kernel_main() {
                                 q += pitch - mb.valid_w;  // skip the row's padding (0 when flat)
                                 c = 0;
                                 ++r;
+                            }
+                        }
+                    }
+                }
+            }
+            if constexpr (bank_run) {
+                if (!is_bias_block) {
+                    // One DRAM read per bank group (bank_stagger: each unit starts at a different bank
+                    // so the grid's concurrent reads spread over the banks).
+                    const uint32_t page0 = img_page0 + mb.h0 * img_w + mb.w0;
+                    const uint32_t max_count = (valid_px + NUM_DRAM_BANKS - 1) / NUM_DRAM_BANKS;
+                    for (uint32_t k0 = 0; k0 < max_count; k0 += bank_run_piece) {
+                        for (uint32_t i = 0; i < NUM_DRAM_BANKS; ++i) {
+                            const uint32_t g = (unit + i) % NUM_DRAM_BANKS;
+                            const conv2d_nhwc::BankGroup bg = conv2d_nhwc::bank_group<NUM_DRAM_BANKS>(valid_px, g);
+                            if (bg.count > k0) {
+                                const uint32_t n = (bg.count - k0) < bank_run_piece ? (bg.count - k0) : bank_run_piece;
+                                noc_async_read(
+                                    in_acc.get_noc_addr(page0 + g + k0 * NUM_DRAM_BANKS),
+                                    k_block_base + (bg.row0 + k0) * panel_row_bytes,
+                                    n * in_page_bytes);
                             }
                         }
                     }

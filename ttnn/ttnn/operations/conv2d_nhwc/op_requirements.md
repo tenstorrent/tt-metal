@@ -192,7 +192,7 @@ Validate by building the variant and measuring device-ns, not by a remove-one-st
 - Bottleneck now: at conv-002's plan, weight delivery (524 µs with the matmul stubbed) and the matmul (≈ 546 µs ideal) are balanced. One injector pushes each 256 KB step in ≈ 11.6 µs (≈ 3.2 µs + 30 GB/s).
 - Next, not done: two concurrent injectors each multicasting half a K-block. This needs a split ack/wait receive in the mcast helper; with the current combined call, two cross-sending channels deadlock. A dedicated non-computing injector could be path-gated (conv-001 −4%, conv-002 +2%).
 
-### [ ] Refinement 6 — Speed up the perf-flagged DRAM-bound pointwise profile (conv2d-005)
+### [x] Refinement 6 — Speed up the perf-flagged DRAM-bound pointwise profile (conv2d-005)
 
 **Type**: perf
 
@@ -211,6 +211,8 @@ conv-022 (1×1, 0.27 of roofline) shares the path.
 **Done when**:
 - Measured device-ns on conv2d-005 improves toward the bar, and the golden suite is green.
 - There is no regression across the guard set: interleaved R1 3×3 (conv-001), R2 non-overlap strided / patchify, HEIGHT, BLOCK, WIDTH, and TILE / bf8 representatives.
+
+**Outcome**: conv2d-005 went from 1845.6 to 1084 µs (median of 3 runs), under the 1123.7 µs bar (0.73 of the roofline). The pointwise cells sharing the path also moved: conv2d-022 4676.8 → 1640 µs, conv2d-027 1271 → 517 µs. Two levers did it. (1) The bank-run pointwise gather: the m-block's rows are ordered bank-major, so the reader fetches each bank's pages of the block as one run (8 KB pieces, round-robin over the banks), and the writer stores each group with one write per 4-tile-row batch. (2) Resident weights: the per-unit re-read of 64 MB of weights is gone. The op is now DRAM-throughput-bound. Ablations before the resident-weight lever: reader-only 866 µs (about 300 GB/s), writer-only 600 µs (about 220 GB/s), compute-only 411 µs. With reads and writes sharing DRAM, the op moves about 360 GB/s against a 512 GB/s peak. Next I would try splitting the DRAM reads across both NoCs (half the bank groups issued from BRISC, or `DM_DYNAMIC_NOC`) to cut the link congestion near the DRAM columns. I did not try it here: it needs a second producer into `cb_im2col_rows` (a semaphore handshake) or a NoC-mode change, and the bar was already met.
 
 ### [ ] Refinement 7 — Speed up the perf-flagged Panoptic-DeepLab profile (conv2d-008, conv2d-009; then the latency-bound 010–017)
 

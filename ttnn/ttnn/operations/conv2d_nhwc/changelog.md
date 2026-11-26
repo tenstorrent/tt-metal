@@ -239,3 +239,46 @@
 - Tests added:
   - `test_conv2d_nhwc_weight_mcast.py::test_conv2d_nhwc_weight_mcast_knobs`, 10 cases: depth 2 / 3, prefetch at depth 2 and 3 (bias K-block, ragged padding steps), and 2 groups, each on the wide and the ragged geometry. Each asserts the multicast plan and the solved depth.
   - `test_conv2d_nhwc_perf_guard.py`: an env-gated (`CONV2D_NHWC_PERF_PROBE=1`) device-perf probe over any golden case by id.
+
+## Refinement 6 — Speed up the perf-flagged DRAM-bound pointwise profile (conv2d-005)
+- Date: 2026-11-26
+- What was done:
+  - **Bank-run pointwise gather** (`BANK_RUN_GATHER`, CT `bank_run`). Applies to R2 direct, 1×1 / stride-1 / unpadded, RM DRAM-interleaved input with one panel row per whole input page.
+    - An m-block's pixels are consecutive pages `P0 …`. Its matmul rows are ordered bank-major: group g = local pixels `g, g+B, g+2B, …` (B = DRAM banks), and `conv2d_nhwc_common.hpp::bank_group` is the single map.
+    - Each group is contiguous in one DRAM bank. The reader fetches it with runs issued in `BANK_RUN_PIECE_BYTES` (8 KB) pieces, round-robin over the banks, with a per-unit bank-start stagger. This replaces one 512 B read per pixel.
+    - Rows are independent in the matmul, so compute is unchanged.
+  - **Writer twin.**
+    - The writer follows the same map. When a row is one output page (one full-width n-block, `bank_run_coalesced`), it writes each group segment with ONE write; otherwise it writes per pixel at the permuted page.
+    - The writer waits / flushes / pops per batch of `OUTPUT_WRITE_BATCH` = 4 tile-rows (a divisor of block_m). `cb_output_rows` is sized 2 batches on pointwise geometries.
+  - **Resident weights** (`WEIGHT_RESIDENT`, CT `weight_resident`). When every unit streams the same K-block sequence (one band, one n-block, no multicast) and `weight_depth % num_k_blocks == 0`, each weight slot keeps its K-block. The reader reads each block once per core and only re-pushes after that. This is general: it also applies to unchanged plans of other shapes, where it only removes DRAM reads.
+  - **Extent solve (pointwise only).**
+    - Whole-pixel K-blocks (`block_k = tap_tiles`, what the bank run needs) are tried first.
+    - Resident weights are priced as read once per core, plus `UNIT_OVERHEAD_COST` per unit.
+    - `_weight_dominated` returns False when the weights are resident.
+    - Plan diff over all 47 golden cells: only conv-005 (bm 16 → 11), conv-022 (bm 32 / bk 4 → bm 16 / bk 8) and conv-027 changed.
+  - Reused: the R2 gather loop, the K-block CB handshake, `_cb_layout` / `_l1_total`, the R1 bank-run idea. Added: the bank-group map, the gate functions `_pointwise_direct` / `_bank_run_applies` / `_bank_run_coalesced_write` / `_weight_resident`, the writer batch and the solve tweaks.
+- Measured device time (µs, `--profile`):
+
+  | Cell | Before | After |
+  |---|---|---|
+  | **conv-005** (bar 1123.7) | 1845.6 | **1084** (median of 1088 / 1084 / 1076) |
+  | conv-022 (bar 3277) | 4676.8 | 1640 |
+  | conv-027 | 1271.4 | 516.8 |
+
+  - Lever steps on conv-005:
+    - Bank-run gather + writes: 1846 → 1235.
+    - Read pieces: reader-only 941 → 866, flat in the full op.
+    - Writer batch 4: 1098 → 1067 at the time (batch 8: 1073).
+    - Resident weights: 1235 → 1067.
+    - Solve picks bm=11 (better balance across cores, 154 vs 160 tile-rows on the busiest core): 1038 in a single run, 1084 median later.
+  - Ablations on conv-005 before any change: reader-only 1312, writer-only 645, compute-only 411, all stubbed 207. The reader was the binding stage.
+- Accuracy achieved: all changed cells and the guard set pass `helpers.TOLERANCES` through the golden runner (bf16 HiFi4 fp32-acc; fp32 unit cases too).
+- Golden test progress: slice of 15 / 15 through the golden runner (perf-guard probe): 005, 022, 027, 001, 043, 047, 002, 028, 042, 008, 011, 014, 019, 044, 031. Unit directory: 236 passed, 58 skipped.
+- Issues encountered:
+  - The first resident-weight pricing was not scoped to pointwise shapes. It re-planned 13 3×3 cells (fewer K-blocks, multicast off) without any measurement, so the solve-side change was scoped to `_pointwise_direct`.
+  - Small pointwise shapes split N for occupancy, so the reader bank run was made independent of the n-split, and the writer falls back to per-pixel permuted writes.
+  - The NoC-estimator CLI is not built on this box (`--build-tests`), so no NPE bracket.
+- Findings / remaining headroom:
+  - conv-005 is DRAM-throughput-bound at about 360 GB/s combined (peak 512). Reader-only reached about 300 GB/s even with 32 KB bank runs, so per-read size is no longer the limit. The likely limit is NoC0 link congestion near the DRAM columns.
+  - Next lever: split reads across both NoCs. This needs a second producer handshake or `DM_DYNAMIC_NOC`, not done here.
+- Tests added: `test_conv2d_nhwc_pointwise.py`, 8 cases: ragged bank groups + bias (two weight slots), multi-image-row blocks, multi-row coalesced writes, ragged w-block; bf16 and fp32. Each asserts the bank-run path was selected.

@@ -39,6 +39,26 @@ constexpr uint32_t c_pad_mode = get_named_compile_time_arg_val("pad_mode");
 // Out-of-bounds image coordinate x (in [-pad, dim + pad)) -> the in-bounds coordinate it reads
 // under c_pad_mode (torch semantics: reflect excludes the edge, circular wraps once). Identity for
 // in-bounds x; never called with PAD_ZEROS for an out-of-bounds x.
+// Bank-run pointwise gather (host knob BANK_RUN_GATHER, CT bank_run). For a 1x1 / stride-1 / unpadded
+// conv over a DRAM-interleaved RM tensor, an m-block's pixels are consecutive pages P0 .. P0+valid_px-1,
+// and pages P0+g, P0+g+B, P0+g+2B, ... (B = DRAM banks) are contiguous in one bank. The block's matmul
+// rows are therefore laid out bank-major: group g (local pixels j = g + k*B) occupies rows
+// [row0, row0 + count) in k order. The reader fetches each group with ONE DRAM read and the writer
+// stores each group's output rows with one write per tile-row segment. Rows are independent in the
+// matmul, so the permutation is invisible to compute; reader and writer share this one map.
+constexpr bool c_bank_run = get_named_compile_time_arg_val("bank_run") != 0;
+
+struct BankGroup {
+    uint32_t row0, count;
+};
+
+template <uint32_t banks>
+inline BankGroup bank_group(uint32_t valid_px, uint32_t g) {
+    const uint32_t full = valid_px / banks;
+    const uint32_t rem = valid_px - full * banks;
+    return {g * full + (g < rem ? g : rem), full + (g < rem ? 1u : 0u)};
+}
+
 inline uint32_t map_coord(int32_t x, uint32_t dim) {
     const int32_t d = static_cast<int32_t>(dim);
     if (x >= 0 && x < d) {

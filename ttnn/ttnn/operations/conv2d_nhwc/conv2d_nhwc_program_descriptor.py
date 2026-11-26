@@ -78,6 +78,26 @@ WEIGHT_MCAST_PREFETCH = 0
 WINDOW_STAGING_DEPTH = 2  # alternating halves: DRAM bank runs into one while the other drains
 WINDOW_STAGING_TARGET_BYTES = 16 * 1024  # per half; sets window_staging_px (bank-run length)
 WINDOW_STAGING_MAX_RUN = 8  # pages per bank run cap
+# Refinement 6: bank-run pointwise gather + write (kernels/conv2d_nhwc_common.hpp bank_group). For a
+# 1x1 / stride-1 / unpadded conv on DRAM-interleaved RM tensors, an m-block's matmul rows are ordered
+# bank-major so the reader fetches each DRAM bank's pages of the block with ONE read (instead of one
+# 512 B read per pixel) and the writer stores them with one write per bank group and tile-row.
+# 0 = per-pixel gather / per-stick writes.
+BANK_RUN_GATHER = 1
+# Writer twin of the bank-run gather: tile-rows of cb_output_rows the writer stores per flush (one
+# wait / flush / pop per batch, so up to batch x block_n tiles of output writes are in flight). The
+# effective batch is the largest divisor of block_m_tiles <= this (a batch never straddles the CB end);
+# cb_output_rows holds OUTPUT_ROWS_DEPTH batches. Pointwise direct geometries only; 1 = per tile-row.
+# Bank-run read piece: each bank's run is issued in pieces of this many bytes, round-robin over the
+# banks, so a core's in-flight reads cover every bank at once (reader-only conv-005: one read per bank
+# 941 us, 8 KB pieces 866 us). >= the run length = one read per bank group.
+BANK_RUN_PIECE_BYTES = 8 * 1024
+OUTPUT_WRITE_BATCH = 4
+# Resident weights: when every unit streams the identical weight K-block sequence (one band, one
+# n-block, no multicast) and the weight CB depth is a multiple of num_k_blocks, each weight slot keeps
+# its K-block across units, so the reader reads every block once per core instead of once per unit.
+# 0 = re-read per unit.
+WEIGHT_RESIDENT = 1
 # Share of the allocatable worker L1 the CB set may use (headroom for anything
 # else resident in L1 alongside the program).
 L1_BUDGET_FRACTION = 0.85
@@ -240,6 +260,28 @@ def _spatial_shape(g, regime, block_m):
     return best[1], best[2]
 
 
+def _pointwise_direct(g, regime, fm):
+    """Geometry half of the bank-run gate (_bank_run_applies): 1x1 / stride-1 / unpadded, one band,
+    RM interleaved input gathered directly, RM output."""
+    return (
+        BANK_RUN_GATHER
+        and regime == "direct"
+        and not g.sharded
+        and not g.tiled
+        and not fm.out_tiled
+        and (g.kH, g.kW, g.s_h, g.s_w) == (1, 1, 1, 1)
+        and (g.pt, g.pb, g.pl, g.pr) == (0, 0, 0, 0)
+        and g.num_bands == 1
+    )
+
+
+def _out_write_batch(g, regime, bm, fm):
+    """Writer flush batch in tile-rows (OUTPUT_WRITE_BATCH): largest divisor of bm <= the knob."""
+    if not _pointwise_direct(g, regime, fm):
+        return 1
+    return max(d for d in range(1, min(OUTPUT_WRITE_BATCH, bm) + 1) if bm % d == 0)
+
+
 def _in_page_bytes(g):
     """Aligned DRAM page (one pixel stick) of the activation."""
     return _cdiv(g.C_in * g.e_act, g.gather_align) * g.gather_align
@@ -265,7 +307,7 @@ def _cb_layout(g, regime, bh, bw, block_n, block_k, has_bias, fm, num_banks, wei
     slot = g.tap_stride * g.e_act
     # RM output: reblock_and_untilize pushes one tile-row (block_n tiles) at a time. TILE output: the
     # TileRowMajor matmul pushes one subblock row group (out_subblock_h tile-rows) at a time.
-    out_group = _subblock(bm, block_n, fm.fp32_dest)[0] if fm.out_tiled else 1
+    out_group = _subblock(bm, block_n, fm.fp32_dest)[0] if fm.out_tiled else _out_write_batch(g, regime, bm, fm)
     layout = {
         CB_FILL_CONSTANTS: (slot + has_bias * chunk * t_act, 1),  # zero row + bias ones-panel
         CB_IM2COL_ROWS: (t_act, IM2COL_ROWS_DEPTH * bm * bk),
@@ -349,6 +391,18 @@ def _weight_mcast_applies(g, num_units, num_n_blocks, num_cores):
     return bool(WEIGHT_MCAST) and g.num_bands == 1 and num_n_blocks == 1 and num_units >= num_cores
 
 
+def _weight_resident(g, num_n_blocks, num_k_blocks, weight_depth, weight_mcast=False):
+    """WEIGHT_RESIDENT gate: one identical weight K-block sequence per unit whose blocks map to fixed
+    slots of the per-core weight CB."""
+    return bool(
+        WEIGHT_RESIDENT
+        and not weight_mcast
+        and g.num_bands == 1
+        and num_n_blocks == 1
+        and weight_depth % num_k_blocks == 0
+    )
+
+
 def _act_bytes(g, regime, bh, bw, bm, m_blocks, units):
     """Activation bytes the gather pulls: one window fill per (m_block, band) (R1, reused across the
     m-block's n-block units), or the full K-wide gather of every unit's pixels (R2)."""
@@ -364,13 +418,17 @@ def _weight_dominated(g, plan, has_bias, fm):
     m_blocks = g.N * _cdiv(g.H_out, plan.block_h_out) * _cdiv(g.W_out, plan.block_w_out)
     units = m_blocks * g.num_bands * _cdiv(g.N_band_tiles, plan.block_n_tiles)
     nkb = _cdiv(g.num_taps, plan.k_block_taps) * _cdiv(g.tap_tiles, plan.k_block_chunk_tiles) + has_bias
+    if _pointwise_direct(g, plan.regime, fm) and _weight_resident(
+        g, _cdiv(g.N_band_tiles, plan.block_n_tiles), nkb, plan.weight_depth
+    ):
+        return False  # nothing is re-read per unit (solve-side pricing is scoped to pointwise plans)
     w_bytes = units * nkb * plan.block_k_tiles * plan.block_n_tiles * fm.t_w
     act = _act_bytes(g, plan.regime, plan.block_h_out, plan.block_w_out, plan.block_m_tiles, m_blocks, units)
     out_bytes = g.N * g.H_out * g.W_out * g.num_bands * g.band_cout * fm.t_out // 1024
     return w_bytes > act + out_bytes
 
 
-def _solve(g, regime, num_cores, budget, has_bias, fm, fidelity_phases, num_banks, mcast=False):
+def _solve(g, regime, num_cores, budget, has_bias, fm, fidelity_phases, num_banks, mcast=False, k_cands=None):
     """op_design.md §Extent selection: coarsest L1-feasible (block_m, block_n, block_k) by cost.
 
     mcast=False: the per-core weight re-read model (every plan). mcast=True: only plans the R4 weight
@@ -390,7 +448,7 @@ def _solve(g, regime, num_cores, budget, has_bias, fm, fidelity_phases, num_bank
             units = m_blocks * g.num_bands * nnb
             upc = _cdiv(units, num_cores)
             sb_h, sb_w = _subblock(bm, bn, fp32_dest)
-            for bk in _candidates_k(g):
+            for bk in k_cands or _candidates_k(g):
                 for depth in WEIGHT_MCAST_DEPTHS if mcast else (WEIGHT_DEPTH,):
                     l1 = _l1_total(g, regime, bh, bw, bn, bk, has_bias, fm, num_banks, depth)
                     if l1 > budget:
@@ -415,7 +473,13 @@ def _solve(g, regime, num_cores, budget, has_bias, fm, fidelity_phases, num_bank
                         tail = num_cores * bm * bn * fm.t_out / OUT_TAIL_BYTES_PER_UNIT
                     else:
                         compute = upc * (mm + tz + spill + unt)
-                        dram = units * nkb * bk_eff * bn * fm.t_w / DRAM_BYTES_PER_UNIT
+                        w_blocks = units * nkb
+                        if _pointwise_direct(g, regime, fm) and _weight_resident(g, nnb, nkb, WEIGHT_DEPTH):
+                            # Each slot is read once per core; with the per-unit weight re-read gone,
+                            # price what a small block costs instead (fill + drain per unit).
+                            w_blocks = min(w_blocks, num_cores * WEIGHT_DEPTH)
+                            compute += upc * UNIT_OVERHEAD_COST
+                        dram = w_blocks * bk_eff * bn * fm.t_w / DRAM_BYTES_PER_UNIT
                         tail = 0.0
                     cost = max(compute, dram) + 0.25 * min(compute, dram) + tail
                     key = (cost, -bm * bn * bk_eff, depth)
@@ -444,8 +508,15 @@ def _solve(g, regime, num_cores, budget, has_bias, fm, fidelity_phases, num_bank
 
 
 def _solve_with_mcast(g, regime, num_cores, budget, has_bias, fm, fidelity_phases, num_banks):
-    """Per-core-read plan, replaced by the mcast-aware plan when its weight re-read dominates."""
-    plan = _solve(g, regime, num_cores, budget, has_bias, fm, fidelity_phases, num_banks)
+    """Per-core-read plan, replaced by the mcast-aware plan when its weight re-read dominates.
+
+    Pointwise direct geometries first try whole-pixel K-blocks (block_k = tap_tiles), the shape the
+    bank-run gather needs (one panel row per input page); other K-blocks only if none fits L1."""
+    plan = None
+    if _pointwise_direct(g, regime, fm):
+        plan = _solve(g, regime, num_cores, budget, has_bias, fm, fidelity_phases, num_banks, k_cands=[g.tap_tiles])
+    if plan is None:
+        plan = _solve(g, regime, num_cores, budget, has_bias, fm, fidelity_phases, num_banks)
     if plan is not None and WEIGHT_MCAST and _weight_dominated(g, plan, has_bias, fm):
         mplan = _solve(g, regime, num_cores, budget, has_bias, fm, fidelity_phases, num_banks, mcast=True)
         if mplan is not None:
@@ -476,6 +547,30 @@ def select_plan(g, num_cores, budget, has_bias, fm, fidelity_phases, num_banks):
     if plan is None:
         raise RuntimeError("conv2d_nhwc: no block extents fit the L1 budget")
     return plan
+
+
+def _bank_run_applies(g, plan, fm, in_tensor, out_tensor, num_n_blocks):
+    """BANK_RUN_GATHER gate: pointwise direct gather whose block pixels are consecutive DRAM pages and
+    one panel row per whole input page."""
+    dram = ttnn.BufferType.DRAM
+    return bool(
+        _pointwise_direct(g, plan.regime, fm)
+        and plan.k_block_chunk_tiles == g.tap_tiles
+        and (plan.block_h_out == 1 or plan.block_w_out == g.W_out)
+        and in_tensor.memory_config().buffer_type == dram
+        and in_tensor.memory_config().memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
+        and out_tensor.memory_config().buffer_type == dram
+        and out_tensor.memory_config().memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
+        and in_tensor.buffer_aligned_page_size() == g.tap_tiles * 32 * g.e_act
+    )
+
+
+def _bank_run_coalesced_write(plan, out_tensor, num_n_blocks):
+    """Bank-run writer: one write per group segment when a block row is exactly one output page
+    (one full-width n-block); otherwise one write per pixel at its permuted page."""
+    return num_n_blocks == 1 and out_tensor.buffer_aligned_page_size() == (
+        plan.block_n_tiles * 32 * out_tensor.element_size()
+    )
 
 
 def _subblock(block_m, block_n, fp32_dest):
@@ -610,6 +705,8 @@ def create_program_descriptor(
         for index, (page_size, num_pages) in sorted(layout.items())
     ]
 
+    bank_run = _bank_run_applies(g, plan, fm, input_tensor, output_tensor, num_n_blocks)
+    bank_run_coalesced = bank_run and _bank_run_coalesced_write(plan, output_tensor, num_n_blocks)
     # --- shared named CT args (single source of truth for every knob) --------
     common = dict(
         cb_window_cache=CB_WINDOW_CACHE,
@@ -697,6 +794,11 @@ def create_program_descriptor(
         out_ct=_cdiv(g.C_out, 32),
         fuse_relu=1 if fuse_relu else 0,
         pad_mode=PAD_MODE_CODE[padding_mode],
+        bank_run=1 if bank_run else 0,
+        bank_run_coalesced=1 if bank_run_coalesced else 0,
+        weight_resident=int(_weight_resident(g, num_n_blocks, num_k_blocks, plan.weight_depth, weight_mcast)),
+        bank_run_piece=max(1, BANK_RUN_PIECE_BYTES // in_page_bytes),
+        out_write_batch=_out_write_batch(g, plan.regime, bm, fm) if bank_run else 1,
     )
     named = list(common.items())
 

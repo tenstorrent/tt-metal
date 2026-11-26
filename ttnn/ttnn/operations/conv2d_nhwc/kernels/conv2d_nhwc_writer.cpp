@@ -24,6 +24,7 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "ttnn/cpp/ttnn/kernel_lib/tilize_helpers_dataflow.hpp"
+#include "ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_common.hpp"
 
 namespace {
 
@@ -53,6 +54,16 @@ static_assert(!out_tiled || (row_pitch % 32 == 0 && row_pitch > 0), "TILE output
 
 constexpr uint32_t row_stride_bytes = block_n_tiles * 32 * e_out;  // one untilized pixel row in the CB
 constexpr bool contiguous_pixels = block_w_out == out_w;
+// Bank-run writes (conv2d_nhwc_common.hpp bank_group): block rows are bank-major. When a block row is
+// exactly one output page (one full-width n-block, CT bank_run_coalesced) a group's rows inside one
+// write batch are one contiguous run of pages in one DRAM bank -> one write; otherwise each row is
+// written to its permuted pixel page.
+constexpr bool bank_run = conv2d_nhwc::c_bank_run;
+constexpr bool bank_run_coalesced = get_named_compile_time_arg_val("bank_run_coalesced") != 0;
+static_assert(!bank_run || (!out_tiled && num_bands == 1), "bank run: RM output, one band");
+static_assert(!bank_run_coalesced || (bank_run && num_n_blocks == 1), "coalesced bank-run writes: one n-block");
+constexpr uint32_t out_write_batch = get_named_compile_time_arg_val("out_write_batch");  // tile-rows per flush
+static_assert(block_m_tiles % out_write_batch == 0, "a write batch never straddles the CB end");
 
 }  // namespace
 
@@ -119,6 +130,37 @@ void kernel_main() {
         const uint32_t pix_page0 = (n * out_h + h0) * out_w + w0;
 
         uint32_t written_tile_rows = 0;
+        if constexpr (bank_run) {
+            for (uint32_t mt = 0; mt < block_m_tiles; mt += out_write_batch) {
+                cb_wait_front(cb_output_rows, out_write_batch * block_n_tiles);
+                const uint32_t l1 = get_read_ptr(cb_output_rows);
+                const uint32_t q0 = mt * 32;
+                const uint32_t q1 = (q0 + out_write_batch * 32) < valid_px ? (q0 + out_write_batch * 32) : valid_px;
+                for (uint32_t g = 0; g < NUM_DRAM_BANKS && q0 < q1; ++g) {
+                    const conv2d_nhwc::BankGroup bg = conv2d_nhwc::bank_group<NUM_DRAM_BANKS>(valid_px, g);
+                    const uint32_t a = bg.row0 > q0 ? bg.row0 : q0;
+                    const uint32_t b = (bg.row0 + bg.count) < q1 ? (bg.row0 + bg.count) : q1;
+                    if constexpr (bank_run_coalesced) {
+                        if (a < b) {
+                            noc_async_write(
+                                l1 + (a - q0) * row_stride_bytes,
+                                out_acc.get_noc_addr(pix_page0 + g + (a - bg.row0) * NUM_DRAM_BANKS),
+                                (b - a) * row_stride_bytes);
+                        }
+                    } else {
+                        for (uint32_t q = a; q < b; ++q) {
+                            noc_async_write(
+                                l1 + (q - q0) * row_stride_bytes,
+                                out_acc.get_noc_addr(pix_page0 + g + (q - bg.row0) * NUM_DRAM_BANKS, co0 * e_out),
+                                valid_ch * e_out);
+                        }
+                    }
+                }
+                noc_async_writes_flushed();
+                cb_pop_front(cb_output_rows, out_write_batch * block_n_tiles);
+            }
+            continue;
+        }
         if (contiguous_pixels && valid_ch == block_n_tiles * 32) {
             dataflow_kernel_lib::write_sticks_after_untilize<cb_output_rows>(
                 out_acc, valid_px, valid_bytes, pix_page0, co0 * e_out);
