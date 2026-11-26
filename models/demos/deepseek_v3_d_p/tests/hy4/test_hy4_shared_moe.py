@@ -1,0 +1,201 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""One Hy4-preview MoE layer with the routed experts SLICED over the sequence axis on shared tensors
+(``TtMoe(hy4_shared_experts=...)``, ``tt/hy4/shared_experts.py``; goal50/SHARED_EXPERTS.md step 2) next to the
+whole-expert layer the stack runs today, on the 8x4 Galaxy, real weights and the 4K golden prompt of
+``tests/pcc/test_hy4_moe.py`` (its inputs, reference and helpers).
+
+The shared tensors are the fused decode model's tp8g4 container in the shared order: per chip (mesh row r, column g)
+the channels [256 r, 256 r + 256) of the experts [64 g, 64 g + 64), built here from the checkpoint with
+``fused/moe/prepare.chip_weights`` and ``fused/moe/layout`` (order "shared"), BFP4 packed on the host.
+
+Checked: the routed and the final output of both layers against the HF reference on the golden picks, and the sliced
+layer against the whole-expert one. Timed: each layer's forward (wall, launch to synchronize, program cache warm,
+``HY4_SHARE_REPEATS`` runs), and with ``HY4_SHARED_STAGE_TIMES=1`` the sliced path's stages.
+
+    HY4_MOE_TTNN_CACHE=<dir> ... -k sliced          (HY4_SHARE_WHOLE=0 skips the whole-expert layer)
+Log lines start with HY4_G50S."""
+
+from __future__ import annotations
+
+import os
+import time
+
+import pytest
+import torch
+from loguru import logger
+
+import ttnn
+from models.demos.deepseek_v3_d_p.reference import hy4_moe as ref
+from models.demos.deepseek_v3_d_p.tests.pcc import test_hy4_moe as base
+from models.demos.deepseek_v3_d_p.tt.hy4.shared_experts import SharedExpertTensors
+from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import (
+    compute_constants,
+    extract_mesh_config,
+    get_sp_mesh_composer,
+    moe_transport_arg,
+    routed_expert_combine_overlap_arg,
+)
+from models.demos.deepseek_v3_d_p.tt.moe.tt_moe import TtMoe
+from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode, gate_bias_centered, gate_bias_fp32
+from models.demos.deepseek_v3_d_p.tt.moe.tt_routed_expert import ROUTED_EXPERT_ACTIVATION_BY_NAME
+from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
+
+CFG = base.CFG
+MOCK = bool(os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH"))
+LAYER = int(os.environ.get("HY4_SHARE_LAYER", "1"))
+REPEATS = int(os.environ.get("HY4_SHARE_REPEATS", "3"))
+WHOLE = os.environ.get("HY4_SHARE_WHOLE", "1") != "0"
+SPLIT = "tp8g4"
+
+
+def shared_tensors(mesh_device, gate_up, down):
+    """The layer's routed experts as the decode model's shared-order mesh tensors (routed entries only)."""
+    from models.experimental.hy4_preview.fused.moe import layout as L
+    from models.experimental.hy4_preview.fused.moe import prepare
+
+    share = prepare.split_share(SPLIT)
+    shards = {"gate_up": [], "down": []}
+    for chip in range(mesh_device.get_num_devices()):
+        gate, up, dn = prepare.chip_weights(gate_up, down, SPLIT, chip, routed=gate_up.shape[0])
+        host = lambda s: ttnn.from_torch(s[None, None], dtype=ttnn.bfloat4_b, layout=ttnn.TILE_LAYOUT)
+        shards["gate_up"].append(host(L.gate_up_stream(gate, up, share, order="shared")))
+        shards["down"].append(host(L.down_stream(dn, share, order="shared")))
+    to_mesh = lambda hosts: ttnn.to_device(
+        ttnn.from_host_shards(hosts, mesh_device.shape), mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG
+    )
+    return SharedExpertTensors(to_mesh(shards["gate_up"]), to_mesh(shards["down"]), routed=gate_up.shape[0] // 4)
+
+
+def build(mesh_device, device_params, sp_axis, w, S, H, cache, layer, shared=None, capacity=2):
+    sp = mesh_device.shape[sp_axis]
+    mesh_config = extract_mesh_config(mesh_device, sp_axis)
+    experts_per_chip, metadata_len, max_buffer, max_per_expert = compute_constants(
+        S // sp,
+        CFG.NUM_ROUTED_EXPERTS,
+        CFG.NUM_EXPERTS_PER_TOKEN,
+        mesh_device.get_num_devices(),
+        mesh_config.dispatch_group_size,
+        capacity,
+    )
+    return TtMoe(
+        mesh_device=mesh_device,
+        dispatch_group_size=mesh_config.dispatch_group_size,
+        num_dispatch_groups=mesh_config.num_dispatch_groups,
+        experts_per_chip=experts_per_chip,
+        num_routed_experts=CFG.NUM_ROUTED_EXPERTS,
+        num_experts_per_tok=CFG.NUM_EXPERTS_PER_TOKEN,
+        metadata_len=metadata_len,
+        max_dispatched_tokens_per_expert=max_per_expert,
+        max_dispatch_buffer_token_size=max_buffer,
+        seq_len_per_chip=S // sp,
+        gate_weights=w["gate"],
+        emb_dim=H,
+        hidden_dim=CFG.MOE_INTERMEDIATE_SIZE,
+        n_expert_groups=CFG.NUM_EXPERT_GROUPS,
+        n_limited_groups=CFG.NUM_LIMITED_GROUPS,
+        route_scale=CFG.ROUTE_SCALE,
+        dispatch_fwd_vc_pages=CFG.MOE_FWD_VC_PAGES,
+        combine_fwd_vc_pages=CFG.MOE_FWD_VC_PAGES,
+        num_links=2,
+        topology=per_axis_topology(device_params["fabric_config"]),
+        routed_expert_weights=None if shared is not None else w["routed"],
+        shared_expert_weights=w["shared"],
+        routed_expert_activations_dtype=ttnn.bfloat8_b,
+        routed_expert_weights_dtype=ttnn.bfloat4_b,
+        routed_expert_activation=ROUTED_EXPERT_ACTIVATION_BY_NAME[CFG.ROUTED_EXPERT_ACTIVATION],
+        routed_expert_hybrid_token_threshold=CFG.ROUTED_EXPERT_HYBRID_TOKEN_THRESHOLD,
+        shared_expert_activations_dtype=ttnn.bfloat16,
+        shared_expert_weights_dtype=ttnn.bfloat8_b,
+        shared_expert_activation=CFG.SHARED_EXPERT_ACTIVATION,
+        gate_fallback_mode=GateComputeMode.DEVICE_FP32,
+        gate_bias_centered=gate_bias_centered(CFG),
+        gate_bias_fp32=gate_bias_fp32(CFG),
+        weight_cache_path=cache,
+        layer_idx=layer,
+        # the transports the stack's Hy4 config runs (tt_prefill_block.py)
+        moe_transport=moe_transport_arg(CFG),
+        overlap_routed_expert_with_combine=routed_expert_combine_overlap_arg(CFG),
+        sp_axis=sp_axis,
+        shared_expert_2d_tp=True,
+        hy4_shared_experts=shared,
+    )
+
+
+@pytest.mark.parametrize(
+    "mesh_device, device_params, sp_axis", base.MESHES[:1], indirect=["mesh_device", "device_params"]
+)
+@pytest.mark.timeout(3600)
+def test_hy4_sliced_moe(mesh_device, device_params, sp_axis):
+    layer = LAYER
+    golden = base._golden(layer)
+    ckpt = base._ckpt()
+    w = base._moe_weights(ckpt, layer)
+    x = golden["hn"].to(torch.bfloat16)
+    S, H = x.shape
+    picks = golden["topk_idx"].long()
+    r_routed = ref.routed_moe(x, picks, golden["topk_w"], w["gate_up"], w["down"], limit=CFG.SWIGLU_LIMIT)
+    r_shared = ref.swiglu_mlp(x, w["shared"]["gate_proj"], w["shared"]["up_proj"], w["shared"]["down_proj"])
+    counts = torch.bincount(picks.flatten(), minlength=CFG.NUM_ROUTED_EXPERTS)
+    logger.info(
+        f"HY4_G50S layer {layer}, {S} tokens of the golden prompt: pairs per column group "
+        f"{counts.reshape(4, 64).sum(1).tolist()} (busiest {counts.reshape(4, 64).sum(1).max() / S:.2f} S), busiest "
+        f"whole-expert chip {int(counts.reshape(32, 8).sum(1).max())} ({counts.reshape(32, 8).sum(1).max() / S:.2f} S), "
+        f"busiest expert {int(counts.max())}"
+    )
+    cache = base.CACHE_ROOT / f"layer{layer}_bfp4_{mesh_device.shape[0]}x{mesh_device.shape[1]}_sp{sp_axis}"
+    cache.mkdir(parents=True, exist_ok=True)
+
+    shared = shared_tensors(mesh_device, w["gate_up"], w["down"])
+    layers = {}
+    if WHOLE:
+        layers["whole"] = build(mesh_device, device_params, sp_axis, w, S, H, cache, layer)
+    layers["sliced"] = build(mesh_device, device_params, sp_axis, w, S, H, cache, layer, shared=shared)
+    del w
+
+    got, ms = {}, {}
+    for name, moe in layers.items():
+        out, inter = moe(base._upload(x, mesh_device, sp_axis), return_intermediates=True)
+        ttnn.synchronize_device(mesh_device)
+        if MOCK:
+            logger.info(f"HY4_G50S {name}: built (mock)")
+            continue
+        got[name] = {
+            "final": base._download(out, mesh_device, sp_axis),
+            "routed": base._download(inter.routed_output, mesh_device, sp_axis),
+            "shared": base._download(inter.shared_output, mesh_device, sp_axis),
+        }
+        tt_idx = ttnn.to_torch(
+            inter.gate_indices, mesh_composer=get_sp_mesh_composer(mesh_device, sp_axis), dtype=torch.int32
+        ).reshape(S, -1)[:, : CFG.NUM_EXPERTS_PER_TOKEN]
+        logger.info(
+            f"HY4_G50S {name} layer {layer}: gate recall {base._recall(tt_idx, picks):.4f}, PCC vs the reference: "
+            f"routed {base._pcc(r_routed, got[name]['routed']):.5f}, shared "
+            f"{base._pcc(r_shared, got[name]['shared']):.5f}, final {base._pcc(r_routed + r_shared, got[name]['final']):.5f}"
+        )
+        times = []
+        for _ in range(REPEATS):
+            tx = base._upload(x, mesh_device, sp_axis)
+            ttnn.synchronize_device(mesh_device)
+            t0 = time.perf_counter()
+            o, _ = moe(tx)
+            ttnn.synchronize_device(mesh_device)
+            times.append((time.perf_counter() - t0) * 1e3)
+            ttnn.deallocate(o)
+        ms[name] = times
+        logger.info(
+            f"HY4_G50S {name} layer {layer}: forward {min(times):.2f} ms min of {REPEATS} "
+            f"({[round(t, 2) for t in times]}; wall, launch to synchronize, eager)"
+        )
+    if MOCK:
+        return
+    for name in got:
+        assert base._pcc(r_routed + r_shared, got[name]["final"]) >= base.MOE_PCC, name
+    if "whole" in got:
+        logger.info(
+            f"HY4_G50S sliced against whole, layer {layer}: PCC routed "
+            f"{base._pcc(got['whole']['routed'], got['sliced']['routed']):.5f}, final "
+            f"{base._pcc(got['whole']['final'], got['sliced']['final']):.5f}; forward {min(ms['sliced']):.2f} ms "
+            f"against {min(ms['whole']):.2f} ms: {min(ms['sliced']) - min(ms['whole']):+.2f} ms a shared layer"
+        )

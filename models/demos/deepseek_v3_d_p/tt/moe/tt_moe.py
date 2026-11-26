@@ -299,6 +299,8 @@ class TtMoe(LightweightModule):
         gate_bias_fp32: bool = False,
         sp_axis: int = 0,
         shared_expert_2d_tp: bool = False,
+        hy4_shared_experts=None,
+        hy4_shared_capacity_factor: int = 4,
     ):
         """
         Initialize TtMoe module.
@@ -418,6 +420,11 @@ class TtMoe(LightweightModule):
                 MOE_GATE_BIAS_CENTERED, see tt_moe_gate_prefill.centre_gate_bias).
             gate_bias_fp32: keep the gate's correction bias fp32 on device (the model config's
                 MOE_GATE_BIAS_FP32, see tt_moe_gate_prefill.gate_bias_fp32).
+            hy4_shared_experts: None (default): the layer as it is. A tt.hy4.shared_experts.SharedExpertTensors
+                (Hy4-preview): the routed experts run SLICED over the SP axis on those tensors, which another
+                model shares (tt/hy4/shared_experts.py); this layer's whole-expert weights are not loaded, and
+                dispatch / combine are not used. Needs the 2D-TP shared expert and no latent space.
+            hy4_shared_capacity_factor: rows of a chip's dispatch buffer of a sliced layer, in chunks.
             sp_axis: Mesh axis the dispatch groups (SP) run along; TP is the other axis. 0 (default)
                 is the 8x4 Galaxy layout; 1 puts SP on the 4-wide ring axis for the 4x4 prefill
                 stages. Dispatch / combine run on sp_axis; the gate all-reduce, shared expert, latent
@@ -777,8 +784,33 @@ class TtMoe(LightweightModule):
                 dtype=ttnn.uint32,
             )
 
-        # Initialize routed expert
-        self.routed_expert = TtRoutedExpert(
+        # Hy4 switch: the routed experts sliced over the SP axis on shared tensors (tt/hy4/shared_experts.py)
+        self.hy4_sliced = None
+        if hy4_shared_experts is not None:
+            from models.demos.deepseek_v3_d_p.tt.hy4.shared_experts import TtSlicedRoutedExperts
+
+            assert shared_expert_2d_tp and not self.use_latent_moe, "sliced routed experts: 2D-TP shared expert only"
+            self.hy4_sliced = TtSlicedRoutedExperts(
+                mesh_device,
+                hy4_shared_experts,
+                tt_ccl=self.tt_ccl,
+                expert_dispatch_table=expert_dispatch_table,
+                num_routed_experts=num_routed_experts,
+                num_experts_per_tok=num_experts_per_tok,
+                seq_len_per_chip=seq_len_per_chip,
+                emb_dim=emb_dim,
+                sp_axis=self.sp_axis,
+                sp_num_links=self.sp_num_links,
+                tp_num_links=self.tp_num_links,
+                sp_topology=self.sp_topology,
+                tp_topology=self.tp_topology,
+                activation=routed_expert_activation,
+                capacity_factor=hy4_shared_capacity_factor,
+                routing_use_l1_small_for_semaphores=routing_use_l1_small_for_semaphores,
+            )
+
+        # Initialize routed expert (a sliced layer has none: its weights are the shared tensors)
+        self.routed_expert = None if self.hy4_sliced is not None else TtRoutedExpert(
             mesh_device=mesh_device,
             experts_per_chip=experts_per_chip,
             global_expert_idx_table=global_expert_idx_tt,
@@ -987,6 +1019,57 @@ class TtMoe(LightweightModule):
             combine_fwd_vc_pages=self.combine_fwd_vc_pages,
         )
 
+    def _forward_sliced(self, x, scores, indices, gate_logits, residual, return_intermediates):
+        """The layer with the routed experts sliced over the SP axis (hy4_shared_experts): the gate's picks, the
+        2D-TP shared expert on x as it arrives, the TP all-gather of x, then tt/hy4/shared_experts.py in place of
+        routing setup, dispatch, routed experts, combine and reduce."""
+        gate_logits = (
+            ttnn.to_memory_config(gate_logits, ttnn.DRAM_MEMORY_CONFIG)
+            if return_intermediates
+            else ttnn.deallocate(gate_logits)
+        )
+        shared_output = self.shared_expert(x)
+        if self.mesh_device.shape[self.tp_axis] > 1:
+            x = ttnn.experimental.all_gather_async(
+                x,
+                dim=-1,
+                cluster_axis=self.tp_axis,
+                multi_device_global_semaphore=self.tt_ccl.get_and_cycle_ag_semaphore_handles(cluster_axis=self.tp_axis),
+                barrier_semaphore=self.tt_ccl.get_and_cycle_barrier_semaphore_handle(cluster_axis=self.tp_axis),
+                num_links=self.tp_num_links,
+                topology=self.tp_topology,
+                num_workers_per_link=8,
+            )
+        routed_output = self.hy4_sliced(x, scores, indices)
+        x = ttnn.deallocate(x, force=True)
+        routed_output = ttnn.squeeze(routed_output, dim=0)
+        if residual is not None:
+            with_residual = ttnn.add(shared_output, residual)
+            ttnn.deallocate(shared_output)
+            shared_output = with_residual
+        final_output = ttnn.add(routed_output, shared_output, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        intermediates = None
+        if return_intermediates:
+            intermediates = TtMoEIntermediates(
+                gate_scores=scores,
+                gate_indices=indices,
+                gate_logits=gate_logits,
+                dispatched_buffer=None,
+                metadata=None,
+                expert_outputs=None,
+                shared_output=shared_output,
+                combined_output=None,
+                routed_output=routed_output,
+                latent_routed_output=None,
+                latent_input=None,
+                expert_token_counts=None,
+            )
+        else:
+            for t in (scores, indices, routed_output, shared_output):
+                ttnn.deallocate(t)
+        ttnn.tracy_message("`TT_SIGNPOST: MoE_END`")
+        return final_output, intermediates
+
     def forward(
         self,
         x: ttnn.Tensor,
@@ -1107,6 +1190,9 @@ class TtMoe(LightweightModule):
         )
 
         self._dump_routing(indices, scores, actual_start or 0, cache_user_id, metadata is not None)
+
+        if self.hy4_sliced is not None:
+            return self._forward_sliced(x, scores, indices, gate_logits, residual, return_intermediates)
 
         (
             tt_expert_offsets,
