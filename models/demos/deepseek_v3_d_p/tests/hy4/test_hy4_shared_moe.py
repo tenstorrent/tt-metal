@@ -218,8 +218,18 @@ def test_hy4_sliced_moe(mesh_device, device_params, sp_axis):
         for variant in variants:
             label = name
             if variant is not None:
-                moe.hy4_sliced.gather_processors, moe.hy4_sliced.x_row_major_gather = variant[0], bool(variant[1])
-                label = f"{name} [gather on {variant[0]} processor(s), x gathered as {'rows' if variant[1] else 'tiles'}]"
+                # "<gather processors>:<x gathered as rows>[:<K-block tiles>:<tile-rows a core>[:<x by index>]]"
+                v = list(variant) + [0] * (5 - len(variant))
+                sl = moe.hy4_sliced
+                sl.gather_processors, sl.x_row_major_gather = v[0], bool(v[1])
+                sl.op_geometry = dict(gu_block_w=v[2], max_per_core_m=v[3]) if v[2] else {}
+                sl.x_by_index = bool(v[4])
+                label = (
+                    f"{name} [gather on {v[0]} processor(s), x gathered as {'rows' if v[1] else 'tiles'}"
+                    + (f", op K-block {v[2]} tiles and {v[3]} tile-rows a core" if v[2] else "")
+                    + (", op reads x by index (no dispatch buffer)" if v[4] else "")
+                    + "]"
+                )
             times = []
             for _ in range(REPEATS + 1):
                 tx = base._upload(x, mesh_device, sp_axis)

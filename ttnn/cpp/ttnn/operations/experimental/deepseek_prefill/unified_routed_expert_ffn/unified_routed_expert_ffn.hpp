@@ -82,6 +82,7 @@ ttnn::Tensor unified_routed_expert_moe(
     // token rows and row r of the regions (expert_region_offsets / counts address rows of [0, R)) is x[x_row_index[r]]:
     // the reader fetches each region row's token row by index, so no dispatch buffer holding a copy of the row per
     // (token, expert) is needed. The output is [R, emb].
+    // NOT USABLE YET: the first board run with it hung the chip (2026-11-26; the reader's index fetch).
     const std::optional<ttnn::Tensor>& x_row_index = std::nullopt);
 
 }  // namespace ttnn::operations::experimental::deepseek_prefill::unified_routed_expert_ffn

@@ -67,7 +67,9 @@ GEOMETRY = (
     if os.environ.get("HY4_SHARED_OP_GEOMETRY")
     else {}
 )
-BY_INDEX = os.environ.get("HY4_SHARE_X_BY_INDEX", "0") == "1"
+# the op reading x rows by index: its first board run (log g50s_px_local, 2026-11-26 07:08 UTC) hung the chip and the
+# board had to be reset. Mock only until the reader's index fetch is redone (tt/hy4/shared_experts.py x_by_index).
+BY_INDEX = os.environ.get("HY4_SHARE_X_BY_INDEX", "0") == "1" and MOCK
 
 
 def timed_pair(device, label, fn, repeats=3):

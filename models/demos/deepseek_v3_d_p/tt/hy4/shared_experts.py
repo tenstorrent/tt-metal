@@ -145,7 +145,11 @@ class TtSlicedRoutedExperts:
             dict(zip(("gu_block_w", "max_per_core_m"), (int(v) for v in geometry.split(":")))) if geometry else {}
         )
         # the routed op reads x rows by index (its x_row_index: a build whose op has it) instead of a dispatch buffer
-        self.x_by_index = os.environ.get("HY4_SHARED_X_BY_INDEX", "0") == "1"
+        # NOT USABLE: its first run on one chip (2026-11-26 07:08 UTC, log g50s_px_local) ended in "MMIO per-op
+        # timeout" and the board had to be reset (PCIe read 0xffffffff afterwards). Suspected, not verified: the
+        # reader's index fetch uses the plain noc_async_read between the op's reads that reuse a preset read state.
+        self.x_by_index = False
+        assert os.environ.get("HY4_SHARED_X_BY_INDEX", "0") != "1", "x by index hung the board on its first run: see the comment"
         # data-movement processors a core gives the row gather (1 or 2)
         self.gather_processors = int(os.environ.get("HY4_SHARED_GATHER_PROCESSORS", "2"))
 
