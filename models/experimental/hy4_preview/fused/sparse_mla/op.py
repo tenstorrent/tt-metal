@@ -317,6 +317,7 @@ class SparseMla:
     def _reader_named(self):
         cfg = self.cfg
         return [
+            ("rows_slabs", 2),  # slabs R_ROWS and R_SCALE hold (kernels/sm_reader.cpp SM_READ_AHEAD)
             ("cb_rows", R_ROWS),
             ("cb_k", R_K),
             ("cb_kout", R_KOUT),
@@ -403,7 +404,9 @@ class SparseMla:
                 defines=list(defines)
                 + ([("SM_FRAMES", "1")] if self.geometry is not None else [])
                 + form_defines
-                + list(stamp),
+                + list(stamp)
+                # (the next own slab's rows requested before this slab's scales are copied: SM_READ_AHEAD)
+                + ([("SM_READ_AHEAD", "1")] if os.environ.get("HY4_SM_READ_AHEAD") == "1" else []),
                 common_runtime_args=[kv.buffer_address(), sel.buffer_address(), layer] + form_args,
                 config=_dm(ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.NOC_1),
                 **({"compiler_include_paths": [KV_STORE_KERNELS]} if self.geometry is not None else {}),

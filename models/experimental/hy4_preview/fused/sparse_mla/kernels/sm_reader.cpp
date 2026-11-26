@@ -99,6 +99,13 @@ void kernel_main() {
 
     static_assert(get_named_compile_time_arg_val("topk") == sm::COUNT_CAP);
     uint32_t counts[sm::MAX_USERS];
+#if defined(SM_READ_AHEAD) && !defined(SM_READ_ONLY)
+    // (nothing is reserved or pushed yet: the write pointers are the buffers' first slabs)
+    const uint32_t rows_base = get_write_ptr(cb_rows);
+    const uint32_t scale_base = get_write_ptr(cb_scale);
+    uint32_t pushed = 0;  // slabs this kernel has handed to the converter
+    static_assert(get_named_compile_time_arg_val("rows_slabs") == 2, "the read-ahead form: buffers of two slabs");
+#endif
 #ifdef SM_RANGES
     // The range form (sm_dm.hpp read_ranges): a row's ids on this chip are first .. first + n - 1, computed from the
     // positions page and the starts page; the selection table is not read.
@@ -166,6 +173,65 @@ void kernel_main() {
 #else
         volatile tt_l1_ptr uint32_t* frame_table = frame_bases + u * kv_frames::TABLE_FRAMES;
 #endif
+#if defined(SM_READ_AHEAD) && !defined(SM_READ_ONLY)
+        // SM_READ_AHEAD (op.py SparseMla / HY4_SM_READ_AHEAD=1): the rows of the chunk's NEXT own slab are requested
+        // from DRAM before this slab's scales are copied and it is handed to the converter, when the buffers have
+        // room for both slabs at that moment (they hold two: slab k of this kernel lies at base + (k % 2) slabs, every
+        // push is one slab). The next slab's reads then fly under this slab's 128 word copies and its conversion
+        // instead of behind them. The same reads into the same places, the same pushes in the same order.
+        auto request = [&](uint32_t i, uint32_t dst) {
+            const uint32_t first = (conv + i * NCONV) * sm::TILE_ROWS;
+            const uint32_t rows = (valid - first) < sm::TILE_ROWS ? (valid - first) : sm::TILE_ROWS;
+            for (uint32_t r = 0; r < rows; ++r) {
+#ifndef SM_FRAMES
+                const uint32_t page = page_base + SM_ROW_ID(first + r);
+                const uint64_t src = get_noc_addr_from_bank_id<true>(
+                    sm::kv_row_bank<BANKS, SHARD_ROWS>(page),
+                    kv_addr + sm::kv_row_offset<BANKS, SHARD_ROWS>(page, STRIDE));
+#else
+                const kv_frames::Loc at = kv_frames::locate(frame_table, frame_layer_bytes, SM_ROW_ID(first + r), STRIDE);
+                const uint64_t src = get_noc_addr_from_bank_id<true>(at.bank, kv_addr + at.offset);
+#endif
+                noc_async_read_one_packet(src, dst + r * STRIDE, STRIDE);
+            }
+        };
+        bool ahead = false;
+        for (uint32_t i = 0; i < own; ++i) {
+            const uint32_t first = (conv + i * NCONV) * sm::TILE_ROWS;
+            const uint32_t rows = (valid - first) < sm::TILE_ROWS ? (valid - first) : sm::TILE_ROWS;
+            cb_reserve_back(cb_rows, sm::TILE_ROWS);
+            cb_reserve_back(cb_scale, SCALE_BLOCKS);
+            const uint32_t dst = rows_base + (pushed % 2) * sm::TILE_ROWS * STRIDE;
+            const uint32_t scale_at = scale_base + (pushed % 2) * SCALE_BLOCKS * 4096;
+            if (!ahead) {
+                request(i, dst);
+            }
+            noc_async_read_barrier();
+#ifdef SM_STAMP_R
+            stamps_r[2] = get_timestamp_32b();
+#endif
+            ahead = i + 1 < own && cb_pages_reservable_at_back(cb_rows, 2 * sm::TILE_ROWS) &&
+                    cb_pages_reservable_at_back(cb_scale, 2 * SCALE_BLOCKS);
+            if (ahead) {
+                request(i + 1, rows_base + ((pushed + 1) % 2) * sm::TILE_ROWS * STRIDE);
+            }
+            volatile tt_l1_ptr uint32_t* packed = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst);
+            volatile tt_l1_ptr uint32_t* scales = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scale_at);
+            for (uint32_t r = 0; r < sm::TILE_ROWS; ++r) {
+                const uint32_t at = sm::tile_col0_offset(r);
+                for (uint32_t blk = 0; blk < SCALE_BLOCKS; ++blk) {
+                    scales[blk * 1024 + at] = r < rows ? packed[(r * STRIDE + LATENT) / 4 + blk] : 0;
+                }
+            }
+            if (rows < sm::TILE_ROWS) {
+                noc.async_write_zeros(rows_cb, (sm::TILE_ROWS - rows) * STRIDE, {.offset_bytes = rows * STRIDE});
+                noc.write_zeros_l1_barrier();
+            }
+            cb_push_back(cb_rows, sm::TILE_ROWS);
+            cb_push_back(cb_scale, SCALE_BLOCKS);
+            ++pushed;
+        }
+#else
         for (uint32_t i = 0; i < own; ++i) {
             const uint32_t first = (conv + i * NCONV) * sm::TILE_ROWS;
             const uint32_t rows = (valid - first) < sm::TILE_ROWS ? (valid - first) : sm::TILE_ROWS;
@@ -207,6 +273,7 @@ void kernel_main() {
             cb_push_back(cb_scale, SCALE_BLOCKS);
 #endif
         }
+#endif
     });
 
 #ifndef SM_READ_ONLY
