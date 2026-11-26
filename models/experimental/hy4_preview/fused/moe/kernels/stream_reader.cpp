@@ -81,7 +81,9 @@ void kernel_main() {
     invalidate_l1_cache();
     const uint32_t total = ctl[0] * pb;
 #endif
+    HY4_MARK(4, 0xC001);  // the reader has its work list
     if (residue >= total || index == hy4moe::CFG_IDLE) {
+        HY4_MARK(4, 0xC0FE);  // nothing to stream
         return;
     }
 #if PLAIN_TERMS > 1
@@ -129,13 +131,18 @@ void kernel_main() {
             l1_write += block_bytes;
 #endif
             ++issued;
+            HY4_MARK(5, issued);
             if (free_blocks == ring_blocks - extra_in_flight) {
+                HY4_MARK(4, 0xC002);  // waiting for a block's packets
 #ifndef HY4_NO_READ
                 noc_async_read_barrier_with_trid(trid_to_wait);
 #endif
                 cb_push_back(cb_w, block_tiles);
+                HY4_MARK(6, issued - extra_in_flight);  // blocks pushed
                 trid_to_wait = trid_to_wait == ring_blocks ? 1 : trid_to_wait + 1;
+                HY4_MARK(4, 0xC003);  // waiting for room in the ring
                 cb_reserve_back(cb_w, block_tiles * (extra_in_flight + 1));
+                HY4_MARK(4, 0xC004);  // streaming
             } else {
                 free_blocks -= 1;
             }
@@ -145,6 +152,7 @@ void kernel_main() {
             }
         }
     }
+    HY4_MARK(4, 0xC005);  // every block issued; the last ones are pushed as they land
     // blocks issued but not yet pushed
     const uint32_t pending = issued < extra_in_flight ? issued : extra_in_flight;
     for (uint32_t i = 0; i < pending; ++i) {
@@ -171,6 +179,7 @@ void kernel_main() {
             *reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
     }
 #endif
+    HY4_MARK(4, 0xC006);  // every block pushed
 #ifdef STREAM_THEN_CUT
     // (program.py router_cut2: a router core) With the weights in, this RISC has nothing left to do: it cuts the
     // upper half of the rows of this core's score tile for the BRISC (router_writer.cpp ROUTER_CUT2), which gives it
@@ -183,7 +192,9 @@ void kernel_main() {
             invalidate_l1_cache();
             tile = cut_go[0];
         }
-        cut_go[0] = 0;  // seen (or given up): cleared for the next launch
+        cut_go[0] = 0;        // seen (or given up): cleared for the next launch
+        HY4_MARK(4, 0xC007);  // asked to cut (or given up)
+        HY4_MARK(7, tile);
         if (tile != 0 && tile != 0xFFFFFFFFu) {
             invalidate_l1_cache();
             hy4moe::cut_rows<8>(
@@ -197,7 +208,8 @@ void kernel_main() {
         }
     }
 #endif
-#ifdef HY4_END_MARKS  // (test only) this kernel ended, after this many blocks: the core's sync word 12
+    HY4_MARK(4, 0xC0FF);  // ended
+#ifdef HY4_END_MARKS      // (test only) this kernel ended, after this many blocks: the core's sync word 12
     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(12))[0] = 0xE0D00000u | issued;
 #endif
 }

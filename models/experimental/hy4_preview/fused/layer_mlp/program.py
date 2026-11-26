@@ -44,6 +44,7 @@ to BF16 once per reduce stage; F is BF16.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import numpy as np
@@ -66,8 +67,21 @@ PAYLOAD = 2 * L.ROWS * HIDDEN  # [8, 6144] BF16
 
 # Cores (PLAN.md section 2). The MoE piece's rectangular placement leaves (5, 6..8), (6, 8), (6, 9) free.
 SENDER = (6, 9)
-REDUCE = [(5, 6), (5, 7), (5, 8), (6, 8)]
-ROOT_REDUCE = [(4, 6), (4, 7), (4, 8), (4, 9)]
+# The reduce cores of a head: HY4_MLP_REDUCE=4 (default) the half as it was (4 cores, a part of the payload is 12
+# tiles);
+# 8: the two rows of the first side that no DRAM bank owns (the MoE piece's idle gate|up and down cores
+# there run nothing on a head: _kernel_cores), a 4 x 2 rectangle, and on the root the four cores the site leaves
+# free beside the column it had. A part is then 6 tiles, so both stage sums and every landing halve. The sets of the
+# heads and of the root share no core (fused/model checks that the MLP half's cores are distinct).
+REDUCE_SETS = {  # reduce cores: (of a head, of the root)
+    4: ([(5, 6), (5, 7), (5, 8), (6, 8)], [(4, 6), (4, 7), (4, 8), (4, 9)]),
+    8: (
+        [(x, y) for y in (5, 6) for x in (0, 1, 2, 3)],
+        [(4, 6), (4, 7), (4, 8), (4, 9), (5, 8), (6, 8), (11, 8), (11, 9)],
+    ),
+}
+REDUCE_CORES = int(os.environ.get("HY4_MLP_REDUCE", "4"))
+REDUCE, ROOT_REDUCE = REDUCE_SETS[REDUCE_CORES]
 ROOT_FINISHERS = [(4, y) for y in range(6)]
 ROOT_ROUTER = [(11, y) for y in range(8)]
 SITE = dict(num_cores=16, origin=(5, 0), per_row=2, cb_base=32)
@@ -281,13 +295,30 @@ class MlpLayer:
     def _check_cores(self):
         xy = lambda cores: {(c.x, c.y) for c in cores}
         hub = {(self.op.hub.x, self.op.hub.y)}
-        for name, op, extra in (
-            ("chip", self.op, set(REDUCE) | {SENDER}),
-            ("root", self.op_root, set(ROOT_REDUCE) | {SENDER} | xy(self.site.cores)),
+        self._role_cores = {
+            id(op): (list(op.g_kernel_cores), list(op.d_kernel_cores)) for op in (self.op, self.op_root)
+        }
+        for name, op, coord, extra in (
+            ("chip", self.op, None, {SENDER}),
+            ("head", self.op, "head", set(REDUCE) | {SENDER}),
+            ("root", self.op_root, "root", set(ROOT_REDUCE) | {SENDER} | xy(self.site.cores)),
         ):
-            used = xy(op.g_kernel_cores) | xy(op.d_kernel_cores) | xy(op.fin) | xy(op.r_cores)
+            g, d = self._kernel_cores(op, head=coord is not None)
+            # a head's reduce cores may take idle cores of the MoE roles (they run nothing there), never working ones
+            assert not ((xy(op.all_g) | xy(op.all_d)) & extra), f"{name}: a reduce core is a working MoE core"
+            used = xy(g) | xy(d) | xy(op.fin) | xy(op.r_cores)
             assert not (used & hub) and not (used & extra) and not (hub & extra), f"{name}: core roles overlap"
             assert len(xy(op.fin)) == op.NF and len(xy(op.r_cores)) == (op.router_cols if op.router else 0)
+
+    def _kernel_cores(self, op, head):
+        """The cores that run the MoE piece's gate|up and down kernels on a chip: the piece's (working cores and the
+        idle ones that complete the rectangles), on a head without the idle ones its reduce cores take."""
+        g, d = self._role_cores[id(op)]
+        if not head:
+            return g, d
+        taken = set(ROOT_REDUCE if op is self.op_root else REDUCE)
+        keep = lambda cores: [c for c in cores if (c.x, c.y) not in taken]
+        return keep(g), keep(d)
 
     def group(self, coord):
         """Grouped split: (group, slice) of the chip at ``coord``: its mesh column and its mesh row."""
@@ -377,6 +408,7 @@ class MlpLayer:
         root = coord == topo.root
         op = self.op_root if root else self.op
         self._group_args(op, coord)
+        op.g_kernel_cores, op.d_kernel_cores = self._kernel_cores(op, head=topo.is_head(coord))
         desc, io = op.descriptor(self.w_gate_up, self.w_down)
         hub = desc.kernels[0]
         assert str(hub.kernel_source).endswith("hub.cpp" if self.dense else "hub_router.cpp"), hub.kernel_source

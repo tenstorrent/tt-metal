@@ -54,6 +54,7 @@ from models.experimental.hy4_preview.fused.layer_mlp.tests.test_mlp_layer import
 from models.experimental.hy4_preview.fused.moe import audit
 from models.experimental.hy4_preview.fused.moe import layout as L
 from models.experimental.hy4_preview.fused.moe.program import ROW_IDLE
+from models.experimental.hy4_preview.fused.moe.tests import l1_dump
 from models.experimental.hy4_preview.tests.common import pcc
 
 SPLIT = "tp8g4"
@@ -104,6 +105,20 @@ def build(mesh_device, opt, layer=None, form="sync", **kw):
         layer_args=form == "launch",
         **kw,
     )
+    if "trail" in mlp.op.probes and not is_mock():
+        # what a dump of L1 after a launch that did not end needs (moe/tests/l1_dump.py): the root's and the other
+        # chips' instance, and the transport's words on the cores that wait on them
+        t = mlp.t
+        xy = lambda cores: [list(c) for c in cores]
+        hub = [mlp.op.hub.x, mlp.op.hub.y]
+        for name, op, coord in (("root", mlp.op_root, mlp.topo.root), ("chip", mlp.op, (1, 0))):
+            cores = [hub, list(t.sender_core(coord))] + xy(t.reduce_cores(coord))
+            l1_dump.leave(
+                f"layer_{opt}_{name}",
+                op,
+                t.grid,
+                {"transport words (hub, sender, reduce cores)": [t.words_address, cores]},
+            )
     if layer is not None:
         w = Weights(layer)
         mlp.set_layer(layer, [w.site], 0, w.gamma, w.router_w, w.router_b)
@@ -273,7 +288,9 @@ def cases():
     for decoding in (8, 7, 4):
         rows = picks[:decoding]
         name = f"{decoding} rows" + (f" + {8 - decoding} idle" if decoding < 8 else "")
-        out.append((f"{name}, union {len({e for r in rows for e in r})} groups {ts.group_counts(rows)}", rows, decoding))
+        out.append(
+            (f"{name}, union {len({e for r in rows for e in r})} groups {ts.group_counts(rows)}", rows, decoding)
+        )
     return out
 
 
@@ -486,3 +503,44 @@ def test_chips(mesh_device, opt):
     )
     analyse(singles, mlp.topo.root, f"{label} single")
     analyse(bursts, mlp.topo.root, f"{label} burst")
+
+
+@galaxy
+def test_cores(mesh_device):
+    """Mock only, a listing: the core roles of the root, a head and another chip on the worker grid, the free cores,
+    the DRAM banks' anchor cores of the placement."""
+    if not is_mock():
+        pytest.skip("the mock: a listing")
+    from models.experimental.hy4_preview.fused.moe.program import bank_anchors
+
+    mlp, _ = build(mesh_device, os.environ.get("HY4_G50_CORES_OPT", "base"))
+    gx, gy = mlp.t.grid
+    logger.info(f"HY4_G50 cores: grid {gx} x {gy}; bank anchors {[(a.x, a.y) for a in bank_anchors(mesh_device)]}")
+    for name, coord in (("root", (0, 0)), ("head", (1, 0)), ("other", (0, 1))):
+        op = mlp.op_root if name == "root" else mlp.op
+        mark = {}
+        put = lambda cores, ch: mark.update({(c.x, c.y) if hasattr(c, "x") else tuple(c): ch for c in cores})
+        put(op.g_kernel_cores, "g")
+        put(op.all_g, "G")
+        put(op.d_kernel_cores, "d")
+        put(op.all_d, "D")
+        put(op.fin, "F")
+        put(op.r_cores, "R")
+        put([op.hub], "H")
+        put([mlp.t.sender_core(coord)], "S")
+        if mlp.topo.is_head(coord):
+            put(mlp.t.reduce_cores(coord), "+")
+        if name == "root":
+            put(mlp.site.cores, "s")
+        rows = " / ".join("".join(mark.get((x, y), ".") for x in range(gx)) for y in range(gy))
+        free = [(x, y) for y in range(gy) for x in range(gx) if (x, y) not in mark]
+        logger.info(
+            f"HY4_G50 cores {name} chip (rows y = 0.. of x = 0..; G gate|up, g idle gate|up, D down, d idle down, F "
+            f"finisher, R router, H hub, S sender, + reduce, s site): {rows}; free {free}"
+        )
+
+
+@galaxy
+def test_dump(mesh_device):
+    """After a launch that did not end (the same job, no -x): what it left in L1 (moe/tests/l1_dump.py)."""
+    l1_dump.run_dump(mesh_device)

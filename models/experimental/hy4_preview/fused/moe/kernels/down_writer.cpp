@@ -51,7 +51,9 @@ void kernel_main() {
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta_l1 + hy4moe::META_CTR_ACT);
 
     uint32_t U = 0;
+    HY4_MARK(0, 0xE001);  // waiting for the release
     const bool released = hy4moe::wait_release();
+    HY4_MARK(0, 0xE002 | (static_cast<uint32_t>(released) << 16));
     if (released) {
         U = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(meta_l1)[0];
         if (U > hy4moe::MAX_SLOTS || idle) {
@@ -105,6 +107,7 @@ void kernel_main() {
 #endif
         }
         cb_push_back(cb_act, P);
+        HY4_MARK(1, i + 1);  // slots whose activation tiles were handed to compute
 #ifdef HY4_TIMING
         if (i == 0) {
             t_first = hy4moe::now();
@@ -136,6 +139,7 @@ void kernel_main() {
     }
     const uint64_t out_noc = get_noc_addr(hub_x, hub_y, out_addr + col0 * hy4moe::ROW_TILE_BYTES);
     uint32_t src = get_write_ptr(cb_out);
+    HY4_MARK(0, 0xE003);  // waiting for the output tiles
     if (U > 0) {
         cb_wait_front(cb_out, cols);
         src = get_read_ptr(cb_out);
@@ -172,4 +176,5 @@ void kernel_main() {
             send_failed ? 3 : (released ? 2 : 1),
             meta_l1 + hy4moe::META_SCRATCH);
     }
+    HY4_MARK(0, 0xE0FF);  // ended
 }

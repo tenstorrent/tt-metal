@@ -55,19 +55,24 @@ static inline void hy4_mlp_released() { hy4l::stamp(2); }
 void kernel_main() {
     constexpr uint32_t base = hy4_mlp_base;
     hy4l::stamp(0);
+    HY4_MARK(2, 0x1000);  // waiting for x
     volatile tt_l1_ptr uint32_t* runs = hy4l::word(hy4l::W_RUNS);
     runs[0] = runs[0] + 1;
     if (hy4l::wait_word(hy4l::W_X, 1, hy4l::ST_X)) {
         hy4l::take_word(hy4l::W_X, 1);
     }
     hy4l::stamp(1);
+    HY4_MARK(2, 0x1001);  // x arrived (or the wait ran out): the MoE hub's part
     hy4_moe_hub_main();
+    HY4_MARK(2, 0x1002);  // waiting for the down cores
 #ifndef FIN_RELAY_HUB
     hy4l::stamp(2);
 #endif
     hy4l::wait_address(hy4moe::sem(hy4moe::SEM_OUT), get_arg_val<uint32_t>(base), hy4l::ST_OUT);
     hy4l::stamp(3);
+    HY4_MARK(2, 0x1003);  // handing the partial on
     hy4l::feed_reduce(base + 2, get_arg_val<uint32_t>(base + 1));
+    HY4_MARK(2, 0x10FF);  // ended
     volatile tt_l1_ptr uint32_t* fed = hy4l::word(hy4l::W_FED);
     fed[0] = fed[0] + 1;
     hy4l::stamp(4);

@@ -466,7 +466,9 @@ class RoutedExperts:
         # "stream_stamps" (with router_stamps, not router_cut2): the router cores' reader leaves its clock when its
         # last block is pushed and when compute has taken every block (read_stream_steps).
         # "late_x" (test only): the hub sends x 60 us after its start, as in the layer program.
-        assert set(probes) <= {"fin_prof", "router_noread", "events", "router_stamps", "no_start", "end_marks", "stream_stamps", "late_x"}, probes
+        # "trail": every data-movement RISC leaves where it is in 16 words of its core (self.trail, read_trail; HY4_MARK
+        # in the kernels): for a dump of L1 after a launch that did not end.
+        assert set(probes) <= {"fin_prof", "router_noread", "events", "router_stamps", "no_start", "end_marks", "stream_stamps", "late_x", "trail"}, probes
         assert "stream_stamps" not in probes or ("router_stamps" in probes and not router_cut2)
         self.probes = tuple(probes)
         self.bias_correction = bias_correction
@@ -571,6 +573,19 @@ class RoutedExperts:
                     ttnn.ShardSpec(self.grid_crs, [1, EVENT_WORDS], ttnn.ShardOrientation.ROW_MAJOR),
                 ),
             )
+        if "trail" in self.probes:
+            self.trail = ttnn.from_torch(
+                torch.zeros(n_cores, 16, dtype=torch.int32),
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=device,
+                memory_config=ttnn.MemoryConfig(
+                    ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+                    ttnn.BufferType.L1,
+                    ttnn.ShardSpec(self.grid_crs, [1, 16], ttnn.ShardOrientation.ROW_MAJOR),
+                ),
+            )
+            self.defines.append(("HY4_TRAIL", f"{self.trail.buffer_address()}u"))
         self._core_words_key = None
         self.w_router = None
 
@@ -678,6 +693,8 @@ class RoutedExperts:
         io = [t for t in io if isinstance(t, ttnn.Tensor)]  # (hub buffers given as bare addresses are not tensors)
         if "events" in self.probes:
             io.append(self.events)
+        if "trail" in self.probes:
+            io.append(self.trail)
         if self.router_rows:
             io.append(self.rowbuf)
         if not self.router:

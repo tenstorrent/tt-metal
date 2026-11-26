@@ -1,0 +1,84 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""The MLP half's two cross-chip steps alone (tests/test_transport.py: broadcast X1', reduce X6, nothing between
+them) with 4 and with 8 reduce cores a head (layer_mlp/program.py REDUCE_SETS), in one job.
+
+    HY4_MOCK=1 pytest <this file>
+    TT_METAL_OPERATION_TIMEOUT_SECONDS=15 pytest <this file> -x -k "exact and r8 and row"      (4 chips of a mesh row)
+    ... -k "exact and r8 and col", -k "exact and r8 and galaxy"
+    pytest <this file> -x -k latency
+
+exact: test_transport.py's check (x bit-equal on every chip, F the exact sum of the partials, every word at rest),
+three rounds. latency: traced, 20 replays and one synchronize, 1 and 8 calls per trace, and the root's stage stamps.
+Log lines start with HY4_G50 (the check's own with HY4_MK8)."""
+
+import pytest
+from loguru import logger
+
+import ttnn
+from models.experimental.hy4_preview.fused.common import tracing
+from models.experimental.hy4_preview.fused.layer_common import transport as tp
+from models.experimental.hy4_preview.fused.layer_mlp.program import REDUCE_SETS
+from models.experimental.hy4_preview.fused.layer_mlp.tests import test_transport as tt
+
+galaxy = tt.galaxy
+
+
+def setup(mesh_device, cores, rung, timing=False):
+    tt.REDUCE, tt.ROOT_REDUCE = REDUCE_SETS[cores]
+    return tt.Setup(mesh_device, rung, timing=timing)
+
+
+@galaxy
+@pytest.mark.parametrize("rung", ["row", "col", "galaxy"])
+@pytest.mark.parametrize("cores", [4, 8], ids=["r4", "r8"])
+def test_exact(mesh_device, cores, rung):
+    if tp.is_mock() and tt.RUNGS[rung] is not None:
+        pytest.skip("the mock runs whole-mesh programs only")
+    s = setup(mesh_device, cores, rung)
+    if tp.is_mock():
+        s.run()
+        return
+    for round_ in range(3):
+        x, partial = s.set(100 * round_ + cores)
+        s.run()
+        ttnn.synchronize_device(mesh_device)
+        s.check(x, partial, f"{cores} reduce cores {rung} round {round_}")
+
+
+@galaxy
+@pytest.mark.parametrize("cores", [4, 8], ids=["r4", "r8"])
+def test_latency(mesh_device, cores):
+    rung = "galaxy"
+    if tp.is_mock():
+        setup(mesh_device, cores, rung, timing=True).run()
+        return
+    out = {}
+    for timing in (False, True):
+        s = setup(mesh_device, cores, rung, timing=timing)
+        x, partial = s.set(7)
+        s.run()
+        ttnn.synchronize_device(mesh_device)
+        s.check(x, partial, f"{cores} reduce cores before the trace")
+        for calls in (1, 8):
+            out[(timing, calls)] = tracing.traced_ms(mesh_device, s.run, calls=calls)["replay_ms"] * 1e3
+        s.check(x, partial, f"{cores} reduce cores after the traces")
+        if timing:
+            hub = s.t.stamps(lambda c: tt.HUB)[s.topo.root]
+            reds = [
+                s.t.stamps(lambda c, k=k: s.t.reduce_cores(c)[k] if c == s.topo.root else None)[s.topo.root]
+                for k in range(cores)
+            ]
+            x_sent = tt.us(hub[1] - hub[0])
+            stage = lambda i: [round(tt.us(r[i] - r[0]), 1) for r in reds]
+            logger.info(
+                f"HY4_G50 xfer {cores} reduce cores, 8x4: {out[(False, 8)]:.1f} us per call with 8 calls per trace, "
+                f"{out[(False, 1)]:.1f} as a trace of its own (stamped build {out[(True, 8)]:.1f} / {out[(True, 1)]:.1f}); "
+                f"X1' sent and the root's own copy counted {x_sent:.1f}; per root reduce core, us from its start: stage 1 "
+                f"landed {stage(1)}, stage 2 landed {stage(2)}, F written {stage(3)}; X6 from the root's x to F "
+                f"{max(stage(3)) - x_sent:.1f}"
+            )
+        for t in (s.source, s.partial, s.f, s.t.x):
+            ttnn.deallocate(t)
+        s.t.release()

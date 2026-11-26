@@ -53,7 +53,9 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* ctl = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_ctl));
 
     uint32_t U = 0;
+    HY4_MARK(0, 0xD001);  // waiting for the release
     const bool released = hy4moe::wait_release();
+    HY4_MARK(0, 0xD002 | (static_cast<uint32_t>(released) << 16));
     if (released) {
         U = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(meta_l1)[0];
         if (U > hy4moe::MAX_SLOTS) {
@@ -102,6 +104,7 @@ void kernel_main() {
         const uint32_t entry = ((slot / NF) * P + p) * S + q;
         const uint32_t fx = kernel_compile_time_args[fin_ct + 2 * f];
         const uint32_t fy = kernel_compile_time_args[fin_ct + 2 * f + 1];
+        HY4_MARK(1, v);  // the item whose partial sums it waits for
         cb_wait_front(cb_out, 2);
 #if defined(HY4_EVENTS) && defined(HY4_TIMING)
         const uint32_t ev_packed = hy4moe::now() - t0;
@@ -131,6 +134,7 @@ void kernel_main() {
         }
 #endif
     }
+    HY4_MARK(0, 0xD003);  // every item handed over
     send_failed = !hy4moe::atomics_flushed() || send_failed;
 #ifdef HY4_TIMING
     hy4moe::report_timing(hub_x, hub_y, status_addr, t_first - t0, hy4moe::now() - t0, meta_l1 + hy4moe::META_SCRATCH);
@@ -138,4 +142,5 @@ void kernel_main() {
     if (send_failed) {
         hy4moe::report(hub_x, hub_y, status_addr, hy4moe::ST_GATE_UP, 3, meta_l1 + hy4moe::META_SCRATCH);
     }
+    HY4_MARK(0, 0xD0FF);  // ended
 }

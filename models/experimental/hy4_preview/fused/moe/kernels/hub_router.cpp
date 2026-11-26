@@ -116,6 +116,7 @@ void kernel_main() {
         }
     }
 #endif
+    HY4_MARK(0, 0xA001);  // sending x
     // 1. x to every core; the router cores start
     // Every NOC wait is bounded: a hub that cannot send says so in the status words and ends; the other cores then
     // give up on their own bounded waits.
@@ -149,6 +150,7 @@ void kernel_main() {
         }
     }
 #endif
+    HY4_MARK(0, 0xA002);  // waiting for the router cores
     // 2. the scores
     volatile tt_l1_ptr uint32_t* delivered =
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(hy4moe::SEM_SCORES));
@@ -164,6 +166,7 @@ void kernel_main() {
     [[maybe_unused]] const int32_t* bias = reinterpret_cast<const int32_t*>(bias_addr);
     volatile tt_l1_ptr uint16_t* picks = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(picks_addr);
 
+    HY4_MARK(0, 0xA003);  // the router cores are in: union
     // 3. per row: top-K by score + bias (Q30), weights
 #ifdef HY4_ROW_MASK
     // The rows that decode in this pass: the set bits of a host-written word of this core's L1 (program.py row_mask).
@@ -304,6 +307,7 @@ void kernel_main() {
     meta16[0] = static_cast<uint16_t>(U);
     meta16[hy4moe::META_N_PLAIN / 2] = static_cast<uint16_t>(n_plain);
 
+    HY4_MARK(0, 0xA004 | (U << 16));  // sending the meta page and the release
     // 5. the meta page to every core, then the release
     if (!hy4moe::grid_mcast_write(meta_l1, mc_x0, mc_y0, mc_x1, mc_y1, meta_l1, hy4moe::META_BYTES, mc_dests)) {
         failed = 2;
@@ -315,6 +319,7 @@ void kernel_main() {
         failed = 4;
     }
     status[hy4moe::ST_HUB] = failed;
+    HY4_MARK(0, 0xA005 | (failed << 16));  // released
 #ifdef FIN_RELAY_HUB
     // (program.py fin_count="relay") this core forwards the finishers' activation tiles: kernels/fin_relay.hpp
 #ifdef HY4_HUB_RELEASED_HOOK
@@ -347,4 +352,5 @@ void kernel_main() {
     status[hy4moe::ST_HUB_TIMING + 2] = hy4moe::now() - t0;
 #endif
 #endif
+    HY4_MARK(0, 0xA0FF);  // the MoE hub's part ended
 }

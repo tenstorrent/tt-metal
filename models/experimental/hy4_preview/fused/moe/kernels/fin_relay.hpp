@@ -122,6 +122,7 @@ inline bool relay_activations(
             done += have - fwd[f];
             fwd[f] = have;
             spins = 0;
+            HY4_MARK(1, done | (total << 16));  // tiles forwarded | expected
         }
     }
 #ifdef HY4_TIMING

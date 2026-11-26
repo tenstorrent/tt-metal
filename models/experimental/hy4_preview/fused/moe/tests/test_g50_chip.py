@@ -24,6 +24,7 @@ from loguru import logger
 import ttnn
 from models.experimental.hy4_preview.fused.moe import layout as L
 from models.experimental.hy4_preview.fused.moe.program import MOCK, ROW_IDLE, RoutedExperts
+from models.experimental.hy4_preview.fused.moe.tests import l1_dump
 from models.experimental.hy4_preview.fused.moe.tests.test_group_chip import COUNT, E, SHARE, crafted_x
 from models.experimental.hy4_preview.fused.moe.tests.test_routed import ROUNDED_PCC, check, random_share_weights
 
@@ -92,6 +93,8 @@ def test_chip(device, opt, case, plain):
     r_scores, r_ids, _ = L.route_golden(x, weight, bias)
     cut = r_scores.topk(8, dim=-1).values[:, -1]
     label = f"chip {opt} {case} plain {plain}"
+    if "trail" in op.probes and not MOCK:
+        l1_dump.leave(f"chip_{opt}_{case}_{plain}", op, op.placement.grid)
     for launch in range(LAUNCHES):
         mask = MASK if op.row_mask and launch >= LAUNCHES // 2 else (1 << L.ROWS) - 1
         if op.row_mask:
@@ -135,3 +138,8 @@ def test_chip(device, opt, case, plain):
         check(f"{label} launch {launch} vs golden with BFP4-rounded weights", rounded, out, ROUNDED_PCC)
     if not MOCK and os.environ.get("HY4_TIMING_WORDS"):
         logger.info(f"HY4_G50 {label}: timing {op.read_timing()}")
+
+
+def test_dump(device):
+    """After a launch that did not end (the same job, no -x): what it left in L1 (tests/l1_dump.py)."""
+    l1_dump.run_dump(device)

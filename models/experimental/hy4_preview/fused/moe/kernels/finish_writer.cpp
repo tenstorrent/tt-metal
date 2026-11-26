@@ -117,7 +117,9 @@ void kernel_main() {
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta_l1 + hy4moe::META_CTR_PART);
 
     uint32_t U = 0;
+    HY4_MARK(0, 0xF001);  // waiting for the release
     const bool released = hy4moe::wait_release();
+    HY4_MARK(0, 0xF002 | (static_cast<uint32_t>(released) << 16));
     if (released) {
         U = meta16[0];
         if (U > hy4moe::MAX_SLOTS) {
@@ -297,6 +299,7 @@ void kernel_main() {
 #endif  // FIN_RELAY
 #endif
             cb_pop_front(cb_act_out, k * P);
+            HY4_MARK(1, (sent + k * P) | (n_units << 16));  // units sent | units of this core
 #ifdef HY4_FIN_PROF_ON
             ++prof_batches;
             prof_largest = k > prof_largest ? k : prof_largest;
@@ -367,4 +370,5 @@ void kernel_main() {
             send_failed ? 3 : (released ? 2 : 1),
             meta_l1 + hy4moe::META_SCRATCH);
     }
+    HY4_MARK(0, 0xF0FF);  // ended
 }

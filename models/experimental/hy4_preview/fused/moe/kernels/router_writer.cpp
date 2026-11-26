@@ -39,7 +39,9 @@ void kernel_main() {
 
     volatile tt_l1_ptr uint32_t* ctl = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_ctl));
     volatile tt_l1_ptr uint32_t* start = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(hy4moe::SEM_X));
+    HY4_MARK(0, 0xB001);  // waiting for x
     const uint32_t released = hy4moe::wait_ge(start, 1) ? 1 : 0;
+    HY4_MARK(0, 0xB002 | (released << 16));  // x seen (or given up)
     if (released) {
         start[0] = 0;  // seen: cleared for the next launch
     }
@@ -82,11 +84,14 @@ void kernel_main() {
         cb_push_back(cb_x, x_tiles);  // written by the hub's multicast
         // the bias of this column's 32 experts, from the hub's table while compute runs
         noc_async_read(get_noc_addr(hub_x, hub_y, bias_addr + column * 128), scratch + 16, 128);
+        HY4_MARK(0, 0xB003);  // waiting for the score tile
         cb_wait_front(cb_out, 1);
+        HY4_MARK(0, 0xB004);  // the score tile is there; waiting for the bias
 #if defined(HY4_TIMING) && defined(ROUTER_STAMPS)
         t_scores = hy4moe::now();
 #endif
         noc_async_read_barrier();
+        HY4_MARK(0, 0xB005);  // cutting
         invalidate_l1_cache();
         const int32_t* bias = reinterpret_cast<const int32_t*>(scratch + 16);
         const uint32_t* tile = reinterpret_cast<const uint32_t*>(get_read_ptr(cb_out));
@@ -150,6 +155,7 @@ void kernel_main() {
 #if defined(HY4_TIMING) && defined(ROUTER_STAMPS)
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(13))[0] = hy4moe::now() - t0;
 #endif
+        HY4_MARK(0, 0xB006);  // lists cut and sent; waiting for the other columns' lists
         // 2. the other columns' lists of this core's row (bounded: a list that never comes leaves what the slot
         //    held, valid candidates of an earlier launch or zeros, and a code in the status words)
         bool all = false;
@@ -167,6 +173,7 @@ void kernel_main() {
 #if defined(HY4_TIMING) && defined(ROUTER_STAMPS)
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(14))[0] = hy4moe::now() - t0;
 #endif
+        HY4_MARK(0, 0xB007 | (static_cast<uint32_t>(all) << 16));  // merging
         // 3. the merge in column order (ties to the lower id), the weights, the row's result to the hub
         hy4moe::Candidate best[K];
         for (uint32_t j = 0; j < K; ++j) {
@@ -280,11 +287,13 @@ void kernel_main() {
         hy4moe::report(hub_x, hub_y, get_compile_time_arg_val(11), hy4moe::ST_ROUTER, 7, get_write_ptr(cb_ctl));
     }
 #endif
+    HY4_MARK(0, 0xB008);  // counting itself on the hub
     // counted either way: the hub does not wait for a core that gave up
     if (hy4moe::atomic_buf_free()) {
         noc_semaphore_inc(get_noc_addr(hub_x, hub_y, hy4moe::sem(hy4moe::SEM_SCORES)), 1);
         hy4moe::atomics_flushed();
     }
+    HY4_MARK(0, 0xB0FF);  // ended
 #if defined(HY4_TIMING) && defined(ROUTER_STAMPS)
     hy4moe::report_timing(
         hub_x, hub_y, get_compile_time_arg_val(11), t_scores - t0, hy4moe::now() - t0, get_write_ptr(cb_ctl));
