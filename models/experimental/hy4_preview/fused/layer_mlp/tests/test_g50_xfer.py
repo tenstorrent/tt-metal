@@ -13,21 +13,32 @@ exact: test_transport.py's check (x bit-equal on every chip, F the exact sum of 
 three rounds. latency: traced, 20 replays and one synchronize, 1 and 8 calls per trace, and the root's stage stamps.
 Log lines start with HY4_G50 (the check's own with HY4_MK8)."""
 
+import os
+
 import pytest
 from loguru import logger
 
 import ttnn
 from models.experimental.hy4_preview.fused.common import tracing
 from models.experimental.hy4_preview.fused.layer_common import transport as tp
-from models.experimental.hy4_preview.fused.layer_mlp.program import REDUCE_SETS
+from models.experimental.hy4_preview.fused.layer_mlp.program import REDUCE16, REDUCE_SETS
 from models.experimental.hy4_preview.fused.layer_mlp.tests import test_transport as tt
 
 galaxy = tt.galaxy
 
 
+# HY4_XFER_ROWS=16: the payload of a 16-row pass (196,608 B; REDUCE16 on the heads). HY4_XFER_PAIR_SUM=1: the reduce
+# cores sum two slots at a time through the FPU (layer_common Transport(pair_sum=True)).
+ROWS = int(os.environ.get("HY4_XFER_ROWS", "8"))
+PAIR_SUM = os.environ.get("HY4_XFER_PAIR_SUM", "0") == "1"
+
+
 def setup(mesh_device, cores, rung, timing=False):
     tt.REDUCE, tt.ROOT_REDUCE = REDUCE_SETS[cores]
-    return tt.Setup(mesh_device, rung, timing=timing)
+    if ROWS == 16:
+        assert cores == 8
+        tt.REDUCE = list(REDUCE16)
+    return tt.Setup(mesh_device, rung, timing=timing, payload=tt.PAYLOAD * ROWS // 8, pair_sum=PAIR_SUM)
 
 
 @galaxy
@@ -73,7 +84,7 @@ def test_latency(mesh_device, cores):
             x_sent = tt.us(hub[1] - hub[0])
             stage = lambda i: [round(tt.us(r[i] - r[0]), 1) for r in reds]
             logger.info(
-                f"HY4_G50 xfer {cores} reduce cores, 8x4: {out[(False, 8)]:.1f} us per call with 8 calls per trace, "
+                f"HY4_G50 xfer {cores} reduce cores, {ROWS} rows, pair_sum {PAIR_SUM}, 8x4: {out[(False, 8)]:.1f} us per call with 8 calls per trace, "
                 f"{out[(False, 1)]:.1f} as a trace of its own (stamped build {out[(True, 8)]:.1f} / {out[(True, 1)]:.1f}); "
                 f"X1' sent and the root's own copy counted {x_sent:.1f}; per root reduce core, us from its start: stage 1 "
                 f"landed {stage(1)}, stage 2 landed {stage(2)}, F written {stage(3)}; X6 from the root's x to F "

@@ -404,6 +404,7 @@ class RoutedExperts:
         role_buffers=None,
         relocate=None,
         tensors_from=None,
+        out_split=False,
     ):
         """router: the hub runs the router on the chip (8 router cores, one per 32 experts; set_router gives it the
         weights) instead of taking the routing result from the host. expert_base / expert_count: the chip's own
@@ -448,6 +449,12 @@ class RoutedExperts:
         assert rows == ROWS or self.role_buffers, "16 rows: the large buffers per role"
         assert not self.role_buffers or (fin_count == "relay" and mode == "rect"), "role_buffers: relay, mode rect"
         assert rows == ROWS or (fidelity != "custom_mm" and router and router_scan), "16 rows: hifi_mm16, router_scan"
+        # out_split (16 rows): the output buffer holds two 8-row payloads (rows 0..7, then rows 8..15, each as
+        # [8, 32] row tiles) instead of 192 [16, 32] tiles: a down core writes each tile's four half faces to their
+        # places (kernels/down_writer.cpp HY4_OUT_SPLIT). The same bytes in another order, for a consumer that takes
+        # the two row blocks apart (the layer program's two sites).
+        assert not out_split or rows == ROWS16, "out_split: 16 rows"
+        self.out_split = bool(out_split)
         # One program for many layers (fused/model). stream_rt: every stream reader takes its stream's address as a
         # common runtime argument of the launch (the gate|up, down and router streams given to descriptor() / held
         # in w_router) instead of from its sync words. bias_rt: the hub takes the router's bias as runtime arguments
@@ -905,7 +912,10 @@ class RoutedExperts:
         writer_ct += [out_addr, status_addr, COLS_PER_BANK]
         kernels += [
             kernel("stream_reader.cpp", d_crs, reader_ct, [], reader_cfg, stream=w_down),
-            kernel("down_writer.cpp", d_crs, writer_ct, [], writer_cfg, self._probe_defines()),
+            kernel(
+                "down_writer.cpp", d_crs, writer_ct, [], writer_cfg,
+                self._probe_defines() + ([("HY4_OUT_SPLIT", "1")] if self.out_split else []),
+            ),  # fmt: skip
             kernel(down_compute, d_crs, [CB_ACT, CB_W, CB_OUT, P, self.cols, NF, SL], [], compute_cfg, fid_defines),
         ]
         program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
@@ -1167,9 +1177,18 @@ class RoutedExperts:
         a gate|up / finisher / down / router core, 5: the hub could not send; 0 when none)."""
         from .layout import from_row_tiles
 
-        out = from_row_tiles(ttnn.to_torch(self.out).float(), self.n_rows)
+        out = self.out_rows(ttnn.to_torch(self.out).float())
         status = ttnn.to_torch(self.status).flatten().tolist()
         return out, [int(v) & 0xFFFFFFFF for v in status]
+
+    def out_rows(self, tiles):
+        """The output buffer's bytes as BF16 values (any shape) -> [rows, 6144]."""
+        from .layout import from_row_tiles
+
+        if not self.out_split:
+            return from_row_tiles(tiles.reshape(K_TILES, -1), self.n_rows)
+        a, b = tiles.reshape(2, K_TILES, -1)  # two 8-row payloads of [8, 32] row tiles
+        return torch.cat((from_row_tiles(a, ROWS), from_row_tiles(b, ROWS)))
 
     def read_timing(self):
         """With the HY4_TIMING define: per role, each core's (logical x, y, cycles from the release to its first

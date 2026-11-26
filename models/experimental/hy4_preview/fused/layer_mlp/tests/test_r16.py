@@ -131,14 +131,17 @@ def test_mock(mesh_device, form):
     view = ttnn.get_memory_view(mesh_device, ttnn.BufferType.L1)
     logger.info(
         f"HY4_R16 mock {form}: L1 tensors of the 16-row half alone {mlp.l1_bytes()} B of {view.total_bytes_per_bank} "
-        f"(arena {mlp._arena_bytes})"
+        f"(arena {mlp._arena_bytes}); out_split {mlp.out_split}"
     )
-    mlp.run()
+    for post in (False, True) if mlp.out_split else (False,):
+        mlp.run(post=post)
+    if mlp.out_split:
+        mlp.run_post()
     mlp.set_rows(MASKS[0])
     total = ttnn.get_memory_view(mesh_device, ttnn.BufferType.L1).total_bytes_per_bank
     held = mlp.l1_bytes()
     for name, coord in (("root", (0, 0)), ("head", (1, 0)), ("other", (0, 1)), ("other, shared group", (0, 3))):
-        desc, _ = mlp._chip_program(coord, post=False)
+        desc, _ = mlp._chip_program(coord, post=mlp.out_split)
         rows = audit.cb_audit(desc)
         op = mlp.op_root if name == "root" else mlp.op
         feeds = sum(
@@ -194,6 +197,8 @@ def test_mock(mesh_device, form):
 
 
 def step(mlp, w, hf, rows, label, masks=()):
+    """One step of the 16-row program on golden rows, checked; with the split output also the post-mix of its F
+    (each site's own, as the next program's leading pass does it)."""
     mlp.set_rows((1 << mlp.rows) - 1)
     mlp.set_streams(hf["streams_mid"][rows].float())
     g50.run_checked(mlp, label)
@@ -201,7 +206,10 @@ def step(mlp, w, hf, rows, label, masks=()):
         g50.masked_step(mlp, mask, label)
     if masks:
         g50.run_checked(mlp, label + " again with every row")
-    return check_step(mlp, w, hf, rows, label, post=False, full=mlp.topo.whole_mesh)
+    if mlp.out_split:
+        mlp.run_post()
+        ttnn.synchronize_device(mlp.mesh)
+    return check_step(mlp, w, hf, rows, label, post=mlp.out_split, full=mlp.topo.whole_mesh)
 
 
 @galaxy
@@ -372,13 +380,13 @@ def test_latency(mesh_device, prog, timing):
         pytest.skip("needs the board")
     mlp, _ = build(mesh_device, timing=timing, **PROGRAMS[prog])
     rows = mlp.rows
-    posts = [False] if rows == ROWS16 else [False, True]  # (the leading post-mix is not built at 16 rows)
+    posts = [False, True] if rows == L.ROWS or mlp.out_split else [False]
     table = {}
     for name, picks in latency_cases(prog):
         n = len(picks)
         mlp.set_streams(crafted_streams(picks, rows))
-        if rows == L.ROWS:
-            mlp.set_f(torch.zeros(L.ROWS, HIDDEN))
+        if rows == L.ROWS or mlp.out_split:
+            mlp.set_f(torch.zeros(rows, HIDDEN))
         mlp.set_rows((1 << n) - 1)
         for post in posts:
             label = f"latency {prog} {name}" + (" (with the leading post-mix)" if post else "")
