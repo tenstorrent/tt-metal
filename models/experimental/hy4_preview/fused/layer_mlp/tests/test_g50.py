@@ -184,12 +184,13 @@ def masked_step(mlp, mask, label):
     decoding: the decoding rows' picks and F rows as before, the masked rows' picks ROW_IDLE and their F rows zero."""
     ids0, w0, _, _ = read_picks(mlp)
     f0 = mlp.read_root()["f"]
+    n_rows = getattr(mlp, "rows", L.ROWS)  # (8, or 16: MlpLayer(rows=16))
     mlp.set_rows(mask)
     run_checked(mlp, f"{label} mask {mask:#04x}")
     ids, w, same, n = read_picks(mlp)
     f = mlp.read_root()["f"]
-    active = [r for r in range(L.ROWS) if (mask >> r) & 1]
-    idle = [r for r in range(L.ROWS) if not (mask >> r) & 1]
+    active = [r for r in range(n_rows) if (mask >> r) & 1]
+    idle = [r for r in range(n_rows) if not (mask >> r) & 1]
     failed = []
     if same != n:
         failed.append(f"picks identical on {same} of {n} chips")
@@ -212,7 +213,7 @@ def masked_step(mlp, mask, label):
         failed.append(f"a masked row of F is not zero ({idle_max})")
     if active and pcc(f0[active], f[active]) < 0.99999:
         failed.append("the decoding rows of F moved")
-    mlp.set_rows((1 << L.ROWS) - 1)
+    mlp.set_rows((1 << n_rows) - 1)
     assert not failed, f"{label} mask {mask:#04x}: " + "; ".join(failed)
 
 

@@ -53,7 +53,8 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* ctl = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_ctl));
 
     uint32_t U = 0;
-    HY4_MARK(0, 0xD001);  // waiting for the release
+    HY4_MARK(3, get_write_ptr(cb_x));  // (program.py role_buffers: every role's large buffer starts at one address)
+    HY4_MARK(0, 0xD001);               // waiting for the release
     const bool released = hy4moe::wait_release();
     HY4_MARK(0, 0xD002 | (static_cast<uint32_t>(released) << 16));
     if (released) {

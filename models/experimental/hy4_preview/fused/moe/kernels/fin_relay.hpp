@@ -92,9 +92,30 @@ inline bool relay_activations(
 #endif
             const uint32_t tiles = act_l1 + (f * SL * P + fwd[f]) * ROW_TILE_BYTES;
             const uint32_t bytes = (have - fwd[f]) * ROW_TILE_BYTES;
+#ifdef FIN_RELAY_RECTS
+            // (program.py role_buffers) The activation buffer exists on the down cores' rectangles and on this core
+            // only: the tiles, and below the counter's value, go to each rectangle in turn instead of to the grid
+            // (compile-time arguments from FIN_RELAY_RECT_ARG: NoC x0, y0, x1, y1 and the cores of each). A down core
+            // gets the tiles and then the counter over the same rectangle from this core's one command buffer.
+            for (uint32_t rect = 0; rect < FIN_RELAY_RECTS; ++rect) {
+                const uint32_t a = FIN_RELAY_RECT_ARG + 5 * rect;
+                if (!grid_mcast_write(
+                        tiles,
+                        kernel_compile_time_args[a],
+                        kernel_compile_time_args[a + 1],
+                        kernel_compile_time_args[a + 2],
+                        kernel_compile_time_args[a + 3],
+                        tiles,
+                        bytes,
+                        kernel_compile_time_args[a + 4])) {
+                    return false;
+                }
+            }
+#else
             if (!grid_mcast_write(tiles, x0, y0, x1, y1, tiles, bytes, dests)) {
                 return false;
             }
+#endif
 #ifdef HY4_EVENTS
             if (f < 16) {
                 ev[f] = ev[f] + bytes / ROW_TILE_BYTES;
@@ -108,7 +129,26 @@ inline bool relay_activations(
             const uint32_t counter = meta_l1 + META_CTR_ACT + 4 * f;
             const uint32_t stage = relay_stage(meta_l1, counter);
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(stage)[0] = have;
+#ifdef FIN_RELAY_RECTS
+            for (uint32_t rect = 0; rect < FIN_RELAY_RECTS; ++rect) {  // (the same value to every rectangle)
+                const uint32_t a = FIN_RELAY_RECT_ARG + 5 * rect;
+                if (!write_buf_free()) {
+                    return false;
+                }
+                noc_async_write_multicast_one_packet(
+                    stage,
+                    grid_mcast_addr(
+                        kernel_compile_time_args[a],
+                        kernel_compile_time_args[a + 1],
+                        kernel_compile_time_args[a + 2],
+                        kernel_compile_time_args[a + 3],
+                        counter),
+                    4,
+                    kernel_compile_time_args[a + 4]);
+            }
+#else
             noc_async_write_multicast_one_packet(stage, grid_mcast_addr(x0, y0, x1, y1, counter), 4, dests);
+#endif
             if (!write_buf_free()) {  // (the staging word is free for the next finisher)
                 return false;
             }

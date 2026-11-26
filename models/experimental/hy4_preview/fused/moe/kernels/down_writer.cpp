@@ -60,7 +60,8 @@ void kernel_main() {
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta_l1 + hy4moe::META_CTR_ACT);
 
     uint32_t U = 0;
-    HY4_MARK(0, 0xE001);  // waiting for the release
+    HY4_MARK(3, get_write_ptr(cb_act));  // (program.py role_buffers: every role's large buffer starts at one address)
+    HY4_MARK(0, 0xE001);                 // waiting for the release
     const bool released = hy4moe::wait_release();
     HY4_MARK(0, 0xE002 | (static_cast<uint32_t>(released) << 16));
     if (released) {

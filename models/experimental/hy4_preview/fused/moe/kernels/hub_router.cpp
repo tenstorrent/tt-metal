@@ -116,6 +116,7 @@ void kernel_main() {
         }
     }
 #endif
+    HY4_MARK(3, x_l1);    // (program.py role_buffers: every role's large buffer starts at one address)
     HY4_MARK(0, 0xA001);  // sending x
     // 1. x to every core; the router cores start
     // Every NOC wait is bounded: a hub that cannot send says so in the status words and ends; the other cores then

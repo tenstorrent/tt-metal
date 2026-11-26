@@ -139,6 +139,18 @@ MAX_PACKET = 16384
 GATE_UP_KB = 48  # K tiles per gate | up block: 96 tiles = 55296 B = 4 packets of 13824 B
 IDLE = 0xFFFF  # CFG_INDEX of a core that runs a role's kernels with no work (kernels/moe_common.hpp)
 ROWBUF_WORDS = (2 * ROWS * 112 + 64) // 4  # kernels/router_pick.hpp ROWBUF_BYTES
+ROWS16 = 2 * ROWS  # RoutedExperts(rows=16): [16, 32] row tiles, one pass of the weights for 16 token rows
+ROUTER_COLS = 8  # router cores (tile columns of the router's weight); 16 rows: core c finishes rows c and c + 8
+
+
+def rowbuf_words(rows):
+    """kernels/router_pick.hpp ROWBUF_BYTES / 4: 8 receive and 8 send slots, the row results' staging."""
+    return ROWBUF_WORDS if rows == ROWS else (2 * ROUTER_COLS * 112 + 128) // 4
+
+
+def meta_page(rows):
+    """kernels/moe_common.hpp META_PAGE_BYTES for ROWS = rows."""
+    return 2 * (128 + rows * MAX_SLOTS) + 4 * MAX_SLOTS + 4 * MAX_UNITS + 64
 SCAN_BYTES = 8 * ROW_TILE_F32 + 1024  # kernels/router_pick.hpp SCAN_BYTES
 EVENT_WORDS = 96  # probe "events": words per core (0..63 a core's own events, 64..79 counter_dump.cpp, 80.. down cores)
 ROW_IDLE = 0xFFFF  # row_mask: what the picks buffer holds as the ids of a row that does not decode (weights 0)
@@ -388,6 +400,10 @@ class RoutedExperts:
         router_scan=False,
         router_rows=False,
         router_cut2=False,
+        rows=ROWS,
+        role_buffers=None,
+        relocate=None,
+        tensors_from=None,
     ):
         """router: the hub runs the router on the chip (8 router cores, one per 32 experts; set_router gives it the
         weights) instead of taking the routing result from the host. expert_base / expert_count: the chip's own
@@ -404,6 +420,34 @@ class RoutedExperts:
         the same cores, buffers, streams, hand-overs, finishers and output layout."""
         assert fidelity == "custom_mm" or fidelity in FIDELITY, fidelity
         self.fidelity = fidelity
+        # rows: token rows of a pass, 8 (default: every kernel and buffer as it was) or 16: the row tile is [16, 32]
+        # (x, the partial sums, the activations, the output: twice the bytes each) and the three matmuls run through
+        # hifi_mm16 (fused/fidelity/kernels/hifi_mm.h: 8 MVMULs per K tile, output tile and pass on the same weight
+        # tile, a whole 32-row DEST slot per output tile, nothing to merge), so the weights are streamed ONCE for the
+        # 16 rows. The union is one list over the 16 rows; the row mask has 16 bits; router core c finishes rows c
+        # and c + 8 (router_scan). Needs role_buffers (the three large buffers do not fit as whole-grid buffers).
+        assert rows in (ROWS, ROWS16), rows
+        self.n_rows = rows  # (self.rows is the row mask's word, below)
+        self.row_tile, self.row_tile_f32 = 2 * TILE * rows, 4 * TILE * rows
+        # role_buffers: x, the activation buffer and the finishers' partial buffer each on the cores that read it
+        # instead of on the whole grid (default: on at 16 rows, off at 8: the buffers as they were). The three are
+        # declared right behind the two small whole-grid buffers on disjoint core sets that cover the grid, so the
+        # program's allocator gives all three the SAME address (tt_metal/impl/program/program_allocation_support.cpp
+        # allocate_dfb: a buffer starts at the highest end among its own core ranges):
+        #     the activation buffer   the down cores' rectangles (act_rects: the down columns of each side, working
+        #                             or not) and the hub (the relay's source)
+        #     the partial buffer      the finishers
+        #     x                       every other core (gate|up and router cores read it)
+        # A kernel that writes into another role's buffer takes that address from its OWN buffer's (gate|up writer:
+        # its x for the finishers' partial buffer; finisher: its partial buffer for the hub's activation buffer; hub:
+        # its activation buffer for x on the grid). The hub's multicast of x still covers the whole grid: on a down
+        # core or a finisher it lands in the first bytes of that core's own large buffer, before the release, when
+        # nothing of this launch is in it. Only the relay's multicasts of activation tiles and of their counters are
+        # confined, to the down rectangles (kernels/fin_relay.hpp FIN_RELAY_RECTS): needs fin_count="relay".
+        self.role_buffers = (rows != ROWS) if role_buffers is None else bool(role_buffers)
+        assert rows == ROWS or self.role_buffers, "16 rows: the large buffers per role"
+        assert not self.role_buffers or (fin_count == "relay" and mode == "rect"), "role_buffers: relay, mode rect"
+        assert rows == ROWS or (fidelity != "custom_mm" and router and router_scan), "16 rows: hifi_mm16, router_scan"
         # One program for many layers (fused/model). stream_rt: every stream reader takes its stream's address as a
         # common runtime argument of the launch (the gate|up, down and router streams given to descriptor() / held
         # in w_router) instead of from its sync words. bias_rt: the hub takes the router's bias as runtime arguments
@@ -464,7 +508,7 @@ class RoutedExperts:
         # router_rows (with router_candidates): the top 8 of row r is finished on router core r, the 8 rows at once,
         # instead of one after the other on the hub (kernels/router_writer.cpp ROUTER_ROWS, router_pick.hpp). The
         # merge and the weight arithmetic are the hub's, statement for statement: the same picks, order and weights.
-        assert not router_rows or (router and router_candidates and num_experts // TILE == ROWS), "router_rows: 8 router cores, 8 rows"
+        assert not router_rows or (router and router_candidates and num_experts // TILE == ROUTER_COLS), "router_rows: 8 router cores"
         self.router_rows = router_rows
         # router_cut2 (with router_rows): a router core's NCRISC, idle once the weights are in, cuts the upper half
         # of the rows while its BRISC cuts and sends the lower half (the cut of 256 candidates is 19 us on one RISC).
@@ -478,7 +522,7 @@ class RoutedExperts:
         # four columns (kernels/router_writer.cpp ROUTER_SCAN, stream_reader.cpp STREAM_THEN_SCAN, router_pick.hpp
         # scan_column): the same keys in the same order, so the same picks and weights, with about 30 insertions a
         # RISC in place of about 76 and no merge of 64 candidates.
-        assert not router_scan or (router_cut2 and ROWS == 8), "router_scan is a form of router_cut2"
+        assert not router_scan or router_cut2, "router_scan is a form of router_cut2"
         self.router_scan = bool(router_scan)
         # probes: measurement only. "fin_prof" (with the HY4_TIMING define): every finisher leaves where its time
         # went in its own sync words (read_fin_prof). "router_noread": the router cores' stream reader hands compute
@@ -537,6 +581,27 @@ class RoutedExperts:
             self.hub = pl.spare[0]
             self.fin = pl.spare[1 : 1 + finishers]
             self.r_cores = pl.spare[1 + finishers : 1 + finishers + n_router]
+        # relocate: {(x, y): (x2, y2) or None} over the rectangular placement (for a chip whose other kernels need
+        # cores of it: the layer program's root at 16 rows). A working core moves to an IDLE core of its role (which
+        # leaves the idle list); a core mapped to None, or an idle one named as a key, leaves the placement.
+        if relocate:
+            assert mode == "rect"
+            move = {tuple(k): (None if v is None else tuple(v)) for k, v in relocate.items()}
+            xy = lambda c: (c.x, c.y)
+            targets = {v for v in move.values() if v is not None}
+            idle = {xy(c) for c in pl.idle_gate_up + pl.idle_down}
+            assert targets <= idle and not (targets & set(move)), "relocate: onto idle cores of the role"
+            for b in pl.readers:
+                for i, c in enumerate(pl.readers[b]):
+                    if xy(c) in move:
+                        to = move[xy(c)]
+                        assert to is not None, f"relocate: working core {xy(c)} needs a target"
+                        kind = pl.idle_gate_up if i < self.G else pl.idle_down
+                        assert to in {xy(k) for k in kind}, f"relocate: {to} is not an idle core of {xy(c)}'s role"
+                        pl.readers[b][i] = ttnn.CoreCoord(*to)
+            gone = targets | set(move)
+            pl.idle_gate_up = [c for c in pl.idle_gate_up if xy(c) not in gone]
+            pl.idle_down = [c for c in pl.idle_down if xy(c) not in gone]
         self.g_cores = {b: pl.readers[b][: self.G] for b in self.banks}
         self.d_cores = {b: pl.readers[b][self.G :] for b in self.banks}
         self.all_g = [c for b in self.banks for c in self.g_cores[b]]
@@ -544,6 +609,18 @@ class RoutedExperts:
         # the cores that run a role's kernels: the working ones and the idle ones that complete the rectangles
         self.g_kernel_cores = self.all_g + list(pl.idle_gate_up)
         self.d_kernel_cores = self.all_d + list(pl.idle_down)
+        # role_buffers: the rectangles of the down cores (logical corners; each a NoC box) the relay multicasts to
+        self.act_rects = []
+        if self.role_buffers:
+            for r in _crs(self.d_kernel_cores).ranges():
+                a, b = (r.start.x, r.start.y), (r.end.x, r.end.y)
+                na, nb = pl.noc[a], pl.noc[b]
+                assert (nb.x - na.x, nb.y - na.y) == (b[0] - a[0], b[1] - a[1]), f"down rectangle {a}..{b}: no NoC box"
+                self.act_rects.append((a, b))
+            self.act_cores = [ttnn.CoreCoord(x, y) for (x0, y0), (x1, y1) in self.act_rects
+                              for y in range(y0, y1 + 1) for x in range(x0, x1 + 1)]  # fmt: skip
+            assert {(c.x, c.y) for c in self.act_cores} == {(c.x, c.y) for c in self.d_kernel_cores}
+            assert len(self.act_rects) <= 4, self.act_rects
         self.grid_crs = ttnn.CoreRangeSet(
             [ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(pl.grid[0] - 1, pl.grid[1] - 1))]
         )
@@ -554,7 +631,7 @@ class RoutedExperts:
             n = max(3, min(12, -(-65536 // self.down_block)))
             down_ring = (n, n - 2)
         self.down_ring = down_ring
-        self.defines = [("ROWS", str(ROWS))] + ([("HY4_SPIN_LIMIT", f"{spin_limit}u")] if spin_limit else [])
+        self.defines = [("ROWS", str(rows))] + ([("HY4_SPIN_LIMIT", f"{spin_limit}u")] if spin_limit else [])
         self.defines += list(defines)
         if self.cols > 4:
             self.defines.append(("DOWN_DENSE", "1"))
@@ -563,9 +640,20 @@ class RoutedExperts:
         if plain_terms > 1:
             self.defines.append(("PLAIN_TERMS", str(plain_terms)))
 
+        # tensors_from: another RoutedExperts with the SAME placement (the other row count's program set of the same
+        # chips) whose hand-over words (with the cores' constants) and row buffers this one uses instead of making
+        # its own: both sets leave every word at rest, and a program of one runs only when no program of the other
+        # does. The row buffers must be the larger set's (16 rows).
+        self._shared_from = tensors_from
+        if tensors_from is not None:
+            o = tensors_from
+            same = lambda a, b: [(c.x, c.y) for c in a] == [(c.x, c.y) for c in b]
+            assert same(self.all_g, o.all_g) and same(self.all_d, o.all_d) and same(self.fin, o.fin), "tensors_from: placement"
+            assert same(self.r_cores, o.r_cores) and (self.hub.x, self.hub.y) == (o.hub.x, o.hub.y)
+            assert not self.router_rows or (o.router_rows and o.n_rows >= rows), "tensors_from: the row buffers"
         # the hand-over words: 16 uint32 on every core of the grid, host-zeroed, the same L1 address everywhere
         n_cores = pl.grid[0] * pl.grid[1]
-        self.sync = ttnn.from_torch(
+        self.sync = tensors_from.sync if tensors_from is not None else ttnn.from_torch(
             torch.zeros(n_cores, 16, dtype=torch.int32),
             dtype=ttnn.uint32,
             layout=ttnn.ROW_MAJOR_LAYOUT,
@@ -577,16 +665,18 @@ class RoutedExperts:
             ),
         )
         self.defines.append(("HY4_SYNC", f"{self.sync.buffer_address()}u"))
-        if self.router_rows:  # the router cores' row buffers (kernels/router_pick.hpp), the same address on every core
+        if self.router_rows and tensors_from is not None:
+            self.rowbuf = tensors_from.rowbuf
+        elif self.router_rows:  # the router cores' row buffers (kernels/router_pick.hpp), the same address on every core
             self.rowbuf = ttnn.from_torch(
-                torch.zeros(n_cores, ROWBUF_WORDS, dtype=torch.int32),
+                torch.zeros(n_cores, rowbuf_words(rows), dtype=torch.int32),
                 dtype=ttnn.uint32,
                 layout=ttnn.ROW_MAJOR_LAYOUT,
                 device=device,
                 memory_config=ttnn.MemoryConfig(
                     ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
                     ttnn.BufferType.L1,
-                    ttnn.ShardSpec(self.grid_crs, [1, ROWBUF_WORDS], ttnn.ShardOrientation.ROW_MAJOR),
+                    ttnn.ShardSpec(self.grid_crs, [1, rowbuf_words(rows)], ttnn.ShardOrientation.ROW_MAJOR),
                 ),
             )
             assert self.rowbuf.buffer_address() % 16 == 0
@@ -622,17 +712,17 @@ class RoutedExperts:
         def own(name, data, dtype):
             return self._given[name] if name in self._given else hub_tensor(device, self.hub, data, dtype)
 
-        self.x = own("x", torch.zeros(K_TILES, 2 * 16 * ROWS), ttnn.bfloat16)
-        self.out = own("out", torch.zeros(K_TILES, 2 * 16 * ROWS), ttnn.bfloat16)
+        self.x = own("x", torch.zeros(K_TILES, 2 * 16 * rows), ttnn.bfloat16)
+        self.out = own("out", torch.zeros(K_TILES, 2 * 16 * rows), ttnn.bfloat16)
         self.meta = own("meta", torch.zeros(1, META_IN_WORDS, dtype=torch.int32), ttnn.uint16)
         self.status = own("status", torch.zeros(1, 16 + 2 * 160, dtype=torch.int32), ttnn.uint32)
         if router:
-            self.scores = own("scores", torch.zeros(self.router_cols, 32 * ROWS), ttnn.float32)
+            self.scores = own("scores", torch.zeros(self.router_cols, 32 * rows), ttnn.float32)
             self.bias = own("bias", torch.zeros(1, num_experts, dtype=torch.int32), ttnn.int32)
-            self.picks = own("picks", torch.zeros(ROWS, 16, dtype=torch.int32), ttnn.uint16)
+            self.picks = own("picks", torch.zeros(rows, 16, dtype=torch.int32), ttnn.uint16)
             self.cand = own("cand", torch.zeros(self.router_cols, ROWS * 8 * 3, dtype=torch.int32), ttnn.int32)
             if row_mask:
-                self.rows = own("rows", torch.full((1, 16), (1 << ROWS) - 1, dtype=torch.int32), ttnn.uint32)
+                self.rows = own("rows", torch.full((1, 16), (1 << rows) - 1, dtype=torch.int32), ttnn.uint32)
 
     # ------------------------------------------------------------------------------------------------------------
     def _noc(self, c):
@@ -652,7 +742,7 @@ class RoutedExperts:
     def _cb(self, index, cores, dtype, page, pages, row_tile=False):
         kwargs = dict(buffer_index=index, data_format=dtype, page_size=page)
         if row_tile:
-            kwargs["tile"] = ttnn.TileDescriptor(ttnn.Tile([ROWS, TILE]))
+            kwargs["tile"] = ttnn.TileDescriptor(ttnn.Tile([self.n_rows, TILE]))
         return ttnn.CBDescriptor(
             total_size=page * pages, core_ranges=cores, format_descriptors=[ttnn.CBFormatDescriptor(**kwargs)]
         )
@@ -675,12 +765,30 @@ class RoutedExperts:
         g_block = g_block_tiles * BFP4_TILE_BYTES
         d_block_tiles = self.cols * P
 
-        cbs = [  # the whole-grid buffers first: the same address on every core
-            self._cb(CB_X, self.grid_crs, ttnn.bfloat16, ROW_TILE, K_TILES, row_tile=True),
-            self._cb(CB_META, self.grid_crs, ttnn.uint32, META_PAGE, 1),
-            self._cb(CB_ACT, self.grid_crs, ttnn.bfloat16, ROW_TILE, NF * SL * P, row_tile=True),
-            self._cb(CB_PART, self.grid_crs, ttnn.float32, ROW_TILE_F32, part_pages, row_tile=True),
-            self._cb(CB_CTL, self.grid_crs, ttnn.uint32, 1024, 1),  # control words; a router core's scratch
+        ROW_TILE, ROW_TILE_F32, META_PAGE = self.row_tile, self.row_tile_f32, meta_page(self.n_rows)
+        if self.role_buffers:
+            # the two small whole-grid buffers, then the three large ones on disjoint core sets that cover the grid:
+            # the same address for all three (__init__, role_buffers). Order: the activation buffer first, x last (a
+            # region of the allocator that meets both the down rectangles and other cores then carries the larger
+            # end: nothing later can be placed inside an activation buffer).
+            taken = {(c.x, c.y) for c in self.act_cores + [self.hub] + list(self.fin)}
+            x_cores = [ttnn.CoreCoord(x, y) for y in range(pl.grid[1]) for x in range(pl.grid[0]) if (x, y) not in taken]
+            cbs = [
+                self._cb(CB_META, self.grid_crs, ttnn.uint32, META_PAGE, 1),
+                self._cb(CB_CTL, self.grid_crs, ttnn.uint32, 1024, 1),
+                self._cb(CB_ACT, _crs(self.act_cores + [self.hub]), ttnn.bfloat16, ROW_TILE, NF * SL * P, row_tile=True),
+                self._cb(CB_PART, f_crs, ttnn.float32, ROW_TILE_F32, part_pages, row_tile=True),
+                self._cb(CB_X, _crs(x_cores), ttnn.bfloat16, ROW_TILE, K_TILES, row_tile=True),
+            ]
+        else:
+            cbs = [  # the whole-grid buffers first: the same address on every core
+                self._cb(CB_X, self.grid_crs, ttnn.bfloat16, ROW_TILE, K_TILES, row_tile=True),
+                self._cb(CB_META, self.grid_crs, ttnn.uint32, META_PAGE, 1),
+                self._cb(CB_ACT, self.grid_crs, ttnn.bfloat16, ROW_TILE, NF * SL * P, row_tile=True),
+                self._cb(CB_PART, self.grid_crs, ttnn.float32, ROW_TILE_F32, part_pages, row_tile=True),
+                self._cb(CB_CTL, self.grid_crs, ttnn.uint32, 1024, 1),  # control words; a router core's scratch
+            ]
+        cbs += [
             self._cb(CB_W, g_crs, ttnn.bfloat4_b, BFP4_TILE_BYTES, gr * g_block_tiles),
             self._cb(CB_OUT, g_crs, ttnn.float32, ROW_TILE_F32, 4, row_tile=True),
             self._cb(CB_W, d_crs, ttnn.bfloat4_b, BFP4_TILE_BYTES, dr * d_block_tiles),
@@ -688,6 +796,10 @@ class RoutedExperts:
             self._cb(CB_SC, f_crs, ttnn.float32, ROW_TILE_F32, 2, row_tile=True),
             self._cb(CB_OUT, f_crs, ttnn.bfloat16, ROW_TILE, ring_slots * P, row_tile=True),
         ]
+        # (role_buffers) the buffer index a kernel names for ANOTHER role's buffer: its own buffer at that address
+        cb_x_hub = CB_ACT if self.role_buffers else CB_X  # the hub: x on the grid
+        cb_part_gu = CB_X if self.role_buffers else CB_PART  # a gate|up writer: the finishers' partial buffer
+        cb_act_fin = CB_PART if self.role_buffers else CB_ACT  # a finisher: the hub's activation buffer
         # no program semaphores (the hand-overs are words of self.sync); dummy ones only to measure what they cost
         sems = [
             ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, self.grid_crs, 0) for i in range(self.dummy_semaphores)
@@ -729,6 +841,7 @@ class RoutedExperts:
         if not self.router:
             hub_rt[self.hub.x][self.hub.y] = [self.x.buffer_address(), self.meta.buffer_address(), status_addr]
             given_def = self._relay_defines() + (self._probe_defines() if self.fin_count == "relay" else [])
+            assert not self.role_buffers, "role_buffers: the hub with the router"
             kernels = [kernel("hub.cpp", h_crs, [CB_X, CB_META, K_TILES * ROW_TILE] + mc, hub_rt, writer_cfg, given_def)]
         else:
             kernels = self._router_kernels(kernel, cbs, mc, hub_noc, h_crs, reader_cfg, writer_cfg, status_addr)
@@ -750,7 +863,7 @@ class RoutedExperts:
         item_blocks = share.piece_k // GATE_UP_KB
         reader_ct = [CB_W, CB_CTL, CB_META, share.pb, share.piece_bytes, item_blocks, g_block_tiles, g_block]
         reader_ct += [packets(g_block), gr, gx, share.gate_up_stride, self.G, 1, 0]
-        writer_ct = [CB_X, CB_META, CB_CTL, CB_PART, CB_OUT, K_TILES, share.pb, BANKS, S, P, NF]
+        writer_ct = [CB_X, CB_META, CB_CTL, cb_part_gu, CB_OUT, K_TILES, share.pb, BANKS, S, P, NF]
         writer_ct += [hub_noc.x, hub_noc.y, status_addr, self.G]
         for c in self.fin:
             n = self._noc(c)
@@ -769,7 +882,7 @@ class RoutedExperts:
         ]
 
         # finishers
-        fin_ct = [CB_META, CB_PART, CB_SC, CB_OUT, CB_ACT, S, P, NF] + mc + [hub_noc.x, hub_noc.y, status_addr]
+        fin_ct = [CB_META, CB_PART, CB_SC, CB_OUT, cb_act_fin, S, P, NF] + mc + [hub_noc.x, hub_noc.y, status_addr]
         fin_ct += [SL, ring_slots]
         fin_cc = [CB_PART, CB_SC, CB_OUT, S, f32_bits(10.0), f32_bits(-10.0), f32_bits(-3.0e38), P, NF]
         fin_cc += [f32_bits(self.bias_correction[0]), f32_bits(self.bias_correction[1])]
@@ -822,9 +935,10 @@ class RoutedExperts:
         # a call costs about 0.3 us beside its tiles, and 24 calls were 13 us for the 192 tiles, logs mlpt_rt_rpre*)
         rb, kc, ring, flight = self._router_ring()
         cbs.append(self._cb(CB_W, r_crs, ttnn.bfloat16, bf16_tile, ring * rb))
+        ROW_TILE, ROW_TILE_F32 = self.row_tile, self.row_tile_f32
         cbs.append(self._cb(CB_OUT, r_crs, ttnn.float32, ROW_TILE_F32, 1, row_tile=True))
         if self.router_scan:
-            cbs.append(self._cb(CB_SCAN, r_crs, ttnn.uint32, SCAN_BYTES, 1))
+            cbs.append(self._cb(CB_SCAN, r_crs, ttnn.uint32, 8 * ROW_TILE_F32 + 1024, 1))  # router_pick.hpp SCAN_BYTES
         rdef = [("ROUTER_CANDIDATES", "1")] if self.router_candidates else []
         if self.router_rows:
             rdef.append(("ROUTER_ROWS", "1"))
@@ -856,9 +970,14 @@ class RoutedExperts:
             hub_def.append(("HY4_ROW_MASK", f"{self.rows.buffer_address()}u"))
         if self.hub_go == "write":
             hub_def.append(("HUB_GO_WRITE", "1"))
-        hub_ct = [CB_X, CB_META, K_TILES * ROW_TILE] + mc
+        hub_ct = [(CB_ACT if self.role_buffers else CB_X), CB_META, K_TILES * ROW_TILE] + mc
         hub_ct += [len(self.r_cores), self.num_experts, 8, round(2.827 * 65536)]
         hub_ct += [self.expert_base, self.expert_count, self.n_plain, self.plain_id0]
+        if self.role_buffers:  # the relay's rectangles: NoC x0, y0, x1, y1 and the cores of each
+            hub_def += [("FIN_RELAY_RECTS", str(len(self.act_rects))), ("FIN_RELAY_RECT_ARG", str(len(hub_ct)))]
+            for a, b in self.act_rects:
+                na, nb = self.placement.noc[a], self.placement.noc[b]
+                hub_ct += [na.x, na.y, nb.x, nb.y, (b[0] - a[0] + 1) * (b[1] - a[1] + 1)]
         item = K_TILES * bf16_tile
         reader_ct = [CB_W, CB_CTL, CB_META, 1, item, K_TILES // rb, rb, rb * bf16_tile, rb // kb, ring, flight, 0, 1, 0, 0]
         router_ct = [CB_X, CB_CTL, CB_OUT, K_TILES, hub_noc.x, hub_noc.y]
@@ -948,7 +1067,7 @@ class RoutedExperts:
 
     def set_rows(self, mask):
         """row_mask: the rows that decode in the next passes, bit r = row r (it stays until the next call)."""
-        assert self.row_mask and 0 <= mask < 1 << ROWS, mask
+        assert self.row_mask and 0 <= mask < 1 << self.n_rows, mask
         words = torch.full((1, 16), mask, dtype=torch.int32)
         ttnn.copy_host_to_device_tensor(ttnn.from_torch(words, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT), self.rows)
 
@@ -964,7 +1083,7 @@ class RoutedExperts:
         first) and their weights [8, 8] (BF16)."""
         from .layout import from_row_tiles
 
-        scores = from_row_tiles(ttnn.to_torch(self.scores).float())
+        scores = from_row_tiles(ttnn.to_torch(self.scores).float(), self.n_rows)
         picks = ttnn.to_torch(self.picks).to(torch.int32) & 0xFFFF
         ids = picks[:, :8]
         weights = picks[:, 8:].contiguous().to(torch.int16).view(torch.bfloat16).float()
@@ -1048,7 +1167,7 @@ class RoutedExperts:
         a gate|up / finisher / down / router core, 5: the hub could not send; 0 when none)."""
         from .layout import from_row_tiles
 
-        out = from_row_tiles(ttnn.to_torch(self.out).float())
+        out = from_row_tiles(ttnn.to_torch(self.out).float(), self.n_rows)
         status = ttnn.to_torch(self.status).flatten().tolist()
         return out, [int(v) & 0xFFFFFFFF for v in status]
 

@@ -195,9 +195,10 @@ def check_step(mlp, w, hf, rows, label, post=True, per_chip=True, full=True):
         failed.append(f"picks equal to the root's on {picks_ok} of {len(chips)} chips")
     ids, weights = first["ids"].long(), first["weights"]
     r_scores, r_ids, r_w = L.route_golden(x, w.router_w, w.router_b)
-    exact_rows = sum(ids[r].tolist() == r_ids[r].tolist() for r in range(L.ROWS))
-    same_sets = sum(set(ids[r].tolist()) == set(r_ids[r].tolist()) for r in range(L.ROWS))
-    hf_sets = sum(set(ids[r].tolist()) == set(hf["router_indices"][rows][r].tolist()) for r in range(L.ROWS))
+    n_rows = x.shape[0]  # (8, or 16: MlpLayer(rows=16))
+    exact_rows = sum(ids[r].tolist() == r_ids[r].tolist() for r in range(n_rows))
+    same_sets = sum(set(ids[r].tolist()) == set(r_ids[r].tolist()) for r in range(n_rows))
+    hf_sets = sum(set(ids[r].tolist()) == set(hf["router_indices"][rows][r].tolist()) for r in range(n_rows))
     biased = r_scores + w.router_b.float()
     cut = biased.topk(8, dim=-1).values[:, -1]
     margin = (cut - biased.topk(9, dim=-1).values[:, -1]).min().item()
@@ -209,9 +210,9 @@ def check_step(mlp, w, hf, rows, label, post=True, per_chip=True, full=True):
     union = sorted(set(ids.flatten().tolist()))
     logger.info(
         f"HY4_MK8 {label} picks: x bit-equal on {x_ok}/{len(chips)} chips, picks identical on {picks_ok}/{len(chips)}; "
-        f"against a host router on the device's x: {same_sets}/8 rows the same 8 experts ({exact_rows}/8 in the same "
+        f"against a host router on the device's x: {same_sets}/{n_rows} rows the same 8 experts ({exact_rows}/{n_rows} in the same "
         f"order), smallest 8th-9th margin {margin:.2e}, the worst device pick {below:.2e} below the host's cut, device "
-        f"scores within {score_err:.2e} of the host's; weights within {w_off:.2e} (BF16); {hf_sets}/8 rows have HF's "
+        f"scores within {score_err:.2e} of the host's; weights within {w_off:.2e} (BF16); {hf_sets}/{n_rows} rows have HF's "
         f"own picks; union of {len(union)} experts"
     )
     out_picks = dict(rows_exact=same_sets, margin=margin, below=below, score_err=score_err)
