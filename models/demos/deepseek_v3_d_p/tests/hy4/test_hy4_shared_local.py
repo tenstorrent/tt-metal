@@ -118,7 +118,12 @@ def test_sliced_layer_chip_local(device):
     x_rm = rm(x.reshape(1, S, H), ttnn.bfloat16)
 
     row_index, _ = timed(device, "row index", lambda: op.row_index(idx_rm, all_offsets))
-    buffer, _ = timed(device, "row gather", lambda: op.gather_rows(x_rm, row_index))
+    buffers = {}
+    for n in (1, 2):  # the gather on one and on both data-movement processors of a core
+        buffers[n], _ = timed(
+            device, f"row gather, {n} processor(s) a core", lambda: op.gather_rows(x_rm, row_index, processors=n)
+        )
+    buffer = buffers[2]
 
     # the chip's slice of the group's experts, shared order
     chip = SLICE * 4 + group
@@ -175,12 +180,13 @@ def test_sliced_layer_chip_local(device):
     wrong = int((got_index != want_index).sum())
     logger.info(f"HY4_G50S local row index: {wrong} of {S * K} entries differ from the host's")
     assert wrong == 0
-    got_buffer = ttnn.to_torch(buffer).float().reshape(op.cap, H)
     local = want_index < op.cap
     tok = torch.arange(S)[:, None].expand(S, K)
-    bad = int((got_buffer[want_index[local]] != x[tok[local]]).any(dim=1).sum())
-    logger.info(f"HY4_G50S local row gather: {bad} of {int(local.sum())} rows differ from x's")
-    assert bad == 0
+    for n, b in buffers.items():
+        got_buffer = ttnn.to_torch(b).float().reshape(op.cap, H)
+        bad = int((got_buffer[want_index[local]] != x[tok[local]]).any(dim=1).sum())
+        logger.info(f"HY4_G50S local row gather, {n} processor(s): {bad} of {int(local.sum())} rows differ from x's")
+        assert bad == 0
 
     q = lambda w: L.bfp4_round(w.transpose(1, 2)).transpose(1, 2)
     qg, qu, qd = q(gate), q(up), q(dn)

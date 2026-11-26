@@ -15,6 +15,10 @@
 // kernel of the program) takes each block's first half of packets from the gate tiles and the second half from the
 // up tiles item_bytes / 2 further on, so a block lands as [kb gate tiles][kb up tiles] (gate_up_compute.cpp reads it
 // column-major). Same bank, same bytes, same packets.
+// With HY4_DOWN_SHARED the down stream is in the shared order (layout.py: an entry is its K tile rows, each the bank's
+// 24 output tile columns): the down reader (not a fixed stream, its residue not its index) takes a block as one run
+// per K tile row, the core's `cols` adjacent tiles of that row (block_bytes / rows bytes, a bank row apart), so the
+// block lands K-major (down_compute.cpp reads it row by row). Same bank, same bytes; `rows` packets instead of n_pk.
 //
 // The core's constants (stream address, bank, virtual channel, index) are its sync words (moe_common.hpp CFG_*).
 // compile-time args: [cb_w, cb_ctl, cb_meta, pb, item_bytes, item_blocks, block_tiles, block_bytes, n_pk, ring_blocks,
@@ -54,7 +58,14 @@ void kernel_main() {
 #else
     constexpr bool split_block = false;
 #endif
-    const uint32_t core_offset = index * offset_per_index;
+#if defined(HY4_DOWN_SHARED) && !defined(STREAM_FIXED)
+    constexpr bool row_runs = residue_is_index == 0;  // the down reader on the shared order
+#else
+    constexpr bool row_runs = false;
+#endif
+    // row_runs: K tile rows of an entry (its bytes in a bank / the bank's 24 tiles of 576 B a row)
+    constexpr uint32_t k_rows = row_runs ? get_compile_time_arg_val(11) / (24 * 576) : 1;
+    const uint32_t core_offset = index * (offset_per_index / k_rows);
 
     constexpr uint32_t cb_w = get_compile_time_arg_val(0);
     constexpr uint32_t cb_ctl = get_compile_time_arg_val(1);
@@ -69,8 +80,11 @@ void kernel_main() {
     constexpr uint32_t extra_in_flight = get_compile_time_arg_val(10);
     constexpr uint32_t expert_stride = get_compile_time_arg_val(11);
 
-    constexpr uint32_t pkt = block_bytes / n_pk;
-    static_assert(pkt * n_pk == block_bytes && pkt <= NOC_MAX_BURST_SIZE, "a block is n_pk equal packets");
+    constexpr uint32_t n_reads = row_runs ? k_rows : n_pk;  // packets of a block
+    constexpr uint32_t pkt = block_bytes / n_reads;
+    static_assert(pkt * n_reads == block_bytes && pkt <= NOC_MAX_BURST_SIZE, "a block is n_reads equal packets");
+    static_assert(!row_runs || (pb == 1 && item_blocks == 1 && k_rows >= 1), "shared down: one block an entry");
+    constexpr uint32_t row_stride = expert_stride / k_rows;  // row_runs: from a K tile row to the next in the bank
     static_assert(!split_block || (pb == 1 && n_pk % 2 == 0), "shared order: one item an entry, two halves a block");
     // bytes the item's read position moves per block, and to the same item of the next entry after an item
     constexpr uint32_t block_step = split_block ? block_bytes / 2 : block_bytes;
@@ -161,12 +175,12 @@ void kernel_main() {
 #ifndef HY4_NO_READ
             noc_async_read_set_trid(trid);
             uint32_t at = src;
-            for (uint32_t p = 0; p < n_pk; ++p) {
+            for (uint32_t p = 0; p < n_reads; ++p) {
                 if (split_block && p == n_pk / 2) {
                     at = src + up_offset;  // the block's up tiles
                 }
                 noc_async_read_one_packet_with_state_with_trid(w_base, at, l1_write, trid);
-                at += pkt;
+                at += row_runs ? row_stride : pkt;  // (row_runs: the core's tiles of the next K tile row)
                 l1_write += pkt;
             }
             src += block_step;

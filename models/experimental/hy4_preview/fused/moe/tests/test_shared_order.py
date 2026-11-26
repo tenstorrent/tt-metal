@@ -35,7 +35,14 @@ COUNT = 64
 BASE = 128  # the chip's group: experts [128, 192)
 SHARE = L.tp_share(8)
 FID = os.environ.get("HY4_MOE_FIDELITY", "p02")
-ORDERS = ("paired", "shared")
+# paired: the present order; shared: gate | up in the shared order (step 1 a); shared_all: down as well (step 4:
+# the define HY4_DOWN_SHARED, the down stream an interleaved [66 * 256, 6144] tensor)
+ORDERS = tuple(os.environ.get("HY4_SHARE_ORDERS", "paired,shared,shared_all").split(","))
+DEFINES = {
+    "paired": [],
+    "shared": [("HY4_GATE_UP_SHARED", "1")],
+    "shared_all": [("HY4_GATE_UP_SHARED", "1"), ("HY4_DOWN_SHARED", "1")],
+}
 SLOTS = [16, 33, 64]  # with the plain slot
 
 
@@ -53,7 +60,7 @@ def crafted(U, base=BASE, seed=3):
 
 
 def build(device, order):
-    defines = [("HY4_GATE_UP_SHARED", "1")] if order == "shared" else []
+    defines = DEFINES[order]
     op = RoutedExperts(
         device,
         SHARE,
@@ -84,7 +91,9 @@ def streams(device, gate, up, down):
     paired = L.to_device_stream(device, L.gate_up_stream(g, u, SHARE), host_round=True)
     shared = L.to_device_shared(device, L.gate_up_stream(g, u, SHARE, order="shared"))
     assert shared.memory_config() == ttnn.DRAM_MEMORY_CONFIG and tuple(shared.shape)[-2:] == (66 * 2 * L.HIDDEN, 256)
-    return {"paired": (paired, w_dn), "shared": (shared, w_dn)}
+    shared_dn = L.to_device_shared(device, L.down_stream(d, SHARE, order="shared"))
+    assert tuple(shared_dn.shape)[-2:] == (66 * 256, L.HIDDEN)
+    return {"paired": (paired, w_dn), "shared": (shared, w_dn), "shared_all": (shared, shared_dn)}
 
 
 def golden(x, ids, weights, gate, up, down):
@@ -118,12 +127,13 @@ def test_shared_order(device, slots):
         outs[order] = out
     if MOCK:
         return
-    diff = (outs["paired"] - outs["shared"]).abs()
-    logger.info(
-        f"HY4_G50S shared order against the present order, slots {slots} [{FID}]: {int((diff != 0).sum())} of "
-        f"{diff.numel()} elements differ, max {diff.max().item():.3e}"
-    )
-    assert torch.equal(outs["paired"], outs["shared"]), "the two orders hold the same tiles: the partials must be equal"
+    for order in ORDERS[1:]:
+        diff = (outs[ORDERS[0]] - outs[order]).abs()
+        logger.info(
+            f"HY4_G50S order {order} against {ORDERS[0]}, slots {slots} [{FID}]: {int((diff != 0).sum())} of "
+            f"{diff.numel()} elements differ, max {diff.max().item():.3e}"
+        )
+        assert torch.equal(outs[ORDERS[0]], outs[order]), "the orders hold the same tiles: the partials must be equal"
 
 
 @pytest.mark.parametrize("device_params", [{"trace_region_size": TRACE_REGION}], indirect=True)
@@ -146,11 +156,11 @@ def test_shared_order_latency(device):
                 out, status = op.read_output()
                 assert status[1:6] == [0, 0, 0, 0, 0], f"{order}: a core timed out: {[hex(v) for v in status[:6]]}"
                 outs[order] = out
-        assert torch.equal(outs["paired"], outs["shared"])
+        assert all(torch.equal(outs[ORDERS[0]], outs[o]) for o in ORDERS)
         us = {o: [round(v * 1e3, 1) for v in ms[o]] for o in ORDERS}
         best = {o: min(us[o]) for o in ORDERS}
         logger.info(
-            f"HY4_G50S latency chip tp8 group [{FID}] slots {slots}: present order {best['paired']:.1f} us, shared "
-            f"order {best['shared']:.1f} us ({best['shared'] - best['paired']:+.1f} us; min of {rounds} traces of 20 "
-            f"replays, alternating: {us}); partials equal"
+            f"HY4_G50S latency chip tp8 group [{FID}] slots {slots}: "
+            + ", ".join(f"{o} {best[o]:.1f} us ({best[o] - best[ORDERS[0]]:+.1f})" for o in ORDERS)
+            + f" (min of {rounds} traces of 20 replays, alternating: {us}); partials equal"
         )
