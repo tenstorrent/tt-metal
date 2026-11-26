@@ -589,3 +589,25 @@ planner to order an expert's rows by destination (port, then token): every row t
 at a destination's run boundary (at M 320 ~40 rows a port and expert: ~1/4 of the rows forwarded; fewer at larger M,
 more at small M). Nothing downstream depends on the row order: the accumulators' snapped int sums are order-free, x is
 gathered by the token index, the flat expert computes rows in any order.
+
+## The row hand-off from the down BRISC (FLAT_Y_BRISC=1): much worse - it must not share the h chain's NoC
+
+FLAT_Y_BRISC=1 moves the row-major y writer (RowMajorYWriter, its hand-off and the combine reports) from the
+weight-reading NCRISC (NOC0) to down_core_writer.cpp on the BRISC (NOC1, the h chain's RISC); accuracy as before
+(FLAT_BLOCK_CFG=1 FLAT_YRM=1, 6/6, PCC 0.99839-0.99841). us, 8 pseudo ports, block cfg:
+
+| | NCRISC | BRISC |
+|---|---|---|
+| 16 experts M 80 / 320 / 480 | 774.0 / 1068.6 / 1455.5 | 790.8 / 1563.7 / 2363.3 |
+| 64 experts M 320 / 480 | 3973.0 / 5415.4 | 6645.9 / 9629.6 |
+| row-major y to DRAM, M 320 | 1129.8 | 1130.6 |
+| M 320, down NoCs swapped (FLAT_DN_NOC_SWAP) | 1062.3 | 1600.2 |
+| M 320, BRISC, 64 slots a port / + grant batch 16 | - | 1537.3 / 1591.1 |
+
+M 320 probes, BRISC hand-off: gate/up h wait 943 us (its next h buffer), down h wait 698, down weight wait 95 as with
+the NCRISC: the h chain stalls. Not the BRISC's time (DRAM y from it costs nothing extra), not the grants (64 slots: no
+change). What holds in every run: the hand-off is cheap only on the NoC the h chain does not use (NCRISC: hand-off NOC0,
+h NOC1; swapped: NOC1 / NOC0), and stalls the chain when it shares it (BRISC: both NOC1, swapped both NOC0) - the ports
+(the grid's free cores) sit in the down cores' columns, along the chains. In dedicated NoC mode a RISC has one NoC, so
+the hand-off stays with the RISC that does not drive the h chain; a BRISC hand-off would need it to issue on the other
+NoC (dynamic NoC mode). Kept as a measurement switch.

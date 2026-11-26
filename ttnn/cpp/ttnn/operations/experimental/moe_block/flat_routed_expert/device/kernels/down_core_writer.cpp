@@ -45,6 +45,8 @@
 #include "flat_options.hpp"
 #include "expert_schedule.hpp"
 #include "zz_hist.hpp"
+#include "y_row_major.hpp"
+#include "combine_done.hpp"
 
 // The h exchange's unicast VC (gate/up -> down heads, the down chains): its own, off the default write VC (1)
 constexpr uint8_t h_vc = 0;
@@ -136,11 +138,19 @@ void kernel_main() {
         noc_semaphore_inc(get_noc_addr(g & 0xFFFF, g >> 16, get_semaphore(0)), 1);  // (the gate on port 0)
         noc_async_atomic_barrier();
     }
+    // (MEASUREMENT FLAT_Y_BRISC: the row-major y writer here - args 17 (y), 18 (first column), then the writer index /
+    // report / hand-off block - instead of on the weight-reading NCRISC)
+    constexpr bool y_here = flat_options::y_row_major && zz::y_brisc != 0;
+    using YWriter = std::conditional_t<y_here, RowMajorYWriter<tt::CBIndex::c_16, pcd, ht>, NoYWriter>;
+    YWriter y_writer(y_here ? moe_block_args::arg(17) : 0, y_here ? moe_block_args::arg(18) : 0);
+    CombineProgress<> combine_progress;
+    combine_progress.init(schedule, local_experts, true);
+    uint32_t y_written = 0;
     uint32_t h_pub = 0, h_cons = 0, h_iss = 0, h_fwd = 0, h_rep = 0, h_done = 0;
     uint32_t out_done = 0, go_sent = 0, done_sent = 0;
     bool y_pending = false;
     while (out_done < num_v || done_sent < num_v || (sxy_e && h_fwd < num_v * h_pieces) ||
-           (is_coord && go_sent + 1 < num_v)) {
+           (is_coord && go_sent + 1 < num_v) || (y_here && y_written < num_v)) {
         invalidate_l1_cache();
         if (head) {  // h(v) is complete once all slices of it are in its buffer
             while (h_done < num_v && *gath[h_done % hbuf] >= n_slices * (h_done / hbuf + 1)) {
@@ -185,7 +195,15 @@ void kernel_main() {
             noc_semaphore_inc(done_noc, freed - done_sent);
             done_sent = freed;
         }
-        if constexpr (flat_options::y_row_major) {
+        if constexpr (y_here) {
+            out_done = num_v;
+            y_writer.issue(schedule);
+            if (y_writer.retire(schedule)) {
+                ++y_written;
+                combine_progress.wrote(schedule.expert[y_writer.done_entry]);
+                combine_progress.report(false);
+            }
+        } else if constexpr (flat_options::y_row_major) {
             out_done = num_v;  // (the y writes are down_weight_reader.cpp's)
         } else if (
             zz::pseudo_tiles != 0 && !y_pending && out_done < num_v && cb_pages_available_at_front(out_cb, out_tiles)) {
@@ -270,6 +288,11 @@ void kernel_main() {
         for (uint32_t d = 0; d < n_down_e; ++d) {
             dw[d] = 0;
         }
+    }
+    if constexpr (y_here) {
+        y_writer.finish();
+        noc_async_write_barrier();
+        combine_progress.report();  // (the experts this core writes nothing of)
     }
     noc_async_write_barrier();
     noc_async_atomic_barrier();

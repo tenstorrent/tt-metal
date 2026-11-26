@@ -35,6 +35,8 @@ inline constexpr uint32_t pseudo_ports = get_named_compile_time_arg_val("zz_pseu
 // pseudo combine with tiles (host FLAT_PSEUDO_TILES=1 with FLAT_PSEUDO_PORTS=P): the down BRISC hands each row tile's
 // bfp8 tiles to port row_tile % P (kernels/zz_pseudo_tile_port.cpp), its args from down_core_writer arg 17 on
 inline constexpr uint32_t pseudo_tiles = get_named_compile_time_arg_val("zz_pseudo_tiles");
+// row-major y written by the down BRISC (down_core_writer.cpp), not the weight-reading NCRISC (host FLAT_Y_BRISC=1)
+inline constexpr uint32_t y_brisc = get_named_compile_time_arg_val("zz_y_brisc");
 inline constexpr uint32_t pseudo_pull = get_named_compile_time_arg_val("zz_pseudo_pull");  // (host FLAT_PSEUDO_PULL=1)
 }  // namespace zz
 

@@ -430,6 +430,7 @@ FlatProgramHandles add_flat_routed_expert_program(
     options["zz_dn_d0"] = std::getenv("FLAT_DN_D0") ? uint32_t(std::atoi(std::getenv("FLAT_DN_D0"))) : 0u;
     options["zz_dn_d1"] = std::getenv("FLAT_DN_D1") ? uint32_t(std::atoi(std::getenv("FLAT_DN_D1"))) : 0u;
     options["zz_gu_rif0"] = std::getenv("FLAT_GU_RIF0") ? uint32_t(std::atoi(std::getenv("FLAT_GU_RIF0"))) : 0u;
+    options["zz_y_brisc"] = std::getenv("FLAT_Y_BRISC") && std::getenv("FLAT_Y_BRISC")[0] == '1' ? 1u : 0u;
     options["zz_pseudo_pull"] = std::getenv("FLAT_PSEUDO_PULL") && std::getenv("FLAT_PSEUDO_PULL")[0] == '1' ? 1u : 0u;
     options["zz_pseudo_tiles"] = std::getenv("FLAT_PSEUDO_TILES") && std::getenv("FLAT_PSEUDO_TILES")[0] == '1' &&
                                          std::getenv("FLAT_PSEUDO_PORTS") &&
@@ -794,9 +795,11 @@ FlatProgramHandles add_flat_routed_expert_program(
         // row-major y written from the NCRISC on its NOC (down_weight_reader.cpp) instead of the BRISC, whose NOC
         // carries the h chain: bfp8 x + bf16 h at M 512 / 2048 / 5120 -9 / -9 / -11%, bfp8 / bfp8 -4 / -1 / -0%; +1%
         // (~0.4 us) at M <= 64. The h chain / y writes (BRISC) on NOC1, the down-weight reads (NCRISC) on NOC0.
-        const bool y_nc = yrm;
+        // (MEASUREMENT FLAT_Y_BRISC=1: row-major y from the down BRISC - down_core_writer.cpp - not the NCRISC)
+        const bool y_br = yrm && std::getenv("FLAT_Y_BRISC") && std::getenv("FLAT_Y_BRISC")[0] == '1';
+        const bool y_nc = yrm && !y_br;
         TT_FATAL(
-            !cfg.cmb_rt || y_nc, "flat_routed_expert: a combine overlap writes y from the down NCRISC (row-major)");
+            !cfg.cmb_rt || y_nc || y_br, "flat_routed_expert: a combine overlap writes y row-major from a down RISC");
         // the y writer's (down_weight_reader) own args: down weights, bank, rotation, the schedule args, y, column 0;
         // then its writer index
         const uint32_t w_widx = 3 + static_cast<uint32_t>(dyn.v.size()) + 2;
@@ -818,7 +821,7 @@ FlatProgramHandles add_flat_routed_expert_program(
                DataMovementProcessor::RISCV_0,
                dn_swap ? NOC::NOC_0 : NOC::NOC_1,
                with_added(
-                   down_options,
+                   y_br ? writer_options(down_options, 17 + 2) : down_options,
                    {{"h_all_cb", 2},
                     {"h_all_tiles", p.down_h_buffer_tiles},
                     {"h_pieces", H_PIECES},
@@ -830,7 +833,7 @@ FlatProgramHandles add_flat_routed_expert_program(
                DataMovementProcessor::RISCV_1,
                dn_swap ? NOC::NOC_1 : NOC::NOC_0,
                with_added(
-                   writer_options(down_options, w_widx),
+                   y_br ? down_options : writer_options(down_options, w_widx),
                    {{"down_weight_cb", 1},
                     {"weight_tile_bytes", w_tile},
                     {"down_weight_reads_per_barrier",
@@ -855,6 +858,11 @@ FlatProgramHandles add_flat_routed_expert_program(
                 .a(FlatAddr::Done)
                 .lit(d)
                 .cat(dyn);
+            if (y_br) {
+                TT_FATAL(a.v.size() == 17, "flat_routed_expert: down writer args {} (17 before y)", a.v.size());
+                a.a(FlatAddr::Y).lit(p.down_first_columns[d]);
+                a = add_writer_rt(kr, dc, a, 19);
+            }
             add_rt(kr, dc, a);
             Args w;
             w.a(FlatAddr::Down)

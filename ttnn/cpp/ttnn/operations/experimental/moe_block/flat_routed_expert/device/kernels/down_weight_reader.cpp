@@ -50,7 +50,7 @@ void kernel_main() {
     constexpr uint32_t banks = flat_options::down_weight_banks;
     constexpr uint32_t ring_blocks = flat_options::down_weight_ring_blocks;
     constexpr bool reads_per_load = flat_options::down_weights_per_load;
-    constexpr bool writes_y = flat_options::y_row_major;
+    constexpr bool writes_y = flat_options::y_row_major && zz::y_brisc == 0;  // (FLAT_Y_BRISC: the BRISC's)
 
     // block k of this core's sequence sits at position j = k % banks of its bank pattern (arg 1: position j's bank in
     // bits 4 j ..), in that bank (k / banks) x (the pattern's positions of the bank) + (its positions before j) blocks
