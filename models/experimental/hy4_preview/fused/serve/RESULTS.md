@@ -1266,7 +1266,7 @@ the long contexts'.) The device closed cleanly at 19:46.
   of one configuration differ by about 1).
 - Acceptance on AgentX's text by depth, the chain every row runs: 0.814 / 0.740 / 0.608 (A_1 / A_2 / A_3 0.81 /
   1.42 / 1.78), above the host control behind a prefilled prompt (0.79 / 1.27 / 1.53).
-- 71 % of the blocks are one row: a request's first pass, the requests the rule gives no second row (the long
+- 68 % of the blocks are one row: a request's first pass, the requests the rule gives no second row (the long
   ones while short ones decode), and passes with more than four conversations.
 
 ### 14.4 What is between this run and 50 (S; `goal50/engine/r6/distance.py`, `distance.txt`)
