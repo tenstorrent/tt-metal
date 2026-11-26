@@ -88,45 +88,79 @@ def packed_bytes(elf: Path) -> int:
 
 
 class Cache:
-    """The JIT cache's kernels: per kernel name the variants this tree compiled, each {processor: packed bytes}."""
+    """The JIT cache's kernels: the packed bytes of the binaries of each kernel of a program, by the kernel's
+    signature (source, processors, compile-time arguments, defines: what its build is keyed by).
+
+    A program's prepare compiles the kernels it is the first to use; their variants' generated headers are rewritten
+    then. A signature that is new with a program and the one variant of that kernel name that was written during its
+    prepare belong together; several new signatures of one name in one program get the largest of the variants
+    written (an upper bound); a signature seen before keeps its size."""
 
     def __init__(self):
         roots = sorted(Path(os.environ["TT_METAL_CACHE"]).glob("tt-metal-cache*/kernels"))
         assert roots, "no JIT cache"
         self.roots = roots
-        self.sizes = {}  # (name, variant) -> {processor: bytes}
-        self.best = {}  # name -> {processor: the largest bytes seen in this process}
+        self.variant = {}  # (name, variant) -> {processor: bytes}
+        self.taken = set()  # variants that belong to a signature
+        self.size = {}  # signature -> {processor: bytes}
+        self.loose = 0  # signatures sized by an upper bound
 
-    def touched(self, names, since_ns):
-        """{name: {processor: the largest packed bytes among the variants compiled since ``since_ns``}}."""
-        out = {}
-        for name in names:
-            for root in self.roots:
-                d = root / name
-                if not d.is_dir():
-                    continue
-                for variant in d.iterdir():
-                    stamp = variant / "chlkc_descriptors.h"
-                    try:
-                        if stamp.stat().st_mtime_ns < since_ns:
-                            continue
-                    except OSError:
+    @staticmethod
+    def signature(kernel):
+        named = getattr(kernel, "named_compile_time_args", None) or []
+        return (
+            Path(str(kernel.kernel_source)).stem,
+            tuple(processors(kernel)),
+            tuple(int(v) for v in kernel.compile_time_args),
+            tuple(sorted((str(k), str(v)) for k, v in kernel.defines)),
+            tuple(sorted((str(k), int(v)) for k, v in (named.items() if hasattr(named, "items") else named))),
+        )
+
+    def _written(self, name, since_ns):
+        out = []
+        for root in self.roots:
+            d = root / name
+            if not d.is_dir():
+                continue
+            for variant in d.iterdir():
+                try:
+                    if (variant / "chlkc_descriptors.h").stat().st_mtime_ns < since_ns:
                         continue
-                    key = (name, variant.name)
-                    if key not in self.sizes:
-                        self.sizes[key] = {
-                            p.name: packed_bytes(p / f"{p.name}.elf")
-                            for p in variant.iterdir()
-                            if p.is_dir() and (p / f"{p.name}.elf").exists()
-                        }
-                    for proc, size in self.sizes[key].items():
-                        slot = out.setdefault(name, {})
-                        slot[proc] = max(slot.get(proc, 0), size)
-        for name, procs in out.items():
-            slot = self.best.setdefault(name, {})
-            for proc, size in procs.items():
-                slot[proc] = max(slot.get(proc, 0), size)
+                except OSError:
+                    continue
+                key = (name, variant.name)
+                if key in self.taken:
+                    continue
+                if key not in self.variant:
+                    self.variant[key] = {
+                        p.name: packed_bytes(p / f"{p.name}.elf")
+                        for p in variant.iterdir()
+                        if p.is_dir() and (p / f"{p.name}.elf").exists()
+                    }
+                out.append(key)
         return out
+
+    def attribute(self, kernels, since_ns):
+        """Size every signature of ``kernels`` that is new. Returns (new signatures, of them sized by a bound)."""
+        new = {}
+        for kernel in kernels:
+            sig = self.signature(kernel)
+            if sig not in self.size:
+                new.setdefault((sig[0], sig[1]), set()).add(sig)
+        loose = 0
+        for (name, procs), sigs in new.items():
+            written = [k for k in self._written(name, since_ns) if set(procs) <= set(self.variant[k])]
+            assert written, f"no binary of {name} {procs} was written while its program was prepared"
+            exact = len(sigs) == 1 and len(written) == 1
+            for sig in sigs:
+                self.size[sig] = {p: max(self.variant[k][p] for k in written) for p in procs}
+            self.taken.update(written)
+            loose += 0 if exact else len(sigs)
+        self.loose += loose
+        return sum(len(v) for v in new.values()), loose
+
+    def bytes(self, kernel):
+        return sum(-(-v // 16) * 16 for v in self.size[self.signature(kernel)].values())
 
 
 def processors(kernel):
@@ -140,7 +174,7 @@ def processors(kernel):
     return ["brisc" if cfg.processor == ttnn.DataMovementProcessor.RISCV_0 else "ncrisc"]
 
 
-def program_entry(desc, mesh_shape, sizes, best):
+def program_entry(desc, mesh_shape, cache):
     """The program's entry in the ring as the host sizes it (dispatch.cpp finalize_rt_args / finalize_sems /
     finalize_cbs / finalize_kernel_bins, each the largest over the kernel groups, a kernel group being the cores with
     the same kernels), the largest over the chips' programs: (bytes, {"rta", "sems", "cbs", "text"} of that chip,
@@ -158,9 +192,7 @@ def program_entry(desc, mesh_shape, sizes, best):
         per_core = {}
         for kernel in prog.kernels:
             name = Path(str(kernel.kernel_source)).stem
-            got = sizes.get(name) or best.get(name) or {}
-            size = sum(up(got.get(p, 0)) for p in processors(kernel))
-            assert size, f"no binary of {name} in the cache"
+            size = cache.bytes(kernel)
             for core in ttnn.corerange_to_cores(kernel.core_ranges):
                 try:
                     args = len(kernel.runtime_args[core.x][core.y])
@@ -349,7 +381,7 @@ def test_launch_ring(monkeypatch):
         out = real(io, desc)
         if state["names"] is None:
             return out
-        kernel_names = set()
+        kernels = []
         rows, cols = tuple(model.mesh.shape)
         for coord in [(r, c) for r in range(rows) for c in range(cols)]:
             mc = ttnn.MeshCoordinate(*coord)
@@ -357,10 +389,10 @@ def test_launch_ring(monkeypatch):
                 prog = desc[ttnn.MeshCoordinateRange(mc, mc)]
             except Exception:
                 continue
-            kernel_names |= {Path(str(k.kernel_source)).stem for k in prog.kernels}
-        sizes = cache.touched(kernel_names, t0)
-        (total, parts, coord, core, ks), groups = program_entry(desc, (rows, cols), sizes, cache.best)
-        seen.append((state["names"].pop(0), total, parts, coord, core, ks, groups, len(sizes), len(kernel_names)))
+            kernels += list(prog.kernels)
+        fresh, loose = cache.attribute(kernels, t0)
+        (total, parts, coord, core, ks), groups = program_entry(desc, (rows, cols), cache)
+        seen.append((state["names"].pop(0), total, parts, coord, core, ks, groups, fresh, loose))
         return out
 
     model = DM.DecodeModel.open(layers=TD.LAYERS, max_positions=16_384, check_every=0, mlp_split=TD.SPLIT)
@@ -392,8 +424,8 @@ def test_launch_ring(monkeypatch):
         kinds[(kind, total)] = True
         logger.info(
             f"HY4_RING {label} PROGRAM {name}: entry {total} B = {parts} (chip {coord}; the largest binaries on core "
-            f"{core}: " + ", ".join(f"{n} {s}" for n, s in ks) + f"); {groups} kernel groups on the root; {fresh} of "
-            f"{n_k} kernel names compiled for it"
+            f"{core}: " + ", ".join(f"{n} {s}" for n, s in ks) + f"); {groups} kernel groups on the root; {fresh} "
+            f"kernels new with it, {n_k} of them sized by an upper bound"
         )
     logger.info(
         f"HY4_RING {label}: the mesh opened with the ring {DEFAULT_RING + EXTRA} B ({EXTRA} B more than the default); "
@@ -427,6 +459,21 @@ def test_launch_ring(monkeypatch):
                     for i, g in enumerate(got)
                 )[:6000]
             )
+    # ---- the traces test_step_map.py measures the boundaries in: a prefix of the step that ends with a layer's MLP
+    # program, with its P1, with its P2. A trace is laid out for ITS programs (a binary that is not used again in the
+    # trace goes to the top of the ring), so a prefix does not have the step's stalls: what the replay gives for the
+    # LAST launch of each, next to the gap the board shows before that program.
+    names = [name for name, *_ in seen]
+    last = {}
+    for kind in ("p1", "p2", "mlp"):
+        for i, name in enumerate(names):
+            if name.startswith(kind + "["):
+                g = trace_stalls(launches[: i + 1], RING)[-1]
+                last[name] = "-" if g[0] is None else f"{g[0]}{'*' if g[1] else ''}"
+    logger.info(
+        f"HY4_RING {label} RING {RING} B, the LAST launch of the trace that ends with it (test_step_map.py's prefixes "
+        f"and BOUNDS traces; 1 = stalled on the program directly before): " + " ".join(f"{k}:{v}" for k, v in last.items())
+    )
     # ---- the 78-layer step's trace from the same programs (the checkpoint's full-indexer layers; layer 0 dense)
     if TD.LAYERS != 78 and {("p1", False, False), ("p1", True, False), ("p1", True, True)} <= set(size_of):
         names, long = ["IN"], [(("IN",), *size_of[("IN",)])]
@@ -439,15 +486,26 @@ def test_launch_ring(monkeypatch):
                 long.append((pid, *size_of[pid]))
         names.append("HEAD")
         long.append((("HEAD",), *size_of[("HEAD",)]))
-        for ring in sorted({RING, DEFAULT_RING} | {DEFAULT_RING + k * 8192 for k in (1, 2, 3, 4, 6, 8, 12, 16, 24)}):
+        for ring in sorted({RING, DEFAULT_RING} | {DEFAULT_RING + k * 8192 for k in (1, 2, 3, 4, 5, 6, 8, 10, 12, 14, 15, 16, 24)}):
             got = trace_stalls(long, ring)
             by_kind = {}
             for i, g in enumerate(got):
                 if g[0] == 1:
                     kind = names[i].split("[")[0]
                     by_kind[kind] = by_kind.get(kind, 0) + 1
+            # (the binaries' sizes here are upper bounds from the cache, and the layout is not monotonic in them:
+            # the same replay with every program's binaries up to 1 KB smaller, 40 draws)
+            import random
+
+            rng = random.Random(1)
+            draws = []
+            for _ in range(40):
+                shrink = {pid: 16 * rng.randrange(0, 65) for pid in size_of}
+                jit = [(pid, nb, max(16, b - shrink[pid])) for pid, nb, b in long]
+                draws.append(sum(1 for g in trace_stalls(jit, ring) if g[0] == 1))
             logger.info(
                 f"HY4_RING {label} 78 LAYERS ({len(full78)} full-indexer) RING {ring} B: {len(long)} launches, "
                 f"binaries written again at {sum(1 for g in got if g[2])}, a stall on the program directly before at "
-                f"{sum(by_kind.values())}: {by_kind}"
+                f"{sum(by_kind.values())}: {by_kind}; with the binaries 0 to 1,024 B smaller (40 draws): "
+                f"min {min(draws)} median {sorted(draws)[20]} max {max(draws)}, {sum(1 for d in draws if d == 0)} draws without one"
             )

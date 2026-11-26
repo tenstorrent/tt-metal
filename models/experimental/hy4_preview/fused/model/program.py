@@ -277,6 +277,10 @@ class Stack:
         # (HY4_MLP_ROLE_BUFFERS=1 on the 8-row layout: the MoE's large buffers per role, fused/layer_mlp moe_defaults;
         # a head's reduce cores are then the ones outside the down columns, as on the 16-row layout)
         self.mlp_role_buffers = bool(M.moe_defaults(arena=True).get("role_buffers"))
+        # MlpLayer(site_resident=True) (HY4_MLP_SITE_RESIDENT=1): us the fetch of the MLP site's data waits after
+        # P2's launch on the root (the root's row readers and post units read DRAM at P2's start; the fetch has
+        # until P2's end). HY4_MLP_SITE_FETCH_HOLD_US.
+        self.site_fetch_hold_us = float(os.environ.get("HY4_MLP_SITE_FETCH_HOLD_US", "30"))
         self.mlp_reduce = list(M.REDUCE16 if rows16 or self.mlp_role_buffers else M.REDUCE)
         self.arena_bytes = lay.arena
         assert rows16 or (self.mlp_ranges, self.arena_bytes) == (
@@ -766,6 +770,11 @@ class Stack:
         (measurement: next to a 16-row pass, which has no post-mix yet): the MLP program without its own."""
         a = self._set_of(state)
         self._use(state)
+        m = state.mlp
+        mlp_built = None
+        if getattr(m, "site_resident", False):
+            # (the MLP program first: P2's fetch of the MLP site's data needs the place the MLP program gives them)
+            mlp_built = self._mlp_program(m, mlp_post)
         a._p2_chip = self._p2_chip
         try:
             p1 = a.p1(post=post)
@@ -778,14 +787,22 @@ class Stack:
                 self.audits.append((state.key, "p1", coord, a.feed_audit("p1", coord)))
                 self.audits.append((state.key, "p2", coord, a.feed_audit("p2", coord)))
         a._programs = {}
-        m = state.mlp
+        io, desc = mlp_built if mlp_built is not None else self._mlp_program(m, mlp_post)
+        return [("p1", *p1)] + (self.selection_programs(state) if state.full else []) + [("p2", *p2), ("mlp", io, desc)]
+
+    def _mlp_program(self, m, mlp_post):
+        """(io, MeshProgramDescriptor) of the layer's MLP program as this module assembles it (the canary on the heads;
+        the timing build's stamp words of the resident site's relay)."""
+        if getattr(m, "site_resident", False) and self.timing:
+            # (the attention transport's stamp words of the root's reduce cores: nothing else writes them in the
+            # MLP program)
+            m.fetch_stamps = self.a.t.word_address(tp.W_STAMP)
         m._chip_program = lambda coord, post_: self._mlp_chip(m, coord, post_)
         try:
             io, desc = m.program(post=bool(mlp_post))
         finally:
             del m._chip_program
-        io = [t for t in io if not isinstance(t, Alias)]
-        return [("p1", *p1)] + (self.selection_programs(state) if state.full else []) + [("p2", *p2), ("mlp", io, desc)]
+        return [t for t in io if not isinstance(t, Alias)], desc
 
     def selection_programs(self, state):
         """[(name, io, MeshProgramDescriptor)] of a full layer's scan, merge and cut, between its P1 and its P2. The
@@ -866,7 +883,38 @@ class Stack:
         if stage == "all" and self._has_canary(coord):
             desc.kernels = list(desc.kernels) + [self._canary_kernel("p2")]
             io = io + [self.canary]
+        m = self._current.mlp
+        if stage == "all" and tuple(coord) == self.topo.root and getattr(m, "site_resident", False):
+            io = io + self._site_fetch_in_p2(desc, m)
         return desc, io
+
+    def _site_fetch_in_p2(self, desc, m):
+        """MlpLayer(site_resident=True): the fetch of the layer's MLP site data rides in the root's P2 (fused/layer_mlp
+        site_fetch.py). On the root's site cores P2 leaves the first data-movement processor idle on one column (its
+        reduce cores and four cores without a role); each of those fetches its own data and relays those of the merge
+        core of its grid row. The data go where the MLP program built for this layer has its site's buffers
+        (``m.site_offset``: the MLP program is built before P2, layer_programs). Returns the io tensors to add."""
+        assert m.site_offset is not None, "the layer's MLP program is built before its P2"
+        site = [(c.x, c.y) for c in self.site.cores]
+        taken = set()
+        for kernel in desc.kernels:
+            cfg = kernel.config
+            if isinstance(cfg, ttnn.WriterConfigDescriptor) or (
+                isinstance(cfg, ttnn.DataMovementConfigDescriptor)
+                and cfg.processor == ttnn.DataMovementProcessor.RISCV_0
+            ):
+                taken |= {(c.x, c.y) for c in ttnn.corerange_to_cores(kernel.core_ranges)}
+        free = [c for c in site if c not in taken]
+        busy = [c for c in site if c in taken]
+        assert free, "P2 leaves no site core's first processor idle"
+        fetchers = {c: [c] for c in free}
+        for c in busy:  # (the idle core of the same grid row, else the one with the fewest)
+            same = [f for f in free if f[1] == c[1]]
+            fetchers[min(same or free, key=lambda f: len(fetchers[f]))].append(c)
+        stamps = self.mt.word_address(tp.W_STAMP) if self.timing else None
+        return m._fetch().append_riding(
+            desc, self._current.site_mlp, m.site_offset, fetchers, hold_us=self.site_fetch_hold_us, stamps=stamps
+        )
 
     def _mlp_chip(self, m, coord, post):
         desc, io = type(m)._chip_program(m, coord, post)
