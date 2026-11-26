@@ -315,6 +315,11 @@ class MlpLayer:
         self.mesh = mesh_device
         self.topo = tp.Topology(tuple(mesh_device.shape), root, chips)
         self.timing = timing
+        # (site_resident: the environment's default for the 8-row program on its own layout only; asked for by
+        # argument, anything else is refused)
+        plain = rows == L.ROWS and not root_free and shared_with is None
+        self.site_resident = (SITE_RESIDENT_DEFAULT and plain) if site_resident is None else bool(site_resident)
+        assert not self.site_resident or plain, "site_resident: the 8-row program on the first site of its own layout"
         assert rows in (L.ROWS, ROWS16), rows
         self.rows = rows
         self.payload = 2 * rows * HIDDEN
@@ -431,6 +436,10 @@ class MlpLayer:
             # the root's router cores start their prefetch when the site has fetched its fn pages (the site reads
             # them from DRAM at the launch: together the site took 43.1 us instead of 33.3, log g50m_lat_full)
             default = ROOT_PREFETCH_DELAY16 if wide else ROOT_PREFETCH_DELAY
+            if self.site_resident and "HY4_MLP_ROOT_DELAY_US" not in os.environ:
+                # (the resident site reads nothing from DRAM at the launch, and x reaches the root's hub 15 us
+                # earlier: held back, the root's router phase was 35.1 us against 29.0, log g50x_sr_lat_solo)
+                default = 0
             delay = default if root_prefetch_delay_us is None else int(root_prefetch_delay_us * 1350)
             root_kwargs["router_prefetch_delay"] = delay
         # 16 rows: the second site's cores leave the root's MoE placement (their working cores to idle ones)
@@ -503,11 +512,6 @@ class MlpLayer:
         # clearing of 336 status words before the hub waits for x instead of between x's arrival and its multicast
         # (kernels/mlp_hub.cpp, fused/moe hub_router.cpp hy4_moe_hub_early). MoE layers only.
         self.hub_early = HUB_EARLY_DEFAULT
-        # (the environment's default: the 8-row program on its own layout only; asked for by argument, anything else
-        # is refused)
-        plain = rows == L.ROWS and not root_free and shared_with is None
-        self.site_resident = (SITE_RESIDENT_DEFAULT and plain) if site_resident is None else bool(site_resident)
-        assert not self.site_resident or plain, "site_resident: the 8-row program on the first site of its own layout"
         self.site_offset = None  # where the resident site's data lie in the site cores' buffer space (a built program)
         self.chain_hold_us = CHAIN_HOLD_US
         self.fetch_stamps = None  # (measurement) an L1 address of 4 words on the root's reduce cores for the relay
