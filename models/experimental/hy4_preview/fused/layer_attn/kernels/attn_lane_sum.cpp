@@ -7,6 +7,8 @@
 // slots are added in chip order with Float32 adds in the SFPU (fused/collective/kernels/collective_compute.hpp
 // sum_slots, the collective's own reduce), bit-equal on every chip.
 //
+// HY4A_LANE_FOLD: NOT TO BE ENABLED as it is (program.py AttnLayer(lane_fold=): it ran in P1 alone, and the first
+// P1 + P2 trace with it on 32 chips left a chip stalled; see there).
 // HY4A_LANE_FOLD (program.py AttnLayer(lane_fold=True); 8 token rows): four chips' statistic tiles land in ONE page,
 // chip c in face c % 4 of page c / 4 (a statistic tile is exactly a face's bytes), so the landing is 8 pages instead
 // of 32, and the kernel adds only what the hub reads: per page the 2 units of each face that hold the lane sums

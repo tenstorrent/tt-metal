@@ -830,9 +830,11 @@ class AttnLayer:
         # landing (chip c: face c % 4 of page c / 4; the op sends the tile's 1,024 B instead of a 4 KB page) and the
         # hub's compute kernel adds only the lane sums (attn_lane_sum.cpp HY4A_LANE_FOLD): 8 unpacks and 64 unit
         # adds instead of 32 and 31 full-tile adds. Another order of the Float32 adds than chip order.
-        # None: the environment's HY4_ATTN_LANE_FOLD ("1": on).
-        if lane_fold is None:
-            lane_fold = _os.environ.get("HY4_ATTN_LANE_FOLD") == "1"
+        # NOT TO BE ENABLED as it is: it passed in P1 alone (one chip and 32 chips, 1,100 traced runs, 6 us faster),
+        # and the first P1 + P2 trace with it on 32 chips left one chip stalled without a bound and the Galaxy had to
+        # be reset (2026-11-26 02:56 UTC, log g50a_fold_a; the suspect is this kernel's compute side on the query hub
+        # core, which is an attention core of sparse_mla in P2). It has no environment switch: only an explicit
+        # argument turns it on, and that needs a one-chip chain P1 | P2 | P1 alone first.
         self.lane_fold = bool(lane_fold) and rows == L.ROWS
         self.col_order = col_order or _os.environ.get("HY4_ATTN_COL_ORDER", "index")
         assert self.col_order in ("index", "rot", "alt"), self.col_order
