@@ -19,6 +19,9 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "moe_common.hpp"
+#ifdef STREAM_THEN_CUT
+#include "router_pick.hpp"
+#endif
 
 #ifndef PLAIN_TERMS
 #define PLAIN_TERMS 1
@@ -66,11 +69,18 @@ void kernel_main() {
     [[maybe_unused]] volatile tt_l1_ptr uint16_t* ids =
         reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(cb_meta) + hy4moe::META_IDS);
 
+#ifdef STREAM_EARLY
+    // (program.py router_prefetch: the router's weights) The one item is streamed whatever happens and from the
+    // kernel's start: nothing here depends on the layer's input, and the compute kernel takes every block.
+    [[maybe_unused]] volatile tt_l1_ptr uint32_t* unused_ctl = ctl;
+    const uint32_t total = pb;
+#else
     // BRISC saw the hub's release (or gave up): ctl[0] = U
     noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(hy4moe::SEM_LOCAL)), 1);
     noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(hy4moe::SEM_LOCAL)), 0);
     invalidate_l1_cache();
     const uint32_t total = ctl[0] * pb;
+#endif
     if (residue >= total || index == hy4moe::CFG_IDLE) {
         return;
     }
@@ -144,4 +154,50 @@ void kernel_main() {
         cb_push_back(cb_w, block_tiles);
         trid_to_wait = trid_to_wait == ring_blocks ? 1 : trid_to_wait + 1;
     }
+#if defined(STREAM_STAMPS) && defined(HY4_TIMING)
+    // Measurement only (probe "router_stamps", a router core, data movement side): the core's wall clock when the
+    // last weight block was pushed (sync word 5) and when the compute kernel has taken every block (word 6: the
+    // ring is empty again; a bounded wait). With the BRISC's clock at x (word 7) and its stamp of the score tile
+    // this brackets the compute kernel's phases from outside.
+    {
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(5))[0] =
+            *reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
+        for (uint32_t spin = 0; spin < HY4_SPIN_LIMIT; ++spin) {
+            if (cb_pages_reservable_at_back(cb_w, ring_blocks * block_tiles)) {
+                break;
+            }
+        }
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(6))[0] =
+            *reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
+    }
+#endif
+#ifdef STREAM_THEN_CUT
+    // (program.py router_cut2: a router core) With the weights in, this RISC has nothing left to do: it cuts the
+    // upper half of the rows of this core's score tile for the BRISC (router_writer.cpp ROUTER_CUT2), which gives it
+    // the tile's address once the tile and the bias are in L1, or 0xFFFFFFFF when there is none. Bounded.
+    {
+        volatile tt_l1_ptr uint32_t* cut_go =
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(hy4moe::SEM_CUT_GO));
+        uint32_t tile = 0;
+        for (uint32_t spin = 0; spin < HY4_SPIN_LIMIT && tile == 0; ++spin) {
+            invalidate_l1_cache();
+            tile = cut_go[0];
+        }
+        cut_go[0] = 0;  // seen (or given up): cleared for the next launch
+        if (tile != 0 && tile != 0xFFFFFFFFu) {
+            invalidate_l1_cache();
+            hy4moe::cut_rows<8>(
+                reinterpret_cast<const uint32_t*>(tile),
+                reinterpret_cast<const int32_t*>(get_write_ptr(cb_ctl) + 16),
+                index,
+                HY4_ROWBUF,
+                ROWS / 2,
+                ROWS);
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(hy4moe::SEM_CUT_DONE))[0] = 1;
+        }
+    }
+#endif
+#ifdef HY4_END_MARKS  // (test only) this kernel ended, after this many blocks: the core's sync word 12
+    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(12))[0] = 0xE0D00000u | issued;
+#endif
 }

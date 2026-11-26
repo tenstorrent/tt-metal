@@ -83,6 +83,14 @@ void kernel_main() {
     const uint32_t t0 = hy4moe::now();
     uint32_t t_first = t0;
 #endif
+#if defined(HY4_EVENTS) && defined(HY4_TIMING)
+    // Measurement only: per item of this core the wall clock (cycles after its release) when its partial sums were
+    // packed and when they were handed to the finisher, in this core's words of the probe buffer at HY4_EVENTS
+    // (local stores): [count | per item: packed, handed].
+    volatile tt_l1_ptr uint32_t* events = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(HY4_EVENTS);
+    uint32_t n_events = 0;
+    events[0] = 0;
+#endif
 
     for (uint32_t v = residue; v < total; v += modulus) {
         const uint32_t slot = v / pb;
@@ -95,6 +103,9 @@ void kernel_main() {
         const uint32_t fx = kernel_compile_time_args[fin_ct + 2 * f];
         const uint32_t fy = kernel_compile_time_args[fin_ct + 2 * f + 1];
         cb_wait_front(cb_out, 2);
+#if defined(HY4_EVENTS) && defined(HY4_TIMING)
+        const uint32_t ev_packed = hy4moe::now() - t0;
+#endif
         if (!send_failed) {  // (bounded: a core that cannot send stops sending; the finishers give up on their own)
             if (hy4moe::write_buf_free()) {
                 noc_async_write(get_read_ptr(cb_out), get_noc_addr(fx, fy, part_l1 + entry * part_bytes), part_bytes);
@@ -107,6 +118,13 @@ void kernel_main() {
             }
         }
         cb_pop_front(cb_out, 2);
+#if defined(HY4_EVENTS) && defined(HY4_TIMING)
+        if (n_events < 31) {
+            events[1 + 2 * n_events] = ev_packed;
+            events[2 + 2 * n_events] = hy4moe::now() - t0;
+            events[0] = ++n_events;
+        }
+#endif
 #ifdef HY4_TIMING
         if (v == residue) {
             t_first = hy4moe::now();

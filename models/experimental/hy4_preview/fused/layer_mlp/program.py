@@ -222,6 +222,10 @@ class MlpLayer:
         self._hub_names = ("x", "out", "meta", "status") + (
             ("scores", "bias", "picks", "cand") if self.op.router else ()
         )
+        # moe_kwargs row_mask=True: the rows that decode in a pass (set_rows; the MoE hub's word, on every chip)
+        self.row_mask = bool(getattr(self.op, "row_mask", False))
+        if self.row_mask:
+            self._hub_names += ("rows",)
         # (the root's instance takes the first one's hub tensors: given to it at once, nothing to free)
         root_tensors = {name: getattr(self.op, name) for name in self._hub_names}
         self.op_root = moe.RoutedExperts(
@@ -258,6 +262,8 @@ class MlpLayer:
         self.table = None
         self.w_gate_up = self.w_down = None
         self._programs = {}
+        if self.row_mask and isinstance(self.op.rows, ttnn.Tensor):  # (a caller's own buffer: the caller writes it)
+            self.set_rows((1 << L.ROWS) - 1)
         ttnn.synchronize_device(mesh_device)
 
     # ------------------------------------------------------------------------------------------ construction
@@ -481,6 +487,17 @@ class MlpLayer:
         """[8, 4, 6144] -> the root's streams (written to every chip: only the root's are used)."""
         pages = ihc_layout.streams_to_pages(x).reshape(1, 1, 32, -1)
         ttnn.copy_host_to_device_tensor(replicated(self.mesh, pages, ttnn.float32, ttnn.TILE_LAYOUT), self.streams)
+
+    def set_rows(self, mask):
+        """moe_kwargs row_mask=True: the rows that decode in the next passes, bit r = row r, to every chip's hub (it
+        stays until the next call; all rows at construction). A row whose bit is clear picks no experts and its row
+        of F is zero."""
+        assert self.row_mask and 0 <= mask < 1 << L.ROWS, mask
+        assert isinstance(
+            self.op.rows, ttnn.Tensor
+        ), "the mask word is the caller's buffer (hub_tensors): write it there"
+        words = torch.full((1, 16), mask, dtype=torch.int32)
+        ttnn.copy_host_to_device_tensor(replicated(self.mesh, words, ttnn.uint32), self.op.rows)
 
     def set_f(self, f):
         """[8, 6144] -> the site's F tensor (the output of the sublayer before, for program(post=True))."""
