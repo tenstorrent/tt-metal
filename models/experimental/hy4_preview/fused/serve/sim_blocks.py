@@ -197,7 +197,8 @@ class BlockSim(PolicySim):
         dt = 0.0
         if self.tables_dirty:  # the binding changed: the rows are dealt again, the tables written
             dealt = pol.deal_rows(
-                len(users), cfg.rows, self.verify, accept_ge(cfg.accept), cfg.decode_cost, cfg.draft_pass_s, self._rot
+                len(users), cfg.rows, self.verify, accept_ge(cfg.accept), cfg.decode_cost, cfg.draft_pass_s, self._rot,
+                pol.block_weights(cfg.block_rule, [u.req.osl for u in users], [u.out for u in users], cfg.block_young),
             )
             self._rot += 1
             for u, w in zip(users, dealt):

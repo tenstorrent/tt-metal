@@ -544,9 +544,12 @@ class Scheduler:
         users = [r for r in self.rows if r is not None]
         if not users:
             return
+        weights = pol.block_weights(
+            self.cfg.block_rule, [r.max_new for r in users], [r.generated for r in users], self.cfg.block_young
+        )
         width = pol.deal_rows(
             len(users), self.cfg.rows, self.block_max, self._accept_ge, self.engine.pass_cost, self.cfg.draft_pass_s,
-            self._rotate,
+            self._rotate, weights,
         )
         self._rotate += 1
         self.c["layouts"] += 1

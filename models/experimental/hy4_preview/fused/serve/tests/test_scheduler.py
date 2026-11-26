@@ -330,9 +330,12 @@ def make_blocks(start=True, eos_id=None, **kw):
     return cfg, eng, sched, Client(sched)
 
 
-@pytest.mark.parametrize("rows, block_max", [(8, 2), (8, 4), (16, 2), (16, 4)])
-def test_blocks_tokens_and_contract(rows, block_max):
-    cfg, eng, sched, client = make_blocks(start=False, rows=rows, block_max=block_max, kv_tokens=64 * FRAME)
+@pytest.mark.parametrize(
+    "rows, block_max, rule",
+    [(8, 2, "equal"), (8, 4, "equal"), (16, 2, "equal"), (16, 4, "equal"), (8, 4, "short"), (16, 4, "short"), (8, 2, "young"), (16, 4, "young")],
+)
+def test_blocks_tokens_and_contract(rows, block_max, rule):
+    cfg, eng, sched, client = make_blocks(start=False, rows=rows, block_max=block_max, block_rule=rule, kv_tokens=64 * FRAME)
     rng = np.random.default_rng(8)
     wants = [37, 5, 64, 1, 2, 50, 23, 41, 3, 60, 17]
     reqs = [client.send(rng.integers(0, 120000, 4100 + 300 * i).astype(np.int32), m, ignore_eos=True) for i, m in enumerate(wants)]
@@ -401,7 +404,7 @@ def test_layout_weighs_a_row_against_the_pass():
     ge = accept_ge(cfg.accept)
     for users in range(1, 13):
         sched.rows = [None] * cfg.rows
-        fake = [type("R", (), {"row": i})() for i in range(users)]
+        fake = [type("R", (), {"row": i, "max_new": 100, "generated": 0})() for i in range(users)]
         for i, r in enumerate(fake):
             sched.rows[i] = r
         sched._layout()
@@ -417,6 +420,39 @@ def test_layout_weighs_a_row_against_the_pass():
             more[0] += 1
             assert rate(more) <= rate(widths) + 1e-12, (users, widths)
         assert rate(widths) >= rate([1] * users) - 1e-12
+
+
+def test_layout_by_length():
+    """The rules that weigh a row by the request: "short" (1 / output limit) and "young" (1 / (128 + tokens so far))
+    give the rows to the requests with the fewest tokens; a long one keeps one row where a further row would cost
+    the short ones more than it gives; with equal lengths both are the equal rule."""
+    from models.experimental.hy4_preview.fused.serve import policy as pol
+    from models.experimental.hy4_preview.fused.serve.config import accept_ge
+
+    ge = accept_ge("agentx")
+    for rows in (8, 16):
+        cfg = ServeConfig.load(rows=rows, block_max=4, pass_rows=True)
+        deal = lambda users, weights, bm=4: pol.deal_rows(users, rows, bm, ge, cfg.decode_cost, cfg.draft_pass_s, 0, weights)
+        short = pol.block_weights("short", [30, 2000, 30], [0, 0, 0])
+        assert deal(3, short) == ([4, 1, 3] if rows == 8 else [4, 1, 4])
+        young = pol.block_weights("young", [4000] * 3, [5, 3000, 40])
+        assert deal(3, young) == ([4, 1, 3] if rows == 8 else [4, 1, 4])
+        assert pol.block_weights("equal", [30, 2000], [0, 0]) is None
+        for users in range(1, 9):
+            assert deal(users, [1 / 300] * users) == deal(users, None)
+    # through the scheduler: the short request's block is the deep one while both decode
+    cfg, eng, sched, client = make_blocks(start=False, rows=8, block_max=4, block_rule="short", kv_tokens=64 * FRAME)
+    rng = np.random.default_rng(12)
+    long_ = client.send(rng.integers(0, 120000, 4100).astype(np.int32), 3000, ignore_eos=True)
+    short_ = client.send(rng.integers(0, 120000, 4400).astype(np.int32), 60, ignore_eos=True)
+    sched.start()
+    assert client.wait(long_, short_) == ["length"] * 2
+    both = [p for p in eng.blocks_seen if len(p) == 2]
+    assert both and all(p[0][0].position < 4399 <= p[1][0].position for p in both)  # the long one first (slot 0)
+    assert max(len(p[0][0].rows) for p in both) == 1 and max(len(p[1][0].rows) for p in both) == 4
+    assert max(len(b.rows) for p in eng.blocks_seen if len(p) == 1 for b, _ in p) == 4  # alone, the long one has the rows
+    sched.stop()
+    assert sched.fatal is None
 
 
 def test_drawn_acceptance_is_the_measured_histogram():

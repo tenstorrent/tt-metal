@@ -85,6 +85,12 @@ class ServeConfig:
     # first one carry drafts; a pass with drafts costs draft_pass_s more (the MTP layer's pass and its head: 1.7 ms,
     # an estimate of goal50/draft/CHANGES.md 9); the accepted drafts of a block are drawn from ACCEPT_HIST[accept].
     block_max: int = 1
+    # The rows of a pass (policy.deal_rows): "equal" blocks first; "short": a row is worth 1 / the request's output
+    # limit (the fewest tokens first; the limit is the length where the client asks for exact lengths, as AgentX
+    # does); "young": 1 / (block_young + the tokens it has so far), which needs no knowledge of the length. Dealt
+    # where the binding changes (dealing again every 8 or 32 passes gave nothing in the simulator).
+    block_rule: str = "equal"
+    block_young: int = 128
     draft_pass_s: float = 0.0017
     accept: str = "agentx"
     accept_seed: int = 1
