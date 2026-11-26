@@ -63,6 +63,11 @@ void kernel_main() {
     constexpr uint32_t ct = 2;
 
     constexpr bool transpose = false;
+#ifdef HY4_GATE_UP_SHARED  // layout.py order "shared": a block is [kb gate tiles][kb up tiles] (stream_reader.cpp)
+    constexpr bool read_transposed = true;
+#else
+    constexpr bool read_transposed = false;
+#endif
     constexpr auto dest_layout = CustomMmDestLayout::DefaultSplitAcc;
     constexpr uint32_t passes = HY4_FID_PASSES;
     hifi_mm_block_init<passes, HY4_FID_STEP, transpose, dest_layout>(cb_x, cb_w, cb_out, ct);
@@ -92,7 +97,7 @@ void kernel_main() {
             const uint32_t blk = b % item_blocks;  // a plain slot's second term covers the same K range again
             cb_wait_front(cb_w, kb * ct);
 #ifndef HY4_NO_MATH
-            hifi_mm_block<passes, dest_layout, false>(cb_x, cb_w, k0 + blk * kb, 0, 0, kb, ct);
+            hifi_mm_block<passes, dest_layout, false, read_transposed>(cb_x, cb_w, k0 + blk * kb, 0, 0, kb, ct);
 #endif
             cb_pop_front(cb_w, kb * ct);
         }

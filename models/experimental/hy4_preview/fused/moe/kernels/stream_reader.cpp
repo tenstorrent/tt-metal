@@ -10,6 +10,11 @@
 // into a ring of ring_blocks blocks, extra_in_flight + 1 blocks outstanding (one transaction id per block).
 // With PLAIN_TERMS = 2 a plain slot (ctl[1] = the first one) is stored as two consecutive entries (the weight as
 // two BFP4 terms, layout.py two_terms): its item is followed by the same item of the next entry.
+// With HY4_GATE_UP_SHARED the gate|up stream is in the shared order (layout.py order "shared": an entry is its gate
+// tiles K-major, then its up tiles): the gate|up reader (the one whose residue is its index; the define reaches every
+// kernel of the program) takes each block's first half of packets from the gate tiles and the second half from the
+// up tiles item_bytes / 2 further on, so a block lands as [kb gate tiles][kb up tiles] (gate_up_compute.cpp reads it
+// column-major). Same bank, same bytes, same packets.
 //
 // The core's constants (stream address, bank, virtual channel, index) are its sync words (moe_common.hpp CFG_*).
 // compile-time args: [cb_w, cb_ctl, cb_meta, pb, item_bytes, item_blocks, block_tiles, block_bytes, n_pk, ring_blocks,
@@ -41,6 +46,11 @@ void kernel_main() {
     const uint32_t vc = hy4moe::cfg(hy4moe::CFG_VC);
     const uint32_t index = hy4moe::cfg(hy4moe::CFG_INDEX);
     const uint32_t residue = residue_is_index ? index : 0;
+#if defined(HY4_GATE_UP_SHARED) && !defined(STREAM_FIXED)
+    constexpr bool split_block = residue_is_index != 0;  // the gate|up reader on the shared order
+#else
+    constexpr bool split_block = false;
+#endif
     const uint32_t core_offset = index * offset_per_index;
 
     constexpr uint32_t cb_w = get_compile_time_arg_val(0);
@@ -58,6 +68,10 @@ void kernel_main() {
 
     constexpr uint32_t pkt = block_bytes / n_pk;
     static_assert(pkt * n_pk == block_bytes && pkt <= NOC_MAX_BURST_SIZE, "a block is n_pk equal packets");
+    static_assert(!split_block || (pb == 1 && n_pk % 2 == 0), "shared order: one item an entry, two halves a block");
+    // bytes the item's read position moves per block, and to the same item of the next entry after an item
+    constexpr uint32_t block_step = split_block ? block_bytes / 2 : block_bytes;
+    constexpr uint32_t up_offset = item_bytes / 2;  // split_block: the up tiles of the item
     static_assert(ring_blocks >= extra_in_flight + 2 && ring_blocks <= 15, "ring size (one transaction id per block)");
 
     const uint32_t cb_base = get_write_ptr(cb_w);  // the ring's first block (nothing reserved yet)
@@ -105,16 +119,21 @@ void kernel_main() {
         for (uint32_t blk = 0; blk < n_blocks; ++blk) {
 #if PLAIN_TERMS > 1
             if (blk > 0 && blk % item_blocks == 0) {
-                src += expert_stride - item_bytes;  // the same item of the next entry
+                src += expert_stride - item_blocks * block_step;  // the same item of the next entry
             }
 #endif
 #ifndef HY4_NO_READ
             noc_async_read_set_trid(trid);
+            uint32_t at = src;
             for (uint32_t p = 0; p < n_pk; ++p) {
-                noc_async_read_one_packet_with_state_with_trid(w_base, src, l1_write, trid);
-                src += pkt;
+                if (split_block && p == n_pk / 2) {
+                    at = src + up_offset;  // the block's up tiles
+                }
+                noc_async_read_one_packet_with_state_with_trid(w_base, at, l1_write, trid);
+                at += pkt;
                 l1_write += pkt;
             }
+            src += block_step;
 #else  // measurement only: hand compute whatever the ring holds
             l1_write += block_bytes;
 #endif
