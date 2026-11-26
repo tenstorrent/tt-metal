@@ -257,7 +257,7 @@ class MlpLayer:
             and no post-mix (fused/ihc_site does not take such an F apart).
         f (16 rows, out_split False): F's buffer; made here when None.
         pair_sum: the reduce cores' sums two slots at a time through the FPU (Transport(pair_sum=); default:
-            HY4_MLP_PAIR_SUM, else off at 8 rows and on at 16). A caller's own transport decides for itself.
+            HY4_MLP_PAIR_SUM, else off at 8 rows and on at 16); set on a caller's transport as well.
         shared_with: another MlpLayer, built first with the larger row count and its own arena: the other program
             set of the same layers ("the 8-row programs on the 16-row layout"). This one then uses that one's arena
             at its offsets, its site and the site's rows, its hub's small tensors (scores, picks, bias, status, the
@@ -429,7 +429,9 @@ class MlpLayer:
                 timing=timing,
                 pair_sum=self.pair_sum,
             )
-        # (a caller's transport names its own reduce cores: they are this half's)
+        # (a caller's transport is this half's too: its reduce cores are read back, and its reduce cores' kind of
+        # sum is this half's choice: the model's MLP transport follows HY4_MLP_PAIR_SUM without an edit there)
+        self.t.pair_sum = self.pair_sum
         self.reduce = [tuple(c) for c in self.t.reduce_cores((-1, -1))]
         self.root_reduce = [tuple(c) for c in self.t.reduce_cores(self.topo.root)]
         assert self.t.payload_bytes == self.payload, (self.t.payload_bytes, self.payload)
