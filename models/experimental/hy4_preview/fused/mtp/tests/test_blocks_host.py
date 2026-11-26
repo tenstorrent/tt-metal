@@ -56,7 +56,7 @@ def test_procedure_on_the_toy(monkeypatch):
     blocks = HostBlocks(Toy())
     truth, kept = T.run_plain(blocks, seqs, "host")
     assert all(len(t) == 13 + 22 for t in truth) and all(len(k) == 22 for k in kept)
-    mixed = lambda c, p, k: (p * 7 + c * 3) % (k + 1)
+    mixed = lambda c, p, k: ((p + 3 * c) * 2654435761 >> 9) % (k + 1)
     runs = [
         ("B4 ORACLE", P.Layout.uniform(8, 4), [0, 4], [1, 5], lambda c, p, k: k),
         ("B4 MIXED", P.Layout.uniform(8, 4), [0, 4], [2, 6], mixed),

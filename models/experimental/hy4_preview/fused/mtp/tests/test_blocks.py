@@ -110,6 +110,14 @@ class Unions:
         rows = self.live if rows is None else rows
         return [len(set(p[rows].flatten().tolist())) for p in self.picks.values()]
 
+    def group_max(self, per_group=64):
+        """Per MoE layer the largest number of picked experts one expert group holds (tp8g4: a mesh column owns 64)."""
+        out = []
+        for p in self.picks.values():
+            ids = set(p[self.live].flatten().tolist())
+            out.append(max(sum(1 for e in ids if e // per_group == g) for g in range(256 // per_group)))
+        return out
+
 
 def run_plain(blocks, seqs, label):
     """8 conversations, one a row. Returns (truth: per conversation prompt + generated tokens, kept: per
@@ -272,6 +280,7 @@ def run_time(blocks, truth, label):
             if row.token is not None and row.position + 1 < len(truth[conv_ids[row.group]])
         ]
         unions = probe.union()
+        largest = probe.group_max()
         per_group = [
             round(statistics.mean(probe.union(list(layout.rows_of(g)))), 2) for g in range(layout.groups)
         ]
@@ -283,8 +292,8 @@ def run_time(blocks, truth, label):
         logger.info(
             f"HY4_G50D {label} TIME {name}: rows at positions {sorted(set(plan.positions()))} of slots {blocks.slots}: the traced pass "
             f"{[round(v, 3) for v in runs]} ms ({REPLAYS} replays back to back, one synchronize, 3 times); expert union of the 8 rows "
-            f"per MoE layer: mean {statistics.mean(unions):.2f}, min {min(unions)}, max {max(unions)} over {len(unions)} layers; of each "
-            f"group's rows alone (mean over layers) {per_group}; greedy token = the plain run's next token on "
+            f"per MoE layer: mean {statistics.mean(unions):.2f}, min {min(unions)}, max {max(unions)} over {len(unions)} layers, the largest 64-expert "
+            f"group's share mean {statistics.mean(largest):.2f} max {max(largest)}; of each group's rows alone (mean over layers) {per_group}; greedy token = the plain run's next token on "
             f"{sum(a == b for a, b in known)} of {len(known)} rows whose next token is known"
         )
     if not blocks.framed:
@@ -336,7 +345,8 @@ def test_blocks(mesh_device):
     results = {}
     if "time" in PHASES:
         results["time"] = run_time(blocks, truth, label)
-    mixed = lambda c, p, k: (p * 7 + c * 3) % (k + 1)
+    # (right drafts 0 .. k, changing with the position: a multiplicative hash, so that no accepted count repeats itself)
+    mixed = lambda c, p, k: ((p + 3 * c) * 2654435761 >> 9) % (k + 1)
     if not FRAMES or not RANK_FIX:
         return
     if "b4_oracle" in PHASES:
