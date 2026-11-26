@@ -17,7 +17,7 @@ template ends the prompt with an empty ``<think></think>``, after which the mode
 reasoning.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 
@@ -42,7 +42,8 @@ class Observation:
     frames: torch.Tensor  # uint8 [n, 3, H, W]
     cameras: torch.Tensor  # int64 [n]
     timestamps_us: torch.Tensor  # int64 [n]
-    # Ego positions at fixed steps, oldest first, in the ego frame of the newest one.
+    # Ego positions every action-space step (``ActionSpaceConfig.dt``), oldest first, in the ego frame of
+    # the newest one.
     ego_history_xyz: torch.Tensor  # float [history_steps, 3]
     nav_text: str
     # Ego rotations at the same steps; level and straight ahead when not given.
@@ -74,13 +75,11 @@ def sort_frames(observation: Observation) -> Observation:
     assert counts == CAMERA_FRAME_COUNTS, f"frames per camera {counts}, the driving profile needs {CAMERA_FRAME_COUNTS}"
     by_time = torch.argsort(observation.timestamps_us, stable=True)
     order = by_time[torch.argsort(observation.cameras[by_time], stable=True)]
-    return Observation(
+    return replace(
+        observation,
         frames=observation.frames[order],
         cameras=observation.cameras[order],
         timestamps_us=observation.timestamps_us[order],
-        ego_history_xyz=observation.ego_history_xyz,
-        nav_text=observation.nav_text,
-        ego_history_rot=observation.ego_history_rot,
     )
 
 

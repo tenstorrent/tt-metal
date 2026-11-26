@@ -5,19 +5,23 @@
 import torch
 
 import ttnn
+from models.experimental.alpamayo2_edge.host.expert_inputs import expert_positions
 from models.experimental.alpamayo2_edge.host.mrope import mrope_cos_sin
-from models.experimental.alpamayo2_edge.reference.expert import expert_positions
 from models.experimental.alpamayo2_edge.tests.common import MODULE_PCC, assert_pcc
-from models.experimental.alpamayo2_edge.tests.expert_common import action_config, expert_config, reference_expert
+from models.experimental.alpamayo2_edge.tests.expert_common import (
+    PREFIX_LEN,
+    ROPE_DELTA,
+    action_config,
+    expert_config,
+    reference_expert,
+)
+from models.experimental.alpamayo2_edge.tests.text_common import fill_cache
 from models.experimental.alpamayo2_edge.tt.expert.attention import TtExpertAttention
 from models.experimental.alpamayo2_edge.tt.expert.inputs import host_expert_mask, host_expert_rotary
 from models.experimental.alpamayo2_edge.tt.expert.model_config import EXPERT_MEMORY_CONFIG
 from models.experimental.alpamayo2_edge.tt.text.kv_cache import TtLayerKVCache
 from models.experimental.alpamayo2_edge.tt.text.model_config import MAX_CACHE_LEN
 from models.experimental.alpamayo2_edge.weights import expert_state_dicts
-
-# The driving prompt's cache after its chain of thought, and its rope delta.
-PREFIX_LEN, ROPE_DELTA = 3262, -2556
 
 
 @torch.no_grad()
@@ -33,10 +37,7 @@ def test_expert_attention(device):
     expected = reference_expert().layers[0].self_attn(x, cos, sin, (keys[:, :PREFIX_LEN], values[:, :PREFIX_LEN]))
 
     cache = TtLayerKVCache(device, config, MAX_CACHE_LEN)
-    for host, device_tensor in ((keys, cache.keys), (values, cache.values)):
-        ttnn.copy_host_to_device_tensor(
-            ttnn.from_torch(host[None], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT), device_tensor
-        )
+    fill_cache(cache, keys, values)
     tt_model = TtExpertAttention(device, config, expert_state_dicts(config)[0], "layers.0.self_attn.")
     tt_cos, tt_sin = (ttnn.to_device(t, device) for t in host_expert_rotary(config, PREFIX_LEN, ROPE_DELTA, n))
     mask = ttnn.to_device(host_expert_mask(PREFIX_LEN, MAX_CACHE_LEN, n), device)

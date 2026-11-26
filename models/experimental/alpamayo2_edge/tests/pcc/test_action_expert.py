@@ -6,25 +6,24 @@ import pytest
 import torch
 
 import ttnn
+from models.experimental.alpamayo2_edge.host.expert_inputs import expert_positions, flow_times
 from models.experimental.alpamayo2_edge.host.mrope import mrope_cos_sin
-from models.experimental.alpamayo2_edge.reference.expert import expert_positions, flow_times
 from models.experimental.alpamayo2_edge.reference.text import KVCache
 from models.experimental.alpamayo2_edge.tests.common import assert_pcc
 from models.experimental.alpamayo2_edge.tests.expert_common import (
+    PREFIX_LEN,
+    ROPE_DELTA,
     VELOCITY_PCC,
     action_config,
+    device_caches,
     expert_config,
     reference_expert,
 )
 from models.experimental.alpamayo2_edge.tt.expert.inputs import host_expert_mask, host_expert_rotary
 from models.experimental.alpamayo2_edge.tt.expert.model import TtActionExpert
 from models.experimental.alpamayo2_edge.tt.expert.model_config import ACTION_DTYPE, EXPERT_MEMORY_CONFIG
-from models.experimental.alpamayo2_edge.tt.text.kv_cache import TtLayerKVCache
 from models.experimental.alpamayo2_edge.tt.text.model_config import MAX_CACHE_LEN
 from models.experimental.alpamayo2_edge.weights import expert_state_dicts
-
-# The driving prompt's cache after its chain of thought, and its rope delta.
-PREFIX_LEN, ROPE_DELTA = 3262, -2556
 
 
 @torch.no_grad()
@@ -43,15 +42,7 @@ def test_action_expert_velocity(device, step):
     t = float(flow_times(actions.flow_steps)[step])
     expected = reference_expert().velocity(x, t, reference_cache, PREFIX_LEN, cos, sin)
 
-    caches = []
-    for layer_keys, layer_values in zip(keys, values):
-        cache = TtLayerKVCache(device, config, MAX_CACHE_LEN)
-        for host, device_tensor in ((layer_keys, cache.keys), (layer_values, cache.values)):
-            padded = torch.nn.functional.pad(host, (0, 0, 0, MAX_CACHE_LEN - PREFIX_LEN))[None]
-            ttnn.copy_host_to_device_tensor(
-                ttnn.from_torch(padded, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT), device_tensor
-            )
-        caches.append(cache)
+    caches = device_caches(device, config, list(keys), list(values))
     tt_model = TtActionExpert(device, config, actions, *expert_state_dicts(config))
     tt_cos, tt_sin = (ttnn.to_device(t, device) for t in host_expert_rotary(config, PREFIX_LEN, ROPE_DELTA, n))
     mask = ttnn.to_device(host_expert_mask(PREFIX_LEN, MAX_CACHE_LEN, n), device)

@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import torch
 
 import ttnn
-from models.experimental.alpamayo2_edge.reference.expert import flow_times
+from models.experimental.alpamayo2_edge.host.expert_inputs import flow_times
 from models.experimental.alpamayo2_edge.tt.expert.inputs import host_expert_mask, host_expert_rotary
 from models.experimental.alpamayo2_edge.tt.expert.model import TtActionExpert
 from models.experimental.alpamayo2_edge.tt.expert.model_config import ACTION_DTYPE, EXPERT_MEMORY_CONFIG

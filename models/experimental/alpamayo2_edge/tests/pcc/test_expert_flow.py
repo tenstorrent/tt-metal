@@ -4,20 +4,21 @@
 
 import pytest
 import torch
+from loguru import logger
 
-import ttnn
+from models.experimental.alpamayo2_edge.host.expert_inputs import flow_noise
 from models.experimental.alpamayo2_edge.tests.common import assert_pcc
 from models.experimental.alpamayo2_edge.tests.expert_common import (
     ACTIONS_PCC,
+    FLOW_ACTION_SCALE,
     action_config,
+    device_caches,
     expert_config,
     reference_chain_of_thought,
     reference_expert,
 )
 from models.experimental.alpamayo2_edge.tt.expert.model import TtActionExpert
 from models.experimental.alpamayo2_edge.tt.expert.traced_flow import TtTracedFlow
-from models.experimental.alpamayo2_edge.tt.text.kv_cache import TtLayerKVCache
-from models.experimental.alpamayo2_edge.tt.text.model_config import MAX_CACHE_LEN
 from models.experimental.alpamayo2_edge.weights import expert_state_dicts
 
 
@@ -26,27 +27,26 @@ from models.experimental.alpamayo2_edge.weights import expert_state_dicts
 @pytest.mark.parametrize("device_params", [{"trace_region_size": 64 << 20}], indirect=True)
 def test_expert_flow(device):
     """The whole flow over the reference's chain-of-thought cache: run op by op, captured, then replayed for
-    a second noise."""
+    a second noise. The reference's actions also stay as wide as ``test_action_in_proj`` covers."""
     config, actions = expert_config(), action_config()
     cache, prefix_len, rope_delta, _ = reference_chain_of_thought()
     reference = reference_expert()
+    widest = []
+    hook = reference.action_in_proj.register_forward_pre_hook(lambda _, args: widest.append(float(args[0].abs().max())))
 
-    caches = []
-    for layer_keys, layer_values in zip(cache.keys, cache.values):
-        tt_cache = TtLayerKVCache(device, config, MAX_CACHE_LEN)
-        for host, device_tensor in ((layer_keys, tt_cache.keys), (layer_values, tt_cache.values)):
-            padded = torch.nn.functional.pad(host, (0, 0, 0, MAX_CACHE_LEN - prefix_len))[None]
-            ttnn.copy_host_to_device_tensor(
-                ttnn.from_torch(padded, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT), device_tensor
-            )
-        caches.append(tt_cache)
+    caches = device_caches(device, config, cache.keys, cache.values)
     flow = TtTracedFlow(
         device, TtActionExpert(device, config, actions, *expert_state_dicts(config)), config, actions, caches
     )
     try:
         for seed in (0, 0, 1):
-            noise = torch.randn(actions.n_waypoints, actions.action_dim, generator=torch.Generator().manual_seed(seed))
+            noise = flow_noise(actions, seed)
+            widest.clear()
             expected = reference.sample(noise, cache, prefix_len, rope_delta)
+            scale = max(widest) / float(noise.abs().max())
+            logger.info(f"largest action {scale:.2f}x the noise's")
+            assert scale <= FLOW_ACTION_SCALE, f"the flow's actions reach {scale:.2f}x the noise's"
             assert_pcc(expected, flow(noise, prefix_len, rope_delta), ACTIONS_PCC)
     finally:
+        hook.remove()
         flow.release()

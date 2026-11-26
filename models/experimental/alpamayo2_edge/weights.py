@@ -24,6 +24,7 @@ VISION_PREFIX = "vlm.model.visual."
 PROJECTOR_PREFIX = "vlm.model.projector."
 TEXT_PREFIX = "vlm.model.language_model."
 LM_HEAD_PREFIX = "vlm.lm_head."
+# The action expert's decoder: the expert module's submodule, also named ``expert``.
 EXPERT_PREFIX = "expert.expert."
 ACTION_IN_PROJ_PREFIX = "expert.action_in_proj."
 ACTION_OUT_PROJ_PREFIX = "expert.action_out_proj."

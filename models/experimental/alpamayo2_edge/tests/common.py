@@ -10,7 +10,7 @@ and the camera resolution, as random frames: a car driving straight on, seeing n
 reference runs in float32 on the checkpoint's bf16 weights.
 
 ``ALPAMAYO_VISION_NUM_LAYERS`` and ``ALPAMAYO_TEXT_NUM_LAYERS`` shorten the vision encoder and
-the language model's decoder for quick runs.
+the language model's decoder, the action expert's with it, for quick runs.
 """
 
 import os
@@ -35,7 +35,7 @@ FRAME_OFFSETS_US = {5: [-2_000_000, -1_000_000, -500_000, -100_000, 0], 3: [-1_0
 HISTORY_STEPS, HISTORY_STEP_S, SPEED_MPS = 20, 0.1, 10.0
 NAV_TEXT = "Continue straight."
 # Single modules on the reference's own inputs; gates for outputs that compound layers are in
-# vision_common.py and text_common.py.
+# vision_common.py, text_common.py and expert_common.py.
 MODULE_PCC = 0.999
 
 

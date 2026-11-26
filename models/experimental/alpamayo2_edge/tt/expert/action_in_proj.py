@@ -9,7 +9,7 @@ import torch
 import ttnn
 from models.common.lightweightmodule import LightweightModule
 from models.experimental.alpamayo2_edge.config import ActionConfig
-from models.experimental.alpamayo2_edge.reference.expert import FourierEncoder, flow_times
+from models.experimental.alpamayo2_edge.host.expert_inputs import flow_times, fourier_features, fourier_freqs
 from models.experimental.alpamayo2_edge.tt.expert.model_config import ACTION_DTYPE, EXPERT_MEMORY_CONFIG
 from models.experimental.alpamayo2_edge.tt.model_config import matmul_compute_config, norm_compute_config
 from models.experimental.alpamayo2_edge.tt.weights import as_bias, as_norm_weight, as_weight, linear_bias, linear_weight
@@ -32,8 +32,8 @@ class TtActionInProj(LightweightModule):
         n_action = config.fourier_feats * config.action_dim
         # The time biases are computed in fp32, as the reference computes the features.
         first = linear_weight(state_dict, "encoder.trunk.0").float()
-        freqs = FourierEncoder(config.fourier_feats, config.max_freq).freqs[0]
-        time_features = FourierEncoder(config.fourier_feats, config.max_freq)(flow_times(config.flow_steps)[:-1])
+        freqs = fourier_freqs(config.fourier_feats, config.max_freq)
+        time_features = fourier_features(flow_times(config.flow_steps)[:-1], freqs)
         time_biases = time_features @ first[n_action:] + linear_bias(state_dict, "encoder.trunk.0").float()
         self.time_biases = [as_bias(bias, device) for bias in time_biases]
         self.action_weight = as_weight(first[:n_action] * math.sqrt(2), device)
@@ -49,7 +49,9 @@ class TtActionInProj(LightweightModule):
         # In turns, so the quarter-turn offset adds before the one turn is scaled to radians.
         self.phase = row(columns_phase)
 
-        # The trunk after the first linear: (RMSNorm, linear) per encoder layer, a SiLU between them.
+        # The trunk after the first linear: (RMSNorm, linear) per encoder layer, a SiLU between them. In the
+        # checkpoint's ``encoder.trunk`` (``reference/expert.ActionInProj``) the first linear is 0 and its SiLU
+        # 1, then layer i's RMSNorm is 2 + 3i, its linear 3 + 3i and the SiLU after it 4 + 3i.
         self.trunk = []
         for i in range(config.in_proj_layers):
             norm, linear = f"encoder.trunk.{2 + 3 * i}", f"encoder.trunk.{3 + 3 * i}"
@@ -61,6 +63,7 @@ class TtActionInProj(LightweightModule):
                 )
             )
         self.norm_eps = config.in_proj_norm_eps
+        self.layer_norm_eps = config.in_proj_layer_norm_eps
         self.norm_weight = as_norm_weight(state_dict["norm.weight"], device)
         self.norm_bias = as_norm_weight(state_dict["norm.bias"], device)
         self.matmul_compute_config = matmul_compute_config(device)
@@ -68,9 +71,9 @@ class TtActionInProj(LightweightModule):
 
     def _features(self, x):
         """The actions' Fourier features over sqrt(2), ``[1, 1, n_waypoints, fourier_feats * action_dim]`` bf16."""
-        turns = ttnn.multiply(
-            ttnn.repeat_interleave(x, self.repeats, dim=3), self.freqs, memory_config=EXPERT_MEMORY_CONFIG
-        )
+        repeated = ttnn.repeat_interleave(x, self.repeats, dim=3)
+        turns = ttnn.multiply(repeated, self.freqs, memory_config=EXPERT_MEMORY_CONFIG)
+        ttnn.deallocate(repeated)
         whole = ttnn.floor(turns, memory_config=EXPERT_MEMORY_CONFIG)
         ttnn.subtract_(turns, whole)
         ttnn.deallocate(whole)
@@ -116,7 +119,7 @@ class TtActionInProj(LightweightModule):
             ttnn.deallocate(normed)
         out = ttnn.layer_norm(
             h,
-            epsilon=1e-5,
+            epsilon=self.layer_norm_eps,
             weight=self.norm_weight,
             bias=self.norm_bias,
             memory_config=EXPERT_MEMORY_CONFIG,

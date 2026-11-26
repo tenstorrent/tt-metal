@@ -9,17 +9,34 @@ speed and course at t0 come from the ego history; the actions, normalized accele
 curvature per step, integrate a unicycle along the course from there, trapezoidal in position. The
 decoded rotations are the course plus a sideslip that follows the lateral acceleration from its value
 at t0, so the yaw is zero at t0 and continuous with the history.
+
+The history's poses are ``dt`` apart, the action space's step, as upstream assumes and as its driving
+data samples them.
 """
+
+from dataclasses import dataclass
 
 import torch
 
 from models.experimental.alpamayo2_edge.config import ActionSpaceConfig
+from models.experimental.alpamayo2_edge.host.generation import Generation
 
 # The course offset fades in linearly between these chord speeds [m/s]; below them a chord's direction
 # is egomotion noise and the course falls back to the yaw.
 COURSE_FADE_START_MPS, COURSE_FADE_END_MPS = 0.5, 1.0
 # A raw course offset above this [rad] is taken as a pose error and set to zero.
 MAX_COURSE_OFFSET_RAD = 0.05
+
+
+@dataclass
+class Plan:
+    """A planned trajectory: the chain of thought that conditions it, the expert's actions ``[N, 2]``, and the
+    positions ``[N, 3]`` and rotations ``[N, 3, 3]`` of the ``N`` future steps in the t0 frame."""
+
+    chain_of_thought: Generation
+    actions: torch.Tensor
+    xyz: torch.Tensor
+    rotations: torch.Tensor
 
 
 def unwrap_angle(phi: torch.Tensor) -> torch.Tensor:
@@ -49,8 +66,9 @@ def course_offset(chord_xy: torch.Tensor, chord_yaw: torch.Tensor, chord_dt: flo
 
 def history_speeds(dxy: torch.Tensor, heading: torch.Tensor, config: ActionSpaceConfig) -> torch.Tensor:
     """Speeds ``[T]`` at the history's poses from its steps ``dxy`` ``[T - 1, 2]`` and headings ``[T]``: the
-    least-squares fit of trapezoidal steps ``dxy_t = dt / 2 * (v_t u_t + v_t+1 u_t+1)``, penalizing the
-    speed's third difference and its size."""
+    least-squares fit of trapezoidal steps ``dxy_t = dt / 2 * (v_t u_t + v_t+1 u_t+1)``. ``v_lambda``
+    weighs the squared third derivative of the speed, its third difference over ``dt**3``; ``v_ridge``
+    its size, which keeps the system positive definite."""
     steps, dt = dxy.shape[0], config.dt
     poses = steps + 1
     units = torch.stack([torch.cos(heading), torch.sin(heading)], dim=-1)  # [T, 2]
@@ -70,7 +88,8 @@ def history_speeds(dxy: torch.Tensor, heading: torch.Tensor, config: ActionSpace
 
 def t0_state(history_xyz: torch.Tensor, history_rot: torch.Tensor, config: ActionSpaceConfig) -> tuple[float, float]:
     """Speed and course at t0, the history's last pose, relative to its yaw; ``[T, 3]``, ``[T, 3, 3]`` in the
-    t0 frame, ``T`` >= 2. The course is the last step's direction advanced by half the last yaw step."""
+    t0 frame, ``config.dt`` apart, ``T`` >= 2. The course is the last step's direction advanced by half the
+    last yaw step."""
     assert history_xyz.shape[0] >= 2, "the course at t0 needs two history poses"
     history_xyz, history_rot = history_xyz.double(), history_rot.double()
     heading = unwrap_angle(yaw(history_rot))

@@ -7,7 +7,7 @@ The TTNN model's own ``generate`` draws on device with the same masking and sett
 
 Follows ``Alpamayo2Edge.sample_trajectories_from_data`` in NVlabs ``alpamayo2-edge``: the
 logits never pick a trajectory code or end-of-text, so the chain of thought ends only at
-``<|traj_future_start|>``, which hands over to the trajectory expert. That token is decoded
+``<|traj_future_start|>``, which hands over to the action expert. That token is decoded
 too, so the cache the expert reads ends with it. Tokens are drawn with upstream's
 temperature and nucleus (top-p) settings, through the same HF warpers.
 """
@@ -30,7 +30,7 @@ class Generation:
     tokens: list[int]
     # float32 [vocab] that each token was drawn from; empty when they were drawn on device.
     logits: list[torch.Tensor]
-    # The chain of thought reached the trajectory expert's start token.
+    # The chain of thought reached the action expert's start token.
     finished: bool
 
 

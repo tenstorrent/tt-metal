@@ -12,11 +12,13 @@ The device runs the vision tower, puts its tokens in the prompt's image rows, pr
 language model and decodes one token per step, prefill and decode each from a trace. Every
 input is written to the device before the device work it feeds starts, so neither the prefill
 nor a decode step waits on the host.
+
+``plan`` then runs the action expert's flow from a third trace over the same caches, which writes only
+their last ``n_waypoints`` rows, and decodes its actions into a trajectory on the host
+(``host/trajectory.py``).
 """
 
 import torch
-
-from dataclasses import dataclass
 
 from models.experimental.alpamayo2_edge.config import (
     ActionConfig,
@@ -25,6 +27,7 @@ from models.experimental.alpamayo2_edge.config import (
     TextConfig,
     VisionConfig,
 )
+from models.experimental.alpamayo2_edge.host.expert_inputs import expert_cache_start, flow_noise
 from models.experimental.alpamayo2_edge.host.generation import (
     MAX_NEW_TOKENS,
     TEMPERATURE,
@@ -34,7 +37,7 @@ from models.experimental.alpamayo2_edge.host.generation import (
 )
 from models.experimental.alpamayo2_edge.host.mrope import decode_position
 from models.experimental.alpamayo2_edge.host.prompt import Prompt
-from models.experimental.alpamayo2_edge.host.trajectory import action_to_trajectory
+from models.experimental.alpamayo2_edge.host.trajectory import Plan, action_to_trajectory
 from models.experimental.alpamayo2_edge.tt.expert.model import TtActionExpert
 from models.experimental.alpamayo2_edge.tt.expert.traced_flow import TtTracedFlow
 from models.experimental.alpamayo2_edge.tt.text.model import TtLanguageModel
@@ -90,6 +93,8 @@ class TtVisionLanguageModel:
         sampler = TtTokenSampler(device, prompt_config, self.language_model.vocab)
         self.decode_step = TtTracedDecode(device, self.language_model, self.rope, sampler)
         self.prefill_step = TtTracedPrefill(device, self.vision, self.language_model, text_config)
+        # Traces released whenever the prefill reallocates its inputs, which their replays would overwrite.
+        self.later_traces = [self.decode_step]
         self.next_index = None
         self.rope_delta = None
 
@@ -112,6 +117,15 @@ class TtVisionLanguageModel:
     def __exit__(self, *exc):
         self.release()
 
+    def add_later_trace(self, step):
+        """Releases ``step``, a trace over this model's caches, with the decode step whenever the prefill
+        reallocates its inputs. ``step``'s own inputs must already be allocated, before any trace here is
+        captured, so that no replay overwrites them."""
+        assert not any(
+            trace.captured for trace in (self.prefill_step.trace, self.decode_step.trace)
+        ), "add later traces before the model captures any"
+        self.later_traces.append(step)
+
     def prefill(self, prompt: Prompt) -> torch.Tensor:
         """Fills the KV cache with ``prompt`` and makes ``decode`` continue it; returns the next
         token's logits ``[vocab]``."""
@@ -119,8 +133,8 @@ class TtVisionLanguageModel:
             prefill_rows(len(prompt)) <= self.max_cache_len
         ), f"a {len(prompt)}-token prompt does not fit {self.max_cache_len} cache rows"
         if self.prefill_step.needs_new_inputs(prompt):
-            # Its replays would overwrite the prefill's new inputs.
-            self.decode_step.release()
+            for step in self.later_traces:
+                step.release()
         self.next_index = self.rope_delta = None
         logits = self.prefill_step(prompt)
         self.next_index = len(prompt)
@@ -173,20 +187,10 @@ class TtVisionLanguageModel:
         return out
 
     def release(self):
-        """Frees both traces and the prefill inputs."""
+        """Frees every trace and the prefill inputs."""
         self.prefill_step.release()
-        self.decode_step.release()
-
-
-@dataclass
-class Plan:
-    """A planned trajectory: the chain of thought that conditions it, the expert's actions ``[N, 2]``, and the
-    positions ``[N, 3]`` and rotations ``[N, 3, 3]`` of the ``N`` future steps in the ego frame."""
-
-    chain_of_thought: Generation
-    actions: torch.Tensor
-    xyz: torch.Tensor
-    rotations: torch.Tensor
+        for step in self.later_traces:
+            step.release()
 
 
 class TtAlpamayo2Edge:
@@ -201,14 +205,17 @@ class TtAlpamayo2Edge:
         expert_config: TextConfig,
         action_config: ActionConfig,
         action_space_config: ActionSpaceConfig,
-        expert_state_dicts: tuple[dict, dict, dict],
+        expert_weights: tuple[dict, dict, dict],
     ):
-        """Built before the VLM captures any trace: the flow allocates its inputs here."""
+        """``expert_weights`` are ``weights.expert_state_dicts``. Built before ``vlm`` captures any trace: the
+        flow allocates its inputs here."""
         self.vlm = vlm
         self.action_config = action_config
         self.action_space_config = action_space_config
-        expert = TtActionExpert(vlm.device, expert_config, action_config, *expert_state_dicts)
+        expert = TtActionExpert(vlm.device, expert_config, action_config, *expert_weights)
         self.flow = TtTracedFlow(vlm.device, expert, expert_config, action_config, vlm.language_model.caches)
+        vlm.add_later_trace(self.flow)
+        self.max_chain_rows = expert_cache_start(vlm.max_cache_len, action_config.n_waypoints)
 
     @classmethod
     def from_checkpoint(cls, device, vision_config: VisionConfig, text_config: TextConfig, **kwargs):
@@ -241,23 +248,26 @@ class TtAlpamayo2Edge:
         top_p: float = TOP_P,
         seed: int = 0,
     ) -> Plan:
-        """The trajectory after ``prompt``, whose ego history ``[T, 3]``, ``[T, 3, 3]`` is in the t0 frame. The
-        chain of thought must reach ``<|traj_future_start|>``, the expert's anchor, as upstream requires.
-        ``seed`` seeds the chain of thought and, separately, the flow's noise."""
+        """The trajectory after ``prompt``, whose ego history ``[T, 3]``, ``[T, 3, 3]`` is in the t0 frame,
+        ``action_space_config.dt`` apart. The chain of thought must reach ``<|traj_future_start|>``, the
+        expert's anchor, as upstream requires, and end below the expert's cache rows. ``seed`` seeds the chain
+        of thought and, separately, the flow's noise."""
+        if len(prompt) + max_new_tokens > self.max_chain_rows:
+            raise ValueError(
+                f"a {len(prompt)}-token prompt and {max_new_tokens} new tokens may reach the expert's cache rows "
+                f"at {self.max_chain_rows}"
+            )
         chain = self.vlm.generate(
             prompt, max_new_tokens=max_new_tokens, temperature=temperature, top_p=top_p, seed=seed
         )
         if not chain.finished:
             raise ValueError(f"the chain of thought did not reach the expert's anchor in {max_new_tokens} tokens")
-        noise = torch.randn(
-            self.action_config.n_waypoints,
-            self.action_config.action_dim,
-            generator=torch.Generator().manual_seed(seed),
-        )
-        actions = self.flow(noise, self.vlm.next_index, self.vlm.rope_delta)
+        # Every drawn token, the anchor too, is in the cache after the prompt.
+        prefix_len = len(prompt) + len(chain.tokens)
+        actions = self.flow(flow_noise(self.action_config, seed), prefix_len, prompt.rope_delta)
         xyz, rotations = action_to_trajectory(actions, history_xyz, history_rot, self.action_space_config)
         return Plan(chain_of_thought=chain, actions=actions, xyz=xyz, rotations=rotations)
 
     def release(self):
+        """Frees every trace, the flow's among them, and the prefill inputs."""
         self.vlm.release()
-        self.flow.release()

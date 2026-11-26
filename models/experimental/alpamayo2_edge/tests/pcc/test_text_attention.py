@@ -17,6 +17,7 @@ from models.experimental.alpamayo2_edge.tests.text_common import (
     reference_layer_inputs,
     reference_lm,
     decode_cos_sin,
+    fill_cache,
     rows_to_device,
     rows_to_host,
     run_prefill,
@@ -56,15 +57,6 @@ def test_text_attention_prefill(device, length):
         cached_rows(cache, 0, prompt_len), (reference_cache.keys[0], reference_cache.values[0])
     ):
         assert_pcc(reference, cached, MODULE_PCC)
-
-
-def fill_cache(cache: TtLayerKVCache, keys: torch.Tensor, values: torch.Tensor):
-    """Writes ``[kv_heads, rows, head_dim]`` keys and values into ``cache``'s first rows, zeros after."""
-    for host, device_tensor in ((keys, cache.keys), (values, cache.values)):
-        padded = torch.nn.functional.pad(host, (0, 0, 0, device_tensor.shape[2] - host.shape[1]))[None]
-        ttnn.copy_host_to_device_tensor(
-            ttnn.from_torch(padded, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT), device_tensor
-        )
 
 
 @torch.no_grad()

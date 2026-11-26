@@ -6,9 +6,10 @@ import pytest
 import torch
 
 import ttnn
-from models.experimental.alpamayo2_edge.reference.expert import flow_times
+from models.experimental.alpamayo2_edge.host.expert_inputs import flow_times
 from models.experimental.alpamayo2_edge.tests.common import MODULE_PCC, assert_pcc
 from models.experimental.alpamayo2_edge.tests.expert_common import (
+    FLOW_ACTION_SCALE,
     action_config,
     expert_config,
     in_proj_state_dict,
@@ -17,9 +18,8 @@ from models.experimental.alpamayo2_edge.tests.expert_common import (
 from models.experimental.alpamayo2_edge.tt.expert.action_in_proj import TtActionInProj
 from models.experimental.alpamayo2_edge.tt.expert.model_config import ACTION_DTYPE, EXPERT_MEMORY_CONFIG
 
-# Noise, as the flow starts, and actions three times wider, the largest Fourier arguments the flow
-# reaches.
-SCALES = {"noise": 1.0, "wide": 3.0}
+# Noise, as the flow starts, and actions as wide as the flow's get.
+SCALES = {"noise": 1.0, "wide": FLOW_ACTION_SCALE}
 
 
 @torch.no_grad()

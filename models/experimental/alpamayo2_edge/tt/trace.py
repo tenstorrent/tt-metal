@@ -31,6 +31,10 @@ class TtTrace:
         self.trace_id = None
         self.output = None
 
+    @property
+    def captured(self) -> bool:
+        return self.trace_id is not None
+
     def __call__(self, **to_host_kwargs):
         if not self.compiled:
             output = self.step()

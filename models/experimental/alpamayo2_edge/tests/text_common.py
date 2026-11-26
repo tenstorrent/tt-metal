@@ -219,3 +219,12 @@ def decode_cos_sin(device) -> tuple[ttnn.Tensor, ttnn.Tensor]:
 
 def decode_token(token: int, device) -> ttnn.Tensor:
     return ttnn.to_device(TtLanguageModel.host_token(token), device)
+
+
+def fill_cache(cache: TtLayerKVCache, keys: torch.Tensor, values: torch.Tensor):
+    """Writes ``[kv_heads, rows, head_dim]`` keys and values into ``cache``'s first rows, zeros after."""
+    for host, device_tensor in ((keys, cache.keys), (values, cache.values)):
+        padded = torch.nn.functional.pad(host, (0, 0, 0, device_tensor.shape[2] - host.shape[1]))[None]
+        ttnn.copy_host_to_device_tensor(
+            ttnn.from_torch(padded, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT), device_tensor
+        )

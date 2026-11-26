@@ -6,7 +6,7 @@ import torch
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
-from models.experimental.alpamayo2_edge.tt.expert.inputs import expert_cache_start
+from models.experimental.alpamayo2_edge.host.expert_inputs import expert_cache_start
 from models.experimental.alpamayo2_edge.tt.expert.model_config import EXPERT_MEMORY_CONFIG, sdpa_expert_program_config
 from models.experimental.alpamayo2_edge.tt.model_config import matmul_compute_config, sdpa_compute_config
 from models.experimental.alpamayo2_edge.tt.text.kv_cache import TtLayerKVCache
@@ -17,8 +17,8 @@ class TtExpertAttention(LightweightModule):
     """``reference/expert.ExpertAttention``: the action tokens attend, without a causal mask, to the
     language model's cache of the same layer up to the end of the chain of thought and to themselves.
 
-    Their keys and values go to the last cache rows (``expert_cache_start``); the next flow step
-    overwrites them, and the cache below the chain of thought is untouched.
+    Their keys and values go to the last cache rows (``expert_cache_start``), which the next flow step
+    overwrites; every row before those, the prompt and the chain of thought included, is untouched.
     """
 
     def __init__(self, device, config, state_dict, prefix):
@@ -64,7 +64,7 @@ class TtExpertAttention(LightweightModule):
             is_causal=False,
             attn_mask=mask,
             scale=self.scale,
-            program_config=sdpa_expert_program_config(self.device),
+            program_config=sdpa_expert_program_config(self.device, rows),
             compute_kernel_config=self.sdpa_compute_config,
             memory_config=EXPERT_MEMORY_CONFIG,
         )

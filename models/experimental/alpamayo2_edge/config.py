@@ -126,7 +126,10 @@ class ActionConfig:
     max_freq: float = 100.0
     in_proj_hidden: int = 512
     in_proj_layers: int = 2
+    # Not in the HF config: upstream hard-codes the trunk's RMSNorm eps and leaves the output LayerNorm's
+    # at PyTorch's default.
     in_proj_norm_eps: float = 1e-5
+    in_proj_layer_norm_eps: float = 1e-5
     flow_steps: int = 10
 
     @classmethod
@@ -194,7 +197,7 @@ class PromptConfig:
     history_vocab_size: int = 1000
     future_first_id: int = 132072
     future_vocab_size: int = 3000
-    # ``<|traj_future_start|>``: the chain of thought ends here and the trajectory expert takes over.
+    # ``<|traj_future_start|>``: the chain of thought ends here and the action expert takes over.
     future_start_id: int = 135084
     tokens_per_history_traj: int = 57
     include_camera_ids: bool = True

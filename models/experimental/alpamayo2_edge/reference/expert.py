@@ -11,13 +11,17 @@ action tokens. The cache is not extended: every flow step conditions on the chai
 Euler steps integrate the decoder's velocity from noise (t = 0) to actions (t = 1).
 """
 
-import math
-
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from models.experimental.alpamayo2_edge.config import ActionConfig, TextConfig
+from models.experimental.alpamayo2_edge.host.expert_inputs import (
+    expert_positions,
+    flow_times,
+    fourier_features,
+    fourier_freqs,
+)
 from models.experimental.alpamayo2_edge.host.mrope import mrope_cos_sin
 from models.experimental.alpamayo2_edge.reference.text import (
     KVCache,
@@ -34,14 +38,10 @@ class FourierEncoder(nn.Module):
 
     def __init__(self, dim: int, max_freq: float):
         super().__init__()
-        # The checkpoint does not hold the frequencies; upstream rebuilds them from the config.
-        self.register_buffer(
-            "freqs", torch.logspace(0, math.log10(max_freq), steps=dim // 2)[None, :], persistent=False
-        )
+        self.register_buffer("freqs", fourier_freqs(dim, max_freq), persistent=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        arg = x[..., None] * self.freqs * 2 * torch.pi
-        return torch.cat([torch.sin(arg), torch.cos(arg)], -1) * math.sqrt(2)
+        return fourier_features(x, self.freqs)
 
 
 class ActionInProj(nn.Module):
@@ -64,7 +64,7 @@ class ActionInProj(nn.Module):
                 layers.append(nn.SiLU())
         self.encoder = nn.Module()
         self.encoder.trunk = nn.Sequential(*layers)
-        self.norm = nn.LayerNorm(hidden_size)
+        self.norm = nn.LayerNorm(hidden_size, eps=config.in_proj_layer_norm_eps)
 
     def forward(self, x: torch.Tensor, t: float) -> torch.Tensor:
         n_waypoints = x.shape[0]
@@ -153,15 +153,3 @@ class ActionExpert(nn.Module):
         for t, t_next in zip(times, times[1:]):
             x = x + (t_next - t) * self.velocity(x, float(t), cache, prefix_len, cos, sin)
         return x
-
-
-def flow_times(steps: int) -> torch.Tensor:
-    """The Euler steps' start times and the end time, ``[steps + 1]`` float32 as upstream's ``linspace``:
-    the step sizes are not exactly ``1 / steps``."""
-    return torch.linspace(0.0, 1.0, steps + 1)
-
-
-def expert_positions(prefix_len: int, rope_delta: int, n: int) -> torch.Tensor:
-    """M-RoPE positions ``[3, n]`` of the action tokens: the positions the next ``n`` generated tokens
-    after a ``prefix_len``-row cache would take."""
-    return (torch.arange(n) + prefix_len + rope_delta).expand(3, n)

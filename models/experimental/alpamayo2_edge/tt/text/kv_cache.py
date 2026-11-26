@@ -10,8 +10,9 @@ from models.experimental.alpamayo2_edge.tt.text.model_config import KV_PAGE_ROWS
 
 class TtLayerKVCache:
     """One layer's keys and values ``[1, kv_heads, max_len, head_dim]`` in DRAM, by cache index,
-    preallocated so the prefill and decode traces always write the same buffers. ``TtLanguageModel``
-    keeps one per layer. bf16: the trajectory expert attends over these keys and values too.
+    preallocated so the prefill, decode and action expert's flow traces always write the same buffers.
+    ``TtLanguageModel`` keeps one per layer. bf16: the action expert attends over these keys and values
+    too, and writes its own at the last rows.
     """
 
     def __init__(self, device, config, max_len: int):
