@@ -131,6 +131,7 @@ class PrefillDecodeModel:
         self.pool_frames = self.bench_frames = 0
         self._tables_stale = False
         self.copy_s, self.copy_frames, self.table_s, self.table_writes = 0.0, 0, 0.0, 0
+        self.capture_free_mb = self.capture_peak_mb = None
         self.shared_layers = sorted(int(n) for n in shared_layers)
         self.shared = {}  # layer -> {"gate_up": tensor, "down": the stack's own down slices}
         assert all(0 < n < self.layers for n in self.shared_layers), (self.shared_layers, self.layers)
@@ -176,8 +177,18 @@ class PrefillDecodeModel:
                     f"{reserve >> 20} MB range; a prefill pass works in {need} MB: fewer positions or a smaller range"
                 )
                 runtime, caches = self.bridge.runtime, self.bridge.kv_caches
-                runtime.capture_trace(caches)
-                ttnn.synchronize_device(mesh_device)
+                from models.experimental.hy4_preview.fused.kv_store.dram_peak import DramPeak
+
+                with DramPeak(mesh_device) as peak:  # (what the capture takes at its worst, sampled: a lower bound)
+                    runtime.capture_trace(caches)
+                    ttnn.synchronize_device(mesh_device)
+                self.capture_free_mb, self.capture_peak_mb = free, peak.mb
+                logger.info(
+                    f"HY4_PDM the stack's capture ({max_positions} positions a slot, {1 if self.pooled else ROWS} slots): "
+                    f"{free} MB of DRAM a chip free before it (the largest block {view['largest'] * banks >> 20} MB), its "
+                    f"temporaries took at least {peak.mb} MB at their worst ({peak.samples} samples of the allocator); "
+                    f"the pass's work area is assumed to be {need} MB"
+                )
                 self.pf = StackPrefill(runtime, caches, mesh_device, pb.MESH, trace=True)
             before = RS.buffers(mesh_device, "DRAM")
             self.reserve.plug()
