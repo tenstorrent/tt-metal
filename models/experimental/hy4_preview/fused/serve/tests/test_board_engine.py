@@ -67,6 +67,11 @@ STAGES = os.environ.get("HY4_BE_STAGES", "conv,sched").split(",")
 SHARED = [int(v) for v in os.environ.get("HY4_PDM_SHARED", "").split(",") if v]
 STEPS = int(os.environ.get("HY4_BE_STEPS", "6"))
 SPLIT = os.environ.get("HY4_DM_SPLIT", "tp8g4")
+# HY4_BE_DRAFT: unset: no drafts; 0, 1, 2: the draft form with that many draft steps (verify blocks of up to 2 + steps
+# rows; stage "blocks": the scheduler with blocks on the real engine, its committed tokens against the same requests
+# without blocks)
+DRAFT = os.environ.get("HY4_BE_DRAFT", "")
+DRAFT = int(DRAFT) if DRAFT else None
 CHUNK, FRAME = fr.PERIOD, fr.FRAME_TOKENS
 REF = 4  # pool frames the store does not manage: the references'
 
@@ -431,8 +436,24 @@ class Checked(Timed):
 
     def write_tables(self, tables):
         self.ops.append(("tables",))
-        self.frames_now = [list(f) for f in tables["frames"]]
+        self.frames_now = [list(f) for f in tables.get("frames_by_row", tables["frames"])]
         super().write_tables(tables)
+
+    def decode_blocks(self, blocks):
+        rows = [r for b in blocks for r in b.rows]
+        assert len(set(rows)) == len(rows) and 0 < len(rows) <= self.rows
+        for b in blocks:
+            assert 1 <= len(b.rows) == 1 + len(b.drafts) <= self.max_block and b.start <= b.position
+            frames = self.frames_now[b.rows[0]]
+            assert frames and b.position + len(b.rows) <= len(frames) * FRAME, (b, frames)
+            for row in b.rows:  # every row of the block: the conversation's frames, on the device too
+                assert self.frames_now[row] == frames and self.model.dm._bound[row] == frames, (row, b.rows)
+        out = super().decode_blocks(blocks)
+        for b, r in zip(blocks, out):
+            assert 1 <= len(r.tokens) == r.accepted + 1 <= len(b.rows) and len(r.drafts) <= b.want
+        self.seen.append([(b, r) for b, r in zip(blocks, out)])
+        self.ops.append(("blocks", len(rows)))
+        return out
 
     def decode_pass(self, steps):
         rows = [r for r, _, _ in steps]
@@ -562,6 +583,84 @@ def scheduled(model, label):
     assert not status, status
 
 
+# ---------------------------------------------------------------------------------------------------------- blocks
+def blocks(model, label):
+    """Verify blocks through the Scheduler on the real engine: the same requests twice on the same model, each time a
+    scheduler and a store of its own (the prompts go through the stack again), first one row a conversation, then
+    blocks of up to ``model.max_block`` rows: every request's committed tokens must be the same, token for token.
+    The requests: six prompts at once (300 to 9,000 tokens, 5 to 64 tokens asked), then a second turn of two of them
+    (their own answer and 600 tokens behind it), then ten at once (more than rows)."""
+    vocab = model.dm.vocab
+    rng = np.random.default_rng(11)
+    new = lambda n: rng.integers(0, vocab, n).astype(np.int32)
+    prompts, wants = [new(n) for n in (300, 5000, 9000, 4100, 4200, 700)], [48, 40, 33, 20, 64, 5]
+    tails, burst = [new(600), new(600)], [new(4100 + 10 * i) for i in range(10)]
+    runs = {}
+    for name, block_max in (("plain", 1), ("blocks", model.max_block)):
+        eng = Checked(model)
+        eng.pool_frames = POOL - REF
+        cfg = ServeConfig.load(policy="ratio", policy_k=3, queue="fifo", block_max=block_max, block_rule="short")
+        sched = Scheduler(cfg, eng)
+        assert sched.block_max == block_max
+        client, result = Client(sched), {}
+        t0 = time.perf_counter()
+
+        def script():
+            try:
+                first = [client.send(p, m, ignore_eos=True) for p, m in zip(prompts, wants)]
+                assert client.wait(*first) == ["length"] * len(first)
+                out = [list(client.out[r.rid]) for r in first]
+                second = [
+                    client.send(np.concatenate([prompts[i], np.asarray(out[i], dtype=np.int32), tails[k]]), 24, ignore_eos=True)
+                    for k, i in enumerate((1, 4))
+                ]
+                assert client.wait(*second) == ["length"] * 2
+                assert all(r.kind == "continue" for r in second), [r.kind for r in second]
+                third = [client.send(p, 30, ignore_eos=True) for p in burst]
+                assert client.wait(*third) == ["length"] * len(third)
+                reqs = first + second + third
+                assert all(len(client.out[r.rid]) == r.max_new == r.generated for r in reqs)
+                result.update(ok=True, out=[list(client.out[r.rid]) for r in reqs], passes=[r.passes_decode for r in reqs])
+            except BaseException as e:
+                import traceback
+
+                result.update(ok=False, trace=traceback.format_exc())
+            finally:
+                sched.request_stop()
+
+        t = threading.Thread(target=script, name="script", daemon=True)
+        t.start()
+        sched.run_here()
+        t.join(60)
+        assert sched.fatal is None, sched.fatal
+        assert result.get("ok"), result.get("trace", result)
+        sched.store.check()
+        status = {} if is_mock() else model.status()
+        assert not status, status
+        stats = sched.stats()
+        result.update(stats=stats, calls=eng.summary(), seconds=time.perf_counter() - t0)
+        runs[name] = result
+        tokens = sum(len(o) for o in result["out"])
+        logger.info(
+            f"HY4_BE {label} blocks [{name}: block_max {block_max}]: {len(result['out'])} requests, {tokens} tokens in "
+            f"{stats['decode_passes']} decode passes ({stats['rows_served']} rows), {sum(result['passes'])} request-passes: "
+            f"{tokens / max(1, sum(result['passes'])):.3f} tokens a pass and request; blocks by rows "
+            f"{stats['blocks_by_rows']}, by drafts:accepted {stats['blocks_drafts_accepted']}; table writes "
+            f"{stats['table_writes']}, the fill's table {getattr(model.dm, 'fill_writes', 0)} writes "
+            f"({1e3 * getattr(model.dm, 'fill_s', 0.0) / max(1, getattr(model.dm, 'fill_writes', 0)):.2f} ms each); "
+            f"operations {result['calls']}; {result['seconds']:.0f} s"
+        )
+    a, b = runs["plain"]["out"], runs["blocks"]["out"]
+    differ = [i for i, (x, y) in enumerate(zip(a, b)) if x != y]
+    logger.info(
+        f"HY4_BE {label} blocks: the committed tokens with blocks against the same requests without: "
+        f"{len(a) - len(differ)} of {len(a)} requests equal token for token"
+        + (f"; differ: {[(i, next(j for j, (x, y) in enumerate(zip(a[i], b[i])) if x != y), len(a[i])) for i in differ]}" if differ else "")
+    )
+    assert not differ, differ
+    assert is_mock() or runs["blocks"]["stats"]["draft_rows"] > 0
+
+
 @galaxy
 @pytest.mark.timeout(0)
 def test_board_engine(mesh_device):
@@ -569,6 +668,8 @@ def test_board_engine(mesh_device):
     label = f"BoardEngine [{n} layers, experts {SPLIT}, workbench {MAX_SEQ} positions, pool {POOL} frames" + (
         f", layers {SHARED} on one copy of the experts]" if SHARED else "]"
     )
+    if DRAFT is not None:
+        label = label[:-1] + f", drafts: the fill and {DRAFT} steps]"
     t0 = time.perf_counter()
     model = PrefillDecodeModel(
         mesh,
@@ -579,6 +680,7 @@ def test_board_engine(mesh_device):
         stores=mock_bench(mesh, n) if is_mock() else None,
         shared_layers=() if is_mock() else SHARED,
         pool_frames=POOL,
+        draft_steps=DRAFT,
     )
     logger.info(f"HY4_BE {label}: built in {time.perf_counter() - t0:.0f} s; DRAM a chip {pb.dram(mesh)}")
     try:
@@ -590,5 +692,7 @@ def test_board_engine(mesh_device):
             conversations(Timed(model), label)
         if "sched" in STAGES:
             scheduled(model, label)
+        if "blocks" in STAGES:
+            blocks(model, label)
     finally:
         model.close()

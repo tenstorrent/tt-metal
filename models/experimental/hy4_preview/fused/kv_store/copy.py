@@ -21,6 +21,8 @@ A frame must not be both a source and a destination of one plan.
 
 from __future__ import annotations
 
+import dataclasses
+
 import torch
 
 import ttnn
@@ -125,7 +127,10 @@ class KvCopy:
             flat = [c for bank in range(fr.BANKS) for c in cores[bank]]
             assert len(set(flat)) == lanes * fr.BANKS and all(x < grid.x and y < grid.y for x, y in flat), flat
         for src, sg, dst, dg in self.kinds:
-            assert sg.kind == dg.kind
+            # (the two stores may differ in their layer slots a frame: the lower slots are copied, the others of the
+            # destination left as they are. The pool of a model with the MTP layer has one slot more than the
+            # prefill stack's workbench.)
+            assert dataclasses.replace(sg.kind, layers=dg.kind.layers) == dg.kind, (sg.kind, dg.kind)
             assert sg.kind.shard_bytes % self.packets(sg.kind) == 0
         self.plan = ttnn.from_torch(
             torch.zeros(1, 1, 1, PLAN_WORDS, dtype=torch.int32),
@@ -171,7 +176,9 @@ class KvCopy:
 
     def bytes_per_chip(self, pairs: int | None = None) -> int:
         n = len(self.pairs) if pairs is None else pairs
-        return n * sum(sg.kind.frame_bytes_per_chip for _, sg, _, _ in self.kinds)
+        return n * sum(
+            fr.BANKS * min(sg.kind.layers, dg.kind.layers) * sg.kind.shard_bytes for _, sg, _, dg in self.kinds
+        )
 
     def program(self, coord=None):
         placed = self.cores_of[self.coords[0] if coord is None else coord]
@@ -209,7 +216,7 @@ class KvCopy:
                 values = [
                     kind.shard_bytes,
                     packets,
-                    kind.layers,
+                    min(kind.layers, dg.kind.layers),
                     sg.frame_base(1),
                     sg.slot_bytes(1),
                     dg.frame_base(1),
@@ -345,7 +352,7 @@ class KvCompare(KvCopy):
                 values = [
                     kind.shard_bytes,
                     packets,
-                    kind.layers,
+                    min(kind.layers, dg.kind.layers),
                     sg.frame_base(1),
                     sg.slot_bytes(1),
                     dg.frame_base(1),

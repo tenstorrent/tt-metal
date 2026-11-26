@@ -35,7 +35,7 @@ from pathlib import Path
 from models.experimental.hy4_preview.fused.serve import sim_policy
 import random
 
-from models.experimental.hy4_preview.fused.serve.config import ACCEPT_HIST, ServeConfig, accept_ge
+from models.experimental.hy4_preview.fused.serve.config import ServeConfig, accept_ge
 from models.experimental.hy4_preview.fused.serve.sim_policy import PolicySim, base, pol
 
 COMMIT = {1: 1.0, 2: 1.87, 4: 3.20}  # tokens a pass a verify block of that many rows commits (expected)
@@ -214,6 +214,7 @@ class BlockSim(PolicySim):
             width[id(u)] = max(1, min(u.dealt, 1 + getattr(u, "drafts", 0), int(u.req.osl - u.out)))
         live = sum(width.values())
         dt += cfg.decode_cost(live) + (cfg.draft_pass_s if any(u.dealt > 1 for u in users) else 0.0)  # the drafter
+        dt += cfg.step_pass_s if any(u.dealt > 2 for u in users) else 0.0  # (a block wants more than one draft)
         self.busy = True
         self.n_pass += 1
         self.rows_served += live
@@ -229,10 +230,12 @@ class BlockSim(PolicySim):
                 w = width[id(run)]
                 run.row_passes += 1
                 self.width_rows[w] = self.width_rows.get(w, 0) + 1
-                d = self._rng.choices((0, 1, 2, 3), weights=ACCEPT_HIST[cfg.accept])[0]
+                d = self._rng.choices((0, 1, 2, 3), weights=cfg.hist())[0]
                 gain = min(1 + min(w - 1, d), run.req.osl - run.out)
                 run.out += gain
                 run.drafts = run.dealt - 1
+                if cfg.chain_whole and min(w - 1, d) < w - 1:  # (not accepted whole: the anchor's one draft)
+                    run.drafts = min(run.drafts, 1)
                 emitted += gain
                 if run.first is None:
                     run.first = self.now
