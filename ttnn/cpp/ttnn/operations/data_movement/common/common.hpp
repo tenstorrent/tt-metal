@@ -514,13 +514,22 @@ uint32_t per_shard_page_size_bytes(const ttnn::Tensor& tensor, uint32_t row_byte
 // Always false for HEIGHT sharding. TensorSpec requires a HEIGHT-sharded tensor's shard width to equal
 // the tensor width, so for RM one page is a whole tensor row, which `noc_async_*_sharded` moves in a
 // single transfer of the size the caller asks for, using the page size only as the distance between pages.
-bool has_subaligned_shard_row(const tt::tt_metal::MemoryConfig& memory_config, uint32_t element_size);
+bool has_subaligned_shard_row(
+    const tt::tt_metal::distributed::MeshDevice& device,
+    const tt::tt_metal::MemoryConfig& memory_config,
+    uint32_t element_size);
+
+// has_subaligned_shard_row on `tensor`'s device. False for a host or deallocated tensor, which has no device to
+// read the alignment from: it never reaches a device program, and the operation's validation rejects it.
+bool has_subaligned_shard_row(
+    const ttnn::Tensor& tensor, const tt::tt_metal::MemoryConfig& memory_config, uint32_t element_size);
 
 // True for a ROW_MAJOR tensor whose rows each span several pages (BLOCK or WIDTH sharding, or an ND shard
 // narrower than the row) when one page, a shard row, is not a multiple of the buffer alignment. That is
 // has_subaligned_shard_row for the tensor's actual spec: it also covers ND shard specs, and it is false for a
 // shard as wide as the row, which `noc_async_*_sharded` move in one transfer.
-bool has_subaligned_split_row(const tt::tt_metal::TensorSpec& spec);
+bool has_subaligned_split_row(
+    const tt::tt_metal::distributed::MeshDevice& device, const tt::tt_metal::TensorSpec& spec);
 
 // True for a ROW_MAJOR tensor whose rows each span several pages when the buffer folds the shard's outer
 // dims into the row's pages, e.g. a BLOCK/WIDTH shard one row high on two or more shard columns. The folded
@@ -530,7 +539,8 @@ bool has_folded_split_row(const tt::tt_metal::TensorSpec& spec);
 
 // True when `noc_async_*_sharded` can't move this tensor's rows correctly: has_subaligned_split_row or
 // has_folded_split_row.
-bool needs_interleaved_row_staging(const tt::tt_metal::TensorSpec& spec);
+bool needs_interleaved_row_staging(
+    const tt::tt_metal::distributed::MeshDevice& device, const tt::tt_metal::TensorSpec& spec);
 
 namespace detail {
 
@@ -580,14 +590,17 @@ Tensor launch_with_aligned_shard_rows(
     const std::optional<Tensor>& preallocated_output,
     ComputeOutputSpec&& compute_output_spec,
     Launch&& launch) {
-    if (input.layout() == tt::tt_metal::Layout::ROW_MAJOR &&
+    // A host or deallocated input has no device to read the alignment from. Launch it as requested, so the
+    // operation's own validation rejects it.
+    const auto* device = input.device();
+    if (device != nullptr && input.layout() == tt::tt_metal::Layout::ROW_MAJOR &&
         (detail::may_split_rows(input.memory_config()) || detail::may_split_rows(output_memory_config) ||
          (preallocated_output.has_value() && detail::may_split_rows(preallocated_output->memory_config())))) {
         // Some operations' compute_output_specs ignore a preallocated output, which is what they write to.
         const tt::tt_metal::TensorSpec output_spec =
             preallocated_output.has_value() ? preallocated_output->tensor_spec() : compute_output_spec();
-        const bool stage_input = needs_interleaved_row_staging(input.tensor_spec());
-        const bool stage_output = needs_interleaved_row_staging(output_spec);
+        const bool stage_input = needs_interleaved_row_staging(*device, input.tensor_spec());
+        const bool stage_output = needs_interleaved_row_staging(*device, output_spec);
         if (stage_input || stage_output) {
             return detail::launch_through_interleaved(
                 input, output_spec, preallocated_output, launch, stage_input, stage_output);
@@ -600,7 +613,8 @@ Tensor launch_with_aligned_shard_rows(
     // build, so an operation that breaks this fails instead of returning wrong values.
     Tensor output = launch(input, std::nullopt);
     TT_FATAL(
-        input.layout() != tt::tt_metal::Layout::ROW_MAJOR || !needs_interleaved_row_staging(output.tensor_spec()),
+        input.layout() != tt::tt_metal::Layout::ROW_MAJOR || output.device() == nullptr ||
+            !needs_interleaved_row_staging(*output.device(), output.tensor_spec()),
         "An operation launched without staging produced a row-major output with sub-aligned or folded split rows");
     return output;
 }

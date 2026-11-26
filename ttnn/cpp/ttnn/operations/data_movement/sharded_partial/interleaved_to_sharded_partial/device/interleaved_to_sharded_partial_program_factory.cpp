@@ -14,7 +14,7 @@
 #include "ttnn/operations/data_movement/sharded/sharded_common.hpp"
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/utils/math.hpp>
 
 using namespace tt::constants;
@@ -37,6 +37,7 @@ constexpr char I2S_PARTIAL_OUTPUT[] = "output";
 
 ttnn::device_operation::ProgramArtifacts InterleavedToShardedPartialProgramFactory::create_program_artifacts(
     const InterleavedToShardedPartialParams& params, const Tensor& input, Tensor& output) {
+    const auto props = tt::tt_metal::experimental::get_device_properties(*input.device());
     // Partial op behavior
     bool keep_l1_aligned = false;
 
@@ -112,7 +113,7 @@ ttnn::device_operation::ProgramArtifacts InterleavedToShardedPartialProgramFacto
             input_unit_size - (tt::round_up(num_units_per_row, input_unit_size) - num_units_per_row);
         // Adjust accordingly to l1 alignment, do it for all archs
         if (keep_l1_aligned) {
-            padded_offset_bytes = tt::align(input_unit_size, hal::get_l1_alignment());
+            padded_offset_bytes = tt::align(input_unit_size, props.node_local_mem_alignment());
         } else {
             padded_offset_bytes = tt::align(input_unit_size, input.mesh_buffer().alignment());
         }
@@ -158,8 +159,8 @@ ttnn::device_operation::ProgramArtifacts InterleavedToShardedPartialProgramFacto
         .borrowed_from = dst_is_dram ? std::nullopt : std::optional<TensorParamName>{OUTPUT},
     });
 
-    uint32_t dram_alignment = hal::get_dram_alignment();
-    uint32_t l1_alignment = hal::get_l1_alignment();
+    uint32_t dram_alignment = props.dram_alignment();
+    uint32_t l1_alignment = props.node_local_mem_alignment();
     uint32_t num_trids = 4;
     // The scratch buffer stages DRAM (64B) reads down to L1 (16B) alignment. See issue #34414. Only the
     // row-major reader uses it; the tile reader has no handle to it, so the tile path declares none.
