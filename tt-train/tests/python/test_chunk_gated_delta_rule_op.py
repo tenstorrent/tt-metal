@@ -8,8 +8,7 @@
     -> o [B*HV, 1, T, V], head-major
 
 Pinned here:
-1. The output and every input gradient against float64 torch autograd through the token-by-token
-   recurrence.
+1. The output and every input gradient against float64 torch autograd through ttnn's recurrent golden.
 2. Inputs that do not require grad get none, and the rest still match.
 3. Weak gates (the default here) keep the inter-chunk state carry observable; one decaying-gate case
    covers the other regime.  See `WEAK_GATE`.
@@ -34,9 +33,11 @@ import torch.nn.functional as F
 
 import ttnn
 import ttml
+from tests.ttnn.utils_for_testing import assert_numeric_metrics
+from ttnn.operations.transformer_golden import recurrent_gated_delta_rule
 
 # conftest.py puts this directory on sys.path (pytest.ini uses --import-mode=importlib).
-from chunk_gated_delta_rule_reference import DECAY_GATE, WEAK_GATE, assert_close, recurrent_forward  # noqa: E402
+from chunk_gated_delta_rule_reference import DECAY_GATE, WEAK_GATE  # noqa: E402
 
 pytestmark = pytest.mark.requires_device
 
@@ -142,18 +143,19 @@ def _run_ttml(x, shape, chunk_size, needs_grad=NAMES, gate_dtype=ttnn.DataType.B
 
 
 def _oracle(x, shape, scale=None):
-    """float64 head-major output and the gradients of mean(o * w), in the op's input layouts."""
+    """float64 head-major output of ttnn's recurrent golden and the gradients of mean(o * w), in the op's input
+    layouts."""
     B, T, HK, HV, K, V = shape
-    G = HV // HK
     leaves = {n: None if t is None else t.clone().requires_grad_(True) for n, t in x.items() if n != "w"}
-    o, _ = recurrent_forward(
-        leaves["q"].repeat_interleave(G, dim=2),
-        leaves["k"].repeat_interleave(G, dim=2),
+    o, _ = recurrent_gated_delta_rule(
+        leaves["q"],
+        leaves["k"],
         leaves["v"],
-        leaves["g"],
         leaves["beta"],
-        initial_state=leaves["h0"],
+        leaves["g"],
         scale=scale,
+        initial_state=leaves["h0"],
+        dtype=torch.float64,
     )
     o = o.permute(0, 2, 1, 3).reshape(B * HV, 1, T, V)
     (o * x["w"]).mean().backward()
@@ -163,8 +165,10 @@ def _oracle(x, shape, scale=None):
 
 def _check(name, got, exp):
     got = torch.as_tensor(np.asarray(got), dtype=torch.float64)
-    assert tuple(got.shape) == tuple(exp.shape), f"{name}: shape {tuple(got.shape)} != {tuple(exp.shape)}"
-    assert_close(name, got, exp, pcc_min=PCC_MIN, rms_max=RMS_MAX)
+    passed, message = assert_numeric_metrics(
+        exp, got, pcc_threshold=PCC_MIN, frobenius_threshold=RMS_MAX, check_allclose=False, assert_on_fail=False
+    )
+    assert passed, f"{name}: {message}"
 
 
 @pytest.mark.parametrize("with_h0", [False, True], ids=["no_h0", "h0"])

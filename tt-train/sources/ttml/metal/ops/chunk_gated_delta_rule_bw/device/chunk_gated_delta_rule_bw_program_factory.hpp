@@ -4,7 +4,8 @@
 
 #pragma once
 
-#include <vector>
+#include <optional>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 
 #include "chunk_gated_delta_rule_bw_device_operation_types.hpp"
 #include "metal/ttnn_all_includes.hpp"
@@ -27,23 +28,19 @@ struct Geometry {
 Geometry make_geometry(const operation_attributes_t& args, const tensor_args_t& tensor_args);
 
 struct ChunkGatedDeltaRuleBackwardProgramFactory {
-    struct shared_variables_t {
-        tt::tt_metal::KernelHandle reader_kernel_id{};
-        tt::tt_metal::KernelHandle writer_kernel_id{};
-        std::vector<tt::tt_metal::CoreCoord> cores;
-    };
-    using cached_program_t = ttnn::device_operation::CachedProgram<shared_variables_t>;
-
-    static cached_program_t create(
+    static tt::tt_metal::ProgramDescriptor create_descriptor(
         const operation_attributes_t& operation_attributes,
         const tensor_args_t& tensor_args,
         tensor_return_value_t& tensor_return_value);
 
+    // Runs on every cache hit instead of buffer-binding patching. scale is left out of the program hash, so it
+    // re-applies every buffer address and scale on every core.
     static void override_runtime_arguments(
-        cached_program_t& cached_program,
+        tt::tt_metal::Program& program,
         const operation_attributes_t& operation_attributes,
         const tensor_args_t& tensor_args,
-        tensor_return_value_t& tensor_return_value);
+        tensor_return_value_t& tensor_return_value,
+        const std::optional<ttnn::MeshCoordinate>& mesh_coordinate);
 };
 
 }  // namespace ttml::metal::ops::chunk_gated_delta_rule_bw::device
