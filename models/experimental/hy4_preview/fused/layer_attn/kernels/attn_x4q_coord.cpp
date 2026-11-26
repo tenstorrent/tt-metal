@@ -115,7 +115,8 @@ void kernel_main() {
     };
 
     uint32_t polls = 0;
-    while (closed < total) {
+    // (the groups' counts are all taken, whether a piece of theirs goes anywhere or not: the words are at rest after)
+    while (closed < total || ready1 != 0xFFu) {
         bool progress = false;
         invalidate_l1_cache();
         // hand-overs the sender has served: their ops may be handed over again, their slots written again

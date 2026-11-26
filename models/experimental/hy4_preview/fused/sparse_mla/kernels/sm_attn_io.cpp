@@ -146,6 +146,47 @@ void kernel_main() {
     };
 #else
     // the final partial of (user `block`, this group) is packed: count it where it is merged or sent from
+#ifdef SM_LAYER_X4Q
+    // SM_LAYER_X4Q (LayerIo(x4q=...); layer_attn AttnLayer(x4="quad")): the partial leaves this core as four PAIR
+    // pieces instead of being pulled whole. Its 8 tile rows are the group's heads; heads 2 k and 2 k + 1 belong to
+    // the chip of mesh column k of the group's row, and their two rows are 64 B next to each other in every face of
+    // every tile. They go into rows 2 (user % 4), 2 (user % 4) + 1 of the partial of quad user / 4 in a piece on the
+    // group's core (merge core `group`): the piece of the chip's own pair, of its east neighbour's, of the opposite
+    // column's and of its west neighbour's ((k - own column) mod 4 = 0, 1, 2, 3; four addresses), each two partials
+    // [max / sum tile | 16 O tiles] whose rows are (user of the quad, head of the pair). 33 writes of 64 B a pair.
+    // Then one count on the group's core (its local word) and one in the group's word on the sender core, own group
+    // or not. Common args behind the merge cores: own column, the four piece addresses.
+    const uint32_t x4q_ms = get_write_ptr(cb_final_ms);
+    const uint32_t x4q_o = get_write_ptr(cb_final_o);
+    auto count_final = [&]() {
+#ifdef SM_STAMP
+        stamps[3] = get_timestamp_32b();
+#endif
+        constexpr uint32_t X4Q = TBL_L + 3 + 2 * GROUPS;
+        constexpr uint32_t ROW_PAIR = 64, FACE = 256;
+        const uint32_t col = get_common_arg_val<uint32_t>(X4Q) & 3u;
+        const uint32_t gx = get_common_arg_val<uint32_t>(TBL_L + 3 + 2 * group);
+        const uint32_t gy = get_common_arg_val<uint32_t>(TBL_L + 4 + 2 * group);
+        const uint32_t at_rows = (block / 4) * (1 + vDHt) * 2 * FACE + ROW_PAIR * (block % 4);  // ([8, 32] tiles)
+        for (uint32_t k = 0; k < 4; ++k) {
+            const uint32_t dst = get_common_arg_val<uint32_t>(X4Q + 1 + ((k + 4 - col) & 3u)) + at_rows;
+            noc_async_write(x4q_ms + ROW_PAIR * k, get_noc_addr(gx, gy, dst), ROW_PAIR);
+            for (uint32_t face = 0; face < 2 * vDHt; ++face) {
+                noc_async_write(
+                    x4q_o + face * FACE + ROW_PAIR * k, get_noc_addr(gx, gy, dst + 2 * FACE + face * FACE), ROW_PAIR);
+            }
+        }
+        noc_async_write_barrier();
+#ifdef SM_STAMP
+        stamps[4] = get_timestamp_32b();
+#endif
+        noc_semaphore_inc(get_noc_addr(gx, gy, l_local), 1);
+        noc_semaphore_inc(
+            get_noc_addr(
+                get_common_arg_val<uint32_t>(TBL_L + 1), get_common_arg_val<uint32_t>(TBL_L + 2), l_cgroup + 4 * group),
+            1);
+    };
+#else
     auto count_final = [&]() {
 #ifdef SM_STAMP
         stamps[3] = get_timestamp_32b();
@@ -166,6 +207,7 @@ void kernel_main() {
                 1);
         }
     };
+#endif
 #endif
 #endif
 

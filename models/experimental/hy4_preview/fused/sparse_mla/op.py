@@ -144,7 +144,12 @@ class LayerIo:
         mask=None,
         stamps=None,
         early=False,
+        x4q=None,
     ):
+        # x4q: (the chip's mesh column, the four piece addresses on a group's core [own, east, opposite, west]) or
+        # None. With it an attention core does not leave its partial to be pulled whole: it writes it as four pair
+        # pieces to its group's core and counts there and on the sender core (kernels/sm_attn_io.cpp SM_LAYER_X4Q)
+        self.x4q = None if x4q is None else (int(x4q[0]), [int(a) for a in x4q[1]])
         # early: the go word carries one bit per source chip of the head group, and an attention core reads a
         # chip's pieces of its query pages when that chip's bit appears (kernels/sm_attn_io.cpp SM_LAYER_EARLY)
         self.early = bool(early)
@@ -598,6 +603,10 @@ class SparseMla:
             io_rt += [layer_io.own_group, sender.x, sender.y]
             for core in layer_io.merge_cores:
                 io_rt += [noc(core).x, noc(core).y]
+            if layer_io.x4q is not None:
+                assert not layer_rows and len(layer_io.merge_cores) == cfg.groups, "the pair pieces: 8 token rows"
+                io_defines += [("SM_LAYER_X4Q", "1")]
+                io_rt += [layer_io.x4q[0]] + layer_io.x4q[1]
         kernels = self._reader_kernels(kv, sel, layer, fidelity=convert_fidelity, defines=defines) + [
             ttnn.KernelDescriptor(
                 kernel_source=KERNEL_DIR + "sm_mcast.cpp",

@@ -63,6 +63,7 @@ RUNGS = {
     "col4": ([(r, 0) for r in range(4)], "all"),  # 3 column ops a chip: a staging slot is reused after its served bit
     "square": ([(0, 0), (0, 1), (1, 0), (1, 1)], "all"),  # column stage, then row stage of the column results
     "col8": ([(r, 0) for r in range(8)], "all"),  # the full column: 7 column ops a chip, no row stage
+    "row4": ([(0, k) for k in range(4)], "all"),  # the full row (x4="quad": both row neighbours and the opposite chip)
     "galaxy": (None, "all"),
 }
 COUNTS = [64, 37, 128, 1, 200, 64, 0, 90]  # selected rows per user on a chip: one, two and no chunk
@@ -303,10 +304,7 @@ def check_p2(case, stage, label):
         v = got[coord]
         if any(v["status"][1:6]):
             failed.append(f"chip {coord} post group status {[hex(w) for w in v['status'][:6]]}")
-        srcs_r, srcs_c = ([], []) if case.virtual is not None else a.p2_sources(coord)
-        peers = [(r, c)] + [(g, c) for g in srcs_r]
-        for k in srcs_c:
-            peers += [(r, k)] + [(g, k) for g in a.p2_sources((r, k))[0]]
+        peers = [(r, c)] if case.virtual is not None else a.p2_peers(coord)
         heads = [8 * r + 2 * c, 8 * r + 2 * c + 1]
         for u in range(cfg.users):
             if not case.live(u):  # (its ctx rows are whatever the buffer held: nothing reads them)

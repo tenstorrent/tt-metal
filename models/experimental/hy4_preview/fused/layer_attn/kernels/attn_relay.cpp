@@ -55,6 +55,7 @@ void kernel_main() {
     q = q_left != 0;
 #endif
 
+    [[maybe_unused]] uint32_t col_seen = 0;
     uint32_t polls = 0;
     while (q || col || row) {
         invalidate_l1_cache();
@@ -79,12 +80,32 @@ void kernel_main() {
             progress = true;
         }
 #endif
+#ifdef HY4A_X4Q
+        // X4's four-link form (program.py _p2_quad): the column partner of mesh row `index` lands two pieces here,
+        // the first for the two opposite-chain cores, the second for the two final-chain cores (4 arguments behind
+        // the merge cores; 0xFFFFFFFF: none): bit `index` of their A_COLMASK
+        if (col && hy4a::word(hy4a::A_COLARR)[0] > col_seen) {
+            for (uint32_t i = 0; i < 2; ++i) {
+                const uint32_t core = get_arg_val<uint32_t>(MERGE + N + 2 * col_seen + i);
+                if (core != 0xFFFFFFFFu) {
+                    noc_semaphore_inc(
+                        get_noc_addr(core & 0xFFFF, core >> 16, hy4a::word_addr(hy4a::A_COLMASK)), 1u << index);
+                }
+            }
+            if (++col_seen == 2) {
+                hy4a::take_word(hy4a::A_COLARR, 2);
+                col = false;
+            }
+            progress = true;
+        }
+#else
         if (col && hy4a::word(hy4a::A_COLARR)[0] >= 1) {
             hy4a::take_word(hy4a::A_COLARR, 1);
             to_all(MERGE, hy4a::A_COLMASK, 1u << index);
             col = false;
             progress = true;
         }
+#endif
         if (row && hy4a::word(hy4a::A_ROWARR)[0] >= 1) {
             hy4a::take_word(hy4a::A_ROWARR, 1);
             to_all(MERGE, hy4a::A_ROWMASK, 1u << index);
