@@ -6,7 +6,9 @@
 //
 // Column stage: the partials of head group g (8 users x [max / sum tile | 16 O tiles], 8,704 B each) go to the chip
 // of mesh row g in this chip's column. Every attention core keeps its final partial at one fixed L1 address and
-// counts C_GROUP[g] on this core when it is packed. For the groups in order: wait (bounded) for the 8 counts; if
+// counts C_GROUP[g] on this core when it is packed. For the groups in the order the program gives (runtime
+// arguments; program.py col_sequence: the order decides which chip of the column gets its 7 payloads when, and how
+// many payloads cross a fabric link at a time): wait (bounded) for the 8 counts; if
 // the group has a destination, pull the 8 partials into a staging slot and add the op's ready bit. There are two
 // slots, used in turn: a slot is written again only after the sender has reported the op that last used it as
 // served (its served word, collective_sender.cpp), so the staging is 2 groups instead of 7.
@@ -18,7 +20,8 @@
 //
 // Runtime args: own group, partial address on an attention core, partial bytes, staging address, slot bytes, ready
 // word address, row op (0xFFFF: none), then per group 0..7 its op (0xFFFF: none), then per S-block 0..7 the NoC
-// x | y << 16 of its attention core of group 0 (group g is at x + g % 4, y + g / 4).
+// x | y << 16 of its attention core of group 0 (group g is at x + g % 4, y + g / 4), then the 7 other groups in
+// the order they are served.
 
 #include <cstdint>
 
@@ -35,14 +38,15 @@ void kernel_main() {
     const uint32_t slot_bytes = get_arg_val<uint32_t>(4);
     const uint32_t ready = get_arg_val<uint32_t>(5);
     const uint32_t row_op = get_arg_val<uint32_t>(6);
-    constexpr uint32_t OPS = 7, BLOCKS = 15;
+    constexpr uint32_t OPS = 7, BLOCKS = 15, ORDER = 23;
 
     volatile tt_l1_ptr uint32_t* served = hy4a::word(hy4a::A_SERVED);
     served[0] = 0;
 
     uint32_t last[2] = {NONE, NONE};  // the op that last used each staging slot
     uint32_t sent = 0;
-    for (uint32_t g = 0; g < GROUPS; ++g) {
+    for (uint32_t i = 0; i + 1 < GROUPS; ++i) {
+        const uint32_t g = get_arg_val<uint32_t>(ORDER + i) & 7u;
         if (g == own) {
             continue;
         }

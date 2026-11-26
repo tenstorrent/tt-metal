@@ -105,4 +105,49 @@ inline void cut_rows(
     }
 }
 
+// (program.py router_scan) What a router core holds for the scan. In a circular buffer of the router cores alone
+// (HY4_SCAN_CB: program-allocated, so one address on all of them; data only, read after its tag): the 8 columns' FP32
+// score tiles (slot c written by router core c; a core's own slot is not used: its tile is in its output buffer)
+// and behind them the selection bias of all 256 experts (read from the hub at every launch). In the row buffer (a
+// host-zeroed tensor): the tags, in the tag words of its receive slots (tag c set by core c behind its tile and
+// cleared by the reader; a core's own tag word is the source of its tag writes, at the destination's offset in
+// the 16-byte word), and the half list the NCRISC hands the BRISC, in the first send slot.
+constexpr uint32_t SCAN_TILES = 0;
+constexpr uint32_t SCAN_TILE_BYTES = ROW_TILE_BYTES_F32;
+constexpr uint32_t SCAN_BIAS = 8 * SCAN_TILE_BYTES;
+constexpr uint32_t SCAN_BYTES = SCAN_BIAS + 1024;
+constexpr uint32_t scan_tag(uint32_t rowbuf, uint32_t c) { return rowbuf + ROW_RECV + c * ROW_SLOT + ROW_LIST_BYTES; }
+constexpr uint32_t scan_half(uint32_t rowbuf) { return rowbuf + ROW_SEND; }
+
+// Column c's 32 experts of row `row` into `best` (K entries, best first, ties to the lower id: columns are scanned
+// in ascending order). `tile`: the column's FP32 score tile; `bias`: all experts' Q30 biases; `tag`: the word the
+// column's core sets behind its tile (waited for, bounded, and cleared), or null for this core's own tile. False
+// when the tag did not come: the slot is scanned as it is.
+template <uint32_t K>
+inline bool scan_column(
+    Candidate* best,
+    uint32_t c,
+    uint32_t row,
+    const uint32_t* tile,
+    const int32_t* bias,
+    volatile tt_l1_ptr uint32_t* tag) {
+    bool ok = true;
+    if (tag != nullptr) {
+        ok = wait_ge(tag, 1);
+        invalidate_l1_cache();
+    }
+    for (uint32_t face = 0; face < 2; ++face) {
+        const uint32_t* w = tile + (face * ROWS + row) * 16;
+        const uint32_t e0 = c * 32 + face * 16;
+        for (uint32_t j = 0; j < 16; ++j) {
+            const int32_t sc = q30(w[j]);
+            insert_candidate<K>(best, sc + bias[e0 + j], sc, e0 + j);
+        }
+    }
+    if (tag != nullptr) {
+        tag[0] = 0;  // seen: cleared for the next launch
+    }
+    return ok;
+}
+
 }  // namespace hy4moe

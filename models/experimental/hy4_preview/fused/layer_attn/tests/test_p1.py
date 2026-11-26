@@ -536,6 +536,26 @@ def test_latency16(mesh_device):
     p1_latency(mesh_device, "recommended, 16 rows", streams16(hf, 0), dict(rows=16), release=True)
 
 
+def unit_times(a, chips, groups, label):
+    """The projection units' own times of the last run (HY4_TIMING builds: proj_writer.cpp reports, per unit, the
+    cycles from its release to its last hand-over into the hub's status words), per group and kind of unit."""
+    for c in chips:
+        image = a.read_arena(c)
+        for name, prog in groups:
+            status = a.proj_status(image, prog)
+            by_kind = {}
+            for u, cyc in zip(prog.units, prog.unit_cycles(status)):
+                by_kind.setdefault(u.name.split(".")[-1].rstrip("0123456789"), []).append(us(cyc))
+            # (a unit's slot of the report is 2 words at 16 + 2 ((NoC y - 2) * 16 + NoC x): a slot another core's
+            # report or nothing wrote shows as 0 or as a raw clock value: those are counted, not shown)
+            shown = {k: sorted(round(x, 1) for x in v if 0 < x < 1000) for k, v in by_kind.items()}
+            odd = {k: sum(1 for x in v if not 0 < x < 1000) for k, v in by_kind.items()}
+            logger.info(
+                f"HY4_MK8A {label} chip {c} {name} units, us from the release to the last hand-over, per kind: {shown} "
+                f"(slots without a value: {odd}); the hub's send {us(status[8]):.1f} us"
+            )
+
+
 def p1_latency(mesh_device, fid, streams, kw, release=False):
     out = {}
     for timing in (False, True):
@@ -607,6 +627,7 @@ def p1_latency(mesh_device, fid, streams, kw, release=False):
                 f"HY4_MK8A p1 latency [{fid}]: traced {out[(False, 8)]:.1f} us per call without stamps (8 per trace), "
                 f"{out[(False, 1)]:.1f} as a trace of its own; with stamps {out[(True, 8)]:.1f}"
             )
+            unit_times(a, [topo.root, topo.chips[len(topo.chips) // 2]], [("pre", a.pre), ("query", a.query)], f"p1 [{fid}]")
         a.reset()
         if release:  # (several layers in one process)
             a.release()

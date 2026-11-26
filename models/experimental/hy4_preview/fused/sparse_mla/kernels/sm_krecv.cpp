@@ -43,6 +43,11 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* sent = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_data);
     volatile tt_l1_ptr uint32_t* errors = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_err);
 
+#ifdef SM_STAMP
+    // (measurement, as sm_attn_io.cpp's: the define's value is the address of persistent words; this kernel's are
+    // words 4 .. 7 of them, i.e. 7: the S-block's last chunk published to the attention kernel, wall clock)
+    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(SM_STAMP)[7] = 0;
+#endif
     uint32_t chunks = 0;
     sm::for_each_chunk<USERS, GROUPS, CHUNK>(counts, role.block, [&](uint32_t, uint32_t, uint32_t) {
         cb_reserve_back(cb_k, SLABS * DHt);
@@ -54,6 +59,9 @@ void kernel_main() {
             *errors = *errors | 4u;  // read by the I/O kernel of this core into the status page
         }
         cb_push_back(cb_k, SLABS * DHt);
+#ifdef SM_STAMP
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(SM_STAMP)[7] = get_timestamp_32b();
+#endif
     });
     noc_async_atomic_barrier();
     noc_semaphore_set(sent, 0);  // every increment has been waited for: zero again for the next launch

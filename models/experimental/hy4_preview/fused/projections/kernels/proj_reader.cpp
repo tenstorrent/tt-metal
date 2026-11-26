@@ -14,7 +14,10 @@
 // A unit that is never released does not take its weights: the wait for room in the ring is bounded
 // (8 x HY4_SPIN_LIMIT polls), after which the stream ends once its outstanding reads have landed.
 //
-// runtime args: [w_addr, bank_id, vc, core_offset_bytes]
+// runtime args: [w_addr, bank_id, vc, core_offset_bytes, hold_cycles]
+//   hold_cycles: wall-clock cycles the stream waits after the kernel's start before its first read (0: none). A
+//   caller whose chip reads something more urgent from DRAM at the program's start holds the units' streams back
+//   (fused/layer_attn: the root chip's site fetches fn^T while its units would fill their rings).
 // compile-time args: [cb_w, n_blocks, block_tiles, block_bytes, n_pk, ring_blocks, extra_in_flight]
 
 #include <stdint.h>
@@ -46,6 +49,12 @@ void kernel_main() {
     const uint32_t bank_id = get_arg_val<uint32_t>(1);
     const uint32_t vc = get_arg_val<uint32_t>(2);
     const uint32_t core_offset = get_arg_val<uint32_t>(3);
+    const uint32_t hold_cycles = get_arg_val<uint32_t>(4);
+    if (hold_cycles != 0) {
+        const uint32_t t0 = get_timestamp_32b();
+        while (get_timestamp_32b() - t0 < hold_cycles) {
+        }
+    }
 
     constexpr uint32_t cb_w = get_compile_time_arg_val(0);
     constexpr uint32_t n_blocks = get_compile_time_arg_val(1);
