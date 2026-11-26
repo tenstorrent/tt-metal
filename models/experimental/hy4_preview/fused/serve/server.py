@@ -14,6 +14,15 @@ One process: the asyncio loop (HTTP, detokenising, SSE), a small thread pool for
 (JSON, template, tokenising; the tokeniser releases the GIL), and the scheduler's device-owner thread. The engine
 is the emulated one (``engine.EmulatedEngine``): the text of a completion is filler, only its length and timing
 mean anything.
+
+    ... --engine board --engine-arg layers=78 --engine-arg max_positions=262144 [--engine-arg pool_frames=...]
+
+``--engine board``: the engine on the device (``board_engine.BoardEngine.open``, PrefillDecodeModel in the workbench
++ pool form); the completions are the model's (greedy). The device belongs to the MAIN thread: the engine is built,
+driven (``Scheduler.run_here``) and closed there, and the HTTP side runs in a thread of its own (the process exits
+in the thread that opened the device). /health answers once the engine is built. SIGTERM: the loop finishes the
+pass it is in, ends the requests in flight with an error, closes the device and the process exits; never kill -9.
+The launcher of a board job is serve_engine_board.sh (the Galaxy lock for the server's whole life).
 """
 
 from __future__ import annotations
@@ -43,11 +52,22 @@ FILLER = (
 
 
 class Server:
-    def __init__(self, cfg: ServeConfig, model_dir: str, served_name: str, out: Path | None, dump: Path | None = None):
+    def __init__(
+        self,
+        cfg: ServeConfig,
+        model_dir: str,
+        served_name: str,
+        out: Path | None,
+        dump: Path | None = None,
+        engine=None,
+    ):
+        """engine: None: the emulated one; else an ``engine.Engine`` that is built (the device's)."""
         self.cfg, self.served_name, self.out, self.dump = cfg, served_name, out, dump
         self.encoder = PromptEncoder(model_dir, cfg.incremental_tokenize, cfg.prompt_cache_entries, cfg.chunk)
-        filler = self.encoder.encode_whole(FILLER).tolist()
-        self.engine = EmulatedEngine(cfg, filler, eos_id=self.encoder.eos_id)
+        if engine is None:
+            filler = self.encoder.encode_whole(FILLER).tolist()
+            engine = EmulatedEngine(cfg, filler, eos_id=self.encoder.eos_id)
+        self.engine = engine
         self.log = open(out / "requests.jsonl", "a", buffering=1) if out else None
         self.scheduler = Scheduler(cfg, self.engine, eos_id=self.encoder.eos_id, on_done=self._done)
         self.pool = ThreadPoolExecutor(cfg.host_workers, thread_name_prefix="host")
@@ -92,6 +112,9 @@ class Server:
             return web.json_response({"error": {"message": f"{type(e).__name__}: {e}", "type": "invalid_request_error"}}, status=400)
         self.host_s += host["total"]
         max_new = params.get("max_completion_tokens") or params.get("max_tokens") or 1024
+        room = self.scheduler.max_context - len(enc.ids)  # (a prompt that fits is served with what is left of the context)
+        if 0 < room < int(max_new):
+            max_new = room
         stream = bool(params.get("stream"))
         usage_wanted = bool((params.get("stream_options") or {}).get("include_usage"))
         host["x_correlation_id"] = request.headers.get("X-Correlation-ID")
@@ -164,9 +187,11 @@ class Server:
         return resp
 
     async def models(self, request):
-        return web.json_response({"object": "list", "data": [{"id": self.served_name, "object": "model", "owned_by": "hy4-serve", "max_model_len": self.cfg.max_context}]})
+        return web.json_response({"object": "list", "data": [{"id": self.served_name, "object": "model", "owned_by": "hy4-serve", "max_model_len": self.scheduler.max_context}]})
 
     async def health(self, request):
+        if self.scheduler.fatal is not None:  # the device thread ended by itself: nothing is served any more
+            return web.json_response({"status": "error", "error": self.scheduler.fatal[-400:]}, status=503)
         return web.json_response({"status": "ok"})
 
     def stats(self) -> dict:
@@ -199,7 +224,9 @@ class Server:
                 with open(self.out / "stats.jsonl", "a") as f:
                     f.write(json.dumps(self.stats()) + "\n")
 
-    def app(self) -> web.Application:
+    def app(self, own_thread: bool = True) -> web.Application:
+        """own_thread: the scheduler's loop runs in a thread this app starts and stops; False: the caller runs it
+        (``scheduler.run_here()`` in the thread that owns the device)."""
         app = web.Application(client_max_size=256 << 20)
         app.router.add_post("/v1/chat/completions", self.chat)
         app.router.add_get("/v1/models", self.models)
@@ -209,12 +236,14 @@ class Server:
 
         async def on_start(app):
             self.loop = asyncio.get_running_loop()
-            self.scheduler.start()
+            if own_thread:
+                self.scheduler.start()
             app["periodic"] = asyncio.create_task(self._periodic())
 
         async def on_stop(app):
             app["periodic"].cancel()
-            self.scheduler.stop()
+            if own_thread:
+                self.scheduler.stop()
             if self.out:
                 (self.out / "stats_final.json").write_text(json.dumps(self.stats(), indent=1))
 
@@ -240,6 +269,9 @@ def main(argv=None) -> None:
     ap.add_argument("--set", action="append", default=[], metavar="FIELD=VALUE", help="override a ServeConfig field")
     ap.add_argument("--out", help="directory for config.json, requests.jsonl, stats.jsonl, stats_final.json")
     ap.add_argument("--dump-bodies", help="directory to write every request body to")
+    ap.add_argument("--engine", default="emulated", choices=["emulated", "board"])
+    ap.add_argument("--engine-arg", action="append", default=[], metavar="KEY=VALUE",
+                    help="--engine board: keyword of BoardEngine.open / PrefillDecodeModel (JSON value)")  # fmt: skip
     args = ap.parse_args(argv)
     overrides = dict(kv.split("=", 1) for kv in args.set)
     cfg = ServeConfig.load(args.config, **{k: parse_value(v) for k, v in overrides.items()})
@@ -251,10 +283,69 @@ def main(argv=None) -> None:
     if dump:
         dump.mkdir(parents=True, exist_ok=True)
     sys.setswitchinterval(0.001)  # the device thread must not wait long for the interpreter
+    if args.engine == "board":
+        return serve_board(args, cfg, out, dump)
     server = Server(cfg, args.model_dir, args.served_name, out, dump)
     print(f"hy4-serve: {args.host}:{args.port} policy {server.scheduler.policy.describe()} queue {cfg.queue} "
           f"rows {cfg.rows} decode pass {cfg.decode_pass_s * 1e3:g} ms kv {cfg.kv_tokens / 1e6:g} M tokens", flush=True)  # fmt: skip
     web.run_app(server.app(), host=args.host, port=args.port, print=None, handle_signals=True)
+
+
+def serve_board(args, cfg: ServeConfig, out, dump) -> None:
+    """The engine on the device, in the main thread from its build to its close."""
+    import signal
+    import threading
+
+    from models.experimental.hy4_preview.fused.serve.board_engine import BoardEngine
+    from models.experimental.hy4_preview.fused.serve.decode_server import HttpThread
+
+    say = lambda text: print(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} hy4-serve: {text}", flush=True)
+    stopping = threading.Event()
+    holder = {}
+
+    def handle(signum, frame):  # (it runs between two bytecodes of the main thread: only an event and a thread)
+        first = not stopping.is_set()
+        stopping.set()
+
+        def act():
+            say(f"{signal.Signals(signum).name}: {'shutting down' if first else 'already shutting down, waiting for the device'}")
+            if first and "server" in holder:
+                holder["server"].scheduler.request_stop()
+
+        threading.Thread(target=act, name="signal", daemon=True).start()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, handle)
+    kwargs = {k: parse_value(v) for k, v in (kv.split("=", 1) for kv in args.engine_arg)}
+    say(f"building the engine on the device: {kwargs}")
+    t0 = time.perf_counter()
+    engine = BoardEngine.open(**kwargs)
+    http = None
+    try:
+        server = holder["server"] = Server(cfg, args.model_dir, args.served_name, out, dump, engine=engine)
+        say(
+            f"engine built in {time.perf_counter() - t0:.0f} s: pool {engine.pool_frames} frames "
+            f"({engine.pool_frames * 8192} positions), workbench {engine.bench_frames} frames, the longest context "
+            f"{server.scheduler.max_context} positions, rows {engine.rows}; policy {server.scheduler.policy.describe()} "
+            f"queue {cfg.queue}; {args.host}:{args.port}"
+        )
+        if not stopping.is_set():
+            http = HttpThread(server.app(own_thread=False), args.host, args.port)
+            http.start()
+            say("ready")
+            server.scheduler.run_here()
+            if server.scheduler.fatal is not None and not stopping.is_set():
+                say("the device loop ended by itself; serving errors until SIGTERM")
+                while not stopping.wait(1.0):
+                    pass
+        if out:
+            (out / "stats_final.json").write_text(json.dumps(server.stats(), indent=1))
+    finally:
+        if http is not None:
+            http.stop()
+        say("closing the device")
+        engine.close()
+        say("exit: device closed")
 
 
 if __name__ == "__main__":

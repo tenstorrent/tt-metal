@@ -188,6 +188,9 @@ class Scheduler:
             req.emit(None, "error: the server is stopping")  # so that no HTTP handler waits for ever
 
     def submit(self, req: Request) -> None:
+        if self.fatal is not None or self._stop:  # nobody would take it: answer now
+            req.emit(None, "error: the device loop has ended")
+            return
         req.chunk = self.cfg.chunk
         self._incoming.append(req)
         self._wake.set()
