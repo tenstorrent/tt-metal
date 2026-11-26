@@ -91,6 +91,17 @@ DOWN_MAX_TOKENS_PER_ROW = 128  # largest swept N
 # i.e. -1.8 / -4.2 / -4.8 ms per 48-layer step; it fit in L1 next to the decode step's other buffers.
 L1_ROUTED_MAX_ROWS = 4 * ttnn.TILE_SIZE
 MAX_SUBBLOCK_TILES = 4  # out_subblock_h * out_subblock_w limit with fp32 dest accumulation
+# A speculative verify step dispatches 32 (k + 1) rows (k <= 3: up to 4 tile rows). Its down projection runs one tile
+# row at a time (decode_glue): each 32-row slice is split per expert as a view and runs the decode step's tuned program
+# (matmul_configs routed_down), where the whole m took 16 slices + a concat and the default program (203.5 vs 84.7 us
+# at m = 32, 2026-11-17 sweep). Each output row is then computed by the plain step's program, bitwise its rounding.
+ROW_TILED_DOWN_MAX_ROWS = L1_ROUTED_MAX_ROWS
+
+
+def row_tiled_down(m, decode_glue):
+    """Whether the routed down projection of m dispatched rows runs one tile row at a time (_routed_down): verify
+    shapes, 2 .. ROW_TILED_DOWN_MAX_ROWS / 32 whole tile rows, with the decode glue on."""
+    return bool(decode_glue) and m % ttnn.TILE_SIZE == 0 and ttnn.TILE_SIZE < m <= ROW_TILED_DOWN_MAX_ROWS
 
 
 def down_program_config(n, m, inter, hidden, device_grid):
@@ -881,16 +892,7 @@ class Qwen38MoE:
             act = ttnn.mul(gate, up, input_tensor_a_activations=[ttnn.UnaryOpType.SILU], memory_config=mem)
             ttnn.deallocate(gate)
             ttnn.deallocate(up)
-        per_expert_act, act = split_experts(act, epd, cfg.inter, mem, as_view=cfg.decode_glue and m == ttnn.TILE_SIZE)
-        out = ttnn.matmul(
-            per_expert_act,
-            self.w_down,
-            program_config=down_program_config(n, m, cfg.inter, cfg.hidden, self.grid)
-            or self._decode_config("routed_down", per_expert_act, self.w_down, batch=epd),
-            compute_kernel_config=self.expert_compute,
-            memory_config=mem,
-        )
-        ttnn.deallocate(act)
+        out = self._routed_down(act, n, m, mem)
         # Untilize only the 32-row blocks the combine reads (rows of experts some token selected), not the whole
         # expert output; the other rows stay unwritten.
         out_tiled = ttnn.reshape(out, (epd, 1, m, cfg.hidden))
@@ -916,6 +918,38 @@ class Qwen38MoE:
             return partial
 
         return weighted_sum_eltwise(combined, weights, mem)
+
+    def _down_one(self, act, n, m, mem):
+        """The batched expert down projection of act [1, 1, m, epd*I] -> [1, epd, m, H] (act freed)."""
+        cfg, epd = self.cfg, self.experts_per_device
+        per_expert_act, act = split_experts(act, epd, cfg.inter, mem, as_view=cfg.decode_glue and m == ttnn.TILE_SIZE)
+        out = ttnn.matmul(
+            per_expert_act,
+            self.w_down,
+            program_config=down_program_config(n, m, cfg.inter, cfg.hidden, self.grid)
+            or self._decode_config("routed_down", per_expert_act, self.w_down, batch=epd),
+            compute_kernel_config=COMPUTE_HIFI2,
+            memory_config=mem,
+        )
+        ttnn.deallocate(act)
+        return out
+
+    def _routed_down(self, act, n, m, mem):
+        """act [1, 1, m, epd*I] (freed) -> the experts' outputs [1, epd, m, H]. At verify shapes (row_tiled_down) one
+        tile row at a time, each as a decode step's (_down_one at m = 32: the view split and the tuned program), the
+        rows joined on the token dim (tile-aligned)."""
+        if not row_tiled_down(m, self.cfg.decode_glue):
+            return self._down_one(act, n, m, mem)
+        T, width = ttnn.TILE_SIZE, act.shape[-1]
+        parts = []
+        for r in range(m // T):
+            row = ttnn.slice(act, (0, 0, r * T, 0), (1, 1, (r + 1) * T, width), memory_config=mem)
+            parts.append(self._down_one(row, n, T, mem))
+        ttnn.deallocate(act)
+        out = ttnn.concat(parts, dim=2, memory_config=mem)
+        for t in parts:
+            ttnn.deallocate(t)
+        return out
 
     def _shared_projections_fused(self, x):
         """gate / up [1,1,N,I/tp] and the scale logit [1,1,N,1] of this column from one linear over the fused
