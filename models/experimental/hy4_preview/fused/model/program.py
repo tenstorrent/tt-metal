@@ -274,7 +274,10 @@ class Stack:
         lay = attn.lay
         self.mlp_ranges = {"staging": lay.staging, "landing1": lay.landing1, "landing2": mlp_landing2(lay)}
         self.hub_x, self.hub_out = HUB_X, (M.PAYLOAD16 if rows16 else HUB_OUT)
-        self.mlp_reduce = list(M.REDUCE16 if rows16 else M.REDUCE)
+        # (HY4_MLP_ROLE_BUFFERS=1 on the 8-row layout: the MoE's large buffers per role, fused/layer_mlp moe_defaults;
+        # a head's reduce cores are then the ones outside the down columns, as on the 16-row layout)
+        self.mlp_role_buffers = bool(M.moe_defaults(arena=True).get("role_buffers"))
+        self.mlp_reduce = list(M.REDUCE16 if rows16 or self.mlp_role_buffers else M.REDUCE)
         self.arena_bytes = lay.arena
         assert rows16 or (self.mlp_ranges, self.arena_bytes) == (
             {
