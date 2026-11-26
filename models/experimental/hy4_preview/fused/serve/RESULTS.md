@@ -677,3 +677,18 @@ foreign process):
 So the pool form IS the model: bit for bit the in-place one at 6 layers, the goldens' tokens to the in-place
 model's extent at 78 (two more near-tie steps lost on the 31-token golden with 77 sliced layers and the merged
 trunk; not examined), and a 66,530-token prompt prefilled by 17 passes of the stack is answered from the pool.
+
+The server again after the shim and the merge, the configuration of 10.3 (log `g50e_serve_L78c`, run
+`serve_runs/g50e_L78_fixed`; the lock held 07:59:35 to 08:09:21 UTC: build 8.3 minutes, the requests 72 s, no AgentX
+run), `engine_requests.py --long-tokens 60000 --users 8 --more 12 --tokens 64`, 22 of 22 served:
+
+| request | result |
+|---|---|
+| the 66,530-token prompt, "the access code of record 500?" | `violet-onyx-9896`: RIGHT (9 tokens, the model's own end); first token after 18.2 s |
+| its second turn (66,565 tokens, record 300) | `kelp-ember-5683`: RIGHT; 65,536 tokens from the store, one pass, first token after 1.05 s |
+| 8 users at once, 5.5 K-token prompts, 64 tokens each | 21.0 s; 3.7 to 27.1 tokens/s a user (mean 9.6); 24.4 tokens/s in all |
+| 12 conversations at once | 30.7 s; mean 7.5 tokens/s a user; 25.0 tokens/s in all |
+| the engine's time | 58 prefill passes 60.0 s (1,035 ms each); 289 decode passes 10.95 s = **37.9 ms a pass** in the loop (46.7 ms in 10.3, before the latency merge); 23 copies 23.8 ms (1.04 ms each); 21 table writes 210.8 ms (10.0 ms each) |
+
+NOT repeated after the shim and the merge: the AgentX run of 10.4 (its command is there; by the passes above its
+decode pass would be 38 ms instead of 49 ms, its prefill pass the same).
