@@ -37,7 +37,8 @@ from ttml.distributed_checkpointing._train_state import (
     read_train_state,
     restore_rng,
     restore_train_state,
-    this_world_rank,
+    this_context_rank,
+    warn_other_group_size,
     warn_unread_train_state,
 )
 
@@ -57,7 +58,7 @@ def test_every_generator_comes_back_exactly():
     torch.manual_seed(14)
     ttml.init.manual_seed(15)
     advance_generators()
-    state = capture_rng(world_rank=0)
+    state = capture_rng(rank=0)
     assert json.loads(json.dumps(state)) == state, "plain JSON, nothing numpy leaks into it"
     assert set(state) == {"format", "ranks"} and list(state["ranks"]) == ["0"]
     own = state["ranks"]["0"]
@@ -74,7 +75,7 @@ def test_every_generator_comes_back_exactly():
     torch.manual_seed(0)
     ttml.init.manual_seed(0)
     assert ctx.get_generator_state() != own["ttml"]
-    assert restore_rng(state, world_rank=0) == ["rng.ttml", "rng.python", "rng.numpy", "rng.ttml_init", "rng.torch"]
+    assert restore_rng(state, rank=0) == ["rng.ttml", "rng.python", "rng.numpy", "rng.ttml_init", "rng.torch"]
     assert ctx.get_generator_state() == own["ttml"]
     # The same draws again, and the ttml generator reaches the same state through them (nothing drew from it).
     assert (host_draws(), ctx.get_generator_state()) == expected
@@ -84,57 +85,62 @@ def test_numpy_state_right_after_seeding_comes_back():
     """Right after ``np.random.seed`` numpy's position is 624, one past its last word, so the next draw regenerates the
     words. The position check takes 624."""
     np.random.seed(17)
-    block = capture_rng(world_rank=0)
+    block = capture_rng(rank=0)
     assert block["ranks"]["0"]["numpy"]["pos"] == 624
     expected = float(np.random.random())
     np.random.seed(18)
-    assert "rng.numpy" in restore_rng(block, world_rank=0)
+    assert "rng.numpy" in restore_rng(block, rank=0)
     assert float(np.random.random()) == expected
 
 
 def test_generator_without_stored_state_warns(monkeypatch):
     """A generator the checkpoint holds no state for keeps its state, with a warning."""
-    block = capture_rng(world_rank=0)
+    block = capture_rng(rank=0)
     without_numpy = json.loads(json.dumps(block))
     del without_numpy["ranks"]["0"]["numpy"]  # saved while numpy's global generator was not MT19937
     np.random.seed(7)
     numpy_before = np.random.get_state()[1].copy()
     with pytest.warns(UserWarning, match=r"no state for these generators, which keep their current state: \['numpy'\]"):
-        restored = restore_rng(without_numpy, world_rank=0)
+        restored = restore_rng(without_numpy, rank=0)
     assert "rng.numpy" not in restored and np.array_equal(np.random.get_state()[1], numpy_before)
 
     monkeypatch.setitem(sys.modules, "torch", None)  # torch's state stored, torch not imported in this process
     with pytest.warns(UserWarning, match="holds torch's generator state, but torch is not imported: not restored"):
-        restored = restore_rng(block, world_rank=0)
+        restored = restore_rng(block, rank=0)
     assert restored == ["rng.ttml", "rng.python", "rng.numpy", "rng.ttml_init"]
 
 
-def test_capture_and_restore_default_to_this_process_world_rank(monkeypatch):
-    """Without a world_rank, both take this process's rank in the MPI world: 0 without a distributed context, here
-    3 under a faked one, so a default hard-coded to 0 fails."""
-    assert this_world_rank() == 0 and list(capture_rng()["ranks"]) == ["0"]
-    for name, value in (("distributed_context_is_initialized", True), ("distributed_context_world_rank", 3)):
+def test_capture_and_restore_default_to_this_process_rank_in_its_context(monkeypatch):
+    """Without a rank, both take this process's rank in its current context, its position when the whole context
+    saves: 0 without a distributed context, here 3 under a faked one, so a default hard-coded to 0 fails. Not its MPI
+    world rank, 7 here, which differs in a split launch."""
+    assert this_context_rank() == 0 and list(capture_rng()["ranks"]) == ["0"]
+    for name, value in (
+        ("distributed_context_is_initialized", True),
+        ("distributed_context_get_rank", 3),
+        ("distributed_context_world_rank", 7),
+    ):
         monkeypatch.setattr(ttnn, name, lambda value=value: value, raising=False)
-    assert this_world_rank() == 3
+    assert this_context_rank() == 3
     state = capture_rng()
     assert list(state["ranks"]) == ["3"]
     assert restore_rng(state)[0] == "rng.ttml"
-    with pytest.warns(UserWarning, match="no RNG state for world rank 3"):
-        assert restore_rng(capture_rng(world_rank=0)) == []
+    with pytest.warns(UserWarning, match=r"no RNG state for rank 3 \(it has ranks \['0'\]\)"):
+        assert restore_rng(capture_rng(rank=0)) == []
 
 
 def test_a_rank_restores_only_its_own_entry():
     ctx = ttml.autograd.AutoContext.get_instance()
     ctx.set_seed(5)
     random.seed(5)
-    state = capture_rng(world_rank=1)  # saved by world rank 1
+    state = capture_rng(rank=1)  # saved by the rank at position 1
     ctx.set_seed(6)
     random.seed(6)
     current = (ctx.get_generator_state(), random.getstate())
-    with pytest.warns(UserWarning, match="no RNG state for world rank 0"):
-        restored = restore_rng(state, world_rank=0)
+    with pytest.warns(UserWarning, match="no RNG state for rank 0"):
+        restored = restore_rng(state, rank=0)
     assert restored == [] and (ctx.get_generator_state(), random.getstate()) == current
-    assert restore_rng(state, world_rank=1)[:2] == ["rng.ttml", "rng.python"]
+    assert restore_rng(state, rank=1)[:2] == ["rng.ttml", "rng.python"]
     assert ctx.get_generator_state() == state["ranks"]["1"]["ttml"]
 
 
@@ -230,23 +236,52 @@ def test_refused_state_stops_the_restore_first(expect_error):
     assert loader.position == 0, "the scheduler is restored first, so the loader has not moved"
 
 
+def test_a_group_of_another_size_is_warned_about_per_rank_state():
+    """Per-rank state goes by position: a group of another size than the saving one restores each rank's state from
+    the saving rank at its position, which ran another layout, and leaves the positions past its size unread. Rank 0
+    says so once, suggesting rng=False when the generators are restored. Equal sizes, or nothing stored per rank, stay
+    quiet."""
+    stored = {
+        "rng": {"format": 1, "ranks": {str(r): {} for r in range(5)}},
+        "dataloader_ranks": {str(r): {"position": r} for r in range(5)},
+    }
+    with pytest.warns(UserWarning) as record:
+        warn_other_group_size(stored, 5, 3, rng=True)
+    assert [str(w.message) for w in record] == [
+        "the checkpoint was saved by 5 rank(s) and is loaded by 3: each rank restores the generators and dataloader "
+        "state of the saving rank at its position, which ran another layout; the state stored for position(s) [3, 4] "
+        "is not restored; pass rng=False to keep the current generators instead"
+    ]
+    with pytest.warns(UserWarning) as record:
+        warn_other_group_size({"rng": stored["rng"]}, 2, 4, rng=True)
+    assert [str(w.message) for w in record] == [
+        "the checkpoint was saved by 2 rank(s) and is loaded by 4: each rank restores the generators of the saving "
+        "rank at its position, which ran another layout; pass rng=False to keep the current generators instead"
+    ]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        warn_other_group_size(stored, 5, 5, rng=True)
+        warn_other_group_size({"rng": stored["rng"], "dataloader": {"position": 1}}, 5, 3, rng=False)
+        warn_other_group_size({"scheduler": {"m_last_step": 3}}, 5, 3, rng=True)
+
+
 def test_a_dataloader_stored_per_rank_restores_each_ranks_own(expect_error):
-    """Dataloader states the saving ranks did not share are stored per world rank: each rank restores its own, and a
-    rank the checkpoint holds none for is missing it, so a strict load refuses it rather than let its loader start
+    """Dataloader states the saving ranks did not share are stored per rank, by position in the group: each rank
+    restores the one at its position, and a rank the checkpoint holds none for is missing it, so a strict load refuses it rather than let its loader start
     over while the others resume."""
     stored = {"dataloader_ranks": {"0": {"position": 4}, "1": {"position": 5}}}
-    for world_rank, position in ((0, 4), (1, 5)):
+    for rank, position in ((0, 4), (1, 5)):
         loader = Loader()
-        check_train_state(stored, dataloader=loader, world_rank=world_rank)
-        assert missing_train_state(stored, dataloader=loader, world_rank=world_rank) == []
-        assert restore_train_state(stored, dataloader=loader, world_rank=world_rank) == ["dataloader"]
+        check_train_state(stored, dataloader=loader, rank=rank)
+        assert missing_train_state(stored, dataloader=loader, rank=rank) == []
+        assert restore_train_state(stored, dataloader=loader, rank=rank) == ["dataloader"]
         assert loader.position == position
     loader = Loader()
-    assert missing_train_state(stored, dataloader=loader, world_rank=2) == ["train_state/dataloader"]
-    assert restore_train_state(stored, dataloader=loader, world_rank=2) == [] and loader.position == 0
+    assert missing_train_state(stored, dataloader=loader, rank=2) == ["train_state/dataloader"]
+    assert restore_train_state(stored, dataloader=loader, rank=2) == [] and loader.position == 0
     with expect_error(TypeError, r"the dataloader passed \(list_iterator\) has no set_state_dict"):
-        check_train_state(stored, dataloader=iter([]), world_rank=1)
-    check_train_state(stored, dataloader=iter([]), world_rank=2)  # nothing stored for it: nothing to restore it with
+        check_train_state(stored, dataloader=iter([]), rank=1)
+    check_train_state(stored, dataloader=iter([]), rank=2)  # nothing stored for it: nothing to restore it with
 
 
 def test_a_rank_that_leaves_state_another_rank_restores_unread_warns():
@@ -257,7 +292,7 @@ def test_a_rank_that_leaves_state_another_rank_restores_unread_warns():
     both = passed_components(scheduler=object(), dataloader=Loader())
     assert (both, passed_components(dataloader=Loader()), passed_components()) == (3, 2, 0)
     with pytest.warns(UserWarning) as record:
-        warn_unread_train_state(stored, [both, 0], rank=1, world_rank=1)
+        warn_unread_train_state(stored, [both, 0], rank=1)
     assert [str(w.message) for w in record] == [
         f"rank(s) [0] of 2 restore a {name}, but rank 1 passes none: the {name} state the checkpoint holds for it is "
         "not restored"
@@ -265,10 +300,10 @@ def test_a_rank_that_leaves_state_another_rank_restores_unread_warns():
     ]
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        warn_unread_train_state(stored, [0, 0], rank=1, world_rank=1)
-        warn_unread_train_state(stored, [both, both], scheduler=object(), dataloader=Loader(), rank=1, world_rank=1)
-        warn_unread_train_state(stored, [2, 0], rank=1, world_rank=2)  # no dataloader state stored for world rank 2
-        warn_unread_train_state({}, [both, 0], rank=1, world_rank=1)
+        warn_unread_train_state(stored, [0, 0], rank=1)
+        warn_unread_train_state(stored, [both, both], scheduler=object(), dataloader=Loader(), rank=1)
+        warn_unread_train_state({"dataloader_ranks": {"0": {"position": 4}}}, [2, 0], rank=1)  # none stored for rank 1
+        warn_unread_train_state({}, [both, 0], rank=1)
 
 
 def test_a_strict_load_refuses_ranks_that_disagree_on_passing_a_scheduler(expect_error):
@@ -323,63 +358,63 @@ def _assert_unchanged(before: tuple) -> None:
 
 
 def test_rng_state_is_checked_whole_before_any_generator_is_set(expect_error):
-    block = capture_rng(world_rank=0)
+    block = capture_rng(rank=0)
     _leave_the_stored_state()
     before = _live_generators()
     broken = json.loads(json.dumps(block))
     broken["ranks"]["0"]["numpy"]["state"] = "not hex"
     with expect_error(CheckpointError, "the stored RNG state is malformed"):
-        check_train_state({"rng": broken}, rng=True, world_rank=0)
+        check_train_state({"rng": broken}, rng=True, rank=0)
     with expect_error(CheckpointError, "the stored RNG state is malformed"):
-        restore_rng(broken, world_rank=0)
+        restore_rng(broken, rank=0)
     _assert_unchanged(before)  # python's entry, decoded before numpy's, is intact
     newer = dict(block, format=2)
     with expect_error(VersionError, "newer than this reader"):
-        check_train_state({"rng": newer}, rng=True, world_rank=0)
+        check_train_state({"rng": newer}, rng=True, rank=0)
     # The whole train state passed where its RNG block belongs, and a block whose format is not a number, are refused.
     with expect_error(CheckpointError, r"not an RNG block \(found \['dataloader', 'rng'\]\)"):
-        restore_rng({"dataloader": {"position": 1}, "rng": block}, world_rank=0)
+        restore_rng({"dataloader": {"position": 1}, "rng": block}, rank=0)
     with expect_error(CheckpointError, "RNG state format 'x' is not a version number"):
-        restore_rng(dict(block, format="x"), world_rank=0)
+        restore_rng(dict(block, format="x"), rank=0)
     check_train_state({"rng": block}, rng=False)  # not asked for: nothing to check
 
 
 def test_each_rank_checks_its_own_stored_rng_entry(expect_error):
-    """Every rank checks its own world rank's RNG entry before anything is placed: a damaged entry of rank 1 stops
+    """Every rank checks the RNG entry at its own position before anything is placed: a damaged entry of rank 1 stops
     rank 1, while rank 0, whose entry is intact, goes ahead."""
-    block = capture_rng(world_rank=0)
+    block = capture_rng(rank=0)
     block["ranks"]["1"] = json.loads(json.dumps(block["ranks"]["0"]))
     block["ranks"]["1"]["numpy"]["state"] = "not hex"
-    check_train_state({"rng": block}, rng=True, world_rank=0)
+    check_train_state({"rng": block}, rng=True, rank=0)
     with expect_error(CheckpointError, "the stored RNG state is malformed"):
-        check_train_state({"rng": block}, rng=True, world_rank=1)
+        check_train_state({"rng": block}, rng=True, rank=1)
 
 
 @pytest.mark.parametrize("damage", list(WRONG_LENGTH_RNG.values()), ids=list(WRONG_LENGTH_RNG))
 def test_rng_state_of_the_wrong_length_changes_no_generator(damage, expect_error):
     # Valid JSON and hex of the wrong length for its generator: refused while decoding, before any generator is set.
-    block = capture_rng(world_rank=0)
+    block = capture_rng(rank=0)
     _leave_the_stored_state()
     broken = json.loads(json.dumps(block))
     damage(broken["ranks"]["0"])
     before = _live_generators()
     with expect_error(CheckpointError, "the stored RNG state is malformed"):
-        restore_rng(broken, world_rank=0)
+        restore_rng(broken, rank=0)
     _assert_unchanged(before)
 
 
 @pytest.mark.parametrize("damage", list(MISREAD_RNG.values()), ids=list(MISREAD_RNG))
 def test_misreadable_rng_state_is_refused(damage, expect_error):
     """RNG state a setter would misread is refused, and no generator changes."""
-    block = capture_rng(world_rank=0)
+    block = capture_rng(rank=0)
     _leave_the_stored_state()
     broken = json.loads(json.dumps(block))
     damage(broken["ranks"]["0"])
     before = _live_generators()
     with expect_error(CheckpointError, "the stored RNG state is malformed .*pass rng=False to load"):
-        check_train_state({"rng": broken}, rng=True, world_rank=0)
+        check_train_state({"rng": broken}, rng=True, rank=0)
     with expect_error(CheckpointError, "the stored RNG state is malformed"):
-        restore_rng(broken, world_rank=0)
+        restore_rng(broken, rank=0)
     _assert_unchanged(before)
     check_train_state({"rng": broken}, rng=False)  # not asked for: not decoded, so a load without rng goes ahead
 
@@ -388,7 +423,7 @@ def test_the_ttml_text_must_have_the_form_this_build_writes(monkeypatch, expect_
     """libstdc++ writes an mt19937 as its 624 words and its position, libc++ as the 624 words alone, and each reads
     the other's text wrongly. The decoder expects the form the running build writes, so a build takes its own
     checkpoints and refuses the other's."""
-    block = capture_rng(world_rank=0)
+    block = capture_rng(rank=0)
     tokens = block["ranks"]["0"]["ttml"].split()
     this_form = len(tokens)
     assert this_form in (624, 625), f"an mt19937 text of {this_form} tokens"
@@ -396,20 +431,20 @@ def test_the_ttml_text_must_have_the_form_this_build_writes(monkeypatch, expect_
     other = json.loads(json.dumps(block))
     other["ranks"]["0"]["ttml"] = " ".join(tokens[:624] + ["0"] * (other_form - 624))
     with expect_error(CheckpointError, f"has {other_form} tokens, not the {this_form} this build writes .*other C"):
-        check_train_state({"rng": other}, rng=True, world_rank=0)
+        check_train_state({"rng": other}, rng=True, rank=0)
     # The right count, one bad token: the refusal names it, and says nothing of the other library.
     bad = json.loads(json.dumps(block))
     set_ttml_token(bad["ranks"]["0"], 5, "x")
     with expect_error(
         CheckpointError, r"token 5 of the ttml generator state, 'x', is not an ASCII decimal number"
     ) as e:
-        check_train_state({"rng": bad}, rng=True, world_rank=0)
+        check_train_state({"rng": bad}, rng=True, rank=0)
     assert "standard library" not in str(e.value)
 
     monkeypatch.setattr(_train_state, "_mt19937_text_tokens", lambda: other_form)  # a build with the other library
-    check_train_state({"rng": other}, rng=True, world_rank=0)  # its own form decodes
+    check_train_state({"rng": other}, rng=True, rank=0)  # its own form decodes
     with expect_error(CheckpointError, f"has {this_form} tokens, not the {other_form} this build writes .*other C"):
-        check_train_state({"rng": block}, rng=True, world_rank=0)
+        check_train_state({"rng": block}, rng=True, rank=0)
 
 
 class _TupleLoader(Loader):

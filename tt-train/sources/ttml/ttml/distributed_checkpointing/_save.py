@@ -56,6 +56,7 @@ from ._state_dict import (
     collect_model,
     collect_optimizer,
     is_structural_scalar,
+    mesh_holding,
     rank_record,
     reshard_fsdp_modules,
 )
@@ -299,6 +300,7 @@ def save(
     threads: int | None = None,
     max_inflight_bytes: int = 4 << 30,
     overwrite: bool = False,
+    ranks: list[int] | None = None,
 ) -> SaveResult:
     """Write ``model`` and ``optimizer`` to the directory ``ckpt_dir``.
 
@@ -316,17 +318,22 @@ def save(
     replicas that drifted apart, say through a gradient that was not all-reduced, load back as that one copy on every
     device. ``ttml.Sharding.from_tensor(t).gather(t, verify_replicas=True)`` checks a tensor when in doubt.
 
-    Under ``tt-run`` with several ranks the call is collective (the package docstring has the rules): each rank writes
-    the shards of the coordinates it holds into its own files in a shared directory, and rank 0 merges the ranks' parts
-    into one index. The ranks' scheduler states must be equal, and so must their optimizers' scalars (steps, learning
-    rates; every rank passes an optimizer or none), since the checkpoint stores one copy; their generators are stored
-    per rank, and their dataloader states once when equal and per rank otherwise (a data-parallel loader that keeps a
-    seed or a shard of its own). The user header stored is rank 0's. The result on each rank lists that rank's files
+    Under ``tt-run`` with several ranks the call is collective (the package docstring has the rules) over the ranks
+    of the current context, or over the ranks listed in ``ranks`` (ranks of the current context, sorted; every listed
+    rank passes the same list and the others do not call it), as when a world also holds ranks that do not train: each
+    rank writes the shards of the coordinates it holds into its own files in a shared directory, and the group's first
+    rank merges the ranks' parts into one index. A listed rank must hold its whole mesh with the other listed ranks;
+    one whose mesh an unlisted rank shares is refused before anything is touched. The ranks' scheduler states must be
+    equal, and so must their optimizers' scalars (steps, learning rates; every rank passes an optimizer or none), since
+    the checkpoint stores one copy; their generators are stored per rank, and their dataloader states once when equal
+    and per rank otherwise (a data-parallel loader that keeps a seed or a shard of its own), keyed by the rank's
+    position in the group. The user header stored is the first rank's. The result on each rank lists that rank's files
     and bytes; ``keys`` counts the whole checkpoint.
     """
     t0 = time.perf_counter()
     stats: dict[str, float] = {}
-    group = current_group()
+    group = current_group(ranks)
+    # rank, the process's position in the group, keys its state in the checkpoint; world_rank names its files.
     rank, world_rank = group.rank, group.world_rank
 
     def check():
@@ -343,14 +350,18 @@ def save(
             raise ValueError(f"max_inflight_bytes must be positive, got {max_inflight_bytes}")
         target = os.path.abspath(ckpt_dir)
         user_header = check_json("header", header or {})
-        train_state = capture_train_state(scheduler=scheduler, dataloader=dataloader, rng=rng, world_rank=world_rank)
-        return target, user_header, train_state
+        train_state = capture_train_state(scheduler=scheduler, dataloader=dataloader, rng=rng, rank=rank)
+        # Read off the open mesh, no device work: checked across the ranks once the phase has passed.
+        holding = mesh_holding() if ranks is not None else None
+        return target, user_header, train_state, holding
 
     # In a phase of its own, before any device work: resharding the FSDP modules frees a gathered module's full
     # weights, so a check that fails on one rank alone (a header or dataloader state that is not JSON there) must stop
     # every rank before any rank reshards, or the ranks would go on with different modules gathered and, on a mesh
     # they share, different device allocations.
-    ckpt_dir, user_header, train_state = group.phase("checking the arguments", check)
+    ckpt_dir, user_header, train_state, holding = group.phase("checking the arguments", check)
+    if ranks is not None:
+        group.require_whole_meshes(*holding)
 
     def collect():
         reshard_fsdp_modules(model)
@@ -442,7 +453,7 @@ def save(
             generators = shared_state.pop("rng", {})
             own_loader = {}
             if election.dataloader_per_rank and "dataloader" in shared_state:
-                own_loader = {str(world_rank): shared_state.pop("dataloader")}
+                own_loader = {str(rank): shared_state.pop("dataloader")}
             # The header and the scheduler state stored are rank 0's (the ranks' schedulers agree, by hash), and so is
             # the dataloader state when the ranks' agree; when they differ, each rank's own went into own_loader above.
             first = group.is_coordinator

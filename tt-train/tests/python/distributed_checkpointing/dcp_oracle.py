@@ -300,11 +300,11 @@ MISREAD_RNG = {
 }
 
 
-def damage_stored_rng(ckpt_dir: str, damage, world_rank: int = 0) -> None:
-    """Apply ``damage`` to world rank ``world_rank``'s RNG entry in the header.json of the checkpoint ``ckpt_dir``."""
+def damage_stored_rng(ckpt_dir: str, damage, rank: int = 0) -> None:
+    """Apply ``damage`` to the RNG entry of the rank at position ``rank`` in the header.json of ``ckpt_dir``."""
     path = os.path.join(ckpt_dir, HEADER_NAME)
     with open(path) as f:
         header = json.load(f)
-    damage(header["train_state"]["rng"]["ranks"][str(world_rank)])
+    damage(header["train_state"]["rng"]["ranks"][str(rank)])
     with open(path, "w") as f:
         json.dump(header, f)

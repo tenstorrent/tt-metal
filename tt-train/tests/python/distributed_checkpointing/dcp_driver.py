@@ -838,8 +838,8 @@ def main(argv=None) -> int:
         if result.header.get("step") != args.steps:
             problems.append(f"header step {result.header.get('step')} != {args.steps}")
         expected_restored = ["scheduler", "dataloader"]
-        world_rank = ttnn.distributed_context_world_rank() if size > 1 else 0
-        if str(int(world_rank)) in dcp.read_train_state(args.dir).get("rng", {}).get("ranks", {}):
+        # The generators are stored by position in the saving group, this world's rank here.
+        if str(int(rank)) in dcp.read_train_state(args.dir).get("rng", {}).get("ranks", {}):
             expected_restored += ["rng.ttml", "rng.python", "rng.numpy", "rng.ttml_init"]
             if "torch" in sys.modules:
                 expected_restored.append("rng.torch")

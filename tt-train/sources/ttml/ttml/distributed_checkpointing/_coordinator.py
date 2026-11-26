@@ -4,9 +4,12 @@
 
 """Multi-rank coordination for save and load.
 
-One communicator, the MPI world ``tt-run`` launches as seen through ttnn's distributed context, gives every rank its
-rank and the group size, so save and load span every rank of the world. The rules callers follow are in the package
-docstring.
+The ranks of a save or load form a group: by default every rank of the current context (the MPI world ``tt-run``
+launches, or this process's sub-context when tt-run splits the job), or the ranks the caller lists in ``ranks=``. A
+group of several ranks talks over an MPI communicator of its own, made from the current context with
+``create_sub_context`` on the group's first save or load (only the listed ranks take part) and kept for the life of the
+process, so no message of the coordinator can be matched with any other traffic. A rank's position in its group is its
+``rank`` here. The rules callers follow are in the package docstring.
 
 Save and load each run as a fixed sequence of phases. A phase is one named step of local work that every rank reaches at
 the same point (collecting its live tensors, writing its shards or, on rank 0 alone, merging the ranks' plan parts),
@@ -21,11 +24,12 @@ rank reported, or ``CheckpointError`` itself for an error from outside this pack
 for a bad argument), which is then the ``__cause__`` on the rank where it was raised.
 
 An error raised by a collective itself, a peer that died under ULFM, is fatal: ``CheckpointFatalError`` propagates and
-the transport, one per process, records it, so neither this save or load nor any later one attempts another exchange.
-MPI pairs collectives by order, so another exchange could hang or be paired with an unrelated one on a rank that moved
-on. Metadata travels over MPI point-to-point (gathered to rank 0, broadcast from rank 0) under the tag ``DCP_TAG``.
-Every payload is serialized and size-checked inside a phase, so a payload the transport cannot carry fails on every
-rank. Data files go through the shared filesystem and are only ever opened by exact name.
+the transport, one per group of this process, records it, so neither this save or load nor any later one of the group
+attempts another exchange. MPI pairs collectives by order, so another exchange could hang or be paired with an
+unrelated one on a rank that moved on. Metadata travels over MPI point-to-point (gathered to rank 0, broadcast from
+rank 0) on the group's communicator. Every payload is serialized and size-checked inside a phase, so a payload the
+transport cannot carry fails on every rank. Data files go through the shared filesystem and are only ever opened by
+exact name.
 
 Save. Every rank describes its tensors and the mesh coordinates it holds (its plan part); rank 0 merges the parts,
 checking that the ranks describe every key they share alike and together hold every box, and elects one owner per box,
@@ -36,7 +40,9 @@ gathered; rank 0 merges them into ``index.json`` and ``header.json``, checking t
 elected box, and finalizes the directory. Its phases: checking the arguments, collecting the live tensors, checking
 the target directory, creating the staging directory, merging the plan parts, writing the shards, merging the index
 and finalizing. No device work comes before collecting the live tensors, so a check that fails on one rank alone
-stops every rank before any rank reshards its FSDP modules.
+stops every rank before any rank reshards its FSDP modules. With ``ranks=``, the ranks also check after the first phase
+that they hold every device of their meshes: a rank outside the group that shares a mesh would never join the FSDP
+reshard, nor the device allocations of a load.
 
 Load. Every rank reads the index and restores the shards of the coordinates it holds. ``strict`` is judged over the
 union of the ranks' live tensors, since on a multi-mesh world no single rank holds every key. Its phases: checking the
@@ -49,11 +55,15 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import operator
 from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Callable, Protocol
 
 import ttnn
+
+import ttml
 
 from . import _errors
 from ._errors import CheckpointError, CheckpointFatalError
@@ -64,13 +74,8 @@ from ._state_dict import is_structural_scalar
 from ._topology import Chunk, Label, crc31
 from ._train_state import DATALOADER_RANKS, RNG_FORMAT, this_world_rank
 
-# The MPI tag of every coordinator transfer. It is reserved: the coordinator shares the world communicator with every
-# other user of ttnn's point-to-point calls (tag 0 by default; tt-train's GRPO rollout uses 22010-22013 and
-# 22101-22106), so no other protocol may use this tag while a save or load runs. A communicator of the coordinator's
-# own (MPI_Comm_dup of the world) would make the reservation unnecessary.
-DCP_TAG = 0x7DC0
-# The largest payload one transfer can carry: its length travels through distributed_context_allgather_int, a C int,
-# and MPI_Send / MPI_Recv take an int count (ttnn's MPI context throws past INT_MAX).
+# The largest payload one transfer can carry: its length travels through all_gather_int, a C int, and MPI_Send /
+# MPI_Recv take an int count (tt-metal's MPI context throws past INT_MAX).
 MAX_PAYLOAD = (1 << 31) - 1
 # The writer version an index records.
 WRITER_VERSION = "0.2"
@@ -150,46 +155,86 @@ class Transport(Protocol):
 
 
 class MpiTransport:
-    """ttnn's distributed context: the MPI world ``tt-run`` launched this process into."""
+    """A group's own communicator: ``context``, a ``ttml.core.distributed.DistributedContext`` made with
+    ``create_sub_context``, which numbers the ranks by their position in the group."""
 
-    def __init__(self) -> None:
+    def __init__(self, context, world_rank: int) -> None:
         self.broken: str | None = None
-        self.rank = int(ttnn.distributed_context_get_rank())
-        self.size = int(ttnn.distributed_context_get_size())
-        # its rank in MPI_COMM_WORLD; differs from rank only in a split launch with sub contexts
-        self.world_rank = int(ttnn.distributed_context_world_rank())
+        self.context = context
+        self.rank = int(context.rank())
+        self.size = int(context.size())
+        self.world_rank = int(world_rank)  # its rank in MPI_COMM_WORLD, which names its data files
 
     def allgather_int(self, value: int) -> list[int]:
-        return [int(v) for v in ttnn.distributed_context_allgather_int(int(value))]
+        return [int(v) for v in self.context.all_gather_int(int(value))]
 
     def send_bytes(self, data: bytes, dest: int) -> None:
-        ttnn.distributed_context_send_bytes(bytes(data), int(dest), DCP_TAG)
+        self.context.send(bytes(data), int(dest))
 
     def recv_bytes(self, size: int, source: int) -> bytes:
-        return bytes(ttnn.distributed_context_recv_bytes(int(size), int(source), DCP_TAG))
+        return bytes(self.context.recv(int(size), int(source)))
 
 
-_TRANSPORTS: dict[tuple[int, int], "MpiTransport"] = {}  # one per communicator (rank, size) of this process
+# One transport per group of this process, by the current context's size and the group's ranks in it.
+_TRANSPORTS: dict[tuple[int, tuple[int, ...]], "MpiTransport"] = {}
 
 
-def current_transport() -> Transport | None:
-    """The MPI transport when this process is one of several ranks, else ``None`` (the single-process path). It is
-    kept for the life of the process, so a failed exchange stops every later save and load too."""
-    if not ttnn.distributed_context_is_initialized():
+def group_members(ranks: Sequence[int] | None, rank: int, size: int) -> tuple[int, ...]:
+    """The ranks of the current context (``rank`` of ``size``) that form this process's group: every rank when
+    ``ranks`` is ``None``, else ``ranks``, checked: this rank among them, sorted and without duplicates, all ranks of
+    the context. Raises a ``TypeError`` or ``ValueError`` without sending any message."""
+    if ranks is None:
+        return tuple(range(size))
+    if isinstance(ranks, (str, bytes)):
+        raise TypeError(f"ranks must be a list of ranks, not {type(ranks).__name__}")
+    try:
+        members = tuple(operator.index(r) for r in ranks)
+    except TypeError:
+        raise TypeError(f"ranks must be a list of int ranks, got {ranks!r}") from None
+    if not members:
+        raise ValueError("ranks is empty; it lists the ranks that save or load, this one among them")
+    if any(b <= a for a, b in zip(members, members[1:])):
+        raise ValueError(f"ranks must be sorted and without duplicates, got {list(members)}")
+    if members[0] < 0 or members[-1] >= size:
+        raise ValueError(f"ranks {list(members)} are not all ranks of the current context, 0 to {size - 1}")
+    if rank not in members:
+        raise ValueError(f"rank {rank} is not in ranks {list(members)}: only the listed ranks call save and load")
+    return members
+
+
+def current_world():
+    """ttml's handle on this process's current context, from which a group's communicator is made."""
+    return ttml.core.distributed.DistributedContext.get_current_world()
+
+
+def current_transport(ranks: Sequence[int] | None = None) -> Transport | None:
+    """The transport of this process's group (``group_members``): ``None`` for a group of one (the single-process
+    path), else an ``MpiTransport`` over a communicator of the group's own. The members make it on the group's first
+    save or load, the other ranks of the context taking no part, and keep it for the life of the process, so a failed
+    exchange stops every later save and load of the group too. Making it is a collective of the members: one that
+    fails is fatal, as a failed exchange is."""
+    initialized = ttnn.distributed_context_is_initialized()
+    rank = int(ttnn.distributed_context_get_rank()) if initialized else 0
+    size = int(ttnn.distributed_context_get_size()) if initialized else 1
+    members = group_members(ranks, rank, size)
+    if len(members) == 1:
         return None
-    size = int(ttnn.distributed_context_get_size())
-    if size <= 1:
-        return None
-    key = (int(ttnn.distributed_context_get_rank()), size)
+    key = (size, members)
     if key not in _TRANSPORTS:
-        _TRANSPORTS[key] = MpiTransport()
+        try:
+            context = current_world().create_sub_context(list(members))
+        except Exception as err:  # noqa: BLE001  (MPI_ERR_PROC_FAILED and friends surface as RuntimeError)
+            raise CheckpointFatalError(
+                f"rank {rank}: making the communicator of ranks {list(members)} failed ({err}); a peer may have died"
+            ) from err
+        _TRANSPORTS[key] = MpiTransport(context, this_world_rank())
     return _TRANSPORTS[key]
 
 
 class LoopbackTransport:
     """The transport of a single process, the group of one: an allgather returns its own value, and with one rank no
-    point-to-point transfer ever happens. ``world_rank`` is the process's rank in the MPI world, which a one-rank sub
-    context of a split launch has too."""
+    point-to-point transfer ever happens. ``world_rank`` is the process's rank in the MPI world, which a group of one in
+    a larger world (a one-rank sub context of a split launch, or ``ranks=[r]``) has too."""
 
     broken: str | None = None
     rank = 0
@@ -331,12 +376,42 @@ class Group:
             raise CheckpointError(f"the ranks disagree on {name}: rank {self.rank} has {mine!r} (all ranks: {values})")
         return values
 
+    def require_whole_meshes(self, mesh_id: int, devices: int, held: int) -> None:
+        """Refuse, on every rank alike, a group that holds only part of a mesh: ``mesh_id`` is this rank's mesh,
+        ``devices`` its device count and ``held`` how many of them this rank holds. A rank outside the group that
+        shares a mesh would never join what the ranks of a mesh do together: the FSDP reshard, a load's device
+        allocations."""
+        partial = partial_meshes(zip(self.allgather(mesh_id), self.allgather(devices), self.allgather(held)))
+        if partial:
+            described = "; ".join(f"mesh {m}: {h} of its {n} devices" for m, (h, n) in sorted(partial.items()))
+            raise CheckpointError(
+                f"the listed ranks hold only part of their meshes ({described}): every rank that shares a mesh with a "
+                f"listed rank must be listed too, since the ranks of a mesh reshard and allocate together"
+            )
 
-def current_group() -> Group:
-    """The group of this process: the MPI world under ``tt-run`` with several ranks, else the group of one, under the
-    process's MPI world rank as ``this_world_rank`` reports it (nonzero in a one-rank sub context of a split launch),
-    so save, load and the RNG helpers key its files and generators alike."""
-    return Group(current_transport() or LoopbackTransport(this_world_rank()))
+
+def partial_meshes(holdings) -> dict[int, tuple[int, int]]:
+    """Mesh id -> (devices the ranks hold, devices of the mesh) for every mesh the ranks do not hold whole;
+    ``holdings`` has one (mesh id, its device count, devices the rank holds) per rank."""
+    held: dict[int, int] = defaultdict(int)
+    sizes: dict[int, int] = {}
+    for mesh, devices, count in holdings:
+        held[mesh] += count
+        sizes[mesh] = devices
+    return {mesh: (held[mesh], sizes[mesh]) for mesh in held if held[mesh] != sizes[mesh]}
+
+
+def current_group(ranks: Sequence[int] | None = None) -> Group:
+    """This process's group for a save or load: the listed ``ranks`` of the current context, or every rank of it. A
+    group of one runs on a ``LoopbackTransport`` under the process's MPI world rank as ``this_world_rank`` reports it
+    (nonzero in a one-rank sub context of a split launch, or with ``ranks=[r]``), which names its data files. A
+    ``ranks`` that is not a valid list is refused before any message is sent, as a ``CheckpointError`` naming the
+    check with the ``TypeError`` or ``ValueError`` as its cause, as an argument checked in a phase would be."""
+    try:
+        transport = current_transport(ranks)
+    except (TypeError, ValueError) as err:
+        raise CheckpointError(f"checking the arguments failed: {describe_error(err)}") from err
+    return Group(transport or LoopbackTransport(this_world_rank()))
 
 
 def state_hash(value: Any) -> int:
@@ -621,7 +696,7 @@ def merge_plan_parts(parts: list[PlanPart]) -> Election:
 @dataclass
 class ResultPart:
     """What one rank wrote: its files, its chunk records per key, its generators, its optimizer scalars and, when the
-    election stores dataloader states per rank, its own (``{world rank: state}``, empty without a dataloader); on rank
+    election stores dataloader states per rank, its own (``{rank: state}``, empty without a dataloader); on rank
     0 also the user header and the train state stored once (the scheduler, and the dataloader when the ranks agree)."""
 
     record: RankRecord
