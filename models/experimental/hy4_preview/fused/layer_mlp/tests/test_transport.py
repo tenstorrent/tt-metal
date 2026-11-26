@@ -83,10 +83,12 @@ def read_chip(tensor, chip):
 
 
 class Setup:
-    def __init__(self, mesh_device, rung, timing=False, wait_limit=30_000_000):
+    def __init__(self, mesh_device, rung, timing=False, wait_limit=30_000_000, payload=None, pair_sum=False):
+        """payload: bytes of x and of a partial (default PAYLOAD: 8 rows; 16 rows: twice that). pair_sum:
+        Transport(pair_sum=True)."""
         self.mesh = mesh_device
         self.topo = tp.Topology(tuple(mesh_device.shape), (0, 0), RUNGS[rung])
-        self.payload, parts = SMALL.get(rung, (PAYLOAD, len(REDUCE)))
+        self.payload, parts = SMALL.get(rung, (PAYLOAD if payload is None else payload, len(REDUCE)))
         self.t = tp.Transport(
             mesh_device,
             self.topo,
@@ -97,6 +99,7 @@ class Setup:
             root_reduce_cores=ROOT_REDUCE[:parts],
             timing=timing,
             wait_limit=wait_limit,
+            pair_sum=pair_sum,
         )
         self.source = tp.core_buffer(mesh_device, [HUB], self.payload)
         self.partial = tp.core_buffer(mesh_device, [HUB], self.payload)

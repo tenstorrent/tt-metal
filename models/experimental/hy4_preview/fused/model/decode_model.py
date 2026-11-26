@@ -245,7 +245,6 @@ class DecodeModel:
             finally:
                 isc.FRAMES_DEFAULT = was
             assert st.scan.frame_tables is not None and st.scan.geometry == self.key_store.geometry
-            self._scan_rank_from_slots(st.scan, len(self.full))
         else:
             st.set_indexer(self.keys, len(self.full))
         self._load()
@@ -381,32 +380,6 @@ class DecodeModel:
         self._next[row] = int(position)
 
     # ------------------------------------------------------------------------------------------ frame tables
-    @staticmethod
-    def _scan_rank_from_slots(scan, full_layers):
-        """A SHIM for model/program.py, to go when the Stack passes the rank itself: Stack.selection_programs and
-        Stack._selection_chip give the scan a layer's ``slots`` (user * full_layers + rank) and no ``rank``. Without
-        frame tables the key reader's slot comes from the slots; WITH them it comes from ``rank`` alone
-        (indexer_scan.py append_to: slot_offset = geometry.slot_bytes(rank)), which then stays the Scan's own, 0: every
-        full-indexer layer would scan the keys of the FIRST one (found on the board: goal50/engine/NOTES.md, log
-        g50e_golden_L6; read independently in goal50/draft/CHANGES.md 1.1). Here the rank is taken from the slots
-        whenever a caller gives slots and no rank; a caller that gives the rank is left alone."""
-        append_to, descriptor = scan.append_to, scan.descriptor
-
-        def rank_of(slots, rank):
-            if rank is None and slots is not None:
-                rank = int(slots[0]) % int(full_layers)
-                assert list(slots) == [u * int(full_layers) + rank for u in range(len(slots))], slots
-            return rank
-
-        scan.append_to = lambda desc, coord, semaphore_base=0, slots=None, rank=None: append_to(
-            desc, coord, semaphore_base, slots=slots, rank=rank_of(slots, rank)
-        )
-        scan.descriptor = lambda slots=None, rank=None: descriptor(slots=slots, rank=rank_of(slots, rank))
-        logger.warning(
-            "HY4_MF DecodeModel(tables=True): the scan's rank is taken from the slots the Stack gives it (a shim for "
-            "Stack.selection_programs, which passes no rank: without it every full layer scans the first one's keys)"
-        )
-
     def table_tensors(self) -> list:
         """The four L1 tensors that hold the rows' frame tables: the row readers' and the latent append's (latent
         store), the key append's and the scan's (key store)."""

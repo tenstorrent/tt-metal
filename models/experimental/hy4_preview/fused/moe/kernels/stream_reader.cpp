@@ -263,7 +263,13 @@ void kernel_main() {
             const int32_t* bias = reinterpret_cast<const int32_t*>(scan + hy4moe::SCAN_BIAS);
             const uint32_t tag = hy4moe::scan_tag(rowbuf, index);  // (set by the BRISC: the tag writes' source)
             bool sending = true;
-            for (uint32_t p = ROWS / 2; p < ROWS; ++p) {
+#if ROWS == 16  // (program.py rows=16: still 8 router cores; this core's rows are index and index + 8)
+            constexpr uint32_t COLS = hy4moe::ROUTER_COLS;
+            constexpr uint32_t NR = hy4moe::ROWS_PER_CORE;
+#else
+            constexpr uint32_t COLS = ROWS;
+#endif
+            for (uint32_t p = COLS / 2; p < COLS; ++p) {
                 if (p == index || !sending) {
                     continue;
                 }
@@ -281,13 +287,48 @@ void kernel_main() {
                     noc_async_write(tag, get_noc_addr(px, py, tag), 4);
                 }
             }
+#if ROWS == 16
+            // the K best of both rows over the columns 4..7 (a column's tag is waited for and cleared once, with the
+            // first row); the two half lists go into the first two send slots of the row buffer
+            hy4moe::Candidate best[NR][K];
+            for (uint32_t i = 0; i < NR; ++i) {
+                for (uint32_t j = 0; j < K; ++j) {
+                    best[i][j].key = INT32_MIN;
+                    best[i][j].score = 0;
+                    best[i][j].id = 0;
+                }
+            }
+            for (uint32_t c = COLS / 2; c < COLS; ++c) {
+                for (uint32_t i = 0; i < NR; ++i) {
+                    hy4moe::scan_column<K>(
+                        best[i],
+                        c,
+                        index + i * COLS,
+                        reinterpret_cast<const uint32_t*>(
+                            c == index ? tile : scan + hy4moe::SCAN_TILES + c * hy4moe::SCAN_TILE_BYTES),
+                        bias,
+                        (c == index || i > 0)
+                            ? nullptr
+                            : reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::scan_tag(rowbuf, c)));
+                }
+            }
+            for (uint32_t i = 0; i < NR; ++i) {
+                volatile tt_l1_ptr uint32_t* half = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+                    hy4moe::scan_half(rowbuf) + i * hy4moe::ROW_SLOT);
+                for (uint32_t j = 0; j < K; ++j) {
+                    half[3 * j] = static_cast<uint32_t>(best[i][j].key);
+                    half[3 * j + 1] = static_cast<uint32_t>(best[i][j].score);
+                    half[3 * j + 2] = best[i][j].id;
+                }
+            }
+#else
             hy4moe::Candidate best[K];
             for (uint32_t j = 0; j < K; ++j) {
                 best[j].key = INT32_MIN;
                 best[j].score = 0;
                 best[j].id = 0;
             }
-            for (uint32_t c = ROWS / 2; c < ROWS; ++c) {
+            for (uint32_t c = COLS / 2; c < COLS; ++c) {
                 hy4moe::scan_column<K>(
                     best,
                     c,
@@ -304,6 +345,7 @@ void kernel_main() {
                 half[3 * j + 1] = static_cast<uint32_t>(best[j].score);
                 half[3 * j + 2] = best[j].id;
             }
+#endif
             hy4moe::writes_flushed();  // (the tile's bytes have left this core's L1: the BRISC may pop it)
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(hy4moe::SEM_CUT_DONE))[0] = 1;
         }

@@ -76,9 +76,21 @@ inline void cut_rows(
 constexpr uint32_t ROW_LIST_BYTES = 96;  // K (8) candidates of 12 bytes
 constexpr uint32_t ROW_SLOT = 112;       // the list and 16 bytes for the tag: a multiple of 16
 constexpr uint32_t ROW_RECV = 0;
+#if ROWS == 16
+// 16 token rows (program.py rows=16, ROUTER_SCAN only): still 8 router cores, one per tile column of the router's
+// weight; core c finishes rows c and c + 8. The row buffer keeps its 8 receive slots (their tag words: one per
+// column) and 8 send slots (the first two: the NCRISC's half lists of the core's two rows), and stages two row
+// results (64 bytes each).
+constexpr uint32_t ROUTER_COLS = 8;
+constexpr uint32_t ROWS_PER_CORE = ROWS / ROUTER_COLS;
+constexpr uint32_t ROW_SEND = ROUTER_COLS * ROW_SLOT;
+constexpr uint32_t ROW_PICKS = 2 * ROUTER_COLS * ROW_SLOT;
+constexpr uint32_t ROWBUF_BYTES = ROW_PICKS + 64 * ROWS_PER_CORE;
+#else
 constexpr uint32_t ROW_SEND = ROWS * ROW_SLOT;
 constexpr uint32_t ROW_PICKS = 2 * ROWS * ROW_SLOT;
 constexpr uint32_t ROWBUF_BYTES = ROW_PICKS + 64;
+#endif
 
 constexpr uint32_t SEM_CUT_GO = 5;    // BRISC -> NCRISC of a router core: the score tile's address (0xFFFFFFFF: none)
 constexpr uint32_t SEM_CUT_DONE = 6;  // NCRISC -> BRISC: its rows' lists are in the send slots

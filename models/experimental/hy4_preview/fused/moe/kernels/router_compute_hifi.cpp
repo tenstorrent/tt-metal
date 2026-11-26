@@ -37,6 +37,13 @@ void kernel_main() {
     constexpr uint32_t kb = get_compile_time_arg_val(4);
     constexpr uint32_t passes = 4;  // phases 0..3: HiFi4
 
+#if ROWS == 16
+    // 16 token rows (program.py rows=16): x and the score tile are [16, 32] tiles through hifi_mm16 at the four
+    // phases (one accumulator per output row group, every K tile added in order: ROUTER_PLAIN's order whether it is
+    // set or not), the sigmoid over the 16 rows of both faces
+    constexpr auto dest_layout = CustomMmDestLayout::Default;
+    hifi_mm16_block_init<passes, 1, dest_layout>(cb_x, cb_w, cb_out, 1);
+#else
 #ifdef ROUTER_PLAIN
     constexpr auto dest_layout = CustomMmDestLayout::Default;
 #else
@@ -44,6 +51,7 @@ void kernel_main() {
 #endif
     hifi_mm_block_init<passes, 1, false, dest_layout>(cb_x, cb_w, cb_out, 1);
     hifi_mm_merge_init();
+#endif
 
     uint32_t go = 0;
     UNPACK(go = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
@@ -67,10 +75,14 @@ void kernel_main() {
     tile_regs_acquire();
     for (uint32_t k0 = 0; k0 < x_tiles; k0 += kb) {
         cb_wait_front(cb_w, kb);
+#if ROWS == 16
+        hifi_mm16_block<dest_layout, false>(cb_x, cb_w, k0, 0, 0, kb, 1);
+#else
         hifi_mm_block<passes, dest_layout, false>(cb_x, cb_w, k0, 0, 0, kb, 1);
+#endif
         cb_pop_front(cb_w, kb);
     }
-#ifndef ROUTER_PLAIN
+#if !defined(ROUTER_PLAIN) && ROWS != 16
     hifi_mm_merge<1, dest_layout>();
 #endif
     sigmoid_tile_init();

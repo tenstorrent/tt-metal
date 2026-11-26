@@ -692,3 +692,185 @@ run), `engine_requests.py --long-tokens 60000 --users 8 --more 12 --tokens 64`, 
 
 NOT repeated after the shim and the merge: the AgentX run of 10.4 (its command is there; by the passes above its
 decode pass would be 38 ms instead of 49 ms, its prefill pass the same).
+
+
+## 11. Round two (2026-11-26): the board run g50_ax2 taken apart, the simulator calibrated on it, what reaches 50
+
+Tools (CPU only): `analyze_run.py <run dir>` (the profiling phase from the server's `requests.jsonl` / `stats.jsonl`
+and the client's export, joined by X-Request-ID; `--config` writes the measured costs as a `ServeConfig`),
+`sim_blocks.py` (`sim_policy.PolicySim` with the client's per-user figure, prompt deltas fed through decode rows and
+verify blocks on spare rows), the sweep `goal50/engine/r2/sweep.py` (its output `sweep.txt`, `sweep.json`).
+
+### 11.1 g50_ax2, profiling phase only (M; `goal50/engine/r2/g50_ax2_analysis.json`)
+The lead's run: 78 layers, 45 shared layers, pool 319 frames, policy 1 prefill : 4 decode, 8 users, ci.
+Window 890 s (the 10-s snapshots inside the phase). The per-user figure recomputed from the SERVER's log, per
+request (tokens - 1) / (last token - first token): 18.87 / 19.52 / 24.52 avg / p50 / p90 = the client's 18.9 / 19.5 /
+24.5.
+
+| | |
+|---|---|
+| requests | 108, all completed (5 more cancelled by the client at its end); 9 new conversations and 1 fork, 98 continued in place, none after an eviction |
+| prompt / output tokens a request | 120,573 mean, 70,597 p50, 518,405 max / 519 mean, 154 p50, 15,568 max |
+| what the store had of a prompt | 95.8 % of the prompt tokens |
+| prefill passes a request | 1.75 mean, 1 p50, 2 p90, 16 max; no request without a pass |
+| NEW tokens a request (prompt - what the store holds, to the token) | 3,234 mean, 1,609 p50; <= 256: 16 requests, <= 1,024: 44, <= 4,096: 95 of 108 |
+| real tokens a pass | 2,908 prefilled (the passes restart on the 4,096 grid), of them 1,848 new |
+| the wall | prefill 19.7 % (194 passes, 905 ms each), decode 79.8 % (17,971 passes, 39.54 ms each), copies 0.04 % (216, 1.73 ms each, 1,778 frames), table writes 0.04 % (70 on the device, 5.5 ms each; 143 only unbound rows), the loop's Python 0.37 %, idle 0 |
+| rows a decode pass | 3.55 (63,725 row steps); 59.4 tokens/s |
+| a request's decode period | 1 / (per user) = 61.6 ms a token on average over requests (51.5 p50): 39.5 ms of pass + 22.0 ms of STALL (12.0 p50, 39.7 p90, 232 max): its row standing while others' prefill passes run; the stall is 25 % of a request's decode period on average (23 % p50, 50 % p90). Weighted by tokens: 55.3 ms = 39.5 + 15.7 |
+| time to first token | 2.48 s mean, 1.44 p50, 5.41 p90: waiting for the workbench 0.57 s mean (0 p50, 1.75 p90), its own passes 1.72 s mean (0.92 p50) |
+| the store | 2.54 M of 2.61 M positions at the end, no eviction |
+
+### 11.2 The simulator and the emulated engine on this run's costs
+`g50_ax2_cfg.json`: decode pass 39.54 ms, prefill pass 0.905 s (flat: the traced pass does not depend on the real
+tokens), table write 5.5 ms, copy 1.73 ms, pool 2,613,248 positions, 1:4.
+
+| | per user avg / p50 / p90 | tokens/s | requests | TTFT p50 | prefill share | rows a pass |
+|---|---|---|---|---|---|---|
+| the board, g50_ax2 | 18.9 / 19.5 / 24.5 | 59.6 | 108 | 1.44 s | 19.7 % | 3.55 |
+| `sim_blocks.py` on g50_ax2's own workload | 19.6 / 20.8 / 25.3 | 62.3 | 109 | 1.42 s | 20 % | 3.71 |
+
+The simulator is 4 % high on the average (7 % on the median): it has no host, no jitter, no status reads. Its
+figures below are to be read with that; a run takes 0.4 s. The real client against the emulated engine at the same
+costs: 11.5.
+
+### 11.3 What moves the per-user figure (S: `sim_blocks.py` on g50_ax2's workload, 8 users, ci; 4 % optimistic)
+One lever at a time, from the measured costs (19.6 simulated, 18.9 on the board):
+
+| lever | per user avg / p50 / p90 (S) | note |
+|---|---|---|
+| (a) decode pass 30 / 25 / 20 / 16 ms | 26.3 / 27.6 / 33.3; 31.8 / 33.9 / 40.0; 38.9 / 44.3 / 50.0; 48.4 / 57.0 / 62.5 | the p90 is 1 / pass: the requests that meet no prefill pass |
+| (b) prefill pass 0.95 / 0.7 / 0.5 / 0.25 s | 19.5; 21.0; 21.8; 23.3 (avg) | capped by the pass: 25.3 = 1 / 39.5 ms; TTFT p50 1.84 / 1.35 / 0.64 / 0.34 s |
+| (c) ratio 1:1 / 1:2 / 1:8 / 1:12 / 1:24 / 1:48 | 20.2 / 20.3 / 20.2 / 20.3 / 20.8 / 21.4 (avg) | TTFT p50 1.1 / 1.5 / 1.4 / 2.2 / 2.8 / 3.8 s; 1:48 loses 13 requests |
+| (c) prefill first; fill rows | 21.1 / 21.8 / 25.3; 21.3 / 21.8 / 25.3 | TTFT p50 1.9 s, p90 7.3 s; the passes come in a row and fewer decode periods meet one |
+| (c) decode first, wait <= 0.5 / 1 / 2 / 5 s | 21.5 / 21.1 / 21.1 / 21.5 (avg) | TTFT p50 2.4 / 2.9 / 3.9 / 6.9 s; 5 s loses 16 requests |
+| (c) srpt (1:4; 1:12); first burst 16 with a quantum of 8 | 19.7; 19.9; 19.6 (avg) | nothing: one prefill at a time is the rule already, and 8 users fit 8 rows |
+| (d) deltas <= 256 through decode rows, 1 / 2 / 4 positions a pass | 20.6 / 20.2 / 20.0 (avg) | 12 requests fed; 12 prefill passes fewer of 209 |
+| (d) deltas <= 1,024, 1 / 2 / 4 positions | 21.7 / 21.4 / 21.6 (avg) | 34 to 40 fed, 52 to 61 passes fewer; TTFT p90 24 / 15 / 13 s; 91 / 101 / 103 requests done instead of 109 |
+| (d) deltas <= 4,096, 4 positions | 24.9 (avg) | TTFT p50 21 s, 64 requests done: a 4,096-token delta is 1,024 passes of feed against ONE prefill pass |
+| (e) verify 2 on 8 rows; verify 4 on 8 rows | 29.0 / 25.3 / 47.3; 26.6 / 25.3 / 46.4 | 3.7 users a pass leave 4.3 rows: 2-row blocks for most, 4-row blocks for one |
+| (e) verify 2 on 16 rows; verify 4 on 16 rows (the pass x 1.3) | 28.5 / 30.7 / 36.5; 41.1 / 42.3 / 62.9 | |
+
+The policies at a 20 ms pass: ratio 1:4 38.9, prefill first 42.1, decode first with 2 s 42.7, with 5 s 44.1: 3 to 5
+tokens/s for seconds of first-token time. The feed at a 20 ms pass: <= 1,024 : 4 gives 41.8 (38.9 without).
+
+Combinations (avg (p50), ratio 1:4, no feed; columns: prefill pass 0.905 / 0.7 / 0.5 / 0.25 s). **Bold: 50 or more.**
+
+| rows, verify | decode 39.5 ms | 30 ms | 25 ms | 20 ms |
+|---|---|---|---|---|
+| 8, none | 19.6 (20.8) / 21.0 / 21.8 / 23.3 | 26.3 (27.6) / 27.5 / 28.9 / 30.0 | 31.8 (33.9) / 32.4 / 33.9 / 36.2 | 38.9 (44.3) / 40.0 / 42.0 / 45.2 (48.8) |
+| 8, 2 rows (1.87) | 29.0 (25.3) / 30.8 / 32.5 / 35.0 | 39.4 (34.9) / 41.3 / 44.5 / 49.1 (55.3) | 48.5 (46.1) / **52.9 (55.2)** / **55.8** / **63.1** | **61.4 (62.9)** / **67.8** / **74.1** / **81.0** |
+| 8, 4 rows (3.20) | 26.6 (25.3) / 29.4 / 33.3 / 37.4 | 48.7 (33.3) / **52.9 (34.5)** / **58.0 (43.1)** / **67.2 (62.0)** | **69.5 (47.0)** / **74.5** / **83.1** / **91.3** | **97.4 (94.0)** / **114.9** / **118.4** / **128.1** |
+| 16, 2 rows, pass x 1.3 | 28.5 (30.7) / 30.4 / 31.5 / 33.5 | 37.1 (38.8) / 39.5 / 41.0 / 43.0 | 44.0 (50.3) / 45.3 / 48.7 / **52.1 (55.3)** | **55.7 (68.4)** / **58.1** / **61.6** / **64.0** |
+| 16, 4 rows, pass x 1.3 | 41.1 (42.3) / 43.6 / 46.2 / **50.5 (57.3)** | **56.4 (57.7)** / **60.1** / **63.3** / **69.7** | **69.3 (75.1)** / **70.4** / **77.5** / **86.9** | **90.2 (102.9)** / **97.1** / **101.5** / **109.6** |
+
+Reading. (1) Without verify blocks nothing in the grid reaches 50: a 20 ms pass with the prefill pass at a quarter
+gives 45; it takes a 16 ms pass (48.4 at today's prefill). (2) With 2-row verify blocks on today's 8 rows: a 25 ms
+pass and a 0.7 s prefill pass, or a 20 ms pass alone. (3) With 4-row blocks on 16-row passes (x 1.3): a 30 ms pass
+of 8 rows (39 ms of 16) at today's prefill; at TODAY's pass it gives 41, or 50.5 with the prefill pass at 0.25 s.
+(4) 4-row blocks on 8 rows have the high average and a low median (one user gets the block): the 16-row pass is
+what gives every user one. (5) Policy and delta feed are worth 1 to 5 tokens/s and cost first-token time; the feed
+only pays for deltas of a few hundred tokens.
+Caveats: the simulator's (above); a verify block's commit is the constant the lead gave (1.87 / 3.20), every
+decoding request is given one when rows are spare (longest in decode first, feeders before them), a 16-row pass is
+1.3 x an 8-row one whatever the rows in use; the client's per-user figure counts a block's tokens as arriving
+together; the workload is this ONE ci run's 113 requests (its trees and gaps), the store never short.
+
+### 11.4 The pool for the same DRAM, and the engine's own cost per prefill pass
+- The decode range from what the decode side uses: 3,138 MiB with every MoE layer shared (`g50e_engine_L78`),
+  8,484 MiB with 45 (g50_ax2: + 32 x 167.06), 16,002 MiB with none. `PrefillDecodeModel` now reserves that + 192 MiB
+  (8,675 MiB at 45 layers; the rule before left 897 MiB unused): 372 frames instead of 319 at 45 layers (M: 11.6).
+- The key store frame-exact: `goal50/engine/PATCH_KEYSTORE.md` has the exact change of `Stack.set_indexer` (two
+  arguments, the slot assert) and of `Scan.__init__` (the shape assert), no kernel. At 45 layers: 313 MiB = 22
+  frames, and the cap of 8 x 96 frames goes. Not applied (not my files).
+- The fewest shared layers: a frame is 13.41 MiB of latent store, a shared layer brings 12.06 frames (M: 319 frames
+  at 45 layers, 754 at 77 with a 658 MiB smaller range). The ci run at 8 users peaks at 2.54 to 2.67 M positions (310
+  to 326 frames; g50_ax2, g50e_L78_agentx). With 15 % of room, 366 frames: 45 layers with the range from use (371
+  frames), 43 with the frame-exact key store too, 49 with neither. Each layer less is 4.76 ms of a prefill pass
+  (E, the lead's figure): 45 against 77 layers is 0.905 s against 1.06 s a pass (M).
+- The engine's own cost per prefill pass (M, g50_ax2's profiling phase): the four table tensors written again 5.5 ms,
+  the restore 1.7 ms, and per REQUEST a copy-in and a copy-out of 1.7 ms each: 7.2 ms a pass = 0.8 % of the pass,
+  1.4 s of 890 s (0.16 % of the wall), with the copies 0.2 %. Not on the way to 50. What would remove the table
+  rewrite: a DRAM twin of the tables copied into the four L1 tensors by a small data-movement program in the restore
+  trace (`restore.py` has the hook for it); a new kernel on the board for 5 ms of 905: not built. Putting the tables
+  into the restore's image instead was looked at and is worse: `Restore.refresh()` re-reads every registered host
+  tensor at each binding change.
+
+### 11.5 The real client against the EMULATED engine at g50_ax2's costs (M, CPU; run `serve_runs/g50e_emu_ax2`)
+`CONCURRENCY=8 MAX_CONTEXT=786432 run_agentx.sh g50e_emu_ax2 ci decode_pass_s=0.03954 prefill_pass_s=0.905
+prefill_per_token_s=0 prefill_per_context_token_s=0 table_write_s=0.0055 copy_in_s=0.00173 copy_out_s=0.00173
+copy_per_frame_s=0 kv_tokens=2613248 max_context=786432 policy=ratio policy_k=4`:
+
+| | per user avg / p50 / p90 | tokens/s | requests | TTFT avg / p50 / p90 | ITL avg / p50 |
+|---|---|---|---|---|---|
+| the board, g50_ax2 | 18.9 / 19.5 / 24.5 | 59.6 | 108 | 2.5 / 1.4 / 5.0 s | 61.6 / 51.4 ms |
+| emulated engine, real client | 19.9 / 20.8 / 25.1 | 65.5 | 111 | 2.3 / 1.6 / 4.2 s | 60.6 / 48.2 ms |
+| simulator | 19.6 / 20.8 / 25.3 | 62.3 | 109 | - / 1.4 / 4.2 s | |
+
+The emulated run is 5 % above the board on the average (1.0 token/s), 6 % on the median, 2.5 % on the p90, and the
+simulator agrees with it to 0.3. What neither has: a decode pass that is longer with more live rows and longer
+contexts (the emulation charges the mean, 39.54 ms, to every pass; the requests that decode beside many others pay
+more on the board, and the per-user figure is an average over requests), and the host's jitter. So: a figure from
+the emulator or the simulator x 0.95 is what the board gives, at these costs.
+
+### 11.6 The run of record on the board (M; log `g50e_serve_r2`, run `serve_runs/g50e_r2_agentx`): NOT completed
+Trunk d342d4c930a + round two (no shim; the Stack passes the scan its rank), 78 layers, 45 shared layers, the decode
+range from use (8,675 MiB for 8,484 used), `pool_frames="auto"` = 372 frames = 3,047,424 positions beside the
+786,432-position workbench, policy `prefill_first` (11.3: the simulator's + 1.5 tokens/s a user over 1:4; predicted
+for the board before the run: 20.0 / 20.7 / 24.0). Built in 557 s (09:12 to 09:21 UTC).
+
+- The retrieval requests through the OpenAI interface, all RIGHT (8 of 8): the 66,530-token prompt
+  (`violet-onyx-9896`; first token after 15.5 s) and its second turn (65,536 tokens from the store, 0.90 s); 3,348,
+  11,055 and 33,023 prompt tokens and their second turns, the two longer ones as FORKS of the first conversation
+  (8,192 and 32,768 tokens copied inside the pool). 8 users at once: 16.5 s (21.0 s at 1:4), 25.7 tokens/s a user
+  after its first token; 12 at once: 25.8 s. 58 prefill passes at 883 ms, 209 decode passes at 37.5 ms.
+- The AgentX client: NO FIGURE. At 09:29:02, 6.4 minutes into its warm-up, a prefill pass of the stack (its trace
+  replay; about the 345th pass of the process) ran into the 120 s operation timeout: "TIMEOUT: device timeout,
+  potential hang detected, the device is unrecoverable". The loop ended, the client exited with 1, the server was
+  told to stop and its teardown reported "Device 0: Timeout (120000 ms) waiting for physical cores to finish: 15-3,
+  15-2". The board is down (goal50/engine/NOTES.md 09:29 has what ran before it and what differs from the two
+  AgentX runs that completed on the same client trajectories).
+
+### 11.7 The timeout of 11.6 read from the code and the logs (CPU; `goal50/engine/HANG_r2.md`)
+- The pass that did not return: the 62nd of the client's seventh warm-up request (positions [249,856, 253,952) of a
+  433,790-token prompt): a full chunk, no padding, no fork, nothing copied in. The same prompt's same pass completed
+  in g50_ax2 and in g50e_L78_agentx (the client's seven warm-up prompts are the same in all three runs), and the
+  sixth request had passed that position in the same process.
+- DRAM: no overlap in any of the three runs, and none can come from a smaller decode range or a larger pool: the
+  pool is allocated before the stack's capture and the range is held by the ballast during it; the decode side is
+  allocated with every other free block plugged ("outside the range: {}" in all three logs); the capture had the
+  same free DRAM in all three (1,740 to 1,748 MiB, the largest block 1,488 to 1,495; its tensors 366 to 671 MB).
+  `PrefillDecodeModel` now asserts it at every build (`work_area_check`: no buffer allocated after the capture lies
+  in the DRAM that was free at the capture).
+- `prefill_first` is the one difference that changes the order of programs: the hung pass was the 281st pass +
+  restore in a row with no decode pass between (106 at most in the runs that completed). No reader of the state
+  that this leaves different is known.
+- Cause: not established (an address overlap and the chunk are ruled out; left are `prefill_first`'s long run of
+  passes and an intermittent fault: one such timeout in about 1,850 passes today).
+
+### 11.8 The run of record, round three (M; log `g50e_serve_r3`, run `serve_runs/g50e_r3_agentx`, 09:54 to 10:29 UTC)
+The configuration that completed in g50_ax2 (78 layers, 45 shared layers, policy 1 prefill : 4 decode, 8 users, ci,
+`MAX_CONTEXT=786432`) with ONE change, the decode range sized from use (`reserve_gb="use"`: pool 372 frames =
+3,047,424 positions instead of 319). At the build: "none of the 520 buffers allocated since [the capture] lies in
+[the DRAM free at the capture]". The server held the board 35 minutes (build 604 s, requests 63 s, the client 24
+minutes) and closed cleanly.
+
+- Before the client, through the OpenAI interface: the 66,530-token prompt answered RIGHT (`violet-onyx-9896`,
+  first token after 15.6 s), its second turn RIGHT (`kelp-ember-5683`, 0.91 s); 8 and 12 conversations at once
+  served without an error.
+- AgentX, 900 s of benchmark, client exit 0, no failed request:
+
+| | g50e_r3_agentx | g50_ax2 | the requirement |
+|---|---|---|---|
+| per user avg / p50 / p90, tokens/s | **19.0 / 19.7 / 24.2** | 18.9 / 19.5 / 24.5 | 50 |
+| tokens/s in all; requests | 59.6; 108 | 59.6; 108 | |
+| TTFT avg / p50 / p90 | 2.5 / 1.9 / 4.8 s | 2.5 / 1.4 / 5.0 s | |
+| ITL avg / p50 | 61.2 / 50.7 ms | 61.6 / 51.4 ms | |
+| profiling phase: prefill / decode share of the wall | 19.5 % (194 passes, 905 ms) / 80.0 % (18,102 passes, 39.8 ms, 3.59 rows) | 19.7 % / 79.8 % (39.5 ms, 3.55 rows) | |
+| a request's stall in its decode period | 21.4 ms a token (11.0 p50) | 22.0 (12.0 p50) | |
+| the store at the end | 2.77 M of 3.05 M positions, no eviction | 2.54 M of 2.61 M | |
+
+  (`goal50/engine/r3/g50e_r3_analysis.json`.) The figure is g50_ax2's, as it should be: the same passes at the
+  same costs; what the run adds is the text checked on the same server, 9 % of room in the store instead of 3 %,
+  and the whole client run on the range sized from use without a fault (about 700 prefill passes, the seventh
+  warm-up request's 62nd among them).
