@@ -32,6 +32,9 @@ inline constexpr uint32_t gu_rif0 = get_named_compile_time_arg_val("zz_gu_rif0")
 // pseudo combine (host FLAT_PSEUDO_PORTS=P): the y writers hand rows to P pseudo ports, row % P, no row table;
 // the zero gate is semaphore 0 on port 0 (kernels/zz_pseudo_port.cpp)
 inline constexpr uint32_t pseudo_ports = get_named_compile_time_arg_val("zz_pseudo_ports");
+// pseudo combine with tiles (host FLAT_PSEUDO_TILES=1 with FLAT_PSEUDO_PORTS=P): the down BRISC hands each row tile's
+// bfp8 tiles to port row_tile % P (kernels/zz_pseudo_tile_port.cpp), its args from down_core_writer arg 17 on
+inline constexpr uint32_t pseudo_tiles = get_named_compile_time_arg_val("zz_pseudo_tiles");
 inline constexpr uint32_t pseudo_pull = get_named_compile_time_arg_val("zz_pseudo_pull");  // (host FLAT_PSEUDO_PULL=1)
 }  // namespace zz
 

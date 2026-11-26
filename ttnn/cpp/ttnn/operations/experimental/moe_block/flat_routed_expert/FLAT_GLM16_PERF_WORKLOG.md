@@ -540,3 +540,24 @@ no NoC resource near saturation. Consistent with the measurements: half the byte
 ports change nothing, the trailers moved off one writer -46 us (the model's 45 us of that writer's issue); what is left
 is the RISC-V issue work and the latency chain (ack -> landed -> grant), which the model does not cost (RISC-V) or
 costs only as latency.
+
+## Tile hand-off (FLAT_PSEUDO_PORTS=8 FLAT_PSEUDO_TILES=1): the hand-off nearly free
+
+The down cores keep tile y (bfp8 tiles, custom_mm, no untilize; the BRISC writes y). Instead of DRAM, each down core
+writes its 6 tiles of a row tile (6.5 KB, one write) into a row-tile slot (the row tile's 192 tiles in column order,
+204 KB) of port row_tile % P, at its column offset, and adds 1 to that port's landed counter per row tile once its
+writes are flushed. The port (kernels/zz_pseudo_tile_port.cpp) grants row-tile slots (FLAT_PSEUDO_SLOTS, 4 a port),
+takes a row tile once every writer has landed it, spends FLAT_PSEUDO_WORK cycles on it (its untilize and rows' sends,
+not done here) and grants the slot again; the writers end by counting in on port 0.
+
+| us, block cfg | y dropped | row hand-off (8 ports) | tile hand-off | + 30000 cycles a row tile | bfp8 tiles to DRAM |
+|---|---|---|---|---|---|
+| 16 experts M 320 | 997.6 | 1064.9 | 1006.2 | 1030.0 | 1055.7 |
+| 16 experts M 480 | 1354.0 | 1450.3 | 1379.0 | 1399.8 | 1373.9 |
+| 64 experts M 320 | 3760.2 | 3981.9 | 3782.5 | 3806.0 | 3909.8 |
+| 64 experts M 480 | 5038.1 | 5433.4 | 5068.0 | 5100.7 | 5088.1 |
+
+(M 80: 776.2.) The tile hand-off costs 0.6-1.8% over no y at all - cheaper than writing y to DRAM - and with ~22 us of
+port work a row tile 1.2-3.4% (the last row tiles' work after the expert ends, 4 slots a port). What moved: no
+pack-untilize on the down cores (custom_mm stays), one write and one landed count a writer a row tile instead of a row,
+no per-row grant checks or trailers on the down NCRISC (the BRISC writes, as for DRAM y).

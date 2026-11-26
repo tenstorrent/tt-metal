@@ -431,6 +431,11 @@ FlatProgramHandles add_flat_routed_expert_program(
     options["zz_dn_d1"] = std::getenv("FLAT_DN_D1") ? uint32_t(std::atoi(std::getenv("FLAT_DN_D1"))) : 0u;
     options["zz_gu_rif0"] = std::getenv("FLAT_GU_RIF0") ? uint32_t(std::atoi(std::getenv("FLAT_GU_RIF0"))) : 0u;
     options["zz_pseudo_pull"] = std::getenv("FLAT_PSEUDO_PULL") && std::getenv("FLAT_PSEUDO_PULL")[0] == '1' ? 1u : 0u;
+    options["zz_pseudo_tiles"] = std::getenv("FLAT_PSEUDO_TILES") && std::getenv("FLAT_PSEUDO_TILES")[0] == '1' &&
+                                         std::getenv("FLAT_PSEUDO_PORTS") &&
+                                         std::atoi(std::getenv("FLAT_PSEUDO_PORTS")) > 0
+                                     ? 1u
+                                     : 0u;
     options["zz_pseudo_ports"] =
         cfg.y_l1 && std::getenv("FLAT_PSEUDO_PORTS") ? uint32_t(std::atoi(std::getenv("FLAT_PSEUDO_PORTS"))) : 0u;
     options["zz_iso"] =
@@ -1175,6 +1180,94 @@ static std::vector<FlatAddrPatch> add_pseudo_combine(
     return patches;
 }
 
+// MEASUREMENT ONLY (FLAT_PSEUDO_PORTS=P with FLAT_PSEUDO_TILES=1, FLAT_PSEUDO_SLOTS=S row tiles a port (4),
+// FLAT_PSEUDO_WORK=cycles a row tile (0)): the tile hand-off. The down cores keep tile y (bfp8, custom_mm); their BRISC
+// writers hand each row tile's tiles to port row_tile % P (kernels/zz_pseudo_tile_port.cpp) instead of DRAM. Returns
+// the extra address patches.
+static std::vector<FlatAddrPatch> add_pseudo_tile_combine(
+    tt::tt_metal::ProgramDescriptor& desc,
+    tt::tt_metal::distributed::MeshDevice& mesh_device,
+    const FlatRoutedExpertConfig& /*cfg*/,
+    const FlatRoutedExpertPlan& p) {
+    using namespace tt::tt_metal;
+    const uint32_t P = std::atoi(std::getenv("FLAT_PSEUDO_PORTS"));
+    const uint32_t S = std::getenv("FLAT_PSEUDO_SLOTS") ? std::atoi(std::getenv("FLAT_PSEUDO_SLOTS")) : 4u;
+    const uint32_t WORK = std::getenv("FLAT_PSEUDO_WORK") ? std::atoi(std::getenv("FLAT_PSEUDO_WORK")) : 0u;
+    const uint32_t W = static_cast<uint32_t>(p.down_cores.size());
+    auto al = [](uint32_t n) { return (n + 63) / 64 * 64; };
+    constexpr uint32_t kYTile = 1088;  // (y: bfp8 tiles)
+    const uint32_t stride = al(p.hidden_tiles * kYTile);
+    const uint32_t ring_off = 0, landed_off = al(S * stride), port_end = landed_off + 256;
+    const uint32_t words_off = p.arena_tiles * 2048 - 16384;
+    TT_FATAL(P >= 1 && P <= 32 && S >= 1 && W <= 32, "pseudo tile combine: P {} S {} W {}", P, S, W);
+    TT_FATAL(
+        port_end <= p.schedule_page_offset, "pseudo tile combine: ports {} past {}", port_end, p.schedule_page_offset);
+    TT_FATAL(words_off >= p.dynamic_counts_offset + p.dynamic_counts_bytes, "pseudo tile combine: no arena tail");
+    const auto grid = mesh_device.compute_with_storage_grid_size();
+    const auto taken = p.arena_cores();
+    std::vector<CoreCoord> ports;
+    for (uint32_t y = 0; y < grid.y && ports.size() < P; ++y) {
+        for (uint32_t x = 0; x < grid.x && ports.size() < P; ++x) {
+            if (std::none_of(taken.begin(), taken.end(), [&](const CoreCoord& c) { return c.x == x && c.y == y; })) {
+                ports.emplace_back(x, y);
+            }
+        }
+    }
+    TT_FATAL(ports.size() == P, "pseudo tile combine: {} free cores < {} ports", ports.size(), P);
+    auto noc_xy = [&](const CoreCoord& c) {
+        const auto v = mesh_device.worker_core_from_logical_core(c);
+        return static_cast<uint32_t>(v.x) | static_cast<uint32_t>(v.y) << 16;
+    };
+    log_info(tt::LogOp, "pseudo tile combine: {} ports, {} row-tile slots of {} B, work {} cycles", P, S, stride, WORK);
+    std::vector<FlatAddrPatch> patches;
+    // the down writers' args from 17 on (down_core_writer.cpp)
+    uint32_t found = 0;
+    for (uint32_t k = 0; k < desc.kernels.size(); ++k) {
+        if (desc.kernels[k].kernel_source.find("down_core_writer.cpp") == std::string::npos) {
+            continue;
+        }
+        for (auto& [core, a] : desc.kernels[k].runtime_args) {
+            TT_FATAL(
+                a.size() == 17, "pseudo tile combine: down writer {} has {} args, 17 expected", core.str(), a.size());
+            for (uint32_t v : {P, S, stride, 0u, 0u, 0u}) {
+                a.push_back(v);
+            }
+            for (const auto& c : ports) {
+                a.push_back(noc_xy(c));
+            }
+            patches.push_back({static_cast<KernelHandle>(k), core, 17 + 3, FlatAddr::Arena, words_off});
+            patches.push_back({static_cast<KernelHandle>(k), core, 17 + 4, FlatAddr::Arena, ring_off});
+            patches.push_back({static_cast<KernelHandle>(k), core, 17 + 5, FlatAddr::Arena, landed_off});
+            ++found;
+        }
+    }
+    TT_FATAL(found == W, "pseudo tile combine: {} down writers, {} down cores", found, W);
+    KernelDescriptor kd;
+    kd.kernel_source = std::string(KDIR) + "zz_pseudo_tile_port.cpp";
+    kd.source_type = KernelDescriptor::SourceType::FILE_PATH;
+    kd.core_ranges = rect_ranges(ports);
+    kd.opt_level = KernelBuildOptLevel::O2;
+    kd.config = DataMovementConfigDescriptor{
+        .processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0, .noc_mode = NOC_MODE::DM_DEDICATED_NOC};
+    const auto kp = add_kernel(desc, std::move(kd));
+    for (uint32_t q = 0; q < P; ++q) {
+        std::vector<uint32_t> a = {0, q, P, W, S, 0, WORK};
+        for (const auto& c : ports) {
+            a.push_back(noc_xy(c));
+        }
+        for (const auto& c : p.down_cores) {  // (writer index = the down core's index: down_core_writer arg 9)
+            a.push_back(noc_xy(c));
+        }
+        set_runtime_args(desc.kernels[kp], ports[q], a);
+        patches.push_back({kp, ports[q], 0, FlatAddr::Arena, landed_off});
+        patches.push_back({kp, ports[q], 5, FlatAddr::Arena, words_off});
+    }
+    for (uint32_t id : {0u, 1u, 2u}) {
+        desc.semaphores.push_back(SemaphoreDescriptor{.id = id, .core_ranges = rect_ranges(ports), .initial_value = 0});
+    }
+    return patches;
+}
+
 FlatRoutedExpertProgramFactory::cached_mesh_workload_t FlatRoutedExpertProgramFactory::create_mesh_workload(
     const FlatRoutedExpertParams& cfg,
     const ttnn::MeshCoordinateRangeSet& tensor_coords,
@@ -1189,10 +1282,13 @@ FlatRoutedExpertProgramFactory::cached_mesh_workload_t FlatRoutedExpertProgramFa
         const auto& plan = *flat_routed_expert_plan(mesh_device, cfg);
         // (MEASUREMENT ONLY: FLAT_PSEUDO_PORTS=P - a pseudo combine, add_pseudo_combine)
         const bool pseudo = std::getenv("FLAT_PSEUDO_PORTS") && std::atoi(std::getenv("FLAT_PSEUDO_PORTS")) > 0;
-        const auto cfg_used = pseudo ? with_combine_overlap(cfg, plan, true) : cfg;
+        const bool pseudo_tiles =
+            pseudo && std::getenv("FLAT_PSEUDO_TILES") && std::getenv("FLAT_PSEUDO_TILES")[0] == '1';
+        const auto cfg_used = pseudo && !pseudo_tiles ? with_combine_overlap(cfg, plan, true) : cfg;
         auto handles = add_flat_routed_expert_program(desc, mesh_device, cfg_used, plan, t);
         if (pseudo) {
-            for (const auto& patch : add_pseudo_combine(desc, mesh_device, cfg_used, plan, handles)) {
+            for (const auto& patch : pseudo_tiles ? add_pseudo_tile_combine(desc, mesh_device, cfg_used, plan)
+                                                  : add_pseudo_combine(desc, mesh_device, cfg_used, plan, handles)) {
                 handles.patches.push_back(patch);
             }
         }

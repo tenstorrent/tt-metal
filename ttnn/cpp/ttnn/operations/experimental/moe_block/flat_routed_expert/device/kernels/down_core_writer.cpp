@@ -113,6 +113,29 @@ void kernel_main() {
     };
 
     zz::hist_y.start(0x300);
+    // (MEASUREMENT, pseudo tile hand-off: zz_probes.hpp pseudo_tiles. Args from 17: ports P, slots a port S, slot
+    // stride, this core's grant words, the ports' ring, their landed counters (L1 addresses alike on every port),
+    // then the ports' noc xy. A row tile r of the y buffer goes to port r % P, slot (its rows to that port) % S, this
+    // core's columns at col0 x the tile size; landed[my_index] there +1 per row tile once flushed.)
+    constexpr uint32_t kPt = 17;
+    [[maybe_unused]] const uint32_t pt_ports = zz::pseudo_tiles ? moe_block_args::arg(kPt) : 1;
+    [[maybe_unused]] const uint32_t pt_slots = zz::pseudo_tiles ? moe_block_args::arg(kPt + 1) : 1;
+    [[maybe_unused]] const uint32_t pt_stride = zz::pseudo_tiles ? moe_block_args::arg(kPt + 2) : 0;
+    [[maybe_unused]] volatile tt_l1_ptr uint32_t* pt_grants =
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(zz::pseudo_tiles ? moe_block_args::arg(kPt + 3) : 0);
+    [[maybe_unused]] const uint32_t pt_ring = zz::pseudo_tiles ? moe_block_args::arg(kPt + 4) : 0;
+    [[maybe_unused]] const uint32_t pt_landed = zz::pseudo_tiles ? moe_block_args::arg(kPt + 5) : 0;
+    [[maybe_unused]] uint32_t pt_issued[32] = {}, pt_pend[32] = {};
+    [[maybe_unused]] uint32_t pt_r = 0;
+    auto pt_xy = [&](uint32_t d) { return moe_block_args::arg(kPt + 6 + d); };
+    if constexpr (zz::pseudo_tiles != 0) {
+        for (uint32_t d = 0; d < pt_ports; ++d) {
+            pt_grants[d] = 0;
+        }
+        const uint32_t g = pt_xy(0);
+        noc_semaphore_inc(get_noc_addr(g & 0xFFFF, g >> 16, get_semaphore(0)), 1);  // (the gate on port 0)
+        noc_async_atomic_barrier();
+    }
     uint32_t h_pub = 0, h_cons = 0, h_iss = 0, h_fwd = 0, h_rep = 0, h_done = 0;
     uint32_t out_done = 0, go_sent = 0, done_sent = 0;
     bool y_pending = false;
@@ -164,7 +187,31 @@ void kernel_main() {
         }
         if constexpr (flat_options::y_row_major) {
             out_done = num_v;  // (the y writes are down_weight_reader.cpp's)
-        } else if (!y_pending && out_done < num_v && cb_pages_available_at_front(out_cb, out_tiles)) {
+        } else if (
+            zz::pseudo_tiles != 0 && !y_pending && out_done < num_v && cb_pages_available_at_front(out_cb, out_tiles)) {
+            // (pseudo tile hand-off: the sub-block's row tiles one by one, each once its port has granted a slot)
+            const uint32_t src = get_read_ptr(out_cb);
+            for (; pt_r < mt; ++pt_r) {
+                if ((y_s * mt + pt_r) * kTileRows >= schedule.tokens[y_a]) {
+                    continue;
+                }
+                const uint32_t trow = schedule.first_row[y_a] / kTileRows + y_s * mt + pt_r;
+                const uint32_t d = trow % pt_ports;
+                if (pt_grants[d] < pt_issued[d] + 1) {
+                    break;  // (no slot yet: the rest of the sub-block on a later pass)
+                }
+                const uint32_t slot = pt_ring + (pt_issued[d] % pt_slots) * pt_stride + col0 * out_page;
+                const uint32_t xy = pt_xy(d);
+                noc_async_write(src + pt_r * pcd * out_page, get_noc_addr(xy & 0xFFFF, xy >> 16, slot), pcd * out_page);
+                ++pt_issued[d];
+                ++pt_pend[d];
+            }
+            if (pt_r == mt) {
+                pt_r = 0;
+                y_pending = true;
+            }
+        } else if (
+            zz::pseudo_tiles == 0 && !y_pending && out_done < num_v && cb_pages_available_at_front(out_cb, out_tiles)) {
             const uint32_t src = get_read_ptr(out_cb);
             for (uint32_t r = 0; r < mt; ++r) {
                 if ((y_s * mt + r) * kTileRows >= schedule.tokens[y_a]) {
@@ -179,6 +226,15 @@ void kernel_main() {
             y_pending = true;
         }
         if (y_pending && ncrisc_noc_nonposted_writes_flushed(noc_index)) {
+            if constexpr (zz::pseudo_tiles != 0) {
+                for (uint32_t d = 0; d < pt_ports; ++d) {
+                    if (pt_pend[d] != 0) {
+                        const uint32_t xy = pt_xy(d);
+                        noc_semaphore_inc(get_noc_addr(xy & 0xFFFF, xy >> 16, pt_landed + 4 * my_index), pt_pend[d]);
+                        pt_pend[d] = 0;
+                    }
+                }
+            }
             cb_pop_front(out_cb, out_tiles);
             ++out_done;
             if (++y_s == schedule.sub_blocks[y_a]) {
@@ -214,6 +270,11 @@ void kernel_main() {
     }
     noc_async_write_barrier();
     noc_async_atomic_barrier();
+    if constexpr (zz::pseudo_tiles != 0) {  // (this writer done: port 0's semaphore 2)
+        const uint32_t g = pt_xy(0);
+        noc_semaphore_inc(get_noc_addr(g & 0xFFFF, g >> 16, get_semaphore(2)), 1);
+        noc_async_atomic_barrier();
+    }
     // the write command buffer's packet tag back to transaction ID 0: the next program's plain writes (implicit ID
     // 0) would otherwise carry this kernel's last ID and their barriers / flush checks hang (watcher: "write-capable
     // NOC packet tags must be zero")
