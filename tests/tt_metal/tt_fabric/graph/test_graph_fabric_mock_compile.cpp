@@ -132,7 +132,12 @@ TEST_F(GraphFabricInterDomain, PerimeterLeavesTheDomain) {
     const char* fabric_env = std::getenv("TT_INTER_DOMAIN_FABRIC");
     const auto fabric = enchantum::cast<FabricConfig>(fabric_env ? fabric_env : "FABRIC_2D");
     ASSERT_TRUE(fabric.has_value()) << "unknown TT_INTER_DOMAIN_FABRIC " << fabric_env;
-    SetFabricConfig(*fabric, FabricReliabilityMode::RELAXED_SYSTEM_HEALTH_SETUP_MODE);
+    // TT_FABRIC_ROUTING_PLANES=<n> routes on fewer planes than there are links (scenario 3's split side)
+    const char* planes = std::getenv("TT_FABRIC_ROUTING_PLANES");
+    SetFabricConfig(
+        *fabric,
+        FabricReliabilityMode::RELAXED_SYSTEM_HEALTH_SETUP_MODE,
+        planes ? std::optional<uint8_t>(static_cast<uint8_t>(std::stoul(planes))) : std::nullopt);
     using namespace tt::tt_metal::distributed;
     auto mesh = MeshDevice::create(MeshDeviceConfig(SystemMesh::instance().shape()));
 
