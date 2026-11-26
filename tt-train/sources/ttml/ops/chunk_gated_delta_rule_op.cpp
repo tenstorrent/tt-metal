@@ -57,7 +57,6 @@ autograd::TensorPtr chunk_gated_delta_rule(
         h0_fw,
         chunk_size,
         scale,
-        /*output_head_major=*/true,
         /*output_dtype=*/dtype,
         save_for_backward);
     auto out = autograd::create_tensor(fw.output);

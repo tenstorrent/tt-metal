@@ -5,13 +5,17 @@
 #include "chunk_gated_delta_rule_bw_program_factory.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <variant>
 
+#include "chunk_gated_delta_rule_bw_device_operation.hpp"
 #include "metal/common/program_utils.hpp"
 #include "metal/ops/chunk_gated_delta_rule_common/chunk_gated_delta_rule_common.hpp"
 
@@ -38,6 +42,22 @@ constexpr uint32_t kNumVecBSlots = 9U;   // stage-G column accumulators
 constexpr uint32_t kBlockDepth = 1U;   // a resident block CB
 constexpr uint32_t kAccumDepth = 2U;   // a block CB updated in place (push the new block, pop the old)
 constexpr uint32_t kEgressDepth = 2U;  // blocks in flight to the writer
+
+// Semaphore ids, in the order legacy CreateSemaphore handed them out; the kernels get them as compile-time args.
+constexpr uint32_t kSemPrepId = 0U;
+constexpr uint32_t kSemScanId = 1U;
+
+// Kernel handles in the built Program: the push order of ProgramDescriptor::kernels.
+constexpr uint32_t kReaderKernelIdx = 0U;
+constexpr uint32_t kWriterKernelIdx = 1U;
+constexpr uint32_t kComputeKernelIdx = 2U;
+
+// Runtime arg slots that override_runtime_arguments() rewrites on every cache hit: the reader's twelve buffer
+// addresses (q, k, v, g, beta, d_out, initial_state, d_final_state, scratch, h, v_new, a) and scale, and the
+// writer's seven (scratch, dq, dk, dv, dg, dbeta, dh0), each from slot 0.
+constexpr uint32_t kReaderNumAddresses = 12U;
+constexpr uint32_t kReaderScaleIdx = 15U;
+constexpr uint32_t kWriterNumAddresses = 7U;
 
 // Circular-buffer indices; must mirror chunk_gated_delta_rule_bw_common.hpp.
 enum Cb : uint32_t {
@@ -169,6 +189,29 @@ uint64_t cb_bytes(uint32_t Ct, uint32_t Kt, uint32_t Vb, const TileSizes& tiles)
     return total;
 }
 
+// One core's (head, chunk) items: [start, start + count).
+struct Assignment {
+    tt::tt_metal::CoreCoord core;
+    uint32_t start;
+    uint32_t count;
+};
+
+// The cores of split_work_to_cores(grid, num_items, row_wise=true) in its order, without building CoreRangeSets: core
+// i of the row-major walk takes the next items, the leading cores one more than the rest. create_descriptor() and
+// override_runtime_arguments() both walk it, so a cache hit patches the cores the program was built for.
+template <typename Fn>
+void for_each_assignment(const tt::tt_metal::CoreCoord& grid, uint32_t num_items, Fn&& fn) {
+    const auto counts =
+        tt::tt_metal::experimental::split_work_to_cores_counts(static_cast<uint32_t>(grid.x * grid.y), num_items);
+    uint32_t start = 0U;
+    for (uint32_t i = 0; i < counts.num_cores; ++i) {
+        const uint32_t count =
+            i < counts.num_leading_cores ? counts.units_per_leading_core : counts.units_per_trailing_core;
+        fn(Assignment{{i % grid.x, i / grid.x}, start, count});
+        start += count;
+    }
+}
+
 }  // namespace
 
 namespace ttml::metal::ops::chunk_gated_delta_rule_bw::device {
@@ -251,11 +294,13 @@ Geometry make_geometry(const operation_attributes_t& args, const tensor_args_t& 
     return geo;
 }
 
-ChunkGatedDeltaRuleBackwardProgramFactory::cached_program_t ChunkGatedDeltaRuleBackwardProgramFactory::create(
+TTML_ASSERT_DESCRIPTOR_OVERRIDE(ChunkGatedDeltaRuleBackwardDeviceOperation, ChunkGatedDeltaRuleBackwardProgramFactory);
+
+tt::tt_metal::ProgramDescriptor ChunkGatedDeltaRuleBackwardProgramFactory::create_descriptor(
     const operation_attributes_t& args, const tensor_args_t& tensor_args, tensor_return_value_t& outputs) {
     const auto& q = tensor_args.q;
     auto* device = q.device();
-    tt::tt_metal::Program program{};
+    tt::tt_metal::ProgramDescriptor desc;
 
     const Geometry geo = make_geometry(args, tensor_args);
     const bool has_h0 = tensor_args.initial_state.has_value();
@@ -273,25 +318,11 @@ ChunkGatedDeltaRuleBackwardProgramFactory::cached_program_t ChunkGatedDeltaRuleB
     // ---------------- work distribution -----------------------------------
     // Work item wi = bh * NC + chunk.
     const auto grid = device->compute_with_storage_grid_size();
-    const auto [num_cores, all_cores, group1, group2, items1, items2] =
-        tt::tt_metal::split_work_to_cores(grid, geo.NI, /*row_wise=*/true);
-
-    struct Assignment {
-        tt::tt_metal::CoreCoord core;
-        uint32_t start;
-        uint32_t count;
-    };
     std::vector<Assignment> assign;
-    uint32_t cursor = 0;
-    for (const auto& [group, count] : {std::pair{group1, items1}, std::pair{group2, items2}}) {
-        if (count == 0U) {
-            continue;
-        }
-        for (const auto& core : tt::tt_metal::corerange_to_cores(group, std::nullopt, /*row_wise=*/true)) {
-            assign.push_back({core, cursor, count});
-            cursor += count;
-        }
-    }
+    for_each_assignment(grid, geo.NI, [&](const Assignment& a) { assign.push_back(a); });
+    const auto all_cores =
+        tt::tt_metal::num_cores_to_corerangeset(static_cast<uint32_t>(assign.size()), grid, /*row_wise=*/true);
+    const uint32_t cursor = assign.back().start + assign.back().count;
     TT_FATAL(cursor == geo.NI, "chunk_gated_delta_rule_bw: work split lost items: {} != {}", cursor, geo.NI);
 
     // The cores with stage-G work in each group.
@@ -322,18 +353,18 @@ ChunkGatedDeltaRuleBackwardProgramFactory::cached_program_t ChunkGatedDeltaRuleB
     const auto pages = cb_pages(geo.Ct, geo.Kt, geo.Vb);
     for (uint32_t cb = 0; cb < kNumCbs; ++cb) {
         if (cb == kCbStage) {
-            create_circular_buffer_bytes(program, all_cores, cb, tt::DataFormat::Float32, stage_bytes(tiles));
+            desc.cbs.push_back(make_cb_descriptor_bytes(all_cores, cb, tt::DataFormat::Float32, stage_bytes(tiles)));
         } else if (cb == kCbGateIn) {
-            create_circular_buffer(program, all_cores, cb, gate_format, tiles.gate, pages[cb]);
+            desc.cbs.push_back(make_cb_descriptor(all_cores, cb, gate_format, tiles.gate, pages[cb]));
         } else if (is_input_dtype_cb(cb)) {
-            create_circular_buffer(program, all_cores, cb, in_format, tiles.in, pages[cb]);
+            desc.cbs.push_back(make_cb_descriptor(all_cores, cb, in_format, tiles.in, pages[cb]));
         } else {
-            create_circular_buffer(program, all_cores, cb, tt::DataFormat::Float32, f32_tile, pages[cb]);
+            desc.cbs.push_back(make_cb_descriptor(all_cores, cb, tt::DataFormat::Float32, f32_tile, pages[cb]));
         }
     }
 
-    const uint32_t sem_prep = tt::tt_metal::CreateSemaphore(program, all_cores, 0U);
-    const uint32_t sem_scan = tt::tt_metal::CreateSemaphore(program, all_cores, 0U);
+    desc.semaphores.push_back(make_semaphore_descriptor(kSemPrepId, all_cores, 0U));
+    desc.semaphores.push_back(make_semaphore_descriptor(kSemScanId, all_cores, 0U));
 
     // ---------------- compile-time args (chunk_gated_delta_rule_bw_common.hpp) ----
     const std::vector<uint32_t> common_ct = {
@@ -361,8 +392,8 @@ ChunkGatedDeltaRuleBackwardProgramFactory::cached_program_t ChunkGatedDeltaRuleB
         geo.sc_c,
         geo.sc_ds,
         geo.sc_dvnew,
-        sem_prep,
-        sem_scan,
+        kSemPrepId,
+        kSemScanId,
         blk.nconst,
         blk.ncol,
         blk.maxv,
@@ -418,23 +449,27 @@ ChunkGatedDeltaRuleBackwardProgramFactory::cached_program_t ChunkGatedDeltaRuleB
         tt::tt_metal::TensorAccessorArgs(buffer).append_to(writer_ct);
     }
 
-    const auto reader_id = create_reader_kernel(program, all_cores, reader_ct, {}, kReaderKernelPath);
-    const auto writer_id = create_writer_kernel(program, all_cores, writer_ct, {}, kWriterKernelPath);
-    const auto compute_id = tt::tt_metal::CreateKernel(
-        program,
-        kComputeKernelPath,
+    desc.kernels.push_back(make_reader_kernel_descriptor(all_cores, reader_ct, {}, kReaderKernelPath));
+    desc.kernels.push_back(make_writer_kernel_descriptor(all_cores, writer_ct, {}, kWriterKernelPath));
+    desc.kernels.push_back(make_compute_kernel_descriptor(
         all_cores,
-        tt::tt_metal::ComputeConfig{
-            .math_fidelity = math_fidelity,
-            .fp32_dest_acc_en = fp32_dest_acc_en,
-            .dst_full_sync_en = dst_full_sync_en,
-            .math_approx_mode = math_approx_mode,
-            .compile_args = common_ct});
+        common_ct,
+        {},
+        kComputeKernelPath,
+        fp32_dest_acc_en,
+        /*unpack_to_dest_mode=*/{},
+        math_fidelity,
+        math_approx_mode,
+        dst_full_sync_en));
+    auto& reader_kernel = desc.kernels[kReaderKernelIdx];
+    auto& writer_kernel = desc.kernels[kWriterKernelIdx];
+    auto& compute_kernel = desc.kernels[kComputeKernelIdx];
 
     // ---------------- runtime args ----------------------------------------
+    // On a cache hit override_runtime_arguments() rewrites the buffer addresses and scale; the item ranges, scan
+    // units and core coordinates follow from the hashed shapes.
+    using RuntimeArg = std::variant<uint32_t, tt::tt_metal::Buffer*>;
     const uint32_t scale_bits = std::bit_cast<uint32_t>(args.scale);
-    std::vector<tt::tt_metal::CoreCoord> cores;
-    cores.reserve(assign.size());
     for (const auto& a : assign) {
         std::vector<uint32_t> groups;  // the bh groups this core has items in
         for (uint32_t bh = a.start / geo.NC; bh <= (a.start + a.count - 1U) / geo.NC; ++bh) {
@@ -449,19 +484,19 @@ ChunkGatedDeltaRuleBackwardProgramFactory::cached_program_t ChunkGatedDeltaRuleB
             }
         }
 
-        std::vector<uint32_t> reader_rt = {
-            q.buffer()->address(),
-            tensor_args.k.buffer()->address(),
-            tensor_args.v.buffer()->address(),
-            tensor_args.g.buffer()->address(),
-            tensor_args.beta.buffer()->address(),
-            tensor_args.d_out.buffer()->address(),
-            has_h0 ? tensor_args.initial_state->buffer()->address() : 0U,
-            has_dht ? tensor_args.d_final_state->buffer()->address() : 0U,
-            scratch.buffer()->address(),
-            h_buffer->address(),
-            v_new_buffer->address(),
-            a_buffer->address(),
+        std::vector<RuntimeArg> reader_rt = {
+            q.buffer(),
+            tensor_args.k.buffer(),
+            tensor_args.v.buffer(),
+            tensor_args.g.buffer(),
+            tensor_args.beta.buffer(),
+            tensor_args.d_out.buffer(),
+            has_h0 ? RuntimeArg{tensor_args.initial_state->buffer()} : RuntimeArg{0U},
+            has_dht ? RuntimeArg{tensor_args.d_final_state->buffer()} : RuntimeArg{0U},
+            scratch.buffer(),
+            h_buffer,
+            v_new_buffer,
+            a_buffer,
             a.start,
             a.count,
             // One release per scan unit of every group this core has stage-G work in.
@@ -470,18 +505,18 @@ ChunkGatedDeltaRuleBackwardProgramFactory::cached_program_t ChunkGatedDeltaRuleB
             static_cast<uint32_t>(owned.size()),
             static_cast<uint32_t>(owned_groups.size())};
         reader_rt.insert(reader_rt.end(), owned.begin(), owned.end());
-        tt::tt_metal::SetRuntimeArgs(program, reader_id, a.core, reader_rt);
+        reader_kernel.emplace_runtime_args(a.core, reader_rt);
 
-        tt::tt_metal::SetRuntimeArgs(program, compute_id, a.core, {a.count, static_cast<uint32_t>(owned.size())});
+        compute_kernel.emplace_runtime_args(a.core, {a.count, static_cast<uint32_t>(owned.size())});
 
-        std::vector<uint32_t> writer_rt = {
-            scratch.buffer()->address(),
-            outputs[kDq].buffer()->address(),
-            outputs[kDk].buffer()->address(),
-            outputs[kDv].buffer()->address(),
-            outputs[kDg].buffer()->address(),
-            outputs[kDbeta].buffer()->address(),
-            has_h0 ? outputs[kDh0].buffer()->address() : 0U,
+        std::vector<RuntimeArg> writer_rt = {
+            scratch.buffer(),
+            outputs[kDq].buffer(),
+            outputs[kDk].buffer(),
+            outputs[kDv].buffer(),
+            outputs[kDg].buffer(),
+            outputs[kDbeta].buffer(),
+            has_h0 ? RuntimeArg{outputs[kDh0].buffer()} : RuntimeArg{0U},
             a.start,
             a.count,
             static_cast<uint32_t>(groups.size())};
@@ -505,53 +540,62 @@ ChunkGatedDeltaRuleBackwardProgramFactory::cached_program_t ChunkGatedDeltaRuleB
                 writer_rt.insert(writer_rt.end(), {static_cast<uint32_t>(phys.x), static_cast<uint32_t>(phys.y)});
             }
         }
-        tt::tt_metal::SetRuntimeArgs(program, writer_id, a.core, writer_rt);
-        cores.push_back(a.core);
+        writer_kernel.emplace_runtime_args(a.core, writer_rt);
     }
 
-    return cached_program_t{
-        std::move(program),
-        shared_variables_t{.reader_kernel_id = reader_id, .writer_kernel_id = writer_id, .cores = std::move(cores)}};
+    return desc;
 }
 
 void ChunkGatedDeltaRuleBackwardProgramFactory::override_runtime_arguments(
-    cached_program_t& cached_program,
+    tt::tt_metal::Program& program,
     const operation_attributes_t& operation_attributes,
     const tensor_args_t& tensor_args,
-    tensor_return_value_t& outputs) {
-    auto& program = cached_program.program;
-    const uint32_t scale_bits = std::bit_cast<uint32_t>(operation_attributes.scale);
-    const auto& shared = cached_program.shared_variables;
+    tensor_return_value_t& outputs,
+    const std::optional<ttnn::MeshCoordinate>& /*mesh_coordinate*/) {
     const bool has_h0 = tensor_args.initial_state.has_value();
     const bool has_dht = tensor_args.d_final_state.has_value();
+    const auto address = [](const ttnn::Tensor& t) { return t.buffer()->address(); };
+    const std::array<uint32_t, kReaderNumAddresses> reader_addresses = {
+        address(tensor_args.q),
+        address(tensor_args.k),
+        address(tensor_args.v),
+        address(tensor_args.g),
+        address(tensor_args.beta),
+        address(tensor_args.d_out),
+        has_h0 ? address(*tensor_args.initial_state) : 0U,
+        has_dht ? address(*tensor_args.d_final_state) : 0U,
+        address(outputs[kScratch]),
+        address(tensor_args.h),
+        address(tensor_args.v_new),
+        address(tensor_args.a)};
+    const std::array<uint32_t, kWriterNumAddresses> writer_addresses = {
+        address(outputs[kScratch]),
+        address(outputs[kDq]),
+        address(outputs[kDk]),
+        address(outputs[kDv]),
+        address(outputs[kDg]),
+        address(outputs[kDbeta]),
+        has_h0 ? address(outputs[kDh0]) : 0U};
+    const uint32_t scale_bits = std::bit_cast<uint32_t>(operation_attributes.scale);
 
-    auto& reader_args = GetRuntimeArgs(program, shared.reader_kernel_id);
-    auto& writer_args = GetRuntimeArgs(program, shared.writer_kernel_id);
-    for (const auto& core : shared.cores) {
-        auto& r = reader_args[core.x][core.y];
-        r[0] = tensor_args.q.buffer()->address();
-        r[1] = tensor_args.k.buffer()->address();
-        r[2] = tensor_args.v.buffer()->address();
-        r[3] = tensor_args.g.buffer()->address();
-        r[4] = tensor_args.beta.buffer()->address();
-        r[5] = tensor_args.d_out.buffer()->address();
-        r[6] = has_h0 ? tensor_args.initial_state->buffer()->address() : 0U;
-        r[7] = has_dht ? tensor_args.d_final_state->buffer()->address() : 0U;
-        r[8] = outputs[kScratch].buffer()->address();
-        r[9] = tensor_args.h.buffer()->address();
-        r[10] = tensor_args.v_new.buffer()->address();
-        r[11] = tensor_args.a.buffer()->address();
-        r[15] = scale_bits;
+    // The (head, chunk) item count, as make_geometry() derives it.
+    const auto qs = as_rank4(tensor_args.q.logical_shape());
+    const uint32_t num_items =
+        qs[0] * as_rank4(tensor_args.g.logical_shape())[3] * (qs[2] / operation_attributes.chunk_size);
 
-        auto& w = writer_args[core.x][core.y];
-        w[0] = outputs[kScratch].buffer()->address();
-        w[1] = outputs[kDq].buffer()->address();
-        w[2] = outputs[kDk].buffer()->address();
-        w[3] = outputs[kDv].buffer()->address();
-        w[4] = outputs[kDg].buffer()->address();
-        w[5] = outputs[kDbeta].buffer()->address();
-        w[6] = has_h0 ? outputs[kDh0].buffer()->address() : 0U;
-    }
+    auto& reader_args = tt::tt_metal::GetRuntimeArgs(program, kReaderKernelIdx);
+    auto& writer_args = tt::tt_metal::GetRuntimeArgs(program, kWriterKernelIdx);
+    for_each_assignment(tensor_args.q.device()->compute_with_storage_grid_size(), num_items, [&](const Assignment& a) {
+        auto& r = reader_args[a.core.x][a.core.y];
+        for (uint32_t i = 0; i < kReaderNumAddresses; ++i) {
+            r[i] = reader_addresses[i];
+        }
+        r[kReaderScaleIdx] = scale_bits;
+        auto& w = writer_args[a.core.x][a.core.y];
+        for (uint32_t i = 0; i < kWriterNumAddresses; ++i) {
+            w[i] = writer_addresses[i];
+        }
+    });
 }
 
 }  // namespace ttml::metal::ops::chunk_gated_delta_rule_bw::device

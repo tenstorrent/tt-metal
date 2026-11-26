@@ -15,6 +15,7 @@
 #include "core/tt_tensor_utils.hpp"
 #include "metal/ops/chunk_gated_delta_rule_bw/chunk_gated_delta_rule_bw.hpp"
 #include "ops/chunk_gated_delta_rule_composite.hpp"
+#include "test_utils/program_cache.hpp"
 #include "test_utils/relative_l2.hpp"
 
 // The fused backward consumes the intermediates (h, v_new, A) the composite forward saves, so every accuracy test
@@ -279,7 +280,6 @@ ttml::ops::ChunkGatedDeltaRuleCompositeResult run_forward(
         dp.h0,
         d.C,
         scale,
-        /*output_head_major=*/true,
         kF32,
         /*return_intermediates=*/true);
 }
@@ -346,15 +346,7 @@ float default_scale(uint32_t K) {
     return 1.0F / std::sqrt(static_cast<float>(K));
 }
 
-class ChunkGatedDeltaRuleBwTest : public ::testing::Test {
-protected:
-    static void SetUpTestSuite() {
-        ttml::autograd::ctx().open_device();
-    }
-    static void TearDownTestSuite() {
-        ttml::autograd::ctx().close_device();
-    }
-};
+class ChunkGatedDeltaRuleBwTest : public ttml::test_utils::DeviceSuiteTest {};
 
 struct AccuracyCase {
     Dims dims;
