@@ -323,7 +323,9 @@ class PrefillDecodeModel:
         if pool_frames == "auto":
             view = RS.dram_view(mesh)
             margin = POOL_MARGIN_MB.get(self.layers, 128)
-            room = min(view["free"] * banks - (need_mb + margin << 20), view["largest"] * banks) - keys.bytes_per_chip()
+            # (both tensors come out of the largest free block, and what is left of THAT block is where the pass
+            # works: the capture's large temporaries need it in one piece)
+            room = view["largest"] * banks - (need_mb + margin << 20) - keys.bytes_per_chip()
             pool_frames = min(room // lat.frame_bytes_per_chip, keys.frames)
             assert pool_frames >= ROWS, (
                 f"{view['free'] * banks >> 20} MB of DRAM a chip free beside the stack and the decode range: no room "
