@@ -260,3 +260,55 @@ def test_shared_views_golden_and_time(device):
             f"HY4_G50S step 1b: the op on 64 views of the shared tensor {a:.2f} ms for {ra} rows against {b:.2f} ms "
             f"for {rb} rows of 8 whole experts: {a / b:.2f} x"
         )
+
+
+def test_tp4_views_time(device):
+    """The study's fallback layout A2 for comparison, the op's term only: a mesh ROW owns 32 experts, a chip 1/4 of
+    each (512 channels): 32 views of [6144, 512] / [512, 6144] of interleaved tensors, at the busiest row group's rows
+    of the same chunk. (Not a container decode reads: at 16 tile columns two columns share a bank.)"""
+    _need()
+    counts = chunk_counts()
+    group = int(counts.reshape(8, 32).sum(1).argmax())
+    cnt = counts[group * 32 : group * 32 + 32]
+    gate_up, down = prepare.layer_experts(LAYER, shared=False)
+    I, c0 = L.INTERMEDIATE, 512 * (SLICE % 4)
+    sel = slice(group * 32, group * 32 + 32)
+    g = gate_up[sel, c0 : c0 + 512].float()
+    u = gate_up[sel, I + c0 : I + c0 + 512].float()
+    d = down[sel][:, :, c0 : c0 + 512].float()
+    dev = lambda s: ttnn.to_device(
+        ttnn.from_torch(s[None, None], dtype=ttnn.bfloat4_b, layout=ttnn.TILE_LAYOUT),
+        device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    w_gu = dev(torch.stack((g.transpose(1, 2), u.transpose(1, 2)), dim=1).reshape(32 * 2 * L.HIDDEN, 512))
+    w_dn = dev(d.transpose(1, 2).reshape(32 * 512, L.HIDDEN))
+    lists = L.expert_views(w_gu, w_dn, 32, channels=512)
+    offsets, rows = regions(cnt)
+    x = x_rows(rows)
+    tx = to_x(device, x, rows)
+    out = run_op(device, tx, cnt, offsets, *lists)
+    if MOCK:
+        logger.info("HY4_G50S tp4 32 x 512: built and compiled (mock)")
+        return
+    got = ttnn.to_torch(out).float().reshape(-1, L.HIDDEN)[:rows]
+    p = compare(
+        f"tp4 32 x 512, row group {group} vs BFP4-rounded weights",
+        golden(x, cnt, offsets, bfp4(g), bfp4(u), bfp4(d)),
+        got,
+        region_mask(rows, cnt, offsets),
+    )
+    assert p > 0.97
+    ttnn.deallocate(out)
+    ttnn.synchronize_device(device)
+    times = []
+    for _ in range(REPEATS):
+        t0 = time.perf_counter()
+        out = run_op(device, tx, cnt, offsets, *lists)
+        ttnn.synchronize_device(device)
+        times.append((time.perf_counter() - t0) * 1e3)
+        ttnn.deallocate(out)
+    logger.info(
+        f"HY4_G50S tp4 32 x 512, row group {group}: {int(cnt.sum())} rows ({cnt.sum() / CHUNK:.2f} S) in "
+        f"{int((cnt > 0).sum())} regions: op {min(times):.2f} ms min of {REPEATS} ({[round(t, 2) for t in times]})"
+    )

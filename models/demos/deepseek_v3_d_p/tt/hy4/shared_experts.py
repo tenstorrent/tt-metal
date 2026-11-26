@@ -136,6 +136,10 @@ class TtSlicedRoutedExperts:
         self.stage_times = bool(os.environ.get("HY4_SHARED_STAGE_TIMES"))
         self.last_stage_ms = {}
         self._logged = False
+        # x untilized per chip before the gather over the sequence axis (rows gathered) instead of after it
+        self.x_row_major_gather = os.environ.get("HY4_SHARED_X_RM_GATHER", "0") == "1"
+        # data-movement processors a core gives the row gather (1 or 2)
+        self.gather_processors = int(os.environ.get("HY4_SHARED_GATHER_PROCESSORS", "1"))
 
         # counts / region offsets over groups of `local` experts: every chip of a column gets the same values
         self.routing_setup = TtMoERoutingSetup(
@@ -232,7 +236,7 @@ class TtSlicedRoutedExperts:
         )
         return out
 
-    def gather_rows(self, x_rm, row_index, batch: int = 8, processors: int = 1):
+    def gather_rows(self, x_rm, row_index, batch: int = 8, processors: int | None = None):
         """[cap, emb] bf16 row-major: x's rows at the rows of their local picks. Every core takes a range of the
         tokens; with ``processors`` 2 its two data-movement processors take half of it each (NoC 0 and NoC 1): that
         form compiles on the mock and has NOT run on the board (the measured form is 1)."""
@@ -243,6 +247,7 @@ class TtSlicedRoutedExperts:
             self.mesh_device,
             ttnn.DRAM_MEMORY_CONFIG,
         )
+        processors = processors or getattr(self, "gather_processors", 1)
         gx, gy = self.grid
         n_movers = gx * gy * processors
         row_bytes, index_page = 2 * self.emb_dim, _page(4 * self.topk)
@@ -317,7 +322,15 @@ class TtSlicedRoutedExperts:
         mark("counts and offsets")
 
         S, K = self.tokens, self.topk
-        x_all = self._sp_gather(ttnn.reshape(x, (1, 1, self.chunk, self.emb_dim)), dim=2)  # [1, 1, S, emb] TILE
+        x4 = ttnn.reshape(x, (1, 1, self.chunk, self.emb_dim))
+        if self.x_row_major_gather:
+            # the chip's own rows untilized (1/8 of the work of untilizing the gathered tensor), gathered as rows
+            x_local = ttnn.untilize(x4, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            mark("untilize x (own chunk)")
+            x_all = self._sp_gather(x_local, dim=2)  # [1, 1, S, emb] ROW_MAJOR
+            ttnn.deallocate(x_local)
+        else:
+            x_all = self._sp_gather(x4, dim=2)  # [1, 1, S, emb] TILE
         idx_all = self._sp_gather(ttnn.reshape(indices, (1, 1, self.chunk, indices.shape[-1])), dim=2)
         w_all = self._sp_gather(ttnn.reshape(scores, (1, 1, self.chunk, scores.shape[-1])), dim=2)
         mark("gather over the sequence axis")

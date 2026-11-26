@@ -49,6 +49,7 @@ REPEATS = int(os.environ.get("HY4_SHARE_REPEATS", "3"))
 WHOLE = os.environ.get("HY4_SHARE_WHOLE", "1") != "0"
 SPLIT = "tp8g4"
 TRACED = os.environ.get("HY4_SHARE_TRACE", "1") != "0"
+VARIANTS = [tuple(int(v) for v in item.split(":")) for item in os.environ.get("HY4_SHARE_VARIANTS", "1:0").split(",")]
 TRACE_REPLAYS = int(os.environ.get("HY4_SHARE_TRACE_REPLAYS", "10"))
 
 
@@ -211,34 +212,46 @@ def test_hy4_sliced_moe(mesh_device, device_params, sp_axis):
             f"routed {base._pcc(r_routed, got[name]['routed']):.5f}, shared "
             f"{base._pcc(r_shared, got[name]['shared']):.5f}, final {base._pcc(r_routed + r_shared, got[name]['final']):.5f}"
         )
-        times = []
-        for _ in range(REPEATS):
-            tx = base._upload(x, mesh_device, sp_axis)
-            ttnn.synchronize_device(mesh_device)
-            t0 = time.perf_counter()
-            o, _ = moe(tx)
-            ttnn.synchronize_device(mesh_device)
-            times.append((time.perf_counter() - t0) * 1e3)
-            ttnn.deallocate(o)
-        logger.info(
-            f"HY4_G50S {name} layer {layer}: forward {min(times):.2f} ms min of {REPEATS} "
-            f"({[round(t, 2) for t in times]}; wall, launch to synchronize, eager)"
-        )
-        ms[name] = times
-        if TRACED:
-            stage_times = getattr(moe.hy4_sliced, "stage_times", False)
-            if moe.hy4_sliced is not None:
-                moe.hy4_sliced.stage_times = False  # no synchronize inside a trace
-            tx = base._upload(x, mesh_device, sp_axis)
-            t_ms, t_out = traced_ms(mesh_device, moe, tx, TRACE_REPLAYS)
-            same = base._pcc(got[name]["final"], base._download(t_out, mesh_device, sp_axis))
+        # the sliced layer in each form of HY4_SHARE_VARIANTS ("<gather processors>:<x gathered as rows>", ..)
+        variants = VARIANTS if moe.hy4_sliced is not None else [None]
+        for variant in variants:
+            label = name
+            if variant is not None:
+                moe.hy4_sliced.gather_processors, moe.hy4_sliced.x_row_major_gather = variant[0], bool(variant[1])
+                label = f"{name} [gather on {variant[0]} processor(s), x gathered as {'rows' if variant[1] else 'tiles'}]"
+            times = []
+            for _ in range(REPEATS + 1):
+                tx = base._upload(x, mesh_device, sp_axis)
+                ttnn.synchronize_device(mesh_device)
+                t0 = time.perf_counter()
+                o, _ = moe(tx)
+                ttnn.synchronize_device(mesh_device)
+                times.append((time.perf_counter() - t0) * 1e3)
+                last = base._download(o, mesh_device, sp_axis)
+                ttnn.deallocate(o)
+            times = times[1:]  # (the first run of a form compiles its programs)
+            same = base._pcc(got[name]["final"], last)
             logger.info(
-                f"HY4_G50S {name} layer {layer}: forward as a trace {t_ms:.2f} ms a replay ({TRACE_REPLAYS} replays, "
-                f"one synchronize); its output against the eager one PCC {same:.6f}"
+                f"HY4_G50S {label} layer {layer}: forward {min(times):.2f} ms min of {REPEATS} "
+                f"({[round(t, 2) for t in times]}; wall, launch to synchronize, eager); final against the first run's "
+                f"PCC {same:.6f}"
             )
-            ms[name] = [t_ms]
-            if moe.hy4_sliced is not None:
-                moe.hy4_sliced.stage_times = stage_times
+            ms[label] = times
+            if TRACED:
+                stage_times = getattr(moe.hy4_sliced, "stage_times", False)
+                if moe.hy4_sliced is not None:
+                    moe.hy4_sliced.stage_times = False  # no synchronize inside a trace
+                tx = base._upload(x, mesh_device, sp_axis)
+                t_ms, t_out = traced_ms(mesh_device, moe, tx, TRACE_REPLAYS)
+                same = base._pcc(got[name]["final"], base._download(t_out, mesh_device, sp_axis))
+                logger.info(
+                    f"HY4_G50S {label} layer {layer}: forward as a trace {t_ms:.2f} ms a replay ({TRACE_REPLAYS} "
+                    f"replays, one synchronize); its output against the eager one PCC {same:.6f}"
+                )
+                ms[label] = [t_ms]
+                if moe.hy4_sliced is not None:
+                    moe.hy4_sliced.stage_times = stage_times
+            assert same > 0.9999, label
     if MOCK:
         return
     for name in got:
@@ -247,7 +260,11 @@ def test_hy4_sliced_moe(mesh_device, device_params, sp_axis):
         logger.info(
             f"HY4_G50S sliced against whole, layer {layer}: PCC routed "
             f"{base._pcc(got['whole']['routed'], got['sliced']['routed']):.5f}, final "
-            f"{base._pcc(got['whole']['final'], got['sliced']['final']):.5f}; forward {min(ms['sliced']):.2f} ms "
-            f"against {min(ms['whole']):.2f} ms: {min(ms['sliced']) - min(ms['whole']):+.2f} ms a shared layer "
-            f"({'traced replays' if TRACED else 'eager'})"
+            f"{base._pcc(got['whole']['final'], got['sliced']['final']):.5f}"
         )
+        for label, t in ms.items():
+            if label != "whole":
+                logger.info(
+                    f"HY4_G50S {label}: {min(t):.2f} ms against {min(ms['whole']):.2f} ms of the whole-expert layer: "
+                    f"{min(t) - min(ms['whole']):+.2f} ms a shared layer ({'traced replays' if TRACED else 'eager'})"
+                )
