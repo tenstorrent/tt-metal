@@ -403,6 +403,9 @@ class DecodeModel:
         # the MLP half's live rows (MlpLayer.set_rows: bit r = row r decodes; an idle row then picks no experts): what
         # the device holds, None: not known (written again at the next pass). All rows at construction.
         self._rows_mask = (1 << self.rows) - 1
+        if self.rows != ROWS:
+            # (16 rows: the attention's row mask is a zeroed L1 word until someone writes it: every row live)
+            self._a.set_mask(self._rows_mask)
         logger.info(
             f"HY4_MF DecodeModel: {self.layers} layers ({len(self.full)} full-indexer: {self.full[:6]}{'...' if len(self.full) > 6 else ''}), "
             f"{self.max_positions} positions a row ({self.frames} frames), append {append}"
