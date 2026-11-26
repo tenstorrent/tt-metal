@@ -57,6 +57,24 @@ MODEL_ENV, MODEL_ARGS_ENV = "HY4_VLLM_MODEL", "HY4_VLLM_MODEL_ARGS"
 _IGNORED = {"page_tables_per_layer", "prompt_tokens", "output_tokens", "finishing_slots", "rope_deltas_all_users"}
 
 
+def mesh_fabric():
+    """``model_capabilities["fabric_config"]``: the keyword arguments of ``ttnn.set_fabric_config`` for the mesh the
+    Hy4 device models are built on (decode_model.mesh_requirements; what DecodeModel.open and PrefillDecodeModel.open
+    set themselves): the 2D torus, relaxed init, the prefill stack's packet payload. The plugin's worker sets them
+    before it opens the mesh. None where ttnn or the model tree is not importable (host tests, the plugin's stub)."""
+    try:
+        from models.experimental.hy4_preview.tt import prefill_bridge as pb
+
+        params = pb.device_params()
+        return {
+            "config": params["fabric_config"],
+            "reliability_mode": params["reliability_mode"],
+            "router_config": params["fabric_router_config"],
+        }
+    except Exception:  # no ttnn, a stub, no device tree: a class that is only driven on the host
+        return None
+
+
 def _ints(values, n=None) -> list:
     out = [int(v) for v in (values.tolist() if hasattr(values, "tolist") else values)]
     assert n is None or len(out) == n, (len(out), n)
@@ -77,6 +95,7 @@ class HYV4ForCausalLM:
         "supports_device_grammar": False,
         "supports_async_decode": False,  # every decode carries the host's tokens and positions
         "output_tokens_per_step": 1,
+        "fabric_config": mesh_fabric(),  # (None: the plugin's hardware default)
     }
     # docs/DECODE_RELOAD_CONTRACT.md: the four reload commands, not the old ``reset_batch``.
     decode_input_update_contract = 1
@@ -152,10 +171,13 @@ class HYV4ForCausalLM:
         self._pos = [None] * self.rows
 
     def release_persistent_capture(self):
-        """TTModelRunner.shutdown, while the mesh is open: the model's trace, when it holds one."""
+        """TTModelRunner.shutdown, while the mesh is open: the model's trace, when it holds one, and whatever else
+        the model put on ttnn (a device model's ``close`` leaves a mesh it did not open to its owner)."""
         release = getattr(self.model, "release_trace", None)
         if callable(release):
             release()
+        if getattr(self.model, "_opened", None) is False:  # a device model on the plugin's mesh
+            self.model.close()
 
     # ---- request state (front-packed execution; the lane path calls none of these) -------------------------------
     def release_request(self, slot):

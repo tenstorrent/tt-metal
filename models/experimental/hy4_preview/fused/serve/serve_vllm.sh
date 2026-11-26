@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# tencent/Hy4-preview behind `vllm serve` with the Tenstorrent vLLM plugin (vllm_tt_plugin) as a long-running BOARD
+# job: it holds the Galaxy lock from before the device is opened until every process of the server is gone, as
+# serve_engine_board.sh does for server.py (the same lock file, the same quiet check).
+#
+#   serve_vllm.sh <log-name> [port] [vllm serve arguments ...]
+#
+#   HY4_VLLM_CLASS=engine HY4_VLLM_MODEL_ARGS='{"layers": 78, ...}' serve_vllm.sh g50v_serve 18770
+#   kill -TERM <pid of this script>     ONE SIGTERM: it is passed to vLLM's front process, whose engine process then
+#                                       ends its requests, releases the model (the class's release_persistent_capture)
+#                                       and closes the mesh; this script waits for the whole process group to be gone
+#                                       and only then releases the lock. Never kill -9 (vLLM itself force-kills its
+#                                       engine process only after VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS, set to 900 here).
+# Ready when /health answers 200 (nothing answers while the model is built); a waiter must also watch this pid.
+# The log is $HY4_LOGS/<log-name>.log (appended).
+#
+# Env:
+#   HY4_VLLM_CLASS      engine (default): generator_vllm_engine.HYV4EngineForCausalLM (the prefill stack, the pool,
+#                       the fused decode model); decode: generator_vllm.HYV4ForCausalLM (decode-only: a prompt is fed
+#                       token by token); or module.path:Class
+#   HY4_VLLM_MODEL, HY4_VLLM_MODEL_ARGS     the class's model factory and its keyword arguments (JSON)
+#   HY4_VLLM_MOCK=1     the simulated 32-chip mesh (TT_METAL_MOCK_CLUSTER_DESC_PATH): no board, no lock
+#   HY4_KTREE           the tt-metal worktree with the model's Python and kernels (default: this file's)
+#   HY4_KBUILD          the tt-metal BUILD for Python >= 3.11 whose python_env has vLLM and the plugin installed
+#                       (default /mnt/data/zni/hy4/kernel/tt-metal-py312)
+#   MAX_LEN (65536), SEQS (8), BLOCK (8192: a pool frame), MNBT (4096: one pass of the prefill stack a step),
+#   TT_EXTRA            JSON merged into --additional-config's "tt" (decode_interleave_*, sample_on_device_mode, ...)
+#   TRACE_REGION        bytes (default 268435456), GEN_CONFIG (--override-generation-config JSON)
+#   HY4_LOCK_WAIT=0     do not wait for the lock; tests only: HY4_LOGS, HY4_LOCK, HY4_QUIET_CMD
+set -u
+[ $# -ge 1 ] || { sed -n '5,31p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+name=$1; PORT=${2:-18770}
+shift $(( $# >= 2 ? 2 : 1 ))
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+BUILD=${HY4_KBUILD:-/mnt/data/zni/hy4/kernel/tt-metal-py312}
+tree=$(readlink -f "${HY4_KTREE:-$HERE/../../../../..}")
+LOGS=${HY4_LOGS:-/mnt/data/zni/hy4/logs}
+LOCK=${HY4_LOCK:-$LOGS/galaxy.lock}
+log=$LOGS/$name.log
+MOCK=${HY4_VLLM_MOCK:-0}
+[ -f "$tree/conftest.py" ] || { echo "[vllm] $tree is not a tt-metal tree"; exit 2; }
+[ -x "$BUILD/python_env/bin/vllm" ] || { echo "[vllm] no vllm in $BUILD/python_env"; exit 2; }
+ss -ltn 2>/dev/null | grep -q ":$PORT " && { echo "[vllm] port $PORT is in use"; exit 2; }
+cd "$tree" || exit 2  # (the model's kernel sources resolve against the CWD first)
+source "$BUILD/python_env/bin/activate"
+export TT_METAL_HOME=$BUILD TT_METAL_RUNTIME_ROOT=$BUILD PYTHONPATH=$tree:$BUILD/ttnn:$BUILD/tools
+export TT_METAL_CACHE=/mnt/data/zni/hy4/kernel/jit-cache
+export HY4_HF_MODEL=${HY4_HF_MODEL:-/mnt/data/zni/models/Hy4-preview}
+export HY4_DECODE_WEIGHT_CACHE=${HY4_DECODE_WEIGHT_CACHE:-/mnt/data/zni/hy4/decode-cache/weights}
+export PREFILL_TTNN_CACHE=${PREFILL_TTNN_CACHE:-/mnt/data/zni/hy4/prefill-cache/weights}
+export HY4_MOE_STREAMS=${HY4_MOE_STREAMS:-/mnt/data/zni/hy4/kernel/weights/moe}
+export TT_METAL_OPERATION_TIMEOUT_SECONDS=${TT_METAL_OPERATION_TIMEOUT_SECONDS:-120}
+export HY4_ROPE_PAIRING=${HY4_ROPE_PAIRING:-interleaved}
+export TOKENIZERS_PARALLELISM=false
+# nothing leaves the host: no hub, no usage statistics
+export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_DATASETS_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1
+export VLLM_NO_USAGE_STATS=1 DO_NOT_TRACK=1
+export VLLM_PLUGINS=tt,tt_model_registry MESH_DEVICE="(8,4)"
+export VLLM_ALLOW_LONG_MAX_MODEL_LEN=1 VLLM_ENGINE_READY_TIMEOUT_S=${VLLM_ENGINE_READY_TIMEOUT_S:-3600}
+export VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS=${VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS:-900}
+export OMP_NUM_THREADS=${OMP_NUM_THREADS:-8}
+case "${HY4_VLLM_CLASS:-engine}" in
+    engine) cls=models.experimental.hy4_preview.fused.serve.generator_vllm_engine:HYV4EngineForCausalLM ;;
+    decode) cls=models.experimental.hy4_preview.fused.serve.generator_vllm:HYV4ForCausalLM ;;
+    *) cls=$HY4_VLLM_CLASS ;;
+esac
+export TT_MODEL_CLASS_OVERRIDES="TTHYV4ForCausalLM=$cls"
+MAX_LEN=${MAX_LEN:-65536}; SEQS=${SEQS:-8}; BLOCK=${BLOCK:-8192}; MNBT=${MNBT:-4096}
+TT=$(python - <<EOF
+import json, os
+tt = {"trace_mode": "decode_only", "trace_region_size": int(os.environ.get("TRACE_REGION", 268435456)),
+      "l1_small_size": 32768, "dispatch_core_axis": "col", "sample_on_device_mode": "all",
+      "prefill_chunk_alignment": 4096}
+tt.update(json.loads(os.environ.get("TT_EXTRA", "{}")))
+print(json.dumps({"tt": tt}))
+EOF
+)
+GEN_CONFIG=${GEN_CONFIG:-'{"temperature": 0.0, "max_new_tokens": null}'}
+ARGS=(serve "$HY4_HF_MODEL" --served-model-name tencent/Hy4-preview --port "$PORT"
+      --data-parallel-size 1 --max-num-seqs "$SEQS" --max-model-len "$MAX_LEN" --block-size "$BLOCK"
+      --reasoning-parser hy_v4 --tool-call-parser hy_v4 --enable-auto-tool-choice
+      --additional-config "$TT" --override-generation-config "$GEN_CONFIG" --enable-prompt-tokens-details)
+if [ "${HY4_VLLM_CLASS:-engine}" != decode ]; then
+    ARGS+=(--enable-chunked-prefill --max-num-batched-tokens "$MNBT" --enable-prefix-caching)
+fi
+ARGS+=("$@")
+
+if [ "$MOCK" = 1 ]; then
+    export TT_METAL_MOCK_CLUSTER_DESC_PATH=$BUILD/tt_metal/third_party/umd/tests/cluster_descriptor_examples/blackhole_galaxy.yaml
+    unset TT_METAL_WATCHER
+    quiet="mock mesh: no board, no lock"
+else
+    unset TT_METAL_MOCK_CLUSTER_DESC_PATH
+    exec 9>"$LOCK"
+    if ! flock -n 9; then
+        if [ "${HY4_LOCK_WAIT:-1}" = 0 ]; then
+            echo "[vllm] another Hy4 device job holds the Galaxy; not waiting (HY4_LOCK_WAIT=0)"
+            exit 75
+        fi
+        echo "[vllm] another Hy4 device job holds the Galaxy; waiting for the lock"
+        flock 9
+    fi
+    if [ -n "${HY4_QUIET_CMD:-}" ]; then
+        quiet=$($HY4_QUIET_CMD "$tree" 2>&1); rc=$?
+    else
+        me=$(id -un)
+        busy=$(ps -eo user:32,pid,etime,cmd | grep -E "pytest|vllm|tt-smi|ttnn" | grep -v grep | awk -v me="$me" '$1 != me' | cut -c1-200)
+        if [ -n "$busy" ]; then
+            quiet="the Galaxy is in use by another user:"$'\n'"$busy"; rc=75
+        else
+            quiet=""; rc=0
+            for d in /proc/[0-9]*; do
+                if ls -l $d/fd 2>/dev/null | grep -q "/dev/tenstorrent"; then
+                    quiet="$quiet"$'\n'"pid ${d#/proc/} holds /dev/tenstorrent: $(tr '\0' ' ' < $d/cmdline 2>/dev/null | cut -c1-140)"; rc=75
+                fi
+            done
+            jw=$(tmux ls 2>/dev/null | grep -E "^jw" | cut -c1-80)
+            [ -n "$jw" ] && { quiet="$quiet"$'\n'"tmux $jw"; rc=75; }
+            [ $rc -eq 0 ] && quiet="quiet at $(date -u +%H:%M:%S) (no device holder, no foreign tmux)"
+        fi
+    fi
+    if [ $rc -ne 0 ]; then
+        echo "[vllm] the board is not quiet; not starting (exit 75)"
+        echo "$quiet"
+        exit 75
+    fi
+fi
+echo "$quiet"
+{
+    echo "==== $(date -u +%FT%TZ) serve_vllm.sh pid=$$ port=$PORT mock=$MOCK tree=$tree ($(git -C "$tree" rev-parse --short HEAD 2>/dev/null)) build=$BUILD class=$cls"
+    echo "$quiet"
+    echo "vllm ${ARGS[*]}"
+    echo "HY4_VLLM_MODEL=${HY4_VLLM_MODEL:-} HY4_VLLM_MODEL_ARGS=${HY4_VLLM_MODEL_ARGS:-}"
+} >> "$log"
+# vLLM in a session of its own: its process group is what must be gone before the lock is released
+setsid "$BUILD/python_env/bin/vllm" "${ARGS[@]}" >> "$log" 2>&1 < /dev/null &
+front=$!
+echo "[vllm] pid=$$ front=$front port=$PORT mock=$MOCK lock=$LOCK log=$log (SIGTERM to $$ ends it cleanly)"
+stopping=0
+stop() {  # ONE SIGTERM to vLLM's front process; its engine process closes the device
+    [ $stopping = 1 ] && return
+    stopping=1
+    echo "==== $(date -u +%FT%TZ) serve_vllm.sh: SIGTERM to the front process $front" >> "$log"
+    kill -TERM "$front" 2>/dev/null
+}
+trap stop TERM INT
+while kill -0 "$front" 2>/dev/null; do wait "$front"; status=$?; done
+# the engine process may outlive the front for its shutdown: wait for the whole group (session leader = $front)
+while pgrep -g "$front" > /dev/null 2>&1; do sleep 1; done
+echo "==== $(date -u +%FT%TZ) serve_vllm.sh: every process of the server is gone (front status ${status:-?}); the lock is released" >> "$log"
+exit "${status:-0}"
