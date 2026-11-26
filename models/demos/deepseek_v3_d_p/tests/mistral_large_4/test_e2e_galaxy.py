@@ -537,8 +537,89 @@ def _meta_suite(model, tokens, seq: int, chunk: int, layers, eager_final: dict, 
             print(f"traced case {n}: {case_res[n]['traced_vs_eager_real_rows']}", flush=True)
     finally:
         sub_device.release(mesh, tid)
+    try:
+        _sync_variants(model, mesh, meta, state, layers, h_in, tokens, seq, chunk, eager_final, res)
+    finally:
         model.free(h_in)
     return res
+
+
+# ML4_E2E_SYNC_VARIANTS="reduce_scatter;all_gather,high_bw_all_gather;...": per variant, one more capture with a trace
+# segment ending (and the device synchronizing at every replay) before every call of those ops, then
+# ML4_E2E_VARIANT_REPEATS replays per chunk vs eager. A family whose sync removes the race is one end of it.
+_SYNC_OPS = {
+    "all_gather": ("", "all_gather"),
+    "reduce_scatter": ("", "reduce_scatter"),
+    "rs_minimal": ("experimental", "reduce_scatter_minimal_async"),
+    "high_bw_all_gather": ("experimental", "high_bw_all_gather"),
+    "all_gather_async": ("experimental", "all_gather_async"),
+    "all_reduce_async": ("experimental", "all_reduce_async"),
+    "all_to_all": ("experimental", "all_to_all_async_generic"),
+    "indexer_ring": ("experimental", "ring_indexer_score_dsa"),
+    "dispatch": ("experimental.deepseek_prefill", "dispatch"),
+    "combine": ("experimental.deepseek_prefill", "combine"),
+    "routed_experts": ("experimental.deepseek_prefill", "unified_routed_expert_moe"),
+}
+
+
+def _sync_variants(model, mesh, meta, state, layers, h_in, tokens, seq, chunk, eager_final, res):
+    spec = os.environ.get("ML4_E2E_SYNC_VARIANTS", "")
+    reps = int(os.environ.get("ML4_E2E_VARIANT_REPEATS", "200"))
+    for variant in [v for v in spec.split(";") if v]:
+        patched, counts = [], {}
+        for name in variant.split(","):
+            where, attr = _SYNC_OPS[name]
+            obj = ttnn
+            for part in [p for p in where.split(".") if p]:
+                obj = getattr(obj, part)
+            orig = getattr(obj, attr)
+
+            def wrapped(*a, _orig=orig, _name=name, **k):
+                counts[_name] = counts.get(_name, 0) + 1
+                sub_device.cut_capture("sync")
+                return _orig(*a, **k)
+
+            setattr(obj, attr, wrapped)
+            patched.append((obj, attr, orig))
+        meta.write(0, 0, chunk)
+        h = model.embed(tokens[:chunk], start=0)
+        ttnn.copy(h, h_in)
+        model.free(h)
+        ttnn.synchronize_device(mesh)
+        tid = sub_device.begin_capture(mesh, segmented=True)
+        try:
+            final = model.forward_meta(h_in, state, layers)
+        finally:
+            sub_device.end_capture(mesh, tid)
+            for obj, attr, orig in patched:
+                setattr(obj, attr, orig)
+        out = {"syncs": counts, "segments": sub_device.last_segments, "chunks": {}}
+        try:
+            for c in range(seq // chunk):
+                start = c * chunk
+                meta.write(0, start, start + chunk)
+                h = model.embed(tokens[start : start + chunk], start=start)
+                ttnn.copy(h, h_in)
+                model.free(h)
+                bad, pccs, runs = 0, [], []
+                for _ in range(reps):
+                    t = time.time()
+                    sub_device.execute(mesh, tid)
+                    ttnn.synchronize_device(mesh)
+                    runs.append(time.time() - t)
+                    r = _same(model.to_host(final)[:chunk], eager_final[c])
+                    bad += not r["equal"]
+                    pccs.append(r["pcc"])
+                out["chunks"][c] = {
+                    "replays": reps,
+                    "unequal": bad,
+                    "min_pcc": min(pccs),
+                    "seconds": round(statistics.median(runs), 4),
+                }
+                print(f"sync variant {variant} chunk {c}: {bad}/{reps} unequal", flush=True)
+        finally:
+            sub_device.release(mesh, tid)
+        res.setdefault("sync_variants", {})[variant] = out
 
 
 @pytest.mark.timeout(25200)  # weight load plus waiting on the CPU golden, which runs alongside
