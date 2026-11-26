@@ -81,10 +81,20 @@ REDUCE_SETS = {  # reduce cores: (of a head, of the root)
 }
 REDUCE_CORES = int(os.environ.get("HY4_MLP_REDUCE", "8"))
 REDUCE, ROOT_REDUCE = REDUCE_SETS[REDUCE_CORES]
+# HY4_MLP_PAIR_SUM=1 / 0: the reduce cores sum their landings two slots at a time through the FPU
+# (fused/layer_common Transport(pair_sum=True)) / slot by slot in the SFPU, as it was. Unset: off at 8 rows (the
+# half as it was), on at 16 rows. Measured on 32 chips (logs g50m_r16_lat, g50m_r16_pair_lat): 8 rows, union 48:
+# 194.2 -> 186.1 us; 16 rows, 8 users x 2, union 83: 313.5 -> 297.5. F is then not the host's Float32 sum bit for
+# bit: 6 to 8 % of its elements differ, three quarters of those by one BFloat16 step, rms 1.0e-3 of F's (one more
+# rounding's worth); against exact arithmetic on the BFP4 weights F stays at pcc 1.00000.
+PAIR_SUM = {"1": True, "0": False}.get(os.environ.get("HY4_MLP_PAIR_SUM", ""))
 # us the root's router cores wait after the launch before they prefetch the router's weights (the site fetches its fn
 # pages from DRAM first: with 0 the site took 43 us instead of 33; 16 is the shortest of 0 / 10 / 16 / 22 / 28 that
 # gives the 33 back, log g50m_root_delay). HY4_MLP_ROOT_DELAY_US.
 ROOT_PREFETCH_DELAY = int(float(os.environ.get("HY4_MLP_ROOT_DELAY_US", "16")) * 1350)
+# (16 rows: the root's TWO sites fetch at the launch; of 8 / 16 / 24 / 32 us the site takes 51.2 / 51.4 / 41.7 / 42.4
+# us and the half 298.0 / 297.9 / 288.7 / 290.1, log g50m_r16_pair_layers: 24 unless the variable says otherwise)
+ROOT_PREFETCH_DELAY16 = int(float(os.environ.get("HY4_MLP_ROOT_DELAY_US", "24")) * 1350)
 
 
 def moe_defaults(arena: bool) -> dict:
@@ -105,6 +115,9 @@ def moe_defaults(arena: bool) -> dict:
         HY4_MLP_SCALE_EARLY=0|1      a finisher builds its next slot's scale tile as soon as there is room
         HY4_MLP_HUB_GO=atomic|write  the router cores' start word and the release as multicast writes behind the data
         HY4_MLP_ROUTER_SCAN=0|1      a router core finishes its row from all 256 scores (needs ROUTER_CUT2)
+        HY4_MLP_ROLE_BUFFERS=0|1     (default 0 at 8 rows; always on at 16) x, the activation buffer and the partial
+                                     buffer each on the cores that read it: the largest buffer set of a chip 826,752
+                                     -> 376,192 B at 8 rows. Needs RELAY; a head's reduce cores are then REDUCE16.
     HY4_MLP_ROOT_DELAY_US and HY4_MLP_REDUCE (module constants above) are the other two."""
     if os.environ.get("HY4_MLP_OPTS", "full") == "base":
         return {}
@@ -120,6 +133,8 @@ def moe_defaults(arena: bool) -> dict:
     out["router_cut2"] = out["router_rows"] and flag("HY4_MLP_ROUTER_CUT2", True)
     out["hub_go"] = os.environ.get("HY4_MLP_HUB_GO", HUB_GO_DEFAULT)
     out["router_scan"] = out["router_cut2"] and flag("HY4_MLP_ROUTER_SCAN", ROUTER_SCAN_DEFAULT)
+    if flag("HY4_MLP_ROLE_BUFFERS", False):
+        out["role_buffers"] = True
     return out
 
 
@@ -129,6 +144,24 @@ ROUTER_SCAN_DEFAULT = True
 ROOT_FINISHERS = [(4, y) for y in range(6)]
 ROOT_ROUTER = [(11, y) for y in range(8)]
 SITE = dict(num_cores=16, origin=(5, 0), per_row=2, cb_base=32)
+# ---- 16 token rows a pass (MlpLayer(rows=16)) ----------------------------------------------------------------------
+# x, the chips' partials and F are [16, 6144] BF16 as [16, 32] row tiles (196,608 B): what the root's two sites write
+# (fused/ihc_site NormOut(block=, blocks=2)) and what the attention half's 16-row programs read and leave.
+ROWS16 = 2 * L.ROWS
+PAYLOAD16 = 2 * ROWS16 * HIDDEN
+# The root's second site (token rows 8..15), side by side with the first: the cores the attention half's P1 gives it
+# (layer_attn/program.py SITE2: its rows live in the arena on these cores for the whole step, so the MLP program's
+# second site must be on them too). Four of the root's MoE rows are there (rows 4 and 7 of the first side are working
+# rows of two DRAM banks, rows 5 and 6 idle): the working cores move to the idle rows of the second side (_root_moves).
+SITE2 = dict(num_cores=16, origin=(0, 4), per_row=4, cb_base=32)
+# A head's reduce cores at 16 rows: 8 cores that are in no down column (the relay's multicasts of activation tiles
+# cover the down columns' rectangles, idle cores included: fused/moe role_buffers) and run nothing else on a head:
+# the idle gate|up cores of the first side and two free cores. The root's are ROOT_REDUCE as at 8 rows (the root has
+# no other free core at 16 rows: 32 site cores). A part is 24,576 B (12 tiles), as with 4 reduce cores at 8 rows.
+REDUCE16 = [(0, 5), (1, 5), (2, 5), (0, 6), (1, 6), (2, 6), (5, 6), (5, 7)]
+ARENA16 = {"staging": 0, "landing1": 0, "landing2": 4 * (PAYLOAD16 // 8)}
+ARENA16_HUB_X, ARENA16_HUB_OUT = 0, PAYLOAD16
+ARENA16_BYTES = 2 * PAYLOAD16
 # MlpLayer(arena=True): ONE L1 tensor over the whole worker grid whose ranges each core uses for its own role, the
 # ranges fused/model gives this half on the attention's arena (model/PLAN.md section 2): the sender core's staging,
 # the reduce cores' two landings, the hub core's x and output buffer. Five different cores.
@@ -196,8 +229,41 @@ class MlpLayer:
         shared_group=prepare.GROUP_SHARED,
         arena=None,
         root_prefetch_delay_us=None,
+        rows=L.ROWS,
+        reduce_cores=None,
+        site2=None,
+        site2_tensors=None,
+        f=None,
+        shared_with=None,
+        pair_sum=None,
+        out_split=None,
     ):
         """For a caller that chains layers (fused/model); every default is the half as it was:
+        rows: token rows of a pass, 8 or 16. 16 (MoE layers, a grouped split): ONE program for 16 rows, the experts'
+            and the router's weights streamed once (fused/moe RoutedExperts(rows=16): [16, 32] row tiles through
+            hifi_mm16, the large buffers per role); the payload of both cross-chip steps is 196,608 B; the root runs
+            two sites side by side (the second on SITE2, rows 8..15); the row mask has 16 bits. The leading post-mix
+            is not built at 16 rows (fused/ihc_site: program(post=True) asserts).
+        reduce_cores: (a head's, the root's) reduce cores in place of REDUCE / ROOT_REDUCE (16 rows: REDUCE16).
+        site2 / site2_tensors (16 rows): the second IhcSite and its {"streams", "y", "xn"} (tensors or
+            ihc_site.op.View ranges of the caller's arena), as the attention half's 16-row layer has them
+            (AttnLayer.site2, site2_views: keys x / y / xn there); made here when None.
+        out_split (16 rows; default True): the chips' partials and F are two 8-row payloads (rows 0..7, rows 8..15,
+            each as [8, 32] row tiles: fused/moe RoutedExperts(out_split=)), and F lands as each site's own rows:
+            rows 0..7 in the first site's F tensor (site_tensors["f"], the 8-row program's), rows 8..15 in the
+            second site's (site2_tensors["f"]; made here when missing). The leading post-mix is then each site's
+            ordinary one on its own F: program(post=True) works at 16 rows. False: F as 192 [16, 32] tiles, a
+            core's 1/16 (12,288 B) on each core of the FIRST site (the attention half's 16-row F layout; ``f``),
+            and no post-mix (fused/ihc_site does not take such an F apart).
+        f (16 rows, out_split False): F's buffer; made here when None.
+        pair_sum: the reduce cores' sums two slots at a time through the FPU (Transport(pair_sum=); default:
+            HY4_MLP_PAIR_SUM, else off at 8 rows and on at 16); set on a caller's transport as well.
+        shared_with: another MlpLayer, built first with the larger row count and its own arena: the other program
+            set of the same layers ("the 8-row programs on the 16-row layout"). This one then uses that one's arena
+            at its offsets, its site and the site's rows, its hub's small tensors (scores, picks, bias, status, the
+            mask word: ONE word, written by set_rows of the set that runs next) and, where the placement is the same
+            (every chip but a root that runs two sites), its MoE instance's hand-over words and row buffers. Its own:
+            F's rows on the site (the two sets' F differ in layout), the transport's words, the root's words.
         layer_args: ONE MlpLayer serves many layers: the expert and router streams' addresses and the router's bias
             travel as runtime arguments of each launch (RoutedExperts(stream_rt, bias_rt)), so descriptors built
             after different set_layer calls are the same program; nothing per layer is left in L1 but the norm's
@@ -218,6 +284,14 @@ class MlpLayer:
         self.mesh = mesh_device
         self.topo = tp.Topology(tuple(mesh_device.shape), root, chips)
         self.timing = timing
+        assert rows in (L.ROWS, ROWS16), rows
+        self.rows = rows
+        self.payload = 2 * rows * HIDDEN
+        wide = rows == ROWS16
+        assert not wide or (not dense and split != "tp32"), "16 rows: a MoE layer in a grouped split"
+        heads, roots = reduce_cores if reduce_cores is not None else ((REDUCE16, ROOT_REDUCE) if wide else (REDUCE, ROOT_REDUCE))
+        self.reduce, self.root_reduce = [tuple(c) for c in heads], [tuple(c) for c in roots]
+        self.pair_sum = pair_sum if pair_sum is not None else (PAIR_SUM if PAIR_SUM is not None else wide)
         # dense: layer 0's FFN as DENSE_SLICES always-on plain slots of two BFP4 terms each (fused/moe/prepare.py
         # dense_experts), no router: the slots are the same on every step and are written to the hubs' meta buffers
         self.dense = dense
@@ -234,23 +308,41 @@ class MlpLayer:
         if arena is None:
             arena = self.groups is not None and transport is None
         self.arena = None
+        self._arena_map = None
         if arena:
             assert transport is None and hub_tensors is None, "arena: this half's own transport and hub buffers"
-            self.arena = tp.core_buffer(mesh_device, tp.grid_set(mesh_device), ARENA_BYTES, ttnn.uint32, width=256)
+            a_bytes, a_map = (ARENA16_BYTES, ARENA16) if wide else (ARENA_BYTES, ARENA)
+            a_x, a_out = (ARENA16_HUB_X, ARENA16_HUB_OUT) if wide else (ARENA_HUB_X, ARENA_HUB_OUT)
+            small = {}
+            if shared_with is not None and shared_with.arena is not None:
+                # the other set's arena at ITS offsets (its staging, landings and hub ranges hold this set's smaller
+                # or larger payload from the same starts), its site and the site's rows, its hub's small tensors: the
+                # two program sets of the same layers on one layout
+                host = shared_with
+                assert self.payload <= host.payload, "shared_with: the set with the larger rows is built first"
+                a_bytes, a_map, (a_x, a_out) = host._arena_bytes, host._arena_map, host._arena_hub
+                self.arena = host.arena
+                assert site is None and site_tensors is None
+                site, site_tensors = host.site, dict(streams=host.streams, y=host.y, xn=host.xn)
+                small = {name: getattr(host.op, name) for name in host._hub_names if name not in ("x", "out")}
+            else:
+                self.arena = tp.core_buffer(mesh_device, tp.grid_set(mesh_device), a_bytes, ttnn.uint32, width=256)
+            self._arena_bytes, self._arena_hub, self._arena_map = a_bytes, (a_x, a_out), a_map
             base = tp.address(self.arena)
-            hub_tensors = {"x": Range(base + ARENA_HUB_X, PAYLOAD), "out": Range(base + ARENA_HUB_OUT, PAYLOAD)}
+            hub_tensors = {"x": Range(base + a_x, self.payload), "out": Range(base + a_out, self.payload), **small}
             transport = lambda mesh, topo, hub, x: tp.Transport(
                 mesh,
                 topo,
                 hub,
                 SENDER,
-                REDUCE,
-                PAYLOAD,
-                root_reduce_cores=ROOT_REDUCE,
+                self.reduce,
+                self.payload,
+                root_reduce_cores=self.root_reduce,
                 wait_limit=wait_limit,
                 timing=timing,
-                arena=(self.arena, ARENA),
+                arena=(self.arena, a_map),
                 x_address=x.buffer_address(),
+                pair_sum=self.pair_sum,
             )
         defines = list(moe_defines) + ([("HY4_TIMING", "1")] if timing else [])
         # the MoE piece's measured best: rectangular placement, 4 down cores per bank, the router cores cutting
@@ -285,7 +377,15 @@ class MlpLayer:
         self.layer_args = layer_args
         if layer_args:
             kwargs.update(stream_rt=True, bias_rt=not dense)
-        self.op = moe.RoutedExperts(mesh_device, share, defines=defines, hub_tensors=hub_tensors, **kwargs)
+        self.out_split = wide and (True if out_split is None else bool(out_split))
+        if wide:
+            kwargs.update(rows=rows, out_split=self.out_split)
+        if (wide or kwargs.get("role_buffers")) and reduce_cores is None:
+            # (the large buffers per role: a head's reduce cores outside the down columns)
+            self.reduce = [tuple(c) for c in REDUCE16]
+        other = shared_with
+        chip_kwargs = dict(kwargs, tensors_from=other.op) if other is not None else kwargs
+        self.op = moe.RoutedExperts(mesh_device, share, defines=defines, hub_tensors=hub_tensors, **chip_kwargs)
         self._hub_names = ("x", "out", "meta", "status") + (
             ("scores", "bias", "picks", "cand") if self.op.router else ()
         )
@@ -299,8 +399,17 @@ class MlpLayer:
         if kwargs.get("router_prefetch") and "router_prefetch_delay" not in kwargs:
             # the root's router cores start their prefetch when the site has fetched its fn pages (the site reads
             # them from DRAM at the launch: together the site took 43.1 us instead of 33.3, log g50m_lat_full)
-            delay = ROOT_PREFETCH_DELAY if root_prefetch_delay_us is None else int(root_prefetch_delay_us * 1350)
+            default = ROOT_PREFETCH_DELAY16 if wide else ROOT_PREFETCH_DELAY
+            delay = default if root_prefetch_delay_us is None else int(root_prefetch_delay_us * 1350)
             root_kwargs["router_prefetch_delay"] = delay
+        # 16 rows: the second site's cores leave the root's MoE placement (their working cores to idle ones)
+        self.site2_cores = []
+        if wide:
+            (ox, oy), per = SITE2["origin"], SITE2["per_row"]
+            self.site2_cores = [(ox + i % per, oy + i // per) for i in range(SITE2["num_cores"])]
+            root_kwargs["relocate"] = self._root_moves(root_gate_up, kwargs.get("down_per_bank", 4))
+        if other is not None and other.rows == rows:
+            root_kwargs["tensors_from"] = other.op_root
         self.op_root = moe.RoutedExperts(mesh_device, share, defines=defines, hub_tensors=root_tensors, **root_kwargs)
         self._adopt_root()
         hub = (self.op.hub.x, self.op.hub.y)
@@ -312,16 +421,22 @@ class MlpLayer:
                 self.topo,
                 hub,
                 SENDER,
-                REDUCE,
-                PAYLOAD,
+                self.reduce,
+                self.payload,
                 x=self.op.x,
-                root_reduce_cores=ROOT_REDUCE,
+                root_reduce_cores=self.root_reduce,
                 wait_limit=wait_limit,
                 timing=timing,
+                pair_sum=self.pair_sum,
             )
+        # (a caller's transport is this half's too: its reduce cores are read back, and its reduce cores' kind of
+        # sum is this half's choice: the model's MLP transport follows HY4_MLP_PAIR_SUM without an edit there)
+        self.t.pair_sum = self.pair_sum
+        self.reduce = [tuple(c) for c in self.t.reduce_cores((-1, -1))]
+        self.root_reduce = [tuple(c) for c in self.t.reduce_cores(self.topo.root)]
+        assert self.t.payload_bytes == self.payload, (self.t.payload_bytes, self.payload)
         self.cfg = IHCConfig(dim=HIDDEN)
         self.site = site if site is not None else IhcSite(mesh_device, self.cfg, f_dtype=ttnn.bfloat16, **SITE)
-        self._check_cores()
         given = site_tensors or {}
         self.xn = given["xn"] if "xn" in given else self.site.empty_rows(ttnn.bfloat16)
         self.y = given["y"] if "y" in given else self.site.empty_rows(ttnn.float32)
@@ -329,12 +444,34 @@ class MlpLayer:
         self.streams = (
             given["streams"] if "streams" in given else self.site.streams_to_device(torch.zeros(L.ROWS, 4, HIDDEN))
         )
+        self.site2 = self.site2_tensors = None
+        if wide:
+            # the second site (rows 8..15) and its rows; F [16, 6144] as [16, 32] tiles, a core's 1/16 on each core
+            # of the first site, in the reduce's order (2 site cores a reduce core, as at 8 rows)
+            self.site2 = site2 if site2 is not None else IhcSite(mesh_device, self.cfg, f_dtype=ttnn.bfloat16, **SITE2)
+            assert [(c.x, c.y) for c in self.site2.cores] == self.site2_cores, "the second site: SITE2's cores"
+            s2 = dict(site2_tensors or {})
+            for name, make in (
+                ("streams", lambda: self.site2.streams_to_device(torch.zeros(L.ROWS, 4, HIDDEN))),
+                ("y", lambda: self.site2.empty_rows(ttnn.float32)),
+                ("xn", lambda: self.site2.empty_rows(ttnn.bfloat16)),
+            ):
+                if name not in s2:
+                    s2[name] = make()
+            if self.out_split and "f" not in s2:
+                s2["f"] = self.site2.empty_rows(ttnn.bfloat16)
+            self.site2_tensors = s2
+            if not self.out_split:
+                cores = [(c.x, c.y) for c in self.site.cores]
+                self.f = f if f is not None else tp.core_buffer(mesh_device, cores, self.payload // len(cores))
+        self._check_cores()
         self.gamma = None
         self.table = None
         self.w_gate_up = self.w_down = None
         self._programs = {}
-        if self.row_mask and isinstance(self.op.rows, ttnn.Tensor):  # (a caller's own buffer: the caller writes it)
-            self.set_rows((1 << L.ROWS) - 1)
+        # (a caller's own buffer: the caller writes it; shared_with: the mask word is the other set's too, and stays)
+        if self.row_mask and isinstance(self.op.rows, ttnn.Tensor) and shared_with is None:
+            self.set_rows((1 << self.rows) - 1)
         ttnn.synchronize_device(mesh_device)
 
     # ------------------------------------------------------------------------------------------ construction
@@ -349,16 +486,44 @@ class MlpLayer:
         root.fin = cc(ROOT_FINISHERS)[: root.NF]
         root.r_cores = cc(ROOT_ROUTER)[: len(root.r_cores)]
 
+    def _root_moves(self, gate_up_per_bank, down_per_bank):
+        """16 rows, RoutedExperts(relocate=) of the root's instance: every core of the rectangular placement that is
+        a core of the second site leaves it; a working one goes to the idle core of its role (outside the site) whose
+        grid row is nearest (a DRAM read travels east along its bank's row, then south)."""
+        pl = moe.place_rect(self.mesh, gate_up_per_bank // 2, down_per_bank // 2)
+        site = set(self.site2_cores)
+        xy = lambda c: (c.x, c.y)
+        moves, taken = {}, set()
+        for kind, idle in ((0, pl.idle_gate_up), (1, pl.idle_down)):
+            spare = [xy(c) for c in idle if xy(c) not in site]
+            for c in idle:
+                if xy(c) in site:
+                    moves[xy(c)] = None
+            for b in sorted(pl.readers):
+                cores = pl.readers[b][:gate_up_per_bank] if kind == 0 else pl.readers[b][gate_up_per_bank:]
+                for c in cores:
+                    if xy(c) in site:
+                        left = [t for t in spare if t not in taken]
+                        assert left, f"the root has no idle core left for {xy(c)}"
+                        to = min(left, key=lambda t: (abs(t[1] - c.y), t[0]))
+                        taken.add(to)
+                        moves[xy(c)] = to
+        return moves
+
     def _check_cores(self):
         xy = lambda cores: {(c.x, c.y) for c in cores}
         hub = {(self.op.hub.x, self.op.hub.y)}
         self._role_cores = {
             id(op): (list(op.g_kernel_cores), list(op.d_kernel_cores)) for op in (self.op, self.op_root)
         }
+        # (fused/moe role_buffers) a chip's reduce cores and its sender are in none of its down rectangles
+        for op, reduce in ((self.op, self.reduce), (self.op_root, self.root_reduce)):
+            if getattr(op, "role_buffers", False):
+                assert not (xy(op.act_cores) & (set(reduce) | {SENDER})), "a reduce core in a down column"
         for name, op, coord, extra in (
             ("chip", self.op, None, {SENDER}),
-            ("head", self.op, "head", set(REDUCE) | {SENDER}),
-            ("root", self.op_root, "root", set(ROOT_REDUCE) | {SENDER} | xy(self.site.cores)),
+            ("head", self.op, "head", set(self.reduce) | {SENDER}),
+            ("root", self.op_root, "root", set(self.root_reduce) | {SENDER} | xy(self.site.cores) | set(self.site2_cores)),
         ):
             g, d = self._kernel_cores(op, head=coord is not None)
             # a head's reduce cores may take idle cores of the MoE roles (they run nothing there), never working ones
@@ -373,7 +538,7 @@ class MlpLayer:
         g, d = self._role_cores[id(op)]
         if not head:
             return g, d
-        taken = set(ROOT_REDUCE if op is self.op_root else REDUCE)
+        taken = set(self.root_reduce if op is self.op_root else self.reduce)
         keep = lambda cores: [c for c in cores if (c.x, c.y) not in taken]
         return keep(g), keep(d)
 
@@ -403,6 +568,10 @@ class MlpLayer:
         norms' weights too. With layer_args the object can be given one layer after another: ``layer_state()``
         returns what a later ``use(state)`` puts back before that layer's descriptors are built."""
         self.site_index = site_index
+        if self.rows != L.ROWS and table is None and gamma is not None:
+            # 16 rows: both sites take the norm's weight from the DRAM table (no L1 tensor per norm on either's cores)
+            table, gamma = self.site.site_table(sites, gammas=[gamma] * len(sites)), None
+        assert self.rows == L.ROWS or gamma is None, "16 rows: the norm's weight comes from the site table"
         self.table = table if table is not None else self.site.site_table(sites)
         self.gamma = self.site.gamma_to_device(gamma) if gamma is not None else None
         op = self.op
@@ -444,12 +613,18 @@ class MlpLayer:
         op.bias_values = self.op_root.bias_values = q.flatten().tolist()
 
     # ------------------------------------------------------------------------------------------ programs
-    def _norm_out(self):
+    def _norm_out(self, block=None):
+        """block (16 rows): the site of token rows 8 block .. 8 block + 7: both write their rows into the staging's
+        [16, 32] tiles and count their shards on site core 0 of block 0, which makes the broadcast's op ready."""
         root = self.site.cores[0]
         sender, staging, ready, bit = self.t.x_source_args()
+        blocks = {}
+        if block is not None:
+            blocks = dict(block=block, blocks=self.rows // L.ROWS, gather_core=self.t.noc_word((root.x, root.y)))
         return NormOut(
+            **blocks,
             gamma=self.gamma,
-            xn=self.xn,
+            xn=self.xn if not block else self.site2_tensors["xn"],
             sender=sender,
             staging=staging,
             ready=ready,
@@ -489,13 +664,46 @@ class MlpLayer:
         rt += [self.n_down(coord), op.out.buffer_address()] + t.feed_args(coord)
         hub.runtime_args[op.hub.x][op.hub.y] = rt
         if topo.is_head(coord):
-            targets = None
-            if root:
+            targets, f_address = None, self.f.buffer_address()
+            if root and self.out_split:
+                # F is two 8-row payloads: the first half of the reduce cores hold rows 0..7 (the first site's F
+                # rows, in its core order), the second half rows 8..15 (the second site's)
+                half = t.parts // 2
+                assert t.parts % 2 == 0
+                targets, f_address = [], []
+                for site, f in ((self.site, self.f), (self.site2, self.site2_tensors["f"])):
+                    cores = [(c.x, c.y) for c in site.cores]
+                    per = len(cores) // half
+                    assert per * half == len(cores)
+                    targets += [cores[k * per : (k + 1) * per] for k in range(half)]
+                    address = tp.address(f.tensor) + f.offset if hasattr(f, "offset") else f.buffer_address()
+                    f_address += [address] * half
+            elif root:
                 site = [(c.x, c.y) for c in self.site.cores]
                 per = len(site) // t.parts
                 targets = [site[k * per : (k + 1) * per] for k in range(t.parts)]
-            t.add_reduce(desc, coord, targets, self.f.buffer_address())
-        if root:
+            t.add_reduce(desc, coord, targets, f_address)
+        if root and self.rows != L.ROWS:
+            # 16 rows: two sites side by side, one per row block (as the attention half's P1 at 16 rows). The
+            # post-mix of a 16-row F (its [16, 32] tiles taken apart per block) is not built in fused/ihc_site.
+            assert not post or self.out_split, "16 rows, F as [16, 32] tiles: the leading post-mix is not built"
+            s2 = self.site2_tensors
+            for site, streams, y, f, block in (
+                (self.site, self.streams, self.y, self.f, 0),
+                (self.site2, s2["streams"], s2["y"], s2.get("f"), 1),
+            ):
+                s_io, s_desc = site.program(
+                    streams,
+                    f=f if post else None,
+                    params=SiteRef(self.table, self.site_index),
+                    y=y,
+                    norm_out=self._norm_out(block),
+                )
+                desc.kernels = list(desc.kernels) + list(s_desc.kernels)
+                desc.cbs = list(desc.cbs) + list(s_desc.cbs)
+                desc.semaphores = list(desc.semaphores) + list(s_desc.semaphores)
+                io = io + s_io
+        elif root:
             s_io, s_desc = self.site.program(
                 self.streams,
                 f=self.f if post else None,
@@ -554,6 +762,14 @@ class MlpLayer:
         does first. (io, MeshProgramDescriptor)."""
         if "post" not in self._programs:
             io, desc = self.site.program(self.streams, f=self.f)
+            if self.rows != L.ROWS:  # 16 rows (out_split): each site's post-mix of its own rows of F
+                assert self.out_split, "16 rows, F as [16, 32] tiles: the post-mix is not built"
+                s2 = self.site2_tensors
+                io2, desc2 = self.site2.program(s2["streams"], f=s2["f"])
+                desc.kernels = list(desc.kernels) + list(desc2.kernels)
+                desc.cbs = list(desc.cbs) + list(desc2.cbs)
+                desc.semaphores = list(desc.semaphores) + list(desc2.semaphores)
+                io = io + io2
             mesh_desc = ttnn.MeshProgramDescriptor()
             root = ttnn.MeshCoordinate(*self.topo.root)
             mesh_desc[ttnn.MeshCoordinateRange(root, root)] = desc
@@ -573,15 +789,23 @@ class MlpLayer:
         return ttnn.to_torch(ttnn.get_device_tensors(tensor)[self.topo.chip(self.topo.root)]).float()[0, 0]
 
     def set_streams(self, x):
-        """[8, 4, 6144] -> the root's streams (written to every chip: only the root's are used)."""
-        pages = ihc_layout.streams_to_pages(x).reshape(1, 1, 32, -1)
+        """[8, 4, 6144] -> the root's streams (written to every chip: only the root's are used). 16 rows
+        ([16, 4, 6144]): rows 8..15 to the second site's streams (a tensor of this object's own; a caller's range
+        of its arena is the caller's to write)."""
+        assert x.shape[0] == self.rows, tuple(x.shape)
+        pages = ihc_layout.streams_to_pages(x[: L.ROWS]).reshape(1, 1, 32, -1)
         ttnn.copy_host_to_device_tensor(replicated(self.mesh, pages, ttnn.float32, ttnn.TILE_LAYOUT), self.streams)
+        if self.rows != L.ROWS:
+            streams2 = self.site2_tensors["streams"]
+            assert isinstance(streams2, ttnn.Tensor), "the second site's streams are the caller's range: write it there"
+            pages = ihc_layout.streams_to_pages(x[L.ROWS :]).reshape(1, 1, 32, -1)
+            ttnn.copy_host_to_device_tensor(replicated(self.mesh, pages, ttnn.float32, ttnn.TILE_LAYOUT), streams2)
 
     def set_rows(self, mask):
         """moe_kwargs row_mask=True: the rows that decode in the next passes, bit r = row r, to every chip's hub (it
         stays until the next call; all rows at construction). A row whose bit is clear picks no experts and its row
         of F is zero."""
-        assert self.row_mask and 0 <= mask < 1 << L.ROWS, mask
+        assert self.row_mask and 0 <= mask < 1 << self.rows, mask
         assert isinstance(
             self.op.rows, ttnn.Tensor
         ), "the mask word is the caller's buffer (hub_tensors): write it there"
@@ -589,18 +813,44 @@ class MlpLayer:
         ttnn.copy_host_to_device_tensor(replicated(self.mesh, words, ttnn.uint32), self.op.rows)
 
     def set_f(self, f):
-        """[8, 6144] -> the site's F tensor (the output of the sublayer before, for program(post=True))."""
-        pages = ihc_layout.rows_to_pages(f).reshape(1, 1, 32, -1)
+        """[8, 6144] -> the site's F tensor (the output of the sublayer before, for program(post=True)). 16 rows
+        (out_split): rows 8..15 to the second site's (a tensor of this object's own)."""
+        assert f.shape[0] == self.rows and (self.rows == L.ROWS or self.out_split), tuple(f.shape)
+        pages = ihc_layout.rows_to_pages(f[: L.ROWS]).reshape(1, 1, 32, -1)
         ttnn.copy_host_to_device_tensor(replicated(self.mesh, pages, ttnn.bfloat16, ttnn.TILE_LAYOUT), self.f)
+        if self.rows != L.ROWS:
+            f2 = self.site2_tensors["f"]
+            assert isinstance(f2, ttnn.Tensor), "the second site's F is the caller's range: write it there"
+            pages = ihc_layout.rows_to_pages(f[L.ROWS :]).reshape(1, 1, 32, -1)
+            ttnn.copy_host_to_device_tensor(replicated(self.mesh, pages, ttnn.bfloat16, ttnn.TILE_LAYOUT), f2)
 
     def read_streams(self):
-        return ihc_layout.pages_to_streams(self._root_matrix(self.streams))
+        out = ihc_layout.pages_to_streams(self._root_matrix(self.streams))
+        if self.rows != L.ROWS:
+            out = torch.cat((out, ihc_layout.pages_to_streams(self._root_matrix(self.site2_tensors["streams"]))))
+        return out
 
     def read_root(self):
-        """What the root's site holds: y [8, 6144] fp32, 1 / RMS [8], x [8, 6144] (the BF16 it broadcast), F [8, 6144]."""
+        """What the root's site holds: y [8, 6144] fp32, 1 / RMS [8], x [8, 6144] (the BF16 it broadcast), F [8, 6144].
+        16 rows: y, 1 / RMS and x of both sites ([16, ..]) and F [16, 6144] from its [16, 32] tiles."""
         rows = lambda t: ihc_layout.pages_to_rows(self._root_matrix(t))
         stat = ihc_layout.stat_from_page(self._root_matrix(self.site.stat)[:, :32])
-        return {"y": rows(self.y), "inv_rms": stat, "x": rows(self.xn), "f": rows(self.f)}
+        if self.rows == L.ROWS:
+            return {"y": rows(self.y), "inv_rms": stat, "x": rows(self.xn), "f": rows(self.f)}
+        s2 = self.site2_tensors
+        stat2 = ihc_layout.stat_from_page(self._root_matrix(self.site2.stat)[:, :32])
+        if self.out_split:
+            f = torch.cat((rows(self.f), rows(s2["f"])))
+        else:
+            chip = self.topo.chip(self.topo.root)
+            f = ttnn.to_torch(ttnn.get_device_tensors(self.f)[chip]).float().reshape(L.K_TILES, -1)
+            f = L.from_row_tiles(f, self.rows)
+        return {
+            "y": torch.cat((rows(self.y), rows(s2["y"]))),
+            "inv_rms": torch.cat((stat, stat2)),
+            "x": torch.cat((rows(self.xn), rows(s2["xn"]))),
+            "f": f,
+        }
 
     def read_chip(self, coord):
         """A chip's hub buffers: x as it arrived [8, 6144], its partial output [8, 6144], the MoE piece's status
@@ -614,28 +864,30 @@ class MlpLayer:
                 .to(torch.int32)
                 .numpy()
                 .astype(np.uint32)
-                .reshape(gx * gy, ARENA_BYTES // 4)
+                .reshape(gx * gy, self._arena_bytes // 4)
                 .view(np.uint8)
             )
             hub = image[self.op.hub.y * gx + self.op.hub.x]
             bf16 = lambda raw: torch.from_numpy(np.frombuffer(raw.tobytes(), dtype=np.int16).copy()).view(
                 torch.bfloat16
             )
-            rows = lambda off: bf16(hub[off : off + PAYLOAD]).float().reshape(L.K_TILES, -1)
-            x_rows, out_rows = rows(ARENA_HUB_X), rows(ARENA_HUB_OUT)
+            rows = lambda off: bf16(hub[off : off + self.payload]).float().reshape(L.K_TILES, -1)
+            x_rows, out_rows = rows(self._arena_hub[0]), rows(self._arena_hub[1])
         else:
             x_rows, out_rows = dev(self.op.x).float(), dev(self.op.out).float()
         out = {
-            "x": L.from_row_tiles(x_rows),
-            "out": L.from_row_tiles(out_rows),
+            "x": L.from_row_tiles(x_rows, self.rows),
+            "out": self.op.out_rows(out_rows) if self.rows != L.ROWS else L.from_row_tiles(out_rows, self.rows),
             "status": [int(v) & 0xFFFFFFFF for v in dev(self.op.status).flatten().tolist()],
         }
         if self.dense:
             return out
-        picks = dev(self.op.picks).to(torch.int32) & 0xFFFF
+        # (shared_with: the buffers may be the larger set's; this set's rows and tiles are their first bytes)
+        picks = (dev(self.op.picks).to(torch.int32) & 0xFFFF)[: self.rows]
+        scores = dev(self.op.scores).float().flatten()[: self.op.router_cols * 32 * self.rows]
         return {
             **out,
-            "scores": L.from_row_tiles(dev(self.op.scores).float()),
+            "scores": L.from_row_tiles(scores.reshape(self.op.router_cols, 32 * self.rows), self.rows),
             "ids": picks[:, :8],
             "weights": picks[:, 8:].contiguous().to(torch.int16).view(torch.bfloat16).float(),
         }

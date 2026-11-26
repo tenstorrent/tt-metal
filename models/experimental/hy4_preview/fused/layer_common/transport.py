@@ -184,14 +184,18 @@ class Transport:
         x_address=None,
         served_word=None,
         parse_page=None,
+        pair_sum=False,
     ):
-        """arena: (tensor, {"staging": offset, "landing1": offset, "landing2": offset}): the staging and the two
+        """pair_sum: the reduce cores sum a landing's slots two at a time through the FPU (kernels/reduce_pairs.hpp)
+        instead of slot by slot in the SFPU: the same sum up to the order of its Float32 additions.
+        arena: (tensor, {"staging": offset, "landing1": offset, "landing2": offset}): the staging and the two
         landings are ranges of that L1 tensor (one over the whole worker grid, so that each core uses its copy for
         its own role and the address space taken is the largest role instead of the sum: layer_attn/PLAN.md section
         4) instead of tensors made here. x_address: the hub's x buffer as an L1 address on the hub core (a range of
         the caller's own tensor) instead of a tensor. served_word: the index of a transport word the chip's sender
         reports its served ops in (Sender(served=...); bit k = op k), or None: the sender as it always was."""
         self.served_word = served_word
+        self.pair_sum = bool(pair_sum)
         # parse_page: an L1 address on the sender core: the senders are built parse-only (Sender(parse_page=...)) and
         # send nothing; parsed[coord] is what each chip's page must hold after a run
         self.parse_page, self.parsed = parse_page, {}
@@ -373,7 +377,8 @@ class Transport:
 
     def add_reduce(self, desc, coord, f_targets=None, f_address=0):
         """Append the reduce cores' kernels and buffers of a head. The root's write F to ``f_targets``: per reduce
-        core the logical cores that take its part in equal pieces, at ``f_address`` on each."""
+        core the logical cores that take its part in equal pieces, at ``f_address`` on each (one address, or a list
+        with one per reduce core: parts that go to different buffers)."""
         coord = tuple(coord)
         topo = self.topo
         assert topo.is_head(coord)
@@ -419,7 +424,8 @@ class Transport:
                 targets = list(f_targets[k]) if f_targets else []
                 piece = self.part_bytes // len(targets) if targets else 0
                 assert not targets or piece * len(targets) == self.part_bytes
-                rt[x][y] = [len(targets), piece, f_address] + [self.noc_word(t) for t in targets]
+                address = f_address[k] if isinstance(f_address, (list, tuple)) else f_address
+                rt[x][y] = [len(targets), piece, address] + [self.noc_word(t) for t in targets]
             else:
                 rt[x][y] = [
                     self.noc_word(self.sender_core(coord)),
@@ -444,7 +450,7 @@ class Transport:
                 kernel_source=str(KERNEL_DIR / "reduce_sum.cpp"),
                 core_ranges=crs,
                 compile_time_args=ct,
-                defines=self.defines,
+                defines=self.defines + ([("HY4L_SUM_PAIRS", "1")] if self.pair_sum else []),
                 config=ttnn.ComputeConfigDescriptor(
                     math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True
                 ),

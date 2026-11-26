@@ -68,10 +68,20 @@ void kernel_main() {
 #else
     constexpr bool read_transposed = false;
 #endif
+#if ROWS == 16
+    // 16 token rows (program.py rows=16): x and the partial sums are [16, 32] tiles through hifi_mm16 (8 MVMULs per K
+    // tile, output tile and pass on the same weight tile; a whole 32-row DEST slot per output tile, no split
+    // accumulators, nothing to merge): one pass over the weights for the 16 rows.
+    constexpr auto dest_layout = CustomMmDestLayout::Dense;
+    constexpr uint32_t passes = HY4_FID_PASSES;
+    static_assert(!transpose, "hifi_mm16 has no transposed in1");
+    hifi_mm16_block_init<passes, HY4_FID_STEP, dest_layout>(cb_x, cb_w, cb_out, ct);
+#else
     constexpr auto dest_layout = CustomMmDestLayout::DefaultSplitAcc;
     constexpr uint32_t passes = HY4_FID_PASSES;
     hifi_mm_block_init<passes, HY4_FID_STEP, transpose, dest_layout>(cb_x, cb_w, cb_out, ct);
     hifi_mm_merge_init();
+#endif
 
     uint32_t n_items = 0;
     UNPACK(n_items = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
@@ -97,11 +107,15 @@ void kernel_main() {
             const uint32_t blk = b % item_blocks;  // a plain slot's second term covers the same K range again
             cb_wait_front(cb_w, kb * ct);
 #ifndef HY4_NO_MATH
+#if ROWS == 16
+            hifi_mm16_block<dest_layout, read_transposed>(cb_x, cb_w, k0 + blk * kb, 0, 0, kb, ct);
+#else
             hifi_mm_block<passes, dest_layout, false, read_transposed>(cb_x, cb_w, k0 + blk * kb, 0, 0, kb, ct);
+#endif
 #endif
             cb_pop_front(cb_w, kb * ct);
         }
-#ifndef HY4_NO_MATH
+#if !defined(HY4_NO_MATH) && ROWS != 16
         hifi_mm_merge<ct, dest_layout>();  // the FP32 partials go out as they are
 #endif
         tile_regs_commit();
