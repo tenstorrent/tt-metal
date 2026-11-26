@@ -465,6 +465,22 @@ def test_stack_level_build(mesh_device, monkeypatch):
         ids = [int(t) for t in torch.randint(0, 1000, (CHUNK + 600,), generator=torch.Generator().manual_seed(3))]
         got = [pf(0, 0, CHUNK, ids), pf(0, CHUNK, CHUNK + 600, ids)]
         logger.info(f"HY4_PE stack alone: two traced passes (4,096 and 600 tokens): {got}")
+        stage = "the caches read back"
+        host = bridge.read_host()
+        n = CHUNK + 600
+        for layer in range(LAYERS - 1, LAYERS + int(ENTRIES)):
+            r = host.latent(0, layer, n + 64)
+            k = host.index_key(0, layer, n + 64) if host.is_full(layer) else None
+            logger.info(
+                f"HY4_PE stack alone: layer slot {layer}{' (the level)' if layer == LAYERS else ''}: rows' RMS over the "
+                f"{n} positions written {float(r[:n].pow(2).mean().sqrt()):.4f}, rows that are all zero {int((r[:n].abs().sum(-1) == 0).sum())}; "
+                f"the 64 positions behind them: RMS {float(r[n:].pow(2).mean().sqrt()):.4f}"
+                + (
+                    ""
+                    if k is None
+                    else f"; its index keys' RMS {float(k[:n].pow(2).mean().sqrt()):.4f}, all-zero rows {int((k[:n].abs().sum(-1) == 0).sum())}"
+                )
+            )
     except BaseException as e:
         logger.info(f"HY4_PE stack alone: FAILED at stage '{stage}': {repr(e)[:800]}")
         raise
