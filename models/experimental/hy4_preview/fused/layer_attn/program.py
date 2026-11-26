@@ -817,6 +817,7 @@ class AttnLayer:
         # (the site fetches fn^T from the same DRAM banks first: with whole-stream rings the units' reads delayed the
         # site by 6.7 us; x reaches the root's pre hub about 50 us after the start, the stream of a unit takes
         # under 20). The environment's HY4_ATTN_ROOT_HOLD_US, else 26 with whole-stream rings and 0 without.
+        self.post_hold_us = float(os.environ.get("HY4_ATTN_POST_HOLD_US", "0"))
         self.root_hold_us = float(os.environ.get("HY4_ATTN_ROOT_HOLD_US", "26" if self.proj_ring == "all" else "0"))
         # act_unicast: the query group's nope units hand their tiles to their head's absorption units by unicasts
         # (fused/projections ProjProgram(act_unicast=True)) instead of four multicasts over the group's rectangle at
@@ -2220,6 +2221,10 @@ class AttnLayer:
                     ttnn.CBDescriptor(total_size=64, core_ranges=merge_set, format_descriptors=[fmt])
                 ]
         # the post group
+        # (post_hold_us: the post units' weight streams start this long after P2's start. They are 3.6 MB a chip, complete
+        # 12 us after the launch and are wanted about 80 us after it, while the row readers' reads of the same first
+        # microseconds are P2's critical path: tests/test_read_timeline.py. HY4_ATTN_POST_HOLD_US, default 0)
+        self.post.reader_hold_us = self.post_hold_us
         d, _ = self.post.descriptor()
         self._wrap_hub(
             self.post,

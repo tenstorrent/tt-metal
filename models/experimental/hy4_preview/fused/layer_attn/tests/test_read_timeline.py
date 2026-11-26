@@ -223,6 +223,7 @@ def boundary_rows(label, a, st, words1, mlp1, words2, mlp2, root):
 # environment assignments on top of the job's own ("base": none). Each is a model of its own (opened, fed, measured,
 # closed); its step's trace alone (20 replays, three times) is reported next to its tables, so that two variants are
 # a like-for-like pair of one sitting. Example: "base;HY4_ATTN_APPEND_KEEP=0".
+STAGGER = int(os.environ.get("HY4_RT_STAGGER", "0"))
 VARIANTS = [v for v in os.environ.get("HY4_RT_VARIANTS", "base").split(";") if v]
 
 
@@ -240,12 +241,21 @@ def test_read_timeline(monkeypatch, variant):
     text = [int(t) for t in TD.golden_of(3000)["input_ids"]]
     feed = FEED if not is_mock() else 2
     feeds = [text[37 * r :] for r in range(ROWS)]
-    label = f"read timeline [{TD.LAYERS} layers, {feed} positions fed{f', ring + {extra} B' if extra else ''}] <{variant}>"
+    label = f"read timeline [{TD.LAYERS} layers, {feed} positions fed{f' + {STAGGER} a row' if STAGGER else ''}{f', ring + {extra} B' if extra else ''}] <{variant}>"
     model = DM.DecodeModel.open(layers=TD.LAYERS, max_positions=16_384, check_every=0, mlp_split=TD.SPLIT)
     st, mesh = model.st, model.mesh
     try:
+        tok = lambda r, s: feeds[r][s % len(feeds[r])]  # (the text repeats past its end: only its length matters)
         for s in range(feed):
-            model.step([feeds[r][s] for r in range(ROWS)], [s] * ROWS)
+            model.step([tok(r, s) for r in range(ROWS)], [s] * ROWS)
+        # HY4_RT_STAGGER=n: row r is fed n * r positions more than row 0 (the rows below it idle meanwhile), so the
+        # measured pass has its 8 rows at 8 different positions: with n = 128 on 8 different owner chips, as 8
+        # conversations of different lengths have them (with every row at ONE position one chip owns all 8 new rows)
+        at = [feed] * ROWS
+        for r in range(1, ROWS if not is_mock() else 1):
+            for _ in range(STAGGER):
+                model.step([tok(q, at[q]) if q >= r else None for q in range(ROWS)], list(at))
+                at = [p + 1 if q >= r else p for q, p in enumerate(at)]
         if is_mock():
             logger.info(f"HY4_RT {label}: the timing build compiled and stepped on the mock")
             return
@@ -253,7 +263,7 @@ def test_read_timeline(monkeypatch, variant):
         logger.info(f"HY4_RT {label}: fed; status {status or 'at rest'}")
         assert not status, status
         root = st.topo.root
-        model._inputs([feeds[r][feed] for r in range(ROWS)], [feed] * ROWS)
+        model._inputs([tok(r, at[r]) for r in range(ROWS)], list(at))
         from models.experimental.hy4_preview.fused.model.tests.test_step_map import replays
 
         total = replays(mesh, model.trace_id)
