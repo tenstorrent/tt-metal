@@ -145,6 +145,16 @@ void kernel_main() {
         }
     };
 #else
+#ifdef SM_LAYER_PUSH
+    // SM_LAYER_PUSH (LayerIo(push=...); layer_attn AttnLayer(x4="push")): a partial of another head group is not
+    // read from here by the sender core's coordinator (a large NoC read comes back at about 16 KB/us per requesting
+    // processor; a write goes at 60): when this kernel's other work is done it waits (bounded) for its grant word
+    // (the address of the group's staging slot on the sender core, written by the coordinator once the group's 8
+    // partials are packed and a slot is free; bit 0 set: the group goes nowhere), writes its partial into the
+    // slot at user * partial bytes, takes the grant off and counts 0x100 in the group's word on the sender core.
+    bool push_due = false;
+    const uint32_t push_from = get_write_ptr(cb_final_ms);  // [max / sum tile | O tiles], one fixed address
+#endif
     // the final partial of (user `block`, this group) is packed: count it where it is merged or sent from
 #ifdef SM_LAYER_X4Q
     // SM_LAYER_X4Q (LayerIo(x4q=...); layer_attn AttnLayer(x4="quad")): the partial leaves this core as four PAIR
@@ -205,6 +215,9 @@ void kernel_main() {
                     get_common_arg_val<uint32_t>(TBL_L + 2),
                     l_cgroup + 4 * group),
                 1);
+#ifdef SM_LAYER_PUSH
+            push_due = true;
+#endif
         }
     };
 #endif
@@ -685,6 +698,28 @@ void kernel_main() {
     }
     noc_async_write_barrier();
     noc_async_atomic_barrier();
+#ifdef SM_LAYER_PUSH
+    if (push_due) {
+        constexpr uint32_t l_grant = get_named_compile_time_arg_val("l_grant");
+        volatile tt_l1_ptr uint32_t* grant = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(l_grant);
+        uint32_t slot = 0;
+        for (uint32_t i = 0; i < sm::WAIT_SPINS && slot == 0; ++i) {
+            invalidate_l1_cache();
+            slot = grant[0];
+        }
+        if (slot != 0) {
+            const uint32_t sx = get_common_arg_val<uint32_t>(TBL_L + 1);
+            const uint32_t sy = get_common_arg_val<uint32_t>(TBL_L + 2);
+            if ((slot & 1u) == 0) {
+                noc_async_write(push_from, get_noc_addr(sx, sy, slot + block * (ms_bytes + o_bytes)), ms_bytes + o_bytes);
+                noc_async_write_barrier();
+            }
+            noc_semaphore_inc(get_noc_addr(l_grant), 0u - slot);
+            noc_semaphore_inc(get_noc_addr(sx, sy, l_cgroup + 4 * group), 0x100u);
+            noc_async_atomic_barrier();
+        }
+    }
+#endif
     // global semaphores: zero again for the next launch (every partial that was due has arrived)
     for (uint32_t s = 0; s < sm::MERGE_STEPS; ++s) {
         noc_semaphore_set(sem[s], 0);

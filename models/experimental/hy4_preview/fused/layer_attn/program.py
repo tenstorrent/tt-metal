@@ -224,7 +224,7 @@ A_X4Q_LAND, A_X4Q_LOCAL = 0, 32_768  # (6, 0..3): a landing; a final core's loca
 X4Q_SLOTS_A, X4Q_SLOTS_B = 5, 4
 assert X4Q_SLOTS_A * X4Q_PIECE <= A_COL and A_COL + (X4Q_SLOTS_B + 8) * X4Q_PIECE == ARENA_BYTES
 assert A_X4Q_PIECES + 4 * X4Q_PIECE == A_X4Q_COL
-COL2_USERS = int(os.environ.get("HY4_ATTN_COL2_USERS", "2"))  # x4="col2": the partials a hand-over of a column op
+COL2_USERS = int(os.environ.get("HY4_ATTN_COL2_USERS", "4"))  # x4="col2": the partials a hand-over of a column op
 assert COL2_USERS in (1, 2, 4, 8)
 X4Q_STEPS = [0, 1, -1, 2, -2, 3, -3, 4]  # the order of the groups, as mesh rows from the chip's own
 X4Q_PARTS = int(os.environ.get("HY4_ATTN_X4Q_PARTS", "2"))  # hand-overs a piece: 2 = one fabric packet (a partial) each
@@ -661,7 +661,7 @@ class AttnLayer:
         import os as _os
 
         self.x4 = x4 or _os.environ.get("HY4_ATTN_X4", "col")
-        assert self.x4 in ("col", "col2", "quad"), self.x4
+        assert self.x4 in ("col", "col2", "push", "quad"), self.x4
         if rows != L.ROWS or virtual is not None:
             self.x4 = "col"
         if host is None:
@@ -890,7 +890,7 @@ class AttnLayer:
         self.lane_fold = bool(lane_fold) and rows == L.ROWS
         self.col_order = col_order or _os.environ.get("HY4_ATTN_COL_ORDER", "index")
         assert self.col_order in ("index", "rot", "alt"), self.col_order
-        if self.x4 == "col2":  # (two lanes: the nearest partner on each side first, so every chip ends together)
+        if self.x4 in ("col2", "push"):  # (two lanes: the nearest partner on each side first, so every chip ends together)
             self.col_order = "alt"
         self._check_cores()
         self._programs = {}
@@ -1851,7 +1851,8 @@ class AttnLayer:
         # partials per attention core; X4, the merges and ctx run sub-pass by sub-pass (the 16-row kernels and the
         # sender's hand-over words); post and X5 take [16, 32] tiles once
         lay, r16 = self.lay, self.rows != L.ROWS
-        quad, col2 = self.x4 == "quad", self.x4 == "col2"
+        # ("push": col2 with the staging slots written by the attention cores instead of read by the coordinator)
+        quad, col2, push = self.x4 == "quad", self.x4 in ("col2", "push"), self.x4 == "push"
         has_opp = quad and self.x4q_partners(coord)[2] is not None
 
         # sparse attention: queries from the landings, partials at a fixed address
@@ -1871,6 +1872,8 @@ class AttnLayer:
             stamps=t.word_address(tp.W_STAMP) if self.timing else None,
             early=self.early_q,
             x4q=(c, [self.at(A_X4Q_PIECES + k * X4Q_PIECE) for k in range(4)]) if self.x4 == "quad" else None,
+            # (the grant word: an attention core's word 7, which has no other use there)
+            push=self.aword(W_COLMASK) if push and stage == "all" else None,
         )
         d = sm.attend_program(self.kv, self.sel, self.q, self.out, self.cache_layer, layer_io=lio, chip=chip)
         desc.kernels = list(desc.kernels) + list(d.kernels)
@@ -2004,9 +2007,11 @@ class AttnLayer:
                     + [self.col2_lanes[coord].get(g, 0) for g in range(8)]
                     + [att(u, 0) for u in range(L.ROWS)]
                     + sequence
+                    + [self.aword(W_COLMASK)]
                 )
                 coord_kernel = "attn_coord2.cpp"
                 coord_defines = [("COORD2_WAIT_LIMIT", f"{max(self.wait_limit // 10, 1000)}u")]
+                coord_defines += [("COORD2_PUSH", "1")] if push else []
             desc.kernels = list(desc.kernels) + [
                 self._dm(coord_kernel, tp.core_set([SENDER]), rt, b1, ttnn.NOC.NOC_1, defines=coord_defines)
             ]

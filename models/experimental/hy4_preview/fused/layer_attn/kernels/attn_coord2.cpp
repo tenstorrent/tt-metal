@@ -25,7 +25,8 @@
 // ready word address, hand-over table address, row op (0xFFFF: none), partials a hand-over, the three slots' offsets
 // from the staging address, the core to tell (NoC x | y << 16; 0xFFFFFFFF: none) and its word's address, then per
 // group 0..7 its op (0xFFFF: none), per group its lane (0 / 1), per S-block 0..7 the NoC x | y << 16 of its
-// attention core of group 0 (group g is at x + g % 4, y + g / 4), then the 7 other groups in the order they go.
+// attention core of group 0 (group g is at x + g % 4, y + g / 4), then the 7 other groups in the order they go,
+// then (COORD2_PUSH) the address of the attention cores' grant word.
 
 #include <cstdint>
 
@@ -76,6 +77,17 @@ void kernel_main() {
     bool open[LANES] = {false, false};  // a hand-over of the lane is with the sender
     Group pulled[LANES] = {{IDLE, 0}, {IDLE, 0}};  // pulled ahead, waits for the lane
     Group flying[LANES] = {{IDLE, 0}, {IDLE, 0}};  // its pull is on the NoC
+    [[maybe_unused]] uint32_t flying_group[LANES] = {0, 0};
+    [[maybe_unused]] uint32_t nowhere = 0;  // groups without a destination whose attention cores have been told
+    // the grant: `value` into the grant word of the 8 attention cores of group g
+    [[maybe_unused]] auto grant = [&](uint32_t g, uint32_t value) {
+        const uint32_t word = get_arg_val<uint32_t>(ORDER + GROUPS - 1);
+        for (uint32_t u = 0; u < USERS; ++u) {
+            const uint32_t a0 = get_arg_val<uint32_t>(BLOCKS + u);
+            noc_semaphore_inc(get_noc_addr((a0 & 0xFFFF) + g % 4, (a0 >> 16) + g / 4, word), value);
+        }
+        noc_async_atomic_barrier();
+    };
     uint32_t free_slots = (1u << SLOTS) - 1u;
     uint32_t taken = 1u << own;  // groups whose count has been taken (the own group's is not this core's)
     uint32_t closed = 0;
@@ -116,6 +128,7 @@ void kernel_main() {
             told = true;
             progress = true;
         }
+#ifndef COORD2_PUSH
         // groups without a destination: their counts are taken as they come (the words are at rest afterwards)
         for (uint32_t g = 0; g < GROUPS; ++g) {
             if (((taken >> g) & 1u) == 0 && get_arg_val<uint32_t>(OPS + g) == NONE &&
@@ -125,6 +138,38 @@ void kernel_main() {
                 progress = true;
             }
         }
+#endif
+#ifdef COORD2_PUSH
+        // COORD2_PUSH (AttnLayer(x4="push")): nothing is read here. A group whose 8 partials are packed (the low
+        // byte of its count) and that has a free slot is GRANTED the slot: the slot's address goes into the grant
+        // word of its 8 attention cores (the argument behind the order), each writes its partial into the slot and
+        // counts 0x100; at 8 of those the group is in the slot. A group without a destination is granted "nowhere"
+        // (1), so that its attention cores end.
+        for (uint32_t g = 0; g < GROUPS; ++g) {
+            if (((taken >> g) & 1u) != 0 || get_arg_val<uint32_t>(OPS + g) != NONE) {
+                continue;
+            }
+            const uint32_t count = hy4a::word(hy4a::C_GROUP + g)[0];
+            if (((nowhere >> g) & 1u) == 0 && (count & 0xFFu) >= USERS) {
+                grant(g, 1u);
+                nowhere |= 1u << g;
+                progress = true;
+            } else if ((count >> 8) >= USERS) {
+                hy4a::take_word(hy4a::C_GROUP + g, USERS * 0x101u);
+                taken |= 1u << g;
+                progress = true;
+            }
+        }
+        for (uint32_t lane = 0; lane < LANES; ++lane) {
+            if (flying[lane].op != IDLE && (hy4a::word(hy4a::C_GROUP + flying_group[lane])[0] >> 8) >= USERS) {
+                hy4a::take_word(hy4a::C_GROUP + flying_group[lane], USERS * 0x101u);
+                taken |= 1u << flying_group[lane];
+                pulled[lane] = flying[lane];
+                flying[lane].op = IDLE;
+                progress = true;
+            }
+        }
+#else
         // pulls that have landed
         if ((flying[0].op != IDLE || flying[1].op != IDLE) && ncrisc_noc_reads_flushed(noc_index)) {
             for (uint32_t lane = 0; lane < LANES; ++lane) {
@@ -135,6 +180,7 @@ void kernel_main() {
             }
             progress = true;
         }
+#endif
         for (uint32_t lane = 0; lane < LANES; ++lane) {
             // the lane's pulled group becomes the one it sends
             if (sending[lane].op == IDLE && pulled[lane].op != IDLE) {
@@ -162,7 +208,11 @@ void kernel_main() {
         }
         // the next pulls, when none is on the NoC: a lane's next group, once its partials are all packed, into a
         // free slot (a lane that has nothing to send goes first; the other pulls ahead)
+#ifdef COORD2_PUSH
+        {
+#else
         if (flying[0].op == IDLE && flying[1].op == IDLE) {
+#endif
             for (uint32_t turn = 0; turn < 2 * LANES; ++turn) {
                 const uint32_t lane = turn % LANES;
                 const bool idle = sending[lane].op == IDLE;
@@ -171,14 +221,18 @@ void kernel_main() {
                     continue;
                 }
                 const uint32_t g = lane_groups[lane][lane_next[lane]];
-                if (hy4a::word(hy4a::C_GROUP + g)[0] < USERS) {
+                if ((hy4a::word(hy4a::C_GROUP + g)[0] & 0xFFu) < USERS) {
                     continue;
                 }
-                hy4a::take_word(hy4a::C_GROUP + g, USERS);
-                taken |= 1u << g;
                 const uint32_t slot = __builtin_ctz(free_slots);
                 free_slots &= ~(1u << slot);
                 const uint32_t dst = staging + get_arg_val<uint32_t>(SLOT + slot);
+#ifdef COORD2_PUSH
+                grant(g, dst);
+                flying_group[lane] = g;
+#else
+                hy4a::take_word(hy4a::C_GROUP + g, USERS);
+                taken |= 1u << g;
                 for (uint32_t u = 0; u < USERS; ++u) {
                     const uint32_t a0 = get_arg_val<uint32_t>(BLOCKS + u);
                     noc_async_read(
@@ -186,6 +240,7 @@ void kernel_main() {
                         dst + u * part_bytes,
                         part_bytes);
                 }
+#endif
                 flying[lane] = {get_arg_val<uint32_t>(OPS + g), slot};
                 ++lane_next[lane];
                 progress = true;

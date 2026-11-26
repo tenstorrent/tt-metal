@@ -145,7 +145,12 @@ class LayerIo:
         stamps=None,
         early=False,
         x4q=None,
+        push=None,
     ):
+        # push: the L1 address (the same on every attention core) of a persistent word, or None. With it a partial
+        # of another head group is written into the sender core's staging slot by the attention core itself, when
+        # that word (the grant) holds the slot's address (kernels/sm_attn_io.cpp SM_LAYER_PUSH)
+        self.push = None if push is None else int(push)
         # x4q: (the chip's mesh column, the four piece addresses on a group's core [own, east, opposite, west]) or
         # None. With it an attention core does not leave its partial to be pulled whole: it writes it as four pair
         # pieces to its group's core and counts there and on the sender core (kernels/sm_attn_io.cpp SM_LAYER_X4Q)
@@ -553,6 +558,7 @@ class SparseMla:
                 ("l_local", layer_io.local_word),
                 ("l_cgroup", layer_io.group_words),
                 ("tbl_layer", 3 + len(self.coords)),
+                ("l_grant", layer_io.push or 0),
             ]
         # Partials an attention core may hold before they are sent or merged: one per user. The layer form with 16
         # rows sizes the two buffers by what can be due on one S-block (its L1 is short): a partial is SENT for a
@@ -603,6 +609,9 @@ class SparseMla:
             io_rt += [layer_io.own_group, sender.x, sender.y]
             for core in layer_io.merge_cores:
                 io_rt += [noc(core).x, noc(core).y]
+            if layer_io.push is not None:
+                assert not layer_rows and layer_io.x4q is None, "the pushed partials: 8 token rows, whole partials"
+                io_defines += [("SM_LAYER_PUSH", "1")]
             if layer_io.x4q is not None:
                 assert not layer_rows and len(layer_io.merge_cores) == cfg.groups, "the pair pieces: 8 token rows"
                 io_defines += [("SM_LAYER_X4Q", "1")]
