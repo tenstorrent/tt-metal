@@ -6,10 +6,19 @@
     EndsIn    (root chip only, before layer 0's P1) token ids -> their embedding rows as the iHC site's F tensor, the
               streams zeroed, the coefficient page "post = 1": P1(post=True) of layer 0 then leaves the 4 streams
               equal to the embedding row. kernels/ends_in.cpp on the root's site cores; data movement only.
+              rows=16 (a Stack(rows16=True)): the same on both sites of the root, rows 0..7 on the first, rows
+              8..15 on the second (the 16-row layout's second site, its F rows the 16-row MLP program's).
 
 Token ids live in DRAM (L1 does not survive a prefill pass): 16 uint32 per tensor, words 0..7 the 8 rows. A launch
 names the tensor it reads (``ids``) and a second one of forced ids (``force``: word r = id | 1 << 31 takes row r's
 token from the host instead of the fed-back one; 0: not forced).
+
+    StepInputs  (every chip, in the IN program: EndsIn.program(step=)) the rows' positions, the scan's contexts and
+              the RoPE tiles of the pass, made on the chip from one DRAM page it keeps and advances itself and a
+              RoPE table in DRAM: what AttnLayer.set_positions, AttnLayer.set_rope and Scan.set_contexts wrote from
+              the host before every pass. kernels/step_in.cpp on the query hub core; data movement only.
+    StepFeed  the host's side of a pass that takes its ids from the HEAD of the pass before and its positions from
+              the chips' pages: what is written when (nothing in a free-running pass).
 """
 
 from __future__ import annotations
@@ -60,20 +69,32 @@ def write_ids(tensor, ids, forced=False, vocab=None):
     ttnn.copy_host_to_device_tensor(ttnn.from_torch(words, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT), tensor)
 
 
-def read_ids(tensor, chip=0):
+def read_ids(tensor, chip=0, rows=ROWS):
     words = ttnn.to_torch(ttnn.get_device_tensors(tensor)[chip]).to(torch.int64).flatten() & 0xFFFFFFFF
-    return [int(v) for v in words[:ROWS]]
+    return [int(v) for v in words[:rows]]
+
+
+def _address(t) -> int:
+    """The L1 address of a site tensor on a site core: a tensor's, or a View's (a range of another tensor)."""
+    return t.tensor.buffer_address() + t.offset if hasattr(t, "offset") else t.buffer_address()
 
 
 class EndsIn:
     """``stack``: the Stack whose site this writes (its F, streams and coefficient page). ``table``: the embedding
     table [vocab, hidden], BF16 values (a torch tensor; any float dtype), or a device tensor made by ``table_tensor``.
+    ``rows``: 8, or 16 on a Stack(rows16=True) with a MoE layer (the 16-row sets' two sites).
     """
 
-    def __init__(self, stack, table):
+    def __init__(self, stack, table, rows=ROWS):
         self.st, self.mesh = stack, stack.mesh
         site = stack.site
         self.site = site
+        self.rows = int(rows)
+        assert self.rows in (ROWS, 2 * ROWS)
+        if self.rows != ROWS:
+            assert stack.rows16 and stack.mlp16 is not None, "16 rows: a Stack(rows16=True) with a MoE layer"
+            site2 = stack.a16.site2
+            assert (site2.K, site2.C, site2.px, site2.lanes) == (site.K, site.C, site.px, site.lanes)
         K, C = site.K, site.C
         assert K % 2 == 0 and (K // 2) % ROWS == 0, f"{K} site cores: each half must hold the 8 token rows"
         self.tiles = C // 32 // K  # 32-column tiles of an F shard
@@ -123,59 +144,353 @@ class EndsIn:
             out.append((k % ROWS, other * self.tiles * 2 * PIECE, list(range(other, other + self.half))))
         return out
 
-    def program(self, ids, force=None):
-        """(io tensors, MeshProgramDescriptor): the root alone. ids / force: id tensors (id_tensor)."""
+    def sites(self):
+        """[(IhcSite, its streams, coefficient page and F rows (tensors or Views), its first token row)]: the root's
+        site; at 16 rows also the second one, whose F rows are the 16-row MLP program's."""
+        st = self.st
+        out = [(self.site, st.a.streams, self.site.coef, st.a.f, 0)]
+        if self.rows != ROWS:
+            a16, m16 = st.a16, st.mlp16
+            assert st.a.f is a16.site_f and m16.f is a16.site_f, "the first site's F rows: one tensor for both sets"
+            out.append((a16.site2, a16.site2_views["x"], a16.site2.coef, m16.site2_tensors["f"], ROWS))
+        return out
+
+    def program(self, ids, force=None, step=None):
+        """(io tensors, MeshProgramDescriptor): the root alone. ids / force: id tensors (id_tensor).
+        step: a StepInputs: the program then covers every chip of it: its kernel on each (the pass's positions,
+        contexts and RoPE tiles from the chip's page), beside the gather on the root."""
         site, st = self.site, self.st
         force = force if force is not None else self.no_force
-        streams, coef, f = st.a.streams, site.coef, st.a.f
         ct = list(ttnn.TensorAccessorArgs(self.table).get_compile_time_args())
         ct += list(ttnn.TensorAccessorArgs(ids).get_compile_time_args())
         ct += list(ttnn.TensorAccessorArgs(self.consts).get_compile_time_args())
         ct += [CB_SCRATCH, site.px, self.slice, self.half, self.tiles, self.row_bytes, self.vocab]
+        desc = ttnn.ProgramDescriptor(kernels=[], semaphores=[], cbs=[])
+        io = [self.table, ids, force, self.consts]
+        for one, streams, coef, f, row0 in self.sites():
+            rt = ttnn.RuntimeArgs()
+            xy = [n.x | (n.y << 16) for n in one.noc]
+            for k, (core, (row, offset, peers)) in enumerate(zip(one.cores, self.assignment())):
+                rt[core.x][core.y] = [
+                    row,
+                    offset,
+                    self.table.buffer_address(),
+                    ids.buffer_address(),
+                    force.buffer_address(),
+                    self.consts.buffer_address(),
+                    _address(streams),
+                    _address(coef),
+                    _address(f),
+                ] + [xy[p] for p in peers]
+            kernel = ttnn.KernelDescriptor(
+                kernel_source=str(KERNEL_DIR / "ends_in.cpp"),
+                core_ranges=one.grid,
+                compile_time_args=ct,
+                runtime_args=rt,
+                # (the second site's cores take the ids of token rows 8..15)
+                defines=[("HY4_IN_ROW0", str(row0))] if row0 else [],
+                config=ttnn.DataMovementConfigDescriptor(
+                    processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0
+                ),
+            )
+            scratch = ttnn.CBDescriptor(
+                total_size=64 + 2 * 4 * ID_WORDS + self.slice,
+                core_ranges=one.grid,
+                format_descriptors=[
+                    ttnn.CBFormatDescriptor(
+                        buffer_index=CB_SCRATCH, data_format=ttnn.uint32, page_size=64 + 2 * 4 * ID_WORDS + self.slice
+                    )
+                ],
+            )
+            desc.kernels = list(desc.kernels) + [kernel]
+            desc.cbs = list(desc.cbs) + [scratch]
+            # (a View's tensor is one chip's shard of a mesh tensor: the mesh tensor is the program's io tensor)
+            io += [t.io if hasattr(t, "offset") else t for t in (streams, coef, f)]
+        io = [t for n, t in enumerate(io) if isinstance(t, ttnn.Tensor) and not any(t is u for u in io[:n])]
+        mesh_desc = ttnn.MeshProgramDescriptor()
+        if step is None:
+            root = ttnn.MeshCoordinate(*st.topo.root)
+            mesh_desc[ttnn.MeshCoordinateRange(root, root)] = desc
+            return io, mesh_desc
+        root = tuple(st.topo.root)
+        assert root in step.chips and tuple(step.core) not in {(c.x, c.y) for c in site.cores}
+        for coord in step.chips:
+            chip = desc if coord == root else ttnn.ProgramDescriptor(kernels=[], semaphores=[], cbs=[])
+            step.append_to(chip, coord)
+            mesh_desc[ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(*coord), ttnn.MeshCoordinate(*coord))] = chip
+        return io + step.io(), mesh_desc
+
+    def launch(self, ids, force=None, step=None):
+        io, desc = self.program(ids, force, step)
+        (ttnn.experimental.prepare_generic_op if tp.is_mock() else ttnn.generic_op)(io, desc)
+
+    def host_f(self, table: torch.Tensor, tokens) -> torch.Tensor:
+        """What F must hold after a launch: the rows of ``tokens`` [rows, hidden] (BF16 values as fp32)."""
+        return table[torch.as_tensor(list(tokens), dtype=torch.long)].float()
+
+
+# ---------------------------------------------------------------------------------------------- STEP INPUTS
+IDLE = 0xFFFFFFFF  # an idle row's position
+IDLE_FROM = 1 << 27  # (the appends and kernels/step_in.cpp: a position from here on is an idle row)
+PAGE_WORDS = 48  # the step page: 16 positions, 16 increments, the pass counter, 15 spare words
+W_STEP, W_PASSES = 16, 32
+ROPE_PAIRS = 32
+CB_STEP = 1
+
+
+def rope_table_host(positions: int, acfg=None) -> torch.Tensor:
+    """[positions, 64] fp32: per position the 32 pairs' cos, then their sin: the values AttnLayer.set_rope gets from
+    the host per pass (reference/attention.py rope_cos_sin through tt/frames.py rope_tables), one of each pair."""
+    from models.experimental.hy4_preview.reference.attention import AttentionConfig, rope_cos_sin
+    from models.experimental.hy4_preview.tt import frames
+
+    cos, sin = rope_cos_sin(torch.arange(int(positions)), acfg or AttentionConfig())
+    cos, sin = frames.rope_tables(cos, sin)
+    assert cos.shape[1] == 2 * ROPE_PAIRS
+    assert bool((cos[:, 0::2] == cos[:, 1::2]).all() and (sin[:, 0::2] == sin[:, 1::2]).all())
+    return torch.cat((cos[:, 0::2], sin[:, 0::2]), dim=1).contiguous()
+
+
+def rope_table(mesh_device, positions: int, acfg=None):
+    """The RoPE table of ``positions`` positions on every chip: BF16 row-major in DRAM, one 128-byte page a position
+    (ttnn's own fp32 -> BF16 conversion: the one the per-pass host write went through)."""
+    return ttnn.from_torch(
+        rope_table_host(positions, acfg),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=mesh_device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+
+
+class StepInputs:
+    """The chips' step pages, the RoPE table and the kernel that makes a pass's per-row inputs from them
+    (kernels/step_in.cpp; the module docstring).
+
+    ``targets``: the tensors the kernel writes, as the pieces made them: {"rope": the query hub's row tiles (L1 on
+    ``core``), "positions": the appends' positions (DRAM, 16 uint32), "cs": the append's cos / sin tiles (DRAM; None:
+    no append), "step": the scan's step tensor (DRAM, a 128-byte page a user; None: no scan)}.
+    ``positions``: positions in the RoPE table (a row's position is below it). ``rows``: 8 | 16 token rows.
+    ``users``: the scan's users (default: 8 with a step tensor). ``chips``: the coordinates that get the kernel."""
+
+    def __init__(self, mesh_device, core, targets, positions, rows=ROWS, users=None, chips=None, table=None):
+        self.mesh, self.core, self.rows = mesh_device, tuple(core), int(rows)
+        assert self.rows in (ROWS, 2 * ROWS)
+        self.rope, self.positions = targets["rope"], targets["positions"]
+        self.cs, self.step = targets.get("cs"), targets.get("step")
+        self.users = int(users if users is not None else (ROWS if self.step is not None else 0))
+        assert self.users <= self.rows and (self.step is not None or self.users == 0)
+        self.table_positions = int(positions)
+        self.chips = [tuple(c) for c in (chips or self._all_chips())]
+        self.table = table if table is not None else rope_table(mesh_device, self.table_positions)
+        assert tuple(self.table.shape)[-2:] == (self.table_positions, 2 * ROPE_PAIRS), tuple(self.table.shape)
+        self.page = ttnn.from_torch(
+            torch.zeros(1, 1, 1, PAGE_WORDS, dtype=torch.int32),
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=mesh_device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        self.held = None  # what the chips' pages hold as the next pass's positions (None: not written yet)
+        self.steps = [1] * self.rows
+        self.passes = 0
+
+    @classmethod
+    def of_stack(cls, stack, positions, attn=None, **kwargs):
+        """For a Stack's attention set (default its 8-row one, whose RoPE tiles, cos / sin tiles and positions the
+        full-indexer set shares) and its scan."""
+        from models.experimental.hy4_preview.fused.layer_attn import program as A
+
+        a = attn if attn is not None else stack.a
+        assert a.positions is not None, "the per-row inputs are the appends': AttnLayer(append=...)"
+        scan = stack.scan if a.rows == ROWS else None  # (the selection chain has 8 users)
+        targets = dict(rope=a.rope, positions=a.positions, cs=a.cs, step=None if scan is None else scan.step)
+        return cls(stack.mesh, A.QUERY_HUB, targets, positions, rows=a.rows, chips=list(stack.topo.chips), **kwargs)
+
+    # ------------------------------------------------------------------------------------------ the program
+    def scratch_bytes(self) -> int:
+        return 64 + 2 * 4 * PAGE_WORDS + self.rows * (64 + 128 + 8 * 32)
+
+    def _all_chips(self):
+        shape = tuple(self.mesh.shape)
+        return [(r, c) for r in range(shape[0]) for c in range(shape[1])]
+
+    def append_to(self, desc, coord):
+        """The kernel and its scratch buffer on ``core`` of the chip at ``coord``, into its ProgramDescriptor."""
+        chip = self._all_chips().index(tuple(coord))
+        dev = lambda t: 0 if t is None else ttnn.get_device_tensors(t)[chip].buffer_address()
+        for t in (self.page, self.positions, self.cs, self.step, self.table):
+            assert t is None or dev(t) % 64 == 0, "DRAM reads and writes on whole 64-byte words"
+        assert dev(self.rope) % 16 == 0
+        x, y = self.core
         rt = ttnn.RuntimeArgs()
-        xy = [n.x | (n.y << 16) for n in site.noc]
-        for k, (core, (row, offset, peers)) in enumerate(zip(site.cores, self.assignment())):
-            rt[core.x][core.y] = [
-                row,
-                offset,
-                self.table.buffer_address(),
-                ids.buffer_address(),
-                force.buffer_address(),
-                self.consts.buffer_address(),
-                streams.buffer_address(),
-                coef.buffer_address(),
-                f.buffer_address(),
-            ] + [xy[p] for p in peers]
+        rt[x][y] = [dev(self.page), dev(self.positions), dev(self.cs), dev(self.step), dev(self.rope), dev(self.table)]
+        cores = tp.core_set([self.core])
         kernel = ttnn.KernelDescriptor(
-            kernel_source=str(KERNEL_DIR / "ends_in.cpp"),
-            core_ranges=site.grid,
-            compile_time_args=ct,
+            kernel_source=str(KERNEL_DIR / "step_in.cpp"),
+            core_ranges=cores,
+            compile_time_args=[CB_STEP, self.rows, self.users, self.table_positions],
             runtime_args=rt,
             defines=[],
             config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0),
         )
+        size = self.scratch_bytes()
         scratch = ttnn.CBDescriptor(
-            total_size=64 + 2 * 4 * ID_WORDS + self.slice,
-            core_ranges=site.grid,
-            format_descriptors=[
-                ttnn.CBFormatDescriptor(
-                    buffer_index=CB_SCRATCH, data_format=ttnn.uint32, page_size=64 + 2 * 4 * ID_WORDS + self.slice
-                )
-            ],
+            total_size=size,
+            core_ranges=cores,
+            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=CB_STEP, data_format=ttnn.uint32, page_size=size)],
         )
-        desc = ttnn.ProgramDescriptor(kernels=[kernel], semaphores=[], cbs=[scratch])
-        mesh_desc = ttnn.MeshProgramDescriptor()
-        root = ttnn.MeshCoordinate(*st.topo.root)
-        mesh_desc[ttnn.MeshCoordinateRange(root, root)] = desc
-        return [self.table, ids, force, self.consts, streams, coef, f], mesh_desc
+        desc.kernels = list(desc.kernels) + [kernel]
+        desc.cbs = list(desc.cbs) + [scratch]
+        return desc
 
-    def launch(self, ids, force=None):
-        io, desc = self.program(ids, force)
+    def io(self):
+        return [t for t in (self.table, self.page, self.positions, self.cs, self.step, self.rope) if t is not None]
+
+    def program(self):
+        """(io tensors, MeshProgramDescriptor) of the kernel alone on its chips (bring-up; in a step it is part of
+        the IN program: EndsIn.program(step=))."""
+        mesh_desc = ttnn.MeshProgramDescriptor()
+        for coord in self.chips:
+            desc = self.append_to(ttnn.ProgramDescriptor(kernels=[], semaphores=[], cbs=[]), coord)
+            mesh_desc[ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(*coord), ttnn.MeshCoordinate(*coord))] = desc
+        return self.io(), mesh_desc
+
+    def launch(self):
+        io, desc = self.program()
         (ttnn.experimental.prepare_generic_op if tp.is_mock() else ttnn.generic_op)(io, desc)
 
-    def host_f(self, table: torch.Tensor, tokens) -> torch.Tensor:
-        """What F must hold after a launch: the rows of ``tokens`` [8, hidden] (BF16 values as fp32)."""
-        return table[torch.as_tensor(list(tokens), dtype=torch.long)].float()
+    # ------------------------------------------------------------------------------------------ host side
+    def page_words(self, positions, steps=None, passes=0) -> torch.Tensor:
+        """The page as the host writes it: positions[r] None / IDLE: an idle row. Rows the pass does not have are 0
+        at 8 rows and idle at 16 (AttnLayer.set_positions)."""
+        words = torch.zeros(PAGE_WORDS, dtype=torch.int64)
+        if self.rows != ROWS:
+            words[:16] = IDLE
+        for r, p in enumerate(positions):
+            words[r] = IDLE if p is None else int(p) & 0xFFFFFFFF
+        for r, v in enumerate(steps if steps is not None else self.steps):
+            words[W_STEP + r] = int(v)
+        words[W_PASSES] = int(passes)
+        return words
+
+    def write(self, positions, steps=None) -> None:
+        """ONE host write to every chip: the rows' positions of the next pass (None / IDLE: an idle row) and what
+        each live row advances by after a pass (default: as last written; 1 for every row at first)."""
+        assert len(positions) == self.rows, (len(positions), self.rows)
+        if steps is not None:
+            assert len(steps) == self.rows
+            self.steps = [int(v) for v in steps]
+        words = self.page_words(positions, passes=self.passes)
+        host = torch.where(words >= 1 << 31, words - (1 << 32), words).to(torch.int32).reshape(1, 1, 1, PAGE_WORDS)
+        ttnn.copy_host_to_device_tensor(
+            ttnn.from_torch(
+                host, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh)
+            ),
+            self.page,
+        )
+        self.held = [IDLE if p is None else int(p) & 0xFFFFFFFF for p in positions]
+
+    def set_positions(self, positions) -> bool:
+        """The next pass's positions: written only when they are not what the chips' pages hold. True: written."""
+        want = [IDLE if p is None else int(p) & 0xFFFFFFFF for p in positions]
+        if want == self.held:
+            return False
+        self.write(positions)
+        return True
+
+    def queued(self) -> None:
+        """A pass has been queued (launched, or a trace replay): the pages advance as the kernel advances them."""
+        assert self.held is not None, "write the step page before the first pass"
+        self.held = [p if p >= IDLE_FROM else (p + s) & 0xFFFFFFFF for p, s in zip(self.held, self.steps)]
+        self.passes += 1
+
+    def read_page(self, chip=0) -> torch.Tensor:
+        return ttnn.to_torch(ttnn.get_device_tensors(self.page)[chip]).to(torch.int64).flatten() & 0xFFFFFFFF
+
+    def expected(self, positions) -> dict:
+        """What the kernel leaves in its targets for a pass at ``positions`` (None / IDLE: idle), from the host's
+        own per-pass calls: {"positions": [16] int64, "contexts": [users] int64, "rope": the row tiles as BF16 bits
+        [2, 2 * 16 * rows] int64, "cs": [rows, 128] BF16 bits}."""
+        from models.experimental.hy4_preview.fused.projections import layout as PL
+        from models.experimental.hy4_preview.reference.attention import AttentionConfig, rope_cos_sin
+        from models.experimental.hy4_preview.tt import frames
+
+        live = [p is not None and int(p) < IDLE_FROM for p in positions]
+        pos = [min(int(p), self.table_positions - 1) if ok else 0 for p, ok in zip(positions, live)]
+        cos, sin = frames.rope_tables(*rope_cos_sin(torch.tensor(pos), AttentionConfig()))
+        bits = lambda t: t.to(torch.bfloat16).contiguous().view(torch.int16).to(torch.int64) & 0xFFFF
+        tiles = PL.to_row_tiles(torch.cat((PL.rope_tile(cos), PL.rope_tile(sin)), dim=1))
+        return {
+            "positions": self.page_words(positions)[:16],
+            "contexts": torch.tensor([int(p) + 1 if ok else 0 for p, ok in zip(positions, live)][: self.users]),
+            "rope": bits(tiles),
+            "cs": bits(torch.cat((cos, sin), dim=1)),
+        }
+
+    def read_targets(self, chip=0) -> dict:
+        """The targets of one chip as ``expected`` gives them, and "step": the scan's step pages [users, 32] int64,
+        "cs_rest": the rows of the cos / sin tiles that are no token rows."""
+        dev = lambda t: ttnn.to_torch(ttnn.get_device_tensors(t)[chip])
+        bits = lambda t: t.to(torch.bfloat16).contiguous().view(torch.int16).to(torch.int64) & 0xFFFF
+        out = {
+            "positions": dev(self.positions).to(torch.int64).flatten()[:16] & 0xFFFFFFFF,
+            "rope": bits(dev(self.rope)).reshape(2, -1),
+        }
+        if self.cs is not None:
+            cs = bits(dev(self.cs)).reshape(32, 128)
+            out["cs"], out["cs_rest"] = cs[: self.rows], cs[self.rows :]
+        if self.step is not None:
+            out["step"] = (dev(self.step).to(torch.int64) & 0xFFFFFFFF).reshape(-1, 32)[: self.users]
+            out["contexts"] = out["step"][:, 4]
+        return out
+
+
+class StepFeed:
+    """The host's side of passes whose ids come from the HEAD of the pass before and whose positions come from the
+    chips' step pages (StepInputs): what DecodeModel._inputs / _launch / _step do with it:
+
+        feed.inputs(tokens, positions)      before a pass (None: an idle row): writes the step page only if a row's
+                                            position is not what the chips hold, and the forced ids only for rows
+                                            whose token is not the id the device produced for them
+        ein.launch(feed.ids, feed.force, step=feed.step)    the IN program (in the trace: captured once)
+        feed.queued()                       behind the launch / the replay: clears the forced ids (a queued write,
+                                            only after a pass that had some), advances the host's copy of the pages
+        ids = feed.read()                   the pass's ids from the root (one read of 64 B)
+
+    ``ids``: the id tensor the HEAD writes (EndsHead.program(ids_out)). A free-running pass (every live row's token
+    the device's own, positions one on) writes nothing."""
+
+    def __init__(self, ein, step, ids, root_chip=0):
+        self.ein, self.step, self.ids, self.rows = ein, step, ids, step.rows
+        self.force = id_tensor(ein.mesh)
+        self.fed = [None] * self.rows  # the ids the device holds for the next pass (None: unknown)
+        self._forced = False
+        self._root = ttnn.get_device_tensors(ids)[root_chip]  # (kept: 32 tensor objects are not made per read)
+        self.writes = {"page": 0, "force": 0, "clear": 0}
+
+    def inputs(self, tokens, positions) -> None:
+        assert len(tokens) == len(positions) == self.rows
+        forced = [None if t is None or self.fed[r] == int(t) else int(t) for r, t in enumerate(tokens)]
+        if any(v is not None for v in forced):
+            self.ein.write_ids(self.force, forced, forced=True)
+            self._forced = True
+            self.writes["force"] += 1
+        if self.step.set_positions([None if t is None else p for t, p in zip(tokens, positions)]):
+            self.writes["page"] += 1
+
+    def queued(self) -> None:
+        if self._forced:
+            write_ids(self.force, [None] * self.rows)
+            self._forced = False
+            self.writes["clear"] += 1
+        self.step.queued()
+
+    def read(self):
+        words = ttnn.to_torch(self._root).to(torch.int64).flatten() & 0xFFFFFFFF
+        out = [int(v) for v in words[: self.rows]]
+        self.fed = list(out)
+        return out
 
 
 # ---------------------------------------------------------------------------------------------- HEAD
@@ -244,10 +559,10 @@ def head_stream(mesh_device, shards):
     return ttnn.to_device(host, mesh_device, memory_config=ML.stream_memory_config(rows))
 
 
-def logits_tensor(mesh_device):
-    """A kept copy of a step's logits: per chip 120 pages of one FP32 [8, 32] row tile (DRAM)."""
+def logits_tensor(mesh_device, rows=ROWS):
+    """A kept copy of a step's logits: per chip 120 pages of one FP32 [rows, 32] row tile (DRAM)."""
     return ttnn.from_torch(
-        torch.zeros(1, 1, COLS, ROW_TILE_F32 // 4),
+        torch.zeros(1, 1, COLS, ROW_TILE_F32 // 4 * (rows // ROWS)),
         dtype=ttnn.float32,
         layout=ttnn.ROW_MAJOR_LAYOUT,
         device=mesh_device,
@@ -256,19 +571,20 @@ def logits_tensor(mesh_device):
 
 
 def read_logits(kept, chips=None) -> torch.Tensor:
-    """[chips, 8, 3776] fp32 of the kept tensor (chips: linear indices, default all)."""
+    """[chips, rows, 3776] fp32 of the kept tensor (chips: linear indices, default all); rows from its page size."""
     tensors = ttnn.get_device_tensors(kept)
+    rows = int(tuple(kept.shape)[-1]) * 4 // ROW_TILE_F32 * ROWS
     out = []
     for c in range(len(tensors)) if chips is None else chips:
-        tiles = ttnn.to_torch(tensors[c]).float().reshape(COLS, ROW_TILE_F32 // 4)
-        out.append(ML.from_row_tiles(tiles)[:, :VOCAB_PER_CHIP])
+        tiles = ttnn.to_torch(tensors[c]).float().reshape(COLS, -1)
+        out.append((ML.from_row_tiles(tiles) if rows == ROWS else ML.from_row_tiles(tiles, rows))[:, :VOCAB_PER_CHIP])
     return torch.stack(out)
 
 
-def unit_cores(mesh_device, exclude_columns=(5, 6)):
+def unit_cores(mesh_device, exclude_columns=(5, 6), exclude_cores=()):
     """[(core (x, y), bank, index in the bank)] of the 64 unit cores, the same on every chip: each DRAM bank takes
     UNITS_PER_BANK cores in turn, nearest its NOC0 endpoint first (the MoE piece's "side" rule), outside the
-    columns of the site, the hub and the sender."""
+    columns of the site, the hub and the sender (and outside ``exclude_cores``: at 16 rows the second site's)."""
     grid = mesh_device.compute_with_storage_grid_size()
     anchors = MP.bank_anchors(mesh_device)
     cols = sorted({a.x for a in anchors})
@@ -279,7 +595,8 @@ def unit_cores(mesh_device, exclude_columns=(5, 6)):
         segment = range(ax, later[0] if later else grid.x)
         return (0 if x in segment else 1, (y - ay) % grid.y, (x - ax) % grid.x)
 
-    cells = [(x, y) for x in range(grid.x) for y in range(grid.y) if x not in exclude_columns]
+    skip = {tuple(c) for c in exclude_cores}
+    cells = [(x, y) for x in range(grid.x) for y in range(grid.y) if x not in exclude_columns and (x, y) not in skip]
     order = {b: sorted(cells, key=lambda c: cost(b, *c)) for b in range(BANKS)}
     used, out = set(), {b: [] for b in range(BANKS)}
     for _ in range(UNITS_PER_BANK):
@@ -296,6 +613,9 @@ class EndsHead:
     ``stack``: a Stack with at least one layer (its MLP half's transport, hub core and site are used as they are).
     ``site_index``: the head's entry in the Stack's site table (head_site; its gamma the final norm's weight).
     ``stream``: head_stream(...). ``K``: candidates per row (1: greedy).
+    ``rows``: 8, or 16 on a Stack(rows16=True) with a MoE layer: the 16-row sets' transport, arena and two sites; x,
+    the logits tiles and the lists are those of 16 rows ([16, 32] row tiles; head_compute.cpp through hifi_mm16);
+    the units keep clear of the second site's cores (the same placement on every chip).
     ``virtual``: bring-up on ONE chip with partners written by the host: {"mode": MODE_HEAD | MODE_ROOT, "n1", "idx1",
     "n2", "idx2"}: the hub merges landings of that size; a head's op to the root goes into slot idx2 of ITS OWN
     stage-2 landing (an own copy: no fabric connection)."""
@@ -305,7 +625,7 @@ class EndsHead:
         arrival counts into its words. land1 / land2: {slot index: (keys [8, K], ids [8, K])}."""
         import numpy as np
 
-        st, mt = self.st, self.mt
+        mt = self.mt
         updates = []
         for base, slots in ((self.a_land1, land1 or {}), (self.a_land2, land2 or {})):
             for i, (keys, ids) in slots.items():
@@ -316,7 +636,7 @@ class EndsHead:
                     .astype(np.uint32)
                 )
                 updates.append((base + i * self.list_bytes, pairs.tobytes()))
-        st.a.write_arena({(tuple(coord), self.hub): updates})
+        self.a.write_arena({(tuple(coord), self.hub): updates})
         gx = self.grid[0]
         shards = []
         for chip in range(self.mesh.get_num_devices()):
@@ -357,31 +677,40 @@ class EndsHead:
         )
         return [int(v) for v in page.flatten()[: len(want)]], list(want)
 
-    def __init__(self, stack, site_index, stream, K=1, virtual=None, wait_limit=None):
+    def __init__(self, stack, site_index, stream, K=1, virtual=None, wait_limit=None, rows=ROWS):
         self.st, self.mesh = stack, stack.mesh
         st = stack
         assert st.mt is not None and st.hub is not None, "add a layer first: the HEAD uses the MLP half's transport"
         assert 1 <= K <= 16
         self.K, self.site_index, self.stream, self.virtual = int(K), int(site_index), stream, virtual
-        self.list_bytes = ROWS * K * PAIR
-        self.topo, self.mt, self.hub = st.topo, st.mt, tuple(st.hub)
+        self.rows = int(rows)
+        assert self.rows in (ROWS, 2 * ROWS)
+        wide = self.rows != ROWS
+        assert not wide or (st.rows16 and st.mt16 is not None), "16 rows: a Stack(rows16=True) with a MoE layer"
+        self.row_tile, self.row_tile_f32 = ROW_TILE * (self.rows // ROWS), ROW_TILE_F32 * (self.rows // ROWS)
+        self.list_bytes = self.rows * K * PAIR
+        # the program set's transport and attention layer (the arena is one for both sets)
+        self.mt, self.a = (st.mt16, st.a16) if wide else (st.mt, st.a)
+        self.topo, self.hub = st.topo, tuple(st.hub)
         self.wait_limit = int(wait_limit or st.wait_limit)
         from models.experimental.hy4_preview.fused.layer_mlp import program as M
-        from models.experimental.hy4_preview.fused.layer_attn import program as A
 
         self.sender_core = M.SENDER
         rows, cols = self.topo.mesh_shape
-        # arena ranges on the hub core
-        self.a_slots = A_SLOTS
+        # arena ranges on the hub core: x at 0 (the MLP half's hub x buffer), the logits behind it
+        self.a_logits = K_TILES * self.row_tile
+        self.a_slots = self.a_logits + COLS * self.row_tile_f32
         self.a_land1 = self.a_slots + UNITS * self.list_bytes
         self.a_land2 = self.a_land1 + cols * self.list_bytes
         self.a_scratch = self.a_land2 + rows * self.list_bytes
         self.a_end = self.a_scratch + 3 * self.list_bytes + 64
+        assert wide or (self.a_logits, self.a_slots) == (A_LOGITS, A_SLOTS)
         assert (
-            self.a_end <= A.ARENA_BYTES and st.alias_hub and self.mt.x_address == st.a.at(0)
+            self.a_end <= st.arena_bytes and st.alias_hub and self.mt.x_address == self.a.at(0)
         ), "the hub's arena ranges"
-        self.units = unit_cores(self.mesh)
-        taken = {(c.x, c.y) for c in st.site.cores} | {self.hub, tuple(self.sender_core)}
+        site2 = [(c.x, c.y) for c in st.a16.site2.cores] if wide else []
+        self.units = unit_cores(self.mesh, exclude_cores=site2)
+        taken = {(c.x, c.y) for c in st.site.cores} | {self.hub, tuple(self.sender_core)} | set(site2)
         assert not taken & {c for c, _, _ in self.units}, "a unit core has another role"
         grid = self.mesh.compute_with_storage_grid_size()
         self.grid = (grid.x, grid.y)
@@ -389,7 +718,8 @@ class EndsHead:
         self.unit_crs = tp.core_set([c for c, _, _ in self.units])
         self.sync = tp.core_buffer(self.mesh, self.grid_crs, 64, ttnn.uint32, width=16)
         self._write_sync()
-        self._like = logits_tensor(self.mesh)  # (its accessor arguments stand in when a launch keeps no logits)
+        # (its accessor arguments stand in when a launch keeps no logits)
+        self._like = logits_tensor(self.mesh, self.rows)
         self.parsed = {}
         ttnn.synchronize_device(self.mesh)
 
@@ -477,30 +807,36 @@ class EndsHead:
         return mode, topo.n1(coord), topo.idx1(coord), topo.n2, topo.idx2(coord)
 
     def _chip_program(self, coord, ids_out, kept):
-        st, mt, a, topo = self.st, self.mt, self.st.a, self.topo
+        st, mt, a, topo = self.st, self.mt, self.a, self.topo
         coord = tuple(coord)
         root = coord == topo.root
+        wide = self.rows != ROWS
+        ROW_TILE, ROW_TILE_F32 = self.row_tile, self.row_tile_f32  # (the module's are the 8-row tiles)
         mode, n1, idx1, n2, idx2 = self._roles(coord)
         hub_noc = self._noc(self.hub)
         lo, hi = self._noc((0, 0)), self._noc((self.grid[0] - 1, self.grid[1] - 1))
         mc = [lo.x, lo.y, hi.x, hi.y, self.grid[0] * self.grid[1] - 1]
         defines = [
-            ("ROWS", str(ROWS)),
+            ("ROWS", str(self.rows)),
             ("HY4_SYNC", f"{self.sync.buffer_address()}u"),
             ("HY4_SPIN_LIMIT", f"{self.wait_limit}u"),
         ]
         dm = ttnn.DataMovementConfigDescriptor
         writer_cfg = dm(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1)
         reader_cfg = dm(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0)
+        # (16 rows: head_compute.cpp runs hifi_mm16, which sets the four phases itself: the MoE router's
+        # configuration at 16 rows)
         hifi4 = ttnn.ComputeConfigDescriptor(
-            math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
+            math_fidelity=ttnn.MathFidelity.LoFi if wide else ttnn.MathFidelity.HiFi4,
+            fp32_dest_acc_en=True,
+            math_approx_mode=False,
         )
         includes = [str(MP.KERNEL_DIR), str(tp.KERNEL_DIR)]
 
         def cb(index, cores, dtype, page, pages, row_tile=False):
             kwargs = dict(buffer_index=index, data_format=dtype, page_size=page)
             if row_tile:
-                kwargs["tile"] = ttnn.TileDescriptor(ttnn.Tile([ROWS, 32]))
+                kwargs["tile"] = ttnn.TileDescriptor(ttnn.Tile([self.rows, 32]))
             return ttnn.CBDescriptor(
                 total_size=page * pages, core_ranges=cores, format_descriptors=[ttnn.CBFormatDescriptor(**kwargs)]
             )
@@ -547,7 +883,7 @@ class EndsHead:
         unit_rt = ttnn.RuntimeArgs()
         for (x, y), _, _ in self.units:
             unit_rt[x][y] = [
-                a.at(A_LOGITS),
+                a.at(self.a_logits),
                 a.at(self.a_slots),
                 mt.word_address(tp.W_GATHER),
                 kept.buffer_address() if kept is not None else 0,
@@ -601,9 +937,10 @@ class EndsHead:
         io = [self.stream, self.sync, ids_out] + ([kept] if kept is not None else [])
         if root:
             sender_noc, staging, ready, bit = mt.x_source_args()
-            norm = NormOut(
+            norm = lambda xn, **blocks: NormOut(
+                **blocks,
                 gamma=None,
-                xn=a.xn,
+                xn=xn,
                 sender=sender_noc,
                 staging=staging,
                 ready=ready,
@@ -612,13 +949,27 @@ class EndsHead:
                 status=mt.word_address(tp.W_STATUS),
                 wait_limit=mt.wait_limit,
             )
-            s_io, s_desc = st.site.program(
-                a.streams, f=a.f, params=SiteRef(st.table, self.site_index), y=a.y, norm_out=norm
-            )
-            desc.kernels = list(desc.kernels) + list(s_desc.kernels)
-            desc.cbs = list(desc.cbs) + list(s_desc.cbs)
-            desc.semaphores = list(desc.semaphores) + list(s_desc.semaphores)
-            io = io + s_io
+            if wide:
+                # two sites side by side, one per row block, each with the post-mix of its own F rows (the 16-row
+                # MLP program's form: layer_mlp/program.py _chip_program); both count their shards on site core 0
+                # of the first, which makes the broadcast's op ready
+                m16, v = st.mlp16, st.a16.site2_views
+                first = st.site.cores[0]
+                gather = dict(blocks=2, gather_core=mt.noc_word((first.x, first.y)))
+                passes = [
+                    (st.site, a.streams, a.y, m16.f, norm(a.xn, block=0, **gather)),
+                    (st.a16.site2, v["x"], v["y"], m16.site2_tensors["f"], norm(v["xn"], block=1, **gather)),
+                ]
+            else:
+                passes = [(st.site, a.streams, a.y, a.f, norm(a.xn))]
+            for site, streams, y, f, norm_out in passes:
+                s_io, s_desc = site.program(
+                    streams, f=f, params=SiteRef(st.table, self.site_index), y=y, norm_out=norm_out
+                )
+                desc.kernels = list(desc.kernels) + list(s_desc.kernels)
+                desc.cbs = list(desc.cbs) + list(s_desc.cbs)
+                desc.semaphores = list(desc.semaphores) + list(s_desc.semaphores)
+                io = io + s_io
         # the chip's sender: the root's broadcast of x; another chip's one op with its list
         sender = Sender(
             self.mesh,
@@ -691,22 +1042,24 @@ class EndsHead:
 
     # ------------------------------------------------------------------------------------------ host side
     def read_hub(self, coord, image=None):
-        """A chip's hub ranges after a run: x [8, 6144] as it arrived, the logits [8, 3776] the units wrote, the units'
-        lists [units, 8, K, 2], the scratch lists [3, 8, K, 2] (chip, row, all) as (key, id) int64."""
+        """A chip's hub ranges after a run: x [rows, 6144] as it arrived, the logits [rows, 3776] the units wrote, the
+        units' lists [units, rows, K, 2], the scratch lists [3, rows, K, 2] (chip, row, all) as (key, id) int64."""
         import numpy as np
 
-        a = self.st.a
+        a = self.a
         image = a.read_arena(coord) if image is None else image
         raw = lambda off, n: a.arena_bytes(image, self.hub, off, n)
         from models.experimental.hy4_preview.fused.layer_attn.program import bytes_bf16, bytes_f32
 
-        x = ML.from_row_tiles(bytes_bf16(raw(0, K_TILES * ROW_TILE), (K_TILES, ROW_TILE // 2)))
-        logits = ML.from_row_tiles(bytes_f32(raw(A_LOGITS, COLS * ROW_TILE_F32)).reshape(COLS, ROW_TILE_F32 // 4))[
+        ROW_TILE, ROW_TILE_F32 = self.row_tile, self.row_tile_f32
+        tiles = (lambda t: ML.from_row_tiles(t)) if self.rows == ROWS else (lambda t: ML.from_row_tiles(t, self.rows))
+        x = tiles(bytes_bf16(raw(0, K_TILES * ROW_TILE), (K_TILES, ROW_TILE // 2)))
+        logits = tiles(bytes_f32(raw(self.a_logits, COLS * ROW_TILE_F32)).reshape(COLS, ROW_TILE_F32 // 4))[
             :, :VOCAB_PER_CHIP
         ]
         pairs = lambda off, n: torch.from_numpy(
             np.frombuffer(raw(off, n * self.list_bytes), dtype=np.uint32).astype(np.int64)
-        ).reshape(n, ROWS, self.K, 2)
+        ).reshape(n, self.rows, self.K, 2)
         return {"x": x, "logits": logits, "slots": pairs(self.a_slots, UNITS), "lists": pairs(self.a_scratch, 3)}
 
 

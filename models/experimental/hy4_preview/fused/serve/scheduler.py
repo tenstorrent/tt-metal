@@ -22,7 +22,8 @@ import numpy as np
 from models.experimental.hy4_preview.fused.kv_store.frames import FRAME_TOKENS, KINDS, UNMAPPED, Geometry
 from models.experimental.hy4_preview.fused.kv_store.manager import KvStore, PrefixIndex
 from models.experimental.hy4_preview.fused.serve import policy as pol
-from models.experimental.hy4_preview.fused.serve.config import ServeConfig
+from models.experimental.hy4_preview.fused.serve.config import ServeConfig, accept_ge
+from models.experimental.hy4_preview.fused.serve.engine import Block
 
 
 def block_chain(ids: np.ndarray, block: int = 4096, reuse: Optional[list] = None, reuse_tokens: int = 0) -> list:
@@ -115,6 +116,10 @@ class Request:
         self.rebinds = 0
         self.generated = 0
         self.next_token = None
+        self.drafts = ()  # the drafter's tokens behind next_token (verify blocks), from the pass before
+        self.width = 1  # rows of a pass the layout gives the request
+        self.block_rows = ()  # ... and which
+        self.passes_decode = 0
         self.t_submit = time.perf_counter()
         self.t_admit = self.t_pf_start = self.t_ready = self.t_bound = self.t_first = self.t_done = None
         self.chunk = 4096
@@ -156,11 +161,16 @@ class Scheduler:
         self._passes_since_tables = 0
         self.t_start = time.perf_counter()
         self.fatal = None
+        # verify blocks: an engine that has them (max_block > 1, decode_blocks, pass_cost) and a configuration that
+        # asks for them; the marginal commits of a block's 2nd, 3rd, 4th row for the layout's rule
+        self.block_max = min(cfg.block_max, getattr(engine, "max_block", 1)) if hasattr(engine, "decode_blocks") else 1
+        self._accept_ge = accept_ge(cfg.accept)
+        self._rotate = 0
         self.c = {  # counters
             "submitted": 0, "admitted": 0, "done": 0, "cancelled": 0, "rejected": 0, "tokens": 0, "prompt_tokens": 0,
             "prefill_tokens": 0, "prefill_passes": 0, "decode_passes": 0, "rows_served": 0, "table_writes": 0,
             "swaps": 0, "forks": 0, "new": 0, "continued": 0, "after_eviction": 0, "kv_waits": 0, "rebinds": 0,
-            "idle_s": 0.0,
+            "idle_s": 0.0, "draft_rows": 0, "drafts_accepted": 0, "layouts": 0, "stale_rows": 0,
         }  # fmt: skip
         self.thread = threading.Thread(target=self._run, name="device-owner", daemon=True)
 
@@ -213,6 +223,9 @@ class Scheduler:
             kv_used_tokens=self.store.used_tokens, kv_capacity_tokens=self.store.capacity_tokens,
             kv_conversations=sum(1 for c in self.store.conversations.values() if c.frames),
             store=vars(self.store.stats).copy(), policy=self.policy.describe(), queue=self.cfg.queue,
+            block_max=self.block_max, rows_in_passes=getattr(e, "rows_in_passes", None),
+            blocks_by_rows={str(k): v for k, v in sorted(getattr(e, "block_rows", {}).items())},
+            blocks_drafts_accepted={f"{k}:{a}": v for (k, a), v in sorted(getattr(e, "accepted", {}).items())},
         )  # fmt: skip
         return out
 
@@ -462,30 +475,88 @@ class Scheduler:
             if self.rows[row] is None and self.ready:
                 self._bind(row, self.ready.popleft())
         if self._tables_written != self.store.table_version:
-            self.engine.write_tables(self.store.tables())
+            tables = self.store.tables()
+            if self.block_max > 1:  # the rows of a pass dealt again: only here, where the tables are written anyway
+                self._layout()
+                bound = {r.row: r for r in self.rows if r is not None}
+                tables["blocks"] = {slot: r.block_rows for slot, r in bound.items()}
+                by_row = [[] for _ in range(self.cfg.rows)]
+                for slot, r in bound.items():
+                    for row in r.block_rows:
+                        by_row[row] = tables["frames"][slot]
+                tables["frames_by_row"] = by_row  # every row of a block has its conversation's frames
+            self.engine.write_tables(tables)
             self._tables_written = self.store.table_version
             self._passes_since_tables = 0
             self.c["table_writes"] += 1
         active = [r for r in self.rows if r is not None]
-        steps = [(r.row, r.next_token, r.n - 1 + r.generated) for r in active]
-        tokens = self.engine.decode_pass(steps)
+        if self.block_max > 1:
+            # a block: the rows the layout gave, cut to the drafts there are and to the tokens the request may still
+            # take (so that no row writes above position n + max_new - 1: the frames reserved at admission)
+            blocks = []
+            for r in active:
+                w = max(1, min(r.width, 1 + len(r.drafts), r.max_new - r.generated))
+                blocks.append(Block(r.block_rows[:w], r.next_token, r.n - 1 + r.generated, tuple(r.drafts[: w - 1]), r.width - 1))
+            results = self.engine.decode_blocks(blocks)
+            committed = [res.tokens for res in results]
+            for r, b, res in zip(active, blocks, results):
+                assert 1 <= len(res.tokens) == res.accepted + 1 <= len(b.rows), (res.accepted, len(res.tokens), len(b.rows))
+                r.drafts = tuple(res.drafts)
+                self.c["draft_rows"] += len(b.rows) - 1
+                self.c["drafts_accepted"] += res.accepted
+                self.c["stale_rows"] += len(b.rows) - 1 - res.accepted
+            live = sum(len(b.rows) for b in blocks)
+        else:
+            steps = [(r.row, r.next_token, r.n - 1 + r.generated) for r in active]
+            committed = [(tok,) for tok in self.engine.decode_pass(steps)]
+            live = len(active)
         now = time.perf_counter()
         self.c["decode_passes"] += 1
-        self.c["rows_served"] += len(active)
+        self.c["rows_served"] += live
         self._passes_since_tables += 1
         self._decode_since_prefill += 1
-        for req, tok in zip(active, tokens):
-            req.generated += 1
+        for req, tokens in zip(active, committed):
             req.row_passes += 1
-            req.next_token = tok
+            req.passes_decode += 1
             if req.t_first is None:
                 req.t_first = now
-            stop = tok == self.eos_id and not req.ignore_eos
-            if not stop:
-                req.emit(tok, None)
-            if stop or req.generated >= req.max_new:
-                self._unbind(req.row)
-                self._finish(req, "stop" if stop else "length", cached=req.n)
+            for tok in tokens:  # in order; a stop token or the limit ends the request INSIDE a block: what the pass
+                req.generated += 1  # committed behind it is dropped (its cache rows are stale like a rejected draft's)
+                req.next_token = tok
+                stop = tok == self.eos_id and not req.ignore_eos
+                if not stop:
+                    req.emit(tok, None)
+                if stop or req.generated >= req.max_new:
+                    self._unbind(req.row)
+                    self._finish(req, "stop" if stop else "length", cached=req.n)
+                    break
+
+    def _layout(self) -> None:
+        """Deal the rows of a pass to the bound requests (verify blocks): policy.deal_rows. Every request has one
+        row; a further row goes where weight x expected commit is largest (ties from a start that rotates from
+        layout to layout) as long as it raises the pass's weighted tokens a second. The expected commit of a block's
+        2nd, 3rd, 4th row is the measured P(at least 1, 2, 3 drafts accepted); the pass's cost is the engine's
+        (``pass_cost``), the drafter's once. The weights are ``cfg.block_rule`` (policy.block_weights): by the
+        request's output limit ("short", the rule for the client's per-user average: a mean over requests), by the
+        tokens it has so far ("young"), or none ("equal": the request with the fewest rows is next). Blocks are
+        consecutive rows from row 0 in the order of the binding (fused/mtp/plan.py Layout: a block's rows on
+        different S-blocks, rows 0 .. 7 filled first)."""
+        users = [r for r in self.rows if r is not None]
+        if not users:
+            return
+        weights = pol.block_weights(
+            self.cfg.block_rule, [r.max_new for r in users], [r.generated for r in users], self.cfg.block_young
+        )
+        width = pol.deal_rows(
+            len(users), self.cfg.rows, self.block_max, self._accept_ge, self.engine.pass_cost, self.cfg.draft_pass_s,
+            self._rotate, weights,
+        )
+        self._rotate += 1
+        self.c["layouts"] += 1
+        first = 0
+        for r, w in zip(users, width):
+            r.width, r.block_rows = w, tuple(range(first, first + w))
+            first += w
 
     # ---- the end of a request ------------------------------------------------------------------------------------
     def _finish(self, req: Request, reason: str, cached: Optional[int]) -> None:
@@ -516,6 +587,7 @@ class Scheduler:
             "rid": req.rid, "key": req.key, "kind": req.kind, "reason": reason, "prompt": req.n, "shared": req.shared,
             "restart": req.restart, "passes": req.passes, "swaps": req.swaps, "max_new": req.max_new,
             "generated": req.generated, "rebinds": req.rebinds, "t_submit": round(t0 - self.t_start, 6),
+            "decode_passes": req.passes_decode,
             "admit": rel(req.t_admit), "pf_start": rel(req.t_pf_start), "ready": rel(req.t_ready),
             "bound": rel(req.t_bound), "first": rel(req.t_first), "done": rel(req.t_done), "host": req.host,
         }  # fmt: skip

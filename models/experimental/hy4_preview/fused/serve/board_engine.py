@@ -84,7 +84,9 @@ class BoardEngine:
         """``KvStore.tables()``: its "frames" (per decode row the conversation's pool frames) become the device's
         tables. A row that lost its conversation keeps its old table on the device until the next write that binds
         a row: it idles, and an idle row neither reads nor appends."""
-        frames = [list(f) for f in tables["frames"]]
+        # (with verify blocks the scheduler also gives the frames by ROW of the pass: every row of a block has its
+        # conversation's frames; without them a row is a binding slot)
+        frames = [list(f) for f in tables.get("frames_by_row", tables["frames"])]
         assert len(frames) == self.rows
         self.tables_written = tables
         if all(not new or new == old for new, old in zip(frames, self._written)):

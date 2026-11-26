@@ -33,6 +33,12 @@
 
 #include "api/dataflow/dataflow_api.h"
 
+// 16 token rows (EndsIn(rows=16)): the kernels on the second site's cores are built with HY4_IN_ROW0 = 8: core k
+// takes the id of token row 8 + k mod 8 and writes it as row k mod 8 of its site's F (the site's own 8 rows).
+#ifndef HY4_IN_ROW0
+#define HY4_IN_ROW0 0
+#endif
+
 void kernel_main() {
     constexpr auto table_args = TensorAccessorArgs<0>();
     constexpr auto ids_args = TensorAccessorArgs<table_args.next_compile_time_args_offset()>();
@@ -79,8 +85,8 @@ void kernel_main() {
     invalidate_l1_cache();
 
     const volatile tt_l1_ptr uint32_t* words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch);
-    const uint32_t fed = words[row];
-    const uint32_t force = words[16 + row];
+    const uint32_t fed = words[HY4_IN_ROW0 + row];
+    const uint32_t force = words[16 + HY4_IN_ROW0 + row];
     uint32_t token = (force >> 31) ? (force & 0x7FFFFFFFu) : fed;
     if (token >= vocab) {
         token = 0;
