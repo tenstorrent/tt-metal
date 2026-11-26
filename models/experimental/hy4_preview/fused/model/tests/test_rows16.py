@@ -34,6 +34,7 @@ def build(
     small_streams=None,
     pairs=False,
     moe_from=None,
+    dense_first=False,
     **kw,
 ):
     """A Stack(rows16=True) of ``layers`` shared-indexer MoE layers with random parameters and zero expert weights
@@ -43,7 +44,9 @@ def build(
     pairs: users 8 + u of the 16-user cache hold the rows of user u of the 8-user cache and select the same rows:
     token rows u and 8 + u of a 16-row pass read what token row u of an 8-row step reads (tests/test_chain16.py).
     moe_from: layer n's MLP half is checkpoint layer moe_from + n's (its prepared expert streams, its router weight
-    and bias) in place of zero experts under a random router."""
+    and bias) in place of zero experts under a random router.
+    dense_first: layer 0's MLP half is the dense FFN (on the board: checkpoint layer 0's prepared streams): in a
+    16-row pass its 8-row program on each site in turn (Stack._dense2)."""
     g = torch.Generator().manual_seed(1)
     st = Stack(mesh_device, rows16=True, mlp_split="tp8g4", **kw)
     st.set_sites(
@@ -51,6 +54,7 @@ def build(
         [torch.ones(A.HIDDEN) for _ in range(2 * layers)] + list(extra_gammas),
     )
     real = moe_from is not None and not is_mock()
+    small_stream = lambda: ML.to_device_stream(mesh_device, torch.zeros(64, 256))
     if real:
         from models.experimental.hy4_preview.fused.projections import prepare as PP
 
@@ -69,18 +73,19 @@ def build(
         if real:
             name = f"model.layers.{moe_from + n}.mlp.gate."
             router, bias = PP.checkpoint_tensors([name + "weight", name + "e_score_correction_bias"])
+        dense = dense_first and n == 0
+        if dense:  # (the board streams checkpoint layer 0's dense FFN; the mock compiles on placeholders)
+            mlp = dict(dense=True, streams=(small_stream(), small_stream()) if is_mock() else None, moe_layer=0)
+        else:
+            mlp = dict(
+                # (crafted: expert e reads hidden channel e, so that crafted streams give the picks a test wants)
+                router_weight=router,
+                router_bias=bias,
+                streams=None if real else ((small(), small()) if small is not None else zero),
+                moe_layer=moe_from + n if real else None,
+            )
         st.add_layer(
-            n,
-            L.layer_weights(ref.weights(), None),
-            torch.randn(64, generator=g),
-            2 * n,
-            2 * n + 1,
-            cache_layer=n,
-            # (crafted: expert e reads hidden channel e, so that crafted streams give the picks a test wants)
-            router_weight=router,
-            router_bias=bias,
-            streams=None if real else ((small(), small()) if small is not None else zero),
-            moe_layer=moe_from + n if real else None,
+            n, L.layer_weights(ref.weights(), None), torch.randn(64, generator=g), 2 * n, 2 * n + 1, cache_layer=n, **mlp
         )
         logger.info(f"HY4_R16M mock: layer {n} added, L1 tensors {st.l1_bytes()} B per core")
     for users, set_cache in ((ROWS, st.set_cache), (2 * ROWS, st.set_cache16)):

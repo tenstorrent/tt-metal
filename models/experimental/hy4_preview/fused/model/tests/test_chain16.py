@@ -42,11 +42,14 @@ from models.experimental.hy4_preview.tests.common import pcc
 R = 2 * ROWS
 LAYERS = int(os.environ.get("HY4_C16_LAYERS", "2"))
 MOE_FROM = int(os.environ.get("HY4_C16_MOE_FROM", "2"))
+DENSE = os.environ.get("HY4_C16_DENSE", "0") == "1"  # layer 0's MLP half: the dense FFN (checkpoint layer 0's)
 VOCAB = 4096
 
 
 def picks_of(st, state, rows):
-    """The rows' picked experts [rows, 8] of the layer's last MLP program, from the root's hub."""
+    """The rows' picked experts [rows, 8] of the layer's last MLP program, from the root's hub (a dense layer: none)."""
+    if state.mlp.dense:
+        return torch.zeros(rows, 8, dtype=torch.int32)
     m = state.mlp if rows == ROWS else state.mlp16
     root = st.topo.chip(st.topo.root)
     words = ttnn.to_torch(ttnn.get_device_tensors(m.op.picks)[root]).to(torch.int32) & 0xFFFF
@@ -71,13 +74,14 @@ def test_chain16(mesh_device):
         LAYERS,
         pairs=True,
         moe_from=MOE_FROM,
+        dense_first=DENSE,
         extra_sites=[EF.head_site(fn, base, scale)],
         extra_gammas=[norm_w],
         wait_limit=100_000_000,
     )
     label = (
         f"a 16-row chain against the 8-row step twice [{LAYERS} shared-indexer layers, MLP halves of checkpoint "
-        f"layers {MOE_FROM}..{MOE_FROM + LAYERS - 1}]"
+        f"layers {'0 (the dense FFN), ' if DENSE else ''}{MOE_FROM + int(DENSE)}..{MOE_FROM + LAYERS - 1}]"
     )
     table = TE.random_table(VOCAB)
     ein16 = EF.EndsIn(st, table, rows=R)
@@ -93,6 +97,7 @@ def test_chain16(mesh_device):
     ids16, out16, kept16 = EF.id_tensor(mesh, tokens), EF.id_tensor(mesh), EF.logits_tensor(mesh, R)
     ids8, out8, kept8 = EF.id_tensor(mesh), EF.id_tensor(mesh), EF.logits_tensor(mesh)
     a16, m16, m8 = st.a16, st.mlp16, st.mlps[False]
+    assert m16 is not None, "a MoE layer: the 16-row transport and the HEAD's"
     root = st.topo.chip(st.topo.root)
 
     def wide():
@@ -188,3 +193,58 @@ def test_chain16(mesh_device):
     assert all(l[3] > 0.999 for l in with_picks), "logits of a row with the same picks"
     assert all(abs(f[3]) < 4 * f[4] for f in flips), f"a token differs beyond a near tie: {flips}"
     assert repeat
+
+
+@galaxy
+@pytest.mark.parametrize("rung", ["solo", "all"])
+def test_dense2(mesh_device, rung):
+    """The dense FFN of a 16-row pass: the 8-row dense program on the first site, then on the second
+    (Stack._dense2: the second site and its rows as the program's site, the root's placement clear of its cores).
+    Both sites hold the same streams and a zero F: the second program's F rows (8..15, the second site's range of
+    the arena) must be the first one's (rows 0..7) bit for bit, and so must x; every word at rest after each."""
+    from models.experimental.hy4_preview.fused.layer_attn import program as A
+
+    mesh = mesh_device
+    st = R16.build(mesh, 1, dense_first=True, **({"chips": [(0, 0)]} if rung == "solo" else {}))
+    state = st.layers[0]
+    a16 = st.a16
+    assert state.dense2 is not None and state.mlp.dense
+    moved = st.dense2._root_moves(4, 4)  # (what its root instance was built with: MlpLayer(root_free=))
+    moved = {k: v for k, v in moved.items() if v is not None}
+    label = f"the dense FFN at 16 rows as its 8-row program on each site [{rung}]"
+    g = torch.Generator().manual_seed(5)
+    x = torch.randn(ROWS, 4, A.HIDDEN, generator=g)
+    st.set_streams(torch.cat((x, x)))
+    a16.set_f(torch.zeros(R, A.HIDDEN))
+    ttnn.synchronize_device(mesh)
+    st._use16(state)
+    programs = [("mlp", state.mlp), ("mlp2", state.dense2)]
+    out = {}
+    for name, m in programs:
+        io, desc = m.program(post=True)
+        Stack.launch([(name, [t for t in io if isinstance(t, ttnn.Tensor)], desc)])
+        if is_mock():
+            continue
+        ttnn.synchronize_device(mesh)
+        status = st.status()
+        assert not status, f"{name}: {status}"
+        out[name] = a16.read_root(a16.read_arena(st.topo.root))
+    if is_mock():
+        logger.info(
+            f"HY4_C16 {label}: both programs compiled on the mock; the root's cores moved off the second site "
+            f"{len(moved)}; L1 tensors {st.l1_bytes()} B per core"
+        )
+        return
+    f1, f2 = out["mlp"]["f"][:ROWS], out["mlp2"]["f"][ROWS:]
+    x1, x2 = out["mlp"]["x"][:ROWS], out["mlp2"]["x"][ROWS:]
+    kept = torch.equal(out["mlp2"]["f"][:ROWS], f1)
+    logger.info(
+        f"HY4_C16 {label}: x of the second site equal to the first site's {torch.equal(x1, x2)}; F rows 8..15 (the "
+        f"program on the second site) equal to F rows 0..7 (the program on the first): {torch.equal(f1, f2)} (pcc "
+        f"{pcc(f1, f2):.8f}, max abs {float((f1 - f2).abs().max()):.3e}, F rms {float(f1.pow(2).mean().sqrt()):.4f}, "
+        f"x rms {float(x1.pow(2).mean().sqrt()):.4f}); the first site's F rows untouched by the second program "
+        f"{kept}; status at rest after each"
+    )
+    assert torch.equal(x1, x2) and kept
+    assert float(f1.abs().max()) > 0 and pcc(f1, f2) > 0.99999
+    assert torch.equal(f1, f2), "the second site's dense program is not the first one's bit for bit"

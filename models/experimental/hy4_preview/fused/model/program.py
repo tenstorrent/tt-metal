@@ -161,6 +161,10 @@ class LayerState:
     # Stack(rows16=True): the layer in the 16-row program sets (None: it has none: a dense or a full-indexer layer)
     attn16: object = None  # the 16-row AttnLayer's layer_set()
     mlp16: object = None  # the 16-row MlpLayer (launched with mlp_state: the same streams, router, site)
+    # a dense FFN layer in a 16-row pass: the 8-row dense program twice, ``mlp`` on the first site (token rows 0..7)
+    # and this one on the second (rows 8..15): the same streams, another site and another placement on the root
+    dense2: object = None
+    dense2_state: dict = None
 
 
 class Stack:
@@ -265,7 +269,7 @@ class Stack:
             },
             A.ARENA_BYTES,
         )
-        self.mt16 = self.mlp16 = None
+        self.mt16 = self.mlp16 = self.dense2 = None
         # the full-indexer layers' program set and the selection chain (set_indexer). None: every layer runs in the
         # shared-indexer form on a selection the host wrote.
         self.af = self.scan = self.cut = self.merge = self.keys = None
@@ -418,6 +422,35 @@ class Stack:
             self._mlp16_ready = False
         return self.mlp16
 
+    def _dense2(self):
+        """rows16: the dense FFN's 8-row program on the SECOND site (one object for every dense layer): the 8-row
+        MLP transport and hub ranges, the second site of the 16-row layout and its rows (ranges of the arena) as the
+        program's site, the root's placement clear of the second site's cores, the chips' words the first dense
+        MlpLayer's. In a 16-row pass a dense layer's MLP half is the first dense program (token rows 0..7, the first
+        site) and then this one (rows 8..15): the dense FFN has no routing to share between the rows, so the cost
+        of the second program is one more pass over layer 0's streams."""
+        if self.dense2 is None:
+            first, a16, a = self._mlp(True), self.a16, self.a
+            v = a16.site2_views
+            kwargs = {} if self.moe_fidelity in (None, "custom_mm") else {"fidelity": self.moe_fidelity}
+            self.dense2 = M.MlpLayer(
+                self.mesh,
+                chips=self.chips,
+                dense=True,
+                timing=self.timing,
+                wait_limit=self.wait_limit,
+                moe_kwargs=kwargs,
+                layer_args=True,
+                site=a16.site2,
+                site_tensors=dict(streams=v["x"], f=v["f"], y=v["y"], xn=v["xn"]),
+                transport=self._transport,
+                hub_tensors={"x": Alias(a.at(self.hub_x), PAYLOAD), "out": Alias(a.at(self.hub_out), PAYLOAD)},
+                split="tp32",
+                shared_with=first,
+                root_free=[(c.x, c.y) for c in a16.site2.cores],
+            )
+        return self.dense2
+
     def _mlp(self, dense: bool):
         """The MlpLayer of a kind (MoE / dense FFN): one object for every layer of that kind (layer_args), on the
         shared site state, the arena transport and the hub's x / output as arena ranges."""
@@ -545,6 +578,21 @@ class Stack:
                 state.mlp16.use(state.mlp_state)
                 state.mlp16.reset()
                 self._mlp16_ready = True
+        elif a16 is not None:
+            # a dense layer in a 16-row pass: the 16-row attention set and the dense program on each site in turn
+            # (the second one's meta page and its root's words written here, on the first one's streams)
+            state.attn16, state.dense2 = a16.layer_set(), self._dense2()
+            state.dense2.set_layer(
+                key if moe_layer is None else moe_layer,
+                None,
+                site_mlp,
+                None,
+                None,
+                None,
+                streams=[m.w_gate_up, m.w_down],
+                table=self.table,
+            )
+            state.dense2_state = state.dense2.layer_state()
         self.layers.append(state)
         ttnn.synchronize_device(self.mesh)
         return state
@@ -639,14 +687,18 @@ class Stack:
     def _use16(self, state):
         """rows16: the layer's 16-row sets as the current ones of the 16-row AttnLayer and MlpLayer."""
         a = self.a16
-        assert a is not None and state.attn16 is not None and state.mlp16 is not None, (
-            f"layer {state.key} has no 16-row program set (a dense or a full-indexer layer)"
+        assert a is not None and state.attn16 is not None and (state.mlp16 or state.dense2) is not None, (
+            f"layer {state.key} has no 16-row program set (a full-indexer layer)"
         )
         for k in A.LayerSet.FIELDS:
             setattr(a, k, getattr(state.attn16, k))
         state.attn16.programs = {}
         a._programs = {}
-        state.mlp16.use(state.mlp_state)
+        if state.mlp16 is not None:
+            state.mlp16.use(state.mlp_state)
+        else:
+            state.mlp.use(state.mlp_state)
+            state.dense2.use(state.dense2_state)
         self._current = state
 
     def layer_programs16(self, state, post=False, mlp_post=False):
@@ -661,9 +713,12 @@ class Stack:
         p1 = a.p1(post=post)
         p2 = a.p2()
         a._programs = {}
-        io, desc = state.mlp16.program(post=bool(mlp_post))
-        io = [t for t in io if not isinstance(t, Alias)]
-        return [("p1", *p1), ("p2", *p2), ("mlp", io, desc)]
+        out = [("p1", *p1), ("p2", *p2)]
+        # (a dense layer: its 8-row program on the first site, then on the second: Stack._dense2)
+        for name, m in (("mlp", state.mlp16),) if state.mlp16 is not None else (("mlp", state.mlp), ("mlp2", state.dense2)):
+            io, desc = m.program(post=bool(mlp_post))
+            out.append((name, [t for t in io if not isinstance(t, Alias)], desc))
+        return out
 
     def step_programs16(self, first_post=True):
         """rows16: every program of a 16-row pass over the layers, in order: per layer P1 (with the leading post-mix
