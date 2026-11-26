@@ -56,13 +56,14 @@ def ring_extra(monkeypatch, extra=EXTRA):
     worker L1, every core's allocatable L1, is that much shorter: ttnn.open_mesh_device(worker_l1_size=)). Returns the
     bytes."""
     assert extra >= 0 and extra % 64 == 0, extra
-    if extra:
-        from models.experimental.hy4_preview.tt import prefill_bridge as pb
+    # (always: DecodeModel.open gives the longer ring by default (decode_model.ring_worker_l1) and keeps a caller's
+    # own value; without this the default case, extra 0, would open with the longer ring under the default's label)
+    from models.experimental.hy4_preview.tt import prefill_bridge as pb
 
-        real = pb.device_params
-        monkeypatch.setattr(
-            pb, "device_params", lambda *a, **k: dict(real(*a, **k), worker_l1_size=DEFAULT_WORKER_L1 - extra)
-        )
+    real = pb.device_params
+    monkeypatch.setattr(
+        pb, "device_params", lambda *a, **k: dict(real(*a, **k), worker_l1_size=DEFAULT_WORKER_L1 - extra)
+    )
     return extra
 
 

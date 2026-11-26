@@ -49,6 +49,13 @@ class SelMTP(M.Hy4MTP):
     rides behind the latent in the cache row, so fill / step / draft are the base class's."""
 
     rows_per_chunk = 192
+    # select: where a row may see more than index_topk entries: "indexer": the layer's own DSA indexer picks (the
+    # reference); "newest": the newest index_topk entries (the device's range form: fused/layer_attn set_ranges)
+    select = "indexer"
+    # age_bins: None, or bin edges of an entry's age (positions behind the row): ``age_mass`` then collects, per row
+    # that attends, the attention mass (mean over heads) on the entries of each bin, with its indexer's picks ("all"
+    # allowed entries when it has none to make)
+    age_bins = None
 
     def _check_length(self, length: int) -> None:
         return  # the selection is made here
@@ -71,7 +78,10 @@ class SelMTP(M.Hy4MTP):
         allowed = torch.arange(P)[None, :] < visible[:, None]
         extra_allowed = torch.ones(R, E, dtype=torch.bool)
         topk = self.cfg.decoder.index_topk
-        if int(allowed.sum(1).max()) + E > topk:
+        if int(allowed.sum(1).max()) + E > topk and self.select == "newest":
+            first = (visible - (topk - E)).clamp(min=0)  # (the row's own entry and its draft rows' are the newest)
+            allowed = allowed & (torch.arange(P)[None, :] >= first[:, None])
+        elif int(allowed.sum(1).max()) + E > topk:
             iq = self.indexer.queries(q_resid, cos, sin)  # [R, heads, 128]
             w = self.indexer.head_weights(a)  # [R, heads]
             scores = self.indexer.scores(iq, w, cache_latent[:, W:]).masked_fill(~allowed, float("-inf"))
@@ -95,6 +105,12 @@ class SelMTP(M.Hy4MTP):
         parts.append(attn.learnable_sink_param.to(logits.dtype).reshape(-1, 1, 1).expand(-1, R, -1))
         combined = torch.cat(parts, dim=-1)
         probs = F.softmax(combined - combined.max(dim=-1, keepdim=True).values, dim=-1)
+        if self.age_bins is not None and not E:
+            mass = probs[..., :P].mean(0)  # [R, P]
+            age = (visible[:, None] - 1 - torch.arange(P)[None, :]).clamp(min=0)
+            edges = list(self.age_bins) + [1 << 40]
+            row = [((mass * ((age >= lo) & (age < hi) & allowed)).sum(1), ((age >= lo) & (age < hi) & allowed).sum(1)) for lo, hi in zip(edges[:-1], edges[1:])]
+            self.age_mass.append((visible.clone(), torch.stack([m for m, _ in row], 1), torch.stack([n for _, n in row], 1)))
         out = torch.matmul(probs[..., :P], values)
         for i, v in enumerate(extra_values):
             out = out + probs[..., P + i : P + i + 1] * v
@@ -276,12 +292,15 @@ def main():
     ap.add_argument("--cache-start", action="store_true", help="the layer's cache starts at the first decode position")
     ap.add_argument("--window", type=int, default=0, help="--cache-start: that many prompt positions before it have entries")
     ap.add_argument("--appendless", action="store_true", help="draft steps attend the entries up to their anchor only")
+    ap.add_argument("--select", default="indexer", choices=("indexer", "newest"), help="above 2,048 entries: the layer's own indexer, or the newest 2,048 (the device's range form)")
+    ap.add_argument("--ages", action="store_true", help="the first pass's attention mass by the entries' age")
     ap.add_argument("recordings", nargs="+", help="<name>=<seq.pt>")
     args = ap.parse_args()
     torch.set_num_threads(args.threads)
     os.makedirs(args.out, exist_ok=True)
     t0 = time.perf_counter()
     layer = (SelMTP if args.formats == "fp32" else DeviceFormats).from_checkpoint()
+    layer.select = args.select
     if args.formats != "fp32":
         layer.input_form = {"device": "x", "device-table": "table", "device-table-const": "table-const"}[args.formats]
         if layer.input_form == "table-const":
@@ -317,7 +336,27 @@ def main():
     for item in args.recordings:
         name, path = item.split("=", 1)
         t1 = time.perf_counter()
+        if args.ages:
+            layer.age_bins, layer.age_mass = [0, 1, 16, 64, 256, 1024, 2048, 4096], []
         res = run(layer, emb, head, path, args.depth, cache_start=args.cache_start, window=args.window)
+        if args.ages:
+            N = int(res["prompt_len"])
+            vis = torch.cat([v for v, _, _ in layer.age_mass])
+            mass = torch.cat([m for _, m, _ in layer.age_mass])
+            count = torch.cat([c for _, _, c in layer.age_mass])
+            rows = vis >= N  # (rows at decode positions; the first pass and the fill both pass here)
+            edges = layer.age_bins
+            print(
+                f"HY4_G50D control {name} [{args.formats}, select {args.select}] ATTENTION MASS BY AGE over {int(rows.sum())} row "
+                f"passes at decode positions (mean over heads and rows; the sink takes the rest): "
+                + ", ".join(
+                    f"age {edges[i]}..{(edges[i + 1] - 1) if i + 1 < len(edges) else 'more'}: mass {float(mass[rows, i].mean()):.4f} "
+                    f"on {float(count[rows, i].float().mean()):.0f} entries"
+                    for i in range(len(edges))
+                ),
+                flush=True,
+            )
+            layer.age_bins = None
         torch.save(res, os.path.join(args.out, f"{name}.pt"))
         a = res["accepted"]
         print(
