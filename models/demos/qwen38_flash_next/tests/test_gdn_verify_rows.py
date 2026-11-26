@@ -348,3 +348,36 @@ def test_recurrence_inputs_of_all_rows_are_the_per_token_inputs_concatenated(n, 
     for i, name in enumerate(("q", "k", "v", "beta", "g")):
         assert torch.equal(got[i], torch.cat([p[i] for p in per_token], dim=0)), name
     assert not any(id(t) in ops.freed for t in (conv, beta_all, g_all))
+
+
+class _NoSliceShape(tuple):
+    """A shape that, like ttnn.Shape, takes an int index but no slice."""
+
+    def __getitem__(self, i):
+        if isinstance(i, slice):
+            raise TypeError("ttnn.Shape takes no slice")
+        return tuple.__getitem__(self, i)
+
+
+class _DeviceLike:
+    """A torch tensor behind a ttnn-like shape (the 11-26 Galaxy run failed on conv.shape[:-1])."""
+
+    def __init__(self, t):
+        self.t = t
+        self.shape = _NoSliceShape(t.shape)
+
+
+class _UnwrapOps(TorchOps):
+    def slice(self, x, start, end, **kw):
+        return super().slice(x.t if isinstance(x, _DeviceLike) else x, start, end, **kw)
+
+
+def test_recurrence_inputs_take_a_ttnn_like_shape():
+    gen = torch.Generator().manual_seed(9)
+    n, rows = 2, 2 * USERS
+    conv = _bf16(torch.randn(n, USERS, C, generator=gen))
+    beta_all, g_all = torch.rand(1, rows, NV, generator=gen), -torch.rand(1, rows, NV, generator=gen)
+    dims = (NK, NV, DK, DV, KEY_DIM)
+    got = verify_rows_inputs(_UnwrapOps(), _DeviceLike(conv), beta_all, g_all, n, USERS, dims, None)
+    want = verify_rows_inputs(TorchOps(), conv, beta_all, g_all, n, USERS, dims, None)
+    assert all(torch.equal(a, b) for a, b in zip(got, want))
