@@ -82,11 +82,14 @@ REDUCE_SETS = {  # reduce cores: (of a head, of the root)
 REDUCE_CORES = int(os.environ.get("HY4_MLP_REDUCE", "8"))
 REDUCE, ROOT_REDUCE = REDUCE_SETS[REDUCE_CORES]
 # HY4_MLP_PAIR_SUM=1 / 0: the reduce cores sum their landings two slots at a time through the FPU
-# (fused/layer_common Transport(pair_sum=True)) / slot by slot in the SFPU, as it was. Unset: off at 8 rows (the
-# half as it was), on at 16 rows. Measured on 32 chips (logs g50m_r16_lat, g50m_r16_pair_lat): 8 rows, union 48:
-# 194.2 -> 186.1 us; 16 rows, 8 users x 2, union 83: 313.5 -> 297.5. F is then not the host's Float32 sum bit for
-# bit: 6 to 8 % of its elements differ, three quarters of those by one BFloat16 step, rms 1.0e-3 of F's (one more
-# rounding's worth); against exact arithmetic on the BFP4 weights F stays at pcc 1.00000.
+# (fused/layer_common Transport(pair_sum=True)) / slot by slot in the SFPU, as it was. Unset: ON, at 8 and at 16
+# rows (since 2026-11-26, round 4; before: off at 8 rows). Measured on 32 chips (logs g50m_r16_lat,
+# g50m_r16_pair_lat): 8 rows, union 48: 194.2 -> 186.1 us; 16 rows, 8 users x 2, union 83: 313.5 -> 297.5; the
+# 78-layer step's replay 34.80 -> 34.17 ms (g50_hs_L78_mlp, g50m_hs_L78_pair). F is then not the host's Float32 sum
+# bit for bit: 6 to 8 % of its elements differ, three quarters of those by one BFloat16 step, rms 1.0e-3 of F's
+# (one more rounding's worth); against exact arithmetic on the BFP4 weights F stays at pcc 1.00000. Tokens of the
+# 6-layer DecodeModel against the goldens: prompt 31 216 -> 224 of 256, prompt 3000 48 of 48 both ways
+# (g50m_dm6_P31_r3 / _pair, g50m_dm6_P3000_after / _pair). HY4_MLP_PAIR_SUM=0: the sums as they were.
 PAIR_SUM = {"1": True, "0": False}.get(os.environ.get("HY4_MLP_PAIR_SUM", ""))
 # us the root's router cores wait after the launch before they prefetch the router's weights (the site fetches its fn
 # pages from DRAM first: with 0 the site took 43 us instead of 33; 16 is the shortest of 0 / 10 / 16 / 22 / 28 that
@@ -257,7 +260,7 @@ class MlpLayer:
             and no post-mix (fused/ihc_site does not take such an F apart).
         f (16 rows, out_split False): F's buffer; made here when None.
         pair_sum: the reduce cores' sums two slots at a time through the FPU (Transport(pair_sum=); default:
-            HY4_MLP_PAIR_SUM, else off at 8 rows and on at 16); set on a caller's transport as well.
+            HY4_MLP_PAIR_SUM, else on); set on a caller's transport as well.
         shared_with: another MlpLayer, built first with the larger row count and its own arena: the other program
             set of the same layers ("the 8-row programs on the 16-row layout"). This one then uses that one's arena
             at its offsets, its site and the site's rows, its hub's small tensors (scores, picks, bias, status, the
@@ -291,7 +294,7 @@ class MlpLayer:
         assert not wide or (not dense and split != "tp32"), "16 rows: a MoE layer in a grouped split"
         heads, roots = reduce_cores if reduce_cores is not None else ((REDUCE16, ROOT_REDUCE) if wide else (REDUCE, ROOT_REDUCE))
         self.reduce, self.root_reduce = [tuple(c) for c in heads], [tuple(c) for c in roots]
-        self.pair_sum = pair_sum if pair_sum is not None else (PAIR_SUM if PAIR_SUM is not None else wide)
+        self.pair_sum = pair_sum if pair_sum is not None else (PAIR_SUM if PAIR_SUM is not None else True)
         # dense: layer 0's FFN as DENSE_SLICES always-on plain slots of two BFP4 terms each (fused/moe/prepare.py
         # dense_experts), no router: the slots are the same on every step and are written to the hubs' meta buffers
         self.dense = dense
