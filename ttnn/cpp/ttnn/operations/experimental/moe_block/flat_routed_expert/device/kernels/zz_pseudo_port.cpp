@@ -35,7 +35,9 @@ void kernel_main() {
     const uint32_t send_bytes = get_arg_val<uint32_t>(9);
     const uint32_t words = get_arg_val<uint32_t>(10);
     const uint32_t experts = get_arg_val<uint32_t>(11);
-    const uint32_t batch = get_arg_val<uint32_t>(12);
+    const uint32_t batch_arg = get_arg_val<uint32_t>(12);
+    const bool pull = (batch_arg >> 31) != 0;  // (pull grants: the writers read the count published after landed)
+    const uint32_t batch = batch_arg & 0x7FFFFFFF;
     constexpr uint32_t kPortXy = 13;
     const uint32_t writer_xy = kPortXy + ports;
     auto xy_addr = [](uint32_t xy, uint32_t addr) { return get_noc_addr(xy & 0xFFFF, xy >> 16, addr); };
@@ -81,6 +83,8 @@ void kernel_main() {
             noc_semaphore_inc(xy_addr(get_arg_val<uint32_t>(writer_xy + w), words + 4 * port), n);
         }
     };
+    volatile tt_l1_ptr uint32_t* published = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(landed_addr + 128);
+    *published = slots;  // (before the first grants: a writer reads it only after using those)
     WAYPOINT("PGRA");
     DPRINT("P{} gate passed\n", port);
     grant(slots);
@@ -97,7 +101,16 @@ void kernel_main() {
             m = v < m ? v : m;
         }
         if (++spins % 2000000 == 0) {
-            DPRINT("P{} taken {} m {} l0 {} l31 {} c0 {}\n", port, taken, m, landed[0], landed[writers - 1], counts[0]);
+            DPRINT(
+                "P{} taken {} m {} l0 {} l31 {} c0 {} pub {} at {}\n",
+                port,
+                taken,
+                m,
+                landed[0],
+                landed[writers - 1],
+                counts[0],
+                *published,
+                (uint32_t)published);
         }
         while (taken < m) {
             if (send_bytes != 0) {
@@ -108,7 +121,11 @@ void kernel_main() {
         }
         if (pending >= batch || (pending != 0 && taken == m)) {
             noc_async_write_barrier();  // (the slots' bytes have left before they are granted again)
-            grant(pending);
+            if (pull) {
+                *published = slots + taken;
+            } else {
+                grant(pending);
+            }
             pending = 0;
         }
         if (!done) {

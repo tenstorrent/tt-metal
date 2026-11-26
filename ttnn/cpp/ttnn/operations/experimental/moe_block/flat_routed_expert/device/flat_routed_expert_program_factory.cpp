@@ -430,6 +430,7 @@ FlatProgramHandles add_flat_routed_expert_program(
     options["zz_dn_d0"] = std::getenv("FLAT_DN_D0") ? uint32_t(std::atoi(std::getenv("FLAT_DN_D0"))) : 0u;
     options["zz_dn_d1"] = std::getenv("FLAT_DN_D1") ? uint32_t(std::atoi(std::getenv("FLAT_DN_D1"))) : 0u;
     options["zz_gu_rif0"] = std::getenv("FLAT_GU_RIF0") ? uint32_t(std::atoi(std::getenv("FLAT_GU_RIF0"))) : 0u;
+    options["zz_pseudo_pull"] = std::getenv("FLAT_PSEUDO_PULL") && std::getenv("FLAT_PSEUDO_PULL")[0] == '1' ? 1u : 0u;
     options["zz_pseudo_ports"] =
         cfg.y_l1 && std::getenv("FLAT_PSEUDO_PORTS") ? uint32_t(std::atoi(std::getenv("FLAT_PSEUDO_PORTS"))) : 0u;
     options["zz_iso"] =
@@ -1139,8 +1140,22 @@ static std::vector<FlatAddrPatch> add_pseudo_combine(
     for (uint32_t q = 0; q < P; ++q) {
         // (FLAT_PSEUDO_SEND=0: the ports send nothing)
         const bool send = !(std::getenv("FLAT_PSEUDO_SEND") && std::getenv("FLAT_PSEUDO_SEND")[0] == '0');
+        // (arg 12, the grant batch; with pull grants 0x80000000 | batch: the port only publishes its grant count)
+        const bool pull = std::getenv("FLAT_PSEUDO_PULL") && std::getenv("FLAT_PSEUDO_PULL")[0] == '1';
         std::vector<uint32_t> a = {
-            0, 0, 0, 0, q, P, W, S, stride, send ? row_bytes + 32 : 0u, 0, cfg.experts_per_chip, B};
+            0,
+            0,
+            0,
+            0,
+            q,
+            P,
+            W,
+            S,
+            stride,
+            send ? row_bytes + 32 : 0u,
+            0,
+            cfg.experts_per_chip,
+            pull ? (0x80000000u | B) : B};
         for (const auto& c : ports) {
             a.push_back(noc_xy(c));
         }

@@ -32,6 +32,7 @@ inline constexpr uint32_t gu_rif0 = get_named_compile_time_arg_val("zz_gu_rif0")
 // pseudo combine (host FLAT_PSEUDO_PORTS=P): the y writers hand rows to P pseudo ports, row % P, no row table;
 // the zero gate is semaphore 0 on port 0 (kernels/zz_pseudo_port.cpp)
 inline constexpr uint32_t pseudo_ports = get_named_compile_time_arg_val("zz_pseudo_ports");
+inline constexpr uint32_t pseudo_pull = get_named_compile_time_arg_val("zz_pseudo_pull");  // (host FLAT_PSEUDO_PULL=1)
 }  // namespace zz
 
 #define ZZ_COUNTER(name) [[maybe_unused]] uint32_t name = 0

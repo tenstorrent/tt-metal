@@ -513,3 +513,30 @@ there is the change to make). The pseudo combine passes W (FLAT_PSEUDO_TRAILERS=
 us (+27 the row-major down compute, ~+11 the protocol, the rest the data), 64 experts M 320 +199 (+5.3%), M 480 +380
 (+7.5%). custom_mm with row-major y still hangs with pack_untilize_dest_init ahead of the custom_mm init too - not
 solved; down stays on matmul_block with row-major y.
+
+## Pull grants (FLAT_PSEUDO_PULL=1): slower than the ports' pushed grants
+
+The port publishes its grant count (slots + rows taken, after its sends' barrier) in a word after its landed counters
+and pushes only the first S grants; a writer out of grants for port d reads that word (4 B NoC read into a 64-byte
+aligned scratch word: a NoC read keeps the source's offset - into the grant word at words + 4 d it landed elsewhere
+and hung). us, 8 ports, block cfg:
+
+| | push (32 atomics a batch) | pull, read + barrier | pull, one read in flight on its own id |
+|---|---|---|---|
+| 16 experts M 320 | 1066.1 | 1145.1 | 1089.3 |
+| 16 experts M 480 | 1452.2 | 1529.4 | 1544.0 |
+| 64 experts M 320 | 3974.9 | 4489.5 | 4157.3 |
+
+(grant batch 1 with pull: no change.) A pull is a round trip found out only once the writer is stuck, its read
+request queued behind the weight reads in the NIU's issue order (the barrier version waits for the weights' reads
+too); pushed grants arrive before they are needed. Kept as a measurement switch.
+
+ttsim's NoC model (ttsim-private src/noc_perf.h, Blackhole) on the hand-off: a request costs its NIU a 12-cycle issue
+slot (all command buffers of a NoC), a packet is ceil(bytes / 64) + 1 flits (header separate), 1 flit a cycle a link /
+ejection, ~9 cycles a hop, ack / atomic / 4-byte read round trips ~290-300 cycles at R = 29 hops; no L1 bank or
+unpacker contention modeled on Blackhole, the NoCs independent. Our hand-off in it: the busiest port's ejection ~11% of
+a 1 ms call, a writer's NIU issue ~4.5%, the trailer writer's ~9% (its 5120 extra writes: ~61k issue cycles, ~45 us) -
+no NoC resource near saturation. Consistent with the measurements: half the bytes / 32x fewer packets / no sends at the
+ports change nothing, the trailers moved off one writer -46 us (the model's 45 us of that writer's issue); what is left
+is the RISC-V issue work and the latency chain (ack -> landed -> grant), which the model does not cost (RISC-V) or
+costs only as latency.

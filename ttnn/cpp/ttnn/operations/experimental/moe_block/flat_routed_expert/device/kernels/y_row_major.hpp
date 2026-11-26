@@ -354,6 +354,35 @@ private:
         };
         for (; unit_end < rows; ++unit_end) {
             const uint32_t d = destination_of(unit_end);
+            if constexpr (zz::pseudo_pull != 0) {
+                // (MEASUREMENT, pull grants: out of grants for d - read the port's published grant count, the word
+                // after its landed counters, into this core's grant word)
+                // (into a 64-byte aligned scratch word, the published word's alignment: a NoC read keeps the source's
+                // offset - the last 2 KB of this core's 16 KB of words, 64 B a destination. One read in flight, on its
+                // own transaction id (15; the weight reads use 0), picked up on a later call: not behind the weights)
+                constexpr uint32_t kPullTrid = 15;
+                static uint32_t pull_d = 0xFFFFFFFF;
+                if (pull_d != 0xFFFFFFFF && ncrisc_noc_read_with_transaction_id_flushed(y_noc, kPullTrid)) {
+                    invalidate_l1_cache();
+                    const uint32_t v =
+                        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(state.words + 16384 - 2048 + 64 * pull_d);
+                    if (v > state.grants[pull_d]) {
+                        state.grants[pull_d] = v;
+                    }
+                    pull_d = 0xFFFFFFFF;
+                }
+                if (pull_d == 0xFFFFFFFF &&
+                    state.grants[d] - state.grants_before[d] < state.rows_issued[d] + unit_rows[d] + 1) {
+                    pull_d = d;
+                    noc_async_read_set_trid(kPullTrid, y_noc);
+                    noc_async_read(
+                        get_noc_addr(state.dest_x[d], state.dest_y[d], state.dest_landed[d] + 128, y_noc),
+                        state.words + 16384 - 2048 + 64 * d,
+                        4,
+                        y_noc);
+                    noc_async_read_set_trid(0, y_noc);
+                }
+            }
             if (state.grants[d] - state.grants_before[d] < state.rows_issued[d] + unit_rows[d] + 1) {
 #ifdef ZZ_TIMING
                 zz_block_d = d;
