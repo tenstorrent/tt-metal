@@ -21,7 +21,7 @@ forward(x): x [1, 1, N, H] TILE (N tokens of this row) -> [1, 1, N, H] TILE, rep
 import collections
 import functools
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import torch
@@ -31,7 +31,13 @@ import ttnn
 from models.demos.blackhole.qwen36.tt import tp_common as tpc
 from models.demos.qwen38_flash_next.sim import PACKER_L1_ACC
 from models.demos.qwen38_flash_next.tt.fused import router_tail as fused_router_tail
-from models.demos.qwen38_flash_next.tt.matmul_configs import call_program_config
+from models.demos.qwen38_flash_next.tt.matmul_configs import (
+    DECODE_CONFIGS,
+    DECODE_MATMULS,
+    call_program_config,
+    check,
+    mcast_1d_config,
+)
 from models.demos.qwen38_flash_next.tt.sparse_moe import SPARSE_MIN_TOKENS_PER_ROW, SparseRoutedExperts
 from models.tt_dit.utils.tensor import prepare_for_fused_swiglu
 
@@ -91,17 +97,25 @@ DOWN_MAX_TOKENS_PER_ROW = 128  # largest swept N
 # i.e. -1.8 / -4.2 / -4.8 ms per 48-layer step; it fit in L1 next to the decode step's other buffers.
 L1_ROUTED_MAX_ROWS = 4 * ttnn.TILE_SIZE
 MAX_SUBBLOCK_TILES = 4  # out_subblock_h * out_subblock_w limit with fp32 dest accumulation
-# A speculative verify step dispatches 32 (k + 1) rows (k <= 3: up to 4 tile rows). Its down projection runs one tile
-# row at a time (decode_glue): each 32-row slice is split per expert as a view and runs the decode step's tuned program
-# (matmul_configs routed_down), where the whole m took 16 slices + a concat and the default program (203.5 vs 84.7 us
-# at m = 32, 2026-11-17 sweep). Each output row is then computed by the plain step's program, bitwise its rounding.
-ROW_TILED_DOWN_MAX_ROWS = L1_ROUTED_MAX_ROWS
+# A speculative verify step dispatches 32 (k + 1) rows (k <= 3: up to 4 tile rows). Its down projection runs as one
+# call on the decode step's tuned routed_down program (matmul_configs DECODE_CONFIGS) widened to all of its tile rows
+# (1D, per_core_M = m / 32: the weights are read once), where the default program ran before. Measured on the Galaxy
+# 2026-11-26 (test_galaxy_moe_verify_rows, routed path, ms per layer at 64 / 96 / 128 rows): default 0.624 / 0.669 /
+# 0.733, one tile row at a time on the 32-row program 0.571 / 0.696 / 0.838 (it reads the weights m / 32 times), this
+# 0.506 / 0.552 / 0.618: -5.6 / -5.6 / -5.5 ms per 48-layer step vs the default. Neither changed the verify rows'
+# rounding vs the plain step (75 / 10240 values differ either way: the cause is elsewhere).
+VERIFY_DOWN_MAX_ROWS = L1_ROUTED_MAX_ROWS  # the swept verify widths
 
 
-def row_tiled_down(m, decode_glue):
-    """Whether the routed down projection of m dispatched rows runs one tile row at a time (_routed_down): verify
-    shapes, 2 .. ROW_TILED_DOWN_MAX_ROWS / 32 whole tile rows, with the decode glue on."""
-    return bool(decode_glue) and m % ttnn.TILE_SIZE == 0 and ttnn.TILE_SIZE < m <= ROW_TILED_DOWN_MAX_ROWS
+def verify_down_config(m, inter, hidden, experts_per_device, device_grid):
+    """The tuned routed_down 1D program over m dispatched rows of a verify step (2 .. VERIFY_DOWN_MAX_ROWS / 32 whole
+    tile rows), or None outside that range or when it fails matmul_configs.check on this device."""
+    if not (m % ttnn.TILE_SIZE == 0 and ttnn.TILE_SIZE < m <= VERIFY_DOWN_MAX_ROWS):
+        return None
+    mm = replace(DECODE_MATMULS["routed_down"], m=m, k=inter, n=hidden, batch=experts_per_device)
+    grid, in0_block_w = DECODE_CONFIGS["routed_down"]
+    config = mcast_1d_config(mm, grid, in0_block_w)
+    return None if check(mm, config, device_grid) else config
 
 
 def down_program_config(n, m, inter, hidden, device_grid):
@@ -919,36 +933,29 @@ class Qwen38MoE:
 
         return weighted_sum_eltwise(combined, weights, mem)
 
-    def _down_one(self, act, n, m, mem):
+    def _down_config(self, per_expert_act, n, m):
+        """The program of the batched expert down projection at m dispatched rows (None: the default program): the
+        swept 2D config, else the decode step's tuned routed_down at one tile row, else at verify shapes the same
+        program over all of its rows (verify_down_config), with the tuned decode configs on."""
+        cfg, epd = self.cfg, self.experts_per_device
+        return (
+            down_program_config(n, m, cfg.inter, cfg.hidden, self.grid)
+            or self._decode_config("routed_down", per_expert_act, self.w_down, batch=epd)
+            or (verify_down_config(m, cfg.inter, cfg.hidden, epd, self.grid) if cfg.decode_matmul_configs else None)
+        )
+
+    def _routed_down(self, act, n, m, mem):
         """The batched expert down projection of act [1, 1, m, epd*I] -> [1, epd, m, H] (act freed)."""
         cfg, epd = self.cfg, self.experts_per_device
         per_expert_act, act = split_experts(act, epd, cfg.inter, mem, as_view=cfg.decode_glue and m == ttnn.TILE_SIZE)
         out = ttnn.matmul(
             per_expert_act,
             self.w_down,
-            program_config=down_program_config(n, m, cfg.inter, cfg.hidden, self.grid)
-            or self._decode_config("routed_down", per_expert_act, self.w_down, batch=epd),
-            compute_kernel_config=COMPUTE_HIFI2,
+            program_config=self._down_config(per_expert_act, n, m),
+            compute_kernel_config=self.expert_compute,
             memory_config=mem,
         )
         ttnn.deallocate(act)
-        return out
-
-    def _routed_down(self, act, n, m, mem):
-        """act [1, 1, m, epd*I] (freed) -> the experts' outputs [1, epd, m, H]. At verify shapes (row_tiled_down) one
-        tile row at a time, each as a decode step's (_down_one at m = 32: the view split and the tuned program), the
-        rows joined on the token dim (tile-aligned)."""
-        if not row_tiled_down(m, self.cfg.decode_glue):
-            return self._down_one(act, n, m, mem)
-        T, width = ttnn.TILE_SIZE, act.shape[-1]
-        parts = []
-        for r in range(m // T):
-            row = ttnn.slice(act, (0, 0, r * T, 0), (1, 1, (r + 1) * T, width), memory_config=mem)
-            parts.append(self._down_one(row, n, T, mem))
-        ttnn.deallocate(act)
-        out = ttnn.concat(parts, dim=2, memory_config=mem)
-        for t in parts:
-            ttnn.deallocate(t)
         return out
 
     def _shared_projections_fused(self, x):

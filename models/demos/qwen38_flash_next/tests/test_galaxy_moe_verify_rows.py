@@ -15,15 +15,16 @@ L1 / glue / matmul configs on):
   routed     Qwen38MoE._routed_partial on precomputed routing: dispatch, tilize, expert matmuls, combine, weighted sum
   shared     Qwen38MoE._shared_partial
 
-The routed down projection at k >= 1, three ways (the serving path is `routed`):
+The routed down projection at k >= 1, two ways (the serving path is `routed`):
 
-  routed                one tile row at a time (tt/moe.py row_tiled_down, the default since 2026-11-26): each 32-row
-                        slice split as a view, on the decode step's tuned program (matmul_configs routed_down)
-  routed-whole-default  the whole m at once: 16 slices + concat, the default matmul program (the path before)
-  routed-whole-tuned    the whole m at once: 16 slices + concat, the tuned 1D program with per_core_M = m / 32 (reads
-                        each expert's weights once, where row-tiled reads them m / 32 times)
+  routed                the whole m on the decode step's tuned routed_down 1D program with per_core_M = m / 32
+                        (tt/moe.py verify_down_config, the default since 2026-11-26 night)
+  routed-whole-default  the whole m on the default matmul program (the path before)
 
-The L1 intermediates are kept up to m = 128 in all three (tt/moe.py L1_ROUTED_MAX_ROWS, measured 2026-11-26).
+(11-26 night: one tile row at a time on the 32-row program lost to both at k = 2, 3 and to the tuned call at every k:
+0.571 / 0.696 / 0.838 vs tuned 0.506 / 0.552 / 0.618 ms per layer; removed.)
+
+The L1 intermediates are kept up to m = 128 in both (tt/moe.py L1_ROUTED_MAX_ROWS, measured 2026-11-26).
 
 Random weights: today's routed path computes all local experts for every dispatched row whatever the routing, so its
 cost does not depend on which experts are picked. Prints `MOE_VERIFY_ROWS ...` lines; per extra input over the 48
@@ -32,7 +33,6 @@ layers = (ms(k) - ms(0)) / k * 48.
   pytest models/demos/qwen38_flash_next/tests/test_galaxy_moe_verify_rows.py -s | grep MOE_VERIFY_ROWS
 """
 
-from dataclasses import replace
 
 import pytest
 import torch
@@ -41,32 +41,14 @@ import ttnn
 from models.demos.qwen38_flash_next.tests import hf_reference as ref
 from models.demos.qwen38_flash_next.tests.galaxy import GALAXY_MESH, parametrize_galaxy, to_rows
 from models.demos.qwen38_flash_next.tests.test_galaxy_moe_decode_latency import TRACE_REGION_BYTES, replay_ms
-from models.demos.qwen38_flash_next.tt.matmul_configs import DECODE_CONFIGS, DECODE_MATMULS, check, mcast_1d_config
-from models.demos.qwen38_flash_next.tt.moe import COMPUTE_HIFI2, MoEConfig, Qwen38MoE, row_tiled_down, split_experts
+from models.demos.qwen38_flash_next.tt.moe import MoEConfig, Qwen38MoE, verify_down_config
 
 USERS_PER_ROW = GALAXY_MESH[1]
 MODEL_MOE_LAYERS = 48
 MAX_K = 3
 
 
-ROUTED_VARIANTS = ("routed-whole-default", "routed-whole-tuned")
-
-
-def _down_whole_tuned(moe, act, m, mem):
-    """The whole-m down projection on the tuned 1D program of routed_down with per_core_M = m / 32 (a sweep candidate
-    against the row-tiled serving path; at m = 32 it is the decode step's program)."""
-    cfg, epd = moe.cfg, moe.experts_per_device
-    per_expert, act = split_experts(act, epd, cfg.inter, mem, as_view=m == ttnn.TILE_SIZE)
-    grid, in0_block_w = DECODE_CONFIGS["routed_down"]
-    mm = replace(DECODE_MATMULS["routed_down"], m=m, k=cfg.inter, n=cfg.hidden, batch=epd)
-    config = mcast_1d_config(mm, grid, in0_block_w)
-    problems = check(mm, config, moe.grid)
-    assert not problems, f"routed-whole-tuned at m = {m}: {problems}"
-    out = ttnn.matmul(
-        per_expert, moe.w_down, program_config=config, compute_kernel_config=COMPUTE_HIFI2, memory_config=mem
-    )
-    ttnn.deallocate(act)
-    return out
+ROUTED_VARIANTS = ("routed-whole-default",)
 
 
 def _serving_moe(mesh_device):
@@ -90,9 +72,7 @@ def _serving_moe(mesh_device):
 @torch.no_grad()
 @parametrize_galaxy(trace_region_size=TRACE_REGION_BYTES)
 @pytest.mark.parametrize("k", list(range(MAX_K + 1)))
-@pytest.mark.parametrize(
-    "target", ["full-moe", "router", "routed", "routed-whole-default", "routed-whole-tuned", "shared"]
-)
+@pytest.mark.parametrize("target", ["full-moe", "router", "routed", "routed-whole-default", "shared"])
 def test_moe_verify_rows(mesh_device, target, k):
     rows = mesh_device.shape[0]
     cfg, moe = _serving_moe(mesh_device)
@@ -102,10 +82,9 @@ def test_moe_verify_rows(mesh_device, target, k):
     indices = weights = None
     if target.startswith("routed"):
         indices, weights = moe.route(x)
-    if target == "routed-whole-default":
-        moe._routed_down = moe._down_one
-    if target == "routed-whole-tuned":
-        moe._routed_down = lambda act, n_, m_, mem: _down_whole_tuned(moe, act, m_, mem)
+    if target == "routed-whole-default":  # the path before: no tuned program above one tile row
+        serving = moe._down_config
+        moe._down_config = lambda act, n_, m_: serving(act, n_, m_) if m_ == ttnn.TILE_SIZE else None
     calls = {
         "full-moe": lambda: moe.forward(x),
         "router": lambda: moe.route(x),
@@ -114,11 +93,8 @@ def test_moe_verify_rows(mesh_device, target, k):
     calls.update({t: (lambda: moe._routed_partial(x, indices, weights)) for t in ("routed", *ROUTED_VARIANTS)})
     ms = replay_ms(mesh_device, calls[target])
     path = "l1" if moe._routed_memory_config(m) == ttnn.L1_MEMORY_CONFIG else "dram"
-    down = (
-        target.removeprefix("routed-")
-        if target in ROUTED_VARIANTS
-        else ("row-tiled" if row_tiled_down(m, True) else "one")
-    )
+    tuned = verify_down_config(m, cfg.moe_intermediate_size, cfg.hidden_size, moe.experts_per_device, moe.grid)
+    down = target.removeprefix("routed-") if target in ROUTED_VARIANTS else ("whole-tuned" if tuned else "decode")
     print(
         f"MOE_VERIFY_ROWS target={target} k={k} tokens_per_row={n} dispatched_rows={m} routed_intermediates={path} "
         f"down={down} "
@@ -136,12 +112,10 @@ def test_moe_verify_rows(mesh_device, target, k):
 def test_moe_rows_bitwise_vs_plain(mesh_device, k):
     """The same 4 tokens per mesh row through the MoE alone (a plain decode step's shape, m = 32 dispatched rows) and
     as the first rows of a width-k verify call (m = 32 (k + 1)): bitwise equal unless the verify shape runs other
-    programs. Until 2026-11-26 the routed down projection lost its tuned decode config above one tile row of
-    dispatched rows (11-26 morning: 75 / 10240 values differed); it now runs one tile row at a time on the decode
-    program (row_tiled_down), so its rows round as the plain step's. The gate / up matmuls still pick their default
-    program by shape; a different K blocking there can still round bf16 outputs differently (a suspect for
-    speculative outputs leaving plain greedy at near-ties). Prints MOE_ROWS_BITWISE; asserts nothing about equality,
-    only that the outputs are close."""
+    programs. 75 / 10240 values differ at every k, on the default down program (11-26 morning), one tile row at a
+    time on the decode program and the tuned whole-m program (11-26 night) alike: the down projection is not the cause
+    (test_moe_rows_bitwise_by_stage splits it by stage). A suspect for speculative outputs leaving plain greedy at
+    near-ties. Prints MOE_ROWS_BITWISE; asserts nothing about equality, only that the outputs are close."""
     rows = mesh_device.shape[0]
     cfg, moe = _serving_moe(mesh_device)
     n = USERS_PER_ROW * (k + 1)
