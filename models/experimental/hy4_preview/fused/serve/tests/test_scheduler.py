@@ -461,6 +461,25 @@ def test_block_max_changed_while_serving():
     assert sched.fatal is None
 
 
+def test_few_rows_policy():
+    """few_rows: a prefill pass only while at most N conversations decode, or once the oldest request has waited W."""
+    from models.experimental.hy4_preview.fused.serve import policy as pol
+
+    p = pol.make("few_rows", 2, 5.0)
+    view = lambda **kw: pol.View(**{**dict(prefill_waiting=1, oldest_wait_s=0.0, rows_active=0, rows_free=8, ready=0, decode_since_prefill=0), **kw})
+    assert p.choose(view(rows_active=0)) == pol.PREFILL and p.choose(view(rows_active=2)) == pol.PREFILL
+    assert p.choose(view(rows_active=3)) == pol.DECODE and p.choose(view(rows_active=3, oldest_wait_s=5.0)) == pol.PREFILL
+    assert p.choose(view(prefill_waiting=0, rows_active=3)) == pol.DECODE and p.choose(view(prefill_waiting=0)) == pol.IDLE
+    assert pol.make("few_rows", 0, 2.0).choose(view(rows_active=1)) == pol.DECODE  # (0 rows: decode first)
+    cfg, eng, sched, client = make(kv_tokens=64 * FRAME, policy="few_rows", policy_k=2, max_wait_s=5.0)
+    rng = np.random.default_rng(16)
+    reqs = [client.send(rng.integers(0, 120000, 9000 + 100 * i).astype(np.int32), 40, ignore_eos=True) for i in range(10)]
+    assert client.wait(*reqs) == ["length"] * 10 and all(len(client.out[r.rid]) == 40 for r in reqs)
+    sched.store.check()
+    sched.stop()
+    assert sched.fatal is None
+
+
 def test_policy_changed_while_serving():
     """set_policy between passes: the loop goes on with the new rule (decode first: while a row decodes a waiting
     prefill is held back, at most max_wait_s), every request gets its tokens."""

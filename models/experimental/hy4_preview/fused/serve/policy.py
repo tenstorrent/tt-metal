@@ -106,9 +106,30 @@ class FillRows(Policy):
         return f"fill_rows(prefill first while a row is free and the prefill has <= {self.short} passes; else 1 prefill : {self.k} decode)"
 
 
+class FewRows(Policy):
+    """Prefill passes gathered into the moments when few conversations are live: a prefill pass only while at most
+    ``rows`` conversations decode (0: none, which is decode first), or when the oldest request has waited
+    ``max_wait_s`` for its prefill (then prefill passes run until no request is that old)."""
+
+    name = "few_rows"
+
+    def __init__(self, rows: int = 2, max_wait_s: float = 5.0):
+        self.rows, self.max_wait_s = rows, max_wait_s
+
+    def choose(self, v: View) -> str:
+        if v.prefill_waiting and (v.rows_active <= self.rows or v.oldest_wait_s >= self.max_wait_s):
+            return PREFILL
+        return DECODE if v.can_decode else IDLE
+
+    def describe(self) -> str:
+        return f"few_rows(prefill while <= {self.rows} rows decode, or after {self.max_wait_s:g} s)"
+
+
 def make(name: str, k: int = 12, max_wait_s: float = 2.0) -> Policy:
     if name == "prefill_first":
         return PrefillFirst()
+    if name == "few_rows":  # (k: the rows)
+        return FewRows(k, max_wait_s)
     if name == "decode_first":
         return DecodeFirst(max_wait_s)
     if name == "ratio":
