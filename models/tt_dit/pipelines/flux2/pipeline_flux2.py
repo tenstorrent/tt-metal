@@ -27,7 +27,7 @@ from ...models.vae.vae import flat_to_row_major
 from ...models.vae.vae_flux2 import Flux2VaeDecoder, Flux2VaeEncoder
 from ...parallel.config import DiTGParallelConfigNoCFG, EncoderParallelConfig, Flux2VaeParallelConfig, ParallelFactor
 from ...parallel.manager import CCLManager
-from ...utils import cache
+from ...utils import cache, tensor
 from ...utils.padding import PaddingConfig
 from ...utils.tensor import fast_device_to_host, float_to_uint8, from_torch
 from ...utils.tracing import StateTensor, Tracer
@@ -41,10 +41,8 @@ if TYPE_CHECKING:
 _T = TypeVar("_T")
 
 # The image sizes (width, height) a pipeline supports by default: the square sizes the inference
-# server offers. Other sizes work where each device's share of the latents
-# passes the decoder's checks, whole tiles of tokens where the VAE rows are not
-# on the SP axis, and a whole number of tiles of pixels per device in the fused
-# group norm.
+# server offers. Other sizes work where the fused group norm accepts each
+# device's share of the latents, a whole number of tiles of pixels.
 _DEFAULT_RESOLUTIONS = ((1024, 1024), (2048, 2048))
 
 # The prompt's token count, padded to it whatever the prompt.
@@ -679,40 +677,13 @@ class Flux2Pipeline(PipelineAPIMixin):
         with event_section(on_event, "vae"):
             self._prepare_vae()
 
-            # Latents arrive SP-sharded on dim=1 (patchified token dim). Redistribute to
-            # whatever spatial sharding the VAE conv pyramid expects before unpatchifying.
-            #
-            # H (token dim=1): gather SP, then re-shard to H axis if on a different axis.
-            # W (spatial dim=2): can only be applied after unpatchify since H/W are interleaved
-            #   in patchified tokens; mesh_partition is applied right after the reshape below.
-            if self._vae_parallel.h_parallel is not None and self._vae_parallel.h_parallel.mesh_axis == sp_axis:
-                tt_latents = state.latents.data
-            else:
-                tt_latents = self._ccl_manager.all_gather(
-                    state.latents.data,
-                    dim=1,
-                    mesh_axis=sp_axis,
-                    use_hyperparams=True,
-                )
-                if self._vae_parallel.h_parallel is not None:
-                    tt_latents = ttnn.mesh_partition(
-                        tt_latents,
-                        dim=1,
-                        cluster_axis=self._vae_parallel.h_parallel.mesh_axis,
-                        memory_config=tt_latents.memory_config(),
-                    )
-
+            # Latents arrive SP-sharded on dim=1 (patchified token dim). The
+            # decoder undoes the patchify on the host and uploads the result
+            # split over its H and W axes.
+            latents = tensor.to_torch(state.latents.data, mesh_axes=(None, sp_axis, None))
             tt_latents = self._vae_decoder.preprocess_and_unpatchify(
-                tt_latents, height=latents_height, width=latents_width
+                latents, height=latents_height, width=latents_width
             )
-
-            if self._vae_parallel.w_parallel is not None:
-                tt_latents = ttnn.mesh_partition(
-                    tt_latents,
-                    dim=2,
-                    cluster_axis=self._vae_parallel.w_parallel.mesh_axis,
-                    memory_config=tt_latents.memory_config(),
-                )
 
             if self._keeps_size_state(traced):
                 tracer = self._vae_decoder_tracers.get((width, height))
