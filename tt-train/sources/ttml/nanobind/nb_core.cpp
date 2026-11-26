@@ -52,7 +52,7 @@ void py_module_types(nb::module_& m) {
     nb::class_<ttml::core::distributed::SocketManager>(py_distributed, "SocketManager");
     // Expose SocketType enum (not exposed by ttnn)
     ttml::nanobind::util::export_enum<ttnn::distributed::SocketType>(py_distributed);
-    // Expose multihost DistributedContext under core.distributed as a non-owning type (not exposed by ttnn)
+    // Expose multihost DistributedContext under core.distributed (ttnn binds free functions only, not the class)
     nb::class_<tt::tt_metal::distributed::multihost::DistributedContext>(py_distributed, "DistributedContext");
 
     // TTProfiler binding
@@ -315,15 +315,53 @@ void py_module(nb::module_& m) {
         using DistRank = tt::tt_metal::distributed::multihost::Rank;
         using DistTag = tt::tt_metal::distributed::multihost::Tag;
         auto py_dist_ctx = static_cast<nb::class_<DistributedContext>>(py_distributed.attr("DistributedContext"));
+        py_dist_ctx.def_static(
+            "get_current_world",
+            []() -> std::shared_ptr<DistributedContext> {
+                // get_current_world() would initialize MPI itself; a process that never asked for it is refused.
+                if (!DistributedContext::is_initialized()) {
+                    throw std::runtime_error(
+                        "the distributed context is not initialized: call ttnn.init_distributed_context() or "
+                        "AutoContext.get_instance().initialize_distributed_context() first");
+                }
+                return DistributedContext::get_current_world();
+            },
+            "This process's current world: the whole MPI job, or its own sub-context when tt-run split the job. "
+            "Raises when the distributed context is not initialized.");
         py_dist_ctx.def("size", [](DistributedContext& self) { return *self.size(); });
         py_dist_ctx.def("rank", [](DistributedContext& self) { return *self.rank(); });
-        py_dist_ctx.def("barrier", [](DistributedContext& self) { self.barrier(); });
+        // The collectives below block until every rank of the context joins, so they release the GIL like send and
+        // recv do: other Python threads of this process keep running meanwhile. Two threads must still not run
+        // collectives, or make sub-contexts or duplicates, on one context at the same time; a second thread needs a
+        // duplicate() of its own, made beforehand.
+        py_dist_ctx.def("barrier", [](DistributedContext& self) {
+            nb::gil_scoped_release release;
+            self.barrier();
+        });
+        py_dist_ctx.def(
+            "all_gather_int",
+            [](DistributedContext& self, int value) -> std::vector<int> {
+                std::vector<int> values(static_cast<std::size_t>(*self.size()));
+                {
+                    nb::gil_scoped_release release;
+                    self.all_gather(
+                        ttsl::Span<std::byte>(reinterpret_cast<std::byte*>(&value), sizeof(value)),
+                        ttsl::Span<std::byte>(
+                            reinterpret_cast<std::byte*>(values.data()), values.size() * sizeof(int)));
+                }
+                return values;
+            },
+            nb::arg("value"),
+            "Collective: every rank's `value`, in rank order.");
         py_dist_ctx.def(
             "create_sub_context",
             [](DistributedContext& self, const std::vector<int>& ranks) {
+                nb::gil_scoped_release release;
                 return self.create_sub_context(ttsl::Span<int>(const_cast<int*>(ranks.data()), ranks.size()));
             },
-            nb::arg("ranks"));
+            nb::arg("ranks"),
+            "Collective over the listed ranks only (MPI_Comm_create_group): a new context of `ranks`, ranks of this "
+            "context, numbered in list order. Every listed rank passes the same list; the other ranks do not call it.");
         // Byte-level point-to-point primitives — pure host-MPI, no device or
         // mesh-socket dependency. These are the operations the C++ training
         // stack uses underneath SocketManager (e.g. for the multi-host socket
