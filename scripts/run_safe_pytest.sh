@@ -1,7 +1,8 @@
 #!/bin/bash
-# Exabox login node: this machine has no devices; route to the reserved node (see scripts/exabox/README.md).
-if [[ "$(hostname -f 2>/dev/null)" =~ ^slurm-login-0[1-3]\. ]] && [ -z "${XRUN_BYPASS:-}" ] && [ -x "$(dirname "$0")/exabox/xrun" ]; then
-    exec "$(dirname "$0")/exabox/xrun" test "$@"
+# Exabox login node: no devices here; run on the reserved node (scripts/exabox/node-run).
+# --no-precompile: precompile gave wrong device results on the exabox reserved node.
+if [[ "$(hostname -f 2>/dev/null)" =~ ^slurm-login-0[1-3]\. ]] && [ -z "${XRUN_BYPASS:-}" ]; then
+    exec "$(dirname "$(readlink -f "$0")")/exabox/node-run" scripts/run_safe_pytest.sh --no-precompile "$@"
 fi
 # run_safe_pytest.sh - Cooperative device-aware test runner
 #
@@ -54,11 +55,8 @@ fi
 #                    (default: nproc).
 #   --no-precompile  Force-off: plain pytest, kernels compile on demand (inline & serial).
 #                    AUTO (neither flag given): decided from argv alone, no pre-pass. A whole
-#                    directory or whole test file -> ON. Up to $PRECOMPILE_NARROW_MAX_IDS (default 3)
-#                    ::nodeids and nothing else -> OFF: a handful of programs, the collect pass
-#                    cannot pay for itself. More ::nodeids (on the command line or in @argfiles)
-#                    -> ON. A -k filter -> OFF (its size is unknown from argv; pass --precompile for
-#                    a broad slice). Sim: OFF.
+#                    directory or whole test file -> ON. NARROW (a ::nodeid or a -k filter) -> a
+#                    handful of programs, the collect pass cannot pay for itself -> OFF. Sim: OFF.
 #   --jit-server[=host:port] / --no-jit-server
 #                    Route the precompile COMPILE STEP to a remote JIT server (default endpoint:
 #                    $TT_METAL_JIT_SERVER_ENDPOINT). Used only when the collected program count is
@@ -150,17 +148,7 @@ _emit_device_timing() {
     fi
     return $ec
 }
-
-# The script's only EXIT trap. bash keeps one EXIT handler and each `trap ... EXIT` replaces
-# the previous one, so later sections add their exit work here instead of registering a trap.
-# _emit_device_timing goes first: it records the script's exit status from $?. The other two
-# are defined further down; `declare -F` skips them on exits that happen before that point.
-_on_exit() {
-    _emit_device_timing
-    declare -F _print_total_runtime >/dev/null && _print_total_runtime
-    declare -F emit_missing_ttexalens_warning >/dev/null && emit_missing_ttexalens_warning
-}
-trap _on_exit EXIT
+trap _emit_device_timing EXIT
 
 # --- Detect simulator mode ---
 SIM_MODE=false
@@ -343,46 +331,24 @@ fi
 TT_TIMING_TEST_PATH="$TEST_PATH"
 
 # --- Precompile AUTO decision (argv only, no pre-pass) ---
-# Precompile has a fixed cost: the collect pass runs every selected body to find the distinct
-# programs before anything compiles. It pays off once there are more than ~3 programs to compile in
-# parallel (~1.1 s per program one at a time vs ~0.14 s each in parallel, measured on a 5,444-cell
-# golden suite). So a few ::nodeids stay plain, but a list of many (e.g. a 300-id golden chunk, ~200
-# programs: ~227 s plain vs ~31 s precompiled) must not. A whole directory / file passed alongside
-# ids keeps it on. A -k filter can select one test or thousands and argv cannot tell, so it stays
-# plain; callers running a broad -k slice pass --precompile. Explicit flags always win.
-PRECOMPILE_NARROW_MAX_IDS="${PRECOMPILE_NARROW_MAX_IDS:-3}"
+# A ::nodeid or a -k filter selects a handful of programs. For those the collect pass costs more
+# than the parallel compile saves (the compile is ~2s for one program, cold), so leave them plain.
+# Explicit --precompile / --no-precompile always win.
 PRECOMPILE_NARROW=false
-_n_ids=0
-_n_whole=0
-_has_k=false
-_skip_next=false
-for _arg in "${PYTEST_ARGS[@]}"; do
-    if [[ "$_skip_next" == true ]]; then _skip_next=false; continue; fi
-    case "$_arg" in
-        -k|--keyword) _has_k=true; _skip_next=true ;;
-        -k=*|--keyword=*) _has_k=true ;;
-        -m|-n|-p|-c|-o|-W|--deselect|--ignore|--rootdir|--junitxml|--maxfail|--timeout|--log-level) _skip_next=true ;;
-        -*) ;;
-        @*)  # pytest @argfile: one argument per line
-            if [[ -r "${_arg#@}" ]]; then
-                _n_ids=$((_n_ids + $(grep -c '::' "${_arg#@}" || true)))
-                _n_whole=$((_n_whole + $(grep -v '::' "${_arg#@}" | grep -c '[^[:space:]]' || true)))
-            fi ;;
-        *::*) _n_ids=$((_n_ids + 1)) ;;
-        *) _n_whole=$((_n_whole + 1)) ;;
-    esac
-done
-if [[ "$_has_k" == true ]] || (( _n_whole == 0 && _n_ids <= PRECOMPILE_NARROW_MAX_IDS )); then
+if [[ "$TEST_PATH" == *"::"* ]]; then
     PRECOMPILE_NARROW=true
+else
+    for _arg in "${PYTEST_ARGS[@]}"; do
+        if [[ "$_arg" == "-k" || "$_arg" == -k=* || "$_arg" == "--keyword" ]]; then
+            PRECOMPILE_NARROW=true
+            break
+        fi
+    done
 fi
 if [[ "$PRECOMPILE" == auto ]]; then
     if [[ "$PRECOMPILE_NARROW" == true ]]; then
         PRECOMPILE=false
         TT_TIMING_PRECOMPILE_REASON="narrow"
-        if [[ "$_has_k" == true && "$SIM_MODE" != true ]]; then
-            echo "SAFE_PYTEST: precompile off for a -k selection (its size is unknown from the command line);" \
-                 "pass --precompile when the slice covers more than a few tests" >&2
-        fi
     else
         PRECOMPILE=true
     fi
@@ -419,21 +385,20 @@ emit_profiler_csv() {
 }
 
 # --- Total-run timer ---
-# Reports wall-clock time from "device lock acquired" to script exit. Called from _on_exit, so
-# it prints on every exit path (pass, fail, hang, error). The hang branch calls it earlier, so
-# the triage-report line stays the last line of hang output; clearing RUN_START after printing
-# keeps _on_exit from printing it twice. The RUN_START guard also means nothing is printed for
-# exits that happen before testing begins (e.g. missing args), since no run took place.
+# Reports wall-clock time from "device lock acquired" to script exit. Registered as an
+# EXIT trap so it ALWAYS prints last, on every exit path (pass, fail, hang, error). The
+# RUN_START guard means nothing is printed for exits that happen before testing begins
+# (e.g. missing args), since no run took place.
 _print_total_runtime() {
     [[ -z "${RUN_START:-}" ]] && return 0
     local run_end elapsed
     run_end=$(date +%s)
     elapsed=$((run_end - RUN_START))
-    RUN_START=
     echo "========================================" >&2
     printf 'SAFE_PYTEST_TOTAL_RUNTIME: %dm%02ds (%ds total, device-lock-acquired -> exit)\n' \
         $((elapsed / 60)) $((elapsed % 60)) "$elapsed" >&2
 }
+trap _print_total_runtime EXIT
 
 # --- Acquire flock (hardware only) ---
 if [[ "$SIM_MODE" == false ]]; then
@@ -620,7 +585,7 @@ MISSING_TTEXALENS=false
 if [[ "$SIM_MODE" == false ]]; then
     export TT_METAL_OPERATION_TIMEOUT_SECONDS="$DISPATCH_TIMEOUT"
     # Requires tt-exalens: uv pip install -r tools/triage/requirements.txt
-    # Defer the missing-tool warning to _on_exit — otherwise it gets buried
+    # Defer the missing-tool warning to EXIT via trap — otherwise it gets buried
     # in pytest / triage output and users never see it.
     if ! python3 -c "import ttexalens" 2>/dev/null; then
         MISSING_TTEXALENS=true
@@ -636,6 +601,7 @@ emit_missing_ttexalens_warning() {
         echo "SAFE_PYTEST: Install with: uv pip install -r tools/triage/requirements.txt"
     fi
 }
+trap '_emit_device_timing; emit_missing_ttexalens_warning' EXIT
 
 # --- Build the pytest command ---
 # Wrapper-injected options go FIRST and the user's args LAST, verbatim and contiguous. Both halves
@@ -884,9 +850,7 @@ if [[ "$IS_HANG" == true ]]; then
         echo ""
     fi
 
-    # Print the triage report path as the last line so machine-readers can find it. The
-    # total-runtime line would otherwise follow it from _on_exit, so print that first.
-    _print_total_runtime
+    # Print the triage report path as the last line so machine-readers can find it.
     if [[ -f "$TRIAGE_REPORT" ]]; then
         echo "SAFE_PYTEST: triage report: ${TRIAGE_REPORT}"
     fi
