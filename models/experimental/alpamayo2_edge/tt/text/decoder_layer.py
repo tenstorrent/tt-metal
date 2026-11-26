@@ -13,7 +13,11 @@ from models.experimental.alpamayo2_edge.tt.text.prefill import PrefillChunk
 
 
 class TtTextDecoderLayer(LightweightModule):
-    """Pre-norm attention and MLP, each added to the residual stream."""
+    """Pre-norm attention and MLP, each added to the residual stream.
+
+    The residual stream is the layer's input ``x``: both adds write into it, so no second copy of
+    the stream is live while the MLP's intermediate is.
+    """
 
     def __init__(self, device, config, state_dict, prefix):
         super().__init__()
@@ -23,25 +27,24 @@ class TtTextDecoderLayer(LightweightModule):
         self.mlp = TtTextMLP(device, config, state_dict, f"{prefix}mlp.")
 
     def _residual(self, x, attn, memory_config, mlp_forward):
-        h = ttnn.add(x, attn, memory_config=memory_config)
+        ttnn.add_(x, attn)
         ttnn.deallocate(attn)
-        normed = self.post_attention_layernorm(h, memory_config)
+        normed = self.post_attention_layernorm(x, memory_config)
         mlp = mlp_forward(normed)
         ttnn.deallocate(normed)
-        out = ttnn.add(h, mlp, memory_config=memory_config)
-        ttnn.deallocate(h)
+        ttnn.add_(x, mlp)
         ttnn.deallocate(mlp)
-        return out
+        return x
 
     def forward_prefill(self, x, chunk: PrefillChunk, cache: TtLayerKVCache):
-        """One prefill chunk ``x`` ``[1, 1, chunk.rows, hidden]``; does not consume ``x``."""
+        """One prefill chunk ``x`` ``[1, 1, chunk.rows, hidden]``; returns ``x`` holding the layer's output."""
         normed = self.input_layernorm(x, PREFILL_MEMORY_CONFIG)
         attn = self.self_attn.forward_prefill(normed, chunk, cache)
         ttnn.deallocate(normed)
         return self._residual(x, attn, PREFILL_MEMORY_CONFIG, self.mlp.forward_prefill)
 
     def forward_decode(self, x, cos, sin, cache_index, cache: TtLayerKVCache):
-        """Does not consume ``x``."""
+        """Returns ``x`` holding the layer's output."""
         normed = self.input_layernorm(x, DECODE_MEMORY_CONFIG)
         attn = self.self_attn.forward_decode(normed, cos, sin, cache_index, cache)
         ttnn.deallocate(normed)

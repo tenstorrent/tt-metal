@@ -100,9 +100,7 @@ class TtLanguageModel(LightweightModule):
                 x, (0, 0, chunk.start, 0), (1, 1, chunk.start + chunk.rows, hidden), memory_config=PREFILL_MEMORY_CONFIG
             )
             for layer, cache in zip(self.layers, self.caches):
-                out = layer.forward_prefill(h, chunk, cache)
-                ttnn.deallocate(h)
-                h = out
+                h = layer.forward_prefill(h, chunk, cache)
             if chunk is not chunks[-1]:
                 ttnn.deallocate(h)
         ttnn.deallocate(x)
@@ -118,7 +116,5 @@ class TtLanguageModel(LightweightModule):
         Returns the logits after the token, ``[1, 1, 1, vocab]`` row-major in DRAM.
         """
         for layer, cache in zip(self.layers, self.caches):
-            out = layer.forward_decode(x, cos, sin, cache_index, cache)
-            ttnn.deallocate(x)
-            x = out
+            x = layer.forward_decode(x, cos, sin, cache_index, cache)
         return self._next_token_logits(x)

@@ -33,23 +33,26 @@ PREFILL_ROW_ALIGN = 128
 # Measured on a P100 over the driving prompt's chunks: a chunk's few query blocks leave cores idle at
 # smaller query chunks. A last chunk shorter than a query chunk runs as one partial block.
 SDPA_PREFILL_Q_CHUNK = 256
-SDPA_PREFILL_K_CHUNK = 512
-# Rows of a prefill chunk, bounded by L1: the MLP's two 9216-wide intermediates of a chunk, the relu
-# output and its square, are its largest live set. Chunk starts are multiples of it, and the chunked
-# SDPA needs them to be multiples of its query and key chunk sizes.
-PREFILL_CHUNK_ROWS = 1024
+SDPA_PREFILL_K_CHUNK = 256
+# Rows of a prefill chunk, bounded by L1: the MLP's 9216-wide intermediate of a chunk is its largest
+# live set. Chunk starts are multiples of it, and the chunked SDPA needs them to be multiples of its
+# query and key chunk sizes.
+PREFILL_CHUNK_ROWS = 2048
 # Rows per page when the chunked SDPA reads a layer's contiguous cache as a paged one
 # (``TtLayerKVCache``): one KV head's run of rows, so the cache length must be a multiple of it.
 KV_PAGE_ROWS = 256
 
 
-# Measured per matmul on a P100 on 1024- and 256-row chunks with the input and output in L1
-# interleaved, where ttnn's own choice is up to 19x slower. The grid's 8 or 10 rows of cores take
-# a chunk's tile rows, its 11 columns the output columns.
-PREFILL_QKV_MATMUL = MatmulConfig(in0_block_w=8, transpose_mcast=False, grid=(11, 8))
+# Measured per matmul on a P100 on 2048- and 1280-row chunks (fc1 on 1024-row passes) with the input
+# and output in L1 interleaved, where ttnn's own choice is up to 20x slower. The grid's 8 or 10 rows
+# of cores take a chunk's tile rows, its 11 columns the output columns. On a whole 2048-row chunk no
+# 2D multicast fc1 fits its circular buffers in L1, so fc1 runs the chunk in passes of at most
+# ``max_rows``, and its fp32 accumulation buffer covers ``out_block_h`` of a core's tile rows at a
+# time, which leaves room for the decoder's residual stream and normed input in L1.
+PREFILL_QKV_MATMUL = MatmulConfig(in0_block_w=8, transpose_mcast=False, grid=(11, 10))
 PREFILL_O_PROJ_MATMUL = MatmulConfig(in0_block_w=8, transpose_mcast=False, grid=(11, 10))
-PREFILL_FC1_MATMUL = MatmulConfig(in0_block_w=4, transpose_mcast=False, grid=(11, 8))
-PREFILL_FC2_MATMUL = MatmulConfig(in0_block_w=8, transpose_mcast=False, grid=(11, 8))
+PREFILL_FC1_MATMUL = MatmulConfig(in0_block_w=4, transpose_mcast=False, grid=(11, 8), max_rows=1024, out_block_h=2)
+PREFILL_FC2_MATMUL = MatmulConfig(in0_block_w=8, transpose_mcast=False, grid=(11, 10))
 
 
 def prefill_rows(prompt_len: int) -> int:

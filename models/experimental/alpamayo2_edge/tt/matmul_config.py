@@ -23,10 +23,11 @@ class MatmulConfig:
     the other way round. Without a ``grid`` it runs on the residual grid. Without an
     ``out_subblock_w`` the output subblock is the largest that divides a core's block,
     so one config serves blocks of several heights. ``max_rows`` runs the rows in
-    passes of that many, as the batch dimension of the reshaped input. ``out_block_h``
-    splits each core's output block into row blocks so the fp32 accumulation buffer
-    covers one row block. ``sharded_output`` writes the output block-sharded on the
-    residual grid.
+    equal passes of at most that many, as the batch dimension of the reshaped input.
+    ``out_block_h`` splits each core's output block into row blocks of its greatest
+    common divisor with the block's tile rows, so the fp32 accumulation buffer covers
+    one row block. ``sharded_output`` writes the output block-sharded on the residual
+    grid.
     """
 
     in0_block_w: int
@@ -48,17 +49,18 @@ class MatmulConfig:
         m_cores, n_cores = grid if self.transpose_mcast else grid[::-1]
         per_core_M = math.ceil(mt / m_cores)
         per_core_N = math.ceil(nt / n_cores)
+        out_block_h = math.gcd(per_core_M, self.out_block_h) if self.out_block_h else None
         if self.out_subblock_w:
             subblock_h, subblock_w = 1, self.out_subblock_w
         else:
-            subblock_h, subblock_w = largest_subblock(per_core_M, per_core_N)
+            subblock_h, subblock_w = largest_subblock(out_block_h or per_core_M, per_core_N)
         return ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
             compute_with_storage_grid_size=grid,
             in0_block_w=self.in0_block_w,
             out_subblock_h=subblock_h,
             out_subblock_w=subblock_w,
-            out_block_h=self.out_block_h,
-            out_block_w=per_core_N if self.out_block_h else None,
+            out_block_h=out_block_h,
+            out_block_w=per_core_N if out_block_h else None,
             per_core_M=per_core_M,
             per_core_N=per_core_N,
             transpose_mcast=self.transpose_mcast,

@@ -2,9 +2,11 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+import math
+
 import ttnn
 from models.common.lightweightmodule import LightweightModule
-from models.experimental.alpamayo2_edge.tt.model_config import matmul_compute_config
+from models.experimental.alpamayo2_edge.tt.model_config import TILE, matmul_compute_config
 from models.experimental.alpamayo2_edge.tt.text.model_config import (
     DECODE_MEMORY_CONFIG,
     PREFILL_FC1_MATMUL,
@@ -28,25 +30,32 @@ class TtTextMLP(LightweightModule):
         self.compute_config = matmul_compute_config(device)
 
     def forward_prefill(self, x):
-        """One prefill chunk ``x`` ``[1, 1, rows, hidden]``; does not consume ``x``. The relu runs in fc1."""
+        """One prefill chunk ``x`` ``[1, 1, rows, hidden]``; does not consume ``x``.
+
+        fc1 runs the rows in equal passes, as the batch dimension of a reshaped view of ``x``, with
+        the relu fused; the square overwrites fc1's output so one intermediate is live.
+        """
         rows = x.shape[-2]
+        passes = math.ceil(rows / PREFILL_FC1_MATMUL.max_rows)
+        pass_rows = rows // passes
+        assert pass_rows * passes == rows and pass_rows % TILE == 0, f"{rows} rows do not split into {passes} passes"
         h = ttnn.linear(
-            x,
+            ttnn.reshape(x, (1, passes, pass_rows, self.hidden)),
             self.fc1,
             memory_config=PREFILL_MEMORY_CONFIG,
-            program_config=PREFILL_FC1_MATMUL.program_config(rows, self.intermediate, fused_activation=RELU),
+            program_config=PREFILL_FC1_MATMUL.program_config(pass_rows, self.intermediate, fused_activation=RELU),
             compute_kernel_config=self.compute_config,
         )
-        squared = ttnn.square(h, memory_config=PREFILL_MEMORY_CONFIG)
-        ttnn.deallocate(h)
+        ttnn.square(h, output_tensor=h)
+        h = ttnn.reshape(h, (1, 1, rows, self.intermediate))
         out = ttnn.linear(
-            squared,
+            h,
             self.fc2,
             memory_config=PREFILL_MEMORY_CONFIG,
             program_config=PREFILL_FC2_MATMUL.program_config(rows, self.hidden),
             compute_kernel_config=self.compute_config,
         )
-        ttnn.deallocate(squared)
+        ttnn.deallocate(h)
         return out
 
     def forward_decode(self, x):
