@@ -145,7 +145,58 @@ void kernel_main() {
         }
     };
 #else
+#ifdef SM_LAYER_PUSH
+    // SM_LAYER_PUSH (LayerIo(push=...); layer_attn AttnLayer(x4="push")): a partial of another head group is not
+    // read from here by the sender core's coordinator (a large NoC read comes back at about 16 KB/us per requesting
+    // processor; a write goes at 60): when this kernel's other work is done it waits (bounded) for its grant word
+    // (the address of the group's staging slot on the sender core, written by the coordinator once the group's 8
+    // partials are packed and a slot is free; bit 0 set: the group goes nowhere), writes its partial into the
+    // slot at user * partial bytes, takes the grant off and counts 0x100 in the group's word on the sender core.
+    bool push_due = false;
+    const uint32_t push_from = get_write_ptr(cb_final_ms);  // [max / sum tile | O tiles], one fixed address
+#endif
     // the final partial of (user `block`, this group) is packed: count it where it is merged or sent from
+#ifdef SM_LAYER_X4Q
+    // SM_LAYER_X4Q (LayerIo(x4q=...); layer_attn AttnLayer(x4="quad")): the partial leaves this core as four PAIR
+    // pieces instead of being pulled whole. Its 8 tile rows are the group's heads; heads 2 k and 2 k + 1 belong to
+    // the chip of mesh column k of the group's row, and their two rows are 64 B next to each other in every face of
+    // every tile. They go into rows 2 (user % 4), 2 (user % 4) + 1 of the partial of quad user / 4 in a piece on the
+    // group's core (merge core `group`): the piece of the chip's own pair, of its east neighbour's, of the opposite
+    // column's and of its west neighbour's ((k - own column) mod 4 = 0, 1, 2, 3; four addresses), each two partials
+    // [max / sum tile | 16 O tiles] whose rows are (user of the quad, head of the pair). 33 writes of 64 B a pair.
+    // Then one count on the group's core (its local word) and one in the group's word on the sender core, own group
+    // or not. Common args behind the merge cores: own column, the four piece addresses.
+    const uint32_t x4q_ms = get_write_ptr(cb_final_ms);
+    const uint32_t x4q_o = get_write_ptr(cb_final_o);
+    auto count_final = [&]() {
+#ifdef SM_STAMP
+        stamps[3] = get_timestamp_32b();
+#endif
+        constexpr uint32_t X4Q = TBL_L + 3 + 2 * GROUPS;
+        constexpr uint32_t ROW_PAIR = 64, FACE = 256;
+        const uint32_t col = get_common_arg_val<uint32_t>(X4Q) & 3u;
+        const uint32_t gx = get_common_arg_val<uint32_t>(TBL_L + 3 + 2 * group);
+        const uint32_t gy = get_common_arg_val<uint32_t>(TBL_L + 4 + 2 * group);
+        const uint32_t at_rows = (block / 4) * (1 + vDHt) * 2 * FACE + ROW_PAIR * (block % 4);  // ([8, 32] tiles)
+        for (uint32_t k = 0; k < 4; ++k) {
+            const uint32_t dst = get_common_arg_val<uint32_t>(X4Q + 1 + ((k + 4 - col) & 3u)) + at_rows;
+            noc_async_write(x4q_ms + ROW_PAIR * k, get_noc_addr(gx, gy, dst), ROW_PAIR);
+            for (uint32_t face = 0; face < 2 * vDHt; ++face) {
+                noc_async_write(
+                    x4q_o + face * FACE + ROW_PAIR * k, get_noc_addr(gx, gy, dst + 2 * FACE + face * FACE), ROW_PAIR);
+            }
+        }
+        noc_async_write_barrier();
+#ifdef SM_STAMP
+        stamps[4] = get_timestamp_32b();
+#endif
+        noc_semaphore_inc(get_noc_addr(gx, gy, l_local), 1);
+        noc_semaphore_inc(
+            get_noc_addr(
+                get_common_arg_val<uint32_t>(TBL_L + 1), get_common_arg_val<uint32_t>(TBL_L + 2), l_cgroup + 4 * group),
+            1);
+    };
+#else
     auto count_final = [&]() {
 #ifdef SM_STAMP
         stamps[3] = get_timestamp_32b();
@@ -164,8 +215,12 @@ void kernel_main() {
                     get_common_arg_val<uint32_t>(TBL_L + 2),
                     l_cgroup + 4 * group),
                 1);
+#ifdef SM_LAYER_PUSH
+            push_due = true;
+#endif
         }
     };
+#endif
 #endif
 #endif
 
@@ -643,6 +698,28 @@ void kernel_main() {
     }
     noc_async_write_barrier();
     noc_async_atomic_barrier();
+#ifdef SM_LAYER_PUSH
+    if (push_due) {
+        constexpr uint32_t l_grant = get_named_compile_time_arg_val("l_grant");
+        volatile tt_l1_ptr uint32_t* grant = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(l_grant);
+        uint32_t slot = 0;
+        for (uint32_t i = 0; i < sm::WAIT_SPINS && slot == 0; ++i) {
+            invalidate_l1_cache();
+            slot = grant[0];
+        }
+        if (slot != 0) {
+            const uint32_t sx = get_common_arg_val<uint32_t>(TBL_L + 1);
+            const uint32_t sy = get_common_arg_val<uint32_t>(TBL_L + 2);
+            if ((slot & 1u) == 0) {
+                noc_async_write(push_from, get_noc_addr(sx, sy, slot + block * (ms_bytes + o_bytes)), ms_bytes + o_bytes);
+                noc_async_write_barrier();
+            }
+            noc_semaphore_inc(get_noc_addr(l_grant), 0u - slot);
+            noc_semaphore_inc(get_noc_addr(sx, sy, l_cgroup + 4 * group), 0x100u);
+            noc_async_atomic_barrier();
+        }
+    }
+#endif
     // global semaphores: zero again for the next launch (every partial that was due has arrived)
     for (uint32_t s = 0; s < sm::MERGE_STEPS; ++s) {
         noc_semaphore_set(sem[s], 0);
