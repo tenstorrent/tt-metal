@@ -226,6 +226,26 @@ void kernel_main() {
         } else {
             hy4l::word(hy4l::W_STATUS)[0] = ST_SEND | 5;
         }
+#ifdef HY4_HEAD_FORCE
+        // (EndsHead.program(force=): runtime argument 16 is the forced-id tensor the IN program of this pass read:
+        // its page is zeroed here, so that the ids this pass wrote feed the next one without a host write)
+        const uint32_t force_addr = get_arg_val<uint32_t>(16);
+        if (force_addr != 0) {
+            volatile tt_l1_ptr uint32_t* zero = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ids_l1 + 64);
+            for (uint32_t r = 0; r < 16; ++r) {
+                zero[r] = 0;
+            }
+            const auto force_tensor = TensorAccessor(ids_args, force_addr, 64);
+            if (hy4moe::write_buf_free()) {
+                noc_async_write(ids_l1 + 64, force_tensor.get_noc_addr(0), 64);
+                if (!hy4moe::writes_flushed()) {
+                    hy4l::word(hy4l::W_STATUS)[0] = ST_SEND | 9;
+                }
+            } else {
+                hy4l::word(hy4l::W_STATUS)[0] = ST_SEND | 8;
+            }
+        }
+#endif
     } else {
         // to this chip's sender: the list into the op's staging, then the op's ready bit
         const uint32_t sx = sender & 0xFFFF;

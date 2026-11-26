@@ -39,6 +39,7 @@ shared-indexer form on a selection table the host wrote.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -54,6 +55,9 @@ from models.experimental.hy4_preview.fused.moe import layout as ML
 
 KERNEL_DIR = Path(__file__).parent / "kernels"
 ROWS = ML.ROWS
+# (on since 2026-11-26 round two: the 6-layer step 3.169 -> 3.069 ms, tokens against the goldens unchanged:
+# g50r_map_L6 / g50r_map_L6_aps, g50r_aps_dm6_P31; HY4_ATTN_PAIR_SUM=0: P2's sums slot by slot, as they were)
+ATTN_PAIR_SUM_DEFAULT = "1"
 # the canary's words on the MLP half's sender core of a head (kernels/canary.cpp): row 0 the check inside P2, row 1
 # the check inside the MLP program, rows 2 and 3 their scratch
 CANARY_CORE = M.SENDER
@@ -61,7 +65,35 @@ C_CHECKS, C_FOUND, C_SEEN, C_TIMEOUTS, C_POLLS, C_RUNS = range(6)
 HIDDEN = A.HIDDEN
 PAYLOAD = A.PAYLOAD  # x and F: [8, 6144] BF16
 # arena ranges the MLP half uses (the attention's own are in layer_attn/program.py)
-MLP_STAGING, MLP_LANDING1, MLP_LANDING2 = A.A_STAGING, A.A_LANDING1, A.A_LANDING2  # sender / reduce cores
+MLP_STAGING, MLP_LANDING1 = A.A_STAGING, A.A_LANDING1  # sender / reduce cores
+
+
+def mlp_landing2(lay) -> int:
+    """Where the MLP half's stage-2 landing starts in the arena of the root's reduce cores. Two of those cores have a
+    role of the attention half whose arena words must be at rest between programs: (5, 8) is the post group's hub
+    (its parameter page and status words) and (6, 8) the attention's sender (the zero page behind Xa's statistic
+    tile). The stage-1 landing [0, a mesh row's parts) lies over data ranges of both (the post hub's x and output
+    buffer, X1's / X5's staging), which P1 / P2 write before they read them; the stage-2 landing must start behind
+    the post hub's status words (and with that behind Xa's and X3's staging on the sender core), where the sender
+    core has only P2's staging slots. With the attention's own offset (98,304: its reduce cores are other cores) the
+    8 slots of the root's stage 2 ran over [98,304, 196,608): the post hub's status words held F data after every
+    MLP program (the hub zeroes them before its first wait and reads only its run counter there, and no post unit
+    reads the parameter page's scales, so P2's results were right; a check of the words at rest was not)."""
+    import os
+
+    if os.environ.get("HY4_MLP_LANDING2") == "attn":  # (the placement as it was, for a run that shows the overlay)
+        return lay.landing2
+    return -(-max(lay.landing2, *mlp_landing2_floor(lay)) // 4096) * 4096
+
+
+def mlp_landing2_floor(lay):
+    """(the end of the post hub's status words, the end of X3's staging on the attention's sender core) of a layout."""
+    from models.experimental.hy4_preview.fused.projections import program as PJ
+
+    return lay.post_status + 4 * PJ.STATUS_WORDS, lay.x3 + lay.query_out * (lay.cap // lay.rows)
+
+
+MLP_LANDING2 = 126_976  # mlp_landing2 of the 8-row layout
 HUB_X, HUB_OUT = 0, PAYLOAD  # the MoE hub core
 
 
@@ -130,6 +162,13 @@ class LayerState:
     a: object = None  # the AttnLayer (program set) its P1 and P2 are built with (None: the Stack's first)
     full: bool = False  # a full-indexer layer: P1 | scan | merge | cut | P2 | MLP (Stack.set_indexer)
     rank: int = 0  # a full layer's rank among the key store's layer slots of a user
+    # Stack(rows16=True): the layer in the 16-row program sets (None: it has none: a dense or a full-indexer layer)
+    attn16: object = None  # the 16-row AttnLayer's layer_set()
+    mlp16: object = None  # the 16-row MlpLayer (launched with mlp_state: the same streams, router, site)
+    # a dense FFN layer in a 16-row pass: the 8-row dense program twice, ``mlp`` on the first site (token rows 0..7)
+    # and this one on the second (rows 8..15): the same streams, another site and another placement on the root
+    dense2: object = None
+    dense2_state: dict = None
 
 
 class Stack:
@@ -151,8 +190,15 @@ class Stack:
         parse_only=False,
         mlp_split="tp32",
         moe_defines=(),
+        rows16=False,
     ):
-        """canary: the heads but the root carry kernels/canary.cpp in P2 and in the MLP program (read_canary).
+        """rows16: TWO program sets on one layout, chosen per pass (layer_programs / step_programs(rows=)): the
+        16-row sets (fused/layer_attn AttnLayer(rows=16), fused/layer_mlp MlpLayer(rows=16)) and the 8-row sets built
+        on their layout (AttnLayer(host=), MlpLayer(shared_with=) with the MoE's large buffers per role). The arena,
+        the site, the words and every range are the 16-row layout's; ``self.a`` stays the 8-row attention set, so
+        everything that addresses the 8-row step works as before. What a 16-row pass can run today is in
+        layer_programs. False (default): the Stack as it was, nothing built or laid out differently.
+        canary: the heads but the root carry kernels/canary.cpp in P2 and in the MLP program (read_canary).
         parse_only: every sender of the three programs is built parse-only (it writes its argument table as it read
         it to a page and sends nothing; the other kernels run into their bounded waits): ``attn_kwargs`` must then
         hold parse_only=True for the attention half; check_parsed compares the pages.
@@ -177,7 +223,9 @@ class Stack:
             import os
 
             defaults = dict(sink_args=True, fixed_order=os.environ.get("HY4_FIXED_ORDER", "1") != "0")
-            if os.environ.get("HY4_ATTN_FAST", "1") != "0":
+            # (rows16: the attention sets as the attention half has run them on a 16-row layout, without the
+            # switches below, until they are proven there: pass them in attn_kwargs to turn them on)
+            if os.environ.get("HY4_ATTN_FAST", "1") != "0" and not rows16:
                 # (the attention half's switches of 2026-11-26, each measured on 32 chips: whole-stream rings, X4's
                 # column order rotated, query pages assembled while X3 lands, the query and post groups' hand-overs
                 # by unicasts, the next attention site's data fetched by the MLP program's site: the half 280.7 ->
@@ -189,6 +237,9 @@ class Stack:
                     act_unicast=True,
                     post_unicast=True,
                     site_chain=True,
+                    # (the lane-sum fold of Xa's statistic tiles: the half 226.4 -> 219.4 us, the attention
+                    # implementer's ladder to 32 chips; an 8-row layout only; HY4_ATTN_LANE_FOLD=0: without it)
+                    lane_fold=os.environ.get("HY4_ATTN_LANE_FOLD", "1") != "0",
                 )
             self._attn_kwargs = dict(
                 chips=chips,
@@ -197,10 +248,43 @@ class Stack:
                 wait_limit=wait_limit,
                 **dict(defaults, **(attn_kwargs or {})),
             )
-            attn = A.AttnLayer(mesh_device, **self._attn_kwargs)
+            if rows16:
+                # the 16-row layer holds the layout (arena, words, site); the 8-row program set is its second set
+                self.a16 = A.AttnLayer(mesh_device, rows=2 * ROWS, **self._attn_kwargs)
+                attn = A.AttnLayer(mesh_device, host=self.a16, **self._attn_kwargs)
+            else:
+                attn = A.AttnLayer(mesh_device, **self._attn_kwargs)
         else:
+            assert not rows16, "rows16: the Stack makes both attention sets"
             self._attn_kwargs = None
         self.a = attn
+        self.rows16 = bool(rows16)
+        if not rows16:
+            self.a16 = None
+        # the attention half's X5 through the reduce's pair sums (fused/layer_common Transport(pair_sum=): this
+        # half's kernels on the attention's transport, as MlpLayer sets them on the MLP's): the root's stage-2 sum
+        # of P2 is 13.4 us from "landed" to "F written" slot by slot (g50r_map_L6) against 1.4 us in the MLP program.
+        # HY4_ATTN_PAIR_SUM=1 / 0.
+        self.attn_pair_sum = os.environ.get("HY4_ATTN_PAIR_SUM", ATTN_PAIR_SUM_DEFAULT) != "0"
+        for one in (self.a, self.a16):
+            if one is not None and self._attn_kwargs is not None:
+                one.t.pair_sum = self.attn_pair_sum
+        # the MLP half's ranges of the arena and its reduce cores: the module's constants on the 8-row layout; on
+        # the 16-row layout the same starts with the 16-row payload (x and out of both sets from the same offsets)
+        lay = attn.lay
+        self.mlp_ranges = {"staging": lay.staging, "landing1": lay.landing1, "landing2": mlp_landing2(lay)}
+        self.hub_x, self.hub_out = HUB_X, (M.PAYLOAD16 if rows16 else HUB_OUT)
+        self.mlp_reduce = list(M.REDUCE16 if rows16 else M.REDUCE)
+        self.arena_bytes = lay.arena
+        assert rows16 or (self.mlp_ranges, self.arena_bytes) == (
+            {
+                "staging": MLP_STAGING,
+                "landing1": MLP_LANDING1,
+                "landing2": MLP_LANDING2 if self.mlp_ranges["landing2"] != lay.landing2 else A.A_LANDING2,
+            },
+            A.ARENA_BYTES,
+        )
+        self.mt16 = self.mlp16 = self.dense2 = None
         # the full-indexer layers' program set and the selection chain (set_indexer). None: every layer runs in the
         # shared-indexer form on a selection the host wrote.
         self.af = self.scan = self.cut = self.merge = self.keys = None
@@ -218,9 +302,9 @@ class Stack:
                 [
                     (hub, off, 4 * PJ.STATUS_WORDS)
                     for hub, off in (
-                        (A.PRE_HUB, A.A_PRE_STATUS),
-                        (A.QUERY_HUB, A.A_Q_STATUS),
-                        (A.POST_HUB, A.A_POST_STATUS),
+                        (A.PRE_HUB, lay.pre_status),
+                        (A.QUERY_HUB, lay.q_status),
+                        (A.POST_HUB, lay.post_status),
                     )
                 ],
                 "fused/model/PLAN.md section 26",
@@ -254,12 +338,21 @@ class Stack:
     def _check_ranges(self):
         """The arena ranges of the MLP half against the arena and against each other (PLAN.md section 2)."""
         rows, cols = self.topo.mesh_shape
-        parts = len(M.REDUCE)
-        part = PAYLOAD // parts
-        assert MLP_STAGING + PAYLOAD <= A.ARENA_BYTES
-        assert MLP_LANDING1 + cols * part <= MLP_LANDING2 and MLP_LANDING2 + rows * part <= A.ARENA_BYTES
-        assert HUB_X + PAYLOAD <= HUB_OUT and HUB_OUT + PAYLOAD <= A.ARENA_BYTES
-        mlp_cores = {M.SENDER} | set(M.REDUCE) | set(M.ROOT_REDUCE)
+        parts = len(self.mlp_reduce)
+        r, arena = self.mlp_ranges, self.arena_bytes
+        lay = self.a.lay
+        # the root's stage-2 landing: clear of the post hub's parameter page and status words and of Xa's and X3's
+        # staging on the attention's sender core (both are reduce cores of the root: mlp_landing2)
+        post_end, x3_end = mlp_landing2_floor(lay)
+        if r["landing2"] != lay.landing2:  # (HY4_MLP_LANDING2=attn: the overlay, on purpose)
+            assert r["landing2"] >= post_end or A.POST_HUB not in M.ROOT_REDUCE
+            assert r["landing2"] >= x3_end or A.SENDER not in M.ROOT_REDUCE
+        for payload in (PAYLOAD, M.PAYLOAD16) if self.rows16 else (PAYLOAD,):
+            part = payload // parts
+            assert r["staging"] + payload <= arena
+            assert r["landing1"] + cols * part <= r["landing2"] and r["landing2"] + rows * part <= arena
+            assert self.hub_x + payload <= self.hub_out and self.hub_out + payload <= arena, (payload, arena)
+        mlp_cores = {M.SENDER} | set(self.mlp_reduce) | set(M.ROOT_REDUCE)
         assert len(mlp_cores) == 1 + 2 * parts, "the MLP half's sender and reduce cores are not distinct"
 
     def _transport(self, mesh_device, topo, hub, x):
@@ -268,7 +361,7 @@ class Stack:
         assert self.hub in (None, tuple(hub)), f"MoE hub core {hub}, the other MlpLayer's is {self.hub}"
         self.hub = tuple(hub)
         assert self.hub not in (
-            {M.SENDER} | set(M.REDUCE) | set(M.ROOT_REDUCE) | {A.SENDER} | set(A.MERGE) | set(A.REDUCE)
+            {M.SENDER} | set(self.mlp_reduce) | set(M.ROOT_REDUCE) | {A.SENDER} | set(A.MERGE) | set(A.REDUCE)
         )
         if self.mt is None:
             self.mt = tp.Transport(
@@ -276,17 +369,102 @@ class Stack:
                 topo,
                 hub,
                 M.SENDER,
-                M.REDUCE,
+                self.mlp_reduce,
                 M.PAYLOAD,
                 root_reduce_cores=M.ROOT_REDUCE,
                 wait_limit=self.wait_limit,
                 timing=self.timing,
-                arena=(a.arena, {"staging": MLP_STAGING, "landing1": MLP_LANDING1, "landing2": MLP_LANDING2}),
+                arena=(a.arena, dict(self.mlp_ranges)),
                 x_address=x.buffer_address(),
                 parse_page=tp.address(self.mparse) if self.parse_only else None,
             )
         assert x.buffer_address() == self.mt.x_address
         return self.mt
+
+    def _transport16(self, mesh_device, topo, hub, x):
+        """rows16: the 16-row MLP program's transport, on the same arena ranges with the 16-row payload."""
+        assert self.hub in (None, tuple(hub))
+        self.hub = tuple(hub)
+        if self.mt16 is None:
+            self.mt16 = tp.Transport(
+                mesh_device,
+                topo,
+                hub,
+                M.SENDER,
+                M.REDUCE16,
+                M.PAYLOAD16,
+                root_reduce_cores=M.ROOT_REDUCE,
+                wait_limit=self.wait_limit,
+                timing=self.timing,
+                arena=(self.a16.arena, dict(self.mlp_ranges)),
+                x_address=x.buffer_address(),
+            )
+        assert x.buffer_address() == self.mt16.x_address
+        return self.mt16
+
+    def _mlp16(self):
+        """rows16: the 16-row MlpLayer of the MoE layers (one object for all of them): the 16-row attention layer's
+        site and second site, the arena's ranges, F as each site's own rows (MlpLayer out_split: the first site's F
+        tensor is the 8-row sets' own; the second site's F rows are a tensor of the MlpLayer's until the attention
+        layout has a range for them)."""
+        if self.mlp16 is None:
+            a16 = self.a16
+            v = a16.site2_views
+            kwargs = {} if self.moe_fidelity in (None, "custom_mm") else {"fidelity": self.moe_fidelity}
+            hub = {
+                "x": Alias(a16.at(self.hub_x), M.PAYLOAD16),
+                "out": Alias(a16.at(self.hub_out), M.PAYLOAD16),
+            }
+            self.mlp16 = M.MlpLayer(
+                self.mesh,
+                chips=self.chips,
+                rows=2 * ROWS,
+                timing=self.timing,
+                wait_limit=self.wait_limit,
+                moe_kwargs=kwargs,
+                layer_args=True,
+                site=self.site,
+                site_tensors=dict(streams=a16.streams, f=a16.site_f, y=a16.y, xn=a16.xn),
+                site2=a16.site2,
+                # (F of token rows 8..15: the second site's range of the arena, where P2 at 16 rows leaves the
+                # attention's and this program leaves its own: each site's leading post-mix reads its rows there)
+                site2_tensors=dict(streams=v["x"], y=v["y"], xn=v["xn"], f=v["f"]),
+                transport=self._transport16,
+                hub_tensors=hub,
+                split=self.mlp_split,
+                **({} if not self.moe_defines else {"moe_defines": list(self.moe_defines)}),
+            )
+            self._mlp16_ready = False
+        return self.mlp16
+
+    def _dense2(self):
+        """rows16: the dense FFN's 8-row program on the SECOND site (one object for every dense layer): the 8-row
+        MLP transport and hub ranges, the second site of the 16-row layout and its rows (ranges of the arena) as the
+        program's site, the root's placement clear of the second site's cores, the chips' words the first dense
+        MlpLayer's. In a 16-row pass a dense layer's MLP half is the first dense program (token rows 0..7, the first
+        site) and then this one (rows 8..15): the dense FFN has no routing to share between the rows, so the cost
+        of the second program is one more pass over layer 0's streams."""
+        if self.dense2 is None:
+            first, a16, a = self._mlp(True), self.a16, self.a
+            v = a16.site2_views
+            kwargs = {} if self.moe_fidelity in (None, "custom_mm") else {"fidelity": self.moe_fidelity}
+            self.dense2 = M.MlpLayer(
+                self.mesh,
+                chips=self.chips,
+                dense=True,
+                timing=self.timing,
+                wait_limit=self.wait_limit,
+                moe_kwargs=kwargs,
+                layer_args=True,
+                site=a16.site2,
+                site_tensors=dict(streams=v["x"], f=v["f"], y=v["y"], xn=v["xn"]),
+                transport=self._transport,
+                hub_tensors={"x": Alias(a.at(self.hub_x), PAYLOAD), "out": Alias(a.at(self.hub_out), PAYLOAD)},
+                split="tp32",
+                shared_with=first,
+                root_free=[(c.x, c.y) for c in a16.site2.cores],
+            )
+        return self.dense2
 
     def _mlp(self, dense: bool):
         """The MlpLayer of a kind (MoE / dense FFN): one object for every layer of that kind (layer_args), on the
@@ -296,7 +474,14 @@ class Stack:
             kwargs = {} if self.moe_fidelity in (None, "custom_mm") else {"fidelity": self.moe_fidelity}
             hub = {}
             if self.alias_hub:
-                hub = {"x": Alias(a.at(HUB_X), PAYLOAD), "out": Alias(a.at(HUB_OUT), PAYLOAD)}
+                hub = {"x": Alias(a.at(self.hub_x), PAYLOAD), "out": Alias(a.at(self.hub_out), PAYLOAD)}
+            extra = {}
+            if self.rows16 and not dense:
+                # the 8-row MoE set on the 16-row layout: the large buffers per role (its whole-grid buffers do not
+                # fit beside the 16-row layout's tensors), the chips' hand-over words and row buffers the 16-row set's
+                assert self.alias_hub
+                kwargs = dict(kwargs, role_buffers=True)
+                extra = dict(shared_with=self._mlp16())
             self.mlps[dense] = M.MlpLayer(
                 self.mesh,
                 chips=self.chips,
@@ -311,6 +496,7 @@ class Stack:
                 hub_tensors=hub,
                 split="tp32" if dense else self.mlp_split,
                 **({} if dense or not self.moe_defines else {"moe_defines": list(self.moe_defines)}),
+                **extra,
             )
         return self.mlps[dense]
 
@@ -349,6 +535,21 @@ class Stack:
         assert not full or self.af is not None, "a full-indexer layer: set_indexer first"
         a = self.af if full else self.a
         rank = sum(1 for state in self.layers if state.full)
+        # rows16: a shared-indexer layer is also the 16-row attention set's (its weights first: the 8-row set, given
+        # the same object, then reads the 16-row set's streams)
+        a16 = self.a16 if (self.a16 is not None and lw is not None and not full) else None
+        if a16 is not None:
+            a16.set_weights(lw, free=False)
+            for name in ("pre", "query", "post"):
+                prog = getattr(a16, name)
+                if (16, name) in self._go:
+                    ttnn.deallocate(prog.go)
+                    prog.go = self._go[(16, name)]
+                else:
+                    self._go[(16, name)] = prog.go
+            if sink is not None:
+                a16.set_sink(sink, new=not a16.sink_args and any(state.attn16 is not None for state in self.layers))
+            a16.gamma, a16.table, a16.site_index, a16.cache_layer = None, self.table, site_attn, int(cache_layer)
         if lw is not None:
             a.set_weights(lw, free=False)  # (the layer before's groups and kv norm weight belong to its set)
             for name in ("pre", "query", "post"):  # one set of go words per group for all layers of a program set
@@ -384,9 +585,37 @@ class Stack:
         state = LayerState(
             key, a.layer_set(), site_attn, site_mlp, int(cache_layer), m, m.layer_state(), a=a, full=full, rank=rank
         )
+        if a16 is not None and not dense:
+            # the 16-row sets of the layer: the 16-row MlpLayer is launched with the 8-row one's layer state (the
+            # same DRAM streams and router weight, the same bias and site); its root's hand-over words once
+            state.attn16, state.mlp16 = a16.layer_set(), self._mlp16()
+            if not self._mlp16_ready:
+                state.mlp16.use(state.mlp_state)
+                state.mlp16.reset()
+                self._mlp16_ready = True
+        elif a16 is not None:
+            # a dense layer in a 16-row pass: the 16-row attention set and the dense program on each site in turn
+            # (the second one's meta page and its root's words written here, on the first one's streams)
+            state.attn16, state.dense2 = a16.layer_set(), self._dense2()
+            state.dense2.set_layer(
+                key if moe_layer is None else moe_layer,
+                None,
+                site_mlp,
+                None,
+                None,
+                None,
+                streams=[m.w_gate_up, m.w_down],
+                table=self.table,
+            )
+            state.dense2_state = state.dense2.layer_state()
         self.layers.append(state)
         ttnn.synchronize_device(self.mesh)
         return state
+
+    def set_cache16(self, cfg, kv, sel, keep_out=False):
+        """rows16: the KV storage and the selection table of the 16-row attention set (a SparseMlaConfig of 16
+        users; the caller's storage: the same packed rows as set_cache's, or another)."""
+        self.a16.set_cache(cfg, kv, sel, 0, keep_out=keep_out)
 
     def set_cache(self, cfg, kv, sel=None, keep_out=False):
         """The KV storage and the selection table of every layer. A layer whose selection is its own (a context above
@@ -431,6 +660,7 @@ class Stack:
         slots, _, stripe_rows, dim = tuple(keys.shape)
         assert slots == ROWS * full_layers and dim == isc.KEY_DIM, (tuple(keys.shape), full_layers)
         self.af = af = A.AttnLayer(self.mesh, full=True, index_query=True, host=a, **self._attn_kwargs)
+        af.t.pair_sum = self.attn_pair_sum
         for name in ("rope", "cs", "positions"):
             ttnn.deallocate(getattr(af, name))
             setattr(af, name, getattr(a, name))
@@ -470,6 +700,52 @@ class Stack:
         """The AttnLayer (program set) a layer's P1 and P2 are built with."""
         return state.a if state.a is not None else self.a
 
+    def _use16(self, state):
+        """rows16: the layer's 16-row sets as the current ones of the 16-row AttnLayer and MlpLayer."""
+        a = self.a16
+        assert a is not None and state.attn16 is not None and (state.mlp16 or state.dense2) is not None, (
+            f"layer {state.key} has no 16-row program set (a full-indexer layer)"
+        )
+        for k in A.LayerSet.FIELDS:
+            setattr(a, k, getattr(state.attn16, k))
+        state.attn16.programs = {}
+        a._programs = {}
+        if state.mlp16 is not None:
+            state.mlp16.use(state.mlp_state)
+        else:
+            state.mlp.use(state.mlp_state)
+            state.dense2.use(state.dense2_state)
+        self._current = state
+
+    def layer_programs16(self, state, post=False, mlp_post=False):
+        """rows16: [(name, io, MeshProgramDescriptor)] of the layer's 16-row P1, P2 and MLP program.
+        post: P1's leading post-mix of the layer before's F; mlp_post: the MLP program's leading post-mix of the
+        attention's F. Both are each site's post-mix on its own 8 rows of F: rows 0..7 in the first site's F tensor,
+        rows 8..15 in the second site's range of the arena (P2's post units and the MLP's down cores write their
+        output split by row block). With both set the three programs are a layer of a chain (step_programs16).
+        No canary kernel in the 16-row programs yet."""
+        a = self.a16
+        self._use16(state)
+        p1 = a.p1(post=post)
+        p2 = a.p2()
+        a._programs = {}
+        out = [("p1", *p1), ("p2", *p2)]
+        # (a dense layer: its 8-row program on the first site, then on the second: Stack._dense2)
+        for name, m in (("mlp", state.mlp16),) if state.mlp16 is not None else (("mlp", state.mlp), ("mlp2", state.dense2)):
+            io, desc = m.program(post=bool(mlp_post))
+            out.append((name, [t for t in io if not isinstance(t, Alias)], desc))
+        return out
+
+    def step_programs16(self, first_post=True):
+        """rows16: every program of a 16-row pass over the layers, in order: per layer P1 (with the leading post-mix
+        from the second layer on, or on the first too: first_post, the embedding as F: EndsIn(rows=16)), P2, the MLP
+        program with its leading post-mix. Every layer must have 16-row sets (a shared-indexer MoE layer today)."""
+        out = []
+        for n, state in enumerate(self.layers):
+            for name, io, desc in self.layer_programs16(state, post=first_post or n > 0, mlp_post=True):
+                out.append((f"{name}[{state.key}]", io, desc))
+        return out
+
     def _use(self, state):
         a = self._set_of(state)
         for k in A.LayerSet.FIELDS:  # the layer's set as the AttnLayer's current one (AttnLayer.layer_set())
@@ -481,9 +757,10 @@ class Stack:
         state.mlp.use(state.mlp_state)
         self._current = state
 
-    def layer_programs(self, state, post: bool, audit: bool = False):
+    def layer_programs(self, state, post: bool, audit: bool = False, mlp_post: bool = True):
         """[(name, io tensors, MeshProgramDescriptor)] of the layer's P1, P2 and MLP program. post: P1's leading
-        pass also does the post-mix of the F on the site cores (a layer before left it)."""
+        pass also does the post-mix of the F on the site cores (a layer before left it). mlp_post=False
+        (measurement: next to a 16-row pass, which has no post-mix yet): the MLP program without its own."""
         a = self._set_of(state)
         self._use(state)
         a._p2_chip = self._p2_chip
@@ -501,7 +778,7 @@ class Stack:
         m = state.mlp
         m._chip_program = lambda coord, post_: self._mlp_chip(m, coord, post_)
         try:
-            io, desc = m.program(post=True)
+            io, desc = m.program(post=bool(mlp_post))
         finally:
             del m._chip_program
         io = [t for t in io if not isinstance(t, Alias)]
@@ -542,11 +819,15 @@ class Stack:
         base = tp.address(self.canary)
         if kind == "p2":  # finished: this chip's sender has served its 4 X5 ops (P2's last read of the reused ranges)
             done = [a.noc_word(A.SENDER), a.aword(A.W_SERVED), (1 << len(A.REDUCE)) - 1]
-            counters = [(a.noc_word(c), mt.word_address(tp.W_S1)) for c in M.REDUCE]  # the MLP's stage-1 arrivals
+            counters = [(a.noc_word(c), mt.word_address(tp.W_S1)) for c in self.mlp_reduce]  # the MLP's stage-1 arrivals
             words, scratch, processor, noc = base, base + 128, ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.NOC_0
         else:  # finished: the reduce cores have staged the row sum (the MLP's last read of its stage-1 landing)
-            done = [a.noc_word(M.SENDER), mt.word_address(tp.W_READY), sum(Sender.bit(k) for k in range(len(M.REDUCE)))]
-            overlap = [c for c in A.MERGE if c in M.REDUCE]  # landing cores of the next P1's X3
+            done = [
+                a.noc_word(M.SENDER),
+                mt.word_address(tp.W_READY),
+                sum(Sender.bit(k) for k in range(len(self.mlp_reduce))),
+            ]
+            overlap = [c for c in A.MERGE if c in self.mlp_reduce]  # landing cores of the next P1's X3
             # (with early queries X3's arrivals are counted per source chip in words 0..3 of the landing core)
             arrival = list(range(4)) if a.early_q else [A.W_QARR]
             counters = [(a.noc_word(c), a.aword(w)) for c in overlap for w in arrival]
@@ -738,10 +1019,13 @@ class Stack:
 
     # ------------------------------------------------------------------------------------------ host side
     def set_streams(self, x):
-        self.a.set_streams(x)
+        """[8, 4, 6144], or (rows16) [16, 4, 6144] for a 16-row pass: the root's site rows (the first site's are one
+        tensor for both sets)."""
+        (self.a if x.shape[0] == ROWS else self.a16).set_streams(x)
 
     def set_rope(self, cos, sin):
-        self.a.set_rope(cos, sin)
+        """The pass's rows' cos / sin (8 rows: the 8-row set's tiles; rows16 with 16 rows: the 16-row set's)."""
+        (self.a if cos.shape[0] == ROWS else self.a16).set_rope(cos, sin)
 
     def read_streams(self):
         return self.a.read_streams()
@@ -749,26 +1033,34 @@ class Stack:
     def read_root(self):
         return self.a.read_root()
 
-    def read_mlp_chip(self, state, coord, image=None):
+    def read_mlp_chip(self, state, coord, image=None, rows=ROWS):
         """A chip's MoE hub buffers after the layer's MLP program: x as it arrived [8, 6144], the chip's partial
-        output [8, 6144], and on a MoE layer the router's scores [8, 256], picks [8, 8] and weights [8, 8]."""
-        a, op = self.a, state.mlp.op
+        output [8, 6144], and on a MoE layer the router's scores [8, 256], picks [8, 8] and weights [8, 8].
+        rows=16 (rows16): after the layer's 16-row MLP program ([16, ..])."""
+        m = state.mlp if rows == ROWS else state.mlp16
+        a, op = self.a, m.op
         chip = self.topo.chip(coord)
         image = a.read_arena(coord) if image is None else image
-        tiles = lambda off: ML.from_row_tiles(
-            A.bytes_bf16(a.arena_bytes(image, self.hub, off, PAYLOAD), (PAYLOAD // 512, 256))
-        )
+        payload = 2 * rows * HIDDEN
+        raw = lambda off: A.bytes_bf16(a.arena_bytes(image, self.hub, off, payload), (payload // 512, 256))
         dev = lambda t: ttnn.to_torch(ttnn.get_device_tensors(t)[chip])
-        if self.alias_hub:
-            out = {"x": tiles(HUB_X), "out": tiles(HUB_OUT)}
+        if rows != ROWS:  # ([16, 32] row tiles; the output as the MoE piece laid it out: out_split)
+            out = {
+                "x": ML.from_row_tiles(raw(self.hub_x).reshape(ML.K_TILES, -1), rows),
+                "out": op.out_rows(raw(self.hub_out)),
+            }
+        elif self.alias_hub:
+            out = {"x": ML.from_row_tiles(raw(self.hub_x)), "out": ML.from_row_tiles(raw(self.hub_out))}
         else:
             out = {"x": ML.from_row_tiles(dev(op.x).float()), "out": ML.from_row_tiles(dev(op.out).float())}
-        if state.mlp.dense:
+        if m.dense:
             return out
-        picks = dev(op.picks).to(torch.int32) & 0xFFFF
+        # (a set that shares the other's hub tensors: its rows and tiles are their first bytes)
+        picks = (dev(op.picks).to(torch.int32) & 0xFFFF)[:rows]
+        scores = dev(op.scores).float().flatten()[: op.router_cols * 32 * rows].reshape(op.router_cols, 32 * rows)
         return {
             **out,
-            "scores": ML.from_row_tiles(dev(op.scores).float()),
+            "scores": ML.from_row_tiles(scores, rows),
             "ids": picks[:, :8],
             "weights": picks[:, 8:].contiguous().to(torch.int16).view(torch.bfloat16).float(),
         }
@@ -782,6 +1074,12 @@ class Stack:
         for dense, m in self.mlps.items():
             for k, v in m.status().items():
                 out[("mlp", "dense" if dense else "moe") + tuple(k if isinstance(k, tuple) else (k,))] = v
+        if self.a16 is not None:  # (rows16: the 16-row sets' own words; the arena's and the site's are shared)
+            for k, v in self.a16.status().items():
+                out[("attn16",) + tuple(k if isinstance(k, tuple) else (k,))] = v
+            if self.mlp16 is not None:
+                for k, v in self.mlp16.status().items():
+                    out[("mlp16",) + tuple(k if isinstance(k, tuple) else (k,))] = v
         return out
 
     def l1_bytes(self) -> int:

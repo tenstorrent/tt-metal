@@ -210,6 +210,31 @@ void kernel_main() {
                               mc_x0, mc_y0, mc_x1, mc_y1, meta_l1 + hy4proj::META_CTR + 4 * ctr_idx, mc_dests);
         }
     } else {
+#ifdef HY4_OUT_SPLIT
+        // HY4_OUT_SPLIT (16 rows; the define's value: the bytes of an 8-row payload): the hub's output buffer holds
+        // two 8-row payloads, rows 0..7 and rows 8..15, each as [8, 32] row tiles, instead of [16, 32] tiles: the
+        // layer program's two sites take F apart by row block (fused/layer_attn AttnLayer at 16 rows; fused/moe
+        // down_writer.cpp does the same for the MLP half). A [16, 32] tile is two [16, 16] faces of 512 B whose
+        // first half is rows 0..7: its four half faces go to their places, 256 B each.
+        static_assert(ROWS == 16, "HY4_OUT_SPLIT: 16 token rows");
+        if (!send_failed) {
+            constexpr uint32_t HALF_FACE = hy4proj::ROW_TILE_BYTES / 4;
+            const uint32_t src = get_read_ptr(cb_out);
+            for (uint32_t i = 0; i < ct; ++i) {
+                for (uint32_t piece = 0; piece < 4; ++piece) {  // (face, row block)
+                    const uint32_t face = piece >> 1, block = piece & 1u;
+                    noc_async_write(
+                        src + i * hy4proj::ROW_TILE_BYTES + piece * HALF_FACE,
+                        get_noc_addr(
+                            hub_x,
+                            hub_y,
+                            out_addr + block * HY4_OUT_SPLIT + (out_tile0 + i) * 2 * HALF_FACE + face * HALF_FACE),
+                        HALF_FACE);
+                }
+            }
+            send_failed = !hy4proj::writes_flushed() || !hy4proj::atomic_buf_free();
+        }
+#else
         if (!send_failed) {
             noc_async_write(
                 get_read_ptr(cb_out),
@@ -217,6 +242,7 @@ void kernel_main() {
                 out_bytes);
             send_failed = !hy4proj::writes_flushed() || !hy4proj::atomic_buf_free();
         }
+#endif
         // the consumer of the output buffer (the cross-chip step's sender) counts the units here: a word of the
         // hub's go tensor (1, or 1 + the unit's done group), which the hub zeroes at its start
         if (!send_failed) {

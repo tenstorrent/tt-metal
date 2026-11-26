@@ -125,9 +125,22 @@ void kernel_main() {
         flags[u] = 0;
     }
     uint32_t shift = 16, status = 0;
+#ifdef HY4_TOPK_WIN
+    // The windowed first round (topk_merge.hpp): round 0 has the windows' WIN_N buckets, and a user's round 1 the
+    // classes of 2^sh[u] keys of its bucket (0 in a window: the key itself).
+    static_assert(rounds == 2 && bits[1] == 6 && hy4_topk::win_valid(HY4_TOPK_WIN_NEG, HY4_TOPK_WIN_POS));
+    uint32_t sh[MAX_USERS];
+    for (uint32_t u = 0; u < MAX_USERS; ++u) {
+        sh[u] = 0;
+    }
+#endif
 
     for (uint32_t r = 0; r < rounds; ++r) {
+#ifdef HY4_TOPK_WIN
+        const uint32_t n = r == 0 ? hy4_topk::WIN_N : (1u << bits[r]);
+#else
         const uint32_t n = 1u << bits[r];
+#endif
         const bool last = r + 1 == rounds;
         shift -= bits[r];
 
@@ -167,7 +180,16 @@ void kernel_main() {
             const bool all = (flags[u] & hy4_topk::FLAG_ALL) != 0;
             const uint32_t i = all ? 0 : column.last_reaching(n, topk, column.at(chip, n + 1));
             if (!last) {
+#ifdef HY4_TOPK_WIN
+                base[u] = hy4_topk::win_threshold(i, HY4_TOPK_WIN_NEG, HY4_TOPK_WIN_POS);
+                sh[u] = hy4_topk::win_shift(i);
+                (void)shift;
+                if (sh[u] != 0 && !all) {
+                    flags[u] |= hy4_topk::FLAG_COARSE;
+                }
+#else
                 base[u] += i << shift;
+#endif
                 record[0] = i;
                 record[1] = flags[u];
                 record[2] = 0;
@@ -187,7 +209,11 @@ void kernel_main() {
                 const uint32_t own_tied = column.at(chip, i) - own_above;
                 const uint32_t left = topk - above;
                 keep = own_above + (before >= left ? 0 : (left - before < own_tied ? left - before : own_tied));
+#ifdef HY4_TOPK_WIN
+                key = base[u] + (i << sh[u]);
+#else
                 key = base[u] + i;
+#endif
             }
             record[0] = (1u << 31) | keep;
             record[1] = key | ((flags[u] | status) << 16);
