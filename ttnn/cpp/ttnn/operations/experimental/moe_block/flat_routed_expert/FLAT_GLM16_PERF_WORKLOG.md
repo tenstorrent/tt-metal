@@ -42,7 +42,7 @@ Side effects elsewhere: 8x4 10240 -10%, DSV4.1-Flash hot -15%, K3 hot -3%; worst
   freeing bound it. First version hit a watcher NOC alignment error (semaphore source word not 16-byte aligned) - fixed.
 - `FLAT_X_STATE=1` (stateful forwarder writes): no change. Re-checked on top of custom_mm / x split (set_state carries
   VC 3, the with_state call keeps it): M 80 798.2 -> 798.5, M 320 1056.4 -> 1056.1. The snake waits for arrivals /
-  downstream slots, not for issue cost (one 8 KB-max packet a few register writes).
+  downstream slots, not for issue cost (the saving is a few register writes a packet).
 - `FLAT_X_PIECES` 8 / 2 pieces a block: +14% / +3% (4 best). Batched XARR increments (kept, neutral at 4).
 - `FLAT_EVEN_RECTS=1` (two 4 x 8 rectangles, east relays in the anchor column): +1.8% - weight waits up (down cores
   off the bank anchors). The p150 grid only fits 4x10 + 3x8 as full rectangles otherwise.
