@@ -1,0 +1,319 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// conv2d_nhwc — reader kernel (NCRISC / NoC0).
+//
+// Block operations (op_design.md §Block schedule):
+//   fill_window_block   (R1)  DRAM sticks -> cb_window_cache slots, once per (m_block, band) change.
+//   gather_im2col_block       window (R1) / DRAM (R2) / constants -> cb_im2col_rows panels.
+//   load_weight_block         DRAM weight / bias tiles -> cb_weight_tiles (one nominal K-block).
+//
+// Dataflow helper note: `read_sticks_for_tilize` cannot express the im2col gather (non-consecutive
+// pages, zero-filled out-of-bounds taps, L1 source) — see op_design.md "Helpers considered and
+// rejected". Local L1->L1 copies are issued as self-aimed NoC reads (`get_noc_addr(local_addr)`),
+// the same mechanism `dataflow_kernel_lib::local_addr` wraps; copies here are frequently larger
+// than one NoC burst (a 32-pixel run), which rules out the stateful set_read_state/read_with_state
+// pair for the general case.
+//
+// NoC congruence (BH DRAM reads compare modulo 64): every slot / panel row is a multiple of
+// 64 B and band channels sit at slot offset lead[b] (the same function as conv_geometry()), so
+// (dst % 64) == (src % 64) holds as long as the CB bases are 64-B aligned (asserted under --dev).
+
+#include <cstdint>
+
+#include "api/dataflow/dataflow_api.h"
+#include "api/debug/assert.h"
+
+namespace {
+
+constexpr uint32_t cb_window_cache = get_named_compile_time_arg_val("cb_window_cache");
+constexpr uint32_t cb_fill_constants = get_named_compile_time_arg_val("cb_fill_constants");
+constexpr uint32_t cb_im2col_rows = get_named_compile_time_arg_val("cb_im2col_rows");
+constexpr uint32_t cb_weight_tiles = get_named_compile_time_arg_val("cb_weight_tiles");
+constexpr uint32_t im2col_rows_depth = get_named_compile_time_arg_val("im2col_rows_depth");
+
+constexpr bool is_window = get_named_compile_time_arg_val("is_window") != 0;
+constexpr uint32_t img_h = get_named_compile_time_arg_val("img_h");
+constexpr uint32_t img_w = get_named_compile_time_arg_val("img_w");
+constexpr uint32_t out_h = get_named_compile_time_arg_val("out_h");
+constexpr uint32_t out_w = get_named_compile_time_arg_val("out_w");
+constexpr uint32_t k_h = get_named_compile_time_arg_val("k_h");
+constexpr uint32_t k_w = get_named_compile_time_arg_val("k_w");
+constexpr uint32_t s_h = get_named_compile_time_arg_val("s_h");
+constexpr uint32_t s_w = get_named_compile_time_arg_val("s_w");
+constexpr int32_t pad_t = get_named_compile_time_arg_val("pad_t");
+constexpr int32_t pad_l = get_named_compile_time_arg_val("pad_l");
+constexpr uint32_t d_h = get_named_compile_time_arg_val("d_h");
+constexpr uint32_t d_w = get_named_compile_time_arg_val("d_w");
+constexpr uint32_t c_in = get_named_compile_time_arg_val("c_in");
+constexpr uint32_t band_cin = get_named_compile_time_arg_val("band_cin");
+constexpr uint32_t e_act = get_named_compile_time_arg_val("e_act");
+constexpr uint32_t gather_align = get_named_compile_time_arg_val("gather_align");
+constexpr uint32_t tap_stride = get_named_compile_time_arg_val("tap_stride");
+constexpr uint32_t tap_tiles = get_named_compile_time_arg_val("tap_tiles");
+constexpr uint32_t num_taps = get_named_compile_time_arg_val("num_taps");
+constexpr uint32_t block_h_out = get_named_compile_time_arg_val("block_h_out");
+constexpr uint32_t block_w_out = get_named_compile_time_arg_val("block_w_out");
+constexpr uint32_t block_m_tiles = get_named_compile_time_arg_val("block_m_tiles");
+constexpr uint32_t block_n_tiles = get_named_compile_time_arg_val("block_n_tiles");
+constexpr uint32_t block_k_tiles = get_named_compile_time_arg_val("block_k_tiles");
+constexpr uint32_t k_block_taps = get_named_compile_time_arg_val("k_block_taps");
+constexpr uint32_t k_block_chunk_tiles = get_named_compile_time_arg_val("k_block_chunk_tiles");
+constexpr uint32_t num_h_blks = get_named_compile_time_arg_val("num_h_blks");
+constexpr uint32_t num_w_blks = get_named_compile_time_arg_val("num_w_blks");
+constexpr uint32_t num_bands = get_named_compile_time_arg_val("num_bands");
+constexpr uint32_t num_n_blocks = get_named_compile_time_arg_val("num_n_blocks");
+constexpr uint32_t num_tap_groups = get_named_compile_time_arg_val("num_tap_groups");
+constexpr uint32_t chunks_per_tap = get_named_compile_time_arg_val("chunks_per_tap");
+constexpr uint32_t num_k_blocks = get_named_compile_time_arg_val("num_k_blocks");
+constexpr bool has_bias = get_named_compile_time_arg_val("has_bias") != 0;
+constexpr uint32_t cache_rows = get_named_compile_time_arg_val("cache_rows");
+constexpr uint32_t cache_cols = get_named_compile_time_arg_val("cache_cols");
+constexpr uint32_t k_band_tiles = get_named_compile_time_arg_val("k_band_tiles");
+constexpr uint32_t n_band_tiles = get_named_compile_time_arg_val("n_band_tiles");
+constexpr uint32_t act_tile_bytes = get_named_compile_time_arg_val("act_tile_bytes");
+constexpr uint32_t w_tile_bytes = get_named_compile_time_arg_val("w_tile_bytes");
+
+constexpr uint32_t num_main_k_blocks = num_tap_groups * chunks_per_tap;
+constexpr uint32_t slot_bytes = tap_stride * e_act;                     // one tap slot / window slot
+constexpr uint32_t panel_row_bytes = k_block_chunk_tiles * 32 * e_act;  // one pixel row of a panel
+constexpr uint32_t panel_pages = k_block_chunk_tiles;
+constexpr uint32_t weight_block_pages = block_k_tiles * block_n_tiles;
+constexpr uint32_t ones_panel_bytes = k_block_chunk_tiles * act_tile_bytes;
+// Run copy: a run of consecutive output pixels in one output row is contiguous in the window
+// when s_w == 1 and a panel carries a whole tap slot.
+constexpr bool run_copy = is_window && s_w == 1 && chunks_per_tap == 1;
+
+// Zero an L1 range from the hardware zero region (512 B at a time, NoC — never a RISC store loop).
+FORCE_INLINE void zero_l1(uint32_t dst, uint32_t bytes) {
+    const uint64_t zeros = get_noc_addr(MEM_ZEROS_BASE);
+    while (bytes > 0) {
+        const uint32_t n = bytes < MEM_ZEROS_SIZE ? bytes : MEM_ZEROS_SIZE;
+        noc_async_read(zeros, dst, n);
+        dst += n;
+        bytes -= n;
+    }
+}
+
+FORCE_INLINE uint32_t band_lead(uint32_t band) { return ((band * band_cin * e_act) % gather_align) / e_act; }
+
+struct MBlock {
+    uint32_t n, h0, w0, valid_h, valid_w;
+};
+
+FORCE_INLINE MBlock decode_m_block(uint32_t m_block) {
+    const uint32_t h_blk = m_block % num_h_blks;
+    const uint32_t rest = m_block / num_h_blks;
+    const uint32_t w_blk = rest % num_w_blks;
+    MBlock mb;
+    mb.n = rest / num_w_blks;
+    mb.h0 = h_blk * block_h_out;
+    mb.w0 = w_blk * block_w_out;
+    mb.valid_h = (out_h - mb.h0) < block_h_out ? (out_h - mb.h0) : block_h_out;
+    mb.valid_w = (out_w - mb.w0) < block_w_out ? (out_w - mb.w0) : block_w_out;
+    return mb;
+}
+
+}  // namespace
+
+void kernel_main() {
+    const uint32_t in_addr = get_arg_val<uint32_t>(0);
+    const uint32_t w_addr = get_arg_val<uint32_t>(1);
+    const uint32_t b_addr = get_arg_val<uint32_t>(2);
+    const uint32_t first_unit = get_arg_val<uint32_t>(3);
+    const uint32_t num_units = get_arg_val<uint32_t>(4);
+
+    constexpr auto in_args = TensorAccessorArgs<0>();
+    constexpr auto w_args = TensorAccessorArgs<in_args.next_compile_time_args_offset()>();
+    [[maybe_unused]] constexpr auto b_args = TensorAccessorArgs<w_args.next_compile_time_args_offset()>();
+    const auto in_acc = TensorAccessor(in_args, in_addr);
+    const auto w_acc = TensorAccessor(w_args, w_addr, w_tile_bytes);
+    [[maybe_unused]] const auto b_acc = TensorAccessor(b_args, b_addr, w_tile_bytes);
+
+    // ---- one-time init: zero the private constants, the window and the panel ring ----------------
+    const uint32_t fill_base = get_write_ptr(cb_fill_constants);
+    const uint32_t zero_row = fill_base;                 // slot_bytes of zeros
+    const uint32_t ones_panel = fill_base + slot_bytes;  // 32 rows of [1, 0, ..., 0]
+    const uint32_t rows_base = get_write_ptr(cb_im2col_rows);
+    ASSERT(fill_base % 64 == 0);
+    ASSERT(rows_base % 64 == 0);
+    zero_l1(fill_base, slot_bytes + (has_bias ? ones_panel_bytes : 0));
+    zero_l1(rows_base, im2col_rows_depth * block_m_tiles * block_k_tiles * act_tile_bytes);
+    uint32_t win_base = 0;
+    if constexpr (is_window) {
+        win_base = get_write_ptr(cb_window_cache);
+        ASSERT(win_base % 64 == 0);
+        zero_l1(win_base, cache_rows * cache_cols * slot_bytes);
+    }
+    noc_async_read_barrier();
+    if constexpr (has_bias) {
+        // The only CPU stores: one element per panel row (the ones column of the bias K-block).
+        for (uint32_t r = 0; r < 32; ++r) {
+            const uint32_t a = ones_panel + r * panel_row_bytes;
+            if constexpr (e_act == 4) {
+                *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a) = 0x3F800000u;
+            } else {
+                *reinterpret_cast<volatile tt_l1_ptr uint16_t*>(a) = 0x3F80u;
+            }
+        }
+    }
+
+    uint32_t cached_m_block = 0xFFFFFFFFu, cached_band = 0xFFFFFFFFu;
+
+    for (uint32_t u = 0; u < num_units; ++u) {
+        const uint32_t unit = first_unit + u;
+        const uint32_t n_block = unit % num_n_blocks;
+        const uint32_t mb_band = unit / num_n_blocks;
+        const uint32_t band = mb_band % num_bands;
+        const uint32_t m_block = mb_band / num_bands;
+        const MBlock mb = decode_m_block(m_block);
+        const uint32_t valid_px = mb.valid_h * mb.valid_w;
+        const uint32_t lead = band_lead(band);
+        const uint32_t c_lo = band * band_cin;
+        const uint32_t vcin = (c_in - c_lo) < band_cin ? (c_in - c_lo) : band_cin;
+        const int32_t ih_base = static_cast<int32_t>(mb.h0 * s_h) - pad_t;
+        const int32_t iw_base = static_cast<int32_t>(mb.w0 * s_w) - pad_l;
+        const uint32_t img_page0 = mb.n * img_h * img_w;
+
+        for (uint32_t kb = 0; kb < num_k_blocks; ++kb) {
+            const bool is_bias_block = has_bias && kb >= num_main_k_blocks;
+            const uint32_t tap_group = is_bias_block ? 0 : kb / chunks_per_tap;
+            const uint32_t chunk = is_bias_block ? 0 : kb - tap_group * chunks_per_tap;
+            const uint32_t taps_left = num_taps - tap_group * k_block_taps;
+            const uint32_t real_taps = taps_left < k_block_taps ? taps_left : k_block_taps;
+            const uint32_t chunk_left = tap_tiles - chunk * k_block_chunk_tiles;
+            const uint32_t real_chunk = chunk_left < k_block_chunk_tiles ? chunk_left : k_block_chunk_tiles;
+
+            // ---- load_weight_block: issued first (independent of the window fill) ----------------
+            cb_reserve_back(cb_weight_tiles, weight_block_pages);
+            const uint32_t w_base = get_write_ptr(cb_weight_tiles);
+            for (uint32_t nl = 0; nl < block_n_tiles; ++nl) {
+                const uint32_t nt = n_block * block_n_tiles + nl;
+                if (nt >= n_band_tiles) {
+                    break;  // ragged n-block: nominal pages pushed, padded columns never written out
+                }
+                if (is_bias_block) {
+                    if constexpr (has_bias) {
+                        noc_async_read(
+                            b_acc.get_noc_addr(band * n_band_tiles + nt), w_base + nl * w_tile_bytes, w_tile_bytes);
+                    }
+                } else {
+                    for (uint32_t lt = 0; lt < real_taps; ++lt) {
+                        const uint32_t t = tap_group * k_block_taps + lt;
+                        for (uint32_t c = 0; c < real_chunk; ++c) {
+                            const uint32_t kt = t * tap_tiles + chunk * k_block_chunk_tiles + c;
+                            const uint32_t local_k = lt * k_block_chunk_tiles + c;
+                            noc_async_read(
+                                w_acc.get_noc_addr((band * k_band_tiles + kt) * n_band_tiles + nt),
+                                w_base + (local_k * block_n_tiles + nl) * w_tile_bytes,
+                                w_tile_bytes);
+                        }
+                    }
+                }
+            }
+
+            // ---- fill_window_block (R1): once per (m_block, band) change -----------------------
+            if constexpr (is_window) {
+                if (kb == 0 && (m_block != cached_m_block || band != cached_band)) {
+                    const uint32_t need_rows = (mb.valid_h - 1) * s_h + (k_h - 1) * d_h + 1;
+                    const uint32_t need_cols = (mb.valid_w - 1) * s_w + (k_w - 1) * d_w + 1;
+                    for (uint32_t r = 0; r < need_rows; ++r) {
+                        const int32_t ih = ih_base + static_cast<int32_t>(r);
+                        const bool row_in = ih >= 0 && ih < static_cast<int32_t>(img_h);
+                        uint32_t slot = win_base + r * cache_cols * slot_bytes;
+                        for (uint32_t c = 0; c < need_cols; ++c, slot += slot_bytes) {
+                            const int32_t iw = iw_base + static_cast<int32_t>(c);
+                            if (row_in && iw >= 0 && iw < static_cast<int32_t>(img_w)) {
+                                const uint32_t page = img_page0 + static_cast<uint32_t>(ih) * img_w + iw;
+                                noc_async_read(
+                                    in_acc.get_noc_addr(page, c_lo * e_act), slot + lead * e_act, vcin * e_act);
+                            } else {
+                                noc_async_read(get_noc_addr(zero_row), slot, slot_bytes);
+                            }
+                        }
+                        noc_async_read_barrier();  // one barrier per window row
+                    }
+                    cached_m_block = m_block;
+                    cached_band = band;
+                }
+            }
+
+            // ---- gather_im2col_block: block_m_tiles x k_block_taps panels -------------------------
+            bool weights_pushed = false;
+            for (uint32_t mt = 0; mt < block_m_tiles; ++mt) {
+                const uint32_t q0 = mt * 32;
+                const uint32_t q1 = (q0 + 32) < valid_px ? (q0 + 32) : valid_px;
+                for (uint32_t lt = 0; lt < k_block_taps; ++lt) {
+                    cb_reserve_back(cb_im2col_rows, panel_pages);
+                    const uint32_t panel = get_write_ptr(cb_im2col_rows);
+                    const uint32_t t = tap_group * k_block_taps + lt;
+                    if (is_bias_block) {
+                        if (lt == 0) {
+                            noc_async_read(get_noc_addr(ones_panel), panel, ones_panel_bytes);
+                        }
+                    } else if (t < num_taps && q0 < q1) {
+                        const uint32_t i = t / k_w;
+                        const uint32_t j = t - i * k_w;
+                        const uint32_t chunk_off = chunk * k_block_chunk_tiles * 32 * e_act;
+                        const uint32_t copy_bytes = real_chunk * 32 * e_act;
+                        uint32_t q = q0;
+                        uint32_t r = q / mb.valid_w;
+                        uint32_t c = q - r * mb.valid_w;
+                        while (q < q1) {
+                            const uint32_t dst = panel + (q - q0) * panel_row_bytes;
+                            if constexpr (is_window) {
+                                const uint32_t slot_idx = (r * s_h + i * d_h) * cache_cols + (c * s_w + j * d_w);
+                                const uint32_t src = win_base + slot_idx * slot_bytes + chunk_off;
+                                if constexpr (run_copy) {
+                                    uint32_t run = mb.valid_w - c;
+                                    if (run > q1 - q) {
+                                        run = q1 - q;
+                                    }
+                                    noc_async_read(get_noc_addr(src), dst, run * slot_bytes);
+                                    q += run;
+                                    c += run;
+                                } else {
+                                    noc_async_read(get_noc_addr(src), dst, copy_bytes);
+                                    ++q;
+                                    ++c;
+                                }
+                            } else {
+                                const int32_t ih = static_cast<int32_t>((mb.h0 + r) * s_h + i * d_h) - pad_t;
+                                const int32_t iw = static_cast<int32_t>((mb.w0 + c) * s_w + j * d_w) - pad_l;
+                                if (ih >= 0 && ih < static_cast<int32_t>(img_h) && iw >= 0 &&
+                                    iw < static_cast<int32_t>(img_w)) {
+                                    // Intersect the chunk's slot positions with the band's channels.
+                                    const uint32_t p0 = chunk * k_block_chunk_tiles * 32;
+                                    const uint32_t p1 = p0 + real_chunk * 32;
+                                    const uint32_t a = p0 > lead ? p0 : lead;
+                                    const uint32_t b = p1 < lead + vcin ? p1 : lead + vcin;
+                                    if (a < b) {
+                                        const uint32_t page = img_page0 + static_cast<uint32_t>(ih) * img_w + iw;
+                                        noc_async_read(
+                                            in_acc.get_noc_addr(page, (c_lo + a - lead) * e_act),
+                                            dst + (a - p0) * e_act,
+                                            (b - a) * e_act);
+                                    }
+                                } else {
+                                    noc_async_read(get_noc_addr(zero_row), dst, copy_bytes);
+                                }
+                                ++q;
+                                ++c;
+                            }
+                            if (c == mb.valid_w) {
+                                c = 0;
+                                ++r;
+                            }
+                        }
+                    }
+                    noc_async_read_barrier();
+                    if (!weights_pushed) {
+                        cb_push_back(cb_weight_tiles, weight_block_pages);  // its reads completed above
+                        weights_pushed = true;
+                    }
+                    cb_push_back(cb_im2col_rows, panel_pages);
+                }
+            }
+        }
+    }
+}
