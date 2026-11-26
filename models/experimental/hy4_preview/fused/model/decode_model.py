@@ -310,6 +310,8 @@ class DecodeModel:
         self.draft_programs = self.draft_trace = self.draft_block = None
         self.draft_passes = 0
         self.draft_steps = []  # set_draft_input(steps=): per draft step its tensors and programs
+        self.draft_ranges, self.draft_starts = False, None  # set_draft_input(ranges=): the starts page
+        self._starts = [0] * ROWS  # set_draft_starts
         self._step_rows = None
         self._step_live = []  # per draft step the rows that run it in the next pass (set_step_rows)
         # (seconds the host spent in each part of a host-fed draft pass: what has to move to the device)
@@ -862,7 +864,7 @@ class DecodeModel:
     # Its input today comes from the host (draft_pass(x, ..): the block input computed from read_hidden()); its
     # selection is the table the backbone's last full-indexer layer left in the verify pass (every position up to
     # the row's own while the context fits the top-k), or a table the host writes (visible=).
-    def set_draft_input(self, block, steps: int = 0) -> None:
+    def set_draft_input(self, block, steps: int = 0, ranges: bool = True) -> None:
         """The draft pass INSIDE the pass (no host between the verify and the draft): ``block`` (fused/mtp
         block_input.py DeviceBlockInput) computes the layer's block input on the device from the HEAD's ids and the
         hidden the HEAD broadcast; behind it the MTP layer's P1 (with the post-mix of that input), P2, MLP and the
@@ -873,10 +875,21 @@ class DecodeModel:
         same tail once more (the block input from the ids and the hub's x the draft head before it left, the layer,
         the draft head) with the STEP's rows one position further: its own positions, RoPE tiles and selection
         table, which the host writes before the pass (``set_step_rows``: which rows run the steps is known before
-        the pass; every other row idles in them and appends nothing). ``read_draft_steps`` returns their ids."""
+        the pass; every other row idles in them and appends nothing). ``read_draft_steps`` returns their ids.
+
+        ranges (the default): the MTP layer's P2, in the fill and in every step, takes each row's selection in the
+        RANGE form (fused/layer_attn AttnLayer.set_ranges): the positions [max(start, top + 1 - topk), top] of the
+        row's conversation, top = the row's own position as the descriptor's positions page holds it when the
+        program runs (the pass's page in the fill, the step's own in a step), start = the first position the layer
+        has an entry for (``set_draft_starts``: one page of 64 B a chip, written when a row is bound; 0 at first).
+        No selection table is read or written then. False: the forms before (the fill reads the table the verify
+        pass's last full-indexer layer left; a step a table the host writes before every pass)."""
         assert self.mtp and self.steps == 0 and self.programs is None and self.draft_passes == 0
         assert self.mtp_state.sel is None and 0 <= int(steps) <= len(block.step_projs), steps
         self.draft_block = block
+        self.draft_ranges = bool(ranges)
+        if self.draft_ranges:
+            self.draft_starts = self.st._set_of(self.mtp_state).page16([0] * ROWS, starts=True)
         self.draft_steps = [self._new_draft_step() for _ in range(int(steps))]
         if self.draft_steps:
             self.set_step_rows({})
@@ -899,7 +912,8 @@ class DecodeModel:
             "rope": tp.core_buffer(mesh, [A.QUERY_HUB], 2 * a.lay.row_tile),
             "cs": dram(tuple(a.cs.shape), ttnn.bfloat16, ttnn.TILE_LAYOUT),
             "positions": dram(tuple(a.positions.shape), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT),
-            "sel": dram((1, 1, 1 + ROWS, self.cfg.topk), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT),
+            # (the range form reads no table: the step's selection is its positions page and the starts page)
+            "sel": None if self.draft_ranges else dram((1, 1, 1 + ROWS, self.cfg.topk), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT),
             "ids": EF.id_tensor(mesh),
             "programs": None,
             "sin": None,
@@ -934,7 +948,7 @@ class DecodeModel:
         position lies beyond what its table maps idles from that step on. For a row's chain to be of use the row
         must be its block's anchor (the last row whose token was right): the caller gives each block's LAST row and
         uses the chain when every draft of the block was accepted. The host's writes a step, before a pass: the
-        selection table (74 KB a chip; REQUESTS.md B4a takes it away), and
+        selection table (74 KB a chip) unless the draft form is the range one (set_draft_input(ranges=True): none), and
           feed=True:  the step's page (192 B a chip) when its rows' positions are not what the chips hold. advance:
                       what each row advances by after a pass (set_advance's list: a block's width), so a block of
                       the same width behind an all-accepted one needs no write
@@ -957,7 +971,7 @@ class DecodeModel:
                 if self._bound is not None and self._bound[r] is not None:
                     limit = min(limit, len(self._bound[r]) * kv_frames.FRAME_TOKENS)
                 if q < limit:
-                    pos[r], visible[r] = q, (max(0, q - self.cfg.topk + 1), q)
+                    pos[r], visible[r] = q, (max(self._starts[r], q - self.cfg.topk + 1), q)
             if step["sin"] is not None:
                 if advance != step["sin"].steps or pos != step["sin"].held:
                     step["sin"].write([None if p == IDLE else p for p in pos], steps=advance)
@@ -966,13 +980,32 @@ class DecodeModel:
                 with self._as_step(step) as a:
                     a.set_positions(pos)
                     a.set_rope(*frames.rope_tables(cos, sin))
-            if not same:
+            if not same and step["sel"] is not None:
                 host = ttnn.from_host_shards(self._selection_shards(visible), self.mesh.shape)
                 ttnn.copy_host_to_device_tensor(host, step["sel"])
             self._step_live.append({r for r in range(ROWS) if pos[r] != IDLE})
         self._step_rows = rows
         self.host_s["step rows"] = self.host_s.get("step rows", 0.0) + time.perf_counter() - t0
         return time.perf_counter() - t0
+
+    def set_draft_starts(self, starts) -> None:
+        """starts[r]: the first position of row r's conversation the MTP layer has an entry for (0: its passes ran
+        from the conversation's start; a prompt that came from the prefill stack: the first position a decode pass
+        ran). Rows of a block: the same value. When a row is bound (with set_tables); one host write of 64 B a chip
+        in the range form (the 8 values in words 8 .. 15 of the page), none in the table form (the host's tables
+        take it)."""
+        starts = [int(v) for v in starts]
+        assert len(starts) == ROWS and all(0 <= v < self.max_positions for v in starts), starts
+        if starts == self._starts:
+            return
+        self._starts = starts
+        if self.draft_block is not None and self.draft_ranges:
+            page = torch.tensor([0] * 8 + starts, dtype=torch.int32).reshape(1, 1, 1, 16)
+            host = ttnn.from_torch(
+                page, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh)
+            )
+            ttnn.copy_host_to_device_tensor(host, self.draft_starts)
+        self._step_rows = None  # (the steps' tables of the table form hold the starts)
 
     def _draft_tail(self):
         if self.draft_programs is None:
@@ -1100,10 +1133,13 @@ class DecodeModel:
         st, state = self.st, self.mtp_state
         a = st._set_of(state)
         chain, a.site_chain = a.site_chain, False
+        if self.draft_block is not None and self.draft_ranges:
+            a.set_ranges(self.draft_starts)  # (top: a.positions as it is now: the pass's page, or a step's own)
         try:
             return [(f"{name}[mtp]", io, desc) for name, io, desc in st.layer_programs(state, post=post)]
         finally:
             a.site_chain = chain
+            a.set_ranges(None)
 
     def _draft_launch(self):
         if self.draft_programs is None:

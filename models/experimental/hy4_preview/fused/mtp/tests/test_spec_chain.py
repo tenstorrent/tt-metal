@@ -69,6 +69,16 @@ FEED = os.environ.get("HY4_SPEC_FEED", "1") == "1"
 # DecodeModel(check_every=): 0: no status read between passes (0.42 s each: the host's times of a pass are then the
 # pass's own); the status is read at the end of every run either way
 CHECK = int(os.environ.get("HY4_SPEC_CHECK", "64"))
+# "0": the draft's selections in the forms before the range form (the fill: the table the verify pass's last
+# full-indexer layer left; a step: a table the host writes before every pass)
+RANGES = os.environ.get("HY4_SPEC_RANGES", "1") == "1"
+# the paged form as serving has it: every conversation STARTS at position START (the layer has no entry below it:
+# the starts page of the range form; the stores hold zeros there) and HY4_SPEC_FRAMES=scatter binds it to pool frames
+# that are not its slot's, in another order (HY4_SPEC_MAXPOS=16384: two frames a conversation; START = 8100 with a
+# prompt of 200 crosses the frame boundary at 8,192)
+START = int(os.environ.get("HY4_SPEC_START", "0"))
+SCATTER = os.environ.get("HY4_SPEC_FRAMES", "identity") == "scatter"
+MAXPOS = int(os.environ.get("HY4_SPEC_MAXPOS", "8192"))
 assert STEPS == 0 or INPUT == "device", "draft steps run in the pass's trace: HY4_SPEC_INPUT=device"
 REPLAYS = 20
 TRACE_REGION = 64 << 20
@@ -126,12 +136,19 @@ def blocks_pass(model, layout, convs, limits):
     return plan, ids, None, verdicts, None
 
 
+def conv_at(tokens):
+    """A conversation that begins with ``tokens`` at position START."""
+    conv = P.Conv.start(tokens)
+    conv.position = conv.written = START
+    return conv
+
+
 def run(blocks, model, block_input, seqs, slots, drafting, label, width=2):
     """The conversations as groups of ``width`` rows on ``slots``. drafting: the draft pass after every verify pass.
     Returns (generated tokens per conversation, facts)."""
     layout = P.Layout.uniform(8, width, groups=len(seqs))
     blocks.bind_layout(layout, slots)
-    convs = [P.Conv.start(s) for s in seqs]
+    convs = [conv_at(s) for s in seqs]
     left, got = [GEN] * len(seqs), [[] for _ in seqs]
     hist = [dict() for _ in seqs]
     history, chains = [list(s[:1]) for s in seqs], [dict() for _ in seqs]  # committed tokens; anchor -> drafts handed on
@@ -193,6 +210,8 @@ def run(blocks, model, block_input, seqs, slots, drafting, label, width=2):
 def against_reference(chains, history):
     """Per conversation, by draft depth: (drafts equal to the fp32 reference's at the same anchor, drafts compared)."""
     out = []
+    if START:
+        return None
     for name, mine, tokens in zip(NAMES, chains, history):
         path = f"{REF}/{name}.pt"
         if not os.path.isfile(path):
@@ -221,7 +240,7 @@ def arm_all(blocks, model, seqs, got, slots, width=2):
     for s, g in zip(seqs, got):
         hist = list(s) + list(g)
         q = len(hist) - width - 1
-        convs.append(P.Conv(position=q, token=hist[q], drafts=tuple(hist[q + 1 : q + width])))
+        convs.append(P.Conv(position=START + q, token=hist[q], drafts=tuple(hist[q + 1 : q + width])))
     plan = P.plan_pass(layout, convs)
     if model.draft_block is not None:
         model.draft_block.set_forced([None] * 8)
@@ -240,13 +259,17 @@ def test_spec_chain(mesh_device):
     selection = "its own table" if OWN_TABLE else "the last full layer's"
     label = (
         f"spec chain [{LAYERS} layers + the MTP layer, {SPLIT}, generated {GEN}, recordings {NAMES}, the draft's selection "
-        f"{selection}, block input on the {INPUT}, {STEPS} draft steps in the trace, groups of {WIDTH} rows, inputs {'on the device' if FEED else 'from the host'}]"
+        f"{selection}, block input on the {INPUT}, {STEPS} draft steps in the trace, groups of {WIDTH} rows, inputs {'on the device' if FEED else 'from the host'}, the draft's selection "
+        f"{'in the range form' if RANGES else 'by tables'}"
+        f"{f', conversations from position {START}' if START else ''}{', scattered pool frames' if SCATTER else ''}]"
     )
     seqs = prompts()
     model = SpecDecodeModel(
-        mesh_device, layers=LAYERS, max_positions=8192, trace=True, keep_logits=False, mlp_split=SPLIT, feed=FEED, check_every=CHECK
+        mesh_device, layers=LAYERS, max_positions=MAXPOS, trace=True, keep_logits=False, mlp_split=SPLIT, feed=FEED, check_every=CHECK
     )
     blocks = Blocks(model)
+    if SCATTER:  # conversation key s on the frames of slot 7 - s, last frame first
+        blocks.frames_of = lambda s: list(reversed(model.identity_frames(7 - s)))
     if INPUT == "device":
         from models.experimental.hy4_preview.fused.mtp import block_input as BI
         from models.experimental.hy4_preview.fused.projections import prepare as PP
@@ -256,13 +279,14 @@ def test_spec_chain(mesh_device):
             table = torch.zeros(model.vocab, HIDDEN, dtype=torch.bfloat16)
         else:
             table = BI.token_table(parts, PP.checkpoint_tensors(["model.embed_tokens.weight"])[0], WEIGHTS)
-        model.set_draft_input(BI.DeviceBlockInput(model, parts, table), steps=STEPS)
+        model.set_draft_input(BI.DeviceBlockInput(model, parts, table), steps=STEPS, ranges=RANGES)
+        model.set_draft_starts([START] * 8)
     per_round = 8 // WIDTH  # conversations of the speculative run at a time
     if is_mock() and INPUT == "device":
         some = seqs[:per_round]
         layout = P.Layout.uniform(8, WIDTH, groups=len(some))
         blocks.bind_layout(layout, list(range(len(some))))
-        convs = [P.Conv.start(s[:3]) for s in some]
+        convs = [conv_at(s[:3]) for s in some]
         widths = []
         for i in range(6):  # (the mock's ids are 0: forced blocks, then blocks of the drafts the walk hands on)
             if API == "blocks" and not any(c.forced for c in convs):
