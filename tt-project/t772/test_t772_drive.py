@@ -1,13 +1,20 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""t772 device driver (copied into the worktree for one broker job, removed after; never committed to the code branch).
+"""t772 device driver (copied into the worktree for one broker or Slurm job, removed after; never committed to the
+code branch).
 
-One H3 model as sulphur serves it (task t2va, yuv420, warmup off, 1344x768), one Sol-Attn arm (the H3_SOL_* env
-run772.sh sets) and one clip length per job. Per task (t2v, then fl2v with a first and a last frame): a cold eager
-gen, then one timed traced gen per seed, each written as <task>_s<seed>.mp4 and .npy (audio waveform). After the
-last task, one "switch" gen back on the first task: what a change of request shape costs once both are warm.
-Every gen is a line of results.jsonl (wall, per-step ms from the pipeline's DenoiseStep events; step_ms[i] is step
-i + 2). A rerun skips the timed gens already there; `done.<tasks>.<seeds>` marks the job complete.
+One H3 model as sulphur serves it (task t2va, yuv420, warmup off, 1344x768). Two ways to say what runs:
+- one arm per job (blx04, run772.sh): T772_MODEL, T772_ARM, T772_FRAMES, T772_OUT, with the arm's H3_SOL_* env set
+  by the caller;
+- batched (exabox, exa772.sh): T772_CELLS=<model>:<frames>:<arm>+<arm>...[,<cell>...] under T772_ROOT. One model
+  load runs every arm that fits the job, in the order given; the pipeline reads the H3_SOL_* schedule per request,
+  so each arm sets its own (SOL below, the table of run772.sh). All models of a batch share one pipeline (eros8 and
+  eros4 are the same weights).
+Per arm and task (t2v, then fl2v with a first and a last frame): a cold eager gen, then one timed traced gen per
+seed, each written as <task>_s<seed>.mp4 and .npy (audio waveform). One arm per job only: after the last task, one
+"switch" gen back on the first task (what a change of request shape costs once both are warm).
+Every gen is a line of <arm folder>/results.jsonl (wall, per-step ms from the pipeline's DenoiseStep events;
+step_ms[i] is step i + 2). A rerun skips the timed gens already there; `done.<tasks>.<seeds>` marks an arm complete.
 """
 
 from __future__ import annotations
@@ -30,10 +37,7 @@ from models.tt_dit.tests.models.minimax_h3.common import GALAXY_MESHES
 from models.tt_dit.tests.models.minimax_h3.common_av import weights_dir
 from models.tt_dit.utils.video import Audio, export_video_audio_yuv
 
-OUT = Path(os.environ["T772_OUT"])
-MODEL = os.environ["T772_MODEL"]
-ARM = os.environ["T772_ARM"]
-FRAMES = int(os.environ["T772_FRAMES"])
+CELLS = os.environ.get("T772_CELLS")  # batched mode
 TASKS = os.environ.get("T772_TASKS", "t2v,fl2v").split(",")
 SEEDS = [int(s) for s in os.environ.get("T772_SEEDS", "0,1").split(",")]
 DEADLINE = float(os.environ["T772_DEADLINE"])  # epoch: no gen starts that would run past it
@@ -55,6 +59,16 @@ MODELS = {
         5,
     ),
 }
+# arm -> (dense steps, dense layers, tau, sinks); "dense" is Sol off; <arm>.rN repeats <arm> in its own folder
+SOL = {
+    "hf": (2, 2, 1.0, 0),
+    "hf1": (1, 2, 1.0, 0),
+    "d1": (1, 2, 1.0, 1),
+    "d2": (2, 2, 1.0, 1),
+    "all": (0, 0, 1.0, 1),
+    "tau05": (1, 2, 0.5, 1),
+    "nv10": (10, 2, 1.0, 0),
+}
 PROMPT = (
     "A red fox trots across a snowy meadow at sunrise toward the camera, breath steaming, pine forest behind, "
     "soft golden light, the camera tracks back slowly"
@@ -69,7 +83,30 @@ def _term(*_):
     raise KeyboardInterrupt("SIGTERM")  # a preempt ends like Ctrl-C: fixtures close the mesh
 
 
-def _gen(pipeline, task, seed, steps):
+def _plan():
+    """[(model, frames, arm, arm folder)] in run order."""
+    if not CELLS:
+        return [(os.environ["T772_MODEL"], int(os.environ["T772_FRAMES"]), os.environ["T772_ARM"], Path(os.environ["T772_OUT"]))]
+    root = Path(os.environ["T772_ROOT"])
+    plan = []
+    for cell in CELLS.split(","):
+        model, frames, arms = cell.split(":")
+        plan += [(model, int(frames), arm, root / f"{model}_f{frames}" / arm) for arm in arms.split("+")]
+    return plan
+
+
+def _set_arm(arm):
+    for key in [k for k in os.environ if k.startswith("H3_SOL_")]:
+        del os.environ[key]
+    base = arm.split(".r")[0]
+    if base != "dense":
+        steps, layers, tau, sinks = SOL[base]
+        os.environ.update(
+            H3_SOL_ATTN="1", H3_SOL_DENSE_STEPS=str(steps), H3_SOL_DENSE_LAYERS=str(layers), H3_SOL_TAU=str(tau), H3_SOL_SINKS=str(sinks)
+        )
+
+
+def _gen(pipeline, task, seed, steps, frames):
     marks = []
 
     def on_event(event):
@@ -81,7 +118,7 @@ def _gen(pipeline, task, seed, steps):
         keys = {n: Image.open(KEYS / f"key_{f}.png").convert("RGB") for n, f in (("image", "first"), ("last_image", "last"))}
     t = time.perf_counter()
     out = pipeline(
-        PROMPT, seed=seed, num_frames=FRAMES, height=768, width=1344, num_inference_steps=steps, on_event=on_event, **keys
+        PROMPT, seed=seed, num_frames=frames, height=768, width=1344, num_inference_steps=steps, on_event=on_event, **keys
     )
     wall = time.perf_counter() - t
     return out, {
@@ -92,66 +129,86 @@ def _gen(pipeline, task, seed, steps):
     }
 
 
-def _write(output, name):
+def _write(output, stem):
     export_video_audio_yuv(
         output.video,
-        str(OUT / f"{name}.mp4"),
+        f"{stem}.mp4",
         fps=output.fps,
         audio=Audio(waveform=output.audio[0], sampling_rate=output.sampling_rate),
     )
-    np.save(OUT / f"{name}.npy", torch.as_tensor(output.audio[0]).float().cpu().numpy())
+    np.save(f"{stem}.npy", torch.as_tensor(output.audio[0]).float().cpu().numpy())
 
 
 @pytest.mark.timeout(10800)
 @pytest.mark.parametrize(("mesh_device", "device_params"), GALAXY_MESHES[:1], indirect=["mesh_device", "device_params"])
 def test_t772(mesh_device):
     signal.signal(signal.SIGTERM, _term)
-    cls, extra, steps = MODELS[MODEL]
-    OUT.mkdir(parents=True, exist_ok=True)
-    log = OUT / "results.jsonl"
-    recs = [json.loads(line) for line in log.read_text().splitlines() if line.strip()] if log.exists() else []
-    have = {(r["task"], r["seed"]) for r in recs if r["kind"] == "timed"}
-    todo = {task: [s for s in SEEDS if (task, s) not in have] for task in TASKS}
-    done = OUT / f"done.{'+'.join(TASKS)}.{'+'.join(map(str, SEEDS))}"
-    if not any(todo.values()):
-        done.write_text("resumed with nothing left\n")
-        return
-    pipeline = cls.create_pipeline(
-        mesh_device=mesh_device,
-        weights_dir=weights_dir("transformer", "text_encoder", "vae", "audio_vae"),
-        task="t2va",
-        vae_output_type="yuv420",
-        warmup=False,
-        **extra,
-    )
-    sol = {k: v for k, v in os.environ.items() if k.startswith("H3_SOL_")}
+    plan = _plan()
+    cls, extra, _ = MODELS[plan[0][0]]
+    for model, _, arm, _ in plan:
+        assert MODELS[model][:2] == (cls, extra), f"{model} needs its own model load: not in one batch with {plan[0][0]}"
+        assert not CELLS or arm.split(".r")[0] in ("dense", *SOL), f"unknown arm {arm}"
+    mark = f"done.{'+'.join(TASKS)}.{'+'.join(map(str, SEEDS))}"
+    pipeline = None
     est = {"cold": 150.0, "timed": 60.0}
+    last_frames = None
+    for model, frames, arm, out in plan:
+        steps = MODELS[model][2]
+        out.mkdir(parents=True, exist_ok=True)
+        log = out / "results.jsonl"
+        recs = [json.loads(line) for line in log.read_text().splitlines() if line.strip()] if log.exists() else []
+        have = {(r["task"], r["seed"]) for r in recs if r["kind"] == "timed"}
+        todo = {task: [s for s in SEEDS if (task, s) not in have] for task in TASKS}
+        if not any(todo.values()):
+            if not (out / mark).exists():
+                (out / mark).write_text("resumed with nothing left\n")
+            continue
+        if pipeline is None:
+            pipeline = cls.create_pipeline(
+                mesh_device=mesh_device,
+                weights_dir=weights_dir("transformer", "text_encoder", "vae", "audio_vae"),
+                task="t2va",
+                vae_output_type="yuv420",
+                warmup=False,
+                **extra,
+            )
+        if CELLS:
+            _set_arm(arm)
+            with (out / "box").open("a") as f:
+                f.write(f"{os.environ.get('T772_BOX', '')} {time.strftime('%F %T', time.gmtime())} UTC\n")
+        if frames != last_frames:  # the estimates of another clip length say nothing here
+            est.update(cold=150.0, timed=60.0)
+            last_frames = frames
+        sol = {k: v for k, v in os.environ.items() if k.startswith("H3_SOL_")}
 
-    def run(task, seed, kind):
-        need = est["timed" if kind == "timed" else "cold"]
-        if time.time() + 1.4 * need > DEADLINE:
-            raise _OutOfTime(f"{task} s{seed} {kind}: {DEADLINE - time.time():.0f} s left, needs about {need:.0f} s")
-        out, rec = _gen(pipeline, task, seed, steps)
-        est["timed"] = rec["wall_s"]
-        if kind == "cold":
-            est["cold"] = rec["wall_s"] + 30
-        if kind == "timed":
-            _write(out, f"{task}_s{seed}")
-        rec.update(task=task, seed=seed, kind=kind, model=MODEL, arm=ARM, frames=FRAMES, steps=steps, sol=sol)
-        with log.open("a") as f:
-            f.write(json.dumps(rec) + "\n")
-        logger.info(f"t772 gen {json.dumps(rec)}")
+        def run(task, seed, kind):
+            need = est["timed" if kind == "timed" else "cold"]
+            if time.time() + 1.4 * need > DEADLINE:
+                raise _OutOfTime(f"{model} {arm} {task} s{seed} {kind}: {DEADLINE - time.time():.0f} s left, needs about {need:.0f} s")
+            output, rec = _gen(pipeline, task, seed, steps, frames)
+            est["timed"] = rec["wall_s"]
+            if kind == "cold":
+                est["cold"] = rec["wall_s"] + 30
+            if kind == "timed":
+                _write(output, out / f"{task}_s{seed}")
+            rec.update(task=task, seed=seed, kind=kind, model=model, arm=arm, frames=frames, steps=steps, sol=sol)
+            if CELLS:
+                rec.update(batch=CELLS, box=os.environ.get("T772_BOX", ""))
+            with log.open("a") as f:
+                f.write(json.dumps(rec) + "\n")
+            logger.info(f"t772 gen {json.dumps(rec)}")
 
-    try:
-        for task in TASKS:
-            if todo[task]:
-                run(task, todo[task][0], "cold")
-                for seed in todo[task]:
-                    run(task, seed, "timed")
-        if len(TASKS) > 1 and todo[TASKS[0]] and todo[TASKS[-1]] and not any(r["kind"] == "switch" for r in recs):
-            run(TASKS[0], SEEDS[0], "switch")
-    except _OutOfTime as e:
-        logger.warning(f"t772 out of time, a rerun resumes: {e}")
-        return
-    done.write_text(f"{time.strftime('%F %T', time.gmtime())} UTC\n")
+        try:
+            for task in TASKS:
+                if todo[task]:
+                    run(task, todo[task][0], "cold")
+                    for seed in todo[task]:
+                        run(task, seed, "timed")
+            if not CELLS and len(TASKS) > 1 and todo[TASKS[0]] and todo[TASKS[-1]] and not any(r["kind"] == "switch" for r in recs):
+                run(TASKS[0], SEEDS[0], "switch")
+        except _OutOfTime as e:
+            logger.warning(f"t772 out of time, a rerun resumes: {e}")
+            return
+        (out / mark).write_text(f"{time.strftime('%F %T', time.gmtime())} UTC\n")
+        logger.info(f"t772 arm done: {model} f{frames} {arm}")
     logger.info("t772 done")
