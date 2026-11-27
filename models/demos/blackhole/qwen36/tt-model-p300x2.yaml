@@ -5,8 +5,8 @@
 #   batch                DEFAULT: 1-32 users on the resident engine with DFlash2 speculative decoding where it pays
 #                        (user decision 2026-11-24: the former batch-dflash2 replaces the plain rows-mode batch): a
 #                        32-row plain build and an 8 users x 4 verify rows build sharing weights and one KV pool (K
-#                        Hadamard-rotated and V in bfp4), prefill gangs + one pipelined PP pass, device sampling; host-RAM prefix cache and
-#                        preemption swap; requests needing logits (logprobs, structured output, ...) are served
+#                        Hadamard-rotated in bfp4, V Hadamard-rotated in bfp2), prefill gangs + one pipelined PP pass,
+#                        device sampling; host-RAM prefix cache (through finished answers too) and preemption swap; requests needing logits (logprobs, structured output, ...) are served
 #                        without speculation
 # Retired 2026-11-22: multi-user (1-16 users, two 8-row launches) and the ttnn-path batch (17-32 users).
 # Dropped from the earlier draft: plain single-user, single-user-mtp, multi-user-long (now multi-user's sizing).
@@ -129,7 +129,7 @@ serve_profiles:
       tt:
         sample_on_device_mode: decode_only   # the prefill's first token; blocks come from the model's own sampler
   - name: batch
-    description: 1-32 concurrent requests on the resident engine, all in one decode launch, with DFlash2 speculative decoding for up to 8 greedy requests when it pays (8 users x 4 verify rows, 3 drafts per verify) and the 32-row decode otherwise (more users, sampled / penalized requests, low acceptance, requests that need logits such as logprobs or structured output, which are served without speculation). Up to 256K context each, one shared KV pool of 2.56M tokens (K and V in 4-bit block floats), prefix caching and preemption swap in host RAM. Greedy output can differ from a non-speculating decode at bf16 near-ties.
+    description: 1-32 concurrent requests on the resident engine, all in one decode launch, with DFlash2 speculative decoding for up to 8 greedy requests when it pays (8 users x 4 verify rows, 3 drafts per verify) and the 32-row decode otherwise (more users, sampled / penalized requests, low acceptance, requests that need logits such as logprobs or structured output, which are served without speculation). Up to 256K context each, one shared KV pool of 3.3M tokens (K in 4-bit and V in 2-bit block floats, both Hadamard-rotated), prefix caching and preemption swap in host RAM. Greedy output can differ from a non-speculating decode at bf16 near-ties.
     max_num_seqs: 32
     env:
       TT_MODEL_CLASS_OVERRIDES: "TTQwen3_5ForConditionalGeneration=qwen36_resident.vllm_adaptive:Qwen36ResidentAdaptiveForCausalLM"
@@ -145,7 +145,13 @@ serve_profiles:
       # tokens next to the second build, 2026-11-23) holds ~2.6M tokens; 2,560,000 keeps a margin
       RESIDENT_KV_V_BFP4: "1"
       RESIDENT_KV_K_BFP4: "1"
-      RESIDENT_MAX_TOKENS_ALL_USERS: "2560000"
+      # S0-9 (2026-11-27): V Hadamard-rotated (folded into the V projection; the leader rotates the output back once a
+      # q pass) and stored in 2-bit block floats (Bfp2_b: decode rows encoded to nearest by the tail reader, the
+      # prefill's V on bfp4 rounded by the handoff): 7,168 bytes a token-row pair vs 9,216 -> ~3.34M tokens in the same
+      # DRAM; 3,300,000 keeps a margin. 8K NLL +0.64%, 32K +0.19%; c32 -2.9%, c1-c8 unchanged (results/20261126-s09*)
+      RESIDENT_V_ROT: "1"
+      RESIDENT_KV_V_BFP2: "1"
+      RESIDENT_MAX_TOKENS_ALL_USERS: "3300000"
       # O-2 (2026-11-25): at 9-32 users (row groups) the attention workers compute the next user while the current
       # user's global row max is in flight — bit-identical; 32-row step 45.75 -> 44.65 ms, served c32 529 -> 542 tok/s
       RESIDENT_ATTN_PIPE: "1"
@@ -163,6 +169,12 @@ serve_profiles:
       # prompt that starts with it (the next turn of a conversation, a re-sent document) restores it instead of
       # prefilling it; LRU within the budget
       RESIDENT_PREFIX_CACHE_GB: "32"
+      # answer cache (Strata S4-1, 2026-11-27): a decoding request's state is snapshotted to host at each 1,024-token
+      # boundary (while at most RESIDENT_ANSWER_MAX_LIVE = 8 users are live: ~20-40 ms each), and when it finishes the
+      # prefix cache gets an entry through its answer (that state, the KV below it, the drafter's context), so a chat's
+      # next turn — its prompt carries the answer back — restores through it and prefills only the new question
+      # (turns 2-3 TTFT -0.07..-0.12 s at 6-12K tokens; c32 unchanged; results/20261127-s41)
+      RESIDENT_ANSWER_CACHE: "1"
       # preemption swap in host memory (GB; 0 = off, Strata S3): a request vLLM preempts when the KV pool runs out has
       # its state (GDN states, conv history, KV) kept in host RAM and restored when it resumes, instead of re-prefilling
       # its whole history (~1 s at 9K, ~64 s at 250K); LRU within the budget
@@ -203,7 +215,16 @@ card:
       decoding at bf16 near-ties.
     - DFlash2 helps most on short and medium prompts. On long, hard-to-predict text the gain shrinks to about 1.3x over
       plain decoding; it stayed faster at every length measured (32K to 250K).
-    - New in this release (2026-11-26): `batch` decodes 16-32 users faster — 32 users 40.5 ms a token at 128 / 1024
+    - New in this release (2026-11-27): `batch`'s KV pool holds 3,300,000 tokens (was 2,560,000; +29%: 12 users at
+      the full 256K, 32 users at 100K each). V is Hadamard-rotated and stored in 2-bit block floats (K stays 4-bit),
+      rounded to nearest; next-token NLL +0.64% at 8K tokens and +0.19% at 32K, top-1 / top-5 unchanged; DFlash2
+      acceptance unchanged (1-8 users decode at the same speed); 32 users -2.9% aggregate (569 vs 586 tok/s at
+      128 / 128).
+    - Also new (2026-11-27): `batch` caches a finished answer, so the next turn of a chat (whose prompt carries the
+      previous answer and its reasoning back) restores through it and prefills only the new question: a 3-turn chat
+      with reasoning over a 12K-token document gets turns 2 / 3 in 0.74 / 0.73 s to the first token (0.81 / 0.82 s
+      before), over 6K 0.50 / 0.50 s (0.59 / 0.62).
+    - 2026-11-26: `batch` decodes 16-32 users faster — 32 users 40.5 ms a token at 128 / 1024
       (was 47.0; 25 vs 21 t/s/u, 757 vs 656 t/s aggregate) and 49.3 ms at 8K / 1024 (was 54.8). The attention runs the
       next user while the current one's global maximum is in flight, the chip-to-chip all-reduce carries 8-bit block
       float partials over all four links of the chips' ring with the residual added in full precision (next-token NLL
@@ -251,8 +272,8 @@ card:
     ```
 
     ### Users x context (`batch`)
-    The users share one KV pool of 2,560,000 tokens (40,000 blocks of 64 tokens; K and V in 4-bit block floats,
-    4.6 KB per token per chip). A request can use up to `max_model_len` (262,144), and any mix of requests fits
+    The users share one KV pool of 3,300,000 tokens (~51,600 blocks of 64 tokens; K in 4-bit and V in 2-bit block
+    floats, 3.5 KB per token per chip). A request can use up to `max_model_len` (262,144), and any mix of requests fits
     while their contexts add up to the pool; when it runs out, vLLM preempts a request, whose state (GDN states, conv
     history, KV) is kept in host RAM (`RESIDENT_SWAP_GB`, 64 GB) and restored when it resumes, instead of re-prefilling
     its history. All active users decode together in one launch of 32 rows.
@@ -389,6 +410,13 @@ card:
     document (greedy, served, 2026-11-24): TTFT 1.98 / 0.71 / 0.69 s vs 1.42 / 1.38 / 1.37 s without the cache
     (2026-11-22); the answers are identical. Storing a long prompt that misses the cache costs its first request about
     +0.9 s at 32K tokens (the 32K TTFT above).
+    Since 2026-11-27 a finished answer is cached too (`RESIDENT_ANSWER_CACHE`, on): while a request decodes, its state
+    is copied to host memory at each 1,024-token boundary, and when it finishes the cache keeps it at the answer's last
+    boundary. Qwen3.8's chat template sends earlier turns' reasoning and answers back verbatim, so the next turn
+    restores through the previous answer and prefills only the rest of it and the new question (3 turns with reasoning
+    over a 12K-token document, served: turns 2 / 3 TTFT 0.74 / 0.73 s vs 0.81 / 0.82 s without it). A restored answer
+    was computed by decode steps, not by the prefill, so a later turn can differ from an uncached one at bf16
+    near-ties.
   limitations: |
     - `single-user` decodes every request greedily (temperature and sampling parameters are ignored, with one
       logged warning).
@@ -407,10 +435,11 @@ card:
       prefill of several prompts in one pass, or a long stretch of plain steps, it re-runs the drafter's 2,048-token
       window (~0.35 s a user, every live user waits). Keeping those taps adds ~10-40 ms to TTFT (128-token c1 0.25 vs
       0.21 s, 2K-prompt c32 8.2 vs 8.0 s on the morning's plain `batch`).
-    - `batch` fits the users' contexts in a 2,560,000-token KV pool; past it vLLM preempts a request, which resumes from
+    - `batch` fits the users' contexts in a 3,300,000-token KV pool; past it vLLM preempts a request, which resumes from
       host RAM (64 GB budget; LRU — past the budget it re-prefills).
     - Prefix caching is at 1,024-token boundaries, and the first prompt that stores a prefix pays for it (about +0.5 s
-      at 12K tokens, +0.9 s at 32K); `single-user` prefills a repeated long prompt again (131,072 tokens: about 21 s).
+      at 12K tokens, +0.9 s at 32K); answers are cached only while at most 8 users are live (a boundary's state copy
+      takes ~20-40 ms, which at 32 users crossing together cost ~3% of throughput); `single-user` prefills a repeated long prompt again (131,072 tokens: about 21 s).
     - On an earlier test machine with a failed fan, one card dropped off PCIe under heavy 32-request prefill;
       `tt-smi -r` or a reboot brings it back.
 
@@ -424,6 +453,10 @@ verify:
   - "import os; os.environ['RESIDENT_KV_V_BFP4'] = '1'; import qwen36_resident.model as M; assert M.V_BFP4"
   # batch: K in bfp4 (Hadamard-rotated, S0-8) reaches the model (RESIDENT_KV_K_BFP4)
   - "import os; os.environ['RESIDENT_KV_K_BFP4'] = '1'; import ttnn, qwen36_resident.model as M; assert M.K_BFP4 and M.K_DT == ttnn.bfloat4_b and M.K_RTN"
+  # batch: S0-9 reaches the model (V rotated, in Bfp2_b; RESIDENT_V_ROT + RESIDENT_KV_V_BFP2)
+  - "import os; os.environ['RESIDENT_KV_K_BFP4'] = '1'; os.environ['RESIDENT_V_ROT'] = '1'; os.environ['RESIDENT_KV_V_BFP2'] = '1'; import qwen36_resident.model as M; assert M.V_ROT and M.V_BFP2 and M.V_DT == 'bfp2'"
+  # batch: S4-1 reaches the engine (RESIDENT_ANSWER_CACHE: prefix-cache entries through finished answers)
+  - "import os; os.environ['RESIDENT_ANSWER_CACHE'] = '1'; import qwen36_resident.vllm_rows as R; assert R.ANSWER_CACHE and R.ANSWER_BLOCK == 1024 and R.ANSWER_MAX_LIVE == 8"
   # batch: O-2 reaches the model (RESIDENT_ATTN_PIPE: the row-group attention users overlapped)
   - "import os; os.environ['RESIDENT_ATTN_PIPE'] = '1'; import qwen36_resident.model as M; assert M.ATTN_PIPE"
   # batch: O-1c / O-1d reach the model (bfp8 hub partials with the hub's residual, four hub slots)
