@@ -183,3 +183,40 @@ Rows task #808 can reuse as its trilinear arm (6 s, 8 forwards, node a07u08, job
 6, 7 at 672x384 and k=2, 6 at 896x512, times above, clips `t2v_fox_f8_k<k>[s23]_s<0-4>.mp4` under
 `/home/smarton/fasth3/data/exabox/t789-a158-1127T112415/out/f158_dense/`. Compare them only with rows from the
 same node.
+
+## Quality look and audio check of run A's clips (07:20 PST 11-27, run 3107)
+
+Sheets: `/home/smarton/fasth3/data/t789/cmp/sheets/` (`s{0-4}.png` and `detail_s{0-4}.png`: 8 forwards,
+rows k0, k1, k2, k6, k7, k2@2/3, k6@2/3; `detail4_s{0-4}.png`: 4 forwards, rows k0, k1, k2, k3, k2@2/3;
+detail = full-resolution centre crops of frames 62 and 124). 10Eros-Max, 6 s, dense, fox prompt, seeds 0-4.
+Looked at: all ten detail sheets and the seed 0 overview. Nobody listened to the audio: it is measured only.
+
+8 forwards (k = low-res forwards of 8):
+- k=1, k=2 at 672x384: pass on all 5 seeds (k=1 changes the composition, both stay sharp and coherent).
+- k=2 and k=6 at 896x512: pass on all 5 seeds; k=6 is a little softer than the default.
+- k=6 at 672x384: borderline. Softer on every seed, white specks on the face at seed 1.
+- k=7 at 672x384 (one full-size forward): fails on all 5 seeds: doubled contours on ears and fur,
+  smeared eyes and nose, rippled snow, chrome-like patches on the legs (seed 4).
+4 forwards (k of 4):
+- k=1, k=2 at 672x384: pass on all 5 seeds (small flare-like specks on the forehead at seeds 1 and 4).
+- k=2 at 896x512: pass on the 4 seeds it has (seed 4 missing: node fault); softer than k=2 at 672x384.
+- k=3 at 672x384 (one full-size forward): fails on seeds 2, 3 and 4 (garbled patches on a leg and at the
+  feet, white streaks at the ears), slight on seeds 0 and 1. Milder than k=7 of 8: at 4 forwards the
+  hand-off happens at a higher noise level, so the last full-size forward still redraws detail.
+Rule that fits both: at least two full-size forwards after the hand-off.
+
+Audio check (#707's script on the 8-forward arms against k0 of the same seed; `audio-f8-k*.txt`):
+- 896x512 arms (k=2, k=6): every reference-free figure within the default's seed-to-seed spread
+  (silent share +0.3 to +1.0 %, not significant); log-mel distance to the default 0.84-0.87 dB against
+  2.06 dB between two default seeds.
+- 672x384 arms (k=2, k=6, k=7): peak, spectral flatness and left-right correlation differ from the default
+  (flatness 0.004 -> 0.019, left-right correlation 0.53 -> 0.83 at k=2 and 0.97 at k=6 and k=7: nearly
+  mono; level 2.9 to 4.8 dB lower, not significant). Log-mel distance 1.5-1.6 dB (still under 2.06).
+  Cause not looked for. The audio tokens run in both stages; at half size the audio comes out noisier
+  and near mono already with 2 low-res forwards.
+So the audio check passes at 896x512 and does not pass at 672x384. This matches the 10Eros-Max card's
+advice (first pass at 0.4-0.6 MP: 896x512 is 0.46 MP, 672x384 is 0.26 MP).
+
+VBench: three fast dimensions (subject_consistency, background_consistency, imaging_quality) running
+through `fasth3-score` as detached job `score789` (run 3107), logs in `cmp/vb/fast/f{8,4}_k*_s*.log`;
+motion_smoothness and dynamic_degree are not scored (19 min per clip on the 4 shared places).

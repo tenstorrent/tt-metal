@@ -1,0 +1,25 @@
+t789 spike: hifi2 = default schedule (k=0), lofi = MINIMAX_H3_LOWRES_STEPS=6; 10Eros-Max 6 s dense, fox prompt, seeds 0-4 (5 clips per arm)
+t707 audio: lofi against hifi2, 10Eros H3 as served (32 kHz stereo, 10.1 s clips), seeds 0-4
+
+1. log-mel distance in dB (mean absolute difference; 'mel' frame by frame, 'ltas' on the average spectrum)
+mode case    lofi vs hifi2, same seed (mean, max)   hifi2 vs hifi2, other seed (mean, min)  ratio
+t2v fox    mel              1.64            2.28                    2.06            1.62   0.80
+t2v fox    ltas             1.83            3.25                    1.86            1.02   0.99
+
+per clip, lofi vs hifi2 of the same seed: t2v_fox_s0 2.28/2.52  t2v_fox_s1 1.55/1.66  t2v_fox_s2 1.23/0.99  t2v_fox_s3 2.19/3.25  t2v_fox_s4 0.95/0.75
+
+2. per-clip figures without a reference: mean per arm over 5 seeds x 2 cases, gap, hifi2 seed-to-seed sd
+mode  figure             hifi2       lofi        gap    seed sd   gap se  verdict
+t2v   rms_dbfs        -32.5173   -37.0672    -4.5498     1.3273   2.4315  outside spread, not significant
+t2v   peak              0.1429     0.2045    +0.0617     0.0237   0.0199  differs
+t2v   clip_pct          0.0000     0.0000    +0.0000     0.0000   0.0000  within spread
+t2v   centroid_hz     468.7028   486.5847   +17.8818   159.1491  35.8559  within spread
+t2v   above_8k_pct      0.1356     0.4324    +0.2968     0.2191   0.2597  outside spread, not significant
+t2v   flatness          0.0041     0.0195    +0.0154     0.0035   0.0060  differs
+t2v   silent_pct        0.0000     2.0000    +2.0000     0.0000   1.4723  outside spread, not significant
+t2v   lr_corr           0.5318     0.9693    +0.4375     0.2379   0.1106  differs
+
+non-finite samples over all clips: 0
+
+3. pairs to hear (the seed with the largest lofi-hifi2 log-mel distance of each mode and case):
+  t2v_fox_s0 (2.28 dB): /home/smarton/fasth3/data/t789/cmp/k6/listen/t2v_fox_s0_hifi2.wav  |  /home/smarton/fasth3/data/t789/cmp/k6/listen/t2v_fox_s0_lofi.wav
