@@ -30,11 +30,14 @@ git -C $W apply $P || exit 3
 trap 'git -C $W apply -R $P || echo "[t806] the profile patch is still applied in $W"' EXIT
 date -u '+%F %T UTC' > $O/submit.started
 # One device job sized to the batch (three items of about 70 s each, the first with a cold kernel cache): 15 min, no repeat.
-# --wait-node: if no candidate node takes a job at all, the run's own driver on the cluster tries again for up to 2 h.
+# --wait-node: if the node takes no job at all, the run's own driver on the cluster tries again for up to 2 h.
+# The node is named, not auto: auto takes an idle candidate first, and the idle one, bh-glx-120-a07u08, has had 8 of its
+# 32 chips reading 0xffffffff since 06:34 PST 11-27 (job 241402 died on it at device open). The job queues behind the
+# other user's job on the named node (plain sbatch, no preempt).
 timeout 480 tt-project/exabox/submit.sh $W tt-project/t806/exa-ops.sh \
   --with tt-project/t791/test_t791_ops.py --with tt-project/t791/prof791.py \
   --env T791_ITEMS=profile:ff1:9216,profile:ff1:9216:4+3+16+2+2+1:lofi,profile:ff1:6112 --env T791_COUNTERS=0 --env T791_ITEM_S=240 \
-  --node auto --wait-node 120 --time 15 --repeat 1 --name exa-ff1z-t806 \
+  --node ${T806_NODE:-bh-glx-120-a06u08} --wait-node 120 --time 15 --repeat 1 --name exa-ff1z-t806 \
   --purpose "t806: FF up zone profile with the math thread's commits, block init and start-up zoned (8 sum slots), 10 s, 10 s LoFi, 6 s" \
   > $O/submit.log 2>&1
 rc=$?
