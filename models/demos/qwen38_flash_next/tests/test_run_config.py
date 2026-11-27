@@ -60,6 +60,7 @@ def test_defaults_without_any_variable():
         "device_sampling": False,
         "spec_gdn_scan": True,
         "spec_device_feedback": True,
+        "spec_policy": "",
         "kv_write_transposed": True,
         "mtp_fuse_hifi4": True,
     }

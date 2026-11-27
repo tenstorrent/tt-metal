@@ -41,6 +41,7 @@ module is the only Flash-Next code that reads these environment variables (tests
 | QWEN38_PREFIX_CACHE           | prefix caching on the vLLM server          | 0       |
 | QWEN38_PREFIX_CACHE_SNAPSHOTS | GDN / PLE state snapshots per user (cache) | 4       |
 | QWEN38_SPEC_GDN_SCAN          | verify rows: GDN scan, PLE, attn proj      | 1       |
+| QWEN38_SPEC_POLICY            | served spec decode step width (vLLM)       | -       |
 | QWEN38_KV_WRITE_TRANSPOSED    | attention KV write: heads on dim 1         | 1       |
 | QWEN38_MTP_FUSE_HIFI4         | MTP fuse norms / projections HiFi4 + fp32  | 1       |
 | QWEN35_GDN_STATE_BF16         | bf16 GDN recurrent state (not supported)   | 0       |
@@ -163,6 +164,12 @@ SPEC_GDN_SCAN_ENV = "QWEN38_SPEC_GDN_SCAN"
 # depth embeds them; tt/spec_trace.py DeviceChain). One wait and small id reads per step instead of a wait, a
 # candidate read and a host merge for the picks, the drafts and every chain depth.
 SPEC_DEVICE_FEEDBACK_ENV = "QWEN38_SPEC_DEVICE_FEEDBACK"
+# Served speculative decoding (vLLM --speculative-config, tt/spec_serving.py): how each verify step's width is chosen
+# among the widths up to vLLM's num_speculative_tokens k. Unset: every step at k. "cost": SpecPolicy over 2..k on the
+# StepCost estimates (tt/spec_policy.py). A k-by-live-users spec such as "1-8:3,9-32:2" (KByLive; widths >= 2, the
+# MTP chain of a width-1 step does not exist). Speculative serving itself is off unless the server passes a
+# --speculative-config (the serving spec decides it, not this switch).
+SPEC_POLICY_ENV = "QWEN38_SPEC_POLICY"
 # The one-user-per-chip attention's decode KV write takes each KV head from the head-transposed k / v [1, NKV, B, HD]
 # (a whole-tile slice on dim 1) instead of slicing head g out of [1, B, NKV, HD] on dim 2, which for head 1 is not tile
 # aligned (an untilize / slice / tilize per tensor, ~29 us per attention layer [M, phase97 profile]). On by default (an
@@ -216,6 +223,7 @@ SWITCH_ENVS = (
     DEVICE_SAMPLING_ENV,
     SPEC_GDN_SCAN_ENV,
     SPEC_DEVICE_FEEDBACK_ENV,
+    SPEC_POLICY_ENV,
     KV_WRITE_TRANSPOSED_ENV,
     MTP_FUSE_HIFI4_ENV,
 )
@@ -336,6 +344,27 @@ def env_flag(name, default=False, environ=None):
     if raw not in ("0", "1"):
         raise ValueError(f"{name}={raw!r}: expected 0 or 1")
     return raw == "1"
+
+
+def served_spec_policy(environ=None):
+    """SPEC_POLICY_ENV checked: '' (unset or 'none'), 'cost' or a k-by-live-users spec whose widths are all >= 2."""
+    value = (_environ(environ).get(SPEC_POLICY_ENV) or "").strip()
+    if value in ("", "none"):
+        return ""
+    if value == "cost":
+        return value
+    from models.demos.qwen38_flash_next.tt.spec_policy import parse_k_by_live
+
+    try:
+        widths = set(parse_k_by_live(value).values())
+    except (AssertionError, ValueError) as e:
+        raise ValueError(f"{SPEC_POLICY_ENV}={value!r}: 'cost' or a spec like '1-8:3,9-32:2' ({e})") from None
+    if min(widths) < 2:
+        raise ValueError(
+            f"{SPEC_POLICY_ENV}={value!r}: served MTP steps need widths >= 2 (no chain after a width-1 step, and width "
+            "0, a plain step inside speculative serving, is not wired)"
+        )
+    return value
 
 
 def env_int(name, default, environ=None):
@@ -514,6 +543,9 @@ class RunConfig:
     # A speculative step's picks, drafts and MTP chain merged and fed on device (SPEC_DEVICE_FEEDBACK_ENV); takes effect
     # with device_token_feedback.
     spec_device_feedback: bool = True
+    # The served speculative decoding's step-width policy (SPEC_POLICY_ENV): "" (every step at vLLM's k), "cost" or a
+    # k-by-live-users spec. Read by the vLLM wrapper only when the server runs speculative decoding.
+    spec_policy: str = ""
     # The attention decode's KV write per head from the head-transposed k / v (KV_WRITE_TRANSPOSED_ENV).
     kv_write_transposed: bool = True
     # The MTP fuse's norms and fc projections on HiFi4 with fp32 accumulation (MTP_FUSE_HIFI4_ENV).
@@ -571,6 +603,7 @@ class RunConfig:
             device_sampling=env_flag(DEVICE_SAMPLING_ENV, environ=environ),
             spec_gdn_scan=env_flag(SPEC_GDN_SCAN_ENV, default=True, environ=environ),
             spec_device_feedback=env_flag(SPEC_DEVICE_FEEDBACK_ENV, default=True, environ=environ),
+            spec_policy=served_spec_policy(environ),
             kv_write_transposed=env_flag(KV_WRITE_TRANSPOSED_ENV, default=True, environ=environ),
             mtp_fuse_hifi4=env_flag(MTP_FUSE_HIFI4_ENV, default=True, environ=environ),
         )

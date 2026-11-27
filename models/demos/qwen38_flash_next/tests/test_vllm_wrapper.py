@@ -464,8 +464,8 @@ def test_max_tokens_cover_the_lanes_requests():
 
 
 def test_capabilities_declare_what_is_implemented():
-    """Lane DP, model-owned RoPE (text only, no M-RoPE deltas) and on-device sampling; prefix caching (with its
-    row-local KV) only with QWEN38_PREFIX_CACHE=1; nothing else."""
+    """Lane DP, model-owned RoPE (text only, no M-RoPE deltas), on-device sampling and speculative decoding with its own
+    (MTP) drafts; prefix caching (with its row-local KV) only with QWEN38_PREFIX_CACHE=1; nothing else."""
     caps = dict(Qwen38FlashNextForCausalLM.model_capabilities)
     assert caps.pop("supports_tt_lane_dp") is True
     assert caps.pop("supports_model_owned_rope_deltas") is True
@@ -474,6 +474,7 @@ def test_capabilities_declare_what_is_implemented():
     assert caps.pop("supports_prefix_caching") is qwen38_vllm.PREFIX_CACHE
     assert caps.pop("has_row_local_kv_cache") is qwen38_vllm.PREFIX_CACHE
     assert caps.pop("supports_sample_on_device") is True
+    assert caps.pop("supports_model_owned_spec_decode") is True
     assert caps and not any(caps.values()), caps
 
 
