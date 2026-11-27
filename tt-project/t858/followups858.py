@@ -31,7 +31,7 @@ t = swap(t, "4b78db4b90bf, 7c2275e0acbe, 833ca7edf4e3, 9fc5df0709c0, 920286a01ad
 a = t.index("Tested on 2026-11-27 09:40 PST:")
 b = t.index("A whole-branch merge would conflict only")
 t = t[:a] + (
-    "Tested on 2026-11-27 10:45 PST on origin/ltx-rt 98bac7b10f3e (27 commits past #769's fork point: the sparse ring "
+    "Tested on 2026-11-27 10:35 PST on origin/ltx-rt 98bac7b10f3e (27 commits past #769's fork point: the sparse ring "
     "attention balance work, low-res first steps, the FastH3 4-step bundle loader), in a temp worktree with `cherry-pick "
     "-n`: the ten commits pick cleanly in history order (6416a68287ed 4b78db4b90bf 5664d0bbdea5 7c2275e0acbe "
     "b113066194dd 833ca7edf4e3 9fc5df0709c0 920286a01ad8 45abe222602b 9946d9659952), tree 2112de08aef2; grouped by "
