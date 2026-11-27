@@ -1,9 +1,10 @@
 #!/bin/bash
-# t793 wait probe (read-only): exit 0 once the 10 s rows are in (stage 1) or the chain has ended; else 1.
-#   probe793.sh first   wake once the first unit (10Eros-Max 4 forwards, 10 s, dense and Sol) is done
-#   probe793.sh all     wake once the chain has ended
-D=/home/smarton/fasth3/tt-metal/tt-project/t793; O=/home/smarton/fasth3/data/t793/out
-if [ -e $D/s1.done ]; then echo "t793: chain ended rc=$(cat $D/s1.done)"; exit 0; fi
-if [ "${1:-all}" = first ] && [ -e $O/eros4_f243_t2v/sol/done.r3 ]; then echo "t793: 10 s rows done"; exit 0; fi
-if [ -e /home/smarton/fasth3/tt-metal/tt-project/state/runs/3005/chain793.rc ]; then echo "t793: chain process ended without s1.done"; exit 0; fi
-echo "t793: chain793 waits on the blx04 broker ($(tail -1 $D/s1.results 2>/dev/null | cut -c1-80))"; exit 1
+# t793 wait probe (read-only): exit 0 once the wait is over, else 1.
+#   probe793.sh s1    wake once chain793 (s1.plan) has ended
+#   probe793.sh all   wake once the follow-on chain793b (s2.plan) has ended too
+D=/home/smarton/fasth3/tt-metal/tt-project/t793; S=/home/smarton/fasth3/tt-metal/tt-project/state/runs
+if [ -e $D/s2.done ]; then echo "t793: s2 ended rc=$(cat $D/s2.done)"; exit 0; fi
+if [ -e $S/3011/chain793b.rc ]; then echo "t793: follow-on ended without s2.done (rc $(cat $S/3011/chain793b.rc))"; exit 0; fi
+if [ -e $D/chain793b.pid ] && ! kill -0 "$(cat $D/chain793b.pid)" 2>/dev/null; then echo "t793: follow-on process is gone"; exit 0; fi
+if [ "${1:-all}" = s1 ] && { [ -e $D/s1.done ] || [ -e $S/3005/chain793.rc ]; }; then echo "t793: s1 ended rc=$(cat $D/s1.done 2>/dev/null)"; exit 0; fi
+echo "t793: waits on the blx04 broker (s1: $(tail -1 $D/s1.results 2>/dev/null | cut -c1-70); s2: $(tail -1 $D/s2.results 2>/dev/null | cut -c1-70))"; exit 1

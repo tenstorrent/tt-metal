@@ -1,0 +1,4 @@
+# t793 stage 2 (after s1.plan): 6 s rows with stage lines, LightX2V at 6 s, then more reps of the 10 s rows
+eros4 158 t2v dense,sol 3
+lightx2v 158 t2v dense,sol 3
+eros4 243 t2v dense,sol 6

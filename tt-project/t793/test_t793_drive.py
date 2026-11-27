@@ -201,6 +201,7 @@ def test_t793(mesh_device):
         est["timed"] = rec["wall_s"]
         rec.update(task=TASK, rep=rep, seed=rep, kind=kind, model=MODEL, arm=ARM, frames=FRAMES, steps=steps, sol=sol)
         rec.update(step_hooks=hooked, host=os.uname().nodename, utc=time.strftime("%F %T", time.gmtime()))
+        rec.update(job=os.environ.get("TT_DEVICE_MCP_JOB_TAG", "").split("-")[0], pid=os.getpid(), load1=os.getloadavg()[0])
         with log.open("a") as f:
             f.write(json.dumps(rec) + "\n")
         logger.info(f"t793 gen {json.dumps(rec)}")

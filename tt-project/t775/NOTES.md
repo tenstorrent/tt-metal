@@ -12,8 +12,11 @@ Acceptance lines this plan and every task it proposes carry (user #975, user #99
 
 ## 0. Plain answer
 
-- The same clip (10 s, 243 frames, 4 forwards, t2v with audio) takes us about 9.4-9.7 s dense and
-  about 7.5 s with today's Sol (all steps sparse). NVIDIA: 3.73 s on 8 B300, 3.35 s on 8 GB200.
+- The same clip (10 s, 243 frames, 4 forwards, t2v with audio) takes us 10.05 s dense and 9.68 s
+  with today's default Sol (first step dense, 3 sparse), measured by #793 on blx04 (jobs 730, 736;
+  t793/NOTES.md). The VAE decode ran slow on a busy host in those jobs (1.65-3.76 s per rep against
+  1.35 s in job 685); with a 1.35 s decode the clip is about 9.4 s dense and 8.0 s Sol (derived).
+  NVIDIA: 3.73 s on 8 B300, 3.35 s on 8 GB200.
 - Attention plan (#766's tasks) plus #769 gets the clip to about 6.0 s. The levers below with
   measured sizes (matmuls, other kernels, VAE, before and after the steps) get it to about 5.2 s.
   NVIDIA's own sparse-trained 4-step checkpoint would give about 4.6 s.
@@ -35,7 +38,7 @@ Acceptance lines this plan and every task it proposes carry (user #975, user #99
 | Hardware | 8 B300 (page) or 8 GB200 (paper) | 32 Blackhole chips | |
 | Precision | not stated on the page; paper: MXFP8 GEMMs in blocks 2-46, INT8/FP8 on the wire, BF16 elsewhere | bf16, LoFi ring attention, HiFi2 matmuls | Sol-H3 sections 3.2, 3.3 |
 | Time includes | text encode, denoise, video and audio VAE decode, sync; not model load, compile, warm-up or MP4 encode; median of 3 after 1 warm-up (page), of 5 after 2 (paper) | gen wall: same stages, no export | Sol-H3 Table 1 note |
-| 10 s, 4 forwards | **3.732 s** (8 B300), 3.350 s (8 GB200); 6.99 s / 6.21 s on 4 GPUs | dense 9.69 s measured (t748/NOTES.md:9), 9.4 s derived from job 685 stages; Sol all-sparse 7.5 s derived; served f102 10.10 s | Sol-H3 page; Sol-H3 Table 1 |
+| 10 s, 4 forwards | **3.732 s** (8 B300), 3.350 s (8 GB200); 6.99 s / 6.21 s on 4 GPUs | measured by #793 (blx04 jobs 730, 736; mean of 2 warm reps): dense 10.05 s (10.43, 9.68), default Sol (first step dense) 9.68 s (10.46, 8.90); earlier dense 9.69 s (t748/NOTES.md:9); Sol all-sparse 7.5 s is still derived; served f102 10.10 s | Sol-H3 page; Sol-H3 Table 1 |
 | 5 s, 4 forwards | 1.653 s (8 B300), 1.434 s (8 GB200) | never run at 124 frames (unmeasured, task A) | |
 | 6 s, 4 forwards | not published; 2.25 s by interpolation (17.5 ms per frame) | dense 5.5 s, Sol 4.3 s, both derived from jobs 688/690; served 6.48 s | |
 | 8 forwards (HyperFlow, 10Eros-8) | not published for 8 GPUs; about 6.2 s (10 s) and 3.65 s (6 s) if NVIDIA's per-forward time is doubled | 10 s: dense 16.8-17.0 s, Sol 13.1 s (job 685); 6 s: dense 9.6-9.7 s, Sol 7.4 s (job 690) | t764/NOTES.md |
@@ -86,10 +89,15 @@ One Sol step: attention with pre-pass 730 (50 x 14.6; t764/NOTES.md) + the same 
 One dense step at 6 s: attention 610 (50 x 12.2) + matmuls 349 (t765/NOTES.md:44) + other about
 60 (scaled, not measured) + idle 35-41.
 
-### 4 forwards (same clip as NVIDIA), derived from the rows above
+### 4 forwards (same clip as NVIDIA)
 
-10 s: 253 + 100 + 4 x 1880 + 1360 + 170 = 9.4 s dense (measured 9.69 s in t748/NOTES.md:9);
-Sol all sparse 100 + 4 x 1414 + 1350 + 420 = 7.5 s. 6 s: 5.5 s dense, 4.3 s Sol.
+10 s, measured by #793 (blx04 jobs 730 and 736, mean of 2 warm reps, t793/NOTES.md):
+dense 10.05 s = text encode 0.33 + preamble 0.14 + first step 1.88 + 3 x 1.886 + VAE decode 1.95
++ audio 0.06 + other 0.05; default Sol (first step dense) 9.68 s = 0.25 + 0.13 + 1.87 + 3 x 1.428
++ 3.00 + 0.07 + 0.08. Sol's later steps are 1.32x faster than dense (1886 -> 1428 ms). The VAE
+decode was slow and uneven on a busy host (1.65-3.76 s per rep; 1.35 s in job 685).
+Still derived: Sol with all 4 steps sparse, 100 + 4 x 1414 + 1350 + 420 = 7.5 s; 6 s: 5.5 s dense,
+4.3 s Sol (#772 measured 5.80 s dense and 5.53 s for its hf1 arm at 6 s t2v, jobs 720 and 723).
 
 ### Unmeasured, each with the one job that measures it (all 600 s or below; task A)
 
@@ -226,7 +234,7 @@ low-res step about 300 (250-400; unmeasured). 6 s sparse 555 (465; best 326). VA
 
 | Clip | Target | Today dense / Sol | Attention plan + #769 | + B, C | + D | + E on 10Eros | + D + E | Best case |
 |---|---|---|---|---|---|---|---|---|
-| 10 s, 4 fwd | 3.7 | 9.4-9.7 / 7.5 | 6.0 | 5.2 | 4.6 | 4.0 | 3.7 | 2.7-3.2 |
+| 10 s, 4 fwd | 3.7 | 10.05 / 9.68 measured (#793); 9.4 / 8.0 with a 1.35 s VAE decode; 7.5 all-sparse derived | 6.0 | 5.2 | 4.6 | 4.0 | 3.7 | 2.7-3.2 |
 | 6 s, 4 fwd | 2.25 (interp.) | 5.5 / 4.3 | 3.8 | 3.2 | 2.8 | 2.6 | 2.4 | 1.8-2.0 |
 | 10 s, 8 fwd | 6.2 (derived) | 16.9 / 13.1 | 10.1 | 8.9 | - | 6.5 | - | 4.8-6.4 |
 | 6 s, 8 fwd | 3.65 (derived) | 9.65 / 7.4 | 6.2 | 5.4 | - | 4.1 | - | 3.0-3.9 |

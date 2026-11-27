@@ -44,23 +44,43 @@ def load(path):
     return [json.loads(line) for line in open(path) if line.strip()]
 
 
+# jobs of the gens written before the driver logged its job id (from each arm's run.log)
+OLD_JOBS = {("eros4", 243, "t2v", "dense"): "730", ("eros4", 243, "t2v", "sol"): "736"}
+
+
+def warm(recs):
+    """Timed gens after the first one of each process (a cold record opens a process)."""
+    use, first, skip = [], [], False
+    for r in recs:
+        if r["kind"] == "cold":
+            skip = True
+        elif skip:
+            first.append(r)
+            skip = False
+        else:
+            use.append(r)
+    return first, use or first
+
+
 rows = []
 for path in sorted(glob.glob(f"{R793}/*/*/results.jsonl")):
-    recs = [r for r in load(path) if r["kind"] == "timed"]
-    if not recs:
+    first, use = warm(load(path))
+    if not use:
         continue
-    r0 = recs[0]
-    use = recs[1:] or recs
-    key = f"{r0['model']}-f{r0['frames']}-{r0['task']}"
+    r0 = use[0]
+    k4 = (r0["model"], r0["frames"], r0["task"], r0["arm"])
+    job = ",".join(sorted({r.get("job") or OLD_JOBS.get(k4, "?") for r in use}))
     rows.append(
         dict(
             model=r0["model"], frames=r0["frames"], task=r0["task"], arm=r0["arm"], fwd=r0["steps"] - 1, n=len(use),
-            first=r0["wall_s"], wall=mean(r["wall_s"] for r in use), walls=[r["wall_s"] for r in use],
+            first=mean(r["wall_s"] for r in first), wall=mean(r["wall_s"] for r in use), walls=[r["wall_s"] for r in use],
+            best=min(r["wall_s"] for r in use),
             enc=mean(r["encoder_s"] for r in use), venc=mean(r["vae_encode_s"] for r in use),
             pre=mean(r["preamble_s"] for r in use), s1=mean(r["step1_s"] for r in use),
             steady=mean(x for r in use for x in r["step_ms"]), tail=mean(r["denoise_tail_s"] for r in use),
-            den=mean(r["denoising_s"] for r in use), vae=mean(r["vae_s"] for r in use), aud=mean(r["audio_s"] for r in use),
-            other=mean(r["other_s"] for r in use), job=jobs(glob.glob(f"{D}/s*.results"), key), src="#793",
+            den=mean(r["denoising_s"] for r in use), vae=mean(r["vae_s"] for r in use), vaes=[r["vae_s"] for r in use],
+            aud=mean(r["audio_s"] for r in use),
+            other=mean(r["other_s"] for r in use), job=job, src="#793",
             misses=sum(sum(r.get("cache_misses", {}).values()) for r in use),
         )
     )
@@ -92,7 +112,7 @@ for r in rows:
     clip = f"{SECS.get(r['frames'], '?')} ({r['frames']} f)"
     walls = ", ".join(f"{w:.2f}" for w in r["walls"])
     if r["src"] == "#793":
-        cells = [f(r["enc"]), f(r["venc"]), f(r["pre"]), f(r["s1"]), f(r["steady"], 0), f(r["tail"]), f(r["vae"]), f(r["aud"]), f(r["other"])]
+        cells = [f(r["enc"]), f(r["venc"]), f(r["pre"]), f(r["s1"]), f(r["steady"], 0), f(r["tail"]), f(r["vae"]) + " (" + ", ".join(f"{v:.2f}" for v in r["vaes"]) + ")", f(r["aud"]), f(r["other"])]
     else:
         cells = [f"to end of step 1: {f(r['to1'])}", "", "", "", f(r["steady"], 0), f"after the last step: {f(r['after'])}", "", "", ""]
     print(f"| {r['model']} | {clip} | {r['task']} | {r['arm']} | {r['fwd']} | {f(r['wall'])} ({walls}) | {f(r['first'])} | " + " | ".join(cells) + f" | {r['job']} | blx04 | {r['src']} |")
