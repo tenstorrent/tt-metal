@@ -20,7 +20,6 @@
 #include "common/executor.hpp"
 #include "impl/context/context_descriptor.hpp"
 #include "impl/context/metal_context.hpp"
-#include "impl/dispatch/dry_run_device.hpp"
 #include "impl/dispatch/dispatch_core_manager.hpp"
 #include "llrt.hpp"
 #include "program/program_impl.hpp"
@@ -308,30 +307,12 @@ void FabricFirmwareInitializer::init(
         return;
     }
 
-    // Emule compiles kernels to x86 and never links an erisc binary.
-    if (skip_fabric_fw_for_emule(cluster_)) {
-        log_info(tt::LogMetal, "Skipping fabric initialization for emule devices");
-        return;
-    }
-
-    // Mock: compile only, to warm the erisc kernel cache. Everything past the compile is device
-    // I/O that MockChip discards.
-    if (descriptor_->is_mock_device()) {
-        const auto fabric_manager = descriptor_->fabric_manager();
-        if (has_flag(fabric_manager, tt_fabric::FabricManagerMode::INIT_FABRIC) ||
-            has_flag(fabric_manager, tt_fabric::FabricManagerMode::TERMINATE_FABRIC)) {
-            compile_fabric_only();
-        } else {
-            build_fabric_programs(/*parallel=*/false, {}, /*compile=*/false);
-        }
-        return;
-    }
-
-    if (has_flag(descriptor_->fabric_manager(), tt_fabric::FabricManagerMode::INIT_FABRIC)) {
-        // Reject fabric launch on a single-host mesh with fewer than 2 opened chips, also without chip access, so an
-        // open without chip access fails where a normal open would. Multi-host meshes with 1 local chip per rank are
-        // unaffected: peers live on other ranks. So are multi-mesh graphs (e.g. a pipeline of one-chip stages): peers
-        // live in the other meshes.
+    // On a board (not a mock or an emulator), with or without chip access: reject fabric launch on a single-host mesh
+    // with fewer than 2 opened chips, so an open without chip access fails where a normal open would. Multi-host
+    // meshes with 1 local chip per rank are unaffected: peers live on other ranks. So are multi-mesh graphs (e.g. a
+    // pipeline of one-chip stages): peers live in the other meshes.
+    if (!descriptor_->is_mock_device() && !skip_fabric_fw_for_emule(cluster_) &&
+        has_flag(descriptor_->fabric_manager(), tt_fabric::FabricManagerMode::INIT_FABRIC)) {
         const auto local_mesh_ids = control_plane_.get_local_mesh_id_bindings();
         const auto& mesh_graph = control_plane_.get_mesh_graph();
         const size_t num_hosts = mesh_graph.get_host_ranks(local_mesh_ids.front()).size();
@@ -345,16 +326,10 @@ void FabricFirmwareInitializer::init(
             devices_.size());
     }
 
-    // No chip access (chip_access.hpp): the routers are built and their kernel builds queued, so the first open that
-    // launches them finds them built. No routing tables, no launch, no sync, nothing to terminate later. This holds for
-    // every fabric manager mode and for the fabric DeviceManager enables for dispatch.
+    // An emulator, a mock, or a device without chip access (chip_access.hpp): Metal launches no router here, writes no
+    // routing table, waits for no sync and terminates nothing later. What is built is router_build_without_firmware().
     if (!cluster_.launches_firmware()) {
-        build_fabric_programs(/*parallel=*/false, {}, /*compile=*/true, /*queue_builds=*/true);
-        for (auto& program : fabric_programs_) {
-            program.reset();
-        }
-        log_info(
-            tt::LogMetal, "Fabric {} built without chip access: router builds queued, nothing launched", fabric_config);
+        build_routers_without_firmware();
         return;
     }
 
@@ -390,8 +365,8 @@ void FabricFirmwareInitializer::init(
 }
 
 void FabricFirmwareInitializer::configure() {
-    // Mock/Emule/no chip access: no router ever runs, so the sync below would spin to its timeout and throw.
-    if (descriptor_->is_mock_device() || skip_fabric_fw_for_emule(cluster_) || !cluster_.launches_firmware()) {
+    // Emulator, mock, no chip access: no router ever runs, so the sync below would spin to its timeout and throw.
+    if (!cluster_.launches_firmware()) {
         log_info(tt::LogMetal, "Skipping fabric configure (router sync): no router was launched");
         initialized_.test_and_set();
         return;
@@ -412,15 +387,8 @@ void FabricFirmwareInitializer::teardown(std::unordered_set<InitializerKey>& ini
     TT_FATAL(
         !init_done.contains(InitializerKey::Dispatch),
         "FabricFirmwareInitializer must be torn down after DispatchKernelInitializer");
-    if (descriptor_->is_mock_device() || skip_fabric_fw_for_emule(cluster_)) {
-        log_info(tt::LogMetal, "Skipping fabric teardown for mock/emule devices");
-        // Free any compiled fabric programs and the session, but leave devices_/initialized_ as they were.
-        fabric_programs_.clear();
-        build_session_.reset();
-        init_done.erase(key);
-        return;
-    }
-    // No chip access: no router was launched, so there is nothing to terminate, whatever the manager mode says.
+    // Emulator, mock, no chip access: no router was launched, so there is nothing to terminate, whatever the manager
+    // mode says.
     if (!cluster_.launches_firmware()) {
         reset_state(init_done);
         return;
@@ -586,16 +554,17 @@ std::unique_ptr<Program> FabricFirmwareInitializer::compile_fabric(
         return nullptr;
     }
     if (queue_builds) {
-        // The two steps of compile_fabric_program, with the kernel builds queued in place of the compile.
+        // The two steps of compile_fabric_program, with the kernel builds queued in place of the compile. The ancillary
+        // kernels (tensix mux, relay) were created with the program in phase 1 (compile_ancillary_kernels creates, it
+        // does not compile), so their builds are queued here too.
         build->builder->create_kernels();
         build->program->impl().queue_builds(
             dev, descriptor_->env_impl().get_control_plane().get_fabric_context().get_rtoptions().get_fast_dispatch());
         return std::move(build->program);
     }
     auto fabric_program = tt::tt_fabric::compile_fabric_program(descriptor_->env_impl(), dev, std::move(*build));
-    if (!internal::dry_run::active(descriptor_->metal_context())) {
-        fabric_program->impl().finalize_offsets(dev);
-    }
+    // Always: a compiled fabric program may be configured on a chip right after (compile_and_configure_fabric).
+    fabric_program->impl().finalize_offsets(dev);
     return fabric_program;
 }
 
@@ -648,19 +617,53 @@ void FabricFirmwareInitializer::compile_and_configure_fabric() {
     }
 }
 
-void FabricFirmwareInitializer::compile_fabric_only() {
-    // ERISC debug builds run from L1 and may exceed the fabric router's L1 budget.
-    // Skipping only leaves the cache cold. The routers are still built, so this rank reaches the layout exchange.
-    const bool compile = rtoptions_.get_erisc_iram_enabled();
-    if (compile) {
-        log_info(tt::LogMetal, "Compiling fabric on mock devices (no router programming or sync)");
-    } else {
-        log_info(tt::LogMetal, "Skipping mock fabric compile: erisc IRAM disabled by debug tooling");
+FabricFirmwareInitializer::RouterBuild FabricFirmwareInitializer::router_build_without_firmware() const {
+    if (skip_fabric_fw_for_emule(cluster_)) {
+        return RouterBuild::Nothing;
     }
+    // The manager mode decides whether the routers are compiled, as on a Live open: INIT_FABRIC compiles (and there
+    // launches), TERMINATE_FABRIC alone compiles, ENABLED (a fabric manager launched them) builds only the layouts.
+    const auto fabric_manager = descriptor_->fabric_manager();
+    if (!has_flag(fabric_manager, tt_fabric::FabricManagerMode::INIT_FABRIC) &&
+        !has_flag(fabric_manager, tt_fabric::FabricManagerMode::TERMINATE_FABRIC)) {
+        return RouterBuild::Layouts;
+    }
+    if (descriptor_->is_mock_device()) {
+        // ERISC debug builds run from L1 and may exceed the fabric router's L1 budget. Skipping only leaves the cache
+        // cold.
+        return rtoptions_.get_erisc_iram_enabled() ? RouterBuild::Compile : RouterBuild::Layouts;
+    }
+    return RouterBuild::Queue;
+}
 
-    // Serial on purpose: the shared tensix mux config mutates state from a const getter, which
-    // races when devices compile in parallel.
-    build_fabric_programs(/*parallel=*/false, {}, compile);
+void FabricFirmwareInitializer::build_routers_without_firmware() {
+    const RouterBuild what = router_build_without_firmware();
+    if (what == RouterBuild::Nothing) {
+        log_info(tt::LogMetal, "Skipping fabric initialization for emule devices");
+        return;
+    }
+    // Serial on purpose: the shared tensix mux config mutates state from a const getter, which races when devices
+    // compile in parallel. The routers are built in every case but Nothing, so this rank reaches the layout exchange.
+    build_fabric_programs(
+        /*parallel=*/false, {}, /*compile=*/what != RouterBuild::Layouts, /*queue_builds=*/what == RouterBuild::Queue);
+    if (what == RouterBuild::Queue) {
+        // A queued build holds its kernel and a frozen copy of the build environment (ProgramImpl::queue_builds), not
+        // the program: the programs can go now.
+        for (auto& program : fabric_programs_) {
+            program.reset();
+        }
+    }
+    static constexpr const char* what_was_built[] = {
+        "",
+        "layouts only (no compile)",
+        "compiled in line, nothing launched",
+        "router builds queued, nothing launched"};
+    log_info(
+        tt::LogMetal,
+        "Fabric {} on a {}: {}",
+        descriptor_->fabric_config(),
+        descriptor_->is_mock_device() ? "mock" : "device without chip access",
+        what_was_built[static_cast<size_t>(what)]);
 }
 
 void FabricFirmwareInitializer::wait_for_fabric_router_sync(uint32_t timeout_ms) const {

@@ -43,9 +43,16 @@ private:
     // Configure fabric sequentially (Galaxy hangs if parallelized).
     void compile_and_configure_fabric();
 
-    // Mock only: compile the fabric program on every device, without programming or syncing routers.
-    // Builds but does not compile when debug tooling disables erisc IRAM.
-    void compile_fabric_only();
+    // What init() builds of the routers on a cluster whose firmware Metal does not launch (Cluster::launches_firmware()
+    // false: an emulator, a mock, a device without chip access). Nothing there is written to a chip.
+    enum class RouterBuild : uint8_t {
+        Nothing,  // emulator: kernels are x86, no erisc binary; no build session, no layout exchange
+        Layouts,  // build the routers for their layouts only (FabricManagerMode::ENABLED; a mock with erisc IRAM off)
+        Compile,  // compile in line (a mock: warms the erisc kernel cache)
+        Queue,    // create the kernels and queue their builds (a device without chip access)
+    };
+    RouterBuild router_build_without_firmware() const;
+    void build_routers_without_firmware();
 
     // Every fabric launch builds through here: start the launch's build session, then build each device's fabric
     // program into fabric_programs_. on_compiled(i) runs on the calling thread, in device order, once device i is done.
