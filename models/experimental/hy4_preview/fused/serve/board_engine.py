@@ -26,6 +26,7 @@ class BoardEngine:
         assert getattr(model, "pooled", False), "PrefillDecodeModel(pool_frames=): the workbench + pool form"
         self.model = model
         self.rows, self.chunk = model.rows, model.prefill_chunk
+        self.grid = int(model.prefill_grid)  # a prefill pass starts at a multiple of it (the scheduler's restart grid)
         self.pool_frames = model.pool_frames  # frames of 8,192 positions the store manages
         self.bench_frames = model.bench_frames
         self.max_context = model.max_positions  # prompt + output of one conversation

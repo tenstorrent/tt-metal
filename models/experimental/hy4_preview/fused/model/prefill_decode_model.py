@@ -143,6 +143,7 @@ class PrefillDecodeModel:
         draft_steps=None,
         shard_tables=False,
         zero_pool=True,
+        prefill_grid=None,
     ):
         """pool_frames: None: every row's conversation in place in the stack's caches (8 rows of max_positions).
         A number or "auto": the workbench + pool form (the module docstring): the stack's caches are one slot of
@@ -168,11 +169,19 @@ class PrefillDecodeModel:
         finite rows before a row can be bound to it (a decode pass reads rows above a conversation's top and masks
         them: a frame of raw DRAM gives wrong tokens from its first position on). False only in the test of that
         fault (serve/tests/test_board_engine.py stage "fresh").
+        prefill_grid: None: a prefill pass starts at a multiple of 4,096 (the stripe period). A divisor of 4,096 that is
+        a multiple of 32: a pass may start at any multiple of it (the stack writes a chunk from any 32-row tile: its
+        input is rotated over the chips, tt/hy4/kv_cache.py KvStripe.check_resume), so a conversation that goes on
+        re-does at most that many tokens less one instead of up to 4,095. A pass is still at most 4,096 tokens.
         max_positions: positions a row holds (frames of 8,192); the stack's caches are allocated for 8 rows of it
         (1,805 B a position a chip over the 78 + 21 layer slots). reserve_gb: the DRAM range of the decode side, per
         chip (default by depth; "use": what the decode side uses plus RESERVE_HEADROOM_MB). stores: only on the mock, where no stack is built: two tensors of the stack's
         layout (tests)."""
         t0 = time.perf_counter()
+        if prefill_grid is not None:  # (the class default: the stripe period)
+            grid = int(prefill_grid)
+            assert grid >= 32 and grid % 32 == 0 and pb.CHUNK % grid == 0, f"prefill_grid {grid}: a divisor of 4,096 on the 32-row tile"
+            self.prefill_grid = grid
         self.mesh, self.layers = mesh_device, int(layers)
         self.bridge = self.reserve = self.pf = self.restore = self.restore_trace = self.dm = None
         self.passes, self.prefill_s, self.restore_s = 0, 0.0, 0.0

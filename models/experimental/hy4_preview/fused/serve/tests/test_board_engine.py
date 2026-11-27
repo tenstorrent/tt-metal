@@ -81,6 +81,10 @@ SPLIT = os.environ.get("HY4_DM_SPLIT", "tp8g4")
 # without blocks)
 DRAFT = os.environ.get("HY4_BE_DRAFT", "")
 DRAFT = int(DRAFT) if DRAFT else None
+# HY4_BE_GRID: unset: a prefill pass starts on the 4,096 period; 32 .. 2048: PrefillDecodeModel(prefill_grid=), and the
+# stores of the stages restart on that grid (stage conv: A's second turn from 4,992 in ONE pass of 708 tokens, B's from
+# 9,472; stage sched: the scheduler takes the engine's grid)
+GRID = int(os.environ.get("HY4_BE_GRID", "0")) or None
 CHUNK, FRAME = fr.PERIOD, fr.FRAME_TOKENS
 REF = 4  # pool frames the store does not manage: the references'
 
@@ -259,7 +263,7 @@ def fresh(eng, label):
 # ------------------------------------------------------------------------------------------------------------ conv
 def conversations(eng, label):
     model = eng.model
-    store = KvStore(POOL - REF, rows=ROWS)
+    store = KvStore(POOL - REF, rows=ROWS, grid=model.prefill_grid)
     gen = torch.Generator().manual_seed(11)
     rand = lambda n: torch.randint(0, model.dm.vocab, (n,), generator=gen).tolist()
     max_new = STEPS + 2
@@ -663,7 +667,7 @@ def scheduled(model, label):
             for c, r, f in zip(convs, second, first):
                 if f.n >= CHUNK:
                     assert r.kind == "continue" and r.key == f.key and r.shared == f.n
-                    assert r.restart == f.n // CHUNK * CHUNK and r.passes == -(-(r.n - r.restart) // CHUNK)
+                    assert r.restart == f.n // sched.grid * sched.grid and r.passes == -(-(r.n - r.restart) // CHUNK)
                 else:
                     assert r.kind == "new"
             short = np.concatenate([convs[1][: CHUNK + 100], new(900)])
@@ -934,6 +938,8 @@ def test_board_engine(mesh_device):
     )
     if DRAFT is not None:
         label = label[:-1] + f", drafts: the fill and {DRAFT} steps]"
+    if GRID is not None:
+        label = label[:-1] + f", prefill grid {GRID}]"
     t0 = time.perf_counter()
     model = PrefillDecodeModel(
         mesh,
@@ -949,6 +955,7 @@ def test_board_engine(mesh_device):
         draft_steps=DRAFT,
         shard_tables=os.environ.get("HY4_BE_SHARD_TABLES", "0") == "1",  # (the two token tables sharded by token id)
         zero_pool=os.environ.get("HY4_BE_ZERO_POOL", "1") != "0",  # (0: the fault of stage "fresh", for its test only)
+        prefill_grid=GRID,
     )
     logger.info(f"HY4_BE {label}: built in {time.perf_counter() - t0:.0f} s; DRAM a chip {pb.dram(mesh)}")
     try:

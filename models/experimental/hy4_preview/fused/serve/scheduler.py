@@ -138,11 +138,13 @@ class Scheduler:
         # store and workbench); the emulated one takes the configuration's
         self.max_context = min(cfg.max_context, getattr(engine, "max_context", cfg.max_context))
         pool_frames = getattr(engine, "pool_frames", None)
+        # where a prefill may restart: the engine's grid (a continued conversation re-does keep % grid tokens)
+        self.grid = int(getattr(engine, "grid", 0) or cfg.chunk)
         if pool_frames is None:
             budget = min(cfg.kv_tokens, max_pool_frames() * FRAME_TOKENS)  # what a row's table can address
-            self.store = KvStore.for_budget(budget, rows=cfg.rows, on_evict=self._evicted)
+            self.store = KvStore.for_budget(budget, rows=cfg.rows, on_evict=self._evicted, grid=self.grid)
         else:
-            self.store = KvStore(int(pool_frames), rows=cfg.rows, on_evict=self._evicted)
+            self.store = KvStore(int(pool_frames), rows=cfg.rows, on_evict=self._evicted, grid=self.grid)
         self.index = ChainIndex(cfg.chunk)
         self.prompts = {}  # key -> ids of the prompt whose rows are valid in the pool
         self._keys = 0

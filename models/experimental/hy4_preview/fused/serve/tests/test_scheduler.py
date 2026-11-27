@@ -160,6 +160,42 @@ def test_turns_of_several_conversations(policy, queue):
     assert sched.fatal is None
 
 
+def test_restart_on_a_finer_grid():
+    """ServeConfig(grid=) / an engine's ``grid``: a continued conversation restarts at keep // grid * grid, so a turn
+    that adds fewer tokens than a pass holds takes ONE pass wherever the previous prompt ended."""
+    cfg, eng, sched, client = make(kv_tokens=40 * FRAME, grid=32)
+    assert sched.grid == sched.store.grid == eng.grid == 32
+    rng = np.random.default_rng(2)
+    convs = [rng.integers(0, 120000, n).astype(np.int32) for n in (5000, 9000, 20000, 12200)]
+    first = [client.send(c, 4) for c in convs]
+    assert client.wait(*first) == ["length"] * 4
+    assert all(r.restart == 0 and r.passes == -(-r.n // CHUNK) for r in first)
+    convs = [np.concatenate([c, rng.integers(0, 120000, 700).astype(np.int32)]) for c in convs]
+    second = [client.send(c, 3) for c in convs]
+    assert client.wait(*second) == ["length"] * 4
+    on_period = []
+    for r, f in zip(second, first):
+        assert r.kind == "continue" and r.key == f.key and r.shared == f.n
+        assert r.restart == f.n // 32 * 32 and r.passes == 1, (r.restart, r.passes)
+        assert ("prefill", r.restart, r.n) in eng.ops
+        on_period.append(-(-(r.n - f.n // CHUNK * CHUNK) // CHUNK))
+    assert on_period == [1, 1, 2, 2]  # (what the same turns take when a pass starts on the 4,096 grid)
+    # a turn longer than a pass: full passes from the restart, the last one shorter
+    longer = np.concatenate([convs[0], rng.integers(0, 120000, 9000).astype(np.int32)])
+    r = client.send(longer, 2)
+    client.wait(r)
+    start = second[0].n // 32 * 32
+    assert r.restart == start and r.passes == 3
+    assert [op for op in eng.ops if op[0] == "prefill"][-3:] == [
+        ("prefill", start, start + CHUNK),
+        ("prefill", start + CHUNK, start + 2 * CHUNK),
+        ("prefill", start + 2 * CHUNK, r.n),
+    ]
+    sched.store.check()
+    sched.stop()
+    assert sched.fatal is None
+
+
 def test_decode_contract_and_rows():
     cfg, eng, sched, client = make(start=False, rows=4, kv_tokens=64 * FRAME)
     seen = []

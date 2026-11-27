@@ -97,7 +97,7 @@ class Conversation:
 class Grant:
     """What ``begin`` gives a request."""
 
-    keep: int  # prompt positions already valid: the prefill restarts at keep // 4096 * 4096
+    keep: int  # prompt positions already valid: the prefill restarts at keep // grid * grid (grid: 4096 by default)
     restart: int
     frames: list  # the conversation's frames after the allocation
     new_frames: list  # the ones this request added
@@ -126,8 +126,14 @@ class KvStore:
         frame_tokens: int = FRAME_TOKENS,
         table_frames: int = TABLE_FRAMES,
         on_evict: Optional[Callable[[Conversation], None]] = None,
+        grid: int = PERIOD,
     ):
+        """grid: a prefill restarts at a multiple of this many positions (``Grant.restart``): the stripe period, or
+        any divisor of it that is a multiple of 32 when the prefill can start there (the stack's pass starts on a
+        32-row tile; PrefillDecodeModel(prefill_grid=))."""
         assert frame_tokens % FRAME_TOKENS == 0, "a frame is a multiple of 8192 tokens (KV_STORE.md 1.3)"
+        assert grid >= 32 and grid % 32 == 0 and PERIOD % grid == 0, f"a restart grid of {grid} positions"
+        self.grid = int(grid)
         self.frame_tokens = frame_tokens
         self.table_frames = table_frames
         self.rows = rows
@@ -299,7 +305,7 @@ class KvStore:
         conv.cached = keep  # what follows is overwritten by this request's prefill and decode
         return Grant(
             keep=keep,
-            restart=keep // PERIOD * PERIOD,
+            restart=keep // self.grid * self.grid,
             frames=list(conv.frames),
             new_frames=conv.frames[len(before) :] if conv.frames[: len(before)] == before else list(conv.frames),
             reprefill=reprefill,
