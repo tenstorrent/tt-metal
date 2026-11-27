@@ -1,12 +1,7 @@
 #!/bin/bash
-# t790 wake probe (read-only, model-free). Exit 0 when the eros.plan chain ended (it follows the FastH3 chain and
-# ends with post790.sh over both models), or a driver (chain790c, after790) is gone without its marker; 1 while they run.
-P=/home/smarton/fasth3/tt-metal/tt-project; C=/home/smarton/fasth3/data/t790/chain
-if [ -e $C/eros.done ]; then echo "t790: both blx04 chains ended (fasth3 rc $(cat $C/batch.done 2>/dev/null), eros4 rc $(cat $C/eros.done))"; exit 0; fi
-if [ ! -e $C/batch.done ]; then
-  ttp detach --check $P/state/runs/3028/chain790c.rc >/dev/null 2>&1; r=$?
-  [ $r -eq 1 ] || { echo "t790: chain790c is gone (check rc $r) without batch.done"; exit 0; }
-fi
-ttp detach --check $P/state/runs/3038/after790.rc >/dev/null 2>&1; r=$?
-[ $r -eq 1 ] || { echo "t790: the after790 driver is gone (check rc $r) without eros.done"; exit 0; }
-echo "t790: waiting on blx04: $(tail -1 $C/batch.results 2>/dev/null | cut -c1-90) | $(tail -1 $C/eros.results 2>/dev/null | cut -c1-90)"; exit 1
+# t790 wake probe (read-only): prints where the device chain 'rest' and the scoring driver stand, then exits as
+# `ttp detach --check` of the scoring driver does: 0 once score790 (run 3111) has ended, whatever the outcome (it ends
+# after the device chain has ended and the last clips are scored), 1 while it runs.
+P=/home/smarton/fasth3/tt-metal/tt-project; S=/home/smarton/fasth3/data/t790/chain
+echo "t790: chain: $(tail -1 $S/rest.results 2>/dev/null | cut -c1-120) | scoring: $(grep -ls '^VB ' /home/smarton/fasth3/data/t790/vb/*.log 2>/dev/null | wc -l) clips scored"
+exec $P/harness/bin/ttp detach --check $P/state/runs/3111/score790.rc

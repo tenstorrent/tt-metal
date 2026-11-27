@@ -22,8 +22,6 @@ MODEL=${1:?model}; FRAMES=${2:?frames}; REPS=${3:-5}
 P=/home/smarton/fasth3/tt-metal/tt-project; R=/home/smarton/fasth3/data/t790; C=/home/smarton/fasth3/data/t772; D=$P/t790
 K=/home/smarton/fasth3/cache-t790; W=$P/worktrees/t790; TIP=f5a3c0431f34
 T0=$(date +%s); END=$((T0 + ${T790_BUDGET:-570}))
-free=$(df --output=avail -BG /home | tail -1 | tr -dc 0-9); [ "$free" -ge 1000 ] || { echo "[t790] /home has ${free}G free"; exit 5; }
-gb=$(timeout 60 du -sxBG $K 2>/dev/null | cut -f1 | tr -dc 0-9); [ "${gb:-0}" -le 150 ] || { echo "[t790] $K ${gb}G"; exit 5; }
 # the worktree must hold the model code this task measures (its notes may move HEAD)
 want=$(cat $D/COMMIT.t790); have=$(git -C $W rev-parse HEAD) || { echo "[t790] no tree at $W"; exit 3; }
 git -C $W diff --quiet $want -- models || { echo "[t790] models differ from $want (HEAD $have)"; exit 3; }
