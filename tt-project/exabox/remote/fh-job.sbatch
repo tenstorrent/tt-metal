@@ -25,6 +25,11 @@ log "start node=$NODE job=$SLURM_JOB_ID mode=$FH_MODE trees=$FH_TREES minutes=$F
   echo "internet=$(timeout 8 curl -sI -o /dev/null -w '%{http_code}' https://github.com 2>/dev/null || echo none)"
 } > $J/node-$NODE.txt 2>&1
 cat $J/node-$NODE.txt
+chips=$(ls /dev/tenstorrent 2>/dev/null | wc -l); memg=$(awk '/^MemAvailable/ {print int($2 / 1048576)}' /proc/meminfo)
+mkdir -p $F/nodes; echo "$(date -u +%FT%TZ) job=$SLURM_JOB_ID mode=$FH_MODE chips=$chips mem_available_g=$memg" >> $F/nodes/$NODE.txt
+unfit() { log "$1"; echo "$(date -u +%FT%TZ) job=$SLURM_JOB_ID $1" >> $F/nodes/$NODE.bad; }  # fh-submit.sh then skips this node for 12 h
+[ "$chips" -ge 32 ] || unfit "only $chips chips in /dev/tenstorrent (need 32)"
+[ "${memg:-0}" -ge $FH_MIN_FREE_G ] || unfit "only ${memg} G of host memory available (need $FH_MIN_FREE_G G)"
 avail=$(df --output=avail -BG /data | tail -1 | tr -dc 0-9); [ "${avail:-0}" -ge 250 ] || { log "/data has only ${avail}G free"; exit 5; }
 
 if [ "$FH_MODE" = build ]; then
@@ -49,7 +54,8 @@ if [ "$FH_MODE" = build ]; then
 fi
 
 [ "$FH_MODE" = device ] || { log "unknown FH_MODE=$FH_MODE"; exit 5; }
-chips=$(ls /dev/tenstorrent 2>/dev/null | wc -l); [ "$chips" -ge 32 ] || { log "only $chips chips in /dev/tenstorrent (need 32)"; exit 30; }
+[ "$chips" -ge 32 ] || exit 30
+[ "${memg:-0}" -ge $FH_MIN_FREE_G ] || exit 32
 for t in "${TREES[@]}"; do
   cmp -s <(grep build_key $F/trees/.$t.want) <(grep build_key $F/trees/.$t.built 2>/dev/null) || { log "tree $t is not built for its synced state: run a build job first"; exit 31; }
   cp $F/trees/.$t.want $J/stamp-$t; echo "built_so=$(md5sum < $F/trees/$t/build_Release/lib/_ttnncpp.so | cut -d' ' -f1)" >> $J/stamp-$t

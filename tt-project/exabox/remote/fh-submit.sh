@@ -6,6 +6,9 @@
 #     it has been idle for 2 h, or the only jobs on it in the last 2 h were ours (sacct)
 #   - a device job gets at most 10 min, a build job (no device use) at most 45 min; never 20 min
 #   - the cluster's last fabric health check of the node (ci-provisioner's fabric-health-<node> job) passed
+#     and its log shows 32 chips on the bus and 32 bound; the node is not on the keep-off list (FH_KEEP_OFF);
+#     it has FH_MIN_FREE_G of free host memory; no job is queued on it; no job of ours found it unfit
+#     (under 32 chips, too little memory: $F/nodes/<node>.bad) in the last 12 h
 #   - our job is cancelled if it is still PENDING after 60 s (we never queue behind or ahead of others)
 # A node that fails the cluster's own prolog health check is drained by the cluster when our job starts on it
 # (job 239740 on bh-glx-120-a08u02, 2026-11-27): the job is then cancelled at once (exit 7) and the node is
@@ -33,7 +36,8 @@ case $NAME in *[!A-Za-z0-9._-]*) echo "[fh-submit] bad --name"; exit 5;; esac
 avail=$(df --output=avail -BG /data | tail -1 | tr -dc 0-9); [ "${avail:-0}" -ge 300 ] || { echo "[fh-submit] /data has only ${avail}G free"; exit 4; }
 
 usable() {  # prints the reason a node cannot be taken now; empty = usable
-  local n=$1 info state lb now others ours fhc
+  local n=$1 info state lb now others ours fhc k bus free bad
+  for k in $FH_KEEP_OFF; do [ "${k%%:*}" != "$n" ] || { echo "on the keep-off list (${k#*:}, until the data centre repairs it)"; return; }; done
   info=$(fh_slurm scontrol show node -o "$n") || true
   [ -n "$info" ] || { echo "unknown to Slurm"; return; }
   state=$(grep -oP 'State=\K\S+' <<<"$info"); [ "$state" = IDLE ] || { echo "state $state"; return; }
@@ -42,7 +46,14 @@ usable() {  # prints the reason a node cannot be taken now; empty = usable
   [ -z "$others" ] || { echo "another user's job in the last 2 h ($others)"; return; }
   fhc=$(fh_slurm sacct -a -N "$n" -S now-3days -X -n -P -o JobID,JobName,State | awk -F'|' '$2 ~ /^fabric-health/ && $3 != "PENDING"' | tail -1)
   case $fhc in ''|*'|COMPLETED') ;; *) echo "the cluster's last fabric health check of it did not pass ($fhc)"; return;; esac
+  bus=$(grep -ohE '[0-9]+ chip\(s\) on the bus, [0-9]+ bound' $FH_HC_LOGS/$n-slurm-${fhc%%|*}.log 2>/dev/null | tail -1)
+  case $bus in ''|'32 chip(s) on the bus, 32 bound') ;; *) echo "under 32/32 chips in the cluster's last fabric health check ($bus, job ${fhc%%|*})"; return;; esac
+  bad=$(find $F/nodes/$n.bad -mmin -720 2>/dev/null | head -1)
+  [ -z "$bad" ] || { echo "our own job found it unfit in the last 12 h ($(tail -1 $bad))"; return; }
+  [ -z "$(fh_slurm squeue -h -w "$n" -o %i | head -1)" ] || { echo "a job is queued or running on it"; return; }
   ours=$(fh_slurm sacct -a -N "$n" -S now-2hours -X -n -P -o JobID,User | awk -F'|' -v u="$USER" '$2 == u' | head -1)
+  free=$(grep -oP 'FreeMem=\K[0-9]+' <<<"$info")  # MB, page cache counts as used: not judged right after our own job
+  [ -n "$ours" ] || [ -z "$free" ] || [ "$free" -ge $((FH_MIN_FREE_G * 1024)) ] || { echo "only $((free / 1024)) G of free host memory (need $FH_MIN_FREE_G G)"; return; }
   lb=$(date -u -d "$(grep -oP 'LastBusyTime=\K\S+' <<<"$info")" +%s 2>/dev/null); now=$(date +%s)
   [ -n "$ours" ] || { [ -n "$lb" ] && [ $((now - lb)) -ge 7200 ]; } || { echo "idle for only $(( (now - ${lb:-now}) / 60 )) min"; return; }
 }

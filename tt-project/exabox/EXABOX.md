@@ -7,7 +7,15 @@ Slurm cluster; blx04 stays the first box. Use exabox when blx04's queue is the b
 
 - Only through `tt-project/exabox/submit.sh`: every job is one self-ending `sbatch` job on one whole node.
   No `salloc`, no interactive `srun`, nothing device-related on the login node.
-- At most 2 FastH3 jobs on exabox at any time, counted for the whole account (the wrapper refuses a third).
+- At most 2 FastH3 jobs on exabox at any time, counted for the whole account and across all callers (submits
+  are serialised by a lock on the cluster; the wrapper refuses a third job). With `--wait-node` a caller that
+  loses a node or the limit to another caller waits again instead of failing.
+- Before sbatch the wrapper refuses a node that is on the keep-off list (`FH_KEEP_OFF` in `remote/fh-lib.sh`),
+  that showed under 32 chips on the bus or bound in the cluster's last fabric health log, that has under 64 G
+  of free host memory (`FH_MIN_FREE_G`), that has a job queued on it, or that one of our own jobs found unfit
+  in the last 12 h (`/data/smarton/fasth3/nodes/<node>.bad`). Each job also checks chips and memory itself
+  (exit 30: under 32 chips, exit 32: too little memory) and the run then moves to the next candidate (at most
+  2 more nodes per run).
 - Only nodes in plain `IDLE` state that were idle 2 h, or that ran only our own jobs in the last 2 h. Never a
   node that is allocated, drained, down or reserved; never `scontrol update`, a reservation flag or another
   user's job. Partition `bh_wan_machines` only; never `bh_sc36_2`. The cluster's own CI health jobs
@@ -36,9 +44,10 @@ Slurm cluster; blx04 stays the first box. Use exabox when blx04's queue is the b
 ## How to call it
 
 ```
-# 6 s dense smoke on the staged branch (the run this task did):
+# 6 s dense smoke on the staged branch (the run this task did; --prewarm only for a first run on cold caches):
 tt-project/exabox/submit.sh tt-project/worktrees/t764tip tt-project/exabox/jobs/h3-764.sh \
-    --with tt-project/t764/test_t764_drive.py --env T764_FRAMES=158 --env T764_ARMS=dense --purpose "t778 smoke"
+    --with tt-project/t764/test_t764_drive.py --env T764_FRAMES=158 --env T764_ARMS=dense \
+    --wait-node 300 --repeat 6 --purpose "t778 smoke"
 # it prints:  run=<name>   remote=exabox-login:/data/smarton/fasth3/runs/<name>   retry_when: .../submit.sh status <name>
 tt-project/exabox/submit.sh status <name>     # exit 0 ended, 1 running, 255 alias down: use it as retry_when
 tt-project/exabox/submit.sh fetch <name>      # copies the run folder to /home/smarton/fasth3/data/exabox/<name>
@@ -70,7 +79,7 @@ What it does:
    same environment as blx04's `run764.sh` (10Eros-Max, comfy_pruned, traced, LoFi, converted-weight cache).
    `--with` files and `--env` settings land in the run folder (`job.env` is sourced before the script).
    Exit codes of a job script: 0 passed, 75 out of time with progress kept (see `--repeat`), anything else
-   failed. It must end by `FH_DEADLINE`.
+   failed (30 and 32 are the toolkit's own: under 32 chips, too little host memory). It must end by `FH_DEADLINE`.
 4. The run's driver lives on the login node (`fh-run.sh`): the alias may drop, the run still ends by itself.
    `status` and `fetch` work whenever the alias is back. If the login node lost the driver: `submit.sh resume`.
    The run ends with `run.rc`: `RUN_RC=0` passed, 1 a job failed, 4 no usable node within `--wait-node`,
@@ -96,28 +105,46 @@ converted caches into that node's page cache, which helps the next device job on
 | Run folders | `runs/<run>` |
 | Every submit, start and end | `alloc.log` (source of `tt-project/exabox/JOBS.md`) |
 
-## Nodes (partition `bh_wan_machines`, read 22:33 PST 2026-11-26)
+## Nodes (partition `bh_wan_machines`, read 22:47 PST 2026-11-26)
 
-`tt-project/exabox/submit.sh nodes` prints the current state of the candidates. All 16 are Blackhole galaxies.
+`tt-project/exabox/submit.sh nodes [N,N]` prints, read-only, whether each candidate could be taken now and why
+not. All 16 nodes are Blackhole galaxies (32 chips). "CI health" is the cluster's own fabric health job of
+22:22-22:30 PST 11-26 (log `/data/ci-provisioner/workflows/hc_dispatch/<node>-slurm-<job>.log`, read-only).
+"Quad's records" are another project's notes on its 32-chip H3 jobs of 11-05 to 11-26: history, not today's state.
 
-| Node | State | Usable for H3 |
-|---|---|---|
-| bh-glx-120-a07u02, a07u08, a06u02, a06u08, a09u02 | idle; passed the CI health sweep of 22:22-22:30 PST | candidates, in this order (`FH_NODES`); free under the 2 h rule from about 00:30 PST 11-27 |
-| bh-glx-120-a09u08 | idle; passed the same sweep | not a candidate: only about 6 G of free memory when read at 21:40 PST |
-| bh-glx-120-a08u02 | drained by the cluster: its health check `smi_snapshot` failed when our build job 239740 started (22:19 PST) | no, until an admin fixes and resumes it. Four jobs of others had failed or been cancelled on it earlier that day, the last at 12:38 PST |
-| bh-glx-120-a08u08 | drained ("erisc tests") | no |
-| bh-glx-120-b02u02, b03u02 | drained by the cluster's health check (`dev_count_check`: chips missing) | no |
-| bh-glx-120-b03u08 | drained (held by a person) | no |
-| bh-glx-120-b02u08, b04u08, b05u02 | down | no |
-| bh-glx-120-b04u02, b05u08 | allocated to other users | no |
+| Node | Slurm | CI health 22:22-22:30 PST | Free memory | Quad's records | Use |
+|---|---|---|---|---|---|
+| bh-glx-120-a07u08 | idle | 32 chips on the bus, 32 bound; tests and triage PASS | 317 G | none | candidate 1 |
+| bh-glx-120-a06u02 | idle | 32/32; tests and triage PASS | 214 G | 0/32 chips since 11-12 (repaired since: 32/32 now) | candidate 2 |
+| bh-glx-120-a07u02 | idle | 32/32; tests PASS; triage WARN (PCIe bridge AER) | 321 G | under 32/32 chips, 52 refusals | candidate 3 |
+| bh-glx-120-a06u08 | idle | 32/32; tests and triage PASS | 239 G | 2 passes, 58 hangs | candidate 4 |
+| bh-glx-120-a09u02 | idle | 32/32; tests PASS; triage WARN (PCIe bridge AER) | 103 G | tray 4 lost | candidate 5 |
+| bh-glx-120-a09u08 | idle | 32/32; tests PASS; triage WARN | 8.6 G | about 6 G free memory | no: too little free host memory |
+| bh-glx-120-a08u02 | drained by the cluster (`prolog:hc:239740:smi_snapshot`, when our build job 239740 started, 22:19 PST) | failed at 07:02 PST (no device answer on one PCIe id) | - | tray 4 powered off since 05:22 PST 11-26 (DIIM-909) | **keep off** |
+| bh-glx-120-b02u02 | drained (`dev_count_check`) | - | - | tray power fault (DIIM-913) | **keep off** |
+| bh-glx-120-b02u08 | down | - | - | tray power fault (DIIM-963) | **keep off** |
+| bh-glx-120-b03u02 | drained (`dev_count_check`) | - | - | tray power fault (DIIM-912) | **keep off** |
+| bh-glx-120-a08u08 | drained ("erisc tests") | - | - | - | no |
+| bh-glx-120-b03u08 | drained (held by a person) | - | - | - | no |
+| bh-glx-120-b04u08, b05u02 | down | - | - | - | no |
+| bh-glx-120-b04u02, b05u08 | allocated to other users | - | - | - | no |
 
-Other partitions had no idle Blackhole galaxy at 21:40 PST (`bh_sc36_2` is not ours to use).
+The five candidates are idle and pass every check except the 2 h idle rule: the CI sweep ended 22:30 PST, so
+they may be taken from about 00:30 PST 11-27. Which of them really loads H3 is known only after a device job:
+the run folder's `node-<node>.txt` and `/data/smarton/fasth3/nodes/<node>.txt` hold what each job found.
+A drained node is never resumed by us; a keep-off node leaves `FH_KEEP_OFF` only when the data centre has
+repaired it and the cluster's own health check passes again.
+
+Fallback, only if no `bh_wan_machines` node can load H3 (never `bh_sc36_2` or its sub-partitions): idle
+Blackhole galaxies seen at 22:47 PST in `bh_sc36_6` (bh-glx-110-a01u14, a06u08), `bh_110a_sc16`
+(bh-glx-110-a09u08, a09u20) and `bh_110a_quad9` (bh-glx-110-a10u02, a10u08, a10u14), each with 150 G or more
+free. `remote/fh-submit.sh` takes `--part`; `submit.sh` does not pass it yet, on purpose.
 
 ## Exabox against blx04 (dense, 10Eros-Max, 1344x768, 9 steps = 8 forwards, seed 0, LoFi)
 
 | Clip | blx04 (broker job 688) | exabox |
 |---|---|---|
-| 6 s (158 frames) | 1042 and 1049 ms/step; gen wall 9.66 and 9.70 s; clip md5 a38d0b828c08289b1323836d82cedb4c | not measured yet (run `smoke6s-1127T063450`, see `tt-project/t778/NOTES.md`) |
+| 6 s (158 frames) | 1042 and 1049 ms/step; gen wall 9.66 and 9.70 s; clip md5 a38d0b828c08289b1323836d82cedb4c | not measured yet (run `smoke6s-1127T065117`, see `tt-project/t778/NOTES.md`) |
 | 10 s (243 frames) | 1877 and 1889 ms/step | not measured |
 
 Use these only to place a node, never as an A/B: both arms of an A/B run on the same node in the same job.

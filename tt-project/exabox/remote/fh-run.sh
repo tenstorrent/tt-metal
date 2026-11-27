@@ -5,7 +5,10 @@
 # this driver adopts the job already submitted instead of submitting a second one.
 # Reads <run dir>/run.env (TREES NODE MIN BUILD_MIN NAME PURPOSE BUILD_ONLY PREWARM WAIT_NODE REPEAT); writes
 # run.log and, at its end, run.rc ("RUN_RC=<rc> <UTC> <what>"). rc: 0 ok, 1 job failed, 4 no usable node within
-# WAIT_NODE minutes, 11 submit refused, else chainlib's.
+# WAIT_NODE minutes, 11 submit refused, 143 stopped, else chainlib's.
+# Several callers share the nodes and the 2-job limit: with WAIT_NODE > 0 a submit that lost to another caller
+# (limit reached, node just taken) waits again, up to 30 times. A node that fails the cluster's health check or
+# our own check (under 32 chips, too little memory) is left; at most 2 more nodes are tried per run.
 #   WAIT_NODE=M  before each submit, wait up to M minutes for a candidate that may be taken (a read-only check
 #                every 2 min; nothing is queued in Slurm while it waits). 0: submit now or end refused.
 #   REPEAT=N     run the device job up to N times while the job script exits 75 ("out of time, progress kept":
@@ -18,7 +21,18 @@ exec 9>$R/.driver.lock; flock -n 9 || { echo "[fh-run] another driver holds $R";
 echo $$ > $R/driver.pid; rm -f $R/run.rc
 CHAIN_STATE=$R/chain.state CHAIN_BACKEND=slurm CHAIN_SSH= CHAIN_LOG=$R/run.log CHAIN_POLL=15 CHAIN_SUBMIT_TRIES=1
 WHAT=start
+trap 'exit 143' TERM INT
 trap 'rc=$?; echo "RUN_RC=$rc $(date -u +%FT%TZ) $WHAT" > $R/run.rc' EXIT
+LOST=0; BADN=0
+lost_race() {  # the submit lost to another caller: wait for a node again
+  [ "$WAIT_NODE" -gt 0 ] && [ $LOST -lt 30 ] && grep -qE "refused: [0-9]+ of our jobs|no usable node now|still pending after 60 s|submit lock busy" <<<"$CHAIN_OUT_TEXT" || return 1
+  LOST=$((LOST + 1)); say "the submit lost to another caller ($LOST): waiting for a node again"; sleep 45
+}
+bad_node() {  # <rc> <job script exit>: the node failed the cluster's health check or our own check: next candidate
+  [ $BADN -lt 2 ] || return 1
+  { [ "$1" = 11 ] && grep -q "failed the cluster's health check" <<<"$CHAIN_OUT_TEXT"; } || [ "$2" = 30 ] || [ "$2" = 32 ] || return 1
+  BADN=$((BADN + 1)); say "that node is unfit (health check, chips or memory): next candidate ($BADN of at most 2 more)"
+}
 say() { echo "[fh-run $(date -u +%T)] $*" | tee -a $R/run.log; }
 node_of() { sacct -n -X -P -j "$1" -o NodeList 2>/dev/null | head -1; }
 wait_node() {  # <key> [<minutes> [<nodes>]]: return 0 once one of the nodes may be taken (or the step was submitted before)
@@ -41,14 +55,15 @@ for t in "${T[@]}"; do
 done
 if [ "$need" = 1 ] || [ "$BUILD_ONLY" = 1 ] || grep -q "^build	" $CHAIN_STATE 2>/dev/null; then
   WHAT=build
-  bhc=0; bto=0
-  for key in build build2 build3; do  # once more when the node failed the cluster's health check, once more when the build ran out of time
+  bi=1; bto=0
+  while :; do  # again on another node when one is unfit, after a lost submit, and once more when the build ran out of time
+    key=build; [ $bi = 1 ] || key=build$bi; bi=$((bi + 1))
     wait_node $key || { WHAT="$key: no usable node"; exit 4; }
     chain_job $key $B/fh-submit.sh --mode build --dir $R --trees "$TREES" --node "$NODE" --time "$BUILD_MIN" --name "$NAME-build" \
       $([ "$PREWARM" = 1 ] && echo --prewarm) --purpose "build for: $PURPOSE"
     rc=$?; jrc=$(sed -n 's/^JOB_RC=\([0-9]*\).*/\1/p' $R/job-${CHAIN_JOB_ID:-none}.rc 2>/dev/null)
     say "$key: job ${CHAIN_JOB_ID:-none} status ${CHAIN_JOB_STATUS:-none} exit ${CHAIN_JOB_EXIT:-none} job exit ${jrc:-none} (rc $rc)"
-    if [ $rc = 11 ] && [ $bhc = 0 ] && tail -4 $R/run.log | grep -q "failed the cluster's health check"; then bhc=1; continue; fi
+    if [ $rc = 11 ] && { bad_node $rc "" || lost_race; }; then continue; fi
     if [ $rc != 0 ] && [ "$jrc" = 75 ] && [ $bto = 0 ]; then
       bto=1; n=$(node_of "$CHAIN_JOB_ID"); case $n in bh-*) NODE="$n,$NODE";; esac
       say "the build ran out of time with its progress kept (ninja, ccache): one more build job"; continue
@@ -59,7 +74,7 @@ if [ "$need" = 1 ] || [ "$BUILD_ONLY" = 1 ] || grep -q "^build	" $CHAIN_STATE 2>
   n=$(node_of "$CHAIN_JOB_ID"); case $n in bh-*) NODE="$n,$NODE";; esac  # the device job prefers the node the build ran on
 fi
 [ "$BUILD_ONLY" != 1 ] || { WHAT=build-only-done; exit 0; }
-i=1; reps=1; hc=0
+i=1; reps=1
 while :; do
   key=run; [ $i = 1 ] || key=run$i
   WHAT="device ($key)"
@@ -70,9 +85,8 @@ while :; do
   n=$(node_of "${CHAIN_JOB_ID:-0}")
   say "$key: job ${CHAIN_JOB_ID:-none} on ${n:-no node} status ${CHAIN_JOB_STATUS:-none} exit ${CHAIN_JOB_EXIT:-none} job script exit ${jrc:-none} (rc $rc)"
   WHAT="device job ${CHAIN_JOB_ID:-none} ${CHAIN_JOB_STATUS:-none} ($key, run $reps of at most $REPEAT)"
-  if [ $rc = 11 ] && [ $hc = 0 ] && tail -4 $R/run.log | grep -q "failed the cluster's health check"; then
-    hc=1; i=$((i + 1)); n=; say "that node failed the cluster's health check: once more on the next candidate"; continue
-  fi
+  if [ $rc != 0 ] && bad_node $rc "$jrc"; then bn=$n; n=; NODE=$(tr , '\n' <<<"$NODE" | grep -vx "${bn:-none}" | paste -sd,); i=$((i + 1)); continue; fi
+  if [ $rc = 11 ] && lost_race; then i=$((i + 1)); continue; fi
   [ $rc != 0 ] && [ "$jrc" = 75 ] && [ $reps -lt "$REPEAT" ] || break
   case $n in bh-*) NODE="$n,$NODE";; esac
   i=$((i + 1)); reps=$((reps + 1)); say "the job script ran out of time with its progress kept (exit 75): running it again ($reps of $REPEAT)"
