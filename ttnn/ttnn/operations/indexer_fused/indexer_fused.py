@@ -175,7 +175,16 @@ def validate(
 
 
 _PLAN_CACHE = {}
-_RES_CACHE = {}
+_RES_CACHE = {}  # one persistent exchange resource set per mesh (L1 scratch, mailbox, counters)
+
+
+def _drop_foreign_resources(mesh, rkey):
+    """Free the mesh's persistent resources unless they match rkey, so only one set occupies L1 at a time."""
+    held = _RES_CACHE.get(id(mesh))
+    if held is not None and held[1] != rkey:
+        ttnn.synchronize_device(mesh)
+        held[2].release()
+        del _RES_CACHE[id(mesh)]
 
 
 def indexer_fused(
@@ -233,12 +242,14 @@ def indexer_fused(
 
     pkey = (id(mesh), S, Hs, Q, H, sp_axis, ring, links)
     if pkey not in _PLAN_CACHE:
+        _drop_foreign_resources(mesh, None)
         _PLAN_CACHE[pkey] = (mesh, Plan(mesh, S=S, Hs=Hs, Q=Q, H=H, sp_axis=sp_axis, ring=ring, num_links=links))
     plan = _PLAN_CACHE[pkey][1]
-    rkey = (id(mesh), plan.R, plan.Hw, plan.num_cells, tuple(sorted((k, v.x, v.y) for k, v in plan.ports.items())))
-    if rkey not in _RES_CACHE:
-        _RES_CACHE[rkey] = (mesh, Resources(plan))
-    res = _RES_CACHE[rkey][1]
+    rkey = (plan.R, plan.Hw, plan.num_cells, tuple(sorted((k, v.x, v.y) for k, v in plan.ports.items())))
+    _drop_foreign_resources(mesh, rkey)
+    if id(mesh) not in _RES_CACHE:
+        _RES_CACHE[id(mesh)] = (mesh, rkey, Resources(plan))
+    res = _RES_CACHE[id(mesh)][2]
 
     G = plan.G
     q_out = ttnn.allocate_tensor_on_device(

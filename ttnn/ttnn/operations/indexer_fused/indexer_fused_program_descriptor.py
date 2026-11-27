@@ -33,6 +33,7 @@ EXCHANGE_DTYPE = ttnn.bfloat16  # chain entries on the fabric (partials MAY trav
 MAILBOX_SLOT_BYTES = 16
 META_STRIDE = 64  # one position word per 64 B (DRAM read alignment)
 DESC_BYTES = 32
+L1_RESERVE = 64 * 1024  # L1 headroom left for buffers this op does not own
 D = 128
 
 # ---- CB indices (semantic) ----------------------------------------------------------------------------------
@@ -143,7 +144,6 @@ class Plan:
         self.C = self.Nq_t // self.num_q
         self.q_cores = [ttnn.CoreCoord(x, 1 + y) for y in range(qy) for x in range(qx)]
         self.q_crs = _rect(0, 1, qx - 1, qy)
-        self.kb_q = _largest_divisor_le(self.Kt_q, KB_Q_MAX)
         self.kb_a = _largest_divisor_le(self.Kt_a, KB_A_MAX)
 
         # A cells: the region right of the Q rectangle, rows 1 .. gy - 1, column-major.
@@ -165,6 +165,32 @@ class Plan:
         self.ports_crs = _crs(list(self.ports.values()))
         self.mailbox_slots = -(-self.num_cells // self.L)
         self.slot_tiles = max(4, self.Hw)
+
+        # L1 budget per core: the CB region below this op's persistent L1 buffers (exchange scratch, mailbox).
+        x_tile = ttnn.tile_size(EXCHANGE_DTYPE)
+        self.scratch_shard_bytes = 3 * self.R * self.E * x_tile
+        free_l1 = ttnn.get_memory_view(mesh, ttnn.BufferType.L1).largest_contiguous_bytes_free_per_bank
+        budget = free_l1 - L1_RESERVE - self.scratch_shard_bytes - self.mailbox_slots * MAILBOX_SLOT_BYTES
+        # Mechanism cap (op_design.md): kb_q is the largest divisor of Kt_q <= KB_Q_MAX whose Q footprint fits.
+        bf16, bf8, f32 = (ttnn.tile_size(d) for d in (ttnn.bfloat16, ttnn.bfloat8_b, ttnn.float32))
+
+        def q_bytes(kb):
+            return DEPTH_Q * kb * (self.Rb * bf16 + self.C * bf8) + self.Rb * self.C * (f32 + bf8)
+
+        fits = [d for d in range(1, KB_Q_MAX + 1) if self.Kt_q % d == 0 and q_bytes(d) <= budget]
+        if not fits:
+            raise ValueError(f"indexer_fused: the Q block (Rb={self.Rb}, C={self.C}) does not fit L1")
+        self.kb_q = max(fits)
+        a_bytes = (
+            self.R * self.Kt_a * bf16
+            + DEPTH_A * self.kb_a * (4 * bf8 + self.Hw * bf16)
+            + self.R * 4 * f32 * 4
+            + self.R * self.Hw * (f32 + bf16)
+            + self.R * (f32 + 4 * bf8)
+            + 9 * bf16
+        )
+        if a_bytes > budget:
+            raise ValueError(f"indexer_fused: the A band (R={self.R}, Kt_a={self.Kt_a}) does not fit L1")
 
     def rows_of(self, c):
         r0 = c * self.R
@@ -229,6 +255,12 @@ class Resources:
         self.arrive_sems = [ttnn.create_global_semaphore(mesh, plan.cells_crs, 0) for _ in range(4)]
         self.ready_sem = ttnn.create_global_semaphore(mesh, plan.ports_crs, 0)
         ttnn.synchronize_device(mesh)  # every counter is zero before any chip's first call increments a neighbour's
+
+    def release(self):
+        ttnn.deallocate(self.scratch)
+        ttnn.deallocate(self.mailbox)
+        self.arrive_sems = []
+        self.ready_sem = None
 
     @property
     def scratch_addr(self):
