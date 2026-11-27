@@ -11,7 +11,8 @@ O=$R/vb; Q=$R/sheets; export TMPDIR=$R/tmp
 taskset -cp 16-23 $$ > /dev/null; renice -n 19 $$ > /dev/null
 mkdir -p $O $Q $R/tmp; cd $R
 say() { echo "[post790 $(TZ=America/Los_Angeles date '+%H:%M:%S %Z')] $*"; }
-: > $O/.list
+L=$O/.list; [ -z "$T790_NOSCORE" ] || L=/dev/null  # T790_NOSCORE=1: sheets and summary only
+: > $L
 # A unit is scored once its job is done. 10Eros-Max and Sol clips get four dimensions (dynamic_degree doubles a clip's
 # time and was 1.0 on every FastH3 clip). Sol at 243 frames is not scored (#794: pre-fix runs do not repeat, speed only).
 V4=subject_consistency,background_consistency,imaging_quality,motion_smoothness
@@ -19,9 +20,9 @@ for u in eros4_f158 eros4_f243 fasth3sol_f158 fasth3_f158 fasth3_f243; do for s 
   [ -e $R/out/$u/done.r5 ] && [ -s $R/out/$u/seed$s.mp4 ] || continue
   [ $u$s = fasth3_f2434 ] && [ -d /proc/3897145 ] && continue  # run 3028's scorer still has this clip
   case $u in fasth3_*) d=-;; *) d=$V4;; esac
-  echo "$R/out/$u/seed$s.mp4 ${u}_s$s $d $O/${u}_s$s.log" >> $O/.list
+  echo "$R/out/$u/seed$s.mp4 ${u}_s$s $d $O/${u}_s$s.log" >> $L
 done; done
-for pass in 1 2; do  # the second pass retries the clips that failed
+[ -n "$T790_NOSCORE" ] || for pass in 1 2; do  # the second pass retries the clips that failed
   $P/tt-project/harness/bin/fasth3-score --list $O/.list
 done
 for fr in 158 243; do for s in 0 1 2 3 4; do

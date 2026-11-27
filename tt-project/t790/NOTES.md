@@ -169,3 +169,46 @@ log lines of data/t790/out/<model>_log/run.last.log first. 2. Look at sheets/f15
 10Eros-Max), sol_f158_s*.jpg. 3. Write the message (rows above + eros4 + Sol rows, Sol 243 'pre-fix: speed only',
 reconcile per-step x 3 + stages against whole clip, distance to 3.7 s and 1.55x), `ttp note --to sulphur`, remove
 /home/smarton/fasth3/cache-t790 and close change 6379, `ttp obligation receipt o93`.
+
+## Run 3156, 08:35 PST 11-27 on: 10Eros-Max and Sol rows in, scoring moved to exabox, the look done
+
+- Jobs since run 3111 (blx04, all exit 0): 817 (10Eros-Max dense 6 s), 826 (10Eros-Max dense 10 s), 831 (FastH3+Sol
+  6 s); 840 (FastH3+Sol 10 s) submitted 08:42 PST after 20 refused tries (one FastH3 job at a time on blx04).
+- Scoring: `score790x` (run 3156, detached) = `fasth3-score --exabox --list data/t790/vb/.list.exa` (15 clips: eros4
+  6 s and 10 s, fasth3sol 6 s; 4 dimensions). Exabox Slurm job 241567 on bh-glx-120-a07u02, 24 min, CPU only. The old
+  blx04 list (`score790`, run 3111) was left alone, as the 08:06 update orders.
+- post790.sh: `T790_NOSCORE=1` builds sheets, audio.txt and summary.txt without scoring. look790.sh: 5-seed montages
+  `sheets/look_*.jpg` (strips, middle frames, dense | Sol | 4x difference, centre crops). Both run through fasth3-cpu.
+- Sol on this tree (base f5a3c0431f34) has no dense-first-forward schedule: H3_SOL_ATTN=1 H3_SOL_TAU=1.0 makes all
+  four forwards sparse. #793's rows used the later default (first forward dense).
+- Why FastH3's dense step is slower than 10Eros-Max's: transformer_block_minimax_h3.py:147-150 runs the ring attention
+  matmuls at LoFi only for pruned (10Eros) checkpoints; FastH3 (full H3 + adapter) runs them at the default, like
+  LightX2V. `MINIMAX_H3_SDPA_MM_FIDELITY` on FastH3 was not measured.
+- VAE decode on blx04 depends on host load: jobs 782/789 ran while about 20 scoring processes loaded the box (msg
+  #1108), so their VAE decode is about 0.6 s above the same decoder in jobs 817/826/831.
+
+Rows (blx04 g15blx04, 1344x768, 4 forwards, traced, 5 seeds, medians; seconds unless ms):
+| arm | clip | whole clip | text encode | denoise | forward 1 with setup | later forwards each | VAE decode | audio | other | job |
+| FastH3 dense | 6 s | 6.739 | 0.199 | 4.886 | 1290.8 ms | 1191.6 ms | 1.584 | 0.046 | 0.028 | 782 |
+| FastH3 + Sol (4 sparse) | 6 s | 4.663 | 0.212 | 3.420 | 937.9 ms | 822.2 ms | 0.974 | 0.046 | 0.026 | 831 |
+| 10Eros-Max dense | 6 s | 5.599 | 0.235 | 4.307 | 1152.3 ms | 1049.0 ms | 0.976 | 0.046 | 0.024 | 817 |
+| FastH3 dense | 10 s | 11.268 | 0.201 | 9.069 | 2329.0 ms | 2245.3 ms | 1.943 | 0.057 | 0.036 | 789 |
+| 10Eros-Max dense | 10 s | 9.289 | 0.201 | 7.640 | 1981.9 ms | 1883.1 ms | 1.363 | 0.056 | 0.038 | 826 |
+| FastH3 + Sol | 10 s | job 840, 'pre-fix: speed only' (#794) |
+
+Reconciled:
+- FastH3 dense -> Sol, 6 s: whole -2.076 s = forward 1 -0.353 + later forwards -0.369 x 3 (-1.108) = -1.461 (denoise
+  measured -1.466) + VAE decode -0.610 (host load in job 782, not Sol) + text encode +0.013, residue -0.013.
+  Per-step 1191.6 / 822.2 = 1.449x (line: 1.55x).
+- FastH3 dense vs 10Eros-Max dense, 10 s: +1.979 s = forward 1 +0.347 + later +0.362 x 3 (+1.087) = +1.434 (denoise
+  measured +1.429) + VAE decode +0.580 (host load in job 789), residue -0.03.
+- 6 s: +1.140 s = denoise +0.579 (forward 1 +0.139, later +0.143 x 3) + VAE decode +0.608 + text encode -0.036.
+
+The look (run 3156, 8 frames per clip and the middle frame at full size, 5 seeds; not watched in motion):
+- FastH3 against 10Eros-Max, 6 s and 10 s: no tile seams, no broken frames, the fox keeps its shape through the clip.
+  FastH3 is sharper and more saturated and reads as a rendered illustration; 10Eros-Max reads as footage, softer, the
+  fox's face blurred in some seeds. The two models draw different scenes from the same prompt and seed.
+- FastH3 dense against FastH3 + Sol, 6 s: Sol changes the composition (all four forwards sparse) but keeps the style
+  and sharpness; no seams or block edges in the full-size middle frames or the centre crops.
+Audio levels (not listened to): 10Eros-Max 6 s mean -34.5 to -36.5 dB, max -16.6 to -21.7; FastH3 6 s mean -24.1 to
+-32.0, max -3.7 to -18.3; FastH3 10 s mean -25.4 to -33.0, max -3.1 to -14.9.
