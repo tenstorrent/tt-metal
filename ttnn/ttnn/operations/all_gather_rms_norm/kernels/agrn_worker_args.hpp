@@ -96,7 +96,13 @@ constexpr uint32_t st_dtbl = get_compile_time_arg_val(ST_TAIL_IDX + 7);
 constexpr uint32_t st_dlim = get_compile_time_arg_val(ST_TAIL_IDX + 8);
 // every own page of every lane is direct: the ports wait only sem_direct, so no st_ctr increments (nor re-arm)
 constexpr bool st_all_direct = get_compile_time_arg_val(ST_TAIL_IDX + 9) != 0;
-constexpr uint32_t WORKER_CT_ARGS = ST_TAIL_IDX + 10;  // TensorAccessorArgs follow (reader / writer)
+// direct copies split over both NoCs (host knob STAGE_DIRECT_SPLIT_NOC): the writer (NoC1) writes the fwd ports'
+// copies, the worker's reader (NoC0, idle by then) the bwd ports' — the two copies of a lane converge on two
+// neighbouring port cores, and one NoC carrying both was the bound of the hand-off (measured: barrier max ~1.1 us both,
+// ~0.55 us one)
+constexpr bool st_dsplit = get_compile_time_arg_val(ST_TAIL_IDX + 10) != 0;
+constexpr uint32_t WORKER_CT_ARGS = ST_TAIL_IDX + 11;  // TensorAccessorArgs follow (reader / writer)
+static_assert(!st_dsplit || st_direct, "the NoC split is a mode of the direct staging");
 static_assert(!(own_pull && stage_on), "own_pull replaces the own-entry staging");
 static_assert(!st_direct || (stage_on && !is_ru), "direct staging is a stage_on mode of the aligned walk");
 
@@ -250,21 +256,63 @@ inline void stage_chunk_home(uint32_t g, uint32_t& core, uint32_t& slot) {
 // Each page of the normalized block (cb_out_block, waited page by page, never popped here) to the staging core of its
 // walk chunk, then one increment of the readiness counter on every port (after the write barrier); the atomic barrier
 // keeps the increments ahead of the DRAM own-write burst on this NoC (measured: without it the call is slower).
+// Direct-staging increments: sem_direct on the ports of directions [d0, d1) of every lane in `lanes`.
+inline void inc_direct(uint32_t lanes, uint32_t d0, uint32_t d1) {
+    const uint32_t sem = get_semaphore(sem_direct);
+    for (uint32_t i = d0 * st_L; i < d1 * st_L; ++i) {
+        if ((lanes >> (i % st_L)) & 1u) {
+            const uint32_t x = get_common_arg_val<uint32_t>(CRT_PORT_NOC + i);
+            noc_semaphore_inc(get_noc_addr(x & 0xFFFF, x >> 16, sem), 1);
+        }
+    }
+}
+
+// st_dsplit, reader side (NoC0): once the writer saw the whole block packed (sem_out_local), the bwd ports' copies of
+// my direct pages (cb_out_block is resident: nothing pops or overwrites it), one barrier, then their increments.
+inline void stage_direct_bwd(const WorkerId& w) {
+    noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_out_local)), 1);
+    const uint32_t blk = get_write_ptr(cb_out_block);  // the block's base (this RISC never pushes it)
+    const uint32_t chunks = get_write_ptr(cb_port_chunks);
+    uint32_t lanes = 0;
+    for (uint32_t r = 0; r < w.crt; ++r) {
+        for (uint32_t j = 0; j < w.cw; ++j) {
+            const uint32_t e = get_common_arg_val<uint32_t>(st_dtbl + (w.row_start + r) * Wlt + w.w_start + j);
+            if ((e & 0xFFFF) < st_dlim) {
+                const uint32_t xy = get_common_arg_val<uint32_t>(CRT_PORT_NOC + st_L + (e >> 16));
+                noc_async_write(
+                    blk + (r * w.cw + j) * out_page_bytes,
+                    get_noc_addr(xy & 0xFFFF, xy >> 16, chunks + (e & 0xFFFF) * out_page_bytes),
+                    out_page_bytes);
+                lanes |= 1u << (e >> 16);
+            }
+        }
+    }
+    noc_async_write_barrier();
+    inc_direct(lanes, 1, 2);
+    noc_async_atomic_barrier();
+}
+
 inline void stage_dist_block(const WorkerId& w, uint32_t p) {
     const uint32_t blk = get_read_ptr(cb_out_block);
     const uint32_t stage = get_write_ptr(cb_stage);  // same address on every core (unused if every page is direct)
     [[maybe_unused]] const uint32_t chunks = get_write_ptr(cb_port_chunks);  // same address on every core
     uint32_t direct_lanes = 0;                                               // lanes I wrote direct pages to
+    constexpr uint32_t d_end = st_dsplit ? 1u : 2u;  // the directions whose copies this writer writes
+    if constexpr (st_dsplit) {
+        // hand the bwd copies to the reader (NoC0) as soon as the block is packed
+        cb_wait_front(cb_out_block, w.crt * w.cw);
+        noc_semaphore_inc(get_noc_addr(get_semaphore(sem_out_local)), 1);
+    }
     for (uint32_t r = 0; r < w.crt; ++r) {
         for (uint32_t j = 0; j < w.cw; ++j) {
             if constexpr (st_direct) {
-                // a page of a direct packet: into its slot of both lane ports' cb_port_chunks
+                // a page of a direct packet: into its slot of the lane ports' cb_port_chunks
                 const uint32_t e = get_common_arg_val<uint32_t>(st_dtbl + (w.row_start + r) * Wlt + w.w_start + j);
                 if ((e & 0xFFFF) < st_dlim) {
                     const uint32_t t = r * w.cw + j;
                     const uint32_t dst_l1 = chunks + (e & 0xFFFF) * out_page_bytes;
                     cb_wait_front(cb_out_block, t + 1);
-                    for (uint32_t d = 0; d < 2; ++d) {
+                    for (uint32_t d = 0; d < d_end; ++d) {
                         const uint32_t xy = get_common_arg_val<uint32_t>(CRT_PORT_NOC + d * st_L + (e >> 16));
                         noc_async_write(
                             blk + t * out_page_bytes, get_noc_addr(xy & 0xFFFF, xy >> 16, dst_l1), out_page_bytes);
@@ -293,14 +341,8 @@ inline void stage_dist_block(const WorkerId& w, uint32_t p) {
     }
     AGRN_ZONE("wr_stage_inc");
     if constexpr (st_direct) {
-        // the direct packets first: one increment per lane I wrote to, on both of its ports (program semaphore)
-        const uint32_t sem = get_semaphore(sem_direct);
-        for (uint32_t i = 0; i < 2 * st_L; ++i) {
-            if ((direct_lanes >> (i % st_L)) & 1u) {
-                const uint32_t x = get_common_arg_val<uint32_t>(CRT_PORT_NOC + i);
-                noc_semaphore_inc(get_noc_addr(x & 0xFFFF, x >> 16, sem), 1);
-            }
-        }
+        // the direct packets first: one increment per lane I wrote to, on its ports (program semaphore)
+        inc_direct(direct_lanes, 0, d_end);
     }
     for (uint32_t i = 0; i < (st_all_direct ? 0u : 2 * st_L); ++i) {
         const uint32_t x = get_common_arg_val<uint32_t>(CRT_PORT_NOC + i);

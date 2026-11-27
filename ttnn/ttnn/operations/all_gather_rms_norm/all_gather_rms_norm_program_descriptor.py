@@ -92,6 +92,7 @@ SEM_STATS_DONE = 5
 SEM_PRE = 6  # row owner: one inc per member (its records of my rows landed in my pre table)
 SEM_FINAL = 7  # member: one inc per row owner (its final records landed in my final table)
 SEM_DIRECT = 8  # port: one inc per worker with direct own pages in my lane (direct own-entry staging)
+SEM_OUT_LOCAL = 9  # worker: its writer tells its reader the normalized block is packed (direct split over NoCs)
 
 RECORD_BYTES = 128
 TILE = 32
@@ -158,12 +159,14 @@ STAGE_DIRECT_MAX_PAGES = 64  # common-arg table size cap (one arg per own-slot p
 # target (640x32 LN, 3 own packets on one lane): all 23.80 us vs 1 packet 24.13, 2 packets 24.07 — the staged rest
 # still needs every worker + a port read before its packet, so a direct prefix does not pay; kept as a live knob.
 STAGE_DIRECT_PACKETS = 0
+# 1: the bwd ports' direct copies go over NoC0 from the worker's reader, the fwd ports' over NoC1 from its writer
+STAGE_DIRECT_SPLIT_NOC = 1
 # Interleaved destinations with more banks than this (L1 interleaved: ~one per core) walk row-major, one page per run,
 # instead of bank-major (Refinement 5). AGRN_L1I_BANK_WALK_MAX_NB=1000 forces the bank-major walk (perf A/B).
 L1I_BANK_WALK_MAX_NB = 16
 STAGE_MAX_LANES = 4
 STAGE_MAX_NB = 16
-STAGE_CT = 7 + STAGE_MAX_LANES + STAGE_MAX_NB + 10  # agrn_worker_args.hpp stage block (+ own_pull, direct)
+STAGE_CT = 7 + STAGE_MAX_LANES + STAGE_MAX_NB + 11  # agrn_worker_args.hpp stage block (+ own_pull, direct)
 NOC_READER = ttnn.NOC.RISCV_0_default  # NoC0 (fabric_all_gather's convention)
 NOC_WRITER = ttnn.NOC.RISCV_1_default  # NoC1
 
@@ -1212,10 +1215,11 @@ def create_mesh_program_descriptor(
                 0,  # common-arg index of the direct table (patched below)
                 n_direct * run_pages,  # port-CB pages of the direct packets (a page below it goes direct)
                 int(st_all_direct),  # every own page is direct: no chunk homes, no readiness counter
+                int(st_direct and bool(_knob("STAGE_DIRECT_SPLIT_NOC", STAGE_DIRECT_SPLIT_NOC))),
             ]
         )
-        ST_TBL_CT = len(worker_ct) - 7
-        ST_DTBL_CT = len(worker_ct) - 3
+        ST_TBL_CT = len(worker_ct) - 8
+        ST_DTBL_CT = len(worker_ct) - 4
         assert len(worker_ct) == len(worker_ct_base) + STAGE_CT
         port_ct = list(port_ct_base)
         port_ct[28] = int(sp is not None)
@@ -1267,6 +1271,7 @@ def create_mesh_program_descriptor(
                 SEM_PRE,
                 SEM_FINAL,
                 SEM_DIRECT,
+                SEM_OUT_LOCAL,
             )
         ]
 

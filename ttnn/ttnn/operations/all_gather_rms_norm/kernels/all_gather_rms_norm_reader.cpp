@@ -400,4 +400,8 @@ void kernel_main() {
             }
         }
     }
+    if constexpr (st_dsplit) {
+        AGRN_ZONE("rd_direct_bwd");
+        stage_direct_bwd(w);  // direct own-entry staging: the bwd ports' copies over NoC0
+    }
 }
