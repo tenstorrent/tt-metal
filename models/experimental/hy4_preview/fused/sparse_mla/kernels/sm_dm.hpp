@@ -105,6 +105,27 @@ template <uint32_t USERS, typename Accessor>
 inline __attribute__((always_inline)) void read_counts(const Accessor& sel, uint32_t scratch_cb, uint32_t* counts) {
     cb_reserve_back(scratch_cb, 1);
     volatile tt_l1_ptr uint32_t* hdr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(scratch_cb));
+#if defined(SM_FWD_COUNTS) && defined(SM_FWD_TAKE)
+    // SM_FWD_COUNTS (op.py SparseMla(fwd_counts=) / HY4_SM_FWD_COUNTS=1; the define's value: the L1 address, the same
+    // on every reader and attention core, of a persistent page of 16 words): an attention core's kernels do not
+    // read the count row from DRAM (two kernels on each of 64 cores asking one DRAM page at the program's start
+    // are served one after the other: the last of them had its counts 10 to 18 us after its start, and the K sender
+    // waits for every receiver's reservation, which follows the counts). The first K sender of the S-block
+    // (sm_mcast.cpp) has its own DRAM read's counts, as clamped and masked, in words 0..7 of its page and writes them
+    // with words 8 and 9 = 1 in ONE multicast write to the block's 8 attention cores; a kernel there (SM_FWD_TAKE: 8
+    // the io kernel, 9 the K receiver) waits (bounded) for its word, takes the counts and zeroes its word for the
+    // next launch. If the word never comes the kernel reads the count row itself, as without the define.
+    {
+        volatile tt_l1_ptr uint32_t* page = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(SM_FWD_COUNTS);
+        if (wait_min_bounded(page + SM_FWD_TAKE, 1)) {
+            for (uint32_t u = 0; u < USERS; ++u) {
+                counts[u] = page[u];
+            }
+            page[SM_FWD_TAKE] = 0;
+            return;
+        }
+    }
+#endif
 #ifdef SM_RANGES
     (void)sel;
     read_ranges<USERS>(reinterpret_cast<uint32_t>(hdr), counts, nullptr);

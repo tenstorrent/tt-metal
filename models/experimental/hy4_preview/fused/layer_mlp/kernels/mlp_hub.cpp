@@ -64,8 +64,9 @@ void kernel_main() {
     // (MlpLayer(hub_early=True)) the MoE hub's bias copy and status clear while x is on its way
     hy4_moe_hub_early();
 #endif
-    if (hy4l::wait_word(hy4l::W_X, 1, hy4l::ST_X)) {
-        hy4l::take_word(hy4l::W_X, 1);
+    // (HY4L_X_PARTS: 1, or 2 when the broadcast comes as two ops over the fabric's two links)
+    if (hy4l::wait_word(hy4l::W_X, HY4L_X_PARTS, hy4l::ST_X)) {
+        hy4l::take_word(hy4l::W_X, HY4L_X_PARTS);
     }
     hy4l::stamp(1);
     HY4_MARK(2, 0x1001);  // x arrived (or the wait ran out): the MoE hub's part

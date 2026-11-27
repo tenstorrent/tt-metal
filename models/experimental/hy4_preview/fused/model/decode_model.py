@@ -968,6 +968,16 @@ class DecodeModel:
         assert self.mtp and self.steps == 0 and self.programs is None and self.draft_passes == 0
         assert self.mtp_state.sel is None and 0 <= int(steps) <= len(block.step_projs), steps
         self.draft_block = block
+        # the block input's status words are a range of the MoE hub core's arena copy and must be at rest between
+        # programs; with the second fabric link (fused/layer_attn AttnLayer(link2=)) the attention's P2 stages its
+        # second sender's ops in ranges of the same core's copy
+        from models.experimental.hy4_preview.fused.layer_attn import program as attn_program
+
+        if tuple(self.st.hub) == attn_program.SENDER2:
+            lo, hi = block.status_offset, block.status_offset + block.status_bytes
+            for attn in (self.st.a, self.st.a16):
+                for off, n in [] if attn is None else attn.s2_ranges():
+                    assert hi <= off or off + n <= lo, f"the block input's status words {lo, hi} under P2's staging {off, n}"
         self.draft_ranges = bool(ranges)
         self.draft_chain = chain or ("rows" if self.draft_ranges else "last")
         assert self.draft_chain in ("rows", "last") and (self.draft_chain == "last" or self.draft_ranges), chain

@@ -167,6 +167,15 @@ class NormOut:
     block: int = None
     blocks: int = 1
     gather_core: int = 0
+    # The broadcast over the fabric's two links (fused/layer_common Transport.set_x_plane2; not with row blocks):
+    # the cores from ``split`` on write their shards to ``staging2 + (k - split) * shard bytes`` on the SECOND sender
+    # core ``sender2`` (NoC x | y << 16), and site core 0 also adds ``ready_bit2`` to the word at ``ready2`` there
+    # (kernels/ihc_site.cpp HY4_IHC_READY2). sender2 = 0: one sender, as above.
+    sender2: int = 0
+    staging2: int = 0
+    ready2: int = 0
+    ready_bit2: int = 0
+    split: int = 0
 
 
 def site_cores(num_cores: int, origin=(0, 0), per_row: int = 8):
@@ -679,12 +688,16 @@ class IhcSite:
         if blocked:  # (row blocks: the staging holds [8 * blocks, 32] tiles; two more arguments)
             assert norm_out.blocks == 2 and 0 <= norm_out.block < norm_out.blocks, (norm_out.block, norm_out.blocks)
             shard *= norm_out.blocks
+        ready2 = norm_out is not None and do_pre and bool(norm_out.sender2)
+        if ready2:
+            assert not blocked and 0 < norm_out.split < K, "two sender cores: the 8-row form, a split inside the site"
+        second = lambda k: ready2 and k >= norm_out.split
         norm_args = lambda k: (
             []
             if norm_out is None or not do_pre
             else [
-                norm_out.sender,
-                norm_out.staging + k * shard,
+                norm_out.sender2 if second(k) else norm_out.sender,
+                norm_out.staging2 + (k - norm_out.split) * shard if second(k) else norm_out.staging + k * shard,
                 norm_out.ready,
                 norm_out.ready_bit,
                 norm_out.gather,
@@ -692,6 +705,8 @@ class IhcSite:
                 norm_out.stamps,
             ]
             + ([norm_out.gather_core, K * norm_out.blocks] if blocked else [])
+            # (site core 0 makes both ops ready: split > 0, so its own sender is the first)
+            + ([norm_out.sender2, norm_out.ready2, norm_out.ready_bit2] if ready2 else [])
         )
         per_core = PerCoreRuntimeArgsDescriptor(
             ncrisc_args=[
@@ -722,6 +737,9 @@ class IhcSite:
             trisc_compute_config=config,
             per_core_runtime_args_descriptor=per_core,
             defines=([("HY4_IHC_ROW_BLOCK", str(norm_out.block))] if blocked else [])
+            + ([("HY4_IHC_READY2", "1")] if ready2 else [])
+            # (the compute part built for size: kernels/ihc_site.cpp; read when the program is built)
+            + ([("HY4_IHC_OPT_SIZE", os.environ.get("HY4_IHC_OPT_SIZE", os.environ.get("HY4_OPT_SIZE")))] if os.environ.get("HY4_IHC_OPT_SIZE", os.environ.get("HY4_OPT_SIZE")) else [])
             + ([("HY4_IHC_FETCH_STAMPS", f"{int(self.fetch_stamps)}u")] if self.fetch_stamps is not None else []),
         )
         semaphores = [
