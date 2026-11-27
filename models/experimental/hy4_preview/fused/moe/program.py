@@ -104,6 +104,7 @@ import torch
 
 import ttnn
 
+from .place_rows import bank_rows
 from .layout import (
     BANKS,
     BFP4_TILE_BYTES,
@@ -118,6 +119,10 @@ from .layout import (
 )
 
 KERNEL_DIR = Path(__file__).parent / "kernels"
+# HY4_MOE_PLACE=route: place_rect's "route" rule for every rectangular placement built in this process (off by
+# default: the placement as it was). Which cores stream from which bank changes, nothing in the kernels.
+PLACE_ROUTE = os.environ.get("HY4_MOE_PLACE", "rect") == "route"
+assert os.environ.get("HY4_MOE_PLACE", "rect") in ("rect", "route"), os.environ.get("HY4_MOE_PLACE")
 MOCK = bool(os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH"))  # the mock Galaxy compiles and checks, runs nothing
 # State on 2026-11-19: the program runs on the board, one chip at a time (tensor-parallel shares of 1/32 and 1/8,
 # whole experts, with and without the router; checkpoint layers 1 to 5, logs mk5_real_3 and mk5_real_4). Its first
@@ -279,7 +284,7 @@ def place(device, per_bank, banks=None, mode="side", split=None):
     return Placement((grid.x, grid.y), readers, spare, noc)
 
 
-def place_rect(device, gate_up_cols=3, down_cols=2, rows_per_bank=2):
+def place_rect(device, gate_up_cols=3, down_cols=2, rows_per_bank=2, route=None):
     """Bank-local AND rectangular: launching a program costs time per core range of every kernel group (53.8 us for
     this program with the readers nearest their banks in about 29 ranges, 9.8 us with every role as whole rows: log
     mk5_board_9), so every role is a few rectangles here.
@@ -290,7 +295,15 @@ def place_rect(device, gate_up_cols=3, down_cols=2, rows_per_bank=2):
     rows below it (NOC0 carries a read east along the endpoint's row, then south; the last bank of a side wraps to
     the first free rows). Rows of a side that no bank owns hold idle cores: they run their role's kernels with an
     empty work list, which costs nothing but keeps the role one rectangle. The hub, the finishers and the router
-    cores are columns of the first side's unused columns."""
+    cores are columns of the first side's unused columns.
+
+    route (default: the environment's HY4_MOE_PLACE == "route"; off): a bank that has its endpoint's row to itself
+    takes that row on BOTH sides instead of two rows of its own side (place_rows.py): all of its cores are then
+    downstream of its endpoint on its own row, none behind a turn into a column. The roles' columns, and with them
+    every kernel's core ranges, are the same; which bank a core streams from and which rows are idle differ (the
+    first side's idle rows stay idle)."""
+    if route is None:
+        route = PLACE_ROUTE
     grid = device.compute_with_storage_grid_size()
     anchors = bank_anchors(device)
     noc = {
@@ -301,31 +314,23 @@ def place_rect(device, gate_up_cols=3, down_cols=2, rows_per_bank=2):
     assert xs == [x for x in range(xs[0], xs[-1] + 1) if x not in (8, 9)], f"worker columns are not a NOC box: {xs}"
     assert ys == list(range(ys[0], ys[0] + grid.y)), f"worker rows are not a NOC box: {ys}"
     side_cols = sorted({a.x for a in anchors})
+    half, idle_rows = bank_rows([(a.x, a.y) for a in anchors], grid.x, grid.y, rows_per_bank, route=bool(route))
     readers, idle_g, idle_d, free_cols = {}, [], [], {}
+    g_cols, d_cols = {}, {}
     for i, x0 in enumerate(side_cols):
         x1 = side_cols[i + 1] if i + 1 < len(side_cols) else grid.x
         assert x1 - x0 >= gate_up_cols + down_cols, f"side at column {x0} has {x1 - x0} columns"
-        g_cols = list(range(x0, x0 + gate_up_cols))
-        d_cols = list(range(x0 + gate_up_cols, x0 + gate_up_cols + down_cols))
+        g_cols[x0] = list(range(x0, x0 + gate_up_cols))
+        d_cols[x0] = list(range(x0 + gate_up_cols, x0 + gate_up_cols + down_cols))
         free_cols[x0] = list(range(x0 + gate_up_cols + down_cols, x1))
-        mine = sorted((b for b in range(len(anchors)) if anchors[b].x == x0), key=lambda b: anchors[b].y)
-        assert len(mine) * rows_per_bank <= grid.y
-        taken = {anchors[b].y for b in mine}
-        rows = {b: [anchors[b].y] for b in mine}
-        for b in mine:  # the next free rows below the endpoint's row, wrapping
-            y = anchors[b].y
-            while len(rows[b]) < rows_per_bank:
-                y = (y + 1) % grid.y
-                if y not in taken:
-                    taken.add(y)
-                    rows[b].append(y)
-        for b in mine:
-            g = [ttnn.CoreCoord(x, y) for y in rows[b] for x in g_cols]
-            d = [ttnn.CoreCoord(x, y) for y in rows[b] for x in d_cols]
-            readers[b] = g + d
-        idle_rows = [y for y in range(grid.y) if y not in taken]
-        idle_g += [ttnn.CoreCoord(x, y) for y in idle_rows for x in g_cols]
-        idle_d += [ttnn.CoreCoord(x, y) for y in idle_rows for x in d_cols]
+        assert len([b for b in range(len(anchors)) if anchors[b].x == x0]) * rows_per_bank <= grid.y
+    for b in range(len(anchors)):  # a bank's half rows (side, row), nearest first: gate|up cores, then down cores
+        g = [ttnn.CoreCoord(x, y) for sx, y in half[b] for x in g_cols[sx]]
+        d = [ttnn.CoreCoord(x, y) for sx, y in half[b] for x in d_cols[sx]]
+        readers[b] = g + d
+    for x0 in side_cols:
+        idle_g += [ttnn.CoreCoord(x, y) for y in idle_rows[x0] for x in g_cols[x0]]
+        idle_d += [ttnn.CoreCoord(x, y) for y in idle_rows[x0] for x in d_cols[x0]]
     free = free_cols[side_cols[0]]
     assert len(free) >= 2, "the hub, the finishers and the router cores need two free columns on the first side"
     hub = ttnn.CoreCoord(free[0], grid.y - 1)
