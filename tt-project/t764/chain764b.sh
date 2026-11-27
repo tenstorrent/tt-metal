@@ -24,7 +24,7 @@ device_fault_after() {
   return 1
 }
 for m in ${CHAIN_MODES:-243-A 243-B 158-A}; do
-  f=${m%-*}; ok=0; out=$(ls -d $R/out_${TR}_f${f}_sweep_* 2>/dev/null | head -1)
+  f=${m%-*}; ok=0;
   sed "s/@TREE@/$TR/" $D/spec-sweep-$m.tmpl > $D/spec-sweep-$m.txt
   for t in 1; do
     if chain_job ${CHAIN_ROUND:+$CHAIN_ROUND.}sweep-$m.$t $SUB "$D/spec-sweep-$m.txt"; then ok=1; fi

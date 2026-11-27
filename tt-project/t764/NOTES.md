@@ -82,11 +82,20 @@ Read with `python3 tt-project/t777/analyze.py rows` (task #777 continues #764).
 |---|---|---|---|---|
 | before (ltx-rt 1f6fc2948dfa + hookup), job 688 | dense LoFi | 1042, 1049 | 9.66, 9.70 | 12.19 |
 | before, job 688 | Sol | 908, 910 | 8.50, 8.53 | sparse 10.42 (p10 10.0, p90 10.7) + pre-pass 1.48 |
-| after, AFTER158_JOB | dense LoFi | AFTER158_DENSE | | |
-| after, AFTER158_JOB | Sol | AFTER158_SOL | | |
+| after (+ #66708, #66767 kernel part, #65585), job 690 | dense LoFi | 1043, 1049 | 9.62, 9.66 | 12.23 |
+| after, job 690 | Sol | 762, 763 | 7.36, 7.47 | sparse 7.59 (p10 7.1, p90 8.3) + pre-pass 1.15 |
 
 - Before: Sol is 1.15x per step (1046 -> 909 ms) and 1.14x e2e (9.68 -> 8.52 s). At 6 s the old tree already gains,
   unlike 10 s (1.06x): the op is shorter (12.2 ms dense), so the overloaded core costs less in absolute terms.
+- After: Sol is 1.37x per step (1046 -> 762 ms) and 1.30x e2e (9.64 -> 7.41 s). The saving is 284 ms/step, about
+  5.7 ms per layer. Load balancing takes the sparse op from 10.4 to 7.6 ms per call (dense 12.2 ms).
+- Both lengths, after tree: 6 s 1.37x per step / 1.30x e2e, 10 s 1.33x / 1.29x. By the traced ms/step, Sol with its
+  pre-pass costs about 6.5 ms per layer at 6 s (dense 12.2, ratio 0.53, density 0.22-0.25) and about 14.6 ms at 10 s
+  (dense 24, ratio 0.61, density 0.20-0.23), so at neither length does the cost follow density yet.
+- e2e stage split at 6 s, Sol after (7.41 s): preamble 0.1 + first step 0.8 + 7 steady steps 5.3 + VAE decode
+  0.86-0.88 + about 0.3 other. Dense (9.64 s): 0.1 + 1.0 + 7.3 + 0.85 + about 0.35.
+- Output: dense md5 a38d0b828c08289b1323836d82cedb4c in both trees (identical); Sol before cecb5889641f2228f1a7ab2ea2f76b35,
+  Sol after 7412b94bab88258314c074b296001253. The Sol after still at 3 s is a clean fox-in-snow frame (no verdict: #772).
 - Mask at tau 1.0, 6 s (10 dumps): density 0.216-0.248, 96 blocks per shard, 9 sink blocks, per-core max/mean 3.06-3.47,
   per-SP-device max/mean 1.24-1.30, row 0 is 0.970 dense.
 
