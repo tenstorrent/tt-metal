@@ -119,11 +119,34 @@ if PROF:
     P.REPS = 3
 
 
+EAGER = {}
+
+
+def traced_ms(mesh, fn):
+    """P.traced_ms; outside profile runs the same call is then timed eagerly too (one sync per call, as #777's
+    pipeline per-call numbers are), into EAGER."""
+    EAGER.clear()
+    times = P.traced_ms(mesh, fn)
+    if not PROF:
+        try:
+            eager = []
+            for _ in range(P.REPS):
+                t0 = time.perf_counter()
+                out = fn()
+                ttnn.synchronize_device(mesh)
+                eager.append((time.perf_counter() - t0) * 1e3)
+                P._free(out)
+            EAGER.update(eager_op_ms=statistics.median(eager), eager_all_ms=eager)
+        except Exception as e:  # the traced result above still counts
+            EAGER["eager_err"] = repr(e)[:200]
+    return times
+
+
 def timed(bench, name):
     rt, mesh = bench.rt, bench.rt.mesh_device
     if name == "dense-hifi":
         case = bench.shape(ROWS, LOGICAL_N)
-        return P.traced_ms(mesh, bench.dense()), {}
+        return traced_ms(mesh, bench.dense()), {}
     if name == "dense":  # main's dense ring op takes one dtype: bf16 Q, K and V with LoFi matmuls
         case = bench.shape(ROWS, LOGICAL_N)
         q, k, v = bench.tensors
@@ -155,10 +178,10 @@ def timed(bench, name):
             rt.worker_sub_device_id,
             rt.ccl_column,
         )
-        return P.traced_ms(mesh, fn), {"chunks": [qc, kc]}
+        return traced_ms(mesh, fn), {"chunks": [qc, kc]}
     if name == "gather":
         bench.shape(ROWS, LOGICAL_N, lofi=True)
-        return P.traced_ms(mesh, bench.gather()), {}
+        return traced_ms(mesh, bench.gather()), {}
     global K_CHUNK
     mode, mask_name = name.split(":", 1)
     mode, _, k = mode.partition("@")
@@ -171,7 +194,7 @@ def timed(bench, name):
     t_mask = case._upload(mask, case.dims(0, 1), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
     del mask
     try:
-        return P.traced_ms(mesh, bench.sparse(t_mask, K_CHUNK, mode == "sparse")), info
+        return traced_ms(mesh, bench.sparse(t_mask, K_CHUNK, mode == "sparse")), info
     finally:
         ttnn.deallocate(t_mask)
 
@@ -197,7 +220,7 @@ def test_t767_profile(runtime):
                 ttnn.ReadDeviceProfiler(bench.rt.mesh_device)
                 with open(os.path.join(OUT, "prof_order.jsonl"), "a") as f:
                     f.write(json.dumps({"case": key, "runs": P.REPS + 2}) + "\n")
-            rec = {"case": key, "rows": ROWS, "op_ms": statistics.median(times), "all_ms": times, **info}
+            rec = {"case": key, "rows": ROWS, "op_ms": statistics.median(times), "all_ms": times, **EAGER, **info}
             rec["wall_s"] = round(time.time() - t0, 1)
             logger.info(f"[t767] {json.dumps(rec)}")
             with open(path, "a") as f:
