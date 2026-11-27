@@ -1,0 +1,56 @@
+# t807: the 10Eros-Max card's sparsity arms beside dense and d1 (o130, user msg 1075)
+
+No product code lands from this task (`no_push`). Everything here is drivers, measurements and notes.
+
+## Where things are
+
+- Code: `tt-project/worktrees/t807` at `COMMIT.t807` (60a701ca, the code #772 runs); binaries from `worktrees/t772`.
+- Data: `/home/smarton/fasth3/data/t807/` (`out/<ckpt>/<model>_f<frames>/<arm>/`; job logs in `out/<ckpt>/batch/`).
+  blx04 change #6403 records it and the worktree.
+- v1.0 file: `/home/sulphur/models/v1/v1t.safetensors`, 40,222,982,712 bytes, sha256
+  `204b9a5de0284e15f9c539a67bb82cf8cd39a8050041d0c859aae7cfbbdb476b` (own sha256sum; equals sulphur's SHA256SUMS
+  line and the public `10Eros_Max_8stepTurbo_v1.0_hybrid.safetensors`). Read in place, never copied.
+  Converted weights: a reflink copy of sulphur's cache leaf under `dit_cache/minimax-h3/`.
+- Sulphur's note fa7db2a59cf39a2f (which file it serves): `ttp note --status fa7db2a59cf39a2f`.
+- beta7 dense and d1 (seeds 0, 1; 8 and 4 forwards): #772's clips, linked under `out/b7/` (not rerun).
+
+## Arms (driver `test_t807_drive.py`)
+
+| arm | H3_SOL_TAU | dense steps (8 fwd / 4 fwd) | dense layers | what it is |
+|---|---|---|---|---|
+| dense | - | - | - | Sol off, as sulphur serves |
+| d1 | 1.0 | 1 / 1 | 2 | this project's schedule |
+| card13 | 1.13 | 2 / 1 | 0 | card: "13% SLA sparsity on all blocks with start at 0.2" |
+| card10 | 1.28 | 2 / 1 | 0 | card: "10% VSA sparsity on all blocks with start at 0.2" |
+| wf10 | 1.28 | 0 / 0 | 2 | tau 1.28 from the first step, 2 dense layers |
+| p@T | T | 2 / 1 | 0 | probe: cold gen only, measures the share of key blocks kept |
+| c@T | T | 2 / 1 | 0 | card schedule at the tau `fit807.py` finds for 13% or 10% kept |
+
+The share kept is read from the block masks in each Sol arm's cold (eager) gen: every 5th pre-pass call, the 8 SP
+devices of TP rank 0 (#764's method).
+
+## Chain (`chain807.sh`, detached as `chain807`)
+
+Lines in order: `v1` (6 s, all arms and probes, 8 and 4 forwards, seeds 0-4) -> `fit807.py` -> `hit` (c@T arms, only
+where card13 or card10 is more than 3 points off 13% or 10%) -> `eval807.py --ckpt v1 --pick 4` (writes `eval-v1.md`,
+`eval-v1.done`) -> `p10` (10 s, 8 forwards, seed 0, dense and the picked arms, 3 reps alternating) -> `b7` (beta7, 6 s,
+card13, card10, wf10, seeds 0-1) -> `eval807.py --stills` (`eval-final.md`). Results per job: `chain807.results`;
+end marker `chain807.done` (0 = all ok). A failed line stops the chain. Relaunch unchanged after a reboot.
+
+Job count planned: about 7 broker jobs (v1 3, hit 1, p10 2, b7 1), each at most 600 s; at most 8.
+
+## Read-out
+
+`eval807.py` (from #772's eval772.py): PSNR and PCC against the dense clip of the same seed and checkpoint, audio
+cosine, mean and minimum of the seeds; gate PSNR >= 23 dB and audio cosine >= 0.88. Later-step ms = median of the
+steps after the arm's dense steps. Whole clip = to_step1 + later steps + after_denoise (residue printed).
+
+Caveat for the 10 s row (#794): at 243 frames with Sol on, this tree's output is not repeatable gen to gen (the fix
+is #794's, not in 60a701ca). The 10 s row is a timing row; its quality numbers are not a verdict.
+
+## Next step at a wake
+
+1. `cat tt-project/t807/chain807.results`; `cat tt-project/t807/eval-v1.md` once `eval-v1.done` exists.
+2. For each arm that misses PSNR: partial VBench on the 5 seeds against dense (t707 tooling) and the contact sheet
+   (`eval807.py --ckpt v1 --stills`, sheets under `out/v1/stills/`).
+3. After `chain807.done`: `eval-final.md`, then the report (result.json `message`) and `ttp obligation receipt o130`.
