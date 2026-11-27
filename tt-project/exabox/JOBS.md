@@ -119,3 +119,4 @@ do not edit by hand. Times are America/Los_Angeles. Every job is one whole node,
 | 241679 | bh-glx-120-a06u08 | bh_wan_machines | cpu | never started | - | PENDING exit=0:0 | t828 scoring 48 clips |
 | 241680 | bh-glx-120-a07u02 | bh_wan_machines | cpu | never started | - | PENDING exit=0:0 | t828 scoring 20 clips |
 | 241681 | bh-glx-120-a06u08 | bh_wan_machines | device | never started | - | PENDING exit=0:0 | t840 sparse ring call profile |
+| 241682 | bh-glx-120-a07u02 | bh_wan_machines | device | never started | - | PENDING exit=0:0 | t832 low-res first steps, standard MiniMax H3 49 forwards, 158 frames, dense: default against k=24 at 896x512, seeds 0 and 1 |
