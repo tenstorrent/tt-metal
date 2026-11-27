@@ -10,7 +10,7 @@ No flag: the reuse is on by default, and the output does not change.
 
 ### Merge with main
 
-Head `b036723744fa` merges main at `4212b8a95a88`. Main had added the VSA path for Fast H3 (#66767) and the residency manager (#66950). One file conflicted, `pipeline_minimax_h3.py`, in four places. The resolution keeps main's structure and puts the reuse back around it:
+Head `80b3cbcb1f3e` merges main at `4212b8a95a88`. Main had added the VSA path for Fast H3 (#66767) and the residency manager (#66950). One file conflicted, `pipeline_minimax_h3.py`, in four places. The resolution keeps main's structure and puts the reuse back around it:
 
 - `_BucketState` keeps both sides' fields: this PR's shape key and tile-row flag, and main's VSA pre-pass.
 - The VSA pre-pass still updates on every request, as on main. It is not part of the reuse.
