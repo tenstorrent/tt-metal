@@ -1,6 +1,6 @@
 # t800: exabox weight caches, the first 6 s clip, the batched-job recipe
 
-State at 03:50 PST 2026-11-27 (exabox clocks and this host's `date` are UTC = PST + 8 h). Run 3034.
+State at 04:45 PST 2026-11-27 (exabox clocks and this host's `date` are UTC = PST + 8 h). Run 3070.
 
 ## Done
 
@@ -16,8 +16,11 @@ State at 03:50 PST 2026-11-27 (exabox clocks and this host's `date` are UTC = PS
   a38d0b828c08289b1323836d82cedb4c, equal to blx04's), still `dense_f158_s0_t3s.png` beside it.
   Rep 1 reconciled: text encode 0.230 + denoise 9.291 (preamble 0.1 + first step 1.1 + 7 x 1.149 = 8.04, residue
   about 0.05) + decode and audio tail 0.964 (VAE 0.88) = 10.485 s. Exabox is 9% slower per step; the attention
-  op itself is 9.7% slower (13.35 against 12.17 ms per call) with the clocks at 1350 MHz all job, so the gap is
-  on the device side and the logs do not show its cause.
+  op itself is 9.7% slower (13.35 against 12.17 ms per call). Corrected 04:40 PST: the clocks were not at
+  1350 MHz all job. The 20 s samples (`aiclk-<job>.txt`) show 32x1350 MHz during load and trace, but
+  1031-1312 MHz (mean 1158-1187) while timed denoise steps ran (job 240095 at 09:15:08Z; job 240600 at
+  11:45:45Z, 11:47:25Z, 11:47:46Z). That is 12-14% under 1350 at the mean: the likely cause of the gap and of
+  the step time rising over a job. Not measured: what lowers the clock, and blx04's clocks under this load.
 - **Recipe:** `tt-project/exabox/EXABOX.md`, "Working recipe": what is warm, where a 10 min job goes (jobs 240095,
   240214, 240196, 240202, 240207, 240206), minutes of device work warm and cold, how to size a batch, what a job
   that keeps exiting 75 spends its time on, builds, commands.
@@ -30,23 +33,29 @@ State at 03:50 PST 2026-11-27 (exabox clocks and this host's `date` are UTC = PS
   builds stay on the two device nodes. Step f (board reset of bh-glx-110-a06u08) was left out: a07u08 and a07u02
   are our two nodes and the limit allows no third.
 
-## Running
+## Results since 03:50 PST
 
-- Run 1: `t800-batch-1127T112650`, job 240600 on bh-glx-120-a07u02 (queued 03:27 PST), tree t764tip with weights
-  and kernels cached: dense 6 s, seeds 0,1,2 x 2 reps, `--repeat 2`. Pass: `RUN_RC=0`, 6 rows, the seed 0 clip's
-  md5 is a38d0b828c08289b1323836d82cedb4c.
-- Run 2: `tt-project/t800/run2.sh` (detached as `t800-run2`, log and rc in `tt-project/state/runs/3034/`) waits
-  for the exabox lock, then submits the new tree t800a (`tt-project/worktrees/t800a`, f5a3c0431f34, build key
-  bb82109aee38) with `--share-build --env FH_SHARE_KERNELS=1`, dense seed 0 x 2 reps, `--repeat 2`. The run name
-  goes to `tt-project/t800/run2.run` (or `FAILED: why`). Pass: no build job, job 1 compiles into
-  `jit/key-bb82109aee38.<node>` (exit 75), job 2 starts with that cache and ends rc 0 with the same md5.
-  The first submit (03:27 PST) was cut by a local timeout; the login node finished that tree sync by itself and
-  left the empty folder `/data/smarton/fasth3/runs/t800-share-1127T112716` (run2.sh removes it).
-
-- 03:42 PST: run 2 is `t800-share-1127T114049`, job 240620 on bh-glx-120-a07u02. Build by copy worked: "t800a now
-  runs the build of t764tip (build key bb82109aee38, copied in 48 s): no build job". Both runs wait in a07u02's
-  queue (4 pending, 1 running at 03:42 PST). Likely end: run 1 about 04:10 PST, run 2 about 05:25 PST (its
-  first job compiles the kernels and exits 75, the repeat queues again); at the latest about 06:30 PST.
+- **Run 1 = job 240600 on bh-glx-120-a07u02, rc 0 after 311 s** (run `t800-batch-1127T112650`, 03:42-03:48 PST):
+  load 29.7 s (4 HIT / 0 MISS), kernel cache 3206 M reused, first generation 160.6 s (encode 24.3, denoise 83.3,
+  tail 53.0), 6 cells: 10.569/1157, 10.661/1170, 10.727/1178, 10.764/1186, 10.829/1194, 10.847 s / 1200 ms per
+  step; median 1182 ms/step, 10.75 s. md5 s0 a38d0b828c08289b1323836d82cedb4c (reference). Data:
+  `/home/smarton/fasth3/data/exabox/t800-batch-1127T112650/`. This is the a07u02 half of the o124 receipt.
+- **Run 2** `t800-share-1127T114049` (tree t800a, `--share-build --env FH_SHARE_KERNELS=1`): build by copy
+  worked (48 s, no build job); job 240620 compiled into the per-key cache (0 M -> 2459 M) and exited 75 after
+  538 s as expected; the repeat job 240666 decides (pass: rc 0, starts with that cache, md5 a38d0b82...).
+- **Four nodes (coordinator update 04:15 PST), commit 27c1f9a89920:** `remote/fh-lib.sh` (`FH_STAGED`,
+  `FH_SPARE`, `fh_cands`, `fh_main`, `FH_MAX_JOBS=4`), `remote/fh-submit.sh` (a staged node only once
+  `$F/nodes/<node>.ok` exists or for a job named `stage-*`; spare and fallback only as node 1 or 2; `auto`
+  takes an idle node, else the least queued; FreeMem pre-check only before our first job on a node),
+  `remote/fh-run.sh` (`FH_STICK`: a repeat stays on its run's node). Stub test of the pick rules passed.
+- **Staging:** `tt-project/t800/stage.sh` (detached as `t800-stage`, log and rc in
+  `tt-project/state/runs/3070/`): per node one batched job (dense 6 s, seed 0 x 2 reps, tree t764tip,
+  `--repeat 3`), pass = RUN_RC=0, 2 rows, reference md5, node healthy in sinfo; then it writes
+  `$F/nodes/<node>.ok`. State: `stage-<node>.run` and `stage-<node>.verdict` here. a09u08 only after a09u02
+  passed. First job on a09u02 (240694) found the node's page cache cold: the transformer's cache load ran
+  over 208 s (30 s on a warm node).
+- **Receipt job for a07u08:** run `t800-b08-1127T123851` (`b08.run`), job 240708, the same batch as run 1,
+  queued 04:39 PST behind 3 jobs. JOBS.md has no rc 0 batched job on a07u08 after 240095 (all rc 75 or failed).
 
 ## Follow-ups for the final hand-off
 
@@ -55,22 +64,20 @@ State at 03:50 PST 2026-11-27 (exabox clocks and this host's `date` are UTC = PS
 - One immutable build per build key that every tree of that key runs from (no copy at all).
 - Whether an open task needs a checkpoint other than 10Eros-Max in the weight cache (t790's job 240189 ended
   rc=3 after 9 s on a07u08: not read here).
-- Exabox is 9% slower per step than blx04 with the clocks at 1350 MHz: cause not in the logs.
+- The chip clocks fall under load on exabox (see above): read blx04's clocks under the same load and the
+  boards' telemetry (temperature, power) during a timed clip.
 - Remove `tt-project/worktrees/t800a` and the exabox tree t800a (ledger #6401) when the test is over.
 
 ## Next step (the wake)
 
-1. `tt-project/t800/probe.sh` passed: run `tt-project/t800/finish.sh` (fetches both runs, prints the rows
-   reconciled, the md5s and the cache lines).
-2. Judge: run 1 rc 0 with 6 rows = the first batched job on a07u02 that ended rc 0 with weights and kernel
-   cache reused (on a07u08 it is job 240095: one load, two timed generations, rc 0; look in JOBS.md for a later
-   one of another task too). Put the per-step and whole-clip numbers and the measured first generation with a
-   warm kernel cache into the `t800-batch` block of EXABOX.md and correct "Sizing a batch" if they differ.
-3. Run 2 passed: say so in EXABOX.md (both options stay opt-in; making them the default is a follow-up). Failed:
-   quote the job's last 20 log lines and first error line, keep the options opt-in and marked untested.
-4. Clean up: `git worktree remove tt-project/worktrees/t800a`; on exabox the tree t800a may stay (ledger).
-   `squeue -u smarton` shows nothing of t800; `tp-commit --check` lists none of ours; ledger entries; receipts
-   for o93 and o124; `done` hand-off with the conclusion paragraph and the timing section below.
+1. Read `stage-*.verdict` and `tt-project/state/runs/3070/t800-stage.{log,rc}`. FAIL: quote the job's last 20
+   log lines and first error line; the node stays out; say so in the hand-off.
+2. `tt-project/t800/finish.sh` (runs 1 and 2); `tt-project/exabox/submit.sh status|fetch $(cat b08.run)`.
+3. Put the results into EXABOX.md (the `t800-run2` line, the node table, "What is warm") and commit with
+   tp-commit. Ledger entry for the `.ok` markers. Receipts for o124 (job 240600 on a07u02, the b08 job on
+   a07u08) and o93.
+4. Clean up: `git worktree remove tt-project/worktrees/t800a`; `squeue -u smarton` shows nothing of t800;
+   `tp-commit --check` lists none of ours; `done` hand-off with the conclusion paragraph and the timing section.
 
 ## Timing section of job 240095, second timed generation (verbatim, log prefix trimmed)
 
