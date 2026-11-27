@@ -7,9 +7,9 @@ by 00:03 PST 11-27 (#778's 239948 rc=75, 239960 rc=1).
 - Step 1 (sources): the Sol-H3 paper (arXiv 2609.35110) does not give the stage-2 start sigma or a re-noise rule;
   NVIDIA's upscaler and translator are not released; the community upscaler (HF LBH-123-AI/Minimax_h3_latent_Upscaler)
   has no loader code we found. Only the interpolation fallback is built: the upscaler arm is not done.
-- Step 2 (CPU): commit 8198dd705f0a on ttp/t789-low-res-first-steps-on-h3-alone-o93-plan, switch
+- Step 2 (CPU): commits 8198dd705f0a and 78921da13bf4 (review fix: the low-res stage always runs dense) on ttp/t789-low-res-first-steps-on-h3-alone-o93-plan, switch
   `MINIMAX_H3_LOWRES_STEPS=k`, off by default. New test file
-  `models/tt_dit/tests/models/minimax_h3/test_lowres_steps_minimax_h3.py`. 212 passed, 1 skipped with the three spec
+  `models/tt_dit/tests/models/minimax_h3/test_lowres_steps_minimax_h3.py`. 213 passed, 1 skipped with the three spec
   files and test_decode_order. On the base files the new test fails at import (`LOWRES_STEPS_ENV`).
   Committed with `SKIP=check-models-do-not-import-tests`: that hook fails on an untouched LTX file of the base
   (`models/tt_dit/tools/diffvae_bench.py:756`).
@@ -17,7 +17,7 @@ by 00:03 PST 11-27 (#778's 239948 rc=75, 239960 rc=1).
 - Scope of the switch: t2va only (no keyframe or reference rows). DenoiseStep events restart their numbering in
   stage 2. Low-res steps run dense (Sol's plan is for the full-size rung).
 
-## Running: chain s1 (launched 00:1x PST 11-27 with `ttp detach chain789`)
+## Running: chain s1 (launched 00:12 PST 11-27 with `ttp detach chain789`)
 `chain789.sh s1.plan`: one preemptable broker job per line, 600 s limit, resumable.
 1. spike: `eros8 158 dense 0|1|2 5` = 10Eros-Max, 6 s, 8 forwards, dense, seeds 0-4, default against k=1 and k=2.
 2. `post`: `post789.sh` (CPU): contact sheets, VBench (5 dims), audio check.
