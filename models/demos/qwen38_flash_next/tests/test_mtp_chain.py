@@ -457,3 +457,21 @@ def test_device_chain_writes_tokens_once_and_reads_once(monkeypatch):
     assert log[3][1:] == ("ids512", "slot2") and log[6][1:] == ("ids1024", "slot3")
     assert log[1][1] == "trace512" and log[4][1] == "trace1024"
     assert chain.reads == 1
+
+
+def test_the_chain_state_is_one_4d_row_block_per_chip(monkeypatch):
+    """_chain_state_host: fp32 [rows, cols, depths, STATE_WIDTH] sharded on (rows, cols), so chip (r, c) holds a 4D
+    [1, 1, depths, STATE_WIDTH] block (the chain trace slices it with 4D begins; a 5D tensor failed on the Galaxy,
+    2026-11-27)."""
+    from models.demos.qwen38_flash_next.tt import model as model_module
+    from models.demos.qwen38_flash_next.tt.decode_pack_device import STATE_WIDTH
+
+    seen = {}
+    monkeypatch.setattr(model_module.ttnn, "ShardTensor2dMesh", lambda mesh, mesh_shape, dims: ("shard", dims))
+    monkeypatch.setattr(
+        model_module.ttnn, "from_torch", lambda t, **kw: seen.update(shape=tuple(t.shape), **kw) or "host"
+    )
+    model = SimpleNamespace(rows=ROWS, cols=COLS, mesh=None)
+    state = torch.zeros(ROWS, COLS, 3, STATE_WIDTH)
+    assert Qwen38FlashNextModel._chain_state_host(model, state) == "host"
+    assert seen["shape"] == (ROWS, COLS, 3, STATE_WIDTH) and seen["mesh_mapper"] == ("shard", (0, 1))

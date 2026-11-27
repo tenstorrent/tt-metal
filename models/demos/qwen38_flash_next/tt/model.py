@@ -767,7 +767,7 @@ class Qwen38FlashNextModel:
         """fp32 [rows, cols, depths, STATE_WIDTH] -> the host tensor of the chain state (chip (r, c): [1, 1, depths,
         STATE_WIDTH] fp32 ROW_MAJOR)."""
         return ttnn.from_torch(
-            state[:, :, None].contiguous(),
+            state.contiguous(),  # sharded on (rows, cols): chip (r, c) gets [1, 1, depths, STATE_WIDTH]
             dtype=ttnn.float32,
             layout=ttnn.ROW_MAJOR_LAYOUT,
             mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh, mesh_shape=(self.rows, self.cols), dims=(0, 1)),
