@@ -103,6 +103,16 @@ def mean_user_rate(gen, spec, plain_ms_per_token):
     }
 
 
+def differs_until_eos(spec_tokens, plain_tokens, eos_ids):
+    """Where the speculative output leaves the plain greedy one, up to and including each user's first EOS: plain
+    generate repeats the EOS after it, the speculative loop (stop_at_eos=False) keeps decoding, so the tails after the
+    EOS are not comparable -> bool [users, osl]."""
+    differs = spec_tokens != plain_tokens
+    is_eos = torch.isin(plain_tokens, torch.tensor(list(eos_ids), dtype=torch.long))
+    after_eos = (torch.cumsum(is_eos.long(), dim=1) - is_eos.long()) > 0  # positions past the first EOS
+    return differs & ~after_eos
+
+
 def run(gen, a):
     ids = prompts(gen, a)
     out_tokens = a.osl - 1  # the prefill picks the first output token
@@ -129,11 +139,10 @@ def run(gen, a):
             split = gen._verify_traces[k].split_summary(last=spec.decode_steps)
         else:
             split = {"steps": spec.decode_steps, "step_ms": 1e3 * spec.decode_s / max(spec.decode_steps, 1)}
-        same = (spec.tokens == plain.tokens).all(dim=1)
-        # Where each user's output first leaves the plain greedy one (osl: never): a few tokens in points at a bug in
-        # the verify step, dozens in at a near-tie the one-pass step's dense blocks (more rows per call) round
-        # differently.
-        differs = spec.tokens != plain.tokens
+        # Where each user's output first leaves the plain greedy one (osl: never), up to its first EOS: a few tokens in
+        # points at a bug in the verify step, dozens in at a near-tie the one-pass step rounds differently.
+        differs = differs_until_eos(spec.tokens, plain.tokens, gen.eos_token_ids)
+        same = ~differs.any(dim=1)
         first_difference = torch.where(differs.any(dim=1), differs.float().argmax(dim=1), torch.tensor(a.osl))
         ms_per_token = 1e3 * spec.decode_s / out_tokens
         result["spec"][k] = {
@@ -169,7 +178,7 @@ def run(gen, a):
             policy = SpecPolicy(policy_widths(a), cost=cost) if a.policy == "cost" else KByLive(a.policy)
         assert set(policy.widths) <= set(a.k), f"policy widths {policy.widths} not all in --k {a.k}"
         spec = gen.generate_speculative(ids, a.osl, max(a.k), stop_at_eos=False, drafter=a.drafter, policy=policy)
-        same = (spec.tokens == plain.tokens).all(dim=1)
+        same = ~differs_until_eos(spec.tokens, plain.tokens, gen.eos_token_ids).any(dim=1)
         ms_per_token = 1e3 * spec.decode_s / out_tokens
         result["spec"]["policy"] = {
             "policy": a.policy,
