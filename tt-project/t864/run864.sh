@@ -7,7 +7,7 @@
 set -o pipefail
 R=/home/smarton/fasth3/data/t864; D=/home/smarton/fasth3/tt-metal/tt-project/t864
 W=$R/tree; B=/home/smarton/fasth3/tt-metal/tt-project/worktrees/t764
-HEAD_SHA=85dbe8f9fc41360b14773f9342ed0b6c7cfd467b
+HEAD_SHA=1cdb067a3e4a17ae06ea907aace9f70a2475d254
 T0=$(date +%s); END=$((T0 + 570))
 [ "$(cat $W/COMMIT 2>/dev/null)" = $HEAD_SHA ] || { echo "[t864] $W is not a snapshot of $HEAD_SHA"; exit 3; }
 DRV=$W/models/tt_dit/tests/models/minimax_h3/test_t864_drive.py
