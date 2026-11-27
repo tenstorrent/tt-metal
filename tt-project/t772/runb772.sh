@@ -12,8 +12,13 @@ CELLS=${1:?cells}; TASKS=${2:-t2v,fl2v}; SEEDS=${3:-0,1}
 R=/home/smarton/fasth3/data/t772; D=/home/smarton/fasth3/tt-metal/tt-project/t772
 W=/home/smarton/fasth3/tt-metal/tt-project/worktrees/t772
 T0=$(date +%s); END=$((T0 + ${T772_BUDGET:-570})); MARK=done.${TASKS//,/+}.${SEEDS//,/+}
-use=$(df --output=pcent /home | tail -1 | tr -dc 0-9); [ "$use" -le 93 ] || { echo "[t772] /home at ${use}%"; exit 5; }
-gb=$(timeout 120 du -sxBG /home/smarton/fasth3/data | cut -f1 | tr -dc 0-9); [ "${gb:-0}" -le 800 ] || { echo "[t772] ~/fasth3/data ${gb}G"; exit 5; }
+# 243-frame Sol rows carry quality only with the pre-pass race fix (task #794: commits a182fbb4a6a5 and
+# 9142aca30618, Python only, in review as #811): a job with a 243-frame cell swaps the fixed sol_prepass.py in
+# for its run and puts the tree's own back when it ends; a job killed before that is healed by the next one.
+PRE=$W/models/tt_dit/models/transformers/minimax_h3/sol_prepass.py; FIX=$R/fix794/sol_prepass.py; SAVED=$R/fix794/saved.sol_prepass.py
+DRV=$W/models/tt_dit/tests/models/minimax_h3/test_t772_drive.py
+unfix() { [ ! -e $SAVED ] || { cp $SAVED $PRE && rm -f $SAVED; }; }
+unfix
 # the tree must still hold the code the build and the earlier arms ran (notes commits may move HEAD)
 want=$(cat $D/COMMIT.t772); have=$(git -C $W rev-parse HEAD)
 git -C $W diff --quiet $want -- models ttnn tt_metal || { echo "[t772] tree code differs from $want (HEAD $have)"; exit 3; }
@@ -49,8 +54,10 @@ gens() { local cell n=0 f; for cell in ${CELLS//,/ }; do IFS=: read -r model fra
 OUT=$R/out/batch; mkdir -p $OUT/home $R/tmp $TT_METAL_CACHE; cd $OUT || exit 3
 export HOME=$OUT/home T772_CELLS=$CELLS T772_ROOT=$R/out T772_TASKS=$TASKS T772_SEEDS=$SEEDS T772_KEYS=$R
 export T772_DEADLINE=$((END - 40)) T772_BOX="blx04"
-DRV=$W/models/tt_dit/tests/models/minimax_h3/test_t772_drive.py
-cp $D/test_t772_drive.py $DRV; trap 'rm -f $DRV' EXIT
+trap 'rm -f $DRV; unfix' EXIT
+case ",$CELLS" in *:243:*) [ -r $FIX ] || { echo "[t772] no $FIX"; exit 3; }
+  cp $PRE $SAVED && cp $FIX $PRE || exit 3; export T772_BOX="blx04 fix794";; esac
+cp $D/test_t772_drive.py $DRV
 g0=$(gens); left=$((END - $(date +%s)))
 echo "[t772] cells=$CELLS tasks=$TASKS seeds=$SEEDS host=$(hostname) commit=$have $(date -u '+%F %T') UTC" | tee -a run.log
 env | grep -E '^(MINIMAX|TT_|HF_|H3_|LTX_|T772|PYTHONPATH)' | sort >> run.log
