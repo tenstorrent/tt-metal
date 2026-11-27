@@ -171,13 +171,31 @@ def _unfilled(empty):
     return stand_in
 
 
+def _in_the_dry_pass_only(stand_in, real):
+    """`stand_in` while the dry pass runs and `real` at any other time. A reference to a stand-in can outlive the dry
+    pass where _restore does not find it (a closure, a default argument, a partial made by code that ran in the dry
+    pass); it then does what the real function does."""
+
+    def call(*args, **kwargs):
+        return (stand_in if _STATE["dry"] else real)(*args, **kwargs)
+
+    call.real = real
+    return call
+
+
 def _stand_ins():
     """{id(real function): stand-in} for the calls that end a dry body and for random test data."""
     import importlib
 
     import torch
 
-    stand_ins = {id(getattr(torch, name)): _unfilled(getattr(torch, empty)) for name, empty in _UNFILLED.items()}
+    stand_ins = {}
+
+    def stand_in_for(real, stand_in):
+        stand_ins[id(real)] = _in_the_dry_pass_only(stand_in, real)
+
+    for name, empty in _UNFILLED.items():
+        stand_in_for(getattr(torch, name), _unfilled(getattr(torch, empty)))
     for module_name, names in _STOP_AT.items():
         try:
             module = importlib.import_module(module_name)
@@ -185,7 +203,7 @@ def _stand_ins():
             continue
         for name in names.split():
             if hasattr(module, name):
-                stand_ins[id(getattr(module, name))] = _stop_at("stop list")
+                stand_in_for(getattr(module, name), _stop_at("stop list"))
     for module_name, prefixes in _STOP_AT_CHECKS.items():
         try:
             module = importlib.import_module(module_name)
@@ -194,12 +212,12 @@ def _stand_ins():
         for name, value in vars(module).items():
             is_own = callable(value) and getattr(value, "__module__", "") == module.__name__
             if is_own and name.startswith(tuple(prefixes.split())):
-                stand_ins[id(value)] = _stop_at("shared check")
+                stand_in_for(value, _stop_at("shared check"))
     for module_name, names in _NUMPY_CHECKS.items() if _DRY_DATA else ():
         module = importlib.import_module(module_name)
         for name in names.split():
             if hasattr(module, name):
-                stand_ins[id(getattr(module, name))] = _stop_after_read_back(getattr(module, name))
+                stand_in_for(getattr(module, name), _stop_after_read_back(getattr(module, name)))
     return stand_ins
 
 
@@ -221,9 +239,34 @@ def _rebind(stand_ins):
     return replaced
 
 
-def _restore(replaced):
+def _restore(replaced, stand_ins=()):
+    """Put the real functions back where _rebind replaced them, and wherever else a stand-in got bound meanwhile: a
+    module that was first imported during the dry pass took the names it imports from namespaces that held stand-ins
+    then (`from torch import rand`, `from ...utils_for_testing import assert_with_pcc`), in its own namespace or in
+    a class body. Returns how many such bindings were found."""
+    import sys
+
     for namespace, name, value in replaced:
         namespace[name] = value
+    real_of = {id(stand_in): stand_in.real for stand_in in (stand_ins.values() if stand_ins else ())}
+    if not real_of:
+        return 0
+    found = 0
+    for module in list(sys.modules.values()):
+        namespace = getattr(module, "__dict__", None)
+        if not isinstance(namespace, dict):
+            continue
+        for name, value in list(namespace.items()):
+            if id(value) in real_of:
+                namespace[name] = real_of[id(value)]
+                found += 1
+            # type(), not isinstance(): no attribute of a module's objects is touched (some warn or import on access).
+            elif issubclass(type(value), type) and value.__dict__.get("__module__") == namespace.get("__name__"):
+                for attribute, held in list(vars(value).items()):
+                    if id(held) in real_of:
+                        setattr(value, attribute, real_of[id(held)])
+                        found += 1
+    return found
 
 
 def _asks_for_fabric(item):
@@ -652,7 +695,8 @@ def _dry_pass_and_build_stage(session, why):
     properties = [list(item.user_properties) for item in items]
     sections = [list(getattr(item, "_report_sections", ())) for item in items]
     settings = _settings(ttnn)
-    replaced = _rebind(_stand_ins())
+    stand_ins = _stand_ins()
+    replaced = _rebind(stand_ins)
     unmark_read_backs = _mark_read_backs(ttnn) if _DRY_DATA else None
     start = time.monotonic()
     _STATE["dry"] = True
@@ -677,7 +721,11 @@ def _dry_pass_and_build_stage(session, why):
     finally:
         _STATE["dry"] = False
         dry_seconds = time.monotonic() - start
-        _restore(replaced)
+        if _restore(replaced, stand_ins):
+            _say(
+                "\nPRECOMPILE: modules imported during the dry pass held stand-ins; the real functions are back",
+                flush=True,
+            )
         if unmark_read_backs and unmark_read_backs():
             _say("\nPRECOMPILE: marked data outlived the dry pass and was turned back into plain tensors", flush=True)
         # Last, because they can end the session: see there.

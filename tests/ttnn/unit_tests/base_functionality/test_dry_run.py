@@ -93,6 +93,45 @@ def test_settings_a_body_left_changed_are_put_back(monkeypatch):
         assert name in noted
 
 
+def test_a_module_imported_during_the_dry_pass_gets_the_real_functions_back(monkeypatch):
+    """The dry pass puts stand-ins in place of some functions in every loaded module (random data, shared checks).
+    A module that is first imported while it runs takes its names from namespaces that hold stand-ins then. After
+    the dry pass that module has the real functions, and a reference nothing can find behaves as the real one."""
+    import sys
+    import types
+
+    real_rand, rng = torch.rand, torch.get_rng_state()
+    monkeypatch.setitem(precompile._STATE, "dry", True)
+    stand_ins = precompile._stand_ins()
+    replaced = precompile._rebind(stand_ins)
+    late = types.ModuleType("precompile_test_module_imported_late")
+    try:
+        # What a module imported now does: a name imported from torch, and a class body that keeps it.
+        exec("from torch import rand\nclass Data:\n    make = rand\n", late.__dict__)
+        sys.modules[late.__name__] = late
+        kept = late.rand  # as a closure or a default argument would keep it
+        assert kept is not real_rand
+        assert kept(2, 3).shape == (2, 3)
+
+        precompile._STATE["dry"] = False
+        assert precompile._restore(replaced, stand_ins) == 2
+        assert torch.rand is real_rand
+        assert late.rand is real_rand
+        assert vars(late.Data)["make"] is real_rand
+        torch.manual_seed(7)
+        from_kept = kept(5)
+        torch.manual_seed(7)
+        assert torch.equal(from_kept, real_rand(5))
+        assert torch.equal(
+            kept(5, generator=torch.Generator().manual_seed(3)),
+            real_rand(5, generator=torch.Generator().manual_seed(3)),
+        )
+    finally:
+        precompile._restore(replaced, stand_ins)
+        sys.modules.pop(late.__name__, None)
+        torch.set_rng_state(rng)
+
+
 def test_memory_is_given_back_after_the_dry_pass():
     """Freed memory that the C library kept for the process is returned to the system."""
     blocks = [b"x" * 8192 for _ in range(30000)]  # about 240 MB on the C heap
