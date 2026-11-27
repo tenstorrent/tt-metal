@@ -10,7 +10,13 @@ FH_PART=bh_wan_machines                      # the user's partition; others only
 # pre-check passes: bh-glx-120-a09u02 had no free hugepages at 04:59 PST 11-27 (jobs 240694, 240759, 240766).
 # Take a node out again (it drained, or a job hung on it): rm $F/nodes/<node>.ok
 FH_NODES="bh-glx-120-a07u08 bh-glx-120-a07u02"
-FH_STAGED="bh-glx-120-a09u08 bh-glx-120-a06u08 bh-glx-120-a09u02"
+# bh-glx-120-b05u08 and bh-glx-120-b04u08 (bh_wan_machines, idle at 09:42 PST 11-27): listed by task #849, each used
+# only once tt-project/t849/stage.sh cleared it (.ok), like the others.
+FH_STAGED="bh-glx-120-a09u08 bh-glx-120-a06u08 bh-glx-120-a09u02 bh-glx-120-b05u08 bh-glx-120-b04u08"
+# keep-off nodes that the pre-check alone (a job named stage-check*: seconds, no device use) may still run on, so
+# that "out until a later pre-check passes" can be tested: fh-job.sbatch counts the chips that read all ones at the
+# start of every job. A pass changes nothing by itself: the node leaves FH_KEEP_OFF by an edit here.
+FH_RECHECK="bh-glx-120-a07u08"
 # spare: taken like a fallback node, only as our first or second node (none now: bh-glx-120-a06u08 is staged)
 FH_SPARE=""
 # fallback candidates in other partitions, "node:partition", after the nodes above and, like the spare, only as

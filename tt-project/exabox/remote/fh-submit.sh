@@ -52,7 +52,9 @@ avail=$(df --output=avail -BG /data | tail -1 | tr -dc 0-9); [ "${avail:-0}" -ge
 usable() {  # prints the reason a node cannot take our job; empty = usable (idle, or busy: the job queues)
   local n=$1 info state ours fhc k bus free bad part
   part=$(fh_part $n $PART)
-  for k in $FH_KEEP_OFF; do [ "${k%%:*}" != "$n" ] || { echo "on the keep-off list (${k#*:}, until the data centre repairs it)"; return; }; done
+  for k in $FH_KEEP_OFF; do [ "${k%%:*}" != "$n" ] || {
+    case "$NAME: $FH_RECHECK " in stage-check*" $n "*) continue;; esac  # the pre-check alone may run on an FH_RECHECK node
+    echo "on the keep-off list (${k#*:}, until the data centre repairs it)"; return; }; done
   for k in $FH_HELD; do [ "${k%%:*}" != "$n" ] || { k=${k#*:}; echo "held for others (${k//_/ })"; return; }; done
   k=$(fh_root_unfit "$DIR/job.sh" $n); [ -z "$k" ] || { echo "$k"; return; }
   case " $FH_STAGED " in *" $n "*)  # a node beyond the first two: the pre-check, then the stage job, then everyone
@@ -74,7 +76,9 @@ usable() {  # prints the reason a node cannot take our job; empty = usable (idle
   bus=$(grep -ohE '[0-9]+ chip\(s\) on the bus, [0-9]+ bound' $FH_HC_LOGS/$n-slurm-${fhc%%|*}.log 2>/dev/null | tail -1)
   case $bus in ''|'32 chip(s) on the bus, 32 bound') ;; *) echo "under 32/32 chips in the cluster's last fabric health check ($bus, job ${fhc%%|*})"; return;; esac
   bad=$(find $F/nodes/$n.bad -mmin -720 2>/dev/null | head -1)
-  case $NAME in repair*) bad=;; esac  # a repair job of ours (jobs/repair-node.sh) may run on a node we found unfit
+  # a repair job of ours (jobs/repair-node.sh) and the pre-check (stage-check*) may run on a node we found unfit; a
+  # pre-check that passed after the last unfit record (.fit newer than .bad) ends the 12 h skip for every job
+  case $NAME in repair*|stage-check*) bad=;; esac; [ ! $F/nodes/$n.fit -nt $F/nodes/$n.bad ] || bad=
   [ -z "$bad" ] || { echo "our own job found it unfit in the last 12 h ($(tail -1 $bad))"; return; }
   [ "$state" = IDLE ] || return 0  # free memory is judged on an idle node only (a busy one shows its job's use)
   # FreeMem (MB) counts page cache as used, so it is judged only on a node no job of ours has run on (and not for
