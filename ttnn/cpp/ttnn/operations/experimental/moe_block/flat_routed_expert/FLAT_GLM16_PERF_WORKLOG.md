@@ -1066,3 +1066,19 @@ Why NOC1 multicast was slower (mcast_bench, 8704 B pieces, GB/s; no other traffi
   along the second. A 10-long trunk caps at ~65-67 GB/s, a 4-long one runs at the unicast rate (~79-80): the 4 x 10
   west rectangle is fast on NOC0 (trunk 4) and slow on NOC1 (trunk 10); transposed, the other way round. Not the RISC,
   not NOC1 itself (its unicast is full rate).
+
+CORRECTION (multicast vs DRAM readers, above): "a multicast costs the DRAM readers 25-33%" was an artifact. The readers
+go on free cores; with the 40-core rectangle reserved only 69 of 96 (12 a bank) fit and banks 6 / 7 got none - 380
+GB/s is six banks' worth; the 504 baseline had a 1-core rectangle. (The per-bank breakdown's east-half zeros: the
+profiler's x there is not the NOC0 x.) mcast_bench now asserts every reader is placed. Re-measured, 8 readers a bank
+(64, all placed), the same rectangle reserved in the baseline:
+
+| case | multicast GB/s | DRAM readers GB/s |
+|---|---|---|
+| no multicast (baseline) | - | 505 |
+| NOC0 multicast to 40, linked whole / 16 / unlinked | 52.5 / 49.4 / 25.2 | 473 / 474 / 500 |
+| NOC1 multicast to 40, linked whole / unlinked | 66.7 / 17.5 | 506 / 505 |
+| NOC0 unicast stream | 81.0 | 506 |
+
+A NOC1 multicast does not touch the NOC0 readers; a linked NOC0 one costs them ~6% and itself drops from 79 to ~50
+GB/s; an unlinked NOC0 one costs ~1%.

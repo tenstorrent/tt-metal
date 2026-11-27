@@ -72,7 +72,12 @@ try:
             for q in cand:
                 used.add(q)
                 hc.append((b, q))
+        assert len(hc) == hogs * 8, f"only {len(hc)} of {hogs * 8} DRAM readers placed (free cores)"
         hcrs = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(*q), ttnn.CoreCoord(*q)) for _, q in hc])
+        dev_xy = {}
+        for _, q in hc:
+            v = dev.worker_core_from_logical_core(ttnn.CoreCoord(*q))
+            dev_xy[q] = (v.x, v.y)
         hcb = ttnn.CBDescriptor(
             total_size=2 * 8192,
             core_ranges=hcrs,
@@ -127,6 +132,18 @@ for r in rows[2:]:
     if r[ix["zone name"]].strip() == "WBYTES":
         wb[(r[ix["core_x"]].strip(), r[ix["core_y"]].strip())] = int(r[ix["data"]]) * 1024
 hog_gbs = sum(wb.values()) / (int(opt("--hog-us", 1500)) * 1e-6) / 1e9 if wb else 0
+if wb and "--per-bank" in sys.argv:
+    hus = int(opt("--hog-us", 1500)) * 1e-6
+    byb = {}
+    for b, (x, y) in hc:
+        q = dev_xy[(x, y)]
+        byb.setdefault(b, []).append((x, y, wb.get((str(q[0]), str(q[1])), 0) / hus / 1e9))
+    for b in sorted(byb):
+        print(
+            f"bank {b}: "
+            + " ".join(f"({x},{y}) {g:.0f}" for x, y, g in byb[b])
+            + f" = {sum(g for *_, g in byb[b]):.0f}"
+        )
 out = []
 for c, ev in sorted(z.items()):
     st = [t for ty, t in ev if ty == "ZONE_START"][-1]
