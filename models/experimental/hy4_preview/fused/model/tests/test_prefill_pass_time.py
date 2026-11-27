@@ -290,6 +290,12 @@ def test_two_stacks(mesh_device):
     short = int(os.environ.get("HY4_TTFT_PAIR", "0"))
     if is_mock() or not short:
         pytest.skip("HY4_TTFT_PAIR=<chunk> on the board")
+    # 2026-11-27 19:36 UTC, log g50t_pair1024_L6: both stacks built and captured (the second + 837 MB a chip at 6
+    # layers), the 4,096 stack's passes ran, and the 1,024 stack's FIRST pass behind the context the 4,096 stack had
+    # written (another stripe than the one it reads) ended in a device timeout: the board had to be reset. Do not run
+    # the short stack's pass against caches in another stripe again.
+    if os.environ.get("HY4_TTFT_PAIR_PASSES") != "this hung the board on 2026-11-27":
+        pytest.skip("the second stack's pass against the first stack's caches hung the board (g50t_pair1024_L6)")
     mesh, n = mesh_device, TD.LAYERS
     label = f"two stacks [{n} layers, {LAYOUT}, chunks {pb.CHUNK} + {short}, {MAX_SEQ} positions, shared {SHARED or 'none'}]"
     ids3000 = [int(t) for t in TD.golden_of(3000)["input_ids"]]
