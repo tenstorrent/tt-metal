@@ -29,6 +29,9 @@
 // column result goes to its place in the row staging. A row that is not sent runs the same chain with the same
 // counts and waits, but takes this chip's own partial of the row (attention core (u, r): the empty partial) in
 // place of every partner's and writes nothing into the row staging: its ctx is what it was (the sink alone).
+// HY4A_ROW_HALVES (with HY4A_LIVE; program.py link2 >= 2: the row payload is two ops of 4 users, one a sender core,
+// into the two halves of a row landing): a sent row's column result and its row partners' lie at the row's place
+// in its HALF (attn_live.hpp row_place) instead of its place among all the rows sent.
 //
 // Compile-time args: n_col, n_row, cb_acc_ms, cb_acc_o, cb_send_ms, cb_send_o, cb_sink, cb_final, cb_in.
 // Runtime args: user, own column, expected column mask, expected row mask, attention core (u, own group) NoC
@@ -94,10 +97,12 @@ FORCE_INLINE uint64_t partial_addr(const From& from, uint32_t landing_core, uint
 }
 #define HY4A_FROM_PARAM const From& from,
 #define HY4A_FROM_ARG from,
+#define HY4A_FROM_ROW_ARG from_row,
 #define HY4A_PARTIAL(core) partial_addr(from, core, address)
 #else
 #define HY4A_FROM_PARAM
 #define HY4A_FROM_ARG
+#define HY4A_FROM_ROW_ARG
 #define HY4A_PARTIAL(core) core_addr(core, address + user * PART_BYTES)
 #endif
 
@@ -233,6 +238,11 @@ void kernel_main() {
     invalidate_l1_cache();
     const uint32_t live = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(HY4A_LIVE);
     const From from{hy4v::is_sent(live, user), hy4v::place(live, user), att, partial};
+#ifdef HY4A_ROW_HALVES
+    [[maybe_unused]] const From from_row{from.sent, hy4v::row_place(live, user), att, partial};
+#else
+    [[maybe_unused]] const From& from_row = from;
+#endif
 #endif
     hy4l::stamp(0);
 #ifdef HY4A_SINK_ARGS
@@ -292,8 +302,8 @@ void kernel_main() {
             hy4a::fail(hy4a::ST_ROW, 0xFFFF);
         }
 #ifdef HY4A_LIVE
-        if (from.sent) {
-            const uint32_t slot = row_staging + from.place * PART_BYTES;
+        if (from_row.sent) {
+            const uint32_t slot = row_staging + from_row.place * PART_BYTES;
             noc_async_write(get_read_ptr(cb_send_ms), core_addr(sender, slot), TINY);
             noc_async_write(get_read_ptr(cb_send_o), core_addr(sender, slot + TINY), O_TILES * TINY);
             noc_async_write_barrier();
@@ -306,7 +316,7 @@ void kernel_main() {
 #endif
         noc_semaphore_inc(core_addr(sender, hy4a::word_addr(hy4a::C_ROW)), 1);
         noc_async_atomic_barrier();
-        pull_stage(hy4a::A_ROWMASK, row_mask, row_landing, user, hy4a::ST_ROW, n_row, HY4A_FROM_ARG 0);
+        pull_stage(hy4a::A_ROWMASK, row_mask, row_landing, user, hy4a::ST_ROW, n_row, HY4A_FROM_ROW_ARG 0);
     }
     hy4l::stamp(3);
 

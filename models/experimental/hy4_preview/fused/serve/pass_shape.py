@@ -10,7 +10,8 @@
 
 The pass is measured, not modelled: ``MEASURED`` holds one job's table (fused/model/tests/test_shape_cost.py: the
 serving form's decode model at 78 layers, every layout's trace 20 times back to back behind one synchronize), and a
-``PassShape`` is the least-squares plane through it,
+``PassShape`` is the least-squares plane through it (``shape_of(form)``; ``from_env()`` picks the form by the
+switches of the process),
 
     ms = base + row x rows in use + conversation x conversations decoding (+ steps when the draft steps run)
 
@@ -222,21 +223,61 @@ MEASURED_SOURCE = "g50w_sh_cost_L78"
 STEPS_MS = 1.188
 STEPS_MS_BEFORE = 1.234
 
+# ---- the second job of record: g50k_cost_L78 (the composed form; goal50/shape/NOTES.md "COMPOSE") --------------------
+# The same model, ring, contexts, layouts and method on the trunk c5375a43227 merged with the shape branch, three builds
+# in ONE job: "off": every switch off; "link": HY4_LINK2=2 alone (X4's column and row stage over the fabric's two links,
+# fused/layer_attn AttnLayer(link2=2); every pass runs the draft steps); "all3": HY4_ATTN_LIVE=1 + HY4_DM_TAIL_SPLIT=1 +
+# HY4_LINK2=2 (X4 by the rows in use on two links, the draft steps on demand): what a serving life with the three
+# switches runs.
+MEASURED.update({"off": {}, "link": {}, "all3": {}})
+MEASURED_SOURCE_ALL3 = "g50k_cost_L78"
+STEPS_MS_ALL3 = STEPS_MS  # (the two draft steps alone in the "all3" build)
+# form -> (HY4_ATTN_LIVE, HY4_DM_TAIL_SPLIT, HY4_LINK2): the switches a form was measured with
+FORM_SWITCHES = {"before": (0, 0, 0), "after": (1, 1, 0), "off": (0, 0, 0), "link": (0, 0, 2), "all3": (1, 1, 2)}
 
-def table_ms(widths, form: str = "after"):
-    """The measured ms of a layout of the table (None: not measured)."""
-    row = MEASURED.get(form, {}).get(layout_key(widths))
+
+def table_ms(widths, form: str | None = None):
+    """The measured ms of a layout of the table of ``form`` (None: the default form's; None when not measured)."""
+    row = MEASURED.get(DEFAULT_FORM if form is None else form, {}).get(layout_key(widths))
     return None if row is None else row[2]
 
 
-def _default() -> PassShape:
-    after = MEASURED.get("after")
-    if not after:
-        # (before the job of record: the one data point of the 16-row model, 9.7 ms + 2.7 ms a row, NOT a measurement)
-        return PassShape(9.7, 2.7, 0.0, source="the lead's linear guess of 2026-11-27, not measured")
-    return fit(list(after.values()), STEPS_MS, MEASURED_SOURCE)
+def shape_of(form: str) -> PassShape:
+    """The plane through the table of a measured form. In the forms with HY4_DM_TAIL_SPLIT the draft steps are a term
+    of their own (a pass pays them only when a block has more than two rows); in the others every pass runs them and
+    they are in the plane's base."""
+    table = MEASURED[form]
+    assert table, f"no measured table for {form}"
+    source = (MEASURED_SOURCE_ALL3 if form in ("off", "link", "all3") else MEASURED_SOURCE) + f" ({form})"
+    if FORM_SWITCHES[form][1]:
+        return fit(list(table.values()), STEPS_MS_ALL3 if form == "all3" else STEPS_MS, source)
+    return fit([row[:3] for row in table.values()], 0.0, source)
 
 
-DEFAULT = _default()
-# the trunk as it is (the steps run in every pass: they are in the plane's base)
-BEFORE = fit([row[:3] for row in MEASURED["before"].values()], 0.0, MEASURED_SOURCE + " (as it is)")
+def form_for(live: bool, tail_split: bool, link2: int) -> str | None:
+    """The measured form of a set of switches (None: that combination has no table). Of two tables with the same
+    switches the later job's."""
+    key = (int(bool(live)), int(bool(tail_split)), 2 if int(link2) >= 2 else 0)
+    found = [form for form, switches in FORM_SWITCHES.items() if switches == key and MEASURED.get(form)]
+    return found[-1] if found else None
+
+
+def from_env(env=None) -> PassShape:
+    """The plane of the form the environment's switches build (HY4_ATTN_LIVE, HY4_DM_TAIL_SPLIT, HY4_LINK2: what the
+    process that builds the decode model has); DEFAULT when that combination was not measured."""
+    import os
+
+    env = os.environ if env is None else env
+    form = form_for(
+        env.get("HY4_ATTN_LIVE", "0") == "1", env.get("HY4_DM_TAIL_SPLIT", "0") == "1", int(env.get("HY4_LINK2", "0"))
+    )
+    return DEFAULT if form is None else shape_of(form)
+
+
+# the default: the three-switch form once it is measured, the shape line's two switches until then
+DEFAULT_FORM = "all3" if MEASURED["all3"] else "after"
+DEFAULT = shape_of(DEFAULT_FORM)
+# the earlier planes, selectable: the trunk as it was (1452287f24f; the steps run in every pass: they are in the
+# plane's base) and the shape line's two switches without the second link
+BEFORE = shape_of("before")
+AFTER = shape_of("after")

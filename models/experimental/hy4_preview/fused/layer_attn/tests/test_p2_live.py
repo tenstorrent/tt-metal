@@ -15,6 +15,12 @@ partial that is not empty: nothing of it may reach a live row.
 Also checked here: per chip and sender op the hand-overs the sender closed (one each), and on the one-chip rung
 with virtual partners the bytes of the last column op as they were sent: the live rows' partials in row order.
 test_equal: the 32-chip P2 with every row live against the same P2 built without ``live``: F equal in every bit.
+
+With HY4_LINK2=1 | 2 in the environment the same rungs run the live form over the fabric's two links (the second
+sender core with its own hand-over words and coordinator; at 2 the row op as two ops of the sent rows of 4 users
+each): the second sender's hand-overs are checked as the first's, and on the one-chip rung (where its ops are own
+copies into core VIRT) the last column op of each sender. test_equal's other form is then the P2 without ``live``
+AND without the second link.
 Lines start with HY4_SHAPE.
 """
 
@@ -61,36 +67,47 @@ def sent_rows(mask):
 
 
 def check_live(case, label):
-    """The sender's count of closed hand-overs per op; the last column op's bytes on the virtual core."""
+    """The senders' counts of closed hand-overs per op; the last column op's bytes on the virtual core."""
     a, failed = case.a, []
     words = a.read_words()
-    sender = A.SENDER[1] * a.grid[0] + A.SENDER[0]
-    for coord, asked in a.hand_overs.items():
-        closed = [int(words[coord][sender][A.W_HAND + 4 * k + 3]) for k in range(len(asked))]
-        if closed != asked:
-            failed.append(f"chip {coord}: the sender closed {closed} hand-overs per op, asked {asked}")
-        heads = [int(words[coord][sender][A.W_HAND + 4 * k]) for k in range(len(asked))]
-        want = (1 << 31) | (len(sent_rows(case.true_mask)) * A.PART)
-        if any(h not in (0, want) for h in heads):
-            failed.append(f"chip {coord}: hand-over words {[hex(h) for h in heads]}, wanted 0 or {hex(want)}")
+    sent = sent_rows(case.true_mask)
+    half = L.ROWS // 2
+    for core, table in ((A.SENDER, a.hand_overs), (A.SENDER2, a.hand_overs2)):
+        sender = core[1] * a.grid[0] + core[0]
+        for coord, asked in table.items():
+            closed = [int(words[coord][sender][A.W_HAND + 4 * k + 3]) for k in range(len(asked))]
+            if closed != asked:
+                failed.append(f"chip {coord} sender {core}: closed {closed} hand-overs per op, asked {asked}")
+            heads = [int(words[coord][sender][A.W_HAND + 4 * k]) for k in range(len(asked))]
+            want = {0, (1 << 31) | (len(sent) * A.PART)}
+            if a.p2_second(coord)[1]:  # (the row op of a sender core: the sent rows of its half, one at the least)
+                want |= {(1 << 31) | (max(sum(1 for u in sent if u // half == h), 1) * A.PART) for h in range(2)}
+            if any(h not in want for h in heads):
+                failed.append(f"chip {coord} sender {core}: hand-over words {[hex(h) for h in heads]}, wanted {want}")
     if case.virtual is not None and case.virtual[0]:
         (coord,) = a.topo.chips
-        g = case.virtual[0][-1]
         image = a.read_arena(coord)
         v = a.read_p2(coord, image)
-        sent = a.arena_bytes(image, A.VIRT, 0, A.GROUP_BYTES)
         tiles = A.PART // A.ROW_TILE
-        same = True
-        for k, u in enumerate(sent_rows(case.true_mask)):
-            part = L.from_row_tiles(A.bytes_bf16(sent[k * A.PART : (k + 1) * A.PART], (tiles, A.ROW_TILE // 2)))
-            heads = slice(8 * g, 8 * g + 8)
-            same &= torch.equal(part[:, 0], v["max"][u, heads]) and torch.equal(part[:, 1], v["sum"][u, heads])
-            same &= torch.equal(part[:, L.TILE :], v["o"][u, heads])
-        if not same:
-            failed.append(f"the payload of the column op for group {g} is not the sent rows' partials in row order")
+        # (the last column op of each sender core, where its own copy landed on core VIRT)
+        for groups, offset in zip(a.col_groups[coord], (0, A.VIRT_COL2)):
+            if not groups:
+                continue
+            g = groups[-1]
+            landed = a.arena_bytes(image, A.VIRT, offset, A.GROUP_BYTES)
+            same = True
+            for k, u in enumerate(sent):
+                part = L.from_row_tiles(A.bytes_bf16(landed[k * A.PART : (k + 1) * A.PART], (tiles, A.ROW_TILE // 2)))
+                heads = slice(8 * g, 8 * g + 8)
+                same &= torch.equal(part[:, 0], v["max"][u, heads]) and torch.equal(part[:, 1], v["sum"][u, heads])
+                same &= torch.equal(part[:, L.TILE :], v["o"][u, heads])
+            if not same:
+                failed.append(f"the payload of the column op for group {g} is not the sent rows' partials in row order")
     logger.info(
-        f"HY4_SHAPE {label}: rows sent {sent_rows(case.true_mask)}; hand-overs closed as asked on {len(a.hand_overs)} chips: "
-        f"{not any('hand-overs' in f for f in failed)}; failures {failed or 'none'}"
+        f"HY4_SHAPE {label}: rows sent {sent}; hand-overs closed as asked on {len(a.hand_overs)} chips"
+        f"{f' and by the second sender of {len(a.hand_overs2)}' if a.hand_overs2 else ''}: "
+        f"{not any('hand-overs' in f for f in failed)}; column ops by sender core on the first chip "
+        f"{next(iter(a.col_groups.values()), None)}; failures {failed or 'none'}"
     )
     assert not failed, f"{label}: " + "; ".join(failed[:6])
 
@@ -143,7 +160,8 @@ def test_equal(mesh_device):
     for live in (False, True):
         chips, stage = RUNGS[os.environ.get("HY4_P2_LIVE_EQUAL", "galaxy")]
         cls = LiveCase if live else Case2
-        case = cls(mesh_device, chips=chips, sink_args=True, fixed_order=True, **(dict(live=True) if live else {}))
+        kw = dict(live=True) if live else dict(live=False, link2=0)
+        case = cls(mesh_device, chips=chips, sink_args=True, fixed_order=True, **kw)
         case.prefill()
         ttnn.synchronize_device(mesh_device)
         case.a.run_p2(stage)

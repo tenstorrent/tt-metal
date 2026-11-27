@@ -34,6 +34,11 @@
 // without waiting for one another's served bit (measured before this, 2 rows of 8 in use: the bytes alone took 9
 // us off the slowest chip's column stage; the two slots' turn-taking kept the other 40). Every column op's own
 // staging address is the staging's start; a hand-over says its slot's offset.
+// HY4A_LIVE with the second sender core (program.py link2; this kernel on that core too):
+//   HY4A_TWO_SLOTS   the second sender core's two staging slots are not adjacent (`slot bytes` is their distance):
+//                    they are used whole and in turn, as without HY4A_LIVE, with the bytes of the rows sent
+//   HY4A_ROW_HALF    0 | 1 (link2 >= 2: the row op is two ops of 4 users, one a sender core): this core's row op is
+//                    handed over with the partials of the sent rows of its half, one at the least (attn_live.hpp)
 
 #include <cstdint>
 
@@ -61,15 +66,20 @@ void kernel_main() {
     const uint32_t live = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(HY4A_LIVE);
     const uint32_t live_bytes = hy4v::count(live) * part_bytes;
     // This hand-over of the op: its bytes; the op's own landing slot; its staging at `staging_offset` from its own.
-    auto hand_over = [&](uint32_t op, uint32_t staging_offset) {
+    auto hand_over = [&](uint32_t op, uint32_t staging_offset, uint32_t bytes) {
         volatile tt_l1_ptr uint32_t* words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(table + 16 * op);
         words[1] = 0;
         words[2] = staging_offset;
-        words[0] = (1u << 31) | live_bytes;
+        words[0] = (1u << 31) | bytes;
     };
-    constexpr uint32_t SLOTS = 2 * USERS;                  // (one partial a slot at the least)
+    constexpr uint32_t SLOTS = 2 * USERS;  // (one partial a slot at the least)
+#ifdef HY4A_TWO_SLOTS
+    const uint32_t slots = 2;
+    const uint32_t slot_size = slot_bytes;
+#else
     const uint32_t slots = (2 * slot_bytes) / live_bytes;  // 2 .. 16 slots of the rows sent in the two slots of 8
     const uint32_t slot_size = live_bytes;
+#endif
 #endif
 
     volatile tt_l1_ptr uint32_t* served = hy4a::word(hy4a::A_SERVED);
@@ -122,7 +132,7 @@ void kernel_main() {
                 get_noc_addr((a0 & 0xFFFF) + g % 4, (a0 >> 16) + g / 4, partial), dst + k * part_bytes, part_bytes);
         });
         noc_async_read_barrier();
-        hand_over(op, slot * slot_size);
+        hand_over(op, slot * slot_size, live_bytes);
 #else
         const uint32_t dst = staging + slot * slot_bytes;
         for (uint32_t u = 0; u < USERS; ++u) {
@@ -145,7 +155,11 @@ void kernel_main() {
             hy4a::take_word(hy4a::C_ROW, HY4A_ROW_USERS);
         }
 #ifdef HY4A_LIVE
-        hand_over(row_op, 0);
+#ifdef HY4A_ROW_HALF
+        hand_over(row_op, 0, hy4v::half_count(live, HY4A_ROW_HALF) * part_bytes);
+#else
+        hand_over(row_op, 0, live_bytes);
+#endif
 #endif
         noc_semaphore_inc(get_noc_addr(ready), 1u << (2 * row_op));
         noc_async_atomic_barrier();

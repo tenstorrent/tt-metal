@@ -18,6 +18,13 @@
 //     partial of the row in its place (the empty partial of a row with nothing selected, which is what every
 //     partner's partial of an idle row is), so its merges and its ctx are what they were, and it writes nothing
 //     into the row staging.
+//   - the row payload as TWO ops (program.py link2 >= 2: the column results of rows 0..3 leave through the first
+//     sender core, those of rows 4..7 through the second, each into its half of a row landing): a half holds the
+//     sent rows of ITS four, in row order, half_count partials. A half none of whose rows is sent still sends one
+//     partial (whatever its staging held: no row reads it), so that every partner counts both arrivals as it always
+//     did. row_place: where a sent row's column result lies in a row landing, in partials from the landing's start
+//     (the second half starts at HALF), and in its half's staging (the program gives the second sender core's
+//     staging address less HALF partials).
 
 #pragma once
 
@@ -44,6 +51,19 @@ constexpr bool is_sent(uint32_t mask, uint32_t u) { return ((sent(mask) >> u) & 
 constexpr uint32_t count(uint32_t mask) { return popcount(sent(mask)); }
 // The place of row u's partial in a payload (u a sent row).
 constexpr uint32_t place(uint32_t mask, uint32_t u) { return popcount(sent(mask) & ((1u << u) - 1u)); }
+
+// The row payload in two halves (link2 >= 2).
+constexpr uint32_t HALF = USERS / 2;
+constexpr uint32_t half_sent(uint32_t mask, uint32_t half) {
+    return (sent(mask) >> (half * HALF)) & ((1u << HALF) - 1u);
+}
+constexpr uint32_t half_count(uint32_t mask, uint32_t half) {
+    const uint32_t n = popcount(half_sent(mask, half));
+    return n != 0 ? n : 1u;
+}
+constexpr uint32_t row_place(uint32_t mask, uint32_t u) {
+    return u < HALF ? place(mask, u) : HALF + popcount(half_sent(mask, 1) & ((1u << (u - HALF)) - 1u));
+}
 
 // f(u, k) for the sent rows u in row order, k = place(mask, u): how the coordinator fills a payload.
 template <typename F>

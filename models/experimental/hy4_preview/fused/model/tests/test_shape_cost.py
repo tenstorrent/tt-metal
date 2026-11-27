@@ -29,8 +29,10 @@ zero rows there: the pass's TIME at the real shape, nothing of its values. The c
 median first, the longest (535,958) last, so only layouts with 8 conversations hold it; HY4_SHAPE_MAXPOS
 (786,432: the serving form's) positions a row.
 
-HY4_SHAPE_LIVES ("0"; "0,1": two builds in one job, before and after): the model as it is / with HY4_ATTN_LIVE=1.
-HY4_SHAPE_OUT=<path prefix>: the table as <prefix>_live<0|1>.json.
+HY4_SHAPE_LIVES ("0"; "0,1": two builds in one job, before and after): the model as it is / with HY4_ATTN_LIVE=1;
+the other forms are in FORMS below ("0,L,3": every switch off, the second fabric link alone, all three switches: the
+job of record of the composed form). Every build sets HY4_ATTN_LIVE, HY4_DM_TAIL_SPLIT and HY4_LINK2 itself.
+HY4_SHAPE_OUT=<path prefix>: the table as <prefix>_live<form>.json.
 
 Lines start with HY4_SHAPE. The last line is a table: layout, live rows, conversations, ms (min of three), the
 expert union of the last MoE layer.
@@ -278,8 +280,19 @@ def sweep(model, feeds, label, spread=False):
 # rows in use, fused/layer_attn AttnLayer(live=True)); "2": that and HY4_DM_TAIL_SPLIT=1 (the draft steps only in a
 # pass with a block of more than two rows: a block then wants its width - 1 drafts, at least one). "0,2": before and
 # after in one sitting.
+# "L": HY4_LINK2=2 alone (X4's column and row stage over the fabric's two links, fused/layer_attn AttnLayer(link2=2));
+# "T": that and HY4_DM_TAIL_SPLIT=1; "3": all three switches.
 LIVES = [v for v in os.environ.get("HY4_SHAPE_LIVES", "0").split(",") if v]
-FORMS = {"0": "as it is", "1": "X4 by the rows in use", "2": "X4 by the rows in use, draft steps on demand"}
+FORMS = {
+    "0": "as it is",
+    "1": "X4 by the rows in use",
+    "2": "X4 by the rows in use, draft steps on demand",
+    "L": "X4 on two links",
+    "T": "X4 on two links, draft steps on demand",
+    "3": "X4 by the rows in use on two links, draft steps on demand",
+}
+# form -> (HY4_ATTN_LIVE, HY4_DM_TAIL_SPLIT, HY4_LINK2)
+SWITCHES = {"0": (0, 0, 0), "1": (1, 0, 0), "2": (1, 1, 0), "L": (0, 0, 2), "T": (0, 1, 2), "3": (1, 1, 2)}
 # (median first, the longest last)
 AGENTX = [92682, 115666, 71284, 144011, 45609, 175480, 215110, 535958]
 _ctx = os.environ.get("HY4_SHAPE_CONTEXTS", "")
@@ -318,8 +331,10 @@ def random_keys(model, seed=5):
 @galaxy
 @pytest.mark.parametrize("live", LIVES)
 def test_shape_cost(mesh_device, monkeypatch, live):
-    monkeypatch.setenv("HY4_ATTN_LIVE", "0" if live == "0" else "1")
-    monkeypatch.setenv("HY4_DM_TAIL_SPLIT", "1" if live == "2" else "0")
+    x4_live, tail_split, link2 = SWITCHES[live]
+    monkeypatch.setenv("HY4_ATTN_LIVE", str(x4_live))
+    monkeypatch.setenv("HY4_DM_TAIL_SPLIT", str(tail_split))
+    monkeypatch.setenv("HY4_LINK2", str(link2))
     text = [int(t) for t in TD.golden_of(3000)["input_ids"]]
     feed = FEED if not is_mock() else 2
     assert len(text) >= feed + 7 * 37 + 1
@@ -331,8 +346,9 @@ def test_shape_cost(mesh_device, monkeypatch, live):
         f"{FORMS[live]}]"
     )
     model = build(mesh_device)
-    assert bool(getattr(model.st.a, "live", False)) == (live != "0")
-    assert bool(getattr(model, "tail_split", False)) == (live == "2" and DRAFT and STEPS > 0)
+    assert bool(getattr(model.st.a, "live", False)) == bool(x4_live)
+    assert int(getattr(model.st.a, "link2", 0)) == link2
+    assert bool(getattr(model, "tail_split", False)) == (bool(tail_split) and DRAFT and STEPS > 0)
     t0 = time.perf_counter()
     if CONTEXTS:
         # nothing is fed: random keys, zero rows, every conversation bound at its context; two passes there (the

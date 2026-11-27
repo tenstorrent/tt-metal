@@ -52,26 +52,60 @@ def test_cost_closure_is_the_rule_s_argument():
 def test_default_is_consistent_with_its_table():
     shape = PS.DEFAULT
     assert shape.base_ms > 0 and shape.row_ms >= 0
-    after = PS.MEASURED.get("after")
-    if not after:
-        pytest.skip("no measured table in this tree yet")
-    for key, (rows, convs, ms, steps) in after.items():
+    table = PS.MEASURED[PS.DEFAULT_FORM]
+    for key, (rows, convs, ms, steps) in table.items():
         assert abs(shape.pass_ms(rows, convs, steps) - ms) <= shape.residual_ms + 1e-6, key
     # the plane is a description of the table: within 5 % of every measured layout
-    assert shape.residual_ms <= 0.05 * min(row[2] for row in after.values())
+    assert shape.residual_ms <= 0.05 * min(row[2] for row in table.values())
+    assert PS.table_ms((4,)) == table["4"][2]
+
+
+def test_the_shape_line_s_tables_stay_selectable():
+    """The job g50w_sh_cost_L78: the trunk as it was ("before") and HY4_ATTN_LIVE + HY4_DM_TAIL_SPLIT ("after")."""
+    after, before = PS.MEASURED["after"], PS.MEASURED["before"]
+    shape = PS.shape_of("after")
+    assert shape == PS.AFTER and PS.shape_of("before") == PS.BEFORE
+    for key, (rows, convs, ms, steps) in after.items():
+        assert abs(shape.pass_ms(rows, convs, steps) - ms) <= shape.residual_ms + 1e-6, key
     # the changes against the trunk as it was, layout by layout: never more than 0.2 ms dearer (8 rows in blocks
     # that run the draft steps pay the two extra trace boundaries and the hand-over words: + 0.13 ms measured), and a
     # pass of at most 4 rows in use at least 1.3 ms cheaper
-    before = PS.MEASURED.get("before", {})
     for key, row in after.items():
         if key in before:
             assert row[2] <= before[key][2] + 0.2, (key, row[2], before[key][2])
             if row[0] <= 4:
                 assert row[2] <= before[key][2] - 1.3, (key, row[2], before[key][2])
     # the figures of record
-    assert PS.table_ms((2,)) == 26.418 and PS.table_ms((4,)) == 29.872 and PS.table_ms((1,) * 8) == 33.477
+    assert PS.table_ms((2,), "after") == 26.418 and PS.table_ms((4,), "after") == 29.872
+    assert PS.table_ms((1,) * 8, "after") == 33.477
     assert PS.table_ms((2,), "before") == 29.476 and PS.table_ms((4,), "before") == 31.242
-    assert PS.BEFORE.row_ms == pytest.approx(0.836, abs=0.01) and shape.row_ms == pytest.approx(1.18, abs=0.01)
+    assert PS.BEFORE.row_ms == pytest.approx(0.836, abs=0.01) and PS.AFTER.row_ms == pytest.approx(1.18, abs=0.01)
+    assert PS.BEFORE.steps_ms == 0.0 and PS.AFTER.steps_ms == PS.STEPS_MS
+
+
+def test_forms_by_switches():
+    assert PS.form_for(True, True, 0) == "after"
+    assert PS.form_for(True, False, 2) is None  # (not measured: the default plane)
+    assert PS.from_env({"HY4_ATTN_LIVE": "1", "HY4_DM_TAIL_SPLIT": "1"}) == PS.AFTER
+    assert PS.from_env({"HY4_ATTN_LIVE": "1", "HY4_LINK2": "1"}) == PS.DEFAULT
+    if not PS.MEASURED["all3"]:
+        assert PS.DEFAULT_FORM == "after" and PS.form_for(False, False, 0) == "before"
+        pytest.skip("the three-switch table is not in this tree yet")
+    # the second job of record (g50k_cost_L78): the later job's table for switches both jobs measured
+    assert PS.DEFAULT_FORM == "all3" and PS.form_for(True, True, 2) == "all3"
+    assert PS.form_for(False, False, 0) == "off" and PS.form_for(False, False, 2) == "link"
+    assert PS.from_env({}) == PS.shape_of("off") and PS.from_env({"HY4_LINK2": "2"}) == PS.shape_of("link")
+    env3 = {"HY4_ATTN_LIVE": "1", "HY4_DM_TAIL_SPLIT": "1", "HY4_LINK2": "2"}
+    assert PS.from_env(env3) == PS.DEFAULT and PS.DEFAULT.steps_ms == PS.STEPS_MS_ALL3
+    off, link, all3 = PS.MEASURED["off"], PS.MEASURED["link"], PS.MEASURED["all3"]
+    assert set(off) == set(link) == set(all3) == set(PS.MEASURED["after"])
+    for key in off:
+        # the second link alone: every layout cheaper; all three: never dearer than the link alone by more than the
+        # split tail's two trace boundaries, and cheaper than every switch off in every layout
+        assert link[key][2] < off[key][2], key
+        assert all3[key][2] <= link[key][2] + 0.2, key
+        assert all3[key][2] < off[key][2], key
+        assert all3[key][3] == (max(int(w) for w in key.split("+")) > 2) and off[key][3] and link[key][3], key
 
 
 def test_context_term():
