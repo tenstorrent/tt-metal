@@ -50,6 +50,46 @@
 - **Planner note**: decode-shaped (1, 1, 32, 1024) × (1024, 2048) bf4b with A in DRAM plans flat R1b, not R1b-bank
   (the bank candidate loses `split_cost` there); the regime pin accepts either A-broadcast regime.
 
+## g1_linear Phase 0 — Verification (verifier)
+- **Date**: 2026-11-27
+- **What was done**: code review, registry conformance, L1 ledger audit, golden suite + `eval.verify_supported`,
+  precision baseline, refinement queue (`op_requirements.md`, `verification_report.md`).
+- **SUPPORTED at Phase 0**:
+  - dtype = [bf16, bf8b, fp32];
+  - weight_dtype = [bf16, bf8b, bf4b];
+  - layout = [TILE];
+  - fp32_dest_acc_en = [True, False];
+  - placement = [interleaved, dram_sharded];
+  - bias = [none, row];
+  - activation = [none];
+  - transpose = [none];
+  - alignment = [tile_aligned, m_non_aligned];
+  - weight_batch = [single, batched].
+  - EXCLUSIONS: fp32 × 16-bit DEST (permanent, prompt rule); dram_sharded × batched (Refinement 1).
+- **Accuracy achieved** (`test_g1_linear_precision_baseline.py`, 7 shapes):
+  - HiFi4 + fp32 DEST: PCC = 0.9999985, max_abs_err ≤ 0.017, rel RMS = 0.0017, ULP p99 3–5.
+  - LoFi / HiFi2 model shapes: PCC = 0.999994, rel RMS 0.0046–0.0064.
+  - bf8b × 16-bit DEST: PCC = 0.99992, rel RMS = 0.019.
+  - No scale bug: got / true ratio medians are within 1.5% of 1.0.
+- **Golden suite at Phase 0**:
+  - 403 supported_pass (incl. all 22 LOOSE_CASES), 0 supported_fail / xpass_drift / xfail_wrong_mode,
+    1511 xfail_expected (activation, transpose, the two EXCLUSIONS), 288 invalid_skipped.
+  - Every model call now beats stock `ttnn.linear`.
+- **Issues encountered (fixed by the verifier)**:
+  - **Under-filled grid on small-K weight-streaming shapes.** The R1b A-broadcast gate (A K-block ≥ 32 KB) kept
+    bf16 M ≤ 1-tile, K ≤ 15-tile shapes on plain R1 at 16–28 cores. FLUX.2 guidance linear_1 ran at 14.5 µs on
+    24 cores, slower than stock's 10.8 µs.
+    - New `ACT_STREAM_WIDE_MIN_KBLOCK_BYTES = 16 KB` applies when the split spans ≥ `ACT_STREAM_WIDE_MIN_CORES = 48`.
+    - On 50 plan-changed shapes from a 1800-config sweep: geomean 0.74×; guidance linear_1 9.5 µs on 110 cores.
+    - No regression beyond noise. The unconditional relaxation regressed 9 narrow flat-R1b splits by 6–41%; the
+      core floor excludes them.
+  - **DRY: R4 operand-ring depths.** The CB sizes and CT args used the literal `DEPTH_ACT` and a local
+    `depth_weight`. They now read `blk.depth_act` / `blk.depth_weight`, with `ds_weight_depth()` folded into the
+    `Blocking`. Values are unchanged, so the output is bit-identical.
+- **Tests added**:
+  - `test_g1_linear_precision_baseline.py`;
+  - a `flux_guidance_l1` regime pin in `test_g1_linear_regimes.py`.
+
 ## Phase 0 — Core Implementation
 - **Date**: 2026-11-17
 - **What was done**: Initial implementation via the incremental pipeline (planner → implementer →

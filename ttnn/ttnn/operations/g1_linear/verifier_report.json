@@ -1,0 +1,25 @@
+{
+ "summary": {
+  "total": 2238,
+  "supported_pass": 403,
+  "supported_fail": 0,
+  "supported_marked_xfail": 0,
+  "supported_skipped": 0,
+  "supported_other": 0,
+  "xfail_expected": 1511,
+  "xpass_drift": 0,
+  "xfail_wrong_mode": 0,
+  "xfail_other": 0,
+  "invalid_skipped": 288,
+  "invalid_unexpected": 0,
+  "infeasible_skipped": 0,
+  "no_axes_found": 36
+ },
+ "source": "full report: <results_dir>/verifier_report.json (python3 -m eval.verify_supported, 2026-11-27); per-cell lists omitted (size)",
+ "by_category_counts": {
+  "supported_pass": 403,
+  "xfail_expected": 1511,
+  "invalid_skipped": 288,
+  "no_axes_found": 36
+ }
+}

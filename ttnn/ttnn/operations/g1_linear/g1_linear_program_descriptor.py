@@ -264,6 +264,13 @@ ACT_STREAM_MCAST = True
 # R1b gate: the A K-block the injector broadcasts per round must reach this many bytes (each round is
 # one handshake with every core of the split; below it a core reading its own A is cheaper).
 ACT_STREAM_MIN_KBLOCK_BYTES = 32 * 1024
+# ... relaxed to this many bytes when the split spans >= ACT_STREAM_WIDE_MIN_CORES cores (verifier, Phase 0): one
+# broadcast then replaces that many per-core A reads, and the wide split is what fills the grid. Measured on 50
+# small-K shapes (M 1-128, K 128-1024, N 512-8192) whose plan the relaxed gate changes: geomean 0.74x, e.g. FLUX.2
+# guidance linear_1 1x256x6144 bf16 14.4 -> 9.5 us (24 -> 110 cores); every regression (+6..+41%) was a flat
+# R1b split on <= 16 cores, which the core floor keeps on the 32 KB gate. Equal to ACT_STREAM_MIN_KBLOCK_BYTES = off.
+ACT_STREAM_WIDE_MIN_KBLOCK_BYTES = 16 * 1024
+ACT_STREAM_WIDE_MIN_CORES = 48
 # R1b operand CB depth (K-blocks in flight, cb_act_tiles and cb_weight_tiles) of a K-walk (S2 / S3; the
 # solve shrinks block_k to fit). Every core waits for the A round of each K-block, so the slowest core's
 # B read of a K-block gates the next broadcast; deeper rings give that coupling slack and let the B stream
@@ -728,6 +735,9 @@ def uses_act_stream(geom: Geometry, grid: GridChoice, blk: "Blocking"):
     they would serialize behind the drains (x_embedder 2048x128x3072: 48.5 -> 62.8 us)."""
     b_bytes = geom.tensor_k_tiles * geom.tensor_n_tiles * geom.b_tile_bytes
     out_bytes = geom.tensor_m_tiles * geom.out_n_tiles * geom.o_tile_bytes
+    min_kblock_bytes = (
+        ACT_STREAM_WIDE_MIN_KBLOCK_BYTES if grid.grid_n >= ACT_STREAM_WIDE_MIN_CORES else ACT_STREAM_MIN_KBLOCK_BYTES
+    )
     return (
         ACT_STREAM_MCAST
         and b_bytes >= out_bytes
@@ -736,7 +746,7 @@ def uses_act_stream(geom: Geometry, grid: GridChoice, blk: "Blocking"):
         and grid.grid_m == 1
         and grid.grid_n > 1
         and blk.block_batches == 1
-        and blk.block_k_tiles * blk.block_m_tiles * geom.a_tile_bytes >= ACT_STREAM_MIN_KBLOCK_BYTES
+        and blk.block_k_tiles * blk.block_m_tiles * geom.a_tile_bytes >= min_kblock_bytes
     )
 
 
@@ -2207,8 +2217,9 @@ def create_dram_sharded_program_descriptor(a, b, out, compute_config, bias=None,
     out_in_place = topo.out_in_place and out_own_spec
     row = bias
     budget = l1_cb_budget(device, [t for t in (a, b, out, bias) if t is not None])
-    depth_weight = ds_weight_depth(geom, topo, blk, budget, out_in_place)
-    b_ahead = max(1, min(DS_B_AHEAD, depth_weight))
+    # The ring depths live on the Blocking (single source): every CB size and kernel arg below reads blk.depth_*.
+    blk = replace(blk, depth_weight=ds_weight_depth(geom, topo, blk, budget, out_in_place))
+    b_ahead = max(1, min(DS_B_AHEAD, blk.depth_weight))
     out_block_n_tiles = blk.block_n_tiles
     nb_m = geom.tensor_m_tiles // blk.block_m_tiles
     k_blocks_per_round = blk.num_k_blocks // topo.num_shards
@@ -2230,12 +2241,14 @@ def create_dram_sharded_program_descriptor(a, b, out, compute_config, bias=None,
     # ---- CBs ----
     cbs = [
         # The A K-block landing zone exists on every core the broadcast writes (same address everywhere).
-        _cb(CB_ACT_TILES, a.dtype, geom.a_tile_bytes, DEPTH_ACT * blk.block_m_tiles * blk.block_k_tiles, act_ranges),
+        _cb(
+            CB_ACT_TILES, a.dtype, geom.a_tile_bytes, blk.depth_act * blk.block_m_tiles * blk.block_k_tiles, act_ranges
+        ),
         _cb(
             CB_WEIGHT_TILES,
             b.dtype,
             geom.b_tile_bytes,
-            depth_weight * blk.block_k_tiles * blk.block_n_tiles,
+            blk.depth_weight * blk.block_k_tiles * blk.block_n_tiles,
             worker_ranges,
         ),
     ]
@@ -2272,7 +2285,7 @@ def create_dram_sharded_program_descriptor(a, b, out, compute_config, bias=None,
                 blk.num_k_blocks,
                 k_blocks_per_round,
                 geom.a_tile_bytes,
-                DEPTH_ACT,
+                blk.depth_act,
             )
             if act_on_writer
             else _DS_WRITER_ACT_ABSENT
@@ -2333,9 +2346,9 @@ def create_dram_sharded_program_descriptor(a, b, out, compute_config, bias=None,
                 1,
                 int(worker),
                 k_blocks_per_round,
-                DEPTH_ACT,
+                blk.depth_act,
                 int(not topo.out_in_place),  # ds_row_reads: the slice is not whole bank rows
-                depth_weight,
+                blk.depth_weight,
                 b_ahead,
                 int(not act_on_writer),  # ds_reader_act
                 *reader_accessor_ct,

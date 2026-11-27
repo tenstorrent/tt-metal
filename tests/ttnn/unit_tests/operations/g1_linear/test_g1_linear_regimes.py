@@ -88,6 +88,12 @@ def _need_grid(device, x=8, y=8):
         ),
         # Tall, narrow: M-only split, B broadcast.
         pytest.param((1, 4096, 256), (256, 128), "dram", BF16, ttnn.MathFidelity.HiFi4, {"R1e"}, id="tall_narrow"),
+        # FLUX.2 guidance linear_1 (bf16, K = 256): a 16 KB A K-block. The wide-split gate relaxation
+        # (ACT_STREAM_WIDE_MIN_KBLOCK_BYTES) keeps it on the A broadcast over the grid (verifier: 24 cores / 14.4 us
+        # on plain R1 before, 110 cores / 9.5 us after; stock 10.8 us).
+        pytest.param(
+            (1, 256), (256, 6144), "dram", BF16, ttnn.MathFidelity.HiFi2, {"R1b-bank", "R1b"}, id="flux_guidance_l1"
+        ),
     ],
 )
 def test_interleaved_regime(device, a_shape, b_shape, a_buf, b_dtype, fidelity, want):
