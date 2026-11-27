@@ -4,15 +4,20 @@
 # alias goes through the user's Mac and drops while it sleeps); results are fetched afterwards.
 #
 #   submit.sh <local worktree> <job script> [--time MIN] [--node N] [--tree2 <worktree>] [--with FILE]...
-#             [--env K=V]... [--name S] [--purpose TEXT] [--build-time MIN] [--prewarm]
+#             [--env K=V]... [--name S] [--purpose TEXT] [--build-time MIN] [--prewarm] [--wait-node MIN] [--repeat N]
 #       syncs the worktree (its HEAD by git bundle, its uncommitted and untracked files as a patch) to
 #       /data/smarton/fasth3/trees/<worktree folder name>, builds it in a CPU-only job when its compiled sources
 #       changed, then runs the job script as one device job (at most 10 min) on one idle node. Prints the run
 #       name, the remote run folder and the retry_when line.
+#       --wait-node MIN: when no candidate node may be taken now, the run's driver on the login node waits up to
+#       MIN minutes (at most 600) for one, with read-only checks; nothing is queued in Slurm meanwhile. Default 0.
+#       --repeat N: run the device job up to N times (at most 12) while the job script exits 75, which means "out of
+#       time, progress kept" (a cold node type fills its caches over several 10-minute jobs). Default 1.
 #   submit.sh <local worktree> --build-only [--time MIN] [--node N] [--prewarm]     sync and build, no device job
 #   submit.sh status <run>      exit 0: ended (prints the result), 1: still running, 255: alias down. Read-only.
 #   submit.sh fetch <run> [dest]   copy the run folder here (default /home/smarton/fasth3/data/exabox/<run>)
 #   submit.sh resume <run>      start the run's driver again after the login node lost it (adopts its jobs)
+#   submit.sh nodes [N,N]       read-only: which of our candidate nodes could be taken now, and why not
 #   submit.sh jobs              rewrite tt-project/exabox/JOBS.md from the cluster's records and commit it
 # Limits it enforces (fh-submit.sh on the login node, right before sbatch): at most 2 of our jobs at a time, only
 # a plain-IDLE node that was idle 2 h (or ran only our jobs), device job <= 10 min, build job <= 45 min, never 20.
@@ -35,6 +40,7 @@ jobs_md() {
   rm -f $tmp
 }
 case ${1:-} in
+  nodes) $SSH "bash $F/bin/fh-submit.sh --check --mode device --node ${2:-auto}" 2>/dev/null; rc=$?; [ $rc = 0 ] || { echo "[exabox] alias $H is down or the toolkit is missing"; exit 255; }; exit 0;;
   status)
     run_ok "$2"; R=$F/runs/$2
     out=$($SSH "cd $R 2>/dev/null || { echo NO_RUN; exit 0; }; cat chain.state 2>/dev/null | tr '\t' ' ' | sed 's/^/chain: /'; tail -4 run.log 2>/dev/null
@@ -55,22 +61,24 @@ case ${1:-} in
     jobs_md; echo "$D"; exit 0;;
   resume)
     run_ok "$2"; up; $SSH "cd $F/runs/$2 && { setsid nohup bash $F/bin/fh-run.sh $F/runs/$2 > driver.log 2>&1 < /dev/null & } ; sleep 2; cat driver.log" ; exit 0;;
-  ''|-h|--help) sed -n 2,20p "$0"; exit 0;;
+  ''|-h|--help) sed -n 2,24p "$0"; exit 0;;
 esac
 
 W=$(readlink -f "$1") || die "no worktree $1"; shift
 git -C "$W" rev-parse HEAD > /dev/null 2>&1 || die "$W is not a git worktree"
-JOB=; BUILD_ONLY=0; MIN=; BUILD_MIN=40; NODE=auto; W2=; WITH=(); ENVS=(); NAME=; PURPOSE=; PREWARM=0
+JOB=; BUILD_ONLY=0; MIN=; BUILD_MIN=40; NODE=auto; W2=; WITH=(); ENVS=(); NAME=; PURPOSE=; PREWARM=0; WAIT_NODE=0; REPEAT=1
 if [ "${1:-}" = --build-only ]; then BUILD_ONLY=1; shift; else JOB=$(readlink -f "${1:?job script}") && [ -f "$JOB" ] || die "no job script"; shift; fi
 while [ $# -gt 0 ]; do case $1 in
   --time) if [ $BUILD_ONLY = 1 ]; then BUILD_MIN=$2; else MIN=$2; fi; shift 2;; --build-time) BUILD_MIN=$2; shift 2;;
   --node) NODE=$2; shift 2;; --tree2) W2=$(readlink -f "$2"); shift 2;; --with) [ -f "$2" ] || die "no file $2"; WITH+=("$(readlink -f "$2")"); shift 2;;
   --env) case $2 in [A-Za-z_]*=*) ENVS+=("$2");; *) die "--env takes K=V";; esac; shift 2;; --name) NAME=$2; shift 2;;
-  --purpose) PURPOSE=$2; shift 2;; --prewarm) PREWARM=1; shift;; *) die "unknown option $1";; esac; done
+  --purpose) PURPOSE=$2; shift 2;; --prewarm) PREWARM=1; shift;; --wait-node) WAIT_NODE=$2; shift 2;; --repeat) REPEAT=$2; shift 2;; *) die "unknown option $1";; esac; done
 MIN=${MIN:-10}
 for m in "$MIN" "$BUILD_MIN"; do case $m in ''|*[!0-9]*|20) die "times are whole minutes, and never 20";; esac; done
 [ "$MIN" -ge 1 ] && [ "$MIN" -le 10 ] || die "a device job gets at most 10 min (--time $MIN): split the run into jobs"
 [ "$BUILD_MIN" -ge 1 ] && [ "$BUILD_MIN" -le 45 ] || die "a build job gets at most 45 min"
+case $WAIT_NODE in ''|*[!0-9]*) die "--wait-node takes whole minutes";; esac; [ "$WAIT_NODE" -le 600 ] || die "--wait-node is at most 600 min"
+case $REPEAT in ''|*[!0-9]*) die "--repeat takes a count";; esac; [ "$REPEAT" -ge 1 ] && [ "$REPEAT" -le 12 ] || die "--repeat is 1 to 12"
 T1=$(basename "$W" | tr -c 'A-Za-z0-9._\n-' '_'); T2=; [ -z "$W2" ] || T2=$(basename "$W2" | tr -c 'A-Za-z0-9._\n-' '_')
 [ "$T1" != "$T2" ] || die "the two worktrees need different folder names"
 NAME=${NAME:-$([ $BUILD_ONLY = 1 ] && echo build || basename "$JOB" .sh)-$T1}; case $NAME in *[!A-Za-z0-9._-]*) die "bad --name";; esac
@@ -78,7 +86,7 @@ PURPOSE=${PURPOSE:-${TTP_TASK:+t${TTP_TASK#t} }$NAME}
 LT=${TTP_TASK:+t${TTP_TASK#t}}; LT=${LT:-fasth3}
 RUN=$NAME-$(date -u +%m%dT%H%M%S); R=$F/runs/$RUN
 up
-n=$($SSH "squeue -h -u \$USER -o %i 2>/dev/null | grep -vi topology | wc -l"); [ "${n:-9}" -lt 2 ] || { say "refused: $n of our jobs already hold or wait for exabox nodes (limit 2)"; exit 3; }
+n=$($SSH "squeue -h -u \$USER -o %i 2>/dev/null | grep -vi topology | wc -l"); [ "${n:-9}" -lt 2 ] || [ "$WAIT_NODE" -gt 0 ] || { say "refused: $n of our jobs already hold or wait for exabox nodes (limit 2)"; exit 3; }
 TMP=$(mktemp -d); trap 'rm -rf $TMP' EXIT
 rsync -a -e "ssh -o BatchMode=yes -o ConnectTimeout=15" $X/remote/ $ROOT/tt-project/harness/templates/chain/chainlib.sh $H:$F/bin/ || die "toolkit sync failed"
 $SSH "mkdir -p $R $F/trees $F/runs" || die "cannot create $R"
@@ -100,11 +108,11 @@ sync_tree() {  # <local worktree> <remote tree name>: bundle (only what the remo
     say "$name: uncommitted files go as a patch: $(GIT_INDEX_FILE=$idx git -C "$w" diff --cached --name-only HEAD | head -8 | tr '\n' ' ')"
     patch=$R/$name.patch
   else rm -f $TMP/$name.patch; fi
-  ls $TMP/$name.bundle $TMP/$name.patch 2>/dev/null | xargs -r -I{} rsync -a -e "ssh -o BatchMode=yes -o ConnectTimeout=15" {} $H:$R/ || die "$name: transfer failed"
+  for f in $TMP/$name.bundle $TMP/$name.patch; do [ ! -f $f ] || rsync -a -e "ssh -o BatchMode=yes -o ConnectTimeout=15" $f $H:$R/ || die "$name: transfer failed"; done
   $SSH "bash $F/bin/fh-sync.sh $name $sha $bundle $patch" || die "$name: sync on exabox failed"
 }
 sync_tree "$W" $T1; [ -z "$W2" ] || sync_tree "$W2" $T2
-{ printf 'TREES=%q\nNODE=%q\nMIN=%q\nBUILD_MIN=%q\nNAME=%q\nPURPOSE=%q\nBUILD_ONLY=%q\nPREWARM=%q\n' "$T1${T2:+,$T2}" "$NODE" "$MIN" "$BUILD_MIN" "$NAME" "$PURPOSE" "$BUILD_ONLY" "$PREWARM"; } > $TMP/run.env
+{ printf 'TREES=%q\nNODE=%q\nMIN=%q\nBUILD_MIN=%q\nNAME=%q\nPURPOSE=%q\nBUILD_ONLY=%q\nPREWARM=%q\nWAIT_NODE=%q\nREPEAT=%q\n' "$T1${T2:+,$T2}" "$NODE" "$MIN" "$BUILD_MIN" "$NAME" "$PURPOSE" "$BUILD_ONLY" "$PREWARM" "$WAIT_NODE" "$REPEAT"; } > $TMP/run.env
 : > $TMP/job.env; for e in "${ENVS[@]}"; do printf '%s=%q\n' "${e%%=*}" "${e#*=}" >> $TMP/job.env; done
 [ $BUILD_ONLY = 1 ] || cp "$JOB" $TMP/job.sh
 for f in "${WITH[@]}"; do cp "$f" $TMP/; done
@@ -115,7 +123,7 @@ if [ $BUILD_ONLY != 1 ]; then
   lrc=$?; [ $lrc != 2 ] || { say "the device lint refused the job script: nothing submitted"; exit 2; }
   [ $lrc = 0 ] || say "device lint could not run (rc $lrc); continuing"
 fi
-$SSH "cd $R && { setsid nohup bash $F/bin/fh-run.sh $R > driver.log 2>&1 < /dev/null & } ; for i in \$(seq 20); do grep -qE '	(job|refused)' chain.state 2>/dev/null && break; [ -f run.rc ] && break; sleep 5; done; cat run.log 2>/dev/null; cat run.rc 2>/dev/null"
+$SSH "cd $R && { setsid nohup bash $F/bin/fh-run.sh $R > driver.log 2>&1 < /dev/null & } ; for i in \$(seq 20); do grep -qE '	(job|refused)' chain.state 2>/dev/null && break; [ -f run.rc ] && break; grep -q 'waiting for a usable node' run.log 2>/dev/null && break; sleep 5; done; cat run.log 2>/dev/null; cat run.rc 2>/dev/null"
 jobs_md
 echo "run=$RUN"
 echo "remote=$H:$R"

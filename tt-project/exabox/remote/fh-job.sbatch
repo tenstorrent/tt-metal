@@ -38,7 +38,8 @@ if [ "$FH_MODE" = build ]; then
     cp $F/trees/.$t.want $J/want-$t; left=$((END - $(date +%s) - 90)); [ $left -ge 60 ] || { log "no time left for tree $t"; exit 20; }
     log "build tree $t ($(sed -n 1p $J/want-$t)), up to $left s"
     ( cd $W && CCACHE_BASEDIR=$W timeout --foreground -k 10 $left nice -n 5 bash build_metal.sh --release --enable-ccache --cpm-source-cache $F/cpm-cache ) > $J/build-$t.log 2>&1
-    rc=$?; [ $rc = 0 ] || { log "build of $t failed rc=$rc:"; grep -m5 -nE 'error|Error|FAILED' $J/build-$t.log; tail -20 $J/build-$t.log; exit 20; }
+    rc=$?; [ $rc != 124 ] || { log "build of $t ran out of time (progress kept: ninja and ccache)"; tail -3 $J/build-$t.log; exit 75; }
+    [ $rc = 0 ] || { log "build of $t failed rc=$rc:"; grep -m5 -nE 'error|Error|FAILED' $J/build-$t.log; tail -20 $J/build-$t.log; exit 20; }
     [ -f $W/ttnn/ttnn/_ttnn.so ] && [ -f $W/build_Release/lib/_ttnncpp.so ] || { log "build of $t left no _ttnn.so"; exit 21; }
     cmp -s $J/want-$t $F/trees/.$t.want || { log "tree $t changed during the build"; exit 22; }
     cp $J/want-$t $F/trees/.$t.built; log "tree $t built in $(( $(date +%s) - T0 )) s since job start"

@@ -2,7 +2,8 @@
 # Everything of ours on exabox is under $F. Slurm commands here print a "topology" banner: filter it.
 F=/data/smarton/fasth3
 FH_PART=bh_wan_machines                      # the user's partition; others only by --part, never bh_sc36_2
-FH_NODES="bh-glx-120-a08u02 bh-glx-120-a07u02 bh-glx-120-a07u08"   # candidates in order (EXABOX.md node table)
+# candidates in order (EXABOX.md node table). a08u02 left the list on 11-26: the cluster drained it (health check).
+FH_NODES="bh-glx-120-a07u02 bh-glx-120-a07u08 bh-glx-120-a06u02 bh-glx-120-a06u08 bh-glx-120-a09u02"
 FH_MAX_JOBS=2                                # at most 2 nodes for all of FastH3 (each job holds one whole node)
 fh_alloc() { echo "$(date -u +%FT%TZ) $*" >> $F/alloc.log; }
 fh_slurm() { "$@" 2>/dev/null | grep -vi topology; }
