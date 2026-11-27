@@ -128,3 +128,32 @@ Read with `python3 tt-project/t777/analyze.py rows` (task #777 continues #764).
 - Left: once #777 holds blx04, relaunch chain764b unchanged, then `analyze.py sweep` -> a "Tau sweep split" section
   here (fixed cost, cost per kept block, tau -100 against dense, pre-pass share, at 243 and 158 frames), named for
   #767 (the kernel work stays there); send sulphur the per-tau numbers.
+
+## User msg #999 (21:45 PST 11-26): per-step target 1.55x, HyperFlow recipe
+
+New target (user, order o93): every sparse step at least 1.55x over dense, HyperFlow's recipe as the starting
+point (dense_steps=2, dense_layers=(0,1), tau 1.0, diag threshold, no sinks). The e2e target stays 3.7 s (user #990).
+
+Where the rows above stand against it (after tree, tau 1.0, 50 layers, 8 forwards):
+
+| clip | dense ms/step | Sol ms/step | now | 1.55x needs | short by |
+|---|---|---|---|---|---|
+| 10 s (243 frames) | 1880 | 1414 | 1.33x | 1213 | 201 ms/step, 4.0 ms per layer |
+| 6 s (158 frames) | 1046 | 762 | 1.37x | 675 | 87 ms/step, 1.7 ms per layer |
+
+- Per layer, attention with the pre-pass must go from 14.2 to 10.2 ms at 10 s (dense 23.5; density x dense is
+  about 5) and from 6.5 to 4.8 ms at 6 s (dense 12.2; density x dense is about 2.8). The rest of a layer
+  (14 ms at 10 s, 8.7 ms at 6 s) is untouched by Sol. So the target is reachable from the 9-10 ms per layer that
+  does not follow density, without a sparser mask. The tau sweep split says how much of that is fixed.
+- At 1.55x per step the 10 s clip would take about 11.6 s e2e (now 13.15), still 3.1x over 3.7 s.
+- Our hookup against HyperFlow's recipe: same tau 1.0 and diag threshold. Ours is sparse on all 8 forwards and
+  all 50 layers (theirs: 2 dense steps, layers 0 and 1 dense), and ours keeps a dense sink prefix (text,
+  condition and audio rows: 14 blocks at 10 s, 9 at 6 s; theirs: no sinks). The sink prefix is what overloaded
+  one core before #65585. No quality number against dense exists for our rows yet (theirs: PSNR about 23 dB).
+- Not measured here, named for the plan (#763) and #767: a HyperFlow-recipe arm (no sinks, 2 dense steps,
+  layers 0-1 dense) needs a switch in the hookup (`_set_sol_attention` passes the sink length; steps and layers
+  are not switchable today) and a PSNR check against dense.
+
+State 21:55 PST 11-26: #777 still has no `resource:blx04` label (labels: follows:764, pin:required), so its runs
+hold no device and the tau sweep has not started. The 21:41 wake fired because its probe matched the label's name
+inside the task's own hand-off text; the probe now reads the labels field only.
