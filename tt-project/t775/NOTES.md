@@ -40,7 +40,7 @@ Acceptance lines this plan and every task it proposes carry (user #975, user #99
 | Hardware | 8 B300 (page) or 8 GB200 (paper) | 32 Blackhole chips | |
 | Precision | not stated on the page; paper: MXFP8 GEMMs in blocks 2-46, INT8/FP8 on the wire, BF16 elsewhere | bf16, LoFi ring attention, HiFi2 matmuls | Sol-H3 sections 3.2, 3.3 |
 | Time includes | text encode, denoise, video and audio VAE decode, sync; not model load, compile, warm-up or MP4 encode; median of 3 after 1 warm-up (page), of 5 after 2 (paper) | gen wall: same stages, no export | Sol-H3 Table 1 note |
-| 10 s, 4 forwards | **3.732 s** (8 B300), 3.350 s (8 GB200); 6.99 s / 6.21 s on 4 GPUs | measured by #793 (blx04 jobs 730, 736; mean of 2 warm reps): dense 10.05 s (10.43, 9.68), default Sol (first step dense) 9.68 s (10.46, 8.90); earlier dense 9.69 s (t748/NOTES.md:9); paired on exabox bh-glx-120-a07u08 (Slurm job 240611, median of 3 reps): dense 10.51 s, default Sol 8.56 s; Sol all-sparse 7.5 s is still derived (its job is queued); served f102 10.10 s | Sol-H3 page; Sol-H3 Table 1 |
+| 10 s, 4 forwards | **3.732 s** (8 B300), 3.350 s (8 GB200); 6.99 s / 6.21 s on 4 GPUs | measured by #793 (blx04 jobs 730, 736; mean of 2 warm reps): dense 10.05 s (10.43, 9.68), default Sol (first step dense) 9.68 s (10.46, 8.90); earlier dense 9.69 s (t748/NOTES.md:9); paired on exabox bh-glx-120-a07u08 (Slurm job 240611, median of 3 reps): dense 10.51 s, default Sol 8.56 s; Sol all-sparse measured on blx04 (job 811, paired with default Sol, median of 3 reps): 8.09 s against 8.66 s, first forward 1.44 against 1.88 s, VAE decode 1.9-2.1 s on a busy host (7.5 s with a 1.35 s decode); served f102 10.10 s | Sol-H3 page; Sol-H3 Table 1 |
 | 5 s, 4 forwards | 1.653 s (8 B300), 1.434 s (8 GB200) | measured by #793 (blx04 job 811; both arms in one job, median of 3 reps): dense 4.63 s, default Sol 3.70 s (later steps 730 -> 581 ms, 1.26x; of the 0.93 s between them 0.44 s is Sol, the rest VAE decode spread on a busy host) | t793/NOTES.md |
 | 6 s, 4 forwards | not published; 2.25 s by interpolation (17.5 ms per frame) | measured by #772 (blx04 jobs 720, 723; no stage lines): dense 5.80 s, Sol with a dense first step and no sinks 5.53 s; Sol all-sparse 4.3 s is still derived (jobs 688/690); with stage lines by #793 (blx04 job 811, median of 3 reps): dense 5.47 s, default Sol 4.62 s (later steps 1053 -> 774 ms, 1.36x); served 6.48 s | t793/NOTES.md |
 | LightX2V (`h3-lightx2v`), 4 forwards | no row for this adapter; the clip targets above apply | measured by #793 (blx04 jobs 769, 787; both arms in one job, median of 3 reps): 10 s dense 12.21 s, default Sol 9.85 s; 6 s dense 6.17 s, default Sol 5.02 s | t793/NOTES.md |
@@ -104,8 +104,11 @@ The same pair in one job on exabox bh-glx-120-a07u08 (Slurm job 240611, median o
 8.56 s = 0.21 + 0.11 + 2.13 + 3 x 1.513 + 1.45 + 0.06 + 0.04. Later steps 1.43x; clip -1.911 s =
 later steps -1.932 + tail, VAE and other +0.020, residue 0.000. Not comparable with the blx04
 rows as an A/B (another node).
-Still derived: Sol with all 4 steps sparse, 100 + 4 x 1414 + 1350 + 420 = 7.5 s at 10 s and 4.3 s
-at 6 s. Measured at 6 s by #772 (jobs 720 and 723, t2v): 5.80 s dense and 5.53 s for its hf1 arm
+Sol with all 4 steps sparse at 10 s is measured (#793 blx04 job 811, median of 3 reps): 8.09 s =
+text encode 0.21 + preamble 0.10 + first step 1.44 + 3 x 1.426 + VAE decode 1.93 + audio 0.06 +
+other 0.04, against 8.66 s for default Sol in the same job (first step 1.88): the sparse first step
+saves 0.44 s. The derivation 100 + 4 x 1414 + 1350 + 420 = 7.5 s holds for a 1.35 s VAE decode.
+Still derived: 4.3 s all-sparse at 6 s. Measured at 6 s by #772 (jobs 720 and 723, t2v): 5.80 s dense and 5.53 s for its hf1 arm
 (Sol with a dense first step, no sinks).
 
 LightX2V, 4 forwards, measured by #793 (blx04 jobs 769 and 787; both arms in one job, median of 3
@@ -268,7 +271,7 @@ low-res step about 300 (250-400; unmeasured). 6 s sparse 555 (465; best 326). VA
 
 | Clip | Target | Today dense / Sol | Attention plan + #769 | + B, C | + D | + E on 10Eros | + D + E | Best case |
 |---|---|---|---|---|---|---|---|---|
-| 10 s, 4 fwd | 3.7 | 10.05 / 9.68 measured (#793); 10.51 / 8.56 paired on exabox; 9.4 / 8.0 with a 1.35 s VAE decode; 7.5 all-sparse derived | 6.0 | 5.2 | 4.6 | 4.0 | 3.7 | 2.7-3.2 |
+| 10 s, 4 fwd | 3.7 | 10.05 / 9.68 measured (#793); 10.51 / 8.56 paired on exabox; 9.4 / 8.0 with a 1.35 s VAE decode; all-sparse 8.09 measured (7.5 with a 1.35 s decode) | 6.0 | 5.2 | 4.6 | 4.0 | 3.7 | 2.7-3.2 |
 | 6 s, 4 fwd | 2.25 (interp.) | 5.47 / 4.62 measured (#793 job 811); 5.80 / 5.53 measured (#772; Sol with a dense first step); 4.3 all-sparse derived | 3.8 | 3.2 | 2.8 | 2.6 | 2.4 | 1.8-2.0 |
 | 10 s, 8 fwd | 6.2 (derived) | 16.9 / 13.1 | 10.1 | 8.9 | - | 6.5 | - | 4.8-6.4 |
 | 6 s, 8 fwd | 3.65 (derived) | 9.65 / 7.4 | 6.2 | 5.4 | - | 4.1 | - | 3.0-3.9 |
