@@ -29,9 +29,65 @@ Update (user #975, 20:02 PST 11-26): Fable xhigh; the bar is a sparse op whose c
   Results: chain764b.results; done marker chain764b.done.
 - Asked sulphur who lands H3_SOL_ATTN on ltx-rt: note 30e9c7e3689f7ad6.
 
-Next step: read each diag.json and run.log:
-- ms/step for the dense and sol arms;
-- gen walls;
-- per-call ms of the dense op, the sparse op and the prepass;
-- mask density and core_max_over_mean.
-Then judge the stop condition (Sol < 1.05x at 10 s because of real density), and, if LB helps, design its off switch for ltx-rt.
+## Results, 10 s (243 frames), blx04, 2026-11-26 PST
+
+10Eros-Max, 1344x768, 9 steps (8 forwards), seed 0, one Galaxy 4x8, LoFi in both arms, Sol at tau 1.0 (the default).
+Per arm: one cold eager gen with per-call timing, then 2 timed traced gens. ms/step is the pipeline's own
+"denoise breakdown" line and is the number to trust; eager per-call ms sits between two device syncs and overstates
+Sol against dense by about 3 ms per layer.
+
+| tree | arm | ms/step (2 gens) | gen wall s | eager ms per attention call |
+|---|---|---|---|---|
+| before (ltx-rt 1f6fc2948dfa + hookup), job 684 | dense LoFi | 1877, 1889 | 16.87, 17.03 | 24.08 |
+| before, job 684 | Sol | 1771, 1770 | 15.94, 15.94 | sparse 23.22 + pre-pass about 1.5 |
+| after (+ #66708, #66767 kernel part, #65585), job 685 | dense LoFi | 1873, 1888 | 16.80, 17.04 | 24.19 |
+| after, job 685 | Sol | 1414, 1414 | 13.10, 13.20 | sparse 16.37 (p10 15.7, p90 17.7) + pre-pass about 1.2 |
+
+- Before: Sol is 1.06x per step and e2e (16.95 -> 15.94 s). After: 1.33x per step (1880 -> 1414 ms), e2e
+  16.92 -> 13.15 s (1.29x). The saving is 466 ms/step, about 9.3 ms per layer.
+- The stop condition (Sol under 1.05x at 10 s because of real density) is not hit: density is 0.20-0.23.
+- Mask at tau 1.0 (10 dumps: layers 0, 12, 24, 36, 48 at forwards 2 and 6): kept-block density 0.201-0.228;
+  per-core load max/mean 3.24-3.78; per-SP-device max/mean 1.27-1.35 (device 0 keeps 0.28, device 7 0.14-0.15);
+  14 sink blocks; row 0 is 0.956 dense. Dumps: /home/smarton/fasth3/data/t764/masks/f243/mask_sol_step{1,5}_layer{0,12,24,36,48}.npz
+- Pre-pass: 335 of 400 calls at 1.2-1.5 ms; 62-64 calls spike over 3 ms (median 10 ms); 57-95 ms per forward in total.
+- Cause of the old 0.99-1.07x: the dense sink-prefix rows all sit on SP device 0 and on one core per head. That core
+  carries 3.2-3.8x the mean load and the whole ring waits on it. #65585's load balancing spreads those rows
+  (sparse op 23.2 -> 16.4 ms per call). Fidelity was not the cause: Sol already ran LoFi.
+- Distance from "density x dense": dense is about 23-24 ms per call; Sol after is about 14-15 ms per layer with the
+  pre-pass, about 0.6 of dense at 0.21 density. The ideal is about 5 ms, so 9-10 ms per layer does not follow
+  density yet (pre-pass 1.2-1.7 ms of it). chain764b's tau sweep splits the rest into fixed cost and cost per kept block.
+- e2e stage split at 10 s (timed gens, job 685; user #990 keeps the e2e target at NVIDIA's 3.7 s for this clip):
+  dense 16.9 s = preamble 0.1 + first step 1.9 + 7 steady steps 13.1-13.2 + VAE decode 1.35-1.37 + about 0.3 other;
+  Sol after 13.15 s = preamble 0.1 + first step 1.4 + 7 steady steps 9.9 + VAE decode 1.34-1.37 + about 0.35 other.
+  Denoise is 11.4 s (87%) of the Sol clip, VAE decode 1.35 s (10%), the rest about 0.4 s (3%).
+- Output: dense md5 2f47fdc91a1ebac1f364fde362dea520 in both trees (identical). Sol before 75b0a546282b0f507f8d2b6c4a3277bf,
+  Sol after 1898eee287794706edfd6407ee0ec13d: the after-tree kernel changes Sol's output. Stills at 3 s
+  (out_{before,after}_f243/mp4/{dense,sol}_f243_s0_t3s.png) are all clean fox-in-snow frames; composition differs
+  between arms, and Sol after looks slightly softer and darker. One still is not a quality verdict (#772: VBench, 5 seeds).
+- Job 677 (before-243, first try) failed with exit 124: a cold start, not an overrun. The VAE decoder cache did not
+  exist (46 s convert, 29 s write, 14 s reload), the cold dense gen compiled kernels (first step 37 s) and the cold VAE
+  decode took about 2 min, so the Sol arm ran out of the 570 s budget. First error line:
+  "[t764] tree before frames 243 rc=124" (run764.sh's own budget guard). The broker's post-job health gate reset the
+  mesh and verified health at 20:41 PST. The retry (job 684) passed in 198 s on warm caches.
+- Sulphur's "SOL" rows (its run 21002, /home/smarton/sulphur/t6767/drv/rows.jsonl) are arm "vsa":
+  MINIMAX_H3_VSA_SPARSITY=0.9 (render.py:27), the VSA top-k path at HiFi2 (attention_minimax_h3.py:227), written
+  2026-11-25 before the H3_SOL_ATTN hookup existed. They do not measure real Sol; plan #763's finding holds.
+
+## Results, 6 s (158 frames)
+
+Not in at the 21:15 PST hand-off: chain764 was still on before-158 (its submit waited behind #767's job 687).
+Rows go here from /home/smarton/fasth3/data/t764/out_{before,after}_f158/ (run.log "denoise breakdown" lines, mp4/diag.json)
+once chain764.results lists before-158 and after-158.
+
+## Hand-off state
+
+- Sulphur lands H3_SOL_ATTN and the follow-ups on ltx-rt (its task #7055): nothing from here is pushed.
+  Branch for sulphur: t764-sol-10eros-tip at f5a3c0431f34 in /home/smarton/fasth3/tt-metal (worktree
+  tt-project/worktrees/t764tip): origin/ltx-rt b6a4576a6e21 + hookup 577d5aaaa5a3 + f0a9f55546a8 (#66708) +
+  1f4de08ebe8a (#66767 kernel part) + f5a3c0431f34 (#65585). It is a cherry-pick copy of the measured tree
+  (t764-sol-10eros at dd353bb06b04 on 1f6fc2948dfa); the only difference is ltx-rt's cache.py commit. Not rebuilt or run.
+  Sent to sulphur: note aa74ba0bb740b76c (branch + per-step numbers, reply to 9c650ac6ee841eb1) and
+  note b9bc32ca8c6c773a (table paths + one-line result, reply to 4b05dc1a2155f69d).
+- o93: progress recorded; the `gap` receipt waits for the 6 s rows (continue task).
+- Left for the continue task: add the 6 s rows above, record the o93 `gap` receipt, read chain764b's tau sweep (per-call ms against
+  density -> fixed cost and cost per kept block), and pass the split to #767 (the kernel work).
