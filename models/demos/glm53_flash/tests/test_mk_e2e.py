@@ -15,6 +15,9 @@ must equal the cold run's. Logs MK_PREFIX: lines (TTFT of the attach vs the cold
 GLM53_MK_PREFIX_SPILL=1 (with GLM53_MK_PREFIX=1): the host tier's round trip in between -- A's entry 0 exported to host
 (export_snapshot, the state-export staging allocated before the warm-up's captures), entry 0 clobbered with another
 slot's state, the blob imported into entry 1 (import_snapshot) and B attached THERE: B == B_cold proves the restore.
+GLM53_MK_PREFIX_CUT=<rows> (with GLM53_MK_PREFIX=1 and GLM53_PF_KDA_SNAPSHOT=1): A's snapshot at P = PREFIX_LEN + rows is
+taken INSIDE A's last pass (snapshot_cut: the served GLM53_STACK_PREFIX_CUT) and checked against a prefill that ENDED at
+P (run_prefix_cut): the two entries bitwise, then B attached there == that prefill's continuation (MK_PREFIX_CUT lines).
 
 Image input (GLM53_MK_IMAGE_FEATS=<.pt> and / or GLM53_MK_IMAGE=<png>): every user's prompt is the image prompt (the
 HF processor's ids: chat template + image placeholder run; from the file, else the processor on the png) and its
@@ -88,6 +91,9 @@ PREFIX_TAIL = int(os.environ.get("GLM53_MK_PREFIX_TAIL", "256"))
 # and writes garbage into slot 0's state / pages.
 PF_BENCH = int(os.environ.get("GLM53_MK_PF_BENCH", "0") or 0)
 PREFIX_SPILL = os.environ.get("GLM53_MK_PREFIX_SPILL", "0") == "1"
+# GLM53_MK_PREFIX_CUT=<rows> (with GLM53_MK_PREFIX=1, GLM53_PF_KDA_SNAPSHOT=1, GLM53_MK_B >= 4, >= 2 pool entries): the
+# in-pass prefix snapshot (the served GLM53_STACK_PREFIX_CUT) at P = PREFIX_LEN + rows instead -- run_prefix_cut
+PREFIX_CUT = int(os.environ.get("GLM53_MK_PREFIX_CUT", "0") or 0)
 _ISL_SEQ = PREFIX_LEN + PREFIX_TAIL if PREFIX else ISL  # the longest prompt the cache must hold
 SEQ = int(os.environ.get("GLM53_MK_SEQ", str(max(2048, 1 << (_ISL_SEQ + OSL + 64).bit_length()))))
 GALAXY = tuple(MESH) == GD.GALAXY
@@ -249,6 +255,115 @@ def _blob_nbytes(blob) -> int:
     if isinstance(blob, (list, tuple)):
         return sum(_blob_nbytes(v) for v in blob)
     return 0
+
+
+def _blob_diff(a, b, path: str = "", bits: bool = False) -> list:
+    """the paths where two export blobs differ: tensors by dtype, shape and every value (bits: every bit -- a -0.0
+    against a +0.0 counts too, which an identity step's S + 0 can make of an exact -0.0); anything else by =="""
+    if isinstance(a, torch.Tensor) or isinstance(b, torch.Tensor):
+        raw = lambda t: t.reshape(-1).contiguous().view(torch.uint8) if bits else t  # noqa: E731
+        same = (isinstance(a, torch.Tensor) and isinstance(b, torch.Tensor) and a.dtype == b.dtype
+                and a.shape == b.shape and torch.equal(raw(a), raw(b)))  # fmt: skip
+        return [] if same else [path or "/"]
+    if isinstance(a, dict) and isinstance(b, dict):
+        if set(a) != set(b):
+            return [f"{path}/keys"]
+        return [d for k in a for d in _blob_diff(a[k], b[k], f"{path}/{k}", bits)]
+    if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
+        if len(a) != len(b):
+            return [f"{path}/len"]
+        return [d for i, (x, y) in enumerate(zip(a, b)) for d in _blob_diff(x, y, f"{path}/{i}", bits)]
+    return [] if a == b else [path or "/"]
+
+
+def run_prefix_cut(gen, kv, ids_a: list[int], ids_b: list[int], prefix_len: int, cut: int, osl: int, sync) -> dict:
+    """GLM53_MK_PREFIX_CUT: the snapshot at P = prefix_len + cut taken INSIDE A's last pass (prefill_forward's
+    snapshot_cut: the TP prefill's bounded KDA cut scan, GLM53_PF_KDA_SNAPSHOT=1), against a prefill that ENDED at P:
+      A      ids_a in slot 0: [0, prefix_len) head-less, then its tail [prefix_len, end_a) as ONE pass with snapshot_cut
+             -> entry 0 = A's state at P; A released (its blocks stay cached);
+      B_ref  ids_b in slot 2 on its own blocks: [0, P) head-less, its state -> entry 1 (snapshot_slot, upto P) -- a
+             prefill ended at P whose last piece [prefix_len, P) replays the key (bucket, window) of A's tail pass (the
+             precondition, checked) -- then [P, end_b);
+      B      ids_b in slot 1: a NEW request attaching to entry 0 at P on A's first P / 64 blocks, [P, end_b) -- the same
+             piece as B_ref's continuation;
+      B_cold ids_b in slot 3 from position 0 (its own chunks: [prefix_len, end_b) one pass): logged, not gated.
+    Gates (the caller): entry 0 == entry 1 in every value (export_snapshot at P: every KDA layer's recurrent state and
+    conv rows + the DSA pooled keys of the units < P; their bits are compared and logged too), then B's greedy ids ==
+    B_ref's."""
+    from models.autoports.zai_org_glm_5_3_flash.tt.sampling import GREEDY
+
+    bs, P = gen.backend.block_size, prefix_len + cut
+    assert prefix_len % gen.backend.prefill_chunk_tokens == 0, (prefix_len, gen.backend.prefill_chunk_tokens)
+    common = next((i for i, (x, y) in enumerate(zip(ids_a, ids_b)) if x != y), min(len(ids_a), len(ids_b)))
+    assert cut > 0 and P % 128 == 0 and P < common and P < len(ids_a), (cut, P, common, len(ids_a))
+    tpp = getattr(gen.backend, "tpp", None)
+    if tpp is not None:  # the identity's precondition: both pieces below P replay the same key
+        key_a, key_r = tpp.plan(prefix_len, len(ids_a) - prefix_len), tpp.plan(prefix_len, cut)
+        assert (
+            key_a == key_r
+        ), f"A's tail pass replays {key_a}, the prefill ended at P {key_r}: choose PREFIX_TAIL / CUT"
+    gen.check_context(len(ids_b), osl)
+    nxt = [1]  # block 0 is the null block
+
+    def fresh(n_tok: int) -> list[int]:
+        n = -(-n_tok // bs)
+        nxt[0] += n
+        return list(range(nxt[0] - n, nxt[0]))
+
+    row_a = fresh(len(ids_a))
+    row_b = row_a[: P // bs] + fresh(len(ids_b) + osl - P)
+    row_r, row_c = fresh(len(ids_b) + osl), fresh(len(ids_b) + osl)
+    pt = lambda row: torch.tensor([row], dtype=torch.int64)  # noqa: E731
+    ids = lambda v: torch.tensor([v], dtype=torch.int64)  # noqa: E731
+    gen.shared_pages = True
+    out = {}
+    sync()
+    t0 = time.perf_counter()
+    gen.prefill_forward(ids(ids_a[:prefix_len]), page_table=pt(row_a), kv_cache=kv, prompt_lens=[prefix_len],
+                        empty_slots=[0], start_pos=[0], sampling_params=[GREEDY], sample_rows=[False])  # fmt: skip
+    first = gen.prefill_forward(ids(ids_a[prefix_len:]), page_table=pt(row_a), kv_cache=kv,
+                                prompt_lens=[len(ids_a) - prefix_len], empty_slots=[0], start_pos=[prefix_len],
+                                sampling_params=[GREEDY], snapshot_cut={0: (0, P)})  # fmt: skip
+    out["ttft_a"], out["first_a"] = time.perf_counter() - t0, int(first[0])
+    gen.release_slot(kv, 0)
+    sync()
+    t0 = time.perf_counter()
+    gen.prefill_forward(ids(ids_b[:P]), page_table=pt(row_r), kv_cache=kv, prompt_lens=[P], empty_slots=[2],
+                        start_pos=[0], sampling_params=[GREEDY], sample_rows=[False])  # fmt: skip
+    gen.snapshot_slot(kv, 2, 1, upto=P)
+    sync()
+    out["ttft_ref_p"] = time.perf_counter() - t0
+    t0 = time.perf_counter()
+    blob_cut, blob_ref = gen.export_snapshot(kv, 0, n_tokens=P), gen.export_snapshot(kv, 1, n_tokens=P)
+    out["export_s"], out["blob_bytes"] = time.perf_counter() - t0, _blob_nbytes(blob_cut)
+    out["entry_diff"], out["entry_bits"] = _blob_diff(blob_cut, blob_ref), _blob_diff(blob_cut, blob_ref, bits=True)
+    t0 = time.perf_counter()
+    first = gen.prefill_forward(ids(ids_b[P:]), page_table=pt(row_r), kv_cache=kv, prompt_lens=[len(ids_b) - P],
+                                empty_slots=[2], start_pos=[P], sampling_params=[GREEDY])  # fmt: skip
+    out["ttft_ref"], first_r = time.perf_counter() - t0, int(first[0])
+    sync()
+    t0 = time.perf_counter()
+    first = gen.prefill_forward(ids(ids_b[P:]), page_table=pt(row_b), kv_cache=kv, prompt_lens=[len(ids_b) - P],
+                                empty_slots=[1], start_pos=[P], sampling_params=[GREEDY], prefix_attach={0: 0})  # fmt: skip
+    out["ttft_b"], first_b = time.perf_counter() - t0, int(first[0])
+    sync()
+    t0 = time.perf_counter()
+    first = gen.prefill_forward(ids(ids_b), page_table=pt(row_c), kv_cache=kv, prompt_lens=[len(ids_b)],
+                                empty_slots=[3], start_pos=[0], sampling_params=[GREEDY])  # fmt: skip
+    out["ttft_cold"], first_c = time.perf_counter() - t0, int(first[0])
+    toks_b, toks_r, toks_c = [first_b], [first_r], [first_c]
+    pos = len(ids_b)
+    t0 = time.perf_counter()
+    for _ in range(osl - 1):
+        tok = gen.decode_forward(torch.tensor([-1, -1, -1]), torch.tensor([pos, pos, pos]), page_table=None,
+                                 kv_cache=kv, slots=[1, 2, 3], sampling_params=[GREEDY] * 3)  # fmt: skip
+        toks_b.append(int(tok[0]))
+        toks_r.append(int(tok[1]))
+        toks_c.append(int(tok[2]))
+        pos += 1
+    out["decode_s"], out["decode_steps"] = time.perf_counter() - t0, osl - 1
+    out["ids_b"], out["ids_ref"], out["ids_cold"], out["P"] = toks_b, toks_r, toks_c, P
+    return out
 
 
 def image_input(snapshot) -> dict:
@@ -928,10 +1043,17 @@ def _prefix_e2e(gen, tok, mesh_device, source) -> None:
     entries = int(getattr(gen.backend, "snapshot_entries", 0))
     if not entries:
         raise ValueError("GLM53_MK_PREFIX needs the device snapshot pool (GLM53_PREFIX_DEVICE_ENTRIES > 0)")
-    if PREFIX_SPILL:  # the host tier's export / import staging: before the warm-up's first capture
-        assert entries >= 2, "GLM53_MK_PREFIX_SPILL restores into pool entry 1"
+    if PREFIX_SPILL or PREFIX_CUT:  # the host tier's export / import staging: before the warm-up's first capture
+        assert entries >= 2, "GLM53_MK_PREFIX_SPILL / _CUT use pool entry 1"
         ensure = getattr(gen.backend, "ensure_state_export", None)
-        assert callable(ensure) and ensure(kv), "GLM53_MK_PREFIX_SPILL needs the backend's KDA export staging"
+        assert callable(ensure) and ensure(kv), "GLM53_MK_PREFIX_SPILL / _CUT need the backend's KDA export staging"
+    if PREFIX_CUT:
+        _prefix_cut_e2e(gen, tok, mesh_device, kv, entries)
+        if isinstance(source, TileCache) and not source.ready:
+            source.complete()  # (as below)
+        if isinstance(source, MkTileCacheSource) and source._added:
+            source.save_manifest()
+        return
     t0 = time.perf_counter()
     gen.warmup(kv, capture=True)
     ttnn.synchronize_device(mesh_device)
@@ -976,3 +1098,49 @@ def _prefix_e2e(gen, tok, mesh_device, source) -> None:
     if isinstance(source, MkTileCacheSource) and source._added:
         source.save_manifest()
         logger.info(f"MkTileCacheSource: {source._added} tensors added to the manifest")
+
+
+def _prefix_cut_e2e(gen, tok, mesh_device, kv, entries: int) -> None:
+    """GLM53_MK_PREFIX_CUT: run_prefix_cut on the serving-style cache; gates: the in-pass snapshot == a prefill ended at
+    P (every value of every exported tensor; the bit-level result logged), B attached == B_ref (greedy ids); B vs
+    B_cold (another chunk geometry past PREFIX_LEN) is logged only"""
+    if B < 4 or not getattr(gen.backend, "kda_checkpoint_in_replay", False):
+        raise ValueError(
+            f"GLM53_MK_PREFIX_CUT needs GLM53_MK_B >= 4 (got {B}) and GLM53_PF_KDA_SNAPSHOT=1 (the TP prefill)"
+        )
+    t0 = time.perf_counter()
+    gen.warmup(kv, capture=True)
+    ttnn.synchronize_device(mesh_device)
+    logger.info(f"generator warm-up on the serving cache {time.perf_counter() - t0:.1f} s")
+    ids_a, ids_b = prefix_prompts(tok, PREFIX_LEN)
+    P = PREFIX_LEN + PREFIX_CUT
+    logger.info(f"MK_PREFIX_CUT: mesh {MESH} B {B} cache {SEQ}: A {len(ids_a)} / B {len(ids_b)} tokens, A's tail pass "
+                f"[{PREFIX_LEN}, {len(ids_a)}) snapshots at P {P} (pool entry 0 of {entries}); B_ref = [0, P) -> entry 1, "
+                f"B attaches entry 0; B's suffix {len(ids_b) - P}; OSL {OSL}")  # fmt: skip
+    r = run_prefix_cut(gen, kv, ids_a, ids_b, PREFIX_LEN, PREFIX_CUT, OSL, lambda: ttnn.synchronize_device(mesh_device))
+    ttnn.synchronize_device(mesh_device)
+    c = gen.counters
+    same = r["ids_b"] == r["ids_ref"]
+    diverge = next((i for i, (x, y) in enumerate(zip(r["ids_b"], r["ids_ref"])) if x != y), None)
+    cold = next((i for i, (x, y) in enumerate(zip(r["ids_b"], r["ids_cold"])) if x != y), None)
+    step_ms = r["decode_s"] / max(1, r["decode_steps"]) * 1e3
+    logger.info(f"MK_PREFIX_CUT: entry at P (in-pass) == entry at P (a prefill ended at P): values "
+                f"{not r['entry_diff']}, bits {not r['entry_bits']} ({r['blob_bytes'] / 2**20:.1f} MiB exported in "
+                f"{r['export_s'] * 1e3:.0f} ms; differing values {r['entry_diff'][:8]}, bits {r['entry_bits'][:8]})")  # fmt: skip
+    logger.info(f"MK_PREFIX_CUT: TTFT A {r['ttft_a'] * 1e3:.0f} ms, B {r['ttft_b'] * 1e3:.0f} ms (attach at {P}), B_ref "
+                f"{r['ttft_ref'] * 1e3:.0f} ms (continuation at {P}), B_cold {r['ttft_cold'] * 1e3:.0f} ms; decode "
+                f"{step_ms:.1f} ms/step (3 users)")  # fmt: skip
+    logger.info(f"MK_PREFIX_CUT: ids B == B_ref {same} (first divergence {diverge}); B vs B_cold (other geometry, not "
+                f"gated): first divergence {cold}; B {r['ids_b'][:24]} B_ref {r['ids_ref'][:24]}")  # fmt: skip
+    import hashlib as _hl
+
+    logger.info(f"MK_PREFIX_ALL_IDS: sha256 {_hl.sha256(repr(list(r['ids_b'])).encode()).hexdigest()[:16]} "
+                f"(B attached at the in-pass snapshot {P}, {len(r['ids_b'])} ids)")  # fmt: skip
+    logger.info(f"MK_PREFIX_CUT counters: prefix_cut_snapshots {c.get('prefix_cut_snapshots')} kda_snapshot_chunks "
+                f"{c.get('kda_snapshot_chunks')} prefix_attaches {c.get('prefix_attaches')}; {gen.counters_report()}")  # fmt: skip
+    assert not r["entry_diff"], f"the in-pass snapshot at {P} differs from a prefill ended there: {r['entry_diff'][:8]}"
+    assert (
+        same
+    ), f"B attached at the in-pass {P} != B_ref from token {diverge}: {r['ids_b'][:12]} vs {r['ids_ref'][:12]}"
+    assert c.get("prefix_cut_snapshots") == 1 and c.get("prefix_attaches") == 1, (
+        c.get("prefix_cut_snapshots"), c.get("prefix_attaches"))  # fmt: skip
