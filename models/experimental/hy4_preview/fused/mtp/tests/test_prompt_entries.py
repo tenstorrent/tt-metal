@@ -23,6 +23,7 @@ Stages (HY4_PE_STAGES, in this order):
                    the decode model's own fill, the next token forced) and the generated tokens forced behind it: the
                    drafts at ``level``'s anchors against ``level``'s
   layouts (not by default) the lone conversation of the serving form by the layout of its passes: see ``layouts``
+  cross   (not by default) decode across a frame boundary into a pool frame that was never written: see ``cross``
   time    HY4_PE_TIME full passes of the stack, each timed (run with HY4_PE_ENTRIES=0 for the stack without the level)
   soak    HY4_PE_SOAK prefill passes in a row, a decode pass of the conversation's blocks behind each: the same block
           gives the same ids and drafts every time, status at rest
@@ -289,11 +290,17 @@ def one_prompt(model, label, rows, FA, FB, hub, name, ids, N, has_rows):
         if FED and ENTRIES:
             tokens, anchors, _ = runs["level"]
             line = ids[:N] + tokens
+            if os.environ.get("HY4_PE_FED_INIT", "0") == "1":
+                # (the fed conversation's frames hold the stack's rows of the prompt before the decode passes write
+                # theirs over them: nothing in them is what the pool's allocation left)
+                model.copy_out([(k, FB[k]) for k in range(fr.frames_for(N))])
             model.set_tables([FB if r in rows else None for r in range(ROWS)])
             t0 = time.perf_counter()
-            feed(model, rows, line, 0, N - 1)
+            fed_prompt, _ = feed(model, rows, line, 0, N - 1)
             own, fed = feed(model, rows, line, N - 1, len(line) - 1, hub)
             same_tokens = sum(own[q] == line[q + 1] for q in own if own[q] is not None)
+            prompt_same = sum(fed_prompt[q] == line[q + 1] for q in fed_prompt)
+            first_bad = [(q, own[q], line[q + 1]) for q in sorted(own) if own[q] != line[q + 1]][:6]
             common = [q for q in sorted(anchors) if q in fed and anchors[q][0]]
             eq = [
                 (
@@ -317,7 +324,9 @@ def one_prompt(model, label, rows, FA, FB, hub, name, ids, N, has_rows):
             logger.info(
                 f"HY4_PE {label} DRAFTS {name} arm fed (the prompt's {N - 1} positions by decode passes of {len(rows)} forced rows, "
                 f"then arm level's {len(tokens)} tokens forced; {time.perf_counter() - t0:.0f} s): the model's own token = "
-                f"arm level's on {same_tokens} of {len(own)} generated positions; the drafts at arm level's {len(common)} "
+                f"arm level's on {same_tokens} of {len(own)} generated positions (first that differ: position, fed's, level's "
+                f"{first_bad}; in the prompt the fed model's own token is the prompt's next at {prompt_same} of "
+                f"{len(fed_prompt)} positions); the drafts at arm level's {len(common)} "
                 f"anchors against arm level's: equal at depth 1 / 1-2 / 1-3 on {eq} (equal, anchors with that many); the "
                 f"first draft that differs is draft {dict(sorted(first.items()))}; the deepest draft where both arms' hub "
                 f"was read ({len(deep)} anchors): differs at {len(differ)}: (position, level's top-1 margin, fed's) "
@@ -396,6 +405,48 @@ def layouts(model, label, FA, name, ids, N):
     ), f"layouts whose drafts are not the reference's: {bad}"
 
 
+def cross(model, label, name, ids):
+    """Decode across a frame boundary into a pool frame that was NEVER written (the pool's tensors are allocated
+    uninitialised: kv_store/device.py allocate) against the same conversation into a frame that holds rows: a prompt
+    of 8,192 - 24 tokens through the stack into pool frame A, HY4_PE_GEN tokens in one-row passes with the row's
+    table [A, B]; the tokens (and the drafts) must not depend on what B held."""
+    from models.experimental.hy4_preview.fused.mtp.tests import test_draft_layouts as DL
+
+    dm, N = model.dm, FRAME - 24
+    assert len(ids) >= N and model.pool_frames >= 8 and model.bench_frames >= 2
+    prefill(model, ids[:N], N)
+    runs = {}
+    # (A, B, what B holds): B = 1, 5, 6 were not written by this process; 7 gets the workbench's frame 0 (the prompt's)
+    for case, a, b, init in (("holding rows", 3, 7, True), ("never written: frame 1", 0, 1, False),
+                             ("never written: frame 5", 2, 5, False), ("never written: frame 6", 4, 6, False)):  # fmt: skip
+        model.copy_out([(0, a)] + ([(0, b)] if init else []))
+        model.set_tables([[a, b] if r == 0 else None for r in range(ROWS)])
+        token, out = int(ids[N - 1]), []
+        for q in range(N - 1, N - 1 + GEN):
+            got = DL.a_pass(model, [DL.Block((0,), token, q, (), model.max_block - 1, N - 1)], dm)[0]
+            out.append(got)
+            token = got[0]
+        runs[case] = out
+        status = model.status()
+        ref = runs["holding rows"]
+        same = [x[0] == y[0] for x, y in zip(out, ref)]
+        first = next((i for i, v in enumerate(same) if not v), None)
+        logger.info(
+            f"HY4_PE {label} CROSS {name} [{case}; frames {a}, {b}]: {GEN} tokens from position {N - 1} (the boundary at "
+            f"8,192 is its {FRAME - (N - 1)}th pass): tokens = the first case's at {sum(same)} of {GEN}"
+            + (
+                ""
+                if first is None
+                else f", the first that differs at position {N - 1 + first} (here {out[first][0]}, there {ref[first][0]})"
+            )
+            + f"; the fill's draft equal at {sum(x[1][:1] == y[1][:1] for x, y in zip(out, ref))}; status {status or 'at rest'}"
+        )
+    bad = [c for c, out in runs.items() if [x[0] for x in out] != [x[0] for x in runs["holding rows"]]]
+    assert (
+        os.environ.get("HY4_PE_ASSERT", "1") != "1" or not bad
+    ), f"the tokens depend on what the next frame held: {bad}"
+
+
 @galaxy
 @pytest.mark.timeout(0)
 def test_prompt_entries(mesh_device):
@@ -416,7 +467,7 @@ def test_prompt_entries(mesh_device):
         work.append((os.path.basename(path), [int(t) for t in seq["input_ids"]], int(seq["input_ids"].numel()), False))
     assert work, "HY4_PE_REC or HY4_PE_PROMPT"
     assert ENTRIES or not WINDOWS, "a window of prompt entries needs the level"
-    longest = max(n for _, _, n, _ in work)
+    longest = max(n for _, _, n, _ in work) if STAGES != ["cross"] else FRAME
     assert longest + GEN + 8 <= MAX_SEQ, (longest, GEN, MAX_SEQ)
     assert fr.frames_for(longest + GEN + 8) * (2 if FED and ENTRIES and "drafts" in STAGES else 1) <= POOL, (
         longest,
@@ -458,6 +509,9 @@ def test_prompt_entries(mesh_device):
 
         if "layouts" in STAGES:
             layouts(model, label, FA, name, ids, N)
+
+        if "cross" in STAGES:
+            cross(model, label, name, ids)
 
         if "time" in STAGES:
             reps = [
