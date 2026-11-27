@@ -1,0 +1,6 @@
+# Step 2 spike: the branch's bitwise device test, then VAE-only decode at 1, 2 and 4 waves per decoder call
+# (14 chunks = 10 s, 9 chunks = 6 s; seeded noise latents; arm wpc1 is the reference planes).
+wpc1 arm wpc1 1 64 14,9 3
+wpc2 arm wpc2 2 64 14,9 3 wpc1
+wpc4 arm wpc4 4 64 14,9 3 wpc1
+bitwise bitwise
