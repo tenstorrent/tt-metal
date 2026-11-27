@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <chrono>
+#include <exception>
 #include <future>
 #include <set>
 #include <thread>
@@ -224,8 +225,22 @@ void RiscFirmwareInitializer::run_async_build_phase(const std::set<tt::ChipId>& 
         }));
     }
 
+    // Join every device's task before returning, also when one throws. The tasks use this object and the build
+    // environment by reference, and a caller that gets the exception goes on to tear them down or to open again; a
+    // task of another device that was still building would then read freed memory. So the first error is kept and
+    // rethrown once nothing is running, as sync_build_steps does for the build steps.
+    std::exception_ptr first_error;
     for (auto& fut : futures) {
-        fut.get();
+        try {
+            fut.get();
+        } catch (...) {
+            if (!first_error) {
+                first_error = std::current_exception();
+            }
+        }
+    }
+    if (first_error) {
+        std::rethrow_exception(first_error);
     }
 }
 
