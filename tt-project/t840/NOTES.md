@@ -21,6 +21,13 @@ State 10:30 PST 2026-11-27. Hand-off `waiting` on exabox job 241760; the wake fi
 - Repeat job 241760 (2 of 2), submitted 10:09:22 PST, queued on bh-glx-120-a06u08 behind 3 other FastH3 jobs. Units
   `rt` (6 unprofiled ltx-rt sparse rows), `base`, `mprof` (main-based cut head with gather marks: out_mprofg).
   Probe: `tt-project/exabox/submit.sh status t840-prof-1127T171601` (0 ended, 1 not yet, 255 connection down).
+  Queue at 10:24 PST: 241722 runs on that node to about 10:39 PST, then our 241679, 241684, 241745, 241748 (limits
+  30, 21, 25, 24 min) come first in submit order: start about 12:20 PST at their limits. `scontrol top` is refused
+  (permission denied); a07u02's queue is as long and the rows must come from a06u08 (same node as job 241681).
+  The wake also fires at 13:05 PST (epoch 1795813500) whatever the job's state: milestone k1160-sizing is due 13:30 PST.
+- Receipts: k1160-breakdown filed 10:27 PST (profiled table; the unprofiled ltx-rt sparse row named as open).
+  k1160-sizing: file at the final hand-off.
+- Coordinator updates acked 10:27 PST; user order o157 (msg #1202, audio cells) touches no step of #840.
 
 ## On wake (in this order)
 1. `tt-project/t840/finish840.sh` (fetch, reduce, tables). Read `out_rt` (is Sol on the ltx-rt tip about 11.7 or about
