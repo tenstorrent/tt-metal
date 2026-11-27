@@ -1,10 +1,10 @@
 #!/bin/bash
-# t790 chain on blx04 (chain793.sh's shape): one broker job at a time for each line of a plan file, resubmitted (at
-# most 4 tries) while the unit's done marker is missing and the job made progress (more gens, or it ran out of time
+# t790 chain on blx04 (chain793.sh's shape): one preemptable broker job at a time for each line of a plan file (one
+# model load for every clip length of the line), resubmitted (at most 8 tries) while the unit's done marker is missing and the job made progress (more gens, or it ran out of time
 # or was preempted). Relaunch unchanged after a reboot: chainlib adopts jobs already submitted. A unit that fails is
 # counted and the chain goes on; two failed units in a row or a device fault stop it (no retry). After the last
 # unit: post790.sh (VBench on CPU, contact sheets, audio levels, summary). State, log and results: data/t790/chain.
-# Usage: chain790.sh <plan>    plan lines: <model> <frames> <reps>   (run790.sh's arguments)
+# Usage: chain790.sh <plan>    plan lines: <model> <frames[,frames]> <reps>   (run790.sh's arguments)
 set -eo pipefail
 PLAN=${1:?plan}; N=$(basename "$PLAN" .plan)
 D=$(cd "$(dirname "$0")" && pwd); R=/home/smarton/fasth3/data/t790; S=$R/chain; mkdir -p $S
@@ -22,13 +22,13 @@ device_fault_after() {
 }
 while read -r model frames reps; do
   case "$model" in ''|\#*) continue;; esac
-  key=$model-f$frames; out=$R/out/${model}_f$frames; spec=$S/spec-$N-$key.txt; ok=0
-  gens() { [ -f $out/results.jsonl ] && wc -l < $out/results.jsonl || echo 0; }
-  marks() { [ -e $out/done.r$reps ]; }
+  key=$model-f${frames//,/_}; spec=$S/spec-$N-$key.txt; ok=0
+  gens() { local n; for n in ${frames//,/ }; do cat $R/out/${model}_f$n/results.jsonl 2>/dev/null; done | wc -l; }
+  marks() { local n; for n in ${frames//,/ }; do [ -e $R/out/${model}_f$n/done.r$reps ] || return 1; done; }
   marks && { echo "$key already done" >> $S/$N.results; continue; }
   printf 'ID=t790-%s\nTASK=t790\nCONFIG=t790-%s\nTIMEOUT=600\nWORKDIR=%s\nENV=%s\nCMD=bash %s/run790.sh %s %s %s\n' \
     "$key" "$key" $R /home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml $D $model $frames "$reps" > $spec
-  for t in 1 2 3 4; do
+  for t in 1 2 3 4 5 6 7 8; do
     before=$(gens)
     rc=0; chain_job $key.$t $D/blx04-submit.sh $spec < /dev/null || rc=$?
     if [ -n "$CHAIN_JOB_ID" ] && ev=$(device_fault_after "$CHAIN_JOB_ID" $([ "$CHAIN_JOB_EXIT" = 0 ] && echo 20 || echo 120)); then

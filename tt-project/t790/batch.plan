@@ -1,0 +1,3 @@
+# t790 batched plan (o128: one model load per job, every length): <model> <frames list> <reps>.
+# 10Eros-Max at 4 forwards runs on exabox (x790.sh); its 10 s rows on blx04 are #793 job 736.
+fasth3 158,243 5
