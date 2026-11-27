@@ -107,10 +107,11 @@ void kernel_main() {
     const uint64_t done_noc = get_noc_addr(cxy >> 16, cxy & 0xFFFF, done_words + 4 * my_index);
     volatile tt_l1_ptr uint32_t* dw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(done_words);
     const bool head = pxy == 0;
+    static constexpr uint8_t hn = noc_index;
     auto write_trid = [](uint32_t src, uint64_t dst, uint32_t bytes, uint32_t trid) {
         for (uint32_t o = 0; (zz::iso & 128) == 0 && o < bytes; o += NOC_MAX_BURST_SIZE) {
             const uint32_t n = bytes - o < NOC_MAX_BURST_SIZE ? bytes - o : NOC_MAX_BURST_SIZE;
-            noc_async_write_one_packet_with_trid(src + o, dst + o, n, trid, write_cmd_buf, noc_index, h_vc);
+            noc_async_write_one_packet_with_trid(src + o, dst + o, n, trid, write_cmd_buf, hn, h_vc);
         }
     };
 
@@ -158,7 +159,11 @@ void kernel_main() {
             }
         }
         const uint32_t arrived = head ? h_done * h_pieces : *harr;
-        while (sxy_e && h_iss < arrived && h_iss - h_fwd < link_depth && *hsfree + hbuf >= h_iss / h_pieces + 1) {
+        if constexpr (zz::h_noc0 != 0) {  // (the NCRISC forwards: its count)
+            h_fwd = *sem(11);
+        }
+        while (zz::h_noc0 == 0 && sxy_e && h_iss < arrived && h_iss - h_fwd < link_depth &&
+               *hsfree + hbuf >= h_iss / h_pieces + 1) {
             const uint32_t off = ((h_iss / h_pieces) % hbuf) * h_bytes + (h_iss % h_pieces) * piece_bytes;
             write_trid(h_all + off, succ_hall + off, piece_bytes, 1 + h_iss % link_depth);
             ++h_iss;
@@ -166,10 +171,9 @@ void kernel_main() {
         // (the write command buffer drained first, as gate_up_x_forwarder does: a transaction id's outstanding count
         // only covers requests the NIU has taken - polled right after issuing, the last write can still sit in the
         // command buffer and the id reads "done" before its data has landed, so the successor would read a partial h)
-        while (h_fwd < h_iss && !noc_cmd_buf_ready(noc_index, write_cmd_buf)) {
+        while (h_fwd < h_iss && !noc_cmd_buf_ready(hn, write_cmd_buf)) {
         }
-        while (h_fwd < h_iss &&
-               ncrisc_noc_nonposted_write_with_transaction_id_flushed(noc_index, 1 + h_fwd % link_depth)) {
+        while (h_fwd < h_iss && ncrisc_noc_nonposted_write_with_transaction_id_flushed(hn, 1 + h_fwd % link_depth)) {
             noc_semaphore_inc(succ_harr, 1);
             ++h_fwd;
         }

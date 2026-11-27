@@ -959,3 +959,24 @@ uniform, us:
   wait for the west snake's tail. The 40-core west snake is slower on NOC1 (helper x DRAM reads and the h chains share
   it) - the limit at M 480.
 Not kept. h itself is ~1% today; it matters only as what NOC1 carries beside a NOC1 snake.
+
+### The h chains on NOC0 too, x alone on NOC1 (FLAT_H_NOC0, MEASUREMENT ONLY)
+
+First try: the down BRISC forwarding the chain on NOC0 in dynamic NoC mode - hung at every case (6 runs, board reset
+each time); dropped (dynamic NoC: not pursued further). Then dedicated: the down NCRISC (NOC0, already the down weights
+and y) forwards the h chain (down_weight_reader.cpp h_step, polled in its wait loops; its forwarded count in semaphore
+11 for the BRISC, which keeps the h buffers, GO / done). FLAT_H_ORDER0=1: the chains ordered by NOC0 hops (the
+FLAT_DN_NOC_SWAP order). GLM 4x4 uniform, us:
+
+| | M 240 | M 320 | M 480 |
+|---|---|---|---|
+| today | 962 | 1054 | 1371 |
+| FLAT_GU_SWAP (x NOC1, h gather + gate/up weights NOC0) | 967.5 | 1042.6 | 1463.1 |
+| + h chains on NOC0 (today's chain order) | 1248.0 | 1592.7 | 2199.4 |
+| + h chains on NOC0, NOC0 order | 1000.9 | 1176.6 | 1527.6 |
+| h chains on NOC0 alone (x on NOC0) | 1151.4 | | |
+
+M 240 swap + NOC0 chains (NOC0 order), probes: down h wait 379 us (swap alone 346), gate/up h-output wait 123 median
+/ 512 max (the down h buffers free late), x wait 157 median. The h path is now the slow one: NOC0 carries every weight
+response (gate/up and down) and the h gather and chains queue behind them. With x on NOC1 h has to be on NOC1 or it
+loses more than the snake gains. Not kept.

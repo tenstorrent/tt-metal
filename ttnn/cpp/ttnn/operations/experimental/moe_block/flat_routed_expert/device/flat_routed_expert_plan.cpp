@@ -986,8 +986,12 @@ FlatRoutedExpertPlan make_plan(
             ids[d] = d;
         }
         // (MEASUREMENT FLAT_DN_NOC_SWAP=1: the h chain on NOC0, its order by NOC0 hops)
-        for (const auto& seg :
-             chains(ids, p.down_cores, phys, p.down_chains, exp_env("FLAT_DN_NOC_SWAP") == 1 ? 0 : 1)) {
+        for (const auto& seg : chains(
+                 ids,
+                 p.down_cores,
+                 phys,
+                 p.down_chains,
+                 exp_env("FLAT_DN_NOC_SWAP") == 1 || exp_env("FLAT_H_ORDER0") == 1 ? 0 : 1)) {
             p.down_chain_heads.push_back(seg.front());
             for (size_t i = 0; i + 1 < seg.size(); ++i) {
                 p.down_chain_successor[seg[i]] = seg[i + 1];

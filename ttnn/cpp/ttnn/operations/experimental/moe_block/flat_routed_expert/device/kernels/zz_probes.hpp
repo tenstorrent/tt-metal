@@ -69,6 +69,8 @@ inline constexpr uint32_t y_brisc = get_named_compile_time_arg_val("zz_y_brisc")
 inline constexpr uint32_t x_read_skip = get_named_compile_time_arg_val("zz_x_read_skip");  // (host FLAT_X_READ_SKIP)
 inline constexpr uint32_t dn_row_mop = get_named_compile_time_arg_val("zz_dn_row_mop");  // (host FLAT_DN_ROWMOP=1)
 inline constexpr uint32_t y_noc0 = get_named_compile_time_arg_val("zz_y_noc0");
+// (host FLAT_H_NOC0=1: the down NCRISC - NOC0, dedicated - forwards the h chain, not the BRISC)
+inline constexpr uint32_t h_noc0 = get_named_compile_time_arg_val("zz_h_noc0");
 inline constexpr uint32_t y_stagger = get_named_compile_time_arg_val("zz_y_stagger");      // (host FLAT_Y_STAGGER=1)
 inline constexpr uint32_t y_cmd_buf = get_named_compile_time_arg_val("zz_y_cmd_buf");      // (host FLAT_Y_CMDBUF=1)
 inline constexpr uint32_t pseudo_pull = get_named_compile_time_arg_val("zz_pseudo_pull");  // (host FLAT_PSEUDO_PULL=1)

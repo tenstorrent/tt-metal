@@ -532,6 +532,7 @@ FlatProgramHandles add_flat_routed_expert_program(
         options["zz_bank_wd"] = ev("FLAT_BANK_WD", 50);
         options["zz_bank_rep"] = ev("FLAT_BANK_REP", 1);
     }
+    options["zz_h_noc0"] = std::getenv("FLAT_H_NOC0") && std::getenv("FLAT_H_NOC0")[0] == '1' ? 1u : 0u;
     options["zz_h_vc"] = std::getenv("FLAT_H_VC") ? uint32_t(std::atoi(std::getenv("FLAT_H_VC"))) : 0u;
     options["zz_no_math"] = std::getenv("FLAT_NO_MATH") ? uint32_t(std::atoi(std::getenv("FLAT_NO_MATH"))) : 0u;
     options["zz_flat_probes"] = std::getenv("FLAT_ZZ_PROBES") != nullptr && std::getenv("FLAT_ZZ_PROBES")[0] == '1';
@@ -935,6 +936,8 @@ FlatProgramHandles add_flat_routed_expert_program(
                    y_br ? down_options : writer_options(down_options, w_widx),
                    {{"down_weight_cb", 1},
                     {"weight_tile_bytes", w_tile},
+                    {"h_pieces", H_PIECES},
+                    {"h_all_tiles", p.down_h_buffer_tiles},
                     {"down_weight_reads_per_barrier",
                      std::getenv("FLAT_DW_BATCH") ? uint32_t(std::atoi(std::getenv("FLAT_DW_BATCH"))) : DW_BATCH}}));
         program.kernels[kr].common_runtime_args = gu_xy;  // (the gate/up cores' xy: the same on every down core)
@@ -945,6 +948,8 @@ FlatProgramHandles add_flat_routed_expert_program(
                 std::get<DataMovementConfigDescriptor>(program.kernels[k].config).noc_mode = NOC_MODE::DM_DYNAMIC_NOC;
             }
         }
+        const bool h_noc0 = std::getenv("FLAT_H_NOC0") && std::getenv("FLAT_H_NOC0")[0] == '1';
+        uint32_t h_args = 0;
         const auto kc = cp("down_compute.cpp", cores, down_options, cfg.down_fp32, cfg.down_fp32);
         for (uint32_t d : ds) {
             const CoreCoord dc = p.down_cores[d];
@@ -978,9 +983,20 @@ FlatProgramHandles add_flat_routed_expert_program(
             if (y_nc) {
                 w.a(FlatAddr::Y).lit(p.down_first_columns[d]);
             }
-            add_rt(kw, dc, y_nc ? add_writer_rt(kw, dc, w, w_widx) : w);
+            if (h_noc0) {  // (MEASUREMENT FLAT_H_NOC0: the h chain's args on the NCRISC, at zz_h_args)
+                Args wf = y_nc ? add_writer_rt(kw, dc, w, w_widx) : w;
+                if (h_args == 0) {
+                    h_args = wf.v.size();
+                }
+                TT_FATAL(h_args == wf.v.size(), "FLAT_H_NOC0: reader args differ in size");
+                wf.a(FlatAddr::Arena, p.down_h_offset).lit(pred).lit(succ);
+                add_rt(kw, dc, wf);
+            } else {
+                add_rt(kw, dc, y_nc ? add_writer_rt(kw, dc, w, w_widx) : w);
+            }
             set_runtime_args(program.kernels[kc], dc, std::vector<uint32_t>{0});
         }
+        program.kernels[kw].named_compile_time_args.emplace_back("zz_h_args", h_args);  // (FLAT_H_NOC0)
     }
 
     // ---- semaphores, CBs ----
