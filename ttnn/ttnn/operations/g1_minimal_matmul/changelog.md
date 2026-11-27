@@ -1834,3 +1834,67 @@ None. The B delivery uses `dataflow_kernel_lib` `McastArgs` faces (one-shot fixe
   coalescing of the R1a B column-line reads plus a 110-core walk.
 - Tests added: `test_g1_minimal_matmul_zone_probe.py` (perf / R1f tooling, env-gated); `G1MM_PD_SET` in the LOOSE perf
   probe.
+
+## Refinement 4 — Speed up PERF FOCUS 2: Qwen3.8 prefill o_proj / GDN out_proj at 4096 tokens
+- Date: 2026-11-27
+- What was done:
+  - **Measured breakdown first** (LOOSE_CASES[1], 4096×1536×5120, bf16 × bfp4, LoFi, fp32 DEST, DRAM; R1a 10 × 11,
+    13 × 15 per core, 6 K-blocks): 226.0 µs ≈ the 121 µs K-walk plus a ~105 µs output tail. The whole region is one
+    block, so its 42 MB output is written only after the last K-block.
+  - **R1g `interleaved_b_resident_stream_out` built (host only, as the design planned).** The reader and compute
+    already ran R1a with `weight_resident`. `_r1g_blocking` offers it after S1 fails and before S2:
+    - one-row M-blocks (`R1G_BLOCK_M_TILES = 1`; 2 and 4 measured worse) of all of K;
+    - `Blocking.depth_weight = 1`, the single source for the slab CB and its price; `Blocking.r1g` marks the walk;
+    - `R1G_MIN_TAIL_RATIO`: taken only when the output tail it hides is at least the slab start it adds (the golden
+      384×4096×1024 cells regressed 47 → 85 µs without the gate);
+    - `R1G_PLACEMENTS = ("rect",)`: transposed R1g measured 201.5 / 119.4 µs, with the lines beside the DRAM columns
+      pacing.
+  - **Both-NoC writes on every R1g block** (`R1G_SPLIT_WRITES`). `tail_split.hpp` gains `TAIL_SPLIT_BLOCKS`
+    (1 = the last block, unchanged; 0 = every block). The reader serves block b − 1's NoC0 share right after pushing
+    block b's operands; ordering argument in the header. Measured: R1g alone 212–217 µs → 190–197 µs.
+    - Ablation behind it: output-only on NoC1 139 µs (~300 GB/s), compute-only 129.6 µs, compute + output 233.7 µs.
+      The congested cores' output CBs stalled compute, and the fixed A line's lockstep spread the stall to whole rows.
+  - **Ranking:**
+    - `_r1g_slab_cycles` adds R1g's slab start to its walk term.
+    - `SPLIT_TRAILING_OUTPUT` (`Geometry.price_trailing_output`, set in `plan()` by `prices_trailing_output`): on
+      R1g-walkable output-heavy shapes, the walk term pays the last block's output.
+    - Result: the focus shape now picks 10 × 11 (13 × 15) over 10 × 10 (13 × 16): 169 vs 196–202 µs, 15- vs
+      16-column cores.
+    - Unscoped, the trailing-output term moved 17 of 75 plans and regressed Qwen gate_up M = 4096 857 → 1076 µs, so
+      it is scoped. The plan diff over all 75 LOOSE / FEATURE / INPUT cells (4 dtype / epilogue combos each) now
+      changes exactly L1, L7 and L12.
+  - **Write bank stagger** (`R1G_WRITE_STAGGER`, `out_rows.hpp` `GM_OUT_ROTATE`): each row's writes start at column
+    `(row + column region) % width`. Focus 170.9 → 165.2 µs, M = 2048 flat.
+  - **Parked (correct, default False, covered by test_g1_minimal_matmul_r1g.py):**
+    - `R1G_B_BANK_ORDER`: the slab read stripe by stripe with stateful bank reads. Issue time stayed 18 µs, because
+      one core's read bandwidth binds, not address math; whole op 202–209 µs.
+    - `R1G_READ_STAGGER`: A / B injector bank stagger (`GM_A_STAGGER`, new `GM_B_STAGGER`). Flat.
+  - Knob-turns measured flat or worse: `DEPTH_OUT` 4 / 8, `DEPTH_ACT` 3, `TAIL_NC_PCT` 19 / 25 / 50. 19% makes the
+    top grid rows fast and the middle rows slow, 25 – 36% the reverse: each NoC is congested on its own rows.
+  - Perf tooling: `GM_ABLATE_OUT` (output writes stubbed, `out_rows.hpp`).
+- Accuracy achieved: PCC ≥ 0.9998, relative RMS 0.0044 on R1g's [4096, 2048, 1024, 4000 (ragged)] × 1536 × 5120 (bfp4,
+  LoFi) and bias + silu; unchanged on every other path.
+- Golden test progress: targeted slice (LOOSE 0, 1, 3, 7, 12, 28) 6 / 6 passed; INPUT shapes 0 and 3 across every
+  dtype / epilogue cell 449 passed, 64 xfailed (pre-existing strict xfails). Unit suite (acceptance, plan, epilogue,
+  extended, numerics, zones) 129 passed; test_g1_minimal_matmul_r1g.py 13 passed.
+- Device µs (one run each, BH 11×10; before → after):
+
+  | Cell | Before | After |
+  |------|--------|-------|
+  | L1 (focus) | 226.5 | 165.3 |
+  | L7 | 75.4 | 70.3 |
+  | L12 | 127.8 | 100.0 |
+
+  Guard set, flat (before → after): L0 158.1 → 158.6, L3 44.0 → 44.7, L22 523.1 → 517.9, L24 283.6 → 268.7,
+  L26 1403.2 → 1402.0, L27 1189.9 → 1189.6, L28 57.1 → 57.0, L29 227.1 → 230.7, L32 356.6 → 357.2, L34 5.0 → 5.0,
+  L35 72.7 → 71.9. Focus-shape runs: 165.2 – 174.7 µs.
+- Issues encountered: the 16-column slowdown is not bank hot-spotting. Neither the write rotation nor the read stagger
+  removed it; same-placement 8 × 10 vs 8 × 11 scales with the per-core work. The remaining gap between 10 × 10 and
+  10 × 11 is data movement (DM-only 178 vs 159 µs), and the ranking now avoids it.
+- Remaining headroom (finding, not a follow-up): ~166 µs against 151.3 µs roofline. Compute 122 µs and the output hide
+  under it; the walk start is ~40 µs (one injector reads the 415 KB slab at ~24 GB/s, plus its multicast). The next
+  lever is a slab read spread over the column line (rotating senders, chunked receive).
+- Tests added:
+  - `test_g1_minimal_matmul_r1g.py`: plan pinned to R1g, numerics including ragged M and bias + silu, and the parked
+    levers.
+  - `test_g1_minimal_matmul_r1g_perf.py`: `--profile` probe of the cells R1g re-plans or gates, with `G1MM_PD_SET`.

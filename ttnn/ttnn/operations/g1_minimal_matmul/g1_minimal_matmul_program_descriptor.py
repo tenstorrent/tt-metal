@@ -208,6 +208,26 @@ R1E_MAX_B_SHARE = 0.5
 # R1G_BLOCK_M_TILES rows with all of K (one K-block: no cb_partials, packed straight to cb_output_tiles), so M-block
 # i's rows are written while M-block i+1 multiplies. Taken where it fits L1 and the walk stays R1a. False: S2.
 R1G_RESIDENT_WALK = True
+# ... only where the output tail it hides pays for the slab start it adds: the whole output at the DRAM rate (the K-walk
+# writes it after its last K-block) >= this x the resident slab at one core's read rate (every core's first M-block
+# waits for its column line's injector to read it). Measured (device us, K-walk -> R1g): Qwen3.8 out_proj M = 4096 /
+# 2048 / 1024 (tail / slab 4.8 / 2.6 / 1.2) 226.0 -> 197.1 / 129.6 -> 107.7 / 75.0 -> 75.8, its fp32-A twin 432.4 ->
+# 347.9; refused: golden 384x4096x1024 (0.05: a 768 KB bf16 slab, a 0.8 MB output) 47.4 -> 84.6, FLUX proj_out
+# 2048x3072x128 (0.14) 57.3 -> 54.4 (an A-line effect, not R1g's mechanism: kept on its K-walk).
+R1G_MIN_TAIL_RATIO = 1.0
+# ... on these R1a placements. "rect_t" (A lines along physical columns) puts a whole A line in one physical column, and
+# the columns beside the DRAM columns carry the DRAM traffic, so those lines pace the walk: forced transposed splits
+# measured 201.5 us (4096x1536x5120, 11 x 10, 12 x 16) and 119.4 us (2048x1536x5120, 11 x 10, 6 x 16; its west-edge
+# lines 127-131 us, the rest ~100) against 169 / 108 us on "rect" 10 x 11 / 8 x 11.
+R1G_PLACEMENTS = ("rect",)
+# Split ranking (Refinement 4): on an R1g-walkable output-heavy shape (prices_trailing_output) the K-walk term also
+# pays the last block's output, which only starts streaming after the walk -- a whole-region K-walk its whole output
+# tail, R1g one row group. Unpriced, R1g's priced slab start handed Qwen3.8 out_proj M = 2048 to an 11 x 10 K-walk
+# (123.1 us) over R1g on 10 x 11 / 8 x 11 (~108). On every shape (not only output-heavy ones) it moved 17 of the 75
+# plan-diff cells (split-lines choices, long-K K-blocks): not taken. False: unpriced everywhere.
+SPLIT_TRAILING_OUTPUT = True
+# ... the share of the L1 CB budget the smallest R1g slab may take for a shape to count as R1g-walkable there.
+R1G_MAX_B_SHARE = 0.5
 # ... its M-block height in tile rows (clamped to the core's rows; the subblock height divides it by construction).
 R1G_BLOCK_M_TILES = 1
 # ... and its output rows written on both NoCs, every M-block (kernels/tail_split.hpp TAIL_SPLIT_BLOCKS = 0): the reader
@@ -216,6 +236,21 @@ R1G_BLOCK_M_TILES = 1
 # 139 us, as long as the K-walk), and the cores whose writes congest stall their compute on cb_output_tiles and,
 # through the A line's lockstep, their whole row line. False: the last block only (TAIL_SPLIT_BLOCKS = 1).
 R1G_SPLIT_WRITES = True
+# ... and its rows' writes bank-staggered (kernels/out_rows.hpp GM_OUT_ROTATE): an R1g walk writes one row per M-block on
+# every core in near-lockstep, and a per-core width that is a multiple of the 8 banks starts every core's row on the
+# same bank. Forced splits of Qwen3.8 out_proj 4096x1536x5120 before it: 10 x 10 (13 x 16 per core) 202.6 us, 11 x 10
+# (12 x 16) 201.5, against 10 x 11 (13 x 15: staggered by its width) 170.3; M = 1024 8 x 10 (4 x 16) 76.6 vs 8 x 11
+# (4 x 15) 70.8. True: each row starts at column (row + column region) % width.
+R1G_WRITE_STAGGER = True
+# ... and its operand reads bank-staggered: the A line injectors' rows from a rotated K start (GM_A_STAGGER, as R1_A_STAGGER)
+# and the B slab's K rows from a rotated column (GM_B_STAGGER), so the injectors that all read at the walk start do not
+# walk the DRAM banks in step (K = 48 and a 16-wide slab are both multiples of the 8 banks).
+R1G_READ_STAGGER = False
+# ... and its resident B slab read stripe by stripe with stateful bank reads (kernels/g1_minimal_matmul_reader.cpp
+# GM_B_BANK_ORDER): the slab is the walk-start critical path (every core's first M-block waits for it), and the column
+# line's one injector issued it at ~35 cycles a tile through the accessor (768 bfp4 tiles: 20 us of a ~40 us start).
+# Needs a DRAM-interleaved B of tile pages whose Nt is a multiple of the banks (geom.b_banks), no swiglu permutation.
+R1G_B_BANK_ORDER = False
 R1_B_INJECTOR = 0  # the group core (row-major) that reads and multicasts
 R1_B_MCAST_GROUPS = 2  # split cost: B reads of a multicast split (its rectangles; a flat split's full rows + the rest)
 # Output write batching knob (Refinement 8, R1): row groups the writer drains per wait / flush / pop
@@ -483,6 +518,9 @@ class Geometry:
     bank_home: tuple = ()  # per DRAM bank: its optimal NoC0 reader (x, y) (bank-local placement)
     # BANK_LOCAL_SWIGLU_XCHG: swiglu on one-column bank units (gate and up columns on different cores, exchanged)
     xchg: bool = False
+    # SPLIT_TRAILING_OUTPUT (Refinement 4): the split ranking prices the last block's trailing output (plan() sets it
+    # from prices_trailing_output: it needs the grid and the L1 budget).
+    price_trailing_output: bool = False
 
     @property
     def swiglu(self):
@@ -1045,6 +1083,17 @@ def split_cost(geom: Geometry, grid: GridChoice, blk: "Blocking"):
 def split_cost_terms(geom: Geometry, grid: GridChoice, blk: "Blocking"):
     """(K-walk, DRAM stream, busiest core's reads, busiest core's writes) in cycles."""
     walk = padded_work(grid, blk) * geom.tensor_k_tiles * tile_k_cycles(geom, blk.sb_h, blk.sb_w)
+    if blk.r1g:
+        # R1g: every core's first M-block waits for its column line's injector to read the resident slab (one core's
+        # read rate), and nothing else overlaps that start: Qwen3.8 out_proj 4096x1536x5120 measured 169 us on 10 x 11
+        # (13 x 15) against 196 us on the 10 x 10 (13 x 16) split the unpriced walk ranked ahead.
+        walk += _r1g_slab_cycles(geom, grid)
+    if geom.price_trailing_output:
+        # The last block's output streams out only after the walk (every core's at once, at the DRAM rate): the whole
+        # region for a one-block K-walk, one row group for R1g.
+        cores = grid.grid_m * grid.grid_n
+        last_out = blk.block_m_tiles * geom.out_block_n(blk.block_n_tiles) * geom.o_tile_bytes * cores
+        walk += last_out * (L1_READ_COST if geom.out_in_l1 else 1.0) / DRAM_BYTES_PER_CYCLE
     out_bytes = geom.tensor_m_tiles * geom.out_n_tiles * geom.o_tile_bytes
     if geom.out_in_l1:
         out_bytes *= L1_READ_COST  # Refinement 19: an L1 output's writes only load the NoC (as L1 operand reads)
@@ -1338,12 +1387,36 @@ def _resident_split(geom: Geometry, grid: GridChoice):
     return None
 
 
+def prices_trailing_output(geom: Geometry, gx: int, budget: int):
+    """SPLIT_TRAILING_OUTPUT's scope: a shape whose output outweighs both operands and that R1g can walk at all (one
+    K-block allowed, and the smallest per-core slab -- K x ceil(Nt / grid width) -- within R1G_MAX_B_SHARE of the
+    budget). Long-K shapes (Qwen3.8 gate_up M = 4096: a 2.3 MB slab; priced, it re-blocked 857 -> 1076 us) are not."""
+    if not (SPLIT_TRAILING_OUTPUT and R1G_RESIDENT_WALK) or geom.block_k_cap < geom.tensor_k_tiles:
+        return False
+    a_bytes = geom.tensor_m_tiles * geom.tensor_k_tiles * geom.a_tile_bytes
+    b_bytes = geom.tensor_k_tiles * geom.tensor_n_tiles * geom.b_tile_bytes
+    if geom.tensor_m_tiles * geom.out_n_tiles * geom.o_tile_bytes < a_bytes + b_bytes:
+        return False
+    return geom.tensor_k_tiles * _cdiv(geom.tensor_n_tiles, gx) * geom.b_tile_bytes <= R1G_MAX_B_SHARE * budget
+
+
+def _r1g_slab_cycles(geom: Geometry, grid: GridChoice):
+    """R1g's walk start: the column line's injector reads the K x core_n resident B slab at one core's read rate."""
+    slab_bytes = geom.tensor_k_tiles * grid.core_n_tiles * geom.b_tile_bytes
+    return slab_bytes * (L1_READ_COST if geom.b_in_l1 else 1.0) / CORE_READ_BYTES_PER_CYCLE
+
+
 def _r1g_blocking(geom: Geometry, grid: GridChoice, budget: int):
     """R1G_RESIDENT_WALK: the B-resident R1a M-block walk (one K-block, B one slot), or None when off, when it does
     not fit the budget, or when the walk would not be R1a."""
     if not R1G_RESIDENT_WALK or R1G_BLOCK_M_TILES < 1 or geom.block_k_cap < geom.tensor_k_tiles:
         return None
+    if grid.placement not in R1G_PLACEMENTS:
+        return None
     cn, tk = grid.core_n_tiles, geom.tensor_k_tiles
+    out_bytes = geom.tensor_m_tiles * geom.out_n_tiles * geom.o_tile_bytes * (L1_READ_COST if geom.out_in_l1 else 1.0)
+    if out_bytes / DRAM_BYTES_PER_CYCLE < R1G_MIN_TAIL_RATIO * _r1g_slab_cycles(geom, grid):
+        return None
     bm = min(grid.core_m_tiles, R1G_BLOCK_M_TILES)
     blk = replace(_make_blocking(geom, bm, cn, tk), weight_resident=True, depth_weight=1, r1g=True)
     if operand_mode(geom, grid, blk) != 1:
@@ -1575,6 +1648,7 @@ def plan(a, b, out, fp32_dest_acc_en, device, epilogue="none", row=None, math_fi
     grid_size = device.compute_with_storage_grid_size()
     gx, gy = grid_size.x, grid_size.y
     budget = l1_cb_budget(device, [t for t in (*_a_list(a), b, out, row) if t is not None])
+    geom = replace(geom, price_trailing_output=prices_trailing_output(geom, gx, budget))
     grid, blocking = choose_split(geom, gx, gy, budget)
     if BANK_LOCAL_SWIGLU_XCHG and geom.swiglu and xchg_applies(geom, grid, blocking):
         xchg = xchg_plan(replace(geom, xchg=True), gx, gy, budget)
@@ -1966,6 +2040,15 @@ def _build_program(a_segs, b, out, compute_config, epilogue, row, device, geom, 
         _attach_operand_channels(
             descriptor, readers, grid, core_ranges, device, operand_mcast, act_offset, weight_offset
         )
+    if R1G_WRITE_STAGGER and blk.r1g:
+        for k in (*readers, writer):
+            k.defines = list(k.defines) + [("GM_OUT_ROTATE", "1")]
+    if R1G_READ_STAGGER and blk.r1g:
+        for k in readers:
+            k.defines = list(k.defines) + [("GM_A_STAGGER", "1"), ("GM_B_STAGGER", "1")]
+    if R1G_B_BANK_ORDER and blk.r1g and dg.b_banks and not dg.swiglu and dg.tensor_n_tiles % dg.b_banks == 0:
+        for k in readers:
+            k.defines = list(k.defines) + [("GM_B_BANK_ORDER", str(dg.b_banks))]
     if r1_a_inflight(dg, grid, blk):
         for k in readers:
             k.defines = list(k.defines) + [("GM_A_INFLIGHT", str(r1_a_inflight(dg, grid, blk)))]

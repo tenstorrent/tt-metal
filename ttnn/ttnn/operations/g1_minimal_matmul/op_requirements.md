@@ -170,7 +170,7 @@ the output tail; DM-only 130 µs: ~300 GB/s effective on 576 B bfp4 B tile reads
 bank-run coalescing of the B column-line reads (read_coalescing) together with a 110-core walk. Not done here because
 it needs a bank-strided column map on the R1a lines (a new walk), well beyond this refinement's knob scope.
 
-### [ ] Refinement 4 — Speed up PERF FOCUS 2: Qwen3.8 prefill o_proj / GDN out_proj at 4096 tokens
+### [x] Refinement 4 — Speed up PERF FOCUS 2: Qwen3.8 prefill o_proj / GDN out_proj at 4096 tokens
 
 **Type**: perf
 
@@ -199,3 +199,24 @@ and `DEPTH_OUT` (the writer's batch) and `BLOCK_K_FLOOR`.
 
 **Done when**: measured device-ns improves on LOOSE_CASES[1] toward the 151.3 µs roofline, and the golden suite stays
 green. No regression across the config-spanning guard set named in Refinement 3.
+
+**Outcome**: LOOSE_CASES[1] **226.0 → ~166 µs** (−26%; five runs 165.2–174.7, 1.10× roofline), BH p300c 11×10. The
+siblings moved too: M = 2048 (LOOSE 12) 128–130 → 100.0 µs (−22%), M = 1024 (LOOSE 7) 75.0–75.5 → 70.3 (−7%), and the
+fp32-A twin of the focus shape 431.5 → 354.1 (−18%). The guard set is flat. What landed:
+- **R1g built.** The B-resident R1a walk (`_r1g_blocking`) takes one-row M-blocks of all of K, with the slab in one
+  `cb_weight_tiles` slot.
+- **Both-NoC writes on every block.** The tail split is widened to every R1g block (`TAIL_SPLIT_BLOCKS = 0`). Without
+  it R1g measured only 212–217 µs: on NoC1 alone the output stream is 139 µs, and the congested lines stall through the
+  A line's lockstep.
+- **Ranking.** The slab start is priced into R1g's walk, and K-walks pay their trailing output (on R1g-walkable,
+  output-heavy shapes only). Together they pick 10 × 11 (13 × 15, 169 µs) over 10 × 10 (196–202). R1g runs on "rect"
+  only: transposed R1g lost both times it was measured.
+- **Write bank stagger** (−3% on the focus shape).
+
+Parked (correct, measured flat or worse): the stateful bank-ordered slab read (still one-core read-bandwidth bound,
+18 µs), the operand read stagger, and NoC0 shares of 19 / 25 / 50% (each NoC is congested on a different set of grid
+rows). What binds now: compute alone is 122 µs and compute + output 129.6 µs, so the output hides. The remaining
+~40 µs is the walk start: the column injector reads the 415 KB slab at one core's ~24 GB/s, then multicasts it. Next:
+spread the slab read over the column line (rotating senders, one K-chunk per line core) with a chunked
+receive. Not done here: it needs a new multi-round resident delivery protocol on the B line, beyond this refinement's
+scope.

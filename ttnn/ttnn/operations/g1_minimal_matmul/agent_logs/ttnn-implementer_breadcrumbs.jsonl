@@ -11,3 +11,4 @@
 {"event":"test_run","refinement":3,"status":"pass","detail":"unit suite 127 passed; zones test 2 passed; golden slice (LOOSE 0,2,22,24,29,32 + I2 bfp4) 110 passed 8 xfailed; L0 174.6 -> 158.7us (R1a 8x10 via bank A-stream pricing); ACT_STREAM_CHANNELS bank 174.6->168.7, L22 532.6->522.8, L24/L29/L32 flat; R1f parked (161.7-169.3us L0, L33 429->510)","ts":"2026-11-27T20:51:13+00:00"}
 {"event":"tool_use","tool":"Skill","skill":"perf-measure","args":"","ts":"2026-11-27T21:05:12+00:00"}
 {"event":"hypothesis","detail":"R1g (R1a + weight_resident M-block walk) built host-side; L1 225.9->216.9. Ablation: compute 129.6, out-only 138.8, compute+out 233.7 -> compute and output writes do not overlap","ts":"2026-11-27T21:05:12+00:00"}
+{"event":"test_run","detail":"R4 final: L1 226.0->~166us, L12 128->100, L7 75->70, fp32-A twin 431->354; guard flat; unit 129 + r1g 13 passed; golden slice 455 passed","ts":"2026-11-27T21:41:20+00:00"}

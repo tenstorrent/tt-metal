@@ -11,7 +11,7 @@ Block axes, from the Blocking Model in `op_design.md`:
 | n | `block_n_tiles` | out width `out_block_n_tiles = block_n_tiles / 2` for swiglu, else `block_n_tiles` |
 | k | `block_k_tiles` | `num_k_blocks` blocks; delivery width `kv ≤ block_k_tiles` |
 
-Every regime of the op (R1, R1a, R1b, R1b-bank, R1e; deferred R1f / R1g / R1c) uses this one inventory. A regime only decides which of the rows below are allocated and with which depth.
+Every regime of the op (R1, R1a, R1b, R1b-bank, R1e, R1g; parked R1f; deferred R1c) uses this one inventory. A regime only decides which of the rows below are allocated and with which depth.
 
 ## CB table
 
@@ -34,10 +34,16 @@ The indices stay free.
 
 **Deferred regimes' delta (priced now so they do not churn the inventory):**
 - **R1f:** no CB change. Each zone allocates the rows above at its own extents, on its own core set (built in Refinement 3 as merged per-zone programs; parked off by default).
-- **R1g:** no new CB.
-  - `cb_weight_tiles` holds the slab `tensor_k_tiles · block_n` (depth 1 + its fill window). It is predicate-guarded: R1g is selected only when the slab fits, and R1a's streaming walk is the fallback.
-  - `cb_act_tiles` holds `depth_act · block_m · tensor_k_tiles`.
-  - `cb_partials` is omitted unless an epilogue pass exists.
+- **R1g (built, Refinement 4):** no new CB.
+  - `cb_weight_tiles` holds the slab `tensor_k_tiles · block_n` at **depth 1** (`Blocking.depth_weight = 1`, the single source for the
+    CB size and the solve's price; one delivery). It is predicate-guarded (`_r1g_blocking`): R1g is selected only when
+    its exact footprint fits, and S2's whole-region K-walk is the fallback.
+  - `cb_act_tiles` holds `depth_act · block_m · tensor_k_tiles` (`block_m = R1G_BLOCK_M_TILES = 1`: one A row of all of K).
+  - `cb_partials` is omitted unless an epilogue pass exists (then `block_m · block_n`, one row).
+  - `cb_output_tiles` unchanged (`DEPTH_OUT` row groups); the reader's NoC0 share of every row reads it in place under the
+    tail-split mailbox (no copy).
+  - Qwen3.8 out_proj 4096×1536×5120 on 10 × 11 (13 × 15): slab 48·15·576 = 415 KB + A 2·48·2048 = 197 KB + out
+    2·15·2048 = 61 KB = 673 KB.
 - **R1c:** adds `cb_partials_in` / `cb_partials_out` (one block each, Float32). They cannot share with `cb_partials`: during the combine, the local block and the incoming slice are both live.
 
 ## Symbol table (non-block parameters and their bounds)
@@ -96,9 +102,9 @@ Per regime, for the chosen split (`nb_m`, `nb_n` = blocks per core along m / n; 
 
 | Tensor | DRAM crossings | Why that many | Cross-core traffic added |
 |--------|----------------|---------------|--------------------------|
-| A | R1: `grid_n' · nb_n` (`act_resident`: `grid_n'`). R1a: `nb_n`. R1b / R1b-bank / R1e: 1. R1f: 1 per zone. | A is reuse-shared along n. Without multicast every core of a row reads it; a row line reads it once. | R1a: each delivery to `grid_n' − 1` line receivers. R1b: each delivery to the whole split. |
+| A | R1: `grid_n' · nb_n` (`act_resident`: `grid_n'`). R1a: `nb_n`. R1b / R1b-bank / R1e / R1g: 1. R1f: 1 per zone. | A is reuse-shared along n. Without multicast every core of a row reads it; a row line reads it once. | R1a: each delivery to `grid_n' − 1` line receivers. R1b: each delivery to the whole split. |
 | B | R1: `grid_m' · nb_m`. R1a: `nb_m`. R1b / R1b-bank: 1. R1e: one per rectangle (≤ 2). R1g: 1. | B is reuse-shared along m (and is never batched: leading dims 1). | R1a: each delivery to `grid_m' − 1` receivers. R1e / R1g: one multicast per line / rectangle. |
-| output | 1 | written once. The K-sum stays in `cb_partials`, so there is no DRAM read-modify-write. | none (the tail split moves part of the write to NoC0) |
+| output | 1 | written once. The K-sum stays in `cb_partials`, so there is no DRAM read-modify-write. | none (the tail split moves part of the write to NoC0: the last block, or every block under R1g) |
 | bias | once per block per core (`≤ block_n` tiles; `2 · block_n` under the swiglu exchange: both pair halves); R1e: once per rectangle | the row is reuse-shared and tiny (one tile row) | none |
 
 **PERF FOCUS 1:** Qwen3.8 gate_up, 1 × 512 × 5120 @ 5120 × 8704. A bf16 5.24 MB, B bfp4 25.07 MB, out bf16 8.91 MB.
@@ -128,15 +134,21 @@ Per regime, for the chosen split (`nb_m`, `nb_n` = blocks per core along m / n; 
 
 | Split | DRAM | When the output is written |
 |-------|------|----------------------------|
-| R1a (seed) | ≥ 58.9 MB, plus B per M-block whenever S3 splits the region | after each region's last K-block |
-| R1g | **58.9 MB** (the minimum) | streamed during the walk |
+| R1a 10 × 11, 13 × 15, 6 K-blocks of 8 (Phase 0 – Refinement 3; 226.0 µs) | **58.9 MB** (the minimum) | after the region's last K-block: ~105 µs of tail |
+| **R1g 10 × 11, 13 × 15, 1 × 15 M-blocks of all K (Refinement 4; ~166 µs)** | **58.9 MB** (the minimum: A once per row line, B once per column line, held resident) | streamed during the walk, every row on both NoCs |
+
+> **Refinement 4 (measured).** R1g moves the same bytes; what it buys is overlap. Compute alone is 122 µs on 10 × 11, and
+> the output stream alone runs 139 µs on NoC1 only (~300 GB/s), so the reader's NoC0 share of every row is what lets it
+> hide under the walk (compute + output with the operand reads stubbed: 129.6 µs). What remains (~166 µs) is the walk
+> start, ~40 µs before the first row is written: the column injector reads the 415 KB slab at one core's ~24 GB/s, then
+> multicasts it.
 
 **Totals per tier for the built default (R1a, `nb = 1`):** DRAM = A + B + out + bias row, each once. Cross-core = `(grid_n' − 1)·A + (grid_m' − 1)·B` of line multicast payload. Core-local = each delivery read once from its CB, and `num_k_blocks` partial packs per output tile.
 
 > Cheapest-traffic split considered: `R1a interleaved_2d_mcast` (with `R1b` / `R1e` where M or N is small). Every tensor crosses DRAM once, which is the minimum.
 > Implemented: the same (`R1a` / `R1b` / `R1b-bank` / `R1e`, chosen per shape by `split_cost`). The implemented split **is** the cheapest-traffic split.
 > The deferred `R1f` deliberately spends +1× A of DRAM (+5.2 MB on PERF FOCUS 1) to lift occupancy from 88 to 110 cores on compute-bound 16-tile-row shapes. It is deferred because it is a layout on top of R1a's walk, CBs and compute (built in the PERF FOCUS 1 round), and R1a's per-zone channels keep it reachable.
-> The deferred `R1g` moves the same bytes as R1a. It buys write / compute overlap, not bytes.
+> `R1g` (built, Refinement 4) moves the same bytes as R1a. It buys write / compute overlap, not bytes.
 >
 > **Verifier note (R1c deferral reason).** op_design.md defers R1c because "no LOOSE or FEATURE case under-fills the
 > grid (`grid_m'·grid_n' < C/2`)". That is not true on 11×10: FLUX.2 proj_out 2048×3072×128 (N = 4 tiles) runs on 44

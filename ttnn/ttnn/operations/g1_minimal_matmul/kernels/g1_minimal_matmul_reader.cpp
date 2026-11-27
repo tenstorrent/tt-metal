@@ -92,6 +92,21 @@
 #ifndef GM_OUT_STRIDE
 #define GM_OUT_STRIDE 1
 #endif
+// R1g B slab read (Refinement 4, host R1G_B_BANK_ORDER): the DRAM banks of B (interleaved, aligned page == tile, Nt a
+// multiple of the banks), else 0. The resident slab (K x block_n, ~770 bfp4 tiles on Qwen3.8 out_proj) is one
+// injector's walk-start critical path, and the per-tile accessor read is issue-bound (~35 cycles a tile: 20 us). With
+// Nt % banks == 0 B column c lives in bank c % banks on every K row, one page further per row; so the slab is read
+// one column stripe at a time: one stateful bank setup per stripe class, then address-increment reads.
+#ifndef GM_B_BANK_ORDER
+#define GM_B_BANK_ORDER 0
+#endif
+// R1g B bank stagger (Refinement 4, host R1G_READ_STAGGER; the B twin of GM_A_STAGGER): every column line's injector
+// reads its slab at the walk start, all at once, K row by K row; with a per-core width that is a multiple of the DRAM
+// banks (Nt too) every injector's row starts on the same bank. K row k of the slab goes out starting at column
+// (k + col0 / block_n) % width, so the injectors -- and consecutive rows -- start on different banks.
+#ifndef GM_B_STAGGER
+#define GM_B_STAGGER 0
+#endif
 #ifndef GM_R1A_DEPTH
 #define GM_R1A_DEPTH 2
 #endif
@@ -244,6 +259,8 @@ void kernel_main() {
     constexpr bool bank_runs = GM_BANK_RUNS != 0;
     static_assert(!bank_runs || GM_BANK_STRIDE != 0);
     static_assert(GM_BANK_STRIDE == 0 || (act_on_writer && !weight_resident && !act_resident));
+    static_assert(GM_B_BANK_ORDER == 0 || (weight_resident && act != 3 && GM_BANK_STRIDE == 0));
+    static_assert(GM_B_STAGGER == 0 || (weight_resident && GM_BANK_STRIDE == 0));
 #ifdef GM_SWX
     // swiglu bank exchange (the host passes act = none: one-column units, no gate / up permutation): the bias row is
     // the gate bias then the up bias of the block's column positions -- gate column = c & ~1, up column = gate + 1 (a
@@ -487,6 +504,12 @@ void kernel_main() {
                     noc_async_read(
                         b_acc.get_noc_addr(page + unit_stride * p + 1), l1 + (half_n + p) * b_tile_bytes, b_tile_bytes);
                 }
+            } else if constexpr (GM_B_STAGGER != 0) {
+                const uint32_t rot = (k0 + k + b_base / block_n_tiles) % blk_cols;
+                for (uint32_t i = 0; i < blk_cols; ++i) {
+                    const uint32_t n = (i + rot) < blk_cols ? i + rot : i + rot - blk_cols;
+                    noc_async_read(b_acc.get_noc_addr(page + unit_stride * n), l1 + n * b_tile_bytes, b_tile_bytes);
+                }
             } else {
                 for (uint32_t n = 0; n < blk_cols; ++n) {
                     noc_async_read(b_acc.get_noc_addr(page + unit_stride * n), l1, b_tile_bytes);
@@ -495,6 +518,39 @@ void kernel_main() {
             }
         }
     };
+
+    // GM_B_BANK_ORDER: the slab read stripe by stripe (columns j, j + banks, ... of one bank, every K row), stateful.
+    // Falls back to read_weight when a stripe's addresses would cross a 32-bit boundary (the stateful read writes
+    // only the low address word).
+    [[maybe_unused]] auto read_weight_slab =
+        [&](uint32_t weight_l1, uint32_t b_base, uint32_t k0, uint32_t k_valid, uint32_t blk_cols) {
+#ifdef GM_ABLATE_B
+            return;
+#endif
+            constexpr uint32_t banks = GM_B_BANK_ORDER != 0 ? GM_B_BANK_ORDER : 1;
+            const uint32_t row_step = (tensor_n_tiles / banks) * b_page_bytes;  // one K row down: same bank
+            constexpr uint32_t row_l1 = block_n_tiles * b_tile_bytes;
+            for (uint32_t j = 0; j < banks && j < blk_cols; ++j) {
+                const uint64_t a0 = b_acc.get_noc_addr(b_base + k0 * tensor_n_tiles + j);
+                const uint32_t lo = static_cast<uint32_t>(a0);
+                const uint64_t span =
+                    static_cast<uint64_t>(k_valid) * row_step + ((blk_cols - j) / banks + 1) * b_page_bytes;
+                if (static_cast<uint64_t>(lo) + span > 0xFFFFFFFFull) {
+                    read_weight(weight_l1, b_base, k0, k_valid, blk_cols);  // (re-reads earlier stripes: same bytes)
+                    return;
+                }
+                noc_async_read_one_packet_set_state(a0, b_tile_bytes);
+                for (uint32_t n = j; n < blk_cols; n += banks) {
+                    uint32_t src = lo + ((n - j) / banks) * b_page_bytes;
+                    uint32_t dst = weight_l1 + n * b_tile_bytes;
+                    for (uint32_t k = 0; k < k_valid; ++k) {
+                        noc_async_read_one_packet_with_state(src, dst);
+                        src += row_step;
+                        dst += row_l1;
+                    }
+                }
+            }
+        };
 
     constexpr uint32_t weight_block_bytes = weight_block_tiles * b_tile_bytes;
     // R1a prefetch: the operand rings' bases (the CBs are exactly r1a_depth K-blocks) and the K-blocks pushed so
@@ -687,7 +743,11 @@ void kernel_main() {
                                     gm_ks::compact_a ? k_valid : block_k_tiles);
                             }
                             if (reads_weight && load_weight && !r1_b_mcast) {
-                                read_weight(weight_l1, b_base, k0, k_valid, blk_cols);
+                                if constexpr (GM_B_BANK_ORDER != 0) {
+                                    read_weight_slab(weight_l1, b_base, k0, k_valid, blk_cols);  // R1g's slab
+                                } else {
+                                    read_weight(weight_l1, b_base, k0, k_valid, blk_cols);
+                                }
                             }
                         }
                         {
