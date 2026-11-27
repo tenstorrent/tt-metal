@@ -485,7 +485,8 @@ std::optional<CachedProgramFactory> create_mesh_workload_unless_dry(
         if constexpr (requires { &WorkloadFactory::queue_spec_builds; }) {
             if (queue_spec_builds_in_dry_pass &&
                 tt::tt_metal::experimental::dry_run::queues_spec_builds(*mesh_device)) {
-                WorkloadFactory::queue_spec_builds(operation_attributes, tensor_coords, tensor_args, tensor_return_value);
+                WorkloadFactory::queue_spec_builds(
+                    operation_attributes, tensor_coords, tensor_args, tensor_return_value);
                 return;
             }
         }
@@ -521,7 +522,8 @@ void create_and_cache_mesh_workload(
     auto created = create_mesh_workload_unless_dry<mesh_device_operation_t>(
         operation_attributes, tensor_args, tensor_return_value, mesh_device, /*queue_spec_builds_in_dry_pass=*/true);
     if (!created) {
-        // Dry pass, workload from ProgramSpecs: its kernel builds are queued. The output tensors are returned as placed.
+        // Dry pass, workload from ProgramSpecs: its kernel builds are queued. The output tensors are returned as
+        // placed.
         return;
     }
     // Cached only after this use returns, so a use that throws leaves the cache unchanged.

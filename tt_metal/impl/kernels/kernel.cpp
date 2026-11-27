@@ -1305,8 +1305,7 @@ void EthernetKernel::generate_binaries(IDevice* device, JitBuildOptions& /*build
     this->build_task(device)();
 }
 
-std::function<void()> EthernetKernel::build_task(
-    IDevice* device, std::shared_ptr<const DeviceBuildEnv> owned) const {
+std::function<void()> EthernetKernel::build_task(IDevice* device, std::shared_ptr<const DeviceBuildEnv> owned) const {
     const DeviceBuildEnv& device_env = owned ? *owned : device_build_env_for(*device);
     const JitBuildEnv& env = device_env.build_env;
     uint32_t erisc_core_type = MetalContext::instance(this->get_context_id())

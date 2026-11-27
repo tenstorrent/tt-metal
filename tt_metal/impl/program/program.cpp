@@ -3555,25 +3555,27 @@ void detail::ProgramImpl::compile_or_queue_builds(IDevice* device, bool force_sl
                     }
                 }
             }
-            queue_ahead_build(&device_context.build_env_manager(), [endpoints = std::move(endpoints),
-                               device_context_id,
-                               build_id = device->build_id(),
-                               build_key = build_env.build_key(),
-                               descriptors = std::move(descriptors)] {
-                RemoteCompileCoordinator coordinator(endpoints, device_context_id, build_id, build_key);
-                for (const auto& descriptor : descriptors) {
-                    coordinator.submit(descriptor.kernel_hash, [&] { return descriptor; });
-                }
-                coordinator.finish();
-                return descriptors.size();
-            });
+            queue_ahead_build(
+                &device_context.build_env_manager(),
+                [endpoints = std::move(endpoints),
+                 device_context_id,
+                 build_id = device->build_id(),
+                 build_key = build_env.build_key(),
+                 descriptors = std::move(descriptors)] {
+                    RemoteCompileCoordinator coordinator(endpoints, device_context_id, build_id, build_key);
+                    for (const auto& descriptor : descriptors) {
+                        coordinator.submit(descriptor.kernel_hash, [&] { return descriptor; });
+                    }
+                    coordinator.finish();
+                    return descriptors.size();
+                });
             return;
         }
         for (auto& kernels : kernels_) {
             for (auto& [id, kernel] : kernels) {
                 // A kernel without a build task, or with precompiled binaries, is left to the program that uses it.
                 auto task = kernel->precompiled_config().has_value() ? std::function<void()>{}
-                                                                    : kernel->build_task(device, owned_build_env);
+                                                                     : kernel->build_task(device, owned_build_env);
                 if (!task) {
                     continue;
                 }
@@ -3581,23 +3583,25 @@ void detail::ProgramImpl::compile_or_queue_builds(IDevice* device, bool force_sl
                 if (!first_ahead_build_of(kernel_hash)) {
                     continue;
                 }
-                queue_ahead_build(&device_context.build_env_manager(), [kernel,
-                                   kernel_hash = kernel_hash,
-                                   build_options = std::move(build_options),
-                                   owned_build_env,
-                                   &env = owned_build_env->build_env,
-                                   task = std::move(task)] {
-                    size_t built = 0;
-                    // No wait when another thread is already building this kernel: nobody needs this build's
-                    // result, and a worker that waited would keep a pool thread idle. Programs that share a
-                    // kernel queue it once each, so several workers would wait on the same build.
-                    jit_build_once_no_wait(kernel_hash, [&] {
-                        jit_build_genfiles_descriptors(env, build_options);
-                        task();
-                        built = 1;
+                queue_ahead_build(
+                    &device_context.build_env_manager(),
+                    [kernel,
+                     kernel_hash = kernel_hash,
+                     build_options = std::move(build_options),
+                     owned_build_env,
+                     &env = owned_build_env->build_env,
+                     task = std::move(task)] {
+                        size_t built = 0;
+                        // No wait when another thread is already building this kernel: nobody needs this build's
+                        // result, and a worker that waited would keep a pool thread idle. Programs that share a
+                        // kernel queue it once each, so several workers would wait on the same build.
+                        jit_build_once_no_wait(kernel_hash, [&] {
+                            jit_build_genfiles_descriptors(env, build_options);
+                            task();
+                            built = 1;
+                        });
+                        return built;
                     });
-                    return built;
-                });
             }
         }
         return;

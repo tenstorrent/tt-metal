@@ -1000,8 +1000,7 @@ void JitBuildState::link(const string& out_dir, const JitBuildSettings* settings
     }
     jit_build::utils::FileRenamer log_file(elf_name + ".log");
     fs::remove(log_file.path());
-    bool result =
-        tt::jit_build::utils::run_command(cmd, log_file.path(), env_.build_time_options().dump_commands);
+    bool result = tt::jit_build::utils::run_command(cmd, log_file.path(), env_.build_time_options().dump_commands);
     report_result(this->target_name_, "link", cmd, log_file.path(), result);
     jit_build::utils::FileRenamer dephash_file(elf_name + ".dephash");
     std::ofstream hash_file(dephash_file.path());
@@ -1364,9 +1363,9 @@ std::mutex ahead_mutex;  // guards the state below
 std::condition_variable ahead_changed;
 std::deque<AheadBuild> ahead_queue;
 std::unordered_map<const void*, size_t> ahead_running;  // builds taken off the queue and not finished, per owner
-size_t ahead_in_flight = 0;                              // the sum of ahead_running
-size_t ahead_waiters = 0;                                // threads inside wait_for_ahead_builds
-bool ahead_builds_held = false;                          // experiment: queued builds stay in the queue
+size_t ahead_in_flight = 0;                             // the sum of ahead_running
+size_t ahead_waiters = 0;                               // threads inside wait_for_ahead_builds
+bool ahead_builds_held = false;                         // experiment: queued builds stay in the queue
 bool ahead_feeder_stop = false;
 std::thread ahead_feeder;
 std::atomic<size_t> ahead_built{0};
