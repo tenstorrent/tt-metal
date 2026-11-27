@@ -5,6 +5,7 @@ do not edit by hand. Times are America/Los_Angeles. Every job is one whole node,
 
 | job | node | partition | kind | start | end | state | purpose |
 |---|---|---|---|---|---|---|---|
+| ? | - | - | - | never started | - | submitted |  |
 | 239740 | bh-glx-120-a08u02 | bh_wan_machines | build | never started | - | CANCELLED exit=0:54 (cancelled by us: still pending after 60s) | build for: t778 first build of t764-sol-10eros-tip f5a3c0431f34 and page-cache prewarm |
 | 239880 | bh-glx-110-a06u08 | bh_sc36_6 | build | 11-26 23:10:01 PST | 11-26 23:13:49 PST | FAILED rc=20 | build for: t778 build + 6 s dense smoke (10Eros-Max, 158 frames, 9 steps, seed 0) |
 | 239902 | bh-glx-110-a06u08 | bh_sc36_6 | build | 11-26 23:27:01 PST | 11-26 23:31:52 PST | COMPLETED rc=0 | build for: t778 build + 6 s dense smoke (10Eros-Max, 158 frames, 9 steps, seed 0) |
@@ -99,6 +100,6 @@ do not edit by hand. Times are America/Los_Angeles. Every job is one whole node,
 | 240835 | bh-glx-120-a06u08 | bh_wan_machines | device | 11-27 05:14:12 PST | 11-27 05:14:19 PST | COMPLETED rc=0 | t800 pre-check of bh-glx-120-a06u08, seconds, no device use: free hugepages, memory, load |
 | 240838 | bh-glx-120-a06u08 | bh_wan_machines | device | 11-27 05:15:06 PST | 11-27 05:16:12 PST | FAILED rc=75 | t800 cold-start step for bh-glx-120-a06u08, no device use: read the weights and kernel caches into its page cache |
 | 240873 | bh-glx-120-a06u08 | bh_wan_machines | device | 11-27 05:16:24 PST | 11-27 05:20:06 PST | COMPLETED rc=0 | t800 cold-start step for bh-glx-120-a06u08, no device use: read the weights and kernel caches into its page cache |
-| 240877 | bh-glx-120-a07u02 | bh_wan_machines | device | never started | - | PENDING exit=0:0 | t767 sparse ring SDPA: same-job A/B of the first kernel cut at 10 s and 6 s, tau 100 floor split, nightly sparse tests |
+| 240877 | bh-glx-120-a06u08 | bh_wan_machines | device | 11-27 05:27:38 PST | - | RUNNING exit=0:0 (moved from bh-glx-120-a07u02 while pending, by t800) | t767 sparse ring SDPA: same-job A/B of the first kernel cut at 10 s and 6 s, tau 100 floor split, nightly sparse tests |
 | 240881 | bh-glx-120-a06u08 | bh_wan_machines | device | 11-27 05:20:30 PST | 11-27 05:26:40 PST | COMPLETED rc=0 | t800 stage job: the first device job of ours on bh-glx-120-a06u08 after its pre-check and cold-start step (batched dense 6 s, seed 0 x 2), to clear it as a FastH3 node |
 | 240886 | bh-glx-120-a07u02 | bh_wan_machines | device | never started | - | PENDING exit=0:0 | t789 low-res first steps: 10 s Sol rows, k=0/1/2 and late hand-offs, then an 896x512 first pass, 3 seeds, 4 and 8 forwards |
