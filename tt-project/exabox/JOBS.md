@@ -54,6 +54,7 @@ do not edit by hand. Times are America/Los_Angeles. Every job is one whole node,
 | 240309 | bh-glx-120-a07u08 | bh_wan_machines | device | never started | - | CANCELLED exit=0:0 | t789 low-res first steps spike: 6 s dense, k=0/1/2 alternating in one job, 5 seeds, 8 and 4 forwards |
 | 240329 | bh-glx-120-a07u08 | bh_wan_machines | device | never started | - | PENDING exit=0:0 | t793 scoreboard rows, 10Eros-Max 4 forwards, dense and Sol interleaved in one job (243:t2v:dense+sol,158:t2v:dense+sol,124:t2v:dense+sol,158:fl2v:dense+sol,243:t2v:solall+sol) |
 | 240455 | bh-glx-120-a07u08 | bh_wan_machines | device | never started | - | PENDING exit=0:0 | t769 batched A/B, 10 s ex1: base, balanced, LoFi arms in one job |
-| 240550 | bh-glx-120-a07u02 | bh_wan_machines | device | never started | - | PENDING exit=0:0 | t772 Sol arms on 10Eros-Max, batched (eros8:243:dense+hf+hf.r2+d1,eros4:243:dense+hf1+d1) |
+| 240550 | bh-glx-120-a07u02 | bh_wan_machines | device | 11-27 03:17:52 PST | - | RUNNING exit=0:0 | t772 Sol arms on 10Eros-Max, batched (eros8:243:dense+hf+hf.r2+d1,eros4:243:dense+hf1+d1) |
 | 240575 | bh-glx-120-a07u08 | bh_wan_machines | device | never started | - | PENDING exit=0:0 | t772 Sol arms on 10Eros-Max, batched (eros8:158:dense+d2+tau05+all,eros4:158:dense+hf+tau05+all) |
 | 240577 | bh-glx-120-a07u02 | bh_wan_machines | device | never started | - | PENDING exit=0:0 | t769 batched A/B, 6 s ex1 then 10 s ex2: base, balanced, LoFi arms in one job |
+| 240588 | bh-glx-120-a07u08 | bh_wan_machines | device | never started | - | PENDING exit=0:0 | t789 low-res first steps spike: 6 s dense, k=0/1/2 and late hand-offs, then an 896x512 first pass, 5 seeds, 8 and 4 forwards |
