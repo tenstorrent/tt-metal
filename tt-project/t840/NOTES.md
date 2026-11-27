@@ -1,19 +1,42 @@
 # Task #840 notes (sparse ring attention call: device profile, then sizing)
 
-State 09:55 PST 2026-11-27.
+State 10:30 PST 2026-11-27. Hand-off `waiting` on exabox job 241760; the wake finishes the task.
 
-- Exabox run `t840-prof-1127T171601`: Slurm job 241681 on bh-glx-120-a06u08, started about 09:42 PST, 30 min limit,
-  `--repeat 2` (exa840.sh exits 75 while units are pending). Status: `tt-project/exabox/submit.sh status t840-prof-1127T171601`;
-  fetch: `tt-project/exabox/submit.sh fetch t840-prof-1127T171601` (to /home/smarton/fasth3/data/exabox/t840-prof-1127T171601).
-- Units of exa840.sh: rt (ltx-rt op, unprofiled), prof (ltx-rt op with marks, gather kernels marked too), cut (row-max cut
-  43c58ec30684, unprofiled), base, mprof. Out dirs out_<unit>, each with results.jsonl; profile arms also prof_order.jsonl
-  and profile_log_device.*.csv.gz.
-- Reduce a profile arm: `python3 tt-project/t840/reduce840.py <out dir>` -> reduced.json; look: `peek840.py`; table: `table840.py`.
-- First cut from #767's blx04 profile 4 (reduced to /home/smarton/fasth3/data/t840/blx04_p9600/reduced.json): at Sol 21% kept
-  the SDPA reader waits 0.011 ms a call for the ring: the ring K/V transfer is not the floor at 21% kept.
-- Sizing (size840.py, /home/smarton/fasth3/data/t840/size/size_tau1.json, 10 served-recipe masks): a sparse ring could leave
-  out 13.9% of ring link bytes at 64-token blocks, 9.2% at 256-token pieces, 0% at whole shards; the head-parallel exchange
-  can leave out nothing (0.09% of a head's K blocks are kept by no query).
-- Next: read the exabox results, run reduce840.py + table840.py, post the breakdown by `ttp note`, receipts for o93
-  milestones k1160-breakdown and k1160-sizing, result.json.
-- My two detached worktrees /home/smarton/fasth3/data/t840/wt/{t767,t764tip}: remove with `git worktree remove` when done.
+## Done
+- Exabox run `t840-prof-1127T171601`, job 241681 (bh-glx-120-a06u08, 09:42:50-10:09:03 PST, exit 75 by design: units
+  left). Fetched to /home/smarton/fasth3/data/exabox/t840-prof-1127T171601/.
+  - `out_cut/results.jsonl`: unprofiled, main with the row-max cut (d149eaae9a9c): Sol s5l24 11.608, dense 23.297,
+    diag 7.187, rand0.1 8.078, rand0.4 14.374, rand1.0 24.175, Sol tau100 8.297 (traced op_ms).
+  - `out_rt/results.jsonl`: unprofiled ltx-rt tip f5a3c0431f34, only gather 3.896 and dense 23.168 so far.
+  - `out_rtprof/table.txt`: profile of the ltx-rt tip (SDPA marks, no gather marks), all 6 sparse cases; Sol 13.526
+    profiled = compute 7.558 + ring 0.002 + mask pass 2.338 + sync 2.924 + rest 0.704. Posted by `ttp note` 10:12 PST.
+- Finding: compute slot 21 (S1, first stage of a step) is 3.157 ms on ltx-rt against 1.803 on main (#767's blx04
+  profile, /home/smarton/fasth3/data/t840/blx04_p9600/reduced.json), other slots equal within 0.08 ms; rand0.1 2.716
+  against 1.332. `git diff origin/ltx-rt ce7d111b5cdd` on the kernels = main's 72f1222b6c4 "Faster pooled-entry bias"
+  (#66705), which ltx-rt lacks. Unprofiled confirmation = the `rt` unit of job 241760.
+- Sizing: `size840.py` -> /home/smarton/fasth3/data/t840/size/size_tau1.json (10 masks). Written up in MESSAGE.md.
+- Draft of the final chat message: `tt-project/t840/MESSAGE.md`, with `@@NAME@@` markers for what job 241760 adds.
+
+## Waiting on
+- Repeat job 241760 (2 of 2), submitted 10:09:22 PST, queued on bh-glx-120-a06u08 behind 3 other FastH3 jobs. Units
+  `rt` (6 unprofiled ltx-rt sparse rows), `base`, `mprof` (main-based cut head with gather marks: out_mprofg).
+  Probe: `tt-project/exabox/submit.sh status t840-prof-1127T171601` (0 ended, 1 not yet, 255 connection down).
+
+## On wake (in this order)
+1. `tt-project/t840/finish840.sh` (fetch, reduce, tables). Read `out_rt` (is Sol on the ltx-rt tip about 11.7 or about
+   13.2?), `out_base`, `out_mprofg/table.txt` (gather slots). If the job failed or never ran: quote its last 20 log
+   lines and first error line; deliver with the data in hand and say what is missing. If it is still queued at the
+   deadline wake, cancel it (`submit.sh cancel t840-prof-1127T171601`: it is ours) and deliver with the data in hand.
+2. Fill the `@@...@@` markers in MESSAGE.md (RT_SOL, RT_LINE, RT_UNPROF, SCALE_LINE, MAIN_SPLIT, GATHER_LINE,
+   RT_CONFIRM, RECONCILE_CALL, MORE_FILES, JOB2). Without the job's rows: RT_UNPROF "about 13.3 (estimate: the same
+   marks cost 0.27 ms on main)"; MAIN_SPLIT from #767's blx04 profile: compute 6.11, ring 0.01, mask pass 2.28, sync
+   waits 2.86, rest 0.73 = 11.99 profiled (11.72 unprofiled there, 11.61 here with the cut).
+   Scaling rule (table840.py `scale()`): profiler cost = profiled - unprofiled, taken out of "loop code and clock
+   reads" first, any remainder in proportion.
+3. Receipts: `ttp obligation receipt o93 "<evidence>" --milestone k1160-breakdown` (due 12:30 PST) and
+   `--milestone k1160-sizing` (due 13:30 PST). `ttp note` the job record (cluster, job, node, start, end, purpose).
+4. One fresh opus subagent checks MESSAGE.md's arithmetic against table.txt and size_tau1.json (the branch itself
+   has no code change of this task: `git diff 43c58ec30684..HEAD` is empty, so `ttp checks` has nothing new).
+5. Remove my worktrees: `git worktree remove /home/smarton/fasth3/data/t840/wt/t767` and `.../wt/t764tip`.
+6. Commit t840 files with tp-commit (explicit paths), `tp-commit --check`, write result.json: status done, `message`
+   = MESSAGE.md, `no_push`, cells, followups (land #66705 on ltx-rt; exabox /data inodes; mask pass and waits).
