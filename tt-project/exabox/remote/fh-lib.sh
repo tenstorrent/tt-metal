@@ -24,6 +24,13 @@ FH_STAGED_PART="bh-glx-110-a08u14:bh_110a_sc16 bh-glx-110-c04u02:bh_sc36_5"
 # that "out until a later pre-check passes" can be tested: fh-job.sbatch counts the chips that read all ones at the
 # start of every job. A pass changes nothing by itself: the node leaves FH_KEEP_OFF by an edit here.
 FH_RECHECK="bh-glx-120-a07u08"
+# nodes that take our CPU-only jobs (scoring: --mode cpu) and no device or build job of ours: a keep-off node whose
+# host is fine (coordinator, 10:05 PST 11-27: scoring may run on bh-glx-120-a07u08 while Slurm shows it idle and
+# not drained or reserved; job 241787 loaded the scoring environment there at 10:35 PST). A cpu job takes such a
+# node first when it is idle or runs a job of ours, so it does not queue behind our device jobs; it counts in
+# FH_MAX_JOBS, not in FH_SCORE_NODES. Off again: empty this list, sync, and `submit.sh move` what still pends there.
+FH_CPU_ONLY="bh-glx-120-a07u08"
+fh_cpu_only() { case " $FH_CPU_ONLY " in *" $1 "*) return 0;; esac; return 1; }
 # spare: taken like a fallback node, only as our first or second node (none now: bh-glx-120-a06u08 is staged)
 FH_SPARE=""
 # fallback candidates in other partitions, "node:partition", after the nodes above and, like the spare, only as
@@ -80,6 +87,23 @@ fh_sq() { fh_slurm squeue -h -a -o '%i|%u|%T|%N|%n|%k|%E'; }  # id|user|state|no
 fh_devpend() { awk -F'|' -v u="$USER" -v n="$1" '$2 == u && $3 == "PENDING" && $5 == n && $6 != "trees=none" { print $1 }' <<<"$2" | sort -n | paste -sd:; }
 # fh_cpu_nodes <queue>: the nodes our scoring jobs run on or ask for
 fh_cpu_nodes() { awk -F'|' -v u="$USER" '$2 == u && $6 == "trees=none" { print ($4 != "" ? $4 : $5) }' <<<"$1" | grep . | sort -u | paste -sd' '; }
+# fh_cpu_free <node> <queue>: an FH_CPU_ONLY node takes a cpu job only while it is idle or runs a job of ours
+# (never behind another user's job there); prints why not
+fh_cpu_free() {
+  local st; st=$(fh_slurm scontrol show node -o "$1" | grep -oP 'State=\K\S+')
+  case $st in ''|*DRAIN*|*DOWN*|*RESERVED*|*MAINT*|*FAIL*|*NOT_RESPONDING*|*FUTURE*|*POWER*|*REBOOT*|*INVAL*|*UNKNOWN*|*BLOCKED*) echo "state ${st:-unknown}"; return;; esac
+  [ "${st%%+*}" != IDLE ] || return 0
+  awk -F'|' -v u="$USER" -v n="$1" '$2 == u && $3 == "RUNNING" && $4 == n { f = 1 } END { exit !f }' <<<"$2" || echo "a CPU-only node that is not idle (state ${st:-unknown}) and runs no job of ours"
+}
+# fh_unexclude <jobid> <node>: the cluster's submit filter gives every job an exclude list (some of the partition's
+# nodes, less the one the job named). A pending job of ours re-pointed to such a node keeps "BadConstraints" until
+# the node is off its own exclude list (job 241787, 10:34 PST 11-27): take it off, as a submit naming it would.
+fh_unexclude() {
+  local ex new; ex=$(fh_slurm scontrol show job "$1" | grep -oP 'ExcNodeList=\K\S+')
+  case ",$(fh_slurm scontrol show hostnames "${ex:-none}" | paste -sd,)," in *",$2,"*) ;; *) return 0;; esac
+  new=$(fh_slurm scontrol show hostnames "$ex" | grep -vx "$2" | paste -sd,)
+  scontrol update JobId=$1 ExcNodeList=$new 2>&1 | grep -vi topology
+}
 # fh_yield <node>: every pending scoring job of ours on the node waits for exactly our pending device and build
 # jobs there (none left, or they moved away: the dependency is dropped). Run after each submit and move.
 fh_yield() {

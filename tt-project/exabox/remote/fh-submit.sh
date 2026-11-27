@@ -53,10 +53,12 @@ case $NAME in *[!A-Za-z0-9._-]*) echo "[fh-submit] bad --name"; exit 5;; esac
 avail=$(df --output=avail -BG /data | tail -1 | tr -dc 0-9); [ "${avail:-0}" -ge 300 ] || { echo "[fh-submit] /data has only ${avail}G free"; exit 4; }
 
 usable() {  # prints the reason a node cannot take our job; empty = usable (idle, or busy: the job queues)
-  local n=$1 info state ours fhc k bus free bad part
+  local n=$1 info state ours fhc k bus free bad part cpuonly
   part=$(fh_part $n $PART)
+  if [ $MODE = cpu ] && fh_cpu_only $n; then cpuonly=1; else cpuonly=; fi  # a cpu job on an FH_CPU_ONLY node: no device use
   for k in $FH_KEEP_OFF; do [ "${k%%:*}" != "$n" ] || {
     case "$NAME: $FH_RECHECK " in stage-check*" $n "*) continue;; esac  # the pre-check alone may run on an FH_RECHECK node
+    [ -z "$cpuonly" ] || continue
     echo "on the keep-off list (${k#*:}, until the data centre repairs it)"; return; }; done
   for k in $FH_HELD; do [ "${k%%:*}" != "$n" ] || { k=${k#*:}; echo "held for others (${k//_/ })"; return; }; done
   k=$(fh_root_unfit "$DIR/job.sh" $n); [ -z "$k" ] || { echo "$k"; return; }
@@ -72,6 +74,7 @@ usable() {  # prints the reason a node cannot take our job; empty = usable (idle
   state=$(grep -oP 'State=\K\S+' <<<"$info")
   case $state in *DRAIN*|*DOWN*|*RESERVED*|*MAINT*|*FAIL*|*NOT_RESPONDING*|*FUTURE*|*POWER*|*REBOOT*|*INVAL*|*UNKNOWN*|*BLOCKED*) echo "state $state"; return;; esac
   case ${state%%+*} in IDLE|ALLOCATED|MIXED|COMPLETING) ;; *) echo "state $state"; return;; esac
+  [ -z "$cpuonly" ] || { k=$(fh_cpu_free $n "$SQ"); [ -z "$k" ] || { echo "$k"; return; }; }
   grep -oP 'Partitions=\K\S+' <<<"$info" | tr , '\n' | grep -qx "$part" || { echo "not in partition $part"; return; }
   case ",$part,$(grep -oP 'Partitions=\K\S+' <<<"$info")" in *,bh_sc36_2*) echo "a bh_sc36_2 node: not ours to use"; return;; esac
   fhc=$(fh_slurm sacct -a -N "$n" -S now-3days -X -n -P -o JobID,JobName,State | awk -F'|' '$2 ~ /^fabric-health/ && $3 != "PENDING"' | tail -1)
@@ -82,6 +85,7 @@ usable() {  # prints the reason a node cannot take our job; empty = usable (idle
   # a repair job of ours (jobs/repair-node.sh) and the pre-check (stage-check*) may run on a node we found unfit; a
   # pre-check that passed after the last unfit record (.fit newer than .bad) ends the 12 h skip for every job
   case $NAME in repair*|stage-check*) bad=;; esac; [ ! $F/nodes/$n.fit -nt $F/nodes/$n.bad ] || bad=
+  [ -z "$cpuonly" ] || bad=  # unfit for device jobs only (chips): fh-job.sbatch still checks the host's memory
   [ -z "$bad" ] || { echo "our own job found it unfit in the last 12 h ($(tail -1 $bad))"; return; }
   [ "$state" = IDLE ] || return 0  # free memory is judged on an idle node only (a busy one shows its job's use)
   # FreeMem (MB) counts page cache as used, so it is judged only on a node no job of ours has run on (and not for
@@ -112,11 +116,14 @@ exec 8> $F/.submit.lock; flock -w 120 8 || { echo "[fh-submit] submit lock busy"
 SQ=$(fh_sq); mine=$(our_nodes); nmine=$(wc -w <<<"$mine")
 cands=$(for n in ${NODE//,/ }; do [ "$n" = auto ] && fh_cands || echo $n; done | tr " " "\n" | awk '!s[$0]++')
 if [ $MODE = cpu ]; then  # scoring yields: at most FH_SCORE_NODES nodes, one while a device or build job of ours is pending
-  cpun=$(fh_cpu_nodes "$SQ"); devp=$(awk -F'|' -v u="$USER" '$2 == u && $3 == "PENDING" && $6 != "trees=none"' <<<"$SQ" | grep -c .)
+  # an FH_CPU_ONLY node comes first for "auto" and stays a candidate beside that limit: no device job of ours waits there
+  case ",$NODE," in *,auto,*) cands=$(echo $FH_CPU_ONLY $cands | tr " " "\n" | awk '!s[$0]++');; esac
+  cpuc=$(for n in $cands; do ! fh_cpu_only $n || echo $n; done)
+  cpun=$(for n in $(fh_cpu_nodes "$SQ"); do fh_cpu_only $n || echo $n; done | paste -sd' '); devp=$(awk -F'|' -v u="$USER" '$2 == u && $3 == "PENDING" && $6 != "trees=none"' <<<"$SQ" | grep -c .)
   cap=$FH_SCORE_NODES; [ "$devp" = 0 ] || cap=1
   if [ "$(wc -w <<<"$cpun")" -ge "$cap" ]; then
     echo "[fh-submit] our scoring jobs already use $(wc -w <<<"$cpun") node(s) ($cpun; at most $cap now, $devp device or build job(s) of ours pending): this one queues there"
-    cands=$cpun
+    cands="$cpuc $cpun"
   fi
 fi
 pick=; pickd=; third=0
