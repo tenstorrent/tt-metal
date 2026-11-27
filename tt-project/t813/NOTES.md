@@ -28,9 +28,28 @@ base f5a3c0431f34). Nothing pushed.
 - Output: /home/smarton/fasth3/data/t813/out/ab/ (results.jsonl one row per clip, summary.json, run.log).
 - Chain state: ab.state, ab.log, ab.results, ab.done (exit code) in this folder. Probe: probe.sh.
 
-## Next step (mechanical)
+## A/B result (blx04 job 812, head 663e216688ca, 05:15-05:17 PST 11-27)
 
-Once probe.sh exits 0: read out/ab/summary.json and results.jsonl; fill cells wc-off-243 (median of arm A's measured
-whole-clip walls), wc-beside-243 (arm B's), frames-equal; write the reconcile line (steps + stages = whole clip,
-residue named) from one measured row per arm; apply the default rule; write result.json (status failed,
-review_failure substantive, the follow-ups above).
+Rows: ab-rows.jsonl (11 rows: 1 cold, 4 settle, 6 measured) and ab-summary.json here; run log in
+/home/smarton/fasth3/data/t813/out/ab/run.log. All rows ran on a loaded host (FastH3's own VBench scoring, 24
+processes until 05:47 PST), so the arms are judged by paired difference inside the job.
+
+| cell | value |
+|---|---|
+| wc-off-243 (arm A, switches unset) | 9.345 s median (9.345, 9.319, 9.399) |
+| wc-beside-243 (arm B, assemble beside the decode) | 9.241 s median (9.218, 9.241, 9.258) |
+| frames-equal | yes: one video md5 (a8315343b999ed6e4dc7c46b758e88f7) and one audio md5 over all 11 clips, 0 bytes differ |
+
+- Paired A minus B, whole clip: 0.127, 0.078, 0.140 s (settle pairs 0.116, 0.072 s): B faster in 5 of 5 pairs.
+- VAE stage: 1.382 -> 1.295 s median (paired 0.090, 0.074, 0.084 s); blend 0.11 -> 0.026 s, host_prep 0.13 -> 0.06 s.
+- reconcile, arm A row 1: 4 steps 7.646 s (2.011 first + 1.884 + 1.875 + 1.876) + denoise preamble 0.025 + encoder
+  0.189 + audio 0.056 + VAE 1.382 = 9.297 s; residue 0.048 s is host time between the timed stages; whole clip 9.345 s.
+- reconcile, arm B row 1: 4 steps 7.618 s (1.984 first + 1.880 + 1.875 + 1.878) + preamble 0.025 + encoder 0.184 +
+  audio 0.055 + VAE 1.292 = 9.174 s; residue 0.044 s (same); whole clip 9.218 s.
+
+## Final verdict: changes needed (nothing pushed)
+
+Default rule met (arm B 0.104 s faster on the median, frames equal): H3_VAE_ASSEMBLE_BESIDE_DECODE must land on by
+default. One fix round on the one branch: default the switch on (env 0 turns it off), tests updated; cut the
+H3_VAE_TILE_OVERLAP switch; cut pack_spare_columns (strip_waves back to the base plan). With that, arm B's rows are
+the landing head's device path at 1344x768, so the re-review needs no new device job.
