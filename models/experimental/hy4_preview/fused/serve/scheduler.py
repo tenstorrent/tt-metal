@@ -139,11 +139,13 @@ class Scheduler:
         # store and workbench); the emulated one takes the configuration's
         self.max_context = min(cfg.max_context, getattr(engine, "max_context", cfg.max_context))
         pool_frames = getattr(engine, "pool_frames", None)
+        # where a prefill may restart: the engine's grid (a continued conversation re-does keep % grid tokens)
+        self.grid = int(getattr(engine, "grid", 0) or cfg.chunk)
         if pool_frames is None:
             budget = min(cfg.kv_tokens, max_pool_frames() * FRAME_TOKENS)  # what a row's table can address
-            self.store = KvStore.for_budget(budget, rows=cfg.rows, on_evict=self._evicted)
+            self.store = KvStore.for_budget(budget, rows=cfg.rows, on_evict=self._evicted, grid=self.grid)
         else:
-            self.store = KvStore(int(pool_frames), rows=cfg.rows, on_evict=self._evicted)
+            self.store = KvStore(int(pool_frames), rows=cfg.rows, on_evict=self._evicted, grid=self.grid)
         self.index = ChainIndex(cfg.chunk)
         self.prompts = {}  # key -> ids of the prompt whose rows are valid in the pool
         self._keys = 0
@@ -169,6 +171,7 @@ class Scheduler:
         self._block_max_next = None  # set_block_max: applied by the loop before its next decode pass
         self._clear_asked = False  # clear_store: applied by the loop when nothing is being served
         self._policy_next = None  # set_policy: applied by the loop before its next choice
+        self._grid_next = None  # set_grid: applied by the loop with the clear of the store it asks for
         hist = cfg.hist()  # (the rule's gains: of the histogram the configuration names or gives)
         self._accept_ge = tuple(sum(hist[k:]) / sum(hist) for k in (1, 2, 3))
         self._rotate = 0
@@ -228,6 +231,7 @@ class Scheduler:
             engine_late_s=getattr(e, "late_s", 0.0),
             loop_s=wall - busy - self.c["idle_s"], waiting_kv=len(self.wait_kv), waiting_prefill=len(self.pfq),
             waiting_row=len(self.ready), rows_bound=sum(r is not None for r in self.rows),
+            prefill_grid=self.grid,
             kv_used_tokens=self.store.used_tokens, kv_capacity_tokens=self.store.capacity_tokens,
             kv_conversations=sum(1 for c in self.store.conversations.values() if c.frames),
             store=vars(self.store.stats).copy(), policy=self.policy.describe(), queue=self.queue,
@@ -272,6 +276,18 @@ class Scheduler:
         self._clear_asked = True
         self._wake.set()
 
+    def set_grid(self, grid: int) -> None:
+        """From any thread: prefill passes restart on ``grid`` (a divisor of the chunk on the 32-row tile; 512 is
+        equal in every bit to the period on the device, kv_store / PrefillDecodeModel(prefill_grid=)) from the next
+        clear of the store on, which this asks for: the store is cleared as soon as no request is being served, and
+        the grid changes with it (stored conversations were planned on the old grid). ``stats()["prefill_grid"]``
+        shows the grid in force."""
+        grid = int(grid)
+        if not (grid >= 32 and grid % 32 == 0 and self.cfg.chunk % grid == 0):
+            raise ValueError(f"prefill grid {grid}: a divisor of {self.cfg.chunk} that is a multiple of 32")
+        self._grid_next = grid
+        self.clear_store()
+
     def _apply_clear(self) -> None:
         if any(r is not None for r in self.rows) or self.pfq or self.ready or self.wait_kv or self.bench is not None:
             return  # (requests in flight: when they are done)
@@ -285,6 +301,12 @@ class Scheduler:
         self.prompts = {}
         self._clear_asked = False
         self._kv_dirty = True
+        if self._grid_next is not None:  # (set_grid: with the store empty; the engine first: its own check)
+            grid, self._grid_next = self._grid_next, None
+            if hasattr(self.engine, "set_grid"):
+                self.engine.set_grid(grid)
+            self.store.set_grid(grid)
+            self.grid = grid
         self.c["store_clears"] = self.c.get("store_clears", 0) + 1
 
     def _loop(self) -> None:

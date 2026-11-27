@@ -656,6 +656,8 @@ class ttMLA2DTP(ttMLA):
                 selection_state = self._indexer.score(hidden_states, qr, seq_len_local, **indexer_kwargs)
             else:
                 indices = self._indexer.forward(hidden_states, qr, seq_len_local, **indexer_kwargs)
+        if self._trace_controller is not None:  # (the SP gather of x, q_a, and on a full layer the indexer's scoring)
+            self._trace_controller.mark(("indexer" if indexer_indices is None else "q_a", self.layer_idx))
         tt_q = self._q_stem_2d(qr, rope_tensors, kv_actual_isl, seq_len_local, metadata)
         tt_kvpe, tt_kv_nope, kv_intermediates = self._kv_stem(
             hidden_states,
@@ -686,6 +688,8 @@ class ttMLA2DTP(ttMLA):
             )
         else:
             attn_out = self._attention(**attention_kwargs)
+        if self._trace_controller is not None:  # (the stems, the KV write, top-k, the row push, sparse attention)
+            self._trace_controller.mark(("attention", self.layer_idx))
         out = self._o_proj_epilogue(attn_out, seq_len_local, hidden_states=hidden_states)
         ttnn.deallocate(attn_out)
         ttnn.tracy_message("`TT_SIGNPOST: MLA_END`")

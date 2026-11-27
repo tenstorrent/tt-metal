@@ -160,6 +160,93 @@ def test_turns_of_several_conversations(policy, queue):
     assert sched.fatal is None
 
 
+def test_restart_on_a_finer_grid():
+    """ServeConfig(grid=) / an engine's ``grid``: a continued conversation restarts on the grid below its last kept
+    row, so a turn that adds fewer tokens than a pass holds takes ONE pass wherever the previous prompt ended."""
+    cfg, eng, sched, client = make(kv_tokens=40 * FRAME, grid=32)
+    assert sched.grid == sched.store.grid == eng.grid == 32
+    rng = np.random.default_rng(2)
+    convs = [rng.integers(0, 120000, n).astype(np.int32) for n in (5000, 9000, 20000, 12200)]
+    first = [client.send(c, 4) for c in convs]
+    assert client.wait(*first) == ["length"] * 4
+    assert all(r.restart == 0 and r.passes == -(-r.n // CHUNK) for r in first)
+    convs = [np.concatenate([c, rng.integers(0, 120000, 700).astype(np.int32)]) for c in convs]
+    second = [client.send(c, 3) for c in convs]
+    assert client.wait(*second) == ["length"] * 4
+    on_period = []
+    for r, f in zip(second, first):
+        assert r.kind == "continue" and r.key == f.key and r.shared == f.n
+        # (the grid below the previous prompt's last row: that row is the first turn's decode pass's, never kept)
+        assert r.restart == (f.n - 1) // 32 * 32 and r.passes == 1, (r.restart, r.passes)
+        assert ("prefill", r.restart, r.n) in eng.ops
+        on_period.append(-(-(r.n - f.n // CHUNK * CHUNK) // CHUNK))
+    assert on_period == [1, 1, 2, 2]  # (what the same turns take when a pass starts on the 4,096 grid)
+    # a turn longer than a pass: full passes from the restart, the last one shorter
+    longer = np.concatenate([convs[0], rng.integers(0, 120000, 9000).astype(np.int32)])
+    r = client.send(longer, 2)
+    client.wait(r)
+    start = (second[0].n - 1) // 32 * 32
+    assert r.restart == start and r.passes == 3
+    assert [op for op in eng.ops if op[0] == "prefill"][-3:] == [
+        ("prefill", start, start + CHUNK),
+        ("prefill", start + CHUNK, start + 2 * CHUNK),
+        ("prefill", start + 2 * CHUNK, r.n),
+    ]
+    # a prompt that ends ON the grid, then a turn that keeps all of it: its last row is the one the first turn's
+    # decode pass wrote, so the restart is one grid step below (never above a decode-written row)
+    on_grid = rng.integers(0, 120000, 13 * 512).astype(np.int32)
+    a = client.send(on_grid, 2)
+    client.wait(a)
+    b = client.send(np.concatenate([on_grid, rng.integers(0, 120000, 300).astype(np.int32)]), 2)
+    client.wait(b)
+    assert b.kind == "continue" and b.shared == a.n and b.restart == a.n - 32 and b.passes == 1
+    sched.store.check()
+    sched.stop()
+    assert sched.fatal is None
+
+
+def test_grid_set_while_serving():
+    """Scheduler.set_grid (POST /admin/model?prefill_grid=): the store is cleared when nothing is served and the
+    grid changes with the clear; before it the period, after it the new grid; a grid that is not a divisor of the
+    chunk on the 32-row tile is refused and changes nothing."""
+    import time as _time
+
+    cfg, eng, sched, client = make(kv_tokens=40 * FRAME)
+    assert sched.grid == sched.store.grid == eng.grid == CHUNK and sched.stats()["prefill_grid"] == CHUNK
+    rng = np.random.default_rng(3)
+    turns = lambda c: np.concatenate([c, rng.integers(0, 120000, 700).astype(np.int32)])
+    a = rng.integers(0, 120000, 12200).astype(np.int32)
+    r1 = client.send(a, 2)
+    client.wait(r1)
+    r2 = client.send(turns(a), 2)
+    client.wait(r2)
+    assert r2.kind == "continue" and r2.restart == 12200 // CHUNK * CHUNK and r2.passes == 2
+    with pytest.raises(ValueError):
+        sched.set_grid(1000)
+    assert sched.grid == CHUNK and sched.stats().get("store_clears", 0) == 0
+    sched.set_grid(512)
+    deadline = _time.time() + 10
+    while sched.grid != 512 and _time.time() < deadline:
+        _time.sleep(0.01)
+    assert sched.grid == sched.store.grid == eng.grid == 512 and sched.stats()["prefill_grid"] == 512
+    assert sched.stats()["store_clears"] == 1 and not sched.store.conversations
+    r3 = client.send(a, 2)  # (the store was cleared: a new conversation, from 0)
+    client.wait(r3)
+    assert r3.kind == "new" and r3.restart == 0
+    r4 = client.send(turns(a), 2)
+    client.wait(r4)
+    assert r4.kind == "continue" and r4.restart == (12200 - 1) // 512 * 512 and r4.passes == 1
+    assert ("prefill", r4.restart, r4.n) in eng.ops
+    sched.set_grid(CHUNK)  # (and back)
+    deadline = _time.time() + 10
+    while sched.grid != CHUNK and _time.time() < deadline:
+        _time.sleep(0.01)
+    assert sched.grid == sched.store.grid == eng.grid == CHUNK and sched.stats()["store_clears"] == 2
+    sched.store.check()
+    sched.stop()
+    assert sched.fatal is None
+
+
 def test_decode_contract_and_rows():
     cfg, eng, sched, client = make(start=False, rows=4, kv_tokens=64 * FRAME)
     seen = []

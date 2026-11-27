@@ -35,6 +35,7 @@ class BoardEngine:
 
             self.clock = model._pass_clock = PassClock().install(model)
         self.rows, self.chunk = model.rows, model.prefill_chunk
+        self.grid = int(model.prefill_grid)  # a prefill pass starts at a multiple of it (the scheduler's restart grid)
         self.pool_frames = model.pool_frames  # frames of 8,192 positions the store manages
         self.bench_frames = model.bench_frames
         self.max_context = model.max_positions  # prompt + output of one conversation
@@ -56,6 +57,15 @@ class BoardEngine:
         # device's pass for exactly this layout and these contexts against its wait in the loop. Not counted as
         # decode time. Samples: (conversations, rows in use, the longest position of a row, the wait ms, the replay ms)
         self.probe_every, self.probe_replays, self.probes, self.probe_s = 0, 10, [], 0.0
+
+    def set_grid(self, grid: int) -> None:
+        """A prefill pass may start at a multiple of ``grid`` from now on: PrefillDecodeModel.prefill_grid (the
+        stack's ONE trace takes a chunk from any 32-row tile; the grid is the host's rule) and this engine's. On the
+        thread that owns the device (the scheduler calls it there, on a cleared store)."""
+        grid = int(grid)
+        assert grid >= 32 and grid % 32 == 0 and self.chunk % grid == 0, f"prefill_grid {grid}"
+        self.model.prefill_grid = grid
+        self.grid = grid
 
     @classmethod
     def open(cls, **kwargs) -> "BoardEngine":

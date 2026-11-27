@@ -143,6 +143,8 @@ class PrefillDecodeModel:
         draft_steps=None,
         shard_tables=False,
         zero_pool=True,
+        prefill_grid=None,
+        prefill_overlap=None,
     ):
         """pool_frames: None: every row's conversation in place in the stack's caches (8 rows of max_positions).
         A number or "auto": the workbench + pool form (the module docstring): the stack's caches are one slot of
@@ -168,11 +170,27 @@ class PrefillDecodeModel:
         finite rows before a row can be bound to it (a decode pass reads rows above a conversation's top and masks
         them: a frame of raw DRAM gives wrong tokens from its first position on). False only in the test of that
         fault (serve/tests/test_board_engine.py stage "fresh").
+        prefill_grid: None: a prefill pass starts at a multiple of 4,096 (the stripe period). A divisor of 4,096 that is
+        a multiple of 32: a pass may start at any multiple of it (the stack writes a chunk from any 32-row tile: its
+        input is rotated over the chips, tt/hy4/kv_cache.py KvStripe.check_resume), so a conversation that goes on
+        re-does at most that many tokens less one instead of up to 4,095. A pass is still at most 4,096 tokens.
+        512 (the SP chip's slab of the chunk) leaves every cache row equal in every bit to passes on the period
+        (tests/test_prefill_fine_grid.py, serve/tests/test_board_engine.py stage grid). A grid below 512 does not: a
+        row is then reduced on another chip of its SP row than on the period, the FP8 / BFP8 packs round other
+        steps, and the rows differ by a quantisation step from layer 0 on (the tokens were equal where it was run).
+        prefill_overlap: None: the stack as it builds by default (its MoE layers with whole experts load a two-sub-device
+        manager around dispatch: the captured pass is two more segments a layer, with host switches between them).
+        False: built without (tt/prefill_bridge.py PrefillBridge(overlap_dispatch=False)): fewer segments, ONE when no
+        layer has whole experts or all are shared.
         max_positions: positions a row holds (frames of 8,192); the stack's caches are allocated for 8 rows of it
         (1,805 B a position a chip over the 78 + 21 layer slots). reserve_gb: the DRAM range of the decode side, per
         chip (default by depth; "use": what the decode side uses plus RESERVE_HEADROOM_MB). stores: only on the mock, where no stack is built: two tensors of the stack's
         layout (tests)."""
         t0 = time.perf_counter()
+        if prefill_grid is not None:  # (the class default: the stripe period)
+            grid = int(prefill_grid)
+            assert grid >= 32 and grid % 32 == 0 and pb.CHUNK % grid == 0, f"prefill_grid {grid}: a divisor of 4,096 on the 32-row tile"
+            self.prefill_grid = grid
         self.mesh, self.layers = mesh_device, int(layers)
         self.bridge = self.reserve = self.pf = self.restore = self.restore_trace = self.dm = None
         self.passes, self.prefill_s, self.restore_s = 0, 0.0, 0.0
@@ -220,6 +238,7 @@ class PrefillDecodeModel:
                     max_seq_len=int(max_positions),
                     use_trace=True,
                     layout=prefill_layout,
+                    overlap_dispatch=prefill_overlap,
                 )
                 self.bridge.build()
                 stores = (self.bridge.kv_caches.kvpe.storage, self.bridge.kv_caches.index)

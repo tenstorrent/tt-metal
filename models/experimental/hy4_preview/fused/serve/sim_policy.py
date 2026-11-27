@@ -46,7 +46,7 @@ class PolicySim(base.Sim):
                  cancel_drain: float = 10.0, **kw):  # fmt: skip
         engine = base.EngineParams(
             name=f"{cfg.policy}/{cfg.queue}", rows=cfg.rows, kv_tokens=cfg.kv_tokens, chunk=cfg.chunk,
-            start_grid=cfg.start_grid or cfg.chunk, pass_time=lambda k: cfg.decode_pass_s,
+            start_grid=cfg.grid or cfg.chunk, pass_time=lambda k: cfg.decode_pass_s,
             chunk_time=lambda real, ctxs: cfg.prefill_pass_s + cfg.prefill_per_token_s * real + cfg.prefill_per_context_token_s * sum(ctxs),
         )  # fmt: skip
         super().__init__(reqs, trees, engine, concurrency, duration, **kw)

@@ -894,6 +894,9 @@ class TtPrefillBlock(LightweightModule):
         else:
             x = ttnn.add(x, mla_out, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         ttnn.deallocate(mla_out)
+        _marks = getattr(self, "_trace_controller", None)
+        if _marks is not None:
+            _marks.mark(("attn_out", self.mla.layer_idx))  # (o_proj and the residual / iHC write behind the attention)
         if _timing:
             ttnn.synchronize_device(self.mesh_device)
             _t_mla = time.perf_counter()
@@ -939,6 +942,8 @@ class TtPrefillBlock(LightweightModule):
         else:
             x = ttnn.add(x, ffn_out)
             ttnn.deallocate(ffn_out)
+        if _marks is not None:
+            _marks.mark(("ffn_out", self.mla.layer_idx))  # (the MoE's tail and the residual / iHC write)
         if _timing:
             ttnn.synchronize_device(self.mesh_device)
             _t_ffn = time.perf_counter()
