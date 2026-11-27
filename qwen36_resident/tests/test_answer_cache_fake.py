@@ -77,14 +77,14 @@ class PrefixPP(F.FakePP):
         assert len(self.ids) == h and ids[:h] == self.ids, "run_from past a prefix the pipeline does not hold"
         self.ids, self.chunk, self.done = ids, chunk, drain
 
-    def handoff(self, model, n_tokens, block_table=None, slot=None):
+    def handoff(self, model, n_tokens, block_table=None, slot=None, from_tokens=0):
         assert self.done and len(self.ids) == n_tokens, (self.done, len(self.ids), n_tokens)
         assert isinstance(model, F.Contract) and model._obj is self.model, "handoff into another model"
         m = self.model
         m.hist[slot], m.conv_ok[slot] = list(self.ids), True
         m.tables[slot] = list(block_table)
-        for q in range(n_tokens):
-            m.pool[(block_table[q // BLOCK], q % BLOCK)] = (slot, self.ids[q])
+        F.handoff_kv(m, self.ids, n_tokens, block_table, slot, from_tokens)
+        self.skipped = getattr(self, "skipped", 0) + min(from_tokens, n_tokens)
         self.handoffs.append((n_tokens, self.chunk, self.prompt_spans))
 
 

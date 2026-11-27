@@ -37,6 +37,26 @@ constexpr uint32_t kBfp4Tile = 576, kBfp2Tile = 320;
 
 // one tile: bfp4_b (64 exponent bytes, then per face row two words of 4-bit sign | magnitude, element j at nibble j)
 // <-> Bfp2_b (64 exponent bytes, then per face row one word, element c at bits 2c: magnitude, 2c + 1: sign)
+// (word-parallel: 8 elements a 32-bit word at once — the per-element loops cost ~70-100 us a prompt token in the
+// handoff / load_prefix of a long prompt, 2026-11-27; bit-identical, checked against them on random words)
+//
+// bfp4 word (8 nibbles s|mmm) -> 16 bits of bfp2 pairs (bit 2c magnitude: m >= 2, bit 2c + 1 sign, with a magnitude)
+FORCE_INLINE uint32_t bfp4w_to_bfp2h(uint32_t w) {
+    const uint32_t ge2 = ((w >> 1) | (w >> 2)) & 0x11111111u;
+    uint32_t x = ge2 | ((((w >> 3) & 0x11111111u) & ge2) << 1);
+    x = (x | (x >> 2)) & 0x0F0F0F0Fu;
+    x = (x | (x >> 4)) & 0x00FF00FFu;
+    return (x | (x >> 8)) & 0x0000FFFFu;
+}
+// 16 bits of bfp2 pairs -> a bfp4 word (magnitude 4 = 2^(e - 127) at the same exponent byte, the sign with it)
+FORCE_INLINE uint32_t bfp2h_to_bfp4w(uint32_t x) {
+    x &= 0xFFFFu;
+    x = (x | (x << 8)) & 0x00FF00FFu;
+    x = (x | (x << 4)) & 0x0F0F0F0Fu;
+    x = (x | (x << 2)) & 0x33333333u;
+    const uint32_t mag = x & 0x11111111u;
+    return (mag << 2) | ((((x >> 1) & 0x11111111u) & mag) << 3);
+}
 FORCE_INLINE void bfp4_to_bfp2(uint32_t in, uint32_t out) {
     volatile tt_l1_ptr uint32_t* a = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(in);
     volatile tt_l1_ptr uint32_t* b = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out);
@@ -44,15 +64,7 @@ FORCE_INLINE void bfp4_to_bfp2(uint32_t in, uint32_t out) {
         b[i] = a[i];
     }
     for (uint32_t fr = 0; fr < 64; fr++) {
-        uint32_t o = 0;
-        for (uint32_t h = 0; h < 2; h++) {
-            const uint32_t w = a[16 + fr * 2 + h];
-            for (uint32_t j = 0; j < 8; j++) {
-                const uint32_t nib = (w >> (4 * j)) & 0xF;
-                o |= ((nib & 7) >= 2 ? (1u | ((nib >> 3) << 1)) : 0u) << (2 * (8 * h + j));
-            }
-        }
-        b[16 + fr] = o;
+        b[16 + fr] = bfp4w_to_bfp2h(a[16 + fr * 2]) | (bfp4w_to_bfp2h(a[16 + fr * 2 + 1]) << 16);
     }
 }
 FORCE_INLINE void bfp2_to_bfp4(uint32_t in, uint32_t out) {
@@ -63,14 +75,8 @@ FORCE_INLINE void bfp2_to_bfp4(uint32_t in, uint32_t out) {
     }
     for (uint32_t fr = 0; fr < 64; fr++) {
         const uint32_t w = a[16 + fr];
-        for (uint32_t h = 0; h < 2; h++) {
-            uint32_t o = 0;
-            for (uint32_t j = 0; j < 8; j++) {
-                const uint32_t two = (w >> (2 * (8 * h + j))) & 3;
-                o |= ((two & 1) ? (4u | ((two >> 1) << 3)) : 0u) << (4 * j);
-            }
-            b[16 + fr * 2 + h] = o;
-        }
+        b[16 + fr * 2] = bfp2h_to_bfp4w(w);
+        b[16 + fr * 2 + 1] = bfp2h_to_bfp4w(w >> 16);
     }
 }
 

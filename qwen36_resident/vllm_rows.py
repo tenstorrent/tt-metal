@@ -567,7 +567,7 @@ class ResidentRowsAdapter:
                     pp.load_prefix(model, h, slot=r, block_table=blocks)
                     pp.run_from(torch.as_tensor(tokens[:upto]), h, chunk=c, drain=final)
                     if final:
-                        pp.handoff(model, upto, block_table=blocks, slot=r)
+                        pp.handoff(model, upto, block_table=blocks, slot=r, from_tokens=h)
             elif final:
                 pp.reset()
                 pp.run(torch.as_tensor(tokens[:upto]), chunk=c)
@@ -581,12 +581,12 @@ class ResidentRowsAdapter:
             if start - st["h"] >= PREFIX_CACHE_STEP and start % pc.block == 0:
                 # store the final span's start: drain there, hand off, snapshot, reload, on to the end
                 pp.run_span(torch.as_tensor(tokens[start:start]), start // c, start, drain=True, chunk=c)
-                pp.handoff(model, start, block_table=blocks, slot=r)
+                pp.handoff(model, start, block_table=blocks, slot=r, from_tokens=st["h"])
                 eng._store(tokens, start, r, blocks, st.get("parts"), st["h"])
                 if start < upto:
                     pp.load_prefix(model, start, slot=r, block_table=blocks)
                     pp.run_from(torch.as_tensor(tokens[:upto]), start, chunk=c)
-                    pp.handoff(model, upto, block_table=blocks, slot=r)
+                    pp.handoff(model, upto, block_table=blocks, slot=r, from_tokens=start)
             else:
                 eng.prefill_end(tokens[start:upto], start // c, upto, r, blocks, c, taps=False)
         if not final:
@@ -987,7 +987,7 @@ class RowsEngine:
                 pp.reset()
                 pp.run(ids_t[:H], chunk=chunk)
             lap("prefill to the new boundary")
-            pp.handoff(model, H, block_table=blocks, slot=r)
+            pp.handoff(model, H, block_table=blocks, slot=r, from_tokens=h)  # (the slot holds KV < h: restored)
             lap("handoff at the boundary")
             self._store(ids, H, r, blocks, entry_parts, h0)
             lap("snapshot: slot -> host")
@@ -1000,7 +1000,7 @@ class RowsEngine:
             pp.reset()
             pp.run(ids_t, chunk=chunk)
         lap("prefill of the rest")
-        pp.handoff(model, n, block_table=blocks, slot=r)
+        pp.handoff(model, n, block_table=blocks, slot=r, from_tokens=h)  # (KV < h: restored / the boundary's handoff)
         lap("handoff")
         self._taps(r, h0, n, entry_parts)
         if H and H == n and H > h:  # (a prompt of whole blocks: its handed-off state is the boundary's)

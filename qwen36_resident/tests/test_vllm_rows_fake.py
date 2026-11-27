@@ -230,7 +230,7 @@ class FakePP:
             self.handoff(model, len(ids), block_table=block_table, slot=slot)
         self.batches.append(len(items))
 
-    def handoff(self, model, n_tokens, block_table=None, slot=None):
+    def handoff(self, model, n_tokens, block_table=None, slot=None, from_tokens=0):
         assert self.done and len(self.ids) == n_tokens, (self.done, len(self.ids), n_tokens)
         assert self.chunk == self.pick_chunk(n_tokens), f"{n_tokens} tokens run at chunk {self.chunk}"
         self.handoffs.append((n_tokens, self.chunk, self.prompt_spans))
@@ -239,8 +239,19 @@ class FakePP:
         assert len(block_table) * BLOCK >= n_tokens
         model.hist[slot], model.conv_ok[slot] = list(self.ids), True
         model.tables[slot] = list(block_table)
-        for q in range(n_tokens):
-            model.pool[(block_table[q // BLOCK], q % BLOCK)] = (slot, self.ids[q])
+        handoff_kv(model, self.ids, n_tokens, block_table, slot, from_tokens)
+
+
+def handoff_kv(model, ids, n_tokens, block_table, slot, from_tokens):
+    """a handoff's KV into the pool; below from_tokens the pool must already hold the prompt's KV (the caller's claim)"""
+    for q in range(min(from_tokens, n_tokens)):
+        got = model.pool.get((block_table[q // BLOCK], q % BLOCK))
+        assert got == (
+            slot,
+            ids[q],
+        ), f"handoff from {from_tokens}: the pool's KV at {q} is {got}, want {(slot, ids[q])}"
+    for q in range(from_tokens, n_tokens):
+        model.pool[(block_table[q // BLOCK], q % BLOCK)] = (slot, ids[q])
 
 
 MODEL_API = (

@@ -1715,7 +1715,7 @@ class PPPrefill:
         return torch.stack(out), start
 
     # ------------------------------------------------------------------ handoff
-    def handoff(self, model, n_tokens, timings=None, block_table=None, slot=None):
+    def handoff(self, model, n_tokens, timings=None, block_table=None, slot=None, from_tokens=0):
         """move the state after n_tokens prompt tokens into the resident decode `model` (TP-sharded):
         GDN states and KV caches chip to chip on device (kernels/handoff.cpp), conv histories via the host.
         A verify model (ResidentModel verify) takes the states in slot 0 and the histories at ring step 0.
@@ -1724,6 +1724,9 @@ class PPPrefill:
         A rows-mode model (multi-user) takes them into user `slot` (launch slot // batch, row slot % batch; default
         0), leaving every other user's state as it is: its GDN state row, its row of the conv histories
         (canonical order), its KV pages.
+        from_tokens: the target already holds this prompt's KV below it, byte for byte (a handoff at a boundary of the
+        same prefill, or a prefix-cache restore the pipeline was loaded from): only the KV tiles from there are copied
+        (the GDN states and conv histories always) — S0-9's V transcoding made the re-copy ~75 ms at 16K tokens.
         timings, if given, gets the seconds of each part"""
         import time
 
@@ -1736,7 +1739,9 @@ class PPPrefill:
                 timings[name] = mark[-1] - mark[-2]
 
         self._ho_setup(model)
-        lanes = self._ho_lanes(*zip(*(self._ho_jobs(model, p, n_tokens, block_table, slot) for p in range(self.n))))
+        lanes = self._ho_lanes(
+            *zip(*(self._ho_jobs(model, p, n_tokens, block_table, slot, from_tokens) for p in range(self.n)))
+        )
         lap("jobs")
         jobs_ts = [self._ho_upload(jobs) for jobs, _ in lanes]
         lap("upload")
@@ -1936,14 +1941,19 @@ class PPPrefill:
         launch, row = divmod(slot, getattr(model, "launch_rows", model.batch))
         return rows_mode, slot, row, model.subs[launch]
 
-    def _ho_jobs(self, model, p, n_tokens, block_table=None, slot=None):
+    def _ho_jobs(self, model, p, n_tokens, block_table=None, slot=None, from_tokens=0):
         """chip p's jobs of a handoff of n_tokens prompt tokens (its layers' GDN states and KV) into `model` (see
-        handoff): [m, 8] int64 rows (a copy) and the fabric packets of each"""
+        handoff): [m, 8] int64 rows (a copy) and the fabric packets of each; KV tiles below from_tokens // TILE left
+        out (the target holds them)"""
         tiles = (n_tokens + TILE - 1) // TILE
         paged = getattr(model, "kv_paged", False)
         rows_mode, slot, row, target = self._ho_target(model, slot)
         assert not rows_mode or paged, "rows mode: the KV goes into pool pages"
         sel = self._ho_sel(p, tiles)
+        skip = min(int(from_tokens), n_tokens) // TILE
+        if skip:
+            t_all = self._ho["tile_of"][p][sel]
+            sel = sel[(t_all < 0) | (t_all >= skip)]
         jobs = self._ho["rows"][p][sel]  # (a copy: the cached rows keep their contiguous-mode targets)
         if paged:
             # position tile t of attention layer a -> page a * copy_pages + table[t / tpb] * tpb + t % tpb
