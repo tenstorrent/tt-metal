@@ -141,3 +141,13 @@ Not mine: to_out and FF down (plan #775 task B). Sulphur owns the 8-thread cap a
   and `arm fbc 243 speed <tau>`; compare with `off`; PSNR of the trial mp4s against the dump mp4s; the quality gate
   (VBench + frame look over 5 seeds against `off`). Stop if no threshold passes quality at 1.5x or more.
   Speed model: 1 / ((1 - f) + 0.05 f) = 2.4x at f = 0.61, 2.75x at f = 0.67 (NVIDIA: 67.35% reused, 27.2 -> 6.9 s).
+
+## #774 chain C, state of 2026-11-27 02:00 PST
+
+Chain C (`c.plan`) has stopped: its two pick jobs, blx04 broker jobs 763 (01:40 PST) and 767 (01:44 PST), were
+cancelled before they started (`tt-device-mcp status 767`: "[CANCELLED before it started] cancelled by smarton: it
+never ran"; not by this task), and two jobs without progress end a chain. They were submitted while this task was
+exabox-only (the 01:15 PST fix): leaving chain C alive was this task's miss; no device time was used. Order o128
+(01:51 PST) reopened blx04, so the pick alone runs again as plan `c2.plan` (detached `chain774c2` of run 3024, done
+marker `tt-project/t774/c2.done`, log `tt-project/t774/c2.log`). Next for #774: once the pick is in, one batched
+job with the uncached baseline and the cached arm at 6 s, then at 10 s (not `c.plan`'s one-arm `off6` / `off10`).
