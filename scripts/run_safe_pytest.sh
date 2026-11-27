@@ -254,21 +254,19 @@ fi
 #   as a child and post-processes results into ops_perf_results*.csv on pass or
 #   fail. Its exit-code masking is handled at the result check below.
 if [[ "$PROFILE_MODE" == true ]]; then
-    PYTEST_CMD=(python -m tracy -r -m pytest)
+    PYTEST_CMD=(python -m tracy -r -m pytest "${TEST_PATH}")
 else
-    PYTEST_CMD=(pytest)
+    PYTEST_CMD=(pytest "${TEST_PATH}")
 fi
-# The script's own options go before the caller's arguments: the first of those may be an option that takes a
-# value (--timeout 300), and nothing may come between the two.
 if [[ "$FAIL_FAST" == true ]]; then
     PYTEST_CMD+=(-x)
 fi
+PYTEST_CMD+=("$@")
 # Up-front precompile is loaded only when it was asked for (--precompile, or PRECOMPILE set and not off): a run that
 # does not ask pays nothing for it.
 if [[ "$PROFILE_MODE" == false && -n "${PRECOMPILE:-}" && "${PRECOMPILE}" != off ]]; then
     PYTEST_CMD+=(-p tests.plugins.precompile)
 fi
-PYTEST_CMD+=("${TEST_PATH}" "$@")
 
 # Snapshot the newest CSV now, so emit_profiler_csv can tell this run's report
 # from a pre-existing one afterward.
