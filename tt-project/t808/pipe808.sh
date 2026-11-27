@@ -6,8 +6,8 @@
 #   clip at a time (the scoring cap), and the rows file again.
 # Launch: ttp detach pipe808 --cores 16 --idle-ok "host upscales and VBench, with waits on the blx04 broker between"
 #         -- bash /home/smarton/fasth3/tt-metal/tt-project/t808/pipe808.sh
-# Writes pipe808.done (exit code), pipe808.steps (one line per step) and pipe808.quality (written once the quality
-# rows of every arm exist) in the task folder. A rerun skips the upscales, device cells and post results that exist.
+# Writes pipe808.done (exit code), pipe808.steps (one line per step) and pipe808.quality (the arms that have quality
+# rows: only the trilinear ones when chain b failed) in the task folder. A rerun skips the upscales, device cells and post results that exist.
 set -o pipefail
 D=$(cd "$(dirname "$0")" && pwd); R=/home/smarton/fasth3/data/t808; PY=/home/smarton/fasth3/tt-metal/python_env/bin/python
 M=$D/pipe808.done; S=$D/pipe808.steps; rm -f $M $D/pipe808.quality
