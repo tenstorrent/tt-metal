@@ -1,0 +1,7 @@
+ID=t767-ab10
+TASK=t767
+CONFIG=t767-ab10
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t767
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t767/ab767.sh 9600:73419 ab10 sparse:sol:t100s5l24,sparse:sol:s5l24,sparse:rand0.1,sparse:rand0.2,sparse:rand0.3 gather,dense,kept:diag s2nc

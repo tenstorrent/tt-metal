@@ -325,3 +325,36 @@ First kernel cut, committed on the task branch (not pushed; measured by chain767
    0.6, S5/S6 0.7, S6b 0.2 us per member-step; S2b's two pack round trips, 2.4 us per step), then wider steps with
    their L1 cost. After each: A/B at the 10 s and 6 s points, HiFi, the full nightly sparse file.
 3. Not done: the HiFi 10 s stage profile (job 705 was killed for update 8); no-sink masks (#772).
+
+## Run 3029 (2026-11-27, from 01:29 PST): one batched run per box
+
+Orders in force: update B (msg #1050: batch, both arms of an A/B in one job, no tau 0 / tau -100 arms), the 00:55 PST
+unit (replay the tau 100 masks, split that floor, cut the largest part), msg #1057 and #1064 (blx04 is shared: our
+jobs run preemptable in the gaps behind users; the bulk goes to exabox).
+
+Done in this run, before any device job:
+- chain767j (one arm per job) stopped by its process group; it never got a job in.
+- tau 100 masks (CPU statistics, /tmp/t767w/tstat.py): the 10 files of a frame folder are byte-identical, so one
+  per shape is replayed (step5 layer24). 10 s: density 0.0308, 15.7 member-steps per Q block of 304 (Sol tau 1.0:
+  111.2), 2.36 kept pairs per member-step, a head uses 25.5% of the pieces (tau 1.0: 92.6%), and the sink rows
+  (1.17% of rows: the first 14 Q blocks of shard 0 per head) keep 95.6% of all K blocks. 6 s: density 0.0357, 13.5
+  member-steps of 192, 27.0% of pieces, sink rows keep 97.0%.
+- What #777's floor is: its per-call times are eager (one sync per call), mine are traced replays. Pipeline tau
+  100: 13.4 ms per call at 10 s, 5.5 ms at 6 s; tau 1.0: 16.35 ms eager against 11.70 ms traced here. Model
+  estimate for the traced tau 100 replay at 10 s: 8-9 ms, set by the shard 0 devices (the sink rows keep nearly
+  every piece, so those devices stream everything). Not measured yet: the batch below measures it.
+
+Batched plan (update B4), old plan 9 one-arm jobs of 10 min:
+- blx04, 1 job of at most 10 min (chain chainab767.sh, name ab4, job script ab767.sh, spec-ab4-ab10.txt): sessions
+  base, s2nc, base, s2nc at 10 s in ONE job; cases tau 100 mask, Sol s5l24, rand 0.1/0.2/0.3, and on base also
+  gather, dense, kept:diag. Results: /home/smarton/fasth3/data/t767/out_{base,s2nc}_ab10_<epoch>_r{1,2}.
+- exabox, 1 run (exa767.sh, submit.sh --time 10 --repeat 8, so at most 80 box-minutes; expected 5-6 jobs, about
+  55 box-minutes, plus one CPU build job of up to 40 min for the main-based tree trees/t767): units p10 (stage
+  profile of the tau 100 mask at 10 s), ab6.1 and ab6.2 (same-job A/B pairs at 6 s), ns:s2nc and ns:s2f (nightly
+  subset on the cut and on the cut with the second round forced), p6, nf:s2nc (the whole nightly sparse file).
+  The staged tree t764tip is ltx-rt based and its ring op sources differ from main, hence the own build.
+- Read: python3 read_ab.py <out_base...> <out_s2nc...>; stage tables reduce767.py / perdev767.py on the CSV.
+
+Next step: when both ended, read the A/B (keep the cut at 2% or more with both nightly subsets green), split the tau
+100 floor (traced op time against #777's eager 13.4 ms; sink-row devices against the rest from p10), then cut the
+largest part and A/B it the same way (kernel-only arms need no rebuild: add them to kern767.tgz and T767_ARMS).

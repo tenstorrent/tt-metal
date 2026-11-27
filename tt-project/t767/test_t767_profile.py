@@ -5,7 +5,8 @@
 #   T767_OUT    results.jsonl folder (appended; cases already there are skipped)   T767_DEADLINE  epoch to stop at
 # Cases: gather | dense | dense-hifi | <sparse|kept>[-hifi][@<k_chunk>]:<mask>, mask = rand<d> (band +-1, block 0 per shard, random d),
 #   diag (the diagonal only), steps<n> (every n-th Q block keeps one block of every 256-token piece: all steps, no
-#   math), clus<d> / uneven<d> / band<d> (make_structured_mask), sol:<npz> or sol:s<step>l<layer> (a #764 10 s mask dump).
+#   math), clus<d> / uneven<d> / band<d> (make_structured_mask), sol:<npz> or sol:[t<tau>]s<step>l<layer> (a #764 mask dump
+#   from T767_MASKS/f243 at 9600 rows, f158 at 6144; t100 = the tau 100 dump).
 import json
 import os
 import statistics
@@ -70,8 +71,12 @@ def build_mask(name, geo, S, H):
     if name.startswith("sol:"):
         tag = name[4:]
         if not tag.startswith("/"):
+            tau = ""
+            if tag.startswith("t"):  # t100s5l24: the tau 100 dump (forced blocks only)
+                tau, tag = f"tau{tag[1:tag.index('s')]}_", tag[tag.index("s") :]
             step, layer = tag[1:].split("l")
-            tag = f"/home/smarton/fasth3/data/t764/masks/f243/mask_sol_step{step}_layer{layer}.npz"
+            root = os.environ.get("T767_MASKS", "/home/smarton/fasth3/data/t764/masks")
+            tag = f"{root}/f{243 if ROWS > 6144 else 158}/mask_sol_{tau}step{step}_layer{layer}.npz"
         return sol_mask(tag, geo, S, H)
     for prefix, structure in (("clus", "clustered"), ("uneven", "uneven"), ("band", "band")):
         if name.startswith(prefix):
