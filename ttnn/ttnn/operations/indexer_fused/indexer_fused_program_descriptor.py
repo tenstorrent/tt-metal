@@ -25,7 +25,7 @@ KERNEL_DIR = Path(__file__).parent / "kernels"
 
 # ---- Blocking-model knobs (op_design.md, Blocking Model) -------------------------------------------------------
 Q_GRID = (8, 8)  # largest Q rectangle (x, y) at logical (0, 1): up to 64 Q cores, whole rows of Q_GRID[0]
-KB_Q_MAX = 8  # q_k block (tiles); the largest divisor of Kt_q <= this
+KB_Q_MAX = 4  # q_k block (tiles); the largest divisor of Kt_q <= this
 KB_A_MAX = 14  # hs_k block (tiles); the largest divisor of Kt_a <= this
 DEPTH_Q = 2  # cb_qr_block depth (K-blocks)
 DEPTH_WQB = 1  # cb_wqb_block depth (K-blocks) when the Q writer streams wq_b (WQB_ON_WRITER); 1 measured best
@@ -49,6 +49,9 @@ KW_SENDERS_MAX = 1
 # wq_b streamed by the Q writer (BRISC, NoC1) instead of the Q reader, which then acks each qr round without waiting
 # for its own wq_b block. Measured slower (44.80 us at depth 1): the extra wq_b pressure delays the A cells' reads.
 WQB_ON_WRITER = False
+# wq_b blocks in flight on the Q reader (NoC0, one transaction id per slot); the reader acks each qr round without
+# waiting on the barrier of the block it just issued. 1 = one block issued, acked, then its barrier (the built loop).
+WQB_READ_AHEAD = 1
 ROPE_ROWS_MAX = 2  # rope_hadamard Q stage: tile-rows per rope + rotation pass (a divisor of Rb <= this that fits);
 # small chunks let the q writes overlap the rope compute (Rb=5: 1 row measured 0.7-2.5 us faster than 5)
 DEPTH_ROPE = 2  # rope_hadamard Q stage: cos / sin row chunks and bf8 output chunks in flight
@@ -168,7 +171,7 @@ def _q_cbs(plan, kb_q, rope_rows, dtypes, interm_dtype):
     out_rows, out_depth = q_out_chunks(plan.Rb, rope_rows if plan.rope else plan.Rb)
     cbs = [
         (CB_QR_BLOCK, dtypes["qr"], DEPTH_Q * plan.Rb * kb_q, None),
-        (CB_WQB_BLOCK, dtypes["weight"], (DEPTH_WQB if WQB_ON_WRITER else DEPTH_Q) * kb_q * plan.C, None),
+        (CB_WQB_BLOCK, dtypes["weight"], wqb_depth() * kb_q * plan.C, None),
         (CB_Q_INTERM, interm_dtype, plan.Rb * plan.C, None),
         (CB_Q_OUT, ttnn.bfloat8_b, out_depth * out_rows * plan.C, None),
     ]
@@ -183,6 +186,13 @@ def _q_cbs(plan, kb_q, rope_rows, dtypes, interm_dtype):
             out_rows * plan.C // 4 * ROPE_K,
         )
     return cbs
+
+
+def wqb_depth():
+    """cb_wqb_block depth (K-blocks): the streaming slots when wq_b is streamed with transaction ids, else DEPTH_Q."""
+    if WQB_ON_WRITER:
+        return DEPTH_WQB
+    return WQB_READ_AHEAD if WQB_READ_AHEAD > 1 else DEPTH_Q
 
 
 def q_out_chunks(Rb, rows):
@@ -589,6 +599,7 @@ def create_mesh_program_descriptor(
                 CB_Q_TRANS,
                 q_out_rows,
                 int(WQB_ON_WRITER),
+                WQB_READ_AHEAD,
             ]
             + _ta(wq_b),
             common_runtime_args=[wq_b.buffer_address()],
@@ -879,6 +890,7 @@ def create_mesh_program_descriptor(
                 tuple((c.x, c.y) for c in plan.qr_senders),
                 tuple((c.x, c.y) for c in plan.kw_senders),
                 WQB_ON_WRITER,
+                WQB_READ_AHEAD,
                 str(QR_MCAST_NOC),
                 str(KW_MCAST_NOC),
                 Q_FP32_ACCUMULATE,

@@ -20,8 +20,78 @@ FORCE_INLINE void issue_wqb_block(const Accessor& wqb, uint32_t n0, uint32_t kb,
     }
 }
 
-// `depth` blocks in flight (the CB's slots): block kb is read under transaction id kb % depth + 1 into slot kb % depth
-// and pushed after its own barrier; the slot of block kb + depth is reissued once compute has popped block kb.
+// `depth` blocks in flight (the CB's slots; the CB holds exactly depth blocks): block j is read under transaction id
+// j % depth + 1 into slot j % depth and pushed after its own barrier. Slot j % depth is free once compute has popped
+// block j - depth, i.e. once (j - landed + 1) blocks of pages are free.
+template <
+    uint32_t cb_wqb_block,
+    uint32_t kb_q,
+    uint32_t C,
+    uint32_t Nq_t,
+    uint32_t num_k_blocks,
+    uint32_t tile_bytes,
+    uint32_t depth,
+    typename Accessor>
+struct WqbStream {
+    static_assert(depth >= 1 && depth < 16, "one NoC transaction id per slot");
+    static constexpr uint32_t block_tiles = kb_q * C;
+    static constexpr uint32_t block_bytes = block_tiles * tile_bytes;
+
+    const Accessor& wqb;
+    const uint32_t n0;
+    uint32_t base = 0;
+    uint32_t issued = 0;
+    uint32_t landed = 0;
+
+    FORCE_INLINE WqbStream(const Accessor& wqb_, uint32_t n0_) : wqb(wqb_), n0(n0_) {}
+
+    FORCE_INLINE void prime() {
+        cb_reserve_back(cb_wqb_block, depth * block_tiles);
+        base = get_write_ptr(cb_wqb_block);
+        while (issued < depth && issued < num_k_blocks) {
+            issue();
+        }
+    }
+
+    // Issue the next block if its slot is free; blocking waits for compute to free it.
+    FORCE_INLINE bool issue_next(bool blocking) {
+        if (issued >= num_k_blocks || issued >= landed + depth) {
+            return false;
+        }
+        const uint32_t pages = (issued - landed + 1) * block_tiles;
+        if (blocking) {
+            cb_reserve_back(cb_wqb_block, pages);
+        } else if (!cb_pages_reservable_at_back(cb_wqb_block, pages)) {
+            return false;
+        }
+        issue();
+        return true;
+    }
+
+    FORCE_INLINE void refill() {
+        while (issue_next(false)) {
+        }
+    }
+
+    FORCE_INLINE void land(uint32_t kb) {
+        while (issued <= kb) {
+            issue_next(true);
+        }
+        noc_async_read_barrier_with_trid(kb % depth + 1);
+        cb_push_back(cb_wqb_block, block_tiles);
+        ++landed;
+    }
+
+    FORCE_INLINE void finish() { noc_async_read_set_trid(0); }
+
+private:
+    FORCE_INLINE void issue() {
+        noc_async_read_set_trid(issued % depth + 1);
+        issue_wqb_block<kb_q, C, Nq_t, tile_bytes>(wqb, n0, issued, base + (issued % depth) * block_bytes);
+        ++issued;
+    }
+};
+
 template <
     uint32_t cb_wqb_block,
     uint32_t kb_q,
@@ -32,27 +102,15 @@ template <
     uint32_t depth,
     typename Accessor>
 FORCE_INLINE void stream_wqb(const Accessor& wqb, uint32_t n0) {
-    static_assert(depth >= 1 && depth < 16, "one NoC transaction id per slot");
-    constexpr uint32_t block_tiles = kb_q * C;
-    constexpr uint32_t block_bytes = block_tiles * tile_bytes;
-    cb_reserve_back(cb_wqb_block, depth * block_tiles);
-    const uint32_t base = get_write_ptr(cb_wqb_block);
-    auto issue = [&](uint32_t kb) {
-        noc_async_read_set_trid(kb % depth + 1);
-        issue_wqb_block<kb_q, C, Nq_t, tile_bytes>(wqb, n0, kb, base + (kb % depth) * block_bytes);
-    };
-    for (uint32_t kb = 0; kb < depth && kb < num_k_blocks; ++kb) {
-        issue(kb);
-    }
+    WqbStream<cb_wqb_block, kb_q, C, Nq_t, num_k_blocks, tile_bytes, depth, Accessor> s(wqb, n0);
+    s.prime();
     for (uint32_t kb = 0; kb < num_k_blocks; ++kb) {
-        noc_async_read_barrier_with_trid(kb % depth + 1);
-        cb_push_back(cb_wqb_block, block_tiles);
+        s.land(kb);
         if (kb + depth < num_k_blocks) {
-            cb_reserve_back(cb_wqb_block, depth * block_tiles);
-            issue(kb + depth);
+            s.issue_next(true);
         }
     }
-    noc_async_read_set_trid(0);
+    s.finish();
 }
 
 }  // namespace indexer_fused

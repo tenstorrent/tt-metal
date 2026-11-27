@@ -33,7 +33,8 @@ void kernel_main() {
     constexpr uint32_t cb_trans = get_compile_time_arg_val(11);
     constexpr uint32_t rope_rows = get_compile_time_arg_val(12);
     constexpr bool wqb_on_writer = get_compile_time_arg_val(13) != 0;
-    constexpr auto wqb_args = TensorAccessorArgs<14>();
+    constexpr uint32_t wqb_read_ahead = get_compile_time_arg_val(14);
+    constexpr auto wqb_args = TensorAccessorArgs<15>();
     constexpr auto mc =
         McastArgs<get_named_compile_time_arg_val("qr_ct_offset"), get_named_compile_time_arg_val("qr_rt_offset")>();
     constexpr uint32_t num_k_blocks = Kt_q / kb_q;
@@ -51,6 +52,21 @@ void kernel_main() {
             pipe.receive(kb);
             cb_push_back(cb_qr_block, Rb * kb_q);
         }
+    } else if constexpr (wqb_read_ahead > 1) {
+        // wqb_read_ahead wq_b blocks in flight; each qr round is acked before (not after) the wq_b barrier
+        indexer_fused::
+            WqbStream<cb_wqb_block, kb_q, C, Nq_t, num_k_blocks, wqb_tile_bytes, wqb_read_ahead, decltype(wqb)>
+                wq(wqb, n0);
+        wq.prime();
+        for (uint32_t kb = 0; kb < num_k_blocks; ++kb) {
+            cb_reserve_back(cb_qr_block, Rb * kb_q);
+            pipe.receive(kb);
+            cb_push_back(cb_qr_block, Rb * kb_q);
+            wq.refill();
+            wq.land(kb);
+            wq.refill();
+        }
+        wq.finish();
     } else {
         for (uint32_t kb = 0; kb < num_k_blocks; ++kb) {
             cb_reserve_back(cb_wqb_block, kb_q * C);

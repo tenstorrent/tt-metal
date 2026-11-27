@@ -174,3 +174,24 @@
   reference.
 - Tests added: `test_indexer_fused_perf.py::test_perf_focus_synced` (spin + traced calls under `--profile`) and
   `::test_perf_focus_ablation` (harness protocol without the golden check, skipped unless `IF_PERF_ABLATION` is set).
+
+## Refinement 4 — Q-stream knob co-tune on the perf-flagged case
+- Date: 2026-11-27
+- Calculator prediction (written before building; Kimi 5 x 48 x 128 tiles, op model with the built placement:
+  64 Q cores on the 8 x 8 rectangle at (0, 1), qr sender (0, 9), qr on NoC1, wq_b on NoC0, handshake per round;
+  `perf_calc/r4_wqb_sweep.json` for the wq_b read schedule, phase "Refinement 4" in `dm_estimates.json`, id 98a4efba):
+  | candidate | op model µs (depth 1 / depth 2) | DM sweep wq_b read alone |
+  |---|---|---|
+  | built: kb_q 8, contiguous, qr NoC1, 64 cores | **29.95** / 21.20 | 15.66 µs (rank 1, NoC0-link bound) |
+  | `bank_stride` columns (2 KiB coalesced reads) | — / 22.16 | 17.70 µs (+13%) |
+  | kb_q 4 | 33.87 / 23.34 | — |
+  | kb_q 16 | 31.47 / 24.50 | — |
+  | qr multicast on NoC0 | 32.99 / 25.63 | — |
+  | 32 Q cores (op design curve) | — / 28.9 | — |
+  The built Q reader issues one wq_b block and acks the qr round, then waits that block's barrier before issuing the
+  next: one block in flight, which the model describes as depth 1 (29.95 µs, matching the measured ~30-33 µs Q stream).
+  Two wq_b blocks in flight with the qr ack decoupled from the wq_b barrier is depth 2: **21.20 µs (-29%)**, the only
+  candidate the model ranks ahead of the built design. Every listed knob value ranks behind the built one at either
+  depth. Plan: build the read-ahead (`WQB_READ_AHEAD`), then measure kb_q 4 (within 15%) and recheck the others on top.
+  Not built: `bank_stride` (behind on both tools; DM sweep 13% behind, no candidate beats the current schedule),
+  32 Q cores (>15% behind); 48 / 101 Q cores do not split 128 columns over whole Q rows (only 8 / 16 / 32 / 64 do).
