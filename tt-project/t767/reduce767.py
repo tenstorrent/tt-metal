@@ -1,5 +1,5 @@
 # FastH3 t767: reduce a device profiler CSV (profile_log_device.csv, DRAM profiler) of a `prof` snapshot run to tables.
-# usage: python reduce767.py <out dir of the job> [runs per case]      (CPU only; imports nothing of tt-metal)
+# usage: python reduce767.py <out dir of the job> [runs per case; default: runs found / cases]      (CPU only; imports nothing of tt-metal)
 # Per kernel run of a RISC: the firmware *-KERNEL zone gives its duration; "T767" data rows (t767_prof.hpp) give
 # slot << 56 | count << 32 | cycles. Slots 0..7 / 8..15: iteration start / end, cycles since kernel start.
 # A case = REPS + 2 launches (compile, trace capture, replays); the last replay is the one reported.
@@ -74,14 +74,15 @@ def table(title, names, sel, ms):
                   f"({min(b):.3f}..{max(b):.3f})  n={len(a)}")  # fmt: skip
 
 
-def main(out_dir, per_case=5):
+def main(out_dir, per_case=0):
     freq, runs = load(f"{out_dir}/profile_log_device.csv")
     ms = lambda cyc: cyc / (freq * 1e3)
     cases = [json.loads(l)["case"] for l in open(f"{out_dir}/prof_order.jsonl") if l.strip()]
     counts = defaultdict(int)
     for (dev, x, y, risc), lst in runs.items():
         counts[(risc, len(lst))] += 1
-    print(f"freq {freq} MHz; (risc, runs with marks) -> cores: {dict(counts)}; cases {cases}")
+    per_case = per_case or max(len(lst) for lst in runs.values()) // len(cases)  # launches the profiler kept per case
+    print(f"freq {freq} MHz; (risc, runs with marks) -> cores: {dict(counts)}; cases {cases}; per case {per_case}")
     for ci, case in enumerate(cases):
         for risc_pred, names, label in ((lambda r: "TRISC" not in r, READER, "reader"),
                                         (lambda r: "TRISC" in r, COMPUTE, "compute (UNPACK)")):  # fmt: skip
@@ -100,4 +101,4 @@ def main(out_dir, per_case=5):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 else 5)
+    main(sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 else 0)

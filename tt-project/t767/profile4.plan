@@ -1,0 +1,2 @@
+t10 prof 9600:73419 kept:diag,sparse:rand0.2,sparse:rand0.1,sparse:sol:s5l24 p9600
+th prof 9600:73419 sparse-hifi:rand0.1,sparse-hifi:rand0.2 p9600h

@@ -91,6 +91,29 @@ Findings:
 - Questions: when each ring iteration's sync returns in the reader (is the floor gather-bound?), the reader's and the
   compute's split per stage, why HiFi adds 4 ms at d 0.1.
 
+## Step 2 profile 3 result: 6 s point (6144 rows, 1 pass of 13 slots), job 698, done 22:08 PST
+Stage timing by the legacy DRAM device profiler with in-place accumulators (`t767_prof.hpp`, `prof767.py`, reduce with
+`python3 tt-project/t767/reduce767.py /home/smarton/fasth3/data/t767/out_prof_p6144`). Per-core means over 3520 cores;
+profiler overhead is small (op 2.80 / 5.07 ms with marks against 2.82 / 4.77 without).
+- `kept:diag` (floor): reader kernel 2.62 ms = ring sync wait 0.63 + Q read 0.06 + plan build 0.22 + stream 1.47
+  (members: consumer wait 1.16; head cores: DRAM fetch up to 0.95 and multicast up to 0.75 for 193 pieces = about
+  8.7 us per piece) + balance pre-pass 0.22. Compute: plan wait 0.92, pop_kv 1.13 (waits on the stream), tables 0.21.
+  So the floor is the dense K/V stream: every piece goes to every member whatever the mask.
+- `sparse:rand0.2`: compute-bound. Compute kernel 4.25 ms: run_step 3.38 over 215 steps (15.7 us per step; a step is one
+  piece for about 7.9 members and 10.9 kept blocks): S1 QK^T 0.87, S2 row max 0.40, S2b rescale test 0.24, S3+S4 0.03,
+  S5+S6 1.39, S6b+end 0.25, K/Q wait 0.10; member tables 0.24; pooled 0.24; plan wait 0.14; pop_kv 0.02.
+  Reader: stream total 3.43 of which 2.78 waits on compute.
+- Model from the density sweep: 6 s T = about 2.0 + 13 x d ms; 10 s T = about 5.9 + 22 x d ms (dense 11.4 / 23.3).
+  The slope is the dense rate; the constant is what does not follow density: per-step overhead (about 3.9 us per step,
+  215 steps at 6 s, about 600 at 10 s with 2 passes), per-pass fixed work (plan, tables, pooled, about 0.85 ms) and,
+  at 10 s, compute waiting on the stream where a pass's 10 slots finish a piece faster than the head delivers it.
+
+## Step 2 profile 4 (10 s point; started 22:12 PST): chain `chain767f` (run 2955), plan `profile4.plan`
+t10 = `kept:diag, sparse:rand0.2, sparse:rand0.1, sparse:sol:s5l24` at 9600:73419 into `out_prof_p9600`; th = HiFi
+rand0.1 / rand0.2 into `out_prof_p9600h`. Job 697 (first try of t10) failed on run767.sh's own disk check
+(`[t767] ~/fasth3/data 924G`, exit 5 after 10 s): the 700 GB cap copied from older runners is no rule of the charter or
+the runner README; run767.sh now checks /home at most 85% used, 150 GB free and its own folder at most 20 GB.
+
 ## Design direction (from reading sparse_ring_streaming.hpp, not measured)
 - A member pays its softmax stats once per piece (row max merge, rescale test, max copy, exp, P@V L1-acc on/off, row
   sums) and a step pays about 4 pack-thread sync round trips. The dense op pays the same stats per 256 x 512 tokens;

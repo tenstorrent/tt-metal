@@ -9,7 +9,10 @@ R=/home/smarton/fasth3/data/t767; D=/home/smarton/fasth3/tt-metal/tt-project/t76
 W=/home/smarton/fasth3/tt-metal/tt-project/worktrees/t767; S=$R/snap/$SNAP
 T0=$(date +%s); END=$((T0 + ${T767_BUDGET:-570}))
 use=$(df --output=pcent /home | tail -1 | tr -dc 0-9); [ "$use" -le 85 ] || { echo "[t767] /home at ${use}%"; exit 5; }
-gb=$(timeout 120 du -sxBG /home/smarton/fasth3/data | cut -f1 | tr -dc 0-9); [ "${gb:-0}" -le 700 ] || { echo "[t767] ~/fasth3/data ${gb}G"; exit 5; }
+# README rule off blx01: /home at most 85% used (above) and 150 GB free; this task's own data at most 20 GB. (The older
+# runners' 700 GB cap on all of ~/fasth3/data failed job 697: that folder sits at about 924 GB, mostly older tasks' caches.)
+free=$(df --output=avail -BG /home | tail -1 | tr -dc 0-9); [ "${free:-0}" -ge 150 ] || { echo "[t767] /home ${free}G free"; exit 5; }
+gb=$(timeout 60 du -sxBG $R 2>/dev/null | cut -f1 | tr -dc 0-9); [ "${gb:-0}" -le 20 ] || { echo "[t767] $R ${gb}G"; exit 5; }
 [ -d $S/ttnn ] || { echo "[t767] no snapshot $S"; exit 3; }
 [ "$(cat $S/SNAP_BUILD)" = "$(cat $D/COMMIT.build)" ] || { echo "[t767] snapshot $SNAP is of build $(cat $S/SNAP_BUILD), the tree is built at $(cat $D/COMMIT.build)"; exit 3; }
 for f in $W/ttnn/ttnn/_ttnn.so $W/build_Release/lib/_ttnncpp.so; do [ -r $f ] || { echo "[t767] missing $f"; exit 3; }; done
