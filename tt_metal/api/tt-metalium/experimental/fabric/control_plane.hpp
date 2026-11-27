@@ -316,7 +316,6 @@ public:
     std::map<std::string, std::string> get_fabric_kernel_defines() const;
 
     void clear_fabric_context();
-    // Whether a fabric context exists (get_fabric_kernel_defines() then adds its defines to data-movement kernels).
     bool has_fabric_context() const { return fabric_context_ != nullptr; }
 
     // Check if the provided chip and channel is a cross-host eth link

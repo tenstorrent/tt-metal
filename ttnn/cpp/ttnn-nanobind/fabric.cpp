@@ -193,13 +193,7 @@ void bind_fabric_api(nb::module_& mod) {
             d["fabric_context"] = nb::cast(settings.fabric_context);
             return d;
         },
-        R"(
-            Read only: the fabric settings of the default context as set_fabric_config (or a close, or fabric enabled
-            for dispatch) left them, as a dict of fabric_config, reliability_mode, fabric_manager_mode,
-            fabric_tensix_config, fabric_udm_mode, max_packet_payload_size_bytes (None when not overridden) and
-            fabric_context (a fabric context in the control plane, whose defines every data-movement kernel gets). Does
-            not create the default context; every value is at its default when it does not exist.
-        )");
+        R"(Read only: the default context's fabric settings as a dict. Does not create the context.)");
 
     mod.def(
         "setup_fabric_connection",

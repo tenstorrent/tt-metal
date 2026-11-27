@@ -33,9 +33,7 @@ namespace tt::tt_metal::internal {
 // RT args), enabling an eager-compile model where defines are queried before kernel build and
 // connections are set up after build without post_build hooks.
 
-// The fabric settings of the default context, as the last set_fabric_config (or a close, or fabric enabled for
-// dispatch) left them. Read only: when the default context does not exist it is not created, and every field is at
-// its default. For checks that nothing changed them, e.g. the precompile plugin after each dry-run body.
+// The default context's fabric settings. Read only: does not create the context (then all fields are defaults).
 struct FabricSettings {
     tt::tt_fabric::FabricConfig fabric_config = tt::tt_fabric::FabricConfig::DISABLED;
     tt::tt_fabric::FabricReliabilityMode reliability_mode =
@@ -44,9 +42,7 @@ struct FabricSettings {
     tt::tt_fabric::FabricTensixConfig fabric_tensix_config = tt::tt_fabric::FabricTensixConfig::DISABLED;
     tt::tt_fabric::FabricUDMMode fabric_udm_mode = tt::tt_fabric::FabricUDMMode::DISABLED;
     std::optional<size_t> max_packet_payload_size_bytes;  // FabricRouterConfig
-    // A fabric context in the control plane: CreateKernel adds its defines to every data-movement kernel, whatever
-    // fabric_config says.
-    bool fabric_context = false;
+    bool fabric_context = false;                          // CreateKernel adds its defines to every data-movement kernel
 };
 FabricSettings get_default_context_fabric_settings();
 

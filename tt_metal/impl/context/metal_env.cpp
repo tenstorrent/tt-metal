@@ -360,7 +360,6 @@ void MetalEnvImpl::enable_fabric_for_dispatch() {
     this->fabric_config_ = tt_fabric::FabricConfig::FABRIC_1D;
     this->fabric_reliability_mode_ = tt_fabric::FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE;
     this->num_fabric_active_routing_planes_ = 1;
-    // Fabric for dispatch is plain FABRIC_1D, whatever an earlier fabric was set up with.
     this->reset_fabric_settings();
 
     {
@@ -450,11 +449,8 @@ bool MetalEnvImpl::set_fabric_config(
         }
 
         std::move(rollback).cancel();
-        // The settings that belong to a fabric config go with it: a later fabric must not inherit the manager mode,
-        // tensix config, UDM mode or router config of an earlier one. While devices of this environment are open their
-        // fabric teardown still reads them, so then they stay: closing the devices resets them (the DISABLED that
-        // FabricFirmwareInitializer::post_teardown makes after the devices are closed). DISABLED while devices are
-        // open, then close: reset at the close.
+        // A later fabric must not inherit this one's settings. The fabric teardown of open devices still reads them;
+        // closing the devices disables fabric again (FabricFirmwareInitializer::post_teardown) and resets them then.
         if (!MetalContext::devices_open_in(*this)) {
             this->reset_fabric_settings();
         }
@@ -533,9 +529,7 @@ void MetalEnvImpl::reset_fabric_settings() {
 }
 
 void MetalEnvImpl::teardown_fabric_config() {
-    // While devices of this environment are open their fabric teardown still reads the fabric context, so it stays;
-    // the DISABLED that closing them makes (FabricFirmwareInitializer::post_teardown, after the devices are closed)
-    // clears it.
+    // defer clear_fabric_context to fabric firmware teardown if devices are still open
     const bool devices_still_open = MetalContext::devices_open_in(*this);
 
     this->fabric_config_ = tt_fabric::FabricConfig::DISABLED;

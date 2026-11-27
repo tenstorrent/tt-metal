@@ -43,8 +43,7 @@ private:
     // Configure fabric sequentially (Galaxy hangs if parallelized).
     void compile_and_configure_fabric();
 
-    // What init() builds of the routers on a cluster whose firmware Metal does not launch (Cluster::launches_firmware()
-    // false: an emulator, a mock, a device without chip access). Nothing there is written to a chip.
+    // What init() builds of the routers when Cluster::launches_firmware() is false. Nothing is written to a chip.
     enum class RouterBuild : uint8_t {
         Nothing,  // emulator: kernels are x86, no erisc binary; no build session, no layout exchange
         Layouts,  // build the routers for their layouts only (FabricManagerMode::ENABLED; a mock with erisc IRAM off)
@@ -56,8 +55,8 @@ private:
 
     // Every fabric launch builds through here: start the launch's build session, then build each device's fabric
     // program into fabric_programs_. on_compiled(i) runs on the calling thread, in device order, once device i is done.
-    // With compile false it stops after the layout exchange. With queue_builds the kernels are created and their builds
-    // queued in place of the compile (a device without chip access).
+    // With compile false it stops after the layout exchange.
+    // With queue_builds the kernel builds are queued in place of the compile.
     void build_fabric_programs(
         bool parallel,
         const std::function<void(size_t)>& on_compiled = {},

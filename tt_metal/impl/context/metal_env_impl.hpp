@@ -88,7 +88,6 @@ public:
     // already exists, but keeps a published system mesh: DISABLED and FABRIC_1D describe the same mesh. Fatals if
     // the rebuilt mesh would differ.
     void enable_fabric_for_dispatch();
-    // Whether the control plane holds a fabric context. Read only: does not build a control plane.
     bool has_fabric_context() const;
     void initialize_fabric_config();
     void initialize_fabric_tensix_datamover_config(const tt_fabric::FabricTensixSessionInputs& inputs);
