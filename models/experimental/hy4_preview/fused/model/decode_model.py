@@ -1027,6 +1027,11 @@ class DecodeModel:
         self.draft_steps = [self._new_draft_step() for _ in range(int(steps))]
         if self.draft_steps:
             self._write_step_rows({})
+        # HY4_DM_DRAFT_LOGITS=1 (a diagnostic; off by default): the fill's draft head also keeps its logits
+        # (read_draft_logits), as HEAD does with keep_logits
+        self.draft_kept = None
+        if os.environ.get("HY4_DM_DRAFT_LOGITS") == "1":
+            self.draft_kept = EF.logits_tensor(self.mesh, **({} if self.rows == ROWS else {"rows": self.rows}))
 
     def _new_draft_step(self) -> dict:
         """A draft step's own tensors: what the MTP layer's P1 and P2 take from the pass's (positions, the RoPE tiles
@@ -1185,7 +1190,7 @@ class DecodeModel:
                         step["programs"] = self._draft_programs(post=True)[:2] + self.draft_programs[2:]
         self.draft_block.launch(self.ids_out)
         Stack.launch(self.draft_programs)
-        self.draft_head.launch(self.draft_ids, None)
+        self.draft_head.launch(self.draft_ids, getattr(self, "draft_kept", None))
         ids = self.draft_ids
         for i, step in enumerate(self.draft_steps):
             self.draft_block.launch_step(i, ids, step=step["sin"])
@@ -1198,6 +1203,12 @@ class DecodeModel:
         positions behind its own; of use for the anchor row of a block (the last row whose token was right)."""
         assert self.draft_block is not None
         return EF.read_ids(self.draft_ids, chip=self.root, rows=self.rows)
+
+    def read_draft_logits(self) -> torch.Tensor:
+        """[rows, vocab] fp32: the fill's draft logits of the last pass (HY4_DM_DRAFT_LOGITS=1)."""
+        assert getattr(self, "draft_kept", None) is not None, "HY4_DM_DRAFT_LOGITS=1 before set_draft_input"
+        ttnn.synchronize_device(self.mesh)
+        return EF.read_logits(self.draft_kept).permute(1, 0, 2).reshape(self.rows, -1)
 
     def read_draft_steps(self) -> list:
         """Per draft step the 8 rows' ids: step i's id of a row that ran it (set_step_rows) is the draft of the

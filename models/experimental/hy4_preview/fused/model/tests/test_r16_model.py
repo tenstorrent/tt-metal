@@ -396,6 +396,7 @@ def test_blocks():
         table = BI.token_table(parts, PP.checkpoint_tensors(["model.embed_tokens.weight"])[0], weights)
         model.set_draft_input(BI.DeviceBlockInput(model, parts, table), steps=width - 2)
         assert model.max_block == width, (model.max_block, width)
+        keep_draft = model.draft_kept is not None  # (HY4_DM_DRAFT_LOGITS=1)
         model.set_draft_starts([0] * rows)
         view = ttnn.get_memory_view(model.mesh, ttnn.BufferType.L1)
         logger.info(
@@ -452,6 +453,7 @@ def test_blocks():
                 if generating:
                     ms.append(1e3 * (time.perf_counter() - t0))
                 passes += 1
+                draft_logits = model.read_draft_logits() if (keep_draft and w == 1 and generating) else None
                 for g, (accepted, tokens, nxt) in zip(who, results):
                     st = state[g]
                     if st["fed"] < n_prompt:
@@ -460,6 +462,8 @@ def test_blocks():
                         hist[accepted] = hist.get(accepted, 0) + 1
                         st["out"] += [int(t) for t in tokens]
                         st["handed"].append((st["P"] + accepted, tuple(int(t) for t in nxt)))  # (anchor position, drafts)
+                        if draft_logits is not None and w == 1:  # (the plain run: the anchor is the block's row)
+                            st.setdefault("logits", []).append(draft_logits[width * g].clone())
                         st["P"], st["token"], st["drafts"] = st["P"] + accepted + 1, int(tokens[-1]), tuple(nxt)
                 if passes <= 2:
                     status = model.status()
@@ -472,6 +476,8 @@ def test_blocks():
         # the plain run's record: per conversation its tokens and the drafts every anchor handed on; compared with
         # another run's (HY4_R16_REF: e.g. the 8-row model's of the same conversations)
         record = {"rows": rows, "width": width, "tokens": plain, "handed": [st["handed"] for st in plain_state]}
+        if keep_draft:
+            record["logits"] = [torch.stack(st["logits"]) for st in plain_state]
         if OUT:
             torch.save(record, f"{OUT}_blocks{rows}.pt")
         for path in REF:
@@ -489,6 +495,26 @@ def test_blocks():
                     for k in range(min(len(da), len(db), 3)):
                         depth_n[k] += 1
                         depth[k] += int(da[k] == db[k])
+            if keep_draft and "logits" in ref:
+                # the fill's draft logits at the anchors where both runs still have the same text
+                lows, flips, small = [], 0, 0
+                for c in range(n_c):
+                    same_text = next((i for i, (a, b) in enumerate(zip(plain[c], ref["tokens"][c])) if a != b), len(plain[c]))
+                    for k in range(min(same_text + 1, len(record["logits"][c]), len(ref["logits"][c]))):
+                        la, lb = record["logits"][c][k].float(), ref["logits"][c][k].float()
+                        lows.append(pcc(la, lb))
+                        if int(la.argmax()) != int(lb.argmax()):
+                            top = torch.topk(lb, 2).values
+                            flips += 1
+                            small += int(float(top[0] - top[1]) < 0.1)
+                margins = [float(v[0] - v[1]) for c in range(n_c) for v in (torch.topk(l.float(), 2).values for l in ref["logits"][c])]
+                logger.info(
+                    f"HY4_R16 {label}: THE FILL'S DRAFT LOGITS against {os.path.basename(path)} at {len(lows)} anchors with "
+                    f"the same text: pcc min {min(lows):.6f} mean {sum(lows) / len(lows):.6f}; the top-1 differs at {flips}, "
+                    f"{small} of them where the reference's own top-1 margin is below 0.1; the reference's draft margins: "
+                    f"median {sorted(margins)[len(margins) // 2]:.3f}, share below 0.1 "
+                    f"{sum(m < 0.1 for m in margins) / len(margins):.2f}"
+                )
             logger.info(
                 f"HY4_R16 {label}: the plain run against {os.path.basename(path)} ({ref['rows']} rows a pass), "
                 f"conversations 0..{n_c - 1}: tokens equal {tok} of {tok_n}; the drafts handed on at the same anchors "
