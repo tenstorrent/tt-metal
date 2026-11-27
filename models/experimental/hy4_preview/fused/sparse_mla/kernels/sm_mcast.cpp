@@ -167,8 +167,14 @@ void kernel_main() {
             rs[15] = get_timestamp_32b();
         }
 #endif
-        for (uint32_t i = 0; i < own; ++i) {
-            cb_wait_front(cb_kout, DHt);
+        // This core's own slabs (the even ones) as its converter delivers them, and the second core's (out of the
+        // relay memory) as soon as that core has counted the chunk: whichever is there first goes first, so that the
+        // other core's slab does not wait behind this core's second one. While both are outstanding the two are
+        // polled (bounded); what is left then is waited for as before (the own slab without a bound, as every K
+        // sender waits for its converter; the other core's count bounded).
+        uint32_t i = 0;
+        bool relay_left = own1 != 0;
+        auto send_own = [&]() {
             const uint32_t src = get_read_ptr(cb_kout);
 #ifdef SM_RSTAMP
             if (rs_slab < 2) {
@@ -194,16 +200,34 @@ void kernel_main() {
             ++rs_slab;
 #endif
             cb_pop_front(cb_kout, DHt);
-        }
-        if (own1) {
-            if (sm::wait_min_bounded(peer_count, relayed)) {
+            ++i;
+        };
+        auto send_relay = [&]() {
 #ifdef SM_RSTAMP
-                rs[12] = get_timestamp_32b();  // (the second core's slabs of the chunk are in the relay memory)
+            rs[12] = get_timestamp_32b();  // (the second core's slabs of the chunk are in the relay memory)
 #endif
-                for (uint32_t i = 0; i < own1; ++i) {
-                    noc_async_write_multicast(
-                        slot + i * slab_bytes, rect | (dst + (1 + i * NCONV) * slab_bytes), slab_bytes, DESTS);
-                }
+            for (uint32_t k = 0; k < own1; ++k) {
+                noc_async_write_multicast(
+                    slot + k * slab_bytes, rect | (dst + (1 + k * NCONV) * slab_bytes), slab_bytes, DESTS);
+            }
+            relay_left = false;
+        };
+        for (uint32_t spins = 0; i < own && relay_left && spins < sm::POLL_SPINS; ++spins) {
+            invalidate_l1_cache();
+            if (peer_count[0] >= relayed) {
+                send_relay();
+            } else if (cb_pages_available_at_front(cb_kout, DHt)) {
+                send_own();
+                spins = 0;
+            }
+        }
+        while (i < own) {
+            cb_wait_front(cb_kout, DHt);
+            send_own();
+        }
+        if (relay_left) {
+            if (sm::wait_min_bounded(peer_count, relayed)) {
+                send_relay();
             } else {
                 noc_semaphore_inc_multicast(rect | sem_err, 16u, DESTS);
             }
