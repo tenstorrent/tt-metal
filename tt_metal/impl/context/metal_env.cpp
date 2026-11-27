@@ -448,8 +448,9 @@ bool MetalEnvImpl::set_fabric_config(
         std::move(rollback).cancel();
         // The settings that belong to a fabric config go with it: a later fabric must not inherit the manager mode,
         // tensix config, UDM mode or router config of an earlier one. While devices of this environment are open their
-        // fabric teardown still reads them, so then they stay: the close resets them once that teardown has run
-        // (disable_fabric_after_teardown). DISABLED while devices are open, then close: reset at the close.
+        // fabric teardown still reads them, so then they stay: closing the devices resets them (the DISABLED that
+        // FabricFirmwareInitializer::post_teardown makes after the devices are closed). DISABLED while devices are
+        // open, then close: reset at the close.
         if (!MetalContext::devices_open_in(*this)) {
             this->reset_fabric_settings();
         }
@@ -527,13 +528,10 @@ void MetalEnvImpl::reset_fabric_settings() {
     this->fabric_router_config_ = tt_fabric::FabricRouterConfig{};
 }
 
-void MetalEnvImpl::disable_fabric_after_teardown() {
-    this->set_fabric_config(tt_fabric::FabricConfig::DISABLED);
-    this->reset_fabric_settings();
-}
-
 void MetalEnvImpl::teardown_fabric_config() {
-    // defer clear_fabric_context to fabric firmware teardown if devices are still open
+    // While devices of this environment are open their fabric teardown still reads the fabric context, so it stays;
+    // the DISABLED that closing them makes (FabricFirmwareInitializer::post_teardown, after the devices are closed)
+    // clears it.
     const bool devices_still_open = MetalContext::devices_open_in(*this);
 
     this->fabric_config_ = tt_fabric::FabricConfig::DISABLED;

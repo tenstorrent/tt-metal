@@ -88,10 +88,8 @@ public:
     // already exists, but keeps a published system mesh: DISABLED and FABRIC_1D describe the same mesh. Fatals if
     // the rebuilt mesh would differ.
     void enable_fabric_for_dispatch();
-    // FabricFirmwareInitializer::post_teardown: fabric is disabled, and the settings that came with the config (manager
-    // mode, tensix config, UDM mode, router config) go back to their defaults whether or not devices still count as
-    // open: the fabric teardown that reads them has run.
-    void disable_fabric_after_teardown();
+    // Whether the control plane holds a fabric context. Read only: does not build a control plane.
+    bool has_fabric_context() const { return control_plane_ != nullptr && control_plane_->has_fabric_context(); }
     void initialize_fabric_config();
     void initialize_fabric_tensix_datamover_config(const tt_fabric::FabricTensixSessionInputs& inputs);
     void teardown_fabric_config();

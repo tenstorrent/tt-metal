@@ -44,6 +44,9 @@ struct FabricSettings {
     tt::tt_fabric::FabricTensixConfig fabric_tensix_config = tt::tt_fabric::FabricTensixConfig::DISABLED;
     tt::tt_fabric::FabricUDMMode fabric_udm_mode = tt::tt_fabric::FabricUDMMode::DISABLED;
     std::optional<size_t> max_packet_payload_size_bytes;  // FabricRouterConfig
+    // A fabric context in the control plane: CreateKernel adds its defines to every data-movement kernel, whatever
+    // fabric_config says.
+    bool fabric_context = false;
 };
 FabricSettings get_default_context_fabric_settings();
 

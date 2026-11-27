@@ -712,9 +712,6 @@ bool DeviceManager::close_devices(const std::vector<Device*>& devices, bool /*sk
     if (initializers_.contains(DispatchKernelInitializer::key)) {
         initializers_[DispatchKernelInitializer::key]->post_teardown();
     }
-    if (initializers_.contains(FabricFirmwareInitializer::key)) {
-        initializers_[FabricFirmwareInitializer::key]->post_teardown();
-    }
     if (initializers_.contains(ProfilerInitializer::key)) {
         initializers_[ProfilerInitializer::key]->post_teardown();
     }
@@ -727,6 +724,14 @@ bool DeviceManager::close_devices(const std::vector<Device*>& devices, bool /*sk
         clear_rt_profiler_device_init_complete(dev_id);
         auto* dev = this->get_active_device(dev_id);
         pass &= dev->close();
+    }
+
+    // Fabric's post_teardown (it disables fabric) runs once the devices are closed: then nothing of this environment
+    // is open, and the disable leaves what a caller's own set_fabric_config(DISABLED) after the close leaves - the
+    // settings that came with the config at their defaults and no fabric context in the control plane, whose defines
+    // CreateKernel would otherwise add to every later data-movement kernel. The fabric teardown above has read them.
+    if (initializers_.contains(FabricFirmwareInitializer::key)) {
+        initializers_[FabricFirmwareInitializer::key]->post_teardown();
     }
 
     return pass;

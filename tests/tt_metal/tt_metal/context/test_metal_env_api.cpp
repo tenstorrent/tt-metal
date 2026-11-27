@@ -398,7 +398,10 @@ void set_fabric_with_all_settings(MetalEnvImpl& impl) {
         router_config);
 }
 
-void expect_fabric_settings_at_defaults(const MetalEnvImpl& impl) {
+// And what a fresh environment's data-movement kernels get: no fabric context, so no fabric defines.
+void expect_fabric_settings_at_defaults(MetalEnvImpl& impl) {
+    EXPECT_FALSE(impl.has_fabric_context());
+    EXPECT_TRUE(impl.get_control_plane().get_fabric_kernel_defines().empty());
     EXPECT_EQ(impl.get_fabric_config(), tt_fabric::FabricConfig::DISABLED);
     EXPECT_EQ(impl.get_fabric_manager(), tt_fabric::FabricManagerMode::DEFAULT);
     EXPECT_EQ(impl.get_fabric_tensix_config(), tt_fabric::FabricTensixConfig::DISABLED);
@@ -408,15 +411,17 @@ void expect_fabric_settings_at_defaults(const MetalEnvImpl& impl) {
 
 }  // namespace
 
-// The close resets fabric and its settings, also for a caller that never disables fabric itself: the fabric teardown
-// has read them by then (FabricFirmwareInitializer::post_teardown).
+// The close resets fabric and its settings and clears the fabric context, also for a caller that never disables
+// fabric itself (FabricFirmwareInitializer::post_teardown runs after the devices are closed).
 TEST(MetalEnv, ClosingDevicesResetsTheFabricSettings) {
     MetalEnv env({.mock_cluster_desc_path = experimental::get_mock_cluster_desc_name(tt::ARCH::WORMHOLE_B0, 2)});
     MetalEnvImpl& impl = MetalEnvAccessor(env).impl();
+    EXPECT_TRUE(impl.get_control_plane().get_fabric_kernel_defines().empty());
     set_fabric_with_all_settings(impl);
     auto mesh =
         distributed::MeshDevice::open_mesh_device(env, distributed::MeshDeviceConfig(env.get_system_mesh().shape()));
     EXPECT_TRUE(MetalContext::devices_open_in(impl));
+    EXPECT_TRUE(impl.has_fabric_context());
     mesh->close();
     EXPECT_FALSE(MetalContext::devices_open_in(impl));
     expect_fabric_settings_at_defaults(impl);
@@ -435,6 +440,7 @@ TEST(MetalEnv, DisablingFabricWhileItsDevicesAreOpenResetsTheSettingsAtTheClose)
     impl.set_fabric_config(tt_fabric::FabricConfig::DISABLED);
     EXPECT_EQ(impl.get_fabric_manager(), tt_fabric::FabricManagerMode::ENABLED);
     EXPECT_EQ(impl.get_fabric_tensix_config(), tt_fabric::FabricTensixConfig::MUX);
+    EXPECT_TRUE(impl.has_fabric_context());
 
     MetalEnv other({.mock_cluster_desc_path = experimental::get_mock_cluster_desc_name(tt::ARCH::WORMHOLE_B0, 2)});
     MetalEnvImpl& other_impl = MetalEnvAccessor(other).impl();

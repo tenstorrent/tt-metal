@@ -25,6 +25,7 @@
 #include "impl/buffers/semaphore.hpp"
 #include "impl/context/metal_context.hpp"
 #include "impl/context/metal_env_impl.hpp"
+#include "context/metal_env_accessor.hpp"
 #include "impl/program/program_impl.hpp"
 #include "impl/kernels/kernel.hpp"
 #include "distributed/mesh_device_impl.hpp"
@@ -842,14 +843,15 @@ FabricSettings get_default_context_fabric_settings() {
     if (!tt::tt_metal::MetalContext::instance_exists()) {
         return {};
     }
-    const auto& context = tt::tt_metal::MetalContext::instance();
+    auto& context = tt::tt_metal::MetalContext::instance();
     return FabricSettings{
         .fabric_config = context.get_fabric_config(),
         .reliability_mode = context.get_fabric_reliability_mode(),
         .fabric_manager = context.get_fabric_manager(),
         .fabric_tensix_config = context.get_fabric_tensix_config(),
         .fabric_udm_mode = context.get_fabric_udm_mode(),
-        .max_packet_payload_size_bytes = context.get_fabric_router_config().max_packet_payload_size_bytes};
+        .max_packet_payload_size_bytes = context.get_fabric_router_config().max_packet_payload_size_bytes,
+        .fabric_context = tt::tt_metal::MetalEnvAccessor(context.get_env()).impl().has_fabric_context()};
 }
 
 // Query the kernel defines required by the current fabric configuration.

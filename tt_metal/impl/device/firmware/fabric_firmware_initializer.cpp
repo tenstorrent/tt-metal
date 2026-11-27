@@ -465,8 +465,9 @@ void FabricFirmwareInitializer::reset_state(std::unordered_set<InitializerKey>& 
 }
 
 void FabricFirmwareInitializer::post_teardown() {
-    // Disable fabric and reset its settings: the teardown above has read them; the devices close right after.
-    descriptor_->env_impl().disable_fabric_after_teardown();
+    // DeviceManager::close_devices calls this after the devices are closed: the disable resets the fabric settings and
+    // clears the fabric context in the control plane.
+    descriptor_->metal_context().set_fabric_config(tt::tt_fabric::FabricConfig::DISABLED);
 }
 
 bool FabricFirmwareInitializer::is_initialized() const { return initialized_.test(); }
