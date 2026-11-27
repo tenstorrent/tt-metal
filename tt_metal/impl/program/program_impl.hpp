@@ -57,6 +57,7 @@ namespace tt::tt_metal {
 class CircularBufferConfig;
 class IDevice;
 class JitBuildOptions;
+struct DeviceBuildEnv;
 class MeshTensor;
 
 class HWCommandQueue;
@@ -292,13 +293,13 @@ public:
     /// objects on disk are reused unless the content hash of a source or header dependency changed (or
     /// TT_METAL_FORCE_JIT_COMPILE is set). A program is compiled once per build key; later calls return early.
     void compile(IDevice* device, bool force_slow_dispatch = false);
-    // In place of compile(), for a program that will not be launched (experimental/dry_run.hpp): the kernel builds are
-    // queued to run in the background, nothing waits for them, no binary is loaded and the program is not marked
-    // compiled. Does nothing for a program that is compiled. compile() itself knows nothing of dry runs: the callers
-    // that stand in for a launch in a dry run call this.
+    // In place of compile(), for a program that will not be launched (experimental/dry_run.hpp): one build job per
+    // kernel is listed in the queue of jit_build/kernel_build_job.hpp, to be built when that queue's stage runs. Nothing is
+    // built here, no binary is loaded, and neither the program nor any of its kernels is changed: a later compile()
+    // of the same program starts from where it would have started without this call. Does nothing for a program that
+    // is compiled for the device's build key, and on devices where compile() builds nothing. compile() itself knows
+    // nothing of dry runs: the callers that stand in for a launch in a dry run call this.
     void queue_builds(IDevice* device, bool force_slow_dispatch = false);
-    // The routine both share: every kernel is validated and prepared the same way, then built and loaded, or queued.
-    void compile_or_queue_builds(IDevice* device, bool force_slow_dispatch, bool queue_only);
     void compile_and_allocate(IDevice* device, bool force_slow_dispatch);
     void invalidate_circular_buffer_allocation();
     void invalidate_dataflow_buffer_allocation();
@@ -1022,8 +1023,6 @@ private:
     std::vector<Semaphore> semaphores_;
 
     std::unordered_set<uint64_t> compiled_;
-    // Build keys a dry run has queued this program's kernel builds for (experimental/dry_run.hpp).
-    std::unordered_set<uint64_t> builds_queued_;
     bool local_circular_buffer_allocation_needed_{false};
     bool local_dataflow_buffer_allocation_needed_{false};
 
@@ -1085,6 +1084,11 @@ private:
     CBHandle add_circular_buffer_(const std::shared_ptr<CircularBufferImpl>& circular_buffer);
 
     void set_remote_circular_buffer_init(const std::shared_ptr<Kernel>& kernel) const;
+    // The steps compile() and queue_builds() share.
+    ContextId check_compile_context(IDevice* device) const;
+    std::pair<JitBuildOptions, size_t> prepare_kernel_build(
+        const std::shared_ptr<Kernel>& kernel, const DeviceBuildEnv& build_env) const;
+    void list_kernel_builds(IDevice* device, bool force_slow_dispatch) const;
 
     // Set data format and tile metadata in `build_options` for every circular buffer
     // intersecting `crs`.

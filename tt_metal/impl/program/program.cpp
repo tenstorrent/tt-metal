@@ -60,6 +60,7 @@
 #include "tt-metalium/memory/tensor/mesh_tensor.hpp"
 #include <unistd.h>
 #include "jit_build/build.hpp"
+#include "jit_build/kernel_build_job.hpp"
 #include "jit_build/build_cache_telemetry.hpp"
 #include <tt_stl/enum.hpp>
 #include "jit_build/jit_build_options.hpp"
@@ -87,6 +88,7 @@
 #include "tt_metal/jit_build/genfiles.hpp"
 #include "tt_metal/jit_build/jit_build_utils.hpp"
 #include "impl/jit_server/remote_compile_coordinator.hpp"
+#include "impl/program/queued_builds.hpp"
 #include "kernel_compile_utils.hpp"
 #include <tt-umd/types/core_coordinates.hpp>
 #include <tt-umd/types/xy_pair.hpp>
@@ -254,80 +256,83 @@ using detail::ProgramImpl;
 
 namespace {
 
-// Similar to Kernel::generate_binaries(), but does not run the compiler.  Used by remote compilation.
-void generate_kernel_source_files(
-    IDevice* device, const JitBuildOptions& build_options, const std::shared_ptr<Kernel>& kernel) {
-    const auto& env = MetalContext::instance(extract_context_id(device))
-                          .build_env_manager()
-                          .get_device_build_env(device->build_id())
-                          .build_env;
-    jit_build_genfiles_descriptors(env, build_options);
-    if (kernel->get_kernel_processor_class() == HalProcessorClassType::COMPUTE) {
-        jit_build_genfiles_triscs_src(env, *kernel, kernel->kernel_source());
-    } else {
-        jit_build_genfiles_kernel_include(env, *kernel, kernel->kernel_source());
+// The build states of a kernel's binaries, one per binary, in the device's build environment.
+std::vector<const JitBuildState*> kernel_binary_targets(IDevice* device, const std::shared_ptr<Kernel>& kernel) {
+    uint32_t core_type = MetalContext::instance(kernel->get_context_id())
+                             .hal()
+                             .get_programmable_core_type_index(kernel->get_kernel_programmable_core_type());
+    uint32_t proc_class = enchantum::to_underlying(kernel->get_kernel_processor_class());
+    BuildEnvManager& build_env_manager = MetalContext::instance(extract_context_id(device)).build_env_manager();
+    std::vector<const JitBuildState*> targets;
+    const int num_binaries = kernel->expected_num_binaries();
+    for (int i = 0; i < num_binaries; ++i) {
+        targets.push_back(&build_env_manager.get_kernel_build_state(
+            device->build_id(), core_type, proc_class, kernel->get_kernel_processor_type(i)));
+    }
+    return targets;
+}
+
+// One kernel for the remote compile server, as values: the constructor path fills it from the live kernel and the
+// device's build environment, the stage of queued builds from a KernelBuildJob. Nothing below reads a device or a
+// Metal context.
+struct RemoteKernelBuild {
+    std::size_t kernel_hash = 0;
+    uint64_t build_key = 0;
+    const JitBuildEnv& env;
+    const JitBuildOptions& options;
+    const JitBuildSettings& settings;
+    const KernelSource& source;
+    KernelGenfiles genfiles = KernelGenfiles::KernelInclude;
+    // One per binary.
+    std::span<const JitBuildState* const> targets;
+};
+
+// Similar to build_kernel(), but does not run the compiler.  Used by remote compilation.
+void generate_kernel_source_files(const RemoteKernelBuild& build) {
+    jit_build_genfiles_descriptors(build.env, build.options);
+    switch (build.genfiles) {
+        case KernelGenfiles::TriscsSrc: jit_build_genfiles_triscs_src(build.env, build.settings, build.source); break;
+        case KernelGenfiles::KernelInclude:
+            jit_build_genfiles_kernel_include(build.env, build.settings, build.source);
+            break;
     }
 }
 
 // Returns true if every expected ELF for this kernel is already present locally and still valid, so
 // the client can skip the remote round-trip (preprocess + RPC + ELF transfer) entirely and let
 // read_binaries() load the cached ELF.
-bool remote_kernel_cached(IDevice* device, const std::shared_ptr<Kernel>& kernel) {
-    uint32_t core_type = MetalContext::instance(kernel->get_context_id())
-                             .hal()
-                             .get_programmable_core_type_index(kernel->get_kernel_programmable_core_type());
-    uint32_t proc_class = enchantum::to_underlying(kernel->get_kernel_processor_class());
-    int num_binaries = kernel->expected_num_binaries();
-    if (num_binaries <= 0) {
+bool remote_kernel_cached(const RemoteKernelBuild& build) {
+    if (build.targets.empty()) {
         return false;
     }
-    BuildEnvManager& build_env_manager = MetalContext::instance(extract_context_id(device)).build_env_manager();
-    for (int i = 0; i < num_binaries; ++i) {
-        const JitBuildState& bs = build_env_manager.get_kernel_build_state(
-            device->build_id(), core_type, proc_class, kernel->get_kernel_processor_type(i));
-        if (!bs.warmed_elf_reusable(kernel->get_full_kernel_name())) {
-            return false;
-        }
-    }
-    return true;
+    return std::ranges::all_of(build.targets, [&](const JitBuildState* target) {
+        return target->warmed_elf_reusable(build.settings.get_full_kernel_name());
+    });
 }
 
 // Write the preprocess-and-ship reuse cache for every binary of this kernel, from the .d files the -E
 // step left on disk plus the link inputs. Called only after the remote compile succeeds and the ELFs
 // are on disk, so a failed compile leaves no validatable cache to reuse a stale ELF.
-void finalize_preprocess_reuse_cache(IDevice* device, const std::shared_ptr<Kernel>& kernel) {
-    uint32_t core_type = MetalContext::instance(kernel->get_context_id())
-                             .hal()
-                             .get_programmable_core_type_index(kernel->get_kernel_programmable_core_type());
-    uint32_t proc_class = enchantum::to_underlying(kernel->get_kernel_processor_class());
-    int num_binaries = kernel->expected_num_binaries();
-    BuildEnvManager& build_env_manager = MetalContext::instance(extract_context_id(device)).build_env_manager();
-    for (int i = 0; i < num_binaries; ++i) {
-        const JitBuildState& bs = build_env_manager.get_kernel_build_state(
-            device->build_id(), core_type, proc_class, kernel->get_kernel_processor_type(i));
-        bs.write_reuse_cache(kernel->get_full_kernel_name());
+void finalize_preprocess_reuse_cache(const RemoteKernelBuild& build) {
+    for (const JitBuildState* target : build.targets) {
+        target->write_reuse_cache(build.settings.get_full_kernel_name());
     }
 }
 
 // Build a KernelCompileDescriptor to be submitted to RemoteCompileCoordinator.
-KernelCompileDescriptor build_kernel_descriptor(
-    IDevice* device,
-    const std::shared_ptr<Kernel>& kernel,
-    const JitBuildOptions& build_options,
-    std::size_t kernel_hash) {
-    BuildEnvManager& build_env_manager = MetalContext::instance(extract_context_id(device)).build_env_manager();
-    const auto& build_env = build_env_manager.get_device_build_env(device->build_id());
-
-    uint32_t core_type = MetalContext::instance(kernel->get_context_id())
-                             .hal()
-                             .get_programmable_core_type_index(kernel->get_kernel_programmable_core_type());
-    uint32_t proc_class = enchantum::to_underlying(kernel->get_kernel_processor_class());
+KernelCompileDescriptor build_kernel_descriptor(const RemoteKernelBuild& build) {
+    const std::size_t kernel_hash = build.kernel_hash;
+    const JitBuildOptions& build_options = build.options;
 
     KernelCompileDescriptor desc;
     desc.kernel_hash = kernel_hash;
-    desc.request.build_key = build_env.build_key();
-    desc.request.kernel_name = kernel->name() + "/" + std::to_string(kernel_hash);
-    desc.request.gpp = build_env.build_env.get_gpp();
+    desc.request.build_key = build.build_key;
+    // The kernel's full name, "<name>/<hash>/", without the closing separator.
+    desc.request.kernel_name = build.settings.get_full_kernel_name();
+    if (!desc.request.kernel_name.empty() && desc.request.kernel_name.back() == '/') {
+        desc.request.kernel_name.pop_back();
+    }
+    desc.request.gpp = build.env.get_gpp();
     static const bool preprocess_and_ship = std::getenv("TT_METAL_JIT_PREPROCESS") != nullptr;
     // Non-preprocess mode ships the generated source tree for the server to compile. In
     // preprocess-and-ship mode the shipped .ii units are self-contained (headers/defines inlined), so
@@ -337,12 +342,9 @@ KernelCompileDescriptor build_kernel_descriptor(
         desc.request.generated_files = tt::jit_build::utils::read_directory_files(build_options.path, extensions);
     }
 
-    int num_binaries = kernel->expected_num_binaries();
-    for (int i = 0; i < num_binaries; ++i) {
-        const JitBuildState& bs = build_env_manager.get_kernel_build_state(
-            device->build_id(), core_type, proc_class, kernel->get_kernel_processor_type(i));
-        desc.request.targets.push_back(bs.export_target_recipe(kernel.get()));
-        desc.expected_elf_paths.push_back(bs.get_target_out_path(kernel->get_full_kernel_name()));
+    for (const JitBuildState* target : build.targets) {
+        desc.request.targets.push_back(target->export_target_recipe(&build.settings));
+        desc.expected_elf_paths.push_back(target->get_target_out_path(build.settings.get_full_kernel_name()));
     }
 
     // Preprocess-and-ship (TT_METAL_JIT_PREPROCESS=1): run each source through the preprocessor (-E)
@@ -423,7 +425,42 @@ KernelCompileDescriptor build_kernel_descriptor(
     return desc;
 }
 
+// The one remote submit step, for the constructor path and for the stage of queued builds: the generated files are
+// written and the descriptor is made only by the caller that owns the kernel hash in the coordinator's dedup.
+void submit_remote_kernel_build(RemoteCompileCoordinator& coordinator, const RemoteKernelBuild& build) {
+    coordinator.submit(build.kernel_hash, [&build] {
+        generate_kernel_source_files(build);
+        return build_kernel_descriptor(build);
+    });
+}
+
+// The precompiled-kernel policy, for the constructor path and for a dry run's listing alike: the directory to load
+// the kernel's binaries from when it has precompiled ones on disk, nothing when it is to be built. Throws when the
+// kernel's policy makes missing precompiled binaries an error.
+std::optional<std::string> precompiled_kernel_binaries(
+    const std::shared_ptr<Kernel>& kernel, const IDevice* device, size_t kernel_hash) {
+    const auto& precompiled_config = kernel->precompiled_config();
+    if (!precompiled_config.has_value()) {
+        return std::nullopt;
+    }
+    if (kernel->binaries_exist_on_disk(device, precompiled_config->precompiled_dir)) {
+        log_debug(
+            tt::LogBuildKernels,
+            "Using precompiled kernel binaries. kernel_name={}, compile_hash={}, precompiled_dir={}",
+            kernel->name(),
+            kernel_hash,
+            precompiled_config->precompiled_dir);
+        return precompiled_config->precompiled_dir;
+    }
+    if (precompiled_config->fallback_policy == experimental::PrecompiledKernelConfig::FallbackPolicy::Error) {
+        throw experimental::PrecompiledKernelNotFoundError(
+            kernel->name(), kernel_hash, precompiled_config->precompiled_dir, precompiled_config->fallback_policy);
+    }
+    return std::nullopt;
+}
+
 // With no_wait, returns nullopt instead of waiting while another thread builds kernel_hash.
+// The build itself goes through jit_build_kernel_once(), the wrapper a queued build goes through as well.
 std::optional<std::string> ensure_kernel_binaries(
     const std::shared_ptr<Kernel>& kernel,
     IDevice* device,
@@ -431,41 +468,137 @@ std::optional<std::string> ensure_kernel_binaries(
     const DeviceBuildEnv& build_env,
     size_t kernel_hash,
     bool no_wait = false) {
-    if (const auto& precompiled_config = kernel->precompiled_config(); precompiled_config.has_value()) {
-        if (kernel->binaries_exist_on_disk(device, precompiled_config->precompiled_dir)) {
-            log_debug(
-                tt::LogBuildKernels,
-                "Using precompiled kernel binaries. kernel_name={}, compile_hash={}, precompiled_dir={}",
-                kernel->name(),
-                kernel_hash,
-                precompiled_config->precompiled_dir);
-            return precompiled_config->precompiled_dir;
-        }
-
-        if (precompiled_config->fallback_policy == experimental::PrecompiledKernelConfig::FallbackPolicy::Error) {
-            throw experimental::PrecompiledKernelNotFoundError(
-                kernel->name(), kernel_hash, precompiled_config->precompiled_dir, precompiled_config->fallback_policy);
-        }
+    if (auto precompiled_dir = precompiled_kernel_binaries(kernel, device, kernel_hash)) {
+        return precompiled_dir;
     }
-
-    auto build = [&] {
-        try {
-            jit_build_genfiles_descriptors(build_env.build_env, build_options);
-            kernel->generate_binaries(device, build_options);
-        } catch (std::runtime_error& ex) {
-            TT_THROW("Failed to generate binaries for {} {}", kernel->name(), ex.what());
-        }
-    };
-    if (no_wait) {
-        if (!jit_build_once_no_wait(kernel_hash, build)) {
-            return std::nullopt;
-        }
-    } else {
-        jit_build_once(kernel_hash, build);
+    const auto status = jit_build_kernel_once(
+        kernel_hash,
+        kernel->name(),
+        build_env.build_env,
+        build_options,
+        [&] { kernel->generate_binaries(device, build_options); },
+        no_wait);
+    if (status == KernelBuildOnce::InProgress) {
+        return std::nullopt;
     }
     return build_env.build_env.get_out_kernel_root_path();
 }
+
+// What the remote compile server needs of the firmware a job's kernels link against, from the job's own copy of
+// the build environment.
+std::vector<RemoteCompileCoordinator::FirmwareSource> firmware_sources_of(const DeviceBuildEnv& env) {
+    std::vector<RemoteCompileCoordinator::FirmwareSource> sources;
+    for (const auto& fw_state : env.firmware_build_states) {
+        sources.push_back(
+            {.target_name = fw_state.get_target_name(),
+             .path = fw_state.get_weakened_firmware_name(),
+             .is_kernel_object = fw_state.get_firmware_is_kernel_object()});
+    }
+    return sources;
+}
+
+RemoteKernelBuild remote_build_of(const KernelBuildJob& job) {
+    return {
+        .kernel_hash = job.kernel_hash,
+        .build_key = job.env->build_key(),
+        .env = job.env->build_env,
+        .options = job.options,
+        .settings = *job.settings,
+        .source = job.source,
+        .genfiles = job.plan.genfiles,
+        .targets = job.plan.targets};
+}
+
+// The stage of queued builds on the remote compile server. Everything runs on the calling thread: a coordinator's
+// RPC sessions belong to the thread that creates them, so each coordinator is created, used and finished here.
+// One coordinator per build key. A job that cannot be submitted fails alone; if the batch fails, every job that was
+// submitted in it is reported failed with the batch's error, and the program that needs the kernel compiles it
+// again.
+void build_queued_kernels_remotely(const std::vector<std::string>& endpoints) {
+    static const bool preprocess_and_ship = std::getenv("TT_METAL_JIT_PREPROCESS") != nullptr;
+    const std::vector<KernelBuildJob> jobs = take_listed_kernel_builds();
+    std::map<uint64_t, std::vector<const KernelBuildJob*>> by_build_key;
+    for (const auto& job : jobs) {
+        by_build_key[job.env->build_key()].push_back(&job);
+    }
+    for (const auto& [build_key, batch] : by_build_key) {
+        std::vector<const KernelBuildJob*> submitted;
+        std::string batch_error;
+        try {
+            RemoteCompileCoordinator coordinator(endpoints, build_key, firmware_sources_of(*batch.front()->env));
+            for (const KernelBuildJob* job : batch) {
+                try {
+                    const RemoteKernelBuild build = remote_build_of(*job);
+                    if (remote_kernel_cached(build)) {
+                        end_kernel_build(*job, QueuedBuildState::Dropped);
+                        continue;
+                    }
+                    submit_remote_kernel_build(coordinator, build);
+                    submitted.push_back(job);
+                } catch (const std::exception& e) {
+                    end_kernel_build(*job, QueuedBuildState::Failed, e.what());
+                } catch (...) {
+                    end_kernel_build(*job, QueuedBuildState::Failed, "an exception that is not a std::exception");
+                }
+            }
+            coordinator.finish();
+            if (preprocess_and_ship) {
+                for (const KernelBuildJob* job : submitted) {
+                    finalize_preprocess_reuse_cache(remote_build_of(*job));
+                }
+            }
+        } catch (const std::exception& e) {
+            batch_error = e.what();
+        } catch (...) {
+            batch_error = "an exception that is not a std::exception";
+        }
+        for (const KernelBuildJob* job : submitted) {
+            if (batch_error.empty()) {
+                end_kernel_build(*job, QueuedBuildState::Built);
+            } else {
+                end_kernel_build(*job, QueuedBuildState::Failed, batch_error);
+            }
+        }
+        // Jobs of a batch whose coordinator could not be made.
+        for (const KernelBuildJob* job : batch) {
+            if (queued_build_state(job->kernel_hash) == QueuedBuildState::Building) {
+                end_kernel_build(*job, QueuedBuildState::Failed, batch_error);
+            }
+        }
+    }
+}
 }  // namespace
+
+QueuedBuildsResult detail::finish_queued_kernel_builds(bool drop_listed) {
+    if (drop_listed || !jit_server::JitCompileRpcClient::enabled()) {
+        return build_queued_kernels(drop_listed);
+    }
+    // With the remote compile server on, programs compile there, and so does the queue.
+    const QueuedBuildsResult before = queued_builds_result();
+    try {
+        const auto endpoints = jit_server::JitCompileRpcClient::endpoints_from_env();
+        if (endpoints.empty()) {
+            // The first program that compiles reports the missing endpoints.
+            return build_queued_kernels(/*drop_listed=*/true);
+        }
+        build_queued_kernels_remotely(endpoints);
+    } catch (const std::exception& e) {
+        log_warning(tt::LogBuildKernels, "The remote stage of queued kernel builds ended early: {}", e.what());
+    } catch (...) {
+        log_warning(tt::LogBuildKernels, "The remote stage of queued kernel builds ended early");
+    }
+    QueuedBuildsResult stage = queued_builds_result();
+    stage.built -= before.built;
+    stage.failed -= before.failed;
+    stage.dropped -= before.dropped;
+    stage.failures.erase(
+        stage.failures.begin(),
+        stage.failures.begin() + static_cast<std::ptrdiff_t>(std::min(before.failures.size(), stage.failures.size())));
+    for (const auto& failure : stage.failures) {
+        log_warning(tt::LogBuildKernels, "A kernel build queued by a dry run failed: {}", failure);
+    }
+    return stage;
+}
 
 namespace experimental {
 
@@ -3388,18 +3521,8 @@ void ProgramImpl::generate_trace_dispatch_commands(distributed::MeshDevice* mesh
     }
 }
 
-void detail::ProgramImpl::compile(IDevice* device, bool force_slow_dispatch) {
-    compile_or_queue_builds(device, force_slow_dispatch, /*queue_only=*/false);
-}
-
-void detail::ProgramImpl::queue_builds(IDevice* device, bool force_slow_dispatch) {
-    compile_or_queue_builds(device, force_slow_dispatch, /*queue_only=*/true);
-}
-
-void detail::ProgramImpl::compile_or_queue_builds(IDevice* device, bool force_slow_dispatch, bool queue_only) {
-    // Always-on zone: tools/tracy reports "CompileProgram" as a default child call of ops.
-    TTZoneScopedDN(PROGRAM, "CompileProgram");
-
+// The context a program is compiled in, or its builds are queued for: the device's.
+ContextId detail::ProgramImpl::check_compile_context(IDevice* device) const {
     const ContextId device_context_id = extract_context_id(device);
     // The no-argument CreateProgram() / Program() always store DEFAULT_CONTEXT_ID because no MetalEnv/device is
     // available at construction. MetalContext::instance(DEFAULT_CONTEXT_ID) already bridges that
@@ -3416,16 +3539,131 @@ void detail::ProgramImpl::compile_or_queue_builds(IDevice* device, bool force_sl
         this->id,
         context_id_.get(),
         device_context_id.get());
+    return device_context_id;
+}
+
+// What a kernel's build is made of, for compile() and for queue_builds(): the build options, the kernel hash and
+// the kernel's full name. It writes `kernel` (a define for remote circular buffers the first time the program is
+// prepared, and the full name): compile() passes the program's kernel, queue_builds() a private copy of it.
+std::pair<JitBuildOptions, size_t> detail::ProgramImpl::prepare_kernel_build(
+    const std::shared_ptr<Kernel>& kernel, const DeviceBuildEnv& build_env) const {
+    JitBuildOptions build_options(build_env.build_env);
+    kernel->set_build_options(build_options);
+    if (this->compiled_.empty()) {
+        this->set_remote_circular_buffer_init(kernel);
+    }
+    this->set_cb_data_fmt_and_tile(kernel->logical_coreranges(), build_options);
+    this->set_dfb_data_fmt_and_tile(kernel->logical_coreranges(), build_options);
+
+    // Blackhole and Quasar: Fp8_e4m3 / Lf8 dataformats require fp32_dest_acc_en=true in the associated
+    // compute kernel. This is due to FP8/LF8 being considered "A" exp width formats, instead of "B" exp
+    // width formats that are supported mostly in tt-metal. This conservative check fires whenever a
+    // compute kernel shares a core with any FP8 CB — the old Program API has no way to know which CB
+    // a given kernel actually reads, so we err on the side of catching the misconfiguration.
+    if ((build_options.build_env.get_arch() == tt::ARCH::BLACKHOLE ||
+         build_options.build_env.get_arch() == tt::ARCH::QUASAR) &&
+        kernel->get_kernel_processor_class() == HalProcessorClassType::COMPUTE &&
+        std::any_of(
+            build_options.hlk_desc.buf_dataformat_arr.begin(),
+            build_options.hlk_desc.buf_dataformat_arr.end(),
+            is_fp8_format)) {
+        TT_FATAL(
+            build_options.fp32_dest_acc_en,
+            "Fp8_e4m3 / Lf8 require fp32_dest_acc_en=true in ComputeConfig. The DEST "
+            "register must be in 32-bit (family-agnostic) mode when any CB on the same core uses "
+            "an 8-bit float format. Kernel: {}",
+            kernel->name());
+    }
+
+    auto kernel_hash = detail::KernelCompileHash(kernel, build_options, build_env.build_key());
+
+    const std::string kernel_path_suffix = kernel->name() + "/" + std::to_string(kernel_hash) + "/";
+    kernel->set_full_name(kernel_path_suffix);
+    build_options.set_name(kernel_path_suffix);
+
+    return std::pair{std::move(build_options), kernel_hash};
+}
+
+void detail::ProgramImpl::queue_builds(IDevice* device, bool force_slow_dispatch) {
+    // Through a const reference: listing builds changes nothing in the program or in its kernels.
+    std::as_const(*this).list_kernel_builds(device, force_slow_dispatch);
+}
+
+void detail::ProgramImpl::list_kernel_builds(IDevice* device, bool force_slow_dispatch) const {
+    auto& device_context = MetalContext::instance(this->check_compile_context(device));
+    // A job reads a frozen copy of the device's build environment and shares its ownership: it is built after the
+    // device has closed. The copy has the build key of the environment it was made from.
+    const std::shared_ptr<const DeviceBuildEnv> build_env =
+        device_context.build_env_manager().frozen_build_env(device->build_id());
+    if (compiled_.contains(build_env->build_key())) {
+        return;
+    }
+    // Where compile() builds nothing, nothing is listed: a mock Quasar device and an emulated one.
+    const auto target_device_type = device_context.get_cluster().get_target_device_type();
+    if ((target_device_type == tt::TargetDevice::Mock && device->arch() == tt::ARCH::QUASAR) ||
+        target_device_type == tt::TargetDevice::Emule) {
+        return;
+    }
+    TT_FATAL(
+        device->is_initialized(),
+        "Device needs to be initialized before the kernel builds of program {} are queued!",
+        this->get_id());
+    for (const auto& kernels : kernels_) {
+        for (const auto& [id, kernel] : kernels) {
+            validate_kernel_placement(force_slow_dispatch, kernel, device->build_id());
+        }
+    }
+
+    for (const auto& kernels : kernels_) {
+        for (const auto& [id, kernel] : kernels) {
+            // The program's kernel is not written: the build is prepared on a private copy, which the job then
+            // keeps as its settings. A kernel class without a copy is left to the program that uses it.
+            const std::shared_ptr<Kernel> snapshot = kernel->build_snapshot();
+            if (!snapshot) {
+                continue;
+            }
+            auto [build_options, kernel_hash] = this->prepare_kernel_build(snapshot, *build_env);
+            // Precompiled binaries on disk are loaded, not built.
+            if (precompiled_kernel_binaries(kernel, device, kernel_hash)) {
+                continue;
+            }
+            if (!claim_kernel_build(kernel_hash)) {
+                continue;
+            }
+            try {
+                // A kernel class without a build plan is left to the program that uses it as well.
+                auto plan = kernel->build_plan(device, *build_env);
+                if (!plan) {
+                    unclaim_kernel_build(kernel_hash);
+                    continue;
+                }
+                list_kernel_build(KernelBuildJob{
+                    .kernel_hash = kernel_hash,
+                    .kernel_name = snapshot->get_full_kernel_name(),
+                    .env = build_env,
+                    .settings = snapshot,
+                    .source = snapshot->kernel_source(),
+                    .plan = std::move(*plan),
+                    .options = std::move(build_options)});
+            } catch (...) {
+                // What the plan throws is what compile() would throw; the hash can be listed again.
+                unclaim_kernel_build(kernel_hash);
+                throw;
+            }
+        }
+    }
+}
+
+void detail::ProgramImpl::compile(IDevice* device, bool force_slow_dispatch) {
+    // Always-on zone: tools/tracy reports "CompileProgram" as a default child call of ops.
+    TTZoneScopedDN(PROGRAM, "CompileProgram");
+
+    const ContextId device_context_id = this->check_compile_context(device);
 
     auto& device_context = MetalContext::instance(device_context_id);
     const auto& cluster = device_context.get_cluster();
 
-    // A queued build reads a frozen copy of the device's build environment and keeps it alive: it may run after the
-    // device has closed and the context is gone. The copy has the build key of the environment it was made from.
-    const auto owned_build_env =
-        queue_only ? device_context.build_env_manager().frozen_build_env(device->build_id()) : nullptr;
-    const auto& build_env =
-        queue_only ? *owned_build_env : device_context.build_env_manager().get_device_build_env(device->build_id());
+    const auto& build_env = device_context.build_env_manager().get_device_build_env(device->build_id());
 
     if (compiled_.contains(build_env.build_key())) {
         Inspector::program_compile_already_exists(this, device, build_env.build_key());
@@ -3438,9 +3676,7 @@ void detail::ProgramImpl::compile_or_queue_builds(IDevice* device, bool force_sl
         this->sub_device_ids_[device->id()].erase(device->get_active_sub_device_manager_id());
     }
 
-    if (!queue_only) {
-        Inspector::program_compile_started(this, device, build_env.build_key());
-    }
+    Inspector::program_compile_started(this, device, build_env.build_key());
 
     // Currently JIT compile on Quasar mock devices is non functional
     if (cluster.get_target_device_type() == tt::TargetDevice::Mock && device->arch() == tt::ARCH::QUASAR) {
@@ -3468,41 +3704,7 @@ void detail::ProgramImpl::compile_or_queue_builds(IDevice* device, bool force_sl
     std::vector<std::shared_future<void>> events;
 
     auto prep_kernel = [&](const std::shared_ptr<Kernel>& kernel) {
-        JitBuildOptions build_options(build_env.build_env);
-        kernel->set_build_options(build_options);
-        if (this->compiled_.empty()) {
-            this->set_remote_circular_buffer_init(kernel);
-        }
-        this->set_cb_data_fmt_and_tile(kernel->logical_coreranges(), build_options);
-        this->set_dfb_data_fmt_and_tile(kernel->logical_coreranges(), build_options);
-
-        // Blackhole and Quasar: Fp8_e4m3 / Lf8 dataformats require fp32_dest_acc_en=true in the associated
-        // compute kernel. This is due to FP8/LF8 being considered "A" exp width formats, instead of "B" exp
-        // width formats that are supported mostly in tt-metal. This conservative check fires whenever a
-        // compute kernel shares a core with any FP8 CB — the old Program API has no way to know which CB
-        // a given kernel actually reads, so we err on the side of catching the misconfiguration.
-        if ((build_options.build_env.get_arch() == tt::ARCH::BLACKHOLE ||
-             build_options.build_env.get_arch() == tt::ARCH::QUASAR) &&
-            kernel->get_kernel_processor_class() == HalProcessorClassType::COMPUTE &&
-            std::any_of(
-                build_options.hlk_desc.buf_dataformat_arr.begin(),
-                build_options.hlk_desc.buf_dataformat_arr.end(),
-                is_fp8_format)) {
-            TT_FATAL(
-                build_options.fp32_dest_acc_en,
-                "Fp8_e4m3 / Lf8 require fp32_dest_acc_en=true in ComputeConfig. The DEST "
-                "register must be in 32-bit (family-agnostic) mode when any CB on the same core uses "
-                "an 8-bit float format. Kernel: {}",
-                kernel->name());
-        }
-
-        auto kernel_hash = detail::KernelCompileHash(kernel, build_options, build_env.build_key());
-
-        const std::string kernel_path_suffix = kernel->name() + "/" + std::to_string(kernel_hash) + "/";
-        kernel->set_full_name(kernel_path_suffix);
-        build_options.set_name(kernel_path_suffix);
-
-        return std::pair{std::move(build_options), kernel_hash};
+        return this->prepare_kernel_build(kernel, build_env);
     };
 
     auto load_kernel_binaries = [&](const std::shared_ptr<Kernel>& kernel,
@@ -3519,92 +3721,6 @@ void detail::ProgramImpl::compile_or_queue_builds(IDevice* device, bool force_sl
         for (const auto& [id, kernel] : kernels) {
             validate_kernel_placement(force_slow_dispatch, kernel, device->build_id());
         }
-    }
-
-    if (queue_only) {
-        // queue_builds(): the kernel builds are queued and this stops here. Nothing waits for them, no
-        // binary is loaded and the program is not marked compiled. What a build reads from the device is taken now,
-        // because the build may run after the device has closed.
-        if (!builds_queued_.insert(build_env.build_key()).second) {
-            return;
-        }
-        if (remote_enabled) {
-            auto endpoints = jit_server::JitCompileRpcClient::endpoints_from_env();
-            if (endpoints.empty()) {
-                return;
-            }
-            // What the server needs is prepared here, while the device is open. The coordinator itself lives on the
-            // worker that runs the queued build: its RPC sessions belong to the thread that creates them.
-            // A kernel is prepared once per process: its generated files must not be rewritten while the server reads
-            // them for an earlier queued build.
-            static std::mutex prepared_mutex;
-            static std::unordered_set<size_t> prepared;
-            std::vector<KernelCompileDescriptor> descriptors;
-            for (auto& kernels : kernels_) {
-                for (auto& [id, kernel] : kernels) {
-                    auto [build_options, kernel_hash] = prep_kernel(kernel);
-                    if (!remote_kernel_cached(device, kernel)) {
-                        {
-                            const std::lock_guard<std::mutex> lock(prepared_mutex);
-                            if (!prepared.insert(kernel_hash).second) {
-                                continue;
-                            }
-                        }
-                        generate_kernel_source_files(device, build_options, kernel);
-                        descriptors.push_back(build_kernel_descriptor(device, kernel, build_options, kernel_hash));
-                    }
-                }
-            }
-            queue_ahead_build(
-                &device_context.build_env_manager(),
-                [endpoints = std::move(endpoints),
-                 device_context_id,
-                 build_id = device->build_id(),
-                 build_key = build_env.build_key(),
-                 descriptors = std::move(descriptors)] {
-                    RemoteCompileCoordinator coordinator(endpoints, device_context_id, build_id, build_key);
-                    for (const auto& descriptor : descriptors) {
-                        coordinator.submit(descriptor.kernel_hash, [&] { return descriptor; });
-                    }
-                    coordinator.finish();
-                    return descriptors.size();
-                });
-            return;
-        }
-        for (auto& kernels : kernels_) {
-            for (auto& [id, kernel] : kernels) {
-                // A kernel without a build task, or with precompiled binaries, is left to the program that uses it.
-                auto task = kernel->precompiled_config().has_value() ? std::function<void()>{}
-                                                                     : kernel->build_task(device, owned_build_env);
-                if (!task) {
-                    continue;
-                }
-                auto [build_options, kernel_hash] = prep_kernel(kernel);
-                if (!first_ahead_build_of(kernel_hash)) {
-                    continue;
-                }
-                queue_ahead_build(
-                    &device_context.build_env_manager(),
-                    [kernel,
-                     kernel_hash = kernel_hash,
-                     build_options = std::move(build_options),
-                     owned_build_env,
-                     &env = owned_build_env->build_env,
-                     task = std::move(task)] {
-                        size_t built = 0;
-                        // No wait when another thread is already building this kernel: nobody needs this build's
-                        // result, and a worker that waited would keep a pool thread idle. Programs that share a
-                        // kernel queue it once each, so several workers would wait on the same build.
-                        jit_build_once_no_wait(kernel_hash, [&] {
-                            jit_build_genfiles_descriptors(env, build_options);
-                            task();
-                            built = 1;
-                        });
-                        return built;
-                    });
-            }
-        }
-        return;
     }
 
     if (remote_enabled) {
@@ -3624,6 +3740,22 @@ void detail::ProgramImpl::compile_or_queue_builds(IDevice* device, bool force_sl
         // Kernels preprocess-and-shipped this run, whose reuse cache is written once the compile
         // succeeds (from the .d files left by the -E step).
         std::vector<std::shared_ptr<Kernel>> preprocessed_kernels;
+        const auto remote_build_of_kernel = [&](const std::shared_ptr<Kernel>& kernel,
+                                                const JitBuildOptions& build_options,
+                                                std::size_t kernel_hash,
+                                                std::span<const JitBuildState* const> targets) {
+            return RemoteKernelBuild{
+                .kernel_hash = kernel_hash,
+                .build_key = build_env.build_key(),
+                .env = build_env.build_env,
+                .options = build_options,
+                .settings = *kernel,
+                .source = kernel->kernel_source(),
+                .genfiles = kernel->get_kernel_processor_class() == HalProcessorClassType::COMPUTE
+                                ? KernelGenfiles::TriscsSrc
+                                : KernelGenfiles::KernelInclude,
+                .targets = targets};
+        };
 
         size_t total_kernels = 0;
         for (const auto& kernels : kernels_) {
@@ -3635,12 +3767,12 @@ void detail::ProgramImpl::compile_or_queue_builds(IDevice* device, bool force_sl
         for (auto& kernels : kernels_) {
             for (auto& [id, kernel] : kernels) {
                 auto [build_options, kernel_hash] = prep_kernel(kernel);
+                const auto targets = kernel_binary_targets(device, kernel);
+                const RemoteKernelBuild remote_build =
+                    remote_build_of_kernel(kernel, build_options, kernel_hash, targets);
                 // Skip the remote round-trip when the ELF is already validly cached locally.
-                if (!remote_kernel_cached(device, kernel)) {
-                    coordinator.submit(kernel_hash, [&]() {
-                        generate_kernel_source_files(device, build_options, kernel);
-                        return build_kernel_descriptor(device, kernel, build_options, kernel_hash);
-                    });
+                if (!remote_kernel_cached(remote_build)) {
+                    submit_remote_kernel_build(coordinator, remote_build);
                     if (preprocess_and_ship) {
                         preprocessed_kernels.push_back(kernel);
                     }
@@ -3656,7 +3788,10 @@ void detail::ProgramImpl::compile_or_queue_builds(IDevice* device, bool force_sl
         // Now that the compile succeeded, write the reuse cache. A failure above would have thrown,
         // so no sidecar is ever written for a missing or stale ELF.
         for (const auto& kernel : preprocessed_kernels) {
-            finalize_preprocess_reuse_cache(device, kernel);
+            // Only the targets and the kernel's name are read.
+            const JitBuildOptions no_options(build_env.build_env);
+            const auto targets = kernel_binary_targets(device, kernel);
+            finalize_preprocess_reuse_cache(remote_build_of_kernel(kernel, no_options, 0, targets));
         }
 
         const std::string binary_root = build_env.build_env.get_out_kernel_root_path();
