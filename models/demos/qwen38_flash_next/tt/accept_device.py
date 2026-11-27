@@ -320,35 +320,46 @@ class TtnnOps:
     def state(self, t, a, b):
         return self._own_new(self.ttnn.slice(t, (0, 0, 0, a), (1, 1, 1, b)), t)
 
+    def _f32(self, t):
+        """Every result fp32, whatever an op returns (a matmul or a comparison may hand back bf16): a binary op on two
+        fp32 tensors runs on the SFPU in fp32, exact on integers below 2^24, while one with a bf16 operand runs on the
+        FPU, which keeps ~11 significant bits. The chain state's positions (start + kept + d - 2, up to max_seq_len)
+        then lost their low bits on the Galaxy (2026-11-27: every chip whose own user ran depth 2 differed; the small
+        integers of the other outputs survive either way)."""
+        self.owned.append(t)
+        if t.dtype != self.ttnn.float32:
+            t = self._own(self.ttnn.typecast(t, self.ttnn.float32))
+        return t
+
     def matmul(self, a, b):
-        return self._own(self.ttnn.matmul(a, b, compute_kernel_config=self.compute, dtype=self.ttnn.float32))
+        return self._f32(self.ttnn.matmul(a, b, compute_kernel_config=self.compute, dtype=self.ttnn.float32))
 
     def add(self, a, b):
-        return self._own(self.ttnn.add(a, b))
+        return self._f32(self.ttnn.add(a, b, dtype=self.ttnn.float32))
 
     def sub(self, a, b):
-        return self._own(self.ttnn.subtract(a, b))
+        return self._f32(self.ttnn.subtract(a, b, dtype=self.ttnn.float32))
 
     def mul(self, a, b):
-        return self._own(self.ttnn.multiply(a, b))
+        return self._f32(self.ttnn.multiply(a, b, dtype=self.ttnn.float32))
 
     def add_s(self, a, s):
-        return self._own(self.ttnn.add(a, s))
+        return self._f32(self.ttnn.add(a, s, dtype=self.ttnn.float32))
 
     def mul_s(self, a, s):
-        return self._own(self.ttnn.multiply(a, s))
+        return self._f32(self.ttnn.multiply(a, s, dtype=self.ttnn.float32))
 
     def eq(self, a, b):
-        return self._own(self.ttnn.eq(a, b))
+        return self._f32(self.ttnn.eq(a, b, dtype=self.ttnn.float32))
 
     def lt(self, a, b):
-        return self._own(self.ttnn.lt(a, b))
+        return self._f32(self.ttnn.lt(a, b, dtype=self.ttnn.float32))
 
     def gt_s(self, a, s):
-        return self._own(self.ttnn.gt(a, s))
+        return self._f32(self.ttnn.gt(a, s, dtype=self.ttnn.float32))
 
     def transpose(self, t):
-        return self._own(self.ttnn.transpose(t, -2, -1))
+        return self._f32(self.ttnn.transpose(t, -2, -1))
 
     def rows(self, parts):
         if len(parts) == 1:  # concat of one tensor may return it (a constant here): a copy of our own

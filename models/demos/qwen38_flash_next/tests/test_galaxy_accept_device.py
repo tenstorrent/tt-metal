@@ -71,7 +71,7 @@ def test_device_accept_equals_emulation(mesh_device, k):
         drafts = torch.randint(0, VOCAB, (rows, n, cols), generator=g)
         d = torch.randint(-1, k + 1, (rows, cols), generator=g)
         limits = torch.randint(0, 2 * k + 3, (rows, cols), generator=g)
-        start = torch.randint(0, 200_000, (rows, cols), generator=g)
+        start = torch.randint(0, 1 << 20, (rows, cols), generator=g)  # up to a 1M context: past bf16 / FPU precision
         state = accept_state(state_rows(start, d >= 0), d, limits)  # [rows, cols, STATE_WIDTH]
         dev = {
             "ids": _id_rows(mesh_device, ids),

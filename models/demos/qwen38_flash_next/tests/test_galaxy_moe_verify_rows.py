@@ -218,13 +218,15 @@ def _routed_stages(moe, x, indices, weights):
         idx_rm = ttnn.typecast(idx_rm, ttnn.uint16, memory_config=mem)
 
     def dispatch():
-        return ttnn.all_to_all_dispatch(
-            x_rm,
-            idx_rm,
-            moe.mapping,
-            cluster_axis=cfg.ep_axis,
-            output_concat_dim=2,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        return tuple(  # a list from ttnn; replay_ms frees a tuple
+            ttnn.all_to_all_dispatch(
+                x_rm,
+                idx_rm,
+                moe.mapping,
+                cluster_axis=cfg.ep_axis,
+                output_concat_dim=2,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
         )
 
     dispatched, metadata = dispatch()
