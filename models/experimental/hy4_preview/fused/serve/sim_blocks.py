@@ -203,6 +203,7 @@ class BlockSim(PolicySim):
             dealt = pol.deal_rows(
                 len(users), cfg.rows, self.verify, self._ge, cfg.decode_cost, 0.0 if cfg.draft_always else cfg.draft_pass_s, self._rot,
                 pol.block_weights(cfg.block_rule, [u.req.osl for u in users], [u.out for u in users], cfg.block_young),
+                cfg.block_rule == "short_floor",
             )
             self._rot += 1
             for u, w in zip(users, dealt):

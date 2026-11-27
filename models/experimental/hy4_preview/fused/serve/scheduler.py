@@ -617,6 +617,7 @@ class Scheduler:
         width = pol.deal_rows(
             len(users), self.cfg.rows, self.block_max, self._accept_ge, self.engine.pass_cost,
             0.0 if self.cfg.draft_always else self.cfg.draft_pass_s, self._rotate, weights,
+            self.cfg.block_rule == "short_floor",
         )
         self._rotate += 1
         self.c["layouts"] += 1

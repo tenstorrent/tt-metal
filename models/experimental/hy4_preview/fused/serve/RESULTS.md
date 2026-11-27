@@ -1490,3 +1490,39 @@ of 5 s on the client completes fewer requests** (marked).
   pass, about +1.3 per user; but with 15 frames to spare at 124 requests a faster run will start to evict the
   client's own conversations, so not all of it: 45 shared layers with 379 frames (the same +1.4, and 54 frames
   more) is the split to take.
+
+### 15.5 The requests by length, and a floor for the long ones (records: `goal50/engine/r7/by_length.py`; S: `r7/floor.py`)
+From the server's records joined with the client's export, profiling phase (a request-pass: one decode pass one
+request is in; the rows a request had in a pass are not in its record: 1.0 tokens a pass is one row):
+
+| generated tokens | requests | share of the request-passes | tokens a pass | per user, mean (min .. max) | decode period, mean |
+|---|---|---|---|---|---|
+| g50e_r6_b4: under 200 | 64 | 8.2 % | 1.657 | 38.2 (5.8 .. 79.9) | 3.5 s |
+| 200 to 1,000 | 43 | 28.0 % | 1.529 | 32.5 (7.9 .. 64.5) | 18.9 s |
+| over 1,000 | 13 | 63.8 % | 1.442 | 26.6 (16.9 .. 85.7) | 134.6 s |
+| g50e_r7_a: under 200 | 64 | 7.9 % | 1.620 | 41.2 (7.8 .. 88.4) | 3.3 s |
+| 200 to 1,000 | 47 | 30.7 % | 1.478 | 34.6 (8.3 .. 79.0) | 19.0 s |
+| over 1,000 | 13 | 61.5 % | 1.398 | 25.5 (18.1 .. 64.9) | 131.6 s |
+
+The 13 long requests are a tenth of the requests and nearly two thirds of all request-passes; they get the fewest
+tokens a pass and weigh a tenth in the client's mean.
+A floor for them, in the simulator calibrated on r6_b4 (`block_rule="short_floor"`: after the short rule's dealing
+every request it left at one row gets a second one while the pass has rows free). Per user mean / p10 / p50; then
+per class: mean rate, tokens a pass:
+
+| | mean / p10 / p50 | under 200 | 200 to 1,000 | over 1,000 | requests; total tokens/s |
+|---|---|---|---|---|---|
+| 8 rows, short | 37.7 / 16.2 / 33.2 | 43.1, 1.77 | 33.4, 1.50 | 25.6, 1.46 | 120; 80.3 |
+| 8 rows, short with the floor | 37.3 / 16.4 / 31.6 | 42.6, 1.77 | 32.8, 1.50 | 25.7, 1.47 | 120; 80.3 |
+| 8 rows, young | 36.8 / 16.3 / 31.4 | 41.5, 1.66 | 33.2, 1.52 | 25.3, 1.47 | 120; 78.3 |
+| 8 rows, equal | 28.0 / 14.4 / 24.5 | 28.3, 1.21 | 28.0, 1.38 | 26.0, 1.53 | 119; 78.5 |
+| 16 rows, short | 42.8 / 15.3 / 44.4 | 49.1, 2.71 | 37.4, 2.43 | 27.6, 1.97 | 122; 73.8 |
+| 16 rows, short with the floor | 38.1 / 18.8 / 37.6 | 42.7, 2.68 | 35.0, 2.48 | 27.5, 2.12 | 125; 84.2 |
+| 16 rows, young | 41.3 / 18.7 / 42.6 | 46.8, 2.74 | 37.7, 2.40 | 26.0, 1.81 | 122; 81.5 |
+| 16 rows, equal | 31.2 / 16.3 / 30.2 | 31.7, 2.10 | 30.8, 2.23 | 29.4, 2.34 | 126; 83.6 |
+
+A floor changes nothing on 8 rows (the short rule leaves no row free that a long request could use: when rows are
+free it gives them one already) and costs the mean 4.7 on 16 rows without lifting the long requests' rate (their
+tokens a pass rise from 1.97 to 2.12, the pass they share gets longer; the server's total rises from 73.8 to 84.2
+tokens/s). Even the equal rule moves the long class by 0.4 to 1.8 only: its rate is set by the prefill passes its
+rows stand behind (14.6) and by the pass, not by rows. For the client's per-request mean "short" is right.

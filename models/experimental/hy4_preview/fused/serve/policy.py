@@ -197,7 +197,8 @@ def rows_wanted(bound, ready, rows: int, burst: int, generated=lambda r: r.gener
 
 
 def deal_rows(
-    users: int, rows: int, block_max: int, gains, cost, draft_s: float = 0.0, rotate: int = 0, weights=None
+    users: int, rows: int, block_max: int, gains, cost, draft_s: float = 0.0, rotate: int = 0, weights=None,
+    floor: bool = False,
 ) -> list:
     """Rows of a pass for ``users`` decoding requests (verify blocks): every request one row; a further row goes
     where it adds most (weight x the row's expected commit; ties from ``rotate`` on) as long as it raises the
@@ -225,13 +226,19 @@ def deal_rows(
         width[i] += 1
         live += 1
         value += gain
+    if floor and block_max > 1:  # (rows the rule left free: a second row for the requests it gave one, first come)
+        for j in sorted(range(users), key=lambda j: (j - rotate) % users):
+            if live >= rows:
+                break
+            if width[j] == 1:
+                width[j], live = 2, live + 1
     return width
 
 
 def block_weights(rule: str, limits, generated, young: int = 128):
     """deal_rows' weights for the decoding requests by rule: "equal" None; "short" 1 / output limit; "young"
     1 / (young + tokens so far)."""
-    if rule == "short":
+    if rule in ("short", "short_floor"):  # (short_floor: deal_rows(floor=True) with the same weights)
         return [1.0 / max(1, m) for m in limits]
     if rule == "young":
         return [1.0 / (young + g) for g in generated]
