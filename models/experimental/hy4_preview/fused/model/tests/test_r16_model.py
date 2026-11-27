@@ -422,7 +422,7 @@ def test_blocks():
         def run(w):
             """Greedy generation with blocks of up to ``w`` rows. -> (tokens a conversation, passes, the accepted
             drafts' histogram, ms of a generating decode_blocks call on the host)."""
-            state = [{"P": 0, "token": p[0], "fed": 1, "drafts": (), "out": []} for p in prompts]
+            state = [{"P": 0, "token": p[0], "fed": 1, "drafts": (), "out": [], "handed": []} for p in prompts]
             passes, hist, ms = 0, {}, []
             while any(len(st["out"]) < gen for st in state):
                 blocks, who, generating = [], [], False
@@ -435,13 +435,15 @@ def test_blocks():
                     else:
                         d = tuple(st["drafts"][: w - 1])
                         generating = True
+                        # (the plain run asks for the drafts too and uses none: its anchors' drafts are the record
+                        # another run's are compared with)
                         blocks.append(
                             Block(
                                 rows=tuple(range(base, base + 1 + len(d))),
                                 token=st["token"],
                                 position=st["P"],
                                 drafts=d,
-                                want=w - 1,
+                                want=width - 1,
                             )
                         )
                     who.append(g)
@@ -457,6 +459,7 @@ def test_blocks():
                     else:
                         hist[accepted] = hist.get(accepted, 0) + 1
                         st["out"] += [int(t) for t in tokens]
+                        st["handed"].append((st["P"] + accepted, tuple(int(t) for t in nxt)))  # (anchor position, drafts)
                         st["P"], st["token"], st["drafts"] = st["P"] + accepted + 1, int(tokens[-1]), tuple(nxt)
                 if passes <= 2:
                     status = model.status()
@@ -465,7 +468,32 @@ def test_blocks():
             assert not status, status
             return [st["out"][:gen] for st in state], passes, hist, ms, state
 
-        plain, plain_passes, _, plain_ms, _ = run(1)
+        plain, plain_passes, _, plain_ms, plain_state = run(1)
+        # the plain run's record: per conversation its tokens and the drafts every anchor handed on; compared with
+        # another run's (HY4_R16_REF: e.g. the 8-row model's of the same conversations)
+        record = {"rows": rows, "width": width, "tokens": plain, "handed": [st["handed"] for st in plain_state]}
+        if OUT:
+            torch.save(record, f"{OUT}_blocks{rows}.pt")
+        for path in REF:
+            if not os.path.exists(path):
+                continue
+            ref = torch.load(path)
+            n_c = min(len(plain), len(ref["tokens"]))
+            tok = sum(int(a == b) for c in range(n_c) for a, b in zip(plain[c], ref["tokens"][c]))
+            tok_n = sum(min(len(plain[c]), len(ref["tokens"][c])) for c in range(n_c))
+            depth, depth_n = [0, 0, 0], [0, 0, 0]
+            for c in range(n_c):
+                for (pa, da), (pb, db) in zip(plain_state[c]["handed"], ref["handed"][c]):
+                    if pa != pb:
+                        break  # (the texts parted: the anchors are no longer the same positions)
+                    for k in range(min(len(da), len(db), 3)):
+                        depth_n[k] += 1
+                        depth[k] += int(da[k] == db[k])
+            logger.info(
+                f"HY4_R16 {label}: the plain run against {os.path.basename(path)} ({ref['rows']} rows a pass), "
+                f"conversations 0..{n_c - 1}: tokens equal {tok} of {tok_n}; the drafts handed on at the same anchors "
+                f"equal, by depth (fill, step 1, step 2): {[f'{a} of {b}' for a, b in zip(depth, depth_n)]}"
+            )
         logger.info(
             f"HY4_R16 {label}: the plain run (blocks of one row): {plain_passes} passes; a generating decode_blocks call "
             f"{sum(plain_ms[2:]) / max(1, len(plain_ms[2:])):.2f} ms on the host; status at rest"
