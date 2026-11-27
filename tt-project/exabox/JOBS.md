@@ -27,9 +27,12 @@ do not edit by hand. Times are America/Los_Angeles. Every job is one whole node,
 | 240124 | bh-glx-120-a07u08 | bh_wan_machines | build | 11-27 01:35:26 PST | 11-27 01:46:23 PST | COMPLETED rc=0 | build for: t794 Sol 10 s repeatability: cause and fix |
 | 240131 | bh-glx-120-a07u02 | bh_wan_machines | build | 11-27 01:39:50 PST | 11-27 01:43:28 PST | COMPLETED rc=0 | build for: t791 batched: 10 s zone profiles with SwiGLU zones, row-parallel to out, bfp8 on the wire, FF up without SwiGLU |
 | 240136 | bh-glx-120-a07u02 | bh_wan_machines | device | 11-27 01:43:40 PST | 11-27 01:50:38 PST | FAILED rc=75 | t791 batched: 10 s zone profiles with SwiGLU zones, row-parallel to out, bfp8 on the wire, FF up without SwiGLU |
-| 240141 | bh-glx-120-a07u08 | bh_wan_machines | build | 11-27 01:46:23 PST | - | RUNNING exit=0:0 | build for: t769 batched A/B, 10 s ex1: base, balanced, LoFi arms in one job |
-| 240144 | bh-glx-120-a07u08 | bh_wan_machines | build | never started | - | PENDING exit=0:0 | build for: t789 low-res first steps spike: 6 s dense, k=0/1/2 alternating in one job, 5 seeds, 8 and 4 forwards |
-| 240145 | bh-glx-120-a07u02 | bh_wan_machines | device | 11-27 01:50:38 PST | - | RUNNING exit=0:0 | t794 Sol 10 s repeatability: cause and fix |
-| 240152 | bh-glx-120-a07u02 | bh_wan_machines | build | never started | - | PENDING exit=0:0 | build for: t789 low-res first steps: 10 s Sol rows, k=0/1/2 alternating in one job, 3 seeds, 4 and 8 forwards |
+| 240141 | bh-glx-120-a07u08 | bh_wan_machines | build | 11-27 01:46:23 PST | 11-27 01:57:43 PST | COMPLETED rc=0 | build for: t769 batched A/B, 10 s ex1: base, balanced, LoFi arms in one job |
+| 240144 | bh-glx-120-a07u08 | bh_wan_machines | build | 11-27 01:57:43 PST | - | RUNNING exit=0:0 | build for: t789 low-res first steps spike: 6 s dense, k=0/1/2 alternating in one job, 5 seeds, 8 and 4 forwards |
+| 240145 | bh-glx-120-a07u02 | bh_wan_machines | device | 11-27 01:50:38 PST | 11-27 01:59:32 PST | FAILED rc=75 | t794 Sol 10 s repeatability: cause and fix |
+| 240152 | bh-glx-120-a07u02 | bh_wan_machines | build | 11-27 01:59:32 PST | - | RUNNING exit=0:0 | build for: t789 low-res first steps: 10 s Sol rows, k=0/1/2 alternating in one job, 3 seeds, 4 and 8 forwards |
 | 240153 | bh-glx-120-a07u02 | bh_wan_machines | device | never started | - | PENDING exit=0:0 | t791 batched: 10 s zone profiles with SwiGLU zones, row-parallel to out, bfp8 on the wire, FF up without SwiGLU |
 | 240160 | bh-glx-120-a07u08 | bh_wan_machines | build | never started | - | PENDING exit=0:0 | build for: t793 scoreboard rows, 10Eros-Max 4 forwards, dense and Sol interleaved in one job (243:t2v:dense+sol,158:t2v:dense+sol,124:t2v:dense+sol,158:fl2v:dense+sol,243:t2v:solall+sol) |
+| 240166 | bh-glx-120-a07u08 | bh_wan_machines | device | never started | - | PENDING exit=0:0 | t769 batched A/B, 10 s ex1: base, balanced, LoFi arms in one job |
+| 240177 | bh-glx-120-a07u02 | bh_wan_machines | device | never started | - | PENDING exit=0:0 | t794 Sol 10 s repeatability: cause and fix |
+| 240180 | bh-glx-120-a07u02 | bh_wan_machines | build | never started | - | PENDING exit=0:0 | build for: t769 batched A/B, 6 s ex1 then 10 s ex2: base, balanced, LoFi arms in one job |
