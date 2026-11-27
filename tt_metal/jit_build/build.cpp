@@ -1084,7 +1084,7 @@ void JitBuildState::extract_zone_src_locations(const std::string& out_dir) const
     }
 }
 
-void JitBuildState::build(const JitBuildSettings* settings, std::span<const JitBuildState* const> link_targets) const {
+bool JitBuildState::build(const JitBuildSettings* settings, std::span<const JitBuildState* const> link_targets) const {
     TTZoneScopedD(JIT);
     // Widens the process-wide JIT build window to cover this call, on every exit path -- including
     // the warmed-ELF early return below, which is build activity even though it compiles nothing.
@@ -1119,7 +1119,7 @@ void JitBuildState::build(const JitBuildSettings* settings, std::span<const JitB
         if (all_reusable) {
             BuildCacheTelemetry::inst().record_compile(static_cast<uint32_t>(num_objs), 0);
             extract_zone_src_locations(out_dir);
-            return;
+            return false;
         }
     }
 
@@ -1226,6 +1226,8 @@ void JitBuildState::build(const JitBuildSettings* settings, std::span<const JitB
             log_info(tt::LogBuildKernels, "compiled {} in {:.0f} ms", kernel_name, elapsed_ms);
         }
     }
+    // Objects are linked only when something was compiled or a target had to be linked.
+    return compiled.any() || !link_objs.empty();
 }
 
 tt::jit_build::TargetRecipe JitBuildState::export_target_recipe(const JitBuildSettings* settings) const {
@@ -1308,17 +1310,17 @@ tt::jit_build::TargetRecipe JitBuildState::export_target_recipe(const JitBuildSe
     return target;
 }
 
-void jit_build(const JitBuildState& build, const JitBuildSettings* settings) {
+bool jit_build(const JitBuildState& build, const JitBuildSettings* settings) {
     TTZoneScopedD(JIT);
     static auto& tok = BuildCacheTelemetry::inst().get_or_register_metric("jit_build");
-    record_elapsed(tok, [&] { build.build(settings); });
+    return record_elapsed(tok, [&] { return build.build(settings); });
 }
 
-void jit_build_for_processors(std::span<const JitBuildState* const> targets, const JitBuildSettings* settings) {
+bool jit_build_for_processors(std::span<const JitBuildState* const> targets, const JitBuildSettings* settings) {
     TT_ASSERT(!targets.empty());
     const JitBuildState& primary = *targets[0];
     static auto& tok = BuildCacheTelemetry::inst().get_or_register_metric("jit_build_for_processors");
-    record_elapsed(tok, [&] { primary.build(settings, targets); });
+    return record_elapsed(tok, [&] { return primary.build(settings, targets); });
 }
 
 void jit_build_subset(JitBuildStateSubset build_subset, const JitBuildSettings* settings) {
@@ -1375,7 +1377,7 @@ bool jit_build_once_no_wait(size_t hash, const std::function<void()>& build_fn) 
     return status != JitBuildCache::BuildOnceStatus::InProgress;
 }
 
-void build_kernel(
+bool build_kernel(
     const JitBuildEnv& env,
     const JitBuildSettings& settings,
     const KernelSource& kernel_src,
@@ -1385,22 +1387,34 @@ void build_kernel(
         case KernelGenfiles::KernelInclude: jit_build_genfiles_kernel_include(env, settings, kernel_src); break;
         case KernelGenfiles::TriscsSrc: jit_build_genfiles_triscs_src(env, settings, kernel_src); break;
     }
+    std::atomic<bool> produced{false};
     switch (plan.grouping) {
         case KernelBuildGrouping::EachInParallel: {
             std::vector<std::shared_future<void>> events;
             for (const JitBuildState* target : plan.targets) {
-                launch_build_step([target, &settings] { target->build(&settings); }, events);
+                launch_build_step(
+                    [target, &settings, &produced] {
+                        if (target->build(&settings)) {
+                            produced = true;
+                        }
+                    },
+                    events);
             }
             sync_build_steps(events);
             break;
         }
         case KernelBuildGrouping::EachInTurn:
             for (const JitBuildState* target : plan.targets) {
-                jit_build(*target, &settings);
+                if (jit_build(*target, &settings)) {
+                    produced = true;
+                }
             }
             break;
-        case KernelBuildGrouping::CompileFirstLinkAll: jit_build_for_processors(plan.targets, &settings); break;
+        case KernelBuildGrouping::CompileFirstLinkAll:
+            produced = jit_build_for_processors(plan.targets, &settings);
+            break;
     }
+    return produced;
 }
 
 KernelBuildOnce jit_build_kernel_once(
@@ -1487,7 +1501,7 @@ void end_build(
     queue.entries[kernel_hash] = {.state = state, .job = nullptr};
     for (QueuedBuildsResult* result : {&stage, &queue.total}) {
         switch (state) {
-            case QueuedBuildState::Built: result->built += built_here ? 1 : 0; break;
+            case QueuedBuildState::Built: (built_here ? result->built : result->present)++; break;
             case QueuedBuildState::Failed:
                 result->failed++;
                 result->failures.push_back(kernel_name + ": " + error);
@@ -1518,12 +1532,10 @@ void run_queued_build(const KernelBuildJob& job, QueuedBuildsResult& stage, std:
                 job.kernel_name,
                 job.env->build_env,
                 job.options,
-                [&] { build_kernel(job.env->build_env, *job.settings, job.source, job.plan); },
+                [&] { built_here = build_kernel(job.env->build_env, *job.settings, job.source, job.plan); },
                 /*no_wait=*/true)) {
-                case KernelBuildOnce::BuiltByCaller:
-                    built_here = true;
-                    state = QueuedBuildState::Built;
-                    break;
+                // built_here is false when every binary was found up to date in the kernel cache on disk.
+                case KernelBuildOnce::BuiltByCaller: state = QueuedBuildState::Built; break;
                 case KernelBuildOnce::AlreadyBuilt: state = QueuedBuildState::Built; break;
                 case KernelBuildOnce::InProgress: state = QueuedBuildState::Dropped; break;
             }
@@ -1614,11 +1626,11 @@ std::vector<KernelBuildJob> take_listed_kernel_builds() {
     return jobs;
 }
 
-void end_kernel_build(const KernelBuildJob& job, QueuedBuildState state, const std::string& error) {
+void end_kernel_build(const KernelBuildJob& job, QueuedBuildState state, const std::string& error, bool built_here) {
     TT_ASSERT(
         state == QueuedBuildState::Built || state == QueuedBuildState::Failed || state == QueuedBuildState::Dropped);
     QueuedBuildsResult stage;
-    end_build(stage, job.kernel_hash, job.kernel_name, state, /*built_here=*/true, first_error_line(error));
+    end_build(stage, job.kernel_hash, job.kernel_name, state, built_here, first_error_line(error));
 }
 
 QueuedBuildsResult build_queued_kernels(bool drop_listed) {

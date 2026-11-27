@@ -712,7 +712,8 @@ def _dry_pass_and_build_stage(session, why):
     failures = stage["failures"][len(before["failures"]) :]
     _say(
         f"\nPRECOMPILE: builds after the dry pass took {time.monotonic() - start - dry_seconds:.1f} s: "
-        f"{stage['built'] - before['built']} kernels built, {stage['failed'] - before['failed']} failed, "
+        f"{stage['built'] - before['built']} kernels built, {stage['present'] - before['present']} found built, "
+        f"{stage['failed'] - before['failed']} failed, "
         f"{stage['dropped'] - before['dropped']} dropped"
         f"{'; a failed kernel is built again by the test that needs it, which reports the error' if failures else ''}",
         flush=True,

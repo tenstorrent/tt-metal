@@ -68,6 +68,7 @@ QueuedBuilds finish_queued_builds(bool drop_queued) {
     const auto to_report = [](QueuedBuildsResult&& result) {
         return QueuedBuildsCount{
             .built = result.built,
+            .present = result.present,
             .failed = result.failed,
             .dropped = result.dropped,
             .failures = std::move(result.failures)};
@@ -82,6 +83,7 @@ QueuedBuildsCount queued_builds() {
     auto result = queued_builds_result();
     return {
         .built = result.built,
+        .present = result.present,
         .failed = result.failed,
         .dropped = result.dropped,
         .failures = std::move(result.failures)};

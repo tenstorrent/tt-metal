@@ -43,7 +43,8 @@ struct Scope {
 /**
  * End the queued kernel builds: with drop_queued false they are built now, and the call returns when the last one
  * has ended; with drop_queued true they are dropped. Dropping is for when nothing that follows needs the kernels.
- * Returns how many kernels queued builds have built in this process. It does not throw for a build that fails: the
+ * Returns how many kernels queued builds have built in this process: a kernel counts when a queued build compiled
+ * it, not when it was found up to date in the kernel cache. It does not throw for a build that fails: the
  * failure is logged as a warning, and the program that needs the kernel builds it again when it compiles and reports
  * the error then.
  */

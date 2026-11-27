@@ -492,13 +492,15 @@ void device_module(nb::module_& m_device) {
             const auto counts = tt::tt_metal::internal::dry_run::queued_builds();
             nb::dict report;
             report["built"] = counts.built;
+            report["present"] = counts.present;
             report["failed"] = counts.failed;
             report["dropped"] = counts.dropped;
             report["failures"] = counts.failures;
             report["listed"] = tt::tt_metal::internal::dry_run::queued_builds_listed();
             return report;
         },
-        "What became of the kernel builds dry runs queued in this process: {'built', 'failed', 'dropped': counts, "
+        "What became of the kernel builds dry runs queued in this process: {'built' (compiled by the queue), 'present' "
+        "(found built), 'failed', 'dropped': counts, "
         "'failures': ['<kernel>: <first line of the error>'], 'listed': queued and not built}. Builds nothing.");
     m_device.def(
         "QueuedBuildsBuilt",

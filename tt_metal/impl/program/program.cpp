@@ -530,7 +530,7 @@ void build_queued_kernels_remotely(const std::vector<std::string>& endpoints) {
                 try {
                     const RemoteKernelBuild build = remote_build_of(*job);
                     if (remote_kernel_cached(build)) {
-                        end_kernel_build(*job, QueuedBuildState::Dropped);
+                        end_kernel_build(*job, QueuedBuildState::Built, {}, /*built_here=*/false);
                         continue;
                     }
                     submit_remote_kernel_build(coordinator, build);
@@ -589,6 +589,7 @@ QueuedBuildsResult detail::finish_queued_kernel_builds(bool drop_listed) {
     }
     QueuedBuildsResult stage = queued_builds_result();
     stage.built -= before.built;
+    stage.present -= before.present;
     stage.failed -= before.failed;
     stage.dropped -= before.dropped;
     stage.failures.erase(

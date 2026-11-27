@@ -54,14 +54,16 @@ void queue_kernel_builds(
 // and builds between the passes (experimental::dry_run::finish_queued_builds, or finish_queued_builds below, which
 // also says what happened).
 
-// How many kernels queued builds have built in this process so far. Does not wait for any and builds none.
+// How many kernels queued builds have built in this process so far: one per kernel that a queued build compiled or
+// linked, none for a kernel it found up to date on disk. Does not wait for any and builds none.
 size_t queued_builds_built();
 
 // What became of queued builds. A failed build is one that threw; the program that needs the kernel builds it again
 // and reports the error. A dropped one was not built: the caller asked, its source file was gone, or another thread
 // was building the same kernel. Both can be queued again.
 struct QueuedBuildsCount {
-    size_t built = 0;
+    size_t built = 0;    // kernels a queued build compiled or linked
+    size_t present = 0;  // queued builds that found their kernel built already, on disk or by this process
     size_t failed = 0;
     size_t dropped = 0;
     // "<kernel name>/<kernel hash>/: <first line of the error>" for each failed build.

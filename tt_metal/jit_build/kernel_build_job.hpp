@@ -49,7 +49,8 @@ struct KernelBuildJob {
 enum class QueuedBuildState : uint8_t { NotListed, Listed, Building, Built, Failed, Dropped };
 
 struct QueuedBuildsResult {
-    size_t built = 0;    // kernels the queue built
+    size_t built = 0;    // kernels the queue built: a compiler or a linker ran for the job
+    size_t present = 0;  // jobs that found their kernel built: up to date on disk, or built by this process meanwhile
     size_t failed = 0;   // builds that threw: the program that needs the kernel builds it again and reports
     size_t dropped = 0;  // not built: an input was gone, another thread was building it, or the caller asked
     // "<kernel name>: <first line of the error>" for each failed build.
@@ -71,7 +72,9 @@ QueuedBuildsResult build_queued_kernels(bool drop_listed = false);
 // For a stage that builds the jobs by other means (the remote compile server): takes every listed job, which is
 // then Building, and reports each one's end.
 std::vector<KernelBuildJob> take_listed_kernel_builds();
-void end_kernel_build(const KernelBuildJob& job, QueuedBuildState state, const std::string& error = {});
+// With state Built, built_here says whether this stage built the kernel (counted as built) or found it (present).
+void end_kernel_build(
+    const KernelBuildJob& job, QueuedBuildState state, const std::string& error = {}, bool built_here = true);
 // What the stages of this process have done so far. Does not wait and does not build.
 QueuedBuildsResult queued_builds_result();
 // How many jobs are listed and not built yet.
