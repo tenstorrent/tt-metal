@@ -1,14 +1,16 @@
 #!/bin/bash
 # t792 blx04 broker job: one VAE-only H3 decode arm (test_t792_vae.py), or the branch's own bitwise device test.
 #   run792.sh arm <name> <wpc> <overlap> [chunks=14,9] [reps=3] [ref arm|-] [latents dir]
-#   run792.sh bitwise
+#   run792.sh bitwise | packed      (the branch's stub-decoder device tests)
+#   run792.sh dump                  (test_t792_dump.py: 10Eros clips of 5 seeds at 243 frames, latents to $R/lat)
+#   A mode written <mode>@<sha> runs that commit instead of the one in COMMIT.t792.
 # Code under test: the commit in COMMIT.t792, unpacked once to $R/snap/<sha> (conftest.py, pytest.ini, models/tt_dit),
 # so a job never sees the worktree mid-edit. C++ and the rest of the Python tree are #764's build (worktrees/t764 at
 # dd353bb06b04: the same C++ as ltx-rt f5a3c0431f34). Kernel cache: $R/jit, a copy-on-write copy of #764's.
 # Output: $R/out/<name>/ (results.jsonl, run.log, planes/, done). A rerun resumes at the first clip length not done.
 # Ends itself before 600 s (T792_BUDGET 570). Exit 0: done; 7: out of time, progress kept; else failed.
 set -o pipefail
-MODE=${1:?arm|bitwise}
+MODE=${1:?arm|bitwise|packed|dump}; PIN=; case $MODE in *@*) PIN=${MODE#*@}; MODE=${MODE%%@*};; esac
 R=/home/smarton/fasth3/data/t792; D=/home/smarton/fasth3/tt-metal/tt-project/t792
 B=/home/smarton/fasth3/tt-metal/tt-project/worktrees/t764; G=/home/smarton/fasth3/tt-metal
 T0=$(date +%s); END=$((T0 + ${T792_BUDGET:-570}))
@@ -16,7 +18,7 @@ use=$(df --output=pcent /home | tail -1 | tr -dc 0-9); [ "$use" -le 85 ] || { ec
 gb=$(timeout 120 du -sxBG /home/smarton/fasth3/data | cut -f1 | tr -dc 0-9); [ "${gb:-0}" -le 700 ] || { echo "[t792] ~/fasth3/data ${gb}G"; exit 5; }
 git -C $B diff --quiet dd353bb06b04 -- models ttnn tt_metal || { echo "[t792] build tree $B differs from dd353bb06b04"; exit 3; }
 [ -e $R/cpjit.done ] || { echo "[t792] kernel cache copy $R/jit not ready"; exit 3; }
-SHA=$(cat $D/COMMIT.t792) || exit 3; S=$R/snap/$SHA
+SHA=${PIN:-$(cat $D/COMMIT.t792)}; [ -n "$SHA" ] || exit 3; S=$R/snap/$SHA
 if [ ! -e $S/.ok ]; then
   rm -rf $S; mkdir -p $S && git -C $G archive $SHA conftest.py pytest.ini models/tt_dit | tar -x -C $S && touch $S/.ok || { echo "[t792] no snapshot of $SHA"; exit 3; }
 fi
@@ -31,7 +33,13 @@ T=$S/models/tt_dit/tests/models/minimax_h3
 case $MODE in
   arm) NAME=${2:?name}; WPC=${3:?wpc}; OVERLAP=${4:?overlap}; CHUNKS=${5:-14,9}; REPS=${6:-3}; REF=${7:--}; LAT=${8:-}
     cp $D/test_t792_vae.py $T/test_t792_vae.py; SEL="$T/test_t792_vae.py -k test_t792";;
-  bitwise) NAME=bitwise; SEL="$T/test_stitch_device_minimax_h3.py -k test_batched_calls_match_one_wave_per_call_bitwise";;
+  bitwise) NAME=bitwise; PASSN=2; SEL="$T/test_stitch_device_minimax_h3.py -k test_batched_calls_match_one_wave_per_call_bitwise";;
+  dump) NAME=dump; LAT=$R/lat; cp $D/test_t792_dump.py $T/test_t792_dump.py; SEL="$T/test_t792_dump.py -k test_t792_dump"
+    export H3_TRANSFORMER_FILE=/home/smarton/models/10eros-max/10Eros_Max_h3_8stepTURBO_beta7_fix1.safetensors
+    export H3_TRANSFORMER_LAYOUT=comfy_pruned MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1 MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1
+    export TT_DIT_CACHE_DIR=/home/smarton/fasth3/data/t648/dit_cache/eros  # #764's runs on this build loaded from it
+    for f in $H3_TRANSFORMER_FILE $TT_DIT_CACHE_DIR; do [ -r $f ] || { echo "[t792] missing $f"; exit 3; }; done;;
+  packed) NAME=packed; PASSN=1; SEL="$T/test_stitch_device_minimax_h3.py -k test_packed_spare_columns_match_one_chunk_per_wave_bitwise";;
   *) echo "[t792] bad mode $MODE"; exit 3;; esac
 OUT=$R/out/$NAME; mkdir -p $OUT/home; cd $OUT || exit 3
 [ -e done ] && { echo "[t792] $NAME: already done"; echo "T792_EXIT=0"; exit 0; }
@@ -46,8 +54,10 @@ echo "[t792] $* host=$(hostname) code=$SHA build=$(git -C $B rev-parse HEAD) $(d
     --timeout=$((left - 15)) $SEL 2>&1 | tee run.last.log; exit ${PIPESTATUS[0]} ); prc=$?
 cat run.last.log >> run.log
 RC=6
-if [ $MODE = bitwise ]; then
-  [ "$prc" = 0 ] && grep -qE "^=+ 2 passed" run.last.log && { touch done; RC=0; }
+if [ $MODE = dump ]; then
+  if [ "$prc" = 0 ] && [ $(ls $LAT/c*_s*.pt 2>/dev/null | wc -l) -ge 5 ]; then touch done; RC=0; elif [ "$prc" = 0 ]; then RC=7; fi
+elif [ $MODE != arm ]; then
+  [ "$prc" = 0 ] && grep -qE "^=+ $PASSN passed" run.last.log && { touch done; RC=0; }
 else
   ok=1; for c in ${CHUNKS//,/ }; do [ -e done.c$c.r$REPS ] || ok=0; done
   if [ "$prc" = 0 ] && [ $ok = 1 ]; then touch done; RC=0

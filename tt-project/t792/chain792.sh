@@ -22,7 +22,7 @@ device_fault_after() {
 while read -r key args; do
   case "$key" in ''|\#*) continue;; esac
   out=$R/out/$key; spec=$D/spec-$N-$key.txt; ok=0
-  rows() { cat $out/results.jsonl 2>/dev/null | wc -l; }
+  rows() { if [ -f $out/results.jsonl ]; then wc -l < $out/results.jsonl; else echo 0; fi; }
   [ -e $out/done ] && { echo "$key already done" >> $D/$N.results; continue; }
   printf 'ID=t792-%s\nTASK=t792\nCONFIG=t792-%s\nTIMEOUT=600\nWORKDIR=%s\nENV=%s\nCMD=bash %s/run792.sh %s\n' \
     "$key" "$key" $R /home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml $D "$args" > $spec

@@ -93,10 +93,11 @@ def test_t792(mesh_device):
         mesh_device=mesh_device,
         ccl_manager=CCLManager(mesh_device, num_links=2, topology=ttnn.Topology.Ring),
         dtype=ttnn.bfloat16,
-        tile_overlap=OVERLAP,
         device_stitch=True,
         pixel_denorm=(MINIMAX_H3_PIXEL_MEAN, MINIMAX_H3_PIXEL_STD),
         waves_per_call=WPC,
+        # set only off the default: the first arms ran a commit without it
+        **({"decode_tile_overlap": OVERLAP} if OVERLAP != 64 else {}),
     )
     vae.load_state(_decode_stage_state(weights_dir))
     vae.log_profile = True
@@ -114,24 +115,35 @@ def test_t792(mesh_device):
                 started = time.perf_counter()
                 vae.decode(latents, output_type="yuv420")
                 logger.info(f"T792 warm c{chunks} wpc={WPC} overlap={OVERLAP} {time.perf_counter() - started:.1f} s")
+            rows = []
             for rep in range(REPS if first else 1):
+                # as the pipeline does while it denoises: the clip assembly's host buffer is mapped before the decode
+                vae.reserve_decode_output(*latents.shape[2:])
+                time.sleep(2.0)
                 started = time.perf_counter()
                 planes = vae.decode(latents, output_type="yuv420")
                 wall = time.perf_counter() - started
                 profile = {k: round(v, 4) for k, v in vae.last_decode_profile.items() if isinstance(v, (int, float))}
                 row = {"name": name, "chunks": chunks, "wpc": WPC, "overlap": OVERLAP, "rep": rep, "wall_s": round(wall, 4)}
                 if rep == 0:
-                    planes = np.asarray(planes)
-                    row["shape"] = list(planes.shape)
-                    row["cmp"] = _compare(name, planes)
-                    if not row["cmp"].get("identical"):
-                        np.save(OUT / "planes" / f"{name}.npy", planes)
-                    first_planes = planes
+                    first_planes = np.asarray(planes)
+                    row["shape"] = list(first_planes.shape)
                 elif rep == 1:
                     row["same_as_rep0"] = bool(np.array_equal(first_planes, np.asarray(planes)))
                 row["profile"] = profile
-                logger.info(f"T792 row {json.dumps({k: v for k, v in row.items() if k != 'profile'})}")
-                with open(OUT / "results.jsonl", "a") as f:
+                rows.append(row)
+                del planes
+            # compared and saved after the timed decodes: a 376 MB write between them slows the next one's host part
+            rows[0]["cmp"] = _compare(name, first_planes)
+            if not rows[0]["cmp"].get("identical"):
+                with open(OUT / "planes" / f"{name}.npy", "wb") as f:
+                    np.save(f, first_planes)
+                    f.flush()
+                    os.fsync(f.fileno())
+            del first_planes
+            with open(OUT / "results.jsonl", "a") as f:
+                for row in rows:
+                    logger.info(f"T792 row {json.dumps({k: v for k, v in row.items() if k != 'profile'})}")
                     f.write(json.dumps(row) + "\n")
             first = False
         mark.touch()
