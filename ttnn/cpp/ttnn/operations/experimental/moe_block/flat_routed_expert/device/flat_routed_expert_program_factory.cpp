@@ -265,6 +265,7 @@ FlatProgramHandles add_flat_routed_expert_program(
         const char* e = std::getenv("FLAT_X_NOC1");
         return e != nullptr && (e[0] == '1' || e[0] == '2');
     }();
+    const bool x_mirror = x_noc1 || (std::getenv("FLAT_GU_SWAP") != nullptr && std::getenv("FLAT_GU_SWAP")[0] == '1');
     for (uint32_t k = 0; k < NR; ++k) {
         const auto [x0, x1, y0, y1] = p.gate_up_rectangles[k];
         std::map<std::pair<uint32_t, uint32_t>, uint32_t> at;
@@ -280,8 +281,8 @@ FlatProgramHandles add_flat_routed_expert_program(
         uint32_t row = yr;
         for (uint32_t i = 0; i < W; ++i) {
             for (uint32_t r = 0; r < H; ++r) {
-                const uint32_t y = x_noc1 ? y0 + (row - y0 + H - r) % H : y0 + (row - y0 + r) % H;
-                seq.push_back(at.at({x_noc1 ? x1 - i : x0 + i, y}));
+                const uint32_t y = x_mirror ? y0 + (row - y0 + H - r) % H : y0 + (row - y0 + r) % H;
+                seq.push_back(at.at({x_mirror ? x1 - i : x0 + i, y}));
                 if (r + 1 == H) {
                     row = y;  // the next column starts on this row
                 }
@@ -310,6 +311,51 @@ FlatProgramHandles add_flat_routed_expert_program(
                 l.pred = j ? pk(p.gate_up_cores[sq[j - 1]]) : 0;
                 l.succ0 = j + 1 < sq.size() ? pk(p.gate_up_cores[sq[j + 1]]) : 0;
             }
+        }
+    }
+    // (MEASUREMENT ONLY, FLAT_DUMP_PLAN=1: the role cores, one line each - logical x y, NOC0 x y, role, details)
+    if (std::getenv("FLAT_DUMP_PLAN") != nullptr) {
+        const auto line = [&](const CoreCoord& c, const std::string& what) {
+            const auto q = phys(c);
+            log_info(tt::LogOp, "PLAN {} {} {} {} {}", c.x, c.y, q.x, q.y, what);
+        };
+        for (uint32_t b = 0; b < p.bank_anchor_cores.size(); ++b) {
+            line(p.bank_anchor_cores[b], fmt::format("anchor bank {}", b));
+        }
+        for (uint32_t r = 0; r < n_slots; ++r) {
+            for (uint32_t j = 0; j < p.gate_up_cores_per_weight_slot; ++j) {
+                const uint32_t ci = p.gate_up_core_index(r, j);
+                const auto& c = p.gate_up_cores[ci];
+                line(
+                    c,
+                    fmt::format(
+                        "gu {} bank {} j {} rect {} snake {} pred {:x} succ {:x}",
+                        ci,
+                        r,
+                        j,
+                        p.rectangle_of(c),
+                        rect_index[ci],
+                        xlink[ci].pred,
+                        xlink[ci].succ0));
+            }
+        }
+        for (uint32_t d = 0; d < ND; ++d) {
+            const auto pr = p.down_chain_predecessor.find(d), su = p.down_chain_successor.find(d);
+            line(
+                p.down_cores[d],
+                fmt::format(
+                    "down {} pred {} succ {} banks {:x} cols {}",
+                    d,
+                    pr == p.down_chain_predecessor.end() ? -1 : int(pr->second),
+                    su == p.down_chain_successor.end() ? -1 : int(su->second),
+                    p.down_bank_pattern.empty() ? 0u : p.down_bank_pattern[d],
+                    p.down_columns_per_core[d]));
+        }
+        for (uint32_t i = 0; i < p.relay_cores.size(); ++i) {
+            line(p.relay_cores[i], fmt::format("relay {}", i));
+        }
+        for (uint32_t i = 0; i < p.idle_gate_up_cores.size(); ++i) {
+            line(p.idle_gate_up_cores[i], "idle");
         }
     }
     const uint32_t ng_bytes = 4 * p.global_experts;
@@ -403,8 +449,11 @@ FlatProgramHandles add_flat_routed_expert_program(
                                 (std::getenv("FLAT_DN_CMM") == nullptr || std::getenv("FLAT_DN_CMM")[0] != '0');
     options["gate_up_skip_activation"] =
         std::getenv("FLAT_GU_SKIP_ACT") != nullptr && std::getenv("FLAT_GU_SKIP_ACT")[0] == '1';  // (MEASUREMENT ONLY)
+    // (MEASUREMENT ONLY, FLAT_GU_SWAP=1: the gate/up RISCs swap NoCs - the BRISC on NOC0 reads the gate/up weights and
+    // sends h, the NCRISC on NOC1 forwards x along the mirrored snake)
+    const bool gu_swap = std::getenv("FLAT_GU_SWAP") != nullptr && std::getenv("FLAT_GU_SWAP")[0] == '1';
     options["gate_up_w_brisc"] =
-        std::getenv("FLAT_GU_W_NOC1") != nullptr && std::getenv("FLAT_GU_W_NOC1")[0] == '1';  // (MEASUREMENT ONLY)
+        gu_swap || (std::getenv("FLAT_GU_W_NOC1") != nullptr && std::getenv("FLAT_GU_W_NOC1")[0] == '1');
     options["x_mcast"] = x_mcast_bits;
     options["gate_up_w_cap"] = std::getenv("FLAT_W_CAP") ? uint32_t(std::atoi(std::getenv("FLAT_W_CAP"))) : 0u;
     // Until a gate/up core has its first sub-block's x, it grants its weight reads 8 landing slots, not the ring's two
@@ -483,6 +532,7 @@ FlatProgramHandles add_flat_routed_expert_program(
         options["zz_bank_wd"] = ev("FLAT_BANK_WD", 50);
         options["zz_bank_rep"] = ev("FLAT_BANK_REP", 1);
     }
+    options["zz_h_vc"] = std::getenv("FLAT_H_VC") ? uint32_t(std::atoi(std::getenv("FLAT_H_VC"))) : 0u;
     options["zz_no_math"] = std::getenv("FLAT_NO_MATH") ? uint32_t(std::atoi(std::getenv("FLAT_NO_MATH"))) : 0u;
     options["zz_flat_probes"] = std::getenv("FLAT_ZZ_PROBES") != nullptr && std::getenv("FLAT_ZZ_PROBES")[0] == '1';
     options["y_row_major_rows"] = 0;  // (the down kernels': their column width's)
@@ -750,13 +800,13 @@ FlatProgramHandles add_flat_routed_expert_program(
             dm("gate_up_core_reader.cpp",
                p.gate_up_cores,
                DataMovementProcessor::RISCV_0,
-               NOC::NOC_1,
+               gu_swap ? NOC::NOC_0 : NOC::NOC_1,
                with_added(gu_reader_options, {{"x_forward_depth", X_FWD_SHALLOW}, {"x_fwd_brisc", x_noc1 ? 1u : 0u}}));
         const KernelHandle k_x_forwarder =
             dm("gate_up_x_forwarder.cpp",
                p.gate_up_cores,
                DataMovementProcessor::RISCV_1,
-               NOC::NOC_0,
+               gu_swap ? NOC::NOC_1 : NOC::NOC_0,
                with_added(
                    options,
                    {{"x_forward_depth", X_FWD_DEPTH},

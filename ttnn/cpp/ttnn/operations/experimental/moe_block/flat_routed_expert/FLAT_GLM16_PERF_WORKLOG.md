@@ -911,3 +911,51 @@ GLM 4x4 M 240 uniform, us (today 962; the A/B tile 962-966):
 
 Neither kept. The coupling (section above) is left as it is; what is left to try against it: x ring slack (L1), or
 taking the snake's links out of the weight responses' way.
+
+## Placement, and x on NOC1 with h on NOC0 (FLAT_GU_SWAP, MEASUREMENT ONLY)
+
+FLAT_DUMP_PLAN=1 logs every role core (PLAN lines: logical, NOC0 xy, role). GLM 4x4, NOC0 coordinates (Gb.s: gate/up
+core reading bank b, snake position s; Dh.n: down core of the chain headed by h, position n; R0 / R1 primaries, R2 /
+R3 helpers; banks 0-3 west of x 1, 4-7 in the DRAM column x 9):
+
+```
+            1       2       3       4       5       6       7       9      10      11      12      13
+   2    D29.3   D31.7    G1.6   G1.17   G1.28   G1.39   D30.2    DRAM   D30.1    G4.5   G4.14   G4.23
+   3    D29.2   D29.1    G5.7   G1.18   G1.29   G0.30   D29.0    DRAM   D30.0    G4.6   G4.15   G4.16
+   4    D31.1   D31.6    G1.8   G0.19   G0.20   G0.31   D30.7    DRAM   D26.7    G4.7    G5.8   G5.17
+   5    D31.0       .    G3.9   G3.10   G3.21   G3.32   D30.6    DRAM      R1    G5.0    G5.9   G5.18
+   6    D29.7      R0    G3.0   G3.11   G3.22   G7.33       .    DRAM      R3    G4.1   G7.10   G7.19
+   7    D29.6      R2    G3.1   G7.12   G5.23   G1.34   D30.5    DRAM   D26.6    G7.2   G7.11   G7.20
+   8    D29.5   D31.5    G6.2   G6.13   G7.24   G6.35       .    DRAM       .    G5.3   G6.12   G6.21
+   9        .       .    G2.3   G2.14   G2.25   G2.36   D30.4    DRAM   D26.5    G6.4   G6.13   G6.22
+  10    D29.4   D31.4    G2.4   G2.15   G2.26   G2.37   D30.3    DRAM   D26.4   D26.3   D26.2   D26.1
+  11        .       .    G0.5   G0.16   G0.27   G0.38       .    DRAM       .   D31.3   D31.2   D26.0
+```
+
+Streams today: gate/up NCRISC NOC0 - its weight reads and the x snake; gate/up BRISC NOC1 - h to the 4 chain heads;
+down NCRISC NOC0 - down weights and y; down BRISC NOC1 - the h chains; helpers BRISC NOC1 - x DRAM reads, NCRISC NOC0 -
+landing writes; primaries NCRISC NOC0 - the snake heads. (The profiler's core_x is NOT NOC0 x on the east half:
+profiler 13-15 = NOC0 11-13. The FLAT_W1_CORES east entries above used profiler x - they named other cores.)
+
+FLAT_GU_SWAP=1: the gate/up BRISC on NOC0 reads the gate/up weights (the FLAT_GU_W_NOC1 path) and sends h; the NCRISC
+on NOC1 forwards x along the mirrored snake (FLAT_X_NOC1's order: head on the rectangle's east column). GLM 4x4
+uniform, us:
+
+| | M 80 | M 240 | M 320 | M 480 |
+|---|---|---|---|---|
+| today | 796.5 | 962 | 1054 | 1371 |
+| swap | 791.3 | 967.5 | 1042.6 | 1463.1 |
+| swap, no h send (ISO 64) / no h (192) | | 944.1 / 931.6 | | 1462.9 / 1457.2 |
+| today, ISO 64 / 192 | | 961.5 / 953.0 | | 1356.1 / 1351.8 |
+| swap + helper x reads on NOC0 (FLAT_XH_SWAP) | | 996.7 | 1138.7 | |
+| swap + down swap (FLAT_DN_NOC_SWAP) | | 990.0 | | 1524.6 |
+| swap, h on VC 3 / 2 / 1 (FLAT_H_VC) | | 959.3 / 962.5 / 975.5 | | 1463.0 / 1465.3 / 1466.1 |
+
+- M 240 swap: the coupling weakens - x wait 221 -> 143 us median, gate/up span 904 -> 877, primaries end 890 -> 797 -
+  but weight waits grow (east rectangle up to 229 us) and h costs more: 23 us (sends) / 36 (all of h) vs ~9 today. With
+  h free the swap would be 932 (-3%).
+- M 480 swap +6.7%, not h (no h: same): gate/up cores of the east rectangle and the west one's east column (the first
+  column of the mirrored snake) wait 130-400 us on h output - they run ahead and wait for the down h buffers, which
+  wait for the west snake's tail. The 40-core west snake is slower on NOC1 (helper x DRAM reads and the h chains share
+  it) - the limit at M 480.
+Not kept. h itself is ~1% today; it matters only as what NOC1 carries beside a NOC1 snake.

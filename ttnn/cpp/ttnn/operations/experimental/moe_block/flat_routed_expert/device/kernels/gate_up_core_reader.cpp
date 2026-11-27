@@ -40,7 +40,7 @@
 #include "gate_up_weight_read.hpp"
 
 // The h exchange's unicast VC (gate/up -> down heads, the down chains): its own, off the default write VC (1)
-constexpr uint8_t h_vc = 0;
+constexpr uint8_t h_vc = get_named_compile_time_arg_val("zz_h_vc");  // (MEASUREMENT FLAT_H_VC, default 0)
 
 void kernel_main() {
     moe_block_args::load();  // (this core's args from the DRAM table, or the runtime args: moe_block_args.hpp)
