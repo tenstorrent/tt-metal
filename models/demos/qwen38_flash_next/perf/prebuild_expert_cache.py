@@ -9,7 +9,8 @@ on the host: bfp4 gate / up / down for every layer (bfp4-gate-up reuses the gate
 
 It opens a MOCK 8x4 Blackhole Galaxy (TT_METAL_MOCK_CLUSTER_DESC_PATH, no /dev/tenstorrent access): the mesh object
 only gives the mesh mappers and the chips' DRAM bank layout. ttnn.as_tensor(device=None) writes the same files, with
-the same memory configs, the model's Qwen38MoE writes; a file that exists is skipped. Names and packing come from
+the same memory configs, the model's Qwen38MoE writes. A file that exists is skipped, and the checkpoint tensors are
+read only for the files that are missing, so a finished layer costs no checkpoint read. Names and packing come from
 tt/moe.py, so the model loads these files instead of reading the checkpoint.
 
   TT_METAL_MOCK_CLUSTER_DESC_PATH=tt_metal/third_party/umd/tests/cluster_descriptor_examples/blackhole_galaxy.yaml \\
@@ -29,6 +30,8 @@ from models.demos.qwen38_flash_next.tt.moe import EXPERT_WEIGHTS, packed_local_e
 from models.demos.qwen38_flash_next.tt.weight_mapping import Qwen4ExpCheckpoint
 
 HIDDEN, INTER, EXPERTS = 2560, 640, 512  # Flash-Next routed expert dims (checked against the checkpoint below)
+# The bfp4 cache files per layer, as tt/moe.py names them.
+CACHE_NAMES = ("experts_gate_packed", "experts_up_packed", "experts_down")
 
 
 def cache_file(cache_dir, name, dtype, layout=ttnn.TILE_LAYOUT):
@@ -74,25 +77,29 @@ def main():
         bfp4 = EXPERT_WEIGHTS["bfp4"][0]
         for i in layers:
             t0 = time.time()
-            sd = ckpt.layer(i).sub(f"layers.{i}.mlp.")
             out = a.cache_dir / f"layers.{i}" / "mlp"
+            missing = [name for name in CACHE_NAMES if not cache_file(out, name, bfp4).is_file()]
+            if not missing:
+                logger.info(f"layer {i}: all cached, checkpoint not read")
+                continue
             out.mkdir(parents=True, exist_ok=True)
-            gate_up = sd["experts.gate_up_proj"]  # [E, 2I, H]
-            down = sd["experts.down_proj"]  # [E, H, I]
-            assert tuple(gate_up.shape) == (EXPERTS, 2 * INTER, HIDDEN), gate_up.shape
-            assert tuple(down.shape) == (EXPERTS, HIDDEN, INTER), down.shape
-            written = []
+            sd = ckpt.layer(i).sub(f"layers.{i}.mlp.")
+            # Each checkpoint tensor is read only when a file that needs it is missing (gate_up ~2/3 of the layer).
+            if {"experts_gate_packed", "experts_up_packed"} & set(missing):
+                gate_up = sd["experts.gate_up_proj"]  # [E, 2I, H]
+                assert tuple(gate_up.shape) == (EXPERTS, 2 * INTER, HIDDEN), gate_up.shape
+            if "experts_down" in missing:
+                down = sd["experts.down_proj"]  # [E, H, I]
+                assert tuple(down.shape) == (EXPERTS, HIDDEN, INTER), down.shape
             # bfp4 gate / up and down (bfp4-gate-up reuses the gate / up files and the bf8 down the model has)
-            specs = [
-                (lambda: packed_local_experts(gate_up[:, :INTER], nd, epd, HIDDEN, INTER), "experts_gate_packed"),
-                (lambda: packed_local_experts(gate_up[:, INTER:], nd, epd, HIDDEN, INTER), "experts_up_packed"),
-                (lambda: down.transpose(1, 2)[None], "experts_down"),
-            ]
-            for make, name in specs:
-                if write(make, expert_shard, out, name, bfp4):
-                    written.append(name)
-            del gate_up, down, sd
-            logger.info(f"layer {i}: wrote {written or 'nothing (all cached)'} in {time.time() - t0:.0f} s")
+            makers = {
+                "experts_gate_packed": lambda: packed_local_experts(gate_up[:, :INTER], nd, epd, HIDDEN, INTER),
+                "experts_up_packed": lambda: packed_local_experts(gate_up[:, INTER:], nd, epd, HIDDEN, INTER),
+                "experts_down": lambda: down.transpose(1, 2)[None],
+            }
+            written = [name for name in missing if write(makers[name], expert_shard, out, name, bfp4)]
+            gate_up = down = sd = None
+            logger.info(f"layer {i}: wrote {written} in {time.time() - t0:.0f} s")
     finally:
         ttnn.close_mesh_device(mesh)
 
