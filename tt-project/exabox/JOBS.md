@@ -5,7 +5,8 @@ do not edit by hand. Times are America/Los_Angeles. Every job is one whole node,
 
 The node: `--node auto` is the default and is right for every job whose files are under /data/smarton/fasth3/ (all of
 ours: every node mounts it). Name a node only to compare a number with an earlier job on that node. Our scoring
-jobs wait for our pending device jobs that ask for the same node (EXABOX.md, order among our own jobs).
+jobs wait for our pending device jobs that ask for the same node (EXABOX.md, order among our own jobs), and take
+bh-glx-120-a07u08 first while it is idle or runs a job of ours: it takes our CPU-only jobs and no device job.
 
 | job | node | partition | kind | start | end | state | purpose |
 |---|---|---|---|---|---|---|---|
@@ -133,11 +134,11 @@ jobs wait for our pending device jobs that ask for the same node (EXABOX.md, ord
 | 241735 | bh-glx-120-a09u08 | bh_wan_machines | device | 11-27 09:49:03 PST | 11-27 09:49:04 PST | FAILED rc=32 | t849 pre-check of bh-glx-120-a09u08, seconds, no device use: free hugepages, memory, chips that read all ones |
 | 241736 | bh-glx-120-a07u02 | bh_wan_machines | device | 11-27 10:18:29 PST | 11-27 10:30:11 PST | COMPLETED rc=0 | t832 low-res first steps, HyperFlow 8-step, 158 frames, Sol: default against k=2 and k=4 at 896x512, seeds 0 and 1 |
 | 241744 | bh-glx-120-a07u02 | bh_wan_machines | device | 11-27 10:30:11 PST | 11-27 10:35:39 PST | FAILED rc=6 | t847: device profile of the small H3 step kernels at 9216 rows (item 2 of #806) |
-| 241745 | bh-glx-120-a06u08 | bh_wan_machines | device | 11-27 10:27:11 PST | - | RUNNING exit=0:0 | t847: H3 stage-start timing, one arm repeated against arms alternating (follow-up of #789) |
+| 241745 | bh-glx-120-a06u08 | bh_wan_machines | device | 11-27 10:27:11 PST | 11-27 10:49:52 PST | FAILED rc=6 | t847: H3 stage-start timing, one arm repeated against arms alternating (follow-up of #789) |
 | 241746 | bh-glx-110-a08u14 | bh_110a_sc16 | device | 11-27 09:54:12 PST | 11-27 09:54:22 PST | FAILED rc=33 | t849 pre-check of bh-glx-110-a08u14, seconds, no device use: free hugepages, memory, chips that read all ones |
 | 241747 | bh-glx-110-c04u02 | bh_sc36_5 | device | 11-27 09:55:42 PST | 11-27 09:55:45 PST | FAILED rc=33 | t849 pre-check of bh-glx-110-c04u02, seconds, no device use: free hugepages, memory, chips that read all ones |
-| 241748 | bh-glx-120-a06u08 | bh_wan_machines | cpu | never started | - | submitted | t849 scoring 2 clips |
-| 241760 | bh-glx-120-a06u08 | bh_wan_machines | device | never started | - | PENDING exit=0:0 | t840 sparse ring call profile |
+| 241748 | bh-glx-120-a07u08 | bh_wan_machines | cpu | never started | - | PENDING exit=0:0 (moved from bh-glx-120-a06u08 while pending, by t849) | t849 scoring 2 clips |
+| 241760 | bh-glx-120-a06u08 | bh_wan_machines | device | 11-27 10:49:52 PST | - | RUNNING exit=0:0 | t840 sparse ring call profile |
 | 241778 | bh-glx-120-a07u02 | bh_wan_machines | device | 11-27 10:35:39 PST | - | RUNNING exit=0:0 | t832 low-res first steps, standard MiniMax H3 49 forwards, 158 frames, dense: default against k=24 at 896x512, seeds 0 and 1 |
 | 241787 | bh-glx-120-a07u08 | bh_wan_machines | cpu | 11-27 10:34:35 PST | 11-27 10:35:53 PST | COMPLETED rc=0 | t849 CPU-only check that the scoring environment loads on bh-glx-120-a07u08 (no device use) |
 | 241788 | bh-glx-120-a07u02 | bh_wan_machines | device | never started | - | PENDING exit=0:0 | t832 low-res first steps, 10Eros-Max 6 s Sol, 4 forwards: default against 2 and 3 low-res forwards at 896x512 and 3 at 672x384, seeds 0-4 |
