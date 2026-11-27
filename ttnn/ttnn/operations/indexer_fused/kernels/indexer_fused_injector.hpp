@@ -5,9 +5,9 @@
 // (consecutive rounds landing in one receiver CB: qr K-blocks, weight K-blocks, constants); round r is sent by sender
 // r % num_senders. A sender stages its m-th round of a class in its own slot m % depth of that class's CB (every
 // sender declares the receivers' CBs, so the landing address of class round c is the same slot c % depth there).
-// prefetch() issues the reads of every owned round whose staging slot is still unused, before any send, so the
-// shared operand is read from DRAM by all senders at once at the start; send() then sends the owned rounds in order
-// and refills each freed slot with the next owned round that stages in it.
+// prefetch() issues the reads of the first owned rounds (up to a limit, at most one per staging slot) before any
+// send, so the shared operand is read from DRAM by all senders at once at the start; send() then sends the owned
+// rounds in order and keeps every staging slot filled with the next owned rounds.
 #pragma once
 
 #include <cstdint>
@@ -23,17 +23,31 @@ struct RoundClass {
     uint32_t base;         // L1 base of the class CB (staging here, landing on the receivers)
     uint32_t depth;        // slots of the class CB
     uint32_t slot_bytes;
-    Read read;  // read(class round, L1 dst): issue the DRAM reads of one round (no barrier)
+    Read read;            // read(class round, L1 dst): issue the DRAM reads of one round (no barrier)
+    uint32_t issued = 0;  // owned rounds whose reads are issued (owned round m stages in slot m % depth)
+    uint32_t next_c = 0;  // class round after the last issued one
+
+    // Issue the reads of owned rounds [issued, n).
+    template <typename Mc>
+    FORCE_INLINE void issue_upto(const Mc& mc, uint32_t n) {
+        for (; next_c < count && issued < n; ++next_c) {
+            if (mc.should_send(first_round + next_c)) {
+                read(next_c, base + (issued % depth) * slot_bytes);
+                ++issued;
+            }
+        }
+    }
+
+    // Reads of the first min(limit, depth) owned rounds, before any send. Every send's read barrier also waits for
+    // these, so a class sent later should not prefetch more than the classes before it need.
+    template <typename Mc>
+    FORCE_INLINE void prefetch(const Mc& mc, uint32_t limit) {
+        issue_upto(mc, limit < depth ? limit : depth);
+    }
 
     template <typename Mc>
     FORCE_INLINE void prefetch(const Mc& mc) {
-        uint32_t m = 0;
-        for (uint32_t c = 0; c < count && m < depth; ++c) {
-            if (mc.should_send(first_round + c)) {
-                read(c, base + m * slot_bytes);
-                ++m;
-            }
-        }
+        prefetch(mc, depth);
     }
 
     template <typename Mc, typename Pipe>
@@ -43,18 +57,12 @@ struct RoundClass {
             if (!mc.should_send(first_round + c)) {
                 continue;
             }
-            const uint32_t src = base + (m % depth) * slot_bytes;
+            issue_upto(mc, m + 1);
             noc_async_read_barrier();
-            pipe.send(src, base + (c % depth) * slot_bytes, slot_bytes);
-            // The owned round depth rounds later stages in the slot just sent.
-            uint32_t ahead = 0;
-            for (uint32_t c2 = c + 1; c2 < count; ++c2) {
-                if (mc.should_send(first_round + c2) && ++ahead == depth) {
-                    read(c2, src);
-                    break;
-                }
-            }
+            pipe.send(base + (m % depth) * slot_bytes, base + (c % depth) * slot_bytes, slot_bytes);
+            // The slot just sent is free again: keep every slot filled.
             ++m;
+            issue_upto(mc, m + depth);
         }
     }
 };
@@ -69,7 +77,7 @@ FORCE_INLINE RoundClass<Read> round_class(
     uint32_t tile_bytes,
     Read read) {
     cb_reserve_back(cb, depth * slot_tiles);
-    return RoundClass<Read>{first_round, count, get_write_ptr(cb), depth, slot_tiles * tile_bytes, read};
+    return RoundClass<Read>{first_round, count, get_write_ptr(cb), depth, slot_tiles * tile_bytes, read, 0, 0};
 }
 
 }  // namespace indexer_fused

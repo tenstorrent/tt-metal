@@ -26,12 +26,13 @@ void kernel_main() {
     constexpr uint32_t Hw = get_compile_time_arg_val(4);
     constexpr uint32_t wk_tile_bytes = get_compile_time_arg_val(5);
     constexpr uint32_t wp_tile_bytes = get_compile_time_arg_val(6);
-    constexpr uint32_t depth = get_compile_time_arg_val(7);
+    constexpr uint32_t depth_wk = get_compile_time_arg_val(7);
     constexpr bool rope = get_compile_time_arg_val(8) != 0;
     constexpr uint32_t cb_rot = get_compile_time_arg_val(9);
     constexpr uint32_t cb_trans = get_compile_time_arg_val(10);
     constexpr uint32_t rope_tile_bytes = get_compile_time_arg_val(11);
-    constexpr auto wk_args = TensorAccessorArgs<12>();
+    constexpr uint32_t depth_wp = get_compile_time_arg_val(12);
+    constexpr auto wk_args = TensorAccessorArgs<13>();
     constexpr auto wp_args = TensorAccessorArgs<wk_args.next_compile_time_args_offset()>();
     [[maybe_unused]] constexpr auto rot_args = TensorAccessorArgs<wp_args.next_compile_time_args_offset()>();
     [[maybe_unused]] constexpr auto trans_args = TensorAccessorArgs<rot_args.next_compile_time_args_offset()>();
@@ -53,18 +54,18 @@ void kernel_main() {
         };
     };
     auto wk_blocks = indexer_fused::round_class(
-        0, num_k_blocks, cb_wk_block, depth, kb_a * 4, wk_tile_bytes, weight_read(wk, kb_a * 4, wk_tile_bytes));
+        0, num_k_blocks, cb_wk_block, depth_wk, kb_a * 4, wk_tile_bytes, weight_read(wk, kb_a * 4, wk_tile_bytes));
     auto wp_blocks = indexer_fused::round_class(
         num_k_blocks,
         num_k_blocks,
         cb_wp_block,
-        depth,
+        depth_wp,
         kb_a * Hw,
         wp_tile_bytes,
         weight_read(wp, kb_a * Hw, wp_tile_bytes));
     if constexpr (!rope) {
         wk_blocks.prefetch(mc);
-        wp_blocks.prefetch(mc);
+        wp_blocks.prefetch(mc, depth_wk);
         {
             DeviceZoneScopedN("inj_wk");
             wk_blocks.send(mc, pipe);
@@ -85,7 +86,7 @@ void kernel_main() {
                 noc_async_read_tile(0, trans, dst);
             });
         wk_blocks.prefetch(mc);
-        wp_blocks.prefetch(mc);
+        wp_blocks.prefetch(mc, depth_wk);
         rot_round.prefetch(mc);
         trans_round.prefetch(mc);
         {

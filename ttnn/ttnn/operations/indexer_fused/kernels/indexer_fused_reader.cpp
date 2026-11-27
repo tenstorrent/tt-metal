@@ -8,7 +8,6 @@
 //           weights_proj K-blocks by multicast
 //   fin-k rows: gamma, beta, the 1/128 reduce scaler; rope_hadamard: the rows' cos / sin table rows (on-device
 //               positions) and the multicast rotation + trans_matrix (received by every cell, kept by fin-k cells)
-//   landing: per (part, direction), wait for every expected fabric arrival, re-arm the counter, push the credit
 // An idle cell (no rows) only acknowledges the multicast rounds.
 #include <cstdint>
 
@@ -35,26 +34,25 @@ void kernel_main() {
     constexpr uint32_t cb_gamma = get_compile_time_arg_val(4);
     constexpr uint32_t cb_beta = get_compile_time_arg_val(5);
     constexpr uint32_t cb_reduce_scaler = get_compile_time_arg_val(6);
-    constexpr uint32_t cb_land_first = get_compile_time_arg_val(7);  // k_fwd, k_bwd, w_fwd, w_bwd consecutive
-    constexpr uint32_t R = get_compile_time_arg_val(8);
-    constexpr uint32_t Kt_a = get_compile_time_arg_val(9);
-    constexpr uint32_t kb_a = get_compile_time_arg_val(10);
-    constexpr uint32_t Hw = get_compile_time_arg_val(11);
-    constexpr uint32_t S_t = get_compile_time_arg_val(12);
-    constexpr uint32_t Rb = get_compile_time_arg_val(13);
-    constexpr uint32_t G = get_compile_time_arg_val(14);
-    constexpr uint32_t ring = get_compile_time_arg_val(15);
-    constexpr uint32_t sp = get_compile_time_arg_val(16);
-    constexpr uint32_t S = get_compile_time_arg_val(17);
-    constexpr uint32_t hidden_tile_bytes = get_compile_time_arg_val(18);
-    constexpr uint32_t affine_tile_bytes = get_compile_time_arg_val(19);
-    constexpr uint32_t pos_page_bytes = get_compile_time_arg_val(20);
-    constexpr bool rope = get_compile_time_arg_val(21) != 0;
-    constexpr uint32_t cb_rope_cs = get_compile_time_arg_val(22);
-    constexpr uint32_t cb_rot = get_compile_time_arg_val(23);
-    constexpr uint32_t cb_trans = get_compile_time_arg_val(24);
-    constexpr uint32_t rope_tile_bytes = get_compile_time_arg_val(25);
-    constexpr auto hidden_args = TensorAccessorArgs<26>();
+    constexpr uint32_t R = get_compile_time_arg_val(7);
+    constexpr uint32_t Kt_a = get_compile_time_arg_val(8);
+    constexpr uint32_t kb_a = get_compile_time_arg_val(9);
+    constexpr uint32_t Hw = get_compile_time_arg_val(10);
+    constexpr uint32_t S_t = get_compile_time_arg_val(11);
+    constexpr uint32_t Rb = get_compile_time_arg_val(12);
+    constexpr uint32_t G = get_compile_time_arg_val(13);
+    constexpr uint32_t ring = get_compile_time_arg_val(14);
+    constexpr uint32_t sp = get_compile_time_arg_val(15);
+    constexpr uint32_t S = get_compile_time_arg_val(16);
+    constexpr uint32_t hidden_tile_bytes = get_compile_time_arg_val(17);
+    constexpr uint32_t affine_tile_bytes = get_compile_time_arg_val(18);
+    constexpr uint32_t pos_page_bytes = get_compile_time_arg_val(19);
+    constexpr bool rope = get_compile_time_arg_val(20) != 0;
+    constexpr uint32_t cb_rope_cs = get_compile_time_arg_val(21);
+    constexpr uint32_t cb_rot = get_compile_time_arg_val(22);
+    constexpr uint32_t cb_trans = get_compile_time_arg_val(23);
+    constexpr uint32_t rope_tile_bytes = get_compile_time_arg_val(24);
+    constexpr auto hidden_args = TensorAccessorArgs<25>();
     constexpr auto gamma_args = TensorAccessorArgs<hidden_args.next_compile_time_args_offset()>();
     constexpr auto beta_args = TensorAccessorArgs<gamma_args.next_compile_time_args_offset()>();
     constexpr auto pos_args = TensorAccessorArgs<beta_args.next_compile_time_args_offset()>();
@@ -73,12 +71,6 @@ void kernel_main() {
     const uint32_t kv_addr = get_common_arg_val<uint32_t>(a++);
     const uint32_t p = get_common_arg_val<uint32_t>(a++);
     const uint32_t s = get_common_arg_val<uint32_t>(a++);
-    uint32_t arrive_addr[2][2];
-    for (uint32_t part = 0; part < 2; ++part) {
-        for (uint32_t dir = 0; dir < 2; ++dir) {
-            arrive_addr[part][dir] = get_common_arg_val<uint32_t>(a++);
-        }
-    }
     [[maybe_unused]] const uint32_t cos_addr = get_common_arg_val<uint32_t>(a++);
     [[maybe_unused]] const uint32_t sin_addr = get_common_arg_val<uint32_t>(a++);
     const uint32_t r0 = get_arg_val<uint32_t>(0);
@@ -193,27 +185,6 @@ void kernel_main() {
         cb_push_back(cb_beta, 4);
         if constexpr (rope) {
             cb_push_back(cb_rope_cs, 4 * fin_k);
-        }
-    }
-
-    DeviceZoneScopedN("a_land");
-    // Landing credits, in the order compute consumes them: k FWD, k BWD, w FWD, w BWD.
-    const Expected exp = expected_arrivals(geo, r0, rows);
-    for (uint32_t part = 0; part < 2; ++part) {
-        const uint32_t entry_tiles = part == PART_K ? 4 : Hw;
-        for (uint32_t dir = 0; dir < 2; ++dir) {
-            const uint32_t n = exp.n[part][dir];
-            if (n == 0) {
-                continue;
-            }
-            const uint32_t cb = cb_land_first + 2 * part + dir;
-            volatile tt_l1_ptr uint32_t* arrived =
-                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(arrive_addr[part][dir]);
-            noc_semaphore_wait_min(arrived, n);
-            noc_semaphore_inc(get_noc_addr(arrive_addr[part][dir]), 0u - n);
-            noc_async_atomic_barrier();
-            cb_reserve_back(cb, R * entry_tiles);
-            cb_push_back(cb, R * entry_tiles);
         }
     }
 }

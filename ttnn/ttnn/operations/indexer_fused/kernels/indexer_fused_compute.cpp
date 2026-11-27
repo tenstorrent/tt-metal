@@ -6,7 +6,9 @@
 //   kw_send(k)      k START rows -> cb_kw_send (exchange dtype)
 //   kw_partial(w)   re-pushed band @ weights_proj -> cb_w_partial (R x Hw fp32)
 //   kw_send(w)      w START rows
-//   combine(k)      RELAY rows FWD then BWD: partial + arrival -> cb_kw_send; FIN rows: partial + arrivals ->
+//   relay(k)        RELAY rows FWD then BWD: partial + arrival -> cb_kw_send (early_k_relay: right after the k
+//                   STARTs, before the w partial, so the chain does not wait behind it)
+//   combine(k)      FIN rows: partial + arrivals ->
 //                   cb_k_sum (fp32), then the key LayerNorm -> cb_k_cache (bf8); rope_hadamard: LayerNorm ->
 //                   cb_k_norm (fp32), RoPE at the rows' positions + rotation (indexer_fused_rope.hpp) -> cb_k_cache
 //   combine(w)      RELAY rows FWD then BWD; FIN rows -> cb_weights_out (bf16)
@@ -68,6 +70,7 @@ constexpr uint32_t cb_trans = get_compile_time_arg_val(28);
 constexpr uint32_t cb_rot_ext = get_compile_time_arg_val(29);
 constexpr uint32_t cb_rope_in = get_compile_time_arg_val(30);
 constexpr uint32_t cb_k_norm = get_compile_time_arg_val(31);
+constexpr bool early_k_relay = get_compile_time_arg_val(32) != 0;
 constexpr uint32_t num_k_blocks = Kt_a / kb_a;
 
 using ckl::Dst;
@@ -223,20 +226,7 @@ void kernel_main() {
             copy_entry<cb_k_partial, cb_kw_send>(kpart, send, i * 4, 4);
         }
     }
-    // ---- w partial (fills the wait for the k arrivals), w STARTs ----
-    {
-        DeviceZoneScopedN("a_wmm");
-        kw_partial(band, wp, wpart, Hw, cb_w_partial);
-    }
-    for (uint32_t i = 0; i < rows; ++i) {
-        if (role_of(geo, PART_W, r0 + i).kind == START) {
-            copy_entry<cb_w_partial, cb_kw_send>(wpart, send, i * Hw, Hw);
-        }
-    }
-
-    // ---- k relays (FWD, then BWD) ----
-    DeviceZoneScopedN("a_comb");
-    {
+    auto k_relays = [&]() {
         DeviceZoneScopedN("a_krel");
         for (uint32_t dir = 0; dir < 2; ++dir) {
             for (uint32_t i = 0; i < rows; ++i) {
@@ -252,6 +242,23 @@ void kernel_main() {
                 }
             }
         }
+    };
+    if constexpr (early_k_relay) {
+        k_relays();
+    }
+    // ---- w partial, w STARTs ----
+    {
+        DeviceZoneScopedN("a_wmm");
+        kw_partial(band, wp, wpart, Hw, cb_w_partial);
+    }
+    for (uint32_t i = 0; i < rows; ++i) {
+        if (role_of(geo, PART_W, r0 + i).kind == START) {
+            copy_entry<cb_w_partial, cb_kw_send>(wpart, send, i * Hw, Hw);
+        }
+    }
+    DeviceZoneScopedN("a_comb");
+    if constexpr (!early_k_relay) {
+        k_relays();
     }
     // ---- k FIN rows: complete fp32 sum, then the key LayerNorm over the whole fin block ----
     {
@@ -267,6 +274,7 @@ void kernel_main() {
             ++n_fin;
         }
         if (n_fin > 0) {
+            DeviceZoneScopedN("a_ln");
             const auto grid = ckl::IterationShape::grid(n_fin, 4);
             // mean
             ckl::reduce<

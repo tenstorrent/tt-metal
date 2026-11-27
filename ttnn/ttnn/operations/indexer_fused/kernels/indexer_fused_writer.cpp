@@ -4,6 +4,8 @@
 // A-cell writer (BRISC / NoC1).
 //   posts     every chain entry compute packs into cb_kw_send: one atomic inc on this cell's mailbox slot of the
 //             port serving its (direction, link); the port pulls the entry itself
+//   landing   per (part, direction): once every expected fabric arrival has landed, re-arm the counter and push the
+//             landing credit (the reader is busy with the multicast rounds while the first arrivals land)
 //   cache     fin-k rows inside [kv_actual_global, ceil32(valid_global)): 4 bf8 tiles each, at the stripe's local
 //             row of slot * num_layers + layer_idx (rows outside the window are consumed, not written)
 //   weights   fin-w rows: Hw bf16 tiles each at TP-rank-local row m - p * Rb
@@ -35,7 +37,9 @@ void kernel_main() {
     constexpr uint32_t T_local_tiles = get_compile_time_arg_val(16);
     constexpr uint32_t mailbox_slot_bytes = get_compile_time_arg_val(17);
     constexpr uint32_t meta_stride = get_compile_time_arg_val(18);
-    constexpr auto cache_args = TensorAccessorArgs<19>();
+    constexpr uint32_t cb_land_first = get_compile_time_arg_val(19);  // k_fwd, k_bwd, w_fwd, w_bwd consecutive
+    constexpr bool early_k_relay = get_compile_time_arg_val(20) != 0;
+    constexpr auto cache_args = TensorAccessorArgs<21>();
     constexpr auto weights_args = TensorAccessorArgs<cache_args.next_compile_time_args_offset()>();
     constexpr auto pos_args = TensorAccessorArgs<weights_args.next_compile_time_args_offset()>();
     constexpr uint32_t CG = sp * S;
@@ -53,6 +57,12 @@ void kernel_main() {
     const uint32_t p = get_common_arg_val<uint32_t>(a++);
     const uint32_t s = get_common_arg_val<uint32_t>(a++);
     const uint32_t mailbox_addr = get_common_arg_val<uint32_t>(a++);
+    uint32_t arrive_addr[2][2];
+    for (uint32_t part = 0; part < 2; ++part) {
+        for (uint32_t dir = 0; dir < 2; ++dir) {
+            arrive_addr[part][dir] = get_common_arg_val<uint32_t>(a++);
+        }
+    }
     const uint32_t ports_idx = a;  // (x, y) of port 2 * link + dir
     // cb_k_cache / cb_weights_out hold every fin row of the call, so a popped page is never rewritten before the
     // single write barrier at the end.
@@ -78,58 +88,75 @@ void kernel_main() {
     const uint32_t valid = word(2);
     const Geometry geo{G, p, S_t, Rb, ring != 0, rotation_tiles(kv, S, sp, s)};
 
-    // Entries in send order; w relays are posted after the cache rows (compute produces them in that order).
-    uint32_t e_part[MAX_ENTRIES], e_kind[MAX_ENTRIES], e_dir[MAX_ENTRIES], e_end[MAX_ENTRIES];
+    // Entries in send order.
+    uint32_t e_dir[MAX_ENTRIES], e_end[MAX_ENTRIES];
     uint32_t n_entries = 0;
     for_each_send(
-        geo, r0, rows, Hw, [&](uint32_t part, uint32_t, uint32_t kind, uint32_t dir, uint32_t n, uint32_t off) {
-            e_part[n_entries] = part;
-            e_kind[n_entries] = kind;
+        geo, r0, rows, Hw, early_k_relay, [&](uint32_t, uint32_t, uint32_t, uint32_t dir, uint32_t n, uint32_t off) {
             e_dir[n_entries] = dir;
             e_end[n_entries] = off + n;
             ++n_entries;
         });
     const uint32_t link = cell % L;
     const uint32_t mailbox_slot = mailbox_addr + (cell / L) * mailbox_slot_bytes;
-    uint32_t posted = 0;
-    auto post_until = [&](bool include_w_relays) {
-        for (; posted < n_entries; ++posted) {
-            if (!include_w_relays && e_part[posted] == PART_W && e_kind[posted] == RELAY) {
-                return;
-            }
-            cb_wait_front(cb_kw_send, e_end[posted]);
+    const Expected exp = expected_arrivals(geo, r0, rows);
+    uint32_t fin_rows[R];
+    uint32_t n_fin = 0;
+    for (uint32_t i = 0; i < rows; ++i) {
+        if (role_of(geo, PART_K, r0 + i).kind == FIN) {
+            fin_rows[n_fin++] = r0 + i;
+        }
+    }
+    const auto cache = TensorAccessor(cache_args, cache_addr, cache_tile_bytes);
+    const uint32_t write_end = (valid + 31) / 32 * 32;
+    const uint32_t batch = slot * num_layers + layer_idx;
+
+    DeviceZoneScopedN("a_wr");
+    // Whichever is ready first: the next entry's post (send order), a landing class whose arrivals are all in, the
+    // next cache row. Never blocks on one while another could proceed.
+    uint32_t posted = 0, cached = 0;
+    uint32_t land_pending = 0;
+    for (uint32_t c = 0; c < 4; ++c) {
+        land_pending |= exp.n[c >> 1][c & 1] > 0 ? 1u << c : 0;
+    }
+    while (posted < n_entries || land_pending != 0 || cached < n_fin) {
+        if (posted < n_entries && cb_pages_available_at_front(cb_kw_send, e_end[posted])) {
             const uint32_t port = 2 * link + e_dir[posted];
             const uint32_t px = get_common_arg_val<uint32_t>(ports_idx + 2 * port);
             const uint32_t py = get_common_arg_val<uint32_t>(ports_idx + 2 * port + 1);
             noc_semaphore_inc(get_noc_addr(px, py, mailbox_slot), 1);
+            ++posted;
         }
-    };
-    DeviceZoneScopedN("a_wr");
-    post_until(false);
-
-    // Cache rows of this cell's fin-k rows.
-    const auto cache = TensorAccessor(cache_args, cache_addr, cache_tile_bytes);
-    const uint32_t write_end = (valid + 31) / 32 * 32;
-    const uint32_t batch = slot * num_layers + layer_idx;
-    for (uint32_t i = 0; i < rows; ++i) {
-        const uint32_t m = r0 + i;
-        if (role_of(geo, PART_K, m).kind != FIN) {
-            continue;
-        }
-        cb_wait_front(cb_k_cache, 4);
-        const uint32_t pos = row_position(kv, S, sp, s, m);
-        if (pos >= kv && pos < write_end) {
-            const uint32_t local_row = (pos / CG) * w + pos % w;
-            const uint32_t page = (batch * T_local_tiles + local_row / 32) * 4;
-            const uint32_t src = get_read_ptr(cb_k_cache);
-            for (uint32_t j = 0; j < 4; ++j) {
-                noc_async_write_tile(page + j, cache, src + j * cache_tile_bytes);
+        if (land_pending != 0) {
+            invalidate_l1_cache();
+            for (uint32_t c = 0; c < 4; ++c) {
+                const uint32_t part = c >> 1, dir = c & 1, n = exp.n[part][dir];
+                if (!(land_pending & (1u << c)) ||
+                    *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(arrive_addr[part][dir]) < n) {
+                    continue;
+                }
+                noc_semaphore_inc(get_noc_addr(arrive_addr[part][dir]), 0u - n);
+                const uint32_t cb = cb_land_first + c;
+                const uint32_t tiles = R * (part == PART_K ? 4 : Hw);
+                cb_reserve_back(cb, tiles);
+                cb_push_back(cb, tiles);
+                land_pending &= ~(1u << c);
             }
         }
-        cb_pop_front(cb_k_cache, 4);
+        if (cached < n_fin && cb_pages_available_at_front(cb_k_cache, 4)) {
+            const uint32_t pos = row_position(kv, S, sp, s, fin_rows[cached]);
+            if (pos >= kv && pos < write_end) {
+                const uint32_t local_row = (pos / CG) * w + pos % w;
+                const uint32_t page = (batch * T_local_tiles + local_row / 32) * 4;
+                const uint32_t src = get_read_ptr(cb_k_cache);
+                for (uint32_t j = 0; j < 4; ++j) {
+                    noc_async_write_tile(page + j, cache, src + j * cache_tile_bytes);
+                }
+            }
+            cb_pop_front(cb_k_cache, 4);
+            ++cached;
+        }
     }
-
-    post_until(true);
 
     const auto weights = TensorAccessor(weights_args, weights_addr, weights_tile_bytes);
     for (uint32_t i = 0; i < rows; ++i) {

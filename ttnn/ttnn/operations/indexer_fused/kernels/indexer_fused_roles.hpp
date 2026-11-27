@@ -78,16 +78,21 @@ inline Role role_of(const Geometry& g, uint32_t part, uint32_t m) {
 }
 
 // Send order of one A core's entries (the order compute packs them into cb_kw_send and the writer posts them):
-// k STARTs, w STARTs, k RELAYs FWD, k RELAYs BWD, w RELAYs FWD, w RELAYs BWD; rows ascending within each class.
-// Relays run FWD before BWD on every chip so no two chips can wait on each other's opposite direction.
+// k STARTs, w STARTs, k RELAYs FWD, k RELAYs BWD, w RELAYs FWD, w RELAYs BWD; with early_k_relay the k RELAYs move
+// ahead of the w STARTs (compute relays k before its w partial). Rows ascending within each class. Relays run FWD
+// before BWD on every chip so no two chips can wait on each other's opposite direction.
 // f(part, row_local, kind, dir, entry_tiles, offset_tiles) is called once per entry, in that order.
 template <typename F>
-inline uint32_t for_each_send(const Geometry& g, uint32_t r0, uint32_t rows, uint32_t Hw, F&& f) {
+inline uint32_t for_each_send(const Geometry& g, uint32_t r0, uint32_t rows, uint32_t Hw, bool early_k_relay, F&& f) {
+    // class = part | kind << 1 | dir << 2
+    constexpr uint32_t late[6] = {0, 1, 2, 6, 3, 7};
+    constexpr uint32_t early[6] = {0, 2, 6, 1, 3, 7};
+    const uint32_t* order = early_k_relay ? early : late;
     uint32_t off = 0;
-    for (uint32_t cls = 0; cls < 6; ++cls) {
-        const uint32_t part = (cls == 1 || cls >= 4) ? PART_W : PART_K;
-        const uint32_t kind = cls < 2 ? START : RELAY;
-        const uint32_t dir = (cls == 3 || cls == 5) ? BWD : FWD;
+    for (uint32_t c = 0; c < 6; ++c) {
+        const uint32_t part = order[c] & 1;
+        const uint32_t kind = (order[c] >> 1) & 1 ? RELAY : START;
+        const uint32_t dir = order[c] >> 2;
         const uint32_t ntiles = part == PART_K ? 4 : Hw;
         for (uint32_t i = 0; i < rows; ++i) {
             const Role r = role_of(g, part, r0 + i);

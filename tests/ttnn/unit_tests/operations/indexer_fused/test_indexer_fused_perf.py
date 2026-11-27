@@ -5,8 +5,17 @@
 4 with 2 links: Kimi K3.1 NoPE = PERF FOCUS, GLM-5.3 rope_hadamard, and GLM dims under NoPE as the rope reference)
 called a few times after a warm-up, for per-zone device timings."""
 
+import os
+
 import pytest
 import ttnn
+
+from eval import ccl_perf
+
+ABLATION = os.environ.get("IF_PERF_ABLATION")
+if ABLATION:
+    for _k, _v in ccl_perf.PROFILER_ENV.items():  # before the mesh opens
+        os.environ.setdefault(_k, _v)
 
 from ttnn.operations.indexer_fused import indexer_fused
 from eval.golden_tests.indexer_fused.helpers import IndexerCase
@@ -35,3 +44,50 @@ def test_perf_focus_calls(mesh_device, tp_axis, model, variant):
     for _ in range(4):
         case.call()
     ttnn.synchronize_device(mesh_device)
+
+
+@pytest.mark.skipif(not RING, reason="no ring stand-in on this cluster")
+@pytest.mark.parametrize(
+    "device_params", [{**FABRIC_PARAMS, "trace_region_size": 1 << 20}], indirect=True, ids=["fabric"]
+)
+@pytest.mark.parametrize("mesh_device,tp_axis", RING, indirect=["mesh_device"])
+def test_perf_focus_synced(mesh_device, tp_axis):
+    """Kimi PERF FOCUS as eval/ccl_perf.py runs it (spin op, then traced calls): chips start together, so cross-chip
+    zone timings of the exchange are meaningful."""
+    case = IndexerCase(
+        _inputs(640, KIMI),
+        mesh_device=mesh_device,
+        extras={"seed": 1},
+        op=indexer_fused,
+        **_axes(1 - tp_axis, ttnn.Topology.Ring, 2, False, "nope"),
+    )
+    spin = ccl_perf.spin_op(mesh_device)
+    spin()
+    case.call()
+    ttnn.synchronize_device(mesh_device)
+    tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+    spin()
+    for _ in range(5):
+        case.call()
+    ttnn.end_trace_capture(mesh_device, tid, cq_id=0)
+    ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)
+    ttnn.release_trace(mesh_device, tid)
+    ttnn.synchronize_device(mesh_device)
+
+
+@pytest.mark.skipif(not RING or not ABLATION, reason="ablation timing only (IF_PERF_ABLATION=<label>)")
+@pytest.mark.parametrize(
+    "device_params", [{**FABRIC_PARAMS, "trace_region_size": ccl_perf.TRACE_REGION_SIZE}], indirect=True, ids=["fabric"]
+)
+@pytest.mark.parametrize("mesh_device,tp_axis", RING, indirect=["mesh_device"])
+def test_perf_focus_ablation(mesh_device, tp_axis):
+    """The eval/ccl_perf.py protocol on the Kimi PERF FOCUS case without the golden check, for stubbed-payload
+    ablations of the kernels (wrong output by design)."""
+    case = IndexerCase(
+        _inputs(640, KIMI),
+        mesh_device=mesh_device,
+        extras={"seed": 1},
+        op=indexer_fused,
+        **_axes(1 - tp_axis, ttnn.Topology.Ring, 2, False, "nope"),
+    )
+    ccl_perf.run(mesh_device, case.call, experiments=5, out_path=None, label=ABLATION)

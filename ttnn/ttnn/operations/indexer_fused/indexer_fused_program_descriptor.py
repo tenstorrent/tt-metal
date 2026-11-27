@@ -29,7 +29,12 @@ KB_Q_MAX = 8  # q_k block (tiles); the largest divisor of Kt_q <= this
 KB_A_MAX = 14  # hs_k block (tiles); the largest divisor of Kt_a <= this
 DEPTH_Q = 2  # cb_qr_block depth (K-blocks)
 DEPTH_WQB = 1  # cb_wqb_block depth (K-blocks) when the Q writer streams wq_b (WQB_ON_WRITER); 1 measured best
-DEPTH_A = 2  # cb_wk_block / cb_wp_block depth (K-blocks)
+DEPTH_A = 2  # cb_wk_block depth (K-blocks); cb_wp_block's floor
+# Exchange overlap (Refinement 3): a k RELAY cell relays its k entry right after its k partial, before the w partial,
+# instead of after it; cb_wp_block then deepens to up to DEPTH_WP_MAX K-blocks (as L1 allows) so the multicast of
+# weights_proj streams on while a relay cell waits for its k arrival.
+EARLY_K_RELAY = True
+DEPTH_WP_MAX = 4
 DEPTH_PORT = 8  # cb_port_stage / cb_port_desc depth (entries)
 # Shared-operand multicasts (Refinement 2, Kimi S640 perf case, fastest chip). Each multicast and its sender's DRAM
 # reads run on NoC1, off the NoC0 links that carry the receivers' own DRAM reads (wq_b into the Q cores, hidden into
@@ -192,7 +197,7 @@ def _a_cbs(plan, dtypes):
     cbs = [
         (CB_HIDDEN_BAND, dtypes["act"], R * plan.Kt_a, None),
         (CB_WK_BLOCK, dtypes["weight"], DEPTH_A * plan.kb_a * 4, None),
-        (CB_WP_BLOCK, dtypes["wp"], DEPTH_A * plan.kb_a * Hw, None),
+        (CB_WP_BLOCK, dtypes["wp"], plan.depth_wp * plan.kb_a * Hw, None),
         (CB_META, ttnn.uint32, 1, META_STRIDE),
         (CB_GAMMA, dtypes["affine"], 4, None),
         (CB_BETA, dtypes["affine"], 4, None),
@@ -300,6 +305,14 @@ class Plan:
         if not fits:
             raise ValueError(f"indexer_fused: the Q block (Rb={self.Rb}, C={self.C}) does not fit L1")
         self.kb_q, self.rope_rows = max(fits)
+        num_kb_a = self.Kt_a // self.kb_a
+        self.depth_wp = DEPTH_A
+        if EARLY_K_RELAY:
+            for d in range(max(DEPTH_A, min(DEPTH_WP_MAX, num_kb_a)), DEPTH_A, -1):
+                self.depth_wp = d
+                if _cb_bytes(_a_cbs(self, dtypes)) <= budget:
+                    break
+                self.depth_wp = DEPTH_A
         if _cb_bytes(_a_cbs(self, dtypes)) > budget:
             raise ValueError(f"indexer_fused: the A band (R={self.R}, Kt_a={self.Kt_a}) does not fit L1")
 
@@ -637,6 +650,7 @@ def create_mesh_program_descriptor(
                 CB_A_ROT,
                 CB_A_TRANS,
                 rope_tile,
+                plan.depth_wp,
             ]
             + _ta(wk)
             + _ta(wp)
@@ -662,7 +676,6 @@ def create_mesh_program_descriptor(
                 CB_GAMMA,
                 CB_BETA,
                 CB_REDUCE_SCALER,
-                CB_LAND_K_FWD,
                 R,
                 plan.Kt_a,
                 plan.kb_a,
@@ -685,7 +698,6 @@ def create_mesh_program_descriptor(
                 t,
                 s,
             ]
-            + arrive
             + [rope_addr["cos"], rope_addr["sin"]],
             runtime_args=a_rt,
             config=_dm(ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.NOC_0),
@@ -731,6 +743,7 @@ def create_mesh_program_descriptor(
                 CB_A_ROT_EXT,
                 CB_A_ROPE_IN,
                 CB_K_NORM,
+                int(EARLY_K_RELAY),
             ],
             common_runtime_args=[t],
             runtime_args=a_rt,
@@ -742,6 +755,7 @@ def create_mesh_program_descriptor(
             compile_time_args=[CB_KW_SEND, CB_K_CACHE, CB_WEIGHTS_OUT, CB_META_WRITER, R, Hw]
             + geo_ct
             + [plan.L, tile(bf8), tile(bf16), pos_page, T_local_tiles, MAILBOX_SLOT_BYTES, META_STRIDE]
+            + [CB_LAND_K_FWD, int(EARLY_K_RELAY)]
             + _ta(cache)
             + _ta(w_out)
             + _ta(kv),
@@ -757,6 +771,7 @@ def create_mesh_program_descriptor(
                 s,
                 res.mailbox_addr,
             ]
+            + arrive
             + port_coords,
             runtime_args=w_rt,
             config=_dm(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.NOC_1),
@@ -805,6 +820,7 @@ def create_mesh_program_descriptor(
             compile_time_args=[CB_PORT_STAGE, CB_PORT_DESC, CB_PORT_META, R, Hw]
             + geo_ct
             + [plan.L, xch.x_tile, plan.slot_tiles, pos_page, MAILBOX_SLOT_BYTES, META_STRIDE, DEPTH_PORT]
+            + [int(EARLY_K_RELAY)]
             + _ta(kv),
             common_runtime_args=[kv.buffer_address(), t, s, res.mailbox_addr, xch.send_addr]
             + [xch.landing_addr(part, d) for part in (0, 1) for d in (FWD, BWD)]
@@ -857,6 +873,8 @@ def create_mesh_program_descriptor(
                 DEPTH_Q,
                 DEPTH_WQB,
                 DEPTH_A,
+                plan.depth_wp,
+                EARLY_K_RELAY,
                 DEPTH_PORT,
                 tuple((c.x, c.y) for c in plan.qr_senders),
                 tuple((c.x, c.y) for c in plan.kw_senders),

@@ -86,6 +86,7 @@ void kernel_main() {
             ++n;
         }
         cb_wait_front(cb_port_stage, n * slot_tiles);
+        DeviceZoneScopedN("p_pkt");
         uint32_t used = 0;
         for (; used < n && !done; ++used) {
             volatile tt_l1_ptr Desc* d =

@@ -44,7 +44,8 @@ void kernel_main() {
     constexpr uint32_t mailbox_slot_bytes = get_compile_time_arg_val(15);
     constexpr uint32_t meta_head_bytes = get_compile_time_arg_val(16);
     constexpr uint32_t depth = get_compile_time_arg_val(17);
-    constexpr auto pos_args = TensorAccessorArgs<18>();
+    constexpr bool early_k_relay = get_compile_time_arg_val(18) != 0;
+    constexpr auto pos_args = TensorAccessorArgs<19>();
     constexpr uint32_t max_entries = 2 * R;
 
     uint32_t a = 0;
@@ -98,7 +99,12 @@ void kernel_main() {
         const uint32_t r0 = c * R;
         const uint32_t rows = r0 >= S_t ? 0 : (S_t - r0 < R ? S_t - r0 : R);
         for_each_send(
-            geo, r0, rows, Hw, [&](uint32_t part, uint32_t i, uint32_t, uint32_t dir, uint32_t n, uint32_t o) {
+            geo,
+            r0,
+            rows,
+            Hw,
+            early_k_relay,
+            [&](uint32_t part, uint32_t i, uint32_t, uint32_t dir, uint32_t n, uint32_t o) {
                 if (dir != my_dir) {
                     return;
                 }
@@ -165,6 +171,7 @@ void kernel_main() {
                 break;
             }
         }
+        DeviceZoneScopedN("p_pull");
         noc_async_read_barrier();
         cb_push_back(cb_port_stage, batch * slot_tiles);
         cb_push_back(cb_port_desc, batch);
