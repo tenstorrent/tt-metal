@@ -16,6 +16,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <stdexcept>
 #include <random>
 #include <string>
@@ -23,6 +24,7 @@
 #include <vector>
 
 #include <fcntl.h>
+#include <sched.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -33,9 +35,56 @@
 
 namespace tt::jit_build::utils {
 
+namespace {
+thread_local bool low_priority_commands = false;
+
+// The CPUs low-priority commands may run on: the ones this process may use, minus one physical core (the first
+// allowed CPU and its sibling hardware threads). Low priority alone still lets a compiler run on the sibling of the
+// CPU the test thread is on, where the two share one core; keeping the compilers off one whole core leaves it free.
+// Everything, when the process has a single core.
+const cpu_set_t& low_priority_cpus() {
+    static const cpu_set_t cpus = [] {
+        cpu_set_t allowed;
+        CPU_ZERO(&allowed);
+        if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) {
+            return allowed;
+        }
+        int first = 0;
+        while (first < CPU_SETSIZE && !CPU_ISSET(first, &allowed)) {
+            first++;
+        }
+        cpu_set_t rest = allowed;
+        std::ifstream siblings(fmt::format("/sys/devices/system/cpu/cpu{}/topology/thread_siblings_list", first));
+        std::string list;
+        std::getline(siblings, list);  // "0-1" or "0,8"
+        std::replace(list.begin(), list.end(), ',', ' ');
+        std::istringstream ranges(list);
+        for (std::string range; ranges >> range;) {
+            const auto dash = range.find('-');
+            const int low = std::stoi(range.substr(0, dash));
+            const int high = dash == std::string::npos ? low : std::stoi(range.substr(dash + 1));
+            for (int cpu = low; cpu <= high && cpu < CPU_SETSIZE; cpu++) {
+                CPU_CLR(cpu, &rest);
+            }
+        }
+        CPU_CLR(first, &rest);
+        return CPU_COUNT(&rest) > 0 ? rest : allowed;
+    }();
+    return cpus;
+}
+}  // namespace
+
+LowPriorityCommands::LowPriorityCommands(bool on) : before_(low_priority_commands) { low_priority_commands = on; }
+LowPriorityCommands::~LowPriorityCommands() { low_priority_commands = before_; }
+bool LowPriorityCommands::active() { return low_priority_commands; }
+
 bool run_command(const std::string& cmd, const std::string& log_file, bool verbose) {
     TTZoneScopedD(JIT);
     TTZoneTextD(JIT, cmd.c_str(), cmd.length());
+    if (low_priority_commands && !verbose) {
+        // system() cannot lower the child's priority; exec_command() can, and appends to the log the same way.
+        return exec_command({"/bin/sh", "-c", cmd}, "", log_file);
+    }
     int ret;
     static std::mutex io_mutex;
 
@@ -220,8 +269,27 @@ bool exec_command(const std::vector<std::string>& args, const std::string& worki
     }
 
     pid_t pid = 0;
-    int spawn_ret =
-        posix_spawnp(&pid, argv[0], &file_actions, nullptr, const_cast<char* const*>(argv.data()), ::environ);
+    int spawn_ret = -1;
+    if (low_priority_commands) {
+        // Started through nice(1): posix_spawn cannot lower a child's priority itself (glibc accepts only the normal
+        // and real-time policies in spawn attributes), and a thread that lowers its own cannot raise it back.
+        std::vector<const char*> nice_argv = {"nice", "-n", "19"};
+        nice_argv.insert(nice_argv.end(), argv.begin(), argv.end());
+        // The child inherits this thread's CPUs, so the thread takes the restricted set for the spawn.
+        cpu_set_t before;
+        const bool restricted = sched_getaffinity(0, sizeof(before), &before) == 0 &&
+                                sched_setaffinity(0, sizeof(cpu_set_t), &low_priority_cpus()) == 0;
+        spawn_ret = posix_spawnp(
+            &pid, nice_argv[0], &file_actions, nullptr, const_cast<char* const*>(nice_argv.data()), ::environ);
+        if (restricted) {
+            sched_setaffinity(0, sizeof(before), &before);
+        }
+    }
+    if (spawn_ret != 0) {
+        // Normal priority, also when nice could not be started.
+        spawn_ret =
+            posix_spawnp(&pid, argv[0], &file_actions, nullptr, const_cast<char* const*>(argv.data()), ::environ);
+    }
 
     if (log_fd >= 0) {
         close(log_fd);

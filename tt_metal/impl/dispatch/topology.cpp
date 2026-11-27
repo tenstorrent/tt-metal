@@ -796,6 +796,11 @@ void DispatchTopology::create_cq_program(Device* device) {
 }
 
 void DispatchTopology::compile_cq_programs() {
+    if (descriptor_.metal_context().chip_access() == ChipAccess::None) {
+        // The dispatch kernels' builds are queued; nothing is laid out or written.
+        command_queue_compile_group_->queue_builds_all(/*force_slow_dispatch=*/true);
+        return;
+    }
     command_queue_compile_group_->compile_all(/*force_slow_dispatch=*/true);
 
     command_queue_compile_group_->finalize_offsets();

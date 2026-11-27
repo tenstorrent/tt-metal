@@ -10,6 +10,7 @@
 #include <functional>
 #include <future>
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -69,6 +70,21 @@ public:
     tt::ARCH get_arch() const { return arch_; }
     uint32_t get_max_dfbs() const { return max_dfbs_; };
     const tt::llrt::RunTimeOptions& get_rtoptions() const { return *rtoptions_; }
+    // The runtime options a build reads while it runs: live, or the values freeze() took.
+    struct BuildTimeOptions {
+        bool force_jit_compile = false;
+        bool build_map = false;
+        bool streaming_profiler = false;
+        bool log_commands = false;
+        bool watcher = false;
+        bool dump_commands = false;
+        bool profiler = false;
+    };
+    BuildTimeOptions build_time_options() const;
+    // Take the build-time option values now and drop the pointer to the runtime options, so that builds on this
+    // environment read nothing of the context it was made in. For a copy whose build states are already constructed
+    // (BuildEnvManager::frozen_build_env).
+    void freeze();
     const std::string& get_root_path() const { return root_; }
     const std::string& get_out_root_path() const { return out_root_; }
     const std::string& get_out_kernel_root_path() const { return out_kernel_root_; }
@@ -85,6 +101,7 @@ public:
 
 private:
     const tt::llrt::RunTimeOptions* rtoptions_{nullptr};
+    std::optional<BuildTimeOptions> frozen_options_;
 
     tt::ARCH arch_{tt::ARCH::Invalid};
     uint32_t max_dfbs_{};
@@ -233,6 +250,30 @@ void jit_build_once(size_t hash, const std::function<void()>& build_fn);
 // Like jit_build_once(), but returns false instead of occupying the caller while
 // another thread builds the same hash.
 bool jit_build_once_no_wait(size_t hash, const std::function<void()>& build_fn);
+
+// Queue a kernel build for a dry run (experimental/dry_run.hpp). It waits in a queue of its own and reaches an
+// executor worker through detail::async(), after the builds queued before it; one worker is left free of queued
+// builds. build_fn returns how many kernels it built. Nothing waits for it, and a failure is dropped: the program that
+// needs the kernel builds it again and reports the failure itself. owner is the build environment manager the build
+// reads from: it drops its builds before it is destroyed. At process exit the queue is dropped, not run.
+void queue_ahead_build(const void* owner, std::function<size_t()> build_fn);
+// Drop the owner's builds that have not started and wait for its running ones.
+void drop_ahead_builds_of(const void* owner);
+// True the first time it is asked about a kernel hash since the build cache was last cleared. Each test builds its
+// programs anew, so a dry pass meets the same kernel many times; it is queued once.
+bool first_ahead_build_of(size_t kernel_hash);
+// Wait for the queued builds; with drop_queued, the ones that have not started are dropped instead of run. The
+// waiting thread runs queued builds itself.
+// Returns how many kernels queued builds have built in this process.
+size_t wait_for_ahead_builds(bool drop_queued = false);
+// Whether a queued build has not finished yet.
+bool ahead_builds_pending();
+// Experiment: while held, queued builds are recorded but not started; releasing the hold, or a wait, starts them.
+void hold_ahead_builds(bool hold);
+// Diagnostic: note a kernel ("<name>/<hash>") whose build a dry run queued, and take the ones noted for the first
+// time since the last call.
+void note_queued_ahead_build(std::string kernel);
+std::vector<std::string> take_queued_ahead_builds();
 
 // Clear the JIT build cache so that subsequent jit_build_once() calls re-execute.
 void jit_build_cache_clear();

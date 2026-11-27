@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <memory>
 #include <tt-umd/types/core_coordinates.hpp>
 #include <cstdint>
 #include <filesystem>
@@ -36,6 +37,7 @@
 namespace tt::tt_metal {
 
 class JitBuildOptions;
+struct DeviceBuildEnv;
 namespace detail {
 class ProgramImpl;
 }  // namespace detail
@@ -511,6 +513,14 @@ public:
 
     virtual void set_build_options(JitBuildOptions& /*build_options*/) const {}
     virtual void generate_binaries(IDevice* device, JitBuildOptions& build_options) const = 0;
+    // The build of this kernel as a task that no longer reads `device`: what the build needs from the device is
+    // looked up now. Empty for a kernel type without one. With `owned`, a frozen copy of the device's build
+    // environment (BuildEnvManager::frozen_build_env), the task reads that copy and keeps it alive: a dry run
+    // (experimental/dry_run.hpp) runs such a task after the device has closed.
+    virtual std::function<void()> build_task(
+        IDevice* /*device*/, std::shared_ptr<const DeviceBuildEnv> /*owned*/ = nullptr) const {
+        return {};
+    }
     virtual void read_binaries(IDevice* device, const std::string& binary_root) = 0;
 
     void register_kernel_elf_paths_with_watcher(IDevice& device, const std::string& binary_root) const;
@@ -678,6 +688,8 @@ public:
 
     uint32_t get_kernel_processor_type(int index) const override;
     void generate_binaries(IDevice* device, JitBuildOptions& build_options) const override;
+    std::function<void()> build_task(
+        IDevice* device, std::shared_ptr<const DeviceBuildEnv> owned = nullptr) const override;
     void read_binaries(IDevice* device, const std::string& binary_root) override;
 
     bool configure(
@@ -721,6 +733,8 @@ public:
 
     uint32_t get_kernel_processor_type(int index) const override;
     void generate_binaries(IDevice* device, JitBuildOptions& build_options) const override;
+    std::function<void()> build_task(
+        IDevice* device, std::shared_ptr<const DeviceBuildEnv> owned = nullptr) const override;
     void read_binaries(IDevice* device, const std::string& binary_root) override;
 
     bool configure(
@@ -886,6 +900,8 @@ public:
     uint32_t get_kernel_processor_type(int index) const override;
     void set_build_options(JitBuildOptions& build_options) const override;
     void generate_binaries(IDevice* device, JitBuildOptions& build_options) const override;
+    std::function<void()> build_task(
+        IDevice* device, std::shared_ptr<const DeviceBuildEnv> owned = nullptr) const override;
     void read_binaries(IDevice* device, const std::string& binary_root) override;
 
     bool configure(

@@ -204,6 +204,8 @@ public:
 
     // Compiles all programs in the group
     void compile_all(bool force_slow_dispatch);
+    // ProgramImpl::queue_builds for every program of the group.
+    void queue_builds_all(bool force_slow_dispatch);
 
     // Finalize program offsets for all programs in the group
     void finalize_offsets();
@@ -290,6 +292,13 @@ public:
     /// objects on disk are reused unless the content hash of a source or header dependency changed (or
     /// TT_METAL_FORCE_JIT_COMPILE is set). A program is compiled once per build key; later calls return early.
     void compile(IDevice* device, bool force_slow_dispatch = false);
+    // In place of compile(), for a program that will not be launched (experimental/dry_run.hpp): the kernel builds are
+    // queued to run in the background, nothing waits for them, no binary is loaded and the program is not marked
+    // compiled. Does nothing for a program that is compiled. compile() itself knows nothing of dry runs: the callers
+    // that stand in for a launch in a dry run call this.
+    void queue_builds(IDevice* device, bool force_slow_dispatch = false);
+    // The routine both share: every kernel is validated and prepared the same way, then built and loaded, or queued.
+    void compile_or_queue_builds(IDevice* device, bool force_slow_dispatch, bool queue_only);
     void compile_and_allocate(IDevice* device, bool force_slow_dispatch);
     void invalidate_circular_buffer_allocation();
     void invalidate_dataflow_buffer_allocation();
@@ -1013,6 +1022,8 @@ private:
     std::vector<Semaphore> semaphores_;
 
     std::unordered_set<uint64_t> compiled_;
+    // Build keys a dry run has queued this program's kernel builds for (experimental/dry_run.hpp).
+    std::unordered_set<uint64_t> builds_queued_;
     bool local_circular_buffer_allocation_needed_{false};
     bool local_dataflow_buffer_allocation_needed_{false};
 

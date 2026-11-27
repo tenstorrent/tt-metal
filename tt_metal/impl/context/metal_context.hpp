@@ -6,11 +6,14 @@
 
 #include <tt_stl/indestructible.hpp>
 #include <atomic>
+#include <map>
+#include <string>
 #include <optional>
 #include <vector>
 #include <llrt/hal.hpp>  // Hal — full definition needed to call hal().get_*() via MetalContext
 #include <llrt/rtoptions.hpp>
 #include <impl/allocator/allocator_types.hpp>
+#include "impl/context/chip_access.hpp"
 #include "impl/device/firmware/firmware_initializer.hpp"
 #include <tt-umd/types/cluster_descriptor_types.hpp>
 #include "context_types.hpp"
@@ -179,8 +182,21 @@ public:
         uint8_t num_hw_cqs,
         const BankMapping& l1_bank_remap,
         size_t worker_l1_size,
-        bool minimal = false);
+        bool minimal = false,
+        bool dispatch_needs_fabric = false);
     void teardown();
+
+    // Ask how this context reaches its chips from its next initialize() on (chip_access.hpp). A request only: a
+    // context that is initialized keeps the access it has until it is initialized again. Not every request for None
+    // is granted, see decide_chip_access(). Asking for Live while devices opened without chip access are still open
+    // is fatal.
+    void request_chip_access(ChipAccess access);
+    // The same for the default context, which legacy callers create implicitly by their first use: a request made
+    // before it exists is kept for it, as with experimental::configure_mock_mode().
+    static void request_default_chip_access(ChipAccess access);
+    // How many initializations of this context asked for no chip access and kept it (Live), by reason. Each reason
+    // is also logged as a warning the first time.
+    const std::map<std::string, size_t>& chip_access_fallbacks() const { return chip_access_fallbacks_; }
 
     // Set fast dispatch mode and automatically reinitialize dispatch managers
     // This ensures dispatch/compute core allocations stay in sync with the mode
@@ -238,6 +254,8 @@ public:
     // Set when a Tensix BRISC is found with a halt record. Until the next init, halt checks throw at once and device
     // close skips dispatch teardown.
     bool l1_ecc_halt_detected() const { return l1_ecc_halt_detected_.load(std::memory_order_acquire); }
+    // How this context reaches its chips (chip_access.hpp). Set by initialize(), constant until the next one.
+    ChipAccess chip_access() const { return chip_access_.load(std::memory_order_acquire); }
     void set_l1_ecc_halt_detected(bool detected) { l1_ecc_halt_detected_.store(detected, std::memory_order_release); }
 
 private:
@@ -264,8 +282,16 @@ private:
     void init_context_descriptor(int num_hw_cqs, size_t l1_small_size, size_t trace_region_size, size_t worker_l1_size);
     void init_risc_fw_context_descriptor(int num_hw_cqs, size_t worker_l1_size);
 
+    // The requested chip access, or Live where this open needs the chip: with the watcher, the profiler or dprint,
+    // when it launches fabric routers, and on a mock or emulated cluster.
+    ChipAccess decide_chip_access(bool dispatch_needs_fabric) const;
+    bool devices_open() const;
+
     bool initialized_ = false;
     bool force_reinit_ = false;
+    std::atomic<ChipAccess> chip_access_{ChipAccess::Live};
+    ChipAccess chip_access_request_ = ChipAccess::Live;
+    mutable std::map<std::string, size_t> chip_access_fallbacks_;
 
     uint8_t num_hw_cqs_ = 0;
     BankMapping l1_bank_remap_;

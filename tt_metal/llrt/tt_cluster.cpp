@@ -418,7 +418,22 @@ void Cluster::apply_tdp_limit_override() {
     }
 }
 
-void Cluster::assert_risc_reset() { this->driver_->assert_risc_reset(); }
+void Cluster::chip_io(const char* what) const {
+    if (this->chip_io_enabled()) {
+        return;
+    }
+    // The first few get a backtrace in the log, so a missing gate in a caller can be found; the rest only count.
+    if (this->blocked_chip_io_.fetch_add(1, std::memory_order_acq_rel) < 40) {
+        TT_THROW("Chip access blocked at Cluster::{}: this cluster's chip I/O is switched off", what);
+    }
+    throw std::runtime_error(
+        std::string("Chip access blocked at Cluster::") + what + ": this cluster's chip I/O is switched off");
+}
+
+void Cluster::assert_risc_reset() {
+    this->chip_io("assert_risc_reset");
+    this->driver_->assert_risc_reset();
+}
 
 void Cluster::assign_mem_channels_to_devices(
     ChipId mmio_device_id, const std::unordered_set<ChipId>& controlled_device_ids) {
@@ -830,6 +845,7 @@ std::unordered_map<int, int> Cluster::get_worker_logical_to_virtual_y(ChipId chi
 }
 
 int Cluster::get_device_aiclk(const ChipId& chip_id) const {
+    this->chip_io("get_device_aiclk");
     // Functional ttsim (.so) clock queries are unreliable; RTL sim uses a directory path and
     // metal/umd unit tests expect a non-zero AICLK (see test_dram_kernels, watcher tests).
     if (this->target_type_ == TargetDevice::Simulator && rtoptions_.get_simulator_enabled() &&
@@ -840,6 +856,7 @@ int Cluster::get_device_aiclk(const ChipId& chip_id) const {
 }
 
 uint32_t Cluster::get_arc_timer_heartbeat(const ChipId& chip_id) const {
+    this->chip_io("get_arc_timer_heartbeat");
     auto* tt_device = driver_->get_chip(chip_id)->get_tt_device();
     if (!tt_device) {
         return 0;
@@ -872,12 +889,14 @@ std::optional<int> Cluster::get_physical_slot(ChipId chip) const {
 
 void Cluster::deassert_risc_reset_at_core(
     const tt_cxy_pair& core, const tt::umd::RiscType& soft_resets, bool staggered_start) const {
+    this->chip_io("deassert_risc_reset_at_core");
     const metal_SocDescriptor& soc_desc = this->get_soc_desc(core.chip);
     tt::umd::CoreCoord core_coord = soc_desc.get_coord_at(core, CoordSystem::TRANSLATED);
     this->driver_->deassert_risc_reset(core.chip, core_coord, soft_resets, staggered_start);
 }
 
 void Cluster::assert_risc_reset_at_core(const tt_cxy_pair& core, const tt::umd::RiscType& soft_resets) const {
+    this->chip_io("assert_risc_reset_at_core");
     const metal_SocDescriptor& soc_desc = this->get_soc_desc(core.chip);
     tt::umd::CoreCoord core_coord = soc_desc.get_coord_at(core, CoordSystem::TRANSLATED);
     this->driver_->assert_risc_reset(core.chip, core_coord, soft_resets);
@@ -890,6 +909,7 @@ void Cluster::write_dram_vec(
     int dram_view,
     uint64_t addr,
     std::optional<tt::umd::IoOrdering> ordering) const {
+    this->chip_io("write_dram_vec");
     const metal_SocDescriptor& desc_to_use = get_soc_desc(device_id);
     TT_FATAL(
         dram_view < desc_to_use.get_num_dram_views(),
@@ -904,6 +924,7 @@ void Cluster::write_dram_vec(
 }
 
 void Cluster::read_dram_vec(void* mem_ptr, uint32_t sz_in_bytes, ChipId device_id, int dram_view, uint64_t addr) const {
+    this->chip_io("read_dram_vec");
     const metal_SocDescriptor& desc_to_use = get_soc_desc(device_id);
     TT_FATAL(
         dram_view < desc_to_use.get_num_dram_views(),
@@ -951,6 +972,7 @@ void Cluster::write_core(
     tt_cxy_pair core,
     uint64_t addr,
     std::optional<tt::umd::IoOrdering> ordering) const {
+    this->chip_io("write_core");
     if (sz_in_bytes == 0) {
         return;  // nothing to write
     }
@@ -987,6 +1009,7 @@ void Cluster::write_core(
 }
 
 void Cluster::read_core(void* mem_ptr, uint32_t size_in_bytes, tt_cxy_pair core, uint64_t addr) const {
+    this->chip_io("read_core");
     const ChipId chip_id = core.chip;
     const metal_SocDescriptor& soc_desc = this->get_soc_desc(chip_id);
 
@@ -1015,6 +1038,7 @@ void Cluster::read_core(void* mem_ptr, uint32_t size_in_bytes, tt_cxy_pair core,
 }
 
 void Cluster::write_core_immediate(const void* mem_ptr, uint32_t sz_in_bytes, tt_cxy_pair core, uint64_t addr) const {
+    this->chip_io("write_core_immediate");
     const ChipId chip_id = core.chip;
     const metal_SocDescriptor& soc_desc = this->get_soc_desc(chip_id);
 
@@ -1051,11 +1075,13 @@ void Cluster::write_core_immediate(const void* mem_ptr, uint32_t sz_in_bytes, tt
 }
 
 void Cluster::read_core(std::vector<uint32_t>& data, uint32_t size_in_bytes, tt_cxy_pair core, uint64_t addr) const {
+    this->chip_io("read_core");
     data.resize((size_in_bytes + sizeof(uint32_t) - 1) / sizeof(uint32_t));
     read_core(data.data(), size_in_bytes, core, addr);
 }
 
 void Cluster::write_reg(const std::uint32_t* mem_ptr, tt_cxy_pair target, uint64_t addr) const {
+    this->chip_io("write_reg");
     const unsigned int size_in_bytes = sizeof(uint32_t);
     int chip_id = target.chip;
     const metal_SocDescriptor& soc_desc = this->get_soc_desc(chip_id);
@@ -1083,6 +1109,7 @@ void Cluster::write_reg(const std::uint32_t* mem_ptr, tt_cxy_pair target, uint64
 }
 
 void Cluster::read_reg(std::uint32_t* mem_ptr, tt_cxy_pair target, uint64_t addr) const {
+    this->chip_io("read_reg");
     const unsigned int size_in_bytes = sizeof(uint32_t);
     int chip_id = target.chip;
     const metal_SocDescriptor& soc_desc = this->get_soc_desc(chip_id);
@@ -1121,6 +1148,7 @@ void Cluster::noc_multicast_write(
 void Cluster::noc_multicast_write(
     const void* mem_ptr, uint32_t sz_in_bytes, ChipId chip_id, tt::tt_metal::CoreCoord core_start, tt::tt_metal::CoreCoord core_end, uint64_t addr)
     const {
+    this->chip_io("noc_multicast_write");
     const metal_SocDescriptor& soc_desc = this->get_soc_desc(chip_id);
 
     if (rtoptions_.get_watcher_enabled() && !rtoptions_.watcher_noc_sanitize_disabled()) {
@@ -1161,12 +1189,14 @@ void Cluster::noc_multicast_write(
 
 void Cluster::write_sysmem(
     const void* vec, uint32_t size_in_bytes, uint64_t addr, ChipId src_device_id, uint16_t channel) const {
+    this->chip_io("write_sysmem");
     TT_ASSERT(this->get_cluster_desc()->is_chip_mmio_capable(src_device_id));
     this->driver_->write_to_sysmem(vec, size_in_bytes, addr, channel & HOST_MEM_CHANNELS_MASK, src_device_id);
 }
 
 void Cluster::read_sysmem(
     void* vec, uint32_t size_in_bytes, uint64_t addr, ChipId src_device_id, uint16_t channel) const {
+    this->chip_io("read_sysmem");
     TT_ASSERT(this->get_cluster_desc()->is_chip_mmio_capable(src_device_id));
     this->driver_->read_from_sysmem(vec, addr, channel & HOST_MEM_CHANNELS_MASK, size_in_bytes, src_device_id);
 }
@@ -1204,6 +1234,7 @@ std::optional<tt::umd::SemVer> Cluster::get_ethernet_firmware_version() const {
 // (default ordering is posted) This barrier is intended to prevent races caused by out of order writes, specifically to
 // ensure metadata and data to compute on are committed before launching kernels
 void Cluster::dram_barrier(ChipId chip_id) const {
+    this->chip_io("dram_barrier");
     TT_ASSERT(this->hal_ != nullptr, "Hal is not set. Need to call set_hal() first.");
     std::unordered_set<uint32_t> dram_channels;
     for (uint32_t channel = 0; channel < this->get_soc_desc(chip_id).get_num_dram_channels(); channel++) {
@@ -1217,12 +1248,14 @@ void Cluster::dram_barrier(ChipId chip_id) const {
 // ordering is posted) This barrier is intended to prevent races caused by out of order writes, specifically to ensure
 // binaries, metadata, and data to compute on are committed before launching kernels
 void Cluster::l1_barrier(ChipId chip_id) const {
+    this->chip_io("l1_barrier");
     TT_ASSERT(this->hal_ != nullptr, "Hal is not set. Need to call set_hal() first.");
     // Sets and resets L1 barrier of all tensix cores and ethernet cores
     this->driver_->l1_membar(chip_id);
 }
 
 void Cluster::l1_barrier(ChipId chip_id, const std::set<tt::tt_metal::CoreCoord>& virtual_cores) const {
+    this->chip_io("l1_barrier");
     // UMD treats an empty set as every core on the chip.
     if (virtual_cores.empty()) {
         return;
@@ -1634,6 +1667,7 @@ void Cluster::set_internal_routing_info_for_ethernet_cores(
     const tt::tt_fabric::ControlPlane& control_plane,
     bool enable_internal_routing,
     const std::vector<ChipId>& target_mmio_devices) const {
+    this->chip_io("set_internal_routing_info_for_ethernet_cores");
     log_debug(tt::LogDevice, "Set internal routing bit {}", enable_internal_routing);
     // TODO: initialize devices if user does not
     // Must initialize remote chips first, then mmio chips since once mmio chips are doing fd routing

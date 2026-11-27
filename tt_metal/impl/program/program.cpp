@@ -3389,6 +3389,14 @@ void ProgramImpl::generate_trace_dispatch_commands(distributed::MeshDevice* mesh
 }
 
 void detail::ProgramImpl::compile(IDevice* device, bool force_slow_dispatch) {
+    compile_or_queue_builds(device, force_slow_dispatch, /*queue_only=*/false);
+}
+
+void detail::ProgramImpl::queue_builds(IDevice* device, bool force_slow_dispatch) {
+    compile_or_queue_builds(device, force_slow_dispatch, /*queue_only=*/true);
+}
+
+void detail::ProgramImpl::compile_or_queue_builds(IDevice* device, bool force_slow_dispatch, bool queue_only) {
     // Always-on zone: tools/tracy reports "CompileProgram" as a default child call of ops.
     TTZoneScopedDN(PROGRAM, "CompileProgram");
 
@@ -3412,7 +3420,12 @@ void detail::ProgramImpl::compile(IDevice* device, bool force_slow_dispatch) {
     auto& device_context = MetalContext::instance(device_context_id);
     const auto& cluster = device_context.get_cluster();
 
-    const auto& build_env = device_context.build_env_manager().get_device_build_env(device->build_id());
+    // A queued build reads a frozen copy of the device's build environment and keeps it alive: it may run after the
+    // device has closed and the context is gone. The copy has the build key of the environment it was made from.
+    const auto owned_build_env =
+        queue_only ? device_context.build_env_manager().frozen_build_env(device->build_id()) : nullptr;
+    const auto& build_env =
+        queue_only ? *owned_build_env : device_context.build_env_manager().get_device_build_env(device->build_id());
 
     if (compiled_.contains(build_env.build_key())) {
         Inspector::program_compile_already_exists(this, device, build_env.build_key());
@@ -3425,7 +3438,9 @@ void detail::ProgramImpl::compile(IDevice* device, bool force_slow_dispatch) {
         this->sub_device_ids_[device->id()].erase(device->get_active_sub_device_manager_id());
     }
 
-    Inspector::program_compile_started(this, device, build_env.build_key());
+    if (!queue_only) {
+        Inspector::program_compile_started(this, device, build_env.build_key());
+    }
 
     // Currently JIT compile on Quasar mock devices is non functional
     if (cluster.get_target_device_type() == tt::TargetDevice::Mock && device->arch() == tt::ARCH::QUASAR) {
@@ -3504,6 +3519,90 @@ void detail::ProgramImpl::compile(IDevice* device, bool force_slow_dispatch) {
         for (const auto& [id, kernel] : kernels) {
             validate_kernel_placement(force_slow_dispatch, kernel, device->build_id());
         }
+    }
+
+    if (queue_only) {
+        // queue_builds(): the kernel builds are queued and this stops here. Nothing waits for them, no
+        // binary is loaded and the program is not marked compiled. What a build reads from the device is taken now,
+        // because the build may run after the device has closed.
+        if (!builds_queued_.insert(build_env.build_key()).second) {
+            return;
+        }
+        if (remote_enabled) {
+            auto endpoints = jit_server::JitCompileRpcClient::endpoints_from_env();
+            if (endpoints.empty()) {
+                return;
+            }
+            // What the server needs is prepared here, while the device is open. The coordinator itself lives on the
+            // worker that runs the queued build: its RPC sessions belong to the thread that creates them.
+            // A kernel is prepared once per process: its generated files must not be rewritten while the server reads
+            // them for an earlier queued build.
+            static std::mutex prepared_mutex;
+            static std::unordered_set<size_t> prepared;
+            std::vector<KernelCompileDescriptor> descriptors;
+            for (auto& kernels : kernels_) {
+                for (auto& [id, kernel] : kernels) {
+                    auto [build_options, kernel_hash] = prep_kernel(kernel);
+                    note_queued_ahead_build(kernel->name() + "/" + std::to_string(kernel_hash));
+                    if (!remote_kernel_cached(device, kernel)) {
+                        {
+                            const std::lock_guard<std::mutex> lock(prepared_mutex);
+                            if (!prepared.insert(kernel_hash).second) {
+                                continue;
+                            }
+                        }
+                        generate_kernel_source_files(device, build_options, kernel);
+                        descriptors.push_back(build_kernel_descriptor(device, kernel, build_options, kernel_hash));
+                    }
+                }
+            }
+            queue_ahead_build(&device_context.build_env_manager(), [endpoints = std::move(endpoints),
+                               device_context_id,
+                               build_id = device->build_id(),
+                               build_key = build_env.build_key(),
+                               descriptors = std::move(descriptors)] {
+                RemoteCompileCoordinator coordinator(endpoints, device_context_id, build_id, build_key);
+                for (const auto& descriptor : descriptors) {
+                    coordinator.submit(descriptor.kernel_hash, [&] { return descriptor; });
+                }
+                coordinator.finish();
+                return descriptors.size();
+            });
+            return;
+        }
+        for (auto& kernels : kernels_) {
+            for (auto& [id, kernel] : kernels) {
+                // A kernel without a build task, or with precompiled binaries, is left to the program that uses it.
+                auto task = kernel->precompiled_config().has_value() ? std::function<void()>{}
+                                                                    : kernel->build_task(device, owned_build_env);
+                if (!task) {
+                    continue;
+                }
+                auto [build_options, kernel_hash] = prep_kernel(kernel);
+                note_queued_ahead_build(kernel->name() + "/" + std::to_string(kernel_hash));
+                if (!first_ahead_build_of(kernel_hash)) {
+                    continue;
+                }
+                queue_ahead_build(&device_context.build_env_manager(), [kernel,
+                                   kernel_hash = kernel_hash,
+                                   build_options = std::move(build_options),
+                                   owned_build_env,
+                                   &env = owned_build_env->build_env,
+                                   task = std::move(task)] {
+                    size_t built = 0;
+                    // No wait when another thread is already building this kernel: nobody needs this build's
+                    // result, and a worker that waited would keep a pool thread idle. Programs that share a
+                    // kernel queue it once each, so several workers would wait on the same build.
+                    jit_build_once_no_wait(kernel_hash, [&] {
+                        jit_build_genfiles_descriptors(env, build_options);
+                        task();
+                        built = 1;
+                    });
+                    return built;
+                });
+            }
+        }
+        return;
     }
 
     if (remote_enabled) {
@@ -4164,6 +4263,13 @@ void detail::ProgramCompileGroup::compile_all(bool force_slow_dispatch) {
             [device, pgm, force_slow_dispatch]() { pgm->impl().compile(device, force_slow_dispatch); }, events);
     }
     sync_build_steps(events);
+}
+
+void detail::ProgramCompileGroup::queue_builds_all(bool force_slow_dispatch) {
+    std::lock_guard lock(mutex_);
+    for (auto& [device, program] : program_device_map_) {
+        program->impl().queue_builds(device, force_slow_dispatch);
+    }
 }
 
 void detail::ProgramCompileGroup::finalize_offsets() {

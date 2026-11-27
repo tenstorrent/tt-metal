@@ -82,6 +82,8 @@ private:
     // Builder state for the current fabric launch. Created before the per-device compiles (which only read it)
     // and destroyed in reset_state(), so each launch, including a relaunch after teardown, gets a fresh one.
     std::unique_ptr<tt::tt_fabric::FabricBuildSession> build_session_;
+    // Set while a dry pass builds the routers only to queue their kernel builds (init()).
+    bool queue_router_builds_ = false;
     std::atomic_flag initialized_;
 };
 

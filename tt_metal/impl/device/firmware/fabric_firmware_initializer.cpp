@@ -14,12 +14,14 @@
 #include <enchantum/enchantum.hpp>
 #include <tt_stl/assert.hpp>
 #include <tt-logger/tt-logger.hpp>
+#include <tt-metalium/experimental/dry_run.hpp>
 #include <llrt/tt_cluster.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include "device/device_impl.hpp"
 #include "common/executor.hpp"
 #include "impl/context/context_descriptor.hpp"
 #include "impl/context/metal_context.hpp"
+#include "impl/dispatch/dry_run_device.hpp"
 #include "impl/dispatch/dispatch_core_manager.hpp"
 #include "llrt.hpp"
 #include "program/program_impl.hpp"
@@ -367,7 +369,18 @@ void FabricFirmwareInitializer::init(
         build_fabric_programs(/*parallel=*/false);
     } else {
         // The fabric manager launched the routers; build them again, uncompiled, for their channel layouts.
-        build_fabric_programs(/*parallel=*/false, {}, /*compile=*/false);
+        if (experimental::dry_run::in_pass()) {
+            // A dry pass opens its meshes this way to skip the router launch (tests/plugins/precompile.py). Queue the
+            // routers' kernel builds, so the first open that launches them finds them built.
+            queue_router_builds_ = true;
+            build_fabric_programs(/*parallel=*/false);
+            queue_router_builds_ = false;
+            for (auto& program : fabric_programs_) {
+                program.reset();
+            }
+        } else {
+            build_fabric_programs(/*parallel=*/false, {}, /*compile=*/false);
+        }
         log_info(tt::LogMetal, "Fabric initialized through Fabric Manager");
     }
 }
@@ -561,8 +574,17 @@ std::unique_ptr<Program> FabricFirmwareInitializer::compile_fabric(
         log_trace(tt::LogMetal, "Did not build fabric on Device {}", dev->id());
         return nullptr;
     }
+    if (queue_router_builds_) {
+        // The two steps of compile_fabric_program, with the kernel builds queued in place of the compile.
+        build->builder->create_kernels();
+        build->program->impl().queue_builds(
+            dev, descriptor_->env_impl().get_control_plane().get_fabric_context().get_rtoptions().get_fast_dispatch());
+        return std::move(build->program);
+    }
     auto fabric_program = tt::tt_fabric::compile_fabric_program(descriptor_->env_impl(), dev, std::move(*build));
-    fabric_program->impl().finalize_offsets(dev);
+    if (!experimental::dry_run::active(descriptor_->metal_context())) {
+        fabric_program->impl().finalize_offsets(dev);
+    }
     return fabric_program;
 }
 

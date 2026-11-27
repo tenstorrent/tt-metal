@@ -7,13 +7,16 @@
 
 #include <algorithm>
 #include <any>
+#include <cstdlib>
 #include <string>
 #include <string_view>
 #include <nlohmann/json.hpp>
 #include <tt_stl/assert.hpp>
 
+#include <tt-metalium/experimental/dry_run.hpp>
 #include <tt-metalium/workload/program.hpp>
 #include "impl/context/metal_context.hpp"
+#include "impl/dispatch/dry_run_device.hpp"
 #include "impl/kernels/kernel.hpp"
 #include "impl/program/program_impl.hpp"
 
@@ -153,6 +156,12 @@ void GraphTracker::track_program(Program* program, const IDevice* device) {
     // assigned yet either, matching how a capture reports this program's circular buffers.
     if (hook_program(program)) {
         track_program_l1(*this, program->impl(), device);
+        // Experiment (TT_METAL_DRY_NO_DISPATCH=1): inside a precompile dry pass the kernel builds of a hooked program
+        // are queued here. This is the one place that sees every program a NO_DISPATCH capture does not launch.
+        static const bool queue_builds = std::getenv("TT_METAL_DRY_NO_DISPATCH") != nullptr;
+        if (queue_builds && experimental::dry_run::in_pass()) {
+            program->impl().queue_builds(const_cast<IDevice*>(device));
+        }
     }
 }
 
@@ -189,6 +198,10 @@ bool GraphTracker::hook_deallocate(Buffer* buffer) {
 }
 
 bool GraphTracker::hook_write_to_device(const tt::tt_metal::Buffer* buffer) {
+    // A dry run blocks buffer writes and reads on every thread (experimental/dry_run.hpp).
+    if (experimental::dry_run::active(buffer->device())) {
+        return true;
+    }
     if (hook == nullptr) {
         return false;
     }
@@ -196,6 +209,10 @@ bool GraphTracker::hook_write_to_device(const tt::tt_metal::Buffer* buffer) {
 }
 
 bool GraphTracker::hook_write_to_device(const tt::tt_metal::distributed::MeshBuffer* mesh_buffer) {
+    // A dry run blocks buffer writes and reads on every thread (experimental/dry_run.hpp).
+    if (experimental::dry_run::active(mesh_buffer->device())) {
+        return true;
+    }
     if (hook == nullptr) {
         return false;
     }
@@ -203,6 +220,10 @@ bool GraphTracker::hook_write_to_device(const tt::tt_metal::distributed::MeshBuf
 }
 
 bool GraphTracker::hook_read_from_device(tt::tt_metal::Buffer* buffer) {
+    // A dry run blocks buffer writes and reads on every thread (experimental/dry_run.hpp).
+    if (experimental::dry_run::active(buffer->device())) {
+        return true;
+    }
     if (hook == nullptr) {
         return false;
     }
@@ -210,6 +231,10 @@ bool GraphTracker::hook_read_from_device(tt::tt_metal::Buffer* buffer) {
 }
 
 bool GraphTracker::hook_read_from_device(const tt::tt_metal::distributed::MeshBuffer* mesh_buffer) {
+    // A dry run blocks buffer writes and reads on every thread (experimental/dry_run.hpp).
+    if (experimental::dry_run::active(mesh_buffer->device())) {
+        return true;
+    }
     if (hook == nullptr) {
         return false;
     }

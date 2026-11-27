@@ -6,11 +6,14 @@
 
 #include <stdint.h>
 #include <mutex>
+#include <map>
+#include <memory>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "build.hpp"
+#include "jit_device_config.hpp"
 #include <tt-umd/types/cluster_descriptor_types.hpp>
 
 namespace tt::tt_metal {
@@ -41,7 +44,9 @@ struct BuildEnvInfo {
 class BuildEnvManager {
 public:
     explicit BuildEnvManager(const Hal& hal);
-    ~BuildEnvManager() = default;
+    // Kernel builds queued by a dry run read this manager's build environments: the ones that have not started are
+    // dropped and the running ones are waited for.
+    ~BuildEnvManager();
     BuildEnvManager(const BuildEnvManager&) = delete;
     BuildEnvManager& operator=(const BuildEnvManager&) = delete;
     BuildEnvManager(BuildEnvManager&&) = delete;
@@ -53,6 +58,12 @@ public:
 
     // Getter functions for build envs/keys/states
     const DeviceBuildEnv& get_device_build_env(ChipId device_id);
+    // A copy of the device's build environment and kernel build states for kernel builds queued by a dry run
+    // (experimental/dry_run.hpp). It holds the option values a build reads and no pointer into this manager or its
+    // context, and each queued build shares its ownership: the build may run after the device has closed, the
+    // environment has changed or the context is gone. One copy serves the builds queued until the device's
+    // environment is made anew.
+    std::shared_ptr<const DeviceBuildEnv> frozen_build_env(ChipId device_id);
 
     // Helper functions to extract build states from the build env.
     const JitBuildState& get_firmware_build_state(
@@ -86,6 +97,9 @@ public:
 
 private:
     std::unordered_map<ChipId, DeviceBuildEnv> device_id_to_build_env_;
+    // For frozen_build_env: what each device's environment was made from, and its current frozen copy.
+    std::unordered_map<ChipId, JitDeviceConfig> device_configs_;
+    std::unordered_map<ChipId, std::shared_ptr<const DeviceBuildEnv>> frozen_build_envs_;
 
     // A device-agnostic mapping from programmable_core_type and processor_class to unique index + processor_type_count.
     // TODO: processor_type_count can be looked up in the hal, do we need this in here?

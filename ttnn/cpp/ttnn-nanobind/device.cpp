@@ -4,6 +4,7 @@
 
 #include "ttnn-nanobind/device.hpp"
 
+#include <tt-metalium/experimental/dry_run.hpp>
 #include <tt-metalium/vocabulary/device_types.hpp>
 #include <array>
 #include <cstddef>
@@ -449,6 +450,50 @@ void device_module(nb::module_& m_device) {
             >>> padded_shape = ttnn.pad_to_tile_shape(unpadded_shape=[1, 2, 2, 2])
 
         )doc");
+
+    m_device.def("BeginDryRun", &tt::tt_metal::experimental::dry_run::begin, R"doc(
+        Start a dry run: until EndDryRun, nothing is sent to a device, and a program that would have been launched has
+        its kernel builds queued in the background instead. Used by up-front precompile.
+        )doc");
+    m_device.def("EndDryRun", &tt::tt_metal::experimental::dry_run::end, "End the dry run started by BeginDryRun.");
+    m_device.def(
+        "HoldQueuedBuilds",
+        &tt::tt_metal::experimental::dry_run::hold_queued_builds,
+        "Experiment: while held (True), queued kernel builds are not started; False starts them all.");
+    m_device.def(
+        "RequestChipAccess",
+        &tt::tt_metal::experimental::dry_run::request_chip_access,
+        nb::arg("live"),
+        "Ask that devices are opened without chip access (live=False) from the next initialization of the default "
+        "Metal context on: host state only, nothing reset, loaded or launched, no work sent. live=True asks for normal "
+        "devices again. An open that needs the chip (watcher, profiler, dprint, a fabric router launch) stays normal.");
+    m_device.def(
+        "ChipAccessFallbacks",
+        &tt::tt_metal::experimental::dry_run::chip_access_fallbacks,
+        "{reason: count} of the opens that asked for no chip access (RequestChipAccess(live=False)) and were opened "
+        "normally because they need the chip.");
+    m_device.def(
+        "BlockedChipAccesses",
+        &tt::tt_metal::experimental::dry_run::blocked_chip_accesses,
+        "How many chip reads and writes were attempted, and blocked, on devices opened without chip access.");
+    m_device.def(
+        "SetDryPass",
+        &tt::tt_metal::experimental::dry_run::set_pass,
+        "Mark the start (True) and end (False) of a pass of dry runs, device opens between them included.");
+    m_device.def(
+        "FinishQueuedBuilds",
+        [](bool drop_queued) {
+            nb::gil_scoped_release release;
+            return tt::tt_metal::experimental::dry_run::finish_queued_builds(drop_queued);
+        },
+        nb::arg("drop_queued") = true,
+        "Wait for the running kernel builds a dry run queued; the ones that have not started are dropped, or run as "
+        "well with drop_queued=False. Returns how many kernels the queued builds built.");
+
+    m_device.def(
+        "TakeQueuedBuilds",
+        &tt::tt_metal::experimental::dry_run::take_queued_builds,
+        "Diagnostic: the kernels (name/hash) whose builds dry runs queued for the first time since the last call.");
 
     m_device.def("ClearKernelCache", &tt::tt_metal::experimental::ClearKernelCache, R"doc(
         Clear the in-memory kernel compilation hash lookup cache.

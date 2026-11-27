@@ -216,6 +216,7 @@ private:
 
     void configure_command_queue_programs(DispatchTopology* topology);
 
+    bool smc_dispatch_telemetry_unavailable() const;
     void initialize_smc_dispatch_telemetry_control();
     void invalidate_smc_dispatch_telemetry_control();
 

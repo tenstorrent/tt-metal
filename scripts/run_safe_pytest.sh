@@ -85,6 +85,11 @@ while [[ $# -gt 0 ]]; do
             PROFILE_MODE=true
             shift
             ;;
+        --precompile | --no-precompile)
+            # Up-front precompile (tests/plugins/precompile.py) decides by itself; these force it on or off.
+            [[ "$1" == --precompile ]] && export PRECOMPILE=on || export PRECOMPILE=off
+            shift
+            ;;
         *)
             break
             ;;
@@ -249,14 +254,19 @@ fi
 #   as a child and post-processes results into ops_perf_results*.csv on pass or
 #   fail. Its exit-code masking is handled at the result check below.
 if [[ "$PROFILE_MODE" == true ]]; then
-    PYTEST_CMD=(python -m tracy -r -m pytest "${TEST_PATH}")
+    PYTEST_CMD=(python -m tracy -r -m pytest)
 else
-    PYTEST_CMD=(pytest "${TEST_PATH}")
+    PYTEST_CMD=(pytest)
 fi
+# The script's own options go before the caller's arguments: the first of those may be an option that takes a
+# value (--timeout 300), and nothing may come between the two.
 if [[ "$FAIL_FAST" == true ]]; then
     PYTEST_CMD+=(-x)
 fi
-PYTEST_CMD+=("$@")
+if [[ "$SIM_MODE" == false && "$PROFILE_MODE" == false && "${PRECOMPILE:-auto}" != off ]]; then
+    PYTEST_CMD+=(-p tests.plugins.precompile)
+fi
+PYTEST_CMD+=("${TEST_PATH}" "$@")
 
 # Snapshot the newest CSV now, so emit_profiler_csv can tell this run's report
 # from a pre-existing one afterward.

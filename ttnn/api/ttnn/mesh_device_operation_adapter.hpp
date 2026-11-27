@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <tt-metalium/experimental/dry_run.hpp>
 #include <tt-metalium/utils/program_cache.hpp>
 #include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
@@ -1417,6 +1418,21 @@ public:
                     std::make_shared<std::vector<tt::tt_metal::MeshTensor>>(std::move(artifacts.op_owned_tensors))};
         }
 
+        // Dry pass, in place of create_mesh_workload: the kernel builds of the factory's spec are queued and no
+        // workload is constructed (tt-metalium/experimental/dry_run.hpp).
+        static void queue_spec_builds(
+            const operation_attributes_t& attrs,
+            const ttnn::MeshCoordinateRangeSet& tensor_coords,
+            const tensor_args_t& tensor_args,
+            tensor_return_value_t& tensor_return_value) {
+            auto* mesh_device = SpecBindingSupport::source_mesh_device(attrs, tensor_args, tensor_return_value);
+            const auto artifacts = SpecFactory::create_program_artifacts(attrs, tensor_args, tensor_return_value);
+            // One spec mapped onto every occupied range, as create_mesh_workload maps it.
+            for (const auto& range : tensor_coords.ranges()) {
+                tt::tt_metal::experimental::dry_run::queue_spec_builds(*mesh_device, range, artifacts.spec);
+            }
+        }
+
         static auto create_mesh_workload(
             const operation_attributes_t& attrs,
             const ttnn::MeshCoordinateRangeSet& tensor_coords,
@@ -1787,6 +1803,21 @@ public:
             }
             for (auto& [state, run_args, keys] : pending) {
                 state->prev_keys = std::move(keys);
+            }
+        }
+
+        // Dry pass, in place of create_mesh_workload: the kernel builds of the factory's specs are queued and no
+        // workload is constructed (tt-metalium/experimental/dry_run.hpp).
+        static void queue_spec_builds(
+            const operation_attributes_t& attrs,
+            const ttnn::MeshCoordinateRangeSet& tensor_coords,
+            const tensor_args_t& tensor_args,
+            tensor_return_value_t& tensor_return_value) {
+            auto* mesh_device = SpecBindingSupport::source_mesh_device(attrs, tensor_args, tensor_return_value);
+            const auto artifacts = WorkloadSpecFactory::create_mesh_workload_artifacts(
+                attrs, tensor_args, tensor_return_value, tensor_coords);
+            for (const auto& per_coord : artifacts.programs) {
+                tt::tt_metal::experimental::dry_run::queue_spec_builds(*mesh_device, per_coord.range, per_coord.spec);
             }
         }
 

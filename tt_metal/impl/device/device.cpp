@@ -93,9 +93,15 @@ Device::Device(
     this->initialize(num_hw_cqs, l1_small_size, trace_region_size, worker_l1_size, l1_bank_remap, minimal);
 }
 
+bool Device::smc_dispatch_telemetry_unavailable() const {
+    // Versim has no firmware, so there is no SMC telemetry buffer to publish; neither has a context without chip
+    // access.
+    return context_->rtoptions().get_dispatch_telemetry_disabled() || context_->rtoptions().get_simulator_enabled() ||
+           context_->chip_access() == ChipAccess::None;
+}
+
 void Device::initialize_smc_dispatch_telemetry_control() {
-    // Versim has no firmware, so there is no SMC telemetry buffer to publish.
-    if (context_->rtoptions().get_dispatch_telemetry_disabled() || context_->rtoptions().get_simulator_enabled()) {
+    if (smc_dispatch_telemetry_unavailable()) {
         return;
     }
     auto* tt_device = [&]() -> tt::umd::TTDevice* {
@@ -130,7 +136,7 @@ void Device::initialize_smc_dispatch_telemetry_control() {
 }
 
 void Device::invalidate_smc_dispatch_telemetry_control() {
-    if (context_->rtoptions().get_dispatch_telemetry_disabled() || context_->rtoptions().get_simulator_enabled()) {
+    if (smc_dispatch_telemetry_unavailable()) {
         return;
     }
 
@@ -153,7 +159,7 @@ void Device::invalidate_smc_dispatch_telemetry_control() {
 
 void Device::update_smc_dispatch_telemetry_for_fast_dispatch(
     uint8_t cq_id, const dispatch_telemetry_types::SMCDispatchCoreCoords& coords) {
-    if (context_->rtoptions().get_dispatch_telemetry_disabled() || context_->rtoptions().get_simulator_enabled()) {
+    if (smc_dispatch_telemetry_unavailable()) {
         return;
     }
 
@@ -182,7 +188,7 @@ void Device::update_smc_dispatch_telemetry_for_fast_dispatch(
 }
 
 void Device::set_smc_dispatch_telemetry_slow_dispatch_enabled(bool enabled) {
-    if (context_->rtoptions().get_dispatch_telemetry_disabled() || context_->rtoptions().get_simulator_enabled()) {
+    if (smc_dispatch_telemetry_unavailable()) {
         return;
     }
 

@@ -5,6 +5,7 @@
 #pragma once
 
 #include <concepts>
+#include <cstdlib>
 #include <exception>
 #include <memory>
 #include <optional>
@@ -26,6 +27,7 @@
 #include "ttnn/distributed/api.hpp"
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/experimental/allocation_context.hpp>
+#include <tt-metalium/experimental/dry_run.hpp>
 #include <tt-metalium/experimental/inspector.hpp>
 #include <tt-metalium/experimental/program_preparation.hpp>
 #include <internal/graph_function_abort.hpp>
@@ -71,6 +73,14 @@ inline bool graph_capture_blocks_dispatch() {
         }
     }
     return false;
+}
+
+// Experiment (TT_METAL_DRY_NO_DISPATCH_ALLOC=1): in a precompile dry pass a blocking capture allocates buffers for
+// real, so its workloads are kept in the program cache as a real run keeps them. A cached workload keeps the tensors
+// it owns, and with them the addresses that later buffers get and that programs compile in.
+inline bool capture_skips_program_cache() {
+    static const bool allocates = std::getenv("TT_METAL_DRY_NO_DISPATCH_ALLOC") != nullptr;
+    return graph_capture_blocks_dispatch() && !(allocates && tt::tt_metal::experimental::dry_run::in_pass());
 }
 
 template <typename device_operation_t>
@@ -403,7 +413,7 @@ void use_cached_mesh_workload(
         using cached_mesh_workload_t = typename WorkloadFactory::cached_mesh_workload_t;
         auto& cached_mesh_workload = cached_program_factory.cached_program.template get<cached_mesh_workload_t>();
 
-        if (!graph_capture_blocks_dispatch()) {
+        if (!capture_skips_program_cache()) {
             if constexpr (requires { &WorkloadFactory::apply_descriptor; }) {
                 WorkloadFactory::apply_descriptor(
                     cached_mesh_workload, operation_attributes, tensor_args, tensor_return_value);
@@ -446,12 +456,17 @@ tt::tt_metal::distributed::MeshWorkload& get_cached_workload(CachedProgramFactor
 
 // Builds the operation's mesh workload with its program factory, type-erased with the factory's index as the program
 // cache stores it.
+// With `queue_spec_builds_in_dry_pass`, a factory made from ProgramSpecs builds no workload in a dry pass
+// (tt-metalium/experimental/dry_run.hpp): an internal Metal entry queues the specs' kernel builds, and nothing is
+// returned, as there is nothing to use or to cache. Without it a workload is always built, and one made from
+// ProgramSpecs is compiled by its constructor as anywhere else.
 template <DeviceOperationConcept mesh_device_operation_t>
-CachedProgramFactory create_mesh_workload(
+std::optional<CachedProgramFactory> create_mesh_workload_unless_dry(
     const typename mesh_device_operation_t::operation_attributes_t& operation_attributes,
     const typename mesh_device_operation_t::tensor_args_t& tensor_args,
     typename mesh_device_operation_t::tensor_return_value_t& tensor_return_value,
-    ttnn::MeshDevice* mesh_device) {
+    ttnn::MeshDevice* mesh_device,
+    bool queue_spec_builds_in_dry_pass) {
     mesh_device_operation_t::validate_on_program_cache_miss(operation_attributes, tensor_args);
 
     auto program_factory = mesh_device_operation_t::select_program_factory(operation_attributes, tensor_args);
@@ -476,12 +491,30 @@ CachedProgramFactory create_mesh_workload(
                 tensor_coords.merge(ttnn::MeshCoordinateRange(coord, coord));
             }
         }
+        if constexpr (requires { &WorkloadFactory::queue_spec_builds; }) {
+            if (queue_spec_builds_in_dry_pass &&
+                tt::tt_metal::experimental::dry_run::queues_spec_builds(*mesh_device)) {
+                WorkloadFactory::queue_spec_builds(operation_attributes, tensor_coords, tensor_args, tensor_return_value);
+                return;
+            }
+        }
         created.emplace(
             create_mesh_workload_from_workload_factory<WorkloadFactory, mesh_device_operation_t>(
                 operation_attributes, tensor_coords, tensor_args, tensor_return_value),
             program_factory_index);
     });
-    return std::move(*created);
+    return created;
+}
+
+// Builds the operation's mesh workload with its program factory, in a dry pass as anywhere else.
+template <DeviceOperationConcept mesh_device_operation_t>
+CachedProgramFactory create_mesh_workload(
+    const typename mesh_device_operation_t::operation_attributes_t& operation_attributes,
+    const typename mesh_device_operation_t::tensor_args_t& tensor_args,
+    typename mesh_device_operation_t::tensor_return_value_t& tensor_return_value,
+    ttnn::MeshDevice* mesh_device) {
+    return std::move(*create_mesh_workload_unless_dry<mesh_device_operation_t>(
+        operation_attributes, tensor_args, tensor_return_value, mesh_device, /*queue_spec_builds_in_dry_pass=*/false));
 }
 
 // Helper for creating and caching a mesh workload
@@ -494,10 +527,14 @@ void create_and_cache_mesh_workload(
     tt::tt_metal::program_cache::detail::ProgramCache& program_cache,
     const ProgramCacheKey& program_key,
     const UseWorkload& use_workload) {
-    auto created = create_mesh_workload<mesh_device_operation_t>(
-        operation_attributes, tensor_args, tensor_return_value, mesh_device);
+    auto created = create_mesh_workload_unless_dry<mesh_device_operation_t>(
+        operation_attributes, tensor_args, tensor_return_value, mesh_device, /*queue_spec_builds_in_dry_pass=*/true);
+    if (!created) {
+        // Dry pass, workload from ProgramSpecs: its kernel builds are queued. The output tensors are returned as placed.
+        return;
+    }
     // Cached only after this use returns, so a use that throws leaves the cache unchanged.
-    visit_cached_workload<mesh_device_operation_t>(created, use_workload);
+    visit_cached_workload<mesh_device_operation_t>(*created, use_workload);
 
     // Don't cache programs during NO_DISPATCH graph capture mode because
     // buffer addresses are invalid (address=0). Caching such programs would
@@ -505,7 +542,7 @@ void create_and_cache_mesh_workload(
     // In NORMAL capture mode, the hook exists but is non-blocking, so caching is safe.
     bool should_cache = program_cache.is_enabled() && !graph_capture_blocks_dispatch();
     if (should_cache) {
-        program_cache.insert(program_key, std::move(created));
+        program_cache.insert(program_key, std::move(*created));
     }
 }
 

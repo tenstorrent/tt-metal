@@ -27,6 +27,7 @@
 #include <enchantum/enchantum.hpp>
 #include <memory>
 #include <string>
+#include <tt-metalium/experimental/dry_run.hpp>
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/workload/legacy/circular_buffer.hpp>
 #include <tt-metalium/vocabulary/hal_types.hpp>
@@ -1443,9 +1444,18 @@ nlohmann::json GraphProcessor::end_graph_capture_to_file(const std::filesystem::
     return graph_json;
 }
 
-bool ProcessorHooks::hook_allocate(const tt::tt_metal::Buffer* /*buffer*/) { return do_block; }
+namespace {
+// Experiment (TT_METAL_DRY_NO_DISPATCH_ALLOC=1): inside a precompile dry pass a blocking capture leaves buffer
+// allocation to the device's allocator, so buffers get the addresses a real run gives them instead of 0.
+bool allocate_for_real() {
+    static const bool asked = std::getenv("TT_METAL_DRY_NO_DISPATCH_ALLOC") != nullptr;
+    return asked && tt::tt_metal::experimental::dry_run::in_pass();
+}
+}  // namespace
 
-bool ProcessorHooks::hook_deallocate(tt::tt_metal::Buffer* /*buffer*/) { return do_block; }
+bool ProcessorHooks::hook_allocate(const tt::tt_metal::Buffer* /*buffer*/) { return do_block && !allocate_for_real(); }
+
+bool ProcessorHooks::hook_deallocate(tt::tt_metal::Buffer* /*buffer*/) { return do_block && !allocate_for_real(); }
 
 bool ProcessorHooks::hook_write_to_device(const tt::tt_metal::Buffer* /*buffer*/) { return do_block; }
 

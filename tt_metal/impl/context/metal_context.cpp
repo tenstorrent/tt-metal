@@ -66,6 +66,8 @@ std::array<std::atomic<MetalContext*>, MAX_CONTEXT_COUNT> g_instances{};
 std::atomic<MetalEnv*> g_default_env =
     nullptr;  // used for implicit creation of the default context -- legacy behaviour
 std::mutex g_instance_mutex;
+// request_default_chip_access() before the default context exists -- taken by its implicit creation
+std::atomic<ChipAccess> g_default_chip_access_request = ChipAccess::Live;
 bool registered_handlers = false;
 
 namespace {
@@ -124,7 +126,20 @@ void MetalContext::initialize_device_manager(
     size_t worker_l1_size,
     bool init_profiler,
     bool initialize_fabric_and_dispatch_fw) {
-    initialize(dispatch_core_config, num_hw_cqs, {l1_bank_remap.begin(), l1_bank_remap.end()}, worker_l1_size);
+    // DeviceManager::open_devices turns fabric on for dispatch when fast dispatch has to reach a remote chip, and on
+    // a Galaxy. The context has to know before it decides its chip access: that fabric launches routers.
+    const bool dispatch_needs_fabric =
+        rtoptions().get_fast_dispatch() &&
+        (get_cluster().is_galaxy_cluster() || std::ranges::any_of(device_ids, [this](ChipId device_id) {
+             return get_cluster().get_associated_mmio_device(device_id) != device_id;
+         }));
+    initialize(
+        dispatch_core_config,
+        num_hw_cqs,
+        {l1_bank_remap.begin(), l1_bank_remap.end()},
+        worker_l1_size,
+        /*minimal=*/false,
+        dispatch_needs_fabric);
     init_context_descriptor(num_hw_cqs, l1_small_size, trace_region_size, worker_l1_size);
     device_manager_->initialize(device_ids, init_profiler, initialize_fabric_and_dispatch_fw, context_descriptor_);
 }
@@ -134,7 +149,8 @@ void MetalContext::initialize(
     uint8_t num_hw_cqs,
     const BankMapping& l1_bank_remap,
     size_t worker_l1_size,
-    bool minimal) {
+    bool minimal,
+    bool dispatch_needs_fabric) {
     ZoneScoped;
 
     // Workaround for galaxy, need to always re-init
@@ -160,6 +176,19 @@ void MetalContext::initialize(
     DispatchCoreConfig resolved_config(
         dispatch_core_config.get_dispatch_core_type(),
         resolve_dispatch_core_axis(dispatch_core_config, get_cluster().arch(), get_fabric_tensix_config()));
+
+    const ChipAccess access = decide_chip_access(dispatch_needs_fabric);
+    if (initialized_ && access != chip_access()) {
+        // A context that launched nothing cannot serve an open with chip access, and the other way round.
+        TT_FATAL(
+            !devices_open(),
+            "Cannot change the chip access of a MetalContext (to {}) while MeshDevices created from it are open. "
+            "Close them first.",
+            access == ChipAccess::Live ? "Live" : "None");
+        log_debug(tt::LogAlways, "Closing and re-initializing MetalContext with another chip access.");
+        teardown();
+        force_reinit_ = false;
+    }
 
     if (initialized_) {
         if (dispatch_core_config_ != resolved_config or num_hw_cqs != num_hw_cqs_ or
@@ -191,6 +220,9 @@ void MetalContext::initialize(
             }
         }
     }
+    // The one store of the context's chip access, and the cluster's I/O switch that follows it.
+    chip_access_.store(access, std::memory_order_release);
+    get_cluster().set_chip_io_enabled(access == ChipAccess::Live);
     // run_launch_phase below releases any BRISC still halted and zeroes every halt record.
     set_l1_ecc_halt_detected(false);
 
@@ -288,7 +320,7 @@ void MetalContext::initialize(
 
     // Set internal routing for active ethernet cores, this is required for our FW to run
     if (has_flag(get_fabric_manager(), tt_fabric::FabricManagerMode::INIT_FABRIC) &&
-        !get_cluster().is_mock_or_emulated()) {
+        get_cluster().launches_firmware()) {
         // Only Wormhole non-Galaxy clusters reach remote chips through UMD ethernet gateways.
         if (tt_fabric::is_tt_fabric_config(get_fabric_config()) && get_cluster().arch() == tt::ARCH::WORMHOLE_B0 &&
             !get_cluster().is_galaxy_cluster()) {
@@ -309,7 +341,7 @@ void MetalContext::initialize(
     if (dprint_server_) {
         dprint_server_->attach_devices();
     }
-    if (watcher_server_) {
+    if (watcher_server_ && access == ChipAccess::Live) {
         watcher_server_->init_devices();
     }
 
@@ -317,7 +349,7 @@ void MetalContext::initialize(
 
     // Watcher needs to init before FW since FW needs watcher mailboxes to be set up, and needs to attach after FW
     // starts since it also writes to watcher mailboxes.
-    if (watcher_server_) {
+    if (watcher_server_ && access == ChipAccess::Live) {
         watcher_server_->attach_devices();
     }
 }
@@ -362,6 +394,8 @@ void MetalContext::teardown() {
         dprint_server_.reset();
     }
 
+    // Also on a context without chip access: with no server thread running, detach only closes the kernel-name files
+    // that kernel registration opened. Skipping it leaks two file descriptors per open.
     if (!get_cluster().is_mock_or_emulated()) {
         watcher_server_->detach_devices();
     }
@@ -385,6 +419,63 @@ void MetalContext::teardown() {
     inspector_data_.reset();
 
     noc_debug_state_.reset();
+
+    // Last: the steps above skip the chip on a context without chip access. A context that is not initialized has
+    // none to speak of, and the cluster is as it was created.
+    chip_access_.store(ChipAccess::Live, std::memory_order_release);
+    get_cluster().set_chip_io_enabled(true);
+}
+
+bool MetalContext::devices_open() const {
+    return device_manager_ && device_manager_->is_initialized() && !device_manager_->get_all_active_devices().empty();
+}
+
+ChipAccess MetalContext::decide_chip_access(bool dispatch_needs_fabric) const {
+    if (chip_access_request_ == ChipAccess::Live) {
+        return ChipAccess::Live;
+    }
+    const char* needs_chip = nullptr;
+    if (get_cluster().is_mock_or_emulated()) {
+        needs_chip = "mock or emulated cluster";
+    } else if (rtoptions().get_watcher_enabled()) {
+        needs_chip = "watcher";
+    } else if (rtoptions().get_profiler_enabled()) {
+        needs_chip = "profiler";
+    } else if (rtoptions().get_feature_enabled(tt::llrt::RunTimeDebugFeatureDprint)) {
+        needs_chip = "dprint";
+    } else if (
+        has_flag(get_fabric_manager(), tt_fabric::FabricManagerMode::INIT_FABRIC) &&
+        (tt_fabric::is_tt_fabric_config(get_fabric_config()) || dispatch_needs_fabric)) {
+        needs_chip = "fabric router launch";
+    }
+    if (needs_chip == nullptr) {
+        return ChipAccess::None;
+    }
+    // Never quietly: counted for whoever asked, and each reason is a warning the first time.
+    if (chip_access_fallbacks_[needs_chip]++ == 0) {
+        log_warning(
+            tt::LogMetal,
+            "No chip access was requested for this Metal context, but it is opened with chip access (reset, firmware, "
+            "launch), and so is every later open for the same reason: {}",
+            needs_chip);
+    }
+    return ChipAccess::Live;
+}
+
+void MetalContext::request_chip_access(ChipAccess access) {
+    TT_FATAL(
+        !(initialized_ && chip_access() == ChipAccess::None && access == ChipAccess::Live && devices_open()),
+        "Chip access Live was requested while devices opened without chip access are still open. Close them first: "
+        "they hold no firmware to talk to, and the next open initializes the chips from scratch.");
+    chip_access_request_ = access;
+}
+
+void MetalContext::request_default_chip_access(ChipAccess access) {
+    g_default_chip_access_request.store(access, std::memory_order_release);
+    // Asking must not create the default context.
+    if (instance_exists()) {
+        instance().request_chip_access(access);
+    }
 }
 
 bool MetalContext::instance_exists(ContextId context_id) {
@@ -449,6 +540,7 @@ ContextId MetalContext::create_default_instance_implicit_locked() {
     MetalContext* instance = new MetalContext(DEFAULT_CONTEXT_ID, *g_default_env);
     // Set the env_owned_ to true so the MetalContext destructor will delete the env_
     instance->env_owned_ = true;
+    instance->chip_access_request_ = g_default_chip_access_request.load(std::memory_order_acquire);
 
     g_instances[DEFAULT_CONTEXT_ID.get()].store(instance, std::memory_order_release);
     return DEFAULT_CONTEXT_ID;

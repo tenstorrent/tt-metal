@@ -11,6 +11,7 @@
 #include "llrt/metal_soc_descriptor.hpp"
 #include "llrt/rtoptions.hpp"
 #include "llrt/tt_target_device.hpp"
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -374,6 +375,18 @@ public:
         return this->target_type_ == tt::TargetDevice::Mock || this->target_type_ == tt::TargetDevice::Emule;
     }
 
+    /// Returns true if the chips of this cluster are reset, loaded and launched, and so run firmware that can be
+    /// talked to and has to be stopped: not on a Mock or Emulated target, and not while chip I/O is switched off.
+    bool launches_firmware() const { return !this->is_mock_or_emulated() && this->chip_io_enabled(); }
+
+    // Chip I/O switch. While it is off, every method of this class that reads or writes a chip (cores, DRAM,
+    // registers, resets, barriers, the clock, the ARC heartbeat, host system memory shared with the chip) throws
+    // before it reaches the driver, and the attempt is counted. Discovery and the descriptors read when the cluster
+    // was created stay available. Set by MetalContext::initialize; on from construction.
+    void set_chip_io_enabled(bool enabled) { this->chip_io_enabled_.store(enabled, std::memory_order_release); }
+    bool chip_io_enabled() const { return this->chip_io_enabled_.load(std::memory_order_acquire); }
+    size_t blocked_chip_io() const { return this->blocked_chip_io_.load(std::memory_order_acquire); }
+
     void register_sim_fabric_endpoint_direction(
         ChipId chip_id, tt_fabric::chan_id_t eth_chan_id, tt_fabric::eth_chan_directions direction) const;
 
@@ -421,6 +434,9 @@ public:
     }
 
 private:
+    // The one check in front of chip I/O: throws and counts while the switch is off.
+    void chip_io(const char* what) const;
+
     void detect_arch_and_target();
     void generate_cluster_descriptor();
     void initialize_device_drivers();
@@ -455,6 +471,9 @@ private:
 
     ARCH arch_{tt::ARCH::Invalid};
     TargetDevice target_type_{0};
+
+    std::atomic<bool> chip_io_enabled_{true};
+    mutable std::atomic<size_t> blocked_chip_io_{0};
 
     // There is a single device driver for all connected chips. It might contain multiple MMIO devices/cards.
     std::unique_ptr<tt::umd::Cluster> driver_;

@@ -16,6 +16,8 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -28,8 +30,11 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <vector>
+#include <unordered_set>
+#include <utility>
 
 #include "hostdev/observability_event_descriptor.h"
 
@@ -567,6 +572,26 @@ void JitBuildEnv::init(
     this->firmware_binary_root_ = this->out_firmware_root_;
 }
 
+JitBuildEnv::BuildTimeOptions JitBuildEnv::build_time_options() const {
+    if (frozen_options_) {
+        return *frozen_options_;
+    }
+    return {
+        .force_jit_compile = rtoptions_->get_force_jit_compile(),
+        .build_map = rtoptions_->get_build_map_enabled(),
+        .streaming_profiler = rtoptions_->get_streaming_profiler_enabled(),
+        .log_commands = rtoptions_->get_log_kernels_compilation_commands(),
+        .watcher = rtoptions_->get_watcher_enabled(),
+        .dump_commands = rtoptions_->get_dump_build_commands(),
+        .profiler = rtoptions_->get_profiler_enabled(),
+    };
+}
+
+void JitBuildEnv::freeze() {
+    frozen_options_ = build_time_options();
+    rtoptions_ = nullptr;
+}
+
 JitBuildState::JitBuildState(const JitBuildEnv& env, const JitBuiltStateConfig& build_config, const Hal& hal) :
     env_(env),
     is_fw_(build_config.is_fw),
@@ -751,7 +776,7 @@ void JitBuildState::write_build_state_hash(const string& out_dir) const {
 bool JitBuildState::warmed_elf_reusable(std::string_view kernel_name) const {
     // TT_METAL_FORCE_JIT_COMPILE bypasses all reuse; both the local fast path and the remote gate
     // (remote_kernel_cached) consult this predicate, so both recompile when it is set.
-    if (env_.get_rtoptions().get_force_jit_compile()) {
+    if (env_.build_time_options().force_jit_compile) {
         return false;
     }
     // Derive the ELF path from the canonical accessor (the same path the preprocess-and-ship client
@@ -829,7 +854,7 @@ void JitBuildState::compile_one(const string& out_dir, const JitBuildSettings* s
     const tt::jit_build::TargetRecipe recipe = export_target_recipe(settings);
 
     std::string cflags = recipe.cflags;
-    if (env_.get_rtoptions().get_build_map_enabled()) {
+    if (env_.build_time_options().build_map) {
         cflags += " -save-temps=obj -fdump-tree-all -fdump-rtl-all";
     }
 
@@ -852,7 +877,7 @@ void JitBuildState::compile_one(const string& out_dir, const JitBuildSettings* s
     // the SOURCE, not of the build recipe, so folding it into the cache key would split the cache for no
     // reason. It is stable for a given source identity, so a cached object never disagrees with a freshly
     // compiled one.
-    if (env_.get_rtoptions().get_streaming_profiler_enabled()) {
+    if (env_.build_time_options().streaming_profiler) {
         // Firmware has no JitBuildSettings; its source identity is the source path itself plus the target,
         // which is stable across build configs (out_dir is not -- it carries the build key, and keying on it
         // would mint a fresh tu_id per config for the same source).
@@ -879,11 +904,11 @@ void JitBuildState::compile_one(const string& out_dir, const JitBuildSettings* s
         obj_temp_path,
         temp_d_path);
 
-    if (env_.get_rtoptions().get_log_kernels_compilation_commands()) {
+    if (env_.build_time_options().log_commands) {
         log_info(tt::LogBuildKernels, "    g++ compile cmd: {}", fmt::join(args, " "));
     }
 
-    if (env_.get_rtoptions().get_watcher_enabled() && settings) {
+    if (env_.build_time_options().watcher && settings) {
         log_kernel_defines_and_args(
             out_dir, settings->get_full_kernel_name(), fmt::format("{}", fmt::join(defines, " ")));
     }
@@ -899,7 +924,7 @@ void JitBuildState::compile_one(const string& out_dir, const JitBuildSettings* s
 }
 
 bool JitBuildState::need_compile(const string& out_dir, const string& obj) const {
-    return env_.get_rtoptions().get_force_jit_compile() || !fs::exists(out_dir + obj) ||
+    return env_.build_time_options().force_jit_compile || !fs::exists(out_dir + obj) ||
            !jit_build::dependencies_up_to_date(out_dir, obj);
 }
 
@@ -929,7 +954,7 @@ std::bitset<JitBuildState::kMaxBuildBitset> JitBuildState::compile(
     BuildCacheTelemetry::inst().record_compile(
         static_cast<uint32_t>(this->srcs_.size()), static_cast<uint32_t>(compiled.count()));
 
-    if (env_.get_rtoptions().get_watcher_enabled()) {
+    if (env_.build_time_options().watcher) {
         dump_kernel_defines_and_args(env_.get_out_kernel_root_path());
     }
     return compiled;
@@ -943,7 +968,7 @@ bool JitBuildState::need_link(const string& out_dir) const {
 void JitBuildState::link(const string& out_dir, const JitBuildSettings* settings, const string& link_objs) const {
     string cmd{"cd " + out_dir + " && " + env_.gpp_};
     string lflags = this->lflags_;
-    if (env_.get_rtoptions().get_build_map_enabled()) {
+    if (env_.build_time_options().build_map) {
         lflags += "-Wl,-Map=" + out_dir + this->target_name_ + ".map ";
         lflags += "-save-temps=obj -fdump-tree-all -fdump-rtl-all ";
     }
@@ -970,13 +995,13 @@ void JitBuildState::link(const string& out_dir, const JitBuildSettings* settings
     std::string elf_name = out_dir + this->target_name_ + ".elf";
     jit_build::utils::FileRenamer elf_file(elf_name);
     cmd += "-o " + elf_file.path();
-    if (env_.get_rtoptions().get_log_kernels_compilation_commands()) {
+    if (env_.build_time_options().log_commands) {
         log_info(tt::LogBuildKernels, "    g++ link cmd: {}", cmd);
     }
     jit_build::utils::FileRenamer log_file(elf_name + ".log");
     fs::remove(log_file.path());
     bool result =
-        tt::jit_build::utils::run_command(cmd, log_file.path(), env_.get_rtoptions().get_dump_build_commands());
+        tt::jit_build::utils::run_command(cmd, log_file.path(), env_.build_time_options().dump_commands);
     report_result(this->target_name_, "link", cmd, log_file.path(), result);
     jit_build::utils::FileRenamer dephash_file(elf_name + ".dephash");
     std::ofstream hash_file(dephash_file.path());
@@ -1019,7 +1044,7 @@ void JitBuildState::extract_zone_src_locations(const std::string& out_dir) const
     // Multiple kernels are compiled in parallel; without serialization their grep outputs
     // interleave in the file, producing corrupted lines that fail to parse.
     static std::mutex zone_log_mutex;
-    if (env_.get_rtoptions().get_profiler_enabled()) {
+    if (env_.build_time_options().profiler) {
         std::lock_guard<std::mutex> lk(zone_log_mutex);
         if (new_log.exchange(false) && std::filesystem::exists(tt::tt_metal::NEW_PROFILER_ZONE_SRC_LOCATIONS_LOG)) {
             std::remove(tt::tt_metal::NEW_PROFILER_ZONE_SRC_LOCATIONS_LOG.c_str());
@@ -1031,7 +1056,7 @@ void JitBuildState::extract_zone_src_locations(const std::string& out_dir) const
 
         auto cmd = fmt::format("grep KERNEL_PROFILER {}*.o.log", out_dir);
         tt::jit_build::utils::run_command(
-            cmd, tt::tt_metal::NEW_PROFILER_ZONE_SRC_LOCATIONS_LOG, env_.get_rtoptions().get_dump_build_commands());
+            cmd, tt::tt_metal::NEW_PROFILER_ZONE_SRC_LOCATIONS_LOG, env_.build_time_options().dump_commands);
     }
 }
 
@@ -1283,7 +1308,11 @@ void jit_build_subset(JitBuildStateSubset build_subset, const JitBuildSettings* 
 }
 
 void launch_build_step(const std::function<void()>& build_func, std::vector<std::shared_future<void>>& events) {
-    events.emplace_back(detail::async(build_func));
+    // A step keeps the command priority of the thread that launched it, whichever thread runs it.
+    events.emplace_back(detail::async([build_func, low = jit_build::utils::LowPriorityCommands::active()] {
+        const jit_build::utils::LowPriorityCommands priority(low);
+        build_func();
+    }));
 }
 
 void sync_build_steps(std::vector<std::shared_future<void>>& events) {
@@ -1326,8 +1355,174 @@ bool jit_build_once_no_wait(size_t hash, const std::function<void()>& build_fn) 
     return status != JitBuildCache::BuildOnceStatus::InProgress;
 }
 
+namespace {
+// Kernel builds queued by dry runs wait in a queue of their own. One feeder thread hands them to the executor through
+// detail::async(), the entry every other user takes, and leaves one worker free of them: work that somebody waits
+// for (a test's own compile, a firmware build) still finds a worker behind a long backlog. A build names its owner,
+// the build environment manager it reads from, so that the owner can drop its builds before it goes away.
+struct AheadBuild {
+    const void* owner;
+    std::function<size_t()> build;
+};
+std::mutex ahead_mutex;  // guards the state below
+std::condition_variable ahead_changed;
+std::deque<AheadBuild> ahead_queue;
+std::unordered_map<const void*, size_t> ahead_running;  // builds taken off the queue and not finished, per owner
+size_t ahead_in_flight = 0;                              // the sum of ahead_running
+size_t ahead_waiters = 0;                                // threads inside wait_for_ahead_builds
+bool ahead_builds_held = false;                          // experiment: queued builds stay in the queue
+bool ahead_feeder_stop = false;
+std::thread ahead_feeder;
+std::atomic<size_t> ahead_built{0};
+// Kernels whose build has been queued in this process; forgotten with the build cache.
+std::unordered_set<size_t> ahead_build_hashes;
+
+// Takes the next build off the queue for the caller to run. Under ahead_mutex.
+AheadBuild take_ahead_build() {
+    AheadBuild item = std::move(ahead_queue.front());
+    ahead_queue.pop_front();
+    ++ahead_in_flight;
+    ++ahead_running[item.owner];
+    return item;
+}
+
+void run_ahead_build(const AheadBuild& item) {
+    {
+        // The compilers of a queued build run at low priority and off one core, so they do not slow the thread that
+        // runs the tests. TT_METAL_AHEAD_BUILD_PRIORITY=normal is a temporary switch for comparing the two.
+        static const bool low = [] {
+            const char* priority = std::getenv("TT_METAL_AHEAD_BUILD_PRIORITY");
+            return priority == nullptr || std::string_view(priority) != "normal";
+        }();
+        const jit_build::utils::LowPriorityCommands priority(low);
+        try {
+            ahead_built += item.build();
+        } catch (const std::exception& e) {
+            log_debug(tt::LogBuildKernels, "A kernel build queued by a dry run failed: {}", e.what());
+        }
+    }
+    const std::lock_guard<std::mutex> lock(ahead_mutex);
+    --ahead_in_flight;
+    if (--ahead_running[item.owner] == 0) {
+        ahead_running.erase(item.owner);
+    }
+    ahead_changed.notify_all();
+}
+
+void feed_ahead_builds() {
+    const size_t limit = std::max<size_t>(1, detail::GetExecutor().num_workers() - 1);
+    std::unique_lock<std::mutex> lock(ahead_mutex);
+    while (true) {
+        ahead_changed.wait(lock, [&] {
+            const bool may_start = !ahead_builds_held || ahead_waiters > 0;
+            return ahead_feeder_stop || (!ahead_queue.empty() && may_start && ahead_in_flight < limit);
+        });
+        if (ahead_feeder_stop) {
+            return;
+        }
+        auto item = std::make_shared<AheadBuild>(take_ahead_build());
+        lock.unlock();
+        detail::async([item] { run_ahead_build(*item); });
+        lock.lock();
+    }
+}
+
+// Process exit: the backlog is dropped, never run. A build already on a worker finishes there.
+void stop_ahead_builds() {
+    {
+        const std::lock_guard<std::mutex> lock(ahead_mutex);
+        ahead_queue.clear();
+        ahead_feeder_stop = true;
+    }
+    ahead_changed.notify_all();
+    if (ahead_feeder.joinable()) {
+        ahead_feeder.join();
+    }
+}
+}  // namespace
+
+void hold_ahead_builds(bool hold) {
+    {
+        const std::lock_guard<std::mutex> lock(ahead_mutex);
+        ahead_builds_held = hold;
+    }
+    ahead_changed.notify_all();
+}
+
+bool first_ahead_build_of(size_t kernel_hash) {
+    const std::lock_guard<std::mutex> lock(ahead_mutex);
+    return ahead_build_hashes.insert(kernel_hash).second;
+}
+
+void queue_ahead_build(const void* owner, std::function<size_t()> build_fn) {
+    {
+        const std::lock_guard<std::mutex> lock(ahead_mutex);
+        ahead_queue.push_back({owner, std::move(build_fn)});
+        if (!ahead_feeder.joinable() && !ahead_feeder_stop) {
+            // The executor exists before the exit handler is registered, so it is destroyed after the handler ran.
+            detail::GetExecutor();
+            ahead_feeder = std::thread(feed_ahead_builds);
+            std::atexit(stop_ahead_builds);
+        }
+    }
+    ahead_changed.notify_all();
+}
+
+size_t wait_for_ahead_builds(bool drop_queued) {
+    std::unique_lock<std::mutex> lock(ahead_mutex);
+    if (drop_queued) {
+        ahead_queue.clear();
+    }
+    // A wait also starts held builds, and the waiting thread builds too: with the worker the feeder leaves free, a
+    // wait uses every CPU.
+    ++ahead_waiters;
+    ahead_changed.notify_all();
+    while (!ahead_queue.empty()) {
+        const AheadBuild item = take_ahead_build();
+        lock.unlock();
+        run_ahead_build(item);
+        lock.lock();
+    }
+    ahead_changed.wait(lock, [] { return ahead_queue.empty() && ahead_in_flight == 0; });
+    --ahead_waiters;
+    return ahead_built;
+}
+
+void drop_ahead_builds_of(const void* owner) {
+    std::unique_lock<std::mutex> lock(ahead_mutex);
+    std::erase_if(ahead_queue, [owner](const AheadBuild& item) { return item.owner == owner; });
+    ahead_changed.wait(lock, [owner] { return !ahead_running.contains(owner); });
+}
+
+bool ahead_builds_pending() {
+    const std::lock_guard<std::mutex> lock(ahead_mutex);
+    return !ahead_queue.empty() || ahead_in_flight > 0;
+}
+
+namespace {
+std::mutex queued_names_mutex;
+std::unordered_set<std::string> queued_names_seen;
+std::vector<std::string> queued_names;
+}  // namespace
+
+void note_queued_ahead_build(std::string kernel) {
+    const std::lock_guard<std::mutex> lock(queued_names_mutex);
+    if (queued_names_seen.insert(kernel).second) {
+        queued_names.push_back(std::move(kernel));
+    }
+}
+
+std::vector<std::string> take_queued_ahead_builds() {
+    const std::lock_guard<std::mutex> lock(queued_names_mutex);
+    return std::exchange(queued_names, {});
+}
+
 void jit_build_cache_clear() {
     JitBuildCache::inst().clear();
+    {
+        const std::lock_guard<std::mutex> lock(ahead_mutex);
+        ahead_build_hashes.clear();
+    }
     jit_build::clear_file_hash_cache();
 }
 
