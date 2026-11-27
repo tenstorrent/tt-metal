@@ -1,6 +1,6 @@
 # t800: exabox weight caches, the first 6 s clip, the batched-job recipe
 
-State at 05:25 PST 2026-11-27 (exabox clocks and this host's `date` are UTC = PST + 8 h). Run 3070.
+State at 06:10 PST 2026-11-27 (exabox clocks and this host's `date` are UTC = PST + 8 h). Runs 3070, 3092. Task done.
 
 ## Done
 
@@ -118,6 +118,25 @@ State at 05:25 PST 2026-11-27 (exabox clocks and this host's `date` are UTC = PS
   a09u02 and a09u08 (both out), b05u08 (b-row, the trays project's).
 - Old files here, no longer used: `probe2.sh`, `finish2.sh`, `move.list`, the `*a09u02*` state files.
 
+## Results since 05:27 PST (driver `t800-stage5` ended rc 0)
+
+- **bh-glx-120-a06u08 is node 3, in `auto` since 05:27 PST** (`stage-bh-glx-120-a06u08.verdict`: PASS). Cold-start:
+  job 240838 (`--time 2`) cut after 59 s, exit 75; its repeat 240873 was submitted with `min=30` and read the
+  108 G in 214 s: the live test of the repeat lengthening. Stage job 240881 (`minutes=15`: the live test of a
+  job over 10 min): rc 0 after 364 s, transformer cache load 12 s, 2 cells 10.573 s / 1150 ms and 10.548 s /
+  1151 ms per step, md5 = reference, node idle afterwards. Data:
+  `/home/smarton/fasth3/data/exabox/stage-a06u08-1127T132021/`.
+- **`/data/smarton/fasth3/long-repeat.on` exists since 05:27 PST:** every FastH3 run's repeat after exit 75 now
+  gets 30 min. Off: `ssh exabox-login rm /data/smarton/fasth3/long-repeat.on`.
+- **Moves (`moves.log`):** job 240877 (t767-batch) moved bh-glx-120-a07u02 -> bh-glx-120-a06u08 (accepted by
+  `scontrol update`); 240886 (t789-b243) stayed (no shorter wait elsewhere). Owner task told by `ttp note`.
+- The driver's two ledger calls were refused (`ttp: give an end`): `stage.sh` now passes `--expires 7d`, and both
+  entries were made by hand in run 3092.
+- **06:04 PST: the route to exabox stalled** (`ssh exabox-login`: `Connection timed out during banner exchange`
+  on the local forward 127.0.0.1:22788, three tries until 06:09 PST; the forward is not a process of ours).
+  `finish3.sh` got the file listing and `alloc.log` lines (`final.txt`) but no squeue or sinfo, and
+  `submit.sh jobs` (JOBS.md) could not run: the next submit of any task rewrites it with the move line.
+
 ## Follow-ups for the final hand-off
 
 - Make `--share-build` and `FH_SHARE_KERNELS=auto` the default (run 2 passed); first one check that a
@@ -131,18 +150,7 @@ State at 05:25 PST 2026-11-27 (exabox clocks and this host's `date` are UTC = PS
 
 ## Next step (the wake)
 
-1. Read `tt-project/t800/final.txt` (written by `finish3.sh` when the driver's rc file appears; else run
-   `tt-project/t800/finish3.sh > tt-project/t800/final.txt 2>&1`).
-2. `stage-bh-glx-120-a06u08.verdict`: PASS = `.ok` written, ledger entries made (node, and the switch if
-   `long-repeat.on` is listed), moves in `moves.log` (a REFUSED move: `ttp note` to the owner task to resubmit
-   through the wrapper). FAIL: quote the job's last 20 log lines and first error line; a sick node = the driver
-   took the new nodes out and notified: say so. Was the cold-start repeat submitted with `min=30`, and did the
-   15 min stage job run under `minutes=15`?
-3. EXABOX.md: the a06u08 row of the node table (STAGE3) and the state of the switch; `submit.sh jobs`; commit
-   the new state files and `final.txt` with tp-commit.
-4. `ttp obligation receipt o93 "<evidence>"` if judged complete, else progress.
-5. Clean up: `git worktree remove tt-project/worktrees/t800a`; `squeue -u smarton` shows nothing of t800;
-   `tp-commit --check` lists none of ours; `done` hand-off with the conclusion paragraph and the timing section.
+None: the task is done. Left for others is in "Follow-ups for the final hand-off" and the hand-off.
 
 ## Timing section of job 240095, second timed generation (verbatim, log prefix trimmed)
 

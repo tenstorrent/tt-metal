@@ -1,0 +1,1 @@
+PASS: runs stage-check-a06u08-1127T131404, stage-warm-a06u08-1127T131459 and stage-a06u08-1127T132021 (jobs 240838,240873,240881) rc 0, 2 rows, md5 equal, node idle afterwards; .ok written 2026-11-27T13:27:32Z

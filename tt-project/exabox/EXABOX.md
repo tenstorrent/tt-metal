@@ -9,11 +9,13 @@ Slurm cluster; blx04 stays the first box. Use exabox when blx04's queue is the b
 **First clip in at 01:15 PST 11-27:** bh-glx-120-a07u08 (bh_wan_machines), Slurm job 240095, run `smoke6s-1127T083132`: 1138 and 1149 ms/step, whole clip 10.43 and 10.48 s (blx04: 1042 and 1049 ms/step, 9.66 and 9.70 s). The cold fill took the first 4 device job(s) of 10 min each; the job that made the clip started with 105 G of caches and ran 407 s from start to end.
 <!-- t778-recipe-status-end -->
 
-State at 05:25 PST 11-27 (task #800). **Size the job to the batch:** start-up, load and first generation about
+State at 06:10 PST 11-27 (task #800): three nodes take jobs: bh-glx-120-a07u08, bh-glx-120-a07u02 and, since
+05:27 PST 11-27, bh-glx-120-a06u08 (bh-glx-120-a09u02 and bh-glx-120-a09u08 failed their checks: "Nodes").
+**Size the job to the batch:** start-up, load and first generation about
 4-6 min once, then the measured work, 2 min free; one model load per batch. A device job is 10 min unless
 `--time` asks for more, at most 30 and never 20 (coordinator decision 04:55 PST 11-27, charter Resources; no
 value of 1200 anywhere: the wrapper refuses 20). A repeat after exit 75 gets 30 min while
-`/data/smarton/fasth3/long-repeat.on` exists on exabox (see "A job that keeps exiting 75").
+`/data/smarton/fasth3/long-repeat.on` exists on exabox: on since 05:27 PST 11-27 (see "A job that keeps exiting 75").
 
 <!-- t800-batch-start -->
 **First batched job (task #800): job 240600 on bh-glx-120-a07u02, rc 0 after 311 s (03:42-03:48 PST 11-27).**
@@ -52,7 +54,7 @@ a cache.
 - **Weights (every node):** the four 10Eros-Max models are complete in
   `/data/smarton/fasth3/dit_cache/eros/minimax-h3` (transformer 39 G, text encoder 47 G, VAE decoder 9 G, audio
   decoder 0.5 G; shared file system, filled once by jobs 240036-240084). A job loads them in 27-62 s
-  (`4 HIT / 0 MISS`) on bh-glx-120-a07u08 and bh-glx-120-a07u02, which have read them before. A node's first
+  (`4 HIT / 0 MISS`) on bh-glx-120-a07u08, bh-glx-120-a07u02 and (since 05:27 PST 11-27) bh-glx-120-a06u08, which have read them before. A node's first
   job reads them from the file server (231 s for the transformer in job 240145). Nobody converts them again.
   Another checkpoint, mesh or dtype is not cached: see "Cold job".
 - **Kernels:** per tree in `/data/smarton/fasth3/jit/<tree>`, shared by the nodes. A new tree name starts at 0 M
@@ -130,9 +132,9 @@ one work item was given up on ("Statically allocated circular buffers in program
 `/data/smarton/fasth3/long-repeat.on` exists on exabox (or the run brought a file `long-repeat.on` with
 `--with`), the wrapper gives the repeat 30 min instead of the run's `--time` (`remote/fh-submit.sh`; `alloc.log`
 then shows `min=30` in the submit line). Running chains gain at their next repeat without a resubmit. Off for
-everyone: `ssh exabox-login rm /data/smarton/fasth3/long-repeat.on`. Task #800's stage driver creates the
-switch only after it saw a 30 min repeat run (state: `tt-project/t800/NOTES.md`); until then repeats stay at
-the run's `--time`.
+everyone: `ssh exabox-login rm /data/smarton/fasth3/long-repeat.on`. **On since 05:27 PST 11-27:** task #800's
+stage driver created the switch after job 240873 ran as the 30 min repeat of job 240838 (exit 75; `min=30` in
+`alloc.log`) and the 15 min stage job 240881 ended rc 0 on bh-glx-120-a06u08.
 
 **The batched job stops a repeat that makes no progress** (`jobs/h3-batch.sh`): it exits 75 only when the job
 finished at least one cell, or ran out of time while the kernel cache grew by more than 50 M (size read before
@@ -352,7 +354,7 @@ not. All 16 nodes are Blackhole galaxies (32 chips). "CI health" is the cluster'
 | bh-glx-120-a07u08 | idle | 32 chips on the bus, 32 bound; tests and triage PASS | 317 G | none | candidate 1 |
 | bh-glx-120-a06u02 | idle | 32/32; tests and triage PASS | 214 G | 0/32 chips since 11-12 (repaired since: 32/32 now) | **no: held for others** (lent to another person for reboot tests; project Quad's note, 11-26) |
 | bh-glx-120-a07u02 | idle | 32/32; tests PASS; triage WARN (PCIe bridge AER) | 321 G | under 32/32 chips, 52 refusals | candidate 2 |
-| bh-glx-120-a06u08 | idle | 32/32; tests and triage PASS | 239 G | 2 passes, 58 hangs | **node 3** (staged). Pre-check job 240835 passed at 05:14 PST 11-27 (5648 MiB of hugepages free, 33 chip entries). STAGE3: cold-start run and stage job by `tt-project/t800/stage.sh` (driver `t800-stage5`); in `auto` once `nodes/bh-glx-120-a06u08.ok` exists (verdict: `tt-project/t800/stage-bh-glx-120-a06u08.verdict`) |
+| bh-glx-120-a06u08 | idle | 32/32; tests and triage PASS | 239 G | 2 passes, 58 hangs | **node 3: in use since 05:27 PST 11-27** (`nodes/bh-glx-120-a06u08.ok`). Pre-check job 240835 (5648 MiB of hugepages free), cold-start jobs 240838 (cut on purpose, exit 75) and 240873 (its 30 min repeat: 108 G read in 214 s), stage job 240881 under a 15 min limit: rc 0 after 364 s, 2 cells 10.573 s / 1150 ms and 10.548 s / 1151 ms per step, md5 = reference, node idle afterwards |
 | bh-glx-120-a09u02 | idle | 32/32; tests PASS; triage WARN (PCIe bridge AER) | 103 G | tray 4 lost | **out: no free hugepages** (HugePages_Free 0 of 1412 at 04:59 PST 11-27; stage job 240694 ended exit 124 in the weight load, 240766 was cancelled; cold-start job 240759 rc 0 in 210 s). Ledger #6409. Back only after a pre-check passes; we change nothing on the node |
 | bh-glx-120-a09u08 | idle | 32/32; tests PASS; triage WARN | 8.6 G | about 6 G free memory | **out: no memory** (pre-check job 240834, 05:13 PST 11-27: 4 G of 566 G available with the node idle, HugePages_Free 0 of 1412; the job ended exit 32 before any device use). Back only after a pre-check passes; we change nothing on the node |
 | bh-glx-120-a08u02 | drained by the cluster when our build job 239740 was about to start, 22:19 PST (`Reason=prolog:hc:239740:smi_snapshot`): the health check every job's prolog runs could not read all chips, because tray 4 (8 of the 32 chips) has had no power since 05:22 PST 11-26 (data centre ticket DIIM-909) | failed at 07:02 PST (no device answer on one PCIe id) | - | tray 4 powered off since 05:22 PST 11-26 (DIIM-909) | **keep off** |

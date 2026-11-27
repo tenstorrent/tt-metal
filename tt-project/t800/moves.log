@@ -1,0 +1,4 @@
+node bh-glx-120-a09u08: not cleared (no .ok)
+node bh-glx-120-a09u02: not cleared (no .ok)
+MOVED job 240877 (smarton-fasth3-t767-batch) bh-glx-120-a07u02 -> bh-glx-120-a06u08 (1 ahead on bh-glx-120-a07u02, 0 on bh-glx-120-a06u08)
+job 240886 (smarton-fasth3-t789-b243): stays on bh-glx-120-a07u02 (1 of our jobs ahead; best other node bh-glx-120-a07u08 has 1)

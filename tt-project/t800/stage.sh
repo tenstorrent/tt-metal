@@ -83,11 +83,11 @@ for n in bh-glx-120-a09u08 bh-glx-120-a06u08; do
       || { say "$n: passed but the .ok file could not be written (ssh): relaunch this script"; exit 75; }
     echo "PASS: runs $crun, $wrun and $run (jobs $jobs) rc 0, 2 rows, md5 equal, node $st afterwards; .ok written $stamp" > $V
     $TTP machines change add exabox "/data/smarton/fasth3/nodes/$n.ok: FastH3's wrapper now also sends jobs to $n (charter Resources 05:04 PST 11-27; cleared by t800 runs $crun, $wrun and $run)" \
-      --undo "none: permanent by the coordinator's decision; take the node out with: rm /data/smarton/fasth3/nodes/$n.ok" 2>&1 | tail -1
+      --undo "none: permanent by the coordinator's decision; take the node out with: rm /data/smarton/fasth3/nodes/$n.ok" --expires 7d 2>&1 | tail -1
     if [ -n "$long" ] && ! xr "test -e $F/long-repeat.on"; then  # the 30 min repeat and a job over 10 min both worked on our own runs: on for every run
       x "echo '$stamp on by t800 (coordinator 04:55 PST 11-27): a repeat after exit 75 gets 30 min; tested by runs $wrun and $run; off: rm this file' > $F/long-repeat.on" && \
       $TTP machines change add exabox "/data/smarton/fasth3/long-repeat.on: every FastH3 run's repeat after exit 75 now asks Slurm for 30 min instead of its own limit (coordinator decision 04:55 PST 11-27; tested by t800 runs $wrun and $run)" \
-        --undo "none: permanent by the coordinator's decision; off switch: ssh exabox-login rm /data/smarton/fasth3/long-repeat.on" 2>&1 | tail -1
+        --undo "none: permanent by the coordinator's decision; off switch: ssh exabox-login rm /data/smarton/fasth3/long-repeat.on" --expires 7d 2>&1 | tail -1
     fi
     ids=$(xr "squeue -h -u smarton -t PD --sort=V -o '%i %j' 2>/dev/null | grep -vi topology | grep -v -e fasth3-stage -e fasth3-t800 | cut -d' ' -f1 | paste -sd' '")
     mv=$($SUB move --by t800 $ids 2>&1); echo "$mv" | tee -a $T/moves.log

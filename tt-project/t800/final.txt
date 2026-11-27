@@ -1,0 +1,75 @@
+== driver rc: 0
+[stage 13:14:01] bh-glx-120-a09u08: SKIP: pre-check run stage-check-a09u08-1127T131343: did not run (; run.rc RUN_RC=11 2026-11-27T13:13:52Z device job none none (run2, run 1 of at most 1) )
+[fh-sync] tree t764tip is already at f5a3c0431f34 patch=none: unchanged built=yes
+lint: WARNING /data/smarton/fasth3/runs/stage-check-a06u08-1127T131404 is on network fs nfs4; device jobs should read only local disk
+[chain] 2026-11-27 13:14:14 run: submitted job 240835
+run=stage-check-a06u08-1127T131404
+remote=exabox-login:/data/smarton/fasth3/runs/stage-check-a06u08-1127T131404
+retry_when: /home/smarton/fasth3/tt-metal/tt-project/exabox/submit.sh status stage-check-a06u08-1127T131404
+then: /home/smarton/fasth3/tt-metal/tt-project/exabox/submit.sh fetch stage-check-a06u08-1127T131404
+[stage 13:14:21] bh-glx-120-a06u08: pre-check run stage-check-a06u08-1127T131404
+/home/smarton/fasth3/data/exabox/stage-check-a06u08-1127T131404
+[stage 13:14:59] bh-glx-120-a06u08: pre-check run.rc [RUN_RC=0 2026-11-27T13:14:30Z device job 240835 COMPLETED (run, run 1 of at most 1) ] NODE_CHECK=fit [node-check] bh-glx-120-a06u08: 5648 MiB of hugepages free, 33 chips
+[fh-sync] tree t764tip is already at f5a3c0431f34 patch=none: unchanged built=yes
+lint: WARNING /data/smarton/fasth3/runs/stage-warm-a06u08-1127T131459 is on network fs nfs4; device jobs should read only local disk
+[chain] 2026-11-27 13:15:08 run: submitted job 240838
+run=stage-warm-a06u08-1127T131459
+remote=exabox-login:/data/smarton/fasth3/runs/stage-warm-a06u08-1127T131459
+retry_when: /home/smarton/fasth3/tt-metal/tt-project/exabox/submit.sh status stage-warm-a06u08-1127T131459
+then: /home/smarton/fasth3/tt-metal/tt-project/exabox/submit.sh fetch stage-warm-a06u08-1127T131459
+[stage 13:15:11] bh-glx-120-a06u08: cold-start run stage-warm-a06u08-1127T131459
+/home/smarton/fasth3/data/exabox/stage-warm-a06u08-1127T131459
+[stage 13:20:20] bh-glx-120-a06u08: cold-start run.rc [RUN_RC=0 2026-11-27T13:20:15Z device job 240873 COMPLETED (run2, run 2 of at most 6) ] [warm] read ended rc=124 after 59 s; Mem:             377          58         148           0         170         313;[warm] read ended rc=0 after 214 s; Mem:             377          58          95           0         223         314
+[stage 13:20:21] bh-glx-120-a06u08: 30 min repeat: 2026-11-27T13:16:24Z submit job=240873 node=bh-glx-120-a06u08 part=bh_wan_machines mode=device min=30 name=stage-warm-a06u08 trees=t764tip purpose=t800_cold-start_step_for_bh-glx-120-a06u08,_no_device_use:_read_the_weights_and_kernel_caches_into_its_page_cache
+[fh-sync] tree t764tip is already at f5a3c0431f34 patch=none: unchanged built=yes
+lint: WARNING /data/smarton/fasth3/runs/stage-a06u08-1127T132021 is on network fs nfs4; device jobs should read only local disk
+[chain] 2026-11-27 13:20:32 run: submitted job 240881
+run=stage-a06u08-1127T132021
+remote=exabox-login:/data/smarton/fasth3/runs/stage-a06u08-1127T132021
+retry_when: /home/smarton/fasth3/tt-metal/tt-project/exabox/submit.sh status stage-a06u08-1127T132021
+then: /home/smarton/fasth3/tt-metal/tt-project/exabox/submit.sh fetch stage-a06u08-1127T132021
+[stage 13:20:35] bh-glx-120-a06u08: stage run stage-a06u08-1127T132021
+/home/smarton/fasth3/data/exabox/stage-a06u08-1127T132021
+[stage 13:27:32] bh-glx-120-a06u08: run.rc [RUN_RC=0 2026-11-27T13:26:50Z device job 240881 COMPLETED (run, run 1 of at most 2) ] rows 2 md5 a38d0b828c08289b1323836d82cedb4c node state after [idle] jobs 240838,240873,240881
+ttp: give an end: --expires <delay or time>, --until-probe <command> or --until-task <id>
+ttp: give an end: --expires <delay or time>, --until-probe <command> or --until-task <id>
+node bh-glx-120-a09u08: not cleared (no .ok)
+node bh-glx-120-a09u02: not cleared (no .ok)
+MOVED job 240877 (smarton-fasth3-t767-batch) bh-glx-120-a07u02 -> bh-glx-120-a06u08 (1 ahead on bh-glx-120-a07u02, 0 on bh-glx-120-a06u08)
+job 240886 (smarton-fasth3-t789-b243): stays on bh-glx-120-a07u02 (1 of our jobs ahead; best other node bh-glx-120-a07u08 has 1)
+[stage 13:27:42] bh-glx-120-a06u08: PASS: runs stage-check-a06u08-1127T131404, stage-warm-a06u08-1127T131459 and stage-a06u08-1127T132021 (jobs 240838,240873,240881) rc 0, 2 rows, md5 equal, node idle afterwards; .ok written 2026-11-27T13:27:32Z
+[stage 13:27:42] staging over: bh-glx-120-a09u08 SKIP;bh-glx-120-a06u08 PASS
+== tt-project/t800/stage-bh-glx-120-a06u08.verdict: PASS: runs stage-check-a06u08-1127T131404, stage-warm-a06u08-1127T131459 and stage-a06u08-1127T132021 (jobs 240838,240873,240881) rc 0, 2 rows, md5 equal, node idle afterwards; .ok written 2026-11-27T13:27:32Z
+== tt-project/t800/stage-bh-glx-120-a09u08.verdict: SKIP: pre-check run stage-check-a09u08-1127T131343 (job 240834, 05:13 PST): not fit: only 4 G of host memory available (554 of 566 G used with the node idle) and HugePages_Free 0 of 1412; left out until a later pre-check passes
+== tt-project/t800/check-bh-glx-120-a06u08.run: stage-check-a06u08-1127T131404
+== tt-project/t800/check-bh-glx-120-a09u08.run: stage-check-a09u08-1127T131343
+== tt-project/t800/warm-bh-glx-120-a06u08.run: stage-warm-a06u08-1127T131459
+== tt-project/t800/warm-bh-glx-120-a09u02.run: stage-warm-a09u02-1127T125338
+== tt-project/t800/stage-bh-glx-120-a06u08.run: stage-a06u08-1127T132021
+== tt-project/t800/stage-bh-glx-120-a09u02.run: stage-a09u02-1127T125733
+== moves.log
+node bh-glx-120-a09u08: not cleared (no .ok)
+node bh-glx-120-a09u02: not cleared (no .ok)
+MOVED job 240877 (smarton-fasth3-t767-batch) bh-glx-120-a07u02 -> bh-glx-120-a06u08 (1 ahead on bh-glx-120-a07u02, 0 on bh-glx-120-a06u08)
+job 240886 (smarton-fasth3-t789-b243): stays on bh-glx-120-a07u02 (1 of our jobs ahead; best other node bh-glx-120-a07u08 has 1)
+== exabox
+-rw-rw-r-- 1 smarton smarton 192 Nov 27 13:27 /data/smarton/fasth3/long-repeat.on
+-rw-rw-r-- 1 smarton smarton  59 Nov 27 13:14 /data/smarton/fasth3/nodes/bh-glx-120-a06u08.fit
+-rw-rw-r-- 1 smarton smarton 229 Nov 27 13:27 /data/smarton/fasth3/nodes/bh-glx-120-a06u08.ok
+2026-11-27T12:33:42Z submit job=240694 node=bh-glx-120-a09u02 part=bh_wan_machines mode=device min=10 name=stage-a09u02 trees=t764tip purpose=t800_stage_job:_the_first_job_of_ours_on_bh-glx-120-a09u02_(batched_dense_6_s,_seed_0_x_2),_to_clear_it_as_a_FastH3_node
+2026-11-27T12:33:44Z start job=240694 node=bh-glx-120-a09u02 part=bh_wan_machines mode=device name=stage-a09u02
+2026-11-27T12:53:48Z submit job=240759 node=bh-glx-120-a09u02 part=bh_wan_machines mode=device min=10 name=stage-warm-a09u02 trees=t764tip purpose=t800_cold-start_step_for_bh-glx-120-a09u02,_no_device_use:_read_the_weights_and_kernel_caches_into_its_page_cache
+2026-11-27T12:53:50Z start job=240759 node=bh-glx-120-a09u02 part=bh_wan_machines mode=device name=stage-warm-a09u02
+2026-11-27T12:57:39Z submit job=240766 node=bh-glx-120-a09u02 part=bh_wan_machines mode=device min=10 name=stage-a09u02 trees=t764tip purpose=t800_stage_job:_the_first_device_job_of_ours_on_bh-glx-120-a09u02_after_its_cold-start_step_(batched_dense_6_s,_seed_0_x_2),_to_clear_it_as_a_FastH3_node
+2026-11-27T12:57:41Z start job=240766 node=bh-glx-120-a09u02 part=bh_wan_machines mode=device name=stage-a09u02
+2026-11-27T13:13:49Z submit job=240834 node=bh-glx-120-a09u08 part=bh_wan_machines mode=device min=2 name=stage-check-a09u08 trees=t764tip purpose=t800_pre-check_of_bh-glx-120-a09u08,_seconds,_no_device_use:_free_hugepages,_memory,_load
+2026-11-27T13:13:50Z start job=240834 node=bh-glx-120-a09u08 part=bh_wan_machines mode=device name=stage-check-a09u08
+2026-11-27T13:14:11Z submit job=240835 node=bh-glx-120-a06u08 part=bh_wan_machines mode=device min=2 name=stage-check-a06u08 trees=t764tip purpose=t800_pre-check_of_bh-glx-120-a06u08,_seconds,_no_device_use:_free_hugepages,_memory,_load
+2026-11-27T13:14:18Z start job=240835 node=bh-glx-120-a06u08 part=bh_wan_machines mode=device name=stage-check-a06u08
+2026-11-27T13:15:05Z submit job=240838 node=bh-glx-120-a06u08 part=bh_wan_machines mode=device min=2 name=stage-warm-a06u08 trees=t764tip purpose=t800_cold-start_step_for_bh-glx-120-a06u08,_no_device_use:_read_the_weights_and_kernel_caches_into_its_page_cache
+2026-11-27T13:15:11Z start job=240838 node=bh-glx-120-a06u08 part=bh_wan_machines mode=device name=stage-warm-a06u08
+2026-11-27T13:16:24Z submit job=240873 node=bh-glx-120-a06u08 part=bh_wan_machines mode=device min=30 name=stage-warm-a06u08 trees=t764tip purpose=t800_cold-start_step_for_bh-glx-120-a06u08,_no_device_use:_read_the_weights_and_kernel_caches_into_its_page_cache
+2026-11-27T13:16:30Z start job=240873 node=bh-glx-120-a06u08 part=bh_wan_machines mode=device name=stage-warm-a06u08
+2026-11-27T13:20:29Z submit job=240881 node=bh-glx-120-a06u08 part=bh_wan_machines mode=device min=15 name=stage-a06u08 trees=t764tip purpose=t800_stage_job:_the_first_device_job_of_ours_on_bh-glx-120-a06u08_after_its_pre-check_and_cold-start_step_(batched_dense_6_s,_seed_0_x_2),_to_clear_it_as_a_FastH3_node
+2026-11-27T13:20:35Z start job=240881 node=bh-glx-120-a06u08 part=bh_wan_machines mode=device name=stage-a06u08
+2026-11-27T13:27:38Z move job=240877 from=bh-glx-120-a07u02 to=bh-glx-120-a06u08 by=t800 reason=shorter_wait:_1_of_our_jobs_ahead_on_bh-glx-120-a07u02,_0_on_bh-glx-120-a06u08
