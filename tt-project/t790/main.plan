@@ -1,0 +1,5 @@
+# t790 main plan: <model> <frames> <reps> (run790.sh arguments). fasth3 first: its first job writes the merged weights cache.
+fasth3 158 5
+fasth3 243 5
+eros4 158 5
+eros4 243 5
