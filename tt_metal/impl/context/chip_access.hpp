@@ -91,12 +91,13 @@ namespace tt::tt_metal {
 //     in full, as the first open of a process does.
 //   - Changing the access of a context while devices created from it are open is fatal. So is asking for Live while
 //     devices opened without chip access are open: a dry pass must close its devices before it ends.
-//   - An open without chip access that throws inside MetalContext::initialize(), or while the device manager opens
-//     the devices, leaves the context torn down, not half-open: its devices are closed and the next open starts from
-//     nothing. Not if other devices of the context were already open: they and the context are left as they were.
-//     A throw later in the open (the mesh device's own setup, the fabric initializer, the realtime profiler's
-//     builds) closes the devices of that open and leaves the context as after a normal close: without chip access,
-//     nothing open. A Live open that throws is left as main leaves it.
+//   - A MetalContext::initialize() without chip access that throws part-way leaves a half-built context. It is
+//     marked, and torn down before it is used again: by the next initialize(), which then starts from nothing, or
+//     when Live is requested. Nothing is torn down while the failed open unwinds.
+//   - A throw later in an open without chip access (while the device manager opens the devices, in the mesh
+//     device's own setup, the fabric initializer, the realtime profiler's builds) leaves the context as the same
+//     failure leaves a context with chip access, which is as main leaves it: initialized, without chip access, and
+//     whatever the mesh device's destructors closed. A Live open that throws is left as main leaves it.
 //   - request_chip_access() is not safe against a device open or close on another thread: it is called from the
 //     thread that opens the devices.
 //

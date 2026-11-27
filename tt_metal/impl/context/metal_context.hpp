@@ -296,13 +296,13 @@ private:
     // refused request is counted (chip_access_fallbacks_). Fabric is no such reason: without chip access its routers
     // are built and queued, not launched (FabricFirmwareInitializer::init).
     ChipAccess decide_chip_access();
-    // teardown() for the scope guards of a failed open without chip access, which run in a destructor: it does not
-    // throw, and leaves the context not initialized whatever teardown() did.
-    void teardown_failed_open() noexcept;
     bool devices_open() const;
 
     bool initialized_ = false;
     bool force_reinit_ = false;
+    // An initialize() without chip access threw part-way: the context is half-built and is torn down before its next
+    // use.
+    bool failed_initialize_without_chip_access_ = false;
     std::atomic<ChipAccess> chip_access_{ChipAccess::Live};
     std::atomic<ChipAccess> chip_access_request_{ChipAccess::Live};
     std::map<std::string, size_t> chip_access_fallbacks_;

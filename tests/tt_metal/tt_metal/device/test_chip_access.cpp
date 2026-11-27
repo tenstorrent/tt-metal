@@ -343,9 +343,10 @@ TEST_F(ChipAccessFixture, SpecConstructorsCompileOnADeviceWithoutChipAccess) {
 }
 
 // A None initialize that throws inside MetalContext::initialize(), before the watcher server exists, as on the first
-// initialization of a process: the context is torn down by the scope guard there, which must neither throw nor
-// meet a server that is not there.
-TEST_F(ChipAccessFixture, AnInitializeWithoutChipAccessThatThrowsLeavesTheContextTornDown) {
+// initialization of a process. The context is left half-built and marked; nothing is torn down while the failure
+// unwinds. The next open tears it down and starts from nothing: without that it would be handed the half-built
+// context, which has no firmware initializer and no watcher server.
+TEST_F(ChipAccessFixture, AnInitializeWithoutChipAccessThatThrowsIsTornDownBeforeTheNextOpen) {
     open_enqueue_close(ChipAccess::None, 0xC0FFEE0B);
     MetalContext& context = MetalContext::instance();
     Cluster& cluster = context.get_cluster();
@@ -366,43 +367,38 @@ TEST_F(ChipAccessFixture, AnInitializeWithoutChipAccessThatThrowsLeavesTheContex
     rtoptions.set_feature_mesh_coords(dprint, {});
     rtoptions.set_feature_all_chips(dprint, all_chips);
 
-    // Torn down: a context that is not initialized has chip access Live and its cluster's chip I/O on.
-    EXPECT_EQ(context.chip_access(), ChipAccess::Live);
-    EXPECT_TRUE(cluster.chip_io_enabled());
+    // Still without chip access, and no chip was touched.
+    EXPECT_EQ(context.chip_access(), ChipAccess::None);
     EXPECT_EQ(cluster.blocked_chip_io(), blocked_before);
 
-    // The next opens start from nothing, without chip access and with it.
+    // The next opens work, without chip access and with it.
     open_enqueue_close(ChipAccess::None, 0xC0FFEE0C);
     const Opened live = open_enqueue_close(ChipAccess::Live, 0xC0FFEE0D);
     EXPECT_EQ(live.marker_read_back, 0xC0FFEE0Du);
+    EXPECT_EQ(cluster.blocked_chip_io(), blocked_before);
 }
 
-// With one mesh open on a context without chip access, a second open that fails leaves that mesh and the context
-// alone, as a failed second open leaves them on a context with chip access.
-TEST_F(ChipAccessFixture, AFailedOpenWithoutChipAccessLeavesAnotherOpenMeshAlone) {
-    MetalContext::request_default_chip_access(ChipAccess::None);
-    auto first = distributed::MeshDevice::create_unit_mesh(0);
-    MetalContext& context = first->impl().metal_context();
-    ASSERT_EQ(context.chip_access(), ChipAccess::None);
+// The same failure, then chip access asked back with no open in between: the half-built context is torn down in that
+// call.
+TEST_F(ChipAccessFixture, AnInitializeWithoutChipAccessThatThrowsIsTornDownWhenLiveIsAskedFor) {
+    open_enqueue_close(ChipAccess::None, 0xC0FFEE0F);
+    MetalContext& context = MetalContext::instance();
     Cluster& cluster = context.get_cluster();
-    if (cluster.number_of_devices() < 2) {
-        first->close();
-        GTEST_SKIP() << "Needs a second chip to open beside the first.";
-    }
-    const size_t blocked_before = cluster.blocked_chip_io();
+    auto& rtoptions = context.rtoptions();
+    context.teardown();
+    const auto dprint = tt::llrt::RunTimeDebugFeatureDprint;
+    const bool all_chips = rtoptions.get_feature_all_chips(dprint);
+    rtoptions.set_feature_mesh_coords(dprint, {{1000, 1000}});
+    EXPECT_ANY_THROW(context.initialize(context.resolve_dispatch_core_config(), 1, {}, DEFAULT_WORKER_L1_SIZE));
+    rtoptions.set_feature_mesh_coords(dprint, {});
+    rtoptions.set_feature_all_chips(dprint, all_chips);
+    ASSERT_EQ(context.chip_access(), ChipAccess::None);
 
-    EXPECT_ANY_THROW((void)distributed::MeshDevice::create_unit_mesh(1, /*l1_small_size=*/size_t{1} << 30));
-
-    EXPECT_EQ(context.chip_access(), ChipAccess::None);
-    EXPECT_FALSE(cluster.chip_io_enabled());
-    EXPECT_TRUE(first->is_initialized());
-    auto* device = first->impl().get_devices().at(0);
-    auto workload = make_corpus(*first, scratch_address(device), 0xC0FFEE0E);
-    auto& cq = first->mesh_command_queue();
-    EXPECT_NO_THROW(distributed::EnqueueMeshWorkload(cq, workload, /*blocking=*/true));
-    EXPECT_NO_THROW(distributed::Finish(cq));
-    EXPECT_EQ(cluster.blocked_chip_io(), blocked_before);
-    first->close();
+    EXPECT_NO_THROW(MetalContext::request_default_chip_access(ChipAccess::Live));
+    EXPECT_EQ(context.chip_access(), ChipAccess::Live);
+    EXPECT_TRUE(cluster.chip_io_enabled());
+    const Opened live = open_enqueue_close(ChipAccess::Live, 0xC0FFEE10);
+    EXPECT_EQ(live.marker_read_back, 0xC0FFEE10u);
 }
 
 // A normal initialize that throws after the context was marked initialized and before its firmware initializer exists.
@@ -436,9 +432,10 @@ TEST_F(ChipAccessFixture, ALiveInitializeThatThrowsBeforeTheLaunchLeavesALiveCon
     EXPECT_EQ(live.marker_read_back, 0xC0FFEE06u);
 }
 
-// An open without chip access that throws after the context was initialized: the context is torn down, not left
-// half-open for the next open to build on.
-TEST_F(ChipAccessFixture, AnOpenWithoutChipAccessThatThrowsLeavesTheContextTornDown) {
+// An open without chip access that throws while the device manager opens the devices (the context itself was
+// initialized by an earlier open): the context is left as the same failure leaves a context with chip access, and the
+// next opens work.
+TEST_F(ChipAccessFixture, AnOpenWithoutChipAccessThatThrowsInTheDeviceManagerLeavesTheContextUsable) {
     open_enqueue_close(ChipAccess::None, 0xC0FFEE07);
     MetalContext& context = MetalContext::instance();
     Cluster& cluster = context.get_cluster();
@@ -451,12 +448,11 @@ TEST_F(ChipAccessFixture, AnOpenWithoutChipAccessThatThrowsLeavesTheContextTornD
     // refuses a small-L1 region larger than L1.
     EXPECT_ANY_THROW((void)distributed::MeshDevice::create_unit_mesh(0, /*l1_small_size=*/size_t{1} << 30));
 
-    // Torn down: a context that is not initialized has chip access Live and its cluster's chip I/O on.
-    EXPECT_EQ(context.chip_access(), ChipAccess::Live);
-    EXPECT_TRUE(cluster.chip_io_enabled());
-    EXPECT_EQ(cluster.blocked_chip_io(), blocked_before) << "the failed open or its undoing tried to reach a chip";
+    EXPECT_EQ(context.chip_access(), ChipAccess::None);
+    EXPECT_FALSE(cluster.chip_io_enabled());
+    EXPECT_EQ(cluster.blocked_chip_io(), blocked_before) << "the failed open tried to reach a chip";
 
-    // The next opens start from nothing, without chip access and with it.
+    // The next opens work, without chip access and with it.
     open_enqueue_close(ChipAccess::None, 0xC0FFEE08);
     const Opened live = open_enqueue_close(ChipAccess::Live, 0xC0FFEE09);
     EXPECT_EQ(live.marker_read_back, 0xC0FFEE09u);

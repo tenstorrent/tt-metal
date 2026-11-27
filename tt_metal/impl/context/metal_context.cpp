@@ -6,6 +6,7 @@
 #include <tt_stl/fmt.hpp>
 #include <cstdint>
 #include <algorithm>
+#include <utility>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -129,27 +130,7 @@ void MetalContext::initialize_device_manager(
     bool initialize_fabric_and_dispatch_fw) {
     initialize(dispatch_core_config, num_hw_cqs, {l1_bank_remap.begin(), l1_bank_remap.end()}, worker_l1_size);
     init_context_descriptor(num_hw_cqs, l1_small_size, trace_region_size, worker_l1_size);
-    // A context without chip access that fails to open its first devices is not left half-open and marked
-    // initialized, for the next open with the same parameters to build on: it was never on a chip, so it is closed and
-    // torn down here, and the next open starts from nothing. Not when devices of this context were already open:
-    // they are another mesh's, and the failed open leaves them and the context as a context with chip access is left,
-    // which is as main leaves it. The guard runs in a destructor, so nothing in it may throw.
-    const bool no_device_was_open = device_manager_->get_all_active_devices().empty();
-    auto undo_open_without_chip_access = ttsl::make_cleanup([this, no_device_was_open]() noexcept {
-        if (chip_access() != ChipAccess::None || !no_device_was_open) {
-            return;
-        }
-        try {
-            device_manager_->close_devices(device_manager_->get_all_active_devices(), /*skip_synchronize=*/true);
-        } catch (const std::exception& e) {
-            log_warning(tt::LogMetal, "Closing the devices of a failed open without chip access: {}", e.what());
-        } catch (...) {
-            log_warning(tt::LogMetal, "Closing the devices of a failed open without chip access failed");
-        }
-        teardown_failed_open();
-    });
     device_manager_->initialize(device_ids, init_profiler, initialize_fabric_and_dispatch_fw, context_descriptor_);
-    std::move(undo_open_without_chip_access).cancel();
 }
 
 void MetalContext::initialize(
@@ -166,6 +147,11 @@ void MetalContext::initialize(
     }
     // Fabric config changes (e.g. legacy DeviceManager enabling dispatch fabric) also force a re-init.
     if (MetalEnvAccessor(*env_).impl().consume_force_reinit()) {
+        force_reinit_ = true;
+    }
+    // An initialize() without chip access that threw part-way left a half-built context marked initialized. Nothing
+    // of it is on a chip: it is torn down below and built again, like any forced re-init.
+    if (std::exchange(failed_initialize_without_chip_access_, false)) {
         force_reinit_ = true;
     }
     // After an L1 ECC halt, tear down so the dispatch cores stuck on the halted worker are reset.
@@ -237,12 +223,12 @@ void MetalContext::initialize(
     set_l1_ecc_halt_detected(false);
 
     initialized_ = true;
-    // As in initialize_device_manager(): a context without chip access that fails part-way is torn down again.
-    auto undo_init_without_chip_access = ttsl::make_cleanup([this, access]() noexcept {
-        if (access == ChipAccess::None) {
-            teardown_failed_open();
-        }
-    });
+    // If what follows throws, a context without chip access is marked, and torn down before it is used again: by the
+    // next initialize() (above) or when chip access is asked back (request_chip_access). Not here: this runs in a
+    // destructor, while the callers of the failed open are still unwinding. A context with chip access is left as
+    // main leaves it.
+    auto mark_failed_initialize = ttsl::make_cleanup(
+        [this, access]() noexcept { failed_initialize_without_chip_access_ = access == ChipAccess::None; });
 
     // Store the resolved config
     dispatch_core_config_ = resolved_config;
@@ -321,7 +307,7 @@ void MetalContext::initialize(
 
     // Minimal setup, don't initialize FW/Dispatch/etc.
     if (minimal) {
-        std::move(undo_init_without_chip_access).cancel();
+        std::move(mark_failed_initialize).cancel();
         return;
     }
 
@@ -369,7 +355,7 @@ void MetalContext::initialize(
     if (watcher_server_ && access == ChipAccess::Live) {
         watcher_server_->attach_devices();
     }
-    std::move(undo_init_without_chip_access).cancel();
+    std::move(mark_failed_initialize).cancel();
 }
 
 // IMPORTANT: This function is registered as an atexit handler. Creating threads during program termination may cause
@@ -395,6 +381,7 @@ void MetalContext::teardown() {
         return;
     }
     initialized_ = false;
+    failed_initialize_without_chip_access_ = false;
 
     if (data_collector_) {
         data_collector_->DumpData();
@@ -441,21 +428,6 @@ void MetalContext::teardown() {
 
     // Last: the steps above skip the chip on a context without chip access. A context that is not initialized has
     // none to speak of, and the cluster is as it was created.
-    chip_access_.store(ChipAccess::Live, std::memory_order_release);
-    get_cluster().set_chip_io_enabled(true);
-}
-
-void MetalContext::teardown_failed_open() noexcept {
-    try {
-        teardown();
-        return;
-    } catch (const std::exception& e) {
-        log_warning(tt::LogMetal, "Tearing down a Metal context whose open without chip access failed: {}", e.what());
-    } catch (...) {
-        log_warning(tt::LogMetal, "Tearing down a Metal context whose open without chip access failed");
-    }
-    // What teardown() does first and last, so that the next open finds a context that is not initialized.
-    initialized_ = false;
     chip_access_.store(ChipAccess::Live, std::memory_order_release);
     get_cluster().set_chip_io_enabled(true);
 }
