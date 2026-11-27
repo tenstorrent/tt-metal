@@ -34,3 +34,18 @@ No arm passes the gate (best: eros4 d1 t2v 20.2 dB / 0.90, fl2v 18.8 dB / 0.82) 
 Only the Sol repeat pair exists so far (blx04 jobs 731 eros8 hf.r2, 737 hyperflow hf.r2): two Sol gens of one seed
 differ by 18-25 dB (#773), so 10 s is judged by VBench and the look, not PSNR. Dense, hf/hf1 and d1 at 243 frames for
 10Eros-Max run on exabox (exa.results); HyperFlow and LightX2V wait for blx04.
+
+## Where the clip time goes (order #1050): 10Eros-Max 4 forwards, 6 s, blx04 jobs 720 (dense), 723 (hf1), 752 (d1)
+whole clip = to first step done (prompt, setup, dense first step) + 3 later steps + after denoise (decode, export); residue 0.00 s.
+
+| task | arm | clip s | to step 1 s | 3 steps s | after denoise s | box |
+|---|---|---|---|---|---|---|
+| t2v | dense | 5.91 | 1.39 | 3.13 | 1.39 | blx04 |
+| t2v | hf1 | 5.67 | 1.42 | 2.30 | 1.95 | blx04 |
+| t2v | d1 | 5.13 | 1.42 | 2.31 | 1.40 | blx04 |
+| fl2v | dense | 6.34 | 1.84 | 3.41 | 1.09 | blx04 |
+| fl2v | hf1 | 5.62 | 1.94 | 2.67 | 1.00 | blx04 |
+| fl2v | d1 | 6.28 | 2.09 | 2.83 | 1.36 | blx04 |
+
+Sol saves 0.83 s (t2v) and 0.58-0.74 s (fl2v) in the 3 later steps; the first step is dense and costs 0.03-0.24 s more with
+Sol; the stage after denoise moves between 0.96 and 2.12 s from clip to clip and hides the saving in two rows (n=2 each).
