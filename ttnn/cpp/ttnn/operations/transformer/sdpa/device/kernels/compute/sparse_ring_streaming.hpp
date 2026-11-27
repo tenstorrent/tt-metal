@@ -606,8 +606,11 @@ static __attribute__((noinline, noclone)) void sdpa_resident_piece_step_compact(
     }
     cb_push_back_hold_wr_ptr(cb_qkt_im, qk_cap);
 
-    // Lazy rescale. S2 computes every member's new row max (this piece merged with the stored max) into the
-    // scratch. The step rescales (S3 alpha + S4) only when some initialized row's max grew by more than
+    // Lazy rescale. S2 computes every member's row max of this piece into the scratch, first without the stored
+    // max: the test below fires on the same steps either way (a piece max under the stored max is a negative d,
+    // no growth), and a step that does not rescale never reads an initialized member's scratch. Only a step whose
+    // test fires runs S2 and S2b again with the stored max merged in, which is what S3 and S4 then read.
+    // The step rescales (S3 alpha + S4) only when some initialized row's max grew by more than
     // kLazyThrRaw raw logit units; otherwise the stored max stays and S5 subtracts it, so the exp's input
     // (score - stored max) * scale is <= 16 ln 2, inside the shifted exp's range (see kExpOctaves). A rescale
     // rounds every member's Float32 slots to bf16 (they pass through the 16-bit DEST), so the threshold makes it
@@ -699,7 +702,8 @@ static __attribute__((noinline, noclone)) void sdpa_resident_piece_step_compact(
                 UNPACK((t6_semaphore_get<>(semaphore::PACK_DONE)));
             }
 
-            // ---- S2b: the rescale test. d = new max - stored max of every initialized member (>= 0, column 0),
+            // ---- S2b: the rescale test. d = new max - stored max of every initialized member (column 0; any sign in
+            //      the first round, >= 0 in the round with the stored max),
             //      column-max-reduced into one tile whose [0][0] is the largest growth. The unpack thread's RISC reads
             //      that word once the pack has landed (it polls the PACK_DONE token itself: a Tensix-side wait would
             //      not order its load) and read_tile_value hands the same word to the math and pack threads, so the
@@ -755,7 +759,7 @@ static __attribute__((noinline, noclone)) void sdpa_resident_piece_step_compact(
                 });
                 const uint32_t growth = ckernel::read_tile_value(cb_exp_max_diff, 0, 0);
                 // bf16 bits compared as a signed 16-bit integer: positive values keep their order and a sign-set word
-                // (-0.0 or a tiny negative from rounding: no growth) is negative, so only positive growth above the
+                // (-0.0, or a piece max under the stored max: no growth) is negative, so only positive growth above the
                 // threshold rescales. (One signed compare: the riscv-tt GCC 15 crashes on the equivalent range check.)
                 rescale = static_cast<int16_t>(growth & 0xFFFFu) > static_cast<int16_t>(kLazyThrBits);
             }
