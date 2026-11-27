@@ -46,6 +46,7 @@ class BuildEnvManager;
 class ContextDescriptor;
 class DataCollector;
 class DeviceManager;
+class MetalEnvImpl;
 class RiscFirmwareInitializer;
 class dispatch_core_manager;
 class DispatchQueryManager;
@@ -82,6 +83,10 @@ public:
 
     // Check if a MetalContext for a given context id exists.
     static bool instance_exists(ContextId context_id = DEFAULT_CONTEXT_ID);
+
+    // Whether a context created from this environment has devices open. Other environments' contexts (a mock beside a
+    // board, say) do not count.
+    static bool devices_open_in(const MetalEnvImpl& env_impl);
 
     // Deprecated thread-local command queue selection (see Push/Pop/GetCurrentCommandQueueIdForThread in host_api.hpp).
     // Returns the id on top of this thread's stack, or 0 if the stack is empty or the default context does not exist

@@ -356,6 +356,11 @@ void MetalEnvImpl::enable_fabric_for_dispatch() {
     this->fabric_config_ = tt_fabric::FabricConfig::FABRIC_1D;
     this->fabric_reliability_mode_ = tt_fabric::FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE;
     this->num_fabric_active_routing_planes_ = 1;
+    // Fabric for dispatch is plain FABRIC_1D, whatever an earlier fabric was set up with.
+    this->fabric_tensix_config_ = tt_fabric::FabricTensixConfig::DISABLED;
+    this->fabric_udm_mode_ = tt_fabric::FabricUDMMode::DISABLED;
+    this->fabric_manager_ = tt_fabric::FabricManagerMode::DEFAULT;
+    this->fabric_router_config_ = tt_fabric::FabricRouterConfig{};
 
     {
         std::lock_guard<std::mutex> lock(control_plane_mutex_);
@@ -445,13 +450,11 @@ bool MetalEnvImpl::set_fabric_config(
         }
 
         std::move(rollback).cancel();
-        // The settings that belong to a fabric config go with it: a later set_fabric_config() that does not name
-        // them, or enable_fabric_for_dispatch(), must not inherit the manager mode, tensix config, UDM mode or router
-        // config of an earlier fabric. While devices are still open their fabric teardown reads them; the DISABLED
-        // call it makes once they are closed (FabricFirmwareInitializer::post_teardown) resets them then.
-        const bool devices_still_open = MetalContext::instance_exists() && MetalContext::instance().device_manager() &&
-                                        !MetalContext::instance().device_manager()->get_all_active_devices().empty();
-        if (!devices_still_open) {
+        // The settings that belong to a fabric config go with it: a later fabric must not inherit the manager mode,
+        // tensix config, UDM mode or router config of an earlier one. While devices of this environment are still
+        // open their fabric teardown reads them, so then they stay until a DISABLED call with none open (a fixture's
+        // after its close); enable_fabric_for_dispatch() sets its own.
+        if (!MetalContext::devices_open_in(*this)) {
             this->fabric_tensix_config_ = tt_fabric::FabricTensixConfig::DISABLED;
             this->fabric_udm_mode_ = tt_fabric::FabricUDMMode::DISABLED;
             this->fabric_manager_ = tt_fabric::FabricManagerMode::DEFAULT;

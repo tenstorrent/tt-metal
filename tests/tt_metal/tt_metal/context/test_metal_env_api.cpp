@@ -382,6 +382,48 @@ TEST(MetalEnv, DisablingFabricResetsItsSettings) {
     impl.set_fabric_config(tt_fabric::FabricConfig::DISABLED);
 }
 
+// While this environment has devices open, their fabric teardown still reads the settings, so a DISABLED call keeps
+// them; fabric enabled for dispatch after the close does not inherit them. Another environment's open devices do not
+// count (MetalContext::devices_open_in).
+TEST(MetalEnv, DisablingFabricWithItsDevicesOpenKeepsItsSettingsForTheirTeardown) {
+    MetalEnv env({.mock_cluster_desc_path = experimental::get_mock_cluster_desc_name(tt::ARCH::WORMHOLE_B0, 2)});
+    MetalEnvImpl& impl = MetalEnvAccessor(env).impl();
+    impl.set_fabric_config(
+        tt_fabric::FabricConfig::FABRIC_2D,
+        tt_fabric::FabricReliabilityMode::RELAXED_SYSTEM_HEALTH_SETUP_MODE,
+        std::nullopt,
+        tt_fabric::FabricTensixConfig::DISABLED,
+        tt_fabric::FabricUDMMode::DISABLED,
+        tt_fabric::FabricManagerMode::ENABLED);
+    auto mesh =
+        distributed::MeshDevice::open_mesh_device(env, distributed::MeshDeviceConfig(env.get_system_mesh().shape()));
+    EXPECT_TRUE(MetalContext::devices_open_in(impl));
+
+    impl.set_fabric_config(tt_fabric::FabricConfig::DISABLED);
+    EXPECT_EQ(impl.get_fabric_manager(), tt_fabric::FabricManagerMode::ENABLED);
+
+    // A second environment with no devices open is not held back by the first one's.
+    MetalEnv other({.mock_cluster_desc_path = experimental::get_mock_cluster_desc_name(tt::ARCH::WORMHOLE_B0, 2)});
+    MetalEnvImpl& other_impl = MetalEnvAccessor(other).impl();
+    EXPECT_FALSE(MetalContext::devices_open_in(other_impl));
+    other_impl.set_fabric_config(
+        tt_fabric::FabricConfig::FABRIC_1D,
+        tt_fabric::FabricReliabilityMode::RELAXED_SYSTEM_HEALTH_SETUP_MODE,
+        std::nullopt,
+        tt_fabric::FabricTensixConfig::DISABLED,
+        tt_fabric::FabricUDMMode::DISABLED,
+        tt_fabric::FabricManagerMode::ENABLED);
+    other_impl.set_fabric_config(tt_fabric::FabricConfig::DISABLED);
+    EXPECT_EQ(other_impl.get_fabric_manager(), tt_fabric::FabricManagerMode::DEFAULT);
+
+    mesh->close();
+    EXPECT_FALSE(MetalContext::devices_open_in(impl));
+    impl.enable_fabric_for_dispatch();
+    EXPECT_EQ(impl.get_fabric_manager(), tt_fabric::FabricManagerMode::DEFAULT);
+    impl.set_fabric_config(tt_fabric::FabricConfig::DISABLED);
+    EXPECT_EQ(impl.get_fabric_manager(), tt_fabric::FabricManagerMode::DEFAULT);
+}
+
 // --- System mesh tests ---
 
 TEST(MetalEnv, SystemMeshAccessibleOnMock) {

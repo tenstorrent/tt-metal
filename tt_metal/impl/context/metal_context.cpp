@@ -497,6 +497,16 @@ bool MetalContext::instance_exists(ContextId context_id) {
     return g_instances[context_id.get()].load(std::memory_order_acquire) != nullptr;
 }
 
+bool MetalContext::devices_open_in(const MetalEnvImpl& env_impl) {
+    for (const auto& slot : g_instances) {
+        const MetalContext* context = slot.load(std::memory_order_acquire);
+        if (context != nullptr && &MetalEnvAccessor(*context->env_).impl() == &env_impl && context->devices_open()) {
+            return true;
+        }
+    }
+    return false;
+}
+
 MetalContext& MetalContext::instance(ContextId context_id) {
     check_context_id(context_id);
     int index = context_id.get();
