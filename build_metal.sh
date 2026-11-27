@@ -1,7 +1,12 @@
 #!/bin/bash
-# Exabox login node: build on a cpu_only build node (scripts/exabox/build-on-cpu), never on the device node.
+# Exabox login node: build on the reserved LoudBox (allowed by the user 2026-11-27) as an srun step; modest -j, since
+# the node's 512-process user limit is shared with other sessions. EXABOX_BUILD=cpu uses a cpu_only node instead.
 if [[ "$(hostname -f 2>/dev/null)" =~ ^slurm-login-0[1-3]\. ]] && [ -z "${XRUN_BYPASS:-}" ]; then
-    exec "$(dirname "$(readlink -f "$0")")/scripts/exabox/build-on-cpu" ./build_metal.sh "$@"
+    if [ "${EXABOX_BUILD:-node}" = cpu ]; then
+        exec "$(dirname "$(readlink -f "$0")")/scripts/exabox/build-on-cpu" ./build_metal.sh "$@"
+    fi
+    export CMAKE_BUILD_PARALLEL_LEVEL="${CMAKE_BUILD_PARALLEL_LEVEL:-24}"
+    exec "$(dirname "$(readlink -f "$0")")/scripts/exabox/node-run" ./build_metal.sh "$@"
 fi
 
 set -eo pipefail
