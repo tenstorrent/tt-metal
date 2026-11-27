@@ -1,0 +1,20 @@
+{
+ "rule": "user message 1179: same scene and composition, equally sharp (also in the 2x crop), no seams, no tile lines, no smearing; differences in content (pose, breath vapour, path) are not damage",
+ "user": ["eros_f158_t2v_s0_card13", "hyperflow_f158_t2v_s0_hf"],
+ "fail": {
+  "eros_f158_t2v_s0_c@1.97": "softer than dense at native size: the fox's face is softer, its eyes darker and duller, the shrubs blurrier, the leading front paw slightly smeared",
+  "eros_f158_t2v_s1_c@1.97": "softer than dense at native size: the face fur is smoother, the eyes darker, with less detail"
+ },
+ "borderline": {
+  "eros_f158_t2v_s1_card13": "face and chest fur slightly softer in Sol at native size; everything else as dense. Shown for you to see first"
+ },
+ "remark": {
+  "eros_f158_fl2v_s0_c@1.97": "one teal lens-flare dot between the eyes only in Sol in this frame (spot crop below); dense clips of this model show the same kind of dot in other cells. An orange haze left of the fox only in Sol (breath vapour or a colour patch: watch the mp4)",
+  "eros_f243_t2v_s1_c@1.97": "one yellow-green lens-flare ghost at the ear, under the sun, only in Sol in this frame (spot crop below)",
+  "hyperflow_f158_fl2v_s0_hf": "a soft orange glow among the trunks left of the fox only in Sol in this frame (breath vapour or a colour patch: watch the mp4)",
+  "hyperflow_f243_t2v_s1_hf": "the orange patch beside the fox is more distinct in Sol",
+  "hyperflow_f243_t2v_s0_hf": "the lifted paw is slightly soft in Sol",
+  "hyperflow_f158_t2v_s1_d2": "rows of small speckles on the far snow strip in the x4 difference image only; nothing shows there in the frame",
+  "hyperflow_f158_fl2v_s1_d2": "the foreground snow at the bottom right is a bit smoother in Sol"
+ }
+}
