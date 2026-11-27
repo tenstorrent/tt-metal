@@ -17,6 +17,7 @@ import numpy as np
 R = Path("/home/smarton/fasth3/data/t764")
 LAYERS = 50
 K_CHUNK_BLOCKS = 4  # k_chunk 256 / block 64
+TRACED = {243: (1880, 1414), 158: (1046, 762)}  # timed ms/step, after tree: dense, Sol tau 1.0 (jobs 685, 690)
 
 
 def timed_rows():
@@ -139,6 +140,7 @@ def sweep():
                 break
         print(f"\n== f{frames}: dense ring op (eager, {dense[0] if dense else '?'} tree) {dense[1] if dense else float('nan'):.2f} ms per call")
         print("arm | density | kept blocks/chip (mean, max) | k-chunk any-kept frac | sparse ms median (p10-p90) | pre-pass ms median | per-forward pre-pass ms | cold gen s")
+        tot = {}
         pts = []  # (arm, layer, kept mean per chip, kept max per chip, chunk-any per chip mean, busiest core kept, ms)
         per_arm = []
         for arm, (a, masks, dname) in sorted(arms.items(), key=lambda kv: -float(kv[0].split("@")[1]) if "@" in kv[0] else 0):
@@ -170,11 +172,20 @@ def sweep():
                 kept_max.append(np.mean(kmx))
             flat = fw.ravel()
             per_arm.append((arm, dens, np.mean(kept_mean) if kept_mean else np.nan, np.median(flat)))
+            tot[arm] = float(np.median((fw + ppf).sum(1)))  # eager op + pre-pass per forward
             print(
                 f"{arm} | {dens:.3f} | {np.mean(kept_mean) / 1e3:.0f}k, {np.mean(kept_max) / 1e3:.0f}k | "
                 f"{np.mean(chunk_fr) if chunk_fr else float('nan'):.3f} | {np.median(flat):.2f} ({np.percentile(flat, 10):.2f}-{np.percentile(flat, 90):.2f}) | "
                 f"{np.median(ppf):.2f} | {ppf.sum(1).min():.0f}-{ppf.sum(1).max():.0f} | {a['cold_gen_s']:.0f}  [{dname}]"
             )
+        if "sol@1.0" in tot:
+            # The sweep gens are eager with mask dumps, so their own ms/step is not a timed row. Shift the timed
+            # tau 1.0 step by the eager difference per forward (same ops and shapes, only the mask changes).
+            dn, sol = TRACED[frames]
+            print("estimated timed ms/step = timed tau 1.0 step + eager (op + pre-pass) per forward minus tau 1.0's:")
+            for arm, t in tot.items():
+                est = sol + t - tot["sol@1.0"]
+                print(f"  {arm}: eager {t:.0f} ms per forward -> {est:.0f} ms/step, {dn / est:.2f}x dense")
         if len(pts) < 3:
             continue
         P = np.array([p[2:] for p in pts], float)

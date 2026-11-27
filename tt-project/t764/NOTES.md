@@ -121,13 +121,8 @@ Read with `python3 tt-project/t777/analyze.py rows` (task #777 continues #764).
   note b9bc32ca8c6c773a (table paths + one-line result, reply to 4b05dc1a2155f69d), and note 4af1562a0337e4eb
   (6 s rows, jobs 688 and 690, reply to 9c650ac6ee841eb1; 21:41 PST 11-26).
 - o93: the `gap` receipt is recorded (21:39 PST 11-26: 10 s and 6 s rows, jobs 684, 685, 688, 690, failed job 677, the cause).
-- Tau sweep (chain764b: 243-A, 243-B, 158-A): no job has run. The first driver (run 2940) died at start with rc 2 on
-  an unused `ls` under `set -eo pipefail` (fixed, f9304e10e4de). The relaunch in #777's run 2962 was refused by
-  blx04-submit.sh: "TTP_NO_DEVICE=1: this task holds no device" (#777 was created without `resource:blx04`;
-  missing-entry note filed 21:39 PST). chain764b.state holds only `sweep-243-A.1 refused`, which a relaunch retries.
-- Left: once #777 holds blx04, relaunch chain764b unchanged, then `analyze.py sweep` -> a "Tau sweep split" section
-  here (fixed cost, cost per kept block, tau -100 against dense, pre-pass share, at 243 and 158 frames), named for
-  #767 (the kernel work stays there); send sulphur the per-tau numbers.
+- Tau sweep (chain764b): done 00:07 PST 11-27, blx04 broker jobs 718 (243-A), 727 (243-B), 739 (158-A), all exit 0
+  on the first try. Split below ("Tau sweep split for #767"). Sulphur has the per-tau numbers (note dc1ab4d188cdb378, reply to 9c650ac6ee841eb1).
 
 ## User msg #999 (21:45 PST 11-26): per-step target 1.55x, HyperFlow recipe
 
@@ -154,42 +149,76 @@ Where the rows above stand against it (after tree, tau 1.0, 50 layers, 8 forward
   layers 0-1 dense) needs a switch in the hookup (`_set_sol_attention` passes the sink length; steps and layers
   are not switchable today) and a PSNR check against dense.
 
-State 21:55 PST 11-26: #777 still has no `resource:blx04` label (labels: follows:764, pin:required), so its runs
-hold no device and the tau sweep has not started. The 21:41 wake fired because its probe matched the label's name
-inside the task's own hand-off text; the probe now reads the labels field only.
+## Tau sweep split for #767 (kernel work) and #768 (token grouping), measured 23:07-00:07 PST 11-26/27
 
-## Preliminary split for #767 from rows already measured (estimate, 22:50 PST 11-26; the tau sweep replaces it)
+After tree (t764-sol-10eros, dd353bb06b04), 10Eros-Max, 1344x768, seed 0, LoFi, 8 forwards, one gen per tau.
+Read with `python_env/bin/python tt-project/t777/analyze.py sweep` from
+/home/smarton/fasth3/data/t764/out_after_f{243,158}_sweep_*/mp4/diag.json. Tau 100 keeps only the forced blocks
+(sink rows and columns, band), tau -100 keeps everything. Per-call ms are eager (one sync per call), forwards 1-7.
 
-No sweep job has run yet (state below). This combines the traced rows above with #767's replay of the same op
-(tt-project/t767/NOTES.md, profile 2, jobs up to 694; its Sol rows replay the masks dumped here). Not a new measurement.
+The sweep gens run eager and dump masks, so their own `denoise breakdown` lines (879-4097 ms/step) are not timed
+rows. "Est. ms/step" shifts the timed tau 1.0 step (1414 at 10 s, job 685; 762 at 6 s, job 690) by the eager
+difference in op + pre-pass per forward. It assumes the eager host overhead does not depend on the mask.
 
-| | 10 s (243 frames) | 6 s (158 frames) |
+10 s (243 frames, 150 blocks per shard, 14 sink blocks). Dense: 24.2 ms per call eager, 1212 ms per forward, timed 1880 ms/step.
+
+| tau | job | density | kept blocks per chip, mean / busiest | k chunks with a kept block | sparse op ms per call (p10-p90) | pre-pass ms per call | op + pre-pass per forward | est. ms/step | x dense |
+|---|---|---|---|---|---|---|---|---|---|
+| 100 | 718 | 0.031 | 78k / 270k | 0.051 | 13.40 (13.0-13.9) | 1.45 | 750 | 1268 | 1.48 |
+| 2 | 727 | 0.085 | 215k / 403k | 0.165 | 14.48 (13.9-15.2) | 1.74 | 812 | 1330 | 1.41 |
+| 1.0 | 718 | 0.216 | 544k / 714k | 0.365 | 16.45 (15.7-17.6) | 1.27 | 896 | 1414 (timed) | 1.33 |
+| 0 | 727 | 0.452 | 1138k / 1283k | 0.642 | 23.67 (21.9-25.6) | 1.60 | 1274 | 1792 | 1.05 |
+| -100 | 727 | 0.956 | 2409k / 2409k | 0.957 | 30.22 (29.8-30.7) | 1.77 | 1605 | 2124 | 0.89 |
+
+6 s (158 frames, 96 blocks per shard, 9 sink blocks), job 739. Dense: 12.2 ms per call eager, 614 ms per forward, timed 1046 ms/step.
+
+| tau | density | kept blocks per chip, mean / busiest | k chunks with a kept block | sparse op ms per call (p10-p90) | pre-pass ms per call | op + pre-pass per forward | est. ms/step | x dense |
+|---|---|---|---|---|---|---|---|---|
+| 100 | 0.036 | 37k / 117k | 0.070 | 5.47 (5.2-5.9) | 1.10 | 336 | 651 | 1.61 |
+| 1.0 | 0.233 | 240k / 307k | 0.404 | 7.62 (7.2-8.2) | 1.19 | 447 | 762 (timed) | 1.37 |
+| 0 | 0.472 | 488k / 535k | 0.679 | 10.83 (10.1-11.9) | 1.38 | 613 | 928 | 1.13 |
+| -100 | 0.970 | 1001k / 1001k | 0.979 | 13.42 (13.1-13.9) | 1.36 | 743 | 1058 | 0.99 |
+
+Tau 1.0 repeats the timed runs' eager numbers (16.35 ms in job 685, 7.59 ms in job 690) within 0.1 ms.
+
+Fit, per-call ms = fixed + cost x kept (25 points at 10 s, 20 at 6 s: arm x dumped layer 0/12/24/36/48):
+
+| x | 10 s | 6 s |
 |---|---|---|
-| dense op (#767 replay, LoFi) | 23.27 ms | 11.41 ms |
-| Sol in the pipeline, op + pre-pass (dense minus the traced saving per layer) | about 14.0 ms (saving 9.3) | about 5.7 ms (saving 5.7) |
-| 1.55x per step needs, op + pre-pass | about 9.9 ms (saving 13.3) | about 4.0 ms (saving 7.4) |
-| op alone on the dumped Sol masks (#767 replay, density 0.22) | 11.7-12.1 ms | not replayed (random 0.2: 4.77 ms) |
-| op with nothing kept but the diagonal (#767 "kept diag") | 7.27 ms | 2.82 ms |
-| op on random masks, #767's fit | 7.2 + 15 x density (5.9 + 22 x density over 0.1-0.3) | 2.0 + 13 x density |
-| left for the pre-pass and the rest (pipeline minus replay) | about 2 ms (eager pre-pass median 1.3) | about 1 ms (eager 1.15) |
+| kept blocks per chip (mean of the 8 SP chips) | 13.6 ms + 0.73 ms per 100k blocks (R2 0.945) | 5.9 ms + 0.82 ms per 100k blocks (R2 0.913) |
+| k chunks (4 key blocks) holding a kept block, per chip | 11.7 ms + 2.96 ms per 100k chunks (R2 0.963) | 4.75 ms + 3.48 ms per 100k chunks (R2 0.963) |
+| per-arm medians against density | 13.1 ms + 18.7 ms x density (R2 0.972) | 5.7 ms + 8.5 ms x density (R2 0.951) |
 
-- 10 s: with the pre-pass share as it is, the op has to run in about 8 ms. Its cost with nothing kept is 7.27 ms, and
-  the real Sol mask costs about 1.3 ms more than a random mask of the same density (the dense sink rows). So no tau
-  reaches 1.55x at 10 s: even a mask of forced blocks only would sit at or over the budget. The fixed cost has to
-  drop first (#767: the 7.27 ms floor, 3.9 ms of it the gather), or the pre-pass share with it.
-- 6 s: the budget is about 3.0 ms for the op (4.0 less the pre-pass). The fit gives that at density about 0.08, against
-  0.22-0.25 at tau 1.0 and a 2.82 ms floor. A higher tau alone would have to drop about two thirds of the kept blocks,
-  which is a quality question (#772). Cutting the pre-pass (1.15 ms, over a quarter of the budget) or the floor is the
-  cheaper route here too.
-- What the sweep still adds: density per tau on real masks (tau 0, 1, 2, 100, -100), the density of forced blocks
-  alone (tau 100), the in-pipeline cost per kept block against #767's replay, and tau -100 against dense.
-- Basis: the dense op is 23.27 ms in #767's replay and 24.1-24.2 ms eager here; the per-layer numbers above move by
-  up to 1 ms with that choice, the conclusion at 10 s does not.
+What it says:
+- Fixed cost: 11.7-13.6 ms per call at 10 s and 4.75-5.9 ms at 6 s, which is 71-83% and 62-78% of the op at tau 1.0.
+  One kept block costs 7-8 ns. The line bends (tau 0 sits 2 ms above it at 10 s, 1.1 ms at 6 s), so it is a first-order split.
+- The op follows k chunks that hold a kept block better than kept blocks (R2 0.963 at both lengths; `K_CHUNK_BLOCKS`
+  in analyze.py assumes a 256-token k chunk, #767 knows the kernel's value). At tau 1.0, 0.365 (10 s) and 0.404 (6 s)
+  of the chunks hold one, against a block density of 0.216 and 0.233: the op does about 1.7x the work the mask asks
+  for. By the fit, kept blocks packed into whole chunks (#768's grouping, or a 1-block k chunk in the kernel) would
+  save about 1.9 ms per call at 10 s and 1.2 ms at 6 s at tau 1.0. That is an estimate from the fit, not a measurement.
+- Tau -100 against dense: the sparse op with everything kept costs 30.2 ms against 24.2 dense at 10 s (1.25x) and
+  13.4 against 12.2 at 6 s (1.10x), plus the pre-pass. Estimated step: 0.89x dense at 10 s, 0.99x at 6 s. Sol with
+  its pre-pass breaks even with dense at a density of about 0.6 at 10 s and 0.9 at 6 s; tau 0 (0.45-0.47) is 1.05x and 1.13x.
+- Pre-pass: 1.1-1.8 ms eager per call at every tau, 61-110 ms per forward at 10 s and 50-87 ms at 6 s. It does not
+  follow tau (it differs more between jobs 718 and 727 than between taus). Share of eager Sol attention per forward
+  at tau 1.0: 7% at 10 s, 14% at 6 s; with forced blocks only 11% and 18%. Upper bound on its share of a timed step:
+  5% at 10 s, 8% at 6 s. The calls over 3 ms repeat the pattern above in all 9 sweep arms: 50 in the first forward
+  (each layer's first call builds its constants, the first one compiles), 0-6 per later forward on no fixed layer.
+- Eager against timed: eager shows a Sol saving of 316 ms per forward at 10 s and 167 ms at 6 s at tau 1.0; the timed
+  rows show 466 and 284 ms/step. So the eager Sol path (op + pre-pass) carries 3.0 and 2.3 ms per layer of host time
+  that a timed step does not pay. The fixed costs above include it.
+- Against #767's replay: forced blocks only (tau 100) cost 13.4 and 5.5 ms per call in the pipeline, its replay with
+  only the diagonal kept 7.27 and 2.82 ms. Between them are that host time and the forced blocks: the chip that
+  holds the sink rows carries 3.5x the mean at 10 s (270k against 78k blocks) and 3.2x at 6 s. A replay of the
+  tau 100 masks (/home/smarton/fasth3/data/t764/masks/f{243,158}/mask_sol_tau100_step{1,5}_layer*.npz) would split the two.
 
-State 22:50 PST 11-26: #777 now lists blx04, but `ttp lock --probe blx04` refuses it (exit 75): "user msg #1014
-(22:23 PST) ordered task #780 on blx04, newer than task #777's spec: its steps on blx04 are superseded until the
-coordinator re-specifies it or #780 ends". #780 (low-res first steps) is queued behind `landed:#737`. No driver is
-live, no sweep job ran, chain764b.state still holds only `sweep-243-A.1 refused`. Next step once the probe passes:
-`ttp occupancy blx04 --step test`, then
-`ttp detach chain764b --idle-ok "waits on the blx04 broker" -- bash tt-project/t764/chain764b.sh`, wait on
-tt-project/t764/chain764b.done, then `python3 tt-project/t777/analyze.py sweep`.
+What 1.55x per sparse step takes (1213 ms/step at 10 s, 675 at 6 s):
+- 10 s: no tau reaches it. Forced blocks only (density 0.031, no selected block left) is an estimated 1268 ms/step,
+  1.48x, still 55 ms/step (1.1 ms per layer) short. The fixed cost has to drop first: by 4.0 ms per layer call at
+  tau 1.0 (201 ms/step), or by 2.3 ms at tau 2 (density 0.085, quality not checked). That is #767's work (and
+  #768's for the 1.9 ms from chunk packing).
+- 6 s: density alone can reach it, at about 0.08 or below (about 82k kept blocks per chip: a third of tau 1.0's 240k,
+  forced blocks alone are 37k). At 10 s tau 2 gives 0.085; tau 2 was not run at 6 s. Whether a mask that thin holds
+  quality is #772's question. At tau 1.0 the gap is 87 ms/step, 1.7 ms per layer: chunk packing (1.2 ms by the fit)
+  plus a cheaper pre-pass (1.2 ms eager per call) would cover it without a thinner mask.

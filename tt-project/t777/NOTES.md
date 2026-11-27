@@ -33,3 +33,10 @@ State at the 23:06 PST 11-26 hand-off (run 2983):
   `ttp detach --check tt-project/state/runs/2983/chain764b.rc` if the driver died.
 - /tmp/t764_note1.txt and /tmp/t764_note2.txt are already gone. t764/NOTES.md has the pre-pass section and a
   preliminary split; the sweep replaces the split (steps 2-5 above are what is left).
+
+
+State at the 00:25 PST 11-27 hand-off (run 3012): done.
+- chain764b ended 00:07 PST with 0: jobs 718 (243-A), 727 (243-B), 739 (158-A), each completed on its first run.
+- The split is in tt-project/t764/NOTES.md, "Tau sweep split for #767 (kernel work) and #768 (token grouping)";
+  `analyze.py sweep` prints it, with the estimated ms/step per tau.
+- Sulphur has the per-tau numbers (reply to 9c650ac6ee841eb1); o93 progress recorded. Nothing pushed, no PR.
