@@ -10,9 +10,15 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
+#include <initializer_list>
 #include <memory>
+#include <set>
 #include <string>
+#include <utility>
 #include <vector>
+
+#include <tt-umd/pcie/pci_device.hpp>
 
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/execution/distributed.hpp>
@@ -29,12 +35,20 @@
 #include "impl/context/chip_access.hpp"
 #include "impl/context/metal_context.hpp"
 #include "impl/context/metal_env_impl.hpp"
+#include "impl/device/device_manager.hpp"
 #include "impl/kernels/kernel.hpp"
 #include "impl/program/program_impl.hpp"
 #include "jit_build/build_env_manager.hpp"
 #include "llrt/hal.hpp"
 #include "llrt/rtoptions.hpp"
 #include "llrt/tt_cluster.hpp"
+
+namespace tt {
+// The cluster's chip I/O switch is MetalContext's alone. This is the tests' way to it: a friend of tt::Cluster.
+struct ChipIoSwitchForTest {
+    static void set(Cluster& cluster, bool enabled) { cluster.set_chip_io_enabled(enabled); }
+};
+}  // namespace tt
 
 // A named namespace: these tests are compiled in one unit with the other device tests.
 namespace tt::tt_metal::chip_access_test {
@@ -125,18 +139,47 @@ Opened open_enqueue_close(ChipAccess access, uint32_t marker) {
     return opened;
 }
 
+// Asked of the host and the environment, not of a Metal context: on a host without a board, creating the default
+// context is the first thing that fails.
+bool host_has_a_board() {
+    if (std::getenv("TT_METAL_SIMULATOR") != nullptr || std::getenv("TT_METAL_MOCK_CLUSTER_DESC_PATH") != nullptr ||
+        experimental::is_mock_mode_registered()) {
+        return false;
+    }
+    return !tt::umd::PCIDevice::enumerate_devices().empty();
+}
+
+// The option of this process's environment that keeps chip access (MetalContext::decide_chip_access), with the reason
+// the context counts it under; none: {nullptr, nullptr}.
+std::pair<const char*, const char*> environment_option_that_needs_the_chip() {
+    for (const auto& [variable, reason] : std::initializer_list<std::pair<const char*, const char*>>{
+             {"TT_METAL_WATCHER", "watcher"},
+             {"TT_METAL_DEVICE_PROFILER", "profiler"},
+             {"TT_METAL_STREAMING_PROFILER", "streaming profiler"},
+             {"TT_METAL_DPRINT_CORES", "dprint"}}) {
+        if (std::getenv(variable) != nullptr) {
+            return {variable, reason};
+        }
+    }
+    return {nullptr, nullptr};
+}
+
+// Runs in fast and in slow dispatch: what a context without chip access promises does not depend on the mode.
 class ChipAccessFixture : public ::testing::Test {
 protected:
     void SetUp() override {
-        if (std::getenv("TT_METAL_SLOW_DISPATCH_MODE") != nullptr) {
-            GTEST_SKIP() << "A context without chip access is a fast-dispatch matter.";
-        }
-        if (MetalContext::instance().get_cluster().get_target_device_type() != tt::TargetDevice::Silicon) {
+        if (!host_has_a_board()) {
             GTEST_SKIP() << "Needs a board: the point is the live board's description without its chips.";
+        }
+        if (const char* variable = environment_option_that_needs_the_chip().first) {
+            GTEST_SKIP() << variable << " is set: every open keeps chip access (see ChipAccessOptions).";
         }
     }
 
     void TearDown() override {
+        if (!host_has_a_board()) {
+            return;
+        }
         MetalContext::request_default_chip_access(ChipAccess::Live);
         // The builds a context without chip access queued are of no use to the next test.
         experimental::dry_run::finish_queued_builds();
@@ -170,13 +213,28 @@ TEST_F(ChipAccessFixture, NoClusterIoIsAttemptedAndADirectAttemptThrows) {
     // count means that the open and the enqueue did not try one.
     EXPECT_EQ(cluster.blocked_chip_io(), blocked_before);
 
+    // What a device without chip access answers in place of a chip read.
+    EXPECT_EQ(device->get_clock_rate_mhz(), 0);
+    EXPECT_FALSE(mesh->impl().metal_context().device_manager()->is_dispatch_firmware_active());
+    EXPECT_EQ(cluster.blocked_chip_io(), blocked_before);
+
     std::vector<uint32_t> words;
     EXPECT_ANY_THROW(detail::ReadFromDeviceL1(device, CORE, scratch_address(device), sizeof(uint32_t), words));
     const size_t blocked_by_the_read = cluster.blocked_chip_io();
     EXPECT_GT(blocked_by_the_read, blocked_before);
+    // The way around the cluster's own methods is closed too: the driver is not handed out.
+    EXPECT_ANY_THROW((void)cluster.get_driver());
+    const size_t blocked_by_both = cluster.blocked_chip_io();
+    EXPECT_EQ(blocked_by_both, blocked_by_the_read + 1);
+    EXPECT_NO_THROW((void)cluster.get_driver_unchecked());
 
     mesh->close();
-    EXPECT_EQ(cluster.blocked_chip_io(), blocked_by_the_read) << "the close tried to reach a chip";
+    EXPECT_EQ(cluster.blocked_chip_io(), blocked_by_both) << "the close tried to reach a chip";
+    // Closed, and still without chip access: that ends when Live is asked for.
+    EXPECT_FALSE(cluster.chip_io_enabled());
+    MetalContext::request_default_chip_access(ChipAccess::Live);
+    EXPECT_TRUE(cluster.chip_io_enabled());
+    EXPECT_TRUE(cluster.launches_firmware());
 }
 
 TEST_F(ChipAccessFixture, ALiveOpenAfterItRunsAProgram) {
@@ -189,26 +247,37 @@ TEST_F(ChipAccessFixture, AskingForLiveWithSuchADeviceOpenIsFatal) {
     MetalContext::request_default_chip_access(ChipAccess::None);
     auto mesh = distributed::MeshDevice::create_unit_mesh(0);
     ASSERT_EQ(mesh->impl().metal_context().chip_access(), ChipAccess::None);
+    MetalContext& context = mesh->impl().metal_context();
     EXPECT_ANY_THROW(MetalContext::request_default_chip_access(ChipAccess::Live));
     // The open context is as it was.
-    EXPECT_EQ(mesh->impl().metal_context().chip_access(), ChipAccess::None);
+    EXPECT_EQ(context.chip_access(), ChipAccess::None);
     mesh->close();
+    mesh.reset();
+
+    // And so is the request: a refused one is not kept, so the next open is again without chip access.
+    mesh = distributed::MeshDevice::create_unit_mesh(0);
+    EXPECT_EQ(context.chip_access(), ChipAccess::None);
+    mesh->close();
+
+    // With no device open the request is taken, and the context is torn down in that call.
     EXPECT_NO_THROW(MetalContext::request_default_chip_access(ChipAccess::Live));
+    EXPECT_EQ(context.chip_access(), ChipAccess::Live);
+    EXPECT_TRUE(context.get_cluster().chip_io_enabled());
 }
 
-// A normal initialize that throws after the context was marked initialized and before the launch phase. The context
-// must be left as a Live one, so that its teardown takes the branch main takes (Cluster::launches_firmware()).
-TEST_F(ChipAccessFixture, ALiveInitializeThatFailsEarlyIsTornDownAsLive) {
+// A normal initialize that throws after the context was marked initialized and before its firmware initializer exists.
+// The context is left as a Live one, as main leaves it, and its teardown and the next open work.
+// What this does not cover: a failure in the launch phase, after internal routing was switched on, where the teardown
+// has to assert the cores and reset the routing. That needs fault injection in RiscFirmwareInitializer, which does not
+// exist.
+TEST_F(ChipAccessFixture, ALiveInitializeThatThrowsBeforeTheLaunchLeavesALiveContext) {
     open_enqueue_close(ChipAccess::Live, 0xC0FFEE05);
     MetalContext& context = MetalContext::instance();
     Cluster& cluster = context.get_cluster();
     auto& rtoptions = context.rtoptions();
-    const bool watcher_was_on = rtoptions.get_watcher_enabled();
-    const bool profiler_was_on = rtoptions.get_profiler_enabled();
-    if (watcher_was_on || profiler_was_on) {
-        GTEST_SKIP() << "The failure is injected with the watcher and the NOC debug dump options.";
-    }
     const size_t blocked_before = cluster.blocked_chip_io();
+    // From nothing, so that the initialize below runs whatever its parameters are.
+    context.teardown();
 
     // MetalContext::initialize refuses this pair of options after it has set the context up to the debug servers.
     rtoptions.set_watcher_enabled(true);
@@ -225,6 +294,32 @@ TEST_F(ChipAccessFixture, ALiveInitializeThatFailsEarlyIsTornDownAsLive) {
 
     const Opened live = open_enqueue_close(ChipAccess::Live, 0xC0FFEE06);
     EXPECT_EQ(live.marker_read_back, 0xC0FFEE06u);
+}
+
+// An open without chip access that throws after the context was initialized: the context is torn down, not left
+// half-open for the next open to build on.
+TEST_F(ChipAccessFixture, AnOpenWithoutChipAccessThatThrowsLeavesTheContextTornDown) {
+    open_enqueue_close(ChipAccess::None, 0xC0FFEE07);
+    MetalContext& context = MetalContext::instance();
+    Cluster& cluster = context.get_cluster();
+    // Closed and still initialized without chip access, which is what the open below meets.
+    ASSERT_EQ(context.chip_access(), ChipAccess::None);
+    ASSERT_FALSE(cluster.chip_io_enabled());
+    const size_t blocked_before = cluster.blocked_chip_io();
+
+    // The context's own parameters are the same, so its initialize() has nothing to do; the device's allocator then
+    // refuses a small-L1 region larger than L1.
+    EXPECT_ANY_THROW((void)distributed::MeshDevice::create_unit_mesh(0, /*l1_small_size=*/size_t{1} << 30));
+
+    // Torn down: a context that is not initialized has chip access Live and its cluster's chip I/O on.
+    EXPECT_EQ(context.chip_access(), ChipAccess::Live);
+    EXPECT_TRUE(cluster.chip_io_enabled());
+    EXPECT_EQ(cluster.blocked_chip_io(), blocked_before) << "the failed open or its undoing tried to reach a chip";
+
+    // The next opens start from nothing, without chip access and with it.
+    open_enqueue_close(ChipAccess::None, 0xC0FFEE08);
+    const Opened live = open_enqueue_close(ChipAccess::Live, 0xC0FFEE09);
+    EXPECT_EQ(live.marker_read_back, 0xC0FFEE09u);
 }
 
 // A second context, on a mock cluster, beside a board's context without chip access: each cluster has its own switch.
@@ -276,16 +371,133 @@ TEST(ChipAccessMock, CPU_PredicateThrowAndRefusedRequest) {
 
     // The cluster's switch by itself: every chip access throws and is counted, and nothing else changes.
     const size_t blocked_before = cluster.blocked_chip_io();
-    cluster.set_chip_io_enabled(false);
+    ChipIoSwitchForTest::set(cluster, false);
     EXPECT_FALSE(cluster.launches_firmware());
     EXPECT_ANY_THROW(cluster.l1_barrier(0));
-    EXPECT_ANY_THROW(cluster.get_device_aiclk(0));
+    EXPECT_ANY_THROW((void)cluster.get_device_aiclk(0));
     EXPECT_EQ(cluster.blocked_chip_io(), blocked_before + 2);
-    cluster.set_chip_io_enabled(true);
+    ChipIoSwitchForTest::set(cluster, true);
     EXPECT_NO_THROW(cluster.l1_barrier(0));
     EXPECT_EQ(cluster.blocked_chip_io(), blocked_before + 2);
 
     mesh->close();
+}
+
+// Guard coverage. Every public method of tt::Cluster that reads or writes a chip, and get_driver(), called with the
+// switch off: each throws before it reaches the driver and counts once. The rows are the "checked" list of
+// tt_cluster.hpp; a chip I/O method added to the class needs its check and its row here.
+TEST(ChipAccessMock, CPU_EveryChipIoMethodOfTheClusterThrowsAndCountsWhileSwitchedOff) {
+    MetalEnv mock_env(MetalEnvDescriptor{
+        .mock_cluster_desc_path = experimental::get_mock_cluster_desc_name(tt::ARCH::WORMHOLE_B0, 1)});
+    auto mesh = distributed::MeshDevice::open_mesh_device(
+        mock_env, distributed::MeshDeviceConfig(mock_env.get_system_mesh().shape()));
+    MetalContext& context = mesh->impl().metal_context();
+    Cluster& cluster = context.get_cluster();
+
+    const ChipId chip = 0;
+    const CoreCoord virtual_core{1, 1};
+    const tt_cxy_pair core(chip, virtual_core);
+    const uint64_t addr = 0;
+    uint32_t word = 0;
+    std::vector<uint32_t> words;
+    const std::vector<std::pair<const char*, std::function<void()>>> chip_io_methods = {
+        {"get_device_aiclk", [&] { (void)cluster.get_device_aiclk(chip); }},
+        {"get_arc_timer_heartbeat", [&] { (void)cluster.get_arc_timer_heartbeat(chip); }},
+        {"deassert_risc_reset_at_core", [&] { cluster.deassert_risc_reset_at_core(core, tt::umd::RiscType::ALL); }},
+        {"assert_risc_reset_at_core", [&] { cluster.assert_risc_reset_at_core(core, tt::umd::RiscType::ALL); }},
+        {"write_dram_vec", [&] { cluster.write_dram_vec(&word, sizeof(word), chip, /*dram_view=*/0, addr); }},
+        {"read_dram_vec", [&] { cluster.read_dram_vec(&word, sizeof(word), chip, /*dram_view=*/0, addr); }},
+        {"write_core", [&] { cluster.write_core(&word, sizeof(word), core, addr); }},
+        {"write_core_immediate", [&] { cluster.write_core_immediate(&word, sizeof(word), core, addr); }},
+        {"read_core, to a pointer", [&] { cluster.read_core(&word, sizeof(word), core, addr); }},
+        {"read_core, to a vector", [&] { cluster.read_core(words, sizeof(word), core, addr); }},
+        {"write_reg", [&] { cluster.write_reg(&word, core, addr); }},
+        {"read_reg", [&] { cluster.read_reg(&word, core, addr); }},
+        {"noc_multicast_write, core pairs",
+         [&] { cluster.noc_multicast_write(&word, sizeof(word), core, core, addr); }},
+        {"noc_multicast_write, chip and cores",
+         [&] { cluster.noc_multicast_write(&word, sizeof(word), chip, virtual_core, virtual_core, addr); }},
+        {"write_sysmem", [&] { cluster.write_sysmem(&word, sizeof(word), addr, chip, /*channel=*/0); }},
+        {"read_sysmem", [&] { cluster.read_sysmem(&word, sizeof(word), addr, chip, /*channel=*/0); }},
+        {"advance_device_execution", [&] { cluster.advance_device_execution(chip); }},
+        {"dram_barrier", [&] { cluster.dram_barrier(chip); }},
+        {"l1_barrier, a chip", [&] { cluster.l1_barrier(chip); }},
+        {"l1_barrier, cores", [&] { cluster.l1_barrier(chip, std::set<CoreCoord>{virtual_core}); }},
+        {"rediscover_ethernet_links", [&] { cluster.rediscover_ethernet_links(); }},
+        {"configure_ethernet_cores_for_remote_transfers",
+         [&] { cluster.configure_ethernet_cores_for_remote_transfers(chip, {}); }},
+        {"set_internal_routing_info_for_ethernet_cores",
+         [&] { cluster.set_internal_routing_info_for_ethernet_cores(context.get_control_plane(), true); }},
+        {"get_driver", [&] { (void)cluster.get_driver(); }},
+    };
+
+    ChipIoSwitchForTest::set(cluster, false);
+    for (const auto& [name, call] : chip_io_methods) {
+        const size_t blocked_before = cluster.blocked_chip_io();
+        EXPECT_ANY_THROW(call()) << name;
+        EXPECT_EQ(cluster.blocked_chip_io(), blocked_before + 1) << name;
+    }
+    // What is not a context's chip I/O answers as before.
+    const size_t blocked = cluster.blocked_chip_io();
+    EXPECT_NO_THROW((void)cluster.get_driver_unchecked());
+    EXPECT_NO_THROW((void)cluster.get_cluster_desc());
+    EXPECT_NO_THROW((void)cluster.get_soc_desc(chip));
+    EXPECT_EQ(cluster.blocked_chip_io(), blocked);
+    ChipIoSwitchForTest::set(cluster, true);
+
+    mesh->close();
+}
+
+// The runtime options that need the chip at open: with any of them a request for no chip access is not granted, the
+// open is a Live one, and the context counts it under the option's name. The watcher and dprint are set here. The two
+// profilers are read from the environment when the runtime options are created, so their rows run when this binary is
+// started with TT_METAL_DEVICE_PROFILER=1 or TT_METAL_STREAMING_PROFILER=1.
+size_t opens_refused_for(const std::string& reason) {
+    MetalContext::request_default_chip_access(ChipAccess::None);
+    auto mesh = distributed::MeshDevice::create_unit_mesh(0);
+    MetalContext& context = mesh->impl().metal_context();
+    EXPECT_EQ(context.chip_access(), ChipAccess::Live) << reason;
+    EXPECT_TRUE(context.get_cluster().chip_io_enabled()) << reason;
+    EXPECT_TRUE(context.get_cluster().launches_firmware()) << reason;
+    const auto& fallbacks = context.chip_access_fallbacks();
+    const auto counted = fallbacks.find(reason);
+    const size_t opens = counted == fallbacks.end() ? 0 : counted->second;
+    mesh->close();
+    MetalContext::request_default_chip_access(ChipAccess::Live);
+    return opens;
+}
+
+TEST(ChipAccessOptions, AnOptionThatNeedsTheChipKeepsChipAccessAndIsCounted) {
+    if (!host_has_a_board()) {
+        GTEST_SKIP() << "Needs a board.";
+    }
+    if (const char* reason = environment_option_that_needs_the_chip().second) {
+        const size_t first = opens_refused_for(reason);
+        EXPECT_GE(first, 1u) << reason;
+        EXPECT_EQ(opens_refused_for(reason), first + 1) << reason;
+        return;
+    }
+
+    const std::vector<std::pair<const char*, std::function<void(llrt::RunTimeOptions&, bool)>>> options = {
+        {"watcher", [](llrt::RunTimeOptions& rtoptions, bool on) { rtoptions.set_watcher_enabled(on); }},
+        {"dprint",
+         [](llrt::RunTimeOptions& rtoptions, bool on) {
+             rtoptions.set_feature_enabled(tt::llrt::RunTimeDebugFeatureDprint, on);
+         }},
+    };
+    for (const auto& [reason, set] : options) {
+        auto& rtoptions = MetalContext::instance().rtoptions();
+        set(rtoptions, true);
+        const size_t first = opens_refused_for(reason);
+        EXPECT_GE(first, 1u) << reason;
+        EXPECT_EQ(opens_refused_for(reason), first + 1) << reason;
+        set(rtoptions, false);
+    }
+
+    // With the options off again the request is granted.
+    open_enqueue_close(ChipAccess::None, 0xC0FFEE0A);
+    MetalContext::request_default_chip_access(ChipAccess::Live);
+    experimental::dry_run::finish_queued_builds();
 }
 
 }  // namespace tt::tt_metal::chip_access_test

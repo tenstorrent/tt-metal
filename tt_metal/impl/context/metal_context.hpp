@@ -255,7 +255,7 @@ public:
     // Set when a Tensix BRISC is found with a halt record. Until the next init, halt checks throw at once and device
     // close skips dispatch teardown.
     bool l1_ecc_halt_detected() const { return l1_ecc_halt_detected_.load(std::memory_order_acquire); }
-    // How this context reaches its chips (chip_access.hpp). Set by initialize(), constant until the next one.
+    // How this context reaches its chips (chip_access.hpp). Set by initialize(), constant until the teardown.
     ChipAccess chip_access() const { return chip_access_.load(std::memory_order_acquire); }
     void set_l1_ecc_halt_detected(bool detected) { l1_ecc_halt_detected_.store(detected, std::memory_order_release); }
 

@@ -165,7 +165,7 @@ void RiscFirmwareInitializer::run_async_build_phase(const std::set<tt::ChipId>& 
         futures.emplace_back(detail::async([this, refs, jit_device_config, &metal_context, &build_env_manager]() {
             tt::ChipId device_id = refs.device_id;
             // Clear L1/DRAM if requested - skip for mock devices (no memory), but do for emulated (memory-backed)
-            const bool chip_live = metal_context.chip_access() == ChipAccess::Live;
+            const bool chip_live = cluster_.chip_io_enabled();
             if (cluster_.get_target_device_type() != tt::TargetDevice::Mock && chip_live) {
                 if (rtoptions_.get_clear_l1()) {
                     clear_l1_state(device_id);

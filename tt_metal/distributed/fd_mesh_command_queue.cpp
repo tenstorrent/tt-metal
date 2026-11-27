@@ -1345,8 +1345,24 @@ void FDMeshCommandQueue::reset_worker_state(
     }
     cq_shared_state_->sub_device_cq_owner.clear();
     cq_shared_state_->sub_device_cq_owner.resize(num_sub_devices);
+    // The host half of the reset. It follows the commands, which carry the counts it clears.
+    const auto reset_host_state = [&] {
+        program_dispatch::reset_config_buf_mgrs_and_expected_workers(
+            mesh_device_->impl().metal_env().get_hal(),
+            config_buffer_mgr_,
+            expected_num_workers_completed_,
+            mesh_device_->num_sub_devices(),
+            mesh_device_->allocator_impl()->get_config().l1_unreserved_base);
+        if (reset_launch_msg_state) {
+            std::for_each(
+                this->cq_shared_state_->worker_launch_message_buffer_state.begin(),
+                this->cq_shared_state_->worker_launch_message_buffer_state.begin() + num_sub_devices,
+                std::mem_fn(&LaunchMessageRingBufferState::reset));
+        }
+    };
     if (mesh_device_->impl().metal_context().chip_access() == ChipAccess::None) {
-        // No dispatcher is running on a device without chip access: the host side is updated, nothing is sent.
+        // No dispatcher is running on a device without chip access: the host half is done, nothing is sent.
+        reset_host_state();
         return;
     }
     in_use_ = true;
@@ -1396,18 +1412,7 @@ void FDMeshCommandQueue::reset_worker_state(
             reset_launch_msg_state,
             cached->device_batches[i]);
     }
-    program_dispatch::reset_config_buf_mgrs_and_expected_workers(
-        mesh_device_->impl().metal_env().get_hal(),
-        config_buffer_mgr_,
-        expected_num_workers_completed_,
-        mesh_device_->num_sub_devices(),
-        mesh_device_->allocator_impl()->get_config().l1_unreserved_base);
-    if (reset_launch_msg_state) {
-        std::for_each(
-            this->cq_shared_state_->worker_launch_message_buffer_state.begin(),
-            this->cq_shared_state_->worker_launch_message_buffer_state.begin() + num_sub_devices,
-            std::mem_fn(&LaunchMessageRingBufferState::reset));
-    }
+    reset_host_state();
 }
 
 void FDMeshCommandQueue::write_program_commands_to_devices(

@@ -19,6 +19,7 @@
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
 #include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/experimental/dry_run.hpp>
 #include <tt-metalium/experimental/kernel_config_buffer.hpp>
 #include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
 #include <tt-metalium/discovery/hal.hpp>
@@ -204,6 +205,35 @@ TEST_F(CustomKernelConfigBufferTest, RunsFromBufferAtPerCoreAddresses) {
         }
         core_index++;
     }
+}
+
+// In a dry run this enqueue launches nothing, as distributed::EnqueueMeshWorkload does not: the result pages are as
+// they were. The same workload and buffer, enqueued after the dry run, run.
+TEST_F(CustomKernelConfigBufferTest, DryRunEnqueueLaunchesNothing) {
+    auto& device = *this->devices_[0];
+    auto result = allocate(device, CoreRangeSet(kBothCores), kPageSize, /*per_core=*/false);
+    auto cb_backing = allocate(device, CoreRangeSet(kBothCores), kPageSize, /*per_core=*/false);
+    auto workload = make_workload(device, kBothCores, *result, *cb_backing);
+    auto buffer = experimental::CreateKernelConfigBuffer(device, workload);
+
+    constexpr uint32_t kWordsPerPage = kPageSize / sizeof(uint32_t);
+    std::vector<uint32_t> untouched(2 * kWordsPerPage, 0xD0D0D0D0);
+    distributed::WriteShard(device.mesh_command_queue(), result, untouched, kDevice, /*blocking=*/true);
+
+    {
+        experimental::dry_run::Scope dry_run;
+        experimental::EnqueueMeshWorkload(device.mesh_command_queue(), workload, buffer, /*blocking=*/true);
+    }
+    experimental::dry_run::finish_queued_builds();
+    std::vector<uint32_t> readback;
+    distributed::ReadShard(device.mesh_command_queue(), readback, result, kDevice);
+    EXPECT_EQ(readback, untouched);
+
+    experimental::EnqueueMeshWorkload(device.mesh_command_queue(), workload, buffer, /*blocking=*/true);
+    distributed::ReadShard(device.mesh_command_queue(), readback, result, kDevice);
+    ASSERT_EQ(readback.size(), 2 * kWordsPerPage);
+    EXPECT_EQ(readback[kBriscSlot], arg_value(kBrisc, 0));
+    EXPECT_EQ(readback[kWordsPerPage + kBriscSlot], arg_value(kBrisc, 1));
 }
 
 TEST_F(CustomKernelConfigBufferTest, RejectsBufferThatDoesNotFit) {
