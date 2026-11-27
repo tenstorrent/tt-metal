@@ -13,8 +13,12 @@ until [ -f $D/exa.submitted ]; do sleep 60; done
 post=
 while read -r tag run <&3; do
   [ -n "$run" ] || continue
+  n=0
   while :; do
     $X status $run > $D/status-$tag.txt 2>&1 < /dev/null; s=$?
+    m=$(grep -c '^JOB_RC=' $D/status-$tag.txt)  # one line per ended Slurm job of the run: progress for o93
+    [ "$m" -gt "$n" ] && { n=$m; $PWD/tt-project/harness/bin/ttp progress report result --key "$run-job$m" \
+      "$tag: Slurm job $m of run $run ended ($(grep '^JOB_RC=' $D/status-$tag.txt | tail -1))" > /dev/null 2>&1; }
     [ $s = 0 ] && break
     sleep 120
   done
