@@ -149,7 +149,7 @@ Also:
   EXCLUSIONS;
 - no LOOSE_CASE regresses beyond noise.
 
-### [ ] Refinement 3 — Speed up PERF FOCUS 1 (Qwen3.8 prefill MLP gate_up, 128 tokens, A in L1): block / ring knobs
+### [x] Refinement 3 — Speed up PERF FOCUS 1 (Qwen3.8 prefill MLP gate_up, 128 tokens, A in L1): block / ring knobs
 
 **Type**: perf
 
@@ -177,6 +177,17 @@ Also:
   placement: R1 (narrow 1-D split), R1a, R1a-split, R1b flat, R1b-bank, R1d, R1e, R4 (C = 1 and C > 1), with
   bias / no bias and A in DRAM / L1. The rest of the M = 128 prefill family must be in the guard set too: it
   shares the regime and should move with it.
+
+**Outcome**: 72.7 → 67.6 µs median (−7 %, 3–5 fresh runs each, spread ±1.5 µs; stock 105.4, roofline 59.2). PCC
+0.999993 / rel-RMS 0.0049, bit-identical K order. The lever is depth-3 rings on A-heavy, B-bound bank walks (`ACT_STREAM_HEAVY_A_DEPTH`, `act_heavy`),
+with unchanged blocking. The shallow A ring throttles the round burst and the fast cores' B run-ahead that starved
+the fill-row cores. A in DRAM also moves, 74 → 69.7 µs, and so does 256×6144×9216 bf8b, 159 → 152 µs. A-bound shapes
+(in_proj, down, qkvg, M = 256 / 512 gate_up) and FLUX.2 linear_2 keep their plans, because the gate refuses them;
+ungated, they regressed 6–14 %. The other knobs were measured and parked or left unchanged (changelog): `block_k` caps / re-solve,
+front-loaded K, B-ring depth, injectors, `ACT_STREAM_AHEAD`, and the request-hop-aware fill / shared-row placement
+(76.7–97 µs). What binds now are two near-equal limits. The A rounds land at ~52.8 µs, after which the median core needs ~6.8 µs for its last
+K-block. The fill-row stragglers end their B stream at ~57 µs and their compute at ~66 µs. Next: Refinement 5's tail overlap / A-round restructure,
+and fill-core fairness by request pacing or a second-NoC B source. Neither is a block / ring knob, so neither was tried here.
 
 ### [ ] Refinement 4 — Speed up PERF FOCUS 2 (Qwen3.8 decode MLP down, dram_sharded)
 

@@ -277,9 +277,33 @@ ACT_STREAM_WIDE_MIN_CORES = 48
 # B read of a K-block gates the next broadcast; deeper rings give that coupling slack and let the B stream
 # run ahead of compute. PERF FOCUS 4: depth 2 / 3 / 4 = 683 / 666 / 633 us (B-stream floor 578 us).
 ACT_STREAM_DEPTH = 4
+# ... cb_weight_tiles' own depth on that walk (Refinement 3); None = ACT_STREAM_DEPTH (both rings alike).
+ACT_STREAM_WEIGHT_DEPTH = None
+# ... on the bank-local split of an A-heavy, B-bound walk (act_heavy) the rings are this deep instead, same blocking
+# (Refinement 3; 0 / None = ACT_STREAM_DEPTH everywhere). PERF FOCUS 1 (Qwen3.8 prefill gate_up 128 x 5120 x 8704, A in
+# L1; 4 bf16 A rows vs 3 bfp4 B columns per core per K tile, B = 2.1 x A at the injector price): the depth-4 A ring lets
+# rounds run ahead and the early burst starves the bank stream of the fill-row cores (one waited 36 us for its first
+# 69 KB K-block); depth 3 throttles it: 72.7 / 72.9 / 72.5 -> 67.3 / 69.5 / 67.9 us at the same 5 x 32 K-walk (A in
+# DRAM 73.1 / 73.6 / 75.6 -> 70.8 / 70.4 / 68.6; 256 x 6144 x 9216 bf8b, B = 2.1 x A, 159.8 / 157.5 / 159.7 -> 145.3 /
+# 156.7 / 151.6). Where the A broadcast binds instead it loses (in_proj 128 x 5120 x 4160, B = 1.0 x A: 48.4 -> 53.6;
+# 256 / 512 x 5120 x 8704, 1.06 / 0.53 x: +6 %), hence the B-bound gate; B >= 3 x A was flat (32 x 15360 x 3072,
+# 64 x 5120 x 8704). Measured and not taken: the B ring alone shallower (4 / 2, 4 / 3: 72.8 / 72.0 us), a deeper B ring
+# under it (3 / 4: 71.1), depth 2 (67.1), and re-solving the K-block for the L1 the shallow ring frees (4 x 40: same
+# focus time, but M = 64 gate_up went 3 -> 2 K-blocks, 69 -> 82 us, and FLUX.2 linear_2 4 -> 3, 175 -> 201 us).
+ACT_STREAM_HEAVY_A_DEPTH = 3
+ACT_STREAM_HEAVY_A_RATIO = 2.0
+ACT_STREAM_HEAVY_A_B_BOUND = 1.5
 # ... the shallowest ring choose_blocking falls back to so the K-walk keeps the core's rows in one M-block (B streamed
 # once); >= the rotating injectors + 1 (an injector reserves through its next turn).
 ACT_STREAM_MIN_DEPTH = 3
+# R1b K split knobs (Refinement 3, parked; both off = the solve's balanced K-blocks, byte-identical). FRONT_LOAD True:
+# full-slot K-blocks first and the remainder as a short last K-block (same A rounds), so less compute is left after the
+# last A round / B K-block lands. BLOCK_K_MAX: a cap on the R1b K-block (more, thinner A rounds). Measured on PERF FOCUS 1
+# (no gain: the larger early A rounds sit on the round chain, thinner rounds add round latency): depth 3 balanced 4 x 40
+# 66.5 us; front-loaded 45 x 3 + 25 70.0 / 70.3; caps 32 / 27 / 20 (5 / 6 / 8 K-blocks) 68.1 / 66.8 / 69.1; depth 4
+# front-loaded 34 x 4 + 24 74.0 (balanced 73.0).
+ACT_STREAM_K_FRONT_LOAD = False
+ACT_STREAM_BLOCK_K_MAX = None  # None = the solve's K-block (the coarsest that fits L1)
 # R1b injector stall-shadow: A K-blocks the injector keeps in flight (read trids), so the DRAM read of
 # K-block kb+1 overlaps the multicast of kb (clamped to the act ring depth). 1 = read, barrier, send.
 ACT_STREAM_AHEAD = 2
@@ -323,6 +347,18 @@ BANK_LOCAL_ROWS = None
 # "row" placement: True = every core of no home row joins the most loaded class (by units per core), nearest its
 # homes; False = home rows only (the other cores idle).
 BANK_LOCAL_ROW_FILL = True
+# "row" placement, request-path aware (Refinement 3). A bank's optimal NoC0 reader (its home) sits just east of the bank's
+# DRAM column, so its responses travel one hop -- but NoC0 runs +x, so its READ REQUESTS travel the whole row ring back
+# west to that column, and requests queue behind the row's response traffic: PERF FOCUS 1 (depth-3 rings), bank 1's
+# home-row cores ended their B stream at 51 / 51 / 49 / 48 / 46 / 41 / 38 / 33 / 26 / 25 / 23 us in logical x order, i.e.
+# monotone in the request's x hops (16 .. 2), whatever their y hops; a fill core one row below bank 7's home waited
+# 36 us for its first 69 KB K-block. Letters of this string turn on a ranking of a class's cores by the request's x hops
+# on the row ring ((home x - 0.5 - x) mod grid width, logical coordinates): "s" a shared home row deals its cores to the
+# class each reaches soonest, "f" fill cores go to the class they reach soonest (most loaded class first, as before),
+# "r" a class's longer runs go to its soonest-reaching cores. Measured on PERF FOCUS 1 (depth-3 rings, 67.8-70.5 us):
+# "srf" 97.0, "s" 76.7, "f" 87.8, "r" 67.7 / 69.6 -- the hop rank explains the order within a home row but not which
+# fill / shared-row assignment streams fastest, so it is parked. "" = Manhattan distance to the homes (Refinement 15).
+BANK_LOCAL_REQ_AWARE = ""
 # Split-ranking prices of the bank-local split: its B stream's DRAM rate (bank runs: ~460 GB/s at 1.35 GHz) and
 # its A injector (one rectangle: each A byte is multicast once) in streamed-byte equivalents (cf. ACT_STREAM_*).
 BANK_LOCAL_DRAM_BYTES_PER_CYCLE = 330
@@ -666,12 +702,33 @@ def bank_layout(geom: Geometry, gx: int, rows: int, placement=None):
     cores = [(x, y) for y in range(rows) for x in range(gx)]
     homes = [[geom.bank_home[unit * u + i] for i in range(unit)] for u in range(U)]
     local = geom.tensor_n_tiles % geom.b_banks == 0  # a class's units stay in its banks on every K row
+
+    def dist(c, u):  # Manhattan to the class's nearest home
+        return min(abs(c[0] - hx) + abs(c[1] - hy) for hx, hy in homes[u])
+
+    def req(c, u):  # BANK_LOCAL_REQ_AWARE: a NoC0 read request's +x hops (row ring) to the bank's DRAM column
+        return min((hx - 0.5 - c[0]) % gx for hx, _ in homes[u])
+
     if placement == "row" and local:
         members = {u: [] for u in range(U)}
         for x, y in cores:
             cands = [(abs(x - hx), u) for u in range(U) for hx, hy in homes[u] if hy == y]
             if cands:
                 members[min(cands)[1]].append((x, y))
+        if "s" in BANK_LOCAL_REQ_AWARE:
+            # A home row shared by several classes: each core to the class it reaches in the fewest request hops
+            # (dealt in turn, so the classes keep their share of the row).
+            for y in sorted({hy for u in range(U) for _, hy in homes[u]}):
+                us = [u for u in range(U) if any(hy == y for _, hy in homes[u])]
+                if len(us) < 2:
+                    continue
+                row = [xy for u in us for xy in members[u]]
+                quota = {u: len(members[u]) for u in us}
+                for u in us:
+                    members[u] = []
+                for xy in sorted(row, key=lambda c: min(req(c, u) for u in us) - max(req(c, u) for u in us)):
+                    u = min((u for u in us if len(members[u]) < quota[u]), key=lambda u: (req(xy, u), u))
+                    members[u].append(xy)
         if any(not members[u] for u in range(U) if sizes[u]):
             return None
         # BANK_LOCAL_ROW_FILL: the cores of no home row join, one at a time, the class whose cores carry the most
@@ -679,12 +736,12 @@ def bank_layout(geom: Geometry, gx: int, rows: int, placement=None):
         spare = [xy for xy in cores if all(xy not in m for m in members.values())] if BANK_LOCAL_ROW_FILL else []
         for _ in range(len(spare)):
             u = max(range(U), key=lambda u: (sizes[u] / len(members[u]) if members[u] else 0, -u))
-            xy = min(spare, key=lambda c: (min(abs(c[0] - hx) + abs(c[1] - hy) for hx, hy in homes[u]), c[1], c[0]))
+            xy = min(spare, key=lambda c: (req(c, u) if "f" in BANK_LOCAL_REQ_AWARE else 0, dist(c, u), c[1], c[0]))
             spare.remove(xy)
             members[u].append(xy)
         out = {xy: (0, 0, 0) for xy in cores}
         for u in range(U):
-            near = sorted(members[u], key=lambda c: (min(abs(c[0] - hx) + abs(c[1] - hy) for hx, hy in homes[u]), c))
+            near = sorted(members[u], key=lambda c: (req(c, u) if "r" in BANK_LOCAL_REQ_AWARE else 0, dist(c, u), c))
             for xy, (t0, w) in zip(near, _even_runs(sizes[u], len(near))):
                 out[xy] = (u, t0, w)
         return out
@@ -1195,11 +1252,25 @@ def _resident_split(geom: Geometry, grid: GridChoice):
     return None
 
 
+def act_heavy(geom: Geometry, grid: GridChoice):
+    """ACT_STREAM_HEAVY_A_DEPTH's predicate on a bank-local R1b split: the A round (all the core's rows, multicast to
+    every core) outweighs each core's own B K-block by ACT_STREAM_HEAVY_A_RATIO per K tile, AND the walk is bound by
+    the bank B stream, not the A broadcast: B bytes >= ACT_STREAM_HEAVY_A_B_BOUND x A bytes at the split cost model's
+    injector price (BANK_LOCAL_INJECTOR_COST)."""
+    a_k = grid.core_m_tiles * geom.a_tile_bytes
+    b_total = geom.tensor_k_tiles * geom.tensor_n_tiles * geom.b_tile_bytes
+    a_total = geom.tensor_k_tiles * a_k
+    return (
+        a_k >= ACT_STREAM_HEAVY_A_RATIO * grid.core_n_tiles * geom.b_tile_bytes
+        and b_total >= ACT_STREAM_HEAVY_A_B_BOUND * a_total * BANK_LOCAL_INJECTOR_COST
+    )
+
+
 def _stream_depths(geom: Geometry, grid: GridChoice):
     """ACT_STREAM_DEPTH for both operand rings when the split can run R1b (its K-walk), else None."""
     probe = Blocking(1, grid.core_m_tiles, 1, geom.tensor_k_tiles, 1, geom.tensor_k_tiles, 1, 1)
     if ACT_STREAM_DEPTH and uses_act_stream(geom, grid, replace(probe, block_k_tiles=geom.tensor_k_tiles)):
-        return (ACT_STREAM_DEPTH, ACT_STREAM_DEPTH)
+        return (ACT_STREAM_DEPTH, ACT_STREAM_WEIGHT_DEPTH or ACT_STREAM_DEPTH)
     return None
 
 
@@ -1218,6 +1289,33 @@ def choose_blocking(geom: Geometry, grid: GridChoice, budget: int) -> Blocking:
             if operand_mode(geom, grid, shallow) == 2 and shallow.block_m_tiles == grid.core_m_tiles:
                 blk = shallow
                 break
+    # ACT_STREAM_HEAVY_A_DEPTH (Refinement 3): the bank split of an A-heavy walk runs the same blocking (same K-walk,
+    # same output block) on shallower rings; the L1 it frees is left unused (a coarser K-block re-solve measured
+    # 3 -> 2 K-blocks on M = 64 gate_up, 69 -> 82 us).
+    heavy_d = ACT_STREAM_HEAVY_A_DEPTH
+    if (
+        heavy_d
+        and depths is not None
+        and grid.placement == "bank"
+        and act_heavy(geom, grid)
+        and blk.depth_act > heavy_d
+    ):
+        if operand_mode(geom, grid, blk) == 2:
+            blk = replace(blk, depth_act=heavy_d, depth_weight=ACT_STREAM_WEIGHT_DEPTH or heavy_d)
+    # R1b K split (Refinement 3): ACT_STREAM_BLOCK_K_MAX caps the K-block (more, thinner A rounds), balanced as
+    # _k_split; ACT_STREAM_K_FRONT_LOAD then fills every K-block but the last to the slot (same A rounds).
+    knobbed = ACT_STREAM_BLOCK_K_MAX or ACT_STREAM_K_FRONT_LOAD  # both off: the solve's balanced K split as is
+    if knobbed and depths is not None and blk.num_k_blocks > 1 and operand_mode(geom, grid, blk) == 2:
+        bk_fit = _block_k_max(geom, blk.block_m_tiles, blk.block_n_tiles, budget, (blk.depth_act, blk.depth_weight))
+        bk_fit = min(bk_fit, geom.block_k_cap, geom.tensor_k_tiles, ACT_STREAM_BLOCK_K_MAX or geom.tensor_k_tiles)
+        bk, nkb, last = _k_split(geom.tensor_k_tiles, min(blk.block_k_tiles, bk_fit))
+        if ACT_STREAM_K_FRONT_LOAD and bk_fit > bk and _cdiv(geom.tensor_k_tiles, bk_fit) == nkb:
+            bk, last = bk_fit, geom.tensor_k_tiles - (nkb - 1) * bk_fit
+        resplit = replace(blk, block_k_tiles=bk, num_k_blocks=nkb, last_block_k_tiles=last)
+        if (bk, nkb, last) != (blk.block_k_tiles, blk.num_k_blocks, blk.last_block_k_tiles) and operand_mode(
+            geom, grid, resplit
+        ) == 2:
+            blk = resplit
     # R1A_SPLIT_LINES: re-solve with one more K-block of each operand (the line streams' staging buffers; the rings
     # keep their depth); kept only while the walk stays a split-lines R1a walk, the staging fits, and it costs only
     # K-block width: a staged solve that shrinks the output block re-reads operands per block (Qwen3.8 out_proj

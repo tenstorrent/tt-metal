@@ -1755,3 +1755,66 @@ None. The B delivery uses `dataflow_kernel_lib` `McastArgs` faces (one-shot fixe
   - **Next lever (not taken; scheme change, out of this generality refinement's scope):** defer block i's activated copy-out from `cb_partials` into block i+1's K-walk, one row group per K-block pass. The SFPU work (~2.4k cycles per tile for gelu) would then hide behind the matmul (~3.4k cycles per tile at K = 96 tiles). Cost: a second `cb_partials` block in L1 (ledger row) and a tail on the core's last block.
 - Issues encountered: the helper `OutWithRelu` never disarms PACK_RELU and arms it before the `PreKBlockFn`. Both are handled in-kernel as described above (no helper change).
 - Tests added: `tests/ttnn/unit_tests/operations/g1_linear/test_g1_linear_act_perf.py` (raw vs helper walk × none / relu / silu / gelu, profiler probe with an RMS sanity check); probe `probes/probe_003.py` (raw-walk activation accuracy on four compute-bound shapes).
+
+## Refinement 3 — Speed up PERF FOCUS 1 (Qwen3.8 prefill MLP gate_up, 128 tokens, A in L1): block / ring knobs
+- Date: 2026-11-27
+- What was done:
+  - **Breakdown first** (`/perf-measure`: ablations via `ABLATE_DEFINES`, per-core zone maps). Focus 128×5120×8704 (bf16 × bfp4, LoFi, fp32 DEST, A L1), R1b-bank, 110 cores, 5 K-blocks of 32, depth-4 rings: full 73.0 µs; compute stubbed 64.0; B stubbed 42.5; A stubbed 73.2; B alone 64.8; A alone 40.5; everything stubbed 15.8. The B stream binds (floor 54.4 µs).
+    - Per-core zones: the A rounds landed uniformly at 45.5 µs, so the median core ended its matmul at 51 µs. The wall is set by fill-row stragglers (logical row 5): their B ended 56–60 µs and their matmul 65–73 µs.
+    - A straggler's first B K-block (69 KB) took 36 µs; its later K-blocks took 2.5–6 µs once the fast cores were done. This is starvation, not a bank limit: each bank's members ended between 20 and 58 µs.
+    - Inside a home row, a core's B end is monotone in its NoC0 read request's +x hops around the row ring to the bank's DRAM column (bank 1: 51 … 23 µs for 16 … 2 hops). The core nearest the DRAM column (the "optimal reader") is the request-farthest.
+  - **Lever taken — A-ring depth on A-heavy, B-bound bank walks** (`ACT_STREAM_HEAVY_A_DEPTH = 3`, `act_heavy`, applied in `choose_blocking`):
+    - The bank split runs its unchanged blocking (same K-walk, same output block) on depth-3 rings instead of `ACT_STREAM_DEPTH = 4`.
+    - Gated on two conditions:
+      - A round per K tile ≥ `ACT_STREAM_HEAVY_A_RATIO` (2) × the core's own B per K tile;
+      - B bytes ≥ `ACT_STREAM_HEAVY_A_B_BOUND` (1.5) × A bytes × `BANK_LOCAL_INJECTOR_COST` (the split model's injector price).
+    - Mechanism: the shallower A ring throttles the A rounds' early burst and the fast cores' B run-ahead, so the starved fill-row cores get their bank share. At the same 5×32 K-walk, depth 4 → 3 measured 73.0 → 68.1 µs.
+  - **Measured and parked** (correct, byte-identical defaults, kept as live knobs):
+    - `ACT_STREAM_WEIGHT_DEPTH`, the B ring's own depth: (4,2) 72.8, (4,3) 72.0, (3,4) 71.1 µs.
+    - `ACT_STREAM_BLOCK_K_MAX`, an R1b K-block cap: at depth 3, 32 / 27 / 20 gave 68.1 / 66.8 / 69.1 µs.
+    - `ACT_STREAM_K_FRONT_LOAD`, a short last K-block with the same rounds: depth 3 70.0 / 70.3 µs, depth 4 74.0 µs.
+    - Re-solving `block_k` for the L1 the shallow ring frees (4×40): flat on the focus, but M = 64 gate_up went to 2 K-blocks (69 → 82 µs) and FLUX.2 linear_2 to 3 (175 → 201 µs). So the blocking is held fixed.
+    - `BANK_LOCAL_REQ_AWARE`, request-hop-aware "row" placement with letters s / f / r: "srf" 97.0, "s" (shared home row) 76.7, "f" (fill choice) 87.8, "r" (run lengths) 67.7 / 69.6 µs.
+  - **Other levers measured, no change:**
+    - `ACT_STREAM_INJECTORS` 1 / 2: flat.
+    - `ACT_STREAM_AHEAD` 1 / 3: flat.
+    - Depth 2: 67.1 µs.
+    - `BANK_LOCAL_ROW_FILL = False`: 106 µs on 68 cores.
+    - `BLOCK_K_FLOOR` does not bind on the focus: its K-block is 32–40, above any floor.
+  - **Reused / Added.**
+    - Reused: R1b-bank kernels unchanged, the existing ring-depth plumbing (`Blocking.depth_*` → CB sizes and CT args), the `_choose_blocking` solve, the split-cost prices.
+    - Added: host knobs and their predicate only (`act_heavy`, the HEAVY_A branch in `choose_blocking`, the parked K-split / B-depth / placement knobs). No kernel, CB or descriptor-branch change.
+- Accuracy achieved: PCC 0.999993, relative RMS 0.0049 on the focus. It is bit-identical in K order, because the blocking is unchanged. The same holds on every M = 128 prefill shape [128×{5120×8704, 5120×4160, 1536×5120, 4352×5120, 5120×3584} bf16 × bfp4 LoFi, A L1 / DRAM]. The bench gate is `LOW_FIDELITY_TOLERANCES[(bf16, True)]`.
+- Golden test progress:
+  - Targeted slice: 713 passed, 112 xfailed (permanent EXCLUSIONS). The slice covers every loose case, `test_regression.py`, every interleaved bfp4 cell and the interleaved bf8b bias cells.
+  - Unit dir: 191 passed.
+- Perf (device µs, base → after, one fresh run each; repeated 3–5× where noted; roofline 59.2):
+  - **Focus, gate_up A L1:** 72.7 / 72.9 / 72.5 / 73.0 / 71.7 → 67.3 / 69.5 / 67.9 / 66.9 (median 72.7 → 67.6, −7 %). Stock is 105.4.
+  - gate_up A in DRAM: 73.1 / 73.6 / 75.6 → 70.8 / 70.4 / 68.6 / 69.7 (−6 %).
+  - 256×6144×9216 bf8b: 159.8 / 157.5 / 159.7 → 145.3 / 156.7 / 151.6 / 151.6 (−5 %).
+  - Same depth-3 plan, flat: 32×15360×3072 (126–127 → 126–127); 64×5120×8704 (68.3–69 → 68–71).
+  - Plans byte-identical (gate refuses), within noise:
+    - in_proj 128×5120×4160 (B = 1.0×A): 48–51.
+    - down: 41–43.
+    - qkvg: 45–47.
+    - out_proj / o_proj (depth 2): 19–20.
+    - 256 / 512 × 5120×8704: 86 / 175.
+    - FLUX.2 linear_2 1×6144×6144 fp32 / bf16: 173–175.
+  - Measured, not taken: ungated depth 3 regressed in_proj (+10 %), 256 / 512 gate_up (+6 %) and FLUX.2 linear_2 bf16 (+14 % with the re-solve).
+  - Guard:
+    - A plan diff (knob on / off) over 102 shapes, M 1…2048 across the Qwen / FLUX K×N set and bfp4 / bf8b, shows only `depth_act` / `depth_weight` changes on bank-split R1b walks. Every other regime (R1, R1a, R1a split, R1b flat, R1d, R1e, R4) has a byte-identical plan by construction: the branch requires `placement == "bank"`, and the descriptor and kernels are unchanged.
+- **What binds now** (depth-3 zone maps):
+  - Two near-equal limits:
+    - The A rounds land at ~52.8 µs; the median core then needs ~6.8 µs of compute for the last K-block, ending about 60 µs.
+    - Fill-row stragglers end B at ~57 µs and compute at ~66 µs.
+  - Remaining headroom against the 59.2 roofline, ≈ 8 µs:
+    - the stragglers' B starvation (the bank share of request-far cores);
+    - the compute and output tail after the last B / A delivery.
+  - Next levers: Refinement 5's tail overlap / A-round restructure. Fill-core fairness has to come from something other than placement, which measured worse here. Candidates: pacing the fast cores' B requests, or sourcing the request-far cores' B on the other NoC. Neither is a block / ring knob.
+- Issues encountered:
+  - Run-to-run spread on the focus is ±1.5 µs (arbitration). Every decision used ≥ 3 alternating reps.
+  - `run_safe_pytest.sh --profile` with a multi-word `-k` through the warm server sometimes produced no CSV, so the bench passes node IDs.
+- Tests added: `tests/ttnn/unit_tests/operations/g1_linear/test_g1_linear_r3_bench.py`.
+  - The M = 128 prefill family (A L1 / DRAM), FLUX.2 linear_2 fp32 / bf16 and five other bank-split walks, each with a correctness gate. A `G1_KNOBS` env override sets descriptor knobs per run. `G1_LAYOUT` prints the bank layout.
+  - `test_heavy_a_ring_plan` pins the depth-3 rings on gate_up, the depth-4 rings on in_proj, and the unchanged blocking.
+  - Probes `probes/probe_004.py` (bank layout / coordinates) and `probe_005.py` (plan diff with the knob on / off).
