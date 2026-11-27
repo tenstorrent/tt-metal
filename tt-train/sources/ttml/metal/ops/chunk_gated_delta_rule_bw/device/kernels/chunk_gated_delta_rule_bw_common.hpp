@@ -46,7 +46,7 @@ constexpr uint32_t HAS_DHT = get_compile_time_arg_val(15);
 constexpr uint32_t Tt = get_compile_time_arg_val(16);
 
 // Tile-index bases of the per-item blocks inside the f32 scratch tensor.
-constexpr uint32_t SC_KCD = get_compile_time_arg_val(17);
+constexpr uint32_t SC_KCDT = get_compile_time_arg_val(17);
 constexpr uint32_t SC_P = get_compile_time_arg_val(18);
 constexpr uint32_t SC_VEC = get_compile_time_arg_val(19);
 constexpr uint32_t SC_U = get_compile_time_arg_val(20);
@@ -94,9 +94,9 @@ constexpr uint32_t KtVt = Kt * Vt;
 // Per-item strides; must mirror the host's scratch map.  ST_ATTN / ST_S / ST_VNEW are the strides of the
 // saved forward's A / h / v_new, the others those of the scratch tensor.
 constexpr uint32_t ST_ATTN = CtCt;
-constexpr uint32_t ST_KCD = CtKt;
+constexpr uint32_t ST_KCDT = CtKt;
 constexpr uint32_t ST_P = CtKt;
-constexpr uint32_t ST_VEC = 4 * Ct;  // g, beta, dc1, w
+constexpr uint32_t ST_VEC = 4 * Ct;  // g, beta, Gamma, w
 constexpr uint32_t ST_U = CtVt;
 constexpr uint32_t ST_C = KtVt;
 constexpr uint32_t ST_S = KtVt;
@@ -157,7 +157,7 @@ constexpr uint32_t VA_DECAY = 0;
 constexpr uint32_t VA_GAMMA = Ct;
 constexpr uint32_t VA_W = 2 * Ct;
 constexpr uint32_t VA_BETA = 3 * Ct;
-constexpr uint32_t VA_DC1 = 4 * Ct;  // tile VA_DC1 has [0,0] == log(Gamma)
+constexpr uint32_t VA_DC1 = 4 * Ct;  // stage P: dc1, every element log(Gamma); stage G: Gamma itself
 static_assert(VECA_BLOCKS == 5, "cb_veca slot layout above assumes five column slots");
 
 // cb_vecb: the stage-G column accumulators, same wrap rule as cb_veca.

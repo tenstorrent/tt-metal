@@ -21,7 +21,7 @@ struct Geometry {
     uint32_t NVB{};  // Vt / Vb
 
     // Tile-index bases of the per-item blocks inside the f32 scratch tensor.
-    uint32_t sc_kcd{}, sc_p{}, sc_vec{}, sc_u{}, sc_c{}, sc_ds{}, sc_dvnew{};
+    uint32_t sc_kcdt{}, sc_p{}, sc_vec{}, sc_u{}, sc_c{}, sc_ds{}, sc_dvnew{};
     uint32_t scratch_tiles{};
 
     // With G > 1 the dq / dk planes are FLOAT32, so the G per-value-head contributions are summed before the one
