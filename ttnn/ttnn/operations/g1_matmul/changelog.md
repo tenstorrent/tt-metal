@@ -1764,3 +1764,46 @@ None. The B delivery uses `dataflow_kernel_lib` `McastArgs` faces (one-shot fixe
   - `test_h_pass_takes_split`;
   - `test_out_split_all_forced`: ragged batched (DRAM and L1 output), two multi-K-block walks, write batch 4, at 25 / 30 / 50%, bit-identical to the tail-only split.
   - Perf tooling: `agent_logs/r3_prof.sh`, `agent_logs/r3_guard.sh`.
+
+## Refinement 4 — Operand addressing: transposes, shared A, non-aligned K and N
+- Date: 2026-11-27
+- What was done:
+  - **One page-map source** (`kernels/g1_matmul_operand.hpp`, host `operand_defines`): `gm_op::a_page` (transposed A:
+    `b·Kt·img_m + k·img_m + r` of the folded row), `gm_op::a_row` (shared A: batch stride 0), `gm_op::b_col_base` /
+    `b_k_step` / `b_n_step` (transposed B: `n·Kt + k`). Every reader path that lands an operand uses them (`read_act`,
+    `read_weight`, the split-line / helper B reads). All defines at their defaults compile to the Phase 0 kernels.
+  - **transpose_b**: `matmul_block<transpose=true>`; B reads stay per-K-block batched (one barrier per K-block); bank-run
+    B (R1b-bank) is off (`b_banks = 0`).
+  - **transpose_a**: block op `transpose_a_kblock` as `matmul_block`'s `PreKBlockFn` with `InitMode::ShortAfterPreKBlock`:
+    per K delivery, one `transpose_init` + reconfig, `transpose_block` of each row's valid K tiles (DEST_AUTO_LIMIT per
+    acquire) into `cb_act_transposed` (CB 8, Float16_b for bfp A) at the same slot indices; the matmul's in0 is CB 8.
+    Raw-LLK compute calls justified in the kernel header (no helper expresses a tile transpose). Host gates: no A
+    residency, no R1b / R1a split lines (their A stream runs on the writer with the plain map); the head ramp stays.
+  - **batched_shared_a**: `act_batch_stride = 0` (`GM_A_SHARED`); geometry takes the batch extent from the output's
+    leading dims (B's). A is read once per batch block, never materialized per batch.
+  - **mask_k_tail** (k_non_aligned, every placement): inside `read_weight` (the one interleaved-B landing of R1 / R1a
+    lines / R1e / R2 / R3 / B channels) and R4 / R4w `ds_issue_weight`: when a slice holds K row Kt−1, wait for its
+    reads and zero rows (cols under transpose_b) [k_tail, 32) of that row's tiles — bf16 / fp32 elements, bfp8 bytes,
+    bfp4 nibbles (exponents kept). Bulk ranges are NoC zero transfers, only sub-16-byte column fragments RISC stores.
+    Streamed A is not masked: B's zero lanes cancel A's finite padding (design deviation, recorded in op_design.md).
+  - **n_non_aligned / k_non_aligned audit**: the only `// TILE` that mattered was R4's B-shard gate (`b_rows` must
+    count K tile-padded per batch). Geometry, splits and output picker already used `ceil`.
+  - Host: `Geometry` built from logical shapes (+ `a_transposed`, `b_transposed`, `shared_a`, `img_m_tiles`, `k_tail`,
+    `t_tile_bytes`); the ledger's TA term in `_footprint` / `_block_k_max`; `split_cost` prices the transpose phase
+    (`TRANSPOSE_TILE_CYCLES`); the raw K-walk stays off under transposes.
+- Accuracy achieved: every targeted cell within helpers.TOLERANCES; poisoned (−42) padding never reaches the output
+  (bf16 / bf8b / bf4b B, k_tail 4 / 13 / 17, transposed and not, R1 / R2 / R4w).
+- Golden test progress: targeted slice (transposes, shared A, k / n non-aligned, no activation / fp32 B): 240 passed,
+  48 xfailed (all the permanent fp32 A × 16-bit DEST exclusion). Translated slice (transpose / padding / ktile / batch1 /
+  ragged / ...): 133 passed, 16 xfailed (fp32 B, activation: Refinement 5; transpose × height_sharded: permanent).
+  test_regression.py 14/14 (its 4 former xfails pass). Unit dir 136 passed, 10 xfailed (Refinement 5 cells). Prior
+  cells: loose + feature 12 passed; 80-cell prior cartesian sample 76 passed, 4 xfailed (permanent).
+- Perf (device kernel ns, bf16, HiFi4, fp32 DEST): 1024×2048×1024 plain 53.4 µs / transpose_a 58.0 / transpose_b 57.9 /
+  both 58.2; batched 8×512×256×512 30.1 / 32.6 / 31.0 / 32.7. The transpose_b gap on the big shape is the raw K-walk
+  being off under transposes (lamp: thread the in1 transpose into `kw::matmul_accumulate_interm`); transpose_a adds the
+  per-K-block transpose phase (~9%; lamp: transposed-A residency across N-blocks).
+- Issues encountered: None (every targeted acceptance case passed on the first device run). Negative control: with the
+  K-tail defines removed, the poisoned mask tests fail.
+- Tests added: `tests/ttnn/unit_tests/operations/g1_matmul/test_g1_matmul_operand_addressing.py` (22 cases: mask
+  branches per B format, odd / ≥16 tails, column masks, transposed folded A, shared A with ragged K, R2 / R4w mask);
+  `probes/perf_probe_r4_transposes.py` (perf probe, run by path under --profile; not collected by the suite).

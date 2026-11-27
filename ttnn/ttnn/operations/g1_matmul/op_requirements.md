@@ -107,7 +107,7 @@ Settle the R1f premise with the one experiment the design names (write-only on t
 - **What binds.** The NoC1 paths into the banks. Splitting every block's writes across both NoCs (`OUT_SPLIT_ALL_BLOCKS`, 30% on NoC0) lowers the write-only floor to 45.7 µs. The full op sits ~4 µs above that floor: the read prologue (A plus the first B block before the first write), NoC0 shared between the reader's B / A reads and its write share, and the per-batch post / done lockstep.
 - **Next.** Refinement 7's R1f-local or a B multicast inside each batch's 2-core group (cuts NoC0 read traffic), and a 2-deep post mailbox (the writer need not wait on the reader per batch). Not done here: each is a topology change beyond this refinement's transfer-shape scope, and the op is already within 1.15× of its roofline.
 
-### [ ] Refinement 4 — Operand addressing: transposes, shared A, non-aligned K and N
+### [x] Refinement 4 — Operand addressing: transposes, shared A, non-aligned K and N
 
 **Goal**:
 - Add `True` to `SUPPORTED["transpose_a"]` and `SUPPORTED["transpose_b"]` (interleaved placement; the sharded EXCLUSIONS stay).
