@@ -3,6 +3,10 @@
 Written by `tt-project/exabox/submit.sh` from the cluster's records (`/data/smarton/fasth3/alloc.log` and `sacct`);
 do not edit by hand. Times are America/Los_Angeles. Every job is one whole node, taken by sbatch and ended by itself.
 
+The node: `--node auto` is the default and is right for every job whose files are under /data/smarton/fasth3/ (all of
+ours: every node mounts it). Name a node only to compare a number with an earlier job on that node. Our scoring
+jobs wait for our pending device jobs that ask for the same node (EXABOX.md, order among our own jobs).
+
 | job | node | partition | kind | start | end | state | purpose |
 |---|---|---|---|---|---|---|---|
 | ? | - | - | - | never started | - | submitted |  |
@@ -132,3 +136,4 @@ do not edit by hand. Times are America/Los_Angeles. Every job is one whole node,
 | 241745 | bh-glx-120-a06u08 | bh_wan_machines | device | never started | - | PENDING exit=0:0 | t847: H3 stage-start timing, one arm repeated against arms alternating (follow-up of #789) |
 | 241746 | bh-glx-110-a08u14 | bh_110a_sc16 | device | 11-27 09:54:12 PST | 11-27 09:54:22 PST | FAILED rc=33 | t849 pre-check of bh-glx-110-a08u14, seconds, no device use: free hugepages, memory, chips that read all ones |
 | 241747 | bh-glx-110-c04u02 | bh_sc36_5 | device | 11-27 09:55:42 PST | 11-27 09:55:45 PST | FAILED rc=33 | t849 pre-check of bh-glx-110-c04u02, seconds, no device use: free hugepages, memory, chips that read all ones |
+| 241748 | bh-glx-120-a06u08 | bh_wan_machines | cpu | never started | - | submitted | t849 scoring 2 clips |
