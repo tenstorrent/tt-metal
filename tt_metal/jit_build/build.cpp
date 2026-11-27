@@ -1308,11 +1308,7 @@ void jit_build_subset(JitBuildStateSubset build_subset, const JitBuildSettings* 
 }
 
 void launch_build_step(const std::function<void()>& build_func, std::vector<std::shared_future<void>>& events) {
-    // A step keeps the command priority of the thread that launched it, whichever thread runs it.
-    events.emplace_back(detail::async([build_func, low = jit_build::utils::LowPriorityCommands::active()] {
-        const jit_build::utils::LowPriorityCommands priority(low);
-        build_func();
-    }));
+    events.emplace_back(detail::async(build_func));
 }
 
 void sync_build_steps(std::vector<std::shared_future<void>>& events) {
@@ -1387,19 +1383,10 @@ AheadBuild take_ahead_build() {
 }
 
 void run_ahead_build(const AheadBuild& item) {
-    {
-        // The compilers of a queued build run at low priority and off one core, so they do not slow the thread that
-        // runs the tests. TT_METAL_AHEAD_BUILD_PRIORITY=normal is a temporary switch for comparing the two.
-        static const bool low = [] {
-            const char* priority = std::getenv("TT_METAL_AHEAD_BUILD_PRIORITY");
-            return priority == nullptr || std::string_view(priority) != "normal";
-        }();
-        const jit_build::utils::LowPriorityCommands priority(low);
-        try {
-            ahead_built += item.build();
-        } catch (const std::exception& e) {
-            log_debug(tt::LogBuildKernels, "A kernel build queued by a dry run failed: {}", e.what());
-        }
+    try {
+        ahead_built += item.build();
+    } catch (const std::exception& e) {
+        log_debug(tt::LogBuildKernels, "A kernel build queued by a dry run failed: {}", e.what());
     }
     const std::lock_guard<std::mutex> lock(ahead_mutex);
     --ahead_in_flight;
