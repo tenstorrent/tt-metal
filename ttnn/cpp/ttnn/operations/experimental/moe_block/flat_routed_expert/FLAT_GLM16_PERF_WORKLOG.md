@@ -710,3 +710,28 @@ once (State::dest_noc, slot_off, slot_end; the slots restart every call as rows_
 | 64 experts M 480 | 5415.4 / 5415.0 | 9629.6 / 6335.7 |
 
 The hand-off stays on the NCRISC; the BRISC would need its h chain unblocked during a unit (units of a few rows).
+
+## Single-core: why custom_mm beats matmul_block (zz_mm_bench/, MEASUREMENT ONLY)
+
+mm_bench.py rt,ct,k: one core, bfp8 in0 x bfp4 in1, LoFi, fp32 DEST half sync; modes matmul_block_k (the K loop in one
+call), custom_mm (full [32, 32] in0), matmul_block a K step; PCC 1.00000 everywhere. Steady state: zone MM-B (4R
+blocks) minus MM-A (R blocks), cycles a tile matmul (the slowest TRISC; the three move together):
+
+| rt x ct x k | matmul_block_k | matmul_block / k | custom_mm |
+|---|---|---|---|
+| 2x2x1 | 20.4 | 20.4 | 30.1 |
+| 2x2x8 | 18.3 | 18.3 | 16.5 |
+| 2x2x32 | 18.6 | 18.6 | 16.3 |
+| 2x2x128 | 18.7 | 18.7 | 16.2 |
+| 1x1x8 | 25.6 | 33.2 | 18.4 |
+| 1x2x8 | 18.2 | 18.2 | 16.8 |
+| 1x4x8 | 17.6 | 17.6 | 16.4 |
+| 1x8x8 | 17.4 | 17.4 | 16.3 |
+| 4x2x8 | 17.6 | 17.6 | 16.4 |
+| 2x4x8 | 17.6 | 17.6 | 16.4 |
+
+The MVMULs are the same (16 a tile at LoFi). matmul_block pays a cost every tile / K step that a longer K does not
+amortize (2x2: 18.3 -> 18.7 from K 8 to 128), only a larger block (more output tiles a K step: 1x1 25.6, 1x2 18.2,
+1x4 / 2x2 / 2x4 17.6, 1x8 17.4); matmul_block_k and per-K-step matmul_block are the same from 2 output tiles on.
+custom_mm has ~no cost a tile (-> 16.0 at long K) but a fixed one a call (2x2x1: 30.1, above matmul_block's 20.4) -
+it wins once a call has ~8+ K steps.
