@@ -261,6 +261,21 @@ Two-case fit per stage, us per member-step / us per kept pair: S1 0.6 / 0.11; S2
 (S2b, streaming.hpp 690-748) is once per group: two pack round trips (PACK_DONE at 721-723 and 735-742) and a
 `read_tile_value`; this is the 2.4 us per step. A cut here must keep the lazy threshold, or the output changes.
 
+## Run 3009 (00:10 PST 11-27): A/B of the balance pre-pass read: rejected
+Jobs 727/728 (chain767i, `ab2.log`), 10 s point, LoFi, median of 6 replays, against profile 2's base rows:
+
+| case | base | kImproveRounds 2 | kImproveRounds 0 |
+|---|---|---|---|
+| Sol s5l24 | 11.699 | 11.609 | 11.618 |
+| rand0.2 | 10.344 | 10.402 | 10.361 |
+| rand0.1 | 8.212 | 8.244 | 8.198 |
+| Sol s5l0 | 12.136 | | 12.134 |
+| Sol s1l24 | 11.960 | | 11.977 |
+| Sol s5l24 at k_chunk 512 | 11.273 | | 10.942 |
+
+Fewer improve rounds give 0.08 ms on one Sol mask (0.7%) and nothing on the others: inside job-to-job spread.
+Rejected; `kImproveRounds` stays as on main. No code change comes from it.
+
 ## Next step
 1. Read the A/B (above). A rounds value that pays on Sol with no loss on random masks is a one-line change
    (`sparse_ring_balance_plan.hpp` 259). It cannot reach the 25% minimum alone (bound 0.7 ms of 11.7), so no draft PR
