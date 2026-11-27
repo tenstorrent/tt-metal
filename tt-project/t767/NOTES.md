@@ -202,7 +202,7 @@ The floor (kept diag 7.27): pass 1 is gated by the ring gather to about 4.0 ms, 
   never wait and end pass 1 before their groups (4.43-5.04 against 5.6).
 - Refuted: sink rows gate the op; two-head cores gate pass 1; member tables as the main term; "stream is dense".
 
-### Stream model (`sim767.py <mask npz|rand:d> <shard> [two=0] [p=us] [B=pages] [order=alt]`, CPU only, 23:05 PST)
+### Stream model (`sim767.py <mask npz|rand:d> <shard> [two=0] [p=us] [B=pages] [order=alt]`, CPU only, 22:45 PST)
 One head group, one pass: producer p us per pushed piece with B pages of credit against its cores' step times from
 the cost model, planner replicated (static check, heaviest-first deal, even pass split in table order).
 One-head cores only (`two=0`; the model overcharges two-head cores about 3x against the measurement, so leave them out):
@@ -237,7 +237,7 @@ which is limited by L1 at 10 s (12-13 resident slots of 69.6 KB + 4 K/V pages of
 
 ## Update 8 (22:41 PST): blx04 goes to task #780 (user msg #1014)
 Stopped my chain `chain767g` and killed my job 705 (the HiFi 10 s profile). No job of mine is on blx04.
-`ttp lock --probe blx04` exits 75 at 23:10 PST. No device step until it passes.
+`ttp lock --probe blx04` exits 75 at 22:50 PST. No device step until it passes.
 
 ## Next step (after `ttp lock --probe blx04` passes)
 Branch is at base ce7d111b5cdd with no code commit. One kernel-only snapshot per lever (`snap767.sh`), A/B on
