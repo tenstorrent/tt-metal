@@ -74,3 +74,17 @@ The PR stays a draft: no `gh pr ready`, no reviewers, no merge, no device job, n
 - Main's latest scheduled run of the same workflow: 46060941920 (698a59b165, 12:03 PST), failure; before it 45937701396 and 45888162390, both failure.
 - All 3 allowed CI runs are used. Never dispatch again; a rerun is allowed only after a fix of ours.
 - Left: read the 3 failed job logs and main's failed jobs, decide ours vs main's, ack upstream note 71cf256f840c452d.
+
+### Triage (run 3216, 16:00 PST): all three failed jobs fail the same way on main; nothing of ours, no fix, no rerun
+
+Main run compared: scheduled `(Tier 1) Models Unit Tests` 46060941920 on main 698a59b165 (12:03 PST 11-27). The scheduled runs before it (45937701396, 45888162390) fail the same three jobs.
+
+| Our job | Failure | Same job on main |
+|---|---|---|
+| 140692660502 Minimax H3 Memory Test [wh_llmbox] | `test_mock_oom_minimax_h3.py::test_ref2va_warmup_fits_on_mock[wormhole_b0-4x8_WH]` and `::test_t2va_warmup_fits_on_mock[wormhole_b0-4x8_WH]`: `OSError: [Errno 30] Read-only file system: '/mnt/MLPerf/huggingface/tt_dit_cache/MiniMaxAI/MiniMax-H3/...'` | 140718790712: the same 2 tests, the same error |
+| 140692845866 TT-DiT common unit tests [wh_n150] | `test_sdpa_min_blocked_pack_tiles_callers.py::test_dit_attention_sets_min_blocked_pack_tiles` (names `attention_minimax_h3.py:548`, a file the PR does not touch) and `test_tensor_utils.py::test_replay_with_new_input_compiles_nothing[wormhole_b0-mesh_device0]` (`assert 4 == 3`) | 140718849049: the same 2 tests, the same messages |
+| 140692845813 TT-DiT common unit tests [bh_quietbox_2] | "The action has timed out." after 115 min, plus `test_group_norm[blackhole-8-input_shape5-1-fabric1d-mesh_device0]` (TT_FATAL groupnorm.cpp:322) and `test_replay_with_new_input_compiles_nothing[blackhole-mesh_device0]` (`assert 4 == 3`) | 140718790548: timed out after 115 min with the same 2 test failures |
+
+The PR's own job, "TT-DiT MiniMax-H3 component unit tests [bh_sc1]" (140692660786), passed, and PR Gate 46053028967 passed.
+The PR changes only `pipelines/minimax_h3/packing.py`, `pipelines/minimax_h3/pipeline_minimax_h3.py`, `utils/tracing.py` and its new test.
+Task finished: nothing left for a later run of #834.
