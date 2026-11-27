@@ -37,19 +37,163 @@ using namespace tt::constants;
 
 namespace ttnn::experimental::prim {
 
+DitFusedDistributedGroupnormGrid gn_choose_grid(const DitFusedDistributedGroupnormParams& args, const Tensor& input) {
+    const auto grid_size = input.device()->compute_with_storage_grid_size();
+    const auto& shape = input.padded_shape();
+    const uint32_t W = shape[-1];
+    const uint32_t Ht = static_cast<uint32_t>(shape.volume() / W / TILE_HEIGHT);
+    const uint32_t num_forwarders = (args.ring_size <= 1) ? 0u : (args.second_ring_size > 1 ? 2u : 1u);
+
+    DitFusedDistributedGroupnormGrid grid;
+    grid.num_virtual_cols =
+        ttnn::operations::normalization::compute_num_virtual_cols(grid_size.x, static_cast<int>(args.num_groups), W);
+    TT_FATAL(grid.num_virtual_cols >= 1, "no group-column split of {} channels into {} groups", W, args.num_groups);
+    const uint32_t col_rep_max = grid_size.x / grid.num_virtual_cols;  // ≥ 1
+
+    // Spatial-row split. Unlike stock GroupNorm — which fills the whole grid.y and FATALs when the
+    // input is too short — the per-device shard height Ht may be small (H is sharded across the
+    // cluster). Pick the largest num_virtual_rows that (a) factors as col_replication ×
+    // num_actual_rows within the grid (col_replication ≤ grid.x/num_virtual_cols, num_actual_rows
+    // ≤ grid.y), (b) leaves a core free for each fabric forwarder and (c) gives every core at
+    // least one tile row. The rows need not divide evenly. The first Ht % num_virtual_rows cores
+    // of each column take one more. So the grid follows the input size only below grid-many tile
+    // rows. vr==1 is always feasible.
+    const uint32_t reduction_core_budget = grid_size.x * grid_size.y - num_forwarders;
+    for (uint32_t cr = 1; cr <= col_rep_max; ++cr) {
+        for (uint32_t nr = 1; nr <= grid_size.y; ++nr) {
+            const uint32_t vr = cr * nr;
+            if (vr <= Ht && (grid.num_virtual_cols * vr) <= reduction_core_budget && vr > grid.num_virtual_rows) {
+                grid.num_virtual_rows = vr;
+                grid.num_actual_rows = nr;
+                grid.col_replication = cr;
+            }
+        }
+    }
+    return grid;
+}
+
 // Multi-core mcast GroupNorm across the device grid — the on-device reduction is identical to the
 // stock ttnn::group_norm mcast path (groupnorm_mcast_program_factory.cpp): cores split into
 // num_virtual_cols group-columns × spatial-row stacks; one mcast-group master per column reduces
 // its column over the spatial rows, NoC-reads its peers' partials, and Welford-combines them into
-// the device-global (mean, var). The ONLY additions for the distributed op are, on the master
-// reader: (1) after the intra-device combine and BEFORE the mcast-back, the masters coalesce their
+// the device-global (mean, var). The distributed op adds two steps on the master reader.
+// (1) after the intra-device combine and BEFORE the mcast-back, the masters coalesce their
 // per-group (mean, var) sub-sticks over one forwarder, ring all-gather every device's stats, and
 // Chan-merge them into the GLOBAL (mean, var); (2) the master then mcasts the GLOBAL stat (not the
 // device-local one) back to its column. Compute + writer run verbatim on every reduction core and
-// are agnostic to sender/receiver role and to whether the stat is device-local or global. At
-// ring_size==1 there is no fabric and the result is bit-exact with stock local GroupNorm.
+// are agnostic to sender/receiver role and to whether the stat is device-local or global. Unlike
+// stock, a column's tile rows need not split evenly over its cores, so the program serves every
+// spatial size (gn_choose_grid, set_size_run_args), and the intra-device combine weights the
+// cores by their row counts.
 namespace {
 namespace CMAKE_UNIQUE_NAMESPACE {
+
+constexpr const char* READER_SENDER_KERNEL = "reader_sender";
+constexpr const char* READER_RECEIVER_KERNEL = "reader_receiver";
+constexpr const char* WRITER_KERNEL = "writer";
+constexpr const char* COMPUTE_KERNEL = "compute";
+
+constexpr const char* INPUT_TENSOR = "input";
+constexpr const char* OUTPUT_TENSOR = "output";
+constexpr const char* GAMMA_TENSOR = "gamma";
+constexpr const char* BETA_TENSOR = "beta";
+constexpr const char* INPUT_MASK_TENSOR = "input_mask";
+constexpr const char* STATS_DRAM_TENSOR = "stats_dram";
+
+// Sets every run arg that depends on the input's spatial size, at program creation and on every
+// program cache hit. Each group column's Ht tile rows are split over its num_virtual_rows cores in
+// order, the first Ht % num_virtual_rows of them taking one row more than the others. The first
+// core of each column, which holds tile-row slot 0, runs the sender reader, the others the
+// receiver reader.
+void set_size_run_args(
+    const DitFusedDistributedGroupnormGrid& grid,
+    const Tensor& input,
+    uint32_t num_channels_per_group,
+    KernelRunArgs& reader_sender,
+    KernelRunArgs& reader_receiver,
+    KernelRunArgs& writer,
+    KernelRunArgs& compute) {
+    const auto& shape = input.padded_shape();
+    const uint32_t W = shape[-1];
+    const uint32_t H = static_cast<uint32_t>(shape.volume() / W);
+    const uint32_t Ht = H / TILE_HEIGHT;
+    const uint32_t Wt = W / TILE_WIDTH;
+    const uint32_t per_core_Nt = tt::div_up(W / grid.num_virtual_cols, TILE_WIDTH);
+    const uint32_t num_virtual_rows = grid.num_virtual_rows;
+    TT_FATAL(
+        num_virtual_rows <= Ht,
+        "dit_fused_distributed_groupnorm: {} tile rows per device are fewer than the program's {} cores per group",
+        Ht,
+        num_virtual_rows);
+    const uint32_t base_rows = Ht / num_virtual_rows;
+    const uint32_t num_tall_cores = Ht % num_virtual_rows;
+    const auto rows_of = [&](uint32_t slot) { return base_rows + (slot < num_tall_cores ? 1u : 0u); };
+    const auto start_page_of = [&](const CoreCoord& v) {
+        const uint32_t slot = static_cast<uint32_t>(v.y);
+        const uint32_t first_row = (slot * base_rows) + std::min(slot, num_tall_cores);
+        return (first_row * Wt) + (per_core_Nt * static_cast<uint32_t>(v.x));
+    };
+
+    // A spatial extent that is not whole tiles leaves padding rows in the last
+    // tile row. The readers zero them and the sender corrects the statistics,
+    // which cover the padded extent, for the zeros.
+    const uint32_t logical_H = input.logical_shape()[-2];
+    const bool has_pad_rows = logical_H != H;
+    const uint32_t pad_row_first_page = has_pad_rows ? (Ht - 1) * Wt : std::numeric_limits<uint32_t>::max();
+    const uint32_t pad_row_valid_rows = has_pad_rows ? logical_H - ((Ht - 1) * TILE_HEIGHT) : TILE_HEIGHT;
+    const uint32_t pad_stats_scale = std::bit_cast<uint32_t>(static_cast<float>(H) / static_cast<float>(logical_H));
+    for (auto* reader : {&reader_sender, &reader_receiver}) {
+        reader->common_runtime_arg_values["pad_row_first_page"] = pad_row_first_page;
+        reader->common_runtime_arg_values["pad_row_valid_rows"] = pad_row_valid_rows;
+    }
+    reader_sender.common_runtime_arg_values["base_rows"] = base_rows;
+    reader_sender.common_runtime_arg_values["num_tall_cores"] = num_tall_cores;
+    reader_sender.common_runtime_arg_values["num_mcast_cores"] = num_virtual_rows;
+    reader_sender.common_runtime_arg_values["pad_stats_scale"] = pad_stats_scale;
+
+    const uint32_t num_reduction_cores = grid.num_virtual_cols * num_virtual_rows;
+    const std::vector<CoreCoord> cores = grid_to_cores(
+        num_reduction_cores, grid.num_virtual_cols * grid.col_replication, grid.num_actual_rows, /*row_wise=*/false);
+    const std::vector<CoreCoord> virtual_cores =
+        grid_to_cores(num_reduction_cores, grid.num_virtual_cols, num_virtual_rows, /*row_wise=*/false);
+    for (size_t i = 0; i < cores.size(); ++i) {
+        const CoreCoord& core = cores[i];
+        const CoreCoord& v = virtual_cores[i];
+        const uint32_t rows = rows_of(v.y);
+        const uint32_t start = start_page_of(v);
+        AddRuntimeArgsForNode(
+            v.y == 0 ? reader_sender.runtime_arg_values : reader_receiver.runtime_arg_values,
+            core,
+            {
+                {"start_id", start},
+                {"per_core_M", rows},
+                {"block_h", rows},
+                {"num_tiles_per_batch", rows * Wt},
+                {"num_rows_per_group", rows * TILE_HEIGHT},
+            });
+        AddRuntimeArgsForNode(
+            writer.runtime_arg_values,
+            core,
+            {
+                {"out_start_id", start},
+                {"block_h", rows},
+                {"num_tiles_per_batch", rows * Wt},
+            });
+        AddRuntimeArgsForNode(
+            compute.runtime_arg_values,
+            core,
+            {
+                {"per_core_M", rows},
+                {"block_h", rows},
+                {"per_core_MN", rows * per_core_Nt},
+                // The two-pass mean's 1/N over this core's 32 row-columns of each
+                // group, each covering num_channels_per_group * rows elements.
+                {"sfpu_two_pass_reciprocal",
+                 std::bit_cast<uint32_t>(1.0f / static_cast<float>(std::max(1U, num_channels_per_group * rows)))},
+            });
+    }
+}
+
 ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
     const DitFusedDistributedGroupnormParams& args,
     const ttnn::MeshCoordinate& mesh_coordinate,
@@ -106,61 +250,35 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
     const CoreRange core_grid({0, 0}, {grid_size.x - 1, grid_size.y - 1});
     const uint32_t max_cores = core_grid.size();
 
-    const uint32_t num_virtual_cols =
-        ttnn::operations::normalization::compute_num_virtual_cols(grid_size.x, static_cast<int>(num_groups), W);
+    const auto grid_choice = gn_choose_grid(args, input_tensor);
+    const uint32_t num_virtual_cols = grid_choice.num_virtual_cols;
+    const uint32_t num_virtual_rows = grid_choice.num_virtual_rows;
+    const uint32_t num_actual_rows = grid_choice.num_actual_rows;
+    const uint32_t col_replication = grid_choice.col_replication;
     const uint32_t col_rep_max = grid_size.x / num_virtual_cols;  // ≥ 1
-
-    // Spatial-row split. Unlike stock GroupNorm — which fills the whole grid.y and FATALs when the
-    // input is too short — the per-device shard height Ht may be small (H is sharded across the
-    // cluster). Pick the largest num_virtual_rows that (a) divides Ht, (b) factors as
-    // col_replication × num_actual_rows within the grid (col_replication ≤ grid.x/num_virtual_cols,
-    // num_actual_rows ≤ grid.y), and (c) leaves a core free for each fabric forwarder. This
-    // maximizes
-    // the reduction parallelism while keeping per_core_Mt integral. vr==1 is always feasible.
-    const uint32_t reduction_core_budget = max_cores - num_forwarders;
-    uint32_t num_virtual_rows = 1, num_actual_rows = 1, col_replication = 1;
-    for (uint32_t cr = 1; cr <= col_rep_max; ++cr) {
-        for (uint32_t nr = 1; nr <= grid_size.y; ++nr) {
-            const uint32_t vr = cr * nr;
-            if (vr <= Ht && (Ht % vr) == 0 && (num_virtual_cols * vr) <= reduction_core_budget &&
-                vr > num_virtual_rows) {
-                num_virtual_rows = vr;
-                num_actual_rows = nr;
-                col_replication = cr;
-            }
-        }
-    }
     const uint32_t num_actual_cols = num_virtual_cols * col_replication;
     const uint32_t num_reduction_cores = num_actual_cols * num_actual_rows;
-    TT_FATAL(Ht % num_virtual_rows == 0, "internal: num_virtual_rows ({}) must divide Ht ({})", num_virtual_rows, Ht);
+    TT_FATAL(
+        num_virtual_rows <= Ht, "internal: num_virtual_rows ({}) exceeds the tile rows ({})", num_virtual_rows, Ht);
 
-    const uint32_t per_core_Mt = Ht / num_virtual_rows;
-    const uint32_t per_core_M = per_core_Mt * tile_h;
+    // The tile rows are split unevenly over a column's cores (see
+    // set_size_run_args), so the per-core height is a runtime arg; the
+    // program depends on the height only through the grid.
     const uint32_t per_core_N = W / num_virtual_cols;
     const uint32_t per_core_Nt = (per_core_N + tile_w - 1) / tile_w;
     const uint32_t num_shards_c = W / per_core_N;  // == num_virtual_cols
     const uint32_t num_groups_per_core = (num_groups > num_shards_c) ? (num_groups / num_shards_c) : 1u;
-    const uint32_t num_batches_per_core = 1;         // N == 1
-    const uint32_t num_rows_per_group = per_core_M;  // per-core rows per group (N == 1, one batch)
+    const uint32_t num_batches_per_core = 1;  // N == 1
 
     auto [block_wt, num_groups_per_reset] = ttnn::prim::find_max_tile_span(per_core_N, num_channels_per_group);
-    const uint32_t block_ht = per_core_Mt;  // num_batches_per_core == 1
     const uint32_t block_wt_last = (per_core_Nt + num_groups_per_core - 1) / num_groups_per_core;
     const uint32_t input_mask_num_tiles_per_core = block_wt * num_groups_per_core;
     const uint32_t per_core_N_bytes_padded =
         tt::round_up(per_core_N * datum_size_bytes, output_tensor.mesh_buffer().alignment());
 
-    // num_out_blocks: L1 safety net that splits the (now per-core) block height so height-scaled CBs
-    // fit L1. With the multi-core split per_core_M is small, so this is typically 1. The stock
-    // heuristic is keyed on the whole-tensor volume divided across cores; pass the per-core
-    // footprint with a core count of 1 for the same result, then clamp to the block height.
-    const uint32_t num_out_blocks =
-        std::min(ttnn::prim::groupnorm_heuristic_num_out_blocks(per_core_M * per_core_N, 1u), block_ht);
-    TT_FATAL(
-        num_out_blocks >= 1 && num_out_blocks <= block_ht,
-        "num_out_blocks ({}) must be in [1, block_ht ({})]",
-        num_out_blocks,
-        block_ht);
+    // The kernels take the per-core height at run time and process it in one
+    // out block, streaming the height-scaled DFBs one tile at a time.
+    constexpr uint32_t num_out_blocks = 1;
 
     TT_FATAL(num_groups_per_core <= 16, "num_groups_per_core ({}) must be <= 16 for welford", num_groups_per_core);
     TT_FATAL(
@@ -379,10 +497,10 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
     // ------------------------------------------------------------------------
     // Dataflow buffers, scratchpads and semaphores
     // ------------------------------------------------------------------------
-    const KernelSpecName READER_SENDER{"reader_sender"};
-    const KernelSpecName READER_RECEIVER{"reader_receiver"};
-    const KernelSpecName WRITER{"writer"};
-    const KernelSpecName COMPUTE{"compute"};
+    const KernelSpecName READER_SENDER{READER_SENDER_KERNEL};
+    const KernelSpecName READER_RECEIVER{READER_RECEIVER_KERNEL};
+    const KernelSpecName WRITER{WRITER_KERNEL};
+    const KernelSpecName COMPUTE{COMPUTE_KERNEL};
     // Forwarder f, its fabric arrival and go semaphores, its global semaphore and its fabric
     // connections are entry f of these, f = 0 for cluster_axis and f = 1 for second_cluster_axis.
     const std::array<KernelSpecName, 2> FORWARDER{KernelSpecName{"forwarder"}, KernelSpecName{"second_forwarder"}};
@@ -393,12 +511,12 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
         SemaphoreSpecName{"arrival"}, SemaphoreSpecName{"second_arrival"}};
     const std::array<SemaphoreSpecName, 2> GO_SEM{SemaphoreSpecName{"go"}, SemaphoreSpecName{"second_go"}};
 
-    const TensorParamName INPUT{"input"};
-    const TensorParamName OUTPUT{"output"};
-    const TensorParamName GAMMA{"gamma"};
-    const TensorParamName BETA{"beta"};
-    const TensorParamName INPUT_MASK{"input_mask"};
-    const TensorParamName STATS_DRAM{"stats_dram"};
+    const TensorParamName INPUT{INPUT_TENSOR};
+    const TensorParamName OUTPUT{OUTPUT_TENSOR};
+    const TensorParamName GAMMA{GAMMA_TENSOR};
+    const TensorParamName BETA{BETA_TENSOR};
+    const TensorParamName INPUT_MASK{INPUT_MASK_TENSOR};
+    const TensorParamName STATS_DRAM{STATS_DRAM_TENSOR};
     const std::array<GlobalSemaphoreParamName, 2> OUT_READY{
         GlobalSemaphoreParamName{"out_ready"}, GlobalSemaphoreParamName{"second_out_ready"}};
 
@@ -411,7 +529,10 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
     const std::array<FabricConnectionsSpecName, 2> BACKWARD{
         FabricConnectionsSpecName{"backward"}, FabricConnectionsSpecName{"second_backward"}};
 
-    const uint32_t in0_block_tiles = block_ht / num_out_blocks * block_wt;
+    // The input, output and intermediate DFBs are streamed one tile at a time
+    // by every kernel, so their depth only sets how far a producer can run
+    // ahead. It is fixed so that it does not follow the size.
+    constexpr uint32_t in0_block_tiles = 32;
     const uint32_t interm_block_tiles = in0_block_tiles;
 
     // Kernels are the stock welford GroupNorm _metal2 kernels plus the shared fused-norm CCL forwarder. The
@@ -448,46 +569,21 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
     }
 
     // Values that depend on the input's spatial size go to the kernels as
-    // common runtime args instead of compile-time args, so a new input size
-    // reuses the compiled kernels. The kernels read them with the same get_arg
-    // either way; the readers' runtime Welford combines support bf16 stats
-    // only, which cb_data_format pins.
+    // runtime args instead of compile-time args, so a new input size reuses
+    // the program. set_size_run_args writes them, here and on every program
+    // cache hit. The kernels read them with the same get_arg either way; the
+    // readers' runtime Welford combines support bf16 stats only, which
+    // cb_data_format pins.
     TT_FATAL(!stats_is_fp32, "dit_fused_distributed_groupnorm requires bf16 stats");
     reader_defines["GN_RUNTIME_SIZE_ARGS"] = "1";
-    // A spatial extent that is not whole tiles leaves padding rows in the last
-    // tile row. The readers zero them and the sender corrects the statistics,
-    // which cover the padded extent, for the zeros.
-    const uint32_t logical_H = input_tensor.logical_shape()[2];
-    const bool has_pad_rows = logical_H != H;
-    const uint32_t pad_row_first_page = has_pad_rows ? (Ht - 1) * Wt : std::numeric_limits<uint32_t>::max();
-    const uint32_t pad_row_valid_rows = has_pad_rows ? logical_H - ((Ht - 1) * tile_h) : tile_h;
-    const uint32_t pad_stats_scale = std::bit_cast<uint32_t>(static_cast<float>(H) / static_cast<float>(logical_H));
-    const std::unordered_map<std::string, uint32_t> size_arg_values = {
-        {"per_core_M", per_core_Mt},
-        {"block_h", block_ht},
-        {"num_out_blocks", num_out_blocks},
-        {"num_tiles_per_batch", per_core_Mt * Wt / num_batches_per_core},
-        {"num_mcast_cores", num_cores_per_mcast_group},
-        {"sfpu_two_pass_reciprocal",
-         std::bit_cast<uint32_t>(
-             1.0f / static_cast<float>(std::max(1U, num_channels_per_group * num_rows_per_group / tile_w)))},
-        {"per_core_MN", per_core_Mt * per_core_Nt},
-        {"num_rows_per_group", num_rows_per_group},
-        {"pad_row_first_page", pad_row_first_page},
-        {"pad_row_valid_rows", pad_row_valid_rows},
-        {"pad_stats_scale", pad_stats_scale},
-    };
-    const std::vector<std::string> reader_size_args = {
-        "per_core_M",
-        "block_h",
-        "num_out_blocks",
-        "num_tiles_per_batch",
-        "num_rows_per_group",
-        "pad_row_first_page",
-        "pad_row_valid_rows"};
-    const std::vector<std::string> writer_size_args = {"block_h", "num_out_blocks", "num_tiles_per_batch"};
-    const std::vector<std::string> compute_size_args = {
-        "per_core_M", "block_h", "num_out_blocks", "per_core_MN", "sfpu_two_pass_reciprocal"};
+    const std::vector<std::string> reader_common_size_args = {"pad_row_first_page", "pad_row_valid_rows"};
+    const std::vector<std::string> sender_common_size_args = {
+        "base_rows", "num_tall_cores", "num_mcast_cores", "pad_stats_scale"};
+    const std::vector<std::string> reader_core_size_args = {
+        "per_core_M", "block_h", "num_tiles_per_batch", "num_rows_per_group"};
+    const std::vector<std::string> writer_core_size_args = {"block_h", "num_tiles_per_batch"};
+    const std::vector<std::string> compute_core_size_args = {
+        "per_core_M", "block_h", "per_core_MN", "sfpu_two_pass_reciprocal"};
     // An mcast group has at most this many cores, whatever the input height, so the noc coordinate arrays
     // keep one size.
     const uint32_t max_cores_per_mcast_group = col_rep_max * grid_size.y;
@@ -501,6 +597,7 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
         {"tile_height", tile_h},
         {"tile_width", tile_w},
         {"block_w", block_wt},
+        {"num_out_blocks", num_out_blocks},
         {"num_channels_per_group", num_channels_per_group},
         {"stats_is_fp32", static_cast<uint32_t>(stats_is_fp32)},
         {"sfpu_two_pass_l1_replay", static_cast<uint32_t>(sfpu_two_pass_l1_replay)},
@@ -584,11 +681,14 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
     };
 
     for (KernelSpec* reader : {&reader_sender_spec, &reader_receiver_spec}) {
-        auto& names = reader->runtime_arg_schema.common_runtime_arg_names;
-        names.insert(names.end(), reader_size_args.begin(), reader_size_args.end());
+        auto& common_names = reader->runtime_arg_schema.common_runtime_arg_names;
+        common_names.insert(common_names.end(), reader_common_size_args.begin(), reader_common_size_args.end());
+        auto& names = reader->runtime_arg_schema.runtime_arg_names;
+        names.insert(names.end(), reader_core_size_args.begin(), reader_core_size_args.end());
     }
-    for (const char* name : {"num_mcast_cores", "pad_stats_scale"}) {
-        reader_sender_spec.runtime_arg_schema.common_runtime_arg_names.push_back(name);
+    {
+        auto& names = reader_sender_spec.runtime_arg_schema.common_runtime_arg_names;
+        names.insert(names.end(), sender_common_size_args.begin(), sender_common_size_args.end());
     }
 
     for (KernelSpec* reader : {&reader_sender_spec, &reader_receiver_spec}) {
@@ -647,6 +747,7 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
                      (num_channels_per_group_mod_tile_w & (num_channels_per_group_mod_tile_w - 1)) == 0)},
                 {"GROUP_SIZE_SMALLER_THAN_TILE_W", static_cast<uint32_t>(num_channels_per_group < tile_w)},
                 {"group_row_offset", num_channels_per_group - ((block_wt - 1) * tile_w)},
+                {"num_out_blocks", num_out_blocks},
                 {"block_w", block_wt},
                 {"block_hw", 0u},  // unused by the writer; zero keeps the size out of the kernel
                 {"groupnorm_mode", groupnorm_mode},
@@ -660,10 +761,10 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
             },
         .hw_config = ttnn::create_writer_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
     };
-    writer_spec.runtime_arg_schema.common_runtime_arg_names.insert(
-        writer_spec.runtime_arg_schema.common_runtime_arg_names.end(),
-        writer_size_args.begin(),
-        writer_size_args.end());
+    writer_spec.runtime_arg_schema.runtime_arg_names.insert(
+        writer_spec.runtime_arg_schema.runtime_arg_names.end(),
+        writer_core_size_args.begin(),
+        writer_core_size_args.end());
     writer_spec.tensor_bindings.push_back(TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "out"});
     if (has_gamma) {
         writer_spec.tensor_bindings.push_back(TensorBinding{.tensor_parameter_name = GAMMA, .accessor_name = "gamma"});
@@ -711,6 +812,7 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
                 {"group", num_groups_per_core},
                 {"block_w", block_wt},
                 {"per_core_N", per_core_Nt},
+                {"num_out_blocks", num_out_blocks},
                 {"single_tile_size_bytes", single_tile_size},
                 {"num_tiles_input_mask", num_groups_per_core * block_wt},
                 {"num_channels_per_group", num_channels_per_group},
@@ -719,7 +821,7 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
                 {"enable_fp32_reconfig", static_cast<uint32_t>(enable_fp32_reconfig)},
                 {"sfpu_two_pass_l1_replay", static_cast<uint32_t>(sfpu_two_pass_l1_replay)},
             },
-        .runtime_arg_schema = {.common_runtime_arg_names = compute_size_args},
+        .runtime_arg_schema = {.runtime_arg_names = compute_core_size_args},
         .hw_config = ttnn::to_compute_hardware_config(args.compute_kernel_config),
     };
 
@@ -840,13 +942,17 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
     // Tensor parameters and run args
     // ------------------------------------------------------------------------
     ProgramRunArgs run_args;
-    auto add_tensor = [&](const TensorParamName& name, const Tensor& tensor) {
+    auto add_tensor = [&](const TensorParamName& name, const Tensor& tensor, TensorSpecRelaxations relaxations = {}) {
         const auto& mesh_tensor = tensor.mesh_tensor();
-        spec.tensor_parameters.push_back(TensorParameter{.unique_id = name, .spec = mesh_tensor.tensor_spec()});
+        spec.tensor_parameters.push_back(
+            TensorParameter{.unique_id = name, .spec = mesh_tensor.tensor_spec(), .relaxations = relaxations});
         run_args.tensor_args.emplace(name, mesh_tensor);
     };
-    add_tensor(INPUT, input_tensor);
-    add_tensor(OUTPUT, output_tensor);
+    // The program takes inputs and outputs of every spatial size. The hash holds the channel count and
+    // the layout, so the page size is the same.
+    const TensorSpecRelaxations any_spatial_size{.dynamic_tensor_shape = true, .match_page_size = true};
+    add_tensor(INPUT, input_tensor, any_spatial_size);
+    add_tensor(OUTPUT, output_tensor, any_spatial_size);
     if (has_gamma) {
         add_tensor(GAMMA, gamma.value());
     }
@@ -867,9 +973,6 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
     KernelRunArgs reader_receiver_run_args{.kernel = READER_RECEIVER};
     for (auto* reader_run_args : {&reader_sender_run_args, &reader_receiver_run_args}) {
         reader_run_args->common_runtime_arg_values = {{"num_channels_tiles", Wt}};
-        for (const auto& name : reader_size_args) {
-            reader_run_args->common_runtime_arg_values.emplace(name, size_arg_values.at(name));
-        }
     }
     if (use_mux) {
         reader_sender_run_args.common_runtime_arg_values.emplace("fwd_noc_x", forwarder_virtual[0].x);
@@ -890,7 +993,14 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
         for (size_t j = 0; j < group.size(); ++j) {
             const CoreCoord core = group[j];
             const CoreCoord virtual_core = virtual_group[j];
-            const uint32_t in0_start_id = per_core_Mt * Wt * virtual_core.y + per_core_Nt * virtual_core.x;
+            // set_size_run_args, which writes the start pages and the tile rows, takes the j-th core of an
+            // mcast group to hold tile-row slot j, and the sender to be the core of slot 0.
+            TT_FATAL(
+                virtual_core.y == j,
+                "internal: core {} of mcast group {} holds tile-row slot {}",
+                j,
+                i,
+                virtual_core.y);
 
             if (j == 0) {  // mcast-group master (sender reader + fabric)
                 std::vector<CoreCoord> mcast_group_first;
@@ -928,7 +1038,6 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
                     reader_sender_run_args.runtime_arg_values,
                     core,
                     {
-                        {"start_id", in0_start_id},
                         {"has_mcast_first_group", static_cast<uint32_t>(!mcast_group_first.empty())},
                         {"has_mcast_last_group", static_cast<uint32_t>(!mcast_group_last.empty())},
                         {"mcast_dest_noc_start_x", mcast_start.x},
@@ -980,7 +1089,6 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
                     reader_receiver_run_args.runtime_arg_values,
                     core,
                     {
-                        {"start_id", in0_start_id},
                         {"mcast_sender_noc_x", static_cast<uint32_t>(sender_virtual.x)},
                         {"mcast_sender_noc_y", static_cast<uint32_t>(sender_virtual.y)},
                     });
@@ -1002,7 +1110,6 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
     for (size_t i = 0; i < core_coords.size(); ++i) {
         const CoreCoord core = core_coords[i];
         const CoreCoord virtual_core = virtual_core_coords[i];
-        const uint32_t out_tile_start_id = per_core_Mt * Wt * virtual_core.y + per_core_Nt * virtual_core.x;
 
         if (virtual_core.x > curr_virtual_core_x) {
             curr_virtual_core_x++;
@@ -1021,7 +1128,6 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
             writer_run_args.runtime_arg_values,
             core,
             {
-                {"out_start_id", out_tile_start_id},
                 {"gamma_tile_start_id", gamma_tile_start_id},
                 {"beta_tile_start_id", beta_tile_start_id},
                 {"input_mask_tile_start_id", input_mask_tile_start_id},
@@ -1038,16 +1144,15 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
         .kernels = {READER_SENDER, WRITER, COMPUTE},
         .target_nodes = mcast_sender_cores,
     }};
-    for (const char* name : {"num_mcast_cores", "pad_stats_scale"}) {
-        reader_sender_run_args.common_runtime_arg_values.emplace(name, size_arg_values.at(name));
-    }
-    for (const auto& name : writer_size_args) {
-        writer_run_args.common_runtime_arg_values.emplace(name, size_arg_values.at(name));
-    }
     KernelRunArgs compute_run_args{.kernel = COMPUTE};
-    for (const auto& name : compute_size_args) {
-        compute_run_args.common_runtime_arg_values.emplace(name, size_arg_values.at(name));
-    }
+    set_size_run_args(
+        grid_choice,
+        input_tensor,
+        num_channels_per_group,
+        reader_sender_run_args,
+        reader_receiver_run_args,
+        writer_run_args,
+        compute_run_args);
     run_args.kernel_run_args = {reader_sender_run_args, writer_run_args, compute_run_args};
     if (has_receivers) {
         spec.kernels.push_back(reader_receiver_spec);
@@ -1241,6 +1346,53 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_mesh_workload_artifacts(
         }
     }
     return artifacts;
+}
+
+ProgramRunArgs DitFusedDistributedGroupnormMeshWorkloadFactory::override_runtime_arguments(
+    const DitFusedDistributedGroupnormParams& operation_attributes,
+    const DitFusedDistributedGroupnormInputs& tensor_args,
+    std::vector<Tensor>& tensor_return_value,
+    const ttnn::MeshCoordinateRange& /*range*/) {
+    using namespace CMAKE_UNIQUE_NAMESPACE;
+    // The hash holds everything the grid depends on, so a hit chooses the grid
+    // the program was built on, and the program serves every spatial size with
+    // it. The size-dependent args follow the input on every call. The
+    // adapter rebinds the caller's GlobalSemaphores; every tensor is rebound
+    // here, as the returned args replace the bindings of only what they name.
+    const Tensor& input = tensor_args.input;
+    const auto grid = gn_choose_grid(operation_attributes, input);
+    ProgramRunArgs run_args;
+    run_args.tensor_args.emplace(TensorParamName{INPUT_TENSOR}, input.mesh_tensor());
+    run_args.tensor_args.emplace(TensorParamName{OUTPUT_TENSOR}, tensor_return_value.at(0).mesh_tensor());
+    if (tensor_args.gamma.has_value()) {
+        run_args.tensor_args.emplace(TensorParamName{GAMMA_TENSOR}, tensor_args.gamma->mesh_tensor());
+    }
+    if (tensor_args.beta.has_value()) {
+        run_args.tensor_args.emplace(TensorParamName{BETA_TENSOR}, tensor_args.beta->mesh_tensor());
+    }
+    run_args.tensor_args.emplace(TensorParamName{INPUT_MASK_TENSOR}, tensor_args.input_mask->mesh_tensor());
+    if (tensor_return_value.size() > 1) {
+        run_args.tensor_args.emplace(TensorParamName{STATS_DRAM_TENSOR}, tensor_return_value[1].mesh_tensor());
+    }
+
+    KernelRunArgs reader_sender{.kernel = KernelSpecName{READER_SENDER_KERNEL}};
+    KernelRunArgs reader_receiver{.kernel = KernelSpecName{READER_RECEIVER_KERNEL}};
+    KernelRunArgs writer{.kernel = KernelSpecName{WRITER_KERNEL}};
+    KernelRunArgs compute{.kernel = KernelSpecName{COMPUTE_KERNEL}};
+    set_size_run_args(
+        grid,
+        input,
+        input.padded_shape()[-1] / operation_attributes.num_groups,
+        reader_sender,
+        reader_receiver,
+        writer,
+        compute);
+    run_args.kernel_run_args = {std::move(reader_sender), std::move(writer), std::move(compute)};
+    // A grid of one row per group column has no receivers, and so no receiver reader.
+    if (grid.num_virtual_rows > 1) {
+        run_args.kernel_run_args.push_back(std::move(reader_receiver));
+    }
+    return run_args;
 }
 
 }  // namespace ttnn::experimental::prim

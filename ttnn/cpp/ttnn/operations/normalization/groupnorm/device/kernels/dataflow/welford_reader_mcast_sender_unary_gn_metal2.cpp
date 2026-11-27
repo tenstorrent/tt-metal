@@ -46,6 +46,11 @@ void kernel_main() {
     const std::uint32_t pad_row_first_page = get_arg(args::pad_row_first_page);
     const std::uint32_t pad_row_valid_rows = get_arg(args::pad_row_valid_rows);
     const float pad_stats_scale = __builtin_bit_cast(float, get_arg(args::pad_stats_scale));
+    // The tile rows are split unevenly over the cores of the group. The first num_tall_cores hold
+    // base_rows + 1, the others base_rows. The sender is the first core of its group, so its own
+    // per-core args hold base_rows + 1 when any core does.
+    const std::uint32_t base_rows = get_arg(args::base_rows);
+    const std::uint32_t num_tall_cores = get_arg(args::num_tall_cores);
 #endif
 
 #ifdef GN_DISTRIBUTED_AG
@@ -55,8 +60,15 @@ void kernel_main() {
     constexpr uint32_t stick_bytes = get_arg(args::stick_bytes);
     constexpr uint32_t num_chunks_per_device = get_arg(args::num_chunks_per_device);
     // Per-device element count per group, the per-subgroup COUNT_PER_VALUE for the cross-device
-    // combine. num_rows_per_group is PER CORE, so scale by the mcast-group core count.
+    // combine. num_rows_per_group is PER CORE, so scale by the mcast-group core
+    // count. With GN_RUNTIME_SIZE_ARGS the cores' rows differ, so count the
+    // column's rows instead.
+#ifdef GN_RUNTIME_SIZE_ARGS
+    const uint32_t count_per_device =
+        num_channels_per_group * tile_height * (base_rows * num_mcast_cores + num_tall_cores);
+#else
     const uint32_t count_per_device = num_channels_per_group * num_rows_per_group * num_mcast_cores;
+#endif
     // The gathered stats sticks are bf16 [mean, var] pairs; an fp32 stats CB would need a different
     // stick layout and stride. Fail the build rather than silently misread the gather.
     static_assert(get_arg(args::stats_is_fp32) == 0, "GN_DISTRIBUTED_AG requires bf16 stats DFBs (stats_is_fp32 == 0)");
@@ -421,8 +433,15 @@ void kernel_main() {
             auto* p_global_means_read = reinterpret_cast<stats_read_t*>(global_means_ptr);
             auto* p_global_vars_read = reinterpret_cast<stats_read_t*>(global_vars_ptr);
 #ifdef GN_RUNTIME_SIZE_ARGS
-            auto global_result = combine_welford_stats<global_stride>(
-                p_global_means_read, p_global_vars_read, num_mcast_cores, num_channels_per_group * num_rows_per_group);
+            // The group's cores are in the order of their tile rows; the first
+            // num_tall_cores hold one row more than the others.
+            auto global_result = combine_welford_stats_two_counts<global_stride>(
+                p_global_means_read,
+                p_global_vars_read,
+                num_mcast_cores,
+                num_tall_cores,
+                num_channels_per_group * (base_rows + 1) * tile_height,
+                num_channels_per_group * base_rows * tile_height);
             // The device's statistics so far include the zeroed padding rows.
             // Every device holds the same padded and logical extents, so the
             // cross-device merge below can use these corrected statistics with
