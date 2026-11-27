@@ -33,7 +33,7 @@ Every regime of the op (R1, R1a, R1b, R1b-bank, R1e; deferred R1f / R1g / R1c) u
 The indices stay free.
 
 **Deferred regimes' delta (priced now so they do not churn the inventory):**
-- **R1f:** no CB change. Each zone allocates the rows above at its own extents, on its own core set.
+- **R1f:** no CB change. Each zone allocates the rows above at its own extents, on its own core set (built in Refinement 3 as merged per-zone programs; parked off by default).
 - **R1g:** no new CB.
   - `cb_weight_tiles` holds the slab `tensor_k_tiles · block_n` (depth 1 + its fill window). It is predicate-guarded: R1g is selected only when the slab fits, and R1a's streaming walk is the fallback.
   - `cb_act_tiles` holds `depth_act · block_m · tensor_k_tiles`.
@@ -106,14 +106,20 @@ Per regime, for the chosen split (`nb_m`, `nb_n` = blocks per core along m / n; 
 | Split | DRAM | Cores used / busiest core |
 |-------|------|---------------------------|
 | R1a, 8 bands × 11, `nb = 1` (seed) | A 5.24 + B 25.07 + out 8.91 = **39.2 MB** (the minimum) | 88 cores, 50 tiles on the busiest |
-| R1f, zone 1 8 × 11 over N1 = 220 plus zone 2 2 × 11 over N2 = 52 | **44.5 MB** (A twice) | 110 cores, 40 tiles on the busiest |
-| **R1b-bank 1 × 110 (what `plan()` picks today; verifier, measured)** | **39.2 MB** (the minimum: A broadcast once, B bank-local once) | 110 cores, 16 × 3 = 48 tiles on the busiest |
+| **R1a split lines, 8 bands × 10, 2 × 28, `block_k` 18, `nb = 1` (what `plan()` picks after Refinement 3; 158.0 µs)** | **39.2 MB** (the minimum: A once per row line, B once per column line) | 80 cores, 56 tiles on the busiest |
+| R1f, zone 1 8 × 11 over N1 = 220 plus zone 2 2 × 11 over N2 = 52 (built Refinement 3, parked: `R1F_TWO_ZONE = False`; 164.4 µs) | **44.5 MB** (A twice) | 110 cores, 40 tiles on the busiest |
+| R1b-bank 1 × 110 (Phase 0's pick; 174.6 µs, 168.7 µs with the per-injector A channels) | **39.2 MB** (the minimum: A broadcast once, B bank-local once) | 110 cores, 16 × 3 = 48 tiles on the busiest |
 
 > **Verifier note (2026-11-27, measured on BH 11×10).** The split the op actually selects for PERF FOCUS 1 is R1b-bank on all
 > 110 cores, not the 88-core R1a the table above starts from, so R1f's occupancy argument no longer applies to this
 > shape. Device time 174.9 µs; DM-only ablation (`SKIP_COMPUTE`) 162.0 µs; operand reads stubbed
 > (`GM_ABLATE_A+GM_ABLATE_B`) 149.8 µs; modeled K-walk ~100 µs. The gap is the broadcast / handshake schedule of the
 > DRAM-minimum split (39.2 MB at ~242 GB/s effective), not bytes and not occupancy (Refinement 3).
+>
+> **Refinement 3 (measured).** Every core of the bank split receives all 5.24 MB of A (the A stream alone, compute and B
+> stubbed: 152.8 µs), which the ranking did not price; with `BANK_LOCAL_A_STREAM_BYTES_PER_CYCLE` it now picks the
+> R1a 8 × 10 split above (same 39.2 MB, 158.0 µs). R1f (44.5 MB) loses on device: the two zones contend for DRAM
+> (data movement alone 147 µs against 102 / 90 µs per zone run alone). No CB row changed.
 
 - NoC under R1a: 52 MB of A deliveries plus 175 MB of B deliveries summed over receivers.
 - Core-local: each delivery is read once from its CB, and the partials are packed once per K-block.

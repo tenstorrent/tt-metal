@@ -1789,3 +1789,48 @@ None. The B delivery uses `dataflow_kernel_lib` `McastArgs` faces (one-shot fixe
     {bf16, bfp8, bfp4} A × 5 epilogues on a multi-K-block walk.
   - `test_g1_minimal_matmul_numerics_perf.py`: the `--profile` probe with knob overrides.
   - `test_g1_minimal_matmul_dest16_debug.py` (expert debugger).
+
+## Refinement 3 — Speed up PERF FOCUS 1: Qwen3.8 prefill MLP gate_up at 512 tokens
+- Date: 2026-11-27
+- What was done:
+  - **Measured breakdown first** (LOOSE_CASES[0], 512×5120×8704, bf16 × bfp4, LoFi, fp32 DEST, DRAM; Phase 0's R1b-bank
+    1 × 110 at 174.6 µs): every payload stubbed 75 µs (that floor is the per-K-block fp32 partial packs, 20 × 48, which
+    `SKIP_COMPUTE` keeps), B stream only 78 µs, A stream only 160.7 µs, compute with no operand traffic 129 µs. The A
+    broadcast binds: each of the 110 cores receives all 5.24 MB of A, and its injector DRAM reads and the multicasts
+    interfere on NoC1 (each stubbed alone saves 13 / 5 µs, both together 40 µs).
+  - **Knob-turns (all flat or worse, not shipped):** `ACT_STREAM_DEPTH` 3 (bigger `block_k`, 14 rounds) 179.0,
+    `ACT_STREAM_INJECTORS` 2 184.4, `ACT_STREAM_AHEAD` 1 / 3 175.0 / 174.6.
+  - **Ranking fix (the shipped win):** `BANK_LOCAL_A_STREAM_BYTES_PER_CYCLE = 25` prices the bank split's A stream into
+    every core (calibrated on the A-only ablation). PERF FOCUS 1 now plans R1a split lines 8 × 10 (2 × 28 per core,
+    `block_k` 18): **158.7 µs** (−9.1%). Host plan-diff over all 75 golden INPUTS (4 dtype / epilogue combos each) /
+    LOOSE / FEATURE cells: L0 is the only plan that changes.
+  - **Per-injector A channels on R1b-bank** (`ACT_STREAM_CHANNELS = True`, writer `GM_ACT_CHANNELS`): the 3 rotating
+    injectors each own a fixed-sender `ttnn.Mcast` channel ("act", "act1", "act2"; round r on channel r % 3). With one
+    rotating-sender channel a core could ack round r + 1 only after it consumed round r's flag, so each round's handshake
+    sat in series with the multicast before it. Per channel a flag is reused every 3 rounds, so a core now acks up to 2
+    rounds ahead as its ring slots free (`ack_ahead`). `rx_split.hpp` gains `FixedSplitReceiver` and a `Rotating`
+    dispatcher. Measured: the bank split of PERF FOCUS 1 174.6 → 168.7 µs, FLUX FF1 256-token swiglu exchange 532.6 →
+    522.8, the other bank cells (L24, L29, L32) flat (L29 medians 226.2 vs 226.5). A Counter-signal variant was tried
+    first and measured 270 µs (non-posted multicast atomics), so it was dropped.
+  - **R1f two-zone split built, parked** (`R1F_TWO_ZONE = False`): `Zone`, `two_zone_split()` (zone 1 = R1a rect over
+    rows [0, um1) and every column, zone 2 = the cheapest rect of the rest of N on the remaining rows, priced by
+    `zone_cost_terms` / `zones_cost` with `LINE_INGEST_BYTES_PER_CYCLE`). `create_program_descriptor` is now plan +
+    `_build_program(…, zone)`: every zone is a full R1 / R1a program of its sub-problem on its own rows / N range, and
+    the zones are merged with `ttnn.merge_program_descriptors` (one dispatch). No kernel change is needed: the B / out
+    pitches stay global. Correct (PCC check), but slower: zone 1 alone 121.4 µs and zone 2 alone 111.7, together 164.4
+    (8 × 11 2 × 21 + 2 × 11 8 × 4: 161.7; the ranking's own 4 × 11 + 6 × 9: 169.3) against R1a's 158. The zones contend
+    for DRAM (DM-only 147 µs vs 102 / 90 alone, ~300 GB/s) and A is read twice. The ranking would also hand it L26
+    (1404 → 1421 µs) and L33 (429 → 510 µs), so it is off by default.
+  - Perf tooling: `test_g1_minimal_matmul_loose_perf.py` takes `G1MM_PD_SET="KNOB=value,…"` (descriptor constants per
+    run); new `test_g1_minimal_matmul_zone_probe.py` (skipped unless `G1MM_ZONE` is set) runs a forced split or forced
+    two-zone split, with an optional PCC check (`G1MM_ZONE_CHECK=1`).
+- Accuracy achieved: unchanged numerics paths (PCC ≥ 0.999 on the forced R1f / R1b-bank channel probes of
+  512×5120×8704); the golden slice passes under helpers.TOLERANCES.
+- Golden test progress: targeted slice (LOOSE 0, 2, 22, 24, 29, 32 + the one-tile-row bfp4 cartesian cells) 110 passed,
+  8 xfailed (pre-existing strict xfails); unit suite (acceptance, plan, epilogue, extended, numerics) 127 passed.
+- Issues encountered: R1f's occupancy premise does not survive the DRAM contention, and the stubbed-payload floor of the
+  bank split is the partial packs, not the handshakes (pipelining the handshakes left it at 76 µs). Remaining headroom on
+  L0 (158.7 vs 107.2 µs roofline): R1a 8 × 10 is balanced (compute-only 138, DM-only 130 µs). Next lever: bank-run
+  coalescing of the R1a B column-line reads plus a 110-core walk.
+- Tests added: `test_g1_minimal_matmul_zone_probe.py` (perf / R1f tooling, env-gated); `G1MM_PD_SET` in the LOOSE perf
+  probe.

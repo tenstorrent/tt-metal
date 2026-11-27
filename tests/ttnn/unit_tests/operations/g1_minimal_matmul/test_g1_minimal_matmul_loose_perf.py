@@ -10,8 +10,12 @@ here (the golden suite gates them). Filter with G1MM_LOOSE_ONLY="0,1" (comma-sep
 Ablation (perf tooling): G1_MINIMAL_MATMUL_KNOBS="SKIP_COMPUTE+CKL_ELTWISE_CHAIN_SKIP_COMPUTE" (DM-only),
 "GM_ABLATE_A+GM_ABLATE_B" (R1b: no operand reads), ... sets the descriptor's ABLATE_DEFINES for the run (see its
 comment). The outputs are garbage under an ablation; only the device time is meaningful.
+
+Knob sweep (perf tooling): G1MM_PD_SET="ACT_STREAM_DEPTH=3,BLOCK_K_FLOOR=12" overrides descriptor module constants
+for the run (each value is a Python literal), so a knob-turn is measured without editing the descriptor.
 """
 
+import ast
 import os
 
 import pytest
@@ -43,6 +47,10 @@ CASES = [(i, c) for i, c in enumerate(LOOSE_CASES) if not _ONLY or i in _ONLY]
 @pytest.mark.parametrize("idx,case", CASES, ids=[_id(i, c) for i, c in CASES])
 def test_loose_perf(device, idx, case, monkeypatch):
     monkeypatch.setattr(_PD, "ABLATE_DEFINES", os.environ.get("G1_MINIMAL_MATMUL_KNOBS", ""))
+    for kv in filter(None, os.environ.get("G1MM_PD_SET", "").split(",")):
+        k, v = kv.split("=", 1)
+        assert hasattr(_PD, k.strip()), k
+        monkeypatch.setattr(_PD, k.strip(), ast.literal_eval(v.strip()))
     ex = case["extras"]
     a_shape, b_shape = case["inputs"][0], case["inputs"][1]
     tt = lambda x, dt: ttnn.from_torch(x, dtype=dt, layout=ttnn.TILE_LAYOUT, device=device)

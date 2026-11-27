@@ -118,7 +118,7 @@ B goes from 106.2 to 79.4 µs, and the 835 other plans are unchanged.
 The guard set is unchanged within noise. Golden after the fix: 2000 passed. Translated dtype / compute-config /
 bf16_dest and FEATURE `out_bfp8` pass.
 
-### [ ] Refinement 3 — Speed up PERF FOCUS 1: Qwen3.8 prefill MLP gate_up at 512 tokens
+### [x] Refinement 3 — Speed up PERF FOCUS 1: Qwen3.8 prefill MLP gate_up at 512 tokens
 
 **Type**: perf
 
@@ -155,6 +155,20 @@ so check them as most-impacted siblings.
 green. No regression across the config-spanning guard set: one representative per distinct kernel path × placement.
 That means R1 residency, R1a fixed, R1a split lines, R1b, R1b-bank (± swiglu exchange), R1e, concat segments, and an
 L1-placed A.
+
+**Outcome**: LOOSE_CASES[0] **174.6 → 158.7 µs** (−9.1%, 1.48× roofline), BH p300c 11×10. The win is a ranking fix: the
+bank split's A stream (every core receives all 5.24 MB of A: 152.8 µs alone) is now priced
+(`BANK_LOCAL_A_STREAM_BYTES_PER_CYCLE`), so `plan()` picks the R1a split-lines 8 × 10 split (2 × 28 per core, same
+39.2 MB). It is the only plan change over all 75 golden / LOOSE / FEATURE cells; LOOSE 2–5 are unchanged (74.7 / 44.3
+/ 80.8 / 73.1 µs). Also landed: per-injector A channels on R1b-bank (`ACT_STREAM_CHANNELS`, on: bank split of this shape
+174.6 → 168.7, FLUX FF1 256 tokens 532.6 → 522.8, the other bank cells flat), and R1f two-zone built but parked
+(`R1F_TWO_ZONE = False`): 161.7–169.3 µs here, worse on every cell the ranking hands it, because the zones contend for
+DRAM (DM-only 147 µs vs 102 / 90 µs per zone alone) and read A twice. Knob-turns `ACT_STREAM_DEPTH` 3, `INJECTORS` 2,
+`AHEAD` 1/3, and on R1a `MIN_K_BLOCKS`, `R1A_LINE_WINDOW`, `OUT_WRITE_BATCH_ROW_GROUPS`, raw walk, rect_t / 8 × 9 /
+8 × 11 were flat or worse. What binds now: R1a 8 × 10 is balanced (compute-only 138 µs: 56 tiles × 160 K at LoFi plus
+the output tail; DM-only 130 µs: ~300 GB/s effective on 576 B bfp4 B tile reads), so both halves must shrink. Next:
+bank-run coalescing of the B column-line reads (read_coalescing) together with a 110-core walk. Not done here because
+it needs a bank-strided column map on the R1a lines (a new walk), well beyond this refinement's knob scope.
 
 ### [ ] Refinement 4 — Speed up PERF FOCUS 2: Qwen3.8 prefill o_proj / GDN out_proj at 4096 tokens
 

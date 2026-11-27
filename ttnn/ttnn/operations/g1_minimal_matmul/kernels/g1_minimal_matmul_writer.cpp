@@ -64,6 +64,17 @@
 #ifndef GM_ACT_INJECTORS
 #define GM_ACT_INJECTORS 1
 #endif
+// R1b per-injector channels (Refinement 3, host ACT_STREAM_CHANNELS): the rotating injectors' rounds go out on
+// GM_ACT_CHANNELS fixed-sender channels ("act", "act1", "act2": injector c is the sender of channel c, round r on
+// channel r % GM_ACT_CHANNELS) instead of one rotating-sender channel. On one channel a core may ack round r + 1 only
+// after it consumed round r's data-ready flag (one flag word per core), so every round paid the multicast AND a full
+// ack / flag round trip over the whole split in series (PERF FOCUS 1, 110 cores: ~2.25 us per round with the payload
+// stubbed). Per channel the flag is reused only every GM_ACT_CHANNELS rounds, so a core acks up to
+// GM_ACT_CHANNELS - 1 rounds ahead (as its ring slots free) and the next rounds' handshakes overlap the current
+// round's multicast. 1 = the single rotating-sender channel (that protocol).
+#ifndef GM_ACT_CHANNELS
+#define GM_ACT_CHANNELS 1
+#endif
 // R1a split lines (Refinement 16): the A line stream's staging buffer (one A K-block; scratch CB owned by this RISC).
 #ifndef GM_LINE_STAGE_CB
 #define GM_LINE_STAGE_CB 0
@@ -185,6 +196,13 @@ void kernel_main() {
     constexpr auto mc_act = dataflow_kernel_lib::
         McastArgs<get_named_compile_time_arg_val("act_ct_offset"), get_named_compile_time_arg_val("act_rt_offset")>();
     static_assert(mc_act.active == (act_mode != 0));
+    constexpr auto mc_act1 = dataflow_kernel_lib::
+        McastArgs<get_named_compile_time_arg_val("act1_ct_offset"), get_named_compile_time_arg_val("act1_rt_offset")>();
+    constexpr auto mc_act2 = dataflow_kernel_lib::
+        McastArgs<get_named_compile_time_arg_val("act2_ct_offset"), get_named_compile_time_arg_val("act2_rt_offset")>();
+    constexpr uint32_t act_channels = GM_ACT_CHANNELS;
+    static_assert(act_channels >= 1 && act_channels <= 3);
+    static_assert(mc_act1.active == (act_channels > 1) && mc_act2.active == (act_channels > 2));
     static_assert(!act_line || (!act_resident && act_ahead == 1));
     // K deliveries of a block (the Perf 2 head ramp, g1_minimal_matmul_kschedule.hpp, on the R1a split A line only; the
     // identity [block_k.., last] everywhere else): an A round is one delivery, laid out with row stride block_k, or
@@ -198,9 +216,39 @@ void kernel_main() {
     // An injector reserves through its next turn r + injectors while compute may still hold round r (packing its
     // output into a CB this RISC has not drained yet), so the ring must hold injectors + 1 K-blocks.
     static_assert(act_injectors == 1 || (act_stream && !act_resident && act_injectors < act_cb_blocks));
+    static_assert(act_channels == 1 || act_channels == act_injectors);
     Noc noc;
     [[maybe_unused]] auto a_sender = mc_act.optional_sender(noc);
     [[maybe_unused]] auto a_receiver = mc_act.optional_receiver(noc);
+    [[maybe_unused]] auto a_sender1 = mc_act1.optional_sender(noc);
+    [[maybe_unused]] auto a_sender2 = mc_act2.optional_sender(noc);
+    // Rotating A stream: does round r belong to this core, and its multicast (on the round's channel).
+    [[maybe_unused]] auto act_sends = [&](uint32_t r) -> bool {
+        if constexpr (act_channels == 1) {
+            return mc_act.should_send(r);
+        } else {
+            const uint32_t c = r % act_channels;
+            return c == 0 ? mc_act.should_send(r) : c == 1 ? mc_act1.should_send(r) : mc_act2.should_send(r);
+        }
+    };
+    [[maybe_unused]] const bool act_injector =
+        act_channels == 1 ? a_sender.has_value() : (mc_act.can_send() || mc_act1.can_send() || mc_act2.can_send());
+    [[maybe_unused]] auto act_send = [&](uint32_t r, uint32_t slot, uint32_t bytes) {
+        const uint32_t c = act_channels == 1 ? 0 : r % act_channels;
+        if (c == 0) {
+            if constexpr (mc_act.active) {
+                a_sender->send(slot, slot, bytes);
+            }
+        } else if (c == 1) {
+            if constexpr (mc_act1.active) {
+                a_sender1->send(slot, slot, bytes);
+            }
+        } else {
+            if constexpr (mc_act2.active) {
+                a_sender2->send(slot, slot, bytes);
+            }
+        }
+    };
     constexpr uint32_t act_block_tiles = block_m_tiles * block_k_tiles;
     [[maybe_unused]] constexpr uint32_t act_block_bytes = act_block_tiles * a_tile_bytes;
     [[maybe_unused]] uint32_t act_seq = 0;  // R1b: A K-blocks pushed so far (the write pointer's ring slot)
@@ -258,9 +306,9 @@ void kernel_main() {
     [[maybe_unused]] uint32_t act_acked = 0;  // rounds below this were acked ahead (an injector's ack after its send)
     [[maybe_unused]] uint32_t cur_turn = 0, cur_left = 0, cur_page = 0, cur_l1 = 0, cur_k = 0, cur_kv = 0;
     if constexpr (act_stream && act_injectors > 1) {
-        if (a_sender) {
+        if (act_injector) {
             for (uint32_t r = 0; r < act_injectors && r < act_rounds; ++r) {
-                if (mc_act.should_send(r)) {
+                if (act_sends(r)) {
                     issue_turn(r);  // this injector's first turn (the ring is empty: no stream traffic yet)
                     act_pending = r + act_injectors;
                     break;
@@ -270,7 +318,18 @@ void kernel_main() {
     }
     using ActRx = std::conditional_t<
         act_stream && (act_injectors > 1),
-        gm_rx::SplitReceiver<std::remove_cv_t<decltype(mc_act)>, get_named_compile_time_arg_val("act_rt_offset")>,
+        std::conditional_t<
+            act_channels == 1,
+            gm_rx::SplitReceiver<std::remove_cv_t<decltype(mc_act)>, get_named_compile_time_arg_val("act_rt_offset")>,
+            gm_rx::FixedSplitReceiver<std::remove_cv_t<decltype(mc_act)>>>,
+        gm_rx::NoReceiver>;
+    using ActRx1 = std::conditional_t<
+        act_stream && (act_channels > 1),
+        gm_rx::FixedSplitReceiver<std::remove_cv_t<decltype(mc_act1)>>,
+        gm_rx::NoReceiver>;
+    using ActRx2 = std::conditional_t<
+        act_stream && (act_channels > 2),
+        gm_rx::FixedSplitReceiver<std::remove_cv_t<decltype(mc_act2)>>,
         gm_rx::NoReceiver>;
     [[maybe_unused]] auto cur_issue = [&](uint32_t n) {
         dataflow_kernel_lib::set_read_trid(noc, turn_trid(cur_turn));
@@ -291,7 +350,7 @@ void kernel_main() {
     // Start the pending turn when its previous turn is sent (the two trids alternate) and its slots are free.
     [[maybe_unused]] auto try_start_turn = [&]() {
         const uint32_t p = act_pending;
-        if (!a_sender || cur_left != 0 || p >= act_rounds || p >= act_seq + act_injectors ||
+        if (!act_injector || cur_left != 0 || p >= act_rounds || p >= act_seq + act_injectors ||
             !cb_pages_reservable_at_back(cb_act_tiles, (p - act_seq + 1) * act_block_tiles)) {
             return;
         }
@@ -406,10 +465,26 @@ void kernel_main() {
                     // lockstep and the injector multicasts its own freshly read slot to the same address.
                     if constexpr (act_injectors > 1) {
                         MaybeDeviceZoneScope("wr_a_rotate");
-                        ActRx rx(noc);
+                        gm_rx::Rotating<ActRx, ActRx1, ActRx2, act_channels> rx(noc, mc_act, mc_act1, mc_act2);
+                        // Ack the rounds [act_acked, limit) this core does not send, while their ring slots are free
+                        // (round q's slot is free once compute popped round q - ring depth).
+                        auto ack_ahead = [&](uint32_t limit) {
+                            limit = limit < act_rounds ? limit : act_rounds;
+                            while (act_acked < limit) {
+                                const uint32_t q = act_acked;
+                                if (!act_sends(q)) {
+                                    if (!cb_pages_reservable_at_back(
+                                            cb_act_tiles, (q - act_seq + 1) * act_block_tiles)) {
+                                        return;
+                                    }
+                                    rx.ack(q);
+                                }
+                                act_acked = q + 1;
+                            }
+                        };
                         for (uint32_t kb = 0; kb < num_k_blocks; ++kb) {
                             const uint32_t r = act_seq;
-                            if (a_sender && mc_act.should_send(r)) {
+                            if (act_sends(r)) {
                                 if (cur_left != 0 && cur_turn == r) {
                                     MaybeDeviceZoneScope("wr_a_issue");
                                     cur_issue(cur_left);  // the paced reads not issued by now
@@ -427,27 +502,31 @@ void kernel_main() {
                                 {
                                     MaybeDeviceZoneScope("wr_a_send");
 #ifdef GM_ABLATE_A_SEND
-                                    a_sender->send(slot, slot, 32);
+                                    act_send(r, slot, 32);
 #else
-                                    a_sender->send(slot, slot, act_block_bytes);
+                                    act_send(r, slot, act_block_bytes);
 #endif
                                 }
                                 cb_push_back(cb_act_tiles, act_block_tiles);
                                 ++act_seq;
-                                // Round r + 1's ack BEFORE this injector starts its next turn (the ack gates r + 1's
-                                // send; this core consumed round r - 1's flag before its own turn).
-                                if (act_seq < act_rounds && !mc_act.should_send(act_seq) &&
-                                    cb_pages_reservable_at_back(cb_act_tiles, act_block_tiles)) {
-                                    rx.ack(act_seq);
-                                    act_acked = act_seq + 1;
+                                if (act_acked < act_seq) {
+                                    act_acked = act_seq;  // (its own round needs no ack)
                                 }
+                                // The next rounds' acks BEFORE this injector starts its next turn (an ack gates that
+                                // round's send; this core consumed round r - 1's flag before its own turn). One
+                                // channel: round r + 1 only; per-injector channels: through r + channels - 1.
+                                ack_ahead(act_seq + act_channels - (act_channels == 1 ? 0 : 1));
                                 try_start_turn();
                             } else {
                                 MaybeDeviceZoneScope("wr_a_recv1");
                                 if (act_acked <= r) {
                                     cb_reserve_back(cb_act_tiles, act_block_tiles);
                                     rx.ack(r);
+                                    act_acked = r + 1;
                                 }
+                                // Per-injector channels: rounds r + 1 .. r + channels - 1 (their channels' previous
+                                // flags were consumed by now).
+                                ack_ahead(r + act_channels);
                                 try_start_turn();
                                 {
                                     MaybeDeviceZoneScope("wr_a_wait");

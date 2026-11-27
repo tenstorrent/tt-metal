@@ -325,6 +325,14 @@ ACT_STREAM_INJECTOR = 0
 # M = 128 down 46.1 / 41.7 / 41.3 us, FLUX attn-out 113 / 109 / 107, context_embedder 260 / 253 / 251, the rest flat.
 # 1 = the single fixed injector (ACT_STREAM_INJECTOR).
 ACT_STREAM_INJECTORS = 3
+# R1b per-injector channels (Refinement 3, kernels/g1_minimal_matmul_writer.cpp GM_ACT_CHANNELS). True: the rotating
+# injectors' rounds go out on one FIXED-sender channel per injector (round r on channel r % injectors) instead of one
+# rotating-sender channel. One channel has one data-ready flag word per core, so a core acked round r + 1 only after it
+# consumed round r's flag: each round paid its multicast plus a whole-split ack / flag round trip in series (PERF FOCUS 1
+# 512x5120x8704 on 110 cores: ~2.25 us per round with the payload stubbed, 20 rounds). Per channel a flag is reused
+# every `injectors` rounds, so a core acks up to injectors - 1 rounds ahead and the handshakes overlap the multicasts.
+# False: the single rotating-sender channel.
+ACT_STREAM_CHANNELS = True
 # R1b NoC: the writer RISC's (BRISC, WriterConfigDescriptor).
 ACT_STREAM_NOC = ttnn.NOC.NOC_1
 # R1b bank-local B stream (Refinement 15). An interleaved DRAM page p lives in bank p % banks at bank offset
@@ -377,6 +385,29 @@ BANK_LOCAL_DRAM_BYTES_PER_CYCLE = 330
 BANK_LOCAL_INJECTOR_COST = 9
 # ... and the A stream's per-round floor (handshake + multicast latency of one K-block round, ~2 us measured).
 BANK_LOCAL_ROUND_CYCLES = 2700
+# ... and the A stream's rate into every core (Refinement 3): each core of the split receives ALL of A (its block rows
+# x K, once per N-block), read by the rotating injectors and multicast on the writer's NoC, where the read responses
+# and the multicasts share the links. PERF FOCUS 1 512x5120x8704 (5.24 MB of A per core, 110 cores): the A stream
+# alone (compute and B stubbed) 152.8 us = 206 k cycles -> ~25 B / cycle, the K-walk ~100 us: the bank split measured
+# 168.7 us against R1a 8 x 10's 158.0 us, which the ranking (A unpriced) put behind it. 0 = unpriced.
+BANK_LOCAL_A_STREAM_BYTES_PER_CYCLE = 25
+# R1f two-zone split (Refinement 3, op_design.md R1f). A rectangle split of a short-M shape caps at the row bands M
+# divides into (Qwen3.8 M = 512 = 16 tile rows on a 10-row grid: 8 bands of 2 rows, 2 grid rows idle), and the 1-D
+# alternatives (R1b-bank) broadcast all of A to every core. True: the split ranking also takes the candidates
+# (zone 1: rect over grid rows [0, um1) x every column, N range [0, N1)) + (zone 2: a rect split of the remaining rows
+# over [N1, N)) -- each zone its own R1a program on a disjoint core set (merged into the one dispatch), A read once per
+# zone. Measured PERF FOCUS 1 (512x5120x8704 bfp4 LoFi): zone 1 (8x11, 2x20) alone 121.4 us, zone 2 (2x11, 8x5) alone
+# 111.7 us, but together 164.4 us (8x11 2x21 + 2x11 8x4: 161.7; the ranking's 4x11 + 6x9: 169.3) against R1a 8x10's
+# 158.0: the zones contend for DRAM (data movement alone 147 us vs 102 / 90 per zone, ~300 GB/s) and read A twice.
+# Every cell the ranking hands it loses (Qwen M = 512 down 512x16384x5120 bfp8 429 -> 510 us, FLUX single out concat
+# 1404 -> 1421 us), so it is parked: False = single-zone candidates only (the shipped default). Not under swiglu.
+R1F_TWO_ZONE = False
+# ... taken only when its split cost beats the best single-zone candidate's by this fraction (it reads A once more).
+R1F_MIN_GAIN = 0.05
+# Split-ranking price of a split-lines line (the R1f zones): every core of a line ingests the whole line's multicast
+# (its A rows + its B columns) at about this rate, while its rotating injectors share the line's DRAM reads.
+# Calibrated on PERF FOCUS 1: R1b-bank's A broadcast ingest (5.24 MB per core) ~ 219 k cycles DM-only, 20 rounds.
+LINE_INGEST_BYTES_PER_CYCLE = 32
 # N quantum on a 1-D N split (Refinement 9). Q_N_MAX makes a 4-wide subblock exist when a core owns one
 # tile row; when it owns all rows (grid_m == 1) a subblock of height h (the largest power of two <= 4
 # dividing core_m) needs only q_n = Q_N_MAX / h columns. FLUX FF1 256x6144x18432 swiglu: core_n 8 -> 6
@@ -457,7 +488,22 @@ class GridChoice:
     core_m_tiles: int
     core_n_tiles: int
     q_n: int
-    placement: str  # "rect" (x=n, y=m), "rect_t" (x=m, y=n), "flat" (row-wise list) or "bank" (Refinement 15)
+    placement: str  # "rect" (x=n, y=m), "rect_t" (x=m, y=n), "flat" (row-wise list), "bank" (Refinement 15), "zones"
+    # R1f (placement "zones", Refinement 3): the two zones of the two-zone split, each an R1a rectangle on its own
+    # grid rows and N range (Zone); the extents above are then the zones' maxima (reporting only).
+    zones: tuple = ()
+
+
+@dataclass(frozen=True)
+class Zone:
+    """R1f: one zone of the two-zone split -- a "rect" split of its own sub-problem placed on physical grid rows
+    [y0, y0 + grid.grid_m) and owning B / output columns [n0, n0 + geom.tensor_n_tiles)."""
+
+    geom: "Geometry"  # the zone's sub-problem (tensor_n_tiles = out_n_tiles = its N range): every regime predicate
+    grid: "GridChoice"
+    blk: "Blocking"
+    y0: int
+    n0: int
 
 
 @dataclass(frozen=True)
@@ -1002,6 +1048,8 @@ def split_cost_terms(geom: Geometry, grid: GridChoice, blk: "Blocking"):
         # on its R1 split).
         rounds = _cdiv(grid.core_m_tiles, blk.block_m_tiles) * _cdiv(grid.core_n_tiles, blk.block_n_tiles)
         core_cycles = max(b_core / CORE_READ_BYTES_PER_CYCLE, rounds * blk.num_k_blocks * BANK_LOCAL_ROUND_CYCLES)
+        if BANK_LOCAL_A_STREAM_BYTES_PER_CYCLE:
+            core_cycles = max(core_cycles, a_core / BANK_LOCAL_A_STREAM_BYTES_PER_CYCLE)
     core_out = grid.core_m_tiles * geom.out_block_n(grid.core_n_tiles) * geom.o_tile_bytes
     return walk, dram, core_cycles, core_out / CORE_WRITE_BYTES_PER_CYCLE
 
@@ -1037,7 +1085,8 @@ def choose_split(geom: Geometry, gx: int, gy: int, budget: int):
             raise RuntimeError(
                 f"g1_minimal_matmul: even the minimum block does not fit the L1 CB budget of {budget} bytes"
             )
-        return best
+        zoned = two_zone_split(geom, gx, gy, budget, (1 - R1F_MIN_GAIN) * best_key[0])
+        return zoned if zoned is not None else best
     w_cap = min(grid_work(g) for g in candidates) * (1 + GRID_W_SLACK)
     best_key, best = None, None
     for grid in candidates:
@@ -1057,14 +1106,100 @@ def choose_split(geom: Geometry, gx: int, gy: int, budget: int):
     return best
 
 
-def _logical_cores(grid: GridChoice, gx: int):
+def zone_cost_terms(z: Zone):
+    """split_cost_terms of one R1f zone; a split-lines zone's busiest core reads its 1 / line share of each line it
+    sits on (rotating injectors) and ingests both lines whole (LINE_INGEST_BYTES_PER_CYCLE)."""
+    walk, dram, core, write = split_cost_terms(z.geom, z.grid, z.blk)
+    if r1a_split(z.geom, z.grid, z.blk):
+        a_core = z.grid.core_m_tiles * z.geom.tensor_k_tiles * z.geom.a_tile_bytes
+        b_core = z.grid.core_n_tiles * z.geom.tensor_k_tiles * z.geom.b_tile_bytes
+        reads = (a_core / z.grid.grid_n + b_core / z.grid.grid_m) / CORE_READ_BYTES_PER_CYCLE
+        core = max(reads, (a_core + b_core) / LINE_INGEST_BYTES_PER_CYCLE)
+    return walk, dram, core, write
+
+
+def zones_cost(zones):
+    """R1f split cost: the slowest zone's walk / busiest core, and the zones' DRAM streams together."""
+    terms = [zone_cost_terms(z) for z in zones]
+    return max(max(t[0] for t in terms), sum(t[1] for t in terms), max(t[2] for t in terms), max(t[3] for t in terms))
+
+
+def _zone_grid(geom: Geometry, grid: GridChoice, budget: int):
+    """(Zone-able blocking, cost) of a rect split of a zone sub-problem, or None (not an R1 / R1a walk)."""
+    if grid.placement != "rect":
+        return None
+    try:
+        blk = choose_blocking(geom, grid, budget)
+    except RuntimeError:
+        return None
+    if operand_mode(geom, grid, blk) not in (0, 1) or r1_b_mcast(geom, grid, blk):
+        return None
+    return blk
+
+
+def two_zone_split(geom: Geometry, gx: int, gy: int, budget: int, bound: float):
+    """R1F_TWO_ZONE: the cheapest two-zone split (a GridChoice of placement "zones") whose cost is below `bound`, or
+    None. Zone 1 is an R1a rect over grid rows [0, um1) and every column with N range [0, gx * core_n1); zone 2 the
+    cheapest rect split of the rest of N over the remaining grid rows. Candidates whose unpadded FPU floor already
+    reaches `bound` are not solved."""
+    if not R1F_TWO_ZONE or geom.swiglu or geom.xchg or gx < 2:
+        return None
+    tm, tn, tk = geom.tensor_m_tiles, geom.tensor_n_tiles, geom.tensor_k_tiles
+    floor = tk * FPU_CYCLES_PER_TILE_K * geom.fidelity_phases
+    best = None
+    seen = set()
+    for gm1 in range(2, gy):
+        core_m1 = _cdiv(tm, gm1)
+        um1 = _cdiv(tm, core_m1)
+        if um1 in seen or um1 < 2 or um1 >= gy:
+            continue
+        seen.add(um1)
+        rows2 = gy - um1
+        for core_n1 in range(1, _cdiv(tn, gx)):
+            n1 = gx * core_n1  # < tn
+            w2_min = _cdiv(tm * (tn - n1), rows2 * gx)
+            if max(core_m1 * core_n1, w2_min) * floor >= bound:
+                continue
+            g1 = replace(geom, tensor_n_tiles=n1, out_n_tiles=n1)
+            grid1 = GridChoice(um1, gx, core_m1, core_n1, 1, "rect")
+            blk1 = _zone_grid(g1, grid1, budget)
+            if blk1 is None or operand_mode(g1, grid1, blk1) != 1:
+                continue
+            z1 = Zone(g1, grid1, blk1, 0, 0)
+            g2 = replace(geom, tensor_n_tiles=tn - n1, out_n_tiles=tn - n1)
+            for grid2 in sorted(grid_candidates(g2, gx, rows2), key=grid_work):
+                if grid2.placement != "rect" or grid_work(grid2) * floor >= bound:
+                    continue
+                blk2 = _zone_grid(g2, grid2, budget)
+                if blk2 is None:
+                    continue
+                zones = (z1, Zone(g2, grid2, blk2, um1, n1))
+                cost = zones_cost(zones)
+                if cost < bound and (best is None or cost < best[0]):
+                    best = (cost, zones)
+    if best is None:
+        return None
+    z1, z2 = best[1]
+    grid = GridChoice(
+        z1.grid.grid_m + z2.grid.grid_m,
+        gx,
+        max(z1.grid.core_m_tiles, z2.grid.core_m_tiles),
+        max(z1.grid.core_n_tiles, z2.grid.core_n_tiles),
+        1,
+        "zones",
+        zones=best[1],
+    )
+    return grid, z1.blk
+
+
+def _logical_cores(grid: GridChoice, gx: int, y0: int = 0):
     """[(i, j, CoreCoord)] for every used logical region (row-wise enumeration), plus the CoreRangeSet covering
     them."""
     out = []
     for i in range(grid.grid_m):
         for j in range(grid.grid_n):
             if grid.placement == "rect":
-                x, y = j, i
+                x, y = j, i + y0  # y0: an R1f zone's first grid row
             elif grid.placement == "bank":
                 x, y = j % gx, j // gx
             elif grid.placement == "rect_t":
@@ -1074,7 +1209,7 @@ def _logical_cores(grid: GridChoice, gx: int):
                 x, y = p % gx, p // gx
             out.append((i, j, ttnn.CoreCoord(x, y)))
     if grid.placement == "rect":
-        ranges = [ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.grid_n - 1, grid.grid_m - 1))]
+        ranges = [ttnn.CoreRange(ttnn.CoreCoord(0, y0), ttnn.CoreCoord(grid.grid_n - 1, y0 + grid.grid_m - 1))]
     elif grid.placement == "bank":
         ranges = [ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, grid.grid_n // gx - 1))]
     elif grid.placement == "rect_t":
@@ -1565,7 +1700,24 @@ def create_program_descriptor(a, b, out, compute_config, epilogue="none", row=No
         row=row,
         math_fidelity=compute_config.math_fidelity,
     )
-    cores, core_ranges = _logical_cores(grid, gx)
+    if grid.placement == "zones":
+        # R1f: each zone is a complete R1a program on its own core rows; merged, they are the one dispatch.
+        return ttnn.merge_program_descriptors(
+            [
+                _build_program(a_segs, b, out, compute_config, epilogue, row, device, geom, z.grid, z.blk, gx, z)
+                for z in grid.zones
+            ]
+        )
+    return _build_program(a_segs, b, out, compute_config, epilogue, row, device, geom, grid, blk, gx)
+
+
+def _build_program(a_segs, b, out, compute_config, epilogue, row, device, geom, grid, blk, gx, zone=None):
+    """The program of one split. `geom` addresses the tensors (global extents); `zone` (R1f) places the split on its
+    grid rows and N range, and its sub-problem geometry `dg` takes every regime decision, as in the ranking."""
+    dg = zone.geom if zone is not None else geom
+    y0, n0 = (zone.y0, zone.n0) if zone is not None else (0, 0)
+    n_end = n0 + dg.tensor_n_tiles
+    cores, core_ranges = _logical_cores(grid, gx, y0)
     # A = [prefix, suffix]: segment 0 stands in for A's per-tensor properties; the reader (and the A-streaming
     # writer) map each K tile to its segment through the table in their RT args (a_segments.hpp).
     a = a_segs[0]
@@ -1573,7 +1725,7 @@ def create_program_descriptor(a, b, out, compute_config, epilogue="none", row=No
 
     out_block_n_tiles = geom.out_block_n(blk.block_n_tiles)  # swiglu halves the output width
     # R1_B_MCAST (Refinement 19, R1e): B's one delivery needs one slot (B is resident), plus the row's tail pages.
-    b_mcast = r1_b_mcast(geom, grid, blk)
+    b_mcast = r1_b_mcast(dg, grid, blk)
     row_tail = _cdiv(blk.block_n_tiles * geom.row_tile_bytes, geom.b_tile_bytes) if b_mcast and row is not None else 0
 
     # ---- CBs: every page count derives from the block / depth knobs ----
@@ -1621,10 +1773,10 @@ def create_program_descriptor(a, b, out, compute_config, epilogue="none", row=No
         *ttnn.TensorAccessorArgs(row_t).get_compile_time_args(),
         *ttnn.TensorAccessorArgs(out).get_compile_time_args(),  # the tail write split: the output
     ]
-    mode = operand_mode(geom, grid, blk)
+    mode = operand_mode(dg, grid, blk)
     operand_mcast = mode == 1  # R1a
     act_stream = mode == 2  # R1b
-    split = r1a_split(geom, grid, blk)  # R1a split lines: A row lines on the writer, both lines rotating
+    split = r1a_split(dg, grid, blk)  # R1a split lines: A row lines on the writer, both lines rotating
     if split:
         # The line streams' staging buffers (one K-block each; raw scratch of the writer / the reader).
         cbs.append(_cb(CB_ACT_STAGE, a.dtype, geom.a_tile_bytes, blk.act_kblock_tiles, core_ranges))
@@ -1650,15 +1802,15 @@ def create_program_descriptor(a, b, out, compute_config, epilogue="none", row=No
     reader_roles = {}  # core -> (a_sends, b_sends)
     reader_args = {}  # core -> reader runtime args (placed per role group below)
     bank_cols = bank_core_columns(geom, grid, gx) if grid.placement == "bank" else None
-    tail_pol = bank_tail_policy(geom, grid, bank_cols, out)  # TAIL_POLICY: per-core tail reader share
+    tail_pol = bank_tail_policy(dg, grid, bank_cols, out)  # TAIL_POLICY: per-core tail reader share
     for i, j, core in cores:
         row0 = i * grid.core_m_tiles
         rows_valid = min(grid.core_m_tiles, geom.tensor_m_tiles - row0)
         if bank_cols is not None:
             col0, cols_valid = bank_cols[(core.x, core.y)]  # bank-local: units S columns apart from col0
         else:
-            col0 = j * grid.core_n_tiles
-            cols_valid = min(grid.core_n_tiles, geom.tensor_n_tiles - col0)
+            col0 = n0 + j * grid.core_n_tiles
+            cols_valid = min(grid.core_n_tiles, n_end - col0)
         if operand_mcast or act_stream:
             # Every core of a line (R1b: of the split) walks the same nominal block sequence (CB pointers in lockstep, one
             # multicast per K-block); blocks in a ragged edge's padded tail run with 0 valid tiles.
@@ -1775,9 +1927,9 @@ def create_program_descriptor(a, b, out, compute_config, epilogue="none", row=No
         _attach_operand_channels(
             descriptor, readers, grid, core_ranges, device, operand_mcast, act_offset, weight_offset
         )
-    if r1_a_inflight(geom, grid, blk):
+    if r1_a_inflight(dg, grid, blk):
         for k in readers:
-            k.defines = list(k.defines) + [("GM_A_INFLIGHT", str(r1_a_inflight(geom, grid, blk)))]
+            k.defines = list(k.defines) + [("GM_A_INFLIGHT", str(r1_a_inflight(dg, grid, blk)))]
             if R1_A_STAGGER:
                 k.defines = list(k.defines) + [("GM_A_STAGGER", "1")]
     if act_stream:
@@ -1790,6 +1942,9 @@ def create_program_descriptor(a, b, out, compute_config, epilogue="none", row=No
         _attach_act_stream(descriptor, writer, core_ranges, device, injectors)
     elif not split:  # (split: the writer's `act` channel is the A row line, attached above)
         ttnn.attach_absent_mcast(writer, "act")  # the writer's A role (R1b stream / R1a line) is absent
+    if not act_stream:
+        for name in ACT_CHANNEL_NAMES[1:]:
+            ttnn.attach_absent_mcast(writer, name)
     _attach_tail_split(descriptor, readers, writer, core_ranges, blk, out_block_n_tiles, geom, out)
     if tail_pol is not None:
         for k in (*readers, writer):
@@ -1810,12 +1965,12 @@ def create_program_descriptor(a, b, out, compute_config, epilogue="none", row=No
     if geom.xchg:
         _attach_xchg(descriptor, readers, writer, compute, core_ranges, blk, geom)
     _attach_k_head_ramp(readers, compute, blk, mode, epilogue, writer if split else None)
-    walk, *streams = split_cost_terms(geom, grid, blk)
+    walk, *streams = split_cost_terms(dg, grid, blk)
     if NONE_RAW_WALK and epilogue == "none" and walk >= NONE_RAW_WALK_MIN_RATIO * max(streams):
         compute.defines = list(compute.defines) + [("GM_NONE_RAW_WALK", "1")]
     if DEST16_NO_RELOAD and not compute_config.fp32_dest_acc_en and blk.num_k_blocks > 1:
         compute.defines = list(compute.defines) + [("GM_DEST16_NO_RELOAD", "1")]
-    if r1a_prefetch(geom, grid, blk):
+    if r1a_prefetch(dg, grid, blk):
         defs = [("GM_R1A_AHEAD", str(R1A_INJECTOR_AHEAD)), ("GM_R1A_DEPTH", str(min(blk.depth_act, blk.depth_weight)))]
         for k in readers:
             k.defines = list(k.defines) + defs
@@ -1942,12 +2097,34 @@ def act_stream_injectors(blk: "Blocking", rounds: int):
     return max(1, min(ACT_STREAM_INJECTORS, blk.depth_act - 1, rounds))
 
 
+# The writer's A channels: "act" (the R1b stream / the R1a A row line), plus the per-injector channels' extra senders.
+ACT_CHANNEL_NAMES = ("act", "act1", "act2")
+
+
 def _attach_act_stream(descriptor, writer, core_ranges, device, injectors=1):
     """R1b: one channel over the whole split (one group: every core needs every A K-block) on the writer RISC's
     NoC: a fixed in-group injector (ACT_STREAM_INJECTOR in row-wise order), or `injectors` rotating senders evenly
     spaced in row-wise order. A flat split's core set (full rows + a partial row) is an irregular receiver set:
     one hardware multicast per rectangle."""
     config = ttnn.McastConfig(noc=ACT_STREAM_NOC, handshake=True)
+    if 1 < injectors <= len(ACT_CHANNEL_NAMES) and ACT_STREAM_CHANNELS:
+        # One fixed-sender channel per injector ("act", "act1", ...): injector c sends rounds c, c + injectors, ...
+        cores = ttnn.corerange_to_cores(core_ranges, None, True)
+        sem = 0
+        for c, name in enumerate(ACT_CHANNEL_NAMES[:injectors]):
+            sender = ttnn.McastFixedSenderConfig(sender_index=c * len(cores) // injectors)
+            mc = ttnn.Mcast(device, config, core_ranges, core_ranges.num_cores(), sender, ttnn.McastCoreOrder.RowMajor)
+            mc.attach(descriptor, name, [writer], sem)
+            sem = mc.next_semaphore_id()
+        for name in ACT_CHANNEL_NAMES[injectors:]:
+            ttnn.attach_absent_mcast(writer, name)
+        writer.defines = list(writer.defines) + [
+            ("GM_ACT_INJECTORS", str(injectors)),
+            ("GM_ACT_CHANNELS", str(injectors)),
+        ]
+        return
+    for name in ACT_CHANNEL_NAMES[1:]:
+        ttnn.attach_absent_mcast(writer, name)
     if injectors > 1:
         cores = ttnn.corerange_to_cores(core_ranges, None, True)
         picks = [cores[i * len(cores) // injectors] for i in range(injectors)]
