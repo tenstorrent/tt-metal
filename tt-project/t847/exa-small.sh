@@ -36,7 +36,8 @@ item() {  # <profile|time> <tilerow 1|0> <folder>: one pytest; returns 0 when th
   # pytest's own timeout fires first so the device closes in the test's teardown; the hard stop is the backstop
   (cd $OUT && timeout --foreground -k 10 $((left - 25)) python -u -m pytest -c $W/pytest.ini --rootdir=$W -sv -p no:cacheprovider \
     --timeout=$((left - 60)) "$DRV" -k "test_t847_small and 4x8sp1") 2>&1 | tee -a $LOG; prc=${PIPESTATUS[0]}
-  if [ $mode = profile ] && [ -e $OUT/small.complete ]; then  # host only: the csv into the program table, then pack the csv
+  # host only: the csv into the program table, then pack the csv (with under 45 s left: after the fetch, by hand)
+  if [ $mode = profile ] && [ -e $OUT/small.complete ] && [ $((FH_DEADLINE - $(date +%s))) -ge 45 ]; then
     csv=$(ls $OUT/prof/.logs/profile_log_device.csv $OUT/prof/profile_log_device.csv 2>/dev/null | head -1)
     if [ -n "$csv" ] && python $FH_OUT/sum847.py "$csv" $OUT/profile.json $OUT/programs.json 2>&1 | tee -a $LOG; then gzip -1 -f "$csv"; else rm -f $OUT/small.complete; fi
   fi

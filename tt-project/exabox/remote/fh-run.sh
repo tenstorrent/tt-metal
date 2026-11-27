@@ -31,9 +31,11 @@ lost_race() {  # nothing could be queued now: try again while WAIT_NODE lasts
   say "nothing could be queued now: trying again in 2 min (for up to $WAIT_NODE min from the run's start)"; sleep 120
 }
 bad_node() {  # <job script exit>: the node stopped taking jobs while ours was pending, or failed our own check: next candidate
+  local id=${CHAIN_JOB_ID:-none} n why
   [ $BADN -lt 2 ] || return 1
-  [ -f "$R/cancel-${CHAIN_JOB_ID:-none}.why" ] || [ "$1" = 30 ] || [ "$1" = 32 ] || return 1
-  BADN=$((BADN + 1)); say "node $(node_of "${CHAIN_JOB_ID:-0}") is skipped as unfit (health check, state, chips, chips reading 0xffffffff or memory): next candidate ($BADN of at most 2 more)"
+  [ -f "$R/cancel-$id.why" ] || [ "$1" = 30 ] || [ "$1" = 32 ] || return 1
+  n=$(node_of "$id"); why=$(cut -d' ' -f2- "$R/cancel-$id.why" 2>/dev/null || grep -h " job=$id " $F/nodes/$n.bad 2>/dev/null | tail -n 1 | cut -d' ' -f3-)
+  BADN=$((BADN + 1)); say "node $n is skipped as unfit (${why:-health check, state, chips or memory}): next candidate ($BADN of at most 2 more)"
 }
 watch_pending() {  # background: cancel our own pending job when its node no longer takes jobs
   local id s node info nr ns why

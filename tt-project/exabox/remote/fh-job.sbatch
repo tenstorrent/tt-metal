@@ -24,7 +24,7 @@ log "start node=$NODE job=$SLURM_JOB_ID mode=$FH_MODE trees=$FH_TREES minutes=$F
   echo "cores=$(nproc) cpu=$(lscpu | sed -n 's/^Model name: *//p' | head -1)"; free -g | sed -n 2p
   echo "chips=$(ls /dev/tenstorrent 2>/dev/null | wc -l) aiclk_as_found=$(fh_aiclk)"
   echo "ulimit_u=$(ulimit -Su)/$(ulimit -Hu) ulimit_n=$(ulimit -Sn)/$(ulimit -Hn)"
-  echo "fw=$(cat /sys/class/tenstorrent/tenstorrent\!*/tt_fw_bundle_ver 2>/dev/null | sort | uniq -c | awk '{printf "%sx%s ", $1, $2}')"
+  echo "fw=$(cat $FH_SYSFS/tenstorrent\!*/tt_fw_bundle_ver 2>/dev/null | sort | uniq -c | awk '{printf "%sx%s ", $1, $2}')"
   grep -E 'HugePages_(Total|Free)|Hugepagesize' /proc/meminfo | tr -s ' ' | tr '\n' ' '; echo
   df -h / /tmp /dev/shm /data 2>/dev/null | sed 's/^/df: /'
   for t in clang++-20 ccache cmake ninja ffmpeg tt-smi; do printf '%s=%s ' $t "$(command -v $t || echo none)"; done; echo
