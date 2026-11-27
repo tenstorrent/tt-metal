@@ -1526,3 +1526,44 @@ free it gives them one already) and costs the mean 4.7 on 16 rows without liftin
 tokens a pass rise from 1.97 to 2.12, the pass they share gets longer; the server's total rises from 73.8 to 84.2
 tokens/s). Even the equal rule moves the long class by 0.4 to 1.8 only: its rate is set by the prefill passes its
 rows stand behind (14.6) and by the pass, not by rows. For the client's per-request mean "short" is right.
+
+
+## 16. Round eight (2026-11-27): the interleave on the board, and the client's run-to-run spread
+
+One server life on the DEFAULT ring (log g50e_serve_r8, 02:20 to 03:20 UTC; built in 632 s), on the tree r6_b4 ran on
+with only the serving loop's changes on top (branch `hy4-kernel/g50-engine-pol` ad3e43ce5f1 = 3b036fd3c2e + the
+policy's two rules, `few_rows`, the policy switch): 56 shared layers, pool 325 frames, blocks up to 4, rule short,
+the store cleared before each run. The retrieval prompt and its second turn right; 9 of 9 text rounds equal. No
+time-out (1,446 prefill passes, 36,000 decode passes); the device closed cleanly at 03:20:34.
+
+**Per user avg / p50 / p90; 50 required; time to first token next to it.**
+
+| | g50e_r8_b1: few rows (a prefill pass only while at most 4 conversations decode, or after 5 s) | g50e_r8_a: ratio 1:4, a REPEAT of r6_b4 | r6_b4 (14.3) |
+|---|---|---|---|
+| per user avg / p50 / p90 | **39.04 / 38.00 / 56.76** | **34.77 / 31.04 / 53.54** | 34.90 / 31.63 / 57.74 |
+| p5 / p10 / p25 | 18.4 / 20.1 / 27.5 | 10.9 / 17.0 / 23.7 | 8.9 / 16.9 / 21.9 |
+| TTFT avg / p50 / p90 | **4.94 / 5.67 / 7.81 s** | 2.70 / 1.64 / 4.58 s | 2.64 / 1.87 / 4.82 s |
+| requests, failed; total tokens/s | 119, 0; 79.6 | 120, 0; 79.8 | 120, 0; 79.8 |
+| requests of 1,000 tokens and more; under 200 | 29.8 (13); 45.2 (63) | 28.9 (13); 37.6 (64) | 26.6 (13); 38.2 (64) |
+| tokens a pass and conversation | 1.535 | 1.448 | 1.457 |
+| accepted by depth | 0.825 / 0.672 / 0.549 | 0.812 / 0.736 / 0.637 | 0.814 / 0.740 / 0.608 |
+| the decode pass on the host; rows a pass (profiling phase) | 39.86 ms; 6.16 | 39.59 ms; 6.18 | 39.04 ms; 6.15 |
+| prefill passes; a pass; share of the wall (profiling phase) | 205; 960 ms; 21.6 % | 206; 960 ms; 21.5 % | 208; 959 ms; 21.7 % |
+| the slowest fifth: per user; stall share of its decode period | 19.0; 35.0 % | 15.3; 40.1 % | 14.6; 39.8 % |
+
+- **The run-to-run spread, measured for the first time: the repeat gives 34.77 where r6_b4 gave 34.90.** Matched
+  by (conversation, turn) (116 requests in both; the texts differ from run to run: the client opens every
+  conversation with a random id): the per-request difference is -0.23 on the mean with a standard deviation of 5.6
+  (correlation 0.94): a standard error of 0.5 on the mean of a run. The p90 moved by 4.2, the median by 0.6.
+- **The policy is worth +4.1 to +4.3 on the mean** (39.04 against 34.77 and 34.90; matched by (conversation, turn)
+  +4.14 with a standard error of 1.2), +7 on the median, +3 on p10 and +7.5 on p5, for 3.8 s more median
+  first-token time (5.67 against 1.64 s; p90 7.81 against 4.58 s) and one request fewer. The simulator had said 41.5
+  x 0.92 = 38.2 and a median first-token time of 5.0 s (15.3).
+- Where it comes from: the same prefill passes (205 of 960 ms) and the same decode pass, moved: the requests under
+  200 tokens run at 45.2 instead of 37.6 (2.00 tokens a pass instead of 1.78: fewer conversations decode at a time
+  while prefill is held, so the short rule has rows to give), the slowest fifth's rows stand 35 % of its decode
+  period instead of 40 %. Without any stall the same passes would give 47.5.
+- Host load: another implementer's 78-layer mock build ran on 7 cores until 02:47, through the first 7 minutes of
+  b1's profiling phase (off the client's cores from 02:38). The decode pass in that window (one conversation alone
+  in a 4-row block: 36.8 to 38.3 ms a minute, mean 37.4) is the same as in the same phase of the repeat an hour
+  later without it (37.0 to 37.6, mean 37.3): no caveat on the figure.
