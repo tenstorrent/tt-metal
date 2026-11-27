@@ -11,6 +11,9 @@ The two assembly arms alternate inside a block, so they see the same host. "Load
 driver's own (default: half the cores it may use), half copying 32 MB arrays, half faulting in 256 MB of fresh
 memory, each ending itself after 150 s. A timed decode is one line of results.jsonl: wall, the decode profile, the
 time spent taking the output buffer, and the process's page faults, CPU time and forced switches over the decode.
+T792_HOSTS=idle leaves the loaded blocks out (a box other people use is never loaded on purpose).
+With T792_LATENTS=<folder of c<chunks>_s<seed>.pt real latents> it times nothing: it decodes each at overlap 64, then
+at 32, and saves the planes as o64/planes/<name>.npy and o32/planes/<name>.npy for seam792.py (marker done.seam).
 """
 
 from __future__ import annotations
@@ -47,6 +50,8 @@ DEADLINE = float(os.environ["T792_DEADLINE"])  # epoch: no block starts past it
 CHUNKS = [int(c) for c in os.environ.get("T792_CHUNKS", "14,9").split(",")]
 REPS = int(os.environ.get("T792_REPS", "4"))
 HOGS = int(os.environ.get("T792_HOGS", str(len(os.sched_getaffinity(0)) // 2)))
+HOSTS = os.environ.get("T792_HOSTS", "idle,loaded").split(",")
+LATENTS = os.environ.get("T792_LATENTS")
 HOG = """import sys, time, numpy as np
 end = time.time() + 150
 a = np.ones(32 << 20, dtype=np.uint8)
@@ -101,6 +106,31 @@ def _psnr(ref: np.ndarray, planes: np.ndarray) -> dict:
     }
 
 
+def _seam(vae):
+    files = sorted(Path(LATENTS).glob("c*_s*.pt"))
+    assert files, f"no c*_s*.pt under {LATENTS}"
+    for overlap in (64, 32):
+        if overlap != 64:
+            vae.decode_tile_overlap, vae.pack_spare_columns = overlap, True
+        for path in files:
+            out = OUT / f"o{overlap}" / "planes" / f"{path.stem}.npy"
+            if out.exists():
+                continue
+            if time.time() > DEADLINE:
+                logger.info(f"T792 out of time before seam overlap {overlap} {path.stem}")
+                return
+            planes = np.asarray(vae.decode(torch.load(path, map_location="cpu").float(), output_type="yuv420"))
+            out.parent.mkdir(parents=True, exist_ok=True)
+            with open(out.with_suffix(".tmp"), "wb") as f:
+                np.save(f, planes)
+            out.with_suffix(".tmp").rename(out)
+            if overlap == 32:
+                ref = np.load(OUT / "o64" / "planes" / out.name, mmap_mode="r")
+                logger.info(f"T792 row {json.dumps({'seam': path.stem, 'vs_overlap64': _psnr(ref, planes)})}")
+            del planes
+    (OUT / "done.seam").touch()
+
+
 @pytest.mark.parametrize(("mesh_device", "device_params"), MESH_4X8_RING, indirect=["mesh_device", "device_params"])
 def test_t792_host(mesh_device):
     signal.signal(signal.SIGTERM, _term)
@@ -129,6 +159,9 @@ def test_t792_host(mesh_device):
     )
     vae.load_state(_decode_stage_state(weights_dir))
     vae.log_profile = True
+    if LATENTS:
+        _seam(vae)
+        return
     latents = {
         chunks: torch.randn(
             1,
@@ -139,7 +172,7 @@ def test_t792_host(mesh_device):
         )
         for chunks in CHUNKS
     }
-    blocks = [(64, chunks, host) for chunks in CHUNKS for host in ("idle", "loaded")]
+    blocks = [(64, chunks, host) for chunks in CHUNKS for host in HOSTS]
     blocks += [(32, chunks, "idle") for chunks in CHUNKS]
     ref, warmed, hogs = {}, set(), []
     try:

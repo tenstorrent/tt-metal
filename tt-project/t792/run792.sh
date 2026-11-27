@@ -3,6 +3,10 @@
 #   run792.sh arm <name> <wpc> <overlap> [chunks=14,9] [reps=3] [ref arm|-] [latents dir]
 #   run792.sh bitwise | packed      (the branch's stub-decoder device tests)
 #   run792.sh dump                  (test_t792_dump.py: 10Eros clips of 5 seeds at 243 frames, latents to $R/lat)
+#   run792.sh host                  (test_t792_host.py, one model load: clip assembly after or beside the decode and
+#                                    tile overlap 64 or 32, at 10 s and 6 s, on the box as it is: no load added)
+#   run792.sh seam                  (test_t792_host.py: the latents in $R/lat decoded at overlap 64 and at 32, planes
+#                                    to $R/out/seam/o64 and o32 for seam792.py)
 #   A mode written <mode>@<sha> runs that commit instead of the one in COMMIT.t792.
 # Code under test: the commit in COMMIT.t792, unpacked once to $R/snap/<sha> (conftest.py, pytest.ini, models/tt_dit),
 # so a job never sees the worktree mid-edit. C++ and the rest of the Python tree are #764's build (worktrees/t764 at
@@ -10,7 +14,7 @@
 # Output: $R/out/<name>/ (results.jsonl, run.log, planes/, done). A rerun resumes at the first clip length not done.
 # Ends itself before 600 s (T792_BUDGET 570). Exit 0: done; 7: out of time, progress kept; else failed.
 set -o pipefail
-MODE=${1:?arm|bitwise|packed|dump}; PIN=; case $MODE in *@*) PIN=${MODE#*@}; MODE=${MODE%%@*};; esac
+MODE=${1:?arm|bitwise|packed|dump|host|seam}; PIN=; case $MODE in *@*) PIN=${MODE#*@}; MODE=${MODE%%@*};; esac
 R=/home/smarton/fasth3/data/t792; D=/home/smarton/fasth3/tt-metal/tt-project/t792
 B=/home/smarton/fasth3/tt-metal/tt-project/worktrees/t764; G=/home/smarton/fasth3/tt-metal
 T0=$(date +%s); END=$((T0 + ${T792_BUDGET:-570}))
@@ -39,6 +43,11 @@ case $MODE in
     export H3_TRANSFORMER_LAYOUT=comfy_pruned MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1 MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1
     export TT_DIT_CACHE_DIR=/home/smarton/fasth3/data/t648/dit_cache/eros  # #764's runs on this build loaded from it
     for f in $H3_TRANSFORMER_FILE $TT_DIT_CACHE_DIR; do [ -r $f ] || { echo "[t792] missing $f"; exit 3; }; done;;
+  host) NAME=host; MARKS="o64.c14.idle o64.c9.idle o32.c14.idle o32.c9.idle"; export T792_HOSTS=idle T792_HOGS=0
+    cp $D/test_t792_host.py $T/test_t792_host.py; SEL="$T/test_t792_host.py -k test_t792_host";;
+  seam) NAME=seam; MARKS=seam; LAT=$R/lat
+    ls $LAT/c*_s*.pt > /dev/null 2>&1 || { echo "[t792] no latents in $LAT"; exit 3; }
+    cp $D/test_t792_host.py $T/test_t792_host.py; SEL="$T/test_t792_host.py -k test_t792_host";;
   packed) NAME=packed; PASSN=1; SEL="$T/test_stitch_device_minimax_h3.py -k test_packed_spare_columns_match_one_chunk_per_wave_bitwise";;
   *) echo "[t792] bad mode $MODE"; exit 3;; esac
 OUT=$R/out/$NAME; mkdir -p $OUT/home; cd $OUT || exit 3
@@ -56,6 +65,10 @@ cat run.last.log >> run.log
 RC=6
 if [ $MODE = dump ]; then
   if [ "$prc" = 0 ] && [ $(ls $LAT/c*_s*.pt 2>/dev/null | wc -l) -ge 5 ]; then touch done; RC=0; elif [ "$prc" = 0 ]; then RC=7; fi
+elif [ -n "$MARKS" ]; then
+  ok=1; for m in $MARKS; do [ -e done.$m ] || ok=0; done
+  if [ "$prc" = 0 ] && [ $ok = 1 ]; then touch done; RC=0
+  elif [ "$prc" = 0 ] && grep -qE "^=+ 1 passed" run.last.log; then RC=7; fi
 elif [ $MODE != arm ]; then
   [ "$prc" = 0 ] && grep -qE "^=+ $PASSN passed" run.last.log && { touch done; RC=0; }
 else
