@@ -350,6 +350,38 @@ TEST(MetalEnv, MgdDefaultFabricConfigResolvesAndReset) {
     impl.set_fabric_config(tt_fabric::FabricConfig::DISABLED);
 }
 
+// Disabling fabric drops the settings that came with the config. Before, the manager mode (and tensix, UDM, router
+// config) of the last fabric stayed, and fabric enabled for dispatch afterwards, or a later config that did not name
+// them, ran with them: e.g. FabricManagerMode::ENABLED, under which Metal launches no routers.
+TEST(MetalEnv, DisablingFabricResetsItsSettings) {
+    MetalEnv env({.mock_cluster_desc_path = experimental::get_mock_cluster_desc_name(tt::ARCH::WORMHOLE_B0, 2)});
+    MetalEnvImpl& impl = MetalEnvAccessor(env).impl();
+    tt_fabric::FabricRouterConfig router_config;
+    router_config.max_packet_payload_size_bytes = 2048;
+    impl.set_fabric_config(
+        tt_fabric::FabricConfig::FABRIC_1D,
+        tt_fabric::FabricReliabilityMode::RELAXED_SYSTEM_HEALTH_SETUP_MODE,
+        std::nullopt,
+        tt_fabric::FabricTensixConfig::MUX,
+        tt_fabric::FabricUDMMode::ENABLED,
+        tt_fabric::FabricManagerMode::ENABLED,
+        router_config);
+    EXPECT_EQ(impl.get_fabric_manager(), tt_fabric::FabricManagerMode::ENABLED);
+    EXPECT_EQ(impl.get_fabric_tensix_config(), tt_fabric::FabricTensixConfig::MUX);
+
+    impl.set_fabric_config(tt_fabric::FabricConfig::DISABLED);
+    EXPECT_EQ(impl.get_fabric_config(), tt_fabric::FabricConfig::DISABLED);
+    EXPECT_EQ(impl.get_fabric_manager(), tt_fabric::FabricManagerMode::DEFAULT);
+    EXPECT_EQ(impl.get_fabric_tensix_config(), tt_fabric::FabricTensixConfig::DISABLED);
+    EXPECT_EQ(impl.get_fabric_udm_mode(), tt_fabric::FabricUDMMode::DISABLED);
+    EXPECT_FALSE(impl.get_fabric_router_config().max_packet_payload_size_bytes.has_value());
+
+    impl.enable_fabric_for_dispatch();
+    EXPECT_EQ(impl.get_fabric_config(), tt_fabric::FabricConfig::FABRIC_1D);
+    EXPECT_EQ(impl.get_fabric_manager(), tt_fabric::FabricManagerMode::DEFAULT);
+    impl.set_fabric_config(tt_fabric::FabricConfig::DISABLED);
+}
+
 // --- System mesh tests ---
 
 TEST(MetalEnv, SystemMeshAccessibleOnMock) {

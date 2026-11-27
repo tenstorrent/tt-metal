@@ -445,6 +445,18 @@ bool MetalEnvImpl::set_fabric_config(
         }
 
         std::move(rollback).cancel();
+        // The settings that belong to a fabric config go with it: a later set_fabric_config() that does not name
+        // them, or enable_fabric_for_dispatch(), must not inherit the manager mode, tensix config, UDM mode or router
+        // config of an earlier fabric. While devices are still open their fabric teardown reads them; the DISABLED
+        // call it makes once they are closed (FabricFirmwareInitializer::post_teardown) resets them then.
+        const bool devices_still_open = MetalContext::instance_exists() && MetalContext::instance().device_manager() &&
+                                        !MetalContext::instance().device_manager()->get_all_active_devices().empty();
+        if (!devices_still_open) {
+            this->fabric_tensix_config_ = tt_fabric::FabricTensixConfig::DISABLED;
+            this->fabric_udm_mode_ = tt_fabric::FabricUDMMode::DISABLED;
+            this->fabric_manager_ = tt_fabric::FabricManagerMode::DEFAULT;
+            this->fabric_router_config_ = tt_fabric::FabricRouterConfig{};
+        }
         this->teardown_fabric_config();
         return false;
     }
