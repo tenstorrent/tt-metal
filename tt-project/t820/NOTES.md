@@ -1,6 +1,6 @@
 # t820: sparse_ring_sdpa at 10 s, redesign of the fixed part: design budget and verdict
 
-Run 3121, 2026-11-27 07:11-07:55 PST. Branch `ttp/t820-sparse-ring-sdpa-at-10-s-redesign-to-rem`, head 43c58ec30684
+Run 3121, 2026-11-27 07:11-07:50 PST. Branch `ttp/t820-sparse-ring-sdpa-at-10-s-redesign-to-rem`, head 43c58ec30684
 (#767's cut on origin/main ce7d111b5cdd). No code change, no build, no device job.
 
 **Verdict: stop (spec step 2). Neither option reaches 2 ms per call on the Sol tau 1.0 mask at 10 s with identical
@@ -107,6 +107,11 @@ What would be bigger needs a decision outside "identical output":
   (VBench and the user's side-by-side sheet, user msg #1143), not an op change. k_chunk 512: -4% on Sol, not bitwise.
 - Outside this op: the Sol pre-pass (about 1.3 ms per layer call, 62 ms per step) and the 852 ms of each sparse
   step that is not this op.
+
+Coordinator update 07:33 PST (user msg #1143): Sol is judged on all four models (10Eros-Max, HyperFlow, standard H3,
+LightX2V) by VBench and the user's side-by-side sheet, so the op's time counts on all four. LightX2V is a LoRA on
+the same transformer on ltx-rt (`models/tt_dit/experimental/lora/`), so its 10 s op shape is this one; it was not
+measured separately.
 
 ## ltx-rt state (correction to the spec's context)
 
