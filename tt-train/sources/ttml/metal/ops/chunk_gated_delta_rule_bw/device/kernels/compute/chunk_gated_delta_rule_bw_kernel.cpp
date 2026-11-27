@@ -9,7 +9,7 @@
 //
 // Three stages in one binary, selected by the runtime item counts:
 //   P : chunk_decay -> decay_mask(L) -> load Tinv -> chunk_prep_products
-//       (kcd, Q, P, U) -> intra_attn -> scan_seed (u, c)
+//       (kcd^T, Q, P, U) -> intra_attn -> scan_seed (u, c)
 //   S : state_reverse_step.  The state block stays resident in cb_sb across
 //       ALL chunk steps — it is never packed out to DRAM between steps.
 //   G : the five gradients dq, dk, dv, dg, dbeta, V-accumulated inside the
@@ -411,7 +411,7 @@ static __attribute__((noipa)) void p_copy(
 // actually writes (a Gamma tile is one tile of a Ct-tile column group).
 #define PCOPY(cbi, cbo, i0, n, front) p_copy(cbi, cbo, i0, n, 0, 1, front, n)
 #define PEXP(cbi, cbo, i0, n, front) p_copy(cbi, cbo, i0, n, 1, 1, front, n)
-#define PEXP1(cbi, cbo, i0, front, nblk) p_copy(cbi, cbo, i0, 1, 1, 1, front, nblk)
+#define PCOPY1(cbi, cbo, i0, front, nblk) p_copy(cbi, cbo, i0, 1, 0, 1, front, nblk)
 #define PZERO(cbo, n, front) p_copy(cb_const, cbo, CST_ZERO, n, 0, 0, front, n)
 
 static __attribute__((noipa)) void p_trb(
@@ -428,13 +428,18 @@ static __attribute__((noipa)) void egress_f32(uint32_t cbi, uint32_t i0, uint32_
     COPY_BLK(cbi, cb_egr, i0, 0, n);
     cb_push_back(cb_egr, MAXBLK);
 }
-// The prep vector block: the g column at (cbg, g0), then three column slots of
-// cb_veca, gathered into one egress block in ST_VEC order.
+static __attribute__((noipa)) void egress_tr(uint32_t cbi, uint32_t i0, uint32_t Rt, uint32_t Nt) {
+    cb_reserve_back(cb_egr, MAXBLK);
+    tr_blk(cbi, cb_egr, i0, 0, Rt, Nt);
+    cb_push_back(cb_egr, MAXBLK);
+}
+// The prep vector block: the g column at (cbg, g0), then beta, Gamma = exp(dc1)
+// and w out of cb_veca, gathered into one egress block in ST_VEC order.
 static __attribute__((noipa)) void egress_vec4(uint32_t cbg, uint32_t g0) {
     cb_reserve_back(cb_egr, MAXBLK);
     COPY_BLK(cbg, cb_egr, g0, 0, Ct);
     COPY_BLK(cb_veca, cb_egr, VA_BETA, Ct, Ct);
-    COPY_BLK(cb_veca, cb_egr, VA_DC1, 2 * Ct, Ct);
+    EXP_BLK(cb_veca, cb_egr, VA_DC1, 2 * Ct, Ct);
     COPY_BLK(cb_veca, cb_egr, VA_W, 3 * Ct, Ct);
     cb_push_back(cb_egr, MAXBLK);
 }
@@ -538,9 +543,10 @@ void kernel_main() {
         p_tr(cb_cc, cb_ce, 0, Ct, Ct, CtCt);
 
         // ---- store_prep_block ------------------------------------------
-        egress_f32(cb_kd, 0, CtKt);  // kcd
-        egress_f32(cb_kb, 0, CtKt);  // P
-        egress_vec4(cb_vecc, 0);     // g, beta, dc1, w
+        // kcd^T and Gamma depend only on the item: stage them once here, not on every scan step.
+        egress_tr(cb_kd, 0, Ct, Kt);  // kcd^T
+        egress_f32(cb_kb, 0, CtKt);   // P
+        egress_vec4(cb_vecc, 0);      // g, beta, Gamma, w
         cb_pop_front(cb_vecc, 2 * Ct);
 
         // ---- scan_seed_block, per V block ------------------------------
@@ -589,26 +595,22 @@ void kernel_main() {
             for (uint32_t i = 0; i < NC; ++i) {
                 constexpr uint32_t L_P = 0;
                 constexpr uint32_t L_U = CtKt;
-                constexpr uint32_t L_KCD = CtKt + CtVb;
+                constexpr uint32_t L_KCDT = CtKt + CtVb;
                 constexpr uint32_t L_C = 2 * CtKt + CtVb;
-                constexpr uint32_t L_DC1 = 2 * CtKt + CtVb + KtVb;
+                constexpr uint32_t L_GAMMA = 2 * CtKt + CtVb + KtVb;
                 cb_wait_front(cb_load_vb, LVB);
-                egress_f32(cb_sb, 0, KtVb);                 // dS_{i+1}
-                PEXP1(cb_load_vb, cb_vecc, L_DC1, Ct, Ct);  // Gamma tile
+                egress_f32(cb_sb, 0, KtVb);  // dS_{i+1}
                 mm(cb_load_vb, cb_sb, cb_va, L_P, 0, Ct, Kt, Vb);
                 PADD(cb_load_vb, cb_va, cb_vb, L_U, 0, CtVb, CtVb);  // dv_new
                 egress_f32(cb_vb, 0, CtVb);
-                p_tr(cb_load_vb, cb_ktr, L_KCD, Ct, Kt, CtKt);  // kcd^T
-                mm(cb_ktr, cb_vb, cb_sa, 0, 0, Kt, Ct, Vb);
-                p_mbc(cb_sb, cb_vecc, cb_sb, 0, 0, Kt, Vb, 0, 0);
+                mm(cb_load_vb, cb_vb, cb_sa, L_KCDT, 0, Kt, Ct, Vb);
+                p_mbc(cb_sb, cb_load_vb, cb_sb, 0, L_GAMMA, Kt, Vb, 0, 0);
                 PADD(cb_sb, cb_load_vb, cb_sb, 0, L_C, KtVb, 0);
                 PSUB(cb_sb, cb_sa, cb_sb, 0, 0, KtVb, 0);
 
                 cb_pop_front(cb_va, CtVb);
                 cb_pop_front(cb_vb, CtVb);
                 cb_pop_front(cb_sa, KtVb);
-                cb_pop_front(cb_ktr, CtKt);
-                cb_pop_front(cb_vecc, Ct);
                 cb_pop_front(cb_load_vb, LVB);
             }
 
@@ -626,7 +628,7 @@ void kernel_main() {
         constexpr uint32_t I_TINV = 0;
         constexpr uint32_t I_G = CtCt;
         constexpr uint32_t I_BETA = CtCt + Ct;
-        constexpr uint32_t I_DC1 = CtCt + 2 * Ct;
+        constexpr uint32_t I_GAMMA = CtCt + 2 * Ct;
         constexpr uint32_t I_W = CtCt + 3 * Ct;
         cb_wait_front(cb_qin, CtKt);
         cb_wait_front(cb_kin, CtKt);
@@ -637,7 +639,7 @@ void kernel_main() {
         PEXP(cb_veca, cb_veca, VA_DECAY, Ct, 2 * Ct);
         PCOPY(cb_load_item, cb_veca, I_W, Ct, 3 * Ct);  // w, carried in the scratch
         PCOPY(cb_load_item, cb_veca, I_BETA, Ct, 4 * Ct);
-        PCOPY(cb_load_item, cb_veca, I_DC1, Ct, 5 * Ct);
+        PCOPY(cb_load_item, cb_veca, I_GAMMA, Ct, 5 * Ct);
 
         build_L(cb_load_item, I_G);
 
@@ -805,7 +807,7 @@ void kernel_main() {
         PMMB(cb_sa, cb_colones, cb_vecc, 0, 0, 1, Kt, 1, Ct, Ct);  // dGamma (element [0,0] only)
         cb_pop_front(cb_sa, KtVb);
         cb_pop_front(cb_sb, Kt);
-        PEXP1(cb_veca, cb_vecb, VA_DC1, 7 * Ct, Ct);  // vecb[7] = Gamma
+        PCOPY1(cb_veca, cb_vecb, VA_DC1, 7 * Ct, Ct);  // vecb[7] = Gamma
         cb_reserve_back(cb_vecc, Ct);
         MUL_BLK(cb_vecc, cb_vecb, cb_vecc, 0, VB_GAMMA, 0, 1);
         // Only tile 0 carries the scalar; the rest of the Ct-tile column must be

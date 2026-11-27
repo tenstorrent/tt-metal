@@ -205,7 +205,7 @@ void kernel_main() {
     for (uint32_t p = 0; p < num_items; ++p) {
         const uint32_t wi = item_start + p;
 
-        drain_flat(sc_acc, SC_KCD + wi * ST_KCD, CtKt);
+        drain_flat(sc_acc, SC_KCDT + wi * ST_KCDT, CtKt);
         drain_flat(sc_acc, SC_P + wi * ST_P, CtKt);
         drain_flat(sc_acc, SC_VEC + wi * ST_VEC, 4 * Ct);
 
