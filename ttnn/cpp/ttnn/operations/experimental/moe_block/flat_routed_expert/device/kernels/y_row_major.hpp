@@ -149,6 +149,9 @@ struct RowMajorYWriter {
     // matmul's unpacker.
     static constexpr uint8_t y_vc = 2;
     static constexpr uint8_t y_noc = noc_index;  // the y writes' NoC: this RISC's
+    // (MEASUREMENT zz::y_cmd_buf: the y writes on the RISC's second write command buffer, not the one its other
+    // writes - the down BRISC's h chain - use)
+    static constexpr uint32_t y_cmd_buf = zz::y_cmd_buf != 0 ? write_reg_cmd_buf : write_cmd_buf;
     static_assert(in_flight >= 1 && first_trid + in_flight <= 16);
 
     decltype(TensorAccessor(flat_acc::y, 0u, 0u)) y;
@@ -248,7 +251,7 @@ struct RowMajorYWriter {
                     y.get_noc_addr(first_row + row, column_offset, y_noc),
                     segment_bytes,
                     trid,
-                    write_cmd_buf,
+                    y_cmd_buf,
                     y_noc,
                     y_vc);
             }
@@ -271,7 +274,7 @@ struct RowMajorYWriter {
         // (the write command buffer drained first: a transaction id's outstanding count only covers requests the NIU
         // has taken - the last row's writes can still sit in the command buffer and the id read "done" before they
         // land, publishing a landed count (or freeing pages) for a row the combine would then read partly written)
-        while (!noc_cmd_buf_ready(y_noc, write_cmd_buf)) {
+        while (!noc_cmd_buf_ready(y_noc, y_cmd_buf)) {
         }
         if constexpr (hands_off) {
             const uint32_t unit = handoff.units_retired % in_flight;
@@ -435,7 +438,7 @@ private:
                 get_noc_addr(state.dest_x[d], state.dest_y[d], slot + column_offset, y_noc),
                 segment_bytes,
                 trid,
-                write_cmd_buf,
+                y_cmd_buf,
                 y_noc,
                 y_vc);
             if (writes_trailer(row) && (zz::iso & 4096) == 0) {  // its trailer, staged above (ISO 4096: not written)
@@ -444,7 +447,7 @@ private:
                     get_noc_addr(state.dest_x[d], state.dest_y[d], slot + hidden_tiles * 64, y_noc),
                     fmt::kTrailerBytes,
                     trid,
-                    write_cmd_buf,
+                    y_cmd_buf,
                     y_noc,
                     y_vc);
             }

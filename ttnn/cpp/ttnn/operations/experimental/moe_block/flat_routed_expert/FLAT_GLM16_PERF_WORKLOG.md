@@ -611,3 +611,15 @@ h NOC1; swapped: NOC1 / NOC0), and stalls the chain when it shares it (BRISC: bo
 (the grid's free cores) sit in the down cores' columns, along the chains. In dedicated NoC mode a RISC has one NoC, so
 the hand-off stays with the RISC that does not drive the h chain; a BRISC hand-off would need it to issue on the other
 NoC (dynamic NoC mode). Kept as a measurement switch.
+
+Why the BRISC hand-off is slow (16 experts M 320, 8 pseudo ports, us): full 1527.3; the protocol alone, no row data
+and no trailers (ISO 512) 1076.6 (the NCRISC hand-off: 1067.1); the rows without the trailers (ISO 4096) 1267.9;
+the hand-off writes on the BRISC's second write command buffer (FLAT_Y_CMDBUF=1, write_reg_cmd_buf) 1571.2. So the
+grants, landed counts and reports on the BRISC cost nothing; its hand-off DATA writes stall it, more the more packets
+(the 32-byte trailers +260 us), and a separate command buffer does not help. In ttsim's NoC model terms: incast - the
+32 writers send a row tile's rows together, every port gets 32 packets a row in step (ejection 1 flit / cycle; ~11%
+on average, bursts far above), the backlog reaches the senders' NIUs (4 packets a VC, requests accepted in issue order
+across the command buffers) - and the BRISC's h-chain writes wait behind its stuck hand-off writes: the down chain
+stalls. From the NCRISC the same backlog delays only the down weight reads (deeply buffered).
+(2026-11-27: the host now shows both p150b boards; auto-discovery falls back to a 1x1 mesh and the device open fails
+on chip 0 - the runs use TT_VISIBLE_DEVICES=0.)
