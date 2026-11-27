@@ -74,7 +74,7 @@ for h in range(H):
                 kk = k[:, s:s + w]; pairs = kk.sum(); mem = (kk.sum(1) > 0).sum()
                 t = SYNC + TAB + MEM * mem + PAIR * pairs if pairs else POP * kk.shape[1]
                 if CAPG and pairs:
-                    more = max(0, -(-mem // CAPG) - max(1, -(-pairs // (4 * CAPG * w))))
+                    more = -(-mem // CAPG) - -(-pairs // (4 * CAPG * w))  # never negative: pairs <= 4 * w * mem
                     t += more * (SYNC + TAB); added[0] += more; added[1] += 1
                 if two:
                     kk2 = ok[:, s:s + w]; p2 = kk2.sum()
@@ -85,7 +85,7 @@ for h in range(H):
         ptr = {c: 0 for c in members}; clock = {c: 0.0 for c in members}; tp = 0.0
         for j in range(n):
             credit = max(done[c][j - B] for c in members) if j >= B else 0.0
-            arrive = max(0.0, GATE * -(-(idx[j] * 4 // nb) // 2) / 4 - T0) if GATE and p == 0 else 0.0
+            arrive = max(0.0, GATE * -(-((idx[j] * 4 + 3) // nb) // 2) / 4 - T0) if GATE and p == 0 else 0.0
             tp = max(tp, credit, arrive) + P_US; Pt[j] = tp
             for c in members:
                 while ptr[c] < len(steps[c]) and steps[c][ptr[c]][0] <= j:

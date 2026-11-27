@@ -10,7 +10,7 @@ print(f"MEM_MAP_END {end}  CB base {base}  misc fixed {misc}")
 SCR = 2 * 2 * 2048  # cb_max_scratch + cb_exp_max_diff, Sq_chunk_t tiles each per member of a step, both alive from S2b to S4
 def row(label, usable, slot, pages, g, pairs, more=0):
     """One layout: the units that fit and what 20 are short by, with the step scratch outside the slot sized (a) for
-    the most members step_groups packs today (until kQkCap = g x 16 x pieces tiles are full; the narrowest member is
+    the most members res_run_groups packs today (until kQkCap = g x 16 x pieces tiles are full; the narrowest member is
     one K block, Sq_chunk_t x 2 = 4 tiles) and (b) for g members, which needs the kernel to cap a step at g members."""
     fixed = pages * 69632 + g * 32768 * (2 if pairs else 1) + misc + more
     out = f"  {label}: {pages} K/V pages, group {g}{' pair steps' if pairs else ''}: fixed {fixed} + scratch;"

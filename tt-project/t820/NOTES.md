@@ -31,7 +31,7 @@ L1 budget (`l1budget820.py`; Blackhole L1 1,536 KB, CB base 112,576, H3 opens th
 
 The step scratch: the kernel keeps two scratch buffers per member of a step alive from S2b to S4 (`cb_max_scratch`
 and `cb_exp_max_diff`, 2 tiles of 2,048 B each: 8,192 B per member). Today they sit in each unit's slot. Shared, they
-must hold every member of the largest step, and a step is not capped at g members: `step_groups`
+must hold every member of the largest step, and a step is not capped at g members: `res_run_groups`
 (`sparse_ring_streaming.hpp:107`) packs members until kQkCap tiles are full, and a member can be as narrow as 4
 tiles, so a step holds up to g x 4 members (g x 8 with pair steps), in the end every resident unit. The table gives
 both sizes: as the kernel packs steps today, and with steps capped at g members, which is a kernel change that adds
@@ -55,8 +55,9 @@ Per-unit state today: Q 16,384 + output Float32 32,768 + row sum Float32 8,192 +
 Float32 state stays (identical output). Whole grid: the state of 2100 units is 129.0 MB of the 153.0 MB of L1 on 110
 cores, which leaves 217,710 B per core for K/V, work, scratch and small buffers; pair steps need 611,348.
 
-Does any one-pass layout fit? As the kernel packs steps today: none at l1_small 65,536 (sharing the scratch saves
-nothing once every unit can be a member of one step). With two kernel changes that do not exist (packed state, and
+Does any one-pass layout fit? As the kernel packs steps today: none at l1_small 65,536 (with group 4 and pair steps
+sharing the scratch saves nothing, since every unit can be a member of one step; with smaller groups it saves up to
+98,304 B, not enough). With two kernel changes that do not exist (packed state, and
 steps capped at 2 members) one fits: 2 pages, pair steps, group 2, 33,836 B spare. The model puts it at 10.85 ms of
 pass time against today's 6.81: slower. With l1_small 0 (H3 opens the mesh with 65,536) the 1-page single-step
 layout also fits, as packed today, with 21,548 B spare: 10.29 ms, slower.
@@ -72,8 +73,8 @@ under the device, so compare rows, not absolute values):
 | 1 pass, pair steps, 2 pages (packed state: 80,852 B short) | 8.27 | slower |
 | 1 pass, pair steps, 3 pages | 7.22 | slower |
 | 1 pass, pair steps, 4 pages (613,332 B short) | 5.68 | -1.13, with 0.85 fixed = about 2.0 ms saved |
-| 2 passes, single steps, 2 pages | 4.39 + 4.57 = 8.96 | pair steps are worth 2.2 ms |
-| 2 passes, pair steps, 2 pages | 5.56 + 5.77 = 11.33 | the 4-page buffer is worth 4.5 ms |
+| 2 passes, single steps, 2 pages | 4.39 + 4.57 = 8.96 | pair steps on the 4-page buffer are worth 2.2 ms together |
+| 2 passes, pair steps, 2 pages | 5.56 + 5.77 = 11.33 | with pair steps the 4-page buffer is worth 4.5 ms; on 2 pages pair steps lose to single steps |
 
 The same layouts with steps capped at g members (`cap820.sh`; each kernel step the cap adds is counted at one sync
 and one table, 4.7 us):
@@ -87,6 +88,9 @@ and one table, 4.7 us):
 | 1 pass, pair steps, 4 pages, 4 members (482,260 B short) | 6.81 | 5.68 | 1.67 |
 | today's 2 passes, 4 members | 3.84 + 4.04 = 7.88 | 6.81 | 0.76 |
 
+The model charges one kernel step per stream step when there is no cap, so for the group 1 and 2 layouts it leaves
+out the steps today's packing by tiles would itself add: those rows, capped or not, read faster than they would run.
+
 So the cap costs more than the second pass does: the layout these notes first called nearest (single steps, 2 pages) is
 2.7 ms slower than today with it, and still 130,004 B short.
 
@@ -94,16 +98,17 @@ Other ways to one pass:
 - Slot reuse inside a pass: units alive at once per core (first to last kept piece) are 17 to 20 of 19-20, mean 19.1.
   Nothing to reuse.
 - Idle cores: the SDPA grid is 11 x 10; the 12th column is the gather's. H3 uses 2 links, so the gather takes 4 cores
-  plus one balance core: 5 idle per device. 115 cores still means 19 units on 30 cores; a 2-page layout
-  holds 17 (18 with group 1), and 19 fit only on a 1-page buffer with single steps, which the model puts at 10.29 ms
-  of pass time (`one820.sh`), 3.5 ms slower than today.
+  plus one balance core: 5 idle per device. 115 cores still means 19 units on 30 cores; with the 61,440 B slot a
+  2-page layout holds 17 (18 with group 1), and 19 fit only on a 1-page buffer with single steps, which the model
+  puts at 10.29 ms of pass time (`one820.sh`), 3.5 ms slower than today. Packed state with the 2-member step cap
+  holds 20 on 2 pages without the idle cores, at 10.85 ms.
 - K/V kept on core between passes: one head's K/V is 20.9 MB against 1.39 MB of L1 per core. A free K/V source in
   pass 2 is worth at most about 0.4 ms (half of the 0.8 ms stream bound).
 - Wider steps (4 pieces, 8 pages): -1.29 ms in the model, needs 557 KB of K/V pages and 524 KB of work buffers:
   no L1 at 10 s. 3 passes with steps 3 wide: 7.23 plus another pass's fixed work: worse.
 
-Result: does not fit. The layouts that come near fitting give up pair steps or the 4-page buffer, and each of those is
-worth more than the second pass costs; the one that fits also needs the step cap, which costs more again. With free
+Result: does not fit. The layouts that come near fitting give up pair steps on the 4-page buffer, which are worth
+more (2.2 ms together) than the second pass costs; the one that fits also needs the step cap, which costs more again. With free
 L1 the best case is about 2.0 ms, under half the 4.2 ms goal.
 
 ## Option (ii): attention starts while the gather still delivers
@@ -115,12 +120,12 @@ the ring hands it over. Model with the gather's schedule (3.9 ms, shard i of the
 |---|---|
 | no gate (all K/V present when pass 1 starts at 1.19 ms) | 3.33 |
 | gate, pass 1 starts at 1.19 ms as today | 3.33 (+0.00) |
-| gate, pass 1 starts at 0.48 ms | 3.78 (+0.45) |
+| gate, pass 1 starts at 0.48 ms | 3.80 (+0.47) |
 
 Result: removing the gate entirely is worth 0.00 ms on Sol tau 1.0 as the op starts today. (The earlier 0.10 ms came
 from the model laying the K shards out as own, +1, +2, ...; the op streams own, +1, -1, +2, ...
 (`kernels/ring_id_sequencer.hpp`), so the near shards come first and are there in time.) A shorter pre-pass gains
-part of its time: starting 0.71 ms earlier ends pass 1 0.26 ms earlier, because the far shards have not arrived.
+part of its time: starting 0.71 ms earlier ends pass 1 0.24 ms earlier, because the far shards have not arrived.
 The 3.9 ms gate binds only on near-empty masks.
 
 No NoC budget and no L1 budget were written for option (ii): there is no layout to budget. The op already takes each
@@ -133,8 +138,8 @@ shard as the gather hands it over, the gate costs 0.00 ms on this mask, and ever
 output. Where a Sol tau 1.0 call at 10 s goes (cost model, about 11.9 ms): kept-block math 3.3-3.4, per-unit step
 overhead 3.0, step syncs and tables 1.4-2.2, pre-pass and plan 1.6, waits 1.2, pooled part and tail 0.9.
 Identical-output levers left, all from #767's table: unit tables built during the wait (at most 0.8 ms), pipelined
-producer (0.3), plan earlier and cheaper pre-pass (0.4 + 0.7 on paper, about 0.3 with the gather gate in the way).
-Together about 1.4 ms at their upper bounds: under the 2 ms minimum.
+producer (0.3), plan earlier and cheaper pre-pass (0.4 + 0.7 on paper, about 0.2 with the gather gate in the way).
+Together about 1.3 ms at their upper bounds: under the 2 ms minimum.
 
 Grouping of the kept blocks (user msg #971: "maybe group data better into 32x32 tiles"), same density 0.208, today's
 op, model pass time per call (`group820.sh`): scattered at random 7.34, Sol's own mask 6.81, every Q block's kept
