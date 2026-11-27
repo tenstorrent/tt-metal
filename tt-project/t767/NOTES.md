@@ -454,3 +454,9 @@ largest part and A/B it the same way (kernel-only arms need no rebuild: add them
   member-step (steps of 16 K blocks or K compacted per unit): model -16% at rand0.2, less on Sol masks;
   (4) small ones measured or modelled before: k_chunk 512 (-10% rand0.2, -4% Sol, not bitwise), pipelined
   producer (2.5%), 8-page K/V buffer (4%), member tables during the pack wait.
+- 03:50 PST: took the units that repeat finished rounds out of the queued exabox run (remote `job.env`, read at each
+  job's start; the old one is `job.env.orig`): now `ab10.1 ab6.1 ns:s2nc ns:s2f nf:s2nc` (ab10.2, ab6.2, p10, p6
+  dropped). 2-3 ten-minute jobs are left instead of 6-7.
+- Hand-off tool: `mkresult767.py waiting <epoch>` / `mkresult767.py final <six.txt> <nightly.txt> [nightly_ok]` writes
+  result.json (10 s table, chat message, tried list, the two follow-up specs). The final wake only fills in the 6 s
+  table and the nightly counts from `/home/smarton/fasth3/data/t767/report767.txt`.
