@@ -14,7 +14,8 @@ deadline is run again from its start by the next job (its rows carry the Slurm j
 the job whose rows count).
 Per arm: warm-ups at seed 0 (kind "cold" for the process's first gen, else "warm"), up to T832_MAX_WARM, until
 two walls in a row agree within 3%, at T832_WARM_FORWARDS forwards when set (the trace is one forward, so a short
-schedule warms a 49-forward model at a fraction of the cost; k is scaled to it), then T832_REPS timed gens of
+schedule warms a 49-forward model at a fraction of the cost; k is scaled to it; then one untimed gen of the
+full schedule unless T832_FULL_WARM=0), then T832_REPS timed gens of
 the first seed in T832_SEEDS and one timed gen of each further seed. Each gen is a line of results.jsonl: wall
 time (the pipeline call: text encode, denoise, audio, decode; no export), the pipeline's sections, the end of
 every denoise step counted from the start of the denoising section, and the pipeline's own "denoise breakdown",
@@ -82,6 +83,7 @@ SEEDS = [int(s) for s in os.environ.get("T832_SEEDS", "0").split(",")]
 REPS = int(os.environ.get("T832_REPS", "3"))
 MAX_WARM = int(os.environ.get("T832_MAX_WARM", "4"))
 WARM_FORWARDS = int(os.environ.get("T832_WARM_FORWARDS", "0"))  # 0: warm at the arm's own forwards
+FULL_WARM = os.environ.get("T832_FULL_WARM", "1") == "1"  # 0: no untimed full-schedule gen after short warm-ups
 DEADLINE = float(os.environ["T832_DEADLINE"])  # epoch: no gen but the first starts that would run past it
 PROMPT = (
     "A red fox trots across a snowy meadow at sunrise toward the camera, breath steaming, pine forest behind, "
@@ -181,7 +183,7 @@ def test_t832(mesh_device):
     )
     env = {key: v for key, v in os.environ.items() if key.startswith("H3_SOL_")}
     job = os.environ.get("SLURM_JOB_ID", "")
-    est = [0.0]  # the first gen always starts
+    est = [0.0, 1]  # wall of the last gen that compiled nothing and its forwards; the first gen always starts
     first = [True]
 
     def write(rec):
@@ -191,14 +193,19 @@ def test_t832(mesh_device):
             f.write(json.dumps(rec) + "\n")
 
     def run(kind, group, rep, forwards, seed, k, scale, keep=False):
-        if time.time() + est[0] + 10 > DEADLINE:
+        need = est[0] * max(1.0, forwards / est[1])  # a 49-forward gen after 4-forward warm-ups: scaled up
+        if time.time() + need + 10 > DEADLINE:
             raise _OutOfTime(
-                f"{kind} f{forwards} k{k} {scale} s{seed}: {DEADLINE - time.time():.0f} s left, needs {est[0]:.0f} s"
+                f"{kind} f{forwards} k{k} {scale} s{seed}: {DEADLINE - time.time():.0f} s left, needs {need:.0f} s"
             )
         if first[0]:
             kind, first[0] = "cold", False
         out, rec = _gen(pipeline, seed, forwards, k, scale)
-        est[0] = rec["wall_s"]
+        # a gen that filled the program cache says nothing of the next one (job 241525: a 680 s cold gen, then
+        # "575 s left, needs 680 s" with 14 minutes unused): keep the last estimate from a gen with no misses
+        compiled = sum((rec["cache_misses"] or {}).values()) > 0
+        if not compiled:
+            est[0], est[1] = rec["wall_s"], forwards
         if keep:
             t0 = time.perf_counter()
             tag = f"t2v_fox_f{forwards}_k{k}{'s' + scale.replace('/', '') if k and scale else ''}_s{seed}"
@@ -211,7 +218,7 @@ def test_t832(mesh_device):
             np.save(OUT / f"{tag}.audio.npy", torch.as_tensor(out.audio[0]).float().cpu().numpy())
             rec["sampling_rate"] = int(out.sampling_rate)
             rec["export_s"] = round(time.perf_counter() - t0, 3)
-            est[0] += rec["export_s"]
+            est[0] += 0.0 if compiled else rec["export_s"]
         rec.update(kind=kind, group=group, rep=rep, forwards=forwards, seed=seed, k=k, scale=scale if k else "")
         write(rec)
         logger.info(f"t832 gen {json.dumps(rec)}")
@@ -228,7 +235,7 @@ def test_t832(mesh_device):
                     if prev is not None and abs(wall - prev) <= 0.03 * prev:
                         break
                     prev = wall
-                if wf != forwards:  # one gen of the full schedule, untimed: its step count is new to the scheduler
+                if wf != forwards and FULL_WARM:  # one untimed gen of the full schedule (a new step count)
                     run("warm", group, 0, forwards, SEEDS[0], k, scale)
                 for rep in range(REPS):
                     run("timed", group, rep, forwards, SEEDS[0], k, scale, keep=rep == 0)

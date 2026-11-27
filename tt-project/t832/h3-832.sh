@@ -7,7 +7,7 @@
 #   T832_FRAMES  243 = 10 s, 158 = 6 s
 #   T832_ARM     dense | sol (H3_SOL_ATTN=1 at full resolution; the low-res stage is always dense)
 #   T832_BLOCKS  "4:0,4:2@2/3+8:0,8:2@2/3" (groups of forwards:k[@scale]), T832_REPS (3), T832_SEEDS ("0"),
-#   T832_WARM_FORWARDS (0), T832_MAX_WARM (4)
+#   T832_WARM_FORWARDS (0), T832_FULL_WARM (1), T832_MAX_WARM (4)
 # Results live in $F/t832/<model>_f<frames>_<arm> (kept across jobs, so a repeat resumes at the first group not
 # finished) and are hard-linked into the run folder's out/ for `submit.sh fetch`.
 # Exit 0: every group timed; 75: out of time with progress kept (new gens, new kernels or newly converted
@@ -30,6 +30,9 @@ case $T832_MODEL in
     for e in $F/dit_cache/eros/minimax-h3/*; do
       case $(basename $e) in comfy_pruned*|transformer*) ;; *) [ -e $TT_DIT_CACHE_DIR/minimax-h3/$(basename $e) ] || ln -s $e $TT_DIT_CACHE_DIR/minimax-h3/;; esac
     done
+    n=$(ls $MINIMAX_H3_MODEL_PATH/transformer/diffusion_pytorch_model-*-of-00014.safetensors.ok 2>/dev/null | wc -l)
+    [ "$n" = 14 ] && [ -r $MINIMAX_H3_MODEL_PATH/transformer/diffusion_pytorch_model.safetensors.index.json ] ||
+      { echo "[t832] the base transformer is not staged ($n of 14 checked shards in $MINIMAX_H3_MODEL_PATH/transformer): stage-base.sh"; exit 3; }
     if [ $T832_MODEL != base ]; then
       ls $T832_LORA/*.safetensors > /dev/null 2>&1 || { echo "[t832] no LoRA files in $T832_LORA"; exit 3; }
     fi;;
