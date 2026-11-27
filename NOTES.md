@@ -58,7 +58,7 @@ buffers, 8 forwards (`num_inference_steps=9`). Rows per device: 10 s t2v 9216, 1
 
 ## Next steps, #769
 
-1. When `a.done` and `b.done` exist: `python tt-project/t769/pick769.py /home/smarton/fasth3/data/t769/sweep_b5664`
+1. When `tt-project/t769/wait769.sh` passes (the four decision arms are complete, or both chains ended): `python tt-project/t769/pick769.py /home/smarton/fasth3/data/t769/sweep_b5664`
    for the 6112 rows (decision 3 above). `cat tt-project/t769/{a,b}.results` for failed lines.
 2. `python tt-project/t769/sum769.py base balanced ffup qkv`: stage 1 is kept when the 10 s saving is at least
    38 ms/step (else S1 = accurate and the two LoFi arms are redone on accurate); a LoFi family is kept at 38 ms/step
@@ -66,11 +66,12 @@ buffers, 8 forwards (`num_inference_steps=9`). Rows per device: 10 s t2v 9216, 1
 3. Chain D (`d.plan`, same launch as B with name `chain769d`): `lofi10 bb1130 arm lofi 243 quality <S1> <ff> <qkv>`,
    `lofi6 bb1130 arm lofi 158 speed <S1> <ff> <qkv>`, `lofidiag bb1130 diag lofi 243 <S1> <ff> <qkv>`, and the rail
    arm `rail10 bb1130 arm lofirail 243 quality <S1> <ff> <qkv> 2,3` (22:35 PST amendment).
-4. Quality by #707's method on the saved mp4s (base, balanced, lofi, lofirail; ex1/ex2 x t2v/fl2v x seeds 0-4):
-   `vb769.sh` is still to write (VBench env `~/fasth3/data/t707/vbench_env`, `tt-project/t444/vb444.py <mp4>
-   <arm>_<tag>`, 6 at a time, nice 19; `vbsum707.py`'s rule: worse when the gap is over the baseline's seed sd and
-   over 2 x the gap's se). Start it detached on base and balanced as soon as both exist. Stills:
-   `ffmpeg -loglevel error -y -ss 3 -i <mp4> -frames:v 1 <png>`.
+4. Quality by #707's method on the saved mp4s (ex1/ex2 x t2v/fl2v x seeds 0-4): `tt-project/t769/vb769.sh <base
+   arm> <arm>...` (VBench env and weights of `data/t707`, results in `data/t769/vb/`, then `vbsum769.py` prints each
+   arm against the base by `vbsum707.py`'s rule; checked: it reproduces #707's table from #707's logs). `vb769ab`
+   is detached from run 2957 with `T769_VB_WAIT=1`: it starts on base and balanced once both quality sets are
+   complete (about 3 h for 40 clips). For chain D: `T769_VB_WAIT=1 vb769.sh base lofi lofirail`, detached.
+   Stills: `ffmpeg -loglevel error -y -ss 3 -i <mp4> -frames:v 1 <png>`.
 5. Delivery: stage 1 is `b113066194dd`; stage 2 needs one commit making the passing families the 10Eros default on
    Blackhole (the fidelity flags restore HiFi2). Then the two tables, the cross-chip matmul time left per op from
    the diag, the landing spec and the draft-PR spec. Before `done`: new tests on the base, `ttp checks`,
