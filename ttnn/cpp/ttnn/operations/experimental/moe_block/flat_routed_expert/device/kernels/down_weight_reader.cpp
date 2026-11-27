@@ -154,8 +154,10 @@ void kernel_main() {
                 zz_bank_bytes[pos_bank[expert_block(block + i) % banks]] += block_bytes >> 8;
             }
         }
-        while (!ncrisc_noc_reads_flushed(noc_index)) {
-            poll_y();
+        if constexpr (noc_mode != DM_DYNAMIC_NOC) {  // (dynamic NoC mode: no such counter; the barrier below)
+            while (!ncrisc_noc_reads_flushed(noc_index)) {
+                poll_y();
+            }
         }
         noc_async_read_barrier();
         zz::hist.add(count * block_bytes);

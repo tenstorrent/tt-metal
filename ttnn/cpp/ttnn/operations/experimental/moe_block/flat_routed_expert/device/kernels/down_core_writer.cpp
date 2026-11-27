@@ -305,6 +305,10 @@ void kernel_main() {
     // 0) would otherwise carry this kernel's last ID and their barriers / flush checks hang (watcher: "write-capable
     // NOC packet tags must be zero")
     noc_async_write_set_trid(0);
+    if constexpr (y_here && zz::y_noc0 != 0) {  // (the y writes' NoC too: its tag back to 0, everything retired)
+        noc_async_write_set_trid(0, 0);
+        noc_async_full_barrier(0);
+    }
     zz::hist_y.emit();
     // leave no NoC transaction in flight (reads, writes, atomics, posted writes): the next program starts clean
     noc_async_full_barrier();

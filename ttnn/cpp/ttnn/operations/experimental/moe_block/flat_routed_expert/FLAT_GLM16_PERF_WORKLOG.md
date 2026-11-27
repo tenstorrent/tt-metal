@@ -631,3 +631,14 @@ BRISC 1655.4 / 2476.3 / 7126.8. (A first version scanning the unit 8 times with 
 time, not NoC.) No gain: the incast explanation above does not hold. What remains: the BRISC hand-off's data writes
 and the h chain share the BRISC's NoC (both NOC1, or both NOC0 swapped), the NCRISC's do not - NIU issue order or the
 down columns' links, which dedicated NoC mode cannot separate (a RISC has one NoC).
+
+Dynamic NoC mode (FLAT_Y_NOC0=1 with FLAT_Y_BRISC=1: both down DM kernels DM_DYNAMIC_NOC - every DM kernel of a core
+must agree; the BRISC's y writes on NOC0, its h chain on NOC1; the weight reader's direct ncrisc_noc_reads_flushed loop
+skipped in dynamic mode, its read barrier stays). Works: accuracy 6/6 GLM 4x4 (FLAT_YRM, PCC 0.99839-0.99841), DRAM
+row-major y M 320 1139.8 us. The hand-off from the BRISC on NOC0 (us, 8 pseudo ports): 16 experts M 320 1915.5 /
+M 480 2771.8, 64 experts M 320 7549.7 / M 480 11193.9 (NCRISC: 1069.5 / 1455.5 / 3977.2 / 5427.2) - worse than on NOC1:
+not the h chain's links either.
+BRISC hand-off (NOC1) by port count, M 320: 2 ports 1399.1, 4 1474.6, 8 1527-1564 (NCRISC: 2 ports 1347.0, 8 ~1068);
+ports not reading their slots (FLAT_PSEUDO_SEND=0) 1583.1. The BRISC's cost grows with the destinations it serves:
+per unit and destination work on the BRISC (the landed atomics, the per-destination state), delaying its
+latency-critical h-chain loop - not NoC bandwidth, not port capacity. The hand-off stays on the NCRISC.

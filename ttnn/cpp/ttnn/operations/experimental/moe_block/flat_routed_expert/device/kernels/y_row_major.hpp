@@ -148,7 +148,7 @@ struct RowMajorYWriter {
     // requests share; a y write queued behind them there stalls this core's NIU, and through its L1 reads the down
     // matmul's unpacker.
     static constexpr uint8_t y_vc = 2;
-    static constexpr uint8_t y_noc = noc_index;  // the y writes' NoC: this RISC's
+    static constexpr uint8_t y_noc = zz::y_noc0 != 0 ? 0 : noc_index;  // the y writes' NoC: this RISC's (y_noc0: 0)
     // (MEASUREMENT zz::y_cmd_buf: the y writes on the RISC's second write command buffer, not the one its other
     // writes - the down BRISC's h chain - use)
     static constexpr uint32_t y_cmd_buf = zz::y_cmd_buf != 0 ? write_reg_cmd_buf : write_cmd_buf;

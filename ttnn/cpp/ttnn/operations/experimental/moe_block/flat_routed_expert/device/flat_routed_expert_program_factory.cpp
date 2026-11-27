@@ -431,6 +431,7 @@ FlatProgramHandles add_flat_routed_expert_program(
     options["zz_dn_d1"] = std::getenv("FLAT_DN_D1") ? uint32_t(std::atoi(std::getenv("FLAT_DN_D1"))) : 0u;
     options["zz_gu_rif0"] = std::getenv("FLAT_GU_RIF0") ? uint32_t(std::atoi(std::getenv("FLAT_GU_RIF0"))) : 0u;
     options["zz_y_brisc"] = std::getenv("FLAT_Y_BRISC") && std::getenv("FLAT_Y_BRISC")[0] == '1' ? 1u : 0u;
+    options["zz_y_noc0"] = std::getenv("FLAT_Y_NOC0") && std::getenv("FLAT_Y_NOC0")[0] == '1' ? 1u : 0u;
     options["zz_y_stagger"] = std::getenv("FLAT_Y_STAGGER") && std::getenv("FLAT_Y_STAGGER")[0] == '1' ? 1u : 0u;
     options["zz_y_cmd_buf"] = std::getenv("FLAT_Y_CMDBUF") && std::getenv("FLAT_Y_CMDBUF")[0] == '1' ? 1u : 0u;
     options["zz_pseudo_pull"] = std::getenv("FLAT_PSEUDO_PULL") && std::getenv("FLAT_PSEUDO_PULL")[0] == '1' ? 1u : 0u;
@@ -841,6 +842,13 @@ FlatProgramHandles add_flat_routed_expert_program(
                     {"down_weight_reads_per_barrier",
                      std::getenv("FLAT_DW_BATCH") ? uint32_t(std::atoi(std::getenv("FLAT_DW_BATCH"))) : DW_BATCH}}));
         program.kernels[kr].common_runtime_args = gu_xy;  // (the gate/up cores' xy: the same on every down core)
+        // (MEASUREMENT FLAT_Y_NOC0=1 with FLAT_Y_BRISC=1: both down data movement kernels in dynamic NoC mode - every
+        // DM kernel of a core must agree - the BRISC's y writes on NOC0, its h chain still on NOC1)
+        if (y_br && std::getenv("FLAT_Y_NOC0") && std::getenv("FLAT_Y_NOC0")[0] == '1') {
+            for (const auto k : {kr, kw}) {
+                std::get<DataMovementConfigDescriptor>(program.kernels[k].config).noc_mode = NOC_MODE::DM_DYNAMIC_NOC;
+            }
+        }
         const auto kc = cp("down_compute.cpp", cores, down_options, cfg.down_fp32, cfg.down_fp32);
         for (uint32_t d : ds) {
             const CoreCoord dc = p.down_cores[d];
