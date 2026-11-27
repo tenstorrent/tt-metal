@@ -2,9 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Kernel builds listed by a dry run (jit_build/kernel_build_job.hpp, ProgramImpl::queue_builds) on a mock Blackhole device:
-// what a job holds, that the stage builds what the constructor path builds, how failures end, and what happens to a
-// list that is never built. CPU only.
+// Kernel builds listed by a dry run (jit_build/kernel_build_job.hpp, ProgramImpl::queue_builds) on a mock Blackhole
+// device: what a job holds, that the stage builds what the constructor path builds, how failures end, and what happens
+// to a list that is never built. CPU only.
 
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
@@ -29,6 +29,7 @@
 #include <tt-metalium/experimental/context/metal_env.hpp>
 #include <tt-metalium/experimental/dry_run.hpp>
 #include <tt-metalium/experimental/mock_device/mock_device.hpp>
+#include <tt-metalium/experimental/offline_kernel_compile.hpp>
 #include <tt-metalium/memory/cross_program/global_circular_buffer.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
@@ -294,6 +295,41 @@ TEST_F(QueuedKernelBuilds, CPU_KernelFoundOnDiskIsCountedAsPresentNotAsBuilt) {
     EXPECT_EQ(internal::dry_run::queued_builds_built(), built_before);
     EXPECT_EQ(BuildCacheTelemetry::inst().get_compile_count(), compiled_before);
     remove_kernels(kernel_names(first));
+}
+
+// A kernel with precompiled binaries on disk is loaded, not built: nothing is listed for it. The lookup goes by the
+// kernel's full name, so it has to be asked of the prepared copy; asked of the program's own kernel, which has no name
+// before its compile, it finds nothing, and with the policy "missing binaries are an error" the listing throws.
+TEST_F(QueuedKernelBuilds, CPU_KernelWithPrecompiledBinariesOnDiskIsNotListed) {
+    const fs::path dir = fs::temp_directory_path() / marker("queued_builds_precompiled");
+    scratch_.push_back(dir);
+    fs::create_directories(dir);
+    const fs::path kernel_file = dir / "precompiled_kernel.cpp";
+    std::ofstream(kernel_file) << trivial_source(marker("precompiled"));
+    using Policy = experimental::PrecompiledKernelConfig::FallbackPolicy;
+    const auto make_program = [&](const std::string& precompiled_dir, Policy policy) {
+        Program program = CreateProgram(*mesh_device_);
+        experimental::CreateKernelFromPrecompiled(
+            program,
+            kernel_file.string(),
+            CoreCoord{0, 0},
+            DataMovementConfig{},
+            experimental::PrecompiledKernelConfig{.precompiled_dir = precompiled_dir, .fallback_policy = policy});
+        return program;
+    };
+
+    // The binaries, built once into this device's kernel cache: it has the layout of a precompiled directory,
+    // "<name>/<hash>/", so it stands in for one below.
+    Program built = make_program((dir / "none_here").string(), Policy::JitCompile);
+    built.impl().compile(device());
+    jit_build_cache_clear();
+
+    Program program = make_program(kernel_root(), Policy::Error);
+    EXPECT_NO_THROW(program.impl().queue_builds(device()));
+    EXPECT_EQ(queued_builds_listed(), 0u);
+    // And its compile loads them, as before.
+    EXPECT_NO_THROW(program.impl().compile(device()));
+    remove_kernels(kernel_names(built));
 }
 
 // ---- the stage builds what the constructor path builds ----

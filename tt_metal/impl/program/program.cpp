@@ -3624,8 +3624,9 @@ void detail::ProgramImpl::list_kernel_builds(IDevice* device, bool force_slow_di
                 continue;
             }
             auto [build_options, kernel_hash] = this->prepare_kernel_build(snapshot, *build_env);
-            // Precompiled binaries on disk are loaded, not built.
-            if (precompiled_kernel_binaries(kernel, device, kernel_hash)) {
+            // Precompiled binaries on disk are loaded, not built. Asked of the prepared copy: the lookup goes by the
+            // kernel's full name, which the program's own kernel does not have before its compile.
+            if (precompiled_kernel_binaries(snapshot, device, kernel_hash)) {
                 continue;
             }
             if (!claim_kernel_build(kernel_hash)) {
