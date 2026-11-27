@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+"""Writes tt-project/exabox/JOBS.md from stdin: exabox's /data/smarton/fasth3/alloc.log, a '----' line, then
+`TZ=UTC sacct -n -X -P -o JobID,JobName,NodeList,Partition,Start,End,State,ExitCode`. Called by submit.sh."""
+import sys
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+
+LA = ZoneInfo("America/Los_Angeles")
+
+
+def local(ts):
+    try:
+        t = datetime.strptime(ts[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc).astimezone(LA)
+    except ValueError:
+        return "-"
+    return t.strftime("%m-%d %H:%M:%S %Z")
+
+
+text = sys.stdin.read()
+alloc, _, sacct = text.partition("\n----\n") if "\n----\n" in text else (text.replace("----", ""), "", "")
+jobs = {}
+for line in alloc.splitlines():
+    parts = line.split()
+    if len(parts) < 3:
+        continue
+    kv = dict(p.split("=", 1) for p in parts[2:] if "=" in p)
+    j = jobs.setdefault(kv.get("job", "?"), {})
+    if parts[1] == "submit":
+        j.update(node=kv.get("node"), part=kv.get("part"), mode=kv.get("mode"), purpose=kv.get("purpose", "").replace("_", " "), submit=parts[0])
+    elif parts[1] == "start":
+        j.update(start=parts[0], node=kv.get("node", j.get("node")))
+    elif parts[1] == "end":
+        j.update(end=parts[0], rc=kv.get("rc"))
+    elif parts[1] == "cancel":
+        j.update(note="cancelled by us: " + kv.get("reason", "").replace("_", " "))
+for line in sacct.splitlines():
+    f = line.split("|")
+    if len(f) < 8 or not f[1].startswith("smarton-fasth3"):
+        continue
+    j = jobs.setdefault(f[0], {})
+    j.update(name=f[1], part=f[3], state=f[6].split()[0], sexit=f[7])
+    if f[2] and not f[2].startswith("None"):
+        j["node"] = f[2]
+    if f[4][:1].isdigit():
+        j["start"] = f[4]
+    if f[5][:1].isdigit():
+        j["end"] = f[5]
+print("# FastH3's exabox jobs\n")
+print("Written by `tt-project/exabox/submit.sh` from the cluster's records (`/data/smarton/fasth3/alloc.log` and `sacct`);")
+print("do not edit by hand. Times are America/Los_Angeles. Every job is one whole node, taken by sbatch and ended by itself.\n")
+print("| job | node | partition | kind | start | end | state | purpose |")
+print("|---|---|---|---|---|---|---|---|")
+for jid in sorted(jobs, key=lambda x: (len(x), x)):
+    j = jobs[jid]
+    state = j.get("state") or ("ended" if "end" in j else "submitted")
+    if j.get("rc") is not None:
+        state += " rc=%s" % j["rc"]
+    elif j.get("sexit"):
+        state += " exit=%s" % j["sexit"]
+    if j.get("note"):
+        state += " (%s)" % j["note"]
+    started = "start" in j
+    print("| %s | %s | %s | %s | %s | %s | %s | %s |" % (
+        jid, j.get("node") or "-", j.get("part") or "-", j.get("mode") or "-",
+        local(j["start"]) if started else "never started", local(j.get("end", "")) if started else "-", state, j.get("purpose") or j.get("name", "")))
+if not jobs:
+    print("| none yet | | | | | | | |")

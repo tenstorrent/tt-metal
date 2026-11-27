@@ -1,0 +1,123 @@
+#!/bin/bash
+# tt-project/exabox/submit.sh: run a FastH3 job on an idle exabox Blackhole galaxy node through Slurm (sbatch).
+# Read tt-project/exabox/EXABOX.md first. Everything runs to its end on the cluster by itself (the exabox-login
+# alias goes through the user's Mac and drops while it sleeps); results are fetched afterwards.
+#
+#   submit.sh <local worktree> <job script> [--time MIN] [--node N] [--tree2 <worktree>] [--with FILE]...
+#             [--env K=V]... [--name S] [--purpose TEXT] [--build-time MIN] [--prewarm]
+#       syncs the worktree (its HEAD by git bundle, its uncommitted and untracked files as a patch) to
+#       /data/smarton/fasth3/trees/<worktree folder name>, builds it in a CPU-only job when its compiled sources
+#       changed, then runs the job script as one device job (at most 10 min) on one idle node. Prints the run
+#       name, the remote run folder and the retry_when line.
+#   submit.sh <local worktree> --build-only [--time MIN] [--node N] [--prewarm]     sync and build, no device job
+#   submit.sh status <run>      exit 0: ended (prints the result), 1: still running, 255: alias down. Read-only.
+#   submit.sh fetch <run> [dest]   copy the run folder here (default /home/smarton/fasth3/data/exabox/<run>)
+#   submit.sh resume <run>      start the run's driver again after the login node lost it (adopts its jobs)
+#   submit.sh jobs              rewrite tt-project/exabox/JOBS.md from the cluster's records and commit it
+# Limits it enforces (fh-submit.sh on the login node, right before sbatch): at most 2 of our jobs at a time, only
+# a plain-IDLE node that was idle 2 h (or ran only our jobs), device job <= 10 min, build job <= 45 min, never 20.
+set -o pipefail
+ROOT=/home/smarton/fasth3/tt-metal; X=$ROOT/tt-project/exabox; H=${FH_HOST:-exabox-login}; F=/data/smarton/fasth3
+SSH="ssh -o BatchMode=yes -o ConnectTimeout=15 $H"
+say() { echo "[exabox] $*" >&2; }
+die() { say "$*"; exit 5; }
+up() { $SSH true 2>/dev/null || { say "alias $H is down (the user's Mac sleeps?): retry_when: ssh -o ConnectTimeout=10 $H true || exit 1"; exit 255; }; }
+run_ok() { case $1 in ''|*[!A-Za-z0-9._-]*) die "bad run name '$1'";; esac; }
+jobs_md() {
+  local tmp; tmp=$(mktemp)
+  if $SSH "cat $F/alloc.log 2>/dev/null; echo ----; TZ=UTC sacct -n -X -P -u \$USER -S \$(head -1 $F/alloc.log 2>/dev/null | cut -c1-10) \
+      -o JobID,JobName,NodeList,Partition,Start,End,State,ExitCode 2>/dev/null | grep -vi topology" > $tmp 2>/dev/null; then
+    python3 $X/jobs_md.py < $tmp > $X/JOBS.md.new && mv $X/JOBS.md.new $X/JOBS.md
+    if [ -n "$(git -C $ROOT status --porcelain -- tt-project/exabox/JOBS.md)" ] || ! git -C $ROOT ls-files --error-unmatch tt-project/exabox/JOBS.md > /dev/null 2>&1; then
+      (cd $ROOT && tt-project/harness/bin/tp-commit "tt-project: exabox JOBS.md" tt-project/exabox/JOBS.md > /dev/null 2>&1) || say "JOBS.md updated but not committed: run tp-commit on it"
+    fi
+  else say "could not read the cluster's job records; JOBS.md not refreshed"; fi
+  rm -f $tmp
+}
+case ${1:-} in
+  status)
+    run_ok "$2"; R=$F/runs/$2
+    out=$($SSH "cd $R 2>/dev/null || { echo NO_RUN; exit 0; }; cat chain.state 2>/dev/null | tr '\t' ' ' | sed 's/^/chain: /'; tail -4 run.log 2>/dev/null
+      cat job-*.rc 2>/dev/null; if [ -f run.rc ]; then cat run.rc; elif kill -0 \$(cat driver.pid 2>/dev/null) 2>/dev/null; then echo RUNNING; else echo DRIVER_GONE; fi" 2>/dev/null)
+    rc=$?; [ $rc = 0 ] || { echo "[exabox] run $2: alias $H is down"; exit 255; }
+    echo "$out"
+    case $out in *NO_RUN*) echo "[exabox] no run $2 on exabox"; exit 0;; *RUN_RC=*) echo "[exabox] run $2 ended: fetch it with: $X/submit.sh fetch $2"; exit 0;;
+      *DRIVER_GONE*) echo "[exabox] run $2: its driver is gone without a result: $X/submit.sh resume $2"; exit 0;; esac
+    echo "[exabox] run $2 still running"; exit 1;;
+esac
+# every other mode changes things on exabox: take the project's exabox lock for the call
+if [ -n "${TTP_RUN_DIR:-}" ] && [ -z "${FH_LOCKED:-}" ]; then FH_LOCKED=1 exec $ROOT/tt-project/harness/bin/ttp lock exabox -- "$0" "$@"; fi
+case ${1:-} in
+  jobs) up; jobs_md; cat $X/JOBS.md; exit 0;;
+  fetch)
+    run_ok "$2"; up; D=${3:-/home/smarton/fasth3/data/exabox/$2}; mkdir -p "$D"
+    rsync -a --max-size=300m --exclude '*.bundle' --exclude home --exclude tmp -e "ssh -o BatchMode=yes -o ConnectTimeout=15" $H:$F/runs/$2/ "$D"/ || { say "fetch failed"; exit 1; }
+    jobs_md; echo "$D"; exit 0;;
+  resume)
+    run_ok "$2"; up; $SSH "cd $F/runs/$2 && { setsid nohup bash $F/bin/fh-run.sh $F/runs/$2 > driver.log 2>&1 < /dev/null & } ; sleep 2; cat driver.log" ; exit 0;;
+  ''|-h|--help) sed -n 2,20p "$0"; exit 0;;
+esac
+
+W=$(readlink -f "$1") || die "no worktree $1"; shift
+git -C "$W" rev-parse HEAD > /dev/null 2>&1 || die "$W is not a git worktree"
+JOB=; BUILD_ONLY=0; MIN=; BUILD_MIN=40; NODE=auto; W2=; WITH=(); ENVS=(); NAME=; PURPOSE=; PREWARM=0
+if [ "${1:-}" = --build-only ]; then BUILD_ONLY=1; shift; else JOB=$(readlink -f "${1:?job script}") && [ -f "$JOB" ] || die "no job script"; shift; fi
+while [ $# -gt 0 ]; do case $1 in
+  --time) if [ $BUILD_ONLY = 1 ]; then BUILD_MIN=$2; else MIN=$2; fi; shift 2;; --build-time) BUILD_MIN=$2; shift 2;;
+  --node) NODE=$2; shift 2;; --tree2) W2=$(readlink -f "$2"); shift 2;; --with) [ -f "$2" ] || die "no file $2"; WITH+=("$(readlink -f "$2")"); shift 2;;
+  --env) case $2 in [A-Za-z_]*=*) ENVS+=("$2");; *) die "--env takes K=V";; esac; shift 2;; --name) NAME=$2; shift 2;;
+  --purpose) PURPOSE=$2; shift 2;; --prewarm) PREWARM=1; shift;; *) die "unknown option $1";; esac; done
+MIN=${MIN:-10}
+for m in "$MIN" "$BUILD_MIN"; do case $m in ''|*[!0-9]*|20) die "times are whole minutes, and never 20";; esac; done
+[ "$MIN" -ge 1 ] && [ "$MIN" -le 10 ] || die "a device job gets at most 10 min (--time $MIN): split the run into jobs"
+[ "$BUILD_MIN" -ge 1 ] && [ "$BUILD_MIN" -le 45 ] || die "a build job gets at most 45 min"
+T1=$(basename "$W" | tr -c 'A-Za-z0-9._\n-' '_'); T2=; [ -z "$W2" ] || T2=$(basename "$W2" | tr -c 'A-Za-z0-9._\n-' '_')
+[ "$T1" != "$T2" ] || die "the two worktrees need different folder names"
+NAME=${NAME:-$([ $BUILD_ONLY = 1 ] && echo build || basename "$JOB" .sh)-$T1}; case $NAME in *[!A-Za-z0-9._-]*) die "bad --name";; esac
+PURPOSE=${PURPOSE:-${TTP_TASK:+t${TTP_TASK#t} }$NAME}
+LT=${TTP_TASK:+t${TTP_TASK#t}}; LT=${LT:-fasth3}
+RUN=$NAME-$(date -u +%m%dT%H%M%S); R=$F/runs/$RUN
+up
+n=$($SSH "squeue -h -u \$USER -o %i 2>/dev/null | grep -vi topology | wc -l"); [ "${n:-9}" -lt 2 ] || { say "refused: $n of our jobs already hold or wait for exabox nodes (limit 2)"; exit 3; }
+TMP=$(mktemp -d); trap 'rm -rf $TMP' EXIT
+rsync -a -e "ssh -o BatchMode=yes -o ConnectTimeout=15" $X/remote/ $ROOT/tt-project/harness/templates/chain/chainlib.sh $H:$F/bin/ || die "toolkit sync failed"
+$SSH "mkdir -p $R $F/trees $F/runs" || die "cannot create $R"
+
+sync_tree() {  # <local worktree> <remote tree name>: bundle (only what the remote lacks) + patch, then fh-sync.sh
+  local w=$1 name=$2 sha bundle=- patch=- have excl gd idx
+  sha=$(git -C "$w" rev-parse HEAD)
+  if ! $SSH "git -C $F/t48 cat-file -e $sha^{commit}" 2>/dev/null; then
+    have=$($SSH "git -C $F/t48 for-each-ref --format='%(objectname)' refs/fh refs/heads | sort -u")
+    excl=$(for h in $have; do git -C "$w" cat-file -e "$h^{commit}" 2>/dev/null && echo "^$h"; done)
+    git -C "$w" bundle create -q $TMP/$name.bundle HEAD $excl || die "git bundle failed for $w"
+    say "$name: sending $(du -h $TMP/$name.bundle | cut -f1) of commits (the tunnel moves about 2 MB/s)"
+    bundle=$R/$name.bundle
+  fi
+  gd=$(git -C "$w" rev-parse --absolute-git-dir); idx=$TMP/$name.index; cp "$gd/index" $idx
+  GIT_INDEX_FILE=$idx git -C "$w" add -A > /dev/null 2>&1; GIT_INDEX_FILE=$idx git -C "$w" diff --cached --binary HEAD > $TMP/$name.patch
+  if [ -s $TMP/$name.patch ]; then
+    [ "$(stat -c %s $TMP/$name.patch)" -le 30000000 ] || die "$name: uncommitted changes make a $(du -h $TMP/$name.patch | cut -f1) patch: commit them or clean the worktree"
+    say "$name: uncommitted files go as a patch: $(GIT_INDEX_FILE=$idx git -C "$w" diff --cached --name-only HEAD | head -8 | tr '\n' ' ')"
+    patch=$R/$name.patch
+  else rm -f $TMP/$name.patch; fi
+  ls $TMP/$name.bundle $TMP/$name.patch 2>/dev/null | xargs -r -I{} rsync -a -e "ssh -o BatchMode=yes -o ConnectTimeout=15" {} $H:$R/ || die "$name: transfer failed"
+  $SSH "bash $F/bin/fh-sync.sh $name $sha $bundle $patch" || die "$name: sync on exabox failed"
+}
+sync_tree "$W" $T1; [ -z "$W2" ] || sync_tree "$W2" $T2
+{ printf 'TREES=%q\nNODE=%q\nMIN=%q\nBUILD_MIN=%q\nNAME=%q\nPURPOSE=%q\nBUILD_ONLY=%q\nPREWARM=%q\n' "$T1${T2:+,$T2}" "$NODE" "$MIN" "$BUILD_MIN" "$NAME" "$PURPOSE" "$BUILD_ONLY" "$PREWARM"; } > $TMP/run.env
+: > $TMP/job.env; for e in "${ENVS[@]}"; do printf '%s=%q\n' "${e%%=*}" "${e#*=}" >> $TMP/job.env; done
+[ $BUILD_ONLY = 1 ] || cp "$JOB" $TMP/job.sh
+for f in "${WITH[@]}"; do cp "$f" $TMP/; done
+rm -f $TMP/*.bundle $TMP/*.patch $TMP/*.index
+rsync -a -e "ssh -o BatchMode=yes -o ConnectTimeout=15" $TMP/ $H:$R/ || die "run folder transfer failed"
+if [ $BUILD_ONLY != 1 ]; then
+  $ROOT/tt-project/harness/templates/device-lint.sh $H --workdir $R --timeout $((MIN * 60)) "$LT" bash $R/job.sh
+  lrc=$?; [ $lrc != 2 ] || { say "the device lint refused the job script: nothing submitted"; exit 2; }
+  [ $lrc = 0 ] || say "device lint could not run (rc $lrc); continuing"
+fi
+$SSH "cd $R && { setsid nohup bash $F/bin/fh-run.sh $R > driver.log 2>&1 < /dev/null & } ; for i in \$(seq 20); do grep -qE '	(job|refused)' chain.state 2>/dev/null && break; [ -f run.rc ] && break; sleep 5; done; cat run.log 2>/dev/null; cat run.rc 2>/dev/null"
+jobs_md
+echo "run=$RUN"
+echo "remote=$H:$R"
+echo "retry_when: $X/submit.sh status $RUN"
+echo "then: $X/submit.sh fetch $RUN"
