@@ -73,3 +73,47 @@ the tree `t789` at the head and an empty run folder (removed). No Slurm job came
 - Both nodes usable; each has about 4 FastH3 jobs queued, so one of my 10 min jobs runs about every 40 min. Likely end of both runs about 05:10 PST, judging files about 05:30 PST.
 - `judge789` (detached from run 3025, pid 34462) is alive: it rewrites `/home/smarton/fasth3/data/t789/status-a158.txt` every 2 min.
 - Budget: about $7 of the task's $75 is left. The judging wake must stay lean: read `rows-*.txt`, the 5 sheets, `cmp/vb/k*/vbench.txt`, `cmp/k*/audio.txt`, write the answer. Step 5 (HyperFlow, LightX2V, 6 s Sol rows) goes to a `continue:` follow-up.
+
+## State at 03:30 PST 11-27 (run 3045: msg 1075 folded in; this section replaces the arm lists above)
+**Card backing (msg 1075 item 1).** TenStrip's 10Eros-Max card, https://huggingface.co/TenStrip/10Eros-Max (raw:
+`/raw/main/README.md`). It has no headings; the advice is the paragraph right after the one that starts
+"v1.0: combination of beta5, 7, and sulphur3 on a fl2va hybrid": "Using an upscale pass like in the workflows is
+still optimal but single pass is better than the beta7 version. First pass MP resolution around 0.4-0.6 will
+produce better quality." Same paragraph: "Samples LCM/simple, 8-12 steps with 10% VSA sparsity or 13% SLA sparsity
+on all blocks with start at 0.2." The card names no upscaler. Its "WORKFLOW:" link
+(https://huggingface.co/LokkenJP/TenEros_Max_optimized_learned/tree/main/SampleWorkFlowTwoPassOptimized, file
+`H3_Turbo_2Pass_ErosMax_v1_simple_v4b.json`, by LokkenJP, not by the card's author) runs the WHOLE first pass at low
+resolution (0.3 MP, LCM/simple, 8 steps, denoise 1), upscales the latent with a learned community model
+(`MinimaxH3LatentUpscalerNode2D`, `minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors`,
+https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler; not NVIDIA's; licence and quality not checked), then
+refines at about 1 MP for 3 steps at denoise 0.3. Its note: "try 0.4 or 0.5 MP for pass 1".
+What this means here: the card backs "most of the denoising at low resolution, a short pass at full size". Our
+switch hands off after k of N forwards with a trilinear upscale of the clean estimate, re-noised to the next sigma.
+A learned upscaler (NVIDIA's from Sol-H3, arXiv 2609.35110, if the research task finds it published; or the
+community one above) would replace exactly that trilinear upscale in `lowres_handoff_rows`. Trilinear stays until
+the research answer arrives as a spec update.
+
+**Code.** d2306e205dc8 (on 8a7a4fd65a94): `MINIMAX_H3_LOWRES_SCALE` (a fraction, default 1/2) sets the low-res size;
+the low-res noise is the request's own noise cut to its lowest spatial frequencies (one recipe for every scale);
+one log line says whether the stage ran. CPU tests: 217 passed, 1 skipped. Second opus review (whole diff): no
+block; its two `should` (one frequency had double power; a skipped stage was silent) are fixed in d2306e205dc8.
+
+**Arms (msg 1075 item 2), same batched jobs, same seeds.** `T789_KS=0,1,2,-2,-1,2@2/3,-2@2/3` (k < 0 = all but the
+last -k forwards; `@2/3` = 896x512, 0.46 MP, latent 56x32; no `@` = 672x384, 0.26 MP, latent 42x24).
+8 forwards: k=0,1,2,6,7 at 672x384, then k=2,6 at 896x512. 4 forwards: k=0,1,2,3 at 672x384, then k=2 at 896x512.
+The late hand-offs (6, 7 of 8; 3 of 4) are the card workflow's split. Scaled arms run last in each run, each
+forwards with its own default gen of that job (kind `ref`), so a size the mesh cannot run costs no other row.
+Run A (6 s dense, 5 seeds, 8 then 4 forwards, bh-glx-120-a07u08): 45 + 15 timed gens. Run B (10 s Sol, 3 seeds,
+4 then 8 forwards, bh-glx-120-a07u02): 27 + 9 timed gens. Expect per run 1-2 ten-minute jobs that only compile
+kernels, then about 3 for run A and 3 for run B: about 10 device jobs, 100 box-minutes (cap 15 jobs).
+`judge789.sh` links the 8-forward clips of arms 1 2 6 7 2s23 6s23 beside k=0 and runs `post789.sh` on them.
+
+**Slurm jobs so far (cluster exabox, all bh_wan_machines).** 240144 build a07u08 done; 240196 device a07u08
+02:34-02:43 PST exit 75, 0 gens (cold kernels); 240152 build a07u02 done; 240202 device a07u02 02:33-02:42 PST
+exit 75, 0 gens; 240309 (a07u08) cancelled while pending; 240304 (a07u02) cancelled about 03:18 PST within a
+minute of starting, nothing recorded; 240588 and 240589 (head 8a7a4fd65a94) cancelled while pending at 03:25 PST
+for the review fix. Old run lists: `exa.runs.1`, `exa.runs.2` in the data folder. Current: `exa.runs`.
+
+**Next step.** The detached `judge789` of run 3045 (log and rc in `tt-project/state/runs/3045/`) waits for both
+runs, fetches, writes `rows-a158.txt`, `rows-b243.txt`, runs `post789.sh`, writes `judge.done`. The wake reads
+those and judges as in "Next step" above, with the arm list of this section.
