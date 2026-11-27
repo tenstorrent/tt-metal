@@ -92,6 +92,39 @@ def core_ranges(work, grid):
     return ttnn.CoreRangeSet(ranges)
 
 
+def merged_core_ranges(cores):
+    """Any distinct cores as a CoreRangeSet of few rectangles: each column's contiguous runs, and neighbouring columns
+    with the same runs as one rectangle. A column-major block from any core is at most three (partial column, full
+    columns, partial column). CoreRangeSet does not merge single-core ranges itself, and dispatch sends a program's
+    binaries and launch messages once per range: one range per core turns a multicast into a write per core."""
+    coords = sorted({(c.x, c.y) for c in cores})
+    if len(coords) != len(cores):
+        raise ValueError(f"{len(cores) - len(coords)} repeated cores")
+    runs = {}  # x -> the column's contiguous y runs, (first, last)
+    for x, y in coords:
+        column = runs.setdefault(x, [])
+        if column and column[-1][1] == y - 1:
+            column[-1] = (column[-1][0], y)
+        else:
+            column.append((y, y))
+    rects = []  # [x0, x1, y0, y1]; open rectangles end at the previous column
+    open_rects = {}
+    for x in sorted(runs):
+        still_open = {}
+        for run in runs[x]:
+            rect = open_rects.get(run)
+            if rect is not None and rect[1] == x - 1:
+                rect[1] = x
+            else:
+                rect = [x, x, *run]
+                rects.append(rect)
+            still_open[run] = rect
+        open_rects = still_open
+    return ttnn.CoreRangeSet(
+        [ttnn.CoreRange(ttnn.CoreCoord(x0, y0), ttnn.CoreCoord(x1, y1)) for x0, x1, y0, y1 in rects]
+    )
+
+
 def accessor_args(tensor):
     return list(ttnn.TensorAccessorArgs(tensor).get_compile_time_args())
 
