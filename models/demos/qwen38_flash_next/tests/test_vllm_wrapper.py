@@ -568,6 +568,74 @@ def test_warmup_forgets_its_prompts(cached):
     assert cached.model.prefix_cache.tokens == {}
 
 
+def _age(index, seconds):
+    """Every snapshot of the index `seconds` older: its clock runs ahead."""
+    now = index.now
+    index.now = lambda: now() + seconds
+
+
+def _finished_on_another_chip(cached):
+    """A request ran and finished on slot 0: its chip holds snapshots at STRIDE and 2 * STRIDE, just saved."""
+    prefix = torch.arange(2 * STRIDE) % 500 + 1
+    _prefill_cached(cached, [prefix], slots=[0], start_pos=[0])  # occupied_slots unknown: no split
+    cached.model.slots.free(cached._chip_slot(0))
+
+
+def test_a_request_with_a_hit_alone_keeps_the_recent_snapshots_of_other_chips(cached, monkeypatch):
+    """Between two waves of a load the mesh goes idle and the next wave's first request comes alone. With a snapshot
+    hit it resumes rather than split (estimated faster here: 9 passes left against a flat split), so the other chips
+    keep the snapshots the wave before them just saved."""
+    infos = []
+    monkeypatch.setattr(qwen38_vllm.logger, "info", infos.append)
+    _finished_on_another_chip(cached)
+    model = _resume_or_split(cached, 9 * 384)
+    decision = cached.row_split_decision
+    assert decision.resume == 2 * STRIDE and decision.t_split < decision.t_resume  # the split alone would win
+    assert not decision.split and decision.recent_chips == 1
+    assert not model.splits and model.starts == [2 * STRIDE]
+    chip0 = model.slots.chip(cached._chip_slot(0))
+    assert model.prefix_cache.find(chip0, 2 * STRIDE) is not None  # still there
+    assert "keeps the recent snapshots of 1 other chips" in infos[-1]
+
+
+def test_snapshots_count_as_recent_from_when_their_request_finished(cached):
+    """A long answer keeps a chip busy for minutes after its prefill saved the snapshots: they count as recent from
+    when its request finished (the next prefill's occupied_slots shows it gone), not from when they were saved."""
+    prefix = torch.arange(2 * STRIDE) % 500 + 1
+    _prefill_cached(cached, [prefix], slots=[0], start_pos=[0])  # slot 0 stays live: its request is decoding
+    _age(cached.model.prefix_cache, cached.split_keep_snapshots_s + 1)  # saved long ago
+    model = _resume_or_split(cached, 9 * 384)  # occupied_slots=[]: slot 0's request has finished just now
+    decision = cached.row_split_decision
+    assert not decision.split and decision.recent_chips == 1 and not model.splits
+
+
+def test_a_request_without_a_hit_splits_whatever_other_chips_hold(cached):
+    """Without a snapshot hit there is nothing to resume: a slot prefill from 0 would cost several times the split
+    (the concurrency-1 sweep's unique prompts), so it splits, as before."""
+    _finished_on_another_chip(cached)
+    cached.path_costs = FLAT_COSTS
+    _prefill(cached, [list(range(1, 3000))], slots=[5], occupied_slots=[])
+    decision = cached.row_split_decision
+    assert decision.split and decision.resume == 0 and decision.recent_chips == 0
+
+
+def test_snapshots_older_than_the_window_do_not_hold_back_the_split(cached):
+    """Snapshots not saved or resumed from for split_keep_snapshots_s (another conversation, long done) are not kept:
+    the request with a hit takes the faster path, as before."""
+    _finished_on_another_chip(cached)
+    _age(cached.model.prefix_cache, cached.split_keep_snapshots_s + 1)
+    _resume_or_split(cached, 9 * 384)
+    decision = cached.row_split_decision
+    assert decision.split and decision.recent_chips == 0
+
+
+def test_the_window_can_be_turned_off(cached):
+    cached.split_keep_snapshots_s = 0
+    _finished_on_another_chip(cached)
+    _resume_or_split(cached, 9 * 384)
+    assert cached.row_split_decision.split and cached.row_split_decision.recent_chips == 0
+
+
 def test_a_row_split_drops_every_chips_snapshots(cached):
     """The row split overwrites every chip's KV: a prefix another chip snapshotted cannot be resumed after it, and a
     hit vLLM reports for the split request is recomputed by the split."""
@@ -577,6 +645,7 @@ def test_a_row_split_drops_every_chips_snapshots(cached):
     chip0 = model.slots.chip(cached._chip_slot(0))
     assert model.prefix_cache.find(chip0, STRIDE) is not None
     model.slots.free(cached._chip_slot(0))  # the request finished
+    _age(model.prefix_cache, cached.split_keep_snapshots_s + 1)  # long done: the split owes it nothing
     lone = list(range(1, 3000))
     tokens = torch.as_tensor([lone], dtype=torch.int32)
     cached.prefill_forward(

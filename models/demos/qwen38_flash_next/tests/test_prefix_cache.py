@@ -215,3 +215,24 @@ def test_slot_passes(start, total, expected):
 def test_a_resume_off_the_prefill_chunk_is_refused(expect_error):
     with expect_error(AssertionError, "pass start 1280, not a multiple of 1024"):
         _passes(1280, 2500)
+
+
+def test_recent_names_the_deepest_valid_snapshot_used_within_the_window():
+    index = PrefixSnapshotIndex(rows=1, cols=3, size=4, align=128)
+    clock = [100.0]
+    index.now = lambda: clock[0]
+    tokens = torch.arange(3 * 1024)
+    for chip in ((0, 0), (0, 1), (0, 2)):
+        index.commit(chip, tokens)
+    index.allocate((0, 0), 1024, {"stride"})
+    index.allocate((0, 0), 2048, {"stride"})
+    index.allocate((0, 1), 1024, {"stride"})
+    clock[0] = 150.0
+    index.allocate((0, 2), 2048, {"end"})
+    assert index.recent(60) == {(0, 0): 2048, (0, 1): 1024, (0, 2): 2048}
+    clock[0] = 170.0  # chips 0 and 1 saved 70 s ago
+    assert index.recent(60) == {(0, 2): 2048}
+    index.use((0, 1), 1024)  # resumed from: recent again
+    assert index.recent(60, exclude={(0, 2)}) == {(0, 1): 1024}
+    index.commit((0, 2), tokens[:1500])  # the chip's KV now holds less: the entry at 2048 is not valid
+    assert index.recent(60) == {(0, 1): 1024}

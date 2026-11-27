@@ -50,6 +50,7 @@ def test_defaults_without_any_variable():
         "row_split": True,
         "slot_prefill_cache": False,
         "split_min_tokens": 2048,
+        "split_keep_snapshots_s": 60.0,
         "sparse_fabric2d": True,
         "decode_matmul_configs": True,
         "fused_candidates": True,

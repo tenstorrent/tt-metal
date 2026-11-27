@@ -139,6 +139,9 @@ class RowSplitDecision:
     # - 0: a whole split, or not a conversation turn.
     # So snapshot > 0 does not mean a snapshot was saved: check split first.
     snapshot: int = 0
+    # How many other chips hold recent snapshots a split would overwrite (counted only with a snapshot hit): when any
+    # do, the request resumes instead (run_config.RunConfig.split_keep_snapshots_s).
+    recent_chips: int = 0
 
     def __str__(self):
         path = "row split" if self.split else f"resume at {self.resume}"
@@ -147,8 +150,9 @@ class RowSplitDecision:
         hit = (
             f"snapshot at {self.resume}, {self.tokens - self.resume} tokens left" if self.resume else "no snapshot hit"
         )
-        t_resume = f"{self.t_resume:.2f} s" if self.resume else "n/a"
-        return f"path {path} ({hit}; estimated resume {t_resume}, row split {self.t_split:.2f} s)"
+        t_resume = f"{self.t_resume:.2f} s" if math.isfinite(self.t_resume) else "n/a"
+        kept = f"; keeps the recent snapshots of {self.recent_chips} other chips" if self.recent_chips else ""
+        return f"path {path} ({hit}; estimated resume {t_resume}, row split {self.t_split:.2f} s{kept})"
 
 
 class Qwen38FlashNextForCausalLM:
@@ -189,6 +193,7 @@ class Qwen38FlashNextForCausalLM:
         # (tt/run_config.py).
         run_config = getattr(getattr(model, "args", None), "run_config", None) or RunConfig.from_env()
         self.split_min_tokens = run_config.split_min_tokens
+        self.split_keep_snapshots_s = run_config.split_keep_snapshots_s
         self.row_split = run_config.row_split
         self.path_costs = rc.PREFILL_PATH_COSTS
         self.row_split_decision = None  # RowSplitDecision of the last use_row_split
@@ -239,8 +244,13 @@ class Qwen38FlashNextForCausalLM:
         refuses to run while another slot is live."""
         held = {self._chip_slot(s) for s in occupied_slots}
         table = self.model.slots
+        index = getattr(self.model, "prefix_cache", None)
         for s in range(table.n_slots):
             if s not in held:
+                if index is not None and bool(table.live[table.chip(s)]):
+                    # Its request just finished: the chip's snapshots were in use until now (a long answer can keep a
+                    # chip busy for minutes after its prefill saved them), so they count as recent (use_row_split).
+                    index.touch(table.chip(s))
                 table.free(s)
 
     def _chip_slot(self, slot):
@@ -280,17 +290,25 @@ class Qwen38FlashNextForCausalLM:
             self._prefix_resume_plan = {slot: plan}  # the slot prefill resumes where this estimate assumed
         model = self.model
         costs = self.path_costs
-        # No snapshot hit: no resume to estimate (the resume table was measured from snapshots at 8K and deeper, not a
-        # prefill from 0), and the split is taken anyway.
+        # Without a snapshot hit: no resume to estimate (the resume table was measured from snapshots at 8K and deeper,
+        # not a prefill from 0), and the split is taken anyway.
         t_resume = costs.t_resume(resume, n - resume, model.prefill_chunk) if resume else math.inf
+        # The split overwrites every chip's KV. A request with a snapshot hit that is alone on the mesh while other
+        # chips hold recent snapshots (a load between two waves: the requests that saved them come back with the same
+        # prefixes) resumes instead: a few passes more for it, against every other chip's cache.
+        recent = {}
+        if resume and getattr(model, "prefix_cache", None) is not None and self.split_keep_snapshots_s > 0:
+            recent = model.prefix_cache.recent(self.split_keep_snapshots_s, exclude={model.slots.chip(slot)})
         snapshot = self.split_snapshot_at(n, (cached or {}).get(slot, 0))
         if snapshot:
             t_split = costs.t_split(snapshot, model.rows * model.split_chunk)
             t_split += costs.snapshot + costs.t_resume(snapshot, n - snapshot, model.prefill_chunk)
         else:
             t_split = costs.t_split(n, model.rows * model.split_chunk)
-        split = not resume or t_split < t_resume
-        self.row_split_decision = RowSplitDecision(split, n, resume, t_resume, t_split, snapshot)
+        split = not recent and t_split < t_resume
+        self.row_split_decision = RowSplitDecision(
+            split, n, resume, t_resume, t_split, snapshot, recent_chips=len(recent)
+        )
         return split
 
     def split_snapshot_at(self, n, cached):
