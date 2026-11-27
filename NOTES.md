@@ -1,25 +1,47 @@
 # t769 notes (10Eros-Max non-attention matmuls; batch member #774 below)
 
-## Where it stands (2026-11-26 23:45 PST)
+## Where it stands (2026-11-26 23:50 PST)
 
 Branch `ttp/t769-10eros-max-non-attention-matmuls-user-97`, base origin/ltx-rt `b6a4576a6e21` (also the build).
-Code commits: `6416a68287ed` stage 1 pins (blockings PROVISIONAL) + tests, `4b78db4b90bf` stage 2 flags + test,
+Code commits: `6416a68287ed` stage 1 pins (provisional) + tests, `4b78db4b90bf` stage 2 flags + test,
 `5664d0bbdea5` pin override sixth field, `7c2275e0acbe` `MINIMAX_H3_MM_HIFI2_EDGE_BLOCKS` (plan #775's rail),
-`fbdc36cd1a9f` #774's step cache (host code + 17 tests). All Python only; the worktree build is unchanged.
+`fbdc36cd1a9f` #774's step cache (host code + 17 tests), `b113066194dd` the swept BH BALANCED pins (stage 1's
+delivery commit: pruned 10Eros on Blackhole already defaults to BALANCED, `MINIMAX_H3_AGMM_MODE=accurate` restores
+today's table). All Python only; the worktree build is unchanged.
 
 Tooling: `tt-project/t769/` (run769.sh, test_t769_sweep.py, test_t769_drive.py, snap769.sh, blx04-submit.sh,
-chain769.sh, pick769.py, sum769.py, a.plan) and `tt-project/t774/` (below). Data: `/home/smarton/fasth3/data/t769`.
-Snapshots (`data/t769/snap/`): `b5664` = `5664d0bbdea5` (chain A), `bfbdc` = `fbdc36cd1a9f` (#774).
+chain769.sh, pick769.py, sum769.py, a.plan, b.plan) and `tt-project/t774/` (below). Data:
+`/home/smarton/fasth3/data/t769`. Snapshots (`data/t769/snap/`): `b5664` = `5664d0bbdea5` (chain A), `bfbdc` =
+`fbdc36cd1a9f` (#774), `bb1130` = `b113066194dd` (chain B).
 
-Chain A = `chain769a4` (detached from run 2957; done marker `tt-project/t769/a.done`, state `a.state`, log `a.log`,
-results `a.results`): sweep 9216, sweep 6112, base 10 s quality, base 6 s speed, base diag. No e2e number yet.
-- sweep 9216 done (job 725, 82 rows, `data/t769/sweep_b5664/sweep_9216.jsonl`). `pick769.py` (50 calls/step):
-  - FF up (5376, 7168): table (4, 3, 16) 4.476 ms/call; best (8, 6, 16) subblock (4, 2) fp32 off 3.814 ms =
-    33 ms/step saved; with fp32 on, (8, 6, 16) subblock (2, 2) 3.868 ms = 30 ms/step.
-  - to_qkv (5376, 5376): table (4, 6, 16) 3.513 ms/call; best (8, 7, 12) subblock (4, 2) fp32 off 2.670 ms =
-    42 ms/step saved; with fp32 on, (8, 7, 12) subblock (2, 2) 2.723 ms = 39.5 ms/step.
-  - So about 75 ms/step expected at 10 s, and 70 of it comes from the blocking alone (M_block 8), not from fp32 off.
-- sweep 6112: pending in the queue when this was written.
+Chains (detached from run 2957; each has `<plan>.done`, `.state`, `.log`, `.results` in `tt-project/t769/`):
+- A = `chain769a4`, `a.plan`: sweep 9216 (done), sweep 6112, base 10 s quality, base 6 s speed, base diag.
+- B = `chain769b`, `b.plan` on `bb1130`: balanced 10 s quality, FF up LoFi 10 s speed, to_qkv LoFi 10 s speed,
+  balanced 6 s speed. Launched 23:43 PST. A and B race for the same one-FastH3-job gap; either order is fine.
+No e2e number yet.
+
+Sweep 9216 (job 725, 82 rows, `data/t769/sweep_b5664/sweep_9216.jsonl`), `pick769.py` (50 calls/step):
+- FF up (5376, 7168): table (4, 3, 16) 4.476 ms/call; best (8, 6, 16) subblock (4, 2) fp32 off 3.814 ms =
+  33 ms/step saved; with fp32 on, (8, 6, 16) subblock (2, 2) 3.868 ms = 30 ms/step.
+- to_qkv (5376, 5376): table (4, 6, 16) 3.513 ms/call; best (8, 7, 12) subblock (4, 2) fp32 off 2.670 ms =
+  42 ms/step saved; with fp32 on, (8, 7, 12) subblock (2, 2) 2.723 ms = 39.5 ms/step.
+- So about 75 ms/step expected at 10 s; 70 of it comes from the blocking alone (M_block 8), about 6 from fp32 off
+  (round-to-round spread is about 5%).
+
+Decisions in `b113066194dd`:
+1. BALANCED runs fp32 dest accumulation off, subblock (4, 2) on both layers (the spec's choice and the sweep's
+   best; the spec's FF up subblock (2, 4) was slower). Fallback if quality fails: the same blockings with fp32 on,
+   subblock (2, 2), which keep about 70 of the 75 ms/step.
+2. The BH BALANCED pins are `bucketed=True`: they apply on the bucketed path only (the served one, the only one
+   swept). Dynamic length keeps the ACCURATE pins.
+3. "short" = the long blocking until the 6112 sweep lands. Only 6 s t2v (6112 rows) uses "short"; 6 s fl2v (6592)
+   is "long". If the 6112 best beats the long blocking by more than about 2%, change "short", take a new snapshot
+   and re-run only `bal6`.
+
+Job 729 (sweep 6112, 23:41 PST) failed in 0.3 s on run769.sh's own identity guard: both sweeps share the folder
+`sweep_<snap>` but the identity file held the row count. Fixed (an identity file per row count, root commit
+`e08884f3fe66`); chain A's second try `s6112.2` runs the fixed script. Broker job ids repeat across epochs: read
+`ls -t /var/log/tt-device-broker/*_<id>.log | head -1`.
 
 Queue rules that cost time (both fixed in the root): chainlib retries a refused submit every 300 s by default
 (`CHAIN_SUBMIT_WAIT=30` in chain769.sh, `375bc27e1396`); blx04-submit.sh's hold behind the attention chains now ends
@@ -32,29 +54,27 @@ the relaunch return 14: append `<key><TAB>refused` first. `/home` is at 84%; the
 Bucketed (`MINIMAX_H3_DYNAMIC_LENGTH=0`), untraced, dense bucket ladder (a rung every 2048 rows), non-persistent CCL
 buffers, 8 forwards (`num_inference_steps=9`). Rows per device: 10 s t2v 9216, 10 s fl2v 9728, 6 s t2v 6112, 6 s fl2v
 6592. Length class "short" is up to 6144 rows per device, else "long": the 9216 sweep feeds "long", the 6112 sweep
-"short". 243 frames = 10 s, 158 frames = 6 s.
+"short"; 6 s fl2v is "long". 243 frames = 10 s, 158 frames = 6 s.
 
 ## Next steps, #769
 
-1. Once `data/t769/sweep_b5664/sweep_6112.complete` exists: `python tt-project/t769/pick769.py
-   /home/smarton/fasth3/data/t769/sweep_b5664`. Write the picks into `AGMM_PINS[BLACKHOLE_COMPUTE_GRID][BALANCED]`
-   in `agmm_config.py` (9216 -> "long", 6112 -> "short"), drop the PROVISIONAL comment, update
-   `test_minimax_h3_agmm_pins.py` and `test_minimax_h3_mm_fidelity.py`, commit. `snap769.sh <name> HEAD`.
-2. Chain B (`b.plan`, launched like chain A): `bal10 <snap> arm balanced 243 quality balanced hifi2 hifi2`,
-   `bal6 <snap> arm balanced 158 speed balanced hifi2 hifi2`, `ffup10 <snap> arm ffup 243 speed balanced lofi hifi2`,
-   `qkv10 <snap> arm qkv 243 speed balanced hifi2 lofi`. It may run beside chain A (they share the one-job rule).
-3. `python tt-project/t769/sum769.py base balanced ffup qkv`: stage 1 is kept when the 10 s saving is at least
+1. When `a.done` and `b.done` exist: `python tt-project/t769/pick769.py /home/smarton/fasth3/data/t769/sweep_b5664`
+   for the 6112 rows (decision 3 above). `cat tt-project/t769/{a,b}.results` for failed lines.
+2. `python tt-project/t769/sum769.py base balanced ffup qkv`: stage 1 is kept when the 10 s saving is at least
    38 ms/step (else S1 = accurate and the two LoFi arms are redone on accurate); a LoFi family is kept at 38 ms/step
-   or more against S1. Then the final arm: `arm lofi 243 quality <S1> <ff> <qkv>`, the same at 158 speed, a `diag`
-   of it, and the rail arm `arm lofirail 243 quality <S1> <ff> <qkv> 2,3` (22:35 PST amendment).
+   or more against `balanced`.
+3. Chain D (`d.plan`, same launch as B with name `chain769d`): `lofi10 bb1130 arm lofi 243 quality <S1> <ff> <qkv>`,
+   `lofi6 bb1130 arm lofi 158 speed <S1> <ff> <qkv>`, `lofidiag bb1130 diag lofi 243 <S1> <ff> <qkv>`, and the rail
+   arm `rail10 bb1130 arm lofirail 243 quality <S1> <ff> <qkv> 2,3` (22:35 PST amendment).
 4. Quality by #707's method on the saved mp4s (base, balanced, lofi, lofirail; ex1/ex2 x t2v/fl2v x seeds 0-4):
    `vb769.sh` is still to write (VBench env `~/fasth3/data/t707/vbench_env`, `tt-project/t444/vb444.py <mp4>
    <arm>_<tag>`, 6 at a time, nice 19; `vbsum707.py`'s rule: worse when the gap is over the baseline's seed sd and
-   over 2 x the gap's se). Stills: `ffmpeg -loglevel error -y -ss 3 -i <mp4> -frames:v 1 <png>`.
-5. Delivery: one commit per passing stage with the new setting as the 10Eros default on Blackhole
-   (`MINIMAX_H3_AGMM_MODE=accurate` and the fidelity flags restore today's), the two tables, the cross-chip matmul
-   time left per op from the diag, the landing spec and the draft-PR spec. Before `done`: new tests on the base,
-   `ttp checks`, `ttp slop --diff b6a4576a6e21..HEAD`, the opus ponytail review, `tp-commit --check`.
+   over 2 x the gap's se). Start it detached on base and balanced as soon as both exist. Stills:
+   `ffmpeg -loglevel error -y -ss 3 -i <mp4> -frames:v 1 <png>`.
+5. Delivery: stage 1 is `b113066194dd`; stage 2 needs one commit making the passing families the 10Eros default on
+   Blackhole (the fidelity flags restore HiFi2). Then the two tables, the cross-chip matmul time left per op from
+   the diag, the landing spec and the draft-PR spec. Before `done`: new tests on the base, `ttp checks`,
+   `ttp slop --diff b6a4576a6e21..HEAD`, the opus ponytail review, `tp-commit --check`.
 
 Not mine: to_out and FF down (plan #775 task B). Sulphur owns the 8-thread cap and the LoFi SDPA A/B.
 
