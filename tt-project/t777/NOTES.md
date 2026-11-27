@@ -22,3 +22,14 @@ Next, in a run where `echo $TTP_NO_DEVICE` prints 0 (the task holds blx04):
 3. `ttp obligation progress o93 "<sweep job ids + split>"`.
 4. `ttp note --reply 9c650ac6ee841eb1` to sulphur: per-tau numbers, under 4,000 chars, ends [Authored by AI].
 5. tp-commit both NOTES.md; result.json `message` carries the full table and the split. Push nothing, open no PR.
+
+State at the 23:06 PST 11-26 hand-off (run 2983):
+- `TTP_NO_DEVICE=0`, `ttp occupancy blx04 --step test` free (no live stream), fasth3-box-health passes.
+- chain764b relaunched unchanged at 23:03 PST with `ttp detach chain764b --idle-ok ... -- env CHAIN_SUBMIT_WAIT=120
+  CHAIN_SUBMIT_TRIES=100 bash tt-project/t764/chain764b.sh` (pid 404040; log and .rc in
+  tt-project/state/runs/2983/). The submit is retried every 120 s (chainlib default 300 s) because the broker refuses
+  while another FastH3 job is running or queued (#772's s1 chain, job 716, had the box). First try refused for that.
+- Wait: `test -e tt-project/t764/chain764b.done` (written by the driver's EXIT trap; 0 = all 3 units passed), or
+  `ttp detach --check tt-project/state/runs/2983/chain764b.rc` if the driver died.
+- /tmp/t764_note1.txt and /tmp/t764_note2.txt are already gone. t764/NOTES.md has the pre-pass section and a
+  preliminary split; the sweep replaces the split (steps 2-5 above are what is left).
