@@ -462,20 +462,18 @@ void device_module(nb::module_& m_device) {
         "RequestChipAccess",
         &tt::tt_metal::internal::dry_run::request_chip_access,
         nb::arg("live"),
-        "Internal, for tests/plugins/precompile.py; not a user API. Ask that devices are opened without chip access "
-        "(live=False) from the next initialization of the default Metal context on: host state only, nothing reset, "
-        "loaded or launched, no work sent. live=True asks for normal devices again. An open that needs the chip (a "
-        "mock or emulated cluster, the watcher, a profiler, dprint) stays normal.");
+        "Internal, for tests/plugins/precompile.py; not a user API. live=False asks that devices are opened without "
+        "chip access from the next initialization of the default Metal context on; live=True for normal ones again.");
     m_device.def(
         "ChipAccessFallbacks",
         &tt::tt_metal::internal::dry_run::chip_access_fallbacks,
         "Internal, for tests/plugins/precompile.py; not a user API. {reason: count} of the opens that asked for no "
-        "chip access (RequestChipAccess(live=False)) and were opened normally because they need the chip.");
+        "chip access and were opened normally.");
     m_device.def(
         "BlockedChipAccesses",
         &tt::tt_metal::internal::dry_run::blocked_chip_accesses,
-        "Internal, for tests/plugins/precompile.py; not a user API. How many chip reads and writes were attempted, "
-        "and blocked, on devices opened without chip access.");
+        "Internal, for tests/plugins/precompile.py; not a user API. Chip reads and writes that were attempted, and "
+        "blocked, on devices opened without chip access.");
     m_device.def(
         "FinishQueuedBuilds",
         [](bool drop_queued) {
@@ -483,9 +481,8 @@ void device_module(nb::module_& m_device) {
             return tt::tt_metal::experimental::dry_run::finish_queued_builds(drop_queued);
         },
         nb::arg("drop_queued") = true,
-        "End the kernel builds dry runs queued: with drop_queued=False they are built now, on all CPUs, and the call "
-        "returns when the last one has ended; with drop_queued=True they are dropped. Returns how many kernels the "
-        "queued builds have built in this process.");
+        "End the kernel builds dry runs queued: built now with drop_queued=False, dropped with drop_queued=True. "
+        "Returns how many kernels the queued builds have built in this process.");
     m_device.def(
         "QueuedBuildsReport",
         []() {
@@ -499,9 +496,8 @@ void device_module(nb::module_& m_device) {
             report["listed"] = tt::tt_metal::internal::dry_run::queued_builds_listed();
             return report;
         },
-        "What became of the kernel builds dry runs queued in this process: {'built' (compiled by the queue), 'present' "
-        "(found built), 'failed', 'dropped': counts, "
-        "'failures': ['<kernel>: <first line of the error>'], 'listed': queued and not built}. Builds nothing.");
+        "What became of the kernel builds dry runs queued in this process: counts 'built', 'present' (found built), "
+        "'failed', 'dropped' and 'listed' (queued and not built), and 'failures' (one line each). Builds nothing.");
     m_device.def(
         "QueuedBuildsBuilt",
         &tt::tt_metal::internal::dry_run::queued_builds_built,

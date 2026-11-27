@@ -201,7 +201,6 @@ bool GraphTracker::hook_write_to_device(const tt::tt_metal::Buffer* buffer) {
 }
 
 bool GraphTracker::hook_write_to_device(const tt::tt_metal::distributed::MeshBuffer* mesh_buffer) {
-    // A dry run blocks buffer writes and reads on every thread (experimental/dry_run.hpp).
     if (internal::dry_run::active(mesh_buffer->device())) {
         return true;
     }
@@ -212,7 +211,6 @@ bool GraphTracker::hook_write_to_device(const tt::tt_metal::distributed::MeshBuf
 }
 
 bool GraphTracker::hook_read_from_device(tt::tt_metal::Buffer* buffer) {
-    // A dry run blocks buffer writes and reads on every thread (experimental/dry_run.hpp).
     if (internal::dry_run::active(buffer->device())) {
         return true;
     }
@@ -223,7 +221,6 @@ bool GraphTracker::hook_read_from_device(tt::tt_metal::Buffer* buffer) {
 }
 
 bool GraphTracker::hook_read_from_device(const tt::tt_metal::distributed::MeshBuffer* mesh_buffer) {
-    // A dry run blocks buffer writes and reads on every thread (experimental/dry_run.hpp).
     if (internal::dry_run::active(mesh_buffer->device())) {
         return true;
     }

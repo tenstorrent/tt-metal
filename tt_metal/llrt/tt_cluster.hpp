@@ -93,11 +93,9 @@ public:
 
     umd::ClusterDescriptor* get_cluster_desc() const;
 
-    // The driver, for chip I/O made around this class (I/O windows, direct device handles). Throws and counts while
-    // chip I/O is switched off, as this class's own I/O methods do.
+    // The driver, for chip I/O made around this class. Throws and counts while chip I/O is switched off.
     const std::unique_ptr<tt::umd::Cluster>& get_driver() const;
-    // The driver, whatever the switch says: for what is not a context's chip I/O - descriptor and topology reads, and
-    // the physical discovery a control plane runs when it is built.
+    // The driver, whatever the switch says: for descriptor and topology reads, which are not a context's chip I/O.
     const std::unique_ptr<tt::umd::Cluster>& get_driver_unchecked() const;
 
     // WH B0 unconditionally, BH with ETH FW >= 1.9.0.
@@ -381,25 +379,21 @@ public:
         return this->target_type_ == tt::TargetDevice::Mock || this->target_type_ == tt::TargetDevice::Emule;
     }
 
-    /// Returns true if the chips of this cluster are reset, loaded and launched, and so run firmware that can be
-    /// talked to and has to be stopped: not on a Mock or Emulated target, and not while chip I/O is switched off.
+    /// Returns true if the chips of this cluster run firmware that this process launched: not on a Mock or Emulated
+    /// target, and not while chip I/O is switched off.
     bool launches_firmware() const { return !this->is_mock_or_emulated() && this->chip_io_enabled(); }
 
-    // Chip I/O switch. On from construction; MetalContext switches it off for a context opened without chip access
-    // (impl/context/chip_access.hpp) and on again when that context is torn down, and nothing else can. While it is
-    // off, the methods of this class that read or write a chip (cores, DRAM, registers, resets, barriers, the clock,
-    // the ARC heartbeat, host system memory shared with the chip, device execution, ethernet link discovery,
-    // remote-transfer setup and the ethernet cores' internal routing) and get_driver() throw before they reach the
-    // driver, and the attempt is counted.
-    // Not checked: descriptor and coordinate lookups, get_driver_unchecked(), get_ethernet_firmware_version (read
-    // when the cluster was created), allocate_sysmem_buffer / map_sysmem_buffer / host_dma_address (host memory, set
-    // up through the kernel driver), apply_tdp_limit_override (runs only in the constructor), and
-    // is_arc_telemetry_available, get_physical_slot, get_num_host_channels, get_host_channel_size and
-    // get_pcie_base_addr_from_device (answered by the driver; Metal reads no chip for them).
-    //
-    // Code below the Metal context asks this class, in one of two ways: launches_firmware() where the step needs
-    // firmware that runs (main asked "not mock or emulated" there), chip_io_enabled() where a mock or emulated
-    // target does the step too. MetalContext::chip_access() is the context's own.
+    // Chip I/O switch. On from construction; only MetalContext switches it, off for a context opened without chip
+    // access (impl/context/chip_access.hpp) and on again at that context's teardown. While it is off, the methods of
+    // this class that read or write a chip (cores, DRAM, registers, resets, barriers, the clock, the ARC heartbeat,
+    // host system memory shared with the chip, device execution, ethernet link discovery, remote-transfer setup,
+    // internal ethernet routing) and get_driver() throw before they reach the driver, and the attempt is counted.
+    // Not checked: descriptor and coordinate lookups, get_driver_unchecked(), host memory set up through the kernel
+    // driver (sysmem buffers, host_dma_address), and what was read when the cluster was created or is answered by
+    // the driver without a chip read (ethernet firmware version, TDP override, ARC telemetry availability, physical
+    // slot, host channels, PCIe base address).
+    // Code below the Metal context asks launches_firmware() where a step needs running firmware (main asked "not
+    // mock or emulated" there), and chip_io_enabled() where a mock or emulated target does the step too.
     bool chip_io_enabled() const { return this->chip_io_enabled_.load(std::memory_order_acquire); }
     size_t blocked_chip_io() const { return this->blocked_chip_io_.load(std::memory_order_acquire); }
 

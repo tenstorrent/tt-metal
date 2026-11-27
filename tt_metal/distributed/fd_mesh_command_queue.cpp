@@ -663,7 +663,6 @@ void FDMeshCommandQueue::enqueue_write_shard_to_core(
     TTZoneScopedD(DISPATCH);
 
     auto lock = lock_api_function_();
-    // A dry run sends no work to the device (experimental/dry_run.hpp).
     if (internal::dry_run::active(mesh_device_)) {
         return;
     }
@@ -1163,7 +1162,6 @@ MeshEvent FDMeshCommandQueue::enqueue_record_event_to_host(
 
 void FDMeshCommandQueue::enqueue_wait_for_event(const MeshEvent& sync_event) {
     auto lock = lock_api_function_();
-    // A dry run sends no work to the device (experimental/dry_run.hpp).
     if (internal::dry_run::active(mesh_device_)) {
         return;
     }
@@ -1680,7 +1678,6 @@ void FDMeshCommandQueue::write_go_signal_sequences_to_unused_sub_grids(
 
 void FDMeshCommandQueue::enqueue_trace(const MeshTraceId& trace_id, bool blocking) {
     auto lock = lock_api_function_();
-    // A dry run sends no work to the device (experimental/dry_run.hpp).
     if (internal::dry_run::active(mesh_device_)) {
         return;
     }
@@ -1701,7 +1698,6 @@ void FDMeshCommandQueue::enqueue_command_list(
     bool blocking,
     const std::function<void()>& before_submit) {
     auto lock = lock_api_function_();
-    // A dry run sends no work to the device (experimental/dry_run.hpp).
     if (internal::dry_run::active(mesh_device_)) {
         return;
     }

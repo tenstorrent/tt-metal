@@ -149,8 +149,7 @@ void MetalContext::initialize(
     if (MetalEnvAccessor(*env_).impl().consume_force_reinit()) {
         force_reinit_ = true;
     }
-    // An initialize() without chip access that threw part-way left a half-built context marked initialized. Nothing
-    // of it is on a chip: it is torn down below and built again, like any forced re-init.
+    // An initialize() without chip access that threw part-way: torn down below and built again.
     if (std::exchange(failed_initialize_without_chip_access_, false)) {
         force_reinit_ = true;
     }
@@ -213,20 +212,16 @@ void MetalContext::initialize(
             }
         }
     }
-    // This initialize is the re-init a pending request asked for (e.g. fabric was set or disabled while no context was
-    // initialized, as at the end of a dry pass): the next open with the same parameters must not do it again.
+    // This initialize is the re-init a pending request asked for: the next open must not do it again.
     force_reinit_ = false;
-    // The one store of the context's chip access, and the cluster's I/O switch that follows it.
     chip_access_.store(access, std::memory_order_release);
     get_cluster().set_chip_io_enabled(access == ChipAccess::Live);
     // run_launch_phase below releases any BRISC still halted and zeroes every halt record.
     set_l1_ecc_halt_detected(false);
 
     initialized_ = true;
-    // If what follows throws, a context without chip access is marked, and torn down before it is used again: by the
-    // next initialize() (above) or when chip access is asked back (request_chip_access). Not here: this runs in a
-    // destructor, while the callers of the failed open are still unwinding. A context with chip access is left as
-    // main leaves it.
+    // If what follows throws, a context without chip access is only marked here (chip_access.hpp): the callers of
+    // the failed open are still unwinding.
     auto mark_failed_initialize = ttsl::make_cleanup(
         [this, access]() noexcept { failed_initialize_without_chip_access_ = access == ChipAccess::None; });
 
@@ -399,9 +394,8 @@ void MetalContext::teardown() {
         dprint_server_.reset();
     }
 
-    // Also on a context without chip access: with no server thread running, detach only closes the kernel-name files
-    // that kernel registration opened. Skipping it leaks two file descriptors per open. There is no server yet when
-    // an initialize() that failed before creating it is torn down.
+    // Also without chip access: detach then only closes the kernel-name files that kernel registration opened. There
+    // is no server when an initialize() that failed before creating it is torn down.
     if (watcher_server_ && !get_cluster().is_mock_or_emulated()) {
         watcher_server_->detach_devices();
     }
@@ -426,16 +420,13 @@ void MetalContext::teardown() {
 
     noc_debug_state_.reset();
 
-    // Last: the steps above skip the chip on a context without chip access. A context that is not initialized has
-    // none to speak of, and the cluster is as it was created.
+    // Last: the steps above skip the chip on a context without chip access.
     chip_access_.store(ChipAccess::Live, std::memory_order_release);
     get_cluster().set_chip_io_enabled(true);
 }
 
 bool MetalContext::devices_open() const {
-    // Not asked of DeviceManager::is_initialized(): that is set only when an open has succeeded, and an open that
-    // threw after it activated devices leaves them active. They count: a context that changed its chip access with
-    // such devices in place would hand them to the next open as they are.
+    // Not DeviceManager::is_initialized(): devices that an open activated before it threw count as open.
     return device_manager_ && !device_manager_->get_all_active_devices().empty();
 }
 
@@ -444,9 +435,7 @@ const char* MetalContext::reason_to_keep_chip_access(
     if (mock_or_emulated) {
         return "mock or emulated cluster";
     }
-    // Opening a mesh and building a control plane are collective steps of all ranks. A caller that opens without chip
-    // access on one rank and not on another (a dry body that ended early on one of them) would leave the others
-    // waiting, so a multi-host job is not offered it.
+    // Opening a mesh is a collective step of all ranks: one rank that skipped it would leave the others waiting.
     if (more_than_one_rank) {
         return "multi-host";
     }
@@ -477,7 +466,6 @@ ChipAccess MetalContext::decide_chip_access() {
     if (needs_chip == nullptr) {
         return ChipAccess::None;
     }
-    // Never quietly: counted for whoever asked, and each reason is a warning the first time.
     if (chip_access_fallbacks_[needs_chip]++ == 0) {
         log_warning(
             tt::LogMetal,
@@ -496,14 +484,13 @@ void MetalContext::request_chip_access(ChipAccess access) {
         "they hold no firmware to talk to, and the next open initializes the chips from scratch.");
     chip_access_request_.store(access, std::memory_order_release);
     if (leaves_none) {
-        // Nothing of it is on a chip and no device is open: torn down now, not at the next open, so that the cluster's
-        // chip I/O is on again from here.
+        // Torn down now, not at the next open, so that the cluster's chip I/O is on again from here.
         teardown();
     }
 }
 
 void MetalContext::request_default_chip_access(ChipAccess access) {
-    // Asking must not create the default context. The context is asked first: when it refuses, nothing is kept.
+    // Asking must not create the default context. It is asked first: when it refuses, nothing is kept.
     if (instance_exists()) {
         instance().request_chip_access(access);
     }

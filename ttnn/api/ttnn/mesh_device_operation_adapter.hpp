@@ -1418,10 +1418,9 @@ public:
                     std::make_shared<std::vector<tt::tt_metal::MeshTensor>>(std::move(artifacts.op_owned_tensors))};
         }
 
-        // In place of create_mesh_workload while work for the device is not sent: the builds of the kernels the
-        // factory's spec lowers to are queued and no workload is constructed (internal/dry_run.hpp). Of
-        // create_mesh_workload's steps make_shared_variables is not made: a binding to a GlobalSemaphore that is not
-        // the caller's is rejected, and bindings are resolved, when the workload is created for real.
+        // In place of create_mesh_workload while work for the device is not sent (internal/dry_run.hpp): the builds
+        // of the spec's kernels are queued and no workload is constructed. make_shared_variables is not made:
+        // GlobalSemaphore bindings are checked and resolved when the workload is created for real.
         static void queue_kernel_builds(
             const operation_attributes_t& attrs,
             const ttnn::MeshCoordinateRangeSet& tensor_coords,
@@ -1808,10 +1807,8 @@ public:
             }
         }
 
-        // In place of create_mesh_workload while work for the device is not sent: the builds of the kernels the
-        // factory's specs lower to are queued and no workload is constructed (internal/dry_run.hpp). Of
-        // create_mesh_workload's checks only the first is made; a range outside tensor_coords, a range given twice
-        // and misplaced per-device run args are found when the workload is created for real.
+        // As in ProgramSpecMeshWorkloadFactoryAdapter. Of create_mesh_workload's checks only the first is made; the
+        // others (ranges, per-device run args) are made when the workload is created for real.
         static void queue_kernel_builds(
             const operation_attributes_t& attrs,
             const ttnn::MeshCoordinateRangeSet& tensor_coords,

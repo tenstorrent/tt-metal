@@ -84,8 +84,7 @@ public:
     // Check if a MetalContext for a given context id exists.
     static bool instance_exists(ContextId context_id = DEFAULT_CONTEXT_ID);
 
-    // Whether a context created from this environment has devices open. Other environments' contexts (a mock beside a
-    // board, say) do not count.
+    // Whether a context created from this environment has devices open.
     static bool devices_open_in(const MetalEnvImpl& env_impl);
 
     // Deprecated thread-local command queue selection (see Push/Pop/GetCurrentCommandQueueIdForThread in host_api.hpp).
@@ -190,21 +189,13 @@ public:
         bool minimal = false);
     void teardown();
 
-    // Ask how this context reaches its chips from its next initialize() on (chip_access.hpp). A request only: a
-    // context with open devices keeps the access it has. Not every request for None is granted, see
-    // decide_chip_access(). Asking for Live while devices opened without chip access are still open is fatal; with
-    // none open, a context without chip access is torn down at once. Not safe against a device open or close on
-    // another thread: call it from the thread that opens the devices.
+    // Ask how this context reaches its chips from its next initialize() on; the contract is in chip_access.hpp.
     void request_chip_access(ChipAccess access);
-    // The same for the default context: a request made before it exists is kept for it, whether legacy callers
-    // create it implicitly by their first use (as with experimental::configure_mock_mode()) or create_instance()
-    // creates it from a MetalEnv.
+    // The same for the default context: a request made before it exists is kept for it.
     static void request_default_chip_access(ChipAccess access);
-    // How many initializations of this context asked for no chip access and kept it (Live), by reason. Each reason
-    // is also logged as a warning the first time.
+    // How many initializations of this context asked for no chip access and kept it (Live), by reason.
     const std::map<std::string, size_t>& chip_access_fallbacks() const { return chip_access_fallbacks_; }
-    // Why an open with these runtime options keeps chip access although None was asked for, or nullptr if it does
-    // not need the chip. The whole list of reasons is here; a test can ask it for any options without a device.
+    // Why an open keeps chip access although None was asked for, or nullptr if it does not need the chip.
     static const char* reason_to_keep_chip_access(
         bool mock_or_emulated, bool more_than_one_rank, const llrt::RunTimeOptions& rtoptions);
 
@@ -292,16 +283,13 @@ private:
     void init_context_descriptor(int num_hw_cqs, size_t l1_small_size, size_t trace_region_size, size_t worker_l1_size);
     void init_risc_fw_context_descriptor(int num_hw_cqs, size_t worker_l1_size);
 
-    // The requested chip access, or Live where this open needs the chip (reason_to_keep_chip_access()); such a
-    // refused request is counted (chip_access_fallbacks_). Fabric is no such reason: without chip access its routers
-    // are built and queued, not launched (FabricFirmwareInitializer::init).
+    // The requested chip access, or Live where this open needs the chip; a refused request is counted.
     ChipAccess decide_chip_access();
     bool devices_open() const;
 
     bool initialized_ = false;
     bool force_reinit_ = false;
-    // An initialize() without chip access threw part-way: the context is half-built and is torn down before its next
-    // use.
+    // An initialize() without chip access threw part-way: the context is torn down before its next use.
     bool failed_initialize_without_chip_access_ = false;
     std::atomic<ChipAccess> chip_access_{ChipAccess::Live};
     std::atomic<ChipAccess> chip_access_request_{ChipAccess::Live};

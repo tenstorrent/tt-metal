@@ -448,10 +448,7 @@ tt::tt_metal::distributed::MeshWorkload& get_cached_workload(CachedProgramFactor
 // Builds the operation's mesh workload with its program factory, type-erased with the factory's index as the program
 // cache stores it.
 // With `may_queue_kernel_builds`, a factory made from ProgramSpecs builds no workload while work for the device is not
-// sent to it (a dry run, or a device opened without chip access: internal/dry_run.hpp): an internal Metal entry queues
-// the builds of the kernels the specs lower to, and nothing is returned, as there is nothing to use or to cache.
-// Without it a workload is always built, and one made from ProgramSpecs is compiled by its constructor as anywhere
-// else.
+// sent to it (internal/dry_run.hpp): the builds of the kernels the specs lower to are queued and nothing is returned.
 template <DeviceOperationConcept mesh_device_operation_t>
 std::optional<CachedProgramFactory> create_mesh_workload_or_queue_kernel_builds(
     const typename mesh_device_operation_t::operation_attributes_t& operation_attributes,
@@ -483,8 +480,7 @@ std::optional<CachedProgramFactory> create_mesh_workload_or_queue_kernel_builds(
                 tensor_coords.merge(ttnn::MeshCoordinateRange(coord, coord));
             }
         }
-        // The member name queue_kernel_builds is reserved for the spec adapters of
-        // mesh_device_operation_adapter.hpp: a workload factory that defines it is taken to build from ProgramSpecs.
+        // Only the spec adapters of mesh_device_operation_adapter.hpp define queue_kernel_builds.
         if constexpr (requires { &WorkloadFactory::queue_kernel_builds; }) {
             if (may_queue_kernel_builds && tt::tt_metal::internal::dry_run::active(*mesh_device)) {
                 WorkloadFactory::queue_kernel_builds(
@@ -524,8 +520,7 @@ void create_and_cache_mesh_workload(
     auto created = create_mesh_workload_or_queue_kernel_builds<mesh_device_operation_t>(
         operation_attributes, tensor_args, tensor_return_value, mesh_device, /*may_queue_kernel_builds=*/true);
     if (!created) {
-        // Work for the device is not sent and the workload is made from ProgramSpecs: its kernels' builds are queued,
-        // and there is nothing to use or to cache. The output tensors are returned as placed.
+        // The kernel builds are queued: there is nothing to use or to cache.
         return;
     }
     // Cached only after this use returns, so a use that throws leaves the cache unchanged.

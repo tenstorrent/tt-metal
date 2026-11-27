@@ -71,10 +71,7 @@ distributed::MeshWorkload::MeshWorkload(distributed::MeshDevice& mesh_device, co
     impl().compile(&mesh_device);
 }
 
-// ============================================================================
-// Internal Entry Points (tt_metal/api/internal/dry_run.hpp)
-// ============================================================================
-
+// Internal entry point (tt_metal/api/internal/dry_run.hpp).
 void internal::dry_run::queue_kernel_builds(
     distributed::MeshDevice& mesh_device, const distributed::MeshCoordinateRange& devices, const ProgramSpec& spec) {
     // The constructors' lowering, on a Program that stays in here and is never compiled.

@@ -422,8 +422,7 @@ void Cluster::chip_io(const char* what) const {
     if (this->chip_io_enabled()) {
         return;
     }
-    // Blocked calls are expected where a test body reaches for the chip. The first one gets a backtrace in the log, so
-    // that a missing gate in a caller can be found; the rest only count.
+    // The first blocked call gets a backtrace in the log, so that a missing gate can be found; the rest only count.
     if (this->blocked_chip_io_.fetch_add(1, std::memory_order_acq_rel) == 0) {
         TT_THROW("Chip access blocked at Cluster::{}: this cluster's chip I/O is switched off", what);
     }
@@ -1827,8 +1826,7 @@ void Cluster::register_sim_fabric_endpoint_direction(
             static_cast<uint32_t>(direction),
             static_cast<uint32_t>(this->target_type_));
     }
-    // Without chip I/O (a device without chip access, impl/context/chip_access.hpp) nothing is set up on the
-    // simulator: no router will run there, and the next open with chip access builds the routers and registers again.
+    // Without chip I/O nothing is set up on the simulator: no router will run there.
     if (this->target_type_ != tt::TargetDevice::Simulator || !this->chip_io_enabled()) {
         return;
     }

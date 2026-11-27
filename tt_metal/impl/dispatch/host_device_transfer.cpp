@@ -32,8 +32,7 @@ using experimental::per_core_allocation::get_shard_base_address;
 
 void WriteToDeviceSharded(
     Buffer& buffer, ttsl::Span<const uint8_t> host_buffer, const CoreRangeSet* logical_core_filter) {
-    // A dry run sends nothing to the device (experimental/dry_run.hpp). The interleaved path asks the graph tracker's
-    // hook, which says the same.
+    // A dry run sends nothing to the device. The interleaved path asks the graph tracker's hook, which says the same.
     if (internal::dry_run::active(buffer.device())) {
         return;
     }
