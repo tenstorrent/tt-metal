@@ -146,5 +146,6 @@ bh-glx-120-a07u08 first while it is idle or runs a job of ours: it takes our CPU
 | 241797 | bh-glx-120-a07u02 | bh_wan_machines | device | 11-27 11:09:51 PST | 11-27 11:23:27 PST | COMPLETED rc=0 | t832 low-res first steps, HyperFlow 8-step, 243 frames, Sol: default against k=2 and k=4 at 896x512, seeds 0 and 1 |
 | 241853 | bh-glx-120-a07u02 | bh_wan_machines | device | 11-27 11:23:28 PST | 11-27 11:41:18 PST | COMPLETED rc=0 | t832 low-res first steps, standard MiniMax H3 49 forwards, 243 frames, dense: default against k=24 at 896x512, seeds 0 and 1 |
 | 241877 | bh-glx-120-a07u08 | bh_wan_machines | cpu | 11-27 11:47:23 PST | 11-27 11:49:57 PST | COMPLETED rc=0 | t789 scoring 5 clips |
-| 241889 | bh-glx-120-a07u08 | bh_wan_machines | cpu | 11-27 11:49:57 PST | - | RUNNING exit=0:0 | t832 scoring 18 clips |
-| 241890 | bh-glx-120-a07u02 | bh_wan_machines | cpu | never started | - | PENDING exit=0:0 | t832 scoring 18 clips |
+| 241889 | bh-glx-120-a07u08 | bh_wan_machines | cpu | 11-27 11:49:57 PST | 11-27 12:13:15 PST | COMPLETED rc=0 | t832 scoring 18 clips |
+| 241890 | bh-glx-120-a07u02 | bh_wan_machines | cpu | 11-27 12:14:04 PST | 11-27 12:37:58 PST | COMPLETED rc=0 | t832 scoring 18 clips |
+| 241904 | bh-glx-120-a07u08 | bh_wan_machines | cpu | 11-27 12:17:28 PST | 11-27 12:22:53 PST | COMPLETED rc=0 | t832 scoring 17 clips |
