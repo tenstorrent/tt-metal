@@ -14,6 +14,7 @@ device time the op is expected to take there.
 
 Weights: flat_cases.weight_sets (seeded random, N_W sets round-robin over the experts)."""
 
+import functools
 import importlib.util
 import os
 import sys
@@ -224,14 +225,56 @@ class _BlockCfg:
         self.op.close()
 
 
-def _setup(case, device):
-    """(op, device inputs, host inputs, weight sets)."""
+# The host-side work of a test is most of its time (GLM-5.3 4x4 M 320: ~1.4 s the weight sets, ~4.6 s packing them in
+# the plan's bank layout, the device call a few ms): the weight sets and their bfp4 images are made once a shape, the
+# packed weights once a case - the module-scoped `case` fixture keeps a case's tests together, so only the current
+# case's packed weights are held - and the perf test uploads uninitialized weights (bfp matmuls take the same time
+# whatever the bytes are; it checks no output).
+@functools.lru_cache(maxsize=2)
+def _weight_sets(H, I):
+    return cases.weight_sets(H, I)
+
+
+@functools.lru_cache(maxsize=2)
+def _quantized_sets(H, I):
+    q = lambda w: ttnn.to_torch(ttnn.from_torch(w, dtype=ttnn.bfloat4_b, layout=ttnn.TILE_LAYOUT)).float()  # noqa: E731
+    return [tuple(q(w) for w in ws) for ws in _weight_sets(H, I)]
+
+
+_PACKED = {"key": None, "packed": None}  # (the current case's PackedFlatWeights)
+
+
+def _packed_weights(case, device, layout, E):
+    md = cases.MODELS[case.model]
+    key = (case.id, BLOCK_CFG)
+    if _PACKED["key"] != key:
+        _PACKED["key"], _PACKED["packed"] = None, None  # (the previous case's go first)
+        plan = weights_py.moe_block_utils.flat_routed_expert_plan(
+            device, md["H"], md["I"], E, md["E"], case.chunk, weights_bf8=False, pin=1, layout=layout
+        )
+        wsets = _weight_sets(md["H"], md["I"])
+        _PACKED["packed"] = weights_py.pack_flat_weights(
+            [wsets[e % cases.N_W] for e in range(E)], plan.as_dict(), weights_py.W_DTYPES["bf4"]
+        )
+        _PACKED["key"] = key
+    return _PACKED["packed"]
+
+
+@pytest.fixture(scope="module")
+def case(request):
+    """(module-scoped: pytest then runs a case's accuracy, determinism and perf tests together - one packing a case)"""
+    return request.param
+
+
+def _setup(case, device, weights="packed"):
+    """(op, device inputs, host inputs, weight sets); weights "uninitialized": no packing, garbage outputs (perf)."""
     md = cases.MODELS[case.model]
     x, c_, r_, gids, spans = _inputs(case)
-    wsets = cases.weight_sets(md["H"], md["I"])
+    wsets = _weight_sets(md["H"], md["I"])
+    layout = weights_py.flat_layout({"x_ring_fill": False} if BLOCK_CFG else None)
     op = weights_py.FlatRoutedExpert(
         device,
-        [[wsets[e % cases.N_W] for e in range(len(gids))]],
+        "uninitialized" if weights == "uninitialized" else _packed_weights(case, device, layout, len(gids)),
         m=case.chunk,
         H=md["H"],
         I=md["I"],
@@ -239,7 +282,7 @@ def _setup(case, device):
         n_global=md["E"],
         act=md["act"],
         pin=1,
-        layout={"x_ring_fill": False} if BLOCK_CFG else None,
+        layout=layout,
     )
     if BLOCK_CFG:
         op = _BlockCfg(op)
@@ -258,14 +301,13 @@ DEVICE_PARAMS = [{"l1_small_size": 0}]
 
 @pytest.mark.timeout(1800)
 @pytest.mark.parametrize("device_params", DEVICE_PARAMS, indirect=True)
-@pytest.mark.parametrize("case", _params(CASES))
+@pytest.mark.parametrize("case", _params(CASES), indirect=True)
 def test_flat_expert_accuracy(device, case):
     _skip_unless_supported(device)
     md = cases.MODELS[case.model]
     op, args, (x, spans), wsets = _setup(case, device)
     y = ttnn.to_torch(op(*args)).float()
-    q = lambda w: ttnn.to_torch(ttnn.from_torch(w, dtype=ttnn.bfloat4_b, layout=ttnn.TILE_LAYOUT)).float()  # noqa: E731
-    wq = [tuple(q(w) for w in ws) for ws in wsets]
+    wq = _quantized_sets(md["H"], md["I"])
     worst = (1.0, None)
     for e, (o, c) in enumerate(spans):
         if not c:
@@ -286,7 +328,7 @@ def test_flat_expert_accuracy(device, case):
 
 @pytest.mark.timeout(1800)
 @pytest.mark.parametrize("device_params", DEVICE_PARAMS, indirect=True)
-@pytest.mark.parametrize("case", _params(CASES))
+@pytest.mark.parametrize("case", _params(CASES), indirect=True)
 def test_flat_expert_determinism(device, case):
     _skip_unless_supported(device)
     op, args, (x, spans), _ = _setup(case, device)
@@ -305,10 +347,10 @@ def test_flat_expert_determinism(device, case):
 
 @pytest.mark.timeout(1800)
 @pytest.mark.parametrize("device_params", DEVICE_PARAMS, indirect=True)
-@pytest.mark.parametrize("case", _params(CASES, routings=PERF_ROUTINGS))
+@pytest.mark.parametrize("case", _params(CASES, routings=PERF_ROUTINGS), indirect=True)
 def test_flat_expert_perf(device, case):
     _skip_unless_supported(device)
-    op, args, _, _ = _setup(case, device)
+    op, args, _, _ = _setup(case, device, weights="uninitialized")
     ttnn.deallocate(op(*args))  # (warm: program build)
 
     def run():
