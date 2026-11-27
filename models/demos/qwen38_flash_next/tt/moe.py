@@ -602,7 +602,10 @@ class Qwen38MoE:
                 ttnn.bfloat16,
                 memory_config=ttnn.L1_MEMORY_CONFIG,
             )
-            row_major = ttnn.to_layout(bf16, ttnn.ROW_MAJOR_LAYOUT)
+            # TEN-83: avoid a redundant conversion when the router
+            # already supplies ROW_MAJOR logits. The multicore TopK
+            # kernel consumes ROW_MAJOR BF16 input.
+            row_major = bf16 if bf16.layout == ttnn.ROW_MAJOR_LAYOUT else ttnn.to_layout(bf16, ttnn.ROW_MAJOR_LAYOUT)
             indices16 = ttnn.experimental.topk_large_indices(row_major, k=16)
             indices16_tiled = ttnn.to_layout(indices16, ttnn.TILE_LAYOUT)
 
@@ -632,12 +635,16 @@ class Qwen38MoE:
         finally:
             tensors = [
                 bf16,
-                row_major,
                 indices16,
                 indices16_tiled,
             ]
             if ids is not None and ids is not refined_ids:
                 tensors.append(refined_ids)  # the uint16 copy is returned
+
+            # TEN-83: row_major may alias bf16 when no layout
+            # conversion is required. Deallocate it only once.
+            if row_major is not bf16:
+                tensors.append(row_major)
 
             if not success:
                 tensors.extend([ids if ids is not None else refined_ids, selected])

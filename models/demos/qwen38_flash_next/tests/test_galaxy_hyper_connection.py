@@ -111,6 +111,68 @@ def test_expand_streams_copies_embedding(mesh_device):
     torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
 
+@torch.no_grad()
+@parametrize_galaxy()
+@pytest.mark.parametrize(
+    "tokens",
+    [17, 32, 64, 65, 128],
+    ids=["decode17", "decode32", "boundary64", "boundary65", "prefill128"],
+)
+@pytest.mark.parametrize("combine", [True, False], ids=["block", "final"])
+def test_ten83_balanced_stream_reduction(mesh_device, tokens, combine, monkeypatch):
+    """TEN-83: balanced FP32 stream reduction versus sequential baseline."""
+    cfg = ref.text_config()
+    hf_hc = ref.hyper_connection(cfg, seed=83, combine=combine)
+    monkeypatch.setenv("QWEN38_BALANCED_STREAM_REDUCE", "0")
+    hc = _hc(mesh_device, cfg, hf_hc, combine=combine)
+    assert hc.balanced_stream_reduce is False
+
+    h, _ = _inputs(mesh_device.shape[0], tokens, cfg, seed=83)
+    h_tt = to_rows(mesh_device, h[:, None])
+
+    if combine:
+        baseline, baseline_gains = hc.forward_pre(h_tt)
+    else:
+        baseline = hc.mix(h_tt)
+        baseline_gains = None
+
+    monkeypatch.setenv("QWEN38_BALANCED_STREAM_REDUCE", "1")
+    hc = _hc(mesh_device, cfg, hf_hc, combine=combine)
+    assert hc.balanced_stream_reduce is True
+    if combine:
+        optimized, optimized_gains = hc.forward_pre(h_tt)
+    else:
+        optimized = hc.mix(h_tt)
+        optimized_gains = None
+
+    baseline_host = per_device(mesh_device, baseline)
+    optimized_host = per_device(mesh_device, optimized)
+
+    # Both outputs are per-device tensors [rows, cols, N, H].
+    # assert_rows_match expects a row-only reference [rows, N, H],
+    # so compare each chip directly instead.
+    from models.demos.qwen38_flash_next.tests.galaxy import pcc
+
+    worst = min(
+        pcc(optimized_host[r, c], baseline_host[r, c])
+        for r in range(optimized_host.shape[0])
+        for c in range(optimized_host.shape[1])
+    )
+    assert worst >= 0.9999, f"TEN-83 balanced reduction N={tokens}, " f"combine={combine}: worst PCC={worst:.6f}"
+
+    if combine:
+        torch.testing.assert_close(
+            per_device(mesh_device, optimized_gains),
+            per_device(mesh_device, baseline_gains),
+            rtol=0,
+            atol=0,
+        )
+
+    for tensor in (baseline, optimized, baseline_gains, optimized_gains, h_tt):
+        if tensor is not None:
+            ttnn.deallocate(tensor)
+
+
 class _NoReads(dict):
     """A state dict that fails on any tensor lookup: proves the weights came from the device cache."""
 
