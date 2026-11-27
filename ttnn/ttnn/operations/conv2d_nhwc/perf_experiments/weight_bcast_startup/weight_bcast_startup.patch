@@ -1,0 +1,148 @@
+--- a/ttnn/ttnn/operations/conv2d_nhwc/conv2d_nhwc_program_descriptor.py
++++ b/ttnn/ttnn/operations/conv2d_nhwc/conv2d_nhwc_program_descriptor.py
+@@ -93,6 +93,15 @@
+ # A resident weight (read once per core) at most this large never takes the multicast: conv-012's
+ # 8.7 KB weight measured 20.3 us per-core vs 26.1 us multicast.
+ MCAST_MIN_RESIDENT_WEIGHT_BYTES = 64 * 1024
++# Resident-weight broadcast: with resident weights (every core holds the same whole weight for the
++# kernel) one injector reads it from DRAM and multicasts it once, instead of every core reading it.
++# Measured (perf_experiments/weight_bcast_startup, bit-identical on all 47 LOOSE_CASES): conv2d-009
++# 114.5 -> 109.5 us, -012 -23%, -032 -22%, -003 -10%, -027 -10%; conv2d-011 (2 KB weight) +0.9 us.
++# WEIGHT_BCAST_PROLOGUE: one multicast round before the unit loop (receivers ack at kernel start);
++# 0 = each block multicast at its own step, after the reader's fill (measured 009 133.8 us: the
++# injector waits on the slowest core's fill).
++WEIGHT_BCAST_RESIDENT = 1
++WEIGHT_BCAST_PROLOGUE = 1
+ # Injector prefetch (reader CT weight_prefetch): issue step s+1's DRAM read before multicasting step s.
+ WEIGHT_MCAST_PREFETCH = 0
+ WINDOW_STAGING_DEPTH = 2  # alternating halves: DRAM bank runs into one while the other drains
+@@ -966,6 +975,8 @@
+         for index, (page_size, num_pages) in sorted(layout.items())
+     ]
+ 
++    weight_resident = _weight_resident(g, num_n_blocks, num_k_blocks, plan.weight_depth, weight_mcast)
++    weight_bcast = bool(WEIGHT_BCAST_RESIDENT and weight_resident and len(assignment) >= 2)
+     bank_run = _bank_run_applies(g, plan, fm, input_tensor, output_tensor, num_n_blocks)
+     bank_run_coalesced = bank_run and _bank_run_coalesced_write(plan, output_tensor, num_n_blocks)
+     # --- shared named CT args (single source of truth for every knob) --------
+@@ -1061,7 +1072,9 @@
+         pad_mode=PAD_MODE_CODE[padding_mode],
+         bank_run=1 if bank_run else 0,
+         bank_run_coalesced=1 if bank_run_coalesced else 0,
+-        weight_resident=int(_weight_resident(g, num_n_blocks, num_k_blocks, plan.weight_depth, weight_mcast)),
++        weight_resident=int(weight_resident),
++        weight_bcast=int(weight_bcast),
++        weight_bcast_prologue=int(weight_bcast and WEIGHT_BCAST_PROLOGUE),
+         bank_run_piece=max(1, BANK_RUN_PIECE_BYTES // in_page_bytes),
+         out_write_batch=_out_write_batch(g, plan.regime, bm, fm) if bank_run else 1,
+         tilize_from_window=int(tfw),
+@@ -1160,6 +1173,12 @@
+             sender_cfg = ttnn.McastExplicitFixedSenderConfig([cores[k * group_size] for k in range(groups)])
+         w_mcast = ttnn.Mcast(device, ttnn.McastConfig(handshake=True), all_cores, group_size, sender_cfg)
+         w_mcast.attach(descriptor, "weight_mcast", [reader], 0)
++    elif weight_bcast:
++        # Resident-weight broadcast: one fixed injector (the first core) for the whole receiver set.
++        cores = ttnn.corerange_to_cores(all_cores, None, True)
++        sender_cfg = ttnn.McastExplicitFixedSenderConfig([cores[0]])
++        w_mcast = ttnn.Mcast(device, ttnn.McastConfig(handshake=True), all_cores, len(cores), sender_cfg)
++        w_mcast.attach(descriptor, "weight_mcast", [reader], 0)
+     else:
+         ttnn.attach_absent_mcast(reader, "weight_mcast")
+     descriptor.kernels = [reader, writer, compute]
+--- a/ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_reader.cpp
++++ b/ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_reader.cpp
+@@ -171,6 +171,17 @@
+ static_assert(
+     !weight_resident || (!weight_mcast && num_n_blocks == 1 && num_bands == 1 && weight_depth % num_k_blocks == 0),
+     "resident weights need one identical K-block sequence per unit");
++// Resident-weight broadcast (host WEIGHT_BCAST_RESIDENT, CT weight_bcast): with resident weights every
++// core holds the SAME num_k_blocks blocks (slots 0..num_k_blocks-1) for the whole kernel, so ONE
++// injector reads them from DRAM and multicasts them once (on the weight multicast channel) instead of
++// every core reading the whole weight (conv2d-009: 110 cores x 78 KB = 8.6 MB of DRAM reads racing the
++// first window fills). weight_bcast_prologue: the whole resident weight in one multicast round before
++// the unit loop (receivers ack at kernel start, so the injector never waits on another core's fill);
++// otherwise each block is multicast at its own step (after the reader's fill when fill_before_weight).
++// Slots num_k_blocks..weight_depth-1 (weight_depth > num_k_blocks) are local L1 copies of slot s % nkb.
++constexpr bool weight_bcast = get_named_compile_time_arg_val("weight_bcast") != 0;
++constexpr bool weight_bcast_prologue = weight_bcast && get_named_compile_time_arg_val("weight_bcast_prologue") != 0;
++static_assert(!weight_bcast || weight_resident, "the weight broadcast is a resident-weight mode");
+ constexpr uint32_t bank_run_piece = get_named_compile_time_arg_val("bank_run_piece");  // pages per read
+ static_assert(
+     !bank_run || (!is_window && num_taps == 1 && chunks_per_tap == 1 && num_bands == 1),
+@@ -297,11 +308,13 @@
+     constexpr auto w_mcast = dataflow_kernel_lib::McastArgs<
+         get_named_compile_time_arg_val("weight_mcast_ct_offset"),
+         get_named_compile_time_arg_val("weight_mcast_rt_offset")>();
+-    static_assert(w_mcast.active == weight_mcast, "weight_mcast CT flag and the attached channel disagree");
++    static_assert(
++        w_mcast.active == (weight_mcast || weight_bcast), "weight_mcast CT flag and the attached channel disagree");
+     Noc noc;
+     auto w_sender = w_mcast.optional_sender(noc);
+     auto w_receiver = w_mcast.optional_receiver(noc);
+     const uint32_t w_cb_base = get_write_ptr(cb_weight_tiles);
++    [[maybe_unused]] const bool w_injector = weight_bcast && w_mcast.should_send(0);
+     // Weight step s (global, identical on every core) lands in slot s % weight_depth. Its injector —
+     // a fixed core, or the rotating sender whose phase is s — reads the K-block from DRAM into that
+     // slot; finish_weight_step broadcasts it (every core's slot has the same address), every other
+@@ -309,6 +322,8 @@
+     auto injects = [&](uint32_t step) -> bool {
+         if constexpr (weight_mcast) {
+             return w_mcast.should_send(step);
++        } else if constexpr (weight_bcast) {
++            return !weight_bcast_prologue && w_injector && step < num_k_blocks;
+         } else {
+             return true;  // no multicast: every core reads its own weights
+         }
+@@ -320,6 +335,14 @@
+             } else {
+                 w_receiver->receive(step);
+             }
++        } else if constexpr (weight_bcast && !weight_bcast_prologue) {
++            if (step < num_k_blocks) {
++                if (w_injector) {
++                    w_sender->send(w_base, w_base, weight_block_bytes);
++                } else {
++                    w_receiver->receive(step);
++                }
++            }
+         }
+     };
+ 
+@@ -391,6 +414,21 @@
+     [[maybe_unused]] uint32_t sl_dst[is_sharded ? num_slices : 1];
+     [[maybe_unused]] uint32_t sl_bytes[is_sharded ? num_slices : 1];
+ 
++    if constexpr (weight_bcast_prologue) {
++        // Slots 0..num_k_blocks-1 are free (nothing pushed yet): the whole resident weight lands in one
++        // multicast round; the unit loop then only reserves / pushes them.
++        MaybeDeviceZoneScope("reader_w_bcast");
++        if (w_injector) {
++            for (uint32_t kb = 0; kb < num_k_blocks; ++kb) {
++                load_weight_block(w_acc, b_acc, kb, 0, 0, w_cb_base + kb * weight_block_bytes);
++            }
++            noc_async_read_barrier();
++            w_sender->send(w_cb_base, w_cb_base, num_k_blocks * weight_block_bytes);
++        } else {
++            w_receiver->receive(0);
++        }
++    }
++
+     uint32_t cached_m_block = 0xFFFFFFFFu, cached_band = 0xFFFFFFFFu;
+     [[maybe_unused]] uint32_t prefetched_step = 0xFFFFFFFFu;  // weight step whose DRAM read was prefetched
+ 
+@@ -442,6 +480,15 @@
+                     !(weight_resident && w_step >= weight_depth)) {
+                     load_weight_block(w_acc, b_acc, kb, n_block, band, w_base);
+                 }
++                if constexpr (weight_bcast && weight_depth > num_k_blocks) {
++                    if (w_step >= num_k_blocks && w_step < weight_depth) {
++                        // Extra resident slot: copy slot w_step % nkb (already received) locally.
++                        noc_async_read(
++                            get_noc_addr(w_cb_base + (w_step % num_k_blocks) * weight_block_bytes),
++                            w_base,
++                            weight_block_bytes);
++                    }
++                }
+                 if constexpr (weight_mcast) {
+                     ASSERT(w_base == w_cb_base + (w_step % weight_depth) * weight_block_bytes);
+                 }

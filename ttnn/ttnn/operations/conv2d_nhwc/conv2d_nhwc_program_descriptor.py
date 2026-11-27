@@ -93,6 +93,13 @@ MCAST_PARTIAL_MAX_STREAM_BYTES = 8 * 1024 * 1024
 # A resident weight (read once per core) at most this large never takes the multicast: conv-012's
 # 8.7 KB weight measured 20.3 us per-core vs 26.1 us multicast.
 MCAST_MIN_RESIDENT_WEIGHT_BYTES = 64 * 1024
+# Resident-weight broadcast: with resident weights (every core holds the same whole weight for the
+# kernel) one injector reads it from DRAM and multicasts it once, instead of every core reading it.
+# Measured (perf_experiments/weight_bcast_startup, bit-identical on all 47 LOOSE_CASES): conv2d-009
+# 114.5 -> 109.5 us, -012 -23%, -032 -22%, -003 -10%, -027 -10%. One multicast round before the unit
+# loop. Carve-out (measured regression): a single-tile resident weight — conv2d-011's 2 KB weight
+# measured 8.2 -> 9.1 us (+11%): the multicast handshake costs more than one tile read per core.
+WEIGHT_BCAST_RESIDENT = 1
 # Injector prefetch (reader CT weight_prefetch): issue step s+1's DRAM read before multicasting step s.
 WEIGHT_MCAST_PREFETCH = 0
 WINDOW_STAGING_DEPTH = 2  # alternating halves: DRAM bank runs into one while the other drains
@@ -380,7 +387,7 @@ def _fullk_layout_adjust(layout, nkb, fm, a_bf8):
     return layout
 
 
-def _fullk_plan(g, plan, has_bias, fm, num_banks, budget, out_tiled, in_dtype):
+def _fullk_plan(g, plan, has_bias, fm, num_banks, budget, out_tiled, in_dtype, padding_mode):
     """The solved plan with block_k = K when tfw applies on fp32 DEST, the whole-K footprint fits and the
     tfw window keeps its depth; else plan."""
     if not FULLK_ON_TFW or not _tfw_applies(g, plan, out_tiled, 0) or plan.block_k_tiles >= g.K_band_tiles:
@@ -408,9 +415,9 @@ def _fullk_plan(g, plan, has_bias, fm, num_banks, budget, out_tiled, in_dtype):
     cand = replace(
         plan, k_block_taps=taps, k_block_chunk_tiles=chunk, block_k_tiles=bk, weight_depth=depth, l1_bytes=l1
     )
-    window_bytes = plan.cache_rows * plan.cache_cols * g.tap_stride * g.e_act
     # Keep the tfw window depth the solved plan gets (a second window lets fill N+1 land while compute
-    # tilizes from fill N; conv2d-029 measured 1542 -> 1884 us when whole K cost it).
+    # tilizes from fill N; conv2d-029 measured 1542 -> 1884 us when whole K cost it). The window CBs come
+    # from _tfw_window_cbs, the descriptor's own function (untilize_into_window's larger page included).
     base_layout = _cb_layout(
         g,
         plan.regime,
@@ -423,18 +430,88 @@ def _fullk_plan(g, plan, has_bias, fm, num_banks, budget, out_tiled, in_dtype):
         num_banks,
         plan.weight_depth,
     )
-    base_layout.pop(CB_IM2COL_ROWS)
-    base_rest = sum(p * n for p, n in base_layout.values()) - window_bytes
-    win_depth = TFW_WINDOW_DEPTH if base_rest + TFW_WINDOW_DEPTH * window_bytes <= budget else 1
+    win_depth = _tfw_window_cbs(g, plan, padding_mode, base_layout, budget).depth
     layout = _cb_layout(
         g, plan.regime, plan.block_h_out, plan.block_w_out, plan.block_n_tiles, bk, has_bias, fm, num_banks, depth
     )
-    layout.pop(CB_IM2COL_ROWS)
-    layout[CB_WINDOW_CACHE] = (window_bytes, win_depth)
+    _tfw_window_cbs(g, plan, padding_mode, layout, budget, depth=win_depth)
     _fullk_layout_adjust(layout, nkb, fm, _a_bf8(g, fm, in_dtype))
     if sum(p * n for p, n in layout.values()) > budget:
         return plan
     return cand
+
+
+# untilize_into_window: with TILE input the compute kernel's untilize packs each input tile-block (one
+# 32-pixel tile-row x the whole tap slot) straight into the window page, so the reader runs no placement
+# copies, cb_input_rows is a 1-page compute -> reader token and the compute <-> reader ping-pong is gone.
+# An untilized tile-row is 32 consecutive slots starting at window column 32*wt - iw_base, which is not
+# aligned to the window: the first / last tile-columns of a row are partial and their other rows land up to
+# 31 slots left / right of the row. Window rows therefore sit at pitch cache_cols + 31 with the row
+# origin 31 slots into the page: those spills only ever hit the inter-row gap, never a real slot
+# (L1: window page grows from rows*cols to rows*(cols+31)+31 slots, cb_input_rows shrinks to one page;
+# measured conv2d-043 124.7 -> 94.8 us, conv2d-009 115.4 -> 108.9 us, footprint 640 -> 703 KB, same plan).
+UIW_ORIGIN = 31
+
+
+def _uiw_mapped_cols_in_window(g, plan, reflect):
+    """reflect / replicate: every out-of-image window column's mapped pixel lies among the same window's
+    in-image columns, on every w-block (the reader copies it slot-to-slot after compute's untilize, and
+    the fill's tile range — hence every packed tile's spill — is the zeros-mode one)."""
+    for w_blk in range(_cdiv(g.W_out, plan.block_w_out)):
+        w0 = w_blk * plan.block_w_out
+        valid_w = min(g.W_out - w0, plan.block_w_out)
+        iw_base = w0 * g.s_w - g.pl
+        need_cols = (valid_w - 1) * g.s_w + (g.kW - 1) * g.d_w + 1
+        lo, hi = max(0, iw_base), min(g.W, iw_base + need_cols)  # in-image columns [lo, hi)
+        if lo >= hi:
+            return False
+        for iw in range(iw_base, iw_base + need_cols):
+            if 0 <= iw < g.W:
+                continue
+            m = (-iw if iw < 0 else 2 * (g.W - 1) - iw) if reflect else (0 if iw < 0 else g.W - 1)
+            if not (lo <= m < hi):
+                return False
+    return True
+
+
+def _uiw_applies(g, plan, padding_mode):
+    """Untilized tile-row == 32 whole window slots (one channel band covering the tap slot) and the
+    window is tilized in place by compute (tfw). zeros, reflect and replicate (mapped columns inside the
+    window, _uiw_mapped_cols_in_window); circular maps a window edge to the far image edge, whose tile
+    would pack outside the window row (inexpressible: kept on the HEAD path)."""
+    if not (g.tiled and g.num_bands == 1 and _in_ct_block(g) * 32 == g.tap_stride):
+        return False
+    if padding_mode == "zeros":
+        return True
+    if padding_mode not in ("reflect", "replicate"):
+        return False
+    return _uiw_mapped_cols_in_window(g, plan, padding_mode == "reflect")
+
+
+@dataclass(frozen=True)
+class TfwWindow:
+    depth: int
+    uiw: bool
+    pitch: int  # window row pitch, slots
+    origin: int  # window row origin, slots
+
+
+def _tfw_window_cbs(g, plan, padding_mode, layout, budget, depth=None):
+    """tilize_from_window's CBs, in place on a _cb_layout: cb_im2col_rows out, whole-window pages in
+    (untilize_into_window: rows at pitch cache_cols + 31 from slot 31, cb_input_rows a one-page token).
+    Two pages when they fit the budget (depth=None), else one; or the given depth. Shared by the
+    descriptor and _fullk_plan, so both budget the same window."""
+    layout.pop(CB_IM2COL_ROWS)
+    uiw = _uiw_applies(g, plan, padding_mode)
+    pitch, origin = (plan.cache_cols + UIW_ORIGIN, UIW_ORIGIN) if uiw else (plan.cache_cols, 0)
+    window_bytes = (plan.cache_rows * pitch + origin) * g.tap_stride * g.e_act
+    if uiw:
+        layout[CB_INPUT_ROWS] = (layout[CB_INPUT_ROWS][0], 1)  # compute (pack) -> reader token per fill
+    rest = sum(p * n for k, (p, n) in layout.items() if k != CB_WINDOW_CACHE)
+    if depth is None:
+        depth = TFW_WINDOW_DEPTH if rest + TFW_WINDOW_DEPTH * window_bytes <= budget else 1
+    layout[CB_WINDOW_CACHE] = (window_bytes, depth)
+    return TfwWindow(depth, uiw, pitch, origin)
 
 
 def _cb_layout(g, regime, bh, bw, block_n, block_k, has_bias, fm, num_banks, weight_depth=WEIGHT_DEPTH):
@@ -865,7 +942,7 @@ def create_program_descriptor(
         _FIDELITY_PHASES[compute_cfg.math_fidelity],
         num_banks,
     )
-    plan = _fullk_plan(g, plan, has_bias, fm, num_banks, budget, out_tiled, in_dtype)
+    plan = _fullk_plan(g, plan, has_bias, fm, num_banks, budget, out_tiled, in_dtype, padding_mode)
     staging_px = _staging_px(g, num_banks)
     shard = _shard_map(g, input_tensor)
     if g.tiled:
@@ -936,19 +1013,15 @@ def create_program_descriptor(
     # tilizes from fill N when two fit). Same plan as the gather path: the footprint only shrinks
     # (cb_im2col_rows out, at most one extra window in, checked against the budget), and the freed L1
     # is not re-spent by the solve.
-    tfw_window_depth = 1
+    tfw_window_depth, uiw = 1, False
+    win_pitch, win_origin = plan.cache_cols, 0
     if tfw:
-        rows, cols = plan.cache_rows, plan.cache_cols
-        window_bytes = rows * cols * g.tap_stride * g.e_act
-        layout.pop(CB_IM2COL_ROWS)
-        # A second window (fill N+1 overlapping compute on fill N) only when it fits the solve's budget;
-        # else one window: the reader refills it once compute has tilized its last K-block from it.
-        rest = sum(p * n for p, n in layout.values()) - window_bytes
-        tfw_window_depth = TFW_WINDOW_DEPTH if rest + TFW_WINDOW_DEPTH * window_bytes <= budget else 1
-        layout[CB_WINDOW_CACHE] = (window_bytes, tfw_window_depth)
+        win = _tfw_window_cbs(g, plan, padding_mode, layout, budget)
+        tfw_window_depth, uiw, win_pitch, win_origin = win.depth, win.uiw, win.pitch, win.origin
     if os.environ.get(LOG_PLAN_ENV):
         print(
             f"conv2d_nhwc tilize_from_window={int(tfw)} window_depth={tfw_window_depth} a_bf8={int(a_bf8)} "
+            f"untilize_into_window={int(uiw)} win_pitch={win_pitch} nkb={num_k_blocks} "
             f"l1={sum(p * n for p, n in layout.values())} budget={budget}"
         )
     # Whole-unit output CB (see OUTPUT_ROWS_DEPTH): grows the footprint only by this, against the same budget.
@@ -966,6 +1039,9 @@ def create_program_descriptor(
         for index, (page_size, num_pages) in sorted(layout.items())
     ]
 
+    weight_resident = _weight_resident(g, num_n_blocks, num_k_blocks, plan.weight_depth, weight_mcast)
+    single_tile_weight = num_k_blocks * bk * bn == 1
+    weight_bcast = bool(WEIGHT_BCAST_RESIDENT and weight_resident and len(assignment) >= 2 and not single_tile_weight)
     bank_run = _bank_run_applies(g, plan, fm, input_tensor, output_tensor, num_n_blocks)
     bank_run_coalesced = bank_run and _bank_run_coalesced_write(plan, output_tensor, num_n_blocks)
     # --- shared named CT args (single source of truth for every knob) --------
@@ -1061,7 +1137,8 @@ def create_program_descriptor(
         pad_mode=PAD_MODE_CODE[padding_mode],
         bank_run=1 if bank_run else 0,
         bank_run_coalesced=1 if bank_run_coalesced else 0,
-        weight_resident=int(_weight_resident(g, num_n_blocks, num_k_blocks, plan.weight_depth, weight_mcast)),
+        weight_resident=int(weight_resident),
+        weight_bcast=int(weight_bcast),
         bank_run_piece=max(1, BANK_RUN_PIECE_BYTES // in_page_bytes),
         out_write_batch=_out_write_batch(g, plan.regime, bm, fm) if bank_run else 1,
         tilize_from_window=int(tfw),
@@ -1069,6 +1146,9 @@ def create_program_descriptor(
         # measured mixed (conv2d-030 +7%, -015 +5%, -047 +4%, -029 +3%, -040 -13%), so the order stays.
         fill_before_weight=int(tfw and plan.weight_depth == 1),
         tfw_window_depth=tfw_window_depth,
+        untilize_into_window=int(uiw),
+        win_pitch=win_pitch,
+        win_origin=win_origin,
         zero_im2col_ring=int(plan.regime == "direct" or (out_tiled and g.W_out % 32 != 0)),
     )
     named = list(common.items())
@@ -1159,6 +1239,12 @@ def create_program_descriptor(
         else:
             sender_cfg = ttnn.McastExplicitFixedSenderConfig([cores[k * group_size] for k in range(groups)])
         w_mcast = ttnn.Mcast(device, ttnn.McastConfig(handshake=True), all_cores, group_size, sender_cfg)
+        w_mcast.attach(descriptor, "weight_mcast", [reader], 0)
+    elif weight_bcast:
+        # Resident-weight broadcast: one fixed injector (the first core) for the whole receiver set.
+        cores = ttnn.corerange_to_cores(all_cores, None, True)
+        sender_cfg = ttnn.McastExplicitFixedSenderConfig([cores[0]])
+        w_mcast = ttnn.Mcast(device, ttnn.McastConfig(handshake=True), all_cores, len(cores), sender_cfg)
         w_mcast.attach(descriptor, "weight_mcast", [reader], 0)
     else:
         ttnn.attach_absent_mcast(reader, "weight_mcast")

@@ -171,6 +171,16 @@ constexpr bool weight_resident = get_named_compile_time_arg_val("weight_resident
 static_assert(
     !weight_resident || (!weight_mcast && num_n_blocks == 1 && num_bands == 1 && weight_depth % num_k_blocks == 0),
     "resident weights need one identical K-block sequence per unit");
+// Resident-weight broadcast (host WEIGHT_BCAST_RESIDENT, CT weight_bcast): with resident weights every
+// core holds the SAME num_k_blocks blocks (slots 0..num_k_blocks-1) for the whole kernel, so ONE
+// injector reads them from DRAM and multicasts them once (on the weight multicast channel) instead of
+// every core reading the whole weight (conv2d-009: 110 cores x 78 KB = 8.6 MB of DRAM reads racing the
+// first window fills), as one multicast round before the unit loop (receivers ack at kernel start, so
+// the injector never waits on another core's fill; multicasting each block at its own step instead
+// measured 009 133.8 us — the injector then waits on the slowest core's first fill).
+// Slots num_k_blocks..weight_depth-1 (weight_depth > num_k_blocks) are local L1 copies of slot s % nkb.
+constexpr bool weight_bcast = get_named_compile_time_arg_val("weight_bcast") != 0;
+static_assert(!weight_bcast || weight_resident, "the weight broadcast is a resident-weight mode");
 constexpr uint32_t bank_run_piece = get_named_compile_time_arg_val("bank_run_piece");  // pages per read
 static_assert(
     !bank_run || (!is_window && num_taps == 1 && chunks_per_tap == 1 && num_bands == 1),
@@ -214,7 +224,17 @@ constexpr bool packet_copy = is_window && !run_copy && k_block_chunk_tiles * 32 
 constexpr bool tfw = get_named_compile_time_arg_val("tilize_from_window") != 0;
 constexpr bool fill_before_weight = get_named_compile_time_arg_val("fill_before_weight") != 0;
 static_assert(!tfw || (is_window && slot_bytes % (32 * e_act) == 0), "tfw: tile-multiple window slots");
-constexpr uint32_t window_bytes = cache_rows * cache_cols * slot_bytes;
+// untilize_into_window: compute packs the fill's untilized tile-rows straight into the window page
+// (conv2d_nhwc_compute.cpp untilize_into_window); the reader only writes the zero slots (zeros padding),
+// waits for compute's one-page token on cb_input_rows, then fixes the out-of-image columns — zeros:
+// re-zeroes the right padding columns a partial last input tile-column overwrote (img_w % 32 != 0);
+// reflect / replicate: copies each from its mapped in-window column — and pushes the window. Window rows
+// sit at win_pitch slots with win_origin slots of lead-in (gather path: cache_cols / 0).
+constexpr bool uiw = get_named_compile_time_arg_val("untilize_into_window") != 0;
+constexpr uint32_t win_pitch = get_named_compile_time_arg_val("win_pitch");
+constexpr uint32_t win_origin = get_named_compile_time_arg_val("win_origin");
+static_assert(!uiw || (tfw && in_tiled && whole_row_copy && pad_mode != conv2d_nhwc::PAD_CIRCULAR), "uiw domain");
+constexpr uint32_t window_bytes = (cache_rows * win_pitch + win_origin) * slot_bytes;
 constexpr uint32_t window_pages = tfw ? get_named_compile_time_arg_val("tfw_window_depth") : 1;
 
 // Zero an L1 range over the NoC (never a RISC store loop): the first MEM_ZEROS_SIZE bytes come from
@@ -297,11 +317,13 @@ void kernel_main() {
     constexpr auto w_mcast = dataflow_kernel_lib::McastArgs<
         get_named_compile_time_arg_val("weight_mcast_ct_offset"),
         get_named_compile_time_arg_val("weight_mcast_rt_offset")>();
-    static_assert(w_mcast.active == weight_mcast, "weight_mcast CT flag and the attached channel disagree");
+    static_assert(
+        w_mcast.active == (weight_mcast || weight_bcast), "weight_mcast CT flag and the attached channel disagree");
     Noc noc;
     auto w_sender = w_mcast.optional_sender(noc);
     auto w_receiver = w_mcast.optional_receiver(noc);
     const uint32_t w_cb_base = get_write_ptr(cb_weight_tiles);
+    [[maybe_unused]] const bool w_injector = weight_bcast && w_mcast.should_send(0);
     // Weight step s (global, identical on every core) lands in slot s % weight_depth. Its injector —
     // a fixed core, or the rotating sender whose phase is s — reads the K-block from DRAM into that
     // slot; finish_weight_step broadcasts it (every core's slot has the same address), every other
@@ -309,6 +331,8 @@ void kernel_main() {
     auto injects = [&](uint32_t step) -> bool {
         if constexpr (weight_mcast) {
             return w_mcast.should_send(step);
+        } else if constexpr (weight_bcast) {
+            return false;  // the prologue broadcast already delivered every resident block
         } else {
             return true;  // no multicast: every core reads its own weights
         }
@@ -391,6 +415,21 @@ void kernel_main() {
     [[maybe_unused]] uint32_t sl_dst[is_sharded ? num_slices : 1];
     [[maybe_unused]] uint32_t sl_bytes[is_sharded ? num_slices : 1];
 
+    if constexpr (weight_bcast) {
+        // Slots 0..num_k_blocks-1 are free (nothing pushed yet): the whole resident weight lands in one
+        // multicast round; the unit loop then only reserves / pushes them.
+        MaybeDeviceZoneScope("reader_w_bcast");
+        if (w_injector) {
+            for (uint32_t kb = 0; kb < num_k_blocks; ++kb) {
+                load_weight_block(w_acc, b_acc, kb, 0, 0, w_cb_base + kb * weight_block_bytes);
+            }
+            noc_async_read_barrier();
+            w_sender->send(w_cb_base, w_cb_base, num_k_blocks * weight_block_bytes);
+        } else {
+            w_receiver->receive(0);
+        }
+    }
+
     uint32_t cached_m_block = 0xFFFFFFFFu, cached_band = 0xFFFFFFFFu;
     [[maybe_unused]] uint32_t prefetched_step = 0xFFFFFFFFu;  // weight step whose DRAM read was prefetched
 
@@ -441,6 +480,15 @@ void kernel_main() {
                 if (!(weight_prefetch && prefetched_step == w_step) && injects(w_step) &&
                     !(weight_resident && w_step >= weight_depth)) {
                     load_weight_block(w_acc, b_acc, kb, n_block, band, w_base);
+                }
+                if constexpr (weight_bcast && weight_depth > num_k_blocks) {
+                    if (w_step >= num_k_blocks && w_step < weight_depth) {
+                        // Extra resident slot: copy slot w_step % nkb (already received) locally.
+                        noc_async_read(
+                            get_noc_addr(w_cb_base + (w_step % num_k_blocks) * weight_block_bytes),
+                            w_base,
+                            weight_block_bytes);
+                    }
                 }
                 if constexpr (weight_mcast) {
                     ASSERT(w_base == w_cb_base + (w_step % weight_depth) * weight_block_bytes);
@@ -574,7 +622,7 @@ void kernel_main() {
                                                 ? (ih >= 0 && ih < static_cast<int32_t>(img_h) && c_a < c_b)
                                                 : true;
                         const uint32_t ih_src = conv2d_nhwc::map_coord(ih, img_h);
-                        const uint32_t slot_row = win_base + r * cache_cols * slot_bytes;
+                        const uint32_t slot_row = win_base + (r * win_pitch + win_origin) * slot_bytes;
                         // out-of-bounds slots: explicit zero copy (or mapped-pixel read) on every fill (they
                         // face real weights). TILE input places mapped pixels from the untilized rows.
                         for (uint32_t c = 0; c < need_cols; ++c) {
@@ -591,6 +639,9 @@ void kernel_main() {
                         }
                         if (!row_in) {
                             continue;
+                        }
+                        if constexpr (uiw) {
+                            continue;  // compute packs this row's tiles into the window itself
                         }
                         if constexpr (in_tiled) {
                             for (uint32_t wt = ft.wt_lo; wt <= ft.wt_hi; ++wt) {
@@ -683,7 +734,48 @@ void kernel_main() {
                             }
                         }
                     }
-                    if constexpr (in_tiled) {
+                    if constexpr (uiw) {
+                        {
+                            MaybeDeviceZoneScope("reader_uiw_token");  // compute's untilize into this page
+                            cb_wait_front(cb_input_rows, 1);
+                        }
+                        if constexpr (pad_mode != conv2d_nhwc::PAD_ZEROS) {
+                            // reflect / replicate: each out-of-image column is a slot-to-slot copy of its
+                            // mapped column, an in-image slot of the same window row (host
+                            // _uiw_mapped_cols_in_window). Also overwrites the packed W padding at [c_b, ...).
+                            for (uint32_t r = 0; r < need_rows; ++r) {
+                                const uint32_t slot_row = win_base + (r * win_pitch + win_origin) * slot_bytes;
+                                for (uint32_t c = 0; c < need_cols; ++c) {
+                                    if (c >= c_a && c < c_b) {
+                                        continue;
+                                    }
+                                    const uint32_t m = conv2d_nhwc::map_coord(iw_base + static_cast<int32_t>(c), img_w);
+                                    noc_async_read(
+                                        get_noc_addr(
+                                            slot_row +
+                                            static_cast<uint32_t>(static_cast<int32_t>(m) - iw_base) * slot_bytes),
+                                        slot_row + c * slot_bytes,
+                                        slot_bytes);
+                                }
+                            }
+                        } else if constexpr (img_w % 32 != 0) {
+                            // The last input tile-column's W padding was packed over columns [c_b, ...).
+                            if (c_b < need_cols) {
+                                for (uint32_t r = 0; r < need_rows; ++r) {
+                                    const int32_t ih = ih_base + static_cast<int32_t>(r);
+                                    if (ih < 0 || ih >= static_cast<int32_t>(img_h) || c_a >= c_b) {
+                                        continue;
+                                    }
+                                    const uint32_t slot_row = win_base + (r * win_pitch + win_origin) * slot_bytes;
+                                    for (uint32_t c = c_b; c < need_cols; ++c) {
+                                        noc_async_read(get_noc_addr(zero_row), slot_row + c * slot_bytes, slot_bytes);
+                                    }
+                                }
+                            }
+                        }
+                        noc_async_read_barrier();
+                        cb_pop_front(cb_input_rows, 1);
+                    } else if constexpr (in_tiled) {
                         while (pq_n > 0) {
                             place_oldest_batch();
                         }

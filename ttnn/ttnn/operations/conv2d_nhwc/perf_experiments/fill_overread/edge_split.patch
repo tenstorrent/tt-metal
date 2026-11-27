@@ -1,0 +1,368 @@
+diff --git a/ttnn/ttnn/operations/conv2d_nhwc/conv2d_nhwc_program_descriptor.py b/tmp/fo_patch/ttnn/ttnn/operations/conv2d_nhwc/conv2d_nhwc_program_descriptor.py
+index 8662615c142..651d89f441f 100644
+--- a/ttnn/ttnn/operations/conv2d_nhwc/conv2d_nhwc_program_descriptor.py
++++ b/ttnn/ttnn/operations/conv2d_nhwc/conv2d_nhwc_program_descriptor.py
+@@ -39,6 +39,7 @@ CB_WINDOW_STAGING = 7  # reader-private: bank-run DRAM staging for the window fi
+ CB_INPUT_SHARD = 8  # zero-copy over this core's own activation shard (BLOCK / WIDTH sharded input)
+ CB_INPUT_TILES = 9  # reader -> compute: TILE-input band tiles of one window row x 32 columns (R12)
+ CB_INPUT_ROWS = 10  # compute -> reader: those tiles untilized (window format), placed into the window
++CB_FILL_EXP = 11  # writer-private: edge-split exponent staging (block-float TILE input, see _edge_split_applies)
+ NUM_CIRCULAR_BUFFERS = 64  # length of ComputeConfigDescriptor.unpack_to_dest_mode (one entry per CB index)
+ 
+ # --- Block-schedule constants (op_design.md §Axes / §Buffer-depth knobs) -----
+@@ -362,6 +363,29 @@ FULLK_ON_TFW = 1
+ BF8_TILE_BYTES = 1088
+ 
+ 
++# Edge split (kernels/conv2d_nhwc_common.hpp FillTiles): a TILE-input fill's partial edge tile-columns
++# (<= 16 needed pixels) are gathered as face rows into packed edge blocks instead of being read and
++# untilized whole (conv2d-009: 45 -> 16 untilize blocks per fill; 117.3 -> 110.1 us, conv2d-008
++# 153.4 -> 148.2 us; measured slower on conv2d-013 21.7 -> 23.6 us and conv2d-015 41.6 -> 43.2 us, where
++# the writer's per-edge-tile small-read issue cost outweighs the untilize it saves).
++EDGE_SPLIT = 1
++
++
++def _edge_split_applies(g, plan, fm, padding_mode):
++    """Face-row reads need L1 sources (16 B NoC alignment; DRAM reads need 64 B on BH) and >= 16 B face rows
++    (bfloat8_b / bfloat16 / float32 tiles; bfloat4_b's are 8 B). Zeros padding: the mapped out-of-image
++    columns of the other modes can sit in any tile-column."""
++    exp = 0 if fm.t_in % 512 == 0 else 64
++    return bool(
++        EDGE_SPLIT
++        and plan.regime == "window"
++        and fm.in_tiled
++        and g.sharded
++        and padding_mode == "zeros"
++        and (fm.t_in - exp) // 64 >= 16
++    )
++
++
+ def _a_bf8(g, fm, in_dtype):
+     """Tilize the A block to bfloat8_b. Lossless only for bfloat8_b TILE input on one band: an A tile row
+     is one pixel x 32 channels of a 32-aligned channel tile (tap_stride % 32 == 0), so its two 16-value
+@@ -924,6 +948,7 @@ def create_program_descriptor(
+         CB_WINDOW_STAGING: act_dtype,
+         CB_INPUT_TILES: in_dtype,
+         CB_INPUT_ROWS: act_dtype,
++        CB_FILL_EXP: in_dtype,
+     }
+     layout = _cb_layout(
+         g, plan.regime, plan.block_h_out, plan.block_w_out, bn, bk, has_bias, fm, num_banks, plan.weight_depth
+@@ -955,6 +980,14 @@ def create_program_descriptor(
+     out_page, out_pages = layout[CB_OUTPUT_ROWS]
+     if bm * bn > out_pages and sum(p * n for p, n in layout.values()) + (bm * bn - out_pages) * out_page <= budget:
+         layout[CB_OUTPUT_ROWS] = (out_page, bm * bn)
++    edge_split = _edge_split_applies(g, plan, fm, padding_mode)
++    if edge_split and fm.t_in % 512 != 0:
++        # exponent staging: <= 32 (row, side) pairs per edge block x in_ct_block tiles x 32 B
++        exp_bytes = 32 * 32 * fm.in_ct_block
++        if sum(p * n for p, n in layout.values()) + exp_bytes <= budget:
++            layout[CB_FILL_EXP] = (exp_bytes, 1)
++        else:
++            edge_split = False
+     cbs = [
+         ttnn.CBDescriptor(
+             total_size=page_size * num_pages,
+@@ -1045,6 +1078,8 @@ def create_program_descriptor(
+         # R2 layout / dtype / activation surface
+         cb_input_tiles=CB_INPUT_TILES,
+         cb_input_rows=CB_INPUT_ROWS,
++        cb_fill_exp=CB_FILL_EXP,
++        edge_split=int(edge_split),
+         in_tiled=1 if g.tiled else 0,
+         in_wt=_cdiv(g.W, 32),
+         in_ct=_cdiv(g.C_in, 32),
+diff --git a/ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_common.hpp b/tmp/fo_patch/ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_common.hpp
+index f87dd0d3d9e..28f2a03190c 100644
+--- a/ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_common.hpp
++++ b/ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_common.hpp
+@@ -145,9 +145,21 @@ inline FillExtent fill_extent(const MBlock& mb) {
+ 
+ // TILE input (R12): the window fill fetches, per in-image window row, the input tile-rows (32
+ // image columns each) overlapping the in-image columns: [wt_lo, wt_hi].
++//
++// Edge split (host CT edge_split: zeros padding, L1-sharded input, tile face rows >= 16 B): a fill's
++// first / last tile-column that it needs only <= 16 pixels of (n_left / n_right; a 3x3 s1 window of
++// 32-wide blocks needs 1 of 32) is not read and untilized whole. Its needed pixels (tile rows) of every
++// in-image window row are packed into "edge blocks": window row t (0-based among the fill's in-image
++// rows) occupies edge-block rows [k0, k0 + n_left + n_right), k0 = (t % edge_rows) * (n_left + n_right),
++// left pixels first, in edge block t / edge_rows; the edge blocks follow all of the fill's full blocks.
++// [wt_lo, wt_hi] is then only the full (centre) tile-columns (may be empty: wt_lo = wt_hi + 1).
++constexpr bool c_edge_split = get_named_compile_time_arg_val("edge_split") != 0;
++
+ struct FillTiles {
+     uint32_t wt_lo, wt_hi;  // inclusive; empty when count == 0
+-    uint32_t count;         // untilize blocks of this fill
++    uint32_t count;         // untilize blocks of this fill (centre blocks + edge blocks)
++    uint32_t n_left = 0, n_right = 0;      // edge pixels per row (0: no split edge on that side)
++    uint32_t rows = 0, edge_rows = 1, edge_blocks = 0;
+ };
+ 
+ // With a non-zero padding mode every window row and column reads a (mapped) image pixel: all
+@@ -159,6 +171,23 @@ inline FillTiles fill_tiles(const FillExtent& f) {
+             t.wt_lo = static_cast<uint32_t>(f.iw_base + static_cast<int32_t>(f.c_a)) / 32;
+             t.wt_hi = static_cast<uint32_t>(f.iw_base + static_cast<int32_t>(f.c_b) - 1) / 32;
+             t.count = (f.r_b - f.r_a) * (t.wt_hi - t.wt_lo + 1);
++            if constexpr (c_edge_split) {
++                const uint32_t a = static_cast<uint32_t>(f.iw_base + static_cast<int32_t>(f.c_a));
++                const uint32_t b = static_cast<uint32_t>(f.iw_base + static_cast<int32_t>(f.c_b));
++                if (t.wt_lo < t.wt_hi) {
++                    t.n_left = (a % 32 != 0 && 32 - a % 32 <= 16) ? 32 - a % 32 : 0;
++                    t.n_right = (b % 32 != 0 && b % 32 <= 16) ? b % 32 : 0;
++                    const uint32_t e = t.n_left + t.n_right;
++                    if (e != 0) {
++                        t.rows = f.r_b - f.r_a;
++                        t.edge_rows = 32 / e;
++                        t.edge_blocks = (t.rows + t.edge_rows - 1) / t.edge_rows;
++                        t.wt_lo += t.n_left != 0 ? 1 : 0;
++                        t.wt_hi -= t.n_right != 0 ? 1 : 0;
++                        t.count = t.rows * (t.wt_hi + 1 - t.wt_lo) + t.edge_blocks;
++                    }
++                }
++            }
+         }
+     } else {
+         uint32_t lo = 0xFFFFFFFFu, hi = 0;
+diff --git a/ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_reader.cpp b/tmp/fo_patch/ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_reader.cpp
+index 973d40b42fa..ad51da88189 100644
+--- a/ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_reader.cpp
++++ b/ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_reader.cpp
+@@ -526,13 +526,52 @@ void kernel_main() {
+                     };
+                     // Place the oldest queued batch: wait for its untilized blocks, copy them into the
+                     // slots (one barrier), pop per block (a pop never crosses the CB end).
++                    // Edge block j (conv2d_nhwc_common.hpp edge split): window row r_a + t, t in
++                    // [j * edge_rows, ...), takes rows k0 .. k0 + n_left (left edge pixels, window columns
++                    // c_a ..) and the next n_right rows (right edge pixels, image columns from the right
++                    // edge tile's first column).
++                    [[maybe_unused]] auto place_edge = [&](uint32_t j, uint32_t rows_base) {
++                        const uint32_t e = ft.n_left + ft.n_right;
++                        const uint32_t t0 = j * ft.edge_rows;
++                        const uint32_t t1 = (t0 + ft.edge_rows) < ft.rows ? (t0 + ft.edge_rows) : ft.rows;
++                        const uint32_t c_right = (ft.wt_hi + 1) * 32 - static_cast<uint32_t>(fx.iw_base);
++                        auto put = [&](uint32_t k, uint32_t col, uint32_t n, uint32_t slot_row) {
++                            if constexpr (whole_row_copy) {
++                                noc_async_read(
++                                    get_noc_addr(rows_base + k * rows_row_bytes),
++                                    slot_row + col * slot_bytes,
++                                    n * rows_row_bytes);
++                            } else {
++                                for (uint32_t q = 0; q < n; ++q) {
++                                    noc_async_read(
++                                        get_noc_addr(rows_base + (k + q) * rows_row_bytes + (c_lo - ct0 * 32) * e_act),
++                                        slot_row + (col + q) * slot_bytes + lead * e_act,
++                                        vcin * e_act);
++                                }
++                            }
++                        };
++                        for (uint32_t t = t0; t < t1; ++t) {
++                            const uint32_t slot_row = win_base + (fx.r_a + t) * cache_cols * slot_bytes;
++                            const uint32_t k0 = (t - t0) * e;
++                            if (ft.n_left != 0) {
++                                put(k0, c_a, ft.n_left, slot_row);
++                            }
++                            if (ft.n_right != 0) {
++                                put(k0 + ft.n_left, c_right, ft.n_right, slot_row);
++                            }
++                        }
++                    };
+                     [[maybe_unused]] auto place_oldest_batch = [&]() {
+                         const uint32_t n = pq_n < fill_batch ? pq_n : fill_batch;
+                         cb_wait_front(cb_input_rows, n * in_ct_block);
+                         for (uint32_t i = 0; i < n; ++i) {
+                             const uint32_t q =
+                                 pq_head + i < fill_tiles_ring ? pq_head + i : pq_head + i - fill_tiles_ring;
+-                            place_rows(pq_slot_row[q], pq_wt[q], fill_rows_base + fill_rows_rd * rows_block_bytes);
++                            if (conv2d_nhwc::c_edge_split && (pq_wt[q] & 0x80000000u)) {
++                                place_edge(pq_wt[q] & 0x7FFFFFFFu, fill_rows_base + fill_rows_rd * rows_block_bytes);
++                            } else {
++                                place_rows(pq_slot_row[q], pq_wt[q], fill_rows_base + fill_rows_rd * rows_block_bytes);
++                            }
+                             fill_rows_rd = fill_rows_rd + 1 == fill_rows_ring ? 0 : fill_rows_rd + 1;
+                         }
+                         noc_async_read_barrier();
+@@ -683,6 +722,17 @@ void kernel_main() {
+                             }
+                         }
+                     }
++                    if constexpr (in_tiled && conv2d_nhwc::c_edge_split) {
++                        for (uint32_t j = 0; j < ft.edge_blocks; ++j) {
++                            if (pq_n == fill_tiles_ring) {
++                                place_oldest_batch();
++                            }
++                            uint32_t q = pq_head + pq_n;
++                            q = q < fill_tiles_ring ? q : q - fill_tiles_ring;
++                            pq_wt[q] = 0x80000000u | j;
++                            ++pq_n;
++                        }
++                    }
+                     if constexpr (in_tiled) {
+                         while (pq_n > 0) {
+                             place_oldest_batch();
+diff --git a/ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_writer.cpp b/tmp/fo_patch/ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_writer.cpp
+index a2cf221935b..51b68a25f64 100644
+--- a/ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_writer.cpp
++++ b/ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_writer.cpp
+@@ -90,6 +90,17 @@ constexpr uint32_t shard_ch = get_named_compile_time_arg_val("shard_ch");
+ constexpr uint32_t cb_input_shard = get_named_compile_time_arg_val("cb_input_shard");
+ constexpr uint32_t num_slices = get_named_compile_time_arg_val("num_slices");
+ constexpr uint32_t tiles_block_bytes = in_ct_block * in_tile_bytes;
++// Edge split (conv2d_nhwc_common.hpp FillTiles): an edge pixel = one row of each of its tiles, i.e. one
++// face row in each of two faces (faces 0/1 for tile rows 0-15, 2/3 for 16-31) plus, for block-float
++// tiles (exponent section first, one exponent byte per face row), the two exponent bytes. Face rows are
++// moved tile-to-tile by NoC reads (>= 16 B, same 16 B alignment on both sides); the exponent bytes go
++// through cb_fill_exp: each edge tile's 32 B half of its exponent section (faces 2p, 2p+1) is read there
++// and this RISC copies the bytes into the edge block after the barrier.
++constexpr uint32_t edge_exp_bytes = in_tile_bytes % 512 == 0 ? 0 : 64;
++constexpr uint32_t edge_face_row = (in_tile_bytes - edge_exp_bytes) / 64;
++constexpr uint32_t edge_face_bytes = 16 * edge_face_row;
++constexpr uint32_t cb_fill_exp = get_named_compile_time_arg_val("cb_fill_exp");
++static_assert(!conv2d_nhwc::c_edge_split || (edge_face_row >= 16 && edge_face_row % 16 == 0), "edge split: >= 16 B face rows");
+ 
+ }  // namespace
+ 
+@@ -154,6 +165,122 @@ void kernel_main() {
+             noc_async_read(in_acc.get_noc_addr(tr * in_ct + ct), dst, in_tile_bytes);
+         }
+     };
++    // Edge split: gather the edge pixels of the fill into its packed edge blocks (one reserve / barrier /
++    // push per edge block). Sources are always L1 shard tiles (host gate).
++    [[maybe_unused]] uint32_t src_shard = 0xFFFFFFFFu;
++    [[maybe_unused]] uint64_t src_shard_base = 0;
++    [[maybe_unused]] auto tile_src = [&](uint32_t tr, uint32_t ct) -> uint64_t {
++        if constexpr (!is_sharded) {
++            return in_acc.get_noc_addr(tr * in_ct + ct);
++        }
++        const uint32_t sh_row = tr / shard_px;
++        const uint32_t sh_col = ct / shard_ch;
++        const uint32_t local = (tr - sh_row * shard_px) * shard_ch + (ct - sh_col * shard_ch);
++        const uint32_t shard = sh_row * num_slices + sh_col;
++        if (shard != src_shard) {  // the accessor walk once per shard: a shard's tiles are contiguous in L1
++            src_shard = shard;
++            src_shard_base = (sh_row == own_shard_row && sh_col == own_slice)
++                                 ? get_noc_addr(shard_base)
++                                 : in_acc.get_noc_addr(sh_row * shard_px * in_ct + sh_col * shard_ch);
++        }
++        return src_shard_base + local * in_tile_bytes;
++    };
++    // n consecutive source tile rows [s0, s0 + n) (all in one face half) of the tile at local address src
++    // on the core set by noc_async_read_set_state -> edge-block rows [k0, k0 + n) of the tile at dst.
++    [[maybe_unused]] auto edge_rows_read = [&](uint32_t src, uint32_t dst, uint32_t s0, uint32_t k0, uint32_t n) {
++        for (uint32_t h = 0; h < 2; ++h) {  // left / right face of the row
++            uint32_t k = k0, s = s0, left = n;
++            while (left > 0) {
++                const uint32_t run_k = 16 - k % 16;  // rows to the end of the destination face
++                const uint32_t run = run_k < left ? run_k : left;
++                const uint32_t so = edge_exp_bytes + ((s / 16) * 2 + h) * edge_face_bytes + (s % 16) * edge_face_row;
++                const uint32_t dof = edge_exp_bytes + ((k / 16) * 2 + h) * edge_face_bytes + (k % 16) * edge_face_row;
++                noc_async_read_with_state(src + so, dst + dof, run * edge_face_row);
++                k += run;
++                s += run;
++                left -= run;
++            }
++        }
++    };
++    [[maybe_unused]] auto edge_blocks_of = [&](const conv2d_nhwc::MBlock& mb,
++                                               const conv2d_nhwc::FillExtent& fx,
++                                               const conv2d_nhwc::FillTiles& ft,
++                                               uint32_t ct0) {
++        const uint32_t e = ft.n_left + ft.n_right;
++        const uint32_t wl = ft.wt_lo - 1;  // left edge tile-column (when n_left != 0)
++        const uint32_t wr = ft.wt_hi + 1;  // right edge tile-column (when n_right != 0)
++        const uint32_t exp_base = get_write_ptr(cb_fill_exp);
++        // The band's channel tiles of one tile-row are consecutive tiles of one shard (height sharding,
++        // or a band inside one channel slice): one source core / base per (row, side).
++        const bool contig = is_sharded && (ct0 % (shard_ch ? shard_ch : 1)) + in_ct_block <= shard_ch &&
++                            ct0 + in_ct_block <= in_ct;
++        for (uint32_t j = 0; j < ft.edge_blocks; ++j) {
++            const uint32_t t0 = j * ft.edge_rows;
++            const uint32_t t1 = (t0 + ft.edge_rows) < ft.rows ? (t0 + ft.edge_rows) : ft.rows;
++            cb_reserve_back(cb_input_tiles, in_ct_block);
++            const uint32_t dst = tiles_base + tiles_wr * tiles_block_bytes;
++            tiles_wr = tiles_wr + 1 == fill_tiles_ring ? 0 : tiles_wr + 1;
++            uint32_t stg = exp_base;
++            for (uint32_t t = t0; t < t1; ++t) {
++                const uint32_t ih = static_cast<uint32_t>(fx.ih_base + static_cast<int32_t>(fx.r_a + t));
++                const uint32_t tr_row = (mb.n * img_h + ih) * in_wt;
++                const uint32_t k0 = (t - t0) * e;
++                for (uint32_t side = 0; side < 2; ++side) {
++                    const uint32_t n = side == 0 ? ft.n_left : ft.n_right;
++                    if (n == 0) {
++                        continue;
++                    }
++                    const uint32_t tr = tr_row + (side == 0 ? wl : wr);
++                    const uint32_t s0 = side == 0 ? 32 - n : 0;
++                    const uint32_t kb = side == 0 ? k0 : k0 + ft.n_left;
++                    uint64_t base = tile_src(tr, ct0 < in_ct ? ct0 : in_ct - 1);
++                    for (uint32_t i = 0; i < in_ct_block; ++i) {
++                        if (i == 0 || !contig) {
++                            if (i != 0) {
++                                base = tile_src(tr, (ct0 + i) < in_ct ? (ct0 + i) : (in_ct - 1));
++                            }
++                            noc_async_read_set_state(base);
++                        }
++                        const uint32_t src = static_cast<uint32_t>(base) + (contig ? i * in_tile_bytes : 0);
++                        const uint32_t d = dst + i * in_tile_bytes;
++                        if constexpr (edge_exp_bytes != 0) {
++                            noc_async_read_with_state(src + (side == 0 ? 32 : 0), stg, 32);  // faces 2,3 / 0,1
++                            stg += 32;
++                        }
++                        edge_rows_read(src, d, s0, kb, n);
++                    }
++                }
++            }
++            noc_async_read_barrier();
++            if constexpr (edge_exp_bytes != 0) {
++                invalidate_l1_cache();
++                volatile uint8_t* x = reinterpret_cast<volatile uint8_t*>(exp_base);
++                for (uint32_t t = t0; t < t1; ++t) {
++                    const uint32_t k0 = (t - t0) * e;
++                    for (uint32_t side = 0; side < 2; ++side) {
++                        const uint32_t n = side == 0 ? ft.n_left : ft.n_right;
++                        if (n == 0) {
++                            continue;
++                        }
++                        const uint32_t s0 = side == 0 ? 32 - n : 0;
++                        const uint32_t kb = side == 0 ? k0 : k0 + ft.n_left;
++                        for (uint32_t i = 0; i < in_ct_block; ++i) {
++                            volatile uint8_t* d = reinterpret_cast<volatile uint8_t*>(dst + i * in_tile_bytes);
++                            for (uint32_t q = 0; q < n; ++q) {
++                                const uint32_t k = kb + q;
++                                const uint32_t sr = (s0 + q) % 16;
++                                d[(k / 16) * 32 + k % 16] = x[sr];
++                                d[(k / 16) * 32 + 16 + k % 16] = x[16 + sr];
++                            }
++                            x += 32;
++                        }
++                    }
++                }
++                asm volatile("fence" ::: "memory");
++            }
++            cb_push_back(cb_input_tiles, in_ct_block);
++        }
++    };
+     // Read + push every input tile-block of local unit `local`'s window fill, in the reader's placement
+     // order (in-image window rows, then input tile-columns), fill_batch blocks per reservation / barrier.
+     // A reservation waits only on compute's untilize of the previous fill.
+@@ -168,7 +295,7 @@ void kernel_main() {
+             const conv2d_nhwc::MBlock mb = conv2d_nhwc::decode_m_block(conv2d_nhwc::unit_m_block(unit));
+             const conv2d_nhwc::FillExtent fx = conv2d_nhwc::fill_extent(mb);
+             const conv2d_nhwc::FillTiles ft = conv2d_nhwc::fill_tiles(fx);
+-            uint32_t left = ft.count, cur = 0, batch = 0;
++            uint32_t left = ft.count - ft.edge_blocks, cur = 0, batch = 0;
+             for (uint32_t r = 0; r < fx.need_rows && left > 0; ++r) {
+                 const int32_t ih = fx.ih_base + static_cast<int32_t>(r);
+                 // zeros: out-of-image rows are zero slots (no tiles). Other modes: every row is mapped.
+@@ -201,6 +328,12 @@ void kernel_main() {
+                     }
+                 }
+             }
++            if constexpr (conv2d_nhwc::c_edge_split) {
++                if (ft.edge_blocks != 0) {
++                    MaybeDeviceZoneScope("writer_edge_reads");
++                    edge_blocks_of(mb, fx, ft, ct0);
++                }
++            }
+         }
+     };
+     fill_tiles_of(0);
