@@ -406,6 +406,17 @@ def test_blocks():
         # (HY4_R16_CONV0: the first conversation's text: a run of fewer groups can take any of a wider run's)
         conv0 = int(os.environ.get("HY4_R16_CONV0", "0"))
         prompts = [text[conv0 + c][:n_prompt] for c in range(groups)]
+        # HY4_R16_RECS (e.g. "C,A,E,L"): the draft tests' recordings as the conversations (goal50/mtp/rec: each one's
+        # prompt and 8 tokens of its answer, as fused/mtp/tests/test_spec_chain.py feeds them), conversation conv0 on
+        recs = [v for v in os.environ.get("HY4_R16_RECS", "").split(",") if v]
+        if recs:
+            rec_dir = os.environ.get("HY4_MTP_REC", "/mnt/data/zni/hy4/kernel/goal50/mtp/rec")
+            prompts = []
+            for name in recs[conv0 : conv0 + groups]:
+                seq = torch.load(f"{rec_dir}/{name}/seq0_greedy.pt", weights_only=False)
+                prompts.append([int(v) for v in seq["input_ids"][: int(seq["prompt_len"]) + 8]])
+            assert len(prompts) == groups, (recs, conv0, groups)
+            logger.info(f"HY4_R16 {label}: the conversations are the recordings {recs[conv0:conv0 + groups]}: prompts of {[len(p) for p in prompts]} tokens")
         model.set_tables([model.identity_frames(width * (r // width)) for r in range(rows)])
         # HY4_R16_PROBE: the first passes program by program (a first board run): a synchronize behind IN, every
         # layer program, HEAD and the whole draft tail
@@ -422,10 +433,15 @@ def test_blocks():
 
         model.step = step
 
-        def run(w):
+        def run(w, fed=False):
             """Greedy generation with blocks of up to ``w`` rows. -> (tokens a conversation, passes, the accepted
-            drafts' histogram, ms of a generating decode_blocks call on the host)."""
+            drafts' histogram, ms of a generating decode_blocks call on the host). fed: the prompts' rows are in the
+            stores already (a run before on the same frames fed them): start at each prompt's last token."""
             state = [{"P": 0, "token": p[0], "fed": 1, "drafts": (), "out": [], "handed": []} for p in prompts]
+            if fed:
+                state = [
+                    {"P": len(p) - 1, "token": p[-1], "fed": len(p), "drafts": (), "out": [], "handed": []} for p in prompts
+                ]
             passes, hist, ms = 0, {}, []
             while any(len(st["out"]) < gen for st in state):
                 blocks, who, generating = [], [], False
@@ -433,7 +449,7 @@ def test_blocks():
                     if len(st["out"]) >= gen:
                         continue
                     base = width * g
-                    if st["fed"] < n_prompt:
+                    if st["fed"] < len(prompts[g]):
                         blocks.append(Block(rows=(base,), token=st["token"], position=st["P"], drafts=(), want=0))
                     else:
                         d = tuple(st["drafts"][: w - 1])
@@ -458,7 +474,7 @@ def test_blocks():
                 draft_logits = model.read_draft_logits() if (keep_draft and w == 1 and generating) else None
                 for g, (accepted, tokens, nxt) in zip(who, results):
                     st = state[g]
-                    if st["fed"] < n_prompt:
+                    if st["fed"] < len(prompts[g]):
                         st["P"], st["token"], st["fed"], st["drafts"] = st["P"] + 1, prompts[g][st["fed"]], st["fed"] + 1, ()
                     else:
                         hist[accepted] = hist.get(accepted, 0) + 1
@@ -531,13 +547,13 @@ def test_blocks():
             f"HY4_R16 {label}: the plain run (blocks of one row): {plain_passes} passes; a generating decode_blocks call "
             f"{sum(plain_ms[2:]) / max(1, len(plain_ms[2:])):.2f} ms on the host; status at rest"
         )
-        got, passes, hist, ms, state = run(width)
+        got, passes, hist, ms, state = run(width, fed=True)
         same = sum(int(a == b) for x, y in zip(plain, got) for a, b in zip(x, y))
         total = sum(len(x) for x in plain)
         gen_passes = sum(hist.values()) / max(1, groups)
         logger.info(
-            f"HY4_R16 {label}: blocks up to {width}: generated tokens = the plain run's {same} of {total}; {passes} passes "
-            f"({plain_passes} plain); accepted drafts a block {dict(sorted(hist.items()))}: "
+            f"HY4_R16 {label}: blocks up to {width} (from the prompts' ends: their rows are the plain run's): generated "
+            f"tokens = the plain run's {same} of {total}; {passes} passes; accepted drafts a block {dict(sorted(hist.items()))}: "
             f"{sum((a + 1) * n for a, n in hist.items()) / max(1, sum(hist.values())):.3f} tokens a pass and conversation; "
             f"a generating decode_blocks call {sum(ms[2:]) / max(1, len(ms[2:])):.2f} ms on the host; status at rest"
         )
