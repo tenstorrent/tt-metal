@@ -169,6 +169,15 @@ def stage_table(segments, layers):
         )
     lines.append(f"  host: sub-device load {1e3 * host['load']:.1f} ms, clear {1e3 * host['clear']:.1f} ms in all")
     lines.append("  per layer, ms: " + " ".join(f"{k}:{1e3 * v:.1f}" for k, v in sorted(per_layer.items())))
+    # the segments in order, a line a layer: what ended the segment (a mark's stage; ">load" / ">clear": a sub-device
+    # switch) and the segment's ms
+    row, layer = [], 0
+    for kind, label, seconds, _ in segments:
+        name = label[0] if kind == "mark" else {"load": ">load", "clear": ">clear", "end": "end"}[kind]
+        row.append(f"{name} {1e3 * seconds:.2f}")
+        if name in ("ffn_out", "end"):
+            lines.append(f"  layer {layer} in order: " + " | ".join(row))
+            row, layer = [], layer + 1
     return lines
 
 

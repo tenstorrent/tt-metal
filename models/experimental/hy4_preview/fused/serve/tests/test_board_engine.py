@@ -423,6 +423,7 @@ def fine_grid(eng, label):
     period and fine against fresh: tokens, logits (equal in every bit, largest difference, pcc). Then the pass times of
     record, REPS each, back to back in this one sitting (the workbench holds the prompt; a pass rewrites its rows): a
     full pass of 4,096 tokens below the restart, the period's last pass, the fine pass."""
+    from models.experimental.hy4_preview.fused.serve.engine import Block
     from models.experimental.hy4_preview.tests.common import pcc
 
     model = eng.model
@@ -438,7 +439,7 @@ def fine_grid(eng, label):
     assert n + STEPS + 2 <= model.max_positions and 3 * per <= model.pool_frames, (n, per, model.pool_frames)
     sets = {name: list(range(i * per, (i + 1) * per)) for i, name in enumerate(("fresh", "period", "fine"))}
     times = {}
-    want = not is_mock() and model.supports_logits
+    want = not is_mock() and model.supports_logits and model.draft_steps is None
 
     def passes(prompt, start, name):
         times[name] = []
@@ -455,8 +456,10 @@ def fine_grid(eng, label):
         token, ids, lg = int(second[-1]), [], []
         for j in range(STEPS):
             step = [(0, token, n - 1 + j)]
-            # (a model built without the logits, as the server's: HY4_BE_KEEP_LOGITS=0: tokens only)
-            got, logits = model.decode(step, want_logits=True) if want else (model.decode(step), None)
+            if model.draft_steps is not None:  # (the draft form, as stage fresh decodes it: a block of one row)
+                got, logits = [model.decode_blocks([Block((0,), token, n - 1 + j, (), model.max_block - 1, n - 1)])[0][1][0]], None
+            else:  # (a model built without the logits, as the server's: HY4_BE_KEEP_LOGITS=0: tokens only)
+                got, logits = model.decode(step, want_logits=True) if want else (model.decode(step), None)
             token = int(got[0])
             ids.append(token)
             if logits is not None:
