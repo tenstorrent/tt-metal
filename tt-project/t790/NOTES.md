@@ -122,7 +122,7 @@ reconciliation, note to sulphur, remove cache-t790 and close ledger #6379, recei
 - Then after790 runs eros.plan (`eros4 158,243 5`, one job with the fix). Probe `wait790.sh` now also passes when a
   chain driver is gone (`ttp detach --check`), so a reboot wakes the task.
 
-### Run 3046, 03:15 PST: Sol arm added (root commit fbda77ca8cd2)
+### Run 3046, 03:05 PST: Sol arm added (root commit fbda77ca8cd2)
 - New unit `fasth3sol 158,243 5` at the end of `eros.plan`: the FastH3 checkpoint with this tree's training-free Sol
   (H3_SOL_ATTN=1, tau 1.0, every forward; run790.sh sets it). It is not the trained VSA mask (backend missing on TT);
   it gives the sparse step of the same tree and checkpoint for the 1.55x line, and Sol clips of the same seeds.
