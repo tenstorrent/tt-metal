@@ -68,3 +68,4 @@ do not edit by hand. Times are America/Los_Angeles. Every job is one whole node,
 | 240611 | bh-glx-120-a07u08 | bh_wan_machines | device | never started | - | PENDING exit=0:0 | t793 scoreboard rows, 10Eros-Max 4 forwards, dense and Sol interleaved in one job (243:t2v:dense+sol,158:t2v:dense+sol,124:t2v:dense+sol,158:fl2v:dense+sol,243:t2v:solall+sol) |
 | 240612 | bh-glx-120-a07u02 | bh_wan_machines | device | never started | - | PENDING exit=0:0 | t769 batched A/B, 6 s ex1 then 10 s ex2: base, balanced, LoFi arms in one job |
 | 240620 | bh-glx-120-a07u02 | bh_wan_machines | device | never started | - | PENDING exit=0:0 | t800 test on a new tree: build by copy (no build job) and the kernel cache per build key |
+| 240621 | bh-glx-120-a07u08 | bh_wan_machines | build | never started | - | PENDING exit=0:0 | build for: t806 FF up zones for the math thread's un-zoned time (10 s, 10 s LoFi diagnostic, 6 s) |
