@@ -402,3 +402,55 @@ largest part and A/B it the same way (kernel-only arms need no rebuild: add them
   bh-glx-120-a07u08 behind t772's build 240294 (started 02:59 PST, limit 40 min) and other FastH3 jobs.
 - Next: `bash tt-project/t767/wake767.sh tt-project/state/runs/3029/sub767c.log` once either box has rows; then the
   before/after table and the hand-off (budget: about $24 left of the $120 chain limit).
+
+## Run 3059 (03:20-03:50 PST 11-27): the first kernel cut measured; the floor is the gap
+- blx04 job 791 (chain ab4, try 4, exit 0): base against `s2nc` (commit d149eaae9a9c) in the same job, two rounds, 10 s
+  shape (9600 rows per device), traced op ms (K/V gather + SDPA, median of 6). Rows:
+  `/home/smarton/fasth3/data/t767/out_{base,s2nc}_ab10_1795777842_r{1,2}/results.jsonl`.
+
+  | case | density | base r1 | s2nc r1 | change | base r2 | s2nc r2 | change |
+  |---|---|---|---|---|---|---|---|
+  | gather only | | 3.889 | | | | | |
+  | dense LoFi | 1.0 | 23.493 | | | | | |
+  | kept:diag | 0.001 | 7.266 | | | | | |
+  | Sol tau 100 s5l24 | 0.032 | 8.234 | 8.244 | +0.1% | 8.249 | 8.199 | -0.6% |
+  | Sol tau 1.0 s5l24 | 0.218 | 11.721 | 11.599 | -1.0% | 11.735 | 11.583 | -1.3% |
+  | rand0.1 | 0.108 | 8.213 | 8.062 | -1.8% | 8.195 | 8.037 | -1.9% |
+  | rand0.2 | 0.208 | 10.363 | 10.113 | -2.4% | 10.351 | 10.111 | -2.3% |
+  | rand0.3 | 0.307 | 12.606 | 12.301 | -2.4% | 12.597 | 12.287 | -2.5% |
+
+  Eager (one call + one sync), base r1: gather 4.02, dense 24.49, diag 8.06, tau 100 9.17, Sol 12.91, rand0.1 9.29,
+  rand0.2 11.87, rand0.3 14.08. Spread within a case is under 0.5%, so the 2.3-2.5% is real and small.
+- After the cut, ratio to dense / to the ideal (density x dense), round 1: tau 100 0.351 / 10.9x; Sol tau 1.0
+  0.494 / 2.27x; rand0.1 0.343 / 3.16x; rand0.2 0.430 / 2.07x; rand0.3 0.524 / 1.71x.
+- Verdict against the spec: the 25% minimum at density 0.2 on the 10 s shape is not met (2.4%). No PR. The cut stays
+  on the branch (bit-identical by design; the forced-second-round test `ns:s2f` covers its new branch).
+- What dominates: the base rows fit op = 6.05 ms + 21.5 ms x density (dense 23.5). The slope is already close to the
+  ideal's 23.5; the constant is the whole gap. The constant = gather gate of pass 1 (3.89 ms: nothing can start before
+  the ring gather has delivered K/V) + pass 2's re-stream at near-zero density (about 2.3 ms, producer-bound) + fixed
+  costs (about 1.1 ms: pooled, plan wait, pre-pass, start-up). kept:diag (density 0.001) costs 7.27 ms = 0.31 of
+  dense, so "0.30 of dense at density 0.2" cannot be reached with identical output unless both the second pass and the
+  gather gate go.
+- Against msg #999's 1.55x per-step line at 10 s (1213 ms/step): op + pre-pass per sparse layer must fall from about
+  13.2 ms to about 9.0 ms. Even the tau 100 mask (8.23 + 1.3 = 9.5 ms) misses it, so no mask reaches 1.55x at 10 s on
+  today's structure (agrees with #777's tau sweep).
+- Reconcile with the pipeline (t764 job 718, tau 1.0, traced): per-step x steps + stages = whole clip, and
+  1880 ms/step dense - 48 sparse layer calls x (23.5 - 11.7 - 1.3 pre-pass) = 1376 ms/step against 1414 measured:
+  residue 38 ms/step (about 0.8 ms per sparse call; the pipeline's masks are per layer and step, mine is one layer's).
+  The cut is worth 0.12-0.25 ms x 48 = 6-12 ms/step (under 1% of a step).
+- Refuted before it was reported: "3-4 ms per Sol call is host time outside the kernel" (pipeline eager 16.4 ms
+  against my traced 11.7). t764's notes say the eager per-call number sits between two syncs and overstates; the
+  traced step reconciles as above. No host-time lever is claimed.
+- Review (ponytail lane, opus, fresh context, diff ce7d111b5cdd..d149eaae9a9c): no block finding. One `fix`: the
+  second round only runs when a later step raises a row max by over 16 ln2 / scale, which random-normal test inputs
+  probably never do, so it needs a forcing test: that is `ns:s2f` on the exabox run. Notes: three stale comments,
+  fixed in 43c58ec30684 (comment-only). `ttp checks` passed on d149eaae9a9c (3 of 3) and was restarted on 43c58ec30684.
+- Exabox run t767-batch-1127T100356: job 240299 ran unit ab10.1 (a third 10 s A/B round, on bh-glx-120-a07u08) and
+  ended with exit 75 (progress kept); job 240607 is queued behind other FastH3 jobs. Still out: ab6.1 (the 6 s rows),
+  ns:s2nc, ns:s2f, nf:s2nc. ab10.2 and ab6.2 would repeat finished rounds and p10 / p6 repeat profile 4.
+- Left, in order of size (all need a redesign, none is a kernel trim): (1) no second pass at 10 s (L1 room for 20
+  slots, or K/V kept resident across the passes): about 2.3 ms; (2) pass 1 not gated by the whole gather (stream K/V
+  blocks to the SDPA cores as the ring delivers them): up to about 2.5 ms of the 3.9; (3) more kept pairs per
+  member-step (steps of 16 K blocks or K compacted per unit): model -16% at rand0.2, less on Sol masks;
+  (4) small ones measured or modelled before: k_chunk 512 (-10% rand0.2, -4% Sol, not bitwise), pipelined
+  producer (2.5%), 8-page K/V buffer (4%), member tables during the pack wait.
