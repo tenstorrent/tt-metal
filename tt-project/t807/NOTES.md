@@ -144,3 +144,21 @@ so a t807 job may add kernel entries there (hash-keyed, the same binaries; FastH
 - `wake807.sh final` now prints what it waits for (VBench scoring, with counts) and passes when `vb807.done` exists or at 11:30 PST.
 - Next step: none for a model. The wait's `on_pass_cmd` runs `final807.py`, which writes the final hand-off (report as `message`)
   and files the o130 receipt. If motion smoothness is still partial then, the hand-off carries a `continue:` follow-up.
+
+## Run 3215 (#867, 15:20-15:40 PST 11-27): motion smoothness complete, 8-forward verdicts amended
+
+- Relaunch of `vb807.sh` (`ttp detach --idle-ok "waits on scoring" vb867`, 15:25:10 PST): rc 0, "end: 0 ready clips without a
+  result"; `vb807.done` 15:25:11 PST. The scoring had already ended at 11:33 PST, 3 min after `final807.py` wrote #807's report
+  with 33 of 35. Now 35 of 35 `vb/*.ms.log` have a `VB` line.
+- Motion smoothness, v1.0 8 forwards, n=5, dense 0.99215, seed sd 0.00048 (the rule's threshold): card13 -0.00040 and d1
+  -0.00044 within spread; card10 -0.00049, c@1.68 -0.00053, c@1.97 -0.00054, wf10 -0.00083 lower. Every arm is lower than dense
+  on 5 of 5 seeds (d1 4 of 5), so the threshold cuts through one common shift: d1 and card10 are 0.00004 apart. The other three
+  dimensions are within spread for every arm. 4 forwards unchanged.
+- Scoring host is no confound: `tt-project/t849/NOTES.md` (same clip, blx04 and exabox, equal to the last digit).
+- `final807.py`: motion gaps print with 5 decimals (3 hid them: "-0.000", "-0.001"); new sentence in `{{ANSWER}}` on the common
+  motion shift and the narrow split; `{{VBNOTE}}` cites #849; `{{AUDIO}}` no longer leaves the loudness gap "for an ear": quieter
+  raw audio alone is no fail (user msg #1202), and #853's result on #828's clips is cited (gap stays after sulphur's export,
+  3.7 -> 3.2 LU for card13). It now also writes `report-final.md` (the filled report) and `verdicts-final.md` (verdict table only).
+- `sheet807.py`: the sheet's VBench column prints motion gaps with 5 decimals; page rebuilt
+  (`/home/smarton/fasth3/private/card-sparsity-sheet/index.html`).
+- o130 receipt filed by `final807.py` at 15:29 PST. Next step: none.

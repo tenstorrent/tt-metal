@@ -269,7 +269,7 @@ def page(aud):
             s = astats(aud, ckpt, cell, folder, seeds)
             av = "" if a == "dense" else averdict(da, s)
             summ[f"{ckpt}/{cell}/{a}"] = dict(s or {}, verdict=av)
-            v = "; ".join(f"{AB.get(x['dim'], x['dim'])} {x['gap']:+.3f} {x['verdict']}" for x in vb if ckpt == "v1" and x["cell"] == cell and x["arm"] == a)
+            v = "; ".join(f"{AB.get(x['dim'], x['dim'])} {x['gap']:+.{5 if x['dim'] == 'motion_smoothness' else 3}f} {x['verdict']}" for x in vb if ckpt == "v1" and x["cell"] == cell and x["arm"] == a)
             den = r.get("density") or {}
             au = [f"{num(s['lufs'])} ({num(s['lufs_min'])} to {num(s['lufs_max'])})", num(s["peak"]), num(s["clipped"], 3), num(s["floor"], 0), num(s["voiced"], 0)] if s else ["-"] * 5
             cells = [e(a), "-" if a == "dense" or den.get("mean") is None else f"{100 * den['mean']:.1f}%", num(r.get("ms_step"), 0), num(r.get("wall_s"), 2),
