@@ -36,7 +36,14 @@ from loguru import logger
 import ttnn
 from models.demos.qwen38_flash_next.tt.gdn_slots import selection_after_commit
 from models.demos.qwen38_flash_next.tt.mtp import chain_activity, chain_depths
-from models.demos.qwen38_flash_next.tt.slots import DECODE_CQ, DecodeTokenIds, SlotDecodeInputs, VerifyInputs
+from models.demos.qwen38_flash_next.tt.slots import (
+    DECODE_CQ,
+    READ_CQ,
+    DecodeTokenIds,
+    SlotDecodeInputs,
+    VerifyInputs,
+    has_command_queue,
+)
 from models.demos.qwen38_flash_next.tt.spec_verify import CommitMasks, commit_device, restore_contexts
 
 
@@ -80,6 +87,19 @@ class SlotVerifyTrace:
             and getattr(model, "gdn_selection", None) is not None
         )
         self.defer_chain = True  # the generator turns it off for a step policy (its next width is chosen after accept)
+        # Accept ahead of the read (model.spec_read_cq, run_config.SPEC_READ_CQ_ENV): the accept and the chain are
+        # enqueued right behind the MTP replay, before the host reads the picks and drafts, which it then reads on
+        # READ_CQ once an event says the MTP replay is done. On DECODE_CQ the read would wait for the chain as well, so
+        # this needs a mesh with that second queue; without it (or the accept on device) the read comes first.
+        self.read_cq = None
+        if self.accept_on_device and getattr(model, "spec_read_cq", False):
+            if has_command_queue(model.mesh, READ_CQ):
+                self.read_cq = READ_CQ
+            else:
+                logger.warning(
+                    f"speculative steps read their picks before the accept: the mesh has no command queue {READ_CQ} "
+                    "(open it with run_config.command_queues())"
+                )
         self._accepted = False  # the last verify step's accept ran on device (commit writes nothing)
         self._chain_pending = None  # (depths, enqueue time) of a chain verify() enqueued, until chain_drafts collects
         self._ahead = None  # (active, limits, next width) for the next step's position rows (_build_ahead)
@@ -115,22 +135,31 @@ class SlotVerifyTrace:
         contexts = model.verify_inputs(tokens, inputs_taken, entry["inputs"], width=width, **extra)
         t1 = time.perf_counter()
         ttnn.execute_trace(model.mesh, entry["verify"], cq_id=DECODE_CQ, blocking=False)
+        ahead = False
         if self.picks_on_device:  # the verify trace wrote its picks into mtp_ids: the head follows without the host
             if self.mtp:
                 ttnn.execute_trace(model.mesh, entry["mtp"], cq_id=DECODE_CQ, blocking=False)
-            ttnn.event_synchronize(ttnn.record_event(model.mesh, DECODE_CQ))
-            if self.mtp:  # the picks and the drafts in one read (the MTP trace stacks their ids)
-                picks, self.drafts = model.verify_picks_and_drafts_from_ids(entry["mtp_outputs"][3])
-            else:
-                picks = model.verify_picks_from_ids(entry["outputs"][2])
-            t2 = t3 = time.perf_counter()  # one wait for both: verify_ms holds the MTP pass too, mtp_ms is 0
             self._accepted = (
                 getattr(self, "accept_on_device", False) and self.defer_chain and entry.get("accept") is not None
             )
-            if self._accepted:  # the accept and the chain follow at once; the host accepts while they run
-                ttnn.execute_trace(model.mesh, entry["accept"], cq_id=DECODE_CQ, blocking=False)
-                if self.chain is not None:
-                    self._enqueue_chain(start, active)
+            read_cq = getattr(self, "read_cq", None)  # (test fakes of the trace have none)
+            ahead = self._accepted and read_cq is not None and self._chain_traced(start, active)
+            if ahead:  # the accept and the chain queue behind the MTP replay now; the read waits for the MTP only
+                mtp_done = ttnn.record_event(model.mesh, DECODE_CQ)
+                self._start_accept(entry, start, active)
+                ttnn.wait_for_event(read_cq, mtp_done)
+            else:
+                ttnn.event_synchronize(ttnn.record_event(model.mesh, DECODE_CQ))
+            on_queue = {"cq_id": read_cq} if ahead else {}
+            if self.mtp:  # the picks and the drafts in one read (the MTP trace stacks their ids)
+                picks, self.drafts = model.verify_picks_and_drafts_from_ids(entry["mtp_outputs"][3], **on_queue)
+            else:
+                picks = model.verify_picks_from_ids(entry["outputs"][2])
+            t2 = t3 = time.perf_counter()  # one wait for both: verify_ms holds the MTP pass too, mtp_ms is 0
+            if (
+                self._accepted and not ahead
+            ):  # the accept and the chain follow the read; the host accepts while they run
+                self._start_accept(entry, start, active)
         else:
             picks, t2, t3 = self._verify_picks_host(entry)
         model.slots.position[active] += k + 1
@@ -141,11 +170,35 @@ class SlotVerifyTrace:
                 "verify_ms": 1e3 * (t2 - t1),
                 "mtp_ms": 1e3 * (t3 - t2),
                 "commit_ms": 0.0,
+                "accept_ahead": float(ahead),  # the accept and the chain were enqueued before the read
                 **getattr(entry["inputs"], "last_times", {}),
             }
         )
         self._pending = (width, start, active, contexts)
         return picks
+
+    def _start_accept(self, entry, start, active):
+        """The accept trace and, with k >= 2, the chain (_enqueue_chain), on DECODE_CQ, without host data."""
+        ttnn.execute_trace(self.model.mesh, entry["accept"], cq_id=DECODE_CQ, blocking=False)
+        if self.chain is not None:
+            self._enqueue_chain(start, active)
+
+    def _chain_plan(self, start, active):
+        """The chain depths of the step after a verify from `start`, each with the QSA width of its trace: the width of
+        the furthest position it could run at (every draft kept); a wider width serves the nearer positions, as a
+        verify trace's width serves its earlier inputs -> [(depth, width)]."""
+        model, k = self.model, self.k
+        top = model.args.max_seq_len - 1
+        plan = []
+        for d in chain_depths(k):
+            positions = torch.where(active, (start + k + 1 + d - 2).clamp(max=top), start)
+            plan.append((d, model.decode_width(active, positions)))
+        return plan
+
+    def _chain_traced(self, start, active):
+        """Whether every chain depth's trace exists: the accept goes ahead of the read only then (a capture behind
+        replays still in flight is not allowed: _enqueue_chain would capture)."""
+        return self.chain is None or all(w in self.traces for _, w in self._chain_plan(start, active))
 
     def _verify_picks_host(self, entry):
         """Without device feedback: wait, read the candidates, merge on the host, write the picks as the MTP head's
@@ -214,20 +267,17 @@ class SlotVerifyTrace:
         )
 
     def _enqueue_chain(self, start, active):
-        """Right after the accept trace: the head's block-sum settle and save, every chain depth's replay, the restore,
-        all on DECODE_CQ with no host data (the accept trace wrote the select, the state and the first tokens). A
-        depth's trace is the QSA width of the furthest position it could run at (every draft kept): a wider width
-        serves the nearer positions, as a verify trace's width serves its earlier inputs."""
-        model, chain, k = self.model, self.chain, self.k
+        """Right after the accept trace: the head's block-sum settle and save, every chain depth's replay (each on the
+        trace of its _chain_plan width), the restore, all on DECODE_CQ with no host data (the accept trace wrote the
+        select, the state and the first tokens)."""
+        model, chain = self.model, self.chain
         t0 = time.perf_counter()
         model.settle_mtp_block_sum()
         chain.save_block_sum()
         self.chain_token_ids.replayed()  # the accept wrote the first tokens; each depth writes its drafts
-        top = model.args.max_seq_len - 1
-        depths = list(chain_depths(k))
-        for d in depths:
-            positions = torch.where(active, (start + k + 1 + d - 2).clamp(max=top), start)
-            width = model.decode_width(active, positions)
+        plan = self._chain_plan(start, active)
+        depths = [d for d, _ in plan]
+        for _, width in plan:
             if width not in self.traces:
                 self.capture_all()
             ttnn.execute_trace(model.mesh, self.traces[width]["chain"], cq_id=DECODE_CQ, blocking=False)
@@ -291,6 +341,7 @@ class SlotVerifyTrace:
         if not steps:
             return {"steps": 0}
         out = {"steps": len(steps), "commit_rate": sum(s["commit_ms"] > 0 for s in steps) / len(steps)}
+        out["accept_ahead_rate"] = sum(s.get("accept_ahead", 0.0) for s in steps) / len(steps)
         for key in ("inputs_ms", "verify_ms", "mtp_ms", "commit_ms", "select_ms"):
             out[key] = statistics.median(s.get(key, 0.0) for s in steps)  # select_ms: part of commit_ms
         # Parts of inputs_ms (Qwen38FlashNextModel.verify_inputs) and the MTP chain after the step (DeviceChain).

@@ -43,6 +43,7 @@ module is the only Flash-Next code that reads these environment variables (tests
 | QWEN38_SPEC_GDN_SCAN          | verify rows: GDN scan, PLE, attn proj      | 1       |
 | QWEN38_KV_WRITE_TRANSPOSED    | attention KV write: heads on dim 1         | 1       |
 | QWEN38_MTP_FUSE_HIFI4         | MTP fuse norms / projections HiFi4 + fp32  | 1       |
+| QWEN38_SPEC_READ_CQ           | spec step reads on a 2nd command queue     | 1       |
 | QWEN35_GDN_STATE_BF16         | bf16 GDN recurrent state (not supported)   | 0       |
 | QWEN35_GDN_DECODE_BF16        | bf16 unfused GDN decode (not supported)    | 0       |
 
@@ -176,6 +177,18 @@ KV_WRITE_TRANSPOSED_ENV = "QWEN38_KV_WRITE_TRANSPOSED"
 # measurable cost on the 48-layer speculative bench (k = 3: 40.7 vs 40.5 ms/token per user, within run-to-run noise;
 # depth-1 acceptance 0.837 vs 0.825). Off is the old arithmetic, for comparing the two.
 MTP_FUSE_HIFI4_ENV = "QWEN38_MTP_FUSE_HIFI4"
+# A traced speculative step with the accept on device (SPEC_ACCEPT_ON_DEVICE_ENV) enqueues the accept trace and the MTP
+# draft chain right behind the verify and MTP replays, then reads the picks and drafts on a second command queue
+# (slots.READ_CQ) behind an event recorded after the MTP replay (tt/spec_trace.py). The device starts the accept
+# without waiting for the host's read and chain enqueue; a read on the replays' own queue would wait for the chain too.
+# Needs a mesh opened with two command queues (command_queues: demo.open_galaxy and tests/galaxy.py ask for them); on a
+# mesh with one (vllm-tt-plugin today) the step keeps the read-then-enqueue order. On (an optimization). With the
+# accept on device also on (its default), every entry point here opens the mesh with two command queues, plain decode
+# included; the second queue is used only by these reads.
+SPEC_READ_CQ_ENV = "QWEN38_SPEC_READ_CQ"
+# The accept on device of a traced speculative step (tt/accept_device.py; tt/model.py reads it, its default and the
+# reason): command_queues reads it too, to open the second queue only when a step can use it.
+SPEC_ACCEPT_ON_DEVICE_ENV = "QWEN38_SPEC_ACCEPT_ON_DEVICE"
 
 # Every variable this module reads: no other Flash-Next code may read them.
 SWITCH_ENVS = (
@@ -218,6 +231,7 @@ SWITCH_ENVS = (
     SPEC_DEVICE_FEEDBACK_ENV,
     KV_WRITE_TRANSPOSED_ENV,
     MTP_FUSE_HIFI4_ENV,
+    SPEC_READ_CQ_ENV,
 )
 
 # The model card's YaRN (factor 4 over 262,144 positions = 1,048,576), as the serving spec's --hf-overrides.
@@ -518,6 +532,8 @@ class RunConfig:
     kv_write_transposed: bool = True
     # The MTP fuse's norms and fc projections on HiFi4 with fp32 accumulation (MTP_FUSE_HIFI4_ENV).
     mtp_fuse_hifi4: bool = True
+    # A speculative step's picks / drafts read on a second command queue behind its accept and chain (SPEC_READ_CQ_ENV).
+    spec_read_cq: bool = True
 
     @classmethod
     def from_env(cls, environ=None):
@@ -573,6 +589,7 @@ class RunConfig:
             spec_device_feedback=env_flag(SPEC_DEVICE_FEEDBACK_ENV, default=True, environ=environ),
             kv_write_transposed=env_flag(KV_WRITE_TRANSPOSED_ENV, default=True, environ=environ),
             mtp_fuse_hifi4=env_flag(MTP_FUSE_HIFI4_ENV, default=True, environ=environ),
+            spec_read_cq=env_flag(SPEC_READ_CQ_ENV, default=True, environ=environ),
         )
 
     def apply_to_args(self, args):
@@ -613,6 +630,14 @@ class RunConfig:
 
     def as_dict(self):
         return asdict(self)
+
+
+def command_queues(run_config=None, environ=None):
+    """The command queues an entry point opens the mesh with: 2 when a traced speculative step reads its picks and
+    drafts on a queue of its own (spec_read_cq, with the accept on device: SPEC_ACCEPT_ON_DEVICE_ENV), else 1."""
+    run_config = RunConfig.from_env(environ) if run_config is None else run_config
+    accept_on_device = _environ(environ).get(SPEC_ACCEPT_ON_DEVICE_ENV, "1") == "1"  # on by default (tt/model.py)
+    return 2 if run_config.spec_read_cq and accept_on_device else 1
 
 
 def check_async_tp_reduce(slot_users, enabled):

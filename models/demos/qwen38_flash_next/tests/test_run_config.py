@@ -61,6 +61,7 @@ def test_defaults_without_any_variable():
         "spec_gdn_scan": True,
         "spec_device_feedback": True,
         "kv_write_transposed": True,
+        "spec_read_cq": True,
         "mtp_fuse_hifi4": True,
     }
     assert rc.trace_region_size({}) == rc.DEFAULT_TRACE_REGION_SIZE == 700 << 20
