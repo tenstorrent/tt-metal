@@ -36,6 +36,7 @@ void kernel_main() {
 
     Noc noc;
     auto pipe = mc.receiver(noc);
+    DeviceZoneScopedN("q_rd");
     for (uint32_t kb = 0; kb < num_k_blocks; ++kb) {
         cb_reserve_back(cb_wqb_block, kb_q * C);
         const uint32_t wdst = get_write_ptr(cb_wqb_block);

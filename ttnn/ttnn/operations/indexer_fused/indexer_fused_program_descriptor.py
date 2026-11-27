@@ -25,10 +25,10 @@ KERNEL_DIR = Path(__file__).parent / "kernels"
 # ---- Blocking-model knobs (op_design.md, Blocking Model) -------------------------------------------------------
 Q_GRID = (8, 8)  # Q rectangle (x, y) at logical (0, 1): num_q_cores = 64
 KB_Q_MAX = 8  # q_k block (tiles); the largest divisor of Kt_q <= this
-KB_A_MAX = 4  # hs_k block (tiles); the largest divisor of Kt_a <= this
+KB_A_MAX = 14  # hs_k block (tiles); the largest divisor of Kt_a <= this
 DEPTH_Q = 2  # cb_qr_block / cb_wqb_block depth (K-blocks)
 DEPTH_A = 2  # cb_wk_block / cb_wp_block depth (K-blocks)
-DEPTH_PORT = 2  # cb_port_stage depth (entries)
+DEPTH_PORT = 8  # cb_port_stage / cb_port_desc depth (entries)
 EXCHANGE_DTYPE = ttnn.bfloat16  # chain entries on the fabric (partials MAY travel in bf16; sums are fp32)
 MAILBOX_SLOT_BYTES = 16
 META_STRIDE = 64  # one position word per 64 B (DRAM read alignment)
@@ -396,7 +396,7 @@ def create_mesh_program_descriptor(
         )
     cbs += [
         _cb(CB_PORT_STAGE, EXCHANGE_DTYPE, DEPTH_PORT * plan.slot_tiles, plan.ports_crs),
-        _cb(CB_PORT_DESC, ttnn.uint32, DEPTH_PORT + 1, plan.ports_crs, page_size=DESC_BYTES),
+        _cb(CB_PORT_DESC, ttnn.uint32, DEPTH_PORT, plan.ports_crs, page_size=DESC_BYTES),
         _cb(CB_PORT_META, ttnn.uint32, 1, plan.ports_crs, page_size=port_meta_bytes),
     ]
 
@@ -422,7 +422,7 @@ def create_mesh_program_descriptor(
         qr_inj = ttnn.KernelDescriptor(
             kernel_source=str(KERNEL_DIR / "qr_injector.cpp"),
             core_ranges=q_inj_crs,
-            compile_time_args=[CB_QR_BLOCK, plan.Rb, plan.kb_q, plan.Kt_q, tile(qr.dtype)] + _ta(qr),
+            compile_time_args=[CB_QR_BLOCK, plan.Rb, plan.kb_q, plan.Kt_q, tile(qr.dtype), DEPTH_Q] + _ta(qr),
             common_runtime_args=[qr.buffer_address()],
             config=_dm(ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.NOC_0),
         )
@@ -479,7 +479,16 @@ def create_mesh_program_descriptor(
         kw_inj = ttnn.KernelDescriptor(
             kernel_source=str(KERNEL_DIR / "wkwp_injector.cpp"),
             core_ranges=kw_inj_crs,
-            compile_time_args=[CB_WK_BLOCK, CB_WP_BLOCK, plan.kb_a, plan.Kt_a, Hw, tile(wk.dtype), tile(wp.dtype)]
+            compile_time_args=[
+                CB_WK_BLOCK,
+                CB_WP_BLOCK,
+                plan.kb_a,
+                plan.Kt_a,
+                Hw,
+                tile(wk.dtype),
+                tile(wp.dtype),
+                DEPTH_A,
+            ]
             + _ta(wk)
             + _ta(wp),
             common_runtime_args=[wk.buffer_address(), wp.buffer_address()],
@@ -634,7 +643,7 @@ def create_mesh_program_descriptor(
             core_ranges=plan.ports_crs,
             compile_time_args=[CB_PORT_STAGE, CB_PORT_DESC, CB_PORT_META, R, Hw]
             + geo_ct
-            + [plan.L, res.x_tile, plan.slot_tiles, pos_page, MAILBOX_SLOT_BYTES, META_STRIDE]
+            + [plan.L, res.x_tile, plan.slot_tiles, pos_page, MAILBOX_SLOT_BYTES, META_STRIDE, DEPTH_PORT]
             + _ta(kv),
             common_runtime_args=[kv.buffer_address(), t, s, res.mailbox_addr, res.send_addr]
             + [res.landing_addr(part, d) for part in (0, 1) for d in (FWD, BWD)]
@@ -647,7 +656,7 @@ def create_mesh_program_descriptor(
         port_sender = ttnn.KernelDescriptor(
             kernel_source=str(KERNEL_DIR / "port_sender.cpp"),
             core_ranges=plan.ports_crs,
-            compile_time_args=[CB_PORT_STAGE, CB_PORT_DESC, payload, plan.slot_tiles],
+            compile_time_args=[CB_PORT_STAGE, CB_PORT_DESC, payload, plan.slot_tiles, res.x_tile, DEPTH_PORT],
             runtime_args=ps_rt,
             config=_dm(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.NOC_1),
         )

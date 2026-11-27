@@ -96,30 +96,33 @@ void kernel_main() {
     cb_push_back(cb_meta, 1);
 
     // Pass 1: hidden band + wk.
-    const auto hidden = TensorAccessor(hidden_args, hidden_addr, hidden_tile_bytes);
-    uint32_t round = 0;
-    for (uint32_t kb = 0; kb < num_k_blocks; ++kb, ++round) {
-        cb_reserve_back(cb_hidden_band, band_block);
-        const uint32_t dst = get_write_ptr(cb_hidden_band);
-        for (uint32_t i = 0; i < rows; ++i) {
-            for (uint32_t kk = 0; kk < kb_a; ++kk) {
-                noc_async_read_tile(
-                    (r0 + i) * Kt_a + kb * kb_a + kk, hidden, dst + (i * kb_a + kk) * hidden_tile_bytes);
+    {
+        DeviceZoneScopedN("a_rd");
+        const auto hidden = TensorAccessor(hidden_args, hidden_addr, hidden_tile_bytes);
+        uint32_t round = 0;
+        for (uint32_t kb = 0; kb < num_k_blocks; ++kb, ++round) {
+            cb_reserve_back(cb_hidden_band, band_block);
+            const uint32_t dst = get_write_ptr(cb_hidden_band);
+            for (uint32_t i = 0; i < rows; ++i) {
+                for (uint32_t kk = 0; kk < kb_a; ++kk) {
+                    noc_async_read_tile(
+                        (r0 + i) * Kt_a + kb * kb_a + kk, hidden, dst + (i * kb_a + kk) * hidden_tile_bytes);
+                }
             }
+            cb_reserve_back(cb_wk_block, kb_a * 4);
+            pipe.receive(round);
+            cb_push_back(cb_wk_block, kb_a * 4);
+            noc_async_read_barrier();
+            cb_push_back(cb_hidden_band, band_block);
         }
-        cb_reserve_back(cb_wk_block, kb_a * 4);
-        pipe.receive(round);
-        cb_push_back(cb_wk_block, kb_a * 4);
-        noc_async_read_barrier();
-        cb_push_back(cb_hidden_band, band_block);
-    }
-    // Pass 2: the same band again (no DRAM read) + weights_proj.
-    for (uint32_t kb = 0; kb < num_k_blocks; ++kb, ++round) {
-        cb_reserve_back(cb_hidden_band, band_block);
-        cb_push_back(cb_hidden_band, band_block);
-        cb_reserve_back(cb_wp_block, kb_a * Hw);
-        pipe.receive(round);
-        cb_push_back(cb_wp_block, kb_a * Hw);
+        // Pass 2: the same band again (no DRAM read) + weights_proj.
+        for (uint32_t kb = 0; kb < num_k_blocks; ++kb, ++round) {
+            cb_reserve_back(cb_hidden_band, band_block);
+            cb_push_back(cb_hidden_band, band_block);
+            cb_reserve_back(cb_wp_block, kb_a * Hw);
+            pipe.receive(round);
+            cb_push_back(cb_wp_block, kb_a * Hw);
+        }
     }
 
     uint32_t fin_k = 0;
@@ -144,6 +147,7 @@ void kernel_main() {
         cb_push_back(cb_beta, 4);
     }
 
+    DeviceZoneScopedN("a_land");
     // Landing credits, in the order compute consumes them: k FWD, k BWD, w FWD, w BWD.
     const Expected exp = expected_arrivals(geo, r0, rows);
     for (uint32_t part = 0; part < 2; ++part) {

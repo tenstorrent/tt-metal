@@ -104,6 +104,7 @@ void kernel_main() {
             noc_semaphore_inc(get_noc_addr(px, py, mailbox_slot), 1);
         }
     };
+    DeviceZoneScopedN("a_wr");
     post_until(false);
 
     // Cache rows of this cell's fin-k rows.

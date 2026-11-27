@@ -14,31 +14,28 @@
 #include "api/tensor/noc_traits.h"
 #include "hostdevcommon/common_values.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.hpp"
+#include "indexer_fused_injector.hpp"
 
 using namespace dataflow_kernel_lib;
 
+// K-block kb of a (Kt_a x cols) row-major weight is the contiguous pages kb * kb_a * cols .. + kb_a * cols.
 template <typename Accessor, typename Pipe>
 FORCE_INLINE void stream_weight(
     uint32_t cb,
     const Accessor& src,
     Pipe& pipe,
+    uint32_t depth,
     uint32_t kb_a,
     uint32_t num_k_blocks,
     uint32_t cols,
     uint32_t tile_bytes) {
     const uint32_t block_tiles = kb_a * cols;
-    for (uint32_t kb = 0; kb < num_k_blocks; ++kb) {
-        cb_reserve_back(cb, block_tiles);
-        const uint32_t dst = get_write_ptr(cb);
-        for (uint32_t t = 0; t < block_tiles; ++t) {
-            noc_async_read_tile(kb * block_tiles + t, src, dst + t * tile_bytes);
-        }
-        noc_async_read_barrier();
-        pipe.send(dst, dst, block_tiles * tile_bytes);
-        cb_push_back(cb, block_tiles);
-        cb_wait_front(cb, block_tiles);
-        cb_pop_front(cb, block_tiles);
-    }
+    multicast_blocks(
+        cb, depth, block_tiles, block_tiles * tile_bytes, num_k_blocks, pipe, [&](uint32_t kb, uint32_t dst) {
+            for (uint32_t t = 0; t < block_tiles; ++t) {
+                noc_async_read_tile(kb * block_tiles + t, src, dst + t * tile_bytes);
+            }
+        });
 }
 
 void kernel_main() {
@@ -49,7 +46,8 @@ void kernel_main() {
     constexpr uint32_t Hw = get_compile_time_arg_val(4);
     constexpr uint32_t wk_tile_bytes = get_compile_time_arg_val(5);
     constexpr uint32_t wp_tile_bytes = get_compile_time_arg_val(6);
-    constexpr auto wk_args = TensorAccessorArgs<7>();
+    constexpr uint32_t depth = get_compile_time_arg_val(7);
+    constexpr auto wk_args = TensorAccessorArgs<8>();
     constexpr auto wp_args = TensorAccessorArgs<wk_args.next_compile_time_args_offset()>();
     constexpr auto mc =
         McastArgs<get_named_compile_time_arg_val("kw_ct_offset"), get_named_compile_time_arg_val("kw_rt_offset")>();
@@ -60,7 +58,10 @@ void kernel_main() {
 
     Noc noc;
     auto pipe = mc.sender(noc);
-    // K-block kb of a (Kt_a x cols) row-major weight is pages kb*kb_a*cols .. +kb_a*cols: contiguous.
-    stream_weight(cb_wk_block, wk, pipe, kb_a, num_k_blocks, 4, wk_tile_bytes);
-    stream_weight(cb_wp_block, wp, pipe, kb_a, num_k_blocks, Hw, wp_tile_bytes);
+    {
+        DeviceZoneScopedN("inj_wk");
+        stream_weight(cb_wk_block, wk, pipe, depth, kb_a, num_k_blocks, 4, wk_tile_bytes);
+    }
+    DeviceZoneScopedN("inj_wp");
+    stream_weight(cb_wp_block, wp, pipe, depth, kb_a, num_k_blocks, Hw, wp_tile_bytes);
 }

@@ -14,6 +14,7 @@
 #include <cstdint>
 
 #include "api/compute/compute_kernel_hw_startup.h"
+#include "api/debug/kernel_profiler.hpp"
 #include "api/compute/matmul.h"
 #include "api/compute/cb_api.h"
 #include "api/compute/pack.h"
@@ -205,14 +206,20 @@ void kernel_main() {
     };
 
     // ---- k partial, k STARTs ----
-    kw_partial(band, wk, kpart, 4, cb_k_partial);
+    {
+        DeviceZoneScopedN("a_kmm");
+        kw_partial(band, wk, kpart, 4, cb_k_partial);
+    }
     for (uint32_t i = 0; i < rows; ++i) {
         if (role_of(geo, PART_K, r0 + i).kind == START) {
             copy_entry<cb_k_partial, cb_kw_send>(kpart, send, i * 4, 4);
         }
     }
     // ---- w partial (fills the wait for the k arrivals), w STARTs ----
-    kw_partial(band, wp, wpart, Hw, cb_w_partial);
+    {
+        DeviceZoneScopedN("a_wmm");
+        kw_partial(band, wp, wpart, Hw, cb_w_partial);
+    }
     for (uint32_t i = 0; i < rows; ++i) {
         if (role_of(geo, PART_W, r0 + i).kind == START) {
             copy_entry<cb_w_partial, cb_kw_send>(wpart, send, i * Hw, Hw);
@@ -220,112 +227,124 @@ void kernel_main() {
     }
 
     // ---- k relays (FWD, then BWD) ----
-    for (uint32_t dir = 0; dir < 2; ++dir) {
+    DeviceZoneScopedN("a_comb");
+    {
+        DeviceZoneScopedN("a_krel");
+        for (uint32_t dir = 0; dir < 2; ++dir) {
+            for (uint32_t i = 0; i < rows; ++i) {
+                const Role r = role_of(geo, PART_K, r0 + i);
+                if (r.kind != RELAY || r.dir != dir) {
+                    continue;
+                }
+                front_landing(PART_K, dir);
+                if (dir == FWD) {
+                    add1_entry<cb_k_partial, cb_land_k_fwd, cb_kw_send>(kpart, lkf, send, i * 4, 4);
+                } else {
+                    add1_entry<cb_k_partial, cb_land_k_bwd, cb_kw_send>(kpart, lkb, send, i * 4, 4);
+                }
+            }
+        }
+    }
+    // ---- k FIN rows: complete fp32 sum, then the key LayerNorm over the whole fin block ----
+    {
+        DeviceZoneScopedN("a_kfin");
+        uint32_t n_fin = 0;
         for (uint32_t i = 0; i < rows; ++i) {
             const Role r = role_of(geo, PART_K, r0 + i);
-            if (r.kind != RELAY || r.dir != dir) {
+            if (r.kind != FIN) {
                 continue;
             }
-            front_landing(PART_K, dir);
-            if (dir == FWD) {
-                add1_entry<cb_k_partial, cb_land_k_fwd, cb_kw_send>(kpart, lkf, send, i * 4, 4);
-            } else {
-                add1_entry<cb_k_partial, cb_land_k_bwd, cb_kw_send>(kpart, lkb, send, i * 4, 4);
-            }
+            front_fin(PART_K, r);
+            fin_entry<cb_k_partial, cb_land_k_fwd, cb_land_k_bwd, cb_k_sum>(r, kpart, lkf, lkb, ksum, i * 4, 4);
+            ++n_fin;
+        }
+        if (n_fin > 0) {
+            const auto grid = ckl::IterationShape::grid(n_fin, 4);
+            // mean
+            ckl::reduce<
+                PoolType::AVG,
+                ReduceDim::REDUCE_ROW,
+                cb_k_sum,
+                cb_reduce_scaler,
+                cb_ln_stat,
+                ckl::ReduceInputPolicy::WaitUpfrontNoPop>(ksum, scaler, stat, ckl::ReduceInputBlockShape::of(n_fin, 4));
+            // x - mean
+            ckl::sub<
+                ckl::input(cb_k_sum, WaitPolicy::Upfront, PopPolicy::AtEnd, InputTileMapping::Block),
+                ckl::input(
+                    cb_ln_stat, ckl::BroadcastDim::Col, WaitPolicy::Upfront, PopPolicy::AtEnd, InputTileMapping::Col),
+                ckl::output(cb_k_cent)>(grid, ksum, stat, kcent);
+            // (x - mean)^2
+            ckl::square<
+                ckl::input(cb_k_cent, WaitPolicy::Upfront, PopPolicy::None, InputTileMapping::Block),
+                ckl::output(cb_k_sq)>(grid, kcent, ksq);
+            // rstd = 1 / sqrt(mean((x - mean)^2) + eps)
+            ckl::reduce<
+                PoolType::AVG,
+                ReduceDim::REDUCE_ROW,
+                cb_k_sq,
+                cb_reduce_scaler,
+                cb_ln_stat,
+                ckl::ReduceInputPolicy::BulkWaitBulkPop>(ksq, scaler, stat, ckl::ReduceInputBlockShape::of(n_fin, 4));
+            ckl::eltwise_chain(
+                ckl::IterationShape::tiles(n_fin),
+                ckl::CopyTile<ckl::input(cb_ln_stat)>{stat},
+                ckl::AddUnary<Dst::D0>{eps_bits},
+                ckl::Rsqrt<>{},
+                ckl::PackTile<ckl::output(cb_ln_stat)>{stat});
+            // (x - mean) * rstd
+            ckl::mul<
+                ckl::input(cb_k_cent, WaitPolicy::Upfront, PopPolicy::AtEnd, InputTileMapping::Block),
+                ckl::input(
+                    cb_ln_stat, ckl::BroadcastDim::Col, WaitPolicy::Upfront, PopPolicy::AtEnd, InputTileMapping::Col),
+                ckl::output(cb_k_sq)>(grid, kcent, stat, ksq);
+            // * gamma
+            ckl::mul<
+                ckl::input(cb_k_sq),
+                ckl::input(
+                    cb_gamma, ckl::BroadcastDim::Row, WaitPolicy::Upfront, PopPolicy::None, InputTileMapping::Row),
+                ckl::output(cb_k_cent)>(grid, ksq, gamma, kcent);
+            // + beta -> bf8 cache rows
+            ckl::add<
+                ckl::input(cb_k_cent),
+                ckl::input(
+                    cb_beta, ckl::BroadcastDim::Row, WaitPolicy::Upfront, PopPolicy::None, InputTileMapping::Row),
+                ckl::output(cb_k_cache)>(grid, kcent, beta, kcache);
+            cb_pop_front(cb_gamma, 4);
+            cb_pop_front(cb_beta, 4);
+            cb_pop_front(cb_reduce_scaler, 1);
         }
     }
-
-    // ---- k FIN rows: complete fp32 sum, then the key LayerNorm over the whole fin block ----
-    uint32_t n_fin = 0;
-    for (uint32_t i = 0; i < rows; ++i) {
-        const Role r = role_of(geo, PART_K, r0 + i);
-        if (r.kind != FIN) {
-            continue;
-        }
-        front_fin(PART_K, r);
-        fin_entry<cb_k_partial, cb_land_k_fwd, cb_land_k_bwd, cb_k_sum>(r, kpart, lkf, lkb, ksum, i * 4, 4);
-        ++n_fin;
-    }
-    if (n_fin > 0) {
-        const auto grid = ckl::IterationShape::grid(n_fin, 4);
-        // mean
-        ckl::reduce<
-            PoolType::AVG,
-            ReduceDim::REDUCE_ROW,
-            cb_k_sum,
-            cb_reduce_scaler,
-            cb_ln_stat,
-            ckl::ReduceInputPolicy::WaitUpfrontNoPop>(ksum, scaler, stat, ckl::ReduceInputBlockShape::of(n_fin, 4));
-        // x - mean
-        ckl::sub<
-            ckl::input(cb_k_sum, WaitPolicy::Upfront, PopPolicy::AtEnd, InputTileMapping::Block),
-            ckl::input(
-                cb_ln_stat, ckl::BroadcastDim::Col, WaitPolicy::Upfront, PopPolicy::AtEnd, InputTileMapping::Col),
-            ckl::output(cb_k_cent)>(grid, ksum, stat, kcent);
-        // (x - mean)^2
-        ckl::square<
-            ckl::input(cb_k_cent, WaitPolicy::Upfront, PopPolicy::None, InputTileMapping::Block),
-            ckl::output(cb_k_sq)>(grid, kcent, ksq);
-        // rstd = 1 / sqrt(mean((x - mean)^2) + eps)
-        ckl::reduce<
-            PoolType::AVG,
-            ReduceDim::REDUCE_ROW,
-            cb_k_sq,
-            cb_reduce_scaler,
-            cb_ln_stat,
-            ckl::ReduceInputPolicy::BulkWaitBulkPop>(ksq, scaler, stat, ckl::ReduceInputBlockShape::of(n_fin, 4));
-        ckl::eltwise_chain(
-            ckl::IterationShape::tiles(n_fin),
-            ckl::CopyTile<ckl::input(cb_ln_stat)>{stat},
-            ckl::AddUnary<Dst::D0>{eps_bits},
-            ckl::Rsqrt<>{},
-            ckl::PackTile<ckl::output(cb_ln_stat)>{stat});
-        // (x - mean) * rstd
-        ckl::mul<
-            ckl::input(cb_k_cent, WaitPolicy::Upfront, PopPolicy::AtEnd, InputTileMapping::Block),
-            ckl::input(
-                cb_ln_stat, ckl::BroadcastDim::Col, WaitPolicy::Upfront, PopPolicy::AtEnd, InputTileMapping::Col),
-            ckl::output(cb_k_sq)>(grid, kcent, stat, ksq);
-        // * gamma
-        ckl::mul<
-            ckl::input(cb_k_sq),
-            ckl::input(cb_gamma, ckl::BroadcastDim::Row, WaitPolicy::Upfront, PopPolicy::None, InputTileMapping::Row),
-            ckl::output(cb_k_cent)>(grid, ksq, gamma, kcent);
-        // + beta -> bf8 cache rows
-        ckl::add<
-            ckl::input(cb_k_cent),
-            ckl::input(cb_beta, ckl::BroadcastDim::Row, WaitPolicy::Upfront, PopPolicy::None, InputTileMapping::Row),
-            ckl::output(cb_k_cache)>(grid, kcent, beta, kcache);
-        cb_pop_front(cb_gamma, 4);
-        cb_pop_front(cb_beta, 4);
-        cb_pop_front(cb_reduce_scaler, 1);
-    }
-
     // ---- w relays (FWD, then BWD) ----
-    for (uint32_t dir = 0; dir < 2; ++dir) {
-        for (uint32_t i = 0; i < rows; ++i) {
-            const Role r = role_of(geo, PART_W, r0 + i);
-            if (r.kind != RELAY || r.dir != dir) {
-                continue;
-            }
-            front_landing(PART_W, dir);
-            if (dir == FWD) {
-                add1_entry<cb_w_partial, cb_land_w_fwd, cb_kw_send>(wpart, lwf, send, i * Hw, Hw);
-            } else {
-                add1_entry<cb_w_partial, cb_land_w_bwd, cb_kw_send>(wpart, lwb, send, i * Hw, Hw);
+    {
+        DeviceZoneScopedN("a_wrel");
+        for (uint32_t dir = 0; dir < 2; ++dir) {
+            for (uint32_t i = 0; i < rows; ++i) {
+                const Role r = role_of(geo, PART_W, r0 + i);
+                if (r.kind != RELAY || r.dir != dir) {
+                    continue;
+                }
+                front_landing(PART_W, dir);
+                if (dir == FWD) {
+                    add1_entry<cb_w_partial, cb_land_w_fwd, cb_kw_send>(wpart, lwf, send, i * Hw, Hw);
+                } else {
+                    add1_entry<cb_w_partial, cb_land_w_bwd, cb_kw_send>(wpart, lwb, send, i * Hw, Hw);
+                }
             }
         }
     }
     // ---- w FIN rows -> head weights ----
-    for (uint32_t i = 0; i < rows; ++i) {
-        const Role r = role_of(geo, PART_W, r0 + i);
-        if (r.kind != FIN) {
-            continue;
+    {
+        DeviceZoneScopedN("a_wfin");
+        for (uint32_t i = 0; i < rows; ++i) {
+            const Role r = role_of(geo, PART_W, r0 + i);
+            if (r.kind != FIN) {
+                continue;
+            }
+            front_fin(PART_W, r);
+            fin_entry<cb_w_partial, cb_land_w_fwd, cb_land_w_bwd, cb_weights_out>(r, wpart, lwf, lwb, wout, i * Hw, Hw);
         }
-        front_fin(PART_W, r);
-        fin_entry<cb_w_partial, cb_land_w_fwd, cb_land_w_bwd, cb_weights_out>(r, wpart, lwf, lwb, wout, i * Hw, Hw);
     }
-
     cb_pop_front(cb_k_partial, R * 4);
     cb_pop_front(cb_w_partial, R * Hw);
     for (uint32_t part = 0; part < 2; ++part) {

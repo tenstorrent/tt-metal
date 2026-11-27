@@ -118,3 +118,19 @@ cross-core NoC ≈ 0.49 MB + 0.36 MB multicast + 0.15 MB pulls; fabric ≈ 0.15 
 | per-tile multicasts (`59183906`, `8cdb02df`) | — | 2 KiB transfers | 72784 / 68343 | no | — |
 
 Phase 0 builds rank 1 of each (hidden: the tied rank 2, which is the 20-core one-row-per-A-core layout the Blocking Model fixes; multicast: one ≤16 KiB transfer per round with up to 4 rounds between barriers). Refused by the tool: multicast transfers above 16 KiB (12 candidates per multicast sweep); the fabric transport (no family) is taken from `fabric_ring_exchange` measurements instead (relay 1 link: 128 B 5.38 µs, 32 KiB 7.33 µs per whole call; a second link does not help at these sizes).
+
+## Implementation deltas (Phase 0 as built)
+
+| CB / buffer | Change vs the plan above | Why |
+|-------------|--------------------------|-----|
+| `cb_kw_send`, `cb_landing_{k,w}_{fwd,bwd}` | backed by one persistent L1 height-sharded scratch on the A cells (`3·R·E` exchange tiles per cell; send at 0, landings after it) via `cb_descriptor_from_sharded_tensor` | the port and the neighbour's sender need host-known addresses, identical on every chip; one resource set per mesh, evicted on a shape change |
+| `cb_port_mailbox` | a persistent L1 height-sharded uint32 tensor on the port cores (16 B per served cell), not a CB | remote incs target a host-known address; re-armed by subtraction |
+| `cb_k_sum` (new, Float32, `R·4`) | the FIN sum is packed here instead of in place in `cb_k_partial` | rows of one cell have different roles; `cb_k_partial` stays resident (unpack-to-dest fp32, copy-only) for every role |
+| `cb_k_cent` (new, Float32, `R·4`) | centered rows; reused as the gamma-product target | shares with `cb_k_sq` by alternating: sq -> var reduce (popped) -> `·rstd` into `cb_k_sq` -> `·gamma` into `cb_k_cent` -> `+beta` into `cb_k_cache` |
+| `cb_port_desc` (new, 32 B pages, `DEPTH_PORT`) | per staged entry: destination cell, landing, counter, bytes; bytes = 0 ends the call | port reader -> sender handoff; ring in lockstep with `cb_port_stage` |
+| `cb_port_meta` | `64 + slots·16·(1 + 2R)` B: position scratch + per-cell / per-entry tables | the tables overflowed the NCRISC stack (hang) |
+| `cb_meta` / `cb_meta_writer` | 64 B / 3·64 B pages | one position word per 64 B (DRAM read alignment) |
+| Q group CBs | also declared on the qr injector; A group CBs also on the [wk\|wp] injector | the injector's own CB is the multicast staging slot, at the receivers' address |
+| `depth_port` | 8 (was 2) | the port batches every posted entry with one read barrier / one flush |
+| `kb_a` | `KB_A_MAX` = 14 (Kimi: 4 multicast rounds instead of 14) | measured 55.1 -> 44.6 µs fastest chip (perf_measure, 5 experiments) |
+| `kb_q` | largest divisor of `Kt_q` <= 8 whose Q footprint fits the free L1 (G=2, S=2560: 6) | mechanism cap; `kb_q` > 8 breaks the q tolerance at bf16 DEST |

@@ -23,6 +23,7 @@ void kernel_main() {
     const uint32_t n0 = get_arg_val<uint32_t>(0);
     const auto q = TensorAccessor(q_args, q_addr, q_tile_bytes);
 
+    DeviceZoneScopedN("q_wr");
     cb_wait_front(cb_q_out, out_tiles);
     const uint32_t src = get_read_ptr(cb_q_out);
     for (uint32_t t = 0; t < out_tiles; ++t) {

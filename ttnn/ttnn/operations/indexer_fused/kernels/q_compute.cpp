@@ -6,6 +6,7 @@
 #include <cstdint>
 
 #include "api/compute/compute_kernel_hw_startup.h"
+#include "api/debug/kernel_profiler.hpp"
 #include "api/compute/matmul.h"
 #include "api/dataflow/circular_buffer.h"
 #include "ttnn/cpp/ttnn/kernel_lib/matmul_block_helpers.hpp"
@@ -26,6 +27,7 @@ void kernel_main() {
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_qr_block, cb_wqb_block, cb_q_out);
 
+    DeviceZoneScopedN("q_mm");
     CircularBuffer in0(cb_qr_block), in1(cb_wqb_block), out(cb_q_out);
     CircularBuffer interm(num_k_blocks > 1 ? cb_q_interm : cb_q_out);
     ckl::matmul_block<false, true, ckl::LastBlockTarget::Out>(

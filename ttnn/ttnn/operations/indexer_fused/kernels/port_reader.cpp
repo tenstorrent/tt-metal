@@ -43,7 +43,8 @@ void kernel_main() {
     constexpr uint32_t pos_page_bytes = get_compile_time_arg_val(14);
     constexpr uint32_t mailbox_slot_bytes = get_compile_time_arg_val(15);
     constexpr uint32_t meta_head_bytes = get_compile_time_arg_val(16);
-    constexpr auto pos_args = TensorAccessorArgs<17>();
+    constexpr uint32_t depth = get_compile_time_arg_val(17);
+    constexpr auto pos_args = TensorAccessorArgs<18>();
     constexpr uint32_t max_entries = 2 * R;
 
     uint32_t a = 0;
@@ -111,40 +112,65 @@ void kernel_main() {
         total += count;
     }
 
-    uint32_t done = 0;
-    while (done < total) {
-        invalidate_l1_cache();
-        for (uint32_t j = 0; j < served_cells; ++j) {
-            volatile tt_l1_ptr Cell* cell = &cells[j];
-            const uint32_t k = cell->served;
-            if (k == cell->count) {
-                continue;
+    // Batches: every posted entry (up to the end of the slot ring) is pulled with one read barrier, then pushed.
+    // cb_port_stage and cb_port_desc are rings of `depth` slots advancing in lockstep; the last batch carries the
+    // terminal descriptor (bytes == 0).
+    const uint32_t stage_slot_bytes = slot_tiles * xtile_bytes;
+    uint32_t done = 0, pushed = 0;
+    bool terminated = false;
+    while (!terminated) {
+        const uint32_t room = depth - pushed % depth;
+        cb_reserve_back(cb_port_stage, slot_tiles);
+        cb_reserve_back(cb_port_desc, 1);
+        uint32_t batch = 0;
+        while (batch == 0) {
+            invalidate_l1_cache();
+            for (uint32_t j = 0; j < served_cells && batch < room; ++j) {
+                volatile tt_l1_ptr Cell* cell = &cells[j];
+                const uint32_t k = cell->served;
+                if (k == cell->count) {
+                    continue;
+                }
+                volatile tt_l1_ptr uint32_t* posted =
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(mailbox_addr + j * mailbox_slot_bytes);
+                if (*posted <= k) {
+                    continue;
+                }
+                if (batch > 0 && !(cb_pages_reservable_at_back(cb_port_stage, (batch + 1) * slot_tiles) &&
+                                   cb_pages_reservable_at_back(cb_port_desc, batch + 1))) {
+                    break;
+                }
+                cell->served = k + 1;
+                volatile tt_l1_ptr Entry* e = &entries[j * max_entries + k];
+                noc_async_read(
+                    get_noc_addr(cell->x, cell->y, e->src_off),
+                    get_write_ptr(cb_port_stage) + batch * stage_slot_bytes,
+                    e->bytes);
+                volatile tt_l1_ptr Desc* d =
+                    reinterpret_cast<volatile tt_l1_ptr Desc*>(get_write_ptr(cb_port_desc) + batch * sizeof(Desc));
+                d->x = cell->x;
+                d->y = cell->y;
+                d->landing = e->landing;
+                d->sem = e->sem;
+                d->bytes = e->bytes;
+                ++batch;
             }
-            volatile tt_l1_ptr uint32_t* posted =
-                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(mailbox_addr + j * mailbox_slot_bytes);
-            if (*posted <= k) {
-                continue;
+            if (done + batch == total && batch < room &&
+                (batch == 0 || (cb_pages_reservable_at_back(cb_port_stage, (batch + 1) * slot_tiles) &&
+                                cb_pages_reservable_at_back(cb_port_desc, batch + 1)))) {
+                reinterpret_cast<volatile tt_l1_ptr Desc*>(get_write_ptr(cb_port_desc) + batch * sizeof(Desc))->bytes =
+                    0;
+                terminated = true;
+                ++batch;
+                break;
             }
-            cell->served = k + 1;
-            volatile tt_l1_ptr Entry* e = &entries[j * max_entries + k];
-            cb_reserve_back(cb_port_stage, slot_tiles);
-            cb_reserve_back(cb_port_desc, 1);
-            noc_async_read(get_noc_addr(cell->x, cell->y, e->src_off), get_write_ptr(cb_port_stage), e->bytes);
-            volatile tt_l1_ptr Desc* d = reinterpret_cast<volatile tt_l1_ptr Desc*>(get_write_ptr(cb_port_desc));
-            d->x = cell->x;
-            d->y = cell->y;
-            d->landing = e->landing;
-            d->sem = e->sem;
-            d->bytes = e->bytes;
-            noc_async_read_barrier();
-            cb_push_back(cb_port_stage, slot_tiles);
-            cb_push_back(cb_port_desc, 1);
-            ++done;
         }
+        noc_async_read_barrier();
+        cb_push_back(cb_port_stage, batch * slot_tiles);
+        cb_push_back(cb_port_desc, batch);
+        pushed += batch;
+        done += terminated ? batch - 1 : batch;
     }
-    cb_reserve_back(cb_port_desc, 1);
-    reinterpret_cast<volatile tt_l1_ptr Desc*>(get_write_ptr(cb_port_desc))->bytes = 0;
-    cb_push_back(cb_port_desc, 1);
 
     for (uint32_t j = 0; j < served_cells; ++j) {
         const uint32_t n = cells[j].served;

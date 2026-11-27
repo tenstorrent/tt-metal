@@ -1,8 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// qr injector: reads each Rb x kb_q K-block of qr once and multicasts it to the Q rectangle. Its own copy of
-// cb_qr_block is the staging slot, so the source address equals every receiver's landing address.
+// qr injector: reads each Rb x kb_q K-block of qr once and multicasts it to the Q rectangle (multicast_blocks).
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
@@ -13,6 +12,7 @@
 #include "api/tensor/noc_traits.h"
 #include "hostdevcommon/common_values.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.hpp"
+#include "indexer_fused_injector.hpp"
 
 using namespace dataflow_kernel_lib;
 
@@ -22,7 +22,8 @@ void kernel_main() {
     constexpr uint32_t kb_q = get_compile_time_arg_val(2);
     constexpr uint32_t Kt_q = get_compile_time_arg_val(3);
     constexpr uint32_t tile_bytes = get_compile_time_arg_val(4);
-    constexpr auto qr_args = TensorAccessorArgs<5>();
+    constexpr uint32_t depth = get_compile_time_arg_val(5);
+    constexpr auto qr_args = TensorAccessorArgs<6>();
     constexpr auto mc =
         McastArgs<get_named_compile_time_arg_val("qr_ct_offset"), get_named_compile_time_arg_val("qr_rt_offset")>();
     constexpr uint32_t block_tiles = Rb * kb_q;
@@ -33,18 +34,13 @@ void kernel_main() {
 
     Noc noc;
     auto pipe = mc.sender(noc);
-    for (uint32_t kb = 0; kb < num_k_blocks; ++kb) {
-        cb_reserve_back(cb_qr_block, block_tiles);
-        const uint32_t dst = get_write_ptr(cb_qr_block);
-        for (uint32_t i = 0; i < Rb; ++i) {
-            for (uint32_t kk = 0; kk < kb_q; ++kk) {
-                noc_async_read_tile(i * Kt_q + kb * kb_q + kk, qr, dst + (i * kb_q + kk) * tile_bytes);
+    DeviceZoneScopedN("qr_inj");
+    multicast_blocks(
+        cb_qr_block, depth, block_tiles, block_tiles * tile_bytes, num_k_blocks, pipe, [&](uint32_t kb, uint32_t dst) {
+            for (uint32_t i = 0; i < Rb; ++i) {
+                for (uint32_t kk = 0; kk < kb_q; ++kk) {
+                    noc_async_read_tile(i * Kt_q + kb * kb_q + kk, qr, dst + (i * kb_q + kk) * tile_bytes);
+                }
             }
-        }
-        noc_async_read_barrier();
-        pipe.send(dst, dst, block_tiles * tile_bytes);
-        cb_push_back(cb_qr_block, block_tiles);
-        cb_wait_front(cb_qr_block, block_tiles);
-        cb_pop_front(cb_qr_block, block_tiles);
-    }
+        });
 }
