@@ -126,7 +126,7 @@ bh-glx-120-a07u08 first while it is idle or runs a job of ours: it takes our CPU
 | 241681 | bh-glx-120-a06u08 | bh_wan_machines | device | 11-27 09:42:42 PST | 11-27 10:09:04 PST | FAILED rc=75 | t840 sparse ring call profile |
 | 241682 | bh-glx-120-a07u02 | bh_wan_machines | device | 11-27 09:49:26 PST | 11-27 10:18:29 PST | FAILED rc=75 | t832 low-res first steps, standard MiniMax H3 49 forwards, 158 frames, dense: default against k=24 at 896x512, seeds 0 and 1 |
 | 241684 | bh-glx-120-a07u08 | bh_wan_machines | cpu | 11-27 11:18:40 PST | 11-27 11:29:31 PST | COMPLETED rc=0 (moved from bh-glx-120-a06u08 while pending, by t849) | t828 scoring 6 clips |
-| 241720 | bh-glx-120-a07u08 | bh_wan_machines | cpu | 11-27 11:29:31 PST | - | RUNNING exit=0:0 (moved from bh-glx-120-a07u02 while pending, by t849) | t789 scoring 5 clips |
+| 241720 | bh-glx-120-a07u08 | bh_wan_machines | cpu | 11-27 11:29:31 PST | 11-27 11:32:05 PST | COMPLETED rc=0 (moved from bh-glx-120-a07u02 while pending, by t849) | t789 scoring 5 clips |
 | 241722 | bh-glx-120-a06u08 | bh_wan_machines | device | 11-27 10:09:04 PST | 11-27 10:27:11 PST | COMPLETED rc=0 | t832 low-res first steps, LightX2V 4-step, 158 frames, Sol: default against k=2 at 896x512, seeds 0 and 1 |
 | 241723 | bh-glx-120-b05u08 | bh_wan_machines | device | 11-27 09:44:57 PST | 11-27 09:45:00 PST | FAILED rc=33 | t849 pre-check of bh-glx-120-b05u08, seconds, no device use: free hugepages, memory, chips that read all ones |
 | 241724 | bh-glx-120-a07u08 | bh_wan_machines | device | 11-27 09:46:15 PST | 11-27 09:46:23 PST | FAILED rc=30 | t849 pre-check of bh-glx-120-a07u08, seconds, no device use: free hugepages, memory, chips that read all ones |
@@ -137,7 +137,7 @@ bh-glx-120-a07u08 first while it is idle or runs a job of ours: it takes our CPU
 | 241745 | bh-glx-120-a06u08 | bh_wan_machines | device | 11-27 10:27:11 PST | 11-27 10:49:52 PST | FAILED rc=6 | t847: H3 stage-start timing, one arm repeated against arms alternating (follow-up of #789) |
 | 241746 | bh-glx-110-a08u14 | bh_110a_sc16 | device | 11-27 09:54:12 PST | 11-27 09:54:22 PST | FAILED rc=33 | t849 pre-check of bh-glx-110-a08u14, seconds, no device use: free hugepages, memory, chips that read all ones |
 | 241747 | bh-glx-110-c04u02 | bh_sc36_5 | device | 11-27 09:55:42 PST | 11-27 09:55:45 PST | FAILED rc=33 | t849 pre-check of bh-glx-110-c04u02, seconds, no device use: free hugepages, memory, chips that read all ones |
-| 241748 | bh-glx-120-a07u08 | bh_wan_machines | cpu | never started | - | PENDING exit=0:0 (moved from bh-glx-120-a06u08 while pending, by t849) | t849 scoring 2 clips |
+| 241748 | bh-glx-120-a07u08 | bh_wan_machines | cpu | 11-27 11:32:06 PST | - | RUNNING exit=0:0 (moved from bh-glx-120-a06u08 while pending, by t849) | t849 scoring 2 clips |
 | 241760 | bh-glx-120-a06u08 | bh_wan_machines | device | 11-27 10:49:52 PST | 11-27 11:04:58 PST | COMPLETED rc=0 | t840 sparse ring call profile |
 | 241778 | bh-glx-120-a07u02 | bh_wan_machines | device | 11-27 10:35:39 PST | 11-27 10:54:28 PST | COMPLETED rc=0 | t832 low-res first steps, standard MiniMax H3 49 forwards, 158 frames, dense: default against k=24 at 896x512, seeds 0 and 1 |
 | 241787 | bh-glx-120-a07u08 | bh_wan_machines | cpu | 11-27 10:34:35 PST | 11-27 10:35:53 PST | COMPLETED rc=0 | t849 CPU-only check that the scoring environment loads on bh-glx-120-a07u08 (no device use) |
