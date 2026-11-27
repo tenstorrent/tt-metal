@@ -1,0 +1,582 @@
+--- a/ttnn/ttnn/operations/conv2d_nhwc/conv2d_nhwc_program_descriptor.py
++++ b/ttnn/ttnn/operations/conv2d_nhwc/conv2d_nhwc_program_descriptor.py
+@@ -441,6 +441,89 @@
+     return cand
+ 
+ 
++# rowstream_fullk (perf experiment): whole K accumulated in DEST per output subblock, every output tile
++# packed once; resident whole-K weights (one slot, broadcast once); the unit streamed one M-tile at a time.
++# TT_RS_MODE: "0" off (HEAD path) | "1" per-M-tile A block | "2" dedup panel set (default);
++# suffix "w1"/"w2" forces the tfw window depth, "a2" double-buffers mode 1's A block, "b" moves the
++# resident-weight broadcast after the first window fill.
++RS_ENV = "TT_RS_MODE"
++
++
++def _rs_cfg():
++    s = os.environ.get(RS_ENV, "2")
++    mode = int(s[0])
++    win = int(s[s.index("w") + 1]) if "w" in s else None
++    a_depth = int(s[s.index("a") + 1]) if "a" in s else 1
++    return mode, win, a_depth, "b" in s
++
++
++def _rs_lookahead_row(bm):
++    """Matmul row before which the next fill is untilized (mode 2): suffix "l<N>" = row N, "lh" = bm // 2,
++    "le" = after the last row; default 0 (before the matmul)."""
++    s = os.environ.get(RS_ENV, "2")
++    if "l" not in s:
++        return 0
++    v = s[s.index("l") + 1 :]
++    if v.startswith("h"):
++        return bm // 2
++    if v.startswith("e"):
++        return bm
++    return int("".join(ch for ch in v if ch.isdigit()))
++
++
++@dataclass(frozen=True)
++class RsPlan:
++    plan: Plan
++    mode: int
++    a_pages: int  # A pages per push
++    a_depth: int
++    win_depth: object  # forced window depth or None
++
++
++def _rs_a_pages(g, plan, mode, has_bias):
++    bias = has_bias * g.tap_tiles
++    if mode == 1:
++        return g.K_band_tiles + bias
++    nwl = _cdiv(plan.block_w_out, 32)
++    return plan.cache_rows * nwl * g.kW * g.tap_tiles + bias
++
++
++def _rs_layout_adjust(g, layout, rs, fm, a_bf8, has_bias):
++    bn = rs.plan.block_n_tiles
++    layout[CB_IM2COL_TILES] = (BF8_TILE_BYTES if a_bf8 else layout[CB_IM2COL_TILES][0], rs.a_pages * rs.a_depth)
++    layout[CB_WEIGHT_TILES] = (layout[CB_WEIGHT_TILES][0], (g.K_band_tiles + has_bias) * bn)
++    layout[CB_MATMUL_PARTIALS] = (layout[CB_MATMUL_PARTIALS][0], 1 if fm.out_tiled else bn)
++    return layout
++
++
++def _rowstream_plan(g, plan, has_bias, fm, num_banks, budget, out_tiled, in_dtype, padding_mode):
++    """RsPlan when rowstream applies and fits the budget, else None (the HEAD plan is kept)."""
++    mode, win, a_depth, _ = _rs_cfg()
++    if mode == 0 or not _tfw_applies(g, plan, out_tiled, 0) or not fm.fp32_dest or g.num_bands != 1:
++        return None
++    K, bn = g.K_band_tiles, g.N_band_tiles
++    cand = replace(
++        plan,
++        block_n_tiles=bn,
++        block_m_tiles=_block_m(plan.block_h_out, plan.block_w_out, out_tiled),
++        k_block_taps=g.num_taps,
++        k_block_chunk_tiles=g.tap_tiles,
++        block_k_tiles=K,
++        weight_mcast=False,
++        weight_depth=1,
++    )
++    layout = _cb_layout(g, cand.regime, cand.block_h_out, cand.block_w_out, bn, K, has_bias, fm, num_banks, 1)
++    cand = replace(cand, l1_bytes=sum(p * n for p, n in layout.values()))
++    rs = RsPlan(cand, mode, _rs_a_pages(g, cand, mode, has_bias), a_depth if mode == 1 else 1, win)
++    _rs_layout_adjust(g, layout, rs, fm, _a_bf8(g, fm, in_dtype), has_bias)
++    _tfw_window_cbs(g, cand, padding_mode, layout, budget, depth=win)
++    if sum(p * n for p, n in layout.values()) > budget:
++        if os.environ.get(LOG_PLAN_ENV):
++            print(f"conv2d_nhwc rowstream: inexpressible (L1 {sum(p * n for p, n in layout.values())} > {budget})")
++        return None
++    return rs
++
++
+ # untilize_into_window: with TILE input the compute kernel's untilize packs each input tile-block (one
+ # 32-pixel tile-row x the whole tap slot) straight into the window page, so the reader runs no placement
+ # copies, cb_input_rows is a 1-page compute -> reader token and the compute <-> reader ping-pong is gone.
+@@ -942,7 +1025,11 @@
+         _FIDELITY_PHASES[compute_cfg.math_fidelity],
+         num_banks,
+     )
+-    plan = _fullk_plan(g, plan, has_bias, fm, num_banks, budget, out_tiled, in_dtype, padding_mode)
++    rs = _rowstream_plan(g, plan, has_bias, fm, num_banks, budget, out_tiled, in_dtype, padding_mode)
++    if rs is not None:
++        plan = rs.plan
++    else:
++        plan = _fullk_plan(g, plan, has_bias, fm, num_banks, budget, out_tiled, in_dtype, padding_mode)
+     staging_px = _staging_px(g, num_banks)
+     shard = _shard_map(g, input_tensor)
+     if g.tiled:
+@@ -961,6 +1048,9 @@
+     chunks_per_tap = _cdiv(g.tap_tiles, plan.k_block_chunk_tiles)
+     num_k_blocks = num_tap_groups * chunks_per_tap + has_bias
+     sb_h, sb_w = _subblock(plan.block_m_tiles, plan.block_n_tiles, fp32_dest)
++    if rs is not None:
++        num_k_blocks = 1  # bias folded into the whole-K weight slot / A block
++        sb_h, sb_w = _subblock(1, plan.block_n_tiles, fp32_dest)
+ 
+     (_, all_cores, core_group_1, core_group_2, units_g1, units_g2) = ttnn.split_work_to_cores(
+         grid, num_units, row_wise=True
+@@ -1008,6 +1098,8 @@
+     assert sum(p * n for p, n in layout.values()) == plan.l1_bytes
+     if tfw:
+         _fullk_layout_adjust(layout, num_k_blocks, fm, a_bf8)
++    if rs is not None:
++        _rs_layout_adjust(g, layout, rs, fm, a_bf8, has_bias)
+     # tilize_from_window: compute tilizes the A panels straight out of the R1 window (no reader gather,
+     # no cb_im2col_rows). The window becomes whole-window pages (fill N+1 lands while compute still
+     # tilizes from fill N when two fit). Same plan as the gather path: the footprint only shrinks
+@@ -1016,11 +1108,12 @@
+     tfw_window_depth, uiw = 1, False
+     win_pitch, win_origin = plan.cache_cols, 0
+     if tfw:
+-        win = _tfw_window_cbs(g, plan, padding_mode, layout, budget)
++        win = _tfw_window_cbs(g, plan, padding_mode, layout, budget, depth=rs.win_depth if rs is not None else None)
+         tfw_window_depth, uiw, win_pitch, win_origin = win.depth, win.uiw, win.pitch, win.origin
+     if os.environ.get(LOG_PLAN_ENV):
+         print(
+-            f"conv2d_nhwc tilize_from_window={int(tfw)} window_depth={tfw_window_depth} a_bf8={int(a_bf8)} "
++            f"conv2d_nhwc rowstream={rs.mode if rs else 0} a_pages={rs.a_pages if rs else 0} "
++            f"tilize_from_window={int(tfw)} window_depth={tfw_window_depth} a_bf8={int(a_bf8)} "
+             f"untilize_into_window={int(uiw)} win_pitch={win_pitch} nkb={num_k_blocks} "
+             f"l1={sum(p * n for p, n in layout.values())} budget={budget}"
+         )
+@@ -1149,6 +1242,10 @@
+         untilize_into_window=int(uiw),
+         win_pitch=win_pitch,
+         win_origin=win_origin,
++        rowstream=rs.mode if rs is not None else 0,
++        rs_a_pages=rs.a_pages if rs is not None else 1,
++        rs_lookahead_row=_rs_lookahead_row(bm),
++        rs_bcast_late=int(rs is not None and _rs_cfg()[3] and weight_bcast and tfw and plan.weight_depth == 1),
+         zero_im2col_ring=int(plan.regime == "direct" or (out_tiled and g.W_out % 32 != 0)),
+     )
+     named = list(common.items())
+--- a/ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_compute.cpp
++++ b/ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_compute.cpp
+@@ -332,6 +332,353 @@
+     }
+ };
+ 
++// ---- rowstream_fullk (perf experiment) ----------------------------------------------------------
++// Whole K accumulated in DEST per output subblock: each output tile is packed exactly once (no fp32
++// partial spill / packer-L1-acc round trips). Weights are resident (one whole-K slot, broadcast once
++// at startup by the reader). The unit is streamed one M-tile (output tile-row) at a time.
++//   rowstream == 1: per M-tile A block — tilize that M-tile's K tiles (+ the bias ones tile) from the
++//                   window into cb_im2col_tiles, matmul it, pop it.
++//   rowstream == 2: dedup panel set — tilize every UNIQUE (window row rho, M-tile column wl, tap column
++//                   j) panel of the unit once (index ((rho * nwl + wl) * k_w + j) * tap_tiles + c),
++//                   then M-tile (r, wl)'s K tile (i, j, c) is panel (r * s_h + i * d_h, wl, j) tile c:
++//                   vertically overlapping taps (s_h < k_h) share one tilize.
++// Raw-LLK bypass of compute_kernel_lib::matmul_block: the helper reads in0 at consecutive tile indices
++// from the CB front (in0_index++ per K step, no per-step in0 index / offset hook), so it cannot express
++// mode 2's gathered in0 indices into the resident panel set. The LLK call is the helper's own
++// ckernel::matmul_block body with an explicit in0 tile index.
++// Measured conv2d-008 (bit-identical outputs): HEAD 153.5-154.2 us; mode 1 (the helper-expressible shape:
++// consecutive in0 from the CB front, in1 resident) 136.0 us; mode 2 (needs the raw in0 index) 122.2-124.8 us.
++constexpr uint32_t rowstream = get_named_compile_time_arg_val("rowstream");
++constexpr uint32_t rs_a_pages = get_named_compile_time_arg_val("rs_a_pages");  // A pages per push
++constexpr uint32_t rs_lookahead_row = get_named_compile_time_arg_val("rs_lookahead_row");
++constexpr uint32_t rs_k_tiles = num_taps * tap_tiles;                            // whole K (no bias)
++constexpr uint32_t rs_sbw = out_subblock_w;
++constexpr uint32_t rs_nsb = block_n_tiles / rs_sbw;
++static_assert(!rowstream || (tfw && k_block_chunk_tiles == tap_tiles && block_k_tiles == rs_k_tiles), "rs shape");
++static_assert(!rowstream || out_subblock_h == 1, "rs: one M-tile per subblock");
++
++template <uint32_t width>
++struct RsTilize {
++    static constexpr bool use_fast =
++        compute_kernel_lib::can_use_fast_tilize<width, cb_window_cache, cb_im2col_tiles>() && width >= 2;
++    ALWI static void init(uint32_t stride) {
++        reconfig_data_format_srca(cb_window_cache);
++        pack_reconfig_data_format(cb_im2col_tiles);
++        if constexpr (use_fast) {
++            fast_tilize_init(cb_window_cache, stride, cb_im2col_tiles);
++        } else {
++            tilize_init(cb_window_cache, stride, cb_im2col_tiles);
++        }
++    }
++    ALWI static void block(uint32_t src16, uint32_t out_idx) {
++        UNPACK((get_local_cb_interface(cb_window_cache).fifo_rd_ptr = src16));
++        if constexpr (use_fast) {
++            fast_tilize_block(cb_window_cache, width, cb_im2col_tiles, 0, out_idx);
++        } else {
++            tilize_block(cb_window_cache, width, cb_im2col_tiles, 0, out_idx);
++        }
++    }
++    ALWI static void uninit(uint32_t stride) {
++        if constexpr (use_fast) {
++            fast_tilize_uninit(cb_window_cache, cb_im2col_tiles, stride);
++        } else {
++            tilize_uninit(cb_window_cache, cb_im2col_tiles);
++        }
++    }
++};
++
++ALWI uint32_t rs_win16() {
++    uint32_t w = 0;
++    UNPACK((w = get_local_cb_interface(cb_window_cache).fifo_rd_ptr));
++    return w;
++}
++
++// Bias: the ones panel (dense, chunk wide) tilized to A page `out_idx` (tile 0 = ones column).
++ALWI void rs_tilize_ones(uint32_t win16, uint32_t out_idx) {
++    if constexpr (tfw_has_bias) {
++        uint32_t ones16 = 0;
++        UNPACK((ones16 = get_local_cb_interface(cb_fill_constants).fifo_rd_ptr + tfw_slot16));
++        RsTilize<tap_tiles>::init(tap_tiles);
++        RsTilize<tap_tiles>::block(ones16, out_idx);
++        UNPACK((get_local_cb_interface(cb_window_cache).fifo_rd_ptr = win16));
++        RsTilize<tap_tiles>::uninit(tap_tiles);
++    }
++}
++
++// Mode 1: tilize M-tile (r, c0)'s K tiles (tap-major) to A pages [0, rs_k_tiles) (+ ones at rs_k_tiles).
++ALWI void rs_tilize_mtile(uint32_t r, uint32_t c0) {
++    cb_reserve_back(cb_im2col_tiles, rs_a_pages);
++    const uint32_t win16 = rs_win16();
++    RsTilize<tap_tiles>::init(tfw_stride_tiles);
++    for (uint32_t t = 0; t < num_taps; ++t) {
++        const uint32_t i = t / conv2d_nhwc::c_k_w;
++        const uint32_t j = t - i * conv2d_nhwc::c_k_w;
++        const uint32_t slot = (r * conv2d_nhwc::c_s_h + i * conv2d_nhwc::c_d_h) * tfw_win_pitch + tfw_win_origin +
++                              c0 * conv2d_nhwc::c_s_w + j * conv2d_nhwc::c_d_w;
++        RsTilize<tap_tiles>::block(win16 + slot * tfw_slot16, t * tap_tiles);
++    }
++    UNPACK((get_local_cb_interface(cb_window_cache).fifo_rd_ptr = win16));
++    RsTilize<tap_tiles>::uninit(tfw_stride_tiles);
++    rs_tilize_ones(win16, rs_k_tiles);
++    cb_push_back(cb_im2col_tiles, rs_a_pages);
++}
++
++ALWI bool rs_row_used(uint32_t rho, uint32_t valid_h) {
++    for (uint32_t i = 0; i < conv2d_nhwc::c_k_h; ++i) {
++        const uint32_t off = i * conv2d_nhwc::c_d_h;
++        if (rho >= off && (rho - off) % conv2d_nhwc::c_s_h == 0 && (rho - off) / conv2d_nhwc::c_s_h < valid_h) {
++            return true;
++        }
++    }
++    return false;
++}
++
++// Mode 2: tilize the unit's unique panel set to A pages ((rho * nwl + wl) * k_w + j) * tap_tiles (+ ones last).
++ALWI void rs_tilize_panels(const TfwUnit& wu, uint32_t nwl) {
++    cb_reserve_back(cb_im2col_tiles, rs_a_pages);
++    const uint32_t win16 = rs_win16();
++    const uint32_t rows = (wu.valid_h - 1) * conv2d_nhwc::c_s_h + (conv2d_nhwc::c_k_h - 1) * conv2d_nhwc::c_d_h + 1;
++    RsTilize<tap_tiles>::init(tfw_stride_tiles);
++    for (uint32_t rho = 0; rho < rows; ++rho) {
++        if (!rs_row_used(rho, wu.valid_h)) {
++            continue;
++        }
++        for (uint32_t wl = 0; wl < nwl; ++wl) {
++            const uint32_t c0 = wl * 32;
++            if (c0 >= wu.valid_w) {
++                break;
++            }
++            for (uint32_t j = 0; j < conv2d_nhwc::c_k_w; ++j) {
++                const uint32_t slot = rho * tfw_win_pitch + tfw_win_origin + c0 * conv2d_nhwc::c_s_w + j * conv2d_nhwc::c_d_w;
++                RsTilize<tap_tiles>::block(win16 + slot * tfw_slot16, ((rho * nwl + wl) * conv2d_nhwc::c_k_w + j) * tap_tiles);
++            }
++        }
++    }
++    UNPACK((get_local_cb_interface(cb_window_cache).fifo_rd_ptr = win16));
++    RsTilize<tap_tiles>::uninit(tfw_stride_tiles);
++    rs_tilize_ones(win16, rs_a_pages - tap_tiles);
++    cb_push_back(cb_im2col_tiles, rs_a_pages);
++}
++
++ALWI void rs_matmul_init() {
++    reconfig_data_format(cb_weight_tiles, cb_im2col_tiles);  // matmul: in1 -> SrcA, in0 -> SrcB
++    ckernel::matmul_block_init(cb_im2col_tiles, cb_weight_tiles, false, rs_sbw, 1, block_k_tiles);
++}
++
++// One output tile-row: block_n_tiles tiles, whole K (+ bias) in DEST per subblock, packed once.
++// in0 tile of K step (t, c): mode 1 = t * tap_tiles + c; mode 2 = panel (r * s_h + i * d_h, wl, j) tile c.
++ALWI void rs_matmul_row(uint32_t r, uint32_t wl, uint32_t nwl) {
++    if constexpr (out_tiled) {
++        cb_reserve_back(cb_output_rows, block_n_tiles);
++        pack_reconfig_data_format(cb_output_rows);
++        if constexpr (fuse_relu) {
++            pack_relu_config(ReluConfig::zero());
++        }
++    }
++    for (uint32_t nsb = 0; nsb < rs_nsb; ++nsb) {
++        tile_regs_acquire();
++        const uint32_t n0 = nsb * rs_sbw;
++        for (uint32_t t = 0; t < num_taps; ++t) {
++            const uint32_t i = t / conv2d_nhwc::c_k_w;
++            const uint32_t j = t - i * conv2d_nhwc::c_k_w;
++            uint32_t a0 = t * tap_tiles;
++            if constexpr (rowstream == 2) {
++                a0 = (((r * conv2d_nhwc::c_s_h + i * conv2d_nhwc::c_d_h) * nwl + wl) * conv2d_nhwc::c_k_w + j) * tap_tiles;
++            }
++            uint32_t w_idx = t * tap_tiles * block_n_tiles + n0;
++            for (uint32_t c = 0; c < tap_tiles; ++c) {
++                ckernel::matmul_block(cb_im2col_tiles, cb_weight_tiles, a0 + c, w_idx, 0, false, rs_sbw, 1, block_k_tiles);
++                w_idx += block_n_tiles;
++            }
++        }
++        if constexpr (tfw_has_bias) {
++            const uint32_t ones = rowstream == 2 ? rs_a_pages - tap_tiles : rs_k_tiles;
++            ckernel::matmul_block(
++                cb_im2col_tiles, cb_weight_tiles, ones, rs_k_tiles * block_n_tiles + n0, 0, false, rs_sbw, 1, block_k_tiles);
++        }
++        tile_regs_commit();
++        if constexpr (!out_tiled) {
++            cb_reserve_back(cb_matmul_partials, rs_sbw);
++        }
++        tile_regs_wait();
++        if constexpr (out_tiled) {
++            for (uint32_t d = 0; d < rs_sbw; ++d) {
++                pack_tile<true>(d, cb_output_rows, n0 + d);
++            }
++        } else {
++            pack_reconfig_data_format(cb_matmul_partials);
++            for (uint32_t d = 0; d < rs_sbw; ++d) {
++                pack_tile(d, cb_matmul_partials);
++            }
++        }
++        tile_regs_release();
++        if constexpr (!out_tiled) {
++            cb_push_back(cb_matmul_partials, rs_sbw);
++        }
++    }
++    if constexpr (out_tiled) {
++        if constexpr (fuse_relu) {
++            pack_relu_config(ReluConfig::none());
++        }
++        cb_push_back(cb_output_rows, block_n_tiles);
++    } else {
++        CircularBuffer partials_buf(cb_matmul_partials);
++        CircularBuffer output_rows_buf(cb_output_rows);
++        if constexpr (fuse_relu) {
++            pack_relu_config(ReluConfig::zero());
++        }
++        compute_kernel_lib::reblock_and_untilize<rs_sbw, block_n_tiles>(1, rs_nsb, rs_sbw, 1, partials_buf, output_rows_buf);
++        if constexpr (fuse_relu) {
++            pack_relu_config(ReluConfig::none());
++        }
++        rs_matmul_init();  // reblock_and_untilize left copy / untilize state
++    }
++}
++
++// Padding tile-row (never stored by the writer): keep the output CB page count of the unit.
++ALWI void rs_skip_row() {
++    if constexpr (out_tiled) {
++        cb_reserve_back(cb_output_rows, block_n_tiles);
++        cb_push_back(cb_output_rows, block_n_tiles);
++    } else {
++        cb_reserve_back(cb_output_rows, block_n_tiles);  // reblock_and_untilize pushes one tile-row per row
++        cb_push_back(cb_output_rows, block_n_tiles);
++    }
++}
++
++ALWI void rs_unit(uint32_t u, uint32_t num_units, uint32_t first_unit, uint32_t& uiw_fills) {
++    const uint32_t unit = first_unit + u;
++    const auto mb = conv2d_nhwc::decode_m_block(conv2d_nhwc::unit_m_block(unit));
++    TfwUnit wu;
++    wu.wait_window = conv2d_nhwc::unit_fills_window(unit, u);
++    wu.release_window = u + 1 >= num_units || conv2d_nhwc::unit_fills_window(unit + 1, u + 1);
++    wu.valid_h = mb.valid_h;
++    wu.valid_w = mb.valid_w;
++    wu.pitch = tfw_row_pitch != 0 ? tfw_row_pitch : mb.valid_w;
++    const uint32_t nwl = wu.pitch / 32;
++    const bool next_fills = u + 1 < num_units && conv2d_nhwc::unit_fills_window(unit + 1, u + 1);
++    auto fill_blocks = [&](uint32_t local) -> uint32_t {
++        if (local >= num_units || !conv2d_nhwc::unit_fills_window(first_unit + local, local)) {
++            return 0;
++        }
++        const auto m = conv2d_nhwc::decode_m_block(conv2d_nhwc::unit_m_block(first_unit + local));
++        return conv2d_nhwc::fill_tiles(conv2d_nhwc::fill_extent(m)).count;
++    };
++    // This unit's own fill (first unit of the core), as the K-block-0 pre-hook does.
++    if constexpr (uiw) {
++        if (u == 0) {
++            MaybeDeviceZoneScope("compute_untilize_fill");
++            untilize_into_window(first_unit, uiw_fills++ % uiw_window_depth);
++        }
++    } else if constexpr (in_tiled) {
++        if (u == 0) {
++            const uint32_t nb = fill_blocks(0);
++            if (nb > 0) {
++                MaybeDeviceZoneScope("compute_untilize_fill");
++                compute_kernel_lib::untilize<in_ct_block, cb_input_tiles, cb_input_rows>(nb);
++            }
++        }
++    }
++    if (wu.wait_window) {
++        MaybeDeviceZoneScope("compute_window_wait");
++        cb_wait_front(cb_window_cache, 1);
++    }
++    // After the unit's last tilize: free the window and untilize the next unit's fill (lookahead).
++    auto release = [&]() {
++        if (wu.release_window) {
++            cb_pop_front(cb_window_cache, 1);
++        }
++    };
++    auto lookahead = [&]() {
++        if constexpr (uiw) {
++            if (next_fills) {
++                MaybeDeviceZoneScope("compute_untilize_fill");
++                untilize_into_window(unit + 1, uiw_fills++ % uiw_window_depth);
++            }
++        } else if constexpr (in_tiled) {
++            const uint32_t nb = fill_blocks(u + 1);
++            if (nb > 0) {
++                MaybeDeviceZoneScope("compute_untilize_fill");
++                compute_kernel_lib::untilize<in_ct_block, cb_input_tiles, cb_input_rows>(nb);
++            }
++        }
++    };
++    auto release_and_lookahead = [&]() {
++        release();
++        lookahead();
++    };
++    constexpr uint32_t w_pages = (rs_k_tiles + (tfw_has_bias ? 1 : 0)) * block_n_tiles;
++    if constexpr (rowstream == 2) {
++        {
++            MaybeDeviceZoneScope("compute_rs_tilize");
++            rs_tilize_panels(wu, nwl);
++        }
++        // The window is free once the panel set is tilized; the next fill's untilize (which waits on the
++        // writer's fill reads, issued only once this unit's previous output drained) runs after
++        // rs_lookahead_row matmul rows, so those reads overlap the matmul instead of stalling compute.
++        release();
++        bool looked_ahead = false;
++        if constexpr (rs_lookahead_row == 0) {
++            lookahead();
++            looked_ahead = true;
++        }
++        cb_wait_front(cb_weight_tiles, w_pages);
++        cb_wait_front(cb_im2col_tiles, rs_a_pages);
++        rs_matmul_init();
++        for (uint32_t mt = 0; mt < block_m_tiles; ++mt) {
++            if (!looked_ahead && mt == rs_lookahead_row) {
++                lookahead();
++                looked_ahead = true;
++                rs_matmul_init();
++            }
++            const uint32_t r = mt / nwl;
++            const uint32_t wl = mt - r * nwl;
++            if (r >= wu.valid_h || wl * 32 >= wu.valid_w) {
++                rs_skip_row();
++                continue;
++            }
++            rs_matmul_row(r, wl, nwl);
++        }
++        cb_pop_front(cb_im2col_tiles, rs_a_pages);
++        if (!looked_ahead) {
++            lookahead();
++        }
++    } else {
++        bool weights_ready = false;
++        uint32_t last_valid = 0;
++        for (uint32_t mt = 0; mt < block_m_tiles; ++mt) {
++            if (mt / nwl < wu.valid_h && (mt % nwl) * 32 < wu.valid_w) {
++                last_valid = mt;
++            }
++        }
++        for (uint32_t mt = 0; mt < block_m_tiles; ++mt) {
++            const uint32_t r = mt / nwl;
++            const uint32_t wl = mt - r * nwl;
++            if (r >= wu.valid_h || wl * 32 >= wu.valid_w) {
++                rs_skip_row();
++                continue;
++            }
++            rs_tilize_mtile(r, wl * 32);
++            if (mt == last_valid) {
++                release_and_lookahead();
++            }
++            if (!weights_ready) {
++                cb_wait_front(cb_weight_tiles, w_pages);
++                weights_ready = true;
++            }
++            cb_wait_front(cb_im2col_tiles, rs_a_pages);
++            rs_matmul_init();
++            rs_matmul_row(r, wl, nwl);
++            cb_pop_front(cb_im2col_tiles, rs_a_pages);
++        }
++        if (!weights_ready) {
++            release_and_lookahead();
++            cb_wait_front(cb_weight_tiles, w_pages);
++        }
++    }
++    cb_pop_front(cb_weight_tiles, w_pages);
++}
++
+ }  // namespace
+ 
+ void kernel_main() {
+@@ -350,6 +697,13 @@
+         in0_num_subblocks, in1_num_subblocks, out_subblock_h, out_subblock_w, block_k_tiles, num_k_blocks);
+ 
+     uint32_t uiw_fills = 0;  // fills untilized so far: fill f lands in window page f % depth
++    if constexpr (rowstream != 0) {
++        for (uint32_t u = 0; u < num_units; ++u) {
++            MaybeDeviceZoneScope("compute_unit");
++            rs_unit(u, num_units, first_unit, uiw_fills);
++        }
++        return;
++    }
+     for (uint32_t u = 0; u < num_units; ++u) {
+         MaybeDeviceZoneScope("compute_unit");  // tilize + matmul + output pack of one unit
+         TilizeIm2colBlock pre_k_block{};
+--- a/ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_reader.cpp
++++ b/ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_reader.cpp
+@@ -194,7 +194,10 @@
+ constexpr uint32_t panel_bytes = panel_pages * act_tile_bytes;
+ constexpr uint32_t k_block_pages = block_m_tiles * block_k_tiles;  // = block_m_tiles * k_block_taps * panel_pages
+ static_assert(k_block_pages == block_m_tiles * k_block_taps * panel_pages, "K-block = panels x panel width");
+-constexpr uint32_t weight_block_pages = block_k_tiles * block_n_tiles;
++// rowstream_fullk: one whole-K resident weight slot; with a bias its bias tile-row is appended to the
++// slot (row block_k_tiles) instead of a separate bk x bn bias K-block.
++constexpr uint32_t rs_bias = get_named_compile_time_arg_val("rowstream") != 0 && has_bias ? 1 : 0;
++constexpr uint32_t weight_block_pages = (block_k_tiles + rs_bias) * block_n_tiles;
+ constexpr uint32_t weight_block_bytes = weight_block_pages * w_tile_bytes;
+ constexpr uint32_t ones_panel_bytes = k_block_chunk_tiles * act_tile_bytes;
+ // The CB the reader hands compute one A K-block in: RM panels to tilize, or (tile-direct) the tiles.
+@@ -273,6 +276,12 @@
+         if (nt >= n_band_tiles) {
+             break;  // ragged n-block: nominal pages pushed, padded columns never written out
+         }
++        if constexpr (rs_bias) {
++            noc_async_read(
++                b_acc.get_noc_addr(band * n_band_tiles + nt),
++                w_base + (block_k_tiles * block_n_tiles + nl) * w_tile_bytes,
++                w_tile_bytes);
++        }
+         if (is_bias_block) {
+             if constexpr (has_bias) {
+                 noc_async_read(b_acc.get_noc_addr(band * n_band_tiles + nt), w_base + nl * w_tile_bytes, w_tile_bytes);
+@@ -415,7 +424,11 @@
+     [[maybe_unused]] uint32_t sl_dst[is_sharded ? num_slices : 1];
+     [[maybe_unused]] uint32_t sl_bytes[is_sharded ? num_slices : 1];
+ 
+-    if constexpr (weight_bcast) {
++    // rs_bcast_late (rowstream experiment): the broadcast runs after the first window fill (at the first
++    // weight issue, fill_before_weight) instead of before it, so the first fill is not queued behind it.
++    constexpr bool rs_bcast_late = get_named_compile_time_arg_val("rs_bcast_late") != 0;
++    static_assert(!rs_bcast_late || (weight_bcast && fill_before_weight), "late bcast: fill-first resident bcast");
++    auto do_bcast = [&]() {
+         // Slots 0..num_k_blocks-1 are free (nothing pushed yet): the whole resident weight lands in one
+         // multicast round; the unit loop then only reserves / pushes them.
+         MaybeDeviceZoneScope("reader_w_bcast");
+@@ -428,6 +441,9 @@
+         } else {
+             w_receiver->receive(0);
+         }
++    };
++    if constexpr (weight_bcast && !rs_bcast_late) {
++        do_bcast();
+     }
+ 
+     uint32_t cached_m_block = 0xFFFFFFFFu, cached_band = 0xFFFFFFFFu;
+@@ -476,6 +492,11 @@
+                     cb_reserve_back(cb_weight_tiles, weight_block_pages);
+                 }
+                 w_base = get_write_ptr(cb_weight_tiles);
++                if constexpr (rs_bcast_late) {
++                    if (w_step == 0) {
++                        do_bcast();
++                    }
++                }
+                 // With prefetch, step s may have been read during step s-1 (it lands before this barrier).
+                 if (!(weight_prefetch && prefetched_step == w_step) && injects(w_step) &&
+                     !(weight_resident && w_step >= weight_depth)) {

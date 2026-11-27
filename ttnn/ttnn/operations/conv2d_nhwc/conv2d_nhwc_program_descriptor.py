@@ -441,6 +441,81 @@ def _fullk_plan(g, plan, has_bias, fm, num_banks, budget, out_tiled, in_dtype, p
     return cand
 
 
+# rowstream (Perf tournament 2): whole K accumulated in DEST per output subblock, every output tile packed
+# once; resident whole-K weights (one slot, broadcast once); the unit's UNIQUE window panels tilized once
+# into the A block (vertically overlapping taps share a panel), the matmul indexing into that panel set.
+# Measured conv2d-008 154.0 -> ~124 us (bit-identical). Applies to fp32-DEST, one-band tfw cells that fit
+# the budget (16-bit DEST stays K-blocked: Perf 1 measured the whole-K DEST chain less accurate there).
+@dataclass(frozen=True)
+class RsPlan:
+    plan: Plan
+    a_pages: int  # A pages per unit: the unique panel set (+ the bias ones panel)
+
+
+def _rs_a_pages(g, plan, has_bias):
+    bias = has_bias * g.tap_tiles
+    nwl = _cdiv(plan.block_w_out, 32)
+    return plan.cache_rows * nwl * g.kW * g.tap_tiles + bias
+
+
+def _rs_layout_adjust(g, layout, rs, fm, a_bf8, has_bias):
+    bn = rs.plan.block_n_tiles
+    layout[CB_IM2COL_TILES] = (BF8_TILE_BYTES if a_bf8 else layout[CB_IM2COL_TILES][0], rs.a_pages)
+    layout[CB_WEIGHT_TILES] = (layout[CB_WEIGHT_TILES][0], (g.K_band_tiles + has_bias) * bn)
+    layout[CB_MATMUL_PARTIALS] = (layout[CB_MATMUL_PARTIALS][0], 1 if fm.out_tiled else bn)
+    return layout
+
+
+def _rowstream_carved_out(g, kblocked, has_bias, num_cores):
+    """Measured-regression carve-outs of rowstream (the K-blocked plan `kblocked` is kept). Both were
+    measured on the graduated code against the K-blocked path, one profiled run per cell, chip 0:
+    (1) No panel is shared (block_h_out == 1, or no vertical tap overlap) AND one unit per core: no
+        tilize is saved, and the one-shot resident-weight broadcast sits fully on the critical path where
+        the K-blocked plan streams the weights under compute. 011 8.3 -> 10.9 us, 015 41.5 -> 43.8,
+        018 84.2 -> 98.3, 044 9.7 -> 11.7. (With >= 2 units it wins: 045 57.2 -> 40.1, 010 30.4 -> 29.1.)
+    (2) The K-blocked plan already keeps its weights resident (no per-step stream) on a >= 3-unit-per-core
+        pipeline: no weight stream to remove, and the window-fill reads (NoC-contended on the slowest cores)
+        bound the tail. 009 108.3 -> 115.5 / 123.0 (compute p50 83.7 -> 77.9 but writer_fill_reads max
+        56.8 -> 73.1), 029 1460.9 -> 1539.6; 003 (same class) 804 -> 783, flat."""
+    units = g.N * _cdiv(g.H_out, kblocked.block_h_out) * _cdiv(g.W_out, kblocked.block_w_out)
+    shares_panels = kblocked.block_h_out > 1 and (g.kH - 1) * g.d_h >= g.s_h
+    if not shares_panels and units <= num_cores:
+        return True
+    nnb = _cdiv(g.N_band_tiles, kblocked.block_n_tiles)
+    nkb = _cdiv(g.num_taps, kblocked.k_block_taps) * _cdiv(g.tap_tiles, kblocked.k_block_chunk_tiles) + has_bias
+    upc = _cdiv(units * g.num_bands * nnb, num_cores)
+    return _weight_resident(g, nnb, nkb, kblocked.weight_depth, kblocked.weight_mcast) and upc >= 3
+
+
+def _rowstream_plan(g, plan, kblocked, has_bias, fm, num_banks, budget, out_tiled, in_dtype, padding_mode, num_cores):
+    """RsPlan when rowstream applies and fits the budget, else None (the K-blocked plan is kept)."""
+    if not _tfw_applies(g, plan, out_tiled, 0) or not fm.fp32_dest or g.num_bands != 1:
+        return None
+    if _rowstream_carved_out(g, kblocked, has_bias, num_cores):
+        return None
+    K, bn = g.K_band_tiles, g.N_band_tiles
+    cand = replace(
+        plan,
+        block_n_tiles=bn,
+        block_m_tiles=_block_m(plan.block_h_out, plan.block_w_out, out_tiled),
+        k_block_taps=g.num_taps,
+        k_block_chunk_tiles=g.tap_tiles,
+        block_k_tiles=K,
+        weight_mcast=False,
+        weight_depth=1,
+    )
+    layout = _cb_layout(g, cand.regime, cand.block_h_out, cand.block_w_out, bn, K, has_bias, fm, num_banks, 1)
+    cand = replace(cand, l1_bytes=sum(p * n for p, n in layout.values()))
+    rs = RsPlan(cand, _rs_a_pages(g, cand, has_bias))
+    _rs_layout_adjust(g, layout, rs, fm, _a_bf8(g, fm, in_dtype), has_bias)
+    _tfw_window_cbs(g, cand, padding_mode, layout, budget)
+    if sum(p * n for p, n in layout.values()) > budget:
+        if os.environ.get(LOG_PLAN_ENV):
+            print(f"conv2d_nhwc rowstream: inexpressible (L1 {sum(p * n for p, n in layout.values())} > {budget})")
+        return None
+    return rs
+
+
 # untilize_into_window: with TILE input the compute kernel's untilize packs each input tile-block (one
 # 32-pixel tile-row x the whole tap slot) straight into the window page, so the reader runs no placement
 # copies, cb_input_rows is a 1-page compute -> reader token and the compute <-> reader ping-pong is gone.
@@ -942,7 +1017,11 @@ def create_program_descriptor(
         _FIDELITY_PHASES[compute_cfg.math_fidelity],
         num_banks,
     )
-    plan = _fullk_plan(g, plan, has_bias, fm, num_banks, budget, out_tiled, in_dtype, padding_mode)
+    kblocked = _fullk_plan(g, plan, has_bias, fm, num_banks, budget, out_tiled, in_dtype, padding_mode)
+    rs = _rowstream_plan(
+        g, plan, kblocked, has_bias, fm, num_banks, budget, out_tiled, in_dtype, padding_mode, num_cores_avail
+    )
+    plan = rs.plan if rs is not None else kblocked
     staging_px = _staging_px(g, num_banks)
     shard = _shard_map(g, input_tensor)
     if g.tiled:
@@ -961,6 +1040,9 @@ def create_program_descriptor(
     chunks_per_tap = _cdiv(g.tap_tiles, plan.k_block_chunk_tiles)
     num_k_blocks = num_tap_groups * chunks_per_tap + has_bias
     sb_h, sb_w = _subblock(plan.block_m_tiles, plan.block_n_tiles, fp32_dest)
+    if rs is not None:
+        num_k_blocks = 1  # bias folded into the whole-K weight slot / A block
+        sb_h, sb_w = _subblock(1, plan.block_n_tiles, fp32_dest)
 
     (_, all_cores, core_group_1, core_group_2, units_g1, units_g2) = ttnn.split_work_to_cores(
         grid, num_units, row_wise=True
@@ -1008,6 +1090,8 @@ def create_program_descriptor(
     assert sum(p * n for p, n in layout.values()) == plan.l1_bytes
     if tfw:
         _fullk_layout_adjust(layout, num_k_blocks, fm, a_bf8)
+    if rs is not None:
+        _rs_layout_adjust(g, layout, rs, fm, a_bf8, has_bias)
     # tilize_from_window: compute tilizes the A panels straight out of the R1 window (no reader gather,
     # no cb_im2col_rows). The window becomes whole-window pages (fill N+1 lands while compute still
     # tilizes from fill N when two fit). Same plan as the gather path: the footprint only shrinks
@@ -1020,7 +1104,8 @@ def create_program_descriptor(
         tfw_window_depth, uiw, win_pitch, win_origin = win.depth, win.uiw, win.pitch, win.origin
     if os.environ.get(LOG_PLAN_ENV):
         print(
-            f"conv2d_nhwc tilize_from_window={int(tfw)} window_depth={tfw_window_depth} a_bf8={int(a_bf8)} "
+            f"conv2d_nhwc rowstream={int(rs is not None)} a_pages={rs.a_pages if rs else 0} "
+            f"tilize_from_window={int(tfw)} window_depth={tfw_window_depth} a_bf8={int(a_bf8)} "
             f"untilize_into_window={int(uiw)} win_pitch={win_pitch} nkb={num_k_blocks} "
             f"l1={sum(p * n for p, n in layout.values())} budget={budget}"
         )
@@ -1149,6 +1234,8 @@ def create_program_descriptor(
         untilize_into_window=int(uiw),
         win_pitch=win_pitch,
         win_origin=win_origin,
+        rowstream=int(rs is not None),
+        rs_a_pages=rs.a_pages if rs is not None else 1,
         zero_im2col_ring=int(plan.regime == "direct" or (out_tiled and g.W_out % 32 != 0)),
     )
     named = list(common.items())

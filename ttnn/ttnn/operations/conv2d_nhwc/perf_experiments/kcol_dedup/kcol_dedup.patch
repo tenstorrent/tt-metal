@@ -1,0 +1,1086 @@
+diff --git a/ttnn/ttnn/operations/conv2d_nhwc/conv2d_nhwc_program_descriptor.py b/ttnn/ttnn/operations/conv2d_nhwc/conv2d_nhwc_program_descriptor.py
+index 465b4b4..80e8765 100644
+--- a/ttnn/ttnn/operations/conv2d_nhwc/conv2d_nhwc_program_descriptor.py
++++ b/ttnn/ttnn/operations/conv2d_nhwc/conv2d_nhwc_program_descriptor.py
+@@ -64,7 +64,7 @@ WINDOW_CACHE_DEPTH = 1
+ # issued while compute still runs the previous unit; cb_input_rows holds FILL_RING_BATCHES batches.
+ FILL_BATCH_TILES = 16
+ FILL_RING_BATCHES = 2
+-FILL_TILES_RING_MAX_BYTES = 256 * 1024
++FILL_TILES_RING_MAX_BYTES = int(os.environ.get("KCOL_RING", 256 * 1024))
+ # Lamp L1: accumulate K-blocks in L1 with the packer instead of software spill/reload (lossless:
+ # fp32 partials accumulate in fp32). The compute kernel disarms the packer's L1 acc before every
+ # non-matmul pack (the helper leaves it armed after a spill, which corrupted the next K-block's
+@@ -514,6 +514,169 @@ def _tfw_window_cbs(g, plan, padding_mode, layout, budget, depth=None):
+     return TfwWindow(depth, uiw, pitch, origin)
+ 
+ 
++# ---- kcol_dedup (perf experiment) --------------------------------------------------------------
++# K-block = `cols` whole kernel COLUMNS (taps (0..kh-1, j) for each column j, column-major tap order) x
++# one channel chunk. For stride-s_h vertical taps M-tile (row r, tile-col ct) tap (i, j) reads window row
++# r*s_h + i*d_h shifted by j, so the panel (row rho, ct, j, chunk) is shared by every (r, i) with
++# r*s_h + i*d_h = rho. dedup: compute tilizes each panel once into A laid out [col][rho][ct][chunk] and
++# the matmul reads M-tile (r, ct)'s K-slice at ((r*s_h + i*d_h)*T + ct)*chunk + c (+ col * col_tiles).
++# KCOL env (experiment selector): 0 = HEAD plan; 1 = one-column K-blocks + dedup; 2 = whole K (all
++# columns) + dedup; 3 = one-column K-blocks, no dedup (taps column-major, per-M-tile panels as HEAD).
++# KCOL_WDEPTH: weight depth (mcast stream) override; KCOL_RESIDENT=1: resident weights (one-shot bcast);
++# KCOL_RING: TILE-input fill ring cap (bytes).
++@dataclass(frozen=True)
++class Kcol:
++    mode: int = 0
++    dedup: bool = False
++    cols: int = 0
++    a_pages: int = 0  # A CB pages per K-block
++    col_tiles: int = 0  # A tiles of one column (dedup)
++    rows: int = 0  # window rows R of the dedup strip
++    tpr: int = 1  # M-tiles per output row (T)
++    in0_stride: int = 0  # in0 row stride (kt_dim) between consecutive M-tiles of a subblock
++
++
++# Measured gate: tall blocks regress (conv2d-009 bh 13: 109 -> 118-139 us; -024 bh 16: 260-270 -> 302-308;
++# -003 bh 19: 802 -> 894; -029 bh 16: 1493 -> 1727) while bh <= 10 wins or is flat (008 bh 5 -20%, 032 bh 8 -5%,
++# 004 -4%, 030 / 007 / 013 / 034 / 047 flat); the one tall win given up is conv2d-020 (bh 26, -4%).
++# Zones (024): the regression is the slowest (right-edge, x = 14-15) cores' window tilize, whose unpack is
++# contention-bound (HEAD 89 us there vs 51 us elsewhere; dedup 125 us there vs 19.5 us elsewhere).
++KCOL_MAX_BH = int(os.environ.get("KCOL_MAX_BH", "10"))
++
++
++def _kcol_mode():
++    return int(os.environ.get("KCOL", "5"))
++
++
++def _kcol_applies(g, plan, out_tiled, fm):
++    """Window-regime tilize_from_window cells with >= 2 kernel rows on one channel band whose M-tiles share
++    window rows: >= 2 output rows per block and vertical taps that overlap (s_h < k_h * d_h). Elsewhere every
++    panel is used once (conv2d-015 / -043: bh = 1; -043: s_h = k_h) and only the K-block restructure would
++    remain, measured slower there (015 +6.5%, 043 +4.8%)."""
++    return bool(
++        _kcol_mode() != 0
++        and _tfw_applies(g, plan, out_tiled, 0)
++        and g.kH >= 2
++        and g.num_bands == 1
++        and (_kcol_mode() != 5 or (2 <= plan.block_h_out <= KCOL_MAX_BH and g.s_h < g.kH * g.d_h))
++    )
++
++
++def _kcol_candidate(g, plan, has_bias, fm, num_banks, budget, in_dtype, padding_mode, cols, dedup, w_mcast, depth,
++                    win_depth=None):
++    """(plan', Kcol, l1, window depth) for `cols` columns per K-block."""
++    taps = min(cols * g.kH, g.num_taps)
++    chunk = g.tap_tiles
++    bk = taps * chunk
++    nkb = _cdiv(g.kW, cols) + has_bias
++    tpr = _cdiv(plan.block_w_out, 32)
++    rows = (plan.block_h_out - 1) * g.s_h + (g.kH - 1) * g.d_h + 1
++    col_tiles = rows * tpr * chunk
++    a_pages = cols * col_tiles if dedup else plan.block_m_tiles * bk
++    if os.environ.get("KCOL_APAD"):
++        a_pages = max(a_pages, plan.block_m_tiles * bk)
++    in0_stride = (g.s_h * chunk if tpr == 1 else chunk) if dedup else bk
++    p2 = replace(plan, k_block_taps=taps, k_block_chunk_tiles=chunk, block_k_tiles=bk, weight_depth=depth,
++                 weight_mcast=w_mcast)
++    l1 = _l1_total(g, p2.regime, p2.block_h_out, p2.block_w_out, p2.block_n_tiles, bk, has_bias, fm, num_banks, depth)
++    p2 = replace(p2, l1_bytes=l1)
++    layout = _cb_layout(g, p2.regime, p2.block_h_out, p2.block_w_out, p2.block_n_tiles, bk, has_bias, fm, num_banks,
++                        depth)
++    _fullk_layout_adjust(layout, nkb, fm, _a_bf8(g, fm, in_dtype))
++    if dedup:
++        layout[CB_IM2COL_TILES] = (layout[CB_IM2COL_TILES][0], a_pages)
++    win = _tfw_window_cbs(g, p2, padding_mode, layout, budget, depth=win_depth)
++    total = sum(p * n for p, n in layout.values())
++    return p2, Kcol(_kcol_mode(), dedup, cols, a_pages, col_tiles, rows, tpr, in0_stride), total, win.depth
++
++
++def _kcol_plan(g, plan, has_bias, fm, num_banks, budget, out_tiled, in_dtype, padding_mode):
++    """(plan', Kcol) for the experiment variant selected by KCOL; (plan, Kcol()) when it does not apply.
++    KCOL=1 one column / K-block; 2 whole K (resident weights when not already whole K); 3 one column, no
++    dedup; 5 auto (below); KCOL_COLS forces the columns per K-block (modes 1/3)."""
++    if not _kcol_applies(g, plan, out_tiled, fm):
++        return plan, Kcol()
++    mode = _kcol_mode()
++    dedup = mode != 3
++    nnb = _cdiv(g.N_band_tiles, plan.block_n_tiles)
++    head_full = plan.k_block_taps >= g.num_taps and plan.k_block_chunk_tiles >= g.tap_tiles
++    head_nkb = _plan_nkb(g, plan, has_bias)
++    can_resident = g.num_bands == 1 and nnb == 1 and WEIGHT_RESIDENT
++    # HEAD's window depth (the descriptor's own computation on HEAD's layout)
++    base = _cb_layout(g, plan.regime, plan.block_h_out, plan.block_w_out, plan.block_n_tiles, plan.block_k_tiles,
++                      has_bias, fm, num_banks, plan.weight_depth)
++    _fullk_layout_adjust(base, head_nkb, fm, _a_bf8(g, fm, in_dtype))
++    head_win = _tfw_window_cbs(g, plan, padding_mode, base, budget).depth
++
++    def head_weights(nkb):
++        if plan.weight_mcast:
++            return True, int(os.environ.get("KCOL_WDEPTH", str(min(plan.weight_depth, 3))))
++        if _weight_resident(g, nnb, head_nkb, plan.weight_depth) and can_resident:
++            return False, nkb
++        return False, int(os.environ.get("KCOL_WDEPTH", str(WEIGHT_DEPTH)))
++
++    def log(tag, c):
++        if os.environ.get(LOG_PLAN_ENV):
++            print(f"kcol cand {tag}: cols={c[1].cols} l1={c[2]} win={c[3]} budget={budget}")
++        return c
++
++    if mode == 4:
++        nkb = g.num_taps + has_bias
++        wm, wd = head_weights(nkb)
++        p2, kc, l1, wdep = log("tapwise", _kcol_candidate(g, plan, has_bias, fm, num_banks, budget, in_dtype,
++                                                         padding_mode, 1, True, wm, wd))
++        p2 = replace(p2, k_block_taps=1, block_k_tiles=g.tap_tiles)
++        p2 = replace(p2, l1_bytes=_l1_total(g, p2.regime, p2.block_h_out, p2.block_w_out, p2.block_n_tiles,
++                                            g.tap_tiles, has_bias, fm, num_banks, wd))
++        return p2, kc
++    if mode in (1, 3):
++        cols = int(os.environ.get("KCOL_COLS", "1"))
++        nkb = _cdiv(g.kW, cols) + has_bias
++        if os.environ.get("KCOL_RESIDENT") == "1" and can_resident:
++            wm, wd = False, nkb
++        else:
++            wm, wd = head_weights(nkb)
++        c = log("forced", _kcol_candidate(g, plan, has_bias, fm, num_banks, budget, in_dtype, padding_mode, cols,
++                                          dedup, wm, wd))
++        return c[0], c[1]
++    if mode == 2:
++        nkb = 1 + has_bias
++        if head_full:
++            wm, wd = plan.weight_mcast, plan.weight_depth
++        elif can_resident:
++            wm, wd = False, nkb
++        else:
++            wm, wd = head_weights(nkb)
++        c = log("whole", _kcol_candidate(g, plan, has_bias, fm, num_banks, budget, in_dtype, padding_mode, g.kW,
++                                         dedup, wm, wd))
++        return c[0], c[1]
++    # mode 5 (auto): HEAD already whole K -> same plan + dedup. Else (fp32 DEST only, the fullk precision
++    # carve-out) whole K with resident weights when it fits at any window depth; else the widest column
++    # group that fits HEAD's window depth + weight scheme without more K-blocks than HEAD (and, on 16-bit
++    # DEST, no longer a DEST chain than HEAD's K-block).
++    if head_full:
++        c = log("auto-head-full", _kcol_candidate(g, plan, has_bias, fm, num_banks, budget, in_dtype, padding_mode,
++                                                  g.kW, True, plan.weight_mcast, plan.weight_depth, head_win))
++        return (c[0], c[1]) if c[2] <= budget else (plan, Kcol())
++    if fm.fp32_dest and can_resident:
++        c = log("auto-whole", _kcol_candidate(g, plan, has_bias, fm, num_banks, budget, in_dtype, padding_mode,
++                                              g.kW, True, False, 1 + has_bias))
++        if c[2] <= budget:
++            return c[0], c[1]
++    for cols in range(g.kW - 1, 0, -1):
++        nkb = _cdiv(g.kW, cols) + has_bias
++        if nkb > head_nkb:
++            break
++        if not fm.fp32_dest and cols * g.kH * g.tap_tiles > plan.block_k_tiles:
++            continue
++        wm, wd = head_weights(nkb)
++        c = log("auto-cols", _kcol_candidate(g, plan, has_bias, fm, num_banks, budget, in_dtype, padding_mode,
++                                             cols, True, wm, wd, head_win))
++        if c[2] <= budget:
++            return c[0], c[1]
++    return plan, Kcol()
++
++
+ def _cb_layout(g, regime, bh, bw, block_n, block_k, has_bias, fm, num_banks, weight_depth=WEIGHT_DEPTH):
+     """Single source of truth for every CB's (page_size, num_pages), keyed by CB index.
+ 
+@@ -943,6 +1106,7 @@ def create_program_descriptor(
+         num_banks,
+     )
+     plan = _fullk_plan(g, plan, has_bias, fm, num_banks, budget, out_tiled, in_dtype, padding_mode)
++    plan, kc = _kcol_plan(g, plan, has_bias, fm, num_banks, budget, out_tiled, in_dtype, padding_mode)
+     staging_px = _staging_px(g, num_banks)
+     shard = _shard_map(g, input_tensor)
+     if g.tiled:
+@@ -961,6 +1125,8 @@ def create_program_descriptor(
+     chunks_per_tap = _cdiv(g.tap_tiles, plan.k_block_chunk_tiles)
+     num_k_blocks = num_tap_groups * chunks_per_tap + has_bias
+     sb_h, sb_w = _subblock(plan.block_m_tiles, plan.block_n_tiles, fp32_dest)
++    if kc.dedup and kc.tpr > 1 and sb_h > 1 and not (g.s_h == 1 or kc.tpr % sb_h == 0):
++        sb_h, sb_w = 1, _subblock(1, plan.block_n_tiles, fp32_dest)[1]
+ 
+     (_, all_cores, core_group_1, core_group_2, units_g1, units_g2) = ttnn.split_work_to_cores(
+         grid, num_units, row_wise=True
+@@ -1008,6 +1174,8 @@ def create_program_descriptor(
+     assert sum(p * n for p, n in layout.values()) == plan.l1_bytes
+     if tfw:
+         _fullk_layout_adjust(layout, num_k_blocks, fm, a_bf8)
++    if kc.dedup:
++        layout[CB_IM2COL_TILES] = (layout[CB_IM2COL_TILES][0], kc.a_pages)
+     # tilize_from_window: compute tilizes the A panels straight out of the R1 window (no reader gather,
+     # no cb_im2col_rows). The window becomes whole-window pages (fill N+1 lands while compute still
+     # tilizes from fill N when two fit). Same plan as the gather path: the footprint only shrinks
+@@ -1022,7 +1190,7 @@ def create_program_descriptor(
+         print(
+             f"conv2d_nhwc tilize_from_window={int(tfw)} window_depth={tfw_window_depth} a_bf8={int(a_bf8)} "
+             f"untilize_into_window={int(uiw)} win_pitch={win_pitch} nkb={num_k_blocks} "
+-            f"l1={sum(p * n for p, n in layout.values())} budget={budget}"
++            f"l1={sum(p * n for p, n in layout.values())} budget={budget} kcol={kc}"
+         )
+     # Whole-unit output CB (see OUTPUT_ROWS_DEPTH): grows the footprint only by this, against the same budget.
+     out_page, out_pages = layout[CB_OUTPUT_ROWS]
+@@ -1149,6 +1317,13 @@ def create_program_descriptor(
+         untilize_into_window=int(uiw),
+         win_pitch=win_pitch,
+         win_origin=win_origin,
++        kcol=int(kc.mode != 0),
++        kcol_dedup=int(kc.dedup),
++        kcol_tapwise=int(kc.mode == 4),
++        kcol_a_pages=max(1, kc.a_pages),
++        kcol_col_tiles=kc.col_tiles,
++        kcol_rows=kc.rows,
++        kcol_in0_stride=max(1, kc.in0_stride),
+         zero_im2col_ring=int(plan.regime == "direct" or (out_tiled and g.W_out % 32 != 0)),
+     )
+     named = list(common.items())
+diff --git a/ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_common.hpp b/ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_common.hpp
+index f87dd0d..96b20ed 100644
+--- a/ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_common.hpp
++++ b/ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_common.hpp
+@@ -49,6 +49,18 @@ constexpr uint32_t c_num_n_blocks = get_named_compile_time_arg_val("num_n_blocks
+ constexpr uint32_t PAD_ZEROS = 0, PAD_REFLECT = 1, PAD_REPLICATE = 2, PAD_CIRCULAR = 3;
+ constexpr uint32_t c_pad_mode = get_named_compile_time_arg_val("pad_mode");
+ 
++// kcol_dedup: K-blocks are whole kernel COLUMNS, so taps are walked column-major: the q-th tap of the
++// K sequence is (i, j) = (q % k_h, q / k_h), i.e. kernel tap t = i * k_w + j. Shared by the reader's
++// weight-block load and compute's tilize so the A and W K orders always agree.
++constexpr bool c_kcol = get_named_compile_time_arg_val("kcol") != 0;
++inline constexpr uint32_t kcol_tap(uint32_t q) {
++    if constexpr (c_kcol) {
++        return (q % c_k_h) * c_k_w + q / c_k_h;
++    } else {
++        return q;
++    }
++}
++
+ // Out-of-bounds image coordinate x (in [-pad, dim + pad)) -> the in-bounds coordinate it reads
+ // under c_pad_mode (torch semantics: reflect excludes the edge, circular wraps once). Identity for
+ // in-bounds x; never called with PAD_ZEROS for an out-of-bounds x.
+diff --git a/ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_compute.cpp b/ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_compute.cpp
+index 6905dd7..d8dec0e 100644
+--- a/ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_compute.cpp
++++ b/ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_compute.cpp
+@@ -34,6 +34,7 @@
+ #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
+ #include "ttnn/cpp/ttnn/kernel_lib/tilize_helpers.hpp"
+ #include "ttnn/cpp/ttnn/kernel_lib/matmul_block_helpers.hpp"
++#include "ttnn/ttnn/operations/conv2d_nhwc/kernels/kcol_matmul_block.hpp"
+ #include "ttnn/cpp/ttnn/kernel_lib/reblock_untilize_helpers.hpp"
+ #include "ttnn/cpp/ttnn/kernel_lib/untilize_helpers.hpp"
+ #include "ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_common.hpp"
+@@ -137,7 +138,7 @@ ALWI void tilize_from_window_block(uint32_t block, const TfwUnit& wu) {
+         for (uint32_t lt = 0; lt < real_taps; ++lt) {
+             [[maybe_unused]] uint32_t src16 = ones16;
+             if (!is_bias) {
+-                const uint32_t t = tap_group * k_block_taps + lt;
++                const uint32_t t = conv2d_nhwc::kcol_tap(tap_group * k_block_taps + lt);
+                 const uint32_t i = t / conv2d_nhwc::c_k_w;
+                 const uint32_t j = t - i * conv2d_nhwc::c_k_w;
+                 const uint32_t slot = (r * conv2d_nhwc::c_s_h + i * conv2d_nhwc::c_d_h) * tfw_win_pitch +
+@@ -162,6 +163,151 @@ ALWI void tilize_from_window_block(uint32_t block, const TfwUnit& wu) {
+     }
+ }
+ 
++// ---- kcol_dedup ----
++// K-block = k_block_taps / k_h whole kernel columns (taps walked column-major, conv2d_nhwc::kcol_tap) x one
++// channel chunk. Panel (window row rho, tile-col ct, column j, chunk) is shared by every (M-tile row r,
++// tap row i) with r*s_h + i*d_h = rho, so it is tilized ONCE into the A strip [col][rho][ct][chunk] and the
++// matmul reads M-tile (r, ct)'s K-slice (k = (col*k_h + i)*chunk + c) at
++// col*col_tiles + ((r*s_h + i*d_h)*T + ct)*chunk + c  (KcolIn0Index). Rows no valid (r, i) reads are skipped.
++constexpr bool kcol_dedup = get_named_compile_time_arg_val("kcol_dedup") != 0;
++constexpr uint32_t kcol_a_pages = get_named_compile_time_arg_val("kcol_a_pages");
++constexpr uint32_t kcol_col_tiles = get_named_compile_time_arg_val("kcol_col_tiles");
++constexpr uint32_t kcol_rows = get_named_compile_time_arg_val("kcol_rows");
++constexpr uint32_t kcol_in0_stride = get_named_compile_time_arg_val("kcol_in0_stride");
++// tapwise (menu option c): 1-tap K-blocks in column-major order; the column's strip is tilized at its first
++// tap's K-block and retained (not popped) through its last.
++constexpr bool kcol_tapwise = get_named_compile_time_arg_val("kcol_tapwise") != 0;
++constexpr uint32_t kcol_cols = kcol_tapwise ? 1 : k_block_taps / conv2d_nhwc::c_k_h;
++static_assert(
++    !kcol_dedup || (tfw && conv2d_nhwc::c_kcol && (kcol_tapwise ? (k_block_taps == 1 && chunks_per_tap == 1)
++                                                               : k_block_taps % conv2d_nhwc::c_k_h == 0)),
++    "kcol domain");
++
++// Iterator over M-tile mt's K-slice: idx = col*col_tiles + ((r*s_h + i*d_h)*T + ct)*chunk + c, advanced
++// incrementally (no per-step division on the unpack thread).
++struct KcolIn0Iter {
++    uint32_t idx, col_base, step_i;
++    uint32_t c = 0, i = 0;
++    ALWI void next() {
++        ++idx;
++        if (++c == k_block_chunk_tiles) {
++            c = 0;
++            idx += step_i;
++            if (++i == conv2d_nhwc::c_k_h) {
++                i = 0;
++                col_base += kcol_col_tiles;
++                idx = col_base;
++            }
++        }
++    }
++};
++struct KcolIn0Index {
++    uint32_t tpr = 1;  // M-tiles per output row of this unit (row pitch / 32)
++    ALWI bool pops(uint32_t block) const {
++        if constexpr (kcol_tapwise) {
++            return block >= num_main_k_blocks || block % conv2d_nhwc::c_k_h == conv2d_nhwc::c_k_h - 1;
++        } else {
++            return true;
++        }
++    }
++    ALWI KcolIn0Iter begin(uint32_t block, uint32_t mt) const {
++        const uint32_t r = mt / tpr;
++        const uint32_t ct = mt - r * tpr;
++        uint32_t base = (r * conv2d_nhwc::c_s_h * tpr + ct) * k_block_chunk_tiles;
++        if constexpr (kcol_tapwise) {
++            if (block < num_main_k_blocks) {
++                base += (block % conv2d_nhwc::c_k_h) * conv2d_nhwc::c_d_h * tpr * k_block_chunk_tiles;
++            }
++        }
++        return KcolIn0Iter{base, base, (conv2d_nhwc::c_d_h * tpr - 1) * k_block_chunk_tiles};
++    }
++};
++
++ALWI bool kcol_row_used(uint32_t rho, uint32_t valid_h) {
++    for (uint32_t i = 0; i < conv2d_nhwc::c_k_h; ++i) {
++        const uint32_t off = i * conv2d_nhwc::c_d_h;
++        if (rho < off) {
++            break;
++        }
++        const uint32_t q = rho - off;
++        if (q % conv2d_nhwc::c_s_h == 0 && q / conv2d_nhwc::c_s_h < valid_h) {
++            return true;
++        }
++    }
++    return false;
++}
++
++ALWI void tilize_kcol_block(uint32_t block, const TfwUnit& wu) {
++    if constexpr (kcol_tapwise) {
++        if (block < num_main_k_blocks && block % conv2d_nhwc::c_k_h != 0) {
++            return;  // the column's strip (tilized at its first tap) is still at the CB front
++        }
++    }
++    constexpr bool use_fast =
++        compute_kernel_lib::can_use_fast_tilize<k_block_chunk_tiles, cb_window_cache, cb_im2col_tiles>() &&
++        k_block_chunk_tiles >= 2;
++    const bool is_bias = tfw_has_bias && block >= num_main_k_blocks;
++    const uint32_t stride_tiles = is_bias ? k_block_chunk_tiles : tfw_stride_tiles;
++    reconfig_data_format_srca(cb_window_cache);
++    pack_reconfig_data_format(cb_im2col_tiles);
++    if constexpr (use_fast) {
++        fast_tilize_init(cb_window_cache, stride_tiles, cb_im2col_tiles);
++    } else {
++        tilize_init(cb_window_cache, stride_tiles, cb_im2col_tiles);
++    }
++    cb_reserve_back(cb_im2col_tiles, kcol_a_pages);
++    [[maybe_unused]] uint32_t win16 = 0, ones16 = 0;
++    UNPACK((win16 = get_local_cb_interface(cb_window_cache).fifo_rd_ptr));
++    UNPACK((ones16 = get_local_cb_interface(cb_fill_constants).fifo_rd_ptr + tfw_slot16));
++    const uint32_t tpr = wu.pitch / 32;
++    const uint32_t vt = (wu.valid_w + 31) / 32;  // tile-columns holding a valid output pixel
++    auto panel = [&](uint32_t src16, uint32_t out_idx) {
++        UNPACK((get_local_cb_interface(cb_window_cache).fifo_rd_ptr = src16));
++        if constexpr (use_fast) {
++            fast_tilize_block(cb_window_cache, k_block_chunk_tiles, cb_im2col_tiles, 0, out_idx);
++        } else {
++            tilize_block(cb_window_cache, k_block_chunk_tiles, cb_im2col_tiles, 0, out_idx);
++        }
++    };
++    if (is_bias) {
++        for (uint32_t r = 0; r < wu.valid_h; ++r) {
++            for (uint32_t ct = 0; ct < vt; ++ct) {
++                panel(ones16, (r * conv2d_nhwc::c_s_h * tpr + ct) * k_block_chunk_tiles);
++            }
++        }
++    } else {
++        const uint32_t tap_group = kcol_tapwise ? block / conv2d_nhwc::c_k_h : block / chunks_per_tap;
++        const uint32_t chunk = kcol_tapwise ? 0 : block - tap_group * chunks_per_tap;
++        const uint32_t chunk16 = chunk * k_block_chunk_tiles * 32 * tfw_e_act / 16;
++        const uint32_t taps_left = num_taps - tap_group * k_block_taps;
++        const uint32_t real_cols =
++            kcol_tapwise ? 1 : (taps_left < k_block_taps ? taps_left : k_block_taps) / conv2d_nhwc::c_k_h;
++        // Row-major walk (rho outer, column inner): consecutive panels read the same window row at
++        // adjacent shifts (the HEAD tilize's locality).
++        for (uint32_t rho = 0; rho < kcol_rows; ++rho) {
++            if (!kcol_row_used(rho, wu.valid_h)) {
++                continue;
++            }
++            for (uint32_t col = 0; col < real_cols; ++col) {
++                const uint32_t j = tap_group * kcol_cols + col;
++                for (uint32_t ct = 0; ct < vt; ++ct) {
++                    const uint32_t slot = rho * tfw_win_pitch + tfw_win_origin + ct * 32 * conv2d_nhwc::c_s_w +
++                                          j * conv2d_nhwc::c_d_w;
++                    panel(win16 + slot * tfw_slot16 + chunk16,
++                          col * kcol_col_tiles + (rho * tpr + ct) * k_block_chunk_tiles);
++                }
++            }
++        }
++    }
++    UNPACK((get_local_cb_interface(cb_window_cache).fifo_rd_ptr = win16));
++    cb_push_back(cb_im2col_tiles, kcol_a_pages);
++    if constexpr (use_fast) {
++        fast_tilize_uninit(cb_window_cache, cb_im2col_tiles, stride_tiles);
++    } else {
++        tilize_uninit(cb_window_cache, cb_im2col_tiles);
++    }
++}
++
+ // ---- untilize_into_window ----
+ // TILE input: each fill input tile-block (one input tile-row = 32 image columns x the band's in_ct_block
+ // channel tiles) untilizes into 32 consecutive window slots (untilized row == one slot), so the packer
+@@ -275,7 +421,11 @@ struct TilizeIm2colBlock {
+             }
+             {
+                 ConvKBlockZone("compute_tilize");  // tilize payload (from the resident window)
+-                tilize_from_window_block(block, tfw_unit);
++                if constexpr (kcol_dedup) {
++                    tilize_kcol_block(block, tfw_unit);
++                } else {
++                    tilize_from_window_block(block, tfw_unit);
++                }
+             }
+             if (block == num_k_blocks - 1 && tfw_unit.release_window) {
+                 cb_pop_front(cb_window_cache, 1);
+@@ -386,7 +536,51 @@ void kernel_main() {
+             pre_k_block.tfw_unit.valid_w = mb.valid_w;
+             pre_k_block.tfw_unit.pitch = tfw_row_pitch != 0 ? tfw_row_pitch : mb.valid_w;
+         }
+-        if constexpr (out_tiled) {
++        [[maybe_unused]] const KcolIn0Index kcol_idx{pre_k_block.tfw_unit.pitch / 32};
++        if constexpr (out_tiled && kcol_dedup) {
++            kcol_mm::matmul_block<
++                /*transpose=*/false,
++                packer_l1_acc,
++                LastBlockTarget::Out,
++                OutputCBLayout::TileRowMajor,
++                matmul_config::InitMode::ShortAfterPreKBlock,
++                InputPolicy::WaitAndPopPerKBlock,
++                InputPolicy::WaitAndPopPerKBlock,
++                TileOutputPackPrep,
++                TilizeIm2colBlock,
++                NoPostKBlock,
++                0,
++                ConvKBlockInnerDim,
++                NoIn0Source,
++                NoIn1BaseOffset,
++                false,
++                NoneActivation,
++                matmul_config::DataFormatReconfig::INPUT_AND_OUTPUT,
++                CircularBuffer,
++                KcolIn0Index>(
++                im2col_tiles_buf,
++                weight_buf,
++                output_rows_buf,
++                partials_buf,
++                shape,
++                TileOutputPackPrep{},
++                pre_k_block,
++                block_n_tiles,
++                0,
++                NoPostKBlock{},
++                ConvKBlockInnerDim{},
++                NoIn0Source{},
++                NoIn1BaseOffset{},
++                kcol_idx,
++                kcol_a_pages,
++                kcol_in0_stride);
++            if constexpr (packer_l1_acc) {
++                pack_reconfig_l1_acc(0);
++            }
++            if constexpr (fuse_relu) {
++                pack_relu_config(ReluConfig::none());
++            }
++        } else if constexpr (out_tiled) {
+             matmul_block<
+                 /*transpose=*/false,
+                 packer_l1_acc,
+@@ -418,6 +612,44 @@ void kernel_main() {
+                 pack_relu_config(ReluConfig::none());
+             }
+         } else {
++          if constexpr (kcol_dedup) {
++            kcol_mm::matmul_block<
++                /*transpose=*/false,
++                packer_l1_acc,
++                LastBlockTarget::Interm,
++                OutputCBLayout::SubblockMajor,
++                matmul_config::InitMode::ShortAfterPreKBlock,
++                InputPolicy::WaitAndPopPerKBlock,
++                InputPolicy::WaitAndPopPerKBlock,
++                NoPostCompute,
++                TilizeIm2colBlock,
++                NoPostKBlock,
++                0,
++                ConvKBlockInnerDim,
++                NoIn0Source,
++                NoIn1BaseOffset,
++                false,
++                NoneActivation,
++                matmul_config::DataFormatReconfig::INPUT_AND_OUTPUT,
++                CircularBuffer,
++                KcolIn0Index>(
++                im2col_tiles_buf,
++                weight_buf,
++                partials_buf,
++                partials_buf,
++                shape,
++                NoPostCompute{},
++                pre_k_block,
++                block_n_tiles,
++                0,
++                NoPostKBlock{},
++                ConvKBlockInnerDim{},
++                NoIn0Source{},
++                NoIn1BaseOffset{},
++                kcol_idx,
++                kcol_a_pages,
++                kcol_in0_stride);
++          } else {
+             matmul_block<
+                 /*transpose=*/false,
+                 packer_l1_acc,
+@@ -442,6 +674,7 @@ void kernel_main() {
+                 0,
+                 NoPostKBlock{},
+                 ConvKBlockInnerDim{});
++          }
+             if constexpr (packer_l1_acc) {
+                 pack_reconfig_l1_acc(0);
+             }
+diff --git a/ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_reader.cpp b/ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_reader.cpp
+index 2ac1e33..a5f00b7 100644
+--- a/ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_reader.cpp
++++ b/ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_reader.cpp
+@@ -279,7 +279,7 @@ FORCE_INLINE void load_weight_block(
+             }
+         } else {
+             for (uint32_t lt = 0; lt < real_taps; ++lt) {
+-                const uint32_t t = tap_group * k_block_taps + lt;
++                const uint32_t t = conv2d_nhwc::kcol_tap(tap_group * k_block_taps + lt);
+                 for (uint32_t c = 0; c < real_chunk; ++c) {
+                     const uint32_t kt = t * tap_tiles + chunk * k_block_chunk_tiles + c;
+                     const uint32_t local_k = lt * k_block_chunk_tiles + c;
+diff --git a/ttnn/ttnn/operations/conv2d_nhwc/kernels/kcol_matmul_block.hpp b/ttnn/ttnn/operations/conv2d_nhwc/kernels/kcol_matmul_block.hpp
+new file mode 100644
+index 0000000..5c1f0d5
+--- /dev/null
++++ b/ttnn/ttnn/operations/conv2d_nhwc/kernels/kcol_matmul_block.hpp
+@@ -0,0 +1,520 @@
++// SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
++// SPDX-License-Identifier: Apache-2.0
++
++// kcol_dedup (perf experiment): compute_kernel_lib::matmul_block with an explicit in0 tile index.
++// Raw-LLK bypass of compute_kernel_lib::matmul_block: the helper walks in0 as a dense
++// (block_m x block_k) row-major block (in0 index = subblock_row * block_k + k, kt_dim = block_k), so it
++// cannot express the OVERLAPPING in0 view of the deduplicated A strip, where M-tile (r, ct)'s K-slice
++// starts at ((r*s_h + i*d_h)*T + ct)*chunk (row stride s_h*chunk, not block_k) and consecutive M-tiles
++// share tiles. This is the helper's own body (same K loop, L1-acc, spill / reload, pack, CB
++// lifecycles); only (1) the in0 index comes from the In0IndexFn iterator (begin(block, mt) per subblock, next() per K step), (2) the LLK kt_dim (= the
++// unpacker's in0 row stride between the subblock's M-tiles) is in0_row_stride, and (3) the in0
++// wait / pop count is in0_pages (the strip's page count).
++#pragma once
++#include "ttnn/cpp/ttnn/kernel_lib/matmul_block_helpers.hpp"
++
++namespace kcol_mm {
++using namespace compute_kernel_lib;
++template <
++    bool transpose,
++    bool packer_l1_acc,
++    LastBlockTarget last_block_target,
++    OutputCBLayout tile_order,
++    matmul_config::InitMode init_mode,
++    InputPolicy in0_policy,
++    InputPolicy in1_policy,
++    typename PostComputeFn,
++    typename PreKBlockFn,
++    typename PostKBlockFn,
++    uint32_t untilize_block_ct_dim,
++    typename KBlockInnerDimFn,
++    typename In0SourceFn,
++    typename In1BaseOffsetFn,
++    bool caller_owns_pack_target,
++    typename Activation,
++    matmul_config::DataFormatReconfig reconfig,
++    typename Buf,
++    typename In0IndexFn>
++ALWI void matmul_block(
++    Buf& in0_buf,
++    Buf& in1_buf,
++    Buf& out_buf,
++    Buf& interm_buf,
++    const MatmulBlockShape& shape,
++    PostComputeFn post_compute,
++    PreKBlockFn pre_k_block,
++    uint32_t in1_per_core_w,
++    uint32_t out_row_width,
++    PostKBlockFn post_k_block,
++    KBlockInnerDimFn k_block_inner_dim,
++    In0SourceFn in0_source_fn,
++    In1BaseOffsetFn in1_base_offset_fn,
++    In0IndexFn in0_index_fn,
++    uint32_t in0_pages,
++    uint32_t in0_row_stride) {
++
++    // OutWithUntilize needs SubblockMajor: pack_untilize_dest packs from DST offset 0 for a
++    // fixed block_ct_dim and can't compose with the per-tile absolute-offset row-major pack.
++    // Row-major untilize goes through Interm + reblock_and_untilize instead.
++    static_assert(
++        last_block_target != LastBlockTarget::OutWithUntilize || tile_order == OutputCBLayout::SubblockMajor,
++        "OutWithUntilize requires tile_order == SubblockMajor; route row-major untilize via Interm + reblock_and_untilize");
++    // block_ct_dim is a compile-time arg, so the caller must supply it for OutWithUntilize.
++    static_assert(
++        last_block_target != LastBlockTarget::OutWithUntilize || untilize_block_ct_dim > 0,
++        "OutWithUntilize requires untilize_block_ct_dim > 0 (= shape.out_subblock_h * shape.out_subblock_w)");
++    // NoWaitNoPop is in1-only: cross-chip global-CB receivers and L1-sharded weight CBs
++    // are in1-side patterns; in0 has no analogous external-management case.
++    static_assert(
++        in0_policy != InputPolicy::NoWaitNoPop,
++        "InputPolicy::NoWaitNoPop is only valid for in1 — use WaitAndPopPerKBlock or "
++        "WaitAndRetainOnLastBlock for in0.");
++    // last_block_target == Interm feeds a downstream phase; whether activation belongs HERE
++    // (matmul pack) or in that phase is the caller's choice via the Activation parameter (the
++    // helper can't infer it). Set Activation here only when the downstream phase reads the
++    // partials unchanged; otherwise leave it NoneActivation and activate downstream.
++
++    // Decode LastBlockTarget into the bool pair the body branches on. (Interm + Relu) is
++    // unrepresentable by construction.
++    constexpr bool pack_last_to_interm = (last_block_target == LastBlockTarget::Interm);
++    constexpr bool pack_relu = (last_block_target == LastBlockTarget::OutWithRelu);
++
++    // caller_owns_pack_target is only correct with TileRowMajor + packer_l1_acc + Interm: that is the
++    // sole config where the software-reload accumulation path (the per-K-block spill push paired with the
++    // reload wait_front below) is statically dead. The reload wait_front is NOT gated by caller_owns, but
++    // its matching spill push IS — so any other combination leaves an orphaned wait_front and deadlocks
++    // (SubblockMajor also corrupts output). See caller_owns_pack_target_supported for the shared contract.
++    static_assert(
++        caller_owns_pack_target_supported(
++            caller_owns_pack_target, tile_order == OutputCBLayout::TileRowMajor, packer_l1_acc, pack_last_to_interm),
++        "caller_owns_pack_target requires TileRowMajor + packer_l1_acc + last_block_target == Interm");
++
++    // Cache integer IDs for legacy LLK calls. buf_id() resolves to
++    // get_cb_id() on CircularBuffer or get_id() on DataflowBuffer.
++    const uint32_t in0_cb_id = buf_id(in0_buf);
++    const uint32_t in1_cb_id = buf_id(in1_buf);
++    const uint32_t out_cb_id = buf_id(out_buf);
++    const uint32_t interm_cb_id = buf_id(interm_buf);
++
++    // Fail fast on shape / CB invariants before doing any init or pipeline work.
++    ASSERT(shape.in0_block_k > 0);
++    ASSERT(shape.in0_num_subblocks > 0);
++    ASSERT(shape.in1_num_subblocks > 0);
++    ASSERT(shape.num_k_blocks > 0);
++    ASSERT(shape.out_subblock_h > 0);
++    ASSERT(shape.out_subblock_w > 0);
++    ASSERT(shape.batch > 0);
++    ASSERT(in0_cb_id != out_cb_id);
++    ASSERT(in1_cb_id != out_cb_id);
++    ASSERT(shape.out_subblock_h * shape.out_subblock_w <= compute_kernel_lib::DEST_AUTO_LIMIT);
++
++    // Reconfig and init are independent compile-time gates (see the InitMode /
++    // DataFormatReconfig enums). The pack reconfig targets interm_cb_id (where non-last
++    // K-blocks spill); the last-block in-loop reconfig swaps to out_cb_id. The init is
++    // always short — the hw_configure-bearing boot init is the caller's.
++    // ShortAfterPreKBlock relocates this whole block into the K-loop (after pre_k_block),
++    // so it is skipped here for that mode.
++    if constexpr (init_mode != matmul_config::InitMode::ShortAfterPreKBlock) {
++        if constexpr (
++            reconfig == matmul_config::DataFormatReconfig::INPUT ||
++            reconfig == matmul_config::DataFormatReconfig::INPUT_AND_OUTPUT) {
++            // Matmul convention: srca takes in1, srcb takes in0.
++            reconfig_data_format(in1_cb_id, in0_cb_id);
++        }
++        // NOTE: this pack reconfig targets interm_cb_id even when num_k_blocks == 1 (no
++        // spill). The last-block swap-to-out reconfig is gated on l1_acc / fp32 DEST and may
++        // not fire, so a placeholder interm whose format differs from out_buf can leave the
++        // packer mis-configured (silent corruption) — the .hpp interm_buf doc requires a
++        // same-format placeholder; pass out_buf.
++        if constexpr (
++            reconfig == matmul_config::DataFormatReconfig::OUTPUT ||
++            reconfig == matmul_config::DataFormatReconfig::INPUT_AND_OUTPUT) {
++            PACK((pack_reconfig_data_format(interm_cb_id)));
++        }
++        if constexpr (init_mode == matmul_config::InitMode::Short) {
++            // ckernel:: disambiguates the LLK init from this namespace's matmul_block. matmul_block_init IS
++            // the short init (the old mm_block_init_short, renamed in #46346); the heavy one-time HW config
++            // is compute_kernel_hw_startup<SrcOrder::Reverse>, which the CALLER owns (see the .hpp contract).
++            ckernel::matmul_block_init(
++                in0_cb_id, in1_cb_id, transpose, shape.out_subblock_w, shape.out_subblock_h, in0_row_stride);
++        }
++    }
++
++    const uint32_t out_num_tiles = shape.out_subblock_h * shape.out_subblock_w;
++    const uint32_t in0_subblock_num_tiles = shape.out_subblock_h * shape.in0_block_k;
++    (void)in0_subblock_num_tiles;
++    const uint32_t in0_block_num_tiles = in0_pages;
++    // in1_per_core_w: actual N-width the producer pushes per K-block. Derived from subblocks
++    // by default; callers that pad the in1 width must pass the real value to avoid wait/pop
++    // mismatches.
++    if (in1_per_core_w == 0) {
++        in1_per_core_w = shape.out_subblock_w * shape.in1_num_subblocks;
++    }
++    // out_row_width: N-tiles per row of the OUTPUT CB (TileRowMajor row stride). Defaults to
++    // in1_per_core_w (read and pack widths usually coincide); callers that pad the output
++    // width above the in1 read width pass the larger value here.
++    if (out_row_width == 0) {
++        out_row_width = in1_per_core_w;
++    }
++    const uint32_t in1_block_num_tiles = in1_per_core_w * shape.in0_block_k;
++    const uint32_t out_block_num_tiles = out_num_tiles * shape.in0_num_subblocks * shape.in1_num_subblocks;
++    const uint32_t row_group_tiles = shape.out_subblock_h * out_row_width;
++
++    for (uint32_t b = 0; b < shape.batch; b++) {
++        bool enable_reload = false;
++
++        for (uint32_t block = 0; block < shape.num_k_blocks; block++) {
++            const bool last_out = block == (shape.num_k_blocks - 1);
++
++            if constexpr (pack_relu && !pack_last_to_interm) {
++                if (last_out) {
++                    PACK((llk_pack_relu_config(ReluConfig::zero())));
++                }
++            }
++
++            pre_k_block(block, shape.num_k_blocks, last_out);
++
++            // Per-K-block FMA step count (default = full shape.in0_block_k). The LLK kt_dim
++            // below stays shape.in0_block_k (in1 row stride), independent of this loop bound.
++            const uint32_t inner_steps = k_block_inner_dim(block, shape.in0_block_k);
++
++            // Per-K-block in0 source (default = bound in0_cb_id). Alternates MUST share
++            // in0_cb_id's dataformat — the unpacker config keys on the bound id (see NoIn0Source).
++            const uint32_t active_in0_cb_id = in0_source_fn(block, in0_cb_id);
++            Buf active_in0_buf(active_in0_cb_id);
++
++            // ShortAfterPreKBlock: restore matmul state HERE, after pre_k_block()'s (possibly
++            // state-dirtying) work, so the PreKBlockFn never does the matmul restore. Same gated
++            // reconfig + short init as the pre-loop path, but per K-block and keyed on
++            // active_in0_cb_id (so an In0SourceFn that swaps in0 restores the right operand).
++            if constexpr (init_mode == matmul_config::InitMode::ShortAfterPreKBlock) {
++                if constexpr (
++                    reconfig == matmul_config::DataFormatReconfig::INPUT ||
++                    reconfig == matmul_config::DataFormatReconfig::INPUT_AND_OUTPUT) {
++                    reconfig_data_format(in1_cb_id, active_in0_cb_id);
++                }
++                if constexpr (
++                    reconfig == matmul_config::DataFormatReconfig::OUTPUT ||
++                    reconfig == matmul_config::DataFormatReconfig::INPUT_AND_OUTPUT) {
++                    PACK((pack_reconfig_data_format(interm_cb_id)));
++                }
++                ckernel::matmul_block_init(
++                    active_in0_cb_id,
++                    in1_cb_id,
++                    transpose,
++                    shape.out_subblock_w,
++                    shape.out_subblock_h,
++                    in0_row_stride);
++            }
++
++            // Per-K-block in1 base tile offset (default 0). Nonzero reads a different slice
++            // of the same fronted in1 region (see NoIn1BaseOffset).
++            const uint32_t in1_base_offset = in1_base_offset_fn(block);
++
++            // Full-block wait for both modes. Every caller has the
++            // full in0 block resident before invoking the helper, so progressive
++            // per-subblock waits are pure polling overhead on TRISCs.
++            active_in0_buf.wait_front(in0_block_num_tiles);
++            // in1_policy=NoWaitNoPop: caller manages in1 lifecycle externally
++            // (cross-chip global-CB receivers; pre-populated L1-sharded in1).
++            if constexpr (in1_policy != InputPolicy::NoWaitNoPop) {
++                in1_buf.wait_front(in1_block_num_tiles);
++            }
++
++            // Pick the buffer the last K-block packs to. The reference here lets the
++            // sync calls below dispatch through the right object regardless of branch.
++            Buf& pack_target_buf = pack_last_to_interm ? interm_buf : out_buf;
++            const uint32_t pack_target_id = pack_last_to_interm ? interm_cb_id : out_cb_id;
++
++            // SubblockMajor: reserve the full out_block on the first non-last K-block so
++            // interm spills don't clobber output when interm shares out's L1 region (the
++            // factory's share-buffer layout), and so reserve/wait increments stay uniform
++            // across the K-loop. Skipped when the caller owns the pack lifecycle.
++            if constexpr (tile_order == OutputCBLayout::SubblockMajor && !caller_owns_pack_target) {
++                if (block == 0 && !last_out) {
++                    out_buf.reserve_back(out_block_num_tiles);
++                }
++            }
++
++            // Non-last K-blocks spill into interm_buf. With TileRowMajor + L1_ACC the spill must
++            // match the last block's row-strided layout (Interm accumulates in the same region;
++            // Out reloads from it row-strided), so per-address accumulation is correct. Otherwise
++            // keep subblock-major so the last-block per-subblock reload reads partials contiguously.
++            constexpr bool spill_row_grouped = (tile_order == OutputCBLayout::TileRowMajor) && packer_l1_acc;
++
++            int in0_index_subblock_offset = 0;
++            for (uint32_t in0_subblock = 0; in0_subblock < shape.in0_num_subblocks; in0_subblock++) {
++                if constexpr (tile_order == OutputCBLayout::TileRowMajor && !caller_owns_pack_target) {
++                    // Row-major path reserves per M-row-group (one row of all N-subblocks).
++                    // Smaller than full-block reserve, so shared out/interm buffers don't deadlock.
++                    if (last_out) {
++                        pack_target_buf.reserve_back(row_group_tiles);
++                    } else if constexpr (spill_row_grouped) {
++                        interm_buf.reserve_back(row_group_tiles);
++                    }
++                }
++
++                int in1_index_subblock_offset = in1_base_offset;
++                for (uint32_t in1_subblock = 0; in1_subblock < shape.in1_num_subblocks; in1_subblock++) {
++                    tile_regs_acquire();
++
++                    // last_in1_subblock_w_valid: narrow the last in1 subblock's FMA ct_dim to the
++                    // columns actually pushed. DST/pack stays full-width. Inert when 0.
++                    const uint32_t effective_subblock_w =
++                        (shape.last_in1_subblock_w_valid != 0 && in1_subblock == shape.in1_num_subblocks - 1)
++                            ? shape.last_in1_subblock_w_valid
++                            : shape.out_subblock_w;
++
++                    if (enable_reload) {
++                        copy_tile_to_dst_init_short_with_dt(in1_cb_id, interm_cb_id);
++                        if constexpr (spill_row_grouped) {
++                            // Spills landed row-strided, pushed per M-row-group. Front the whole row
++                            // group on the first in1 sub-block, gather this sub-block's row-strided
++                            // slice into contiguous DST, and pop the group after the last in1 sub-block
++                            // — matching the producer's per-row-group reserve/push so increments balance.
++                            if (in1_subblock == 0) {
++                                interm_buf.wait_front(row_group_tiles);
++                            }
++                            copy_subblock_row_strided(
++                                interm_cb_id,
++                                in1_subblock * shape.out_subblock_w,
++                                out_row_width,
++                                shape.out_subblock_h,
++                                shape.out_subblock_w);
++                            if (in1_subblock == shape.in1_num_subblocks - 1) {
++                                interm_buf.pop_front(row_group_tiles);
++                            }
++                        } else {
++                            interm_buf.wait_front(out_num_tiles);
++                            copy_block(interm_cb_id, 0, 0, out_num_tiles);
++                            interm_buf.pop_front(out_num_tiles);
++                        }
++                        // The interm reload above left SrcA holding interm's format; matmul wants SrcA = in1
++                        // (matmul maps in0 -> SrcB, in1 -> SrcA). This pair is exactly what the removed
++                        // mm_block_init_short_with_dt(in0, in1, old_in1 = interm, ...) expanded to.
++                        reconfig_data_format_srca(interm_cb_id, in1_cb_id);
++                        ckernel::matmul_block_init(
++                            in0_cb_id,
++                            in1_cb_id,
++                            transpose,
++                            shape.out_subblock_w,
++                            shape.out_subblock_h,
++                            in0_row_stride);
++                    }
++
++                    // Compute the output sub-block. SKIP_COMPUTE (microbench) omits only the LLK call.
++                    uint32_t dst_index = 0;
++                    auto in0_it = in0_index_fn.begin(block, in0_subblock * shape.out_subblock_h);
++                    uint32_t in0_index = 0;
++                    uint32_t in1_index = in1_index_subblock_offset;
++                    for (uint32_t inner_dim = 0; inner_dim < inner_steps; inner_dim++) {
++                        in0_index = in0_it.idx;
++                        in0_it.next();
++#ifndef SKIP_COMPUTE
++                        // ckernel:: disambiguates the LLK matmul_block from this helper.
++                        ckernel::matmul_block(
++                            active_in0_cb_id,
++                            in1_cb_id,
++                            in0_index,
++                            in1_index,
++                            dst_index,
++                            transpose,
++                            effective_subblock_w,
++                            shape.out_subblock_h,
++                            in0_row_stride);
++#else
++                        (void)in0_index;
++                        (void)in1_index;
++                        (void)dst_index;
++#endif
++                        in0_index++;
++                        in1_index += in1_per_core_w;
++                    }
++
++                    if (last_out) {
++                        post_compute(out_num_tiles);
++
++                        // OutWithUntilize: bracket the per-subblock pack with pack_untilize
++                        // init/uninit so later ops can resume their own packer config (init
++                        // before commit, uninit after release).
++                        if constexpr (last_block_target == LastBlockTarget::OutWithUntilize) {
++                            pack_untilize_dest_init<untilize_block_ct_dim>(pack_target_id);
++                        }
++
++                        tile_regs_commit();
++                        if constexpr (tile_order == OutputCBLayout::SubblockMajor && !caller_owns_pack_target) {
++                            pack_target_buf.reserve_back(out_num_tiles);
++                        }
++                        // Pack-side sync: apply_activation_from_pack does SFPU on the packer
++                        // thread with its own math/pack wait + dest-offset flip + STALLWAIT,
++                        // REPLACING tile_regs_wait. With NONE, use the standard 4-phase wait.
++                        if constexpr (Activation::activation != KernelActivation::NONE) {
++                            apply_activation_from_pack<
++                                Activation::activation,
++                                Activation::param0,
++                                Activation::param1,
++                                Activation::param2>(out_num_tiles);
++                        } else {
++                            tile_regs_wait();
++                        }
++
++                        if constexpr (packer_l1_acc || get_fp32_dest_acc_enabled()) {
++                            PACK((pack_reconfig_data_format(pack_target_id)));
++                        }
++
++                        if constexpr (packer_l1_acc) {
++                            if constexpr (pack_last_to_interm) {
++                                // Interm target: L1 accumulates across all blocks in the same region.
++                                PACK((llk_pack_reconfig_l1_acc(block == 0 ? 0 : 1)));
++                            } else {
++                                // Out target: the last block's partial was reloaded into DST, so the
++                                // pack must NOT re-accumulate.
++                                PACK((llk_pack_reconfig_l1_acc(0)));
++                            }
++                        }
++
++                        if constexpr (tile_order == OutputCBLayout::TileRowMajor) {
++                            // Absolute-offset per-tile pack into the row-group reserve; row stride
++                            // = out_row_width. The per-row-group reserve supplies the M-row-group
++                            // base, leaving only the in1 col offset.
++                            //
++                            // caller_owns_pack_target: there is no per-row-group reserve (the caller
++                            // did ONE reserve over the whole block, FIFO wr_ptr fixed at the base),
++                            // so the M-row-group base must be folded into the absolute offset here
++                            // (in0_subblock * row_group_tiles); otherwise every row group packs onto
++                            // row 0 (latent when in0_num_subblocks == 1, garbles when > 1).
++                            const uint32_t row_base =
++                                caller_owns_pack_target ? in0_subblock * row_group_tiles : 0;
++                            const uint32_t col_base = row_base + in1_subblock * shape.out_subblock_w;
++                            pack_subblock_row_strided(
++                                0, pack_target_id, col_base, out_row_width, shape.out_subblock_h, shape.out_subblock_w);
++                        } else if constexpr (last_block_target == LastBlockTarget::OutWithUntilize) {
++                            pack_untilize_dest<untilize_block_ct_dim>(pack_target_id);
++                        } else {
++                            pack_block(0, pack_target_id, out_num_tiles);
++                        }
++
++                        tile_regs_release();
++                        if constexpr (last_block_target == LastBlockTarget::OutWithUntilize) {
++                            pack_untilize_uninit(pack_target_id);
++                        }
++                        if constexpr (tile_order == OutputCBLayout::SubblockMajor && !caller_owns_pack_target) {
++                            pack_target_buf.push_back(out_num_tiles);
++                        }
++
++                    } else {
++                        // Non-last K-block: spill partial to interm_buf. spill_row_grouped picks
++                        // row-major (to match the last block when accumulating in the same interm
++                        // region) or subblock-major (compatible with the software per-subblock reload).
++                        tile_regs_commit();
++                        if constexpr (!spill_row_grouped && !caller_owns_pack_target) {
++                            interm_buf.reserve_back(out_num_tiles);
++                        }
++                        tile_regs_wait();
++
++                        if constexpr (packer_l1_acc || get_fp32_dest_acc_enabled()) {
++                            // Pack-DF must match interm's format for non-last spills, else spills
++                            // land in whatever format the previous op left (typically out's).
++                            PACK((pack_reconfig_data_format(interm_cb_id)));
++                        }
++                        if constexpr (packer_l1_acc) {
++                            PACK((llk_pack_reconfig_l1_acc(block == 0 ? 0 : 1)));
++                        }
++
++                        if constexpr (spill_row_grouped) {
++                            // caller_owns_pack_target: fold the M-row-group base into the offset,
++                            // same as the last-block pack above.
++                            const uint32_t row_base =
++                                caller_owns_pack_target ? in0_subblock * row_group_tiles : 0;
++                            const uint32_t col_base = row_base + in1_subblock * shape.out_subblock_w;
++                            pack_subblock_row_strided(
++                                0, interm_cb_id, col_base, out_row_width, shape.out_subblock_h, shape.out_subblock_w);
++                        } else {
++                            pack_block(0, interm_cb_id, out_num_tiles);
++                        }
++                        tile_regs_release();
++                        if constexpr (!spill_row_grouped && !caller_owns_pack_target) {
++                            interm_buf.push_back(out_num_tiles);
++                        }
++                    }
++
++                    in1_index_subblock_offset += shape.out_subblock_w;
++                }
++
++                if constexpr (tile_order == OutputCBLayout::TileRowMajor && !caller_owns_pack_target) {
++                    if (last_out) {
++                        pack_target_buf.push_back(row_group_tiles);
++                    } else if constexpr (spill_row_grouped) {
++                        interm_buf.push_back(row_group_tiles);
++                    }
++                }
++
++                in0_index_subblock_offset += in0_subblock_num_tiles;
++            }
++
++            if constexpr (packer_l1_acc) {
++                // Drain the L1_ACC partials in increments matching the producer's push
++                // granularity (row_group_tiles when spill_row_grouped, else subblock-sized);
++                // the CB API requires uniform increments. Skipped under caller-owns (the helper
++                // pushes nothing, so there is nothing to drain).
++                const uint32_t drain_step = spill_row_grouped ? row_group_tiles : out_num_tiles;
++                if constexpr (pack_last_to_interm) {
++                    // No software reload: Interm accumulates in place (and SBM-contiguous reload
++                    // offsets wouldn't match the row-strided spill anyway).
++                    if constexpr (!caller_owns_pack_target) {
++                        if (block < shape.num_k_blocks - 1) {
++                            for (uint32_t s = 0; s < out_block_num_tiles; s += drain_step) {
++                                interm_buf.wait_front(drain_step);
++                                interm_buf.pop_front(drain_step);
++                            }
++                        }
++                    }
++                    enable_reload = false;
++                } else {
++                    if constexpr (!caller_owns_pack_target) {
++                        if (shape.num_k_blocks >= 2 && block < shape.num_k_blocks - 2) {
++                            for (uint32_t s = 0; s < out_block_num_tiles; s += drain_step) {
++                                interm_buf.wait_front(drain_step);
++                                interm_buf.pop_front(drain_step);
++                            }
++                        }
++                    }
++                    if (block == shape.num_k_blocks - 2) {
++                        enable_reload = true;
++                    }
++                }
++            } else {
++                if (shape.num_k_blocks > 1) {
++                    enable_reload = true;
++                }
++            }
++
++            // WaitAndRetainOnLastBlock: skip the pop on the last K-block (caller reuses in0);
++            // intermediate blocks always pop. Pops target active_in0_buf (the In0SourceFn CB).
++            if constexpr (in0_policy == InputPolicy::WaitAndPopPerKBlock) {
++                if (in0_index_fn.pops(block)) {
++                    active_in0_buf.pop_front(in0_block_num_tiles);
++                }
++            } else {
++                if (!last_out) {
++                    active_in0_buf.pop_front(in0_block_num_tiles);
++                }
++            }
++            // WaitAndRetainOnLastBlock: skip the pop on the last K-block (caller reuses in1);
++            // intermediate blocks pop. NoWaitNoPop: no pop at all (caller manages in1's rd_ptr).
++            if constexpr (in1_policy == InputPolicy::WaitAndPopPerKBlock) {
++                in1_buf.pop_front(in1_block_num_tiles);
++            } else if constexpr (in1_policy == InputPolicy::WaitAndRetainOnLastBlock) {
++                if (!last_out) {
++                    in1_buf.pop_front(in1_block_num_tiles);
++                }
++            }
++
++            // PostKBlockFn: after the L1_ACC drain and both input pops, so callers can advance
++            // CB rd_ptrs (or other bookkeeping) only once the consumer has read the block.
++            post_k_block(block, shape.num_k_blocks, last_out);
++        }
++    }
++}
++
++}  // namespace kcol_mm

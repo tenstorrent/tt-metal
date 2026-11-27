@@ -332,6 +332,299 @@ struct ConvKBlockInnerDim {
     }
 };
 
+// ---- rowstream (Perf tournament 2) ----------------------------------------------------------------
+// Whole K accumulated in DEST per output subblock: each output tile is packed exactly once (no fp32
+// partial spill / packer-L1-acc round trips: conv2d-008 spilled 9 K-blocks x 40 tiles per unit).
+// Weights are resident (one whole-K slot, broadcast once at startup by the reader). Per unit, the
+// UNIQUE window panels (window row rho, M-tile column wl, tap column j) are tilized once each, to A page
+// ((rho * nwl + wl) * k_w + j) * tap_tiles; M-tile (r, wl)'s K tile (i, j, c) is then panel
+// (r * s_h + i * d_h, wl, j) tile c, so vertically overlapping taps (s_h < k_h) share one tilize
+// (conv2d-008: 168 tilized panels per unit instead of 360).
+// Raw-LLK bypass of compute_kernel_lib::matmul_block (capability): the helper reads in0 at consecutive
+// tile indices from the CB front (in0_index++ per K step, no per-step in0 index / offset hook), so it
+// cannot express the gathered in0 indices into the resident panel set. The LLK call is the helper's own
+// ckernel::matmul_block body with an explicit in0 tile index.
+// Measured conv2d-008 (bit-identical outputs): HEAD (helper, 9 K-blocks) 153.5-154.2 us; per-M-tile
+// dense A block (the helper-expressible shape) 136.0 us; deduplicated panel set (raw in0 index)
+// 122.2-124.8 us.
+constexpr uint32_t rowstream = get_named_compile_time_arg_val("rowstream");
+constexpr uint32_t rs_a_pages = get_named_compile_time_arg_val("rs_a_pages");  // A pages per push
+constexpr uint32_t rs_k_tiles = num_taps * tap_tiles;                          // whole K (no bias)
+constexpr uint32_t rs_sbw = out_subblock_w;
+constexpr uint32_t rs_nsb = block_n_tiles / rs_sbw;
+static_assert(!rowstream || (tfw && k_block_chunk_tiles == tap_tiles && block_k_tiles == rs_k_tiles), "rs shape");
+static_assert(!rowstream || out_subblock_h == 1, "rs: one M-tile per subblock");
+
+template <uint32_t width>
+struct RsTilize {
+    static constexpr bool use_fast =
+        compute_kernel_lib::can_use_fast_tilize<width, cb_window_cache, cb_im2col_tiles>() && width >= 2;
+    ALWI static void init(uint32_t stride) {
+        reconfig_data_format_srca(cb_window_cache);
+        pack_reconfig_data_format(cb_im2col_tiles);
+        if constexpr (use_fast) {
+            fast_tilize_init(cb_window_cache, stride, cb_im2col_tiles);
+        } else {
+            tilize_init(cb_window_cache, stride, cb_im2col_tiles);
+        }
+    }
+    ALWI static void block(uint32_t src16, uint32_t out_idx) {
+        UNPACK((get_local_cb_interface(cb_window_cache).fifo_rd_ptr = src16));
+        if constexpr (use_fast) {
+            fast_tilize_block(cb_window_cache, width, cb_im2col_tiles, 0, out_idx);
+        } else {
+            tilize_block(cb_window_cache, width, cb_im2col_tiles, 0, out_idx);
+        }
+    }
+    ALWI static void uninit(uint32_t stride) {
+        if constexpr (use_fast) {
+            fast_tilize_uninit(cb_window_cache, cb_im2col_tiles, stride);
+        } else {
+            tilize_uninit(cb_window_cache, cb_im2col_tiles);
+        }
+    }
+};
+
+ALWI uint32_t rs_win16() {
+    uint32_t w = 0;
+    UNPACK((w = get_local_cb_interface(cb_window_cache).fifo_rd_ptr));
+    return w;
+}
+
+// Bias: the ones panel (dense, chunk wide) tilized to A page `out_idx` (tile 0 = ones column).
+ALWI void rs_tilize_ones(uint32_t win16, uint32_t out_idx) {
+    if constexpr (tfw_has_bias) {
+        uint32_t ones16 = 0;
+        UNPACK((ones16 = get_local_cb_interface(cb_fill_constants).fifo_rd_ptr + tfw_slot16));
+        RsTilize<tap_tiles>::init(tap_tiles);
+        RsTilize<tap_tiles>::block(ones16, out_idx);
+        UNPACK((get_local_cb_interface(cb_window_cache).fifo_rd_ptr = win16));
+        RsTilize<tap_tiles>::uninit(tap_tiles);
+    }
+}
+
+ALWI bool rs_row_used(uint32_t rho, uint32_t valid_h) {
+    for (uint32_t i = 0; i < conv2d_nhwc::c_k_h; ++i) {
+        const uint32_t off = i * conv2d_nhwc::c_d_h;
+        if (rho >= off && (rho - off) % conv2d_nhwc::c_s_h == 0 && (rho - off) / conv2d_nhwc::c_s_h < valid_h) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Tilize the unit's unique panel set to A pages ((rho * nwl + wl) * k_w + j) * tap_tiles (+ ones last).
+ALWI void rs_tilize_panels(const TfwUnit& wu, uint32_t nwl) {
+    cb_reserve_back(cb_im2col_tiles, rs_a_pages);
+    const uint32_t win16 = rs_win16();
+    const uint32_t rows = (wu.valid_h - 1) * conv2d_nhwc::c_s_h + (conv2d_nhwc::c_k_h - 1) * conv2d_nhwc::c_d_h + 1;
+    RsTilize<tap_tiles>::init(tfw_stride_tiles);
+    for (uint32_t rho = 0; rho < rows; ++rho) {
+        if (!rs_row_used(rho, wu.valid_h)) {
+            continue;
+        }
+        for (uint32_t wl = 0; wl < nwl; ++wl) {
+            const uint32_t c0 = wl * 32;
+            if (c0 >= wu.valid_w) {
+                break;
+            }
+            for (uint32_t j = 0; j < conv2d_nhwc::c_k_w; ++j) {
+                const uint32_t slot =
+                    rho * tfw_win_pitch + tfw_win_origin + c0 * conv2d_nhwc::c_s_w + j * conv2d_nhwc::c_d_w;
+                RsTilize<tap_tiles>::block(
+                    win16 + slot * tfw_slot16, ((rho * nwl + wl) * conv2d_nhwc::c_k_w + j) * tap_tiles);
+            }
+        }
+    }
+    UNPACK((get_local_cb_interface(cb_window_cache).fifo_rd_ptr = win16));
+    RsTilize<tap_tiles>::uninit(tfw_stride_tiles);
+    rs_tilize_ones(win16, rs_a_pages - tap_tiles);
+    cb_push_back(cb_im2col_tiles, rs_a_pages);
+}
+
+ALWI void rs_matmul_init() {
+    reconfig_data_format(cb_weight_tiles, cb_im2col_tiles);  // matmul: in1 -> SrcA, in0 -> SrcB
+    ckernel::matmul_block_init(cb_im2col_tiles, cb_weight_tiles, false, rs_sbw, 1, block_k_tiles);
+}
+
+// One output tile-row: block_n_tiles tiles, whole K (+ bias) in DEST per subblock, packed once.
+// in0 tile of K step (t = (i, j), c): panel (r * s_h + i * d_h, wl, j) tile c of the unit's panel set.
+ALWI void rs_matmul_row(uint32_t r, uint32_t wl, uint32_t nwl) {
+    if constexpr (out_tiled) {
+        cb_reserve_back(cb_output_rows, block_n_tiles);
+        pack_reconfig_data_format(cb_output_rows);
+        if constexpr (fuse_relu) {
+            pack_relu_config(ReluConfig::zero());
+        }
+    }
+    for (uint32_t nsb = 0; nsb < rs_nsb; ++nsb) {
+        tile_regs_acquire();
+        const uint32_t n0 = nsb * rs_sbw;
+        for (uint32_t t = 0; t < num_taps; ++t) {
+            const uint32_t i = t / conv2d_nhwc::c_k_w;
+            const uint32_t j = t - i * conv2d_nhwc::c_k_w;
+            const uint32_t a0 =
+                (((r * conv2d_nhwc::c_s_h + i * conv2d_nhwc::c_d_h) * nwl + wl) * conv2d_nhwc::c_k_w + j) * tap_tiles;
+            uint32_t w_idx = t * tap_tiles * block_n_tiles + n0;
+            for (uint32_t c = 0; c < tap_tiles; ++c) {
+                ckernel::matmul_block(
+                    cb_im2col_tiles, cb_weight_tiles, a0 + c, w_idx, 0, false, rs_sbw, 1, block_k_tiles);
+                w_idx += block_n_tiles;
+            }
+        }
+        if constexpr (tfw_has_bias) {
+            const uint32_t ones = rs_a_pages - tap_tiles;
+            ckernel::matmul_block(
+                cb_im2col_tiles,
+                cb_weight_tiles,
+                ones,
+                rs_k_tiles * block_n_tiles + n0,
+                0,
+                false,
+                rs_sbw,
+                1,
+                block_k_tiles);
+        }
+        tile_regs_commit();
+        if constexpr (!out_tiled) {
+            cb_reserve_back(cb_matmul_partials, rs_sbw);
+        }
+        tile_regs_wait();
+        if constexpr (out_tiled) {
+            for (uint32_t d = 0; d < rs_sbw; ++d) {
+                pack_tile<true>(d, cb_output_rows, n0 + d);
+            }
+        } else {
+            pack_reconfig_data_format(cb_matmul_partials);
+            for (uint32_t d = 0; d < rs_sbw; ++d) {
+                pack_tile(d, cb_matmul_partials);
+            }
+        }
+        tile_regs_release();
+        if constexpr (!out_tiled) {
+            cb_push_back(cb_matmul_partials, rs_sbw);
+        }
+    }
+    if constexpr (out_tiled) {
+        if constexpr (fuse_relu) {
+            pack_relu_config(ReluConfig::none());
+        }
+        cb_push_back(cb_output_rows, block_n_tiles);
+    } else {
+        CircularBuffer partials_buf(cb_matmul_partials);
+        CircularBuffer output_rows_buf(cb_output_rows);
+        if constexpr (fuse_relu) {
+            pack_relu_config(ReluConfig::zero());
+        }
+        compute_kernel_lib::reblock_and_untilize<rs_sbw, block_n_tiles>(
+            1, rs_nsb, rs_sbw, 1, partials_buf, output_rows_buf);
+        if constexpr (fuse_relu) {
+            pack_relu_config(ReluConfig::none());
+        }
+        rs_matmul_init();  // reblock_and_untilize left copy / untilize state
+    }
+}
+
+// Padding tile-row (never stored by the writer): keep the output CB page count of the unit.
+ALWI void rs_skip_row() {
+    if constexpr (out_tiled) {
+        cb_reserve_back(cb_output_rows, block_n_tiles);
+        cb_push_back(cb_output_rows, block_n_tiles);
+    } else {
+        cb_reserve_back(cb_output_rows, block_n_tiles);  // reblock_and_untilize pushes one tile-row per row
+        cb_push_back(cb_output_rows, block_n_tiles);
+    }
+}
+
+ALWI void rs_unit(uint32_t u, uint32_t num_units, uint32_t first_unit, uint32_t& uiw_fills) {
+    const uint32_t unit = first_unit + u;
+    const auto mb = conv2d_nhwc::decode_m_block(conv2d_nhwc::unit_m_block(unit));
+    TfwUnit wu;
+    wu.wait_window = conv2d_nhwc::unit_fills_window(unit, u);
+    wu.release_window = u + 1 >= num_units || conv2d_nhwc::unit_fills_window(unit + 1, u + 1);
+    wu.valid_h = mb.valid_h;
+    wu.valid_w = mb.valid_w;
+    wu.pitch = tfw_row_pitch != 0 ? tfw_row_pitch : mb.valid_w;
+    const uint32_t nwl = wu.pitch / 32;
+    const bool next_fills = u + 1 < num_units && conv2d_nhwc::unit_fills_window(unit + 1, u + 1);
+    auto fill_blocks = [&](uint32_t local) -> uint32_t {
+        if (local >= num_units || !conv2d_nhwc::unit_fills_window(first_unit + local, local)) {
+            return 0;
+        }
+        const auto m = conv2d_nhwc::decode_m_block(conv2d_nhwc::unit_m_block(first_unit + local));
+        return conv2d_nhwc::fill_tiles(conv2d_nhwc::fill_extent(m)).count;
+    };
+    // This unit's own fill (first unit of the core), as the K-block-0 pre-hook does.
+    if constexpr (uiw) {
+        if (u == 0) {
+            MaybeDeviceZoneScope("compute_untilize_fill");
+            untilize_into_window(first_unit, uiw_fills++ % uiw_window_depth);
+        }
+    } else if constexpr (in_tiled) {
+        if (u == 0) {
+            const uint32_t nb = fill_blocks(0);
+            if (nb > 0) {
+                MaybeDeviceZoneScope("compute_untilize_fill");
+                compute_kernel_lib::untilize<in_ct_block, cb_input_tiles, cb_input_rows>(nb);
+            }
+        }
+    }
+    if (wu.wait_window) {
+        MaybeDeviceZoneScope("compute_window_wait");
+        cb_wait_front(cb_window_cache, 1);
+    }
+    // After the unit's last tilize: free the window and untilize the next unit's fill (lookahead).
+    auto release = [&]() {
+        if (wu.release_window) {
+            cb_pop_front(cb_window_cache, 1);
+        }
+    };
+    auto lookahead = [&]() {
+        if constexpr (uiw) {
+            if (next_fills) {
+                MaybeDeviceZoneScope("compute_untilize_fill");
+                untilize_into_window(unit + 1, uiw_fills++ % uiw_window_depth);
+            }
+        } else if constexpr (in_tiled) {
+            const uint32_t nb = fill_blocks(u + 1);
+            if (nb > 0) {
+                MaybeDeviceZoneScope("compute_untilize_fill");
+                compute_kernel_lib::untilize<in_ct_block, cb_input_tiles, cb_input_rows>(nb);
+            }
+        }
+    };
+    constexpr uint32_t w_pages = (rs_k_tiles + (tfw_has_bias ? 1 : 0)) * block_n_tiles;
+    {
+        MaybeDeviceZoneScope("compute_rs_tilize");
+        rs_tilize_panels(wu, nwl);
+    }
+    // The window is free once the panel set is tilized: release it and untilize the next unit's fill
+    // into the other page / the freed page before the matmul (measured: deferring it to the middle or
+    // the end of the matmul rows was flat on conv2d-008 and slower on conv2d-009).
+    release();
+    lookahead();
+    {
+        MaybeDeviceZoneScope("compute_rs_weight_wait");  // the one-shot resident-weight broadcast
+        cb_wait_front(cb_weight_tiles, w_pages);
+    }
+    cb_wait_front(cb_im2col_tiles, rs_a_pages);
+    rs_matmul_init();
+    {
+        MaybeDeviceZoneScope("compute_rs_matmul");  // whole-K matmul + single output pack per tile
+        for (uint32_t mt = 0; mt < block_m_tiles; ++mt) {
+            const uint32_t r = mt / nwl;
+            const uint32_t wl = mt - r * nwl;
+            if (r >= wu.valid_h || wl * 32 >= wu.valid_w) {
+                rs_skip_row();
+                continue;
+            }
+            rs_matmul_row(r, wl, nwl);
+        }
+    }
+    cb_pop_front(cb_im2col_tiles, rs_a_pages);
+    cb_pop_front(cb_weight_tiles, w_pages);
+}
+
 }  // namespace
 
 void kernel_main() {
@@ -350,6 +643,13 @@ void kernel_main() {
         in0_num_subblocks, in1_num_subblocks, out_subblock_h, out_subblock_w, block_k_tiles, num_k_blocks);
 
     uint32_t uiw_fills = 0;  // fills untilized so far: fill f lands in window page f % depth
+    if constexpr (rowstream != 0) {
+        for (uint32_t u = 0; u < num_units; ++u) {
+            MaybeDeviceZoneScope("compute_unit");
+            rs_unit(u, num_units, first_unit, uiw_fills);
+        }
+        return;
+    }
     for (uint32_t u = 0; u < num_units; ++u) {
         MaybeDeviceZoneScope("compute_unit");  // tilize + matmul + output pack of one unit
         TilizeIm2colBlock pre_k_block{};

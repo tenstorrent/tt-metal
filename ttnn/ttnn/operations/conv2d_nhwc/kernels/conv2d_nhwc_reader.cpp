@@ -194,7 +194,10 @@ constexpr uint32_t panel_pages = k_block_chunk_tiles;
 constexpr uint32_t panel_bytes = panel_pages * act_tile_bytes;
 constexpr uint32_t k_block_pages = block_m_tiles * block_k_tiles;  // = block_m_tiles * k_block_taps * panel_pages
 static_assert(k_block_pages == block_m_tiles * k_block_taps * panel_pages, "K-block = panels x panel width");
-constexpr uint32_t weight_block_pages = block_k_tiles * block_n_tiles;
+// rowstream: one whole-K resident weight slot; with a bias its bias tile-row is appended to the
+// slot (row block_k_tiles) instead of a separate bk x bn bias K-block.
+constexpr uint32_t rs_bias = get_named_compile_time_arg_val("rowstream") != 0 && has_bias ? 1 : 0;
+constexpr uint32_t weight_block_pages = (block_k_tiles + rs_bias) * block_n_tiles;
 constexpr uint32_t weight_block_bytes = weight_block_pages * w_tile_bytes;
 constexpr uint32_t ones_panel_bytes = k_block_chunk_tiles * act_tile_bytes;
 // The CB the reader hands compute one A K-block in: RM panels to tilize, or (tile-direct) the tiles.
@@ -272,6 +275,12 @@ FORCE_INLINE void load_weight_block(
         const uint32_t nt = n_block * block_n_tiles + nl;
         if (nt >= n_band_tiles) {
             break;  // ragged n-block: nominal pages pushed, padded columns never written out
+        }
+        if constexpr (rs_bias) {
+            noc_async_read(
+                b_acc.get_noc_addr(band * n_band_tiles + nt),
+                w_base + (block_k_tiles * block_n_tiles + nl) * w_tile_bytes,
+                w_tile_bytes);
         }
         if (is_bias_block) {
             if constexpr (has_bias) {
