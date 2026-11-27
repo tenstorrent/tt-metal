@@ -23,7 +23,6 @@
 #include <unistd.h>
 #include <sys/resource.h>
 #include <numa.h>
-#include "common/executor.hpp"  // LOCAL ONLY (investigation): usable_cpu_count
 #include "impl/device/device_impl.hpp"
 #include <tt_stl/small_vector.hpp>
 #include <tt_stl/tt_pause.hpp>
@@ -161,7 +160,7 @@ uint32_t get_cpu_core_for_physical_device(ContextId context_id, uint32_t physica
     if (!allowed_cpus.empty()) {
         return allowed_cpus[physical_device_id % allowed_cpus.size()];
     }
-    uint32_t num_threads = detail::usable_cpu_count();  // LOCAL ONLY (investigation), see common/executor.hpp
+    uint32_t num_threads = std::thread::hardware_concurrency();
     TT_FATAL(num_threads, "Could not detect the number of CPU cores on host.");
     return physical_device_id % num_threads;
 }
