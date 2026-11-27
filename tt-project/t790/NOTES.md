@@ -1,10 +1,13 @@
 # t790 notes (FastH3 Preview v1 on TT, plan #775 task D, order o93)
 
 ## State (00:35 PST 2026-11-27)
-- Code: worktrees/t790, branch ttp/t790-nvidia-s-sparse-trained-4-step-h3-checkp, one commit 53f09ef0e83c on
-  f5a3c0431f34 (ltx-rt tip). Loader takes FastVideo `.diff`/`.diff_b` keys; the Turbo pipeline reads the bundle's
+- Code: worktrees/t790, branch ttp/t790-nvidia-s-sparse-trained-4-step-h3-checkp, commits 53f09ef0e83c and 349d4a3f814b (review fixes:
+  a test the base already passed is dropped, one docstring) on f5a3c0431f34 (ltx-rt tip). Loader takes FastVideo `.diff`/`.diff_b` keys; the Turbo pipeline reads the bundle's
   rungs [999, 749, 500, 250] from adapter_manifest.json (4 forwards, video shift 12, audio shift 3).
-  CPU: `bash tt-project/t790/cpu790.sh` 55 passed, 1 skipped; on the base the new tests fail.
+  CPU: `bash tt-project/t790/cpu790.sh` 54 passed, 1 skipped at 349d4a3f814b; on the base the new tests fail.
+  `ttp checks` on 53f09ef0e83c stopped at ltx-unit-tests.sh: 7 failures, all in test_ltx_dit_trace_reload.py
+  (AttributeError), a file this change does not touch; run 3004's checks show the same file failing.
+  Ponytail review (opus): no block finding; its fix (the redundant test) and nit (docstring) are in 349d4a3f814b.
 - Weights: /home/smarton/models/fasth3-preview-v1-lora (revision f509e629374c; dense-datafree and vsa-datafree, sha256
   checked by dl790.sh). Licence: both repos carry MiniMax's H3 licence terms (see hf-meta in data/t790).
 - Real adapters on CPU (check790.py): dense-datafree merges 447 targets, none missing, none of a wrong shape.
