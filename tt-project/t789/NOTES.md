@@ -220,3 +220,71 @@ advice (first pass at 0.4-0.6 MP: 896x512 is 0.46 MP, 672x384 is 0.26 MP).
 VBench: three fast dimensions (subject_consistency, background_consistency, imaging_quality) running
 through `fasth3-score` as detached job `score789` (run 3107), logs in `cmp/vb/fast/f{8,4}_k*_s*.log`;
 motion_smoothness and dynamic_degree are not scored (19 min per clip on the 4 shared places).
+
+## Run B rows: 10 s (243 frames), Sol on, 10Eros-Max (read 07:15 PST 11-27, run 3107; rows in rows-b243.txt)
+
+Exabox node bh-glx-120-a07u02, `H3_SOL_ATTN=1`, 1344x768, fox prompt, 64 gens. Timed loop: arms
+alternate per seed, seeds 0-2. Wall = text encode + denoise + audio + VAE decode, no export.
+The low-res stage runs dense; the full-size steps run with Sol.
+
+| cell (jobs) | wall median (min-max) s | step durations median (s) | vs k0 wall | residue |
+|---|---|---|---|---|
+| f4 k0 (240622) | 8.919 (7.849-9.168) | 2.673, 1.496, 1.498, 1.499 | | |
+| f4 k1 (240622) | 9.138 (8.615-9.682) | 1.733, 2.926, 1.493, 1.501 | +0.219 | +0.016 |
+| f4 k2 (240622) | 7.099 (6.425-7.459) | 1.054, 0.357, 2.079, 1.498 | -1.820 | +0.050 |
+| f4 k2@2/3 (240675) | 6.538 (6.463-7.974) | 0.874, 0.709, 1.631, 1.5 | -2.381 | +0.090 |
+| f4 k3 (240622) | 6.299 (5.766-6.879) | 1.285, 0.354, 0.355, 2.504 | -2.620 | +0.049 |
+| f8 k0 (240622, 240675) | 14.739 (14.632-14.822) | 2.473, then 1.502-1.510 x7 | | |
+| f8 k1 | 14.672 (14.653-14.681) | 1.484, 2.42, 1.494-1.505 x6 | -0.067 | +0.034 |
+| f8 k2 | 13.385 (13.383-13.418) | 1.474, 0.351, 2.281, 1.498-1.504 x5 | -1.354 | +0.005 |
+| f8 k2@2/3 (240675) | 13.958 (13.566-14.242) | 1.279, 0.709, 2.494, 1.498-1.509 x5 | -0.781 | +0.017 |
+| f8 k6 | 9.993 (9.991-10.107) | 1.81, 0.354-0.358 x5, 3.181, 1.494 | -4.746 | -0.014 |
+| f8 k6@2/3 (240675, 240886) | 11.052 (11.023-12.164) | 2.373, 0.707-0.712 x5, 1.861, 1.499 | -3.687 | +0.017 |
+| f8 k7 | 7.675 (7.661-7.680) | 1.269, 0.352-0.357 x6, 2.512 | -7.064 | +0.013 |
+
+Residue = wall change minus the change summed over the sections (encoder, each step, hand-off,
+audio, VAE decode). Other stages: encoder 0.21-0.22 s, audio 0.056-0.058 s, VAE decode 1.42-1.45 s
+(13 waves, 392 units); export 0.34-0.44 s (not in wall). Steady step at 243 frames: full size with
+Sol 1.48-1.51 s; 672x384 dense 0.354-0.358 s (0.24x); 896x512 dense 0.706-0.712 s (0.47x).
+0 program-cache misses in every timed cell.
+
+Repeated-arm gens (seed 0, 4 forwards; the numbers to quote for a served config, because the
+timed loop adds 0.2-1.5 s to every stage start, default arm included):
+- k0: 7.79, 7.81, 7.86 (240622), 7.80, 7.80, 7.84 (240675), 7.83, 7.82 (240886) s; steps
+  1.59-1.61, 1.48, 1.48, 1.48.
+- k3 at 672x384: 4.61, 4.65 (240622), 4.57, 4.60 (240675) s; steps 0.51-0.54, 0.34, 0.34-0.35,
+  1.62-1.66. 3.2 s below k0.
+- k1 at 896x512: 7.26, 7.23 (240675), 7.23, 7.27 (240886) s; steps 0.87-0.88, 1.62-1.65, 1.48,
+  1.49. 0.57 s below k0.
+- `ref` gens: f4 k0 8.25 s, f8 k0 14.74 s. First gen of a new size: k3 46.80 s (19 denoising
+  programs compiled, job 240622) and 9.91 s (240675, cache on disk); k1@2/3 43.09 s (18) and
+  11.33 s. Cold gens: 299.70, 113.38, 127.63, 255.28, 134.03 s (jobs in id order).
+
+Reconciliation (repeated arms):
+- k3 at 672x384: 3 steps x (1.48 - 0.34) = 3.42 s saved. Stage starts: low-res 0.18 s + hand-off
+  and full-size start 0.16 s, against k0's one start 0.12 s: 0.22 s added. 3.42 - 0.22 = 3.20 s;
+  measured 7.82 - 4.61 = 3.21 s. Residue 0.01 s.
+- k1 at 896x512: (1.48 - 0.71) = 0.77 s saved, 0.17 + 0.15 - 0.12 = 0.20 s added: 0.57 s; measured
+  0.57 s.
+
+Estimates for a served config (not measured as repeated arms):
+- k2 of 4 at 672x384: 7.82 - 2 x (1.48 - 0.354) + 0.22 = about 5.8 s.
+- k2 of 4 at 896x512: 7.82 - 2 x (1.48 - 0.707) + 0.20 = about 6.5 s (its timed cell, which ran
+  with almost no stage-start extra, measured 6.54 s).
+
+Distance to the acceptance lines:
+1. Whole clip at 3.7 s (10 s clip, 4 forwards): default with Sol on this node 7.8 s. k3 at 672x384
+   4.6 s measured (0.9 s short), but k3 fails the look at 6 s on 3 of 5 seeds. k2 at 672x384 about
+   5.8 s (2.1 s short; passes the look, does not pass the audio check). k2 at 896x512 about 6.5 s
+   (2.8 s short; passes look and audio at 6 s).
+2. Every sparse step 1.55x over dense: this branch does not change the full-size Sol step
+   (1.48-1.51 s here). A low-res dense step takes its place at 0.354 s (4.2x faster) or 0.707 s
+   (2.1x faster).
+
+Slurm jobs of run B (cluster exabox, node bh-glx-120-a07u02, ends in PST): 240596 ended 03:42:43
+exit 75; 240622 ended 04:18:04 exit 75; 240675 ended 04:54:13 exit 75; 240760 ended 05:23:32
+exit 75; 240886 ended 05:35:01 exit 0. Exit 75 = the driver's "not done, resubmit" code at its
+time limit. Purpose: the 10 s Sol rows above.
+
+Scripts added: sheetb-789.sh (run B's detail sheets and audio check), vbsum789.py (table from
+score789.sh's logs).
