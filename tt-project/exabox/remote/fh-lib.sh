@@ -42,7 +42,10 @@ fh_root_unfit() {
 }
 fh_main() { case " $FH_NODES $FH_STAGED " in *" $1 "*) return 0;; esac; return 1; }  # one of our own nodes
 # keep every job off these until the data centre repairs them (tray power faults; coordinator update 22:35 PST 11-26)
-FH_KEEP_OFF="bh-glx-120-a08u02:DIIM-909 bh-glx-120-b02u02:DIIM-913 bh-glx-120-b02u08:DIIM-963 bh-glx-120-b03u02:DIIM-912"
+FH_KEEP_OFF="bh-glx-120-a08u02:DIIM-909 bh-glx-120-b02u02:DIIM-913 bh-glx-120-b02u08:DIIM-963 bh-glx-120-b03u02:DIIM-912 bh-glx-120-a07u08:8of32_chips_read_0xffffffff_no_ticket"
+# bh-glx-120-a07u08: 8 of 32 chips read 0xffffffff since 06:34 PST 11-27 (jobs 241308 and 241402 died at device
+# open; healthy at 05:19 PST); out until a CPU-only pre-check passes; only the cluster's admins reset its boards
+# (coordinator update 07:58 PST 11-27)
 # held for others (project Quad's note, coordinator update 23:25 PST 11-26): never ours, whatever Slurm shows
 FH_HELD="bh-glx-120-a06u02:lent_to_another_person_for_reboot_tests bh-glx-120-a08u08:another_user's_hold"
 FH_MIN_FREE_G=64                             # host memory a job needs available at its start (fh-job.sbatch)
