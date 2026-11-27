@@ -462,7 +462,16 @@ class PrefillBridge:
         ttnn.synchronize_device(self.mesh_device)
         self.seconds["build_runtime"] = time.perf_counter() - t0
         t0 = time.perf_counter()
-        self.kv_caches = adapter.allocate_kv_cache(mesh_device=self.mesh_device, hf_config=hf_config, params=params)
+        if self.chunk != CHUNK:
+            # (timing only: the adapter refuses a chunk that writes another stripe; this stack's caches are never
+            # handed to decode)
+            from models.demos.deepseek_v3_d_p.tt.hy4.kv_cache import KvStripe
+
+            adapter.kv_stripe = lambda p: KvStripe.from_mesh(tuple(p.mesh_shape), p.sp_axis, p.chunk_size)
+        try:
+            self.kv_caches = adapter.allocate_kv_cache(mesh_device=self.mesh_device, hf_config=hf_config, params=params)
+        finally:
+            adapter.__dict__.pop("kv_stripe", None)
         self.runtime.compile(self.kv_caches)
         ttnn.synchronize_device(self.mesh_device)
         self.seconds["compile"] = time.perf_counter() - t0

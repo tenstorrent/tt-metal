@@ -40,13 +40,14 @@ SHARED = [int(v) for v in os.environ.get("HY4_PDM_SHARED", "").split(",") if v]
 MARKS = os.environ.get("HY4_TTFT_MARKS", "0") == "1"
 OVERLAP = {"": None, "0": False, "1": True}[os.environ.get("HY4_TTFT_OVERLAP", "")]  # (PrefillBridge(overlap_dispatch=))
 # HY4_TTFT_CASES: several builds in ONE job, each a test of its own (its own mesh): names joined by commas, a name a
-# set of flags joined by "+": "base" (the env above), "marks", "nomarks", "ov0" (overlap_dispatch False), "c<chunk>".
+# set of flags joined by "+": "base" (the env above), "marks", "nomarks", "ov0" (overlap_dispatch False), "nosh" (no
+# shared layers), "c<chunk>".
 CASES = [c for c in os.environ.get("HY4_TTFT_CASES", "base").split(",") if c]
 
 
 def case_of(name):
-    """(chunk, stage marks, overlap_dispatch) of a case name."""
-    chunk, marks, overlap = CHUNK, MARKS, OVERLAP
+    """(chunk, stage marks, overlap_dispatch, shared layers) of a case name."""
+    chunk, marks, overlap, shared = CHUNK, MARKS, OVERLAP, SHARED
     for flag in name.split("+"):
         if flag == "marks":
             marks = True
@@ -54,11 +55,13 @@ def case_of(name):
             marks = False
         elif flag == "ov0":
             overlap = False
+        elif flag == "nosh":
+            shared = []
         elif flag.startswith("c") and flag[1:].isdigit():
             chunk = int(flag[1:])
         else:
             assert flag == "base", f"HY4_TTFT_CASES: flag {flag!r}"
-    return chunk, marks, overlap
+    return chunk, marks, overlap, shared
 
 galaxy = pytest.mark.parametrize(
     "device_params, mesh_device",
@@ -177,7 +180,7 @@ def test_prefill_pass_time(mesh_device, case):
         pytest.skip("the prefill stack does not run on the mock")
     from models.demos.deepseek_v3_d_p.utils import sub_device_trace
 
-    CHUNK, MARKS, OVERLAP = case_of(case)  # (shadow the module's: this case's)
+    CHUNK, MARKS, OVERLAP, SHARED = case_of(case)  # (shadow the module's: this case's)
     sub_device_trace.MARKS = MARKS  # (read by the controller's mark() when the capture runs)
     mesh, n = mesh_device, TD.LAYERS
     label = (

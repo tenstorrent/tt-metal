@@ -114,8 +114,9 @@ def test_prefill_fine_grid(mesh_device):
         # 1. the references on the period, and row 2 off it
         t["9000 on the period (row 0)"] = passes(model, 0, first, on_period(0, N))
         t["9000 on the period (row 1)"] = passes(model, 1, first, on_period(0, N))
-        off = [(0, 1600), (1600, 3200), (3200, 7296), (7296, N)]
-        assert all(s % GRID == 0 for s, _ in off), (off, GRID)
+        g = lambda v: v // GRID * GRID  # (the starts on the grid under test: 1,600 / 3,200 / 7,296 with a grid of 32)
+        off = [(0, g(1600)), (g(1600), g(3200)), (g(3200), g(3200) + 4096), (g(3200) + 4096, N)]
+        assert all(s % GRID == 0 and 0 < e - s <= pb.CHUNK for s, e in off), (off, GRID)
         t["9000 off the period (row 2)"] = passes(model, 2, first, off)
         feed = {r: (first[-1], N - 1) for r in (0, 1, 2)}
         tok1, logits = step(model, feed)
