@@ -217,12 +217,15 @@ class VerifyAttentionRows:
     [1, 1, n, 1], dense / mask / inv TILE and tail ROW_MAJOR [1, 1, n, width] hold n rows (width: the widest input's
     block columns); keeps / store_indices: the n inputs' keep [1, 1, 1, 1] and store_index tensors as they are;
     store_rows: the n store indices as one int32 ROW_MAJOR [n] (one page: paged_update_cache's update_idxs for the
-    n block rows in one write, SlotQSAIndexer._store_blocks), None at n = 1 (the decode's write)."""
+    n block rows in one write, SlotQSAIndexer._store_blocks), None at n = 1 (the decode's write); start_masks: the 0 / 1
+    slot masks of the block sum's start select (ple_slots.slot_masks of GdnSlotSelection.own_sel), made once per pass
+    for every attention layer (they depend on the selection only), None: each layer makes its own."""
 
-    def __init__(self, n, cos, sin, kv_rows, qsa, keeps, store_indices, store_rows=None):
+    def __init__(self, n, cos, sin, kv_rows, qsa, keeps, store_indices, store_rows=None, start_masks=None):
         self.n, self.cos, self.sin, self.kv_rows = n, cos, sin, kv_rows
         self.qsa, self.keeps, self.store_indices = qsa, keeps, store_indices
         self.store_rows = store_rows
+        self.start_masks = start_masks
 
 
 # The decode inputs a verify pass's attention takes as n rows, and the dim they stack on.
@@ -774,10 +777,11 @@ class SlotQSAIndexer(Qwen38QSAIndexer):
         """Device bytes of the ahead sums per chip (logical; 0 without)."""
         return 0 if not self.prefix_ready else self._acc_ahead.shape[0] * self.cfg.head_dim * 4
 
-    def _start_sum(self):
-        """The chip's user's sum at its slot (a new tensor; at sel = 0 the live sum's values)."""
+    def _start_sum(self, masks=None):
+        """The chip's user's sum at its slot (a new tensor; at sel = 0 the live sum's values). masks: the pass's slot
+        masks of own_sel (VerifyAttentionRows.start_masks), or None (made here)."""
         sel = self._selection
-        return row_slot_start(ttnn, self._acc, self._acc_ahead, sel.own_sel, sel.slots)
+        return row_slot_start(ttnn, self._acc, self._acc_ahead, sel.own_sel, sel.slots, masks=masks)
 
     def settle_slots(self):
         """The chip's user's sum from its selected slot into the live sum (the model writes sel = 0 afterwards)."""
@@ -798,7 +802,7 @@ class SlotQSAIndexer(Qwen38QSAIndexer):
         """
         n = k.shape[-2]
         qsa = rows.qsa
-        start = self._start_sum()
+        start = self._start_sum(getattr(rows, "start_masks", None))
         k32 = ttnn.typecast(k, ttnn.float32)
         ttnn.deallocate(k)
         k_taken = ttnn.multiply(k32, qsa.hold)  # [1, 1, n, D] x [1, 1, n, 1]: zero where the chip takes no input

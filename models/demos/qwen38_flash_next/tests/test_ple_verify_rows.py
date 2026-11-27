@@ -17,7 +17,13 @@ import torch.nn.functional as F
 
 from models.demos.qwen38_flash_next.tests.test_gdn_verify_rows import TorchOps
 from models.demos.qwen38_flash_next.tt.gdn_slots import ple_selection_host, selection_after_commit
-from models.demos.qwen38_flash_next.tt.ple_slots import ple_conv_rows, ple_settle, ple_start_history, ple_write_slots
+from models.demos.qwen38_flash_next.tt.ple_slots import (
+    ple_conv_rows,
+    ple_settle,
+    ple_start_history,
+    ple_write_slots,
+    slot_masks,
+)
 
 USERS, C = 4, 8
 KERNEL, DILATION = 4, 3  # checkpoint de4b8e4: conv kernel 4, dilation 3 (PLEConfig)
@@ -173,6 +179,26 @@ def test_op_count_grows_by_one_slice_per_input_and_caller_tensors_are_not_freed(
     start = ple_start_history(ops, live, ahead, _sel(torch.zeros(USERS, dtype=torch.long)), slots)
     assert ops.ops == 1 + 4 * slots - 1  # concat, then per slot slice / eq / multiply (+ add after the first)
     assert not any(id(t) in ops.freed for t in (live, ahead))
+
+
+def test_shared_slot_masks_give_the_same_start_without_the_eqs_and_stay_alive():
+    """A verify pass makes the selection's slot masks once (slot_masks, Qwen38FlashNextModel._verify_slot_masks) and
+    every PLE layer's select takes them: the same start bitwise, no eq per layer, the masks not freed (later layers
+    read them)."""
+    slots = 5
+    gen = torch.Generator().manual_seed(31)
+    sel = _sel(torch.randint(0, slots, (USERS,), generator=gen))
+    ops = PleOps()
+    masks = slot_masks(ops, sel, slots, dtype=torch.float32)
+    assert ops.ops == slots
+    for layer in range(3):  # layers with their own histories, one set of masks
+        live, ahead = _state(slots, seed=40 + layer)
+        want = ple_start_history(PleOps(), live, ahead, sel, slots)
+        ops = PleOps()
+        got = ple_start_history(ops, live, ahead, sel, slots, masks=masks)
+        assert torch.equal(got, want), f"layer {layer}"
+        assert ops.ops == 1 + 3 * slots - 1  # concat, then per slot slice / multiply (+ add after the first)
+        assert not any(id(m) in ops.freed for m in masks)
 
 
 def test_a_verify_pass_takes_the_rows_path_only_with_the_slots():

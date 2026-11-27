@@ -20,6 +20,7 @@ from models.demos.qwen38_flash_next.tests import slot_attention_standin as st
 from models.demos.qwen38_flash_next.tests.slot_attention_standin import COLS, DIM, MAX_SEQ, RATIO, Dist
 from models.demos.qwen38_flash_next.tt.decoder_layer import Qwen38FlashNextDecoderLayer
 from models.demos.qwen38_flash_next.tt.gdn_slots import own_selection_host
+from models.demos.qwen38_flash_next.tt.ple_slots import slot_masks
 from models.demos.qwen38_flash_next.tt.slot_attention import verify_attention_rows
 from models.demos.qwen38_flash_next.tt.spec_verify import verify_recorded_states
 
@@ -62,9 +63,13 @@ def _per_input_pass(tt, att, x, steps, kept, took):
     return torch.cat(outs, dim=3)
 
 
-def _rows_pass(att, x, steps, kept, took, selection):
+def _rows_pass(att, x, steps, kept, took, selection, tt=None):
+    """tt: the pass's slot masks made once (Qwen38FlashNextModel._verify_slot_masks) on rows.start_masks; None: the
+    layer makes its own."""
     owned = []
     rows = verify_attention_rows(steps, owned, MAX_SEQ)
+    if tt is not None:
+        rows.start_masks = slot_masks(tt, selection.own_sel, selection.slots, tt.float32)
     out = att.forward_verify_slots(x, rows).data
     selection.own_sel.data[:] = own_selection_host(torch.where(took, kept - 1, 0)[None])[0]
     return out
@@ -91,9 +96,11 @@ def _assert_same_state(ref, new, position):
 
 @pytest.mark.parametrize("k", [1, 3, 4])
 @pytest.mark.parametrize("regime", ["dense", "sparse"])
-def test_rows_equal_per_input_over_passes(k, regime, monkeypatch):
+@pytest.mark.parametrize("shared_masks", [False, True])
+def test_rows_equal_per_input_over_passes(k, regime, shared_masks, monkeypatch):
     """Passes with random drafts / accepts / held users, a plain decode step after the settle halfway: every output
-    row, the readable KV and block rows and the block sum (after the final settle) bitwise."""
+    row, the readable KV and block rows and the block sum (after the final settle) bitwise; with the start select's
+    slot masks made per layer or once per pass (shared_masks)."""
     tt, ref, new, selection = _pair(monkeypatch, k, seed=k)
     g = torch.Generator().manual_seed(100 + k)
     width = DENSE_WIDTH if regime == "dense" else SPARSE_WIDTH
@@ -125,7 +132,7 @@ def test_rows_equal_per_input_over_passes(k, regime, monkeypatch):
         steps = _steps(ref.indexer, position, takes, width)
         x = _x_rows(n, seed=200 + step)
         want = _per_input_pass(tt, ref, x, steps, kept, took)
-        got = _rows_pass(new, x, steps, kept, took, selection)
+        got = _rows_pass(new, x, steps, kept, took, selection, tt if shared_masks else None)
         assert got.shape == want.shape == (COLS, 1, 1, n * COLS, DIM)
         assert torch.equal(got, want), f"pass {step}: rows differ"
         position = torch.where(took, position + kept, position)
@@ -133,6 +140,54 @@ def test_rows_equal_per_input_over_passes(k, regime, monkeypatch):
         _assert_same_state(ref, new, position)
     new.indexer.settle_slots()
     assert torch.equal(ref.indexer._acc.data, new.indexer._acc.data), "block sums after the settle"
+
+
+def test_shared_slot_masks_drop_the_layers_eqs(monkeypatch):
+    """With the pass's slot masks on the rows inputs (made once for all attention layers), a layer's start select runs
+    no eq: slots fewer ops per layer, the masks not freed (the next layer reads them)."""
+    k = 3
+    tt, ref, new, selection = _pair(monkeypatch, k, seed=2)
+    position = torch.tensor([5, 9, 2, 13])
+    steps = _steps(ref.indexer, position, torch.ones(COLS, k + 1, dtype=torch.bool), DENSE_WIDTH)
+    x = _x_rows(k + 1, seed=3)
+    counts = []
+    for shared in (False, True):
+        rows = verify_attention_rows(steps, [], MAX_SEQ)
+        masks = slot_masks(tt, selection.own_sel, selection.slots, tt.float32) if shared else None
+        rows.start_masks = masks
+        tt.counts = {}
+        new.forward_verify_slots(x, rows)
+        counts.append(tt.counts.get("eq", 0))
+        if shared:
+            assert not any(getattr(m, "freed", False) for m in masks)
+    assert counts[0] - counts[1] == k + 1, counts
+
+
+def test_the_model_makes_the_pass_masks_once(monkeypatch):
+    """Qwen38FlashNextModel._verify_slot_masks: one set of own_sel masks on the attention rows, one set of ple_sel masks
+    on the VerifyPass (only with a PLE scan layer), all in owned (freed after the pass); nothing without the selection.
+    """
+    from models.demos.qwen38_flash_next.tt import model as model_module
+    from models.demos.qwen38_flash_next.tt.model import Qwen38FlashNextModel
+
+    calls = []
+    fake = SimpleNamespace(float32="f32", eq=lambda x, v, dtype=None: calls.append((x, v, dtype)) or (x, v))
+    monkeypatch.setattr(model_module, "ttnn", fake)
+    selection = SimpleNamespace(own_sel="own", ple_sel="ple", slots=3)
+    model = SimpleNamespace(gdn_selection=selection, layers=[SimpleNamespace(ple_scan_ready=True)])
+    vpass, owned = SimpleNamespace(attention_rows=SimpleNamespace(start_masks=None), ple_masks=None), []
+    Qwen38FlashNextModel._verify_slot_masks(model, vpass, owned)
+    assert vpass.attention_rows.start_masks == [("own", 0.0), ("own", 1.0), ("own", 2.0)]
+    assert vpass.ple_masks == [("ple", 0.0), ("ple", 1.0), ("ple", 2.0)]
+    assert owned == vpass.attention_rows.start_masks + vpass.ple_masks
+    assert {dtype for _, _, dtype in calls} == {"f32"}
+    model.layers = [SimpleNamespace(ple_scan_ready=False)]
+    vpass, owned = SimpleNamespace(attention_rows=None, ple_masks=None), []
+    Qwen38FlashNextModel._verify_slot_masks(model, vpass, owned)
+    assert vpass.ple_masks is None and owned == []
+    model.gdn_selection = None
+    Qwen38FlashNextModel._verify_slot_masks(model, vpass, owned)
+    assert owned == []
 
 
 def test_blocks_closed_inside_a_pass(monkeypatch):

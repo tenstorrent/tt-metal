@@ -114,6 +114,9 @@ class VerifyPass:
     # The attention's inputs as n rows (slot_attention.VerifyAttentionRows, P4), shared by the attention layers that
     # run the whole block over all rows; None when none does.
     attention_rows: object = None
+    # The 0 / 1 slot masks of the PLE layers' history select (ple_slots.slot_masks of GdnSlotSelection.ple_sel), made
+    # once per pass for every PLE layer (they depend on the selection only); None: each layer makes its own.
+    ple_masks: list = None
 
     def __post_init__(self):
         self.snapshots = [{} for _ in range(len(self.steps) - 1)]

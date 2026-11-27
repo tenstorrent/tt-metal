@@ -58,6 +58,7 @@ from models.demos.qwen38_flash_next.tt.hyper_connection import HyperConnection, 
 from models.demos.qwen38_flash_next.tt.lm_head_topk import LMCandidatesOp
 from models.demos.qwen38_flash_next.tt.moe import MoEConfig
 from models.demos.qwen38_flash_next.tt.ngram_embedding import NGramConfig, Qwen38NGramEmbedding
+from models.demos.qwen38_flash_next.tt.ple_slots import slot_masks
 from models.demos.qwen38_flash_next.tt.prefix_cache import PrefixSnapshotIndex, plan_resume
 from models.demos.qwen38_flash_next.tt.row_split import (
     ROW_ALIGN,
@@ -3479,11 +3480,28 @@ class Qwen38FlashNextModel:
         vpass = VerifyPass(steps, ids, ids_device=ids_device)
         if any(layer.attention_scan_ready for layer in self.layers if not layer.is_linear):  # P4: once per pass
             vpass.attention_rows = verify_attention_rows(steps, owned, self.args.max_seq_len)
+        self._verify_slot_masks(vpass, owned)
         try:
             return self._run_slot_layers(vpass), vpass
         except Exception:
             vpass.free_snapshots()
             raise
+
+    def _verify_slot_masks(self, vpass, owned):
+        """The 0 / 1 slot masks of the prefix-slot selects, once per pass (inside its trace: remade every replay from
+        the selection the step wrote) instead of once per layer: they depend on the selection only (ple_slots.
+        slot_masks; the same eq ops on the same inputs, so bitwise the per-layer ones). The block sum's (own_sel) go on
+        the attention rows, the PLE history's (ple_sel) on the VerifyPass; the masks go into owned."""
+        sel = self.gdn_selection
+        if sel is None:
+            return
+        state_dtype = ttnn.float32  # the block sum and the PLE history are fp32 (the selects' live.dtype)
+        if vpass.attention_rows is not None:
+            vpass.attention_rows.start_masks = slot_masks(ttnn, sel.own_sel, sel.slots, state_dtype)
+            owned.extend(vpass.attention_rows.start_masks)
+        if any(layer.ple_scan_ready for layer in self.layers):
+            vpass.ple_masks = slot_masks(ttnn, sel.ple_sel, sel.slots, state_dtype)
+            owned.extend(vpass.ple_masks)
 
     def _verify_greedy(self, h):
         """The verify pass's logits and greedy candidates (_greedy_device) -> (idx, val)."""

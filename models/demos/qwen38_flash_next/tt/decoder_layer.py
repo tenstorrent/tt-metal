@@ -564,7 +564,8 @@ class Qwen38FlashNextDecoderLayer:
         (sel <= its kept inputs - 1). Nothing is recorded for the rollback."""
         n, sel = slots.n_tokens, self._ple_selection
         emb = ttnn.concat([step.ngram[self.layer_idx] for step in slots.steps], dim=2)  # [1, 1, n * users, E]
-        start = ple_start_history(ttnn, self.ple_history, self._ple_ahead, sel.ple_sel, sel.slots)
+        masks = getattr(slots, "ple_masks", None)  # made once per pass (Qwen38FlashNextModel._verify_pass)
+        start = ple_start_history(ttnn, self.ple_history, self._ple_ahead, sel.ple_sel, sel.slots, masks=masks)
         injection, ext = self.ple.forward_rows(h, emb, start, n)
         ttnn.deallocate(emb)
         ple_write_slots(ttnn, ext, self.ple_history, self._ple_ahead, start, n, slots.steps[0].keep)

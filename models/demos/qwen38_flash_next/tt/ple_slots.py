@@ -20,6 +20,9 @@ multiplies it by the dilated tap mask, sums over the window and drops the oldest
 - A held user (no input this step) keeps its start history in the live slot (keep.ple / ple_hold, as
   Qwen38FlashNextDecoderLayer._ple_decode_users) and gets sel = 0.
 
+The 0 / 1 masks of a selection depend on it alone (sel == a per slot a), not on the layer: a verify pass makes them
+once (slot_masks, model._verify_pass) and every layer's select takes them (masks=), the same ops on the same inputs.
+
 Written against an `ops` namespace (ttnn on device) so tests/test_ple_verify_rows.py runs the same code on torch.
 """
 
@@ -50,19 +53,33 @@ def ple_conv_rows(ops, x, history, mask, n, users):
     return out, ext
 
 
-def ple_start_history(ops, live, ahead, sel_users, slots):
+def slot_masks(ops, sel, slots, dtype):
+    """The 0 / 1 mask of every slot of a selection: [sel == a for a in 0 .. slots - 1], each sel's shape in dtype (the
+    states' dtype). New tensors: the caller frees them."""
+    return [ops.eq(sel, float(a), dtype=dtype) for a in range(slots)]
+
+
+def _slot_mask(ops, sel, a, dtype, masks):
+    """Slot a's mask -> (mask, whether the caller frees it): masks[a] when given (slot_masks, shared), else made here."""
+    if masks is not None:
+        return masks[a], False
+    return ops.eq(sel, float(a), dtype=dtype), True
+
+
+def ple_start_history(ops, live, ahead, sel_users, slots, masks=None):
     """Each user's history at its slot: live [users, 1, L, C] (after input 0 of the last pass), ahead [users, 1, A, C]
     (its inputs 1 .. A), sel_users [users, 1, 1, 1] fp32 (sel per user), slots: 1 + A -> [users, 1, L, C]. Exact: one
-    0 / 1 mask per slot, x * 1 + y * 0."""
+    0 / 1 mask per slot, x * 1 + y * 0. masks: slot_masks(sel_users) made once per pass (kept), or None (made here)."""
     users, L, C = live.shape[0], live.shape[-2], live.shape[-1]
     source = ops.concat([live, ahead], dim=2)  # rows 1 .. L + A of the last pass's ext
     start = None
     for a in range(slots):
         part = ops.slice(source, (0, 0, a, 0), (users, 1, a + L, C))
-        at_a = ops.eq(sel_users, float(a), dtype=live.dtype)
+        at_a, owns_mask = _slot_mask(ops, sel_users, a, live.dtype, masks)
         picked = ops.multiply(part, at_a)
-        for t in (part, at_a):
-            ops.deallocate(t)
+        ops.deallocate(part)
+        if owns_mask:
+            ops.deallocate(at_a)
         if start is None:
             start = picked
         else:
@@ -116,17 +133,19 @@ def ple_settle(ops, live, ahead, sel_users, slots):
 # runs through row-major (untilize, op, tilize) per op (2026-11-26, the verify pass's fixed cost).
 
 
-def row_slot_start(ops, live, ahead, sel, slots):
+def row_slot_start(ops, live, ahead, sel, slots, masks=None):
     """The value at each chip's slot: live [1, 1, 1, D] (slot 0), ahead [A, 1, 1, D] (slots 1 .. A), sel [1, 1, 1, 1]
-    fp32, slots: 1 + A at most -> [1, 1, 1, D], a new tensor. Exact: one 0 / 1 mask per slot, x * 1 + y * 0."""
+    fp32, slots: 1 + A at most -> [1, 1, 1, D], a new tensor. Exact: one 0 / 1 mask per slot, x * 1 + y * 0. masks:
+    slot_masks(sel) made once per pass (kept), or None (made here)."""
     D, A = live.shape[-1], ahead.shape[0]
     start = None
     for a in range(slots):
         # A whole-range slice shares its input's buffer (freeing it freed the input, 2026-11-26): one slot is ahead.
         part = live if a == 0 else ahead if A == 1 else ops.slice(ahead, (a - 1, 0, 0, 0), (a, 1, 1, D))
-        at_a = ops.eq(sel, float(a), dtype=live.dtype)
+        at_a, owns_mask = _slot_mask(ops, sel, a, live.dtype, masks)
         picked = ops.multiply(part, at_a)
-        ops.deallocate(at_a)
+        if owns_mask:
+            ops.deallocate(at_a)
         if part is not live and part is not ahead:
             ops.deallocate(part)
         if start is None:
