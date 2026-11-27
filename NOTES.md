@@ -186,3 +186,6 @@ wall = to_step1 (prompt, setup and the dense first step) + the 3 later steps + a
   lightx2v_f243` if c6 made clips, appends a section to RESULTS.md, commits it, and writes the final `done` hand-off
   (from run 3074's prepared one) with the four follow-ups. Dry run: `FINISH772_DRY=1 TTP_RESULT=<file> bash finish772.sh`.
 - Left for the `continue:` follow-up: frames at full size, the LightX2V-only default-on if VBench and the 10 s marks pass.
+- 06:40 PST, coordinator update 06:25: no wait after all. Run 3097 hands off `done` on ttp/t772-sol-land 2de4abecc017
+  (review only, no push). The detached jobs keep running; the `continue:` follow-up reads them with
+  `wait772.sh` and `FINISH772_DRY=1 TTP_RESULT=<file> bash finish772.sh` (prints the VBench and 10 s lines, no scoring).
