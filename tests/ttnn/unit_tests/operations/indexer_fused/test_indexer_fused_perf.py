@@ -18,6 +18,10 @@ if ABLATION:
         os.environ.setdefault(_k, _v)
 
 from ttnn.operations.indexer_fused import indexer_fused
+from ttnn.operations.indexer_fused import indexer_fused_program_descriptor as _pd
+
+# IF_ABLATE=wqb,qr,...: stubbed-payload ablations (indexer_fused_program_descriptor.ABLATE); wrong output by design.
+_pd.ABLATE = frozenset(a for a in os.environ.get("IF_ABLATE", "").split(",") if a)
 from eval.golden_tests.indexer_fused.helpers import IndexerCase
 from eval.golden_tests.indexer_fused.topology import ring_mock_meshes
 from tests.ttnn.unit_tests.operations.indexer_fused.test_indexer_fused import (

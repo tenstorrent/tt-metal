@@ -77,6 +77,16 @@ inline Role role_of(const Geometry& g, uint32_t part, uint32_t m) {
     return r;
 }
 
+// Hops the arrival of FIN row m travelling in dir has made (its chain length on that side).
+inline uint32_t fin_hops(const Geometry& g, uint32_t part, uint32_t m, uint32_t dir) {
+    const uint32_t d = destination(g, part, m);
+    if (!g.ring) {
+        return dir == FWD ? d : g.G - 1 - d;
+    }
+    const uint32_t n_fwd = (g.G - (m & 1)) / 2;
+    return dir == FWD ? n_fwd : g.G - 1 - n_fwd;
+}
+
 // Send order of one A core's entries (the order compute packs them into cb_kw_send and the writer posts them):
 // k STARTs, w STARTs, k RELAYs FWD, k RELAYs BWD, w RELAYs FWD, w RELAYs BWD; with early_k_relay the k RELAYs move
 // ahead of the w STARTs (compute relays k before its w partial). Rows ascending within each class. Relays run FWD

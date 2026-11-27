@@ -62,6 +62,10 @@ DEPTH_ROPE = 2  # rope_hadamard Q stage: cos / sin row chunks and bf8 output chu
 # Q matmul accumulates in fp32 DEST even under a bf16-DEST floor: measured free on the perf case (Q compute is off the
 # critical path) and it removes the +1.5% median magnitude bias of bf16 K-block accumulation in q.
 Q_FP32_ACCUMULATE = True
+# Stubbed-payload ablations (perf measurement only; wrong output by design). Members: "q" (Q group + qr injector
+# return at once), "a" (A group, [wk | wp] injector and ports return at once), "wqb", "qr", "qmm", "qwr" (Q payloads),
+# "hidden", "kw" (A payloads); nope only. Each becomes the kernel define IF_ABL_<NAME>.
+ABLATE = frozenset()
 EXCHANGE_DTYPE = ttnn.bfloat16  # chain entries on the fabric (partials MAY travel in bf16; sums are fp32)
 MAILBOX_SLOT_BYTES = 16
 META_STRIDE = 64  # one position word per 64 B (DRAM read alignment)
@@ -82,6 +86,7 @@ CB_PORT_STAGE, CB_PORT_DESC, CB_PORT_META = 24, 25, 26
 CB_Q_ROPE_CS, CB_Q_ROT, CB_Q_TRANS, CB_Q_ROT_EXT, CB_Q_ROPE_IN = 27, 28, 29, 30, 31
 CB_A_ROPE_CS, CB_A_ROT, CB_A_TRANS, CB_A_ROT_EXT, CB_A_ROPE_IN, CB_K_NORM = 32, 33, 34, 35, 36, 37
 ROPE_K = 6  # in0 tiles per row of the rope matmul
+CB_RELAY_ACC = 38  # fp32 k relay sum: the partial, then the arrival accumulated by the packer
 
 FWD, BWD = 0, 1
 
@@ -200,7 +205,8 @@ def wqb_depth():
 
 
 def q_out_chunks(Rb, rows):
-    """(rows per chunk, chunks in flight) of the Q output and the rope cos / sin stream: nope writes the whole block."""
+    """(rows per chunk, chunks in flight) of the Q output CB and the rope cos / sin stream: nope holds the whole block
+    (Q compute pushes it per output row group, which the writer drains as it lands)."""
     return rows, min(DEPTH_ROPE, Rb // rows)
 
 
@@ -225,6 +231,7 @@ def _a_cbs(plan, dtypes):
         (CB_K_CACHE, ttnn.bfloat8_b, R * 4, None),
         (CB_WEIGHTS_OUT, ttnn.bfloat16, R * Hw, None),
         (CB_META_WRITER, ttnn.uint32, 1, 3 * META_STRIDE),
+        (CB_RELAY_ACC, f32, 4, None),
     ]
     if plan.rope:
         # cb_k_norm is pushed once per call (indexed reads must not wrap, unlike the reused cb_k_sum / cb_k_cent)
@@ -536,6 +543,9 @@ def create_mesh_program_descriptor(
         _cb(i, dt, n, q_group, ps) for i, dt, n, ps in _q_cbs(plan, plan.kb_q, plan.rope_rows, dtypes, q_interm_dtype)
     ]
     q_out_rows, q_out_depth = q_out_chunks(plan.Rb, plan.rope_rows)
+    # nope: the Q writer drains cb_q_out per output row group of q_sb_h rows (Q compute pushes per group), so the q
+    # writes overlap the final fp32 -> bf8 pass
+    q_wr_rows = q_out_rows if plan.rope else q_sb_h
     cbs += [_cb(i, dt, n, a_group, ps) for i, dt, n, ps in _a_cbs(plan, dtypes)]
     cbs += [
         # exchange scratch (per call, same address on every chip)
@@ -652,7 +662,7 @@ def create_mesh_program_descriptor(
         q_writer = ttnn.KernelDescriptor(
             kernel_source=str(KERNEL_DIR / "q_writer.cpp"),
             core_ranges=plan.q_crs,
-            compile_time_args=[CB_Q_OUT, plan.Rb, plan.C, q_sb_h, q_sb_w, tile(bf8), q_out_rows]
+            compile_time_args=[CB_Q_OUT, plan.Rb, plan.C, q_sb_h, q_sb_w, tile(bf8), q_wr_rows]
             + [int(WQB_ON_WRITER), CB_WQB_BLOCK, plan.kb_q, plan.Nq_t, num_kb_q, tile(wq_b.dtype), DEPTH_WQB]
             + [plan.col_stride]
             + _ta(q_out)
@@ -734,6 +744,7 @@ def create_mesh_program_descriptor(
         unpack_modes = [ttnn.UnpackToDestMode.Default] * 64
         unpack_modes[CB_K_PARTIAL] = ttnn.UnpackToDestMode.UnpackToDestFp32
         unpack_modes[CB_W_PARTIAL] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        unpack_modes[CB_RELAY_ACC] = ttnn.UnpackToDestMode.UnpackToDestFp32
         a_cfg = ttnn.ComputeConfigDescriptor(math_fidelity=math_fidelity, fp32_dest_acc_en=True, math_approx_mode=False)
         a_cfg.unpack_to_dest_mode = unpack_modes
         a_compute = ttnn.KernelDescriptor(
@@ -773,6 +784,7 @@ def create_mesh_program_descriptor(
                 CB_A_ROPE_IN,
                 CB_K_NORM,
                 int(EARLY_K_RELAY),
+                CB_RELAY_ACC,
             ],
             common_runtime_args=[t],
             runtime_args=a_rt,
@@ -869,6 +881,10 @@ def create_mesh_program_descriptor(
 
         program.kernels = [qr_inj, q_reader, q_compute, q_writer, kw_inj, a_reader, a_compute, a_writer]
         program.kernels += [port_reader, port_sender]
+        if ABLATE:
+            abl = [(f"IF_ABL_{a.upper()}", "1") for a in sorted(ABLATE)]
+            for k in program.kernels:
+                k.defines = list(k.defines) + abl
         program.custom_program_hash = _hash(
             (
                 "indexer_fused",
@@ -917,6 +933,7 @@ def create_mesh_program_descriptor(
                 str(EXCHANGE_DTYPE),
                 plan.rope,
                 ROPE_ROWS_MAX,
+                tuple(sorted(ABLATE)),
             )
         )
         r, c = coord

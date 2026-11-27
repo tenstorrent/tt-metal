@@ -1,0 +1,59 @@
+--- a/ttnn/ttnn/operations/indexer_fused/indexer_fused_program_descriptor.py	2026-11-27 21:05:07.774021847 +0000
++++ b/ttnn/ttnn/operations/indexer_fused/indexer_fused_program_descriptor.py	2026-11-27 21:05:07.794022608 +0000
+@@ -62,6 +62,9 @@
+ # Q matmul accumulates in fp32 DEST even under a bf16-DEST floor: measured free on the perf case (Q compute is off the
+ # critical path) and it removes the +1.5% median magnitude bias of bf16 K-block accumulation in q.
+ Q_FP32_ACCUMULATE = True
++# nope: the Q writer drains cb_q_out per matmul output row group (sb_h rows, the helper pushes per subblock), so the q
++# writes overlap the last K-block's compute and pack instead of following it.
++Q_OUT_STREAM = True
+ # Stubbed-payload ablations (perf measurement only; wrong output by design). Members: "q" (Q group + qr injector
+ # return at once), "a" (A group, [wk | wp] injector and ports return at once), "wqb", "qr", "qmm", "qwr" (Q payloads),
+ # "hidden", "kw" (A payloads); nope only. Each becomes the kernel define IF_ABL_<NAME>.
+@@ -204,7 +207,8 @@
+ 
+ 
+ def q_out_chunks(Rb, rows):
+-    """(rows per chunk, chunks in flight) of the Q output and the rope cos / sin stream: nope writes the whole block."""
++    """(rows per chunk, chunks in flight) of the Q output CB and the rope cos / sin stream: nope holds the whole block
++    (the matmul helper reserves it at the first K-block); its writer drains it per row group (Q_OUT_STREAM)."""
+     return rows, min(DEPTH_ROPE, Rb // rows)
+ 
+ 
+@@ -540,6 +544,7 @@
+         _cb(i, dt, n, q_group, ps) for i, dt, n, ps in _q_cbs(plan, plan.kb_q, plan.rope_rows, dtypes, q_interm_dtype)
+     ]
+     q_out_rows, q_out_depth = q_out_chunks(plan.Rb, plan.rope_rows)
++    q_wr_rows = q_sb_h if Q_OUT_STREAM and not plan.rope else q_out_rows
+     cbs += [_cb(i, dt, n, a_group, ps) for i, dt, n, ps in _a_cbs(plan, dtypes)]
+     cbs += [
+         # exchange scratch (per call, same address on every chip)
+@@ -656,7 +661,7 @@
+         q_writer = ttnn.KernelDescriptor(
+             kernel_source=str(KERNEL_DIR / "q_writer.cpp"),
+             core_ranges=plan.q_crs,
+-            compile_time_args=[CB_Q_OUT, plan.Rb, plan.C, q_sb_h, q_sb_w, tile(bf8), q_out_rows]
++            compile_time_args=[CB_Q_OUT, plan.Rb, plan.C, q_sb_h, q_sb_w, tile(bf8), q_wr_rows]
+             + [int(WQB_ON_WRITER), CB_WQB_BLOCK, plan.kb_q, plan.Nq_t, num_kb_q, tile(wq_b.dtype), DEPTH_WQB]
+             + [plan.col_stride]
+             + _ta(q_out)
+@@ -926,6 +931,7 @@
+                 plan.rope,
+                 ROPE_ROWS_MAX,
+                 tuple(sorted(ABLATE)),
++                Q_OUT_STREAM,
+             )
+         )
+         r, c = coord
+--- a/ttnn/ttnn/operations/indexer_fused/kernels/q_writer.cpp	2026-11-27 21:05:07.774021847 +0000
++++ b/ttnn/ttnn/operations/indexer_fused/kernels/q_writer.cpp	2026-11-27 21:05:07.794022608 +0000
+@@ -2,7 +2,8 @@
+ // SPDX-License-Identifier: Apache-2.0
+ 
+ // Q writer: the Rb x C output block (subblock-major in cb_q_out) to the head-split q pages, in chunks of out_rows rows
+-// (nope: the whole block, one barrier per call; rope_hadamard: the rope chunks, flushed before each chunk is released).
++// (nope: one matmul row group of sb_h rows per chunk as the helper pushes it; rope_hadamard: the rope chunks), each
++// chunk flushed before it is released.
+ // wqb_on_writer: first streams this core's wq_b K-blocks (indexer_fused_q.hpp) on this RISC's NoC.
+ // Column n of the projection is head n / 4, channel tile n % 4: page (h * Rb + i) * 4 + n % 4.
+ #include <cstdint>

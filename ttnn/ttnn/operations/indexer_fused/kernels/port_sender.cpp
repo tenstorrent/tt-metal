@@ -13,6 +13,7 @@
 #include "tt_metal/fabric/hw/inc/edm_fabric/edm_fabric_worker_adapters.hpp"
 #include "tt_metal/fabric/hw/inc/packet_header_pool.h"
 #include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
+#include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
 
 using namespace tt::tt_fabric;
 
@@ -48,6 +49,9 @@ void kernel_main() {
     if (!active) {
         return;
     }
+#ifdef IF_ABL_A
+    return;
+#endif
     const uint32_t ready_addr = get_arg_val<uint32_t>(a++);
     const uint32_t ready_x = get_arg_val<uint32_t>(a++);
     const uint32_t ready_y = get_arg_val<uint32_t>(a++);
@@ -67,13 +71,13 @@ void kernel_main() {
     conn.send_payload_flush_blocking_from_address(reinterpret_cast<uint32_t>(ready_hdr), sizeof(PACKET_HEADER_TYPE));
 
     {
-        DeviceZoneScopedN("p_fence");
+        MaybeDeviceZoneScope("p_fence");
         volatile tt_l1_ptr uint32_t* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ready_addr);
         noc_semaphore_wait_min(ready, 1);
         noc_semaphore_inc(get_noc_addr(ready_addr), 0u - 1u);
         noc_async_atomic_barrier();
     }
-    DeviceZoneScopedN("p_send");
+    MaybeDeviceZoneScope("p_send");
     // Every staged entry (up to the end of the slot ring) is sent before one flush and one pop.
     const uint32_t stage_slot_bytes = slot_tiles * xtile_bytes;
     uint32_t popped = 0;
@@ -86,7 +90,7 @@ void kernel_main() {
             ++n;
         }
         cb_wait_front(cb_port_stage, n * slot_tiles);
-        DeviceZoneScopedN("p_pkt");
+        MaybeDeviceZoneScope("p_pkt");
         uint32_t used = 0;
         for (; used < n && !done; ++used) {
             volatile tt_l1_ptr Desc* d =

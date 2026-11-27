@@ -22,6 +22,7 @@
 #include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_dataflow.hpp"
 #include "indexer_fused_roles.hpp"
+#include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
 
 using namespace dataflow_kernel_lib;
 using namespace indexer_fused;
@@ -76,12 +77,17 @@ void kernel_main() {
     const uint32_t r0 = get_arg_val<uint32_t>(0);
     const uint32_t rows = get_arg_val<uint32_t>(1);
 
+#ifdef IF_ABL_A
+    return;
+#endif
     Noc noc;
     auto pipe = mc.receiver(noc);
     if (rows == 0) {
+#ifndef IF_ABL_KW
         for (uint32_t round = 0; round < 2 * num_k_blocks + rope_rounds; ++round) {
             pipe.receive(round);
         }
+#endif
         return;
     }
 
@@ -100,20 +106,24 @@ void kernel_main() {
 
     // Pass 1: hidden band + wk.
     {
-        DeviceZoneScopedN("a_rd");
+        MaybeDeviceZoneScope("a_rd");
         const auto hidden = TensorAccessor(hidden_args, hidden_addr, hidden_tile_bytes);
         uint32_t round = 0;
         for (uint32_t kb = 0; kb < num_k_blocks; ++kb, ++round) {
             cb_reserve_back(cb_hidden_band, band_block);
             const uint32_t dst = get_write_ptr(cb_hidden_band);
+#ifndef IF_ABL_HIDDEN
             for (uint32_t i = 0; i < rows; ++i) {
                 for (uint32_t kk = 0; kk < kb_a; ++kk) {
                     noc_async_read_tile(
                         (r0 + i) * Kt_a + kb * kb_a + kk, hidden, dst + (i * kb_a + kk) * hidden_tile_bytes);
                 }
             }
+#endif
             cb_reserve_back(cb_wk_block, kb_a * 4);
+#ifndef IF_ABL_KW
             pipe.receive(round);
+#endif
             cb_push_back(cb_wk_block, kb_a * 4);
             noc_async_read_barrier();
             cb_push_back(cb_hidden_band, band_block);
@@ -123,7 +133,9 @@ void kernel_main() {
             cb_reserve_back(cb_hidden_band, band_block);
             cb_push_back(cb_hidden_band, band_block);
             cb_reserve_back(cb_wp_block, kb_a * Hw);
+#ifndef IF_ABL_KW
             pipe.receive(round);
+#endif
             cb_push_back(cb_wp_block, kb_a * Hw);
         }
     }

@@ -7,13 +7,15 @@
 //   kw_partial(w)   re-pushed band @ weights_proj -> cb_w_partial (R x Hw fp32)
 //   kw_send(w)      w START rows
 //   relay(k)        RELAY rows FWD then BWD: partial + arrival -> cb_kw_send (early_k_relay: right after the k
-//                   STARTs, before the w partial, so the chain does not wait behind it)
-//   combine(k)      FIN rows: partial + arrivals ->
-//                   cb_k_sum (fp32), then the key LayerNorm -> cb_k_cache (bf8); rope_hadamard: LayerNorm ->
-//                   cb_k_norm (fp32), RoPE at the rows' positions + rotation (indexer_fused_rope.hpp) -> cb_k_cache
+//                   STARTs, before the w partial, so the chain does not wait behind it); the partial is copied into
+//                   cb_relay_acc before the arrival lands, the arrival is added in the packer (fp32 L1 accumulation)
+//   combine(k)      FIN rows: partial + arrivals -> cb_k_sum (fp32): partial seeded first, each arrival accumulated
+//                   in the packer as soon as it lands (fewer hops first), then the key LayerNorm -> cb_k_cache (bf8);
+//                   rope_hadamard: LayerNorm -> cb_k_norm (fp32), RoPE at the rows' positions + rotation
+//                   (indexer_fused_rope.hpp) -> cb_k_cache
 //   combine(w)      RELAY rows FWD then BWD; FIN rows -> cb_weights_out (bf16)
-// Every fp32 partial enters DEST through an fp32 unpack-to-dest copy and arrivals are added on the SFPU, so no
-// cross-device sum passes through a SrcA/SrcB register.
+// Every fp32 partial enters DEST through an fp32 unpack-to-dest copy; arrivals are added on the SFPU (w) or by the
+// packer's fp32 L1 accumulation (k), so no cross-device sum passes through a SrcA/SrcB register.
 #include <cstdint>
 
 #include "api/compute/compute_kernel_hw_startup.h"
@@ -21,6 +23,8 @@
 #include "api/compute/matmul.h"
 #include "api/compute/cb_api.h"
 #include "api/compute/pack.h"
+#include "api/compute/eltwise_unary/rsqrt.h"
+#include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "ttnn/cpp/ttnn/kernel_lib/matmul_block_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.hpp"
@@ -31,6 +35,7 @@
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/unary/math.hpp"
 #include "indexer_fused_roles.hpp"
 #include "indexer_fused_rope.hpp"
+#include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
 
 namespace ckl = compute_kernel_lib;
 using namespace indexer_fused;
@@ -71,6 +76,7 @@ constexpr uint32_t cb_rot_ext = get_compile_time_arg_val(29);
 constexpr uint32_t cb_rope_in = get_compile_time_arg_val(30);
 constexpr uint32_t cb_k_norm = get_compile_time_arg_val(31);
 constexpr bool early_k_relay = get_compile_time_arg_val(32) != 0;
+constexpr uint32_t cb_relay_acc = get_compile_time_arg_val(33);
 constexpr uint32_t num_k_blocks = Kt_a / kb_a;
 
 using ckl::Dst;
@@ -152,6 +158,37 @@ ALWI void fin_entry(
     }
 }
 
+// fp32 partial row (n tiles at `base`) -> caller-reserved window of cb_out at `out_base` (fp32, exact copy).
+template <uint32_t cb_src, uint32_t cb_out>
+ALWI void seed_entry(DataflowBuffer& src, DataflowBuffer& out, uint32_t base, uint32_t out_base, uint32_t n) {
+    ckl::eltwise_chain(
+        ckl::IterationShape::tiles(n),
+        ckl::CopyTile<resident<cb_src>(), Dst::D0>{src, base},
+        ckl::PackTile<ckl::output(
+            cb_out,
+            ReservePolicy::None,
+            PushPolicy::None,
+            ckl::DataFormatReconfig::Enabled,
+            ckl::TileAddressing::Offset)>{out, out_base});
+}
+
+// cb_out[out_base + j] += arrival[base + j] in the packer (fp32 L1 accumulation), j < n. The arrival enters DEST
+// through a plain copy (bf16 -> fp32 is exact): one single-format chain instead of a per-tile two-format add.
+template <uint32_t cb_land, uint32_t cb_out>
+ALWI void acc_entry(DataflowBuffer& land, DataflowBuffer& out, uint32_t base, uint32_t out_base, uint32_t n) {
+    ckl::eltwise_chain(
+        ckl::IterationShape::tiles(n),
+        ckl::CopyTile<resident<cb_land>(), Dst::D0>{land, base},
+        ckl::PackTile<ckl::output(
+            cb_out,
+            ReservePolicy::None,
+            PushPolicy::None,
+            ckl::DataFormatReconfig::Enabled,
+            ckl::TileAddressing::Strided,
+            ckl::DestAccumulation::Disabled,
+            ckl::L1Accumulation::AddToExisting)>{out, ckl::StridedTileRange{out_base, n}});
+}
+
 // Partial projection of the resident band: R x cols fp32, accumulated in place in L1 across the K-blocks.
 template <typename Buf>
 ALWI void kw_partial(Buf& band, Buf& w, Buf& out, uint32_t cols, uint32_t out_cb) {
@@ -186,6 +223,9 @@ void kernel_main() {
     if (rows == 0) {
         return;
     }
+#ifdef IF_ABL_A
+    return;
+#endif
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_hidden_band, cb_wk_block, cb_k_partial);
 
@@ -199,6 +239,7 @@ void kernel_main() {
     DataflowBuffer lkf(cb_land_k_fwd), lkb(cb_land_k_bwd), lwf(cb_land_w_fwd), lwb(cb_land_w_bwd);
     DataflowBuffer ksum(cb_k_sum), kcent(cb_k_cent), stat(cb_ln_stat), kcache(cb_k_cache);
     DataflowBuffer gamma(cb_gamma), beta(cb_beta), scaler(cb_reduce_scaler), wout(cb_weights_out);
+    DataflowBuffer racc(cb_relay_acc);
 
     bool landed[2][2] = {{false, false}, {false, false}};
     auto front_landing = [&](uint32_t part, uint32_t dir) {
@@ -218,7 +259,7 @@ void kernel_main() {
 
     // ---- k partial, k STARTs ----
     {
-        DeviceZoneScopedN("a_kmm");
+        MaybeDeviceZoneScope("a_kmm");
         kw_partial(band, wk, kpart, 4, cb_k_partial);
     }
     for (uint32_t i = 0; i < rows; ++i) {
@@ -227,19 +268,28 @@ void kernel_main() {
         }
     }
     auto k_relays = [&]() {
-        DeviceZoneScopedN("a_krel");
+        MaybeDeviceZoneScope("a_krel");
         for (uint32_t dir = 0; dir < 2; ++dir) {
             for (uint32_t i = 0; i < rows; ++i) {
                 const Role r = role_of(geo, PART_K, r0 + i);
                 if (r.kind != RELAY || r.dir != dir) {
                     continue;
                 }
+                cb_reserve_back(cb_relay_acc, 4);
+                seed_entry<cb_k_partial, cb_relay_acc>(kpart, racc, i * 4, 0, 4);
                 front_landing(PART_K, dir);
                 if (dir == FWD) {
-                    add1_entry<cb_k_partial, cb_land_k_fwd, cb_kw_send>(kpart, lkf, send, i * 4, 4);
+                    acc_entry<cb_land_k_fwd, cb_relay_acc>(lkf, racc, i * 4, 0, 4);
                 } else {
-                    add1_entry<cb_k_partial, cb_land_k_bwd, cb_kw_send>(kpart, lkb, send, i * 4, 4);
+                    acc_entry<cb_land_k_bwd, cb_relay_acc>(lkb, racc, i * 4, 0, 4);
                 }
+                cb_push_back(cb_relay_acc, 4);
+                ckl::eltwise_chain(
+                    ckl::IterationShape::tiles(4),
+                    ckl::CopyTile<
+                        ckl::input(cb_relay_acc, WaitPolicy::Upfront, PopPolicy::AtEnd, InputTileMapping::Block),
+                        Dst::D0>{racc},
+                    ckl::PackTile<entry_out<cb_kw_send>()>{send});
             }
         }
     };
@@ -248,7 +298,7 @@ void kernel_main() {
     }
     // ---- w partial, w STARTs ----
     {
-        DeviceZoneScopedN("a_wmm");
+        MaybeDeviceZoneScope("a_wmm");
         kw_partial(band, wp, wpart, Hw, cb_w_partial);
     }
     for (uint32_t i = 0; i < rows; ++i) {
@@ -256,25 +306,53 @@ void kernel_main() {
             copy_entry<cb_w_partial, cb_kw_send>(wpart, send, i * Hw, Hw);
         }
     }
-    DeviceZoneScopedN("a_comb");
+    MaybeDeviceZoneScope("a_comb");
     if constexpr (!early_k_relay) {
         k_relays();
     }
     // ---- k FIN rows: complete fp32 sum, then the key LayerNorm over the whole fin block ----
     {
-        DeviceZoneScopedN("a_kfin");
+        MaybeDeviceZoneScope("a_kfin");
+        // The fp32 sum is seeded with the partial (pass 0), then each arrival is packer-accumulated as soon as it
+        // lands: the side with fewer hops first (pass 1, it lands first), the other side last (pass 2).
         uint32_t n_fin = 0;
         for (uint32_t i = 0; i < rows; ++i) {
-            const Role r = role_of(geo, PART_K, r0 + i);
-            if (r.kind != FIN) {
-                continue;
-            }
-            front_fin(PART_K, r);
-            fin_entry<cb_k_partial, cb_land_k_fwd, cb_land_k_bwd, cb_k_sum>(r, kpart, lkf, lkb, ksum, i * 4, 4);
-            ++n_fin;
+            n_fin += role_of(geo, PART_K, r0 + i).kind == FIN ? 1 : 0;
         }
         if (n_fin > 0) {
-            DeviceZoneScopedN("a_ln");
+            cb_reserve_back(cb_k_sum, n_fin * 4);
+        }
+        for (uint32_t pass = 0; pass < 3; ++pass) {
+            uint32_t j = 0;
+            for (uint32_t i = 0; i < rows; ++i) {
+                const uint32_t m = r0 + i;
+                const Role r = role_of(geo, PART_K, m);
+                if (r.kind != FIN) {
+                    continue;
+                }
+                if (pass == 0) {
+                    seed_entry<cb_k_partial, cb_k_sum>(kpart, ksum, i * 4, j * 4, 4);
+                } else {
+                    const bool fwd_near = r.expect_fwd && (!r.expect_bwd || fin_hops(geo, PART_K, m, FWD) <=
+                                                                                fin_hops(geo, PART_K, m, BWD));
+                    const bool use_fwd = pass == 1 ? fwd_near : !fwd_near && r.expect_fwd;
+                    const bool use_bwd = pass == 1 ? !fwd_near && r.expect_bwd : fwd_near && r.expect_bwd;
+                    if (use_fwd) {
+                        front_landing(PART_K, FWD);
+                        acc_entry<cb_land_k_fwd, cb_k_sum>(lkf, ksum, i * 4, j * 4, 4);
+                    } else if (use_bwd) {
+                        front_landing(PART_K, BWD);
+                        acc_entry<cb_land_k_bwd, cb_k_sum>(lkb, ksum, i * 4, j * 4, 4);
+                    }
+                }
+                ++j;
+            }
+        }
+        if (n_fin > 0) {
+            cb_push_back(cb_k_sum, n_fin * 4);
+        }
+        if (n_fin > 0) {
+            MaybeDeviceZoneScope("a_ln");
             const auto grid = ckl::IterationShape::grid(n_fin, 4);
             // mean
             ckl::reduce<
@@ -294,7 +372,9 @@ void kernel_main() {
             ckl::square<
                 ckl::input(cb_k_cent, WaitPolicy::Upfront, PopPolicy::None, InputTileMapping::Block),
                 ckl::output(cb_k_sum)>(grid, kcent, ksum);
-            // rstd = 1 / sqrt(mean((x - mean)^2) + eps)
+            // rstd = 1 / sqrt(mean((x - mean)^2) + eps), eps + rsqrt applied to the reduce's DEST tile before it is
+            // packed, on the column-0 faces only (a row reduce leaves its values there; the chain's AddUnary / Rsqrt
+            // take no VectorMode and cost 0.6 us more per row on the full tile)
             ckl::reduce<
                 PoolType::AVG,
                 ReduceDim::REDUCE_ROW,
@@ -302,13 +382,18 @@ void kernel_main() {
                 cb_reduce_scaler,
                 cb_ln_stat,
                 ckl::ReduceInputPolicy::WaitAndPopPerTile>(
-                ksum, scaler, stat, ckl::ReduceInputBlockShape::of(n_fin, 4));
-            ckl::eltwise_chain(
-                ckl::IterationShape::tiles(n_fin),
-                ckl::CopyTile<ckl::input(cb_ln_stat)>{stat},
-                ckl::AddUnary<Dst::D0>{eps_bits},
-                ckl::Rsqrt<>{},
-                ckl::PackTile<ckl::output(cb_ln_stat)>{stat});
+                ksum,
+                scaler,
+                stat,
+                ckl::ReduceInputBlockShape::of(n_fin, 4),
+                ckl::ReduceInputMemoryLayout::contiguous(),
+                ckl::NoAccumulation{},
+                [](uint32_t dst) {
+                    binop_with_scalar_tile_init();
+                    add_unary_tile(dst, eps_bits, VectorMode::C);
+                    rsqrt_tile_init();
+                    rsqrt_tile(dst, VectorMode::C);
+                });
             // (x - mean) * rstd
             ckl::mul<
                 ckl::input(cb_k_cent, WaitPolicy::Upfront, PopPolicy::AtEnd, InputTileMapping::Block),
@@ -346,7 +431,7 @@ void kernel_main() {
     }
     // ---- w relays (FWD, then BWD) ----
     {
-        DeviceZoneScopedN("a_wrel");
+        MaybeDeviceZoneScope("a_wrel");
         for (uint32_t dir = 0; dir < 2; ++dir) {
             for (uint32_t i = 0; i < rows; ++i) {
                 const Role r = role_of(geo, PART_W, r0 + i);
@@ -364,7 +449,7 @@ void kernel_main() {
     }
     // ---- w FIN rows -> head weights ----
     {
-        DeviceZoneScopedN("a_wfin");
+        MaybeDeviceZoneScope("a_wfin");
         for (uint32_t i = 0; i < rows; ++i) {
             const Role r = role_of(geo, PART_W, r0 + i);
             if (r.kind != FIN) {

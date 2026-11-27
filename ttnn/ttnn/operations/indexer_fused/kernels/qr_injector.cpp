@@ -16,6 +16,7 @@
 #include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.hpp"
 #include "indexer_fused_injector.hpp"
 #include "indexer_fused_roles.hpp"
+#include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
 
 using namespace dataflow_kernel_lib;
 
@@ -50,6 +51,9 @@ void kernel_main() {
     const uint32_t qr_addr = get_common_arg_val<uint32_t>(0);
     const auto qr = TensorAccessor(qr_args, qr_addr, tile_bytes);
 
+#ifdef IF_ABL_Q
+    return;
+#endif
     Noc noc;
     auto pipe = mc.sender(noc);
     [[maybe_unused]] uint32_t u0 = 0, cos_addr = 0, sin_addr = 0, rot_addr = 0, trans_addr = 0;
@@ -82,9 +86,11 @@ void kernel_main() {
             }
         });
     if constexpr (!rope) {
+#ifndef IF_ABL_QR
         qr_blocks.prefetch(mc);
-        DeviceZoneScopedN("qr_inj");
+        MaybeDeviceZoneScope("qr_inj");
         qr_blocks.send(mc, pipe);
+#endif
     } else {
         const auto rot = TensorAccessor(rot_args, rot_addr, rope_tile_bytes);
         const auto trans = TensorAccessor(trans_args, trans_addr, rope_tile_bytes);
@@ -120,10 +126,11 @@ void kernel_main() {
         rot_round.prefetch(mc);
         trans_round.prefetch(mc);
         cs_chunks.prefetch(mc);
-        DeviceZoneScopedN("qr_inj");
+        MaybeDeviceZoneScope("qr_inj");
         qr_blocks.send(mc, pipe);
         rot_round.send(mc, pipe);
         trans_round.send(mc, pipe);
         cs_chunks.send(mc, pipe);
     }
+    noc_async_read_set_trid(0);
 }

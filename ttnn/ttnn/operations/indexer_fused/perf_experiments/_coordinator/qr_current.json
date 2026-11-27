@@ -1,0 +1,2 @@
+{"op": "indexer_fused", "case": "Kimi S640 qr multicast, built schedule (12 rounds x 40 KB, <=16 KiB transfers, NoC1)",
+ "groups": [{"name": "qr_mcast", "family": "multicast", "sender": [0, 9], "rect": [0, 1, 7, 8], "bytes": 16384, "pages": 30, "batch": 1, "noc": 1}]}

@@ -4966,6 +4966,328 @@
      "note": ""
     }
    ]
+  },
+  {
+   "id": "af036cc9",
+   "kind": "sweep",
+   "utc": "2026-11-27T20:36:44.144912+00:00",
+   "phase": "Perf 1",
+   "label": "sweep",
+   "schedule": {
+    "op": "indexer_fused",
+    "case": "Kimi S640 qr multicast (480 KB, 12 rounds of 40 KB) to the 8x8 Q rectangle",
+    "work_bytes": 491520,
+    "top": 4,
+    "max_l1_bytes": 524288,
+    "candidates": [
+     {
+      "name": "current",
+      "family": "multicast",
+      "sender": [
+       0,
+       9
+      ],
+      "rect": [
+       0,
+       1,
+       7,
+       8
+      ],
+      "bytes": 16384,
+      "batch": 1,
+      "noc": 1
+     },
+     {
+      "name": "mcast_qr",
+      "family": "multicast",
+      "sender": [
+       0,
+       9
+      ],
+      "rect": [
+       0,
+       1,
+       7,
+       8
+      ],
+      "vary": {
+       "bytes": [
+        8192,
+        16384
+       ],
+       "batch": [
+        1,
+        2,
+        3,
+        6
+       ],
+       "noc": [
+        0,
+        1
+       ]
+      }
+     }
+    ]
+   },
+   "result": {
+    "op": "indexer_fused",
+    "case": "Kimi S640 qr multicast (480 KB, 12 rounds of 40 KB) to the 8x8 Q rectangle",
+    "work_bytes": 491520,
+    "stats": {
+     "evaluated": 17,
+     "estimated": 17,
+     "refused": 0,
+     "over_l1_cap": 0,
+     "shortlisted": 4,
+     "wall_s": 0.33
+    },
+    "groups": [
+     {
+      "name": "mcast_qr batch=6 bytes=16384 noc=0",
+      "family": "multicast",
+      "status": "estimated",
+      "pass_ns": 16243.287037037038,
+      "details": {
+       "pass_cycles": 21928.4375,
+       "steady_cycles_per_pass": 21928.4375,
+       "binding": "path reservation (406 cycles per multicast) and tree delivery",
+       "recipients": 64,
+       "tree_depth_hops": 22,
+       "noc": 0,
+       "issue_cycles_per_request": 65.6875
+      },
+      "steady_ns_per_pass": 16243.287037037038,
+      "rank": 1,
+      "candidate_id": "d41ef81a98fbc9d5",
+      "padding_pct": 0.0,
+      "l1_bytes_per_core": 98304,
+      "config": {
+       "family": "multicast",
+       "sender": [
+        0,
+        9
+       ],
+       "rect": [
+        0,
+        1,
+        7,
+        8
+       ],
+       "batch": 6,
+       "bytes": 16384,
+       "noc": 0,
+       "name": "mcast_qr batch=6 bytes=16384 noc=0",
+       "pages": 30
+      },
+      "tie_with_best": true,
+      "error_band_pct": 10.0
+     },
+     {
+      "name": "mcast_qr batch=6 bytes=16384 noc=1",
+      "family": "multicast",
+      "status": "estimated",
+      "pass_ns": 17443.055555555555,
+      "details": {
+       "pass_cycles": 23548.125,
+       "steady_cycles_per_pass": 23548.125,
+       "binding": "path reservation (460 cycles per multicast) and tree delivery",
+       "recipients": 64,
+       "tree_depth_hops": 25,
+       "noc": 1,
+       "issue_cycles_per_request": 64.625
+      },
+      "steady_ns_per_pass": 17443.055555555555,
+      "rank": 2,
+      "candidate_id": "41630f4c04d56a36",
+      "padding_pct": 0.0,
+      "l1_bytes_per_core": 98304,
+      "config": {
+       "family": "multicast",
+       "sender": [
+        0,
+        9
+       ],
+       "rect": [
+        0,
+        1,
+        7,
+        8
+       ],
+       "batch": 6,
+       "bytes": 16384,
+       "noc": 1,
+       "name": "mcast_qr batch=6 bytes=16384 noc=1",
+       "pages": 30
+      },
+      "tie_with_best": true,
+      "error_band_pct": 10.0
+     },
+     {
+      "name": "mcast_qr batch=3 bytes=16384 noc=0",
+      "family": "multicast",
+      "status": "estimated",
+      "pass_ns": 17753.24074074074,
+      "details": {
+       "pass_cycles": 23966.875,
+       "steady_cycles_per_pass": 23966.875,
+       "binding": "path reservation (406 cycles per multicast) and tree delivery",
+       "recipients": 64,
+       "tree_depth_hops": 22,
+       "noc": 0,
+       "issue_cycles_per_request": 65.6875
+      },
+      "steady_ns_per_pass": 17753.24074074074,
+      "rank": 3,
+      "candidate_id": "644ffed5bee3f16f",
+      "padding_pct": 0.0,
+      "l1_bytes_per_core": 49152,
+      "config": {
+       "family": "multicast",
+       "sender": [
+        0,
+        9
+       ],
+       "rect": [
+        0,
+        1,
+        7,
+        8
+       ],
+       "batch": 3,
+       "bytes": 16384,
+       "noc": 0,
+       "name": "mcast_qr batch=3 bytes=16384 noc=0",
+       "pages": 30
+      },
+      "tie_with_best": true,
+      "error_band_pct": 10.0
+     },
+     {
+      "name": "mcast_qr batch=3 bytes=16384 noc=1",
+      "family": "multicast",
+      "status": "estimated",
+      "pass_ns": 18952.77777777778,
+      "details": {
+       "pass_cycles": 25586.25,
+       "steady_cycles_per_pass": 25586.25,
+       "binding": "path reservation (460 cycles per multicast) and tree delivery",
+       "recipients": 64,
+       "tree_depth_hops": 25,
+       "noc": 1,
+       "issue_cycles_per_request": 64.625
+      },
+      "steady_ns_per_pass": 18952.77777777778,
+      "rank": 4,
+      "candidate_id": "f39e86108bbc371b",
+      "padding_pct": 0.0,
+      "l1_bytes_per_core": 49152,
+      "config": {
+       "family": "multicast",
+       "sender": [
+        0,
+        9
+       ],
+       "rect": [
+        0,
+        1,
+        7,
+        8
+       ],
+       "batch": 3,
+       "bytes": 16384,
+       "noc": 1,
+       "name": "mcast_qr batch=3 bytes=16384 noc=1",
+       "pages": 30
+      },
+      "tie_with_best": false,
+      "error_band_pct": 10.0
+     }
+    ],
+    "refusals": {},
+    "cross_family": false,
+    "note": "One family: the order is as reliable as that family's ranking."
+   },
+   "calculator": "5c96a38e1499653a",
+   "measurements": []
+  },
+  {
+   "id": "f95e30a7",
+   "utc": "2026-11-27T22:34:59.042836+00:00",
+   "phase": "Perf 1",
+   "label": "qr current",
+   "schedule": {
+    "op": "indexer_fused",
+    "case": "Kimi S640 qr multicast, built schedule (12 rounds x 40 KB, <=16 KiB transfers, NoC1)",
+    "groups": [
+     {
+      "name": "qr_mcast",
+      "family": "multicast",
+      "sender": [
+       0,
+       9
+      ],
+      "rect": [
+       0,
+       1,
+       7,
+       8
+      ],
+      "bytes": 16384,
+      "pages": 30,
+      "batch": 1,
+      "noc": 1
+     }
+    ]
+   },
+   "result": {
+    "op": "indexer_fused",
+    "case": "Kimi S640 qr multicast, built schedule (12 rounds x 40 KB, <=16 KiB transfers, NoC1)",
+    "aiclk_mhz": 1350,
+    "groups": [
+     {
+      "name": "qr_mcast",
+      "family": "multicast",
+      "status": "estimated",
+      "pass_ns": 24991.666666666668,
+      "details": {
+       "pass_cycles": 33738.75,
+       "steady_cycles_per_pass": 33738.75,
+       "binding": "path reservation (460 cycles per multicast) and tree delivery",
+       "recipients": 64,
+       "tree_depth_hops": 25,
+       "noc": 1,
+       "issue_cycles_per_request": 64.625
+      },
+      "steady_ns_per_pass": 24991.666666666668
+     }
+    ],
+    "note": "pass_ns: one pass over the group's pages, first-request latency included (compare with a single-pass measurement). steady_ns_per_pass: per pass once repeated. Every estimate ranks schedules; none is a target."
+   },
+   "calculator": "5c96a38e1499653a",
+   "measurements": [
+    {
+     "group": "qr_mcast",
+     "measured_ns": 21850.0,
+     "measured_at": "2026-11-27T20:40:00+00:00",
+     "recorded_utc": "2026-11-27T22:35:07.284069+00:00",
+     "estimate_ns": 24991.666666666668,
+     "error_pct": 14.37833714721588,
+     "frozen_first": false,
+     "verdict": "post-hoc: the estimate was made after the measurement",
+     "note": "op ablation a,wqb,qmm (25.20 us) minus writes+launch floor a,wqb,qr,qmm (3.35 us); per-round handshake and sender DRAM read included"
+    },
+    {
+     "group": "qr_mcast",
+     "measured_ns": 20480.0,
+     "measured_at": "2026-11-27T21:30:00+00:00",
+     "recorded_utc": "2026-11-27T22:35:07.323384+00:00",
+     "estimate_ns": 24991.666666666668,
+     "error_pct": 22.02962239583335,
+     "frozen_first": false,
+     "verdict": "post-hoc: the estimate was made after the measurement",
+     "note": "single-chip bench (mcast_injector_stream), trid per staging slot, kernel duration incl. launch"
+    }
+   ]
   }
  ]
 }

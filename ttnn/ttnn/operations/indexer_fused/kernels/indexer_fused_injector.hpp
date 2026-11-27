@@ -16,6 +16,10 @@
 
 namespace indexer_fused {
 
+// One NoC read transaction id per staging slot over all round classes of a kernel (ids 1 .. 15), so a send waits only
+// for its own round's reads, not for every read prefetched into the other slots.
+inline uint32_t next_read_trid = 1;
+
 template <typename Read>
 struct RoundClass {
     uint32_t first_round;  // channel round of class round 0
@@ -26,12 +30,14 @@ struct RoundClass {
     Read read;            // read(class round, L1 dst): issue the DRAM reads of one round (no barrier)
     uint32_t issued = 0;  // owned rounds whose reads are issued (owned round m stages in slot m % depth)
     uint32_t next_c = 0;  // class round after the last issued one
+    uint32_t trid0 = 0;   // transaction id of slot 0
 
     // Issue the reads of owned rounds [issued, n).
     template <typename Mc>
     FORCE_INLINE void issue_upto(const Mc& mc, uint32_t n) {
         for (; next_c < count && issued < n; ++next_c) {
             if (mc.should_send(first_round + next_c)) {
+                noc_async_read_set_trid(trid0 + issued % depth);
                 read(next_c, base + (issued % depth) * slot_bytes);
                 ++issued;
             }
@@ -58,7 +64,7 @@ struct RoundClass {
                 continue;
             }
             issue_upto(mc, m + 1);
-            noc_async_read_barrier();
+            noc_async_read_barrier_with_trid(trid0 + m % depth);
             pipe.send(base + (m % depth) * slot_bytes, base + (c % depth) * slot_bytes, slot_bytes);
             // The slot just sent is free again: keep every slot filled.
             ++m;
@@ -77,7 +83,10 @@ FORCE_INLINE RoundClass<Read> round_class(
     uint32_t tile_bytes,
     Read read) {
     cb_reserve_back(cb, depth * slot_tiles);
-    return RoundClass<Read>{first_round, count, get_write_ptr(cb), depth, slot_tiles * tile_bytes, read, 0, 0};
+    const uint32_t trid0 = next_read_trid;
+    next_read_trid += depth;
+    ASSERT(next_read_trid <= 16);
+    return RoundClass<Read>{first_round, count, get_write_ptr(cb), depth, slot_tiles * tile_bytes, read, 0, 0, trid0};
 }
 
 }  // namespace indexer_fused

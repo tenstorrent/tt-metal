@@ -14,6 +14,7 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "indexer_fused_roles.hpp"
+#include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
 
 using namespace indexer_fused;
 
@@ -72,6 +73,9 @@ void kernel_main() {
     if (rows == 0) {
         return;
     }
+#ifdef IF_ABL_A
+    return;
+#endif
 
     cb_reserve_back(cb_meta_writer, 1);
     const uint32_t meta = get_write_ptr(cb_meta_writer);
@@ -111,7 +115,7 @@ void kernel_main() {
     const uint32_t write_end = (valid + 31) / 32 * 32;
     const uint32_t batch = slot * num_layers + layer_idx;
 
-    DeviceZoneScopedN("a_wr");
+    MaybeDeviceZoneScope("a_wr");
     // Whichever is ready first: the next entry's post (send order), a landing class whose arrivals are all in, the
     // next cache row. Never blocks on one while another could proceed.
     uint32_t posted = 0, cached = 0;

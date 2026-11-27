@@ -15,6 +15,7 @@
 #include "hostdevcommon/common_values.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.hpp"
 #include "indexer_fused_q.hpp"
+#include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
 
 using namespace dataflow_kernel_lib;
 
@@ -44,9 +45,12 @@ void kernel_main() {
     const uint32_t n0 = get_arg_val<uint32_t>(0);
     const auto wqb = TensorAccessor(wqb_args, wqb_addr, wqb_tile_bytes);
 
+#ifdef IF_ABL_Q
+    return;
+#endif
     Noc noc;
     auto pipe = mc.receiver(noc);
-    DeviceZoneScopedN("q_rd");
+    MaybeDeviceZoneScope("q_rd");
     if constexpr (wqb_on_writer) {
         for (uint32_t kb = 0; kb < num_k_blocks; ++kb) {
             cb_reserve_back(cb_qr_block, Rb * kb_q);
@@ -79,10 +83,14 @@ void kernel_main() {
     } else {
         for (uint32_t kb = 0; kb < num_k_blocks; ++kb) {
             cb_reserve_back(cb_wqb_block, kb_q * C);
+#ifndef IF_ABL_WQB
             indexer_fused::issue_wqb_block<kb_q, C, Nq_t, wqb_tile_bytes, col_stride>(
                 wqb, n0, kb, get_write_ptr(cb_wqb_block));
+#endif
             cb_reserve_back(cb_qr_block, Rb * kb_q);
+#ifndef IF_ABL_QR
             pipe.receive(kb);
+#endif
             cb_push_back(cb_qr_block, Rb * kb_q);
             noc_async_read_barrier();
             cb_push_back(cb_wqb_block, kb_q * C);

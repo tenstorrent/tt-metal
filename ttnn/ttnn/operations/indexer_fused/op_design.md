@@ -353,7 +353,7 @@ Rows = `rows_per_a_core` (written `R`), `E = 4 + Hw`. Formats follow the DEST wi
 
 | # | Block operation | Block shape | Helper? | Input CB (semantic name, pages, state) | Output CB (semantic name, pages) | CB state after |
 |---|-----------------|-------------|---------|----------------------------------------|----------------------------------|----------------|
-| 1 | `q_matmul_block` | `Rb x q_cols_per_core`, `Kt_q/kb_q` K blocks | yes (`matmul_block`) | `cb_qr_block` (`Rb·kb_q`/block), `cb_wqb_block` (`kb_q·cols`/block), popped per K block | `cb_q_out` (`Rb·cols`), `cb_q_interm` as interm | out pushed once |
+| 1 | `q_matmul_block` | `Rb x q_cols_per_core`, `Kt_q/kb_q` K blocks | nope: raw `matmul_block_k` (row MOP), L1 accumulation to the end + one bf8 copy pass pushed per row group (Perf 1); rope_hadamard: `matmul_block` | `cb_qr_block` (`Rb·kb_q`/block), `cb_wqb_block` (`kb_q·cols`/block), popped per K block | `cb_q_out` (`Rb·cols`), `cb_q_interm` as interm | out pushed once |
 | 2 | `q_store_block` | `Rb·cols` tiles | dataflow | `cb_q_out` | DRAM q | popped |
 | 3 | `read_positions_block` | 3 words | dataflow | DRAM positions | `cb_meta` / own scratch | — |
 | 4 | `kw_partial_block(k)` | `R x 4`, `Kt_a/kb_a` K blocks | yes (`matmul_block`) | `cb_hidden_band` (`R·kb_a`/block), `cb_wk_block` | `cb_k_partial` (`R·4`) | band fully popped; reader re-pushes it |

@@ -1,0 +1,206 @@
+diff --git a/ttnn/ttnn/operations/indexer_fused/indexer_fused_program_descriptor.py b/ttnn/ttnn/operations/indexer_fused/indexer_fused_program_descriptor.py
+index 77857eb..5bf7dd0 100644
+--- a/ttnn/ttnn/operations/indexer_fused/indexer_fused_program_descriptor.py
++++ b/ttnn/ttnn/operations/indexer_fused/indexer_fused_program_descriptor.py
+@@ -86,6 +86,7 @@ CB_PORT_STAGE, CB_PORT_DESC, CB_PORT_META = 24, 25, 26
+ CB_Q_ROPE_CS, CB_Q_ROT, CB_Q_TRANS, CB_Q_ROT_EXT, CB_Q_ROPE_IN = 27, 28, 29, 30, 31
+ CB_A_ROPE_CS, CB_A_ROT, CB_A_TRANS, CB_A_ROT_EXT, CB_A_ROPE_IN, CB_K_NORM = 32, 33, 34, 35, 36, 37
+ ROPE_K = 6  # in0 tiles per row of the rope matmul
++CB_RELAY_ACC = 38  # fp32 k relay sum: the partial, then the arrival accumulated by the packer
+ 
+ FWD, BWD = 0, 1
+ 
+@@ -229,6 +230,7 @@ def _a_cbs(plan, dtypes):
+         (CB_K_CACHE, ttnn.bfloat8_b, R * 4, None),
+         (CB_WEIGHTS_OUT, ttnn.bfloat16, R * Hw, None),
+         (CB_META_WRITER, ttnn.uint32, 1, 3 * META_STRIDE),
++        (CB_RELAY_ACC, f32, 4, None),
+     ]
+     if plan.rope:
+         # cb_k_norm is pushed once per call (indexed reads must not wrap, unlike the reused cb_k_sum / cb_k_cent)
+@@ -738,6 +740,7 @@ def create_mesh_program_descriptor(
+         unpack_modes = [ttnn.UnpackToDestMode.Default] * 64
+         unpack_modes[CB_K_PARTIAL] = ttnn.UnpackToDestMode.UnpackToDestFp32
+         unpack_modes[CB_W_PARTIAL] = ttnn.UnpackToDestMode.UnpackToDestFp32
++        unpack_modes[CB_RELAY_ACC] = ttnn.UnpackToDestMode.UnpackToDestFp32
+         a_cfg = ttnn.ComputeConfigDescriptor(math_fidelity=math_fidelity, fp32_dest_acc_en=True, math_approx_mode=False)
+         a_cfg.unpack_to_dest_mode = unpack_modes
+         a_compute = ttnn.KernelDescriptor(
+@@ -777,6 +780,7 @@ def create_mesh_program_descriptor(
+                 CB_A_ROPE_IN,
+                 CB_K_NORM,
+                 int(EARLY_K_RELAY),
++                CB_RELAY_ACC,
+             ],
+             common_runtime_args=[t],
+             runtime_args=a_rt,
+diff --git a/ttnn/ttnn/operations/indexer_fused/kernels/indexer_fused_compute.cpp b/ttnn/ttnn/operations/indexer_fused/kernels/indexer_fused_compute.cpp
+index 46c4b8e..980112b 100644
+--- a/ttnn/ttnn/operations/indexer_fused/kernels/indexer_fused_compute.cpp
++++ b/ttnn/ttnn/operations/indexer_fused/kernels/indexer_fused_compute.cpp
+@@ -7,13 +7,14 @@
+ //   kw_partial(w)   re-pushed band @ weights_proj -> cb_w_partial (R x Hw fp32)
+ //   kw_send(w)      w START rows
+ //   relay(k)        RELAY rows FWD then BWD: partial + arrival -> cb_kw_send (early_k_relay: right after the k
+-//                   STARTs, before the w partial, so the chain does not wait behind it)
+-//   combine(k)      FIN rows: partial + arrivals ->
+-//                   cb_k_sum (fp32), then the key LayerNorm -> cb_k_cache (bf8); rope_hadamard: LayerNorm ->
++//                   STARTs, before the w partial, so the chain does not wait behind it); the partial is copied into
++//                   cb_relay_acc before the arrival lands, the arrival is added in the packer (fp32 L1 accumulation)
++//   combine(k)      FIN rows: partial + arrivals -> cb_k_sum (fp32): partial seeded first, each arrival accumulated
++//                   in the packer as soon as it lands (fewer hops first), then the key LayerNorm -> cb_k_cache (bf8); rope_hadamard: LayerNorm ->
+ //                   cb_k_norm (fp32), RoPE at the rows' positions + rotation (indexer_fused_rope.hpp) -> cb_k_cache
+ //   combine(w)      RELAY rows FWD then BWD; FIN rows -> cb_weights_out (bf16)
+-// Every fp32 partial enters DEST through an fp32 unpack-to-dest copy and arrivals are added on the SFPU, so no
+-// cross-device sum passes through a SrcA/SrcB register.
++// Every fp32 partial enters DEST through an fp32 unpack-to-dest copy; arrivals are added on the SFPU (w) or by the
++// packer's fp32 L1 accumulation (k), so no cross-device sum passes through a SrcA/SrcB register.
+ #include <cstdint>
+ 
+ #include "api/compute/compute_kernel_hw_startup.h"
+@@ -72,6 +73,7 @@ constexpr uint32_t cb_rot_ext = get_compile_time_arg_val(29);
+ constexpr uint32_t cb_rope_in = get_compile_time_arg_val(30);
+ constexpr uint32_t cb_k_norm = get_compile_time_arg_val(31);
+ constexpr bool early_k_relay = get_compile_time_arg_val(32) != 0;
++constexpr uint32_t cb_relay_acc = get_compile_time_arg_val(33);
+ constexpr uint32_t num_k_blocks = Kt_a / kb_a;
+ 
+ using ckl::Dst;
+@@ -153,6 +155,34 @@ ALWI void fin_entry(
+     }
+ }
+ 
++// fp32 partial row (n tiles at `base`) -> caller-reserved window of cb_out at `out_base` (fp32, exact copy).
++template <uint32_t cb_src, uint32_t cb_out>
++ALWI void seed_entry(DataflowBuffer& src, DataflowBuffer& out, uint32_t base, uint32_t out_base, uint32_t n) {
++    ckl::eltwise_chain(
++        ckl::IterationShape::tiles(n),
++        ckl::CopyTile<resident<cb_src>(), Dst::D0>{src, base},
++        ckl::PackTile<ckl::output(
++            cb_out, ReservePolicy::None, PushPolicy::None, ckl::DataFormatReconfig::Enabled, ckl::TileAddressing::Offset)>{
++            out, out_base});
++}
++
++// cb_out[out_base + j] += arrival[base + j] in the packer (fp32 L1 accumulation), j < n. The arrival enters DEST
++// through a plain copy (bf16 -> fp32 is exact): one single-format chain instead of a per-tile two-format add.
++template <uint32_t cb_land, uint32_t cb_out>
++ALWI void acc_entry(DataflowBuffer& land, DataflowBuffer& out, uint32_t base, uint32_t out_base, uint32_t n) {
++    ckl::eltwise_chain(
++        ckl::IterationShape::tiles(n),
++        ckl::CopyTile<resident<cb_land>(), Dst::D0>{land, base},
++        ckl::PackTile<ckl::output(
++            cb_out,
++            ReservePolicy::None,
++            PushPolicy::None,
++            ckl::DataFormatReconfig::Enabled,
++            ckl::TileAddressing::Strided,
++            ckl::DestAccumulation::Disabled,
++            ckl::L1Accumulation::AddToExisting)>{out, ckl::StridedTileRange{out_base, n}});
++}
++
+ // Partial projection of the resident band: R x cols fp32, accumulated in place in L1 across the K-blocks.
+ template <typename Buf>
+ ALWI void kw_partial(Buf& band, Buf& w, Buf& out, uint32_t cols, uint32_t out_cb) {
+@@ -203,6 +233,7 @@ void kernel_main() {
+     DataflowBuffer lkf(cb_land_k_fwd), lkb(cb_land_k_bwd), lwf(cb_land_w_fwd), lwb(cb_land_w_bwd);
+     DataflowBuffer ksum(cb_k_sum), kcent(cb_k_cent), stat(cb_ln_stat), kcache(cb_k_cache);
+     DataflowBuffer gamma(cb_gamma), beta(cb_beta), scaler(cb_reduce_scaler), wout(cb_weights_out);
++    DataflowBuffer racc(cb_relay_acc);
+ 
+     bool landed[2][2] = {{false, false}, {false, false}};
+     auto front_landing = [&](uint32_t part, uint32_t dir) {
+@@ -238,12 +269,21 @@ void kernel_main() {
+                 if (r.kind != RELAY || r.dir != dir) {
+                     continue;
+                 }
++                cb_reserve_back(cb_relay_acc, 4);
++                seed_entry<cb_k_partial, cb_relay_acc>(kpart, racc, i * 4, 0, 4);
+                 front_landing(PART_K, dir);
+                 if (dir == FWD) {
+-                    add1_entry<cb_k_partial, cb_land_k_fwd, cb_kw_send>(kpart, lkf, send, i * 4, 4);
++                    acc_entry<cb_land_k_fwd, cb_relay_acc>(lkf, racc, i * 4, 0, 4);
+                 } else {
+-                    add1_entry<cb_k_partial, cb_land_k_bwd, cb_kw_send>(kpart, lkb, send, i * 4, 4);
++                    acc_entry<cb_land_k_bwd, cb_relay_acc>(lkb, racc, i * 4, 0, 4);
+                 }
++                cb_push_back(cb_relay_acc, 4);
++                ckl::eltwise_chain(
++                    ckl::IterationShape::tiles(4),
++                    ckl::CopyTile<
++                        ckl::input(cb_relay_acc, WaitPolicy::Upfront, PopPolicy::AtEnd, InputTileMapping::Block),
++                        Dst::D0>{racc},
++                    ckl::PackTile<entry_out<cb_kw_send>()>{send});
+             }
+         }
+     };
+@@ -267,15 +307,43 @@ void kernel_main() {
+     // ---- k FIN rows: complete fp32 sum, then the key LayerNorm over the whole fin block ----
+     {
+         MaybeDeviceZoneScope("a_kfin");
++        // The fp32 sum is seeded with the partial (pass 0), then each arrival is packer-accumulated as soon as it
++        // lands: the side with fewer hops first (pass 1, it lands first), the other side last (pass 2).
+         uint32_t n_fin = 0;
+         for (uint32_t i = 0; i < rows; ++i) {
+-            const Role r = role_of(geo, PART_K, r0 + i);
+-            if (r.kind != FIN) {
+-                continue;
++            n_fin += role_of(geo, PART_K, r0 + i).kind == FIN ? 1 : 0;
++        }
++        if (n_fin > 0) {
++            cb_reserve_back(cb_k_sum, n_fin * 4);
++        }
++        for (uint32_t pass = 0; pass < 3; ++pass) {
++            uint32_t j = 0;
++            for (uint32_t i = 0; i < rows; ++i) {
++                const uint32_t m = r0 + i;
++                const Role r = role_of(geo, PART_K, m);
++                if (r.kind != FIN) {
++                    continue;
++                }
++                if (pass == 0) {
++                    seed_entry<cb_k_partial, cb_k_sum>(kpart, ksum, i * 4, j * 4, 4);
++                } else {
++                    const bool fwd_near = r.expect_fwd && (!r.expect_bwd || fin_hops(geo, PART_K, m, FWD) <=
++                                                                                 fin_hops(geo, PART_K, m, BWD));
++                    const bool use_fwd = pass == 1 ? fwd_near : !fwd_near && r.expect_fwd;
++                    const bool use_bwd = pass == 1 ? !fwd_near && r.expect_bwd : fwd_near && r.expect_bwd;
++                    if (use_fwd) {
++                        front_landing(PART_K, FWD);
++                        acc_entry<cb_land_k_fwd, cb_k_sum>(lkf, ksum, i * 4, j * 4, 4);
++                    } else if (use_bwd) {
++                        front_landing(PART_K, BWD);
++                        acc_entry<cb_land_k_bwd, cb_k_sum>(lkb, ksum, i * 4, j * 4, 4);
++                    }
++                }
++                ++j;
+             }
+-            front_fin(PART_K, r);
+-            fin_entry<cb_k_partial, cb_land_k_fwd, cb_land_k_bwd, cb_k_sum>(r, kpart, lkf, lkb, ksum, i * 4, 4);
+-            ++n_fin;
++        }
++        if (n_fin > 0) {
++            cb_push_back(cb_k_sum, n_fin * 4);
+         }
+         if (n_fin > 0) {
+             MaybeDeviceZoneScope("a_ln");
+diff --git a/ttnn/ttnn/operations/indexer_fused/kernels/indexer_fused_roles.hpp b/ttnn/ttnn/operations/indexer_fused/kernels/indexer_fused_roles.hpp
+index 118ec79..4879f09 100644
+--- a/ttnn/ttnn/operations/indexer_fused/kernels/indexer_fused_roles.hpp
++++ b/ttnn/ttnn/operations/indexer_fused/kernels/indexer_fused_roles.hpp
+@@ -77,6 +77,16 @@ inline Role role_of(const Geometry& g, uint32_t part, uint32_t m) {
+     return r;
+ }
+ 
++// Hops the arrival of FIN row m travelling in dir has made (its chain length on that side).
++inline uint32_t fin_hops(const Geometry& g, uint32_t part, uint32_t m, uint32_t dir) {
++    const uint32_t d = destination(g, part, m);
++    if (!g.ring) {
++        return dir == FWD ? d : g.G - 1 - d;
++    }
++    const uint32_t n_fwd = (g.G - (m & 1)) / 2;
++    return dir == FWD ? n_fwd : g.G - 1 - n_fwd;
++}
++
+ // Send order of one A core's entries (the order compute packs them into cb_kw_send and the writer posts them):
+ // k STARTs, w STARTs, k RELAYs FWD, k RELAYs BWD, w RELAYs FWD, w RELAYs BWD; with early_k_relay the k RELAYs move
+ // ahead of the w STARTs (compute relays k before its w partial). Rows ascending within each class. Relays run FWD

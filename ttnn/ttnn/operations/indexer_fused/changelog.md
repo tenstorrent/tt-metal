@@ -242,3 +242,93 @@
 - Issues encountered: single unsynced calls (`--profile` unit tests) showed GLM nope 59-64 -> 64.7 µs, a skew artefact;
   the synced protocol shows a 5.6 µs win.
 - Tests added: `test_perf_focus_ablation` takes `IF_PERF_MODEL` / `IF_PERF_VARIANT`.
+
+## Perf 1
+- Date: 2026-11-27. Focus case: Kimi S640 nope (bf16 / bf8 weights, HiFi2, fp32_dest_acc_en False, 1x4 ring, 2 links).
+- Instrumentation (permanent): every kernel zone is now `MaybeDeviceZoneScope` (`ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp`,
+  added to this branch); new zones `q_wr_wait` (Q writer starved vs writing) and `q_out` (final fp32 -> bf8 pass).
+  Stubbed-payload ablation hooks: host knob `ABLATE` (`"q"`, `"a"`, `"wqb"`, `"qr"`, `"qmm"`, `"qwr"`, `"hidden"`,
+  `"kw"`; kernel defines `IF_ABL_*`, in the program hash), set by `IF_ABLATE` in `test_indexer_fused_perf.py`.
+  Zone parser: `perf_experiments/_coordinator/zones.py`.
+
+### Measured breakdown (eval-harness protocol, fastest / slowest chip, µs)
+| run | fastest | slowest |
+|---|---|---|
+| full op | 33.04 | 35.51 |
+| Q side alone (`a`) | 30.83 | 31.32 |
+| Q alone, wq_b stubbed (`a,wqb`) | 28.84 | 28.98 |
+| Q compute + writes (`a,wqb,qr`) | 19.56 | 19.77 |
+| Q writes only (`a,wqb,qr,qmm`) | 3.35 | 3.56 |
+| qr multicast + writes (`a,wqb,qmm`) | 25.20 | 25.31 |
+| wq_b + compute + writes (`a,qr`) | 20.53 | 24.48 |
+| launch floor (`a,q`) | 1.08 | 1.21 |
+| A side alone (`q`) | 29.36 | 31.89 |
+| A alone, hidden stubbed (`q,hidden`) | 28.98 | 31.05 |
+| A compute + exchange + LN + writes (`q,hidden,kw`) | 21.17 | 23.43 |
+
+Parts against their speed of light (per chip; SOL from `references/speed-of-light.md`):
+| part | measured | part SOL | note |
+|---|---|---|---|
+| qr multicast (480 KB to 64 cores) | 21.8 | 5.7 (one NoC link) | paces the Q side: Q alone 30.8 vs Q compute 19.6 (overlap loss 11) |
+| k exchange chain (k partial -> FIN LN start) | ~9.6 | ~2 (two hops) | A tail; ~5.2 of it is relay / FIN combine compute |
+| [wk\|wp] multicast + hidden | +8.2 over A compute | 4.1 | injector's first send at 4.5 µs, wk stream 10 µs |
+| Q matmul (480 tile-mults HiFi2 / core) | 16.2 | 11.4 | 45 cycles / tile |
+| key LayerNorm (4 fp32 tiles) | 3.3-3.9 | < 0.5 | on the A tail |
+| A k matmul | 5.8 | 5.3 | at SOL; not floated |
+| Q writes (696 KB) | ~2.3 + 1.6 last-block tail | 1.4 | at the op's end on every chip |
+
+Ranked: qr multicast, the A chain (exchange, kw multicast, LN), Q matmul efficiency, Q tail. Both sides ended together at
+~33 µs (synced zones: Q reads end 28.5, Q writes 33.2; A writer 33.1).
+DM sweep (`estimate.py`, phase "Perf 1", `af036cc9`): pure 480 KB multicast best 16.2 µs (batch 6 x 16 KiB, NoC0),
+built schedule `f95e30a7` estimated 25.0 µs, measured 21.85 µs in the op (post-hoc), 20.48 µs with trid in the bench.
+No shortlist entry was built as-is: the estimates model neither the per-round handshake nor the sender's DRAM read,
+which the bench found to be the cost (see I1).
+
+### Portfolio and verdicts
+| idea | kind | verdict | measured |
+|---|---|---|---|
+| I1 multicast injectors (`mcast_injector_stream`) | Q / A data movement | **WIN** | one NoC read transaction id per staging slot in `RoundClass`: qr stream bench 24.63 -> 20.48 µs; in op 33.14 / 35.82 -> 31.47 / 34.55 |
+| I1 nulls | | NULL / REGRESSION | stage all rounds on the sender 27.35 (slower); split injector + ack-ahead (raw pipe) 12.97 alone but +0.4 to +1.1 µs in the op (qr reads on NoC0 against wq_b); resident receiver CB inexpressible at S=2560 on 2x2 (3.8 MB / core) and slower than the paced stream |
+| I2 Q matmul (`q_matmul_efficiency`) | Q compute | **WIN** (null on the full op today) | isolated 16462 -> 13207 ns (1.25x); in op `a,wqb,qr` 19.56 -> 16.04; full op 33.04 -> 32.90 (Q is paced by qr) |
+| I2 option | precision trade | not graduated | bf16 DEST 16211 ns, q rel-RMS 0.0145 vs 0.0081 |
+| I3 key LayerNorm (`key_layernorm`) | A compute | **WIN** | eps + rsqrt in the variance reduce's post-op on column faces: LN 3142 -> 2539 ns; `fin_add3` (3-input SFPU add, FIN 2392 -> 2011 ns) superseded by I4 |
+| I3 nulls | | NULL | dest-reuse broadcast affine (raw, unpack-bound) 3132-3207; five-phase 2409-2707 (within noise, +4R fp32 tiles); FPU FIN add (fp32 sum through SrcA: 2e-3 error) |
+| I4 k exchange chain (`k_exchange_chain`) | OVERLAP | **WIN** (null on the full op alone) | relay / FIN sums by packer L1 accumulation per landed arrival (`CB_RELAY_ACC`, `fin_hops`): A-exposed 21.0 / 23.5 -> 18.9 / 20.8; A alone 29.5 / 31.7 -> 27.0 / 30.0; full op +0.04 (null) |
+| I4 nulls | TRANSPORT | NULL / REGRESSION | fabric packets capped at 4 KiB null; 2 KiB +2 µs |
+| I5 Q output tail (`q_output_tail`) | Q tail | **WIN** | nope writer drains `cb_q_out` per output row group: 33.05 / 35.40 -> 31.69 / 35.00 |
+
+### Graduated (all unconditional, no carve-outs, replaced code deleted)
+- I1: `RoundClass` gives each staging slot its own read transaction id (ids 1..15 per kernel, asserted) and a send waits
+  only for its own slot (`noc_async_read_barrier_with_trid`); both injectors, nope and rope_hadamard.
+- I2: nope Q matmul is raw `matmul_block_init` / `matmul_block_k` on the Blackhole row MOP per K-block and row, fp32
+  partials L1-accumulated in `cb_q_interm` to the end, then one fp32 -> bf8 pass pushed per output row group (kernel-head
+  justification in `q_compute.cpp`). The `ckl::matmul_block` Out call is deleted; rope_hadamard keeps its helper call.
+- I3: the variance reduce applies eps + rsqrt in its post-op (`VectorMode::C`); the separate chain phase is deleted.
+- I4: `fastcomb` as built by the subagent (helper-only; `CB_RELAY_ACC` adds 4 fp32 tiles = 16 KiB per A cell).
+- I5: nope Q writer chunk = `q_sb_h` rows (the subagent's `Q_OUT_STREAM` knob was not kept: one path).
+- Whole op (eval harness, 5 experiments, `eval.ccl_perf compare`):
+  | case | before | after | verdict |
+  |---|---|---|---|
+  | Kimi nope (PERF FOCUS) | 33.04 / 35.75 | **29.76 / 33.38** | win (-3.28 / -2.38) |
+  | GLM-5.3 rope_hadamard | 50.50 / 51.37 | 50.01 / 52.14 | fastest -0.49; slowest +0.77 (+1.5%, inside the 2-3% noise band; compare's own noise 0.29 flags it) |
+  | DeepSeek-V3.2 rope_hadamard | 62.23 / 65.50 | 61.56 / 64.98 | win |
+  The GLM slowest-chip delta is not a material regression by the round's noise rule, so it earns no carve-out; I1
+  measured the [wk\|wp] trid alone at +1.1 µs (2.2%) on that chip, the likeliest source.
+- Synced zones after (Kimi): qr stream ends 26.4-27.4 µs (was 28.5), Q writes end 30.4-31.7 (33.2), A writer 28.0-30.3
+  (33.1), `a_ln` 2.86 µs (3.3-3.9), wk stream still 10 µs. Next hottest: the qr multicast (still ~2 µs per round), the
+  [wk\|wp] injector's DRAM read, the q write rate (~250 GB/s from 64 cores).
+- Guard set: the three perf cases above (nope + rope_hadamard paths, ring placement); the subagents' domain runs
+  (Linear, 1 link, S=128, S=2560, bf16 weights, DeepSeek dims) showed wins or flat for each graduated piece.
+- Golden: 260 / 260 (`eval/golden_tests/indexer_fused/`, run in 8 chunks); unit `test_indexer_fused.py` 36 / 36.
+- Accuracy: I1, I4, I5 move data or keep bit-identical sums (I4: cache bit-identical); I2 q PCC 0.999968 / rel-RMS
+  0.00807 vs 0.999967 / 0.00811 (no fp32 partial reload through SrcA); I3 same as before on the bench datasets.
+
+### estimate.py report (Perf 1)
+- `af036cc9` (sweep, qr multicast): 17 evaluated, 4 shortlisted, 0 built as configured; predicted best batch 6 x 16 KiB NoC0.
+- `f95e30a7` (built qr schedule): estimate 24.99 µs; measured 21.85 µs in the op (handshake + DRAM read included) and
+  20.48 µs with trid on the bench, both post-hoc.
+
+### Helper bypasses
+| helper | kind | what was missing / hard | helper ns | raw ns | site |
+|---|---|---|---|---|---|
+| `ckl::matmul_block` (LastBlockTarget::Out) | capability | the Out path waits for and pops its interm spill at every K-block end (block k+1's unpack waits for every pack of block k) and reloads partials into DEST on the last block; no option to L1-accumulate to the end and finish with a copy pass, and it does not expose `matmul_block_k` / the Blackhole row MOP | 16462 | 13207 | `kernels/q_compute.cpp:71-83` |

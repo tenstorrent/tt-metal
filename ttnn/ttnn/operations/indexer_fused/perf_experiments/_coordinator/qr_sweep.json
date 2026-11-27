@@ -1,0 +1,6 @@
+{"op": "indexer_fused", "case": "Kimi S640 qr multicast (480 KB, 12 rounds of 40 KB) to the 8x8 Q rectangle", "work_bytes": 491520, "top": 4, "max_l1_bytes": 524288,
+ "candidates": [
+   {"name": "current", "family": "multicast", "sender": [0, 9], "rect": [0, 1, 7, 8], "bytes": 16384, "batch": 1, "noc": 1},
+   {"name": "mcast_qr", "family": "multicast", "sender": [0, 9], "rect": [0, 1, 7, 8],
+    "vary": {"bytes": [8192, 16384], "batch": [1, 2, 3, 6], "noc": [0, 1]}}
+ ]}

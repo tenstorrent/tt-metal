@@ -1,0 +1,79 @@
+--- kernels/indexer_fused_injector.hpp	2026-11-27 18:46:41.151301352 +0000
++++ perf_experiments/mcast_injector_stream/op/kernels/indexer_fused_injector.hpp	2026-11-27 21:48:27.464874027 +0000
+@@ -16,6 +16,12 @@
+ 
+ namespace indexer_fused {
+ 
++#ifdef MCS_TRID
++// One NoC transaction id per staging slot (all classes of the kernel: ids 1 .. 15), so a send waits only for its own
++// round's read instead of every prefetched read (noc_async_read_barrier).
++inline uint32_t mcs_next_trid = 1;
++#endif
++
+ template <typename Read>
+ struct RoundClass {
+     uint32_t first_round;  // channel round of class round 0
+@@ -26,12 +32,16 @@
+     Read read;            // read(class round, L1 dst): issue the DRAM reads of one round (no barrier)
+     uint32_t issued = 0;  // owned rounds whose reads are issued (owned round m stages in slot m % depth)
+     uint32_t next_c = 0;  // class round after the last issued one
++    uint32_t trid0 = 0;
+ 
+     // Issue the reads of owned rounds [issued, n).
+     template <typename Mc>
+     FORCE_INLINE void issue_upto(const Mc& mc, uint32_t n) {
+         for (; next_c < count && issued < n; ++next_c) {
+             if (mc.should_send(first_round + next_c)) {
++#ifdef MCS_TRID
++                noc_async_read_set_trid(trid0 + issued % depth);
++#endif
+                 read(next_c, base + (issued % depth) * slot_bytes);
+                 ++issued;
+             }
+@@ -58,7 +68,11 @@
+                 continue;
+             }
+             issue_upto(mc, m + 1);
++#ifdef MCS_TRID
++            noc_async_read_barrier_with_trid(trid0 + m % depth);
++#else
+             noc_async_read_barrier();
++#endif
+             pipe.send(base + (m % depth) * slot_bytes, base + (c % depth) * slot_bytes, slot_bytes);
+             // The slot just sent is free again: keep every slot filled.
+             ++m;
+@@ -77,7 +91,13 @@
+     uint32_t tile_bytes,
+     Read read) {
+     cb_reserve_back(cb, depth * slot_tiles);
+-    return RoundClass<Read>{first_round, count, get_write_ptr(cb), depth, slot_tiles * tile_bytes, read, 0, 0};
++#ifdef MCS_TRID
++    const uint32_t trid0 = mcs_next_trid;
++    mcs_next_trid += depth;
++#else
++    const uint32_t trid0 = 0;
++#endif
++    return RoundClass<Read>{first_round, count, get_write_ptr(cb), depth, slot_tiles * tile_bytes, read, 0, 0, trid0};
+ }
+ 
+ }  // namespace indexer_fused
+--- kernels/qr_injector.cpp	2026-11-27 20:17:51.980988698 +0000
++++ perf_experiments/mcast_injector_stream/op/kernels/qr_injector.cpp	2026-11-27 21:48:38.421294777 +0000
+@@ -132,4 +132,7 @@
+         trans_round.send(mc, pipe);
+         cs_chunks.send(mc, pipe);
+     }
++#ifdef MCS_TRID
++    noc_async_read_set_trid(0);
++#endif
+ }
+--- kernels/wkwp_injector.cpp	2026-11-27 20:18:04.349460465 +0000
++++ perf_experiments/mcast_injector_stream/op/kernels/wkwp_injector.cpp	2026-11-27 21:55:43.201617701 +0000
+@@ -105,4 +105,7 @@
+         rot_round.send(mc, pipe);
+         trans_round.send(mc, pipe);
+     }
++#ifdef MCS_TRID
++    noc_async_read_set_trid(0);
++#endif
+ }

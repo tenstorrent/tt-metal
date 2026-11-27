@@ -10,6 +10,7 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "indexer_fused_roles.hpp"
+#include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
 
 using namespace indexer_fused;
 
@@ -73,6 +74,9 @@ void kernel_main() {
     if (!active) {
         return;
     }
+#ifdef IF_ABL_A
+    return;
+#endif
 
     cb_reserve_back(cb_port_meta, 1);
     const uint32_t meta = get_write_ptr(cb_port_meta);
@@ -171,7 +175,7 @@ void kernel_main() {
                 break;
             }
         }
-        DeviceZoneScopedN("p_pull");
+        MaybeDeviceZoneScope("p_pull");
         noc_async_read_barrier();
         cb_push_back(cb_port_stage, batch * slot_tiles);
         cb_push_back(cb_port_desc, batch);

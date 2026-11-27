@@ -2,13 +2,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Q writer: the Rb x C output block (subblock-major in cb_q_out) to the head-split q pages, in chunks of out_rows rows
-// (nope: the whole block, one barrier per call; rope_hadamard: the rope chunks, flushed before each chunk is released).
+// (nope: one output row group of sb_h rows per chunk as Q compute pushes it; rope_hadamard: the rope chunks), each
+// chunk flushed before it is released.
 // wqb_on_writer: first streams this core's wq_b K-blocks (indexer_fused_q.hpp) on this RISC's NoC.
 // Column n of the projection is head n / 4, channel tile n % 4: page (h * Rb + i) * 4 + n % 4.
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
 #include "indexer_fused_q.hpp"
+#include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
 
 void kernel_main() {
     constexpr uint32_t cb_q_out = get_compile_time_arg_val(0);
@@ -35,16 +37,26 @@ void kernel_main() {
     const uint32_t q_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t n0 = get_arg_val<uint32_t>(0);
     const auto q = TensorAccessor(q_args, q_addr, q_tile_bytes);
+#ifdef IF_ABL_Q
+    return;
+#endif
 
     if constexpr (wqb_on_writer) {
-        DeviceZoneScopedN("q_wqb");
+        MaybeDeviceZoneScope("q_wqb");
         const auto wqb = TensorAccessor(wqb_args, get_common_arg_val<uint32_t>(1), wqb_tile_bytes);
         indexer_fused::stream_wqb<cb_wqb_block, kb_q, C, Nq_t, num_k_blocks, wqb_tile_bytes, wqb_depth, col_stride>(
             wqb, n0);
     }
-    DeviceZoneScopedN("q_wr");
     for (uint32_t r0 = 0; r0 < Rb; r0 += out_rows) {
-        cb_wait_front(cb_q_out, out_tiles);
+        {
+            MaybeDeviceZoneScope("q_wr_wait");
+            cb_wait_front(cb_q_out, out_tiles);
+        }
+        MaybeDeviceZoneScope("q_wr");
+#ifdef IF_ABL_QWR
+        cb_pop_front(cb_q_out, out_tiles);
+        continue;
+#endif
         const uint32_t src = get_read_ptr(cb_q_out);
         for (uint32_t t = 0; t < out_tiles; ++t) {
             const uint32_t sb = t / sb_tiles;

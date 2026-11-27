@@ -15,6 +15,7 @@
 #include "hostdevcommon/common_values.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.hpp"
 #include "indexer_fused_injector.hpp"
+#include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
 
 using namespace dataflow_kernel_lib;
 
@@ -43,6 +44,9 @@ void kernel_main() {
     const auto wk = TensorAccessor(wk_args, get_common_arg_val<uint32_t>(0), wk_tile_bytes);
     const auto wp = TensorAccessor(wp_args, get_common_arg_val<uint32_t>(1), wp_tile_bytes);
 
+#ifdef IF_ABL_A
+    return;
+#endif
     Noc noc;
     auto pipe = mc.sender(noc);
     // K-block kb of a (Kt_a x cols) row-major weight is the contiguous pages kb * kb_a * cols .. + kb_a * cols.
@@ -64,13 +68,16 @@ void kernel_main() {
         wp_tile_bytes,
         weight_read(wp, kb_a * Hw, wp_tile_bytes));
     if constexpr (!rope) {
+#ifdef IF_ABL_KW
+        return;
+#endif
         wk_blocks.prefetch(mc);
         wp_blocks.prefetch(mc, depth_wk);
         {
-            DeviceZoneScopedN("inj_wk");
+            MaybeDeviceZoneScope("inj_wk");
             wk_blocks.send(mc, pipe);
         }
-        DeviceZoneScopedN("inj_wp");
+        MaybeDeviceZoneScope("inj_wp");
         wp_blocks.send(mc, pipe);
     } else {
         const auto rot = TensorAccessor(rot_args, get_common_arg_val<uint32_t>(2), rope_tile_bytes);
@@ -90,12 +97,13 @@ void kernel_main() {
         rot_round.prefetch(mc);
         trans_round.prefetch(mc);
         {
-            DeviceZoneScopedN("inj_wk");
+            MaybeDeviceZoneScope("inj_wk");
             wk_blocks.send(mc, pipe);
         }
-        DeviceZoneScopedN("inj_wp");
+        MaybeDeviceZoneScope("inj_wp");
         wp_blocks.send(mc, pipe);
         rot_round.send(mc, pipe);
         trans_round.send(mc, pipe);
     }
+    noc_async_read_set_trid(0);
 }
