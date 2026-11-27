@@ -34,7 +34,7 @@ Slurm cluster; blx04 stays the first box. Use exabox when blx04's queue is the b
   Your worktree is synced, and built on exabox when its built sources differ from the staged tree (a build job
   of up to 40 min on the same node, no device use). A job script of your own gets `FH_OUT`, `FH_BIN`,
   `FH_TREE_DIR` and `FH_DEADLINE` and sets its environment with `fh_h3_env` (see `jobs/h3-764.sh`).
-- <!-- t778-repair -->**bh-glx-110-a06u08** (`bh_sc36_6`) is out: chip 18 fails firmware init since our job 239960. One board reset attempt inside our own job follows the first clip (`tt-project/t778/repair778.sh`, job script `jobs/repair-node.sh`).
+- <!-- t778-repair -->**bh-glx-110-a06u08** (bh_sc36_6) stays out (02:30 PST 11-27): no repair job could be submitted (task #800 left the reset attempt out: bh-glx-120-a07u08 and a07u02 are FastH3's two nodes and the 2-node limit allows no third). It needs the cluster's admins. Fault: our job 239948 hung there in the weight upload (16 of 32 chips had missed the profiler's sync at its start) and was killed by its time limit; job 239960 then failed with 'Device 18 init: failed to initialize FW! Try resetting the board'. Logs: /home/smarton/fasth3/data/exabox/smoke6s-1127T072228 (quote: tt-project/t778/failed-239960.txt).
 
 ## Rules (the wrapper enforces the ones it can)
 
