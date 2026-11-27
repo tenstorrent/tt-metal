@@ -57,13 +57,16 @@ fl2v = (
     f"ms/step (e2e 18.57 against 20.27 s), 6 s 1102 against 1168 ms/step; {rep}; first and last frames follow the given "
     "images, no seams or artifacts in the stills."
 )
-out = json.loads((ROOT / "tt-project/state/runs/3214/result.json").read_text())
-for k in ("waiting_for", "retry_after_s", "retry_when", "wake_tier", "next_step", "question"):
+out = json.loads((ROOT / "tt-project/state/runs/3224/result.json").read_text())  # run 3224's waiting hand-off
+if out["status"] == "done":
+    sys.exit(print("final858: the done hand-off is already written"))
+for k in ("waiting_for", "retry_after_s", "retry_when", "wake_tier", "next_step", "question", "wait_kind", "then", "eta", "on_pass_cmd"):
     out.pop(k, None)
 out["status"], out["outcome"] = "done", "kept"
 out["summary"] = (
-    "Both findings of review #852 are done; the code head is 9946d9659952 (23 tests pass, ttp checks passed on the "
-    "branch tip). Finding 1: the sweep-only sixth field of MINIMAX_H3_AGMM_PIN and the unneeded tests are cut "
+    "Both findings of review #852 are done; the code head is 9946d9659952 (its 23 tests pass). The branch tip also "
+    "carries a merge of ltx-rt 98bac7b10f3e (f08aae48c712: the new H3 push check needs a test file from there); "
+    "ttp checks passed on it. Finding 1: the sweep-only sixth field of MINIMAX_H3_AGMM_PIN and the unneeded tests are cut "
     "(45abe222602b, 9946d9659952). Finding 2, fl2v on blx04 with the defaults against the off switches, same seed: "
     "10 s 1907 against 2233 ms/step, e2e 18.57 against 20.27 s; 6 s 1102 against 1168 ms/step, e2e 11.51 against "
     "11.08 s, where the 0.43 s is the host clip assembly inside the VAE decode (1.17 against 0.21 s), which this "
