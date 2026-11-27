@@ -11,8 +11,10 @@ or run, and weights load with safetensors only.
 The node normalizes its input before the network, (x - mean) / std with the H3 VAE's per-channel statistics, and
 de-normalizes the output. forward() does the same to the latents of tt_dit's H3 pipeline, although that pipeline
 already denoises in a normalized space with the same 24 means and stds (models/minimax-h3/vae/config.json): measured
-on a saved low-res latent at scale 1.0 (diag808b.py), the network returns its input only with the node's
-normalization applied once more (PCC 0.944), and garbage on the latent as it is (PCC 0.171).
+on a saved low-res latent at x2 (test_h3_latent_upscaler.py), the output pooled back to the input's size tracks the
+input only with the node's normalization applied once more; on the latent as it is the network gives PCC 0.13 and
+6.7 times the input's spread. A pass at scale 1.0 (diag808b.py: PCC 0.944 against 0.171) points the same way, but
+the node itself never runs the network at scale 1.0, so that one is a hint, not the proof.
 
 Shape: (B, 24, T, H, W) -> (B, 24, T, 2H, 2W); only height and width grow.
 
