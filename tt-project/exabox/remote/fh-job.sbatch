@@ -46,6 +46,7 @@ if [ "$FH_MODE" = build ]; then
     W=$F/trees/$t; [ -f $F/trees/.$t.want ] || { log "tree $t was never synced"; exit 3; }
     cp $F/trees/.$t.want $J/want-$t; left=$((END - $(date +%s) - 90)); [ $left -ge 60 ] || { log "no time left for tree $t"; exit 20; }
     log "build tree $t ($(sed -n 1p $J/want-$t)), up to $left s"
+    [ ! -e $W/build_Release/.fh-shared ] || { echo "[fh-job] $t: removing the copied build ($(cat $W/build_Release/.fh-shared)) before a real one"; rm -rf $W/build_Release $W/build $W/runtime $W/tt_metal/llrt/hal/generated $W/tt_metal/pre-compiled $W/ttnn/ttnn/_ttnn.so; }
     ( cd $W && CCACHE_BASEDIR=$W timeout --foreground -k 10 $left nice -n 5 bash build_metal.sh --release --enable-ccache --cpm-source-cache $F/cpm-cache ) > $J/build-$t.log 2>&1
     rc=$?; [ $rc != 124 ] || { log "build of $t ran out of time (progress kept: ninja and ccache)"; tail -3 $J/build-$t.log; exit 75; }
     [ $rc = 0 ] || { log "build of $t failed rc=$rc:"; grep -m5 -nE 'error|Error|FAILED' $J/build-$t.log; tail -20 $J/build-$t.log; exit 20; }

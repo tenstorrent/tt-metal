@@ -78,13 +78,13 @@ esac
 
 W=$(readlink -f "$1") || die "no worktree $1"; shift
 git -C "$W" rev-parse HEAD > /dev/null 2>&1 || die "$W is not a git worktree"
-JOB=; BUILD_ONLY=0; MIN=; BUILD_MIN=40; NODE=auto; W2=; WITH=(); ENVS=(); NAME=; PURPOSE=; PREWARM=0; WAIT_NODE=0; REPEAT=1
+JOB=; BUILD_ONLY=0; MIN=; BUILD_MIN=40; NODE=auto; W2=; WITH=(); ENVS=(); NAME=; PURPOSE=; PREWARM=0; WAIT_NODE=0; REPEAT=1; SHARE_BUILD=0
 if [ "${1:-}" = --build-only ]; then BUILD_ONLY=1; shift; else JOB=$(readlink -f "${1:?job script}") && [ -f "$JOB" ] || die "no job script"; shift; fi
 while [ $# -gt 0 ]; do case $1 in
   --time) if [ $BUILD_ONLY = 1 ]; then BUILD_MIN=$2; else MIN=$2; fi; shift 2;; --build-time) BUILD_MIN=$2; shift 2;;
   --node) NODE=$2; shift 2;; --tree2) W2=$(readlink -f "$2"); shift 2;; --with) [ -f "$2" ] || die "no file $2"; WITH+=("$(readlink -f "$2")"); shift 2;;
   --env) case $2 in [A-Za-z_]*=*) ENVS+=("$2");; *) die "--env takes K=V";; esac; shift 2;; --name) NAME=$2; shift 2;;
-  --purpose) PURPOSE=$2; shift 2;; --prewarm) PREWARM=1; shift;; --wait-node) WAIT_NODE=$2; shift 2;; --repeat) REPEAT=$2; shift 2;; *) die "unknown option $1";; esac; done
+  --purpose) PURPOSE=$2; shift 2;; --prewarm) PREWARM=1; shift;; --share-build) SHARE_BUILD=1; shift;; --wait-node) WAIT_NODE=$2; shift 2;; --repeat) REPEAT=$2; shift 2;; *) die "unknown option $1";; esac; done
 MIN=${MIN:-10}
 for m in "$MIN" "$BUILD_MIN"; do case $m in ''|*[!0-9]*|20) die "times are whole minutes, and never 20";; esac; done
 [ "$MIN" -ge 1 ] && [ "$MIN" -le 10 ] || die "a device job gets at most 10 min (--time $MIN): split the run into jobs"
@@ -123,7 +123,7 @@ sync_tree() {  # <local worktree> <remote tree name>: bundle (only what the remo
   $SSH "bash $F/bin/fh-sync.sh $name $sha $bundle $patch" || die "$name: sync on exabox failed"
 }
 sync_tree "$W" $T1; [ -z "$W2" ] || sync_tree "$W2" $T2
-{ printf 'TREES=%q\nNODE=%q\nMIN=%q\nBUILD_MIN=%q\nNAME=%q\nPURPOSE=%q\nBUILD_ONLY=%q\nPREWARM=%q\nWAIT_NODE=%q\nREPEAT=%q\n' "$T1${T2:+,$T2}" "$NODE" "$MIN" "$BUILD_MIN" "$NAME" "$PURPOSE" "$BUILD_ONLY" "$PREWARM" "$WAIT_NODE" "$REPEAT"; } > $TMP/run.env
+{ printf 'TREES=%q\nNODE=%q\nMIN=%q\nBUILD_MIN=%q\nNAME=%q\nPURPOSE=%q\nBUILD_ONLY=%q\nPREWARM=%q\nWAIT_NODE=%q\nREPEAT=%q\nSHARE_BUILD=%q\n' "$T1${T2:+,$T2}" "$NODE" "$MIN" "$BUILD_MIN" "$NAME" "$PURPOSE" "$BUILD_ONLY" "$PREWARM" "$WAIT_NODE" "$REPEAT" "$SHARE_BUILD"; } > $TMP/run.env
 : > $TMP/job.env; for e in "${ENVS[@]}"; do printf '%s=%q\n' "${e%%=*}" "${e#*=}" >> $TMP/job.env; done
 [ $BUILD_ONLY = 1 ] || cp "$JOB" $TMP/job.sh
 for f in "${WITH[@]}"; do cp "$f" $TMP/; done

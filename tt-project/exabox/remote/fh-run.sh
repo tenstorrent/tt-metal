@@ -5,7 +5,7 @@
 # this driver adopts the job already submitted instead of submitting a second one.
 # Every job is queued with sbatch as soon as its step is reached: Slurm decides when it starts, and this driver
 # only waits for it to end. There is no idle-time condition (user msg #1027).
-# Reads <run dir>/run.env (TREES NODE MIN BUILD_MIN NAME PURPOSE BUILD_ONLY PREWARM WAIT_NODE REPEAT); writes
+# Reads <run dir>/run.env (TREES NODE MIN BUILD_MIN NAME PURPOSE BUILD_ONLY PREWARM WAIT_NODE REPEAT SHARE_BUILD); writes
 # run.log and, at its end, run.rc ("RUN_RC=<rc> <UTC> <what>"). rc: 0 ok, 1 job failed, 11 submit refused,
 # 143 stopped, else chainlib's.
 # While a job of this run is pending, a watcher cancels it when its node stops taking jobs (drained by the
@@ -18,7 +18,7 @@
 set -o pipefail
 B=$(dirname "$(readlink -f "$0")"); . $B/fh-lib.sh; . $B/chainlib.sh
 R=$(readlink -f "${1:?fh-run.sh <run dir>}"); . $R/run.env || exit 5
-: "${WAIT_NODE:=0}" "${REPEAT:=1}"
+: "${WAIT_NODE:=0}" "${REPEAT:=1}" "${SHARE_BUILD:=0}"
 exec 9>$R/.driver.lock; flock -n 9 || { echo "[fh-run] another driver holds $R"; exit 0; }
 echo $$ > $R/driver.pid; rm -f $R/run.rc
 CHAIN_STATE=$R/chain.state CHAIN_BACKEND=slurm CHAIN_SSH= CHAIN_LOG=$R/run.log CHAIN_POLL=15 CHAIN_SUBMIT_TRIES=1
@@ -52,10 +52,35 @@ watch_pending() {  # background: cancel our own pending job when its node no lon
 say() { echo "[fh-run $(date -u +%T)] $*" | tee -a $R/run.log; }
 node_of() { sacct -n -X -P -j "$1" -o NodeList 2>/dev/null | head -1; }
 DRV=$$; ( exec 9>&-; watch_pending ) & WPID=$!
-IFS=, read -ra T <<<"$TREES"; need=0
-for t in "${T[@]}"; do
-  cmp -s <(grep build_key $F/trees/.$t.want 2>/dev/null) <(grep build_key $F/trees/.$t.built 2>/dev/null) || { need=1; say "tree $t needs a build"; }
-done
+IFS=, read -ra T <<<"$TREES"
+tree_key() { sed -n 's/^build_key=//p' $F/trees/.$1.$2 2>/dev/null; }
+same_key_build() {  # <tree>: a queued or running build job of ours whose tree has the same build key (its job id)
+  local k id name trees x; k=$(tree_key $1 want); [ -n "$k" ] || return 0
+  fh_slurm squeue -h -u $USER -o '%i %j %k' | while read -r id name trees; do
+    case $name in *-build) ;; *) continue;; esac
+    for x in $(tr , ' ' <<<"${trees#trees=}"); do [ "$(tree_key $x want)" != "$k" ] || { echo $id; break; }; done
+  done | head -1
+}
+needs_build() {  # sets need. SHARE_BUILD=1 (submit.sh --share-build): a tree takes the build of a built tree with its build key
+  local t; need=0
+  for t in "${T[@]}"; do
+    cmp -s <(grep build_key $F/trees/.$t.want 2>/dev/null) <(grep build_key $F/trees/.$t.built 2>/dev/null) && continue
+    if [ "$SHARE_BUILD" = 1 ] && $B/fh-share-build.sh $t >> $R/run.log 2>&1; then say "tree $t took the build of a tree with the same build key: no build job"; continue; fi
+    need=1; say "tree $t needs a build"
+  done
+}
+needs_build
+if [ "$SHARE_BUILD" = 1 ] && [ "$need" = 1 ] && ! grep -q "^build	" $CHAIN_STATE 2>/dev/null; then
+  # never two builds of one build key: while another run's build job for it is queued or running, wait and take its build
+  w=0
+  while [ $w -lt 120 ]; do
+    other=; for t in "${T[@]}"; do other=$(same_key_build $t); [ -z "$other" ] || break; done
+    [ -n "$other" ] || break
+    [ $w != 0 ] || say "build job $other of ours builds the same build key: waiting for it instead of a second build"
+    w=$((w + 1)); sleep 30
+  done
+  [ $w = 0 ] || needs_build
+fi
 if [ "$need" = 1 ] || [ "$BUILD_ONLY" = 1 ] || grep -q "^build	" $CHAIN_STATE 2>/dev/null; then
   WHAT=build
   bi=1; bto=0
