@@ -64,3 +64,13 @@ If `dispatch.sh` woke the task instead: its output names the refused dispatch an
 accepted. Never re-send an accepted one; at most 3 CI runs in all; never Tier 1 without `model`.
 
 The PR stays a draft: no `gh pr ready`, no reviewers, no merge, no device job, no speed measurement.
+
+## Run 3216 (2026-11-27 15:25 PST): CI results on head 80b3cbcb1f3e
+
+- PR read back 15:30 PST: title and description match t797's files, draft, MERGEABLE, no comments or reviews. Nothing posted.
+- PR Gate (dispatch) 46053028967: success.
+- Tier 1 `model=minimax-h3` 46053043562: failure. Failed job 140692660502 "Minimax H3 Memory Test [wh_llmbox]"; "TT-DiT MiniMax-H3 component unit tests [bh_sc1]" passed.
+- Tier 1 `model=dit-common` 46053057874: failure. Failed jobs 140692845813 "[bh_quietbox_2]" and 140692845866 "[wh_n150]" of "TT-DiT common unit tests".
+- Main's latest scheduled run of the same workflow: 46060941920 (698a59b165, 12:03 PST), failure; before it 45937701396 and 45888162390, both failure.
+- All 3 allowed CI runs are used. Never dispatch again; a rerun is allowed only after a fix of ours.
+- Left: read the 3 failed job logs and main's failed jobs, decide ours vs main's, ack upstream note 71cf256f840c452d.
