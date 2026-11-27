@@ -261,8 +261,9 @@ def _ops(monkeypatch, path, n):
         return tt.ops + 2 * n  # + VerifyPass.token_rows' slice is counted; + the snapshot clone and output concat
     owned = []
     rows = verify_attention_rows(steps, owned, MAX_SEQ)
-    tt.ops = 0  # the rows inputs: once per pass for all attention layers
+    tt.ops, tt.counts = 0, {}  # the rows inputs: once per pass for all attention layers
     new.forward_verify_slots(x, rows)
+    _ops.last_counts = dict(tt.counts)
     return tt.ops
 
 
@@ -278,10 +279,15 @@ def test_op_count_per_extra_input(monkeypatch):
     per_input_delta, rows_delta = per_input[1] - per_input[0], rows[1] - rows[0]
     assert per_input[2] - per_input[0] == 3 * per_input_delta
     assert rows_delta == 3, rows
-    # n = 5 = k + 1 fills every ahead slot: the slot write needs no slice of the slots past the pass (its values still
-    # go in with one dim-0 concat, as at every n > 2).
-    assert rows[2] - rows[0] == 3 * rows_delta - 1, rows
+    # n = 5 = k + 1 fills every ahead slot: the slot write is one slice of the stacked sums straight into the slots (no
+    # slice of the slots past the pass, no concat and copy).
+    assert rows[2] - rows[0] == 3 * rows_delta - 2, rows
     assert per_input_delta > 5 * rows_delta, (per_input, rows)
+    # No op of the rows path runs through ttnn's row-major fallbacks (a TILE slice at a row inside a tile, a concat or
+    # an all_gather on a padded tile dim): the key rows and sums are on dim 0, the gather is row-major. Until
+    # 2026-11-27 they were (74, 80, 91) ops at these n.
+    assert rows == [65, 68, 72], rows
+    assert not {"slice_rm_path", "concat_rm_path", "all_gather_composite"} & set(_ops.last_counts), _ops.last_counts
 
 
 @pytest.mark.parametrize("k", [1, 3, 4])

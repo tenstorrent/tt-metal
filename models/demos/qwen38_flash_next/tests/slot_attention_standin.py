@@ -41,10 +41,13 @@ U32 = 0xFFFFFFFF
 
 
 class Dist:
-    """A tensor on the COLS chips of one mesh row: data [COLS, *shape]; .shape is the per-chip shape (as ttnn's)."""
+    """A tensor on the COLS chips of one mesh row: data [COLS, *shape]; .shape is the per-chip shape (as ttnn's);
+    layout: "tile" (default) or "rm" (to_layout sets it; reshape, slice, concat, gathers keep it), for the layout
+    fallbacks TorchTT counts."""
 
-    def __init__(self, data):
+    def __init__(self, data, layout="tile"):
         self.data = data
+        self.layout = layout
 
     @property
     def shape(self):
@@ -188,7 +191,18 @@ class TorchTT:
     # ---- data movement
     def to_layout(self, x, layout, **_):
         self._op("to_layout", x)
-        return Dist(x.data.clone())
+        return Dist(x.data.clone(), layout)
+
+    def _padded(self, x, dim):
+        """Whether dim of the TILE tensor x is one of its tile dims and not whole tiles (ttnn then goes row-major)."""
+        rank = len(x.shape)
+        dim = dim if dim >= 0 else rank + dim
+        return x.layout == "tile" and dim >= rank - 2 and x.shape[dim] % self.TILE_SIZE != 0
+
+    def _fallback(self, name, count):
+        """The data-movement ops ttnn adds around an op it runs row-major (untilize, tilize), counted as device ops."""
+        for _ in range(count):
+            self._op(name)
 
     def to_memory_config(self, x, memory_config, **_):
         """A move to another memory: a new tensor (the stand-in does not track where a tensor is)."""
@@ -197,17 +211,28 @@ class TorchTT:
 
     @staticmethod
     def reshape(x, shape, **_):
-        return Dist(x.data.reshape(COLS, *shape))
+        return Dist(x.data.reshape(COLS, *shape), getattr(x, "layout", "tile"))
 
-    def slice(self, x, start, end, **_):
-        if tuple(start) == (0,) * len(start) and tuple(end) == x.shape:  # the device returns the tensor itself
+    def slice(self, x, start, end, output_tensor=None, **_):
+        whole = tuple(start) == (0,) * len(start) and tuple(end) == x.shape
+        if whole and output_tensor is None:  # the device returns the tensor itself
             return x
         self._op("slice", x)
-        return Dist(x.data[(slice(None),) + tuple(slice(s, e) for s, e in zip(start, end))].clone())
+        rank = len(x.shape)
+        if x.layout == "tile" and any(start[d] % self.TILE_SIZE for d in (rank - 2, rank - 1)):
+            self._fallback("slice_rm_path", 2)  # ttnn.slice: untilize the input, slice, tilize the result
+        part = x.data[(slice(None),) + tuple(slice(s, e) for s, e in zip(start, end))].clone()
+        if output_tensor is None:
+            return Dist(part, x.layout)
+        assert part.shape == output_tensor.data.shape, f"slice {tuple(part.shape)} into {output_tensor.shape}"
+        output_tensor.data.copy_(part)  # straight into the caller's buffer, which it returns
+        return output_tensor
 
     def concat(self, parts, dim, **_):
         self._op("concat", *parts)
-        return Dist(torch.cat([p.data for p in parts], dim=_d(dim)))
+        if any(self._padded(p, dim) for p in parts):  # ttnn.concat: untilize every part, concat, tilize
+            self._fallback("concat_rm_path", len(parts) + 1)
+        return Dist(torch.cat([p.data for p in parts], dim=_d(dim)), parts[0].layout)
 
     def transpose(self, x, a, b, **_):
         self._op("transpose", x)
@@ -230,12 +255,14 @@ class TorchTT:
         self._op("mesh_partition", x)
         assert torch.equal(x.data, x.data[:1].expand_as(x.data)), "mesh_partition of a tensor not replicated"
         parts = x.data[0].chunk(COLS, dim=dim)
-        return Dist(torch.stack([p.clone() for p in parts]))
+        return Dist(torch.stack([p.clone() for p in parts]), x.layout)
 
     def all_gather(self, x, dim, cluster_axis, **_):
         self._op("all_gather", x)
+        if self._padded(x, dim):  # ttnn's composite all_gather: all_broadcast, then a concat of the COLS parts
+            self._fallback("all_gather_composite", COLS + 2)
         whole = torch.cat(list(x.data), dim=dim)
-        return Dist(whole[None].expand(COLS, *whole.shape).clone())
+        return Dist(whole[None].expand(COLS, *whole.shape).clone(), x.layout)
 
     # ---- caches and selection
     def paged_update_cache(self, cache, row, update_idxs_tensor, share_cache=None):

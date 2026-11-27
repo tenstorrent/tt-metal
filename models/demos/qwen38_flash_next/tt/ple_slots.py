@@ -158,15 +158,20 @@ def row_slot_start(ops, live, ahead, sel, slots, masks=None):
     return start
 
 
-def row_slot_write(ops, values, live, ahead):
+def row_slot_write(ops, values, live, ahead, stacked=None):
     """values: the pass's value after inputs 0 .. n - 1 (each [1, 1, 1, D]; the caller keeps them) -> value 0 into live,
-    values 1 .. n - 1 into ahead's first slots (slots past them keep stale values no sel reaches), in place."""
+    values 1 .. n - 1 into ahead's first slots (slots past them keep stale values no sel reaches), in place. stacked:
+    the same values as one [n, 1, 1, D] (the caller keeps it), or None: with it, a pass that fills every ahead slot
+    writes them with one slice straight into ahead's buffer (not a concat and a copy)."""
     ops.copy(values[0], live)
     n = len(values)
     if n == 1:
         return
     A, D = ahead.shape[0], ahead.shape[-1]
     assert n - 1 <= A, f"{n - 1} ahead values, {A} ahead slots"
+    if stacked is not None and n - 1 == A:
+        ops.slice(stacked, (1, 0, 0, 0), (n, 1, 1, D), output_tensor=ahead)  # the result is ahead itself
+        return
     parts = list(values[1:])
     rest = None
     if n - 1 < A:  # a shorter pass than the slots: the slots past its inputs stay as they are

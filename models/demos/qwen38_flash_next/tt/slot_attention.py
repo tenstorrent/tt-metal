@@ -285,6 +285,25 @@ def verify_store_rows(store_indices, owned):
     return rows
 
 
+def rows_to_dim0(x):
+    """[1, 1, n, D] TILE (n rows in one tile) -> [n, 1, 1, D] TILE (one tile each): untilize, reshape (a view of the
+    row-major rows), tilize. The same values."""
+    n, D = x.shape[-2], x.shape[-1]
+    rm = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT)
+    out = ttnn.to_layout(ttnn.reshape(rm, (n, 1, 1, D)), ttnn.TILE_LAYOUT)
+    ttnn.deallocate(rm)
+    return out
+
+
+def rows_to_dim2(x):
+    """rows_to_dim0's inverse: [n, 1, 1, D] TILE -> [1, 1, n, D] TILE."""
+    n, D = x.shape[0], x.shape[-1]
+    rm = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT)
+    out = ttnn.to_layout(ttnn.reshape(rm, (1, 1, n, D)), ttnn.TILE_LAYOUT)
+    ttnn.deallocate(rm)
+    return out
+
+
 def _shares_buffer(a, b):
     """Whether a is a view of b's buffer (freed with b); a tensor without buffer addresses (the host stand-in) is."""
     address = getattr(a, "buffer_address", None)
@@ -802,26 +821,36 @@ class SlotQSAIndexer(Qwen38QSAIndexer):
         """
         n = k.shape[-2]
         qsa = rows.qsa
+        D = k.shape[-1]
         start = self._start_sum(getattr(rows, "start_masks", None))
         k32 = ttnn.typecast(k, ttnn.float32)
         ttnn.deallocate(k)
         k_taken = ttnn.multiply(k32, qsa.hold)  # [1, 1, n, D] x [1, 1, n, 1]: zero where the chip takes no input
         ttnn.deallocate(k32)
+        # The n key rows on dim 0 ([n, 1, 1, D], one tile each): row t is then a tile-native slice. On dim 2 they share
+        # one tile, and ttnn cuts a row at a non-tile offset row-major (untilize, slice, tilize) every time.
+        k_rows = k_taken if n == 1 else rows_to_dim0(k_taken)
+        if k_rows is not k_taken:
+            ttnn.deallocate(k_taken)
         sums, s = [start], start
         for t in range(n):
-            k_t = k_taken if n == 1 else ttnn.slice(k_taken, (0, 0, t, 0), (1, 1, t + 1, k_taken.shape[-1]))
+            k_t = k_rows if n == 1 else ttnn.slice(k_rows, (t, 0, 0, 0), (t + 1, 1, 1, D))
             kept = ttnn.multiply(s, rows.keeps[t])
             s = ttnn.add(kept, k_t)
             ttnn.deallocate(kept)
-            if k_t is not k_taken:
+            if k_t is not k_rows:
                 ttnn.deallocate(k_t)
             sums.append(s)
-        ttnn.deallocate(k_taken)
-        after = sums[1] if n == 1 else ttnn.concat(sums[1:], dim=2)  # [1, 1, n, D]: the sum after each input
+        ttnn.deallocate(k_rows)
+        # The sum after each input: stacked on dim 0 (tile-native concat) for the slots, on dim 2 for the block store.
+        stacked = None if n == 1 else ttnn.concat(sums[1:], dim=0)  # [n, 1, 1, D]
+        after = sums[1] if n == 1 else rows_to_dim2(stacked)  # [1, 1, n, D]
         self._store_blocks(after, qsa.store_cos, qsa.store_sin, rows.store_indices, rows.store_rows)
         if after is not sums[1]:
             ttnn.deallocate(after)
-        row_slot_write(ttnn, sums[1:], self._acc, self._acc_ahead)
+        row_slot_write(ttnn, sums[1:], self._acc, self._acc_ahead, stacked=stacked)
+        if stacked is not None:
+            ttnn.deallocate(stacked)
         for t in sums:  # the start sum and the sums after each input
             ttnn.deallocate(t)
         return self._index_rows(q_raw, qsa)
@@ -1419,18 +1448,19 @@ class Qwen38SlotAttention(AttentionOpsMixin, TPAttention):
 
     def _gather_verify_rows(self, y, n):
         """Each chip's n output rows [1, 1, n, dim] -> the row's [1, 1, n * cols, dim] token-major (input t's rows in
-        user order), on every chip of the row: _gather_row of each input, in one gather over [1, n, 1, dim]."""
+        user order), on every chip of the row: _gather_row of each input, in one gather over [1, n, 1, dim].
+
+        The gather runs row-major: a ROW_MAJOR row is one page, so [1, n, 1, dim] is a view of the untilized rows and
+        the gather on dim 2 is ttnn's native all_gather. Tiled, that dim is one row of a 32-row tile and ttnn takes its
+        "composite all_gather: tile padding" path (all_broadcast + concat), and the rows had to be tilized for it and
+        untilized after: 3 data-movement ops instead of 6, the same rows."""
         dim = y.shape[-1]
         rm = ttnn.to_layout(y, ttnn.ROW_MAJOR_LAYOUT)
-        per_input = ttnn.to_layout(ttnn.reshape(rm, (1, n, 1, dim)), ttnn.TILE_LAYOUT)
+        gathered = self._gather_row(ttnn.reshape(rm, (1, n, 1, dim)))  # [1, n, cols, dim] row-major
         ttnn.deallocate(rm)
-        gathered = self._gather_row(per_input)  # [1, n, cols, dim]
-        ttnn.deallocate(per_input)
         cols = gathered.shape[-2]
-        rows_rm = ttnn.to_layout(gathered, ttnn.ROW_MAJOR_LAYOUT)
+        out = ttnn.to_layout(ttnn.reshape(gathered, (1, 1, n * cols, dim)), ttnn.TILE_LAYOUT)
         ttnn.deallocate(gathered)
-        out = ttnn.to_layout(ttnn.reshape(rows_rm, (1, 1, n * cols, dim)), ttnn.TILE_LAYOUT)
-        ttnn.deallocate(rows_rm)
         return out
 
     def _attend_groups(self, q, indices):
