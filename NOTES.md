@@ -1,6 +1,50 @@
 # t769 notes (10Eros-Max non-attention matmuls; batch member #774 below)
 
-## State 2026-11-27 10:37 PST (#858, run 3190): fix of review #852, fl2v chain running, read this first
+## State 2026-11-27 15:27 PST (#858, run 3214): fl2v round 1 read, 6 s repeat pair running, read this first
+
+Finding 1 is done (section below). Finding 2, round 1: blx04 broker jobs 856 (defaults, 10 s), 858 (off switches,
+10 s), 861 (defaults, 6 s), 863 (off, 6 s), all exit 0, no crash (`tt-project/t858/f858.results`).
+
+| clip | arm | ms/step | e2e s | denoising s | VAE decode s | of it host `blend` s |
+|---|---|---|---|---|---|---|
+| 10 s (243 frames) | off | 2233 | 20.27 | 17.96 | 1.60 | 0.32 |
+| 10 s | defaults | 1907 | 18.57 | 15.33 | 2.38 | 1.10 |
+| 6 s (158 frames) | off | 1168 | 11.08 | 9.46 | 1.00 | 0.21 |
+| 6 s | defaults | 1102 | 11.51 | 8.91 | 1.96 | 1.17 |
+
+- Steps: defaults faster at both lengths (10 s: 326 ms/step, 6 s: 66 ms/step). e2e: 10 s 1.70 s faster; 6 s
+  0.43 s slower, all of it in the VAE decode's host `blend` row (clip assembly on the host; the change has no
+  decode code). The blend ran 0.06 to 3.62 s over the eight clips of the four jobs (cold clips: defaults 3.62 and
+  2.14, off 3.51 and 0.06) with the decode's device time equal (6 s cold: 1.33 against 1.35 s). #769's job with one
+  group of settings (`out_balanced_f243`, nine clips in a row) has VAE stage times from 1.44 to 2.92 s. #851's
+  README names the cause: the blend stalls on new memory pages when blx04's host is busy.
+- Clips: `/home/smarton/fasth3/data/t769/out_fl2v{def,off}_f{243,158}/fl2v_ex1_s0.mp4`.
+- Look (`/home/smarton/fasth3/data/t769/fl2v858/strip_f<n>.png`, `ends_f<n>.png`, `mid_f<n>.png`; look858.py, root
+  commit 33725b9c901): at both lengths the default clip's first and last frames follow the given images (first
+  29.4 and 29.5 dB, last 31.9 and 32.4 dB; off 29.2/29.9 and 32.0/32.5). No tile seams, bands or blocks in the
+  quarter, middle and three-quarter frames at full size. Both arms show white panels with bags, the car, the owl
+  and the logo beside the scene in the middle of the clip: the fl2v prompt of ex1 describes a reference sheet, and
+  the off clip has the panels too, so they are not from the change. The two arms differ in content (mean 15.1 and
+  16.8 dB between them), as two runs of a generative model with different arithmetic do; neither looks worse.
+- Remaining gap to NVIDIA's 3.7 s for the 10 s clip (msg #990): 18.57 s with the defaults, about 14.9 s to go.
+
+Repeat pair (why: "not slower" at 6 s rests on one pair whose e2e went the wrong way for a reason outside the
+change, and in both pairs the defaults job ran first): plan `tt-project/t858/g858.plan` (root commit 33725b9c901),
+off first, then defaults, 158 frames, set `speed` (ex1, seeds 0-2, t2v and fl2v, no mp4), launched 15:27 PST as
+`ttp detach chain858g` from run 3214. State and results: `tt-project/t858/g858.{state,log,results,done}`. Outputs:
+`/home/smarton/fasth3/data/t769/out_rep6{off,def}_f158/`.
+
+Next (the wake after chain858g ends):
+1. `cat tt-project/t858/g858.results tt-project/t858/g858.done`. A failed job: last 20 log lines and first error line.
+2. `python tt-project/t769/sum769.py rep6off rep6def`; per clip `sections` in `gen_*.json`, and the `blend` rows in
+   each `run.log`. Judge on the three fl2v clips per arm: ms/step, e2e, and e2e without the VAE stage.
+3. Pass (defaults not slower in the steps, and the e2e gap follows the host blend, not the arm): write it here, run
+   `ttp checks`, build the follow-ups with `python -I tt-project/t858/followups858.py "fl2v checked on blx04 jobs
+   856, 858, 861, 863 and <repeat ids>: <one line>"`, hand off done with `no_push`. Fail (defaults slower in e2e again
+   with a fast blend in the off job only): hand back with the numbers and the pick between sweeping the pins at 9728
+   and 6592 rows and keeping fl2v on today's settings; do not widen the work.
+
+## State 2026-11-27 10:37 PST (#858, run 3190): fix of review #852, first fl2v chain launched
 
 Task #858 fixes review #852's two findings on this branch. It does not push: #859 re-reviews first.
 
