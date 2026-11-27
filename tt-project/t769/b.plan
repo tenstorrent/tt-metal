@@ -1,0 +1,5 @@
+# stage 1 (balanced pins of b113066194dd) and the two LoFi families on top of it; base arms are in a.plan
+bal10 bb1130 arm balanced 243 quality balanced hifi2 hifi2
+ffup10 bb1130 arm ffup 243 speed balanced lofi hifi2
+qkv10 bb1130 arm qkv 243 speed balanced hifi2 lofi
+bal6 bb1130 arm balanced 158 speed balanced hifi2 hifi2

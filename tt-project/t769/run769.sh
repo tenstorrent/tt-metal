@@ -63,7 +63,8 @@ mkdir -p $OUT/home $R/tmp $TT_METAL_CACHE; cd $OUT || exit 3
 ID="$SNAP $MODE $* agmm=${MINIMAX_H3_AGMM_MODE:-} ffup=${MINIMAX_H3_FF_UP_MM_FIDELITY:-} qkv=${MINIMAX_H3_QKV_MM_FIDELITY:-}"
 [ "$MODE" != arm ] || ID="$SNAP arm $NAME $FRAMES agmm=$MINIMAX_H3_AGMM_MODE ffup=$MINIMAX_H3_FF_UP_MM_FIDELITY qkv=$MINIMAX_H3_QKV_MM_FIDELITY"
 ID="$ID${MINIMAX_H3_MM_HIFI2_EDGE_BLOCKS:+ edges=$MINIMAX_H3_MM_HIFI2_EDGE_BLOCKS}"
-if [ -e ARM ]; then [ "$(cat ARM)" = "$ID" ] || { echo "[t769] $OUT holds '$(cat ARM)', this job is '$ID'"; exit 3; }; else echo "$ID" > ARM; fi
+IDF=ARM; [ "$MODE" != sweep ] || IDF=ARM_$1  # the sweeps of one snapshot share a folder, one file per row count
+if [ -e $IDF ]; then [ "$(cat $IDF)" = "$ID" ] || { echo "[t769] $OUT holds '$(cat $IDF)', this job is '$ID'"; exit 3; }; else echo "$ID" > $IDF; fi
 [ ! -e $DONE ] || { echo "[t769] $OUT/$DONE exists: nothing to do"; echo "T769_EXIT=0"; exit 0; }
 export HOME=$OUT/home T769_OUT=$OUT T769_END=$((END - 45))
 got=$(python -c 'import models.tt_dit.models.transformers.minimax_h3.agmm_config as a; print(a.__file__)' 2>&1 | tail -1)
