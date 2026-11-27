@@ -1,0 +1,163 @@
+== /home/smarton/fasth3/data/exabox/t789-a158-1127T112415/out/f158_dense/results.jsonl: 84 gens, 158 frames, env {}, node ['bh-glx-120-a07u08'], jobs ['240595', '240650', '240727', '240828', '240903']
+-- warm-up gens in order: kind forwards k wall_s job cache_misses, step durations
+   cold  f4 k0   216.77 job 240595 {'encoder': 32, 'denoising': 87, 'audio': 209, 'vae': 88} [50.1, 1.13, 1.14, 1.13]
+   cold  f4 k0   117.32 job 240650 {'encoder': 32, 'denoising': 87, 'audio': 209, 'vae': 88} [40.28, 1.12, 1.14, 1.13]
+   warm  f4 k0     5.88 job 240650 {'encoder': 0, 'denoising': 0, 'audio': 0, 'vae': 0} [1.24, 1.14, 1.16, 1.14]
+   warm  f4 k0     5.92 job 240650 {'encoder': 0, 'denoising': 0, 'audio': 0, 'vae': 0} [1.24, 1.15, 1.17, 1.15]
+   warm  f4 k3    28.15 job 240650 {'encoder': 0, 'denoising': 19, 'audio': 0, 'vae': 0} [24.22, 0.29, 0.3, 2.15]
+   warm  f4 k3     3.54 job 240650 {'encoder': 0, 'denoising': 0, 'audio': 0, 'vae': 0} [0.48, 0.3, 0.31, 1.28]
+   warm  f4 k3     3.53 job 240650 {'encoder': 0, 'denoising': 0, 'audio': 0, 'vae': 0} [0.46, 0.3, 0.31, 1.28]
+   warm  f4 k0     5.88 job 240650 {'encoder': 0, 'denoising': 0, 'audio': 0, 'vae': 0} [1.25, 1.15, 1.15, 1.15]
+   cold  f4 k0   199.06 job 240727 {'encoder': 32, 'denoising': 87, 'audio': 209, 'vae': 88} [85.72, 1.14, 1.14, 1.15]
+   cold  f4 k0   185.32 job 240828 {'encoder': 32, 'denoising': 87, 'audio': 209, 'vae': 88} [72.68, 1.14, 1.14, 1.14]
+   warm  f4 k0     5.87 job 240828 {'encoder': 0, 'denoising': 0, 'audio': 0, 'vae': 0} [1.24, 1.14, 1.15, 1.15]
+   warm  f4 k0     5.87 job 240828 {'encoder': 0, 'denoising': 0, 'audio': 0, 'vae': 0} [1.24, 1.15, 1.15, 1.15]
+   warm  f4 k3    20.47 job 240828 {'encoder': 0, 'denoising': 19, 'audio': 0, 'vae': 0} [16.51, 0.29, 0.3, 2.15]
+   warm  f4 k3     3.54 job 240828 {'encoder': 0, 'denoising': 0, 'audio': 0, 'vae': 0} [0.46, 0.31, 0.31, 1.29]
+   warm  f4 k3     3.55 job 240828 {'encoder': 0, 'denoising': 0, 'audio': 0, 'vae': 0} [0.44, 0.31, 0.31, 1.32]
+   warm  f4 k0     5.87 job 240828 {'encoder': 0, 'denoising': 0, 'audio': 0, 'vae': 0} [1.25, 1.15, 1.15, 1.16]
+   warm  f4 k1@2/3    60.42 job 240828 {'encoder': 0, 'denoising': 19, 'audio': 0, 'vae': 0} [55.65, 1.3, 1.15, 1.15]
+   cold  f4 k0   191.64 job 240903 {'encoder': 32, 'denoising': 87, 'audio': 209, 'vae': 88} [87.56, 1.13, 1.15, 1.14]
+   warm  f4 k0     5.85 job 240903 {'encoder': 0, 'denoising': 0, 'audio': 0, 'vae': 0} [1.24, 1.15, 1.15, 1.13]
+   warm  f4 k0     5.87 job 240903 {'encoder': 0, 'denoising': 0, 'audio': 0, 'vae': 0} [1.24, 1.16, 1.15, 1.14]
+   warm  f4 k1@2/3    10.27 job 240903 {'encoder': 0, 'denoising': 20, 'audio': 0, 'vae': 0} [4.59, 2.2, 1.15, 1.14]
+   warm  f4 k1@2/3     5.31 job 240903 {'encoder': 0, 'denoising': 0, 'audio': 0, 'vae': 0} [0.55, 1.29, 1.16, 1.15]
+   warm  f4 k1@2/3     5.34 job 240903 {'encoder': 0, 'denoising': 0, 'audio': 0, 'vae': 0} [0.55, 1.29, 1.16, 1.16]
+   ref   f8 k0    11.42 job 240903 {'encoder': 0, 'denoising': 0, 'audio': 0, 'vae': 0} [2.14, 1.15, 1.15, 1.15, 1.15, 1.16, 1.16, 1.16]
+   ref   f4 k0     6.54 job 240903 {'encoder': 0, 'denoising': 0, 'audio': 0, 'vae': 0} [1.9, 1.16, 1.16, 1.15]
+-- f4 k0: n=5 seeds [0, 1, 2, 3, 4] jobs ['240828']
+   wall median 6.968 s (min 6.285, max 7.208); sections {'audio': 0.047, 'denoising': 5.806, 'encoder': 0.203, 'vae': 0.889}
+   step durations (median; step 0 starts with the denoising section): [2.318, 1.157, 1.154, 1.156] sum 5.785
+   export median 0.21 s (not in wall)
+   log s2: packed sequence 47935 -> bucket 48896, 6112 rows/device, 0 condition rows
+   log s2: denoise breakdown: preamble 0.1s (rope 0.0s) | first step 1.1s | steady 3.5s over 3 steps (1156 ms/step)
+   log s2: VAE decode profile: 0.89 s over 8 waves / 252 units (32 devices, 31.5 units/wave)
+   log s2: program cache misses: {'encoder': 0, 'denoising': 0, 'audio': 0, 'vae': 0}
+-- f4 k1: n=5 seeds [0, 1, 2, 3, 4] jobs ['240828']
+   wall median 6.983 s (min 6.634, max 7.960); sections {'audio': 0.047, 'denoising': 5.801, 'encoder': 0.2, 'vae': 0.892}
+   step durations (median; step 0 starts with the denoising section): [1.62, 2.161, 1.153, 1.157] sum 6.091
+   export median 0.23 s (not in wall)
+   against k0: wall +0.015 s; sections {'audio': 0.0, 'denoising': -0.005, 'encoder': -0.003, 'vae': 0.003}; steps sum +0.306 s
+   residue (wall change minus all section changes): +0.020 s
+   log s2: packed sequence 12403 -> bucket 18944, 2368 rows/device, 0 condition rows
+   log s2: denoise breakdown: preamble 0.1s (rope 0.0s) | first step 0.3s | steady 0.0s over 1 steps (0 ms/step)
+   log s2: packed sequence 47935 -> bucket 48896, 6112 rows/device, 0 condition rows
+   log s2: denoise breakdown: preamble 0.1s (rope 0.0s) | first step 1.1s | steady 2.3s over 2 steps (1153 ms/step)
+   log s2: VAE decode profile: 0.89 s over 8 waves / 252 units (32 devices, 31.5 units/wave)
+   log s2: program cache misses: {'encoder': 0, 'denoising': 0, 'audio': 0, 'vae': 0}
+-- f4 k2: n=5 seeds [0, 1, 2, 3, 4] jobs ['240828']
+   wall median 5.686 s (min 5.004, max 6.740); sections {'audio': 0.047, 'denoising': 4.529, 'encoder': 0.204, 'vae': 0.886}
+   step durations (median; step 0 starts with the denoising section): [1.006, 0.309, 2.038, 1.156] sum 4.509
+   export median 0.224 s (not in wall)
+   against k0: wall -1.282 s; sections {'audio': 0.0, 'denoising': -1.277, 'encoder': 0.001, 'vae': -0.003}; steps sum -1.276 s
+   residue (wall change minus all section changes): -0.003 s
+   log s2: packed sequence 12403 -> bucket 18944, 2368 rows/device, 0 condition rows
+   log s2: denoise breakdown: preamble 0.1s (rope 0.0s) | first step 0.3s | steady 0.3s over 1 steps (308 ms/step)
+   log s2: packed sequence 47935 -> bucket 48896, 6112 rows/device, 0 condition rows
+   log s2: denoise breakdown: preamble 0.1s (rope 0.0s) | first step 1.1s | steady 1.2s over 1 steps (1157 ms/step)
+   log s2: VAE decode profile: 0.88 s over 8 waves / 252 units (32 devices, 31.5 units/wave)
+   log s2: program cache misses: {'encoder': 0, 'denoising': 0, 'audio': 0, 'vae': 0}
+-- f4 k2@2/3: n=4 seeds [0, 1, 2, 3] jobs ['240903']
+   wall median 4.627 s (min 4.601, max 6.572); sections {'audio': 0.047, 'denoising': 3.443, 'encoder': 0.217, 'vae': 0.889}
+   step durations (median; step 0 starts with the denoising section): [0.566, 0.408, 1.304, 1.156] sum 3.434
+   export median 0.291 s (not in wall)
+   against k0: wall -2.341 s; sections {'audio': 0.0, 'denoising': -2.363, 'encoder': 0.014, 'vae': 0.0}; steps sum -2.351 s
+   residue (wall change minus all section changes): +0.008 s
+   log s2: packed sequence 21615 -> bucket 21760, 2720 rows/device, 0 condition rows
+   log s2: denoise breakdown: preamble 0.1s (rope 0.0s) | first step 0.4s | steady 0.4s over 1 steps (407 ms/step)
+   log s2: packed sequence 47935 -> bucket 48896, 6112 rows/device, 0 condition rows
+   log s2: denoise breakdown: preamble 0.1s (rope 0.0s) | first step 1.1s | steady 1.2s over 1 steps (1154 ms/step)
+   log s2: VAE decode profile: 0.88 s over 8 waves / 252 units (32 devices, 31.5 units/wave)
+   log s2: program cache misses: {'encoder': 0, 'denoising': 0, 'audio': 0, 'vae': 0}
+-- f4 k3: n=5 seeds [0, 1, 2, 3, 4] jobs ['240828']
+   wall median 5.149 s (min 4.275, max 5.829); sections {'audio': 0.047, 'denoising': 3.995, 'encoder': 0.201, 'vae': 0.887}
+   step durations (median; step 0 starts with the denoising section): [1.215, 0.308, 0.308, 2.155] sum 3.986
+   export median 0.249 s (not in wall)
+   against k0: wall -1.819 s; sections {'audio': 0.0, 'denoising': -1.811, 'encoder': -0.002, 'vae': -0.002}; steps sum -1.799 s
+   residue (wall change minus all section changes): -0.004 s
+   log s2: packed sequence 12403 -> bucket 18944, 2368 rows/device, 0 condition rows
+   log s2: denoise breakdown: preamble 0.1s (rope 0.0s) | first step 0.3s | steady 0.6s over 2 steps (309 ms/step)
+   log s2: packed sequence 47935 -> bucket 48896, 6112 rows/device, 0 condition rows
+   log s2: denoise breakdown: preamble 0.1s (rope 0.0s) | first step 1.1s | steady 0.0s over 1 steps (0 ms/step)
+   log s2: VAE decode profile: 0.88 s over 8 waves / 252 units (32 devices, 31.5 units/wave)
+   log s2: program cache misses: {'encoder': 0, 'denoising': 0, 'audio': 0, 'vae': 0}
+-- f8 k0: n=5 seeds [0, 1, 2, 3, 4] jobs ['240650']
+   wall median 11.385 s (min 11.372, max 11.419); sections {'audio': 0.047, 'denoising': 10.216, 'encoder': 0.201, 'vae': 0.891}
+   step durations (median; step 0 starts with the denoising section): [2.121, 1.154, 1.155, 1.156, 1.155, 1.155, 1.155, 1.155] sum 10.206
+   export median 0.247 s (not in wall)
+   log s2: packed sequence 47935 -> bucket 48896, 6112 rows/device, 0 condition rows
+   log s2: denoise breakdown: preamble 0.1s (rope 0.0s) | first step 1.1s | steady 8.1s over 7 steps (1154 ms/step)
+   log s2: VAE decode profile: 0.89 s over 8 waves / 252 units (32 devices, 31.5 units/wave)
+   log s2: program cache misses: {'encoder': 0, 'denoising': 0, 'audio': 0, 'vae': 0}
+-- f8 k1: n=5 seeds [0, 1, 2, 3, 4] jobs ['240650']
+   wall median 11.613 s (min 11.543, max 11.651); sections {'audio': 0.047, 'denoising': 10.437, 'encoder': 0.208, 'vae': 0.884}
+   step durations (median; step 0 starts with the denoising section): [1.409, 2.05, 1.156, 1.155, 1.16, 1.156, 1.155, 1.156] sum 10.397
+   export median 0.247 s (not in wall)
+   against k0: wall +0.228 s; sections {'audio': 0.0, 'denoising': 0.221, 'encoder': 0.007, 'vae': -0.007}; steps sum +0.191 s
+   residue (wall change minus all section changes): +0.007 s
+   log s2: packed sequence 12403 -> bucket 18944, 2368 rows/device, 0 condition rows
+   log s2: denoise breakdown: preamble 0.1s (rope 0.0s) | first step 0.3s | steady 0.0s over 1 steps (0 ms/step)
+   log s2: packed sequence 47935 -> bucket 48896, 6112 rows/device, 0 condition rows
+   log s2: denoise breakdown: preamble 0.1s (rope 0.0s) | first step 1.2s | steady 6.9s over 6 steps (1158 ms/step)
+   log s2: VAE decode profile: 0.88 s over 8 waves / 252 units (32 devices, 31.5 units/wave)
+   log s2: program cache misses: {'encoder': 0, 'denoising': 0, 'audio': 0, 'vae': 0}
+-- f8 k2: n=5 seeds [0, 1, 2, 3, 4] jobs ['240650']
+   wall median 10.616 s (min 10.583, max 10.660); sections {'audio': 0.047, 'denoising': 9.453, 'encoder': 0.202, 'vae': 0.893}
+   step durations (median; step 0 starts with the denoising section): [1.413, 0.308, 1.928, 1.157, 1.157, 1.155, 1.156, 1.154] sum 9.428
+   export median 0.239 s (not in wall)
+   against k0: wall -0.769 s; sections {'audio': 0.0, 'denoising': -0.763, 'encoder': 0.001, 'vae': 0.002}; steps sum -0.778 s
+   residue (wall change minus all section changes): -0.009 s
+   log s2: packed sequence 12403 -> bucket 18944, 2368 rows/device, 0 condition rows
+   log s2: denoise breakdown: preamble 0.1s (rope 0.0s) | first step 0.3s | steady 0.3s over 1 steps (310 ms/step)
+   log s2: packed sequence 47935 -> bucket 48896, 6112 rows/device, 0 condition rows
+   log s2: denoise breakdown: preamble 0.1s (rope 0.0s) | first step 1.1s | steady 5.8s over 5 steps (1157 ms/step)
+   log s2: VAE decode profile: 0.88 s over 8 waves / 252 units (32 devices, 31.5 units/wave)
+   log s2: program cache misses: {'encoder': 0, 'denoising': 0, 'audio': 0, 'vae': 0}
+-- f8 k2@2/3: n=5 seeds [0, 1, 2, 3, 4] jobs ['240903']
+   wall median 10.745 s (min 10.278, max 11.002); sections {'audio': 0.047, 'denoising': 9.576, 'encoder': 0.201, 'vae': 0.89}
+   step durations (median; step 0 starts with the denoising section): [1.001, 0.408, 2.157, 1.156, 1.161, 1.152, 1.156, 1.154] sum 9.345
+   export median 0.238 s (not in wall)
+   against k0: wall -0.640 s; sections {'audio': 0.0, 'denoising': -0.64, 'encoder': 0.0, 'vae': -0.001}; steps sum -0.861 s
+   residue (wall change minus all section changes): +0.001 s
+   log s2: packed sequence 21615 -> bucket 21760, 2720 rows/device, 0 condition rows
+   log s2: denoise breakdown: preamble 0.1s (rope 0.0s) | first step 0.4s | steady 0.4s over 1 steps (408 ms/step)
+   log s2: packed sequence 47935 -> bucket 48896, 6112 rows/device, 0 condition rows
+   log s2: denoise breakdown: preamble 0.1s (rope 0.0s) | first step 1.1s | steady 5.8s over 5 steps (1156 ms/step)
+   log s2: VAE decode profile: 0.89 s over 8 waves / 252 units (32 devices, 31.5 units/wave)
+   log s2: program cache misses: {'encoder': 0, 'denoising': 0, 'audio': 0, 'vae': 0}
+-- f8 k6: n=5 seeds [0, 1, 2, 3, 4] jobs ['240650']
+   wall median 8.435 s (min 8.397, max 8.492); sections {'audio': 0.046, 'denoising': 7.256, 'encoder': 0.209, 'vae': 0.893}
+   step durations (median; step 0 starts with the denoising section): [1.726, 0.309, 0.309, 0.309, 0.308, 0.309, 2.8, 1.154] sum 7.224
+   export median 0.256 s (not in wall)
+   against k0: wall -2.950 s; sections {'audio': -0.001, 'denoising': -2.96, 'encoder': 0.008, 'vae': 0.002}; steps sum -2.982 s
+   residue (wall change minus all section changes): +0.001 s
+   log s2: packed sequence 12403 -> bucket 18944, 2368 rows/device, 0 condition rows
+   log s2: denoise breakdown: preamble 0.1s (rope 0.0s) | first step 0.3s | steady 1.5s over 5 steps (308 ms/step)
+   log s2: packed sequence 47935 -> bucket 48896, 6112 rows/device, 0 condition rows
+   log s2: denoise breakdown: preamble 0.1s (rope 0.0s) | first step 1.1s | steady 1.2s over 1 steps (1154 ms/step)
+   log s2: VAE decode profile: 0.88 s over 8 waves / 252 units (32 devices, 31.5 units/wave)
+   log s2: program cache misses: {'encoder': 0, 'denoising': 0, 'audio': 0, 'vae': 0}
+-- f8 k6@2/3: n=5 seeds [0, 1, 2, 3, 4] jobs ['240903']
+   wall median 8.005 s (min 7.729, max 9.111); sections {'audio': 0.047, 'denoising': 6.837, 'encoder': 0.202, 'vae': 0.886}
+   step durations (median; step 0 starts with the denoising section): [1.921, 0.408, 0.408, 0.408, 0.407, 0.408, 2.157, 1.155] sum 7.272
+   export median 0.246 s (not in wall)
+   against k0: wall -3.380 s; sections {'audio': 0.0, 'denoising': -3.379, 'encoder': 0.001, 'vae': -0.005}; steps sum -2.934 s
+   residue (wall change minus all section changes): +0.003 s
+   log s2: packed sequence 21615 -> bucket 21760, 2720 rows/device, 0 condition rows
+   log s2: denoise breakdown: preamble 0.1s (rope 0.0s) | first step 0.4s | steady 2.0s over 5 steps (408 ms/step)
+   log s2: packed sequence 47935 -> bucket 48896, 6112 rows/device, 0 condition rows
+   log s2: denoise breakdown: preamble 0.1s (rope 0.0s) | first step 1.1s | steady 1.2s over 1 steps (1155 ms/step)
+   log s2: VAE decode profile: 0.88 s over 8 waves / 252 units (32 devices, 31.5 units/wave)
+   log s2: program cache misses: {'encoder': 0, 'denoising': 0, 'audio': 0, 'vae': 0}
+-- f8 k7: n=5 seeds [0, 1, 2, 3, 4] jobs ['240650', '240828']
+   wall median 6.399 s (min 6.356, max 6.485); sections {'audio': 0.046, 'denoising': 5.244, 'encoder': 0.199, 'vae': 0.887}
+   step durations (median; step 0 starts with the denoising section): [1.193, 0.309, 0.308, 0.308, 0.308, 0.309, 0.309, 2.161] sum 5.205
+   export median 0.259 s (not in wall)
+   against k0: wall -4.986 s; sections {'audio': -0.001, 'denoising': -4.972, 'encoder': -0.002, 'vae': -0.004}; steps sum -5.001 s
+   residue (wall change minus all section changes): -0.007 s
+   log s2: packed sequence 12403 -> bucket 18944, 2368 rows/device, 0 condition rows
+   log s2: denoise breakdown: preamble 0.1s (rope 0.0s) | first step 0.3s | steady 1.9s over 6 steps (309 ms/step)
+   log s2: packed sequence 47935 -> bucket 48896, 6112 rows/device, 0 condition rows
+   log s2: denoise breakdown: preamble 0.1s (rope 0.0s) | first step 1.1s | steady 0.0s over 1 steps (0 ms/step)
+   log s2: VAE decode profile: 0.88 s over 8 waves / 252 units (32 devices, 31.5 units/wave)
+   log s2: program cache misses: {'encoder': 0, 'denoising': 0, 'audio': 0, 'vae': 0}

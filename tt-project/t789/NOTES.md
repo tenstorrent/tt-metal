@@ -117,3 +117,69 @@ for the review fix. Old run lists: `exa.runs.1`, `exa.runs.2` in the data folder
 **Next step.** The detached `judge789` of run 3045 (log and rc in `tt-project/state/runs/3045/`) waits for both
 runs, fetches, writes `rows-a158.txt`, `rows-b243.txt`, runs `post789.sh`, writes `judge.done`. The wake reads
 those and judges as in "Next step" above, with the arm list of this section.
+
+## State at 07:15 PST 11-27 (run 3107: run A read; rows in rows-a158.txt)
+
+Run A = `t789-a158-1127T112415`, exabox node bh-glx-120-a07u08, 10Eros-Max, 6 s (158 frames), 1344x768, dense,
+branch head d2306e205dc8, fox prompt. 84 gens, all recorded while the node read aiclk 32x1350. Slurm jobs (UTC):
+240595 (ended 11:57:06, exit 75), 240650 (12:41:24, 75), 240727 (13:13:02, 75, a cold gen only), 240828 (13:34:19, 75),
+240903 (13:34:30-14:03:32, 75), 241308 (14:34:23-14:34:51, FAILED exit 1). Exit 75 = the script ran out of its time
+with progress kept. Full per-arm rows: `rows-a158.txt` (from `rows789.py`). Fetched copy:
+`/home/smarton/fasth3/data/exabox/t789-a158-1127T112415/`.
+
+Timed loop (arms alternate per seed, 5 seeds; wall = text encode + denoise + audio + VAE decode, no export):
+
+| cell | wall median (min-max) s | step durations, median s | wall vs k0 | sections residue |
+|---|---|---|---|---|
+| f4 k0 | 6.968 (6.285-7.208) | 2.318, 1.157, 1.154, 1.156 | - | - |
+| f4 k1 | 6.983 (6.634-7.960) | 1.62, 2.161, 1.153, 1.157 | +0.015 | +0.020 |
+| f4 k2 | 5.686 (5.004-6.740) | 1.006, 0.309, 2.038, 1.156 | -1.282 | -0.003 |
+| f4 k2@2/3 (4 seeds) | 4.627 (4.601-6.572) | 0.566, 0.408, 1.304, 1.156 | -2.341 | +0.008 |
+| f4 k3 | 5.149 (4.275-5.829) | 1.215, 0.308, 0.308, 2.155 | -1.819 | -0.004 |
+| f8 k0 | 11.385 (11.372-11.419) | 2.121, then 1.154-1.156 x7 | - | - |
+| f8 k1 | 11.613 (11.543-11.651) | 1.409, 2.05, 1.156 x6 | +0.228 | +0.007 |
+| f8 k2 | 10.616 (10.583-10.660) | 1.413, 0.308, 1.928, 1.157 x5 | -0.769 | -0.009 |
+| f8 k2@2/3 | 10.745 (10.278-11.002) | 1.001, 0.408, 2.157, 1.156 x5 | -0.640 | +0.001 |
+| f8 k6 | 8.435 (8.397-8.492) | 1.726, 0.309 x5, 2.8, 1.154 | -2.950 | +0.001 |
+| f8 k6@2/3 | 8.005 (7.729-9.111) | 1.921, 0.408 x5, 2.157, 1.155 | -3.380 | +0.003 |
+| f8 k7 | 6.399 (6.356-6.485) | 1.193, 0.309 x6, 2.161 | -4.986 | -0.007 |
+
+"sections residue" = change in wall minus the change in the four sections' sum (the denoise section holds every
+step; encoder about 0.20 s, audio 0.047 s, VAE decode 0.88-0.89 s in every cell).
+
+Steady step: full size dense 1.154-1.157 s; 672x384 0.308-0.310 s (0.27x); 896x512 0.407-0.408 s (0.35x).
+
+Repeated-arm gens (the same arm 2-3 times at seed 0, job 240828; no alternation):
+- f4 k0: 5.87, 5.87, 5.87 s; steps 1.24, 1.15, 1.15, 1.15.
+- f4 k3: 3.54, 3.55 s; steps 0.45, 0.31, 0.31, 1.30. That is 2.33 s below k0.
+  Reconcile: 3 steps x (1.15 - 0.31) = 2.52 s saved; the low-res stage start costs 0.14 s and the hand-off plus the
+  full-size stage start 0.15 s, against 0.09 s for k0's one stage start: net 0.20 s; 2.52 - 0.20 = 2.32 s
+  (measured 2.33 s, residue 0.01 s).
+- f4 k1@2/3: 5.31, 5.34 s; steps 0.55, 1.29, 1.16, 1.15.
+
+Step 3 answered: both low-res sizes run on the 4x8 mesh. A new size compiles once (19-20 denoising programs: the
+first k3 gen took 20.5 s, the first 896x512 gen 60.4 s); after that every gen reads 0 program-cache misses, so the
+low-res and the full-size programs stay resident together. Packed sequence at 158 frames: full size 47935 ->
+bucket 48896; 672x384 12403 -> bucket 18944 (1.53x padding: a tighter length class would make the low-res step
+cheaper, not tried); 896x512 21615 -> bucket 21760.
+
+Open: stage-start extra in the timed loop. From the first timed gen on (it follows the first 8-forward request of
+the process) the first step of every stage, default arm included, takes 0.2-1.5 s longer than in the repeated-arm
+gens (f4 k0 first step 1.65-2.55 s against 1.24 s; f4 k3 last step 1.72-2.51 s against 1.30 s). The pipeline's own
+"denoise breakdown" line reads the same in both (preamble 0.1 s, first step 1.1 s or 0.3 s), so the time sits
+between the preamble timer's end and the first step's timer (level upload, adaLN table preparation, progress bar)
+or after the stage's last step. At 8 forwards it is the same for every seed (ranges under 0.13 s); at 4 forwards
+it rises from gen to gen and wraps (0.2 -> 1.5 s), which is why the f4 ranges are wide. Cause not found. Both arms
+pay it, so the timed deltas stand roughly, but the whole-clip numbers to quote for a served config are the
+repeated-arm ones. Follow-up: find it (it is not from this branch: k0 pays it too).
+
+Node fault, not from this branch's code: from 13:41:30 UTC (05:41 PST) bh-glx-120-a07u08 reads 8 of its 32 chips as
+0xffffffff (`aiclk 24x1350 8x4294967295`, fw `24x19.17.1.0 8x255.255.255.255`), 8 s after the last recorded gen,
+while job 240903 ran seed 4 of f4 k=2@2/3 (the one missing cell). 241308 then failed at device open: `RuntimeError:
+Read 0xffffffff over PCIe ID 24: the board should be reset.` Not reset by this task; the node is left out until a
+pre-check passes.
+
+Rows task #808 can reuse as its trilinear arm (6 s, 8 forwards, node a07u08, jobs 240650/240828/240903): k=0, 1, 2,
+6, 7 at 672x384 and k=2, 6 at 896x512, times above, clips `t2v_fox_f8_k<k>[s23]_s<0-4>.mp4` under
+`/home/smarton/fasth3/data/exabox/t789-a158-1127T112415/out/f158_dense/`. Compare them only with rows from the
+same node.
