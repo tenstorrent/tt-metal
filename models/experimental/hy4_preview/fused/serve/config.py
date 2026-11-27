@@ -75,6 +75,7 @@ class ServeConfig:
     # ---- the device ----------------------------------------------------------------------------------------------
     rows: int = 8  # decode rows per pass
     chunk: int = 4096  # tokens of a prefill pass; a prefill starts on this grid (the stripe period)
+    start_grid: int = 0  # the simulator: a prefill restarts on this grid instead of the chunk's (0: the chunk)
     kv_tokens: float = 6e6  # the pool of the KV store, tokens (frames of 8192)
     max_context: int = 1048576  # prompt + output a request may have (a decode row's table: 128 frames)
 

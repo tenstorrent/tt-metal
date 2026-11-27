@@ -248,6 +248,10 @@ class Server:
             if name in request.query:
                 setattr(dm, name, request.query[name] not in ("0", "false", ""))
             out[name] = getattr(dm, name, None)
+        if "probe_every" in request.query:  # (BoardEngine's probes: the pass replayed behind every Nth pass)
+            self.engine.probe_every = int(request.query["probe_every"])
+            self.engine.probe_replays = int(request.query.get("probe_replays", self.engine.probe_replays))
+        out["probe_every"] = getattr(self.engine, "probe_every", 0)
         if "spin_wait" in request.query:  # (serve/spin_wait.py; a new estimate from its first pass on)
             from models.experimental.hy4_preview.fused.serve.spin_wait import SpinWait
 

@@ -239,6 +239,8 @@ class Scheduler:
         )  # fmt: skip
         if getattr(e, "clock", None) is not None:
             out["pass_clock"] = e.clock.snapshot()
+        if getattr(e, "probes", None):
+            out["pass_probes"] = e.probe_summary()
         return out
 
     # ---- the device thread ---------------------------------------------------------------------------------------
