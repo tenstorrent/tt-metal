@@ -504,8 +504,12 @@ void kernel_main() {
     [[maybe_unused]] constexpr uint32_t row_bytes = block_n_tiles * row_tile_bytes;
     [[maybe_unused]] uint32_t row_tail_l1 = 0;  // the walk's first row in cb_weight_tiles' tail (R1 B multicast)
     constexpr uint32_t act_block_bytes = act_block_tiles * a_tile_bytes;
-    [[maybe_unused]] const g1_ds::ActKBlocks<block_m_tiles, block_k_tiles, k_blocks_per_round, a_tile_bytes, KS> ds_act{
-        a_addr};
+    [[maybe_unused]] const g1_ds::ActKBlocks<
+        dram_sharded ? block_m_tiles : 1,
+        block_k_tiles,
+        dram_sharded ? k_blocks_per_round : 1,
+        a_tile_bytes,
+        KS> ds_act{a_addr};
     if constexpr (dram_sharded && !ds_worker) {
         // Non-worker cores of the broadcast run the reader only when the A rounds live here.
         // Row blocks of every batch (Refinement 1: a batched weight walks nb_b batches of nb_m row blocks).

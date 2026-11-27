@@ -57,6 +57,7 @@
 #include "ttnn/ttnn/operations/g1_linear/kernels/g1_linear_kschedule.hpp"
 #include "ttnn/ttnn/operations/g1_linear/kernels/operand_pages.hpp"
 #include "g1_linear_rx_split.hpp"
+#include "g1_linear_tx_posted.hpp"
 #include <type_traits>
 
 // R1b bank-local stream (Refinement 15): output column c of a core's region is col0 + c * GM_OUT_STRIDE (the B
@@ -181,6 +182,28 @@ void kernel_main() {
         Sched<block_k_tiles, num_k_blocks, (act_line || act_stream || ds_act) ? last_block_k_tiles : block_k_tiles>;
     static_assert(!gm_ks::ramp || act_line);
     constexpr uint32_t k_deliveries = KS::n;
+    // perf_experiments/bank_k_tail_split: the R1b A stream's rounds per block. Under GM_K_TAIL the A rounds follow
+    // the K schedule (variant (a): every tail piece is its own round, its own slot, only its valid prefix sent) or,
+    // under GM_A_WHOLE_TAIL (variant (b)), stay the num_k_blocks whole K-blocks and each block's last round is
+    // followed by tail - 1 phantom slots (reserved / pushed, no data) so the compute's per-piece waits / pops stay
+    // one nominal slot each. slot_of(r): the ring position (CB slot sequence number) of round r.
+    constexpr uint32_t a_rpb = (act_stream && !gm_ks::a_whole_tail) ? k_deliveries : num_k_blocks;
+    constexpr uint32_t a_phantoms = (act_stream && gm_ks::a_whole_tail) ? k_deliveries - num_k_blocks : 0;
+    [[maybe_unused]] auto slot_of = [&](uint32_t r) { return r + (r / a_rpb) * a_phantoms; };
+    [[maybe_unused]] auto a_kv = [&](uint32_t d) -> uint32_t {
+        if constexpr (gm_ks::a_whole_tail) {
+            return d == num_k_blocks - 1 ? last_block_k_tiles : block_k_tiles;
+        } else {
+            return KS::kv(d);
+        }
+    };
+    [[maybe_unused]] auto a_k0 = [&](uint32_t d) -> uint32_t {
+        if constexpr (gm_ks::a_whole_tail) {
+            return d * block_k_tiles;
+        } else {
+            return KS::k0(d);
+        }
+    };
     static_assert(act_ahead >= 1 && (!act_stream || act_ahead <= act_cb_blocks));
     constexpr uint32_t act_injectors = GM_ACT_INJECTORS;
     // An injector reserves through its next turn r + injectors while compute may still hold round r (packing its
@@ -189,18 +212,21 @@ void kernel_main() {
     Noc noc;
     [[maybe_unused]] auto a_sender = mc_act.optional_sender(noc);
     [[maybe_unused]] auto a_receiver = mc_act.optional_receiver(noc);
-    [[maybe_unused]] const g1_ds::ActKBlocks<block_m_tiles, block_k_tiles, k_blocks_per_round, a_tile_bytes, KS>
-        ds_blocks{a_addr};
+    // (the R4 rounds' shape only matters under ds_act; elsewhere a trivially valid stand-in under GM_K_TAIL)
+    [[maybe_unused]] const g1_ds::
+        ActKBlocks<ds_act ? block_m_tiles : 1, block_k_tiles, ds_act ? k_blocks_per_round : 1, a_tile_bytes, KS>
+            ds_blocks{a_addr};
     constexpr uint32_t act_block_tiles = block_m_tiles * block_k_tiles;
     [[maybe_unused]] constexpr uint32_t act_block_bytes = act_block_tiles * a_tile_bytes;
     [[maybe_unused]] uint32_t act_seq = 0;  // R1b: A K-blocks pushed so far (the write pointer's ring slot)
+    [[maybe_unused]] uint32_t act_slot = 0;  // rotating R1b: slots pushed so far (rounds + phantoms)
     // A's page map (operand_pages.hpp): K tiles of a logical row are a_kp pages apart (1 untransposed).
     constexpr uint32_t a_kp = gm_pg::a_k_pitch;
     // R1b: A K-block j of the block rows starting at `blk_r0` (`blk_rows` valid) into the ring slot at `l1_slot`.
     [[maybe_unused]] auto read_act_kblock = [&](uint32_t l1_slot, uint32_t blk_r0, uint32_t blk_rows, uint32_t j) {
-        const uint32_t k_valid = (j == num_k_blocks - 1) ? last_block_k_tiles : block_k_tiles;
+        const uint32_t k_valid = a_kv(j);
         for (uint32_t r = 0; r < blk_rows; ++r) {
-            const uint32_t page = gm_pg::a_row_page(row0 + blk_r0 + r, tensor_k_tiles) + j * block_k_tiles * a_kp;
+            const uint32_t page = gm_pg::a_row_page(row0 + blk_r0 + r, tensor_k_tiles) + a_k0(j) * a_kp;
             uint32_t l1 = l1_slot + r * block_k_tiles * a_tile_bytes;
             for (uint32_t k = 0; k < k_valid; ++k) {
 #ifndef GM_ABLATE_A
@@ -212,21 +238,22 @@ void kernel_main() {
     };
     // Rotating injectors: the ring base (the CB is exactly act_cb_blocks K-blocks) and this core's pending turn.
     [[maybe_unused]] const uint32_t act_ring_base = get_write_ptr(cb_act_tiles);
-    [[maybe_unused]] const uint32_t act_rounds = nb_b * nb_m * nb_n * k_deliveries;
+    constexpr uint32_t rounds_pb = act_stream ? a_rpb : k_deliveries;
+    [[maybe_unused]] const uint32_t act_rounds = nb_b * nb_m * nb_n * rounds_pb;
     // Round r's block rows: rounds walk (mb, nbk, kb) with kb fastest (nb_b = block_batches = 1 under R1b).
     [[maybe_unused]] auto round_rows = [&](uint32_t r, uint32_t& blk_r0, uint32_t& blk_rows) {
-        blk_r0 = ((r / k_deliveries) / nb_n % nb_m) * block_m_tiles;
+        blk_r0 = ((r / rounds_pb) / nb_n % nb_m) * block_m_tiles;
         blk_rows = block_extent(rows_valid, blk_r0, block_m_tiles);
     };
     // Issue this core's read for its turn `r` (r >= act_seq): reserve through r's slot, read under the turn's trid
     // (alternating, so retiring turn r never waits on the already-issued turn r + injectors).
     [[maybe_unused]] auto turn_trid = [&](uint32_t r) { return (r / act_injectors) % 2 + 1; };
     [[maybe_unused]] auto issue_turn = [&](uint32_t r) {
-        cb_reserve_back(cb_act_tiles, (r - act_seq + 1) * act_block_tiles);
+        cb_reserve_back(cb_act_tiles, (slot_of(r) - act_slot + 1) * act_block_tiles);
         uint32_t blk_r0, blk_rows;
         round_rows(r, blk_r0, blk_rows);
         dataflow_kernel_lib::set_read_trid(noc, turn_trid(r));
-        read_act_kblock(act_ring_base + (r % act_cb_blocks) * act_block_bytes, blk_r0, blk_rows, r % num_k_blocks);
+        read_act_kblock(act_ring_base + (slot_of(r) % act_cb_blocks) * act_block_bytes, blk_r0, blk_rows, r % a_rpb);
         dataflow_kernel_lib::set_read_trid(noc, 0);
     };
     // Rotating injectors: this injector's next turn whose reads are not started yet (>= act_rounds: none), and the
@@ -275,21 +302,40 @@ void kernel_main() {
     [[maybe_unused]] auto try_start_turn = [&]() {
         const uint32_t p = act_pending;
         if (!a_sender || cur_left != 0 || p >= act_rounds || p >= act_seq + act_injectors ||
-            !cb_pages_reservable_at_back(cb_act_tiles, (p - act_seq + 1) * act_block_tiles)) {
+            slot_of(p) - act_slot + 1 > act_cb_blocks ||
+            !cb_pages_reservable_at_back(cb_act_tiles, (slot_of(p) - act_slot + 1) * act_block_tiles)) {
             return;
         }
         act_pending += act_injectors;
         uint32_t blk_r0, blk_rows;
         round_rows(p, blk_r0, blk_rows);
-        const uint32_t j = p % num_k_blocks;
+        const uint32_t j = p % a_rpb;
         cur_turn = p;
-        cur_kv = (j == num_k_blocks - 1) ? last_block_k_tiles : block_k_tiles;
+        cur_kv = a_kv(j);
         cur_left = blk_rows * cur_kv;
         cur_row = row0 + blk_r0;
-        cur_k0 = j * block_k_tiles;
+        cur_k0 = a_k0(j);
         cur_page = gm_pg::a_row_page(cur_row, tensor_k_tiles) + cur_k0 * a_kp;
-        cur_l1 = act_ring_base + (p % act_cb_blocks) * act_block_bytes;
+        cur_l1 = act_ring_base + (slot_of(p) % act_cb_blocks) * act_block_bytes;
         cur_k = 0;
+    };
+    // (b) the block's phantom slots, after its last round (reserve: the slot of round last - depth + 1 must be popped).
+    [[maybe_unused]] auto push_phantoms = [&]() {
+        for (uint32_t i = 0; i < a_phantoms; ++i) {
+            cb_reserve_back(cb_act_tiles, act_block_tiles);
+            cb_push_back(cb_act_tiles, act_block_tiles);
+            ++act_slot;
+            ++act_seq;  // (fixed-injector path: act_seq is the slot sequence; the rotating path resets it below)
+        }
+    };
+    // (a) a short tail piece multicasts only its valid prefix (rows block_k apart, the last row's kv tiles).
+    // (Without the (a) split: the whole slot, exactly as before.)
+    [[maybe_unused]] auto a_send_bytes = [&](uint32_t d) -> uint32_t {
+        if constexpr (gm_ks::tail_split == 1 || gm_ks::a_whole_tail) {
+            return act_block_bytes;
+        } else {
+            return d + 1 >= KS::n0 ? ((block_m_tiles - 1) * block_k_tiles + a_kv(d)) * a_tile_bytes : act_block_bytes;
+        }
     };
     // R1a split lines: this core's A row line (rotating injectors); round r = (block, K-block) of the walk.
     constexpr uint32_t a_line_span = act_line ? mc_act.num_senders : 1;
@@ -381,7 +427,7 @@ void kernel_main() {
                     if constexpr (act_injectors > 1) {
                         MaybeDeviceZoneScope("wr_a_rotate");
                         ActRx rx(noc);
-                        for (uint32_t kb = 0; kb < num_k_blocks; ++kb) {
+                        for (uint32_t kb = 0; kb < a_rpb; ++kb) {
                             const uint32_t r = act_seq;
                             if (a_sender && mc_act.should_send(r)) {
                                 if (cur_left != 0 && cur_turn == r) {
@@ -397,17 +443,28 @@ void kernel_main() {
                                     MaybeDeviceZoneScope("wr_a_barrier");
                                     dataflow_kernel_lib::async_read_barrier_with_trid(noc, turn_trid(r));
                                 }
-                                const uint32_t slot = act_ring_base + (r % act_cb_blocks) * act_block_bytes;
+                                const uint32_t slot = act_ring_base + (slot_of(r) % act_cb_blocks) * act_block_bytes;
                                 {
                                     MaybeDeviceZoneScope("wr_a_send");
 #ifdef GM_ABLATE_A_SEND
                                     a_sender->send(slot, slot, 32);
+#elif defined(GM_TX_POSTED)
+                                    // posted payload (g1_linear_tx_posted.hpp): 256 KB rounds 4.8 -> 3.8 us
+                                    gm_tx::PostedSender<std::remove_cv_t<decltype(mc_act)>>().send(
+                                        slot, a_send_bytes(kb));
 #else
-                                    a_sender->send(slot, slot, act_block_bytes);
+                                    // carve-out: a multi-rectangle receiver set (no GM_TX_* defines) keeps the helper
+                                    a_sender->send(slot, slot, a_send_bytes(kb));
 #endif
                                 }
                                 cb_push_back(cb_act_tiles, act_block_tiles);
                                 ++act_seq;
+                                ++act_slot;
+                                if (kb + 1 == a_rpb) {
+                                    const uint32_t seq = act_seq;
+                                    push_phantoms();
+                                    act_seq = seq;
+                                }
                                 // Round r + 1's ack BEFORE this injector starts its next turn (the ack gates r + 1's
                                 // send; this core consumed round r - 1's flag before its own turn).
                                 if (act_seq < act_rounds && !mc_act.should_send(act_seq) &&
@@ -440,6 +497,12 @@ void kernel_main() {
                                 }
                                 cb_push_back(cb_act_tiles, act_block_tiles);
                                 ++act_seq;
+                                ++act_slot;
+                                if (kb + 1 == a_rpb) {
+                                    const uint32_t seq = act_seq;
+                                    push_phantoms();
+                                    act_seq = seq;
+                                }
                             }
                         }
                     } else if (!act_resident || nbk == 0) {
@@ -455,11 +518,11 @@ void kernel_main() {
                                 cb_reserve_back(cb_act_tiles, (j + 1 - issued_from) * act_block_tiles);
                                 const uint32_t l1_slot =
                                     ring_base + ((act_seq + j - issued_from) % act_cb_blocks) * act_block_bytes;
-                                const uint32_t k_valid = (j == num_k_blocks - 1) ? last_block_k_tiles : block_k_tiles;
+                                const uint32_t k_valid = a_kv(j);
                                 dataflow_kernel_lib::set_read_trid(noc, j % act_ahead + 1);
                                 for (uint32_t r = 0; r < blk_rows; ++r) {
                                     const uint32_t page =
-                                        gm_pg::a_row_page(row0 + blk_r0 + r, tensor_k_tiles) + j * block_k_tiles * a_kp;
+                                        gm_pg::a_row_page(row0 + blk_r0 + r, tensor_k_tiles) + a_k0(j) * a_kp;
                                     uint32_t l1 = l1_slot + r * block_k_tiles * a_tile_bytes;
                                     for (uint32_t k = 0; k < k_valid; ++k) {
 #ifndef GM_ABLATE_A
@@ -469,11 +532,11 @@ void kernel_main() {
                                     }
                                 }
                             };
-                            for (uint32_t j = 0; j + 1 < act_ahead && j < num_k_blocks; ++j) {
+                            for (uint32_t j = 0; j + 1 < act_ahead && j < a_rpb; ++j) {
                                 issue(j);
                             }
-                            for (uint32_t kb = 0; kb < num_k_blocks; ++kb) {
-                                if (kb + act_ahead - 1 < num_k_blocks) {
+                            for (uint32_t kb = 0; kb < a_rpb; ++kb) {
+                                if (kb + act_ahead - 1 < a_rpb) {
                                     issue(kb + act_ahead - 1);
                                 }
                                 {
@@ -486,7 +549,7 @@ void kernel_main() {
 #ifdef GM_ABLATE_A_SEND
                                     a_sender->send(slot, slot, 32);
 #else
-                                    a_sender->send(slot, slot, act_block_bytes);
+                                    a_sender->send(slot, slot, a_send_bytes(kb));
 #endif
                                 }
                                 cb_push_back(cb_act_tiles, act_block_tiles);
@@ -494,13 +557,15 @@ void kernel_main() {
                                 ++act_seq;
                             }
                             dataflow_kernel_lib::set_read_trid(noc, 0);  // restore untagged reads
+                            push_phantoms();
                         } else {
                             MaybeDeviceZoneScope("wr_a_receive");
-                            for (uint32_t kb = 0; kb < num_k_blocks; ++kb) {
+                            for (uint32_t kb = 0; kb < a_rpb; ++kb) {
                                 cb_reserve_back(cb_act_tiles, act_block_tiles);
                                 a_receiver->receive();
                                 cb_push_back(cb_act_tiles, act_block_tiles);
                             }
+                            push_phantoms();
                         }
                     }
                 }

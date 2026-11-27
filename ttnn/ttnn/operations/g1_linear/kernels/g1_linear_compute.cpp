@@ -145,6 +145,51 @@ struct LastKBlockInnerDim {
     ALWI uint32_t operator()(uint32_t block, uint32_t /*block_k*/) const { return KS::kv(block); }
 };
 
+// perf_experiments/bank_k_tail_split variant (b) (GM_A_WHOLE_TAIL, g1_linear_kschedule.hpp): the tail pieces share
+// the last A round's slot. RAW CB-POINTER access (no helper exposes a per-K-block in0 tile offset: matmul_block's
+// In0SourceFn swaps the CB id only, its in0_index always starts at the subblock offset): on the unpack thread the
+// first piece records the slot's read pointer, piece j > 0 reads the slot shifted by its K offset (A rows are
+// block_k apart in the slot, so tile (r, k) of piece j sits at slot + r * block_k + k0_j + k), and after the last
+// piece's pop the pointer is set past the real slot and the writer's tail - 1 phantom slots. Waits / pops stay one
+// nominal slot per piece (the writer pushes real + phantom slots).
+#ifdef TRISC_UNPACK
+static uint32_t g_tail_a_rd = 0;
+#endif
+struct TailAIn0 {
+    ALWI uint32_t operator()(uint32_t kb, uint32_t in0_cb) const {
+        if constexpr (gm_ks::a_whole_tail) {
+#if defined(TRISC_UNPACK) && GM_A_WHOLE_TAIL
+            if (kb + 1 >= KS::n0) {
+                auto& cbi = get_local_cb_interface(in0_cb);
+                if (kb + 1 == KS::n0) {
+                    g_tail_a_rd = cbi.fifo_rd_ptr;
+                } else {
+                    cbi.fifo_rd_ptr = g_tail_a_rd + (KS::k0(kb) - KS::tail_k0) * cbi.fifo_page_size;
+                }
+            }
+#endif
+        }
+        return in0_cb;
+    }
+};
+struct TailAPost {
+    ALWI void operator()(uint32_t kb, uint32_t /*n*/, bool /*last*/) const {
+        if constexpr (gm_ks::a_whole_tail) {
+#if defined(TRISC_UNPACK) && GM_A_WHOLE_TAIL
+            if (kb + 1 == KS::n) {
+                auto& cbi = get_local_cb_interface(cb_in0);
+                uint32_t rd = g_tail_a_rd + KS::tail * block_m_tiles * block_k_tiles * cbi.fifo_page_size;
+                while (rd >= cbi.fifo_limit) {
+                    rd -= cbi.fifo_size;
+                }
+                cbi.fifo_rd_ptr = rd;
+            }
+#endif
+        }
+    }
+};
+static_assert(!gm_ks::a_whole_tail || (!transpose_a && !act_resident), "GM_A_WHOLE_TAIL: R1b A stream walks only");
+
 // No bias: no accumulator CB when there is a single K-block; the helper only needs a same-format placeholder.
 // A bias always lands the last K-block in cb_partials.
 constexpr uint32_t cb_interm = (has_bias || num_k_blocks > 1) ? cb_partials : cb_output_tiles;
@@ -167,6 +212,18 @@ constexpr bool kwalk_expressible = (sb_w >= sb_h || sb_w == 1) && !act_resident 
 #endif
 // Refinement 2: the streamed copy carries the bias-free activation, so the raw walk serves every activation.
 constexpr bool none_raw_walk = GM_NONE_RAW_WALK != 0 && !has_bias && num_k_blocks > 1 && kwalk_expressible;
+// Perf 1 (perf_experiments/last_kblock_finalize): every bias-free multi-K-block walk that took the helper
+// matmul_block<Out> walk runs kw::matmul_reload_out instead -- the same numerics (partials reloaded into DEST through
+// SrcA, as the helper does: bit-identical output), without the helper's per-subblock copy_init + matmul re-init, and
+// with the first subblock's reload issued before the wait on the last delivery. RAW-LLK, justified by measurement
+// (do NOT "fix" it back to the helper): isolated focus block (4x3, sb 1x3, block_k 32, LoFi bf16 x bfp4) last K-block
+// + finalize +1202 -> +667 ns over pure math (DM-bound), +2738 -> +431 ns (compute-bound); whole op Qwen3.8 prefill
+// gate_up (A L1) 58.35 -> 57.54 us; every M = 128 prefill case 0.3-1.0 us faster. Carve-outs: the streamed raw walk
+// (none_raw_walk) keeps its exact fp32-partials copy -- the SrcA reload would lose partial mantissa bits there (16-bit
+// DEST: rel RMS 0.0070 -> 0.0103), a precision trade this op does not make; batched blocks and the expressibility
+// limits of the raw walk keep the helper.
+constexpr bool reload_walk =
+    !none_raw_walk && !has_bias && num_k_blocks > 1 && kwalk_expressible&& block_batches == 1 && !gm_ks::compact_a;
 // A compaction (head ramp) needs the raw walk: compute_kernel_lib::matmul_block strides A rows by block_k.
 static_assert(!gm_ks::compact_a || (has_bias && kwalk_expressible), "GM_COMPACT_A needs the raw K-walk");
 // The unpacker strides an sb_h > 1 subblock's A rows by block_k (llk_unpack_AB_matmul kt_dim): no compaction there
@@ -220,7 +277,8 @@ constexpr auto mm_init_mode =
 
 // PACK_RELU disarm after the last K-block's final pack (OutWithRelu arms it and never disarms it).
 struct DisarmReluAfterLast {
-    ALWI void operator()(uint32_t /*block*/, uint32_t /*num_k_blocks*/, bool last) const {
+    ALWI void operator()(uint32_t block, uint32_t num_k_blocks, bool last) const {
+        TailAPost{}(block, num_k_blocks, last);
         if (last) {
             pack_relu_config(ReluConfig::none());
         }
@@ -239,7 +297,7 @@ ALWI void run_matmul(
     constexpr bool out_target = target != ckl::LastBlockTarget::Interm;
     constexpr bool relu_out = out_target && act_relu;
     constexpr auto walk_target = relu_out ? ckl::LastBlockTarget::OutWithRelu : target;
-    using PostKBlock = std::conditional_t<relu_out, DisarmReluAfterLast, ckl::NoPostKBlock>;
+    using PostKBlock = std::conditional_t<relu_out, DisarmReluAfterLast, TailAPost>;
     using Act = std::conditional_t<out_target, PackAct, ckl::NoneActivation>;
     ckl::matmul_block<
         /*transpose=*/transpose_b,
@@ -254,7 +312,7 @@ ALWI void run_matmul(
         PostKBlock,
         /*untilize_block_ct_dim=*/0,
         LastKBlockInnerDim,
-        ckl::NoIn0Source,
+        TailAIn0,
         ckl::NoIn1BaseOffset,
         /*caller_owns_pack_target=*/false,
         Act>(
@@ -268,7 +326,8 @@ ALWI void run_matmul(
         /*in1_per_core_w=*/block_n_tiles,
         /*out_row_width=*/block_n_tiles,
         PostKBlock{},
-        LastKBlockInnerDim{});
+        LastKBlockInnerDim{},
+        TailAIn0{});
 }
 
 // epilogue_block: cb_partials (one fronted block) + cb_bias_row -> cb_output_tiles (row group by row group).
@@ -306,7 +365,25 @@ void kernel_main() {
 
     CircularBuffer act_buf(cb_in0), weight_buf(cb_weight_tiles), out_buf(cb_output_tiles), interm_buf(cb_interm);
 
-    if constexpr (none_raw_walk) {
+    if constexpr (reload_walk) {
+        for (uint32_t block_idx = 0; block_idx < num_blocks; ++block_idx) {
+            // cmp_matmul includes the last K-block's direct pack to cb_output_tiles (the finalize)
+            MaybeDeviceZoneScope("cmp_matmul");
+            kw::matmul_reload_out<
+                sb_h,
+                sb_w,
+                in0_num_subblocks,
+                in1_num_subblocks,
+                block_k_tiles,
+                num_k_blocks,
+                last_block_k_tiles,
+                transpose_b,
+                PackAct,
+                /*out_relu=*/act_relu,
+                TailAIn0,
+                TailAPost>(cb_act_tiles, cb_weight_tiles, cb_partials, cb_output_tiles);
+        }
+    } else if constexpr (none_raw_walk) {
         for (uint32_t block_idx = 0; block_idx < num_blocks; ++block_idx) {
             // cmp_matmul includes the streamed identity copy (the last K-block's row groups -> cb_output_tiles)
             MaybeDeviceZoneScope("cmp_matmul");
@@ -321,7 +398,9 @@ void kernel_main() {
                 /*stream_out=*/true,
                 transpose_b,
                 PackAct,
-                /*out_relu=*/act_relu>(cb_act_tiles, cb_weight_tiles, cb_partials, cb_output_tiles);
+                /*out_relu=*/act_relu,
+                TailAIn0,
+                TailAPost>(cb_act_tiles, cb_weight_tiles, cb_partials, cb_output_tiles);
         }
     } else if constexpr (!has_bias) {
         const auto shape = ckl::MatmulBlockShape::of(
@@ -359,7 +438,11 @@ void kernel_main() {
                             num_k_blocks,
                             last_block_k_tiles,
                             /*stream_out=*/false,
-                            transpose_b>(cb_act_tiles, cb_weight_tiles, cb_partials, cb_output_tiles);
+                            transpose_b,
+                            ckl::NoneActivation,
+                            false,
+                            TailAIn0,
+                            TailAPost>(cb_act_tiles, cb_weight_tiles, cb_partials, cb_output_tiles);
                     }
                 }
                 // The walk leaves packer L1 accumulation on after a multi-K-block walk; the

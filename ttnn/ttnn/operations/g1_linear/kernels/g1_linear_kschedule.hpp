@@ -38,12 +38,22 @@
 #ifndef GM_K_TAIL
 #define GM_K_TAIL 1
 #endif
+// perf_experiments/bank_k_tail_split, variant (b) (R1b A stream only): under GM_K_TAIL the A rounds stay whole
+// (num_k_blocks rounds, the last one carrying all of the last K-block), only B and compute walk the tail pieces.
+// The compute reads every tail piece out of the ONE A slot (its read pointer offset by the piece's first K tile
+// inside the slot; the slot's A rows are block_k apart, so piece j's tiles are the slot shifted by its K offset),
+// and the writer pushes tail - 1 phantom slots after each block's last round (no data) so the CB counts stay
+// nominal: every piece is waited / popped as one nominal A slot, exactly like a B piece.
+#ifndef GM_A_WHOLE_TAIL
+#define GM_A_WHOLE_TAIL 0
+#endif
 
 namespace gm_ks {
 
 constexpr bool ramp = GM_K_RAMP != 0;
 constexpr bool compact_a = GM_COMPACT_A != 0;
 constexpr uint32_t tail_split = GM_K_TAIL;
+constexpr bool a_whole_tail = GM_A_WHOLE_TAIL != 0 && GM_K_TAIL > 1;
 static_assert(!compact_a || ramp);
 static_assert(tail_split >= 1);
 

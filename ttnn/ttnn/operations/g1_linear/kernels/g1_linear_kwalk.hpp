@@ -146,6 +146,17 @@ ALWI void math_call(uint32_t in0_cb, uint32_t in1_cb) {
 }
 #endif
 
+// One K-block's work under the cmp_kb_tail zone when `zoned` (see matmul_accumulate_interm).
+template <typename Fn>
+ALWI void kb_work(bool zoned, Fn&& fn) {
+    if (zoned) {
+        MaybeDeviceZoneScope("cmp_kb_tail");
+        fn();
+    } else {
+        fn();
+    }
+}
+
 struct DefaultIn0 {
     ALWI uint32_t operator()(uint32_t /*kb*/, uint32_t in0_cb) const { return in0_cb; }
 };
@@ -239,66 +250,78 @@ ALWI void matmul_accumulate_interm(
         const uint32_t a_stride = gm_ks::compact_a ? inner : block_k;  // A slot row stride (tiles)
         const uint32_t a_cb = in0_source(kb, in0_cb);
         const bool last_kb = kb == KS::n - 1;
-        cb_wait_front(a_cb, in0_block_tiles);
-        cb_wait_front(in1_cb, in1_block_tiles);
-        if (kb == 1) {
-            PACK((llk_pack_reconfig_l1_acc(1)));
+        // PERMANENT zones (free with the profiler off), on the last two deliveries only (bounded marker burn on
+        // deep-K walks): cmp_wait_tail = the operand wait alone (A round / B K-block landing; on the math / pack
+        // threads it is the unpacker's handoff, not a CB wait); cmp_kb_tail = that K-block's work.
+        const bool tail_zone = kb + 2 >= KS::n;
+        if (tail_zone) {
+            MaybeDeviceZoneScope("cmp_wait_tail");
+            cb_wait_front(a_cb, in0_block_tiles);
+            cb_wait_front(in1_cb, in1_block_tiles);
+        } else {
+            cb_wait_front(a_cb, in0_block_tiles);
+            cb_wait_front(in1_cb, in1_block_tiles);
         }
-        for (uint32_t m = 0; m < in0_num_subblocks; ++m) {
-            for (uint32_t n = 0; n < in1_num_subblocks; ++n) {
-                tile_regs_acquire();
-                MATH((pass_begin<sb_h, sb_w, transpose_in1>(in0_cb, in1_cb)));
-                uint32_t in0_index = m * sb_h * a_stride;
-                uint32_t in1_index = n * sb_w;
-                for (uint32_t k = 0; k < inner; ++k) {
+        kb_work(tail_zone, [&]() {
+            if (kb == 1) {
+                PACK((llk_pack_reconfig_l1_acc(1)));
+            }
+            for (uint32_t m = 0; m < in0_num_subblocks; ++m) {
+                for (uint32_t n = 0; n < in1_num_subblocks; ++n) {
+                    tile_regs_acquire();
+                    MATH((pass_begin<sb_h, sb_w, transpose_in1>(in0_cb, in1_cb)));
+                    uint32_t in0_index = m * sb_h * a_stride;
+                    uint32_t in1_index = n * sb_w;
+                    for (uint32_t k = 0; k < inner; ++k) {
 #ifndef SKIP_COMPUTE
-                    UNPACK((llk_unpack_AB_matmul(a_cb, in1_cb, in0_index, in1_index, sb_w, sb_h, block_k)));
-                    MATH((math_call<sb_h, sb_w, transpose_in1>(in0_cb, in1_cb)));
+                        UNPACK((llk_unpack_AB_matmul(a_cb, in1_cb, in0_index, in1_index, sb_w, sb_h, block_k)));
+                        MATH((math_call<sb_h, sb_w, transpose_in1>(in0_cb, in1_cb)));
 #endif
-                    in0_index++;
-                    in1_index += block_n;
+                        in0_index++;
+                        in1_index += block_n;
+                    }
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    // stream_out pushes row groups on the last K-block: offsets are relative to the moving write ptr
+                    const uint32_t pushed = (stream_out && last_kb) ? m * rg_tiles : 0;
+                    const uint32_t col_base = m * rg_tiles + n * sb_w - pushed;
+                    for (uint32_t r = 0; r < sb_h; ++r) {
+                        for (uint32_t c = 0; c < sb_w; ++c) {
+                            pack_tile<true>(r * sb_w + c, partials_cb, col_base + r * block_n + c);
+                        }
+                    }
+                    tile_regs_release();
                 }
-                tile_regs_commit();
-                tile_regs_wait();
-                // stream_out pushes row groups on the last K-block: offsets are relative to the moving write ptr
-                const uint32_t pushed = (stream_out && last_kb) ? m * rg_tiles : 0;
-                const uint32_t col_base = m * rg_tiles + n * sb_w - pushed;
-                for (uint32_t r = 0; r < sb_h; ++r) {
-                    for (uint32_t c = 0; c < sb_w; ++c) {
-                        pack_tile<true>(r * sb_w + c, partials_cb, col_base + r * block_n + c);
+                if constexpr (stream_out) {
+                    if (last_kb) {
+                        cb_push_back(partials_cb, rg_tiles);
+                        if (m > 0) {  // copy the previous row group, one behind the walk
+                            cb_wait_front(partials_cb, rg_tiles);
+                            reconfig_data_format_srca(in1_cb, partials_cb);
+                            copy_init(partials_cb);
+                            PACK((pack_reconfig_data_format(out_cb)));
+                            PACK((llk_pack_reconfig_l1_acc(0)));
+                            cb_reserve_back(out_cb, rg_tiles);
+                            if constexpr (out_relu) {
+                                pack_relu_config(ReluConfig::zero());
+                            }
+                            copy_tiles<copy_batch, Activation>(partials_cb, out_cb, 0, 0, rg_tiles);
+                            if constexpr (out_relu) {
+                                pack_relu_config(ReluConfig::none());  // the walk's partial packs follow
+                            }
+                            cb_push_back(out_cb, rg_tiles);
+                            cb_pop_front(partials_cb, rg_tiles);
+                            // back to the walk
+                            reconfig_data_format_srca(partials_cb, in1_cb);
+                            PACK((pack_reconfig_data_format(partials_cb)));
+                            PACK((llk_pack_reconfig_l1_acc(1)));
+                            matmul_block_init(in0_cb, in1_cb, /*transpose=*/transpose_in1 ? 1 : 0, sb_w, sb_h, block_k);
+                            MATH((set_addrmods()));
+                        }
                     }
                 }
-                tile_regs_release();
             }
-            if constexpr (stream_out) {
-                if (last_kb) {
-                    cb_push_back(partials_cb, rg_tiles);
-                    if (m > 0) {  // copy the previous row group, one behind the walk
-                        cb_wait_front(partials_cb, rg_tiles);
-                        reconfig_data_format_srca(in1_cb, partials_cb);
-                        copy_init(partials_cb);
-                        PACK((pack_reconfig_data_format(out_cb)));
-                        PACK((llk_pack_reconfig_l1_acc(0)));
-                        cb_reserve_back(out_cb, rg_tiles);
-                        if constexpr (out_relu) {
-                            pack_relu_config(ReluConfig::zero());
-                        }
-                        copy_tiles<copy_batch, Activation>(partials_cb, out_cb, 0, 0, rg_tiles);
-                        if constexpr (out_relu) {
-                            pack_relu_config(ReluConfig::none());  // the walk's partial packs follow
-                        }
-                        cb_push_back(out_cb, rg_tiles);
-                        cb_pop_front(partials_cb, rg_tiles);
-                        // back to the walk
-                        reconfig_data_format_srca(partials_cb, in1_cb);
-                        PACK((pack_reconfig_data_format(partials_cb)));
-                        PACK((llk_pack_reconfig_l1_acc(1)));
-                        matmul_block_init(in0_cb, in1_cb, /*transpose=*/transpose_in1 ? 1 : 0, sb_w, sb_h, block_k);
-                        MATH((set_addrmods()));
-                    }
-                }
-            }
-        }
+        });
         cb_pop_front(a_cb, in0_block_tiles);
         cb_pop_front(in1_cb, in1_block_tiles);
         post_k_block(kb, KS::n, last_kb);
@@ -326,6 +349,232 @@ ALWI void matmul_accumulate_interm(
     } else {
         cb_push_back(partials_cb, block_tiles);
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// perf_experiments/last_kblock_finalize: matmul_reload_out -- the bias-free multi-K-block walk with the finalize
+// folded into the last K-block. K deliveries 0..n-2 exactly as matmul_accumulate_interm (packer L1 acc into the
+// fp32 partials; the n-2 spill pushes per row group). The last delivery reloads each subblock's partials into DEST
+// (the numerics of compute_kernel_lib::matmul_block<Out>'s reload: bit-identical to the helper walk), accumulates
+// its MVMULs on top and packs the final tiles straight to out_cb (activation on that pack). The first subblock's
+// reload runs BEFORE the wait on the last delivery (it needs only the partials).
+// RAW-LLK (bypasses copy_init / copy_tile / matmul_block_init for the reload): the reload never leaves matmul mode --
+// the unpacker issues the partials tile's four face UNPACRs itself (the A2D copy MOP is never programmed, the matmul
+// unpack MOP / replay stay live), the math thread issues the fp32-DEST datacopy (ELWADD SrcA + zero SrcB) itself on
+// ADDR_MOD_5 (unused by the raw MVMUL walk), only the SrcA format is switched. No helper or LLK API reloads DEST
+// without reprogramming both threads' MOPs and the matmul address modifiers.
+#ifdef TRISC_MATH
+constexpr uint8_t AM_COPY = ADDR_MOD_5;
+ALWI void set_copy_addrmod() { addr_mod_t{.srca = {.incr = 8}, .srcb = {.incr = 0}, .dest = {.incr = 8}}.set(AM_COPY); }
+ALWI void datacopy_tile_direct() {
+#pragma GCC unroll 4
+    for (uint32_t f = 0; f < 4; ++f) {
+        TTI_ELWADD(0, 0, p_elwise::SRCB_NO_BCAST, AM_COPY, 0);
+        TTI_ELWADD(0, 0, p_elwise::SRCB_NO_BCAST, AM_COPY, 0);
+        TTI_SETRWC(p_setrwc::CLR_AB, 0, 0, 0, 0, p_setrwc::SET_AB);
+    }
+}
+#endif
+#ifdef TRISC_UNPACK
+ALWI void unpack_partials_tile_direct(uint32_t address) {
+    volatile uint32_t* cfg = get_cfg_pointer();
+    wait_for_next_context(2);
+    if (0 == unp_cfg_context) {
+        cfg[THCON_SEC0_REG3_Base_address_ADDR32] = address;
+    } else {
+        cfg[THCON_SEC0_REG3_Base_cntx1_address_ADDR32] = address;
+    }
+    semaphore_post(semaphore::UNPACK_SYNC);
+    TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::TRISC_CFG);
+#pragma GCC unroll 4
+    for (uint32_t f = 0; f < 4; ++f) {
+        TTI_UNPACR(SrcA, 0b1, 0, 0, 0, 1, 1, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+        TTI_UNPACR_NOP(
+            SrcB, 0, 0, p_unpacr_nop::SET_DVALID, 0, p_unpacr_nop::WAIT_LIKE_UNPACR, 0, 0, p_unpacr_nop::UNP_ZEROSRC);
+    }
+    TTI_SETADCZW(p_setadc::UNP_A, 0, 0, 0, 0, 0b0101);
+    t6_semaphore_get(semaphore::UNPACK_SYNC);
+    switch_config_context(unp_cfg_context);
+}
+#endif
+
+// One subblock's partials (row-major in the fronted row group, first column col0, row stride block_n) -> DEST tiles
+// r * sb_w + c. Leaves the walk's matmul state intact (SrcA back on in1's format, x_end back to the whole tile).
+template <uint32_t sb_h, uint32_t sb_w, uint32_t block_n, bool transpose_in1>
+ALWI void reload_subblock_direct(uint32_t in1_cb, uint32_t partials_cb, uint32_t col0) {
+    reconfig_data_format_srca(in1_cb, partials_cb);  // (stalls the unpacker: the cfg writes below are safe)
+    if constexpr (transpose_in1) {
+        // transpose_b: the matmul init armed the SrcA unpacker's in-face transpose (haloize) for in1 -- not for
+        // the partials
+        UNPACK((cfg_reg_rmw_tensix<THCON_SEC0_REG2_Haloize_mode_RMW>(0)));
+    }
+    UNPACK((config_unpacker_x_end<p_setadc::UNP_A>(FACE_R_DIM)));
+#ifdef TRISC_UNPACK
+    {
+        const uint32_t op = get_operand_id(partials_cb);
+        const uint32_t base = get_local_cb_interface(op).fifo_rd_ptr - 1;
+        const uint32_t tsz = get_local_cb_interface(op).fifo_page_size;
+        for (uint32_t r = 0; r < sb_h; ++r) {
+            for (uint32_t c = 0; c < sb_w; ++c) {
+                unpack_partials_tile_direct(base + (col0 + r * block_n + c) * tsz);
+            }
+        }
+    }
+#endif
+#ifdef TRISC_MATH
+    set_copy_addrmod();  // a throttled pass's stock init owns ADDR_MOD_5 in between
+    math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(0);
+    for (uint32_t t = 0; t < sb_h * sb_w; ++t) {
+        datacopy_tile_direct();
+    }
+    TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_ABD_F);
+#endif
+    reconfig_data_format_srca(partials_cb, in1_cb);
+    if constexpr (transpose_in1) {
+        UNPACK((cfg_reg_rmw_tensix<THCON_SEC0_REG2_Haloize_mode_RMW>(1)));
+    }
+    UNPACK((TT_SETADCXX(p_setadc::UNP_A, 4 * FACE_R_DIM * FACE_C_DIM - 1, 0x0)));
+}
+
+template <
+    uint32_t sb_h,
+    uint32_t sb_w,
+    uint32_t in0_num_subblocks,
+    uint32_t in1_num_subblocks,
+    uint32_t block_k,
+    uint32_t num_k_blocks,
+    uint32_t last_block_k,
+    bool transpose_in1 = false,
+    typename Activation = compute_kernel_lib::NoneActivation,
+    bool out_relu = false,
+    typename In0SourceFn = DefaultIn0,
+    typename PostKBlockFn = NoPostKBlock>
+ALWI void matmul_reload_out(
+    uint32_t in0_cb,
+    uint32_t in1_cb,
+    uint32_t partials_cb,
+    uint32_t out_cb,
+    In0SourceFn in0_source = {},
+    PostKBlockFn post_k_block = {}) {
+    constexpr uint32_t block_m = in0_num_subblocks * sb_h;
+    constexpr uint32_t block_n = in1_num_subblocks * sb_w;
+    constexpr uint32_t block_tiles = block_m * block_n;
+    constexpr uint32_t rg_tiles = sb_h * block_n;
+    constexpr uint32_t in0_block_tiles = block_m * block_k;
+    constexpr uint32_t in1_block_tiles = block_k * block_n;
+    using KS = gm_ks::Sched<block_k, num_k_blocks, last_block_k>;
+    static_assert(Walk<sb_h, sb_w>::contiguous, "multi-column column walk (sb_h > sb_w > 1): use the helper");
+    static_assert(KS::n >= 2, "one delivery: no partials");
+    static_assert(!gm_ks::compact_a, "A compaction is the bias walk's");
+
+    reconfig_data_format(in1_cb, in0_cb);
+    PACK((pack_reconfig_data_format(partials_cb)));
+    matmul_block_init(in0_cb, in1_cb, /*transpose=*/transpose_in1 ? 1 : 0, sb_w, sb_h, block_k);
+    MATH((set_addrmods()));
+    PACK((llk_pack_reconfig_l1_acc(0)));
+    cb_reserve_back(partials_cb, block_tiles);
+
+    for (uint32_t kb = 0; kb < KS::n; ++kb) {
+        const uint32_t inner = KS::kv(kb);
+        const bool last_kb = kb == KS::n - 1;
+        const bool spill_last = kb + 2 == KS::n;
+        const uint32_t a_cb = in0_source(kb, in0_cb);  // the tail split's A slot offset (unpack thread)
+        // PERMANENT zones on the last two deliveries (as matmul_accumulate_interm): wait vs work.
+        const bool tail_zone = kb + 2 >= KS::n;
+        if (last_kb) {  // prefetch: subblock (0, 0)'s reload before the wait on the last delivery
+            PACK((pack_reconfig_data_format(out_cb)));
+            PACK((llk_pack_reconfig_l1_acc(0)));
+            if constexpr (out_relu) {
+                pack_relu_config(ReluConfig::zero());
+            }
+            cb_wait_front(partials_cb, rg_tiles);
+            cb_reserve_back(out_cb, rg_tiles);
+            tile_regs_acquire();
+            reload_subblock_direct<sb_h, sb_w, block_n, transpose_in1>(in1_cb, partials_cb, 0);
+        }
+        if (tail_zone) {
+            MaybeDeviceZoneScope("cmp_wait_tail");
+            cb_wait_front(a_cb, in0_block_tiles);
+            cb_wait_front(in1_cb, in1_block_tiles);
+        } else {
+            cb_wait_front(a_cb, in0_block_tiles);
+            cb_wait_front(in1_cb, in1_block_tiles);
+        }
+        kb_work(tail_zone, [&]() {
+            if (kb == 1 && !last_kb) {
+                PACK((llk_pack_reconfig_l1_acc(1)));
+            }
+            for (uint32_t m = 0; m < in0_num_subblocks; ++m) {
+                if (last_kb && m > 0) {
+                    cb_wait_front(partials_cb, rg_tiles);
+                    cb_reserve_back(out_cb, rg_tiles);
+                }
+                for (uint32_t n = 0; n < in1_num_subblocks; ++n) {
+                    if (!(last_kb && m == 0 && n == 0)) {
+                        tile_regs_acquire();
+                        if (last_kb) {
+                            reload_subblock_direct<sb_h, sb_w, block_n, transpose_in1>(in1_cb, partials_cb, n * sb_w);
+                        }
+                    }
+                    MATH((pass_begin<sb_h, sb_w, transpose_in1>(in0_cb, in1_cb)));
+                    uint32_t in0_index = m * sb_h * block_k;
+                    uint32_t in1_index = n * sb_w;
+                    for (uint32_t k = 0; k < inner; ++k) {
+#ifndef SKIP_COMPUTE
+                        UNPACK((llk_unpack_AB_matmul(a_cb, in1_cb, in0_index, in1_index, sb_w, sb_h, block_k)));
+                        MATH((math_call<sb_h, sb_w, transpose_in1>(in0_cb, in1_cb)));
+#endif
+                        in0_index++;
+                        in1_index += block_n;
+                    }
+                    tile_regs_commit();
+                    if constexpr (Activation::activation != KernelActivation::NONE) {
+                        if (last_kb) {
+                            compute_kernel_lib::apply_activation_from_pack<
+                                Activation::activation,
+                                Activation::param0,
+                                Activation::param1,
+                                Activation::param2>(sb_h * sb_w);
+                        } else {
+                            tile_regs_wait();
+                        }
+                    } else {
+                        tile_regs_wait();
+                    }
+                    if (last_kb) {
+                        for (uint32_t r = 0; r < sb_h; ++r) {
+                            for (uint32_t c = 0; c < sb_w; ++c) {
+                                pack_tile<true>(r * sb_w + c, out_cb, n * sb_w + r * block_n + c);
+                            }
+                        }
+                    } else {
+                        const uint32_t pushed = spill_last ? m * rg_tiles : 0;
+                        const uint32_t col_base = m * rg_tiles + n * sb_w - pushed;
+                        for (uint32_t r = 0; r < sb_h; ++r) {
+                            for (uint32_t c = 0; c < sb_w; ++c) {
+                                pack_tile<true>(r * sb_w + c, partials_cb, col_base + r * block_n + c);
+                            }
+                        }
+                    }
+                    tile_regs_release();
+                }
+                if (spill_last) {
+                    cb_push_back(partials_cb, rg_tiles);
+                }
+                if (last_kb) {
+                    cb_pop_front(partials_cb, rg_tiles);
+                    cb_push_back(out_cb, rg_tiles);
+                }
+            }
+        });
+        cb_pop_front(a_cb, in0_block_tiles);
+        cb_pop_front(in1_cb, in1_block_tiles);
+        post_k_block(kb, KS::n, last_kb);
+    }
+    if constexpr (out_relu) {
+        pack_relu_config(ReluConfig::none());
+    }
+    // the packer is left on out_cb's format with L1 accumulation off (as the helper's Out walk)
 }
 
 }  // namespace kw

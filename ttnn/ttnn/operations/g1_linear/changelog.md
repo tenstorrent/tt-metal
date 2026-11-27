@@ -1963,3 +1963,102 @@ None. The B delivery uses `dataflow_kernel_lib` `McastArgs` faces (one-shot fixe
     - `test_bank_fill_plan`: min fill on gate_up, the full pool on 32×15360×3072; the same busiest core and units, fewer working cores; no working core one row above its home.
     - `test_bank_pace_correct`: unpaced / home-paced / all-paced give the same bits.
   - The r3 bench's `G1_LAYOUT` print now shows the gated layout.
+
+## Perf 1 — perf tournament round 1 (PERF FOCUS 1: Qwen3.8 prefill gate_up, 128 tokens, A in L1)
+- Date: 2026-11-27
+- Focus (exact config, all in `SUPPORTED`): A (1,128,5120) bf16 L1 interleaved × B (5120,8704) bfp4_b DRAM → bf16 DRAM, LoFi, fp32_dest_acc_en=True, no bias / activation. Plan: R1b-bank, 110 cores (96 work), block 4×3×32, 5 K-blocks, sb 1×3, depth-3 rings, helper `matmul_block<Out>` walk. Roofline 59.2 µs, stock 105.4 µs.
+
+### Measured breakdown (one fresh run per variant, µs)
+- Full 57.66.
+- Cumulative ablation (`ABLATE_DEFINES`):
+  - compute stubbed 57.9;
+  - A send stubbed 61.0 (slower: the A rounds' throttling keeps the bank B share fair);
+  - B stubbed 45.3;
+  - B alone 58.3;
+  - A alone 42.6;
+  - compute alone 33.2;
+  - everything stubbed 24.2 (the five A-round handshakes alone take ~18 µs, ~3.6 µs per round, including the injector's 256 KB L1 read).
+- Probes:
+  - A ring depth 4: 61.4. Round 4 lands at 36 µs, but B fairness collapses (B max 55 µs).
+  - Raw stream walk forced: 58.7.
+- Zones (new permanent `cmp_wait_tail` / `cmp_kb_tail` in the raw walks; existing `rd_*` / `wr_a_*` / `cmp_*` / `wr_*`):
+  - B's last K-block lands at median 43.8, max 50.5 (the B stream at ~97 % of DRAM peak).
+  - A round 4 lands at 49.0 on every core. It waits for the round-4 injector's own depth-3 slot (free at 43.6), then ~4.8 µs of send.
+  - Compute per 4×3×32 K-block is 4.68 µs = 16.45 cycles/tile-K, the LoFi FPU floor. The last K-block is 5.86 µs (finalize), plus a 0.35 µs output tail.
+- **Ranked bottleneck:**
+  1. The tail after the last delivery: a whole K-block of compute plus the finalize, on top of max(A round 4 at ≈49, late-core B at ≈50–52).
+  2. The last A round's latency: the slot gate plus a 256 KB non-posted multicast.
+  - Roofline-gated out: the B stream (≈97 % of DRAM peak) and the matmul (≈97 % of FPU peak).
+
+### Portfolio (3 experiments, one perf-part-optimizer each)
+
+| Idea | Verdict | Focus before → after (µs) | Domain |
+|---|---|---|---|
+| `bank_k_tail_split`: cut the last K delivery into pieces (B ring + compute through `KS`). (b) A rounds whole, the tail pieces read the one A slot; (a) the A round split too | **WIN (marginal)** for (b) | fork 58.86 → 57.37 (2 pieces), 57.25 (3 pieces); (a) 58.17 flat | every R1b A-stream walk; m32 −3.6 %. Measured regression on 2-slot B rings (out_proj +6.8 %, o_proj +5.7 %); transpose_a / residency inexpressible |
+| `last_kblock_finalize`: reload the fp32 partials into DEST raw, without leaving matmul mode, and prefetch subblock (0,0) before the last wait (`kw::matmul_reload_out`) | **WIN**, bit-identical to the helper | fork 58.35 → 57.54. Isolated last K-block + finalize over pure math: helper +1202 ns, stream +1141, reload_direct_pf +667 (DM-bound) | every `kwalk_expressible` multi-K-block bias-free walk; R4 flat. UnpackToDestFp32 variant (stream numerics) +0.6 µs, not taken |
+| `a_round_latency`: posted multicast payload for the rotating injectors (`gm_tx::PostedSender`) | **WIN (narrow)**: focus flat | fork 57.94 → 57.91. Isolated round 4.83 → 3.84 µs | down_l1 −6 %, qkvg −5 %, m256 gate_up −3.7 %, down_dram −2.9 %. Two-NoC split BLOCKED (hangs: NoC0 is the reader's under dedicated-NoC mode). Least-loaded injector placement REGRESSION (60.3–60.8) |
+
+Side finding (`last_kblock_finalize`): silu / gelu on the final pack are bound by the packer-thread SFPU, +11.9 / +23.2 µs over the floor on this block (whole-op silu 68.9 vs 58.3 µs). This is the bigger lever for activation cells.
+
+### Graduated (all three; they do not conflict, and they compose)
+1. **Raw partials reload for the last K-block** (`kw::matmul_reload_out`, `g1_linear_kwalk.hpp`; compute `reload_walk`).
+   - It is the one path for every bias-free multi-K-block walk that took the helper `matmul_block<Out>` walk. That helper branch now serves only the walks the raw walk cannot express.
+   - Carve-outs:
+     - (correctness / precision) the streamed raw walk (`none_raw_walk`) keeps its exact fp32-partials copy. The SrcA reload drops partial mantissa bits there (16-bit DEST rel RMS 0.0070 → 0.0103), a precision trade this op does not make.
+     - (inexpressible) `kwalk_expressible` false (transpose_a, residency, multi-column column walk), block_batches > 1, and one-K-block walks keep the helper.
+   - It carries the tail split's in0 / post hooks and the new tail zones.
+2. **K tail split, A rounds whole** (`GM_K_TAIL` + `GM_A_WHOLE_TAIL`; host `bank_k_tail`, `BANK_K_TAIL = 2`).
+   - It covers every R1b A-stream walk (mode 2), bank-local **and flat**. The subagent's `placement == "bank"` allow-list was removed: untested is not excluded, and golden covers the flat R1b transpose_b cells.
+   - The writer pushes `tail − 1` phantom slots after each block's last round. The compute reads every piece out of the one A slot (`TailAIn0` / `TailAPost`, raw CB read pointer).
+   - Carve-outs:
+     - (measured regression) a B ring of < 3 slots: out_proj 19.80 → 21.14, o_proj 18.97 → 20.05.
+     - (inexpressible) transpose_a, residency, one K-block.
+   - in_proj (128×5120×4160) showed +1.4 / +3.1 % in two family reps. A direct on / off toggle measured 47.5 / 49.7 / 49.8 (off) vs 47.9 / 50.1 (on), which is noise, so in_proj keeps the unified path.
+3. **Posted A-round payload** (`kernels/g1_linear_tx_posted.hpp`, writer rotating `wr_a_send`).
+   - It is unconditional on every rotating-injector walk; the subagent's `ACT_STREAM_POSTED` knob and its fallback were removed.
+   - Carve-out (inexpressible): a multi-rectangle receiver set gets no `GM_TX_*` defines and keeps the helper send (`PostedSender` multicasts one rectangle).
+   - The fixed single-injector R1b path, the R4 A rounds and the R1a lines are on other sender configs and still use the helper (not expressed yet; see Helper bypasses).
+
+### Whole op (device µs; alternating HEAD vs graduated runs in one session, profiler CSV)
+- **Focus gate_up_l1:**
+  - HEAD 57.91 / 57.99 / 58.00 / 58.0 / 58.8;
+  - graduated 56.93 / 56.95 / 57.04 / 56.63 / 56.69 / 56.31 / 57.5 / 56.6;
+  - median 58.0 → 56.8, **−2.1 %: inside the 2–3 % noise band, so it is not claimed as a win** (the two sets do not overlap).
+  - Timeline: A round 4 lands at 46.5 (was 49.0); median core end 52.1 (was 54.7), latest 55.8 (was 57.1). The tail pieces cost 2.39 + 2.79 µs.
+- **Bank family** (2 reps each side, HEAD → graduated):
+
+  | Shape | HEAD | Graduated | Change |
+  |---|---|---|---|
+  | down_l1 128×4352×5120 | 36.2 / 36.1 | 34.4 / 34.4 | **−4.8 %** |
+  | qkvg_dram 128×5120×3584 | 41.5 / 41.8 | 39.2 / 39.3 | **−5.8 %** |
+  | down_dram | 36.9 / 37.1 | 35.5 / 35.4 | **−4.2 %** |
+  | m64 gate_up | 59.4 / 60.0 | 57.6 / 57.8 | **−3.5 %** |
+  | out_proj_l1 | 19.9 / 19.9 | 19.2 / 19.2 | **−3.5 %** (reload walk only; tail gated off) |
+
+  - Within noise: o_proj 19.0 → 18.6–18.7; gate_up_dram 60.0 / 60.2 → 58.9 / 59.4; FLUX.2 linear_2 fp32 156.8 / 157.1 → 155.6 / 155.7; FLUX.2 linear_2 bf16 156.0 / 156.2 → 154.5 / 154.4; m32 114.3 / 115.2 → 112.0 / 111.1; m256 gate_up 87.4 / 86.9 → 86.0 / 85.8; m256 bf8 143.6 / 145.1 → 146.2 / 138.6; m512 177.6 / 179.0 → 178.6 / 178.8; in_proj (see above).
+- **Guard set** (`test_g1_linear_perf1_guard.py`, one representative > 32 tiles per non-bank interleaved path, 2 reps):
+  - R1a mid-M 1024×2048×4096 bf8b: 96.9 / 98.0 → 92.2 / 92.3, **−5.4 %** (reload walk).
+  - Flat: R1a 1024², stock 384×1024², R1e 4096×256×128, R1d batched, R1b flat transpose_b, FLUX.2 linear_1 bf16.
+  - Outputs bit-identical on every case (same PCC / RMS).
+- **R4 dram_sharded** (`test_g1_linear_r4_bench.py::test_decode`, 10 cases × 2 reps): all flat, bit-identical (down 28.2 / 28.0 → 27.8 / 27.8; LM head 98.6 / 102.0 → 101.6 / 99.1, noise).
+- **No measured material regression on any supported cell.**
+
+### Correctness
+- Golden `eval/golden_tests/g1_linear/`, all 2238 tests in 9 chunks: test_op 8 × (180 passed, 36 skipped, 36 xfailed); test_op_loose + test_regression + test_translated 205 passed, 17 skipped. **0 failed.** The xfails are the permanent EXCLUSIONS.
+- Unit: `test_g1_linear.py` + `test_g1_linear_regimes.py` + `test_g1_linear_r5_bank_layout.py`, 171 passed.
+- Focus PCC 0.999993, rel RMS 0.00487 → 0.00489 (the tail split's K-piece order; the reload walk alone is bit-identical).
+
+### What binds now (for round 2)
+The late-B cores. Their 4th B K-block lands at ≈45.4 µs and they are compute-bound from there: K-block 3 (4.7 µs), then two tail pieces (2.4 + 2.8 µs). B fairness (which cores get their bank share last) and the per-core compute after a late delivery are the levers left. The A path is no longer the wall: round 4 lands at 46.5.
+
+### Helper bypasses
+| helper | kind | what was missing / hard | helper ns | raw ns | site |
+|---|---|---|---|---|---|
+| `compute_kernel_lib::matmul_block` (`LastBlockTarget::Out`) | capability | No last-K-block reload mode that keeps the matmul state live: Out reprograms both threads' MOPs, the replay buffer and the address modifiers twice per subblock (copy_init + matmul_block_init) to reload partials. There is also no hook to issue the first subblock's reload before the operand wait. | 36461 (isolated 5-K-block walk, DM-bound; whole op 58350) | 35926 (whole op 57540) | `kernels/g1_linear_kwalk.hpp:453` (`kw::matmul_reload_out`) |
+| `compute_kernel_lib::matmul_block` (`In0SourceFn` / input policy) | capability | No per-K-block in0 tile base offset (`In0SourceFn` swaps only the CB id; in0_index always starts at the subblock offset; no twin of `NoIn1BaseOffset`), and no in0 policy that keeps one slot fronted across several K deliveries. The tail pieces therefore write the unpacker's CB read pointer and the writer pushes phantom slots. Suggested: an `In0BaseOffsetFn` plus a retain-across-pieces policy. | 58860 (unsplit walk, fork) | 57370 (fork, 2 pieces) | `kernels/g1_linear_compute.cpp:158` (`TailAIn0` / `TailAPost`) |
+| `dataflow_kernel_lib` mcast `SenderPipe::send()` | capability | The payload is always non-posted, so every 16 KB packet collects 109 write acks. There is no `send<Posted>()`, and the pipe's semaphores / args are private, so the bindings are pulled from `SenderPipeType`'s template parameters. A dual-NoC payload split is also not expressible (it would need dynamic-NoC mode on both DM kernels). | 4830 per 256 KB round (isolated) | 3840 | `kernels/g1_linear_writer.cpp:453`, `kernels/g1_linear_tx_posted.hpp:49` |
+
+### Artifacts
+- `perf_experiments/{bank_k_tail_split,last_kblock_finalize,a_round_latency}/`: the forks, benches, diffs and scripts. Tests there need `--import-mode=prepend`.
+- `tests/ttnn/unit_tests/operations/g1_linear/test_g1_linear_perf1_guard.py`.
+- Breadcrumbs: `agent_logs/perf-coordinator_breadcrumbs.jsonl`.

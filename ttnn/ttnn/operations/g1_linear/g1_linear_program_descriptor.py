@@ -325,6 +325,11 @@ ACT_STREAM_INJECTOR = 0
 ACT_STREAM_INJECTORS = 3
 # R1b NoC: the writer RISC's (BRISC, WriterConfigDescriptor).
 ACT_STREAM_NOC = ttnn.NOC.NOC_1
+# Perf 1: the R1b rotating injectors' round payload is POSTED multicast (kernels/g1_linear_tx_posted.hpp,
+# perf_experiments/a_round_latency) on every rotating walk whose receivers are one rectangle: one 256 KB round 4.83 ->
+# 3.84 us in isolation (no per-packet write acks from 109 receivers). Qwen3.8 M = 128 down (A in L1) 36.1 -> 33.9 us,
+# qkvg 41.7 -> 39.5, M = 256 gate_up 87.1 -> 83.9; PERF FOCUS 1 and the rest flat (B-bound tails). Carve-out
+# (inexpressible): a multi-rectangle receiver set keeps the helper's send (PostedSender multicasts one rectangle).
 # R1b bank-local B stream (Refinement 15). An interleaved DRAM page p lives in bank p % banks at bank offset
 # (p // banks) * page, so the B columns n, n + banks, n + 2 * banks, ... of one K row are consecutive pages of ONE
 # bank. Small-M weight streaming was bound by the B stream's per-tile reads (Qwen3.8 M = 128 gate_up: 576 B bfp4
@@ -1980,6 +1985,11 @@ def create_program_descriptor(
                 k.defines = list(k.defines) + [("GM_B_PACE", str(reader_pace[id(k)]))]
         writer.defines = list(writer.defines) + [("GM_OUT_STRIDE", str(out_stride))]
     _attach_k_head_ramp(readers, compute, blk, mode, geom.has_bias, writer if split else None, geom.transpose_a)
+    k_tail = bank_k_tail(geom, grid, blk, mode)
+    if k_tail > 1:
+        defs = [("GM_K_TAIL", str(k_tail))] + ([("GM_A_WHOLE_TAIL", "1")] if BANK_A_WHOLE_TAIL else [])
+        for k in (*readers, writer, compute):
+            k.defines = list(k.defines) + defs
     walk, *streams = split_cost_terms(geom, grid, blk)
     # The raw bias-free walk carries the activation on its streamed last-K-block copy (Refinement 2): every activation.
     if NONE_RAW_WALK and not geom.has_bias and walk >= NONE_RAW_WALK_MIN_RATIO * max(streams):
@@ -1995,6 +2005,31 @@ def create_program_descriptor(
         ]
     descriptor.kernels = [*readers, writer, compute]
     return descriptor
+
+
+# perf_experiments/bank_k_tail_split: K tail split on the R1b bank walk (kernels/g1_linear_kschedule.hpp GM_K_TAIL):
+# the last K delivery is cut into BANK_K_TAIL pieces (wider first), so after a core's last B bytes land only one
+# piece's compute is left. BANK_A_WHOLE_TAIL (variant (b), GM_A_WHOLE_TAIL): the A rounds stay whole (the last
+# round carries all of the last K-block) and only B + compute are split; False = variant (a): every piece is also
+# its own A round. 1 = off.
+BANK_K_TAIL = 2
+BANK_A_WHOLE_TAIL = True
+BANK_K_TAIL_MIN_DEPTH = 3  # B ring slots (see bank_k_tail)
+
+
+def bank_k_tail(geom: Geometry, grid: GridChoice, blk: "Blocking", mode: int) -> int:
+    """GM_K_TAIL for an R1b walk, bank-local or flat (1 = off): the writer's A stream (mode 2), more than one K-block, no residency,
+    no transpose_a (its PreKBlockFn transposes one whole A slot per delivery), and a B ring of >= 3 slots: every piece
+    occupies one nominal B slot, so in a 2-deep ring the last piece's read waits for the first K-block's compute to
+    free its slot (the prefetch the whole last K-block had) -- measured: out_proj 128x1536x5120 (2 K-blocks, depth 2)
+    19.80 -> 21.14 us, o_proj (A in DRAM) 18.97 -> 20.05 us."""
+    if BANK_K_TAIL <= 1 or mode != 2 or blk.num_k_blocks <= 1:
+        return 1
+    if blk.depth_weight < BANK_K_TAIL_MIN_DEPTH:
+        return 1
+    if blk.weight_resident or blk.act_resident or geom.transpose_a:
+        return 1
+    return min(BANK_K_TAIL, blk.last_block_k_tiles)
 
 
 def bank_fill_min(geom: Geometry, grid: GridChoice):
@@ -2129,10 +2164,34 @@ def _attach_act_stream(descriptor, writer, core_ranges, device, injectors=1):
             sender_order=ttnn.McastCoreOrder.RowMajor,
         )
         writer.defines = list(writer.defines) + [("GM_ACT_INJECTORS", str(injectors))]
+        writer.defines = list(writer.defines) + _posted_send_defines(core_ranges, device)
     else:
         sender = ttnn.McastFixedSenderConfig(sender_index=ACT_STREAM_INJECTOR)
     mc = ttnn.Mcast(device, config, core_ranges, core_ranges.num_cores(), sender, ttnn.McastCoreOrder.RowMajor)
     mc.attach(descriptor, "act", [writer], 0)  # the only channel of an R1b program (R1a's are absent)
+
+
+def _posted_send_defines(core_ranges, device):
+    """Perf 1 posted send (kernels/g1_linear_tx_posted.hpp): the rotating send's raw posted path needs the rectangle in
+    the writer NoC's routing order and the ack / destination counts. Not one rectangle: no defines (the helper send)."""
+    cores = ttnn.corerange_to_cores(core_ranges, None, True)
+    xs, ys = [c.x for c in cores], [c.y for c in cores]
+    x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
+    if (x1 - x0 + 1) * (y1 - y0 + 1) != len(cores):
+        return []
+    lo = device.worker_core_from_logical_core(ttnn.CoreCoord(x0, y0))
+    hi = device.worker_core_from_logical_core(ttnn.CoreCoord(x1, y1))
+    s, e = (hi, lo) if ACT_STREAM_NOC == ttnn.NOC.NOC_1 else (lo, hi)
+    n = str(len(cores) - 1)
+    return [
+        ("GM_TX_POSTED", "1"),
+        ("GM_TX_ACKS", n),
+        ("GM_TX_DESTS", n),
+        ("GM_TX_SX", str(s.x)),
+        ("GM_TX_SY", str(s.y)),
+        ("GM_TX_EX", str(e.x)),
+        ("GM_TX_EY", str(e.y)),
+    ]
 
 
 def _attach_split_lines(descriptor, readers, writer, grid, core_ranges, device):
