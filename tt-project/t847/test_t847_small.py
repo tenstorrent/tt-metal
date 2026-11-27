@@ -2,7 +2,8 @@
 # 10 s geometry (T847_ROWS rows per device, 9216), dynamic-length programs, transient CCL buffers, called as the
 # transformer calls it: the one-hot gather matrix and the adaLN tile-row tables built once and passed in
 # (T847_TILEROW=0: without the tile-row tables, the per-token modulation of the norms).
-# The setup is test_minimax_h3_transformer_block_perf's (random weights, the pipeline's own packing sizes).
+# The setup is test_minimax_h3_transformer_block_perf's (random weights, the pipeline's own packing sizes),
+# without the H3 diffusers fork that test imports.
 # Every part of the block's forward is labelled with the device-operation ids it issued (the profiler's run id of a
 # program is that id << 10 | chip), so sum847.py can name each program of the device profiler's csv:
 #   proj, tables   the adaLN projection and its six tables (the served path projects once per denoise, not per block)
@@ -23,8 +24,6 @@ import time
 from pathlib import Path
 
 import torch
-from diffusers.models.transformers.transformer_minimax_h3 import MINIMAX_H3_MODALITY_NUM, MiniMaxH3RotaryPosEmbed
-from diffusers.models.transformers.transformer_minimax_h3 import MiniMaxH3TransformerBlock as TorchMiniMaxH3Block
 
 import ttnn
 from models.tt_dit.models.transformers.minimax_h3.adaln_tilerow import tilerow_remap
@@ -41,9 +40,61 @@ from models.tt_dit.tests.models.minimax_h3.common import (
     packed_layout,
     upload_rope,
 )
+from models.tt_dit.pipelines.minimax_h3.packing import (
+    MINIMAX_H3_AUDIO_CHANNELS,
+    MINIMAX_H3_FPS,
+    MINIMAX_H3_MODALITY_NUM,
+    audio_latent_num_frames,
+    build_rope_tables,
+    packed_sequence_length,
+    resolve_canvas_size,
+    video_latent_num_frames,
+)
+from models.tt_dit.pipelines.minimax_h3.policy import align_num_frames
 from models.tt_dit.tests.models.minimax_h3.common_av import CALIBRATED_FOX_PROMPT_NUM_TOKENS
-from models.tt_dit.tests.models.minimax_h3.test_transformer_minimax_h3 import _packed_sizes, logical_length_tensor
 from models.tt_dit.utils.tensor import bf16_tensor_2dshard, from_torch
+
+# No import of the H3 diffusers fork or of test_transformer_minimax_h3 (which imports it): exabox's env has no fork
+# (job 241744 died on it at collection). _packed_sizes and the logical-length tensor are that test file's.
+
+
+def _packed_sizes(duration_s, num_text):
+    height, width = resolve_canvas_size(16, 9)
+    grid_h, grid_w = height // 16 // 2, width // 16 // 2  # VAE spatial downsample 16, patch (1, 2, 2)
+    num_frames = align_num_frames(int(duration_s * MINIMAX_H3_FPS))
+    num_audio_latents = audio_latent_num_frames(num_frames)
+    num_video = video_latent_num_frames(num_frames) * grid_h * grid_w
+    return {
+        "height": height,
+        "width": width,
+        "num_frames": num_frames,
+        "grid_h": grid_h,
+        "grid_w": grid_w,
+        "num_video": num_video,
+        "num_audio": num_audio_latents * MINIMAX_H3_AUDIO_CHANNELS,
+        "num_text": num_text,
+        "seq_len": packed_sequence_length(num_text, num_audio_latents, num_video),
+    }
+
+
+def _random_block_state():  # the reference block's 12 tensors by name and shape (as transformer_blocks.0 holds them)
+    c = REAL_BLOCK_CONFIG
+    hidden, head_dim, ffn = c["hidden_size"], c["attention_head_dim"], c["ffn_dim"]
+    inner, adaln = c["num_attention_heads"] * head_dim, 6 * MINIMAX_H3_MODALITY_NUM * hidden
+    shapes = {
+        "adaln_proj.linear.weight": (adaln, c["time_embed_dim"]),
+        "attn.to_q.weight": (inner, hidden),
+        "attn.to_k.weight": (inner, hidden),
+        "attn.to_v.weight": (inner, hidden),
+        "attn.to_out.0.weight": (hidden, inner),
+        "ff.net.0.proj.weight": (2 * ffn, hidden),
+        "ff.net.2.weight": (hidden, ffn),
+    }
+    state = {name: torch.randn(shape) * 0.02 for name, shape in shapes.items()}
+    state["adaln_proj.linear.bias"] = torch.zeros(adaln)
+    for name, n in (("norm1", hidden), ("norm2", hidden), ("attn.norm_q", head_dim), ("attn.norm_k", head_dim)):
+        state[f"{name}.weight"] = torch.ones(n)
+    return state
 
 
 def _on_term(signum, frame):  # the job's time limit: unwind like Ctrl-C so the fixture closes the mesh
@@ -91,10 +142,7 @@ def test_t847_small(mesh_device, sp_axis, tp_axis, num_links, is_fsdp, topology,
         sizes["num_text"], sizes["num_audio"], sizes["num_video"], (sizes["grid_h"], sizes["grid_w"]), padded_len
     )
     adaln_indices = timestep_indices * MINIMAX_H3_MODALITY_NUM + tags.clamp(min=0)
-    torch_block = TorchMiniMaxH3Block(**REAL_BLOCK_CONFIG).to(torch.float32)
-    rope = MiniMaxH3RotaryPosEmbed(rope_freq_dim=ROPE_FREQ_DIM, rope_theta=ROPE_THETA)
-    with torch.no_grad():
-        rope_cos, rope_sin = rope(position_ids)
+    rope_cos, rope_sin = build_rope_tables(position_ids, rope_freq_dim=ROPE_FREQ_DIM, rope_theta=ROPE_THETA)
     rope_cos, rope_sin = prepare_rope_tables(rope_cos, rope_sin, REAL_BLOCK_CONFIG["attention_head_dim"])
 
     ccl_manager = CCLManager(mesh_device=mesh_device, num_links=num_links, topology=topology)
@@ -113,8 +161,7 @@ def test_t847_small(mesh_device, sp_axis, tp_axis, num_links, is_fsdp, topology,
         dynamic_length=True,
         use_persistent_ccl_buffers=False,  # as the 4x8 pipeline preset runs the DiT
     )
-    tt_block.load_torch_state_dict(torch_block.state_dict())
-    del torch_block
+    tt_block.load_torch_state_dict(_random_block_state())
 
     def row_indices(values):  # the pipeline's _row_indices
         return from_torch(
@@ -135,7 +182,13 @@ def test_t847_small(mesh_device, sp_axis, tp_axis, num_links, is_fsdp, topology,
     )
     tt_adaln = row_indices(adaln_indices)
     tt_rope_cos, tt_rope_sin = upload_rope(rope_cos, rope_sin, mesh_device=mesh_device, sp_axis=sp_axis)
-    logical_n = logical_length_tensor(mesh_device, seq_len)
+    logical_n = from_torch(
+        torch.tensor([seq_len], dtype=torch.int64).reshape(1, 1, 1, 1),
+        device=mesh_device,
+        dtype=ttnn.uint32,
+        layout=ttnn.Layout.ROW_MAJOR,
+        mesh_axes=[..., None, None],
+    )
 
     # what the transformer builds once per forward and hands to every block
     onehot = tt_block.onehot_table(tt_adaln, NUM_SLOTS)
