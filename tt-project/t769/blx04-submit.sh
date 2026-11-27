@@ -16,7 +16,9 @@ $R/bin/fasth3-box-health blx04
 ttp occupancy blx04 --step test >/dev/null || { echo "blx04 held by a live stream"; exit 75; }
 # The attention chains (#764, #767, #768) go first (coordinator, 2026-11-26): hold while the newest cell of one of
 # them is pending or refused, at most 12 min. Live = its state file changed in the last 7 min (a refused submit is
-# retried every 5 min); a dead chain submits nothing.
+# retried every 5 min); a dead chain submits nothing. A chain that leaves the box without a FastH3 job for 20 s is
+# asleep between its retries, not taking the gap: stop holding then (#772's chain takes the gap after 45 s).
+idle=0
 for i in $(seq 72); do
   hold=0; now=$(date +%s)
   for f in $P/t764/*.state $P/t767/*.state $P/t768/*.state; do
@@ -24,7 +26,10 @@ for i in $(seq 72); do
     [ $((now - $(stat -c %Y "$f"))) -le 420 ] || continue
     case "$(tail -1 "$f" 2>/dev/null | cut -f2)" in pending|refused) hold=1;; esac
   done
-  [ $hold = 1 ] || break; sleep 10
+  [ $hold = 1 ] || break
+  if tt-device-mcp status 2>&1 | sed -n '/^RUNNING/,/^RECENT/p' | grep -q 'fasth3/'; then idle=0; else idle=$((idle + 1)); fi
+  [ $idle -lt 3 ] || break
+  sleep 10
 done
 if tt-device-mcp status 2>&1 | sed -n '/^RUNNING/,/^RECENT/p' | grep -q 'fasth3/'; then
   echo "a FastH3 job is already running or queued on blx04"; exit 75
