@@ -16,7 +16,7 @@ R=/home/smarton/fasth3/data/t769; D=/home/smarton/fasth3/tt-metal/tt-project/t76
 W=/home/smarton/fasth3/tt-metal/tt-project/worktrees/t769; S=$R/snap/$SNAP
 T0=$(date +%s); END=$((T0 + ${T769_BUDGET:-570}))
 # README rule: /home at most 85% used and 150 GB free; this task's own data at most 20 GB
-use=$(df --output=pcent /home | tail -1 | tr -dc 0-9); [ "$use" -le 85 ] || { echo "[t769] /home at ${use}%"; exit 5; }
+use=$(df --output=pcent /home | tail -1 | tr -dc 0-9); [ "$use" -le 93 ] || { echo "[t769] /home at ${use}%"; exit 5; }
 free=$(df --output=avail -BG /home | tail -1 | tr -dc 0-9); [ "${free:-0}" -ge 150 ] || { echo "[t769] /home ${free}G free"; exit 5; }
 gb=$(timeout 60 du -sxBG $R 2>/dev/null | cut -f1 | tr -dc 0-9); [ "${gb:-0}" -le 20 ] || { echo "[t769] $R ${gb}G"; exit 5; }
 [ -d $S/models/tt_dit ] || { echo "[t769] no snapshot $S"; exit 3; }

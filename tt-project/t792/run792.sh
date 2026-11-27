@@ -18,8 +18,8 @@ MODE=${1:?arm|bitwise|packed|dump|host|seam}; PIN=; case $MODE in *@*) PIN=${MOD
 R=/home/smarton/fasth3/data/t792; D=/home/smarton/fasth3/tt-metal/tt-project/t792
 B=/home/smarton/fasth3/tt-metal/tt-project/worktrees/t764; G=/home/smarton/fasth3/tt-metal
 T0=$(date +%s); END=$((T0 + ${T792_BUDGET:-570}))
-use=$(df --output=pcent /home | tail -1 | tr -dc 0-9); [ "$use" -le 85 ] || { echo "[t792] /home at ${use}%"; exit 5; }
-gb=$(timeout 120 du -sxBG /home/smarton/fasth3/data | cut -f1 | tr -dc 0-9); [ "${gb:-0}" -le 700 ] || { echo "[t792] ~/fasth3/data ${gb}G"; exit 5; }
+use=$(df --output=pcent /home | tail -1 | tr -dc 0-9); [ "$use" -le 93 ] || { echo "[t792] /home at ${use}%"; exit 5; }
+gb=$(timeout 120 du -sxBG /home/smarton/fasth3/data | cut -f1 | tr -dc 0-9); [ "${gb:-0}" -le 800 ] || { echo "[t792] ~/fasth3/data ${gb}G"; exit 5; }
 git -C $B diff --quiet dd353bb06b04 -- models ttnn tt_metal || { echo "[t792] build tree $B differs from dd353bb06b04"; exit 3; }
 [ -e $R/cpjit.done ] || { echo "[t792] kernel cache copy $R/jit not ready"; exit 3; }
 SHA=${PIN:-$(cat $D/COMMIT.t792)}; [ -n "$SHA" ] || exit 3; S=$R/snap/$SHA

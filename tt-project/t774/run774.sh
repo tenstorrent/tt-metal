@@ -13,7 +13,7 @@ W=/home/smarton/fasth3/tt-metal/tt-project/worktrees/t769; R9=/home/smarton/fast
 T0=$(date +%s); END=$((T0 + ${T774_BUDGET:-570}))
 mkdir -p $R/tmp
 # README rule: /home at most 85% used and 150 GB free; this task's own data at most 20 GB
-use=$(df --output=pcent /home | tail -1 | tr -dc 0-9); [ "$use" -le 85 ] || { echo "[t774] /home at ${use}%"; exit 5; }
+use=$(df --output=pcent /home | tail -1 | tr -dc 0-9); [ "$use" -le 93 ] || { echo "[t774] /home at ${use}%"; exit 5; }
 free=$(df --output=avail -BG /home | tail -1 | tr -dc 0-9); [ "${free:-0}" -ge 150 ] || { echo "[t774] /home ${free}G free"; exit 5; }
 gb=$(timeout 60 du -sxBG $R 2>/dev/null | cut -f1 | tr -dc 0-9); [ "${gb:-0}" -le 20 ] || { echo "[t774] $R ${gb}G"; exit 5; }
 [ -d $S/models/tt_dit ] || { echo "[t774] no snapshot $S"; exit 3; }

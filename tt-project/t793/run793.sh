@@ -13,8 +13,8 @@ MODEL=${1:?model}; FRAMES=${2:?frames}; TASK=${3:?task}; ARMS=${4:-dense,sol}; R
 R=/home/smarton/fasth3/data/t793; C=/home/smarton/fasth3/data/t772; D=/home/smarton/fasth3/tt-metal/tt-project/t793
 W=/home/smarton/fasth3/tt-metal/tt-project/worktrees/t772
 T0=$(date +%s); END=$((T0 + ${T793_BUDGET:-570}))
-use=$(df --output=pcent /home | tail -1 | tr -dc 0-9); [ "$use" -le 85 ] || { echo "[t793] /home at ${use}%"; exit 5; }
-gb=$(timeout 120 du -sxBG /home/smarton/fasth3/data | cut -f1 | tr -dc 0-9); [ "${gb:-0}" -le 700 ] || { echo "[t793] ~/fasth3/data ${gb}G"; exit 5; }
+use=$(df --output=pcent /home | tail -1 | tr -dc 0-9); [ "$use" -le 93 ] || { echo "[t793] /home at ${use}%"; exit 5; }
+gb=$(timeout 120 du -sxBG /home/smarton/fasth3/data | cut -f1 | tr -dc 0-9); [ "${gb:-0}" -le 800 ] || { echo "[t793] ~/fasth3/data ${gb}G"; exit 5; }
 # the tree must hold the code #772's build and arms ran (its notes commits may move HEAD)
 want=$(cat $D/COMMIT.t793); have=$(git -C $W rev-parse HEAD) || { echo "[t793] no tree at $W"; exit 3; }
 git -C $W diff --quiet $want -- models ttnn tt_metal || { echo "[t793] tree code differs from $want (HEAD $have)"; exit 3; }

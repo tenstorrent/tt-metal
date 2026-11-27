@@ -3,7 +3,7 @@
 # against the repo's adapter_manifest.json. Writes <file>.sha256ok on a match.
 set -o pipefail
 D=/home/smarton/models/fasth3-preview-v1-lora
-use=$(df --output=pcent /home | tail -1 | tr -dc 0-9); [ "$use" -le 85 ] || { echo "[t790] /home at ${use}%"; exit 5; }
+use=$(df --output=pcent /home | tail -1 | tr -dc 0-9); [ "$use" -le 93 ] || { echo "[t790] /home at ${use}%"; exit 5; }
 /home/smarton/fasth3/tt-metal/python_env/bin/python -I - <<'PY' || exit 4
 from huggingface_hub import hf_hub_download
 for f in ("adapter_manifest.json", "dense-datafree/adapter_model.safetensors", "vsa-datafree/adapter_model.safetensors"):

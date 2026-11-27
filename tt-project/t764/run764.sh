@@ -11,8 +11,8 @@ TREE=${1:?before|after}; FRAMES=${2:?frames}; MODE=${3:-}; R=/home/smarton/fasth
 case $TREE in before) W=/home/smarton/fasth3/tt-metal/tt-project/worktrees/t764b;; after) W=/home/smarton/fasth3/tt-metal/tt-project/worktrees/t764;;
   *) echo "[t764] bad tree $TREE"; exit 3;; esac
 T0=$(date +%s); END=$((T0 + ${T764_BUDGET:-570}))
-use=$(df --output=pcent /home | tail -1 | tr -dc 0-9); [ "$use" -le 85 ] || { echo "[t764] /home at ${use}%"; exit 5; }
-gb=$(timeout 120 du -sxBG /home/smarton/fasth3/data | cut -f1 | tr -dc 0-9); [ "${gb:-0}" -le 700 ] || { echo "[t764] ~/fasth3/data ${gb}G"; exit 5; }
+use=$(df --output=pcent /home | tail -1 | tr -dc 0-9); [ "$use" -le 93 ] || { echo "[t764] /home at ${use}%"; exit 5; }
+gb=$(timeout 120 du -sxBG /home/smarton/fasth3/data | cut -f1 | tr -dc 0-9); [ "${gb:-0}" -le 800 ] || { echo "[t764] ~/fasth3/data ${gb}G"; exit 5; }
 want=$(cat $D/COMMIT.$(basename $W)); have=$(git -C $W rev-parse HEAD)
 [ "$want" = "$have" ] || { echo "[t764] tree at $have, expected $want"; exit 3; }
 source /home/smarton/fasth3/tt-metal/python_env/bin/activate

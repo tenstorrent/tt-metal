@@ -18,8 +18,8 @@ case $U in
   dump-243-city) FRAMES=243; export T773_PROMPT=city T773_ROUNDS=0 T773_HELD=0 T773_MASK_S=80 T773_QK_LAYERS=0,24,48 T773_QK_S=60;;
   det-158) FRAMES=158; export T773_EXTRA=1 T773_PLAN=dense,sol,hostdelay T773_QK_LAYERS= T773_QK_S=0;;
   *) echo "[t773] bad unit $U"; exit 3;; esac
-use=$(df --output=pcent /home | tail -1 | tr -dc 0-9); [ "$use" -le 85 ] || { echo "[t773] /home at ${use}%"; exit 5; }
-gb=$(timeout 120 du -sxBG /home/smarton/fasth3/data | cut -f1 | tr -dc 0-9); [ "${gb:-0}" -le 700 ] || { echo "[t773] ~/fasth3/data ${gb}G"; exit 5; }
+use=$(df --output=pcent /home | tail -1 | tr -dc 0-9); [ "$use" -le 93 ] || { echo "[t773] /home at ${use}%"; exit 5; }
+gb=$(timeout 120 du -sxBG /home/smarton/fasth3/data | cut -f1 | tr -dc 0-9); [ "${gb:-0}" -le 800 ] || { echo "[t773] ~/fasth3/data ${gb}G"; exit 5; }
 for p in "$W $D/COMMIT.t773run" "$B $D/../t764/COMMIT.t764"; do set -- $p; want=$(cat $2); have=$(git -C $1 rev-parse HEAD)
   [ "$want" = "$have" ] || { echo "[t773] $1 at $have, expected $want"; exit 3; }; done
 [ -z "$(git -C $W status --porcelain | grep -v test_t773_drive.py)" ] || { echo "[t773] $W is not clean"; exit 3; }

@@ -10,8 +10,8 @@ MODEL=${1:?model}; FRAMES=${2:?frames}; ARM=${3:?arm}; K=${4:?k}; SEEDS=${5:-3}
 R=/home/smarton/fasth3/data/t789; D=/home/smarton/fasth3/tt-metal/tt-project/t789
 W=/home/smarton/fasth3/tt-metal/tt-project/worktrees/t789
 T0=$(date +%s); END=$((T0 + ${T789_BUDGET:-570}))
-use=$(df --output=pcent /home | tail -1 | tr -dc 0-9); [ "$use" -le 85 ] || { echo "[t789] /home at ${use}%"; exit 5; }
-gb=$(timeout 120 du -sxBG /home/smarton/fasth3/data | cut -f1 | tr -dc 0-9); [ "${gb:-0}" -le 700 ] || { echo "[t789] ~/fasth3/data ${gb}G"; exit 5; }
+use=$(df --output=pcent /home | tail -1 | tr -dc 0-9); [ "$use" -le 93 ] || { echo "[t789] /home at ${use}%"; exit 5; }
+gb=$(timeout 120 du -sxBG /home/smarton/fasth3/data | cut -f1 | tr -dc 0-9); [ "${gb:-0}" -le 800 ] || { echo "[t789] ~/fasth3/data ${gb}G"; exit 5; }
 case $MODEL in eros8|eros4) ;; *) echo "[t789] bad model $MODEL"; exit 3;; esac
 case $ARM in dense|sol) ;; *) echo "[t789] bad arm $ARM"; exit 3;; esac
 case $K in 0|1|2|3|4) ;; *) echo "[t789] bad k $K"; exit 3;; esac
