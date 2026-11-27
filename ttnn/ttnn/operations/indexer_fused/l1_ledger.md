@@ -49,7 +49,7 @@ Scales with Rb·kb_q (q_row x q_k) and Rb·C; `kb_q` is clamped down when the bu
 | `cb_meta_writer` | 1 (192 B page) | 1 | constant | UInt32 | writer | writer | call | — |
 | `cb_hidden_band` | `R·Kt_a` | `R·Kt_a` (resident: consumed by both matmul passes) | {a_row: spans → R, hs_k: spans → Kt_a} | Float16_b (input) | reader | compute | both passes | resident by design (no second DRAM read); bound: host check (ValueError when it does not fit; R ≤ 3 on INPUTS) |
 | `cb_wk_block` | `DEPTH_A·kb_a·4` | `2·kb_a·4` | {hs_k: streams → kb_a, kw_col: spans → 4} | weight dtype | reader (mcast credit) | compute | pass 1 | aliasing `cb_wp_block` rejected: differing page format / size |
-| `cb_wp_block` | `DEPTH_A·kb_a·Hw` | `2·kb_a·Hw` | {hs_k: streams → kb_a, kw_col: spans → Hw} | Float16_b | reader (mcast credit) | compute | pass 2 | see above |
+| `cb_wp_block` | `depth_wp·kb_a·Hw` (`depth_wp` = up to `DEPTH_WP_MAX` = 4, ≤ `Kt_a/kb_a`, as L1 allows; `DEPTH_A` without `EARLY_K_RELAY`) | `depth_wp·kb_a·Hw` | {hs_k: streams → kb_a, kw_col: spans → Hw} | Float16_b | reader (mcast credit) | compute | pass 2 | see above. Deep so the weights_proj multicast streams on while a k-relay cell waits for its k arrival (Refinement 3); Kimi: the whole pass (4 blocks) |
 | `cb_k_partial` | `R·4` | `R·4` | {a_row: spans → R, kw_col: spans → 4} | Float32 (A DEST is always fp32) | compute | compute | call | resident for every role (unpack-to-dest fp32 copies read it by offset) |
 | `cb_w_partial` | `R·Hw` | `R·Hw` | {a_row: spans → R, kw_col: spans → Hw} | Float32 | compute | compute | call | concurrent with `cb_k_partial` |
 | `cb_k_sum` | `R·4` | `R_fin_k·4` | {a_row: spans → R, ln_ch: spans → 4} | Float32 | compute | compute | fin: sum → (x-mean)² → ·rstd | reused three times in FIFO order (replaces the former `cb_k_sq`); the 2nd/3rd reads are per-tile, so wrap is safe |
@@ -59,7 +59,7 @@ Scales with Rb·kb_q (q_row x q_k) and Rb·C; `kb_q` is clamped down when the bu
 | `cb_reduce_scaler` | 1 | 1 | constant | Float16_b | reader | compute | fin | — |
 | `cb_k_cache` | `R·4` | `R_fin_k·4` | {a_row: spans → R, ln_ch: spans → 4} | Bfp8_b (cache ABI) | compute | writer | fin | packed in the destination format directly |
 | `cb_weights_out` | `R·Hw` | `R_fin_w·Hw` | {a_row: spans → R, kw_col: spans → Hw} | Float16_b (output ABI) | compute | writer | fin | fin-w combine packs straight into it |
-| `cb_kw_send`, `cb_landing_{k,w}_{fwd,bwd}` | `R·E`; `R·4` x2; `R·Hw` x2 | all entries of the call | {a_row: spans → R, kw_col: spans → 4 / Hw / E} | Float16_b (transport dtype; deliberate 16-bit page under fp32 DEST — partials may travel in bf16) | compute / reader (credit) | writer / compute | call | not local CBs: views into the per-call exchange scratch (below) |
+| `cb_kw_send`, `cb_landing_{k,w}_{fwd,bwd}` | `R·E`; `R·4` x2; `R·Hw` x2 | all entries of the call | {a_row: spans → R, kw_col: spans → 4 / Hw / E} | Float16_b (transport dtype; deliberate 16-bit page under fp32 DEST — partials may travel in bf16) | compute / writer (credit) | writer / compute | call | not local CBs: views into the per-call exchange scratch (below) |
 
 rope_hadamard A cells (fin-k rows only use them; every cell receives the rotation multicast):
 
@@ -74,6 +74,7 @@ A rope adds `R·4·4096 + 4R·2048 + 41·2048 + 6R·2048` (R 1: 122 KiB; R 3: 20
 
 A local total: `R·Kt_a·2048 + 2·kb_a·(4·w + Hw·2048) + R·(4·3 + Hw + 3)·4096 + R·(4·1088 + Hw·2048) + 9·2048 + 256`.
 Kimi (R 1, Kt_a 56, kb_a 14, Hw 1, bf8): 112 + 119 + 56 + 64 + 6.3 + 18 ≈ 375 KiB; plus the exchange scratch 30 KiB.
+Refinement 3: `cb_wp_block` at `depth_wp` instead of 2 adds `(depth_wp − 2)·kb_a·Hw·2048` (Kimi: +56 KiB → ≈ 431 KiB).
 S=2560 (R 3): 336 + 175 + 192 + 19 + 18 ≈ 740 KiB; plus scratch 90 KiB.
 Scales with R·Kt_a (the resident band — dominant) and kb_a (multicast rounds).
 

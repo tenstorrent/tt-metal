@@ -1,0 +1,11 @@
+{
+  "name": "indexer_fused_r3_chain",
+  "math": "k[m] = LN(sum_t P_k[t, m]); w[m] = sum_t P_w[t, m]: one even tile-row m of the Kimi S640 ring (G=4), its 2-hop FWD chain, 1-hop BWD start, FIN LayerNorm and writes",
+  "shape": {"k_entry_tiles": 4, "w_entry_tiles": 1},
+  "dtype": "bf16 exchange, fp32 sums",
+  "placement": {"partials": "one A cell per chip (same row everywhere)", "out": "FIN chip: cache row (4 bf8 tiles), weights row (1 bf16 tile) in DRAM"},
+  "hardware": {"arch": "blackhole", "chips": 4, "topology": "ring", "links": 2},
+  "constraints": {"fidelity": "HiFi2"},
+  "must": {"dram_write_tiles": 5, "link_bytes": 30720},
+  "reference": {"measured_us": 34.0, "source": "synced zone profile, FIN A writer end on a chip whose peers start with it (base)"}
+}

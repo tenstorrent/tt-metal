@@ -9,3 +9,6 @@
 {"event":"tool_use","tool":"Skill","skill":"perf-calculator","args":"","ts":"2026-11-27T17:26:29+00:00"}
 {"event":"test_run","status":"pass","test":"tests/ttnn/unit_tests/operations/indexer_fused/test_indexer_fused.py","result":"36 passed","config":"QR/KW mcast NoC1, single senders, wq_b on reader","ts":"2026-11-27T17:48:37+00:00"}
 {"event":"perf","case":"Kimi S640 PERF FOCUS","base":"44.595/48.036","final":"37.893/40.783","levers":{"noc1_both":"win","rotating_senders":"slower, parked at 1","wqb_on_writer":"slower, parked False"},"ts":"2026-11-27T17:48:37+00:00"}
+{"event":"tool_use","tool":"Skill","skill":"perf-calculator","args":"","ts":"2026-11-27T18:46:55+00:00"}
+{"event":"test_run","what":"LN fused into 5 phases with SFPU fp32 binaries + UnaryBcast","result":"a_ln 3.31 -> 5.87 us (slower), reverted","ts":"2026-11-27T18:51:22+00:00"}
+{"event":"perf","case":"Kimi S640 PERF FOCUS","base":"37.871/40.788","final":"38.089/40.643","verdict":"null (Q-bound)","headroom_ablation_no_wqb":"30.71->29.14","levers":{"writer_landing":"neutral, kept","early_k_relay+depth_wp4":"kept (null now, -1.57us when Q stubbed)","injector_prefetch_limit":"fixes +1.3us","ln_sfpu_fusion":"slower, reverted","wqb_on_writer":"44.09, parked"},"ts":"2026-11-27T18:58:41+00:00"}

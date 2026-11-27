@@ -125,7 +125,7 @@ with the wq_b block read (the wq_b read alone ~33 µs at one block in flight, ~2
 round k+1 before waiting for k, or larger `kb_q` rounds) and the bank-stride wq_b column map (Refinement 4); not done here
 because both reshape the Q stream, which is Refinement 4's scope, and the A tail must shrink first for either to show.
 
-### [ ] Refinement 3 — OVERLAP: hide the k/w exchange tail behind local work
+### [x] Refinement 3 — OVERLAP: hide the k/w exchange tail behind local work
 
 **Type**: perf (cross-device, **OVERLAP**)
 
@@ -144,6 +144,14 @@ must land first: until then the Q stream ends at about the same time as the tail
 **Done when**: the exposed exchange tail shrinks (zones) and the fastest chip improves beyond noise with the slowest not
 higher (`eval.ccl_perf compare`), golden green, no regression across the guard set, `test_regression.py` (determinism,
 trace replay) green.
+
+**Outcome**: landing credits pushed by the A writer, k relayed before the w matmul (`EARLY_K_RELAY`), wp CB deepened
+(`DEPTH_WP_MAX` 4) and the injector's wp prefetch limited. Exposed tail on the in-step chips 12.1 -> 8.1 us (zones); headline
+null: 37.87 / 40.79 -> 38.09 / 40.64 us (`compare`: within noise). The Q stream binds: with wq_b reads stubbed the same
+lever gives 30.71 -> 29.14 us fastest, and with every exchange wait removed the headline moves only 0.3 us. Chips 0/1 run
+their Q stream 3-4 us slower than 2/3, so 2/3 wait for 0/1's k STARTs every call. Next: the Q stream (Refinement 4), then
+the FIN LayerNorm (3.3 us for one row; a 5-phase SFPU fusion measured 5.9 us, so it needs an FPU-side broadcast fusion).
+Not done here: both are outside this refinement's exchange scope, and neither can show until Q stops binding.
 
 ### [ ] Refinement 4 — Q-stream knob co-tune on the perf-flagged case
 

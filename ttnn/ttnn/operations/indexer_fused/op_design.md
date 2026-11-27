@@ -240,6 +240,8 @@ port_rearm_block();        // re-arm mailbox and ready by subtracting what was c
 | `ready_fence_block` | header-only packet | — | 1 per port per call |
 | `port_relay_block` | one entry = 1 packet | — | 1 fused write+inc per entry (blackhole-fabric rule 4: entries ≪ 8 packets, so every packet carries the inc); flush only before header/stage reuse (rule 3) |
 
+Refinement 3 (`EARLY_K_RELAY`): the k RELAYs run right after the k STARTs, before `kw_partial_block(w)`, so a relay chip forwards k as soon as it lands instead of after its own w matmul; send order k STARTs, k RELAYs, w STARTs, w RELAYs (`for_each_send`). `cb_wp_block` is deepened so the weights_proj multicast is not held up by a relay cell waiting for its arrival.
+
 Intended order on an A core (stall-shadow reorder): the **w partial is computed between posting the k starts and waiting for the k arrivals**, so the window in which this core waits for its upstream's k partial is filled with independent work. Legal because the w and k projections share only the read-only hidden band (no algebraic permission needed). No floating-point order changes. The relay/fin LayerNorm cannot start before its arrivals: LayerNorm is not linear, so nothing in it commutes with the sum.
 
 ### Perf lamps
@@ -270,7 +272,7 @@ Intended order on an A core (stall-shadow reorder): the **w partial is computed 
 | wk, weights_proj | bf8 / bf16 tiles | [wk\|wp] injector reads `kb_a x 4` wk tiles then (after all wk blocks) `kb_a x Hw` wp tiles per K block, multicasts into `cb_wk_block` / `cb_wp_block` on the A cores | wk stream first (k chain is the longer tail) |
 | k/w partials | fp32 tiles (A compute runs with fp32 DEST) | `cb_k_partial`, `cb_w_partial` | |
 | chain entry send | bf16 | compute packs the entry into `cb_kw_send`; A writer waits the entry, `noc_semaphore_inc` on the port's mailbox slot for this A core; port reader pulls from `A core noc_xy + cb_kw_send base + entry_offset` into `cb_port_stage` (NoC0); port sender (NoC1, fabric connection on its link) writes it to the **same logical core** on the neighbour chip at `landing_base(part, dir) + row_local·entry_bytes`, fused atomic inc on that core's `arrive_{part}_{dir}` global semaphore | landing CBs sit at the same L1 address on every chip (identical CB declaration order) |
-| landing | bf16 | A reader waits `arrive_{part}_{dir} ≥ expected_{part,dir}` (role-derived, may be 0), then pushes the whole landing CB (credit only; the fabric wrote the bytes) and decrements the counter by `expected` | 4 landing CBs / 4 counters: (k, w) x (fwd, bwd) so the k chain never waits on w |
+| landing | bf16 | A writer (Refinement 3; was the reader, which is blocked in the multicast rounds while the first arrivals land) polls `arrive_{part}_{dir} ≥ expected_{part,dir}` (role-derived, may be 0) in one non-blocking loop with its entry posts and cache-row writes, then pushes the whole landing CB (credit only; the fabric wrote the bytes) and decrements the counter by `expected` | 4 landing CBs / 4 counters: (k, w) x (fwd, bwd) so the k chain never waits on w |
 | fin k | fp32 → bf8 | combine in place in `cb_k_partial`, LayerNorm, pack bf8 into `cb_k_cache`; A writer writes 4 tiles per row at cache page `(b·T_local/32 + Lc/32)·4 + j` when the row's positions are in the window | b = slot·num_layers + layer_idx |
 | fin w | fp32 DEST → bf16 | combine packs straight into `cb_weights_out` (pack into the destination); writer writes page `(m - t·Rb)·Hw + j` | |
 
@@ -333,8 +335,8 @@ Rows = `rows_per_a_core` (written `R`), `E = 4 + Hw`. Formats follow the DEST wi
 | `cb_k_partial` | 11 | 4096 | `R·4` | k partial → in-place fin sum → in-place centered (fin rows) | Float32 | compute | compute | call |
 | `cb_w_partial` | 12 | 4096 | `R·Hw` | w partial | Float32 | compute | compute | call |
 | `cb_kw_send` | 13 | 2048 | `R·E` | every send entry of the call, no wrap | Float16_b | compute | writer (A) | call |
-| `cb_landing_k_fwd` / `_k_bwd` | 14 / 15 | 2048 | `R·4` each | fabric landing, fixed offsets per row | Float16_b | reader (A; credit only) | compute | call |
-| `cb_landing_w_fwd` / `_w_bwd` | 16 / 17 | 2048 | `R·Hw` each | same | Float16_b | reader (A; credit only) | compute | call |
+| `cb_landing_k_fwd` / `_k_bwd` | 14 / 15 | 2048 | `R·4` each | fabric landing, fixed offsets per row | Float16_b | writer (A; credit only) | compute | call |
+| `cb_landing_w_fwd` / `_w_bwd` | 16 / 17 | 2048 | `R·Hw` each | same | Float16_b | writer (A; credit only) | compute | call |
 | `cb_ln_stat` | 18 | 4096 | `R` | mean, then rstd (FIFO, disjoint) | Float32 | compute | compute | fin |
 | `cb_k_sq` | 19 | 4096 | `R·4` | (x-mean)² for the variance reduce | Float32 | compute | compute | fin |
 | `cb_gamma` / `cb_beta` | 20 / 21 | 2048 | 4 each | row-0-valid affine | Float16_b | reader (A) | compute | fin |

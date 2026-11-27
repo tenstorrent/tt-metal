@@ -113,3 +113,64 @@
   bottleneck.
 - Tests added: none (the existing unit / golden / perf-driver suites cover the touched paths; the rotating-sender path was
   checked on kimi S640 ring, S128 linear and GLM rope before being parked).
+
+## Refinement 3 — OVERLAP: hide the k/w exchange tail behind local work
+- Date: 2026-11-27
+- What was done:
+  - Calculator prediction (before building; `opgraph.py perf_calc/r3_chain.json perf_calc/r3_chain.py`, one even row's
+    2-hop FWD + 1-hop BWD chain on the 4-chip ring, matmul ends taken from the zones as `assumed`, chips in step):
+    A chain end 25.99 us (relay after the w matmul) -> 24.76 us (`early_k_relay=1`), after which the critical path is
+    the FIN cell's own w matmul -> LayerNorm (2.9 us modelled, 3.3-3.8 us measured) -> writes. Rank only.
+  - Landing credits moved from the A reader to the A writer: the reader sits in the [wk | wp] multicast rounds until
+    ~21 us, so an arrival that landed earlier was not visible to compute before then. The writer now runs one
+    non-blocking loop over (next entry post, any landing class whose arrivals are all in, next cache row).
+    Reader / writer CT and common args changed accordingly. Measured alone: 37.90 / 40.79 us (neutral).
+  - `EARLY_K_RELAY` (host knob, on): k RELAYs run right after the k STARTs, before the w partial; send order
+    k STARTs, k RELAYs, w STARTs, w RELAYs (`for_each_send(..., early_k_relay)`, shared by compute, A writer and
+    port reader). `DEPTH_WP_MAX` = 4: `cb_wp_block` deepens to the whole weights_proj pass as L1 allows (Kimi: 4
+    K-blocks, +56 KiB) so a relay cell waiting for its k arrival does not hold up the multicast for every cell.
+  - Injector fix found on the way: with the deeper wp CB the [wk | wp] injector prefetched all 4 wp blocks at the
+    start and every wk send's read barrier waited for them (wk stream +2.4 us, chips 0/1 qr stream +1.2 us, harness
+    +1.3 us). `RoundClass::prefetch(mc, limit)` now prefetches wp only as deep as wk (`DEPTH_A`) and `send()` keeps
+    every slot filled afterwards (byte-identical schedule when the prefetch fills every slot, as for qr / wk).
+  - Measured, rejected: the key LayerNorm fused from 9 helper phases to 5 (x−mean and its square in one chain,
+    ·rstd·γ+β in one chain, all on the SFPU in fp32 with `UnaryBcast`): `a_ln` 3.31 -> 5.87 us; the fp32 SFPU
+    binaries and broadcasts cost more than the FPU phases they replace, and `DestReuseBinary` has no broadcast
+    form to fuse them on the FPU. Reverted.
+  - Reused: the role table, all landing CBs / counters, the A compute helpers, both injector kernels. Added: the
+    writer's event loop, the send-order flag, `depth_wp`, the prefetch limit, `a_ln` / `p_pull` / `p_pkt` zones.
+- Measurements (eval harness, 5 experiments; base = Refinement 2 head re-measured 37.87 / 40.79 us):
+  | variant | fastest | slowest |
+  |---|---|---|
+  | writer-side landing only (`EARLY_K_RELAY` off, depth 2) | 37.90 | 40.79 |
+  | early relay, depth 2 | 37.92 | 40.67 |
+  | depth 4 only | 37.92 | 40.60 |
+  | early relay, depth 4, unlimited wp prefetch | 39.22-39.26 | 41.65-41.71 |
+  | early relay, depth 3, unlimited wp prefetch | 38.78 | 41.58 |
+  | **final** (early relay, depth 4, limited prefetch) | 37.98, 38.09 | 40.68, 40.64 |
+  `eval.ccl_perf compare` base -> final: fastest +0.22 (noise 0.27), slowest −0.15 (noise 0.26): **null**.
+  GLM-5.3 rope 50.47 / 52.22 (R2: 50.26 / 51.99), DeepSeek-V3.2 rope 62.46 / 65.63 (R2: 62.81 / 66.10).
+- Why null — ablations (same protocol, `test_indexer_fused_perf.py::test_perf_focus_ablation`, no golden check;
+  calibrated: 37.91 / 40.70 against the harness 37.90 / 40.79):
+  - compute never waits on the exchange (landing credits pushed at start, arrivals awaited at the end): 37.59 /
+    40.66. The exchange wait is worth at most 0.3 us on the fastest chip today.
+  - wq_b DRAM reads stubbed: 30.56 / 34.42 — the Q stream (wq_b read + qr multicast) binds the fastest chip by ~7 us.
+  - wq_b stubbed (the regime with headroom): depth 2 / no early relay 30.71 / 34.82 -> early relay + depth 4
+    **29.14 / 34.41** (−1.57 us fastest), depth 3 29.93. The lever works once Q stops binding.
+  - port-reader pulls stubbed, cache / weights writes stubbed: no change (not the cause of the injector regression).
+  - combination check: the parked `WQB_ON_WRITER` (Refinement 2) on top of the final state: 44.09 / 48.11 us, still
+    far slower; it stays parked.
+- Zones (synced profile: spin + 5 traced calls, steady state, relative to the Q start): on chips 0/1 (Q-bound, their
+  peers ahead of them) the A tail now ends 29.7-29.9 us (was 33.1-33.3); exposed tail after the last wp multicast round
+  12.1-12.3 -> 8.1-8.8 us. Chips 2/3 start ~5 us earlier than 0/1 (0/1's Q stream is 3-4 us slower, qr stream ends
+  33 vs 30 us) and wait for 0/1's k STARTs: their A tail is unchanged (37.4-38.6 us), set by that skew. Q streams
+  unchanged (chip 0 q_wr 38.9 -> 39.0).
+- Accuracy achieved: unchanged math (same sums in the same order, same LayerNorm); all unit / golden tolerance checks
+  pass (PCC ≥ 0.9999 on q / cache / weights per helpers.TOLERANCES).
+- Golden test progress: targeted slice 83/83 (every Ring cell, S=2560 with 3 rows per A cell, S=128, the 3
+  LOOSE_CASES); `test_regression.py` 17/17; unit `test_indexer_fused.py` 36/36.
+- Issues encountered: chips are not in step even after the spin (port fences wait up to 6-8 us in the profile), so
+  single-call zones mislead about cross-chip arrival times; the 5-call synced profile and the harness are the
+  reference.
+- Tests added: `test_indexer_fused_perf.py::test_perf_focus_synced` (spin + traced calls under `--profile`) and
+  `::test_perf_focus_ablation` (harness protocol without the golden check, skipped unless `IF_PERF_ABLATION` is set).
