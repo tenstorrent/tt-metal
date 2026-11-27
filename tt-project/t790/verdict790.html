@@ -1,0 +1,21 @@
+<h3>Verdict per arm</h3>
+<ul>
+<li><b>FastH3 + Sol against FastH3 dense, 6 s: a narrow VBench miss, clean to look at.</b> Background consistency (-0.001) and
+imaging quality (-0.002) are level, with seeds going both ways. Subject consistency (-0.007) and motion smoothness (-0.002) are
+lower on all five seeds, by less than the spread between seeds of one arm. Look (8 frames per clip, the middle frame at full
+size and its centre crop; not watched in motion): no tile seams, block edges, smearing or broken frames. Sol changes the
+composition, which is a content difference, not damage. This is Sol's harshest setting (all four forwards sparse); the setting
+with a dense first forward was not run on FastH3. Reported, not dropped.</li>
+<li><b>FastH3 dense against 10Eros-Max dense (what we serve): clean clips, lower on VBench.</b> Motion smoothness 0.979 against
+0.992 (every seed, both lengths), background consistency 0.951 against 0.967 at 6 s and 0.946 against 0.962 at 10 s, imaging
+quality 0.668 against 0.683 and 0.678 against 0.683, subject consistency level. Look: no seams or broken frames; FastH3 is
+sharper and more saturated and reads as a rendered illustration, 10Eros-Max reads as footage.</li>
+<li><b>FastH3 + Sol, 10 s: speed only.</b> Sol's 10 s repeatability fix (ltx-rt aedc35557784) was not in this tree, so its
+quality is not scored or judged.</li>
+<li><b>Audio, by its own quality: nothing fails in any arm.</b> No clipping (0% clipped samples, highest true peak -3.1 dBTP),
+noise floor in the same range for every arm (-41 to -61 dBFS). FastH3 is louder than 10Eros-Max (median -27.9 LUFS dense and
+-31.1 with Sol at 6 s, against -32.7; -29.5 against -38.9 at 10 s, where two 10Eros-Max clips sit near -48 LUFS) and its
+loudness moves more inside a clip (range up to 14-20 LU against 1-6). Silent stretches: 12% of one FastH3 dense clip and about
+10% of two Sol clips. Sol against dense: about 3 LU quieter at the median, no measure fails. The prompt asks for no speech, so
+speech and sync are not measured. Not listened to.</li>
+</ul>

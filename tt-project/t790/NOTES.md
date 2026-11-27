@@ -237,3 +237,29 @@ state/runs/3156/score790x.log; rerun `fasth3-score --exabox --list data/t790/vb/
 VBench of FastH3 dense against 10Eros-Max dense (6 s, 10 s) and of FastH3 + Sol against FastH3 dense (6 s), plus the
 look above. 3. Message to the chat (rows above, reconciliations, verdict, distances), `ttp note --to sulphur` (rows and
 clip paths), `ttp obligation receipt o93`, result.json done.
+
+## Run 3175 (09:36-10:00 PST 11-27): scores read, verdicts, sheet, hand-off (no device job, no new measurement)
+
+- Scoring complete: 25 of 25 clips (exabox CPU Slurm 241567 on bh-glx-120-a07u02 and 241626 on bh-glx-120-a06u08, both rc 0).
+  `fasth3-cpu env T790_NOSCORE=1 bash tt-project/t790/post790.sh` rebuilt data/t790/summary.txt.
+- VBench means (subject / background / motion / imaging): FastH3 dense 6 s 0.9593 / 0.9509 / 0.9792 / 0.6676;
+  FastH3 + Sol 6 s 0.9521 / 0.9501 / 0.9772 / 0.6656; 10Eros-Max dense 6 s 0.9603 / 0.9668 / 0.9923 / 0.6825;
+  FastH3 dense 10 s 0.9496 / 0.9455 / 0.9787 / 0.6781; 10Eros-Max dense 10 s 0.9516 / 0.9620 / 0.9916 / 0.6827.
+- Verdicts (text: verdict790.html): FastH3 + Sol against dense at 6 s is a narrow VBench miss (subject -0.007 and motion
+  -0.002, lower on all 5 seeds; background and imaging level) and clean in the stills; reported, not dropped.
+  FastH3 dense is clean but below 10Eros-Max dense on motion, background and imaging at both lengths.
+  FastH3 + Sol at 10 s stays 'pre-fix: speed only' (fix aedc35557784 landed on ltx-rt 08:46 PST, not in this tree).
+- Audio by its own quality (sheet790.py: ffmpeg ebur128 + decoded samples; per clip in the sheet's audio.txt): no clipping
+  in any clip (highest true peak -3.1 dBTP), floor -41 to -61 dBFS in every arm, FastH3 louder than 10Eros-Max.
+- Sheet: /home/smarton/fasth3/private/fasth3-preview-sheet/index.html (built by
+  `fasth3-cpu python_env/bin/python tt-project/t790/sheet790.py tt-project/t790/verdict790.html`; system python3 has no numpy).
+- Row reconciliation (whole clip minus text + forward 1 + 3 x later + tail + VAE + audio + other): fasth3_f243 -0.047,
+  fasth3sol_f243 -0.011, eros4_f243 -0.014, fasth3_f158 +0.002, fasth3sol_f158 -0.013, eros4_f158 +0.005 s
+  (each column is its own median).
+- New tests on the base f5a3c0431f34 (the two code files checked out from the base, tests from HEAD, then restored):
+  `bash tt-project/t790/cpu790.sh --continue-on-collection-errors -k 'fastvideo_exact_deltas or
+  reads_its_rungs_from_the_manifest or runs_its_trained_rungs or omitted_step_count_takes'` gives 1 failed
+  (test_host_deltas_add_fastvideo_exact_deltas: RuntimeError 3 key(s) match no LoRA convention) and 1 collection error
+  (test_minimax_h3_hyperflow.py: ImportError bundle_base_timesteps, so its 3 new tests cannot run); at 349d4a3f814b: 4 passed.
+- The chat message is message-draft.md (final). Nothing is left for this task; the open ends are the VSA-H3 backend
+  follow-up (filed in run 3028) and the follow-up in run 3175's result.json.
