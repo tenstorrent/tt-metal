@@ -3,7 +3,8 @@
 # clips, run the frame check and score the clips in ONE VBench process (scoring cap on blx04, user msg 1108).
 # CPU and network only: it opens no device and submits no job. Every ssh and rsync runs under `timeout`.
 # Safe to rerun: a fetch only adds files, links are redone, scored clips are skipped.
-# Launch:  ttp detach --idle-ok "waits for the exabox tunnel, then one scoring process" --step none after769 -- bash <this>
+# Launch (from data/t769, so each scored clip counts as a result):
+#   ttp detach --resumable --results 'vb/*.log' --idle-ok "waits for the exabox tunnel, then one scoring process" --step none after769 -- bash <this>
 # Dry run on copies (no ssh, no scoring): T769_R=<dir> T769_E=<dir with <run>/out> T769_DRY=1.
 # Results: $O/rows.txt (one line per finished step: the wake probe counts them), $O/readout.md (speed),
 #          $O/have.txt (what each run holds), $Q/cmp/table.txt (frame check), $O/vbench.txt (VBench).
@@ -13,7 +14,11 @@ X=${T769_X:-t769-x-1127T094159}; Y=${T769_Y:-t769-y-1127T095608}
 O=$R/readout; Q=$R/q; S=$P/tt-project/exabox/submit.sh
 mkdir -p $O $Q $R/vb $R/tmp
 say() { echo "[after769 $(TZ=America/Los_Angeles date '+%m-%d %H:%M %Z')] $*"; }
-row() { say "$*"; echo "$(TZ=America/Los_Angeles date '+%m-%d %H:%M %Z') $*" >> $O/rows.txt; sync $O/rows.txt; }
+row() { # a finished step: one line in rows.txt and a progress report (obligation o93)
+  say "$*"; echo "$(TZ=America/Los_Angeles date '+%m-%d %H:%M %Z') $*" >> $O/rows.txt; sync $O/rows.txt
+  case $* in *FAILED*) k=failure;; *) k=result;; esac
+  [ "${T769_DRY:-0}" = 1 ] || ttp progress report $k "t769 after769: $*" > /dev/null 2>&1 || true
+}
 up() { timeout 15 ssh -o BatchMode=yes -o ConnectTimeout=8 exabox-login true 2> /dev/null; }
 
 if [ "${T769_DRY:-0}" != 1 ]; then
