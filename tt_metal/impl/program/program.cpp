@@ -3543,7 +3543,6 @@ void detail::ProgramImpl::compile_or_queue_builds(IDevice* device, bool force_sl
             for (auto& kernels : kernels_) {
                 for (auto& [id, kernel] : kernels) {
                     auto [build_options, kernel_hash] = prep_kernel(kernel);
-                    note_queued_ahead_build(kernel->name() + "/" + std::to_string(kernel_hash));
                     if (!remote_kernel_cached(device, kernel)) {
                         {
                             const std::lock_guard<std::mutex> lock(prepared_mutex);
@@ -3579,7 +3578,6 @@ void detail::ProgramImpl::compile_or_queue_builds(IDevice* device, bool force_sl
                     continue;
                 }
                 auto [build_options, kernel_hash] = prep_kernel(kernel);
-                note_queued_ahead_build(kernel->name() + "/" + std::to_string(kernel_hash));
                 if (!first_ahead_build_of(kernel_hash)) {
                     continue;
                 }

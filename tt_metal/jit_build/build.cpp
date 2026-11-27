@@ -1499,24 +1499,6 @@ bool ahead_builds_pending() {
     return !ahead_queue.empty() || ahead_in_flight > 0;
 }
 
-namespace {
-std::mutex queued_names_mutex;
-std::unordered_set<std::string> queued_names_seen;
-std::vector<std::string> queued_names;
-}  // namespace
-
-void note_queued_ahead_build(std::string kernel) {
-    const std::lock_guard<std::mutex> lock(queued_names_mutex);
-    if (queued_names_seen.insert(kernel).second) {
-        queued_names.push_back(std::move(kernel));
-    }
-}
-
-std::vector<std::string> take_queued_ahead_builds() {
-    const std::lock_guard<std::mutex> lock(queued_names_mutex);
-    return std::exchange(queued_names, {});
-}
-
 void jit_build_cache_clear() {
     JitBuildCache::inst().clear();
     {
