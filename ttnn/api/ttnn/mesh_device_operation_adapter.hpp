@@ -4,7 +4,7 @@
 
 #pragma once
 
-#include <tt-metalium/experimental/dry_run.hpp>
+#include <internal/dry_run.hpp>
 #include <tt-metalium/utils/program_cache.hpp>
 #include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
@@ -1418,9 +1418,9 @@ public:
                     std::make_shared<std::vector<tt::tt_metal::MeshTensor>>(std::move(artifacts.op_owned_tensors))};
         }
 
-        // Dry pass, in place of create_mesh_workload: the kernel builds of the factory's spec are queued and no
-        // workload is constructed (tt-metalium/experimental/dry_run.hpp).
-        static void queue_spec_builds(
+        // In place of create_mesh_workload while work for the device is not sent: the builds of the kernels the
+        // factory's spec lowers to are queued and no workload is constructed (internal/dry_run.hpp).
+        static void queue_kernel_builds(
             const operation_attributes_t& attrs,
             const ttnn::MeshCoordinateRangeSet& tensor_coords,
             const tensor_args_t& tensor_args,
@@ -1429,7 +1429,7 @@ public:
             const auto artifacts = SpecFactory::create_program_artifacts(attrs, tensor_args, tensor_return_value);
             // One spec mapped onto every occupied range, as create_mesh_workload maps it.
             for (const auto& range : tensor_coords.ranges()) {
-                tt::tt_metal::experimental::dry_run::queue_spec_builds(*mesh_device, range, artifacts.spec);
+                tt::tt_metal::internal::dry_run::queue_kernel_builds(*mesh_device, range, artifacts.spec);
             }
         }
 
@@ -1806,9 +1806,11 @@ public:
             }
         }
 
-        // Dry pass, in place of create_mesh_workload: the kernel builds of the factory's specs are queued and no
-        // workload is constructed (tt-metalium/experimental/dry_run.hpp).
-        static void queue_spec_builds(
+        // In place of create_mesh_workload while work for the device is not sent: the builds of the kernels the
+        // factory's specs lower to are queued and no workload is constructed (internal/dry_run.hpp). Of
+        // create_mesh_workload's checks only the first is made; a range outside tensor_coords, a range given twice
+        // and misplaced per-device run args are found when the workload is created for real.
+        static void queue_kernel_builds(
             const operation_attributes_t& attrs,
             const ttnn::MeshCoordinateRangeSet& tensor_coords,
             const tensor_args_t& tensor_args,
@@ -1816,8 +1818,9 @@ public:
             auto* mesh_device = SpecBindingSupport::source_mesh_device(attrs, tensor_args, tensor_return_value);
             const auto artifacts = WorkloadSpecFactory::create_mesh_workload_artifacts(
                 attrs, tensor_args, tensor_return_value, tensor_coords);
+            TT_FATAL(!artifacts.programs.empty(), "create_mesh_workload_artifacts returned no programs");
             for (const auto& per_coord : artifacts.programs) {
-                tt::tt_metal::experimental::dry_run::queue_spec_builds(*mesh_device, per_coord.range, per_coord.spec);
+                tt::tt_metal::internal::dry_run::queue_kernel_builds(*mesh_device, per_coord.range, per_coord.spec);
             }
         }
 

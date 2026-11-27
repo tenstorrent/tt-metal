@@ -8,14 +8,6 @@
 #include <map>
 #include <string>
 
-namespace tt::tt_metal {
-struct ProgramSpec;
-namespace distributed {
-class MeshCoordinateRange;
-class MeshDevice;
-}  // namespace distributed
-}  // namespace tt::tt_metal
-
 namespace tt::tt_metal::experimental::dry_run {
 
 /**
@@ -100,17 +92,5 @@ bool in_pass();
 void request_chip_access(bool live);
 std::map<std::string, size_t> chip_access_fallbacks();
 size_t blocked_chip_accesses();
-
-/**
- * A Program or MeshWorkload made from a ProgramSpec is compiled when it is constructed, in a dry run as anywhere
- * else: the public constructors do not know about dry runs. A caller that only wants the kernels built ahead asks
- * queues_spec_builds() and, if true, calls queue_spec_builds() in place of constructing: the spec is validated as the
- * constructor would, its kernel builds are queued, and no Program comes out. Internal, for the ttnn op adapter.
- *
- * True in a dry run and on a device without chip access.
- */
-bool queues_spec_builds(const distributed::MeshDevice& mesh_device);
-void queue_spec_builds(
-    distributed::MeshDevice& mesh_device, const distributed::MeshCoordinateRange& devices, const ProgramSpec& spec);
 
 }  // namespace tt::tt_metal::experimental::dry_run

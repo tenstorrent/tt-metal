@@ -26,9 +26,9 @@
 #include "ttnn/distributed/api.hpp"
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/experimental/allocation_context.hpp>
-#include <tt-metalium/experimental/dry_run.hpp>
 #include <tt-metalium/experimental/inspector.hpp>
 #include <tt-metalium/experimental/program_preparation.hpp>
+#include <internal/dry_run.hpp>
 #include <internal/graph_function_abort.hpp>
 #include <type_traits>
 #include "ttnn/mesh_device_operation_adapter.hpp"
@@ -447,17 +447,18 @@ tt::tt_metal::distributed::MeshWorkload& get_cached_workload(CachedProgramFactor
 
 // Builds the operation's mesh workload with its program factory, type-erased with the factory's index as the program
 // cache stores it.
-// With `queue_spec_builds_in_dry_pass`, a factory made from ProgramSpecs builds no workload in a dry pass
-// (tt-metalium/experimental/dry_run.hpp): an internal Metal entry queues the specs' kernel builds, and nothing is
-// returned, as there is nothing to use or to cache. Without it a workload is always built, and one made from
-// ProgramSpecs is compiled by its constructor as anywhere else.
+// With `may_queue_kernel_builds`, a factory made from ProgramSpecs builds no workload while work for the device is not
+// sent to it (a dry run, or a device opened without chip access: internal/dry_run.hpp): an internal Metal entry queues
+// the builds of the kernels the specs lower to, and nothing is returned, as there is nothing to use or to cache.
+// Without it a workload is always built, and one made from ProgramSpecs is compiled by its constructor as anywhere
+// else.
 template <DeviceOperationConcept mesh_device_operation_t>
-std::optional<CachedProgramFactory> create_mesh_workload_unless_dry(
+std::optional<CachedProgramFactory> create_mesh_workload_or_queue_kernel_builds(
     const typename mesh_device_operation_t::operation_attributes_t& operation_attributes,
     const typename mesh_device_operation_t::tensor_args_t& tensor_args,
     typename mesh_device_operation_t::tensor_return_value_t& tensor_return_value,
     ttnn::MeshDevice* mesh_device,
-    bool queue_spec_builds_in_dry_pass) {
+    bool may_queue_kernel_builds) {
     mesh_device_operation_t::validate_on_program_cache_miss(operation_attributes, tensor_args);
 
     auto program_factory = mesh_device_operation_t::select_program_factory(operation_attributes, tensor_args);
@@ -482,10 +483,9 @@ std::optional<CachedProgramFactory> create_mesh_workload_unless_dry(
                 tensor_coords.merge(ttnn::MeshCoordinateRange(coord, coord));
             }
         }
-        if constexpr (requires { &WorkloadFactory::queue_spec_builds; }) {
-            if (queue_spec_builds_in_dry_pass &&
-                tt::tt_metal::experimental::dry_run::queues_spec_builds(*mesh_device)) {
-                WorkloadFactory::queue_spec_builds(
+        if constexpr (requires { &WorkloadFactory::queue_kernel_builds; }) {
+            if (may_queue_kernel_builds && tt::tt_metal::internal::dry_run::active(*mesh_device)) {
+                WorkloadFactory::queue_kernel_builds(
                     operation_attributes, tensor_coords, tensor_args, tensor_return_value);
                 return;
             }
@@ -498,15 +498,15 @@ std::optional<CachedProgramFactory> create_mesh_workload_unless_dry(
     return created;
 }
 
-// Builds the operation's mesh workload with its program factory, in a dry pass as anywhere else.
+// Builds the operation's mesh workload with its program factory, also while work for the device is not sent.
 template <DeviceOperationConcept mesh_device_operation_t>
 CachedProgramFactory create_mesh_workload(
     const typename mesh_device_operation_t::operation_attributes_t& operation_attributes,
     const typename mesh_device_operation_t::tensor_args_t& tensor_args,
     typename mesh_device_operation_t::tensor_return_value_t& tensor_return_value,
     ttnn::MeshDevice* mesh_device) {
-    return std::move(*create_mesh_workload_unless_dry<mesh_device_operation_t>(
-        operation_attributes, tensor_args, tensor_return_value, mesh_device, /*queue_spec_builds_in_dry_pass=*/false));
+    return std::move(*create_mesh_workload_or_queue_kernel_builds<mesh_device_operation_t>(
+        operation_attributes, tensor_args, tensor_return_value, mesh_device, /*may_queue_kernel_builds=*/false));
 }
 
 // Helper for creating and caching a mesh workload
@@ -519,11 +519,11 @@ void create_and_cache_mesh_workload(
     tt::tt_metal::program_cache::detail::ProgramCache& program_cache,
     const ProgramCacheKey& program_key,
     const UseWorkload& use_workload) {
-    auto created = create_mesh_workload_unless_dry<mesh_device_operation_t>(
-        operation_attributes, tensor_args, tensor_return_value, mesh_device, /*queue_spec_builds_in_dry_pass=*/true);
+    auto created = create_mesh_workload_or_queue_kernel_builds<mesh_device_operation_t>(
+        operation_attributes, tensor_args, tensor_return_value, mesh_device, /*may_queue_kernel_builds=*/true);
     if (!created) {
-        // Dry pass, workload from ProgramSpecs: its kernel builds are queued. The output tensors are returned as
-        // placed.
+        // Work for the device is not sent and the workload is made from ProgramSpecs: its kernels' builds are queued,
+        // and there is nothing to use or to cache. The output tensors are returned as placed.
         return;
     }
     // Cached only after this use returns, so a use that throws leaves the cache unchanged.
@@ -881,6 +881,10 @@ typename device_operation_t::tensor_return_value_t launch(
  * Validates the operation the same way `launch` does and throws if its program does not compile or does not fit the
  * kernel-configuration buffer. A successfully prepared workload is inserted into the program cache, so the next launch
  * of the same operation is a cache hit. An operation that skips launch is not compiled.
+ *
+ * While work for the device is not sent (a dry run, or a device opened without chip access: internal/dry_run.hpp)
+ * nothing is compiled and nothing is checked against the buffer: the builds of the operation's kernels are queued, and
+ * an operation made from ProgramSpecs leaves no program cache entry.
  */
 template <DeviceOperationConcept device_operation_t>
 void prepare(

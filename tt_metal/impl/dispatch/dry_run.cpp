@@ -3,24 +3,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <tt-metalium/experimental/dry_run.hpp>
+#include <internal/dry_run.hpp>
 
 #include <atomic>
 #include <stdexcept>
 #include <string>
 
 #include <tt-metalium/mesh/mesh_device.hpp>
-#include <tt-metalium/workload/program.hpp>
-#include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt_stl/assert.hpp>
 
 #include "distributed/mesh_device_impl.hpp"
 #include "impl/context/context_types.hpp"
 #include "impl/context/metal_context.hpp"
 #include "impl/dispatch/dry_run_device.hpp"
-#include "impl/metal2_host_api/program_spec/collection/collect_metadata.hpp"
-#include "impl/metal2_host_api/program_spec/construction/construct_program.hpp"
-#include "impl/metal2_host_api/program_spec/validation/validate_spec.hpp"
-#include "impl/program/program_impl.hpp"
 #include "jit_build/build.hpp"
 #include "llrt/tt_cluster.hpp"
 
@@ -73,17 +68,10 @@ size_t blocked_chip_accesses() {
 
 bool in_pass() { return pass.load(std::memory_order_acquire); }
 
-bool queues_spec_builds(const distributed::MeshDevice& mesh_device) { return active(&mesh_device); }
-
-void queue_spec_builds(
-    distributed::MeshDevice& mesh_device, const distributed::MeshCoordinateRange& devices, const ProgramSpec& spec) {
-    // The steps of the public constructors up to the compile (program_spec.cpp), for the program of `spec` that runs
-    // on `devices`, on a program that stays in here.
-    MetalContext& metal_ctx = mesh_device.impl().metal_context();
-    CollectedSpecData collected = CollectSpecData(spec);
-    ValidateProgramSpec(spec, collected, metal_ctx, *mesh_device.allocator());
-    Program program = BuildProgram(mesh_device, devices, spec, collected, metal_ctx);
-    program.impl().queue_builds(&mesh_device);
-}
-
 }  // namespace tt::tt_metal::experimental::dry_run
+
+namespace tt::tt_metal::internal::dry_run {
+
+bool active(const distributed::MeshDevice& mesh_device) { return experimental::dry_run::active(&mesh_device); }
+
+}  // namespace tt::tt_metal::internal::dry_run
