@@ -22,7 +22,8 @@ State at 01:00 PST 2026-11-27 (exabox clocks are UTC = PST + 8 h). Run 3010.
   adopted the job).
 - Quad got the correction of my earlier note (reply 302b0c6cd9731f41 to 35c16869537995bd).
 - Machine changes recorded: #6362 (staging under /data/smarton/fasth3), #6367 (a08u02 drain), #6381
-  (bh-glx-110-a06u08 needs a board reset).
+  (bh-glx-110-a06u08 needs a board reset), #6382 (the one reset attempt planned there inside our own
+  sbatch job, queued by `repair778.sh submit` once the clip is in).
 
 ## What ran
 
