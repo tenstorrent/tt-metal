@@ -3630,6 +3630,8 @@ void detail::ProgramImpl::list_kernel_builds(IDevice* device, bool force_slow_di
             if (!claim_kernel_build(kernel_hash)) {
                 continue;
             }
+            // A job owns what it holds: the options carry no pointer to caller memory.
+            TT_ASSERT(build_options.hlk_desc.get_hlk_args() == nullptr);
             try {
                 // A kernel class without a build plan is left to the program that uses it as well.
                 auto plan = kernel->build_plan(device, *build_env);

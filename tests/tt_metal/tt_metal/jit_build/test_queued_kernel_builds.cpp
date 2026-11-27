@@ -22,6 +22,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <internal/dry_run.hpp>
@@ -39,6 +40,7 @@
 #include "common/executor.hpp"
 #include "distributed/mesh_device_impl.hpp"
 #include "impl/context/metal_context.hpp"
+#include "impl/jit_server/jit_compile_rpc_client.hpp"
 #include "impl/kernels/kernel.hpp"
 #include "impl/program/program_impl.hpp"
 #include "impl/program/queued_builds.hpp"
@@ -166,6 +168,7 @@ constexpr const char* kChildMarker = "TT_QUEUED_BUILDS_TEST_MARKER";
 
 // Runs one test of this binary in a new process and returns its exit status.
 int run_child(const std::string& test, const std::string& mode, const std::string& marker, const std::string& cache) {
+    const std::string log = (fs::temp_directory_path() / ("queued_builds_child_" + marker + ".log")).string();
     const std::string command = fmt::format(
         "{}={} {}={} {} '{}' --gtest_filter='QueuedKernelBuilds.{}' > '{}' 2>&1",
         kChildMode,
@@ -175,9 +178,16 @@ int run_child(const std::string& test, const std::string& mode, const std::strin
         cache.empty() ? std::string() : "TT_METAL_CACHE='" + cache + "'",
         fs::read_symlink("/proc/self/exe").string(),
         test,
-        (fs::temp_directory_path() / ("queued_builds_child_" + marker + ".log")).string());
+        log);
     const int status = std::system(command.c_str());
-    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    const int exit_status = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    if (exit_status == 0) {
+        std::error_code ec;
+        fs::remove(log, ec);
+    } else {
+        ADD_FAILURE() << "the child process ended with status " << exit_status << "; its output is in " << log;
+    }
+    return exit_status;
 }
 
 bool is_child(const std::string& mode) {
@@ -187,7 +197,7 @@ bool is_child(const std::string& mode) {
 
 }  // namespace
 
-// ---- what a job holds ------------------------------------------------------------------------------------------------
+// ---- what a job holds ----
 
 TEST_F(QueuedKernelBuilds, CPU_ListingBuildsNothingAndLeavesNothingOnTheExecutor) {
     const uint32_t compiled_before = BuildCacheTelemetry::inst().get_compile_count();
@@ -265,7 +275,7 @@ TEST_F(QueuedKernelBuilds, CPU_SameKernelIsListedOnce) {
     EXPECT_EQ(queued_builds_listed(), 1u);
 }
 
-// ---- the stage builds what the constructor path builds --------------------------------------------------------------
+// ---- the stage builds what the constructor path builds ----
 
 namespace {
 struct CorpusEntry {
@@ -354,10 +364,9 @@ TEST_F(QueuedKernelBuilds, CPU_StageBuildsTheBinariesAndBookkeepingTheConstructo
             {.name = "Metal 2.0 ProgramSpec, two kernels with a dataflow buffer binding",
              .make = [this, spec, all_devices] { return Program(*mesh_device_, *spec); },
              .build_normally = [](Program&) {},
-             .queue =
-                 [this, spec, all_devices] {
-                     internal::dry_run::queue_kernel_builds(*mesh_device_, all_devices, *spec);
-                 },
+             .queue = [this,
+                       spec,
+                       all_devices] { internal::dry_run::queue_kernel_builds(*mesh_device_, all_devices, *spec); },
              .binaries = 4});
     }
 
@@ -425,7 +434,7 @@ TEST_F(QueuedKernelBuilds, CPU_ASecondProcessFindsWhatTheStageBuilt) {
         << "a second process compiled the kernel the stage built";
 }
 
-// ---- a dry launch, then a real compile of the same program -------------------------------------------------------
+// ---- a dry launch, then a real compile of the same program ----
 
 TEST_F(QueuedKernelBuilds, CPU_QueueLeavesTheProgramAsItWasAndItsCompileBuildsTheSameKernels) {
     // A program with a global circular buffer and a local buffer aligned to it: preparing its kernels adds the
@@ -480,7 +489,39 @@ TEST_F(QueuedKernelBuilds, CPU_QueueLeavesTheProgramAsItWasAndItsCompileBuildsTh
     remove_kernels(kernel_names(program));
 }
 
-// ---- failures ----------------------------------------------------------------------------------------------------------
+TEST_F(QueuedKernelBuilds, CPU_StageAndCompileOfTheSameProgramAtTheSameTimeShareNothing) {
+    // The data race the review named: a dry launch lists a program's builds, and the same program (kept in the ttnn
+    // program cache) is compiled for real while the builds run. compile() writes the program's kernels (name,
+    // defines); a job reads its own snapshot. Run under the thread sanitizer, this test is the proof; without it, it
+    // checks that both ends are right.
+    for (int round = 0; round < 8; round++) {
+        Program program = CreateProgram(*mesh_device_);
+        const std::string unique = marker("at_once");
+        CreateKernelFromString(program, trivial_source(unique), CoreCoord{0, 0}, DataMovementConfig{});
+        CreateKernel(
+            program,
+            "tests/tt_metal/tt_metal/test_kernels/compute/blank.cpp",
+            CoreCoord{0, 0},
+            ComputeConfig{.defines = {{"QUEUED_BUILDS_TEST", unique}}});
+        program.impl().queue_builds(device());
+        ASSERT_EQ(queued_builds_listed(), 2u);
+
+        QueuedBuildsResult stage;
+        std::thread builder([&] { stage = build_queued_kernels(); });
+        program.impl().compile(device());
+        builder.join();
+
+        EXPECT_TRUE(program.impl().is_compiled());
+        EXPECT_EQ(stage.failed, 0u) << (stage.failures.empty() ? "" : stage.failures.front());
+        // Each kernel was built once, by the stage or by the compile: what the stage did not build it found built or
+        // being built.
+        EXPECT_LE(stage.built + stage.dropped, 2u);
+        EXPECT_EQ(count_elfs(kernel_files(kernel_names(program))), 4u);
+        remove_kernels(kernel_names(program));
+    }
+}
+
+// ---- failures ----
 
 TEST_F(QueuedKernelBuilds, CPU_KernelThatDoesNotCompileIsReportedCanBeListedAgainAndFailsTheRealCompile) {
     const std::string source =
@@ -621,7 +662,52 @@ TEST_F(QueuedKernelBuilds, CPU_MoreJobsThanWorkersAreAllBuiltAndTheExecutorStays
     }
 }
 
-// ---- a list that is never built --------------------------------------------------------------------------------------
+// ---- the remote compile server ----
+
+// Runs only with a compile server: TT_METAL_JIT_SERVER_ENABLE=1 and TT_METAL_JIT_SERVER_ENDPOINT set.
+TEST_F(QueuedKernelBuilds, CPU_RemoteStageBuildsOnTheServerAfterTheDeviceIsGone) {
+    if (!jit_server::JitCompileRpcClient::enabled()) {
+        GTEST_SKIP() << "no remote compile server (TT_METAL_JIT_SERVER_ENABLE)";
+    }
+    const std::string dm_source = trivial_source(marker("remote_dm"));
+    const std::string compute_define = marker("remote_compute");
+    const std::string bad_source = "void kernel_main() {\n    remote_not_declared_" + marker("remote_bad") + "();\n}\n";
+    const auto make_program = [&] {
+        Program program = CreateProgram(*mesh_device_);
+        CreateKernelFromString(program, dm_source, CoreCoord{0, 0}, DataMovementConfig{});
+        CreateKernel(
+            program,
+            "tests/tt_metal/tt_metal/test_kernels/compute/blank.cpp",
+            CoreCoord{0, 0},
+            ComputeConfig{.defines = {{"QUEUED_BUILDS_TEST", compute_define}}});
+        return program;
+    };
+    make_program().impl().queue_builds(device());
+    ASSERT_EQ(queued_builds_listed(), 2u);
+    // The device, its context and its build environment are gone when the stage runs: the coordinator is given the
+    // firmware artifacts by the jobs and looks no context up.
+    close_device();
+    auto stage = detail::finish_queued_kernel_builds(/*drop_listed=*/false);
+    EXPECT_EQ(stage.built, 2u);
+    EXPECT_EQ(stage.failed, 0u) << (stage.failures.empty() ? "" : stage.failures.front());
+
+    open_device();
+    Program program = make_program();
+    EXPECT_NO_THROW(program.impl().compile(device()));
+    EXPECT_EQ(count_elfs(kernel_files(kernel_names(program))), 4u);
+
+    // A kernel the server cannot compile fails the batch it is in, by name; the stage returns.
+    inline_dm_program(bad_source).impl().queue_builds(device());
+    stage = detail::finish_queued_kernel_builds(/*drop_listed=*/false);
+    EXPECT_EQ(stage.built, 0u);
+    ASSERT_EQ(stage.failed, 1u);
+    EXPECT_THAT(stage.failures.front(), ::testing::StartsWith("Kernel_Source_Code/"));
+    Program bad = inline_dm_program(bad_source);
+    EXPECT_ANY_THROW(bad.impl().compile(device()));
+    remove_kernels(kernel_names(program));
+}
+
+// ---- a list that is never built ----
 
 TEST_F(QueuedKernelBuilds, CPU_ProcessWithAnUnbuiltListExitsAtOnceAndBuildsNothing) {
     constexpr size_t kBuilds = 200;

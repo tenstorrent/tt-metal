@@ -53,7 +53,8 @@ public:
     };
     // A coordinator that looks nothing up: the firmware artifacts of `build_key` are named by the caller. For kernel
     // builds queued by a dry run, which may run when the device, its build environment or its context are gone.
-    RemoteCompileCoordinator(std::vector<std::string> endpoints, uint64_t build_key, std::vector<FirmwareSource> firmware);
+    RemoteCompileCoordinator(
+        std::vector<std::string> endpoints, uint64_t build_key, std::vector<FirmwareSource> firmware);
     ~RemoteCompileCoordinator();
 
     RemoteCompileCoordinator(const RemoteCompileCoordinator&) = delete;

@@ -1535,7 +1535,8 @@ void run_queued_build(const KernelBuildJob& job, QueuedBuildsResult& stage, std:
     }
     if (state == QueuedBuildState::Failed) {
         try {
-            log_warning(tt::LogBuildKernels, "A kernel build queued by a dry run failed: {}: {}", job.kernel_name, error);
+            log_warning(
+                tt::LogBuildKernels, "A kernel build queued by a dry run failed: {}: {}", job.kernel_name, error);
         } catch (...) {
         }
     }

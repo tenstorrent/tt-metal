@@ -1395,9 +1395,7 @@ std::shared_ptr<Kernel> experimental::quasar::DispatchEngineKernel::build_snapsh
 std::shared_ptr<Kernel> experimental::quasar::QuasarDataMovementKernel::build_snapshot() const {
     return snapshot_of(*this);
 }
-std::shared_ptr<Kernel> experimental::quasar::QuasarComputeKernel::build_snapshot() const {
-    return snapshot_of(*this);
-}
+std::shared_ptr<Kernel> experimental::quasar::QuasarComputeKernel::build_snapshot() const { return snapshot_of(*this); }
 
 void Kernel::set_binaries(uint64_t build_key, std::vector<const ll_api::memory*>&& binaries) {
     // Try inserting an empty vector, as that is cheap to construct
@@ -1585,7 +1583,8 @@ void experimental::quasar::DispatchEngineKernel::generate_binaries(IDevice* devi
     this->build_task(device)();
 }
 
-std::optional<KernelBuildPlan> experimental::quasar::DispatchEngineKernel::build_plan(IDevice* device, const DeviceBuildEnv& device_env) const {
+std::optional<KernelBuildPlan> experimental::quasar::DispatchEngineKernel::build_plan(
+    IDevice* device, const DeviceBuildEnv& device_env) const {
     const uint32_t dispatch_core_type =
         MetalContext::instance(this->get_context_id())
             .hal()
@@ -1756,8 +1755,8 @@ std::optional<KernelBuildPlan> QuasarDataMovementKernel::build_plan(
     }
     return KernelBuildPlan{
         .genfiles = KernelGenfiles::KernelInclude,
-        .grouping = config_.is_legacy_kernel ? KernelBuildGrouping::CompileFirstLinkAll
-                                             : KernelBuildGrouping::EachInTurn,
+        .grouping =
+            config_.is_legacy_kernel ? KernelBuildGrouping::CompileFirstLinkAll : KernelBuildGrouping::EachInTurn,
         .targets = std::move(targets)};
 }
 
@@ -1873,7 +1872,8 @@ std::vector<uint32_t> QuasarComputeKernel::get_processor_indices_for_binary(int 
 
 void QuasarComputeKernel::generate_binaries(IDevice* device, JitBuildOptions&) const { this->build_task(device)(); }
 
-std::optional<KernelBuildPlan> QuasarComputeKernel::build_plan(IDevice* device, const DeviceBuildEnv& device_env) const {
+std::optional<KernelBuildPlan> QuasarComputeKernel::build_plan(
+    IDevice* device, const DeviceBuildEnv& device_env) const {
     const auto& hal = MetalContext::instance(this->get_context_id()).hal();
     const auto core_type = this->get_kernel_programmable_core_type();
     const uint32_t tensix_core_type = hal.get_programmable_core_type_index(core_type);

@@ -80,10 +80,11 @@ QueuedBuilds finish_queued_builds(bool drop_queued) {
 
 QueuedBuildsCount queued_builds() {
     auto result = queued_builds_result();
-    return {.built = result.built,
-            .failed = result.failed,
-            .dropped = result.dropped,
-            .failures = std::move(result.failures)};
+    return {
+        .built = result.built,
+        .failed = result.failed,
+        .dropped = result.dropped,
+        .failures = std::move(result.failures)};
 }
 
 size_t queued_builds_listed() { return tt::tt_metal::queued_builds_listed(); }
