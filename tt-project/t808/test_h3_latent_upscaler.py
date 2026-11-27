@@ -61,7 +61,10 @@ def test_real_weights_double_height_and_width():
     assert out.shape == (1, 24, x.shape[2], 48, 84)
     assert torch.isfinite(out).all()
     if path:
-        # a real latent keeps its picture: the output averaged back to 24x42 follows the input
+        # a real latent keeps its picture and its scale: the output averaged back to 24x42 follows the input (a
+        # learned upscaler rewrites detail, so not closely), and it is as spread out as the input. Fed in the
+        # wrong latent space the network gives PCC 0.13 and 6.7 times the input's spread.
         back = F.avg_pool3d(out, (1, 2, 2))
         pcc = torch.corrcoef(torch.stack([back.flatten(), x.flatten()]))[0, 1].item()
-        assert pcc > 0.9, pcc
+        ratio = (out.std() / x.std()).item()
+        assert pcc > 0.7 and 1 / 1.5 < ratio < 1.5, (pcc, ratio)

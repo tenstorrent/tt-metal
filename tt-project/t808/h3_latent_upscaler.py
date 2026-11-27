@@ -8,9 +8,11 @@ https://github.com/LBH-123-AI/Comfyui_Minimax_h3_latent_Upscaler (MIT, notice be
 file loads strictly, and the same time chunking as that node's default. None of that repository's code is imported
 or run, and weights load with safetensors only.
 
-The network works on normalized latents ((raw - mean) / std with the H3 VAE's per-channel statistics; the node
-normalizes before it and de-normalizes after it). tt_dit's H3 pipeline denoises in that same normalized space
-(models/minimax-h3/vae/config.json holds the same 24 means and stds), so its latents go in and come out as they are.
+The node normalizes its input before the network, (x - mean) / std with the H3 VAE's per-channel statistics, and
+de-normalizes the output. forward() does the same to the latents of tt_dit's H3 pipeline, although that pipeline
+already denoises in a normalized space with the same 24 means and stds (models/minimax-h3/vae/config.json): measured
+on a saved low-res latent at scale 1.0 (diag808b.py), the network returns its input only with the node's
+normalization applied once more (PCC 0.944), and garbage on the latent as it is (PCC 0.171).
 
 Shape: (B, 24, T, H, W) -> (B, 24, T, 2H, 2W); only height and width grow.
 
@@ -50,6 +52,23 @@ BLOCKS = 12  # residual blocks before the resize, and again after it
 EMBED = 64
 TEMPORAL_KERNEL = 5
 CHUNK = 32  # latent frames per time chunk, as the node's default
+# the node's LATENTS_MEAN and LATENTS_STD (the H3 VAE's per-channel latent statistics)
+LATENTS_MEAN = [
+    0.858090341091156, -0.9606591463088989, 1.0661640167236328, -0.5090325474739075,
+    -0.2727581858634949, -1.3675414323806763, -0.2553254961967468, -0.26907554268836975,
+    -0.5376840829849243, -0.0464097298681736, 0.6657370328903198, 0.19690127670764923,
+    -0.5460608005523682, -0.4035342037677765, -0.23683024942874908, 0.25928452610969543,
+    -0.30133944749832153, 0.211341992020607, -1.1206848621368408, 0.3581933379173279,
+    -0.04225143790245056, 0.2604829967021942, 0.22864092886447906, 0.7056031823158264,
+]  # fmt: skip
+LATENTS_STD = [
+    1.2223774194717407, 1.2767263650894165, 1.6831774711608887, 1.7549455165863037,
+    1.5636216402053833, 2.194143533706665, 0.9653137922286987, 1.0569885969161987,
+    0.841948926448822, 0.7729952931404114, 1.8955937623977661, 0.946841835975647,
+    0.7996809482574463, 0.44988900423049927, 0.7197399735450745, 0.6936293244361877,
+    2.961095094680786, 2.7694199085235596, 3.0496184825897217, 2.1088054180145264,
+    3.276226282119751, 3.1627357006073, 2.2816812992095947, 2.6127843856811523,
+]  # fmt: skip
 
 
 class ResBlock(nn.Module):
@@ -118,12 +137,18 @@ class H3LatentUpscaler(nn.Module):
 
     @torch.inference_mode()
     def forward(self, x: torch.Tensor, scale: float = 2.0) -> torch.Tensor:
-        """Normalized latents (B, 24, T, H, W) -> (B, 24, T, scale*H, scale*W).
+        """The H3 pipeline's latents (B, 24, T, H, W) -> (B, 24, T, scale*H, scale*W), in the same space.
 
-        More than 32 frames run as the node runs them by default: chunks of 32 frames, each widened by 5 frames
-        on both sides for its output and by 10 more frames of input before it (the clip's ends padded by
-        repeating the end frame), the widened outputs cross-faded where they overlap.
+        The node's normalization goes around the network (see the module docstring). More than 32 frames run as
+        the node runs them by default: chunks of 32 frames, each widened by 5 frames on both sides for its output
+        and by 10 more frames of input before it (the clip's ends padded by repeating the end frame), the widened
+        outputs cross-faded where they overlap.
         """
+        mean = x.new_tensor(LATENTS_MEAN).view(1, -1, 1, 1, 1)
+        std = x.new_tensor(LATENTS_STD).view(1, -1, 1, 1, 1)
+        return self._chunked((x - mean) / std, scale) * std + mean
+
+    def _chunked(self, x: torch.Tensor, scale: float) -> torch.Tensor:
         frames = x.shape[2]
         if frames <= CHUNK:
             return self.forward_segment(x, scale)
