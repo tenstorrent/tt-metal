@@ -30,7 +30,7 @@ from dataclasses import dataclass
 
 import torch
 
-from models.demos.qwen38_flash_next.tt.decode_pack_device import FLAGS_AT, POS, STATE_WIDTH, TAKES, state_rows_tiled
+from models.demos.qwen38_flash_next.tt.decode_pack_device import FLAGS_AT, POS, STATE_WIDTH, TAKES, state_rows_values
 
 # Column groups of set 0's state row (decode_pack_device.state_rows uses POS, TAKES and FLAGS_AT ..; the pack
 # builder reads nothing else, so these ride along unread by it).
@@ -42,15 +42,17 @@ def accept_state(state0, drafts, limits):
     """Host: set 0's state rows fp32 [rows, cols, STATE_WIDTH] (state_rows) -> a copy with the accept columns: drafts
     int [rows, cols] (the drafts each user's step verifies, -1 for a user that takes no input), limits int [rows, cols]
     (each user's tokens left - 1 before the step: the most drafts its next step may take after keeping 1), the chip's
-    own column one-hot."""
+    own column one-hot. Every column a non-negative integer (the device gets them as integers, state_row_ints): the
+    drafts column holds drafts + 1 (0: no input), the limits are clamped at 0 (a finished user's -1 takes no depth
+    either way)."""
     rows, cols = state0.shape[:2]
     assert cols <= MAX_COLS, f"{cols} users per mesh row, the accept columns hold {MAX_COLS}"
     out = state0.clone()
     drafts = torch.as_tensor(drafts, dtype=torch.long)
     limits = torch.as_tensor(limits, dtype=torch.long)
     assert int(limits.abs().max()) < 1 << 24 and int(drafts.min()) >= -1
-    out[..., DRAFTS_AT : DRAFTS_AT + cols] = drafts.float()[:, None, :].expand(rows, cols, cols)
-    out[..., LIMITS_AT : LIMITS_AT + cols] = limits.float()[:, None, :].expand(rows, cols, cols)
+    out[..., DRAFTS_AT : DRAFTS_AT + cols] = (drafts + 1).float()[:, None, :].expand(rows, cols, cols)
+    out[..., LIMITS_AT : LIMITS_AT + cols] = limits.clamp(min=0).float()[:, None, :].expand(rows, cols, cols)
     out[..., OWN_AT : OWN_AT + cols] = torch.eye(cols)[None].expand(rows, cols, cols)
     return out
 
@@ -119,7 +121,14 @@ class AcceptLayout:
         e_pos = torch.zeros(STATE_WIDTH)
         e_pos[POS] = 1.0
         out["e_pos"] = e_pos[None]
-        out["zero_state"] = torch.zeros(1, STATE_WIDTH)
+        # the chain state's rows: row r is depth r + 2 up to k; past it a threshold no limit reaches (a zero row)
+        rows = torch.arange(self.chain_rows)
+        real = rows + 2 <= k
+        thr = torch.where(real, (rows + 2).float() - 0.5, torch.tensor(float(1 << 30)))
+        out["depth_thr"] = thr[:, None].expand(self.chain_rows, cols).contiguous()  # [rows, cols]
+        depth_pos = torch.zeros(self.chain_rows, STATE_WIDTH)
+        depth_pos[:, POS] = torch.where(real, rows.float(), torch.tensor(0.0))  # depth - 2
+        out["depth_pos"] = depth_pos
         return {name: t[None, None] if t.dim() == 2 else t for name, t in out.items()}
 
 
@@ -134,7 +143,7 @@ def accept(ops, ids, picks, drafts, state0, lay):
     c = ops.consts(lay)
     inputs_after = ops.ids(ids, cols, n * cols)  # inputs 1 .. k
     picks_k = ops.ids(picks, 0, k * cols)  # picks 0 .. k - 1
-    d = ops.state(state0, DRAFTS_AT, DRAFTS_AT + cols)  # [1, cols]
+    d = ops.add_s(ops.state(state0, DRAFTS_AT, DRAFTS_AT + cols), -1.0)  # [1, cols]: the column holds drafts + 1
     takes = ops.lt(c["t_k"], ops.matmul(d, c["rep_k"]))  # input t + 1 taken: t < d_j
     match = ops.mul(ops.eq(picks_k, inputs_after), takes)
     leading = ops.eq(ops.matmul(match, c["prefix"]), c["t1_k"])  # every draft up to t accepted
@@ -158,16 +167,15 @@ def accept(ops, ids, picks, drafts, state0, lay):
     limit_after = ops.sub(ops.state(state0, LIMITS_AT, LIMITS_AT + cols), kept)
     start = ops.mul(ops.state(state0, 0, STATE_WIDTH), c["e_pos"])  # [1, 64]: the own user's start at POS
     kept_own = ops.matmul(ops.mul(kept, own), c["to_pos"])  # [1, 64]: at POS
-    rows = []
-    for depth in range(2, k + 1):
-        takes_d = ops.mul(ops.gt_s(limit_after, depth - 0.5), active)  # [1, cols]
-        takes_own = ops.mul(takes_d, own)
-        pos = ops.add(ops.add(start, kept_own), ops.mul_s(c["e_pos"], float(depth - 2)))
-        pos = ops.mul(pos, ops.matmul(takes_own, c["to_pos"]))  # 0 where the own user does not take the depth
-        row = ops.add(ops.add(pos, ops.matmul(takes_own, c["to_takes"])), ops.matmul(takes_d, c["to_flags"]))
-        rows.append(row)
-    rows += [c["zero_state"]] * (lay.chain_rows - len(rows))
-    out["chain_state"] = ops.rows(rows)
+    # Every row at once, row r = depth r + 2 (rows past depth k: zero), the [1, w] values broadcast over the rows: no
+    # concat of per-depth rows (ttnn runs a concat on the row dim of a tile as untilize / concat / tilize of every row,
+    # 2 k ops more, and its fp32 untilize has not been shown exact).
+    takes = ops.mul(ops.lt(c["depth_thr"], limit_after), active)  # [rows, cols]: limit - kept >= depth, active
+    takes_own = ops.mul(takes, own)
+    base = ops.add(ops.add(c["depth_pos"], start), kept_own)  # start + kept + depth - 2 at POS
+    pos = ops.mul(base, ops.matmul(takes_own, c["to_pos"]))  # 0 where the own user does not take the depth
+    row_takes = ops.add(ops.matmul(takes_own, c["to_takes"]), ops.matmul(takes, c["to_flags"]))
+    out["chain_state"] = ops.add(pos, row_takes)
 
     # the chain's first tokens: draft kept - 1 of each user
     pick = ops.eq(ops.matmul(sel, c["rep_n"]), c["t_n"])  # element t * cols + j: t == sel_j
@@ -380,13 +388,13 @@ class TtnnOps:
         return total
 
 
-def accept_device(ops, ids, picks, drafts, state_bits, lay):
-    """Device: as accept(), from the verify row's set-0 state bits (uint32 ROW_MAJOR [1, 1, 1, STATE_WIDTH] per chip)
-    -> accept()'s outputs plus "sel_u32" (uint32 ROW_MAJOR [1, 1, 1, sel_width]: the kernels' sel row) and "firsts_u32"
+def accept_device(ops, ids, picks, drafts, state_ints, lay):
+    """Device: as accept(), from the verify row's set-0 state row as integers (state_row_ints: uint32 ROW_MAJOR [1, 1,
+    1, STATE_WIDTH] per chip) -> accept()'s outputs plus "sel_u32" (uint32 ROW_MAJOR [1, 1, 1, sel_width]: the kernels' sel row) and "firsts_u32"
     (uint32 ROW_MAJOR [1, cols]: the chain's first token ids, as _token_ids lays them out). Everything made is in
     ops.owned."""
     ttnn = ops.ttnn
-    state = state_rows_tiled(ops, state_bits)  # every bit of the positions (a uint32 tilize drops the low 13)
+    state = state_rows_values(ops, state_ints)  # the integers, typecast (exact; a float bitcast is not)
     out = accept(ops, ids, picks, drafts, state, lay)
     sel_u32 = ops._own(ttnn.typecast(out["sel_row"], ttnn.uint32))
     out["sel_u32"] = ops._own(ttnn.to_layout(sel_u32, ttnn.ROW_MAJOR_LAYOUT))

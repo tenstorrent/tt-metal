@@ -101,4 +101,4 @@ def test_accept_state_columns_leave_the_pack_fields_alone():
     out = accept_state(state, torch.tensor([[2, -1, 0, 3]]), torch.tensor([[9, 9, 9, 9]]))
     for col in (POS, TAKES, *range(FLAGS_AT, STATE_WIDTH)):
         assert torch.equal(out[..., col], state[..., col])
-    assert torch.equal(out[0, 2, DRAFTS_AT : DRAFTS_AT + COLS], torch.tensor([2.0, -1.0, 0.0, 3.0]))
+    assert torch.equal(out[0, 2, DRAFTS_AT : DRAFTS_AT + COLS], torch.tensor([3.0, 0.0, 1.0, 4.0]))  # drafts + 1

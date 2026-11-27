@@ -14,7 +14,7 @@ import ttnn
 from models.demos.qwen38_flash_next.tests.galaxy import parametrize_galaxy
 from models.demos.qwen38_flash_next.tests.test_galaxy_verify_layer_costs import time_traced
 from models.demos.qwen38_flash_next.tt.accept_device import AcceptLayout, TtnnOps, accept_device, accept_state, emulate
-from models.demos.qwen38_flash_next.tt.decode_pack_device import state_rows
+from models.demos.qwen38_flash_next.tt.decode_pack_device import state_row_ints, state_rows
 from models.demos.qwen38_flash_next.tt.slot_trace import TRACE_REGION_SIZE
 from models.demos.qwen38_flash_next.tt.slots import packed_host_tensor
 
@@ -78,7 +78,7 @@ def test_device_accept_equals_emulation(mesh_device, k):
             "picks": _id_rows(mesh_device, picks),
             "drafts": _id_rows(mesh_device, drafts),
             "state": ttnn.to_device(
-                packed_host_tensor(mesh_device, state.contiguous().view(torch.int32)[:, :, None]),
+                packed_host_tensor(mesh_device, state_row_ints(state)[:, :, None]),
                 mesh_device,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
             ),
@@ -130,7 +130,7 @@ def test_device_accept_equals_emulation(mesh_device, k):
         "picks": _id_rows(mesh_device, picks),
         "drafts": _id_rows(mesh_device, drafts),
         "state": ttnn.to_device(
-            packed_host_tensor(mesh_device, state.contiguous().view(torch.int32)[:, :, None]),
+            packed_host_tensor(mesh_device, state_row_ints(state)[:, :, None]),
             mesh_device,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         ),

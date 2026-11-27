@@ -3,7 +3,9 @@
 """Which 32-bit patterns survive ttnn.to_layout(ROW_MAJOR -> TILE) on the Galaxy: a uint32 tensor (the decode / verify
 input packs, their state rows) and the same bits as a float32 tensor (tilize's exact unpack-to-dest path, ttnn only
 takes it for FLOAT32 inputs). Patterns: fp32 positions past 2^11 (state rows' POS, QSA query positions), all-ones
-masks, small and large integers. Prints TILIZE_BITS lines; asserts the fp32 route is exact.
+masks, small and large integers; and integers tilized then typecast to fp32 (the route the state rows and the QSA
+query position take). Prints TILIZE_BITS lines; asserts the integer typecast route is exact (the fp32 bitcast one is
+not: the top 19 bits of each pattern, 2026-11-27).
 
   pytest models/demos/qwen38_flash_next/tests/test_galaxy_tilize_bits.py -s | grep TILIZE_BITS"""
 
@@ -60,4 +62,25 @@ def test_tilize_keeps_32_bit_patterns(mesh_device):
                 f"exact={int(got[i]) == int(want[i])}",
                 flush=True,
             )
-    assert torch.equal(results["fp32 bitcast"], want), "the fp32 tilize route changed bits"
+    # The route the state rows and the QSA query take since 2026-11-27: the values as integers, a uint32 tilize, then
+    # a typecast to fp32 (exact below 2^24): every non-negative integer below 2^24 must come back as itself.
+    ints = torch.tensor([0, 1, 7, 2047, 2048, 2049, 8191, 12345, 262143, 538235, (1 << 20) + 3, (1 << 24) - 1])
+    host = ttnn.from_torch(
+        torch.cat([ints, torch.zeros(64 - ints.numel(), dtype=torch.int64)]).to(torch.int32).reshape(1, 1, 1, -1),
+        dtype=ttnn.uint32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=mesh_device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+    )
+    tiled = ttnn.to_layout(host, ttnn.TILE_LAYOUT)
+    values = ttnn.typecast(tiled, ttnn.float32)
+    got = ttnn.to_torch(ttnn.get_device_tensors(values)[0]).reshape(-1)[: ints.numel()].double()
+    for t in (host, tiled, values):
+        ttnn.deallocate(t)
+    exact = torch.equal(got, ints.double())
+    print(f"TILIZE_BITS route=int typecast values={ints.tolist()} got={got.long().tolist()} exact={exact}", flush=True)
+    assert exact, "the integer typecast route changed values"
+    print(
+        f"TILIZE_BITS fp32 bitcast route exact={torch.equal(results['fp32 bitcast'], want)} (known lossy)", flush=True
+    )

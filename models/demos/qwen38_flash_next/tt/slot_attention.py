@@ -637,7 +637,7 @@ class SlotQSAIndexer(Qwen38QSAIndexer):
 
     def decode_fields(self, positions, active):
         """The host part of a decode step: positions / active as in decode -> {name: [rows, cols, width]} per chip:
-        keep, hold, query fp32; store_index int (-1: no block completes); dense, tail, mask, inv index rows
+        keep, hold fp32; query int (the position); store_index int (-1: no block completes); dense, tail, mask, inv index rows
         (int, SENTINEL = masked); q_pos / store_pos: the RoPE table rows of the query and of the completing block's
         start (the device looks them up, Qwen38FlashNextModel.decode_slots_device). Vectorized over the chips."""
         c = self.cfg
@@ -666,7 +666,7 @@ class SlotQSAIndexer(Qwen38QSAIndexer):
             "keep": ((p % r != 0) | ~active).float()[..., None],
             "hold": active.float()[..., None],
             "store_index": torch.where(completes, p // r, torch.full_like(p, -1))[..., None],
-            "query": p.float()[..., None],
+            "query": p[..., None],  # an integer field: the device typecasts it (a float bitcast keeps 19 bits)
             "dense": dense,
             "tail": tails,
             "mask": torch.where(use_sparse, sentinel, zero),
@@ -723,7 +723,7 @@ class SlotQSAIndexer(Qwen38QSAIndexer):
             "store_sin": (s_sin, BF16, TILE),
             "q_cos": (q_cos, BF16, TILE),
             "q_sin": (q_sin, BF16, TILE),
-            "query": (f["query"][..., None], F32, TILE),
+            "query": (f["query"].float()[..., None], F32, TILE),
             "dense": (index("dense"), U32, TILE),
             "tail": (index("tail"), U32, RM),
             "mask": (index("mask"), U32, TILE),

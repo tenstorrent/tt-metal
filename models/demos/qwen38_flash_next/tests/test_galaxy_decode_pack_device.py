@@ -11,7 +11,13 @@ import torch
 import ttnn
 from models.demos.qwen38_flash_next.tests.galaxy import parametrize_galaxy
 from models.demos.qwen38_flash_next.tests.test_galaxy_verify_layer_costs import time_traced
-from models.demos.qwen38_flash_next.tt.decode_pack_device import PackLayout, TtnnOps, build_pack_device, state_rows
+from models.demos.qwen38_flash_next.tt.decode_pack_device import (
+    PackLayout,
+    TtnnOps,
+    build_pack_device,
+    state_row_ints,
+    state_rows,
+)
 from models.demos.qwen38_flash_next.tt.slot_trace import TRACE_REGION_SIZE
 from models.demos.qwen38_flash_next.tt.slots import packed_host_tensor
 
@@ -20,10 +26,11 @@ PACK_MAX_SEQ_LEN = 8192
 
 
 def _state_device(mesh, state):
+    """State rows as the chain state holds them: their integers, uint32 ROW_MAJOR (state_row_ints)."""
     rows, cols = state.shape[:2]
     return ttnn.from_torch(
-        state[:, :, None],
-        dtype=ttnn.float32,
+        state_row_ints(state)[:, :, None],
+        dtype=ttnn.uint32,
         layout=ttnn.ROW_MAJOR_LAYOUT,
         device=mesh,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,

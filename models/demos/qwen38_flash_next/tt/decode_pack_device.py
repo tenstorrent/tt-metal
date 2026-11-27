@@ -22,7 +22,10 @@ import torch
 
 STATE_WIDTH = 64
 POS, TAKES, FLAGS_AT = 0, 1, 32
-FLOAT_FIELDS = ("flags", "qsa.keep", "qsa.hold", "qsa.query")  # fp32 bit patterns; every other field is an integer
+# fp32 bit patterns; every other field is an integer. Only 0 / 1 values: the device reads a float field back with a
+# uint32 -> float32 bitcast, which keeps the top 19 bits of each pattern (2026-11-27, test_galaxy_tilize_bits); the QSA
+# query position is an integer field (typecast on the device, exact below 2^24), it was a float one until then.
+FLOAT_FIELDS = ("flags", "qsa.keep", "qsa.hold")
 
 
 @dataclass(frozen=True)
@@ -82,6 +85,15 @@ def state_rows(positions, active):
     state[..., FLAGS_AT : FLAGS_AT + cols] = active.float()[:, None, :].expand(rows, cols, cols)
     assert int(state[..., POS].max()) < 1 << 24, "positions past fp32's exact integers"
     return state
+
+
+def state_row_ints(state):
+    """Host: state rows fp32 [..., STATE_WIDTH] (state_rows, accept_state: every column a non-negative integer) -> the
+    int32 values the device gets them as (state_rows_values typecasts them back, exact below 2^24)."""
+    ints = state.round()
+    assert torch.equal(ints, state), "a non-integer in a state row"
+    assert int(ints.min()) >= 0 and int(ints.max()) < 1 << 24, "state values outside 0 .. 2^24"
+    return ints.to(torch.int32)
 
 
 def build_pack(ops, state, layout):
@@ -331,37 +343,35 @@ class TtnnOps:
 
 
 def build_pack_device(ops, state_rm, layout, packed):
-    """Device: state rows (fp32 ROW_MAJOR [1, 1, R, STATE_WIDTH] per chip) -> their packs, copied into packed (the
-    step's persistent uint32 ROW_MAJOR [1, 1, R, layout.width] tensor its unpack reads). Intermediates freed. A trace
-    captures it."""
+    """Device: state rows (integers, state_row_ints: uint32 ROW_MAJOR [1, 1, R, STATE_WIDTH] per chip, the MTP chain
+    state) -> their packs, copied into packed (the step's persistent uint32 ROW_MAJOR [1, 1, R, layout.width] tensor
+    its unpack reads). Intermediates freed. A trace captures it."""
     ttnn = ops.ttnn
     try:
-        state = ops._own(ttnn.to_layout(state_rm, ttnn.TILE_LAYOUT))
+        state = state_rows_values(ops, state_rm)
         ttnn.copy(build_pack(ops, state, layout), packed)
     finally:
         ops.free_owned()
 
 
-def state_rows_tiled(ops, state_bits):
-    """State rows stored as 32-bit patterns (uint32 ROW_MAJOR) -> fp32 TILE, every bit kept: bitcast to fp32 while
-    row-major, then tilize. ttnn's tilize unpacks only FLOAT32 inputs straight to fp32 (unpack-to-dest); a uint32 one
-    goes through the 19-bit source registers and loses the low 13 bits of each pattern: an fp32 position past 2^11
-    came back truncated (538235 -> 538112, the device accept's chain state on the Galaxy, 2026-11-27). The tilized
-    tensor goes into ops.owned; the bitcast of the caller's rows too, unless it shares their buffer."""
+def state_rows_values(ops, state_ints):
+    """State rows as integers (state_row_ints; uint32 ROW_MAJOR [1, 1, R, STATE_WIDTH] per chip) -> their fp32 values,
+    TILE: tilize (exact for every 32-bit pattern) and typecast (exact below 2^24). Not their fp32 bit patterns
+    bitcast: a uint32 -> float32 bitcast on the device keeps only the top 19 bits of each pattern, so a position past
+    2^11 lost its low bits (538235 -> 538112, the device accept's chain state on the Galaxy, 2026-11-27,
+    test_galaxy_tilize_bits). Both tensors go into ops.owned."""
     ttnn = ops.ttnn
-    as_float = ttnn.bitcast(state_bits, ttnn.float32)
-    if as_float is not state_bits and as_float.buffer_address() != state_bits.buffer_address():
-        ops.owned.append(as_float)
-    return ops._own(ttnn.to_layout(as_float, ttnn.TILE_LAYOUT))
+    tiled = ops._own(ttnn.to_layout(state_ints, ttnn.TILE_LAYOUT))
+    return ops._own(ttnn.typecast(tiled, ttnn.float32))
 
 
-def build_pack_from_bits(ops, state_bits, layout):
-    """Device: state rows stored as 32-bit patterns in a uint32 ROW_MAJOR tensor ([1, 1, R, STATE_WIDTH] per chip: a
-    verify step's input sets' states, state_rows' fp32 values bitcast) -> a new tensor of their pack rows (uint32
-    ROW_MAJOR [1, 1, R, layout.width]; the caller owns it). Intermediates freed. A trace captures it."""
+def build_pack_from_bits(ops, state_ints, layout):
+    """Device: state rows as integers in a uint32 ROW_MAJOR tensor ([1, 1, R, STATE_WIDTH] per chip: a verify step's
+    input sets' states, state_row_ints) -> a new tensor of their pack rows (uint32 ROW_MAJOR [1, 1, R, layout.width];
+    the caller owns it). Intermediates freed. A trace captures it."""
     ttnn = ops.ttnn
     try:
-        state = state_rows_tiled(ops, state_bits)
+        state = state_rows_values(ops, state_ints)
         out = build_pack(ops, state, layout)
         ops.owned = [t for t in ops.owned if t is not out]  # by identity (== is an on-device eq)
         return out

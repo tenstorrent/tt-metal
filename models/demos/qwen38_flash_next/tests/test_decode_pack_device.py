@@ -64,3 +64,28 @@ def test_the_device_pack_equals_the_host_pack_with_held_users():
 
 def test_the_device_pack_without_an_indexer():
     _check(_model(indexer=False), torch.tensor([[3, 9, 0, 12], [1, 2, 3, 4]]), torch.ones(ROWS, COLS))
+
+
+def test_state_rows_go_to_the_device_as_integers(expect_error):
+    """state_row_ints: the state rows' values as int32 (the device tilizes and typecasts them, exact below 2^24),
+    not their fp32 bit patterns (a uint32 -> float32 bitcast on the device keeps the top 19 bits, 2026-11-27); the
+    accept columns are non-negative too (drafts + 1, limits clamped at 0)."""
+    from models.demos.qwen38_flash_next.tt.accept_device import DRAFTS_AT, LIMITS_AT, accept_state
+    from models.demos.qwen38_flash_next.tt.decode_pack_device import FLOAT_FIELDS, state_row_ints, state_rows
+
+    positions = torch.tensor([[538235, 2049, 0, (1 << 24) - 1]])
+    state = accept_state(
+        state_rows(positions, torch.tensor([[True, True, False, True]])),
+        torch.tensor([[2, 0, -1, 3]]),
+        torch.tensor([[5, -1, 0, 7]]),
+    )
+    ints = state_row_ints(state)
+    assert ints.dtype == torch.int32 and torch.equal(ints.double(), state.double())
+    assert int(ints[0, 0, 0]) == 538235  # the position itself, not its bits
+    assert ints[0, 0, DRAFTS_AT : DRAFTS_AT + 4].tolist() == [3, 1, 0, 4]
+    assert ints[0, 0, LIMITS_AT : LIMITS_AT + 4].tolist() == [5, 0, 0, 7]
+    with expect_error(AssertionError, "outside"):
+        state_row_ints(torch.tensor([[-1.0]]))
+    with expect_error(AssertionError, "non-integer"):
+        state_row_ints(torch.tensor([[0.5]]))
+    assert "qsa.query" not in FLOAT_FIELDS  # an integer field: typecast on the device, not bitcast

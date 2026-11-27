@@ -405,7 +405,7 @@ def test_verify_inputs_states_build_the_host_packs(monkeypatch):
     assert pw == STATE_WIDTH
     layout = PackLayout.of(real)
     for t, (position_at, token_at) in enumerate(verify_set_layout(pw, tw, k + 1)):
-        state = host[..., position_at : position_at + pw][:, :, 0].view(torch.float32)
+        state = host[..., position_at : position_at + pw][:, :, 0].float()  # the integers (state_row_ints)
         positions = torch.where(takes[..., t], m.slots.position + t, m.slots.position)
         want = real.decode_pack().host(real.decode_fields(positions, takes[..., t]))
         assert torch.equal(emulate(state, layout), want), f"set {t}: the device pack differs from the host's"

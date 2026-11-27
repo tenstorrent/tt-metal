@@ -51,6 +51,7 @@ from models.demos.qwen38_flash_next.tt.decode_pack_device import (
     TtnnOps,
     build_pack_device,
     build_pack_from_bits,
+    state_row_ints,
     state_rows,
 )
 from models.demos.qwen38_flash_next.tt.decoder_layer import Qwen38FlashNextDecoderLayer
@@ -824,11 +825,11 @@ class Qwen38FlashNextModel:
         return self._pack_ops
 
     def _chain_state_host(self, state):
-        """fp32 [rows, cols, depths, STATE_WIDTH] -> the host tensor of the chain state (chip (r, c): [1, 1, depths,
-        STATE_WIDTH] fp32 ROW_MAJOR)."""
+        """fp32 [rows, cols, depths, STATE_WIDTH] (state rows) -> the host tensor of the chain state (chip (r, c): [1, 1,
+        depths, STATE_WIDTH] uint32 ROW_MAJOR, the rows' integers: state_row_ints; the pack builder typecasts them)."""
         return ttnn.from_torch(
-            state.contiguous(),  # sharded on (rows, cols): chip (r, c) gets [1, 1, depths, STATE_WIDTH]
-            dtype=ttnn.float32,
+            state_row_ints(state).contiguous(),  # sharded on (rows, cols): chip (r, c) gets [1, 1, depths, STATE_WIDTH]
+            dtype=ttnn.uint32,
             layout=ttnn.ROW_MAJOR_LAYOUT,
             mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh, mesh_shape=(self.rows, self.cols), dims=(0, 1)),
         )
@@ -903,7 +904,9 @@ class Qwen38FlashNextModel:
         into(own(ttnn.typecast(out["conv"], ttnn.bfloat16)), sel.conv_select)
         if chain is not None:
             into(own(ttnn.typecast(out["chain_select"], ttnn.bfloat16)), chain.select)
-            into(own(ttnn.to_layout(out["chain_state"], ttnn.ROW_MAJOR_LAYOUT)), self.mtp_chain_state)
+            # the chain state's integers (uint32, as _chain_state_host writes them): typecast, then row-major
+            chain_ints = own(ttnn.typecast(out["chain_state"], ttnn.uint32))
+            into(own(ttnn.to_layout(chain_ints, ttnn.ROW_MAJOR_LAYOUT)), self.mtp_chain_state)
             into(out["firsts_u32"], chain_token_ids.tensor)
         return temps
 
@@ -3381,8 +3384,10 @@ class Qwen38FlashNextModel:
         if "qsa.keep" in pack.fields:
             qsa = QSADecodeInputs(inputs.width)
             t = qsa.tensors
-            for name in ("keep", "hold", "query"):
+            for name in ("keep", "hold"):
                 t[name] = tile(f"qsa.{name}", F32)
+            # the query position: an integer field, typecast (exact below 2^24; a float bitcast keeps 19 bits of it)
+            t["query"] = own(ttnn.typecast(tile("qsa.query"), F32))
             t["store_index"] = own(ttnn.to_layout(tile("qsa.store_index", ttnn.int32), RM))
             for name in ("dense", "mask", "inv"):
                 t[name] = tile(f"qsa.{name}")
@@ -3526,7 +3531,7 @@ class Qwen38FlashNextModel:
                     drafts = torch.where(active[..., 0], active.sum(dim=-1) - 1, -1)
                     no_limit = torch.full_like(drafts, 1 << 20)
                     state = accept_state(state, drafts, no_limit if limits is None else limits)
-                rows.append(state.view(torch.int32)[:, :, None])
+                rows.append(state_row_ints(state)[:, :, None])  # integers (the device typecasts them)
             else:
                 rows.append(self.decode_pack().host(self.decode_fields(positions, takes)))
         return rows
