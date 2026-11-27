@@ -112,11 +112,12 @@ do not edit by hand. Times are America/Los_Angeles. Every job is one whole node,
 | 241550 | bh-glx-120-a06u08 | bh_wan_machines | device | 11-27 08:26:15 PST | 11-27 08:45:14 PST | COMPLETED rc=0 | t832 low-res first steps, 10Eros-Max 10 s Sol: default against k=2 at 896x512 in repeated blocks, 4 then 8 forwards |
 | 241554 | bh-glx-120-a07u02 | bh_wan_machines | cpu | 11-27 08:32:05 PST | 11-27 08:34:59 PST | COMPLETED rc=0 | t819 scoring 6 clips |
 | 241567 | bh-glx-120-a07u02 | bh_wan_machines | cpu | 11-27 08:41:04 PST | 11-27 08:57:06 PST | COMPLETED rc=0 | t790 scoring 14 clips |
-| 241570 | bh-glx-120-a07u02 | bh_wan_machines | cpu | 11-27 08:57:06 PST | - | RUNNING exit=0:0 | t769 scoring 19 clips |
+| 241570 | bh-glx-120-a07u02 | bh_wan_machines | cpu | 11-27 08:57:06 PST | 11-27 09:21:12 PST | COMPLETED rc=0 | t769 scoring 19 clips |
 | 241626 | bh-glx-120-a06u08 | bh_wan_machines | cpu | 11-27 08:49:15 PST | 11-27 08:56:36 PST | COMPLETED rc=0 | t790 scoring 1 clips |
 | 241672 | bh-glx-120-a06u08 | bh_wan_machines | device | 11-27 09:13:34 PST | - | RUNNING exit=0:0 | t832 low-res first steps, LightX2V 4-step, 158 frames, Sol: default against k=2 at 896x512, seeds 0 and 1 |
-| 241678 | bh-glx-120-a07u02 | bh_wan_machines | device | never started | - | PENDING exit=0:0 | t832 low-res first steps, HyperFlow 8-step, 158 frames, Sol: default against k=2 and k=4 at 896x512, seeds 0 and 1 |
+| 241678 | bh-glx-120-a07u02 | bh_wan_machines | device | 11-27 09:21:12 PST | - | RUNNING exit=0:0 | t832 low-res first steps, HyperFlow 8-step, 158 frames, Sol: default against k=2 and k=4 at 896x512, seeds 0 and 1 |
 | 241679 | bh-glx-120-a06u08 | bh_wan_machines | cpu | never started | - | PENDING exit=0:0 | t828 scoring 48 clips |
 | 241680 | bh-glx-120-a07u02 | bh_wan_machines | cpu | never started | - | PENDING exit=0:0 | t828 scoring 20 clips |
 | 241681 | bh-glx-120-a06u08 | bh_wan_machines | device | never started | - | PENDING exit=0:0 | t840 sparse ring call profile |
 | 241682 | bh-glx-120-a07u02 | bh_wan_machines | device | never started | - | PENDING exit=0:0 | t832 low-res first steps, standard MiniMax H3 49 forwards, 158 frames, dense: default against k=24 at 896x512, seeds 0 and 1 |
+| 241684 | bh-glx-120-a06u08 | bh_wan_machines | cpu | never started | - | PENDING exit=0:0 | t828 scoring 6 clips |
