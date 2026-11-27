@@ -5,7 +5,8 @@
 fp32-DEST / bf16-A twin. Run under `scripts/run_safe_pytest.sh --profile` and read DEVICE KERNEL DURATION per op
 from the ops CSV; one g1_minimal_matmul call per test, in CASES order. No numerics here (the golden suite gates them).
 
-Knob sweep (perf tooling): G1MM_DEST16_BLOCK_K_MAX=<n> overrides the descriptor's DEST16_BLOCK_K_MAX for the run.
+Knob sweep (perf tooling): G1MM_DEST16_BLOCK_K_MAX=<n> overrides the descriptor's DEST16_BLOCK_K_MAX for the run;
+G1MM_DEST16_NO_RELOAD=0|1 overrides DEST16_NO_RELOAD.
 """
 
 import os
@@ -46,6 +47,8 @@ CASES = [
 def test_numerics_perf(device, cid, m, k, n, adt, bdt, fid, acc, swiglu, odt, monkeypatch):
     if os.environ.get("G1MM_DEST16_BLOCK_K_MAX"):
         monkeypatch.setattr(_PD, "DEST16_BLOCK_K_MAX", int(os.environ["G1MM_DEST16_BLOCK_K_MAX"]))
+    if os.environ.get("G1MM_DEST16_NO_RELOAD"):
+        monkeypatch.setattr(_PD, "DEST16_NO_RELOAD", os.environ["G1MM_DEST16_NO_RELOAD"] == "1")
     tt = lambda x, dt: ttnn.from_torch(x, dtype=dt, layout=ttnn.TILE_LAYOUT, device=device)
     a = tt(torch.randn(1, m, k), adt)
     b = tt(torch.randn(k, n) / k**0.5, bdt)

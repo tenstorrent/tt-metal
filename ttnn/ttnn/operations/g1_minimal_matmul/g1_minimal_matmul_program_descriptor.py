@@ -151,6 +151,17 @@ R1A_LINE_STARTUP_SHARE = 1
 # it is gated to compute-bound splits: split_cost's K-walk >= NONE_RAW_WALK_MIN_RATIO x every other term.
 NONE_RAW_WALK = True
 NONE_RAW_WALK_MIN_RATIO = 1.25
+# Precision knob, 16-bit DEST only (GM_DEST16_NO_RELOAD, kernels/g1_minimal_matmul_compute.cpp): a multi-K-block walk
+# never reloads its partials into DEST. matmul_block<Out> reloads them on the last K-block and keeps accumulating in
+# DEST -- bit-identical to ONE in-DEST chain over all of K, so DEST16_BLOCK_K_MAX does not bound the chain there, and
+# a 16-bit DEST add rounds ties away from zero (a magnitude bias that grows with the running sum; bfp8 operands, with
+# few significant bits, tie often). True: every K-block folds into cb_partials by packer L1 accumulation -- the raw
+# walk wherever it is expressible (NONE_RAW_WALK's walk, regardless of its cost gate), else matmul_block<Interm> + an
+# identity copy; silu / gelu without bias run as the epilogue chain instead of the folded Out-pack activation.
+# Measured (16-bit DEST, rel-RMSE vs torch): bf8b 512^3 bfp8 out HiFi2 / HiFi4 0.0221 -> 0.0176, bf16 512^3 HiFi2
+# 0.0101 -> 0.0072, bf8b silu 512^3 0.0275 -> 0.0219; device time qwen gate_up / out_proj acc16 -6% / -3%, the
+# 2048x4096x2048 acc16 walks (already raw) unchanged. fp32 DEST: no define, kernels and outputs unchanged.
+DEST16_NO_RELOAD = True
 # Operand residency knob (Refinement 8). A per-core walk that is ONE block with ONE K-block that K cannot
 # split (S1, K < SINGLE_WALK_K_BLOCKS * BLOCK_K_FLOOR: short-K shapes, whose output is many times their
 # inputs, so the output write stream binds) reads its whole A and B before compute starts, and the
@@ -1784,6 +1795,8 @@ def create_program_descriptor(a, b, out, compute_config, epilogue="none", row=No
     walk, *streams = split_cost_terms(geom, grid, blk)
     if NONE_RAW_WALK and epilogue == "none" and walk >= NONE_RAW_WALK_MIN_RATIO * max(streams):
         compute.defines = list(compute.defines) + [("GM_NONE_RAW_WALK", "1")]
+    if DEST16_NO_RELOAD and not compute_config.fp32_dest_acc_en and blk.num_k_blocks > 1:
+        compute.defines = list(compute.defines) + [("GM_DEST16_NO_RELOAD", "1")]
     if r1a_prefetch(geom, grid, blk):
         defs = [("GM_R1A_AHEAD", str(R1A_INJECTOR_AHEAD)), ("GM_R1A_DEPTH", str(min(blk.depth_act, blk.depth_weight)))]
         for k in readers:

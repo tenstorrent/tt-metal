@@ -146,13 +146,27 @@ struct LastKBlockInnerDim {
 constexpr bool kwalk_expressible = (sb_w >= sb_h || sb_w == 1) && !act_resident && !weight_resident &&
                                    block_m_tiles == in0_num_subblocks * sb_h &&
                                    block_n_tiles == in1_num_subblocks * sb_w;
+// 16-bit DEST precision (host DEST16_NO_RELOAD -> GM_DEST16_NO_RELOAD): a multi-K-block walk must not take
+// matmul_block<Out>, whose last K-block reloads the partials into DEST and keeps accumulating there. That is
+// bit-identical to ONE in-DEST chain over all of K (the DEST16_BLOCK_K_MAX cap is void on that walk), and a 16-bit DEST
+// add rounds ties away from zero, so the error grows with the running sum (bf8b 512^3 HiFi2: 0.0094 -> 0.0143 rel-RMS
+// vs the quantized-operand matmul, bf16 0.0069 -> 0.0098). Instead every K-block lands in cb_partials by packer L1
+// accumulation (one rounding per K-block seam): epilogue none takes the raw walk (stream_out copy) where it is
+// expressible, else matmul_block<Interm> + an identity copy (none_interm_walk); silu / gelu without bias are not
+// folded into the Out pack but run as the epilogue chain's exact unary over the accumulated block.
+#ifndef GM_DEST16_NO_RELOAD
+#define GM_DEST16_NO_RELOAD 0
+#endif
+constexpr bool dest16_no_reload = GM_DEST16_NO_RELOAD != 0 && num_k_blocks > 1;
 // silu / gelu without bias on the helper walk: folded into matmul_block's last-K-block pack (packer-thread Activation),
 // no epilogue pass. On the raw walk the activation is the epilogue chain's exact unary element instead.
-constexpr bool unary_folded = is_unary && !has_bias && !kwalk_expressible;
+constexpr bool unary_folded = is_unary && !has_bias && !kwalk_expressible && !dest16_no_reload;
 constexpr bool has_epilogue = has_bias || is_swiglu || (is_unary && !unary_folded);
 // No epilogue pass: no accumulator CB when there is a single K-block; the helper only needs a
 // same-format placeholder. Any epilogue pass always lands the last K-block in cb_partials.
 constexpr uint32_t cb_interm = (has_epilogue || num_k_blocks > 1) ? cb_partials : cb_output_tiles;
+// epilogue none, no reload, a subblock the raw walk cannot express: helper Interm walk + identity copy.
+constexpr bool none_interm_walk = dest16_no_reload && !has_epilogue && !kwalk_expressible;
 // Refinement 11 (host NONE_RAW_WALK -> GM_NONE_RAW_WALK): an epilogue-none multi-K-block walk takes the raw
 // K-walk too -- it accumulates the whole block in cb_partials exactly as under an epilogue, and an identity
 // epilogue moves it to cb_output_tiles. That copy replaces the helper's last-K-block reload of the partials, so the
@@ -163,7 +177,8 @@ constexpr uint32_t cb_interm = (has_epilogue || num_k_blocks > 1) ? cb_partials 
 #ifndef GM_NONE_RAW_WALK
 #define GM_NONE_RAW_WALK 0
 #endif
-constexpr bool none_raw_walk = GM_NONE_RAW_WALK != 0 && !has_epilogue && num_k_blocks > 1 && kwalk_expressible;
+constexpr bool none_raw_walk =
+    (GM_NONE_RAW_WALK != 0 || dest16_no_reload) && !has_epilogue && num_k_blocks > 1 && kwalk_expressible;
 // A compaction (head ramp) needs the raw walk: compute_kernel_lib::matmul_block strides A rows by block_k.
 static_assert(!gm_ks::compact_a || (has_epilogue && kwalk_expressible), "GM_COMPACT_A needs the raw K-walk");
 // The unpacker strides an sb_h > 1 subblock's A rows by block_k (llk_unpack_AB_matmul kt_dim): no compaction there
@@ -324,6 +339,22 @@ ALWI void run_epilogue(
             row_buf,
             out_buf,
             BiasAddShape::of(in0_num_subblocks, in1_num_subblocks, sb_h, sb_w, block_n_tiles));
+    } else if constexpr (none_interm_walk) {
+        // 16-bit DEST, epilogue none, helper walk (GM_DEST16_NO_RELOAD): identity copy of the accumulated block.
+        partials_buf.wait_front(block_tiles);
+        eltwise_chain(
+            IterationShape::grid(block_m_tiles, block_n_tiles).block_size(epilogue_block_tiles),
+            CopyTile<
+                input(
+                    cb_partials,
+                    WaitPolicy::None,
+                    PopPolicy::None,
+                    InputTileMapping::Block,
+                    DataFormatReconfig::Enabled,
+                    TileAddressing::Direct),
+                Dst::D0>{partials_dfb},
+            PackTile<output(cb_output_tiles, ReservePolicy::PerOuter, PushPolicy::PerOuter), Dst::D0>{out_dfb});
+        partials_buf.pop_front(block_tiles);
     } else if constexpr (is_unary) {
         // #3a (raw K-walk drain): the whole block fronted, one chain pass packs act(partials) row by row.
         partials_buf.wait_front(block_tiles);
@@ -425,7 +456,7 @@ void kernel_main() {
                 last_block_k_tiles,
                 /*stream_out=*/true>(cb_act_tiles, cb_weight_tiles, cb_partials, cb_output_tiles);
         }
-    } else if constexpr (!has_epilogue) {
+    } else if constexpr (!has_epilogue && !none_interm_walk) {
         const auto shape =
             ckl::MatmulBlockShape::of(in0_num_subblocks, in1_num_subblocks, sb_h, sb_w, block_k_tiles, KS::n, 1);
         for (uint32_t block_idx = 0; block_idx < num_blocks; ++block_idx) {
