@@ -42,7 +42,7 @@ inline void unpack_block(
     for (std::uint32_t tile = 0; tile < num_tiles; tile++)
     {
         const std::uint32_t l1_tile_idx = first_tile + tile;
-        _llk_unpack_unary_broadcast_operands_<p_unpacr::UNP_B, false /*unpack_to_dest*/>(l1_tile_idx);
+        _llk_unpack_unary_broadcast_operands_<p_unpacr::UNP_B, false /*unpack_to_dest*/>(l1_tile_idx, tensor_shape);
     }
 }
 

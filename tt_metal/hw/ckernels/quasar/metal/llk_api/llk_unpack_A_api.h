@@ -183,7 +183,7 @@ inline void llk_unpack_A(
     } else {
         static_assert(!unpack_to_dest, "unpack_to_dest is not supported for unary broadcast");
         constexpr std::uint32_t unp_sel = unpack_to_dest ? p_unpacr::UNP_A : p_unpacr::UNP_B;
-        _llk_unpack_unary_broadcast_operands_<unp_sel, unpack_to_dest>(l1_tile_idx);
+        _llk_unpack_unary_broadcast_operands_<unp_sel, unpack_to_dest>(l1_tile_idx, tensor_shape);
     }
     WAYPOINT("UPAD");
 }
@@ -263,7 +263,7 @@ inline void llk_unpack_A_block(
                 _llk_unpack_unary_operand_<p_unpacr::UNP_A, binary_reuse_dest>(l1_tile_idx, tensor_shape);
             } else {
                 constexpr std::uint32_t unp_sel = unpack_to_dest ? p_unpacr::UNP_A : p_unpacr::UNP_B;
-                _llk_unpack_unary_broadcast_operands_<unp_sel, unpack_to_dest>(l1_tile_idx);
+                _llk_unpack_unary_broadcast_operands_<unp_sel, unpack_to_dest>(l1_tile_idx, tensor_shape);
             }
             WAYPOINT("UPAD");
         }
