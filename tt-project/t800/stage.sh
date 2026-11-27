@@ -17,8 +17,8 @@
 cd /home/smarton/fasth3/tt-metal || exit 1
 T=tt-project/t800; D=/home/smarton/fasth3/data/exabox; F=/data/smarton/fasth3; REF=a38d0b828c08289b1323836d82cedb4c
 TTP=tt-project/harness/bin/ttp; SUB=tt-project/exabox/submit.sh
-x() { timeout 100 $TTP lock exabox -- ssh -o BatchMode=yes -o ConnectTimeout=15 exabox-login "$1"; }
-xr() { timeout 40 ssh -o BatchMode=yes -o ConnectTimeout=15 exabox-login "$1"; }  # read-only: needs no lock
+x() { timeout 100 $TTP lock exabox -- /home/smarton/fasth3/tt-metal/tt-project/harness/bin/fasth3-exabox-conn ssh "$1"; }
+xr() { timeout 40 /home/smarton/fasth3/tt-metal/tt-project/harness/bin/fasth3-exabox-conn ssh "$1"; }  # read-only: needs no lock
 say() { echo "[stage $(date -u +%T)] $*"; }
 start_run() {  # <state file> <run name prefix> <submit arguments...>: submit once, keep the run's name
   local sf=$1 pre=$2 out rc run; shift 2
@@ -87,7 +87,7 @@ for n in bh-glx-120-a09u08 bh-glx-120-a06u08; do
     if [ -n "$long" ] && ! xr "test -e $F/long-repeat.on"; then  # the 30 min repeat and a job over 10 min both worked on our own runs: on for every run
       x "echo '$stamp on by t800 (coordinator 04:55 PST 11-27): a repeat after exit 75 gets 30 min; tested by runs $wrun and $run; off: rm this file' > $F/long-repeat.on" && \
       $TTP machines change add exabox "/data/smarton/fasth3/long-repeat.on: every FastH3 run's repeat after exit 75 now asks Slurm for 30 min instead of its own limit (coordinator decision 04:55 PST 11-27; tested by t800 runs $wrun and $run)" \
-        --undo "none: permanent by the coordinator's decision; off switch: ssh exabox-login rm /data/smarton/fasth3/long-repeat.on" --expires 7d 2>&1 | tail -1
+        --undo "none: permanent by the coordinator's decision; off switch: tt-project/harness/bin/fasth3-exabox-conn ssh rm /data/smarton/fasth3/long-repeat.on" --expires 7d 2>&1 | tail -1
     fi
     ids=$(xr "squeue -h -u smarton -t PD --sort=V -o '%i %j' 2>/dev/null | grep -vi topology | grep -v -e fasth3-stage -e fasth3-t800 | cut -d' ' -f1 | paste -sd' '")
     mv=$($SUB move --by t800 $ids 2>&1); echo "$mv" | tee -a $T/moves.log

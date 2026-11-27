@@ -18,7 +18,7 @@ for r in $(grep -v '^FAILED' $T/run2.run 2>/dev/null) $(cat $T/b08.run 2>/dev/nu
 done
 echo "== moves"; cat $T/moves.log 2>/dev/null | cut -c1-240
 echo "== cluster now"
-timeout 60 ssh -o BatchMode=yes -o ConnectTimeout=15 exabox-login 'squeue -u smarton -h -o "%i %j %T %N %M %R" | grep -E "t800|stage" ; echo "(end of t800 jobs in squeue)"; sinfo -h -N -n bh-glx-120-a07u08,bh-glx-120-a07u02,bh-glx-120-a09u02,bh-glx-120-a09u08 -o "%N %T %E" 2>/dev/null | sort -u; ls -l /data/smarton/fasth3/nodes/ | grep -E "\.ok|\.bad"; cat /data/smarton/fasth3/nodes/*.ok 2>/dev/null; tail -3 /data/smarton/fasth3/nodes/bh-glx-120-a09u0*.bad 2>/dev/null'
+timeout 60 /home/smarton/fasth3/tt-metal/tt-project/harness/bin/fasth3-exabox-conn ssh 'squeue -u smarton -h -o "%i %j %T %N %M %R" | grep -E "t800|stage" ; echo "(end of t800 jobs in squeue)"; sinfo -h -N -n bh-glx-120-a07u08,bh-glx-120-a07u02,bh-glx-120-a09u02,bh-glx-120-a09u08 -o "%N %T %E" 2>/dev/null | sort -u; ls -l /data/smarton/fasth3/nodes/ | grep -E "\.ok|\.bad"; cat /data/smarton/fasth3/nodes/*.ok 2>/dev/null; tail -3 /data/smarton/fasth3/nodes/bh-glx-120-a09u0*.bad 2>/dev/null'
 tt-project/exabox/submit.sh jobs 2>&1 | tail -1
 grep -E 't800|stage' tt-project/exabox/JOBS.md | cut -c1-230 | tail -14
 echo "== finish2 end"

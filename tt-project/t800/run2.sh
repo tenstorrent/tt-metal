@@ -6,7 +6,7 @@
 cd /home/smarton/fasth3/tt-metal || exit 1
 T=tt-project/t800; S=$T/run2.run
 [ ! -s $S ] || { echo "[run2] already submitted: $(cat $S)"; exit 0; }
-x() { timeout 100 tt-project/harness/bin/ttp lock exabox -- ssh -o BatchMode=yes -o ConnectTimeout=15 exabox-login "$1"; }
+x() { timeout 100 tt-project/harness/bin/ttp lock exabox -- /home/smarton/fasth3/tt-metal/tt-project/harness/bin/fasth3-exabox-conn ssh "$1"; }
 o=
 for i in $(seq 1 40); do
   o=$(x 'ps -o args= -p 2391287 2>/dev/null | grep -c "fh-sync.sh t800a"; true' 2>/dev/null | tail -1)

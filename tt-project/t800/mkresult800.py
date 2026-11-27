@@ -32,5 +32,5 @@ for t in r["tried"]:
     t["result"] = t["result"].replace("{CONFIRM_SHORT}", short)
 r["artifacts"] = [a.replace("{COMMITS}", commits) for a in r["artifacts"]]
 if r["status"] == "needs_review":
-    r["question"] = "Judge tt-project/t800/diag240877.txt: job 240877's cause and any other failed FastH3 job on bh-glx-120-a06u08; take the node out with `ssh exabox-login rm /data/smarton/fasth3/nodes/bh-glx-120-a06u08.ok` if jobs keep failing there."
+    r["question"] = "Judge tt-project/t800/diag240877.txt: job 240877's cause and any other failed FastH3 job on bh-glx-120-a06u08; take the node out with `tt-project/harness/bin/fasth3-exabox-conn ssh rm /data/smarton/fasth3/nodes/bh-glx-120-a06u08.ok` if jobs keep failing there."
 print(json.dumps(r, indent=1))
