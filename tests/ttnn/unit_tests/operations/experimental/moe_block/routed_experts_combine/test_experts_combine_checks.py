@@ -49,14 +49,14 @@ from op_checks import (  # noqa: E402
 
 OPS = {"routed_experts_combine": BLOCK_OPS["routed_experts_combine"]}
 # The op's traced device time (us; the slowest chip, median of PERF_RUNS replays) by case id and routing, on a
-# Blackhole Galaxy. The 8x4 hotchip rows are a capped (8 kW) CI Galaxy's: one chip runs most of the experts and
-# throttles there (2043.1 / 2890.3 us uncapped).
+# Blackhole Galaxy. The 8x4 rows: the moe_block CI leg on a 14 kW Galaxy (bh_sc1_high_power), the mean of two runs,
+# re-centred where a routing moved 1% or more.
 COMBINE_US = {
-    "dsv41_flash-8x4-5120": {"uniform": 692.5, "zipf": 908.3, "hotchip": 1181.0},
+    "dsv41_flash-8x4-5120": {"uniform": 649.2, "zipf": 873.4, "hotchip": 1155.4},
     "glm53-4x4-y-5120": {"uniform": 1207.4, "zipf": 1462.8, "hotchip": 2828.7},
-    "glm53-8x4-5120": {"uniform": 673.5, "zipf": 1123.9, "hotchip": 2166.5},
+    "glm53-8x4-5120": {"uniform": 673.5, "zipf": 1084.3, "hotchip": 2004.2},
     "kimi_k3-4x4-y-2560": {"uniform": 2724.4, "zipf": 2760.0, "hotchip": 3148.6},
-    "kimi_k3-8x4-5120": {"uniform": 1447.1, "zipf": 1614.7, "hotchip": 3237.5},
+    "kimi_k3-8x4-5120": {"uniform": 1408.8, "zipf": 1586.9, "hotchip": 2866.6},
     "minimax_m3-2x4-2048": {"uniform": 1344.7, "zipf": 1434.4, "hotchip": 1965.2},
     "minimax_m3-2x4-4096": {"uniform": 1422.0, "zipf": 1802.9, "hotchip": 3070.9},
     "minimax_m3-2x4-5120": {"uniform": 1496.9, "zipf": 2109.6, "hotchip": 3686.9},

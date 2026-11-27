@@ -80,7 +80,8 @@ CASES = [
     *(MoEPerfCase("glm53", "xy4-sp1", 2560 * f, forward_chunks=f) for f in (1, 2, 4)),
 ]
 # Host ms of one MoE layer forward (untraced, traced) by case id, on a 14 kW CI Galaxy (bh_sc1_high_power): untraced the
-# fastest run, traced the mean of the runs. A case without targets only reports.
+# fastest run, traced the mean of the runs. A case without targets only reports. Re-centred on the moe_block
+# CI legs where a case moved 1% or more: the mean of two runs (GLM-5.3 carve: one).
 TARGETS_MS = {
     "kimi_k3-8x4-5120": (2.38, 2.27),
     # K3 / K3.1 carve: the CI means of #67713; K3 5k, 10k less this branch's local moe_head A/B (logits ahead of the x
