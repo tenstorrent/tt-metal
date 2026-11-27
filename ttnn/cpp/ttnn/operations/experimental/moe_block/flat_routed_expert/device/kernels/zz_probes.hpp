@@ -38,6 +38,7 @@ inline constexpr uint32_t pseudo_tiles = get_named_compile_time_arg_val("zz_pseu
 // row-major y written by the down BRISC (down_core_writer.cpp), not the weight-reading NCRISC (host FLAT_Y_BRISC=1)
 inline constexpr uint32_t y_brisc = get_named_compile_time_arg_val("zz_y_brisc");
 // row-major y on NOC0 from the down BRISC, the down kernels in dynamic NoC mode (host FLAT_Y_NOC0=1, with FLAT_Y_BRISC)
+inline constexpr uint32_t x_read_skip = get_named_compile_time_arg_val("zz_x_read_skip");  // (host FLAT_X_READ_SKIP)
 inline constexpr uint32_t dn_row_mop = get_named_compile_time_arg_val("zz_dn_row_mop");  // (host FLAT_DN_ROWMOP=1)
 inline constexpr uint32_t y_noc0 = get_named_compile_time_arg_val("zz_y_noc0");
 inline constexpr uint32_t y_stagger = get_named_compile_time_arg_val("zz_y_stagger");      // (host FLAT_Y_STAGGER=1)

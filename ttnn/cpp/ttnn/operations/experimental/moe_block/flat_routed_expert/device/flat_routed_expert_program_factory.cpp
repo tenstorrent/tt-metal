@@ -432,6 +432,8 @@ FlatProgramHandles add_flat_routed_expert_program(
     options["zz_gu_rif0"] = std::getenv("FLAT_GU_RIF0") ? uint32_t(std::atoi(std::getenv("FLAT_GU_RIF0"))) : 0u;
     options["zz_y_brisc"] = std::getenv("FLAT_Y_BRISC") && std::getenv("FLAT_Y_BRISC")[0] == '1' ? 1u : 0u;
     // the down matmul's row MOP where custom_mm is not taken (down_compute.cpp); FLAT_DN_ROWMOP=0: off (MEASUREMENT)
+    options["zz_x_read_skip"] =
+        std::getenv("FLAT_X_READ_SKIP") ? uint32_t(std::atoi(std::getenv("FLAT_X_READ_SKIP"))) : 0u;
     options["zz_dn_row_mop"] = std::getenv("FLAT_DN_ROWMOP") && std::getenv("FLAT_DN_ROWMOP")[0] == '0' ? 0u : 1u;
     options["zz_y_noc0"] = std::getenv("FLAT_Y_NOC0") && std::getenv("FLAT_Y_NOC0")[0] == '1' ? 1u : 0u;
     options["zz_y_stagger"] = std::getenv("FLAT_Y_STAGGER") && std::getenv("FLAT_Y_STAGGER")[0] == '1' ? 1u : 0u;

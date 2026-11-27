@@ -123,6 +123,11 @@ void kernel_main() {
                     const uint32_t dst = l1 + in_batch * 32 * seg;
                     const uint32_t r0 = s * mt * 32 + m * 32;
                     for (uint32_t r = 0; r < 32 && r0 + r < count; ++r) {
+                        // (MEASUREMENT zz::x_read_skip n: every n-th row not read - the x supply ~n / (n - 1)x as fast,
+                        // wrong values; FLAT_X_READ_SKIP)
+                        if (zz::x_read_skip != 0 && r % zz::x_read_skip == zz::x_read_skip - 1) {
+                            continue;
+                        }
                         read_seg(flat_options::x_indexed ? idx[m * 32 + r] : off + r0 + r, j, dst + r * seg);
                         zz_bytes += seg;
                     }

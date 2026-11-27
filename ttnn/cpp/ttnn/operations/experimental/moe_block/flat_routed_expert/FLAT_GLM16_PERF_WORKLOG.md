@@ -800,3 +800,19 @@ separated.)
 - The NoC matters only under load: with the DRAM saturated by hogs on NOC0, x on NOC1 keeps ~90% of its rate (98 GB/s
   with 2 helpers, 140 with 4); x on NOC0 drops to 46-53 GB/s (2-3x slower). Today's x reads are on NOC1, away from the
   weight reads (NOC0) - the right side.
+
+### The primaries reading x too: what a faster x supply is worth in the op (emulated, not built)
+
+The primaries' BRISC / TRISCs are idle, but their super-blocks would have to reach the other primary as well (each
+snake needs all of x): a third landing ring a primary, its credits, the injector interleaving its own super-blocks -
+a protocol change over 3-4 kernels. Emulated first (FLAT_X_READ_SKIP=n, timing only: the helpers skip every n-th row
+read - the x supply n / (n - 1)x as fast, fewer DRAM bytes too, so it overstates more readers), us:
+
+| | today | skip 1/3 (~1.5x) | skip 1/2 (~2x) | no x DRAM reads (ISO 4) |
+|---|---|---|---|---|
+| M 80 | 796.5 | 788.0 | 789.1 | 774.9 |
+| M 320 | 1054.0 | 1035.9 | 1028.1 | 995.0 |
+| M 480 | 1371.3 | 1375.0 | 1353.9 | 1349.9 |
+
+~1.5x the x supply (the 4-reader rate of x_read_bench) is worth <= ~1.7% at M 320, ~1% at M 80, nothing at M 480 - and
+part of that is the skipped bytes. Not built.
