@@ -47,3 +47,4 @@ do not edit by hand. Times are America/Los_Angeles. Every job is one whole node,
 | 240215 | bh-glx-120-a07u08 | bh_wan_machines | device | never started | - | PENDING exit=0:0 | t769 batched A/B, 10 s ex1: base, balanced, LoFi arms in one job |
 | 240290 | bh-glx-120-a07u02 | bh_wan_machines | build | never started | - | PENDING exit=0:0 | build for: t772 Sol arms on 10Eros-Max, batched (eros8:243:dense+hf+hf.r2+d1,eros4:243:dense+hf1+d1) |
 | 240294 | bh-glx-120-a07u08 | bh_wan_machines | build | never started | - | PENDING exit=0:0 | build for: t772 Sol arms on 10Eros-Max, batched (eros8:158:dense+d2+tau05+all,eros4:158:dense+hf+tau05+all) |
+| 240296 | bh-glx-120-a07u08 | bh_wan_machines | device | never started | - | PENDING exit=0:0 | t792 VAE-only decode, one model load: clip assembly after vs beside the decode, idle and loaded host, tile overlap 64 vs 32, 10 s and 6 s |
