@@ -16,6 +16,7 @@
 #include <tracy/Tracy.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include <tt_stl/assert.hpp>
+#include <tt_stl/cleanup.hpp>
 
 #include "context/metal_context.hpp"
 #include "debug/l1_ecc_halt.hpp"
@@ -114,6 +115,16 @@ void RiscFirmwareInitializer::run_async_build_phase(const std::set<tt::ChipId>& 
 
     std::vector<std::shared_future<void>> futures;
     futures.reserve(device_ids.size());
+    // However this function is left, by its return or by a throw from the loop that starts the tasks, it is left
+    // only after every task that was started has ended: the tasks use this object and the build environment by
+    // reference (see the join at the end).
+    auto join_started_tasks = ttsl::make_cleanup([&futures]() noexcept {
+        for (auto& fut : futures) {
+            if (fut.valid()) {
+                fut.wait();
+            }
+        }
+    });
 
     // Reserve tables per device ID (single-threaded)
     dram_bank_offset_map_.reserve(device_ids.size());
