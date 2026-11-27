@@ -2607,12 +2607,14 @@ class ResidentModel:
                     out.append((pool, pp, stg, sp, cnt, row) if save else (stg, sp, pool, pp, cnt, row))
         return out
 
-    def snapshot_slot(self, s, n_tokens=0, table=None):
+    def snapshot_slot(self, s, n_tokens=0, table=None, parent=None):
         """rows mode: slot s's recurrent state as device staging tensors {state: its GDN states (per chip copies x
         heads x 16 fp32 tiles), hist: its conv history row (per chip copies x 3 x K compact 64 B pages)} and, with
         n_tokens (paged KV), {kv / kvv: its K / V pages of positions < n_tokens (per chip attention copies x tiles
         pages of KV_ROW / V_ROW B)} — restore_slot puts them into any slot (a prefix cache entry / a swapped-out
-        user, Strata S1 / S3)"""
+        user, Strata S1 / S3). parent: a host snapshot whose KV the pool still holds below its own length (the entry the
+        slot was restored from / stored at): its whole pieces from tile 0 are taken as they are (the same objects) and
+        only the tiles past them read from the pool (Strata (나))"""
         assert self.rows
         d, mesh, G = self.d, self.mesh, self._gdn_copies
         k, r = divmod(s, self.launch_rows)
@@ -2636,8 +2638,25 @@ class ResidentModel:
             # staging is allocated, filled, read and freed before the next)
             assert self.kv_paged
             tbl = self.block_tables[s] if table is None else table
-            snap.update(kv_host=self._kv_to_host(tbl, 0, -(-n_tokens // TILE)), n_tokens=n_tokens)
+            nt = -(-n_tokens // TILE)
+            pieces, t_from = self._parent_pieces(parent, nt)
+            snap.update(kv_host=pieces + self._kv_to_host(tbl, t_from, nt), n_tokens=n_tokens)
         return snap
+
+    @staticmethod
+    def _parent_pieces(parent, n_tiles):
+        """(Strata) the KV pieces of host snapshot `parent` that hold whole tiles of its own consumed positions below
+        n_tiles, contiguous from tile 0 -> (those pieces, the first tile they do not cover)"""
+        if parent is None or "kv_host" not in parent:
+            return [], 0
+        lim = min(int(parent.get("n_tokens", 0)) // TILE, n_tiles)
+        pieces, t = [], 0
+        for p in sorted(parent["kv_host"], key=lambda p: p[0]):
+            if p[0] != t or p[0] + p[1] > lim:
+                break
+            pieces.append(p)
+            t += p[1]
+        return pieces, t
 
     def _kv_to_host(self, tbl, t_from, n_tiles):
         """the pool's K / V pages of position tiles t_from .. n_tiles - 1 through block table tbl as host pieces
@@ -2665,12 +2684,7 @@ class ResidentModel:
         parent host snapshot of a shorter prefix whose KV bytes the pool holds (the entry the slot was restored from /
         stored at) gives its pieces as they are, only the positions past it are read from the pool"""
         assert self.rows and self.kv_paged and n_tokens % TILE == 0
-        pieces, t_from = [], 0
-        if parent is not None and "kv_host" in parent and 0 < parent["n_tokens"] <= n_tokens:
-            t_from = parent["n_tokens"] // TILE
-            pieces = [p for p in parent["kv_host"] if p[0] + p[1] <= t_from]
-            if sum(p[1] for p in pieces) != t_from:  # (not whole tiles from 0: read everything)
-                pieces, t_from = [], 0
+        pieces, t_from = self._parent_pieces(parent, n_tokens // TILE)
         pieces = pieces + self._kv_to_host(table, t_from, n_tokens // TILE)
         return dict(n_tokens=n_tokens, state=state_host["state"], hist=state_host["hist"], kv_host=pieces)
 

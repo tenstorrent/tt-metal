@@ -142,16 +142,25 @@ class FakeModel:
         return self.out[k * ROWS : (k + 1) * ROWS]
 
     # ---- snapshots (Strata S1 / S3): a slot's consumed tokens and its KV entries, restored into any slot's blocks
-    def snapshot_slot(self, s, n_tokens=0, table=None):
+    def snapshot_slot(self, s, n_tokens=0, table=None, parent=None):
         h = self.hist[s]
         assert h is not None and self.conv_ok[s], f"snapshot of slot {s} without a state"
         assert len(h) == n_tokens, f"slot {s}: snapshot at {n_tokens} tokens, its state consumed {len(h)}"
-        kv = []
-        for q in range(n_tokens):
+        kv, start = [], 0
+        if parent is not None:  # (Strata (나): the parent's KV taken as it is — the pool must still agree with it)
+            pn = min(parent["n_tokens"], n_tokens)
+            assert list(parent["kv"][:pn]) == h[:pn], f"slot {s}: the parent entry is not a prefix of the state"
+            for q in range(pn):
+                got = self.pool.get((table[q // BLOCK], q % BLOCK))
+                assert got == (s, parent["kv"][q]), f"slot {s}: the pool's KV at {q} ({got}) is not the parent's"
+            kv, start = list(parent["kv"][:pn]), pn
+            self.snap_parent_tokens = getattr(self, "snap_parent_tokens", 0) + pn
+        for q in range(start, n_tokens):
             got = self.pool.get((table[q // BLOCK], q % BLOCK))
             assert got == (s, h[q]), f"slot {s}: KV at {q} through the snapshot's table is {got}"
             kv.append(h[q])
         self.snapshots += 1
+        self.snap_read_tokens = getattr(self, "snap_read_tokens", 0) + n_tokens - start
         return dict(hist=list(h), kv=kv, n_tokens=n_tokens, device=True)
 
     def snapshot_to_host(self, snap):

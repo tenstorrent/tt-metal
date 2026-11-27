@@ -27,15 +27,50 @@ def block_keys(tokens, block=BLOCK, start=0, prev=b""):
     return keys
 
 
+class _Shared:
+    """(Strata (나)) bytes of parts several entries of one store hold as the same objects — the KV pieces an entry built
+    on its parent's (ResidentModel.entry_from / snapshot_slot(parent=)) — counted once per store: a part's bytes come
+    in with its first holder and leave with its last. shared: [(part object, bytes)] whose bytes the entry's nbytes
+    include; the object is kept here while counted (its id stays unique)."""
+
+    def __init__(self):
+        self.refs = {}  # id(part) -> [part, holders, bytes]
+
+    def add(self, shared):
+        """the entry's shared parts in; returns the bytes this store did not hold yet"""
+        new = 0
+        for obj, nb in shared:
+            ref = self.refs.get(id(obj))
+            if ref is None:
+                self.refs[id(obj)] = [obj, 1, int(nb)]
+                new += int(nb)
+            else:
+                ref[1] += 1
+        return new
+
+    def drop(self, shared):
+        """the entry's shared parts out; returns the bytes no entry holds any more"""
+        freed = 0
+        for obj, _ in shared:
+            ref = self.refs[id(obj)]
+            ref[1] -= 1
+            if not ref[1]:
+                freed += ref[2]
+                del self.refs[id(obj)]
+        return freed
+
+
 class PrefixCache:
     """LRU over prefix snapshots: insert(tokens, h, value, nbytes) for a prefix of h tokens (h % block == 0),
     lookup(tokens) -> (h, value) of the longest cached prefix that leaves at least one token to prefill (h <
     len(tokens)), or (0, None). Entries past the byte budget are evicted least recently used first (a hit or an insert
-    refreshes an entry); an entry larger than the whole budget is not kept."""
+    refreshes an entry); an entry larger than the whole budget is not kept. insert's shared [(part, bytes)]: parts of the
+    value (included in nbytes) that other entries may hold as the same objects, counted once (_Shared)."""
 
     def __init__(self, budget_bytes, block=BLOCK):
         self.budget, self.block = int(budget_bytes), block
-        self._entries = OrderedDict()  # key -> (h, value, nbytes, its chain keys)
+        self._entries = OrderedDict()  # key -> (h, value, own bytes, its chain keys, shared parts)
+        self._shared = _Shared()
         self._chains = {}  # every stored entry's chain keys -> the entries through them (split prompts' lookups)
         self.bytes = 0
         self.stats = dict(lookups=0, hits=0, hit_tokens=0, inserts=0, evictions=0)
@@ -64,7 +99,7 @@ class PrefixCache:
         keys = block_keys(tokens[: len(tokens) - 1], self.block)
         return max((self._entries[k][0] for k in keys if k in self._entries), default=0)
 
-    def insert(self, tokens, h, value, nbytes):
+    def insert(self, tokens, h, value, nbytes, shared=()):
         assert h > 0 and h % self.block == 0 and h <= len(tokens), h
         chain = block_keys(tokens[:h], self.block)
         key = chain[-1]
@@ -72,10 +107,12 @@ class PrefixCache:
             self._drop(key)
         if nbytes > self.budget:
             return False
-        self._entries[key] = (h, value, int(nbytes), chain)
+        shared = list(shared)
+        own = int(nbytes) - sum(int(nb) for _, nb in shared)
+        self._entries[key] = (h, value, own, chain, shared)
         for k in chain:
             self._chains[k] = self._chains.get(k, 0) + 1
-        self.bytes += int(nbytes)
+        self.bytes += own + self._shared.add(shared)
         self.stats["inserts"] += 1
         while self.bytes > self.budget:
             self._drop(next(iter(self._entries)))
@@ -83,8 +120,8 @@ class PrefixCache:
         return True
 
     def _drop(self, key):
-        _, _, nb, chain = self._entries.pop(key)
-        self.bytes -= nb
+        _, _, own, chain, shared = self._entries.pop(key)
+        self.bytes -= own + self._shared.drop(shared)
         for k in chain:
             self._chains[k] -= 1
             if not self._chains[k]:
@@ -116,7 +153,8 @@ class SwapStore:
 
     def __init__(self, budget_bytes):
         self.budget = int(budget_bytes)
-        self._entries = OrderedDict()  # key -> (tokens, next token, value, nbytes)
+        self._entries = OrderedDict()  # key -> (tokens, next token, value, own bytes, shared parts)
+        self._shared = _Shared()
         self.bytes = 0
         self.stats = dict(inserts=0, hits=0, hit_tokens=0, evictions=0, refused=0)
 
@@ -127,7 +165,7 @@ class SwapStore:
     def _key(tokens):
         return hashlib.sha256(b",".join(str(int(t)).encode() for t in tokens)).digest()
 
-    def insert(self, tokens, nxt, value, nbytes):
+    def insert(self, tokens, nxt, value, nbytes, shared=()):
         tokens = tuple(int(t) for t in tokens)
         key = self._key(tokens)
         if key in self._entries:
@@ -135,8 +173,10 @@ class SwapStore:
         if nbytes > self.budget:
             self.stats["refused"] += 1
             return False
-        self._entries[key] = (tokens, None if nxt is None else int(nxt), value, int(nbytes))
-        self.bytes += int(nbytes)
+        shared = list(shared)
+        own = int(nbytes) - sum(int(nb) for _, nb in shared)
+        self._entries[key] = (tokens, None if nxt is None else int(nxt), value, own, shared)
+        self.bytes += own + self._shared.add(shared)
         self.stats["inserts"] += 1
         while self.bytes > self.budget:
             self._drop(next(iter(self._entries)))
@@ -144,7 +184,8 @@ class SwapStore:
         return True
 
     def _drop(self, key):
-        self.bytes -= self._entries.pop(key)[3]
+        _, _, _, own, shared = self._entries.pop(key)
+        self.bytes -= own + self._shared.drop(shared)
 
     def candidate(self, prefix, total):
         """whether a resumed prompt of `total` tokens whose first tokens are `prefix` (a split prompt's first span) may
@@ -153,7 +194,7 @@ class SwapStore:
         n = len(prefix)
         return any(
             total - 1 - self.EXTRA <= len(tok) <= total and n <= len(tok) and tok[:n] == prefix
-            for tok, _, _, _ in self._entries.values()
+            for tok, _, _, _, _ in self._entries.values()
         )
 
     def match(self, ids):
@@ -172,8 +213,8 @@ class SwapStore:
 
     def take(self, key):
         """remove and return an entry's host snapshot (its state goes back into a slot once)"""
-        tokens, _, value, nb = self._entries.pop(key)
-        self.bytes -= nb
+        tokens, _, value, own, shared = self._entries.pop(key)
+        self.bytes -= own + self._shared.drop(shared)
         self.stats["hits"] += 1
         self.stats["hit_tokens"] += len(tokens)
         return value

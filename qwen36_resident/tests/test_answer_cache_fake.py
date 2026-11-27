@@ -270,3 +270,57 @@ def test_no_boundary_states_past_the_live_limit(monkeypatch):
     assert m.engine.answer_stats["crossings"] == 0 and not m.engine.cross
     run.finish(0)
     assert m.engine.answer_stats["entries"] == 0
+
+
+@pytest.mark.parametrize("while_spec", [False, True], ids=["plain-user", "spec-user"])
+def test_host_share_swap_and_next_entry(monkeypatch, while_spec):
+    """Strata (나), RESIDENT_HOST_SHARE: a preempted user's swap entry takes the KV of the prefix entry its slot holds
+    (32: the fake checks the pool still agrees with it) and reads only the positions past it; the replay restores the
+    swap entry, which becomes the slot's parent; the next turn's entry past its hit takes the hit's KV — the tokens
+    stay the reference's throughout"""
+    from qwen36_resident.prefix_cache import SwapStore
+
+    m, pf = make(monkeypatch, spec=while_spec)
+    monkeypatch.setattr(VR, "HOST_SHARE", True)
+    if while_spec:
+        monkeypatch.setattr(A, "PAY_MIN", 10**6)
+        m.ae.spec.ring_part = lambda u, hb: dict(s0=max(0, hb - 2048) // 64 * 64, hb=hb, ring=[])
+    else:
+        monkeypatch.setattr(A, "PLAIN_HOLD", 10**6)
+    eng = m.engine
+    eng.answer = False  # (only the prompts' entries and the swap's)
+    sw = eng.swap = SwapStore(1 << 40)
+    run = AF.Runner(m)
+    prompt = [(7 * i + 3) % V for i in range(40)]
+    run.arrive([0], [prompt])
+    if not while_spec:
+        m.mode = "PLAIN"
+    for _ in range(10):
+        run.step()
+    r = m.slots.res_of[0]
+    assert (r in m.spec_of) is while_spec and eng.entry_of[r][0] == 32, (m.spec_of, eng.entry_of)
+    tokens = list(run.req[0]["tokens"])
+    run.req.pop(0)
+    par, read = getattr(pf, "snap_parent_tokens", 0), getattr(pf, "snap_read_tokens", 0)
+    m.preempt_request(0, token_ids=tokens)
+    assert sw.stats["inserts"] == 1, sw.stats
+    q = len(next(iter(sw._entries.values()))[0])
+    assert q > 32 and pf.snap_parent_tokens - par == 32 and pf.snap_read_tokens - read == q - 32, (q, pf.__dict__)
+    lg = m.prefill_forward(torch.tensor([tokens]), torch.tensor([run.table(0)]), None, [len(tokens)], empty_slots=[0])
+    assert sw.stats["hits"] == 1, sw.stats
+    r = m.slots.res_of[0]
+    assert eng.entry_of[r][0] == q, "the restored swap entry is the slot's parent"
+    run.req[0] = dict(prompt=list(tokens), tokens=tokens + [int(lg[0, 0].argmax())], drafts=[], acc=1)
+    for _ in range(4):
+        run.step()
+    run.req[0]["prompt"] = list(prompt)  # (the reference from the original prompt)
+    run.check()
+    toks = list(run.req[0]["tokens"])
+    run.finish(0)
+    # the next turn: a hit at 32 (the prompt's entry), its new boundary stored on the hit's KV
+    turn2 = toks[:-1] + [(5 * i + 1) % V for i in range(9)]
+    par = pf.snap_parent_tokens
+    _turn(run, 0, turn2, 4, plain=not while_spec)
+    H2 = (len(turn2) - 1) // BLK * BLK
+    assert H2 > 32 and eng.prefix_cache.peek(turn2 + [0]) == H2, (H2, eng.prefix_cache.peek(turn2 + [0]))
+    assert pf.snap_parent_tokens - par == 32, "the new entry took the hit's KV pieces"

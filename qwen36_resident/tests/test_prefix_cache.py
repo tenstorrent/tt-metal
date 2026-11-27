@@ -105,3 +105,37 @@ def test_swap_store_extra_tokens():
     assert sw.match([1, 2, 3, 4] + [9] * (SwapStore.EXTRA + 1)) is None
     assert sw.match([1, 2, 3, 5, 9]) is None
     assert sw.candidate([1, 2], 3 + 1 + SwapStore.EXTRA) and not sw.candidate([1, 2], 3 + 2 + SwapStore.EXTRA)
+
+
+def test_shared_parts_counted_once():
+    """Strata (나): entries that hold the same part objects (a session's entries on their parent's KV pieces) count
+    them once; a part's bytes leave with its last holder (eviction, replacement)"""
+    pc = PrefixCache(900)
+    a, b, c = object(), object(), object()
+    p = toks(5000, 30)
+    assert pc.insert(p, 2048, "s2048", 10 + 300, shared=[(a, 300)])
+    assert pc.bytes == 310
+    assert pc.insert(p, 4096, "s4096", 10 + 300 + 200, shared=[(a, 300), (b, 200)])
+    assert pc.bytes == 310 + 210  # (a once)
+    pc.insert(p, 2048, "s2048'", 10 + 300, shared=[(a, 300)])  # (replaced: a still held by both)
+    assert pc.bytes == 520
+    # a third entry pushes past the budget: the LRU one (s4096) goes, its b with it, a stays (s2048' holds it)
+    assert pc.insert(toks(2100, 31), 2048, "x", 20 + 400, shared=[(c, 400)])
+    assert pc.lookup(p + [1]) == (2048, "s2048'") and pc.bytes == 310 + 420 and pc.stats["evictions"] == 1
+    assert not pc.insert(toks(2100, 32), 2048, "y", 10 + 900, shared=[(object(), 900)])  # (larger than the budget)
+    while len(pc):
+        pc._drop(next(iter(pc._entries)))
+    assert pc.bytes == 0 and not pc._shared.refs
+
+
+def test_swap_store_shared_parts():
+    """the swap store counts the parts its entries share once too; take() releases an entry's share"""
+    from qwen36_resident.prefix_cache import SwapStore
+
+    sw = SwapStore(1000)
+    a = object()
+    t1, t2 = list(range(10, 40)), list(range(50, 90))
+    assert sw.insert(t1, 7, "A", 5 + 300, shared=[(a, 300)]) and sw.insert(t2, 8, "B", 6 + 300, shared=[(a, 300)])
+    assert sw.bytes == 311
+    assert sw.take(sw.match(t1)[0]) == "A" and sw.bytes == 306
+    assert sw.take(sw.match(t2)[0]) == "B" and sw.bytes == 0 and not sw._shared.refs

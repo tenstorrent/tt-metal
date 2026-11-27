@@ -67,6 +67,19 @@ ANSWER_MAX_KV = int(os.environ.get("RESIDENT_ANSWER_MAX_KV", "65536"))
 # which at 32 users decoding together cost c32 128/1024 2.8% of its throughput, 2026-11-27; the chat / speculation
 # regime is <= 8 users. A boundary skipped leaves the request's entry at its last boundary taken, if any)
 ANSWER_MAX_LIVE = int(os.environ.get("RESIDENT_ANSWER_MAX_LIVE", "8"))
+# Strata (나): host entries share KV pieces (RESIDENT_HOST_SHARE, default off) — a prefix-cache entry stored past the
+# entry its slot was restored from, and a preempted user's swap entry, take that entry's KV pieces as they are and read
+# only the positions past it from the pool (a long session's next entry and a long user's swap-out copy the new
+# positions instead of all of them); each store counts a piece shared by several of its entries once
+HOST_SHARE = os.environ.get("RESIDENT_HOST_SHARE", "0") == "1"
+
+
+def _kv_shared(host):
+    """(Strata (나)) a host snapshot's KV pieces as a store's shared parts [(piece, bytes)] — none without HOST_SHARE
+    (every entry then counts all its bytes, as before)"""
+    if not HOST_SHARE:
+        return []
+    return [(hk, _host_bytes({"k": hk, "v": hv})) for _, _, hk, hv in host.get("kv_host", ())]
 
 
 def _host_bytes(snap):
@@ -926,11 +939,18 @@ class RowsEngine:
         fails (memory) skips the entry — the request goes on uncached rather than the server dying (a 250K store on
         batch-dflash2, ~45 MB free next to its two builds, crashed the engine before the pieces, 2026-11-24)"""
         try:
-            host = self.model.snapshot_to_host(self.model.snapshot_slot(r, n_tokens=H, table=blocks))
-            self.prefix_cache.insert(ids, H, host, self._entry_bytes(host, parts, lo, H))
+            parent = self._parent(r, H)
+            host = self.model.snapshot_to_host(self.model.snapshot_slot(r, n_tokens=H, table=blocks, parent=parent))
+            self.prefix_cache.insert(ids, H, host, self._entry_bytes(host, parts, lo, H), shared=_kv_shared(host))
             self.entry_of[r] = (H, host)  # (S4-1: the slot's KV is this entry's below H)
         except RuntimeError as e:
             logger.warning(f"prefix cache: no entry at {H} tokens ({str(e)[:160]})")
+
+    def _parent(self, r, n_tokens):
+        """(Strata (나)) the host entry slot r's pool KV agrees with below its length (restored from / stored at), as a
+        snapshot parent for a new entry of n_tokens — None without HOST_SHARE or past n_tokens"""
+        H, parent = self.entry_of.get(r, (0, None)) if HOST_SHARE else (0, None)
+        return parent if parent is not None and 0 < H <= n_tokens else None
 
     def _entry_bytes(self, host, parts, lo, H):
         """(P2d) a prefix-cache entry's bytes, its window taps attached to it when the class keeps them"""
@@ -1080,8 +1100,9 @@ class RowsEngine:
                 nxt = int(w[0])
         if len(toks) < q or q <= 0 or len(tokens) > q + 1:  # (more tokens than the state consumed + 1: inconsistent)
             return False
-        host = self.model.snapshot_to_host(self.model.snapshot_slot(r, n_tokens=q, table=table))
-        return self.swap.insert(toks, nxt, host, _host_bytes(host))
+        parent = self._parent(r, q)
+        host = self.model.snapshot_to_host(self.model.snapshot_slot(r, n_tokens=q, table=table, parent=parent))
+        return self.swap.insert(toks, nxt, host, _host_bytes(host), shared=_kv_shared(host))
 
     # ------------------------------------------------------------------ Strata S4-1: entries through answers
     def forget(self, r):
@@ -1124,7 +1145,7 @@ class RowsEngine:
             if state.get("taps"):  # (S4-1b: the drafter ring kept at the boundary, for a hit's promotion)
                 host["taps"] = state["taps"]
                 nb += sum(_host_bytes({"k": k, "v": v}) for p in state["taps"] for k, v in p.get("ring", ()))
-            pc.insert(tokens[:B], B, host, nb)
+            pc.insert(tokens[:B], B, host, nb, shared=_kv_shared(host))
         except RuntimeError as e:
             logger.warning(f"answer cache: no entry at {B} tokens ({str(e)[:160]})")
             return False
@@ -1140,7 +1161,10 @@ class RowsEngine:
 
     def swap_restore(self, r, key, table):
         """a swap entry back into slot r (its state, its KV pages into the slot's blocks `table`)"""
-        self.model.restore_slot(r, self.model.snapshot_from_host(self.swap.take(key)), table=table)
+        host = self.swap.take(key)
+        self.model.restore_slot(r, self.model.snapshot_from_host(host), table=table)
+        if HOST_SHARE:  # (Strata (나): the slot's KV is this entry's below its length — a later entry's parent)
+            self.entry_of[r] = (int(host.get("n_tokens", 0)), host)
 
     def clear_slot(self, r):
         self.model.clear_slot(r)
