@@ -294,8 +294,9 @@ class SlotVerifyTrace:
                 temps.append(picks_ids)
             midx, mval = model.mtp_verify_device(h, vpass, ids)
             temps += [midx, mval]
-            if self.picks_on_device:
-                temps.append(model._resolve_greedy_device(midx, mval, users=(self.k + 1) * model.cols))
+            if self.picks_on_device:  # the drafts' merge and the stack of both ids (read once): their programs
+                drafts_ids = model._resolve_greedy_device(midx, mval, users=(self.k + 1) * model.cols)
+                temps += [drafts_ids, ttnn.concat([picks_ids, drafts_ids], dim=0)]
         else:
             idx, val, vpass = model.verify_slots_device(inputs)
             if self.picks_on_device:
