@@ -274,6 +274,35 @@ MCAST_MIN_KBLOCK_BYTES = 32 * 1024
 # injectors are staggered along the lines (in-line index = offset + line index, wrapped) with offsets
 # chosen so no core injects both operands, and the DRAM readers spread over the grid.
 STAGGER_INJECTORS = True
+# R1a folded split (Refinement 5): also offer logical grids one axis of which is longer than the physical grid width,
+# folded onto it -- the main rectangle as rect / rect_t, each extra band of the long axis in a spare physical row
+# below it ("fold_t": extra M-bands, N-band j at x = j; "fold": extra N-bands, M-band i at x = i). Every core still
+# owns an equal core_m x core_n region (the walk is unchanged); only the line topology is irregular: one line of
+# the other axis gains a second rectangle (its cell in each extra row). Single-block QKV 72 x 288 tiles on 11 x 10:
+# a 12 x 9 fold gives 6 x 32 = 192 tiles per core on 108 cores, where every rectangle split needs >= 7 x 29 = 203.
+FOLD_SPLIT = True
+# A fold candidate is taken only when its split_cost beats the best non-folded candidate by this fraction: the
+# second rectangle of its irregular lines is a cost split_cost does not price.
+FOLD_MIN_GAIN = 0.03
+# Extra bands a fold may add (spare physical rows it occupies).
+FOLD_MAX_EXTRA_BANDS = 1
+# The regime a fold is for: a compute-bound walk -- split_cost's K-walk term at least this multiple of every other
+# term, for the fold and for the rectangle split it displaces. The fold buys per-core balance, so it pays only where
+# the busiest core's tile count sets the time; on a balanced split its unpriced irregular line loses. Measured (fold
+# vs rectangle, us; walk / other of the fold): single-block QKV HiFi2 none 1037 vs 1058 (1.54), swiglu 1012 vs 1104
+# (1.54), bias 1040 vs 1111 (1.54), GELU 1342 vs 1419 (1.54), HiFi4 1884 vs 1938 (3.08); 512x5120x3072 bfp8 B swiglu
+# HiFi4 149 vs 179 (1.93), fp32 A x bfp8 B HiFi4 168 vs 168 (1.58). Refused: 384x1536x3072 fp32 A x bfp8 B HiFi4 65 vs
+# 62 (1.32); 512x5120x3072 fp32 A HiFi4 215 vs 173 (1.03), swiglu 191 vs 186 (1.03); VAE QKV HiFi4 195 vs 187 (1.00).
+FOLD_MIN_WALK_RATIO = 1.5
+# The fold's irregular lines (weight lines of "fold_t", act lines of "fold"), i.e. their extra cell(s):
+#   "receive"   -- a main-rectangle injector multicasts to the main part and sends the K-block again to the extra cell
+#                  (a second rectangle: a full extra copy serialized on the injector's NoC port);
+#   "inject"    -- the line injects from its (first) extra cell: its own rectangle is a loopback, so the injector sends
+#                  each K-block once, to the main part;
+#   "self_read" -- each extra cell reads its own operand (a self-only group): one more DRAM pass over that operand.
+# Single-block QKV (12 x 9 fold_t, device us): receive 1043.0 / 1044.2, inject 1037.1 / 1037.5, self_read 1100.1 --
+# data movement only: 952.0, 886.6, 1060.1 (compute only 965.7; the 11 x 10 rectangle split it replaces 1058.4).
+FOLD_EXTRA_CELL = "inject"
 # Regime knob (Refinement 9): sub-select R1b `interleaved_stream_mcast_a` on a 1-D N split (grid_m == 1,
 # every core owns all rows, so A is reuse-shared by every core): every core streams its own B columns
 # from DRAM while ONE injector reads each A K-block and broadcasts it to all cores, on the writer RISC
@@ -453,7 +482,9 @@ class GridChoice:
     core_m_tiles: int
     core_n_tiles: int
     q_n: int
-    placement: str  # "rect" (x=n, y=m), "rect_t" (x=m, y=n), "flat" (row-wise list) or "bank" (Refinement 15)
+    # "rect" (x=n, y=m), "rect_t" (x=m, y=n), "flat" (row-wise list), "bank" (Refinement 15) or a fold of rect /
+    # rect_t ("fold" / "fold_t", Refinement 5: FOLD_SPLIT, fold_core())
+    placement: str
 
 
 @dataclass(frozen=True)
@@ -576,7 +607,21 @@ def _placement_for(gm, gn, gx, gy):
         return "rect_t"
     if gm == 1 or gn == 1:
         return "flat"
+    if FOLD_SPLIT and gx < gm <= gx + FOLD_MAX_EXTRA_BANDS and gn <= gx and gn + (gm - gx) <= gy:
+        return "fold_t"  # rect_t over M-bands < gx; M-band gx + t in row gn + t (N-band j at x = j)
+    if FOLD_SPLIT and gx < gn <= gx + FOLD_MAX_EXTRA_BANDS and gm <= gx and gm + (gn - gx) <= gy:
+        return "fold"  # rect over N-bands < gx; N-band gx + t in row gm + t (M-band i at x = i)
     return None
+
+
+FOLDS = ("fold", "fold_t")
+
+
+def fold_core(placement, gx, gm, gn, i, j):
+    """Logical region (i, j) -> physical (x, y) of a folded split (FOLD_SPLIT)."""
+    if placement == "fold_t":
+        return (i, j) if i < gx else (j, gn + i - gx)
+    return (j, i) if j < gx else (i, gm + j - gx)
 
 
 def _row_subblock_h(geom: Geometry, gm: int, core_m: int):
@@ -740,7 +785,7 @@ def uses_operand_mcast(geom: Geometry, grid: GridChoice, blk: "Blocking"):
         OPERAND_MCAST
         and grid.grid_m > 1
         and grid.grid_n > 1
-        and grid.placement in ("rect", "rect_t")
+        and grid.placement in ("rect", "rect_t", *FOLDS)
         and kblock_bytes >= MCAST_MIN_KBLOCK_BYTES
     )
 
@@ -849,11 +894,13 @@ def staging_bytes(geom: Geometry, blk: "Blocking"):
 
 def _r1a_split_shape(geom: Geometry, grid: GridChoice, blk: "Blocking"):
     """An R1a walk the split line streams can express (no residency, not the injector
-    prefetch) and pay for (R1A_SPLIT_MIN_RATIO), whether or not it was solved with staging."""
+    prefetch, rectangular lines: rotating senders need a rectangle, so not a fold) and pay for
+    (R1A_SPLIT_MIN_RATIO), whether or not it was solved with staging."""
     mode = operand_mode(geom, grid, blk)
     if not (
         R1A_SPLIT_LINES
         and mode == 1
+        and grid.placement not in FOLDS
         and not (blk.weight_resident or blk.act_resident)
         and not r1a_prefetch(geom, grid, blk)
     ):
@@ -988,38 +1035,59 @@ def split_cost_terms(geom: Geometry, grid: GridChoice, blk: "Blocking"):
     return walk, dram, core_cycles, core_out / CORE_WRITE_BYTES_PER_CYCLE
 
 
+def choose_split_among(geom: Geometry, candidates, budget: int):
+    """SPLIT_COST_MODEL ranking over `candidates`: (split_cost, (grid, blk)) of the lexicographic min of (split_cost,
+    aggregate read traffic, W, used cores), or None when no candidate's blocking fits. Candidates are visited in W
+    order and the walk stops once W alone (the unpadded FPU floor) exceeds the best cost."""
+    floor = geom.tensor_k_tiles * FPU_CYCLES_PER_TILE_K * geom.fidelity_phases
+    best_key, best = None, None
+    for grid in sorted(candidates, key=grid_work):
+        if best_key is not None and grid_work(grid) * floor > best_key[0]:
+            break
+        try:
+            blk = choose_blocking(geom, grid, budget)
+        except RuntimeError:
+            continue
+        if grid.placement == "bank" and operand_mode(geom, grid, blk) != 2:
+            continue  # the bank-local column map exists only on the R1b reader / writer
+        key = (
+            split_cost(geom, grid, blk),
+            read_traffic(geom, grid, blk),
+            grid_work(grid),
+            grid.grid_m * grid.grid_n,
+        )
+        if best_key is None or key < best_key:
+            best_key, best = key, (grid, blk)
+    return None if best is None else (best_key[0], best)
+
+
 def choose_split(geom: Geometry, gx: int, gy: int, budget: int):
     """Core-assignment knob + extent knobs together. SPLIT_COST_MODEL: solve the blocking of every
-    factorization and take the lexicographic min of (split_cost, aggregate read traffic, W, used cores);
-    candidates are visited in W order and the walk stops once W alone (the unpadded FPU floor) exceeds the
-    best cost. Legacy: among the factorizations whose W is within (1 + GRID_W_SLACK) of the best W, the
+    factorization and take the lexicographic min of (split_cost, aggregate read traffic, W, used cores)
+    (choose_split_among); a folded candidate (FOLD_SPLIT) only when it beats the best rectangle by FOLD_MIN_GAIN.
+    Legacy: among the factorizations whose W is within (1 + GRID_W_SLACK) of the best W, the
     lexicographic min of (aggregate read traffic incl. block re-reads, W, used cores)."""
     candidates = grid_candidates(geom, gx, gy)
     if SPLIT_COST_MODEL:
-        floor = geom.tensor_k_tiles * FPU_CYCLES_PER_TILE_K * geom.fidelity_phases
-        best_key, best = None, None
-        for grid in sorted(candidates, key=grid_work):
-            if best_key is not None and grid_work(grid) * floor > best_key[0]:
-                break
-            try:
-                blk = choose_blocking(geom, grid, budget)
-            except RuntimeError:
-                continue
-            if grid.placement == "bank" and operand_mode(geom, grid, blk) != 2:
-                continue  # the bank-local column map exists only on the R1b reader / writer
-            key = (
-                split_cost(geom, grid, blk),
-                read_traffic(geom, grid, blk),
-                grid_work(grid),
-                grid.grid_m * grid.grid_n,
-            )
-            if best_key is None or key < best_key:
-                best_key, best = key, (grid, blk)
+        best = choose_split_among(geom, [g for g in candidates if g.placement not in FOLDS], budget)
+        # FOLD_MIN_GAIN: the best fold only displaces the best rectangle split by a clear margin. Folds of the best
+        # rectangle's orientation (rect_t -> fold_t, rect -> fold) are ranked first: the cost model does not separate a
+        # fold from its transpose (single-block QKV: 12 x 9 fold_t 1037 us, 9 x 12 fold 1044 us, same split_cost).
+        family = {"rect": "fold", "rect_t": "fold_t"}.get(best[1][0].placement) if best is not None else None
+        folds = [g for g in candidates if g.placement in FOLDS]
+        fold = choose_split_among(geom, [g for g in folds if g.placement == family], budget)
+        fold = fold if fold is not None else choose_split_among(geom, folds, budget)
+        walk_bound = lambda c: c is not None and (lambda t: t[0] >= FOLD_MIN_WALK_RATIO * max(t[1:]))(
+            split_cost_terms(geom, *c[1])
+        )
+        if best is None or (walk_bound(fold) and walk_bound(best) and fold[0] < (1 - FOLD_MIN_GAIN) * best[0]):
+            best = fold
         if best is None:
             raise RuntimeError(
                 f"g1_minimal_matmul_split: even the minimum block does not fit the L1 CB budget of {budget} bytes"
             )
-        return best
+        return best[1]
+    candidates = [g for g in candidates if g.placement not in FOLDS]
     w_cap = min(grid_work(g) for g in candidates) * (1 + GRID_W_SLACK)
     best_key, best = None, None
     for grid in candidates:
@@ -1052,6 +1120,8 @@ def _logical_cores(grid: GridChoice, gx: int):
                 x, y = j % gx, j // gx
             elif grid.placement == "rect_t":
                 x, y = i, j
+            elif grid.placement in FOLDS:
+                x, y = fold_core(grid.placement, gx, grid.grid_m, grid.grid_n, i, j)
             else:
                 p = i * grid.grid_n + j
                 x, y = p % gx, p // gx
@@ -1062,6 +1132,15 @@ def _logical_cores(grid: GridChoice, gx: int):
         ranges = [ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, grid.grid_n // gx - 1))]
     elif grid.placement == "rect_t":
         ranges = [ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.grid_m - 1, grid.grid_n - 1))]
+    elif grid.placement in FOLDS:
+        # the main rectangle (gx wide) and the extra rows below it (as wide as the short axis)
+        short, extra = (
+            (grid.grid_n, grid.grid_m - gx) if grid.placement == "fold_t" else (grid.grid_m, grid.grid_n - gx)
+        )
+        ranges = [
+            ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, short - 1)),
+            ttnn.CoreRange(ttnn.CoreCoord(0, short), ttnn.CoreCoord(short - 1, short + extra - 1)),
+        ]
     else:
         n = len(out)
         full_rows, rem = n // gx, n % gx
@@ -1610,6 +1689,10 @@ def create_program_descriptor(a, b, out, compute_config, epilogue="none", row=No
         cbs.append(_cb(CB_ACT_STAGE, a.dtype, geom.a_tile_bytes, blk.block_m_tiles * blk.block_k_tiles, core_ranges))
         cbs.append(_cb(CB_WEIGHT_STAGE, b.dtype, geom.b_tile_bytes, blk.block_k_tiles * blk.block_n_tiles, core_ranges))
     act_offset, weight_offset = injector_offsets(grid)
+    # Folded R1a (FOLD_SPLIT): the lines as ttnn.Mcast objects (core -> (act object, weight object) indices).
+    fold_lines = (
+        fold_line_objects(grid, gx, act_offset, weight_offset) if operand_mcast and grid.placement in FOLDS else None
+    )
     writer_ct = _writer_ct(
         blk,
         out_block_n_tiles,
@@ -1661,6 +1744,8 @@ def create_program_descriptor(a, b, out, compute_config, epilogue="none", row=No
                 if operand_mcast and not split
                 else (0, 0)
             )
+            if fold_lines is not None:  # its own injectors; one reader kernel per (roles, act object, weight object)
+                reader_roles[(core.x, core.y)] = fold_lines[2][(core.x, core.y)]
         else:
             nb_m = _cdiv(rows_valid, blk.block_m_tiles)
             nb_n = _cdiv(cols_valid, blk.block_n_tiles)
@@ -1766,6 +1851,8 @@ def create_program_descriptor(a, b, out, compute_config, epilogue="none", row=No
         writer.defines = list(writer.defines) + [("GM_LINE_STAGE_CB", str(CB_ACT_STAGE))]
     elif b_mcast:
         _attach_r1_b_mcast(descriptor, readers, device)
+    elif fold_lines is not None:
+        _attach_fold_channels(descriptor, readers, device, fold_lines)
     else:
         _attach_operand_channels(
             descriptor, readers, grid, core_ranges, device, operand_mcast, act_offset, weight_offset
@@ -2062,3 +2149,111 @@ def rect_groups(core_list, max_rows=None):
         else:
             g[1] = y
     return [[ttnn.CoreCoord(x, y) for y in range(y0, y1 + 1) for x in range(x0, x1 + 1)] for y0, y1, x0, x1 in groups]
+
+
+def _line_object(groups):
+    """The ttnn.Mcast receiver order under which `groups` (equal-size core lists) are exactly the consecutive
+    receiver groups of their union -> (order, group indices in group order), or None."""
+    size = len(groups[0])
+    if any(len(g) != size for g in groups):
+        return None
+    cores = [c for g in groups for c in g]
+    index = {frozenset(g): n for n, g in enumerate(groups)}
+    for order, key in (
+        (ttnn.McastCoreOrder.RowMajor, lambda c: (c[1], c[0])),
+        (ttnn.McastCoreOrder.ColumnMajor, lambda c: (c[0], c[1])),
+    ):
+        seq = sorted(cores, key=key)
+        chunks = [frozenset(seq[k : k + size]) for k in range(0, len(seq), size)]
+        if all(c in index for c in chunks):
+            return order, [index[c] for c in chunks]
+    return None
+
+
+def _line_objects(groups):
+    """Greedy partition of a channel's lines into as few ttnn.Mcast objects as the helper's receiver order allows
+    (each object's lines are its consecutive equal groups) -> [(order, [line index in group order])]."""
+    objects = []  # [[line indices], (order, chunk order)]
+    for n in range(len(groups)):
+        for obj in objects:
+            fit = _line_object([groups[m] for m in obj[0] + [n]])
+            if fit is not None:
+                obj[0].append(n)
+                obj[1] = fit
+                break
+        else:
+            objects.append([[n], _line_object([groups[n]])])
+    return [(order, [lines[k] for k in chunk]) for lines, (order, chunk) in objects]
+
+
+def fold_line_objects(grid: GridChoice, gx: int, act_offset: int, weight_offset: int):
+    """FOLD_SPLIT: the R1a line channels of a folded split. A line = the cores of one M-band (act) or N-band (weight),
+    its injector the same logical choice as a rectangle split (injector_offsets), except on the irregular lines under
+    FOLD_EXTRA_CELL: "inject" moves their injector to the extra cell; "self_read" takes the extra cells out of the
+    line (each its own self-only line, its own injector) and injects from a main-rectangle core. Lines the helper's receiver order can group share one ttnn.Mcast object (e.g. the main
+    rectangle's columns). -> (act objects, weight objects, {(x, y): (a_sends, b_sends, act object, weight object)}),
+    an object being (order, [line cores], [injector]) in group order."""
+    gm, gn = grid.grid_m, grid.grid_n
+    xy = lambda i, j: fold_core(grid.placement, gx, gm, gn, i, j)
+    act = [[xy(i, j) for j in range(gn)] for i in range(gm)]
+    act_inj = [xy(i, (act_offset + i) % gn) for i in range(gm)]
+    weight = [[xy(i, j) for i in range(gm)] for j in range(gn)]
+    weight_inj = [xy((weight_offset + j) % gm, j) for j in range(gn)]
+    if FOLD_EXTRA_CELL == "inject":
+        # the irregular channel's lines inject from their first extra cell (index gx on the long axis)
+        if grid.placement == "fold_t":
+            weight_inj[:] = [xy(gx, j) for j in range(gn)]
+        else:
+            act_inj[:] = [xy(i, gx) for i in range(gm)]
+    if FOLD_EXTRA_CELL == "self_read":
+        # The irregular channel: weight lines of fold_t (index i >= gx is extra), act lines of fold (j >= gx).
+        lines, inj, off = (
+            (weight, weight_inj, weight_offset) if grid.placement == "fold_t" else (act, act_inj, act_offset)
+        )
+        others = {c for c in (act_inj if lines is weight else weight_inj)}
+        main = [line[:gx] for line in lines]
+        extra = [[c] for line in lines for c in line[gx:]]
+        # the main part's injector: staggered over the main rectangle, avoiding the other channel's injectors
+        pick = []
+        for n, line in enumerate(main):
+            order = [line[(off + n + k) % gx] for k in range(gx)]
+            pick.append(next((c for c in order if c not in others), order[0]))
+        lines[:] = main + extra
+        inj[:] = pick + [c[0] for c in extra]
+    member = {}
+    channels = []
+    for slot, (lines, inj) in enumerate(((act, act_inj), (weight, weight_inj))):
+        objs = []
+        for k, (order, ids) in enumerate(_line_objects(lines)):
+            objs.append((order, [lines[n] for n in ids], [inj[n] for n in ids]))
+            for n in ids:
+                for c in lines[n]:
+                    member.setdefault(c, [0, 0, 0, 0])[2 + slot] = k
+                member.setdefault(inj[n], [0, 0, 0, 0])[slot] = 1
+        channels.append(objs)
+    return channels[0], channels[1], {c: tuple(v) for c, v in member.items()}
+
+
+def _attach_fold_channels(descriptor, readers, device, fold_lines):
+    """FOLD_SPLIT: the `act` / `weight` line channels as one ttnn.Mcast per line object, each on the reader kernels
+    of its cores (the reader groups are keyed by object). The objects of a channel are core-disjoint, so they share
+    its semaphore ids (as the groups of one object do)."""
+    first = 0
+    for prefix, objs in (("act", fold_lines[0]), ("weight", fold_lines[1])):
+        nxt = first
+        for order, lines, injectors in objs:
+            cores = {c for line in lines for c in line}
+            mc = ttnn.Mcast(
+                device,
+                ttnn.McastConfig(handshake=True),
+                ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(*c), ttnn.CoreCoord(*c)) for c in sorted(cores)]),
+                len(lines[0]),
+                ttnn.McastExplicitFixedSenderConfig([ttnn.CoreCoord(*c) for c in injectors]),
+                order,
+            )
+            mine = [
+                k for k in readers if (k.core_ranges.ranges()[0].start.x, k.core_ranges.ranges()[0].start.y) in cores
+            ]
+            mc.attach(descriptor, prefix, mine, first)
+            nxt = mc.next_semaphore_id()
+        first = nxt

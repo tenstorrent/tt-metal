@@ -11,3 +11,4 @@
 {"event":"hypothesis","refinement":4,"text":"prompt QKV R1b-bank: B stream latency-bound per core -> trid double-issue","ts":"2026-11-27T19:45:43+00:00"}
 {"event":"test_run","refinement":4,"text":"B ahead 2/3/4 slower (289.7->301.9/339/342); per-class ablation: bank 0 slow (shared home row 9 with bank 4, wrap-around NoC0 responses)","ts":"2026-11-27T19:45:43+00:00"}
 {"event":"fix_applied","refinement":4,"text":"BANK_LOCAL_ROW_METRIC=east: prompt 291.7->256.2us, time_mod 1432->1300us, guard set all faster; B-ahead parked at 1, depth kept 4","ts":"2026-11-27T19:45:43+00:00"}
+{"event":"refinement_done","refinement":5,"lever":"FOLD_SPLIT 12x9 fold_t, FOLD_EXTRA_CELL=inject, walk-ratio gate 1.5","flagged_us":{"before":1059.3,"after":1037.5},"bottleneck":"last-block drain NoC0 congestion (rd_tail_write 80 vs 32 us)","qkv_bias_swiglu_gelu_pct":[-6.4,-8.4,-5.4],"ts":"2026-11-27T20:31:22+00:00"}

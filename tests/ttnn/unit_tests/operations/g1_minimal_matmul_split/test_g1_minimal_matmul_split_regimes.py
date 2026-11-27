@@ -428,3 +428,72 @@ def test_bank_row_split_east(monkeypatch, tensor_n, swiglu_xchg):
         u, _, w = layout[(x, 9)]
         if w:
             assert u == (0 if x < 7 else 4), (x, u)
+
+
+# Refinement 5: the folded R1a split (FOLD_SPLIT). (logical grid, region, placement, shape, chunks) forced through
+# choose_split with the op's own blocking; every irregular-line mode (FOLD_EXTRA_CELL), with and without epilogues.
+FOLD_CASES = [
+    # fold_t: 12 M-bands (one in the spare row below an 11 x 9 rect_t), 9 N-bands; 2 x 2 tiles per core
+    ((12, 9, 2, 2, "fold_t"), (1, 768, 1024), (1024, 576), 3),
+    # fold: 12 N-bands (one in the spare row below a 9 x 11 rect), 9 M-bands
+    ((9, 12, 2, 2, "fold"), (1, 576, 1024), (1024, 768), 3),
+]
+
+
+def _fold_grid_ok(device):
+    g = device.compute_with_storage_grid_size()
+    if (g.x, g.y) != (11, 10):
+        pytest.skip(f"the fold cases are laid out for the 11 x 10 grid, got {g.x} x {g.y}")
+
+
+def test_fold_lines_cover_the_grid(device):
+    """Host-only: every core of a fold sits on exactly one act line and one weight line of the right length, each line
+    injects from one of its own cores, and every channel object's lines are its receiver order's consecutive groups."""
+    _fold_grid_ok(device)
+    gx = device.compute_with_storage_grid_size().x
+    for mode in ("receive", "inject", "self_read"):
+        for (gm, gn, cm, cn, placement), *_ in FOLD_CASES:
+            grid = pd.GridChoice(gm, gn, cm, cn, 1, placement)
+            pd_mode, pd.FOLD_EXTRA_CELL = pd.FOLD_EXTRA_CELL, mode
+            try:
+                act, weight, member = pd.fold_line_objects(grid, gx, *pd.injector_offsets(grid))
+            finally:
+                pd.FOLD_EXTRA_CELL = pd_mode
+            cores = {pd.fold_core(placement, gx, gm, gn, i, j) for i in range(gm) for j in range(gn)}
+            assert len(cores) == gm * gn and set(member) == cores
+            for objs in (act, weight):
+                seen = [c for _, lines, _ in objs for line in lines for c in line]
+                assert sorted(seen) == sorted(cores)  # each core on one line of the channel
+                for order, lines, injectors in objs:
+                    assert all(inj in line for line, inj in zip(lines, injectors))
+                    assert pd._line_object(lines) is not None
+            for c in cores:  # the role flags match the injector lists
+                a_sends = any(c in inj for _, _, inj in act)
+                b_sends = any(c in inj for _, _, inj in weight)
+                assert member[c][:2] == (int(a_sends), int(b_sends))
+
+
+@pytest.mark.parametrize("mode", ["inject", "receive", "self_read"])
+@pytest.mark.parametrize("bias, swiglu", [(False, False), (True, False), (False, True)], ids=["none", "bias", "swiglu"])
+@pytest.mark.parametrize("spec, a_shape, b_shape, chunks", FOLD_CASES, ids=["fold_t", "fold"])
+def test_fold_split(device, monkeypatch, spec, a_shape, b_shape, chunks, bias, swiglu, mode):
+    _fold_grid_ok(device)
+    gm, gn, cm, cn, placement = spec
+    monkeypatch.setattr(pd, "FOLD_EXTRA_CELL", mode)
+
+    def choose_split(geom, gx, gy, budget):
+        grid = pd.GridChoice(gm, gn, cm, cn, 1, placement)
+        return grid, pd.choose_blocking(geom, grid, budget)
+
+    monkeypatch.setattr(pd, "choose_split", choose_split)
+    geom, grid, blk = _plan(device, a_shape, b_shape, chunks, "swiglu" if swiglu else "none")
+    assert pd.regime(geom, grid, blk) == "R1a" and grid.placement == placement
+    _run(device, a_shape, b_shape, chunks, bias=bias, swiglu=swiglu)
+
+
+def test_fold_chosen_for_single_block_qkv(device):
+    """The flagged single-block QKV (72 x 288 tiles) takes the 12 x 9 fold: 6 x 32 = 192 tiles per core on 108 cores
+    (every rectangle split needs >= 7 x 29 = 203)."""
+    _fold_grid_ok(device)
+    geom, grid, blk = _plan(device, (1, 2304, 6144), (6144, 9216), 3)
+    assert (grid.placement, grid.grid_m, grid.grid_n, grid.core_m_tiles, grid.core_n_tiles) == ("fold_t", 12, 9, 6, 32)

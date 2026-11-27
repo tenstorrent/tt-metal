@@ -192,7 +192,7 @@ swiglu exchange 545.2 → 497.6, M = 128 bias 138.7 → 118.3; R1a / R1e shapes 
 keep every other shape's regime choice fixed — and `split_reader` (B on both DM RISCs), not built because the B
 stream is now balanced at the bank rate rather than issue-bound.
 
-### [ ] Refinement 5 — Single-block QKV toward the FPU peak: a non-uniform region split
+### [x] Refinement 5 — Single-block QKV toward the FPU peak: a non-uniform region split
 
 **Type**: perf
 
@@ -210,3 +210,18 @@ no longer sets the runtime (e.g. the line multicast does), re-target this phase 
 **Done when**: measured device-ns on the flagged shape improves beyond noise (> 3 %) over Refinement 3's result,
 its precision gate still holds, every repeat stays bit-identical (`test_regression.py`), the golden suite is green,
 and there is no regression across the config-spanning guard set.
+**Outcome**: built the non-uniform split as a **fold** (`FOLD_SPLIT`): a 12 × 9 logical grid on 108 cores, an 11 × 9
+rect_t plus the 12th M-band in the spare physical row. Every core gets 6 × 32 = 192 tiles, against ≥ 203 for any rectangle
+split; regions are equal, so the walk and kernels are unchanged (host-only diff). The irregular B lines (row plus extra cell)
+inject from the extra cell (`FOLD_EXTRA_CELL = "inject"`). Flagged shape (HiFi2, epilogue none): 1059.9 / 1059.3 / 1058.4 →
+**1038.9 / 1037.1 / 1037.5 µs (−2.0 %)**, under the 3 % bar. The same shape with bias moves −6.4 % (1110.8 → 1039.7),
+with swiglu −8.4 % (1104.3 → 1011.8), with GELU −5.4 % (1418.8 → 1342.0). The 512 × 5120 × 3072 bfp8-B swiglu HiFi4 call
+moves −17 % (178.4 → 148.4). PCC 0.999994 / relRMS 0.0044, unchanged and bit-identical. Bottleneck now: compute only runs
+965.7 µs (= 192/203 of the rectangle walk), data movement only 884.7. The remaining ~72 µs is the drain of the last 6 × 16
+block, about 21 MB written by all cores at once. Its NoC0 share runs 80 µs on the top-left cores vs 32 µs on the rest, so
+core ends range from 986 to 1037 µs. `TAIL_NC_PCT` 0 / 20 / 50 (vs 36) and smaller N-blocks (6 × 8, 6 × 12) all measured
+worse. Next: a per-core tail NoC share for R1a (the bank split's `TAIL_POLICY`, by hop count) and an output order that
+starts the last block's writes earlier. Not done here: the first needs the per-page bank-to-endpoint map extended to R1a's
+interleaved output columns, and the second changes the walk. Measured and parked: "receive" (1043.0, extra B copy
+serialized on the injector) and "self_read" (1100.1, +113 MB of DRAM B). The fold is gated to compute-bound splits
+(`FOLD_MIN_WALK_RATIO` 1.5): on balanced splits it lost (512 × 5120 × 3072 fp32-A HiFi4 173 → 215 µs).

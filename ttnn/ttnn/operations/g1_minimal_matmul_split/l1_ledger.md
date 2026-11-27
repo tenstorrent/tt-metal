@@ -102,3 +102,12 @@ of the R1b-bank split (same units, same per-core widths, same CBs); every B colu
 data-movement budget above is unchanged (prompt QKV B 113.2 MB, `time_mod` B 642 MB, one crossing each). The parked
 `ACT_STREAM_B_AHEAD` knob (default 1) addresses slots inside the existing `cb_weight_tiles` ring (`depth_weight`
 K-blocks, reserved before issue) and adds no buffer.
+
+**Refinement 5 (no L1 change).** The fold (`FOLD_SPLIT`, placements fold_t / fold) changes only which core owns which
+equal region and the line topology; every CB keeps its formula. Single-block QKV on the 12 × 9 fold_t: region 6 × 32,
+two 6 × 16 N-blocks, `block_k` 11 (18 K-blocks), depth-2 rings — `cb_partials` 6 × 16 fp32 (384 KB) instead of 7 × 15.
+Data movement: A crosses DRAM `nb_n` = 2 times (12 row lines), B once (9 column lines), outputs once — as the
+rectangle split. Cross-core: each B K-block goes to the 11 cores of its row (injected from the line's extra cell under
+`FOLD_EXTRA_CELL = "inject"`, which is itself the line's twelfth receiver); "receive" adds one more full copy of every
+B K-block from the injector to the extra cell (NoC, not DRAM); the parked "self_read" instead makes the 9 extra cells
+read their own B (B crosses DRAM twice: +113 MB, measured slower).

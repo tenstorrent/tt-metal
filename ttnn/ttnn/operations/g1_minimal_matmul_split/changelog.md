@@ -1845,3 +1845,71 @@ None. The B delivery uses `dataflow_kernel_lib` `McastArgs` faces (one-shot fixe
   once and the shared home row split east, plain and swiglu-exchange units); `perf/test_perf_prompt_stream.py` (perf
   tooling, opt-in `G1_MINIMAL_MATMUL_SPLIT_PERF=1`: knob / ablation variants on the prompt QKV, `time_mod` and the
   bank-split guard set). Unit: acceptance + regimes 123 + 6 passed.
+
+## Refinement 5 — Single-block QKV toward the FPU peak: a non-uniform region split
+- Date: 2026-11-27
+- What was done:
+  - **Measured first.** Phase-in 1058.4 µs: R1a 11 × 10 rect_t, 7 × 29 per core (two 7 × 15 blocks).
+    - A probe of the target region (11 × 9 grid of 6 × 32, 66 of 72 rows): 1022.6 µs; compute only 960.0 (= 192/203);
+      DM only 855.0. So the tile count moves the compute floor as predicted.
+    - Every rectangle split needs ≥ 7 × 29 = 203 tiles per core. 12 × 9 bands of 6 × 32 = 192 fit only as a fold.
+  - **Fold** (`FOLD_SPLIT`, placements `fold_t` / `fold`, `fold_core()`): a logical grid one band longer than the physical
+    width (`FOLD_MAX_EXTRA_BANDS = 1`). The main rectangle is rect_t (fold: rect); the extra band sits in the spare physical row
+    below it, with cross band j at x = j.
+    - Every core owns an equal region, so the walk, kernels, CBs and grid-uniform lockstep are unchanged. The diff is host-only.
+    - One line of the other axis becomes irregular: its main row plus its extra cell (two rectangles).
+    - Lines: `fold_line_objects()` / `_line_objects()` build one `ttnn.Mcast` per group of lines the helper's receiver order
+      can express (e.g. the main rectangle's columns), and one per irregular line. Injectors are explicit
+      (`McastExplicitFixedSenderConfig`). A channel's objects share its semaphore ids (core-disjoint). There is one reader
+      kernel per (roles, act object, weight object). Split lines are off for folds (rotating senders need rectangles).
+  - **Irregular-line mode** (`FOLD_EXTRA_CELL`):
+    - "receive" (main-row injector multicasts, then sends the K-block again to the extra cell): 1043.0 µs, DM only 952.0.
+      The second full B copy serializes on the injector's NoC port.
+    - "inject" (default; the line injects from its extra cell, whose own rectangle is a loopback): 1037 µs, DM only 884.7.
+    - "self_read" (the extra cells read their own B, one more DRAM pass): 1100.1 µs, DM only 1060.1. Parked.
+  - **Gate:** a fold replaces the best rectangle only when it is ≥ `FOLD_MIN_GAIN` (3 %) cheaper in `split_cost` and both are
+    compute-bound (K-walk ≥ `FOLD_MIN_WALK_RATIO` = 1.5 × every other term). Folds of the rectangle's orientation rank
+    first (12 × 9 fold_t 1037 vs 9 × 12 fold 1044 µs; same cost). `choose_split_among()` is the cost ranking, factored out
+    of `choose_split()`. The legacy (non-cost-model) path never takes a fold.
+  - Reused: the R1a reader / writer / compute unchanged (region via RT args, roles via CT args), the Mcast helper's
+    irregular receiver sets and self-only groups, `injector_offsets`.
+    Added: two placements, the line-object builder, `_attach_fold_channels`, five host knobs.
+  - Tried and lost (the remaining exposure is the last block's drain, not line throughput):
+    - split lines on the 6 × 32 region, staged at bk 6: 1018.9 vs 1020.3 µs (flat);
+    - `TAIL_NC_PCT` 0 / 20 / 50: 1053.9 / 1048.9 / 1043.0, vs 1037.1 at 36;
+    - 4 × 6 × 8 blocks: 1347.5 µs;
+    - 3 × 6 × 12 blocks: 1117.8 µs.
+- Device time (p300c, µs, fold vs rectangle, one fresh-cache profiled run each unless noted):
+  - Flagged single-block QKV HiFi2 none: **1037.1 / 1037.5 / 1038.9 vs 1058.4 / 1059.3 / 1059.9 (−2.0 %)**.
+  - The same shape with bias 1039.7 vs 1110.8 (−6.4 %), swiglu 1011.8 vs 1104.3 (−8.4 %), GELU 1342.0 vs 1418.8 (−5.4 %),
+    HiFi4 1883.6 vs 1938.0 (−2.8 %).
+  - 512 × 5120 × 3072 bfp8 B swiglu HiFi4: 148.4 vs 178.4 (−17 %).
+  - 384 × 1536 × 3072 bfp8 B swiglu HiFi4: 51.8 vs 61.5 (−16 %).
+  - VAE QKV swiglu HiFi4: 212.0 vs 214.5.
+  - Unchanged plans (byte-identical programs): img 2048, prompt 256, time_mod, every HiFi2 mid / VAE LOOSE case.
+  - Refused by the walk-ratio gate (measured before it existed): 512 × 5120 × 3072 fp32 A HiFi4 215 vs 173, swiglu 191 vs
+    186, VAE QKV HiFi4 195 vs 187, 384 × 1536 × 3072 fp32 A × bfp8 B 65 vs 62.
+  - Host plan diff over 496 (shape × dtype × epilogue × fidelity) configs: 26 change, all of them the QKV 2304 family plus
+    a few walk-bound bfp8 B / HiFi4 swiglu mid-size calls.
+- Finding (remaining headroom):
+  - Compute only on the fold is 965.7 µs; the op is 1037 µs.
+  - The ~72 µs gap is the drain of every core's last 6 × 16 block (≈ 21 MB written at once). Its NoC0 share takes ~80 µs on
+    the top-left cores vs ~32 µs elsewhere, so core end times range from 986 to 1037 µs (per-core zones `rd_tail_write` /
+    `wr_tail_wait`). The rectangle split shows the same gradient (1015–1059 µs).
+  - Next: a per-core tail NoC share for R1a (the bank split's `TAIL_POLICY`, by hop count) and an output order that starts
+    the last block's writes earlier. The 858 µs FPU peak would also need the 35 → 32 cycles per tile-K of the HiFi2 walk.
+- Accuracy achieved: PCC=0.999994, relative RMS=0.0044 on the flagged shape (bf16, HiFi2, fp32 DEST), unchanged (each
+  output tile's K order is the same; only its core moves). GELU 0.0056, swiglu 0.0082, bias 0.0034; HiFi4 fold guard
+  0.0017–0.0019; fold regime tests under `helpers.TOLERANCES`.
+- Golden test progress: targeted slice (every 384 × 1536 × 3072 and 512 × 8192 cell, all LOOSE_CASES, FEATURE_CASES,
+  test_regression): 180 passed, 60 xfailed (the permanent fp32 × 16-bit-DEST EXCLUSIONs), 0 failed. No SUPPORTED change.
+- Issues encountered: None (every fold variant was correct on its first run; no hang).
+- Tests added:
+  - `test_g1_minimal_matmul_split_regimes.py`:
+    - `test_fold_lines_cover_the_grid` (host: every core on one line per channel, injectors in-line, objects expressible,
+      role flags);
+    - `test_fold_split` (fold_t / fold × inject / receive / self_read × none / bias / swiglu, end to end, 18 cases);
+    - `test_fold_chosen_for_single_block_qkv` (plan pin).
+  - `perf/test_perf_qkv_blocks.py` (opt-in perf tooling): fold / probe / block variants and `test_fold_guard` (fold on vs
+    off on every changed plan class).
+  - Unit dir: 171 passed.
