@@ -146,8 +146,9 @@ void kernel_main() {
 #ifdef GM_SWX
     // t2p2_swiglu_bank_exchange (host BANK_LOCAL_SWIGLU_XCHG): swiglu on one-column bank units -- a core's block is
     // all gate columns (role 0) or all up columns (role 1). Per block, after its K-walk, each core writes the partner
-    // rows of its accumulated block (cb_partials, partials format) into its partners' GM_SWX_CB at the same block
-    // positions (same L1 address on every core: one block, the write pointer never leaves the base), bumps their DATA
+    // rows of its accumulated block (cb_partials, partials format) into its partners' GM_SWX_CB, which holds only the
+    // receiver's live rows (GM_SWX_ROWS rows: sent row r lands at row r - send_lo, same column positions; same L1
+    // address on every core: one slot, the write pointer never leaves the base), bumps their DATA
     // by the tiles sent, then waits for its own DATA and fronts GM_SWX_CB to compute. The gate core keeps rows
     // [0, GM_SWX_ROWS) and sends the rest, the up core sends rows [0, GM_SWX_ROWS) and keeps the rest (one-sided:
     // GM_SWX_ROWS == block_m, the up core keeps none: its writer pops the partials and writes no output). READY: a
@@ -158,7 +159,8 @@ void kernel_main() {
     constexpr uint32_t swx_pcb = GM_SWX_PARTIALS_CB;
     constexpr uint32_t swx_tile_bytes = GM_SWX_TILE_BYTES;
     constexpr uint32_t swx_block_n = out_block_n_tiles;  // one output column per B column
-    constexpr uint32_t swx_blk_tiles = block_m_tiles * swx_block_n;
+    constexpr uint32_t swx_blk_tiles = block_m_tiles * swx_block_n;  // cb_partials: the whole block
+    constexpr uint32_t swx_live_tiles = GM_SWX_ROWS * swx_block_n;   // GM_SWX_CB: the receiver's kept rows
     constexpr uint32_t swx_rows = GM_SWX_ROWS;
     static_assert(swx_rows == block_m_tiles || 2 * swx_rows == block_m_tiles);
     const uint32_t swx_role = get_arg_val<uint32_t>(arg++);  // 0 gate, 1 up, 2 idle (no columns)
@@ -384,7 +386,7 @@ void kernel_main() {
 #ifdef GM_SWX
                 if (swx_expect != 0) {
                     MaybeDeviceZoneScope("wr_swx_ready");
-                    cb_reserve_back(swx_cb, swx_blk_tiles);  // compute released the previous block
+                    cb_reserve_back(swx_cb, swx_live_tiles);  // compute released the previous block
                     for (uint32_t p = 0; p < swx_nparts; ++p) {
                         noc_semaphore_inc(get_noc_addr(swx_part(p, 0), swx_part(p, 1), swx_ready), 1);
                     }
@@ -558,7 +560,8 @@ void kernel_main() {
                             for (uint32_t r = swx_send_lo; r < swx_send_hi; ++r) {
                                 noc_async_write(
                                     src + (r * swx_block_n + c_me) * swx_tile_bytes,
-                                    get_noc_addr(x, y, dst + (r * swx_block_n + c_peer) * swx_tile_bytes),
+                                    get_noc_addr(
+                                        x, y, dst + ((r - swx_send_lo) * swx_block_n + c_peer) * swx_tile_bytes),
                                     n * swx_tile_bytes);
                             }
                         }
@@ -578,7 +581,7 @@ void kernel_main() {
                             noc_semaphore_wait_min(
                                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(swx_data), swx_expect * swx_seq);
                         }
-                        cb_push_back(swx_cb, swx_blk_tiles);
+                        cb_push_back(swx_cb, swx_live_tiles);
                     }
                     // the core's output rows, one row of out_block_n tiles per compute push
                     for (uint32_t r = 0; r < swx_out_rows; ++r) {

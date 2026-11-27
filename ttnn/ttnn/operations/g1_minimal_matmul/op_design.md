@@ -347,12 +347,12 @@ for (uint32_t block_idx = 0; block_idx < num_blocks_this_core; ++block_idx) {   
 |---------------|-------|-----------|-----------|------------------|--------|----------|----------|-----------|
 | `cb_act_tiles` | 0 | A tile bytes | `depth_act · block_m · block_k` | spans m, k; streams n | A dtype | reader (R1a split lines, R1b: writer) | compute | kernel |
 | `cb_weight_tiles` | 1 | B tile bytes | `depth_weight · block_k · block_n` (+ `row_tail` pages under R1e) | spans k, n; streams m (resident across m under `weight_resident` / R1e / R1g) | B dtype | reader | compute | kernel |
-| `cb_bias_row` | 2 | bias tile bytes | `block_n` (only if `has_bias`) | spans n; streams m, k | bias dtype | reader | compute | one block |
+| `cb_bias_row` | 2 | bias tile bytes | `block_n` (only if `has_bias`); `2 · block_n` under the R1b-bank exchange (gate half, up half) | spans n; streams m, k | bias dtype | reader | compute | one block |
 | `cb_act_stage` | 6 | A tile bytes | `block_m · block_k` (R1a split lines only) | spans m, k | A dtype | writer | writer (multicast source) | kernel |
 | `cb_weight_stage` | 7 | B tile bytes | `block_k · block_n` (R1a split lines only) | spans k, n | B dtype | reader | reader (multicast source) | kernel |
 | `cb_output_tiles` | 16 | out tile bytes | `DEPTH_OUT · OUT_WRITE_BATCH_ROW_GROUPS · sb_h · out_block_n` | spans out n; streams m (row groups), k | output dtype | compute | writer | kernel |
-| `cb_partials` | 24 | 4096 (fp32 DEST) / 2048 | `block_m · block_n` exactly; allocated iff `num_k_blocks > 1` or an epilogue pass exists (`has_bias` or `act ≠ none`) | spans m, n; streams k | Float32 if `fp32_dest_acc_en` else Float16_b | compute | compute | one block |
-| `cb_xchg` | 25 | partials tile bytes | the exchanged half block (R1b-bank swiglu exchange only) | spans m (half), n | partials format | writer (NoC write from the partner; local CB handshake) | compute | one block |
+| `cb_partials` | 24 | 4096 (fp32 DEST) / 2048 | `block_m · block_n` exactly; allocated iff `num_k_blocks > 1` or an epilogue pass exists (`has_bias`, swiglu, or silu / gelu on the raw K-walk; #3a on the helper walk folds into the matmul pack) | spans m, n; streams k | Float32 if `fp32_dest_acc_en` else Float16_b | compute | compute | one block |
+| `cb_xchg` | 25 | partials tile bytes | `GM_SWX_ROWS · block_n`: the receiver's kept rows, row-offset by the sender (R1b-bank swiglu exchange only) | spans m (half), n | partials format | writer (NoC write from the partner; local CB handshake) | compute | one block |
 
 The stage CBs (6, 7) and `cb_partials` are produced and consumed by the same kernel (scratch / helper-internal spill). No other kernel touches them. Indices 3, 4, 5 and 17 (seed: gate row, residual, A shard, output shard) are freed.
 

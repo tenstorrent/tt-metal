@@ -215,7 +215,7 @@ void kernel_main() {
     constexpr uint32_t b_tile_bytes = get_compile_time_arg_val(8);
     constexpr uint32_t a_page_bytes = get_compile_time_arg_val(9);
     constexpr uint32_t b_page_bytes = get_compile_time_arg_val(10);
-    constexpr uint32_t act = get_compile_time_arg_val(11);  // 0 none, 3 swiglu
+    constexpr uint32_t act = get_compile_time_arg_val(11);  // 0 none, 1 silu, 2 gelu, 3 swiglu (the B / bias order)
     constexpr bool has_bias = get_compile_time_arg_val(12) != 0;
     constexpr uint32_t cb_bias_row = get_compile_time_arg_val(13);
     constexpr uint32_t sb_h = get_compile_time_arg_val(14);
@@ -244,7 +244,17 @@ void kernel_main() {
     constexpr bool bank_runs = GM_BANK_RUNS != 0;
     static_assert(!bank_runs || GM_BANK_STRIDE != 0);
     static_assert(GM_BANK_STRIDE == 0 || (act_on_writer && !weight_resident && !act_resident));
-    static_assert(!(is_swiglu && has_bias), "swiglu + bias: not built yet (op_design.md Realization #3c)");
+#ifdef GM_SWX
+    // swiglu bank exchange (the host passes act = none: one-column units, no gate / up permutation): the bias row is
+    // the gate bias then the up bias of the block's column positions -- gate column = c & ~1, up column = gate + 1 (a
+    // (gate, up) pair is B tile columns (2j, 2j + 1)), so both partners read both halves of their pairs.
+    static_assert(!is_swiglu);
+    constexpr bool swx_bias_pairs = true;
+#else
+    constexpr bool swx_bias_pairs = false;
+#endif
+    // Bias tiles per block (cb_bias_row pushes): one N-block row, both pair halves under the exchange.
+    [[maybe_unused]] constexpr uint32_t bias_row_tiles = (swx_bias_pairs ? 2 : 1) * block_n_tiles;
     [[maybe_unused]] constexpr uint32_t num_row_groups = block_m_tiles / sb_h;
 
     constexpr uint32_t act_block_tiles = block_m_tiles * block_k_tiles;
@@ -375,7 +385,7 @@ void kernel_main() {
     [[maybe_unused]] auto b_sender = make_face<r1_b_mcast, true>(mc_weight, noc);
     [[maybe_unused]] auto b_receiver = make_face<r1_b_mcast, false>(mc_weight, noc);
     [[maybe_unused]] const bool b_injector = has_face<r1_b_mcast>(b_sender);
-    [[maybe_unused]] constexpr uint32_t row_bytes = block_n_tiles * row_tile_bytes;
+    [[maybe_unused]] constexpr uint32_t row_bytes = bias_row_tiles * row_tile_bytes;
     [[maybe_unused]] uint32_t row_tail_l1 = 0;  // R1e: the walk's bias row in cb_weight_tiles' tail
     constexpr uint32_t act_block_bytes = act_block_tiles * a_tile_bytes;
 
@@ -521,14 +531,32 @@ void kernel_main() {
             const uint32_t blk_c0 = nbk * block_n_tiles;
             const uint32_t blk_cols = block_extent(cols_valid, blk_c0, block_n_tiles);
             const uint32_t b_base = col0 + (blk_c0 / unit_cols) * unit_stride;
+            // The block's bias row, in exactly B's column order (read_weight): bias page n = B column n.
             auto read_row = [&](uint32_t l1) {
 #ifdef GM_ABLATE_ROW
                 return;
 #endif
-                const uint32_t page = col0 + blk_c0 * unit_stride;  // has_bias: unit = one column
-                for (uint32_t n = 0; n < blk_cols; ++n) {
-                    noc_async_read(row_acc.get_noc_addr(page + n * unit_stride), l1, row_tile_bytes);
-                    l1 += row_tile_bytes;
+                if constexpr (is_swiglu) {
+                    // pair p = (gate, up) at columns (b_base + p * unit_stride, +1) -> slots p, half_n + p
+                    for (uint32_t p = 0; p < blk_cols / 2; ++p) {
+                        const uint32_t page = b_base + p * unit_stride;
+                        noc_async_read(row_acc.get_noc_addr(page), l1 + p * row_tile_bytes, row_tile_bytes);
+                        noc_async_read(
+                            row_acc.get_noc_addr(page + 1), l1 + (half_n + p) * row_tile_bytes, row_tile_bytes);
+                    }
+                } else if constexpr (swx_bias_pairs) {
+                    // slot n <- the gate bias of column c_n, slot block_n + n <- its up bias
+                    for (uint32_t n = 0; n < blk_cols; ++n) {
+                        const uint32_t gate = (b_base + n * unit_stride) & ~1u;
+                        noc_async_read(row_acc.get_noc_addr(gate), l1 + n * row_tile_bytes, row_tile_bytes);
+                        noc_async_read(
+                            row_acc.get_noc_addr(gate + 1), l1 + (block_n_tiles + n) * row_tile_bytes, row_tile_bytes);
+                    }
+                } else {
+                    for (uint32_t n = 0; n < blk_cols; ++n) {
+                        noc_async_read(row_acc.get_noc_addr(b_base + n * unit_stride), l1, row_tile_bytes);
+                        l1 += row_tile_bytes;
+                    }
                 }
             };
             for (uint32_t kb = 0; kb < KS::n; ++kb) {
@@ -698,21 +726,21 @@ void kernel_main() {
                 // after the first block the slot it re-reserves still holds it (compute only reads it): no re-read.
                 const bool row_kept = nb_n == 1 && mb != 0;
                 if (row_kept) {
-                    cb_reserve_back(cb_bias_row, block_n_tiles);
-                    cb_push_back(cb_bias_row, block_n_tiles);
+                    cb_reserve_back(cb_bias_row, bias_row_tiles);
+                    cb_push_back(cb_bias_row, bias_row_tiles);
                 } else if (r1_b_mcast) {
                     // R1e: the row rode in B's delivery (cb_weight_tiles' tail): copy it L1 -> L1.
                     MaybeDeviceZoneScope("rd_row");
-                    cb_reserve_back(cb_bias_row, block_n_tiles);
+                    cb_reserve_back(cb_bias_row, bias_row_tiles);
                     noc_async_read(get_noc_addr(row_tail_l1), get_write_ptr(cb_bias_row), row_bytes);
                     noc_async_read_barrier();
-                    cb_push_back(cb_bias_row, block_n_tiles);
+                    cb_push_back(cb_bias_row, bias_row_tiles);
                 } else {
                     MaybeDeviceZoneScope("rd_row");
-                    cb_reserve_back(cb_bias_row, block_n_tiles);
+                    cb_reserve_back(cb_bias_row, bias_row_tiles);
                     read_row(get_write_ptr(cb_bias_row));
                     noc_async_read_barrier();
-                    cb_push_back(cb_bias_row, block_n_tiles);
+                    cb_push_back(cb_bias_row, bias_row_tiles);
                 }
             }
         }

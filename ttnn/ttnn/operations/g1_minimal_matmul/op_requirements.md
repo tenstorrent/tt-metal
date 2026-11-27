@@ -53,7 +53,7 @@
 - **Golden baseline**: 224 supported_pass, 0 supported_fail, 0 xpass_drift, 0 xfail_wrong_mode, 2234 xfail_expected,
   64 invalid_skipped (per `verifier_report_summary.json`). Every LOOSE_CASE (36 / 36) passes.
 
-### [ ] Refinement 1 — Fused epilogue completeness: silu, gelu, and bias with every activation
+### [x] Refinement 1 — Fused epilogue completeness: silu, gelu, and bias with every activation
 
 **Goal**: add `"silu"` and `"gelu"` (exact erf GELU, param 0 / False) to `SUPPORTED["activation"]` and delete the
 `{"bias": "bias", "activation": "swiglu"}` EXCLUSION, so that every `bias × activation` cell runs as **one** fused
@@ -78,6 +78,8 @@ compute and reader kernels that refuse silu / gelu / swiglu + bias go away.
 - Perf guard: the identity and swiglu LOOSE_CASES (no bias, no unary) must not regress, since their CT path is unchanged. The VAE bias cases (LOOSE 34 / 35) are the bias representatives.
 
 **Done when**: every golden `test_op` cell with `activation ∈ {silu, gelu}` or `bias = "bias", activation = "swiglu"` whose other axes are SUPPORTED passes. The translated `test_linear_swiglu[*-bias-*]` pass. `verify_supported` shows 0 loud categories. No device-ns regression on the identity / swiglu guard set (one LOOSE case per regime: R1a 4096×1536×5120, R1b-bank 512×5120×8704, swiglu FLUX FF1 256×6144×18432, segments 2048×12288×6144, R1e 16384×512×256 bias).
+
+**Outcome**: landed. SUPPORTED["activation"] gained silu / gelu and the `{bias, swiglu}` EXCLUSION is gone. Golden: 132 / 132 supported target cells pass (the 44 xfails are `weight_dtype=float32`, Refinement 2; the 4 skips are INVALID). The 12 translated `test_linear_swiglu` pass, and 57 / 57 prior-passing bias / swiglu cells still pass. Guard (µs, before → after): 0 174.9 → 174.7, 1 226.6 → 225.9, 22 524.7 → 517.0 (HEAD re-measured on this box), 27 1189.5 → 1190.3, 34 4.9 → 5.0, 35 71.9 → 72.8, all within noise. `cb_xchg` is shrunk to the live rows. The L1 solve still prices it at the whole block, because pricing the live rows widened FF1's block_k 8 → 9 and cost +3.4 % (l1_ledger.md).
 
 ### [ ] Refinement 2 — Numerical configurability: A dtypes, fp32 weights, 16-bit DEST
 

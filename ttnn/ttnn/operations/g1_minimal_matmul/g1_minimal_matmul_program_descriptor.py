@@ -49,17 +49,29 @@ CB_PARTIALS = 24  # K-accumulator (packer L1 acc), compute -> compute; num_k_blo
 CB_XCHG = 25  # swiglu partner exchange: the up partner's accumulated up block (partials format), NoC -> compute
 
 # ---- Epilogue (compile-time args shared by reader and compute) ----
-# `epilogue` is the host's name for the fused pass after the K-walk: "none", "bias" (bias row, identity
-# activation) or "swiglu" (no bias). The kernels take it as two CT args: `has_bias` and the activation code.
-ACTIVATIONS = {"none": 0, "swiglu": 3}  # silu 1, gelu 2: refinements (op_design.md, Realization #3)
+# `epilogue` is the host's name for the fused pass after the K-walk: "none", or "+"-joined parts -- an optional "bias"
+# then an optional activation ("silu", "gelu" (exact erf), "swiglu"): "bias", "silu", "bias+gelu", "bias+swiglu", ...
+# (make_epilogue). The kernels take it as two CT args: `has_bias` and the activation code (op_design.md, Realization #3).
+ACTIVATIONS = {"none": 0, "silu": 1, "gelu": 2, "swiglu": 3}
+
+
+def make_epilogue(has_bias, activation="none"):
+    parts = (["bias"] if has_bias else []) + ([activation] if activation != "none" else [])
+    return "+".join(parts) or "none"
+
+
+def _epi_activation(epilogue):
+    acts = [p for p in epilogue.split("+") if p not in ("bias", "none")]
+    assert len(acts) <= 1 and all(p in ACTIVATIONS for p in acts), epilogue
+    return acts[0] if acts else "none"
 
 
 def _act_code(epilogue):
-    return ACTIVATIONS["swiglu"] if epilogue == "swiglu" else ACTIVATIONS["none"]
+    return ACTIVATIONS[_epi_activation(epilogue)]
 
 
 def _has_bias(epilogue):
-    return int(epilogue == "bias")
+    return int("bias" in epilogue.split("+"))
 
 
 # ---- Buffer-depth knobs ----
@@ -409,7 +421,7 @@ class Geometry:
 
     @property
     def swiglu(self):
-        return self.epilogue == "swiglu"
+        return _epi_activation(self.epilogue) == "swiglu"
 
     @property
     def q_n_min(self):
@@ -472,10 +484,23 @@ class Blocking:
         return self.block_m_tiles * self.block_n_tiles
 
     @property
+    def kwalk_expressible(self):
+        # The compute kernel's raw K-walk (kw::matmul_accumulate_interm) covers row walks (sb_w >= sb_h) and one-column
+        # walks without operand residency; the rest run the matmul_block helper walk.
+        return (self.sb_w >= self.sb_h or self.sb_w == 1) and not (self.weight_resident or self.act_resident)
+
+    @property
+    def epilogue_pass(self):
+        # A fused pass after the K-walk reads the block from cb_partials (bias, swiglu, and silu / gelu on the raw walk);
+        # silu / gelu without bias on the helper walk ride matmul_block's last-K-block pack instead (no pass).
+        has_bias, act = _has_bias(self.epilogue), _epi_activation(self.epilogue)
+        return bool(has_bias) or act == "swiglu" or (act != "none" and self.kwalk_expressible)
+
+    @property
     def use_partials(self):
-        # The K-accumulator exists for a multi-K-block walk, and always under an epilogue (the
+        # The K-accumulator exists for a multi-K-block walk, and always under an epilogue pass (the
         # matmul packs its last K-block there for the epilogue to read: LastBlockTarget::Interm).
-        return self.num_k_blocks > 1 or self.epilogue != "none"
+        return self.num_k_blocks > 1 or self.epilogue_pass
 
 
 # ---------------------------------------------------------------------------
@@ -1086,8 +1111,11 @@ def _footprint(geom, bm, bn, bk, partials, depth_weight=None, depth_act=None):
         + depth_weight * bk * bn * geom.b_tile_bytes
         + (bm * bn * geom.p_tile_bytes if partials else 0)
         + DEPTH_OUT * sb_h * geom.out_block_n(bn) * geom.o_tile_bytes
-        + bn * geom.row_tile_bytes  # cb_bias_row: one N-block row
-        + (bm * bn * geom.p_tile_bytes if geom.xchg else 0)  # CB_XCHG: the up partner's block
+        + bias_row_tiles(geom, bn) * geom.row_tile_bytes  # cb_bias_row: one N-block row (x2 under the exchange)
+        # CB_XCHG: priced at the whole block although only xchg_rows are allocated (l1_ledger.md): pricing the live rows
+        # lets the solve widen FLUX FF1 256x6144x18432's block_k 8 -> 9 (22 K-blocks, a ragged last of 3), measured
+        # 524.7 -> 542.3 us. The freed L1 is unspent headroom, not a different plan.
+        + (bm * bn * geom.p_tile_bytes if geom.xchg else 0)
     )
 
 
@@ -1541,20 +1569,22 @@ def create_program_descriptor(a, b, out, compute_config, epilogue="none", row=No
         # Exactly one block (mechanism cap: in-place packer L1 accumulation).
         cbs.append(_cb(CB_PARTIALS, geom.p_dtype, geom.p_tile_bytes, blk.block_tiles, core_ranges))
     if row is not None:
-        # One N-block row of the bias, refreshed once per block.
-        cbs.append(_cb(CB_BIAS_ROW, row.dtype, geom.row_tile_bytes, blk.block_n_tiles, core_ranges))
+        # One N-block row of the bias, refreshed once per block (the exchange: its gate half then its up half).
+        cbs.append(
+            _cb(CB_BIAS_ROW, row.dtype, geom.row_tile_bytes, bias_row_tiles(geom, blk.block_n_tiles), core_ranges)
+        )
     if geom.xchg:
-        # The up partner's accumulated block (exactly one block, written over the NoC, partials format).
-        # Position-addressed like cb_partials (the partner's rows land at their block positions), so the capacity is the
-        # whole block although only the partner's rows (half under BANK_LOCAL_SWIGLU_XCHG_SPLIT) are live.
-        cbs.append(_cb(CB_XCHG, geom.p_dtype, geom.p_tile_bytes, blk.block_tiles, core_ranges))
+        # The partner's accumulated rows (exactly one slot, written over the NoC, partials format): only the rows the
+        # receiver keeps (xchg_rows: half the block under BANK_LOCAL_SWIGLU_XCHG_SPLIT), row-offset by the sender.
+        cbs.append(_cb(CB_XCHG, geom.p_dtype, geom.p_tile_bytes, xchg_rows(blk) * blk.block_n_tiles, core_ranges))
 
     # Absent bias: B stands in for the accessor CT args (never dereferenced).
     row_t = row if row is not None else b
 
     # ---- Kernels ----
-    # xchg: the reader streams one-column bank units (no gate / up permutation): its walk is the epilogue-none one.
-    reader_ct = _reader_ct(geom, blk, a, b, "none" if geom.xchg else epilogue, row_t)
+    # xchg: the reader streams one-column bank units (no gate / up permutation): its walk is the epilogue-none one
+    # (+ the bias row: both pair halves of every column, kernels/g1_minimal_matmul_reader.cpp GM_SWX).
+    reader_ct = _reader_ct(geom, blk, a, b, make_epilogue(row is not None) if geom.xchg else epilogue, row_t)
     # [operand_mode, a_sends, b_sends] go between reader_ct and the accessors, set per kernel group below.
     reader_accessor_ct = [
         *ttnn.TensorAccessorArgs(a).get_compile_time_args(),
@@ -1768,9 +1798,18 @@ def create_program_descriptor(a, b, out, compute_config, epilogue="none", row=No
 
 def xchg_rows(blk: Blocking):
     """The gate core's output rows of each block (GM_SWX_ROWS): half under BANK_LOCAL_SWIGLU_XCHG_SPLIT (even
-    block_m), else all."""
-    m = blk.block_m_tiles
+    block_m), else all. Also CB_XCHG's rows: a receiver's kept rows (the up core keeps block_m - GM_SWX_ROWS <= it)."""
+    return _xchg_rows(blk.block_m_tiles)
+
+
+def _xchg_rows(m):
     return m // 2 if BANK_LOCAL_SWIGLU_XCHG_SPLIT and m % 2 == 0 else m
+
+
+def bias_row_tiles(geom, block_n_tiles):
+    """cb_bias_row pages per block: one N-block row; under the swiglu exchange the gate bias then the up bias of the
+    block's column positions (both partners add both halves of their pairs)."""
+    return (2 if geom.xchg else 1) * block_n_tiles
 
 
 def _attach_xchg(descriptor, readers, writer, compute, core_ranges, blk, geom):

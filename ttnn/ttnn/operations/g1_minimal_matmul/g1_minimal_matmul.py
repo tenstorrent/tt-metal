@@ -19,7 +19,7 @@ import ttnn
 
 from ttnn.operations._op_contract import ExcludedCell, UnsupportedAxisValue
 
-from .g1_minimal_matmul_program_descriptor import TILE, create_program_descriptor
+from .g1_minimal_matmul_program_descriptor import TILE, create_program_descriptor, make_epilogue
 
 _ML = ttnn.TensorMemoryLayout
 
@@ -93,11 +93,13 @@ SUPPORTED = {
     "weight_dtype": [ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b],
     "layout": [ttnn.TILE_LAYOUT],
     "fp32_dest_acc_en": [True],
-    # bias (identity epilogue, #3b add_bias_bcast_rows): built in every regime by the seed (the reader's row read, the
-    # R1e row tail); claimed by the verifier on golden evidence. bias + swiglu is an EXCLUSION below.
+    # bias: the reader's row read (in B's column order; the R1e row tail; both pair halves on the R1b-bank exchange),
+    # added in the one fused epilogue pass with every activation (#3b add_bias_bcast_rows, #3c BinaryFpu<Add, Row>).
     "bias": ["none", "bias"],
-    # swiglu: the fused (gate, up) tile-pair epilogue (eltwise_chain + SwiGluMul), incl. the R1b-bank exchange.
-    "activation": ["none", "swiglu"],
+    # silu / gelu (exact erf): packer-thread Activation on the helper packs (matmul_block, add_bias_bcast_rows) or the
+    # exact unary chain element on the raw K-walk drain (#3a / #3b). swiglu: the fused (gate, up) tile-pair epilogue
+    # (eltwise_chain + SwiGluMul), incl. the R1b-bank exchange (#3c).
+    "activation": ["none", "silu", "gelu", "swiglu"],
     # m_non_aligned: M is tiled with ceil per image, every image is tile-padded on its own, and padded A rows
     # only feed padded output rows. k_non_aligned / n_non_aligned (host-only knob-turn, op_design.md TARGET table):
     # ceil per segment in the K geometry / ceil(N/32); the zero tile padding of A and B makes padded K contribute 0 and
@@ -117,9 +119,6 @@ SUPPORTED = {
 EXCLUSIONS = [
     # Precision convention (task rule): fp32 activations need the fp32 DEST accumulator. Permanent.
     {"dtype": ttnn.float32, "fp32_dest_acc_en": False},
-    # swiglu + bias: the fused bias-then-SwiGLU epilogue (Realization #3c with BinaryFpu<Add, Row>, plus the R1b-bank
-    # exchange) is not built yet; the kernels static_assert it. Refinement 1 removes this entry.
-    {"bias": "bias", "activation": "swiglu"},
 ]
 
 
@@ -325,7 +324,8 @@ def g1_minimal_matmul(
     # allocate_tensor_on_device takes positional args only.
     output = ttnn.allocate_tensor_on_device(ttnn.Shape(out_shape), out_dtype, ttnn.TILE_LAYOUT, device, out_mc)
 
-    epilogue = "swiglu" if swiglu else ("bias" if bias_tensor is not None else "none")
+    # bias (optional) then the activation, fused into one epilogue pass: "none" | "bias" | "silu" | "bias+gelu" | ...
+    epilogue = make_epilogue(bias_tensor is not None, axes["activation"])
     a_op = segs if len(segs) > 1 else a0
     program_descriptor = create_program_descriptor(a_op, weight_tensor, output, cfg, epilogue=epilogue, row=bias_tensor)
     # Exactly one dispatch; the output tensor last.

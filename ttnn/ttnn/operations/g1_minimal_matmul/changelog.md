@@ -64,6 +64,63 @@
   LOOSE_CASE at its model config, for `--profile`, with an ablation hook).
 - **Queue**: `op_requirements.md`, Refinements 1–4 (epilogue completeness, numerics, PERF FOCUS 1, PERF FOCUS 2).
 
+## Refinement 1 — Fused epilogue completeness: silu, gelu, and bias with every activation
+- Date: 2026-11-27
+- What was done (op_design.md, Block Operation Realization #3a / #3b / #3c). Every `bias × activation` cell now runs
+  as one fused epilogue that packs the output tile. Block knobs, split, and operand CBs are unchanged.
+  - **Op file.** `SUPPORTED["activation"]` += `silu`, `gelu` (exact; param 0 / False). The
+    `{bias: "bias", activation: "swiglu"}` EXCLUSION is deleted. The host epilogue is compositional (`make_epilogue`):
+    `"none"`, or `"bias"` and/or an activation joined by `+`, e.g. `"bias+gelu"` or `"bias+swiglu"`. The CT encoding
+    is the reserved activation code 1 silu / 2 gelu plus `has_bias`.
+  - **Compute.**
+    - silu / gelu without bias on the helper walk (operand residency): folded into `matmul_block`'s packer-thread
+      `Activation` (`SiluActivation` / `GeluActivation<0>`). There is no epilogue pass and no `cb_partials` when there
+      is one K-block.
+    - silu / gelu without bias on the raw K-walk: the drain chain `CopyTile -> SiluExact / GeluExact -> PackTile`. The
+      two kernel-local exact unary elements call `silu_tile` and `gelu_tile<false>`.
+    - bias ± silu / gelu: `add_bias_bcast_rows<RowBroadcast, TileRowMajor, NoPostBias, Activation>`.
+    - swiglu ± bias: one `swiglu_chain` shared by the in-block pairing and the R1b-bank exchange. With a bias, gate and
+      up each load through `BinaryFpu<Add, partials (Strided), bias row (Row broadcast, Offset)>` ahead of
+      `SwiGluMul`.
+    - `ActivationInitHelper::init()` runs once at boot on the packer-activation paths.
+    - The `static_assert`s that refused silu / gelu / swiglu + bias are gone. The raw K-walk and `SwiGluMul` are
+      untouched.
+  - **Reader.** The bias row is read in exactly B's column order: the gate half then the up half under swiglu. The R1e
+    row tail inherits it. Under the exchange (`GM_SWX`) the row is `2 · block_n`: the gate bias (`c & ~1`) then the up
+    bias (`c | 1`) of every block column, so both partners add both halves of their pairs.
+  - **Writer, the ledger fold-in.** `cb_xchg` shrank from the whole block to the receiver's live rows
+    (`GM_SWX_ROWS · block_n`). The sender row-offsets its write (`(r − send_lo) · block_n`), and the up core's chain
+    reads the exchange at Strided base 0.
+  - **Host.** `Blocking.epilogue_pass` / `kwalk_expressible` mirror the kernel, so `cb_partials` is allocated exactly
+    when a pass exists. `cb_bias_row` is ×2 under the exchange, priced in `_footprint`. The solve keeps pricing
+    `cb_xchg` at the whole block (see Issues).
+- Accuracy achieved: PCC 0.999974–1.000000, relative RMS 0.00169–0.00178, at HiFi4, fp32 DEST, bf16 output, on
+  [1×512×2048 @ 2048×1024 (R1a split lines, raw walk), 1×1024×256 @ 256×512 (R1a residency, helper walk / folded),
+  1×4096×128 @ 128×128 (R1a residency; swiglu: R1e), 1×128×256 @ 256×4096 (R1b-bank; swiglu: split exchange),
+  1×32×1024 @ 1024×2048 (one-sided exchange)] × {silu, gelu, bias+silu, bias+gelu, bias+swiglu}.
+- Golden test progress:
+  - **Target slice**: 132 / 132 supported cells pass (`activation ∈ {silu, gelu}` or bias + swiglu, bf16 A, fp32
+    DEST, bf16 / bfp8 / bfp4 B). The other 48 cells in the slice: 44 xfail on `weight_dtype=float32`
+    (Refinement 2) and 4 are INVALID skips.
+  - **Prior-path slice**: 57 passed, 3 INVALID skips (bias + identity and swiglu without bias, the same axes).
+  - **Translated**: 12 / 12 `test_linear_swiglu` pass, including the six `-bias-` ones.
+  - **Unit**: `test_g1_minimal_matmul{,_plan,_extended}.py` 62 / 62.
+- Device time, guard set (BH 11×10, µs, before → after): R1b-bank 512×5120×8704 174.9 → 174.7. R1a 4096×1536×5120
+  226.6 → 225.9. swiglu FLUX FF1 256×6144×18432 524.7 (HEAD, re-measured) → 517.0. FLUX FF1 2048 1848.0 → 1848.0.
+  Segments 2048×12288×6144 1189.5 → 1190.3. VAE bias 4.9 → 5.0 and 71.9 → 72.8. All are within noise.
+- Issues encountered:
+  - The first cut priced the shrunken `cb_xchg` in the L1 solve. The freed L1 let the solve widen FF1's `block_k`
+    8 → 9 (22 K-blocks, ragged last 3), which measured 524.7 → 542.3 µs (+3.4 %). The solve now prices `cb_xchg` at
+    the whole block: plans are byte-identical and the allocation is still the live set. The freed L1 is recorded
+    headroom for the `block_k` perf work (l1_ledger.md, cb_xchg row).
+  - No kernel bugs; every regime passed on the first build.
+- Tests added: `tests/ttnn/unit_tests/operations/g1_minimal_matmul/test_g1_minimal_matmul_epilogue.py` (7 regime
+  shapes × {silu, gelu, bias, bias+silu, bias+gelu, bias+swiglu, swiglu}, 49 cases; per-column distinct bias so a
+  mis-permuted row cannot pass).
+- Helper bypasses: none new. `SiluExact` / `GeluExact` are kernel-local chain elements on the documented `UnaryOp`
+  extension point, because the chain's `Gelu<>` is the fast approximation and the chain has no SiLU element (op_design.md
+  Raw-API table). Every other step uses the named helper.
+
 ## Phase 0 — Core Implementation
 - **Date**: 2026-11-17
 - **What was done**: Initial implementation via the incremental pipeline (planner → implementer →

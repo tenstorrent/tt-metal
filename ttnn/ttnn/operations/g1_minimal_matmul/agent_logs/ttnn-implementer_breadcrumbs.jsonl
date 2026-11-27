@@ -1,2 +1,3 @@
 {"event":"test_run","status":"pass","test":"tests/ttnn/unit_tests/operations/g1_minimal_matmul/test_g1_minimal_matmul.py","modes":["--dev","prod"],"result":"43 passed","note":"after removing sharded/batched/chunks/addcmul/bias_relu seed code","ts":"2026-11-27T17:51:23+00:00"}
 {"event":"friction","what":"none","ts":"2026-11-27T18:04:09+00:00"}
+{"event":"test_run","refinement":1,"result":"pass","detail":"epilogue matrix 49/49; golden target 132/132 supported pass (44 xfail fp32 weight, 4 INVALID); translated swiglu 12/12; unit 62/62; guard set within noise after keeping cb_xchg priced at whole block (live-row pricing widened FF1 block_k 8->9, +3.4%)","ts":"2026-11-27T18:56:33+00:00"}
