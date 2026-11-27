@@ -642,3 +642,34 @@ BRISC hand-off (NOC1) by port count, M 320: 2 ports 1399.1, 4 1474.6, 8 1527-156
 ports not reading their slots (FLAT_PSEUDO_SEND=0) 1583.1. The BRISC's cost grows with the destinations it serves:
 per unit and destination work on the BRISC (the landed atomics, the per-destination state), delaying its
 latency-critical h-chain loop - not NoC bandwidth, not port capacity. The hand-off stays on the NCRISC.
+
+## NoC microbenchmarks: small writes, many senders (zz_noc_bench/, generic_op, MEASUREMENT ONLY)
+
+noc_bench.py SENDERS RECEIVERS SIZE N [--risc 0|1] [--noc 0|1] [--mode 0|1|2] [--pairs] [--flip] [--vrecv]: senders
+(logical cores from (0,0) row-major) write N packets of SIZE bytes into the receivers' L1 (receiver i % R), then a
+write barrier; zone NOC-W, the slowest sender's cycles a write. One p150b, TT_VISIBLE_DEVICES=0.
+
+One sender, one receiver (cycles a write): <= 1 KB 43.2 with noc_async_write_one_packet, 25.2 stateful (set_state once,
+with_state a write) - the same for 32 B and 1 KB: the RISC's issue, not bytes; 4 KB 68.4, 12 KB 205 (~60 B / cycle,
+a link). A 384 B write: 8.9 B / cycle (15.2 stateful) against ~60 for large writes. (A loop with a division and an
+arg load a write: 57.7.) The NoC estimator's measured Blackhole table agrees (all-to-all, 4 receivers, 256 writes:
+24.5 cycles a write from 64 to 256 B, 29 at 512, 37 at 1 KB).
+
+32 senders (rows 0-2) to 8 receivers, 384 B (cycles a write, total B / cycle):
+
+| receivers | NOC0 | NOC1 |
+|---|---|---|
+| a row (bottom right), BRISC | 70.5 (174) | 202.2 (61) |
+| a row, NCRISC | 70.0 (176) | 202.9 (61) |
+| a row, mirrored placement | 75.9 (162, NCRISC) | 200.1 (61, BRISC) |
+| a column (last column) | 216.7 (57) | 39.1 (314) |
+| 32 disjoint pairs | 56.8 (216) | 64.4 (191) |
+| a row, 4 KB writes | 664.6 (197) | 1786.3 (73) |
+
+The RISC does not matter, the NoC and where the receivers sit do: NOC0 routes X then Y (paths into a column of
+receivers merge onto that column's links), NOC1 Y then X (into a row of receivers: onto the row's links) - merged
+traffic gets ~one link (~60 B / cycle) whatever the packet size, spread traffic several times that. The per-unit
+barrier + landed atomics of the hand-off add ~nothing (70.2 / 217.3). For the hand-off: the down cores and the ports
+(the grid's free cores) are fixed by the plan, and which NoC a writer uses to reach a port decides whether the rows
+merge onto shared links - per (writer, port) pair. Small writes themselves cost ~25-45 cycles of the sender's RISC
+each: fewer, larger writes (or the stateful calls) are the only per-sender lever.
