@@ -103,6 +103,30 @@ MIN_K_BLOCKS = 8
 R1A_INJECTOR_AHEAD = 2
 R1A_PREFETCH_DEPTH = 3
 R1A_PREFETCH_MIN_RATIO = 2.0
+# R1a resident rotating A line (Refinement 6, PERF FOCUS 2: the PDL bilinear-upsample W pass; kernels GM_R1A_A_ROTATE).
+# The weight-resident R1a walk (one K-block per M-block, B delivered once) is outside both the injector prefetch above
+# (it runs ahead inside a block's K-walk) and the split lines (no residency). Its fixed A-line injector read, barriered
+# and multicast every M-block in turn: W pass (32 x 128x256 @ 256x1024 bf8b, A / out in L1, 10x11 cores, 4 M-blocks
+# of 4x8 A tiles) operand delivery alone 9.7 us, 6.1 us with the reads stubbed; the injector's 32 L1-interleaved tile
+# reads took ~0.85 us of RISC issue per round, so issuing M-block s+1's reads ahead on the same RISC measured flat
+# (11.1 -> 12.1 us). True: the reader runs the A row line as a gm_line::Stream with rotating injectors (M-block s from
+# row core s % grid_n, read into a one-block staging buffer, CB_ACT_STAGE, ahead of its turn), so the rounds' reads run
+# on different cores at once. False: the fixed A injector.
+R1A_RESIDENT_ROTATE = False  # parked: measured 13.9 us on the W pass (11.1 base; the grid-wide read burst)
+# R1a resident walk, A read by the injector's writer RISC (Refinement 6, PERF FOCUS 2; kernels GM_R1A_A_WR). The fixed
+# A-line injector's reader read, barriered and multicast each M-block in turn, so a round cost read + multicast. True:
+# on each A-line injector core the writer RISC (BRISC, idle until its first output) reads every M-block of the line's
+# A into the A ring (cb_act_tiles deepened to all of the line's M-blocks: fresh slots, no slot hand-back) and posts a
+# local semaphore per landed M-block; the reader multicasts M-block s once it is posted, so the read of s+1 overlaps
+# the multicast of s. Takes precedence over R1A_RESIDENT_ROTATE. Measured dead ends (W pass, base 11.1 us): every core
+# pushing the A tiles its own L1 bank holds -- multicast into the lines 148 us (~110 concurrent multicasts per row
+# rectangle serialize), unicast to the line injectors 14.1 us.
+R1A_A_WRITER_READS = True
+# ... M-blocks the injector's writer reads ahead of its own output drains (all of them up front held the injector's
+# output behind the whole line's reads: the W pass's write-only floor 7.2 -> 11.9 us).
+R1A_A_WRITER_AHEAD = 2
+# ... the rounds ahead over which a rotating injector spreads its turn's reads (line_stream.hpp issue pacing).
+R1A_RESIDENT_ROTATE_WINDOW = 2
 # R1a split lines (Refinement 16, kernels/line_stream.hpp). The R1a reader ran both lines: per K-block it received
 # (or read + multicast) A, then B, so a core acked B(kb) only after A(kb) landed, and ONE fixed core per line issued
 # every tile read of its line (text encoder / Qwen3.8 M = 512: a B line is 1920 bfp4 tile reads at ~35 RISC cycles
@@ -204,6 +228,9 @@ OUT_SPLIT_NC_PCT = 30
 # ... only when the output is at least this share of the walk's DRAM bytes (output + read_traffic): the split takes
 # NoC0 bandwidth from the walk's own reads.
 OUT_SPLIT_MIN_SHARE = 0.5
+# ... on walks of these operand modes (0 = plain R1 / R1d; 1 = R1a, where the reader serves posts only at its reserves:
+# measured on the W pass 11.1 -> 13.2 us with the fixed A injectors, 11.2 / 11.4 us with R1A_A_WRITER_READS).
+OUT_SPLIT_MODES = (0,)
 # Tail write policy knob (Perf 1 of tournament 2, t2_tail_write_stream; R1b bank-local split, DRAM output, Blackhole).
 # Every core of the bank split writes ONE bank. Under the TAIL_NC_PCT split ~2/3 of a core's tail went out on NoC1 to
 # the bank's NoC1 endpoint, which sits in another grid row than the bank's NoC0 endpoint (the cores' home row): those
@@ -490,6 +517,12 @@ NO_OWN_KB = 0xFFFFFFFF
 # GM_ABLATE_A (the R1b injector's A reads), GM_ABLATE_A_SEND (the R1b multicast payload, 32 B per round),
 # GM_ABLATE_B (the reader's B reads), '+'-separated (a G1_MATMUL_KNOBS value). Empty = production.
 ABLATE_DEFINES = ""
+# Perf tooling (Refinement 6): None, or (grid_b, grid_m, grid_n[, placement]) -- the interleaved split is chosen among
+# the candidates matching it (ignored when none does).
+FORCE_SPLIT = None
+# Interleaved-L1 page walk (Refinement 6, kernels gm_l1::PageWalk): consecutive pages of an interleaved L1 A (the R1
+# family's plain A issue loop) and of an interleaved L1 output (write_row) step the bank instead of resolving each page.
+L1_PAGE_WALK = False  # measured flat on the W pass (11.22 vs 11.21 us): the 110-bank divide is a multiply
 
 
 def _cdiv(a, b):
@@ -582,6 +615,12 @@ class Blocking:
     # R1a split lines (Refinement 16): one K-block staging buffer per operand line stream (CB_ACT_STAGE /
     # CB_WEIGHT_STAGE), priced by the L1 solve. Only a walk solved with it runs the split lines.
     line_staging: bool = False
+    # R1A_RESIDENT_ROTATE (Refinement 6): the weight-resident R1a walk's A row line runs with rotating injectors, each
+    # staging its turn's M-block of A in CB_ACT_STAGE (priced by the solve).
+    act_rotate: bool = False
+    # R1A_A_WRITER_READS (Refinement 6): the A-line injector's writer reads the line's A into a ring of every M-block of
+    # the line (depth_act); its reader only multicasts.
+    act_writer_reads: bool = False
 
     @property
     def use_partials(self):
@@ -1024,6 +1063,34 @@ def r1a_prefetch(geom: Geometry, grid: GridChoice, blk: "Blocking"):
     )
 
 
+def r1a_rotate_shape(geom: Geometry, grid: GridChoice, blk: "Blocking"):
+    """R1A_RESIDENT_ROTATE: a weight-resident R1a walk of more than one M-block (one K-block, one batch per block)."""
+    return (
+        R1A_RESIDENT_ROTATE
+        and operand_mode(geom, grid, blk) == 1
+        and blk.weight_resident
+        and blk.num_k_blocks == 1
+        and blk.block_batches == 1
+        and not blk.line_staging
+        and _cdiv(grid.core_m_tiles, blk.block_m_tiles) > 1
+    )
+
+
+def r1a_writer_reads_shape(geom: Geometry, grid: GridChoice, blk: "Blocking"):
+    """R1A_A_WRITER_READS: the weight-resident R1a walk of a plain (untransposed, unshared, single-B) A."""
+    return (
+        R1A_A_WRITER_READS
+        and r1a_rotate_shape(geom, grid, blk)
+        and not (geom.a_transposed or geom.shared_a)
+        and geom.tensor_batches == 1
+    )
+
+
+def act_stage_bytes(geom: Geometry, blk: "Blocking"):
+    """The rotating A line's staging buffer: one A K-block."""
+    return blk.block_m_tiles * blk.block_k_tiles * geom.a_tile_bytes
+
+
 def staging_bytes(geom: Geometry, blk: "Blocking"):
     """The split lines' staging buffers: one K-block of each operand."""
     return blk.block_k_tiles * (blk.block_m_tiles * geom.a_tile_bytes + blk.block_n_tiles * geom.b_tile_bytes)
@@ -1184,6 +1251,11 @@ def choose_split(geom: Geometry, gx: int, gy: int, budget: int):
     best cost. Legacy: among the factorizations whose W is within (1 + GRID_W_SLACK) of the best W, the
     lexicographic min of (aggregate read traffic incl. block re-reads, W, used cores)."""
     candidates = grid_candidates(geom, gx, gy)
+    if FORCE_SPLIT is not None:  # perf tooling: only the named factorization (and placement, when given)
+        forced = [
+            g for g in candidates if (g.grid_b, g.grid_m, g.grid_n, g.placement)[: len(FORCE_SPLIT)] == FORCE_SPLIT
+        ]
+        candidates = forced or candidates
     if SPLIT_COST_MODEL:
         floor = geom.tensor_k_tiles * FPU_CYCLES_PER_TILE_K * geom.fidelity_phases
         best_key, best = None, None
@@ -1424,18 +1496,56 @@ def choose_blocking(geom: Geometry, grid: GridChoice, budget: int) -> Blocking:
             deeper = replace(deeper, block_k_tiles=bk, num_k_blocks=nkb, last_block_k_tiles=last)
             if r1a_prefetch(geom, grid, deeper):
                 blk = deeper
+    # R1A_A_WRITER_READS: the A ring deepens to every M-block of the line (fresh slots), when that fits.
+    nb_m = _cdiv(grid.core_m_tiles, blk.block_m_tiles)
+    if r1a_writer_reads_shape(geom, grid, blk) and (
+        _footprint(
+            geom,
+            blk.block_m_tiles,
+            blk.block_n_tiles,
+            blk.block_k_tiles,
+            blk.use_partials,
+            depth_weight=blk.depth_weight,
+            depth_act=max(nb_m, blk.depth_act),
+        )
+        <= budget
+    ):
+        blk = replace(blk, act_writer_reads=True, depth_act=max(nb_m, blk.depth_act))
+    # R1A_RESIDENT_ROTATE: the rotating A line's staging buffer, when it fits beside the walk's CBs.
+    if (
+        not blk.act_writer_reads
+        and r1a_rotate_shape(geom, grid, blk)
+        and (
+            _footprint(
+                geom,
+                blk.block_m_tiles,
+                blk.block_n_tiles,
+                blk.block_k_tiles,
+                blk.use_partials,
+                depth_weight=blk.depth_weight,
+                depth_act=blk.depth_act,
+            )
+            + act_stage_bytes(geom, blk)
+            <= budget
+        )
+    ):
+        blk = replace(blk, act_rotate=True)
     # Write batching: grows only the output CB term of F (DEPTH_OUT * batch row groups).
     groups = blk.block_m_tiles // blk.sb_h
     row_group_bytes = blk.sb_h * blk.block_n_tiles * geom.o_tile_bytes
-    base = _footprint(
-        geom,
-        blk.block_m_tiles,
-        blk.block_n_tiles,
-        blk.block_k_tiles,
-        blk.use_partials,
-        depth_weight=blk.depth_weight,
-        depth_act=blk.depth_act,
-    ) + (staging_bytes(geom, blk) if blk.line_staging else 0)
+    base = (
+        _footprint(
+            geom,
+            blk.block_m_tiles,
+            blk.block_n_tiles,
+            blk.block_k_tiles,
+            blk.use_partials,
+            depth_weight=blk.depth_weight,
+            depth_act=blk.depth_act,
+        )
+        + (staging_bytes(geom, blk) if blk.line_staging else 0)
+        + (act_stage_bytes(geom, blk) if blk.act_rotate else 0)
+    )
     for batch in sorted((d for d in _divisors(groups) if d <= OUT_WRITE_BATCH_ROW_GROUPS), reverse=True):
         if base + DEPTH_OUT * (batch - 1) * row_group_bytes <= budget:
             return replace(blk, write_batch=batch)
@@ -1623,13 +1733,15 @@ def _writer_ct(
     ds_act_role=_DS_WRITER_ACT_ABSENT,
     act_stream_a=None,
     act_mode=2,
+    a_accessor=None,
 ):
     """`ds_act_role`: the R4 A-round role (CT [8, 16)). `act_stream_a`: A, when this writer runs R1b's A
     stream (CT 8 = `act_mode` 2) or R1a's A row line (3, split lines); A's accessor follows the output's."""
     role = list(ds_act_role)
     if act_stream_a is not None:
         role = [act_mode, 1, CB_ACT_TILES, blk.block_k_tiles, blk.num_k_blocks, 1, geom.a_tile_bytes, blk.depth_act]
-    a_t = act_stream_a if act_stream_a is not None else out  # stand-in accessor (never dereferenced)
+    # A's accessor: R1b / split lines, or R1A_A_WRITER_READS (`a_accessor`); else the output's as a stand-in.
+    a_t = act_stream_a if act_stream_a is not None else (a_accessor if a_accessor is not None else out)
     return [
         cb_out,
         blk.block_batches,
@@ -1760,6 +1872,9 @@ def _create_interleaved_program_descriptor(a, b, out, compute_config, transpose_
         # The line streams' staging buffers (one K-block each; raw scratch of the writer / the reader).
         cbs.append(_cb(CB_ACT_STAGE, a.dtype, geom.a_tile_bytes, blk.block_m_tiles * blk.block_k_tiles, core_ranges))
         cbs.append(_cb(CB_WEIGHT_STAGE, b.dtype, geom.b_tile_bytes, blk.block_k_tiles * blk.block_n_tiles, core_ranges))
+    if blk.act_rotate:
+        # R1A_RESIDENT_ROTATE: the rotating A line's staging buffer (one A K-block; raw scratch of the reader).
+        cbs.append(_cb(CB_ACT_STAGE, a.dtype, geom.a_tile_bytes, blk.block_m_tiles * blk.block_k_tiles, core_ranges))
     act_offset, weight_offset = injector_offsets(grid)
     writer_ct = _writer_ct(
         CB_OUTPUT_TILES,
@@ -1769,6 +1884,7 @@ def _create_interleaved_program_descriptor(a, b, out, compute_config, transpose_
         out_in_place=False,
         act_stream_a=a if (act_stream or split) else None,
         act_mode=3 if split else 2,
+        a_accessor=a if blk.act_writer_reads else None,
     )
     compute_ct = _compute_ct(CB_OUTPUT_TILES, blk)
 
@@ -1796,7 +1912,10 @@ def _create_interleaved_program_descriptor(a, b, out, compute_config, transpose_
             nb_m = _cdiv(grid.core_m_tiles, blk.block_m_tiles)
             nb_n = _cdiv(grid.core_n_tiles, blk.block_n_tiles)
             reader_roles[(core.x, core.y)] = (
-                (int(j == (act_offset + i) % grid.grid_n), int(i == (weight_offset + j) % grid.grid_m))
+                (
+                    int(j == (act_offset + i) % grid.grid_n and not blk.act_rotate),
+                    int(i == (weight_offset + j) % grid.grid_m),
+                )
                 if operand_mcast and not split
                 else (0, 0)
             )
@@ -1823,6 +1942,8 @@ def _create_interleaved_program_descriptor(a, b, out, compute_config, transpose_
         if tail_pol is not None:  # GM_TAIL_POLICY: right after the output region on both RISCs
             wrt += list(tail_pol[(core.x, core.y)])
             reader_args[(core.x, core.y)] += list(tail_pol[(core.x, core.y)])
+        if blk.act_writer_reads:  # R1A_A_WRITER_READS: A, Kt, and whether this core is its line's A injector
+            wrt += [a_addr, geom.tensor_k_tiles, reader_roles[(core.x, core.y)][0]]
         writer_rt[core.x][core.y] = wrt
         compute_rt[core.x][core.y] = [nb_b * nb_m * nb_n, NO_OWN_KB, nb_n]
 
@@ -1894,8 +2015,19 @@ def _create_interleaved_program_descriptor(a, b, out, compute_config, transpose_
         _attach_r1_b_mcast(descriptor, readers, device)
     else:
         _attach_operand_channels(
-            descriptor, readers, grid, core_ranges, device, operand_mcast, act_offset, weight_offset
+            descriptor, readers, grid, core_ranges, device, operand_mcast, act_offset, weight_offset, blk.act_rotate
         )
+        if blk.act_writer_reads:
+            _attach_act_writer_reads(descriptor, readers, writer, blk, geom, core_ranges)
+        if blk.act_rotate:
+            for k in readers:
+                k.defines = list(k.defines) + [
+                    ("GM_R1A_A_ROTATE", "1"),
+                    ("GM_R1A_DEPTH", str(blk.depth_act)),
+                    ("GM_LINE_STAGE_CB", str(CB_ACT_STAGE)),
+                    ("GM_LINE_WINDOW", str(R1A_RESIDENT_ROTATE_WINDOW)),
+                    ("GM_LINE_STARTUP", str(R1A_LINE_STARTUP_SHARE)),
+                ]
     if r1_a_inflight(geom, grid, blk):
         for k in readers:
             k.defines = list(k.defines) + [("GM_A_INFLIGHT", str(r1_a_inflight(geom, grid, blk)))]
@@ -1943,6 +2075,16 @@ def _create_interleaved_program_descriptor(a, b, out, compute_config, transpose_
         defs = [("GM_R1A_AHEAD", str(R1A_INJECTOR_AHEAD)), ("GM_R1A_DEPTH", str(min(blk.depth_act, blk.depth_weight)))]
         for k in readers:
             k.defines = list(k.defines) + defs
+    # L1_PAGE_WALK (Refinement 6): interleaved-L1 A reads / output writes step the bank instead of resolving every page.
+    if L1_PAGE_WALK:
+        l1_interleaved = lambda t: t.memory_config().buffer_type == ttnn.BufferType.L1 and (
+            t.memory_config().memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
+        )
+        walk_defs = ([("GM_A_L1_WALK", "1")] if l1_interleaved(a) and not geom.a_transposed else []) + (
+            [("GM_OUT_L1_WALK", "1")] if l1_interleaved(out) else []
+        )
+        for k in (*readers, writer):
+            k.defines = list(k.defines) + walk_defs
     for k in (*readers, writer, compute):
         k.defines = list(k.defines) + [
             ((d + ":1").split(":")[0], (d + ":1").split(":")[1]) for d in ABLATE_DEFINES.split("+") if d
@@ -2006,7 +2148,11 @@ def out_split_all(geom: Geometry, grid: GridChoice, blk: "Blocking", out):
         return False
     if mc.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:
         return False
-    if operand_mode(geom, grid, blk) != 0 or r1_b_mcast(geom, grid, blk) or r1a_split(geom, grid, blk):
+    if (
+        operand_mode(geom, grid, blk) not in OUT_SPLIT_MODES
+        or r1_b_mcast(geom, grid, blk)
+        or r1a_split(geom, grid, blk)
+    ):
         return False
     out_bytes = geom.tensor_batches * geom.tensor_m_tiles * geom.out_n_tiles * geom.o_tile_bytes
     return out_bytes >= OUT_SPLIT_MIN_SHARE * (out_bytes + read_traffic(geom, grid, blk))
@@ -2102,6 +2248,23 @@ def _attach_split_lines(descriptor, readers, writer, grid, core_ranges, device):
     mc_weight.attach(descriptor, "weight", readers, mc_act.next_semaphore_id())
 
 
+def _attach_act_writer_reads(descriptor, readers, writer, blk, geom, core_ranges):
+    """R1A_A_WRITER_READS: the local M-block post semaphore (writer -> reader, every core) and the kernel defines."""
+    sems = list(descriptor.semaphores)
+    sem = max([sm.id for sm in sems], default=-1) + 1
+    sems.append(ttnn.SemaphoreDescriptor(id=sem, core_ranges=core_ranges, initial_value=0))
+    descriptor.semaphores = sems
+    for k in readers:
+        k.defines = list(k.defines) + [("GM_R1A_A_WR", "1"), ("GM_A_WR_SEM", str(sem))]
+    writer.defines = list(writer.defines) + [
+        ("GM_R1A_A_WR", "1"),
+        ("GM_A_WR_SEM", str(sem)),
+        ("GM_A_WR_BLOCK_K", str(blk.block_k_tiles)),
+        ("GM_A_WR_TILE_BYTES", str(geom.a_tile_bytes)),
+        ("GM_A_WR_AHEAD", str(R1A_A_WRITER_AHEAD)),
+    ]
+
+
 def _attach_r1_b_mcast(descriptor, readers, device):
     """R1_B_MCAST: one handshake-free weight channel per B group (its reader kernel's cores, a rectangle) from its
     R1_B_INJECTOR-th core; a single-core group reads its own B (channel absent). The act channel is absent."""
@@ -2126,14 +2289,15 @@ def _attach_r1_b_mcast(descriptor, readers, device):
 
 
 def _attach_operand_channels(
-    descriptor, readers, grid, core_ranges, device, operand_mcast, act_offset=0, weight_offset=0
+    descriptor, readers, grid, core_ranges, device, operand_mcast, act_offset=0, weight_offset=0, act_rotate=False
 ):
     """R1a: two line channels on the split rectangle at disjoint semaphore ids -- `act` along the lines
     of cores sharing a row region (logical i), `weight` along those sharing a column region (logical
     j). Groups are enumerated in line order and a line's cores in logical order, so the `Staggered`
     fixed sender (offset + group index, wrapped) is exactly the injector `injector_offsets` picked.
     Under "rect" (x = j, y = i) act lines are physical rows; under "rect_t" (x = i, y = j) columns.
-    Plain R1: both channels attach as absent."""
+    Plain R1: both channels attach as absent. `act_rotate` (R1A_RESIDENT_ROTATE): the `act` lines rotate their
+    senders over the whole line (round r from its core r % length, in line order)."""
     if not operand_mcast:
         for reader in readers:
             ttnn.attach_absent_mcast(reader, "act")
@@ -2143,7 +2307,11 @@ def _attach_operand_channels(
     act_order, weight_order = (row_major, col_major) if grid.placement == "rect" else (col_major, row_major)
     config = ttnn.McastConfig(handshake=True)
     staggered = ttnn.McastSenderPlacement.Staggered
-    act_sender = ttnn.McastFixedSenderConfig(sender_index=act_offset, placement=staggered)
+    act_sender = (
+        ttnn.McastRotatingSenderConfig()
+        if act_rotate
+        else ttnn.McastFixedSenderConfig(sender_index=act_offset, placement=staggered)
+    )
     weight_sender = ttnn.McastFixedSenderConfig(sender_index=weight_offset, placement=staggered)
     mc_act = ttnn.Mcast(device, config, core_ranges, grid.grid_n, act_sender, act_order)
     mc_weight = ttnn.Mcast(device, config, core_ranges, grid.grid_m, weight_sender, weight_order)

@@ -87,6 +87,16 @@
 #define GM_LINE_STARTUP 1
 #endif
 
+// R1a resident walk, A read here for the line injector (Refinement 6, host R1A_A_WRITER_READS; the reader's
+// GM_R1A_A_WR): on an A-line injector core this RISC reads every M-block of the line's A (rows row0 .., all K,
+// GM_A_WR_BLOCK_K tiles a row; A's accessor follows the output's in the CT args) into the A ring slot of that M-block
+// (cb_act_tiles holds all of them), M-block after M-block, and posts local semaphore GM_A_WR_SEM = M-blocks landed; the
+// reader multicasts slot s once s is posted, so the read of s+1 overlaps the multicast of s. Then it drains the output
+// as usual. RT (after the tail policy): A's address, Kt, and whether this core is its line's injector.
+#ifndef GM_R1A_A_WR
+#define GM_R1A_A_WR 0
+#endif
+
 namespace {
 // Valid extent of a block starting at `start` inside a region of `valid` tiles (0 when the block lies
 // wholly in the padded tail of a ragged edge region: the grid-uniform R1a walk visits such blocks).
@@ -334,6 +344,45 @@ void kernel_main() {
 #endif
 #endif
 
+#if GM_R1A_A_WR != 0
+    // The line's A M-blocks, read GM_A_WR_AHEAD M-blocks ahead of this core's output drains (the injector's own output
+    // is not held behind the whole line's reads): before draining M-block mb, M-blocks [.., mb + GM_A_WR_AHEAD] landed.
+    const uint32_t wr_a_addr = get_arg_val<uint32_t>(arg++);
+    const uint32_t wr_k_tiles = get_arg_val<uint32_t>(arg++);
+    const bool wr_injector = get_arg_val<uint32_t>(arg++) != 0;
+    constexpr uint32_t wr_block_k = GM_A_WR_BLOCK_K;
+    constexpr uint32_t wr_tile_bytes = GM_A_WR_TILE_BYTES;
+    constexpr uint32_t wr_block_bytes = block_m_tiles * wr_block_k * wr_tile_bytes;
+    static_assert(block_batches == 1 && !out_in_place && act_mode == 0 && GM_A_WR_AHEAD >= 1);
+    const auto wr_acc = TensorAccessor(a_args, wr_a_addr, a_page_bytes);
+    const uint32_t wr_ring = get_write_ptr(cb_act_tiles);  // (this RISC never moves its copy of the pointer)
+    volatile tt_l1_ptr uint32_t* wr_posted = tail_split::word(get_semaphore(GM_A_WR_SEM));
+    uint32_t wr_read = 0;  // M-blocks read and posted
+    auto wr_read_through = [&](uint32_t end) {
+        if (!wr_injector) {
+            return;
+        }
+        end = end < nb_b * nb_m ? end : nb_b * nb_m;
+        for (; wr_read < end; ++wr_read) {
+            MaybeDeviceZoneScope("wr_a_read");
+            const uint32_t blk_r0 = (wr_read % nb_m) * block_m_tiles;
+            const uint32_t blk_rows = block_extent(rows_valid, blk_r0, block_m_tiles);
+            for (uint32_t r = 0; r < blk_rows; ++r) {
+                const uint32_t page = (row0 + blk_r0 + r) * wr_k_tiles;
+                uint32_t l1 = wr_ring + wr_read * wr_block_bytes + r * wr_block_k * wr_tile_bytes;
+                for (uint32_t k = 0; k < wr_k_tiles; ++k) {
+#ifndef GM_ABLATE_A_RD
+                    noc_async_read(wr_acc.get_noc_addr(page + k), l1, wr_tile_bytes);
+#endif
+                    l1 += wr_tile_bytes;
+                }
+            }
+            noc_async_read_barrier();
+            *wr_posted = wr_read + 1;
+        }
+    };
+#endif
+
     for (uint32_t bb = 0; bb < nb_b; ++bb) {
         const uint32_t blk_b0 = bb * block_batches;
         const uint32_t blk_b_valid =
@@ -341,6 +390,9 @@ void kernel_main() {
         for (uint32_t mb = 0; mb < nb_m; ++mb) {
             const uint32_t blk_r0 = mb * block_m_tiles;
             const uint32_t blk_rows = block_extent(rows_valid, blk_r0, block_m_tiles);
+#if GM_R1A_A_WR != 0
+            wr_read_through(bb * nb_m + mb + 1 + GM_A_WR_AHEAD);
+#endif
             if constexpr (ds_act) {
                 // This block row's K-walk of A (R4: nb_b = nb_n = block_batches = 1).
                 for (uint32_t kb = 0; kb < num_k_blocks; ++kb) {
@@ -522,7 +574,12 @@ void kernel_main() {
                             tail_split::post(tail_mbox, tail_post, get_read_ptr(cb_output_tiles), tail_seq);
                         }
 #endif
+#ifdef GM_ABLATE_WR
+                        // Perf tooling (host ABLATE_DEFINES): the output writes are stubbed (wait / pop only).
+                        if (false) {
+#else
                         if (!out_in_place && batch_valid) {
+#endif
                             MaybeDeviceZoneScope("wr_write");
                             const uint32_t l1_base = get_read_ptr(cb_output_tiles);
                             for (uint32_t r = 0; r < batch_rows; ++r) {

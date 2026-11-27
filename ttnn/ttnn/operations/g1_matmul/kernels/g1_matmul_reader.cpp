@@ -136,6 +136,28 @@
 #ifndef GM_R1A_DEPTH
 #define GM_R1A_DEPTH 2
 #endif
+// R1a resident rotating A line (Refinement 6, host R1A_RESIDENT_ROTATE; PERF FOCUS 2, the PDL W pass): on the
+// weight-resident R1a walk (one A K-block per M-block, B delivered once) the A row line runs here as a gm_line::Stream
+// with ROTATING injectors -- M-block s's A is read into this core's staging buffer (GM_LINE_STAGE_CB) and multicast
+// by row core s % line length -- so the rounds' reads run on different cores at once instead of one fixed injector
+// reading, barriering and multicasting every M-block in turn (its tile-read issue alone ~0.85 us per 32-tile round,
+// serial with the multicast). B keeps its one fixed-injector delivery. 0 = the fixed A injector.
+#ifndef GM_R1A_A_ROTATE
+#define GM_R1A_A_ROTATE 0
+#endif
+// R1a resident walk, A read by the injector's WRITER RISC (Refinement 6, host R1A_A_WRITER_READS; PERF FOCUS 2, the PDL
+// W pass). The fixed A-line injector read (NoC issue ~0.85 us for the W pass's 32 L1-interleaved tiles), barriered and
+// multicast each M-block in turn on this one RISC, so a round cost read + multicast (operand delivery alone 9.7 us of
+// an 11.1 us op; 6.1 us with the reads stubbed). Under GM_R1A_A_WR the injector's BRISC (idle until its first output)
+// reads every M-block of the line into the A ring (cb_act_tiles holds all nb_m M-blocks: every slot is
+// fresh) and posts local semaphore GM_A_WR_SEM = M-blocks landed; this RISC waits for M-block s's post, then runs the
+// unchanged R1a multicast of slot s -- the read of s+1 overlaps the multicast of s. Measured dead ends on the same
+// walk: the reads one M-block ahead on this RISC (flat: the issue still serializes with the send), rotating injectors
+// (13.9 us: a grid-wide L1-interleaved read burst), every core pushing its own L1 bank's A tiles (multicast straight
+// into the lines: 148 us, ~110 concurrent multicasts per row serialize; unicast to the injectors: 14.1 us).
+#ifndef GM_R1A_A_WR
+#define GM_R1A_A_WR 0
+#endif
 // R1a split lines (Refinement 16, host R1A_SPLIT_LINES; line_stream.hpp): the A row lines run on the writer RISC
 // (it produces cb_act_tiles), this reader runs only the B column line, with rotating injectors (round r of a column
 // is read + multicast by its core r % grid_m). 0 = both lines here, one fixed injector per line.
@@ -401,7 +423,10 @@ void kernel_main() {
         "the head ramp runs on the R1 / R1a K-walk only");
     // R1: every core reads both operands. R1a: only the line injectors read from DRAM. R1b: B only (A is
     // produced into cb_act_tiles by the writer).
-    constexpr bool reads_act = !act_on_writer && !r1a_split && (!operand_mcast || a_sends);
+    constexpr bool a_rotate = GM_R1A_A_ROTATE != 0;  // the rotating A line (resident R1a walk)
+    constexpr bool a_wr = GM_R1A_A_WR != 0;          // the injector's A is read by its writer RISC (resident R1a walk)
+    constexpr bool reads_act = !act_on_writer && !r1a_split && !a_rotate && !a_wr && (!operand_mcast || a_sends);
+    constexpr bool a_wr_injector = a_wr && a_sends;  // waits for its writer's M-block posts, then multicasts
     constexpr bool reads_weight = !r1a_split && (!operand_mcast || b_sends);
     constexpr bool r1a_prefetch = GM_R1A_AHEAD > 1;
 #ifdef GM_ABLATE_DM
@@ -410,6 +435,14 @@ void kernel_main() {
     constexpr bool gm_ablate_dm = false;
 #endif
     constexpr uint32_t r1a_depth = GM_R1A_DEPTH;
+    static_assert(
+        !a_rotate || (operand_mcast && !r1a_split && !r1a_prefetch && weight_resident && !gm_ks::ramp &&
+                      num_k_blocks == 1 && block_batches == 1 && !a_sends),
+        "the rotating A line runs on the weight-resident R1a walk only (no fixed A injector)");
+    static_assert(
+        !a_wr || (operand_mcast && !r1a_split && !r1a_prefetch && !a_rotate && weight_resident && !gm_ks::ramp &&
+                  num_k_blocks == 1 && block_batches == 1 && !gm_op::a_t && !gm_op::a_shared),
+        "the writer-read A line runs on the weight-resident R1a walk of a plain (untransposed, unshared) A only");
     static_assert(
         !r1a_prefetch || (GM_R1A_AHEAD == 2 && r1a_depth >= 3 && operand_mcast && !gm_ks::ramp && !weight_resident &&
                           !act_resident && block_batches == 1),
@@ -594,7 +627,7 @@ void kernel_main() {
     const auto b_acc = TensorAccessor(b_args, b_addr, b_page_bytes);
 
     Noc noc;
-    [[maybe_unused]] auto act_pipe = make_line_pipe < a_sends, operand_mcast && !r1a_split > (mc_act, noc);
+    [[maybe_unused]] auto act_pipe = make_line_pipe < a_sends, operand_mcast && !r1a_split && !a_rotate > (mc_act, noc);
     [[maybe_unused]] auto weight_pipe = make_line_pipe < b_sends, operand_mcast && !r1a_split > (mc_weight, noc);
 
     // A broadcast faces (std::nullopt where this core has no such role): R4's rotating A rounds (when
@@ -651,10 +684,19 @@ void kernel_main() {
                     }
                 } else if constexpr (GM_A_INFLIGHT == 0 && GM_A_STAGGER == 0) {
                     // (the plain issue loop: every regime but the tall M-only split)
+#if GM_A_L1_WALK != 0
+                    gm_l1::PageWalk w(page, a_acc.bank_base_address, a_acc.get_aligned_page_size());
+                    for (uint32_t k = 0; k < k_valid; ++k) {
+                        noc_async_read(w.noc_addr(), l1, a_tile_bytes);
+                        w.next();
+                        l1 += a_tile_bytes;
+                    }
+#else
                     for (uint32_t k = 0; k < k_valid; ++k) {
                         noc_async_read(a_acc.get_noc_addr(page + k), l1, a_tile_bytes);
                         l1 += a_tile_bytes;
                     }
+#endif
                 } else {
                     // GM_A_STAGGER: row r's K tiles go out starting at k = (row) % k_valid (wrapping), so rows --
                     // and the cores of an M split -- start on different DRAM banks, not all on K tile 0's.
@@ -838,6 +880,38 @@ void kernel_main() {
         r1a_split ? nb_m * nb_n * KS::n : 0,
         r1a_split ? gm_line::first_turn<b_line_span>(mc_weight) : b_line_span,
         r1a_split ? get_write_ptr(GM_LINE_STAGE_CB) : 0);
+
+    // The rotating A row line (GM_R1A_A_ROTATE): round s = A M-block s of the walk (nb_n == 1, one K-block, one batch
+    // per block). Its read: K tiles [k_lo, k_hi) of the M-block's rows into the slot-shaped staging buffer at `l1`.
+    constexpr uint32_t a_line_span = a_rotate ? mc_act.num_senders : 1;
+    [[maybe_unused]] auto a_line_read = [&](uint32_t s, uint32_t l1, uint32_t k_lo, uint32_t k_hi) {
+        const uint32_t s_bb = s / nb_m;
+        const uint32_t s_r0 = (s % nb_m) * block_m_tiles;
+        const uint32_t kv = KS::kv(0);
+        if (k_lo >= kv || s_bb * block_batches >= batches_valid) {
+            return;
+        }
+        read_act(
+            l1 + k_lo * a_tile_bytes,
+            gm_op::a_row(b0 + s_bb * block_batches, row0 + s_r0, tensor_m_tiles),
+            KS::k0(0) + k_lo,
+            block_extent(rows_valid, s_r0, block_m_tiles),
+            (k_hi < kv ? k_hi : kv) - k_lo);
+    };
+    using ALine = gm_line::Stream<
+        cb_act_tiles,
+        act_block_tiles,
+        act_block_bytes,
+        r1a_depth,
+        a_line_span,
+        1,
+        block_k_tiles,
+        GM_LINE_WINDOW,
+        GM_LINE_STARTUP>;
+    [[maybe_unused]] ALine a_line(
+        a_rotate ? nb_b * nb_m : 0,
+        a_rotate ? gm_line::first_turn<a_line_span>(mc_act) : a_line_span,
+        a_rotate ? get_write_ptr(GM_LINE_STAGE_CB) : 0);
 
     for (uint32_t bb = 0; bb < nb_b; ++bb) {
         const uint32_t blk_b0 = bb * block_batches;
@@ -1084,7 +1158,7 @@ void kernel_main() {
                                 }
                             } else {
                                 MaybeDeviceZoneScope("rd_reserve");
-                                if (load_act) {
+                                if (load_act && !a_rotate) {  // (the rotating A line reserves its own slots)
                                     reserve_serving(cb_act_tiles, act_block_tiles);
                                 }
                                 if (load_weight) {
@@ -1097,6 +1171,27 @@ void kernel_main() {
                                 if constexpr (a_sends || b_sends) {
                                     MaybeDeviceZoneScope("rd_barrier");
                                     dataflow_kernel_lib::async_read_barrier_with_trid(noc, r1a_seq % 2 + 1);
+                                }
+                            } else if constexpr (a_rotate) {
+                                // B's one read (injector) goes out under its own id before the A round, which it does
+                                // not depend on; the A round (rotating line) reserves, delivers and pushes the slot.
+                                if constexpr (b_sends && !gm_ablate_dm) {
+                                    if (load_weight && batch_valid) {
+                                        MaybeDeviceZoneScope("rd_issue");
+                                        dataflow_kernel_lib::set_read_trid(noc, 3);
+                                        read_weight(weight_l1, b_base, k0, k_valid, blk_cols);
+                                        dataflow_kernel_lib::set_read_trid(noc, 0);
+                                    }
+                                }
+                                {
+                                    MaybeDeviceZoneScope("rd_mcast_a");
+                                    a_line.round(noc, a_sender, a_receiver, a_line_read, act_block_bytes);
+                                }
+                                if constexpr (b_sends && !gm_ablate_dm) {
+                                    if (load_weight) {
+                                        MaybeDeviceZoneScope("rd_barrier");
+                                        dataflow_kernel_lib::async_read_barrier_with_trid(noc, 3);
+                                    }
                                 }
                             }
 #ifndef GM_ABLATE_DM
@@ -1169,11 +1264,20 @@ void kernel_main() {
                             // GM_ABLATE_DM (perf tooling): the operand reads and line deliveries are stubbed
                             // (reserve / push only), so the walk times compute + the output stream alone.
                             if constexpr (operand_mcast && !gm_ablate_dm) {
-                                if (load_act) {
+#if GM_R1A_A_WR != 0
+                                if (a_wr_injector && load_act) {
+                                    // M-block r1a_seq landed in its slot (the writer's post counts M-blocks).
+                                    MaybeDeviceZoneScope("rd_a_wr_wait");
+                                    noc_semaphore_wait_min(
+                                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(GM_A_WR_SEM)),
+                                        r1a_seq + 1);
+                                }
+#endif
+                                if (load_act && !a_rotate) {
                                     MaybeDeviceZoneScope("rd_mcast_a");
                                     // A's slot goes whole (its rows are block_k apart); B's valid rows of a head ramp
                                     // delivery are a prefix of its slot, so only they go on the wire.
-                                    line_deliver<operand_mcast, a_sends>(
+                                    line_deliver<operand_mcast && !a_rotate, a_sends>(
                                         act_pipe, act_l1, act_block_tiles * a_tile_bytes);
                                 }
                                 if (load_weight) {
@@ -1184,7 +1288,7 @@ void kernel_main() {
                                         (gm_ks::ramp ? k_valid * block_n_tiles : weight_block_tiles) * b_tile_bytes);
                                 }
                             }
-                            if (load_act) {
+                            if (load_act && !a_rotate) {
                                 cb_push_back(cb_act_tiles, act_block_tiles);
                             }
                             if (load_weight) {

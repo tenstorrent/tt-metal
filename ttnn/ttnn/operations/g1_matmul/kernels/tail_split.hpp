@@ -144,6 +144,43 @@ FORCE_INLINE uint32_t read(uint32_t addr) {
 }
 }  // namespace tail_split
 
+// Refinement 6 (PERF FOCUS 2, the PDL W pass): consecutive pages of an interleaved L1 tensor without a per-page bank
+// division. The interleaved accessor computes page / NUM_L1_BANKS for every page; with a bank count that is not a
+// power of two (Blackhole: 110) that is a software divide, ~36 RISC cycles of issue per tile on the W pass's A line
+// reads and output writes. The walker divides once and then steps the bank (wrapping onto the next bank row), giving
+// exactly the accessor's address: bank_base + (page / banks) * aligned_page + bank offset, at bank page % banks.
+// Host defines: GM_A_L1_WALK (A interleaved in L1: the reader's plain A issue loop), GM_OUT_L1_WALK (output
+// interleaved in L1: write_row). 0 = the accessor per page.
+#ifndef GM_A_L1_WALK
+#define GM_A_L1_WALK 0
+#endif
+#ifndef GM_OUT_L1_WALK
+#define GM_OUT_L1_WALK 0
+#endif
+namespace gm_l1 {
+struct PageWalk {
+    uint32_t bank;
+    uint32_t base;  // the bank-relative address of the current page (bank offset not yet added)
+    uint32_t page_bytes;
+    FORCE_INLINE PageWalk(uint32_t page, uint32_t base_addr, uint32_t aligned_page_bytes) :
+        page_bytes(aligned_page_bytes) {
+        const uint32_t row = page / NUM_L1_BANKS;
+        bank = page - row * NUM_L1_BANKS;
+        base = base_addr + row * aligned_page_bytes;
+    }
+    FORCE_INLINE uint64_t noc_addr(uint8_t noc = noc_index) const {
+        return noc_address_backend::bank_address<false>(
+            bank, base + interleaved_addr_gen::get_bank_offset<false>(bank), noc);
+    }
+    FORCE_INLINE void next() {
+        if (++bank == NUM_L1_BANKS) {
+            bank = 0;
+            base += page_bytes;
+        }
+    }
+};
+}  // namespace gm_l1
+
 namespace out_rows {
 // Write `cols` consecutive block tiles of output tile row `trow` (batch * tensor_m_tiles + row), block column 0 at
 // output column `col`, from L1 tiles packed `tile_bytes` apart at `l1`, through the output's TensorAccessor `acc`
@@ -162,6 +199,20 @@ FORCE_INLINE void write_row(
     Owns owns,
     uint32_t stride = 1) {
     const uint32_t page = trow * row_tiles + col;
+#if GM_OUT_L1_WALK != 0
+    if (stride == 1) {
+        // (an interleaved L1 output: the accessor's addresses, one bank division per row)
+        gm_l1::PageWalk w(page, acc.bank_base_address, acc.get_aligned_page_size());
+        for (uint32_t n = 0; n < cols; ++n) {
+            if (owns(n)) {
+                noc_async_write(l1, w.noc_addr(), tile_bytes);
+            }
+            w.next();
+            l1 += tile_bytes;
+        }
+        return;
+    }
+#endif
     for (uint32_t n = 0; n < cols; ++n) {
         if (owns(n)) {
             noc_async_write(l1, acc.get_noc_addr(page + n * stride), tile_bytes);
