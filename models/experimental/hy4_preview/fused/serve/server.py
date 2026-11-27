@@ -263,10 +263,15 @@ class Server:
                     kw["probe_every"] = int(q["spin_probe_every"])
                 if "spin_at_once_ms" in q:
                     kw["at_once_s"] = float(q["spin_at_once_ms"]) / 1e3
+                if "spin_track" in q:  # (the spin follows the pass: SpinWait(track=True, aim_s=))
+                    kw["track"] = q["spin_track"] not in ("0", "false", "")
+                if "spin_aim_ms" in q:
+                    kw["aim_s"] = float(q["spin_aim_ms"]) / 1e3
                 dm.spin = SpinWait(**kw)
         out["spin_wait"] = dm.spin is not None
         if dm.spin is not None:
-            out["spin"] = dict(share=dm.spin.share, margin_ms=1e3 * dm.spin.margin_s, probe_every=dm.spin.probe_every, at_once_ms=1e3 * dm.spin.AT_ONCE_S)
+            out["spin"] = dict(share=dm.spin.share, margin_ms=1e3 * dm.spin.margin_s, probe_every=dm.spin.probe_every, at_once_ms=1e3 * dm.spin.AT_ONCE_S,
+                               track=dm.spin.track, aim_ms=1e3 * dm.spin.aim_s)
         return web.json_response(out)
 
     async def metrics(self, request):

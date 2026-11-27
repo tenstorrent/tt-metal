@@ -807,3 +807,29 @@ def test_spin_wait_learns_the_pass_and_probes_again():
     snap = s.snapshot()
     assert snap["spin probes (passes that slept)"][1] == s.probes == 4 and snap["spins longer than their pass"][1] == 1
     assert SpinWait(share=0.5, margin_s=1.0).target(8) == 0.0
+
+
+def test_spin_wait_tracks_the_pass():
+    """SpinWait(track=True): after a probe the spin starts inside the pass and moves towards the pass's end by half
+    of what the read still waited beyond the aim; a pass that ended inside its spin takes the back-off off; the
+    spin settles about aim_s before the end of a steady pass and follows a pass that gets longer or shorter."""
+    from models.experimental.hy4_preview.fused.serve.spin_wait import SpinWait
+
+    s = SpinWait(share=0.9, margin_s=0.001, track=True, aim_s=0.0005, gain=0.5, back_off_s=0.001, at_once_s=0.00025)
+    assert s.target(8) == 0.0
+    s.note(8, 0.035)
+    spin = s.target(8)
+    assert abs(spin - (0.9 * 0.035 - 0.001)) < 1e-9
+    for _ in range(30):  # a steady pass of 35 ms
+        s.note(8, 0.035)
+        spin = s.target(8)
+    assert 0.0340 < spin < 0.0346 and s.over == 0  # about 0.5 ms left
+    for _ in range(30):  # the pass gets shorter: 33 ms (the read then returns at once: back off, then settle)
+        s.note(8, max(0.033, spin + 0.0002))
+        spin = s.target(8)
+    assert 0.0318 < spin < 0.0327 and s.over >= 1
+    for _ in range(30):  # and longer again: 36 ms
+        s.note(8, 0.036)
+        spin = s.target(8)
+    assert 0.0350 < spin < 0.0356
+    assert s.target(4) == 0.0  # another row count starts with its own probe
