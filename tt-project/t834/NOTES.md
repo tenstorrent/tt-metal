@@ -1,36 +1,66 @@
 # t834: babysit draft PR 66680 (H3 denoise preamble reuse)
 
-State at 08:20 PST 2026-11-27 (run 3142).
+State at 09:50 PST 2026-11-27 (run 3172).
 
-- PR: https://github.com/tenstorrent/tt-metal/pull/66680 (draft, open, mergeable: no conflict with
-  main at 08:18 PST). Head on origin and on the PR:
-  80b3cbcb1f3e (merges main at 4212b8a95a88). Main is at c435b291ec8a; nothing it added since
-  touches `models/tt_dit`, where all 4 PR files live, so no second merge is needed.
-- Title and description: read back at 08:06 PST, equal to task 797's files
-  (`tt-project/t797/pr-66680-title.txt`, `pr-66680-description.md`). Nothing posted by this task.
-- No comments, reviews or reviewer requests on the PR.
-- CI on 80b3cbcb1f3e (101 checks, all ended):
+- PR: https://github.com/tenstorrent/tt-metal/pull/66680 (draft, open). Head on origin and on the
+  PR: 80b3cbcb1f3e (merges main at 4212b8a95a88). Read back at 09:30 PST: title and description equal
+  task 797's files (`tt-project/t797/pr-66680-title.txt`, `pr-66680-description.md`), no reviewer
+  requests, no comments, no reviews. `mergeable` read UNKNOWN (GitHub had not computed it; it was
+  mergeable at 08:18 PST). Main (8141e91c513 at 09:35 PST) has not touched `models/tt_dit`, where
+  all 4 PR files live, so no second merge is needed. Nothing was posted by this task.
+- CI on 80b3cbcb1f3e so far:
   - `[post-commit] all - Static checks, linters etc.`: passed (run 46026567801).
   - `PR Gate` (run 46026568491) and `Merge Gate` (46026568527): skipped. PR Gate skips on a draft's
     pull_request event and needs a manual dispatch.
   - `(Tier 1) Models Unit Tests`: never ran on this head.
-- CI dispatch is not possible yet (same wall as task 833 on PR 66703):
-  - `PR Gate`: one dispatch queued at 08:12 PST, answered "refused on the workstation:
-    `gh workflow run` is not on the workstation's allowlist". Nothing ran.
-  - Tier 1 needs its `model` input, and the route takes no inputs. Never dispatch it without
-    `model`: the default is `all`, every model on every SKU.
-  - Upstream note (filed by task 833): 71cf256f840c452d. Probe: `ttp upstream --fixed 71cf256f840c452d`.
-- CI runs used: 0 of 3.
+- CI runs used: 0 of 3. No dispatch has reached GitHub.
 
-Next step, once that probe passes:
+## Why CI has not started
 
-1. `ttp gh-queue run -- workflow run "PR Gate" --ref ttp/t711-draft-pr-to-tt-metal-main-h3-denoise-pre
-   --repo tenstorrent/tt-metal` (same call again for the answer).
-2. Tier 1 with `model=minimax-h3`, then `model=dit-common` (the PR changes the shared
-   `models/tt_dit/utils/tracing.py`), in the form the fixed route takes. That is 3 runs: a rerun
-   after a fix of ours uses `run rerun <id> --failed`, not a new dispatch.
-3. `ttp ci --repo tenstorrent/tt-metal --branch ttp/t711-draft-pr-to-tt-metal-main-h3-denoise-pre`;
-   triage each failure against main's latest run of the same job.
-4. If the upstream fix was checked by this task first, `ttp upstream --ack 71cf256f840c452d "<evidence>"`.
+The GitHub route goes through the user's workstation. blx04's side is fixed (0.2.1643 and later
+take `workflow run ... -f key=value`; this host ran 0.2.1645), but the workstation still runs an
+older tt-project, and its gh bridge refuses the call before gh runs. At 09:33-09:38 PST all three
+dispatches (PR Gate; Tier 1 `model=minimax-h3`; Tier 1 `model=dit-common`) came back:
+
+    refused on the workstation: its bridge runs an older release (it reports no version) that does
+    not take `gh workflow run` like this; update tt-project on the workstation (rerun its install
+    line, docs/install.md, Update), then run `ttp bridge setup <box>` there to restart its gh-pull
+    service on the new release, then retry
+
+- This is the user's step on his workstation. Task 842 (PR 66703, same wall) handed off blocked
+  with that ask at about 09:40 PST, so this task sent no second notice.
+- Upstream note 71cf256f840c452d: `ttp upstream --fixed` passes on blx04's release alone, so it is
+  no wait for this. Task 842 recorded the regress at 09:40 PST. Do not `--ack` it until a dispatch
+  really works.
+- Possible second wall after the update: tt-buddy msg #1770 (11-17) got "Actor is not allowed to
+  trigger Actions workflows" for the same GitHub account on another repo. `dispatch.sh` stops and
+  wakes the task if tt-metal answers that.
+
+## The wait (model-free, scripts in this folder)
+
+1. `bridge-probe.sh` (retry_when): passes once an answer in `~/.tt-project/gh-outbox/*.done` from the
+   last 40 min carries `bridge_version` 0.2.1643 or newer. It makes one `gh pr view` read through
+   the route every 15 min so that a fresh answer exists. Prints what it saw.
+2. `dispatch.sh` (on_pass_cmd): sends the three dispatches once each on
+   `--ref ttp/t711-draft-pr-to-tt-metal-main-h3-denoise-pre`, records each accepted one in
+   `dispatch.state` (never sent again), exits 0 when all three are accepted, non-zero (a wake) on any
+   refusal or when one is still queued after 500 s. Tested against a stub at 09:43 PST.
+3. `ci-wait.sh` (second stage): 3 minutes after the last dispatch it runs
+   `ttp ci --repo tenstorrent/tt-metal --branch ttp/t711-draft-pr-to-tt-metal-main-h3-denoise-pre`.
+   Its pass wakes the task at standard tier.
+
+## Next step at that wake
+
+1. Read `dispatch.state` (which runs were accepted and when) and the `ttp ci` output: run ids,
+   URLs, results, any `hung:` line.
+2. Triage each failure against main's latest run of the same job. Ours: fix as a new commit (CPU
+   test ids named exactly), `ttp checks`, publish with `ttp push --own --detach`, one rerun
+   (`ttp gh-queue run -- run rerun <id> --failed`). Main's own or flaky: name the main run showing it.
+3. Read the PR back (mergeable, comments, reviews); answer any comment (each ends `<!-- ttp -->`).
+4. `ttp upstream --ack 71cf256f840c452d "<the accepted dispatch as evidence>"`.
+5. Hand off with: head commit, CI runs with URLs and results, triage, comments answered, what is left.
+
+If `dispatch.sh` woke the task instead: its output names the refused dispatch and the ones already
+accepted. Never re-send an accepted one; at most 3 CI runs in all; never Tier 1 without `model`.
 
 The PR stays a draft: no `gh pr ready`, no reviewers, no merge, no device job, no speed measurement.
