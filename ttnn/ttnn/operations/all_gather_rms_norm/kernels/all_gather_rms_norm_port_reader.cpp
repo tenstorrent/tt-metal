@@ -72,7 +72,10 @@ void kernel_main() {
     // readiness counter (st_ctr, this core's L1) once its pages landed there. Every port re-arms it, staged or not.
     const bool st_on = get_arg_val<uint32_t>(a++) != 0;
     uint32_t st_pages = 0, st_ctr = 0, st_nact = 1, st_nch = 0, st_lane = 0, st_L = 1, st_cp = 1;
-    bool st_direct = false;  // the workers wrote the own packets straight into my cb_chunks slots (no reads)
+    // direct own-entry staging: the workers wrote my first st_dpk own packets straight into my cb_chunks slots (no
+    // reads); st_dwriters of them increment sem_direct once those pages landed
+    uint32_t st_dpk = 0, st_dwriters = 0;
+    bool st_all_direct = false;  // every worker's own pages are direct: st_ctr is never incremented (no re-arm)
     if (st_on) {
         st_pages = get_arg_val<uint32_t>(a++);  // staged pages of my lane walk (a prefix)
         st_ctr = get_arg_val<uint32_t>(a++);
@@ -81,7 +84,9 @@ void kernel_main() {
         st_lane = get_arg_val<uint32_t>(a++);
         st_L = get_arg_val<uint32_t>(a++);
         st_cp = get_arg_val<uint32_t>(a++);
-        st_direct = get_arg_val<uint32_t>(a++) != 0;
+        st_dpk = get_arg_val<uint32_t>(a++);
+        st_dwriters = get_arg_val<uint32_t>(a++);
+        st_all_direct = get_arg_val<uint32_t>(a++) != 0;
     }
     const uint32_t st_tbl = workers_idx;  // the staging cores are the active workers (same NoC coord list)
 
@@ -224,10 +229,20 @@ void kernel_main() {
         uint32_t c = 0;
         uint32_t s_pages = 0;  // own entry: pages walked so far (staging position)
         for_each_packet(q, part, first_bank, bank_stride, [&](const Packet& pk) {
-            bool staged = false;
+            bool staged = false, direct = false;
             uint32_t st_s = 0;
             if constexpr (stage_on) {
-                if (k == 0) {
+                if (k == 0 && c < st_dpk) {
+                    // a direct packet (always the first ones: slot c = issue index c of this entry)
+                    direct = true;
+                    if (c == 0) {
+                        AGRN_ZONE("pr_direct_wait");
+                        noc_semaphore_wait_min(
+                            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(agrn::sem_direct)),
+                            st_dwriters);
+                    }
+                    s_pages += pk.pages;
+                } else if (k == 0) {
                     if (s_pages + pk.pages <= st_pages) {
                         staged = true;
                         st_s = s_pages;
@@ -280,7 +295,7 @@ void kernel_main() {
                 }
             }
             noc_async_read_set_trid(1 + issued % read_depth);
-            if (staged && !st_direct) {
+            if (staged) {
                 // one L1 read per chunk piece (the packet's pages are consecutive in the lane walk: <= 2 pieces)
                 uint32_t s0 = st_s;
                 const uint32_t s1 = st_s + pk.pages;
@@ -299,7 +314,7 @@ void kernel_main() {
                     s0 = e;
                 }
             }
-            for (uint32_t ri = 0; ri < (staged ? 0u : pk.nr); ++ri) {
+            for (uint32_t ri = 0; ri < (staged || direct ? 0u : pk.nr); ++ri) {
                 const uint32_t n = pk.n[ri];
                 if (k == 0 && !own_from_dst) {
                     for (uint32_t t = 0; t < n; ++t) {
@@ -361,7 +376,7 @@ void kernel_main() {
     if (expect_in > 0) {
         noc_semaphore_inc(get_noc_addr(arrival_addr), 0u - expect_in);
     }
-    if (st_on) {
+    if (st_on && !st_all_direct) {
         // re-arm the readiness counter (persistent, trace-safe): every worker's increment of this call has landed
         volatile tt_l1_ptr uint32_t* ctr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(st_ctr);
         noc_semaphore_wait_min(ctr, n_active);
