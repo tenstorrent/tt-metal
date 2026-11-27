@@ -448,6 +448,13 @@ def pytest_pyfunc_call(pyfuncitem):
     return True
 
 
+def _say(text, **print_arguments):
+    """Print a line of the plugin, and keep it: under pytest-xdist a worker's output is not shown, so the lines go to
+    the controller when the worker ends (pytest_sessionfinish, pytest_testnodedown)."""
+    print(text, **print_arguments)
+    _STATE.setdefault("lines", []).extend(line for line in text.splitlines() if line.strip())
+
+
 def _before_real_pass(ttnn):
     """Called once between the passes: the dry pass has closed its devices, and with the build barrier every queued
     build has been joined. Next, pytest sets up the first real test. The place for what has to be done to the board
@@ -456,10 +463,14 @@ def _before_real_pass(ttnn):
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_runtestloop(session):
+    if session.config.pluginmanager.hasplugin("dsession"):
+        # The controller of a pytest-xdist run collects and runs nothing itself. Each worker has its own process,
+        # devices and dry pass, and its lines are printed when it ends.
+        return None
     start = time.monotonic()
     on, why = _decide(session)
     if not on or session.testsfailed or session.config.option.collectonly:
-        print(f"\nPRECOMPILE: off ({why}). Deciding took {time.monotonic() - start:.2f} s.", flush=True)
+        _say(f"\nPRECOMPILE: off ({why}). Deciding took {time.monotonic() - start:.2f} s.", flush=True)
         return None
     import numpy
     import torch
@@ -503,7 +514,7 @@ def pytest_runtestloop(session):
         _reset_fabric_manager(ttnn, real_set_fabric_config)
         _restore(replaced)
         if unmark_read_backs and unmark_read_backs():
-            print("\nPRECOMPILE: marked data outlived the dry pass and was turned back into plain tensors", flush=True)
+            _say("\nPRECOMPILE: marked data outlived the dry pass and was turned back into plain tensors", flush=True)
         # Last, because it is fatal while a device of the dry pass is still open.
         ttnn._ttnn.device.RequestChipAccess(live=True)
     random.setstate(rng[0])
@@ -518,11 +529,11 @@ def pytest_runtestloop(session):
     left = _STATE["left_changed"]
     if left:
         show = left if os.environ.get("PRECOMPILE_SHOW_SETTINGS") else left[:3]
-        print(f"\nPRECOMPILE: {len(left)} settings were left changed in the dry pass and put back", flush=True)
-        print("".join(f"PRECOMPILE SETTING {line}\n" for line in show), end="", flush=True)
+        _say(f"\nPRECOMPILE: {len(left)} settings were left changed in the dry pass and put back", flush=True)
+        _say("".join(f"PRECOMPILE SETTING {line}\n" for line in show), end="", flush=True)
         if len(show) < len(left):
-            print("PRECOMPILE SETTING ... all of them with PRECOMPILE_SHOW_SETTINGS=1", flush=True)
-    print("\nPRECOMPILE: memory after the dry pass %d MB, %d MB after giving back what it freed" % _release_memory())
+            _say("PRECOMPILE SETTING ... all of them with PRECOMPILE_SHOW_SETTINGS=1", flush=True)
+    _say("\nPRECOMPILE: memory after the dry pass %d MB, %d MB after giving back what it freed" % _release_memory())
     # Opens that needed the chip (watcher, profiler, dprint, a fabric router launch) were normal opens also in the dry
     # pass.
     fallbacks = ttnn._ttnn.device.ChipAccessFallbacks()
@@ -533,11 +544,9 @@ def pytest_runtestloop(session):
     _STATE["in_dry_pass"] = max(0, _kernels_in_cache() - present - ttnn._ttnn.device.QueuedBuildsBuilt())
     if build_after:
         ttnn._ttnn.device.FinishQueuedBuilds(drop_queued=False)
-        print(
-            f"\nPRECOMPILE: builds after the dry pass took {time.monotonic() - start - dry_seconds:.1f} s", flush=True
-        )
+        _say(f"\nPRECOMPILE: builds after the dry pass took {time.monotonic() - start - dry_seconds:.1f} s", flush=True)
     _before_real_pass(ttnn)
-    print(
+    _say(
         f"\nPRECOMPILE: on ({why}). Dry pass over {len(items)} tests took {dry_seconds:.1f} s "
         f"({_STATE['bodies']} bodies, {_STATE['ended_early']} ended early, {_STATE['timed_out']} timed out; "
         f"{_STATE['body_seconds']:.1f} s in bodies; ended by: "
@@ -561,8 +570,19 @@ def pytest_sessionfinish(session):
         ahead = ttnn._ttnn.device.FinishQueuedBuilds()
         in_dry_pass = _STATE.get("in_dry_pass", 0)
         late = _kernels_in_cache() - _STATE["present"] - ahead - in_dry_pass
-        print(
+        shared = hasattr(session.config, "workerinput")
+        _say(
             f"\nPRECOMPILE: {ahead} kernels built ahead by the queue, {in_dry_pass} built in the dry pass outside the "
-            f"queue, {late} built late in the real pass by the test that needed them.",
+            f"queue, {late} built late in the real pass by the test that needed them"
+            f"{' or, the kernel cache being shared, built by another pytest-xdist worker' if shared else ''}.",
             flush=True,
         )
+    if hasattr(session.config, "workeroutput"):
+        session.config.workeroutput["precompile"] = _STATE.get("lines", [])
+
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_testnodedown(node, error):
+    """pytest-xdist controller: a worker has ended; print what its plugin said."""
+    for line in getattr(node, "workeroutput", {}).get("precompile", ()):
+        print(f"[{node.gateway.id}] {line}", flush=True)
