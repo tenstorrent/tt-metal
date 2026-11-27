@@ -199,6 +199,23 @@ R1E_EXACT_PRICE = True
 # ... and admits the R1e walk it newly fits only while the resident B slab is at most this share of the CB budget
 # (the whole-region gate's plans are kept regardless).
 R1E_MAX_B_SHARE = 0.5
+# R1g `interleaved_b_resident_stream_out` (Refinement 4, op_design.md R1g). On an R1a split whose one-K-block walk does
+# not fit as one block (S1: the region's whole-K A at depth_act), the solve fell through to S2's K-walk over the whole
+# region, which packs the block's output only after its last K-block: the output stream trails the walk instead of
+# overlapping it (Qwen3.8 out_proj 4096x1536x5120, 13 x 15 per core, 6 K-blocks: ~121 us K-walk + ~105 us of a
+# 42 MB write tail = 226 us). True: before S2, the R1a walk with B resident (`weight_resident`: the core's K x core_n
+# slab delivered once down its column line and held fronted, ONE cb_weight_tiles slot) walking M-blocks of
+# R1G_BLOCK_M_TILES rows with all of K (one K-block: no cb_partials, packed straight to cb_output_tiles), so M-block
+# i's rows are written while M-block i+1 multiplies. Taken where it fits L1 and the walk stays R1a. False: S2.
+R1G_RESIDENT_WALK = True
+# ... its M-block height in tile rows (clamped to the core's rows; the subblock height divides it by construction).
+R1G_BLOCK_M_TILES = 1
+# ... and its output rows written on both NoCs, every M-block (kernels/tail_split.hpp TAIL_SPLIT_BLOCKS = 0): the reader
+# (NoC0) writes TAIL_NC_PCT % of every row, the writer (NoC1) the rest -- the tail split, widened from the last block
+# to the whole walk. On NoC1 alone the 42 MB output of Qwen3.8 out_proj streams at ~300 GB/s (output-only ablation
+# 139 us, as long as the K-walk), and the cores whose writes congest stall their compute on cb_output_tiles and,
+# through the A line's lockstep, their whole row line. False: the last block only (TAIL_SPLIT_BLOCKS = 1).
+R1G_SPLIT_WRITES = True
 R1_B_INJECTOR = 0  # the group core (row-major) that reads and multicasts
 R1_B_MCAST_GROUPS = 2  # split cost: B reads of a multicast split (its rectangles; a flat split's full rows + the rest)
 # Output write batching knob (Refinement 8, R1): row groups the writer drains per wait / flush / pop
@@ -416,7 +433,7 @@ Q_N_ROW_AWARE = True
 # Perf tooling (Refinement 15, /perf-measure ablations): defines appended to every R1-family kernel. Payload stubs
 # that keep every handshake, barrier and trip count: SKIP_COMPUTE + CKL_ELTWISE_CHAIN_SKIP_COMPUTE (the math),
 # GM_ABLATE_A (the R1b injector's A reads), GM_ABLATE_A_SEND (the R1b multicast payload, 32 B per round),
-# GM_ABLATE_B (the reader's B reads), '+'-separated. Empty = production. Set per run by the perf probe
+# GM_ABLATE_B (the reader's B reads), GM_ABLATE_OUT (the output tile writes, out_rows.hpp), '+'-separated. Empty = production. Set per run by the perf probe
 # tests/ttnn/unit_tests/operations/g1_minimal_matmul/test_g1_minimal_matmul_loose_perf.py from the env var
 # G1_MINIMAL_MATMUL_KNOBS (never read here: production builds carry no env-dependent defines).
 ABLATE_DEFINES = ""
@@ -531,6 +548,8 @@ class Blocking:
     # R1a split lines (Refinement 16): one K-block staging buffer per operand line stream (CB_ACT_STAGE /
     # CB_WEIGHT_STAGE), priced by the L1 solve. Only a walk solved with it runs the split lines.
     line_staging: bool = False
+    # R1g (Refinement 4, _r1g_blocking): the B-resident R1a M-block walk whose output streams across the walk.
+    r1g: bool = False
 
     # One K-block of each operand and one output block, in tiles: the single source for every CB page count, the
     # staging price and the kernels' per-K-block push / pop counts derived from the extents above.
@@ -1319,6 +1338,20 @@ def _resident_split(geom: Geometry, grid: GridChoice):
     return None
 
 
+def _r1g_blocking(geom: Geometry, grid: GridChoice, budget: int):
+    """R1G_RESIDENT_WALK: the B-resident R1a M-block walk (one K-block, B one slot), or None when off, when it does
+    not fit the budget, or when the walk would not be R1a."""
+    if not R1G_RESIDENT_WALK or R1G_BLOCK_M_TILES < 1 or geom.block_k_cap < geom.tensor_k_tiles:
+        return None
+    cn, tk = grid.core_n_tiles, geom.tensor_k_tiles
+    bm = min(grid.core_m_tiles, R1G_BLOCK_M_TILES)
+    blk = replace(_make_blocking(geom, bm, cn, tk), weight_resident=True, depth_weight=1, r1g=True)
+    if operand_mode(geom, grid, blk) != 1:
+        return None
+    fp = _footprint(geom, bm, cn, tk, blk.use_partials, depth_weight=blk.depth_weight, depth_act=blk.depth_act)
+    return blk if fp <= budget else None
+
+
 def _stream_depths(geom: Geometry, grid: GridChoice):
     """ACT_STREAM_DEPTH for both operand rings when the split can run R1b (its K-walk), else None."""
     probe = Blocking(grid.core_m_tiles, 1, geom.tensor_k_tiles, 1, geom.tensor_k_tiles, 1, 1)
@@ -1455,6 +1488,12 @@ def _choose_blocking(geom: Geometry, grid: GridChoice, budget: int, depths=None)
         if resident is not None and operand_mode(geom, grid, resident) == operand_mode(geom, grid, whole):
             return resident
         return whole
+
+    # R1g (Refinement 4): the region's one-K-block walk does not fit as one block; on an R1a split, walk M-blocks with
+    # the B slab resident instead of S2's whole-region K-walk, so the output streams across the walk.
+    r1g = _r1g_blocking(geom, grid, budget) if one_k_block else None
+    if r1g is not None:
+        return r1g
 
     # S2: whole region, K-walk with the accumulator.
     bk_max = _block_k_max(geom, cm, cn, budget, depths)
@@ -2080,6 +2119,8 @@ def _attach_tail_split(descriptor, readers, writer, core_ranges, blk, out_block_
         ("TAIL_SEM_MBOX", str(base)),
         ("TAIL_SEM_POST", str(base + 1)),
         ("TAIL_SEM_DONE", str(base + 2)),
+        # R1G_SPLIT_WRITES: every block of an R1g walk (0), else the last block (1).
+        ("TAIL_SPLIT_BLOCKS", "0" if (blk.r1g and R1G_SPLIT_WRITES) else "1"),
     ]
     rd = common + [
         ("TAIL_OUT_BLOCK_N", str(out_block_n_tiles)),

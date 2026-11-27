@@ -23,6 +23,9 @@ FORCE_INLINE void write_row(
     uint32_t cols,
     Owns owns,
     uint32_t stride = 1) {
+#ifdef GM_ABLATE_OUT
+    return;  // perf tooling (host ABLATE_DEFINES): the output tile writes are stubbed, every handshake kept
+#endif
     const uint32_t page = trow * out_n_tiles + col0;
     for (uint32_t n = 0; n < cols; ++n) {
         if (owns(n)) {

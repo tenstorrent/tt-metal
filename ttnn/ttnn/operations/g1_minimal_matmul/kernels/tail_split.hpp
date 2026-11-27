@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Tail write split (Perf, tail_writes_both_nocs): split the LAST block's output write stream between the writer
-// (BRISC / NoC1) and the reader (NCRISC / NoC0), which is idle once its K-walk is done.
+// (BRISC / NoC1) and the reader (NCRISC / NoC0), which is idle once its K-walk is done (TAIL_SPLIT_BLOCKS below
+// widens it to every block of an R1g walk).
 // Scope: the LAST block-batch of the core's last block (Refinement 12). Its output is produced only after the
 // reader's final K-block push, so the reader can always serve it; holding an EARLIER batch of a multi-batch
 // block (block_batches > 1) for the reader deadlocks (output CB full -> compute stalls -> reader's input
@@ -34,10 +35,24 @@
 #ifndef GM_TAIL_POLICY
 #define GM_TAIL_POLICY 0
 #endif
+// TAIL_SPLIT_BLOCKS (Refinement 4, host R1G_SPLIT_WRITES): how many of the core's trailing blocks (row-major (m-block,
+// n-block) order, the writer's order) are split. 1 = the last block only (the tail split proper, served after the
+// reader's walk); 0 = every block (the R1g walk, whose output streams across the walk: the reader serves block b - 1's
+// share right after pushing block b's operands). Serving block b - 1 there cannot deadlock: its output needs only
+// operands <= b - 1 (pushed) and output-CB slots whose batches the reader has already served, in order.
+#ifndef TAIL_SPLIT_BLOCKS
+#define TAIL_SPLIT_BLOCKS 1
+#endif
 
 namespace tail_split {
 constexpr uint32_t mode = TAIL_SPLIT_MODE;
 constexpr bool active = mode != 0;
+constexpr uint32_t split_blocks = TAIL_SPLIT_BLOCKS;
+
+// The first split block (0-based, writer order) of a core walking `total` blocks.
+FORCE_INLINE uint32_t first_split_block(uint32_t total) {
+    return (split_blocks == 0 || split_blocks >= total) ? 0 : total - split_blocks;
+}
 
 // The per-core tail policy (GM_TAIL_POLICY), or the defaults.
 struct Policy {

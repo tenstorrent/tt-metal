@@ -337,19 +337,24 @@ void kernel_main() {
     const uint32_t tail_mbox = get_semaphore(TAIL_SEM_MBOX);
     const uint32_t tail_post = get_semaphore(TAIL_SEM_POST);
     const uint32_t tail_done = get_semaphore(TAIL_SEM_DONE);
-    // The writer's LAST block (the tail): its coordinates exactly as the writer computes them.
-    const uint32_t t_blk_r0 = (t_nb_m - 1) * block_m_tiles;
-    const uint32_t t_blk_rows = block_extent(t_rows_valid, t_blk_r0, block_m_tiles);
-    const uint32_t t_blk_c0 = (t_nb_n - 1) * t_out_block_n;
-    const uint32_t t_blk_cols = block_extent(t_cols_valid, t_blk_c0, t_out_block_n);
-    const uint32_t t_blk_col = t_col0 + t_blk_c0 * GM_OUT_STRIDE;
-    // The tail's output follows the reader's final K-block push, so serving it after the walk can never hold the
-    // writer while this reader still has reads.
-    uint32_t tail_served = 0;  // writer batches of the tail this reader has served
-    // Serve the reader's share of tail batch s (0-based, writer order: row-group batches of the last block).
+    // The split blocks (TAIL_SPLIT_BLOCKS: the last block, or every block of an R1g walk), writer order.
+    const uint32_t t_blocks = t_nb_m * t_nb_n;
+    const uint32_t t_first = tail_split::first_split_block(t_blocks);
+    // The last block's output follows the reader's final K-block push, so serving it after the walk can never hold
+    // the writer while this reader still has reads; an earlier split block is served one block behind (see
+    // tail_split.hpp).
+    uint32_t tail_served = 0;  // writer batches of the split blocks this reader has served
+    // Serve the reader's share of split batch s (0-based, writer order: row-group batches of the split blocks), at
+    // the block's coordinates exactly as the writer computes them.
     auto serve_one = [&]() {
         const uint32_t s = tail_served;
-        const uint32_t g = s * t_write_batch;
+        const uint32_t blk = t_first + s / t_groups_per_block;
+        const uint32_t g = (s % t_groups_per_block) * t_write_batch;
+        const uint32_t t_blk_r0 = (blk / t_nb_n) * block_m_tiles;
+        const uint32_t t_blk_rows = block_extent(t_rows_valid, t_blk_r0, block_m_tiles);
+        const uint32_t t_blk_c0 = (blk % t_nb_n) * t_out_block_n;
+        const uint32_t t_blk_cols = block_extent(t_cols_valid, t_blk_c0, t_out_block_n);
+        const uint32_t t_blk_col = t_col0 + t_blk_c0 * GM_OUT_STRIDE;
         tail_split::wait_at_least(tail_post, s + 1);
         const uint32_t l1_base = tail_split::read(tail_mbox);
         for (uint32_t r = 0; r < t_batch_rows; ++r) {
@@ -371,6 +376,15 @@ void kernel_main() {
         noc_async_writes_flushed();  // the reader's share left L1
         *tail_split::word(tail_done) = s + 1;
         ++tail_served;
+    };
+    // Serve every split batch of the blocks before `blocks` (writer order).
+    auto serve_through = [&](uint32_t blocks) {
+        if (swx_up || blocks <= t_first) {
+            return;
+        }
+        while (tail_served < (blocks - t_first) * t_groups_per_block) {
+            serve_one();
+        }
     };
 #endif
 
@@ -743,16 +757,19 @@ void kernel_main() {
                     cb_push_back(cb_bias_row, bias_row_tiles);
                 }
             }
+#if TAIL_SPLIT_MODE != 0
+            if constexpr (tail_split::split_blocks != 1) {
+                // R1g: block (mb, nbk)'s operands are pushed; serve the previous block's share of the output.
+                MaybeDeviceZoneScope("rd_split_write");
+                serve_through(mb * nb_n + nbk);
+            }
+#endif
         }
     }
 #if TAIL_SPLIT_MODE != 0
     {
         MaybeDeviceZoneScope("rd_tail_write");
-        if (!swx_up) {
-            while (tail_served < t_groups_per_block) {
-                serve_one();  // the core's last block, every writer batch in order
-            }
-        }
+        serve_through(t_blocks);  // the rest of the split blocks (the last block), every writer batch in order
         noc_async_write_barrier();
     }
 #endif

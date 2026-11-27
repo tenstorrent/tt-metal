@@ -690,7 +690,8 @@ void kernel_main() {
 #endif
                 // tail_writes_both_nocs: the core's LAST block is split with the reader. Its output exists only once
                 // the reader has pushed its final K-block, so the reader is free to serve it.
-                const bool tail = tail_split::active && mb + 1 == nb_m && nbk + 1 == nb_n;
+                // (TAIL_SPLIT_BLOCKS = 0, R1g: every block of the core is split.)
+                const bool tail = tail_split::active && mb * nb_n + nbk >= tail_split::first_split_block(nb_m * nb_n);
                 for (uint32_t g = 0; g < num_row_groups; g += write_batch) {
                     {
                         MaybeDeviceZoneScope("wr_wait_out");
