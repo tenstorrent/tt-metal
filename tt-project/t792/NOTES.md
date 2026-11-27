@@ -1,7 +1,7 @@
 # t792 notes (H3 VAE decode and the stages outside the steps)
 
 Times are PST. Branch `ttp/t792-h3-vae-decode-and-the-stages-outside-the`, base f5a3c0431f34 (ltx-rt),
-head 663e216688ca. Rewritten 02:15 PST 11-27 (run 3030).
+head 663e216688ca. Rewritten 02:20 PST 11-27 (run 3030).
 
 ## What is known (all measured, do not rerun)
 
@@ -27,25 +27,36 @@ head 663e216688ca. Rewritten 02:15 PST 11-27 (run 3030).
   (comments, one redundant condition, an assert that the overlap sits on the latent grid). Device jobs below run
   7fe27fb96a31: same behaviour for 32 and 64.
 - `ttp checks` on 7fe27fb96a31: 7 failed / 175 passed, the 7 are the known LTX trace-reload tests (memory #796).
-  Rerun on 663e216688ca: state/runs/3030/checks792b.log.
+  Rerun on 663e216688ca: the same 7 failed / 175 passed (state/runs/3030/checks792b.log).
 
 ## Jobs queued (new count: 1 exabox run + 3 blx04 jobs; about 10-30 exabox node-minutes, about 20 blx04 minutes)
 
-1. exabox, `t792-vae` (submit log state/runs/3030/sub792b.log, `run=<RUN>` in it): fh792.sh, one model load,
-   test_t792_host.py: per length (10 s, 6 s) idle then loaded host, 4 x (assemble after, beside); then overlap 32
-   idle; then the stub device test of the packing. `--time 10 --repeat 3`. Rows: <run>/results.jsonl.
-   First submit (sub792) was refused by the lint (no disk check before the untar): fixed.
+1. exabox, `t792-vae`: fh792.sh, one model load, test_t792_host.py: per length (10 s, 6 s) idle then loaded host,
+   4 x (assemble after, beside); then overlap 32 idle; then the stub device test of the packing.
+   `--time 10 --repeat 3`. Rows: <run>/results.jsonl.
+   Submit driver: `t792/sub792.sh`, detached as sub792d (log state/runs/3030/sub792d.log); it writes the run's
+   name to `t792/exabox.run`. Not submitted yet at 02:20 PST: the wrapper's tree sync refuses while another job of
+   ours uses the built tree t764tip (t790's job 240189, pending), and every other built tree is in use too. The
+   driver tries again every 2 min; after 40 tries (about 03:50 PST) it submits on the tree name t792 instead (the
+   wrapper then queues a build job first). Relaunch the same command if it died: it submits nothing twice.
+   Earlier: sub792 refused by the lint (no disk check before the untar; fixed in fh792.sh, the lint's verdict on
+   the fix is not seen yet); sub792b and sub792c refused by the tree sync. Run folders t792-vae-1127T10{0714,0904,1310}
+   on exabox are those refused tries: no Slurm job was ever queued for them.
+   Queue at 02:12 PST: 2 jobs running (a07u02, a07u08), 7 pending, two of them 40 min builds: a result is 2-3 h away.
 2. blx04 chain s3 (`chain792.sh s3.plan`, detached as chain792s3, state s3.state, results s3.results):
    host  -> out/host/results.jsonl (same driver, box as it is, no load added, T792_HOSTS=idle)
    dump  -> data/t792/lat/c14_s{0..4}.pt (10Eros clips of 5 seeds, the latents the VAE gets)
    seam  -> out/seam/o64/planes, out/seam/o32/planes (the 5 latents at overlap 64 and 32, one model load)
    At 02:00 PST every submit was refused by `fasth3-blx04-users-first`: sulphur's `blx04.test-hold` (set 00:30,
    expires 06:30). Not bypassed. missing-entry note sent (order o128, msg 1064). The chain retries every 45 s
-   for about 4 h; relaunch the same command if it gave up.
+   for about 4 h per unit: if the hold lasts past about 06:00 PST the chain skips `host` (counted failed) and goes
+   on to `dump`. Relaunch the same command afterwards for a skipped unit (done units are skipped):
+   `ttp detach chain792s3 --idle-ok "waits on the blx04 broker" -- bash tt-project/t792/chain792.sh tt-project/t792/s3.plan`.
 
 ## Next step on wake
 
-1. `tt-project/t792/probe.sh` says what ended. `tt-project/exabox/submit.sh fetch <RUN>`; read results.jsonl:
+1. `tt-project/t792/probe.sh` says what ended. `tt-project/exabox/submit.sh fetch $(cat tt-project/t792/exabox.run)`;
+   `ttp note` the Slurm job (id, node, start, end: `submit.sh status <RUN>` prints them). Read results.jsonl:
    per (overlap, chunks, host, assemble): median wall_s, profile.blend, take_s, minflt, forced_switches.
    Answer: does assembling beside the decode remove the loaded-host swing; which counter moves with the swing;
    how much faster is overlap 32 (profile total minus blend); did the packed stub test pass (done.packed).
