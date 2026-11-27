@@ -215,9 +215,20 @@ behind it. On 11-27 between 01:35 and 03:16 PST six trees were built with the bu
   earlier "idle 2 h" rule is gone). A node that runs another user's job is fine: our job waits in Slurm's
   queue behind it. We never preempt: no qos or priority option. An idle candidate is taken first, then the
   candidate with the fewest jobs on it.
+- Order among our own jobs (task #849, 11-27): device and build jobs first, scoring (`--mode cpu`) in the gaps.
+  The cluster's priority weights are all 0, so `--nice` does nothing and jobs that ask for one node start in id
+  order. So a pending scoring job gets a Slurm dependency (`afterany`) on our pending device and build jobs that
+  ask for the same node: `fh_yield` in `remote/fh-lib.sh`, run at every submit and move; it changes only our own
+  pending scoring jobs. Scoring jobs use at most `FH_SCORE_NODES` (2) nodes, and one while a device or build job
+  of ours is pending; a device job's node choice does not count pending scoring jobs. A running scoring job
+  still holds its node until it ends (at most 30 min). `alloc.log` has a `yield` line for each change. Clear one
+  by hand: `scontrol update JobId=<our scoring job> Dependency=`.
 - At most 4 nodes for all of FastH3 at any time (2 until 04:15 PST 11-27), counted for the whole account and
   across all callers (submits are serialised by a lock on the cluster): bh-glx-120-a07u08 and a07u02, then the
-  staged ones (`FH_STAGED` in `remote/fh-lib.sh`: bh-glx-120-a09u08, bh-glx-120-a06u08, bh-glx-120-a09u02),
+  staged ones (`FH_STAGED` in `remote/fh-lib.sh`: bh-glx-120-a09u08, bh-glx-120-a06u08, bh-glx-120-a09u02, and
+  since task #849 bh-glx-120-b05u08, bh-glx-120-b04u08, bh-glx-110-a08u14 and bh-glx-110-c04u02; `FH_STAGED_PART`
+  names the partition of a staged node outside bh_wan_machines; `FH_RECHECK` lists keep-off nodes that the
+  pre-check alone may run on; `tt-project/t849/stage.sh <node|check:node>...` runs both steps for a node),
   added one at a time. A staged node is cleared in two steps (charter Resources, 05:04 PST 11-27): (1) a
   seconds-long pre-check without device use, `jobs/node-check.sh` as a job named `stage-check-<node>`
   (`--time 2`): it prints hugepages, memory and load and writes `/data/smarton/fasth3/nodes/<node>.fit` when
@@ -286,6 +297,11 @@ tt-project/exabox/submit.sh jobs              # rewrites JOBS.md from the cluste
 
 - `--node N[,N]`: candidates in order; default `auto` = `FH_NODES`, the cleared `FH_STAGED` nodes, `FH_SPARE`, then
   `FH_FALLBACK`, in `remote/fh-lib.sh`.
+  Leave it at `auto`: trees, builds, weights and run folders are all under /data/smarton/fasth3/, which every node
+  mounts, so any healthy node will do. Name a node only when a number is compared with an earlier job on that
+  node. Job 241681 (t840-prof) waited for bh-glx-120-a06u08 alone because its submit passed `--node`, not
+  because of node-local files. `auto` also fixes one node at submit time (`sbatch -w`): a pending job is moved
+  to another node only by `remote/fh-move.sh`.
 - `--wait-node MIN` (default 0, at most 600): only for the case that nothing can be queued at all (no candidate
   takes jobs, or `--node` names a fifth node while our jobs use four others): the run's driver tries again every
   2 min for up to MIN minutes. Without it the run ends at once with `RUN_RC=11` (refused).
@@ -421,6 +437,21 @@ not. All 16 nodes are Blackhole galaxies (32 chips). "CI health" is the cluster'
 | bh-glx-120-b03u08 | drained (held by a person) | - | - | - | no |
 | bh-glx-120-b04u08, b05u02 | down | - | - | - | no |
 | bh-glx-120-b04u02, b05u08 | allocated to other users | - | - | - | no |
+
+Pre-checks of 09:44-09:56 PST 11-27 (task #849; `tt-project/t849/stage-<node>.verdict`). None passed, so no
+staging batch ran and the nodes that take our device jobs stay bh-glx-120-a07u02 and bh-glx-120-a06u08. Each
+idle node tested has the cluster's standard hugepage setup, HugePages_Total 1412 with 0 free (bh-glx-120-a06u08
+is the exception: 4236 with 2824 free); only root can change it.
+
+| Node | Partition | Pre-check job | Result |
+|---|---|---|---|
+| bh-glx-120-b05u08 | bh_wan_machines | 241723 | out: 0 MiB of hugepages free (1412 pages, 0 free); 510 G memory free |
+| bh-glx-120-b04u08 | bh_wan_machines | 241727 | out: 0 MiB of hugepages free |
+| bh-glx-120-a07u08 | bh_wan_machines | 241724 | stays on the keep-off list: 8 of 32 chips still read 0xffffffff |
+| bh-glx-120-a09u08 | bh_wan_machines | 241735 | out: 5 G of memory available, 64 G needed |
+| bh-glx-110-a08u14 | bh_110a_sc16 | 241746 | out: 0 MiB of hugepages free |
+| bh-glx-110-c04u02 | bh_sc36_5 | 241747 | out: 0 MiB of hugepages free |
+| bh-glx-120-a09u02 | bh_wan_machines | none | not checked: allocated to another user's job 241657 |
 
 <!-- t778-handover-start -->
 **State at hand-over (02:30 PST 11-27).** bh-glx-120-a07u08 (bh_wan_machines) ran the 6 s dense 10Eros-Max clip (Slurm job 240095, run `smoke6s-1127T083132`, device job 5 of the run; host memory 377 G total, 323 G available; chip clocks as found: 32x1350 MHz before the job, 32x1350 MHz while it ran). The other candidates have not run H3 for us yet. `submit.sh nodes` said:

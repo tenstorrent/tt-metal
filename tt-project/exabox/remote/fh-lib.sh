@@ -16,6 +16,8 @@ FH_NODES="bh-glx-120-a07u08 bh-glx-120-a07u02"
 # reboot; bh-glx-120-a06u08 has 4236 with 2824 free), so they stay out until a later pre-check passes.
 # Staged nodes of other partitions come last (charter: the user's bh_wan_machines nodes first, then Blackhole
 # galaxies in other partitions, never bh_sc36_2); FH_STAGED_PART names the partition of each, "node:partition".
+# 09:56 PST: bh-glx-110-a08u14 and bh-glx-110-c04u02 failed the pre-check the same way (jobs 241746, 241747). 1412
+# hugepages with none free is what the cluster sets up on a node; only root changes it. All four stay out.
 FH_STAGED="bh-glx-120-a09u08 bh-glx-120-a06u08 bh-glx-120-a09u02 bh-glx-120-b05u08 bh-glx-120-b04u08 bh-glx-110-a08u14 bh-glx-110-c04u02"
 FH_STAGED_PART="bh-glx-110-a08u14:bh_110a_sc16 bh-glx-110-c04u02:bh_sc36_5"
 # keep-off nodes that the pre-check alone (a job named stage-check*: seconds, no device use) may still run on, so
