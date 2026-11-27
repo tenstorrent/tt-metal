@@ -1,6 +1,6 @@
 # fh-lib.sh: shared settings of FastH3's exabox toolkit (sourced; lives in /data/smarton/fasth3/bin).
 # Everything of ours on exabox is under $F. Slurm commands here print a "topology" banner: filter it.
-F=/data/smarton/fasth3
+F=${FH_ROOT:-/data/smarton/fasth3}            # FH_ROOT: only for harness/bin/tests/test_fh_yield.py
 FH_PART=bh_wan_machines                      # the user's partition; others only through FH_FALLBACK, never bh_sc36_2
 # our nodes (EXABOX.md node table), at most FH_MAX_JOBS (4) at a time: the two original ones, then the staged ones
 # (charter Resources, 05:04 PST 11-27), added one at a time. A staged node is part of "auto" only once
@@ -59,6 +59,32 @@ FH_HC_LOGS=/data/ci-provisioner/workflows/hc_dispatch   # the cluster's fabric h
 FH_MAX_JOBS=4                                # at most 4 nodes for all of FastH3 (2 until 04:15 PST 11-27)
 fh_alloc() { echo "$(date -u +%FT%TZ) $*" >> $F/alloc.log; }
 fh_slurm() { "$@" 2>/dev/null | grep -vi topology; }
+# Our own jobs in order (task #849): device and build jobs of ordered work first, scoring (cpu jobs, comment
+# trees=none) in the gaps. This cluster has no priority to set: every PriorityWeight is 0, so --nice changes
+# nothing and jobs asking for one node start in the order of their ids. Instead a pending scoring job is made to
+# wait for our pending device and build jobs that ask for the same node, with a Slurm job dependency (afterany:
+# it is met however those jobs end, cancelled too). Only our own pending jobs are changed: never another user's
+# job, never a running job, and nothing is preempted. A running scoring job still holds its node until it ends (at
+# most 30 min), so our scoring jobs use at most FH_SCORE_NODES nodes at a time, and one while a device or build
+# job of ours is pending (fh-submit.sh: a further scoring job queues on a node that already has one).
+FH_SCORE_NODES=2
+fh_sq() { fh_slurm squeue -h -a -o '%i|%u|%T|%N|%n|%k|%E'; }  # id|user|state|nodes|asked node|comment|dependency
+# fh_devpend <node> <queue>: our pending device and build jobs that ask for the node, as "id:id"
+fh_devpend() { awk -F'|' -v u="$USER" -v n="$1" '$2 == u && $3 == "PENDING" && $5 == n && $6 != "trees=none" { print $1 }' <<<"$2" | sort -n | paste -sd:; }
+# fh_cpu_nodes <queue>: the nodes our scoring jobs run on or ask for
+fh_cpu_nodes() { awk -F'|' -v u="$USER" '$2 == u && $6 == "trees=none" { print ($4 != "" ? $4 : $5) }' <<<"$1" | grep . | sort -u | paste -sd' '; }
+# fh_yield <node>: every pending scoring job of ours on the node waits for exactly our pending device and build
+# jobs there (none left, or they moved away: the dependency is dropped). Run after each submit and move.
+fh_yield() {
+  local q want id dep have; q=$(fh_sq); want=$(fh_devpend "$1" "$q")
+  while IFS='|' read -r id dep; do
+    [ -n "$id" ] || continue
+    have=$(grep -oE 'after[a-z]*(:[0-9]+)+' <<<"$dep" | grep -oE '[0-9]+' | sort -n | paste -sd:)
+    [ "$have" != "$want" ] || continue
+    scontrol update JobId=$id Dependency=${want:+afterany:$want} 2>&1 | grep -vi topology
+    fh_alloc "yield job=$id node=$1 after=${want:-none} reason=our_scoring_job_waits_for_our_pending_device_jobs_on_its_node"
+  done < <(awk -F'|' -v u="$USER" -v n="$1" '$2 == u && $3 == "PENDING" && $5 == n && $6 == "trees=none" { print $1 "|" $7 }' <<<"$q")
+}
 FH_SYSFS=${FH_SYSFS:-/sys/class/tenstorrent}  # the driver's per-chip files (exabox/test_allones.sh points it at a copy)
 # chip clocks as found, read-only from the driver's sysfs files: "<count>x<MHz> ..."
 fh_aiclk() { cat $FH_SYSFS/tenstorrent\!*/tt_aiclk 2>/dev/null | sort -n | uniq -c | awk '{printf "%sx%s ", $1, $2}'; }

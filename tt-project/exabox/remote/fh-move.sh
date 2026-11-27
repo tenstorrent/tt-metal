@@ -35,5 +35,6 @@ for id in "$@"; do
   if [ "$(fh_slurm squeue -h -j $id -o %n)" = $best ]; then
     fh_alloc "move job=$id from=$cur to=$best by=$by reason=shorter_wait:_${a}_of_our_jobs_ahead_on_${cur},_${bl}_on_${best}"
     echo "MOVED job $id ($name) $cur -> $best ($a ahead on $cur, $bl on $best)"
+    fh_yield $cur; fh_yield $best  # our pending scoring jobs wait for our pending device jobs on their own node only
   else echo "REFUSED job $id ($name) $cur -> $best: ${out:-no message}: its owner resubmits through the wrapper"; fi
 done

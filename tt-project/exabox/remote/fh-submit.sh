@@ -13,6 +13,9 @@
 #     node) and takes jobs: not drained, down, reserved, in maintenance or failing. A node that runs another
 #     user's job is fine: our job waits in Slurm's queue behind it (no qos or priority option: we never
 #     preempt).
+#   - among our own jobs scoring yields (fh-lib.sh, fh_yield): a pending cpu job waits for our pending device and
+#     build jobs on its node by a job dependency, and our cpu jobs use at most FH_SCORE_NODES (2) nodes, one while
+#     a device or build job of ours is pending. Only our own pending jobs are ever changed.
 #   - a device job gets 10 min unless asked and at most 30, a build job (no device use) at most 45 min; never 20 min
 #   - the cluster's last fabric health check of the node (ci-provisioner's fabric-health-<node> job) passed
 #     and its log shows 32 chips on the bus and 32 bound; the node is not on the keep-off list (FH_KEEP_OFF)
@@ -87,11 +90,12 @@ usable() {  # prints the reason a node cannot take our job; empty = usable (idle
   free=$(grep -oP 'FreeMem=\K[0-9]+' <<<"$info")
   [ -n "$ours" ] || [ -z "$free" ] || [ "$free" -ge $((FH_MIN_FREE_G * 1024)) ] || { echo "only $((free / 1024)) G of free host memory (need $FH_MIN_FREE_G G)"; return; }
 }
-# the queue as Slurm shows it now: "id|user|state|nodes|requested node"
-SQ=$(fh_slurm squeue -h -a -o '%i|%u|%T|%N|%n')
+# the queue as Slurm shows it now: "id|user|state|nodes|requested node|comment|dependency"
+SQ=$(fh_sq)
 our_nodes() { awk -F'|' -v u="$USER" '$2 == u { print ($4 != "" ? $4 : ($5 != "" ? $5 : "unknown-" $1)) }' <<<"$SQ" | sort -u | paste -sd' '; }
-depth() {  # jobs running or queued on a node (a busy node whose job names a node range counts as 1)
-  local d st; d=$(awk -F'|' -v n="$1" '$4 == n || $5 == n' <<<"$SQ" | grep -c .)
+depth() {  # jobs running or queued on a node (a busy node whose job names a node range counts as 1); for a device
+  # or build job our pending scoring jobs there do not count: they will wait for it (fh_yield)
+  local d st; d=$(awk -F'|' -v n="$1" -v u="$USER" -v m="$MODE" '($4 == n || $5 == n) && !(m != "cpu" && $2 == u && $3 == "PENDING" && $6 == "trees=none")' <<<"$SQ" | grep -c .)
   [ "$d" -gt 0 ] || { st=$(fh_slurm scontrol show node -o "$1" | grep -oP 'State=\K[A-Z]+'); [ "$st" = IDLE ] || d=1; }
   echo $d
 }
@@ -105,8 +109,16 @@ if [ $CHECK = 1 ]; then  # read-only: say for each candidate whether it takes a 
   done; exit 0
 fi
 exec 8> $F/.submit.lock; flock -w 120 8 || { echo "[fh-submit] submit lock busy"; exit 4; }
-SQ=$(fh_slurm squeue -h -a -o '%i|%u|%T|%N|%n'); mine=$(our_nodes); nmine=$(wc -w <<<"$mine")
+SQ=$(fh_sq); mine=$(our_nodes); nmine=$(wc -w <<<"$mine")
 cands=$(for n in ${NODE//,/ }; do [ "$n" = auto ] && fh_cands || echo $n; done | tr " " "\n" | awk '!s[$0]++')
+if [ $MODE = cpu ]; then  # scoring yields: at most FH_SCORE_NODES nodes, one while a device or build job of ours is pending
+  cpun=$(fh_cpu_nodes "$SQ"); devp=$(awk -F'|' -v u="$USER" '$2 == u && $3 == "PENDING" && $6 != "trees=none"' <<<"$SQ" | grep -c .)
+  cap=$FH_SCORE_NODES; [ "$devp" = 0 ] || cap=1
+  if [ "$(wc -w <<<"$cpun")" -ge "$cap" ]; then
+    echo "[fh-submit] our scoring jobs already use $(wc -w <<<"$cpun") node(s) ($cpun; at most $cap now, $devp device or build job(s) of ours pending): this one queues there"
+    cands=$cpun
+  fi
+fi
 pick=; pickd=; third=0
 for n in $cands; do
   case " $mine " in *" $n "*) ;; *)  # a node our jobs do not use yet: within the limit, and a spare or fallback only as node 1 or 2
@@ -133,10 +145,15 @@ if [ $MODE = device ] && [ "$MIN" -lt 30 ] && { [ -e $F/long-repeat.on ] || [ -e
 fi
 export FH_MODE=$MODE FH_JOBDIR=$DIR FH_TREES=$TREES FH_MINUTES=$MIN FH_NAME=$NAME FH_PREWARM=$PREWARM
 # no --propagate=NONE here: this cluster refuses such a submit ("Unspecified error"); fh-job.sbatch raises its own limits
+# a scoring job waits for our pending device and build jobs on its node from the start; after a device or build
+# submit the pending scoring jobs there are made to wait for it (fh_yield in fh-lib.sh)
+dep=; [ $MODE != cpu ] || dep=$(fh_devpend $pick "$SQ")
+[ -z "$dep" ] || echo "[fh-submit] scoring yields: this job starts after our pending device job(s) ${dep//:/, } on $pick"
 j=$(sbatch --parsable -p $PART -w $pick -N 1 --exclusive --time=$MIN -J smarton-fasth3-$NAME --comment "trees=$TREES" -o $DIR/slurm-%j.out \
-  --export=ALL $F/bin/fh-job.sbatch 2>&1 | grep -vi topology | tail -1)
+  ${dep:+--dependency=afterany:$dep} --export=ALL $F/bin/fh-job.sbatch 2>&1 | grep -vi topology | tail -1)
 case $j in ''|*[!0-9]*) echo "[fh-submit] sbatch failed: $j"; exit 2;; esac
-fh_alloc "submit job=$j node=$pick part=$PART mode=$MODE min=$MIN name=$NAME trees=$TREES purpose=${PURPOSE// /_}"
+fh_alloc "submit job=$j node=$pick part=$PART mode=$MODE min=$MIN name=$NAME trees=$TREES${dep:+ after=$dep} purpose=${PURPOSE// /_}"
+[ $MODE = cpu ] || fh_yield $pick
 flock -u 8
 # the driver (chain_job) reads the job's state from sacct right after this line: wait until sacct knows the job
 # (run smoke6s-1127T083132: sacct had no record 1 s after sbatch, and the driver took job 240036 for lost)
