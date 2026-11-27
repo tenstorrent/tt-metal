@@ -19,7 +19,7 @@ from ....parallel.config import DiTParallelConfig
 from ....parallel.manager import CCLManager
 from ....utils.matmul import get_matmul_core_grid
 from ....utils.substate import rename_substate
-from ....utils.tensor import bf16_tensor
+from ....utils.tensor import bf16_tensor, math_fidelity_from_env
 from .agmm_config import AgmmMode, agmm_kwargs, agmm_pins, resolve_agmm_mode
 from .attention_minimax_h3 import MiniMaxH3Attention
 from .mmrs_config import has_mmrs_config, pinned_mmrs_config, register_mmrs_config
@@ -169,6 +169,14 @@ class MiniMaxH3TransformerBlock(Module):
             fp32_dest_acc_en=True,
             packer_l1_acc=True,
         )
+        # The FF up matmul's own config, so MINIMAX_H3_FF_UP_MM_FIDELITY can lower its fidelity alone.
+        self.ff1_compute_kernel_config = ttnn.init_device_compute_kernel_config(
+            mesh_device.arch(),
+            math_fidelity=math_fidelity_from_env("MINIMAX_H3_FF_UP_MM_FIDELITY", ttnn.MathFidelity.HiFi2),
+            math_approx_mode=True,
+            fp32_dest_acc_en=True,
+            packer_l1_acc=True,
+        )
         self.use_fused_agmm = ccl_manager.topology == ttnn.Topology.Ring and self.tp_factor > 1
         # ff1 packs gate and up together for the fused SwiGLU, so its per-device N is 2 * ffn_dim / tp.
         self._ff1_kn = (hidden_size, 2 * ffn_dim // self.tp_factor)
@@ -180,14 +188,15 @@ class MiniMaxH3TransformerBlock(Module):
                 *self._ff1_kn,
                 full_grid=grid,
                 num_links=ccl_manager.num_links,
-                compute_kernel_config=self.mm_compute_kernel_config,
+                compute_kernel_config=self.ff1_compute_kernel_config,
                 mode=agmm_mode,
                 dynamic_length=dynamic_length,
             )
         if dynamic_length and self.tp_factor > 1 and ccl_manager.topology == ttnn.Topology.Ring:
             self._mmrs_pin = pinned_mmrs_config(ffn_dim // self.tp_factor, hidden_size, grid)
-        # ff1 runs its pins' compute config (the same in every length class), ff2 the block's.
-        ff1_compute_kernel_config = self.mm_compute_kernel_config
+        # ff1 runs its pins' compute config (its own, with their Dst accumulation; the same in every length class),
+        # ff2 the block's.
+        ff1_compute_kernel_config = self.ff1_compute_kernel_config
         if self._ff1_pins is not None:
             ff1_compute_kernel_config = next(iter(self._ff1_pins.values())).compute_kernel_config
         # The reference's SwiGLU is `up, gate = proj(x).chunk(2); up * silu(gate)`, which is the

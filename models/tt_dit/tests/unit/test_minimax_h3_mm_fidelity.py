@@ -17,6 +17,8 @@ from models.tt_dit.models.transformers.minimax_h3 import transformer_block_minim
 from models.tt_dit.models.transformers.minimax_h3.agmm_config import AgmmMode
 
 SDPA_FLAG = "MINIMAX_H3_SDPA_MM_FIDELITY"
+FF_UP_FLAG = "MINIMAX_H3_FF_UP_MM_FIDELITY"
+QKV_FLAG = "MINIMAX_H3_QKV_MM_FIDELITY"
 AGMM_MODE_FLAG = "MINIMAX_H3_AGMM_MODE"
 
 LOFI, HIFI2 = ttnn.MathFidelity.LoFi, ttnn.MathFidelity.HiFi2
@@ -107,3 +109,26 @@ def test_bucketed_attention_pins(monkeypatch):
     monkeypatch.setenv(AGMM_MODE_FLAG, "balanced")
     refiner = _attention(monkeypatch, grid=BLACKHOLE, sizes=DIT, is_sequence_parallel=False)
     assert refiner._qkv_pins is None and refiner._out_pins is None
+
+
+@pytest.mark.parametrize("mode", [AgmmMode.ACCURATE, AgmmMode.BALANCED])
+@pytest.mark.parametrize(("value", "expected"), [(None, HIFI2), ("lofi", LOFI)])
+def test_ff_up_and_qkv_flags(monkeypatch, value, expected, mode):
+    """Each flag moves only its own matmul's fidelity, on the table (ACCURATE) and on a pin (BALANCED); unset
+    keeps HiFi2."""
+    for flag in (FF_UP_FLAG, QKV_FLAG):
+        monkeypatch.delenv(flag, raising=False) if value is None else monkeypatch.setenv(flag, value)
+    monkeypatch.setenv(AGMM_MODE_FLAG, mode.value)
+    block, _, ff = _block(monkeypatch, grid=BLACKHOLE, sizes=DIT, ffn_dim=DIT_FFN_DIM)
+    assert ff["ff1_compute_kernel_config"].math_fidelity == expected
+    assert ff["ff2_compute_kernel_config"].math_fidelity == block.mm_compute_kernel_config.math_fidelity == HIFI2
+    attention = _attention(monkeypatch, grid=BLACKHOLE, sizes=DIT)
+    kwargs = attention._agmm_kwargs(
+        attention._qkv_pins,
+        5376,
+        5376,
+        SimpleNamespace(padded_shape=[1, 1, 9600, 5376]),
+        attention.qkv_compute_kernel_config,
+    )
+    assert kwargs["compute_kernel_config"].math_fidelity == expected
+    assert attention.mm_compute_kernel_config.math_fidelity == HIFI2
