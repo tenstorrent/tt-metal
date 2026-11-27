@@ -3,7 +3,7 @@
 F=/data/smarton/fasth3
 FH_PART=bh_wan_machines                      # the user's partition; others only through FH_FALLBACK, never bh_sc36_2
 # candidates in order (EXABOX.md node table): clean CI health result and no bad history first
-FH_NODES="bh-glx-120-a07u08 bh-glx-120-a06u02 bh-glx-120-a07u02 bh-glx-120-a06u08 bh-glx-120-a09u02"
+FH_NODES="bh-glx-120-a07u08 bh-glx-120-a07u02 bh-glx-120-a06u08 bh-glx-120-a09u02"
 # fallback candidates in other partitions, "node:partition", tried in this order after FH_NODES (coordinator steer
 # 23:04 PST 11-26: take whichever allowed healthy node is 2 h idle first, bh_wan_machines first when two qualify).
 # bh_110a_quad9: last cluster health check 32/32 PASS (11-07/08), in use by others until 21:10 PST 11-26;
@@ -15,6 +15,8 @@ fh_part() { local e; for e in $FH_FALLBACK; do [ "${e%%:*}" != "$1" ] || { echo 
 fh_cands() { echo $FH_NODES; local e; for e in $FH_FALLBACK; do echo "${e%%:*}"; done; }   # what "auto" means
 # keep every job off these until the data centre repairs them (tray power faults; coordinator update 22:35 PST 11-26)
 FH_KEEP_OFF="bh-glx-120-a08u02:DIIM-909 bh-glx-120-b02u02:DIIM-913 bh-glx-120-b02u08:DIIM-963 bh-glx-120-b03u02:DIIM-912"
+# held for others (project Quad's note, coordinator update 23:25 PST 11-26): never ours, whatever Slurm shows
+FH_HELD="bh-glx-120-a06u02:lent_to_another_person_for_reboot_tests bh-glx-120-a08u08:another_user's_hold"
 FH_MIN_FREE_G=64                             # free host memory a node needs (a09u08 had 6-9 G on 11-26)
 FH_HC_LOGS=/data/ci-provisioner/workflows/hc_dispatch   # the cluster's fabric health logs (read-only for us)
 FH_MAX_JOBS=2                                # at most 2 nodes for all of FastH3 (each job holds one whole node)

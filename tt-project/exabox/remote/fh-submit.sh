@@ -40,6 +40,7 @@ usable() {  # prints the reason a node cannot be taken now; empty = usable
   local n=$1 info state lb now others ours fhc k bus free bad part
   part=$(fh_part $n $PART)
   for k in $FH_KEEP_OFF; do [ "${k%%:*}" != "$n" ] || { echo "on the keep-off list (${k#*:}, until the data centre repairs it)"; return; }; done
+  for k in $FH_HELD; do [ "${k%%:*}" != "$n" ] || { k=${k#*:}; echo "held for others (${k//_/ })"; return; }; done
   info=$(fh_slurm scontrol show node -o "$n") || true
   [ -n "$info" ] || { echo "unknown to Slurm"; return; }
   state=$(grep -oP 'State=\K\S+' <<<"$info"); [ "$state" = IDLE ] || { echo "state $state"; return; }
@@ -73,8 +74,9 @@ pick=; for n in $cands; do why=$(usable $n); if [ -z "$why" ]; then pick=$n; bre
 [ -n "$pick" ] || { echo "[fh-submit] no usable node now"; exit 4; }
 PART=$(fh_part $pick $PART)
 export FH_MODE=$MODE FH_JOBDIR=$DIR FH_TREES=$TREES FH_MINUTES=$MIN FH_NAME=$NAME FH_PREWARM=$PREWARM
+# no --propagate=NONE here: this cluster refuses such a submit ("Unspecified error"); fh-job.sbatch raises its own limits
 j=$(sbatch --parsable -p $PART -w $pick -N 1 --exclusive --time=$MIN -J smarton-fasth3-$NAME --comment "trees=$TREES" -o $DIR/slurm-%j.out \
-  --propagate=NONE --export=ALL $F/bin/fh-job.sbatch 2>&1 | grep -vi topology | tail -1)
+  --export=ALL $F/bin/fh-job.sbatch 2>&1 | grep -vi topology | tail -1)
 case $j in ''|*[!0-9]*) echo "[fh-submit] sbatch failed: $j"; exit 2;; esac
 fh_alloc "submit job=$j node=$pick part=$PART mode=$MODE min=$MIN name=$NAME trees=$TREES purpose=${PURPOSE// /_}"
 flock -u 8
