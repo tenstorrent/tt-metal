@@ -1478,12 +1478,15 @@ of 5 s on the client completes fewer requests** (marked).
   43.6 against 42.8) without losing requests.
 
 ### 15.4 The pool, and what the sharded tables' DRAM is best spent on (S; `goal50/engine/r7/pool_or_layers.py`)
-- What the 124-request run needed: its peak was the whole pool (325 frames) only because 36 frames were the
-  driver's own check conversations; the client's conversations took at most about 290 frames (2.4 M positions) and
-  none of them was evicted. The simulator of that run (calibrated on r7_a) has no eviction down to 280 frames.
+- What the 124-request run needed: the pool was full (325 frames) because 36 frames were the driver's own check
+  conversations; 24 of those were evicted, so the client's conversations took about 310 frames (2.55 M positions)
+  at the end and none of them was evicted: 325 frames were enough with 15 to spare. (The simulator's store counts
+  less than the board's: it has no eviction down to 280 frames; its pool figures below are for the prefill pass,
+  not for the margin.)
 - The two tables sharded give back 2 x 1,371 MiB a chip. Simulated per user avg / p50 (blocks up to 4, ratio 1:4):
   all on the pool (527 frames, 56 shared layers) 36.4 / 31.4, the same as 325 frames: a larger pool buys nothing at
   this load. All on shared layers (41 shared, the prefill pass 889 ms, 325 frames) 37.7 / 32.9. 45 shared layers
   (908 ms) and the rest on the pool (379 frames) 37.8 / 30.7. So: fewer shared layers, i.e. the shorter prefill
-  pass, about +1.3 per user; 45 shared layers with 379 frames keeps a margin of 54 frames for faster runs, which
-  complete more requests and hold more conversations.
+  pass, about +1.3 per user; but with 15 frames to spare at 124 requests a faster run will start to evict the
+  client's own conversations, so not all of it: 45 shared layers with 379 frames (the same +1.4, and 54 frames
+  more) is the split to take.
