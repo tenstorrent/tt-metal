@@ -131,6 +131,8 @@ def _model(k, position, log):
         mtp_chains={k: _Chain(log)},
         slots=SimpleNamespace(position=position.clone()),
         _chain_depth_eager=None,
+        # The head's block sum from its selected prefix slot into the live sum, before the chain saves and reads it.
+        settle_mtp_block_sum=lambda: log.append(("settle",)),
     )
 
 
@@ -158,11 +160,11 @@ def test_chain_drafts_positions_selects_and_block_sum(from_verify):
     assert drafts[active].tolist() == [[0, 1, 2]] * int(active.sum())
     names = [e[0] for e in log]
     if from_verify:  # depth 2 from the verify rows, then the chain residual
-        assert names == ["select", "save", "depth", "select", "depth", "restore"]
+        assert names == ["select", "settle", "save", "depth", "select", "depth", "restore"]
         assert torch.equal(log[0][1], chain_source_rows(torch.where(active, kept, 1), COLS, k, True))
-        assert torch.equal(log[3][1], chain_source_rows(kept, COLS, k, False))
+        assert torch.equal(log[4][1], chain_source_rows(kept, COLS, k, False))
     else:  # after a first draft: the chain residual from depth 2 on
-        assert names == ["select", "save", "depth", "depth", "restore"]
+        assert names == ["select", "settle", "save", "depth", "depth", "restore"]
         assert torch.equal(log[0][1], chain_source_rows(kept, COLS, k, False))
 
 
@@ -379,11 +381,11 @@ def test_chain_drafts_on_device_launch_every_depth_then_read_once():
     assert drafts[0, 0].tolist() == [5, 6, 7]
     names = [e[0] for e in log]
     # depth 2 from the verify rows, the switch to the chain residual before depth 3, one read after both depths
-    assert names == ["select", "save", "start", "enqueue", "select", "enqueue", "collect", "restore"]
-    assert torch.equal(log[2][1], first)
-    for entry, d in ((log[3], 2), (log[5], 3)):
+    assert names == ["select", "settle", "save", "start", "enqueue", "select", "enqueue", "collect", "restore"]
+    assert torch.equal(log[3][1], first)
+    for entry, d in ((log[4], 2), (log[6], 3)):
         assert entry[1] == d and torch.equal(entry[2], position + d - 2)
-    assert log[6][1] == [2, 3]
+    assert log[7][1] == [2, 3]
 
 
 def test_device_chain_writes_tokens_once_and_reads_once(monkeypatch):

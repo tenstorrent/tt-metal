@@ -463,6 +463,7 @@ class Qwen38FlashNextModel:
         # (tt/spec_trace.py): needs the device greedy merge and token ids of the feedback.
         self.spec_device_feedback = run_config.spec_device_feedback and self.device_token_feedback
         self.mtp_depth_ids = []  # per chain depth 2.., the depth's drafts on device (ensure_mtp_depth_slots)
+        self._mtp_settle_trace = None  # the MTP head's block-sum settle, captured (capture_mtp_settle)
         # Sampled tokens drawn on device from the candidates (tt/device_sampling.py): needs the device token
         # feedback (it combines the draw with the merged greedy ids and feeds the result back). Its persistent inputs
         # are allocated here, before any decode trace, whatever the switches say (a test switches them on a built
@@ -554,7 +555,7 @@ class Qwen38FlashNextModel:
         mixers = [m for m in self._gdn_mixers() if m.prefix_scan and m.decode_fused]
         # ple_prefix_scan exists only on one-user-per-chip layers (slot_users), which the slots check below implies.
         ple_layers = [layer for layer in self._ple_layers() if getattr(layer, "ple_prefix_scan", False)]
-        attention_layers = self._attention_scan_layers()
+        attention_layers = self._block_sum_scan_layers()
         if not (mixers or ple_layers or attention_layers) or self.slots is None:
             return
         if self.gdn_selection is None:
@@ -587,12 +588,49 @@ class Qwen38FlashNextModel:
             )
 
     def _attention_scan_layers(self):
-        """The main model's attention layers whose verify passes run the whole block over all rows (P4, the switch on).
-        Not the MTP head's: its block sum stays on snapshots + commit (P3), because the chained drafts (tt/mtp.py
-        MtpChain) run it in decode passes right after the commit, which read its live sum."""
+        """The main model's attention layers whose verify passes run the whole block over all rows (P4, the switch on)."""
         return [
             layer for layer in self.layers if not layer.is_linear and getattr(layer, "attention_verify_rows", False)
         ]
+
+    def _mtp_scan_layers(self):
+        """The MTP head's decoder layer when its verify passes keep the block sum in prefix slots too (P4, the same
+        switch): [layer] or []. Its draft chain reads the live sum right after the step, so mtp_chain_drafts settles
+        the head's selected slot into it first (settle_mtp_block_sum). Until 2026-11-27 the head stayed on snapshots
+        + commit (P3), and that snapshot alone made every step replay the commit trace (3.5 ms per step, 48 layers,
+        e2e48_lookup vs e2e48_scan [M])."""
+        head = getattr(getattr(self, "mtp", None), "layer", None)
+        return [head] if head is not None and getattr(head, "attention_verify_rows", False) else []
+
+    def _block_sum_scan_layers(self):
+        """Every attention layer whose QSA block sum lives in prefix slots: the main model's and the MTP head's."""
+        return self._attention_scan_layers() + self._mtp_scan_layers()
+
+    def settle_mtp_block_sum(self):
+        """The MTP head's block sum from its selected slot into the live sum (before its draft chain reads it); a
+        replay of the captured settle once capture_mtp_settle ran, else eager. Nothing when the head keeps no slots."""
+        if not self._mtp_scan_layers():
+            return
+        if self._mtp_settle_trace is not None:
+            ttnn.execute_trace(self.mesh, self._mtp_settle_trace, cq_id=DECODE_CQ, blocking=False)
+        else:
+            self.mtp.layer.attention.indexer.settle_slots()
+
+    def capture_mtp_settle(self):
+        """Capture settle_mtp_block_sum (once; prepare_gdn_scan's settle ran it eagerly first, so it compiles nothing
+        new): a step's chain then replays it instead of dispatching its ops."""
+        if self._mtp_settle_trace is not None or not self._mtp_scan_layers():
+            return
+        self._mtp_settle_trace = ttnn.begin_trace_capture(self.mesh, cq_id=DECODE_CQ)
+        try:
+            self.mtp.layer.attention.indexer.settle_slots()
+        finally:
+            ttnn.end_trace_capture(self.mesh, self._mtp_settle_trace, cq_id=DECODE_CQ)
+
+    def release_mtp_settle(self):
+        if self._mtp_settle_trace is not None:
+            ttnn.release_trace(self.mesh, self._mtp_settle_trace)
+            self._mtp_settle_trace = None
 
     def select_gdn_slots(self, kept, active):
         """After a verify step with the prefix scan: kept int [rows, cols] (1 .. k + 1 inputs kept), active bool [rows,
@@ -696,6 +734,10 @@ class Qwen38FlashNextModel:
                 chain.write_select(chain_source_rows(kept, self.cols, k, from_verify=False))
             return runner(chain, tokens, takes, torch.where(takes, base + d - 2, base))
 
+        # With the head's block sum in prefix slots, the sum after each user's last kept input is in its selected
+        # slot: into the live sum first, which the chain's passes read; saved and put back around them as before. The
+        # next verify pass starts from the selected slot again (the same value: the chain writes only the live sum).
+        self.settle_mtp_block_sum()
         chain.save_block_sum()
         try:
             if deferred is None:
@@ -729,7 +771,7 @@ class Qwen38FlashNextModel:
             m.settle_slots()
         for layer in self._ple_layers():
             layer.settle_ple_slots()
-        for layer in self._attention_scan_layers():
+        for layer in self._block_sum_scan_layers():
             layer.attention.indexer.settle_slots()
         self.gdn_selection.write(torch.zeros(self.rows, self.cols, dtype=torch.long))
 

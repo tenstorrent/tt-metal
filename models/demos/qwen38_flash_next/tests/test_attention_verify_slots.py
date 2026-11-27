@@ -250,13 +250,43 @@ def test_own_selection_values():
     assert torch.equal(host.flatten(), sel.float().flatten())
 
 
-def test_mtp_layer_not_in_the_scan_layers():
-    """The model's P4 layers are its own attention layers with the switch: never the MTP head's (its chain reads the
-    live block sum right after the commit)."""
+def test_mtp_layer_scan_layers():
+    """The main model's P4 layers are its own attention layers with the switch; the MTP head's layer joins the block-sum
+    layers (prefix slots, settled before its chain) when it has the switch too, and none without a head."""
     from models.demos.qwen38_flash_next.tt.model import Qwen38FlashNextModel
 
     a = SimpleNamespace(is_linear=False, attention_verify_rows=True)
     b = SimpleNamespace(is_linear=False, attention_verify_rows=False)
     g = SimpleNamespace(is_linear=True)
-    model = SimpleNamespace(layers=[g, a, b], mtp=SimpleNamespace(layer=SimpleNamespace(is_linear=False)))
+    head = SimpleNamespace(is_linear=False, attention_verify_rows=True)
+    model = SimpleNamespace(layers=[g, a, b], mtp=SimpleNamespace(layer=head))
+    for name in ("_attention_scan_layers", "_mtp_scan_layers"):
+        setattr(model, name, getattr(Qwen38FlashNextModel, name).__get__(model))
     assert Qwen38FlashNextModel._attention_scan_layers(model) == [a]
+    assert Qwen38FlashNextModel._mtp_scan_layers(model) == [head]
+    assert Qwen38FlashNextModel._block_sum_scan_layers(model) == [a, head]
+    head.attention_verify_rows = False
+    assert Qwen38FlashNextModel._block_sum_scan_layers(model) == [a]
+    model.mtp = None
+    assert Qwen38FlashNextModel._mtp_scan_layers(model) == []
+
+
+def test_the_head_settle_replays_its_trace_once_captured(monkeypatch):
+    from models.demos.qwen38_flash_next.tt import model as model_module
+    from models.demos.qwen38_flash_next.tt.model import Qwen38FlashNextModel
+
+    log = []
+    indexer = SimpleNamespace(settle_slots=lambda: log.append("eager"))
+    head = SimpleNamespace(is_linear=False, attention_verify_rows=True, attention=SimpleNamespace(indexer=indexer))
+    model = SimpleNamespace(mtp=SimpleNamespace(layer=head), mesh="mesh", _mtp_settle_trace=None)
+    model._mtp_scan_layers = Qwen38FlashNextModel._mtp_scan_layers.__get__(model)
+    monkeypatch.setattr(
+        model_module.ttnn, "execute_trace", lambda mesh, tid, cq_id, blocking: log.append(("replay", tid))
+    )
+    Qwen38FlashNextModel.settle_mtp_block_sum(model)
+    model._mtp_settle_trace = 7
+    Qwen38FlashNextModel.settle_mtp_block_sum(model)
+    assert log == ["eager", ("replay", 7)]
+    head.attention_verify_rows = False  # no prefix slots: nothing to settle
+    Qwen38FlashNextModel.settle_mtp_block_sum(model)
+    assert log == ["eager", ("replay", 7)]

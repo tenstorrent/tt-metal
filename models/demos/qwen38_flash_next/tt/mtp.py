@@ -14,7 +14,9 @@ layer structure, mtp.layers.0.*), the MTP hyper-connection mixer and the model's
 
 Position t of an MTP pair is the position of h, so the head runs on the main model's passes: its decoder layer takes the
 same pass (SlotPass for a prefill chunk or a decode step, spec_verify.VerifyPass for a verify step) as the main layers,
-with the pass's token ids shifted by one. Its attention state rolls back with the main model's (rollback name "mtp").
+with the pass's token ids shifted by one. On a verify pass its QSA block sum goes into prefix slots as the main
+attention layers' (P4; the KV rows of rejected inputs are rewritten by the next pass); without them it rolls back with
+the main model's state (rollback name "mtp").
 
 Chained drafts (plan S5, MtpChain): draft 1 comes from the head on the verify pass (or the first draft after a
 prefill); draft d = 2..k from a one-row decode pass of the head alone at position (draft 1's) + d - 1 on its own output
@@ -23,7 +25,8 @@ tests/mtp_reference.chained_draft_logits. Each depth is the same program (one tr
 depth): its input residual comes through one exact one-hot select over [the head's rows of the verify pass; the last
 depth's residual] (row a of the verify pass at depth 2, the previous depth's residual after). The chain writes the
 head's KV rows and closes its QSA blocks at positions the next verify pass writes again, in order, before any query
-reads them (as rejected inputs); the head's running block sum is put back after the chain.
+reads them (as rejected inputs); the head's running block sum is settled from its selected slot before the chain and
+put back after it.
 """
 
 import torch

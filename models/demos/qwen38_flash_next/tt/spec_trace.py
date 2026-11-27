@@ -324,6 +324,8 @@ class SlotVerifyTrace:
         self._compiled = {}
         if model.gdn_selection is not None:  # after the verify traces: the selection unpack (one write per step)
             model.gdn_selection.capture_trace()
+        if self.chain is not None:  # the MTP head's block-sum settle before each chain (model.settle_mtp_block_sum)
+            model.capture_mtp_settle()
         return widths
 
     def _capture_one(self, width, inputs):
@@ -411,9 +413,10 @@ class SlotVerifyTrace:
 
     def _save_state(self):
         """Copies of the state an all-inactive step may still touch: GDN state, PLE conv history, n-gram contexts, QSA
-        running block sums."""
+        running block sums and their prefix slots (the MTP head's too)."""
         saved = []
-        for layer in self.model.layers:
+        head = getattr(self.model.mtp, "layer", None) if self.model.mtp is not None else None
+        for layer in [*self.model.layers, *([head] if head is not None else [])]:
             if layer.is_linear:
                 saved += [(t, ttnn.clone(t)) for t in layer.attention.state_buffers()]
             else:
@@ -450,6 +453,8 @@ class SlotVerifyTrace:
             self.model.verify_traces.remove(self)
         if not self.model.verify_traces and self.model.gdn_selection is not None:  # the last verify trace's user
             self.model.gdn_selection.release_trace()
+        if not self.model.verify_traces:
+            self.model.release_mtp_settle()
         if self.chain_token_ids is not None:
             self.chain_token_ids.free()
         if not self.model.verify_traces:  # the last user of the per-depth draft slots
