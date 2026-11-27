@@ -53,9 +53,9 @@ CB_OUTPUT_TILES = 16  # output row groups, compute -> writer
 CB_OUTPUT_SHARD = 17  # R4: the output's own L1 shard (zero-copy), compute -> writer (wait/pop only)
 CB_PARTIALS = 24  # K-accumulator (packer L1 acc), compute -> compute; num_k_blocks > 1 or has_bias
 
-# ---- Activation kinds (compute CT `activation`; op_design.md Epilogue table). Phase 0 builds "none" (and the
-# seed's bias + relu path); silu / gelu are a later refinement. ----
-ACTIVATIONS = {"none": 0, "relu": 1}
+# ---- Activation kinds (compute CT `activation`; op_design.md Epilogue table, Refinement 2). Fused into the final
+# pack of the accumulated block: relu = PACK_RELU, silu / gelu = the packer-thread SFPU (gelu: exact erf). ----
+ACTIVATIONS = {"none": 0, "relu": 1, "silu": 2, "gelu": 3}
 
 # ---- Buffer-depth knobs ----
 DEPTH_ACT = 2  # A K-blocks in flight
@@ -1807,8 +1807,8 @@ def create_program_descriptor(
         writer.defines = list(writer.defines) + [("GM_OUT_STRIDE", str(out_stride))]
     _attach_k_head_ramp(readers, compute, blk, mode, geom.has_bias, writer if split else None, geom.transpose_a)
     walk, *streams = split_cost_terms(geom, grid, blk)
-    # The raw bias-free walk has no activation slot (op_design.md, Epilogue): activation none only.
-    if NONE_RAW_WALK and not geom.has_bias and activation == "none" and walk >= NONE_RAW_WALK_MIN_RATIO * max(streams):
+    # The raw bias-free walk carries the activation on its streamed last-K-block copy (Refinement 2): every activation.
+    if NONE_RAW_WALK and not geom.has_bias and walk >= NONE_RAW_WALK_MIN_RATIO * max(streams):
         compute.defines = list(compute.defines) + [("GM_NONE_RAW_WALK", "1")]
     if r1a_prefetch(geom, grid, blk):
         defs = [("GM_R1A_AHEAD", str(R1A_INJECTOR_AHEAD)), ("GM_R1A_DEPTH", str(min(blk.depth_act, blk.depth_weight)))]

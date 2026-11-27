@@ -171,13 +171,13 @@ Two compute CT args: `has_bias` ∈ {0, 1} and `activation` ∈ {none, relu, sil
 | bias | activation | Last-K-block target | Epilogue block op | Where the nonlinearity is applied |
 |------|-----------|--------------------|-------------------|-----------------------------------|
 | none | none | `Out` | — | — |
-| none | relu | `OutWithRelu` | — | PACK_RELU on the final pack (`matmul_block_helpers.inl:129`) |
-| none | silu / gelu | `Out` + `Activation = SiluActivation` / `GeluActivation<0>` | — | packer-thread SFPU on the last K-block only (`matmul_block_helpers.inl:397-402`) |
+| none | relu | `OutWithRelu` + a `PostKBlockFn` disarm (raw walk: PACK_RELU around the streamed copy) | — | PACK_RELU on the final pack (`matmul_block_helpers.inl:129`) |
+| none | silu / gelu | `Out` + `Activation = SiluActivation` / `GeluActivation<0>` (raw walk: the same Activation on the streamed copy) | — | packer-thread SFPU on the last K-block only (`matmul_block_helpers.inl:397-402`) |
 | row | none | `Interm` | `add_bias_bcast_rows<RowBroadcast, TileRowMajor>` | — |
 | row | relu | `Interm` | same, with `pack_relu_config(ReluConfig::zero())` before and `::none()` after (the seed's bias_relu) | PACK_RELU on the biased pack |
 | row | silu / gelu | `Interm` | `add_bias_bcast_rows<RowBroadcast, TileRowMajor, NoPostBias, SiluActivation / GeluActivation<0>>` | packer-thread SFPU after the bias add |
 
-A no-bias activation always takes the helper `Out` walk. The seed's raw epilogue-none walk (`NONE_RAW_WALK`) has no activation slot, so the host gates it to `activation == none`. A bias cell keeps the seed's raw Interm walk (`kw::matmul_accumulate_interm`) followed by the bias helper. `ActivationInitHelper<…>::init()` is called once at boot, after `compute_kernel_hw_startup` (the caller's job, `matmul_block_helpers.hpp:106`).
+**As built (Refinement 2).** The raw bias-free walk (`NONE_RAW_WALK`) carries the activation on its streamed identity copy of the last K-block, which *is* the accumulated block's final pack: `kw::copy_tiles<…, Activation>` swaps `tile_regs_wait` for `apply_activation_from_pack` (silu / gelu), and `out_relu` arms PACK_RELU around each row group's copy only. So the host gate no longer looks at the activation; a no-bias activation takes whichever walk `none` would. On the helper walk, `OutWithRelu` arms PACK_RELU at the last K-block and never disarms it, so a `PostKBlockFn` disarms it after the last K-block (else the next block's / batch's spills are clamped); under transpose_a the `transpose_act_kblock` PreKBlockFn runs *after* the arm, so it disarms around its own packs and re-arms. Measured (4096×3072×3072, bf16 × bfp8, HiFi2, 110 cores): relu raw 341.3 vs helper 359.1 µs (= none: 341.8 / 360.7); silu 434.6 / 429.3; gelu 543.7 / 538.9 — silu / gelu are bound by the packer-thread SFPU payload (exact-erf GELU on fp32 DEST: a degree-16 rational + reciprocal), not by the walk. A bias cell keeps the seed's raw Interm walk (`kw::matmul_accumulate_interm`) followed by the bias helper. `ActivationInitHelper<…>::init()` is called once at boot, after `compute_kernel_hw_startup` (the caller's job, `matmul_block_helpers.hpp:106`).
 
 ### Transposes (reader page map + compute in-tile transpose)
 
@@ -432,7 +432,7 @@ After each Interm matmul, the caller turns packer L1 accumulation off (`pack_rec
 
 **Seed raw-LLK walks kept.**
 - `kw::matmul_accumulate_interm` and the epilogue-none raw walk (`g1_linear_kwalk.hpp`) are measured bypasses (changelog Perf 1 and t2): DEST offset advance without a per-tile `SETC16`.
-- They stay for `activation == none`, and for bias cells whose activation is none or relu (relu is PACK_RELU, set outside the walk).
+- They serve every activation: the bias-free raw walk's streamed copy carries it (Refinement 2); bias cells carry it in the bias helper (relu is PACK_RELU, set outside the walk).
 - With `transpose_b` they pass the transpose flag to their `matmul_block_init` / LLK call.
 - A bias cell with silu or gelu uses the raw Interm walk, then `add_bias_bcast_rows<…, Activation>`; that walk needs no activation slot of its own.
 

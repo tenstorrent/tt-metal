@@ -49,6 +49,7 @@
 #include "api/compute/pack.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/reconfig_data_format.h"
+#include "ttnn/cpp/ttnn/kernel_lib/sfpu_activation_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
 #include "ttnn/ttnn/operations/g1_linear/kernels/g1_linear_kschedule.hpp"
 
@@ -155,7 +156,11 @@ struct NoPostKBlock {
 // Identity copy of `ntiles` fronted partials tiles (from the read pointer + src0) into out_cb (reserved by the
 // caller, at offsets dst0..), DEST-half-sized batches. Leaves unpack / math in copy mode and the packer on
 // out_cb's format with L1 accumulation off.
-template <uint32_t batch>
+// Activation (Refinement 2): a packer-thread SFPU activation (silu / gelu) on the copied tiles --
+// compute_kernel_lib::apply_activation_from_pack replaces tile_regs_wait, exactly as matmul_block's Activation slot
+// does on its last-K-block pack. This copy IS the accumulated block's final pack, so the activation never sees a
+// partial. NoneActivation: the plain identity copy (bit-identical to before).
+template <uint32_t batch, typename Activation = compute_kernel_lib::NoneActivation>
 ALWI void copy_tiles(uint32_t partials_cb, uint32_t out_cb, uint32_t src0, uint32_t dst0, uint32_t ntiles) {
     for (uint32_t t = 0; t < ntiles; t += batch) {
         const uint32_t n = ntiles - t < batch ? ntiles - t : batch;
@@ -164,7 +169,15 @@ ALWI void copy_tiles(uint32_t partials_cb, uint32_t out_cb, uint32_t src0, uint3
             copy_tile(partials_cb, src0 + t + i, i);
         }
         tile_regs_commit();
-        tile_regs_wait();
+        if constexpr (Activation::activation != KernelActivation::NONE) {
+            compute_kernel_lib::apply_activation_from_pack<
+                Activation::activation,
+                Activation::param0,
+                Activation::param1,
+                Activation::param2>(n);
+        } else {
+            tile_regs_wait();
+        }
         for (uint32_t i = 0; i < n; ++i) {
             pack_tile<true>(i, out_cb, dst0 + t + i);
         }
@@ -177,6 +190,8 @@ ALWI void copy_tiles(uint32_t partials_cb, uint32_t out_cb, uint32_t src0, uint3
 // reserves the whole block in partials_cb before. stream_out == false: pushes it after (it ends fronted there
 // for the epilogue). stream_out == true (epilogue none): see the head comment (3.); out_cb receives the
 // block row group by row group (reserve / push per row group) and partials_cb ends empty.
+// stream_out's copy carries the bias-free activation (Refinement 2): `Activation` (silu / gelu, packer SFPU) and
+// `out_relu` (PACK_RELU armed around each row group's copy only, disarmed before the walk's next partial pack).
 // Leaves packer L1 accumulation enabled (caller disables it, as with the helper).
 template <
     uint32_t sb_h,
@@ -188,6 +203,8 @@ template <
     uint32_t last_block_k,
     bool stream_out = false,
     bool transpose_in1 = false,
+    typename Activation = compute_kernel_lib::NoneActivation,
+    bool out_relu = false,
     typename In0SourceFn = DefaultIn0,
     typename PostKBlockFn = NoPostKBlock>
 ALWI void matmul_accumulate_interm(
@@ -205,6 +222,9 @@ ALWI void matmul_accumulate_interm(
     constexpr uint32_t in1_block_tiles = block_k * block_n;
     constexpr uint32_t copy_batch = sb_h * sb_w;  // the walk's own DEST-half budget
     static_assert(Walk<sb_h, sb_w>::contiguous, "multi-column column walk (sb_h > sb_w > 1): use the helper");
+    static_assert(
+        stream_out || (Activation::activation == KernelActivation::NONE && !out_relu),
+        "the Interm walk leaves the block to the epilogue: the activation lives there");
 
     reconfig_data_format(in1_cb, in0_cb);  // SrcA = in1, SrcB = in0
     PACK((pack_reconfig_data_format(partials_cb)));
@@ -260,7 +280,13 @@ ALWI void matmul_accumulate_interm(
                         PACK((pack_reconfig_data_format(out_cb)));
                         PACK((llk_pack_reconfig_l1_acc(0)));
                         cb_reserve_back(out_cb, rg_tiles);
-                        copy_tiles<copy_batch>(partials_cb, out_cb, 0, 0, rg_tiles);
+                        if constexpr (out_relu) {
+                            pack_relu_config(ReluConfig::zero());
+                        }
+                        copy_tiles<copy_batch, Activation>(partials_cb, out_cb, 0, 0, rg_tiles);
+                        if constexpr (out_relu) {
+                            pack_relu_config(ReluConfig::none());  // the walk's partial packs follow
+                        }
                         cb_push_back(out_cb, rg_tiles);
                         cb_pop_front(partials_cb, rg_tiles);
                         // back to the walk
@@ -288,7 +314,13 @@ ALWI void matmul_accumulate_interm(
         PACK((pack_reconfig_data_format(out_cb)));
         PACK((llk_pack_reconfig_l1_acc(0)));
         cb_reserve_back(out_cb, rg_tiles);
-        copy_tiles<copy_batch>(partials_cb, out_cb, 0, 0, rg_tiles);
+        if constexpr (out_relu) {
+            pack_relu_config(ReluConfig::zero());
+        }
+        copy_tiles<copy_batch, Activation>(partials_cb, out_cb, 0, 0, rg_tiles);
+        if constexpr (out_relu) {
+            pack_relu_config(ReluConfig::none());  // the next block's partial packs follow
+        }
         cb_push_back(out_cb, rg_tiles);
         cb_pop_front(partials_cb, rg_tiles);
     } else {

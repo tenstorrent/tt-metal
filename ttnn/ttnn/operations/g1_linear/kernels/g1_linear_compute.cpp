@@ -17,9 +17,16 @@
 // the row-broadcast bias (cb_bias_row) and packs cb_output_tiles row group by row group. The bias row is waited
 // once before the first batch's epilogue and popped after the last (the helper hands its lifecycle to the caller).
 //
-// Activation (`activation` CT): none in Phase 0's SUPPORTED. The relu-with-bias arm (PACK_RELU around the bias
-// helper) is the seed's bias_relu path; the other cells of the op_design.md Epilogue table are a later
-// refinement and static_assert here until they are built.
+// Activation (`activation` CT, Refinement 2; op_design.md Epilogue table). Always on the accumulated block's FINAL
+// pack -- never on a spilled K-block partial, never a second pass. relu is PACK_RELU; silu / gelu are the packer-
+// thread SFPU ActivationOp (SiluActivation / GeluActivation<0> = the exact erf GELU, never the fast chain Gelu<>),
+// initialised once at boot (ActivationInitHelper, the caller's job).
+//  - bias: the activation is the bias helper's (PACK_RELU around add_bias_bcast_rows / its Activation slot).
+//  - no bias, helper walk: LastBlockTarget::OutWithRelu (+ a PostKBlockFn disarm: the helper arms PACK_RELU at the
+//    last K-block and never disarms it, so the next block's / batch's spills would be clamped) or Out + Activation.
+//    Under transpose_a the PreKBlockFn's transpose packs run after the helper arms PACK_RELU: it disarms around them.
+//  - no bias, raw walk (GM_NONE_RAW_WALK): the streamed identity copy of the last K-block is the final pack; it
+//    carries the activation (kw::matmul_accumulate_interm<..., Activation, out_relu>).
 //
 // K deliveries (Perf 2 head ramp, g1_linear_kschedule.hpp): both walks follow the reader's delivery schedule
 // (LastKBlockInnerDim -> KS::kv); the raw walk reads A with the delivery's row stride under GM_COMPACT_A.
@@ -67,6 +74,7 @@
 #include "ttnn/ttnn/operations/g1_linear/kernels/operand_pages.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/matmul_block_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/bias_add_helpers.hpp"
+#include "ttnn/cpp/ttnn/kernel_lib/sfpu_activation_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
 #include "ttnn/ttnn/operations/g1_linear/kernels/g1_linear_kwalk.hpp"
 #include "ttnn/ttnn/operations/g1_linear/kernels/g1_linear_kschedule.hpp"
@@ -117,10 +125,14 @@ constexpr uint32_t cb_in0 = transpose_a ? cb_act_transposed : cb_act_tiles;
 static_assert(!(transpose_a && act_resident), "the transposed CB holds one K-block: no A residency");
 
 // The activation enum (host ACTIVATIONS, op_design.md Epilogue table).
-constexpr uint32_t ACT_NONE = 0, ACT_RELU = 1;
-static_assert(
-    activation == ACT_NONE || (activation == ACT_RELU && has_bias),
-    "activations other than bias + relu are a later refinement (op_design.md, Epilogue)");
+constexpr uint32_t ACT_NONE = 0, ACT_RELU = 1, ACT_SILU = 2, ACT_GELU = 3;
+static_assert(activation <= ACT_GELU, "activation: none / relu / silu / gelu (host ACTIVATIONS)");
+constexpr bool act_relu = activation == ACT_RELU;  // PACK_RELU on the final pack
+// The packer-thread SFPU activation of the final pack (silu / exact-erf gelu); relu is PACK_RELU, not an SFPU op.
+using PackAct = std::conditional_t<
+    activation == ACT_SILU,
+    ckl::SiluActivation,
+    std::conditional_t<activation == ACT_GELU, ckl::GeluActivation</*Fast=*/0>, ckl::NoneActivation>>;
 
 // FMA step count per K-block: the balanced split leaves the last K-block narrower; the reader
 // pushes the nominal block_k pages, so the garbage tail must never be summed.
@@ -152,8 +164,8 @@ constexpr bool kwalk_expressible = (sb_w >= sb_h || sb_w == 1) && !act_resident 
 #ifndef GM_NONE_RAW_WALK
 #define GM_NONE_RAW_WALK 0
 #endif
-constexpr bool none_raw_walk =
-    GM_NONE_RAW_WALK != 0 && !has_bias && activation == ACT_NONE && num_k_blocks > 1 && kwalk_expressible;
+// Refinement 2: the streamed copy carries the bias-free activation, so the raw walk serves every activation.
+constexpr bool none_raw_walk = GM_NONE_RAW_WALK != 0 && !has_bias && num_k_blocks > 1 && kwalk_expressible;
 // A compaction (head ramp) needs the raw walk: compute_kernel_lib::matmul_block strides A rows by block_k.
 static_assert(!gm_ks::compact_a || (has_bias && kwalk_expressible), "GM_COMPACT_A needs the raw K-walk");
 // The unpacker strides an sb_h > 1 subblock's A rows by block_k (llk_unpack_AB_matmul kt_dim): no compaction there
@@ -163,8 +175,11 @@ static_assert(!gm_ks::compact_a || sb_h == 1, "GM_COMPACT_A needs 1 x sb_w subbl
 // transpose_act_kblock (op_design.md, Block Operation Realization 2): the K-block's block_m x block_k A tiles,
 // cb_act_tiles -> cb_act_transposed, each tile transposed in DEST (DEST_AUTO_LIMIT tiles per acquire), same slot
 // order (row-major m x k). The packer's L1 accumulation is off for these packs; the helper re-arms its own state.
+// No-bias relu: the helper arms PACK_RELU (OutWithRelu) right BEFORE this hook on the last K-block, so these
+// transpose packs disarm it and re-arm it after (A must not be clamped).
 struct TransposeActKBlock {
-    ALWI void operator()(uint32_t /*block*/, uint32_t /*num_k_blocks*/, bool /*last*/) const {
+    ALWI void operator()(uint32_t /*block*/, uint32_t /*num_k_blocks*/, bool last) const {
+        constexpr bool relu_armed = act_relu && !has_bias;
         constexpr uint32_t n = block_m_tiles * block_k_tiles;
         constexpr uint32_t chunk = ckl::DEST_AUTO_LIMIT;
         cb_wait_front(cb_act_tiles, n);
@@ -172,6 +187,11 @@ struct TransposeActKBlock {
         reconfig_data_format_srca(cb_act_tiles);
         pack_reconfig_data_format(cb_act_transposed);
         PACK((llk_pack_reconfig_l1_acc(0)));
+        if constexpr (relu_armed) {
+            if (last) {
+                pack_relu_config(ReluConfig::none());
+            }
+        }
         transpose_init(cb_act_tiles);
         for (uint32_t t = 0; t < n; t += chunk) {
             const uint32_t c = (n - t) < chunk ? (n - t) : chunk;
@@ -184,6 +204,11 @@ struct TransposeActKBlock {
             }
             tile_regs_release();
         }
+        if constexpr (relu_armed) {
+            if (last) {
+                pack_relu_config(ReluConfig::zero());  // re-arm for the matmul's final pack
+            }
+        }
         cb_push_back(cb_act_transposed, n);
         cb_pop_front(cb_act_tiles, n);
     }
@@ -192,6 +217,17 @@ using PreKBlock = std::conditional_t<transpose_a, TransposeActKBlock, ckl::NoPre
 constexpr auto mm_init_mode =
     transpose_a ? ckl::matmul_config::InitMode::ShortAfterPreKBlock : ckl::matmul_config::InitMode::Short;
 
+// PACK_RELU disarm after the last K-block's final pack (OutWithRelu arms it and never disarms it).
+struct DisarmReluAfterLast {
+    ALWI void operator()(uint32_t /*block*/, uint32_t /*num_k_blocks*/, bool last) const {
+        if (last) {
+            pack_relu_config(ReluConfig::none());
+        }
+    }
+};
+
+// The helper walk's epilogue slots: an Out walk (no bias) carries the activation on its final pack; an Interm walk
+// leaves the block to the bias epilogue, which carries it.
 template <ckl::LastBlockTarget target>
 ALWI void run_matmul(
     CircularBuffer& act_buf,
@@ -199,19 +235,28 @@ ALWI void run_matmul(
     CircularBuffer& out_buf,
     CircularBuffer& interm_buf,
     const ckl::MatmulBlockShape& shape) {
+    constexpr bool out_target = target != ckl::LastBlockTarget::Interm;
+    constexpr bool relu_out = out_target && act_relu;
+    constexpr auto walk_target = relu_out ? ckl::LastBlockTarget::OutWithRelu : target;
+    using PostKBlock = std::conditional_t<relu_out, DisarmReluAfterLast, ckl::NoPostKBlock>;
+    using Act = std::conditional_t<out_target, PackAct, ckl::NoneActivation>;
     ckl::matmul_block<
         /*transpose=*/transpose_b,
         /*packer_l1_acc=*/true,
-        target,
+        walk_target,
         ckl::OutputCBLayout::TileRowMajor,
         mm_init_mode,
         act_resident ? ckl::InputPolicy::WaitAndRetainOnLastBlock : ckl::InputPolicy::WaitAndPopPerKBlock,
         weight_resident ? ckl::InputPolicy::WaitAndRetainOnLastBlock : ckl::InputPolicy::WaitAndPopPerKBlock,
         ckl::NoPostCompute,
         PreKBlock,
-        ckl::NoPostKBlock,
+        PostKBlock,
         /*untilize_block_ct_dim=*/0,
-        LastKBlockInnerDim>(
+        LastKBlockInnerDim,
+        ckl::NoIn0Source,
+        ckl::NoIn1BaseOffset,
+        /*caller_owns_pack_target=*/false,
+        Act>(
         act_buf,
         weight_buf,
         out_buf,
@@ -221,7 +266,7 @@ ALWI void run_matmul(
         PreKBlock{},
         /*in1_per_core_w=*/block_n_tiles,
         /*out_row_width=*/block_n_tiles,
-        ckl::NoPostKBlock{},
+        PostKBlock{},
         LastKBlockInnerDim{});
 }
 
@@ -232,7 +277,11 @@ ALWI void run_bias_epilogue(CircularBuffer& partials_buf, CircularBuffer& bias_b
     if constexpr (activation == ACT_RELU) {
         pack_relu_config(ReluConfig::zero());
     }
-    add_bias_bcast_rows<BiasBroadcast::RowBroadcast, OutputCBLayout::TileRowMajor>(
+    add_bias_bcast_rows<
+        BiasBroadcast::RowBroadcast,
+        OutputCBLayout::TileRowMajor,
+        bias_add_config::NoPostBias,
+        PackAct>(
         partials_buf,
         bias_buf,
         out_buf,
@@ -249,6 +298,10 @@ void kernel_main() {
 
     // matmul maps in0 -> SrcB, in1 -> SrcA: Reverse is mandatory.
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_in0, cb_weight_tiles, cb_output_tiles);
+    // The packer-thread SFPU activation's init: once at boot (matmul_block / add_bias_bcast_rows never issue it).
+    if constexpr (PackAct::activation != KernelActivation::NONE) {
+        ckl::ActivationInitHelper<PackAct::activation, PackAct::param0, PackAct::param1>::init();
+    }
 
     CircularBuffer act_buf(cb_in0), weight_buf(cb_weight_tiles), out_buf(cb_output_tiles), interm_buf(cb_interm);
 
@@ -265,7 +318,9 @@ void kernel_main() {
                 num_k_blocks,
                 last_block_k_tiles,
                 /*stream_out=*/true,
-                transpose_b>(cb_act_tiles, cb_weight_tiles, cb_partials, cb_output_tiles);
+                transpose_b,
+                PackAct,
+                /*out_relu=*/act_relu>(cb_act_tiles, cb_weight_tiles, cb_partials, cb_output_tiles);
         }
     } else if constexpr (!has_bias) {
         const auto shape = ckl::MatmulBlockShape::of(

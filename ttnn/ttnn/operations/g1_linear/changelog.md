@@ -1726,3 +1726,32 @@ None. The B delivery uses `dataflow_kernel_lib` `McastArgs` faces (one-shot fixe
   - `test_g1_linear_regimes.py::test_transpose_regime` (7 plan pins: transpose_a keeps R1b-bank; transpose_b falls to flat R1b / R1a; R1e both ways).
   - Probe `tests/ttnn/unit_tests/operations/g1_linear/probes/probe_001.py` (accuracy numbers).
   - `test_g1_linear.py` total: 132 / 132 passed.
+
+## Refinement 2 — Fused activations: relu, silu, gelu (with and without bias)
+- Date: 2026-11-27
+- What was done:
+  - **SUPPORTED.** `activation` now lists `none`, `relu`, `silu` and `gelu`. Both the `activation=` string / `UnaryWithParam` form and `program_config.fused_activation` reach it through the existing `canonical_activation`; `UnaryWithParam(GELU)` without a 0.0 parameter stays `gelu_approx`, which is outside TARGET.
+  - **Host.** `ACTIVATIONS = {none: 0, relu: 1, silu: 2, gelu: 3}`. The `NONE_RAW_WALK` gate no longer requires `activation == "none"`, so a no-bias activation takes whichever walk `none` would.
+  - **Compute** (`g1_linear_compute.cpp`, one kernel for every regime incl. R4). `PackAct` = `SiluActivation` / `GeluActivation<0>` (exact erf) / `NoneActivation`. `ActivationInitHelper<…>::init()` runs once after `compute_kernel_hw_startup`. Every activation runs on the accumulated block's final pack, never on a partial and never in a second pass:
+    - bias: `add_bias_bcast_rows<RowBroadcast, TileRowMajor, NoPostBias, PackAct>`; relu keeps the PACK_RELU arm/disarm around it.
+    - no bias, helper walk: `OutWithRelu` + `DisarmReluAfterLast` (a `PostKBlockFn`), or `Out` + `Activation = PackAct`. The helper arms PACK_RELU at the last K-block and never disarms it, so without the disarm the next block's / batch's spills would be clamped. Under transpose_a, `TransposeActKBlock` runs after the arm, so it disarms around its transpose packs and re-arms afterwards (A is never clamped).
+    - no bias, raw walk (`kw::matmul_accumulate_interm<…, stream_out, transpose_in1, Activation, out_relu>`): the streamed identity copy of the last K-block is the final pack. `copy_tiles<batch, Activation>` swaps `tile_regs_wait` for `apply_activation_from_pack`, and `out_relu` arms PACK_RELU only around each row group's copy (disarmed before the walk's next partial pack). A `static_assert` keeps the Interm (`stream_out == false`) walk activation-free.
+  - `activation == none` compiles the same instantiations as before (every new template argument defaults to the old behaviour), so no LOOSE_CASE kernel changed.
+  - Reused: the helper Out walk, the raw streamed walk, the bias helper, the existing relu-with-bias arm, `canonical_activation`. Added: the `PackAct` alias, the boot init, the PostKBlock disarm, and the `Activation` / `out_relu` template slots on the raw walk's copy. No CB, kernel file or descriptor branch was added.
+- Accuracy achieved (probe_003, bf16 × bfp8, HiFi2, fp32 DEST, raw walk): relative RMS 0.0047 (relu), 0.0054 (silu), 0.0053 (gelu), against 0.0047 for none, on [1024×3072×3072, 4096×3072×3072, 512×5120×8192, 2048×3072×12288]. Every golden tolerance holds.
+- Golden test progress: all 1512 activation ∈ {relu, silu, gelu} cells were run: 1080 passed, 216 skipped (INVALID: dram_sharded × transpose), 216 xfailed (only the permanent `{fp32, fp32_dest_acc_en=False}` EXCLUSION), 0 failed, 0 XPASS.
+  - Regression: `test_g1_linear.py` (132), `test_regression.py`, and all of `test_translated.py` (incl. `test_linear_with_compound_activation`, `test_linear_fused_activation_numerical_stability`, `test_linear_by_passing_in_1D_systolic_array_program_config`, 34 activation cases): 315 passed, 17 pre-existing skips (Wormhole shapes, in1 CB over L1), 0 failed.
+- Perf (verifier note "build it performantly"). The activation is fused into the raw walk rather than falling back to the helper. Measured with `test_g1_linear_act_perf.py` under `--profile`, 4096×3072×3072, bf16 × bfp8, HiFi2, 110 cores, device kernel ns:
+
+  | act | raw walk (fused copy) | helper Out walk |
+  |---|---|---|
+  | none | 341.8 µs | 360.7 µs |
+  | relu | 341.3 µs | 359.1 µs |
+  | silu | 434.6 µs | 429.3 µs |
+  | gelu | 543.7 µs | 538.9 µs |
+
+  - relu is free, and the raw walk keeps its 5% win.
+  - silu / gelu cost about 93 / 200 µs on either walk; the raw-vs-helper gap there (~1%) is noise. **The bottleneck is the packer-thread SFPU payload**, about 0.8 / 1.8 µs per output tile. Exact-erf GELU on fp32 DEST is a degree-16 rational plus a reciprocal per element; the MUST rule forbids the approximation. It only overlaps the math thread during the last K-block, because DEST has two halves and the packer can lag by at most one subblock.
+  - **Next lever (not taken; scheme change, out of this generality refinement's scope):** defer block i's activated copy-out from `cb_partials` into block i+1's K-walk, one row group per K-block pass. The SFPU work (~2.4k cycles per tile for gelu) would then hide behind the matmul (~3.4k cycles per tile at K = 96 tiles). Cost: a second `cb_partials` block in L1 (ledger row) and a tail on the core's last block.
+- Issues encountered: the helper `OutWithRelu` never disarms PACK_RELU and arms it before the `PreKBlockFn`. Both are handled in-kernel as described above (no helper change).
+- Tests added: `tests/ttnn/unit_tests/operations/g1_linear/test_g1_linear_act_perf.py` (raw vs helper walk × none / relu / silu / gelu, profiler probe with an RMS sanity check); probe `probes/probe_003.py` (raw-walk activation accuracy on four compute-bound shapes).

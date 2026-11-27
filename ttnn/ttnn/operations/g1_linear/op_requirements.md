@@ -110,7 +110,7 @@ pre-pass, as designed in `op_design.md` ("Transposes", "Mechanism caps", CB `cb_
 - `test_regression.py` stays bit-identical;
 - no LOOSE_CASE regresses beyond noise (~3%).
 
-### [ ] Refinement 2 — Fused activations: relu, silu, gelu (with and without bias)
+### [x] Refinement 2 — Fused activations: relu, silu, gelu (with and without bias)
 
 **Goal**: add `"relu"`, `"silu"`, `"gelu"` to `SUPPORTED["activation"]`, for both the `activation=` string /
 `UnaryWithParam` form and `program_config.fused_activation`. Implement the `op_design.md` Epilogue table:

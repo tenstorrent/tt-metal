@@ -106,8 +106,9 @@ SUPPORTED = {
     "placement": ["interleaved", "dram_sharded"],
     # row: Interm walk + add_bias_bcast_rows on the accumulated block (epilogue_block).
     "bias": ["none", "row"],
-    # relu / silu / gelu are a later refinement (op_design.md, Epilogue table).
-    "activation": ["none"],
+    # relu / silu / gelu (Refinement 2; op_design.md, Epilogue table): fused into the accumulated block's final pack
+    # (relu = PACK_RELU, silu / gelu = packer-thread SFPU, gelu the exact erf form; "gelu_approx" stays outside).
+    "activation": ["none", "relu", "silu", "gelu"],
     # a / b (Refinement 1; op_design.md, Transposes): the readers / injectors read the stored operand in transposed
     # tile order; compute transposes in-tile (A: transpose_act_kblock into cb_act_transposed; B: the matmul's in1
     # unpack transpose). dram_sharded x a / b is INVALID (feature_spec).
