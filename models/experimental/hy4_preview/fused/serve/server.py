@@ -70,6 +70,8 @@ class Server:
         self.engine = engine
         self.log = open(out / "requests.jsonl", "a", buffering=1) if out else None
         self.scheduler = Scheduler(cfg, self.engine, eos_id=self.encoder.eos_id, on_done=self._done)
+        if out:  # (one line before every device call of a prefill pass: a hung pass is the last line)
+            self.scheduler.pass_log = open(out / "prefill_passes.log", "a", buffering=1)
         self.pool = ThreadPoolExecutor(cfg.host_workers, thread_name_prefix="host")
         self.loop = None
         self.t0 = time.time()
@@ -239,15 +241,31 @@ class Server:
 
     async def model_switch(self, request):
         """POST /admin/model?sync_before_read=0|1&spin_wait=0|1: switches of the decode model on the device, from
-        its next pass on (an engine on the device only)."""
+        its next pass on (an engine on the device only). POST /admin/model?prefill_grid=512: prefill passes restart
+        on that grid (default 4096; 512 is equal in every bit on the device): it clears the store (as
+        /admin/clear_store, once no request is being served) and the grid changes with the clear; GET /stats
+        "prefill_grid" shows the grid in force."""
+        out = {}
+        if "prefill_grid" in request.query:  # (host-side: any engine; the others are the device model's)
+            try:
+                self.scheduler.set_grid(int(request.query["prefill_grid"]))
+            except ValueError as error:
+                return web.json_response({"error": str(error)}, status=400)
+            out["prefill_grid_asked"] = int(request.query["prefill_grid"])
+            out["prefill_grid"] = self.scheduler.grid  # (in force now; the asked one from the store's clear on)
+            if set(request.query) == {"prefill_grid"}:
+                return web.json_response(out)
         dm = getattr(getattr(self.engine, "model", None), "dm", None)
         if dm is None:
             return web.json_response({"error": "no model on a device behind this server"}, status=400)
-        out = {}
         for name in ("sync_before_read",):
             if name in request.query:
                 setattr(dm, name, request.query[name] not in ("0", "false", ""))
             out[name] = getattr(dm, name, None)
+        if "probe_every" in request.query:  # (BoardEngine's probes: the pass replayed behind every Nth pass)
+            self.engine.probe_every = int(request.query["probe_every"])
+            self.engine.probe_replays = int(request.query.get("probe_replays", self.engine.probe_replays))
+        out["probe_every"] = getattr(self.engine, "probe_every", 0)
         if "spin_wait" in request.query:  # (serve/spin_wait.py; a new estimate from its first pass on)
             from models.experimental.hy4_preview.fused.serve.spin_wait import SpinWait
 

@@ -74,7 +74,10 @@ def accept_ge(name: str) -> tuple:
 class ServeConfig:
     # ---- the device ----------------------------------------------------------------------------------------------
     rows: int = 8  # decode rows per pass
-    chunk: int = 4096  # tokens of a prefill pass; a prefill starts on this grid (the stripe period)
+    chunk: int = 4096  # the most tokens of a prefill pass (the stripe period)
+    # A prefill pass starts at a multiple of this (0: of ``chunk``). The emulated engine's; the device's engine says its
+    # own (BoardEngine.grid = PrefillDecodeModel(prefill_grid=)), and the scheduler takes the engine's.
+    grid: int = 0
     kv_tokens: float = 6e6  # the pool of the KV store, tokens (frames of 8192)
     max_context: int = 1048576  # prompt + output a request may have (a decode row's table: 128 frames)
 

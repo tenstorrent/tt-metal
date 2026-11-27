@@ -42,7 +42,30 @@ def dist(a, digits=1):
     }  # fmt: skip
 
 
-def analyze(run: Path) -> dict:
+def prefill_fit(reqs) -> dict | None:
+    """A prefill pass by what it holds: least squares over the one-pass requests of ("ready" - "pf_start" = copy-in +
+    ONE pass with its restore + copy-out) on the pass's real tokens (prompt - restart) and the context before it
+    (restart). Requests whose pass stood behind other work (more than 1.5 x the median) are left out. None with
+    fewer than 20 such requests. The whole server log is used, not only the profiling phase: a pass costs the same."""
+    import numpy as np
+
+    one = [r for r in reqs if r.get("passes") == 1 and r.get("ready") is not None and r.get("pf_start") is not None]
+    if len(one) < 20:
+        return None
+    x = np.array([(1.0, r["prompt"] - r["restart"], r["restart"]) for r in one])
+    y = np.array([r["ready"] - r["pf_start"] for r in one])
+    ok = y < 1.5 * np.median(y)
+    coef = np.linalg.lstsq(x[ok], y[ok], rcond=None)[0]
+    return {
+        "requests": int(ok.sum()),
+        "fixed_s": round(float(coef[0]), 4),
+        "per_token_s": float(coef[1]),
+        "per_context_token_s": float(coef[2]),
+        "rms_s": round(float(np.sqrt(np.mean((x[ok] @ coef - y[ok]) ** 2))), 4),
+    }
+
+
+def analyze(run: Path, fit: bool = False) -> dict:
     reqs = [json.loads(line) for line in open(run / "server" / "requests.jsonl")]
     stats = [json.loads(line) for line in open(run / "server" / "stats.jsonl")]
     phase = {}
@@ -147,6 +170,14 @@ def analyze(run: Path) -> dict:
         "kv_tokens": float(b["kv_capacity_tokens"]),
         "max_context": int(json.load(open(run / "server" / "stats_final.json")).get("max_context", 786432)),
     }
+    out["prefill_fit"] = prefill_fit(reqs)
+    if fit and out["prefill_fit"] is not None:  # (the pass by its real tokens and its context, not the run's mean)
+        f = out["prefill_fit"]
+        out["config"].update(
+            prefill_pass_s=f["fixed_s"],
+            prefill_per_token_s=max(f["per_token_s"], 0.0),
+            prefill_per_context_token_s=max(f["per_context_token_s"], 0.0),
+        )
     return out
 
 
@@ -155,8 +186,14 @@ if __name__ == "__main__":
     ap.add_argument("run")
     ap.add_argument("--json")
     ap.add_argument("--config", help="write the measured costs as a ServeConfig file")
+    ap.add_argument(
+        "--fit",
+        action="store_true",
+        help="the configuration's prefill pass as fixed + per real token + per context token (the fit of the one-pass "
+        "requests) in place of the run's mean pass: what a pass costs once passes start on a finer grid",
+    )
     args = ap.parse_args()
-    result = analyze(Path(args.run))
+    result = analyze(Path(args.run), fit=args.fit)
     print(json.dumps(result, indent=1))
     if args.json:
         Path(args.json).write_text(json.dumps(result, indent=1))

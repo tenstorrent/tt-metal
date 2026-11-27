@@ -96,6 +96,7 @@ class EmulatedEngine:
     def __init__(self, cfg: ServeConfig, filler_ids: Sequence[int] = (0,), eos_id: int | None = None):
         self.cfg = cfg
         self.rows, self.chunk = cfg.rows, cfg.chunk
+        self.grid = cfg.grid or cfg.chunk  # a prefill pass starts at a multiple of it (set_grid changes it)
         assert cfg.rows in (8, 16) or not cfg.pass_rows, "the measured pass model is for the 8-row and the 16-row program"
         self.filler = list(filler_ids)
         self.eos_id = eos_id
@@ -134,6 +135,11 @@ class EmulatedEngine:
         self.busy_s[kind] += seconds
         self.late_s += max(time.perf_counter() - end, 0.0)
 
+    def set_grid(self, grid: int) -> None:
+        """A prefill pass may start at a multiple of ``grid`` from now on (the scheduler calls it on a cleared store)."""
+        assert grid >= 32 and grid % 32 == 0 and self.chunk % grid == 0, grid
+        self.grid = int(grid)
+
     def copy_in(self, pairs) -> None:
         self.count["copy_in"] += 1
         self.frames_copied += len(pairs)
@@ -150,7 +156,7 @@ class EmulatedEngine:
         self._spend("copy", self.cfg.copy_cost(len(pairs), out=False))
 
     def prefill_pass(self, start: int, end: int, ids) -> None:
-        assert start % self.chunk == 0 and 0 < end - start <= self.chunk and end <= len(ids), (start, end, len(ids))
+        assert start % self.grid == 0 and 0 < end - start <= self.chunk and end <= len(ids), (start, end, len(ids))
         self.count["prefill"] += 1
         self._spend("prefill", self.cfg.prefill_cost(start, end))
 

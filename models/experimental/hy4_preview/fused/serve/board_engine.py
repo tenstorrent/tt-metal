@@ -35,6 +35,7 @@ class BoardEngine:
 
             self.clock = model._pass_clock = PassClock().install(model)
         self.rows, self.chunk = model.rows, model.prefill_chunk
+        self.grid = int(model.prefill_grid)  # a prefill pass starts at a multiple of it (the scheduler's restart grid)
         self.pool_frames = model.pool_frames  # frames of 8,192 positions the store manages
         self.bench_frames = model.bench_frames
         self.max_context = model.max_positions  # prompt + output of one conversation
@@ -50,6 +51,21 @@ class BoardEngine:
         self.rows_in_passes = 0
         self.block_rows, self.accepted = {}, {}  # blocks by their rows; by (drafts, drafts accepted)
         self._cost = None
+        # PROBES (probe_every > 0; POST /admin/model?probe_every=N[&probe_replays=R]): behind every Nth pass of
+        # blocks the SAME pass again R times back to back behind one synchronize (DecodeModel.time_pass: the same
+        # rows, tokens and positions; idempotent), next to what the host waited for that pass in the loop: the
+        # device's pass for exactly this layout and these contexts against its wait in the loop. Not counted as
+        # decode time. Samples: (conversations, rows in use, the longest position of a row, the wait ms, the replay ms)
+        self.probe_every, self.probe_replays, self.probes, self.probe_s = 0, 10, [], 0.0
+
+    def set_grid(self, grid: int) -> None:
+        """A prefill pass may start at a multiple of ``grid`` from now on: PrefillDecodeModel.prefill_grid (the
+        stack's ONE trace takes a chunk from any 32-row tile; the grid is the host's rule) and this engine's. On the
+        thread that owns the device (the scheduler calls it there, on a cleared store)."""
+        grid = int(grid)
+        assert grid >= 32 and grid % 32 == 0 and self.chunk % grid == 0, f"prefill_grid {grid}"
+        self.model.prefill_grid = grid
+        self.grid = grid
 
     @classmethod
     def open(cls, **kwargs) -> "BoardEngine":
@@ -150,11 +166,32 @@ class BoardEngine:
         out = [BlockResult(*r) for r in self.model.decode_blocks(blocks)]
         self._spent("decode", "decode", t0)
         self.rows_in_passes += live
+        if self.probe_every and self.count["decode"] % self.probe_every == 0 and len(self.probes) < 5000:
+            dm, t1 = self.model.dm, time.perf_counter()
+            wait = dm.last_wait_s
+            if wait is not None and dm._trace_id is not None:
+                replay = dm.time_pass(self.probe_replays)
+                self.probes.append((len(blocks), live, max(b.position + len(b.rows) for b in blocks), round(1e3 * wait, 3), round(replay, 3)))
+                self.probe_s += time.perf_counter() - t1
         for b, r in zip(blocks, out):  # (the scheduler's statistics: blocks by rows, by (drafts, accepted))
             self.block_rows[len(b.rows)] = self.block_rows.get(len(b.rows), 0) + 1
             key = (len(b.drafts), r.accepted)
             self.accepted[key] = self.accepted.get(key, 0) + 1
         return out
+
+    def probe_summary(self) -> dict:
+        """The probes by rows in use and by the longest context of the pass: [samples, the wait in the loop ms, the
+        same pass replayed back to back ms] (means), and the samples themselves."""
+        def mean(v):
+            return round(sum(v) / len(v), 3)
+
+        by_rows, by_ctx = {}, {}
+        for users, rows, top, wait, replay in self.probes:
+            by_rows.setdefault(rows, []).append((wait, replay))
+            edge = next(e for e in (8192, 65536, 131072, 262144, 1 << 40) if top <= e)
+            by_ctx.setdefault(f"<= {edge}" if edge < 1 << 40 else "> 262144", []).append((wait, replay))
+        fold = lambda d: {str(k): [len(v), mean([a for a, _ in v]), mean([b for _, b in v])] for k, v in sorted(d.items(), key=lambda kv: str(kv[0]))}
+        return dict(samples=len(self.probes), seconds=round(self.probe_s, 2), by_rows=fold(by_rows), by_longest_context=fold(by_ctx), last=self.probes[-600:])
 
     def pass_cost(self, live_rows: int) -> float:
         """Seconds of a pass with that many rows in use: the measured pass by its live rows (serve/config.py: the
