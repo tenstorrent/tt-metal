@@ -97,11 +97,20 @@ def accessor_args(tensor):
 
 
 def cb_descriptor(index, dtype, pages, cores):
+    return shared_cb_descriptor((index,), dtype, pages, cores)
+
+
+def shared_cb_descriptor(indices, dtype, pages, cores):
+    """One L1 buffer of pages tiles seen through several CB indices (each kernel thread keeps its own pointers per
+    index): a compute kernel reads the same tiles once as a matmul operand and once unpacked straight to an fp32 dest
+    (compute_kernel's unpack_to_dest_fp32 is per index)."""
     page_bytes = TILE_BYTES[dtype]
     return ttnn.CBDescriptor(
         total_size=pages * page_bytes,
         core_ranges=cores,
-        format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=index, data_format=dtype, page_size=page_bytes)],
+        format_descriptors=[
+            ttnn.CBFormatDescriptor(buffer_index=index, data_format=dtype, page_size=page_bytes) for index in indices
+        ],
     )
 
 

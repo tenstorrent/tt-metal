@@ -47,11 +47,17 @@ from models.demos.qwen38_flash_next.tt.hyper_connection import HyperConnection
 from models.demos.qwen38_flash_next.tt.matmul_configs import decode_configs_in_layout
 from models.demos.qwen38_flash_next.tt.moe import MoEConfig, Qwen38MoE
 from models.demos.qwen38_flash_next.tt.ple import PLEConfig, Qwen38PLE
+from models.demos.qwen38_flash_next.tt.ple_slots import ple_settle, ple_start_history, ple_write_slots
 from models.demos.qwen38_flash_next.tt.ple_state import PLEUserState
 from models.demos.qwen38_flash_next.tt.qsa_indexer import IndexerConfig
 from models.demos.qwen38_flash_next.tt.row_split import zero_
 from models.demos.qwen38_flash_next.tt.slot_attention import Qwen38SlotAttention
 from models.demos.qwen38_flash_next.tt.slots import per_chip, per_chip_local
+from models.demos.qwen38_flash_next.tt.spec_verify import (
+    mixer_rollback_states,
+    ple_rollback_states,
+    verify_recorded_states,
+)
 
 # GDN, and gated attention with the QSA indexer (Qwen38Attention).
 SUPPORTED_LAYER_TYPES = ("linear_attention", "indexed_attention")
@@ -91,6 +97,10 @@ def gdn_row_prefill():
 
 
 class Qwen38FlashNextDecoderLayer:
+    # Whether verify passes run the one-user-per-chip attention's projections over all inputs at once (set in
+    # __init__ for that attention from QWEN38_SPEC_GDN_SCAN; the other attentions have no verify pass).
+    attention_verify_rows = False
+
     def __init__(
         self,
         mesh,
@@ -169,6 +179,12 @@ class Qwen38FlashNextDecoderLayer:
                     memory_config=ttnn.DRAM_MEMORY_CONFIG,
                     mesh_mapper=ttnn.ShardTensor2dMesh(mesh, dims=(0, None), mesh_shape=tuple(mesh.shape)),
                 )  # [users, 1, L, C] TILE fp32 per mesh row
+                # Verify passes over all inputs at once with the history in prefix slots (tt/ple_slots.py): the GDN's
+                # switch (QWEN38_SPEC_GDN_SCAN, off by default: never ran on the Galaxy), one rule for every per-user
+                # state. The ahead rows come with the model's slot selection (enable_ple_prefix_slots).
+                self.ple_prefix_scan = getattr(args, "spec_gdn_scan", False)
+                self._ple_ahead = None  # inputs 1 .. k of the last verify pass [users, 1, k, C] TILE fp32
+                self._ple_selection = None  # the model's GdnSlotSelection
 
         def hc(name):
             return HyperConnection(
@@ -208,10 +224,14 @@ class Qwen38FlashNextDecoderLayer:
                 tt_ccl,
                 decode_fused=decode_fused,
                 decode_matmul_configs=projection_decode_configs(args, slot_users),
+                prefix_scan=getattr(args, "spec_gdn_scan", False),
             )
             if slot_users is not None:
                 self.attention.init_users(slot_users)
         elif slot_users is not None:
+            # Verify passes run the attention's projections over all their inputs' rows in one call each (P3): the
+            # GDN's verify-rows switch (QWEN38_SPEC_GDN_SCAN, off by default: never ran on the Galaxy).
+            self.attention_verify_rows = getattr(args, "spec_gdn_scan", False)
             self.attention = Qwen38SlotAttention(
                 mesh,
                 args,
@@ -442,9 +462,20 @@ class Qwen38FlashNextDecoderLayer:
 
     def _ple_slots(self, h, slots):
         """PLE term of every user's segment, each with its own n-gram context and conv history. Decode: all the row's
-        users in one PLE call (their histories in ple_history); prefill: one user at a time."""
+        users in one PLE call (their histories in ple_history); verify: that per input, in order (VerifyPass);
+        prefill: one user at a time."""
         if slots.mode == "decode":
             return self._ple_decode_users(h, slots)
+        if slots.mode == "verify" and self.ple_scan_ready:
+            return self._ple_verify_rows(h, slots)
+        if slots.mode == "verify":
+            parts = []
+            for t, step in enumerate(slots.steps):
+                h_t = slots.token_rows(h, t)
+                parts.append(self._ple_decode_users(h_t, step))
+                ttnn.deallocate(h_t)
+                slots.record(t, ple_rollback_states(self))
+            return self._concat_rows(parts)
         n = slots.n_tokens
         hist = self.ple.cfg.history_len
         parts = []
@@ -482,6 +513,66 @@ class Qwen38FlashNextDecoderLayer:
             ttnn.deallocate(h_c)
         return self._join(parts)
 
+    # ------------------------------------------------- PLE verify over all rows, history in prefix slots
+    @property
+    def ple_scan_ready(self):
+        """Whether verify passes run the PLE over all rows (switched on and slots given, enable_ple_prefix_slots)."""
+        return getattr(self, "ple_prefix_scan", False) and getattr(self, "_ple_ahead", None) is not None
+
+    def enable_ple_prefix_slots(self, selection, ahead_blocks):
+        """The ahead rows of ahead_blocks inputs per user (zeros, allocated once, grown only before any trace: the
+        model checks) and the model's slot selection. Nothing without the switch."""
+        if not getattr(self, "ple_prefix_scan", False):
+            return
+        assert not self._ple_pending(), "growing the PLE prefix slots: settle first"
+        self._ple_selection = selection
+        if self._ple_ahead is not None and self._ple_ahead.shape[-2] >= ahead_blocks:
+            return
+        if self._ple_ahead is not None:
+            ttnn.deallocate(self._ple_ahead)
+        users, _, _, channels = self.ple_history.shape
+        self._ple_ahead = ttnn.from_torch(
+            torch.zeros(self.mesh.shape[0] * users, 1, ahead_blocks, channels, dtype=torch.float32),
+            dtype=ttnn.float32,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.mesh,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh, dims=(0, None), mesh_shape=tuple(self.mesh.shape)),
+        )
+
+    def _ple_pending(self):
+        selection = getattr(self, "_ple_selection", None)
+        return selection is not None and selection.pending
+
+    def settle_ple_slots(self):
+        """Every user's history from its selected slot into ple_history (the model writes sel = 0 afterwards)."""
+        if self.ple_scan_ready:
+            sel = self._ple_selection
+            ple_settle(ttnn, self.ple_history, self._ple_ahead, sel.ple_sel, sel.slots)
+
+    def ple_slot_bytes(self):
+        """Device bytes of the ahead rows per chip (logical; 0 without)."""
+        if getattr(self, "_ple_ahead", None) is None:
+            return 0
+        users, _, rows, channels = self._ple_ahead.shape
+        return users * rows * channels * 4
+
+    def _ple_verify_rows(self, h, slots):
+        """A verify pass's PLE over all its rows in one call: each user's history at its slot (ple_start_history), the
+        PLE of every input (PLE.forward_rows), the history after input 0 and the inputs 1 .. n - 1 into the slots. The
+        users that do not take the step keep their history; a user's padding inputs (fewer drafts) are never selected
+        (sel <= its kept inputs - 1). Nothing is recorded for the rollback."""
+        n, sel = slots.n_tokens, self._ple_selection
+        emb = ttnn.concat([step.ngram[self.layer_idx] for step in slots.steps], dim=2)  # [1, 1, n * users, E]
+        masks = getattr(slots, "ple_masks", None)  # made once per pass (Qwen38FlashNextModel._verify_pass)
+        start = ple_start_history(ttnn, self.ple_history, self._ple_ahead, sel.ple_sel, sel.slots, masks=masks)
+        injection, ext = self.ple.forward_rows(h, emb, start, n)
+        ttnn.deallocate(emb)
+        ple_write_slots(ttnn, ext, self.ple_history, self._ple_ahead, start, n, slots.steps[0].keep)
+        for t in (ext, start):
+            ttnn.deallocate(t)
+        return injection
+
     def decode_ngram(self, ids, active):
         """The n-gram embeddings of one decode token per user -> [1, 1, users, E] per mesh row (user u's in row u).
         ids int [rows, users]; active bool [rows, users]: only these users' n-gram contexts advance."""
@@ -514,6 +605,7 @@ class Qwen38FlashNextDecoderLayer:
         """Decode PLE of the row's users: h [1, 1, users, 4H] (user u's token in row u) -> injection, same shape.
         The n-gram embeddings are the step's input (slots.ngram, decode_ngram); a user that does not take the step
         keeps its conv history (slots.keep)."""
+        assert not self._ple_pending(), "a decode step reads the live PLE history: settle the prefix slots first"
         emb = slots.ngram[self.layer_idx]  # [1, 1, users, E], owned by the step's inputs
         injection, next_history = self.ple.forward(h, emb, history_users=self.ple_history)
         keep = slots.keep
@@ -528,8 +620,61 @@ class Qwen38FlashNextDecoderLayer:
         ttnn.deallocate(next_history)
         return injection
 
+    def _concat_rows(self, parts):
+        out = ttnn.concat(parts, dim=2, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        for t in parts:
+            ttnn.deallocate(t)
+        return out
+
+    def _attend_verify(self, x, slots):
+        """A verify pass (VerifyPass) -> [1, 1, n * cols, dim]: the fused GDN in one call over every input's rows
+        (Qwen38GatedDeltaNet.forward_verify_row: only the conv window and the recurrence go token by token); the
+        attention as its decode of each input in order, on its token-major rows, with its projections over all rows in
+        one call each when attention_verify_rows (Qwen38SlotAttention.forward_verify_rows), or its whole block over all
+        rows with the block sum in prefix slots when attention_scan_ready (forward_verify_slots, P4: nothing recorded);
+        the unfused GDN per input. The state after each input is recorded for the rollback."""
+        if self.is_linear and self.attention.decode_fused:  # one call: the projections take every input's rows
+            return self.attention.forward_verify_row(
+                x, slots.steps[0].keep, slots.n_tokens, lambda t: slots.record(t, verify_recorded_states(self))
+            )
+        if not self.is_linear and self.attention_scan_ready:  # the whole block over every input's rows (P4)
+            return self.attention.forward_verify_slots(x, slots.attention_rows)
+        if not self.is_linear and self.attention_verify_rows:  # the projections over every input's rows (P3)
+            return self.attention.forward_verify_rows(
+                x, slots.steps, lambda t: slots.record(t, mixer_rollback_states(self))
+            )
+        parts = []
+        for t, step in enumerate(slots.steps):
+            x_t = slots.token_rows(x, t)
+            if self.is_linear:
+                y = self.attention.forward_decode_row(x_t, step.keep)
+                y = ttnn.reshape(y, (1, 1, y.shape[-2], y.shape[-1]))
+            else:
+                y = self.attention.forward_decode_slots(
+                    x_t, step.cos, step.sin, step.rows, step.positions, step.active, qsa=step.qsa
+                )
+            ttnn.deallocate(x_t)
+            parts.append(y)
+            slots.record(t, mixer_rollback_states(self))
+        return self._concat_rows(parts)
+
+    @property
+    def attention_scan_ready(self):
+        """Whether verify passes run this attention layer's whole block over all rows (P4: the switch, and the block sum's
+        prefix slots, enable_attention_prefix_slots; the MTP head's layer never gets them, see there)."""
+        return getattr(self, "attention_verify_rows", False) and self.attention.indexer.prefix_ready
+
+    def enable_attention_prefix_slots(self, selection, ahead_blocks):
+        """The QSA block sum's prefix slots (SlotQSAIndexer.enable_prefix_slots); nothing without the switch."""
+        if not getattr(self, "attention_verify_rows", False):
+            return
+        self.attention.reset_state()  # the live sum the slots extend (allocated once)
+        self.attention.indexer.enable_prefix_slots(selection, ahead_blocks)
+
     def _attend_slots(self, x, slots):
         """The block for one user per chip: GDN per user segment, or Qwen38SlotAttention."""
+        if slots.mode == "verify":
+            return self._attend_verify(x, slots)
         if not self.is_linear:
             if slots.mode == "prefill":
                 return self.attention.forward_prefill_slots(x, slots.cos, slots.sin, slots.chunk)
@@ -758,7 +903,7 @@ class Qwen38FlashNextDecoderLayer:
         slots: one user per chip (tt/slots.py SlotPass); the other per-call arguments are then unused.
         split: a row-split prefill step (tt/row_split.py; mode "prefill"): N = the step's tokens per row, each mesh row
         its own part of ONE prompt; ple_input_ids are the rows' token ids and cos / sin the rows' own positions."""
-        assert mode in ("prefill", "decode"), mode
+        assert mode in ("prefill", "decode") or (mode == "verify" and slots is not None), mode
         assert split is None or mode == "prefill", "row-split is a prefill mode"
         # The layer carries the full four-stream residual in and out.
         residual = (1, 1, h.shape[-2], self.args.hc_count * self.args.dim)

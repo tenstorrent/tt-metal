@@ -37,6 +37,8 @@ module is the only Flash-Next code that reads these environment variables (tests
 | QWEN38_HF_OVERRIDES           | RoPE without vLLM (none: config.json's)    | YaRN    |
 | QWEN38_PREFIX_CACHE           | prefix caching on the vLLM server          | 0       |
 | QWEN38_PREFIX_CACHE_SNAPSHOTS | GDN / PLE state snapshots per user (cache) | 4       |
+| QWEN38_SPEC_GDN_SCAN          | verify rows: GDN scan, PLE, attn proj      | 1       |
+| QWEN38_KV_WRITE_TRANSPOSED    | attention KV write: heads on dim 1         | 1       |
 | QWEN35_GDN_STATE_BF16         | bf16 GDN recurrent state (not supported)   | 0       |
 | QWEN35_GDN_DECODE_BF16        | bf16 unfused GDN decode (not supported)    | 0       |
 
@@ -139,6 +141,23 @@ GDN_DECODE_BF16_ENV = "QWEN35_GDN_DECODE_BF16"
 # (DRAM per chip: the model logs it).
 PREFIX_CACHE_ENV = "QWEN38_PREFIX_CACHE"
 PREFIX_CACHE_SNAPSHOTS_ENV = "QWEN38_PREFIX_CACHE_SNAPSHOTS"
+# Speculative verify steps run the GDN recurrence of all k + 1 inputs in one program that keeps every prefix state in a
+# slot (tt/fused/gdn_verify.py, tt/gdn_slots.py), instead of k + 1 gdn_decode calls, state snapshots and a commit.
+# On by default since the 48-layer Galaxy bench passed with it (2026-11-26, real checkpoint, ISL 1024, batch 32, MTP):
+# one extra verify input costs ~3 ms per step on device (the step-per-input path ~29 ms), and the GDN verify kernels
+# are bitwise equal to gdn_decode (2026-11-24); the 4-layer stack with the PLE / attention rows on equals off.
+SPEC_GDN_SCAN_ENV = "QWEN38_SPEC_GDN_SCAN"
+# A traced speculative step merges its greedy ids on device (needs device_token_feedback, whose merge it uses): the
+# verify trace copies its picks into the MTP head's ids, so the MTP replay follows the verify replay without a host
+# read and write between them, and the MTP draft chain feeds itself (each depth merges its drafts on device, the next
+# depth embeds them; tt/spec_trace.py DeviceChain). One wait and small id reads per step instead of a wait, a
+# candidate read and a host merge for the picks, the drafts and every chain depth.
+SPEC_DEVICE_FEEDBACK_ENV = "QWEN38_SPEC_DEVICE_FEEDBACK"
+# The one-user-per-chip attention's decode KV write takes each KV head from the head-transposed k / v [1, NKV, B, HD]
+# (a whole-tile slice on dim 1) instead of slicing head g out of [1, B, NKV, HD] on dim 2, which for head 1 is not tile
+# aligned (an untilize / slice / tilize per tensor, ~29 us per attention layer [M, phase97 profile]). On by default (an
+# optimization, bitwise the same rows); off is the old path, for comparing the two on the Galaxy.
+KV_WRITE_TRANSPOSED_ENV = "QWEN38_KV_WRITE_TRANSPOSED"
 
 # Every variable this module reads: no other Flash-Next code may read them.
 SWITCH_ENVS = (
@@ -174,6 +193,9 @@ SWITCH_ENVS = (
     FUSED_CANDIDATES_ENV,
     DEVICE_TOKEN_FEEDBACK_ENV,
     DEVICE_SAMPLING_ENV,
+    SPEC_GDN_SCAN_ENV,
+    SPEC_DEVICE_FEEDBACK_ENV,
+    KV_WRITE_TRANSPOSED_ENV,
 )
 
 # The model card's YaRN (factor 4 over 262,144 positions = 1,048,576), as the serving spec's --hf-overrides.
@@ -453,6 +475,15 @@ class RunConfig:
     # tests/test_device_sampling.py::test_device_sampling_distribution_galaxy shows the gap at the serving settings
     # (T 1.0, top_k 20, top_p 0.95) within sampling noise.
     device_sampling: bool = False
+    # The verify-row paths of a verify step (SPEC_GDN_SCAN_ENV): the GDN prefix-slot scan with the conv over all rows,
+    # the PLE over all rows, the attention's projections over all rows. Off until a 48-layer run passes with it
+    # (SPEC_GDN_SCAN_ENV: the reason and the Galaxy status).
+    spec_gdn_scan: bool = True
+    # A speculative step's picks, drafts and MTP chain merged and fed on device (SPEC_DEVICE_FEEDBACK_ENV); takes effect
+    # with device_token_feedback.
+    spec_device_feedback: bool = True
+    # The attention decode's KV write per head from the head-transposed k / v (KV_WRITE_TRANSPOSED_ENV).
+    kv_write_transposed: bool = True
 
     @classmethod
     def from_env(cls, environ=None):
@@ -499,6 +530,9 @@ class RunConfig:
             fused_candidates=env_flag(FUSED_CANDIDATES_ENV, default=True, environ=environ),
             device_token_feedback=env_flag(DEVICE_TOKEN_FEEDBACK_ENV, default=True, environ=environ),
             device_sampling=env_flag(DEVICE_SAMPLING_ENV, environ=environ),
+            spec_gdn_scan=env_flag(SPEC_GDN_SCAN_ENV, default=True, environ=environ),
+            spec_device_feedback=env_flag(SPEC_DEVICE_FEEDBACK_ENV, default=True, environ=environ),
+            kv_write_transposed=env_flag(KV_WRITE_TRANSPOSED_ENV, default=True, environ=environ),
         )
 
     def apply_to_args(self, args):
@@ -506,7 +540,8 @@ class RunConfig:
         into Qwen38GatedDeltaNet(decode_fused=...), the moe_* fields into MoEConfig.from_args, args.hc_fused and
         args.hc_fused_prefill into HyperConnection(fused=..., fused_prefill=...), decode_matmul_configs into the MoE,
         QSA indexer, GDN and attention decode configs, args.boundary_fused into the layer's DecodeBoundary); the weight
-        loaders and layers read args.fused_input_proj, the model args.fused_candidates."""
+        loaders and layers read args.fused_input_proj, the model args.fused_candidates. args.spec_gdn_scan into
+        Qwen38GatedDeltaNet(prefix_scan=...), args.kv_write_transposed into Qwen38SlotAttention."""
         args.gdn_decode_fused = self.gdn_decode_fused
         args.fused_input_proj = self.fused_projections
         args.ngram_preload = self.ngram_preload
@@ -529,6 +564,8 @@ class RunConfig:
         # (decoder_layer.projection_decode_configs).
         args.decode_matmul_configs = self.decode_matmul_configs
         args.fused_candidates = self.fused_candidates
+        args.spec_gdn_scan = self.spec_gdn_scan
+        args.kv_write_transposed = self.kv_write_transposed
 
     def as_dict(self):
         return asdict(self)

@@ -23,7 +23,6 @@ from models.demos.qwen38_flash_next.tt.moe import (
     EXPERT_WEIGHTS,
     MoEConfig,
     Qwen38MoE,
-    down_program_config,
     split_experts,
 )
 from models.demos.qwen38_flash_next.tt.sparse_moe import (
@@ -327,6 +326,9 @@ def test_moe_block_matches_hf(mesh_device, n_experts, tokens, multicore_router):
     [
         pytest.param(1, id="decode"),  # 8 dispatched rows: L1, k-sum matmul, slices (not one full tile row)
         pytest.param(4, id="slot-decode"),  # 32 dispatched rows: L1, k-sum matmul, the expert split as a view
+        # A speculative verify step's k + 1 rows per user (L1 up to 128 dispatched rows since 2026-11-26, slices):
+        pytest.param(8, id="verify-k1"),  # 64 dispatched rows
+        pytest.param(16, id="verify-k3"),  # 128 dispatched rows
         pytest.param(32, id="decode32"),  # 256 dispatched rows: DRAM, k-sum matmul, slices
     ],
 )
@@ -353,14 +355,18 @@ def each_device(mesh_device, t):
 @torch.no_grad()
 @parametrize_galaxy()
 @pytest.mark.parametrize("memory", ["dram", "l1"])
-def test_expert_split_view_matches_slice_concat(mesh_device, memory):
-    """decode_glue's expert split (a view of the gate/up activation, one tile row of dispatched tokens) against the
-    slice + concat split: the split tensors and the down projection on them are bit-identical, and the split matches
-    torch's per-expert column blocks. Slot decode shape: 4 tokens per row, m = 32 dispatched rows per chip."""
+@pytest.mark.parametrize("inputs", [1, 2, 4])
+def test_expert_split_view_matches_slice_concat(mesh_device, memory, inputs):
+    """decode_glue's expert split (views of the gate/up activation, one per tile row of dispatched tokens; at more
+    than one tile row, row slices + views + one concat) against the expert column slices + concat split: the split
+    tensors and the down projection on them are bit-identical, and the split matches torch's per-expert column
+    blocks. inputs per user: 1 (a slot decode step: 4 tokens per row, m = 32 dispatched rows per chip), 2 and 4 (a
+    verify step of k = 1 and 3: m = 64, 128)."""
     cfg, _, moe, _, _ = _setup(mesh_device, 512, mesh_device.shape[1])
-    epd, inter, n = moe.experts_per_device, cfg.moe_intermediate_size, mesh_device.shape[1]
+    epd, inter = moe.experts_per_device, cfg.moe_intermediate_size
+    n = inputs * mesh_device.shape[1]
     m = n * moe.ep_size
-    assert m == ttnn.TILE_SIZE
+    assert m == inputs * ttnn.TILE_SIZE
     mem = ttnn.L1_MEMORY_CONFIG if memory == "l1" else ttnn.DRAM_MEMORY_CONFIG
     rows = mesh_device.shape[0]
     act_torch = torch.randn(rows, 1, m, epd * inter).to(torch.bfloat16)
@@ -371,7 +377,7 @@ def test_expert_split_view_matches_slice_concat(mesh_device, memory):
         down = ttnn.matmul(
             split,
             moe.w_down,
-            program_config=down_program_config(n, m, inter, cfg.hidden_size, moe.grid),
+            program_config=moe._down_config(split, n, m),
             compute_kernel_config=COMPUTE_HIFI2,
             memory_config=mem,
         )

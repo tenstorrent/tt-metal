@@ -1,0 +1,255 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Speculative decoding on the Galaxy against the plain decode: verify-step cost, tokens per step, ms per token.
+
+Traced, greedy, prompt-lookup drafts (tt/speculative.py, tt/spec_trace.py). One process and one warm-up for the plain
+decode and the verify steps of every --k (the model loads once). For each k:
+- verify step ms (median, host view: writing the k + 1 input sets, the replay and read-back, the commit when a user
+  drops inputs) and its ratio to the plain step;
+- tokens per verify step and ms per output token (decode wall time / output tokens, per user), and the speedup over the
+  plain decode;
+- the users whose output equals the plain greedy output (the one-pass step's dense blocks see more rows per call, so a
+  near-tie may round differently).
+
+The prompts: --prompts long (default) gives each user a different passage of the tech reports with a question about it
+(perf/bench.py long_text_tokens, real prose, a chat prompt); --prompts sample: the bench's sample text, which repeats
+itself (prompt lookup then looks far better than on real requests).
+
+    python models/demos/qwen38_flash_next/perf/bench_spec.py --n-layers 48 --isl 1024 --osl 128 --batch 32 \\
+        --k 1 2 3 4 --out spec.json
+
+The trace region must hold the plain decode traces plus a verify and a commit trace per k and QSA width
+(QWEN38_TRACE_REGION_SIZE).
+"""
+
+import argparse
+import json
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import torch
+
+from models.demos.qwen38_flash_next.perf import bench
+
+
+def parse(argv=None):
+    p = argparse.ArgumentParser(description=__doc__.split("\n")[0], formatter_class=argparse.RawTextHelpFormatter)
+    p.add_argument("--n-layers", type=int, default=None, help="layers (default: all)")
+    p.add_argument("--isl", type=int, default=1024, help="input tokens per user (a multiple of the prefill chunk)")
+    p.add_argument("--osl", type=int, default=128, help="output tokens per user")
+    p.add_argument("--batch", type=int, default=32, help="users (one per chip)")
+    p.add_argument("--k", type=int, nargs="+", default=[1, 2, 3, 4], help="draft tokens per verify step")
+    p.add_argument("--prompts", choices=("long", "sample"), default="long")
+    p.add_argument(
+        "--drafter",
+        choices=("lookup", "mtp"),
+        default="lookup",
+        help="mtp: the model's MTP head (k >= 2: chained drafts)",
+    )
+    p.add_argument("--eager", action="store_true", help="no traces")
+    p.add_argument("--max-seq-len", type=int, default=None, help="default: isl + osl + max k, rounded up to 1024")
+    p.add_argument("--random-weights", action="store_true", help="the random-weight stack (perf/bench.py)")
+    p.add_argument("--random-experts", type=int, default=64)
+    p.add_argument(
+        "--policy",
+        default=None,
+        help="also run one generation whose step width a policy picks among --k (tt/spec_policy.py): 'measured' "
+        "(SpecPolicy on this run's own step time of each k), 'cost' (SpecPolicy, the StepCost estimates) or a "
+        "k-by-live-users table such as '1-8:4,9-16:3,17-32:2'",
+    )
+    p.add_argument("--out", type=Path, help="write the results as JSON")
+    a = p.parse_args(argv)
+    if a.drafter == "mtp":
+        assert not a.random_weights, "--drafter mtp: real weights"
+        if a.policy is not None:
+            assert policy_widths(a), "--drafter mtp with --policy: a width >= 2 in --k (no chain after a width-1 step)"
+    if a.max_seq_len is None:
+        a.max_seq_len = -(-(a.isl + a.osl + max(a.k)) // 1024) * 1024
+    return a
+
+
+def policy_widths(a):
+    """The --k widths a policy picks among: with MTP drafts only k >= 2 (a width-1 step leaves no chain for the next
+    step); the fixed-k runs still cover every --k."""
+    return [k for k in a.k if k >= 2] if a.drafter == "mtp" else list(a.k)
+
+
+def prompts(gen, a):
+    if a.random_weights:
+        g = torch.Generator().manual_seed(0)
+        return torch.randint(10, 2000, (a.batch, a.isl), generator=g)
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(gen.model.args.CKPT_DIR)
+    if a.prompts == "long":
+        return bench.long_text_tokens(tokenizer, a.batch, a.isl)
+    return bench.text_tokens(tokenizer, a.batch, a.isl)
+
+
+def mean_user_rate(gen, spec, plain_ms_per_token):
+    """The mean user's rate of a speculative generation, as serving with per-user progress sees it: the batch here
+    steps until its slowest user is done, so tokens / steps is the slowest user's rate; the mean user gets
+    last_spec_stats' tokens_per_step_mean per step it takes (M0's TPOT is per user). -> {"tokens_per_step_mean_user",
+    "ms_per_token_mean_user", "speedup_mean_user"}."""
+    step_ms = 1e3 * spec.decode_s / max(spec.decode_steps, 1)  # the whole step: verify, MTP chain, host work
+    tokens = gen.last_spec_stats["tokens_per_step_mean"]
+    ms = step_ms / tokens
+    return {
+        "step_ms_full": step_ms,
+        "tokens_per_step_mean_user": tokens,
+        "ms_per_token_mean_user": ms,
+        "speedup_mean_user": plain_ms_per_token / ms,
+    }
+
+
+def differs_until_eos(spec_tokens, plain_tokens, eos_ids):
+    """Where the speculative output leaves the plain greedy one, up to and including each user's first EOS: plain
+    generate repeats the EOS after it, the speculative loop (stop_at_eos=False) keeps decoding, so the tails after the
+    EOS are not comparable -> bool [users, osl]."""
+    differs = spec_tokens != plain_tokens
+    is_eos = torch.isin(plain_tokens, torch.tensor(list(eos_ids), dtype=torch.long))
+    after_eos = (torch.cumsum(is_eos.long(), dim=1) - is_eos.long()) > 0  # positions past the first EOS
+    return differs & ~after_eos
+
+
+def run(gen, a):
+    ids = prompts(gen, a)
+    out_tokens = a.osl - 1  # the prefill picks the first output token
+    t0 = time.perf_counter()
+    plain = gen.generate(ids, a.osl, stop_at_eos=False)
+    eager_step = {"step_ms": 1e3 * plain.decode_s / max(plain.decode_steps, 1)}  # eager: the decode loop's mean
+    plain_split = gen._decode_trace.split_summary(last=plain.decode_steps) if gen.trace else eager_step
+    result = {
+        "config": {k: (str(v) if isinstance(v, Path) else v) for k, v in vars(a).items()},
+        "warm_up": gen.warm_up_report and {"seconds": gen.warm_up_report["seconds"]},
+        "plain": {
+            "steps": plain.decode_steps,
+            "step_ms": plain_split.get("step_ms"),
+            "split": plain_split,
+            "ms_per_token": 1e3 * plain.decode_s / out_tokens,
+            "seconds": time.perf_counter() - t0,
+            "tokens": plain.tokens.tolist(),  # [users, osl]: the greedy reference for offline near-tie checks
+        },
+        "spec": {},
+    }
+    for k in a.k:
+        spec = gen.generate_speculative(ids, a.osl, k, stop_at_eos=False, drafter=a.drafter)
+        if gen.trace:
+            split = gen._verify_traces[k].split_summary(last=spec.decode_steps)
+        else:
+            split = {"steps": spec.decode_steps, "step_ms": 1e3 * spec.decode_s / max(spec.decode_steps, 1)}
+        # Where each user's output first leaves the plain greedy one (osl: never), up to its first EOS: a few tokens in
+        # points at a bug in the verify step, dozens in at a near-tie the one-pass step rounds differently.
+        differs = differs_until_eos(spec.tokens, plain.tokens, gen.eos_token_ids)
+        same = ~differs.any(dim=1)
+        first_difference = torch.where(differs.any(dim=1), differs.float().argmax(dim=1), torch.tensor(a.osl))
+        ms_per_token = 1e3 * spec.decode_s / out_tokens
+        result["spec"][k] = {
+            "verify_steps": spec.decode_steps,
+            "tokens_per_step": out_tokens / spec.decode_steps,
+            "verify_step_ms": split.get("step_ms"),
+            "step_cost": split.get("step_ms", 0) / plain_split["step_ms"] if plain_split.get("step_ms") else None,
+            "split": split,
+            "ms_per_token": ms_per_token,
+            "speedup": result["plain"]["ms_per_token"] / ms_per_token,
+            "users_identical": int(same.sum()),
+            # Acceptance per user (Qwen38FlashNextGenerator.last_spec_stats): tokens_per_step is the slowest user's rate
+            # (the batch steps until every user is done); the mean is what continuous batching would see.
+            "acceptance_mean": gen.last_spec_stats["acceptance_mean"],
+            "acceptance_min": gen.last_spec_stats["acceptance_min"],
+            "acceptance_per_user": gen.last_spec_stats["acceptance_per_user"],
+            "first_difference": first_difference.tolist(),
+            "first_difference_median": float(first_difference.float().median()),
+            "users": int(same.numel()),
+            # the users that leave the plain output: their tokens (the rest equal plain["tokens"])
+            "tokens_differing": {u: spec.tokens[u].tolist() for u in differs.any(dim=1).nonzero().flatten().tolist()},
+            **mean_user_rate(gen, spec, result["plain"]["ms_per_token"]),
+        }
+    if a.policy:
+        from models.demos.qwen38_flash_next.tt.spec_policy import KByLive, SpecPolicy, StepCost, TableCost
+
+        if a.policy == "measured":  # this run's own step time of each k (its fixed-k runs above), at its batch
+            table = {k: result["spec"][k]["step_ms_full"] for k in policy_widths(a)}
+            policy = SpecPolicy(policy_widths(a), cost=TableCost(table))
+        else:
+            # 'cost': the StepCost estimates of our fixed-shape traces (every slot's rows, live or not: trace_users).
+            cost = StepCost(trace_users=gen.batch_size)
+            policy = SpecPolicy(policy_widths(a), cost=cost) if a.policy == "cost" else KByLive(a.policy)
+        assert set(policy.widths) <= set(a.k), f"policy widths {policy.widths} not all in --k {a.k}"
+        spec = gen.generate_speculative(ids, a.osl, max(a.k), stop_at_eos=False, drafter=a.drafter, policy=policy)
+        same = ~differs_until_eos(spec.tokens, plain.tokens, gen.eos_token_ids).any(dim=1)
+        ms_per_token = 1e3 * spec.decode_s / out_tokens
+        result["spec"]["policy"] = {
+            "policy": a.policy,
+            "verify_steps": spec.decode_steps,
+            "tokens_per_step": out_tokens / spec.decode_steps,
+            "ms_per_token": ms_per_token,
+            "speedup": result["plain"]["ms_per_token"] / ms_per_token,
+            "users_identical": int(same.sum()),
+            "acceptance_mean": gen.last_spec_stats["acceptance_mean"],
+            "steps_per_width": gen.last_spec_stats["policy"]["steps_per_width"],
+            "users": int(same.numel()),
+            **mean_user_rate(gen, spec, result["plain"]["ms_per_token"]),
+        }
+    return result
+
+
+def report(result):
+    plain = result["plain"]
+    print(f"plain decode: {plain['step_ms']:.1f} ms/step, {plain['ms_per_token']:.1f} ms/token")
+    print("k  verify ms  cost  tokens/step  ms/token  speedup  identical users  first difference  acceptance mean/min")
+    for k, r in result["spec"].items():
+        if k == "policy":
+            continue
+        cost = f"{r['step_cost']:.2f}x" if r["step_cost"] else "-"
+        print(
+            f"{k}  {r['verify_step_ms']:9.1f}  {cost:>5}  {r['tokens_per_step']:11.2f}  {r['ms_per_token']:8.1f}  "
+            f"{r['speedup']:6.2f}x  {r['users_identical']}/{r['users']}  {r.get('first_difference_median', '-')}  "
+            f"{r.get('acceptance_mean', 0):.3f}/{r.get('acceptance_min', 0):.3f}"
+        )
+    # The batch above steps until its slowest user is done; serving (per-user progress) gives the mean user's rate.
+    print("mean user (per-user progress): k  full step ms  tokens/step  ms/token  speedup")
+    for k, r in result["spec"].items():
+        if "ms_per_token_mean_user" in r:
+            print(
+                f"MEAN_USER {k}  {r['step_ms_full']:8.1f}  {r['tokens_per_step_mean_user']:6.2f}  "
+                f"{r['ms_per_token_mean_user']:7.1f}  {r['speedup_mean_user']:5.2f}x"
+            )
+    r = result["spec"].get("policy")
+    if r:
+        print(
+            f"policy {r['policy']}: {r['tokens_per_step']:.2f} tokens/step, {r['ms_per_token']:.1f} ms/token, "
+            f"{r['speedup']:.2f}x, identical {r['users_identical']}/{r['users']}, acceptance {r['acceptance_mean']:.3f}, "
+            f"steps per width {r['steps_per_width']}"
+        )
+
+
+def main(argv=None):
+    a = parse(argv)
+    mesh = bench.open_mesh()
+    try:
+        gen = bench.build_generator(
+            mesh,
+            SimpleNamespace(
+                random_weights=a.random_weights,
+                n_layers=a.n_layers,
+                max_seq_len=a.max_seq_len,
+                random_experts=a.random_experts,
+            ),
+        )
+        if a.drafter == "mtp":
+            args = gen.model.args
+            gen.model.load_mtp(args.checkpoint(), cache_dir=args.weight_cache_path() / "mtp")
+        gen.trace, gen.spec_tokens = not a.eager, (() if a.eager else tuple(a.k))
+        result = run(gen, a)
+        report(result)
+        if a.out:
+            a.out.write_text(json.dumps(result, indent=1, default=str))
+        gen.release_trace()
+    finally:
+        bench.close_mesh(mesh)
+
+
+if __name__ == "__main__":
+    main()

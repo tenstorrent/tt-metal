@@ -31,6 +31,7 @@ first valid_len are real and the rest right padding) and then decodes in lockste
 Each mesh row keeps its own full-length caches (max_seq_len positions).
 """
 
+import os
 import time
 from pathlib import Path
 
@@ -40,15 +41,30 @@ from loguru import logger
 import ttnn
 from models.demos.blackhole.qwen36.tt.tp_common import tp_mapper
 from models.demos.qwen38_flash_next.sim import PACKER_L1_ACC
+from models.demos.qwen38_flash_next.tt.accept_device import AcceptLayout
+from models.demos.qwen38_flash_next.tt.accept_device import TtnnOps as AcceptOps
+from models.demos.qwen38_flash_next.tt.accept_device import accept_device, accept_state
 from models.demos.qwen38_flash_next.tt.attention import full_head_tables
+from models.demos.qwen38_flash_next.tt.decode_pack_device import (
+    STATE_WIDTH,
+    PackLayout,
+    TtnnOps,
+    build_pack_device,
+    build_pack_from_bits,
+    state_row_ints,
+    state_rows,
+)
 from models.demos.qwen38_flash_next.tt.decoder_layer import Qwen38FlashNextDecoderLayer
 from models.demos.qwen38_flash_next.tt.device_memory import dram_line, dram_per_chip
 from models.demos.qwen38_flash_next.tt.device_sampling import DeviceSampler
-from models.demos.qwen38_flash_next.tt.gdn import gdn_state_dtype
+from models.demos.qwen38_flash_next.tt.fused.gdn_verify import SEL_WIDTH
+from models.demos.qwen38_flash_next.tt.gdn import gdn_state_dtype, verify_keep_rows
+from models.demos.qwen38_flash_next.tt.gdn_slots import GdnSlotSelection, selection_after_commit
 from models.demos.qwen38_flash_next.tt.hyper_connection import HyperConnection, expand_streams
 from models.demos.qwen38_flash_next.tt.lm_head_topk import LMCandidatesOp
 from models.demos.qwen38_flash_next.tt.moe import MoEConfig
 from models.demos.qwen38_flash_next.tt.ngram_embedding import NGramConfig, Qwen38NGramEmbedding
+from models.demos.qwen38_flash_next.tt.ple_slots import slot_masks
 from models.demos.qwen38_flash_next.tt.prefix_cache import PrefixSnapshotIndex, plan_resume
 from models.demos.qwen38_flash_next.tt.row_split import (
     ROW_ALIGN,
@@ -60,7 +76,12 @@ from models.demos.qwen38_flash_next.tt.row_split import (
 )
 from models.demos.qwen38_flash_next.tt.run_config import RunConfig, check_async_tp_reduce
 from models.demos.qwen38_flash_next.tt.sampling import CANDIDATES_PER_CHIP
-from models.demos.qwen38_flash_next.tt.slot_attention import PrefillChunk, QSADecodeInputs, decode_width
+from models.demos.qwen38_flash_next.tt.slot_attention import (
+    PrefillChunk,
+    QSADecodeInputs,
+    decode_width,
+    verify_attention_rows,
+)
 from models.demos.qwen38_flash_next.tt.slot_prefill_inputs import PersistentSlotPrefillInputs
 from models.demos.qwen38_flash_next.tt.slots import (
     DECODE_CQ,
@@ -69,9 +90,14 @@ from models.demos.qwen38_flash_next.tt.slots import (
     SlotDecodeInputs,
     SlotPass,
     SlotTable,
+    VerifyInputs,
+    pack_verify_sets,
+    packed_host_tensor,
     per_chip,
+    row_host_tensor,
 )
 from models.demos.qwen38_flash_next.tt.sparse_moe import Fabric2dBuffers
+from models.demos.qwen38_flash_next.tt.spec_verify import VerifyPass
 from models.demos.qwen38_flash_next.tt.split_trace import SplitStepTrace, trace_split_enabled
 from models.demos.qwen38_flash_next.tt.tp_async_reduce import TPAsyncReducer
 from models.demos.qwen38_flash_next.tt.weight_mapping import check_weight_coverage
@@ -217,6 +243,16 @@ def greedy_part_starts(cols, part):
     GREEDY_GATHER_COLS columns holding c * part (its first vocabulary id)."""
     starts = torch.arange(cols, dtype=torch.float32).repeat_interleave(GREEDY_GATHER_COLS) * part
     return starts.reshape(1, 1, 1, cols * GREEDY_GATHER_COLS)
+
+
+def token_pack_of(model, with_ids):
+    """The token DecodePack of a model: the ids of the chip's mesh row (with_ids) and each PLE layer's n-gram
+    embeddings of the row's users (Qwen38FlashNextModel.token_pack / verify_token_pack)."""
+    widths = {"ids": model.cols} if with_ids else {}
+    for layer in model._ple_layers():
+        assert layer.ngram.dtype in (None, ttnn.bfloat16), "packed n-gram embeddings are bf16"
+        widths[f"ngram.{layer.layer_idx}"] = model.cols * layer.ngram.cfg.embed_dim
+    return DecodePack(widths)
 
 
 def greedy_merge_host(idx, val, part):
@@ -386,6 +422,11 @@ class Qwen38FlashNextModel:
             cache_dir=None if cache_dir is None else cache_dir / "hyper_connection_mixer",
         )
 
+        self.mtp = None  # the MTP head (load_mtp): drafts for speculative decoding
+        self._mtp_last_h = {}  # slot -> its last prompt residual [4H] (host), for mtp_first_draft
+        self.mtp_chains = {}  # k -> tt/mtp.py MtpChain: chained drafts 2..k (prepare_mtp_chain)
+        self.mtp_chain_residual = None  # [1, 1, cols, 4H]: the chain's input residual, shared by every k
+
         # lm_head [1, 1, H, vocab/cols] per chip.
         self.vocab = g["output.weight"].shape[0]
         assert self.vocab % (self.cols * ttnn.TILE_SIZE) == 0, f"vocab {self.vocab} does not split into tiles"
@@ -410,6 +451,8 @@ class Qwen38FlashNextModel:
         # Traced decode (tt/slot_trace.py): the program variants run so far (ensure_warm), and the decode traces, while
         # which no variant that has never run may run.
         self.decode_trace = None
+        self.verify_traces = []  # spec_trace.SlotVerifyTrace of each k: the speculative verify steps' traces
+        self.gdn_selection = None  # GdnSlotSelection with the GDN prefix scan (prepare_gdn_scan)
         self._warm_shapes = set()
         # A decode step looks its RoPE rows up in this table on device (decode_slots_device). Allocated here: a tensor
         # allocated after a trace capture may sit where the trace keeps its temporaries.
@@ -432,6 +475,37 @@ class Qwen38FlashNextModel:
         # The decode token ids in their own device tensor (SlotDecodeInputs.token_ids, shared by every QSA width's
         # trace), written only when they change; off: inside token_pack (run_config.RunConfig.device_token_feedback).
         self.device_token_feedback = run_config.device_token_feedback
+        # A traced speculative step merges its picks and drafts on device and feeds the MTP head and its chain there
+        # (tt/spec_trace.py): needs the device greedy merge and token ids of the feedback.
+        self.spec_device_feedback = run_config.spec_device_feedback and self.device_token_feedback
+        self.mtp_depth_ids = []  # per chain depth 2.., the depth's drafts on device (ensure_mtp_depth_slots)
+        self._mtp_settle_trace = None  # the MTP head's block-sum settle, captured (capture_mtp_settle)
+        # The chained drafts' per-depth position state on device (row d - 2: depth d's, tt/decode_pack_device.py; a chain
+        # trace builds its pack from row 0 and shifts the rows up), allocated with the depth slots; the pack builder.
+        self.mtp_chain_state = None
+        self.mtp_drafts_stack = None  # [depths, cols] uint32 per chip: every chain depth's drafts, newest last
+        # A verify step's position packs built on device from a 64-value state per input set (tt/decode_pack_device.py)
+        # instead of written by the host (~2.4 ms per set of host fields + mesh host tensor at 32 users, 11-26 [M]).
+        self.verify_device_positions = True
+        # Row-replicated id reads from one chip per mesh row (_row_chips_host): 8 reads instead of 32.
+        self.row_reads_one_chip = True
+        # A traced speculative step accepts on device (tt/accept_device.py): the GDN slot selection, the chain's select,
+        # position state and first tokens come from the picks and drafts in an accept trace replayed after the MTP
+        # trace, and the chain is enqueued before the host reads anything (tt/spec_trace.py). Galaxy 2026-11-27: 48L e2e
+        # identical 32/32, select_ms 1.4 -> 0.04. On since the state row's positions go in as integers (typecast, exact
+        # below 2^24; a fp32 bitcast kept 19 bits): Galaxy 2026-11-27 pm, test_galaxy_accept_device bitwise 12/12 at
+        # k = 1 / 2 / 3 with positions up to 2^20, 48L e2e identical 32/32 at k = 1 / 2 / 3. QWEN38_SPEC_ACCEPT_ON_DEVICE=0
+        # turns it off (the host accepts and writes the selection, the chain state and its first tokens).
+        self.spec_accept_on_device = os.getenv("QWEN38_SPEC_ACCEPT_ON_DEVICE", "1") == "1"
+        # A verify step's token rows (ids + n-gram embeddings, the same on every chip of a mesh row) packed once per row
+        # and mapped to the row's chips (slots.row_host_tensor, 8 conversions instead of 32), in their own tensor next
+        # to the per-chip position rows. On by default: Galaxy 2026-11-27, test_galaxy_verify_inputs bitwise and 48L
+        # e2e identical 32/32, inputs_host_tensor_ms 3.0 -> 0.9. QWEN38_VERIFY_ROW_TOKENS=0: one row per chip.
+        self.verify_row_tokens = os.getenv("QWEN38_VERIFY_ROW_TOKENS", "1") == "1"
+        self._accept_ops = None
+        self._chain_state_zero = None
+        self._pack_ops = None
+        self._pack_layout = None
         # Sampled tokens drawn on device from the candidates (tt/device_sampling.py): needs the device token
         # feedback (it combines the draw with the merged greedy ids and feeds the result back). Its persistent inputs
         # are allocated here, before any decode trace, whatever the switches say (a test switches them on a built
@@ -496,6 +570,485 @@ class Qwen38FlashNextModel:
     def _embed(self, tokens, ids=None):
         """Host token ids [rows, N] -> initial residual [1, 1, N, 4H], row r's tokens on mesh row r. ids: the same ids
         already on device (_token_ids; a traced decode's fixed buffer, which the caller keeps)."""
+        full = self.embed_tokens(tokens, ids)
+        h = expand_streams(full, self.args.hc_count)
+        ttnn.deallocate(full)
+        return h
+
+    def load_mtp(self, checkpoint, cache_dir=None):
+        """Build the MTP head (tt/mtp.py) from checkpoint.mtp(); its decoder layer rolls back with the main layers
+        (spec_verify.rollback_states)."""
+        from models.demos.qwen38_flash_next.tt.mtp import Qwen38MtpHead
+
+        self.mtp = Qwen38MtpHead(self, checkpoint.mtp(), cache_dir=cache_dir)
+        return self.mtp
+
+    # ------------------------------------------------- GDN prefix slots of verify steps (QWEN38_SPEC_GDN_SCAN)
+    def _gdn_mixers(self):
+        """Every GDN of the model, the MTP head's included."""
+        layers = list(self.layers) + ([self.mtp.layer] if self.mtp is not None else [])
+        return [layer.attention for layer in layers if layer.is_linear]
+
+    def prepare_gdn_scan(self, k):
+        """Prefix slots for verify steps of up to k drafts in every GDN with the scan switched on (tt/gdn_slots.py) and
+        every PLE layer's history with it (tt/ple_slots.py); nothing when it is off. Grows the slots only before any
+        trace exists (the traces read them where they are); runs the settle program once so it is compiled before any
+        capture."""
+        mixers = [m for m in self._gdn_mixers() if m.prefix_scan and m.decode_fused]
+        # ple_prefix_scan exists only on one-user-per-chip layers (slot_users), which the slots check below implies.
+        ple_layers = [layer for layer in self._ple_layers() if getattr(layer, "ple_prefix_scan", False)]
+        attention_layers = self._block_sum_scan_layers()
+        if not (mixers or ple_layers or attention_layers) or self.slots is None:
+            return
+        if self.gdn_selection is None:
+            conv_taps = self.args.gdn_conv_kernel_size  # every GDN layer's conv kernel (the select's shape)
+            self.gdn_selection = GdnSlotSelection(self.mesh, self.rows, self.cols, conv_taps)
+        grows = self.gdn_selection.slots < k + 1
+        unready = (
+            any(m._row_ahead is None for m in mixers)
+            or any(not layer.ple_scan_ready for layer in ple_layers)
+            or any(not layer.attention_scan_ready for layer in attention_layers)
+        )
+        if grows or unready:
+            assert not self.traces_exist(), f"GDN prefix slots for k={k} after a trace was captured: prepare first"
+            self.settle_gdn_slots()
+            ahead_blocks = max(k, self.gdn_selection.slots - 1)
+            for m in mixers:
+                m.enable_prefix_slots(self.gdn_selection, ahead_blocks)
+            for layer in self._ple_layers():
+                layer.enable_ple_prefix_slots(self.gdn_selection, ahead_blocks)
+            for layer in attention_layers:
+                layer.enable_attention_prefix_slots(self.gdn_selection, ahead_blocks)
+            self.gdn_selection.slots = max(k + 1, self.gdn_selection.slots)
+            self.gdn_selection.write(self.gdn_selection.values)  # sel = 0 (settled): conv_select at the new width
+            self._settle_all(mixers)  # compiles it (sel = 0: the identity into the live slot)
+            logger.info(
+                f"GDN prefix slots: {self.gdn_selection.slots} per user, "
+                f"{sum(m.prefix_slot_bytes() for m in mixers) / 2**20:.0f} MiB per chip, PLE "
+                f"{sum(layer.ple_slot_bytes() for layer in self._ple_layers()) / 2**20:.1f} MiB, QSA block sums "
+                f"{sum(layer.attention.indexer.prefix_slot_bytes() for layer in attention_layers) / 2**10:.0f} KiB"
+            )
+
+    def _attention_scan_layers(self):
+        """The main model's attention layers whose verify passes run the whole block over all rows (P4, the switch on)."""
+        return [
+            layer for layer in self.layers if not layer.is_linear and getattr(layer, "attention_verify_rows", False)
+        ]
+
+    def _mtp_scan_layers(self):
+        """The MTP head's decoder layer when its verify passes keep the block sum in prefix slots too (P4, the same
+        switch): [layer] or []. Its draft chain reads the live sum right after the step, so mtp_chain_drafts settles
+        the head's selected slot into it first (settle_mtp_block_sum). Until 2026-11-27 the head stayed on snapshots
+        + commit (P3), and that snapshot alone made every step replay the commit trace (3.5 ms per step, 48 layers,
+        e2e48_lookup vs e2e48_scan [M])."""
+        head = getattr(getattr(self, "mtp", None), "layer", None)
+        return [head] if head is not None and getattr(head, "attention_verify_rows", False) else []
+
+    def _block_sum_scan_layers(self):
+        """Every attention layer whose QSA block sum lives in prefix slots: the main model's and the MTP head's."""
+        return self._attention_scan_layers() + self._mtp_scan_layers()
+
+    def settle_mtp_block_sum(self):
+        """The MTP head's block sum from its selected slot into the live sum (before its draft chain reads it); a
+        replay of the captured settle once capture_mtp_settle ran, else eager. Nothing when the head keeps no slots."""
+        if not self._mtp_scan_layers():
+            return
+        if self._mtp_settle_trace is not None:
+            ttnn.execute_trace(self.mesh, self._mtp_settle_trace, cq_id=DECODE_CQ, blocking=False)
+        else:
+            self.mtp.layer.attention.indexer.settle_slots()
+
+    def capture_mtp_settle(self):
+        """Capture settle_mtp_block_sum (once; prepare_gdn_scan's settle ran it eagerly first, so it compiles nothing
+        new): a step's chain then replays it instead of dispatching its ops."""
+        if self._mtp_settle_trace is not None or not self._mtp_scan_layers():
+            return
+        self._mtp_settle_trace = ttnn.begin_trace_capture(self.mesh, cq_id=DECODE_CQ)
+        try:
+            self.mtp.layer.attention.indexer.settle_slots()
+        finally:
+            ttnn.end_trace_capture(self.mesh, self._mtp_settle_trace, cq_id=DECODE_CQ)
+
+    def release_mtp_settle(self):
+        if self._mtp_settle_trace is not None:
+            ttnn.release_trace(self.mesh, self._mtp_settle_trace)
+            self._mtp_settle_trace = None
+
+    def select_gdn_slots(self, kept, active):
+        """After a verify step with the prefix scan: kept int [rows, cols] (1 .. k + 1 inputs kept), active bool [rows,
+        cols] (the users that took the step) -> each active user's next pass starts from slot kept - 1, a held user's
+        from slot 0 (gdn_slots.selection_after_commit). Nothing without the scan."""
+        if self.gdn_selection is not None:
+            self.gdn_selection.write(selection_after_commit(kept, active))
+
+    def settle_gdn_slots(self):
+        """Every user's GDN state back into the live slot (before plain decode, prefill or the prefix cache read it);
+        nothing when every user's state is there already."""
+        if self.gdn_selection is not None and self.gdn_selection.pending:
+            self._settle_all([m for m in self._gdn_mixers() if m.scan_ready])
+
+    # ------------------------------------------------- chained MTP drafts (plan S5, tt/mtp.py MtpChain)
+    def prepare_mtp_chain(self, k):
+        """The chain tensors for verify steps of k drafts (drafts 2..k chained on the MTP head); None without the head
+        or for k = 1. Allocated before any trace (the traces read them where they are)."""
+        if self.mtp is None or k < 2 or self.slots is None:
+            return None
+        if k not in self.mtp_chains:
+            from models.demos.qwen38_flash_next.tt.mtp import MtpChain
+
+            # The chain saves the head's QSA block sum, which its attention allocates on first use (review2 finding 2).
+            self.mtp.layer.attention.reset_state()
+            assert not self.traces_exist(), f"MTP chain tensors for k={k} after a trace was captured: prepare first"
+            if self.mtp_chain_residual is None:
+                H4 = self.args.dim * self.args.hc_count
+                self.mtp_chain_residual = ttnn.from_torch(
+                    torch.zeros(1, 1, self.cols, H4),
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.TILE_LAYOUT,
+                    device=self.mesh,
+                    mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
+                )
+            self.mtp_chains[k] = MtpChain(self, k, self.mtp_chain_residual)
+        return self.mtp_chains[k]
+
+    def mtp_chain_device(self, inputs, chain, feedback=False, device_positions=False):
+        """Device ops only (a chain trace captures them): one depth of a draft chain on the MTP head alone, a decode
+        pass of its inputs (decode_position_inputs / decode_token_inputs: the users that run the depth, at their
+        position + depth - 2, the previous depth's drafts as tokens): the input residual picked by chain.select from
+        [chain.rows; chain.residual] (an exact one-hot matmul), the head, its greedy candidates (idx, val); the head's
+        decoder-layer output goes into chain.residual for the next depth. feedback (spec_device_feedback): the
+        candidates are merged on device (_resolve_greedy_device) and copied into inputs.token_ids, which the next
+        depth embeds -> (idx, val, ids). device_positions: the depth's position pack is built here from row 0 of
+        mtp_chain_state (write_chain_state, once per chain) instead of written by the host per depth; after the depth
+        the state's rows shift up one and the select switches to the chain residual (chain.select_residual), so the
+        next depth needs no host write either."""
+        owned = []
+        if device_positions:
+            state = self.mtp_chain_state
+            row = ttnn.slice(state, (0, 0, 0, 0), (1, 1, 1, STATE_WIDTH))
+            build_pack_device(self.pack_ops(), row, self.pack_layout(), inputs.packed)
+            if row.buffer_address() != state.buffer_address():  # one depth: the whole-range slice is the state itself
+                ttnn.deallocate(row)
+        try:
+            step = self._decode_pass(inputs, owned)
+            source = ttnn.concat([chain.rows, chain.residual], dim=2)
+            h = ttnn.matmul(chain.select, source, compute_kernel_config=COMPUTE_EXACT)
+            ttnn.deallocate(source)
+            shape_only = torch.zeros(self.rows, self.cols, dtype=torch.long)  # embed_tokens takes the ids from device
+            logits = self.mtp.logits(h, shape_only, step, ids=step.ids_device, residual_out=chain.residual)
+            ttnn.deallocate(h)
+            idx, val, rm = self._greedy_device(logits)
+            ttnn.deallocate(logits)
+            ttnn.deallocate(rm)
+        finally:
+            for t in owned:
+                ttnn.deallocate(t)
+        if device_positions:
+            self._advance_chain_state()
+            ttnn.copy(chain.select_residual, chain.select)
+        if not feedback:
+            return idx, val
+        ids = self._resolve_greedy_device(idx, val)
+        ttnn.copy(ids, inputs.token_ids.tensor)  # the next depth's input tokens: this depth's drafts
+        if device_positions and self.mtp_drafts_stack is not None:  # this depth's drafts onto the stack (read once)
+            self._push_drafts(ids)
+        return idx, val, ids
+
+    def ensure_mtp_depth_slots(self, n):
+        """At least n persistent per-depth draft tensors (mtp_depth_ids, _token_ids' layout: uint32 [1, cols] per mesh
+        row), allocated before any trace (spec_trace.DeviceChain copies each depth's drafts into its slot)."""
+        while len(self.mtp_depth_ids) < n:
+            assert not self.traces_exist(), f"MTP depth slots for {n} depths after a trace was captured: prepare first"
+            self.mtp_depth_ids.append(self._token_ids(torch.zeros(self.rows, self.cols, dtype=torch.long)))
+        depths = max(n, 1)
+        if self.mtp_chain_state is None or self.mtp_chain_state.shape[-2] < depths:
+            assert not self.traces_exist(), f"MTP chain state for {n} depths after a trace was captured: prepare first"
+            for t in (self.mtp_chain_state, self._chain_state_zero):
+                if t is not None:
+                    ttnn.deallocate(t)
+            self.mtp_chain_state = ttnn.to_device(
+                self._chain_state_host(torch.zeros(self.rows, self.cols, depths, STATE_WIDTH)),
+                self.mesh,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            self._chain_state_zero = ttnn.to_device(
+                self._chain_state_host(torch.zeros(self.rows, self.cols, 1, STATE_WIDTH)),
+                self.mesh,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+        if self.mtp_drafts_stack is None or self.mtp_drafts_stack.shape[0] < depths:
+            if self.mtp_drafts_stack is not None:
+                ttnn.deallocate(self.mtp_drafts_stack)
+            self.mtp_drafts_stack = self._drafts_stack_zeros(depths)
+        self.pack_ops()  # the builder's constants, before any capture
+
+    def _drafts_stack_zeros(self, depths):
+        """uint32 ROW_MAJOR [depths, cols] per chip (every chip of a mesh row the row's ids), zeros, on device."""
+        host = torch.zeros(self.rows * depths, self.cols * self.cols, dtype=torch.int32)  # chip (r, c): its block
+        return ttnn.to_device(
+            ttnn.from_torch(
+                host,
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh, mesh_shape=(self.rows, self.cols), dims=(0, 1)),
+            ),
+            self.mesh,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+
+    def chain_drafts_host(self, depths):
+        """After a chain: the drafts of its last `depths` depths, one read of mtp_drafts_stack -> [int64 [rows, cols]]
+        oldest first (the chips of a row must agree)."""
+        stack = self.mtp_drafts_stack
+        d_all = stack.shape[0]
+        one = self._row_chips_host(stack)
+        if one is not None:
+            rows = one.reshape(self.rows, d_all, self.cols).long()
+            return [rows[:, d] for d in range(d_all - depths, d_all)]
+        compose = ttnn.ConcatMesh2dToTensor(self.mesh, mesh_shape=(self.rows, self.cols), dims=(0, 1))
+        host = ttnn.to_torch(stack, mesh_composer=compose).reshape(self.rows, d_all, self.cols, self.cols).long()
+        if not torch.equal(host, host[:, :, :1].expand_as(host)):
+            raise RuntimeError(f"the chips of a mesh row disagree: {host.tolist()}")
+        rows = host[:, :, 0]  # [rows, d_all, cols]
+        return [rows[:, d] for d in range(d_all - depths, d_all)]
+
+    def pack_layout(self):
+        if self._pack_layout is None:
+            self._pack_layout = PackLayout.of(self)
+        return self._pack_layout
+
+    def pack_ops(self):
+        """The device pack builder (tt/decode_pack_device.py TtnnOps) with its column constants made."""
+        if self._pack_ops is None:
+            self._pack_ops = TtnnOps(self.mesh)
+            self._pack_ops.prepare(self.pack_layout())
+        return self._pack_ops
+
+    def _chain_state_host(self, state):
+        """fp32 [rows, cols, depths, STATE_WIDTH] (state rows) -> the host tensor of the chain state (chip (r, c): [1, 1,
+        depths, STATE_WIDTH] uint32 ROW_MAJOR, the rows' integers: state_row_ints; the pack builder typecasts them)."""
+        return ttnn.from_torch(
+            state_row_ints(state).contiguous(),  # sharded on (rows, cols): chip (r, c) gets [1, 1, depths, STATE_WIDTH]
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh, mesh_shape=(self.rows, self.cols), dims=(0, 1)),
+        )
+
+    def write_chain_state(self, positions, takes):
+        """A chain's per-depth positions and takes (int / bool [depths, rows, cols], depth 2 first) -> the device chain
+        state, one write on DECODE_CQ (queued behind the step's replays). Rows past the given depths are zero."""
+        layout = self.pack_layout()
+        depths = self.mtp_chain_state.shape[-2]
+        assert positions.shape[0] <= depths, f"{positions.shape[0]} chain depths, state for {depths}"
+        if takes.any():  # decode_fields' bound checks: ttnn.embedding does not check the RoPE rows
+            top = int(positions[takes].max())
+            assert top < self.args.max_seq_len, "a chain depth past max_seq_len"
+            assert top + layout.rope_offset < self._rope_table.shape[-2], f"chain position {top} outside the RoPE table"
+        state = torch.zeros(self.rows, self.cols, depths, STATE_WIDTH)
+        for d in range(positions.shape[0]):
+            state[:, :, d] = state_rows(positions[d], takes[d])
+        ttnn.copy_host_to_device_tensor(self._chain_state_host(state), self.mtp_chain_state, cq_id=DECODE_CQ)
+
+    def accept_layout(self, k):
+        """The AcceptLayout of a verify step of k drafts on this model (its GDN selection's conv taps / slots, the chain
+        state's rows)."""
+        sel = self.gdn_selection
+        # The chain state's rows: the widest captured k's depths (ensure_mtp_depth_slots allocates them only when a k
+        # >= 2 compiles; a k = 1 step compiled before that must not get another layout, whose constants and programs
+        # would then be made inside its accept capture: "Writes are not supported during trace capture", 2026-11-27).
+        widest = max((t.k for t in getattr(self, "verify_traces", ())), default=k)
+        rows = max(widest - 1, 1)
+        if self.mtp_chain_state is not None:
+            rows = max(rows, self.mtp_chain_state.shape[-2])
+        return AcceptLayout(
+            cols=self.cols, k=k, taps=sel.conv_taps, slots=sel.slots, sel_width=SEL_WIDTH, chain_rows=rows
+        )
+
+    def accept_ops(self, k):
+        """The device accept's ops (tt/accept_device.py TtnnOps) with the constants of k's layout made (before any
+        capture)."""
+        if self._accept_ops is None:
+            self._accept_ops = AcceptOps(self.mesh, COMPUTE_EXACT)
+        self._accept_ops.prepare(self.accept_layout(k))
+        return self._accept_ops
+
+    def accept_verify_device(self, inputs, ids, picks, drafts, k, chain=None, chain_token_ids=None):
+        """Device ops only (an accept trace captures them): a verify step's accept from its input ids, picks and MTP
+        drafts (uint32 [1, n * cols] per chip, token-major) and set 0's state row in the verify row (verify_inputs with
+        spec_accept_on_device) -> the GDN slot selection's four tensors written in place (as GdnSlotSelection.write's
+        unpack), and with a chain its select, position state (mtp_chain_state) and first tokens (chain_token_ids)
+        -> the intermediates (the caller frees them, or keeps them for a trace)."""
+        sel = self.gdn_selection
+        assert sel is not None, "accept on device needs the GDN prefix scan's selection"
+        lay = self.accept_layout(k)
+        ops = self.accept_ops(k)
+        position_at = inputs.layout[0][0]
+        state_bits = ttnn.slice(inputs.tensor, (0, 0, 0, position_at), (1, 1, 1, position_at + STATE_WIDTH))
+        ops.owned.append(state_bits)
+        out = accept_device(ops, ids, picks, drafts, state_bits, lay)
+        temps, ops.owned = ops.owned, []
+
+        def own(t):
+            temps.append(t)
+            return t
+
+        def into(src, dst):
+            shaped = ttnn.reshape(src, tuple(dst.shape))
+            if shaped.buffer_address() != src.buffer_address():
+                temps.append(shaped)
+            ttnn.copy(shaped, dst)
+
+        into(out["sel_u32"], sel.tensor)
+        into(out["own_sel"], sel.own_sel)
+        into(out["sel"], sel.ple_sel)
+        into(own(ttnn.typecast(out["conv"], ttnn.bfloat16)), sel.conv_select)
+        if chain is not None:
+            into(own(ttnn.typecast(out["chain_select"], ttnn.bfloat16)), chain.select)
+            # the chain state's integers (uint32, as _chain_state_host writes them): typecast, then row-major
+            chain_ints = own(ttnn.typecast(out["chain_state"], ttnn.uint32))
+            into(own(ttnn.to_layout(chain_ints, ttnn.ROW_MAJOR_LAYOUT)), self.mtp_chain_state)
+            into(out["firsts_u32"], chain_token_ids.tensor)
+        return temps
+
+    def verify_device_sets(self, inputs, owned):
+        """Device: a verify step's input sets (VerifyInputs.device_sets) with their position packs built on device
+        from the row's state rows (verify_device_positions) -> [SlotDecodeInputs]; tensors made go into owned."""
+        build = None
+        if self.verify_device_positions:
+            ops, layout = self.pack_ops(), self.pack_layout()
+
+            def build(states):  # every set's state row in one build ([1, 1, n, STATE_WIDTH]), then one pack row each
+                stacked = states[0] if len(states) == 1 else ttnn.concat(states, dim=2)
+                packs = build_pack_from_bits(ops, stacked, layout)
+                if stacked is not states[0]:
+                    ttnn.deallocate(stacked)
+                if len(states) == 1:
+                    return [packs]
+                rows = [ttnn.slice(packs, (0, 0, t, 0), (1, 1, t + 1, layout.width)) for t in range(len(states))]
+                ttnn.deallocate(packs)
+                return rows
+
+        return inputs.device_sets(owned, build_positions=build)
+
+    def _check_rope_rows(self, positions, takes):
+        """decode_fields' bound check for a state the device turns into a pack: ttnn.embedding does not check the RoPE
+        rows it reads."""
+        if takes.any():
+            top = int(positions[takes].max())
+            assert (
+                top + self.pack_layout().rope_offset < self._rope_table.shape[-2]
+            ), f"position {top} past the RoPE table"
+
+    def _push_drafts(self, ids):
+        """Device: the drafts stack's rows up one, these ids ([1, cols] per chip) last."""
+        stack = self.mtp_drafts_stack
+        d_all = stack.shape[0]
+        row = ttnn.reshape(ids, (1, self.cols))
+        if d_all == 1:
+            ttnn.copy(row, stack)
+            return
+        rest = ttnn.slice(stack, (1, 0), (d_all, self.cols))
+        shifted = ttnn.concat([rest, row], dim=0)
+        ttnn.deallocate(rest)
+        ttnn.copy(shifted, stack)
+        ttnn.deallocate(shifted)
+
+    def _advance_chain_state(self):
+        """Device: the chain state's rows up one (row 0: the next depth's), a zero row last."""
+        state = self.mtp_chain_state
+        depths = state.shape[-2]
+        if depths < 2:
+            return
+        rest = ttnn.slice(state, (0, 0, 1, 0), (1, 1, depths, STATE_WIDTH))
+        shifted = ttnn.concat([rest, self._chain_state_zero], dim=2)
+        ttnn.deallocate(rest)
+        ttnn.copy(shifted, state)
+        ttnn.deallocate(shifted)
+
+    def mtp_chain_drafts(
+        self, first, kept, active, limits, k, from_verify=True, depth_runner=None, depth=None, deferred=None
+    ):
+        """Drafts 1..k of every user (tt/mtp.py run_chain): first int [rows, cols] (draft 1: the head's draft after the
+        user's last kept input, or mtp_first_draft's), kept int [rows, cols] (the inputs each user kept in the verify
+        step that made draft 1; any with from_verify=False: after mtp_first_draft), active bool [rows, cols], limits
+        int [rows, cols] (the most drafts each user's next step may take). depth_runner(chain, tokens, takes,
+        positions) -> drafts [rows, cols] runs one depth (default: eager, _chain_depth_eager; a SlotVerifyTrace's
+        replays a chain trace). k: the width of the verify step that made draft 1 (its rows are the chain's source);
+        depth: the drafts to make (default k; the next step's width when a step policy changes it, tt/spec_policy.py:
+        every depth replays the same chain program). deferred: a runner that feeds the depths on device and reads the
+        drafts once (spec_trace.DeviceChain: start(chain, first, takes), enqueue(chain, depth, takes, positions),
+        collect(depths)) instead of depth_runner's read per depth (mtp.run_chain_deferred). The head's running block
+        sum is put back afterwards. -> int64 [rows, cols, depth]."""
+        depth = k if depth is None else depth
+        from models.demos.qwen38_flash_next.tt.mtp import (
+            chain_activity,
+            chain_source_rows,
+            run_chain,
+            run_chain_deferred,
+        )
+
+        chain = self.mtp_chains[k]
+        runner = depth_runner or self._chain_depth_eager
+        active = torch.as_tensor(active, dtype=torch.bool)
+        kept = torch.where(active, torch.as_tensor(kept, dtype=torch.long), 1)  # any valid row for the others
+        base = self.slots.position.clone()  # depth 2's position: right after draft 1's
+        chain.write_select(chain_source_rows(kept, self.cols, k, from_verify))
+
+        def depth_step(d, tokens, takes):
+            if d == 3 and from_verify:  # from depth 3 on, every user's input is the previous depth's residual
+                chain.write_select(chain_source_rows(kept, self.cols, k, from_verify=False))
+            return runner(chain, tokens, takes, torch.where(takes, base + d - 2, base))
+
+        # With the head's block sum in prefix slots, the sum after each user's last kept input is in its selected
+        # slot: into the live sum first, which the chain's passes read; saved and put back around them as before. The
+        # next verify pass starts from the selected slot again (the same value: the chain writes only the live sum).
+        self.settle_mtp_block_sum()
+        chain.save_block_sum()
+        try:
+            if deferred is None:
+                return run_chain(first, active, limits, depth, depth_step)
+
+            def enqueue(d, takes):
+                # as depth_step: from depth 3 on, the previous depth's residual (with device positions the chain
+                # trace switches the select itself)
+                if d == 3 and from_verify and not getattr(deferred, "device_positions", False):
+                    chain.write_select(chain_source_rows(kept, self.cols, k, from_verify=False))
+                deferred.enqueue(chain, d, takes, torch.where(takes, base + d - 2, base))
+
+            if getattr(deferred, "device_positions", False) and depth > 1:  # every depth's positions, one write
+                takes = chain_activity(active, limits, depth)  # as run_chain_deferred's
+                positions = torch.stack([torch.where(takes[d - 2], base + d - 2, base) for d in range(2, depth + 1)])
+                self.write_chain_state(positions, takes)
+            deferred.start(chain, torch.as_tensor(first, dtype=torch.long), active)
+            return run_chain_deferred(first, active, limits, depth, enqueue, deferred.collect)
+        finally:
+            chain.restore_block_sum()
+
+    def _chain_depth_eager(self, chain, tokens, takes, positions):
+        inputs = SlotDecodeInputs()
+        try:
+            self.decode_position_inputs(takes, inputs=inputs, positions=positions)
+            self.decode_token_inputs(tokens, takes, inputs, ngram=self._zero_ngram())
+            idx, val = self.mtp_chain_device(inputs, chain)
+            drafts = self._greedy_host(idx, val)
+            ttnn.deallocate(idx)
+            ttnn.deallocate(val)
+        finally:
+            inputs.free()
+        return drafts
+
+    def _settle_all(self, mixers):
+        for m in mixers:
+            m.settle_slots()
+        for layer in self._ple_layers():
+            layer.settle_ple_slots()
+        for layer in self._block_sum_scan_layers():
+            layer.attention.indexer.settle_slots()
+        self.gdn_selection.write(torch.zeros(self.rows, self.cols, dtype=torch.long))
+
+    def embed_tokens(self, tokens, ids=None):
+        """Host token ids [rows, N] -> their embeddings [1, 1, N, H] (row r's on mesh row r, full width on every chip
+        of the row); ids: the same ids already on device (the caller keeps them). The MTP head's token input."""
         n = tokens.shape[1]
         owned = ids is None
         if owned:
@@ -506,9 +1059,12 @@ class Qwen38FlashNextModel:
         x = ttnn.reshape(x, (1, 1, n, x.shape[-1]))
         full = ttnn.all_gather(x, dim=3, cluster_axis=self.args.tp_axis, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         ttnn.deallocate(x)
-        h = expand_streams(full, self.args.hc_count)
-        ttnn.deallocate(full)
-        return h
+        return full
+
+    def lm_head_logits(self, x):
+        """Mixed hidden state [1, 1, N, H] -> device logits (vocab sharded over each row's columns), fp32: the LM
+        head alone (the main model's mixer comes before it in _logits_device; the MTP head brings its own)."""
+        return ttnn.linear(x, self.lm_head, dtype=ttnn.float32, compute_kernel_config=COMPUTE_LM_HEAD)
 
     def _logits(self, h):
         """Residual [1, 1, N, 4H] -> host logits [rows, N, vocab] (fp32)."""
@@ -520,7 +1076,7 @@ class Qwen38FlashNextModel:
     def _logits_device(self, h):
         """Residual [1, 1, N, 4H] -> device logits (vocab sharded over each row's columns), fp32."""
         x = self.mixer.mix(h)
-        logits = ttnn.linear(x, self.lm_head, dtype=ttnn.float32, compute_kernel_config=COMPUTE_LM_HEAD)
+        logits = self.lm_head_logits(x)
         ttnn.deallocate(x)
         return logits
 
@@ -538,17 +1094,18 @@ class Qwen38FlashNextModel:
         return idx, val, rm
 
     def _greedy_host(self, idx, val):
-        """_greedy_device's candidates -> greedy token ids [rows, cols] (long): per user the highest value over its row's
-        chips, the lowest vocabulary index among equal maxima, so the same ids as torch.argmax of the full logits.
-        Reads back 2 values per user and chip instead of the vocabulary."""
+        """_greedy_device's candidates -> greedy token ids [rows, M] (long; M = the residual's rows per mesh row: cols
+        in a decode step, its users' inputs in a verify step): per row the highest value over its mesh row's chips, the
+        lowest vocabulary index among equal maxima, so the same ids as torch.argmax of the full logits. Reads back 2
+        values per row and chip instead of the vocabulary."""
         cols = self.cols
         compose = ttnn.ConcatMesh2dToTensor(self.mesh, mesh_shape=tuple(self.mesh.shape), dims=(0, 3))
-        # [rows, 1, users, chips]: user u of row r, the candidate of the row's chip c (vocab part c)
-        idx_h = ttnn.to_torch(idx, mesh_composer=compose).reshape(self.rows, cols, cols).long()
-        val_h = ttnn.to_torch(val, mesh_composer=compose).reshape(self.rows, cols, cols).float()
+        # [rows, 1, M, chips]: row m of mesh row r, the candidate of the row's chip c (vocab part c)
+        idx_h = ttnn.to_torch(idx, mesh_composer=compose).reshape(self.rows, -1, cols).long()
+        val_h = ttnn.to_torch(val, mesh_composer=compose).reshape(self.rows, -1, cols).float()
         return greedy_merge_host(idx_h, val_h, self.vocab // cols)
 
-    def _resolve_greedy_device(self, idx, val):
+    def _resolve_greedy_device(self, idx, val, users=None):
         """_greedy_device's candidates -> the row's greedy token ids on device, uint32 ROW_MAJOR [1, cols] on every
         chip of the row (the layout of _token_ids: the embedding of the next step takes it as it is), the same ids as
         _greedy_host (op for op: greedy_merge_device_emulation). Device ops only (a decode trace captures them); the
@@ -561,7 +1118,8 @@ class Qwen38FlashNextModel:
         TILE (an exact SFPU add below FP32_EXACT_INTEGERS, broadcast over the users) and the owner's id is gathered (a
         copy) on ROW_MAJOR; the [1, 1, users, 1] id column becomes the [1, cols] id row, cast to uint32 on TILE."""
         TILE, RM, dram = ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT, ttnn.DRAM_MEMORY_CONFIG
-        axis, users = self.args.tp_axis, self.cols
+        # users: the rows per mesh row, cols in a decode step (default), n * cols in a verify pass (tt/spec_trace.py).
+        axis, users = self.args.tp_axis, self.cols if users is None else users
         owned = []
 
         def own(t):
@@ -598,6 +1156,28 @@ class Qwen38FlashNextModel:
                 ttnn.deallocate(t)
         return out
 
+    def _row_chips_host(self, t):
+        """A tensor every chip of a mesh row holds the same (merged ids) -> host [rows, *chip shape], read from one
+        chip per row (column 0: 8 chip reads instead of 32, 2026-11-27) when row_reads_one_chip, else None (the caller
+        reads every chip and checks that a row's chips agree)."""
+        if not getattr(self, "row_reads_one_chip", False):
+            return None
+        chips = ttnn.get_device_tensors(t)  # mesh order: chip (r, c) at r * cols + c
+        return torch.stack([ttnn.to_torch(chips[r * self.cols]) for r in range(self.rows)])
+
+    def _row_ids_host(self, ids):
+        """_resolve_greedy_device's ids of any number of rows M (uint32 [1, M] per chip, the same on every chip of a
+        mesh row) -> host [rows, M] (long). One read; the chips of a row must agree."""
+        m = ids.shape[-1]
+        one = self._row_chips_host(ids)
+        if one is not None:
+            return one.reshape(self.rows, m).long()
+        compose = ttnn.ConcatMesh2dToTensor(self.mesh, mesh_shape=tuple(self.mesh.shape), dims=(0, 1))
+        host = ttnn.to_torch(ids, mesh_composer=compose).reshape(self.rows, self.cols, m).long()
+        if not torch.equal(host, host[:, :1].expand_as(host)):
+            raise RuntimeError(f"the chips of a mesh row disagree: {host.tolist()}")
+        return host[:, 0]
+
     def _greedy_ids_host(self, ids):
         """_resolve_greedy_device's ids -> host [rows, cols] (long). Reads the 4 ids of every chip; the chips of a row
         must agree (each merged the same gathered candidates)."""
@@ -606,6 +1186,9 @@ class Qwen38FlashNextModel:
     def _row_values_host(self, t, fields):
         """A per-row uint32 tensor of `fields` values per user ([1, fields * cols] per chip, field-major), the same on
         every chip of a row -> `fields` host tensors [rows, cols] (long). One read; the chips of a row must agree."""
+        one = self._row_chips_host(t)
+        if one is not None:
+            return one.reshape(self.rows, fields, self.cols).long().unbind(dim=1)
         compose = ttnn.ConcatMesh2dToTensor(self.mesh, mesh_shape=tuple(self.mesh.shape), dims=(0, 1))
         host = ttnn.to_torch(t, mesh_composer=compose).reshape(self.rows, self.cols, fields * self.cols).long()
         if not torch.equal(host, host[:, :1].expand_as(host)):
@@ -912,6 +1495,26 @@ class Qwen38FlashNextModel:
         self.position = n
         return logits[-1][:, -1] if last_only else torch.cat(logits, dim=1)
 
+    def prefill_residuals(self, tokens):
+        """A teacher-forced prefill that returns every position's final residual (the four-stream hidden state after
+        the last layer, before the hyper-connection mixer: the MTP head's hidden input) -> host fp32 [rows, T, 4H].
+        tokens [rows, T] host ids, T a multiple of PREFILL_CHUNK (row layout, as prefill). Leaves the sequence
+        prefilled, as prefill does."""
+        tokens = torch.as_tensor(tokens)
+        assert tokens.dim() == 2 and tokens.shape[0] == self.rows, f"tokens {tuple(tokens.shape)}: one row per mesh row"
+        t = tokens.shape[1]
+        assert t % PREFILL_CHUNK == 0 and t <= self.args.max_seq_len, f"prefill length {t}"
+        self._check_tokens(tokens, "prefill")
+        self.reset_state()
+        out = []
+        for start in range(0, t, self.prefill_chunk):
+            h = self._prefill_chunk(tokens[:, start : start + self.prefill_chunk], start)
+            chips = ttnn.get_device_tensors(h)  # the residual is replicated over each mesh row: column 0's
+            out.append(torch.stack([ttnn.to_torch(chips[r * self.cols]).float()[0, 0] for r in range(self.rows)]))
+            ttnn.deallocate(h)
+        self.position = t
+        return torch.cat(out, dim=1)
+
     def _prefill_chunk(
         self,
         tokens,
@@ -1079,6 +1682,7 @@ class Qwen38FlashNextModel:
         vLLM no longer holds). A live user in `slot` itself is replaced."""
         table = self.slots
         assert table is not None, "prefill_slot_split needs slot_users=True"
+        self.settle_gdn_slots()
         tokens = torch.as_tensor(tokens, dtype=torch.long).reshape(-1)
         self._check_tokens(tokens, f"prefill_slot_split slot {slot}")
         n = tokens.numel()
@@ -1338,7 +1942,10 @@ class Qwen38FlashNextModel:
         # requested. Only non-empty per-slot save plans require eager
         # execution; never bypass actual prefix snapshot writes.
         has_snapshot_requests = any(bool(plan) for plan in (save_at or {}).values())
-        if self.slot_prefill_cache_enabled and start == 0 and not has_snapshot_requests:
+        # The traced (cached) prefill has no MTP prompt pass and keeps no last prompt residuals (_mtp_last_h): with the
+        # MTP head loaded, eager only, so a request's first draft never reads stale or missing prompt state.
+        needs_mtp_prompt_state = getattr(self, "mtp", None) is not None
+        if self.slot_prefill_cache_enabled and start == 0 and not has_snapshot_requests and not needs_mtp_prompt_state:
             return self._prefill_slots_cached(prompts, all_logits=all_logits, save_at=save_at)
 
         return self._prefill_slots_eager(
@@ -1361,6 +1968,7 @@ class Qwen38FlashNextModel:
         an iterable of positions also does) snapshots a user's state at those positions (passes also end there)."""
         table = self.slots
         assert table is not None, "prefill_slots needs slot_users=True"
+        self.settle_gdn_slots()
         assert prompts, "no prompts"
         index = getattr(self, "prefix_cache", None)
         save_at = {
@@ -1427,7 +2035,9 @@ class Qwen38FlashNextModel:
                 step = SlotPass("prefill", ids, valid, cos=cos, sin=sin, chunk=chunk)
                 try:
                     h = self._run_slot_layers(step)
-                    issue_s += time.perf_counter() - issue_t0
+                    if self.mtp is not None:
+                        self._mtp_prefill_pass(h, prompts, lengths, new, begin, n, cos, sin, ratio)
+                    issue_s += time.perf_counter() - issue_t0  # the MTP head's prompt pass is the prefill's work too
                 finally:
                     chunk.free()
                     ttnn.deallocate(cos)
@@ -1440,6 +2050,10 @@ class Qwen38FlashNextModel:
                     for r, c in ends.nonzero().tolist():
                         sel[r, 0, c, c * n + int(valid[r, c]) - 1] = 1.0
                     last = self._pick_rows(h, sel)
+                    if self.mtp is not None:  # the last prompt residuals: the MTP head's first pair (mtp_first_draft)
+                        chips = ttnn.get_device_tensors(last)
+                        for r, c in ends.nonzero().tolist():
+                            self._mtp_last_h[r * self.cols + c] = ttnn.to_torch(chips[r * self.cols]).float()[0, 0, c]
                     out = self._logits(last)  # [rows, cols, vocab]
                     ttnn.deallocate(last)
                     for r, c in ends.nonzero().tolist():
@@ -1459,6 +2073,93 @@ class Qwen38FlashNextModel:
         if all_logits:
             return {s: torch.cat(parts) for s, parts in every.items()}
         return logits
+
+    def _mtp_prefill_pass(self, h, prompts, lengths, new, begin, n, cos, sin, ratio):
+        """The MTP head on a prefill pass (h: the main layers' output rows): pairs (h_t, prompt token t + 1) at the
+        pass's positions, filling the head's KV cache and QSA state. A user's last prompt position is left out (its
+        next token is the first output token, mtp_first_draft runs that pair)."""
+        table = self.slots
+        mtp_len = (lengths - 1).clamp(min=0) * new
+        valid = (mtp_len - begin).clamp(0, n) * new
+        if not valid.any():
+            return
+        ends = new & (mtp_len > begin) & (mtp_len <= begin + n)
+        ids = torch.zeros(self.rows, self.cols, n, dtype=torch.long)
+        for s, p in prompts.items():
+            r, c = table.chip(s)
+            v = int(valid[r, c])
+            ids[r, c, :v] = p[begin + 1 : begin + 1 + v]
+        chunk = PrefillChunk.build(self.mesh, begin, n, valid, ends, ratio)
+        try:
+            step = SlotPass("prefill", ids, valid, cos=cos, sin=sin, chunk=chunk)
+            out = self.mtp.forward(h, ids.reshape(self.rows, -1), step)
+            ttnn.deallocate(out)
+        finally:
+            chunk.free()
+
+    def mtp_first_draft(self, tokens, active):
+        """After prefill_slots (MTP head loaded): the head's pair (last prompt residual, first output token) of every
+        active slot at its last prompt position, which also completes the head's KV and QSA state there. tokens int
+        [rows, cols] (each slot's first output token) -> drafts int64 [rows, cols] (the token after it)."""
+        assert self.mtp is not None, "mtp_first_draft needs load_mtp"
+        tokens = torch.as_tensor(tokens, dtype=torch.long).reshape(self.rows, self.cols)
+        active = torch.as_tensor(active, dtype=torch.bool).reshape(self.rows, self.cols)
+        H4 = self.args.dim * self.args.hc_count
+        last = torch.zeros(self.rows, 1, self.cols, H4)
+        for r, c in active.nonzero().tolist():
+            last[r, 0, c] = self._mtp_last_h[r * self.cols + c]
+        h = ttnn.from_torch(
+            last,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.mesh,
+            mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh, dims=(0, None), mesh_shape=tuple(self.mesh.shape)),
+        )  # [1, 1, cols, 4H] per chip: mesh row r's users
+        positions = torch.where(active, self.slots.position - 1, self.slots.position)
+        inputs = SlotDecodeInputs()
+        owned = []
+        try:
+            self.decode_position_inputs(active, inputs=inputs, positions=positions)
+            self.decode_token_inputs(tokens, active, inputs, ngram=self._zero_ngram())
+            step = self._decode_pass(inputs, owned)
+            # The chain residual takes the head's output: a chain after the first draft starts there (mtp_chain_drafts).
+            logits = self.mtp.logits(h, tokens, step, ids=step.ids_device, residual_out=self.mtp_chain_residual)
+            idx, val, rm = self._greedy_device(logits)
+            drafts = self._greedy_host(idx, val)
+            for t in (logits, idx, val, rm):
+                ttnn.deallocate(t)
+        finally:
+            ttnn.deallocate(h)
+            for t in owned:
+                ttnn.deallocate(t)
+            inputs.free()
+        return drafts
+
+    def _zero_ngram(self):
+        """PLE n-gram embeddings of zeros for every PLE layer ({layer index: bf16 [rows, users, E]}): token inputs of a
+        pass only the MTP head runs (its layer has no PLE), so no n-gram context advances."""
+        return {
+            layer.layer_idx: torch.zeros(self.rows, self.cols, layer.ngram.cfg.embed_dim, dtype=torch.bfloat16)
+            for layer in self._ple_layers()
+        }
+
+    def _decode_pass(self, inputs, owned):
+        """The decode SlotPass of a step's inputs (_unpack_decode; the unpacked tensors go into owned)."""
+        ids, rows, cos, sin, qsa, keep, ngram = self._unpack_decode(inputs, owned)
+        return SlotPass(
+            "decode",
+            inputs.tokens[..., None],
+            inputs.active.long(),
+            cos=cos,
+            sin=sin,
+            rows=rows,
+            positions=inputs.positions,
+            active=inputs.active,
+            qsa=qsa,
+            ids_device=ids,
+            ngram=ngram or None,
+            keep=keep,
+        )
 
     def _slot_passes(self, start, total):
         """(begin, n) of every prefill pass from `start` (a multiple of prefill_chunk) to `total` tokens: the passes of
@@ -2185,17 +2886,25 @@ class Qwen38FlashNextModel:
     def _traces_exist(self):
         """Whether any captured trace exists (decode: slot_trace.py; split steps: split_trace.py; slot prefill passes:
         slot_prefill_trace.py)."""
-        return any(t is not None and t.traces for t in self._trace_sets()) or self._has_slot_prefill_trace()
+        # The verify traces (spec_trace.SlotVerifyTrace) are kept apart from _trace_sets: those are decode then the
+        # prefill traces, and callers release the prefill ones by slicing it.
+        traced = (*self._trace_sets(), *getattr(self, "verify_traces", ()))
+        return any(t is not None and t.traces for t in traced) or self._has_slot_prefill_trace()
 
     def _trace_sets(self):
         return tuple(getattr(self, name, None) for name in ("decode_trace", "split_trace"))
 
     def _release_traces(self):
         """Release every captured trace (decode, split steps, slot prefill passes)."""
-        for t in self._trace_sets():
+        for t in (*self._trace_sets(), *tuple(getattr(self, "verify_traces", ()))):
             if t is not None:
                 t.release()
         self.release_slot_prefill_trace_cache()
+
+    def traces_exist(self):
+        """Whether any trace is captured (decode, split step, slot prefill, speculative verify): from then on no new
+        program variant may run (ensure_warm)."""
+        return self._traces_exist()
 
     def _mark_warm(self, shapes):
         """Record program variants after successful execution."""
@@ -2457,6 +3166,7 @@ class Qwen38FlashNextModel:
     def decode_slots_outputs(self, tokens, active):
         """As decode_slots -> DecodeStepOutputs: the step's device outputs, read back on demand (greedy ids,
         sampling candidates and / or the full logits). The caller closes it."""
+        self.settle_gdn_slots()  # compiled by prepare_gdn_scan: outside the new-program check either way
         width = self.decode_width(active)
         keys = self.ensure_warm({("decode", width)})
         programs = self._program_count()
@@ -2508,21 +3218,30 @@ class Qwen38FlashNextModel:
         PLE n-gram embeddings of the row's users (ngram.<layer>, bf16 values as fp32 bits, user-major). May have no
         field (device_token_feedback without PLE layers): then there is no token_packed tensor."""
         if self._token_pack is None:
-            widths = {} if self.device_token_feedback else {"ids": self.cols}
-            for layer in self._ple_layers():
-                assert layer.ngram.dtype in (None, ttnn.bfloat16), "packed n-gram embeddings are bf16"
-                widths[f"ngram.{layer.layer_idx}"] = self.cols * layer.ngram.cfg.embed_dim
-            self._token_pack = DecodePack(widths)
+            self._token_pack = token_pack_of(self, with_ids=not self.device_token_feedback)
         return self._token_pack
 
-    def token_fields(self, tokens, active):
-        """The host values of token_pack: {name: [rows, cols, width]}. Advances the active users' n-gram contexts."""
+    def verify_token_pack(self):
+        """The token pack of every input set of a verify step (verify_inputs): token_pack's fields plus the ids, also
+        with device_token_feedback: a verify step's k + 1 input sets each need their own ids, and the decode step's
+        shared token_ids tensor holds one set (_unpack_decode reads them from here for inputs marked
+        ids_in_token_pack, VerifyInputs.device_sets)."""
+        if getattr(self, "_verify_token_pack", None) is None:
+            self._verify_token_pack = token_pack_of(self, with_ids=True)
+        return self._verify_token_pack
+
+    def token_fields(self, tokens, active, ngram=None, with_ids=None):
+        """The host values of token_pack: {name: [rows, cols, width]}. Advances the active users' n-gram contexts.
+        ngram: {PLE layer index: bf16 [rows, users, E]}, the embeddings already looked up (a verify step's,
+        _verify_ngram; the contexts then stay as they are). with_ids: the ids field (default: token_pack's, i.e. not
+        with device_token_feedback; a verify step's verify_token_pack always has it)."""
         rows, cols = self.rows, self.cols
         fields = {}
-        if not self.device_token_feedback:
+        if (not self.device_token_feedback) if with_ids is None else with_ids:
             fields["ids"] = tokens[:, None, :].expand(rows, cols, cols)  # chip (r, c): the tokens of mesh row r
         for layer in self._ple_layers():  # chip (r, c): the embeddings of mesh row r's users, user-major
-            emb = layer.decode_ngram_values(tokens, active).float()  # bf16 values: exact in fp32
+            looked_up = ngram[layer.layer_idx] if ngram is not None else layer.decode_ngram_values(tokens, active)
+            emb = looked_up.float()  # bf16 values: exact in fp32
             fields[f"ngram.{layer.layer_idx}"] = emb.reshape(rows, 1, -1).expand(rows, cols, -1)
         return fields
 
@@ -2570,16 +3289,16 @@ class Qwen38FlashNextModel:
         inputs.write(self.mesh, "packed", self.decode_pack().host_tensor(self.mesh, fields))
         return inputs
 
-    def decode_token_inputs(self, tokens, active, inputs):
+    def decode_token_inputs(self, tokens, active, inputs, ngram=None):
         """The inputs of a decode step that depend on its tokens -> written into inputs.token_packed (token_pack: every
         user's PLE n-gram embeddings, and the token ids without device_token_feedback; this advances the active users'
-        n-gram contexts) and, with device_token_feedback, the token ids into inputs.token_ids when they differ from the
-        ids it holds (feed_token_ids). No device op."""
+        n-gram contexts, unless ngram brings the embeddings, token_fields) and, with device_token_feedback, the token ids
+        into inputs.token_ids when they differ from the ids it holds (feed_token_ids). No device op."""
         tokens = torch.as_tensor(tokens, dtype=torch.long).reshape(self.rows, self.cols)
         active = torch.as_tensor(active, dtype=torch.bool).reshape(self.rows, self.cols)
         self._check_tokens(tokens, "decode")
         inputs.tokens = tokens
-        fields = self.token_fields(tokens, active)
+        fields = self.token_fields(tokens, active, ngram=ngram)
         pack = self.token_pack()
         if pack.fields:
             inputs.write(self.mesh, "token_packed", pack.host_tensor(self.mesh, fields))
@@ -2630,12 +3349,14 @@ class Qwen38FlashNextModel:
             t = own_new(pack.field(tiled, name), tiled)
             return t if dtype is None else own_new(ttnn.bitcast(t, dtype), t)
 
-        tokens = self.token_pack()
+        # A verify step's input sets carry their own ids in the token row (verify_token_pack), feedback or not.
+        ids_in_pack = getattr(inputs, "ids_in_token_pack", False)
+        tokens = self.verify_token_pack() if ids_in_pack else self.token_pack()
 
         def token_rm(name):  # uint32 ROW_MAJOR [1, 1, 1, width] of token_pack
             return own_new(tokens.field(inputs.token_packed, name), inputs.token_packed)
 
-        if self.device_token_feedback:
+        if self.device_token_feedback and not ids_in_pack:
             ids = inputs.token_ids.tensor  # _token_ids' layout already; not owned: it outlives the step
         else:
             ids = reshape(token_rm("ids"), (1, self.cols))  # _token_ids' layout: [1, cols] per mesh row
@@ -2666,8 +3387,10 @@ class Qwen38FlashNextModel:
         if "qsa.keep" in pack.fields:
             qsa = QSADecodeInputs(inputs.width)
             t = qsa.tensors
-            for name in ("keep", "hold", "query"):
+            for name in ("keep", "hold"):
                 t[name] = tile(f"qsa.{name}", F32)
+            # the query position: an integer field, typecast (exact below 2^24; a float bitcast keeps 19 bits of it)
+            t["query"] = own(ttnn.typecast(tile("qsa.query"), F32))
             t["store_index"] = own(ttnn.to_layout(tile("qsa.store_index", ttnn.int32), RM))
             for name in ("dense", "mask", "inv"):
                 t[name] = tile(f"qsa.{name}")
@@ -2721,6 +3444,357 @@ class Qwen38FlashNextModel:
         ids = self._resolve_greedy_device(idx, val)
         ttnn.copy(ids, inputs.token_ids.tensor)  # the device token feedback: the next step's ids
         return logits, idx, val, logits_rm, ids
+
+    def verify_input_activity(self, active, n):
+        """Which inputs of a verify step each slot takes: active bool [rows, cols] (all n inputs of an active slot) or
+        [rows, cols, n] (per input: a slot with d drafts takes inputs 0..d, so its padding inputs change no state and
+        a slot without drafts takes exactly a plain decode step's input, the k = 0 case) -> bool [rows, cols, n]."""
+        active = torch.as_tensor(active, dtype=torch.bool)
+        if active.dim() == 2:
+            active = active.reshape(self.rows, self.cols)[..., None].expand(self.rows, self.cols, n)
+        assert tuple(active.shape) == (self.rows, self.cols, n), f"activity {tuple(active.shape)} for {n} inputs"
+        takes_a_later_input_only = (active[..., 1:] & ~active[..., :-1]).any()
+        assert not takes_a_later_input_only, "a slot's active inputs must be a prefix 0..d of its inputs"
+        return active.clone()
+
+    def check_verify_positions(self, inputs_taken):
+        """A verify step's inputs taken (verify_input_activity's) from the slots' positions now: every taken input
+        inside the context. Only those: a user near its end takes fewer drafts (the generator caps them by the positions
+        left, context_room), down to its last token alone; the KV rows its other inputs write land in the cache's
+        headroom (slot_attention VERIFY_KV_HEADROOM), and no query reads them."""
+        start = self.slots.position
+        taken = inputs_taken[..., 0]
+        last_taken = start + inputs_taken.sum(dim=-1) - 1
+        assert not taken.any() or int(last_taken[taken].max()) < self.args.max_seq_len, "verify past max_seq_len"
+
+    def context_room(self):
+        """int64 [rows, cols]: the drafts each slot's next verify step can take inside its context (its inputs sit at
+        positions p .. p + drafts, all below max_seq_len); 0 at the last position: its token alone, a plain step;
+        negative: the context is full (no next input fits)."""
+        return self.args.max_seq_len - 1 - self.slots.position
+
+    def verify_inputs(self, tokens, active, inputs, width=None, limits=None):
+        """The host part of a verify step (tt/spec_verify.py): input t of every slot that takes it (tokens int [rows,
+        cols, n]; active: verify_input_activity's) at its position p + t, as decode_inputs builds a step's inputs, all
+        n sets packed into one row per chip and written once into inputs (tt/slots.py VerifyInputs: new, or a traced
+        verify step's fixed one); the n-gram contexts advance through the n inputs in order. width: the QSA block
+        columns of every input (a verify trace's; default: each input's own) -> the host n-gram contexts after each
+        input but the last (spec_verify.ple_contexts). limits int [rows, cols] (each user's tokens left - 1 before the
+        step, as the generator's draft limits): with spec_accept_on_device, set 0's state row carries them and the
+        draft counts for the accept trace (accept_device.accept_state; default: no limit)."""
+        tokens = torch.as_tensor(tokens, dtype=torch.long)
+        n = tokens.shape[-1]
+        active = self.verify_input_activity(active, n)
+        assert len(inputs) == n, f"{len(inputs)} input sets for {n} inputs per slot"
+        assert not (active[..., 0] & ~self.slots.live).any(), "verify of a slot without a user"
+        start = self.slots.position
+        row_tokens = getattr(self, "verify_row_tokens", False)  # (test fakes have no switch)
+        ahead = self._take_positions_ahead(start, active, limits)  # built while the last chain ran, if it still holds
+        t0 = time.perf_counter()
+        ngram, contexts = self._verify_ngram(tokens, active[..., 0])
+        t1 = time.perf_counter()
+        position_rows = ahead["rows"] if ahead is not None else self._verify_position_rows(start, active, limits)
+        token_rows = []
+        for t, view in enumerate(inputs.sets):
+            takes = active[..., t]
+            self._check_tokens(tokens[..., t], "verify")
+            view.tokens, view.positions, view.active = tokens[..., t], torch.where(takes, start + t, start), takes
+            view.width = self.decode_width(takes, view.positions) if width is None else width
+            input_ngram = {i: values[:, :, t] for i, values in ngram.items()}
+            fields = self.token_fields(tokens[..., t], takes, ngram=input_ngram, with_ids=True)
+            if row_tokens:  # every chip of a row holds the same token row: pack it once per row
+                fields = {name: v[:, :1] for name, v in fields.items()}
+            token_rows.append(self.verify_token_pack().host(fields))
+        t2 = time.perf_counter()
+        token_host = None
+        if row_tokens:
+            host = ahead["host"] if ahead is not None else None
+            if host is None:
+                host = packed_host_tensor(self.mesh, torch.cat(position_rows, dim=-1))
+            token_host = row_host_tensor(self.mesh, torch.cat(token_rows, dim=-1))
+        else:
+            host = packed_host_tensor(self.mesh, pack_verify_sets(position_rows, token_rows))
+        t3 = time.perf_counter()
+        position_width = STATE_WIDTH if self.verify_device_positions else self.decode_pack().width
+        split = {} if token_host is None else {"token_host": token_host}
+        inputs.write(self.mesh, host, position_width, self.verify_token_pack().width, **split)
+        # Where the host time goes (spec_trace split_summary): the n-gram lookups, the position / token fields and
+        # their packs, the mesh host tensor (shard per chip), the write.
+        inputs.last_times = {
+            "inputs_ngram_ms": 1e3 * (t1 - t0),
+            "inputs_fields_ms": 1e3 * (t2 - t1),
+            "inputs_host_tensor_ms": 1e3 * (t3 - t2),
+            "inputs_write_ms": 1e3 * (time.perf_counter() - t3),
+            # the position rows (and, with row tokens, their host tensor) built ahead under the chain: their time, not
+            # in the step's (inputs_ahead_hit 0: the step's inputs differed from the prediction, built here)
+            "inputs_ahead_ms": ahead["ms"] if ahead is not None else 0.0,
+            "inputs_ahead_hit": float(ahead is not None),
+        }
+        return contexts
+
+    def _verify_position_rows(self, start, active, limits=None):
+        """The position part of a verify step's inputs (verify_inputs): per input set t, every chip's state row (the
+        device builds its pack from it) or, without device positions, its host position pack, at p + t of each slot
+        that takes input t. With spec_accept_on_device set 0's row also carries the draft counts and limits
+        (accept_device.accept_state). Positions and activity only, no tokens: it can be built before the drafts
+        exist (verify_positions_ahead) -> [int32 [rows, cols, 1, w]] per set."""
+        rows = []
+        for t in range(active.shape[-1]):
+            takes = active[..., t]
+            positions = torch.where(takes, start + t, start)
+            assert not takes.any() or int(positions[takes].max()) < self.args.max_seq_len, "verify past max_seq_len"
+            if self.verify_device_positions:  # the set's state row; the device builds its pack (_verify_pass)
+                self._check_rope_rows(positions, takes)
+                state = state_rows(positions, takes)
+                if t == 0 and getattr(self, "spec_accept_on_device", False):
+                    drafts = torch.where(active[..., 0], active.sum(dim=-1) - 1, -1)
+                    no_limit = torch.full_like(drafts, 1 << 20)
+                    state = accept_state(state, drafts, no_limit if limits is None else limits)
+                rows.append(state_row_ints(state)[:, :, None])  # integers (the device typecasts them)
+            else:
+                rows.append(self.decode_pack().host(self.decode_fields(positions, takes)))
+        return rows
+
+    def verify_positions_ahead(self, active, limits=None):
+        """Build the next verify step's position rows now, from what the host already knows (the slots' positions after
+        the last commit, the inputs each slot will take: verify_input_activity's, limits as verify_inputs gets them),
+        while the device runs the MTP chain whose drafts the token rows still wait for (spec_trace). With row token
+        rows (verify_row_tokens) the positions have their own host tensor: built here too. The next verify_inputs uses
+        them only if its positions, activity and limits are the ones predicted (_take_positions_ahead); otherwise it
+        builds its own, as before."""
+        t0 = time.perf_counter()
+        start = self.slots.position.clone()
+        active = torch.as_tensor(active, dtype=torch.bool).clone()
+        rows = self._verify_position_rows(start, active, limits)
+        row_tokens = getattr(self, "verify_row_tokens", False)
+        host = packed_host_tensor(self.mesh, torch.cat(rows, dim=-1)) if row_tokens else None
+        limits = None if limits is None else torch.as_tensor(limits).clone()
+        self._positions_ahead = {"start": start, "active": active, "limits": limits, "rows": rows, "host": host}
+        self._positions_ahead["ms"] = 1e3 * (time.perf_counter() - t0)
+
+    def _take_positions_ahead(self, start, active, limits):
+        """verify_positions_ahead's rows, if they were built for exactly these positions, inputs and limits (and the
+        same row-token layout); cleared either way -> its dict or None."""
+        ahead, self._positions_ahead = getattr(self, "_positions_ahead", None), None
+        if ahead is None:
+            return None
+        same_limits = (ahead["limits"] is None and limits is None) or (
+            ahead["limits"] is not None
+            and limits is not None
+            and torch.equal(ahead["limits"], torch.as_tensor(limits).to(ahead["limits"].dtype))
+        )
+        same_layout = (ahead["host"] is not None) == bool(getattr(self, "verify_row_tokens", False))
+        holds = (
+            same_limits
+            and same_layout
+            and torch.equal(ahead["start"], start)
+            and ahead["active"].shape == active.shape
+            and torch.equal(ahead["active"], active)
+        )
+        return ahead if holds else None
+
+    def _verify_ngram(self, tokens, active):
+        """The PLE n-gram embeddings of a verify step's n inputs per user, one host lookup per PLE layer for every user
+        and all n inputs (as decode_ngram_values; the table gather costs per call, not per row: one call per user
+        column cost ~4x, 11-14 ms per step on 48 layers) -> ({PLE layer index: bf16 [rows, users, n, E]}, the n-gram
+        contexts after each input but the last, as spec_verify.ple_contexts). The active users' contexts advance by the
+        n inputs; a context is the last ngram_size - 1 tokens, so the ones in between need no lookup."""
+        rows, cols, n = tokens.shape
+        values, contexts = {}, [{} for _ in range(n - 1)]
+        stacked = tokens.transpose(0, 1).reshape(cols * rows, n)  # column c's users at [c * rows, (c + 1) * rows)
+        for layer in self._ple_layers():
+            prev_all = torch.cat([torch.as_tensor(s.token_context, dtype=torch.long) for s in layer.ple_states], dim=0)
+            emb, after = layer.ngram.forward_host(stacked, previous_context=prev_all)  # [cols * rows, n, E]
+            width = prev_all.shape[1]
+            seq = torch.cat([prev_all, stacked], dim=1)  # the context after input t: seq[:, t + 1 : ..]
+            for c, state in enumerate(layer.ple_states):
+                users = slice(c * rows, (c + 1) * rows)
+                prev, on = prev_all[users], active[:, c]
+                for t in range(n - 1):
+                    contexts[t][(layer.layer_idx, c)] = torch.where(
+                        on[:, None], seq[users, t + 1 : t + 1 + width], prev
+                    )
+                state.token_context[on] = after[users][on].to(torch.long)
+            values[layer.layer_idx] = emb.reshape(cols, rows, n, -1).transpose(0, 1).contiguous().to(torch.bfloat16)
+        return values, contexts
+
+    def verify_slots_device(self, inputs, keep=False):
+        """A one-pass verify step on device from its inputs (verify_inputs): every slot's n inputs through the layers at
+        once (VerifyPass) -> (each chip's greedy candidate index / value per row of its mesh row, rows token-major
+        (_greedy_device), the VerifyPass with its state snapshots). Device ops only, the same for a given QSA width: a
+        verify trace captures them, the unpacking of the inputs and the snapshots included. keep: the pass's final
+        residual and unpacked inputs stay alive for the MTP head (mtp_verify_device) -> (idx, val, vpass, h, owned);
+        the caller frees h and owned."""
+        owned, h, vpass = [], None, None
+        try:
+            h, vpass = self._verify_pass(inputs, owned)
+            idx, val = self._verify_greedy(h)
+        except Exception:
+            if vpass is not None:
+                vpass.free_snapshots()
+            keep = False  # nothing goes back to the caller: free everything
+            raise
+        finally:
+            if not keep:
+                if h is not None:
+                    ttnn.deallocate(h)
+                for t in owned:
+                    ttnn.deallocate(t)
+        return (idx, val, vpass, h, owned) if keep else (idx, val, vpass)
+
+    def mtp_verify_device(self, h, vpass, ids):
+        """Device ops only (an MTP trace captures them): the MTP head on a verify pass (its final residual h, the
+        VerifyPass) with the picks' token ids already on device (ids: uint32 [1, n * cols] per mesh row, token-major,
+        _token_ids) -> its greedy candidates (idx, val), read as verify_picks reads the main ones: draft j follows
+        pick j."""
+        shape_only = torch.zeros(self.rows, h.shape[-2], dtype=torch.long)  # embed_tokens takes the ids from device
+        chain = self.mtp_chains.get(vpass.n_tokens - 1)  # chained drafts start from these rows (mtp_chain_drafts)
+        residual_out = None if chain is None else chain.rows
+        logits = self.mtp.logits(h, shape_only, vpass, ids=ids, residual_out=residual_out)
+        idx, val, rm = self._greedy_device(logits)
+        ttnn.deallocate(logits)
+        ttnn.deallocate(rm)
+        return idx, val
+
+    def _verify_pass(self, inputs, owned):
+        """The main layers on a verify step's inputs -> (final residual [1, 1, n * cols, 4H] per mesh row, rows
+        token-major; the VerifyPass). The unpacked inputs go into owned (the caller frees them after every pass that
+        uses the VerifyPass's steps, the MTP head's included)."""
+        sets = self.verify_device_sets(inputs, owned)
+        steps = [self._decode_pass(step_in, owned) for step_in in sets]
+        n = len(sets)
+        # Token-major rows: mesh row r's row t * cols + c is user c's input t.
+        ids = torch.stack([step_in.tokens for step_in in sets], dim=1).reshape(self.rows, n * self.cols)
+        ids_device = self._verify_ids(steps)
+        if ids_device is not None:
+            owned.append(ids_device)
+        vpass = VerifyPass(steps, ids, ids_device=ids_device)
+        if any(layer.attention_scan_ready for layer in self.layers if not layer.is_linear):  # P4: once per pass
+            vpass.attention_rows = verify_attention_rows(steps, owned, self.args.max_seq_len)
+        self._verify_slot_masks(vpass, owned)
+        try:
+            return self._run_slot_layers(vpass), vpass
+        except Exception:
+            vpass.free_snapshots()
+            raise
+
+    def _verify_slot_masks(self, vpass, owned):
+        """The 0 / 1 slot masks of the prefix-slot selects, once per pass (inside its trace: remade every replay from
+        the selection the step wrote) instead of once per layer: they depend on the selection only (ple_slots.
+        slot_masks; the same eq ops on the same inputs, so bitwise the per-layer ones). The block sum's (own_sel) go on
+        the attention rows, the PLE history's (ple_sel) on the VerifyPass, and with a GDN scan layer the GDN held-user masks
+        over the pass's rows on the step's keep (gdn.verify_keep_rows); the masks go into owned."""
+        sel = self.gdn_selection
+        if sel is None:
+            return
+        state_dtype = ttnn.float32  # the block sum and the PLE history are fp32 (the selects' live.dtype)
+        if vpass.attention_rows is not None:
+            vpass.attention_rows.start_masks = slot_masks(ttnn, sel.own_sel, sel.slots, state_dtype)
+            owned.extend(vpass.attention_rows.start_masks)
+        if any(layer.ple_scan_ready for layer in self.layers):
+            vpass.ple_masks = slot_masks(ttnn, sel.ple_sel, sel.slots, state_dtype)
+            owned.extend(vpass.ple_masks)
+        scans = [m for m in self._gdn_mixers() if m.scan_ready]
+        keep = vpass.steps[0].keep if scans else None
+        if keep is not None:  # the GDN held-user masks over the pass's rows, for every GDN scan layer
+            rows = verify_keep_rows(ttnn, keep, scans[0].K, vpass.n_tokens)
+            keep.verify_rows = rows
+            owned.extend((rows.conv, rows.conv_hold, rows.gate))
+
+    def _verify_greedy(self, h):
+        """The verify pass's logits and greedy candidates (_greedy_device) -> (idx, val)."""
+        logits = self._logits_device(h)
+        idx, val, rm = self._greedy_device(logits)
+        ttnn.deallocate(logits)
+        ttnn.deallocate(rm)
+        return idx, val
+
+    def _mtp_verify_drafts(self, h, vpass, picks):
+        """The MTP head on a verify pass: pair j of a user is (its residual after input j, its pick j) at input j's
+        position, so the head runs on the same VerifyPass with the picks as tokens (and records its own state
+        snapshots for the commit) -> drafts int64 [rows, cols, n]: draft j is the token after pick j."""
+        ids = self._token_ids(picks.permute(0, 2, 1).reshape(self.rows, -1))  # token-major, as the pass's rows
+        try:
+            idx, val = self.mtp_verify_device(h, vpass, ids)
+        finally:
+            ttnn.deallocate(ids)
+        drafts = self.verify_picks(idx, val)
+        ttnn.deallocate(idx)
+        ttnn.deallocate(val)
+        return drafts
+
+    def _verify_ids(self, steps):
+        """The verify pass's token ids on device, token-major ([1, n * cols] per mesh row as _embed takes them): the
+        inputs' device ids side by side."""
+        ids = [step.ids_device for step in steps]
+        if any(t is None for t in ids):
+            return None
+        return ttnn.concat(ids, dim=-1)
+
+    def verify_picks_from_ids(self, ids):
+        """The device-merged picks of a verify pass (_resolve_greedy_device of its candidates, token-major rows) ->
+        picks int64 [rows, cols, n] (pick i follows input i), as verify_picks."""
+        picks = self._row_ids_host(ids)  # [rows, n * cols]
+        n = picks.shape[1] // self.cols
+        return picks.reshape(self.rows, n, self.cols).permute(0, 2, 1).contiguous()
+
+    def verify_picks_and_drafts_from_ids(self, both):
+        """The verify picks' and the MTP drafts' device ids stacked in one tensor (uint32 [2, n * cols] per chip:
+        row 0 the picks, row 1 the drafts, token-major; tt/spec_trace.py) -> (picks, drafts), each int64
+        [rows, cols, n] as verify_picks_from_ids: one read instead of two (~1.9 ms each on the Galaxy host [M])."""
+        m = both.shape[-1]
+        one = self._row_chips_host(both)
+        if one is not None:
+            host = one.reshape(self.rows, 2, 1, m).long()
+            n = m // self.cols
+            out = host[:, :, 0].reshape(self.rows, 2, n, self.cols).permute(1, 0, 3, 2).contiguous()
+            return out[0], out[1]
+        compose = ttnn.ConcatMesh2dToTensor(self.mesh, mesh_shape=tuple(self.mesh.shape), dims=(0, 1))
+        host = ttnn.to_torch(both, mesh_composer=compose).reshape(self.rows, 2, self.cols, m).long()
+        if not torch.equal(host, host[:, :, :1].expand_as(host)):
+            raise RuntimeError(f"the chips of a mesh row disagree: {host.tolist()}")
+        n = m // self.cols
+        out = host[:, :, 0].reshape(self.rows, 2, n, self.cols).permute(1, 0, 3, 2).contiguous()
+        return out[0], out[1]
+
+    def verify_picks(self, idx, val):
+        """verify_slots_device's greedy candidates -> picks int64 [rows, cols, n] (pick i follows input i)."""
+        picks = self._greedy_host(idx, val)  # [rows, n * cols], token-major
+        n = picks.shape[1] // self.cols
+        return picks.reshape(self.rows, n, self.cols).permute(0, 2, 1).contiguous()
+
+    def verify_slots(self, tokens, active):
+        """A one-pass speculative verify step, eager: verify_inputs, the main layers, the greedy picks and, with the MTP
+        head loaded, its drafts -> (picks int64 [rows, cols, n] (pick i follows input i), the VerifyPass (its
+        snapshots: the state after each input but the last), the host n-gram contexts after each input but the last,
+        drafts int64 [rows, cols, n] or None (_mtp_verify_drafts)). Every active slot's position advances by n;
+        spec_verify.OnePassVerifier.commit rolls back."""
+        tokens = torch.as_tensor(tokens, dtype=torch.long)
+        n = tokens.shape[-1]
+        active = self.verify_input_activity(active, n)
+        inputs = VerifyInputs(n)
+        owned, drafts = [], None
+        try:
+            contexts = self.verify_inputs(tokens, active, inputs)
+            h, vpass = self._verify_pass(inputs, owned)
+            try:
+                idx, val = self._verify_greedy(h)
+                picks = self.verify_picks(idx, val)
+                ttnn.deallocate(idx)
+                ttnn.deallocate(val)
+                if self.mtp is not None:
+                    drafts = self._mtp_verify_drafts(h, vpass, picks)
+            except Exception:
+                vpass.free_snapshots()
+                raise
+            finally:
+                ttnn.deallocate(h)
+        finally:
+            for t in owned:
+                ttnn.deallocate(t)
+            inputs.free()
+        self.slots.position[active[..., 0]] += n
+        return picks, vpass, contexts, drafts
 
     def _run_slot_layers(self, step, n_layers=None):
         """The row residual of the pass (after the first n_layers layers, default all): user c's tokens in segment c,

@@ -56,6 +56,7 @@ def test_active_guard_precedes_slot_mutation():
 def test_snapshot_plan_prefill_dispatch(enabled, start, kwargs, expected):
     model = SimpleNamespace(
         slot_prefill_cache_enabled=enabled,
+        mtp=None,
         _prefill_slots_cached=Mock(return_value="cached"),
         _prefill_slots_eager=Mock(return_value="eager"),
     )
@@ -113,3 +114,16 @@ def test_snapshot_free_resume_plan_uses_prefill_cache():
     assert result == "cached"
     model._prefill_slots_cached.assert_called_once_with(prompts, all_logits=False, save_at=group)
     model._prefill_slots_eager.assert_not_called()
+
+
+def test_prefill_with_the_mtp_head_stays_eager():
+    """The cached (traced) prefill has no MTP prompt pass and keeps no last prompt residuals: with the head loaded,
+    the eager prefill runs, so the first draft never reads stale or missing prompt state."""
+    model = SimpleNamespace(
+        slot_prefill_cache_enabled=True,
+        mtp=object(),
+        _prefill_slots_cached=Mock(return_value="cached"),
+        _prefill_slots_eager=Mock(return_value="eager"),
+    )
+    assert Qwen38FlashNextModel.prefill_slots(model, {0: object()}) == "eager"
+    model._prefill_slots_cached.assert_not_called()

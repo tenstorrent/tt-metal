@@ -21,7 +21,7 @@ forward(x): x [1, 1, N, H] TILE (N tokens of this row) -> [1, 1, N, H] TILE, rep
 import collections
 import functools
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import torch
@@ -31,7 +31,13 @@ import ttnn
 from models.demos.blackhole.qwen36.tt import tp_common as tpc
 from models.demos.qwen38_flash_next.sim import PACKER_L1_ACC
 from models.demos.qwen38_flash_next.tt.fused import router_tail as fused_router_tail
-from models.demos.qwen38_flash_next.tt.matmul_configs import call_program_config
+from models.demos.qwen38_flash_next.tt.matmul_configs import (
+    DECODE_CONFIGS,
+    DECODE_MATMULS,
+    call_program_config,
+    check,
+    mcast_1d_config,
+)
 from models.demos.qwen38_flash_next.tt.sparse_moe import SPARSE_MIN_TOKENS_PER_ROW, SparseRoutedExperts
 from models.tt_dit.utils.tensor import prepare_for_fused_swiglu
 
@@ -85,7 +91,31 @@ COMPUTE_SOFTMAX_FP32 = ttnn.types.BlackholeComputeKernelConfig(
 DOWN_GRID_COLS, DOWN_GRID_ROWS = 10, 8
 DOWN_IN0_BLOCK_W = 10
 DOWN_MAX_TOKENS_PER_ROW = 128  # largest swept N
+# The routed path's intermediates stay in L1 up to this many dispatched rows: a decode step's 32 (one tile row), and a
+# speculative verify step's 32 (k + 1) up to k = 3. Measured on the Galaxy 2026-11-26 (test_galaxy_moe_verify_rows,
+# routed vs routed-l1): 0.662 / 0.755 / 0.833 -> 0.624 / 0.667 / 0.732 ms per layer at 64 / 96 / 128 rows (DRAM -> L1),
+# i.e. -1.8 / -4.2 / -4.8 ms per 48-layer step; it fit in L1 next to the decode step's other buffers.
+L1_ROUTED_MAX_ROWS = 4 * ttnn.TILE_SIZE
 MAX_SUBBLOCK_TILES = 4  # out_subblock_h * out_subblock_w limit with fp32 dest accumulation
+# A speculative verify step dispatches 32 (k + 1) rows (k <= 3: up to 4 tile rows). Its down projection runs as one
+# call on the decode step's tuned routed_down program (matmul_configs DECODE_CONFIGS) widened to all of its tile rows
+# (1D, per_core_M = m / 32: the weights are read once), where the default program ran before. Measured on the Galaxy
+# 2026-11-26 (test_galaxy_moe_verify_rows, routed path, ms per layer at 64 / 96 / 128 rows): default 0.624 / 0.669 /
+# 0.733, one tile row at a time on the 32-row program 0.571 / 0.696 / 0.838 (it reads the weights m / 32 times), this
+# 0.506 / 0.552 / 0.618: -5.6 / -5.6 / -5.5 ms per 48-layer step vs the default. Neither changed the verify rows'
+# rounding vs the plain step (75 / 10240 values differ either way: the cause is elsewhere).
+VERIFY_DOWN_MAX_ROWS = L1_ROUTED_MAX_ROWS  # the swept verify widths
+
+
+def verify_down_config(m, inter, hidden, experts_per_device, device_grid):
+    """The tuned routed_down 1D program over m dispatched rows of a verify step (2 .. VERIFY_DOWN_MAX_ROWS / 32 whole
+    tile rows), or None outside that range or when it fails matmul_configs.check on this device."""
+    if not (m % ttnn.TILE_SIZE == 0 and ttnn.TILE_SIZE < m <= VERIFY_DOWN_MAX_ROWS):
+        return None
+    mm = replace(DECODE_MATMULS["routed_down"], m=m, k=inter, n=hidden, batch=experts_per_device)
+    grid, in0_block_w = DECODE_CONFIGS["routed_down"]
+    config = mcast_1d_config(mm, grid, in0_block_w)
+    return None if check(mm, config, device_grid) else config
 
 
 def down_program_config(n, m, inter, hidden, device_grid):
@@ -138,15 +168,28 @@ def split_experts(act, epd, inter, memory_config, as_view):
     """[1, 1, m, epd*I] -> [1, epd, m, I] for the batched down projection. Returns (per-expert tensor, the tensor to
     free once the down projection has read it).
 
-    as_view (m one tile row, TILE layout, interleaved): expert j's columns are tiles j*I/32 .. (j+1)*I/32 - 1 of that
-    row, which is where [1, epd, m, I] keeps expert j's tiles, so the split is a view of act's buffer (no op); act
-    stays allocated until the down projection has read it through the view. Otherwise tile-aligned column slices +
-    concat (reshape + permute pads the expert dim to a tile and was ~5x slower on hardware, decode, Galaxy); act is
-    freed here."""
+    as_view (m a multiple of one tile row, TILE layout, interleaved): within one tile row (32 dispatched rows), expert
+    j's columns are tiles j*I/32 .. (j+1)*I/32 - 1 of that row, which is where [1, epd, 32, I] keeps expert j's tiles,
+    so the split of one tile row is a view of its buffer (no op). At m == 32 (a decode step) that is all: act stays
+    allocated until the down projection has read it through the view. At m > 32 (a speculative verify step's rows)
+    each tile row is sliced off (a tile-aligned row slice), viewed, and the views concatenated on the token dim: m / 32
+    slices and one concat instead of epd column slices and one concat (17 ops per layer at epd = 16; 3 at m = 64, 5 at
+    m = 128); the same values, moved. Otherwise tile-aligned column slices + concat (reshape + permute pads the expert
+    dim to a tile and was ~5x slower on hardware, decode, Galaxy); act is freed here."""
     m = act.shape[-2]
+    T = ttnn.TILE_SIZE
     if as_view:
-        assert m == ttnn.TILE_SIZE and act.layout == ttnn.TILE_LAYOUT and inter % ttnn.TILE_SIZE == 0
-        return ttnn.experimental.view(act, [1, epd, m, inter]), act
+        assert m % T == 0 and act.layout == ttnn.TILE_LAYOUT and inter % T == 0
+        if m == T:
+            return ttnn.experimental.view(act, [1, epd, m, inter]), act
+        width = act.shape[-1]
+        blocks = [ttnn.slice(act, (0, 0, r * T, 0), (1, 1, (r + 1) * T, width)) for r in range(m // T)]
+        ttnn.deallocate(act)
+        views = [ttnn.experimental.view(b, [1, epd, T, inter]) for b in blocks]
+        out = ttnn.concat(views, dim=2, memory_config=memory_config)
+        for b in blocks:  # the views share these buffers
+            ttnn.deallocate(b)
+        return out, out
     per_expert = [ttnn.slice(act, (0, 0, 0, j * inter), (1, 1, m, (j + 1) * inter)) for j in range(epd)]
     ttnn.deallocate(act)
     out = ttnn.concat(per_expert, dim=1, memory_config=memory_config)
@@ -156,12 +199,15 @@ def split_experts(act, epd, inter, memory_config, as_view):
 
 
 def weight_selector_constants(k, n):
-    """The constant halves of the routing-weight selector of weighted_sum_over_k, as torch [1, 1, ., k * n]:
-    expand[j, j' * n + t] = 1 if j' == j (repeats weight j over a slot's n columns), and
-    mask[t', j * n + t] = 1 if t == t' (keeps each token's own column)."""
-    cols = torch.arange(k * n)
-    expand = (cols[None, :] // n == torch.arange(k)[:, None]).to(torch.bfloat16)
-    mask = (cols[None, :] % n == torch.arange(n)[:, None]).to(torch.bfloat16)
+    """The constant halves of the routing-weight selector of weighted_sum_over_k, as torch [1, 1, ., k * TILE]: slot j
+    of token t is row j * TILE + t of the slot-per-tile-row flat matrix (one tile row per slot, whatever n), so
+    expand[j, j' * TILE + t] = 1 if j' == j (repeats weight j over slot j's tile row), and
+    mask[t', j * TILE + t] = 1 if t == t' (keeps each token's own row)."""
+    T = ttnn.TILE_SIZE
+    assert n <= T, f"the slot-per-tile-row selector takes up to {T} tokens per row, got {n}"
+    cols = torch.arange(k * T)
+    expand = (cols[None, :] // T == torch.arange(k)[:, None]).to(torch.bfloat16)
+    mask = (cols[None, :] % T == torch.arange(n)[:, None]).to(torch.bfloat16)
     return expand[None, None], mask[None, None]
 
 
@@ -182,16 +228,42 @@ def weighted_sum_eltwise(combined, weights, memory_config):
     return partial
 
 
+def flat_slot_rows(combined, memory_config):
+    """The combine output [k, 1, N, H] (ROW_MAJOR) -> the matrix weighted_sum_over_k multiplies: TILE [1, 1, k * 32,
+    H], slot j's tokens in rows j * 32 .. j * 32 + N - 1 and explicit zeros in the rest of its tile row: a row-major
+    pad of each slot to 32 rows, a reshape (row-major: a view) and a tilize.
+
+    Not tilize_with_val_padding + a reshape of its tiles: its output keeps the logical shape [k, 1, N, H] (the zeros
+    are tile padding), so the reshape to [1, 1, k * 32, H] changes the volume and ttnn refuses it (TT_FATAL
+    new_volume == old_volume, Galaxy 2026-11-27, test_moe_rows_bitwise_by_stage)."""
+    k, _, n, hidden = combined.shape
+    T = ttnn.TILE_SIZE
+    padded = combined
+    if n < T:
+        padded = ttnn.pad(combined, [(0, 0), (0, 0), (0, T - n), (0, 0)], 0.0, memory_config=memory_config)
+    rows = max(n, T)
+    flat = ttnn.to_layout(ttnn.reshape(padded, (1, 1, k * rows, hidden)), ttnn.TILE_LAYOUT, memory_config=memory_config)
+    if padded is not combined:
+        ttnn.deallocate(padded)
+    return flat
+
+
 def weighted_sum_over_k(combined, weights, expand, mask, memory_config):
     """sum_j weights[t, j] * combined[j, 0, t, :] for every token t, as one matmul.
 
-    combined: the ROW_MAJOR combine output [k, 1, N, H] (slot j of token t: its j-th expert's output, or 0);
+    combined: the ROW_MAJOR combine output [k, 1, N, H] (slot j of token t: its j-th expert's output, or 0), N <= 32;
     weights: the routing weights [1, 1, N, k] (TILE); expand, mask: weight_selector_constants(k, N) on the device.
-    The slots are flattened to rows j * N + t (a view of the row-major tensor) and tilized as one matrix; the selector
-    S[t, j * N + t'] = weights[t, j] if t' == t else 0 (weights times expand, times mask) sums them: S @ flat. The
-    matmul accumulates in fp32 (COMPUTE_HIFI4). -> [1, 1, N, H] TILE."""
+    Each slot is zero-padded to one whole tile row and the slots flattened to rows j * 32 + t (tilized as one
+    matrix); the selector S[t, j * 32 + t'] = weights[t, j] if t' == t else 0 (weights times expand, times mask) sums
+    them: S @ flat, accumulated in fp32 (COMPUTE_HIFI4). A token's k terms are then one per K tile, in tile j, at its
+    own row, for any N: the same accumulation for a plain step's 4 tokens per row and a verify step's 8 .. 16, so the
+    rows round alike. Flattened at rows j * N + t (until 2026-11-27) a token's terms fell into 2 K tiles at N = 4 and
+    3 .. 5 at N = 8 .. 16, and 65 / 10240 sums rounded differently (test_moe_rows_bitwise_by_stage). The padding is
+    explicit zeros: a tile's padding is not, and S's zeros times a non-finite value would not be 0. -> [1, 1, N, H]
+    TILE."""
     k, _, n, hidden = combined.shape
-    flat = ttnn.to_layout(ttnn.reshape(combined, (1, 1, k * n, hidden)), ttnn.TILE_LAYOUT, memory_config=memory_config)
+    T = ttnn.TILE_SIZE
+    flat = flat_slot_rows(combined, memory_config)
     repeated = ttnn.matmul(weights, expand, compute_kernel_config=COMPUTE_HIFI4, memory_config=memory_config)
     selector = ttnn.mul(repeated, mask, memory_config=memory_config)
     ttnn.deallocate(repeated)
@@ -789,9 +861,9 @@ class Qwen38MoE:
         return self._weight_selectors[n]
 
     def _routed_memory_config(self, m):
-        """Where the routed path keeps its intermediates for m dispatched rows: L1 at decode (decode_l1, at most one
-        tile row), else DRAM."""
-        return ttnn.L1_MEMORY_CONFIG if self.cfg.decode_l1 and m <= ttnn.TILE_SIZE else ttnn.DRAM_MEMORY_CONFIG
+        """Where the routed path keeps its intermediates for m dispatched rows: L1 at decode and at a speculative
+        verify step's few rows per user (decode_l1, at most L1_ROUTED_MAX_ROWS), else DRAM."""
+        return ttnn.L1_MEMORY_CONFIG if self.cfg.decode_l1 and m <= L1_ROUTED_MAX_ROWS else ttnn.DRAM_MEMORY_CONFIG
 
     def _routed_partial(self, x, indices, weights):
         """Routed experts of this column for the row's N tokens -> [1,1,N,H] partial (sum over columns = output)."""
@@ -876,16 +948,7 @@ class Qwen38MoE:
             act = ttnn.mul(gate, up, input_tensor_a_activations=[ttnn.UnaryOpType.SILU], memory_config=mem)
             ttnn.deallocate(gate)
             ttnn.deallocate(up)
-        per_expert_act, act = split_experts(act, epd, cfg.inter, mem, as_view=cfg.decode_glue and m == ttnn.TILE_SIZE)
-        out = ttnn.matmul(
-            per_expert_act,
-            self.w_down,
-            program_config=down_program_config(n, m, cfg.inter, cfg.hidden, self.grid)
-            or self._decode_config("routed_down", per_expert_act, self.w_down, batch=epd),
-            compute_kernel_config=self.expert_compute,
-            memory_config=mem,
-        )
-        ttnn.deallocate(act)
+        out = self._routed_down(act, n, m, mem)
         # Untilize only the 32-row blocks the combine reads (rows of experts some token selected), not the whole
         # expert output; the other rows stay unwritten.
         out_tiled = ttnn.reshape(out, (epd, 1, m, cfg.hidden))
@@ -911,6 +974,34 @@ class Qwen38MoE:
             return partial
 
         return weighted_sum_eltwise(combined, weights, mem)
+
+    def _down_config(self, per_expert_act, n, m):
+        """The program of the batched expert down projection at m dispatched rows (None: the default program): the
+        swept 2D config, else the decode step's tuned routed_down at one tile row, else at verify shapes the same
+        program over all of its rows (verify_down_config), with the tuned decode configs on."""
+        cfg, epd = self.cfg, self.experts_per_device
+        return (
+            down_program_config(n, m, cfg.inter, cfg.hidden, self.grid)
+            or self._decode_config("routed_down", per_expert_act, self.w_down, batch=epd)
+            or (verify_down_config(m, cfg.inter, cfg.hidden, epd, self.grid) if cfg.decode_matmul_configs else None)
+        )
+
+    def _routed_down(self, act, n, m, mem):
+        """The batched expert down projection of act [1, 1, m, epd*I] -> [1, epd, m, H] (act freed)."""
+        cfg, epd = self.cfg, self.experts_per_device
+        # By tile-row views when that takes fewer ops than one slice per expert (m / 32 row slices < epd: decode and
+        # verify shapes; a prefill's thousands of rows keep the expert slices).
+        by_rows = m % ttnn.TILE_SIZE == 0 and m // ttnn.TILE_SIZE < epd
+        per_expert_act, act = split_experts(act, epd, cfg.inter, mem, as_view=cfg.decode_glue and by_rows)
+        out = ttnn.matmul(
+            per_expert_act,
+            self.w_down,
+            program_config=self._down_config(per_expert_act, n, m),
+            compute_kernel_config=self.expert_compute,
+            memory_config=mem,
+        )
+        ttnn.deallocate(act)
+        return out
 
     def _shared_projections_fused(self, x):
         """gate / up [1,1,N,I/tp] and the scale logit [1,1,N,1] of this column from one linear over the fused
