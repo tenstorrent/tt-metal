@@ -278,3 +278,71 @@ def test_prefill_pass_time(mesh_device, case):
         bridge.close()
         if shared is not None:
             shared.close()
+
+
+@galaxy
+@pytest.mark.timeout(0)
+def test_two_stacks(mesh_device):
+    """HY4_TTFT_PAIR=<chunk> (1024 | 2048): the 4,096 stack and a SECOND stack built for that chunk on one set of
+    weights (tt/prefill_bridge.py WeightMemo) and on the same two cache tensors, both captured: does it build, what
+    the second one adds in DRAM and trace region, and the pass of each behind the same context, in turn. Timing and
+    memory only: the short stack reads and writes the caches in ITS stripe (goal50/ttft/NOTES.md section 2)."""
+    short = int(os.environ.get("HY4_TTFT_PAIR", "0"))
+    if is_mock() or not short:
+        pytest.skip("HY4_TTFT_PAIR=<chunk> on the board")
+    mesh, n = mesh_device, TD.LAYERS
+    label = f"two stacks [{n} layers, {LAYOUT}, chunks {pb.CHUNK} + {short}, {MAX_SEQ} positions, shared {SHARED or 'none'}]"
+    ids3000 = [int(t) for t in TD.golden_of(3000)["input_ids"]]
+    top = max(CTXS)
+    assert top % pb.CHUNK == 0 and top + pb.CHUNK <= MAX_SEQ, (top, MAX_SEQ)
+    ids = (ids3000 * ((top + 2 * pb.CHUNK) // len(ids3000) + 1))[: top + 2 * pb.CHUNK]
+    shared = None
+    if SHARED:
+        from models.experimental.hy4_preview.fused.moe.shared import SharedLayers
+
+        shared = SharedLayers(mesh, SHARED)
+        shared.register()
+    memo = pb.WeightMemo()
+    gb = lambda: pb.dram(mesh)["allocated_gb"]
+    first = pb.PrefillBridge(mesh, num_layers=n, num_users=1, max_seq_len=MAX_SEQ, use_trace=True, layout=LAYOUT, memo=memo)
+    second = None
+    try:
+        d = [gb()]
+        first.build()
+        d.append(gb())
+        first.runtime.capture_trace(first.kv_caches)
+        ttnn.synchronize_device(mesh)
+        d.append(gb())
+        region1, loaded = trace_region(mesh), memo.misses
+        second = pb.PrefillBridge(
+            mesh, num_layers=n, num_users=1, max_seq_len=MAX_SEQ, use_trace=True, layout=LAYOUT, chunk=short, memo=memo,
+            caches_from=first,
+        )  # fmt: skip
+        second.build()
+        d.append(gb())
+        second.runtime.capture_trace(second.kv_caches)
+        ttnn.synchronize_device(mesh)
+        d.append(gb())
+        logger.info(
+            f"HY4_TTFT {label}: DRAM a chip GB: start {d[0]:.3f}, the first stack built {d[1]:.3f}, captured {d[2]:.3f}, the "
+            f"second built {d[3]:.3f} (+ {1e3 * (d[3] - d[2]):.0f} MB), captured {d[4]:.3f} (+ {1e3 * (d[4] - d[3]):.0f} MB); "
+            f"weights: the first build loaded {loaded} cache files, the second took {memo.hits} of them from it and loaded "
+            f"{memo.misses - loaded} of its own; trace region after the first {region1}, after both {trace_region(mesh)}"
+        )
+        long, narrow = Pass(first, pb.CHUNK), Pass(second, short)
+        for start in range(0, top, pb.CHUNK):
+            long(ids, start, start + pb.CHUNK)
+        for turn in range(2):
+            for name, run, new in (("4096 stack", long, pb.CHUNK), ("4096 stack", long, short), (f"{short} stack", narrow, short)):
+                got = [run(ids, top, top + new) for _ in range(REPS)]
+                logger.info(
+                    f"HY4_TTFT {label} turn {turn} CTX {top} {name} NEW {new}: pass min / median ms "
+                    f"{ms([g['pass'] for g in got])} (replay {ms([g['replay'] for g in got])})"
+                )
+        logger.info(f"HY4_TTFT {label} done; DRAM a chip {pb.dram(mesh)}")
+    finally:
+        if second is not None:
+            second.close()
+        first.close()
+        if shared is not None:
+            shared.close()

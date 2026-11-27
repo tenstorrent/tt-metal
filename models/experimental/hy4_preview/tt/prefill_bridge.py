@@ -335,6 +335,49 @@ def l1_small(mesh_device) -> dict:
 
 
 # ---------------------------------------------------------------------------------------------
+class WeightMemo:
+    """One set of the stack's weights under several stacks (a second one built for another chunk length): while
+    ``active()``, every ``ttnn.as_tensor(..., cache_file_name=)`` on a device is answered from the tensors an earlier
+    build under this memo loaded from the same file with the same dtype, layout and memory configuration. What a
+    build makes for itself (buffers, tables without a cache file) is its own. ``hits`` / ``misses`` count the calls.
+    The stacks must be closed together: a shared tensor lives while one of them holds it."""
+
+    def __init__(self):
+        self.tensors, self.hits, self.misses = {}, 0, 0
+
+    def active(self):
+        import contextlib
+
+        import ttnn
+
+        memo = self
+
+        @contextlib.contextmanager
+        def patched():
+            real = ttnn.as_tensor
+
+            def as_tensor(*args, **kwargs):
+                name = kwargs.get("cache_file_name")
+                if name is None or kwargs.get("device") is None:
+                    return real(*args, **kwargs)
+                key = tuple(str(kwargs.get(k)) for k in ("cache_file_name", "dtype", "layout", "memory_config"))
+                held = memo.tensors.get(key)
+                if held is not None and held.is_allocated():
+                    memo.hits += 1
+                    return held
+                memo.misses += 1
+                memo.tensors[key] = real(*args, **kwargs)
+                return memo.tensors[key]
+
+            ttnn.as_tensor = as_tensor
+            try:
+                yield memo
+            finally:
+                ttnn.as_tensor = real
+
+        return patched()
+
+
 @dataclass
 class PrefillBridge:
     """The prefill stack's runtime for layers ``0 .. num_layers - 1`` on ``mesh_device``, its two
@@ -358,6 +401,11 @@ class PrefillBridge:
     captured pass is 2 segments a MoE layer with host switches between them); False builds it without (the stack's
     PREFILL_OVERLAP_SHARED_EXPERT=0): the capture is ONE segment. With the tp32 layout's 2D shared expert, which runs
     before dispatch on the whole grid, the window holds dispatch alone.
+    ``memo``: a WeightMemo: this stack's weights are the tensors another stack built under the same memo loaded (two
+    stacks of different ``chunk`` resident on one set of weights). ``caches_from``: another PrefillBridge whose two
+    cache tensors this stack takes instead of allocating its own (same ``num_users`` / ``max_seq_len``). Both are
+    for the study of a second, shorter stack beside the 4,096 one (goal50/ttft/NOTES.md); a stack of another chunk
+    still reads and writes the caches in ITS stripe.
     """
 
     mesh_device: object
@@ -372,6 +420,8 @@ class PrefillBridge:
     layout: str | None = None
     chunk: int = CHUNK
     overlap_dispatch: bool | None = None
+    memo: object = None
+    caches_from: object = None
     seconds: dict = field(default_factory=dict)
 
     def __post_init__(self):
@@ -452,7 +502,11 @@ class PrefillBridge:
             adapter._runtime_cls = lambda: _ExpertDtypeRuntime
         t0 = time.perf_counter()
         try:
-            self.runtime = adapter.build_runtime(mesh_device=self.mesh_device, hf_config=hf_config, params=params)
+            if self.memo is not None:
+                with self.memo.active():
+                    self.runtime = adapter.build_runtime(mesh_device=self.mesh_device, hf_config=hf_config, params=params)
+            else:
+                self.runtime = adapter.build_runtime(mesh_device=self.mesh_device, hf_config=hf_config, params=params)
         finally:
             if self.expert_dtype is not None:
                 if restore is None:
@@ -469,7 +523,12 @@ class PrefillBridge:
 
             adapter.kv_stripe = lambda p: KvStripe.from_mesh(tuple(p.mesh_shape), p.sp_axis, p.chunk_size)
         try:
-            self.kv_caches = adapter.allocate_kv_cache(mesh_device=self.mesh_device, hf_config=hf_config, params=params)
+            if self.caches_from is not None:
+                other = self.caches_from
+                assert (other.num_users, other.max_seq_len, other.kv_format) == (self.num_users, self.max_seq_len, self.kv_format)
+                self.kv_caches = other.kv_caches
+            else:
+                self.kv_caches = adapter.allocate_kv_cache(mesh_device=self.mesh_device, hf_config=hf_config, params=params)
         finally:
             adapter.__dict__.pop("kv_stripe", None)
         self.runtime.compile(self.kv_caches)
@@ -679,6 +738,9 @@ class PrefillBridge:
         import ttnn
 
         if self.kv_caches is None:
+            return
+        if self.caches_from is not None:  # (another bridge's: it frees them)
+            self.kv_caches = None
             return
         ttnn.deallocate(self.kv_caches.kvpe.storage)
         if self.kv_caches.index is not None:
