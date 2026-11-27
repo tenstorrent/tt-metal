@@ -42,7 +42,7 @@ import torch
 from loguru import logger
 
 from models.experimental.hy4_preview.fused.model.decode_model import ring_worker_l1
-from models.experimental.hy4_preview.fused.model.program import ROWS, is_mock
+from models.experimental.hy4_preview.fused.model.program import DEFAULT_WORKER_L1, ROWS, is_mock, worker_l1_size
 from models.experimental.hy4_preview.fused.mtp.spec_model import HIDDEN, SpecDecodeModel
 from models.experimental.hy4_preview.tt import prefill_bridge as pb
 
@@ -70,9 +70,13 @@ GROUPS = {  # the blocks' rows, one tuple a conversation (each on a slot of its 
     "1x4mixed": [(0, 1, 2, 3)],
     "2x4mixed": [(0, 1, 2, 3), (4, 5, 6, 7)],
 }
+# HY4_DL_RING: bytes the kernel config ring is longer than the device's default (default: the draft form's 16,256;
+# 16384 with HY4_MLP_ROLE_BUFFERS=1 is the serving life's configuration of 2026-11-26 23:26)
+RING = os.environ.get("HY4_DL_RING", "")
+WORKER_L1 = worker_l1_size(int(RING)) if RING else ring_worker_l1(draft=True)
 galaxy = pytest.mark.parametrize(
     "device_params, mesh_device",
-    [(dict(pb.device_params(), trace_region_size=64 << 20, worker_l1_size=ring_worker_l1(draft=True)), (8, 4))],
+    [(dict(pb.device_params(), trace_region_size=64 << 20, worker_l1_size=WORKER_L1), (8, 4))],
     indirect=True,
     ids=["8x4"],
 )
@@ -88,10 +92,12 @@ class Block(NamedTuple):
     forced: tuple = ()
 
 
-def a_pass(model, blocks):
-    """decode_blocks, then every live row's (the model's own token, its drafts: the fill's and the steps')."""
+def a_pass(model, blocks, dm=None):
+    """decode_blocks, then every live row's (the model's own token, its drafts: the fill's and the steps'). dm: the
+    DecodeModel behind ``model`` (a PrefillDecodeModel's ``dm``; default: ``model`` is one)."""
     model.decode_blocks(blocks)
-    ids, d1, steps = list(model._last), model.read_drafts(), model.read_draft_steps()
+    dm = model if dm is None else dm
+    ids, d1, steps = list(dm._last), dm.read_drafts(), dm.read_draft_steps()
     out = {}
     for b in blocks:
         for r in b.rows:
@@ -99,11 +105,14 @@ def a_pass(model, blocks):
     return out
 
 
-def replay(model, text, groups, mixed, prompt):
-    """The text on every group of rows from position 0. -> {group: {position: (own token, drafts, row's place in its
-    block, the pass took its positions from the chips' pages)}}; rows above a mixed pass's accepted ones are left out.
-    """
-    at, got, wrong = [0] * len(groups), [dict() for _ in groups], 1
+def replay(model, text, groups, mixed, prompt, first=0, start=0, dm=None, between=None):
+    """The text on every group of rows from position ``first`` (0; a conversation whose rows below it are in its
+    frames: from there, the MTP layer's entries from ``start`` on). -> {group: {position: (own token, drafts, row's
+    place in its block, the pass took its positions from the chips' pages)}}; rows above a mixed pass's accepted
+    ones are left out. between(passes) -> bool: called before every pass (a test puts other work between passes;
+    True: it did)."""
+    at, got, wrong = [first] * len(groups), [dict() for _ in groups], 1
+    vocab = (model if dm is None else dm).vocab
     held = None  # the positions the chips' pages hold for the next pass, as the model advanced them
     passes = 0
     while any(p < len(text) - 1 for p in at):
@@ -119,14 +128,16 @@ def replay(model, text, groups, mixed, prompt):
                 m = min(m, w - 1)
             drafts = [text[p + j] for j in range(1, w)]
             for j in range(m + 1, w):
-                drafts[j - 1] = (drafts[j - 1] + 1 + j) % model.vocab  # (a wrong draft: another token)
+                drafts[j - 1] = (drafts[j - 1] + 1 + j) % vocab  # (a wrong draft: another token)
             # (prompt rows: the token behind the row is the text's, not the model's)
             forced = tuple(text[p + j + 1] if p + j < prompt - 1 else None for j in range(w))
-            blocks.append(Block(tuple(rows[:w]), text[p], p, tuple(drafts), model.max_block - 1, 0, forced))
+            blocks.append(Block(tuple(rows[:w]), text[p], p, tuple(drafts), model.max_block - 1, start, forced))
             keep.append((g, p, w, m))
         want = {r: b.position + j for b in blocks for j, r in enumerate(b.rows)}
         free = held is not None and all(held.get(r) == q for r, q in want.items()) and set(held) == set(want)
-        out = a_pass(model, blocks)
+        if between is not None and between(passes):
+            free = False  # (other work ran on the device since the pass before)
+        out = a_pass(model, blocks, dm)
         passes += 1
         held = {}
         for (g, p, w, m), b in zip(keep, blocks):
@@ -138,6 +149,31 @@ def replay(model, text, groups, mixed, prompt):
     return got, passes
 
 
+def against(got, ref, text, prompt):
+    """A replay's rows against the reference's: ([own tokens equal, compared], by depth [(equal, compared)], the
+    cells (depth, the row's place in its block, whose pages, prompt | text) that are not all equal, the first rows
+    that differ)."""
+    tokens, depth, differ = [0, 0], {}, []
+    for g, rows in enumerate(got):
+        for q, (own, drafts, j, free) in sorted(rows.items()):
+            if q >= prompt - 1 and q + 1 < len(text):
+                tokens[0] += int(own == text[q + 1])
+                tokens[1] += 1
+            for d in range(min(len(drafts), len(ref[q][1]))):
+                key = (d + 1, j, "chips' pages" if free else "host's pages", "prompt" if q < prompt - 1 else "text")
+                e = depth.setdefault(key, [0, 0])
+                e[0] += int(drafts[d] == ref[q][1][d])
+                e[1] += 1
+                if drafts[d] != ref[q][1][d] and len(differ) < 12:
+                    differ.append((g, q, j, d + 1, "free" if free else "written", drafts, ref[q][1]))
+    by_depth = [
+        (sum(v[0] for k, v in depth.items() if k[0] == d), sum(v[1] for k, v in depth.items() if k[0] == d))
+        for d in (1, 2, 3)
+    ]
+    unequal = {k: tuple(v) for k, v in sorted(depth.items()) if v[0] != v[1]}
+    return tokens, by_depth, unequal, differ
+
+
 @galaxy
 @pytest.mark.timeout(0)
 def test_draft_layouts(mesh_device):
@@ -146,7 +182,8 @@ def test_draft_layouts(mesh_device):
 
     label = (
         f"[{LAYERS} layers + the MTP layer, {SPLIT}, recording {NAME}: {PROMPT} forced + {GEN} chosen, fill + 2 steps, range "
-        f"form, chain rows{', tables sharded' if SHARDED else ''}{', shared order' if ORDER != 'present' else ''}]"
+        f"form, chain rows{', tables sharded' if SHARDED else ''}{', shared order' if ORDER != 'present' else ''}, ring + "
+        f"{DEFAULT_WORKER_L1 - WORKER_L1} B{', per-role buffers' if os.environ.get('HY4_MLP_ROLE_BUFFERS') == '1' else ''}]"
     )
     seq = torch.load(f"{REC}/{NAME}/seq0_greedy.pt", weights_only=False)
     ids = [int(v) for v in seq["input_ids"][:PROMPT]]
@@ -205,24 +242,7 @@ def test_draft_layouts(mesh_device):
         t0 = time.perf_counter()
         got, passes = replay(model, text, groups, mixed, PROMPT)
         status = model.status()
-        tokens, depth, differ = [0, 0], {}, []
-        for g, rows in enumerate(got):
-            for q, (own, drafts, j, free) in sorted(rows.items()):
-                if q >= PROMPT - 1 and q + 1 < len(text):
-                    tokens[0] += int(own == text[q + 1])
-                    tokens[1] += 1
-                for d in range(min(len(drafts), len(ref[q][1]))):
-                    key = (d + 1, j, "chips' pages" if free else "host's pages", "prompt" if q < PROMPT - 1 else "text")
-                    e = depth.setdefault(key, [0, 0])
-                    e[0] += int(drafts[d] == ref[q][1][d])
-                    e[1] += 1
-                    if drafts[d] != ref[q][1][d] and len(differ) < 12:
-                        differ.append((g, q, j, d + 1, "free" if free else "written", drafts, ref[q][1]))
-        by_depth = [
-            (sum(v[0] for k, v in depth.items() if k[0] == d), sum(v[1] for k, v in depth.items() if k[0] == d))
-            for d in (1, 2, 3)
-        ]
-        unequal = {k: tuple(v) for k, v in sorted(depth.items()) if v[0] != v[1]}
+        tokens, by_depth, unequal, differ = against(got, ref, text, PROMPT)
         logger.info(
             f"HY4_DL {label} {name} (rows {groups}{', mixed' if mixed else ''}): {passes} passes in "
             f"{time.perf_counter() - t0:.0f} s; the model's own tokens = the text's at {tokens[0]} of {tokens[1]} rows behind the "

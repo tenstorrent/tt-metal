@@ -22,6 +22,7 @@ Stages (HY4_PE_STAGES, in this order):
             fed    (HY4_PE_FED=1) the SAME tokens with the prompt fed by decode passes (the layer's entries made by
                    the decode model's own fill, the next token forced) and the generated tokens forced behind it: the
                    drafts at ``level``'s anchors against ``level``'s
+  layouts (not by default) the lone conversation of the serving form by the layout of its passes: see ``layouts``
   time    HY4_PE_TIME full passes of the stack, each timed (run with HY4_PE_ENTRIES=0 for the stack without the level)
   soak    HY4_PE_SOAK prefill passes in a row, a decode pass of the conversation's blocks behind each: the same block
           gives the same ids and drafts every time, status at rest
@@ -44,7 +45,7 @@ from models.experimental.hy4_preview.fused.model import ends_fused as EF
 from models.experimental.hy4_preview.fused.kv_store import device as kv_device
 from models.experimental.hy4_preview.fused.kv_store import frames as fr
 from models.experimental.hy4_preview.fused.model.prefill_decode_model import TRACE_REGION, PrefillDecodeModel
-from models.experimental.hy4_preview.fused.model.program import ROWS, is_mock
+from models.experimental.hy4_preview.fused.model.program import ROWS, is_mock, worker_l1_size
 from models.experimental.hy4_preview.fused.model.tests import test_decode_model as TD
 from models.experimental.hy4_preview.fused.projections import prepare as PP
 from models.experimental.hy4_preview.tt import prefill_bridge as pb
@@ -68,12 +69,17 @@ TIME = int(os.environ.get("HY4_PE_TIME", "6"))
 SOAK = int(os.environ.get("HY4_PE_SOAK", "200"))
 CHUNK, FRAME = fr.PERIOD, fr.FRAME_TOKENS
 
+# HY4_PE_RING: bytes the kernel config ring is longer than the device's default (unset: the default ring, the serving
+# form's; 16384 with HY4_MLP_ROLE_BUFFERS=1: the serving life's of 2026-11-26 23:26)
+RING = os.environ.get("HY4_PE_RING", "")
 galaxy = pytest.mark.parametrize(
     "device_params, mesh_device",
     [
         (
             dict(
-                pb.device_params(), trace_region_size=int(os.environ.get("HY4_PE_TRACE_MB", TRACE_REGION >> 20)) << 20
+                pb.device_params(),
+                trace_region_size=int(os.environ.get("HY4_PE_TRACE_MB", TRACE_REGION >> 20)) << 20,
+                **({"worker_l1_size": worker_l1_size(int(RING))} if RING else {}),
             ),
             TD.MESH,
         )
@@ -311,6 +317,72 @@ def one_prompt(model, label, rows, FA, FB, hub, name, ids, N, has_rows):
             assert not status, status
 
 
+def layouts(model, label, FA, name, ids, N):
+    """The serving form's lone conversation by the layout of its passes (fused/mtp/tests/test_draft_layouts.py on the
+    workbench + pool model): the prompt through the stack, HY4_PE_GEN tokens in one-row passes (the reference: every
+    position's drafts), then the same text again from the prompt's last position as blocks whose drafts are all right
+    (4 rows a pass, the positions the chips' own) or right on the first m, alone on its rows, and with a prefill pass
+    of another prompt in the workbench before every k-th decode pass (the stack's programs over the step's L1, the
+    restore, the tables written again). Every row's drafts must be the reference's."""
+    from models.experimental.hy4_preview.fused.mtp.tests import test_draft_layouts as DL
+
+    dm, t0 = model.dm, time.perf_counter()
+    times = prefill(model, ids[:N], N)
+    model.copy_out([(k, FA[k]) for k in range(fr.frames_for(N))])
+    bind = lambda rows: model.set_tables([FA if r in rows else None for r in range(ROWS)])
+    bind((0,))
+    text, ref, token = list(ids[:N]), {}, int(ids[N - 1])
+    for q in range(N - 1, N - 1 + GEN):
+        ref[q] = DL.a_pass(model, [DL.Block((0,), token, q, (), model.max_block - 1, N - 1)], dm)[0]
+        token = ref[q][0]
+        text.append(token)
+    status = model.status()
+    logger.info(
+        f"HY4_PE {label} LAYOUTS {name}: {N} prompt tokens through the stack ({len(times)} passes), the reference: {GEN} "
+        f"one-row passes ({time.perf_counter() - t0:.0f} s with the prompt); status {status or 'at rest'}"
+    )
+    assert not status, status
+    junk = [int(t) for t in torch.randint(0, dm.vocab, (CHUNK,), generator=torch.Generator().manual_seed(9))]
+    cases = [
+        ("1x4", (0, 1, 2, 3), False, 0),
+        ("1x4, a prefill pass before every 3rd pass", (0, 1, 2, 3), False, 3),
+        ("1x4, a prefill pass before every pass", (0, 1, 2, 3), False, 1),
+        ("1x4 on rows 4..7", (4, 5, 6, 7), False, 0),
+        ("1x3", (0, 1, 2), False, 0),
+        ("1x2", (0, 1), False, 0),
+        ("1x4 mixed", (0, 1, 2, 3), True, 0),
+        ("1x4 mixed, a prefill pass before every 2nd pass", (0, 1, 2, 3), True, 2),
+    ]
+    bad = {}
+    for case, rows, mixed, every in cases:
+        bind(rows)
+        done = [0]
+
+        def between(passes, every=every):
+            if every and passes and passes % every == 0:
+                model.prefill_bench(junk, 0, CHUNK)
+                done[0] += 1
+                return True
+            return False
+
+        got, passes = DL.replay(model, text, [rows], mixed, 0, first=N - 1, start=N - 1, dm=dm, between=between)
+        tokens, by_depth, unequal, differ = DL.against(got, ref, text, N)
+        status = model.status()
+        logger.info(
+            f"HY4_PE {label} LAYOUTS {name} {case} (rows {rows}): {passes} passes, {done[0]} prefill passes between them; the "
+            f"model's own tokens = the reference's at {tokens[0]} of {tokens[1]} rows; drafts equal to the reference's by "
+            f"depth 1 / 2 / 3 (equal, compared): {by_depth}; cells not all equal (depth, the row's place in its block, whose "
+            f"pages, where): {unequal or 'none'}; first rows that differ (group, position, place, depth, pages, here, the "
+            f"reference): {differ or 'none'}; status {status or 'at rest'}"
+        )
+        assert not status, status
+        if unequal or tokens[0] != tokens[1]:
+            bad[case] = (by_depth, tokens)
+    assert (
+        os.environ.get("HY4_PE_ASSERT", "1") != "1" or not bad
+    ), f"layouts whose drafts are not the reference's: {bad}"
+
+
 @galaxy
 @pytest.mark.timeout(0)
 def test_prompt_entries(mesh_device):
@@ -318,7 +390,9 @@ def test_prompt_entries(mesh_device):
     label = (
         f"[{n_layers} layers, experts {SPLIT}, workbench {MAX_SEQ} positions, pool {POOL} frames"
         + (f", layers {SHARED[0]}..{SHARED[-1]} ({len(SHARED)}) on one copy of the experts" if SHARED else "")
-        + f", drafts: the fill and 2 steps, the stack's MTP level {'ON' if ENTRIES else 'off'}]"
+        + f", drafts: the fill and 2 steps, the stack's MTP level {'ON' if ENTRIES else 'off'}"
+        + (f", ring + {RING} B" if RING else ", the default ring")
+        + (", per-role buffers]" if os.environ.get("HY4_MLP_ROLE_BUFFERS") == "1" else "]")
     )
     work = []  # (name, ids, prompt tokens, the host has its rows)
     for rec in NAMES:
@@ -360,12 +434,17 @@ def test_prompt_entries(mesh_device):
             model.set_tables([FA if r in rows else None for r in range(ROWS)])
             generate(model, rows, ids, N, 6, None)
             feed(model, rows, ids, 0, 8)
+            if "layouts" in STAGES:
+                layouts(model, label, FA, name, ids, N)
             logger.info(f"HY4_PE {label}: the mock compiled the pool, the copies and the passes (free and forced)")
             return
         hub = Hub(model) if MARGINS else None
         for name, ids, N, has_rows in work:
             one_prompt(model, label, rows, FA, FB, hub, name, ids, N, has_rows)
         name, ids, N, _ = work[-1]
+
+        if "layouts" in STAGES:
+            layouts(model, label, FA, name, ids, N)
 
         if "time" in STAGES:
             reps = [
