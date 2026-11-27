@@ -2049,7 +2049,8 @@ class AttnLayer:
             # this chip's partials of head group g: to the chip of mesh row g in its column, in the order they are served
             # (the coordinator fills the two staging slots in turn in that order)
             for g in [g for g in sequence if g in rows]:
-                slot = self.at(lay.col) + (0 if r16 else (len(col_ops) % 2) * GROUP_BYTES)
+                # (live: the coordinator's hand-over says the slot: every column op's own staging is the start)
+                slot = self.at(lay.col) + (0 if r16 or self.live else (len(col_ops) % 2) * GROUP_BYTES)
                 if col2:
                     slot = self.at(lay.staging)
                 if virtual:
