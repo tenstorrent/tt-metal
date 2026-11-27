@@ -3,7 +3,7 @@ A MiniMax-H3 call does its host torch work as many small ops (the denoise preamb
 ### What changes
 
 - `cap_torch_threads(limit)` in `models/tt_dit/utils/torch_threads.py`: lowers torch's thread count to `limit` for a block or a decorated function and restores it afterwards. It never raises a count the caller set lower, so a single-threaded server worker stays at one thread. `cap_torch_threads_to_half_the_cpus` now wraps it and behaves as before.
-- `MiniMaxH3Pipeline.__call__` is decorated with `@cap_torch_threads(8)`. The H3 Turbo and PDD pipelines call it through `super()`, so they are capped too.
+- `MiniMaxH3Pipeline.__call__` is decorated with `@cap_torch_threads(8)`. The H3 Turbo, Fast and PDD pipelines call it through `super()`, so they are capped too.
 - Why 8 and not the half-the-CPUs cap the LTX and Wan pipelines use: half of a 64-CPU host is still 32 threads, and on a loaded host the preamble builders took 188 to 241 ms there against 32 ms at 8. 8 is also what the H3 VAE decode already sets for itself.
 
 No flag: the cap is on by default. It changes how many threads compute, not what they compute.
