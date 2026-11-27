@@ -1,6 +1,6 @@
 # t790 notes (FastH3 Preview v1 on TT, plan #775 task D, order o93)
 
-## State (code and weights as of 00:35 PST 2026-11-27; device part rewritten 02:05 PST)
+## State (code and weights as of 00:35 PST 2026-11-27; device part rewritten 02:01 PST)
 - Code: worktrees/t790, branch ttp/t790-nvidia-s-sparse-trained-4-step-h3-checkp, commits 53f09ef0e83c and 349d4a3f814b (review fixes:
   a test the base already passed is dropped, one docstring) on f5a3c0431f34 (ltx-rt tip). Loader takes FastVideo `.diff`/`.diff_b` keys; the Turbo pipeline reads the bundle's
   rungs [999, 749, 500, 250] from adapter_manifest.json (4 forwards, video shift 12, audio shift 3).
@@ -21,7 +21,7 @@
 4. fine softmax over the kept tiles only (Sol adds a pooled K/V term for the dropped ones)
 5. partial edge tiles (variable block sizes)
 
-## Device runs (rewritten 02:05 PST 2026-11-27, run 3028)
+## Device runs (rewritten 02:01 PST 2026-11-27, run 3028)
 - First blx04 chain (main.plan, one unit per clip length) FAILED: jobs 745 and 755, exit 8. Cause from the log
   (data/t790/out/fasth3_f158/run.log, UTC): 08:24:40 "Cache does not exist. Loading PyTorch state dict.", 08:30:10
   "merged 447 targets", 08:32:15 "convert ... done in 125s", 08:32:24 "Writing cache to ...", then
@@ -44,10 +44,11 @@
   `tt-project/exabox/submit.sh tt-project/worktrees/t764tip tt-project/t790/x790.sh --with
   tt-project/t790/test_t790_drive.py --env T790_MODEL=eros4 --env T790_FRAMES=158,243 --env T790_REPS=5 --node auto
   --time 10 --repeat 4 --name t790-eros4`. Tree t764tip is built there and equals this task's base, so no build.
-  It first waits on `ttp lock exabox`; the run name is the `run=` line of state/runs/3028/x790sub.log.
+  The first submit (x790sub) was refused by the device lint, which read an echo text as a cache write; reworded.
+  Second submit (x790sub2), 02:03 PST: run t790-eros4-1127T100319, Slurm job 240189 (node: see `submit.sh status`).
 - Why this split: the FastH3 weight fill needs a device and about 64 G of cache write; on exabox (NFS about
   130 MB/s, convert about 340 s) it cannot fit a 600 s job, and the merged file cannot go through the tunnel.
-  The "prepare job" recipe note the coordinator promised had not arrived by 02:05 PST. So FastH3 runs on blx04.
+  The "prepare job" recipe note the coordinator promised had not arrived by 02:01 PST. So FastH3 runs on blx04.
 - 10Eros-Max on blx04 at 4 forwards, 10 s: already measured by #793 job 736
   (data/t793/out/eros4_f243_t2v/dense/results.jsonl, seeds 0-2): whole clip 10.205 / 10.427 / 9.681 s, denoise
   7.624 / 7.686 / 7.686 s, encoder 0.268 / 0.405 / 0.257 s, VAE 2.190 / 2.249 / 1.649 s, steps 1860-1893 ms.

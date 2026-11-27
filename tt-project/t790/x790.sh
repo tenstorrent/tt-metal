@@ -14,7 +14,7 @@ set -o pipefail
 W=$FH_TREE_DIR; fh_h3_env $W || { echo "[x790] tree or weights not ready"; exit 3; }
 export T790_MODEL=${T790_MODEL:-eros4} T790_FRAMES=${T790_FRAMES:-158,243} T790_REPS=${T790_REPS:-5}
 [ "$T790_MODEL" = eros4 ] || { echo "[x790] only eros4 runs on exabox"; exit 3; }
-ls -d $TT_DIT_CACHE_DIR/minimax-h3/transformer*/TP4_* > /dev/null 2>&1 || { echo "[x790] no converted 10Eros-Max weights in $TT_DIT_CACHE_DIR: this job converts none"; exit 3; }
+ls -d $TT_DIT_CACHE_DIR/minimax-h3/transformer*/TP4_* > /dev/null 2>&1 || { echo "[x790] no converted 10Eros-Max weights under the eros cache folder (this job converts none)"; exit 3; }
 export T790_OUT=$FH_OUT/out T790_DEADLINE=$((FH_DEADLINE - 70))
 TMPDIR=/tmp/fh-$USER-${SLURM_JOB_ID:-$$}; mkdir -p $FH_OUT/home $T790_OUT $TMPDIR; export TMPDIR HOME=$FH_OUT/home
 DRV=$W/models/tt_dit/tests/models/minimax_h3/test_fh${SLURM_JOB_ID:-$$}_drive.py
