@@ -1,0 +1,178 @@
+# t767 throwaway profiling driver (never pushed): LoFi op timings of the dense ring SDPA, the K / V gather and the
+# sparse ring SDPA on masks that separate the sparse op's cost terms. run767.sh copies it beside the nightly tests.
+#   T767_ROWS   rows per device (9184 = 10 s)      T767_CASES  comma list, see `timed`
+#   T767_LOGICAL_N  real tokens over the ring (default: every row; sulphur's 10 s bucket: rows 9600, 73419)
+#   T767_OUT    results.jsonl folder (appended; cases already there are skipped)   T767_DEADLINE  epoch to stop at
+# Cases: gather | dense | dense-hifi | <sparse|kept>:<mask>, mask = rand<d> (band +-1, block 0 per shard, random d),
+#   diag (the diagonal only), steps<n> (every n-th Q block keeps one block of every 256-token piece: all steps, no
+#   math), clus<d> / uneven<d> / band<d> (make_structured_mask), sol:<npz> (a #764 mask dump).
+import json
+import os
+import statistics
+import time
+
+import numpy as np
+import torch
+from loguru import logger
+
+import ttnn
+from tests.nightly.blackhole.sdpa import test_sparse_ring_sdpa_perf as P
+from tests.nightly.blackhole.sdpa.test_ring_joint_sdpa import MESH_CONFIG, call_sdpa
+from tests.nightly.blackhole.sdpa.test_sparse_ring_sdpa import (
+    BLOCK,
+    _block_lengths,
+    _density,
+    make_mask,
+    make_structured_mask,
+)
+
+runtime = P.runtime
+ROWS = int(os.environ.get("T767_ROWS", "9184"))
+LOGICAL_N = int(os.environ.get("T767_LOGICAL_N", "0")) or None
+CASES = [c for c in os.environ.get("T767_CASES", "gather,dense,sparse:rand0.2").split(",") if c]
+OUT = os.environ.get("T767_OUT", ".")
+DEADLINE = float(os.environ.get("T767_DEADLINE", "0")) or time.time() + 480
+K_CHUNK = 256
+P.DENSE_CHUNKS.setdefault(ROWS, (320, 384) if ROWS <= 6144 else (256, 512))
+
+
+def steps_mask(geo, S, H, every):
+    """Every `every`-th Q block keeps the first block of every K / V piece (and its diagonal block)."""
+    nb, nb_pad = geo.nb(), geo.nb_pad()
+    full = (_block_lengths(geo, S) == BLOCK).reshape(-1)
+    k_local = torch.arange(S * nb_pad) % nb_pad
+    mask = torch.zeros(S, H, nb_pad, S * nb_pad, dtype=torch.int64)
+    mask[:, :, ::every, :] = ((k_local % (K_CHUNK // BLOCK)) == 0).to(torch.int64)
+    mask |= make_mask(geo, S, H, density=0.0, band=0, keep_block0=False)
+    mask = mask * full.to(torch.int64)
+    mask[:, :, nb:] = 0
+    return mask
+
+
+def sol_mask(path, geo, S, H):
+    """A #764 dump (bool [S, 14 heads of TP rank 0, nb, S * nb]) laid out as the op's [S, H, nb_pad, S * nb_pad]."""
+    m = torch.from_numpy(np.load(path)["mask"].astype(np.int64))
+    nb, nb_pad = geo.nb(), geo.nb_pad()
+    assert m.shape[0] == S and m.shape[2] == nb and m.shape[3] == S * nb, (m.shape, S, nb)
+    mask = torch.zeros(S, H, nb_pad, S * nb_pad, dtype=torch.int64)
+    reps = H // m.shape[1]
+    mask.view(S, H, nb_pad, S, nb_pad)[:, :, :nb, :, :nb] = m.repeat(1, reps, 1, 1).view(S, H, nb, S, nb)
+    return mask
+
+
+def build_mask(name, geo, S, H):
+    if name.startswith("rand"):
+        return make_mask(geo, S, H, density=float(name[4:]), band=1)
+    if name == "diag":
+        return make_mask(geo, S, H, density=0.0, band=0, keep_block0=False)
+    if name.startswith("steps"):
+        return steps_mask(geo, S, H, int(name[5:]))
+    if name.startswith("sol:"):
+        return sol_mask(name[4:], geo, S, H)
+    for prefix, structure in (("clus", "clustered"), ("uneven", "uneven"), ("band", "band")):
+        if name.startswith(prefix):
+            return make_structured_mask(geo, S, H, structure=structure, density=float(name[len(prefix) :]))
+    raise ValueError(name)
+
+
+def piece_stats(mask, case):
+    """Per core (flat (head, Q block) units split evenly, one device): share of streamed pieces some resident Q block
+    keeps, and kept blocks per used piece. Device 0, TP rank 0."""
+    geo, nb, nb_pad = case.geo, case.geo.nb(), case.geo.nb_pad()
+    cols, rws = case.rt.sdpa_compute_grid
+    cores, hp = cols * rws, case.heads_per_device
+    m = mask[0, :hp, :nb].reshape(hp * nb, case.S, nb_pad)[:, :, :nb]  # [units, S, nb]
+    bpp = K_CHUNK // BLOCK
+    pieces = -(-nb // bpp)
+    m = torch.nn.functional.pad(m, (0, pieces * bpp - nb)).view(hp * nb, case.S, pieces, bpp)
+    per = -(-hp * nb // cores)
+    used, blocks, members = [], [], []
+    for c in range(0, hp * nb, per):
+        kept = m[c : c + per]  # [units on the core, S, pieces, bpp]
+        any_piece = kept.sum((0, 3)) > 0
+        used.append(float(any_piece.float().mean()))
+        blocks.append(float(kept.sum()) / max(1, int(any_piece.sum())))
+        members.append(float((kept.sum(3) > 0).sum()) / max(1, int(any_piece.sum())))
+    return {
+        "q_blocks_per_core": per,
+        "pieces_used": round(statistics.mean(used), 4),
+        "kept_blocks_per_used_piece": round(statistics.mean(blocks), 2),
+        "members_per_used_piece": round(statistics.mean(members), 2),
+    }
+
+
+def timed(bench, name):
+    rt, mesh = bench.rt, bench.rt.mesh_device
+    if name == "dense-hifi":
+        case = bench.shape(ROWS, LOGICAL_N)
+        return P.traced_ms(mesh, bench.dense()), {}
+    case = bench.shape(ROWS, LOGICAL_N, lofi=True)
+    if name == "gather":
+        return P.traced_ms(mesh, bench.gather()), {}
+    if name == "dense":
+        q, k, v = bench.tensors
+        qc, kc = P.DENSE_CHUNKS[ROWS]
+        cfg = ttnn.SDPAProgramConfig(
+            compute_with_storage_grid_size=rt.sdpa_compute_grid,
+            q_chunk_size=qc,
+            k_chunk_size=kc,
+            exp_approx_mode=False,
+            min_blocked_pack_tiles=2,
+            matmul_math_fidelity=ttnn.MathFidelity.LoFi,
+        )
+        fn = lambda: call_sdpa(
+            q,
+            k,
+            v,
+            case.geo.logical_n,
+            False,
+            False,
+            case.buf_k,
+            case.buf_v,
+            cfg,
+            bench.ckc,
+            rt.ccl_semaphore_handles,
+            rt.num_links,
+            rt.sp_axis,
+            rt.mesh_device,
+            rt.topology,
+            rt.worker_sub_device_id,
+            rt.ccl_column,
+        )
+        return P.traced_ms(mesh, fn), {"chunks": [qc, kc]}
+    mode, mask_name = name.split(":", 1)
+    mask = build_mask(mask_name, case.geo, case.S, case.H)
+    info = {"density": round(_density(mask, case.geo, case.S), 4), **piece_stats(mask, case)}
+    t_mask = case._upload(mask, case.dims(0, 1), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
+    del mask
+    try:
+        return P.traced_ms(mesh, bench.sparse(t_mask, K_CHUNK, mode == "sparse")), info
+    finally:
+        ttnn.deallocate(t_mask)
+
+
+def test_t767_profile(runtime):
+    path = os.path.join(OUT, "results.jsonl")
+    done = set()
+    if os.path.exists(path):
+        done = {json.loads(l)["case"] for l in open(path) if l.strip()}
+    bench = P.Bench(runtime)
+    left = []
+    try:
+        for i, name in enumerate(CASES):
+            key = f"{ROWS}/{name}"
+            if key in done:
+                continue
+            if time.time() > DEADLINE - 40:
+                left = [c for c in CASES[i:] if f"{ROWS}/{c}" not in done]
+                break
+            t0 = time.time()
+            times, info = timed(bench, name)
+            rec = {"case": key, "rows": ROWS, "op_ms": statistics.median(times), "all_ms": times, **info}
+            rec["wall_s"] = round(time.time() - t0, 1)
+            logger.info(f"[t767] {json.dumps(rec)}")
+            with open(path, "a") as f:
+                f.write(json.dumps(rec) + "\n")
+    finally:
+        bench._free()
+    print(f"T767_LEFT={','.join(left)}")

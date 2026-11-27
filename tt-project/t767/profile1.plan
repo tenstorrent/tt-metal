@@ -1,0 +1,2 @@
+# <key> <snapshot> <rows[:logical_n]> <cases> <tag>
+p10 base 9184 gather,dense,sparse:rand0.2,kept:rand0.2,sparse:rand0.1,sparse:rand0.3,sparse:rand0,kept:rand0,kept:diag,sparse:diag,kept:steps16,kept:steps4,sparse:rand0.05,sparse:rand0.5,sparse:clus0.1,sparse:clus0.2,kept:rand0.1,kept:rand0.3,sparse:uneven0.2,sparse:rand0.15,sparse:rand1 r9184
