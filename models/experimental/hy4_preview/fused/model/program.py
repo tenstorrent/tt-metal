@@ -828,7 +828,8 @@ class Stack:
         # of the arena on the hub core: a 16-row model's tensors and the 16-row MoE program's buffers do not fit a
         # core without it (goal50/r16/DESIGN.md section 3). HY4_R16_MERGE_LANDING=own: the tile column.)
         in_arena = os.environ.get("HY4_R16_MERGE_LANDING", "arena") == "arena"
-        # HY4_R16_SEL_FUSE=1 (off by default; mock only so far): the merge of rows 0..7 runs in ONE program with the
+        # HY4_R16_SEL_FUSE=1 (off by default; board: 6 layers g50s_r16_L6_fuse: the same ids and logits, 22 us a full
+        # layer; 78 layers g50s_r16_L78 and g50s_r16_blocks16_L78 ran with it): the merge of rows 0..7 runs in ONE program with the
         # scan of rows 8..15 (selection_programs16): its cores then lie outside the 64 scan cores: grid row 8 (post
         # unit cores, the post hub and the attention's sender among them: none has a role between P1 and P2, and the
         # merge's kernels use program buffers, their state tile and the hub's landing only).
