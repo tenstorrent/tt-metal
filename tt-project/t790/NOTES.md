@@ -133,3 +133,39 @@ reconciliation, note to sulphur, remove cache-t790 and close ledger #6379, recei
   Marker: chain/eros.done. Probe: `bash tt-project/t790/wait790.sh`.
 - At the wake: read chain/batch.results, chain/eros.results, data/t790/summary.txt, sheets; then the old "Next step"
   points 4-6 (verdict, rows, reconciliation, note to sulphur, remove cache-t790, close ledger #6379, receipt o93).
+
+## Run 3111, 07:05 PST 11-27: device chain split from scoring; FastH3 10 s rows in
+
+Found at wake: chain790c had finished job 789 at 03:09 PST but sat 4 h inside post790.sh (its VBench was paused by the
+blx04 scoring cap, user msg 1108), so batch.done was never written and after790 never started the 10Eros-Max / Sol jobs.
+Fixed: both old drivers stopped with `ttp detach --stop` (after790, chain790c; the one paused scorer of chain790c,
+fasth3_f243 seed4, went with its group and is rescored through fasth3-score). New drivers, both detached in run 3111:
+- `chain790r` = `T790_NOPOST=1 chain790.sh rest.plan`: device jobs only, one clip length per traced model load
+  (coordinator 04:00 PST): eros4 158, eros4 243, fasth3sol 158, fasth3sol 243, 5 seeds each. State data/t790/chain/rest.*
+- `score790` = `score790.sh rest`: runs post790.sh each time a unit is done and once after the chain ends: VBench one
+  clip after another through harness/bin/fasth3-score (10Eros-Max and Sol clips: 4 dimensions, no dynamic_degree, it
+  was 1.0 on all FastH3 clips and doubles a clip's time; Sol at 243 frames not scored: #794, 'pre-fix: speed only'),
+  sheets, audio levels, data/t790/summary.txt. Ends with chain/score.done.
+- Wake probe: `bash tt-project/t790/wait790.sh` (= `ttp detach --check state/runs/3111/score790.rc`).
+- run790.sh lost its own df/du check (device-lint checks before the submit).
+At 07:01 PST the submit was refused: sulphur's test hold on blx04 (stream proof, its task 7245; expires 08:31 PST at the
+latest). The chain retries every 45 s for 4 h. Exabox not used: no converted FastH3/10Eros-Max weights there and both
+arms must be on one node (FastH3 dense rows are blx04's).
+
+Rows so far (blx04 g15blx04, 1344x768, 4 forwards, dense, traced, 5 seeds, median (range), seconds):
+| model | clip | whole clip | text encode | forward 1 with setup | later forwards each | VAE decode | audio | other | job |
+| FastH3 Preview v1 | 6 s (158f) | 6.74 (6.14-6.91) | 0.20 | 1.29 | 1192 ms (1184-1200) | 1.58 (1.01-1.76) | 0.05 | 0.03 | 782 |
+| FastH3 Preview v1 | 10 s (243f) | 11.27 (10.90-12.02) | 0.20 | 2.33 | 2245 ms (2233-2252) | 1.94 (1.49-2.63) | 0.06 | 0.04 | 789 |
+Same step cost as LightX2V on the same node (#793: 1197 ms at 6 s, 2233 ms at 10 s): both are full H3 with an adapter
+merged. 10Eros-Max (pruned) is 1053 ms at 6 s, 1886 ms at 10 s (#793 jobs 811, 730).
+VBench, FastH3 dense: 6 s (5 seeds) subject 0.959, background 0.951, motion 0.979, imaging 0.668, dynamic 1.0;
+10 s (4 of 5 seeds) subject 0.953, background 0.948, motion 0.979, imaging 0.675, dynamic 1.0.
+Distance to NVIDIA's 3.7 s at 10 s: 11.27 s dense, 3.0x away. VSA at 90%: not measurable (no VSA-H3 backend on TT).
+
+Job count so far: blx04 774 (cache fill), 782 (6 s), 789 (10 s); exabox 240189 (ended in seconds, no weights there).
+
+Next wake (probe passed): 1. `cat /home/smarton/fasth3/data/t790/summary.txt`, chain/rest.results; a failed job: last 20
+log lines of data/t790/out/<model>_log/run.last.log first. 2. Look at sheets/f158_s*.jpg, f243_s*.jpg (FastH3 over
+10Eros-Max), sol_f158_s*.jpg. 3. Write the message (rows above + eros4 + Sol rows, Sol 243 'pre-fix: speed only',
+reconcile per-step x 3 + stages against whole clip, distance to 3.7 s and 1.55x), `ttp note --to sulphur`, remove
+/home/smarton/fasth3/cache-t790 and close change 6379, `ttp obligation receipt o93`.
