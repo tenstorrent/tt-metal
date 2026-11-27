@@ -107,6 +107,7 @@ class SpeculativeBatch:
     def __init__(self, n_users, k, max_ngram=DEFAULT_MAX_NGRAM, min_ngram=DEFAULT_MIN_NGRAM):
         assert k >= 1, f"k={k}: a verify step checks at least one draft"
         self.k = k
+        self.ngram_range = (max_ngram, min_ngram)  # of every prompt-lookup drafter, joiners' too (add_user)
         self.drafters = [PromptLookupDrafter(max_ngram, min_ngram) for _ in range(n_users)]
         self.last = torch.zeros(n_users, dtype=torch.long)  # each user's last emitted token: the step's first input
         self._drafts = [[] for _ in range(n_users)]
@@ -118,6 +119,19 @@ class SpeculativeBatch:
         for drafter, prompt, t in zip(self.drafters, prompts, first_tokens):
             drafter.extend(list(prompt) + [int(t)])
         self.last = torch.as_tensor(first_tokens, dtype=torch.long).clone()
+
+    def add_user(self, prompt, first_token, drafter=None):
+        """A user that joins the running batch after its own prefill (prompt ids, the first token the prefill picked):
+        its drafter (default: prompt lookup, as the batch's; an MTP join passes a GivenDrafter) starts from its prompt
+        and first token, its last token is that first token. It takes the next verify_inputs like any other user,
+        with as many drafts as its drafter has (none: a 0-draft row, input 0 only). -> its user index."""
+        if drafter is None:
+            drafter = PromptLookupDrafter(*self.ngram_range)
+        drafter.extend(list(prompt) + [int(first_token)])
+        self.drafters.append(drafter)
+        self.last = torch.cat([self.last, torch.tensor([int(first_token)], dtype=torch.long)])
+        self._drafts.append([])
+        return len(self.drafters) - 1
 
     def verify_inputs(self, limits=None, width=None):
         """tokens int64 [users, width + 1]: the last emitted token, then the drafts. limits int [users]: the most drafts

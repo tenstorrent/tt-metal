@@ -266,9 +266,37 @@ class Qwen38FlashNextGenerator:
         decode_s = time.perf_counter() - t0
         return Generation(torch.stack(out, dim=1), (end >= 0).tolist(), prefill_s, decode_s, len(out) - 1)
 
+    def join_slot(self, busy):
+        """The slot a joining request takes: the first slot in user_slots order (rows first, as vLLM's lanes fill, so
+        up to 8 users share column 0) that is not in busy (the slots of running users); None when every slot is."""
+        model = self.model
+        for s in user_slots(model.rows * model.cols, model.rows, model.cols):
+            if s not in busy:
+                return s
+        return None
+
+    def prefill_join(self, slot, prompt):
+        """A new request into a free slot while every other slot keeps its state, so the users already decoding go on
+        after it (Qwen38FlashNextModel.prefill_slots of this slot alone; never the row split, other users are live)
+        -> its last-token logits [vocab]. Its samplers restart, as prefill_forward's."""
+        model = self.model
+        prompt = torch.as_tensor(prompt, dtype=torch.long).flatten()
+        self.sampler.start(slot)
+        if getattr(model, "device_sampler", None) is not None:
+            model.device_sampler.start(divmod(slot, model.cols))
+        return model.prefill_slots({slot: prompt})[slot]
+
     @torch.no_grad()
     def generate_speculative(
-        self, prompts, max_new_tokens, k=None, stop_at_eos=True, one_pass=True, drafter="lookup", policy=None
+        self,
+        prompts,
+        max_new_tokens,
+        k=None,
+        stop_at_eos=True,
+        one_pass=True,
+        drafter="lookup",
+        policy=None,
+        joins=None,
     ):
         """Greedy speculative decoding, k drafts per user per verify step: generate()'s tokens in fewer steps when
         drafts are accepted. one_pass: every user's k + 1 inputs in one pass through the layers (tt/spec_verify.py
@@ -278,7 +306,19 @@ class Qwen38FlashNextGenerator:
         warm-up, one-pass: its first draft for the next step comes out of each verify step, drafts 2..k from the head's
         chain, tt/mtp.py MtpChain). policy: a step-width policy (tt/spec_policy.py SpecPolicy / KByLive) that picks each
         step's k among policy.widths (each needs its verify traces: every width in spec_tokens before the warm-up);
-        k then defaults to the widest. -> Generation (decode_steps: verify steps)."""
+        k then defaults to the widest.
+
+        joins: requests that join the running generation, [(step, prompt)] in arrival order (continuous batching; the
+        upstream "join as a 0-draft row"). Each is prefilled into a free slot (join_slot: no running user there, a
+        finished user's included) by prefill_join, which leaves every other slot's state alone, at the first step
+        boundary at or after verify step `step` (0: before the first) with a free slot, or at once when nobody is
+        running. From the next verify step on it is a row of the same step like any other: with prompt lookup its
+        drafts come from its prompt; with MTP drafts its first step carries one draft, the head's first draft
+        (mtp_first_draft for its slot alone, which also completes the head's KV at its last prompt position), then
+        its chain from each verify step. A join whose drafter has nothing takes input 0 only (a 0-draft row). The
+        joined users' tokens follow the batch's in the result (row len(prompts) + j); last_spec_stats["joins"] lists
+        each join's user, slot, step and prefill seconds (inside decode_s, as on a server).
+        -> Generation (decode_steps: verify steps)."""
         assert max_new_tokens >= 1, f"max_new_tokens={max_new_tokens}"
         if policy is not None:
             k = policy.max_width if k is None else k
@@ -298,6 +338,8 @@ class Qwen38FlashNextGenerator:
         model = self.model
         eos = set(self.eos_token_ids)
         prompts = [torch.as_tensor(p, dtype=torch.long).flatten() for p in prompts]
+        pending = [(int(step), torch.as_tensor(p, dtype=torch.long).flatten()) for step, p in (joins or [])]
+        assert all(step >= 0 for step, _ in pending), "a join's step is >= 0"
         t0 = time.perf_counter()
         first = self.prefill_forward(prompts).argmax(dim=-1)
         prefill_s = time.perf_counter() - t0
@@ -307,8 +349,9 @@ class Qwen38FlashNextGenerator:
         done = [int(t) in eos and stop_at_eos or max_new_tokens == 1 for t in first]
         batch = SpeculativeBatch(n, k)
         batch.start([p.tolist() for p in prompts], first.tolist())
-        # Each user's chip as index tensors: grid[slot_rows, slot_cols] is user i's cell for every user at once.
-        slot_rows, slot_cols = slot_index_tensors(self.slots, model.cols)
+        # Per user: its slot; per slot: the user that holds it now (a finished user's slot can take a join).
+        user_slot = list(self.slots)
+        holder = {s: i for i, s in enumerate(user_slot)}
         if self.trace:
             verifiers = {w: self._verify_traces[w] for w in widths}  # the warm-up (in prefill_forward) captured them
         else:  # before the first MTP draft: they prepare the chains the drafts write their residuals into
@@ -320,23 +363,30 @@ class Qwen38FlashNextGenerator:
                 # draft per user could be made, so the loop could not widen again. Keep MTP steps at width >= 2.
                 assert min(widths) >= 2, f"MTP drafts with a step policy: widths >= 2 (got {widths})"
 
+        def held():
+            """(user, (row, column)) of every user that holds its slot (a finished user whose slot took a join does
+            not)."""
+            return [(i, divmod(s, model.cols)) for i, s in enumerate(user_slot) if holder[s] == i]
+
+        def running():
+            return torch.tensor([not d for d in done])
+
         def tokens_left():
             return torch.tensor([max_new_tokens - len(row) for row in out])
 
         def next_width():
             if policy is None:
                 return k
-            live = torch.tensor([not d for d in done])
-            return policy.choose(live, limits=tokens_left() - 1)
+            return policy.choose(running(), limits=tokens_left() - 1)
 
         width = next_width()
         verifier = verifiers[width]
 
         def grid(values, dtype=torch.long):
-            """Per user values [n, ...] -> [rows, cols, ...] at the users' slots (zeros elsewhere)."""
-            values = torch.as_tensor(values)
-            at_slots = torch.zeros(model.rows, model.cols, *values.shape[1:], dtype=dtype)
-            at_slots[slot_rows, slot_cols] = values.to(dtype)
+            """Per user values [users] -> [rows, cols] at the slots of the users that hold them (zeros elsewhere)."""
+            at_slots = torch.zeros(model.rows, model.cols, dtype=dtype)
+            for i, rc in held():
+                at_slots[rc] = values[i]
             return at_slots
 
         def set_mtp_drafts(firsts, kept, active, from_verify, source, depth):
@@ -351,13 +401,13 @@ class Qwen38FlashNextGenerator:
                 drafts = source.chain_drafts(
                     firsts, grid(kept), grid(active, torch.bool), grid(limits), from_verify, **extra
                 )
-            per_user = drafts[slot_rows, slot_cols].tolist()
-            for i in torch.nonzero(torch.as_tensor(active, dtype=torch.bool)).flatten().tolist():
-                batch.drafters[i].next = per_user[i]
+            for i, rc in held():
+                if active[i]:
+                    batch.drafters[i].next = drafts[rc].tolist()
 
         if mtp:  # the first drafts: the MTP head's pair (last prompt residual, first output token)
             batch.drafters = [GivenDrafter() for _ in range(n)]
-            live = torch.tensor([not d for d in done])
+            live = running()
             first_drafts = model.mtp_first_draft(grid(first), grid(live, torch.bool))
             set_mtp_drafts(first_drafts, torch.ones(n, dtype=torch.long), live, False, verifier, width)
         steps = 0
@@ -365,15 +415,55 @@ class Qwen38FlashNextGenerator:
         # user is done, so steps alone give the slowest user's rate, not the mean acceptance.
         active_steps, accepted = torch.zeros(n, dtype=torch.long), torch.zeros(n, dtype=torch.long)
         offered = torch.zeros(n, dtype=torch.long)  # drafts each user verified
+        join_log = []
+
+        def admit():
+            """The joins due at this step boundary, each into a free slot (none free: it waits)."""
+            nonlocal active_steps, accepted, offered
+            while pending and (pending[0][0] <= steps or all(done)):
+                busy = {s for i, s in enumerate(user_slot) if holder[s] == i and not done[i]}
+                slot = self.join_slot(busy)
+                if slot is None:
+                    return
+                _, prompt = pending.pop(0)
+                tj = time.perf_counter()
+                token = int(self.prefill_join(slot, prompt).argmax())
+                u = len(out)
+                user_slot.append(slot)
+                holder[slot] = u
+                out.append([token])
+                done.append(token in eos and stop_at_eos or max_new_tokens == 1)
+                drafter_u = GivenDrafter() if mtp else None
+                batch.add_user(prompt.tolist(), token, drafter_u)
+                if mtp and not done[u]:  # its slot alone: the head's pair at its last prompt position, draft 1
+                    active = grid(torch.tensor([i == u for i in range(u + 1)]), torch.bool)
+                    draft = model.mtp_first_draft(grid(torch.tensor([0] * u + [token])), active)
+                    drafter_u.next = [int(draft[divmod(slot, model.cols)])]
+                if policy is not None and hasattr(policy, "add_user"):
+                    policy.add_user()
+                active_steps = torch.cat([active_steps, torch.zeros(1, dtype=torch.long)])
+                accepted = torch.cat([accepted, torch.zeros(1, dtype=torch.long)])
+                offered = torch.cat([offered, torch.zeros(1, dtype=torch.long)])
+                join_log.append({"user": u, "slot": slot, "step": steps, "prefill_s": time.perf_counter() - tj})
+
         t0 = time.perf_counter()
+        admit()
         while not all(done):
-            active = torch.tensor([not d for d in done])
+            active = running()
             # A step never verifies past a user's max_new_tokens: the last pass of a user drafts at most its tokens
             # left - 1 (the pass adds one token of its own).
             inputs = batch.verify_inputs(limits=tokens_left() - 1, width=width)  # [users, width + 1]
             takes = batch.input_activity(active)  # [users, width + 1]: input 0 and the user's real drafts
-            picks = verifier.verify(grid(inputs), grid(takes, torch.bool))
-            result = batch.advance(picks[slot_rows, slot_cols], active)
+            grid_tokens = torch.zeros(model.rows, model.cols, width + 1, dtype=torch.long)
+            grid_active = torch.zeros(model.rows, model.cols, width + 1, dtype=torch.bool)
+            for i, rc in held():
+                grid_tokens[rc] = inputs[i]
+                grid_active[rc] = takes[i]
+            picks = verifier.verify(grid_tokens, grid_active)
+            target = torch.zeros(len(out), width + 1, dtype=torch.long)  # a user that gave up its slot is inactive
+            for i, rc in held():
+                target[i] = picks[rc]
+            result = batch.advance(target, active)
             kept = grid(result.kept)
             verifier.commit(kept)
             active_steps += active.long()
@@ -394,8 +484,13 @@ class Qwen38FlashNextGenerator:
             if mtp:  # each user's next drafts: the head's draft after its last kept input, then its chain
                 firsts = source.drafts.gather(-1, (kept - 1).clamp(min=0)[..., None])[..., 0]
                 set_mtp_drafts(firsts, result.kept, active & ~torch.tensor(done), True, source, width)
+            # Joins after the running users' next drafts exist: a join's prefill and first draft leave their state
+            # alone (and its first-draft pass overwrites the chain residual, which their chains have read by now).
+            admit()
+        assert not pending, f"{len(pending)} joins never found a free slot"
         decode_s = time.perf_counter() - t0
         model.settle_gdn_slots()  # the GDN prefix scan's states back into the live slot, for whatever runs next
+        self.slots = [s for i, s in enumerate(user_slot) if holder[s] == i]  # each slot's last user, in user order
         rate = accepted.float() / offered.clamp(min=1).float()
         # Per user, not lockstep: the tokens a user got per verify step it took (its own rate; with continuous
         # batching a finished user's slot takes a new request, so the mean user's rate is the serving rate).
@@ -409,12 +504,13 @@ class Qwen38FlashNextGenerator:
             "tokens_per_step_per_user": tokens_per_step.tolist(),
             "tokens_per_step_mean": float(tokens_per_step.mean()),
             "tokens_per_step_min": float(tokens_per_step.min()),
+            "joins": join_log,
         }
         if policy is not None:
             self.last_spec_stats["policy"] = policy.summary()
         finished = [bool(row) and row[-1] in eos for row in out]
-        width = max(len(row) for row in out)
+        longest = max(len(row) for row in out)
         tokens = torch.stack(
-            [torch.tensor(row + [row[-1]] * (width - len(row)), dtype=torch.long) for row in out]
+            [torch.tensor(row + [row[-1]] * (longest - len(row)), dtype=torch.long) for row in out]
         )  # a user's ids after its EOS are that EOS, as in generate()
         return Generation(tokens, finished, prefill_s, decode_s, steps)

@@ -16,6 +16,8 @@ loop (Qwen38FlashNextGenerator.generate_speculative), on the bounded random-weig
   sum, position) must equal the plain decode's after a + 1 steps, bit for bit, and so must the logits of the plain
   steps that follow (they read the KV rows and QSA blocks the dropped inputs left stale). A user that does not take
   the step keeps everything.
+- test_join_leaves_running_users_alone: a request joining a running generation (generate_speculative joins) leaves
+  the running users' tokens bit for bit, eager and traced.
 """
 
 import pytest
@@ -190,3 +192,34 @@ def test_traced_verify_matches_eager(mesh_device):
     gen.generate_speculative(prompts, NEW_TOKENS, K, stop_at_eos=False)  # a second batch: no new capture
     assert set(verify.traces) == widths
     gen.release_trace()
+
+
+@torch.no_grad()
+@parametrize_galaxy(trace_region_size=TRACE_REGION_SIZE)
+@pytest.mark.timeout(3600)
+@pytest.mark.skipif(ON_SIMULATOR, reason="sparse_sdpa: hardware only")
+@pytest.mark.parametrize("traced", [False, True], ids=["eager", "traced"])
+def test_join_leaves_running_users_alone(mesh_device, traced):
+    """A request that joins a running speculative generation (generate_speculative joins: prefill_slots of its slot
+    alone, mid-run, with the verify traces captured when traced) changes no running user's tokens: they equal the run
+    without the join bit for bit (every verify step has the same shapes whatever the live users). The joiner's tokens
+    equal those of the same prompt started with the batch in the same slot from its first tokens on (a later difference
+    is printed: its steps may take another QSA width with other users at other positions)."""
+    model, _, cfg = _model(mesh_device)
+    gen = Qwen38FlashNextGenerator(model)
+    if traced:
+        gen.trace, gen.spec_tokens = True, K
+    prompts = _repeating_prompts(min(cfg.vocab_size, 2000), torch.Generator().manual_seed(53))
+    alone = gen.generate_speculative(prompts[:2], NEW_TOKENS, K, stop_at_eos=False)
+    joined = gen.generate_speculative(prompts[:2], NEW_TOKENS, K, stop_at_eos=False, joins=[(3, prompts[2])])
+    (join,) = gen.last_spec_stats["joins"]
+    together = gen.generate_speculative(prompts, NEW_TOKENS, K, stop_at_eos=False)
+    print(f"join: {join}; verify steps alone {alone.decode_steps}, joined {joined.decode_steps}")
+    assert join["slot"] == gen.slots[2], "the join takes the slot the batch's third user takes (rows first)"
+    assert torch.equal(joined.tokens[:2], alone.tokens), "a join changed a running user's tokens"
+    if not torch.equal(joined.tokens[2], together.tokens[2]):
+        first = int(torch.nonzero(joined.tokens[2] != together.tokens[2])[0])
+        print(f"joiner vs batch start: first difference at token {first}")
+    assert torch.equal(joined.tokens[2][:4], together.tokens[2][:4]), "the joiner's first tokens differ"
+    if traced:
+        gen.release_trace()
