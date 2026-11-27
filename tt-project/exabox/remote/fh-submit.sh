@@ -54,6 +54,7 @@ usable() {  # prints the reason a node cannot take our job; empty = usable (idle
   bus=$(grep -ohE '[0-9]+ chip\(s\) on the bus, [0-9]+ bound' $FH_HC_LOGS/$n-slurm-${fhc%%|*}.log 2>/dev/null | tail -1)
   case $bus in ''|'32 chip(s) on the bus, 32 bound') ;; *) echo "under 32/32 chips in the cluster's last fabric health check ($bus, job ${fhc%%|*})"; return;; esac
   bad=$(find $F/nodes/$n.bad -mmin -720 2>/dev/null | head -1)
+  case $NAME in repair*) bad=;; esac  # a repair job of ours (jobs/repair-node.sh) may run on a node we found unfit
   [ -z "$bad" ] || { echo "our own job found it unfit in the last 12 h ($(tail -1 $bad))"; return; }
   [ "$state" = IDLE ] || return 0  # free memory is judged on an idle node only (a busy one shows its job's use)
   ours=$(fh_slurm sacct -a -N "$n" -S now-2hours -X -n -P -o JobID,User | awk -F'|' -v u="$USER" '$2 == u' | head -1)

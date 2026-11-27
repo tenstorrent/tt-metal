@@ -1,0 +1,29 @@
+Slurm job 239960 on bh-glx-110-a06u08 (run smoke6s-1127T072228), log h3-239960.log
+first error line:
+63:2026-11-27 07:42:34.482 | error    |           Metal | Timeout detected (metal_context.cpp:822)
+the throws that follow:
+65:2026-11-27 07:42:34.510 | critical |          Always | TT_THROW: Device 18: Timeout (10000 ms) waiting for physical cores to finish: 4-2, 3-6, 1-9, 2-9, 4-9, 3-10, 4-10, 4-5, 3-5, 1-3, 2-5, 3-8, 1-10, 2-10, 4-11, 3-7, 2-3, 4-7, 4-6, 2-2, 4-8, 3-9, 1-4, 3-11, 3-3, 4-4, 2-4, 2-8, 3-2, 5-2, 1-8, 1-6
+66:2026-11-27 07:42:34.528 | critical |          Always | TT_THROW: Device 18 init: failed to initialize FW! Try resetting the board. (assert.hpp:104)
+237:E       RuntimeError: TT_THROW @ /data/smarton/fasth3/trees/t764tip/tt_metal/impl/device/firmware/risc_firmware_initializer.cpp:1717: tt::exception
+239:E       Device 18 init: failed to initialize FW! Try resetting the board.
+last 20 lines:
+ --- python(_PyFunction_Vectorcall+0x202) [0x641e34c2e352]
+ --- python(_PyEval_EvalFrameDefault+0x8507) [0x641e34c8bc17]
+ --- python(_PyFunction_Vectorcall+0x202) [0x641e34c2e352]
+ --- python(_PyEval_EvalFrameDefault+0xa3df) [0x641e34c8daef]
+ --- python(_PyFunction_Vectorcall+0x202) [0x641e34c2e352]
+ --- python(+0x273350) [0x641e34c30350]
+ --- python(_PyEval_EvalFrameDefault+0xa3df) [0x641e34c8daef]
+ --- python(_PyFunction_Vectorcall+0x202) [0x641e34c2e352]
+ --- python(_PyObject_Call_Prepend+0x115) [0x641e34d2bc65]
+ --- python(+0x3a2b46) [0x641e34d5fb46]
+ --- python(+0x2fd2a2) [0x641e34cba2a2]
+ --- python(_PyEval_EvalFrameDefault+0x3eef) [0x641e34c875ff]
+============================== 1 error in 12.88s ===============================
+2026-11-27 07:42:36.041 | info     |          Device | Closing user mode device drivers (tt_cluster.cpp:628)
+2026-11-27 07:42:36.041 | info     |             UMD | Closing devices in cluster (cluster.cpp:1580)
+2026-11-27 07:42:37.403 | info     |             UMD | Closing devices in cluster completed. (cluster.cpp:1590)
+2026-11-27 07:42:37.404 | info     |             UMD | Cluster destructor started. (cluster.cpp:1281)
+2026-11-27 07:42:37.404 | info     |             UMD | Cluster destructor completed. (cluster.cpp:1294)
+[h3-764] frames 158 rc=1 aiclk=32x800 
+[h3-764] did not pass (pytest rc 1; caches 406 M -> 406 M)

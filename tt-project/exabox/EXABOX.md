@@ -3,6 +3,39 @@
 Set up by task #778 on 2026-11-26 (user msg #993: "you can use exabox if really needed!"). Exabox is a shared
 Slurm cluster; blx04 stays the first box. Use exabox when blx04's queue is the bottleneck.
 
+## Working recipe (read this first)
+
+<!-- t778-recipe-status-start -->
+**Status at 00:58 PST 11-27: the first clip is not in yet.** The cold cache fill runs on bh-glx-120-a07u08 (run `smoke6s-1127T083132`); `tt-project/t778/finish778.sh` replaces this line when the clip is in.
+<!-- t778-recipe-status-end -->
+
+- **Node choice:** `--node auto`. It takes bh-glx-120-a07u08 (`bh_wan_machines`) first, the node that runs H3 for
+  us, then the other candidates in the order of the node table. Only numbers from the same node compare: name
+  the node (`--node bh-glx-120-a07u08`) for both arms of an A/B. At most 2 nodes for all FastH3 tasks at a
+  time: the wrapper counts them for the whole account and queues a further job on a node already in use.
+- **Caches** (shared file system, every node sees them): converted weights in
+  `/data/smarton/fasth3/dit_cache/eros` (10Eros-Max on a 4x8 mesh; on blx04 the transformer is 39 G, the text
+  encoder 47 G, the VAE decoder 9 G, the audio decoder 0.5 G), kernels in `/data/smarton/fasth3/jit/<tree>`
+  (one per tree). A model's converted weights are published only when that model is complete.
+- **Cold job** (a checkpoint, mesh or dtype the cache does not have yet): `--time 10 --repeat 6 --prewarm`.
+  Each 10 min job converts and publishes what fits and exits 75 (the transformer took 209 s to convert, then
+  the write); the driver runs the job again on the same node until the clip is made. A new tree with the
+  weights cached only compiles its kernels: `--repeat 2`.
+- **Warm job** (weights and kernels cached): one job, `--time 10` until its run time is known, then the
+  measured time plus half. Never 20 min, and no value of 1200 anywhere (the wrapper refuses 20).
+- **One unit of another task:**
+  ```
+  tt-project/exabox/submit.sh <your worktree> tt-project/exabox/jobs/h3-764.sh \
+    --with tt-project/t764/test_t764_drive.py --env T764_FRAMES=158 --env T764_ARMS=dense \
+    --node auto --time 10 --repeat 2 --name t<N>-<what> --purpose "t<N> <what>"
+  ```
+  It prints `run=<RUN>`, the `retry_when` (`submit.sh status <RUN>`: exit 0 once the run ended) and the fetch
+  command (`submit.sh fetch <RUN>`: results in `/home/smarton/fasth3/data/exabox/<RUN>`, JOBS.md rewritten).
+  Your worktree is synced, and built on exabox when its built sources differ from the staged tree (a build job
+  of up to 40 min on the same node, no device use). A job script of your own gets `FH_OUT`, `FH_BIN`,
+  `FH_TREE_DIR` and `FH_DEADLINE` and sets its environment with `fh_h3_env` (see `jobs/h3-764.sh`).
+- <!-- t778-repair -->**bh-glx-110-a06u08** (`bh_sc36_6`) is out: chip 18 fails firmware init since our job 239960. One board reset attempt inside our own job follows the first clip (`tt-project/t778/repair778.sh`, job script `jobs/repair-node.sh`).
+
 ## Rules (the wrapper enforces the ones it can)
 
 - Only through `tt-project/exabox/submit.sh`: every job is one self-ending `sbatch` job on one whole node.

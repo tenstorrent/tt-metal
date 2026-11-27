@@ -1,6 +1,6 @@
 # t778: exabox as a second device box for the H3 speed work
 
-State at 00:40 PST 2026-11-27 (exabox clocks are UTC = PST + 8 h). Run 3010.
+State at 01:00 PST 2026-11-27 (exabox clocks are UTC = PST + 8 h). Run 3010.
 
 ## Done
 
@@ -48,27 +48,42 @@ Driver `fh-run.sh` on the exabox login node, folder `/data/smarton/fasth3/runs/s
 file is `run.rc` there (`RUN_RC=0` = passed). Device jobs of 10 min each on bh-glx-120-a07u08, repeated up to 6
 times while the job script exits 75 (out of time, caches grew). Each model's converted weights are published
 to the cache only when that model is complete, so a job that ends mid-model keeps nothing of that model.
-Expected end: about 01:05-01:35 PST 11-27.
+Jobs so far: 240036 (00:32-00:41 PST) converted and published the transformer (39 G); 240045 (00:41-00:50)
+converted the text encoder in 337 s but ran out of time 13 G into its 47 G cache write (lost: a partial write is
+not used); 240062 (from 00:50) converts it again, faster (weights now in the node's page cache). The cache
+write runs at about 130 MB/s, so the text encoder needs about 6 min of write after its convert.
+Expected end: about 01:20-01:35 PST 11-27.
 
 ## Next step
 
-0. The wait ends model-free: once `tt-project/exabox/submit.sh status smoke6s-1127T083132` exits 0 the daemon
-   runs `tt-project/t778/finish778.sh smoke6s-1127T083132` (the hand-off's `on_pass_cmd`). On a clean pass
-   (`RUN_RC=0`, pytest `1 passed`, two timed gens with ms/step in 300-4000, the clip's md5, none of the run's
-   jobs left in squeue) it fills EXABOX.md, appends "Result" here, commits and writes the `done` hand-off. On
-   anything else it exits 1 printing `run.rc`, the driver log's tail and the last job log's first error line
-   and last 20 lines: a worker then does steps 1-4. Safe to run twice.
-1. `tt-project/exabox/submit.sh status smoke6s-1127T083132`, then `submit.sh fetch smoke6s-1127T083132` (copies
-   to `/home/smarton/fasth3/data/exabox/smoke6s-1127T083132` and rewrites JOBS.md).
-2. From the passing job's `h3-<job>.log`: the "denoise breakdown ... (N ms/step)" lines, the "t764 gen wall"
-   lines and the md5 of `mp4/dense_f158_s0.mp4`. blx04's: 1042 and 1049 ms/step, gen wall 9.66 and 9.70 s,
-   md5 a38d0b828c08289b1323836d82cedb4c (`/home/smarton/fasth3/data/t764/out_before_f158`).
-3. If the run ended while its last device job still exited 75 after 6 jobs, or a job ended without 100 M of
-   new cache (exit 124 or 6: one model's convert and publish did not fit one 10 min job): look at which models
-   are in `/data/smarton/fasth3/dit_cache/eros/minimax-h3` (blx04 has 4: transformer 39 G, text_encoder 47 G,
-   vae_decoder 9.2 G, audio_decoder 0.5 G) and start the same command again without `--prewarm`. If one model
-   never fits, split the fill (a job script that loads only that model), never a longer job. If a job failed:
-   quote its last 20 log lines and its first error line before naming a cause.
-4. Fill the exabox column of the table "Exabox against blx04" in `EXABOX.md`; `submit.sh jobs`; `squeue -u
-   smarton` on exabox must show nothing of this task (other FastH3 tasks submit their own runs); commit with
-   `tp-commit`; final `result.json` with `message`, `conclusion` and `no_push`.
+Coordinator update 00:38 PST 11-27 (it wins over the spec): (1) do not repeat a cold job that hits the same wall;
+on exabox a job is sized to its run, never 20 min and no 1200 value; (2) when the first clip is in, the working
+recipe goes to the top of `EXABOX.md`, committed, with a `ttp note`; (3) after the first clip, one board reset
+attempt on bh-glx-110-a06u08 inside one self-ending sbatch job of ours; if it does not come back, leave it out
+and report fault, job ids and log path.
+
+The wait ends model-free in two stages (hand-off of run 3010):
+
+1. `retry_when` `tt-project/exabox/submit.sh status smoke6s-1127T083132`, then `on_pass_cmd`
+   `tt-project/t778/finish778.sh smoke6s-1127T083132`: strict checks (`RUN_RC=0`, pytest `1 passed`, two timed
+   gens with ms/step in 300-4000, the clip's md5, none of the run's jobs in squeue), then the results row, the
+   hand-over state and the recipe's status line in `EXABOX.md`, "Result" here, commit, `ttp note`, the clip
+   hand-off in `tt-project/t778/result-clip.json`, and `repair778.sh submit` (queues
+   `tt-project/exabox/jobs/repair-node.sh` on bh-glx-110-a06u08, run name in `tt-project/t778/repair.run`).
+2. `retry_when` `tt-project/t778/repair778.sh probe`, then `on_pass_cmd` `tt-project/t778/repair778.sh finish`:
+   reads the job's `REPAIR_RESET` / `REPAIR_CHIPS` / `REPAIR_OPEN` lines, fills the a06u08 line of the recipe,
+   commits, and writes the task's `done` hand-off (clip hand-off plus the repair result).
+
+If a script exits 1 a worker wakes with its output and does the step by hand:
+
+- The run ended with `RUN_RC` not 0: read the last job's log. Exit 75 after 6 jobs, or a job without 100 M of
+  new cache: look at which models are in `/data/smarton/fasth3/dit_cache/eros/minimax-h3` (blx04 has 4:
+  transformer 39 G, text_encoder 47 G, vae_decoder 9.2 G, audio_decoder 0.5 G). If the text encoder's write
+  never fits a 10 min job, raise the device cap in `remote/fh-submit.sh` (`MAX=10`) to 15 for that fill and
+  start the same command again with `--time 14` (never 20). A failed job: quote its last 20 log lines and its
+  first error line before naming a cause.
+- The repair job: `repair-node.sh` resets only when the node has tt-smi, ipmitool and sudo without a password;
+  otherwise `REPAIR_RESET=not-run:<why>` and the node stays out. The quote of job 239960 for the hand-off is in
+  `tt-project/t778/failed-239960.txt`. Chip clocks: 800 MHz is the idle clock after any device close (a07u08
+  shows it too), 1350 MHz while a job runs; a06u08's 1350 as found was the previous user's state.
+- At the end `squeue -u smarton` on exabox must show nothing of this task; `tp-commit --check` lists none of ours.

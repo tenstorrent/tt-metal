@@ -13,7 +13,9 @@ FH_NODES="bh-glx-120-a07u08 bh-glx-120-a07u02 bh-glx-120-a06u08 bh-glx-120-a09u0
 # the board"). It needs a board reset, which only the cluster's admins do. Never bh_sc36_2.
 FH_FALLBACK="bh-glx-110-a10u02:bh_110a_quad9 bh-glx-110-a10u08:bh_110a_quad9 bh-glx-110-a10u14:bh_110a_quad9 bh-glx-110-a10u20:bh_110a_quad9 bh-glx-110-a09u08:bh_110a_sc16 bh-glx-110-a09u20:bh_110a_sc16"
 # fh_part <node> [<default>]: the partition a node is taken through
-fh_part() { local e; for e in $FH_FALLBACK; do [ "${e%%:*}" != "$1" ] || { echo "${e#*:}"; return; }; done; echo "${2:-$FH_PART}"; }
+# never picked by "auto"; may be named with --node, "node:partition" (our repair job: jobs/repair-node.sh)
+FH_NAMED="bh-glx-110-a06u08:bh_sc36_6"
+fh_part() { local e; for e in $FH_FALLBACK $FH_NAMED; do [ "${e%%:*}" != "$1" ] || { echo "${e#*:}"; return; }; done; echo "${2:-$FH_PART}"; }
 fh_cands() { echo $FH_NODES; local e; for e in $FH_FALLBACK; do echo "${e%%:*}"; done; }   # what "auto" means
 # keep every job off these until the data centre repairs them (tray power faults; coordinator update 22:35 PST 11-26)
 FH_KEEP_OFF="bh-glx-120-a08u02:DIIM-909 bh-glx-120-b02u02:DIIM-913 bh-glx-120-b02u08:DIIM-963 bh-glx-120-b03u02:DIIM-912"
