@@ -22,15 +22,15 @@ Mean of the 2 warm timed reps of each job (the first timed rep of a process is s
 - The VAE decode is slow and uneven in these jobs: 1.65-3.76 s per rep, against 1.34-1.37 s for the same decode in
   job 685 (21:06 PST 11-26). #772's 10 s job at the same hour shows the same spread (1.61-3.62 s). The host was busy
   (load average 31-42 on 64 cores, other tasks' CPU work), and the decode's host side is what moves. With a 1.35 s
-  decode the clip would be about 9.4 s dense and 8.0 s Sol (derived, not measured). `s2.plan` adds 3 more reps per
-  arm, and the driver now logs the host load with each gen.
+  decode the clip would be about 9.4 s dense and 8.0 s Sol (derived, not measured). The batched 10 s cell (both arms
+  in one process, host load logged with each gen) is the check; `s2.plan`'s one-arm repeats are dropped.
 - Job 730 ended "failed, exit 7": that is `run793.sh`'s own out-of-time code, not a fault. The dense arm took 279 s
   (first kernel compile at 243 frames), the Sol arm then loaded for 109 s and no gen fit before the 570 s budget.
   Log tail: `[t793] sol: out of time, progress kept` / `T793_EXIT=7` / `STATUS: failed EXIT CODE: 7 RUNTIME: 402.0s`;
   the broker's post-job gate found the device healthy (32/32 chips, no reset). Job 736 finished the Sol arm.
 - 6 s rows already on record from #772 (same tree and box, jobs 720 and 723; wall and later steps only):
   t2v dense 5.80 s, 1048 ms per step; t2v hf1 (Sol without sinks) 5.53 s, 765 ms (1.37x); fl2v dense 6.40 s, 1136 ms;
-  fl2v hf1 5.57 s, 890 ms (1.28x). #772 has no default-Sol or LightX2V row at 6 s, so `s2.plan` measures them here.
+  fl2v hf1 5.57 s, 890 ms (1.28x). #772 has no default-Sol or LightX2V row at 6 s, so the batched cells measure them here.
 
 ## Reconciliation of the 10 s 4-forward row
 
@@ -178,7 +178,7 @@ the cell as not reported when it fails.
 
 ## Next step
 
-1. Wait: `tt-project/t793/probe793.sh` (passes when both chains have ended, or 45 min after the first one ended,
+1. Wait: `tt-project/t793/probe793.sh` (passes when both chains have ended, or 90 min after the first one ended,
    or at the time limit in `probe.limit`).
 2. Read `exa.results` and `alt1.results`; for a failed job quote its last 20 log lines and first error line
    (exabox: `job-<id>.out` in the fetched run folder; blx04: `out_alt/logs/` and `tt-device-mcp logs`).
