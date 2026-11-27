@@ -139,5 +139,6 @@ jobs wait for our pending device jobs that ask for the same node (EXABOX.md, ord
 | 241748 | bh-glx-120-a06u08 | bh_wan_machines | cpu | never started | - | submitted | t849 scoring 2 clips |
 | 241760 | bh-glx-120-a06u08 | bh_wan_machines | device | never started | - | PENDING exit=0:0 | t840 sparse ring call profile |
 | 241778 | bh-glx-120-a07u02 | bh_wan_machines | device | never started | - | PENDING exit=0:0 | t832 low-res first steps, standard MiniMax H3 49 forwards, 158 frames, dense: default against k=24 at 896x512, seeds 0 and 1 |
-| 241787 | bh-glx-120-a07u02 | bh_wan_machines | cpu | never started | - | submitted | t849 CPU-only check that the scoring environment loads on bh-glx-120-a07u08 (no device use) |
+| 241787 | bh-glx-120-a07u08 | bh_wan_machines | cpu | 11-27 10:34:35 PST | - | RUNNING exit=0:0 | t849 CPU-only check that the scoring environment loads on bh-glx-120-a07u08 (no device use) |
 | 241788 | bh-glx-120-a07u02 | bh_wan_machines | device | never started | - | PENDING exit=0:0 | t832 low-res first steps, 10Eros-Max 6 s Sol, 4 forwards: default against 2 and 3 low-res forwards at 896x512 and 3 at 672x384, seeds 0-4 |
+| 241796 | bh-glx-120-a06u08 | bh_wan_machines | device | never started | - | PENDING exit=0:0 | t832 low-res first steps, LightX2V 4-step, 243 frames, Sol: default against k=2 at 896x512, seeds 0 and 1 |
