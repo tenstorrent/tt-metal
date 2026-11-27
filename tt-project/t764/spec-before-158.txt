@@ -1,0 +1,8 @@
+ID=t764-before-158
+TASK=t764
+CONFIG=t764-before-158
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t764
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t764/run764.sh before 158
+NEEDS=/home/smarton/models/minimax-h3,/home/smarton/models/10eros-max/10Eros_Max_h3_8stepTURBO_beta7_fix1.safetensors
