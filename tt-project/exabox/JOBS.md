@@ -144,3 +144,4 @@ bh-glx-120-a07u08 first while it is idle or runs a job of ours: it takes our CPU
 | 241788 | bh-glx-120-a07u02 | bh_wan_machines | device | 11-27 10:54:28 PST | - | RUNNING exit=0:0 | t832 low-res first steps, 10Eros-Max 6 s Sol, 4 forwards: default against 2 and 3 low-res forwards at 896x512 and 3 at 672x384, seeds 0-4 |
 | 241796 | bh-glx-120-a06u08 | bh_wan_machines | device | never started | - | PENDING exit=0:0 | t832 low-res first steps, LightX2V 4-step, 243 frames, Sol: default against k=2 at 896x512, seeds 0 and 1 |
 | 241797 | bh-glx-120-a07u02 | bh_wan_machines | device | never started | - | PENDING exit=0:0 | t832 low-res first steps, HyperFlow 8-step, 243 frames, Sol: default against k=2 and k=4 at 896x512, seeds 0 and 1 |
+| 241853 | bh-glx-120-a07u02 | bh_wan_machines | device | never started | - | PENDING exit=0:0 | t832 low-res first steps, standard MiniMax H3 49 forwards, 243 frames, dense: default against k=24 at 896x512, seeds 0 and 1 |
