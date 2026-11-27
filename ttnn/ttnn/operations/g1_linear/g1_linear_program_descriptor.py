@@ -1714,13 +1714,16 @@ def _compute_ct(cb_out, blk, epilogue, cb_row, out, swiglu_natural_pairs, own_ro
 
 
 def create_program_descriptor(
-    a, b, out, compute_config, epilogue="none", row=None, residual=None, placement="interleaved"
+    a, b, out, compute_config, *, bias=None, activation="none", placement="interleaved", out_own_spec=True
 ):
-    """`row` = bias (bias / bias_relu) or gate (addcmul); `residual` = addcmul residual. Regime
-    selection: R4 for placement dram_sharded, R3 for block_sharded, else R1 (sub-selecting R1a)."""
+    """Regime selection: R4 for placement dram_sharded, else the R1 family. `out_own_spec`: the dram_sharded
+    output carries the op's own shard spec (in-place output allowed), else the requested spec (accessor writes)."""
+    assert activation == "none", activation
+    epilogue = "bias" if bias is not None else "none"
+    row, residual = bias, None
     if placement == "dram_sharded":
         return create_dram_sharded_program_descriptor(
-            a, b, out, compute_config, epilogue=epilogue, row=row, residual=residual
+            a, b, out, compute_config, epilogue=epilogue, row=row, residual=residual, out_own_spec=out_own_spec
         )
     if placement in ("block_sharded", "height_sharded"):
         return create_block_sharded_program_descriptor(
@@ -2445,7 +2448,7 @@ def dram_sharded_output_memory_config(a, b, swiglu=False):
     return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1, spec)
 
 
-def choose_dram_sharded_blocking(geom: Geometry, topo: DramShardedTopology, budget: int) -> Blocking:
+def choose_dram_sharded_blocking(geom: Geometry, topo: DramShardedTopology, budget: int, out_in_place=None) -> Blocking:
     """R4 extent knobs. block_n = the worker's column slice (the bank width / cores_per_bank); the K-walk is
     one A shard per round, split into `s` K-blocks (block_k = kw / s) only when needed (L1, or the
     16-bit-DEST chain cap); block_m = the largest divisor of the rows that fits (the output shard is
@@ -2453,6 +2456,7 @@ def choose_dram_sharded_blocking(geom: Geometry, topo: DramShardedTopology, budg
     sender's row-major shard, so a K split (s > 1) requires block_m == 1.
     Preference: fewest B re-reads (largest block_m), then the fewest A rounds (smallest s)."""
     mt, kt, kw, bn = geom.tensor_m_tiles, geom.tensor_k_tiles, topo.shard_k_tiles, topo.core_n_tiles
+    out_in_place = topo.out_in_place if out_in_place is None else out_in_place
     ragged_k = kt % kw != 0
     s_all = [s for s in _divisors(kw) if s == 1 or not ragged_k]
     s_capped = [s for s in s_all if kw // s <= geom.block_k_cap] or [s_all[-1]]
@@ -2462,7 +2466,7 @@ def choose_dram_sharded_blocking(geom: Geometry, topo: DramShardedTopology, budg
                 continue
             bk = kw // s
             nkb = topo.num_shards * s
-            if _footprint(geom, bm, bn, bk, partials=nkb > 1, out_in_place=topo.out_in_place) > budget:
+            if _footprint(geom, bm, bn, bk, partials=nkb > 1, out_in_place=out_in_place) > budget:
                 continue
             last = kt - (nkb - 1) * bk
             sb_h, sb_w = choose_subblock(bm, bn, geom.dest_limit)
@@ -2470,7 +2474,7 @@ def choose_dram_sharded_blocking(geom: Geometry, topo: DramShardedTopology, budg
     raise RuntimeError(f"g1_linear: even the minimum dram_sharded block does not fit the L1 CB budget of {budget}")
 
 
-def ds_weight_depth(geom: Geometry, topo: DramShardedTopology, blk: Blocking, budget: int) -> int:
+def ds_weight_depth(geom: Geometry, topo: DramShardedTopology, blk: Blocking, budget: int, out_in_place=None) -> int:
     """cb_weight_tiles depth (K-blocks) for the R4 B ring: DS_DEPTH_WEIGHT when the block fits L1 with
     it, else the solve's DEPTH_WEIGHT (the block was solved against that). The ring keeps
     min(DS_B_AHEAD, depth) K-blocks in flight."""
@@ -2481,7 +2485,7 @@ def ds_weight_depth(geom: Geometry, topo: DramShardedTopology, blk: Blocking, bu
             blk.block_n_tiles,
             blk.block_k_tiles,
             blk.use_partials,
-            out_in_place=topo.out_in_place,
+            out_in_place=topo.out_in_place if out_in_place is None else out_in_place,
             depth_weight=depth,
         )
         if fp <= budget:
@@ -2490,17 +2494,27 @@ def ds_weight_depth(geom: Geometry, topo: DramShardedTopology, blk: Blocking, bu
 
 
 def plan_dram_sharded(
-    a, b, out, fp32_dest_acc_en, epilogue="none", row=None, residual=None, math_fidelity=ttnn.MathFidelity.HiFi4
+    a,
+    b,
+    out,
+    fp32_dest_acc_en,
+    epilogue="none",
+    row=None,
+    residual=None,
+    math_fidelity=ttnn.MathFidelity.HiFi4,
+    out_own_spec=True,
 ):
     """R4 blocking decision (geometry, topology, blocking). Exposed for tests / perf tooling. `math_fidelity`
     feeds the cores_per_bank cost rule (HiFi4, the op's default, when the caller has no compute config)."""
     geom = _geometry(a, b, out, fp32_dest_acc_en, epilogue, row, residual, math_fidelity)
     topo = dram_sharded_topology(a, b, geom.swiglu, geom)
     budget = l1_cb_budget(a.device(), [t for t in (a, b, out, row, residual) if t is not None])
-    return geom, topo, choose_dram_sharded_blocking(geom, topo, budget)
+    return geom, topo, choose_dram_sharded_blocking(geom, topo, budget, topo.out_in_place and out_own_spec)
 
 
-def create_dram_sharded_program_descriptor(a, b, out, compute_config, epilogue="none", row=None, residual=None):
+def create_dram_sharded_program_descriptor(
+    a, b, out, compute_config, epilogue="none", row=None, residual=None, out_own_spec=True
+):
     """Regime R4. Kernel groups: the reader runs on every core the A broadcast touches -- the bank
     workers (ds_worker = 1: B stream + A rounds + epilogue operands) and the other cores of the
     broadcast (ds_worker = 0: A's shard cores that are not workers send their rounds; the rest of the
@@ -2515,9 +2529,13 @@ def create_dram_sharded_program_descriptor(a, b, out, compute_config, epilogue="
         row=row,
         residual=residual,
         math_fidelity=compute_config.math_fidelity,
+        out_own_spec=out_own_spec,
     )
+    # In-place output only for one worker per bank AND the op's own output spec; a requested spec (or C > 1)
+    # streams the output through the output's sharded accessor.
+    out_in_place = topo.out_in_place and out_own_spec
     budget = l1_cb_budget(device, [t for t in (a, b, out, row, residual) if t is not None])
-    depth_weight = ds_weight_depth(geom, topo, blk, budget)
+    depth_weight = ds_weight_depth(geom, topo, blk, budget, out_in_place)
     b_ahead = max(1, min(DS_B_AHEAD, depth_weight))
     out_block_n_tiles = geom.out_block_n(blk.block_n_tiles)
     cb_row = CB_GATE_ROW if epilogue == "addcmul" else CB_BIAS_ROW
@@ -2550,7 +2568,7 @@ def create_dram_sharded_program_descriptor(a, b, out, compute_config, epilogue="
             worker_ranges,
         ),
     ]
-    if topo.out_in_place:
+    if out_in_place:
         # Output packed in place into the worker's own L1 shard (block_n == the output shard width).
         cb_out = CB_OUTPUT_SHARD
         cbs.append(ttnn.cb_descriptor_from_sharded_tensor(CB_OUTPUT_SHARD, out))
@@ -2599,7 +2617,7 @@ def create_dram_sharded_program_descriptor(a, b, out, compute_config, epilogue="
             if act_on_writer
             else _DS_WRITER_ACT_ABSENT
         )
-        return _writer_ct(cb_out, blk, out_block_n_tiles, geom, out, out_in_place=topo.out_in_place, ds_act_role=role)
+        return _writer_ct(cb_out, blk, out_block_n_tiles, geom, out, out_in_place=out_in_place, ds_act_role=role)
 
     compute_ct = _compute_ct(cb_out, blk, epilogue, cb_row, out, swiglu_natural_pairs=True)
 
