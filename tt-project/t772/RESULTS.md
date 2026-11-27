@@ -205,7 +205,8 @@ Marks: mean PSNR >= 23 dB and mean audio cosine >= 0.88 against dense, both task
   Measured on beta7 (10Eros_Max_h3_8stepTURBO_beta7_fix1.safetensors); the v1.0 row (d1 and dense) comes from the
   card-arms task (#807).
 - Base H3 (50 steps): nv10 21.7 dB / 0.51 on one seed. Stays dense.
-- Sent to sulphur as notes 18bc81e5b8459c41 and e07e5a6ca634c8e6 (the second corrects the 10 s clip times).
+- Sent to sulphur as notes 18bc81e5b8459c41, e07e5a6ca634c8e6 (corrects the 10 s clip times) and 26e6502297408d19
+  (LightX2V `d2` passed the first marks at 6 s; nothing to change on their side yet).
 
 Serving cost that a default-on would also have to solve: the pipeline keeps one Sol request (rows per device, packed
 length, sink length) and the sparse op compiles the packed length into its kernels, so each new prompt length pays a
