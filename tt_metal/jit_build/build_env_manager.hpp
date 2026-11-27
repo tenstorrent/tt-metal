@@ -56,10 +56,8 @@ public:
     // Getter functions for build envs/keys/states
     const DeviceBuildEnv& get_device_build_env(ChipId device_id);
     // An immutable copy of the device's build environment and build states for kernel builds queued by a dry run
-    // (jit_build/kernel_build_job.hpp). It holds the option values a build reads and no pointer into this manager, its
-    // context or the runtime options, and every job made from it shares its ownership: a job is built after the
-    // device has closed, and may be built after the environment has changed or the manager is gone. One copy serves
-    // the jobs made until the device's environment is made anew.
+    // (jit_build/kernel_build_job.hpp), which are built after the device has closed. It holds no pointer into this
+    // manager, its context or the runtime options. One copy serves the jobs made until the environment is made anew.
     std::shared_ptr<const DeviceBuildEnv> frozen_build_env(ChipId device_id);
 
     // Helper functions to extract build states from the build env.

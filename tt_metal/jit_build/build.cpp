@@ -1450,9 +1450,8 @@ KernelBuildOnce jit_build_kernel_once(
 }
 
 namespace {
-// The queue of jit_build/kernel_build_job.hpp: one entry per kernel hash that was ever claimed since the build cache was
-// last cleared. It owns no thread and registers nothing for process exit. It is never destroyed: a list that was not
-// built is memory the process gives back when it ends, and nothing of it runs then.
+// The queue of kernel_build_job.hpp: one entry per kernel hash claimed since the build cache was last cleared. It
+// owns no thread, registers nothing for process exit and is never destroyed.
 struct QueuedBuilds {
     struct Entry {
         QueuedBuildState state = QueuedBuildState::NotListed;
@@ -1534,7 +1533,6 @@ void run_queued_build(const KernelBuildJob& job, QueuedBuildsResult& stage, std:
                 job.options,
                 [&] { built_here = build_kernel(job.env->build_env, *job.settings, job.source, job.plan); },
                 /*no_wait=*/true)) {
-                // built_here is false when every binary was found up to date in the kernel cache on disk.
                 case KernelBuildOnce::BuiltByCaller: state = QueuedBuildState::Built; break;
                 case KernelBuildOnce::AlreadyBuilt: state = QueuedBuildState::Built; break;
                 case KernelBuildOnce::InProgress: state = QueuedBuildState::Dropped; break;
@@ -1647,9 +1645,8 @@ QueuedBuildsResult build_queued_kernels(bool drop_listed) {
         if (jobs.empty()) {
             return stage;
         }
-        // Runners take the jobs in the order they were listed. One runs here; the others are handed to the executor
-        // through its public entry, as many as it has workers at most, so at no time more of this stage's tasks are
-        // outstanding there than it has workers. A runner the executor declines to take runs on this thread.
+        // Runners take the jobs in the order they were listed: one here, the others on the executor, at most as many
+        // as it has workers. What the executor declines runs on this thread.
         std::atomic<size_t> next{0};
         const auto run_jobs = [&]() noexcept {
             for (size_t i = next.fetch_add(1); i < jobs.size(); i = next.fetch_add(1)) {

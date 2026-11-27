@@ -19,21 +19,14 @@ namespace tt::tt_metal {
 struct DeviceBuildEnv;
 class JitBuildSettings;
 
-// ---- Kernel builds queued by dry runs (tt-metalium/experimental/dry_run.hpp) ----
+// Kernel builds queued by dry runs (tt-metalium/experimental/dry_run.hpp). A dry run does not build: it lists one
+// KernelBuildJob per kernel hash. The jobs are built by build_queued_kernels(), a joined stage on the calling thread
+// and the executor, and at no other time: between the listing and the stage the queue has no task anywhere.
 //
-// A dry run does not build: it lists one KernelBuildJob per kernel hash. The jobs are built when
-// build_queued_kernels() is called, a joined stage on the calling thread and the executor, and at no other time:
-// between the listing and the stage no task of the queue exists anywhere. A list that is never built is memory that
-// goes away with the process.
-//
-// A job is everything a build of the kernel reads, owned by the job:
-//   env       a frozen copy of the device's build environment (BuildEnvManager::frozen_build_env): its own paths,
-//             flags, build states and build-time option values; no pointer to runtime options or to a context.
-//   settings  a private snapshot of the kernel, taken when the job was made and reachable only through the const
-//             JitBuildSettings interface. Nothing else holds it, so nothing can change it.
-//   source, plan, options: copies; the plan's targets and the options' environment point into `env`.
-// A job holds no pointer to the Program, the live Kernel, a device, a Metal context or runtime options, and a build
-// of it reads none of them.
+// A job owns everything a build of the kernel reads: `env` is a frozen copy of the device's build environment
+// (BuildEnvManager::frozen_build_env), `settings` a private snapshot of the kernel behind the const JitBuildSettings
+// interface, and source, plan and options are copies whose pointers go into `env`. A job holds no pointer to the
+// Program, the live Kernel, a device, a Metal context or runtime options, and a build of it reads none of them.
 struct KernelBuildJob {
     size_t kernel_hash = 0;
     std::string kernel_name;  // as it is reported: the kernel's full name, "<name>/<hash>/"
@@ -64,10 +57,8 @@ void list_kernel_build(KernelBuildJob job);
 void unclaim_kernel_build(size_t kernel_hash);
 QueuedBuildState queued_build_state(size_t kernel_hash);
 
-// The build stage. Builds every listed job and returns when the last one has ended; with drop_listed the listed
-// jobs are dropped instead. The jobs run on the executor, entered through detail::async() like any other user, at
-// most as many at a time as it has workers, and on the calling thread. It never throws: a job that fails is counted
-// and named in the result, with a warning in the log. Returns what this call did.
+// The build stage: builds every listed job (or drops them with drop_listed) and returns what this call did when the
+// last one has ended. It never throws: a job that fails is counted and named in the result, with a warning in the log.
 QueuedBuildsResult build_queued_kernels(bool drop_listed = false);
 // For a stage that builds the jobs by other means (the remote compile server): takes every listed job, which is
 // then Building, and reports each one's end.

@@ -294,11 +294,9 @@ public:
     /// TT_METAL_FORCE_JIT_COMPILE is set). A program is compiled once per build key; later calls return early.
     void compile(IDevice* device, bool force_slow_dispatch = false);
     // In place of compile(), for a program that will not be launched (experimental/dry_run.hpp): one build job per
-    // kernel is listed in the queue of jit_build/kernel_build_job.hpp, to be built when that queue's stage runs. Nothing is
-    // built here, no binary is loaded, and neither the program nor any of its kernels is changed: a later compile()
-    // of the same program starts from where it would have started without this call. Does nothing for a program that
-    // is compiled for the device's build key, and on devices where compile() builds nothing. compile() itself knows
-    // nothing of dry runs: the callers that stand in for a launch in a dry run call this.
+    // kernel is listed in the queue of jit_build/kernel_build_job.hpp. Nothing is built or loaded, and neither the
+    // program nor its kernels are changed. Does nothing for a program that is compiled for the device's build key,
+    // and on devices where compile() builds nothing.
     void queue_builds(IDevice* device, bool force_slow_dispatch = false);
     void compile_and_allocate(IDevice* device, bool force_slow_dispatch);
     void invalidate_circular_buffer_allocation();

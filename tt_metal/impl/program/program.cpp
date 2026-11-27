@@ -272,9 +272,8 @@ std::vector<const JitBuildState*> kernel_binary_targets(IDevice* device, const s
     return targets;
 }
 
-// One kernel for the remote compile server, as values: the constructor path fills it from the live kernel and the
-// device's build environment, the stage of queued builds from a KernelBuildJob. Nothing below reads a device or a
-// Metal context.
+// One kernel for the remote compile server, as values: filled from the live kernel by the constructor path and
+// from a KernelBuildJob by the stage of queued builds. Nothing below reads a device or a Metal context.
 struct RemoteKernelBuild {
     std::size_t kernel_hash = 0;
     uint64_t build_key = 0;
@@ -434,9 +433,8 @@ void submit_remote_kernel_build(RemoteCompileCoordinator& coordinator, const Rem
     });
 }
 
-// The precompiled-kernel policy, for the constructor path and for a dry run's listing alike: the directory to load
-// the kernel's binaries from when it has precompiled ones on disk, nothing when it is to be built. Throws when the
-// kernel's policy makes missing precompiled binaries an error.
+// The precompiled-kernel policy, for compile() and for a dry run's listing: the directory to load the kernel's
+// binaries from, or nothing when it is to be built. Throws when the policy makes missing binaries an error.
 std::optional<std::string> precompiled_kernel_binaries(
     const std::shared_ptr<Kernel>& kernel, const IDevice* device, size_t kernel_hash) {
     const auto& precompiled_config = kernel->precompiled_config();
@@ -460,7 +458,6 @@ std::optional<std::string> precompiled_kernel_binaries(
 }
 
 // With no_wait, returns nullopt instead of waiting while another thread builds kernel_hash.
-// The build itself goes through jit_build_kernel_once(), the wrapper a queued build goes through as well.
 std::optional<std::string> ensure_kernel_binaries(
     const std::shared_ptr<Kernel>& kernel,
     IDevice* device,
@@ -484,8 +481,7 @@ std::optional<std::string> ensure_kernel_binaries(
     return build_env.build_env.get_out_kernel_root_path();
 }
 
-// What the remote compile server needs of the firmware a job's kernels link against, from the job's own copy of
-// the build environment.
+// The firmware a job's kernels link against, as the remote compile server needs it, from the job's environment.
 std::vector<RemoteCompileCoordinator::FirmwareSource> firmware_sources_of(const DeviceBuildEnv& env) {
     std::vector<RemoteCompileCoordinator::FirmwareSource> sources;
     for (const auto& fw_state : env.firmware_build_states) {
@@ -509,11 +505,9 @@ RemoteKernelBuild remote_build_of(const KernelBuildJob& job) {
         .targets = job.plan.targets};
 }
 
-// The stage of queued builds on the remote compile server. Everything runs on the calling thread: a coordinator's
-// RPC sessions belong to the thread that creates them, so each coordinator is created, used and finished here.
-// One coordinator per build key. A job that cannot be submitted fails alone; if the batch fails, every job that was
-// submitted in it is reported failed with the batch's error, and the program that needs the kernel compiles it
-// again.
+// The stage of queued builds on the remote compile server, one coordinator per build key. Everything runs on the
+// calling thread: a coordinator's RPC sessions belong to the thread that creates them. A job that cannot be
+// submitted fails alone; if a batch fails, every job submitted in it is reported failed with the batch's error.
 void build_queued_kernels_remotely(const std::vector<std::string>& endpoints) {
     static const bool preprocess_and_ship = std::getenv("TT_METAL_JIT_PREPROCESS") != nullptr;
     const std::vector<KernelBuildJob> jobs = take_listed_kernel_builds();
@@ -3543,9 +3537,8 @@ ContextId detail::ProgramImpl::check_compile_context(IDevice* device) const {
     return device_context_id;
 }
 
-// What a kernel's build is made of, for compile() and for queue_builds(): the build options, the kernel hash and
-// the kernel's full name. It writes `kernel` (a define for remote circular buffers the first time the program is
-// prepared, and the full name): compile() passes the program's kernel, queue_builds() a private copy of it.
+// What a kernel's build is made of, for compile() and for queue_builds(): the build options and the kernel hash.
+// It writes `kernel` (the remote circular buffer define, the full name): queue_builds() passes a private copy.
 std::pair<JitBuildOptions, size_t> detail::ProgramImpl::prepare_kernel_build(
     const std::shared_ptr<Kernel>& kernel, const DeviceBuildEnv& build_env) const {
     JitBuildOptions build_options(build_env.build_env);
@@ -3592,8 +3585,7 @@ void detail::ProgramImpl::queue_builds(IDevice* device, bool force_slow_dispatch
 
 void detail::ProgramImpl::list_kernel_builds(IDevice* device, bool force_slow_dispatch) const {
     auto& device_context = MetalContext::instance(this->check_compile_context(device));
-    // A job reads a frozen copy of the device's build environment and shares its ownership: it is built after the
-    // device has closed. The copy has the build key of the environment it was made from.
+    // A job is built after the device has closed, from a frozen copy of its build environment that it co-owns.
     const std::shared_ptr<const DeviceBuildEnv> build_env =
         device_context.build_env_manager().frozen_build_env(device->build_id());
     if (compiled_.contains(build_env->build_key())) {

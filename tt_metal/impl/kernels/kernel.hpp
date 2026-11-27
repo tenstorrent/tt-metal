@@ -514,19 +514,15 @@ public:
 
     virtual void set_build_options(JitBuildOptions& /*build_options*/) const {}
     virtual void generate_binaries(IDevice* device, JitBuildOptions& build_options) const = 0;
-    // The build of this kernel as a task that no longer reads `device`: what the build needs from the device is
-    // looked up now. Empty for a kernel type without a build plan. This is the constructor path's routine
-    // (generate_binaries runs it): the task reads this kernel while it runs. With `owned`, it reads that copy of the
-    // device's build environment and keeps it alive.
+    // The build of this kernel as a task that no longer reads `device` (generate_binaries runs it). It reads this
+    // kernel while it runs and, with `owned`, that copy of the device's build environment, which it keeps alive.
+    // Empty for a kernel type without a build plan.
     virtual std::function<void()> build_task(
         IDevice* device, std::shared_ptr<const DeviceBuildEnv> owned = nullptr) const;
-    // What this kernel class knows about its build: which sources are generated, and which build states of
-    // `device_env` (the device's own build environment or a copy of it) are built in which grouping. Together with
-    // the kernel as JitBuildSettings and its source, that is all build_kernel() (jit_build/build.hpp) takes. No value
-    // for a kernel type without one.
+    // What this kernel class knows about its build: the sources to generate and the build states of `device_env` to
+    // build, in which grouping (jit_build/build.hpp). No value for a kernel type without one.
     virtual std::optional<KernelBuildPlan> build_plan(IDevice* device, const DeviceBuildEnv& device_env) const;
-    // A private copy of this kernel for a queued build (jit_build/kernel_build_job.hpp) to read as JitBuildSettings, taken
-    // now. Null for a kernel type without one.
+    // A private copy of this kernel for a queued build to read as JitBuildSettings. Null for a type without one.
     virtual std::shared_ptr<Kernel> build_snapshot() const { return nullptr; }
     virtual void read_binaries(IDevice* device, const std::string& binary_root) = 0;
 
