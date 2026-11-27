@@ -108,11 +108,13 @@ SUPPORTED = {
     "bias": ["none", "row"],
     # relu / silu / gelu are a later refinement (op_design.md, Epilogue table).
     "activation": ["none"],
-    # a / b are a later refinement (op_design.md, Transposes).
-    "transpose": ["none"],
+    # a / b (Refinement 1; op_design.md, Transposes): the readers / injectors read the stored operand in transposed
+    # tile order; compute transposes in-tile (A: transpose_act_kblock into cb_act_transposed; B: the matmul's in1
+    # unpack transpose). dram_sharded x a / b is INVALID (feature_spec).
+    "transpose": ["none", "a", "b"],
     # m_non_aligned: ceil per image in the geometry; padded A rows only feed padded output rows.
     "alignment": ["tile_aligned", "m_non_aligned"],
-    # batched: regime R1d (grid_b, weight_batch_stride).
+    # batched: regime R1d (grid_b, weight_batch_stride); on dram_sharded, R4 walks the batches (Refinement 1).
     "weight_batch": ["single", "batched"],
 }
 
@@ -124,8 +126,6 @@ SUPPORTED = {
 EXCLUSIONS = [
     # Precision convention: fp32 activations need the fp32 DEST accumulator. Permanent.
     {"dtype": ttnn.float32, "fp32_dest_acc_en": False},
-    # dram_sharded with a batched weight is used by no model. Permanent.
-    {"placement": "dram_sharded", "weight_batch": "batched"},
 ]
 
 
@@ -381,6 +381,8 @@ def g1_linear(
         activation=axes["activation"],
         placement=placement,
         out_own_spec=own_spec,
+        transpose_a=bool(transpose_a),
+        transpose_b=bool(transpose_b),
     )
     # Exactly one dispatch; the output tensor last.
     io_tensors = [t for t in (a, b, bias) if t is not None]

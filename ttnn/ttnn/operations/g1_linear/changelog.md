@@ -1683,3 +1683,46 @@ The exchange itself uses no raw LLK: standard dataflow API (`noc_async_write`, s
 
 ### Helper bypasses
 None. The B delivery uses `dataflow_kernel_lib` `McastArgs` faces (one-shot fixed sender; parked: rotating + Counter). A uses `TensorAccessor` plus `set_read_trid` / `async_read_barrier_with_trid`. Compute is unchanged.
+
+## Refinement 1 — Transposes (a, b) on every interleaved regime + dram_sharded with a batched weight
+- Date: 2026-11-27
+- What was done:
+  - **SUPPORTED / EXCLUSIONS.** `transpose` now lists `none`, `a` and `b`. The `{dram_sharded, batched}` EXCLUSION is removed. dram_sharded × a / b stays INVALID in feature_spec.
+  - **Page maps, one source** (`kernels/operand_pages.hpp`, new). Host defines `GM_TRANSPOSE_A` / `GM_A_IMG_M_TILES` / `GM_TRANSPOSE_B` (`transpose_defines()`). They are absent when untransposed, so those plans compile the Phase 0 code: every pitch folds to the old constant.
+    - A is read at `a_row_page(R) + k·a_k_pitch`.
+    - B is read at `b·stride + c·b_n_pitch + k·b_k_pitch`.
+    - Every reader / injector uses them: the R1 / R1d reader (`read_act`, `read_weight`), the R1a line injectors and split-line B rounds (`b_line_read`), the R1e B multicast (via `read_weight`), and the R1b / R1b-bank writer injectors. The writer has four A-read sites, including the paced rotating-injector cursor.
+  - **Compute.**
+    - transpose_b: the in1 unpack transpose. `matmul_block<transpose = transpose_b>`, plus a new `transpose_in1` template flag on the raw K-walk (`kw::matmul_accumulate_interm`). The flag reaches its two `matmul_block_init`s, the throttled re-init and the dynamic-throttle fallback. The replayed MVMUL sequence is the same for both, so the walk itself is unchanged.
+    - transpose_a: a new block op `transpose_act_kblock`, the helper's `PreKBlockFn` with `InitMode::ShortAfterPreKBlock`. It is raw `transpose_init` / `transpose_block` + `pack_tile`, justified at the kernel head: no helper transposes a tile. It runs per K-block from `cb_act_tiles` into `cb_act_transposed` (CB 8: Float16_b, or Float32 for fp32 A), in DEST_AUTO_LIMIT chunks with packer L1-acc off. in0 is bound to CB 8.
+    - The raw K-walk has no pre-K-block hook, so `kwalk_expressible` is false under transpose_a (the helper walk takes bias and bias-free cells, and `NONE_RAW_WALK` is implied off). The host turns `compact_a` off (`k_head_ramp(..., transpose_a)`).
+  - **Host.**
+    - `Geometry` carries the logical dims (`_geometry(..., transpose_a, transpose_b)`), plus `img_m_tiles` and `at_tile_bytes` / `at_dtype`.
+    - `bank_eligible()` is False under transpose_b.
+    - `_resident_split` takes no A residency under transpose_a.
+    - `_footprint` / `_block_k_max` price the `bm·bk·at_tile_bytes` term, which is 0 untransposed (ledger row 8 is now live).
+  - **R4 × batched weight.** The batch axis is walked as an outer loop: `nb_b = tensor_batches` batches of `nb_m = img_m / block_m` row blocks (no block straddles two batches).
+    - Reader: the B ring's K-block j reads batch `j / (nb_m·num_k_blocks)` at `+ batch·weight_batch_stride`. It runs `ds_total = nb_b·nb_m·num_k_blocks` K-blocks. The A round row block is `bb·nb_m + mb`.
+    - Writer: the A rounds and `send_only` cover `nb_b·nb_m` row blocks.
+    - Host: the R4 RT regions carry `nb_b` and the batch stride, and compute runs `nb_b·nb_m` blocks.
+    - An unbatched R4 plan keeps `nb_b = 1` and stride 0.
+  - Reused: every regime's reader / injector, the helper matmul walk and its PreKBlockFn hook, the raw K-walk, and R4's batch-free walk. Added: `operand_pages.hpp`, `transpose_act_kblock`, CB 8, and the R4 batch loop terms.
+- Accuracy achieved (probe, `eval.metrics.compute_metrics_torch`):
+  - bf16, PCC 0.9999985–0.9999986, rel RMS 0.0017: 1024³ ta and tb (R1a); deep-K 8192 ta + bias (helper Interm walk); tb + bias (raw walk with transpose).
+  - bf8b × bf8b, (2, 384, 256) ta: PCC 0.99997, RMS 0.0082.
+  - fp32 A, (1, 256, 64) ta: PCC 0.99999993, RMS 0.0005.
+  - Every golden / unit tolerance holds.
+- Golden test progress:
+  - Targeted slice: every activation=none `transpose=a|b` cell and every dram_sharded × batched cell (180). Result: 90 passed, 72 skipped (dram_sharded × transpose INVALID), 18 xfailed (the permanent `{fp32, fp32_dest_acc_en=False}` EXCLUSION), 0 failed.
+  - Regression: `test_regression.py` + all 22 `test_op_loose` passed (41 / 41).
+  - The transpose × activation cells unlock with Refinement 2.
+- Perf (no regression, measured): all 22 LOOSE_CASES under `--profile` against a same-session Phase 0 baseline (stash, then re-measure). Every cell is within noise: worst +2.1% (decode out_proj, 11.5 → 11.7 µs); PERF FOCUS 1 72.0 → 72.4, PERF FOCUS 2 29.5 → 29.5. Transposes are not a perf target. Untransposed kernels compile byte-identical except R4's batch term (one branch per B K-block issue).
+- Issues encountered:
+  - The planner puts transpose_b prefill128 (B stored (N, K), bfp4, A in L1) on R1a over 44 cores, because a stored (N, K) B has no bank runs. A transposed B costs that shape its bank-local split; transposes are not a perf target, so this was recorded rather than pinned.
+  - A tt-probe stalled once behind another agent's device lock (no fault in the op).
+- Tests added:
+  - `test_g1_linear.py::test_transpose_regimes` (19 cases): R1a, R1b-bank, flat R1b (decode32 / M = 1), R1e, deep-K raw / helper walks, bias on both walks, R1d, m_non_aligned (incl. folded batches), fp32 A / B, 16-bit DEST.
+  - `test_g1_linear.py::test_dram_sharded_batched_weight` (4 cases, incl. bias and the golden shape).
+  - `test_g1_linear_regimes.py::test_transpose_regime` (7 plan pins: transpose_a keeps R1b-bank; transpose_b falls to flat R1b / R1a; R1e both ways).
+  - Probe `tests/ttnn/unit_tests/operations/g1_linear/probes/probe_001.py` (accuracy numbers).
+  - `test_g1_linear.py` total: 132 / 132 passed.

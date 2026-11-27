@@ -446,6 +446,49 @@ def test_transpose(device, a_shape, b_shape, transpose, a_dtype, b_dtype, expect
     run_interleaved(device, expect_error, a_shape, b_shape, a_dtype=a_dtype, b_dtype=b_dtype, transpose=transpose)
 
 
+# Refinement 1: one transposed case per interleaved regime / walk (test_g1_linear_regimes.py pins the regimes):
+# R1a (2-D multicast), R1b-bank (transpose_a only: a stored (N, K) B has no bank runs) and the flat R1b, R1e (tall
+# M-only split + B multicast), R1 deep-K walks (raw K-walk + NONE_RAW_WALK under transpose_b, the helper walk under
+# transpose_a), the bias epilogue (raw Interm walk / helper Interm walk), R1d (batched B), m_non_aligned, fp32 A
+# (Float32 cb_act_transposed) and 16-bit DEST.
+TRANSPOSE_REGIME_CASES = [
+    pytest.param((1, 1024, 1024), (1024, 1024), "a", BF16, BF16, {}, id="ta_r1a_2d_mcast"),
+    pytest.param((1, 1024, 1024), (1024, 1024), "b", BF16, BF16, {}, id="tb_r1a_2d_mcast"),
+    pytest.param(
+        (1, 1536, 128),
+        (1536, 1024),
+        "a",
+        BF16,
+        BFP4,
+        {"fidelity": LOFI, "a_mem": ttnn.L1_MEMORY_CONFIG},
+        id="ta_r1b_bank_prefill128",
+    ),
+    pytest.param((1, 1, 32, 1024), (2048, 1024), "b", BF16, BFP4, {"fidelity": LOFI}, id="tb_r1b_flat_decode32"),
+    pytest.param((1, 256, 1), (256, 6144), "a", BF16, BF16, {"fidelity": HIFI2}, id="ta_r1b_m1_guidance"),
+    pytest.param((1, 256, 4096), (256, 128), "a", BF16, BF16, {}, id="ta_r1e_tall_narrow"),
+    pytest.param((1, 4096, 256), (128, 256), "b", BF16, BF16, {}, id="tb_r1e_tall_narrow"),
+    pytest.param((1, 1, 8192, 32), (8192, 256), "a", BF16, BF16, {}, id="ta_deep_k"),
+    pytest.param((1, 1, 32, 8192), (256, 8192), "b", BF16, BF16, {}, id="tb_deep_k"),
+    pytest.param((1, 1, 8192, 32), (8192, 256), "a", BF16, BF16, {"bias_shape": (256,)}, id="ta_deep_k_bias"),
+    pytest.param((1, 1, 32, 8192), (256, 8192), "b", BF16, BF16, {"bias_shape": (256,)}, id="tb_deep_k_bias"),
+    pytest.param((2, 384, 256), (384, 512), "a", BFP8, BFP8, {"bias_shape": (512,)}, id="ta_bias_bf8b"),
+    pytest.param((1, 4, 128, 64), (1, 4, 128, 256), "a", BF16, BF16, {}, id="ta_r1d_batched"),
+    pytest.param((1, 256, 47), (256, 256), "a", BF16, BF16, {}, id="ta_m_non_aligned"),
+    pytest.param((2, 3, 64, 40), (64, 96), "a", BF16, BF16, {}, id="ta_m_non_aligned_folded_batches"),
+    pytest.param((1, 256, 64), (256, 512), "a", FP32, BF16, {}, id="ta_fp32"),
+    pytest.param((2, 256, 384), (1152, 384), "b", FP32, BF16, {}, id="tb_fp32"),
+    pytest.param((1, 512, 256), (512, 384), "a", BF16, BFP8, {"fp32_dest_acc_en": False}, id="ta_dest16"),
+    pytest.param((1, 256, 512), (384, 512), "b", BF16, BFP8, {"fp32_dest_acc_en": False}, id="tb_dest16"),
+]
+
+
+@pytest.mark.parametrize("a_shape,b_shape,transpose,a_dtype,b_dtype,extra", TRANSPOSE_REGIME_CASES)
+def test_transpose_regimes(device, a_shape, b_shape, transpose, a_dtype, b_dtype, extra, expect_error):
+    run_interleaved(
+        device, expect_error, a_shape, b_shape, a_dtype=a_dtype, b_dtype=b_dtype, transpose=transpose, **extra
+    )
+
+
 def test_transpose_b_with_bias_and_activation(device, expect_error):
     run_interleaved(
         device, expect_error, (1, 1, 96, 256), (384, 256), transpose="b", bias_shape=(384,), activation="silu"
@@ -555,6 +598,55 @@ def test_dram_sharded(device, m, k, n, a_cores):
 )
 def test_dram_sharded_dtypes_and_bias(device, b_dtype, fidelity):
     run_dram_sharded(device, 32, 1024, 2048, 8, b_dtype=b_dtype, fidelity=fidelity, with_bias=True)
+
+
+# Refinement 1: dram_sharded with a batched weight. A's width shards hold every batch's rows (batch-major), B's bank
+# shards every batch's K rows of their column slice; R4 walks the batches (per-batch row blocks, B + batch stride).
+@pytest.mark.parametrize(
+    "lead,m,k,n,a_cores,b_dtype,fidelity,with_bias",
+    [
+        pytest.param((1, 4), 64, 128, 256, 4, BF16, HIFI4, False, id="golden_shape_4x64x128x256"),
+        pytest.param((2,), 32, 1024, 2048, 8, BFP4, LOFI, False, id="b2_m32_8cores"),
+        pytest.param((3,), 1, 1024, 2048, 8, BFP8, HIFI4, True, id="b3_m1_bias"),
+        pytest.param((2,), 96, 512, 1280, 4, BF16, HIFI2, False, id="b2_m96_c_gt1"),
+    ],
+)
+def test_dram_sharded_batched_weight(device, lead, m, k, n, a_cores, b_dtype, fidelity, with_bias):
+    torch.manual_seed(42)
+    batches = math.prod(lead)
+    m_pad = -(-m // TILE) * TILE
+    a_shape, b_shape = (*lead, m, k), (*lead, k, n)
+    A = torch.randn(a_shape)
+    B = torch.randn(b_shape) / math.sqrt(k)
+    tt_a = to_device(A, device, BF16, _a_width_shard(device, batches * m_pad, k, a_cores))
+    banks = device.dram_grid_size().x
+    width = -(-n // (TILE * banks)) * TILE
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(banks - 1, 0))})
+    b_mc = ttnn.MemoryConfig(
+        _ML.WIDTH_SHARDED,
+        ttnn.BufferType.DRAM,
+        ttnn.ShardSpec(grid, [batches * k, width], ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    tt_b = to_device(B, device, b_dtype, b_mc)
+    kwargs = {"dtype": BF16, "memory_config": ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG}
+    ref_bias = None
+    if with_bias:
+        bd = bias_dtype_for(b_dtype)
+        torch_bias = torch.randn(1, n) * 0.5
+        kwargs["bias"] = to_device(torch_bias, device, bd)
+        ref_bias = quantize(torch_bias, bd)
+    out = g1_linear(tt_a, tt_b, compute_kernel_config=compute_config(fidelity, True), **kwargs)
+    expected = torch_linear(quantize(A, BF16), quantize(B, b_dtype), bias=ref_bias)
+    check_output(
+        out,
+        expected,
+        shape=list(expected.shape),
+        dtype=BF16,
+        expected_layout=ttnn.TILE_LAYOUT,
+        tolerance=tolerance(BF16, True, fidelity),
+    )
+    mc = out.memory_config()
+    assert mc.memory_layout == _ML.WIDTH_SHARDED and mc.buffer_type == ttnn.BufferType.L1
 
 
 def test_dram_sharded_padded_last_bank(device):

@@ -59,7 +59,7 @@
 > with A in L1 interleaved, no bias, no activation. So Refinements 1 and 2 are free to take the remaining
 > generality gap in difficulty order (hardest first).
 
-### [ ] Refinement 1 — Transposes (a, b) on every interleaved regime + dram_sharded with a batched weight
+### [x] Refinement 1 — Transposes (a, b) on every interleaved regime + dram_sharded with a batched weight
 
 **Goal**: add `"a"` and `"b"` to `SUPPORTED["transpose"]`. Remove the `{placement: dram_sharded, weight_batch: batched}`
 EXCLUSION so those cells pass. All of it is operand addressing in the readers / injectors plus one compute

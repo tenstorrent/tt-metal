@@ -79,6 +79,7 @@
 #include "ttnn/ttnn/operations/g1_linear/kernels/out_row.hpp"
 #include "ttnn/ttnn/operations/g1_linear/kernels/g1_linear_kschedule.hpp"
 #include "ttnn/ttnn/operations/g1_linear/kernels/line_stream.hpp"
+#include "ttnn/ttnn/operations/g1_linear/kernels/operand_pages.hpp"
 
 // R1a injector stall-shadow (Refinement 11, host R1A_INJECTOR_AHEAD): a line injector issues K-block kb+1's
 // DRAM reads (own transaction id) before it multicasts kb, so its line's read and multicast overlap instead
@@ -364,6 +365,9 @@ void kernel_main() {
         mc_weight.active == (operand_mcast || r1_b_mcast));
     static_assert(operand_mode <= 2 && int(operand_mode != 0) + int(dram_sharded) <= 1);
     static_assert(ds_b_ahead >= 1 && ds_b_ahead <= ds_weight_depth);
+    // Transposes are INVALID for dram_sharded (feature_spec): R4 addresses its resident A shard / B bank shard
+    // directly.
+    static_assert(!dram_sharded || !(gm_pg::transpose_a || gm_pg::transpose_b));
     static_assert(
         !(weight_resident || act_resident) ||
         (num_k_blocks == 1 && block_batches == 1 && !dram_sharded && !(weight_resident && act_resident)));
@@ -491,11 +495,15 @@ void kernel_main() {
         a_addr};
     if constexpr (dram_sharded && !ds_worker) {
         // Non-worker cores of the broadcast run the reader only when the A rounds live here.
-        g1_ds::send_only(ds_act, mc_act, a_sender, get_write_ptr(cb_act_tiles), act_cb_blocks, nb_m, num_k_blocks);
+        // Row blocks of every batch (Refinement 1: a batched weight walks nb_b batches of nb_m row blocks).
+        g1_ds::send_only(
+            ds_act, mc_act, a_sender, get_write_ptr(cb_act_tiles), act_cb_blocks, nb_b * nb_m, num_k_blocks);
         return;
     }
 
-    // A K-block: CB slot r*block_k + k  <-  page (a_row_base + r) * Kt + k0 + k (interleaved A).
+    // A K-block: CB slot r*block_k + k  <-  page (a_row_base + r) * Kt + k0 + k (interleaved A); with GM_TRANSPOSE_A
+    // the stored (K, M) image's page of logical tile (a_row_base + r, k0 + k) (operand_pages.hpp).
+    constexpr uint32_t a_kp = gm_pg::a_k_pitch;
     // `a_stride`: the slot's A row stride in tiles (block_k; the delivery's K width under GM_COMPACT_A).
     auto read_act =
         [&](uint32_t act_l1, uint32_t a_row_base, uint32_t k0, uint32_t blk_rows, uint32_t k_valid, uint32_t a_stride) {
@@ -504,12 +512,12 @@ void kernel_main() {
 #endif
             {
                 for (uint32_t r = 0; r < blk_rows; ++r) {
-                    uint32_t page = (a_row_base + r) * tensor_k_tiles + k0;
+                    uint32_t page = gm_pg::a_row_page(a_row_base + r, tensor_k_tiles) + k0 * a_kp;
                     uint32_t l1 = act_l1 + r * a_stride * a_tile_bytes;
                     if constexpr (GM_A_INFLIGHT == 0 && GM_A_STAGGER == 0) {
                         // (the plain issue loop: every regime but the tall M-only split)
                         for (uint32_t k = 0; k < k_valid; ++k) {
-                            noc_async_read(a_acc.get_noc_addr(page + k), l1, a_tile_bytes);
+                            noc_async_read(a_acc.get_noc_addr(page + k * a_kp), l1, a_tile_bytes);
                             l1 += a_tile_bytes;
                         }
                     } else {
@@ -533,7 +541,7 @@ void kernel_main() {
                             // EXPERIMENT (perf tooling): the same reads from this core's own L1 (zero-distance floor)
                             noc_async_read(get_noc_addr(l1 + k * a_tile_bytes), l1 + k * a_tile_bytes, a_tile_bytes);
 #else
-                            noc_async_read(a_acc.get_noc_addr(page + k), l1 + k * a_tile_bytes, a_tile_bytes);
+                            noc_async_read(a_acc.get_noc_addr(page + k * a_kp), l1 + k * a_tile_bytes, a_tile_bytes);
 #endif
                         }
                     }
@@ -543,13 +551,17 @@ void kernel_main() {
                 }
             }
         };
-    // B K-block: CB slot k*block_n + c  <-  page b_base + (k0 + k) * Nt + c * unit_stride.
+    // B K-block: CB slot k*block_n + c  <-  page b_base + (k0 + k) * Nt + c * unit_stride; with GM_TRANSPOSE_B the
+    // stored (N, K) page b_base + c * Kt + k0 + k (b_base then carries its column times Kt: b_col_base below).
+    const uint32_t b_kp = gm_pg::b_k_pitch(tensor_n_tiles);
+    const uint32_t b_np = gm_pg::b_n_pitch(tensor_k_tiles);
+    static_assert(!gm_pg::transpose_b || GM_BANK_STRIDE == 0, "bank runs exist only on an untransposed B");
     auto read_weight = [&](uint32_t weight_l1, uint32_t b_base, uint32_t k0, uint32_t k_valid, uint32_t blk_cols) {
 #ifdef GM_ABLATE_B
         return;
 #endif
         for (uint32_t k = 0; k < k_valid; ++k) {
-            uint32_t page = b_base + (k0 + k) * tensor_n_tiles;
+            uint32_t page = b_base + (k0 + k) * b_kp;
             uint32_t l1 = weight_l1 + k * block_n_tiles * b_tile_bytes;
             if constexpr (bank_runs) {
                 // Bank-local stream: the row's units are one run of consecutive pages of one bank.
@@ -558,7 +570,7 @@ void kernel_main() {
                 }
             } else {
                 for (uint32_t n = 0; n < blk_cols; ++n) {
-                    noc_async_read(b_acc.get_noc_addr(page + unit_stride * n), l1, b_tile_bytes);
+                    noc_async_read(b_acc.get_noc_addr(page + unit_stride * n * b_np), l1, b_tile_bytes);
                     l1 += b_tile_bytes;
                 }
             }
@@ -573,7 +585,10 @@ void kernel_main() {
     // reserve (j - s + 1) blocks, address base + (j % depth) * block bytes (the CB is exactly `depth`
     // blocks). The ring needs no counters: K-block j's id (j % T) + 1 was freed by retiring j - T.
     [[maybe_unused]] uint32_t ds_seq = 0;
-    [[maybe_unused]] const uint32_t ds_total = nb_m * num_k_blocks;
+    // R4 over a batched weight (Refinement 1): the sequence runs batch-major (nb_b batches x nb_m row blocks); K-block
+    // j of batch j / (nb_m * num_k_blocks) reads that batch's K rows of the bank shard (+ batch * weight_batch_stride).
+    [[maybe_unused]] const uint32_t ds_total = nb_b * nb_m * num_k_blocks;
+    [[maybe_unused]] const uint32_t ds_batch_kblocks = nb_m * num_k_blocks;
     constexpr uint32_t weight_block_bytes = weight_block_tiles * b_tile_bytes;
     [[maybe_unused]] const uint32_t weight_base = get_write_ptr(cb_weight_tiles);
     // R1a prefetch: the operand rings' bases (the CBs are exactly r1a_depth K-blocks) and the K-blocks pushed so
@@ -586,6 +601,7 @@ void kernel_main() {
         const uint32_t k0j = kbj * block_k_tiles;
         const uint32_t kvj = (kbj == num_k_blocks - 1) ? last_block_k_tiles : block_k_tiles;
         const uint32_t l1 = weight_base + (j % ds_weight_depth) * weight_block_bytes;
+        const uint32_t b_off = weight_batch_stride != 0 ? (j / ds_batch_kblocks) * weight_batch_stride : 0;
         dataflow_kernel_lib::set_read_trid(noc, j % ds_b_ahead + 1);
 #ifdef GM_ABLATE_B
         return;
@@ -598,14 +614,15 @@ void kernel_main() {
             if (cols_valid != 0) {
                 for (uint32_t k = 0; k < kvj; ++k) {
                     noc_async_read(
-                        b_acc.get_noc_addr((k0j + k) * tensor_n_tiles + col0),
+                        b_acc.get_noc_addr(b_off + (k0j + k) * tensor_n_tiles + col0),
                         l1 + k * block_n_tiles * b_tile_bytes,
                         cols_valid * b_tile_bytes);
                 }
             }
         } else {
             // One worker per bank: rows [k0, k0 + k_valid) of the bank's column shard are one run.
-            noc_async_read(b_acc.get_noc_addr(k0j * tensor_n_tiles + col0), l1, kvj * block_n_tiles * b_tile_bytes);
+            noc_async_read(
+                b_acc.get_noc_addr(b_off + k0j * tensor_n_tiles + col0), l1, kvj * block_n_tiles * b_tile_bytes);
         }
     };
 
@@ -624,7 +641,7 @@ void kernel_main() {
         if (k_lo < kv) {
             read_weight(
                 l1 + k_lo * block_n_tiles * b_tile_bytes,
-                col0 + c0 * unit_stride,
+                (col0 + c0 * unit_stride) * b_np,
                 KS::k0(d) + k_lo,
                 (k_hi < kv ? k_hi : kv) - k_lo,
                 block_extent(cols_valid, c0, block_n_tiles));
@@ -660,7 +677,7 @@ void kernel_main() {
                     const bool batch_valid = bi < blk_b_valid;
                     const uint32_t batch = b0 + blk_b0 + bi;
                     const uint32_t a_row_base = batch * tensor_m_tiles + row0 + blk_r0;
-                    const uint32_t b_base = batch * weight_batch_stride + col0 + blk_c0 * unit_stride;
+                    const uint32_t b_base = batch * weight_batch_stride + (col0 + blk_c0 * unit_stride) * b_np;
                     auto read_row = [&](uint32_t l1) {
 #ifdef GM_ABLATE_ROW
                         return;
@@ -682,7 +699,7 @@ void kernel_main() {
                         if constexpr (dram_sharded) {
                             MaybeDeviceZoneScope("rd_ds_kblock");
                             // B (stall-shadow: issued before the A round it does not depend on), kept
-                            // ds_b_ahead K-blocks ahead (the ring above; nb_b = nb_n = block_batches = 1).
+                            // ds_b_ahead K-blocks ahead (the ring above; nb_n = block_batches = 1).
                             if (ds_seq == 0) {
                                 for (uint32_t j = 0; j + 1 < ds_b_ahead && j < ds_total; ++j) {
                                     ds_issue_weight(j);
@@ -696,7 +713,13 @@ void kernel_main() {
                             if constexpr (ds_reader_act) {
                                 cb_reserve_back(cb_act_tiles, act_block_tiles);
                                 g1_ds::worker_round(
-                                    ds_act, mc_act, a_sender, a_receiver, mb, kb, get_write_ptr(cb_act_tiles));
+                                    ds_act,
+                                    mc_act,
+                                    a_sender,
+                                    a_receiver,
+                                    bb * nb_m + mb,  // the shard's row block (batch-major rows)
+                                    kb,
+                                    get_write_ptr(cb_act_tiles));
                             }
                             dataflow_kernel_lib::async_read_barrier_with_trid(noc, ds_seq % ds_b_ahead + 1);
                             if constexpr (ds_reader_act) {

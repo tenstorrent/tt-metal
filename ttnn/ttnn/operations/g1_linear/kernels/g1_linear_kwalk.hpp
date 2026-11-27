@@ -38,7 +38,10 @@
 // Dynamic throttle: the firmware flag is read once per subblock pass (stock reads it per call); a
 // throttled pass runs the stock throttled call and the custom state is re-armed on the way back.
 // Address modifiers used: ADDR_MOD_3, ADDR_MOD_6, ADDR_MOD_7 (math thread), re-armed by the init.
-// Contract: full 32x32 tiles, no transpose, 1 <= sb_h * sb_w <= DEST half, sb_w >= sb_h or sb_w == 1 (a
+// transpose_in1 (Refinement 1, transpose_b): the in1 unpack transpose + the transposed face walk are set by
+// matmul_block_init / llk_math_matmul_init (ADDR_MOD_0..2 / 4 and the haloize bit); the replayed MVMUL sequence and the
+// last MVMUL's address modifiers here are the same for both (face 3 stays face 3), so the walk is unchanged.
+// Contract: full 32x32 tiles, in0 untransposed, 1 <= sb_h * sb_w <= DEST half, sb_w >= sb_h or sb_w == 1 (a
 // multi-column column walk, sb_h > sb_w > 1 -- 16-bit DEST only -- is not expressed: the caller keeps the helper).
 
 #include <cstdint>
@@ -94,11 +97,11 @@ ALWI void set_addrmods() {
 
 static bool pass_throttled = false;
 
-template <uint32_t rt, uint32_t ct>
+template <uint32_t rt, uint32_t ct, bool transpose_in1 = false>
 ALWI void pass_begin(uint32_t in0_cb, uint32_t in1_cb) {
     const bool thr = (*throttle_ptr % 2) != 0;
     if (!thr && throttled_mop_status != 0) {  // back from a throttled pass: stock MOP/replay + ours
-        llk_math_matmul_init<MATH_FIDELITY, MM_THROTTLE>(in0_cb, in1_cb, 0, ct, rt);
+        llk_math_matmul_init<MATH_FIDELITY, MM_THROTTLE>(in0_cb, in1_cb, transpose_in1 ? 1 : 0, ct, rt);
         throttled_mop_status = 0;
         set_addrmods();
     }
@@ -108,11 +111,11 @@ ALWI void pass_begin(uint32_t in0_cb, uint32_t in1_cb) {
     }
 }
 
-template <uint32_t rt, uint32_t ct>
+template <uint32_t rt, uint32_t ct, bool transpose_in1 = false>
 ALWI void math_call(uint32_t in0_cb, uint32_t in1_cb) {
     using W = Walk<rt, ct>;
     if (pass_throttled) {
-        matmul_block_math_dynamic_throttle(in0_cb, in1_cb, 0, 0, ct, rt);
+        matmul_block_math_dynamic_throttle(in0_cb, in1_cb, 0, transpose_in1 ? 1 : 0, ct, rt);
         return;
     }
     constexpr uint32_t clr_tile = W::reuse_a ? p_setrwc::CLR_A : p_setrwc::CLR_B;  // streamed operand
@@ -184,6 +187,7 @@ template <
     uint32_t num_k_blocks,
     uint32_t last_block_k,
     bool stream_out = false,
+    bool transpose_in1 = false,
     typename In0SourceFn = DefaultIn0,
     typename PostKBlockFn = NoPostKBlock>
 ALWI void matmul_accumulate_interm(
@@ -204,7 +208,7 @@ ALWI void matmul_accumulate_interm(
 
     reconfig_data_format(in1_cb, in0_cb);  // SrcA = in1, SrcB = in0
     PACK((pack_reconfig_data_format(partials_cb)));
-    matmul_block_init(in0_cb, in1_cb, /*transpose=*/0, sb_w, sb_h, block_k);
+    matmul_block_init(in0_cb, in1_cb, /*transpose=*/transpose_in1 ? 1 : 0, sb_w, sb_h, block_k);
     MATH((set_addrmods()));
     PACK((llk_pack_reconfig_l1_acc(0)));
     cb_reserve_back(partials_cb, block_tiles);
@@ -223,13 +227,13 @@ ALWI void matmul_accumulate_interm(
         for (uint32_t m = 0; m < in0_num_subblocks; ++m) {
             for (uint32_t n = 0; n < in1_num_subblocks; ++n) {
                 tile_regs_acquire();
-                MATH((pass_begin<sb_h, sb_w>(in0_cb, in1_cb)));
+                MATH((pass_begin<sb_h, sb_w, transpose_in1>(in0_cb, in1_cb)));
                 uint32_t in0_index = m * sb_h * a_stride;
                 uint32_t in1_index = n * sb_w;
                 for (uint32_t k = 0; k < inner; ++k) {
 #ifndef SKIP_COMPUTE
                     UNPACK((llk_unpack_AB_matmul(a_cb, in1_cb, in0_index, in1_index, sb_w, sb_h, block_k)));
-                    MATH((math_call<sb_h, sb_w>(in0_cb, in1_cb)));
+                    MATH((math_call<sb_h, sb_w, transpose_in1>(in0_cb, in1_cb)));
 #endif
                     in0_index++;
                     in1_index += block_n;
@@ -263,7 +267,7 @@ ALWI void matmul_accumulate_interm(
                         reconfig_data_format_srca(partials_cb, in1_cb);
                         PACK((pack_reconfig_data_format(partials_cb)));
                         PACK((llk_pack_reconfig_l1_acc(1)));
-                        matmul_block_init(in0_cb, in1_cb, /*transpose=*/0, sb_w, sb_h, block_k);
+                        matmul_block_init(in0_cb, in1_cb, /*transpose=*/transpose_in1 ? 1 : 0, sb_w, sb_h, block_k);
                         MATH((set_addrmods()));
                     }
                 }

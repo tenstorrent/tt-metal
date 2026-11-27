@@ -36,6 +36,18 @@
 // (sb_h > sb_w > 1, 16-bit DEST only), operand residency, and the bias-free walks the host leaves on
 // LastBlockTarget::Out (NONE_RAW_WALK gate: data-movement-bound splits).
 //
+// Transposes (Refinement 1; op_design.md, Transposes). The readers / injectors deliver both operands in logical
+// (transposed) TILE order (operand_pages.hpp); the in-tile transposes happen here:
+//  - transpose_b (GM_TRANSPOSE_B): the matmul's in1 unpack transpose -- matmul_block<transpose = true> and the same
+//    flag through the raw K-walk's inits (kw::matmul_accumulate_interm<..., transpose_in1>).
+//  - transpose_a (GM_TRANSPOSE_A): block op transpose_act_kblock, the helper's PreKBlockFn: per K-block, every tile of
+//    cb_act_tiles is transposed through DEST into cb_act_transposed (Float16_b / Float32: never bfp, so no
+//    re-quantization), and in0 is BOUND to cb_act_transposed. InitMode::ShortAfterPreKBlock makes the helper restore
+//    the matmul state after it. RAW-LLK (transpose_init / transpose_block + pack_tile): no kernel_lib helper or
+//    eltwise_chain element transposes a tile (matmul_block's flag transposes in1 only) -- op_design.md, "helpers
+//    considered and rejected". The raw K-walk has no PreKBlockFn hook, so kwalk_expressible is false under
+//    transpose_a (the helper walk carries the bias and bias-free cells), and act_resident is disabled by the host.
+//
 // Operand residency (Refinement 8, R1 / R1a one-K-block walks). `weight_resident`: the core's single B
 // block (its whole column range) is pushed once and reused by every M-block of the walk -- matmul_block's
 // in1 policy WaitAndRetainOnLastBlock (wait, never pop with one K-block) -- and popped here after the
@@ -44,10 +56,15 @@
 // caller under this policy.
 
 #include <cstdint>
+#include <type_traits>
 #include "api/compute/matmul.h"
 #include "api/compute/pack.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/compute_kernel_api.h"
+#include "api/compute/transpose.h"
+#include "api/compute/reconfig_data_format.h"
+#include "ttnn/cpp/ttnn/kernel_lib/dest_helpers.hpp"
+#include "ttnn/ttnn/operations/g1_linear/kernels/operand_pages.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/matmul_block_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/bias_add_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
@@ -88,6 +105,17 @@ constexpr bool act_resident = get_compile_time_arg_val(18) != 0;     // A fronte
 static_assert(!(weight_resident || act_resident) || (num_k_blocks == 1 && block_batches == 1));
 static_assert(!(weight_resident && act_resident));
 
+// Transposes (host GM_TRANSPOSE_A / GM_TRANSPOSE_B; operand_pages.hpp). cb_act_transposed: one K-block, compute only.
+#ifndef GM_CB_ACT_TRANSPOSED
+#define GM_CB_ACT_TRANSPOSED 8
+#endif
+constexpr bool transpose_a = gm_pg::transpose_a;
+constexpr bool transpose_b = gm_pg::transpose_b;
+constexpr uint32_t cb_act_transposed = GM_CB_ACT_TRANSPOSED;
+// The matmul's in0: the transposed K-block under transpose_a, else the delivered one.
+constexpr uint32_t cb_in0 = transpose_a ? cb_act_transposed : cb_act_tiles;
+static_assert(!(transpose_a && act_resident), "the transposed CB holds one K-block: no A residency");
+
 // The activation enum (host ACTIVATIONS, op_design.md Epilogue table).
 constexpr uint32_t ACT_NONE = 0, ACT_RELU = 1;
 static_assert(
@@ -112,7 +140,7 @@ constexpr uint32_t cb_interm = (has_bias || num_k_blocks > 1) ? cb_partials : cb
 // written for sb_h x sb_w subblocks with a row walk (sb_w >= sb_h) or a one-column walk (sb_w == 1) over a whole
 // block, with both operands waited / popped per K-block. Carve-outs (helper): a multi-column column walk
 // (sb_h > sb_w > 1, 16-bit DEST only), and operand residency (WaitAndRetainOnLastBlock).
-constexpr bool kwalk_expressible = (sb_w >= sb_h || sb_w == 1) && !act_resident && !weight_resident &&
+constexpr bool kwalk_expressible = (sb_w >= sb_h || sb_w == 1) && !act_resident && !weight_resident && !transpose_a &&
                                    block_m_tiles == in0_num_subblocks * sb_h &&
                                    block_n_tiles == in1_num_subblocks * sb_w;
 // Refinement 11 (host NONE_RAW_WALK -> GM_NONE_RAW_WALK): a bias-free multi-K-block walk takes the raw K-walk
@@ -132,6 +160,38 @@ static_assert(!gm_ks::compact_a || (has_bias && kwalk_expressible), "GM_COMPACT_
 // (the host's k_head_ramp only compacts 1 x sb_w walks).
 static_assert(!gm_ks::compact_a || sb_h == 1, "GM_COMPACT_A needs 1 x sb_w subblocks");
 
+// transpose_act_kblock (op_design.md, Block Operation Realization 2): the K-block's block_m x block_k A tiles,
+// cb_act_tiles -> cb_act_transposed, each tile transposed in DEST (DEST_AUTO_LIMIT tiles per acquire), same slot
+// order (row-major m x k). The packer's L1 accumulation is off for these packs; the helper re-arms its own state.
+struct TransposeActKBlock {
+    ALWI void operator()(uint32_t /*block*/, uint32_t /*num_k_blocks*/, bool /*last*/) const {
+        constexpr uint32_t n = block_m_tiles * block_k_tiles;
+        constexpr uint32_t chunk = ckl::DEST_AUTO_LIMIT;
+        cb_wait_front(cb_act_tiles, n);
+        cb_reserve_back(cb_act_transposed, n);
+        reconfig_data_format_srca(cb_act_tiles);
+        pack_reconfig_data_format(cb_act_transposed);
+        PACK((llk_pack_reconfig_l1_acc(0)));
+        transpose_init(cb_act_tiles);
+        for (uint32_t t = 0; t < n; t += chunk) {
+            const uint32_t c = (n - t) < chunk ? (n - t) : chunk;
+            tile_regs_acquire();
+            transpose_block(cb_act_tiles, t, 0, c);
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t i = 0; i < c; ++i) {
+                pack_tile<true>(i, cb_act_transposed, t + i);
+            }
+            tile_regs_release();
+        }
+        cb_push_back(cb_act_transposed, n);
+        cb_pop_front(cb_act_tiles, n);
+    }
+};
+using PreKBlock = std::conditional_t<transpose_a, TransposeActKBlock, ckl::NoPreKBlock>;
+constexpr auto mm_init_mode =
+    transpose_a ? ckl::matmul_config::InitMode::ShortAfterPreKBlock : ckl::matmul_config::InitMode::Short;
+
 template <ckl::LastBlockTarget target>
 ALWI void run_matmul(
     CircularBuffer& act_buf,
@@ -140,15 +200,15 @@ ALWI void run_matmul(
     CircularBuffer& interm_buf,
     const ckl::MatmulBlockShape& shape) {
     ckl::matmul_block<
-        /*transpose=*/false,
+        /*transpose=*/transpose_b,
         /*packer_l1_acc=*/true,
         target,
         ckl::OutputCBLayout::TileRowMajor,
-        ckl::matmul_config::InitMode::Short,
+        mm_init_mode,
         act_resident ? ckl::InputPolicy::WaitAndRetainOnLastBlock : ckl::InputPolicy::WaitAndPopPerKBlock,
         weight_resident ? ckl::InputPolicy::WaitAndRetainOnLastBlock : ckl::InputPolicy::WaitAndPopPerKBlock,
         ckl::NoPostCompute,
-        ckl::NoPreKBlock,
+        PreKBlock,
         ckl::NoPostKBlock,
         /*untilize_block_ct_dim=*/0,
         LastKBlockInnerDim>(
@@ -158,7 +218,7 @@ ALWI void run_matmul(
         interm_buf,
         shape,
         ckl::NoPostCompute{},
-        ckl::NoPreKBlock{},
+        PreKBlock{},
         /*in1_per_core_w=*/block_n_tiles,
         /*out_row_width=*/block_n_tiles,
         ckl::NoPostKBlock{},
@@ -188,9 +248,9 @@ void kernel_main() {
     [[maybe_unused]] const uint32_t nb_n = act_resident ? get_arg_val<uint32_t>(1) : 1;
 
     // matmul maps in0 -> SrcB, in1 -> SrcA: Reverse is mandatory.
-    compute_kernel_hw_startup<SrcOrder::Reverse>(cb_act_tiles, cb_weight_tiles, cb_output_tiles);
+    compute_kernel_hw_startup<SrcOrder::Reverse>(cb_in0, cb_weight_tiles, cb_output_tiles);
 
-    CircularBuffer act_buf(cb_act_tiles), weight_buf(cb_weight_tiles), out_buf(cb_output_tiles), interm_buf(cb_interm);
+    CircularBuffer act_buf(cb_in0), weight_buf(cb_weight_tiles), out_buf(cb_output_tiles), interm_buf(cb_interm);
 
     if constexpr (none_raw_walk) {
         for (uint32_t block_idx = 0; block_idx < num_blocks; ++block_idx) {
@@ -204,7 +264,8 @@ void kernel_main() {
                 block_k_tiles,
                 num_k_blocks,
                 last_block_k_tiles,
-                /*stream_out=*/true>(cb_act_tiles, cb_weight_tiles, cb_partials, cb_output_tiles);
+                /*stream_out=*/true,
+                transpose_b>(cb_act_tiles, cb_weight_tiles, cb_partials, cb_output_tiles);
         }
     } else if constexpr (!has_bias) {
         const auto shape = ckl::MatmulBlockShape::of(
@@ -240,7 +301,9 @@ void kernel_main() {
                             in1_num_subblocks,
                             block_k_tiles,
                             num_k_blocks,
-                            last_block_k_tiles>(cb_act_tiles, cb_weight_tiles, cb_partials, cb_output_tiles);
+                            last_block_k_tiles,
+                            /*stream_out=*/false,
+                            transpose_b>(cb_act_tiles, cb_weight_tiles, cb_partials, cb_output_tiles);
                     }
                 }
                 // The walk leaves packer L1 accumulation on after a multi-K-block walk; the

@@ -48,6 +48,7 @@ CB_BIAS_ROW = 2  # bias N-block row, reader -> compute, one per block
 # the injector reads its next turn there, then multicasts it into the line's ring slot.
 CB_ACT_STAGE = 6  # A row line, writer
 CB_WEIGHT_STAGE = 7  # B column line, reader
+CB_ACT_TRANSPOSED = 8  # transpose_a: the in-tile-transposed A K-block, compute -> compute (transpose_act_kblock)
 CB_OUTPUT_TILES = 16  # output row groups, compute -> writer
 CB_OUTPUT_SHARD = 17  # R4: the output's own L1 shard (zero-copy), compute -> writer (wait/pop only)
 CB_PARTIALS = 24  # K-accumulator (packer L1 acc), compute -> compute; num_k_blocks > 1 or has_bias
@@ -424,6 +425,15 @@ class Geometry:
     # of a bank are contiguous: the bank-local stream can read bank runs), else 0.
     b_banks: int = 0
     bank_home: tuple = ()  # per DRAM bank: its optimal NoC0 reader (x, y) (bank-local placement)
+    # Refinement 1 (op_design.md, Transposes): A stored (..., K, M) / B stored (..., N, K); the kernels read them in
+    # transposed tile order (operand_pages.hpp). img_m_tiles: the per-image M tiles (a transposed A's page pitch).
+    transpose_a: bool = False
+    transpose_b: bool = False
+    img_m_tiles: int = 1
+    # cb_act_transposed's page (transpose_a): Float16_b for bf16 / bf8b A, Float32 for fp32 A (never bfp: an in-tile
+    # transpose of a block-float tile would re-quantize); 0 bytes without transpose_a (the L1 solve's term vanishes).
+    at_tile_bytes: int = 0
+    at_dtype: object = None
 
 
 @dataclass(frozen=True)
@@ -485,13 +495,15 @@ _FIDELITY_PHASES = {
 }
 
 
-def _geometry(a, b, out, fp32_dest_acc_en, bias=None, math_fidelity=None):
+def _geometry(a, b, out, fp32_dest_acc_en, bias=None, math_fidelity=None, transpose_a=False, transpose_b=False):
+    """Logical (transposes applied) tile geometry: A' is (..., M, K), B' is (..., K, N)."""
     a_shape = list(a.shape)
     b_shape = list(b.shape)
     lead = a_shape[:-2]
-    img_m_tiles = _cdiv(a_shape[-2], TILE)
-    tensor_k_tiles = _cdiv(a_shape[-1], TILE)
-    tensor_n_tiles = _cdiv(b_shape[-1], TILE)
+    m_dim, k_dim = (a_shape[-1], a_shape[-2]) if transpose_a else (a_shape[-2], a_shape[-1])
+    img_m_tiles = _cdiv(m_dim, TILE)
+    tensor_k_tiles = _cdiv(k_dim, TILE)
+    tensor_n_tiles = _cdiv(b_shape[-2] if transpose_b else b_shape[-1], TILE)
     out_n_tiles = _cdiv(list(out.shape)[-1], TILE)
     lead_prod = 1
     for d in lead:
@@ -507,6 +519,7 @@ def _geometry(a, b, out, fp32_dest_acc_en, bias=None, math_fidelity=None):
         tensor_m_tiles = lead_prod * img_m_tiles
         weight_batch_stride = 0
     p_dtype = ttnn.float32 if fp32_dest_acc_en else ttnn.bfloat16
+    at_dtype = (ttnn.float32 if a.dtype == ttnn.float32 else ttnn.bfloat16) if transpose_a else None
     return Geometry(
         tensor_batches=tensor_batches,
         tensor_m_tiles=tensor_m_tiles,
@@ -529,6 +542,11 @@ def _geometry(a, b, out, fp32_dest_acc_en, bias=None, math_fidelity=None):
         fidelity_phases=_FIDELITY_PHASES.get(math_fidelity, 4),
         b_banks=_bank_run_banks(b),
         bank_home=_bank_homes(b),
+        transpose_a=bool(transpose_a),
+        transpose_b=bool(transpose_b),
+        img_m_tiles=img_m_tiles,
+        at_tile_bytes=ttnn.tile_size(at_dtype) if transpose_a else 0,
+        at_dtype=at_dtype,
     )
 
 
@@ -603,8 +621,15 @@ def grid_candidates(geom: Geometry, gx: int, gy: int):
 
 
 def bank_eligible(geom: Geometry):
-    """ACT_STREAM_BANK_LOCAL: single (shared) B, interleaved in DRAM with contiguous bank runs."""
-    return ACT_STREAM_BANK_LOCAL and geom.b_banks > 0 and geom.tensor_batches == 1 and geom.weight_batch_stride == 0
+    """ACT_STREAM_BANK_LOCAL: single (shared), untransposed B, interleaved in DRAM with contiguous bank runs (a stored
+    (N, K) B has no same-bank runs along a K row: op_design.md, Mechanism caps)."""
+    return (
+        ACT_STREAM_BANK_LOCAL
+        and not geom.transpose_b
+        and geom.b_banks > 0
+        and geom.tensor_batches == 1
+        and geom.weight_batch_stride == 0
+    )
 
 
 def bank_classes(geom: Geometry):
@@ -750,7 +775,7 @@ def uses_act_stream(geom: Geometry, grid: GridChoice, blk: "Blocking"):
     )
 
 
-def k_head_ramp(blk: "Blocking", mode: int, has_bias: bool, split: bool = False):
+def k_head_ramp(blk: "Blocking", mode: int, has_bias: bool, split: bool = False, transpose_a: bool = False):
     """Perf 2 head ramp (kernels/g1_linear_kschedule.hpp) -> (ramp, compact_a) for an R1-descriptor walk.
 
     The ramp is the K-walk's delivery schedule wherever it can be expressed. Carve-outs (inexpressible, not
@@ -762,9 +787,10 @@ def k_head_ramp(blk: "Blocking", mode: int, has_bias: bool, split: bool = False)
         cannot be compacted and a short head delivery still multicasts a full A slot (the ramp's mechanism is
         gone: measured flat to +2.3%). Not under the split lines (`split`, Refinement 16): there the A slot goes out on
         its own RISC and the ramp's short head is what lets the first round land early (R1A_SPLIT_RAMP).
-    compact_a: A laid out with the delivery's row stride -- the raw K-walk only (bias, 1 x sb_w subblocks).
+    compact_a: A laid out with the delivery's row stride -- the raw K-walk only (bias, 1 x sb_w subblocks; not under
+    transpose_a, whose walk is the helper's: the raw walk has no transpose_act_kblock hook).
     """
-    raw_walk = has_bias and blk.sb_h == 1 and not (blk.weight_resident or blk.act_resident)
+    raw_walk = has_bias and blk.sb_h == 1 and not (blk.weight_resident or blk.act_resident) and not transpose_a
     if mode == 2 or blk.weight_resident or blk.act_resident or blk.num_k_blocks <= 1:
         return False, False
     if mode == 1 and not raw_walk and not (split and R1A_SPLIT_RAMP):
@@ -772,9 +798,9 @@ def k_head_ramp(blk: "Blocking", mode: int, has_bias: bool, split: bool = False)
     return True, raw_walk
 
 
-def _attach_k_head_ramp(readers, compute, blk, mode, has_bias, writer=None):
+def _attach_k_head_ramp(readers, compute, blk, mode, has_bias, writer=None, transpose_a=False):
     """`writer`: the split lines' A-line writer (it walks the same deliveries), else None."""
-    ramp, compact_a = k_head_ramp(blk, mode, has_bias, split=writer is not None)
+    ramp, compact_a = k_head_ramp(blk, mode, has_bias, split=writer is not None, transpose_a=transpose_a)
     if not ramp:
         return
     defs = [("GM_K_RAMP", "1"), ("GM_COMPACT_A", "1" if compact_a else "0")]
@@ -818,7 +844,7 @@ def r1a_prefetch(geom: Geometry, grid: GridChoice, blk: "Blocking"):
         and blk.num_k_blocks > 1
         and blk.block_batches == 1
         and not (blk.weight_resident or blk.act_resident)
-        and not k_head_ramp(blk, mode, geom.has_bias)[0]
+        and not k_head_ramp(blk, mode, geom.has_bias, transpose_a=geom.transpose_a)[0]
         and blk.depth_act == blk.depth_weight >= R1A_PREFETCH_DEPTH  # one ring depth addresses both
     )
 
@@ -1111,6 +1137,7 @@ def _footprint(geom, bm, bn, bk, partials, out_in_place=False, depth_weight=None
     partials = partials or geom.has_bias
     return (
         (depth_act * bm * bk * geom.a_tile_bytes if act_cb else 0)
+        + bm * bk * geom.at_tile_bytes  # cb_act_transposed (transpose_a): one K-block, else 0
         + depth_weight * bk * bn * geom.b_tile_bytes
         + (bm * bn * geom.p_tile_bytes if partials else 0)
         + (0 if out_in_place else DEPTH_OUT * sb_h * bn * geom.o_tile_bytes)
@@ -1122,7 +1149,7 @@ def _block_k_max(geom, bm, bn, budget, depths=None):
     """Largest block_k with F(bm, bn, block_k, partials=True) <= budget (F is affine in block_k)."""
     da, dw = depths or (DEPTH_ACT, DEPTH_WEIGHT)
     fixed = _footprint(geom, bm, bn, 0, partials=True)
-    per_k = da * bm * geom.a_tile_bytes + dw * bn * geom.b_tile_bytes
+    per_k = da * bm * geom.a_tile_bytes + bm * geom.at_tile_bytes + dw * bn * geom.b_tile_bytes
     if budget < fixed:
         return 0
     return (budget - fixed) // per_k
@@ -1155,6 +1182,8 @@ def _resident_split(geom: Geometry, grid: GridChoice):
     if RESIDENT_SPLIT_BLOCKS <= 1 or grid.core_batches != 1:
         return None
     if cm * geom.a_tile_bytes <= cn * geom.b_tile_bytes:
+        if geom.transpose_a:
+            return None  # no A residency: cb_act_transposed holds one K-block (the resident in0 would be untransposed)
         bn = min(cn, _round_up(_cdiv(cn, RESIDENT_SPLIT_BLOCKS), grid.q_n))
         if bn < cn:
             return replace(_make_blocking(geom, 1, cm, bn, tk), act_resident=True)
@@ -1215,7 +1244,11 @@ def choose_blocking(geom: Geometry, grid: GridChoice, budget: int) -> Blocking:
     # MIN_K_BLOCKS: an R1a walk without the head ramp (the ramp already shortens the fill on the raw walk:
     # 384x1536x1024 bias +5% re-split under it).
     mode = operand_mode(geom, grid, blk)
-    if 1 < blk.num_k_blocks < MIN_K_BLOCKS and mode == 1 and not k_head_ramp(blk, mode, geom.has_bias)[0]:
+    if (
+        1 < blk.num_k_blocks < MIN_K_BLOCKS
+        and mode == 1
+        and not k_head_ramp(blk, mode, geom.has_bias, transpose_a=geom.transpose_a)[0]
+    ):
         bk, nkb, last = _k_split(geom.tensor_k_tiles, max(BLOCK_K_FLOOR, _cdiv(geom.tensor_k_tiles, MIN_K_BLOCKS)))
         finer = replace(blk, block_k_tiles=bk, num_k_blocks=nkb, last_block_k_tiles=last)
         if bk < blk.block_k_tiles and operand_mode(geom, grid, finer) == 1:
@@ -1371,10 +1404,10 @@ def l1_cb_budget(device, op_tensors):
     return room - L1_RESERVE_BYTES
 
 
-def plan(a, b, out, fp32_dest_acc_en, device, bias=None, math_fidelity=None):
+def plan(a, b, out, fp32_dest_acc_en, device, bias=None, math_fidelity=None, transpose_a=False, transpose_b=False):
     """The full blocking decision (geometry, grid, blocking). Exposed for tests / perf tooling.
     `math_fidelity` feeds the split cost model (None = HiFi4, the op's default)."""
-    geom = _geometry(a, b, out, fp32_dest_acc_en, bias, math_fidelity)
+    geom = _geometry(a, b, out, fp32_dest_acc_en, bias, math_fidelity, transpose_a, transpose_b)
     grid_size = device.compute_with_storage_grid_size()
     gx, gy = grid_size.x, grid_size.y
     budget = l1_cb_budget(device, [t for t in (a, b, out, bias) if t is not None])
@@ -1497,8 +1530,30 @@ def _compute_ct(cb_out, blk, activation):
     ]
 
 
+def transpose_defines(geom: Geometry):
+    """Refinement 1: the transposes' kernel defines (operand_pages.hpp; none when untransposed, so an untransposed
+    plan compiles exactly the Phase 0 kernels)."""
+    defs = []
+    if geom.transpose_a:
+        defs += [("GM_TRANSPOSE_A", "1"), ("GM_A_IMG_M_TILES", str(geom.img_m_tiles))]
+        defs += [("GM_CB_ACT_TRANSPOSED", str(CB_ACT_TRANSPOSED))]
+    if geom.transpose_b:
+        defs += [("GM_TRANSPOSE_B", "1")]
+    return defs
+
+
 def create_program_descriptor(
-    a, b, out, compute_config, *, bias=None, activation="none", placement="interleaved", out_own_spec=True
+    a,
+    b,
+    out,
+    compute_config,
+    *,
+    bias=None,
+    activation="none",
+    placement="interleaved",
+    out_own_spec=True,
+    transpose_a=False,
+    transpose_b=False,
 ):
     """Regime selection: R4 for placement dram_sharded, else the R1 family (R1 / R1a / R1b / R1b-bank / R1d /
     R1e, select_regime in op_design.md). `out_own_spec`: the dram_sharded output carries the op's own shard spec
@@ -1516,6 +1571,8 @@ def create_program_descriptor(
         device,
         bias=bias,
         math_fidelity=compute_config.math_fidelity,
+        transpose_a=transpose_a,
+        transpose_b=transpose_b,
     )
     cores, core_ranges = _logical_cores(grid, gx)
     out_row_tiles = geom.out_n_tiles  # tiles per output tile row
@@ -1553,6 +1610,17 @@ def create_program_descriptor(
     if row is not None:
         # One N-block row of the bias, refreshed once per block.
         cbs.append(_cb(CB_BIAS_ROW, row.dtype, geom.row_tile_bytes, blk.block_n_tiles, core_ranges))
+    if geom.transpose_a:
+        # transpose_act_kblock's output: one K-block (written and read by compute within the K-block).
+        cbs.append(
+            _cb(
+                CB_ACT_TRANSPOSED,
+                geom.at_dtype,
+                geom.at_tile_bytes,
+                blk.block_m_tiles * blk.block_k_tiles,
+                core_ranges,
+            )
+        )
 
     # Absent bias: B stands in for the accessor CT args (never dereferenced).
     row_t = row if row is not None else b
@@ -1737,7 +1805,7 @@ def create_program_descriptor(
                 ("GM_OUT_STRIDE", str(out_stride)),
             ]
         writer.defines = list(writer.defines) + [("GM_OUT_STRIDE", str(out_stride))]
-    _attach_k_head_ramp(readers, compute, blk, mode, geom.has_bias, writer if split else None)
+    _attach_k_head_ramp(readers, compute, blk, mode, geom.has_bias, writer if split else None, geom.transpose_a)
     walk, *streams = split_cost_terms(geom, grid, blk)
     # The raw bias-free walk has no activation slot (op_design.md, Epilogue): activation none only.
     if NONE_RAW_WALK and not geom.has_bias and activation == "none" and walk >= NONE_RAW_WALK_MIN_RATIO * max(streams):
@@ -1747,6 +1815,7 @@ def create_program_descriptor(
         for k in readers:
             k.defines = list(k.defines) + defs
     for k in (*readers, writer, compute):
+        k.defines = list(k.defines) + transpose_defines(geom)
         k.defines = list(k.defines) + [
             ((d + ":1").split(":")[0], (d + ":1").split(":")[1]) for d in ABLATE_DEFINES.split("+") if d
         ]
@@ -2221,6 +2290,10 @@ def create_dram_sharded_program_descriptor(a, b, out, compute_config, bias=None,
     blk = replace(blk, depth_weight=ds_weight_depth(geom, topo, blk, budget, out_in_place))
     b_ahead = max(1, min(DS_B_AHEAD, blk.depth_weight))
     out_block_n_tiles = blk.block_n_tiles
+    # Refinement 1 (batched weight): the walk runs nb_b = tensor_batches batches of nb_m row blocks each (a batched
+    # geometry's tensor_m_tiles is one image's rows, so a row block never straddles two batches' B); 1 batch of all
+    # the (folded) rows for a shared B.
+    nb_b = geom.tensor_batches
     nb_m = geom.tensor_m_tiles // blk.block_m_tiles
     k_blocks_per_round = blk.num_k_blocks // topo.num_shards
 
@@ -2308,7 +2381,7 @@ def create_dram_sharded_program_descriptor(a, b, out, compute_config, bias=None,
     def reader_args(w):
         # w = None: a non-worker core of the broadcast (no B columns; it reads only nb_m and a_addr).
         col0, cols_valid = worker_cols(w) if w is not None else (0, 0)
-        region = [0, 1, 0, geom.tensor_m_tiles, col0, cols_valid, 1, nb_m, 1]
+        region = [0, nb_b, 0, geom.tensor_m_tiles, col0, cols_valid, nb_b, nb_m, 1]
         return [
             a_addr,
             b_addr,
@@ -2316,7 +2389,7 @@ def create_dram_sharded_program_descriptor(a, b, out, compute_config, bias=None,
             geom.tensor_m_tiles,
             geom.tensor_k_tiles,
             geom.tensor_n_tiles,
-            0,
+            geom.weight_batch_stride,
             row_addr,
         ]
 
@@ -2326,13 +2399,13 @@ def create_dram_sharded_program_descriptor(a, b, out, compute_config, bias=None,
     for w, core in enumerate(topo.workers):
         worker_rt[core.x][core.y] = reader_args(w)
         col0, cols_valid = worker_cols(w)
-        out_region = [0, 1, 0, geom.tensor_m_tiles, col0, cols_valid, 1, nb_m, 1]
+        out_region = [0, nb_b, 0, geom.tensor_m_tiles, col0, cols_valid, nb_b, nb_m, 1]
         writer_rt[core.x][core.y] = [out_addr, *out_region, geom.tensor_m_tiles, geom.out_n_tiles, *a_rt]
-        compute_rt[core.x][core.y] = [nb_m]
+        compute_rt[core.x][core.y] = [nb_b * nb_m]
     for x, y in others:
         other_rt[x][y] = reader_args(None)
-        # A non-worker writer reads only nb_m (index 8) and the A shard address.
-        other_writer_rt[x][y] = [0, 0, 1, 0, 0, 0, 0, 1, nb_m, 1, 0, 0, *a_rt]
+        # A non-worker writer reads only nb_b, nb_m (indices 7, 8) and the A shard address.
+        other_writer_rt[x][y] = [0, 0, 1, 0, 0, 0, 0, nb_b, nb_m, 1, 0, 0, *a_rt]
 
     def reader(ranges, rt, worker):
         return ttnn.KernelDescriptor(

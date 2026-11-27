@@ -157,3 +157,48 @@ def test_dram_sharded_regime(device, m, k, n, cores):
     # One or more workers per used bank (the cores_per_bank split), every K shard a round.
     assert len(topo.workers) >= len(topo.primaries) == -(-(-(-n // TILE)) // topo.bank_n_tiles)
     assert blk.num_k_blocks % topo.num_shards == 0
+
+
+# ---------------------------------------------------------------------------
+# Refinement 1: transposes on every interleaved regime (op_design.md, Transposes)
+# ---------------------------------------------------------------------------
+
+
+def _plan_t(device, a_shape, b_shape, transpose, *, b_dtype=BF16, a_mem=ttnn.DRAM_MEMORY_CONFIG, fidelity=None):
+    """The planner on STORED shapes with transpose "a" / "b" (logical geometry, transposed page maps)."""
+    ta, tb = "a" in transpose, "b" in transpose
+    a = _dev(torch.randn(a_shape), device, BF16, a_mem)
+    b = _dev(torch.randn(b_shape), device, b_dtype)
+    m = a_shape[-1] if ta else a_shape[-2]
+    n = b_shape[-2] if tb else b_shape[-1]
+    out_shape = list(a_shape)[:-2] + [m, n]
+    out = ttnn.allocate_tensor_on_device(ttnn.Shape(out_shape), BF16, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG)
+    geom, grid, blk, _ = plan(
+        a, b, out, True, device, math_fidelity=fidelity or ttnn.MathFidelity.HiFi4, transpose_a=ta, transpose_b=tb
+    )
+    return select_regime("interleaved", geom, grid, blk), grid.grid_b * grid.grid_m * grid.grid_n, geom, blk
+
+
+@pytest.mark.parametrize(
+    "a_shape,b_shape,transpose,a_buf,b_dtype,fidelity,want",
+    [
+        # transpose_a keeps every regime (A is read through its page map either way), incl. the bank-local split.
+        pytest.param((1, 1024, 1024), (1024, 1024), "a", "dram", BF16, None, {"R1a", "R1a-split"}, id="ta_2d_mcast"),
+        pytest.param((1, 1536, 128), (1536, 1024), "a", "l1", BFP4, "lofi", {"R1b-bank"}, id="ta_prefill128_bank"),
+        pytest.param((1, 256, 4096), (256, 128), "a", "dram", BF16, None, {"R1e"}, id="ta_tall_narrow"),
+        # transpose_b: no bank runs (stored (N, K)), so the 1-D A broadcast is the flat one.
+        pytest.param((1, 1024, 1024), (1024, 1024), "b", "dram", BF16, None, {"R1a", "R1a-split"}, id="tb_2d_mcast"),
+        pytest.param((1, 1, 32, 1024), (2048, 1024), "b", "dram", BFP4, "lofi", {"R1b"}, id="tb_decode32_flat"),
+        pytest.param((1, 256), (6144, 256), "b", "dram", BF16, None, {"R1b"}, id="tb_flux_guidance_flat"),
+        pytest.param((1, 4096, 256), (128, 256), "b", "dram", BF16, None, {"R1e"}, id="tb_tall_narrow"),
+    ],
+)
+def test_transpose_regime(device, a_shape, b_shape, transpose, a_buf, b_dtype, fidelity, want):
+    _need_grid(device)
+    a_mem = ttnn.L1_MEMORY_CONFIG if a_buf == "l1" else ttnn.DRAM_MEMORY_CONFIG
+    fid = ttnn.MathFidelity.LoFi if fidelity == "lofi" else None
+    regime, cores, geom, blk = _plan_t(device, a_shape, b_shape, transpose, b_dtype=b_dtype, a_mem=a_mem, fidelity=fid)
+    assert regime in want, f"{transpose}: {a_shape} x {b_shape}: planned {regime}, want {want}"
+    assert cores >= _num_cores(device) // 2, f"{regime} on {cores} cores"
+    if "a" in transpose:
+        assert not blk.act_resident and geom.at_tile_bytes == ttnn.tile_size(BF16)

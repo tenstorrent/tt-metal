@@ -55,6 +55,7 @@
 #include "ttnn/ttnn/operations/g1_linear/kernels/out_row.hpp"
 #include "ttnn/ttnn/operations/g1_linear/kernels/line_stream.hpp"
 #include "ttnn/ttnn/operations/g1_linear/kernels/g1_linear_kschedule.hpp"
+#include "ttnn/ttnn/operations/g1_linear/kernels/operand_pages.hpp"
 #include "g1_linear_rx_split.hpp"
 #include <type_traits>
 
@@ -192,15 +193,17 @@ void kernel_main() {
     constexpr uint32_t act_block_tiles = block_m_tiles * block_k_tiles;
     [[maybe_unused]] constexpr uint32_t act_block_bytes = act_block_tiles * a_tile_bytes;
     [[maybe_unused]] uint32_t act_seq = 0;  // R1b: A K-blocks pushed so far (the write pointer's ring slot)
+    // A's page map (operand_pages.hpp): K tiles of a logical row are a_kp pages apart (1 untransposed).
+    constexpr uint32_t a_kp = gm_pg::a_k_pitch;
     // R1b: A K-block j of the block rows starting at `blk_r0` (`blk_rows` valid) into the ring slot at `l1_slot`.
     [[maybe_unused]] auto read_act_kblock = [&](uint32_t l1_slot, uint32_t blk_r0, uint32_t blk_rows, uint32_t j) {
         const uint32_t k_valid = (j == num_k_blocks - 1) ? last_block_k_tiles : block_k_tiles;
         for (uint32_t r = 0; r < blk_rows; ++r) {
-            const uint32_t page = (row0 + blk_r0 + r) * tensor_k_tiles + j * block_k_tiles;
+            const uint32_t page = gm_pg::a_row_page(row0 + blk_r0 + r, tensor_k_tiles) + j * block_k_tiles * a_kp;
             uint32_t l1 = l1_slot + r * block_k_tiles * a_tile_bytes;
             for (uint32_t k = 0; k < k_valid; ++k) {
 #ifndef GM_ABLATE_A
-                noc_async_read(a_acc.get_noc_addr(page + k), l1, a_tile_bytes);
+                noc_async_read(a_acc.get_noc_addr(page + k * a_kp), l1, a_tile_bytes);
 #endif
                 l1 += a_tile_bytes;
             }
@@ -230,6 +233,7 @@ void kernel_main() {
     [[maybe_unused]] uint32_t act_pending = act_rounds;
     [[maybe_unused]] uint32_t act_acked = 0;  // rounds below this were acked ahead (an injector's ack after its send)
     [[maybe_unused]] uint32_t cur_turn = 0, cur_left = 0, cur_page = 0, cur_l1 = 0, cur_k = 0, cur_kv = 0;
+    [[maybe_unused]] uint32_t cur_row = 0, cur_k0 = 0;  // GM_TRANSPOSE_A: the cursor's logical row and K-block base
     if constexpr (act_stream && act_injectors > 1) {
         if (a_sender) {
             for (uint32_t r = 0; r < act_injectors && r < act_rounds; ++r) {
@@ -249,13 +253,18 @@ void kernel_main() {
         dataflow_kernel_lib::set_read_trid(noc, turn_trid(cur_turn));
         for (; n && cur_left; --n) {
 #ifndef GM_ABLATE_A
-            noc_async_read(a_acc.get_noc_addr(cur_page + cur_k), cur_l1, a_tile_bytes);
+            noc_async_read(a_acc.get_noc_addr(cur_page + cur_k * a_kp), cur_l1, a_tile_bytes);
 #endif
             cur_l1 += a_tile_bytes;
             --cur_left;
             if (++cur_k == cur_kv) {  // the K-block's next A row (the slot's row stride is block_k)
                 cur_k = 0;
-                cur_page += tensor_k_tiles;
+                if constexpr (gm_pg::transpose_a) {
+                    ++cur_row;
+                    cur_page = gm_pg::a_row_page(cur_row, tensor_k_tiles) + cur_k0 * a_kp;
+                } else {
+                    cur_page += tensor_k_tiles;
+                }
                 cur_l1 += (block_k_tiles - cur_kv) * a_tile_bytes;
             }
         }
@@ -275,7 +284,9 @@ void kernel_main() {
         cur_turn = p;
         cur_kv = (j == num_k_blocks - 1) ? last_block_k_tiles : block_k_tiles;
         cur_left = blk_rows * cur_kv;
-        cur_page = (row0 + blk_r0) * tensor_k_tiles + j * block_k_tiles;
+        cur_row = row0 + blk_r0;
+        cur_k0 = j * block_k_tiles;
+        cur_page = gm_pg::a_row_page(cur_row, tensor_k_tiles) + cur_k0 * a_kp;
         cur_l1 = act_ring_base + (p % act_cb_blocks) * act_block_bytes;
         cur_k = 0;
     };
@@ -295,11 +306,11 @@ void kernel_main() {
         const uint32_t k0 = KS::k0(d) + k_lo;
         const uint32_t a_stride = gm_ks::compact_a ? kv : block_k_tiles;
         for (uint32_t rr = 0; rr < blk_rows; ++rr) {
-            const uint32_t page = (row0 + blk_r0 + rr) * tensor_k_tiles + k0;
+            const uint32_t page = gm_pg::a_row_page(row0 + blk_r0 + rr, tensor_k_tiles) + k0 * a_kp;
             uint32_t dst = l1 + (rr * a_stride + k_lo) * a_tile_bytes;
             for (uint32_t k = 0; k < n; ++k) {
 #ifndef GM_ABLATE_A
-                noc_async_read(a_acc.get_noc_addr(page + k), dst, a_tile_bytes);
+                noc_async_read(a_acc.get_noc_addr(page + k * a_kp), dst, a_tile_bytes);
 #endif
                 dst += a_tile_bytes;
             }
@@ -320,7 +331,8 @@ void kernel_main() {
         act_line ? gm_line::first_turn<a_line_span>(mc_act) : a_line_span,
         act_line ? get_write_ptr(GM_LINE_STAGE_CB) : 0);
     if constexpr (ds_act && !ds_worker) {
-        g1_ds::send_only(ds_blocks, mc_act, a_sender, get_write_ptr(cb_act_tiles), act_cb_blocks, nb_m, num_k_blocks);
+        g1_ds::send_only(
+            ds_blocks, mc_act, a_sender, get_write_ptr(cb_act_tiles), act_cb_blocks, nb_b * nb_m, num_k_blocks);
         return;
     }
 
@@ -340,11 +352,13 @@ void kernel_main() {
             const uint32_t blk_r0 = mb * block_m_tiles;
             const uint32_t blk_rows = block_extent(rows_valid, blk_r0, block_m_tiles);
             if constexpr (ds_act) {
-                // This block row's K-walk of A (R4: nb_b = nb_n = block_batches = 1).
+                // This block row's K-walk of A (R4: nb_n = block_batches = 1; batch-major row blocks under a batched
+                // B).
                 for (uint32_t kb = 0; kb < num_k_blocks; ++kb) {
                     MaybeDeviceZoneScope("wr_ds_round");
                     cb_reserve_back(cb_act_tiles, act_block_tiles);
-                    g1_ds::worker_round(ds_blocks, mc_act, a_sender, a_receiver, mb, kb, get_write_ptr(cb_act_tiles));
+                    g1_ds::worker_round(
+                        ds_blocks, mc_act, a_sender, a_receiver, bb * nb_m + mb, kb, get_write_ptr(cb_act_tiles));
                     cb_push_back(cb_act_tiles, act_block_tiles);
                 }
             }
@@ -438,11 +452,12 @@ void kernel_main() {
                                 const uint32_t k_valid = (j == num_k_blocks - 1) ? last_block_k_tiles : block_k_tiles;
                                 dataflow_kernel_lib::set_read_trid(noc, j % act_ahead + 1);
                                 for (uint32_t r = 0; r < blk_rows; ++r) {
-                                    const uint32_t page = (row0 + blk_r0 + r) * tensor_k_tiles + j * block_k_tiles;
+                                    const uint32_t page =
+                                        gm_pg::a_row_page(row0 + blk_r0 + r, tensor_k_tiles) + j * block_k_tiles * a_kp;
                                     uint32_t l1 = l1_slot + r * block_k_tiles * a_tile_bytes;
                                     for (uint32_t k = 0; k < k_valid; ++k) {
 #ifndef GM_ABLATE_A
-                                        noc_async_read(a_acc.get_noc_addr(page + k), l1, a_tile_bytes);
+                                        noc_async_read(a_acc.get_noc_addr(page + k * a_kp), l1, a_tile_bytes);
 #endif
                                         l1 += a_tile_bytes;
                                     }
