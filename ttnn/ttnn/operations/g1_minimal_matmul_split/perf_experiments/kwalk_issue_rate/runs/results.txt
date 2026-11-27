@@ -1,0 +1,66 @@
+## inner1 21:39:20 SAFE_PYTEST_RESULT: PASS
+KW_SUMMARY sb=1x4 Mt=6 Nt=8 inner=1 reps=200 fid=MathFidelity.HiFi2 fp32=True B=DataType.BFLOAT16 tileK=9600
+KW_SUMMARY base                   356794 ns   50.174 cyc/tileK  pcc 0.999996  bit_vs_base None
+KW_SUMMARY fold                   354145 ns   49.802 cyc/tileK  pcc 0.999996  bit_vs_base True
+KW_SUMMARY fold_nodst             348530 ns   49.012 cyc/tileK  pcc 0.999996  bit_vs_base True
+## inner3 21:39:25 SAFE_PYTEST_RESULT: PASS
+KW_SUMMARY sb=1x4 Mt=6 Nt=8 inner=3 reps=64 fid=MathFidelity.HiFi2 fp32=True B=DataType.BFLOAT16 tileK=9216
+KW_SUMMARY base                   228636 ns   33.492 cyc/tileK  pcc 0.999996  bit_vs_base None
+KW_SUMMARY fold                   227480 ns   33.322 cyc/tileK  pcc 0.999996  bit_vs_base True
+KW_SUMMARY fold_nodst             227473 ns   33.321 cyc/tileK  pcc 0.999996  bit_vs_base True
+## focus_nodrain 21:43:25 SAFE_PYTEST_RESULT: PASS
+KW_SUMMARY sb=1x4 Mt=6 Nt=16 inner=9 reps=16 fid=MathFidelity.HiFi2 fp32=True B=DataType.BFLOAT16 tileK=13824
+KW_SUMMARY base                   334750 ns   32.690 cyc/tileK  pcc 0.999996  bit_vs_base None
+KW_SUMMARY fold                   332455 ns   32.466 cyc/tileK  pcc 0.999996  bit_vs_base True
+KW_SUMMARY fold_nodst             332447 ns   32.466 cyc/tileK  pcc 0.999996  bit_vs_base True
+KW_SUMMARY abl_nodrain            329895 ns   32.216 cyc/tileK  pcc 0.999996  bit_vs_base True
+## d_4x1_fp32_hifi2 21:48:58 SAFE_PYTEST_RESULT: PASS
+KW_SUMMARY sb=4x1 Mt=8 Nt=8 inner=9 reps=16 fid=MathFidelity.HiFi2 fp32=True B=DataType.BFLOAT16 tileK=9216
+KW_SUMMARY base                   223339 ns   32.716 cyc/tileK  pcc 0.999996  bit_vs_base None
+KW_SUMMARY fold                   221790 ns   32.489 cyc/tileK  pcc 0.999996  bit_vs_base True
+KW_SUMMARY rowmop_k               221779 ns   32.487 cyc/tileK  pcc 0.999996  bit_vs_base True
+## d_2x2_fp32_hifi2 21:49:02 SAFE_PYTEST_RESULT: PASS
+KW_SUMMARY sb=2x2 Mt=6 Nt=16 inner=9 reps=16 fid=MathFidelity.HiFi2 fp32=True B=DataType.BFLOAT16 tileK=13824
+KW_SUMMARY base                   337304 ns   32.940 cyc/tileK  pcc 0.999996  bit_vs_base None
+KW_SUMMARY fold                   332427 ns   32.464 cyc/tileK  pcc 0.999996  bit_vs_base True
+KW_SUMMARY rowmop_k               337264 ns   32.936 cyc/tileK  pcc 0.999996  bit_vs_base True
+## d_1x3_fp32_hifi2 21:49:06 SAFE_PYTEST_RESULT: PASS
+KW_SUMMARY sb=1x3 Mt=6 Nt=12 inner=9 reps=16 fid=MathFidelity.HiFi2 fp32=True B=DataType.BFLOAT16 tileK=10368
+KW_SUMMARY base                   252787 ns   32.915 cyc/tileK  pcc 0.999996  bit_vs_base None
+KW_SUMMARY fold                   250493 ns   32.616 cyc/tileK  pcc 0.999996  bit_vs_base True
+KW_SUMMARY rowmop_k               250487 ns   32.615 cyc/tileK  pcc 0.999996  bit_vs_base True
+## d_1x1_fp32_hifi2 21:49:11 SAFE_PYTEST_RESULT: PASS
+KW_SUMMARY sb=1x1 Mt=6 Nt=8 inner=9 reps=16 fid=MathFidelity.HiFi2 fp32=True B=DataType.BFLOAT16 tileK=6912
+KW_SUMMARY base                   177253 ns   34.620 cyc/tileK  pcc 0.999996  bit_vs_base None
+KW_SUMMARY fold                   172644 ns   33.720 cyc/tileK  pcc 0.999996  bit_vs_base True
+KW_SUMMARY rowmop_k               172646 ns   33.720 cyc/tileK  pcc 0.999996  bit_vs_base True
+## d_1x4_fp32_hifi4 21:49:15 SAFE_PYTEST_RESULT: PASS
+KW_SUMMARY sb=1x4 Mt=6 Nt=16 inner=9 reps=8 fid=MathFidelity.HiFi4 fp32=True B=DataType.BFLOAT16 tileK=6912
+KW_SUMMARY base                   331496 ns   64.745 cyc/tileK  pcc 1.000000  bit_vs_base None
+KW_SUMMARY fold                   330316 ns   64.515 cyc/tileK  pcc 1.000000  bit_vs_base True
+KW_SUMMARY rowmop_k               330310 ns   64.514 cyc/tileK  pcc 1.000000  bit_vs_base True
+## d_1x4_fp32_lofi_bfp4 21:49:19 SAFE_PYTEST_RESULT: PASS
+KW_SUMMARY sb=1x4 Mt=6 Nt=16 inner=9 reps=32 fid=MathFidelity.LoFi fp32=True B=DataType.BFLOAT4_B tileK=27648
+KW_SUMMARY base                   341701 ns   16.685 cyc/tileK  pcc 0.999996  bit_vs_base None
+KW_SUMMARY fold                   336901 ns   16.450 cyc/tileK  pcc 0.999996  bit_vs_base True
+KW_SUMMARY rowmop_k               336941 ns   16.452 cyc/tileK  pcc 0.999996  bit_vs_base True
+## d_1x4_fp32_hifi2_bfp8 21:49:22 SAFE_PYTEST_RESULT: PASS
+KW_SUMMARY sb=1x4 Mt=6 Nt=16 inner=9 reps=16 fid=MathFidelity.HiFi2 fp32=True B=DataType.BFLOAT8_B tileK=13824
+KW_SUMMARY base                   334802 ns   32.696 cyc/tileK  pcc 0.999996  bit_vs_base None
+KW_SUMMARY fold                   332570 ns   32.478 cyc/tileK  pcc 0.999996  bit_vs_base True
+KW_SUMMARY rowmop_k               332567 ns   32.477 cyc/tileK  pcc 0.999996  bit_vs_base True
+## d_2x4_fp16_hifi2 21:49:31 SAFE_PYTEST_RESULT: PASS
+KW_SUMMARY sb=2x4 Mt=6 Nt=16 inner=9 reps=16 fid=MathFidelity.HiFi2 fp32=False B=DataType.BFLOAT16 tileK=13824
+KW_SUMMARY base                   332871 ns   32.507 cyc/tileK  pcc 0.999932  bit_vs_base None
+KW_SUMMARY fold                   330424 ns   32.268 cyc/tileK  pcc 0.999932  bit_vs_base True
+KW_SUMMARY rowmop_k               332850 ns   32.505 cyc/tileK  pcc 0.999932  bit_vs_base True
+## d_8x1_fp16_lofi_bfp8 21:49:35 SAFE_PYTEST_RESULT: PASS
+KW_SUMMARY sb=8x1 Mt=8 Nt=8 inner=9 reps=32 fid=MathFidelity.LoFi fp32=False B=DataType.BFLOAT8_B tileK=18432
+KW_SUMMARY base                   248142 ns   18.174 cyc/tileK  pcc 0.999776  bit_vs_base None
+KW_SUMMARY fold                   246676 ns   18.067 cyc/tileK  pcc 0.999776  bit_vs_base True
+KW_SUMMARY rowmop_k               246674 ns   18.067 cyc/tileK  pcc 0.999776  bit_vs_base True
+## d_1x8_fp16_hifi2 21:49:58 SAFE_PYTEST_RESULT: PASS
+KW_SUMMARY sb=1x8 Mt=6 Nt=16 inner=9 reps=16 fid=MathFidelity.HiFi2 fp32=False B=DataType.BFLOAT16 tileK=13824
+KW_SUMMARY base                   331553 ns   32.378 cyc/tileK  pcc 0.999932  bit_vs_base None
+KW_SUMMARY fold                   330399 ns   32.266 cyc/tileK  pcc 0.999932  bit_vs_base True
+KW_SUMMARY rowmop_k               330390 ns   32.265 cyc/tileK  pcc 0.999932  bit_vs_base True

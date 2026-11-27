@@ -1,0 +1,1 @@
+/localdev/avelickov/2026_11_27/1656_avelickov_g1-matmul-ops/clones/g1_minimal_matmul_split_run1/tt-metal/ttnn/ttnn/operations/g1_minimal_matmul_split/kernels/g1_minimal_matmul_split_rx_split.hpp

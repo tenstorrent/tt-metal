@@ -1,0 +1,5 @@
+r1 variants=base,front,spread,back cases=focus []
+r1 variants=base,front,spread,back cases=focus [970404, 957488, 963403, 963717]
+r2 variants=front,base,front1 cases=focus [958382, 971593, 957722]
+sweep variants=base,front cases=focus,img2048,r1_4096,vae_bias,bias2304,swiglu2304,gelu2304,mid512 [969739, 958212, 885382, 873673, 295444, 296413, 191794, 167323, 986863, 974308, 974551, 970292, 1332419, 1326421, 143683, 144149]
+sweep2 variants=base,front,allwarm cases=focus,vae_bias,sq4096,swiglu_split1024,bias8192 [969753, 958276, 959570, 192673, 167534, 158583, 602399, 592041, 594315, 588839, 588936, 595557, 612849, 598528, 595653]

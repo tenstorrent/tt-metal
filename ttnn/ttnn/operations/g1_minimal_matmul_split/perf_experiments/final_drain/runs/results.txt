@@ -1,0 +1,109 @@
+r0 n_ops 4 of 4
+r0 focus base 970021
+r0 focus base_exp 972245
+r0 focus base_zones 967988
+r0 focus abl_outonly 207975
+r1 n_ops 1 of 1
+r1 focus base_zones 969031
+r2 n_ops 5 of 5
+r2 focus base_exp 969653
+r2 focus dyn_u4q2 968315
+r2 focus dyn_u4q2_zones 965206
+r2 focus abl_outonly_exp 208242
+r2 focus dyn_u4q2_outonly 207210
+r3 n_ops 5 of 5
+r3 focus eager 967115
+r3 focus dyn_eager 964669
+r3 focus base_exp 969326
+r3 focus dyn_u4q2 965010
+r3 focus dyn_eager_zones 963226
+r4 n_ops 4 of 4
+r4 focus dyn_eager 963708
+r4 focus base_exp 972863
+r4 focus eager 968504
+r4 focus dyn_u4q2 964700
+r5 n_ops 4 of 4
+r5 focus dyn_u4q2 967673
+r5 focus eager 966303
+r5 focus base_exp 969907
+r5 focus dyn_eager 963792
+r6 n_ops 7 of 7
+r6 focus dyn_sub_fine_norot 965687
+r6 focus dyn_eager 964518
+r6 focus dyn_sub_fine 964666
+r6 focus dyn_eager_norot 964809
+r6 focus sub 969687
+r6 focus base_exp 973637
+r6 focus dyn_sub_fine_norot_zones 964830
+sweep1 n_ops 16 of 16
+sweep1 img2048 base_exp 886324
+sweep1 r1_4096 base_exp 295975
+sweep1 vae base_exp 190753
+sweep1 prompt256 base_exp 258036
+sweep1 mid512 base_exp 143939
+sweep1 bias base_exp 986104
+sweep1 gelu base_exp 1331956
+sweep1 swiglu base_exp 974790
+sweep1 img2048 dyn_eager 878154
+sweep1 r1_4096 dyn_eager 288221
+sweep1 vae dyn_eager 196653
+sweep1 prompt256 dyn_eager 266817
+sweep1 mid512 dyn_eager 144228
+sweep1 bias dyn_eager 981872
+sweep1 gelu dyn_eager 1333416
+sweep1 swiglu dyn_eager 979215
+rchk1 n_ops 4 of 4
+rchk1 vae dyn_eager 198149
+rchk1 prompt256 dyn_eager 257495
+rchk1 vae base_exp 191895
+rchk1 prompt256 base_exp 257693
+rchk2 n_ops 4 of 4
+rchk2 vae base_exp 192461
+rchk2 prompt256 base_exp 258831
+rchk2 vae dyn_eager 197899
+rchk2 prompt256 dyn_eager 258255
+r7 n_ops 10 of 10
+r7 vae dyn_eager_wf_rp 193664
+r7 focus dyn_eager_wf_rp 960673
+r7 vae dyn_eager_rp 197367
+r7 focus dyn_eager_rp 962687
+r7 vae dyn_eager_wf 195244
+r7 focus dyn_eager_wf 964667
+r7 vae dyn_eager_wf_rp_q4 199770
+r7 focus dyn_eager_wf_rp_q4 969525
+r7 vae base_exp 191309
+r7 focus base_exp 971012
+r8 n_ops 6 of 6
+r8 vae base_exp 192177
+r8 focus base_exp 971041
+r8 vae dyn_eager_wf_rp 191074
+r8 focus dyn_eager_wf_rp 960861
+r8 vae dyn_eager_wf 189461
+r8 focus dyn_eager_wf 962562
+r9 n_ops 5 of 5
+r9 focus dyn_eager_wf_rp 962767
+r9 focus base_exp 971195
+r9 focus dyn_wf_rp 965854
+r9 focus eager 967515
+r9 focus dyn_eager_wf_rp_zones 962219
+sweep2 n_ops 16 of 16
+sweep2 img2048 dyn_eager_wf_rp 878736
+sweep2 r1_4096 dyn_eager_wf_rp 286221
+sweep2 vae dyn_eager_wf_rp 190447
+sweep2 prompt256 dyn_eager_wf_rp 256671
+sweep2 mid512 dyn_eager_wf_rp 144282
+sweep2 bias dyn_eager_wf_rp 982175
+sweep2 gelu dyn_eager_wf_rp 1333312
+sweep2 swiglu dyn_eager_wf_rp 973001
+sweep2 img2048 base_exp 885923
+sweep2 r1_4096 base_exp 295927
+sweep2 vae base_exp 193379
+sweep2 prompt256 base_exp 260014
+sweep2 mid512 base_exp 144395
+sweep2 bias base_exp 986521
+sweep2 gelu base_exp 1332038
+sweep2 swiglu base_exp 974879
+r10 n_ops 2 of 2
+r10 focus_out2 base_exp 1009037
+r10 focus_out2 dyn_eager_wf_rp 1002754
+(runs/r9.csv.gz — the baseline vs winner zone log, 2 MB — was not committed: over the repo's 500 KB file limit.)

@@ -1,0 +1,26 @@
+--- ttnn/ttnn/operations/g1_minimal_matmul_split/kernels/g1_minimal_matmul_split_kwalk.hpp	2026-11-27 21:26:32.398076075 +0000
++++ ttnn/ttnn/operations/g1_minimal_matmul_split/perf_experiments/kwalk_issue_rate/op_fold/kwalk_fold.hpp	2026-11-27 21:44:26.111824116 +0000
+@@ -127,18 +127,16 @@
+                 TTI_MVMUL(p_setrwc::CLR_NONE, 0, AM_PHASE, 0);
+             }
+             lltt::replay(ckernel::math::replay_buf_offset, 15);
+-            if (u + 1 == W::rut_dim && t + 1 == W::t_dim) {
+-                TTI_MVMUL(clr_tile, 0, AM_RESET, 0);
++            // kwalk_issue_rate (fold): the reuse row's last MVMUL also releases the reused operand (CLR_AB), as the
++            // stock row MOP's last-outer-loop op does, instead of a separate SETRWC per row (~0.9 FPU cycle each).
++            // AM_RESET already clears every counter (= SET_ABD_F); AM_ADVANCE keeps the DEST counter at the next
++            // tile base (= the old SETRWC(clr_row, 0)).
++            if (u + 1 == W::rut_dim) {
++                TTI_MVMUL(clr_tile | clr_row, 0, t + 1 == W::t_dim ? AM_RESET : AM_ADVANCE, 0);
+             } else {
+                 TTI_MVMUL(clr_tile, 0, AM_ADVANCE, 0);
+             }
+         }
+-        if (t + 1 == W::t_dim) {
+-            TTI_SETRWC(clr_row, 0, 0, 0, 0, p_setrwc::SET_ABD_F);
+-        } else {
+-            // end of a reuse row: release the reused operand, keep the DEST counter (= the next tile base)
+-            TTI_SETRWC(clr_row, 0, 0, 0, 0, 0);
+-        }
+     }
+ }

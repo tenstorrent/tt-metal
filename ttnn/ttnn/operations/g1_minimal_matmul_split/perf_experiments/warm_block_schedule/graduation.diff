@@ -1,0 +1,403 @@
+--- a/kernels/g1_minimal_matmul_split_compute.cpp
++++ b/kernels/g1_minimal_matmul_split_compute.cpp
+@@ -125,8 +125,11 @@
+ // GM_K_RAMP; with it, the ramp head then whole block_k deliveries then the remainder.
+ using KS = gm_ks::Sched<block_k_tiles, num_k_blocks, last_block_k_tiles>;
+ static_assert(!gm_ks::ramp || num_k_blocks > 1, "a one-K-block walk keeps its single DEST accumulation");
++// warm_block_schedule: the per-block schedule (block 0 cold = KS, later blocks warm).
++using KW = gm_ks::Walk<block_k_tiles, num_k_blocks, last_block_k_tiles>;
+ struct LastKBlockInnerDim {
+-    ALWI uint32_t operator()(uint32_t block, uint32_t /*block_k*/) const { return KS::kv(block); }
++    bool warm = false;
++    ALWI uint32_t operator()(uint32_t block, uint32_t /*block_k*/) const { return KW::kv(warm, block); }
+ };
+
+ // Epilogue none: no accumulator CB when there is a single K-block; the helper only needs a
+@@ -172,7 +175,8 @@
+     CircularBuffer& weight_buf,
+     CircularBuffer& out_buf,
+     CircularBuffer& interm_buf,
+-    const ckl::MatmulBlockShape& shape) {
++    const ckl::MatmulBlockShape& shape,
++    bool warm = false) {
+     ckl::matmul_block<
+         /*transpose=*/false,
+         /*packer_l1_acc=*/true,
+@@ -201,7 +205,7 @@
+         /*in1_per_core_w=*/block_n_tiles,
+         /*out_row_width=*/block_n_tiles,
+         ckl::NoPostKBlock{},
+-        LastKBlockInnerDim{});
++        LastKBlockInnerDim{warm});
+ }
+
+ // The swiglu chain's operand load (Refinement 1): the accumulated tile at `range` of cb_src into `slot` (CopyTile),
+@@ -400,16 +404,19 @@
+                 /*stream_out=*/true,
+                 kw::DefaultIn0,
+                 kw::NoPostKBlock,
+-                FinalAct>(cb_act_tiles, cb_weight_tiles, cb_partials, cb_output_tiles, {}, {}, n_cols);
++                FinalAct>(cb_act_tiles, cb_weight_tiles, cb_partials, cb_output_tiles, {}, {}, n_cols, block_idx != 0);
+         }
+     } else if constexpr (!has_epilogue) {
+-        const auto shape =
+-            ckl::MatmulBlockShape::of(in0_num_subblocks, in1_num_subblocks, sb_h, sb_w, block_k_tiles, KS::n);
++        const auto shape0 =
++            ckl::MatmulBlockShape::of(in0_num_subblocks, in1_num_subblocks, sb_h, sb_w, block_k_tiles, KW::n_of(false));
++        const auto shape1 =
++            ckl::MatmulBlockShape::of(in0_num_subblocks, in1_num_subblocks, sb_h, sb_w, block_k_tiles, KW::n_of(true));
+         for (uint32_t block_idx = 0; block_idx < num_blocks; ++block_idx) {
+             const bool act_last_use = !act_resident || (block_idx + 1) % nb_n == 0;
+             {
+                 MaybeDeviceZoneScope("cmp_matmul");
+-                run_matmul<ckl::LastBlockTarget::Out>(act_buf, weight_buf, out_buf, interm_buf, shape);
++                run_matmul<ckl::LastBlockTarget::Out>(
++                    act_buf, weight_buf, out_buf, interm_buf, block_idx != 0 ? shape1 : shape0, block_idx != 0);
+             }
+             if constexpr (act_resident) {
+                 if (act_last_use) {
+@@ -419,15 +426,18 @@
+         }
+     } else {
+         // cb_partials holds exactly one block: the epilogue drains it before the next block is accumulated.
+-        const auto shape =
+-            ckl::MatmulBlockShape::of(in0_num_subblocks, in1_num_subblocks, sb_h, sb_w, block_k_tiles, KS::n);
++        const auto shape0 =
++            ckl::MatmulBlockShape::of(in0_num_subblocks, in1_num_subblocks, sb_h, sb_w, block_k_tiles, KW::n_of(false));
++        const auto shape1 =
++            ckl::MatmulBlockShape::of(in0_num_subblocks, in1_num_subblocks, sb_h, sb_w, block_k_tiles, KW::n_of(true));
+         CircularBuffer row_buf(has_row ? cb_row : cb_partials);
+         DataflowBuffer partials_dfb(cb_partials), row_dfb(has_row ? cb_row : cb_partials), out_dfb(cb_output_tiles);
+         for (uint32_t block_idx = 0; block_idx < num_blocks; ++block_idx) {
+             {
+                 MaybeDeviceZoneScope("cmp_matmul");
+                 if constexpr (!kwalk_expressible) {
+-                    run_matmul<ckl::LastBlockTarget::Interm>(act_buf, weight_buf, out_buf, interm_buf, shape);
++                    run_matmul<ckl::LastBlockTarget::Interm>(
++                        act_buf, weight_buf, out_buf, interm_buf, block_idx != 0 ? shape1 : shape0, block_idx != 0);
+                 } else {
+                     kw::matmul_accumulate_interm<
+                         sb_h,
+@@ -436,7 +446,15 @@
+                         in1_num_subblocks,
+                         block_k_tiles,
+                         num_k_blocks,
+-                        last_block_k_tiles>(cb_act_tiles, cb_weight_tiles, cb_partials, cb_output_tiles);
++                        last_block_k_tiles>(
++                        cb_act_tiles,
++                        cb_weight_tiles,
++                        cb_partials,
++                        cb_output_tiles,
++                        {},
++                        {},
++                        in1_num_subblocks * sb_w,
++                        block_idx != 0);
+                 }
+             }
+             // The K-walk leaves packer L1 accumulation on after a multi-K-block walk; the epilogue packs fresh
+--- a/kernels/g1_minimal_matmul_split_kschedule.hpp
++++ b/kernels/g1_minimal_matmul_split_kschedule.hpp
+@@ -45,6 +45,20 @@
+ #ifndef GM_COMPACT_A
+ #define GM_COMPACT_A 0
+ #endif
++// perf_experiments/warm_block_schedule: the per-block schedule. 0 = every block walks Sched (today's op). 1 / 2 / 3 =
++// a core's first block walks Sched (the cold ramp); every later block walks the warm schedule (Walk below) with its
++// narrow deliveries at the FRONT / SPREAD evenly / at the BACK (just before the last).
++#ifndef GM_K_WARM
++#define GM_K_WARM 0
++#endif
++// Variant knob: block 0 walks the warm schedule too (no cold ramp anywhere).
++#ifndef GM_K_ALLWARM
++#define GM_K_ALLWARM 0
++#endif
++// Extra warm deliveries beyond ceil(tk / bk) (narrower warm deliveries; variant knob).
++#ifndef GM_K_WARM_EXTRA
++#define GM_K_WARM_EXTRA 0
++#endif
+
+ namespace gm_ks {
+
+@@ -160,4 +174,77 @@
+     }
+ };
+
++
++// The per-block K schedule (perf_experiments/warm_block_schedule). The ramp exists only to cut the first delivery's
++// latency on the COLD pipeline; a warm block's first delivery is prefetched during the previous block's last one, so
++// a warm block walks K in wide near-uniform deliveries: wn = ceil(tk / bk) deliveries, the LAST a whole bk (tail
++// placement), the other wn - 1 sharing tk - bk balanced (widths q, q + 1; q = (tk - bk) / (wn - 1)). Delivery d's first
++// K tile is a closed form per placement (narrow FRONT, SPREAD, BACK); kv(d) = k0(d + 1) - k0(d). Focus (tk 192, bk 9):
++// 22 deliveries, 16 x 9 + 6 x 8. The warm schedule is taken only where it is wide: q >= the cold ramp's first delivery
++// (else every block walks the cold schedule -- short K, where the ramp already is the whole walk).
++// Rounds (the line streams' global delivery sequence) walk blocks in order: block 0 has Cold::n, every later block wn.
++template <uint32_t bk, uint32_t nkb, uint32_t last>
++struct Walk {
++    using Cold = Sched<bk, nkb, last>;
++    static constexpr uint32_t tk = Cold::tk;
++    static constexpr uint32_t wn_raw = (tk + bk - 1) / bk + GM_K_WARM_EXTRA;
++    static constexpr uint32_t span = tk - bk;  // K tiles before the last (whole bk) delivery
++    static constexpr uint32_t q = wn_raw >= 2 ? span / (wn_raw - 1) : 0;
++    static constexpr uint32_t r = wn_raw >= 2 ? span % (wn_raw - 1) : 0;  // the q + 1 wide deliveries
++    static constexpr uint32_t nq = wn_raw >= 2 ? wn_raw - 1 - r : 0;     // the q narrow deliveries
++    static constexpr bool warm = ramp && GM_K_WARM != 0 && wn_raw >= 2 && q >= head_at<bk>(0);
++    static constexpr uint32_t wn = warm ? wn_raw : Cold::n;
++    static_assert(!warm || (nq * q + r * (q + 1) + bk == tk && (r == 0 || q + 1 <= bk)));
++
++    // Warm delivery d's first K tile (d <= wn - 1; k0(wn - 1) = span, k0(wn) = tk).
++    static inline __attribute__((always_inline)) uint32_t wk0(uint32_t d) {
++        if (d >= wn_raw) {
++            return tk;
++        }
++        if (d == wn_raw - 1) {
++            return span;
++        }
++        if constexpr (GM_K_WARM == 1) {  // FRONT: nq narrow, then r wide
++            return d * q + (d > nq ? d - nq : 0);
++        } else if constexpr (GM_K_WARM == 3) {  // BACK: r wide, then nq narrow
++            return d * (q + 1) - (d > r ? d - r : 0);
++        } else {  // SPREAD: floor(d * span / (wn - 1))
++            return (d * span) / (wn_raw - 1);
++        }
++    }
++
++    static constexpr bool all = GM_K_ALLWARM != 0 && warm;  // variant: block 0 warm too
++    static constexpr uint32_t n0 = all ? wn : Cold::n;        // block 0's delivery count
++    static inline __attribute__((always_inline)) uint32_t n_of(bool w) { return (w || all) ? wn : Cold::n; }
++    static inline __attribute__((always_inline)) uint32_t kv(bool w, uint32_t d) {
++        if constexpr (warm) {
++            if (w || all) {
++                return wk0(d + 1) - wk0(d);
++            }
++        }
++        return Cold::kv(d);
++    }
++    static inline __attribute__((always_inline)) uint32_t k0(bool w, uint32_t d) {
++        if constexpr (warm) {
++            if (w || all) {
++                return wk0(d);
++            }
++        }
++        return Cold::k0(d);
++    }
++    // Total rounds of a walk of `blocks` blocks.
++    static constexpr uint32_t rounds(uint32_t blocks) { return blocks == 0 ? 0 : n0 + (blocks - 1) * wn; }
++    // Round -> (block, delivery).
++    static inline __attribute__((always_inline)) void locate(uint32_t rd, uint32_t& blk, uint32_t& d) {
++        if (rd < n0) {
++            blk = 0;
++            d = rd;
++        } else {
++            rd -= n0;
++            blk = 1 + rd / wn;
++            d = rd % wn;
++        }
++    }
++};
++
+ }  // namespace gm_ks
+--- a/kernels/g1_minimal_matmul_split_kwalk.hpp
++++ b/kernels/g1_minimal_matmul_split_kwalk.hpp
+@@ -218,7 +218,8 @@
+     uint32_t out_cb = 0,
+     In0SourceFn in0_source = {},
+     PostKBlockFn post_k_block = {},
+-    uint32_t n_cols = in1_num_subblocks * sb_w) {
++    uint32_t n_cols = in1_num_subblocks * sb_w,
++    bool warm = false) {  // warm_block_schedule: not the core's first block -> the warm K schedule
+     constexpr uint32_t block_m = in0_num_subblocks * sb_h;
+     constexpr uint32_t block_n = in1_num_subblocks * sb_w;
+     constexpr uint32_t block_tiles = block_m * block_n;
+@@ -238,12 +239,13 @@
+     PACK((llk_pack_reconfig_l1_acc(0)));
+     cb_reserve_back(partials_cb, block_tiles);
+
+-    using KS = gm_ks::Sched<block_k, num_k_blocks, last_block_k>;
+-    for (uint32_t kb = 0; kb < KS::n; ++kb) {
+-        const uint32_t inner = KS::kv(kb);
++    using KW = gm_ks::Walk<block_k, num_k_blocks, last_block_k>;
++    const uint32_t kn = KW::n_of(warm);
++    for (uint32_t kb = 0; kb < kn; ++kb) {
++        const uint32_t inner = KW::kv(warm, kb);
+         const uint32_t a_stride = gm_ks::compact_a ? inner : block_k;  // A slot row stride (tiles)
+         const uint32_t a_cb = in0_source(kb, in0_cb);
+-        const bool last_kb = kb == KS::n - 1;
++        const bool last_kb = kb == kn - 1;
+         {
+             // PERMANENT (Perf 2 tournament): the wait half of a delivery, split from its math so a starved K-walk
+             // reads as starvation, not as math. Meaningful on TRISC0 (the unpacker is the operands' consumer);
+@@ -330,7 +332,7 @@
+         }
+         cb_pop_front(a_cb, in0_block_tiles);
+         cb_pop_front(in1_cb, in1_block_tiles);
+-        post_k_block(kb, KS::n, last_kb);
++        post_k_block(kb, kn, last_kb);
+     }
+     if constexpr (stream_out) {
+         // the last row group: the only serialized part of the streamed copy (the others ride the last K-block).
+--- a/kernels/g1_minimal_matmul_split_reader.cpp
++++ b/kernels/g1_minimal_matmul_split_reader.cpp
+@@ -311,7 +311,9 @@
+     constexpr uint32_t act_block_tiles = block_m_tiles * block_k_tiles;
+     constexpr uint32_t weight_block_tiles = block_k_tiles * block_n_tiles;
+     // K-delivery schedule (head ramp, g1_minimal_matmul_split_kschedule.hpp; the identity without GM_K_RAMP).
+-    using KS = gm_ks::Sched<block_k_tiles, num_k_blocks, last_block_k_tiles>;
++    using KS [[maybe_unused]] = gm_ks::Sched<block_k_tiles, num_k_blocks, last_block_k_tiles>;
++    // warm_block_schedule: the per-block schedule (block 0 cold = KS, later blocks warm).
++    using KW = gm_ks::Walk<block_k_tiles, num_k_blocks, last_block_k_tiles>;
+     static_assert(
+         !gm_ks::ramp || (!act_on_writer && !weight_resident && !act_resident),
+         "the head ramp runs on the R1 / R1a K-walk only");
+@@ -533,14 +535,16 @@
+     constexpr uint32_t b_line_span = r1a_split ? mc_weight.num_senders : 1;
+     // Round r = delivery r % KS::n of block r / KS::n (the head ramp's deliveries under GM_K_RAMP).
+     [[maybe_unused]] auto b_line_read = [&](uint32_t r, uint32_t l1, uint32_t k_lo, uint32_t k_hi) {
+-        const uint32_t d = r % KS::n;
+-        const uint32_t kv = KS::kv(d);
+-        const uint32_t c0 = ((r / KS::n) % nb_n) * block_n_tiles;
++        uint32_t rb, d;
++        KW::locate(r, rb, d);
++        const bool rw = rb != 0;
++        const uint32_t kv = KW::kv(rw, d);
++        const uint32_t c0 = (rb % nb_n) * block_n_tiles;
+         if (k_lo < kv) {
+             read_weight(
+                 l1 + k_lo * block_n_tiles * b_tile_bytes,
+                 col0 + (c0 / unit_cols) * unit_stride,
+-                KS::k0(d) + k_lo,
++                KW::k0(rw, d) + k_lo,
+                 (k_hi < kv ? k_hi : kv) - k_lo,
+                 block_extent(cols_valid, c0, block_n_tiles));
+         }
+@@ -556,7 +560,7 @@
+         GM_LINE_WINDOW,
+         GM_LINE_STARTUP>;
+     [[maybe_unused]] BLine b_line(
+-        r1a_split ? nb_m * nb_n * KS::n : 0,
++        r1a_split ? KW::rounds(nb_m * nb_n) : 0,
+         r1a_split ? gm_line::first_turn<b_line_span>(mc_weight) : b_line_span,
+         r1a_split ? get_write_ptr(GM_LINE_STAGE_CB) : 0);
+
+@@ -589,9 +593,11 @@
+                 }
+             };
+             [[maybe_unused]] uint32_t b_issued = 0;  // B ahead: K-blocks of this block whose reads are out
+-            for (uint32_t kb = 0; kb < KS::n; ++kb) {
+-                const uint32_t k_valid = KS::kv(kb);
+-                const uint32_t k0 = KS::k0(kb);
++            const bool wb = (mb | nbk) != 0;  // a warm block (not the core's first)
++            const uint32_t kn = KW::n_of(wb);
++            for (uint32_t kb = 0; kb < kn; ++kb) {
++                const uint32_t k_valid = KW::kv(wb, kb);
++                const uint32_t k0 = KW::k0(wb, kb);
+
+                 if constexpr (r1a_split) {
+                     // R1a split lines: B round of this K-block (A arrives on the writer's row line). B's valid rows
+@@ -621,22 +627,22 @@
+                                 read_act(
+                                     act_base + (seq % r1a_depth) * act_block_bytes,
+                                     a_row_base,
+-                                    KS::k0(j),
++                                    KW::k0(wb, j),
+                                     blk_rows,
+-                                    KS::kv(j),
++                                    KW::kv(wb, j),
+                                     block_k_tiles);
+                             }
+                             if (b_sends) {
+                                 read_weight(
+                                     weight_base + (seq % r1a_depth) * weight_block_bytes,
+                                     b_base,
+-                                    KS::k0(j),
+-                                    KS::kv(j),
++                                    KW::k0(wb, j),
++                                    KW::kv(wb, j),
+                                     blk_cols);
+                             }
+                             dataflow_kernel_lib::set_read_trid(noc, 0);
+                         };
+-                        const bool ahead = kb + 1 < KS::n;
++                        const bool ahead = kb + 1 < kn;
+                         MaybeDeviceZoneScope("rd_reserve");
+                         cb_reserve_back(cb_act_tiles, (a_sends && ahead ? 2 : 1) * act_block_tiles);
+                         cb_reserve_back(cb_weight_tiles, (b_sends && ahead ? 2 : 1) * weight_block_tiles);
+@@ -652,7 +658,7 @@
+                         // R1b B ahead: K-blocks [b_issued, hi) go out now (kb's own went out one K-block ago,
+                         // except at the block's head), each into its ring slot under its own trid; then only kb's
+                         // trid is retired, so its successors stay on the wire across the wait.
+-                        const uint32_t hi = kb + GM_B_AHEAD < KS::n ? kb + GM_B_AHEAD : KS::n;
++                        const uint32_t hi = kb + GM_B_AHEAD < kn ? kb + GM_B_AHEAD : kn;
+                         {
+                             MaybeDeviceZoneScope("rd_reserve");
+                             cb_reserve_back(cb_weight_tiles, (hi - kb) * weight_block_tiles);
+@@ -666,8 +672,8 @@
+                                     read_weight(
+                                         weight_base + (seq % GM_B_DEPTH) * weight_block_bytes,
+                                         b_base,
+-                                        KS::k0(b_issued),
+-                                        KS::kv(b_issued),
++                                        KW::k0(wb, b_issued),
++                                        KW::kv(wb, b_issued),
+                                         blk_cols);
+                                 }
+                                 dataflow_kernel_lib::set_read_trid(noc, 0);
+--- a/kernels/g1_minimal_matmul_split_writer.cpp
++++ b/kernels/g1_minimal_matmul_split_writer.cpp
+@@ -189,6 +189,9 @@
+     using KS = gm_ks::Sched<block_k_tiles, num_k_blocks, (act_line || act_stream) ? last_block_k_tiles : block_k_tiles>;
+     static_assert(!gm_ks::ramp || act_line);
+     constexpr uint32_t k_deliveries = KS::n;
++    // warm_block_schedule: the per-block schedule (block 0 cold = KS, later blocks warm; == KS without the ramp).
++    using KW = gm_ks::Walk<block_k_tiles, num_k_blocks, (act_line || act_stream) ? last_block_k_tiles : block_k_tiles>;
++    static_assert(gm_ks::ramp || KW::wn == k_deliveries);
+     static_assert(act_ahead >= 1 && (!act_stream || act_ahead <= act_cb_blocks));
+     constexpr uint32_t act_injectors = GM_ACT_INJECTORS;
+     // An injector reserves through its next turn r + injectors while compute may still hold round r (packing its
+@@ -216,10 +219,12 @@
+     };
+     // Rotating injectors: the ring base (the CB is exactly act_cb_blocks K-blocks) and this core's pending turn.
+     [[maybe_unused]] const uint32_t act_ring_base = get_write_ptr(cb_act_tiles);
+-    [[maybe_unused]] const uint32_t act_rounds = nb_m * nb_n * k_deliveries;
++    [[maybe_unused]] const uint32_t act_rounds = KW::rounds(nb_m * nb_n);
+     // Round r's block rows: rounds walk (mb, nbk, kb) with kb fastest.
+     [[maybe_unused]] auto round_rows = [&](uint32_t r, uint32_t& blk_r0, uint32_t& blk_rows) {
+-        blk_r0 = ((r / k_deliveries) / nb_n % nb_m) * block_m_tiles;
++        uint32_t rb, rd;
++        KW::locate(r, rb, rd);
++        blk_r0 = (rb / nb_n % nb_m) * block_m_tiles;
+         blk_rows = block_extent(rows_valid, blk_r0, block_m_tiles);
+     };
+     // Issue this core's read for its turn `r` (r >= act_seq): reserve through r's slot, read under the turn's trid
+@@ -294,13 +299,15 @@
+     [[maybe_unused]] auto a_line_read = [&](uint32_t r, uint32_t l1, uint32_t k_lo, uint32_t k_hi) {
+         uint32_t blk_r0, blk_rows;
+         round_rows(r, blk_r0, blk_rows);
+-        const uint32_t d = r % k_deliveries;
+-        const uint32_t kv = KS::kv(d);
++        uint32_t rb, d;
++        KW::locate(r, rb, d);
++        const bool rw = rb != 0;
++        const uint32_t kv = KW::kv(rw, d);
+         if (k_lo >= kv) {
+             return;
+         }
+         const uint32_t n = (k_hi < kv ? k_hi : kv) - k_lo;
+-        const uint32_t k0 = KS::k0(d) + k_lo;
++        const uint32_t k0 = KW::k0(rw, d) + k_lo;
+         const uint32_t a_stride = gm_ks::compact_a ? kv : block_k_tiles;
+         for (uint32_t rr = 0; rr < blk_rows; ++rr) {
+             const uint32_t page = (row0 + blk_r0 + rr) * tensor_k_tiles + k0;
+@@ -355,10 +362,11 @@
+             }
+ #endif
+             if constexpr (act_line) {
+-                for (uint32_t d = 0; d < k_deliveries; ++d) {
++                const bool wb = (mb | nbk) != 0;  // a warm block (not the core's first)
++                for (uint32_t d = 0; d < KW::n_of(wb); ++d) {
+                     // Only the delivery's valid A tiles go on the wire under GM_COMPACT_A (else the full slot).
+                     const uint32_t bytes =
+-                        (gm_ks::compact_a ? block_m_tiles * KS::kv(d) : act_block_tiles) * a_tile_bytes;
++                        (gm_ks::compact_a ? block_m_tiles * KW::kv(wb, d) : act_block_tiles) * a_tile_bytes;
+                     gm_line::round_if<act_line>(a_line, noc, a_sender, a_receiver, a_line_read, bytes);
+                 }
+             }
