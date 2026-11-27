@@ -111,6 +111,42 @@ buffers, 8 forwards (`num_inference_steps=9`). Rows per device: 10 s t2v 9216, 1
 
 Not mine: to_out and FF down (plan #775 task B). Sulphur owns the 8-thread cap and the LoFi SDPA A/B.
 
+## State at 2026-11-27 06:35 PST (run 3093): a detached driver does steps 1-3 above
+
+- Run X (`t769-x-1127T094159`, bh-glx-120-a07u08): device jobs 240166, 240215, 240455, 240623, 240684, 240781,
+  all rc=75 (out of time, progress kept), the last ended 05:25:56 PST. All 6 repeats are used, so X may be
+  incomplete. Run Y (`t769-y-1127T095608`, bh-glx-120-a07u02): jobs 240298, 240577, 240612, 240657, 240695 rc=75,
+  the 6th (240788) started 05:23:33 PST. Builds 240141 (X) and 240180 (Y) rc=0. Nothing of either run is on blx04.
+- The exabox login tunnel (ssh alias `exabox-login`, kept by the user's Mac) has returned no ssh banner since about
+  06:00 PST. Coordinator's order: do not diagnose it or look for another route; every ssh under `timeout`; no
+  rerun of the A/B on blx04 to fill the time.
+- Driver `after769b` (pid 892212, `tt-project/t769/after769.sh`, launched with `ttp detach --resumable` from
+  `data/t769`): waits for the tunnel (a probe every 5 minutes, up to 36 h), fetches X and Y, writes
+  `data/t769/readout/have.txt` (what each run holds) and `readout.md` (`sum769b.py`), links the saved 10 s clips
+  under `data/t769/q/out_<arm>_f243/`, runs the frame check (`cmp769.py`: `q/cmp/table.txt` and strips), then
+  scores `q/clips.txt` in ONE VBench process (`vb769.sh`/`vb769.py`; the list is re-read after each clip, so lines
+  may be removed or reordered while it runs) and writes `readout/vbench.txt`.
+  Log and rc: `tt-project/state/runs/3093/after769b.log`, `.rc`. Each finished step appends a line to
+  `data/t769/readout/rows.txt`: row 1 = read-out written, row 2 = frame check written, then one per scored clip,
+  last "scoring ended". A line with FAILED names what broke.
+  Wake probe: `ttp detach --check <the .rc> --rows /home/smarton/fasth3/data/t769/readout/rows.txt --after <N>`.
+- Scoring cap (user msg #1108): at most 4 FastH3 scoring processes at once on blx04, a task's clips one after
+  another. `harness/bin/fasth3-vbcap` pauses the excess: a paused scorer is not hung, never kill or continue it by
+  hand. At 06:20 PST 20 scoring processes were queued, so the first score may be hours away.
+- CPU checks on head `db2876ac267a`: `test_minimax_h3_agmm_pins.py`, `test_minimax_h3_mm_fidelity.py`,
+  `test_minimax_h3_step_cache.py` (models/tt_dit/tests/unit): 49 passed. The first two against the base's model
+  code (`b6a4576a6e21`): 26 failed, 6 passed. `ttp slop --diff b6a4576a6e21..HEAD`: "models: magic +7 (longest
+  function now 400 lines)". Environment: `TT_METAL_HOME=$W LD_LIBRARY_PATH=$W/build_Release/lib
+  PYTHONPATH=$W:$W/ttnn:$W/tools` with the root's `python_env`.
+
+Wake 1 (row 1 is there): read `have.txt` and `readout.md`; write the stage 1 and stage 2 tables (10 s and 6 s,
+reconciled) and the per-op table; apply the 38 ms/step rule. Clips still missing: resubmit only those once through
+`tt-project/exabox/submit.sh` (at most 30 minutes, never 20), a new `--name`. Drop the lines of shelved arms from
+`q/clips.txt`. Stage 2 commit (default plus off switch plus tests) or leave the flags opt-in. After Y is fetched:
+`git worktree remove /home/smarton/fasth3/data/t769/t769b`.
+Last wake (scoring ended for the arms still in play): `readout/vbench.txt`, `q/cmp/table.txt`, look at the strips,
+one video path and a still per kept arm; `ttp checks --target origin/ltx-rt`, the review, the hand-off.
+
 ## #774 (step cache, First Block Cache, for 50-step base H3)
 
 - Served check passes: sulphur serves base `h3` at 50 steps (`ltx_server/h3.py` `FULL_STEPS = 50`, worker.py
