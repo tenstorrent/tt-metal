@@ -36,3 +36,4 @@ do not edit by hand. Times are America/Los_Angeles. Every job is one whole node,
 | 240166 | bh-glx-120-a07u08 | bh_wan_machines | device | never started | - | PENDING exit=0:0 | t769 batched A/B, 10 s ex1: base, balanced, LoFi arms in one job |
 | 240177 | bh-glx-120-a07u02 | bh_wan_machines | device | never started | - | PENDING exit=0:0 | t794 Sol 10 s repeatability: cause and fix |
 | 240180 | bh-glx-120-a07u02 | bh_wan_machines | build | never started | - | PENDING exit=0:0 | build for: t769 batched A/B, 6 s ex1 then 10 s ex2: base, balanced, LoFi arms in one job |
+| 240184 | bh-glx-120-a07u08 | bh_wan_machines | build | never started | - | PENDING exit=0:0 | build for: t767 sparse ring SDPA: tau 100 floor split, same-job A/B of the first kernel cut, nightly sparse tests |
