@@ -891,19 +891,20 @@ class Stack:
         return [("scan", scan), ("merge", merge)]
 
     # the two per-chip programs that carry a canary on the heads but the root
-    def _canary_kernel(self, kind):
+    def _canary_kernel(self, kind, mlp=None):
         a, mt = self.a, self.mt
         base = tp.address(self.canary)
         if kind == "p2":  # finished: this chip's sender has served its 4 X5 ops (P2's last read of the reused ranges)
-            done = [a.noc_word(A.SENDER), a.aword(A.W_SERVED), (1 << len(A.REDUCE)) - 1]
+            # (AttnLayer(link2 >= 3): the first sender has the first half of X5's parts as its first ops)
+            first = a.t.split if getattr(a, "link2", 0) >= 3 else len(A.REDUCE)
+            done = [a.noc_word(A.SENDER), a.aword(A.W_SERVED), (1 << first) - 1]
             counters = [(a.noc_word(c), mt.word_address(tp.W_S1)) for c in self.mlp_reduce]  # the MLP's stage-1 arrivals
             words, scratch, processor, noc = base, base + 128, ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.NOC_0
         else:  # finished: the reduce cores have staged the row sum (the MLP's last read of its stage-1 landing)
-            done = [
-                a.noc_word(M.SENDER),
-                mt.word_address(tp.W_READY),
-                sum(Sender.bit(k) for k in range(len(self.mlp_reduce))),
-            ]
+            # (MlpLayer.link2: the first sender has the first half of the parts; the second half's bits are on the
+            # second sender core)
+            first = mt.split if getattr(mlp, "link2", False) else len(self.mlp_reduce)
+            done = [a.noc_word(M.SENDER), mt.word_address(tp.W_READY), sum(Sender.bit(k) for k in range(first))]
             overlap = [c for c in A.MERGE if c in self.mlp_reduce]  # landing cores of the next P1's X3
             # (with early queries X3's arrivals are counted per source chip in words 0..3 of the landing core)
             arrival = list(range(4)) if a.early_q else [A.W_QARR]
@@ -977,7 +978,7 @@ class Stack:
     def _mlp_chip(self, m, coord, post):
         desc, io = type(m)._chip_program(m, coord, post)
         if self._has_canary(coord):
-            desc.kernels = list(desc.kernels) + [self._canary_kernel("mlp")]
+            desc.kernels = list(desc.kernels) + [self._canary_kernel("mlp", m)]
             io = [self.canary] + io
         return desc, io
 

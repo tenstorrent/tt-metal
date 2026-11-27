@@ -61,9 +61,12 @@ void kernel_main() {
         invalidate_l1_cache();
         bool progress = false;
 #ifdef HY4A_EARLY_Q
+#ifndef HY4A_Q_PARTS
+#define HY4A_Q_PARTS 1u  // (program.py link2 >= 5: a source's queries come as two ops, one a fabric link)
+#endif
         for (uint32_t j = 0; q && j < SOURCES; ++j) {
-            if (((q_left >> j) & 1u) != 0 && hy4a::word(j)[0] >= 1) {
-                hy4a::take_word(j, 1);
+            if (((q_left >> j) & 1u) != 0 && hy4a::word(j)[0] >= HY4A_Q_PARTS) {
+                hy4a::take_word(j, HY4A_Q_PARTS);
                 to_all(ATT, hy4a::A_QGO, 1u << j);
                 q_left &= ~(1u << j);
                 q = q_left != 0;
@@ -110,8 +113,11 @@ void kernel_main() {
             progress = true;
         }
 #endif
-        if (row && hy4a::word(hy4a::A_ROWARR)[0] >= 1) {
-            hy4a::take_word(hy4a::A_ROWARR, 1);
+#ifndef HY4A_ROW_PARTS
+#define HY4A_ROW_PARTS 1u  // (program.py link2 >= 2: the row partner's payload comes as two ops, one a fabric link)
+#endif
+        if (row && hy4a::word(hy4a::A_ROWARR)[0] >= HY4A_ROW_PARTS) {
+            hy4a::take_word(hy4a::A_ROWARR, HY4A_ROW_PARTS);
             to_all(MERGE, hy4a::A_ROWMASK, 1u << index);
             row = false;
             progress = true;

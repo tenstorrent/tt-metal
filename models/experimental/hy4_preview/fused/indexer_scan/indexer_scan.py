@@ -599,7 +599,9 @@ class Scan:
                 core_ranges=cores,
                 compile_time_args=[cfg.blocks_per_pass, scores_only, cfg.score_tiles, cfg.ablate],
                 runtime_args=compute_rt,
-                defines=[("HY4_SCAN_QT_ROWS", "1")] if cfg.query_rows else [],
+                defines=([("HY4_SCAN_QT_ROWS", "1")] if cfg.query_rows else [])
+                # (the kernel built for size: kernels/scan_compute.cpp; read when the program is built)
+                + ([("HY4_SCAN_OPT_SIZE", os.environ.get("HY4_SCAN_OPT_SIZE", os.environ.get("HY4_OPT_SIZE")))] if os.environ.get("HY4_SCAN_OPT_SIZE", os.environ.get("HY4_OPT_SIZE")) else []),
                 config=compute_config,
                 compiler_include_paths=[str(KERNEL_DIR)],
             ),

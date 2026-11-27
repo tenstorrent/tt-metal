@@ -46,7 +46,7 @@ class PolicySim(base.Sim):
                  cancel_drain: float = 10.0, **kw):  # fmt: skip
         engine = base.EngineParams(
             name=f"{cfg.policy}/{cfg.queue}", rows=cfg.rows, kv_tokens=cfg.kv_tokens, chunk=cfg.chunk,
-            start_grid=cfg.chunk, pass_time=lambda k: cfg.decode_pass_s,
+            start_grid=cfg.grid or cfg.chunk, pass_time=lambda k: cfg.decode_pass_s,
             chunk_time=lambda real, ctxs: cfg.prefill_pass_s + cfg.prefill_per_token_s * real + cfg.prefill_per_context_token_s * sum(ctxs),
         )  # fmt: skip
         super().__init__(reqs, trees, engine, concurrency, duration, **kw)
@@ -141,6 +141,7 @@ class PolicySim(base.Sim):
         active = min(self.cfg.rows, want)
         for q in self.pfq:
             q.passes_left = -(-q.pf_left // self.cfg.chunk)
+            q.max_new = q.req.osl
         return pol.View(
             next_prefill_passes=pol.pick_prefill(self.pfq, self.cfg.queue).passes_left if self.pfq else 0,
             prefill_waiting=len(self.pfq),
@@ -148,6 +149,7 @@ class PolicySim(base.Sim):
             rows_active=active, rows_free=self.cfg.rows - active, ready=want - active,
             decode_since_prefill=self.decode_since_prefill, prefill_since_decode=self.prefill_since_decode,
             unbound=0 if self.round_robin else min(len(self.ready), self.cfg.rows - sum(b is not None for b in self.bound)),
+            decoding=() if self.round_robin else tuple((b.req.osl, b.out) for b in self.bound if b is not None),
         )  # fmt: skip
 
     def _kick(self):
@@ -163,6 +165,7 @@ class PolicySim(base.Sim):
         cfg = self.cfg
         for q in self.pfq:
             q.passes_left = -(-q.pf_left // cfg.chunk)
+            q.max_new = q.req.osl
         run = pol.pick_prefill(self.pfq, cfg.queue)
         extra = 0.0
         if self.bench is not run:

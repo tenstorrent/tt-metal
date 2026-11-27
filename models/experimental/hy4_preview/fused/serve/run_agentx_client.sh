@@ -6,7 +6,7 @@
 # which holds the Galaxy lock; this script touches no device). run_agentx.sh's client half.
 #   run_agentx_client.sh <run name> <ci|full> <port>
 # Env: CPUS (taskset list, default 24-31,56-63), DURATION (seconds, overrides the mode's), RUNS (default
-#      /mnt/data/zni/hy4/serve_runs), CLIENT_TIMEOUT (seconds), NICE (default 10), CONCURRENCY (client lanes),
+#      /mnt/data/zni/hy4/serve_runs), CLIENT_TIMEOUT (seconds), NICE (default 0: the server's; at 10 the client starved beside other jobs at 0), CONCURRENCY (client lanes),
 #      MAX_CONTEXT (replaces the kit's --max-context-length 1048576: the server's longest context).
 # Writes $RUNS/<run name>/: run.log, agentx.log, agentx/ (the client's artifacts), server/stats_at_end.json.
 set -u
@@ -26,7 +26,7 @@ if [ -n "${MAX_CONTEXT:-}" ]; then for i in "${!AX[@]}"; do [ "${AX[$i]}" = "--m
 log "client: ${AX[*]:2}"
 cd $OUT
 HF_HOME=$AGENTX/hf HF_HUB_CACHE=$RUNS/hf_hub HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 TOKENIZERS_PARALLELISM=false OMP_NUM_THREADS=1 \
-  nice -n ${NICE:-10} taskset -c $CPUS timeout -s INT ${CLIENT_TIMEOUT:-7800} "${AX[@]}" > $OUT/agentx.log 2>&1
+  nice -n ${NICE:-0} taskset -c $CPUS timeout -s INT ${CLIENT_TIMEOUT:-7800} "${AX[@]}" > $OUT/agentx.log 2>&1
 log "client exit $?"
 curl -s -m 5 http://127.0.0.1:$PORT/stats > $OUT/server/stats_at_end.json
 log done

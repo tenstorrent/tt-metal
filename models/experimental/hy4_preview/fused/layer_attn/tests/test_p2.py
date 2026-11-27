@@ -461,6 +461,51 @@ def test_mock_shared(mesh_device):
     logger.info("HY4_MK8A shared mock: the 8-row P1 and P2 compiled on the 16-row layout beside the 16-row P2")
 
 
+READER_SLAB_WORDS = [
+    (1, "the counts read"),
+    (15, "K sender: the receivers' reservations seen (first chunk)"),
+    (2, "slab 1: its reads issued"),
+    (3, "slab 1: its rows landed"),
+    (4, "slab 1: its scales copied"),
+    (5, "slab 1: handed to the converter"),
+    (10, "slab 1: converted, at the K sender"),
+    (11, "slab 1: its multicast has left the core"),
+    (6, "slab 2: its reads issued"),
+    (7, "slab 2: its rows landed"),
+    (8, "slab 2: its scales copied"),
+    (9, "slab 2: handed to the converter"),
+    (12, "slab 2: converted, at the K sender"),
+    (13, "slab 2: its multicast has left the core"),
+    (14, "the core's last chunk landed on the attention cores"),
+]
+
+
+def reader_slab_times(a, label, log=True):
+    """The reader cores' per-slab stamps of the last run (sparse_mla HY4_SM_READER_STAMPS=1: sm_reader.cpp /
+    sm_mcast.cpp SM_RSTAMP), us after the core's reader started, over every reader core of every chip that has the
+    value: {name: [values]} (cores with two slabs only for the slab 2 rows)."""
+    out = {}
+    if getattr(a.sm, "reader_stamps", None) is None:
+        return out
+    for c in a.topo.chips:
+        for w in a.sm.read_reader_stamps(a.topo.chip(c)).tolist():
+            if w[0] == 0 or w[1] == 0:
+                continue
+            for i, name in READER_SLAB_WORDS:
+                if w[i] != 0:
+                    d = ((w[i] - w[0] + (1 << 31)) % (1 << 32) - (1 << 31)) * CYCLE_NS / 1e3
+                    out.setdefault(name, []).append(d)
+    if log:
+        for _, name in READER_SLAB_WORDS:
+            v = out.get(name)
+            if v:
+                logger.info(
+                    f"HY4_MK8A {label} reader core, us after its start: {name}: min {min(v):.1f} median "
+                    f"{statistics.median(v):.1f} max {max(v):.1f} ({len(v)} cores)"
+                )
+    return out
+
+
 def stage_times(case, label):
     """Stamps of the last run (HY4L_TIMING builds), per chip on its own clock, us after its kernels started."""
     a = case.a
@@ -564,6 +609,29 @@ def stage_times(case, label):
                 f"HY4_MK8A {label} stages, attention cores (us; per chip its slowest core): {name}: min {min(v):.1f} "
                 f"median {statistics.median(v):.1f} max {max(v):.1f}"
             )
+    # the reader cores (sparse_mla sm_reader.cpp / sm_mcast.cpp SM_STAMP_R): 0 start, 1 the count row read, 2 the last
+    # row read landed, 3 the first converted slab there, word 15 the core's K landed on the attention cores; per chip
+    # its slowest reader core
+    rd_rows = {
+        "count row read": [],
+        "rows landed from DRAM": [],
+        "first slab converted": [],
+        "K landed on the attention cores": [],
+    }
+    signed_us = lambda d: ((d + (1 << 31)) % (1 << 32) - (1 << 31)) * CYCLE_NS / 1e3
+    for c in a.topo.chips:
+        per = [five(c, core) for blk in a.sm.blocks for core in blk.readers]
+        per = [s for s in per if s[1] != 0 and s[2] != 0 and s[3] != 0 and s[4] != 0]
+        if per:
+            for name, i in zip(rd_rows, (1, 2, 3, 4)):
+                rd_rows[name].append(max(signed_us(s[i] - s[0]) for s in per))
+    for name, v in rd_rows.items():
+        if v:
+            logger.info(
+                f"HY4_MK8A {label} stages, reader cores (us after the core's start; per chip its slowest core): {name}: "
+                f"min {min(v):.1f} median {statistics.median(v):.1f} max {max(v):.1f}"
+            )
+    reader_slab_times(a, label)
     red = five(a.topo.root, a.t.reduce_cores(a.topo.root)[0])
     logger.info(
         f"HY4_MK8A {label} stages, root reduce core (us after its start): stage 1 landed {us(red[1] - red[0]):.1f}, "

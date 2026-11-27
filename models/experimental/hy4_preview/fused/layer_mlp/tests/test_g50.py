@@ -218,6 +218,34 @@ def masked_step(mlp, mask, label):
 
 
 @galaxy
+def test_link2_layout(mesh_device):
+    """HY4_MLP_LINK2 (MlpLayer.link2), the mock: where the collective's sender runs on a chip. 1: every chip but the
+    root also on SENDER2 (X6 over the fabric's two links); 2: the root also on X_SENDER2 (X1'), where no MoE kernel
+    runs then, and every hub waits for two counts of x."""
+    from models.experimental.hy4_preview.fused.layer_mlp import program as M
+
+    if not is_mock():
+        pytest.skip("the mock: the descriptors")
+    mlp, _ = build(mesh_device, "full")
+    if not mlp.link2:
+        pytest.skip("HY4_MLP_LINK2=1 | 2")
+    cores_of = lambda k: {(c.x, c.y) for c in ttnn.corerange_to_cores(k.core_ranges)}
+    for coord in mlp.topo.chips:
+        desc, _ = mlp._chip_program(coord, post=True)
+        senders = sorted(c for k in desc.kernels if str(k.kernel_source).endswith("collective_sender.cpp") for c in cores_of(k))
+        root = coord == mlp.topo.root
+        want = [M.SENDER] + ([M.X_SENDER2] if root and mlp.link2 >= 2 else []) + ([] if root else [M.SENDER2])
+        assert senders == sorted(want), (coord, senders)
+        for core in set(want) - {M.SENDER}:
+            others = [str(k.kernel_source).split("/")[-1] for k in desc.kernels if core in cores_of(k)]
+            assert others == ["collective_sender.cpp"], (coord, core, others)
+        hub = desc.kernels[0]
+        parts = dict(hub.defines).get("HY4L_X_PARTS", "1")
+        assert parts == ("2" if mlp.link2 >= 2 else "1"), (coord, parts)
+    logger.info(f"HY4_G50 link2 = {mlp.link2}: the second senders of {len(mlp.topo.chips)} programs as said; split {mlp.t.split} of {mlp.t.parts} parts")
+
+
+@galaxy
 @pytest.mark.parametrize("form", ["sync", "launch"])
 @pytest.mark.parametrize("opt", list(OPTIONS))
 def test_mock(mesh_device, opt, form):

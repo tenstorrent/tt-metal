@@ -338,6 +338,15 @@ class DecodeModel:
         self._foreign = False  # the pass's trace was handed out: someone may have replayed it (trace_id)
         self._pass = None  # the last pass's (tokens, positions): time_pass
         self._force_left = False  # the forced ids of the pass before were not cleared behind it (_inputs)
+        # The host's wait for a pass (feed=True). False: the blocking read of the ids is the wait (ttnn.from_device
+        # holds the interpreter lock for as long as it blocks: no other Python thread runs during the pass). True: a
+        # synchronize first (it releases the lock while it waits), then the reads find the device at rest: for a
+        # process whose other threads have work of their own (a server's HTTP side). Set at any time.
+        self.sync_before_read = False
+        # The host kept busy for most of the wait (serve/spin_wait.py SpinWait: target(live rows) -> seconds to spin
+        # before the blocking read, note(live rows, the whole wait)); None: the thread sleeps in the read.
+        self.spin = None
+        self._root_tensors = {}  # id tensor -> the root chip's device tensor (kept: 32 objects are not made a read)
         self.kept = EF.logits_tensor(mesh_device) if keep_logits else None
         # the draft pass (mtp=True): the MTP layer's LayerState, its selection table and its head
         self.mtp_state = self.draft_sel = self.draft_head = self.draft_ids = None
@@ -873,8 +882,18 @@ class DecodeModel:
         if is_mock():
             out = [0] * ROWS
         elif self.feed is not None:
-            # (no synchronize: the read is a blocking read on the pass's command queue and returns behind it)
+            # (no synchronize by default: the read is a blocking read on the pass's command queue and returns
+            # behind it; sync_before_read: the wait with the interpreter lock released)
+            spin, live = self.spin, sum(active)
+            if spin is not None:
+                until = t0 + spin.target(live)
+                while time.perf_counter() < until:
+                    pass
+            if self.sync_before_read:
+                ttnn.synchronize_device(self.mesh)
             out = self.feed.read()
+            if spin is not None:
+                spin.note(live, time.perf_counter() - t0)
         else:
             ttnn.synchronize_device(self.mesh)
             out = EF.read_ids(self.ids_out, chip=self.root)
@@ -999,6 +1018,16 @@ class DecodeModel:
         assert self.mtp and self.steps == 0 and self.programs is None and self.draft_passes == 0
         assert self.mtp_state.sel is None and 0 <= int(steps) <= len(block.step_projs), steps
         self.draft_block = block
+        # the block input's status words are a range of the MoE hub core's arena copy and must be at rest between
+        # programs; with the second fabric link (fused/layer_attn AttnLayer(link2=)) the attention's P2 stages its
+        # second sender's ops in ranges of the same core's copy
+        from models.experimental.hy4_preview.fused.layer_attn import program as attn_program
+
+        if tuple(self.st.hub) == attn_program.SENDER2:
+            lo, hi = block.status_offset, block.status_offset + block.status_bytes
+            for attn in (self.st.a, self.st.a16):
+                for off, n in [] if attn is None else attn.s2_ranges():
+                    assert hi <= off or off + n <= lo, f"the block input's status words {lo, hi} under P2's staging {off, n}"
         self.draft_ranges = bool(ranges)
         self.draft_chain = chain or ("rows" if self.draft_ranges else "last")
         assert self.draft_chain in ("rows", "last") and (self.draft_chain == "last" or self.draft_ranges), chain
@@ -1183,14 +1212,23 @@ class DecodeModel:
         """The 8 rows' drafts of the last pass (set_draft_input): row r's is its greedy id of the token two
         positions behind its own; of use for the anchor row of a block (the last row whose token was right)."""
         assert self.draft_block is not None
-        return EF.read_ids(self.draft_ids, chip=self.root)
+        return self._read_root(self.draft_ids)
+
+    def _read_root(self, tensor) -> list:
+        """EF.read_ids(tensor, chip=self.root) with the root's device tensor kept."""
+        key = id(tensor)
+        root = self._root_tensors.get(key)
+        if root is None:
+            root = self._root_tensors[key] = ttnn.get_device_tensors(tensor)[self.root]
+        words = ttnn.to_torch(root).to(torch.int64).flatten() & 0xFFFFFFFF
+        return [int(v) for v in words[:ROWS]]
 
     def read_draft_steps(self) -> list:
         """Per draft step the 8 rows' ids: step i's id of a row that ran it (set_step_rows) is the draft of the
         token 2 + i positions behind the row's own; None for a row that did not run it."""
         out = []
         for step, live in zip(self.draft_steps, self._step_live):
-            ids = EF.read_ids(step["ids"], chip=self.root) if live else [None] * ROWS
+            ids = self._read_root(step["ids"]) if live else [None] * ROWS
             out.append([ids[r] if r in live else None for r in range(ROWS)])
         return out
 

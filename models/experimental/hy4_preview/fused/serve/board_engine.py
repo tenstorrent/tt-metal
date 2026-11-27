@@ -16,16 +16,26 @@ loop's modules stay importable without it).
 
 from __future__ import annotations
 
+import os
 import time
 from typing import Sequence
 
 
 class BoardEngine:
-    def __init__(self, model):
-        """model: a PrefillDecodeModel in the workbench + pool form."""
+    def __init__(self, model, clock=None):
+        """model: a PrefillDecodeModel in the workbench + pool form. clock: the host calls of a decode pass timed
+        one by one (pass_clock.PassClock, shown by /stats as ``pass_clock``); None: HY4_PASS_CLOCK=1."""
         assert getattr(model, "pooled", False), "PrefillDecodeModel(pool_frames=): the workbench + pool form"
         self.model = model
+        if clock is None:
+            clock = os.environ.get("HY4_PASS_CLOCK", "0") == "1"
+        self.clock = getattr(model, "_pass_clock", None)  # (one clock a model: a second engine on it shares it)
+        if clock and self.clock is None:
+            from models.experimental.hy4_preview.fused.serve.pass_clock import PassClock
+
+            self.clock = model._pass_clock = PassClock().install(model)
         self.rows, self.chunk = model.rows, model.prefill_chunk
+        self.grid = int(model.prefill_grid)  # a prefill pass starts at a multiple of it (the scheduler's restart grid)
         self.pool_frames = model.pool_frames  # frames of 8,192 positions the store manages
         self.bench_frames = model.bench_frames
         self.max_context = model.max_positions  # prompt + output of one conversation
@@ -42,13 +52,32 @@ class BoardEngine:
         self.block_rows, self.accepted = {}, {}  # blocks by their rows; by (drafts, drafts accepted)
         self._cost = None
 
+    def set_grid(self, grid: int) -> None:
+        """A prefill pass may start at a multiple of ``grid`` from now on: PrefillDecodeModel.prefill_grid (the
+        stack's ONE trace takes a chunk from any 32-row tile; the grid is the host's rule) and this engine's. On the
+        thread that owns the device (the scheduler calls it there, on a cleared store)."""
+        grid = int(grid)
+        assert grid >= 32 and grid % 32 == 0 and self.chunk % grid == 0, f"prefill_grid {grid}"
+        self.model.prefill_grid = grid
+        self.grid = grid
+
     @classmethod
     def open(cls, **kwargs) -> "BoardEngine":
         """Open the mesh and build the model (PrefillDecodeModel.open's arguments; pool_frames defaults to "auto")."""
         from models.experimental.hy4_preview.fused.model.prefill_decode_model import PrefillDecodeModel
 
         kwargs.setdefault("pool_frames", "auto")
-        return cls(PrefillDecodeModel.open(**kwargs))
+        clock = kwargs.pop("pass_clock", None)
+        sync = kwargs.pop("sync_before_read", None)  # (DecodeModel.sync_before_read: the wait releases the lock)
+        spin = kwargs.pop("spin_wait", None)  # (serve/spin_wait.py: the host busy for most of a pass's wait)
+        engine = cls(PrefillDecodeModel.open(**kwargs), clock=clock)
+        if sync is not None:
+            engine.model.dm.sync_before_read = bool(sync)
+        if spin:
+            from models.experimental.hy4_preview.fused.serve.spin_wait import SpinWait
+
+            engine.model.dm.spin = SpinWait()
+        return engine
 
     def close(self) -> None:
         self.model.close()
@@ -58,6 +87,10 @@ class BoardEngine:
         self.busy_s[kind] += seconds
         self.count[name] += 1
         self.last[name] = seconds
+        if self.clock is not None and name == "decode":
+            self.clock.in_decode = False
+            self.clock.s["pass"] = self.clock.s.get("pass", 0.0) + seconds
+            self.clock.n["pass"] = self.clock.n.get("pass", 0) + 1
 
     # ---- the six operations --------------------------------------------------------------------------------------
     def copy_in(self, pairs: Sequence[tuple]) -> None:
@@ -102,6 +135,8 @@ class BoardEngine:
 
     def decode_pass(self, steps: Sequence[tuple]) -> list:
         assert 0 < len(steps) <= self.rows
+        if self.clock is not None:
+            self.clock.in_decode = True
         t0 = time.perf_counter()
         out = self.model.decode(steps)
         self._spent("decode", "decode", t0)
@@ -119,6 +154,8 @@ class BoardEngine:
 
         live = sum(len(b.rows) for b in blocks)
         assert 0 < live <= self.rows
+        if self.clock is not None:
+            self.clock.in_decode = True
         t0 = time.perf_counter()
         out = [BlockResult(*r) for r in self.model.decode_blocks(blocks)]
         self._spent("decode", "decode", t0)

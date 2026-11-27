@@ -56,11 +56,15 @@ class BlockSim(PolicySim):
         self._rng = random.Random(cfg.accept_seed)
         self._rot = 0
         self.width_rows = {}  # rows a decoding request held -> row passes
+        self.joint = {}  # (conversations decoding, rows in use) -> passes
+        self.n_short = 0  # requests prefilled by one short pass (cfg.prefill_short_tokens)
 
     # ---- admission: a small delta goes to the decode rows -------------------------------------------------------
     def _admit(self):
         if not self.feed_max:
-            return super()._admit()
+            if self.cfg.prefill_short_tokens <= 0:
+                return super()._admit()
+            return self._admit_short()
         p = self.p
         while self.wait_slot:
             run = self.wait_slot[0]
@@ -104,6 +108,99 @@ class BlockSim(PolicySim):
                 self.pfq.append(run)
         self._kick()
 
+    def _admit_short(self):
+        """PolicySim._admit with the short pass: a request whose new tokens are at most cfg.prefill_short_tokens is
+        prefilled from its exact position (no restart on the grid) in one pass of cfg.prefill_short_s."""
+        p, cfg = self.p, self.cfg
+        while self.wait_slot:
+            run = self.wait_slot[0]
+            r = run.req
+            st = self.streams.setdefault(run.skey, base._Stream())
+            need = r.isl + r.osl
+            if not self._room(st, need):
+                break
+            self.wait_slot.popleft()
+            cached = st.cached if st.has_slot else 0
+            if r.lcp > 0 or not self.fix_compaction:
+                lcp = r.lcp or cached
+            else:
+                lcp = cached if r.rid in self.first_of_stream else 0
+            keep = min(cached, lcp)
+            st.has_slot = True
+            self.kv_used += need - st.tokens
+            st.tokens = need
+            st.busy = True
+            delta = r.isl - keep
+            run.pf_short = 0 < delta <= cfg.prefill_short_tokens
+            if run.pf_short:
+                start = keep
+                self.n_short += 1
+            else:
+                start = r.isl if keep >= r.isl else keep // p.start_grid * p.start_grid
+            run.pf_pos, run.pf_left = start, r.isl - start
+            run.pf_tokens = run.pf_left
+            run.saved = start
+            run.swaps = 0
+            run.t_admit = self.now
+            self.admit_seq += 1
+            run.admit_seq = self.admit_seq
+            self.pf_tokens += run.pf_left
+            self.pf_tokens_evicted += max(lcp - keep, 0)
+            if run.pf_left <= 0:
+                self._to_decode(run)
+            else:
+                self.pfq.append(run)
+        self._kick()
+
+    def _chunk_pass(self):
+        cfg = self.cfg
+        if cfg.prefill_short_tokens <= 0:
+            return super()._chunk_pass()
+        for q in self.pfq:
+            q.passes_left = 1 if getattr(q, "pf_short", False) else -(-q.pf_left // cfg.chunk)
+            q.max_new = q.req.osl
+        run = pol.pick_prefill(self.pfq, cfg.queue)
+        if not getattr(run, "pf_short", False):
+            return super()._chunk_pass()
+        # one short pass: the cached prefix copied in, the delta's frames copied out
+        extra = 0.0
+        if self.bench is not run:
+            other = self.bench
+            if other is not None and other.pf_pos > other.saved:
+                extra += cfg.copy_cost(-(-other.pf_pos // sim_policy.FRAME) - other.saved // sim_policy.FRAME, out=True)
+                other.saved = other.pf_pos
+                other.swaps += 1
+                self.n_swap += 1
+            if run.pf_pos > 0:
+                extra += cfg.copy_cost(-(-run.pf_pos // sim_policy.FRAME), out=False)
+            self.bench = None  # (the workbench holds this request's rows for the pass; a prefill put aside copies in again)
+        take = run.pf_left
+        extra += cfg.copy_cost(-(-(run.pf_pos + take) // sim_policy.FRAME) - run.saved // sim_policy.FRAME, out=True)
+        if not self.store_costs:
+            extra = 0.0
+        dt = cfg.prefill_short_s + extra
+        self.busy = True
+        self.n_chunk += 1
+        self.chunk_real += take
+        self.t_store += extra
+        t0 = self.now
+
+        def done():
+            self.busy = False
+            self.t_prefill += min(self.now, self.T) - t0
+            run.pf_pos += take
+            run.pf_left = 0
+            self.decode_since_prefill = 0
+            self.prefill_since_decode += 1
+            self.prefill_run_max = max(self.prefill_run_max, self.prefill_since_decode)
+            self.pfq.remove(run)
+            run.pf_done = self.now
+            run.row_passes = 0
+            self.ready.append(run)
+            self._kick()
+
+        self._at(self.now + dt, done)
+
     # ---- a decode pass: one row a bound request, the spare rows as blocks ------------------------------------------
     def _decode_pass(self):
         cfg = self.cfg
@@ -116,7 +213,7 @@ class BlockSim(PolicySim):
                 self.bound[i].row_passes = 0
                 self.tables_dirty = True
         users = [b for b in self.bound if b is not None]
-        if cfg.pass_rows:
+        if cfg.pass_rows or cfg.pass_a_s > 0:
             return self._measured_pass(users)
         width = {id(u): 1 for u in users}
         spare = cfg.rows - len(users)
@@ -200,11 +297,17 @@ class BlockSim(PolicySim):
             self._ge = tuple(sum(h[k:]) / sum(h) for k in (1, 2, 3))
         dt = 0.0
         if self.tables_dirty:  # the binding changed: the rows are dealt again, the tables written
-            dealt = pol.deal_rows(
-                len(users), cfg.rows, self.verify, self._ge, cfg.decode_cost, 0.0 if cfg.draft_always else cfg.draft_pass_s, self._rot,
-                pol.block_weights(cfg.block_rule, [u.req.osl for u in users], [u.out for u in users], cfg.block_young),
-                cfg.block_rule == "short_floor",
-            )
+            # (deal_cost: the cost function the rows are DEALT with when it is not the pass's own: the board's
+            # scheduler deals with BoardEngine.pass_cost, the measured halves' model)
+            cost = getattr(self, "deal_cost", None) or cfg.decode_cost
+            if cfg.block_rule in ("rate", "rate_whole"):
+                dealt = pol.deal_rows_rate(len(users), cfg.rows, self.verify, self._ge, cost, self._rot, cfg.block_rule == "rate_whole")
+            else:
+                dealt = pol.deal_rows(
+                    len(users), cfg.rows, self.verify, self._ge, cost, 0.0 if cfg.draft_always else cfg.draft_pass_s, self._rot,
+                    pol.block_weights(cfg.block_rule, [u.req.osl for u in users], [u.out for u in users], cfg.block_young),
+                    cfg.block_rule == "short_floor",
+                )
             self._rot += 1
             for u, w in zip(users, dealt):
                 u.dealt = w
@@ -218,6 +321,7 @@ class BlockSim(PolicySim):
         for u in users:  # cut to the drafts there are (none in a request's first pass) and to the tokens left
             width[id(u)] = max(1, min(u.dealt, 1 + getattr(u, "drafts", 0), int(u.req.osl - u.out)))
         live = sum(width.values())
+        self.joint[(len(users), live)] = self.joint.get((len(users), live), 0) + 1
         tail = (cfg.draft_always and self.verify > 1) or any(u.dealt > 1 for u in users)
         dt += cfg.decode_cost(live) + (cfg.draft_pass_s if tail else 0.0)  # the drafter
         dt += cfg.step_pass_s if any(u.dealt > 2 for u in users) else 0.0  # (a block wants more than one draft)
@@ -276,7 +380,13 @@ class BlockSim(PolicySim):
         counted = [x for x in self.runs if x.done is not None and x.done <= D + (self.grace if self.stop_arrivals_at else 0.0)]
         per_user = sorted((x.req.osl - 1) / (x.done - x.first) for x in counted if x.req.osl > 1 and x.done > x.first)
         ttft = sorted(x.first - x.arrive for x in counted if x.first is not None)
+        # the client's "E2E Output Token Throughput": tokens / request latency (first-token time included)
+        e2e = sorted(x.req.osl / (x.done - x.arrive) for x in counted if x.done > x.arrive)
         q = lambda a, f: a[min(len(a) - 1, int(len(a) * f))] if a else None
+        r.update(
+            e2e_avg=statistics.fmean(e2e) if e2e else None, e2e_p50=q(e2e, 0.5), ttft_p50=q(ttft, 0.5),
+            passes_by_users_rows={f"{u}x{n}": v for (u, n), v in sorted(self.joint.items())}, short_prefills=self.n_short,
+        )
         r.update(
             per_user_avg=statistics.fmean(per_user) if per_user else None, per_user_p50=q(per_user, 0.5),
             per_user_p90=q(per_user, 0.9), per_user_requests=len(per_user),
@@ -307,7 +417,7 @@ def simulate(workload, cfg: ServeConfig, concurrency=8, duration=900.0, **opts) 
 def line(label, r) -> str:
     f = lambda v, d=1: "   -" if v is None else f"{v:.{d}f}"
     return (
-        f"{label:58s} per user {f(r['per_user_avg'])} / {f(r['per_user_p50'])} / {f(r['per_user_p90'])}  total "
+        f"{label:58s} per user {f(r['per_user_avg'])} / E2E {f(r.get('e2e_avg'))} (per user p50 {f(r['per_user_p50'])} p90 {f(r['per_user_p90'])})  total "
         f"{f(r['client_tokens_per_s'])} tok/s  requests {r['client_requests']:4d}  TTFT p50 {f(r['ttft_p50_counted'], 2)} "
         f"p90 {f(r['ttft_p90_counted'], 2)} s  prefill {100 * r['prefill_share']:.0f} % ({r['prefill_passes']} passes)  rows "
         f"{f(r['rows_per_pass'], 2)}  fed {r['fed_requests']}"

@@ -50,6 +50,18 @@
 #if defined(COMPILE_FOR_NCRISC) || defined(COMPILE_FOR_BRISC)
 #include "api/dataflow/dataflow_api.h"
 #else
+// HY4_IHC_OPT_SIZE (op.py: the environment's HY4_IHC_OPT_SIZE; unset: the build as it is, -O3): the compute part built
+// smaller. Its three threads are 24.9 KB at -O3 and make the site the LARGEST kernel group of P1, of the MLP program
+// and of HEAD: with P2's 22.4 KB the three programs of a layer do not fit the default kernel-config ring (70.7 KB)
+// and about one launch a layer is recorded with a stall (fused/model tests/test_launch_ring.py). 1: -Os, 2: -O2,
+// 3: -Oz.
+#if defined(HY4_IHC_OPT_SIZE) && HY4_IHC_OPT_SIZE == 1
+#pragma GCC optimize("Os")
+#elif defined(HY4_IHC_OPT_SIZE) && HY4_IHC_OPT_SIZE == 2
+#pragma GCC optimize("O2")
+#elif defined(HY4_IHC_OPT_SIZE) && HY4_IHC_OPT_SIZE == 3
+#pragma GCC optimize("Oz")
+#endif
 #include "api/compute/cb_api.h"
 #include "api/compute/common.h"
 #include "api/compute/compute_kernel_api.h"
@@ -419,7 +431,12 @@ void kernel_main() {
 #else
         constexpr uint32_t block_args = 0;
 #endif
-        constexpr uint32_t arg = 3 + 2 * K + (norm_out ? 7 + block_args : 0);
+#ifdef HY4_IHC_READY2
+        constexpr uint32_t ready2_args = 3;  // (op.py NormOut.sender2: the second sender core, its ready word, its bit)
+#else
+        constexpr uint32_t ready2_args = 0;
+#endif
+        constexpr uint32_t arg = 3 + 2 * K + (norm_out ? 7 + block_args + ready2_args : 0);
         if constexpr (stream_table) {
             // the second half of the fn^T pages of this core's run (reader: fetch_site_stream); three arguments: the
             // table's address, the bank, the run's offset
@@ -575,6 +592,16 @@ void kernel_main() {
                 }
                 noc_semaphore_inc(
                     get_noc_addr(sx, sy, get_arg_val<uint32_t>(base + 2)), get_arg_val<uint32_t>(base + 3));
+#ifdef HY4_IHC_READY2
+                // (op.py NormOut.sender2: the broadcast over the fabric's two links: the cores of the second half wrote
+                // their shards into the second sender core's staging; its op is made ready with the first's)
+                {
+                    const uint32_t s2 = get_arg_val<uint32_t>(base + 7);
+                    noc_semaphore_inc(
+                        get_noc_addr(s2 & 0xFFFF, s2 >> 16, get_arg_val<uint32_t>(base + 8)),
+                        get_arg_val<uint32_t>(base + 9));
+                }
+#endif
                 noc_async_atomic_barrier();
                 // measurement: this kernel's start and the moment the op was made ready (wall clock, low words)
                 const uint32_t stamps = get_arg_val<uint32_t>(base + 6);

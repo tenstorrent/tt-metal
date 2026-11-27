@@ -80,8 +80,9 @@ void kernel_main() {
     stat[stat_last] = 0xFFFFFFFFu;
     hy4_proj_hub_prepare();
 
-    if (hy4l::wait_word(hy4l::W_X, 1, hy4l::ST_X)) {
-        hy4l::take_word(hy4l::W_X, 1);
+    // (HY4L_X_PARTS: 1, or 2 when the broadcast comes as two ops over the fabric's two links)
+    if (hy4l::wait_word(hy4l::W_X, HY4L_X_PARTS, hy4l::ST_X)) {
+        hy4l::take_word(hy4l::W_X, HY4L_X_PARTS);
     }
     hy4l::stamp(1);
     hy4_proj_hub_send();
