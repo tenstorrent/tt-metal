@@ -143,6 +143,7 @@ class LayerIo:
         keep_out=False,
         mask=None,
         stamps=None,
+        relay=None,
         early=False,
         x4q=None,
         push=None,
@@ -169,6 +170,9 @@ class LayerIo:
         # stamps (measurement): L1 address, the same on every attention core, of 4 persistent words for the io
         # kernel's wall-clock stamps (kernels/sm_attn_io.cpp SM_STAMP); None: none, the kernel's text as it is
         self.stamps = None if stamps is None else int(stamps)
+        # relay: the L1 address (the same on every reader core) of persistent memory for the K relay of a two-converter
+        # S-block (kernels/sm_mcast.cpp SM_K_RELAY: K_RELAY_BYTES of it), or None
+        self.relay = None if relay is None else int(relay)
         self.mask = None if mask is None else int(mask)
         self.arena, self.final_offset = arena, int(final_offset)
         self.q_go, self.q_landing, self.local_word, self.group_words = (
@@ -197,6 +201,10 @@ class SparseMla:
         # landing core's two interfaces serve half each. Both kernels only issue unicast transactions.
         # None: the environment's HY4_SM_SPLIT_NOC ("1": on), else off.
         self.split_noc = os.environ.get("HY4_SM_SPLIT_NOC") == "1" if split_noc is None else bool(split_noc)
+        # k_relay (HY4_SM_K_RELAY=1; two converters an S-block, 8 token rows): kernels/sm_mcast.cpp SM_K_RELAY
+        self.k_relay = os.environ.get("HY4_SM_K_RELAY") == "1" and cfg.converters == 2 and cfg.users <= cfg.groups
+        self.k_relay_bytes = cfg.slabs * cfg.dht * 2048  # two chunks' odd slabs: (slabs / 2) x 2 slabs of K tiles
+        self.relay_own = None
         # conv_batch: tiles a DEST section of the converter's scale multiply (0: one, the kernel's text as it was;
         # HY4_SM_CONV_BATCH=1 in the environment: 4)
         self.conv_batch = 4 if os.environ.get("HY4_SM_CONV_BATCH") == "1" else 0
@@ -736,6 +744,29 @@ class SparseMla:
             [("SM_STAMP_R", f"{layer_io.stamps}u")] if layer_io is not None and layer_io.stamps is not None else []
         )
         fwd = [("SM_FWD_COUNTS", f"{self.fwd_counts}u")] if self.fwd_counts is not None else []
+        # (the K relay of a two-converter S-block, HY4_SM_K_RELAY=1: the second converter core's slabs go through the
+        # first one's sender; the relay memory is the layer's when it gives one, else a tensor of this piece's own)
+        relay = []
+        if self.k_relay:
+            if layer_io is not None and layer_io.relay is not None:
+                relay_at = layer_io.relay
+            else:
+                if self.relay_own is None:
+                    from models.experimental.hy4_preview.fused.layer_common import transport as _tp
+
+                    self.relay_own = _tp.core_buffer(
+                        self.device,
+                        [c for blk in self.blocks for c in blk.readers],
+                        self.k_relay_bytes,
+                        ttnn.uint32,
+                        width=256,
+                    )
+                    ttnn.synchronize_device(self.device)
+                from models.experimental.hy4_preview.fused.layer_common import transport as _tp
+
+                relay_at = _tp.address(self.relay_own)
+            assert relay_at % 64 == 0, relay_at
+            relay = [("SM_K_RELAY", f"{relay_at}u")]
         kernels = self._reader_kernels(
             kv, sel, layer, fidelity=convert_fidelity, defines=defines, ranges=ranges, counts=counts, stamp=stamp_r
         ) + [
@@ -744,7 +775,7 @@ class SparseMla:
                 core_ranges=self.readers,
                 compile_time_args=sel_ct,
                 named_compile_time_args=named_r,
-                defines=list(defines) + self.mcast_defines + k_defines + stamp_r + fwd + self._rstamp(),
+                defines=list(defines) + self.mcast_defines + k_defines + stamp_r + fwd + self._rstamp() + relay,
                 common_runtime_args=[sel.buffer_address()] + self.coords + k_args,
                 config=_dm(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.NOC_0),
             ),

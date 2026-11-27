@@ -106,6 +106,135 @@ void kernel_main() {
     uint32_t tm_sum[4] = {0, 0, 0, 0}, tm_max[4] = {0, 0, 0, 0}, tm_first = 0;
     const uint32_t tm_start = get_timestamp_32b();
 #endif
+#ifdef SM_K_RELAY
+    // SM_K_RELAY (op.py SparseMla / HY4_SM_K_RELAY=1 with two converters an S-block; the define's value: the L1
+    // address, the same on every reader core, of RELAY_SLABS x 2 slabs of persistent memory): the block's SECOND
+    // converter core reads and converts its slabs (the odd ones of a chunk) beside the first, but does not multicast
+    // them (its own multicast wraps around the chip: layout.py). It writes each into the first converter core's
+    // relay memory (a unicast to the core next to it) and counts the chunk in that core's copy of sem_data (a word
+    // of the readers that nothing else uses: the receivers' copies are the K sender's). The first core's sender
+    // multicasts its own slabs as they come, every missing slab as a copy of ITS first slab (what the one-converter
+    // form sends: the receivers' K buffer is the same in every byte), then the second core's slabs out of the relay
+    // memory, tells the receivers for both converters (sem_data + NCONV) and counts the chunk back in the second
+    // core's copy of sem_data: the relay slot of a chunk's parity is written again only after that count.
+    // Every wait on the other core is bounded; on expiry the receivers get the error flag and the kernel goes on.
+    static_assert(NCONV == 2 && SLABS % 2 == 0, "the relay form: two converters an S-block");
+    constexpr uint32_t RELAY_SLABS = SLABS / 2;
+    volatile tt_l1_ptr uint32_t* peer_count = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_data);
+    const uint64_t peer = get_noc_addr(at.reader_x, at.reader_y + (1 - conv), 0);
+    uint32_t chunks = 0, relayed = 0;  // relayed: chunks so far in which the second converter has a slab
+    sm::for_each_chunk<USERS, GROUPS, CHUNK>(counts, role.block, [&](uint32_t, uint32_t, uint32_t valid) {
+        const uint32_t slabs = sm::ceil_div(valid, sm::TILE_ROWS);
+        const uint32_t own = sm::own_slabs<NCONV>(slabs, conv);
+        const uint32_t own1 = sm::own_slabs<NCONV>(slabs, 1);
+        const uint32_t dst = k_base + (chunks % 2) * SLABS * slab_bytes;
+        const uint32_t slot = SM_K_RELAY + (relayed % 2) * RELAY_SLABS * slab_bytes;
+        ++chunks;
+        relayed += own1 ? 1 : 0;
+        if (conv == 1) {
+            if (own == 0) {
+                return;
+            }
+            if (relayed > 2 && !sm::wait_min_bounded(peer_count, relayed - 2)) {
+                noc_semaphore_inc_multicast(rect | sem_err, 16u, DESTS);
+            }
+            for (uint32_t i = 0; i < own; ++i) {
+                cb_wait_front(cb_kout, DHt);
+#ifdef SM_RSTAMP
+                if (rs_slab < 2) {
+                    rs[10 + 2 * rs_slab] = get_timestamp_32b();
+                }
+#endif
+                noc_async_write(get_read_ptr(cb_kout), peer | (slot + i * slab_bytes), slab_bytes);
+                noc_async_writes_flushed();  // the slab has left this core: the converter may reuse its memory
+#ifdef SM_RSTAMP
+                if (rs_slab < 2) {
+                    rs[11 + 2 * rs_slab] = get_timestamp_32b();
+                }
+                ++rs_slab;
+#endif
+                cb_pop_front(cb_kout, DHt);
+            }
+            noc_async_write_barrier();  // the slabs are in the first core's relay memory before it is told
+            noc_semaphore_inc(peer | sem_data, 1);
+            return;
+        }
+        if (!sm::wait_min_bounded(ready, chunks * DESTS)) {
+            noc_semaphore_inc_multicast(rect | sem_err, 16u, DESTS);
+        }
+#ifdef SM_RSTAMP
+        if (chunks == 1) {
+            rs[15] = get_timestamp_32b();
+        }
+#endif
+        for (uint32_t i = 0; i < own; ++i) {
+            cb_wait_front(cb_kout, DHt);
+            const uint32_t src = get_read_ptr(cb_kout);
+#ifdef SM_RSTAMP
+            if (rs_slab < 2) {
+                rs[10 + 2 * rs_slab] = get_timestamp_32b();
+            }
+#endif
+#ifdef SM_STAMP_R
+            if (stamps_r[3] == 0) {
+                stamps_r[3] = get_timestamp_32b();
+            }
+#endif
+            noc_async_write_multicast(src, rect | (dst + i * NCONV * slab_bytes), slab_bytes, DESTS);
+            if (i == 0) {
+                for (uint32_t slab = slabs; slab < SLABS; ++slab) {
+                    noc_async_write_multicast(src, rect | (dst + slab * slab_bytes), slab_bytes, DESTS);
+                }
+            }
+            noc_async_writes_flushed();
+#ifdef SM_RSTAMP
+            if (rs_slab < 2) {
+                rs[11 + 2 * rs_slab] = get_timestamp_32b();
+            }
+            ++rs_slab;
+#endif
+            cb_pop_front(cb_kout, DHt);
+        }
+        if (own1) {
+            if (sm::wait_min_bounded(peer_count, relayed)) {
+#ifdef SM_RSTAMP
+                rs[12] = get_timestamp_32b();  // (the second core's slabs of the chunk are in the relay memory)
+#endif
+                for (uint32_t i = 0; i < own1; ++i) {
+                    noc_async_write_multicast(
+                        slot + i * slab_bytes, rect | (dst + (1 + i * NCONV) * slab_bytes), slab_bytes, DESTS);
+                }
+            } else {
+                noc_semaphore_inc_multicast(rect | sem_err, 16u, DESTS);
+            }
+        }
+        noc_async_write_barrier();  // every slab has landed before the receivers are told
+#ifdef SM_STAMP_R
+        if (own) {
+            stamps_r[7] = get_timestamp_32b();
+        }
+#endif
+#ifdef SM_RSTAMP
+        if (own) {
+            rs[14] = get_timestamp_32b();
+        }
+#endif
+        noc_semaphore_inc_multicast(rect | sem_data, NCONV, DESTS);
+        if (own1) {
+            noc_semaphore_inc(peer | sem_data, 1);
+        }
+    });
+    if (conv == 1) {
+        // the first core has taken every chunk (so nothing of this launch is still to come into this core's
+        // words), and the receivers' reservations, which this core does not wait for chunk by chunk, are all in
+        sm::wait_min_bounded(peer_count, relayed);
+        sm::wait_min_bounded(ready, chunks * DESTS);
+    }
+    noc_async_write_barrier();
+    noc_async_atomic_barrier();
+    noc_semaphore_set(ready, 0);
+    noc_semaphore_set(peer_count, 0);
+#else
     uint32_t chunks = 0;
     sm::for_each_chunk<USERS, GROUPS, CHUNK>(counts, role.block, [&](uint32_t, uint32_t, uint32_t valid) {
         const uint32_t slabs = sm::ceil_div(valid, sm::TILE_ROWS);
@@ -203,6 +332,7 @@ void kernel_main() {
 #endif
     noc_async_atomic_barrier();
     noc_semaphore_set(ready, 0);  // every increment has been waited for: zero again for the next launch
+#endif
 #ifdef SM_MCAST_TIMING
     {
         volatile tt_l1_ptr uint32_t* w = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(SM_MCAST_TIMING);

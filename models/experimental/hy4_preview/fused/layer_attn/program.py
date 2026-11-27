@@ -115,6 +115,9 @@ A_CHAIN = 73_728
 A_POST_X, A_POST_OUT, A_POST_META, A_POST_STATUS = 0, 24_576, 122_880, 124_416
 # attention cores: the final partial of (user = S-block, head group), [max / sum tile | 16 O tiles]
 A_ATT_FINAL = 0
+# reader cores (8-row layout; no other role there): the K relay of a two-converter S-block, 147,456 B (sparse_mla
+# kernels/sm_mcast.cpp SM_K_RELAY)
+A_K_RELAY = 32_768
 PART = 17 * ROW_TILE  # 8,704
 GROUP_BYTES = L.ROWS * PART  # 69,632: the 8 users' partials of one head group
 NONE = 0xFFFF
@@ -1120,6 +1123,10 @@ class AttnLayer:
         """The KV storage (the prefill stack's packed rows, one mesh tensor), the selection table (uint32
         [1, 1, 1 + users, topk] per chip: sparse_mla's contract) and the layer's index in the storage's slots.
         keep_out: the attention cores also write their partials to the ``out`` tensor (tests)."""
+        # (HY4_SM_CONVERTERS=2: both reader / converter cores of an S-block work, the second one's slabs relayed through
+        # the first one's K sender when HY4_SM_K_RELAY=1: sparse_mla kernels/sm_mcast.cpp SM_K_RELAY)
+        if os.environ.get("HY4_SM_CONVERTERS") == "2" and cfg.converters != 2:
+            cfg = dataclasses.replace(cfg, converters=2)
         if self.sm is None or self.sm.cfg != cfg:
             self.sm = SparseMla(cfg, self.mesh, k_first=True, frames=True if self.reader_frames else None)
             dram = lambda n, w: ttnn.from_torch(
@@ -1968,6 +1975,8 @@ class AttnLayer:
             mask=tp.address(self.mask) if r16 else None,
             # (timing: the io kernels' stamps in the attention cores' transport stamp words, which nothing else uses)
             stamps=t.word_address(tp.W_STAMP) if self.timing else None,
+            # (the K relay's memory: the reader cores' arena copies, which have no role on an 8-row layout)
+            relay=self.at(A_K_RELAY) if lay.cap == L.ROWS and sm.k_relay else None,
             early=self.early_q,
             x4q=(c, [self.at(A_X4Q_PIECES + k * X4Q_PIECE) for k in range(4)]) if self.x4 == "quad" else None,
             # (cb_over: the attention cores' query pages and partial buffers in the arena's range above every role
