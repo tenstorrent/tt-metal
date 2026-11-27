@@ -69,6 +69,15 @@ beta7 has seeds 0-1 only, so no VBench there: PSNR, PCC, audio cosine and stills
 
 - blx04 broker job 803: `v1` line, try 1 (submitted 04:16 PST 11-27). Later ids: `chain807.results`.
 
+## Wake probe
+
+`wake807.sh v1|final` (read-only, model-free): passes when the v1.0 read-out (or, for `final`, the chain and the
+VBench runner) is done, when `chain807.results` has a failure line not yet counted in `wake807.known`, when a Sol
+cold row has no density, when the VBench runner ended non-zero, or at 10:30 PST 11-27 (report before 12:00 PST).
+
+Known deviation: `run807.sh` uses #772's kernel JIT cache (`/home/smarton/fasth3/data/t772/jit`) as #772's env does,
+so a t807 job may add kernel entries there (hash-keyed, the same binaries; FastH3 jobs never overlap on the broker).
+
 ## Next step at a wake
 
 1. `cat tt-project/t807/chain807.results`; `cat tt-project/t807/eval-v1.md` once `eval-v1.done` exists; `fit.json`.
