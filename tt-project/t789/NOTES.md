@@ -38,6 +38,11 @@ A first foreground submit of run A at 01:35 PST was cut by my own 285 s timeout 
 the tree `t789` at the head and an empty run folder (removed). No Slurm job came of it.
 
 ## Next step (the judging wake)
+0. `judge789.sh` (detached as `judge789` from run 3025; log and rc in `tt-project/state/runs/3025/`) already does
+   the mechanical part: it waits for both runs, fetches them, writes `/home/smarton/fasth3/data/t789/rows-a158.txt`
+   and `rows-b243.txt` (`rows789.py`: medians per forwards and k, change against k=0, residue), links run A's
+   8-forward clips and runs `post789.sh` (sheets, VBench, audio → `/home/smarton/fasth3/data/t789/cmp`), then
+   writes `judge.done`. The wake reads those files and judges; steps 1-3 below are what it did, for a redo by hand.
 1. `tt-project/t789/wait789.sh` exits 0 → for each run in exa.runs: `tt-project/exabox/submit.sh status <run>`,
    then `tt-project/exabox/submit.sh fetch <run>` → `/home/smarton/fasth3/data/exabox/<run>/out/f<frames>_<arm>/`.
    A run that ended `RUN_RC=1` with exit 75 jobs only ran out of repeats: submit it again (the store resumes).
