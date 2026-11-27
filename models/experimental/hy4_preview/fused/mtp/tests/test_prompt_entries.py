@@ -68,6 +68,7 @@ WINDOWS = [int(v) for v in os.environ.get("HY4_PE_WINDOWS", "").split(",") if v]
 FED = os.environ.get("HY4_PE_FED", "1") == "1"
 MARGINS = os.environ.get("HY4_PE_MARGINS", "1") == "1"
 TIME = int(os.environ.get("HY4_PE_TIME", "6"))
+TIMEPASS = os.environ.get("HY4_PE_TIMEPASS", "1") == "1"  # stage drafts: every arm's last pass timed on the device
 SOAK = int(os.environ.get("HY4_PE_SOAK", "200"))
 CHUNK, FRAME = fr.PERIOD, fr.FRAME_TOKENS
 
@@ -305,6 +306,10 @@ def one_prompt(model, label, rows, FA, FB, hub, name, ids, N, has_rows):  # noqa
                 model, rows, ids, N, GEN, start, hub if arm == "level" else None
             )
             three = sum(v for (d, _), v in hist.items() if d == 3)
+            # (the arm's last pass on the device alone: its trace 20 times back to back, 3 times)
+            device_ms = [round(model.dm.time_pass(20), 3) for _ in range(3)] if TIMEPASS else None
+            ahead = ids[N : N + GEN]
+            recorded = sum(a == b for a, b in zip(tokens, ahead))
             runs[arm] = (tokens, anchors, passes)
             by = {}
             for q, (d, _) in sorted(anchors.items()):
@@ -314,7 +319,10 @@ def one_prompt(model, label, rows, FA, FB, hub, name, ids, N, has_rows):  # noqa
                 f"HY4_PE {label} DRAFTS {name} ({N} prompt tokens through the stack in {len(times)} passes of "
                 f"{sum(times) / len(times):.2f} s) arm {arm} (the layer's entries from position "
                 f"{0 if start is None else start}): {GEN} tokens in {passes} passes: {GEN / passes:.3f} tokens a pass; "
-                f"{1e3 * call_s:.2f} ms a call; anchors by drafts handed on {by}; blocks by drafts:accepted "
+                f"{1e3 * call_s:.2f} ms a call"
+                + (f", its last pass on the device {device_ms} ms" if device_ms else "")
+                + (f"; {recorded} of the first {len(ahead)} tokens are the recording's" if has_rows else "")
+                + f"; anchors by drafts handed on {by}; blocks by drafts:accepted "
                 f"{ {f'{d}:{a}': v for (d, a), v in sorted(hist.items())} }; of the {three} blocks with 3 drafts: none accepted "
                 f"{sum(v for (d, a), v in hist.items() if d == 3 and a == 0) / max(three, 1):.3f}, all "
                 f"{sum(v for (d, a), v in hist.items() if d == 3 and a == 3) / max(three, 1):.3f}; draft 1 right in "
@@ -330,7 +338,7 @@ def one_prompt(model, label, rows, FA, FB, hub, name, ids, N, has_rows):  # noqa
             )
             assert not status, status
             assert tokens == runs["own"][0], f"arm {arm}: the committed tokens differ from arm own's"
-        if FED and ENTRIES:
+        if FED and ENTRIES and has_rows:  # (a prompt fed by decode passes: the short recordings only)
             tokens, anchors, _ = runs["level"]
             line = ids[:N] + tokens
             if os.environ.get("HY4_PE_FED_INIT", "0") == "1":
