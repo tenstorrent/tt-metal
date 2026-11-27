@@ -1158,7 +1158,7 @@ class DecodeModel:
         for b in blocks:  # (a block may say ``forced``: the token behind row j where it is not the model's to choose,
             # a prompt's tail fed by decode passes: that row's fill takes it instead of the head's id)
             for j, t in enumerate(getattr(b, "forced", None) or ()):
-                forced[b.rows[j]] = int(t)
+                forced[b.rows[j]] = None if t is None else int(t)
         self.draft_block.set_forced(forced)
         advance = [1] * ROWS
         for b in blocks:  # (every draft accepted: the next block of the same width starts len(rows) further on)
