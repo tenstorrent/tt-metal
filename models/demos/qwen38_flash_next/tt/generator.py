@@ -39,6 +39,14 @@ def user_slots(n_users, rows, cols):
     return [(i % rows) * cols + i // rows for i in range(n_users)]
 
 
+def slot_index_tensors(slots, cols):
+    """Users' slots (row * cols + column, unique) -> (rows, columns) int64 [n] each: grid[rows, columns] indexes every
+    user's chip of a [rows, cols, ...] grid at once (gather, or scatter with an assignment)."""
+    slots = torch.as_tensor(slots, dtype=torch.long)
+    assert slots.unique().numel() == slots.numel(), f"two users on one chip: {slots.tolist()}"
+    return slots // cols, slots % cols
+
+
 class Generation(NamedTuple):
     tokens: torch.Tensor  # [batch, n] generated ids, n <= max_new_tokens; a user's tokens after its EOS are that EOS
     finished: list  # [batch] whether the user reached an EOS
@@ -299,7 +307,8 @@ class Qwen38FlashNextGenerator:
         done = [int(t) in eos and stop_at_eos or max_new_tokens == 1 for t in first]
         batch = SpeculativeBatch(n, k)
         batch.start([p.tolist() for p in prompts], first.tolist())
-        cell = [divmod(s, model.cols) for s in self.slots]
+        # Each user's chip as index tensors: grid[slot_rows, slot_cols] is user i's cell for every user at once.
+        slot_rows, slot_cols = slot_index_tensors(self.slots, model.cols)
         if self.trace:
             verifiers = {w: self._verify_traces[w] for w in widths}  # the warm-up (in prefill_forward) captured them
         else:  # before the first MTP draft: they prepare the chains the drafts write their residuals into
@@ -324,10 +333,10 @@ class Qwen38FlashNextGenerator:
         verifier = verifiers[width]
 
         def grid(values, dtype=torch.long):
-            """Per user values [n] -> [rows, cols] at the users' slots (zeros elsewhere)."""
-            at_slots = torch.zeros(model.rows, model.cols, dtype=dtype)
-            for i, rc in enumerate(cell):
-                at_slots[rc] = values[i]
+            """Per user values [n, ...] -> [rows, cols, ...] at the users' slots (zeros elsewhere)."""
+            values = torch.as_tensor(values)
+            at_slots = torch.zeros(model.rows, model.cols, *values.shape[1:], dtype=dtype)
+            at_slots[slot_rows, slot_cols] = values.to(dtype)
             return at_slots
 
         def set_mtp_drafts(firsts, kept, active, from_verify, source, depth):
@@ -342,9 +351,9 @@ class Qwen38FlashNextGenerator:
                 drafts = source.chain_drafts(
                     firsts, grid(kept), grid(active, torch.bool), grid(limits), from_verify, **extra
                 )
-            for i, rc in enumerate(cell):
-                if active[i]:
-                    batch.drafters[i].next = drafts[rc].tolist()
+            per_user = drafts[slot_rows, slot_cols].tolist()
+            for i in torch.nonzero(torch.as_tensor(active, dtype=torch.bool)).flatten().tolist():
+                batch.drafters[i].next = per_user[i]
 
         if mtp:  # the first drafts: the MTP head's pair (last prompt residual, first output token)
             batch.drafters = [GivenDrafter() for _ in range(n)]
@@ -363,16 +372,9 @@ class Qwen38FlashNextGenerator:
             # left - 1 (the pass adds one token of its own).
             inputs = batch.verify_inputs(limits=tokens_left() - 1, width=width)  # [users, width + 1]
             takes = batch.input_activity(active)  # [users, width + 1]: input 0 and the user's real drafts
-            grid_tokens = torch.zeros(model.rows, model.cols, width + 1, dtype=torch.long)
-            grid_active = torch.zeros(model.rows, model.cols, width + 1, dtype=torch.bool)
-            for i, s in enumerate(self.slots):
-                grid_tokens[divmod(s, model.cols)] = inputs[i]
-                grid_active[divmod(s, model.cols)] = takes[i]
-            picks = verifier.verify(grid_tokens, grid_active)
-            result = batch.advance(torch.stack([picks[divmod(s, model.cols)] for s in self.slots]), active)
-            kept = torch.zeros(model.rows, model.cols, dtype=torch.long)
-            for i, s in enumerate(self.slots):
-                kept[divmod(s, model.cols)] = result.kept[i]
+            picks = verifier.verify(grid(inputs), grid(takes, torch.bool))
+            result = batch.advance(picks[slot_rows, slot_cols], active)
+            kept = grid(result.kept)
             verifier.commit(kept)
             active_steps += active.long()
             accepted += torch.where(active, result.accepted, 0)

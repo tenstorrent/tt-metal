@@ -16,6 +16,7 @@ chaining logic and the per-user draft limits, without a device.
 The device drafts against the CPU chain (tests/mtp_reference.chained_draft_logits): tests/test_galaxy_mtp.py, not run.
 """
 
+import hashlib
 from types import SimpleNamespace
 
 import pytest
@@ -493,3 +494,69 @@ def test_the_drafts_stack_reads_every_depth_at_once(monkeypatch, expect_error):
     composed[0, COLS] += 1  # chip 1 of row 0 disagrees
     with expect_error(RuntimeError, "disagree"):
         Qwen38FlashNextModel.chain_drafts_host(model, 2)
+
+
+# --------------------------------------------------------------------------- the host loop's slot grids
+def _recording_generator(monkeypatch, k, wrong_depth, eos):
+    """_generator whose verifiers record every step's grids (tokens, activity; kept) and whose EOS set is eos."""
+    gen, verifiers = _generator(monkeypatch, k, wrong_depth)
+    gen.eos_token_ids = list(eos)
+    log = []
+    verify = _FakeVerifier.verify
+
+    def recording_verify(self, tokens, active):
+        log.append(("verify", tokens.clone(), active.clone()))
+        return verify(self, tokens, active)
+
+    monkeypatch.setattr(_FakeVerifier, "verify", recording_verify)
+    monkeypatch.setattr(_FakeVerifier, "commit", lambda self, kept: log.append(("commit", kept.clone())))
+    return gen, log
+
+
+# sha256 of the digest below as the per-user Python loops gave it (2026-11-27, before the index tensors).
+HOST_LOOP_GOLDEN = {
+    ("mtp", 3, 2): "9d5e2ed6bc45495f9b6e943712321b7a8b243b470a590470913de8fa9acb4592",
+    ("lookup", 3, None): "b13a2fe7425799bd164eba93468711a2cb6d4129364eb4ed2b9d640ecc36c281",
+    ("mtp", 4, None): "4666cddb474f75653540f120b8fc398a3bb46cdfd918b5e9448c382386c4f0ac",
+}
+
+
+@pytest.mark.parametrize("drafter, k, wrong_depth", sorted(HOST_LOOP_GOLDEN, key=str))
+def test_the_host_loop_grids_and_stats(monkeypatch, drafter, k, wrong_depth):
+    """generate_speculative's per-step grids on a 2 x 4 mesh with 7 users at user_slots (scattered, one chip empty):
+    nothing at the empty chip, and the tokens, steps, per-user stats and every grid the verifier got equal the values
+    the per-user Python loops gave (golden, recorded before the loops became index tensors)."""
+    eos = [_greedy([2 * 4 + 1], 6)[-1]]  # user 4's sixth token: it stops early, the others run to max_new_tokens
+    gen, log = _recording_generator(monkeypatch, k, wrong_depth, eos)
+    prompts = [torch.tensor([5 + u, 2 * u + 1]) for u in range(7)]
+    result = gen.generate_speculative(prompts, 14, k, drafter=drafter)
+    empty = sorted(set(range(ROWS * COLS)) - set(gen.slots))
+    assert empty, "one chip without a user"
+    for entry in log:
+        for grid in entry[1:]:
+            assert not grid.reshape(ROWS * COLS, -1)[empty].any(), f"{entry[0]}: a value at an empty chip"
+    digest = {
+        "tokens": result.tokens.tolist(),
+        "steps": result.decode_steps,
+        "finished": result.finished,
+        "stats": gen.last_spec_stats,
+        "grids": [[g.long().flatten().tolist() for g in entry[1:]] for entry in log],
+    }
+    for u, p in enumerate(prompts):
+        want = _greedy(p, 14)
+        if u == 4:  # stopped at its EOS: the EOS repeats after it
+            stop = want.index(eos[0]) + 1
+            want = want[:stop] + [eos[0]] * (14 - stop)
+        assert digest["tokens"][u] == want, f"user {u}"
+    assert result.finished == [False] * 4 + [True] + [False] * 2
+    assert hashlib.sha256(repr(digest).encode()).hexdigest() == HOST_LOOP_GOLDEN[(drafter, k, wrong_depth)], digest
+
+
+def test_slot_index_tensors_address_each_users_chip(expect_error):
+    from models.demos.qwen38_flash_next.tt.generator import slot_index_tensors, user_slots
+
+    slots = user_slots(7, ROWS, COLS)
+    rows, cols = slot_index_tensors(slots, COLS)
+    assert [(int(r), int(c)) for r, c in zip(rows, cols)] == [divmod(s, COLS) for s in slots]
+    with expect_error(AssertionError, "two users on one chip"):
+        slot_index_tensors([1, 3, 1], COLS)
