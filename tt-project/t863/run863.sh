@@ -11,6 +11,8 @@
 # Exit 0: pytest passed (entries may be left: the chain reads the done markers and submits it again); else failed.
 set -o pipefail
 PLAN=${1:?plan}; SEEDS=${2:-0,1}
+# entries added after the chain started (plan.extra, same form): run after the chain's own, in the same job
+X=/home/smarton/fasth3/tt-metal/tt-project/t863/plan.extra; [ -s $X ] && PLAN="$PLAN,$(tr -d ' \n' < $X)"
 P=/home/smarton/fasth3/tt-metal/tt-project; R=/home/smarton/fasth3/data/t863; C=/home/smarton/fasth3/data/t772; D=$P/t863
 W=$P/worktrees/t863; B=$P/worktrees/t772
 T0=$(date +%s); END=$((T0 + ${T863_BUDGET:-570}))
