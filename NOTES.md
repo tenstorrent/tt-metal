@@ -139,6 +139,25 @@ Not mine: to_out and FF down (plan #775 task B). Sulphur owns the 8-thread cap a
   function now 400 lines)". Environment: `TT_METAL_HOME=$W LD_LIBRARY_PATH=$W/build_Release/lib
   PYTHONPATH=$W:$W/ttnn:$W/tools` with the root's `python_env`.
 
+- Ponytail review (opus, run 3093, on this task's diff without #774's step cache commit): 3 block findings.
+  (1) "The BH BALANCED pins are `bucketed`, the 4x8 preset defaults to dynamic length": answered, no change: sulphur
+  serves 10Eros bucketed (`MINIMAX_H3_DYNAMIC_LENGTH=0`), and runs X and Y ran that path. Say in the hand-off: the
+  pins were swept at 9216 and 6112 rows per device on 4x8 only; other bucketed Blackhole runs of a pruned checkpoint
+  take them unswept; the dynamic-length path keeps ACCURATE.
+  (2) "Stage 2 is opt-in": open until the verdict. If a family passes: in `transformer_block_minimax_h3.py` the
+  flag's default becomes LoFi for `adaln_curve` on Blackhole (one expression per flag, like `sdpa_matmul_fidelity`
+  a few lines below), plus the test. If stage 2 is shelved: take the two fidelity flags, `keep_hifi2` and
+  `hifi2_edge_blocks` out of the delivery (commits `4b78db4b90bf`, `7c2275e0acbe`, `833ca7edf4e3`).
+  (3) "The attention read the to_qkv flag, so the token refiner followed it": fixed in `833ca7edf4e3` (the block
+  reads the flag and passes `qkv_matmul_fidelity`; 49 tests pass). Runs X and Y ran the older code: in their
+  `qkv`, `lofi` and `rail` arms the refiner's to_qkv was LoFi too; the delivered code keeps it at HiFi2 (today's
+  setting). Say so in the hand-off.
+  Nits left: stage 1 is 3 commits and stage 2 is 3 (the landing step squashes to one per stage);
+  `test_default_mode` and `test_block_agmm_mode_on_blackhole` overlap; a formatter reflow in
+  `transformer_minimax_h3.py:682-686`.
+  Commits of model code need `SKIP=check-models-do-not-import-tests` (the hook fails on ltx-rt's own
+  `models/tt_dit/tools/diffvae_bench.py:756`, LTX code, not ours to touch).
+
 Wake 1 (row 1 is there): read `have.txt` and `readout.md`; write the stage 1 and stage 2 tables (10 s and 6 s,
 reconciled) and the per-op table; apply the 38 ms/step rule. Clips still missing: resubmit only those once through
 `tt-project/exabox/submit.sh` (at most 30 minutes, never 20), a new `--name`. Drop the lines of shelved arms from
