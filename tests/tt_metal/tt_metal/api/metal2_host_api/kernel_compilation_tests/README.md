@@ -15,3 +15,4 @@ Put a test elsewhere when:
 | `resource_bindings/` | Resource binding emissions |
 | `kernel_args/` | Compile-time varargs, array arguments, and 1st world kernel arguments |
 | `fabric/` | Fabric kernel defines on data-movement kernels |
+| `dry_run/` | Kernel builds queued for a ProgramSpec: the constructor that follows loads them, and reports a kernel that does not compile |

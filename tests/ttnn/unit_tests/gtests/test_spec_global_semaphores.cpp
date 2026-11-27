@@ -18,6 +18,7 @@
 #include <vector>
 
 #include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/experimental/dry_run.hpp>
 #include <tt-metalium/memory/cross_program/global_semaphore.hpp>
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
@@ -25,6 +26,7 @@
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <internal/mesh_device.hpp>
 
+#include "tt_metal/impl/program/program_impl.hpp"
 #include "tt_metal/tt_metal/common/multi_device_fixture.hpp"
 #include "ttnn/command_list.hpp"
 #include "ttnn/device_operation.hpp"
@@ -303,6 +305,42 @@ protected:
         EXPECT_EQ(values(stray), all(0));
     }
 
+    // In a dry run (tt-metalium/experimental/dry_run.hpp) launch and prepare build no workload from ProgramSpecs: the
+    // builds of the kernels are queued, nothing runs and the program cache gets no entry. compile is not a launch:
+    // what it returns is compiled, in a dry run as anywhere else, and runs afterwards.
+    template <typename Factory>
+    void run_dry() {
+        using Op = GlobalSemaphoreOp<Factory>;
+        const GlobalSemaphore caller = make_semaphore();
+        const Attrs attrs{.global_semaphores = {caller}};
+        const auto args = input();
+        auto& cache = mesh_device_->get_program_cache();
+        std::optional<ttnn::device_operation::CompiledProgram> compiled;
+        {
+            const tt::tt_metal::experimental::dry_run::Scope in_a_dry_run;
+            (void)ttnn::device_operation::launch<Op>(attrs, args);
+            EXPECT_EQ(cache.num_entries(), 0u) << "a dry launch cached a workload";
+            ttnn::device_operation::prepare<Op>(attrs, args);
+            EXPECT_EQ(cache.num_entries(), 0u) << "a dry prepare cached a workload";
+            compiled.emplace(ttnn::device_operation::compile<Op>(attrs, args));
+            EXPECT_EQ(cache.num_entries(), 0u);
+            for (auto& [range, program] : compiled->workload().get_programs()) {
+                EXPECT_TRUE(program.impl().is_compiled()) << "range " << range;
+            }
+        }
+        tt::tt_metal::distributed::Finish(mesh_device_->mesh_command_queue());
+        EXPECT_EQ(values(caller), all(0)) << "a dry run launched the program";
+        tt::tt_metal::experimental::dry_run::finish_queued_builds(/*drop_queued=*/false);
+
+        // Outside the dry run the compiled program runs, and a launch builds and caches the workload.
+        (void)ttnn::device_operation::run<Op>(*compiled, attrs, args);
+        tt::tt_metal::distributed::Finish(mesh_device_->mesh_command_queue());
+        EXPECT_EQ(values(caller), all(1));
+        launch<Factory>(attrs);
+        EXPECT_EQ(cache.num_entries(), 1u);
+        EXPECT_EQ(values(caller), all(2));
+    }
+
     // A factory whose override_runtime_arguments supplies its run args on every hit (as generic_op does) may bind a
     // GlobalSemaphore the adapter cannot rebind: keeping it valid is the factory's business, as in legacy factories.
     template <typename Factory>
@@ -329,6 +367,12 @@ TEST_F(SpecGlobalSemaphoresTest, FixedPerDeviceHitRebindsCallerAndKeepsParkedSem
 TEST_F(SpecGlobalSemaphoresTest, PerDeviceOverrideHitRebindsCallerAndKeepsParkedSemaphore) {
     run_rebinding<MeshPerDeviceOverrideFactory, true>();
 }
+
+TEST_F(SpecGlobalSemaphoresTest, SpmdDryLaunchAndPrepareCacheNothingAndCompileCompiles) { run_dry<SpmdFactory>(); }
+TEST_F(SpecGlobalSemaphoresTest, CustomSpmdDryLaunchAndPrepareCacheNothingAndCompileCompiles) {
+    run_dry<CustomSpmdFactory>();
+}
+TEST_F(SpecGlobalSemaphoresTest, MeshDryLaunchAndPrepareCacheNothingAndCompileCompiles) { run_dry<MeshFactory>(); }
 
 TEST_F(SpecGlobalSemaphoresTest, SpmdMissRejectsStraySemaphore) { run_stray<SpmdFactory>(); }
 TEST_F(SpecGlobalSemaphoresTest, MeshMissRejectsStraySemaphore) { run_stray<MeshFactory>(); }

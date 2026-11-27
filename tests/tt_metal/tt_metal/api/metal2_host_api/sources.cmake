@@ -18,6 +18,7 @@ list(
     ${CMAKE_CURRENT_LIST_DIR}/unit_tests/arg_value/api_idioms.cpp
     ${CMAKE_CURRENT_LIST_DIR}/unit_tests/arg_value/arg_value.cpp
     ${CMAKE_CURRENT_LIST_DIR}/unit_tests/program/dfb_placement.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/unit_tests/program/dry_run.cpp
     ${CMAKE_CURRENT_LIST_DIR}/unit_tests/program/scratchpad_allocations.cpp
     ${CMAKE_CURRENT_LIST_DIR}/unit_tests/invariant_tests/advanced_options/dfb_advanced_options.cpp
     ${CMAKE_CURRENT_LIST_DIR}/unit_tests/invariant_tests/advanced_options/kernel_advanced_options.cpp
@@ -98,6 +99,7 @@ list(
     ${CMAKE_CURRENT_LIST_DIR}/kernel_compilation_tests/resource_bindings/per_node_tensor_bindings.cpp
     ${CMAKE_CURRENT_LIST_DIR}/kernel_compilation_tests/resource_bindings/scratchpad_bindings.cpp
     ${CMAKE_CURRENT_LIST_DIR}/kernel_compilation_tests/resource_bindings/tensor_bindings.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/kernel_compilation_tests/dry_run/queued_builds.cpp
     ${CMAKE_CURRENT_LIST_DIR}/kernel_compilation_tests/kernel_args/array_args.cpp
     ${CMAKE_CURRENT_LIST_DIR}/kernel_compilation_tests/kernel_args/compile_time_varargs.cpp
     ${CMAKE_CURRENT_LIST_DIR}/kernel_compilation_tests/kernel_args/tt_kernel_shim.cpp
