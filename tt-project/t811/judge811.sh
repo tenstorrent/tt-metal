@@ -7,7 +7,7 @@ echo "== chain"; tail -4 $T/t811/chain811.log | cut -c1-200; echo "chain811.done
 for a in head base; do
   L=$(ls -t $O/run-$a.*.log 2>/dev/null | head -1); [ -n "$L" ] || { echo "== $a: no log"; continue; }
   echo "== $a: $L ok=$([ -e $O/$a.ok ] && echo yes || echo no)"; sed -n 1p $L | cut -c1-200
-  grep -nE -m1 'error|Error|FAILED|Traceback|refus' $L | cut -c1-240
+  grep -nE -m1 'error|Error|ERROR|FAILED|Traceback|refus' $L | cut -c1-240
   grep -E '^=+ .* in [0-9.]+s' $L | tail -1; grep -E '^\[t811\]' $L | tail -2
   [ -s $O/rows-$a.jsonl ] && python3 - $O/rows-$a.jsonl <<'PY'
 import json, sys
