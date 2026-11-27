@@ -621,6 +621,7 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
         [n * users, Nv, Dv] fp32, token-major."""
         _L1 = ttnn.L1_MEMORY_CONFIG
         users, tw = self.n_users, self.tw
+        keep_rows = getattr(keep, "verify_rows", None)  # verify_keep_rows, once per pass (model._verify_slot_masks)
         conv = conv_verify_rows(
             ttnn,
             self._row_conv,
@@ -632,10 +633,14 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
             users,
             keep=keep,
             memory_config=_L1,
+            keep_rows=keep_rows,
         )
         dims = (self.Nk, self.Nv, self.Dk, self.Dv, self.key_dim_tp)
         gate = None if keep is None else keep.gate
-        q, k, v, beta, g = verify_rows_inputs(ttnn, conv, beta_all, g_all, n, users, dims, gate, memory_config=_L1)
+        gate_rows = None if keep_rows is None else keep_rows.gate
+        q, k, v, beta, g = verify_rows_inputs(
+            ttnn, conv, beta_all, g_all, n, users, dims, gate, memory_config=_L1, gate_rows=gate_rows
+        )
         ttnn.deallocate(conv)
         o = self._scan(q, k, v, beta, g, n)
         for x in (q, k, v, beta, g):
@@ -1265,15 +1270,29 @@ def conv_start_window(ops, live, ahead, select):
 
 
 def write_live_window(ops, window, live, users):
-    """window [K, users, C] (tap j in [j]) -> the K live taps [1, users, C], in place."""
+    """window [K, users, C] (tap j in [j]) -> the K live taps [1, users, C], in place: each tap one slice straight into
+    its buffer (output_tensor; the result is the tap itself, not freed), not a slice and a copy (K ops less per layer
+    and pass)."""
     C = window.shape[-1]
     for j, tap in enumerate(live):
-        part = ops.slice(window, (j, 0, 0), (j + 1, users, C))
-        ops.copy(part, tap)
-        ops.deallocate(part)
+        ops.slice(window, (j, 0, 0), (j + 1, users, C), output_tensor=tap)
 
 
-def conv_verify_rows(ops, live, ahead, select, qkv, taps, n, users, keep=None, memory_config=None):
+def verify_keep_rows(ops, keep, taps, n):
+    """A verify pass's held-user masks over its rows, from the step's keep (slots.DecodeKeep): the conv window's flag
+    and 1 - flag for every tap ([K, users, 1], conv_verify_rows) and the gate for every input ([n * users, 1, 1],
+    token-major, verify_rows_inputs). They depend on keep only: the model builds them once per pass
+    (_verify_slot_masks) instead of once per GDN layer (3 concats less per layer) -> namespace conv, conv_hold, gate."""
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        conv=ops.concat([keep.conv] * taps, dim=0),
+        conv_hold=ops.concat([keep.conv_hold] * taps, dim=0),
+        gate=ops.concat([keep.gate] * n, dim=0),
+    )
+
+
+def conv_verify_rows(ops, live, ahead, select, qkv, taps, n, users, keep=None, memory_config=None, keep_rows=None):
     """The causal conv of a verify pass's n inputs per user in one go (Qwen38GatedDeltaNet.forward_verify_row with the
     prefix scan): qkv [1, n * users, C] token-major -> SiLU(conv) [n, users, C] (input t's users in [t]; the same rows
     token-major as [1, n * users, C], which verify_rows_inputs reshapes into).
@@ -1283,7 +1302,8 @@ def conv_verify_rows(ops, live, ahead, select, qkv, taps, n, users, keep=None, m
     step's multiply + K - 1 mac chain over all rows at once: each element sees the same ops in the same order as in
     K - 1 + n window shifts of the per-token step. Writes the window after input 0 into live (held users: their start
     window, keep.conv / conv_hold as forward_decode_row's x * 1 + y * 0) and inputs 1 .. n - 1 into the first slots of
-    ahead (slots past them keep stale inputs no sel can reach). Every slice / concat is on dim 0 (tile-native)."""
+    ahead (slots past them keep stale inputs no sel can reach). Every slice / concat is on dim 0 (tile-native).
+    keep_rows: verify_keep_rows of keep, built once per pass (default: built here and freed)."""
     K, C = len(live), qkv.shape[-1]
     start = conv_start_window(ops, live, ahead, select)  # [K, users, C]
     inputs = ops.reshape(qkv, (n, users, C))  # input t's users in [t]
@@ -1308,12 +1328,18 @@ def conv_verify_rows(ops, live, ahead, select, qkv, taps, n, users, keep=None, m
     if window is not seq:
         ops.deallocate(seq)
     if keep is not None:
-        taken = ops.concat([keep.conv] * K, dim=0)
-        held = ops.concat([keep.conv_hold] * K, dim=0)
+        own_rows = keep_rows is None
+        if own_rows:
+            taken = ops.concat([keep.conv] * K, dim=0)
+            held = ops.concat([keep.conv_hold] * K, dim=0)
+        else:
+            taken, held = keep_rows.conv, keep_rows.conv_hold
         new_part = ops.multiply(window, taken)
         old_part = ops.multiply(start, held)
-        for t in (window, taken, held):
-            ops.deallocate(t)
+        ops.deallocate(window)
+        if own_rows:
+            ops.deallocate(taken)
+            ops.deallocate(held)
         window = ops.add(new_part, old_part)
         ops.deallocate(new_part)
         ops.deallocate(old_part)
@@ -1323,27 +1349,29 @@ def conv_verify_rows(ops, live, ahead, select, qkv, taps, n, users, keep=None, m
     if n > 1:
         A = ahead.shape[0]
         assert n - 1 <= A, f"{n - 1} ahead inputs, {A} ahead slots"
-        new = ops.slice(inputs, (1, 0, 0), (n, users, C))
-        if n - 1 < A:  # a shorter pass than the slots: the slots past its inputs stay as they are
+        if n - 1 == A:  # every ahead slot: one slice straight into ahead's buffer
+            ops.slice(inputs, (1, 0, 0), (n, users, C), output_tensor=ahead)
+        else:  # a shorter pass than the slots: the slots past its inputs stay as they are
+            new = ops.slice(inputs, (1, 0, 0), (n, users, C))
             rest = ops.slice(ahead, (n - 1, 0, 0), (A, users, C))
             padded = ops.concat([new, rest], dim=0)
             for t in (new, rest):
                 ops.deallocate(t)
-            new = padded
-        ops.copy(new, ahead)
-        ops.deallocate(new)
+            ops.copy(padded, ahead)
+            ops.deallocate(padded)
     if inputs is not qkv:
         ops.deallocate(inputs)
     return out
 
 
-def verify_rows_inputs(ops, conv, beta_all, g_all, n, users, dims, gate=None, memory_config=None):
+def verify_rows_inputs(ops, conv, beta_all, g_all, n, users, dims, gate=None, memory_config=None, gate_rows=None):
     """The recurrence inputs of all n inputs per user from the pass's conv output and gates, as the per-token step
     makes them (Qwen38GatedDeltaNet._verify_token_inputs) but over every row at once: conv [n, users, C] (conv_verify_rows;
     or [1, n * users, C], the same rows token-major), beta_all,
     g_all [1, n * users, Nv]; dims (Nk, Nv, Dk, Dv, key_dim); gate: keep.gate [users, 1, 1] (None: every user takes the
     step) -> fp32 q, k [n * users, 1, Nv, Dk], v [n * users, 1, Nv, Dv], beta, g [n * users, 1, Nv], token-major (the
-    gdn_verify program's inputs). Held users get beta = g = 0 (the identity step) on every input."""
+    gdn_verify program's inputs). Held users get beta = g = 0 (the identity step) on every input. gate_rows: gate over
+    every input already (verify_keep_rows' gate, once per pass; default: concatenated here)."""
     Nk, Nv, Dk, Dv, kd = dims
     rows, C = n * users, conv.shape[-1]
     # Every row (ttnn.Shape takes no slice: tuple first); the channel slices are on the last dim (tile-aligned).
@@ -1359,10 +1387,13 @@ def verify_rows_inputs(ops, conv, beta_all, g_all, n, users, dims, gate=None, me
     beta = ops.reshape(beta_all, (rows, 1, Nv))
     g = ops.reshape(g_all, (rows, 1, Nv))
     owned = [q, k, v]
-    if gate is not None:
-        gate_rows = ops.concat([gate] * n, dim=0)  # token-major: input t's users in rows t * users ..
+    if gate is not None or gate_rows is not None:
+        own_rows = gate_rows is None
+        if own_rows:
+            gate_rows = ops.concat([gate] * n, dim=0)  # token-major: input t's users in rows t * users ..
         beta, g = (ops.multiply(x, gate_rows) for x in (beta, g))
-        ops.deallocate(gate_rows)
+        if own_rows:
+            ops.deallocate(gate_rows)
         owned += [beta, g]
     out = [ops.typecast(x, ttnn.float32, memory_config=memory_config) for x in (q, k, v, beta, g)]
     for x in owned:

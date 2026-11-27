@@ -174,7 +174,9 @@ def test_the_model_makes_the_pass_masks_once(monkeypatch):
     fake = SimpleNamespace(float32="f32", eq=lambda x, v, dtype=None: calls.append((x, v, dtype)) or (x, v))
     monkeypatch.setattr(model_module, "ttnn", fake)
     selection = SimpleNamespace(own_sel="own", ple_sel="ple", slots=3)
-    model = SimpleNamespace(gdn_selection=selection, layers=[SimpleNamespace(ple_scan_ready=True)])
+    model = SimpleNamespace(
+        gdn_selection=selection, layers=[SimpleNamespace(ple_scan_ready=True)], _gdn_mixers=lambda: []
+    )
     vpass, owned = SimpleNamespace(attention_rows=SimpleNamespace(start_masks=None), ple_masks=None), []
     Qwen38FlashNextModel._verify_slot_masks(model, vpass, owned)
     assert vpass.attention_rows.start_masks == [("own", 0.0), ("own", 1.0), ("own", 2.0)]
@@ -185,7 +187,20 @@ def test_the_model_makes_the_pass_masks_once(monkeypatch):
     vpass, owned = SimpleNamespace(attention_rows=None, ple_masks=None), []
     Qwen38FlashNextModel._verify_slot_masks(model, vpass, owned)
     assert vpass.ple_masks is None and owned == []
-    model.gdn_selection = None
+    # With a GDN scan layer: its held-user masks over the pass's rows (gdn.verify_keep_rows) once, on the step's keep.
+    fake.concat = lambda parts, dim: ("concat", parts[0], len(parts), dim)
+    keep = SimpleNamespace(conv="conv", conv_hold="hold", gate="gate", verify_rows=None)
+    model._gdn_mixers = lambda: [SimpleNamespace(scan_ready=False, K=9), SimpleNamespace(scan_ready=True, K=4)]
+    vpass = SimpleNamespace(attention_rows=None, ple_masks=None, steps=[SimpleNamespace(keep=keep)], n_tokens=3)
+    Qwen38FlashNextModel._verify_slot_masks(model, vpass, owned)
+    rows = keep.verify_rows
+    assert (rows.conv, rows.conv_hold, rows.gate) == (
+        ("concat", "conv", 4, 0),
+        ("concat", "hold", 4, 0),
+        ("concat", "gate", 3, 0),
+    )
+    assert owned == [rows.conv, rows.conv_hold, rows.gate]
+    model.gdn_selection, owned = None, []
     Qwen38FlashNextModel._verify_slot_masks(model, vpass, owned)
     assert owned == []
 

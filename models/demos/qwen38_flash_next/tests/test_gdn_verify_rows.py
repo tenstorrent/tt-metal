@@ -21,6 +21,7 @@ import torch.nn.functional as F
 from models.demos.qwen38_flash_next.tt.gdn import (
     conv_start_window,
     conv_verify_rows,
+    verify_keep_rows,
     verify_rows_inputs,
     write_live_window,
 )
@@ -61,9 +62,14 @@ class TorchOps:
         self._op()
         return a @ b
 
-    def slice(self, x, start, end, **_):
+    def slice(self, x, start, end, output_tensor=None, **_):
         self._op()
-        return x[tuple(slice(s, e) for s, e in zip(start, end))].clone()
+        part = x[tuple(slice(s, e) for s, e in zip(start, end))].clone()
+        if output_tensor is None:
+            return part
+        assert part.shape == output_tensor.shape, f"slice {tuple(part.shape)} into {tuple(output_tensor.shape)}"
+        output_tensor.copy_(part)
+        return output_tensor  # ttnn's too: the caller's buffer, which it must not free
 
     def multiply(self, a, b, **_):
         self._op()
@@ -313,7 +319,37 @@ def test_the_ops_do_not_grow_with_the_rows_and_caller_tensors_are_not_freed():
         counts[n] = ops.ops
         owned = [*live, ahead, qkv, *taps, keep.conv, keep.conv_hold]
         assert not any(id(t) in ops.freed for t in owned)
-    assert counts[2] == counts[3] == counts[4] == counts[5] + 2  # the short passes concat the untouched rows back
+    # the short passes concat the untouched rows back and copy; a full one slices straight into ahead
+    assert counts[2] == counts[3] == counts[4] == counts[5] + 3
+
+
+@pytest.mark.parametrize("n", [1, 3, 5])
+def test_keep_rows_once_per_pass_change_nothing_but_the_op_count(n):
+    """verify_keep_rows built once per pass (the model's _verify_slot_masks) and handed to conv_verify_rows and
+    verify_rows_inputs: the same outputs, live window, ahead slots and recurrence inputs bit for bit as each layer
+    building them itself, 3 ops less per layer, and the per-pass masks are not freed by a layer."""
+    taps, slots = _taps(), 5
+    keep = _keep(torch.tensor([True, False, True, True]))
+    results = {}
+    for once in (False, True):
+        live, ahead = _state(slots)
+        qkv = _rows(n, seed=7 + n)
+        gen = torch.Generator().manual_seed(n)
+        beta_all, g_all = torch.rand(1, n * USERS, NV, generator=gen), -torch.rand(1, n * USERS, NV, generator=gen)
+        rows = verify_keep_rows(TorchOps(), keep, TAPS, n) if once else None
+        ops = TorchOps()
+        sel = torch.tensor([0, 1, 0, 2]) if n > 1 else torch.zeros(USERS, dtype=torch.long)
+        out = conv_verify_rows(ops, live, ahead, _select(sel, slots), qkv, taps, n, USERS, keep=keep, keep_rows=rows)
+        dims = (NK, NV, DK, DV, KEY_DIM)
+        inputs = verify_rows_inputs(ops, out, beta_all, g_all, n, USERS, dims, keep.gate, gate_rows=rows and rows.gate)
+        if rows is not None:
+            assert not any(id(t) in ops.freed for t in (rows.conv, rows.conv_hold, rows.gate))
+        results[once] = (out, live, ahead, inputs, ops.ops)
+    (out0, live0, ahead0, in0, ops0), (out1, live1, ahead1, in1, ops1) = results[False], results[True]
+    assert torch.equal(out0, out1) and torch.equal(ahead0, ahead1)
+    assert all(torch.equal(a, b) for a, b in zip(live0, live1))
+    assert all(torch.equal(a, b) for a, b in zip(in0, in1))
+    assert ops0 - ops1 == 3
 
 
 # ------------------------------------------------------------------------------------------------ recurrence inputs

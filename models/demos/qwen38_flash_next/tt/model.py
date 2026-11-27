@@ -57,7 +57,7 @@ from models.demos.qwen38_flash_next.tt.decoder_layer import Qwen38FlashNextDecod
 from models.demos.qwen38_flash_next.tt.device_memory import dram_line, dram_per_chip
 from models.demos.qwen38_flash_next.tt.device_sampling import DeviceSampler
 from models.demos.qwen38_flash_next.tt.fused.gdn_verify import SEL_WIDTH
-from models.demos.qwen38_flash_next.tt.gdn import gdn_state_dtype
+from models.demos.qwen38_flash_next.tt.gdn import gdn_state_dtype, verify_keep_rows
 from models.demos.qwen38_flash_next.tt.gdn_slots import GdnSlotSelection, selection_after_commit
 from models.demos.qwen38_flash_next.tt.hyper_connection import HyperConnection, expand_streams
 from models.demos.qwen38_flash_next.tt.lm_head_topk import LMCandidatesOp
@@ -3651,7 +3651,8 @@ class Qwen38FlashNextModel:
         """The 0 / 1 slot masks of the prefix-slot selects, once per pass (inside its trace: remade every replay from
         the selection the step wrote) instead of once per layer: they depend on the selection only (ple_slots.
         slot_masks; the same eq ops on the same inputs, so bitwise the per-layer ones). The block sum's (own_sel) go on
-        the attention rows, the PLE history's (ple_sel) on the VerifyPass; the masks go into owned."""
+        the attention rows, the PLE history's (ple_sel) on the VerifyPass, and with a GDN scan layer the GDN held-user masks
+        over the pass's rows on the step's keep (gdn.verify_keep_rows); the masks go into owned."""
         sel = self.gdn_selection
         if sel is None:
             return
@@ -3662,6 +3663,12 @@ class Qwen38FlashNextModel:
         if any(layer.ple_scan_ready for layer in self.layers):
             vpass.ple_masks = slot_masks(ttnn, sel.ple_sel, sel.slots, state_dtype)
             owned.extend(vpass.ple_masks)
+        scans = [m for m in self._gdn_mixers() if m.scan_ready]
+        keep = vpass.steps[0].keep if scans else None
+        if keep is not None:  # the GDN held-user masks over the pass's rows, for every GDN scan layer
+            rows = verify_keep_rows(ttnn, keep, scans[0].K, vpass.n_tokens)
+            keep.verify_rows = rows
+            owned.extend((rows.conv, rows.conv_hold, rows.gate))
 
     def _verify_greedy(self, h):
         """The verify pass's logits and greedy candidates (_greedy_device) -> (idx, val)."""

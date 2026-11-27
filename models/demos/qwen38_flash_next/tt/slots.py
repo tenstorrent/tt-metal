@@ -124,6 +124,8 @@ class DecodeKeep:
     conv_hold: object
     ple: object
     ple_hold: object
+    # A verify pass's GDN masks over its rows (gdn.verify_keep_rows), built once per pass by the model; None otherwise.
+    verify_rows: object = None
 
     NAMES = ("gate", "conv", "conv_hold", "ple", "ple_hold")
 
