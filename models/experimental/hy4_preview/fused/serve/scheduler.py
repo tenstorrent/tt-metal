@@ -162,6 +162,9 @@ class Scheduler:
         self._kv_dirty = True
         self._decode_since_prefill = 0
         self._prefill_since_decode = 0
+        # a file (line buffered) or None: one line BEFORE every device call of a prefill pass, so that after a device
+        # timeout the last line names the call that did not come back (the server opens <out>/prefill_passes.log)
+        self.pass_log = None
         self._passes_since_tables = 0
         self.t_start = time.perf_counter()
         self.fatal = None
@@ -243,6 +246,8 @@ class Scheduler:
         )  # fmt: skip
         if getattr(e, "clock", None) is not None:
             out["pass_clock"] = e.clock.snapshot()
+        if getattr(e, "probes", None):
+            out["pass_probes"] = e.probe_summary()
         return out
 
     # ---- the device thread ---------------------------------------------------------------------------------------
@@ -473,23 +478,41 @@ class Scheduler:
         req.next_token = int(req.ids[-1])  # decode runs the last prompt token itself, at position n - 1
         self.ready.append(req)
 
+    def _note_pass(self, what: str, req, start: int, end: int) -> None:
+        """One line to ``pass_log`` before a device call of a prefill pass: the time (UTC), the call, the request and
+        its conversation, the positions, the prompt's length, the pass's ordinal since the last decode pass and since
+        the server was ready, the decode passes so far, the rows that decode."""
+        f = self.pass_log
+        if f is None:
+            return
+        t = time.time()
+        f.write(
+            f"{time.strftime('%H:%M:%S', time.gmtime(t))}.{int(t % 1 * 1000):03d} {what} rid {req.rid} key {req.key} "
+            f"positions {start} .. {end} of {req.n} (grid {self.grid}); prefill pass {self._prefill_since_decode + 1} "
+            f"since the last decode pass, {self.c['prefill_passes'] + 1} since ready; decode passes {self.c['decode_passes']}; "
+            f"rows decoding {sum(r is not None for r in self.rows)}\n"
+        )
+
     def _prefill_pass(self) -> None:
         req = pol.pick_prefill(self.pfq, self.queue)
         e = self.engine
         if self.bench is not req:
             other = self.bench
             if other is not None and other.pf_pos > other.saved:  # put a long prefill aside at a chunk boundary
+                self._note_pass("copy_out (aside)", other, other.saved, other.pf_pos)
                 e.copy_out(self.store.copy_out(other.key, other.saved, other.pf_pos))
                 other.saved = other.pf_pos
                 other.swaps += 1
                 self.c["swaps"] += 1
             pairs = self.store.copy_in(req.key, req.pf_pos)
             if pairs:
+                self._note_pass("copy_in", req, 0, req.pf_pos)
                 e.copy_in(pairs)
             self.bench = req
         if req.t_pf_start is None:
             req.t_pf_start = time.perf_counter()
         end = min(req.pf_pos + self.cfg.chunk, req.n)
+        self._note_pass("prefill", req, req.pf_pos, end)
         e.prefill_pass(req.pf_pos, end, req.ids)
         req.pf_pos = end
         req.passes += 1
@@ -498,6 +521,7 @@ class Scheduler:
         self._prefill_since_decode += 1
         self.c["prefill_run_max"] = max(self.c.get("prefill_run_max", 0), self._prefill_since_decode)
         if end == req.n:
+            self._note_pass("copy_out", req, req.saved, req.n)
             e.copy_out(self.store.copy_out(req.key, req.saved, req.n))
             req.saved = req.n
             self.bench = None

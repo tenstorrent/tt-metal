@@ -36,6 +36,7 @@ ROWS = 8
 PIECE = 32  # bytes: 16 BF16 values, one face-row half of an [8, 32] row tile
 PAGE = 4096  # an fp32 page of the site
 ID_WORDS = 16  # a 64-byte page
+_DRAM_BANKS = 8  # an interleaved DRAM tensor's page p is in bank p % 8 (NUM_DRAM_BANKS; moe/layout.py BANKS)
 FORCED = 1 << 31
 CB_SCRATCH = 0
 
@@ -54,22 +55,148 @@ def id_tensor(mesh_device, ids=None):
     return t
 
 
-def write_ids(tensor, ids, forced=False, vocab=None):
-    """ids: up to 8 ints (None: leave the word 0). forced: mark every given id as a forced one. vocab: the table's
-    size: every id is asserted inside it before the write (EndsIn.write_ids passes it: the kernel's clamp of an id
-    outside the table is then reached only by a corrupted tensor)."""
-    words = torch.zeros(1, ID_WORDS, dtype=torch.int64)
+class PageView:
+    """A page of a Pack that the kernels take for page 0 of a tensor of its own: ``buffer_address()`` is the address
+    they are given; ``tensor`` is the pack's tensor (the program's io tensor, the TensorAccessorArgs' tensor)."""
+
+    def __init__(self, pack, slot):
+        self.pack, self.slot, self.tensor = pack, int(slot), pack.tensor
+
+    def buffer_address(self, chip=None) -> int:
+        return self.pack.address(self.slot, chip)
+
+
+def real(t):
+    """The ttnn tensor behind an id / page tensor or a PageView of one."""
+    return t.tensor if isinstance(t, PageView) else t
+
+
+class Pack:
+    """SEVERAL small pages the host writes (or reads) per pass as ONE DRAM tensor, so that a pass costs one host
+    write and one host read where it cost one a page (a write of a page to the 32 chips is 0.15 ms back to back and
+    0.4 to 0.9 ms in a serving loop; serve/tests/test_host_calls.py).
+
+    The kernels are not changed: every one of them addresses its page as page 0 of an interleaved DRAM tensor whose
+    address is a runtime argument, i.e. bank 0 at that address (kernels/step_in.cpp dram_page; TensorAccessor(args,
+    address, bytes).get_noc_addr(0) in embed_hub.cpp, ends_in.cpp, head_hub.cpp). Page ``BANKS x slot`` of the
+    pack's tensor lies in bank 0 at the tensor's address + slot x the page's bytes: that address is what a
+    PageView gives. The pack has ``BANKS x (slots - 1) + 1`` pages; those between the slots are never read.
+
+    Host side: a slot's content is ``content[slot]()`` (its owner's CURRENT view of the page: the step pages are
+    advanced by the chips, and their owners count that), ``touch()`` says a slot changed, ``flush()`` writes the
+    whole tensor once if anything was touched (queued behind what the device runs, like every host write)."""
+
+    def __init__(self, mesh_device, slots: int, page_words: int):
+        self.mesh, self.slots, self.page_words = mesh_device, int(slots), int(page_words)
+        self.page_bytes = 4 * self.page_words
+        assert self.page_bytes % 64 == 0, "DRAM reads and writes on whole 64-byte words"
+        self.pages = _DRAM_BANKS * (self.slots - 1) + 1
+        self.tensor = ttnn.from_torch(
+            torch.zeros(1, 1, self.pages, self.page_words, dtype=torch.int32),
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=mesh_device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        self.content = {}  # slot -> a function that returns the slot's words now (up to page_words ints)
+        self.dirty = False
+        self.writes = self.reads = 0
+        self._dev = None  # the chips' device tensors (kept: 32 objects are not made a call)
+        self._mapper = None
+
+    def view(self, slot: int) -> PageView:
+        assert 0 <= slot < self.slots
+        return PageView(self, slot)
+
+    def _devs(self):
+        if self._dev is None:
+            self._dev = ttnn.get_device_tensors(self.tensor)
+        return self._dev
+
+    def address(self, slot: int, chip=None) -> int:
+        base = self.tensor.buffer_address() if chip is None else self._devs()[chip].buffer_address()
+        return base + slot * self.page_bytes
+
+    def touch(self) -> None:
+        self.dirty = True
+
+    def image(self) -> list:
+        """The tensor as the host would write it now: ``pages`` lists of ``page_words`` ints below 2**32 (plain
+        lists: a tensor filled word by word costs more than the write)."""
+        blank = [0] * self.page_words
+        out = [blank] * self.pages
+        for slot, fn in self.content.items():
+            w = fn()
+            if w is not None:
+                w = [int(v) & 0xFFFFFFFF for v in (w.flatten().tolist() if hasattr(w, "flatten") else w)]
+                out[_DRAM_BANKS * slot] = w + [0] * (self.page_words - len(w))
+        return out
+
+    def words(self) -> torch.Tensor:
+        """``image`` as [pages, page_words] int64."""
+        return torch.tensor(self.image(), dtype=torch.int64)
+
+    def flush(self) -> bool:
+        """ONE host write of every slot to every chip, if a slot was touched. True: written."""
+        if not self.dirty:
+            return False
+        import numpy as np
+
+        host = torch.from_numpy(np.array(self.image(), dtype=np.uint32).view(np.int32)).reshape(1, 1, self.pages, self.page_words)
+        if self._mapper is None:
+            self._mapper = ttnn.ReplicateTensorToMesh(self.mesh)
+        ttnn.copy_host_to_device_tensor(
+            ttnn.from_torch(host, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self._mapper), self.tensor
+        )
+        self.dirty = False
+        self.writes += 1
+        return True
+
+    def read(self, chip=0) -> torch.Tensor:
+        """ONE host read of a chip's tensor: [pages, page_words] int64 (slot s is row BANKS x s)."""
+        self.reads += 1
+        return (ttnn.to_torch(self._devs()[chip]).to(torch.int64) & 0xFFFFFFFF).reshape(self.pages, self.page_words)
+
+    def read_slot(self, slot: int, chip=0, n=None):
+        row = self.read(chip)[_DRAM_BANKS * slot]
+        return [int(v) for v in (row if n is None else row[:n])]
+
+
+def id_words(ids, forced=False, vocab=None) -> torch.Tensor:
+    """The 16 words of an id page (write_ids' content)."""
+    words = torch.zeros(ID_WORDS, dtype=torch.int64)
     for r, v in enumerate(ids):
         if v is not None:
             assert 0 <= int(v) < FORCED and (
                 vocab is None or int(v) < vocab
             ), f"row {r}: token id {v} outside the vocabulary of {vocab}"
-            words[0, r] = int(v) | (FORCED if forced else 0)
+            words[r] = int(v) | (FORCED if forced else 0)
+    return words
+
+
+def write_ids(tensor, ids, forced=False, vocab=None):
+    """ids: up to 8 ints (None: leave the word 0). forced: mark every given id as a forced one. vocab: the table's
+    size: every id is asserted inside it before the write (EndsIn.write_ids passes it: the kernel's clamp of an id
+    outside the table is then reached only by a corrupted tensor)."""
+    if isinstance(tensor, PageView):  # (a slot of a Pack: the pack's next flush writes it, with the pass's other pages)
+        held = [0] * ID_WORDS
+        for r, v in enumerate(ids):
+            if v is not None:
+                assert 0 <= int(v) < FORCED and (
+                    vocab is None or int(v) < vocab
+                ), f"row {r}: token id {v} outside the vocabulary of {vocab}"
+                held[r] = int(v) | (FORCED if forced else 0)
+        tensor.pack.content[tensor.slot] = lambda: held
+        tensor.pack.touch()
+        return
+    words = id_words(ids, forced, vocab).reshape(1, ID_WORDS)
     words = torch.where(words >= 1 << 31, words - (1 << 32), words).to(torch.int32)
     ttnn.copy_host_to_device_tensor(ttnn.from_torch(words, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT), tensor)
 
 
 def read_ids(tensor, chip=0, rows=ROWS):
+    if isinstance(tensor, PageView):
+        return tensor.pack.read_slot(tensor.slot, chip, rows)
     words = ttnn.to_torch(ttnn.get_device_tensors(tensor)[chip]).to(torch.int64).flatten() & 0xFFFFFFFF
     return [int(v) for v in words[:rows]]
 
@@ -215,7 +342,7 @@ class EndsIn:
         assert partial % 64 == 0
         sender_noc, staging, ready, bit = mt.x_source_args()
         ct = list(ttnn.TensorAccessorArgs(self.table).get_compile_time_args())
-        ct += list(ttnn.TensorAccessorArgs(ids).get_compile_time_args())
+        ct += list(ttnn.TensorAccessorArgs(real(ids)).get_compile_time_args())
         ct += list(ttnn.TensorAccessorArgs(self.consts).get_compile_time_args())
         ct += [self.row_bytes, self.vocab, ROWS]
         tables = ttnn.get_device_tensors(self.table)
@@ -282,7 +409,7 @@ class EndsIn:
             if coord in steps:
                 step.append_to(desc, coord)
             mesh_desc[ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(*coord), ttnn.MeshCoordinate(*coord))] = desc
-        io = list(mt.io()) + [self.table, ids, force, self.consts, a.xn.io if hasattr(a.xn, "offset") else a.xn]
+        io = list(mt.io()) + [self.table, real(ids), real(force), self.consts, a.xn.io if hasattr(a.xn, "offset") else a.xn]
         io += step.io() if step is not None else []
         io = [t for n, t in enumerate(io) if isinstance(t, ttnn.Tensor) and not any(t is u for u in io[:n])]
         return io, mesh_desc
@@ -297,11 +424,11 @@ class EndsIn:
         site, st = self.site, self.st
         force = force if force is not None else self.no_force
         ct = list(ttnn.TensorAccessorArgs(self.table).get_compile_time_args())
-        ct += list(ttnn.TensorAccessorArgs(ids).get_compile_time_args())
+        ct += list(ttnn.TensorAccessorArgs(real(ids)).get_compile_time_args())
         ct += list(ttnn.TensorAccessorArgs(self.consts).get_compile_time_args())
         ct += [CB_SCRATCH, site.px, self.slice, self.half, self.tiles, self.row_bytes, self.vocab]
         desc = ttnn.ProgramDescriptor(kernels=[], semaphores=[], cbs=[])
-        io = [self.table, ids, force, self.consts]
+        io = [self.table, real(ids), real(force), self.consts]
         for one, streams, coef, f, row0 in self.sites():
             rt = ttnn.RuntimeArgs()
             xy = [n.x | (n.y << 16) for n in one.noc]
@@ -353,7 +480,8 @@ class EndsIn:
             chip = desc if coord == root else ttnn.ProgramDescriptor(kernels=[], semaphores=[], cbs=[])
             step.append_to(chip, coord)
             mesh_desc[ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(*coord), ttnn.MeshCoordinate(*coord))] = chip
-        return io + step.io(), mesh_desc
+        io = io + step.io()  # (a Pack's tensor may be the forced ids' and the step page's: once in the list)
+        return [t for n, t in enumerate(io) if not any(t is u for u in io[:n])], mesh_desc
 
     def launch(self, ids, force=None, step=None):
         for io, desc in self.programs(ids, force, step):
@@ -408,7 +536,9 @@ class StepInputs:
     ``positions``: positions in the RoPE table (a row's position is below it). ``rows``: 8 | 16 token rows.
     ``users``: the scan's users (default: 8 with a step tensor). ``chips``: the coordinates that get the kernel."""
 
-    def __init__(self, mesh_device, core, targets, positions, rows=ROWS, users=None, chips=None, table=None):
+    def __init__(self, mesh_device, core, targets, positions, rows=ROWS, users=None, chips=None, table=None, page=None):
+        """page: a PageView of a Pack of 192-byte pages in place of a page tensor of this object's own: the host's
+        write of the page is then the pack's (with the pass's other pages)."""
         self.mesh, self.core, self.rows = mesh_device, tuple(core), int(rows)
         assert self.rows in (ROWS, 2 * ROWS)
         self.rope, self.positions = targets["rope"], targets["positions"]
@@ -419,16 +549,35 @@ class StepInputs:
         self.chips = [tuple(c) for c in (chips or self._all_chips())]
         self.table = table if table is not None else rope_table(mesh_device, self.table_positions)
         assert tuple(self.table.shape)[-2:] == (self.table_positions, 2 * ROPE_PAIRS), tuple(self.table.shape)
-        self.page = ttnn.from_torch(
-            torch.zeros(1, 1, 1, PAGE_WORDS, dtype=torch.int32),
-            dtype=ttnn.uint32,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            device=mesh_device,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )
+        if page is not None:
+            assert isinstance(page, PageView) and page.pack.page_words == PAGE_WORDS
+            self.page = page
+            # (the pack writes what the chips' page holds NOW: the positions as they advanced, the passes counted)
+            page.pack.content[page.slot] = lambda: None if self.held is None else self._page_now()
+        else:
+            self.page = ttnn.from_torch(
+                torch.zeros(1, 1, 1, PAGE_WORDS, dtype=torch.int32),
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=mesh_device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
         self.held = None  # what the chips' pages hold as the next pass's positions (None: not written yet)
         self.steps = [1] * self.rows
         self.passes = 0
+
+    def _page_now(self) -> list:
+        """The page as the chips hold it (the host's count of it): ``held`` positions, the increments, the passes
+        (page_words' layout, as a list of ints)."""
+        words = [0] * PAGE_WORDS
+        if self.rows != ROWS:
+            words[:16] = [IDLE] * 16
+        for r, p in enumerate(self.held):
+            words[r] = int(p) & 0xFFFFFFFF
+        for r, v in enumerate(self.steps):
+            words[W_STEP + r] = int(v)
+        words[W_PASSES] = int(self.passes)
+        return words
 
     @classmethod
     def of_stack(cls, stack, positions, attn=None, **kwargs):
@@ -453,7 +602,9 @@ class StepInputs:
     def append_to(self, desc, coord):
         """The kernel and its scratch buffer on ``core`` of the chip at ``coord``, into its ProgramDescriptor."""
         chip = self._all_chips().index(tuple(coord))
-        dev = lambda t: 0 if t is None else ttnn.get_device_tensors(t)[chip].buffer_address()
+        dev = lambda t: (
+            0 if t is None else t.buffer_address(chip) if isinstance(t, PageView) else ttnn.get_device_tensors(t)[chip].buffer_address()
+        )
         for t in (self.page, self.positions, self.cs, self.step, self.table):
             assert t is None or dev(t) % 64 == 0, "DRAM reads and writes on whole 64-byte words"
         assert dev(self.rope) % 16 == 0
@@ -480,7 +631,7 @@ class StepInputs:
         return desc
 
     def io(self):
-        return [t for t in (self.table, self.page, self.positions, self.cs, self.step, self.rope) if t is not None]
+        return [real(t) for t in (self.table, self.page, self.positions, self.cs, self.step, self.rope) if t is not None]
 
     def program(self):
         """(io tensors, MeshProgramDescriptor) of the kernel alone on its chips (bring-up; in a step it is part of
@@ -516,6 +667,10 @@ class StepInputs:
         if steps is not None:
             assert len(steps) == self.rows
             self.steps = [int(v) for v in steps]
+        if isinstance(self.page, PageView):  # (the pack's next flush writes it: _page_now)
+            self.held = [IDLE if p is None else int(p) & 0xFFFFFFFF for p in positions]
+            self.page.pack.touch()
+            return
         words = self.page_words(positions, passes=self.passes)
         host = torch.where(words >= 1 << 31, words - (1 << 32), words).to(torch.int32).reshape(1, 1, 1, PAGE_WORDS)
         ttnn.copy_host_to_device_tensor(
@@ -541,6 +696,8 @@ class StepInputs:
         self.passes += 1
 
     def read_page(self, chip=0) -> torch.Tensor:
+        if isinstance(self.page, PageView):
+            return self.page.pack.read(chip)[_DRAM_BANKS * self.page.slot]
         return ttnn.to_torch(ttnn.get_device_tensors(self.page)[chip]).to(torch.int64).flatten() & 0xFFFFFFFF
 
     def expected(self, positions) -> dict:
@@ -596,15 +753,21 @@ class StepFeed:
     ``ids``: the id tensor the HEAD writes (EndsHead.program(ids_out)). A free-running pass (every live row's token
     the device's own, positions one on) writes nothing."""
 
-    def __init__(self, ein, step, ids, root_chip=0, head_clears=False):
+    def __init__(self, ein, step, ids, root_chip=0, head_clears=False, force=None):
         """head_clears: the HEAD program is launched with ``force=feed.force`` (EndsHead.program(force=)): the root
-        zeroes the forced ids behind the pass's ids, and ``queued`` writes nothing."""
+        zeroes the forced ids behind the pass's ids, and ``queued`` writes nothing.
+        force: the forced-id tensor (default: one of this object's own; a PageView of a Pack: its write is the
+        pack's). ids a PageView: ``read`` reads the pack ONCE and keeps every slot of it (``last_read``: the drafts'
+        ids of the same pass are in it)."""
         self.ein, self.step, self.ids, self.rows = ein, step, ids, step.rows
         self.head_clears = bool(head_clears)
-        self.force = id_tensor(ein.mesh)
+        self.force = force if force is not None else id_tensor(ein.mesh)
         self.fed = [None] * self.rows  # the ids the device holds for the next pass (None: unknown)
         self._forced = False
-        self._root = ttnn.get_device_tensors(ids)[root_chip]  # (kept: 32 tensor objects are not made per read)
+        self._root_chip = root_chip
+        # (kept: 32 tensor objects are not made per read)
+        self._root = None if isinstance(ids, PageView) else ttnn.get_device_tensors(ids)[root_chip]
+        self.last_read = None  # ids a PageView: the pack as the last ``read`` found it ([pages, 16] int64)
         self.writes = {"page": 0, "force": 0, "clear": 0}
 
     def inputs(self, tokens, positions) -> None:
@@ -625,7 +788,11 @@ class StepFeed:
         self.step.queued()
 
     def read(self):
-        words = ttnn.to_torch(self._root).to(torch.int64).flatten() & 0xFFFFFFFF
+        if self._root is None:
+            self.last_read = self.ids.pack.read(self._root_chip)
+            words = self.last_read[_DRAM_BANKS * self.ids.slot]
+        else:
+            words = ttnn.to_torch(self._root).to(torch.int64).flatten() & 0xFFFFFFFF
         out = [int(v) for v in words[: self.rows]]
         self.fed = list(out)
         return out
@@ -1019,7 +1186,7 @@ class EndsHead:
             [CB_X, K_TILES * ROW_TILE]
             + mc
             + [UNITS, self.K]
-            + list(ttnn.TensorAccessorArgs(ids_out).get_compile_time_args())
+            + list(ttnn.TensorAccessorArgs(real(ids_out)).get_compile_time_args())
         )
         unit_rt = ttnn.RuntimeArgs()
         for (x, y), _, _ in self.units:
@@ -1075,7 +1242,7 @@ class EndsHead:
             ),
         ]
         desc = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
-        io = [self.stream, self.sync, ids_out] + [t for t in (kept, force) if t is not None]
+        io = [self.stream, self.sync, real(ids_out)] + [real(t) for t in (kept, force) if t is not None]
         if root:
             sender_noc, staging, ready, bit = mt.x_source_args()
             norm = lambda xn, **blocks: NormOut(
