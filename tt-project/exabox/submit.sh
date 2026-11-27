@@ -1,5 +1,7 @@
 #!/bin/bash
-# tt-project/exabox/submit.sh: run a FastH3 job on an idle exabox Blackhole galaxy node through Slurm (sbatch).
+# tt-project/exabox/submit.sh: run a FastH3 job on an exabox Blackhole galaxy node through Slurm (sbatch).
+# Every job is queued at once with plain sbatch and Slurm decides when it starts: no idle-time condition
+# (user msg #1027: "don't ever wait. queue tests right away").
 # Read tt-project/exabox/EXABOX.md first. Everything runs to its end on the cluster by itself (the exabox-login
 # alias goes through the user's Mac and drops while it sleeps); results are fetched afterwards.
 #
@@ -7,20 +9,24 @@
 #             [--env K=V]... [--name S] [--purpose TEXT] [--build-time MIN] [--prewarm] [--wait-node MIN] [--repeat N]
 #       syncs the worktree (its HEAD by git bundle, its uncommitted and untracked files as a patch) to
 #       /data/smarton/fasth3/trees/<worktree folder name>, builds it in a CPU-only job when its compiled sources
-#       changed, then runs the job script as one device job (at most 10 min) on one idle node. Prints the run
+#       changed, then runs the job script as one device job (at most 10 min) on one node. Prints the run
 #       name, the remote run folder and the retry_when line.
-#       --wait-node MIN: when no candidate node may be taken now, the run's driver on the login node waits up to
-#       MIN minutes (at most 600) for one, with read-only checks; nothing is queued in Slurm meanwhile. Default 0.
+#       An idle candidate node is taken first; when all are busy the job waits in Slurm's queue behind the jobs
+#       on the least busy one. Our jobs use at most 2 different nodes: a further job queues on one of those two.
+#       --wait-node MIN: only for when nothing can be queued at all (no candidate takes jobs, or --node names a
+#       third node): the run's driver tries again every 2 min for up to MIN minutes (at most 600). Default 0.
 #       --repeat N: run the device job up to N times (at most 12) while the job script exits 75, which means "out of
 #       time, progress kept" (a cold node type fills its caches over several 10-minute jobs). Default 1.
 #   submit.sh <local worktree> --build-only [--time MIN] [--node N] [--prewarm]     sync and build, no device job
-#   submit.sh status <run>      exit 0: ended (prints the result), 1: still running, 255: alias down. Read-only.
+#   submit.sh status <run>      exit 0: ended (prints the result), 1: still queued or running, 255: alias down. Read-only.
+#   submit.sh cancel <run>      stop the run: its driver (by pid) and its queued or running jobs (scancel by id)
 #   submit.sh fetch <run> [dest]   copy the run folder here (default /home/smarton/fasth3/data/exabox/<run>)
 #   submit.sh resume <run>      start the run's driver again after the login node lost it (adopts its jobs)
-#   submit.sh nodes [N,N]       read-only: which of our candidate nodes could be taken now, and why not
+#   submit.sh nodes [N,N]       read-only: which of our candidate nodes take a job now (idle or busy), and why not
 #   submit.sh jobs              rewrite tt-project/exabox/JOBS.md from the cluster's records and commit it
-# Limits it enforces (fh-submit.sh on the login node, right before sbatch): at most 2 of our jobs at a time, only
-# a plain-IDLE node that was idle 2 h (or ran only our jobs), device job <= 10 min, build job <= 45 min, never 20.
+# Limits it enforces (fh-submit.sh on the login node, right before sbatch): our jobs use at most 2 nodes at a time;
+# never a keep-off, held, drained, down or reserved node, one under 32/32 chips or a bh_sc36_2 node; no qos or
+# priority option (we never preempt); device job <= 10 min, build job <= 45 min, never 20.
 set -o pipefail
 ROOT=/home/smarton/fasth3/tt-metal; X=$ROOT/tt-project/exabox; H=${FH_HOST:-exabox-login}; F=/data/smarton/fasth3
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=15 $H"
@@ -44,12 +50,13 @@ case ${1:-} in
   status)
     run_ok "$2"; R=$F/runs/$2
     out=$($SSH "cd $R 2>/dev/null || { echo NO_RUN; exit 0; }; cat chain.state 2>/dev/null | tr '\t' ' ' | sed 's/^/chain: /'; tail -4 run.log 2>/dev/null
+      for j in \$(awk -F'\t' '\$2 == \"job\" { print \$3 }' chain.state 2>/dev/null | tail -1); do squeue -h -j \$j -o 'queue: job %i %T node=%N asked=%n (%r) left=%L' 2>/dev/null | grep -vi topology; done
       cat job-*.rc 2>/dev/null; if [ -f run.rc ]; then cat run.rc; elif kill -0 \$(cat driver.pid 2>/dev/null) 2>/dev/null; then echo RUNNING; else echo DRIVER_GONE; fi" 2>/dev/null)
     rc=$?; [ $rc = 0 ] || { echo "[exabox] run $2: alias $H is down"; exit 255; }
     echo "$out"
     case $out in *NO_RUN*) echo "[exabox] no run $2 on exabox"; exit 0;; *RUN_RC=*) echo "[exabox] run $2 ended: fetch it with: $X/submit.sh fetch $2"; exit 0;;
       *DRIVER_GONE*) echo "[exabox] run $2: its driver is gone without a result: $X/submit.sh resume $2"; exit 0;; esac
-    echo "[exabox] run $2 still running"; exit 1;;
+    echo "[exabox] run $2 still queued or running"; exit 1;;
 esac
 # every other mode changes things on exabox: take the project's exabox lock for the call
 if [ -n "${TTP_RUN_DIR:-}" ] && [ -z "${FH_LOCKED:-}" ]; then FH_LOCKED=1 exec $ROOT/tt-project/harness/bin/ttp lock exabox -- "$0" "$@"; fi
@@ -61,7 +68,12 @@ case ${1:-} in
     jobs_md; echo "$D"; exit 0;;
   resume)
     run_ok "$2"; up; $SSH "cd $F/runs/$2 && { setsid nohup bash $F/bin/fh-run.sh $F/runs/$2 > driver.log 2>&1 < /dev/null & } ; sleep 2; cat driver.log" ; exit 0;;
-  ''|-h|--help) sed -n 2,24p "$0"; exit 0;;
+  cancel)
+    run_ok "$2"; up
+    $SSH "cd $F/runs/$2 || exit 1; p=\$(cat driver.pid 2>/dev/null); if [ -n \"\$p\" ] && grep -q fh-run /proc/\$p/cmdline 2>/dev/null; then kill \$p; fi
+      for j in \$(awk -F'\t' '\$2 == \"job\" { print \$3 }' chain.state 2>/dev/null); do scancel \$j 2>/dev/null; done; sleep 3; cat run.rc 2>/dev/null; squeue -h -u \$USER -o 'left in the queue: %i %T node=%N asked=%n' 2>/dev/null | grep -vi topology"
+    jobs_md; exit 0;;
+  ''|-h|--help) sed -n 2,31p "$0"; exit 0;;
 esac
 
 W=$(readlink -f "$1") || die "no worktree $1"; shift
@@ -86,7 +98,6 @@ PURPOSE=${PURPOSE:-${TTP_TASK:+t${TTP_TASK#t} }$NAME}
 LT=${TTP_TASK:+t${TTP_TASK#t}}; LT=${LT:-fasth3}
 RUN=$NAME-$(date -u +%m%dT%H%M%S); R=$F/runs/$RUN
 up
-n=$($SSH "squeue -h -u \$USER -o %i 2>/dev/null | grep -vi topology | wc -l"); [ "${n:-9}" -lt 2 ] || [ "$WAIT_NODE" -gt 0 ] || { say "refused: $n of our jobs already hold or wait for exabox nodes (limit 2)"; exit 3; }
 TMP=$(mktemp -d); trap 'rm -rf $TMP' EXIT
 rsync -a -e "ssh -o BatchMode=yes -o ConnectTimeout=15" $X/remote/ $ROOT/tt-project/harness/templates/chain/chainlib.sh $H:$F/bin/ || die "toolkit sync failed"
 $SSH "mkdir -p $R $F/trees $F/runs" || die "cannot create $R"
@@ -123,7 +134,7 @@ if [ $BUILD_ONLY != 1 ]; then
   lrc=$?; [ $lrc != 2 ] || { say "the device lint refused the job script: nothing submitted"; exit 2; }
   [ $lrc = 0 ] || say "device lint could not run (rc $lrc); continuing"
 fi
-$SSH "cd $R && { setsid nohup bash $F/bin/fh-run.sh $R > driver.log 2>&1 < /dev/null & } ; for i in \$(seq 20); do grep -qE '	(job|refused)' chain.state 2>/dev/null && break; [ -f run.rc ] && break; grep -q 'waiting for a usable node' run.log 2>/dev/null && break; sleep 5; done; cat run.log 2>/dev/null; cat run.rc 2>/dev/null"
+$SSH "cd $R && { setsid nohup bash $F/bin/fh-run.sh $R > driver.log 2>&1 < /dev/null & } ; for i in \$(seq 20); do grep -qE '	(job|refused)' chain.state 2>/dev/null && break; [ -f run.rc ] && break; grep -q 'nothing could be queued now' run.log 2>/dev/null && break; sleep 5; done; cat run.log 2>/dev/null; cat run.rc 2>/dev/null"
 jobs_md
 echo "run=$RUN"
 echo "remote=$H:$R"
