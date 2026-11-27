@@ -9,7 +9,7 @@ import typing
 import torch
 from vbench import VBench
 
-torch.set_num_threads(4)
+torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", "4")))
 torch.serialization.add_safe_globals([typing.OrderedDict])
 DIMS = ["subject_consistency", "background_consistency", "motion_smoothness", "dynamic_degree", "imaging_quality"]
 path, tag = sys.argv[1], sys.argv[2]
