@@ -1674,6 +1674,13 @@ class AttnLayer:
         self.parsed[("p1", coord)] = sender.parsed
         if second is not None:
             second.finish(desc)
+        # (HY4_ATTN_OPT_SIZE, else HY4_OPT_SIZE: the append's and the key's compute kernels built for size: P1's entry
+        # in the kernel-config ring is its largest kernel group, kernels/attn_append_compute.cpp)
+        level = os.environ.get("HY4_ATTN_OPT_SIZE", os.environ.get("HY4_OPT_SIZE", ""))
+        if level:
+            for kernel in desc.kernels:
+                if str(kernel.kernel_source).endswith(("attn_append_compute.cpp", "attn_key_compute.cpp")):
+                    kernel.defines = list(kernel.defines) + [("HY4_OPT_SIZE", level)]
         return desc, io
 
     def _append_chip(self, coord):

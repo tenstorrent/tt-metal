@@ -738,6 +738,8 @@ class IhcSite:
             per_core_runtime_args_descriptor=per_core,
             defines=([("HY4_IHC_ROW_BLOCK", str(norm_out.block))] if blocked else [])
             + ([("HY4_IHC_READY2", "1")] if ready2 else [])
+            # (the compute part built for size: kernels/ihc_site.cpp; read when the program is built)
+            + ([("HY4_IHC_OPT_SIZE", os.environ.get("HY4_IHC_OPT_SIZE", os.environ.get("HY4_OPT_SIZE")))] if os.environ.get("HY4_IHC_OPT_SIZE", os.environ.get("HY4_OPT_SIZE")) else [])
             + ([("HY4_IHC_FETCH_STAMPS", f"{int(self.fetch_stamps)}u")] if self.fetch_stamps is not None else []),
         )
         semaphores = [

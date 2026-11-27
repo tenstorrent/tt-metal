@@ -50,6 +50,18 @@
 #if defined(COMPILE_FOR_NCRISC) || defined(COMPILE_FOR_BRISC)
 #include "api/dataflow/dataflow_api.h"
 #else
+// HY4_IHC_OPT_SIZE (op.py: the environment's HY4_IHC_OPT_SIZE; unset: the build as it is, -O3): the compute part built
+// smaller. Its three threads are 24.9 KB at -O3 and make the site the LARGEST kernel group of P1, of the MLP program
+// and of HEAD: with P2's 22.4 KB the three programs of a layer do not fit the default kernel-config ring (70.7 KB)
+// and about one launch a layer is recorded with a stall (fused/model tests/test_launch_ring.py). 1: -Os, 2: -O2,
+// 3: -Oz.
+#if defined(HY4_IHC_OPT_SIZE) && HY4_IHC_OPT_SIZE == 1
+#pragma GCC optimize("Os")
+#elif defined(HY4_IHC_OPT_SIZE) && HY4_IHC_OPT_SIZE == 2
+#pragma GCC optimize("O2")
+#elif defined(HY4_IHC_OPT_SIZE) && HY4_IHC_OPT_SIZE == 3
+#pragma GCC optimize("Oz")
+#endif
 #include "api/compute/cb_api.h"
 #include "api/compute/common.h"
 #include "api/compute/compute_kernel_api.h"
