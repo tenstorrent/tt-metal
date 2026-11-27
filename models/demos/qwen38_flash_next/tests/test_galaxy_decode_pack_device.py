@@ -16,6 +16,7 @@ from models.demos.qwen38_flash_next.tt.slot_trace import TRACE_REGION_SIZE
 from models.demos.qwen38_flash_next.tt.slots import packed_host_tensor
 
 EDGES = [0, 1, 2, 3, 4, 7, 8, 2047, 2048, 2049, 2050, 2051, 2052, 2053, 2054, 2055, 4095, 4096]
+PACK_MAX_SEQ_LEN = 8192
 
 
 def _state_device(mesh, state):
@@ -43,7 +44,8 @@ def _packed_host(mesh, packed, rows, cols):
 def test_device_pack_equals_the_host_pack(mesh_device):
     from models.demos.qwen38_flash_next.tests.test_galaxy_slots import _model
 
-    model, _, _ = _model(mesh_device)
+    # A RoPE table past the edges (the dense / sparse switch at 2050 / 2051, 4096): the stack's default is 1024 rows.
+    model, _, _ = _model(mesh_device, max_seq_len=PACK_MAX_SEQ_LEN)
     rows, cols = model.rows, model.cols
     model.slots.live[:] = True
     layout = PackLayout.of(model)
