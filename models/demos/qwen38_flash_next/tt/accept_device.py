@@ -30,7 +30,7 @@ from dataclasses import dataclass
 
 import torch
 
-from models.demos.qwen38_flash_next.tt.decode_pack_device import FLAGS_AT, POS, STATE_WIDTH, TAKES
+from models.demos.qwen38_flash_next.tt.decode_pack_device import FLAGS_AT, POS, STATE_WIDTH, TAKES, state_rows_tiled
 
 # Column groups of set 0's state row (decode_pack_device.state_rows uses POS, TAKES and FLAGS_AT ..; the pack
 # builder reads nothing else, so these ride along unread by it).
@@ -386,9 +386,7 @@ def accept_device(ops, ids, picks, drafts, state_bits, lay):
     (uint32 ROW_MAJOR [1, cols]: the chain's first token ids, as _token_ids lays them out). Everything made is in
     ops.owned."""
     ttnn = ops.ttnn
-    state = ops._own(
-        ttnn.bitcast(ops._own(ttnn.to_layout(state_bits, ttnn.TILE_LAYOUT)), ttnn.float32)
-    )  # as build_pack_from_bits
+    state = state_rows_tiled(ops, state_bits)  # every bit of the positions (a uint32 tilize drops the low 13)
     out = accept(ops, ids, picks, drafts, state, lay)
     sel_u32 = ops._own(ttnn.typecast(out["sel_row"], ttnn.uint32))
     out["sel_u32"] = ops._own(ttnn.to_layout(sel_u32, ttnn.ROW_MAJOR_LAYOUT))
