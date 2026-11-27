@@ -110,8 +110,11 @@ void kernel_main() {
             progress = true;
         }
 #endif
-        if (row && hy4a::word(hy4a::A_ROWARR)[0] >= 1) {
-            hy4a::take_word(hy4a::A_ROWARR, 1);
+#ifndef HY4A_ROW_PARTS
+#define HY4A_ROW_PARTS 1u  // (program.py link2 >= 2: the row partner's payload comes as two ops, one a fabric link)
+#endif
+        if (row && hy4a::word(hy4a::A_ROWARR)[0] >= HY4A_ROW_PARTS) {
+            hy4a::take_word(hy4a::A_ROWARR, HY4A_ROW_PARTS);
             to_all(MERGE, hy4a::A_ROWMASK, 1u << index);
             row = false;
             progress = true;

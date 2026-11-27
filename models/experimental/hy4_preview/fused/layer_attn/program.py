@@ -833,7 +833,9 @@ class AttnLayer:
         # link2 (HY4_LINK2=1; 8 rows, x4 "col", every chip present or not): X4's column ops of a chip are dealt over the
         # fabric's two links: the groups of _col_planes' second set go through SENDER2 (link 1), the others, the row
         # op and X5 through SENDER (link 0) as before
-        self.link2 = (os.environ.get("HY4_LINK2") == "1" if link2 is None else bool(link2)) and rows == L.ROWS
+        # (a level: 1 the column stage; 2 also the row stage: the row op as two ops of 4 users' column results, one a
+        # sender core, the merge cores of users 4..7 staging on the second)
+        self.link2 = (int(os.environ.get("HY4_LINK2", "0")) if link2 is None else int(link2)) if rows == L.ROWS else 0
         self.root_hold_us = float(os.environ.get("HY4_ATTN_ROOT_HOLD_US", "26" if self.proj_ring == "all" else "0"))
         # act_unicast: the query group's nope units hand their tiles to their head's absorption units by unicasts
         # (fused/projections ProjProgram(act_unicast=True)) instead of four multicasts over the group's rectangle at
@@ -2053,6 +2055,9 @@ class AttnLayer:
             rt[x][y] = head + [att(b, i) for b in range(len(sm.blocks))] + merge_words + more
         relay = "attn_relay16.cpp" if r16 else "attn_relay.cpp"
         relay_defines = ([("HY4A_EARLY_Q", "1")] if self.early_q else []) + ([("HY4A_X4Q", "1")] if quad else [])
+        row_split = bool(s2_mask) and self.link2 >= 2 and bool(cols) and topo.whole_mesh
+        if row_split:
+            relay_defines += [("HY4A_ROW_PARTS", "2u")]
         if col2:  # (a column partner's payload has landed when its last hand-over has)
             relay_defines += [("HY4A_COL_PARTS", f"{L.ROWS // COL2_USERS}u")]
         desc.kernels = list(desc.kernels) + [self._dm(relay, merge_set, rt, b0, ttnn.NOC.NOC_0, defines=relay_defines)]
@@ -2127,7 +2132,8 @@ class AttnLayer:
                         own=False,
                         **col_hand,
                     )
-            row_op = NONE
+            row_op = row_op2 = NONE
+            row2_at = lay.arena - 2 * GROUP_BYTES - GROUP_BYTES // 2  # the second sender core's row staging (4 users)
             if cols and virtual:
                 row_op = sender.op(
                     self.at(lay.row_stage),
@@ -2145,7 +2151,7 @@ class AttnLayer:
                 routes = mesh_branches(topo.mesh_shape, coord)[:2] if whole else [unicast((r, k)) for k in cols]
                 row_op = sender.op(
                     self.at(lay.row_stage),
-                    GROUP_BYTES,
+                    GROUP_BYTES // 2 if row_split else GROUP_BYTES,
                     chunk,
                     MERGE[c],
                     self.at(lay.m_row),
@@ -2154,6 +2160,17 @@ class AttnLayer:
                     own=False,
                     **hand,
                 )
+                if row_split:  # users 4..7's column results: from the second sender core, on link 1
+                    row_op2 = sender2.op(
+                        self.at(row2_at),
+                        GROUP_BYTES // 2,
+                        chunk,
+                        MERGE[c],
+                        self.at(lay.m_row) + GROUP_BYTES // 2,
+                        self.aword(W_ROWARR),
+                        routes,
+                        own=False,
+                    )
             # the coordinator on the sender core's second processor
             sx, sy = SENDER
             rt = ttnn.RuntimeArgs()
@@ -2167,7 +2184,7 @@ class AttnLayer:
                 + ([] if r16 else [r if g in col_ops2 else g for g in sequence])
             )
             coord_kernel = "attn_coord16.cpp" if r16 else "attn_coord.cpp"
-            coord_defines = []
+            coord_defines = [("HY4A_ROW_USERS", "4u")] if row_split else []
             if col2:
                 # the lane of a column op: the fabric connection its first hop takes
                 node = lambda p: self.mesh.get_fabric_node_id(ttnn.MeshCoordinate(*p))
@@ -2200,13 +2217,13 @@ class AttnLayer:
                 x2, y2 = SENDER2
                 rt2 = ttnn.RuntimeArgs()
                 rt2[x2][y2] = (
-                    [r, self.at(lay.att_final), PART, self.at(lay.arena - 2 * GROUP_BYTES), GROUP_BYTES, ready, NONE]
+                    [r, self.at(lay.att_final), PART, self.at(lay.arena - 2 * GROUP_BYTES), GROUP_BYTES, ready, row_op2]
                     + [col_ops2.get(g, NONE) for g in range(8)]
                     + [att(u, 0) for u in range(L.ROWS)]
                     + [g if g in col_ops2 else r for g in sequence]
                 )
                 desc.kernels = list(desc.kernels) + [
-                    self._dm("attn_coord.cpp", tp.core_set([SENDER2]), rt2, b1, ttnn.NOC.NOC_1)
+                    self._dm("attn_coord.cpp", tp.core_set([SENDER2]), rt2, b1, ttnn.NOC.NOC_1, defines=coord_defines)
                 ]
                 sender2.finish(desc)
                 self.parsed[("p2s2", coord)] = sender2.parsed
@@ -2230,8 +2247,10 @@ class AttnLayer:
                         self.at(lay.att_final),
                         self.at(lay.m_col),
                         self.at(lay.m_row),
-                        self.noc_word(SENDER),
-                        self.at(lay.row_stage),
+                        # (the row staging: users 4..7 on the second sender core when the row op is split; the kernel
+                        # writes at this address + user x a partial)
+                        self.noc_word(SENDER2 if row_split and u >= 4 else SENDER),
+                        self.at(row2_at) - 4 * PART if row_split and u >= 4 else self.at(lay.row_stage),
                         self.noc_word(POST_HUB),
                         self.at(lay.post_x),
                     ]
