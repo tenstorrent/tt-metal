@@ -283,7 +283,7 @@ TEST_F(QueuedKernelBuilds, CPU_KernelFoundOnDiskIsCountedAsPresentNotAsBuilt) {
     first.impl().compile(device());
     jit_build_cache_clear();
     const uint32_t compiled_before = BuildCacheTelemetry::inst().get_compile_count();
-    const size_t built_before = internal::dry_run::queued_builds_built();
+    const size_t built_before = internal::dry_run::queued_builds().built;
 
     inline_dm_program(source).impl().queue_builds(device());
     ASSERT_EQ(queued_builds_listed(), 1u);
@@ -292,7 +292,7 @@ TEST_F(QueuedKernelBuilds, CPU_KernelFoundOnDiskIsCountedAsPresentNotAsBuilt) {
     EXPECT_EQ(stage.built, 0u) << "a kernel that was not compiled is counted as built by the queue";
     EXPECT_EQ(stage.present, 1u);
     EXPECT_EQ(stage.failed + stage.dropped, 0u);
-    EXPECT_EQ(internal::dry_run::queued_builds_built(), built_before);
+    EXPECT_EQ(internal::dry_run::queued_builds().built, built_before);
     EXPECT_EQ(BuildCacheTelemetry::inst().get_compile_count(), compiled_before);
     remove_kernels(kernel_names(first));
 }

@@ -498,11 +498,6 @@ void device_module(nb::module_& m_device) {
         },
         "What became of the kernel builds dry runs queued in this process: counts 'built', 'present' (found built), "
         "'failed', 'dropped' and 'listed' (queued and not built), and 'failures' (one line each). Builds nothing.");
-    m_device.def(
-        "QueuedBuildsBuilt",
-        &tt::tt_metal::internal::dry_run::queued_builds_built,
-        "Internal, for tests/plugins/precompile.py; not a user API. How many kernels the builds queued by dry runs "
-        "have built in this process so far. Does not wait.");
 
     m_device.def("ClearKernelCache", &tt::tt_metal::experimental::ClearKernelCache, R"doc(
         Clear the in-memory kernel compilation hash lookup cache.

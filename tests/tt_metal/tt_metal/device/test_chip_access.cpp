@@ -291,11 +291,11 @@ TEST_F(ChipAccessFixture, TheBuildStageBuildsWhatALiveOpenNeeds) {
 
     const Opened none = open_enqueue_close(ChipAccess::None, 0xC0FFEE01, variant);
     const auto builds = internal::dry_run::finish_queued_builds(/*drop_queued=*/false);
-    EXPECT_EQ(builds.stage.failed, 0u);
+    EXPECT_EQ(builds.failed, 0u);
     if (none.has_marker) {
         // The legacy corpus is listed, not compiled, by the open without chip access; its new kernel is the stage's.
         EXPECT_EQ(none.compiled, 0u) << "the enqueue on a device without chip access compiled";
-        EXPECT_GE(builds.stage.built, 1u) << "the stage did not build the kernel no run has built before";
+        EXPECT_GE(builds.built, 1u) << "the stage did not build the kernel no run has built before";
     }
 
     const Opened live = open_enqueue_close(ChipAccess::Live, 0xC0FFEE01, variant);

@@ -62,25 +62,7 @@ bool active(const distributed::MeshDevice& mesh_device) { return active(&mesh_de
 Suspended::Suspended() { dry_run_suspended.fetch_add(1, std::memory_order_acq_rel); }
 Suspended::~Suspended() { dry_run_suspended.fetch_sub(1, std::memory_order_acq_rel); }
 
-size_t queued_builds_built() { return queued_builds_result().built; }
-
-QueuedBuilds finish_queued_builds(bool drop_queued) {
-    const auto to_report = [](QueuedBuildsResult&& result) {
-        return QueuedBuildsCount{
-            .built = result.built,
-            .present = result.present,
-            .failed = result.failed,
-            .dropped = result.dropped,
-            .failures = std::move(result.failures)};
-    };
-    QueuedBuilds report;
-    report.stage = to_report(detail::finish_queued_kernel_builds(drop_queued));
-    report.total = to_report(queued_builds_result());
-    return report;
-}
-
-QueuedBuildsCount queued_builds() {
-    auto result = queued_builds_result();
+static QueuedBuildsCount to_count(QueuedBuildsResult&& result) {
     return {
         .built = result.built,
         .present = result.present,
@@ -88,6 +70,12 @@ QueuedBuildsCount queued_builds() {
         .dropped = result.dropped,
         .failures = std::move(result.failures)};
 }
+
+QueuedBuildsCount finish_queued_builds(bool drop_queued) {
+    return to_count(detail::finish_queued_kernel_builds(drop_queued));
+}
+
+QueuedBuildsCount queued_builds() { return to_count(queued_builds_result()); }
 
 size_t queued_builds_listed() { return tt::tt_metal::queued_builds_listed(); }
 

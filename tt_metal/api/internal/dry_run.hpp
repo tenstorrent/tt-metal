@@ -44,10 +44,6 @@ void queue_kernel_builds(
 
 // ---- for the precompile plugin ----
 
-// How many kernels queued builds have built in this process so far: one per kernel that a queued build compiled or
-// linked, none for a kernel it found up to date on disk. Does not wait for any and builds none.
-size_t queued_builds_built();
-
 // What became of queued builds. A failed build threw; a dropped one was not built (the caller asked, its source
 // file was gone, or another thread was building the kernel). Both can be queued again.
 struct QueuedBuildsCount {
@@ -58,12 +54,8 @@ struct QueuedBuildsCount {
     // "<kernel name>/<kernel hash>/: <first line of the error>" for each failed build.
     std::vector<std::string> failures;
 };
-struct QueuedBuilds {
-    QueuedBuildsCount stage;  // of this call
-    QueuedBuildsCount total;  // of the process so far, this call included
-};
-// experimental::dry_run::finish_queued_builds with the counts. It does not throw for a build that fails.
-QueuedBuilds finish_queued_builds(bool drop_queued);
+// experimental::dry_run::finish_queued_builds with the counts of this call. It does not throw for a build that fails.
+QueuedBuildsCount finish_queued_builds(bool drop_queued);
 // The process's counts so far. Does not wait for any build and builds none.
 QueuedBuildsCount queued_builds();
 // How many builds are queued and not built.

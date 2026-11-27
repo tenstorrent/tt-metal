@@ -753,8 +753,8 @@ def _dry_pass_and_build_stage(session, why):
     # Kernels the dry pass built itself, not through the queue: by opens that kept chip access (dispatch and router
     # kernels) and by bodies that compile in line. They are in the cache before the real pass starts, so they are not
     # late. Exact, because no queued build has started yet.
-    _STATE["in_dry_pass"] = max(0, _kernels_in_cache() - present - ttnn._ttnn.device.QueuedBuildsBuilt())
     before = ttnn._ttnn.device.QueuedBuildsReport()
+    _STATE["in_dry_pass"] = max(0, _kernels_in_cache() - present - before["built"])
     ttnn._ttnn.device.FinishQueuedBuilds(drop_queued=False)
     stage = ttnn._ttnn.device.QueuedBuildsReport()
     failures = stage["failures"][len(before["failures"]) :]
