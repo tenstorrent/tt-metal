@@ -1,0 +1,10 @@
+# t789 chain 1 (blx04): <model> <frames> <arm> <k> <seeds>
+# spike (step 4): 10Eros-Max, 6 s, 8 forwards, dense (the default clip), seeds 0-4: default against k=1 and k=2
+eros8 158 dense 0 5
+eros8 158 dense 1 5
+eros8 158 dense 2 5
+post
+# headline rows (acceptance line 1): 10 s, 4 forwards, Sol
+eros4 243 sol 0 3
+eros4 243 sol 1 3
+eros4 243 sol 2 3
