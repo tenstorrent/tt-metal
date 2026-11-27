@@ -329,90 +329,6 @@ void parallel_for_each_device_index(const std::vector<size_t>& indices, Fn&& fn)
     }
 }
 
-// The real-time profiler's program for one device: cq_realtime_profiler on the BRISC and cq_realtime_profiler_push on
-// the NCRISC of the reserved core. Everything its kernels are built from is host state (the dispatch memory map, the
-// HAL's message layout, core coordinates), so a device without chip access makes the same program and queues its
-// kernel builds (RealtimeProfilerManager::queue_kernel_builds), with the hashes a device with chip access compiles.
-std::unique_ptr<Program> make_realtime_profiler_program(
-    MeshDevice& mesh_device, IDevice* device, const CoreCoord& realtime_profiler_core, ContextId context_id) {
-    auto& metal = MetalContext::instance(context_id);
-    const auto& hal = metal.hal();
-    const auto& factory = hal.get_realtime_profiler_msgs_factory(HalProgrammableCoreType::TENSIX);
-    const auto& dispatch_mem_map = metal.dispatch_mem_map();
-    auto& dispatch_core_manager = metal.get_dispatch_core_manager();
-    const auto device_id = device->id();
-    const uint32_t realtime_profiler_base_addr =
-        dispatch_mem_map.get_device_command_queue_addr(CommandQueueDeviceAddrType::REALTIME_PROFILER_MSG, /*cq_id=*/0);
-    const uint32_t ring_buffer_addr =
-        compute_rt_profiler_core_l1_addrs(
-            dispatch_mem_map.get_device_command_queue_addr(CommandQueueDeviceAddrType::UNRESERVED, /*cq_id=*/0))
-            .ring_buffer;
-    const std::string realtime_profiler_kernel_path = "tt_metal/impl/dispatch/kernels/cq_realtime_profiler.cpp";
-    const std::string realtime_profiler_push_kernel_path =
-        "tt_metal/impl/dispatch/kernels/cq_realtime_profiler_push.cpp";
-
-    // Get PCIe core NOC-0 coordinates for WH (NCRISC kernel translates to NOC 1).
-    uint32_t pcie_noc_x = 0;
-    uint32_t pcie_noc_y = 0;
-    bool need_pcie_noc_defines = false;
-    {
-        const auto& cluster = metal.get_cluster();
-        auto arch = hal.get_arch();
-        if (arch == tt::ARCH::WORMHOLE_B0) {
-            ChipId mmio_device_id = cluster.get_associated_mmio_device(device_id);
-            const auto& soc = cluster.get_soc_desc(mmio_device_id);
-            const auto& pcie_cores = soc.get_cores(CoreType::PCIE, CoordSystem::NOC0);
-            TT_ASSERT(!pcie_cores.empty());
-            pcie_noc_x = pcie_cores.front().x;
-            pcie_noc_y = pcie_cores.front().y;
-            need_pcie_noc_defines = true;
-        }
-    }
-
-    auto program = std::make_unique<Program>(CreateProgram(mesh_device));
-    auto& realtime_profiler_program = *program;
-
-    uint32_t dispatch_core_noc_x = 0;
-    uint32_t dispatch_core_noc_y = 0;
-    // Both carve-outs sit at realtime_profiler_base_addr, on dispatch_s and on the profiler core.
-    const uint32_t dispatch_records_addr =
-        realtime_profiler_base_addr + factory.offset_of<realtime_profiler_msgs::realtime_profiler_msg_t>(
-                                          realtime_profiler_msgs::realtime_profiler_msg_t::Field::records);
-    const uint32_t dispatch_record_rd_idx_addr =
-        realtime_profiler_base_addr + factory.offset_of<realtime_profiler_msgs::realtime_profiler_msg_t>(
-                                          realtime_profiler_msgs::realtime_profiler_msg_t::Field::record_rd_idx);
-    if (dispatch_core_manager.is_dispatcher_s_core_allocated(device_id, 0, 0)) {
-        const tt_cxy_pair& dispatch_s_cxy = dispatch_core_manager.dispatcher_s_core(device_id, 0, 0);
-        CoreCoord dispatch_s_virtual =
-            device->virtual_core_from_logical_core(CoreCoord(dispatch_s_cxy.x, dispatch_s_cxy.y), CoreType::WORKER);
-        dispatch_core_noc_x = dispatch_s_virtual.x;
-        dispatch_core_noc_y = dispatch_s_virtual.y;
-    }
-
-    DataMovementConfig brisc_config;
-    brisc_config.processor = DataMovementProcessor::RISCV_0;
-    brisc_config.noc = NOC::RISCV_0_default;
-    brisc_config.defines["DISPATCH_CORE_NOC_X"] = std::to_string(dispatch_core_noc_x);
-    brisc_config.defines["DISPATCH_CORE_NOC_Y"] = std::to_string(dispatch_core_noc_y);
-    brisc_config.defines["DISPATCH_RECORDS_ADDR"] = std::to_string(dispatch_records_addr);
-    brisc_config.defines["DISPATCH_RECORD_RD_IDX_ADDR"] = std::to_string(dispatch_record_rd_idx_addr);
-    brisc_config.defines["RING_BUFFER_ADDR"] = std::to_string(ring_buffer_addr);
-    brisc_config.defines["REALTIME_PROFILER_MSG_ADDR"] = std::to_string(realtime_profiler_base_addr);
-    CreateKernel(realtime_profiler_program, realtime_profiler_kernel_path, realtime_profiler_core, brisc_config);
-
-    DataMovementConfig ncrisc_config;
-    ncrisc_config.processor = DataMovementProcessor::RISCV_1;
-    ncrisc_config.noc = NOC::RISCV_1_default;
-    ncrisc_config.defines["RING_BUFFER_ADDR"] = std::to_string(ring_buffer_addr);
-    ncrisc_config.defines["REALTIME_PROFILER_MSG_ADDR"] = std::to_string(realtime_profiler_base_addr);
-    if (need_pcie_noc_defines) {
-        ncrisc_config.defines["RT_PROFILER_PCIE_NOC_X"] = std::to_string(pcie_noc_x);
-        ncrisc_config.defines["RT_PROFILER_PCIE_NOC_Y"] = std::to_string(pcie_noc_y);
-    }
-    CreateKernel(realtime_profiler_program, realtime_profiler_push_kernel_path, realtime_profiler_core, ncrisc_config);
-    return program;
-}
-
 }  // namespace
 
 RealtimeProfilerManager::DeviceState::DeviceState() = default;
@@ -646,25 +562,6 @@ RealtimeProfilerManager::RealtimeProfilerManager(const std::shared_ptr<MeshDevic
     receiver_thread_ = std::thread(&RealtimeProfilerManager::run_receiver, this);
 }
 
-void RealtimeProfilerManager::queue_kernel_builds(MeshDevice& mesh_device) {
-    const ContextId context_id = mesh_device.impl().get_context_id();
-    for (const auto& coord : MeshCoordinateRange(mesh_device.shape())) {
-        if (!mesh_device.is_local(coord)) {
-            continue;
-        }
-        IDevice* device = internal::get_device(mesh_device, coord);
-        // The checks initialize_devices() makes before it builds the kernels, all of them on host state. It then also
-        // needs its D2H socket, which is not made here: where that would fail, these two builds are not used.
-        const auto eligibility = evaluate_realtime_profiler_eligibility(device, context_id);
-        if (!eligibility.enabled) {
-            continue;
-        }
-        make_realtime_profiler_program(mesh_device, device, eligibility.core, context_id)
-            ->impl()
-            .queue_builds(device, /*force_slow_dispatch=*/true);
-    }
-}
-
 void RealtimeProfilerManager::initialize_devices(const std::shared_ptr<MeshDevice>& mesh_device) {
     // HAL offsets are the same for all devices (same arch).
     const auto& hal = MetalContext::instance(context_id_).hal();
@@ -698,6 +595,9 @@ void RealtimeProfilerManager::initialize_devices(const std::shared_ptr<MeshDevic
     uint32_t profiler_msg_config_field_addr = realtime_profiler_base_addr + config_buffer_addr_offset;
 
     auto& dispatch_core_manager = MetalContext::instance(context_id_).get_dispatch_core_manager();
+    const std::string realtime_profiler_kernel_path = "tt_metal/impl/dispatch/kernels/cq_realtime_profiler.cpp";
+    const std::string realtime_profiler_push_kernel_path =
+        "tt_metal/impl/dispatch/kernels/cq_realtime_profiler_push.cpp";
 
     for (const auto& coord : MeshCoordinateRange(mesh_device->shape())) {
         if (!mesh_device->is_local(coord)) {
@@ -769,6 +669,23 @@ void RealtimeProfilerManager::initialize_devices(const std::shared_ptr<MeshDevic
         // the L1 bank table.
         const uint32_t ring_buffer_addr = dev_state.core_l1.ring_buffer;
 
+        // Get PCIe core NOC-0 coordinates for WH (NCRISC kernel translates to NOC 1).
+        uint32_t pcie_noc_x = 0;
+        uint32_t pcie_noc_y = 0;
+        bool need_pcie_noc_defines = false;
+        {
+            const auto& cluster = MetalContext::instance(context_id_).get_cluster();
+            auto arch = MetalContext::instance(context_id_).hal().get_arch();
+            if (arch == tt::ARCH::WORMHOLE_B0) {
+                ChipId mmio_device_id = cluster.get_associated_mmio_device(device_id);
+                const auto& soc = cluster.get_soc_desc(mmio_device_id);
+                const auto& pcie_cores = soc.get_cores(CoreType::PCIE, CoordSystem::NOC0);
+                TT_ASSERT(!pcie_cores.empty());
+                pcie_noc_x = pcie_cores.front().x;
+                pcie_noc_y = pcie_cores.front().y;
+                need_pcie_noc_defines = true;
+            }
+        }
         // Zero the ring buffer header (everything before RtProfilerRingBuffer::data) to
         // clear stale state from a previous run.
         {
@@ -792,9 +709,50 @@ void RealtimeProfilerManager::initialize_devices(const std::shared_ptr<MeshDevic
         // Compile and launch RT-profiler kernels (BRISC reader + NCRISC pusher); Program owned by dev_state so its
         // kernel metadata outlives this scope for tt-inspector.
         {
-            dev_state.realtime_profiler_program =
-                make_realtime_profiler_program(*mesh_device, device, realtime_profiler_core, context_id_);
+            dev_state.realtime_profiler_program = std::make_unique<Program>(CreateProgram(*mesh_device));
             auto& realtime_profiler_program = *dev_state.realtime_profiler_program;
+
+            uint32_t dispatch_core_noc_x = 0;
+            uint32_t dispatch_core_noc_y = 0;
+            // Both carve-outs sit at realtime_profiler_base_addr, on dispatch_s and on the profiler core.
+            const uint32_t dispatch_records_addr =
+                realtime_profiler_base_addr + factory.offset_of<realtime_profiler_msgs::realtime_profiler_msg_t>(
+                                                  realtime_profiler_msgs::realtime_profiler_msg_t::Field::records);
+            const uint32_t dispatch_record_rd_idx_addr =
+                realtime_profiler_base_addr +
+                factory.offset_of<realtime_profiler_msgs::realtime_profiler_msg_t>(
+                    realtime_profiler_msgs::realtime_profiler_msg_t::Field::record_rd_idx);
+            if (dispatch_core_manager.is_dispatcher_s_core_allocated(device_id, 0, 0)) {
+                const tt_cxy_pair& dispatch_s_cxy = dispatch_core_manager.dispatcher_s_core(device_id, 0, 0);
+                CoreCoord dispatch_s_virtual = device->virtual_core_from_logical_core(
+                    CoreCoord(dispatch_s_cxy.x, dispatch_s_cxy.y), CoreType::WORKER);
+                dispatch_core_noc_x = dispatch_s_virtual.x;
+                dispatch_core_noc_y = dispatch_s_virtual.y;
+            }
+
+            DataMovementConfig brisc_config;
+            brisc_config.processor = DataMovementProcessor::RISCV_0;
+            brisc_config.noc = NOC::RISCV_0_default;
+            brisc_config.defines["DISPATCH_CORE_NOC_X"] = std::to_string(dispatch_core_noc_x);
+            brisc_config.defines["DISPATCH_CORE_NOC_Y"] = std::to_string(dispatch_core_noc_y);
+            brisc_config.defines["DISPATCH_RECORDS_ADDR"] = std::to_string(dispatch_records_addr);
+            brisc_config.defines["DISPATCH_RECORD_RD_IDX_ADDR"] = std::to_string(dispatch_record_rd_idx_addr);
+            brisc_config.defines["RING_BUFFER_ADDR"] = std::to_string(ring_buffer_addr);
+            brisc_config.defines["REALTIME_PROFILER_MSG_ADDR"] = std::to_string(realtime_profiler_base_addr);
+            CreateKernel(
+                realtime_profiler_program, realtime_profiler_kernel_path, realtime_profiler_core, brisc_config);
+
+            DataMovementConfig ncrisc_config;
+            ncrisc_config.processor = DataMovementProcessor::RISCV_1;
+            ncrisc_config.noc = NOC::RISCV_1_default;
+            ncrisc_config.defines["RING_BUFFER_ADDR"] = std::to_string(ring_buffer_addr);
+            ncrisc_config.defines["REALTIME_PROFILER_MSG_ADDR"] = std::to_string(realtime_profiler_base_addr);
+            if (need_pcie_noc_defines) {
+                ncrisc_config.defines["RT_PROFILER_PCIE_NOC_X"] = std::to_string(pcie_noc_x);
+                ncrisc_config.defines["RT_PROFILER_PCIE_NOC_Y"] = std::to_string(pcie_noc_y);
+            }
+            CreateKernel(
+                realtime_profiler_program, realtime_profiler_push_kernel_path, realtime_profiler_core, ncrisc_config);
 
             realtime_profiler_program.impl().compile(device, /*force_slow_dispatch=*/true);
             ::tt::tt_metal::slow_dispatch::WriteRuntimeArgsToDevice(

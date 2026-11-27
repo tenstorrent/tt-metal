@@ -56,10 +56,6 @@ public:
     RealtimeProfilerManager(RealtimeProfilerManager&&) = delete;
     RealtimeProfilerManager& operator=(RealtimeProfilerManager&&) = delete;
 
-    // For a mesh device without chip access (impl/context/chip_access.hpp), in place of a manager: queues the builds
-    // of the two kernels a manager would compile and launch on each local device. No socket, nothing written.
-    static void queue_kernel_builds(MeshDevice& mesh_device);
-
     // Idempotent: writes terminate flag, joins receiver thread, releases Tracy handler,
     // and notifies deactivation. Safe to call multiple times.
     void shutdown();

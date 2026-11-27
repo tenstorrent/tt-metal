@@ -1940,12 +1940,8 @@ bool MeshDeviceImpl::initialize_impl(
 }
 
 void MeshDeviceImpl::init_realtime_profiler_socket(const std::shared_ptr<MeshDevice>& mesh_device) {
-    if (realtime_profiler_) {
-        return;
-    }
-    if (!metal_env().get_cluster().chip_io_enabled()) {
-        // No socket and no launch on a device without chip access: the profiler's kernel builds are queued.
-        RealtimeProfilerManager::queue_kernel_builds(*mesh_device);
+    // No socket and no launch on a device without chip access.
+    if (realtime_profiler_ || !metal_env().get_cluster().chip_io_enabled()) {
         return;
     }
     realtime_profiler_ = std::make_unique<RealtimeProfilerManager>(mesh_device);
