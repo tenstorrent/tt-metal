@@ -144,6 +144,7 @@ class PrefillDecodeModel:
         shard_tables=False,
         zero_pool=True,
         prefill_grid=None,
+        prefill_overlap=None,
     ):
         """pool_frames: None: every row's conversation in place in the stack's caches (8 rows of max_positions).
         A number or "auto": the workbench + pool form (the module docstring): the stack's caches are one slot of
@@ -173,6 +174,10 @@ class PrefillDecodeModel:
         a multiple of 32: a pass may start at any multiple of it (the stack writes a chunk from any 32-row tile: its
         input is rotated over the chips, tt/hy4/kv_cache.py KvStripe.check_resume), so a conversation that goes on
         re-does at most that many tokens less one instead of up to 4,095. A pass is still at most 4,096 tokens.
+        prefill_overlap: None: the stack as it builds by default (its MoE layers with whole experts load a two-sub-device
+        manager around dispatch: the captured pass is two more segments a layer, with host switches between them).
+        False: built without (tt/prefill_bridge.py PrefillBridge(overlap_dispatch=False)): fewer segments, ONE when no
+        layer has whole experts or all are shared.
         max_positions: positions a row holds (frames of 8,192); the stack's caches are allocated for 8 rows of it
         (1,805 B a position a chip over the 78 + 21 layer slots). reserve_gb: the DRAM range of the decode side, per
         chip (default by depth; "use": what the decode side uses plus RESERVE_HEADROOM_MB). stores: only on the mock, where no stack is built: two tensors of the stack's
@@ -229,6 +234,7 @@ class PrefillDecodeModel:
                     max_seq_len=int(max_positions),
                     use_trace=True,
                     layout=prefill_layout,
+                    overlap_dispatch=prefill_overlap,
                 )
                 self.bridge.build()
                 stores = (self.bridge.kv_caches.kvpe.storage, self.bridge.kv_caches.index)

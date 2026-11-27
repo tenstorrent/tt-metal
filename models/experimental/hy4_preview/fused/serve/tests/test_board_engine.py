@@ -438,6 +438,7 @@ def fine_grid(eng, label):
     assert n + STEPS + 2 <= model.max_positions and 3 * per <= model.pool_frames, (n, per, model.pool_frames)
     sets = {name: list(range(i * per, (i + 1) * per)) for i, name in enumerate(("fresh", "period", "fine"))}
     times = {}
+    want = not is_mock() and model.supports_logits
 
     def passes(prompt, start, name):
         times[name] = []
@@ -453,7 +454,9 @@ def fine_grid(eng, label):
         eng.write_tables({"frames": [frames] + [[]] * (ROWS - 1)})
         token, ids, lg = int(second[-1]), [], []
         for j in range(STEPS):
-            got, logits = (model.decode([(0, token, n - 1 + j)]), None) if is_mock() else model.decode([(0, token, n - 1 + j)], want_logits=True)
+            step = [(0, token, n - 1 + j)]
+            # (a model built without the logits, as the server's: HY4_BE_KEEP_LOGITS=0: tokens only)
+            got, logits = model.decode(step, want_logits=True) if want else (model.decode(step), None)
             token = int(got[0])
             ids.append(token)
             if logits is not None:
@@ -510,7 +513,7 @@ def fine_grid(eng, label):
     if not is_mock():
         assert report["fine"]["tokens"][0] == runs["fresh"][0][0], f"the fine restart's first token: {report['fine']}"
         assert report["period"]["tokens"][0] == runs["fresh"][0][0], f"the period restart's first token: {report['period']}"
-        assert report["fine"]["pcc_min"] > 0.999, report["fine"]
+        assert not want or report["fine"]["pcc_min"] > 0.999, report["fine"]
 
 
 # ---------------------------------------------------------------------------------------------------------- golden
@@ -1061,6 +1064,7 @@ def test_board_engine(mesh_device):
         shard_tables=os.environ.get("HY4_BE_SHARD_TABLES", "0") == "1",  # (the two token tables sharded by token id)
         zero_pool=os.environ.get("HY4_BE_ZERO_POOL", "1") != "0",  # (0: the fault of stage "fresh", for its test only)
         prefill_grid=GRID,
+        prefill_overlap={"": None, "0": False, "1": True}[os.environ.get("HY4_BE_OVERLAP", "")],
     )
     logger.info(f"HY4_BE {label}: built in {time.perf_counter() - t0:.0f} s; DRAM a chip {pb.dram(mesh)}")
     try:
