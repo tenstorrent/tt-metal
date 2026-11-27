@@ -72,10 +72,23 @@ that row against `<arm>` (the noise floor), not against dense. Mask reuse and fi
   (`eval772.py --root .../out_exa`; <arm>/box names node and job). Slurm job rows: tt-project/exabox/JOBS.md.
 - Job count: 15 one-arm units become 2 runs; estimate c158 3-4 device jobs, b243 5-6, each up to 10 min, plus 2 build jobs: about
   100 box-minutes of device time. Replace with the measured count from exa.results at the next wake.
-- Left for blx04 after the hold, as batched jobs (needs a batched run772.sh variant using T772_CELLS; one model per job): hyperflow
-  243 dense+hf+d1 and 158 d2+tau05+all; lightx2v 158 dense+hf1+d1+hf+tau05+all and 243 dense+hf1+d1; base 158 dense+nv10 (t2v,
-  seed 0). 14 units in about 6-8 jobs. Each needs its own dense of the same box where the earlier dense is not in the same job batch
-  (hyperflow 158 dense exists on blx04: job 715).
+- blx04 after the hold: tt-project/t772/{runb772.sh (batched job script), chainb772.sh, bl.plan}, `ttp detach bl772` (run 3016;
+  state bl.state, rows bl.results, end bl.done). The chain only reads until the hold file is gone or over 130 min old and
+  fasth3-box-health passes, then runs 3 lines: lx = lightx2v 158 dense+hf1+d1+hf+tau05+all and 243 dense+hf1+d1; hyp = hyperflow
+  158 d2+tau05+all and 243 dense+hf+d1; base = base 158 dense+nv10 (t2v, seed 0). 14 one-arm units in about 8-10 jobs.
+  Output in out/<cell>/<arm>/ as before (hyperflow 158 dense/hf/d1 = jobs 715-717, same box and tree).
+
+## Where the clip time goes (order #1050), 6 s 4 forwards, blx04 jobs 720/723/752 (n=2 per row)
+wall = to_step1 (prompt, setup and the dense first step) + the 3 later steps + after_denoise (decode and export); residue 0.00 s.
+- t2v dense 5.91 = 1.39 + 3.13 + 1.39; hf1 5.67 = 1.42 + 2.30 + 1.95; d1 5.13 = 1.42 + 2.31 + 1.40.
+- fl2v dense 6.34 = 1.84 + 3.41 + 1.09; hf1 5.62 = 1.94 + 2.67 + 1.00; d1 6.28 = 2.09 + 2.83 + 1.36.
+- Only 3 of the 4 forwards are sparse (the first is dense and sits in to_step1): 3 x 278 ms = 0.83 s (t2v), all of it in the
+  step time. The first step costs 0.03 s more with Sol on t2v and 0.10-0.24 s more on fl2v (mask pass). The rest of the gap is
+  after_denoise, which moves between 0.96 and 2.12 s from gen to gen for the same work (dense alone: 1.03-1.50): +0.57 s on
+  hf1 t2v, +0.27 s on d1 fl2v, 0 on the other two rows. Same picture on eros8 (after_denoise 1.53 -> 1.90 t2v with Sol).
+- Open: is the slower after_denoise with Sol real or jitter (n=2)? Run b243/c158 answer it (dense and Sol in one process on one
+  node). Lever either way: a steady after_denoise at its best (about 1.0 s) is worth 0.3-1.0 s per clip, with or without Sol.
+  For the user's 10 s row: expected saving is 3 x 458 = 1.37 s, not 1.8 s; seen 0.37 s; about 1.0 s to split from b243's rows.
 
 ## Next steps
 0. Wake on exa.done: read exa.results, note each Slurm job (JOBS.md), `eval772.py --root /home/smarton/fasth3/data/t772/out_exa
