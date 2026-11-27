@@ -52,6 +52,11 @@ def test_dest16_reload_equals_one_chain(device, monkeypatch):
     # K-block. Bit-identical => the reload continues the in-DEST chain over all of K.
     torch.manual_seed(0)
     a, b = torch.randn(512, 512), torch.randn(512, 512)
+    # The forced 2 x 2 subblock must divide every block both walks pick. Refinement 4's SPLIT_TRAILING_OUTPUT ranking
+    # moves the one-chain walk (fp32 output: output-heavy) to an 8 x 8 split with 1-wide blocks, where a forced
+    # sb_w = 2 is an illegal blocking (the real choose_subblock never returns one) and the output is garbage: pin the
+    # split ranking this bit-identity comparison was written against.
+    monkeypatch.setattr(PD, "SPLIT_TRAILING_OUTPUT", False)
     monkeypatch.setattr(PD, "choose_subblock", lambda bm, bn, dl, geom=None: (2, 2))
     monkeypatch.setattr(PD, "NONE_RAW_WALK", False)
     monkeypatch.setattr(PD, "DEST16_NO_RELOAD", False)

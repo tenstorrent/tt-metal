@@ -220,3 +220,24 @@ rows). What binds now: compute alone is 122 µs and compute + output 129.6 µs, 
 spread the slab read over the column line (rotating senders, one K-chunk per line core) with a chunked
 receive. Not done here: it needs a new multi-round resident delivery protocol on the B line, beyond this refinement's
 scope.
+
+
+### [x] Refinement 4b — Speed up PERF FOCUS 2: Qwen3.8 prefill o_proj / GDN out_proj at 4096 tokens (debug: fix gate violations)
+
+**Goal**: fix the hard violation from Refinement 4 so the completion gate's three bullets hold.
+
+**Verifier notes** (mechanical, from the harness completion gate):
+
+```
+Bullet 2 FAIL: acceptance/refinement tests failing:
+  - tests/ttnn/unit_tests/operations/g1_minimal_matmul/test_g1_minimal_matmul_dest16_debug.py::test_dest16_reload_equals_one_chain - assert False
+```
+
+**Done when**: the gate passes — zero hangs in SUPPORTED, acceptance + refinement tests pass, golden majority with no regression.
+**Outcome**: fixed. The op was not at fault. Refinement 4's `SPLIT_TRAILING_OUTPUT` ranking moved the debug test's
+one-chain 512³ walk (bfp8, 16-bit DEST, fp32 output, so output-heavy) to an 8 × 8 act-resident split with 1-wide
+N blocks. The test's monkeypatched `choose_subblock` forces a 2 × 2 subblock, and sb_w = 2 does not divide block_n = 1,
+so the blocking was illegal and the output garbage. The real `choose_subblock` always divides the block, and that plan
+is correct: rel-RMS 0.0143, the same as the reload walk. The test now pins `SPLIT_TRAILING_OUTPUT = False`, the split
+ranking its bit-identity comparison was written against. Device code is unchanged, so no perf change. Full golden
+suite: 2183 passed, 96 skipped, 286 xfailed, 0 failed, no hangs. Unit directory: 213 passed, 1 skipped.

@@ -1898,3 +1898,24 @@ None. The B delivery uses `dataflow_kernel_lib` `McastArgs` faces (one-shot fixe
   - `test_g1_minimal_matmul_r1g.py`: plan pinned to R1g, numerics including ragged M and bias + silu, and the parked
     levers.
   - `test_g1_minimal_matmul_r1g_perf.py`: `--profile` probe of the cells R1g re-plans or gates, with `G1MM_PD_SET`.
+
+## Refinement 4b — Speed up PERF FOCUS 2: Qwen3.8 prefill o_proj / GDN out_proj at 4096 tokens (debug: fix gate violations)
+- Date: 2026-11-27
+- What was done: fixed the gate failure in `test_g1_minimal_matmul_dest16_debug.py::test_dest16_reload_equals_one_chain`.
+  - Root cause: Refinement 4's `SPLIT_TRAILING_OUTPUT` ranking re-planned the test's one-chain 512³ walk (16-bit DEST,
+    fp32 output, so output-heavy) from 8 × 8 / 2 × 2 blocks to an 8 × 8 act-resident split with 1-wide N blocks.
+  - The test monkeypatches `choose_subblock` to force 2 × 2. On a 1-wide block that is an illegal blocking (sb_w does
+    not divide block_n), and the device output was garbage in the later rows.
+  - The production `choose_subblock` always divides the block, and the new plan is correct with it: rel-RMS 0.0143,
+    the same as the reload walk.
+  - The test now pins `SPLIT_TRAILING_OUTPUT = False`, the split ranking its bit-identity comparison was written
+    against.
+  - No device or host op code changed.
+- Accuracy achieved: unchanged. Rel-RMS on the 512³ bf8b one-chain plan is 0.0143 (fp32 output, against the
+  quantized-operand matmul).
+- Golden test progress: the full suite ran to completion. 2183 passed, 96 skipped, 286 xfailed, 0 failed, 0 hangs.
+  Unit directory: 213 passed, 1 skipped.
+- Issues encountered: a debug test whose forced subblock ignores block divisibility breaks silently whenever the split
+  ranking changes. `choose_subblock` is also called while costing candidate splits that are never chosen, so asserting
+  divisibility inside the monkeypatch is too strict.
+- Tests added: none. `test_g1_minimal_matmul_dest16_debug.py` was edited to pin the knob.
