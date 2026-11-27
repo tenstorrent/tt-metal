@@ -540,6 +540,35 @@ FlatRoutedExpertPlan make_plan(
             p.relay_cores[3].x,
             p.relay_cores[3].y);
     }
+    // (MEASUREMENT ONLY, FLAT_PRIMARY_AT="x,y;x,y": the primaries at these logical cores - e.g. one NOC1 hop from their
+    // rectangles' NOC1 multicast start corners; the down cores take the rest)
+    if (const char* e = std::getenv("FLAT_PRIMARY_AT"); e != nullptr && e[0] != 0) {
+        std::string s(e);
+        uint32_t k = 0;
+        for (size_t i = 0; i < s.size() && k < p.gate_up_rectangles.size(); ++k) {
+            size_t j = s.find(';', i);
+            j = j == std::string::npos ? s.size() : j;
+            const std::string xy = s.substr(i, j - i);
+            i = j + 1;
+            const size_t c = xy.find(',');
+            const uint32_t x = std::stoul(xy.substr(0, c)), y = std::stoul(xy.substr(c + 1));
+            taken.erase({p.relay_cores[k].x, p.relay_cores[k].y});
+            TT_FATAL(
+                !taken.contains({x, y}) && x < grid.x && y >= row0 && y <= row1,
+                "FLAT_PRIMARY_AT: ({}, {}) taken",
+                x,
+                y);
+            p.relay_cores[k] = Core(x, y);
+            taken.insert({x, y});
+        }
+        log_info(
+            tt::LogOp,
+            "flat_routed_expert: MEASUREMENT primaries at ({}, {}) ({}, {})",
+            p.relay_cores[0].x,
+            p.relay_cores[0].y,
+            p.relay_cores[1].x,
+            p.relay_cores[1].y);
+    }
     for (uint32_t y = row0; y <= row1; ++y) {
         for (uint32_t x = 0; x < grid.x; ++x) {
             if (!taken.contains({x, y})) {

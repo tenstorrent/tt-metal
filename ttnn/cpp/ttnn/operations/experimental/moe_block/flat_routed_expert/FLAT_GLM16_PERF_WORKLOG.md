@@ -1082,3 +1082,26 @@ profiler's x there is not the NOC0 x.) mcast_bench now asserts every reader is p
 
 A NOC1 multicast does not touch the NOC0 readers; a linked NOC0 one costs them ~6% and itself drops from 79 to ~50
 GB/s; an unlinked NOC0 one costs ~1%.
+
+### Multicast in its most hopeful configuration (in the op)
+
+Bench first: both primaries multicasting on NOC1 at once from their places west of the rectangles block each other
+(their NOC1 routes to the south-east start corners wrap through the other rectangle): linked 16 56 + 28 GB/s, whole
+34 + 67, unlinked 10 + 9 (NOC0: 77 + 78, no interference). From one NOC1 hop off the start corners - logical (6,9)
+for the west rectangle, (10,8) for the east - they coexist: linked 16 59 + 71, posted 70 + 74.
+
+In the op: FLAT_PRIMARY_AT="6,9;10,8" (plan: the primaries there, the down cores take the rest) + FLAT_X_MCAST_NOC1=1
+(the primary's BRISC, NOC1, corners swapped) + FLAT_X_MCAST=7 (linked within a super-block, posted) / 3. Relay
+landing 3 / 4 slots (FLAT_RELAY_LANDING) do not fit the relay arena.
+
+| GLM 4x4 uniform, us | M 80 | M 240 | M 320 | M 480 |
+|---|---|---|---|---|
+| today (snakes) | 796.5 | 962 | 1054 | 1371 |
+| NOC0 multicast (=7) | | 1207 | 1554 | |
+| NOC1 multicast from the primaries' places | | | 2962 | |
+| NOC1 multicast, primaries at the start corners (=7 / =3) | 835.5 | 1149.6 | 1474.8 / 1478.7 | 2032.1 |
+
+M 320 probes: the primary issues 658 us (~52 GB/s), waits 236 us for data and 212 us for ring slots (all 40 / 24
+cores have to free a slot); the gate/up cores wait ~530 us for x. Even at the bench's best linked rate (~79 GB/s,
+~430 us of issue) the primary's serial wait-data / wait-slots / issue leaves it behind the snake, whose cores
+forward in parallel. Not kept.
