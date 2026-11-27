@@ -1,0 +1,115 @@
+# t851 host-only clip-assembly timing, blx04, 2026-11-27 10:04-10:20 PST (fasth3-cpu: 4 threads, nice 19, CPUs 16-23)
+# run 1: served code, 6 s clip, buffer pool on, then off
+2026-11-27 18:04:41 UTC
+mode release chunks 9 pool_mb 3072 spares 1 numpy_hugepage default load 46.64 meminfo_mb {'MemFree': 5438, 'Cached': 452570, 'AnonHugePages': 696}
+call wall_s user_s sys_s faults invol_switches out_mb
+0 6.098 0.250 19.761 278378 3032 233
+1 1.440 0.237 4.291 81893 678 233
+2 0.435 0.234 0.914 25682 268 233
+3 0.910 0.224 2.217 54058 415 233
+4 0.563 0.249 1.002 11619 1405 233
+5 0.792 0.215 1.563 27217 481 233
+6 1.973 0.229 6.004 76784 1144 233
+7 1.500 0.224 5.336 60431 1080 233
+8 0.258 0.210 0.210 28750 132 233
+9 1.769 0.229 5.196 87516 1145 233
+10 0.459 0.248 1.413 27727 243 233
+11 0.438 0.227 0.759 27730 210 233
+
+mode release chunks 9 pool_mb 0 spares 1 numpy_hugepage default load 54.62 meminfo_mb {'MemFree': 11025, 'Cached': 448272, 'AnonHugePages': 718}
+call wall_s user_s sys_s faults invol_switches out_mb
+0 1.424 0.197 4.282 17822 718 233
+1 1.096 0.186 3.553 11553 473 233
+2 0.605 0.210 1.582 13869 320 233
+3 0.422 0.212 1.259 15401 279 233
+4 0.752 0.187 2.214 13868 416 233
+5 1.626 0.211 5.625 15401 653 233
+6 0.136 0.239 0.138 13868 76 233
+7 0.312 0.264 0.214 13869 120 233
+8 0.407 0.272 0.866 14379 187 233
+9 0.403 0.183 0.080 13868 120 233
+10 1.049 0.180 0.078 13356 148 233
+11 1.323 0.172 0.091 13356 140 233
+
+# run 2: no-new-memory variant, 6 s clip
+scratch output equal to the served function's: True
+variant scratch malloc_env -/- mode release chunks 9 pool_mb 3072 spares 1 numpy_hugepage default load 75.11 meminfo_mb {'MemFree': 10844, 'Cached': 442750, 'AnonHugePages': 868}
+call wall_s user_s sys_s faults invol_switches out_mb
+0 0.090 0.132 0.000 0 56 233
+1 0.100 0.141 0.002 0 50 233
+2 0.096 0.147 0.002 0 54 233
+3 0.096 0.153 0.004 0 58 233
+4 0.132 0.157 0.000 0 62 233
+5 0.078 0.145 0.000 0 48 233
+6 0.061 0.142 0.002 0 44 233
+7 0.061 0.154 0.004 0 67 233
+8 0.080 0.162 0.005 0 42 233
+9 0.192 0.154 0.000 0 152 233
+10 0.081 0.188 0.000 0 122 233
+11 0.157 0.154 0.000 0 76 233
+
+# run 3: served code, 6 s clip, environment-only variants
+== served, as is
+variant served malloc_env -/- mode release chunks 9 pool_mb 3072 spares 1 numpy_hugepage default load 72.38 meminfo_mb {'MemFree': 11362, 'Cached': 441135, 'AnonHugePages': 770}
+call wall_s user_s sys_s faults invol_switches out_mb
+0 2.828 0.228 9.716 165443 1345 233
+1 1.893 0.223 5.935 81654 765 233
+2 0.339 0.230 0.678 60463 130 233
+3 1.544 0.234 5.000 86013 598 233
+4 0.220 0.247 0.194 53308 100 233
+5 0.178 0.239 0.253 53821 118 233
+6 0.196 0.248 0.251 68399 147 233
+7 0.222 0.244 0.230 68910 148 233
+8 0.265 0.241 0.189 54844 130 233
+9 0.295 0.250 0.413 67376 201 233
+== served, NUMPY_MADVISE_HUGEPAGE=0
+variant served malloc_env -/- mode release chunks 9 pool_mb 3072 spares 1 numpy_hugepage 0 load 70.87 meminfo_mb {'MemFree': 10187, 'Cached': 436271, 'AnonHugePages': 732}
+call wall_s user_s sys_s faults invol_switches out_mb
+0 0.600 0.274 0.794 331173 316 233
+1 0.253 0.261 0.336 120969 173 233
+2 0.353 0.260 0.350 136059 213 233
+3 0.357 0.252 0.369 136059 238 233
+4 0.332 0.268 0.371 136059 242 233
+5 0.254 0.267 0.344 136059 149 233
+6 0.301 0.279 0.385 151148 243 233
+7 0.232 0.272 0.355 136059 267 233
+8 0.378 0.248 0.445 151150 245 233
+9 0.532 0.258 0.420 166238 453 233
+== served, malloc keeps memory (mmap threshold 32 MB, no trim, 1 arena)
+variant served malloc_env 33554432/4294967296 mode release chunks 9 pool_mb 3072 spares 1 numpy_hugepage default load 69.14 meminfo_mb {'MemFree': 18243, 'Cached': 435420, 'AnonHugePages': 1650}
+call wall_s user_s sys_s faults invol_switches out_mb
+0 1.905 0.216 4.049 62024 864 233
+1 0.190 0.202 0.002 2 85 233
+2 0.322 0.205 0.004 0 40 233
+3 0.175 0.228 0.004 0 80 233
+4 0.256 0.215 0.000 0 101 233
+5 0.308 0.193 0.003 1 130 233
+6 0.123 0.291 0.000 1 120 233
+7 0.136 0.277 0.000 0 307 233
+8 0.168 0.242 0.000 1 114 233
+9 0.151 0.239 0.001 0 59 233
+
+# run 4: 10 s clip, served code against the no-new-memory variant
+== 10 s clip (14 chunks), served, as is
+variant served malloc_env -/- mode release chunks 14 pool_mb 3072 spares 1 numpy_hugepage default load 96.55 meminfo_mb {'MemFree': 16630, 'Cached': 436346, 'AnonHugePages': 628}
+call wall_s user_s sys_s faults invol_switches out_mb
+0 0.775 0.357 0.221 28758 929 358
+1 0.504 0.332 0.124 20044 762 358
+2 0.555 0.308 0.119 18236 229 358
+3 0.212 0.360 0.161 23136 187 358
+4 0.390 0.294 0.134 22625 200 358
+5 3.070 0.321 7.496 145238 1579 358
+6 3.339 0.331 6.075 141927 1431 358
+7 2.334 0.534 5.455 82896 3341 358
+== 10 s clip (14 chunks), scratch
+scratch output equal to the served function's: True
+variant scratch malloc_env -/- mode release chunks 14 pool_mb 3072 spares 1 numpy_hugepage default load 82.66 meminfo_mb {'MemFree': 3910, 'Cached': 453835, 'AnonHugePages': 1132}
+call wall_s user_s sys_s faults invol_switches out_mb
+0 0.242 0.225 0.000 0 123 358
+1 0.197 0.215 0.000 0 70 358
+2 0.164 0.166 0.003 0 67 358
+3 0.579 0.170 0.001 0 40 358
+4 0.231 0.240 0.005 0 100 358
+5 0.287 0.239 0.002 0 110 358
+6 0.171 0.163 0.004 0 53 358
+7 0.180 0.221 0.005 0 88 358
