@@ -1,6 +1,46 @@
 # t769 notes (10Eros-Max non-attention matmuls; batch member #774 below)
 
-## State 2026-11-27 08:55 PST (run 3155): read this first
+## State 2026-11-27 09:50 PST (run 3171): finished, read this first
+
+Both stages are kept; the hand-off is `tt-project/state/runs/3171/result.json` (status done). Nothing is landed.
+- The spec changed while the scoring ran, so the wake did not run `final769.sh`; this run ran its judge by hand:
+  `python tt-project/t769/final769.py <vb> <vb-exa-check> 920286a01ad8`, rc 0 (all 20 clips scored, Slurm job 241570).
+- VBench, 5 seeds, 10 s clips, against today's output (`vb/vbench_balanced.txt`, `vbench_lofi.txt`,
+  `vbench_rail.txt`): no dimension of stage 1 or stage 2 is "lower" by #707's rule.
+
+  | dimension | today | seed sd | stage 1 (gap, se) | stage 2 (gap, se) | rail, not in the code (gap, se) |
+  |---|---|---|---|---|---|
+  | subject_consistency | 0.9649 | 0.0093 | 0.9661 (+0.0013, 0.0019) | 0.9655 (+0.0006, 0.0016) | 0.9627 (-0.0022, 0.0017) |
+  | background_consistency | 0.9830 | 0.0018 | 0.9830 (+0.0000, 0.0008) | 0.9834 (+0.0004, 0.0015) | 0.9833 (+0.0003, 0.0011) |
+  | motion_smoothness | 0.9947 | 0.0001 | 0.9949 (+0.0001, 0.0001) | 0.9946 (-0.0002, 0.0001) | 0.9947 (-0.0000, 0.0001) |
+  | imaging_quality | 0.7683 | 0.0069 | 0.7609 (-0.0073, 0.0042) | 0.7666 (-0.0017, 0.0046) | 0.7594 (-0.0089, 0.0036) |
+
+  Stage 1 alone is 0.0073 lower on imaging_quality (1% of the score, 1.7 standard errors: "outside spread, not
+  significant"). Stage 2 contains stage 1's pins and is only 0.0017 lower, and the rail arm, whose math is closer
+  to today's than stage 2's, is 0.0089 lower ("lower"): at 5 seeds a gap of about 0.007 on this dimension is noise.
+- Audio, judged by its own quality (user msg 1179), the same measures for today's output and both stages
+  (`tt-project/t769/audio769.py`, `asr769.py`, root commit a4faf265a00; results
+  `/home/smarton/fasth3/data/t769/audio/audio.txt`, `speech.txt`). Mean of 5 seeds (sd):
+
+  | measure | today | stage 1 | stage 2 |
+  |---|---|---|---|
+  | loudness, LUFS | -12.2 (0.9) | -12.4 (1.0) | -12.2 (0.9) |
+  | loudness range, LU | 2.5 (0.4) | 2.6 (0.5) | 2.7 (0.7) |
+  | true peak, dBFS | -0.5 (0.3) | -0.5 (0.3) | -0.6 (0.2) |
+  | samples at full scale, % | 0.20 (0.08) | 0.18 (0.08) | 0.23 (0.06) |
+  | quiet floor, dBFS (10th percentile of 50 ms RMS) | -48.8 (3.5) | -48.7 (4.1) | -48.8 (3.7) |
+  | energy in the voice band 300-3400 Hz, % | 77.2 (9.0) | 76.8 (8.7) | 76.8 (9.4) |
+  | words of the scripted line heard (distil-whisper large-v3), % | 100 | 100 | 100 |
+
+  The prompt has a spoken line (the owl's 20 words); the recognizer hears all 20 in all 15 clips. Lip sync was not
+  measured. The 0.2% of samples at full scale is in today's output too.
+- Pick test on today's ltx-rt `aedc35557784` (15 commits past the fork point, the sparse ring attention balance
+  work): #769's 8 code commits cherry-pick cleanly in history order and grouped by stage, both giving tree
+  `1bf3ca05c7d8`; the two test files pass there (36 passed, t769's ttnn build). The scratch worktree is removed.
+- Still unmeasured, and the landing task's e2e covers both: the delivered head on a device (the token refiner's
+  to_qkv stays HiFi2; the scored stage 2 clips ran it at LoFi), and #769 on top of today's ltx-rt attention work.
+
+## State 2026-11-27 08:55 PST (run 3155)
 
 Only the VBench verdict is open, and the last step is a script.
 - Scoring moved to an exabox node's CPUs: blx04's places took 18-24 min a clip (2 of 20 done by 08:40 PST).
