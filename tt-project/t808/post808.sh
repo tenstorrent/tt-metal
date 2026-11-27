@@ -8,7 +8,7 @@
 # what is done; post.done holds the exit code.
 set -u
 P=/home/smarton/fasth3/tt-metal; D=$P/tt-project/t808; R=/home/smarton/fasth3/data/t808
-C=/home/smarton/fasth3/data/t707; V=$C/vbench_env; PAR=${PAR:-4}; PY=$P/python_env/bin/python
+C=/home/smarton/fasth3/data/t707; V=$C/vbench_env; PAR=${PAR:-1}; PY=$P/python_env/bin/python
 FRAMES=${FRAMES:-158}; FW=${FW:-8}; ARMS=${ARMS:-"2t 5t"}; first=${ARMS%% *}
 O=$R/cmp/f${FRAMES}_fw$FW; OUT=$R/out/f${FRAMES}_fw$FW
 export VBENCH_CACHE_DIR=$C/vbench_cache TORCH_HOME=$C/vbench_cache/torch_hub HF_HOME=$C/vbench_cache/hf XDG_CACHE_HOME=$C/vbench_cache/xdg
@@ -42,6 +42,11 @@ one() { # <hifi2|lofi> <arm> <tag> <dir>: one clip per process
   nice -n 19 $V/bin/python $P/tt-project/t444/vb444.py $f ${name}_$tag > $dir/${name}_$tag.log 2>&1 < /dev/null
   grep -qs '^VB ' $dir/${name}_$tag.log && say "k$k $tag done in $(( $(date +%s) - t0 )) s" || say "k$k $tag FAILED: $(tail -1 $dir/${name}_$tag.log | cut -c1-200)"
 }
+if [ "${VB:-1}" = 0 ]; then # sheets and quality rows only; VBench comes in a later run
+  say "done without VBench fail=$FAIL"
+  ttp progress report $([ $FAIL = 0 ] && echo result || echo failure) --key t808-quality-$FW-${ARMS// /+} "post808 f$FRAMES fw$FW $ARMS quality rows, no VBench, fail=$FAIL" || true
+  exit $FAIL
+fi
 for pass in 1 2; do
   for s in 0 1 2 3 4; do
     for k in 0 $ARMS; do
