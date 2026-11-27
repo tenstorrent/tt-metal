@@ -206,3 +206,21 @@ exabox-only (the 01:15 PST fix): leaving chain C alive was this task's miss; no 
 (01:51 PST) reopened blx04, so the pick alone runs again as plan `c2.plan` (detached `chain774c2` of run 3024, done
 marker `tt-project/t774/c2.done`, log `tt-project/t774/c2.log`). Next for #774: once the pick is in, one batched
 job with the uncached baseline and the cached arm at 6 s, then at 10 s (not `c.plan`'s one-arm `off6` / `off10`).
+
+## 06:50-07:05 PST 11-27: exabox only over the shared connection (message id 1120)
+
+- The login node refused new ssh connections ("Exceeded MaxStartups"); the Mac tunnel was fine. From 06:42 PST
+  every FastH3 exabox call goes through `tt-project/harness/bin/fasth3-exabox-conn` (one shared connection).
+- after769b (direct `ssh exabox-login` probe every 5 min) is stopped. `tt-project/t769/after769.sh` now waits with
+  `fasth3-exabox-conn up` (opens nothing, once a minute), fetches with rsync over the shared connection under
+  `ttp lock exabox`, and reads run Y's state in one wrapper call (root commit 735010f4ce98).
+- Restarted as after769c (run 3110, pid 769078, log state/runs/3110/after769c.log). Same outputs as before:
+  /home/smarton/fasth3/data/t769/readout/{rows.txt,readout.md,have.txt,vbench.txt}, q/cmp/table.txt.
+- Both runs ended on exabox at 05:26 and 05:30 PST, each RUN_RC=1 after 6 jobs (job 1 rc 0, five reruns rc 75):
+  X t769-x-1127T094159 has 20 mp4s and 40 json rows, Y t769-y-1127T095608 has 7 mp4s and 36 json rows, neither
+  has out/complete. The read-out uses what is there; missing clips are listed in have.txt.
+- Left over from after769b: its `timeout 900 submit.sh fetch` (pid 125452, waiting on the exabox lock since
+  06:50 PST) could not be stopped (the kill guard does not see it as this task's); it ends by itself by 07:05 PST.
+- Next: at the first row in rows.txt, read readout.md and have.txt, fill the stage tables, decide whether the
+  missing clips need one resubmit (wrapper, a07u02/a07u08, never a 1200 setting), then the quality verdict from
+  q/cmp/table.txt and vbench.txt.
