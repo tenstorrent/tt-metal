@@ -90,11 +90,18 @@ Identical-output levers left, all from #767's table: unit tables built during th
 producer (0.3), plan earlier and cheaper pre-pass (0.4 + 0.7 on paper, about 0.1 with the gather gate in the way).
 Together about 1.2 ms at their upper bounds: under the 2 ms minimum.
 
+Grouping of the kept blocks (user msg #971: "maybe group data better into 32x32 tiles"), same density 0.208, today's
+op, model pass time per call (`group820.sh`): scattered at random 7.34, Sol's own mask 6.84, every Q block's kept
+blocks in one contiguous run 5.18. So perfect grouping is worth at most about 1.7 ms per call (2.4 ms of core work,
+part of it lost to the producer), and a real mask gets a fraction of that. It needs another token or block order, so
+another mask: not identical output.
+
 What would be bigger needs a decision outside "identical output":
 - Half-precision (bfloat16) running state: 40,960 B per unit. One pass with pair steps then fits on a 3-page buffer
   (13,356 B spare; about 0.5 ms saved by the model), and on the 4-page buffer only if H3 also opened the mesh with
   l1_small 0 (9,260 B spare; about 2.0 ms). It changes the output (needs the VBench and eyes gate).
-- Lower density or k_chunk 512 (#767: -4% on Sol, not bitwise).
+- Lower density: the Sol tau 100 mask runs at 8.23 ms per call (#767), 3.5 ms under tau 1.0: a quality choice
+  (VBench and the user's side-by-side sheet, user msg #1143), not an op change. k_chunk 512: -4% on Sol, not bitwise.
 - Outside this op: the Sol pre-pass (about 1.3 ms per layer call, 62 ms per step) and the 852 ms of each sparse
   step that is not this op.
 
@@ -107,7 +114,7 @@ the #767 branch.
 
 ## Files
 
-- `sim820.py`: #767's stream model with `passes=`, `gate=`, `t0=`, `live=1`.
-- `model820.sh`, `more820.sh`, `tight820.sh`: the rows above
+- `sim820.py`: #767's stream model with `passes=`, `gate=`, `t0=`, `live=1` and the `band:<density>` mask.
+- `model820.sh`, `more820.sh`, `tight820.sh`, `group820.sh`: the rows above
   (`tt-project/harness/bin/fasth3-cpu ./model820.sh <mask npz> 1`).
 - `l1budget820.py`: the L1 table (`python_env/bin/python3 l1budget820.py`).

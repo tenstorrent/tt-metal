@@ -3,7 +3,7 @@
 # t0=MS the pass starts at; pass 1 only), live=1 (prints how many units of a core are between their first and last
 # kept piece at once: the slots a pass with slot reuse would need).
 # t767: pipeline model of one head group's K/V stream (one pass): producer (p us per pushed piece, B pages of credit)
-# against its consumer cores' step times from the cost model. CPU only. usage: sim.py <mask npz|rand:d> [shard] [key=value ...]
+# against its consumer cores' step times from the cost model. CPU only. usage: sim.py <mask npz|rand:d|band:d> [shard] [key=value ...]
 import sys, numpy as np
 A = dict(a.split("=") for a in sys.argv[3:])
 P_US, B = float(A.get("p", 7.7)), int(A.get("B", 4))
@@ -12,6 +12,9 @@ ORDER, WIDE = A.get("order", "asc"), int(A.get("wide", 2))
 src, shard = sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 else 1
 if src.startswith("rand:"):
     m = np.random.default_rng(0).random((8, 14, 150, 1200)) < float(src[5:])
+elif src.startswith("band:"):  # every Q block keeps one contiguous run of K blocks around its own place (ring wrap)
+    w = int(float(src[5:]) * 1200); q = np.arange(8 * 150)[:, None]; k = np.arange(1200)[None, :]
+    m = np.broadcast_to((((k - q + w // 2) % 1200) < w).reshape(8, 1, 150, 1200), (8, 14, 150, 1200))
 else:
     m = np.load(src)["mask"]
 S, H, nb, K = m.shape
