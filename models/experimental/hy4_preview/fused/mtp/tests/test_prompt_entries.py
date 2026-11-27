@@ -14,6 +14,7 @@ The model is the serving one: the workbench + pool form with the draft form (blo
 Stages (HY4_PE_STAGES, in this order):
   rows    the level's rows of a recorded prompt (the workbench's layer slot ``layers``) against the host's
           (fused/mtp/host_reference.py --prompt-rows: HF's model of the same depth, reference/mtp.py), and its index keys
+  rows2   (not by default) the stack's rows against the decode model's of the same positions, layer by layer
   drafts  the same prompt, then HY4_PE_GEN tokens through ``decode_blocks``:
             own    the stack's prompt, the layer reading its own entries only (from the first decode position: today)
             wN     ... and the newest N prompt entries below it (HY4_PE_WINDOWS)
@@ -214,7 +215,7 @@ def feed(model, rows, ids, first, last, hub=None):
     return own, drafts
 
 
-def one_prompt(model, label, rows, FA, FB, hub, name, ids, N, has_rows):
+def one_prompt(model, label, rows, FA, FB, hub, name, ids, N, has_rows):  # noqa: C901
     """Stages rows and drafts for one prompt: ids[:N] (a recording has the tokens behind it too)."""
     n_layers = model.layers
     if "rows" in STAGES and ENTRIES and has_rows:
@@ -247,7 +248,49 @@ def one_prompt(model, label, rows, FA, FB, hub, name, ids, N, has_rows):
             f"HY4_PE {label} ROWS: the level's index keys (the index cache's last slot) against the host's: pcc min "
             f"{float(p_key.min()):.6f} mean {float(p_key.mean()):.6f}"
         )
-        assert float(p_lat.mean()) > 0.99 and float(p_rope.mean()) > 0.99, "the level's rows are not the layer's"
+        qs = lambda v: [round(float(torch.quantile(v, q)), 4) for q in (0.01, 0.1, 0.5)]
+        logger.info(
+            f"HY4_PE {label} ROWS {name}: latent pcc by position: quantiles 1 % / 10 % / 50 % {qs(p_lat)}, below 0.9 at "
+            f"{int((p_lat < 0.9).sum())} of {N} positions (the first {[int(i) for i in (p_lat < 0.9).nonzero().flatten()[:12]]})"
+        )
+        assert os.environ.get("HY4_PE_ASSERT", "1") != "1" or (
+            float(p_lat.mean()) > 0.99 and float(p_rope.mean()) > 0.99
+        ), "the level's rows are not the layer's"
+
+    if "rows2" in STAGES and ENTRIES and has_rows:
+        # The stack's rows against the DECODE model's rows of the same positions (the prompt fed by decode passes,
+        # every fill with the prompt's next token), layer by layer, and the two MTP slots against the host's: where
+        # the level's rows leave the host's, do the decode model's leave them too (the trunk's own numerics)?
+        spare = [len(FA) + k for k in range(fr.frames_for(N))]
+        assert spare[-1] < model.pool_frames, "rows2: a pool frame behind the conversations' (HY4_PE_POOL)"
+        ref = torch.load(f"{ROWS_REF}/{name}_rows_L{n_layers}.pt", weights_only=False)
+        want = ref["rows"][: N - 1].float()
+        prefill(model, ids[: N + 1], N + 1)
+        layers = [n_layers - 2, n_layers - 1, n_layers]
+        host = model.bridge.read_host()
+        stack = {k: host.latent(0, k, N - 1).clone() for k in layers}
+        del host
+        model.copy_out([(k, spare[k]) for k in range(len(spare))])  # (the frames hold rows before a pass reads them)
+        model.set_tables([spare if r in rows else None for r in range(ROWS)])
+        feed(model, rows, ids, 0, N - 1)
+        model.copy_in([(spare[k], k) for k in range(len(spare))])
+        host = model.bridge.read_host()
+        dec = {k: host.latent(0, k, N - 1).clone() for k in layers}
+        del host
+        qs = lambda v: [round(float(torch.quantile(v, q)), 4) for q in (0.01, 0.1, 0.5)]
+        text = []
+        for k in layers:
+            pk = row_pcc(stack[k][:, :512], dec[k][:, :512])
+            text.append(f"slot {k}: {qs(pk)}, below 0.9 at {int((pk < 0.9).sum())}")
+        ps, pd = row_pcc(stack[n_layers][:, :512], want[:, :512]), row_pcc(dec[n_layers][:, :512], want[:, :512])
+        low_s, low_d = ps < 0.9, pd < 0.9
+        logger.info(
+            f"HY4_PE {label} ROWS2 {name}, {N - 1} positions, latent part, pcc by position (quantiles 1 % / 10 % / 50 %): the "
+            f"stack's rows against the decode model's rows of the same positions: {'; '.join(text)}. The MTP slot "
+            f"against the host's (fp32, HF's hidden): the stack's level {qs(ps)}, below 0.9 at {int(low_s.sum())}; the decode "
+            f"model's fill {qs(pd)}, below 0.9 at {int(low_d.sum())}; both below 0.9 at {int((low_s & low_d).sum())}; "
+            f"correlation of the two (1 - pcc) over the positions {pcc(1 - ps, 1 - pd):.3f}"
+        )
 
     if "drafts" in STAGES:
         times = prefill(model, ids[:N], N)  # (as the serving loop: the prompt alone)
