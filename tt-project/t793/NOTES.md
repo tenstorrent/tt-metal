@@ -1,9 +1,10 @@
 # t793: same-clip scoreboard for the 3.7 s target (o93, plan #775 task A; continues #784)
 
-Status 01:55 PST 11-27: the 10 s rows are measured and reconciled (below). The rows left run as batched jobs, both
-arms of a row interleaved in one job with one model load (section "Plan for the rows left"): the 10Eros-Max rows on
-exabox (chain `exachain793`), LightX2V and standard H3 on blx04 (chain `chain793alt`). The old one-arm blx04 chains
-are stopped and not restarted. Nothing lands from this task: measurement and notes only.
+Status 03:15 PST 11-27: measured so far are the two 10 s 10Eros-Max rows (one-arm jobs, reconciled below) and, in
+the batched form, LightX2V at 10 s and 6 s (blx04 jobs 769 and 787; section "Measured, batched form"). Still to run:
+the five 10Eros-Max cells on exabox (chain `exachain793`: tree built, kernels compiled once, the next job is queued
+behind other FastH3 jobs) and standard H3 at 50 steps on blx04 (chain `chain793alt`, waits for a gap between users'
+jobs). Nothing lands from this task: measurement and notes only.
 
 ## Measured so far (blx04, node g15blx04, one Blackhole Galaxy 4x8; 10Eros-Max, 4 forwards, 1344x768, t2v with audio)
 
@@ -31,6 +32,63 @@ Mean of the 2 warm timed reps of each job (the first timed rep of a process is s
 - 6 s rows already on record from #772 (same tree and box, jobs 720 and 723; wall and later steps only):
   t2v dense 5.80 s, 1048 ms per step; t2v hf1 (Sol without sinks) 5.53 s, 765 ms (1.37x); fl2v dense 6.40 s, 1136 ms;
   fl2v hf1 5.57 s, 890 ms (1.28x). #772 has no default-Sol or LightX2V row at 6 s, so the batched cells measure them here.
+
+## Measured, batched form: LightX2V, 4 forwards, 10 s and 6 s (blx04, node g15blx04)
+
+Both arms in one process, interleaved (dense, Sol, Sol, dense, dense, Sol), one model load, 3 timed traced reps per
+arm, 0 program-cache misses in every timed rep. Median (range) of the 3 reps; seconds unless marked. `sol` is
+`H3_SOL_ATTN=1` alone, so forward 1 is dense in both arms. Output of `python3 tt-project/t793/table793alt.py`.
+
+| clip | arm | clip wall | text encode | preamble | forward 1 | later forwards (each) | denoise tail | VAE decode | audio decode | other | text encode + denoise + VAE decode | job |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 10 s (243 f) | dense | 12.21 (12.09-12.32) | 0.20 (0.18-0.22) | 0.12 (0.11-0.12) | 2.23 (2.22-2.23) | 2233 ms (2233-2235) | 0.02 | 2.85 (2.73-2.93) | 0.06 | 0.03 (0.03-0.07) | 12.12 (11.97-12.23) | 769 |
+| 10 s (243 f) | sol | 9.85 (8.79-10.12) | 0.21 (0.20-0.22) | 0.11 | 2.23 (2.22-2.24) | 1567 ms (1563-1594) | 0.02 | 2.49 (1.44-2.66) | 0.06 | 0.03 (0.03-0.04) | 9.76 (8.71-10.03) | 769 |
+| 6 s (158 f) | dense | 6.17 (6.11-6.93) | 0.20 (0.20-0.22) | 0.12 (0.11-0.14) | 1.19 (1.18-1.20) | 1197 ms (1186-1199) | 0.02 | 0.91 (0.89-1.76) | 0.05 | 0.05 (0.03-0.06) | 6.06 (6.01-6.85) | 787 |
+| 6 s (158 f) | sol | 5.02 (5.01-5.64) | 0.19 (0.19-0.21) | 0.11 (0.11-0.13) | 1.19 (1.18-1.19) | 839 ms (835-843) | 0.03 | 0.88 (0.87-1.50) | 0.05 | 0.05 (0.05-0.06) | 4.92 (4.90-5.55) | 787 |
+
+Reconciliation (means of the 3 reps of each arm; stage differences against the clip difference):
+
+- 10 s, dense -> sol: clip 12.205 -> 9.586 s (-2.619 s). Later steps 2233 -> 1567 ms x 3 = -1.999 s expected,
+  -1.977 s measured. The other stages: VAE decode -0.640, text encode +0.006, preamble -0.005, forward 1 +0.007,
+  other -0.011. Sum -2.619 s, residue 0.000 s.
+- 6 s, dense -> sol: clip 6.401 -> 5.224 s (-1.178 s). Later steps 1197 -> 839 ms x 3 = -1.073 s expected,
+  -1.065 s measured. The other stages: VAE decode -0.099, text encode -0.011, preamble -0.007. Sum -1.178 s,
+  residue 0.000 s.
+- Of the 10 s clip gain, 2.0 s is Sol and 0.64 s is not: Sol does not touch the VAE decode, and one Sol rep decoded
+  in 1.44 s while the other five reps of the cell took 2.5-2.9 s (host load average 41-52 on 64 cores during the
+  cell). With equal decode times the Sol clip is about 10.2 s, not 9.6-9.9 s. At 6 s the first rep of each arm had
+  the slow decode (1.76 s dense, 1.50 s Sol, host load 78-88); the other four are 0.87-0.91 s.
+- Forward 1 costs the same in both arms (2.23 s at 10 s, 1.19 s at 6 s): Sol's default keeps it dense. That is one
+  whole dense step that the sparse arm still pays; a sparse forward 1 would save about 0.67 s at 10 s and 0.36 s at
+  6 s (derived from the later steps, not measured).
+
+Distance to the two acceptance lines:
+
+- Whole clip against NVIDIA (10 s: 3.73 s on 8 B300; 6 s: not published, 2.25 s by interpolation), text encode +
+  denoise + VAE decode: 10 s dense 12.12 s (3.25x their time, +8.39 s), 10 s sol 9.76 s (2.62x, +6.03 s); 6 s dense
+  6.06 s (2.70x, +3.81 s), 6 s sol 4.92 s (2.19x, +2.67 s).
+- Sparse step against the dense step (line 1.55x): 10 s 2233 -> 1567 ms = 1.43x (line 1441 ms, 126 ms per step
+  still to cut); 6 s 1197 -> 839 ms = 1.43x (line 772 ms, 67 ms per step still to cut).
+- LightX2V's dense step is slower than 10Eros-Max's on this node (other jobs: 2233 against 1886 ms at 10 s, 18%;
+  1197 against 1048 ms at 6 s, 14%), and its Sol gain is larger (1.43x against 1.32x at 10 s).
+
+Job 769 ended "failed, exit 1" after it had finished the 10 s cell (`done` written, 3 whole cycles, rows valid).
+It failed in the untimed switch gen of the next cell (158 frames). First error line:
+`E RuntimeError: audio CCL is not prepared for this decoder/shape; warm before capture`
+(`models/tt_dit/models/audio_vae/vocoder_ltx.py:497`). Log tail: `FAILED ...test_t793_alt.py::test_t793_alt[blackhole-4x8]
+- RuntimeError: audio CCL is not prepared for this decoder/shape; warm before capture` / `1 failed, 2 warnings in
+227.79s` / `Closing devices in cluster completed` / `[t793] lightx2v pytest rc=1, cells left 2 -> 1, gens 0 -> 10,
+job_s=259` / `[t793] lightx2v did not pass`. Cause: a fault of this task's driver, not of the model or the box. At a
+cell start the driver released only the denoise traces; the audio decoder's trace of the last clip length stayed
+live, and the vocoder refuses its eager warm for a new shape while another of its traces is live
+(`vocoder_ltx.py:485-497`). The chain's next job (787) ran the 6 s cell alone and passed. Fix (03:10 PST, driver
+only, checked by `py_compile`, not yet run on a device): `_force_cold` now calls `pipeline.release_traces()`, the
+pipeline's own full release, as #790's driver does since its job 782. The copy in the queued exabox run's folder was
+replaced too (old copy kept beside it as `test_t793_alt.py.before-release-fix`). Worst case of the fix is the old
+behaviour: one cell per job, progress kept.
+
+Jobs and box time so far for the batched rows: blx04 2 jobs (769: 259 s, 787: 255 s; 8.6 box-minutes, 20 gens);
+exabox 1 CPU build job (240160) and 1 device job (240207, 10 node-minutes, kernel compile only, no row).
 
 ## Reconciliation of the 10 s 4-forward row
 
@@ -146,6 +204,12 @@ HyperFlow is in acceptance line 2 but not in this task's cell list; its dense an
   job (so its job starts at once and is not cancelled in the queue by sulphur's users-first guard), and tries a line
   up to 12 times while it makes progress or was preempted. State `alt1.state`, results `alt1.results`, end marker
   `alt1.done`. Tree `tt-project/worktrees/t772` at 60a701ca0a6f, caches `/home/smarton/fasth3/data/t772/{jit,dit_cache/all}`.
+- Exabox run `t793-e1-1127T095047` (node bh-glx-120-a07u08, AI clock 32x1350) at 03:15 PST: CPU build job 240160
+  done (02:16 PST); device job 240207 (02:43-02:53 PST) compiled kernels for the new tree until pytest's timeout
+  (kernel cache 0 -> 2332 M, no cell done, exit 75 by design: `[exa793] progress kept, cells left: run it again`);
+  job 240329 (repeat 2 of 12) is pending behind six other FastH3 jobs for the two nodes FastH3 may use.
+- blx04 chain at 03:15 PST: unit `lx2v` done (jobs 769, 787); unit `h3-50` waits for a broker with no job running or
+  queued (sulphur's and #790's jobs hold it).
 - What changed for user msgs 1057 and 1064 (orders o126, o128): the blx04 jobs no longer wait for 03:00 PST or for
   sulphur's stream-proof file; they run in the gaps as preemptable batch jobs after `ttp occupancy blx04 --step test`
   (inside `blx04-submit.sh`), and the bulk (5 of 8 cells) is on exabox.
@@ -184,6 +248,7 @@ the cell as not reported when it fails.
    (exabox: `job-<id>.out` in the fetched run folder; blx04: `out_alt/logs/` and `tt-device-mcp logs`).
 3. `python3 tt-project/t793/table793alt.py` -> the full table here, with each row's distance to NVIDIA's figure
    (3.73 s at 10 s; 1.65 s at 5 s; 6 s not published, 2.25 s by interpolation) and to the 1.55x per-step line.
-4. Replace the remaining derived rows in `tt-project/t775/NOTES.md` (5 s, 6 s, 50 steps, LightX2V; the 10 s row is done).
+4. Replace the remaining derived rows in `tt-project/t775/NOTES.md` (5 s, 6 s, 50 steps; the 10 s row and the
+   LightX2V rows are done).
 5. `ttp obligation progress o93` (receipt once the table is checked), tp-commit, result.json with the table as `message`.
 No picture compare between Sol runs at 10 s (#773: two runs of one seed differ by 18-25 dB there).

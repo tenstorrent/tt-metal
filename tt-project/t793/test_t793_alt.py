@@ -187,9 +187,11 @@ def _set_arm(arm):
 
 
 def _force_cold(pipeline):
-    """What the pipeline itself does when the Sol schedule changes: the next gen runs eager and recaptures.
-    Called where a cell starts, so a new clip length or request shape never meets the traces of the last one."""
-    pipeline._release_denoise_traces()
+    """A new cell starts as a new process does: every trace released and each bucket cold, so the next gen runs
+    eager and recaptures. The audio decoder's trace goes too: with only the denoise traces released, its trace of the
+    last clip length stayed live and its warm for the new length refused (blx04 job 769: "audio CCL is not prepared
+    for this decoder/shape; warm before capture")."""
+    pipeline.release_traces()
     for state in (*pipeline._buckets.values(), pipeline._request_state):
         state.warm = False
 

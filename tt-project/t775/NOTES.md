@@ -40,7 +40,8 @@ Acceptance lines this plan and every task it proposes carry (user #975, user #99
 | Time includes | text encode, denoise, video and audio VAE decode, sync; not model load, compile, warm-up or MP4 encode; median of 3 after 1 warm-up (page), of 5 after 2 (paper) | gen wall: same stages, no export | Sol-H3 Table 1 note |
 | 10 s, 4 forwards | **3.732 s** (8 B300), 3.350 s (8 GB200); 6.99 s / 6.21 s on 4 GPUs | measured by #793 (blx04 jobs 730, 736; mean of 2 warm reps): dense 10.05 s (10.43, 9.68), default Sol (first step dense) 9.68 s (10.46, 8.90); earlier dense 9.69 s (t748/NOTES.md:9); Sol all-sparse 7.5 s is still derived; served f102 10.10 s | Sol-H3 page; Sol-H3 Table 1 |
 | 5 s, 4 forwards | 1.653 s (8 B300), 1.434 s (8 GB200) | never run at 124 frames (unmeasured, task A) | |
-| 6 s, 4 forwards | not published; 2.25 s by interpolation (17.5 ms per frame) | dense 5.5 s, Sol 4.3 s, both derived from jobs 688/690; served 6.48 s | |
+| 6 s, 4 forwards | not published; 2.25 s by interpolation (17.5 ms per frame) | measured by #772 (blx04 jobs 720, 723; no stage lines): dense 5.80 s, Sol with a dense first step and no sinks 5.53 s; Sol all-sparse 4.3 s is still derived (jobs 688/690); the default-Sol row with stage lines is #793's exabox cell; served 6.48 s | t793/NOTES.md |
+| LightX2V (`h3-lightx2v`), 4 forwards | no row for this adapter; the clip targets above apply | measured by #793 (blx04 jobs 769, 787; both arms in one job, median of 3 reps): 10 s dense 12.21 s, default Sol 9.85 s; 6 s dense 6.17 s, default Sol 5.02 s | t793/NOTES.md |
 | 8 forwards (HyperFlow, 10Eros-8) | not published for 8 GPUs; about 6.2 s (10 s) and 3.65 s (6 s) if NVIDIA's per-forward time is doubled | 10 s: dense 16.8-17.0 s, Sol 13.1 s (job 685); 6 s: dense 9.6-9.7 s, Sol 7.4 s (job 690) | t764/NOTES.md |
 | 50 steps (h3) | Base H3, 49 forwards, 8 GB200: 18.25 s (5 s), 50.66 s (10 s). No optimized 49-step row | never measured on today's tree (unmeasured, task A) | Sol-H3 Table 1 |
 
@@ -96,8 +97,19 @@ dense 10.05 s = text encode 0.33 + preamble 0.14 + first step 1.88 + 3 x 1.886 +
 + audio 0.06 + other 0.05; default Sol (first step dense) 9.68 s = 0.25 + 0.13 + 1.87 + 3 x 1.428
 + 3.00 + 0.07 + 0.08. Sol's later steps are 1.32x faster than dense (1886 -> 1428 ms). The VAE
 decode was slow and uneven on a busy host (1.65-3.76 s per rep; 1.35 s in job 685).
-Still derived: Sol with all 4 steps sparse, 100 + 4 x 1414 + 1350 + 420 = 7.5 s; 6 s: 5.5 s dense,
-4.3 s Sol (#772 measured 5.80 s dense and 5.53 s for its hf1 arm at 6 s t2v, jobs 720 and 723).
+Still derived: Sol with all 4 steps sparse, 100 + 4 x 1414 + 1350 + 420 = 7.5 s at 10 s and 4.3 s
+at 6 s. Measured at 6 s by #772 (jobs 720 and 723, t2v): 5.80 s dense and 5.53 s for its hf1 arm
+(Sol with a dense first step, no sinks).
+
+LightX2V, 4 forwards, measured by #793 (blx04 jobs 769 and 787; both arms in one job, median of 3
+reps, t793/NOTES.md):
+10 s dense 12.21 s = text encode 0.20 + preamble 0.12 + first step 2.23 + 3 x 2.233 + VAE decode
+2.85 + audio 0.06 + other 0.05; default Sol 9.85 s = 0.21 + 0.11 + 2.23 + 3 x 1.567 + 2.49 + 0.06 +
+0.05. 6 s dense 6.17 s = 0.20 + 0.12 + 1.19 + 3 x 1.197 + 0.91 + 0.05 + 0.07; default Sol 5.02 s =
+0.19 + 0.11 + 1.19 + 3 x 0.839 + 0.88 + 0.05 + 0.08. Sol's later steps are 1.43x faster than dense
+at both lengths. The dense step is 18% slower than 10Eros-Max's at 10 s and 14% at 6 s (other jobs,
+same node). The 10 s VAE decode was slow on a busy host again (2.5-2.9 s in five of six reps). The
+stage figures are medians per stage, so a line can miss its clip median by a few hundredths.
 
 ### Unmeasured, each with the one job that measures it (all 600 s or below; task A)
 
@@ -106,7 +118,7 @@ Still derived: Sol with all 4 steps sparse, 100 + 4 x 1414 + 1350 + 420 = 7.5 s;
 | 4-forward rows with stage lines, 10 s / 6 s / NVIDIA's exact 124 frames, Sol off and on | one job per duration, 10Eros-Max, 2 reps each arm |
 | Text encode and the "other" 0.3-0.4 s on today's tree | same jobs, with the per-stage wall lines t697 used |
 | fl2v first-frame VAE encode today (0.22 s in t721) | one fl2v 6 s job |
-| 50-step `h3` and 4-step `h3-lightx2v` e2e with stage lines | one job each (h3 at 6 s only: about 55-100 s of denoise) |
+| 50-step `h3` e2e with stage lines (`h3-lightx2v` is measured: #793 jobs 769, 787) | one job (6 s only: about 55-100 s of denoise) |
 | Export and mux on today's server (old: 2.83 s at 10 s, 2.09 s at 6 s; sulphur docs/speed/baseline-2026-11-10.md:24-27) | sulphur's `PERF|finalize` line from one served request (asked by note; not our gen wall and not in NVIDIA's metric) |
 
 ## 3. Why FF and to_qkv need an all-gather (question 3a)
@@ -217,8 +229,9 @@ Sources (web text, read as data):
 | LoRA kept as a branch (3.5), prompt cache, AdaLN precompute (4) | quality or repeat-prompt only; AdaLN closed | | | | 0 | - | none |
 
 Per-sparse-step bar (acceptance line 2): today 10Eros-Max is 1.33x at 10 s (1414 against 1880
-ms) and 1.37x at 6 s (762 against 1046). HyperFlow was 1.21x at 10 s before #764's fix; h3 and
-LightX2V have no Sol row yet (#772 measures them). 1.55x at 10 s needs 1213 ms per step: about
+ms) and 1.37x at 6 s (762 against 1046). HyperFlow was 1.21x at 10 s before #764's fix; LightX2V is
+1.43x at 10 s (1567 against 2233 ms; the bar is 1441) and at 6 s (839 against 1197; the bar is 772),
+measured by #793; h3 has no Sol row yet. 1.55x at 10 s needs 1213 ms per step: about
 10.6 ms per attention layer with pre-pass against 14.6 today (23.3 dense). At 6 s it needs about
 675 ms: 4.8 ms per layer against 6.5 today, below the kernel's fixed cost, so 6 s depends on #767.
 Non-attention gains speed both steps alike and lower the ratio, so the bar is read against the
@@ -235,7 +248,7 @@ low-res step about 300 (250-400; unmeasured). 6 s sparse 555 (465; best 326). VA
 | Clip | Target | Today dense / Sol | Attention plan + #769 | + B, C | + D | + E on 10Eros | + D + E | Best case |
 |---|---|---|---|---|---|---|---|---|
 | 10 s, 4 fwd | 3.7 | 10.05 / 9.68 measured (#793); 9.4 / 8.0 with a 1.35 s VAE decode; 7.5 all-sparse derived | 6.0 | 5.2 | 4.6 | 4.0 | 3.7 | 2.7-3.2 |
-| 6 s, 4 fwd | 2.25 (interp.) | 5.5 / 4.3 | 3.8 | 3.2 | 2.8 | 2.6 | 2.4 | 1.8-2.0 |
+| 6 s, 4 fwd | 2.25 (interp.) | 5.80 / 5.53 measured (#772; Sol with a dense first step); 4.3 all-sparse derived | 3.8 | 3.2 | 2.8 | 2.6 | 2.4 | 1.8-2.0 |
 | 10 s, 8 fwd | 6.2 (derived) | 16.9 / 13.1 | 10.1 | 8.9 | - | 6.5 | - | 4.8-6.4 |
 | 6 s, 8 fwd | 3.65 (derived) | 9.65 / 7.4 | 6.2 | 5.4 | - | 4.1 | - | 3.0-3.9 |
 
@@ -246,8 +259,9 @@ low-res ones, which is why E matters twice.
 Does it reach the target? 10 s, 4 forwards: no with sized levers (5.2 s for 10Eros-Max as served,
 4.6 s with NVIDIA's checkpoint); yes at the likely value only with D and E together, both
 unproven on TT. 6 s: no at likely values (2.4-3.2 s against 2.25 s). 8 forwards: no without E
-(8.9 s against 6.2 s); close with E (6.5 s). `h3` and `h3-lightx2v`: not measured, no arithmetic
-until task A's rows.
+(8.9 s against 6.2 s); close with E (6.5 s). `h3-lightx2v` is measured now (10 s 12.21 s dense, 9.85 s Sol;
+6 s 6.17 s and 5.02 s): further from the target than 10Eros-Max because its dense step is 14-18%
+slower; no lever arithmetic of its own yet. `h3`: not measured, no arithmetic until task A's row.
 
 Floor and what sets it: with every lever at its best case the 10 s 4-forward clip is 2.7-3.2 s.
 The FPU-peak bound is about 1.4-1.5 s, so silicon is not the limit. What sets the likely floor:
