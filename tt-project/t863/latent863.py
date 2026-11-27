@@ -141,11 +141,12 @@ def probe(arm):
     )
 
 
-def timing(arm):
+def timing(arm, only=None):
+    """Clip time of an arm's timed gens; `only` keeps one prompt (the same clip in every arm)."""
     path = CLIPS / arm / "results.jsonl"
     if not path.exists():
         return None
-    recs = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+    recs = [json.loads(line) for line in path.read_text().splitlines() if line.strip() and (only is None or json.loads(line)["prompt"] == only)]
     timed = [r for r in recs if r["kind"] == "timed"]
     cold = [r for r in recs if r["kind"] == "cold"]
     if not timed:
@@ -161,6 +162,9 @@ def timing(arm):
         errors=sorted({e for r in recs for e in r.get("errors", [])}), jobs=sorted({str(r.get("job")) for r in recs}),
         cold=[dict(prompt=r["prompt"], seed=r["seed"], wall_s=r["wall_s"], probe_s=r["probe_s"]) for r in cold],
         by_clip=[dict(prompt=r["prompt"], seed=r["seed"], wall_s=r["wall_s"], step_ms=r["step_ms"]) for r in timed],
+        # gens with a step far over the arm's median for that step (a program compiled inside the clip): the seconds over the median
+        slow=[dict(prompt=r["prompt"], seed=r["seed"], wall_s=r["wall_s"], steps=[i + 1 for i in np.flatnonzero(row > 1.5 * med).tolist()], over_s=float((row - med)[row > 1.5 * med].sum() / 1e3))
+              for r, row in zip(timed, steps) for med in [np.median(steps, axis=0)] if (row > 1.5 * med).any()],
     )
 
 
@@ -193,12 +197,18 @@ def main():
                             rel=col("rel"), cos=col("cos"), v_rel=col("v_rel"), v_cos=col("v_cos"), v_rms_ratio=col("v_rms_ratio"), std_ratio=col("std_ratio"),
                             contrast_d=col("contrast_d"), v_contrast_d=col("v_contrast_d"), video_rel=float(np.mean([p["video_rel"] for p in ps])),
                             equal_steps=[int(sum(p["equal"][i] for p in ps)) for i in range(len(ps[0]["equal"]))])
-        fox = [p for p in ps if p["prompt"] == "fox"]
-        if fox:
-            fcol = lambda k: np.array([p[k] for p in fox]).mean(axis=0).round(5).tolist()
-            summary[arm]["fox"] = dict(pairs=len(fox), rel=fcol("rel"), v_rms_ratio=fcol("v_rms_ratio"), std_ratio=fcol("std_ratio"), contrast_d=fcol("contrast_d"), v_contrast_d=fcol("v_contrast_d"))
+        summary[arm]["by"] = {}
+        for name, sel in (("sound events (fox)", lambda p: p["prompt"] == "fox"), ("speech and music", lambda p: p["prompt"] != "fox")):
+            part = [p for p in ps if sel(p)]
+            if part:
+                fcol = lambda k: np.array([p[k] for p in part]).mean(axis=0).round(5).tolist()
+                summary[arm]["by"][name] = dict(
+                    pairs=len(part), first_parted_step=sorted({p["first_parted_step"] for p in part}, key=lambda v: (v is None, v)),
+                    equal_steps=[int(sum(p["equal"][i] for p in part)) for i in range(len(part[0]["equal"]))],
+                    std_min=np.array([p["std_ratio"] for p in part]).min(axis=0).round(5).tolist(), std_max=np.array([p["std_ratio"] for p in part]).max(axis=0).round(5).tolist(),
+                    **{k: fcol(k) for k in ("rel", "v_rel", "v_rms_ratio", "std_ratio", "contrast_d", "v_contrast_d")})
     out = dict(part_threshold=PART, clips=clips, pairs=pairs, cold=cold, summary=summary,
-               probe={a: p for a in ARMS[1:] if (p := probe(a))}, timing={a: t for a in ARMS if (t := timing(a))})
+               probe={a: p for a in ARMS[1:] if (p := probe(a))}, timing={a: t for a in ARMS if (t := timing(a, "fox"))}, timing_all={a: t for a in ARMS if (t := timing(a))})
     tmp = OUT / "latent863.json.tmp"
     tmp.write_text(json.dumps(out, indent=0))
     tmp.rename(OUT / "latent863.json")
@@ -214,11 +224,11 @@ def main():
         print(f"probe {arm}: sol {p['sol']} calls {p['calls']} stride {p['stride']} error {p['error']} spent {p['spent_s']:.1f} s tokens {p['tokens']} blocks {p['blocks']}")
         for s, v in p["steps"].items():
             print(f"  step {s} ({v['layers']} layers, {v['reused']} reused): " + ", ".join(f"{k} {v[k]['mean']:.3f} [{v[k]['min']:.3f}-{v[k]['max']:.3f}]" for k in v if k not in ("layers", "reused")))
-    for arm, t in out["timing"].items():
+    for arm, t in [(a, t) for a, t in out["timing"].items()] + [(a + " (all prompts)", t) for a, t in out["timing_all"].items()]:
         if t["timed"]:
             print(f"time {arm}: {t['timed']} timed, wall {t['wall_s']:.3f} s ({t['wall_min']:.3f}-{t['wall_max']:.3f}) = to_denoise {t['to_denoise_s']:.3f} + steps {t['steps_s']:.3f} + tail {t['denoise_tail_s']:.3f} "
                   f"+ decode {t['decode_s']:.3f} + hook {t['hook_s']:.3f} + residue {t['residue_s']:.3f}; step ms {t['step_ms']}; errors {t['errors']}")
-        print(f"  cold {arm}: {t['cold']}")
+        print(f"  cold {arm}: {t['cold']}; slow {t.get('slow')}")
 
 
 if __name__ == "__main__":

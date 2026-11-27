@@ -107,13 +107,14 @@ def main():
               f"<p class='n'>The target audio latent rows after each of the 8 denoise steps, arm against dense of the same prompt and seed (same noise). "
               f"Distance = |arm - dense| / |dense|; parted = above {la['part_threshold']:g}. Velocity = (after - before) / the scheduler's step coefficient. "
               "Row contrast = 99th over 10th percentile of the per-row (time) RMS, in dB: the latent's own loud-against-quiet shape.</p><table>",
-              row(["arm", "pairs", "first parted step", "number"] + [f"step {i}" for i in steps], "th")]
-        for arm, s in la["summary"].items():
-            first = ", ".join("none" if v is None else str(v) for v in s["first_parted_step"])
-            for label, vals in (("distance to dense", f4(s["rel"])), ("bit-identical pairs", s["equal_steps"]), ("velocity distance to dense", f4(s["v_rel"])),
-                                ("velocity RMS, arm / dense", f4(s["v_rms_ratio"])), ("latent std, arm / dense", f4(s["std_ratio"])),
-                                ("row contrast gap (dB)", f2(s["contrast_d"])), ("velocity row contrast gap (dB)", f2(s["v_contrast_d"]))):
-                h.append(row([SHORT[arm], s["pairs"], first, label] + list(vals)))
+              row(["arm", "prompts", "pairs", "first parted step", "number"] + [f"step {i}" for i in steps], "th")]
+        for arm, whole in la["summary"].items():
+            for group, s in whole["by"].items():
+                first = ", ".join("none" if v is None else str(v) for v in s["first_parted_step"])
+                for label, vals in (("distance to dense", f4(s["rel"])), ("bit-identical pairs", s["equal_steps"]), ("velocity distance to dense", f4(s["v_rel"])),
+                                    ("velocity RMS, arm / dense", f4(s["v_rms_ratio"])), ("latent std, arm / dense (mean)", f4(s["std_ratio"])),
+                                    ("latent std, arm / dense (lowest pair)", f4(s["std_min"])), ("row contrast gap (dB)", f2(s["contrast_d"]))):
+                    h.append(row([SHORT[arm], group, s["pairs"], first, label] + list(vals)))
         h.append("</table>")
         if la["cold"]:
             h += ["<p class='n'>Check of the latent read: the untraced first gen of a clip against its traced gen (same arm, prompt, seed), distance per step: "
@@ -137,9 +138,10 @@ def main():
                      + "; ".join(f"{SHORT[a]}: {p['calls']}" for a, p in la["probe"].items()) + ".</p>")
         tm = la["timing"]
         if any(t.get("timed") for t in tm.values()):
-            h += ["<h3>Clip time (6 s text job, blx04, traced gens of this job)</h3>",
+            h += ["<h3>Clip time (6 s text job, blx04, the fox prompt: the same clip in every arm)</h3>",
                   "<p class='n'>Whole clip = before the denoise loop + the 8 steps + after the last step + decode and export + this task's latent read between steps "
-                  "(the read is not part of a served clip; the last column takes it out). Step 1 holds the loop's set-up.</p><table>",
+                  "(the read is not part of a served clip; the last column takes it out). Step 1 holds the loop's set-up. Decode and export varies from clip to clip "
+                  "(1.0 to 2.3 s here), so the cost of a setting is read from the 8 steps.</p><table>",
                   row(["arm", "timed gens", "whole clip (s)", "before the loop (s)", "8 steps (s)", "after the last step (s)", "decode and export (s)", "latent read (s)",
                        "residue (s)", "whole clip without the read (s)", "step times (ms, median)"], "th")]
             for arm in ARMS:
@@ -152,11 +154,17 @@ def main():
             if tm.get("d3", {}).get("timed") and tm.get("card13", {}).get("timed"):
                 d3, c13 = tm["d3"], tm["card13"]
                 step = (d3["step_ms"][2] - c13["step_ms"][2]) / 1e3
-                h.append(f"<p>One more dense step costs <b>{d3['without_hook_s'] - c13['without_hook_s']:+.2f} s per 6 s clip</b> measured whole clip against whole clip "
-                         f"({step:+.2f} s by step 3 alone: {d3['step_ms'][2]:.0f} ms dense against {c13['step_ms'][2]:.0f} ms sparse). "
+                h.append(f"<p>One more dense step costs <b>{d3['steps_s'] - c13['steps_s']:+.2f} s per 6 s clip</b> over the 8 steps "
+                         f"({step:+.2f} s by step 3 alone: {d3['step_ms'][2]:.0f} ms dense against {c13['step_ms'][2]:.0f} ms sparse; whole clip against whole clip "
+                         f"{d3['without_hook_s'] - c13['without_hook_s']:+.2f} s on {d3['timed']} gens each, the rest being the decode's own variation). "
                          f"For a 10 s clip, by arithmetic from the 10 s job's step times (blx04 job 828: dense step {TEN_S['dense_step'] * 1e3:.0f} ms, sparse {TEN_S['sparse_step'] * 1e3:.0f} ms): "
                          f"<b>{TEN_S['dense_step'] - TEN_S['sparse_step']:+.2f} s</b>, {TEN_S['card_wall']:.2f} s to about {TEN_S['card_wall'] + TEN_S['dense_step'] - TEN_S['sparse_step']:.2f} s "
                          f"(dense {TEN_S['dense_wall']:.2f} s). The 10 s figure was not run here.</p>")
+            slow = [(SHORT[a], c) for a, t in la.get("timing_all", {}).items() for c in t.get("slow", [])]
+            if slow:
+                h.append("<p class='n'>Seen beside the audio question: with Sol on, the first clip at each new prompt length compiled a program inside the clip. "
+                         + "; ".join(f"{a}, {c['prompt']} seed {c['seed']}: {c['wall_s']:.1f} s whole clip, {c['over_s']:+.1f} s over the median in steps {', '.join(map(str, c['steps']))}" for a, c in slow)
+                         + ". The dense arm showed none on the same prompts. These clips are left out of the table above (it is the fox prompt only).</p>")
 
     h.append("<h2>Clips (audio after the export)</h2>")
     for prompt, p in prompts.items():
