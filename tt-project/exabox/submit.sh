@@ -2,8 +2,8 @@
 # tt-project/exabox/submit.sh: run a FastH3 job on an exabox Blackhole galaxy node through Slurm (sbatch).
 # Every job is queued at once with plain sbatch and Slurm decides when it starts: no idle-time condition
 # (user msg #1027: "don't ever wait. queue tests right away").
-# Read tt-project/exabox/EXABOX.md first. Everything runs to its end on the cluster by itself (the exabox-login
-# alias goes through the user's Mac and drops while it sleeps); results are fetched afterwards.
+# Read tt-project/exabox/EXABOX.md first. Everything runs to its end on the cluster by itself (the one shared
+# connection to exabox-login, kept by fasth3-exabox-conn, can be down for a while); results are fetched afterwards.
 #
 #   submit.sh <local worktree> <job script> [--time MIN] [--node N] [--tree2 <worktree>] [--with FILE]...
 #             [--env K=V]... [--name S] [--purpose TEXT] [--build-time MIN] [--prewarm] [--wait-node MIN] [--repeat N]
@@ -18,7 +18,7 @@
 #       --repeat N: run the device job up to N times (at most 12) while the job script exits 75, which means "out of
 #       time, progress kept" (a cold node type fills its caches over several 10-minute jobs). Default 1.
 #   submit.sh <local worktree> --build-only [--time MIN] [--node N] [--prewarm]     sync and build, no device job
-#   submit.sh status <run>      exit 0: ended (prints the result), 1: still queued or running, 255: alias down. Read-only.
+#   submit.sh status <run>      exit 0: ended (prints the result), 1: still queued or running, 255: the shared connection is down. Read-only.
 #   submit.sh cancel <run>      stop the run: its driver (by pid) and its queued or running jobs (scancel by id)
 #   submit.sh fetch <run> [dest]   copy the run folder here (default /home/smarton/fasth3/data/exabox/<run>)
 #   submit.sh resume <run>      start the run's driver again after the login node lost it (adopts its jobs)
@@ -30,14 +30,17 @@
 # never a keep-off, held, drained, down or reserved node, one under 32/32 chips or a bh_sc36_2 node; no qos or
 # priority option (we never preempt); device job <= 30 min (default 10), build job <= 45 min, never 20.
 set -o pipefail
-ROOT=/home/smarton/fasth3/tt-metal; X=$ROOT/tt-project/exabox; H=${FH_HOST:-exabox-login}; F=/data/smarton/fasth3
-# One place for the ssh options (coordinator, 06:15 PST 11-27: the tunnel behind the alias accepted TCP but sent no
-# banner): ConnectTimeout ends a call that gets no banner, ServerAlive ends one whose session went silent (45 s).
-SSHO="-o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3"
-SSH="ssh $SSHO $H"
+ROOT=/home/smarton/fasth3/tt-metal; X=$ROOT/tt-project/exabox; H=exabox-login; F=/data/smarton/fasth3
+# One connection for every call (user msg #1120, 11-27: the login node refused new ssh connections with "Exceeded
+# MaxStartups"; the tunnel was fine): every ssh and rsync here goes over the shared master that fasth3-exabox-conn
+# keeps, and none opens its own. While it is down a call fails here at once with rc 255: never retry it in a loop
+# or by another route, wait with retry_when: $CONN up
+CONN=$ROOT/tt-project/harness/bin/fasth3-exabox-conn
+SSHO=$($CONN opts)
+SSH="$CONN ssh"
 say() { echo "[exabox] $*" >&2; }
 die() { say "$*"; exit 5; }
-up() { timeout 30 $SSH true 2>/dev/null || { say "alias $H is down (the user's Mac sleeps?): retry_when: ssh -o ConnectTimeout=10 $H true || exit 1"; exit 255; }; }
+up() { $CONN up || { say "the shared connection to $H is down ($($CONN status 2>&1)): retry_when: $CONN up"; exit 255; }; }
 run_ok() { case $1 in ''|*[!A-Za-z0-9._-]*) die "bad run name '$1'";; esac; }
 jobs_md() {
   local tmp; tmp=$(mktemp)
@@ -51,13 +54,13 @@ jobs_md() {
   rm -f $tmp
 }
 case ${1:-} in
-  nodes) $SSH "bash $F/bin/fh-submit.sh --check --mode device --node ${2:-auto}" 2>/dev/null; rc=$?; [ $rc = 0 ] || { echo "[exabox] alias $H is down or the toolkit is missing"; exit 255; }; exit 0;;
+  nodes) $SSH "bash $F/bin/fh-submit.sh --check --mode device --node ${2:-auto}" 2>/dev/null; rc=$?; [ $rc = 0 ] || { echo "[exabox] the shared connection to $H is down ($CONN status) or the toolkit is missing"; exit 255; }; exit 0;;
   status)
     run_ok "$2"; R=$F/runs/$2
     out=$($SSH "cd $R 2>/dev/null || { echo NO_RUN; exit 0; }; cat chain.state 2>/dev/null | tr '\t' ' ' | sed 's/^/chain: /'; tail -4 run.log 2>/dev/null
       for j in \$(awk -F'\t' '\$2 == \"job\" { print \$3 }' chain.state 2>/dev/null | tail -1); do squeue -h -j \$j -o 'queue: job %i %T node=%N asked=%n (%r) left=%L' 2>/dev/null | grep -vi topology; done
       cat job-*.rc 2>/dev/null; if [ -f run.rc ]; then cat run.rc; elif kill -0 \$(cat driver.pid 2>/dev/null) 2>/dev/null; then echo RUNNING; else echo DRIVER_GONE; fi" 2>/dev/null)
-    rc=$?; [ $rc = 0 ] || { echo "[exabox] run $2: alias $H is down"; exit 255; }
+    rc=$?; [ $rc = 0 ] || { echo "[exabox] run $2: the shared connection to $H is down ($CONN status)"; exit 255; }
     echo "$out"
     case $out in *NO_RUN*) echo "[exabox] no run $2 on exabox"; exit 0;; *RUN_RC=*) echo "[exabox] run $2 ended: fetch it with: $X/submit.sh fetch $2"; exit 0;;
       *DRIVER_GONE*) echo "[exabox] run $2: its driver is gone without a result: $X/submit.sh resume $2"; exit 0;; esac
