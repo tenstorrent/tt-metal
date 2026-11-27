@@ -1,0 +1,240 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Where a prefill pass of the stack goes: the stack alone in trace mode (tt/prefill_bridge.py PrefillBridge, one user
+slot), its pass timed by the number of new tokens, by the context it runs behind, by where it starts on the 32-token
+grid, and, with HY4_TTFT_MARKS=1, by stage (the capture split at the stage marks of utils/sub_device_trace.py; a
+replay that waits for the device after every segment).
+
+    HY4_TEST_TIMEOUT=2400 TT_METAL_OPERATION_TIMEOUT_SECONDS=60 pytest <this file> -x          (board only)
+
+Env: HY4_DM_LAYERS (6 | 78), HY4_TTFT_CHUNK (4096; another value builds a stack for TIMING only: its stripe is not
+decode's), HY4_TTFT_MAX_SEQ (131072), HY4_TTFT_CTX (contexts, "0,8192,32768,94208"), HY4_TTFT_NEW (new tokens,
+"32,512,1024,1600,2048,4096" cut to the chunk), HY4_TTFT_REPS (5), HY4_PDM_SHARED (layers with one copy of the experts:
+the stack runs them sliced), HY4_TTFT_MARKS (1: the stage split), HY4_PD_PREFILL (tp32).
+Lines start with HY4_TTFT.
+"""
+
+import os
+import statistics
+import time
+
+import pytest
+import torch
+from loguru import logger
+
+import ttnn
+from models.experimental.hy4_preview.fused.model.prefill_decode_model import TRACE_REGION, trace_region
+from models.experimental.hy4_preview.fused.model.program import is_mock
+from models.experimental.hy4_preview.fused.model.tests import test_decode_model as TD
+from models.experimental.hy4_preview.tt import prefill_bridge as pb
+
+CHUNK = int(os.environ.get("HY4_TTFT_CHUNK", str(pb.CHUNK)))
+MAX_SEQ = int(os.environ.get("HY4_TTFT_MAX_SEQ", "131072"))
+CTXS = [int(v) for v in os.environ.get("HY4_TTFT_CTX", "0,8192,32768,94208").split(",") if v]
+NEW = [int(v) for v in os.environ.get("HY4_TTFT_NEW", "32,512,1024,1600,2048,4096").split(",") if v]
+REPS = int(os.environ.get("HY4_TTFT_REPS", "5"))
+LAYOUT = os.environ.get("HY4_PD_PREFILL", "tp32")
+SHARED = [int(v) for v in os.environ.get("HY4_PDM_SHARED", "").split(",") if v]
+MARKS = os.environ.get("HY4_TTFT_MARKS", "0") == "1"
+
+galaxy = pytest.mark.parametrize(
+    "device_params, mesh_device",
+    [(dict(pb.device_params(), trace_region_size=TRACE_REGION), TD.MESH)],
+    indirect=True,
+    ids=["8x4"],
+)
+
+
+class Pass:
+    """One pass of the stack's trace, timed: the input's upload, the staging (the eager copies of the input and of
+    the metadata record into the trace's persistent tensors), the replay with its one wait."""
+
+    def __init__(self, bridge, chunk):
+        self.rt, self.kv, self.mesh, self.chunk = bridge.runtime, bridge.kv_caches, bridge.mesh_device, chunk
+        self.sp = self.rt.config.sp_factor
+        self.controller = self.rt._controller
+
+    def __call__(self, ids, start, end, by_segment=False):
+        from models.demos.deepseek_v3_d_p.tt.runners.input_prep import prepare_prefill_input_tensor
+
+        assert start % 32 == 0 and 0 < end - start <= self.chunk, (start, end)
+        padded = [int(v) for v in ids[start:end]] + [0] * (self.chunk - (end - start))
+        t0 = time.perf_counter()
+        tt_in = prepare_prefill_input_tensor(padded, self.mesh, self.sp, False, pb.MESH, 0, chunk_start=start)
+        ttnn.synchronize_device(self.mesh)
+        t1 = time.perf_counter()
+        md = self.rt._meta_words_dev((0, start, end))
+        seen = {}
+        replay = self.controller.replay
+
+        def timed(variant=None):
+            ttnn.synchronize_device(self.mesh)
+            seen["t"] = time.perf_counter()
+            seen["segments"] = self.segments() if by_segment else replay(variant)
+            seen["end"] = time.perf_counter()
+
+        self.controller.replay = timed
+        try:
+            self.rt.prefill_chunk(tt_in, self.kv, slot_id=0, actual_start=start, actual_end=end, metadata_msg=md)
+            ttnn.synchronize_device(self.mesh)
+        finally:
+            self.controller.replay = replay
+        t2 = time.perf_counter()
+        ttnn.deallocate(md)
+        return {
+            "upload": t1 - t0,
+            "stage": seen["t"] - t1,
+            "replay": seen["end"] - seen["t"],
+            "pass": t2 - t1,
+            "segments": seen["segments"] if by_segment else None,
+        }
+
+    def segments(self):
+        """The replay with a wait for the device after every step: [(what ended the segment, label, seconds of the
+        segment, seconds of the host's step behind it)]."""
+        c, out = self.controller, []
+        t = time.perf_counter()
+        pending = None
+        for kind, payload in c._program:
+            if kind == c._TRACE:
+                ttnn.execute_trace(self.mesh, payload, cq_id=c.cq_id, blocking=False)
+                ttnn.synchronize_device(self.mesh)
+                now = time.perf_counter()
+                pending, t = now - t, now
+                continue
+            if kind == c._LOAD:
+                self.mesh.load_sub_device_manager(payload)
+            elif kind == c._CLEAR:
+                self.mesh.clear_loaded_sub_device_manager()
+            else:
+                assert kind == c._MARK, kind
+            now = time.perf_counter()
+            out.append((kind, payload if kind == c._MARK else None, pending, now - t))
+            pending, t = None, now
+        if pending is not None:
+            out.append(("end", None, pending, 0.0))
+        return out
+
+
+def ms(values):
+    return f"{1e3 * min(values):.1f} / {1e3 * statistics.median(values):.1f}"
+
+
+def stage_table(segments, layers):
+    """Segments by stage: a segment is named by the mark (or the sub-device switch) that ends it. Returns the lines."""
+    by, per_layer, layer, host = {}, {}, 0, {"load": 0.0, "clear": 0.0}
+    for kind, label, seconds, host_s in segments:
+        if kind == "mark":
+            name = label[0]
+        else:
+            name = {"load": "moe_to_dispatch", "clear": "dispatch", "end": "last_layer_kv_only"}[kind]
+            if kind in host:
+                host[kind] += host_s
+        by.setdefault(name, []).append(seconds)
+        per_layer[layer] = per_layer.get(layer, 0.0) + seconds
+        if name == "ffn_out":  # (a layer's last segment)
+            layer += 1
+    total = sum(sum(v) for v in by.values())
+    lines = [f"stages, a wait behind every segment: {len(segments)} segments, {1e3 * total:.1f} ms in all"]
+    for name, v in sorted(by.items(), key=lambda kv: -sum(kv[1])):
+        lines.append(
+            f"  {name:20s} {len(v):3d} x  sum {1e3 * sum(v):8.1f} ms ({100 * sum(v) / total:4.1f} %)  median {1e3 * statistics.median(v):6.2f} "
+            f"min {1e3 * min(v):6.2f} max {1e3 * max(v):6.2f}"
+        )
+    lines.append(f"  host: sub-device load {1e3 * host['load']:.1f} ms, clear {1e3 * host['clear']:.1f} ms in all")
+    lines.append("  per layer, ms: " + " ".join(f"{k}:{1e3 * v:.1f}" for k, v in sorted(per_layer.items())))
+    return lines
+
+
+@galaxy
+@pytest.mark.timeout(0)
+def test_prefill_pass_time(mesh_device):
+    if is_mock():
+        pytest.skip("the prefill stack does not run on the mock")
+    mesh, n = mesh_device, TD.LAYERS
+    label = (
+        f"prefill pass [{n} layers, {LAYOUT}, chunk {CHUNK}, {MAX_SEQ} positions, shared {SHARED or 'none'}"
+        f"{', stage marks' if MARKS else ''}]"
+    )
+    ids3000 = [int(t) for t in TD.golden_of(3000)["input_ids"]]
+    top = max(CTXS)
+    assert top % CHUNK == 0 and top + CHUNK <= MAX_SEQ, (top, CHUNK, MAX_SEQ)
+    ids = (ids3000 * ((top + 2 * CHUNK) // len(ids3000) + 1))[: top + 2 * CHUNK]
+    shared = None
+    d0 = pb.dram(mesh)
+    if SHARED:
+        from models.experimental.hy4_preview.fused.moe.shared import SharedLayers
+
+        shared = SharedLayers(mesh, SHARED)
+        shared.register()
+    bridge = pb.PrefillBridge(
+        mesh, num_layers=n, num_users=1, max_seq_len=MAX_SEQ, use_trace=True, layout=LAYOUT, chunk=CHUNK
+    )
+    try:
+        t0 = time.perf_counter()
+        bridge.build()
+        d1 = pb.dram(mesh)
+        bridge.runtime.capture_trace(bridge.kv_caches)
+        ttnn.synchronize_device(mesh)
+        d2 = pb.dram(mesh)
+        c = bridge.runtime._controller
+        kinds = {}
+        for kind, _ in c._program:
+            kinds[kind] = kinds.get(kind, 0) + 1
+        caches = sum(
+            int(torch.tensor(list(t.shape)).prod()) for t in (bridge.kv_caches.kvpe.storage, bridge.kv_caches.index)
+        )
+        logger.info(
+            f"HY4_TTFT {label}: built and captured in {time.perf_counter() - t0:.0f} s; DRAM a chip GB: before "
+            f"{d0['allocated_gb']:.3f}, built {d1['allocated_gb']:.3f}, captured {d2['allocated_gb']:.3f}; the two caches "
+            f"{caches} values a chip; trace region {trace_region(mesh)}; the capture's program {kinds}"
+        )
+        run = Pass(bridge, CHUNK)
+        # the context: [0, top) by full passes; each pass's time by where it starts
+        fill = []
+        for start in range(0, top, CHUNK):
+            fill.append((start, run(ids, start, start + CHUNK)))
+        if fill:
+            picks = sorted({0, len(fill) // 4, len(fill) // 2, 3 * len(fill) // 4, len(fill) - 1})
+            logger.info(
+                f"HY4_TTFT {label} FILL of [0, {top}) by {len(fill)} full passes, replay ms by start: "
+                + ", ".join(f"{fill[i][0]}: {1e3 * fill[i][1]['replay']:.1f}" for i in picks)
+                + f"; first pass {1e3 * fill[0][1]['pass']:.1f} ms"
+            )
+        # by new tokens and by context
+        for ctx in CTXS:
+            for new in [v for v in NEW if v <= CHUNK]:
+                got = [run(ids, ctx, ctx + new) for _ in range(REPS)]
+                logger.info(
+                    f"HY4_TTFT {label} CTX {ctx} NEW {new}: pass min / median ms {ms([g['pass'] for g in got])} "
+                    f"(replay {ms([g['replay'] for g in got])}, staging {ms([g['stage'] for g in got])}, the input's "
+                    f"upload {ms([g['upload'] for g in got])})"
+                )
+        # off the chunk grid: the same tokens from a start on the 32-token grid inside a chunk
+        for off in (1024, 1600, 2048, 3072):
+            if off >= CHUNK or top < CHUNK:
+                continue
+            start = top - CHUNK + off  # (rows [top - CHUNK, top) are there: the pass rewrites [start, start + new))
+            for new in (1024, CHUNK):
+                if start + new > top + CHUNK or new > CHUNK:
+                    continue
+                got = [run(ids, start, start + new) for _ in range(REPS)]
+                logger.info(
+                    f"HY4_TTFT {label} OFF-GRID start {start} (= {top - CHUNK} + {off}) NEW {new}: pass min / median ms "
+                    f"{ms([g['pass'] for g in got])} (replay {ms([g['replay'] for g in got])})"
+                )
+        if MARKS:
+            for new in sorted({min(1600, CHUNK), CHUNK}):
+                best = None
+                for _ in range(3):
+                    got = run(ids, top, top + new, by_segment=True)
+                    if best is None or got["replay"] < best["replay"]:
+                        best = got
+                for line in stage_table(best["segments"], n):
+                    logger.info(f"HY4_TTFT {label} CTX {top} NEW {new} {line}")
+        logger.info(f"HY4_TTFT {label} done; DRAM a chip {pb.dram(mesh)}; trace region {trace_region(mesh)}")
+    finally:
+        bridge.close()
+        if shared is not None:
+            shared.close()

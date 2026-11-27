@@ -351,6 +351,9 @@ class PrefillBridge:
     still declares one blocker there, the vocab-sharded embedding (#65892); it is about where the embedding table
     lives (the stack shards it over the hidden meanwhile), not about whether the trunk runs, and is cleared for this
     process the way the stack's own tests clear it.
+    ``chunk``: the stack's chunk in tokens. Only CHUNK (4,096) writes the 128-token stripe decode addresses (the
+    stack's block is chunk / 32 on this mesh); any other value builds a stack whose caches decode cannot read: for
+    timing a pass of another chunk length only (``stripe`` is then None).
     """
 
     mesh_device: object
@@ -363,6 +366,7 @@ class PrefillBridge:
     expert_dtype: object = None
     use_trace: bool = False
     layout: str | None = None
+    chunk: int = CHUNK
     seconds: dict = field(default_factory=dict)
 
     def __post_init__(self):
@@ -415,7 +419,7 @@ class PrefillBridge:
             is_first_rank=True,
             is_last_rank=True,
             max_seq_len=self.max_seq_len,
-            chunk_size=CHUNK,
+            chunk_size=self.chunk,
             num_users=self.num_users,
             capacity_factor=8,
             num_links=2,
@@ -456,6 +460,9 @@ class PrefillBridge:
         self.runtime.compile(self.kv_caches)
         ttnn.synchronize_device(self.mesh_device)
         self.seconds["compile"] = time.perf_counter() - t0
+        if self.chunk != CHUNK:  # (a stack for timing only: its stripe is not the one decode reads)
+            self.stripe = None
+            return self
         self.stripe = self.runtime.kv_stripe
         self.rows_per_chip = self.stripe.rows_per_chip(self.max_seq_len)
         layout = BlockCyclicLayout()
