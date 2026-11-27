@@ -98,11 +98,10 @@
 #define GM_LINE_STAGE_CB 0
 #endif
 // ... and the rounds ahead over which an injector spreads its turn's reads (host R1A_LINE_WINDOW).
-#ifndef GM_LINE_WINDOW
-#define GM_LINE_WINDOW 2
-#endif
-#ifndef GM_LINE_STARTUP
-#define GM_LINE_STARTUP 1
+// Single source: the host knobs R1A_LINE_WINDOW / R1A_LINE_STARTUP_SHARE, passed to every reader and writer (the
+// stream is instantiated, inactive, on every regime).
+#if !defined(GM_LINE_WINDOW) || !defined(GM_LINE_STARTUP)
+#error "GM_LINE_WINDOW / GM_LINE_STARTUP must come from the host (R1A_LINE_WINDOW / R1A_LINE_STARTUP_SHARE)"
 #endif
 
 namespace {

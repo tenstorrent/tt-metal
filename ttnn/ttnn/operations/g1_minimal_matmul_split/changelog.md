@@ -1639,3 +1639,37 @@ None. The B delivery uses `dataflow_kernel_lib` `McastArgs` faces (one-shot fixe
   by per-core B re-reads (R1e needs B resident, 786 KB). What has to change: a write-rate-aware term for this
   write-bound shape (25 MB out vs 17 MB A) and an R1e variant that streams B in K-blocks instead of holding it
   resident. Not attempted in this phase.
+
+## g1_minimal_matmul_split Phase 0 — Verification
+- **Date**: 2026-11-27
+- **What was done**: Verifier pass on the Phase 0 implementation (code review, golden suite + `eval.verify_supported`,
+  precision baseline, refinement queue in `op_requirements.md`, report in `verification_report.md`).
+- **SUPPORTED at Phase 0**: dtype=[bfloat16, bfloat8_b, float32], weight_dtype=[bfloat16, bfloat8_b], layout=[TILE],
+  fp32_dest_acc_en=[True, False], bias=[False, True], activation=[none, swiglu], alignment=[tile_aligned,
+  m_non_aligned], chunks=[single, split], chunk_tiles=[even, odd]; EXCLUSIONS fp32 operand × 16-bit DEST
+  (permanent), bias × swiglu (Phase 0 only).
+- **Accuracy achieved**: worst case of each setting, measured on 4 shapes × 5 configs with
+  `test_g1_minimal_matmul_split_precision_baseline.py`:
+
+  | Setting | PCC | max_abs_err | rel-RMS | ULP p99 |
+  |---|---|---|---|---|
+  | HiFi4, fp32 DEST, bf16 | 0.9999985 | ≤ 0.016 | 0.0017 | 4 |
+  | HiFi2 (model config) | 0.999994 | — | 0.0046 | — |
+  | 16-bit DEST, bfp8 B, K = 4096 | 0.99992 | — | 0.016 | — |
+  | fp32 A → bf16, HiFi2 | — | — | 0.0071 | — |
+  | swiglu | — | — | 0.0019 | — |
+
+  The got/true ratio spread is broad in every config, so no scale bug. 16-bit DEST carries a +0.4 … +1.1 %
+  rounding bias; stock `ttnn.matmul` shows +0.3 %.
+- **Golden suite at Phase 0** (`verifier_report.json`): 256 supported_pass, 710 xfail_expected, 72 invalid_skipped,
+  0 supported_fail, 0 xpass_drift, 0 xfail_wrong_mode. All 5 LOOSE_CASES and 9 FEATURE_CASES pass.
+- **Issues encountered (fixed by the verifier)**:
+  - **DRY: host knob values restated in the kernels.** The kernels carried their own defaults:
+    - `TAIL_NC_PCT` 50 in `tail_split.hpp`, already drifted from the host's 36;
+    - `GM_LINE_WINDOW` / `GM_LINE_STARTUP` in the reader and writer.
+    - Now the host is the only source: it passes the line-stream knobs to every DM kernel, and the kernels `#error`
+      without them. No behaviour change: LOOSE_CASES within noise.
+  - **l1_ledger.md** brought back in line with the code: the R1e `cb_weight_tiles` size and the `cb_output_tiles`
+    write batch.
+- **Tests added**: `test_g1_minimal_matmul_split_precision_baseline.py`. The acceptance file
+  (`test_g1_minimal_matmul_split.py`) and the regimes file are unchanged; 84 + 19 tests pass.

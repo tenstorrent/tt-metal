@@ -1691,6 +1691,11 @@ def create_program_descriptor(a, b, out, compute_config, epilogue="none", row=No
         config=compute_config,
     )
     descriptor = ttnn.ProgramDescriptor(kernels=[], semaphores=[], cbs=cbs)
+    # The line-stream pacing knobs reach every reader / writer (the stream is instantiated, inactive, on every regime):
+    # the host constants are their only source (the kernels #error without them).
+    line_defs = [("GM_LINE_WINDOW", str(R1A_LINE_WINDOW)), ("GM_LINE_STARTUP", str(R1A_LINE_STARTUP_SHARE))]
+    for k in (*readers, writer):
+        k.defines = list(k.defines) + line_defs
     if split:
         _attach_split_lines(descriptor, readers, writer, grid, core_ranges, device)
         for k in readers:
@@ -1698,14 +1703,8 @@ def create_program_descriptor(a, b, out, compute_config, epilogue="none", row=No
                 ("GM_R1A_SPLIT", "1"),
                 ("GM_R1A_DEPTH", str(blk.depth_weight)),
                 ("GM_LINE_STAGE_CB", str(CB_WEIGHT_STAGE)),
-                ("GM_LINE_WINDOW", str(R1A_LINE_WINDOW)),
-                ("GM_LINE_STARTUP", str(R1A_LINE_STARTUP_SHARE)),
             ]
-        writer.defines = list(writer.defines) + [
-            ("GM_LINE_STAGE_CB", str(CB_ACT_STAGE)),
-            ("GM_LINE_WINDOW", str(R1A_LINE_WINDOW)),
-            ("GM_LINE_STARTUP", str(R1A_LINE_STARTUP_SHARE)),
-        ]
+        writer.defines = list(writer.defines) + [("GM_LINE_STAGE_CB", str(CB_ACT_STAGE))]
     elif b_mcast:
         _attach_r1_b_mcast(descriptor, readers, device)
     else:

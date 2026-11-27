@@ -24,8 +24,13 @@
 #ifndef TAIL_SPLIT_MODE
 #define TAIL_SPLIT_MODE 0
 #endif
+// The reader's share of every tail row, in percent: the host knob TAIL_NC_PCT (program descriptor) is its only
+// source and always arrives with TAIL_SPLIT_MODE. Inactive (mode 0): unused.
+#if TAIL_SPLIT_MODE && !defined(TAIL_NC_PCT)
+#error "TAIL_NC_PCT must come from the host (program descriptor TAIL_NC_PCT) whenever TAIL_SPLIT_MODE is set"
+#endif
 #ifndef TAIL_NC_PCT
-#define TAIL_NC_PCT 50
+#define TAIL_NC_PCT 0
 #endif
 // GM_TAIL_POLICY (Perf 1 of tournament 2, host TAIL_POLICY): the host's per-core tail policy for the bank-local
 // split with a DRAM output -- the reader's tile count of every tail row, instead of TAIL_NC_PCT -- arrives as one
