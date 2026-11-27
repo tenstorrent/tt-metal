@@ -1161,7 +1161,7 @@ bool MeshDeviceImpl::close_impl(MeshDevice* pimpl_wrapper) {
     // final buffer; the push kernel, receiver thread, and callbacks must still be alive.
     if (is_initialized()) {
         if (metal_env().get_cluster().get_target_device_type() != tt::TargetDevice::Mock &&
-            metal_context().chip_access() == ChipAccess::Live) {
+            metal_env().get_cluster().chip_io_enabled()) {
             ReadMeshDeviceProfilerResults(*pimpl_wrapper, ProfilerReadState::LAST_FD_READ);
         }
 
@@ -1940,7 +1940,12 @@ bool MeshDeviceImpl::initialize_impl(
 }
 
 void MeshDeviceImpl::init_realtime_profiler_socket(const std::shared_ptr<MeshDevice>& mesh_device) {
-    if (realtime_profiler_ || metal_context().chip_access() == ChipAccess::None) {
+    if (realtime_profiler_) {
+        return;
+    }
+    if (metal_context().chip_access() == ChipAccess::None) {
+        // No socket and no launch on a device without chip access: the profiler's kernel builds are queued.
+        RealtimeProfilerManager::queue_kernel_builds(*mesh_device);
         return;
     }
     realtime_profiler_ = std::make_unique<RealtimeProfilerManager>(mesh_device);
