@@ -11,7 +11,6 @@ WD=$(get WORKDIR); ENV=$(get ENV); TO=$(get TIMEOUT); CMD=$(get CMD); NEEDS=$(ge
 # run789.sh ends every job itself before 600 s; the driver resumes from results.jsonl after a preempt.
 [ "$TO" -le 600 ] || { echo "TIMEOUT $TO over 600"; exit 2; }
 [ -e $P/state/user-backup-done ] || { echo "device work stopped (user #360): no state/user-backup-done"; exit 75; }
-[ ! -e /home/smarton/sulphur/ltx-server/tt-project/state/holds/msg5492-stream-proof ] || { echo "blx04: users first while the sulphur stream proof runs (messages 1042, 1057): no new FastH3 job while the sulphur hold file msg5492-stream-proof exists"; exit 75; }
 [ "${TTP_NO_DEVICE:-0}" != 1 ] || { echo "TTP_NO_DEVICE=1: this task holds no device"; exit 75; }
 $R/bin/fasth3-box-health blx04
 ttp occupancy blx04 --step test >/dev/null || { echo "blx04 held by a live stream"; exit 75; }

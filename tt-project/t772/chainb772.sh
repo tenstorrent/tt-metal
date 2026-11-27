@@ -1,7 +1,7 @@
 #!/bin/bash
 # t772 batched chain on blx04: one broker job at a time for each line of a plan file (runb772.sh: one model load,
 # every arm that fits), resubmitted while arms are left and the last job added gens, at most <tries> jobs per line.
-# Before its first submit it waits (reading only) until the sulphur stream-proof hold file (msg5492-stream-proof) is gone (message 1057)
+# Before its first submit it waits (reading only) until blx04's broker is healthy (users and FastH3 share blx04, message 1064)
 # and fasth3-box-health blx04 passes: users' H3 goes first (message 1042). Relaunch unchanged after a reboot:
 # chainlib adopts jobs already submitted. A device fault stops it (no retry); a failed line is counted.
 # Usage: chainb772.sh <plan>    plan lines: <key> <cells> <tries> [tasks] [seeds]
@@ -28,7 +28,7 @@ left() {  # <cells> <mark>
 }
 gens() { local cell model frames arms n=0 f; for cell in ${1//,/ }; do IFS=: read -r model frames arms <<<"$cell"
   for f in $R/out/${model}_f$frames/*/results.jsonl; do [ -f "$f" ] && n=$((n + $(wc -l < "$f"))); done; done; echo $n; }
-n=0; until [ ! -e /home/smarton/sulphur/ltx-server/tt-project/state/holds/msg5492-stream-proof ] && $P/harness/bin/fasth3-box-health blx04 > /dev/null 2>&1; do
+n=0; until $P/harness/bin/fasth3-box-health blx04 > /dev/null 2>&1; do
   n=$((n + 1)); [ $n -le 240 ] || { echo "blx04 still held or not healthy after 8 h: nothing submitted" >> $D/$N.results; FAIL=11; exit 0; }
   sleep 120; done
 while read -r key cells tries tasks seeds; do
