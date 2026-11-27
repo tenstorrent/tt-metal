@@ -38,7 +38,13 @@ logits, which its host sampler samples, as soon as one row wants anything else (
 logprobs, structured output, logit bias ...). A temperature is therefore honoured, not ignored, at the price of one
 logits read per pass. A model without ``supports_logits`` serves greedy requests only and fails loudly on the others.
 
-Nothing here imports ttnn or vllm; the plugin's objects are used through the attributes its documentation names.
+Nothing here imports vllm; the plugin's objects are used through the attributes its documentation names. ttnn is
+touched in one place: ``mesh_fabric`` asks the device tree for the mesh's fabric configuration, and gives None where
+there is no ttnn (host tests).
+
+Run under ``vllm serve``: ``serve_vllm.sh`` with HY4_VLLM_CLASS=decode (2026-11-26, vLLM 0.33: one chat completion on
+the mock mesh and on the board at 6 layers; the golden's 31-token prompt gives the tokens of the model's own free
+run). The class on the real engine (the prefill stack, the pool) is ``generator_vllm_engine.py``.
 """
 
 from __future__ import annotations
@@ -55,6 +61,24 @@ MODEL_ENV, MODEL_ARGS_ENV = "HY4_VLLM_MODEL", "HY4_VLLM_MODEL_ARGS"
 # keywords of the plugin's calls that carry nothing this model reads (KV addressing is the model's own; a penalty
 # history is only sent for device penalties, which are not declared)
 _IGNORED = {"page_tables_per_layer", "prompt_tokens", "output_tokens", "finishing_slots", "rope_deltas_all_users"}
+
+
+def mesh_fabric():
+    """``model_capabilities["fabric_config"]``: the keyword arguments of ``ttnn.set_fabric_config`` for the mesh the
+    Hy4 device models are built on (decode_model.mesh_requirements; what DecodeModel.open and PrefillDecodeModel.open
+    set themselves): the 2D torus, relaxed init, the prefill stack's packet payload. The plugin's worker sets them
+    before it opens the mesh. None where ttnn or the model tree is not importable (host tests, the plugin's stub)."""
+    try:
+        from models.experimental.hy4_preview.tt import prefill_bridge as pb
+
+        params = pb.device_params()
+        return {
+            "config": params["fabric_config"],
+            "reliability_mode": params["reliability_mode"],
+            "router_config": params["fabric_router_config"],
+        }
+    except Exception:  # no ttnn, a stub, no device tree: a class that is only driven on the host
+        return None
 
 
 def _ints(values, n=None) -> list:
@@ -77,6 +101,7 @@ class HYV4ForCausalLM:
         "supports_device_grammar": False,
         "supports_async_decode": False,  # every decode carries the host's tokens and positions
         "output_tokens_per_step": 1,
+        "fabric_config": mesh_fabric(),  # (None: the plugin's hardware default)
     }
     # docs/DECODE_RELOAD_CONTRACT.md: the four reload commands, not the old ``reset_batch``.
     decode_input_update_contract = 1
@@ -152,10 +177,13 @@ class HYV4ForCausalLM:
         self._pos = [None] * self.rows
 
     def release_persistent_capture(self):
-        """TTModelRunner.shutdown, while the mesh is open: the model's trace, when it holds one."""
+        """TTModelRunner.shutdown, while the mesh is open: the model's trace, when it holds one, and whatever else
+        the model put on ttnn (a device model's ``close`` leaves a mesh it did not open to its owner)."""
         release = getattr(self.model, "release_trace", None)
         if callable(release):
             release()
+        if getattr(self.model, "_opened", None) is False:  # a device model on the plugin's mesh
+            self.model.close()
 
     # ---- request state (front-packed execution; the lane path calls none of these) -------------------------------
     def release_request(self, slot):

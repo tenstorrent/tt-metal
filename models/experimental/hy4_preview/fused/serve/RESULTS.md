@@ -1206,3 +1206,364 @@ rows, prefill 993 ms, draft 5.2 ms, steps 9.3 ms, the measured acceptance, 325 f
 - `fused/model/ends_fused.py`: the token table and the embedding table held once (13.1).
 - The layout rule: `policy.deal_rows` has one draft cost; a cost for a block's third row (the steps) is in the
   emulation (`step_pass_s`) and not in the rule.
+
+
+## 14. Round six (2026-11-26): the range form and every row's chain, like for like with round five
+
+### 14.1 What changed in the engine
+- The trunk's draft form taken as it is (869325b1763): `PoolDraftModel`, the fill's table and its per-pass write,
+  the `_load_mtp` override are gone; the model is `DecodeModel(mtp=True)` with `set_draft_input(block, steps)` (the
+  range form, the chain every live row runs); `PrefillDecodeModel.decode_blocks` hands `Block.start` to
+  `dm.set_draft_starts` (a page of 64 B a chip, written when a row is bound to another request).
+- The emulation and the layout rule in the device's form (`config.py`, `engine.py`, `scheduler.py`,
+  `sim_blocks.py`): the draft tail is in EVERY pass of a model with drafts (`draft_always`: no row and no block
+  pays for it in the rule); any anchor hands on what the next block can use (`chain_whole` False); a third and a
+  fourth row cost what rows cost (`step_pass_s` 0); the default acceptance is `prefilled` (the host control behind
+  a prefilled prompt: 0.79 / 1.27 / 1.53), and the rule's gains are the configured histogram's.
+- Mock (g50e_r6_blocks_mock) and the board at 6 layers (g50e_r6_blocks_L6, 18:39): 18 of 18 requests equal token
+  for token with and without blocks; the decode call 8.06 ms with blocks (11.42 in 13.2), 4.79 without; blocks
+  of 3 and 4 rows 181 of 555 (13 in 13.2).
+
+### 14.2 78 layers through the server (log g50e_serve_r6; one server life 18:43 to 19:46; built in 815 s)
+The configuration of 13.3 (56 shared layers, default range, pool 325 frames, ratio 1:4, rule short, `draft_steps=2`).
+The 66,530-token prompt and its second turn right. The text with blocks against the same requests without: 9 of 9
+rounds equal. Tokens a pass and conversation / the pass on the host (13.3's in brackets):
+
+| conversations | one row | blocks of 2 | blocks up to 4 |
+|---|---|---|---|
+| 2 | 1.000 / 31.6 ms | 1.778 / 34.4 ms (37.6) | 2.388 / 37.2 ms (2.302 / 48.2) |
+| 3 | 1.000 / 32.2 ms | 1.791 / 36.0 ms (39.0) | 2.115 / 37.2 ms (2.051 / 48.8) |
+| 4 | 1.000 / 32.9 ms | 1.773 / 36.9 ms (40.2) | 1.823 / 37.7 ms (1.798 / 42.8) |
+
+### 14.3 The runs of record: AgentX ci, 8 users, the store cleared before each (M)
+**Per user avg / p50 / p90; 50 required.**
+
+| | round six | round five (13.4) |
+|---|---|---|
+| blocks of 2 (`g50e_r6_b2`, 18:58 to 19:22) | **29.91 / 29.90 / 42.22** | 29.00 / 31.20 / 40.02 |
+| blocks up to 4 (`g50e_r6_b4`, 19:22 to 19:46) | **34.90 / 31.63 / 57.74** | 27.48 / 26.06 / 40.25 |
+
+| | blocks of 2 | blocks up to 4 | round five: of 2; up to 4 |
+|---|---|---|---|
+| requests, failed; total tokens/s | 120, 0; 79.8 | 120, 0; 79.8 | 115, 0; 68.2 and 109, 0; 60.9 |
+| TTFT avg / p50 / p90 | 2.66 / 1.96 / 4.50 s | 2.64 / 1.87 / 4.82 s | 2.57 / 1.51 / 5.12; 2.66 / 1.56 / 4.79 |
+| requests of 1,000 tokens and more; under 200 | 25.3 (13); 31.9 (64) | 26.6 (13); 38.2 (64) | 23.0; 31.0 and 25.3; 30.2 |
+| tokens a pass and conversation | 1.326 | **1.457** | 1.324; 1.360 |
+| blocks by rows | 1: 40,904; 2: 25,674 | 1: 45,210; 2: 6,453; 3: 4,590; 4: 10,101 | 3 and 4 rows: 13 % (here 22 %) |
+| draft 1 accepted | 21,676 of 25,674: 0.844 | 17,210 of 21,144: **0.814** | 0.825; 0.819 |
+| draft 2 accepted, given 1 | | 9,036 of 12,211: **0.740** | 0.726 |
+| draft 3 accepted, given 2 | | 4,091 of 6,728: **0.608** | 0.687 (behind whole blocks only) |
+| IN THE PROFILING PHASE (`analyze_run.py`): | | | |
+| the decode pass on the host; rows a pass | 38.10 ms; 4.93 | **39.04 ms; 6.15** | 41.69 ms; 4.94 and 49.45 ms; 5.79 |
+| decode passes; their share of the wall | 18,265; 76.4 % | 18,075; 76.6 % | 17,230; 78.0 % and 14,505; 78.7 % |
+| prefill passes; a pass; share of the wall | 207; 960 ms; **21.8 %** | 208; 959 ms; **21.7 %** | 205; 960 ms; 21.4 % and 195; 959 ms; 20.5 % |
+| evictions; store at the end | 0; 2.51 of 2.66 M | 0; 2.51 of 2.66 M | 0; 2.53 of 2.66 M |
+
+(The prefill pass is 960 ms in the profiling phase and 992 ms over the whole client run: the warm-up's passes are
+the long contexts'.) The device closed cleanly at 19:46.
+- Blocks up to 4 gained 7.4 per user on round five (the pass with drafts 39.0 ms instead of 49.5, blocks of 3 and
+  4 rows 22 % of the blocks instead of 13 %); blocks of 2 gained 0.9 (the pass 38.1 instead of 41.7 ms; two runs
+  of one configuration differ by about 1).
+- Acceptance on AgentX's text by depth, the chain every row runs: 0.814 / 0.740 / 0.608 (A_1 / A_2 / A_3 0.81 /
+  1.42 / 1.78), above the host control behind a prefilled prompt (0.79 / 1.27 / 1.53).
+- 68 % of the blocks are one row: a request's first pass, the requests the rule gives no second row (the long
+  ones while short ones decode), and passes with more than four conversations.
+
+### 14.4 What is between this run and 50 (S; `goal50/engine/r6/distance.py`, `distance.txt`)
+The simulator calibrated on the run: the pass 37.8 ms at 3.55 rows (39.04 at the run's 6.15), the prefill pass 959
+ms, the measured acceptance by depth, 325 frames, rule short. It gives 37.9 / 33.8 / 69.0 where the client measured
+34.90 / 31.63 / 57.74 (blocks of 2: 30.5 against 29.91): **every line below is the simulator's and reads 8 % high.**
+
+| | per user avg / p50 / p90 (S) | avg x 0.92 |
+|---|---|---|
+| the run as measured | 37.9 / 33.8 / 69.0 | 34.9 |
+| ONE lever: the prefill pass 905 ms (45 shared layers again, once the two token tables are sharded) | 38.6 / 34.5 / 68.6 | 35.5 |
+| the MTP layer with the prompt's entries (0.87 / 1.61 / 2.20: the prefill stack running it) | 40.6 / 37.7 / 79.4 | 37.4 |
+| 16-row passes (the MLP rows measured, the attention half as assumed in 12.3) | 42.0 / 43.8 / 62.7 | 38.6 |
+| the prefill pass 0.7 / 0.5 / 0.25 s | 39.7 / 40.6 / 43.5 (avg) | 36.5 / 37.4 / 40.0 |
+| the decode pass 30 ms (at 3.55 rows) | 48.1 / 42.4 / 85.5 | 44.3 |
+| the decode pass 25 ms | 56.3 / 51.1 / 100.0 | **51.8** |
+| the decode pass 20 ms | 64.4 / 54.6 / 127.9 | **59.2** |
+| TOGETHER: prompt entries + prefill 905 ms | 42.2 / 43.0 / 81.0 | 38.8 |
+| prompt entries + prefill 905 ms + 16 rows | 48.2 / 48.9 / 73.9 | 44.3 |
+| the pass 30 ms + prefill 905 ms (8 rows, the measured acceptance) | 49.6 / 48.0 / 86.9 | 45.6 |
+| the pass 30 ms + prefill 905 ms + prompt entries, 8 rows | 50.8 / 45.8 / 96.3 | 46.7 |
+| the pass 30 ms + prefill 905 ms + prompt entries, 16 rows | 56.9 / 56.2 / 91.0 | **52.3** |
+| the pass 30 ms + prefill 0.5 s (8 rows, the measured acceptance) | 53.7 / 52.7 / 85.2 | 49.4 |
+| the pass 30 ms + prefill 0.5 s + prompt entries, 8 rows; 16 rows | 59.2; 62.1 (avg) | **54.5; 57.1** |
+| the pass 25 ms + prefill 905 ms (8 rows, the measured acceptance) | 58.5 / 55.9 / 105.4 | **53.8** |
+
+Reading: the decode pass is the lever (7.8 ms off it are worth 9 per user; the prefill pass's 54 ms are worth
+0.6, the prompt's entries 2.5, 16-row passes 3.7). 50 is a 25 ms pass alone, or a 30 ms pass with 16-row passes
+and the prompt's entries, or a 30 ms pass with the prefill pass at 0.5 s and the prompt's entries.
+
+### 14.5 The longer kernel config ring and the serving form (mock; `tests/test_serving_ring.py`)
+The serving pass (tables, the MTP layer, the fill and two draft steps: L1 tensors 592,000 B a core against the
+plain model's 574,656) does NOT fit a ring 16,384 B longer: the first program's static buffers end 7,616 B above
+the lowest L1 tensor (log g50e_r6_sring_mock). With 8,192 B more it fits by 576 B and gains nothing: the replay of
+the 78-layer serving trace (323 launches, 24 of them the draft tail) records a stall on the program directly
+before at 64 launches with the default ring (9 of them in the tail), 88 with 8,192 B more, 1 with 16,384 B more (0
+to 4 over 40 draws of the sizes). With `HY4_MLP_ROLE_BUFFERS=1` (the MoE's large buffers per role) every program
+fits the 16,384 B and the engine's own mock passes (g50e_r6_sring_mock_role, g50e_r6_blocks_mock_ring: the copies,
+the restore, 18 of 18 requests equal). `PrefillDecodeModel.open` and the test's fixture open the mesh with
+`program.worker_l1_size()`.
+
+### 14.6 The slow fifth of the run with blocks up to 4 (`goal50/engine/r6/tail.py` on the server's records; `policies.py`, S)
+`g50e_r6_b4`, the 120 requests of the profiling phase by fifths of the client's per-user figure (p5 8.9, p10 16.9,
+p25 21.9, p50 32.1, p75 48.8, p90 57.8); a request's stall = its decode period less its passes x the decode pass:
+the time its rows stood while the device ran prefill passes (and tables, copies).
+
+| fifth | per user (range) | output tokens, median | tokens a pass | decode period, median | stall, share of the period | prefill passes met |
+|---|---|---|---|---|---|---|
+| 1 | 14.6 (5.8 .. 20.9) | 274 | 1.29 | 22.1 s | **39.8 %** | 21.0 |
+| 2 | 23.8 (21.2 .. 26.1) | 330 | 1.24 | 14.7 s | 29.5 % | 11.3 |
+| 3 | 32.5 (26.3 .. 39.5) | 405 | 1.63 | 13.2 s | 20.7 % | 2.8 |
+| 4 | 45.3 (39.9 .. 49.8) | 128 | 2.03 | 3.1 s | 16.2 % | 1.0 |
+| 5 | 58.3 (50.2 .. 85.7) | 132 | 2.31 | 2.3 s | none | 0 |
+
+Both guesses hold, and for the same requests: the slow two fifths decode for 15 to 22 s, so they meet 11 to 21
+prefill passes of 0.96 s each (ratio 1:4: while a prompt is being prefilled a decoding row gets 4 passes in 1.12 s),
+AND they are the requests the short rule gives no spare row (1.24 to 1.29 tokens a pass; 16 of the slowest 24 have
+under 1.2; they are the 200-to-1,000-token and longer outputs). Without any stall the same passes would give a
+mean of 44.1 instead of 34.9. What lifts them, in the simulator calibrated on this run (mean; p5 / p10 / p25 / p50;
+TTFT p50 / p90; every figure reads 8 % high):
+
+| | mean | p5 / p10 / p25 / p50 | TTFT p50 / p90 |
+|---|---|---|---|
+| the run: ratio 1:4, rule short | 37.9 | 11.0 / 13.8 / 21.7 / 33.8 | 2.0 / 5.5 s |
+| rule equal (rows for every request) | 28.7 | 8.7 / 14.4 / 19.6 / 24.5 | 1.3 / 4.4 s |
+| rule short on 16-row passes | 42.0 | 13.3 / 15.3 / 29.4 / 43.8 | 2.0 / 5.7 s |
+| ratio 1:8; 1:16; 1:32 | 39.0; 39.2; 40.1 | p10 17.4; 19.4; 21.1 | p90 8.7; 16.9; 25.2 s |
+| decode first, a prefill waits at most 0.5 s; 2 s; 5 s | 41.2; 41.7; 45.2 | p10 19.3; 20.5; 24.5 | 2.5 / 8.2; 4.0 / 12.6; 7.0 / 15.6 s |
+| the prefill pass 0.5 s | 40.6 | 14.9 / 19.5 / 24.1 / 39.0 | 0.6 / 3.2 s |
+
+Rows do not lift the slow fifth (the equal rule moves p10 by 0.6 and costs the mean 9; 16-row passes lift the
+middle); the interleave does: decode passes first while any row decodes, a waiting prefill at most 0.5 s, is worth 3
+on the mean and 5 on p10 for 0.5 s of median first-token time. Not run on the board.
+
+### 14.7 The new settings on the board (the ring 16,384 B longer, `HY4_MLP_ROLE_BUFFERS=1`, trunk a9c927db160): NOT completed
+- 6 layers (log g50e_r6_ring_L6, 20:32): passed; 18 of 18 requests equal with and without blocks; the decode call
+  4.46 ms without blocks (4.79), 7.74 with (8.06). First board run of the per-role buffers on the 8-row layout.
+- 78 layers (log g50e_serve_r6n; the configuration of 14.2 with the two changes; built in 579 s, ready 21:26:05; the
+  decode side 8,355 MiB of the 9,244 MiB range, pool 325 frames): the retrieval prompt and its second turn right;
+  the text with blocks against without: 9 of 9 rounds equal; the pass on the host:
+
+  | conversations | one row | blocks of 2 | blocks up to 4 |
+  |---|---|---|---|
+  | 2 | 27.7 ms (31.6 in 14.2) | 31.5 ms (34.4) | 34.2 ms (37.2) |
+  | 3 | 28.4 ms (32.2) | 32.7 ms (36.0) | 34.2 ms (37.2) |
+  | 4 | 29.1 ms (32.9) | 34.1 ms (36.9) | 34.1 ms (37.7) |
+
+  3 to 4 ms off every pass.
+- **The AgentX run did not complete: at 21:34:09, 7 minutes into the client's warm-up, the prefill stack's traced
+  pass timed out ("TIMEOUT: device timeout, potential hang detected, the device is unrecoverable", in
+  `prefill_chunk`'s replay; the 335th prefill pass of the server's life, after 1,079 decode passes and 35 requests,
+  ratio 1:4).** No per-user figure. The same kind of failure as 11.6 (the stack's traced pass, in the warm-up's long
+  run of prefill passes), in another configuration; the four runs of record of 13.4 and 14.3 and the two before
+  them ran the default ring without it. What this server had and they had not: the shorter worker L1 (the ring),
+  the per-role MoE buffers, the trunk's new Stack defaults. Not analysed further.
+
+### 14.8 The interleave swept on the calibrated simulator (S; `goal50/engine/r7/policy_sweep.py`, `policy_sweep.txt`)
+The simulator of 14.4 (the pass 37.8 ms at 3.55 rows, prefill 959 ms, the measured acceptance, rule short, blocks up
+to 4, the client's 900 s schedule). `decode_first`: decode passes while a row decodes, a waiting prefill held at
+most W; `few_rows` (new in `policy.py`): a prefill pass only while at most N conversations decode, or once a
+prefill has waited W. Per user avg / p10 / p50 / p90; first-token time p50 / p90; the requests the client
+completes; tokens a pass and conversation. Every per-user figure reads 8 % high (14.4).
+
+| 8-row passes | per user | TTFT p50 / p90 | requests | tokens a pass and conv. |
+|---|---|---|---|---|
+| ratio 1:4 (the run) | 37.9 / 13.8 / 33.8 / 69.0 | 2.0 / 5.5 s | 120 | 1.448 |
+| decode first, W = 0.5 s | 41.2 / 19.3 / 40.6 / 69.2 | 2.5 / 8.2 s | 119 | 1.460 |
+| W = 1 s; 2 s | 41.3 / 17.9 / 40.1 / 68.8; 41.7 / 20.5 / 39.3 / 70.3 | 3.0 / 8.8; 4.0 / 12.6 s | 119; 119 | 1.471; 1.514 |
+| W = 5 s | 45.2 / 24.5 / 44.1 / 69.8 | 7.0 / 15.6 s | 110 | 1.605 |
+| W = 10 s | 48.3 / 24.5 / 45.1 / 71.2 | 12.0 / 19.3 s | 100 | 1.746 |
+| few rows, N = 2, W = 2 s | 39.9 / 19.7 / 35.4 / 68.5 | 3.7 / 7.8 s | 120 | 1.518 |
+| **N = 2, W = 5 s** | **46.7 / 23.9 / 46.2 / 71.2** | 6.1 / 10.9 s | 116 | 1.602 |
+| N = 2, W = 10 s | 50.4 / 25.0 / 50.5 / 71.7 | 11.0 / 16.3 s | 107 | 1.720 |
+| N = 4, W = 2 s; 5 s; 10 s | 40.9 / 17.7 / 36.7 / 67.7; 43.3 / 20.2 / 41.6 / 69.7; 49.2 / 24.5 / 54.8 / 71.2 | 3.0 / 7.7; 5.7 / 10.8; 5.5 / 12.9 s | 121; 118; 109 | 1.486; 1.560; 1.581 |
+
+| 16-row passes | per user | TTFT p50 / p90 | requests | tokens a pass and conv. |
+|---|---|---|---|---|
+| ratio 1:4 | 42.0 / 15.3 / 43.8 / 62.7 | 2.0 / 5.7 s | 124 | 1.850 |
+| decode first, W = 0.5 s; 5 s; 10 s | 46.3 / 25.5 / 50.0 / 63.4; 45.8 / 27.9 / 48.1 / 61.7; 47.8 / 28.8 / 49.2 / 63.7 | 2.5 / 8.3; 7.0 / 13.5; 12.0 / 20.6 s | 123; 114; 100 | 1.863; 1.957; 2.040 |
+| few rows, N = 2, W = 5 s; N = 4, W = 5 s | 45.7 / 25.1 / 47.8 / 64.3; 45.4 / 22.5 / 50.9 / 64.3 | 6.1 / 10.9; 5.0 / 8.0 s | 117; 122 | 1.943; 1.905 |
+
+Reading. (1) Holding prefill back raises the per-user figure as far as one is willing to wait for a first token:
+on 8 rows every second of hold is worth about 1 per user up to 10 s. (2) The client completes fewer requests from
+a hold of 5 s on (110 of 120 with decode first; 116 with few rows N = 2): that is where the schedule starts to be
+cut; at 10 s it loses a sixth. (3) Gathering does NOT cost tokens a pass: the figure rises with the hold (1.45 ->
+1.60 -> 1.75), because the requests that decode are let finish in fewer, undisturbed passes rather than more of
+them decoding at once. (4) On 16-row passes the hold is worth less (0.5 s already gives 46.3; nothing beats it
+clearly). (5) For 8 rows `few_rows` with N = 2, W = 5 s beats decode first with 0.5 s clearly in the simulator
+(46.7 against 41.2 on the mean, 23.9 against 19.3 on p10) for 3.6 s more median first-token time and 3 requests
+fewer: the setting taken for run B.
+
+
+## 15. Round seven (2026-11-26 / 27): one server life on the longer ring; the policy's two rules; the pool or the layers
+
+### 15.1 The life on the ring (log g50e_serve_r7; trunk 04708ee8990; 22:54 to 23:59 UTC)
+The configuration of 14.2 with the kernel config ring 16,384 B longer and `HY4_MLP_ROLE_BUFFERS=1` (`HY4_RING_EXTRA`;
+the engine opens the default ring unless it is set). Without the per-role buffers the serving form does not fit
+even 16,256 B more ON THE BOARD (6 layers, g50e_r7_ring2_L6: the decode model's first program 6,144 B over; the
+mock, which has neither the stack's L1 tensors nor the shared order, had passed). 6 layers on the board with both
+(g50e_r7_ring3_L6): 18 of 18 requests equal with and without blocks. 78 layers: the retrieval prompt and its second
+turn right; 9 of 9 text rounds equal; the pass on the host 27.7 to 29.0 ms with one row a conversation, 30.7 to 33.8
+with blocks of 2, 32.8 to 33.5 up to 4 (14.2: 31.6 to 32.9, 34.4 to 36.9, 37.2 to 37.7).
+
+**Run A (g50e_r7_a, 23:26 to 23:50): AgentX ci, 8 users, blocks up to 4, rule short, ratio 1:4: COMPLETED.**
+
+| | r7_a, the longer ring | r6_b4, the default ring (14.3) |
+|---|---|---|
+| per user avg / p50 / p90 (50 required); p10 | **37.03 / 32.57 / 60.06**; 18.6 | 34.90 / 31.63 / 57.74; 16.9 |
+| requests, failed; total tokens/s | 124, 0; 82.9 | 120, 0; 79.8 |
+| TTFT avg / p50 / p90 | 2.46 / 1.51 / 4.42 s | 2.64 / 1.87 / 4.82 s |
+| the decode pass on the host; rows a pass (profiling phase) | 37.28 ms; 6.21 | 39.04 ms; 6.15 |
+| prefill passes; a pass; share of the wall (profiling phase) | 216; 960 ms; 22.8 % | 208; 959 ms; 21.7 % |
+| tokens a pass and conversation | 1.378 | 1.457 |
+| accepted by depth | 0.705 / 0.728 / 0.711 | 0.814 / 0.740 / 0.608 |
+
+- The acceptance: with several conversations decoding draft 1 is accepted as in r6 (0.775; 0.779 there); with ONE
+  conversation decoding alone in blocks of 4 it is 0.573 where r6 had 0.89 (3,193 of 7,486 such blocks with no
+  draft accepted). The trunk's draft form changed between the two (three scalars folded into BFP8 streams); not
+  separated here from the text of the one long request.
+- The 16 evictions the store counted in this run were of the driver's own check conversations (the retrieval
+  prompt and the 27 short ones: the store was not cleared before run A): 67,195 tokens, none asked for again, no
+  re-prefill. The client's conversations fitted (15.4).
+- The slow fifth as in 14.6: its rows stood 37 % of their decode period, 1.25 tokens a pass; without any stall the
+  same passes would give 46.2.
+
+**Run B (g50e_r7_b) did not complete: a device time-out at 23:59:45 in the prefill stack's traced pass, the 1,198th
+prefill pass of the life, in the client's warm-up** (`goal50/engine/HANGS.md`: the three events, what was read
+of the runtime, what the inspector dump says). Run B's policy (`few_rows`, N = 2, W = 5 s) ran prefill passes back
+to back through the warm-up, in which the client sends seven new prompts of 49,110 to 433,792 tokens with ONE output
+token each: a prefill had always waited 5 s, and six prefilled requests waited beside free rows.
+
+### 15.2 Two rules over every policy (`policy.Capped`, `ServeConfig.prefill_cap`; `tests/test_scheduler.py`)
+1. A prefilled request that a row is free for is bound before anything else (a decode pass): no policy can leave
+   prefilled requests waiting beside free rows.
+2. At most `prefill_cap` (8) prefill passes in a row while anything can decode.
+`test_no_policy_runs_prefill_only`: the warm-up arrivals of the life that hung (the seven prompts, then next
+turns), with two requests decoding beside them, under few_rows, decode_first, ratio and prefill_first with the
+"or after W" clause true all the time: never more than the cap in a row, never a prefilled request beside a free
+row; 44 CPU tests pass. What the cap does NOT bound: a stretch in which nothing can decode at all (the seven
+warm-up prompts alone are 324 passes; under ratio 1:4 the completed lives had stretches of up to 117): there is no
+decode pass to put between them (a pass with no live row has never run on the device), and the restore trace runs
+between any two prefill passes as it is.
+
+### 15.3 The interleave again, with the two rules (S; `goal50/engine/r7/policy_sweep.py`, `policy_sweep_cap.txt`)
+The simulator of 14.4 (calibrated on g50e_r6_b4; reads 8 % high). Per user avg / p10 / p50; first-token time p50 /
+p90; the requests the client completes in its schedule (the run: 120); with a cap of 8. **The limit: from a hold
+of 5 s on the client completes fewer requests** (marked).
+
+| 8-row passes | per user avg / p10 / p50 | TTFT p50 / p90 | requests |
+|---|---|---|---|
+| ratio 1:4 (the run) | 37.7 / 16.2 / 33.2 | 2.1 / 5.6 s | 120 |
+| decode first, a prefill waits at most 0.5 s | 38.7 / 16.4 / 32.2 | 2.2 / 5.5 s | 120 |
+| at most 2 s | 37.5 / 15.1 / 33.6 | 3.6 / 7.0 s | 119 |
+| at most 5 s | 42.4 / 22.8 / 39.0 | 6.9 / 10.0 s | 111 (fewer) |
+| at most 10 s | 43.6 / 18.8 / 40.7 | 12.0 / 17.9 s | 99 (fewer) |
+| prefill while at most 2 rows decode, or after 2 s | 37.1 / 16.7 / 33.5 | 3.1 / 5.9 s | 121 |
+| at most 2 rows, or after 5 s | 43.4 / 21.6 / 44.3 | 6.0 / 8.9 s | 116 (fewer) |
+| at most 2 rows, or after 10 s | 50.0 / 28.4 / 49.8 | 11.0 / 13.0 s | 107 (fewer) |
+| **at most 4 rows, or after 5 s** | **41.5 / 17.2 / 43.0** | 5.0 / 8.0 s | **119** |
+| at most 4 rows, or after 10 s | 46.7 / 20.6 / 48.2 | 5.7 / 12.0 s | 110 (fewer) |
+
+- The cap costs nothing: caps of 4, 8, 16 and none differ by the simulator's noise (about 1) in every row; without
+  a cap the longest run while something could decode is 17 passes.
+- With rule 1 the short holds lose what 14.8 gave them (decode first 0.5 s: 38.7, not 41.2): part of that gain was
+  prefilled requests kept waiting beside free rows.
+- The best setting that keeps the client's schedule whole: prefill while at most 4 conversations decode, or after
+  5 s (41.5 against 37.7: +3.8 on the mean, +10 on the median, +1 on p10; 3 s more median first-token time). With
+  at most 2 rows it is +5.7 for four requests fewer. On 16-row passes no setting beats ratio 1:4 clearly (42.3 to
+  43.6 against 42.8) without losing requests.
+
+### 15.4 The pool, and what the sharded tables' DRAM is best spent on (S; `goal50/engine/r7/pool_or_layers.py`)
+- What the 124-request run needed: the pool was full (325 frames) because 36 frames were the driver's own check
+  conversations; 24 of those were evicted, so the client's conversations took about 310 frames (2.55 M positions)
+  at the end and none of them was evicted: 325 frames were enough with 15 to spare. (The simulator's store counts
+  less than the board's: it has no eviction down to 280 frames; its pool figures below are for the prefill pass,
+  not for the margin.)
+- The two tables sharded give back 2 x 1,371 MiB a chip. Simulated per user avg / p50 (blocks up to 4, ratio 1:4):
+  all on the pool (527 frames, 56 shared layers) 36.4 / 31.4, the same as 325 frames: a larger pool buys nothing at
+  this load. All on shared layers (41 shared, the prefill pass 889 ms, 325 frames) 37.7 / 32.9. 45 shared layers
+  (908 ms) and the rest on the pool (379 frames) 37.8 / 30.7. So: fewer shared layers, i.e. the shorter prefill
+  pass, about +1.3 per user; but with 15 frames to spare at 124 requests a faster run will start to evict the
+  client's own conversations, so not all of it: 45 shared layers with 379 frames (the same +1.4, and 54 frames
+  more) is the split to take.
+
+### 15.5 The requests by length, and a floor for the long ones (records: `goal50/engine/r7/by_length.py`; S: `r7/floor.py`)
+From the server's records joined with the client's export, profiling phase (a request-pass: one decode pass one
+request is in; the rows a request had in a pass are not in its record: 1.0 tokens a pass is one row):
+
+| generated tokens | requests | share of the request-passes | tokens a pass | per user, mean (min .. max) | decode period, mean |
+|---|---|---|---|---|---|
+| g50e_r6_b4: under 200 | 64 | 8.2 % | 1.657 | 38.2 (5.8 .. 79.9) | 3.5 s |
+| 200 to 1,000 | 43 | 28.0 % | 1.529 | 32.5 (7.9 .. 64.5) | 18.9 s |
+| over 1,000 | 13 | 63.8 % | 1.442 | 26.6 (16.9 .. 85.7) | 134.6 s |
+| g50e_r7_a: under 200 | 64 | 7.9 % | 1.620 | 41.2 (7.8 .. 88.4) | 3.3 s |
+| 200 to 1,000 | 47 | 30.7 % | 1.478 | 34.6 (8.3 .. 79.0) | 19.0 s |
+| over 1,000 | 13 | 61.5 % | 1.398 | 25.5 (18.1 .. 64.9) | 131.6 s |
+
+The 13 long requests are a tenth of the requests and nearly two thirds of all request-passes; they get the fewest
+tokens a pass and weigh a tenth in the client's mean.
+A floor for them, in the simulator calibrated on r6_b4 (`block_rule="short_floor"`: after the short rule's dealing
+every request it left at one row gets a second one while the pass has rows free). Per user mean / p10 / p50; then
+per class: mean rate, tokens a pass:
+
+| | mean / p10 / p50 | under 200 | 200 to 1,000 | over 1,000 | requests; total tokens/s |
+|---|---|---|---|---|---|
+| 8 rows, short | 37.7 / 16.2 / 33.2 | 43.1, 1.77 | 33.4, 1.50 | 25.6, 1.46 | 120; 80.3 |
+| 8 rows, short with the floor | 37.3 / 16.4 / 31.6 | 42.6, 1.77 | 32.8, 1.50 | 25.7, 1.47 | 120; 80.3 |
+| 8 rows, young | 36.8 / 16.3 / 31.4 | 41.5, 1.66 | 33.2, 1.52 | 25.3, 1.47 | 120; 78.3 |
+| 8 rows, equal | 28.0 / 14.4 / 24.5 | 28.3, 1.21 | 28.0, 1.38 | 26.0, 1.53 | 119; 78.5 |
+| 16 rows, short | 42.8 / 15.3 / 44.4 | 49.1, 2.71 | 37.4, 2.43 | 27.6, 1.97 | 122; 73.8 |
+| 16 rows, short with the floor | 38.1 / 18.8 / 37.6 | 42.7, 2.68 | 35.0, 2.48 | 27.5, 2.12 | 125; 84.2 |
+| 16 rows, young | 41.3 / 18.7 / 42.6 | 46.8, 2.74 | 37.7, 2.40 | 26.0, 1.81 | 122; 81.5 |
+| 16 rows, equal | 31.2 / 16.3 / 30.2 | 31.7, 2.10 | 30.8, 2.23 | 29.4, 2.34 | 126; 83.6 |
+
+A floor changes nothing on 8 rows (the short rule leaves no row free that a long request could use: when rows are
+free it gives them one already) and costs the mean 4.7 on 16 rows without lifting the long requests' rate (their
+tokens a pass rise from 1.97 to 2.12, the pass they share gets longer; the server's total rises from 73.8 to 84.2
+tokens/s). Even the equal rule moves the long class by 0.4 to 1.8 only: its rate is set by the prefill passes its
+rows stand behind (14.6) and by the pass, not by rows. For the client's per-request mean "short" is right.
+
+
+## 16. Round eight (2026-11-27): the interleave on the board, and the client's run-to-run spread
+
+One server life on the DEFAULT ring (log g50e_serve_r8, 02:20 to 03:20 UTC; built in 632 s), on the tree r6_b4 ran on
+with only the serving loop's changes on top (branch `hy4-kernel/g50-engine-pol` ad3e43ce5f1 = 3b036fd3c2e + the
+policy's two rules, `few_rows`, the policy switch): 56 shared layers, pool 325 frames, blocks up to 4, rule short,
+the store cleared before each run. The retrieval prompt and its second turn right; 9 of 9 text rounds equal. No
+time-out (1,446 prefill passes, 36,000 decode passes); the device closed cleanly at 03:20:34.
+
+**Per user avg / p50 / p90; 50 required; time to first token next to it.**
+
+| | g50e_r8_b1: few rows (a prefill pass only while at most 4 conversations decode, or after 5 s) | g50e_r8_a: ratio 1:4, a REPEAT of r6_b4 | r6_b4 (14.3) |
+|---|---|---|---|
+| per user avg / p50 / p90 | **39.04 / 38.00 / 56.76** | **34.77 / 31.04 / 53.54** | 34.90 / 31.63 / 57.74 |
+| p5 / p10 / p25 | 18.4 / 20.1 / 27.5 | 10.9 / 17.0 / 23.7 | 8.9 / 16.9 / 21.9 |
+| TTFT avg / p50 / p90 | **4.94 / 5.67 / 7.81 s** | 2.70 / 1.64 / 4.58 s | 2.64 / 1.87 / 4.82 s |
+| requests, failed; total tokens/s | 119, 0; 79.6 | 120, 0; 79.8 | 120, 0; 79.8 |
+| requests of 1,000 tokens and more; under 200 | 29.8 (13); 45.2 (63) | 28.9 (13); 37.6 (64) | 26.6 (13); 38.2 (64) |
+| tokens a pass and conversation | 1.535 | 1.448 | 1.457 |
+| accepted by depth | 0.825 / 0.672 / 0.549 | 0.812 / 0.736 / 0.637 | 0.814 / 0.740 / 0.608 |
+| the decode pass on the host; rows a pass (profiling phase) | 39.86 ms; 6.16 | 39.59 ms; 6.18 | 39.04 ms; 6.15 |
+| prefill passes; a pass; share of the wall (profiling phase) | 205; 960 ms; 21.6 % | 206; 960 ms; 21.5 % | 208; 959 ms; 21.7 % |
+| the slowest fifth: per user; stall share of its decode period | 19.0; 35.0 % | 15.3; 40.1 % | 14.6; 39.8 % |
+
+- **The run-to-run spread, measured for the first time: the repeat gives 34.77 where r6_b4 gave 34.90.** Matched
+  by (conversation, turn) (116 requests in both; the texts differ from run to run: the client opens every
+  conversation with a random id): the per-request difference is -0.23 on the mean with a standard deviation of 5.6
+  (correlation 0.94): a standard error of 0.5 on the mean of a run. The p90 moved by 4.2, the median by 0.6.
+- **The policy is worth +4.1 to +4.3 on the mean** (39.04 against 34.77 and 34.90; matched by (conversation, turn)
+  +4.14 with a standard error of 1.2), +7 on the median, +3 on p10 and +7.5 on p5, for 3.8 s more median
+  first-token time (5.67 against 1.64 s; p90 7.81 against 4.58 s) and one request fewer. The simulator had said 41.5
+  x 0.92 = 38.2 and a median first-token time of 5.0 s (15.3).
+- Where it comes from: the same prefill passes (205 of 960 ms) and the same decode pass, moved: the requests under
+  200 tokens run at 45.2 instead of 37.6 (2.00 tokens a pass instead of 1.78: fewer conversations decode at a time
+  while prefill is held, so the short rule has rows to give), the slowest fifth's rows stand 35 % of its decode
+  period instead of 40 %. Without any stall the same passes would give 47.5.
+- Host load: another implementer's 78-layer mock build ran on 7 cores until 02:47, through the first 7 minutes of
+  b1's profiling phase (off the client's cores from 02:38). The decode pass in that window (one conversation alone
+  in a 4-row block: 36.8 to 38.3 ms a minute, mean 37.4) is the same as in the same phase of the repeat an hour
+  later without it (37.0 to 37.6, mean 37.3): no caveat on the figure.

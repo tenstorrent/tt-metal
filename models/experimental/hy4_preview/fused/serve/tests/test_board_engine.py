@@ -32,6 +32,14 @@ golden (HY4_BE_STAGES=golden,...; HY4_GOLDEN_DIR's 31-token and 3,000-token deco
        (fused/model/tests/test_inplace_ref.py writes them).
 retrieval (HY4_BE_STAGES=...,retrieval; HY4_BE_RETRIEVE: prompt sizes): a measurement of the model through the
        engine: "the access code of record k?" over documents of 1,200 to 60,000 tokens; logged, nothing asserted.
+fresh  (HY4_BE_STAGES=fresh, ALONE and first: it needs frames nothing wrote since the build; HY4_BE_MAX_SEQ=16384
+       HY4_BE_POOL=16) a decode pass must not depend on what a frame held before the conversation's own rows: a
+       prompt of 8,192 - 24 tokens through the stack, 64 tokens decoded across the frame boundary (its 26th pass)
+       into a frame that was NEVER written since the build (the store's own hand-out, and frames by hand) against
+       the same into a frame that holds rows; and a conversation decoded from position 0 on a frame never written
+       against one on a frame that holds rows. Before any of it the pool is read back: with the model's zero_pool
+       (the default) every byte is zero. HY4_BE_ZERO_POOL=0 builds the model WITHOUT the fill (the fault: raw DRAM
+       in the frames; the stage then fails where the DRAM held non-finite rows).
 sched  tests/test_scheduler.py's contract (the prefix of a pass is in the workbench; a request joins decode only
        after its copy-out; first step = last prompt token at position N - 1, then consecutive positions; never more
        steps than rows; tables written before the first pass after a binding change) asserted on the real engine
@@ -53,7 +61,7 @@ from models.experimental.hy4_preview.fused.kv_store import device as kv_device
 from models.experimental.hy4_preview.fused.kv_store import frames as fr
 from models.experimental.hy4_preview.fused.kv_store.manager import KvStore
 from models.experimental.hy4_preview.fused.model.prefill_decode_model import TRACE_REGION, PrefillDecodeModel
-from models.experimental.hy4_preview.fused.model.program import ROWS, is_mock
+from models.experimental.hy4_preview.fused.model.program import ROWS, is_mock, worker_l1_size
 from models.experimental.hy4_preview.fused.model.tests import test_decode_model as TD
 from models.experimental.hy4_preview.fused.projections import prepare as PP
 from models.experimental.hy4_preview.fused.serve.board_engine import BoardEngine
@@ -62,7 +70,8 @@ from models.experimental.hy4_preview.fused.serve.scheduler import Request, Sched
 from models.experimental.hy4_preview.tt import prefill_bridge as pb
 
 MAX_SEQ = int(os.environ.get("HY4_BE_MAX_SEQ", "32768"))
-POOL = int(os.environ.get("HY4_BE_POOL", "16"))
+POOL = os.environ.get("HY4_BE_POOL", "16")
+POOL = POOL if POOL == "auto" else int(POOL)  # ("auto": what the DRAM has, the server's; stage soak only)
 STAGES = os.environ.get("HY4_BE_STAGES", "conv,sched").split(",")
 SHARED = [int(v) for v in os.environ.get("HY4_PDM_SHARED", "").split(",") if v]
 STEPS = int(os.environ.get("HY4_BE_STEPS", "6"))
@@ -77,7 +86,18 @@ REF = 4  # pool frames the store does not manage: the references'
 
 galaxy = pytest.mark.parametrize(
     "device_params, mesh_device",
-    [(dict(pb.device_params(), trace_region_size=int(os.environ.get("HY4_BE_TRACE_MB", TRACE_REGION >> 20)) << 20), TD.MESH)],
+    [
+        (
+            dict(
+                pb.device_params(),
+                trace_region_size=int(os.environ.get("HY4_BE_TRACE_MB", TRACE_REGION >> 20)) << 20,
+                # (HY4_RING_EXTRA=16384: the longer kernel config ring; the default ring unless set, as
+                # PrefillDecodeModel.open)
+                worker_l1_size=worker_l1_size(int(os.environ.get("HY4_RING_EXTRA", "0"))),
+            ),
+            TD.MESH,
+        )
+    ],
     indirect=True,
     ids=["8x4"],
 )
@@ -109,6 +129,131 @@ class Timed(BoardEngine):
             v = sorted(v)
             out[name] = f"{len(v)} x, median {1e3 * v[len(v) // 2]:.2f} ms, max {1e3 * v[-1]:.2f} ms"
         return out
+
+
+# ----------------------------------------------------------------------------------------------------------- fresh
+def pool_content(model):
+    """What the pool's two tensors hold, read back from every chip. Returns (latent bytes that are not zero by pool
+    frame, of those the ones outside the build's warm-up rows, latent bytes 0x7f | 0xff (an fp8_e4m3 NaN where the
+    byte is a latent's) by frame, key values not zero, key values not finite, the key's largest finite magnitude).
+    The warm-up: the build runs the decode step at positions 0 and 1 of its 8 rows before any table is written, which
+    appends those two rows to the frames 0 .. 7 (a row's slot); position p is on chip (p >> 7) % 32 at stripe row
+    p % 128 of its frame: chip 0, rows 0 and 1."""
+    import ttnn
+
+    whole = ttnn.ConcatMeshToTensor(model.mesh, dim=0)  # (fp8_e4m3 reads back through a mesh composer only)
+    (lat_t, lat), (key_t, _) = model.pool
+    raw = ttnn.to_torch(lat_t, mesh_composer=whole).contiguous().view(torch.uint8)
+    raw = raw.reshape(-1, lat.slots, lat.kind.layers, fr.FRAME_ROWS, lat.kind.width)
+    not_zero = raw != 0
+    outside = not_zero.clone()
+    outside[0, :ROWS, :, :2] = False
+    nan = (raw & 0x7F) == 0x7F
+    keys = ttnn.to_torch(key_t, mesh_composer=whole).float()
+    finite = torch.isfinite(keys)
+    return (
+        not_zero.sum(dim=(0, 2, 3, 4)).tolist(),
+        outside.sum(dim=(0, 2, 3, 4)).tolist(),
+        nan.sum(dim=(0, 2, 3, 4)).tolist(),
+        int((keys != 0).sum()),
+        int((~finite).sum()),
+        float(keys[finite].abs().max()) if bool(finite.any()) else 0.0,
+        raw[:, 0].numel(),
+        keys.numel(),
+    )
+
+
+def fresh(eng, label):
+    """Stage "fresh" (the module docstring). Frames: the store manages 0 .. POOL - REF - 1 and hands out what it
+    hands out; 12 and 13 are the arm that holds rows; 14 | 15 and 10 | 11 the arms by hand; 9 and 8 the conversations
+    from position 0."""
+    from models.experimental.hy4_preview.fused.serve.engine import Block
+
+    model, gen_n = eng.model, int(os.environ.get("HY4_BE_FRESH_TOKENS", "64"))
+    assert POOL == 16 and MAX_SEQ >= 2 * FRAME, "stage fresh: HY4_BE_POOL=16, a workbench of two frames or more"
+    N = FRAME - 24
+    gen = torch.Generator().manual_seed(23)
+    prompt = torch.randint(0, model.dm.vocab, (N,), generator=gen).tolist()
+    if not is_mock():
+        nz, outside, nan, knz, kbad, kmax, n_frame, n_key = pool_content(model)
+        logger.info(
+            f"HY4_BE {label} fresh: the pool as the build left it ("
+            + (f"zeroed by the chips in {model.zero_pool_s:.1f} s" if model.zero_pool else "NOT zeroed: raw DRAM")
+            + f"), read back from 32 chips, {n_frame} latent bytes a frame: bytes not zero by frame {nz}; of those outside "
+            f"the warm-up's two rows (positions 0 and 1 of frames 0 .. 7) {outside}; bytes 0x7f | 0xff by frame {nan}; "
+            f"keys: {knz} of {n_key} values not zero, {kbad} not finite, the largest finite magnitude {kmax:.3g}"
+        )
+        if model.zero_pool:
+            assert not any(outside), f"latent bytes that are not zero outside the warm-up's rows, by frame: {outside}"
+            assert kbad == 0 and knz <= 2 * ROWS * model.pool[1][1].kind.layers * fr.INDEX.width, (knz, kbad)
+
+    def run(frames, token, position, n):
+        """n tokens, free-running greedy, row 0 alone, one row a pass; the conversation's first decode position is
+        ``position`` (the drafter has entries from there)."""
+        model.set_tables([list(frames) if r == 0 else None for r in range(ROWS)])
+        out = []
+        for q in range(position, position + n):
+            if model.draft_steps is None:
+                token = model.decode([(0, token, q)])[0]
+            else:
+                token = model.decode_blocks([Block((0,), token, q, (), model.max_block - 1, position)])[0][1][0]
+            token = int(token)
+            out.append(token)
+        return out
+
+    for start in range(0, N, CHUNK):
+        eng.prefill_pass(start, min(start + CHUNK, N), prompt)
+    # the store's own hand-out, as the loop does it: frames for the prompt and the answer, the prompt's copied out
+    store = KvStore(POOL - REF, rows=ROWS)
+    assert store.begin("X", N + gen_n) is not None
+    pairs = store.copy_out("X", 0, N)
+    eng.copy_out(pairs)
+    held = list(store.conversation("X").frames)
+    assert len(held) == 2 and [b for _, b in pairs] == held[:1], (held, pairs)
+    assert not set(held) & {8, 9, 10, 11}, f"the store handed out {held}: the arms by hand need 8 .. 11 unwritten"
+    runs = {f"the store's frames {held}: the second never written": run(held, prompt[-1], N - 1, gen_n)}
+    model.copy_out([(0, 12), (0, 13)])
+    ref = runs["frames [12, 13]: both hold rows"] = run([12, 13], prompt[-1], N - 1, gen_n)
+    for a, b in ((14, 15), (10, 11)):
+        model.copy_out([(0, a)])
+        runs[f"frames [{a}, {b}]: {b} never written"] = run([a, b], prompt[-1], N - 1, gen_n)
+    zero_ref = run([13], prompt[0], 0, gen_n)
+    zero = {f"frame {f}: never written": run([f], prompt[0], 0, gen_n) for f in (9, 8)}
+    status = {} if is_mock() else model.status()
+    bad = []
+    for case, out in runs.items():
+        same = [x == y for x, y in zip(out, ref)]
+        first = next((i for i, v in enumerate(same) if not v), None)
+        bad += [case] if first is not None else []
+        logger.info(
+            f"HY4_BE {label} fresh ACROSS [{case}]: {gen_n} tokens from position {N - 1} (the boundary at {FRAME} is "
+            f"pass {FRAME - N + 2}): {sum(same)} of {gen_n} are the tokens of the arm whose frames both hold rows"
+            + ("" if first is None else f"; the first that differs at position {N + first} (here {out[first]}, there {ref[first]})")
+        )
+    for case, out in zero.items():
+        same = [x == y for x, y in zip(out, zero_ref)]
+        bad += [case] if not all(same) else []
+        logger.info(
+            f"HY4_BE {label} fresh FROM 0 [{case}]: {gen_n} tokens from position 0: {sum(same)} of {gen_n} are the "
+            f"tokens of the same conversation on a frame that holds rows (frame 13)"
+        )
+    # the arm that holds rows against the STACK's rows above the boundary: the prompt and the arm's first 40 tokens
+    # through the stack (its third pass writes 8,192 .. 8,207), copied out, decoded on from there
+    k = min(40, gen_n - 1)
+    longer = prompt + ref[:k]
+    for start in range(0, len(longer), CHUNK):
+        eng.prefill_pass(start, min(start + CHUNK, len(longer)), longer)
+    model.copy_out([(0, 12), (1, 13)])
+    again = run([12, 13], longer[-1], len(longer) - 1, gen_n - k)
+    agree = sum(x == y for x, y in zip(again, ref[k:]))
+    logger.info(
+        f"HY4_BE {label} fresh AGAINST THE STACK: the prompt and the arm's first {k} tokens through the stack (the rows "
+        f"above the boundary are the stack's), then {gen_n - k} tokens decoded: {agree} of {gen_n - k} are the arm's own "
+        f"(two paths to the same rows: not asserted); status {status or 'at rest'}"
+    )
+    assert not status, status
+    assert is_mock() or not bad, f"tokens depend on what a frame held before the conversation's rows: {bad}"
+    logger.info(f"HY4_BE {label} fresh: PASSED; {eng.summary()}")
 
 
 # ------------------------------------------------------------------------------------------------------------ conv
@@ -646,9 +791,7 @@ def blocks(model, label):
             f"{stats['decode_passes']} decode passes ({stats['rows_served']} rows), {sum(result['passes'])} request-passes: "
             f"{tokens / max(1, sum(result['passes'])):.3f} tokens a pass and request; blocks by rows "
             f"{stats['blocks_by_rows']}, by drafts:accepted {stats['blocks_drafts_accepted']}; table writes "
-            f"{stats['table_writes']}, the fill's table {getattr(model.dm, 'fill_writes', 0)} writes "
-            f"({1e3 * getattr(model.dm, 'fill_s', 0.0) / max(1, getattr(model.dm, 'fill_writes', 0)):.2f} ms each); "
-            f"operations {result['calls']}; {result['seconds']:.0f} s"
+            f"{stats['table_writes']}; operations {result['calls']}; {result['seconds']:.0f} s"
         )
     a, b = runs["plain"]["out"], runs["blocks"]["out"]
     differ = [i for i, (x, y) in enumerate(zip(a, b)) if x != y]
@@ -659,6 +802,127 @@ def blocks(model, label):
     )
     assert not differ, differ
     assert is_mock() or runs["blocks"]["stats"]["draft_rows"] > 0
+
+
+# ------------------------------------------------------------------------------------------------------------ soak
+class Traced(Timed):
+    """The operation the device is in (or was in last), for the line that says where a run stopped."""
+
+    now = ("none", "", 0.0)
+
+    def _op(self, name, what):
+        self.now = (name, what, time.time())
+
+    def copy_in(self, pairs):
+        self._op("copy_in", f"{len(pairs)} frames")
+        super().copy_in(pairs)
+
+    def copy_out(self, pairs):
+        self._op("copy_out", f"{len(pairs)} frames")
+        super().copy_out(pairs)
+
+    def copy_pool(self, pairs):
+        self._op("copy_pool", f"{len(pairs)} frames")
+        super().copy_pool(pairs)
+
+    def prefill_pass(self, start, end, ids):
+        self._op("prefill_pass", f"positions [{start}, {end}) of a {len(ids)}-token prompt")
+        super().prefill_pass(start, end, ids)
+
+    def write_tables(self, tables):
+        self._op("write_tables", "")
+        super().write_tables(tables)
+
+    def decode_pass(self, steps):
+        self._op("decode_pass", f"{len(steps)} rows")
+        return super().decode_pass(steps)
+
+    def decode_blocks(self, blocks):
+        self._op("decode_blocks", f"blocks of {[len(b.rows) for b in blocks]} rows")
+        return super().decode_blocks(blocks)
+
+
+def soak(model, label):
+    """The serving loop without HTTP, as long as it takes to run HY4_SOAK_PASSES prefill passes (800): the Scheduler
+    in this thread on the real engine (ratio 1 prefill : HY4_SOAK_K decode passes, blocks up to HY4_SOAK_BLOCK_MAX,
+    rule short), HY4_SOAK_USERS (8) users each sending one request after the other: a NEW prompt of random tokens
+    each time (lengths in turn from HY4_SOAK_LENGTHS: every pass but a prompt's last fills its 4,096 positions),
+    HY4_SOAK_TOKENS output tokens. A line every HY4_SOAK_EVERY (50) prefill passes with the loop's counters and the
+    operation the device is in: the log says where a run stopped. Run with TT_METAL_OPERATION_TIMEOUT_SECONDS=30."""
+    passes = int(os.environ.get("HY4_SOAK_PASSES", "800"))
+    users = int(os.environ.get("HY4_SOAK_USERS", "8"))
+    every = int(os.environ.get("HY4_SOAK_EVERY", "50"))
+    lengths = [int(v) for v in os.environ.get("HY4_SOAK_LENGTHS", "94000,30000,160000,12000,60000,220000,45000,110000").split(",")]
+    tokens = [int(v) for v in os.environ.get("HY4_SOAK_TOKENS", "64,160,400,96,32,240").split(",")]
+    eng = Traced(model)
+    cfg = ServeConfig.load(
+        policy="ratio", policy_k=int(os.environ.get("HY4_SOAK_K", "4")), queue="fifo",
+        block_max=int(os.environ.get("HY4_SOAK_BLOCK_MAX", "4")), block_rule="short",
+    )  # fmt: skip
+    sched = Scheduler(cfg, eng)
+    client = Client(sched)
+    vocab = model.dm.vocab
+    longest = min(sched.max_context, eng.bench_frames * FRAME) - max(tokens) - 8
+    lengths = [min(n, longest) for n in lengths]
+    stop, answers, lock = threading.Event(), [], threading.Lock()
+    t0 = time.perf_counter()
+
+    def line(what):
+        s = sched.stats()
+        name, arg, at = eng.now
+        logger.info(
+            f"HY4_BE {label} soak {what}: {time.perf_counter() - t0:.0f} s; prefill passes {s['prefill_passes']} of {passes}, "
+            f"decode passes {s['decode_passes']} ({s['rows_served']} rows, {s['tokens']} tokens of done requests), requests "
+            f"done {s['done']} of {s['submitted']}, table writes {s['table_writes']}, evictions {s['store']['evictions']}, "
+            f"blocks by rows {s['blocks_by_rows']}; the device's operation: {name} ({arg}), started {time.time() - at:.1f} s ago; "
+            f"loop fatal: {None if sched.fatal is None else sched.fatal[-300:]}"
+        )
+
+    def user(u):
+        rng = np.random.default_rng(100 + u)
+        k = 0
+        while not stop.is_set() and sched.fatal is None and sched.stats()["prefill_passes"] < passes:
+            n, m = lengths[(u + k) % len(lengths)], tokens[(u + 3 * k) % len(tokens)]
+            req = client.send(rng.integers(0, vocab, n).astype(np.int32), m, ignore_eos=True)
+            (answer,) = client.wait(req, timeout=7200)
+            with lock:
+                answers.append((u, n, m, req.generated, answer))
+            k += 1
+
+    def report():
+        seen = 0
+        while not stop.wait(1.0):
+            now = sched.stats()["prefill_passes"]
+            if now // every > seen // every or sched.fatal is not None:
+                line("at")
+                if sched.fatal is not None:
+                    return
+            seen = now
+
+    def end():
+        for t in threads:
+            t.join()
+        stop.set()
+        sched.request_stop()
+
+    threads = [threading.Thread(target=user, args=(u,), name=f"user{u}", daemon=True) for u in range(users)]
+    for t in threads + [threading.Thread(target=report, name="report", daemon=True), threading.Thread(target=end, name="end", daemon=True)]:
+        t.start()
+    line("start")
+    sched.run_here()
+    stop.set()
+    line("END")
+    bad = [a for a in answers if a[4] != "length" or a[3] != a[2]]
+    logger.info(
+        f"HY4_BE {label} soak: {len(answers)} requests answered, {len(bad)} not with their tokens {bad[:4]}; operations "
+        f"{eng.summary()}; passes of the stack {model.passes} ({1e3 * model.prefill_s / max(1, model.passes):.0f} ms each, the "
+        f"restore {1e3 * model.restore_s / max(1, model.passes):.2f} ms)"
+    )
+    assert sched.fatal is None, sched.fatal
+    assert not bad and sched.stats()["prefill_passes"] >= passes, (bad[:4], sched.stats()["prefill_passes"])
+    sched.store.check()
+    status = {} if is_mock() else model.status()
+    assert not status, status
 
 
 @galaxy
@@ -675,15 +939,21 @@ def test_board_engine(mesh_device):
         mesh,
         layers=n,
         max_positions=MAX_SEQ,
-        keep_logits=True,
+        # (HY4_BE_KEEP_LOGITS=0 HY4_BE_CHECK_EVERY=512: as the server builds the model; stage soak)
+        keep_logits=os.environ.get("HY4_BE_KEEP_LOGITS", "1") != "0",
+        check_every=int(os.environ.get("HY4_BE_CHECK_EVERY", "64")),
         mlp_split=SPLIT,
         stores=mock_bench(mesh, n) if is_mock() else None,
         shared_layers=() if is_mock() else SHARED,
         pool_frames=POOL,
         draft_steps=DRAFT,
+        shard_tables=os.environ.get("HY4_BE_SHARD_TABLES", "0") == "1",  # (the two token tables sharded by token id)
+        zero_pool=os.environ.get("HY4_BE_ZERO_POOL", "1") != "0",  # (0: the fault of stage "fresh", for its test only)
     )
     logger.info(f"HY4_BE {label}: built in {time.perf_counter() - t0:.0f} s; DRAM a chip {pb.dram(mesh)}")
     try:
+        if "fresh" in STAGES:
+            fresh(Timed(model), label)
         if "golden" in STAGES:
             goldens(Timed(model), label)
         if "retrieval" in STAGES:
@@ -694,5 +964,7 @@ def test_board_engine(mesh_device):
             scheduled(model, label)
         if "blocks" in STAGES:
             blocks(model, label)
+        if "soak" in STAGES:
+            soak(model, label)
     finally:
         model.close()

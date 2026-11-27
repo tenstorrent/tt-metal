@@ -413,7 +413,7 @@ def test_layout_weighs_a_row_against_the_pass():
         assert live <= 16 and max(widths) - min(widths) <= 1 and max(widths) <= 4
         assert [row for r in fake for row in r.block_rows] == list(range(live))  # consecutive from row 0
         rate = lambda w: (len(w) + sum(sum(ge[: x - 1]) for x in w)) / (
-            cfg.decode_cost(sum(w)) + (cfg.draft_pass_s if sum(w) > len(w) else 0.0)
+            cfg.decode_cost(sum(w)) + cfg.draft_pass_s  # (the tail is in every pass: draft_always)
         )
         if live < 16 and min(widths) < 4:  # one more row on the smallest block would not have paid
             more = sorted(widths)
@@ -456,6 +456,113 @@ def test_block_max_changed_while_serving():
     assert all(r.generated == asked == len(client.out[r.rid]) for r in reqs)
     assert max(len(b.rows) for p in eng.blocks_seen[:mark] for b, _ in p) == 4
     assert seen() > mark and max(len(b.rows) for p in eng.blocks_seen[mark:] for b, _ in p) == 2
+    sched.store.check()
+    sched.stop()
+    assert sched.fatal is None
+
+
+class WatchedPrefill(CheckedEngine):
+    """Asserts the two rules every policy runs under (policy.Capped) at each prefill pass, from the scheduler's own
+    state: no prefilled request waits beside a free row; at most ``cap`` prefill passes in a row while a request
+    is bound or ready."""
+
+    sched = None
+    run = run_max = run_max_idle = idle_run = 0
+
+    def prefill_pass(self, start, end, ids):
+        s = self.sched
+        bound, ready = sum(r is not None for r in s.rows), len(s.ready)
+        assert not (ready and bound < s.cfg.rows), f"a prefill pass while {ready} prefilled requests wait beside {s.cfg.rows - bound} free rows"
+        if bound or ready:
+            self.run += 1
+            self.run_max = max(self.run_max, self.run)
+            assert self.run <= s.cfg.prefill_cap, f"{self.run} prefill passes in a row while {bound} rows decode"
+            self.idle_run = 0
+        else:  # (nothing can decode: nothing to put between two prefill passes)
+            self.idle_run += 1
+            self.run_max_idle = max(self.run_max_idle, self.idle_run)
+        super().prefill_pass(start, end, ids)
+
+    def decode_pass(self, steps):
+        self.run = self.idle_run = 0
+        return super().decode_pass(steps)
+
+    def decode_blocks(self, blocks):
+        self.run = self.idle_run = 0
+        return super().decode_blocks(blocks)
+
+
+# The warm-up of the AgentX client as the server saw it in the life that hung in it (g50e_serve_r7, run B, 23:53 UTC):
+# seven NEW prompts at once, one output token each (the client warms the server's cache), then their next turns.
+R7B_WARMUP = [65766, 49110, 100189, 165396, 190676, 315372, 433792]
+
+
+@pytest.mark.parametrize(
+    "policy, k, wait, cap",
+    [("few_rows", 2, 0.0, 8), ("decode_first", 4, 0.0, 8), ("few_rows", 2, 5.0, 4), ("ratio", 4, 2.0, 8), ("prefill_first", 0, 0.0, 6)],
+)
+def test_no_policy_runs_prefill_only(policy, k, wait, cap):
+    """r7's run B arrival pattern under every policy (max_wait_s 0: the "or after W seconds" clause true all the time,
+    as it was in the warm-up), with two requests decoding beside it: never more than the cap of prefill passes in a
+    row while something can decode, never a prefilled request waiting beside a free row; every request served."""
+    cfg = ServeConfig.load(time_scale=0.0, policy=policy, policy_k=k, max_wait_s=wait, prefill_cap=cap, kv_tokens=400 * FRAME)
+    eng = WatchedPrefill(cfg)
+    sched = Scheduler(cfg, eng)
+    eng.sched = sched
+    client = Client(sched)
+    rng = np.random.default_rng(17)
+    new = lambda n: rng.integers(0, 120000, n).astype(np.int32)
+    long_ = [client.send(new(9000 + 500 * i), 3000, ignore_eos=True) for i in range(2)]  # (decoding all the while)
+    warm = [client.send(new(n), 1, ignore_eos=True) for n in R7B_WARMUP]
+    sched.start()
+    assert client.wait(*warm) == ["length"] * len(warm)
+    turns = [client.send(np.concatenate([r.ids, new(700)]), 1, ignore_eos=True) for r in warm[:3]]
+    assert client.wait(*turns, *long_) == ["length"] * 5
+    assert all(len(client.out[r.rid]) == r.max_new for r in warm + turns + long_)
+    assert 1 <= eng.run_max <= cap and sched.stats()["prefill_passes"] >= sum(-(-n // 4096) for n in R7B_WARMUP)
+    sched.store.check()
+    sched.stop()
+    assert sched.fatal is None
+
+
+def test_few_rows_policy():
+    """few_rows: a prefill pass only while at most N conversations decode, or once the oldest request has waited W."""
+    from models.experimental.hy4_preview.fused.serve import policy as pol
+
+    p = pol.make("few_rows", 2, 5.0)
+    view = lambda **kw: pol.View(**{**dict(prefill_waiting=1, oldest_wait_s=0.0, rows_active=0, rows_free=8, ready=0, decode_since_prefill=0), **kw})
+    assert p.choose(view(rows_active=0)) == pol.PREFILL and p.choose(view(rows_active=2)) == pol.PREFILL
+    assert p.choose(view(rows_active=3)) == pol.DECODE and p.choose(view(rows_active=3, oldest_wait_s=5.0)) == pol.PREFILL
+    assert p.choose(view(prefill_waiting=0, rows_active=3)) == pol.DECODE and p.choose(view(prefill_waiting=0)) == pol.IDLE
+    assert pol.make("few_rows", 0, 2.0).choose(view(rows_active=1)) == pol.DECODE  # (0 rows: decode first)
+    cfg, eng, sched, client = make(kv_tokens=64 * FRAME, policy="few_rows", policy_k=2, max_wait_s=5.0)
+    rng = np.random.default_rng(16)
+    reqs = [client.send(rng.integers(0, 120000, 9000 + 100 * i).astype(np.int32), 40, ignore_eos=True) for i in range(10)]
+    assert client.wait(*reqs) == ["length"] * 10 and all(len(client.out[r.rid]) == 40 for r in reqs)
+    sched.store.check()
+    sched.stop()
+    assert sched.fatal is None
+
+
+def test_policy_changed_while_serving():
+    """set_policy between passes: the loop goes on with the new rule (decode first: while a row decodes a waiting
+    prefill is held back, at most max_wait_s), every request gets its tokens."""
+    import time
+
+    cfg, eng, sched, client = make(kv_tokens=64 * FRAME, policy="ratio", policy_k=4)
+    assert sched.policy.describe().startswith("ratio")
+    rng = np.random.default_rng(15)
+    first = [client.send(rng.integers(0, 120000, 9000).astype(np.int32), 30, ignore_eos=True) for _ in range(3)]
+    assert client.wait(*first) == ["length"] * 3
+    sched.set_policy("decode_first", max_wait_s=0.5)
+    for _ in range(4000):
+        if sched.policy.describe().startswith("decode_first"):
+            break
+        time.sleep(0.001)
+    assert sched.policy.describe().startswith("decode_first(max_wait 0.5 s)")
+    second = [client.send(rng.integers(0, 120000, 9000).astype(np.int32), 30, ignore_eos=True) for _ in range(5)]
+    assert client.wait(*second) == ["length"] * 5
+    assert all(len(client.out[r.rid]) == 30 for r in first + second)
     sched.store.check()
     sched.stop()
     assert sched.fatal is None
@@ -541,4 +648,10 @@ def test_drawn_acceptance_is_the_measured_histogram():
     eng._spend = lambda kind, seconds: spent.append(seconds)
     eng.decode_blocks([Block((0,), 7, 100), Block((1,), 7, 100)])
     eng.decode_blocks([Block((0,), 7, 100, (), 1), Block((1,), 7, 100)])
-    assert spent == [cfg.decode_cost(2), cfg.decode_cost(2) + cfg.draft_pass_s] and cfg.draft_pass_s == 0.00063
+    assert cfg.draft_always and spent == [cfg.decode_cost(2) + cfg.draft_pass_s] * 2  # (the tail is in every pass)
+    eng2 = EmulatedEngine(ServeConfig.load(time_scale=0.0, rows=16, block_max=4, pass_rows=True, draft_always=False))
+    spent.clear()
+    eng2._spend = lambda kind, seconds: spent.append(seconds)
+    eng2.decode_blocks([Block((0,), 7, 100), Block((1,), 7, 100)])
+    eng2.decode_blocks([Block((0,), 7, 100, (), 1), Block((1,), 7, 100)])
+    assert spent == [cfg.decode_cost(2), cfg.decode_cost(2) + cfg.draft_pass_s]
