@@ -1,0 +1,6 @@
+# t772 blx04 batched plan (after the users-first hold): <key> <cells> <tries> [tasks] [seeds]
+# Units of s1.plan that cannot run on exabox (LoRA models and base H3 are not staged there). hyperflow 158 dense/hf/d1
+# (jobs 715-717) and hyperflow 243 hf.r2 (737) exist on this box and are not run again.
+lx lightx2v:158:dense+hf1+d1+hf+tau05+all,lightx2v:243:dense+hf1+d1 8
+hyp hyperflow:158:d2+tau05+all,hyperflow:243:dense+hf+d1 6
+base base:158:dense+nv10 3 t2v 0
