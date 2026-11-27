@@ -62,7 +62,7 @@ cells_run() {  # <key> <cells> <repeat> <worktree> <node>: 0 when every arm is d
   unit $1.2 $2 $3 $4 $5 || return $?
   [ "$(left $2)" = 0 ]
 }
-n=0; until grep -q '^\*\*First clip in at' $X/EXABOX.md; do
+n=0; until grep -q '^\*\*First clip in at' $X/EXABOX.md || grep -q 'device .*COMPLETED rc=0 | t778 6 s dense smoke' $X/JOBS.md; do
   n=$((n + 1)); [ $n -le 180 ] || { say "no working exabox recipe at the top of EXABOX.md after 6 h: nothing submitted"; RC=11; exit 11; }
   sleep 120; done
 say "the exabox recipe works: $(grep -m1 '^\*\*First clip in at' $X/EXABOX.md | cut -c1-160)"

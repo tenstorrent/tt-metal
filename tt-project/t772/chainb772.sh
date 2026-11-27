@@ -48,7 +48,11 @@ while read -r key cells tries tasks seeds; do
     [ -n "$CHAIN_JOB_ID" ] || break
     sleep 45  # box order: let the other chains' submits in first
     [ "$(left $cells $mark)" = 0 ] && { ok=1; break; }
-    [ "$(gens $cells)" -gt "$before" ] || { echo "$key.$t made no progress: line stopped" >> $D/$N.results; break; }
+    if [ "$(gens $cells)" -le "$before" ]; then
+      # killed before its first clip: a user's job took the box (users go first); the next try waits its turn
+      [ "$CHAIN_JOB_STATUS" = killed ] && { sleep 120; continue; }
+      echo "$key.$t made no progress: line stopped" >> $D/$N.results; break
+    fi
   done < /dev/null
   k=failure; [ $ok = 1 ] && k=result
   ttp progress report $k --key t772-$N-$key "$key ok=$ok arms left $(left $cells $mark), last job=$CHAIN_JOB_ID exit=$CHAIN_JOB_EXIT" || true
