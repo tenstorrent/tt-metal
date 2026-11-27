@@ -1818,3 +1818,88 @@ None. The B delivery uses `dataflow_kernel_lib` `McastArgs` faces (one-shot fixe
   - The M = 128 prefill family (A L1 / DRAM), FLUX.2 linear_2 fp32 / bf16 and five other bank-split walks, each with a correctness gate. A `G1_KNOBS` env override sets descriptor knobs per run. `G1_LAYOUT` prints the bank layout.
   - `test_heavy_a_ring_plan` pins the depth-3 rings on gate_up, the depth-4 rings on in_proj, and the unchanged blocking.
   - Probes `probes/probe_004.py` (bank layout / coordinates) and `probe_005.py` (plan diff with the knob on / off).
+
+## Refinement 4 — Speed up PERF FOCUS 2 (Qwen3.8 decode MLP down, dram_sharded)
+- Date: 2026-11-27
+- What was done:
+  - **Breakdown first** (`/perf-measure`). The new bench `test_g1_linear_r4_bench.py` covers the 10 decode cases, with
+    `G1_KNOBS` overrides. Per-core zone timelines come from `profile_log_device.csv` (`rd_ds_kblock`, `cmp_matmul`,
+    `wr_ds_round`, `wr_write`).
+    - Down (1×4352×5120, C = 4, `cw = 5`, 8 K-blocks of 17) measured 29.25 µs:
+      - compute stubbed 27.4;
+      - B stubbed 18.7;
+      - A rounds stubbed 29.1;
+      - B alone 27.1–27.8;
+      - compute alone 17.4;
+      - everything stubbed 6.8.
+    - **The seed's "compute and A rounds set the floor" is wrong.** The A rounds are off the critical path. The B
+      bank stream delivers 1.57 MB per bank in ~25.5 µs (~96 % of the 64 GB/s bank peak) and ends at ~26.2 µs. Then
+      `cmp_matmul` ends ~2.5 µs later on every core, and the write takes another 0.3 µs.
+    - The 2.5 µs is one whole K-block of compute plus finalize. Compute-only zones show ~1.95 µs per 17 × 5 K-block:
+      `cw = 5` forces 1 × 1 subblocks under the 4-tile fp32 DEST, and the helper walk reloads the partials on the
+      last K-block.
+  - **Lever 1 — raw bias-free walk on R4** (`DS_NONE_RAW_WALK`, `GM_NONE_RAW_WALK` on the R4 compute). This is the
+    R1-family raw K-walk with the last K-block's copy streamed. Tail 2.5 → 2.0 µs; down 29.25 → 28.6.
+  - **Lever 2 — K tail split** (`DS_K_TAIL = 2`, new `GM_K_TAIL` in `kernels/g1_linear_kschedule.hpp`). This is the
+    mirror of the head ramp: the schedule's last delivery is cut into t pieces, wider ones first. R4 now addresses
+    every K-block through the schedule:
+    - the reader's B ring (`ds_total = … · KS::n`, `k0` / `kv` from `KS`);
+    - the A rounds (`g1_ds::ActKBlocks<…, KS>`: round = `k0 / shard_k`, source = `k0 % shard_k`, bytes = `kv` tiles
+      when `block_m == 1`), on the writer, on `send_only` and on the reader-side rounds;
+    - the compute walks (already `KS`-driven).
+    Every piece occupies one nominal slot, and its valid tiles are a prefix.
+  - **Lever 2's twin — A ring depth** (`DS_TAIL_DEPTH_ACT = 3`, `ds_ring_depths()`, which replaces `ds_weight_depth()`
+    and sizes both R4 rings).
+    - At depth 2 the split was flat (28.7): the tail's extra A round lands after the stream, at 26.2 / 27.2 µs. Each
+      round is a handshake over all 32 workers, so round d waits for the slowest worker to consume K-block d − 2.
+    - Depth 3 lets it land early.
+  - **Gate** (`ds_tail_bound`, `DS_TAIL_MIN_CYCLES = 1500`): the last K-block's predicted compute, using the
+    existing `tile_k_cycles` model.
+    - On short K-blocks, the extra round costs more than it saves: out_proj (420 cycles) went 11.2 → 11.9 µs with
+      the split, and the raw walk alone measured +1 % on out_proj and qkvg.
+    - All three levers apply only to tail-bound walks: down, in_proj, the LM head and the LM last chunk. Ungated
+      walks keep the Refinement 17 plan.
+  - **Reused / Added.**
+    - Reused: the R4 descriptor, the B ring, the A-round helper, the compute kernel's raw walk and `KS` plumbing, and
+      `tile_k_cycles`.
+    - Added: `GM_K_TAIL` (schedule), the `KS` parameter on `ActKBlocks`, the knobs `DS_TAIL_MIN_CYCLES` /
+      `DS_NONE_RAW_WALK` / `DS_K_TAIL` / `DS_TAIL_DEPTH_ACT`, and `ds_tail_bound` / `ds_k_tail` / `ds_ring_depths`.
+    - No new CB, kernel file or descriptor branch.
+  - **Measured, not taken** (all knobs live):
+    - `DS_CORES_PER_BANK = 7` (`cw = 3`, 1 × 3 subblocks): 28.35 alone, and ties with the levers (28.0). C = 5 gave
+      29.5–30.5, C = 10 31–32, C = 3 30.3.
+    - Tail 3 / 4 pieces: 28.1–28.5 on down, ±1.3 % on the LM head.
+    - `DS_B_AHEAD = 2` / `DS_DEPTH_WEIGHT = 3`: flat to worse.
+    - `DS_COMPUTE_SHARE = 0.5` (→ C = 5): 29.35.
+    - `DS_PLACEMENT = "near"`: 32.9.
+    - Two A shards per round: moot, since the A rounds are off the critical path.
+- Accuracy achieved: PCC 0.999993, relative RMS 0.0048–0.0051 on all 10 decode cases at LoFi / fp32 DEST
+  ([1, 32] × 4352×5120, 5120×{4608, 3584, 9216, 16384, 12928}, [1, 16] × 1536×5120).
+- Perf (device µs, medians of 3–6 fresh runs, old walk → new default; roofline in brackets):
+
+  | Case | Old walk | New default | Change | Roofline |
+  |---|---|---|---|---|
+  | down 1×4352×5120 (PERF FOCUS 2) and its batch-32 twin | 29.28 | 28.00 | −4.4 % | 27.2 |
+  | LM head 1×5120×16384 | 106.1 | 98.4 | −7.3 % | 102.4 |
+  | LM last chunk 1×5120×12928 | 83.1 | 80.6 | −2.9 % | 80.8 |
+  | in_proj 1×5120×4608 | 30.2 | 29.7 | −1.7 % | 28.8 |
+  | out_proj 1×1536×5120, plus batch 16 | 11.31 | 11.28 | flat | 9.6 |
+  | qkvg 1×5120×3584 | 24.1 | 24.0 | flat | 22.4 |
+  | gate_up 1×5120×9216, plus batch 32 | 55.9 | 56.0 | flat | 57.6 |
+
+  - Interleaved guard (R1b-bank / R1b), unchanged: PERF FOCUS 1 67.3 / 68.3 (Refinement 3: 67.6), prefill
+    out_proj 20.2 / 19.9, FLUX linear_2 bf16 175.5 / 176.1.
+  - What binds now on down: the B stream (B alone 26.9–27.7 µs, ending at ~26.2), then ~1.1 µs of last-piece compute
+    and ~0.4 µs of output write.
+- Golden test progress:
+  - `test_golden.py -k "dram_sharded or loose"`: 622 passed, 120 xfailed (the permanent EXCLUSIONS), 0 failed.
+  - `test_regression.py`: 19 / 19.
+  - Unit `test_g1_linear.py` + `test_g1_linear_regimes.py`: 166 / 166.
+- Issues encountered: the device profiler intermittently drops op rows on multi-case `--profile` runs. The bench
+  summary keys rows by their input shapes, and decisions used medians of ≥ 3 runs.
+- Tests added:
+  - `test_g1_linear.py::test_dram_sharded_k_tail`: tail 2 / 3 forced through `DS_TAIL_MIN_CYCLES = 0`, on M = 1,
+    M = 32 + bias bf8b, C = 1 in place, the padded last bank, a requested output spec, 10 A cores and a batched
+    weight + bias.
+  - `test_g1_linear_r4_bench.py`: the 10-case decode bench, plus `test_tail_plan`, which pins the gate (down and LM
+    head tail-bound; out_proj and gate_up not).

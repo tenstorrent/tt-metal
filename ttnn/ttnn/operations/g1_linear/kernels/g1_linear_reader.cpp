@@ -491,13 +491,12 @@ void kernel_main() {
     [[maybe_unused]] constexpr uint32_t row_bytes = block_n_tiles * row_tile_bytes;
     [[maybe_unused]] uint32_t row_tail_l1 = 0;  // the walk's first row in cb_weight_tiles' tail (R1 B multicast)
     constexpr uint32_t act_block_bytes = act_block_tiles * a_tile_bytes;
-    [[maybe_unused]] const g1_ds::ActKBlocks<block_m_tiles, block_k_tiles, k_blocks_per_round, a_tile_bytes> ds_act{
+    [[maybe_unused]] const g1_ds::ActKBlocks<block_m_tiles, block_k_tiles, k_blocks_per_round, a_tile_bytes, KS> ds_act{
         a_addr};
     if constexpr (dram_sharded && !ds_worker) {
         // Non-worker cores of the broadcast run the reader only when the A rounds live here.
         // Row blocks of every batch (Refinement 1: a batched weight walks nb_b batches of nb_m row blocks).
-        g1_ds::send_only(
-            ds_act, mc_act, a_sender, get_write_ptr(cb_act_tiles), act_cb_blocks, nb_b * nb_m, num_k_blocks);
+        g1_ds::send_only(ds_act, mc_act, a_sender, get_write_ptr(cb_act_tiles), act_cb_blocks, nb_b * nb_m);
         return;
     }
 
@@ -587,8 +586,9 @@ void kernel_main() {
     [[maybe_unused]] uint32_t ds_seq = 0;
     // R4 over a batched weight (Refinement 1): the sequence runs batch-major (nb_b batches x nb_m row blocks); K-block
     // j of batch j / (nb_m * num_k_blocks) reads that batch's K rows of the bank shard (+ batch * weight_batch_stride).
-    [[maybe_unused]] const uint32_t ds_total = nb_b * nb_m * num_k_blocks;
-    [[maybe_unused]] const uint32_t ds_batch_kblocks = nb_m * num_k_blocks;
+    // K-blocks are the K schedule's deliveries (KS::n: num_k_blocks, or more under the GM_K_TAIL tail split).
+    [[maybe_unused]] const uint32_t ds_total = nb_b * nb_m * KS::n;
+    [[maybe_unused]] const uint32_t ds_batch_kblocks = nb_m * KS::n;
     constexpr uint32_t weight_block_bytes = weight_block_tiles * b_tile_bytes;
     [[maybe_unused]] const uint32_t weight_base = get_write_ptr(cb_weight_tiles);
     // R1a prefetch: the operand rings' bases (the CBs are exactly r1a_depth K-blocks) and the K-blocks pushed so
@@ -597,9 +597,9 @@ void kernel_main() {
     [[maybe_unused]] uint32_t r1a_seq = 0;
     [[maybe_unused]] auto ds_issue_weight = [&](uint32_t j) {
         cb_reserve_back(cb_weight_tiles, (j - ds_seq + 1) * weight_block_tiles);
-        const uint32_t kbj = j % num_k_blocks;
-        const uint32_t k0j = kbj * block_k_tiles;
-        const uint32_t kvj = (kbj == num_k_blocks - 1) ? last_block_k_tiles : block_k_tiles;
+        const uint32_t kbj = j % KS::n;
+        const uint32_t k0j = KS::k0(kbj);
+        const uint32_t kvj = KS::kv(kbj);
         const uint32_t l1 = weight_base + (j % ds_weight_depth) * weight_block_bytes;
         const uint32_t b_off = weight_batch_stride != 0 ? (j / ds_batch_kblocks) * weight_batch_stride : 0;
         dataflow_kernel_lib::set_read_trid(noc, j % ds_b_ahead + 1);

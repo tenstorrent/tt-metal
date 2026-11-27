@@ -649,6 +649,42 @@ def test_dram_sharded_batched_weight(device, lead, m, k, n, a_cores, b_dtype, fi
     assert mc.memory_layout == _ML.WIDTH_SHARDED and mc.buffer_type == ttnn.BufferType.L1
 
 
+# Refinement 4: the K tail split (GM_K_TAIL) + raw bias-free walk + deeper A ring of a tail-bound R4 walk. The
+# DS_TAIL_MIN_CYCLES gate is lowered to 0 so these small shapes take it; every R4 variant the split touches: the
+# cores_per_bank split (accessor output), C = 1 in place, a bias, the padded last bank, a batched weight, a requested
+# output spec, and a non-worker A sender (10 A cores).
+@pytest.mark.parametrize("k_tail", [2, 3])
+@pytest.mark.parametrize(
+    "case",
+    ["m1", "m32_bias_bf8b", "c1_in_place", "padded_last_bank", "requested_spec", "m1_10cores", "batched_bias"],
+)
+def test_dram_sharded_k_tail(device, monkeypatch, case, k_tail):
+    from ttnn.operations.g1_linear import g1_linear_program_descriptor as pd
+
+    monkeypatch.setattr(pd, "DS_TAIL_MIN_CYCLES", 0)
+    monkeypatch.setattr(pd, "DS_K_TAIL", k_tail)
+    if case == "m1":
+        run_dram_sharded(device, 1, 2048, 2048, 8)
+    elif case == "m32_bias_bf8b":
+        run_dram_sharded(device, 32, 2048, 2048, 8, b_dtype=BFP8, fidelity=HIFI4, with_bias=True)
+    elif case == "c1_in_place":
+        monkeypatch.setattr(pd, "DS_CORES_PER_BANK", 1)
+        run_dram_sharded(device, 1, 2048, 2048, 8)
+    elif case == "padded_last_bank":
+        run_dram_sharded(device, 1, 2048, 1056, 8)
+    elif case == "requested_spec":
+        grid = device.compute_with_storage_grid_size()
+        spec = ttnn.ShardSpec(
+            ttnn.num_cores_to_corerangeset(8, grid, True), [TILE, 2048 // 8], ttnn.ShardOrientation.ROW_MAJOR
+        )
+        requested = ttnn.MemoryConfig(_ML.WIDTH_SHARDED, ttnn.BufferType.L1, spec)
+        run_dram_sharded(device, 1, 2048, 2048, 8, memory_config=requested)
+    elif case == "m1_10cores":
+        run_dram_sharded(device, 1, 2560, 4608, 10)
+    else:
+        test_dram_sharded_batched_weight(device, (3,), 1, 1024, 2048, 8, BFP8, HIFI4, True)
+
+
 def test_dram_sharded_padded_last_bank(device):
     """N not a multiple of banks x 32: the last bank's shard is partly padding."""
     run_dram_sharded(device, 1, 1024, 1056, 8)

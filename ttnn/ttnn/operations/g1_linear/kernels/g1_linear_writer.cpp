@@ -177,7 +177,8 @@ void kernel_main() {
     // identity [block_k.., last] everywhere else): an A round is one delivery, laid out with row stride block_k, or
     // the delivery's width kv under GM_COMPACT_A.
     // (Writers without an A stream carry placeholder K args: give them the trivially consistent nominal schedule.)
-    using KS = gm_ks::Sched<block_k_tiles, num_k_blocks, (act_line || act_stream) ? last_block_k_tiles : block_k_tiles>;
+    using KS = gm_ks::
+        Sched<block_k_tiles, num_k_blocks, (act_line || act_stream || ds_act) ? last_block_k_tiles : block_k_tiles>;
     static_assert(!gm_ks::ramp || act_line);
     constexpr uint32_t k_deliveries = KS::n;
     static_assert(act_ahead >= 1 && (!act_stream || act_ahead <= act_cb_blocks));
@@ -188,8 +189,8 @@ void kernel_main() {
     Noc noc;
     [[maybe_unused]] auto a_sender = mc_act.optional_sender(noc);
     [[maybe_unused]] auto a_receiver = mc_act.optional_receiver(noc);
-    [[maybe_unused]] const g1_ds::ActKBlocks<block_m_tiles, block_k_tiles, k_blocks_per_round, a_tile_bytes> ds_blocks{
-        a_addr};
+    [[maybe_unused]] const g1_ds::ActKBlocks<block_m_tiles, block_k_tiles, k_blocks_per_round, a_tile_bytes, KS>
+        ds_blocks{a_addr};
     constexpr uint32_t act_block_tiles = block_m_tiles * block_k_tiles;
     [[maybe_unused]] constexpr uint32_t act_block_bytes = act_block_tiles * a_tile_bytes;
     [[maybe_unused]] uint32_t act_seq = 0;  // R1b: A K-blocks pushed so far (the write pointer's ring slot)
@@ -331,8 +332,7 @@ void kernel_main() {
         act_line ? gm_line::first_turn<a_line_span>(mc_act) : a_line_span,
         act_line ? get_write_ptr(GM_LINE_STAGE_CB) : 0);
     if constexpr (ds_act && !ds_worker) {
-        g1_ds::send_only(
-            ds_blocks, mc_act, a_sender, get_write_ptr(cb_act_tiles), act_cb_blocks, nb_b * nb_m, num_k_blocks);
+        g1_ds::send_only(ds_blocks, mc_act, a_sender, get_write_ptr(cb_act_tiles), act_cb_blocks, nb_b * nb_m);
         return;
     }
 
@@ -354,7 +354,7 @@ void kernel_main() {
             if constexpr (ds_act) {
                 // This block row's K-walk of A (R4: nb_n = block_batches = 1; batch-major row blocks under a batched
                 // B).
-                for (uint32_t kb = 0; kb < num_k_blocks; ++kb) {
+                for (uint32_t kb = 0; kb < k_deliveries; ++kb) {  // the K schedule's deliveries (GM_K_TAIL)
                     MaybeDeviceZoneScope("wr_ds_round");
                     cb_reserve_back(cb_act_tiles, act_block_tiles);
                     g1_ds::worker_round(

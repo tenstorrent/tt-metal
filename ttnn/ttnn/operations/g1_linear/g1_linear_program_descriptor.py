@@ -410,6 +410,24 @@ DS_DEPTH_WEIGHT = 2
 DS_ACT_ON_WRITER = True
 # The writer RISC's NoC (BRISC, WriterConfigDescriptor): the A broadcast's NoC when DS_ACT_ON_WRITER.
 DS_ACT_WRITER_NOC = ttnn.NOC.NOC_1
+# R4 compute tail (Refinement 4 of g1_linear). A decode walk's B bank stream runs at ~96 % of the bank peak, so its
+# wall is that stream plus what is left after its last byte: the last K-block's compute, the final pack and the
+# output write (PERF FOCUS 2: 2.5 of 29.2 us). A walk is "tail-bound" when its last K-block's predicted compute
+# (last_block_k * block_m * block_n tile products at tile_k_cycles) is >= DS_TAIL_MIN_CYCLES; there:
+#  - DS_NONE_RAW_WALK: a bias-free multi-K-block walk runs the raw K-walk (GM_NONE_RAW_WALK: partials in
+#    cb_partials, the last K-block's identity copy streamed out row group by row group) instead of
+#    matmul_block<Out>'s last-K-block partials reload;
+#  - DS_K_TAIL: the last K-block is delivered as that many pieces (kernels/g1_linear_kschedule.hpp GM_K_TAIL: A rounds
+#    of the last shard's sub-runs, B ring slots of their K rows), so only the last piece's compute is left after the
+#    stream; needs block_m == 1 (a sub-shard A run is contiguous only for one tile row). 1 = off;
+#  - DS_TAIL_DEPTH_ACT: the A ring depth under the tail split. Every A round is a handshake over all workers, so at
+#    depth 2 the extra rounds wait for the SLOWEST worker to consume K-block d - 2 and land after the stream.
+# Below DS_TAIL_MIN_CYCLES the extra A round costs more than the compute saved (decode out_proj, 420 cycles: +5 %
+# with the split) and the raw walk measured +1 % (out_proj, qkvg): the Refinement 17 walk is kept.
+DS_TAIL_MIN_CYCLES = 1500
+DS_NONE_RAW_WALK = True
+DS_K_TAIL = 2
+DS_TAIL_DEPTH_ACT = 3
 # Perf tooling (Refinement 15, /perf-measure ablations): defines appended to every R1-family kernel. Payload stubs
 # that keep every handshake, barrier and trip count: SKIP_COMPUTE + CKL_ELTWISE_CHAIN_SKIP_COMPUTE (the math),
 # GM_ABLATE_A (the R1b injector's A reads), GM_ABLATE_A_SEND (the R1b multicast payload, 32 B per round),
@@ -2328,23 +2346,47 @@ def choose_dram_sharded_blocking(geom: Geometry, topo: DramShardedTopology, budg
     raise RuntimeError(f"g1_linear: even the minimum dram_sharded block does not fit the L1 CB budget of {budget}")
 
 
-def ds_weight_depth(geom: Geometry, topo: DramShardedTopology, blk: Blocking, budget: int, out_in_place=None) -> int:
-    """cb_weight_tiles depth (K-blocks) for the R4 B ring: DS_DEPTH_WEIGHT when the block fits L1 with
-    it, else the solve's DEPTH_WEIGHT (the block was solved against that). The ring keeps
-    min(DS_B_AHEAD, depth) K-blocks in flight."""
-    for depth in range(max(DS_DEPTH_WEIGHT, DEPTH_WEIGHT), DEPTH_WEIGHT, -1):
+def ds_tail_bound(geom: Geometry, blk: Blocking) -> bool:
+    """An R4 walk whose last K-block's predicted compute is >= DS_TAIL_MIN_CYCLES (see DS_TAIL_MIN_CYCLES)."""
+    return (
+        blk.last_block_k_tiles * blk.block_m_tiles * blk.block_n_tiles * tile_k_cycles(geom, blk.sb_h, blk.sb_w)
+        >= DS_TAIL_MIN_CYCLES
+    )
+
+
+def ds_k_tail(geom: Geometry, blk: Blocking) -> int:
+    """GM_K_TAIL for an R4 walk: DS_K_TAIL pieces for the last K-block (capped at its width) on a tail-bound walk,
+    where expressible -- one tile row per block (contiguous sub-shard A runs) and more than one K-block (a
+    one-K-block walk accumulates wholly in DEST: a split there would add packer L1 accumulation)."""
+    if DS_K_TAIL <= 1 or blk.block_m_tiles != 1 or blk.num_k_blocks <= 1 or not ds_tail_bound(geom, blk):
+        return 1
+    return min(DS_K_TAIL, blk.last_block_k_tiles)
+
+
+def ds_ring_depths(geom: Geometry, topo: DramShardedTopology, blk: Blocking, budget: int, out_in_place=None):
+    """(cb_act_tiles, cb_weight_tiles) depths in K-blocks for the R4 rings where the block fits L1 with them: the A
+    ring first -- DS_TAIL_DEPTH_ACT under the K tail split (ds_k_tail), else DEPTH_ACT -- then the B ring,
+    DS_DEPTH_WEIGHT; each falls back towards the solve's DEPTH_ACT / DEPTH_WEIGHT (the block was solved against
+    those). The B ring keeps min(DS_B_AHEAD, depth) K-blocks in flight."""
+    in_place = topo.out_in_place if out_in_place is None else out_in_place
+    want_act = DS_TAIL_DEPTH_ACT if ds_k_tail(geom, blk) > 1 else DEPTH_ACT
+
+    def fits(da, dw):
         fp = _footprint(
             geom,
             blk.block_m_tiles,
             blk.block_n_tiles,
             blk.block_k_tiles,
             blk.use_partials,
-            out_in_place=topo.out_in_place if out_in_place is None else out_in_place,
-            depth_weight=depth,
+            out_in_place=in_place,
+            depth_weight=dw,
+            depth_act=da,
         )
-        if fp <= budget:
-            return depth
-    return DEPTH_WEIGHT
+        return fp <= budget
+
+    da = next((d for d in range(max(want_act, DEPTH_ACT), DEPTH_ACT, -1) if fits(d, DEPTH_WEIGHT)), DEPTH_ACT)
+    dw = next((d for d in range(max(DS_DEPTH_WEIGHT, DEPTH_WEIGHT), DEPTH_WEIGHT, -1) if fits(da, d)), DEPTH_WEIGHT)
+    return da, dw
 
 
 def plan_dram_sharded(
@@ -2385,7 +2427,8 @@ def create_dram_sharded_program_descriptor(a, b, out, compute_config, bias=None,
     row = bias
     budget = l1_cb_budget(device, [t for t in (a, b, out, bias) if t is not None])
     # The ring depths live on the Blocking (single source): every CB size and kernel arg below reads blk.depth_*.
-    blk = replace(blk, depth_weight=ds_weight_depth(geom, topo, blk, budget, out_in_place))
+    depth_act, depth_weight = ds_ring_depths(geom, topo, blk, budget, out_in_place)
+    blk = replace(blk, depth_act=depth_act, depth_weight=depth_weight)
     b_ahead = max(1, min(DS_B_AHEAD, blk.depth_weight))
     out_block_n_tiles = blk.block_n_tiles
     # Refinement 1 (batched weight): the walk runs nb_b = tensor_batches batches of nb_m row blocks each (a batched
@@ -2553,6 +2596,12 @@ def create_dram_sharded_program_descriptor(a, b, out, compute_config, bias=None,
         runtime_args=compute_rt,
         config=compute_config,
     )
+    if DS_NONE_RAW_WALK and not geom.has_bias and blk.use_partials and ds_tail_bound(geom, blk):
+        compute.defines = list(compute.defines) + [("GM_NONE_RAW_WALK", "1")]
+    k_tail = ds_k_tail(geom, blk)
+    if k_tail > 1:
+        for k in (*readers, *writers, compute):
+            k.defines = list(k.defines) + [("GM_K_TAIL", str(k_tail))]
     descriptor = ttnn.ProgramDescriptor(kernels=[], semaphores=[], cbs=cbs)
     if act_on_writer:
         _attach_act_broadcast(descriptor, writers, device, topo, DS_ACT_WRITER_NOC)

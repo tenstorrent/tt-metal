@@ -21,6 +21,12 @@
 // B's slot is K-row-major, so the valid tiles of a short delivery are always a prefix (kv * block_n).
 // With GM_K_RAMP = 0 the schedule is exactly the legacy [block_k.., last_block_k] (R2 / R3 / R4, R1b, residency,
 // one-K-block walks, and the R1a helper walk -- see the host's k_head_ramp()).
+//
+// K tail split (g1_linear Refinement 4, GM_K_TAIL = t >= 1; host DS_K_TAIL, R4 only): the schedule's LAST delivery
+// (width L) is cut into min(t, L) pieces, the wider ones first (L / t, +1 for the first L % t). On a walk whose
+// operand stream binds (R4 decode: the B bank stream), the work left after the last byte lands is the last
+// delivery's compute; the split leaves only its last piece there. Same slot rules as the head ramp: every piece
+// occupies one nominal slot, its valid tiles a prefix. t = 1 is the identity.
 #include <cstdint>
 
 #ifndef GM_K_RAMP
@@ -29,12 +35,17 @@
 #ifndef GM_COMPACT_A
 #define GM_COMPACT_A 0
 #endif
+#ifndef GM_K_TAIL
+#define GM_K_TAIL 1
+#endif
 
 namespace gm_ks {
 
 constexpr bool ramp = GM_K_RAMP != 0;
 constexpr bool compact_a = GM_COMPACT_A != 0;
+constexpr uint32_t tail_split = GM_K_TAIL;
 static_assert(!compact_a || ramp);
+static_assert(tail_split >= 1);
 
 template <uint32_t bk>
 constexpr uint32_t head_at(uint32_t i) {
@@ -71,21 +82,41 @@ struct Sched {
     static constexpr uint32_t hs = head_prefix(hn);
     static constexpr uint32_t body = (tk - hs) / bk;
     static constexpr uint32_t rem = (tk - hs) % bk;
-    // Number of K deliveries (== nkb without the ramp).
-    static constexpr uint32_t n = hn + body + (rem != 0 ? 1 : 0);
-    static_assert(ramp || n == nkb, "the legacy schedule must be the identity");
+    // Base deliveries (head ramp, whole blocks, remainder) before the tail split (== nkb without the ramp).
+    static constexpr uint32_t n0 = hn + body + (rem != 0 ? 1 : 0);
+    static_assert(ramp || n0 == nkb, "the legacy schedule must be the identity");
     static_assert(head_at<bk>(3) <= bk, "a head delivery must fit one slot");
 
-    // K width of delivery i.
-    static inline __attribute__((always_inline)) uint32_t kv(uint32_t i) {
+    static constexpr uint32_t base_kv(uint32_t i) {
         if (i < hn) {
             return head_at<bk>(i);
         }
         return (i - hn) < body ? bk : rem;
     }
+    static constexpr uint32_t base_k0(uint32_t i) { return i < hn ? head_prefix(i) : hs + (i - hn) * bk; }
+    // The tail split of the last base delivery.
+    static constexpr uint32_t tail_w = base_kv(n0 - 1);
+    static constexpr uint32_t tail_k0 = base_k0(n0 - 1);
+    static constexpr uint32_t tail = tail_split < tail_w ? tail_split : tail_w;
+    static constexpr uint32_t tail_q = tail_w / tail;
+    static constexpr uint32_t tail_r = tail_w % tail;
+    // Number of K deliveries.
+    static constexpr uint32_t n = n0 - 1 + tail;
+
+    // K width of delivery i.
+    static inline __attribute__((always_inline)) constexpr uint32_t kv(uint32_t i) {
+        if (tail == 1 || i + 1 < n0) {
+            return base_kv(i);
+        }
+        return tail_q + ((i - (n0 - 1)) < tail_r ? 1 : 0);
+    }
     // First K tile of delivery i.
-    static inline __attribute__((always_inline)) uint32_t k0(uint32_t i) {
-        return i < hn ? head_prefix(i) : hs + (i - hn) * bk;
+    static inline __attribute__((always_inline)) constexpr uint32_t k0(uint32_t i) {
+        if (tail == 1 || i + 1 < n0) {
+            return base_k0(i);
+        }
+        const uint32_t j = i - (n0 - 1);
+        return tail_k0 + j * tail_q + (j < tail_r ? j : tail_r);
     }
 };
 

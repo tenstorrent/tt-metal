@@ -140,6 +140,7 @@ using PackAct = std::conditional_t<
 // GM_K_RAMP; with it, the ramp head then whole block_k deliveries then the remainder.
 using KS = gm_ks::Sched<block_k_tiles, num_k_blocks, last_block_k_tiles>;
 static_assert(!gm_ks::ramp || num_k_blocks > 1, "a one-K-block walk keeps its single DEST accumulation");
+static_assert(gm_ks::tail_split == 1 || num_k_blocks > 1, "a one-K-block walk keeps its single DEST accumulation");
 struct LastKBlockInnerDim {
     ALWI uint32_t operator()(uint32_t block, uint32_t /*block_k*/) const { return KS::kv(block); }
 };

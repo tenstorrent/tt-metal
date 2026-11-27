@@ -189,7 +189,7 @@ front-loaded K, B-ring depth, injectors, `ACT_STREAM_AHEAD`, and the request-hop
 K-block. The fill-row stragglers end their B stream at ~57 µs and their compute at ~66 µs. Next: Refinement 5's tail overlap / A-round restructure,
 and fill-core fairness by request pacing or a second-NoC B source. Neither is a block / ring knob, so neither was tried here.
 
-### [ ] Refinement 4 — Speed up PERF FOCUS 2 (Qwen3.8 decode MLP down, dram_sharded)
+### [x] Refinement 4 — Speed up PERF FOCUS 2 (Qwen3.8 decode MLP down, dram_sharded)
 
 **Type**: perf
 
@@ -216,6 +216,21 @@ A rounds) than Refinement 3.
 - the golden suite is green;
 - no regression across the guard set: every dram_sharded LOOSE_CASE (8 / 10 / 10×4 A grids, LM-head 64-column
   granule, C = 1 in place and C > 1 accessor-write output) plus one representative per interleaved path.
+
+**Outcome**: 29.25 → 27.9 µs median (−4.6 %, 6 runs each, down M = 1 and M = 32; roofline 27.2, stock 36.9), PCC 0.999993 /
+rel-RMS 0.0048. The seed's diagnosis did not hold: the A rounds are off the critical path (stubbed −0.2 µs), and the B
+bank stream already runs at ~96 % of the bank peak, ending at ~26.2 µs. The wall was that stream plus the last 17-tile
+K-block's compute (1×1 subblocks at `cw = 5`, ~1.95 µs) plus finalize and write, about 2.5 µs on every core. The
+lever is a compute-tail trio on "tail-bound" R4 walks (`ds_tail_bound`: last K-block ≥ 1500 predicted cycles): the
+raw bias-free K-walk (`DS_NONE_RAW_WALK`), a K tail split that delivers the last K-block as two pieces
+(`DS_K_TAIL = 2`, `GM_K_TAIL` in `g1_linear_kschedule.hpp`), and A ring depth 3 under the split (`DS_TAIL_DEPTH_ACT`).
+At depth 2 the split's extra round waits for the slowest worker and lands after the stream. The family also moves:
+LM head 106.1 → 98.4, LM last chunk 83.1 → 80.6, in_proj 30.2 → 29.7. out_proj, qkvg and gate_up fall below the
+gate and keep their plans (ungated, the split cost out_proj +5 %). What binds now is the bank stream (B alone
+26.9–27.7 µs) plus ~1.5 µs of last-piece compute and output write. Measured, not taken: C = 7 (ties), more pieces
+(3 and 4 tie or lose), `DS_B_AHEAD = 2` (flat), two A shards per round (moot: A is off the critical path). Next: shave
+the last piece further without an extra round, for example by finer B pushes inside the last K-block, consumed
+k-outer. It was not tried because it needs a compute walk that consumes B in sub-K-block steps.
 
 ### [ ] Refinement 5 — Speed up PERF FOCUS 1 (prefill gate_up, A in L1): tail overlap / A-round restructure
 
