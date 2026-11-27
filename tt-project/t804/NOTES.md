@@ -46,3 +46,34 @@ Expected: about 269 G freed, data folder near 431 G.
 - `t764` (15 G: masks, jit_before, jit_after), `t773` (33 G: jit, dump), `t775`, `t778`: done since 11-26, but their
   follow-ups are open (t789 copies t764/jit_after; #791 and #806 continue #773's line): left, in doubt.
 - every open task's own folder (t767, t769, t772, t774, t789 to t794) and `exabox`.
+
+## Result (11-27 03:29 to 03:35 PST)
+
+All 14 directories on the list were deleted with `free804.sh`; before each one no symlink in the data folder
+resolved into it and `lsof +D` showed no open file. Log:
+
+```
+11-27 03:29:18 PST DELETED t511/jit rm=0 lsof=clean free_before=2144527M free_after=2150658M
+11-27 03:29:35 PST DELETED t503/jit rm=0 lsof=clean free_before=2150658M free_after=2156766M
+11-27 03:30:52 PST DELETED t645/jit rm=0 lsof=clean free_before=2156766M free_after=2156673M
+11-27 03:31:07 PST DELETED t634/jit rm=0 lsof=clean free_before=2156673M free_after=2156640M
+11-27 03:31:38 PST DELETED t636/jit rm=0 lsof=clean free_before=2156640M free_after=2156576M
+11-27 03:32:14 PST DELETED t647/jit rm=0 lsof=clean free_before=2156576M free_after=2167509M
+11-27 03:32:46 PST DELETED t659/jit rm=0 lsof=clean free_before=2167509M free_after=2173150M
+11-27 03:34:25 PST DELETED t650/jit rm=0 lsof=clean free_before=2173099M free_after=2219780M
+11-27 03:34:27 PST DELETED t647/dit_cache rm=0 lsof=clean free_before=2219775M free_after=2219773M
+11-27 03:34:45 PST DELETED t659/dit_cache rm=0 lsof=clean free_before=2219719M free_after=2219726M
+11-27 03:34:47 PST DELETED t648/dit_cache/turbo/minimax-h3/text_encoder rm=0 lsof=clean free_before=2219726M free_after=2267737M
+11-27 03:34:49 PST DELETED t648/dit_cache/turbo/minimax-h3/audio_decoder_split-full_pack5x2-6x4_pp_act-fused_wp3 rm=0 lsof=clean free_before=2267737M free_after=2268272M
+11-27 03:34:50 PST DELETED t648/dit_cache/turbo/minimax-h3/vae_decoder_t7_h16_w16_pxdenorm rm=0 lsof=clean free_before=2268246M free_after=2272919M
+11-27 03:35:08 PST DELETED t650/dit-cache rm=0 lsof=clean free_before=2272919M free_after=2418907M
+```
+
+- Data folder after: 441,373 M (431 G), from 716,438 M (700 G): 275,065 M (269 G) removed.
+- `/home` after: 2,363 G free, 84% used (2,096 G free at 03:17 PST).
+- After the deletes: the 18 symlinks of `t772/dit_cache/all` and `t774/dit_cache/all` still resolve, and
+  `bin/fasth3-blx04-disk` passes in 10 s (its `du` took 36 s before).
+- The 431 G left: `t648/dit_cache` 157 G (eros 95 G, the Turbo transformer 62 G, both read by open tasks), `ltx25` 66 G,
+  t772 34 G, t773 33 G, t792 30 G, `t498/text_encoders` 24 G, `gemma-3-12b-it` 23 G, t764 15 G, the other open tasks'
+  folders and `exabox`.
+- For a later pass, once their follow-ups close: `t773/jit` (28 G), `t773/dump` (5 G), `t764/masks` (8.5 G).
