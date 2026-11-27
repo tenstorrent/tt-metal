@@ -88,3 +88,9 @@ If a script exits 1 a worker wakes with its output and does the step by hand:
   `tt-project/t778/failed-239960.txt`. Chip clocks: 800 MHz is the idle clock after any device close (a07u08
   shows it too), 1350 MHz while a job runs; a06u08's 1350 as found was the previous user's state.
 - At the end `squeue -u smarton` on exabox must show nothing of this task; `tp-commit --check` lists none of ours.
+
+## Result (smoke6s-1127T083132)
+
+Written by `finish778.sh` at 02:30 PST 11-27. Node bh-glx-120-a07u08, Slurm job 240095 (device job 5 of the run), ended 01:15 PST 11-27.
+Exabox 1138 and 1149 ms/step, gen wall 10.43 and 10.48 s, VAE decode 0.88 s; blx04 (job 688) 1042 and 1049 ms/step,
+9.66 and 9.70 s. Clip md5 a38d0b828c08289b1323836d82cedb4c (equal to blx04's). Chip clocks as found: 32x1350 MHz before the job, 32x1350 MHz while it ran. squeue shows 8 job(s) of other FastH3 tasks, none of this run. Logs: /home/smarton/fasth3/data/exabox/smoke6s-1127T083132 (the clip stays on exabox: /data/smarton/fasth3/runs/smoke6s-1127T083132/mp4).

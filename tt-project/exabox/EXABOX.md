@@ -6,7 +6,7 @@ Slurm cluster; blx04 stays the first box. Use exabox when blx04's queue is the b
 ## Working recipe (read this first)
 
 <!-- t778-recipe-status-start -->
-**Status at 00:58 PST 11-27: the first clip is not in yet.** The cold cache fill runs on bh-glx-120-a07u08 (run `smoke6s-1127T083132`); `tt-project/t778/finish778.sh` replaces this line when the clip is in.
+**First clip in at 01:15 PST 11-27:** bh-glx-120-a07u08 (bh_wan_machines), Slurm job 240095, run `smoke6s-1127T083132`: 1138 and 1149 ms/step, whole clip 10.43 and 10.48 s (blx04: 1042 and 1049 ms/step, 9.66 and 9.70 s). The cold fill took the first 4 device job(s) of 10 min each; the job that made the clip started with 105 G of caches and ran 407 s from start to end.
 <!-- t778-recipe-status-end -->
 
 - **Node choice:** `--node auto`. It takes bh-glx-120-a07u08 (`bh_wan_machines`) first, the node that runs H3 for
@@ -169,6 +169,24 @@ not. All 16 nodes are Blackhole galaxies (32 chips). "CI health" is the cluster'
 | bh-glx-120-b04u08, b05u02 | down | - | - | - | no |
 | bh-glx-120-b04u02, b05u08 | allocated to other users | - | - | - | no |
 
+<!-- t778-handover-start -->
+**State at hand-over (02:30 PST 11-27).** bh-glx-120-a07u08 (bh_wan_machines) ran the 6 s dense 10Eros-Max clip (Slurm job 240095, run `smoke6s-1127T083132`, device job 5 of the run; host memory 377 G total, 323 G available; chip clocks as found: 32x1350 MHz before the job, 32x1350 MHz while it ran). The other candidates have not run H3 for us yet. `submit.sh nodes` said:
+
+```
+[fh-submit] our jobs now: 240215/PENDING/bh-glx-120-a07u08 240214/PENDING/bh-glx-120-a07u02 240207/PENDING/bh-glx-120-a07u08 240206/PENDING/bh-glx-120-a07u02 240202/PENDING/bh-glx-120-a07u02 240196/PE
+bh-glx-120-a07u08: usable (busy: our job would queue behind 4 job(s))
+bh-glx-120-a07u02: usable (busy: our job would queue behind 4 job(s))
+bh-glx-120-a06u08: usable now
+bh-glx-120-a09u02: usable now
+bh-glx-110-a10u02: usable (busy: our job would queue behind 1 job(s))
+bh-glx-110-a10u08: usable (busy: our job would queue behind 1 job(s))
+bh-glx-110-a10u14: usable (busy: our job would queue behind 1 job(s))
+bh-glx-110-a10u20: usable (busy: our job would queue behind 1 job(s))
+bh-glx-110-a09u08: usable (busy: our job would queue behind 1 job(s))
+bh-glx-110-a09u20: usable (busy: our job would queue behind 1 job(s))
+```
+
+<!-- t778-handover-end -->
 The four candidates pass every check and take jobs at once (no idle-time condition since 00:20 PST 11-27).
 Which of them really loads H3 is known only after a device job: the run folder's `node-<node>.txt` and
 `/data/smarton/fasth3/nodes/<node>.txt` hold what each job found (see "What ran" below).
@@ -208,7 +226,7 @@ it with `Batch job submission failed: Unspecified error`. A job script must not 
 
 | Clip | blx04 (broker job 688) | exabox |
 |---|---|---|
-| 6 s (158 frames) | 1042 and 1049 ms/step; gen wall 9.66 and 9.70 s; clip md5 a38d0b828c08289b1323836d82cedb4c | not measured yet (run `smoke6s-1127T072228`, see `tt-project/t778/NOTES.md`) |
+| 6 s (158 frames) | 1042 and 1049 ms/step; gen wall 9.66 and 9.70 s; clip md5 a38d0b828c08289b1323836d82cedb4c | 1138 and 1149 ms/step (+9.4% against blx04); gen wall 10.43 and 10.48 s; clip md5 a38d0b828c08289b1323836d82cedb4c; node bh-glx-120-a07u08 (bh_wan_machines), Slurm job 240095, 01:15 PST 11-27; chip clocks as found: 32x1350 MHz before the job, 32x1350 MHz while it ran |
 | 10 s (243 frames) | 1877 and 1889 ms/step | not measured |
 
 Use these only to place a node, never as an A/B: both arms of an A/B run on the same node in the same job.
