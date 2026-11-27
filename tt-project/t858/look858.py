@@ -2,7 +2,8 @@
 # t858 fl2v look (CPU only, blx04): the default clip beside the off-switch clip, and both beside the given first and
 # last images. Per clip length it writes strip_f<frames>.png: given first image, five frames (first, quarter, middle,
 # three quarters, last), given last image; top row defaults (fl2vdef), bottom row off switches (fl2voff). It also
-# writes the default clip's first and last frame at full size beside the given image (ends_f<frames>.png), and
+# writes the default clip's first and last frame at full size beside the given image (ends_f<frames>.png), the
+# quarter, middle and three-quarter frames at full size, defaults left and off right (mid_f<frames>.png), and
 # prints each end frame's PSNR against the given image and the PSNR between the two clips.
 # Usage: fasth3-cpu python -I look858.py [<data root, default /home/smarton/fasth3/data/t769>]   -> <root>/fl2v858/
 import math, sys
@@ -54,6 +55,7 @@ for n in (243, 158):
     rows = [np.hstack([small(first)] + [small(c[min(i, len(c) - 1)]) for i in pick] + [small(last)]) for c in (d, o)]
     cv2.imwrite(str(OUT / f"strip_f{n}.png"), np.vstack(rows))
     cv2.imwrite(str(OUT / f"ends_f{n}.png"), np.vstack([np.hstack([first, d[0]]), np.hstack([last, d[-1]])]))
+    cv2.imwrite(str(OUT / f"mid_f{n}.png"), np.vstack([np.hstack([d[i], o[min(i, len(o) - 1)]]) for i in pick[1:4]]))
     both = [psnr(x, y) for x, y in zip(d, o)]
     print(f"f{n}: frames {len(d)} / {len(o)} (defaults / off); end frames vs the given images, PSNR dB: "
           f"defaults first {psnr(d[0], first):.1f} last {psnr(d[-1], last):.1f}; off first {psnr(o[0], first):.1f} "
