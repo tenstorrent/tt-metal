@@ -242,7 +242,10 @@ Stopped my chain `chain767g` and killed my job 705 (the HiFi 10 s profile). No j
 ## Next step (after `ttp lock --probe blx04` passes)
 Branch is at base ce7d111b5cdd with no code commit. One kernel-only snapshot per lever (`snap767.sh`), A/B on
 `sparse:sol:s5l24,sparse:rand0.2,sparse:rand0.1` at `9600:73419` through `chain767.sh`, in this order:
-1. balance pre-pass: `improve` rounds 8 -> 2 (and 0) in `sparse_ring_balance_plan.hpp` (device side only);
+1. balance pre-pass: `improve` rounds 8 -> 2 and 0 (`kImproveRounds`, device side only). READY: snapshots `imp2`,
+   `imp0` and plan `ab1.plan` (base, imp2, imp0; 3 jobs) exist. Launch:
+   `ttp detach chain767h --idle-ok "waits on the blx04 broker" -- env CHAIN_SUBMIT_WAIT=45 CHAIN_SUBMIT_TRIES=300 bash /home/smarton/fasth3/tt-metal/tt-project/t767/chain767.sh /home/smarton/fasth3/tt-metal/tt-project/t767/ab1.plan`
+   then read `/home/smarton/fasth3/data/t767/out_{base,imp2,imp0}_ab1/results.jsonl` (done marker `t767/ab1.done`);
 2. member tables built before the end-of-step PACK_DONE wait (`sparse_ring_streaming.hpp` 1330-1412);
 3. producer: issue the DRAM read of the next piece before the credit wait and multicast (reader 896-949).
 Keep what pays, then the 6 s point, HiFi, nightly sparse tests, and a draft PR to main only if the sum is at
