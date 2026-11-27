@@ -251,8 +251,22 @@ class Server:
         if "spin_wait" in request.query:  # (serve/spin_wait.py; a new estimate from its first pass on)
             from models.experimental.hy4_preview.fused.serve.spin_wait import SpinWait
 
-            dm.spin = SpinWait() if request.query["spin_wait"] not in ("0", "false", "") else None
+            if request.query["spin_wait"] in ("0", "false", ""):
+                dm.spin = None
+            else:  # (spin_share, spin_margin_ms, spin_probe_every, spin_at_once_ms: SpinWait's arguments)
+                q, kw = request.query, {}
+                if "spin_share" in q:
+                    kw["share"] = float(q["spin_share"])
+                if "spin_margin_ms" in q:
+                    kw["margin_s"] = float(q["spin_margin_ms"]) / 1e3
+                if "spin_probe_every" in q:
+                    kw["probe_every"] = int(q["spin_probe_every"])
+                if "spin_at_once_ms" in q:
+                    kw["at_once_s"] = float(q["spin_at_once_ms"]) / 1e3
+                dm.spin = SpinWait(**kw)
         out["spin_wait"] = dm.spin is not None
+        if dm.spin is not None:
+            out["spin"] = dict(share=dm.spin.share, margin_ms=1e3 * dm.spin.margin_s, probe_every=dm.spin.probe_every, at_once_ms=1e3 * dm.spin.AT_ONCE_S)
         return web.json_response(out)
 
     async def metrics(self, request):
