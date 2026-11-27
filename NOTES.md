@@ -1,5 +1,77 @@
 # t769 notes (10Eros-Max non-attention matmuls; batch member #774 below)
 
+## State 2026-11-27 07:50 PST (run 3125): read this first
+
+Head `920286a01ad8`. Code is in its likely final form; only the VBench verdict is open.
+- `9fc5df0709c0`: stage 2 delivery. A pruned checkpoint on Blackhole runs FF up and to_qkv at LoFi by default
+  (`transformer_block_minimax_h3.py`, `lofi_default`); `MINIMAX_H3_FF_UP_MM_FIDELITY=hifi2` and
+  `MINIMAX_H3_QKV_MM_FIDELITY=hifi2` restore HiFi2. The edge-block rail (`MINIMAX_H3_MM_HIFI2_EDGE_BLOCKS`,
+  `keep_hifi2`) is removed: it cost about 6 ms/step and its frame check was no closer to base than plain LoFi.
+  To bring it back: `git revert` is not clean; re-apply `7c2275e0acbe` by hand.
+- `920286a01ad8`: comments only (review nit, slop line).
+- CPU on this head: `models/tt_dit/tests/unit/test_minimax_h3_agmm_pins.py`, `test_minimax_h3_mm_fidelity.py`,
+  `test_minimax_h3_step_cache.py`: 53 passed. `test_minimax_h3_mm_fidelity.py` on the base's model code
+  (`b6a4576a6e21`): 14 failed, 3 passed.
+- Ponytail review (opus, run 3125, this task's diff without #774's hunks): no block findings. Nits: the pins'
+  comment (fixed), `self.ff1_compute_kernel_config` could be a local (kept: `test_t769_batch.py:166` sets it),
+  squash to one commit per stage at landing.
+- `ttp slop --diff b6a4576a6e21..HEAD`: "models: magic +6 (longest function now 400 lines)" (the pin tuples).
+- `ttp checks --target origin/ltx-rt --detach` started on `920286a01ad8` (run 3125): result with
+  `ttp checks --result /home/smarton/fasth3/tt-metal/tt-project/state/runs/3125`.
+- Scoring: `clips.txt` cut to the 20 ex1 clips (seeds 0-4; base/balanced interleaved, lofi, rail) and
+  `dynamic_degree` dropped (root commit `a46b2e8f6fff`): by #707's rule it decides nothing and it is half the time.
+  Driver after769c (run 3110) still runs; rows in `readout/rows.txt` (2 + one per clip).
+- Stills: `/home/smarton/fasth3/data/t769/q/still_balanced_ex1_s0.png`, `still_lofi_ex1_s0.png`; videos
+  `/home/smarton/fasth3/data/t769/q/out_<arm>_f243/t2v_ex1_s0.mp4`. Strips looked at (balanced, lofi, ex1 s0): same
+  scene and layout as base, sharp text, no seams or artifacts; small shifts in framing only.
+- Second worktree `data/t769/t769b` removed.
+- A rerun of `test_t769_batch.py` on this head: check that its `base` and `balanced` arms set both fidelity flags
+  to hifi2 themselves (the model default is LoFi now).
+- o144 (user msg #1143): changes nothing here (the gate is VBench plus eyes already; PSNR decides nothing).
+
+### Speed A/B (exabox Blackhole Galaxy 4x8, same job and node per pair; `readout/readout.md`)
+
+| clip | arm | ms/step | denoising s | e2e wall s | paired vs previous stage |
+|---|---|---|---|---|---|
+| 10 s | base (accurate pins, HiFi2) | 2115.2 | 17.03 | 18.79 | |
+| 10 s | balanced (stage 1) | 2023.2 | 16.29 | 18.04 | -92.0 ms/step, wall -0.73 s (1 pair) |
+| 10 s | balanced + FF up LoFi | 1954.7 | 15.74 | 17.49 | -68.9 ms/step, wall -0.55 s (1 pair) |
+| 10 s | balanced + to_qkv LoFi | 1979.7 | 15.94 | 17.70 | -43.0 ms/step, wall -0.34 s (1 pair) |
+| 10 s | balanced + both LoFi (stage 2) | 1942.3 | 15.63 | 17.40 | -98.6 ms/step, wall -0.78 s (1 pair) |
+| 6 s | base | 1203.0 | 9.74 | 10.95 | |
+| 6 s | balanced (stage 1) | 1132.5 | 9.14 | 10.33 | -69.4 ms/step (se 2.9), wall -0.55 s (2 pairs) |
+| 6 s | balanced + both LoFi (stage 2) | 1057.1 | 8.58 | 9.76 | -71.1 ms/step (se 5.6), wall -0.57 s (3 pairs) |
+
+Thin at 10 s: each of a run's 6 jobs reloaded the model and an arm's first clip per job is cold, so one warm pair
+per comparison. Support: the unpaired means agree (lofi -80.9, ffup -68.5, qkv -43.5 against balanced), the 6 s
+pairs have se 3-6, the op sweeps predicted about 75 ms/step for stage 1, blx04 job 744 showed about 100.
+Both stages and both families pass the 38 ms/step rule.
+
+Matmul time left per step after stage 2, 6 s clip, timers on (slower than a plain clip; no 10 s diag exists):
+FF down 172.2, FF up 118.8 (base 173.8), to_qkv 96.8 (base 133.3), to_out 86.7, 8 small others 30.9; all 505.4
+(base 594.6).
+
+### Quality so far
+Frame check (`q/cmp/table.txt`, 6 pairs): balanced, lofi and rail within the seed spread on motion and sharpness.
+PSNR 16-17 dB for every arm (drift; decides nothing). VBench pending.
+
+### Final wake (probe: rows.txt has more than 16 lines, or the driver ended)
+1. `tail /home/smarton/fasth3/data/t769/readout/rows.txt`; summary as `after769.sh` line 101 does, for
+   `base balanced lofi` on `/home/smarton/fasth3/data/t769/vb` (4 dimensions).
+2. An arm passes when no dimension is "lower, outside spread". balanced and lofi pass: verdict keep for both stages;
+   `ttp checks --result .../runs/3125` must be clean; write the `done` hand-off (it stops after769c; rail's scores
+   are not needed): tables above, per-op table, verdicts with paths, test ids, job ids (have.txt), commits, the
+   landing spec and the draft-PR follow-up (user #494), the notes on bucketed-only pins and the refiner's to_qkv
+   (runs X and Y ran the older code where the refiner's to_qkv was LoFi too; the delivered code keeps it HiFi2),
+   `ttp obligation receipt o93`.
+3. lofi fails: wait for rail's 5 clips; rail passes: re-apply `7c2275e0acbe` with default "2,3". Both fail: make the
+   two flags' default HiFi2 again (stage 2 shelved; take the flags out). balanced fails: the fp32-on fallback pins
+   (same blockings, subblock (2, 2)); that needs its own speed check.
+4. Landing takes only #769's commits (`6416a68287ed`, `5664d0bbdea5`, `b113066194dd` = stage 1; `4b78db4b90bf`,
+   `7c2275e0acbe`, `833ca7edf4e3`, `9fc5df0709c0`, `920286a01ad8` = stage 2), squashed to one per stage; never
+   #774's `fbdc36cd1a9f`.
+
+
 ## Where it stands (2026-11-27 01:55 PST)
 
 Branch `ttp/t769-10eros-max-non-attention-matmuls-user-97`, base origin/ltx-rt `b6a4576a6e21` (also the build).
