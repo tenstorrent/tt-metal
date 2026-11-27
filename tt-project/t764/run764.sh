@@ -26,11 +26,12 @@ export H3_TRANSFORMER_FILE=/home/smarton/models/10eros-max/10Eros_Max_h3_8stepTU
 export H3_TRANSFORMER_LAYOUT=comfy_pruned MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1
 export TT_DIT_CACHE_DIR=/home/smarton/fasth3/data/t648/dit_cache/eros MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1
 export T764_FRAMES=$FRAMES T764_REPS=${T764_REPS:-2} T764_ARMS=${T764_ARMS:-dense,sol}
-export T764_MASK_DIR=$R/masks/f$FRAMES
+export T764_MASK_DIR=$R/masks/f$FRAMES T764_DEADLINE=$((END - 45))
 case "$MODE" in
   "") ;;
   sweep*) a=${MODE#sweep}; a=${a#:}
-    export T764_ARMS=${a:-sol@1.0,sol@100,sol@2,sol@0,sol@-100} T764_REPS=0 T764_DUMP_QK=${T764_DUMP_QK:-1} LTX_TRACED=0 T764_TAG=${T764_TAG:-sweep};;
+    export T764_ARMS=${a:-sol@1.0,sol@100,sol@2,sol@0,sol@-100} T764_REPS=0 T764_DUMP_QK=${T764_DUMP_QK:-1} LTX_TRACED=0
+    T764_TAG=sweep_$(echo "$T764_ARMS" | tr -c 'a-z0-9.\n-' '_');;
   *) echo "[t764] bad mode $MODE"; exit 3;; esac
 T=$W/models/tt_dit/tests/models/minimax_h3; DRV=$T/test_t764_drive.py
 for f in $W/ttnn/ttnn/_ttnn.so $W/build_Release/lib/_ttnncpp.so $MINIMAX_H3_MODEL_PATH/transformer $H3_TRANSFORMER_FILE $H3_TRANSFORMER_FILE.sha256ok; do

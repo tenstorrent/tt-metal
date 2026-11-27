@@ -43,6 +43,7 @@ MASK_LAYERS = {0, 12, 24, 36, 48}
 MASK_STEPS = {1, 5}
 MASK_DIR = os.environ.get("T764_MASK_DIR")
 DUMP_QK = os.environ.get("T764_DUMP_QK") == "1"
+DEADLINE = float(os.environ.get("T764_DEADLINE", "0"))  # epoch; sweep mode (REPS 0) skips arms that would run past it
 EROS_PROMPT = (
     "A red fox trots across a snowy meadow at sunrise toward the camera, breath steaming, pine forest behind, "
     "soft golden light, the camera tracks back slowly"
@@ -124,7 +125,7 @@ def _dump(prepass, mask, q, k, name, scale):
     tmp = d / f".{name}.tmp.npz"
     np.savez_compressed(tmp, mask=mask.numpy(), **meta)
     tmp.rename(d / f"mask_{name}.npz")
-    if DUMP_QK:
+    if DUMP_QK and DIAG["arm"] == "sol@1.0" and (not DEADLINE or time.time() + 150 < DEADLINE):
         t = time.perf_counter()
         qk = {n: torch.stack([ttnn.to_torch(x)[0].to(torch.float16) for x in _ring(prepass, src)]) for n, src in (("q", q), ("k", k))}
         tmp = d / f".{name}.tmp.pt"
@@ -191,7 +192,12 @@ def test_t764_eros(mesh_device):
     logger.info(f"t764 layers {len(blocks)} sdpa grid {DIAG['sdpa_grid']} fidelity {DIAG['fidelity']}")
     request = dict(num_frames=FRAMES, height=768, width=1344, num_inference_steps=9)
     results = {"frames": FRAMES, "fidelity": DIAG["fidelity"], "sdpa_grid": DIAG["sdpa_grid"], "arms": {}}
+    last = 120.0
     for arm in ARMS:
+        if REPS == 0 and DEADLINE and time.time() + 1.3 * last > DEADLINE:
+            logger.warning(f"t764 skipping arm {arm} and the rest: {DEADLINE - time.time():.0f} s left, last arm took {last:.0f} s")
+            results["skipped_from"] = arm
+            break
         os.environ.pop("H3_SOL_ATTN", None)
         os.environ.pop("H3_SOL_TAU", None)
         if arm.startswith("sol"):
@@ -201,7 +207,7 @@ def test_t764_eros(mesh_device):
         DIAG.update(on=True, arm=arm, n_prepass=0)
         t = time.perf_counter()
         out = pipeline(EROS_PROMPT, seed=0, **request)
-        cold = time.perf_counter() - t
+        cold = last = time.perf_counter() - t
         DIAG["on"] = False
         walls = []
         for rep in range(REPS):

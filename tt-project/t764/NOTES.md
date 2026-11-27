@@ -15,6 +15,20 @@ Chain: chain764.sh (ttp detach chain764) runs before-243, after-243, before-158 
 blx04 broker. Results: chain764.results; job outputs: /home/smarton/fasth3/data/t764/out_<tree>_f<frames>/
 (run.log with the "denoise breakdown" lines, mp4/diag.json). Done marker: chain764.done (holds rc).
 
+Update (user #975, 20:02 PST 11-26): Fable xhigh; the bar is a sparse op whose cost follows kept blocks.
+- The driver now saves the real Sol masks of layers 0, 12, 24, 36, 48 at forwards 2 and 6 (index 1 and 5):
+  /home/smarton/fasth3/data/t764/masks/f<frames>/mask_<arm>_step<S>_layer<L>.npz
+  (mask: bool [8 SP shards of TP rank 0, 14 heads, nb Q blocks, nb*8 K blocks]; plus rows, logical_n, sink_tokens, tau, scale).
+- chain764b.sh (ttp detach chain764b, run 2940) starts when chain764 ends: tau sweep jobs on the after tree (before tree
+  if after-243 failed), eager Sol gens only (LTX_TRACED=0, no timed gens):
+    243-A: sol@1.0 (+ Q/K dump), sol@100     243-B: sol@0, sol@2, sol@-100     158-A: sol@1.0 (+ Q/K), sol@100, sol@0, sol@-100
+  threshold = mean + tau * std, so tau 100 keeps only the forced blocks (sink prefix, block 0 per shard, band) and
+  tau -100 keeps everything. Per-call ms against density gives the op's fixed cost and its cost per kept block.
+  Q/K dump (post-RoPE, as the attention op gets them): masks/f<frames>/qk_sol_tau1.0_step<S>_layer<L>.pt
+  (q, k: fp16 [8, 14, rows, D]). Outputs: data/t764/out_<tree>_f<frames>_sweep_<arms>/ (run.log, mp4/diag.json with calls_ms lists).
+  Results: chain764b.results; done marker chain764b.done.
+- Asked sulphur who lands H3_SOL_ATTN on ltx-rt: note 30e9c7e3689f7ad6.
+
 Next step: read each diag.json and run.log:
 - ms/step for the dense and sol arms;
 - gen walls;
