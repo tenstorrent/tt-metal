@@ -12,6 +12,7 @@ import json
 import os
 import re
 import statistics as st
+import subprocess
 
 R793 = "/home/smarton/fasth3/data/t793/out"
 R772 = "/home/smarton/fasth3/data/t772/out"
@@ -108,9 +109,39 @@ order = {"eros4": 0, "lightx2v": 1, "base": 2}
 rows.sort(key=lambda r: (order.get(r["model"], 9), -r["frames"], r["task"], r["arm"] != "dense", r["arm"]))
 print("| model | clip | request | arm | forwards | gen wall s (reps) | first rep s | text encode | first-frame VAE encode | preamble | first step | later steps ms | denoise tail | VAE decode | audio decode | other | job | node | from |")
 print("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+by = {(r["model"], r["frames"], r["task"], r["arm"]): r for r in rows}
+REC = os.environ.get("FASTH3_RECONCILE") or os.path.join(os.path.dirname(D), "harness", "bin", "fasth3-reconcile")
+STAGES = {"text encode": "enc", "first-frame VAE encode": "venc", "preamble": "pre", "first step": "s1", "denoise tail": "tail", "VAE decode": "vae", "audio decode": "aud", "other": "other"}
+
+
+def gap(d, r):
+    """The line printed instead of a row whose later-step saving does not explain its wall change against dense
+    (harness charter note #799): it names the stage that holds the gap."""
+
+    if not (d.get("steady") and r.get("steady") and d.get("wall") and r.get("wall") and os.path.exists(REC)):
+        return None
+
+    def stages(x):
+        s = {name: x[k] for name, k in STAGES.items() if x[k] is not None}
+        n = round((x["wall"] - sum(s.values())) / (x["steady"] / 1000))  # later steps, from the row's own stages
+        s.update({"clip": x["wall"], "later steps": x["steady"] / 1000 * n})
+        return s
+
+    b, a = stages(d), stages(r)
+    keep = [k for k in b if k in a]
+    b, a = {k: b[k] for k in keep}, {k: a[k] for k in keep}
+    q = json.dumps({"base": b, "arm": a, "changed": ["later steps"]})
+    return subprocess.run([REC], input=q, capture_output=True, text=True).stdout.strip() or None
+
+
 for r in rows:
     clip = f"{SECS.get(r['frames'], '?')} ({r['frames']} f)"
     walls = ", ".join(f"{w:.2f}" for w in r["walls"])
+    d = by.get((r["model"], r["frames"], r["task"], "dense"))
+    g = gap(d, r) if d and r["arm"] != "dense" and r["src"] == d["src"] == "#793" else None
+    if g:
+        print(f"| {r['model']} | {clip} | {r['task']} | {r['arm']} | {r['fwd']} | {g} |" + " |" * 13)
+        continue
     if r["src"] == "#793":
         cells = [f(r["enc"]), f(r["venc"]), f(r["pre"]), f(r["s1"]), f(r["steady"], 0), f(r["tail"]), f(r["vae"]) + " (" + ", ".join(f"{v:.2f}" for v in r["vaes"]) + ")", f(r["aud"]), f(r["other"])]
     else:
@@ -118,7 +149,6 @@ for r in rows:
     print(f"| {r['model']} | {clip} | {r['task']} | {r['arm']} | {r['fwd']} | {f(r['wall'])} ({walls}) | {f(r['first'])} | " + " | ".join(cells) + f" | {r['job']} | blx04 | {r['src']} |")
 
 print()
-by = {(r["model"], r["frames"], r["task"], r["arm"]): r for r in rows}
 for (model, frames, task, arm), r in by.items():
     if arm == "dense":
         continue
