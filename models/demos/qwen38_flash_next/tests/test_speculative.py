@@ -313,6 +313,7 @@ def _stub_model(monkeypatch, rows=2, cols=4, start=(10, 20)):
         "ids": tokens[:, None, :].expand(rows, cols, cols)
     }
     m.decode_width = lambda active, positions: 0
+    m.verify_device_positions = False  # the host position packs (the device-built ones: test_verify_inputs_states_...)
     m._check_tokens = lambda tokens, what: None
     m._verify_ngram = lambda tokens, active: ({}, [{} for _ in range(tokens.shape[-1] - 1)])
     for name in ("verify_input_activity", "verify_inputs"):
@@ -365,6 +366,39 @@ def test_verify_inputs_pack_every_set_with_its_own_activity(monkeypatch):
         assert torch.equal(host[..., token_at : token_at + tw], token), f"set {t} tokens"
     # set 0 of the batch equals one plain decode step of the active users
     assert torch.equal(host[..., : pw + tw], _plain_decode_row(m, tokens[..., 0], takes[..., 0]))
+
+
+def test_verify_inputs_states_build_the_host_packs(monkeypatch):
+    """With verify_device_positions the row holds each set's state row (tt/decode_pack_device.py state_rows, fp32 bits)
+    instead of its position pack; the pack the device builds from it (emulated op for op) is the host's pack of that
+    set, on the model's real decode pack and QSA indexer fields."""
+    from models.demos.qwen38_flash_next.tests.test_decode_pack_device import _model as pack_model
+    from models.demos.qwen38_flash_next.tt.decode_pack_device import STATE_WIDTH, PackLayout, emulate
+    from models.demos.qwen38_flash_next.tt.slots import verify_set_layout
+
+    m = _stub_model(monkeypatch)
+    real = pack_model(rope_offset=4096)  # the model's decode_fields / decode_pack with a QSA indexer
+    m.decode_pack, m.decode_fields = real.decode_pack, real.decode_fields
+    m._check_rope_rows = lambda positions, takes: None
+    m.verify_device_positions = True
+    k = 3
+    m.slots.position = torch.tensor([[2045, 2046, 2047, 2048], [4, 7, 100, 3000]])  # across block / dense edges
+    tokens = torch.arange(2 * 4 * (k + 1)).reshape(2, 4, k + 1) + 100
+    drafts = torch.tensor([[3, 0, 1, 2], [0, 3, 3, 1]])
+    takes = torch.arange(k + 1)[None, None, :] <= drafts[..., None]
+    takes[1, 0] = False  # an inactive user
+    inputs = _StubVerifyInputs(k + 1)
+    m.verify_inputs(tokens, takes, inputs)
+    host, pw, tw = inputs.written[0]
+    assert pw == STATE_WIDTH
+    layout = PackLayout.of(real)
+    for t, (position_at, token_at) in enumerate(verify_set_layout(pw, tw, k + 1)):
+        state = host[..., position_at : position_at + pw][:, :, 0].view(torch.float32)
+        positions = torch.where(takes[..., t], m.slots.position + t, m.slots.position)
+        want = real.decode_pack().host(real.decode_fields(positions, takes[..., t]))
+        assert torch.equal(emulate(state, layout), want), f"set {t}: the device pack differs from the host's"
+        token = m.token_pack().host(m.token_fields(tokens[..., t], takes[..., t]))
+        assert torch.equal(host[..., token_at : token_at + tw], token), f"set {t} tokens"
 
 
 def test_input_activity_must_be_a_prefix(monkeypatch, expect_error):

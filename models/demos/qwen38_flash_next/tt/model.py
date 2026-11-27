@@ -46,6 +46,7 @@ from models.demos.qwen38_flash_next.tt.decode_pack_device import (
     PackLayout,
     TtnnOps,
     build_pack_device,
+    build_pack_from_bits,
     state_rows,
 )
 from models.demos.qwen38_flash_next.tt.decoder_layer import Qwen38FlashNextDecoderLayer
@@ -474,6 +475,9 @@ class Qwen38FlashNextModel:
         # The chained drafts' per-depth position state on device (row d - 2: depth d's, tt/decode_pack_device.py; a chain
         # trace builds its pack from row 0 and shifts the rows up), allocated with the depth slots; the pack builder.
         self.mtp_chain_state = None
+        # A verify step's position packs built on device from a 64-value state per input set (tt/decode_pack_device.py)
+        # instead of written by the host (~2.4 ms per set of host fields + mesh host tensor at 32 users, 11-26 [M]).
+        self.verify_device_positions = True
         self._chain_state_zero = None
         self._pack_ops = None
         self._pack_layout = None
@@ -783,6 +787,15 @@ class Qwen38FlashNextModel:
         for d in range(positions.shape[0]):
             state[:, :, d] = state_rows(positions[d], takes[d])
         ttnn.copy_host_to_device_tensor(self._chain_state_host(state), self.mtp_chain_state, cq_id=DECODE_CQ)
+
+    def _check_rope_rows(self, positions, takes):
+        """decode_fields' bound check for a state the device turns into a pack: ttnn.embedding does not check the RoPE
+        rows it reads."""
+        if takes.any():
+            top = int(positions[takes].max())
+            assert (
+                top + self.pack_layout().rope_offset < self._rope_table.shape[-2]
+            ), f"position {top} past the RoPE table"
 
     def _advance_chain_state(self):
         """Device: the chain state's rows up one (row 0: the next depth's), a zero row last."""
@@ -3292,14 +3305,19 @@ class Qwen38FlashNextModel:
             self._check_tokens(tokens[..., t], "verify")
             view.tokens, view.positions, view.active = tokens[..., t], positions, takes
             view.width = self.decode_width(takes, positions) if width is None else width
-            position_rows.append(self.decode_pack().host(self.decode_fields(positions, takes)))
+            if self.verify_device_positions:  # the set's state row; the device builds its pack (_verify_pass)
+                self._check_rope_rows(positions, takes)
+                position_rows.append(state_rows(positions, takes).view(torch.int32)[:, :, None])
+            else:
+                position_rows.append(self.decode_pack().host(self.decode_fields(positions, takes)))
             input_ngram = {i: values[:, :, t] for i, values in ngram.items()}
             fields = self.token_fields(tokens[..., t], takes, ngram=input_ngram, with_ids=True)
             token_rows.append(self.verify_token_pack().host(fields))
         t2 = time.perf_counter()
         host = packed_host_tensor(self.mesh, pack_verify_sets(position_rows, token_rows))
         t3 = time.perf_counter()
-        inputs.write(self.mesh, host, self.decode_pack().width, self.verify_token_pack().width)
+        position_width = STATE_WIDTH if self.verify_device_positions else self.decode_pack().width
+        inputs.write(self.mesh, host, position_width, self.verify_token_pack().width)
         # Where the host time goes (spec_trace split_summary): the n-gram lookups, the position / token fields and
         # their packs, the mesh host tensor (shard per chip), the write.
         inputs.last_times = {
@@ -3377,7 +3395,11 @@ class Qwen38FlashNextModel:
         """The main layers on a verify step's inputs -> (final residual [1, 1, n * cols, 4H] per mesh row, rows
         token-major; the VerifyPass). The unpacked inputs go into owned (the caller frees them after every pass that
         uses the VerifyPass's steps, the MTP head's included)."""
-        sets = inputs.device_sets(owned)
+        build = None
+        if self.verify_device_positions:
+            ops, layout = self.pack_ops(), self.pack_layout()
+            build = lambda state_bits: build_pack_from_bits(ops, state_bits, layout)  # noqa: E731
+        sets = inputs.device_sets(owned, build_positions=build)
         steps = [self._decode_pass(step_in, owned) for step_in in sets]
         n = len(sets)
         # Token-major rows: mesh row r's row t * cols + c is user c's input t.

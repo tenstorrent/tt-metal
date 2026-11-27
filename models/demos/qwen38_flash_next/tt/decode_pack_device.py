@@ -305,3 +305,18 @@ def build_pack_device(ops, state_rm, layout, packed):
         ttnn.copy(build_pack(ops, state, layout), packed)
     finally:
         ops.free_owned()
+
+
+def build_pack_from_bits(ops, state_bits, layout):
+    """Device: a state row stored as 32-bit patterns in a uint32 ROW_MAJOR row ([1, 1, 1, STATE_WIDTH] per chip, a
+    verify step's packed row: state_rows' fp32 values bitcast) -> a new pack row (uint32 ROW_MAJOR [1, 1, 1,
+    layout.width], the caller owns it). Intermediates freed. A trace captures it."""
+    ttnn = ops.ttnn
+    try:
+        tiled = ops._own(ttnn.to_layout(state_bits, ttnn.TILE_LAYOUT))
+        state = ops._own(ttnn.bitcast(tiled, ttnn.float32))
+        out = build_pack(ops, state, layout)
+        ops.owned = [t for t in ops.owned if t is not out]  # by identity (== is an on-device eq)
+        return out
+    finally:
+        ops.free_owned()
