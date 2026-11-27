@@ -16,6 +16,7 @@
 
 #include <internal/dry_run.hpp>
 #include <tt-metalium/experimental/dry_run.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/program.hpp>
@@ -79,16 +80,24 @@ TEST_F(ProgramSpecTestGen1, CPU_QueueKernelBuildsRejectsWhatTheConstructorReject
     EXPECT_THAT([&] { internal::dry_run::queue_kernel_builds(*mesh_device_, devices, spec); }, duplicate_name);
 }
 
-// On a valid spec the entry returns, hands nothing back, and leaves the device as it was: nothing is allocated, and
-// the spec can be queued again and constructed for real afterwards.
-TEST_F(ProgramSpecTestGen1, CPU_QueueKernelBuildsReturnsNothingAndLeavesTheDeviceAsItWas) {
+// On a valid spec the entry returns and hands nothing back: void by type, so no Program can come out of it. The
+// device's allocator has the same L1 and DRAM in use before and after, and the spec can be queued again and
+// constructed for real afterwards.
+TEST_F(ProgramSpecTestGen1, CPU_QueueKernelBuildsHandsNothingBackAndLeavesTheAllocatorAsItWas) {
     const ProgramSpec spec = MakeMinimalGen1ValidProgramSpec();
     const distributed::MeshCoordinateRange devices(mesh_device_->shape());
     static_assert(std::is_void_v<decltype(internal::dry_run::queue_kernel_builds(*mesh_device_, devices, spec))>);
+    const auto allocated = [&](BufferType buffer_type) {
+        return mesh_device_->allocator()->get_statistics(buffer_type).total_allocated_bytes;
+    };
+    const auto l1_before = allocated(BufferType::L1);
+    const auto dram_before = allocated(BufferType::DRAM);
 
     EXPECT_NO_THROW(internal::dry_run::queue_kernel_builds(*mesh_device_, devices, spec));
     EXPECT_NO_THROW(internal::dry_run::queue_kernel_builds(*mesh_device_, devices, spec));
     dry_run::finish_queued_builds(/*drop_queued=*/true);
+    EXPECT_EQ(allocated(BufferType::L1), l1_before);
+    EXPECT_EQ(allocated(BufferType::DRAM), dram_before);
 
     Program program(*mesh_device_, spec);
     EXPECT_TRUE(program.impl().is_compiled());

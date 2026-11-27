@@ -7,8 +7,15 @@
 
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
+#include <chrono>
+#include <cstdint>
 #include <stdexcept>
+#include <string>
 #include <vector>
+
+#include <unistd.h>
+
+#include <tt_stl/cleanup.hpp>
 
 #include <internal/dry_run.hpp>
 #include <tt-metalium/experimental/dry_run.hpp>
@@ -28,7 +35,7 @@ using test_helpers::MakeMinimalGen1DMKernel;
 using test_helpers::MakeMinimalWorkUnit;
 using test_helpers::ProgramSpecTestGen1;
 
-ProgramSpec MakeSingleKernelSpecForQueuedBuilds(const char* source) {
+ProgramSpec MakeSingleKernelSpecForQueuedBuilds(const std::string& source) {
     auto dm_kernel = MakeMinimalGen1DMKernel("dm_kernel");
     dm_kernel.source = KernelSpec::SourceCode{source};
     ProgramSpec spec;
@@ -39,27 +46,41 @@ ProgramSpec MakeSingleKernelSpecForQueuedBuilds(const char* source) {
 }
 
 TEST_F(ProgramSpecTestGen1, CPU_ConstructorLoadsTheBinaryTheQueueBuilt) {
-    // A source of its own, so that its kernel hash is this test's.
-    const ProgramSpec spec = MakeSingleKernelSpecForQueuedBuilds(R"(
-void kernel_main() {
-    volatile unsigned queued_builds_test = 0x51554555;
-    (void)queued_builds_test;
-}
-)");
+    // A source no run has compiled before (the process id and the clock are in it), so that the kernel cache on disk
+    // cannot serve it: somebody has to compile it, and the counts below say who did. Each run leaves one small
+    // kernel of its own in the cache.
+    const uint64_t ticks = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::string unique = std::to_string(ticks ^ (static_cast<uint64_t>(::getpid()) << 40));
+    const ProgramSpec spec = MakeSingleKernelSpecForQueuedBuilds(
+        "void kernel_main() {\n    volatile unsigned long long queued_builds_test = " + unique +
+        "ull;\n    (void)queued_builds_test;\n}\n");
     const distributed::MeshCoordinateRange devices(mesh_device_->shape());
     auto& telemetry = BuildCacheTelemetry::inst();
-    if (!telemetry.is_enabled()) {
+    const bool telemetry_was_enabled = telemetry.is_enabled();
+    if (!telemetry_was_enabled) {
         telemetry.enable();
     }
+    const auto restore_telemetry = ttsl::make_cleanup([&] {
+        if (!telemetry_was_enabled) {
+            telemetry.disable();
+        }
+    });
+
+    // What earlier tests queued is finished first, so that the counts below are this spec's.
+    const size_t kernels_built_before = dry_run::finish_queued_builds(/*drop_queued=*/false);
+    const uint32_t compiled_before = telemetry.get_compile_count();
 
     internal::dry_run::queue_kernel_builds(*mesh_device_, devices, spec);
     // Runs the queue to its end on this thread and the executor's.
-    dry_run::finish_queued_builds(/*drop_queued=*/false);
+    const size_t kernels_built_after = dry_run::finish_queued_builds(/*drop_queued=*/false);
+    EXPECT_EQ(kernels_built_after, kernels_built_before + 1) << "the queue did not build the spec's one kernel";
+    const uint32_t compiled_by_the_queue = telemetry.get_compile_count();
+    EXPECT_GT(compiled_by_the_queue, compiled_before) << "nothing was compiled for a source no run has seen";
 
-    const uint32_t compiled_by_now = telemetry.get_compile_count();
     Program program(*mesh_device_, spec);
     EXPECT_TRUE(program.impl().is_compiled());
-    EXPECT_EQ(telemetry.get_compile_count(), compiled_by_now) << "the constructor compiled a kernel the queue built";
+    EXPECT_EQ(telemetry.get_compile_count(), compiled_by_the_queue)
+        << "the constructor compiled a kernel the queue built";
 }
 
 TEST_F(ProgramSpecTestGen1, CPU_KernelThatDoesNotCompileIsTheConstructorsError) {

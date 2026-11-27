@@ -16,6 +16,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -24,12 +25,19 @@
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/experimental/context/metal_env.hpp>
+#include <internal/dry_run.hpp>
 #include <tt-metalium/experimental/dry_run.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <tt-metalium/discovery/system_mesh.hpp>
 #include <tt-metalium/experimental/mock_device/mock_device.hpp>
 #include <tt-metalium/vocabulary/hal_types.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/workload/specification/data_movement_hardware_config.hpp>
+#include <tt-metalium/workload/specification/kernel_spec.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/vocabulary/node_coord.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 
@@ -266,6 +274,58 @@ TEST_F(ChipAccessFixture, AskingForLiveWithSuchADeviceOpenIsFatal) {
     EXPECT_NO_THROW(MetalContext::request_default_chip_access(ChipAccess::Live));
     EXPECT_EQ(context.chip_access(), ChipAccess::Live);
     EXPECT_TRUE(context.get_cluster().chip_io_enabled());
+}
+
+// A ProgramSpec with one data-movement kernel on node (0, 0).
+ProgramSpec make_one_kernel_spec() {
+    ProgramSpec spec;
+    spec.name = "chip_access_spec";
+    spec.kernels = {KernelSpec{
+        .unique_id = KernelSpecName{"dm_kernel"},
+        .source = KernelSpec::SourceCode{"void kernel_main() {}"},
+        .num_threads = 1,
+        .hw_config = DataMovementHardwareConfig{
+            .config_1xx = DataMovementHardwareConfig::DataMovement1XXConfig{
+                .processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0}}}};
+    spec.work_units = std::vector<WorkUnitSpec>{
+        WorkUnitSpec{.name = "work_unit", .kernels = {KernelSpecName{"dm_kernel"}}, .target_nodes = NodeCoord{0, 0}}};
+    return spec;
+}
+
+// The Metal 2.0 invariant on a device without chip access, where work is not sent although no dry run is on (the way
+// the precompile plugin's dry pass opens its devices): the three constructors from a ProgramSpec return compiled
+// objects, as anywhere else, and enqueuing one reaches no chip.
+TEST_F(ChipAccessFixture, SpecConstructorsCompileOnADeviceWithoutChipAccess) {
+    MetalContext::request_default_chip_access(ChipAccess::None);
+    auto mesh = distributed::MeshDevice::create_unit_mesh(0);
+    ASSERT_EQ(mesh->impl().metal_context().chip_access(), ChipAccess::None);
+    ASSERT_FALSE(experimental::dry_run::active());
+    ASSERT_TRUE(internal::dry_run::active(*mesh));
+    Cluster& cluster = mesh->impl().metal_context().get_cluster();
+    const size_t blocked_before = cluster.blocked_chip_io();
+
+    const ProgramSpec spec = make_one_kernel_spec();
+    const distributed::MeshCoordinateRange devices(mesh->shape());
+    {
+        Program program(*mesh, spec);
+        EXPECT_TRUE(program.impl().is_compiled());
+
+        distributed::MeshWorkload from_one_spec(*mesh, spec);
+        distributed::MeshWorkload from_specs(
+            *mesh, std::unordered_map<distributed::MeshCoordinateRange, ProgramSpec>{{devices, spec}});
+        for (distributed::MeshWorkload* workload : {&from_one_spec, &from_specs}) {
+            ASSERT_EQ(workload->get_programs().size(), 1u);
+            for (auto& [range, lowered] : workload->get_programs()) {
+                EXPECT_TRUE(lowered.impl().is_compiled()) << "range " << range;
+            }
+        }
+
+        auto& cq = mesh->mesh_command_queue();
+        distributed::EnqueueMeshWorkload(cq, from_one_spec, /*blocking=*/true);
+        distributed::Finish(cq);
+    }
+    EXPECT_EQ(cluster.blocked_chip_io(), blocked_before);
+    mesh->close();
 }
 
 // A normal initialize that throws after the context was marked initialized and before its firmware initializer exists.

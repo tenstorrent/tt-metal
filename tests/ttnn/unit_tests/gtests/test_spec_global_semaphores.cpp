@@ -24,6 +24,7 @@
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
+#include <internal/dry_run.hpp>
 #include <internal/mesh_device.hpp>
 
 #include "tt_metal/impl/program/program_impl.hpp"
@@ -373,6 +374,75 @@ TEST_F(SpecGlobalSemaphoresTest, CustomSpmdDryLaunchAndPrepareCacheNothingAndCom
     run_dry<CustomSpmdFactory>();
 }
 TEST_F(SpecGlobalSemaphoresTest, MeshDryLaunchAndPrepareCacheNothingAndCompileCompiles) { run_dry<MeshFactory>(); }
+
+// The same on devices without chip access (internal/dry_run.hpp), which is how the precompile plugin's dry pass opens
+// its devices: no dry run is on, and work for the device is not sent all the same. launch and prepare build no
+// workload from ProgramSpecs and cache nothing; compile returns compiled programs. After the devices are opened again
+// with chip access, a launch of the same op builds its workload, caches it and runs.
+class SpecWithoutChipAccessTest : public SpecGlobalSemaphoresTest {
+protected:
+    void SetUp() override {
+        tt::tt_metal::internal::dry_run::request_chip_access(/*live=*/false);
+        SpecGlobalSemaphoresTest::SetUp();
+        if (IsSkipped()) {
+            return;
+        }
+        if (!tt::tt_metal::internal::dry_run::active(*mesh_device_)) {
+            GTEST_SKIP()
+                << "This open keeps chip access (a mock or simulated cluster, the watcher, a profiler, dprint).";
+        }
+    }
+
+    void TearDown() override {
+        SpecGlobalSemaphoresTest::TearDown();
+        tt::tt_metal::internal::dry_run::request_chip_access(/*live=*/true);
+        tt::tt_metal::experimental::dry_run::finish_queued_builds();
+    }
+
+    template <typename Factory>
+    void run_without_chip_access() {
+        using Op = GlobalSemaphoreOp<Factory>;
+        ASSERT_FALSE(tt::tt_metal::experimental::dry_run::active());
+        {
+            const GlobalSemaphore caller = make_semaphore();
+            const Attrs attrs{.global_semaphores = {caller}};
+            const auto args = input();
+            auto& cache = mesh_device_->get_program_cache();
+            (void)ttnn::device_operation::launch<Op>(attrs, args);
+            EXPECT_EQ(cache.num_entries(), 0u) << "a launch on a device without chip access cached a workload";
+            ttnn::device_operation::prepare<Op>(attrs, args);
+            EXPECT_EQ(cache.num_entries(), 0u) << "a prepare on a device without chip access cached a workload";
+            auto compiled = ttnn::device_operation::compile<Op>(attrs, args);
+            EXPECT_EQ(cache.num_entries(), 0u);
+            for (auto& [range, program] : compiled.workload().get_programs()) {
+                EXPECT_TRUE(program.impl().is_compiled()) << "range " << range;
+            }
+            // The semaphore, the tensors and the compiled program go before their devices do.
+        }
+        tt::tt_metal::experimental::dry_run::finish_queued_builds(/*drop_queued=*/false);
+
+        // The devices again, with chip access.
+        SpecGlobalSemaphoresTest::TearDown();
+        tt::tt_metal::internal::dry_run::request_chip_access(/*live=*/true);
+        SpecGlobalSemaphoresTest::SetUp();
+        ASSERT_NE(mesh_device_, nullptr);
+        ASSERT_FALSE(tt::tt_metal::internal::dry_run::active(*mesh_device_));
+        const GlobalSemaphore caller = make_semaphore();
+        launch<Factory>(Attrs{.global_semaphores = {caller}});
+        EXPECT_EQ(mesh_device_->get_program_cache().num_entries(), 1u);
+        EXPECT_EQ(values(caller), all(1));
+    }
+};
+
+TEST_F(SpecWithoutChipAccessTest, SpmdLaunchAndPrepareCacheNothingCompileCompilesAndALiveLaunchRuns) {
+    run_without_chip_access<SpmdFactory>();
+}
+TEST_F(SpecWithoutChipAccessTest, CustomSpmdLaunchAndPrepareCacheNothingCompileCompilesAndALiveLaunchRuns) {
+    run_without_chip_access<CustomSpmdFactory>();
+}
+TEST_F(SpecWithoutChipAccessTest, MeshLaunchAndPrepareCacheNothingCompileCompilesAndALiveLaunchRuns) {
+    run_without_chip_access<MeshFactory>();
+}
 
 TEST_F(SpecGlobalSemaphoresTest, SpmdMissRejectsStraySemaphore) { run_stray<SpmdFactory>(); }
 TEST_F(SpecGlobalSemaphoresTest, MeshMissRejectsStraySemaphore) { run_stray<MeshFactory>(); }
