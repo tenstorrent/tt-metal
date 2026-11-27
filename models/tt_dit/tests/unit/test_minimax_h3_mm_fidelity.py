@@ -87,7 +87,7 @@ def test_ring_sdpa_flag_beats_default(monkeypatch):
     ],
 )
 def test_block_agmm_mode_on_blackhole(monkeypatch, adaln_curve, flag, expected):
-    """On Blackhole a pruned (10Eros) checkpoint defaults to the BALANCED pins, which the bucketed path runs too:
+    """On Blackhole a pruned (10Eros) checkpoint defaults to the BALANCED pins, which are the bucketed path's:
     ff1 without fp32 Dst accumulation, and the same mode handed to the attention. MINIMAX_H3_AGMM_MODE beats the
     default; ACCURATE leaves the bucketed path on its table."""
     monkeypatch.delenv(AGMM_MODE_FLAG, raising=False)

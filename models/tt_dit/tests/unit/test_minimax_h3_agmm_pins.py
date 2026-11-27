@@ -42,18 +42,25 @@ def _no_flags(monkeypatch):
         monkeypatch.delenv(f"MINIMAX_H3_AGMM_PIN_{k}_{n}", raising=False)
 
 
-@pytest.mark.parametrize("dynamic_length", [True, False], ids=["dynamic", "bucketed"])
-@pytest.mark.parametrize(("layer", "subblock"), [(TO_QKV, (4, 2)), (FF1, (2, 4))], ids=["to_qkv", "ff1"])
-def test_blackhole_balanced_pins(layer, subblock, dynamic_length):
-    """Blackhole's BALANCED to_qkv and ff1 drop fp32 Dst accumulation for an 8-tile subblock, on both paths."""
-    pins = _pins(layer, mode=BALANCED, dynamic_length=dynamic_length)
+@pytest.mark.parametrize(("layer", "blocking"), [(TO_QKV, (8, 7, 12)), (FF1, (8, 6, 16))], ids=["to_qkv", "ff1"])
+def test_blackhole_balanced_pins(layer, blocking):
+    """Blackhole's BALANCED to_qkv and ff1 on the bucketed path: the swept blocking on the transposed grid, with
+    fp32 Dst accumulation off for an 8-tile subblock, still at HiFi2."""
+    pins = _pins(layer, mode=BALANCED, dynamic_length=False)
     assert set(pins) == {"short", "long"}
     for pin in pins.values():
-        (m_block, k_block, n_block), pin_subblock, _, fp32_dest_acc_en = _program(pin)
-        assert pin_subblock == subblock and not fp32_dest_acc_en
+        assert _program(pin) == (blocking, (4, 2), True, False)
         assert pin.compute_kernel_config.math_fidelity == ttnn.MathFidelity.HiFi2
-        assert m_block % subblock[0] == 0 and n_block % subblock[1] == 0
-        assert (layer[0] // ttnn.TILE_SIZE) % k_block == 0
+        assert (layer[0] // ttnn.TILE_SIZE // 4) % blocking[1] == 0  # K_block divides the K tiles per device
+
+
+@pytest.mark.parametrize("layer", [TO_QKV, FF1, TO_OUT], ids=["to_qkv", "ff1", "to_out"])
+def test_blackhole_balanced_leaves_the_dynamic_path(layer):
+    """The Blackhole BALANCED pins were swept on the bucketed path only: dynamic length keeps ACCURATE's."""
+    balanced, accurate = _pins(layer, mode=BALANCED), _pins(layer, mode=ACCURATE)
+    assert {name: _program(pin) for name, pin in balanced.items()} == {
+        name: _program(pin) for name, pin in accurate.items()
+    }
 
 
 def test_blackhole_accurate_keeps_its_pins():
@@ -73,7 +80,10 @@ def test_blackhole_accurate_keeps_its_pins():
 
 def test_balanced_lists_only_the_layers_it_changes():
     """to_out has no BALANCED pin: ACCURATE's on the dynamic-length path, the table on the bucketed one."""
-    assert _program(_pins(TO_OUT, mode=BALANCED)["long"]) == _program(_pins(TO_OUT, mode=ACCURATE)["long"])
+    assert _program(_pins(TO_OUT, grid=WORMHOLE, mode=BALANCED)["long"]) == _program(
+        _pins(TO_OUT, grid=WORMHOLE, mode=ACCURATE)["long"]
+    )
+    assert _program(_pins(FF1, grid=WORMHOLE, mode=BALANCED)["long"]) == ((12, 7, 12), (2, 4), True, False)
     assert _pins(TO_OUT, mode=BALANCED, dynamic_length=False) is None
 
 

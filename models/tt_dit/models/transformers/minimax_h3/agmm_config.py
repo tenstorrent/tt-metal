@@ -116,8 +116,8 @@ def resolve_agmm_mode(
 
 class AgmmLayerPin(NamedTuple):
     """One layer's pinned program: the (M, K, N) blocking per length class, the worker-grid orientation, the
-    subblock and whether Dst accumulates in fp32. A `bucketed` pin also replaces the length-keyed table on the
-    bucketed path."""
+    subblock and whether Dst accumulates in fp32. A `bucketed` pin is the bucketed path's: there it replaces the
+    length-keyed table, and the dynamic-length path does not take it."""
 
     blockings: dict[str, tuple[int, int, int]]
     transpose_core_grid: bool
@@ -135,20 +135,20 @@ AGMM_PINS: dict[tuple[int, int], dict[AgmmMode, dict[tuple[int, int], AgmmLayerP
             (5376, 7168): AgmmLayerPin({"short": (6, 3, 16), "long": (4, 3, 16)}, transpose_core_grid=False),
             (7168, 1344): AgmmLayerPin({"short": (6, 8, 6), "long": (6, 8, 6)}, transpose_core_grid=True),
         },
-        # fp32 dest accumulation off leaves Dst 8 tiles, so the subblocks double. PROVISIONAL blockings: today's
-        # bucketed-path ones, until the t769 sweep replaces them.
+        # The bucketed path's, swept there on 4x8 (9216 rows per device): against its length-keyed table the M_block
+        # of 8 gives most of the gain; fp32 dest accumulation off leaves Dst 8 tiles, so the subblocks double.
         AgmmMode.BALANCED: {
             (5376, 5376): AgmmLayerPin(
-                {"short": (4, 6, 16), "long": (4, 6, 16)},
+                {"short": (8, 7, 12), "long": (8, 7, 12)},
                 transpose_core_grid=True,
                 subblock=(4, 2),
                 fp32_dest_acc_en=False,
                 bucketed=True,
             ),
             (5376, 7168): AgmmLayerPin(
-                {"short": (6, 3, 16), "long": (6, 3, 16)},
+                {"short": (8, 6, 16), "long": (8, 6, 16)},
                 transpose_core_grid=True,
-                subblock=(2, 4),
+                subblock=(4, 2),
                 fp32_dest_acc_en=False,
                 bucketed=True,
             ),
@@ -233,9 +233,9 @@ def agmm_pins(
     mode: AgmmMode | str | None = None,
     dynamic_length: bool = True,
 ) -> dict[str, AgmmPin] | None:
-    """The AGMM program of a `(K, N)` layer per length class in `mode` (`resolve_agmm_mode`): the mode's pin for
-    the layer, else its ACCURATE pin. `compute_kernel_config` is the caller's, with the pin's Dst accumulation.
-    Classes with the same blocking share one pin.
+    """The AGMM program of a `(K, N)` layer per length class in `mode` (`resolve_agmm_mode`): the mode's
+    dynamic-length pin for the layer, else its ACCURATE pin. `compute_kernel_config` is the caller's, with the pin's
+    Dst accumulation. Classes with the same blocking share one pin.
 
     With `dynamic_length` off (the bucketed path) only the mode's own `bucketed` pin applies; None without one,
     and the layer keeps the length-keyed table (`agmm_kwargs`)."""
@@ -245,7 +245,9 @@ def agmm_pins(
         if device_grid not in AGMM_PINS:
             raise ValueError(f"dynamic_length has no pinned AGMM blockings for the {device_grid} compute grid")
         pins_by_mode = AGMM_PINS[device_grid]
-        layer = pins_by_mode.get(mode, {}).get((k, n)) or pins_by_mode[AgmmMode.ACCURATE].get((k, n))
+        layer = pins_by_mode.get(mode, {}).get((k, n))
+        if layer is None or layer.bucketed:
+            layer = pins_by_mode[AgmmMode.ACCURATE].get((k, n))
         if layer is None:
             raise ValueError(f"dynamic_length has no pinned AGMM blocking for (K, N)={(k, n)}; TP=4 layouts only")
     else:
