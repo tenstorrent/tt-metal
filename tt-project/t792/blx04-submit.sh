@@ -17,6 +17,10 @@ ttp occupancy blx04 --step test >/dev/null || { echo "blx04 held by a live strea
 if tt-device-mcp status 2>&1 | sed -n '/^RUNNING/,/^RECENT/p' | grep -q 'fasth3/'; then
   echo "a FastH3 job is already running or queued on blx04"; exit 75
 fi
+# disk: checked here, before the submit, so a full disk never costs the box a handover
+use=$(df --output=pcent /home | tail -1 | tr -dc 0-9); [ "$use" -le 93 ] || { echo "/home at ${use}%"; exit 75; }
+gb=$(timeout 60 du -sxBG /home/smarton/fasth3/data 2>/dev/null | cut -f1 | tr -dc 0-9) || true
+[ "${gb:-0}" -le 800 ] || { echo "~/fasth3/data ${gb}G"; exit 75; }
 $R/templates/device-lint.sh g15blx04 --workdir "$WD" --env "$ENV" --timeout "$TO" ${NEEDS:+--needs "$NEEDS"} "$TASK" $CMD
 out=$(cd "$WD" && ttp lock blx04-device -- tt-device-mcp run-bg "$CMD" -w "$WD" -e "$ENV" -t "$TO" --preemptable 2>&1)
 echo "$out"

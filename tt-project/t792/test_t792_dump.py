@@ -83,5 +83,9 @@ def test_t792_dump(mesh_device):
             pipeline(PROMPTS[seed % len(PROMPTS)], seed=seed, num_frames=FRAMES, height=768, width=1344, num_inference_steps=5)
             logger.info(f"T792 dump seed {seed} clip took {time.perf_counter() - started:.1f} s")
             assert not SAVE_TO, f"seed {seed}: the clip never reached MiniMaxH3Vae.decode"
+        if "T792_SEAM" in os.environ:  # same model load: the saved latents decoded at overlap 64 and 32
+            from models.tt_dit.tests.models.minimax_h3.test_t792_host import _seam
+
+            _seam(pipeline.vae, Path(os.environ["T792_SEAM"]))
     finally:
         MiniMaxH3Vae.decode = decode

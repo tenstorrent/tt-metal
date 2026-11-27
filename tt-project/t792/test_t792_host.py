@@ -106,29 +106,29 @@ def _psnr(ref: np.ndarray, planes: np.ndarray) -> dict:
     }
 
 
-def _seam(vae):
+def _seam(vae, out: Path = OUT):
     files = sorted(Path(LATENTS).glob("c*_s*.pt"))
     assert files, f"no c*_s*.pt under {LATENTS}"
     for overlap in (64, 32):
         if overlap != 64:
             vae.decode_tile_overlap, vae.pack_spare_columns = overlap, True
         for path in files:
-            out = OUT / f"o{overlap}" / "planes" / f"{path.stem}.npy"
-            if out.exists():
+            planes_path = out / f"o{overlap}" / "planes" / f"{path.stem}.npy"
+            if planes_path.exists():
                 continue
             if time.time() > DEADLINE:
                 logger.info(f"T792 out of time before seam overlap {overlap} {path.stem}")
                 return
             planes = np.asarray(vae.decode(torch.load(path, map_location="cpu").float(), output_type="yuv420"))
-            out.parent.mkdir(parents=True, exist_ok=True)
-            with open(out.with_suffix(".tmp"), "wb") as f:
+            planes_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(planes_path.with_suffix(".tmp"), "wb") as f:
                 np.save(f, planes)
-            out.with_suffix(".tmp").rename(out)
+            planes_path.with_suffix(".tmp").rename(planes_path)
             if overlap == 32:
-                ref = np.load(OUT / "o64" / "planes" / out.name, mmap_mode="r")
+                ref = np.load(out / "o64" / "planes" / planes_path.name, mmap_mode="r")
                 logger.info(f"T792 row {json.dumps({'seam': path.stem, 'vs_overlap64': _psnr(ref, planes)})}")
             del planes
-    (OUT / "done.seam").touch()
+    (out / "done.seam").touch()
 
 
 @pytest.mark.parametrize(("mesh_device", "device_params"), MESH_4X8_RING, indirect=["mesh_device", "device_params"])

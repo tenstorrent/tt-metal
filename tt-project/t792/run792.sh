@@ -2,7 +2,8 @@
 # t792 blx04 broker job: one VAE-only H3 decode arm (test_t792_vae.py), or the branch's own bitwise device test.
 #   run792.sh arm <name> <wpc> <overlap> [chunks=14,9] [reps=3] [ref arm|-] [latents dir]
 #   run792.sh bitwise | packed      (the branch's stub-decoder device tests)
-#   run792.sh dump                  (test_t792_dump.py: 10Eros clips of 5 seeds at 243 frames, latents to $R/lat)
+#   run792.sh dump                  (test_t792_dump.py: 10Eros clips of 5 seeds at 243 frames, latents to $R/lat;
+#                                    then, in the same model load and while time is left, the seam decodes below)
 #   run792.sh host                  (test_t792_host.py, one model load: clip assembly after or beside the decode and
 #                                    tile overlap 64 or 32, at 10 s and 6 s, on the box as it is: no load added)
 #   run792.sh seam                  (test_t792_host.py: the latents in $R/lat decoded at overlap 64 and at 32, planes
@@ -18,6 +19,7 @@ MODE=${1:?arm|bitwise|packed|dump|host|seam}; PIN=; case $MODE in *@*) PIN=${MOD
 R=/home/smarton/fasth3/data/t792; D=/home/smarton/fasth3/tt-metal/tt-project/t792
 B=/home/smarton/fasth3/tt-metal/tt-project/worktrees/t764; G=/home/smarton/fasth3/tt-metal
 T0=$(date +%s); END=$((T0 + ${T792_BUDGET:-570}))
+# the device lint wants these two lines in the job script; blx04-submit.sh runs the same check before the submit
 use=$(df --output=pcent /home | tail -1 | tr -dc 0-9); [ "$use" -le 93 ] || { echo "[t792] /home at ${use}%"; exit 5; }
 gb=$(timeout 120 du -sxBG /home/smarton/fasth3/data | cut -f1 | tr -dc 0-9); [ "${gb:-0}" -le 800 ] || { echo "[t792] ~/fasth3/data ${gb}G"; exit 5; }
 git -C $B diff --quiet dd353bb06b04 -- models ttnn tt_metal || { echo "[t792] build tree $B differs from dd353bb06b04"; exit 3; }
@@ -38,7 +40,8 @@ case $MODE in
   arm) NAME=${2:?name}; WPC=${3:?wpc}; OVERLAP=${4:?overlap}; CHUNKS=${5:-14,9}; REPS=${6:-3}; REF=${7:--}; LAT=${8:-}
     cp $D/test_t792_vae.py $T/test_t792_vae.py; SEL="$T/test_t792_vae.py -k test_t792";;
   bitwise) NAME=bitwise; PASSN=2; SEL="$T/test_stitch_device_minimax_h3.py -k test_batched_calls_match_one_wave_per_call_bitwise";;
-  dump) NAME=dump; LAT=$R/lat; cp $D/test_t792_dump.py $T/test_t792_dump.py; SEL="$T/test_t792_dump.py -k test_t792_dump"
+  dump) NAME=dump; LAT=$R/lat; cp $D/test_t792_dump.py $D/test_t792_host.py $T/; SEL="$T/test_t792_dump.py -k test_t792_dump"
+    export T792_SEAM=$R/out/seam
     export H3_TRANSFORMER_FILE=/home/smarton/models/10eros-max/10Eros_Max_h3_8stepTURBO_beta7_fix1.safetensors
     export H3_TRANSFORMER_LAYOUT=comfy_pruned MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1 MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1
     export TT_DIT_CACHE_DIR=/home/smarton/fasth3/data/t648/dit_cache/eros  # #764's runs on this build loaded from it
@@ -64,6 +67,7 @@ echo "[t792] $* host=$(hostname) code=$SHA build=$(git -C $B rev-parse HEAD) $(d
 cat run.last.log >> run.log
 RC=6
 if [ $MODE = dump ]; then
+  [ -e $R/out/seam/done.seam ] && touch $R/out/seam/done
   if [ "$prc" = 0 ] && [ $(ls $LAT/c*_s*.pt 2>/dev/null | wc -l) -ge 5 ]; then touch done; RC=0; elif [ "$prc" = 0 ]; then RC=7; fi
 elif [ -n "$MARKS" ]; then
   ok=1; for m in $MARKS; do [ -e done.$m ] || ok=0; done
