@@ -4,9 +4,9 @@
 """Up-front precompile for a ttnn pytest run.
 
 Before the tests run for real, every test body runs once in a dry run (ttnn.device.BeginDryRun): nothing is sent to
-the device, and each program the body would have launched has its kernel builds queued in the background. The real
-pass then finds the kernels in Metal's kernel cache and its tests do not wait for them. Builds still queued when the
-real pass starts go on behind it, in the order the tests need them.
+the device, and each program the body would have launched has its kernel builds queued. The queue is built between
+the two passes, with no device open and no test running, and the real pass starts when the last build is done: it
+finds the kernels in Metal's kernel cache and its tests do not wait for them.
 
     pytest -p tests.plugins.precompile <tests>          PRECOMPILE=on|off|auto (default auto)
 
@@ -448,6 +448,12 @@ def pytest_pyfunc_call(pyfuncitem):
     return True
 
 
+def _before_real_pass(ttnn):
+    """Called once between the passes: the dry pass has closed its devices, and with the build barrier every queued
+    build has been joined. Next, pytest sets up the first real test. The place for what has to be done to the board
+    before real opens, and nowhere else. Empty."""
+
+
 @pytest.hookimpl(tryfirst=True)
 def pytest_runtestloop(session):
     start = time.monotonic()
@@ -474,9 +480,11 @@ def pytest_runtestloop(session):
     unmark_read_backs = _mark_read_backs(ttnn) if _DRY_DATA else None
     start = time.monotonic()
     _STATE["dry"] = True
-    # Experiment, PRECOMPILE_BUILD=after: no kernel is built during the dry pass; everything it found is built when
-    # it ends, and the real pass starts once that is done.
-    build_after = os.environ.get("PRECOMPILE_BUILD") == "after"
+    # The build stage is a barrier: no kernel is built during the dry pass, everything it found is built when it ends,
+    # and pytest sets up the first real test only after the last build was joined. So no fixture opens a device while
+    # compilers run. PRECOMPILE_BUILD=behind is the earlier behaviour, for comparison: builds start as they are queued
+    # and go on behind the real pass.
+    build_after = os.environ.get("PRECOMPILE_BUILD") != "behind"
     try:
         ttnn._ttnn.device.SetDryPass(True)
         # The devices of the dry pass are opened without chip access: host state only, nothing reset or launched.
@@ -528,13 +536,15 @@ def pytest_runtestloop(session):
         print(
             f"\nPRECOMPILE: builds after the dry pass took {time.monotonic() - start - dry_seconds:.1f} s", flush=True
         )
+    _before_real_pass(ttnn)
     print(
         f"\nPRECOMPILE: on ({why}). Dry pass over {len(items)} tests took {dry_seconds:.1f} s "
         f"({_STATE['bodies']} bodies, {_STATE['ended_early']} ended early, {_STATE['timed_out']} timed out; "
         f"{_STATE['body_seconds']:.1f} s in bodies; ended by: "
         f"{', '.join(f'{rule} {count}' for rule, count in sorted(_STATE['ended_by'].items()))}). "
         f"Kernels: {present} already present, "
-        f"{_kernels_in_cache() - present} built so far; queued builds go on behind the real pass. "
+        f"{_kernels_in_cache() - present} built so far; "
+        f"{'every queued build is done' if build_after else 'queued builds go on behind the real pass'}. "
         f"Chip accesses attempted in the dry pass: {ttnn._ttnn.device.BlockedChipAccesses()}. "
         f"Dry-pass opens that kept chip access (reset, firmware, launch): {sum(fallbacks.values())}"
         f"{' (' + ', '.join(f'{reason} {count}' for reason, count in sorted(fallbacks.items())) + ')' if fallbacks else ''}.",
