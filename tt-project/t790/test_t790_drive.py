@@ -6,7 +6,8 @@ One H3 model at 4 forwards with dense attention (task t2va, yuv420, warmup off, 
 once for every clip length in T790_FRAMES (a comma list; one unit folder <model>_f<frames> each under T790_OUT):
 per length a cold eager gen, then T790_REPS timed traced gens (seed = rep), each saved as seed<rep>.mp4 for the
 quality compare. `fasth3` is FastVideo's FastH3 Preview v1 dense-datafree adapter on base H3, on the
-bundle's own rungs (no step count is passed: the pipeline reads them from the manifest); `eros4` is 10Eros-Max as
+bundle's own rungs (no step count is passed: the pipeline reads them from the manifest); `fasth3sol` is the same
+with the tree's training-free Sol attention (run790.sh sets H3_SOL_ATTN=1); `eros4` is 10Eros-Max as
 sulphur serves it, on 5 grid points. Stage lines are #793's (test_t793_drive.py, #697's method): the pipeline's own
 SectionStart, SectionEnd and DenoiseStep events, and the start of each step from `transformer.set_sol_dense_step`.
 A rerun skips the timed reps already there; `done.r<reps>` marks the unit complete.
@@ -46,6 +47,7 @@ MODELS = {
     "fasth3": (MiniMaxH3TurboPipeline, dict(lora_path=FASTH3, lora_strength=1.0, video_shift=12.0, audio_shift=3.0), None),
     "eros4": (MiniMaxH3Pipeline, {}, 5),
 }
+MODELS["fasth3sol"] = MODELS["fasth3"]
 PROMPT = (
     "A red fox trots across a snowy meadow at sunrise toward the camera, breath steaming, pine forest behind, "
     "soft golden light, the camera tracks back slowly"
@@ -193,7 +195,7 @@ def test_t790(mesh_device):
     if not units:
         return
     hooked = _hook_step_starts()
-    if MERGED and MODEL == "fasth3":
+    if MERGED and MODEL.startswith("fasth3"):
         _read_merged()
     pipeline = cls.create_pipeline(
         mesh_device=mesh_device,
@@ -214,7 +216,7 @@ def test_t790(mesh_device):
         video, rec = _gen(pipeline, rep, steps, frames)
         est[frames, "timed"] = rec["wall_s"] + 15  # and the export below
         rec.update(rep=rep, seed=rep, kind=kind, model=MODEL, frames=frames, forwards=len(rec["step_own_ms"]))
-        rec.update(rungs=rungs, step_hooks=hooked, host=os.uname().nodename, utc=time.strftime("%F %T", time.gmtime()))
+        rec.update(rungs=rungs, step_hooks=hooked, sol=os.environ.get("H3_SOL_ATTN", "0"), host=os.uname().nodename, utc=time.strftime("%F %T", time.gmtime()))
         if kind == "timed":
             export_video_audio_yuv(
                 video.video,

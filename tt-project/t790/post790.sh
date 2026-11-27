@@ -18,7 +18,7 @@ one() { # one <unit> <seed>
   grep -qs '^VB ' $O/$tag.log && say "$tag done" || say "$tag FAILED: $(tail -1 $O/$tag.log | cut -c1-200)"
 }
 for pass in 1 2; do
-  for s in 0 1 2 3 4; do for u in fasth3_f158 eros4_f158 fasth3_f243 eros4_f243; do
+  for s in 0 1 2 3 4; do for u in fasth3_f158 eros4_f158 fasth3_f243 eros4_f243 fasth3sol_f158 fasth3sol_f243; do
     while [ "$(jobs -rp | wc -l)" -ge "$PAR" ]; do wait -n; done
     one $u $s &
   done; done; wait
@@ -31,6 +31,13 @@ for fr in 158 243; do for s in 0 1 2 3 4; do
     -frames:v 1 -q:v 3 $Q/f${fr}_s$s.jpg < /dev/null
   nice -n 19 ffmpeg -v error -y -i $a -i $b -filter_complex \
     "[0:v]select='eq(n\,$m)'[a];[1:v]select='eq(n\,$m)'[b];[a][b]hstack" -frames:v 1 -q:v 3 $Q/mid_f${fr}_s$s.jpg < /dev/null
+done; done
+for fr in 158 243; do for s in 0 1 2 3 4; do  # dense over Sol, the same checkpoint and seed
+  a=$R/out/fasth3_f$fr/seed$s.mp4; c=$R/out/fasth3sol_f$fr/seed$s.mp4; [ -s $a ] && [ -s $c ] || continue
+  n=$((fr / 8))
+  nice -n 19 ffmpeg -v error -y -i $a -i $c -filter_complex \
+    "[0:v]select='not(mod(n\,$n))',scale=448:256,tile=8x1[a];[1:v]select='not(mod(n\,$n))',scale=448:256,tile=8x1[b];[a][b]vstack" \
+    -frames:v 1 -q:v 3 $Q/sol_f${fr}_s$s.jpg < /dev/null
 done; done
 : > $Q/audio.txt
 for f in $R/out/*/seed*.mp4; do

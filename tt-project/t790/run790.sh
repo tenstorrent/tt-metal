@@ -1,7 +1,9 @@
 #!/bin/bash
 # t790 blx04 broker job: one H3 model at 4 forwards with dense attention, loaded once for every clip length of a
 # comma list (test_t790_drive.py).
-#   run790.sh <fasth3|eros4> <frames[,frames]> [reps=5]
+#   run790.sh <fasth3|fasth3sol|eros4> <frames[,frames]> [reps=5]
+# fasth3sol: fasth3 with this tree's training-free Sol attention on every forward (H3_SOL_ATTN=1, tau 1.0): the
+#         sparse step of the same tree and checkpoint (not the trained VSA mask, whose backend TT does not have).
 # fasth3: FastVideo FastH3 Preview v1, the bundle's dense-datafree adapter on base H3, on the bundle's own rungs
 #         (code: worktrees/t790 at COMMIT.t790). eros4: 10Eros-Max as sulphur serves it, on 5 grid points.
 # Python comes from worktrees/t790; the binaries from a built tree whose ttnn and tt_metal equal the ltx-rt tip
@@ -44,8 +46,9 @@ NEED="$MINIMAX_H3_MODEL_PATH/transformer $C/dit_cache/all/minimax-h3/text_encode
 case $MODEL in
   eros4) export H3_TRANSFORMER_FILE=/home/smarton/models/10eros-max/10Eros_Max_h3_8stepTURBO_beta7_fix1.safetensors
     export H3_TRANSFORMER_LAYOUT=comfy_pruned; NEED="$NEED $H3_TRANSFORMER_FILE $H3_TRANSFORMER_FILE.sha256ok";;
-  fasth3) F=/home/smarton/models/fasth3-preview-v1-lora; NEED="$NEED $F/adapter_manifest.json $F/dense-datafree/adapter_model.safetensors";;
+  fasth3|fasth3sol) F=/home/smarton/models/fasth3-preview-v1-lora; NEED="$NEED $F/adapter_manifest.json $F/dense-datafree/adapter_model.safetensors";;
   *) echo "[t790] bad model $MODEL"; exit 3;; esac
+[ $MODEL = fasth3sol ] && export H3_SOL_ATTN=1 H3_SOL_TAU=1.0
 for f in $NEED; do [ -r $f ] || { echo "[t790] missing $f"; exit 3; }; done
 mkdir -p $R/tmp $TT_METAL_CACHE $K/dit/minimax-h3
 for e in $C/dit_cache/all/minimax-h3/*/; do
@@ -55,7 +58,7 @@ done
 rm -rf $K/dit/minimax-h3/transformer_resident_adaln_adapter_model_*/.*.staging-*  # what a killed cold fill leaves
 MG=$K/merged/fasth3_dense_datafree_merged.safetensors
 filled() { ls -d $K/dit/minimax-h3/transformer_resident_adaln_adapter_model_*/TP4_* > /dev/null 2>&1; }
-if [ $MODEL = fasth3 ]; then
+if [ ${MODEL%sol} = fasth3 ]; then
   if filled; then rm -f $MG $MG.sha256; elif [ -r $MG ]; then export T790_MERGED=$MG; fi
 fi
 DRV=$W/models/tt_dit/tests/models/minimax_h3/test_t790_drive.py
@@ -80,6 +83,6 @@ elif [ $(($(date +%s) - A0)) -ge 150 ] && { [ "$prc" = 124 ] || [ "$prc" = 137 ]
   RC=7; echo "[t790] timed out after a long run, caches kept" | tee -a run.log
 else echo "[t790] $MODEL f$FRAMES did not pass" | tee -a run.log; RC=${prc/#0/6}; fi
 # a fasth3 job that ran out of time must at least have written the merged transformer's cache, or a rerun repeats it
-if [ $RC = 7 ] && [ $MODEL = fasth3 ] && ! filled; then
+if [ $RC = 7 ] && [ ${MODEL%sol} = fasth3 ] && ! filled; then
   RC=8; echo "[t790] the merged transformer's cache was not written within one job: no rerun" | tee -a run.log; fi
 echo "T790_EXIT=$RC"; exit $RC
