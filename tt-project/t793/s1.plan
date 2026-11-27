@@ -1,0 +1,10 @@
+# t793 stage 1: <model> <frames> <task> <arms> <reps>; 243 frames = 10 s, 158 = 6 s, 124 = NVIDIA's 5 s
+# 10Eros-Max, 4 forwards, t2v with audio: NVIDIA's 3.73 s clip first, then its 5 s clip
+eros4 243 t2v dense,sol 3
+eros4 124 t2v dense,sol 3
+# h3-lightx2v (4 forwards) at 10 s
+lightx2v 243 t2v dense,sol 3
+# one fl2v 6 s clip, for the first-frame VAE encode
+eros4 158 fl2v dense 3
+# standard h3, 50 steps, 6 s (a second rep only if it fits)
+base 158 t2v dense 2
