@@ -16,7 +16,8 @@ BLOCKS = 50
 ROWS = ("op_ms", "math_kernel_ms", "MM-MATH-ISSUE_ms", "MM-DST-ACQUIRE_ms", "MM-ADDCMUL-PHASE@TRISC_1_ms",
         "CB-COMPUTE-WAIT-FRONT@TRISC_0_ms", "MM-IN0-WAIT_ms", "MM-IN1-WAIT_ms", "MM-PARTIALS-WAIT_ms",
         "MM-ADDEND-WAIT_ms", "CB-COMPUTE-RESERVE-BACK@TRISC_2_ms", "MM-OUT-RESERVE_ms", "MM-DST-WAIT_ms",
-        "MM-ADDCMUL-PHASE@TRISC_2_ms")  # fmt: skip
+        "MM-ADDCMUL-PHASE@TRISC_2_ms", "MM-SWIGLU-ACQUIRE_ms", "MM-SWIGLU-COPY_ms", "MM-SWIGLU-SILU_ms",
+        "MM-SWIGLU-MUL_ms", "MM-SWIGLU-DST-WAIT_ms", "MM-SWIGLU-PACK_ms")  # fmt: skip
 
 profiles = {}  # (op, rows, box) -> folder
 for d in sorted(glob.glob(f"{R}/prof_{SNAP}/*_table")):
@@ -53,7 +54,7 @@ for path in sorted(glob.glob(f"{X}/exa-ops-t791-*/ops_*/ops_*.jsonl") + glob.glo
     for fid, ms in table.items():
         host = next(r["host_ms"] for r in done if r["key"] is None and r["fid"] == fid)
         print(f"- table {fid}: {ms} ms (host returns after {host} ms)")
-    ref = table.get("hifi2")
+    ref = table.get("ref_hifi2", table.get("hifi2"))  # a variant op times today's op in the same job
     for fid in ("hifi2", "lofi"):
         pinned = sorted((r for r in done if r["key"] is not None and r["fid"] == fid), key=lambda r: r["ms"])
         for r in pinned[:3]:

@@ -5,6 +5,11 @@
 #   to_qkv             ColParallelLinear 5376 -> 3 x 1792 per device                 (all-gather matmul)
 #   to_out             ColParallelLinear 7168 -> 1344 per device + addcmul           (all-gather matmul)
 #   ff2     FF down    RowParallelLinear 3584 per device -> 5376 + addcmul           (matmul + reduce-scatter)
+# to_out variants (seeds only, and today's to_out timed first and last in the same job as ref_hifi2, ref2_hifi2):
+#   to_out_rp          RowParallelLinear 1792 per device -> 5376 + addcmul           (matmul + reduce-scatter)
+#   to_out_bf8         to_out fed bfp8 activations (cast not timed)                  (all-gather matmul)
+#   to_out_cast8       to_out with activation_dtype bfp8 (cast inside the call)      (all-gather matmul)
+#   ff1_noact          ff1's matmul without the fused SwiGLU (output twice as wide)  (all-gather matmul)
 # T791_MODE=profile: the device profiler is on (run791.sh sets its env); one warm call, a flush, PROFILE_CALLS
 #   measured calls, a flush. prof791.py turns the profiler's csv into the zone table.
 # T791_MODE=time: ms per call (best of ROUNDS rounds of REPS calls, one host sync per round) and host_ms, the
@@ -54,6 +59,7 @@ AGMM = {
     "to_qkv": (5376, 3 * 7168, {"chunks": 3}, 5376),
     "ff1": (5376, 14336, {"activation_fn": "swiglu"}, 7168),
     "to_out": (7168, 5376, {}, 1344),
+    "ff1_noact": (5376, 28672, {}, 7168),  # ff1's matmul without the fused SwiGLU: what the epilogue costs
 }
 # Candidates are (M_block, K_block, N_block, subblock_h, subblock_w, last); last is the worker-grid transpose for an
 # all-gather matmul and the reduce-scatter chunk width in matmul blocks for ff2. K_block divides the K tiles one
@@ -61,7 +67,16 @@ AGMM = {
 STEPS = {
     "to_out": ((2, 4, 6, 8, 10, 12, 16), (2, 4, 7, 8, 14, 28), (2, 4, 6, 8, 12, 14, 16, 42)),
     "ff2": ((2, 4, 6, 8, 10, 12), (2, 4, 7, 8, 14, 16), (4, 6, 8, 12, 14, 16, 24)),
+    "to_out_rp": ((2, 4, 6, 8, 10, 12), (2, 4, 7, 8, 14, 28), (4, 6, 8, 12, 14, 16, 24)),
 }
+STEPS["to_out_bf8"] = STEPS["to_out_cast8"] = STEPS["to_out"]
+# Variants of to_out (second run, exabox): to_out_rp is the same linear as a RowParallelLinear (each device
+# multiplies its own 1792 columns, then matmul + reduce-scatter + addcmul like ff2: nothing is gathered);
+# to_out_bf8 feeds the all-gather matmul bfp8 activations (half the bytes on the wire, cast not timed);
+# to_out_cast8 is ColParallelLinear(activation_dtype=bfp8): the cast is inside the timed call.
+VARIANT_OF = {"to_out_bf8": "to_out", "to_out_cast8": "to_out"}
+ROW_PARALLEL = {"ff2": (3584, 5376), "to_out_rp": (1792, 5376)}  # per-device K, N
+SEEDS_ONLY = set(VARIANT_OF)  # no descent: today's blocking, the seeds, then LoFi on the best three
 SUBBLOCKS = ((4, 2), (2, 4), (2, 2))  # 8 tiles: fp32 dest accumulation off; (2, 2): on, as today
 
 
@@ -85,7 +100,7 @@ def _neighbours(c):
         near = steps if at is None else steps[max(0, at - 1) : at + 2]
         out += [(*c[:i], v, *c[i + 1 :]) for v in near if v != c[i]]
     out += [(m, k, n, *sb, last) for sb in SUBBLOCKS if sb != (sb_h, sb_w)]
-    out += [(m, k, n, sb_h, sb_w, (3 - last) if OP == "ff2" else (not last))]
+    out += [(m, k, n, sb_h, sb_w, (3 - last) if OP in ROW_PARALLEL else (not last))]
     return [x for x in out if _valid(x)]
 
 
@@ -101,7 +116,7 @@ def test_t791_ops(mesh_device):
     from models.tt_dit.parallel.config import DiTParallelConfig, ParallelFactor
     from models.tt_dit.parallel.manager import CCLManager
     from models.tt_dit.utils.matmul import FusedMMRSConfig, get_fused_mmrs_config
-    from models.tt_dit.utils.tensor import bf16_tensor_2dshard
+    from models.tt_dit.utils.tensor import typed_tensor_2dshard
 
     OUT.mkdir(parents=True, exist_ok=True)
     log = OUT / f"ops_{OP}_{ROWS}.jsonl"
@@ -138,21 +153,23 @@ def test_t791_ops(mesh_device):
             packer_l1_acc=True,
         )
 
-    def shard(width):
+    def shard(width, dtype=ttnn.bfloat16):
         t = torch.randn(1, 1, ROWS * 8, width)
-        return bf16_tensor_2dshard(t, device=mesh_device, shard_mapping={SP_AXIS: 2, TP_AXIS: 3})
+        return typed_tensor_2dshard(t, mesh_device, {SP_AXIS: 2, TP_AXIS: 3}, dtype=dtype)
 
     torch.manual_seed(0)
-    if OP in AGMM:
-        k, out_features, layer_kwargs, n = AGMM[OP]
+    if VARIANT_OF.get(OP, OP) in AGMM:
+        k, out_features, layer_kwargs, n = AGMM[VARIANT_OF.get(OP, OP)]
+        if OP == "to_out_cast8":
+            layer_kwargs = {**layer_kwargs, "activation_dtype": ttnn.bfloat8_b}
         layer = ColParallelLinear(
             k, out_features, bias=False, mesh_device=mesh_device, mesh_axis=TP_AXIS, ccl_manager=ccl_manager, **layer_kwargs
         )
         width = out_features * (2 if OP == "ff1" else 1)  # ff1 packs [gate | up]
         layer.load_torch_state_dict({"weight": torch.randn(width, k) * 0.02})
-        x = shard(k)
+        x = shard(k, ttnn.bfloat8_b if OP == "to_out_bf8" else ttnn.bfloat16)
         common = dict(parallel_config=parallel_config, force_transpose=False, use_persistent_buffer=False)
-        if OP == "to_out":  # residual + to_out(x) * gate, both per token
+        if VARIANT_OF.get(OP, OP) == "to_out":  # residual + to_out(x) * gate, both per token
             common.update(addcmul_a=shard(5376), addcmul_b=shard(5376))
         table_block = agmm_block_size(k, n, ROWS)
         base = (*table_block, 2, 2, ROWS > n)  # the op's orientation rule with force_transpose off
@@ -177,32 +194,58 @@ def test_t791_ops(mesh_device):
             )
 
     else:
-        assert OP == "ff2", OP
-        k, n = 3584, 5376
+        k, n = ROW_PARALLEL[OP]
         layer = RowParallelLinear(
             4 * k, n, bias=False, mesh_device=mesh_device, mesh_axis=TP_AXIS, fsdp_mesh_axis=None, ccl_manager=ccl_manager
         )
         layer.load_torch_state_dict({"weight": torch.randn(n, 4 * k) * 0.02})
         x, residual, gate = shard(4 * k), shard(n), shard(n)
-        assert has_mmrs_config(ROWS, k, n, full_grid), "no fused MM+RS blocking: the served path would not fuse"
-        register_mmrs_config(ROWS, k, n, full_grid)
-        params = get_fused_mmrs_config(ROWS, k, n, full_grid, 2)
-        cfg0 = params["config"]
-        table_block = (cfg0.M_block_size, cfg0.K_block_size, cfg0.N_block_size)
-        base = (*table_block, cfg0.subblock_h, cfg0.subblock_w, params["chunk_width_in_mm_blocks"])
-        print(f"[t791] ff2 table params {params}", flush=True)
-
-        def table(cfg):
-            return layer.forward_fused_addcmul(
-                x, residual, gate, compute_kernel_config=cfg, use_persistent_buffer=False, mmrs_config=None
-            )
-
         def pinned(c, cfg):
             m, kb, nb, sb_h, sb_w, chunk = c
             mmrs = FusedMMRSConfig(ttnn.CoreCoord(12, 8), m, kb, nb, sb_h, sb_w, None, chunk)
             return layer.forward_fused_addcmul(
                 x, residual, gate, compute_kernel_config=cfg, use_persistent_buffer=False, mmrs_config=mmrs
             )
+
+        if OP == "ff2":
+            assert has_mmrs_config(ROWS, k, n, full_grid), "no fused MM+RS blocking: the served path would not fuse"
+            register_mmrs_config(ROWS, k, n, full_grid)
+            params = get_fused_mmrs_config(ROWS, k, n, full_grid, 2)
+            cfg0 = params["config"]
+            table_block = (cfg0.M_block_size, cfg0.K_block_size, cfg0.N_block_size)
+            base = (*table_block, cfg0.subblock_h, cfg0.subblock_w, params["chunk_width_in_mm_blocks"])
+            print(f"[t791] ff2 table params {params}", flush=True)
+
+            def table(cfg):
+                return layer.forward_fused_addcmul(
+                    x, residual, gate, compute_kernel_config=cfg, use_persistent_buffer=False, mmrs_config=None
+                )
+
+        else:  # no swept blocking for this shape: "table" is ff2's length-independent pin
+            base = (6, 4, 8, 2, 2, 1)
+
+            def table(cfg):
+                return pinned(base, cfg)
+
+    ref = None
+    if OP in VARIANT_OF or OP == "to_out_rp":  # the A/B's other arm in the same job: today's to_out
+        rk, rout, _, rn = AGMM["to_out"]
+        ref_layer = ColParallelLinear(
+            rk, rout, bias=False, mesh_device=mesh_device, mesh_axis=TP_AXIS, ccl_manager=ccl_manager
+        )
+        ref_layer.load_torch_state_dict({"weight": torch.randn(rout, rk) * 0.02})
+        ref_args = dict(
+            parallel_config=parallel_config,
+            force_transpose=False,
+            use_persistent_buffer=False,
+            default_block_size=agmm_block_size(rk, rn, ROWS),
+            addcmul_a=shard(rout),
+            addcmul_b=shard(rout),
+        )
+        ref_x, ref_cfg = shard(rk), compute_config("hifi2")
+
+        def ref():
+            return ref_layer(ref_x, compute_kernel_config=ref_cfg, **ref_args)
 
     print(f"[t791] {OP} rows {ROWS} mode {MODE} grid {full_grid} base {base} seen {len(seen)}", flush=True)
 
@@ -223,7 +266,7 @@ def test_t791_ops(mesh_device):
         if ARM != "table":
             blocking, fid = ARM.split(":")
             c = tuple(int(v) for v in blocking.split(","))
-            c = (*c[:5], c[5] if OP == "ff2" else bool(c[5]))
+            c = (*c[:5], c[5] if OP in ROW_PARALLEL else bool(c[5]))
         call = arm_call(c, fid)
         once(call)  # compiles the programs
         ttnn.synchronize_device(mesh_device)
@@ -274,14 +317,20 @@ def test_t791_ops(mesh_device):
     def timed(fid):
         return {key: rec["ms"] for (f, key), rec in seen.items() if f == fid and key is not None and rec.get("ms")}
 
+    def run_ref(fid):
+        if ref is not None and (fid, None) not in seen:
+            record({"fid": fid, "key": None, "base": list(base), **bench(ref)})
+            print(f"[t791] {OP} {fid}: {seen[(fid, None)]}", flush=True)
+
     complete = True
-    for fid in ("hifi2", "lofi"):
+    run_ref("ref_hifi2")
+    for fid in ("hifi2", "lofi") if OP in STEPS else ("hifi2",):  # FF up and to_qkv at LoFi are #769's arms
         run(None, fid)
     if OP in STEPS:
         while True:
             done = {key for (f, key) in seen if f == "hifi2" and key is not None}
             todo = [c for c in _seeds(base) if c not in done]
-            if not todo and timed("hifi2"):
+            if not todo and timed("hifi2") and OP not in SEEDS_ONLY:
                 best = timed("hifi2")
                 todo = [c for c in _neighbours(min(best, key=best.get)) if c not in done]
             if not todo:
@@ -298,4 +347,5 @@ def test_t791_ops(mesh_device):
                 break
             run(c, "lofi")
     if complete:
+        run_ref("ref2_hifi2")
         (OUT / "ops.complete").write_text("time\n")
