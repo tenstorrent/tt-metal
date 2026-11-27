@@ -13,6 +13,7 @@ the shape contract. Gate: PCC and relative RMS from the golden suite's limits
 (helpers.TOLERANCES / eval.metrics.DEFAULT_TOLERANCES), over all chips together.
 """
 
+import os
 import pytest
 import torch
 import ttnn
@@ -20,7 +21,7 @@ import ttnn
 from eval import metrics
 from ttnn.operations.a2a_wkv_b2 import a2a_wkv_b2
 
-MESH_SHAPE = (2, 4)
+MESH_SHAPE = tuple(int(d) for d in os.environ.get("A2A_MESH", "2x4").split("x"))
 CLUSTER_AXIS = 1
 NUM_LINKS = 2
 ATTN_SHAPE = (1, 96, 160, 512)
@@ -29,7 +30,7 @@ WEIGHT_SCALE = 0.05
 
 _mesh = pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
 _fabric = pytest.mark.parametrize(
-    "device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_2D_TORUS_X}], indirect=True
+    "device_params", [{"fabric_config": getattr(ttnn.FabricConfig, os.environ.get("A2A_FABRIC", "FABRIC_2D_TORUS_X"))}], indirect=True
 )
 
 

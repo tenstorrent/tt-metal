@@ -9,6 +9,7 @@ gated together (PCC + relative RMS, as eval.metrics.check_output does) and the g
 spread is reported as the scale-bug detector.
 """
 
+import os
 import pytest
 import torch
 import ttnn
@@ -27,7 +28,7 @@ REL_RMS_GATE = 0.05
 
 _mesh = pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
 _fabric = pytest.mark.parametrize(
-    "device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_2D_TORUS_X}], indirect=True
+    "device_params", [{"fabric_config": getattr(ttnn.FabricConfig, os.environ.get("A2A_FABRIC", "FABRIC_2D_TORUS_X"))}], indirect=True
 )
 
 

@@ -7,6 +7,7 @@ replay. Dispatch is off the critical path in a trace, so this is close to the pe
 of the slowest chip (plus cross-chip launch skew). Used as the verifier's perf baseline.
 """
 
+import os
 import time
 
 import pytest
@@ -20,7 +21,7 @@ N_REPLAYS = 50
 
 @pytest.mark.parametrize(
     "device_params",
-    [{"fabric_config": ttnn.FabricConfig.FABRIC_2D_TORUS_X, "trace_region_size": 1 << 20}],
+    [{"fabric_config": getattr(ttnn.FabricConfig, os.environ.get("A2A_FABRIC", "FABRIC_2D_TORUS_X")), "trace_region_size": 1 << 20}],
     indirect=True,
 )
 @pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
