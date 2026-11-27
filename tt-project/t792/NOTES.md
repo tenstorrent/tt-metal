@@ -1,65 +1,59 @@
-# t792 notes (H3 VAE decode: several waves per decoder call, tile overlap, stage overlaps)
+# t792 notes (H3 VAE decode and the stages outside the steps)
 
-Branch `ttp/t792-h3-vae-decode-and-the-stages-outside-the`, base ltx-rt f5a3c0431f34, head 84dc215fa1b9
-(diff against base: 4 files, +109/-33, tile overlap only).
-All times PST. Run 3004 handed off `waiting` on the s2 chain at about 00:35 PST 11-27.
+Times are PST. Branch `ttp/t792-h3-vae-decode-and-the-stages-outside-the`, base f5a3c0431f34 (ltx-rt),
+head 663e216688ca. Rewritten 02:15 PST 11-27 (run 3030).
 
-## Code on the branch (opt-in, default path unchanged)
-- e6259f76cc78 + 5079292c30b2 step 3: `H3_VAE_TILE_OVERLAP` (unset = 64) -> `MiniMaxH3Vae(decode_tile_overlap=px)`;
-  set, the strip stitch also packs an extra chunk onto every spare mesh column (`strip_waves`). At 1344x768 overlap 32
-  is a 4x6 grid: 14 chunks = 11 waves (13 today), 9 chunks = 7 waves (8 today).
-- Step 1 (several waves per decoder call, `H3_VAE_WAVES_PER_CALL`, 8a1a17788230 + ca3e1a9f9a45) was taken back out in
-  84dc215fa1b9 at about 00:30 PST, before wpc4 ran: 2 waves per call measured 6-7% slower (below). The code stays in the
-  branch history; if wpc4 is faster than wpc1 after all, bring it back with `git revert 84dc215fa1b9` and run
-  `run792.sh bitwise@<head>` (after removing `out/bitwise/done`, a by-hand skip marker: that unit never ran).
-- CPU tests: `source ../../t792/env.sh && python3 -m pytest --rootdir=. --confcutdir=. -p no:cacheprovider -q
-  models/tt_dit/tests/models/minimax_h3/test_vae_decode_stream_minimax_h3.py` from the worktree: 17 passed at
-  84dc215fa1b9 (30 at ca3e1a9f9a45, with step 1's 13).
-- `ttp checks` (on ca3e1a9f9a45 and again on 84dc215fa1b9) stops at `ltx-unit-tests.sh`: 7 failures in
-  `tests/unit/test_ltx_dit_trace_reload.py` (`'Pipe' object has no attribute 'ccl_manager'`). Not ours: the test reads
-  only `pipelines/ltx/pipeline_ltx.py`, which this branch does not touch; run 2874 (#731) hit the same. LTX is stopped
-  (user #978), so it is not fixed here.
-- Opus review (run 3004, on the diff at 5079292c with both steps): one block, in step 1's warm-up (code now gone);
-  default path confirmed unchanged, overlap-32 plan and stitch confirmed. Not re-run on the smaller diff.
-  Its open nit, not from this diff: the warm-up decodes one chunk, so the held-strip programs of a packed run
-  (slice, concat, row stitch) compile on the first real request, at overlap 64 and 32 alike.
-- `ttp slop --diff`: `MiniMaxH3Vae.__init__` 76 -> 81 lines; nothing else.
+## What is known (all measured, do not rerun)
 
-## Result so far: step 1 gives no gain (blx04 jobs 738 wpc1, 743 wpc2; commit 8a1a1778; seeded noise latents)
-Decode without clip assembly (`total - blend`; `blend` is noisy in this driver, 0.07-1.3 s, page faults):
-| arm | 10 s (14 chunks, 13 waves, 392 units) | 6 s (9 chunks, 8 waves, 252 units) |
-| 1 wave per call | 1.274 / 1.253 / 1.254 s; dispatch 0.67, readback_join 0.42 | 0.782 / 0.784 / 0.782 s |
-| 2 waves per call | 1.357 / 1.336 / 1.338 s; dispatch 0.40, readback_join 0.82 | 0.842 / 0.837 / 0.836 s |
-2 waves per call: planes differ from 1 wave by at most 1 level (112.8 dB, worst frame 104.0 dB).
-Reading: dispatch got cheaper but the wait for the device grew by more: the decode is bound by device compute, a
-batch of 2 costs a chip a little more than two calls of 1. NVIDIA's batching gain does not carry over.
-Step 1's code is out of the branch (84dc215fa1b9). wpc4 still runs, for the record.
+- Units per chip per call, blx04, VAE-only, decode time = total minus clip assembly, 3 reps:
+  1 unit (job 738): 10 s 1.274/1.253/1.254 s, 6 s 0.782/0.785/0.782 s.
+  2 units (job 743): 10 s 1.357/1.336/1.338, 6 s 0.842/0.836/0.835 (planes within 1 level).
+  4 units (job 750): 10 s 1.342/1.346/1.355, 6 s 0.844/0.847/0.845 (53.4 dB against 1 unit on noise).
+  Both batched forms are about 7% slower. Code removed (84dc215fa1b9).
+- The decode's swing on a busy box is the host clip assembly (`blend` in `VAE decode profile`), not the device:
+  #793's 10 s rows (blx04 job 736, data/t793/out/eros4_f243_t2v/{dense,sol}/run.log) had warm decodes of
+  2.13, 2.22, 1.61 and 3.70 s; the device-side stages sum to 1.24-1.26 s every time; `blend` was 0.87, 0.97,
+  0.36 and 2.44 s against 0.08-0.14 s on a quiet box. Same in job 738 (1.268, 0.958, 0.139 s).
+- Sulphur's served path already streams frames (`on_video_frames`, ltx_server/h3.py line 1101), so it already
+  assembles beside the decode. Callers with no frame consumer (benchmark rows, warm-up, non-streamed requests) do not.
 
-## Device jobs (blx04 broker, one FastH3 job at a time; files here)
-- `run792.sh arm|bitwise|packed|dump[@sha] ...` (header explains); output `/home/smarton/fasth3/data/t792/out/<name>/`
-  (`results.jsonl`, `run.log`, `planes/`, `done`); snapshots of the code in `/home/smarton/fasth3/data/t792/snap/<sha>`;
-  build is #764's (`worktrees/t764`, dd353bb06b04).
-- Chain s1 (`ttp detach chain792s1b`, plan `s1.plan`, commit 8a1a1778): wpc1 done (738), wpc2 done (743), wpc4
-  waiting for its turn; `bitwise` is skipped (marker `out/bitwise/done` written by hand, see above). Results `s1.results`, end marker `s1.done`.
-- Chain s2 (`ttp detach chain792s2` = `after792.sh s1 s2`, plan `s2.plan`, commit 84dc215fa1b9): starts when s1 ends.
-  `packed` (stub-decoder device test of the packed plan), `dump` (10Eros-Max, 5 seeds, 243 frames, 4 forwards: saves
-  the latents to `/home/smarton/fasth3/data/t792/lat/c14_s<seed>.pt`), `b64` (default, same driver: the baseline for
-  ov32 and a byte check against wpc1), `ov32` (overlap 32 on the noise latents, 10 s and 6 s), `r64` and `r32` (the
-  5 real latents at overlap 64 and 32), then on the host `seam792.py out/r64 out/r32 out/seam`
-  (`out/seam/seam.log`, `seam.json`, one PNG per clip: reference | overlap 32 | 16x difference).
-  rc file: `tt-project/state/runs/3004/chain792s2.rc`.
+## Code on the branch (all off by default)
 
-## Next (the wake)
-1. `cat s1.results s2.results`; for a failed unit quote the last 20 lines of `out/<name>/run.last.log` and the
-   first error line before naming a cause.
-2. Rows: `out/{wpc4,b64,ov32,r64,r32}/results.jsonl`: compare `profile.total - profile.blend` (b64 vs ov32 at 10 s
-   and 6 s; wpc4 vs wpc1). Expected for overlap 32: about 11/13 of the decode at 10 s (about 0.19 s less).
-   b64's `cmp` against wpc1 must say identical (default path unchanged on the device).
-3. Seams: read `out/seam/seam.log` and look at every PNG (5 seeds). Clean = no line at the tile borders in the
-   overlap-32 panel that the overlap-64 panel lacks. PSNR alone decides nothing.
-4. Seams clean and `packed` passed: the branch at 84dc215fa1b9 goes to review as it is (device-tested on that
-   commit). Seams not clean: nothing lands (`no_push`, outcome rejected).
-5. Still open for the quality gate: VBench and the audio listen need full pipeline clips with the switch on (the
-   decode-only compare covers the video frames only). Steps 4-6 of the spec are a follow-up (filed in run 3004's
-   hand-off as `continue: ...`; do not file it twice).
-6. Unlanded branches that also change `vae_minimax_h3.py`: #767/#768 touch other lines; #482 not checked.
+- `H3_VAE_TILE_OVERLAP=32` -> `MiniMaxH3Vae(decode_tile_overlap=32)`: 4x6 tile grid at 1344x768, extra chunk on the
+  2 spare columns: 11 waves instead of 13 at 10 s, 7 instead of 8 at 6 s. Output changes: needs the seam check.
+- `H3_VAE_ASSEMBLE_BESIDE_DECODE=1` -> `MiniMaxH3Vae(assemble_beside_decode=True)`: a yuv420 decode with no frame
+  consumer assembles its clip while later chunks decode. Same bytes (CPU test fails on base).
+- Review (opus, fresh context, on f5a3c0431f34..7fe27fb96a31): no block, 4 nits, all fixed in 663e216688ca
+  (comments, one redundant condition, an assert that the overlap sits on the latent grid). Device jobs below run
+  7fe27fb96a31: same behaviour for 32 and 64.
+- `ttp checks` on 7fe27fb96a31: 7 failed / 175 passed, the 7 are the known LTX trace-reload tests (memory #796).
+  Rerun on 663e216688ca: state/runs/3030/checks792b.log.
+
+## Jobs queued (new count: 1 exabox run + 3 blx04 jobs; about 10-30 exabox node-minutes, about 20 blx04 minutes)
+
+1. exabox, `t792-vae` (submit log state/runs/3030/sub792b.log, `run=<RUN>` in it): fh792.sh, one model load,
+   test_t792_host.py: per length (10 s, 6 s) idle then loaded host, 4 x (assemble after, beside); then overlap 32
+   idle; then the stub device test of the packing. `--time 10 --repeat 3`. Rows: <run>/results.jsonl.
+   First submit (sub792) was refused by the lint (no disk check before the untar): fixed.
+2. blx04 chain s3 (`chain792.sh s3.plan`, detached as chain792s3, state s3.state, results s3.results):
+   host  -> out/host/results.jsonl (same driver, box as it is, no load added, T792_HOSTS=idle)
+   dump  -> data/t792/lat/c14_s{0..4}.pt (10Eros clips of 5 seeds, the latents the VAE gets)
+   seam  -> out/seam/o64/planes, out/seam/o32/planes (the 5 latents at overlap 64 and 32, one model load)
+   At 02:00 PST every submit was refused by `fasth3-blx04-users-first`: sulphur's `blx04.test-hold` (set 00:30,
+   expires 06:30). Not bypassed. missing-entry note sent (order o128, msg 1064). The chain retries every 45 s
+   for about 4 h; relaunch the same command if it gave up.
+
+## Next step on wake
+
+1. `tt-project/t792/probe.sh` says what ended. `tt-project/exabox/submit.sh fetch <RUN>`; read results.jsonl:
+   per (overlap, chunks, host, assemble): median wall_s, profile.blend, take_s, minflt, forced_switches.
+   Answer: does assembling beside the decode remove the loaded-host swing; which counter moves with the swing;
+   how much faster is overlap 32 (profile total minus blend); did the packed stub test pass (done.packed).
+2. blx04: out/host/results.jsonl the same way; after `seam` is done:
+   `python tt-project/t792/seam792.py $R/out/seam/o64 $R/out/seam/o32 $R/out/seam/check` (R=/home/smarton/fasth3/data/t792),
+   look at the PNGs it writes for each of the 5 seeds.
+3. Overlap 32 stays opt-in unless seams are clean on all 5 seeds; a default flip still needs VBench and a look
+   (follow-up, not this task). Record every Slurm job (id, node, start, end) with `ttp note`.
+4. Hand off done: cells units-1-2-4, overlap-32, vae-6s, vae-10s; receipt o93. Steps 4-6 of the spec (audio decode
+   on idle chips, text encode beside the preamble, LoFi pins) are already filed as a `continue:` follow-up by run
+   3004: do not file it twice.

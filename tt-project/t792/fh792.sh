@@ -17,6 +17,9 @@ trap 'rm -rf $TMPDIR' EXIT
 S=$TMPDIR/snap; T=$S/models/tt_dit/tests/models/minimax_h3
 for f in $FH_OUT/t792-snap.tar $FH_OUT/test_t792_host.py $MINIMAX_H3_MODEL_PATH/vae/config.json; do
   [ -r $f ] || { echo "[t792] missing $f"; exit 3; }; done
+use=$(df --output=pcent / | tail -1 | tr -dc 0-9); [ "$use" -le 88 ] || { echo "[t792] / at ${use}%"; exit 5; }
+use=$(df --output=pcent $FH_OUT | tail -1 | tr -dc 0-9); [ "$use" -le 95 ] || { echo "[t792] $FH_OUT at ${use}%"; exit 5; }
+gb=$(timeout 60 du -sxBG $FH_OUT | cut -f1 | tr -dc 0-9); [ "${gb:-0}" -le 20 ] || { echo "[t792] $FH_OUT ${gb}G"; exit 5; }
 tar -xf $FH_OUT/t792-snap.tar -C $S && cp $FH_OUT/test_t792_host.py $T/ || { echo "[t792] snapshot did not unpack"; exit 3; }
 export PYTHONPATH=$S:$PYTHONPATH
 cd $FH_OUT || exit 3
