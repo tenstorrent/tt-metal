@@ -17,9 +17,14 @@
   scoring scripts (LTX work is stopped; they use ltx_eval in python_env, not the VBench venv).
 - Worker note: `harness/prompts/worker.md`, last section of the local block.
 
-## Left: the exabox route (blocked on the exabox login tunnel, dead since about 06:00 PST 11-27)
-Start only when `timeout 15 ssh -o BatchMode=yes -o ConnectTimeout=8 exabox-login true` passes. Every
-ssh/scp/rsync in `timeout`, through `ttp lock exabox --`.
+## Left: the exabox route (not built; handed to a `continue:` task by run 3106, 06:55 PST 11-27)
+The exabox login node refused new ssh connections on 11-27 ("Exceeded MaxStartups", user msg 1120); the
+Mac tunnel was fine. The shared connection was up at 06:52 PST.
+Rules: never call ssh, scp or rsync on `exabox-login` directly. Every call goes through
+`tt-project/harness/bin/fasth3-exabox-conn ssh '<remote commands>'` (scp: `scp $(fasth3-exabox-conn opts) ...`;
+rsync: `-e "ssh $(fasth3-exabox-conn opts)"`), inside `ttp lock exabox --`. rc 255 means not yet: no
+retry loop, no other route; wait on `fasth3-exabox-conn up`. One call per step (about 10 sessions per
+connection), a poll at most once a minute.
 1. Read `tt-project/exabox/EXABOX.md`, `remote/fh-submit.sh`, `fh-lib.sh`, `fh-job.sbatch`.
 2. Stage once under `/data/smarton/fasth3/`: the VBench venv (it is a uv venv: the uv python under
    `~/.local/share/uv/python/cpython-3.10-linux-x86_64-gnu` must come along, or rebuild it there from
@@ -33,5 +38,5 @@ ssh/scp/rsync in `timeout`, through `ttp lock exabox --`.
 4. Proof: one clip already scored on blx04 (a `VB` log under `/home/smarton/fasth3/data/t807/vb/` or
    `t772/vb/`), same scores within run-to-run noise; report both rows and the Slurm job ids.
 5. Make exabox the default of `--list` when more than about 4 clips are left (`--local` forces blx04;
-   fall back to blx04 when the tunnel is down), update the header, the worker note and a test;
-   `ttp checks --purpose harness`; `ttp obligation receipt o135`.
+   fall back to blx04 while `fasth3-exabox-conn up` fails), update the header, the worker note and a
+   test; `ttp checks --purpose harness`; `ttp obligation receipt o135`.
