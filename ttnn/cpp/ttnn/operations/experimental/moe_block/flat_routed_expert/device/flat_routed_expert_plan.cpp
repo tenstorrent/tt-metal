@@ -874,6 +874,10 @@ FlatRoutedExpertPlan make_plan(
     if (exp_env("FLAT_PSEUDO_PORTS") > 0) {
         p.arena_tiles += 8;
     }
+    // (MEASUREMENT ONLY, FLAT_BANK_PACE set: one tile more - the gate/up bank pacing words, at its old end)
+    if (std::getenv("FLAT_BANK_PACE") != nullptr) {
+        p.arena_tiles += 1;
+    }
     p.gate_up_arena_bytes = gu_bytes;
     p.down_arena_bytes = dn_bytes;
     p.relay_arena_bytes = relay_bytes;

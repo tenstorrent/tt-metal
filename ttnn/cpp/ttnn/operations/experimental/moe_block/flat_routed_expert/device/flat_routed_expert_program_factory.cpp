@@ -472,6 +472,17 @@ FlatProgramHandles add_flat_routed_expert_program(
             options[fmt::format("zz_w1m{}", w)] = m[w];
         }
     }
+    {  // (MEASUREMENT: FLAT_BANK_PACE / FLAT_BANK_LAG / FLAT_BANK_TOK_T / FLAT_BANK_WD, zz_probes.hpp)
+        const auto ev = [](const char* n, uint32_t d) {
+            const char* e = std::getenv(n);
+            return e != nullptr && e[0] != 0 ? uint32_t(std::atoi(e)) : d;
+        };
+        options["zz_bank_pace"] = ev("FLAT_BANK_PACE", 0);
+        options["zz_bank_lag"] = ev("FLAT_BANK_LAG", 4);
+        options["zz_bank_tok_t"] = ev("FLAT_BANK_TOK_T", 1);
+        options["zz_bank_wd"] = ev("FLAT_BANK_WD", 50);
+        options["zz_bank_rep"] = ev("FLAT_BANK_REP", 1);
+    }
     options["zz_no_math"] = std::getenv("FLAT_NO_MATH") ? uint32_t(std::atoi(std::getenv("FLAT_NO_MATH"))) : 0u;
     options["zz_flat_probes"] = std::getenv("FLAT_ZZ_PROBES") != nullptr && std::getenv("FLAT_ZZ_PROBES")[0] == '1';
     options["y_row_major_rows"] = 0;  // (the down kernels': their column width's)
@@ -805,6 +816,12 @@ FlatProgramHandles add_flat_routed_expert_program(
                     .lit(pk(p.relay_cores[p.rectangle_of(gc)]))
                     .a(FlatAddr::Words, x_mcast ? 4 * rect_index[ci] : 4 * part_of(ci));  // (a snake's head: its word)
                 f.cat(gw);
+                if (std::getenv("FLAT_BANK_PACE") != nullptr) {  // (MEASUREMENT: the bank pacing args, RT 11..)
+                    f.a(FlatAddr::Arena, p.arena_tiles * 2048 - 2048).lit(j).lit(p.gate_up_cores_per_weight_slot);
+                    for (uint32_t k = 0; k < p.gate_up_cores_per_weight_slot; ++k) {
+                        f.lit(pk(p.gate_up_cores[p.gate_up_core_index(r, k)]));
+                    }
+                }
                 add_rt(k_x_forwarder, gc, f);
                 set_runtime_args(
                     program.kernels[kc], gc, std::vector<uint32_t>{(cg_ * p.units_per_core) & 1u, part_of(ci)});

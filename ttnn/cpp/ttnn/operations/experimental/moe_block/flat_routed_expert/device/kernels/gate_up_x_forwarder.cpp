@@ -112,6 +112,7 @@ void kernel_main() {
             sem(flat_options::gate_up_data_sem));
         g_done = gr.total == 0;
         ZZ_EMIT("ZZ-GU-BANK", gr.bank);
+        gr.pace_init(11);
     }
     // a short last sub-block: its blocks' pieces past its row tiles holding tokens carry nothing - counted (XARR), not
     // written. The entries (sub-blocks | last one's row tiles << 16) follow the loads list in the mailbox.
@@ -141,6 +142,8 @@ void kernel_main() {
         invalidate_l1_cache();
         if (!g_done) {
             g_done = gr.step();
+        } else if constexpr (zz::bank_pace == 2) {
+            gr.pace_after();  // (a finished core still passes the token on)
         }
         if (!x_fwd_brisc && sxy) {
             const uint32_t arrived = *xarr + zz::pre_x * nb * xp;
@@ -196,6 +199,10 @@ void kernel_main() {
         }
     }
     gr.finish();
+    if constexpr (zz::bank_pace != 0) {
+        DeviceTimestampedData("ZZ-PACE-BYPASS", gr.bypass);
+        DeviceTimestampedData("ZZ-PACE-WAIT", gr.pace_wait);
+    }
     zz::hist.emit();
     noc_async_write_barrier();
     noc_async_atomic_barrier();

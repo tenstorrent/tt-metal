@@ -36,6 +36,15 @@ constexpr bool w1_any_f() {
     return a != 0;
 }
 inline constexpr bool w1_any = w1_any_f();
+// (host FLAT_BANK_PACE: the gate/up weight reads of a bank's cores paced - 0 off (the arena tile only, the A/B), 1 the
+// progress counter: a core issues piece n only while n < min over its bank's cores of their landed pieces + bank_lag;
+// 2 the token: one token a bank goes round its cores, the holder issues up to bank_tok_t pieces, then passes it. A
+// core waiting longer than bank_wd us issues anyway (counted: ZZ-PACE-BYPASS). gate_up_weight_read.hpp)
+inline constexpr uint32_t bank_pace = get_named_compile_time_arg_val("zz_bank_pace");
+inline constexpr uint32_t bank_lag = get_named_compile_time_arg_val("zz_bank_lag");
+inline constexpr uint32_t bank_tok_t = get_named_compile_time_arg_val("zz_bank_tok_t");
+inline constexpr uint32_t bank_wd = get_named_compile_time_arg_val("zz_bank_wd");
+inline constexpr uint32_t bank_rep = get_named_compile_time_arg_val("zz_bank_rep");  // (report every bank_rep pieces)
 inline constexpr uint32_t no_math = get_named_compile_time_arg_val("zz_no_math");
 // preload emulation (host FLAT_PRE_X / FLAT_PRE_W; timing only, the data is garbage): the first pre_x x sub-blocks
 // count as already in every gate/up core's x ring (not sent by the primaries, not forwarded), the first pre_w loads'

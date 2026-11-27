@@ -880,3 +880,34 @@ What would keep the DRAM at ~90% until the math binds: fair progress among a ban
 others of its bank: the per-bank token, or a shared per-bank progress counter that a core more than L chunks ahead
 waits on), or less coupling (more x ring slack - L1-limited today). Upper bound at M 240: the floor is 808 us (-16%);
 how much fairness gets of it is not measured.
+
+### Per-bank fairness: progress counter and token (FLAT_BANK_PACE, MEASUREMENT ONLY)
+
+gate_up_weight_read.hpp, on the gate/up NCRISC (the weight reads' RISC, NOC0). One arena tile more for 8 words
+(FLAT_BANK_PACE=0: the tile only, the A/B); semaphore 11 a start barrier (each core zeroes its words, then every core
+of the bank counts it in), 13 the token. A watchdog lets a core issue after FLAT_BANK_WD (50) us of waiting - it never
+fired.
+- 1, progress counter: each core adds its landed pieces into word j of the bank's other 7 cores (NoC atomics, every
+  FLAT_BANK_REP pieces); piece n issues only while n < min over the bank's landed counts + FLAT_BANK_LAG.
+- 2, token: a token a bank round its 8 cores; the holder issues up to FLAT_BANK_TOK_T pieces (reads in flight raised
+  to match), then passes it (an atomic to the next core); a core that cannot issue passes at once.
+
+GLM 4x4 M 240 uniform, us (today 962; the A/B tile 962-966):
+
+| | us |
+|---|---|
+| counter, lag 2 / 4 / 8 / 16 / 32, report every piece | 1035 / 1022 / 1014 / 1013 / 1010 |
+| counter, no pacing (lag 100000), report every piece / every 8 | 1008.5 / 971.8 |
+| counter, lag 16 report 8 / lag 24 report 16 | 974.5 / 968.5 |
+| token T 1 / 2 / 4 / 8 (reads in flight = T) | 1425.5 / 1058.6 / 1064.9 / 1128.3 |
+
+- The reports alone cost: 7 atomics a piece from the RISC that also forwards x: +46 us; every 8 pieces +10.
+- Tight pacing does not even out the bank: at lag 4 the slow cores stay slow (weight wait ~250-300 us at (3,3),
+  (13,5), (13,7)) and their bank-mates now wait for them too (pace wait 75 us median, up to 279). Loose pacing does
+  nothing. The starved core is not starved by its bank-mates' reads running ahead: its reads are slow on their own
+  (the NoC around it - FLAT_W1_CORES moved the slowness to other cores of the region, not to other banks).
+- The token serializes the bank: 1 read in flight a core at a time round 8 cores is far below the bank's rate; more
+  a hold only helps up to 2.
+
+Neither kept. The coupling (section above) is left as it is; what is left to try against it: x ring slack (L1), or
+taking the snake's links out of the weight responses' way.
