@@ -58,7 +58,7 @@ Sol; the stage after denoise moves between 0.96 and 2.12 s from clip to clip and
 
 Reconciliation: 39 sparse steps x 369 ms = 14.34 s in the steps; setup and first step +0.01 s; after denoise 2.09 -> 0.96 s
 (1.14 s, the clip-to-clip swing of that stage, not Sol); sum 15.46 s = the clip change, residue 0.00 s. Quality on one seed is
-below the first-pass marks (23 dB, audio 0.88): no pass yet, base stays dense until VBench and the 5-seed look.
+below the first-pass marks (23 dB, audio 0.88): a first-pass miss; base H3's default is open until VBench and the 5-seed look.
 
 ## HyperFlow and LightX2V, 6 s and 10 s, seeds 0 and 1, as of 04:50 PST 11-27 (run 3074)
 blx04 broker jobs, one model load per job, dense and Sol arms in the same job: hyperflow 794, 799; lightx2v 795, 798
@@ -112,7 +112,7 @@ commits a182fbb4a6a5 + 9142aca30618): **pre-fix: speed only**, their PSNR and au
 
 First-pass marks (PSNR >= 23 dB and audio cosine >= 0.88 against dense, both tasks):
 - LightX2V `hf` at 6 s passes on seeds 0 and 1 (t2v 29.5 dB / 0.957, fl2v 32.5 dB / 0.885); on 5 seeds its fl2v audio
-  misses the mark (next section). Every other LightX2V arm fails on one mark (tau05 fl2v audio 0.761, d1 t2v 21.5 dB, hf1 audio 0.64-0.83, all 13-17 dB).
+  misses the mark (next section). Every other LightX2V arm misses one first-pass mark (tau05 fl2v audio 0.761, d1 t2v 21.5 dB, hf1 audio 0.64-0.83, all 13-17 dB).
 - HyperFlow: no arm passes (best d2 fl2v 21.5 dB / 0.878; tau05 fl2v 20.5 dB / 0.947; t2v 16-20 dB on every arm).
 - hf.r2 against hf at 243 frames is the pre-fix repeat of one seed (24.9-28.5 dB): the race #794 fixes.
 
@@ -127,11 +127,11 @@ base /home/smarton/models/minimax-h3 with LoRA minimax_h3_fl2v_turbo_4step_v1.3_
 | lightx2v_f158 | dense | t2v | 5 | 1190.8 | - | 1.0 | 6.185 | 1.0 | | | |
 | lightx2v_f158 | dense | fl2v | 5 | 1302.2 | - | 1.0 | 6.925 | 1.0 | | | |
 | lightx2v_f158 | hf | t2v | 5 | 1190.8 | 829.8 | 1.435 | 5.316 | 1.163 | 30.11 (29.73, 29.32, 29.98, 30.93, 30.6) | 0.9347 (0.9639, 0.9496, 0.9246, 0.9017, 0.9336) | pass |
-| lightx2v_f158 | hf | fl2v | 5 | 1302.2 | 951.0 | 1.369 | 6.158 | 1.125 | 32.2 (32.49, 32.46, 31.91, 31.55, 32.57) | 0.8733 (0.8706, 0.8993, 0.8637, 0.7928, 0.94) | audio fails |
+| lightx2v_f158 | hf | fl2v | 5 | 1302.2 | 951.0 | 1.369 | 6.158 | 1.125 | 32.2 (32.49, 32.46, 31.91, 31.55, 32.57) | 0.8733 (0.8706, 0.8993, 0.8637, 0.7928, 0.94) | audio below the first-pass mark |
 | lightx2v_f243 | dense | t2v | 5 | 2236.0 | - | 1.0 | 11.715 | 1.0 | | | |
 | lightx2v_f243 | dense | fl2v | 5 | 2596.5 | - | 1.0 | 13.92 | 1.0 | | | |
-| lightx2v_f243 | hf | t2v | 5 | 2236.0 | 1554.8 | 1.438 | 9.39 | 1.248 | 30.36 (31.6, 30.49, 30.94, 29.86, 28.9) | 0.8787 (0.9326, 0.8656, 0.8765, 0.8919, 0.8271) | audio fails by 0.001 |
-| lightx2v_f243 | hf | fl2v | 5 | 2596.5 | 1706.3 | 1.522 | 10.831 | 1.285 | 32.4 (32.62, 32.75, 31.81, 33.02, 31.78) | 0.8567 (0.9181, 0.9018, 0.7994, 0.8682, 0.796) | audio fails |
+| lightx2v_f243 | hf | t2v | 5 | 2236.0 | 1554.8 | 1.438 | 9.39 | 1.248 | 30.36 (31.6, 30.49, 30.94, 29.86, 28.9) | 0.8787 (0.9326, 0.8656, 0.8765, 0.8919, 0.8271) | audio 0.001 below the first-pass mark |
+| lightx2v_f243 | hf | fl2v | 5 | 2596.5 | 1706.3 | 1.522 | 10.831 | 1.285 | 32.4 (32.62, 32.75, 31.81, 33.02, 31.78) | 0.8567 (0.9181, 0.9018, 0.7994, 0.8682, 0.796) | audio below the first-pass mark |
 
 Dense + sparse steps: dense 4 + 0, `hf` 2 + 2. Stills (dense | hf at mid clip) for all 5 seeds and both tasks:
 /home/smarton/fasth3/data/t772/out/stills/lightx2v_f{158,243}_hf_{t2v,fl2v}_s{0..4}.png; the two looked at
@@ -194,17 +194,19 @@ about 105 ms per sparse step against `hf` (1057 vs 951 ms): its prefix holds the
 First gen in job 813 (model load, kernels cached): 32.56 s (t2v), then 13.56 s (fl2v).
 10 s: `d2` at 243 frames with the #794 fix is queued (chain `c6x772`, line lx10d2, rows `c6.results`).
 
-## Verdict per model (05:40 PST 11-27): Sol stays off by default; LightX2V `d2` is the one candidate
+## First-pass numbers per model (05:40 PST 11-27); the verdict rule was corrected at 08:06 PST, see the task 821 section
 Marks: mean PSNR >= 23 dB and mean audio cosine >= 0.88 against dense, both tasks, then VBench and the look.
 - LightX2V (4 forwards): `d2` passes both marks at 6 s on 5 seeds on both tasks (30.0 / 32.6 dB, audio 0.964 /
   0.966) and the quarter-size look; it gives 1.13x (t2v) and 1.08x (fl2v) on the 6 s clip. Still open before a
   default-on: VBench at 6 s, `d2` at 10 s with the #794 fix, and the serving cost below. `hf` (no sinks) is faster
-  but fails audio (fl2v 6 s 0.873, t2v 10 s 0.879, fl2v 10 s 0.857). Until the open items pass it stays dense.
-- HyperFlow (8 forwards): no arm passes at 6 s on 2 seeds (best d2 fl2v 21.5 dB / 0.878). Stays dense.
-- 10Eros-Max (8 and 4 forwards): no arm passes at 6 s on 2 seeds (best eros4 d1 20.2 dB / 0.90). Stays dense.
+  but is below the audio mark (fl2v 6 s 0.873, t2v 10 s 0.879, fl2v 10 s 0.857). Default: open until those are in.
+- HyperFlow (8 forwards): first pass at 6 s on 2 seeds, best d2 fl2v 21.5 dB / 0.878. Default: open, waits for VBench
+  and the side-by-side sheet (task 828).
+- 10Eros-Max (8 and 4 forwards): first pass at 6 s on 2 seeds, best eros4 d1 20.2 dB / 0.90. Default: open, waits for
+  VBench and the side-by-side sheet (task 828).
   Measured on beta7 (10Eros_Max_h3_8stepTURBO_beta7_fix1.safetensors); the v1.0 row (d1 and dense) comes from the
   card-arms task (#807).
-- Base H3 (50 steps): nv10 21.7 dB / 0.51 on one seed. Stays dense.
+- Base H3 (50 steps): nv10 21.7 dB / 0.51 on one seed (first pass only). Default: open.
 - Sent to sulphur as notes 18bc81e5b8459c41, e07e5a6ca634c8e6 (corrects the 10 s clip times) and 26e6502297408d19
   (LightX2V `d2` passed the first marks at 6 s; nothing to change on their side yet).
 
@@ -220,3 +222,33 @@ frames. The last job of each made no progress: `[exa772] pytest rc=124 passed=0,
 (c158: `pytest rc=0 passed=1, timed gens 2 -> 2, kernel cache 2165 M -> 0 M, arms left: 8`). The kernel cache did not
 survive between jobs there, so a cold Sol arm does not fit a 10-minute job. Logs:
 /home/smarton/fasth3/data/exabox/t772-b243-1127T102559/ and .../t772-c158-1127T102905/.
+
+## Task 821 (08:35 PST 11-27): LightX2V `d2` at 10 s on 5 seeds, rows with the #794 fix
+Verdict rule (user message 1143, coordinator 08:06 PST): PSNR and audio cosine are a first pass, never a drop by
+themselves. A model's Sol default is decided by VBench not worse than dense on the same seeds plus the side-by-side
+look (task 828's sheet, /home/smarton/fasth3/private/sol-sheet/index.html); visible artifacts or tile seams fail it.
+Until both are in, a default is "open". The "stays dense" and "fails" wording above was changed to match.
+
+`d2` = 2 dense + 2 sparse steps (4 forwards), 2 dense blocks, sinks, tau 1. 243 frames, 1344x768, blx04, means of the 5
+timed gens per task. d2 rows: job c6, 08:00-08:02 PST, every row `box: blx04 fix794`
+(/home/smarton/fasth3/data/t772/out/lightx2v_f243/d2/results.jsonl). Dense rows: #772 (seeds 2-4 with the fix).
+
+| task | step dense -> sparse | clip dense -> d2 | d2: to step 1 + 3 steps + after denoise | PSNR dB (seeds 0-4) | audio cosine (seeds 0-4) |
+|---|---|---|---|---|---|
+| t2v | 2234 -> 1579 ms (1.41x) | 11.59 -> 9.90 s | 2.602 + 5.397 + 1.903 = 9.902 s | 30.31 (31.48, 30.51, 30.88, 29.76, 28.93) | 0.947 (0.982, 0.958, 0.969, 0.950, 0.876) |
+| fl2v | 2594 -> 1894 ms (1.37x) | 13.96 -> 11.22 s | 3.392 + 6.390 + 1.437 = 11.219 s | 32.62 (32.75, 32.85, 32.30, 33.10, 32.11) | 0.977 (0.981, 0.976, 0.983, 0.981, 0.965) |
+
+- Reconcile: the three parts add up to the clip, residue 0.00 s. The two sparse steps save 1.31 s (t2v) and 1.40 s
+  (fl2v). The clip difference is bigger (1.69 and 2.74 s) only because the dense rows' after-denoise stage was slower
+  (2.31 and 2.78 s mean against 1.90 and 1.44 s): host load, not Sol.
+- Lowest single frame: t2v 26.9 dB, fl2v 27.8 dB. Sheets: /home/smarton/fasth3/data/t821/view/stills/ (dense over d2).
+- After-denoise stage: the swing is the VAE decode's wait on the host clip-assembly worker (`blend`,
+  vae_minimax_h3.py 1676-1691): fast gens decode in 1.34-1.37 s, slow ones in 2.2-3.3 s. The dense 243-frame rows
+  ran at 03:49-03:50 and 05:01-05:03 PST with about 20 scoring processes on the box (vbcap.log's first line, 06:23 PST:
+  scoring=20, load 121): 9 of 10 gens took 2.09-3.35 s. Under the cap of 4 (c6, load about 35): 8 of 10 took
+  1.42-1.49 s and 2 were slow (t2v s0 2.755 s, the first timed gen after the cold one; t2v s3 2.331 s). Host load
+  explains most of it; a rarer swing remains (follow-up in the hand-off).
+- VBench at 6 s (d2 against dense) is still scoring (detached job vb158x821). The look at full size is not done.
+- LightX2V's Sol default: open, waits for VBench and the look. No default-on commit.
+- Serving: commit 08faf0b67c09 (branch ttp/t821-lightx2v-sol-d2-10-s-rows-and-vbench-ver) makes Sol follow the prompt
+  length at run time; host tests pass (35 in test_sol_schedule_minimax_h3.py, 230 in the CPU set); no device test yet.
