@@ -7,7 +7,6 @@
 #include <algorithm>
 #include <cstdint>
 #include <chrono>
-#include <exception>
 #include <future>
 #include <set>
 #include <thread>
@@ -115,9 +114,9 @@ void RiscFirmwareInitializer::run_async_build_phase(const std::set<tt::ChipId>& 
 
     std::vector<std::shared_future<void>> futures;
     futures.reserve(device_ids.size());
-    // However this function is left, by its return or by a throw from the loop that starts the tasks, it is left
-    // only after every task that was started has ended: the tasks use this object and the build environment by
-    // reference (see the join at the end).
+    // However this function is left, also by a throw from a task or from the loop that starts them, it is left only
+    // after every started task has ended: the tasks use this object and the build environment by reference, and a
+    // caller that gets the exception goes on to tear them down or to open again.
     auto join_started_tasks = ttsl::make_cleanup([&futures]() noexcept {
         for (auto& fut : futures) {
             if (fut.valid()) {
@@ -236,22 +235,8 @@ void RiscFirmwareInitializer::run_async_build_phase(const std::set<tt::ChipId>& 
         }));
     }
 
-    // Join every device's task before returning, also when one throws. The tasks use this object and the build
-    // environment by reference, and a caller that gets the exception goes on to tear them down or to open again; a
-    // task of another device that was still building would then read freed memory. So the first error is kept and
-    // rethrown once nothing is running, as sync_build_steps does for the build steps.
-    std::exception_ptr first_error;
     for (auto& fut : futures) {
-        try {
-            fut.get();
-        } catch (...) {
-            if (!first_error) {
-                first_error = std::current_exception();
-            }
-        }
-    }
-    if (first_error) {
-        std::rethrow_exception(first_error);
+        fut.get();
     }
 }
 
