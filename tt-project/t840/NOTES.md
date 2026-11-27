@@ -1,4 +1,20 @@
-# Task #840 notes (sparse ring attention call: device profile, then sizing)
+# t840 notes
+
+## Final state, 15:35 PST 11-27 (run 3206): done, nothing left to run
+
+- Both exabox jobs ended (241681 09:42-10:09 PST, 241760 10:50-11:05 PST, bh-glx-120-a06u08); all units done except the
+  gather-marks arm on the ltx-rt tip (`fail.arm.rtprofg`, cold start in job 241681; not rerun: main's gather marks answer it).
+- Final call at 21.8% kept, unprofiled: main + row-max cut 11.608 ms = compute 6.122 + ring 0.011 + mask pass 2.282 +
+  sync 2.898 + rest 0.295; ltx-rt tip 13.212 = 7.558 + 0.002 + 2.338 + 2.924 + 0.390. Main without the cut 11.782.
+- The user's 11.7 ms is main's op. ltx-rt's kernels differ from main's only by #66705 (72f1222b6c4): 1.43 ms a call.
+- `MESSAGE.md` is the final chat message (checked by one opus reader against the tables; its 9 findings are fixed).
+- Tables: `out_mprofg/table.txt` (main), `out_rtprof/table.txt` (ltx-rt) under
+  `/home/smarton/fasth3/data/exabox/t840-prof-1127T171601/`. `finish840.sh` is not needed again; its reduce of the
+  110 MB mprofg CSV takes over 2 minutes: run it detached.
+- Open: what the gather writers wait on after their last slice in the real-mask case; cuts B to F of MESSAGE.md
+  section 4 are bucket sizes, not designs.
+
+## Earlier state (history)
 
 State 10:30 PST 2026-11-27. Hand-off `waiting` on exabox job 241760; the wake finishes the task.
 
