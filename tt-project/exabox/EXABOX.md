@@ -9,10 +9,11 @@ Slurm cluster; blx04 stays the first box. Use exabox when blx04's queue is the b
 **First clip in at 01:15 PST 11-27:** bh-glx-120-a07u08 (bh_wan_machines), Slurm job 240095, run `smoke6s-1127T083132`: 1138 and 1149 ms/step, whole clip 10.43 and 10.48 s (blx04: 1042 and 1049 ms/step, 9.66 and 9.70 s). The cold fill took the first 4 device job(s) of 10 min each; the job that made the clip started with 105 G of caches and ran 407 s from start to end.
 <!-- t778-recipe-status-end -->
 
-State at 04:45 PST 11-27 (task #800). A device job is at most 10 min and stays so (coordinator decision of
-03:30 PST 11-27 on user msg 1050: "so the 600 s limit goes to device work"). A run that needs more is split into
-jobs that keep their rows; it never gets a longer job. Never 20 min, and no value of 1200 anywhere (the wrapper
-refuses 20).
+State at 05:25 PST 11-27 (task #800). **Size the job to the batch:** start-up, load and first generation about
+4-6 min once, then the measured work, 2 min free; one model load per batch. A device job is 10 min unless
+`--time` asks for more, at most 30 and never 20 (coordinator decision 04:55 PST 11-27, charter Resources; no
+value of 1200 anywhere: the wrapper refuses 20). A repeat after exit 75 gets 30 min while
+`/data/smarton/fasth3/long-repeat.on` exists on exabox (see "A job that keeps exiting 75").
 
 <!-- t800-batch-start -->
 **First batched job (task #800): job 240600 on bh-glx-120-a07u02, rc 0 after 311 s (03:42-03:48 PST 11-27).**
@@ -62,6 +63,12 @@ a cache.
   lands on another node starts at 0 M.
 - **Builds:** one per tree; with `--share-build` one per build key (see "Builds").
 
+**A node's first job reads the weights from the file server.** On a node that never ran our jobs the page cache
+is cold: job 240694 on bh-glx-120-a09u02 read the transformer's weights in 262 s and was still reading the text
+encoder's after 200 s more (about 30 s for all four models on a warm node). `jobs/warm-node.sh` (no device
+use) reads the converted weights (108 G) and every tree's kernel cache into the node's page cache first: 210 s
+in job 240759. `tt-project/t800/stage.sh` runs it before a new node's stage job.
+
 ### Where a 10 min device job goes (read from the logs)
 
 | Job (task) | Node | Kernel cache at start | Start-up | Weight load | First generation of the arm | Timed clips | End |
@@ -94,6 +101,11 @@ one work item was given up on ("Statically allocated circular buffers in program
 
 ### Sizing a batch so it ends rc 0
 
+- **Job length:** `--time M` with M = 4-6 min (start-up, load and the first generation, once; each further arm
+  with its own graph adds its first generation) + the measured work (about 13 s per six-second cell, job
+  240600) + 2 min free. Default 10, at most 30, never 20. The job's own deadline (`FH_DEADLINE`, which the
+  batch test reads to decide "no room for another cell") and the lint timeout follow M. One model load per
+  batch: put the arms and seeds into one job instead of one job each.
 - Cells = arms x seeds x reps. Each arm with its own graph (dense, sol, another frame count or resolution)
   pays its own first generation (161 s for dense 6 s with a complete kernel cache; an arm whose kernels are new
   compiles first, see "Cold"). Seeds and reps of one arm reuse the trace: they are the cheap axis.
@@ -113,6 +125,19 @@ one work item was given up on ("Statically allocated circular buffers in program
   nodes: a07u02 ran 1157-1200 ms/step (job 240600) where a07u08 ran 1138-1149 (job 240095).
 
 ### A job that keeps exiting 75
+
+**A repeat can be longer than its first job.** When a run's last job exited 75 and
+`/data/smarton/fasth3/long-repeat.on` exists on exabox (or the run brought a file `long-repeat.on` with
+`--with`), the wrapper gives the repeat 30 min instead of the run's `--time` (`remote/fh-submit.sh`; `alloc.log`
+then shows `min=30` in the submit line). Running chains gain at their next repeat without a resubmit. Off for
+everyone: `ssh exabox-login rm /data/smarton/fasth3/long-repeat.on`. Task #800's stage driver creates the
+switch only after it saw a 30 min repeat run (state: `tt-project/t800/NOTES.md`); until then repeats stay at
+the run's `--time`.
+
+**The batched job stops a repeat that makes no progress** (`jobs/h3-batch.sh`): it exits 75 only when the job
+finished at least one cell, or ran out of time while the kernel cache grew by more than 50 M (size read before
+and after the job). Otherwise it exits with pytest's rc and prints `nothing finished in this job`, so
+`--repeat` does not loop to its cap.
 
 Exit 75 means "out of time, progress kept"; `--repeat N` queues the job again. What its 10 min went to:
 
@@ -169,8 +194,8 @@ behind it. On 11-27 between 01:35 and 03:16 PST six trees were built with the bu
   `FH_DEADLINE` and sets its environment with `fh_h3_env` (see `jobs/h3-batch.sh`).
 - **Node choice:** leave `--node` out (`auto`): the job goes to whichever of our nodes is free, an idle one
   first, else the one with the fewest jobs queued. Our nodes, at most 4 for all FastH3 tasks at a time
-  (coordinator, 04:15 PST 11-27): bh-glx-120-a07u08, bh-glx-120-a07u02, then bh-glx-120-a09u02 and
-  bh-glx-120-a09u08, each in use once its stage job has cleared it (see "Rules" and "Nodes"). The wrapper
+  (coordinator, 04:15 PST 11-27): bh-glx-120-a07u08, bh-glx-120-a07u02, then staged nodes (bh-glx-120-a06u08
+  first), each in use once its pre-check and stage job have cleared it (see "Rules" and "Nodes"). The wrapper
   counts the nodes for the whole account and queues a further job on one already in use. One job runs on one
   node; a repeat after exit 75 goes back to its run's node.
 - **Cold job** (a checkpoint, mesh or dtype the weight cache does not have): `--time 10 --repeat 6 --prewarm`.
@@ -190,10 +215,15 @@ behind it. On 11-27 between 01:35 and 03:16 PST six trees were built with the bu
   candidate with the fewest jobs on it.
 - At most 4 nodes for all of FastH3 at any time (2 until 04:15 PST 11-27), counted for the whole account and
   across all callers (submits are serialised by a lock on the cluster): bh-glx-120-a07u08 and a07u02, then the
-  staged bh-glx-120-a09u02 and bh-glx-120-a09u08 (`FH_STAGED` in `remote/fh-lib.sh`), the fourth only after the
-  third. A staged node is part of `auto` once `/data/smarton/fasth3/nodes/<node>.ok` exists: task #800's stage
-  job (`tt-project/t800/stage.sh`, a job named `stage-*`) writes it after a job of ours ended rc 0 there with
-  the node still healthy in Slurm. A fifth node is never asked for; the spare (bh-glx-120-a06u08) and the other
+  staged ones (`FH_STAGED` in `remote/fh-lib.sh`: bh-glx-120-a09u08, bh-glx-120-a06u08, bh-glx-120-a09u02),
+  added one at a time. A staged node is cleared in two steps (charter Resources, 05:04 PST 11-27): (1) a
+  seconds-long pre-check without device use, `jobs/node-check.sh` as a job named `stage-check-<node>`
+  (`--time 2`): it prints hugepages, memory and load and writes `/data/smarton/fasth3/nodes/<node>.fit` when
+  at least 1024 MiB of hugepages are free and the job start found 64 G of memory available (else a `.bad`
+  line: the node is left out until a later pre-check passes); (2) task #800's stage job
+  (`tt-project/t800/stage.sh`, a job named `stage-*`, refused without `.fit`), which writes `nodes/<node>.ok`
+  after it ended rc 0 there with the node still healthy in Slurm; from then the node is part of `auto`. Any
+  other job on a staged node without `.ok` is refused. A fifth node is never asked for; the other
   partitions' fallback nodes are taken only as our first or second node. **If a staged node drains or a job
   hangs on it:** `rm /data/smarton/fasth3/nodes/<node>.ok` on the login node takes it out of `auto` (a drained
   node is refused anyway); go back to the nodes that work and say so in your hand-off.
@@ -215,8 +245,10 @@ behind it. On 11-27 between 01:35 and 03:16 PST six trees were built with the bu
   `/data/smarton/fasth3/bad-nodes.log` and tries the next candidate. It does the same when the node of a
   pending job of ours becomes drained, down or reserved while the job waits. We never resume a drained node:
   only the cluster's admins do.
-- A device job gets at most 10 min (default 10), a build job (no device use) at most 45 min; never 20 min.
-  A run that needs more is split into jobs (one arm or one length per job).
+- A device job gets 10 min by default and at most 30 with `--time` (coordinator decision 04:55 PST 11-27), a
+  build job (no device use) at most 45 min; never 20 min for any job (user msg #945: no 1200 s setting).
+  Size it to the batch ("Sizing a batch so it ends rc 0"); a run that needs more than 30 min is split into
+  jobs (one arm or one length per job).
 - A run that is no longer wanted is taken out with `submit.sh cancel <run>` (its driver and its own jobs
   only), so that nothing of ours stays queued.
 - A device job must close the device before its time ends: a job killed mid-run can leave chips hung, and the
@@ -285,6 +317,16 @@ In the run folder afterwards: `run.log` (driver), `slurm-<job>.out`, `job-<job>.
 `--build-only [--prewarm]` syncs and builds without a device job; `--prewarm` also reads the weights and the
 converted caches into that node's page cache, which helps the next device job on the same node.
 
+**Added 05:00 PST 11-27:**
+
+- **More than 10 min:** `--time 15` (1 to 30, never 20); the lint and the job's own deadline follow it.
+- **Move a pending job to a freer node of ours:** `tt-project/exabox/submit.sh move [--dry] [--by WHO]
+  <jobid>...` (`scontrol update JobId=<id> ReqNodeList=<node>`; only to a cleared node of ours with fewer of our
+  jobs than are ahead of it; each move is logged in `alloc.log` and shown in JOBS.md). Leave a job where it is
+  when its numbers are compared with an earlier job on that node.
+- **Pre-check and stage a new node:** `tt-project/t800/stage.sh` (pre-check `jobs/node-check.sh`, cold-start
+  `jobs/warm-node.sh`, then one batched job); only task #800 or its follow-up runs it.
+
 ## What is staged on exabox (`/data/smarton/fasth3/`)
 
 | What | Where |
@@ -310,9 +352,9 @@ not. All 16 nodes are Blackhole galaxies (32 chips). "CI health" is the cluster'
 | bh-glx-120-a07u08 | idle | 32 chips on the bus, 32 bound; tests and triage PASS | 317 G | none | candidate 1 |
 | bh-glx-120-a06u02 | idle | 32/32; tests and triage PASS | 214 G | 0/32 chips since 11-12 (repaired since: 32/32 now) | **no: held for others** (lent to another person for reboot tests; project Quad's note, 11-26) |
 | bh-glx-120-a07u02 | idle | 32/32; tests PASS; triage WARN (PCIe bridge AER) | 321 G | under 32/32 chips, 52 refusals | candidate 2 |
-| bh-glx-120-a06u08 | idle | 32/32; tests and triage PASS | 239 G | 2 passes, 58 hangs | spare: only as our first or second node |
-| bh-glx-120-a09u02 | idle | 32/32; tests PASS; triage WARN (PCIe bridge AER) | 103 G | tray 4 lost | **node 3** (staged). STAGE3: stage job 240694 running at 04:45 PST; in `auto` once `nodes/bh-glx-120-a09u02.ok` exists |
-| bh-glx-120-a09u08 | idle | 32/32; tests PASS; triage WARN | 8.6 G | about 6 G free memory | **node 4** (staged, after node 3; the 8.6 G is Slurm's FreeMem, which counts page cache as used: the stage job reads the memory really available). STAGE4: not started at 04:45 PST |
+| bh-glx-120-a06u08 | idle | 32/32; tests and triage PASS | 239 G | 2 passes, 58 hangs | **node 3** (staged). Pre-check job 240835 passed at 05:14 PST 11-27 (5648 MiB of hugepages free, 33 chip entries). STAGE3: cold-start run and stage job by `tt-project/t800/stage.sh` (driver `t800-stage5`); in `auto` once `nodes/bh-glx-120-a06u08.ok` exists (verdict: `tt-project/t800/stage-bh-glx-120-a06u08.verdict`) |
+| bh-glx-120-a09u02 | idle | 32/32; tests PASS; triage WARN (PCIe bridge AER) | 103 G | tray 4 lost | **out: no free hugepages** (HugePages_Free 0 of 1412 at 04:59 PST 11-27; stage job 240694 ended exit 124 in the weight load, 240766 was cancelled; cold-start job 240759 rc 0 in 210 s). Ledger #6409. Back only after a pre-check passes; we change nothing on the node |
+| bh-glx-120-a09u08 | idle | 32/32; tests PASS; triage WARN | 8.6 G | about 6 G free memory | **out: no memory** (pre-check job 240834, 05:13 PST 11-27: 4 G of 566 G available with the node idle, HugePages_Free 0 of 1412; the job ended exit 32 before any device use). Back only after a pre-check passes; we change nothing on the node |
 | bh-glx-120-a08u02 | drained by the cluster when our build job 239740 was about to start, 22:19 PST (`Reason=prolog:hc:239740:smi_snapshot`): the health check every job's prolog runs could not read all chips, because tray 4 (8 of the 32 chips) has had no power since 05:22 PST 11-26 (data centre ticket DIIM-909) | failed at 07:02 PST (no device answer on one PCIe id) | - | tray 4 powered off since 05:22 PST 11-26 (DIIM-909) | **keep off** |
 | bh-glx-120-b02u02 | drained (`dev_count_check`) | - | - | tray power fault (DIIM-913) | **keep off** |
 | bh-glx-120-b02u08 | down | - | - | tray power fault (DIIM-963) | **keep off** |

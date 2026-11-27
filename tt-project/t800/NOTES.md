@@ -1,6 +1,6 @@
 # t800: exabox weight caches, the first 6 s clip, the batched-job recipe
 
-State at 04:57 PST 2026-11-27 (exabox clocks and this host's `date` are UTC = PST + 8 h). Run 3070.
+State at 05:25 PST 2026-11-27 (exabox clocks and this host's `date` are UTC = PST + 8 h). Run 3070.
 
 ## Done
 
@@ -29,7 +29,8 @@ State at 04:57 PST 2026-11-27 (exabox clocks and this host's `date` are UTC = PS
   another run's build of the same key) and `--env FH_SHARE_KERNELS=1|auto` (kernel cache per build key and node,
   `jit/key-<key>.<node>`, root link `/tmp/fasth3-roots/<key>`); batched job `jobs/h3-batch.sh` with
   `jobs/test_fh_batch.py`.
-- Decided: the device job cap stays 10 min (coordinator, 03:30 PST 11-27). No CPU-only partition on exabox, so
+- Decided: a device job is 10 min by default and at most 30 with `--time`, never 20 (coordinator, 04:55 PST 11-27,
+  replacing the 10 min cap of 03:30 PST; charter Resources). No CPU-only partition on exabox, so
   builds stay on the two device nodes. Step f (board reset of bh-glx-110-a06u08) was left out: a07u08 and a07u02
   are our two nodes and the limit allows no third.
 
@@ -80,9 +81,46 @@ State at 04:57 PST 2026-11-27 (exabox clocks and this host's `date` are UTC = PS
 - The device lint refused warm-node.sh for naming the weight folder on NFS; it now takes the folders from
   `fh-h3-env.sh` like the full-model jobs (note `missing-entry` filed).
 
+## Results since 05:00 PST
+
+- **o124 receipt filed 05:16 PST:** bh-glx-120-a07u02 = job 240600 (above); bh-glx-120-a07u08 = job 240708 (run
+  `t800-b08-1127T123851`, 05:01-05:08 PST): rc 0 after 411 s, 6 of 6 cells, model load 31.9 s (4 HIT / 0 MISS),
+  kernel cache 3206 M reused, first generation 249.4 s, cells 10.475/1144, 10.504/1150, 10.518/1153, 10.491/1154,
+  10.535/1157, 10.535 s / 1158 ms per step; median 1153.5 ms/step, 10.511 s; md5 = reference. Data:
+  `/home/smarton/fasth3/data/exabox/t800-b08-1127T123851/`.
+- **bh-glx-120-a09u02 is out** (coordinator 04:57 PST): HugePages_Free 0 of 1412 (jobs 240694, 240759, 240766).
+  Cold-start job 240759 ended rc 0 in 210 s; stage job 240766 was cancelled by us about 50 s in (submitted
+  before the steer arrived). Ledger #6409. Nothing changed on the node.
+- **Wrapper, commit 423350984af4:** `submit.sh` and `remote/fh-submit.sh` take a device `--time` of 1..30, never
+  20, default 10; `FH_DEADLINE` follows the real limit (`fh-job.sbatch`); for a job over 10 min `submit.sh`
+  calls the harness lint over ssh with `LINT_CAP=1800` (device-lint.sh does not carry it: `missing-entry` note
+  filed; checked: 900 s rc 0, 1800 s rc 0, 1860 s refused). Repeat after exit 75 = 30 min behind
+  `$F/long-repeat.on` or a run's own `long-repeat.on` (`fh-run.sh` calls `fh-submit.sh` fresh per repeat, so
+  running chains gain at their next repeat). Staged rule: `stage-check*` always, `stage*` needs `nodes/<node>.fit`
+  (`jobs/node-check.sh`), anything else needs `.ok`. `FH_STAGED="bh-glx-120-a09u08 bh-glx-120-a06u08
+  bh-glx-120-a09u02"`, no spare. Progress check in `jobs/h3-batch.sh`: kernel cache size read before the job for
+  real; exit 75 only with a finished cell or with kernel growth over 50 M at the deadline (stub-tested).
+- **bh-glx-120-a09u08 is out:** pre-check run `stage-check-a09u08-1127T131343`, job 240834 (05:13 PST), exit 32
+  from `fh-job.sbatch` before the check script: `only 4 G of host memory available (need 64 G)` (Mem 566 total,
+  554 used with the node idle), HugePages_Free 0 of 1412. Verdict SKIP; ledger entry made.
+- **bh-glx-120-a06u08 (node 3):** pre-check job 240835 passed at 05:14 PST (`NODE_CHECK=fit`, 5648 MiB of
+  hugepages free, 33 chip entries). Driver `t800-stage5` (log and rc in `tt-project/state/runs/3070/`) then
+  started the cold-start run `stage-warm-a06u08-1127T131459` (`--time 2 --repeat 6 --with long-repeat.on`: its
+  first job is cut and exits 75, the repeat must show `min=30` in `alloc.log`: the live test of the repeat
+  lengthening), then the stage run (`--time 15`: the live test of a job over 10 min). On PASS it writes
+  `nodes/bh-glx-120-a06u08.ok`, creates `$F/long-repeat.on` if the 30 min repeat was seen (ledger entry, off
+  switch `ssh exabox-login rm /data/smarton/fasth3/long-repeat.on`), and moves our pending jobs, oldest first
+  (`moves.log`).
+- **Runs that still repeat at 10 min:** every run, until `$F/long-repeat.on` exists (the driver creates it only
+  after the a06u08 test). If a06u08 fails or is skipped, test the 30 min repeat on a job of our own on
+  a07u02/a07u08 before switching it on.
+- No fourth-node candidate: the idle bh_wan_machines nodes at 05:03 PST were a06u02 (held for others), a06u08,
+  a09u02 and a09u08 (both out), b05u08 (b-row, the trays project's).
+- Old files here, no longer used: `probe2.sh`, `finish2.sh`, `move.list`, the `*a09u02*` state files.
+
 ## Follow-ups for the final hand-off
 
-- Make `--share-build` and `FH_SHARE_KERNELS=auto` the default once run 2 has passed; then one check that a
+- Make `--share-build` and `FH_SHARE_KERNELS=auto` the default (run 2 passed); first one check that a
   second tree with the same build key reuses the `jit/key-<key>.<node>` cache on that node.
 - One immutable build per build key that every tree of that key runs from (no copy at all).
 - Whether an open task needs a checkpoint other than 10Eros-Max in the weight cache (t790's job 240189 ended
@@ -93,13 +131,16 @@ State at 04:57 PST 2026-11-27 (exabox clocks and this host's `date` are UTC = PS
 
 ## Next step (the wake)
 
-1. `tt-project/t800/finish2.sh > tt-project/t800/final.txt 2>&1` (probe: `probe2.sh`), read `final.txt`.
-2. Stage verdicts (`stage-*.verdict`): PASS = `.ok` written, ledger entry made, moves in `moves.log`. FAIL: quote
-   the job's last 20 log lines and first error line; a node reason = stop using that node (JOBS.md, hand-off).
-3. o124 receipt: job 240600 (a07u02) and job 240708 (a07u08, run in `b08.run`) once rc 0 with caches reused;
-   else job 240095 with its caveat. `ttp obligation receipt o124 "<evidence>"`; the same for o93.
-4. EXABOX.md: the node table lines marked STAGE3 and STAGE4, the cold-start numbers under "What is warm".
-   Commit with tp-commit.
+1. Read `tt-project/t800/final.txt` (written by `finish3.sh` when the driver's rc file appears; else run
+   `tt-project/t800/finish3.sh > tt-project/t800/final.txt 2>&1`).
+2. `stage-bh-glx-120-a06u08.verdict`: PASS = `.ok` written, ledger entries made (node, and the switch if
+   `long-repeat.on` is listed), moves in `moves.log` (a REFUSED move: `ttp note` to the owner task to resubmit
+   through the wrapper). FAIL: quote the job's last 20 log lines and first error line; a sick node = the driver
+   took the new nodes out and notified: say so. Was the cold-start repeat submitted with `min=30`, and did the
+   15 min stage job run under `minutes=15`?
+3. EXABOX.md: the a06u08 row of the node table (STAGE3) and the state of the switch; `submit.sh jobs`; commit
+   the new state files and `final.txt` with tp-commit.
+4. `ttp obligation receipt o93 "<evidence>"` if judged complete, else progress.
 5. Clean up: `git worktree remove tt-project/worktrees/t800a`; `squeue -u smarton` shows nothing of t800;
    `tp-commit --check` lists none of ours; `done` hand-off with the conclusion paragraph and the timing section.
 
