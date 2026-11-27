@@ -344,6 +344,8 @@ class TtnnOps:
         return self._own(self.ttnn.transpose(t, -2, -1))
 
     def rows(self, parts):
+        if len(parts) == 1:  # concat of one tensor may return it (a constant here): a copy of our own
+            return self._own(self.ttnn.clone(parts[0]))
         return self._own(self.ttnn.concat(parts, dim=-2))
 
     def block_sum(self, t, n, cols):

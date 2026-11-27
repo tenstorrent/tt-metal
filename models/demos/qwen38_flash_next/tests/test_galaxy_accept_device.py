@@ -99,6 +99,15 @@ def test_device_accept_equals_emulation(mesh_device, k):
                     for name in OUTPUTS:
                         w = want[name][0, 0]
                         if not torch.equal(got[name][r, c], w):
+                            if name not in bad:  # the first differing chip's values
+                                cols_bad = (got[name][r, c] != w).nonzero().tolist()[:6]
+                                print(
+                                    f"ACCEPT_DEVICE k={k} case={case} {name} chip ({r}, {c}) at {cols_bad}: "
+                                    f"got {[float(got[name][r, c][tuple(i)]) for i in cols_bad]} "
+                                    f"want {[float(w[tuple(i)]) for i in cols_bad]} d={d[r].tolist()} "
+                                    f"limits={limits[r].tolist()} start={start[r].tolist()}",
+                                    flush=True,
+                                )
                             bad[name] = bad.get(name, 0) + 1
                     if not torch.equal(got["sel_u32"][r, c].reshape(-1), want["sel_row"].reshape(-1)):
                         bad["sel_u32"] = bad.get("sel_u32", 0) + 1

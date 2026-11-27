@@ -31,6 +31,7 @@ first valid_len are real and the rest right padding) and then decodes in lockste
 Each mesh row keeps its own full-length caches (max_seq_len positions).
 """
 
+import os
 import time
 from pathlib import Path
 
@@ -40,6 +41,9 @@ from loguru import logger
 import ttnn
 from models.demos.blackhole.qwen36.tt.tp_common import tp_mapper
 from models.demos.qwen38_flash_next.sim import PACKER_L1_ACC
+from models.demos.qwen38_flash_next.tt.accept_device import AcceptLayout
+from models.demos.qwen38_flash_next.tt.accept_device import TtnnOps as AcceptOps
+from models.demos.qwen38_flash_next.tt.accept_device import accept_device, accept_state
 from models.demos.qwen38_flash_next.tt.attention import full_head_tables
 from models.demos.qwen38_flash_next.tt.decode_pack_device import (
     STATE_WIDTH,
@@ -52,6 +56,7 @@ from models.demos.qwen38_flash_next.tt.decode_pack_device import (
 from models.demos.qwen38_flash_next.tt.decoder_layer import Qwen38FlashNextDecoderLayer
 from models.demos.qwen38_flash_next.tt.device_memory import dram_line, dram_per_chip
 from models.demos.qwen38_flash_next.tt.device_sampling import DeviceSampler
+from models.demos.qwen38_flash_next.tt.fused.gdn_verify import SEL_WIDTH
 from models.demos.qwen38_flash_next.tt.gdn import gdn_state_dtype
 from models.demos.qwen38_flash_next.tt.gdn_slots import GdnSlotSelection, selection_after_commit
 from models.demos.qwen38_flash_next.tt.hyper_connection import HyperConnection, expand_streams
@@ -482,6 +487,13 @@ class Qwen38FlashNextModel:
         self.verify_device_positions = True
         # Row-replicated id reads from one chip per mesh row (_row_chips_host): 8 reads instead of 32.
         self.row_reads_one_chip = True
+        # A traced speculative step accepts on device (tt/accept_device.py): the GDN slot selection, the chain's select,
+        # position state and first tokens come from the picks and drafts in an accept trace replayed after the MTP
+        # trace, and the chain is enqueued before the host reads anything (tt/spec_trace.py). Off by default until it
+        # has run on the Galaxy (its device ops are checked bitwise by test_galaxy_accept_device, the step end to end
+        # by chain_gen / slots_hf / e2e48_scan, none run yet): QWEN38_SPEC_ACCEPT_ON_DEVICE=1.
+        self.spec_accept_on_device = os.getenv("QWEN38_SPEC_ACCEPT_ON_DEVICE", "0") == "1"
+        self._accept_ops = None
         self._chain_state_zero = None
         self._pack_ops = None
         self._pack_layout = None
@@ -827,6 +839,59 @@ class Qwen38FlashNextModel:
         for d in range(positions.shape[0]):
             state[:, :, d] = state_rows(positions[d], takes[d])
         ttnn.copy_host_to_device_tensor(self._chain_state_host(state), self.mtp_chain_state, cq_id=DECODE_CQ)
+
+    def accept_layout(self, k):
+        """The AcceptLayout of a verify step of k drafts on this model (its GDN selection's conv taps / slots, the chain
+        state's rows)."""
+        sel = self.gdn_selection
+        rows = self.mtp_chain_state.shape[-2] if self.mtp_chain_state is not None else 1
+        return AcceptLayout(
+            cols=self.cols, k=k, taps=sel.conv_taps, slots=sel.slots, sel_width=SEL_WIDTH, chain_rows=rows
+        )
+
+    def accept_ops(self, k):
+        """The device accept's ops (tt/accept_device.py TtnnOps) with the constants of k's layout made (before any
+        capture)."""
+        if self._accept_ops is None:
+            self._accept_ops = AcceptOps(self.mesh, COMPUTE_EXACT)
+        self._accept_ops.prepare(self.accept_layout(k))
+        return self._accept_ops
+
+    def accept_verify_device(self, inputs, ids, picks, drafts, k, chain=None, chain_token_ids=None):
+        """Device ops only (an accept trace captures them): a verify step's accept from its input ids, picks and MTP
+        drafts (uint32 [1, n * cols] per chip, token-major) and set 0's state row in the verify row (verify_inputs with
+        spec_accept_on_device) -> the GDN slot selection's four tensors written in place (as GdnSlotSelection.write's
+        unpack), and with a chain its select, position state (mtp_chain_state) and first tokens (chain_token_ids)
+        -> the intermediates (the caller frees them, or keeps them for a trace)."""
+        sel = self.gdn_selection
+        assert sel is not None, "accept on device needs the GDN prefix scan's selection"
+        lay = self.accept_layout(k)
+        ops = self.accept_ops(k)
+        position_at = inputs.layout[0][0]
+        state_bits = ttnn.slice(inputs.tensor, (0, 0, 0, position_at), (1, 1, 1, position_at + STATE_WIDTH))
+        ops.owned.append(state_bits)
+        out = accept_device(ops, ids, picks, drafts, state_bits, lay)
+        temps, ops.owned = ops.owned, []
+
+        def own(t):
+            temps.append(t)
+            return t
+
+        def into(src, dst):
+            shaped = ttnn.reshape(src, tuple(dst.shape))
+            if shaped.buffer_address() != src.buffer_address():
+                temps.append(shaped)
+            ttnn.copy(shaped, dst)
+
+        into(out["sel_u32"], sel.tensor)
+        into(out["own_sel"], sel.own_sel)
+        into(out["sel"], sel.ple_sel)
+        into(own(ttnn.typecast(out["conv"], ttnn.bfloat16)), sel.conv_select)
+        if chain is not None:
+            into(own(ttnn.typecast(out["chain_select"], ttnn.bfloat16)), chain.select)
+            into(own(ttnn.to_layout(out["chain_state"], ttnn.ROW_MAJOR_LAYOUT)), self.mtp_chain_state)
+            into(out["firsts_u32"], chain_token_ids.tensor)
+        return temps
 
     def verify_device_sets(self, inputs, owned):
         """Device: a verify step's input sets (VerifyInputs.device_sets) with their position packs built on device
@@ -3370,13 +3435,15 @@ class Qwen38FlashNextModel:
         assert not takes_a_later_input_only, "a slot's active inputs must be a prefix 0..d of its inputs"
         return active.clone()
 
-    def verify_inputs(self, tokens, active, inputs, width=None):
+    def verify_inputs(self, tokens, active, inputs, width=None, limits=None):
         """The host part of a verify step (tt/spec_verify.py): input t of every slot that takes it (tokens int [rows,
         cols, n]; active: verify_input_activity's) at its position p + t, as decode_inputs builds a step's inputs, all
         n sets packed into one row per chip and written once into inputs (tt/slots.py VerifyInputs: new, or a traced
         verify step's fixed one); the n-gram contexts advance through the n inputs in order. width: the QSA block
         columns of every input (a verify trace's; default: each input's own) -> the host n-gram contexts after each
-        input but the last (spec_verify.ple_contexts)."""
+        input but the last (spec_verify.ple_contexts). limits int [rows, cols] (each user's tokens left - 1 before the
+        step, as the generator's draft limits): with spec_accept_on_device, set 0's state row carries them and the
+        draft counts for the accept trace (accept_device.accept_state; default: no limit)."""
         tokens = torch.as_tensor(tokens, dtype=torch.long)
         n = tokens.shape[-1]
         active = self.verify_input_activity(active, n)
@@ -3396,7 +3463,12 @@ class Qwen38FlashNextModel:
             view.width = self.decode_width(takes, positions) if width is None else width
             if self.verify_device_positions:  # the set's state row; the device builds its pack (_verify_pass)
                 self._check_rope_rows(positions, takes)
-                position_rows.append(state_rows(positions, takes).view(torch.int32)[:, :, None])
+                state = state_rows(positions, takes)
+                if t == 0 and getattr(self, "spec_accept_on_device", False):
+                    drafts = torch.where(active[..., 0], active.sum(dim=-1) - 1, -1)
+                    no_limit = torch.full_like(drafts, 1 << 20)
+                    state = accept_state(state, drafts, no_limit if limits is None else limits)
+                position_rows.append(state.view(torch.int32)[:, :, None])
             else:
                 position_rows.append(self.decode_pack().host(self.decode_fields(positions, takes)))
             input_ngram = {i: values[:, :, t] for i, values in ngram.items()}

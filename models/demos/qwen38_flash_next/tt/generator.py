@@ -406,6 +406,9 @@ class Qwen38FlashNextGenerator:
                 if active[i]:
                     batch.drafters[i].next = drafts[rc].tolist()
 
+        for v in verifiers.values():  # a step policy picks the next width after the accept: no chain inside verify
+            if hasattr(v, "defer_chain"):
+                v.defer_chain = policy is None and mtp
         if mtp:  # the first drafts: the MTP head's pair (last prompt residual, first output token)
             batch.drafters = [GivenDrafter() for _ in range(n)]
             live = running()
@@ -463,7 +466,10 @@ class Qwen38FlashNextGenerator:
             for i, rc in held():
                 grid_tokens[rc] = inputs[i]
                 grid_active[rc] = takes[i]
-            picks = verifier.verify(grid_tokens, grid_active)
+            if getattr(verifier, "accept_on_device", False):  # the device accept's chain activity needs the limits
+                picks = verifier.verify(grid_tokens, grid_active, limits=grid(tokens_left() - 1))
+            else:
+                picks = verifier.verify(grid_tokens, grid_active)
             target = torch.zeros(len(out), width + 1, dtype=torch.long)  # a user that gave up its slot is inactive
             for i, rc in held():
                 target[i] = picks[rc]
