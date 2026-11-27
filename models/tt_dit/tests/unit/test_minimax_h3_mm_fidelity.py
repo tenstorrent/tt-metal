@@ -119,7 +119,8 @@ def test_bucketed_attention_pins(monkeypatch):
 )
 def test_ff_up_and_qkv_flags(monkeypatch, adaln_curve, value, expected):
     """On Blackhole a pruned (10Eros) checkpoint defaults the FF up and to_qkv matmuls to LoFi and a full one to
-    HiFi2. The flags beat the default and move only these two matmuls, on a BALANCED pin too. The block reads both: an attention without a caller's fidelity (the token refiner's) keeps HiFi2."""
+    HiFi2. The flags beat the default and move only these two matmuls, on a BALANCED pin too. The block reads both:
+    an attention without a caller's fidelity (the token refiner's) keeps HiFi2."""
     for flag in (FF_UP_FLAG, QKV_FLAG):
         monkeypatch.delenv(flag, raising=False) if value is None else monkeypatch.setenv(flag, value)
     monkeypatch.setenv(AGMM_MODE_FLAG, "balanced")
