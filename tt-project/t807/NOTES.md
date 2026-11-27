@@ -78,8 +78,8 @@ beta7 has seeds 0-1 only, so no VBench there: PSNR, PCC, audio cosine and stills
   card10 20.6, c@1.68 19.5, c@1.97 18.8, d1 17.6, wf10 15.5. Sparse step 1.36x (d1) to 1.50x (c@1.97) of dense;
   whole 6 s clip 9.85 s dense, 7.66-7.92 s sparse at 8 forwards; 5.83 s dense, 4.26-4.62 s sparse at 4 forwards.
   No arm reaches the 1.55x a step of msg #999. 10 s row arms (best PSNR, none passes): card13 and card10.
-- Stills (sheets under `out/v1/stills/`, made 04:53 PST; viewed: all six 8-forward sheets, the 4-forward card13
-  sheet and card13's seed-0 still; the other five 4-forward sheets not viewed yet): no arm shows blur, blocks or
+- Stills (sheets under `out/v1/stills/`, made 04:53 PST; viewed: all twelve sheets and
+  card13's seed-0 still; the 4-forward sheets read the same as the 8-forward ones): no arm shows blur, blocks or
   broken shapes. card13 and card10 keep dense's layout in every seed (small changes in pose and breath steam);
   c@1.68 and c@1.97 drift a little more (fox moved in seeds 1 and 3); d1 drifts more (fox smaller or moved in seeds
   1-3); wf10 is a different take of the scene in every seed (other trees and pose, seed 4 face darker). So the low
@@ -100,7 +100,7 @@ reconcile, sources, card table, weights, files) and `{{marks}}` for what is stil
 which setting is quality-safe, what it saves, the gap to NVIDIA's 3.7 s on the 10 s clip), `vb8.<arm>` and
 `vb4.<arm>` (VBench against dense, from `vbench-v1.md`), `v8.<arm>` and `v4.<arm>` (verdict), arms `d1 card13 card10
 c168 c197 wf10`, `V10S` (the paired 10 s row from `eval-final.md`, 'with #794's fix'), `BETA7` (two beta7 tables,
-seeds 0-1, d1 rows marked pre-fix, weights line), `STILLS`, `JOBS`, `FOLLOWUPS` (top-k mode and per-step tau list,
+seeds 0-1, d1 rows marked pre-fix, weights line), `STILLS_B7` (the beta7 sheets; v1.0 stills text is written), `JOBS`, `FOLLOWUPS` (top-k mode and per-step tau list,
 only if an arm is quality-safe or clean in stills: the stills are clean, so both are proposed). At the final wake:
 write the fill values and the other result fields as two JSON files in the run folder, then
 `python3 -I tt-project/t807/mkresult807.py <fill.json> <fields.json> $TTP_RUN_DIR/result.json` (it refuses while a

@@ -44,7 +44,7 @@ VBench here is partial: subject consistency, background consistency and imaging 
 
 {{BETA7}}
 
-**Stills.** One contact sheet per arm (dense beside the arm at mid clip, 5 seeds). {{STILLS}}
+**Stills.** One contact sheet per arm (dense beside the arm at mid clip, 5 seeds). I viewed all 12 v1.0 sheets. No arm shows blur, blocks or broken shapes. card13 and card10 keep dense's layout in every seed, with small changes in pose and breath steam; c@1.68 and c@1.97 drift a little more (the fox moves in some seeds); d1 drifts more again at 8 forwards; wf10 is a different take of the scene in every seed. So the low PSNR comes from a different but clean clip, not a damaged one. The sheets are single mid-clip frames at half size: they cannot show fine-detail loss or motion faults, which is what VBench is for. {{STILLS_B7}}
 
 **Reconcile.** Whole clip = time to the end of forward 1 + later forwards + after denoise (decode, audio, file). Dense, 8 forwards: 1.36 + 7 x 1.049 (7.35) + 1.15 = 9.86 s (measured 9.85). card13: 1.37 + (1 dense forward 1.05 + 6 sparse x 0.751 = 5.55) + 0.98 = 7.90 s (measured 7.92). Per clip the residue is 0.00 s; the table shows medians of 5 seeds, so the columns add up to within 0.02 s. The sparse forwards save 6 x 298 ms = 1.79 s of the 1.94 s; the other 0.15 s is the after-denoise stage, which swung between 0.92 and 1.39 s with host load (load average about 94 on 32 cores) and is not a Sol gain. wf10's whole clip looks best at 4 forwards only because its first forward is sparse too (1.08 s to forward 1 instead of 1.36 s).
 
