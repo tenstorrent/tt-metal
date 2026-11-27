@@ -1,6 +1,6 @@
 # t800: exabox weight caches, the first 6 s clip, the batched-job recipe
 
-State at 04:45 PST 2026-11-27 (exabox clocks and this host's `date` are UTC = PST + 8 h). Run 3070.
+State at 04:57 PST 2026-11-27 (exabox clocks and this host's `date` are UTC = PST + 8 h). Run 3070.
 
 ## Done
 
@@ -57,6 +57,29 @@ State at 04:45 PST 2026-11-27 (exabox clocks and this host's `date` are UTC = PS
 - **Receipt job for a07u08:** run `t800-b08-1127T123851` (`b08.run`), job 240708, the same batch as run 1,
   queued 04:39 PST behind 3 jobs. JOBS.md has no rc 0 batched job on a07u08 after 240095 (all rc 75 or failed).
 
+## Results since 04:45 PST
+
+- **Stage job 240694 on bh-glx-120-a09u02 ended exit 124 (04:34-04:43 PST), not a node fault.** The node's page
+  cache was cold: the transformer's weights were read in 262 s (30 s for the whole model on a warm node), the
+  text encoder's were still being read after 200 s when pytest's timeout (483 s) fired. First error line:
+  `[h3-batch] pytest rc=124 aiclk=32x1350`. The node was healthy: 33 entries in `/dev/tenstorrent`, 493 G
+  available, idle afterwards. The driver of that time wrote a FAIL verdict and a `.bad` line: both removed
+  (04:50 PST); the old run name is in `stage-bh-glx-120-a09u02.run1`.
+- **Cold-start step (coordinator 04:48 PST):** `tt-project/exabox/jobs/warm-node.sh`, no device use: reads the
+  converted weights (108 G) and every tree's kernel cache into the node's page cache; exit 75 = out of time,
+  the repeat goes on. `stage.sh` now runs it first (`warm-<node>.run`), then the stage job once
+  (`stage-<node>.run`). Driver `t800-stage4` (log and rc in `tt-project/state/runs/3070/`), started 04:53 PST;
+  warm job 240759 on a09u02 started 04:53:48 PST.
+- **Moves (coordinator 04:42 PST):** `tt-project/exabox/submit.sh move [--dry] [--by WHO] <jobid>...`
+  (`remote/fh-move.sh`): re-points a pending job with `scontrol update JobId=<id> ReqNodeList=<node>` when a
+  cleared node of ours has fewer of our jobs than are ahead of it; logs a `move` line in `alloc.log`, which
+  `jobs_md.py` shows in JOBS.md. `stage.sh` calls it for the ids in `move.list` (240684 240695 240683) after
+  each node passes; output in `moves.log`. A no-op `scontrol update` on our own pending job 240708 was accepted.
+- **Run 2 passed:** job 240666 (04:41-04:46 PST) rc 0 after 294 s, started with the per-key cache (2459 M), load
+  26.1 s, first generation 201.3 s, 2 cells 10.575 s / 1158 ms and 10.628 s / 1164 ms, md5 = reference. In EXABOX.md.
+- The device lint refused warm-node.sh for naming the weight folder on NFS; it now takes the folders from
+  `fh-h3-env.sh` like the full-model jobs (note `missing-entry` filed).
+
 ## Follow-ups for the final hand-off
 
 - Make `--share-build` and `FH_SHARE_KERNELS=auto` the default once run 2 has passed; then one check that a
@@ -70,13 +93,14 @@ State at 04:45 PST 2026-11-27 (exabox clocks and this host's `date` are UTC = PS
 
 ## Next step (the wake)
 
-1. Read `stage-*.verdict` and `tt-project/state/runs/3070/t800-stage.{log,rc}`. FAIL: quote the job's last 20
-   log lines and first error line; the node stays out; say so in the hand-off.
-2. `tt-project/t800/finish.sh` (runs 1 and 2); `tt-project/exabox/submit.sh status|fetch $(cat b08.run)`.
-3. Put the results into EXABOX.md (the `t800-run2` line, the node table, "What is warm") and commit with
-   tp-commit. Ledger entry for the `.ok` markers. Receipts for o124 (job 240600 on a07u02, the b08 job on
-   a07u08) and o93.
-4. Clean up: `git worktree remove tt-project/worktrees/t800a`; `squeue -u smarton` shows nothing of t800;
+1. `tt-project/t800/finish2.sh > tt-project/t800/final.txt 2>&1` (probe: `probe2.sh`), read `final.txt`.
+2. Stage verdicts (`stage-*.verdict`): PASS = `.ok` written, ledger entry made, moves in `moves.log`. FAIL: quote
+   the job's last 20 log lines and first error line; a node reason = stop using that node (JOBS.md, hand-off).
+3. o124 receipt: job 240600 (a07u02) and job 240708 (a07u08, run in `b08.run`) once rc 0 with caches reused;
+   else job 240095 with its caveat. `ttp obligation receipt o124 "<evidence>"`; the same for o93.
+4. EXABOX.md: the node table lines marked STAGE3 and STAGE4, the cold-start numbers under "What is warm".
+   Commit with tp-commit.
+5. Clean up: `git worktree remove tt-project/worktrees/t800a`; `squeue -u smarton` shows nothing of t800;
    `tp-commit --check` lists none of ours; `done` hand-off with the conclusion paragraph and the timing section.
 
 ## Timing section of job 240095, second timed generation (verbatim, log prefix trimmed)
