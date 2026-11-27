@@ -13,8 +13,10 @@
 // Epilogue operands:
 //   - swiglu (pair units): within each N-block, CB column c <- B column n0 + (c < h ? 2c : 2(c - h) + 1),
 //     h = block_n / 2, so all gate tiles of the block precede all up tiles (the compute epilogue strides over the
-//     two halves). Under the partner exchange (GM_SWX) the host passes epilogue none: one-column units.
-//   - bias row (`cb_row`): block_n tiles of tile row 0 of the (..., 1, N) bias, read ONCE per block, pushed right
+//     two halves). Under the partner exchange (GM_SWX) the host passes epilogue none (bias: epilogue bias): one-column
+//     units.
+//   - bias row (`cb_row`): block_n tiles of tile row 0 of the (..., 1, N) bias in B's own CB column map (the swiglu
+//     gate / up permutation, the bank stride), read ONCE per block, pushed right
 //     after the block's K-walk (so it never stalls the K-block prefetch; compute waits for it before the epilogue
 //     and pops it after the block).
 //
@@ -265,7 +267,7 @@ void kernel_main() {
     constexpr uint32_t b_tile_bytes = get_compile_time_arg_val(8);
     constexpr uint32_t a_page_bytes = get_compile_time_arg_val(9);
     constexpr uint32_t b_page_bytes = get_compile_time_arg_val(10);
-    constexpr uint32_t epilogue = get_compile_time_arg_val(11);  // 0 none, 1 bias, 3 swiglu (pair units)
+    constexpr uint32_t epilogue = get_compile_time_arg_val(11);  // 0 none, 1 bias, 3 swiglu (pair units), 4 both
     constexpr uint32_t cb_row = get_compile_time_arg_val(12);
     constexpr uint32_t sb_h = get_compile_time_arg_val(13);
     constexpr uint32_t row_tile_bytes = get_compile_time_arg_val(14);
@@ -285,8 +287,8 @@ void kernel_main() {
     [[maybe_unused]] constexpr auto row_args = TensorAccessorArgs<b_args.next_compile_time_args_offset()>();
     [[maybe_unused]] constexpr auto out_args = TensorAccessorArgs<row_args.next_compile_time_args_offset()>();
 
-    constexpr bool is_swiglu = epilogue == 3;
-    constexpr bool has_row = epilogue == 1;
+    constexpr bool is_swiglu = epilogue == 3 || epilogue == 4;
+    constexpr bool has_row = epilogue == 1 || epilogue == 4;
     constexpr uint32_t half_n = block_n_tiles / 2;
     // CB unit -> B column: unit u of a core's region is B column col0 + u * unit_stride (+1 for swiglu's up tile).
     constexpr uint32_t unit_cols = is_swiglu ? 2 : 1;
@@ -554,14 +556,24 @@ void kernel_main() {
             const uint32_t blk_c0 = nbk * block_n_tiles;
             const uint32_t blk_cols = block_extent(cols_valid, blk_c0, block_n_tiles);
             const uint32_t b_base = col0 + (blk_c0 / unit_cols) * unit_stride;
+            // The bias row in B's CB column map (read_weight's), so row tile c biases CB column c: unit u at bias
+            // column b_base + u * unit_stride; swiglu pair units land gate / up in the row's two halves.
             auto read_row = [&](uint32_t l1) {
 #ifdef GM_ABLATE_ROW
                 return;
 #endif
-                const uint32_t page = col0 + blk_c0 * unit_stride;  // has_row: unit = one column
-                for (uint32_t n = 0; n < blk_cols; ++n) {
-                    noc_async_read(row_acc.get_noc_addr(page + n * unit_stride), l1, row_tile_bytes);
-                    l1 += row_tile_bytes;
+                if constexpr (is_swiglu) {
+                    for (uint32_t p = 0; p < blk_cols / 2; ++p) {
+                        const uint32_t page = b_base + p * unit_stride;
+                        noc_async_read(row_acc.get_noc_addr(page), l1 + p * row_tile_bytes, row_tile_bytes);
+                        noc_async_read(
+                            row_acc.get_noc_addr(page + 1), l1 + (half_n + p) * row_tile_bytes, row_tile_bytes);
+                    }
+                } else {
+                    for (uint32_t n = 0; n < blk_cols; ++n) {
+                        noc_async_read(row_acc.get_noc_addr(b_base + n * unit_stride), l1, row_tile_bytes);
+                        l1 += row_tile_bytes;
+                    }
                 }
             };
             for (uint32_t kb = 0; kb < KS::n; ++kb) {

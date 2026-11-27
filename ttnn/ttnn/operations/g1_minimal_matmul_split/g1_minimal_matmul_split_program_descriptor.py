@@ -48,7 +48,17 @@ CB_XCHG_TOKEN = 26  # swiglu partner exchange: "block packed into cb_partials", 
 XCHG_TOKEN_BYTES = 16
 
 # ---- Epilogue kinds (compile-time arg shared by reader and compute) ----
+# The host epilogue is "none" / "bias" / "swiglu"; the bias tensor is orthogonal to it. A swiglu walk with a bias row is
+# its own kernel code (Refinement 1): the reader reads the row in B's (gate, up) column map, compute adds it on the
+# swiglu chain's operand loads (or in place before the partner exchange's export).
 EPILOGUES = {"none": 0, "bias": 1, "swiglu": 3}
+EPILOGUE_SWIGLU_BIAS = 4
+
+
+def epilogue_code(epilogue, row):
+    """The kernels' epilogue CT value: EPILOGUES, or EPILOGUE_SWIGLU_BIAS for swiglu with a bias row."""
+    return EPILOGUE_SWIGLU_BIAS if epilogue == "swiglu" and row is not None else EPILOGUES[epilogue]
+
 
 # ---- Buffer-depth knobs ----
 DEPTH_ACT = 2  # A K-blocks in flight
@@ -1402,7 +1412,7 @@ def _cb(index, dtype, page_size, num_pages, core_ranges):
     )
 
 
-def _reader_ct(geom, blk, a, b, epilogue, row_t, mode, a_sends, b_sends):
+def _reader_ct(geom, blk, a, b, epilogue_ct, row_t, mode, a_sends, b_sends):
     """Reader CT args [0, 21): CB ids, block knobs, page sizes, epilogue row, operand residency, operand source."""
     return [
         CB_ACT_TILES,
@@ -1416,7 +1426,7 @@ def _reader_ct(geom, blk, a, b, epilogue, row_t, mode, a_sends, b_sends):
         geom.b_tile_bytes,
         a.buffer_aligned_page_size(),
         b.buffer_aligned_page_size(),
-        EPILOGUES[epilogue],
+        epilogue_ct,
         CB_BIAS_ROW,
         blk.sb_h,
         ttnn.tile_size(row_t.dtype),
@@ -1457,7 +1467,7 @@ def _writer_ct(blk, out_block_n_tiles, geom, out, act_stream_a=None, act_mode=2)
     ]
 
 
-def _compute_ct(blk, epilogue, out):
+def _compute_ct(blk, epilogue_ct, out, gelu=False):
     return [
         CB_ACT_TILES,
         CB_WEIGHT_TILES,
@@ -1471,19 +1481,22 @@ def _compute_ct(blk, epilogue, out):
         blk.num_k_blocks,
         blk.last_block_k_tiles,
         blk.block_n_tiles,
-        EPILOGUES[epilogue],
+        epilogue_ct,
         CB_BIAS_ROW,
         blk.block_m_tiles,
         EPILOGUE_BLOCK_TILES,
         0 if (SWIGLU_FAST_SILU and out.dtype != ttnn.float32) else 1,  # silu_fp32_precision
         int(blk.weight_resident),  # B fronted once, retained across the core's blocks, popped after them
         int(blk.act_resident),  # A fronted once per M-block, retained across its N-blocks
+        int(gelu),  # exact GELU on the final pack (Refinement 1): matmul / bias Activation slot, raw-walk copy
     ]
 
 
-def create_program_descriptor(a, b, out, compute_config, epilogue="none", row=None):
+def create_program_descriptor(a, b, out, compute_config, epilogue="none", row=None, gelu=False):
     """One program for chunk(epilogue(A @ B (+ bias))): `out` is the list of `chunks` output tensors, `row` the
-    bias tensor (epilogue "bias") or None. Regime selection: plan() (R1 / R1a / R1b / R1b-bank / R1e)."""
+    bias tensor (epilogue "bias", or swiglu with a bias) or None; `gelu` the exact GELU on the final pack (epilogue
+    none / bias). Regime selection: plan() (R1 / R1a / R1b / R1b-bank / R1e)."""
+    assert not (gelu and epilogue == "swiglu"), "fuse_swiglu takes no fused_activation"
     device = a.device()
     geom, grid, blk, (gx, gy) = plan(
         a,
@@ -1563,15 +1576,18 @@ def create_program_descriptor(a, b, out, compute_config, epilogue="none", row=No
         act_stream_a=a if (act_stream or split) else None,
         act_mode=3 if split else 2,
     )
-    # xchg: the reader streams one-column bank units (no gate / up permutation): its walk is the epilogue-none one.
-    reader_epilogue = "none" if geom.xchg else epilogue
+    # xchg: the reader streams one-column bank units (no gate / up permutation): its walk is the epilogue-none one,
+    # plus the bias row of its own columns when there is one (each partner biases its own columns before the export).
+    reader_epilogue_ct = (
+        epilogue_code("bias" if row is not None else "none", row) if geom.xchg else epilogue_code(epilogue, row)
+    )
     reader_tail_ct = [
         *ttnn.TensorAccessorArgs(a).get_compile_time_args(),
         *ttnn.TensorAccessorArgs(b).get_compile_time_args(),
         *ttnn.TensorAccessorArgs(row_t).get_compile_time_args(),
         *ttnn.TensorAccessorArgs(out).get_compile_time_args(),  # tail write split: the output
     ]
-    compute_ct = _compute_ct(blk, epilogue, out)
+    compute_ct = _compute_ct(blk, epilogue_code(epilogue, row), out, gelu)
 
     writer_rt = ttnn.RuntimeArgs()
     compute_rt = ttnn.RuntimeArgs()
@@ -1669,7 +1685,7 @@ def create_program_descriptor(a, b, out, compute_config, epilogue="none", row=No
                 kernel_source=str(KERNEL_DIR / "g1_minimal_matmul_split_reader.cpp"),
                 core_ranges=group_cores,
                 compile_time_args=[
-                    *_reader_ct(geom, blk, a, b, reader_epilogue, row_t, mode, a_sends, b_sends),
+                    *_reader_ct(geom, blk, a, b, reader_epilogue_ct, row_t, mode, a_sends, b_sends),
                     *reader_tail_ct,
                 ],
                 runtime_args=rt,

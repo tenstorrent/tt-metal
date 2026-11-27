@@ -53,7 +53,7 @@
 `math_approx_mode=True` — is entirely inside Phase 0 SUPPORTED (the second flagged case, M = 256, likewise). No
 generality unlock is needed to reach it, so Refinements 1 and 2 are ordered by difficulty alone.
 
-### [ ] Refinement 1 — Fused epilogue completion: exact GELU, and bias with SwiGLU
+### [x] Refinement 1 — Fused epilogue completion: exact GELU, and bias with SwiGLU
 
 **Goal**: add `"gelu"` to `SUPPORTED["activation"]` and delete the Phase 0 EXCLUSION
 `{"bias": True, "activation": "swiglu"}`, both natively in the compute kernel on the accumulated block before the

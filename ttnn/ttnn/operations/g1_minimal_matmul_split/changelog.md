@@ -1673,3 +1673,44 @@ None. The B delivery uses `dataflow_kernel_lib` `McastArgs` faces (one-shot fixe
     write batch.
 - **Tests added**: `test_g1_minimal_matmul_split_precision_baseline.py`. The acceptance file
   (`test_g1_minimal_matmul_split.py`) and the regimes file are unchanged; 84 + 19 tests pass.
+
+## Refinement 1 — Fused epilogue completion: exact GELU, and bias with SwiGLU
+- Date: 2026-11-27
+- What was done:
+  - SUPPORTED["activation"] += "gelu"; dropped the Phase 0 EXCLUSION `{bias: True, activation: swiglu}`. The entry
+    point passes `gelu` (exact GELU, `(GELU, False)` / `UnaryWithParam(GELU, 0)`) to the descriptor as a compute CT
+    arg (index 19); the swiglu-with-bias walk is kernel epilogue code 4 (`EPILOGUE_SWIGLU_BIAS`, `epilogue_code()`).
+  - GELU, all compile-time branches, initialized once at boot (`ActivationInitHelper`), applied on the packer thread
+    at the final pack of the accumulated sum: `matmul_block`'s `Activation` slot (epilogue none, `Out` target — the
+    one-K-block direct pack, multi-K-block reload, operand residency), `add_bias_bcast_rows`' `Activation` slot (bias,
+    after the add), and the `NONE_RAW_WALK` raw K-walk's streamed identity copy (`kw::copy_tiles<batch, Act>` calls
+    `apply_activation_from_pack` in place of `tile_regs_wait`). R1e uses the same compute walks.
+  - Bias + swiglu: the reader's `read_row` now follows `read_weight`'s CB column map (swiglu gate / up permutation into
+    the row's two halves; bank stride), so row tile c biases CB column c on every path (incl. the R1e B-multicast
+    tail). Off the exchange, the bias add rides the swiglu chain itself: each `CopyTile` becomes
+    `BinaryFpu<Add, partials (Strided), bias row (Row bcast, Offset base 0 / half_n)>` — one pass, no in-place step.
+    Under the swiglu partner exchange the reader gets epilogue "bias" (one-column units + its own columns' row) and
+    compute biases its own block in place before the "block packed" token (streamed `BinaryFpu -> PackTile` on
+    `cb_partials`, per-tile credit on the exact-one-block ring), so the partner receives already-biased columns.
+  - Deviation from op_design 5d (recorded there): `add_bias_bcast_rows(out_buf == partials_buf)` is not used — its
+    TileRowMajor path reserves the row group on the output before popping it from the partials, which is a reserve on
+    a full CB on the exact-one-block ring (deadlock). Reused: the existing swiglu chain, `add_bias_bcast_rows`,
+    `matmul_block`, the raw K-walk, the reader's bias row read. Added: one operand-load factory (`swiglu_operand`), the
+    exchange's in-place bias chain, the `Act` template slot on `kw::copy_tiles` / `kw::matmul_accumulate_interm`.
+  - No L1 change (`_footprint`, the ledger sizes unchanged); ledger data-movement budget updated for the bias read
+    under the exchange / pair units.
+- Accuracy achieved (bf16 x bf16, HiFi2, fp32 DEST, vs fp32 torch with exact erf GELU): R1a 512x1024x1536 gelu
+  PCC=0.999992 relRMS=0.0050; bias+gelu PCC=0.999992 relRMS=0.0045; R1b-bank exchange 256x1536x3072 bias+swiglu
+  PCC=0.999989 relRMS=0.0072; R1a bias+swiglu PCC=0.999989 relRMS=0.0072; R1e 4096x256x384 bias+gelu PCC=0.999992
+  relRMS=0.0044.
+- Golden test progress: targeted slice (`gelu` cells + `swiglu x bias=True` cells): 200 passed, 0 failed, 250
+  xfail_expected (all Refinement 2 axes — weight_dtype=float32 / k_non_aligned — or the permanent fp32 x 16-bit-DEST
+  EXCLUSIONs), 36 invalid-skipped; translated `test_linear_split_swiglu[bias-1/2/3]` and
+  `test_linear_split_variable_chunks_with_bias` pass. Prior baseline 256 supported_pass (+200 from this refinement).
+- Perf: the epilogue-none program is compile-time identical (gelu=0, epilogue code unchanged): PERF FOCUS 1
+  1107.5 -> 1107.8 us, PERF FOCUS 2 287.3 -> 288.9 us (one fresh run each, within noise).
+- Issues encountered: None (every new path passed first run; no hang).
+- Tests added: `test_g1_minimal_matmul_split_regimes.py::test_epilogue_regime` — 14 cases: gelu / bias+gelu / bias+swiglu
+  on R1a, R1b-bank (incl. the swiglu partner exchange, asserted), M=1 17-chunk bias+gelu, pair-unit bank runs
+  (exchange off), flat (gate, up) permutation, R1e (gelu, bias+gelu, bias+swiglu), deep-K gelu on the raw K-walk
+  (forced) and on the helper walk. Unit dir: 117 passed, 1 skipped.

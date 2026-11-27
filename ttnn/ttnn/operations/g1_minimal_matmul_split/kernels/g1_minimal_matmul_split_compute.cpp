@@ -54,6 +54,7 @@
 // caller under this policy.
 
 #include <cstdint>
+#include <type_traits>
 #include "api/compute/matmul.h"
 #include "api/compute/pack.h"
 #include "api/compute/compute_kernel_hw_startup.h"
@@ -91,7 +92,7 @@ constexpr uint32_t block_k_tiles = get_compile_time_arg_val(8);
 constexpr uint32_t num_k_blocks = get_compile_time_arg_val(9);
 constexpr uint32_t last_block_k_tiles = get_compile_time_arg_val(10);
 constexpr uint32_t block_n_tiles = get_compile_time_arg_val(11);
-constexpr uint32_t epilogue = get_compile_time_arg_val(12);  // 0 none, 1 bias, 3 swiglu
+constexpr uint32_t epilogue = get_compile_time_arg_val(12);  // 0 none, 1 bias, 3 swiglu, 4 bias + swiglu
 constexpr uint32_t cb_row = get_compile_time_arg_val(13);    // bias N-block row
 constexpr uint32_t block_m_tiles = get_compile_time_arg_val(14);
 constexpr uint32_t epilogue_block_tiles = get_compile_time_arg_val(15);  // chain DEST lanes per acquire
@@ -100,13 +101,21 @@ constexpr uint32_t epilogue_block_tiles = get_compile_time_arg_val(15);  // chai
 constexpr bool silu_fp32_precision = get_compile_time_arg_val(16) != 0;
 constexpr bool weight_resident = get_compile_time_arg_val(17) != 0;  // B fronted once, reused per block
 constexpr bool act_resident = get_compile_time_arg_val(18) != 0;     // A fronted once per M-block
+// Refinement 1: exact GELU (fused_activation (GELU, False)), applied on the PACKER thread at the final pack of the
+// accumulated sum (after the bias): the Activation slot of matmul_block (epilogue none, Out target), of
+// add_bias_bcast_rows (bias), and the streamed identity copy of the epilogue-none raw walk. Never with swiglu.
+constexpr bool gelu = get_compile_time_arg_val(19) != 0;
 static_assert(!(weight_resident || act_resident) || num_k_blocks == 1);
 static_assert(!(weight_resident && act_resident));
 
 constexpr bool has_epilogue = epilogue != 0;
-constexpr bool is_bias = epilogue == 1;
-constexpr bool is_swiglu = epilogue == 3;
-constexpr bool has_row = is_bias;
+constexpr bool is_bias = epilogue == 1;                     // bias epilogue (add_bias_bcast_rows)
+constexpr bool is_swiglu = epilogue == 3 || epilogue == 4;  // the (gate, up) chain
+constexpr bool has_row = epilogue == 1 || epilogue == 4;    // a bias row per block (cb_row)
+constexpr bool swiglu_bias = epilogue == 4;
+static_assert(!(gelu && is_swiglu), "fuse_swiglu takes no fused_activation");
+// The final pack's activation (packer thread). Initialized once at boot (ActivationInitHelper).
+using FinalAct = std::conditional_t<gelu, ckl::GeluActivation<0>, ckl::NoneActivation>;
 constexpr uint32_t half_n = block_n_tiles / 2;
 constexpr uint32_t block_tiles = block_m_tiles * block_n_tiles;
 
@@ -167,7 +176,12 @@ ALWI void run_matmul(
         ckl::NoPreKBlock,
         ckl::NoPostKBlock,
         /*untilize_block_ct_dim=*/0,
-        LastKBlockInnerDim>(
+        LastKBlockInnerDim,
+        ckl::NoIn0Source,
+        ckl::NoIn1BaseOffset,
+        /*caller_owns_pack_target=*/false,
+        // GELU in the last K-block's pack of the Out target; an Interm walk feeds an epilogue that applies it.
+        std::conditional_t<target == ckl::LastBlockTarget::Interm, ckl::NoneActivation, FinalAct>>(
         act_buf,
         weight_buf,
         out_buf,
@@ -181,17 +195,58 @@ ALWI void run_matmul(
         LastKBlockInnerDim{});
 }
 
+// The swiglu chain's operand load (Refinement 1): the accumulated tile at `range` of cb_src into `slot` (CopyTile),
+// or -- bias + swiglu -- its FPU row-broadcast add with the bias tile row_base + c of cb_row (BinaryFpu, Row mapping),
+// so the bias rides the swiglu chain's own pass (no second pass over the block). Both lifecycles are caller-managed
+// (the block and the bias row are fronted around the chain).
+template <uint32_t cb_src, ckl::Dst slot>
+ALWI auto swiglu_operand(
+    DataflowBuffer& src_dfb, DataflowBuffer& row_dfb, ckl::StridedTileRange range, uint32_t row_base) {
+    using namespace ckl;
+    constexpr InputSpec src = input(
+        cb_src,
+        WaitPolicy::None,
+        PopPolicy::None,
+        InputTileMapping::Block,
+        DataFormatReconfig::Enabled,
+        TileAddressing::Strided);
+    if constexpr (swiglu_bias) {
+        return BinaryFpu<
+            BinaryFpuOp::Add,
+            src,
+            input(
+                cb_row,
+                BroadcastDim::Row,
+                WaitPolicy::None,
+                PopPolicy::None,
+                InputTileMapping::Row,
+                DataFormatReconfig::Enabled,
+                TileAddressing::Offset),
+            slot>{src_dfb, row_dfb, range, row_base};
+    } else {
+        (void)row_dfb;
+        (void)row_base;
+        return CopyTile<src, slot>{src_dfb, range};
+    }
+}
+
 // epilogue_block: cb_partials (one fronted block) -> cb_output_tiles (row by row).
 ALWI void run_epilogue(
     CircularBuffer& partials_buf,
     CircularBuffer& row_buf,
     CircularBuffer& out_buf,
     DataflowBuffer& partials_dfb,
+    DataflowBuffer& row_dfb,
     DataflowBuffer& out_dfb) {
     using namespace ckl;
     if constexpr (is_bias) {
         // The helper waits / pops cb_partials per row group; the bias row lifecycle is the caller's.
-        add_bias_bcast_rows<BiasBroadcast::RowBroadcast, OutputCBLayout::TileRowMajor>(
+        // GELU (FinalAct) runs on the packer thread after the bias add, before the pack.
+        add_bias_bcast_rows<
+            BiasBroadcast::RowBroadcast,
+            OutputCBLayout::TileRowMajor,
+            bias_add_config::NoPostBias,
+            FinalAct>(
             partials_buf,
             row_buf,
             out_buf,
@@ -199,29 +254,15 @@ ALWI void run_epilogue(
     } else if constexpr (is_swiglu) {
         // Strided addressing requires caller-managed (None, None) lifecycles on cb_partials.
         // SwiGluMul grade: fp32 (degree-4 2^f, two Newton steps) for an fp32 output on 32-bit DEST, else bf16.
-        // Gate column c of the block is CB column c, its up partner CB column half_n + c (the reader's permutation).
+        // Gate column c of the block is CB column c, its up partner CB column half_n + c (the reader's permutation);
+        // the bias row follows the same column map (bias + swiglu: gate bias tile c, up bias tile half_n + c).
         constexpr bool swiglu_fp32_grade = silu_fp32_precision && DST_ACCUM_MODE;
         partials_buf.wait_front(block_tiles);
         eltwise_chain(
             IterationShape::grid(block_m_tiles, half_n).block_size(epilogue_block_tiles),
-            CopyTile<
-                input(
-                    cb_partials,
-                    WaitPolicy::None,
-                    PopPolicy::None,
-                    InputTileMapping::Block,
-                    DataFormatReconfig::Enabled,
-                    TileAddressing::Strided),
-                Dst::D0>{partials_dfb, StridedTileRange{0, block_n_tiles}},
-            CopyTile<
-                input(
-                    cb_partials,
-                    WaitPolicy::None,
-                    PopPolicy::None,
-                    InputTileMapping::Block,
-                    DataFormatReconfig::Enabled,
-                    TileAddressing::Strided),
-                Dst::D1>{partials_dfb, StridedTileRange{half_n, block_n_tiles}},
+            swiglu_operand<cb_partials, Dst::D0>(partials_dfb, row_dfb, StridedTileRange{0, block_n_tiles}, 0),
+            swiglu_operand<cb_partials, Dst::D1>(
+                partials_dfb, row_dfb, StridedTileRange{half_n, block_n_tiles}, half_n),
             SwiGluMul<swiglu_fp32_grade>{},  // result lands in the up slot (D1)
             PackTile<
                 output(cb_output_tiles, ReservePolicy::PerOuter, PushPolicy::PerOuter),
@@ -278,6 +319,23 @@ ALWI void swx_epilogue(uint32_t role) {
     DataflowBuffer partials_dfb(cb_partials), xchg_dfb(cb_xchg), out_dfb(cb_output_tiles);
     const bool up = role == 1;
     const bool runs_rows = role == 0 || (up && swx_rows != block_m_tiles);  // role 2: an idle core
+    if constexpr (swiglu_bias) {
+        // epilogue_bias_inplace (Refinement 1): each partner biases its OWN columns before exporting them, so both
+        // halves of every (gate, up) pair reach the chain biased. One-column units: the bias row is this core's own
+        // columns in block order (tile c). In place on the exact-one-block ring: the streamed chain pops each tile
+        // before the pack reserves its slot, and with the ring exactly one block the write pointer sits on the popped
+        // tile's address, so the block is re-fronted, biased, in the same order.
+        using namespace ckl;
+        DataflowBuffer row_dfb(cb_row);
+        eltwise_chain(
+            IterationShape::grid(block_m_tiles, block_n_tiles),
+            BinaryFpu<
+                BinaryFpuOp::Add,
+                input(cb_partials),
+                input(cb_row, BroadcastDim::Row, WaitPolicy::None, PopPolicy::None, InputTileMapping::Row),
+                Dst::D0>{partials_dfb, row_dfb},
+            PackTile<output(cb_partials)>{partials_dfb});
+    }
     partials_buf.wait_front(block_tiles);
     token_buf.reserve_back(1);
     token_buf.push_back(1);            // "block packed": the writer may export from cb_partials
@@ -304,6 +362,10 @@ void kernel_main() {
 
     // matmul maps in0 -> SrcB, in1 -> SrcA: Reverse is mandatory.
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_act_tiles, cb_weight_tiles, cb_output_tiles);
+    if constexpr (gelu) {
+        // The packer-thread GELU of the final pack: init once (no other SFPU code runs on this kernel's gelu walks).
+        ckl::ActivationInitHelper<FinalAct::activation, FinalAct::param0, FinalAct::param1>::init();
+    }
 
     CircularBuffer act_buf(cb_act_tiles), weight_buf(cb_weight_tiles), out_buf(cb_output_tiles), interm_buf(cb_interm);
 
@@ -319,7 +381,10 @@ void kernel_main() {
                 block_k_tiles,
                 num_k_blocks,
                 last_block_k_tiles,
-                /*stream_out=*/true>(cb_act_tiles, cb_weight_tiles, cb_partials, cb_output_tiles);
+                /*stream_out=*/true,
+                kw::DefaultIn0,
+                kw::NoPostKBlock,
+                FinalAct>(cb_act_tiles, cb_weight_tiles, cb_partials, cb_output_tiles);
         }
     } else if constexpr (!has_epilogue) {
         const auto shape =
@@ -341,7 +406,7 @@ void kernel_main() {
         const auto shape =
             ckl::MatmulBlockShape::of(in0_num_subblocks, in1_num_subblocks, sb_h, sb_w, block_k_tiles, KS::n);
         CircularBuffer row_buf(has_row ? cb_row : cb_partials);
-        DataflowBuffer partials_dfb(cb_partials), out_dfb(cb_output_tiles);
+        DataflowBuffer partials_dfb(cb_partials), row_dfb(has_row ? cb_row : cb_partials), out_dfb(cb_output_tiles);
         for (uint32_t block_idx = 0; block_idx < num_blocks; ++block_idx) {
             {
                 MaybeDeviceZoneScope("cmp_matmul");
@@ -369,7 +434,7 @@ void kernel_main() {
 #ifdef GM_SWX
                 swx_epilogue(swx_role);
 #else
-                run_epilogue(interm_buf, row_buf, out_buf, partials_dfb, out_dfb);
+                run_epilogue(interm_buf, row_buf, out_buf, partials_dfb, row_dfb, out_dfb);
 #endif
             }
             if constexpr (has_row) {

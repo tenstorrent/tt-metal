@@ -31,7 +31,7 @@ def _grid_ok(device):
         pytest.skip(f"regime expectations assume a grid >= 8 x 8, got {g.x} x {g.y}")
 
 
-def _plan(device, a_shape, b_shape, chunks, epilogue="none"):
+def _plan(device, a_shape, b_shape, chunks, epilogue="none", bias=None):
     a = ttnn.from_torch(torch.zeros(a_shape), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
     b = ttnn.from_torch(torch.zeros(b_shape), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
     n_out = b_shape[-1] // (2 if epilogue == "swiglu" else 1)
@@ -41,7 +41,7 @@ def _plan(device, a_shape, b_shape, chunks, epilogue="none"):
         for _ in range(chunks)
     ]
     row = None
-    if epilogue == "bias":
+    if epilogue == "bias" or bias:
         row = ttnn.from_torch(torch.zeros(1, b_shape[-1]), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
     geom, grid, blk, _ = pd.plan(a, b, outs, True, device, epilogue=epilogue, row=row)
     return geom, grid, blk
@@ -78,7 +78,7 @@ def test_deep_k_walks_k_blocks(device):
     assert blk.num_k_blocks > 1, blk
 
 
-def _run(device, a_shape, b_shape, chunks, bias=False, swiglu=False):
+def _run(device, a_shape, b_shape, chunks, bias=False, swiglu=False, gelu=False):
     torch.manual_seed(7)
     A = torch.randn(a_shape)
     B = torch.randn(b_shape) / math.sqrt(b_shape[-2])
@@ -95,6 +95,9 @@ def _run(device, a_shape, b_shape, chunks, bias=False, swiglu=False):
         row = torch.randn(1, b_shape[-1]) * 0.5
         kwargs["bias_tensor"] = ttnn.from_torch(row, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
         y = y + row.to(torch.bfloat16).float().reshape(-1)
+    if gelu:
+        kwargs["fused_activation"] = (ttnn.UnaryOpType.GELU, False)
+        y = torch.nn.functional.gelu(y)  # exact (erf)
     if swiglu:
         kwargs["fuse_swiglu"] = True
         *lead, n = y.shape
@@ -142,3 +145,59 @@ def test_forced_regime(device, monkeypatch, knobs, a_shape, b_shape, chunks, bia
     geom, grid, blk = _plan(device, a_shape, b_shape, chunks, epilogue)
     assert pd.regime(geom, grid, blk) in expected
     _run(device, a_shape, b_shape, chunks, bias=bias, swiglu=swiglu)
+
+
+# ---------------------------------------------------------------------------
+# Refinement 1: the fused epilogue completion (exact GELU; bias with SwiGLU) on every regime / K-walk it rides.
+# (knobs forced, shape, chunks, bias, activation, the regimes the plan may take)
+# ---------------------------------------------------------------------------
+_R1A = ((1, 512, 1024), (1024, 1536), 3)
+_BANK = ((1, 256, 1536), (1536, 3072), 3)
+_TALL = ((1, 1, 4096, 256), (256, 384), 3)
+EPILOGUE_CASES = [
+    pytest.param({}, *_R1A, False, "gelu", {"R1a"}, id="r1a_gelu"),
+    pytest.param({}, *_R1A, True, "gelu", {"R1a"}, id="r1a_bias_gelu"),
+    pytest.param({}, *_R1A, True, "swiglu", {"R1a", "R1b-bank"}, id="r1a_bias_swiglu"),
+    pytest.param({}, *_BANK, False, "gelu", {"R1b-bank"}, id="bank_gelu"),
+    pytest.param({}, *_BANK, True, "gelu", {"R1b-bank"}, id="bank_bias_gelu"),
+    pytest.param({}, *_BANK, True, "swiglu", {"R1b-bank"}, id="bank_bias_swiglu_xchg"),
+    pytest.param({}, (1, 1, 2048), (2048, 2176), 17, True, "gelu", {"R1b-bank"}, id="m1_17chunks_bias_gelu"),
+    # swiglu pair units (no exchange): the bank-run gate / up halves, and the flat (gate, up) permutation
+    pytest.param(
+        {"BANK_LOCAL_SWIGLU_XCHG": False, "BANK_LOCAL_SWIGLU": True},
+        *_BANK,
+        True,
+        "swiglu",
+        {"R1b-bank"},
+        id="bank_pairs_bias_swiglu",
+    ),
+    pytest.param({"ACT_STREAM_BANK_LOCAL": False}, *_BANK, True, "swiglu", {"R1b", "R1", "R1a"}, id="flat_bias_swiglu"),
+    # R1e: B multicast (+ the bias row in its tail)
+    pytest.param({"OPERAND_MCAST": False}, *_TALL, False, "gelu", {"R1e", "R1"}, id="tall_r1e_gelu"),
+    pytest.param({"OPERAND_MCAST": False}, *_TALL, True, "gelu", {"R1e", "R1"}, id="tall_r1e_bias_gelu"),
+    pytest.param({"OPERAND_MCAST": False}, *_TALL, True, "swiglu", {"R1e", "R1"}, id="tall_r1e_bias_swiglu"),
+    # deep K, epilogue none: the raw K-walk's streamed identity copy applies the GELU (forced past its cost gate)
+    pytest.param(
+        {"NONE_RAW_WALK_MIN_RATIO": 0.0}, (1, 64, 8192), (8192, 256), 1, False, "gelu", None, id="deep_k_raw_walk_gelu"
+    ),
+    pytest.param({"NONE_RAW_WALK": False}, (1, 64, 8192), (8192, 256), 1, False, "gelu", None, id="deep_k_helper_gelu"),
+]
+
+
+@pytest.mark.parametrize("knobs, a_shape, b_shape, chunks, bias, activation, expected", EPILOGUE_CASES)
+def test_epilogue_regime(device, monkeypatch, knobs, a_shape, b_shape, chunks, bias, activation, expected):
+    _grid_ok(device)
+    for name, value in knobs.items():
+        monkeypatch.setattr(pd, name, value)
+    epilogue = "swiglu" if activation == "swiglu" else ("bias" if bias else "none")
+    geom, grid, blk = _plan(device, a_shape, b_shape, chunks, epilogue, bias=bias)
+    if expected is not None:
+        if "R1b-bank" in expected and not geom.b_banks:
+            pytest.skip("B is not bank-run streamable on this device")
+        assert pd.regime(geom, grid, blk) in expected, (grid, blk)
+        if activation == "swiglu" and pd.regime(geom, grid, blk) == "R1b-bank":
+            # the partner exchange (each partner biases its own columns), or the pair-unit bank runs when it is off
+            assert geom.xchg == pd.BANK_LOCAL_SWIGLU_XCHG, geom
+    if knobs.get("NONE_RAW_WALK_MIN_RATIO") == 0.0:
+        assert blk.num_k_blocks > 1 and blk.sb_w >= blk.sb_h, blk  # the raw walk's expressible shape
+    _run(device, a_shape, b_shape, chunks, bias=bias, swiglu=activation == "swiglu", gelu=activation == "gelu")

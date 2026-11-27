@@ -47,6 +47,7 @@
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/reconfig_data_format.h"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
+#include "ttnn/cpp/ttnn/kernel_lib/sfpu_activation_helpers.hpp"
 #include "ttnn/ttnn/operations/g1_minimal_matmul_split/kernels/g1_minimal_matmul_split_kschedule.hpp"
 
 namespace kw {
@@ -151,8 +152,9 @@ struct NoPostKBlock {
 
 // Identity copy of `ntiles` fronted partials tiles (from the read pointer + src0) into out_cb (reserved by the
 // caller, at offsets dst0..), DEST-half-sized batches. Leaves unpack / math in copy mode and the packer on
-// out_cb's format with L1 accumulation off.
-template <uint32_t batch>
+// out_cb's format with L1 accumulation off. `Act` (Refinement 1: the epilogue-none GELU) runs on the packer thread
+// before the pack, as matmul_block's Activation slot does; its init is the caller's (boot).
+template <uint32_t batch, typename Act = compute_kernel_lib::NoneActivation>
 ALWI void copy_tiles(uint32_t partials_cb, uint32_t out_cb, uint32_t src0, uint32_t dst0, uint32_t ntiles) {
     for (uint32_t t = 0; t < ntiles; t += batch) {
         const uint32_t n = ntiles - t < batch ? ntiles - t : batch;
@@ -161,7 +163,11 @@ ALWI void copy_tiles(uint32_t partials_cb, uint32_t out_cb, uint32_t src0, uint3
             copy_tile(partials_cb, src0 + t + i, i);
         }
         tile_regs_commit();
-        tile_regs_wait();
+        if constexpr (Act::activation != KernelActivation::NONE) {
+            compute_kernel_lib::apply_activation_from_pack<Act::activation, Act::param0, Act::param1, Act::param2>(n);
+        } else {
+            tile_regs_wait();
+        }
         for (uint32_t i = 0; i < n; ++i) {
             pack_tile<true>(i, out_cb, dst0 + t + i);
         }
@@ -185,7 +191,8 @@ template <
     uint32_t last_block_k,
     bool stream_out = false,
     typename In0SourceFn = DefaultIn0,
-    typename PostKBlockFn = NoPostKBlock>
+    typename PostKBlockFn = NoPostKBlock,
+    typename Act = compute_kernel_lib::NoneActivation>  // stream_out: the identity copy's packer activation
 ALWI void matmul_accumulate_interm(
     uint32_t in0_cb,
     uint32_t in1_cb,
@@ -256,7 +263,7 @@ ALWI void matmul_accumulate_interm(
                         PACK((pack_reconfig_data_format(out_cb)));
                         PACK((llk_pack_reconfig_l1_acc(0)));
                         cb_reserve_back(out_cb, rg_tiles);
-                        copy_tiles<copy_batch>(partials_cb, out_cb, 0, 0, rg_tiles);
+                        copy_tiles<copy_batch, Act>(partials_cb, out_cb, 0, 0, rg_tiles);
                         cb_push_back(out_cb, rg_tiles);
                         cb_pop_front(partials_cb, rg_tiles);
                         // back to the walk
@@ -284,7 +291,7 @@ ALWI void matmul_accumulate_interm(
         PACK((pack_reconfig_data_format(out_cb)));
         PACK((llk_pack_reconfig_l1_acc(0)));
         cb_reserve_back(out_cb, rg_tiles);
-        copy_tiles<copy_batch>(partials_cb, out_cb, 0, 0, rg_tiles);
+        copy_tiles<copy_batch, Act>(partials_cb, out_cb, 0, 0, rg_tiles);
         cb_push_back(out_cb, rg_tiles);
         cb_pop_front(partials_cb, rg_tiles);
     } else {

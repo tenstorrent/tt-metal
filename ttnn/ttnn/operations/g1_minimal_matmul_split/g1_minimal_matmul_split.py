@@ -80,8 +80,9 @@ SUPPORTED = {
     "layout": [ttnn.TILE_LAYOUT],
     "fp32_dest_acc_en": [True, False],
     "bias": [False, True],
-    # swiglu: the (gate, up) tile-pair epilogue (eltwise_chain on the accumulated block). gelu: refinement.
-    "activation": ["none", "swiglu"],
+    # swiglu: the (gate, up) tile-pair epilogue (eltwise_chain on the accumulated block), with or without a bias
+    # (added on the chain's operand loads). gelu: exact GELU on the packer thread at the final pack (Refinement 1).
+    "activation": ["none", "gelu", "swiglu"],
     # m_non_aligned: M tiles with ceil per image; padded A rows only feed padded (unwritten) output rows.
     "alignment": ["tile_aligned", "m_non_aligned"],
     # The writer maps every output tile column to its chunk (kernels/out_chunks.hpp), any chunk width.
@@ -98,8 +99,6 @@ EXCLUSIONS = [
     # Precision convention: fp32 operands need the fp32 DEST accumulator. Permanent.
     {"dtype": ttnn.float32, "fp32_dest_acc_en": False},
     {"weight_dtype": ttnn.float32, "fp32_dest_acc_en": False},
-    # Phase 0 only: the swiglu epilogue takes no bias yet (refinement: bias in place before the chain).
-    {"bias": True, "activation": "swiglu"},
 ]
 
 
@@ -292,7 +291,10 @@ def g1_minimal_matmul_split(
     ]
 
     epilogue = "swiglu" if fuse_swiglu else ("bias" if bias_tensor is not None else "none")
-    program_descriptor = create_program_descriptor(input_tensor, weight_tensor, outputs, cfg, epilogue, bias_tensor)
+    gelu = _classify_activation(fused_activation, fuse_swiglu) == "gelu"
+    program_descriptor = create_program_descriptor(
+        input_tensor, weight_tensor, outputs, cfg, epilogue, bias_tensor, gelu=gelu
+    )
     # Exactly one dispatch; the output tensors last.
     io_tensors = [t for t in (input_tensor, weight_tensor, bias_tensor) if t is not None]
     ttnn.generic_op(io_tensors + outputs, program_descriptor)
