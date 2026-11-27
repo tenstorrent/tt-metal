@@ -4,7 +4,8 @@
 // Hyper-connection write (tt/fused/hc_write.py), compute: out = residual + 2 * block * gain per tile, the gain
 // broadcast along the row from column 0. The same SFPU addcmul in a bf16 dest as ttnn.addcmul (ternary_addc_ops_sfpu)
 // with the gain already doubled (exact): one rounding to bf16, bitwise equal to the unfused chain.
-// Named compile-time args: cb_res, cb_block, cb_gain, cb_out. Runtime args: 0 units.
+// Named compile-time args: cb_res, cb_block, cb_gain, cb_out, grid_y. Common runtime args: 0 units per core, 1 cores
+// with one more (this core's count from its place in the core order, as the reader's).
 
 #include <cstdint>
 
@@ -18,7 +19,11 @@
 using namespace ckernel;
 
 void kernel_main() {
-    const uint32_t units = get_arg_val<uint32_t>(0);
+    constexpr uint32_t grid_y = get_named_compile_time_arg_val("grid_y");
+    const uint32_t units_base = get_common_arg_val<uint32_t>(0);
+    const uint32_t units_extra = get_common_arg_val<uint32_t>(1);
+    const uint32_t core_index = get_absolute_logical_x() * grid_y + get_absolute_logical_y();
+    const uint32_t units = units_base + (core_index < units_extra ? 1 : 0);
     constexpr uint32_t cb_res = get_named_compile_time_arg_val("cb_res");
     constexpr uint32_t cb_block = get_named_compile_time_arg_val("cb_block");
     constexpr uint32_t cb_gain = get_named_compile_time_arg_val("cb_gain");

@@ -14,6 +14,7 @@ After upstream's models/demos/blackhole/qwen38_flash_next/ttnn/fused/program.py 
 model uses.
 """
 
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
@@ -40,11 +41,29 @@ def is_row_tile(tensor):
     return len(shape) == 4 and shape[:2] == (1, 1) and 1 <= shape[-2] <= TILE and padded[-2] == TILE
 
 
+def tile_rows(tensor):
+    """The tile rows of tensor [1, 1, rows, W] (rows padded to a multiple of 32), or None for any other shape: the
+    activation form of decode (one tile row) and prefill (N / 32)."""
+    shape, padded = tuple(tensor.shape), tuple(tensor.padded_shape)
+    if len(shape) != 4 or shape[:2] != (1, 1) or shape[-2] < 1 or padded[-2] % TILE:
+        return None
+    return padded[-2] // TILE
+
+
 @dataclass(frozen=True)
 class CoreWork:
     core: ttnn.CoreCoord
     start: int
     count: int
+
+
+def device_key(tensor):
+    """What a cached program descriptor depends on besides the operands: the device's architecture and compute grid
+    (the work split, the core ranges and the kernels' grid_y). Part of every fused program's cache key, so devices of
+    another architecture or grid in the same process never share a descriptor."""
+    device = tensor.device()
+    grid = device.compute_with_storage_grid_size()
+    return str(device.arch()), grid.x, grid.y
 
 
 def split_work(units, grid, cores=None):
@@ -86,7 +105,7 @@ def cb_descriptor(index, dtype, pages, cores):
     )
 
 
-def _kernel(source, cores, compile_time_args, runtime_args, config, named):
+def _kernel(source, cores, compile_time_args, runtime_args, config, named, common_runtime_args=()):
     return ttnn.KernelDescriptor(
         kernel_source=source,
         source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
@@ -95,22 +114,29 @@ def _kernel(source, cores, compile_time_args, runtime_args, config, named):
         named_compile_time_args=[(str(k), int(v)) for k, v in dict(named).items()],
         defines=[],
         runtime_args=[(core, [int(a) for a in args]) for core, args in runtime_args],
+        common_runtime_args=[int(a) for a in common_runtime_args],
         config=config,
     )
 
 
-def reader_kernel(source, cores, compile_time_args, runtime_args, named=()):
-    return _kernel(source, cores, compile_time_args, runtime_args, ttnn.ReaderConfigDescriptor(), named)
+def reader_kernel(source, cores, compile_time_args, runtime_args, named=(), common_runtime_args=()):
+    """common_runtime_args: the same on every core (get_common_arg_val), e.g. buffer addresses, so a cached descriptor
+    takes new tensors by setting them alone."""
+    config = ttnn.ReaderConfigDescriptor()
+    return _kernel(source, cores, compile_time_args, runtime_args, config, named, common_runtime_args)
 
 
-def writer_kernel(source, cores, compile_time_args, runtime_args, named=()):
-    return _kernel(source, cores, compile_time_args, runtime_args, ttnn.WriterConfigDescriptor(), named)
+def writer_kernel(source, cores, compile_time_args, runtime_args, named=(), common_runtime_args=()):
+    config = ttnn.WriterConfigDescriptor()
+    return _kernel(source, cores, compile_time_args, runtime_args, config, named, common_runtime_args)
 
 
 CB_COUNT = 64  # NUM_CIRCULAR_BUFFERS (the maximum over architectures): the length unpack_to_dest_mode must have
 
 
-def compute_kernel(source, cores, runtime_args, named=(), *, fp32_dest=False, unpack_to_dest_fp32=()):
+def compute_kernel(
+    source, cores, runtime_args, named=(), *, fp32_dest=False, unpack_to_dest_fp32=(), common_runtime_args=()
+):
     """unpack_to_dest_fp32: CB indices unpacked straight into an fp32 dest (exact fp32, for SFPU math on them); the
     FPU path would truncate fp32 inputs to tf32."""
     config = ttnn.ComputeConfigDescriptor(
@@ -122,7 +148,7 @@ def compute_kernel(source, cores, runtime_args, named=(), *, fp32_dest=False, un
             modes[cb] = ttnn.UnpackToDestMode.UnpackToDestFp32
         vector = getattr(ttnn, "VectorUnpackToDestMode", None) or ttnn._ttnn.program_descriptor.VectorUnpackToDestMode
         config.unpack_to_dest_mode = vector(modes)
-    return _kernel(source, cores, [], runtime_args, config, named)
+    return _kernel(source, cores, [], runtime_args, config, named, common_runtime_args)
 
 
 def semaphore(id, cores, initial=0):
@@ -137,7 +163,20 @@ def noc_xy(mesh, core):
     return c.x, c.y
 
 
-def run(io_tensors: Sequence, kernels, cbs, semaphores=()):
-    """Inputs first, the pre-allocated output last; returns the output."""
-    descriptor = ttnn.ProgramDescriptor(kernels=list(kernels), semaphores=list(semaphores), cbs=list(cbs))
+# Held while a launch sets the common runtime args of cached kernel descriptors and copies them (run).
+_LAUNCH_LOCK = threading.Lock()
+
+
+def run(io_tensors: Sequence, kernels, cbs, semaphores=(), common_args=()):
+    """Inputs first, the pre-allocated output last; returns the output.
+
+    common_args: (kernel, args) pairs, this launch's common runtime args (buffer addresses) for kernels of kernels.
+    The fused programs cache their kernel descriptors per shape and share them across launches, model instances and
+    threads, so the args are set and the descriptors copied under one lock: ttnn.ProgramDescriptor copies them by value
+    (C++ SmallVector<KernelDescriptor>), and generic_op (which releases the GIL) reads only this launch's copy, so no
+    other launch's addresses can reach it."""
+    with _LAUNCH_LOCK:
+        for kernel, args in common_args:
+            kernel.common_runtime_args = args
+        descriptor = ttnn.ProgramDescriptor(kernels=list(kernels), semaphores=list(semaphores), cbs=list(cbs))
     return ttnn.generic_op(list(io_tensors), descriptor)

@@ -319,6 +319,37 @@ def test_trace_modes(expect_error):
         bench.parse_args(["--trace", "off,on"])
 
 
+def test_profile_module_breakdown_by_op_shape_and_fidelity():
+    # Two hyper-connection slices of different widths and a matmul inside the region, and an all-gather (ccl, left out).
+    df = _ops_report()
+    shape = {"MatmulDeviceOperation": ("4096[4096]", "320[320]", "320[320]", "10240[10240]")}
+    extra = []
+    for i, row in df.iterrows():
+        y0, x0, y1, x1 = shape.get(row["OP CODE"], ("4096[4096]", "2560[2560]", "", ""))
+        extra.append(
+            {
+                "INPUT_0_Y_PAD[LOGICAL]": y0,
+                "INPUT_0_X_PAD[LOGICAL]": x0,
+                "INPUT_1_Y_PAD[LOGICAL]": y1,
+                "INPUT_1_X_PAD[LOGICAL]": x1,
+                "MATH FIDELITY": "HiFi4",
+            }
+        )
+    df = pd.concat([df, pd.DataFrame(extra, index=df.index)], axis=1)
+    pre = analyze_profile.analyze_phase(analyze_profile.attribute(df)["prefill"], modules_detail=("gdn",))
+    (row,) = pre["module_ops"]["gdn"]
+    assert row["op"] == "MatmulDeviceOperation" and row["shape"] == "4096x320 x 320x10240"
+    assert row["fidelity"] == "HiFi4" and row["calls_per_chip"] == 1
+    assert row["total_ms"] == pytest.approx(1.5) and row["share_pct"] == pytest.approx(100.0)
+    assert "| `MatmulDeviceOperation` | 4096x320 x 320x10240 | HiFi4 |" in analyze_profile.markdown(
+        {"phases": {"prefill": pre}}
+    )
+    # Without the shape columns (an older report) the rows still come out, with no shape.
+    plain = analyze_profile.analyze_phase(analyze_profile.attribute(_ops_report())["prefill"], modules_detail=("gdn",))
+    assert plain["module_ops"]["gdn"][0]["shape"] == ""
+    assert analyze_profile.analyze_phase(analyze_profile.attribute(_ops_report())["prefill"])["module_ops"] == {}
+
+
 def test_profile_without_device_cycles():
     """No firmware cycles in a phase (profiler buffers overflowed): the analysis reports what it can."""
     df = _ops_report()
