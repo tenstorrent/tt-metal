@@ -25,6 +25,9 @@ export PYTHONPATH=$W:$W/ttnn:$W/tools PYTHONDONTWRITEBYTECODE=1 T767_MASKS=$FH_O
 TMPDIR=/tmp/fh-$USER-$J; mkdir -p $FH_OUT/home $FH_OUT/tmp $TMPDIR; export TMPDIR HOME=$FH_OUT/home
 unset CI
 cd $FH_OUT || exit 3
+use=$(df --output=pcent / | tail -1 | tr -dc 0-9); [ "$use" -le 88 ] || { echo "[t767] / at ${use}%"; exit 5; }
+use=$(df --output=pcent $FH_OUT | tail -1 | tr -dc 0-9); [ "$use" -le 95 ] || { echo "[t767] $FH_OUT at ${use}%"; exit 5; }
+gb=$(timeout 60 du -sxBG $FH_OUT | cut -f1 | tr -dc 0-9); [ "${gb:-0}" -le 20 ] || { echo "[t767] $FH_OUT ${gb}G"; exit 5; }
 [ -d kern ] || { mkdir kern.tmp && tar xzf kern767.tgz -C kern.tmp && mv kern.tmp kern; } || exit 3
 [ -d masks ] || { mkdir masks.tmp && tar xzf masks767.tgz -C masks.tmp && mv masks.tmp masks; } || exit 3
 DRV=$T/test_t767_j${J}_profile.py; cp test_t767_profile.py $DRV; trap 'rm -f $DRV; rm -rf $TMPDIR' EXIT
