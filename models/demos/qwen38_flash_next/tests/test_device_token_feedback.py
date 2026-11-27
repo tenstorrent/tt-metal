@@ -898,12 +898,6 @@ def live_ops(monkeypatch):
         _alive(t)
         return new(t.shape, t.layout, t.dtype)
 
-    def all_gather(t, dim, cluster_axis=None, **kw):  # the row's chips' copies side by side: a new tensor
-        _alive(t)
-        shape = list(t.shape)
-        shape[dim] *= 4
-        return new(tuple(shape), t.layout, t.dtype)
-
     def deallocate(t):
         t.buffer.freed = True
 
@@ -915,7 +909,6 @@ def live_ops(monkeypatch):
         embedding=embedding,
         typecast=typecast,
         rsub=rsub,
-        all_gather=all_gather,
         deallocate=deallocate,
     ).items():
         monkeypatch.setattr(ttnn, name, fn)
@@ -931,7 +924,7 @@ class UnpackModel(TokenModel):
     def __init__(self, feedback):
         super().__init__(feedback)
         self._decode_pack = None
-        self.args = SimpleNamespace(rope_tables=SimpleNamespace(dim=8), tp_axis=1)
+        self.args = SimpleNamespace(rope_tables=SimpleNamespace(dim=8))
         self._rope_table = LiveTensor((1, 1, 64, 16), dtype=ttnn.bfloat16)
 
     def _indexer(self):
@@ -944,7 +937,7 @@ def test_a_steps_unpacking_never_frees_the_persistent_inputs(live_ops, feedback)
     freed in between (decode_slots_device): every persistent input stays allocated, whatever the packs' layout (with
     the feedback the token pack is one field spanning the whole tensor)."""
     model = UnpackModel(feedback)
-    model.layers[0].ngram.cfg.embed_dim = 32  # the chip's own user's 32 values: a field as wide as its aligned pack
+    model.layers[0].ngram.cfg.embed_dim = 16  # users x 16 = 32 values: a field as wide as its aligned pack
     inputs = SlotDecodeInputs()
     inputs.width = NARROW
     inputs.tensors["packed"] = LiveTensor((1, 1, 1, model.decode_pack().width))
@@ -960,21 +953,3 @@ def test_a_steps_unpacking_never_frees_the_persistent_inputs(live_ops, feedback)
             ttnn.deallocate(t)  # as decode_slots_device after the step
         persistent = [inputs.packed, inputs.token_packed, inputs.token_ids.tensor, model._rope_table]
         assert not any(t.buffer.freed for t in persistent), f"{step}: a persistent input was freed"
-
-
-def test_the_ngram_field_is_the_chips_own_user_and_the_row_gather_restores_the_row():
-    """token_fields' n-gram field holds chip (r, c)'s own user's embedding (token_pack_of: E values per chip, a quarter
-    of the row's); the step's all_gather along the row (column order, _unpack_decode) gives back the row's users
-    user-major, the field every chip got from the host before 2026-11-27."""
-    from models.demos.qwen38_flash_next.tt.model import Qwen38FlashNextModel, token_pack_of
-
-    rows, cols, E = 2, 4, 8
-    emb = torch.randn(rows, cols, E).to(torch.bfloat16)
-    layer = SimpleNamespace(layer_idx=1, ngram=SimpleNamespace(cfg=SimpleNamespace(embed_dim=E), dtype=None))
-    model = SimpleNamespace(rows=rows, cols=cols, device_token_feedback=True, _ple_layers=lambda: [layer])
-    fields = Qwen38FlashNextModel.token_fields(model, torch.zeros(rows, cols, dtype=torch.long), None, ngram={1: emb})
-    field = fields["ngram.1"]
-    assert field.shape == (rows, cols, E) and torch.equal(field, emb.float())
-    assert token_pack_of(model, with_ids=False).fields["ngram.1"] == (0, E)
-    gathered = torch.cat([field[:, c] for c in range(cols)], dim=-1)  # the row's chips in column order
-    assert torch.equal(gathered, emb.float().reshape(rows, cols * E)), "the row's users, user-major"

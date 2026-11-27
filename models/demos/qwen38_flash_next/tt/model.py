@@ -240,13 +240,11 @@ def greedy_part_starts(cols, part):
 
 def token_pack_of(model, with_ids):
     """The token DecodePack of a model: the ids of the chip's mesh row (with_ids) and each PLE layer's n-gram
-    embedding of the chip's own user (Qwen38FlashNextModel.token_pack / verify_token_pack; the step gathers the row's
-    users on device, _unpack_decode). Until 2026-11-27 every chip got all its row's users' embeddings from the host
-    (4x the host pack and write: the n-gram field was most of every token row)."""
+    embeddings of the row's users (Qwen38FlashNextModel.token_pack / verify_token_pack)."""
     widths = {"ids": model.cols} if with_ids else {}
     for layer in model._ple_layers():
         assert layer.ngram.dtype in (None, ttnn.bfloat16), "packed n-gram embeddings are bf16"
-        widths[f"ngram.{layer.layer_idx}"] = layer.ngram.cfg.embed_dim
+        widths[f"ngram.{layer.layer_idx}"] = model.cols * layer.ngram.cfg.embed_dim
     return DecodePack(widths)
 
 
@@ -3156,9 +3154,10 @@ class Qwen38FlashNextModel:
         fields = {}
         if (not self.device_token_feedback) if with_ids is None else with_ids:
             fields["ids"] = tokens[:, None, :].expand(rows, cols, cols)  # chip (r, c): the tokens of mesh row r
-        for layer in self._ple_layers():  # chip (r, c): the embedding of its own user (mesh row r, user c)
+        for layer in self._ple_layers():  # chip (r, c): the embeddings of mesh row r's users, user-major
             looked_up = ngram[layer.layer_idx] if ngram is not None else layer.decode_ngram_values(tokens, active)
-            fields[f"ngram.{layer.layer_idx}"] = looked_up.float()  # [rows, cols, E]; bf16 values: exact in fp32
+            emb = looked_up.float()  # bf16 values: exact in fp32
+            fields[f"ngram.{layer.layer_idx}"] = emb.reshape(rows, 1, -1).expand(rows, cols, -1)
         return fields
 
     def decode_fields(self, positions, active):
@@ -3313,12 +3312,7 @@ class Qwen38FlashNextModel:
             t["store_cos"], t["store_sin"] = rope("qsa.store_pos")
         ngram = {}
         for layer in self._ple_layers():
-            own_bits = token_rm(f"ngram.{layer.layer_idx}")  # [1, 1, 1, E]: the chip's own user's
-            # The row's users in column order (user c on chip c): an all_gather along the row, a copy of the bits.
-            bits = own_new(
-                ttnn.all_gather(own_bits, dim=2, cluster_axis=self.args.tp_axis, memory_config=ttnn.DRAM_MEMORY_CONFIG),
-                own_bits,
-            )
+            bits = reshape(token_rm(f"ngram.{layer.layer_idx}"), (1, 1, users, layer.ngram.cfg.embed_dim))
             tiled_bits = own_new(ttnn.to_layout(bits, TILE), bits)
             values = own_new(ttnn.bitcast(tiled_bits, F32), tiled_bits)
             ngram[layer.layer_idx] = own(ttnn.typecast(values, ttnn.bfloat16))  # exact: the values are bf16
