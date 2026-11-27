@@ -34,3 +34,11 @@ CPU test recipe (no ttnn build of main on blx04; main's Python against t701's lt
 
 Importing that build can leave an empty `../t701/build/profiler/build_wasm/traces` tree in t701's worktree:
 remove it with `rmdir` (only if `find ../t701/build -type f` lists nothing).
+
+State at 2026-11-27 07:15 PST (run 3117):
+
+- `ttp upstream --fixed aa17ecfd98b657a0` still exits 1 (no fix recorded), but on harness 0.2.1635 `ttp checks --detach`
+  no longer refuses the head at the start: it is queued for a host checks slot on 80b3cbcb1f3e.
+- Hand-off: `waiting` on `ttp checks --result tt-project/state/runs/3117`. A pass records the `done` hand-off
+  (from handoff-done.json) without a model run and acks the upstream note. A failure wakes the task: if it is the
+  leak scan on main's commit 416d26c84000 again, hand off `waiting` on `ttp upstream --fixed aa17ecfd98b657a0`.
