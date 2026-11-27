@@ -138,7 +138,7 @@ Moves the 94 + 93 transpose, 52 shared-A, 236 k_non_aligned and 182 n_non_aligne
 - `test_regression.py` is fully green (its 4 current xfails pass).
 - Every prior cell stays green.
 
-### [ ] Refinement 5 — Activations at the final pack, and a float32 B
+### [x] Refinement 5 — Activations at the final pack, and a float32 B
 
 **Goal**:
 - Add `"relu"`, `"silu"` and `"gelu"` to `SUPPORTED["activation"]` on every placement and walk.

@@ -47,6 +47,7 @@
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/reconfig_data_format.h"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
+#include "ttnn/cpp/ttnn/kernel_lib/sfpu_activation_helpers.hpp"
 #include "ttnn/ttnn/operations/g1_matmul/kernels/g1_matmul_kschedule.hpp"
 
 namespace kw {
@@ -149,10 +150,12 @@ struct NoPostKBlock {
     ALWI void operator()(uint32_t, uint32_t, bool) const {}
 };
 
-// Identity copy of `ntiles` fronted partials tiles (from the read pointer + src0) into out_cb (reserved by the
+// Copy of `ntiles` fronted partials tiles (from the read pointer + src0) into out_cb (reserved by the
 // caller, at offsets dst0..), DEST-half-sized batches. Leaves unpack / math in copy mode and the packer on
-// out_cb's format with L1 accumulation off.
-template <uint32_t batch>
+// out_cb's format with L1 accumulation off. Refinement 5 `activate_and_pack_block`: `Activation` (silu / gelu) runs on
+// the packer thread per batch (apply_activation_from_pack replaces tile_regs_wait, as in matmul_block's final pack);
+// relu is the caller's PACK_RELU around the copy. This copy packs only the full K-sum, never a partial.
+template <uint32_t batch, typename Activation = compute_kernel_lib::NoneActivation>
 ALWI void copy_tiles(uint32_t partials_cb, uint32_t out_cb, uint32_t src0, uint32_t dst0, uint32_t ntiles) {
     for (uint32_t t = 0; t < ntiles; t += batch) {
         const uint32_t n = ntiles - t < batch ? ntiles - t : batch;
@@ -161,7 +164,15 @@ ALWI void copy_tiles(uint32_t partials_cb, uint32_t out_cb, uint32_t src0, uint3
             copy_tile(partials_cb, src0 + t + i, i);
         }
         tile_regs_commit();
-        tile_regs_wait();
+        if constexpr (Activation::activation != KernelActivation::NONE) {
+            compute_kernel_lib::apply_activation_from_pack<
+                Activation::activation,
+                Activation::param0,
+                Activation::param1,
+                Activation::param2>(n);
+        } else {
+            tile_regs_wait();
+        }
         for (uint32_t i = 0; i < n; ++i) {
             pack_tile<true>(i, out_cb, dst0 + t + i);
         }
@@ -182,6 +193,8 @@ template <
     uint32_t block_k,
     uint32_t num_k_blocks,
     uint32_t last_block_k,
+    bool final_relu = false,
+    typename Activation = compute_kernel_lib::NoneActivation,
     typename In0SourceFn = DefaultIn0,
     typename PostKBlockFn = NoPostKBlock>
 ALWI void matmul_accumulate_interm(
@@ -252,10 +265,16 @@ ALWI void matmul_accumulate_interm(
                         copy_init(partials_cb);
                         PACK((pack_reconfig_data_format(out_cb)));
                         PACK((llk_pack_reconfig_l1_acc(0)));
+                        if constexpr (final_relu) {
+                            PACK((llk_pack_relu_config(ReluConfig::zero())));
+                        }
                         cb_reserve_back(out_cb, rg_tiles);
-                        copy_tiles<copy_batch>(partials_cb, out_cb, 0, 0, rg_tiles);
+                        copy_tiles<copy_batch, Activation>(partials_cb, out_cb, 0, 0, rg_tiles);
                         cb_push_back(out_cb, rg_tiles);
                         cb_pop_front(partials_cb, rg_tiles);
+                        if constexpr (final_relu) {
+                            PACK((llk_pack_relu_config(ReluConfig::none())));  // the walk packs partials again
+                        }
                         // back to the walk
                         reconfig_data_format_srca(partials_cb, in1_cb);
                         PACK((pack_reconfig_data_format(partials_cb)));
@@ -280,10 +299,16 @@ ALWI void matmul_accumulate_interm(
         copy_init(partials_cb);
         PACK((pack_reconfig_data_format(out_cb)));
         PACK((llk_pack_reconfig_l1_acc(0)));
+        if constexpr (final_relu) {
+            PACK((llk_pack_relu_config(ReluConfig::zero())));
+        }
         cb_reserve_back(out_cb, rg_tiles);
-        copy_tiles<copy_batch>(partials_cb, out_cb, 0, 0, rg_tiles);
+        copy_tiles<copy_batch, Activation>(partials_cb, out_cb, 0, 0, rg_tiles);
         cb_push_back(out_cb, rg_tiles);
         cb_pop_front(partials_cb, rg_tiles);
+        if constexpr (final_relu) {
+            PACK((llk_pack_relu_config(ReluConfig::none())));  // the next block's walk packs partials
+        }
     }
 }
 

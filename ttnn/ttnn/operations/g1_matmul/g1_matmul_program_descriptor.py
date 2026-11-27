@@ -684,6 +684,54 @@ def operand_defines(geom: Geometry, b):
     return defs
 
 
+# Refinement 5: the activation at the final pack (compute define GM_ACT; kernels/g1_matmul_compute.cpp
+# `activate_and_pack_block`). The kwarg's value -> its kernel code; the readers / writers never see it.
+ACTIVATION_KINDS = {"none": 0, "relu": 1, "silu": 2, "gelu": 3}
+COMPUTE_KERNEL = "g1_matmul_compute.cpp"
+
+
+def activation_defines(activation):
+    kind = ACTIVATION_KINDS[activation or "none"]
+    return [("GM_ACT", str(kind))] if kind else []
+
+
+NUM_CB_SLOTS = 64  # unpack_to_dest_mode has one entry per circular buffer index (host NUM_CIRCULAR_BUFFERS)
+# Knob: tag cb_partials UnpackToDestFp32 under fp32 DEST (kernel_compute_config). False = the Phase 0 TF32 reload.
+PARTIALS_UNPACK_TO_DEST = True
+
+
+def kernel_compute_config(compute_config):
+    """The compute kernel's ComputeConfigDescriptor: the caller's fields unchanged, plus (fp32 DEST)
+    cb_partials tagged UnpackToDestFp32. Its only consumers are copy_tile reloads into DEST -- the helper walk's
+    last-K-block reload and the raw walk's final copy; no FPU op reads it -- so the Float32 K-sum reloads
+    losslessly instead of through SrcA's TF32 (Refinement 5: test_multirow_float32_partials, fp32 x fp32 at
+    K = 4096, max row error 4e-4 = 2^-11 untagged vs its 2e-4 bound). 16-bit DEST: Float16_b partials, no tag."""
+    cfg = ttnn.ComputeConfigDescriptor(
+        math_fidelity=compute_config.math_fidelity,
+        fp32_dest_acc_en=compute_config.fp32_dest_acc_en,
+        math_approx_mode=compute_config.math_approx_mode,
+    )
+    cfg.dst_full_sync_en = compute_config.dst_full_sync_en
+    cfg.bfp8_pack_precise = compute_config.bfp8_pack_precise
+    modes = list(compute_config.unpack_to_dest_mode) or [ttnn.UnpackToDestMode.Default] * NUM_CB_SLOTS
+    if compute_config.fp32_dest_acc_en and PARTIALS_UNPACK_TO_DEST:
+        modes[CB_PARTIALS] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    cfg.unpack_to_dest_mode = modes
+    return cfg
+
+
+def _finish_compute_kernels(descriptor, compute_config, defs):
+    """The compute kernel(s) of every regime (built from COMPUTE_KERNEL): compute-only defines, and the kernel
+    compute config (kernel_compute_config)."""
+    kernels = list(descriptor.kernels)
+    for k in kernels:
+        if str(k.kernel_source).endswith(COMPUTE_KERNEL):
+            k.defines = list(k.defines) + list(defs)
+            k.config = kernel_compute_config(compute_config)
+    descriptor.kernels = kernels
+    return descriptor
+
+
 def _attach_defines(descriptor, defs):
     if not defs:
         return descriptor
@@ -1626,11 +1674,14 @@ def _compute_ct(cb_out, blk, own_round_slot=False):
     ]
 
 
-def create_program_descriptor(a, b, out, compute_config, placement="interleaved", transpose_a=False, transpose_b=False):
+def create_program_descriptor(
+    a, b, out, compute_config, placement="interleaved", transpose_a=False, transpose_b=False, activation=None
+):
     """Regime selection: R4 for placement dram_sharded, R3 / R2 for block_sharded / height_sharded, else the R1
     family (sub-selecting R1a / R1b / R1d / R1e). Every regime's kernels get the operand-addressing defines
     (kernels/g1_matmul_operand.hpp): the transposed / shared-A page maps (interleaved only, per EXCLUSIONS) and the
-    K-tail mask (every placement)."""
+    K-tail mask (every placement). The activation (Refinement 5) is a compute-only define on every regime: it rides
+    the final pack of the full K-sum, so no regime's blocking or data movement changes with it."""
     if placement in ("dram_sharded", "width_sharded"):
         descriptor = create_dram_sharded_program_descriptor(a, b, out, compute_config, placement=placement)
     elif placement in ("block_sharded", "height_sharded"):
@@ -1638,6 +1689,7 @@ def create_program_descriptor(a, b, out, compute_config, placement="interleaved"
     else:
         descriptor = _create_interleaved_program_descriptor(a, b, out, compute_config, transpose_a, transpose_b)
     geom = _geometry(a, b, out, bool(compute_config.fp32_dest_acc_en), None, transpose_a, transpose_b)
+    descriptor = _finish_compute_kernels(descriptor, compute_config, activation_defines(activation))
     return _attach_defines(descriptor, operand_defines(geom, b))
 
 
@@ -2913,7 +2965,10 @@ def choose_block_sharded_blocking(geom: Geometry, topo: BlockShardedTopology, bu
     shard is re-pushed per N-block, which wraps cb_act_shard only when nb_m == 1, so the two splits never
     mix. `rows` (ShardRows) carries a batched weight's block_batches; with whole batches per shard
     (block_batches > 1) the shard is walked image by image, so block_m is the whole image (nb_m = 1).
-    The weight CB holds a second K-block only when the walk has more than one (B for the next block)."""
+    The weight CB holds a second K-block only when the walk has more than one (B for the next block). Last resort
+    (Refinement 5: a 4 KB fp32 B under R2's all-of-K block): the narrowest N split with a single-buffered B
+    (Blocking.depth_weight = 1, honoured by the descriptor as a cap): the reader then lands the next K-block only
+    after compute pops the current one, but the shape runs instead of being refused."""
     rows = rows or ShardRows(1, topo.shard_m_tiles)
     bk, kt = topo.shard_k_tiles, geom.tensor_k_tiles
     nkb = _cdiv(kt, bk)
@@ -2927,8 +2982,8 @@ def choose_block_sharded_blocking(geom: Geometry, topo: BlockShardedTopology, bu
         sb_h, sb_w = choose_subblock(bm, bn, geom.dest_limit)
         return Blocking(rows.block_batches, bm, bn, bk, nkb, last, sb_h, sb_w)
 
-    def fits(bm, bn, in_place, walk_blocks):
-        depth_w = _weight_depth(walk_blocks * nkb * rows.block_batches)
+    def fits(bm, bn, in_place, walk_blocks, depth_cap=DEPTH_WEIGHT):
+        depth_w = min(depth_cap, _weight_depth(walk_blocks * nkb * rows.block_batches))
         f = _footprint(geom, bm, bn, bk, partials=partials, out_in_place=in_place, depth_weight=depth_w, act_cb=act_cb)
         return f <= budget
 
@@ -2941,6 +2996,10 @@ def choose_block_sharded_blocking(geom: Geometry, topo: BlockShardedTopology, bu
         bn = _cdiv(bn_full, nb_n)
         if fits(m_ext, bn, False, nb_n):
             return blocking(m_ext, bn), False
+    for nb_n in range(1, bn_full + 1):
+        bn = _cdiv(bn_full, nb_n)
+        if fits(m_ext, bn, in_place and nb_n == 1, nb_n, depth_cap=1):
+            return replace(blocking(m_ext, bn), depth_weight=1), in_place and nb_n == 1
     raise RuntimeError(f"g1_matmul: even the minimum block_sharded block does not fit the L1 CB budget of {budget}")
 
 
@@ -3122,7 +3181,8 @@ def create_block_sharded_program_descriptor(a, b, out, compute_config, placement
         split_roles = False  # (no channel was built, so nothing is bound to NoC1)
     if mc_weight is None:
         b_round, b_chunks, b_chunk_k = 1, 1, 1
-    depth_weight = _sharded_b_depth(b_round, walk_k_blocks)
+    # blk.depth_weight caps it (1 only when the solve had to single-buffer B to fit).
+    depth_weight = min(_sharded_b_depth(b_round, walk_k_blocks), blk.depth_weight * b_round)
     if split_roles and mc_weight is None and walk_k_blocks > depth_weight:
         # The split's per-core B path: read ahead (BS_SPLIT_B_DEPTH K-blocks) while L1 allows.
         for d in range(min(BS_SPLIT_B_DEPTH, walk_k_blocks), depth_weight, -1):

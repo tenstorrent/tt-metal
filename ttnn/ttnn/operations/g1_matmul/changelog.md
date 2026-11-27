@@ -1807,3 +1807,82 @@ None. The B delivery uses `dataflow_kernel_lib` `McastArgs` faces (one-shot fixe
 - Tests added: `tests/ttnn/unit_tests/operations/g1_matmul/test_g1_matmul_operand_addressing.py` (22 cases: mask
   branches per B format, odd / ≥16 tails, column masks, transposed folded A, shared A with ragged K, R2 / R4w mask);
   `probes/perf_probe_r4_transposes.py` (perf probe, run by path under --profile; not collected by the suite).
+
+## Refinement 5 — Activations at the final pack, and a float32 B
+- Date: 2026-11-27
+- What was done:
+  - **Activations** (`SUPPORTED["activation"]` += relu, silu, gelu; every placement and walk). Block operation
+    `activate_and_pack_block` rides the final pack of the full K-sum only, never a partial:
+    - **Helper walk**: relu is `LastBlockTarget::OutWithRelu`; silu / gelu use the helper's packer-thread `Activation`
+      slot (`SiluActivation`, `GeluActivation<0>` = accurate GELU). `ActivationInitHelper::init()` runs once at boot.
+    - **The helper never clears PACK_RELU**: it arms it at the last K-block and leaves it set. The compute's
+      PostKBlockFn (`FinishKBlock` = the R3a retire + the clear) clears it after each batch's final pack, before the
+      next batch or block packs partials. Negative control: without the clear, the multi-block relu pin fails at
+      PCC 0.81. Under transpose_a, the PreKBlockFn runs after the helper arms PACK_RELU, so it clears it around the
+      transposed-A pack and re-arms it.
+    - **Raw K-walk**: `kw::copy_tiles` takes the `Activation` (`apply_activation_from_pack` replaces
+      `tile_regs_wait`, as in the helper). relu is PACK_RELU armed and cleared around each final row-group copy.
+      `matmul_accumulate_interm`'s partial packs never see either.
+    - **Host**: `activation_defines` gives `GM_ACT` (0 none / 1 relu / 2 silu / 3 gelu) as a compute-only define on
+      every regime, applied in `create_program_descriptor`'s compute post-pass (`_finish_compute_kernels`). No
+      blocking, CB or data-movement change. `math_approx_mode` is passed through unchanged.
+  - **float32 B** (`SUPPORTED["weight_dtype"]` += float32). `cb_weight_tiles`' format and 4 KB tile already came from
+    B, the solve already priced them, and the fp32 element branch of `mask_k_tail` already existed (`GM_B_FMT` 1).
+    The golden slice exposed two real gaps:
+    - **Lossy partials reload** (`test_multirow_float32_partials`, fp32 × fp32, K = 4096, fp32 out). Max row error
+      was 4e-4 = 2⁻¹¹ against a bound of 2e-4: the Float32 K-sum was reloaded through SrcA as TF32. Fix:
+      `kernel_compute_config` tags `cb_partials` UnpackToDestFp32 under fp32 DEST (knob `PARTIALS_UNPACK_TO_DEST`).
+      This is legal because the CB's only consumers are `copy_tile` reloads: the helper's last-K-block reload and the
+      raw walk's final copy. The kernel config is now a copy of the caller's descriptor, so the caller's object is
+      never mutated.
+    - **R2 L1 refusal** (64×4096×512 fp32 × fp32, height_sharded, 2 cores). R2's block is all of K (128 tiles), so
+      even a 1-column, double-buffered fp32 B block is 1 MB, over the 870 KB budget. Fix:
+      `choose_block_sharded_blocking` gets a last resort, the narrowest N split with a single-buffered B
+      (`Blocking.depth_weight = 1`). The solve prices it, and the descriptor applies it as a cap on
+      `_sharded_b_depth`.
+  - Reused: the helper walk, the raw K-walk and its streamed copy, every regime's descriptor, the K-tail mask, the
+    R2 / R3 solve. Added: `GM_ACT` and `FinishKBlock` (compute), `copy_tiles` / `matmul_accumulate_interm`
+    activation template parameters (kwalk), `activation_defines` / `kernel_compute_config` /
+    `_finish_compute_kernels` / `PARTIALS_UNPACK_TO_DEST` and the R2 / R3 single-buffered-B fallback (host). No new
+    kernel file, CB or descriptor branch.
+- Accuracy achieved (HiFi4; probe on randn data):
+  - relu / silu / gelu on 256×512×512 and 1024×2048×1024, bf16, fp32 DEST: PCC ≥ 0.999965, rel-RMS 0.0018–0.0021.
+  - The same activations on 256×2048×512 bf8b with 16-bit DEST: PCC ≥ 0.99981, rel-RMS 0.024–0.025.
+  - fp32 B with a bf16 A: PCC ≥ 0.999994, rel-RMS 0.0019.
+  - fp32 B with an fp32 A: PCC ≥ 0.999999, rel-RMS 0.0012.
+  - fp32 B with a bf8b A and 16-bit DEST: PCC 0.99991, rel-RMS 0.020.
+- Golden test progress (targeted slices; the harness runs the full suite). Every xfail is a permanent EXCLUSION
+  (fp32 A × 16-bit DEST, dram_sharded × batched, transpose_a × height_sharded):
+  - activation cells (cartesian + translated + the `out_width_sharded` silu FEATURE_CASE): 304 passed, 60 xfailed.
+  - fp32 B cells + loose + feature + `test_regression.py`: 772 passed, 332 xfailed, 4 skipped (arch).
+  - Everything else, re-run because the partials tag touches every fp32-DEST walk: 1116 passed, 16 xfailed, 45
+    skipped (arch, and one pre-existing INFEASIBLE_L1).
+  - Unit dir: 203 passed, 0 xfailed (the 10 former Refinement 5 xfails pass).
+- Perf (device kernel ns, one fresh run each; bf16 A, HiFi4, fp32 DEST; probe `probes/perf_probe_r5_activation.py`):
+
+  | Shape | TF32 reload | UnpackToDestFp32 | relu | silu | gelu | fp32 B |
+  |---|---|---|---|---|---|---|
+  | 1024×2048×1024 | 53.1 µs | 53.2 | 53.6 | 67.4 | 78.5 | 53.8 |
+  | 64×8192×256 | 25.1 | 25.0 | 25.0 | 26.3 | 27.4 | 38.1 (8 cores; 2× B bytes) |
+  | 512×4096×2048 | 94.5 | 96.1 | 95.9 | 104.5 | 116.1 | 124.6 |
+
+  - The partials tag is neutral (within noise) and relu (pack relu) is free.
+  - **Finding (not a follow-up): the silu / gelu cost.** Accurate silu / gelu on fp32 DEST costs about
+    1.2 µs per output tile per core on the packer thread. It sits on the critical path because the final pack
+    follows the last K-block. `split_cost` does not price it, so the split keeps 88 of 110 cores on
+    1024×2048×1024. Levers: price `ACTIVATION_TILE_CYCLES` per output tile in `split_cost` to spread the final pack
+    over more cores, and overlap the final pack of block i with the K-walk of block i+1 (multi-block walks only).
+    Not done here because this is a generality refinement and no model call or loose case in the golden suite
+    carries an activation time target.
+- Issues encountered: the two fp32-B gaps above (lossy TF32 partials reload; R2 all-of-K B block over L1), both
+  fixed. The helper's PACK_RELU is never cleared, handled in the caller's PostKBlockFn and pinned by a negative
+  control.
+- Tests added:
+  - `tests/ttnn/unit_tests/operations/g1_matmul/test_g1_matmul_activation_fp32b.py`, 35 cases. Each asserts the
+    compute path it targets (`GM_ACT`, raw walk or not, multi-K):
+    - the helper walk with multi-K and multi-block per core (L1 squeezed);
+    - the raw walk (forced), batched blocks and transpose_a;
+    - 16-bit DEST with a bf8b output;
+    - R2 / R3 / R4 / R4w with each activation, plus routed sinks;
+    - fp32 B with a poisoned K tail (bf16, bf8b with 16-bit DEST, fp32 A), and fp32 B on every regime.
+  - Perf probe `probes/perf_probe_r5_activation.py`, run by path under `--profile`.

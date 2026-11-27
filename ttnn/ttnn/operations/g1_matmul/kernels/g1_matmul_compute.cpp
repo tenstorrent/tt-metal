@@ -46,8 +46,20 @@
 //                "Helpers considered and rejected for transpose_a_kblock"); the PreKBlockFn hook is the helper's
 //                sanctioned extension point for it. cb_act_transposed is Float16_b for a block-float A (exact).
 //   Both keep the helper walk (the raw K-walk multiplies untransposed operands only) and no A residency.
+//
+// Block operation `activate_and_pack_block` (Refinement 5, host define GM_ACT: 0 none, 1 relu, 2 silu, 3 gelu). The
+// activation rides ONLY the final pack of the full K-sum, never a partial (op_design.md "Activation on a partial"):
+//   helper walk: relu -> LastBlockTarget::OutWithRelu (PACK_RELU set by the helper at the last K-block); silu / gelu
+//                -> the helper's packer-thread Activation slot (SiluActivation / GeluActivation<0>, accurate GELU).
+//                The helper never clears PACK_RELU, so the PostKBlockFn (FinishKBlock) clears it after each batch's
+//                last K-block, before the next batch / block packs partials; the transpose_a phase (PreKBlockFn, run
+//                after the helper armed PACK_RELU) packs its transposed A tiles with PACK_RELU cleared.
+//   raw K-walk:  the same activation on its final partials -> cb_output_tiles copy (kw::copy_tiles), never inside the
+//                K-walk's partial packs (PACK_RELU armed / cleared around each copy).
+// ActivationInitHelper::init() once at boot (silu / gelu): nothing else in this kernel uses the SFPU.
 
 #include <cstdint>
+#include <type_traits>
 #include "api/compute/matmul.h"
 #include "api/compute/pack.h"
 #include "api/compute/compute_kernel_hw_startup.h"
@@ -56,6 +68,7 @@
 #include "api/compute/reconfig_data_format.h"
 #include "ttnn/cpp/ttnn/kernel_lib/dest_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/matmul_block_helpers.hpp"
+#include "ttnn/cpp/ttnn/kernel_lib/sfpu_activation_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
 #include "ttnn/ttnn/operations/g1_matmul/kernels/g1_matmul_kwalk.hpp"
 #include "ttnn/ttnn/operations/g1_matmul/kernels/g1_matmul_kschedule.hpp"
@@ -109,6 +122,18 @@ static_assert(!transpose_a || !act_resident, "the transpose phase consumes A per
 // The matmul's in0: the transposed copy under transpose_a, else the reader's (or the shard's) A.
 constexpr uint32_t cb_in0 = transpose_a ? cb_act_transposed : cb_act_tiles;
 
+// Refinement 5: the activation at the final pack (host activation_defines).
+#ifndef GM_ACT
+#define GM_ACT 0
+#endif
+static_assert(GM_ACT <= 3, "GM_ACT: 0 none, 1 relu, 2 silu, 3 gelu");
+constexpr bool act_relu = GM_ACT == 1;
+using FinalActivation = std::conditional_t<
+    GM_ACT == 2,
+    ckl::SiluActivation,
+    std::conditional_t<GM_ACT == 3, ckl::GeluActivation<0>, ckl::NoneActivation>>;
+constexpr ckl::LastBlockTarget final_target = act_relu ? ckl::LastBlockTarget::OutWithRelu : ckl::LastBlockTarget::Out;
+
 // FMA step count per K-block: the balanced split leaves the last K-block narrower; the reader
 // pushes the nominal block_k pages, so the garbage tail must never be summed.
 // The K deliveries (Perf 2 head ramp, g1_matmul_kschedule.hpp): the identity [block_k.., last] without
@@ -141,14 +166,33 @@ struct RetireOwnRoundSlot {
     }
 };
 
+// The helper walk's PostKBlockFn: the R3a retire, then (relu) clear PACK_RELU after the batch's final pack -- the
+// helper arms it at the last K-block and never clears it, and the next batch / block packs partials.
+struct FinishKBlock {
+    uint32_t own_kb;
+    ALWI void operator()(uint32_t block, uint32_t num_k_blocks, bool is_last) const {
+        RetireOwnRoundSlot{own_kb}(block, num_k_blocks, is_last);
+        if constexpr (act_relu) {
+            if (is_last) {
+                PACK((llk_pack_relu_config(ReluConfig::none())));
+            }
+        }
+    }
+};
+
 // Block operation `transpose_a_kblock` (transpose_a only): K delivery `block`'s A tiles, cb_act_tiles ->
 // cb_act_transposed at the same slot indices (row r's valid K tiles r * block_k + [0, kv)), DEST_AUTO_LIMIT tiles per
 // DEST acquire. One transpose_init + format reconfig per K-block, not per tile; matmul state is restored by the
 // helper (ShortAfterPreKBlock). The packer's L1 accumulation (left on by the previous K-block's partial pack) is
 // turned off first: the transposed tiles overwrite their slots.
 struct TransposeAKBlock {
-    ALWI void operator()(uint32_t block, uint32_t /*num_k_blocks*/, bool /*is_last*/) const {
+    ALWI void operator()(uint32_t block, uint32_t /*num_k_blocks*/, bool is_last) const {
         if constexpr (transpose_a) {
+            if constexpr (act_relu) {
+                if (is_last) {
+                    PACK((llk_pack_relu_config(ReluConfig::none())));  // the helper armed it for the final pack
+                }
+            }
             constexpr uint32_t tiles = block_m_tiles * block_k_tiles;
             const uint32_t kv = KS::kv(block);
             CircularBuffer in_buf(cb_act_tiles), out_buf(cb_act_transposed);
@@ -176,6 +220,11 @@ struct TransposeAKBlock {
             }
             out_buf.push_back(tiles);
             in_buf.pop_front(tiles);
+            if constexpr (act_relu) {
+                if (is_last) {
+                    PACK((llk_pack_relu_config(ReluConfig::zero())));  // back on for the final pack
+                }
+            }
         }
     }
 };
@@ -196,7 +245,6 @@ constexpr bool kwalk_expressible = (sb_w >= sb_h || sb_w == 1) && !act_resident 
 #endif
 constexpr bool none_raw_walk = GM_NONE_RAW_WALK != 0 && num_k_blocks > 1 && kwalk_expressible;
 
-template <ckl::LastBlockTarget target>
 ALWI void run_matmul(
     CircularBuffer& act_buf,
     CircularBuffer& weight_buf,
@@ -207,17 +255,20 @@ ALWI void run_matmul(
     ckl::matmul_block<
         transpose_b,
         /*packer_l1_acc=*/true,
-        target,
+        final_target,
         ckl::OutputCBLayout::TileRowMajor,
         transpose_a ? ckl::matmul_config::InitMode::ShortAfterPreKBlock : ckl::matmul_config::InitMode::Short,
         act_resident ? ckl::InputPolicy::WaitAndRetainOnLastBlock : ckl::InputPolicy::WaitAndPopPerKBlock,
         weight_resident ? ckl::InputPolicy::WaitAndRetainOnLastBlock : ckl::InputPolicy::WaitAndPopPerKBlock,
         ckl::NoPostCompute,
         TransposeAKBlock,
-        RetireOwnRoundSlot,
+        FinishKBlock,
         /*untilize_block_ct_dim=*/0,
         LastKBlockInnerDim,
-        OwnShardSource>(
+        OwnShardSource,
+        ckl::NoIn1BaseOffset,
+        /*caller_owns_pack_target=*/false,
+        FinalActivation>(
         act_buf,
         weight_buf,
         out_buf,
@@ -227,7 +278,7 @@ ALWI void run_matmul(
         TransposeAKBlock{},
         /*in1_per_core_w=*/block_n_tiles,
         /*out_row_width=*/block_n_tiles,
-        RetireOwnRoundSlot{own_kb},
+        FinishKBlock{own_kb},
         LastKBlockInnerDim{},
         OwnShardSource{own_kb});
 }
@@ -240,6 +291,7 @@ void kernel_main() {
 
     // matmul maps in0 -> SrcB, in1 -> SrcA: Reverse is mandatory.
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_in0, cb_weight_tiles, cb_output_tiles);
+    ckl::ActivationInitHelper<FinalActivation::activation, FinalActivation::param0, FinalActivation::param1>::init();
 
     CircularBuffer act_buf(cb_in0), weight_buf(cb_weight_tiles), out_buf(cb_output_tiles), interm_buf(cb_interm);
 
@@ -254,7 +306,9 @@ void kernel_main() {
                 in1_num_subblocks,
                 block_k_tiles,
                 num_k_blocks,
-                last_block_k_tiles>(
+                last_block_k_tiles,
+                act_relu,
+                FinalActivation>(
                 cb_act_tiles,
                 cb_weight_tiles,
                 cb_partials,
@@ -289,7 +343,7 @@ void kernel_main() {
                     }
                 }
 #else
-                run_matmul<ckl::LastBlockTarget::Out>(act_buf, weight_buf, out_buf, interm_buf, shape, own_kb);
+                run_matmul(act_buf, weight_buf, out_buf, interm_buf, shape, own_kb);
 #endif
             }
             if constexpr (act_resident) {

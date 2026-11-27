@@ -101,7 +101,9 @@ SUPPORTED = {
     # Every CB page format derives from its tensor (A, B, output) or from the DEST width (partials: Float32
     # with fp32 DEST, Float16_b with 16-bit DEST); matmul_block owns the unpack / pack data-format reconfig.
     "dtype": [ttnn.bfloat16, ttnn.bfloat8_b, ttnn.float32],
-    "weight_dtype": [ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b],
+    # float32 B (Refinement 5): cb_weight_tiles' page format and 4 KB tile come from B (the solve prices them);
+    # the helper's reconfig handles the A / B format mix; mask_k_tail has the fp32 element variant (GM_B_FMT 1).
+    "weight_dtype": [ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b, ttnn.float32],
     "layout": [ttnn.TILE_LAYOUT],
     "fp32_dest_acc_en": [True, False],
     # interleaved -> R1 family; height_sharded -> R2 / R2a; block_sharded -> R3 / R3a; dram_sharded -> R4;
@@ -112,7 +114,9 @@ SUPPORTED = {
     # transpose_a_kblock phase into cb_act_transposed.
     "transpose_a": [False, True],
     "transpose_b": [False, True],
-    "activation": ["none"],
+    # Refinement 5, every placement and walk: applied only at the final pack of the full K-sum (relu: PACK_RELU via
+    # LastBlockTarget::OutWithRelu; silu / gelu: packer-thread SFPU, gelu accurate), packed in the output dtype.
+    "activation": ["none", "relu", "silu", "gelu"],
     # The output CB's page format is the requested dtype; the packer converts from DEST.
     "output_dtype": ["none", ttnn.bfloat16, ttnn.bfloat8_b, ttnn.float32],
     # follows_a: the regime's own sink (in place where the computing core owns the requested shard). interleaved
@@ -391,6 +395,7 @@ def g1_matmul(
         placement=placement,
         transpose_a=bool(transpose_a),
         transpose_b=bool(transpose_b),
+        activation=axes["activation"],
     )
     # Exactly one dispatch; the output tensor last.
     return ttnn.generic_op([input_tensor_a, input_tensor_b, output], program_descriptor)
