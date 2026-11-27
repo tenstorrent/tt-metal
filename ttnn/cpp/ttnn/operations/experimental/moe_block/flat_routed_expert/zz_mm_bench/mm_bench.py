@@ -9,7 +9,9 @@ rt, ct, k = map(int, sys.argv[1].split(","))
 reps = int(sys.argv[sys.argv.index("--reps") + 1]) if "--reps" in sys.argv else 50
 torch.manual_seed(0)
 A, B = torch.randn(rt * 32, k * 32), torch.randn(k * 32, ct * 32)
-for mode in (0, 1, 2):
+for mode in (
+    [int(m) for m in sys.argv[sys.argv.index("--modes") + 1].split(",")] if "--modes" in sys.argv else (0, 1, 2, 3)
+):
     dev = ttnn.open_device(device_id=0)
     try:
         core = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))])
@@ -81,5 +83,5 @@ for mode in (0, 1, 2):
     for t in ("TRISC_0", "TRISC_1", "TRISC_2"):
         a_, b_ = z[(t, "MM-A")], z[(t, "MM-B")]
         out.append(f"{t} {((b_['ZONE_END'] - b_['ZONE_START']) - (a_['ZONE_END'] - a_['ZONE_START'])) / tiles:.2f}")
-    name = ["matmul_block_k", "custom_mm", "matmul_block/k"][mode]
+    name = ["matmul_block_k", "custom_mm", "matmul_block/k", "mm_block_k row_mop"][mode]
     print(f"rt {rt} ct {ct} k {k}: {name:15s} pcc {pcc:.5f}  steady cycles a tile: " + "  ".join(out), flush=True)

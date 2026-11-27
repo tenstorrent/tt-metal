@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // MEASUREMENT ONLY: one core, in0 [rt x k tiles] (row-major) @ in1 [k x ct tiles] into DST, fp32 DEST half sync, LoFi.
-// mode 0: matmul_block_k (the K loop inside one call), 1: custom_mm (full [32, 32] in0), 2: matmul_block a K step.
+// mode 0: matmul_block_k (the K loop inside one call), 1: custom_mm (full [32, 32] in0), 2: matmul_block a K step,
+// 3: matmul_block_k<row_mop = true> (Blackhole row MOP: one reuse row, rt or ct 1).
 // Zones MM-A (reps blocks) and MM-B (4 x reps) on every TRISC: the steady state is their difference. Then one more
 // block is packed to c_16. CT args: rt, ct, k, reps, mode
 #include <cstdint>
@@ -23,6 +24,9 @@ void kernel_main() {
     compute_kernel_hw_startup<SrcOrder::Reverse>(in0, in1, out);
     if constexpr (mode == 1) {
         custom_mm_block_init(in0, in1, out, ct);
+    } else if constexpr (mode == 3) {
+        matmul_block_init<true>(in0, in1, false, ct, rt, k);
+        pack_init(out);
     } else {
         matmul_block_init(in0, in1, false, ct, rt, k);
         pack_init(out);
@@ -30,6 +34,8 @@ void kernel_main() {
     auto block = [&]() {
         if constexpr (mode == 0) {
             matmul_block_k(in0, in1, 0, 0, 0, false, ct, rt, k, k, ct);
+        } else if constexpr (mode == 3) {
+            matmul_block_k<true>(in0, in1, 0, 0, 0, false, ct, rt, k, k, ct);
         } else if constexpr (mode == 1) {
             custom_mm_block(in0, in1, 0, 0, 0, k, ct, rt);
         } else {

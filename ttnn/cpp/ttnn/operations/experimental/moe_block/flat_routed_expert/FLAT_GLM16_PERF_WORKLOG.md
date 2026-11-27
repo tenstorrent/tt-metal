@@ -735,3 +735,21 @@ amortize (2x2: 18.3 -> 18.7 from K 8 to 128), only a larger block (more output t
 1x4 / 2x2 / 2x4 17.6, 1x8 17.4); matmul_block_k and per-K-step matmul_block are the same from 2 output tiles on.
 custom_mm has ~no cost a tile (-> 16.0 at long K) but a fixed one a call (2x2x1: 30.1, above matmul_block's 20.4) -
 it wins once a call has ~8+ K steps.
+
+How tt-llk measures it (tests/sources/math_matmul_test.cpp, python_tests/perf_math_matmul.py): the LLK calls
+directly (_llk_unpack_AB_matmul_ a K step, _llk_math_matmul_), START_PERF_MEASURE("TILE_LOOP") after a PROFILER_SYNC
+past the inits, LOOP_FACTOR repeats, run types L1_TO_L1 and UNPACK / MATH / PACK_ISOLATE (the other threads mocked),
+and a MATMUL_ROW_MOP variant (_llk_math_matmul_(dst, ct, rt, kt): K inside one math call). The bench above used the
+compute API with matmul_block_init / matmul_block_k at their default row_mop = false. Mode 3 (matmul_block_k<true>,
+init<true>; Blackhole, one reuse row: rt or ct 1), cycles a tile:
+
+| rt x ct x k | matmul_block_k | matmul_block_k row_mop | custom_mm |
+|---|---|---|---|
+| 1x2x8 | 18.2 | 17.2 | 16.8 |
+| 1x4x8 | 17.6 | 16.4 | 16.4 |
+| 1x8x8 | 17.4 | 16.3 | 16.3 |
+| 1x2x32 | 17.7 | 17.5 | 16.2 |
+| 2x2x8 | 18.3 | 18.5 (no single reuse row) | 16.5 |
+
+With a single row and 4+ output tiles the row MOP matches custom_mm; the gate/up block (2 rows x 2 tiles: one
+gate/up pair a core) has no row-MOP form - custom_mm is its only fast path.
