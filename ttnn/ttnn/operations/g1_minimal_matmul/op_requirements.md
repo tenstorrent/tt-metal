@@ -81,7 +81,7 @@ compute and reader kernels that refuse silu / gelu / swiglu + bias go away.
 
 **Outcome**: landed. SUPPORTED["activation"] gained silu / gelu and the `{bias, swiglu}` EXCLUSION is gone. Golden: 132 / 132 supported target cells pass (the 44 xfails are `weight_dtype=float32`, Refinement 2; the 4 skips are INVALID). The 12 translated `test_linear_swiglu` pass, and 57 / 57 prior-passing bias / swiglu cells still pass. Guard (µs, before → after): 0 174.9 → 174.7, 1 226.6 → 225.9, 22 524.7 → 517.0 (HEAD re-measured on this box), 27 1189.5 → 1190.3, 34 4.9 → 5.0, 35 71.9 → 72.8, all within noise. `cb_xchg` is shrunk to the live rows. The L1 solve still prices it at the whole block, because pricing the live rows widened FF1's block_k 8 → 9 and cost +3.4 % (l1_ledger.md).
 
-### [ ] Refinement 2 — Numerical configurability: A dtypes, fp32 weights, 16-bit DEST
+### [x] Refinement 2 — Numerical configurability: A dtypes, fp32 weights, 16-bit DEST
 
 **Goal**: add `ttnn.bfloat8_b`, `ttnn.bfloat4_b` and `ttnn.float32` to `SUPPORTED["dtype"]`, `ttnn.float32` to
 `SUPPORTED["weight_dtype"]`, and `False` to `SUPPORTED["fp32_dest_acc_en"]`, across every epilogue Refinement 1 built.
@@ -102,6 +102,21 @@ The permanent `{float32, fp32_dest_acc_en=False}` EXCLUSION stays.
 - Targets beyond the cartesian: FEATURE `out_bfp8` (swiglu, 16-bit DEST, bfp8 output); translated `test_linear_dtypes`, `test_linear_dtype_compute_config`, `test_linear_swiglu_bf16_dest`.
 
 **Done when**: every golden cell whose new axis values are now SUPPORTED passes, or sits in `EXCLUSIONS` with a stated structural reason. `OOM` and `numerical-precision` failures are never excluded; they stay failing and get a follow-up `Refinement 2b`. FEATURE `out_bfp8` passes, and `verify_supported` shows 0 loud categories. Phase 0 cells don't regress: no device-ns regression on the guard set named in Refinement 1.
+
+**Outcome**: landed with no new EXCLUSION. `SUPPORTED` dtype now has bf16 / bfp8 / bfp4 / fp32, weight_dtype adds
+fp32, and fp32_dest_acc_en adds False. The CB formats, tile pricing and the DEST16 knobs were already
+format-generic.
+
+One precision near-miss was fixed rather than excluded: bf8b 512³ at 16-bit DEST measured 0.0221 against a 0.02
+limit. `matmul_block<Out>`'s last-K-block partials reload had voided the `DEST16_BLOCK_K_MAX` cap. The fix,
+`DEST16_NO_RELOAD`, folds every K-block in L1 and gives 0.0176. It is 16-bit DEST only and also −6 % on Qwen gate_up
+at 16-bit DEST.
+
+Ledger fold-in: R1e is now priced at its one resident B slot, path-gated by `R1E_MAX_B_SHARE`. VAE to_out with fp32
+B goes from 106.2 to 79.4 µs, and the 835 other plans are unchanged.
+
+The guard set is unchanged within noise. Golden after the fix: 2000 passed. Translated dtype / compute-config /
+bf16_dest and FEATURE `out_bfp8` pass.
 
 ### [ ] Refinement 3 — Speed up PERF FOCUS 1: Qwen3.8 prefill MLP gate_up at 512 tokens
 

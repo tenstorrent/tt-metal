@@ -193,6 +193,12 @@ R1_A_INFLIGHT_MIN_CORES = 64
 # delivery). False: every core reads all of B and the row itself -- the same pages from every core, a bank-serialized
 # DRAM hot spot on a split over the whole grid (res3.0 conv1 32768x256x128 on 103 cores: ~17 us).
 R1_B_MCAST = True
+# Refinement 2 (l1_ledger.md fold-in): the solve prices an R1e walk at its allocation (one resident B slot), not the
+# whole region at depth_weight. False: the old conservative whole-region gate.
+R1E_EXACT_PRICE = True
+# ... and admits the R1e walk it newly fits only while the resident B slab is at most this share of the CB budget
+# (the whole-region gate's plans are kept regardless).
+R1E_MAX_B_SHARE = 0.5
 R1_B_INJECTOR = 0  # the group core (row-major) that reads and multicasts
 R1_B_MCAST_GROUPS = 2  # split cost: B reads of a multicast split (its rectangles; a flat split's full rows + the rest)
 # Output write batching knob (Refinement 8, R1): row groups the writer drains per wait / flush / pop
@@ -1279,15 +1285,27 @@ def _choose_blocking(geom: Geometry, grid: GridChoice, budget: int, depths=None)
     one_k_block = geom.block_k_cap >= tk  # the precision cap allows K in a single DEST chain
 
     # S1: whole per-core region, one resident K-block, no accumulator.
+    # R1_B_MCAST (Refinement 19): an M-only split keeps B resident (its one delivery is multicast) and streams
+    # its rows in M-blocks, ahead of the K split below (which would read B per K-block on every core).
+    # Refinement 2 (l1_ledger.md fold-in): R1e is priced as allocated -- ONE cb_weight_tiles slot (B resident, one
+    # delivery) and its M-block of A at depth_act -- not as the whole region at depth_weight (one B block over-priced,
+    # doubled with fp32 B). R1E_EXACT_PRICE = False keeps the old whole-region gate.
+    if one_k_block and r1_b_mcast_split(geom, grid):
+        whole_fits = _footprint(geom, cm, cn, tk, partials=False) <= budget
+        sb_h, _ = choose_subblock(cm, cn, geom.dest_limit, geom)
+        bm = min(cm, _round_up(_cdiv(cm, RESIDENT_SPLIT_BLOCKS), sb_h))
+        resident = replace(_make_blocking(geom, bm, cn, tk), weight_resident=True)
+        # (+ the bias row's tail pages riding the resident B slot, create_program_descriptor's row_tail)
+        row_tail_bytes = _cdiv(cn * geom.row_tile_bytes, geom.b_tile_bytes) * geom.b_tile_bytes
+        exact = _footprint(geom, bm, cn, tk, partials=resident.use_partials, depth_weight=1) + row_tail_bytes
+        # R1E_MAX_B_SHARE: a resident B slab that takes most of L1 loses to the streamed walks (its one delivery is
+        # serial ahead of a short per-core walk): FLUX proj_out 2048x3072x128 bf16 (768 KB slab, 64 x 1-row cores)
+        # measured 57.7 (R1a) -> 62.2 us as R1e; VAE to_out 16384x512x256 fp32 B (512 KB slab) 106.2 -> 79.4 us.
+        slab_bytes = tk * cn * geom.b_tile_bytes
+        exact_fits = exact <= budget and slab_bytes <= R1E_MAX_B_SHARE * budget
+        if (whole_fits or (R1E_EXACT_PRICE and exact_fits)) and operand_mode(geom, grid, resident) == 0:
+            return resident
     if one_k_block and _footprint(geom, cm, cn, tk, partials=False) <= budget:
-        # R1_B_MCAST (Refinement 19): an M-only split keeps B resident (its one delivery is multicast) and streams
-        # its rows in M-blocks, ahead of the K split below (which would read B per K-block on every core).
-        if r1_b_mcast_split(geom, grid):
-            sb_h, _ = choose_subblock(cm, cn, geom.dest_limit, geom)
-            bm = min(cm, _round_up(_cdiv(cm, RESIDENT_SPLIT_BLOCKS), sb_h))
-            resident = replace(_make_blocking(geom, bm, cn, tk), weight_resident=True)
-            if operand_mode(geom, grid, resident) == 0:
-                return resident
         # A core whose whole walk is this single K-block can neither use the second slot of the
         # depth-2 operand CBs nor overlap its read with compute. Split K so compute starts on the
         # first half while the second lands (the two halves fill exactly the old one-slot footprint).

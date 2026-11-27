@@ -4,3 +4,6 @@
 {"event":"tool_use","tool":"Skill","skill":"numeric-formats-metal","args":"","ts":"2026-11-27T19:01:50+00:00"}
 {"event":"test_run","status":"fail","tests":"golden new-axis cells (1630) + feature + translated dtypes","result":"all pass except translated test_linear_dtype_compute_config[bf8b-fp16_acc-HiFi2|HiFi4-without_bias] rel-RMS 0.0221 > 0.02","classification":"numerical precision near-miss","ts":"2026-11-27T19:28:25+00:00"}
 {"event":"hypothesis","text":"bf8b operands + 16-bit DEST: extra error at the K-block seam (1 K-block 0.0091, 2 K-blocks 0.0143 vs bf16 0.0093->0.0106). DEST16_BLOCK_K_MAX 4 fixes (0.0188) but costs +13..23% on 16-bit DEST 2048^2; fp32 partials do not help; HiFi4 + <=4-tile subblock helps only HiFi4.","ts":"2026-11-27T19:28:25+00:00"}
+{"event":"tool_use","tool":"Agent","subagent":"ttnn-expert-debugger","description":"Debug bf8b 16-bit DEST seam error","ts":"2026-11-27T20:04:34+00:00"}
+{"event":"fix_applied","text":"R1E_EXACT_PRICE + R1E_MAX_B_SHARE=0.5: R1e priced at one resident B slot; only VAE fp32-B plan changes (106.2->79.4us); proj_out guarded (57.7 kept)","ts":"2026-11-27T20:14:11+00:00"}
+{"event":"test_run","status":"pass","tests":"unit dir 178 + numerics 16; translated+regression+feature 187 passed (6 xfail = permanent exclusion); guard perf unchanged","ts":"2026-11-27T20:14:11+00:00"}

@@ -73,9 +73,22 @@ F(block_m, block_n, block_k) =
 
 `F` is affine in `block_k` for fixed (m, n), so S2's `block_k_max` is one division. Every term is a product of block extents and bounded symbols.
 
-`_footprint()` prices `cb_weight_tiles` at `depth_weight` (2) even under R1e, whose allocation is one slot: the solve
-over-prices an R1e walk by one B block (conservative, never an OOM; recorded by the verifier, see
-`verification_report.md`).
+**R1e pricing (Refinement 2 fold-in, `R1E_EXACT_PRICE`).** `_footprint()` prices `cb_weight_tiles` at `depth_weight`
+(2); the R1e walk allocates one slot. `_choose_blocking` now also admits R1e when its exact allocation fits: one B
+slab `tensor_k · block_n` + the bias row tail + `depth_act · block_m · K` of A + the output / partials / bias terms.
+The old whole-region depth-2 gate still admits every plan it admitted before. The exact price applies only while the
+slab is at most `R1E_MAX_B_SHARE` (0.5) of the CB budget. A slab that fills most of L1 delivers serially ahead of a
+short walk and loses: FLUX proj_out 2048×3072×128 bf16 measured 57.7 µs as R1a → 62.2 µs as R1e. Of 836 plans
+(LOOSE + golden INPUTS × dtypes × DEST width), the only one that changes is VAE to_out 16384×512×256 + bias with
+fp32 B. It goes R1a 88 cores → R1e 64 cores, 106.2 → 79.4 µs, because fp32 B doubled the over-price that had pushed it
+off R1e.
+
+**Tile bytes (Refinement 2).** Every operand term is priced at its tensor's tile size (`ttnn.tile_size(dtype)`:
+fp32 4096, bf16 2048, bfp8 1088, bfp4 576 B), and `cb_partials` / `cb_xchg` at the partials format. That format is
+Float32 under fp32 DEST and Float16_b under 16-bit DEST, where `dest_limit = 8` and `block_k ≤ DEST16_BLOCK_K_MAX`
+(8) apply. Under 16-bit DEST a multi-K-block walk always folds every K-block into `cb_partials` (`DEST16_NO_RELOAD`,
+op_design.md mechanism caps). So `cb_partials` is allocated exactly as before (`num_k_blocks > 1`), only its
+consumer changes.
 
 ## Data-movement budget
 

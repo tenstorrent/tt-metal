@@ -1714,3 +1714,78 @@ The exchange itself uses no raw LLK: standard dataflow API (`noc_async_write`, s
 
 ### Helper bypasses
 None. The B delivery uses `dataflow_kernel_lib` `McastArgs` faces (one-shot fixed sender; parked: rotating + Counter). A uses `TensorAccessor` plus `set_read_trid` / `async_read_barrier_with_trid`. Compute is unchanged.
+
+## Refinement 2 — Numerical configurability: A dtypes, fp32 weights, 16-bit DEST
+- Date: 2026-11-27
+- What was done:
+  - **Op file.** `SUPPORTED["dtype"]` gained bfloat8_b, bfloat4_b and float32. `SUPPORTED["weight_dtype"]` gained
+    float32, and `SUPPORTED["fp32_dest_acc_en"]` gained False. The permanent `{float32, fp32_dest_acc_en=False}`
+    EXCLUSION stays. No new EXCLUSION was needed.
+  - **Already format-generic.** These were knob-turns with no kernel change:
+    - `cb_act_tiles`, the A staging / stream CBs and `cb_weight_tiles` take their tensor's format.
+    - The L1 solve and the split cost price every operand at `ttnn.tile_size(dtype)`.
+    - `cb_partials` / `cb_xchg` are Float16_b under 16-bit DEST, with `dest_limit = 8` and `block_k ≤ DEST16_BLOCK_K_MAX`.
+    - The default output dtype is A's, and the SwiGluMul grade follows the output and the DEST width.
+  - **16-bit DEST precision fix** (`DEST16_NO_RELOAD` → `GM_DEST16_NO_RELOAD`; diagnosed by the expert debugger, commits
+    5cc0e0d / 6af8a78).
+    - The failure: translated `test_linear_dtype_compute_config[bf8b-fp16_acc-HiFi2|HiFi4-without_bias]` measured
+      rel-RMSE 0.0221 against a 0.02 limit.
+    - Cause: `matmul_block<LastBlockTarget::Out>` reloads the partials into DEST on the last K-block and keeps
+      accumulating there. That is bit-identical to one in-DEST chain over all of K, so the `DEST16_BLOCK_K_MAX` cap does
+      nothing on that walk. A 16-bit DEST add also rounds ties away from zero, which is a magnitude bias that grows with
+      the running sum. bfp8 operands hit ties often.
+    - Fix: under 16-bit DEST, every K-block of a multi-K-block walk folds into `cb_partials` by packer L1 accumulation.
+      The raw walk is used wherever it is expressible; otherwise `matmul_block<Interm>` plus an `eltwise_chain` identity
+      copy. silu / gelu without bias run in the epilogue chain instead of the folded Out-pack.
+    - fp32 DEST: no define, so kernels, plans and outputs are byte-identical.
+  - **Ledger fold-in** (`R1E_EXACT_PRICE`, `R1E_MAX_B_SHARE`).
+    - The solve now also admits R1e at its exact allocation: one resident B slot plus the bias row tail and an M-block
+      of A.
+    - It is path-gated to slabs ≤ 0.5 of the CB budget, because pricing alone moved FLUX proj_out 2048×3072×128 onto
+      R1e: 57.7 → 62.2 µs.
+    - Of 836 plans, the only one that changes is VAE to_out 16384×512×256 + bias with fp32 B: R1a 88 cores → R1e 64
+      cores, **106.2 → 79.4 µs**.
+- Accuracy achieved (rel-RMSE vs torch, 16-bit DEST): bf8b 512³ bfp8 out HiFi2 / HiFi4 0.0221 → 0.0176. bf16 512³
+  HiFi2 0.0101 → 0.0072. bf8b silu 512³ 0.0275 → 0.0219. New unit pins: 16-bit DEST bf16 / bfp8 / bfp4 A ×
+  {none, silu, bias+gelu, swiglu, bias+swiglu} on 256×1024×512, all within PCC ≥ 0.999 and rel-RMS ≤ 0.06. The
+  R1e fp32-B + bias case meets PCC ≥ 0.9999 and rel-RMS ≤ 0.015.
+- Golden test progress:
+  - New-axis `test_op` cells: 1630 / 1632 passed before the fix, and the 2 near-misses are fixed. The expert debugger's
+    full golden run after the fix had 2000 passed, 0 failed.
+  - The only xfails are the 32 + 6 `{float32, 16-bit DEST}` cells, a permanent EXCLUSION.
+  - FEATURE `out_bfp8` passes. Translated `test_linear_dtypes`, `test_linear_dtype_compute_config` and
+    `test_linear_swiglu_bf16_dest` pass, as do the translated and regression files overall (187 passed).
+  - The unit directory passes (178 + 16 new).
+- Device time:
+  - **Guard set** (BH 11×10, µs, Refinement 1 → now):
+    - R1b-bank 512×5120×8704: 174.7 → 174.5
+    - R1a 4096×1536×5120: 225.9 → 226.3
+    - FF1 swiglu 256: 517.0 / 524.7 → 529.2 (within its ±2 % band; the fp32-DEST kernels are byte-identical)
+    - segments 2048×12288×6144: 1190.3 → 1189.2
+    - proj_out 2048×3072×128: 56.8 → 56.7
+    - VAE bias: 5.0 → 4.8 and 72.8 → 73.8
+  - **New paths next to their twins** (`test_g1_minimal_matmul_numerics_perf.py`, µs / cores):
+    - Qwen gate_up 512×5120×8704 (bfp4 B, LoFi): fp32 DEST 175.6 / 110; 16-bit DEST 132.3 / 88 (the no-reload fix gave
+      −6 %); bfp8 A 134.4 / 110; fp32 A 162.0 / 80.
+    - Qwen out_proj 4096×1536×5120: fp32 DEST 225.2 / 110; 16-bit DEST 240.1 / 100; fp32 A 305.6 / 80 (A doubles to
+      25 MB).
+    - 2048×4096×2048 HiFi2: bf16 fp32 DEST 184.6 / 110; 16-bit DEST 191.3 / 110; bfp8 16-bit DEST 147.8 / 110; fp32 B
+      203.4 / 88.
+    - FF1 swiglu 16-bit DEST: 527.0 / 110.
+    - FEATURE out_bfp8: 10.4 µs.
+  - Every path keeps the batched dataflow halves of its regime.
+- Issues encountered:
+  - The 16-bit DEST seam precision issue above. A rejected lever was `DEST16_BLOCK_K_MAX` 8 → 4: it fixed the cell but
+    cost +13 % / +23 % on the 2048² 16-bit DEST walks and flipped a regime. Another was Float32 partials under 16-bit
+    DEST: no change at 2 K-blocks.
+  - The R1e exact-price regression on proj_out, path-gated as above.
+- Findings for later work:
+  - fp32 A on Qwen gate_up picks an 80-core split that beats the bf16 A twin's 110-core R1b-bank (162.0 vs 175.6 µs).
+    The split cost model's ranking at this shape is worth re-checking in Refinement 3.
+  - 16-bit DEST out_proj (240 µs on 100 cores) trails its fp32-DEST twin (225 µs). Its K-blocks of 8 change the R1a
+    walk.
+- Tests added:
+  - `test_g1_minimal_matmul_numerics.py`: R1e fp32-B + bias exact-price plan and numbers, plus 16-bit DEST ×
+    {bf16, bfp8, bfp4} A × 5 epilogues on a multi-K-block walk.
+  - `test_g1_minimal_matmul_numerics_perf.py`: the `--profile` probe with knob overrides.
+  - `test_g1_minimal_matmul_dest16_debug.py` (expert debugger).
