@@ -2,7 +2,7 @@
 
 Run 3121, 2026-11-27 07:11-07:50 PST. Branch `ttp/t820-sparse-ring-sdpa-at-10-s-redesign-to-rem`, head 43c58ec30684
 (#767's cut on origin/main ce7d111b5cdd). No code change, no build, no device job.
-Corrected in run 3149 (task #837, 2026-11-27 08:20-09:00 PST) after review #831: the L1 table counted the shared step
+Corrected in run 3149 (task #837, 2026-11-27 08:20-08:40 PST) after review #831: the L1 table counted the shared step
 scratch at half its size and for too few members, and the model had the K shards in the wrong ring order. The L1
 table, every model row, the gate result and the half-precision bullet below are the corrected ones. The verdict
 stands and is firmer: no one-pass layout that fits is faster than today.
