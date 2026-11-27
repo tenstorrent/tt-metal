@@ -37,6 +37,9 @@ FUSED = [int(v) for v in os.environ.get("HY4_SHARE_FUSED", "").split(",") if v]
 # first n tokens are real (the others carry the gate's sentinel pick, as a padded chunk does)
 TRIMS = os.environ.get("HY4_SHARE_TRIMS", "0") == "1"
 TOKENS = int(os.environ.get("HY4_SHARE_TOKENS", "0"))
+# HY4_SHARE_VARIANT=xidx | fused (a build with the ops' additions: HY4_KBUILD): the routed op reading x by row index,
+# or moe_fused_swiglu with the clamp, timed and compared with the unified op on the dispatch buffer
+VARIANT = os.environ.get("HY4_SHARE_VARIANT", "")
 CFG = base.CFG
 SP, LOCAL, E, K = 8, 64, 256, 8
 
@@ -77,7 +80,8 @@ def timed(device, label, fn, repeats=3, keep=None):
         return out, 0.0
     times = []
     for _ in range(repeats):
-        ttnn.deallocate(out)
+        for t in out if isinstance(out, tuple) else (out,):
+            ttnn.deallocate(t)
         t0 = time.perf_counter()
         out = fn()
         ttnn.synchronize_device(device)
@@ -223,6 +227,32 @@ def test_sliced_layer_chip_local(device):
                 f"HY4_G50P local moe_fused_swiglu (64 views, grid {FUSED}, Silu): {min(times):.2f} ms min of 5 "
                 f"({[round(t, 2) for t in times]})"
             )
+    y_var = None
+    if VARIANT:
+        op.gate_views, op.up_views, op.down_views = g_views, u_views, d_views
+        op.compute_kernel_config, op.activation = COMPUTE_KERNEL_CONFIG_LOFI, ttnn.RoutedExpertActivation.ClampedSiluGlu
+        op.trims, by_index, source = frozenset({VARIANT}), {}, buffer
+        if VARIANT == "xidx":
+            (row_index2, row_tokens), _ = timed(
+                device, "row index with its inverse", lambda: op.row_index(idx_rm, all_offsets, inverse=True),
+                keep=True,
+            )  # fmt: skip
+            if not MOCK:
+                inv = ttnn.to_torch(row_tokens).reshape(-1).long()
+                want_inv = torch.full((op.cap,), -1, dtype=torch.long)
+                tk = torch.arange(S)[:, None].expand(S, K)
+                want_inv[want_index[want_index < op.cap]] = tk[want_index < op.cap]
+                given = want_inv >= 0
+                bad = int((inv[given] != want_inv[given]).sum())
+                logger.info(f"HY4_G50P local row-to-token index: {bad} of {int(given.sum())} given rows differ from the host's")
+                assert bad == 0
+                assert int((ttnn.to_torch(row_index2).reshape(S, K).long() != want_index).sum()) == 0
+            by_index, source = dict(x_row_index=row_tokens), x_rm
+        y_var, _ = timed(
+            device, f"routed experts, variant {VARIANT}", lambda: op.routed(source, regions_tt, counts_tt, by_index),
+            repeats=5,
+        )  # fmt: skip
+        op.trims = frozenset()
     y_rm, _ = timed(device, "untilize expert output", lambda: ttnn.untilize(y, memory_config=dram))
     y_used = x_stock = x_new = None
     if TRIMS:
@@ -291,6 +321,20 @@ def test_sliced_layer_chip_local(device):
         f"error {err.max():.4f} (rms of the golden {want.pow(2).mean().sqrt():.4f})"
     )
     assert pcc > 0.99
+    if y_var is not None:
+        v_rm = ttnn.untilize(y_var, memory_config=dram)
+        v_part = ttnn.experimental.deepseek_prefill.post_combine_reduce(
+            v_rm, w_rm, idx_rm, mask_tt, expert_dim=3, combine_row_index=row_index, skip_row=op.cap,
+            output_memory_config=dram,
+        )  # fmt: skip
+        v_got = ttnn.to_torch(v_part).float().reshape(S, H)
+        v_pcc = base._pcc(want.float(), v_got)
+        logger.info(
+            f"HY4_G50P local variant {VARIANT} partial: PCC {v_pcc:.5f} against torch, {base._pcc(got, v_got):.6f} "
+            f"against the unified op's on the dispatch buffer; largest difference to it {(got - v_got).abs().max():.4f}; "
+            f"rows equal in every value {int((got == v_got).all(dim=1).sum())} of {S}"
+        )
+        assert v_pcc > 0.99
     if y_fused is not None:
         f_rm = ttnn.untilize(y_fused, memory_config=dram)
         f_part = ttnn.experimental.deepseek_prefill.post_combine_reduce(
