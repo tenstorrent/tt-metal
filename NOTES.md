@@ -26,7 +26,7 @@ job may not convert weights.
   seeds 0-4, the four quality arms saved as mp4, `ffup` and `qkv` in the first 4 rounds, then a per-op diag clip
   for base, balanced and lofi.
 - Y = run `t769-y-<stamp>` (the name is the `run=` line in `tt-project/state/runs/3024/submit-y2.log`, rc in
-  `submit-y2.rc`; the submit was started detached at 02:07 PST and first waits for the `exabox` lock), tree `t769b`
+  `submit-y2.rc`; the submit was started detached at 01:50 PST and first waits for the `exabox` lock), tree `t769b`
   = a second git worktree of this branch's head at `/home/smarton/fasth3/data/t769/t769b` (a tree with a queued
   job of ours cannot be re-sent, and `submit.sh` resolves links, so a link to this worktree was refused: rc 5),
   node bh-glx-120-a07u02: 6 s, case ex1, seeds 0-3, four arms, no mp4, diag; then 10 s, case ex2, seeds 0-4, the
