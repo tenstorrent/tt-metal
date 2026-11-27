@@ -289,7 +289,7 @@ time limit. Purpose: the 10 s Sol rows above.
 Scripts added: sheetb-789.sh (run B's detail sheets and audio check), vbsum789.py (table from
 score789.sh's logs).
 
-## Look and audio check of run B's clips: 10 s, Sol on (07:25 PST 11-27, run 3107)
+## Look and audio check of run B's clips: 10 s, Sol on (07:18 PST 11-27, run 3107)
 
 Sheets: /home/smarton/fasth3/data/t789/cmp/sheets/detailb{4,8}_s{0,1,2}.png (frames 80 and 200,
 full-resolution centre crops; rows at 4 forwards: k0, k1, k2, k3, k2@2/3; at 8 forwards: k0, k2,
@@ -312,6 +312,6 @@ listened; results in cmp/b/f{4,8}_k*/audio.txt):
 So the 6 s finding repeats at 10 s with Sol: 896x512 leaves the audio alone, 672x384 pulls it
 toward mono. Cause not looked for.
 
-VBench: score789 (detached by run 3107, fast dimensions, 44 clips of run A) had scored 0 clips at
-07:21 PST: it waits on the 4 shared scoring places. Table once it has: `python_env/bin/python
+VBench: score789 (detached by run 3107, fast dimensions, 44 clips of run A) had scored 1 clip (488 s) at
+07:19 PST: one clip at a time through the 4 shared scoring places, about 6 h for all 44. Table once it has: `python_env/bin/python
 tt-project/t789/vbsum789.py`. Run B's clips are not in its lists.
