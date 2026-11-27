@@ -308,7 +308,7 @@ void kernel_main() {
                     dst += CtKt * f32_tile;
                     read_sub(sc_acc, dst, SC_U + wi * ST_U, Ct, Vt, vb * Vb, Vb, f32_tile);
                     dst += CtVb * f32_tile;
-                    read_sub(sc_acc, dst, SC_KCD + wi * ST_KCD, Ct, Kt, 0, Kt, f32_tile);
+                    read_sub(sc_acc, dst, SC_KCDT + wi * ST_KCDT, Kt, Ct, 0, Ct, f32_tile);
                     dst += CtKt * f32_tile;
                     read_sub(sc_acc, dst, SC_C + wi * ST_C, Kt, Vt, vb * Vb, Vb, f32_tile);
                     dst += KtVb * f32_tile;

@@ -289,7 +289,7 @@ Geometry make_geometry(const operation_attributes_t& args, const tensor_args_t& 
         off += geo.NI * per_item;
         return base;
     };
-    geo.sc_kcd = take(CtKt);
+    geo.sc_kcdt = take(CtKt);
     geo.sc_p = take(CtKt);
     geo.sc_vec = take(4U * geo.Ct);
     geo.sc_u = take(CtVt);
@@ -391,7 +391,7 @@ tt::tt_metal::ProgramDescriptor ChunkGatedDeltaRuleBackwardProgramFactory::creat
         static_cast<uint32_t>(has_h0),
         static_cast<uint32_t>(has_dht),
         geo.Tt,
-        geo.sc_kcd,
+        geo.sc_kcdt,
         geo.sc_p,
         geo.sc_vec,
         geo.sc_u,
