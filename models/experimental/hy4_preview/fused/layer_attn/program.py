@@ -142,6 +142,8 @@ A_S2_ROW = A_S2_COL[0] + GROUP_BYTES  # 167,936 .. 202,752
 # link2 >= 3: the second half of X5's parts (2 x 24,576 B; fused/layer_common Transport.set_plane2) at the head of
 # the hub's x range: the MLP program's broadcast (and a HEAD's) writes x after P2 and before anything reads it
 A_S2_X5 = 0
+# link2 >= 5: the second half of X3 (the chip's absorbed queries, 9,216 B) in P1, behind it in the same range
+A_S2_X3 = 49_152
 A_S2_FREE = (A_S2_ROW + GROUP_BYTES // 2, A_S2_COL[1])  # what the second sender core's P2 never writes above its slot 0
 assert A_S2_COL[1] + GROUP_BYTES == ARENA_BYTES and A_S2_FREE[0] <= A_S2_FREE[1]
 NONE = 0xFFFF
@@ -863,6 +865,11 @@ class AttnLayer:
         self.x_planes = 2 if self.link2 >= 4 and not parse_only else 1
         if self.x_planes == 2:
             self.t.set_x_plane2(SENDER2, self.at(A_S2_X5))
+        # (5: also X3, the all-to-all of the absorbed queries in P1: every chip's (5, 9) sends the second half of
+        # its queries on link 1 into the second half of its place in the landings, counted in the same word; the
+        # query hub stages the two halves on the two sender cores (attn_query_hub.cpp HY4A_X3_SPLIT) and P2's
+        # relays wait for two counts a source (attn_relay.cpp HY4A_Q_PARTS). With the per-source counts only.)
+        self.x3_parts = 2 if self.link2 >= 5 and not parse_only else 1
         self.root_hold_us = float(os.environ.get("HY4_ATTN_ROOT_HOLD_US", "26" if self.proj_ring == "all" else "0"))
         # act_unicast: the query group's nope units hand their tiles to their head's absorption units by unicasts
         # (fused/projections ProjProgram(act_unicast=True)) instead of four multicasts over the group's rectangle at
@@ -1397,16 +1404,38 @@ class AttnLayer:
             routes,
             own=True,
         )
+        # (x3_parts = 2: the first half from this sender, the second from the chip's second sender core on link 1)
+        x3_split = self.x3_parts == 2 and self.early_q and bool(routes)
+        x3_first = query_out // 2 if x3_split else query_out
         op_x3 = sender.op(
             self.at(lay.x3),
-            query_out,
-            min(t.chunk, query_out),
+            x3_first,
+            min(t.chunk, x3_first),
             MERGE[chip // 4],
             self.at(lay.m_query) + (chip % 4) * query_out,
             self.aword(chip % 4 if self.early_q else W_QARR),
             routes,
             own=True,
         )
+        second = None
+        if x3_split or (root and self.x_planes == 2):
+            second = Sender(self.mesh, coord, SENDER2, ready, self.wait_limit, link=1)
+            if root and self.x_planes == 2:
+                t.broadcast_op2(second)
+        x3_args = []
+        if x3_split:
+            assert x3_first % 64 == 0 and A_S2_X3 + query_out - x3_first <= A_S2_COL[0]
+            op_x3b = second.op(
+                self.at(A_S2_X3),
+                query_out - x3_first,
+                min(t.chunk, query_out - x3_first),
+                MERGE[chip // 4],
+                self.at(lay.m_query) + (chip % 4) * query_out + x3_first,
+                self.aword(chip % 4),
+                routes,
+                own=True,
+            )
+            x3_args = [self.noc_word(SENDER2), self.at(A_S2_X3), Sender.bit(op_x3b), x3_first]
         xa_bits = Sender.bit(op_qa) | Sender.bit(op_stat)
         # the chip's pool tile: a tile column of the raw latent row to the append core of every chip, or (full
         # layers, chips 18..21) of the raw index key to the key core of every chip. (Chip 22's tile, the head
@@ -1514,9 +1543,11 @@ class AttnLayer:
                 self.at(lay.x3),
                 ready,
                 Sender.bit(op_x3),
-            ],
+            ]
+            + x3_args,
             named_ct=[("cb_land", CB_LAND), ("cb_sum", CB_SUM), ("land_pages", land_pages)],
-            defines=[("HY4A_LANE_FOLD", "1")] if self.lane_fold else [],
+            defines=([("HY4A_LANE_FOLD", "1")] if self.lane_fold else [])
+            + ([("HY4A_X3_SPLIT", "1")] if x3_args else []),
         )
         hub_set = tp.core_set([QUERY_HUB])
         land = ttnn.cb_descriptor_from_sharded_tensor(
@@ -1622,6 +1653,7 @@ class AttnLayer:
             desc.cbs = list(desc.cbs) + list(s_desc.cbs)
             desc.semaphores = list(desc.semaphores) + list(s_desc.semaphores)
             io += s_io
+        assert not (self.watch_x3 and x3_split), "watch_x3 counts one arrival a source: not with X3 as two ops"
         if self.timing and self.watch_x3 and not root:  # measurement: the last landing of each head group's queries
             rt = ttnn.RuntimeArgs()
             for g, (x, y) in enumerate(MERGE):
@@ -1640,9 +1672,7 @@ class AttnLayer:
             ]
         sender.finish(desc)
         self.parsed[("p1", coord)] = sender.parsed
-        if root and self.x_planes == 2:
-            second = Sender(self.mesh, coord, SENDER2, ready, self.wait_limit, link=1)
-            t.broadcast_op2(second)
+        if second is not None:
             second.finish(desc)
         return desc, io
 
@@ -2102,6 +2132,11 @@ class AttnLayer:
             rt[x][y] = head + [att(b, i) for b in range(len(sm.blocks))] + merge_words + more
         relay = "attn_relay16.cpp" if r16 else "attn_relay.cpp"
         relay_defines = ([("HY4A_EARLY_Q", "1")] if self.early_q else []) + ([("HY4A_X4Q", "1")] if quad else [])
+        # (x3_parts = 2: a source's queries land as two ops, each counting the source's word; on a part of the mesh
+        # that has no all-to-all routes P1 sends one op, and so does a P2 that runs alone on host-written words)
+        q_parts = self.x3_parts if self.early_q and not self.p2_alone and bool(self._all_routes(coord)) else 1
+        if q_parts == 2:
+            relay_defines += [("HY4A_Q_PARTS", "2u")]
         row_split = bool(s2_mask) and self.link2 >= 2 and bool(cols) and topo.whole_mesh
         if row_split:
             relay_defines += [("HY4A_ROW_PARTS", "2u")]
@@ -3017,8 +3052,9 @@ class AttnLayer:
             for i in range(words.shape[0]):
                 core = (i % self.grid[0], i // self.grid[0])
                 want = {W_QARR: landed.get(MERGE.index(core), 0)} if p1_only and core in MERGE else {}
-                if want and self.early_q:  # (one count per source chip, in words 0..3)
-                    want = {j: 1 for j in range(4) if (self.q_sources(MERGE.index(core)) >> j) & 1}
+                if want and self.early_q:  # (one count per source chip, in words 0..3; two with X3 as two ops)
+                    n = self.x3_parts if self._all_routes(coord) else 1
+                    want = {j: n for j in range(4) if (self.q_sources(MERGE.index(core)) >> j) & 1}
                 bad = {w: hex(int(words[i][w])) for w in REST_WORDS if int(words[i][w]) != want.get(w, 0)}
                 if bad:
                     out[(coord, core, "attn")] = bad
@@ -3177,7 +3213,8 @@ class AttnLayer:
                 raw = b"".join(bf16_bytes(L.to_row_tiles(q_lat[h])) for h in range(8 * g, 8 * g + 8))
                 updates[(coord, core)] = [(self.lay.m_query, raw)]
                 if not self.p2_alone and self.early_q:
-                    words[(coord, core)] = {j: 1 for j in range(4) if (self.q_sources(g) >> j) & 1}
+                    n = self.x3_parts if self._all_routes(coord) else 1
+                    words[(coord, core)] = {j: n for j in range(4) if (self.q_sources(g) >> j) & 1}
                 elif not self.p2_alone:  # (p2_alone: the relays wait for no arrival count and take none)
                     words[(coord, core)] = {W_QARR: sum(1 for cc in self.topo.chips if self.topo.chip(cc) // 4 == g)}
             gate = (self.lay.pre_out + P.PRE_GATE * self.lay.row_tile, bf16_bytes(L.to_row_tiles(gates[coord])))
