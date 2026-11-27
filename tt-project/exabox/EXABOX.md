@@ -7,28 +7,33 @@ Slurm cluster; blx04 stays the first box. Use exabox when blx04's queue is the b
 
 - Only through `tt-project/exabox/submit.sh`: every job is one self-ending `sbatch` job on one whole node.
   No `salloc`, no interactive `srun`, nothing device-related on the login node.
-- At most 2 FastH3 jobs on exabox at any time, counted for the whole account and across all callers (submits
-  are serialised by a lock on the cluster; the wrapper refuses a third job). With `--wait-node` a caller that
-  loses a node or the limit to another caller waits again instead of failing.
+- Every job is queued with plain `sbatch` as soon as it is ready, and Slurm decides when it starts. There is
+  no idle-time condition (user msg #1027, 23:04 PST 11-26: "don't ever wait. queue tests right away"; the
+  earlier "idle 2 h" rule is gone). A node that runs another user's job is fine: our job waits in Slurm's
+  queue behind it. We never preempt: no qos or priority option. An idle candidate is taken first, then the
+  candidate with the fewest jobs on it.
+- At most 2 nodes for all of FastH3 at any time, counted for the whole account and across all callers (submits
+  are serialised by a lock on the cluster). Our queued and running jobs never use a third node: a further job
+  queues on one of the two nodes already in use.
 - Before sbatch the wrapper refuses a node that is on the keep-off list (`FH_KEEP_OFF` in `remote/fh-lib.sh`) or held for others (`FH_HELD`),
   that showed under 32 chips on the bus or bound in the cluster's last fabric health log, that has under 64 G
-  of free host memory (`FH_MIN_FREE_G`), that has a job queued on it, or that one of our own jobs found unfit
+  of free host memory while idle (`FH_MIN_FREE_G`), or that one of our own jobs found unfit
   in the last 12 h (`/data/smarton/fasth3/nodes/<node>.bad`). Each job also checks chips and memory itself
   (exit 30: under 32 chips, exit 32: too little memory) and the run then moves to the next candidate (at most
   2 more nodes per run).
-- Only nodes in plain `IDLE` state that were idle 2 h, or that ran only our own jobs in the last 2 h. Never a
-  node that is allocated, drained, down or reserved; never `scontrol update`, a reservation flag or another
-  user's job. Partition `bh_wan_machines` only; never `bh_sc36_2`. The cluster's own CI health jobs
-  (`fabric-health-<node>`, user `ci-provisioner`, about 7 min) count as another user's job: after a CI sweep
-  a node is ours to take 2 h later. A node whose last CI health job did not pass is skipped.
+- Never a node that is drained, down, reserved, in maintenance or held for others; never `scontrol update`,
+  a reservation flag or another user's job. Partition `bh_wan_machines` first, then the fallback nodes in
+  other partitions (`FH_FALLBACK`); never `bh_sc36_2`. A node whose last CI health job
+  (`fabric-health-<node>`, user `ci-provisioner`) did not pass is skipped.
 - The cluster runs a health check when a job starts on a node (Slurm prolog). If it fails, the cluster drains
-  the node and requeues the job. The wrapper then cancels our job, logs the node in
-  `/data/smarton/fasth3/bad-nodes.log` and tries one more candidate. We never resume a drained node: only the
-  cluster's admins do.
+  the node and requeues the job. The run's driver then cancels our pending job, logs the node in
+  `/data/smarton/fasth3/bad-nodes.log` and tries the next candidate. It does the same when the node of a
+  pending job of ours becomes drained, down or reserved while the job waits. We never resume a drained node:
+  only the cluster's admins do.
 - A device job gets at most 10 min (default 10), a build job (no device use) at most 45 min; never 20 min.
   A run that needs more is split into jobs (one arm or one length per job).
-- Our job is cancelled by the wrapper if it is still pending after 60 s: we never queue for a node in Slurm.
-  `--wait-node MIN` waits outside Slurm instead (read-only checks from the login node).
+- A run that is no longer wanted is taken out with `submit.sh cancel <run>` (its driver and its own jobs
+  only), so that nothing of ours stays queued.
 - A device job must close the device before its time ends: a job killed mid-run can leave chips hung, and the
   next job's health check then drains the node. `jobs/h3-764.sh` shows the margins (pytest's own timeout fires
   60 s before `FH_DEADLINE`, the hard stop 25 s before).
@@ -47,20 +52,22 @@ Slurm cluster; blx04 stays the first box. Use exabox when blx04's queue is the b
 # 6 s dense smoke on the staged branch (the run this task did; --prewarm only for a first run on cold caches):
 tt-project/exabox/submit.sh tt-project/worktrees/t764tip tt-project/exabox/jobs/h3-764.sh \
     --with tt-project/t764/test_t764_drive.py --env T764_FRAMES=158 --env T764_ARMS=dense \
-    --wait-node 300 --repeat 6 --purpose "t778 smoke"
+    --repeat 6 --purpose "t778 smoke"
 # it prints:  run=<name>   remote=exabox-login:/data/smarton/fasth3/runs/<name>   retry_when: .../submit.sh status <name>
-tt-project/exabox/submit.sh status <name>     # exit 0 ended, 1 running, 255 alias down: use it as retry_when
+tt-project/exabox/submit.sh status <name>     # exit 0 ended, 1 queued or running, 255 alias down: use it as retry_when
+tt-project/exabox/submit.sh cancel <name>     # stops the run's driver and cancels its own queued or running jobs
 tt-project/exabox/submit.sh fetch <name>      # copies the run folder to /home/smarton/fasth3/data/exabox/<name>
-tt-project/exabox/submit.sh nodes             # read-only: which candidate nodes could be taken now
+tt-project/exabox/submit.sh nodes             # read-only: which candidates take a job now (idle, or busy: it queues)
 tt-project/exabox/submit.sh jobs              # rewrites JOBS.md from the cluster's records
 ```
 
 `submit.sh <local worktree> <job script> [--time MIN] [--node N] [--tree2 <worktree>] [--with FILE]...
 [--env K=V]... [--name S] [--purpose TEXT] [--build-time MIN] [--prewarm] [--wait-node MIN] [--repeat N]`
 
-- `--node N[,N]`: candidates in order; default `auto` = the list `FH_NODES` in `remote/fh-lib.sh`.
-- `--wait-node MIN` (default 0, at most 600): when no candidate may be taken now, the run's driver waits up to
-  MIN minutes for one. Without it the run ends at once with `RUN_RC=11` (refused).
+- `--node N[,N]`: candidates in order; default `auto` = `FH_NODES`, then `FH_FALLBACK`, in `remote/fh-lib.sh`.
+- `--wait-node MIN` (default 0, at most 600): only for the case that nothing can be queued at all (no candidate
+  takes jobs, or `--node` names a third node while our jobs use two others): the run's driver tries again every
+  2 min for up to MIN minutes. Without it the run ends at once with `RUN_RC=11` (refused).
 - `--repeat N` (default 1, at most 12): run the device job again while the job script exits 75, which means
   "out of time, progress kept". Use it for the first runs of a new tree or clip length: they fill the
   converted-weight cache and the kernel cache, which does not fit one 10 min job.
@@ -82,8 +89,8 @@ What it does:
    failed (30 and 32 are the toolkit's own: under 32 chips, too little host memory). It must end by `FH_DEADLINE`.
 4. The run's driver lives on the login node (`fh-run.sh`): the alias may drop, the run still ends by itself.
    `status` and `fetch` work whenever the alias is back. If the login node lost the driver: `submit.sh resume`.
-   The run ends with `run.rc`: `RUN_RC=0` passed, 1 a job failed, 4 no usable node within `--wait-node`,
-   11 submit refused.
+   The run ends with `run.rc`: `RUN_RC=0` passed, 1 a job failed, 11 submit refused (nothing could be queued),
+   143 cancelled.
 
 In the run folder afterwards: `run.log` (driver), `slurm-<job>.out`, `job-<job>.out` (your script's output),
 `job-<job>.rc`, `node-<node>.txt` (node facts and the chip clock as found), `aiclk-<job>.txt` (chip clock every
@@ -129,26 +136,26 @@ not. All 16 nodes are Blackhole galaxies (32 chips). "CI health" is the cluster'
 | bh-glx-120-b04u08, b05u02 | down | - | - | - | no |
 | bh-glx-120-b04u02, b05u08 | allocated to other users | - | - | - | no |
 
-The four candidates are idle and pass every check except the 2 h idle rule: the CI sweep ended 22:30 PST, so
-they may be taken from about 00:30 PST 11-27. Which of them really loads H3 is known only after a device job:
-the run folder's `node-<node>.txt` and `/data/smarton/fasth3/nodes/<node>.txt` hold what each job found.
+The four candidates pass every check and take jobs at once (no idle-time condition since 00:20 PST 11-27).
+Which of them really loads H3 is known only after a device job: the run folder's `node-<node>.txt` and
+`/data/smarton/fasth3/nodes/<node>.txt` hold what each job found (see "What ran" below).
 A drained node is never resumed by us; a keep-off node leaves `FH_KEEP_OFF` only when the data centre has
 repaired it and the cluster's own health check passes again.
 
 ### Fallback nodes in other partitions (read 23:07 PST 2026-11-26)
 
-Since the coordinator's steer of 23:04 PST 11-26 the wrapper does not wait on `bh_wan_machines` alone: `--node auto`
-(the default) tries the four candidates above first, then the fallback nodes below in this order, and takes the
-first that passes every check (2 h idle, plain idle state, health record, memory). So a `bh_wan_machines` node
-wins whenever one qualifies. The list is `FH_FALLBACK` in `remote/fh-lib.sh` ("node:partition"); `bh_sc36_2` and
-its sub-partitions are refused in `remote/fh-submit.sh`.
+`--node auto` (the default) goes through the four candidates above first, then the fallback nodes below in this
+order. It takes the first idle one that passes every check (state, health record, memory); when none is idle
+the job queues on the candidate with the fewest jobs. The list is `FH_FALLBACK` in `remote/fh-lib.sh`
+("node:partition"); `bh_sc36_2` and its sub-partitions are refused in `remote/fh-submit.sh`. At 00:20 PST 11-27
+all six fallback nodes ran other users' jobs with 5-6 h left.
 
 | Node | Partition | Slurm | Health record | Free memory | Last use by others | Use |
 |---|---|---|---|---|---|---|
-| bh-glx-110-a10u02, a10u08, a10u14, a10u20 | `bh_110a_quad9` | idle | last cluster health check 11-07/11-08: 32/32, PASS | 253-295 G (a10u20 not read) | a 6 h job on all four, ended 21:11 PST 11-26 | fallback 1-4, from 23:11 PST |
-| bh-glx-110-a09u08 | `bh_110a_sc16` | idle | CI health 22:30 PST 11-26: 32/32, PASS | 231 G | CI health job, ended 22:30 PST | fallback 5, from 00:30 PST |
-| bh-glx-110-a09u20 | `bh_110a_sc16` | idle | CI health 22:30 PST 11-26: 32/32, PASS | 157 G | a user's job to 22:17 PST, CI health to 22:30 PST | fallback 6, from 00:30 PST |
-| bh-glx-110-a06u08 | `bh_sc36_6` | idle | none (no health log of it) | 229 G | a user's job, ended 17:58 PST 11-26 | fallback 7; the only node usable at 23:08 PST: our build job 239880 started on it at 23:10 PST and the prolog health check passed. As found: 64 cores, 566 G memory (489 G available), 32 chips at 1350 MHz, firmware 19.16.0.0, root disk 98% full (we write to /data). Job 239880 failed after 3.5 min on the process limit below, not on the node; build job 239902 runs on it since 23:27 PST |
+| bh-glx-110-a10u02, a10u08, a10u14, a10u20 | `bh_110a_quad9` | idle | last cluster health check 11-07/11-08: 32/32, PASS | 253-295 G (a10u20 not read) | a 6 h job on all four, ended 21:11 PST 11-26 | fallback 1-4 |
+| bh-glx-110-a09u08 | `bh_110a_sc16` | idle | CI health 22:30 PST 11-26: 32/32, PASS | 231 G | CI health job, ended 22:30 PST | fallback 5 |
+| bh-glx-110-a09u20 | `bh_110a_sc16` | idle | CI health 22:30 PST 11-26: 32/32, PASS | 157 G | a user's job to 22:17 PST, CI health to 22:30 PST | fallback 6 |
+| bh-glx-110-a06u08 | `bh_sc36_6` | idle | none (no health log of it) | 229 G | a user's job, ended 17:58 PST 11-26 | **no: needs a board reset by the cluster's admins** (change #6381). Was fallback 7: our build job 239880 started on it at 23:10 PST and the prolog health check passed. As found: 64 cores, 566 G memory (489 G available), 32 chips at 1350 MHz, firmware 19.16.0.0, root disk 98% full (we write to /data). Job 239880 failed after 3.5 min on the process limit below, not on the node; build job 239902 built the tree (23:27-23:32 PST). Device job 239948 then hung in the weight upload (tensor 1 of 530 done, no second one in 7 min; 16 of the 32 chips had already missed the profiler's sync at start, which blx04 never shows) and was killed by its time limit; in the next job (239960) chip 18 did not start ("Device 18 init: failed to initialize FW! Try resetting the board"). Out of `FH_FALLBACK` since 23:42 PST 11-26 |
 | bh-glx-110-a01u14 | `bh_sc36_6` | idle | none | 210 G | another user's bring-up jobs every few hours (last 22:33 PST) | no |
 
 A fallback node without a fresh health record is checked by the job itself in its first seconds (32 chips,

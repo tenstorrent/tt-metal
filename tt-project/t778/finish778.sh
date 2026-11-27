@@ -48,6 +48,7 @@ set -- ${ROWS#OK }; MS1=${1%%:*}; W1=$(cut -d: -f2 <<<"$1"); V1=$(cut -d: -f3 <<
 MD5=$(grep -oE '^[0-9a-f]{32}  mp4/dense_f158_s0\.mp4' $LOG | tail -1 | cut -d' ' -f1); [ -n "$MD5" ] || fail "no md5 of mp4/dense_f158_s0.mp4 in $LOG"
 BMD5=a38d0b828c08289b1323836d82cedb4c; [ "$MD5" = $BMD5 ] && SAME="equal to blx04's" || SAME="differs from blx04's $BMD5 (another node and build: expected, not checked further)"
 CLK=$(sed -n 's/.*aiclk_as_found=//p' $D/node-$NODE.txt 2>/dev/null | head -1 | sed 's/ *$//'); CLK=${CLK:-not read}
+CLKRUN=$(awk '{print $2}' $D/aiclk-$JOB.txt 2>/dev/null | sort | uniq -c | sort -rn | awk 'NR == 1 {print $2}'); CLK="$CLK MHz before the job, ${CLKRUN:-not read} MHz while it ran"
 MEM=$(awk '/^Mem:/ {print $2 " G total, " $7 " G available"}' $D/node-$NODE.txt 2>/dev/null | head -1)
 ENDUTC=$(sed -n 's/^JOB_RC=0 \([^ ]*\).*/\1/p' $D/job-$JOB.rc 2>/dev/null | head -1); WHEN=$(pst "${ENDUTC:-now}")
 PCT=$(python3 -c "print(f'{(($MS1 + $MS2) / 2 / 1045.5 - 1) * 100:+.1f}')")
@@ -71,7 +72,7 @@ for line in open(p).read().split("\n"):
     if line.startswith("<!-- t778-handover-end"): skip = False; continue
     if skip: continue
     if line.startswith("| 6 s (158 frames) |"): line = row
-    if line.startswith("The four candidates are idle and pass"):
+    if line.startswith("The four candidates pass every check"):
         out += ["<!-- t778-handover-start -->", hand, "", "```", nodes, "```", "", "<!-- t778-handover-end -->"]
     out.append(line)
 open(p + ".new", "w").write("\n".join(out))
@@ -104,19 +105,19 @@ First clip: 10Eros-Max, 6 s (158 frames), 1344x768, 9 steps (8 forwards), seed 0
 - blx04 (broker job 688): 1042 and 1049 ms/step, whole clip 9.66 and 9.70 s
 - clip md5 $MD5: $SAME
 
-Nodes: {node} ran the clip; no other node has run H3 for us yet. The wrapper tries four bh_wan_machines candidates first (bh-glx-120-a07u08, -a07u02, -a06u08, -a09u02: health check passed, 32/32 chips), then fallback nodes in bh_110a_quad9, bh_110a_sc16 and bh_sc36_6 (never bh_sc36_2), and takes the first that has been idle 2 h. Kept off, all in bh_wan_machines: bh-glx-120-a08u02, -b02u02, -b02u08, -b03u02 (tray power faults, the data centre repairs them) and bh-glx-120-a09u08 (too little free host memory). Held for others and refused by the wrapper: bh-glx-120-a06u02 and -a08u08. The rest of the partition is drained, down or in use by others.
+Nodes: {node} ran the clip. The wrapper's other bh_wan_machines candidates (it tries bh-glx-120-a07u08, -a07u02, -a06u08, -a09u02 in this order: health check passed, 32/32 chips) have not run H3 for us yet. After them come fallback nodes in bh_110a_quad9 and bh_110a_sc16 (never bh_sc36_2). Every job is queued at once with plain sbatch: an idle candidate is taken first, otherwise the job waits in Slurm's queue behind the node's current job. Not usable: bh-glx-110-a06u08 (bh_sc36_6), where our first smoke job hung in the weight upload and chip 18 no longer starts. Kept off, all in bh_wan_machines: bh-glx-120-a08u02, -b02u02, -b02u08, -b03u02 (tray power faults, the data centre repairs them) and bh-glx-120-a09u08 (too little free host memory). Held for others and refused by the wrapper: bh-glx-120-a06u02 and -a08u08. The rest of the partition is drained, down or in use by others.
 
 Wrapper: tt-project/exabox/submit.sh, guide and node table in tt-project/exabox/EXABOX.md, every job in tt-project/exabox/JOBS.md. Example:
-tt-project/exabox/submit.sh tt-project/worktrees/t764tip tt-project/exabox/jobs/h3-764.sh --with tt-project/t764/test_t764_drive.py --env T764_FRAMES=158 --env T764_ARMS=dense --wait-node 300 --repeat 6 --purpose "<task and what>"
-It prints the run's name; "submit.sh status <run>" and "submit.sh fetch <run>" work whenever the alias is up.
+tt-project/exabox/submit.sh tt-project/worktrees/t764tip tt-project/exabox/jobs/h3-764.sh --with tt-project/t764/test_t764_drive.py --env T764_FRAMES=158 --env T764_ARMS=dense --repeat 6 --purpose "<task and what>"
+It prints the run's name; "submit.sh status <run>", "submit.sh fetch <run>" and "submit.sh cancel <run>" work whenever the alias is up.
 
 Staged on exabox under /data/smarton/fasth3/: weights (111 G, every sha256 equal to blx04's), the tree t764-sol-10eros-tip at f5a3c0431f34 with its build, the python env, and the converted-weight and kernel caches for 10Eros-Max.
 
 Open problems:
 1. The exabox-login alias runs through your Mac and drops while it sleeps. Runs end by themselves on the cluster; results are fetched when the alias is back.
-2. A node may be taken only after 2 h idle, and the cluster's own health jobs count as use: its sweep of 22:22-22:30 PST kept the bh_wan_machines nodes from us until about 00:30 PST, so the first jobs went to whichever allowed node was free first.
+2. bh-glx-110-a06u08 (bh_sc36_6) needs a board reset by the cluster's admins: our first smoke job (239948) hung there in the weight upload and was killed by its time limit, and chip 18 has not started since (job 239960). Half of its chips had already missed the profiler's sync when that job started, which blx04 and {node} never show. We left the node as found and took it out of our list; we have not told the cluster's admins.
 3. A device job is capped at 10 min, so a new tree or clip length needs several jobs to fill its caches (this clip came from device job $NJOBS of the run). The 10 s clip is not measured yet.
-4. At most 2 FastH3 jobs run on exabox at a time, and only numbers from the same node compare: exabox against blx04 places a node, it is not an A/B.
+4. FastH3 uses at most 2 exabox nodes at a time, and only numbers from the same node compare: exabox against blx04 places a node, it is not an A/B.
 5. The first build job (239880) failed: Slurm carried the login node's limit of 512 processes into the job. Every job now raises its own limits; a job script that sets limits itself should not lower them."""
 res = {
  "status": "done",
@@ -128,7 +129,10 @@ res = {
  "outcome": "kept",
  "no_push": "measurement setup and notes only; nothing lands from this task",
  "cells": {"nodes-table": "tt-project/exabox/EXABOX.md, section Nodes", "weights-staged": "/data/smarton/fasth3/models, 46 files, sha256 equal to blx04's", "build-staged": "/data/smarton/fasth3/trees/t764tip built by the run's build job", "smoke-6s-dense": f"{node} ({part}) job {job}: {rows}", "submit-wrapper": "tt-project/exabox/submit.sh, run end to end as " + run},
- "context_gaps": ["Whether the cluster's own CI health jobs (user ci-provisioner, about 7 min) restart the 2 h idle clock: read strictly (they do); if they need not, it is one line in usable() of tt-project/exabox/remote/fh-submit.sh."],
+ "tried": [{"title": "bh-glx-120-a08u02 (bh_wan_machines), build job 239740", "outcome": "rejected", "result": "the cluster's prolog health check drained it before the job started: tray 4 without power (DIIM-909)"},
+           {"title": "bh-glx-110-a06u08 (bh_sc36_6), device jobs 239948 and 239960", "outcome": "rejected", "result": "weight upload hung after tensor 1 of 530; chip 18 then failed firmware init; needs a board reset (change #6381)"},
+           {"title": f"{node} ({part}), device job {job}", "outcome": "kept", "result": rows}],
+ "context_gaps": [],
  "followups": [],
 }
 json.dump(res, open(sys.argv[1], "w"), indent=1)
