@@ -62,6 +62,9 @@ STEPS = int(os.environ.get("T773_STEPS", "9"))
 PLAN = [m for m in os.environ.get("T773_PLAN", "sol,pre2x,route2x,pool2x,gather2x").split(",") if m]
 ROUNDS = int(os.environ.get("T773_ROUNDS", "2"))
 HELD = int(os.environ.get("T773_HELD", "2"))
+# det units only: modes `dense` (Sol off for the gen) and `hostdelay` (0.6 ms of host busy-wait per attention call,
+# no device work), and PSNR against the first dense gen and the previous gen of the same mode
+EXTRA = os.environ.get("T773_EXTRA") == "1"
 DEADLINE = float(os.environ["T773_DEADLINE"])  # epoch: no gen starts that would run past it
 SEED = int(os.environ.get("T773_SEED", "0"))
 PROMPT = PROMPTS[os.environ.get("T773_PROMPT", "fox")]
@@ -176,6 +179,10 @@ def _install(mesh_device):
                 held = HELD_OUT[id(self)] = ORIG["forward"](self, q, k, v, scale=scale)
                 KEEP.update(id(t) for t in held.values())
             return held
+        if mode == "hostdelay":
+            end = time.perf_counter() + 0.0006
+            while time.perf_counter() < end:
+                pass
         if mode == "pre2x":
             for t in ORIG["forward"](self, q, k, v, scale=scale).values():
                 ttnn.deallocate(t)
@@ -195,10 +202,22 @@ def _install(mesh_device):
                level="INFO")
 
 
+def _psnr(a, b):
+    if b is None or a.shape != b.shape or np.array_equal(a, b):
+        return None
+    mse = float(np.mean((a.astype(np.float32) - b.astype(np.float32)) ** 2))
+    return round(10 * np.log10(255.0**2 / mse), 2)
+
+
 def _gen(pipeline, request, mode):
     ST.update(mode=mode, breakdown=None, counts=Counter())
+    if mode == "dense":
+        os.environ.pop("H3_SOL_ATTN", None)
     t = time.perf_counter()
-    out = pipeline(PROMPT, seed=SEED, **request)
+    try:
+        out = pipeline(PROMPT, seed=SEED, **request)
+    finally:
+        os.environ["H3_SOL_ATTN"] = "1"
     wall = time.perf_counter() - t
     m = re.search(r"first step ([\d.]+)s \| steady ([\d.]+)s over (\d+) steps \((\d+) ms/step\)", ST["breakdown"] or "")
     video = np.ascontiguousarray(out.video)
@@ -220,6 +239,15 @@ def _gen(pipeline, request, mode):
         "md5_audio": hashlib.md5(np.ascontiguousarray(audio).tobytes()).hexdigest(),
         "counts": dict(ST["counts"]),
     }
+    if EXTRA:
+        prev = ST.setdefault("prev", {})
+        if mode != "dense":
+            row["psnr_vs_dense_db"] = _psnr(video, ST.get("dense"))
+        row["psnr_vs_prev_same_mode_db"] = _psnr(video, prev.get(mode))
+        row["same_as_prev_same_mode"] = None if mode not in prev else bool(np.array_equal(video, prev[mode]))
+        prev[mode] = video
+        if mode == "dense":
+            ST.setdefault("dense", video)
     logger.info(f"t773 gen {json.dumps(row)}")
     return row
 

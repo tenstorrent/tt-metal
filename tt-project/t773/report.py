@@ -45,6 +45,16 @@ for frames in (243, 158):
                   f"p90 {sorted(v)[int(0.9 * len(v))]:.2f}")
             row["synced_" + label] = round(statistics.median(v), 3)
     out[str(frames)] = row
+# det-158: dense, sol and hostdelay (0.6 ms of host busy-wait per attention call) gens of one prompt and seed
+f = R / "out_det-158" / "result.json"
+if f.exists():
+    r = json.loads(f.read_text())
+    print(f"det-158: cold gen {r['cold']['wall_s']} s, stopped_before={r.get('stopped_before')}")
+    for g in r["gens"]:
+        print(f"  {g['mode']:9s} ms/step {g['ms_per_step']}  wall {g['wall_s']} s  md5 {g['md5_video'][:8]}  "
+              f"same as previous {g['mode']} gen: {g.get('same_as_prev_same_mode')}  psnr vs it "
+              f"{g.get('psnr_vs_prev_same_mode_db')} dB  psnr vs dense {g.get('psnr_vs_dense_db')} dB  "
+              f"psnr vs cold sol gen {g.get('psnr_vs_first_db')} dB")
 shares = [v["pre2x"]["share_pct"] for v in out.values() if "pre2x" in v]
 gate = {"shares_pct": shares, "go_on": bool(shares) and max(shares) >= 2.0, "detail": out}
 print("gate:", json.dumps({k: gate[k] for k in ("shares_pct", "go_on")}))
