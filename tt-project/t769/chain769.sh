@@ -24,9 +24,10 @@ marker() {
   case $2 in sweep) echo $R/sweep_$1/sweep_$3.complete;; arm) echo $R/out_${3}_f$4/complete_$5;;
     diag) echo $R/out_${3}_f${4}_diag/complete;; esac
 }
-progress() {
-  case $2 in sweep) cat $R/sweep_$1/sweep_$3.jsonl 2>/dev/null | wc -l;; arm) ls $R/out_${3}_f$4/gen_*.json 2>/dev/null | wc -l;;
-    diag) ls $R/out_${3}_f${4}_diag/diag.json 2>/dev/null | wc -l;; esac
+progress() {  # a missing file or folder counts 0 (and must not trip pipefail)
+  case $2 in sweep) { cat $R/sweep_$1/sweep_$3.jsonl 2>/dev/null || true; } | wc -l;;
+    arm) { ls $R/out_${3}_f$4/gen_*.json 2>/dev/null || true; } | wc -l;;
+    diag) { ls $R/out_${3}_f${4}_diag/diag.json 2>/dev/null || true; } | wc -l;; esac
 }
 while read -r key args; do
   case "$key" in ''|\#*) continue;; esac
