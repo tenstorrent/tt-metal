@@ -2,24 +2,29 @@
 # fh-submit.sh (exabox login node): the only way FastH3 takes an exabox node. One self-ending sbatch job on one
 # whole node, queued at once with plain sbatch: Slurm decides when it starts. There is no idle-time condition
 # (user msg #1027: "don't ever wait. queue tests right away"). The rules re-checked right before the submit:
-#   - our queued and running jobs use at most FH_MAX_JOBS (2) different nodes, counted for the whole account:
-#     a third node is never asked for; a further job queues on one of the two already in use
+#   - our queued and running jobs use at most FH_MAX_JOBS (4) different nodes, counted for the whole account:
+#     a fifth node is never asked for; a further job queues on one already in use. The third and fourth are
+#     the staged nodes (FH_STAGED), each only once cleared ($F/nodes/<node>.ok, written after its stage job, a
+#     job named stage*, ended rc 0); a spare or another partition's node is taken only as our first or second
+#   - "auto" sends a job to whichever of these nodes is free: an idle node first, else the one with the fewest
+#     jobs on it. One job runs on one node (both arms of an A/B go in one batched job), and a repeat after exit
+#     75 goes back to the node its run started on (FH_STICK) while that node takes jobs
 #   - the node is in its partition (bh_wan_machines, or the one FH_FALLBACK names for it; never a bh_sc36_2
 #     node) and takes jobs: not drained, down, reserved, in maintenance or failing. A node that runs another
 #     user's job is fine: our job waits in Slurm's queue behind it (no qos or priority option: we never
-#     preempt). An idle node is picked first, then the node with the fewest jobs on it.
+#     preempt).
 #   - a device job gets at most 10 min, a build job (no device use) at most 45 min; never 20 min
 #   - the cluster's last fabric health check of the node (ci-provisioner's fabric-health-<node> job) passed
 #     and its log shows 32 chips on the bus and 32 bound; the node is not on the keep-off list (FH_KEEP_OFF)
-#     and not held for others (FH_HELD); an idle node has FH_MIN_FREE_G of free host memory; no job of ours
-#     found it unfit (under 32 chips, too little memory: $F/nodes/<node>.bad) in the last 12 h
+#     and not held for others (FH_HELD); no job of ours found it unfit (under 32 chips, too little memory:
+#     $F/nodes/<node>.bad) in the last 12 h; an idle node no job of ours has run on has FH_MIN_FREE_G free
 # A node that fails the cluster's own prolog health check is drained by the cluster when our job starts on it
 # (job 239740 on bh-glx-120-a08u02, 2026-11-27) and the job goes back to pending: the run's driver (fh-run.sh)
 # then cancels our job and writes the node to $F/bad-nodes.log. Only the cluster's admins resume such a node.
 # usage: fh-submit.sh --mode build|device --dir <job dir> --trees A[,B] [--node N|auto] [--time MIN] [--name S]
 #                     [--part P] [--prewarm] [--purpose "text"]
 #        fh-submit.sh --check --mode device [--node N,N|auto]     read-only: which candidates take a job now
-# prints "job=<id> node=<node>" as soon as the job is queued; exit 3 = our jobs already use 2 other nodes,
+# prints "job=<id> node=<node>" as soon as the job is queued; exit 3 = our jobs already use 4 other nodes,
 # 4 = no usable node, 5 = bad call, 2 = sbatch failed. Every submit, cancel and end is a line in $F/alloc.log.
 set -o pipefail
 . "$(dirname "$(readlink -f "$0")")/fh-lib.sh"
@@ -38,10 +43,19 @@ case $NAME in *[!A-Za-z0-9._-]*) echo "[fh-submit] bad --name"; exit 5;; esac
 avail=$(df --output=avail -BG /data | tail -1 | tr -dc 0-9); [ "${avail:-0}" -ge 300 ] || { echo "[fh-submit] /data has only ${avail}G free"; exit 4; }
 
 usable() {  # prints the reason a node cannot take our job; empty = usable (idle, or busy: the job queues)
-  local n=$1 info state ours fhc k bus free bad part
+  local n=$1 info state ours fhc k bus free bad part prev=
   part=$(fh_part $n $PART)
   for k in $FH_KEEP_OFF; do [ "${k%%:*}" != "$n" ] || { echo "on the keep-off list (${k#*:}, until the data centre repairs it)"; return; }; done
   for k in $FH_HELD; do [ "${k%%:*}" != "$n" ] || { k=${k#*:}; echo "held for others (${k//_/ })"; return; }; done
+  for k in $FH_STAGED; do  # the third and fourth node: one at a time, each cleared by its stage job
+    if [ "$k" = "$n" ]; then
+      [ ! -e $F/nodes/$n.ok ] || break
+      [ -z "$prev" ] || { echo "staged: not before $prev is cleared"; return; }
+      case $NAME in stage*) ;; *) echo "staged: not cleared yet (no $F/nodes/$n.ok: its stage job has not ended rc 0)"; return;; esac
+      break
+    fi
+    [ -e $F/nodes/$k.ok ] || prev=$k
+  done
   info=$(fh_slurm scontrol show node -o "$n") || true
   [ -n "$info" ] || { echo "unknown to Slurm"; return; }
   state=$(grep -oP 'State=\K\S+' <<<"$info")
@@ -57,8 +71,10 @@ usable() {  # prints the reason a node cannot take our job; empty = usable (idle
   case $NAME in repair*) bad=;; esac  # a repair job of ours (jobs/repair-node.sh) may run on a node we found unfit
   [ -z "$bad" ] || { echo "our own job found it unfit in the last 12 h ($(tail -1 $bad))"; return; }
   [ "$state" = IDLE ] || return 0  # free memory is judged on an idle node only (a busy one shows its job's use)
-  ours=$(fh_slurm sacct -a -N "$n" -S now-2hours -X -n -P -o JobID,User | awk -F'|' -v u="$USER" '$2 == u' | head -1)
-  free=$(grep -oP 'FreeMem=\K[0-9]+' <<<"$info")  # MB, page cache counts as used: not judged right after our own job
+  # FreeMem (MB) counts page cache as used, so it is judged only on a node no job of ours has run on (and not for
+  # a stage job): every job checks MemAvailable itself at its start (fh-job.sbatch: exit 32, next candidate)
+  ours=$(ls $F/nodes/$n.txt 2>/dev/null); case $NAME in stage*) ours=stage;; esac
+  free=$(grep -oP 'FreeMem=\K[0-9]+' <<<"$info")
   [ -n "$ours" ] || [ -z "$free" ] || [ "$free" -ge $((FH_MIN_FREE_G * 1024)) ] || { echo "only $((free / 1024)) G of free host memory (need $FH_MIN_FREE_G G)"; return; }
 }
 # the queue as Slurm shows it now: "id|user|state|nodes|requested node"
@@ -83,13 +99,15 @@ SQ=$(fh_slurm squeue -h -a -o '%i|%u|%T|%N|%n'); mine=$(our_nodes); nmine=$(wc -
 cands=$(for n in ${NODE//,/ }; do [ "$n" = auto ] && fh_cands || echo $n; done | tr " " "\n" | awk '!s[$0]++')
 pick=; pickd=; third=0
 for n in $cands; do
-  if [ "$nmine" -ge $FH_MAX_JOBS ]; then case " $mine " in *" $n "*) ;; *) third=1; continue;; esac; fi
+  case " $mine " in *" $n "*) ;; *)  # a node our jobs do not use yet: within the limit, and a spare or fallback only as node 1 or 2
+    [ "$nmine" -lt $FH_MAX_JOBS ] || { third=1; continue; }
+    fh_main $n || [ "$nmine" -lt 2 ] || { third=1; continue; };; esac
   why=$(usable $n); [ -z "$why" ] || { echo "[fh-submit] $n: $why"; continue; }
   d=$(depth $n); if [ -z "$pick" ] || [ "$d" -lt "$pickd" ]; then pick=$n; pickd=$d; fi
-  [ "$d" != 0 ] || break
+  [ "$d" != 0 ] && [ "$n" != "${FH_STICK:-}" ] || break  # idle, or the node this run started on: take it
 done
 if [ -z "$pick" ]; then
-  [ $third = 0 ] || { echo "[fh-submit] refused: our jobs already use $nmine nodes ($mine; limit $FH_MAX_JOBS) and none of them is asked for or usable"; exit 3; }
+  [ $third = 0 ] || { echo "[fh-submit] refused: our jobs already use $nmine nodes ($mine; limit $FH_MAX_JOBS, a spare or fallback node only as the first or second) and none of them is asked for or usable"; exit 3; }
   echo "[fh-submit] no usable node now"; exit 4
 fi
 [ "$pickd" = 0 ] || echo "[fh-submit] $pick is busy: the job queues behind $pickd job(s)"

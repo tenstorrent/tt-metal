@@ -114,7 +114,7 @@ while :; do
   if [ $rc != 0 ] && bad_node "$jrc"; then bn=$n; n=; NODE=$(tr , '\n' <<<"$NODE" | grep -vx "${bn:-none}" | paste -sd,); i=$((i + 1)); continue; fi
   if [ $rc = 11 ] && lost_race; then i=$((i + 1)); continue; fi
   [ $rc != 0 ] && [ "$jrc" = 75 ] && [ $reps -lt "$REPEAT" ] || break
-  case $n in bh-*) NODE="$n,$NODE";; esac
+  case $n in bh-*) NODE="$n,$NODE"; export FH_STICK=$n;; esac  # the repeat stays on this run's node (fh-submit.sh)
   i=$((i + 1)); reps=$((reps + 1)); say "the job script ran out of time with its progress kept (exit 75): running it again ($reps of $REPEAT)"
 done
 exit $rc
