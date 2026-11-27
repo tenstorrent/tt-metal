@@ -19,6 +19,7 @@ from models.tt_dit.models.transformers.minimax_h3.agmm_config import AgmmMode
 SDPA_FLAG = "MINIMAX_H3_SDPA_MM_FIDELITY"
 FF_UP_FLAG = "MINIMAX_H3_FF_UP_MM_FIDELITY"
 QKV_FLAG = "MINIMAX_H3_QKV_MM_FIDELITY"
+EDGE_FLAG = "MINIMAX_H3_MM_HIFI2_EDGE_BLOCKS"
 AGMM_MODE_FLAG = "MINIMAX_H3_AGMM_MODE"
 
 LOFI, HIFI2 = ttnn.MathFidelity.LoFi, ttnn.MathFidelity.HiFi2
@@ -43,14 +44,16 @@ def _stub(monkeypatch, module, *names, grid=(11, 10)):
     )
 
 
-def _block(monkeypatch, *, adaln_curve: bool = False, grid=(11, 10), sizes=TINY, ffn_dim: int = 16):
+def _block(monkeypatch, *, adaln_curve: bool = False, grid=(11, 10), sizes=TINY, ffn_dim: int = 16, **kwargs):
     """A block for a pruned (`adaln_curve`) or a full checkpoint, and the kwargs it gave its attention and its
     feed-forward."""
     attn, ff = {}, {}
     mesh = _stub(monkeypatch, tb, "DistributedRMSNorm", "ColParallelLinear", grid=grid)
     monkeypatch.setattr(tb, "MiniMaxH3Attention", lambda **kwargs: attn.update(kwargs))
     monkeypatch.setattr(tb, "ParallelFeedForward", lambda *args, **kwargs: ff.update(kwargs))
-    block = tb.MiniMaxH3TransformerBlock(**sizes, ffn_dim=ffn_dim, time_embed_dim=8, adaln_curve=adaln_curve, **mesh)
+    block = tb.MiniMaxH3TransformerBlock(
+        **sizes, ffn_dim=ffn_dim, time_embed_dim=8, adaln_curve=adaln_curve, **mesh, **kwargs
+    )
     return block, attn, ff
 
 
@@ -132,3 +135,23 @@ def test_ff_up_and_qkv_flags(monkeypatch, value, expected, mode):
     )
     assert kwargs["compute_kernel_config"].math_fidelity == expected
     assert attention.mm_compute_kernel_config.math_fidelity == HIFI2
+
+
+def test_hifi2_edge_blocks(monkeypatch, expect_error):
+    """MINIMAX_H3_MM_HIFI2_EDGE_BLOCKS names the blocks at each end of the stack that keep HiFi2, and such a block
+    and its attention ignore both LoFi flags."""
+    monkeypatch.delenv(EDGE_FLAG, raising=False)
+    assert tb.hifi2_edge_blocks(50) == set()
+    monkeypatch.setenv(EDGE_FLAG, "2,3")
+    assert tb.hifi2_edge_blocks(50) == {0, 1, 47, 48, 49}
+    monkeypatch.setenv(EDGE_FLAG, "2")
+    with expect_error(ValueError, EDGE_FLAG):
+        tb.hifi2_edge_blocks(50)
+    for flag in (FF_UP_FLAG, QKV_FLAG):
+        monkeypatch.setenv(flag, "lofi")
+    for keep_hifi2, expected in ((True, HIFI2), (False, LOFI)):
+        _, attn, ff = _block(monkeypatch, keep_hifi2=keep_hifi2)
+        assert attn["keep_hifi2"] == keep_hifi2
+        assert ff["ff1_compute_kernel_config"].math_fidelity == expected
+        attention = _attention(monkeypatch, keep_hifi2=keep_hifi2)
+        assert attention.qkv_compute_kernel_config.math_fidelity == expected

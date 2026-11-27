@@ -126,10 +126,12 @@ class MiniMaxH3Attention(Module):
         norm_row_capacity: int | None = None,
         agmm_mode: AgmmMode | str | None = None,
         sdpa_matmul_fidelity: ttnn.MathFidelity | None = None,
+        keep_hifi2: bool = False,
     ) -> None:
         """`dynamic_length` freezes every length-keyed choice at construction (one program per op for every
         length); `norm_row_capacity` (per-device rows) sizes the fused QK norms' program on that path, and
-        `agmm_mode` picks the all-gather matmul pins (`resolve_agmm_mode`)."""
+        `agmm_mode` picks the all-gather matmul pins (`resolve_agmm_mode`). `keep_hifi2` holds the to_qkv matmul at
+        HiFi2 whatever MINIMAX_H3_QKV_MM_FIDELITY says."""
         super().__init__()
 
         self.kv_gather_capacity = kv_gather_capacity
@@ -232,9 +234,10 @@ class MiniMaxH3Attention(Module):
             packer_l1_acc=True,
         )
         # The to_qkv matmul's own config, so MINIMAX_H3_QKV_MM_FIDELITY can lower its fidelity alone.
+        hifi2 = ttnn.MathFidelity.HiFi2
         self.qkv_compute_kernel_config = ttnn.init_device_compute_kernel_config(
             mesh_device.arch(),
-            math_fidelity=math_fidelity_from_env("MINIMAX_H3_QKV_MM_FIDELITY", ttnn.MathFidelity.HiFi2),
+            math_fidelity=hifi2 if keep_hifi2 else math_fidelity_from_env("MINIMAX_H3_QKV_MM_FIDELITY", hifi2),
             math_approx_mode=True,
             fp32_dest_acc_en=True,
             packer_l1_acc=True,
