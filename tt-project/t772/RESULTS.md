@@ -161,11 +161,45 @@ difference in the first table is that stage, not Sol. Counting the steps only: 6
 First gen after a change of Sol request, kernels already compiled (kind cold): 5.90, 6.73 s (t2v) and 6.83, 7.09 s
 (fl2v) at 6 s; 12.11 and 12.76 s at 10 s. Dense first gens after model load: 26-30 s (t2v), 12-18 s (fl2v) at 6 s.
 
-## Verdict per model (05:20 PST 11-27): Sol stays off by default everywhere
+## LightX2V `d2` on 5 seeds, 6 s, as of 05:40 PST 11-27 (run 3074, blx04 job 813)
+`d2`: 2 dense steps + 2 sparse steps, first 2 blocks dense, sinks on, tau 1.0 (`H3_SOL_ATTN=1` alone on the landing
+branch since 2de4abecc017). Dense rows: jobs 808 and earlier, same seeds and prompts.
+
+| cell | arm | task | n | ms/step dense | ms/sparse step | x step | e2e s | x e2e | PSNR dB | audio cos |
+|---|---|---|---|---|---|---|---|---|---|---|
+| lightx2v_f158 | d2 | t2v | 5 | 1190.8 | 840.3 | 1.417 | 5.358 | 1.154 | 30.02 {29.85, 29.23, 29.88, 30.76, 30.4} | 0.9639 {0.9546, 0.9794, 0.9645, 0.9549, 0.966} |
+| lightx2v_f158 | d2 | fl2v | 5 | 1302.2 | 1057.0 | 1.232 | 6.374 | 1.086 | 32.57 {32.81, 32.64, 32.42, 32.13, 32.85} | 0.9664 {0.9083, 0.9866, 0.9728, 0.9832, 0.9811} |
+
+Both first-pass marks hold on both tasks (PSNR >= 23 dB, audio >= 0.88); every seed's audio is above 0.90.
+Frame by frame (tt-project/t772/frames772.py, log runs/3074/frd2.log): the lowest single frame is 27.99 dB on t2v
+(seed 2, last frame) and 27.15 dB on fl2v (seed 2, frame 98); 5th percentile per clip 28.4-29.9 dB (t2v) and
+29.6-31.3 dB (fl2v). Sheets `out/stills/lightx2v_f158_d2_{t2v,fl2v}_frames.png` (per seed dense over d2: worst frame
+and 4 evenly spaced, quarter size): same scene, pose, light and breath cloud in every pair, no visible loss at that
+size. Not done: a look at full size, and VBench (running: `vb158c` dense + hf, `vb158d` d2; verdict files
+`/home/smarton/fasth3/data/t772/vb/vbench_lightx2v_f158.{hf,d2}.txt`).
+
+Where the clip time goes (medians of 5 timed clips, s):
+
+| task | arm | to step 1 | steps 2-4 | after denoise | sum | clip |
+|---|---|---|---|---|---|---|
+| t2v | dense | 1.518 | 1.191, 1.191, 1.191 | 1.083 | 6.174 | 6.185 |
+| t2v | d2 | 1.531 | 1.190, 0.842, 0.840 | 0.964 | 5.367 | 5.358 |
+| fl2v | dense | 2.051 | 1.304, 1.301, 1.303 | 0.960 | 6.918 | 6.925 |
+| fl2v | d2 | 2.034 | 1.304, 1.059, 1.054 | 0.925 | 6.377 | 6.374 |
+
+Sol's own saving is the two sparse steps: 0.70 s (t2v) and 0.49 s (fl2v). The rest of the clip difference (0.12 s and
+0.06 s) is the after-denoise and to-step-1 stages moving between jobs, not Sol. Steps only: 6.19 -> 5.49 s (1.13x)
+and 6.93 -> 6.43 s (1.08x). Denoise alone (4 steps): 1.17x and 1.10x, against the 1.3x target. The sinks cost fl2v
+about 105 ms per sparse step against `hf` (1057 vs 951 ms): its prefix holds the two condition frames.
+First gen in job 813 (model load, kernels cached): 32.56 s (t2v), then 13.56 s (fl2v).
+10 s: `d2` at 243 frames with the #794 fix is queued (chain `c6x772`, line lx10d2, rows `c6.results`).
+
+## Verdict per model (05:40 PST 11-27): Sol stays off by default; LightX2V `d2` is the one candidate
 Marks: mean PSNR >= 23 dB and mean audio cosine >= 0.88 against dense, both tasks, then VBench and the look.
-- LightX2V (4 forwards): `hf` passes video at 6 s and 10 s on 5 seeds (30-32 dB) and the audio mark only on t2v at
-  6 s; fl2v 6 s 0.873, t2v 10 s 0.879, fl2v 10 s 0.857. Not passed: stays dense. `d2` (2 dense steps with sinks) on 5
-  seeds is queued (chain line lx5d2); VBench for dense and `hf` at 6 s is running (vbench_lightx2v_f158.hf.txt).
+- LightX2V (4 forwards): `d2` passes both marks at 6 s on 5 seeds on both tasks (30.0 / 32.6 dB, audio 0.964 /
+  0.966) and the quarter-size look; it gives 1.13x (t2v) and 1.08x (fl2v) on the 6 s clip. Still open before a
+  default-on: VBench at 6 s, `d2` at 10 s with the #794 fix, and the serving cost below. `hf` (no sinks) is faster
+  but fails audio (fl2v 6 s 0.873, t2v 10 s 0.879, fl2v 10 s 0.857). Until the open items pass it stays dense.
 - HyperFlow (8 forwards): no arm passes at 6 s on 2 seeds (best d2 fl2v 21.5 dB / 0.878). Stays dense.
 - 10Eros-Max (8 and 4 forwards): no arm passes at 6 s on 2 seeds (best eros4 d1 20.2 dB / 0.90). Stays dense.
   Measured on beta7 (10Eros_Max_h3_8stepTURBO_beta7_fix1.safetensors); the v1.0 row (d1 and dense) comes from the
