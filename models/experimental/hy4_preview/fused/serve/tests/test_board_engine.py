@@ -53,7 +53,7 @@ from models.experimental.hy4_preview.fused.kv_store import device as kv_device
 from models.experimental.hy4_preview.fused.kv_store import frames as fr
 from models.experimental.hy4_preview.fused.kv_store.manager import KvStore
 from models.experimental.hy4_preview.fused.model.prefill_decode_model import TRACE_REGION, PrefillDecodeModel
-from models.experimental.hy4_preview.fused.model.program import ROWS, is_mock
+from models.experimental.hy4_preview.fused.model.program import ROWS, is_mock, worker_l1_size
 from models.experimental.hy4_preview.fused.model.tests import test_decode_model as TD
 from models.experimental.hy4_preview.fused.projections import prepare as PP
 from models.experimental.hy4_preview.fused.serve.board_engine import BoardEngine
@@ -62,7 +62,8 @@ from models.experimental.hy4_preview.fused.serve.scheduler import Request, Sched
 from models.experimental.hy4_preview.tt import prefill_bridge as pb
 
 MAX_SEQ = int(os.environ.get("HY4_BE_MAX_SEQ", "32768"))
-POOL = int(os.environ.get("HY4_BE_POOL", "16"))
+POOL = os.environ.get("HY4_BE_POOL", "16")
+POOL = POOL if POOL == "auto" else int(POOL)  # ("auto": what the DRAM has, the server's; stage soak only)
 STAGES = os.environ.get("HY4_BE_STAGES", "conv,sched").split(",")
 SHARED = [int(v) for v in os.environ.get("HY4_PDM_SHARED", "").split(",") if v]
 STEPS = int(os.environ.get("HY4_BE_STEPS", "6"))
@@ -77,7 +78,18 @@ REF = 4  # pool frames the store does not manage: the references'
 
 galaxy = pytest.mark.parametrize(
     "device_params, mesh_device",
-    [(dict(pb.device_params(), trace_region_size=int(os.environ.get("HY4_BE_TRACE_MB", TRACE_REGION >> 20)) << 20), TD.MESH)],
+    [
+        (
+            dict(
+                pb.device_params(),
+                trace_region_size=int(os.environ.get("HY4_BE_TRACE_MB", TRACE_REGION >> 20)) << 20,
+                # (HY4_RING_EXTRA=16384: the longer kernel config ring; the default ring unless set, as
+                # PrefillDecodeModel.open)
+                worker_l1_size=worker_l1_size(int(os.environ.get("HY4_RING_EXTRA", "0"))),
+            ),
+            TD.MESH,
+        )
+    ],
     indirect=True,
     ids=["8x4"],
 )
@@ -646,9 +658,7 @@ def blocks(model, label):
             f"{stats['decode_passes']} decode passes ({stats['rows_served']} rows), {sum(result['passes'])} request-passes: "
             f"{tokens / max(1, sum(result['passes'])):.3f} tokens a pass and request; blocks by rows "
             f"{stats['blocks_by_rows']}, by drafts:accepted {stats['blocks_drafts_accepted']}; table writes "
-            f"{stats['table_writes']}, the fill's table {getattr(model.dm, 'fill_writes', 0)} writes "
-            f"({1e3 * getattr(model.dm, 'fill_s', 0.0) / max(1, getattr(model.dm, 'fill_writes', 0)):.2f} ms each); "
-            f"operations {result['calls']}; {result['seconds']:.0f} s"
+            f"{stats['table_writes']}; operations {result['calls']}; {result['seconds']:.0f} s"
         )
     a, b = runs["plain"]["out"], runs["blocks"]["out"]
     differ = [i for i, (x, y) in enumerate(zip(a, b)) if x != y]
@@ -659,6 +669,127 @@ def blocks(model, label):
     )
     assert not differ, differ
     assert is_mock() or runs["blocks"]["stats"]["draft_rows"] > 0
+
+
+# ------------------------------------------------------------------------------------------------------------ soak
+class Traced(Timed):
+    """The operation the device is in (or was in last), for the line that says where a run stopped."""
+
+    now = ("none", "", 0.0)
+
+    def _op(self, name, what):
+        self.now = (name, what, time.time())
+
+    def copy_in(self, pairs):
+        self._op("copy_in", f"{len(pairs)} frames")
+        super().copy_in(pairs)
+
+    def copy_out(self, pairs):
+        self._op("copy_out", f"{len(pairs)} frames")
+        super().copy_out(pairs)
+
+    def copy_pool(self, pairs):
+        self._op("copy_pool", f"{len(pairs)} frames")
+        super().copy_pool(pairs)
+
+    def prefill_pass(self, start, end, ids):
+        self._op("prefill_pass", f"positions [{start}, {end}) of a {len(ids)}-token prompt")
+        super().prefill_pass(start, end, ids)
+
+    def write_tables(self, tables):
+        self._op("write_tables", "")
+        super().write_tables(tables)
+
+    def decode_pass(self, steps):
+        self._op("decode_pass", f"{len(steps)} rows")
+        return super().decode_pass(steps)
+
+    def decode_blocks(self, blocks):
+        self._op("decode_blocks", f"blocks of {[len(b.rows) for b in blocks]} rows")
+        return super().decode_blocks(blocks)
+
+
+def soak(model, label):
+    """The serving loop without HTTP, as long as it takes to run HY4_SOAK_PASSES prefill passes (800): the Scheduler
+    in this thread on the real engine (ratio 1 prefill : HY4_SOAK_K decode passes, blocks up to HY4_SOAK_BLOCK_MAX,
+    rule short), HY4_SOAK_USERS (8) users each sending one request after the other: a NEW prompt of random tokens
+    each time (lengths in turn from HY4_SOAK_LENGTHS: every pass but a prompt's last fills its 4,096 positions),
+    HY4_SOAK_TOKENS output tokens. A line every HY4_SOAK_EVERY (50) prefill passes with the loop's counters and the
+    operation the device is in: the log says where a run stopped. Run with TT_METAL_OPERATION_TIMEOUT_SECONDS=30."""
+    passes = int(os.environ.get("HY4_SOAK_PASSES", "800"))
+    users = int(os.environ.get("HY4_SOAK_USERS", "8"))
+    every = int(os.environ.get("HY4_SOAK_EVERY", "50"))
+    lengths = [int(v) for v in os.environ.get("HY4_SOAK_LENGTHS", "94000,30000,160000,12000,60000,220000,45000,110000").split(",")]
+    tokens = [int(v) for v in os.environ.get("HY4_SOAK_TOKENS", "64,160,400,96,32,240").split(",")]
+    eng = Traced(model)
+    cfg = ServeConfig.load(
+        policy="ratio", policy_k=int(os.environ.get("HY4_SOAK_K", "4")), queue="fifo",
+        block_max=int(os.environ.get("HY4_SOAK_BLOCK_MAX", "4")), block_rule="short",
+    )  # fmt: skip
+    sched = Scheduler(cfg, eng)
+    client = Client(sched)
+    vocab = model.dm.vocab
+    longest = min(sched.max_context, eng.bench_frames * FRAME) - max(tokens) - 8
+    lengths = [min(n, longest) for n in lengths]
+    stop, answers, lock = threading.Event(), [], threading.Lock()
+    t0 = time.perf_counter()
+
+    def line(what):
+        s = sched.stats()
+        name, arg, at = eng.now
+        logger.info(
+            f"HY4_BE {label} soak {what}: {time.perf_counter() - t0:.0f} s; prefill passes {s['prefill_passes']} of {passes}, "
+            f"decode passes {s['decode_passes']} ({s['rows_served']} rows, {s['tokens']} tokens of done requests), requests "
+            f"done {s['done']} of {s['submitted']}, table writes {s['table_writes']}, evictions {s['store']['evictions']}, "
+            f"blocks by rows {s['blocks_by_rows']}; the device's operation: {name} ({arg}), started {time.time() - at:.1f} s ago; "
+            f"loop fatal: {None if sched.fatal is None else sched.fatal[-300:]}"
+        )
+
+    def user(u):
+        rng = np.random.default_rng(100 + u)
+        k = 0
+        while not stop.is_set() and sched.fatal is None and sched.stats()["prefill_passes"] < passes:
+            n, m = lengths[(u + k) % len(lengths)], tokens[(u + 3 * k) % len(tokens)]
+            req = client.send(rng.integers(0, vocab, n).astype(np.int32), m, ignore_eos=True)
+            (answer,) = client.wait(req, timeout=7200)
+            with lock:
+                answers.append((u, n, m, req.generated, answer))
+            k += 1
+
+    def report():
+        seen = 0
+        while not stop.wait(1.0):
+            now = sched.stats()["prefill_passes"]
+            if now // every > seen // every or sched.fatal is not None:
+                line("at")
+                if sched.fatal is not None:
+                    return
+            seen = now
+
+    def end():
+        for t in threads:
+            t.join()
+        stop.set()
+        sched.request_stop()
+
+    threads = [threading.Thread(target=user, args=(u,), name=f"user{u}", daemon=True) for u in range(users)]
+    for t in threads + [threading.Thread(target=report, name="report", daemon=True), threading.Thread(target=end, name="end", daemon=True)]:
+        t.start()
+    line("start")
+    sched.run_here()
+    stop.set()
+    line("END")
+    bad = [a for a in answers if a[4] != "length" or a[3] != a[2]]
+    logger.info(
+        f"HY4_BE {label} soak: {len(answers)} requests answered, {len(bad)} not with their tokens {bad[:4]}; operations "
+        f"{eng.summary()}; passes of the stack {model.passes} ({1e3 * model.prefill_s / max(1, model.passes):.0f} ms each, the "
+        f"restore {1e3 * model.restore_s / max(1, model.passes):.2f} ms)"
+    )
+    assert sched.fatal is None, sched.fatal
+    assert not bad and sched.stats()["prefill_passes"] >= passes, (bad[:4], sched.stats()["prefill_passes"])
+    sched.store.check()
+    status = {} if is_mock() else model.status()
+    assert not status, status
 
 
 @galaxy
@@ -675,12 +806,15 @@ def test_board_engine(mesh_device):
         mesh,
         layers=n,
         max_positions=MAX_SEQ,
-        keep_logits=True,
+        # (HY4_BE_KEEP_LOGITS=0 HY4_BE_CHECK_EVERY=512: as the server builds the model; stage soak)
+        keep_logits=os.environ.get("HY4_BE_KEEP_LOGITS", "1") != "0",
+        check_every=int(os.environ.get("HY4_BE_CHECK_EVERY", "64")),
         mlp_split=SPLIT,
         stores=mock_bench(mesh, n) if is_mock() else None,
         shared_layers=() if is_mock() else SHARED,
         pool_frames=POOL,
         draft_steps=DRAFT,
+        shard_tables=os.environ.get("HY4_BE_SHARD_TABLES", "0") == "1",  # (the two token tables sharded by token id)
     )
     logger.info(f"HY4_BE {label}: built in {time.perf_counter() - t0:.0f} s; DRAM a chip {pb.dram(mesh)}")
     try:
@@ -694,5 +828,7 @@ def test_board_engine(mesh_device):
             scheduled(model, label)
         if "blocks" in STAGES:
             blocks(model, label)
+        if "soak" in STAGES:
+            soak(model, label)
     finally:
         model.close()
