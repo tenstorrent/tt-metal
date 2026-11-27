@@ -33,6 +33,8 @@ for line in alloc.splitlines():
         j.update(end=parts[0], rc=kv.get("rc"))
     elif parts[1] == "cancel":
         j.update(note="cancelled by us: " + kv.get("reason", "").replace("_", " "))
+    elif parts[1] == "move":  # a pending job re-pointed to another of our nodes (scontrol update ReqNodeList)
+        j.update(node=kv.get("to", j.get("node")), note="moved from %s while pending, by %s" % (kv.get("from", "?"), kv.get("by", "?")))
 for line in sacct.splitlines():
     f = line.split("|")
     if len(f) < 8 or not f[1].startswith("smarton-fasth3"):

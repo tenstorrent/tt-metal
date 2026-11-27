@@ -39,8 +39,11 @@ at the same position in the job or alternate the arms. Rows and clips:
 <!-- t800-run2 -->**Build by copy and the kernel cache per build key (run `t800-share-1127T114049`, new tree t800a):**
 the build by copy worked (48 s on the login node, no build job). Job 240620 on bh-glx-120-a07u02 compiled the
 kernels into the new cache `jit/key-bb82109aee38.bh-glx-120-a07u02` (0 M -> 2459 M) and exited 75 after 538 s,
-as planned. RUN2-VERDICT: its repeat, job 240666, had not ended at 04:45 PST; until this line says it passed,
-do not rely on `FH_SHARE_KERNELS`.
+as planned. **Passed:** its repeat, job 240666 (04:41-04:46 PST), started with that cache (2459 M) and ended
+rc 0 after 294 s: load 26.1 s (4 HIT / 0 MISS), first generation 201.3 s (it compiled what job 240620 had not
+reached), 2 cells at 10.575 s / 1158 ms and 10.628 s / 1164 ms per step, seed 0 clip md5
+a38d0b828c08289b1323836d82cedb4c (the reference). Both options stay opt-in until a second tree has reused such
+a cache.
 <!-- t800-batch-end -->
 
 ### What is warm

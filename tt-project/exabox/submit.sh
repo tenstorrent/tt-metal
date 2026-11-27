@@ -24,6 +24,8 @@
 #   submit.sh resume <run>      start the run's driver again after the login node lost it (adopts its jobs)
 #   submit.sh nodes [N,N]       read-only: which of our candidate nodes take a job now (idle or busy), and why not
 #   submit.sh jobs              rewrite tt-project/exabox/JOBS.md from the cluster's records and commit it
+#   submit.sh move [--dry] [--by WHO] <jobid>...   re-point pending jobs of ours to a cleared node of ours with a
+#       shorter line (remote/fh-move.sh has the rules); the job id stays; each move is a line in JOBS.md
 # Limits it enforces (fh-submit.sh on the login node, right before sbatch): our jobs use at most 4 nodes at a time;
 # never a keep-off, held, drained, down or reserved node, one under 32/32 chips or a bh_sc36_2 node; no qos or
 # priority option (we never preempt); device job <= 10 min, build job <= 45 min, never 20.
@@ -73,7 +75,11 @@ case ${1:-} in
     $SSH "cd $F/runs/$2 || exit 1; p=\$(cat driver.pid 2>/dev/null); if [ -n \"\$p\" ] && grep -q fh-run /proc/\$p/cmdline 2>/dev/null; then kill \$p; fi
       for j in \$(awk -F'\t' '\$2 == \"job\" { print \$3 }' chain.state 2>/dev/null); do scancel \$j 2>/dev/null; done; sleep 3; cat run.rc 2>/dev/null; squeue -h -u \$USER -o 'left in the queue: %i %T node=%N asked=%n' 2>/dev/null | grep -vi topology"
     jobs_md; exit 0;;
-  ''|-h|--help) sed -n 2,31p "$0"; exit 0;;
+  move)
+    shift; for a in "$@"; do case $a in --dry|--by|[A-Za-z0-9#]*) ;; *) die "bad argument '$a'";; esac; case $a in *[!A-Za-z0-9#-]*) die "bad argument '$a'";; esac; done
+    up; rsync -a -e "ssh -o BatchMode=yes -o ConnectTimeout=15" $X/remote/fh-move.sh $X/remote/fh-lib.sh $H:$F/bin/ || die "toolkit sync failed"
+    $SSH "bash $F/bin/fh-move.sh $*"; jobs_md > /dev/null; exit 0;;
+  ''|-h|--help) sed -n 2,33p "$0"; exit 0;;
 esac
 
 W=$(readlink -f "$1") || die "no worktree $1"; shift
