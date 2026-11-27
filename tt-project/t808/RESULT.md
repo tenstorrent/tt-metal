@@ -26,6 +26,7 @@ Reconcile (seconds, medians of 5 seeds)
 - 5 low-res, trilinear: 8.96 = 0.20 + 7.44 + 0.05 + 0.91 + 0.38 between stages (medians taken per column; whole clips ranged 8.51-9.45). Denoise 7.44 = 5 x 0.282 + 3 x 1.046 + 1.28 + 1.62.
 - 5 low-res, learned: 7.86 = 0.20 + 6.73 + 0.05 + 0.85 + 0.04. Denoise 6.73 = 5 x 0.282 + 3 x 1.044 + 1.32 + 1.00 - 0.13 (medians taken per column).
 - Residue named: the set-up before a stage's first forward. A two-stage run pays it twice, which takes back 1.0 s (2 low-res forwards) to 2.0 s (5) of the 1.5 s and 3.8 s the cheaper forwards save. That is why the denoise stage gains only 0.51 s (2 low-res forwards) and 1.88 s (5, trilinear) or 2.59 s (5, learned arm's job). It was not profiled here.
+- In the 4-forward timing clips of the same jobs that set-up is only 0.1-0.2 s per stage (first forwards 1.16 s at full size, 0.44 s at low res, 1.19 s after the switch to full size), so the 0.7-1.6 s in the 8-forward clips is not a fixed cost of running two stages. What differs was not looked at.
 - The whole-clip gains (0.97 s, 1.97 s, 3.07 s) are about 0.4 s larger than the denoise gains because the default rows' VAE stage took 1.29 s against 0.85-0.91 s in the other arms for the same decode. That 0.4 s is not a low-res gain; its cause was not looked at.
 - The two 5-forward arms run the same forwards; their 1.1 s difference is that set-up (1.62 s against 1.00 s) in two different jobs, not the upscaler.
 - Video export (about 0.27 s) is outside the whole-clip time in every row.
