@@ -513,6 +513,9 @@ void kernel_main() {
     const uint32_t t_tensor_m_tiles = get_arg_val<uint32_t>(arg++);
     const uint32_t t_out_n_tiles = get_arg_val<uint32_t>(arg++);  // output tiles per tile row
     const auto t_out_acc = TensorAccessor(out_args, t_out_addr, TAIL_O_PAGE_BYTES);
+#ifdef GM_PROBE_OWN_BANK
+    gm_probe::init(TAIL_BANKS_PROBE, GM_PROBE_SPAN, true);  // (perf tooling, see tail_split.hpp)
+#endif
     // Perf 1 (tournament 2) tail policy (GM_TAIL_POLICY): this RISC's tiles of every tail row.
     const tail_split::Policy t_pol = tail_split::read_policy(arg);
     const uint32_t tail_mbox = get_semaphore(TAIL_SEM_MBOX);

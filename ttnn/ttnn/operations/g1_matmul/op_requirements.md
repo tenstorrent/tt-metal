@@ -198,7 +198,7 @@ No SUPPORTED change.
   - Write split on the fixed injector walk: 13.2 µs. Parked as `OUT_SPLIT_R1A_RESIDENT`.
 - **Next.** Cut the A traffic that shares the NoC with the output writes. One way is an A delivery whose reads stay off the worker-L1 write paths, e.g. an A row read once from its own row's banks. The other is an output placement that shortens the all-to-all writes. Both are scheme changes beyond this refinement's lever set, and they are what the trailing perf rounds start from.
 
-### [ ] Refinement 7 — PERF FOCUS 1, round 2: close the H pass to its roofline
+### [x] Refinement 7 — PERF FOCUS 1, round 2: close the H pass to its roofline
 
 **Type**: perf
 
@@ -213,3 +213,18 @@ If Refinement 3 already reached ≤ 1.15× the roofline, record the measurement 
 **Done when**:
 - Measured device-ns on the flagged H pass improves over Refinement 3's result (or the ≤ 1.15× roofline condition is recorded), its soft precision gate holds, and the golden suite is green.
 - No regression across the config-spanning guard set (as Refinement 3).
+
+**Outcome**:
+- **No kernel change.** Refinement 3 recorded ~1.14× the roofline, which is the heading's no-code-change exit.
+- **Re-measured on today's tree** (device kernel ns, fresh runs): H pass 49.3 / 50.7 / 52.5 / 55.4 / 53.9 µs, median 52.5 (1.13–1.27× of 43.5). This is the same code path as Refinement 3, whose own range was 47.4–51.9. The spread is run-to-run state, not a code change. Precision unchanged (bench case green).
+- **R1f-local premise settled first, write-only, and refuted.** Each RISC's output was redirected to one DRAM bank (`GM_PROBE_OWN_BANK`, `agent_logs/r7_premise.sh`):
+  - NoC1 only: per tile 61.6 µs; one bank per core, no placement 62.7; one bank per core on a balanced nearest-bank placement 55.1.
+  - Both NoCs: today's per-tile split 46.2 / 46.8 / 47.5; each RISC on its own nearest bank 47.0 / 47.6 at 30 %, 49.8 / 47.4 at 20 / 40 %.
+  - Locality helps a one-NoC stream, but the two-NoC split already sits at the same floor. R1f-local would add an A multicast on top, so it was not built.
+- **What binds.** The DRAM sink rate for the op's 20 MB (17.8 MB written, 2.2 MB of A read). Measured:
+  - write-only floor 46–47.5 µs;
+  - B reads stubbed ~50.4 µs (3 runs), so the duplicated L1 B reads cost ~2 µs (~4 %);
+  - reads + math without writes 29.6 µs;
+  - more cores are slower: 96-core splits 57.2 / 59.6 µs.
+  - That is ~385–400 GB/s, ~77 % of the 512 GB/s peak, against the roofline's assumed 90 %.
+- **Next (not done).** A B multicast inside each batch's 2-core group would recover at most the ~2 µs B term, inside this shape's ±5 % run-to-run band. It is a scheme change: a batched, streamed B channel whose reader must still serve the write-split posts. Not done for a gain below the noise band.

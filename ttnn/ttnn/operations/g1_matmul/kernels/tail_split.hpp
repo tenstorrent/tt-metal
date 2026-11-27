@@ -181,6 +181,70 @@ struct PageWalk {
 };
 }  // namespace gm_l1
 
+// Perf tooling (Refinement 7: the R1f-local premise; host ABLATE_DEFINES only, never in a shipped plan). Under
+// GM_PROBE_OWN_BANK every output tile a RISC writes is redirected to ONE DRAM bank class of its own: page
+// cls + TAIL_BANKS_PROBE * (slot * GM_PROBE_SPAN + n). That is R1f-local's write pattern at the same bytes; the output
+// is garbage. Class choice:
+//   1: cls = core index % banks (balanced, no placement);
+//   2: the bank whose endpoint on this RISC's NoC is nearest, rows first (unbalanced: one bank takes most cores);
+//   3: GM_PROBE_TABLE / GM_PROBE_TABLE0 (writer / reader), host-solved balanced nearest-bank assignments indexed by
+//      logical y * GM_PROBE_GRID_X + x (agent_logs/r7_premise.sh).
+// Measured on the H pass, write-only (reads and math stubbed), Refinement 7: NoC1 only, per tile 61.6 us; mode 1
+// 62.7, mode 3 55.1. Both NoCs (30 % reader share): per tile 46.2 us, mode 3 (each RISC its own nearest bank) 47.0
+// (20 / 40 %: 49.8 / 47.4). Locality helps a one-NoC stream, but the two-NoC split already reaches the same floor.
+#ifndef GM_PROBE_GRID_X
+#define GM_PROBE_GRID_X 11  // logical grid columns (Blackhole p300c)
+#endif
+#ifndef GM_PROBE_SPAN
+#define GM_PROBE_SPAN 256  // pages per (class, slot): the H pass's 256 output tiles per core
+#endif
+#ifdef GM_PROBE_OWN_BANK
+namespace gm_probe {
+inline uint32_t cls = 0;
+inline uint32_t next = 0;
+FORCE_INLINE void init(uint32_t banks, uint32_t span, bool reader = false) {
+    const uint32_t lin = get_absolute_logical_y() * GM_PROBE_GRID_X + get_absolute_logical_x();
+    uint32_t c = lin % banks;
+#ifdef GM_PROBE_TABLE
+    // 3: a host-solved balanced assignment (indexed by lin), each class's cores numbered by `slot` order.
+    constexpr uint8_t table1[] = GM_PROBE_TABLE;
+#ifdef GM_PROBE_TABLE0
+    constexpr uint8_t table0[] = GM_PROBE_TABLE0;  // (the reader's / NoC0 share: its own balanced assignment)
+#else
+    constexpr uint8_t table0[] = GM_PROBE_TABLE;
+#endif
+    const uint8_t* table = reader ? table0 : table1;
+    if constexpr (GM_PROBE_OWN_BANK == 3) {
+        c = table[lin];
+        uint32_t rank = 0;
+        for (uint32_t i = 0; i < lin; ++i) {
+            rank += table[i] == c;
+        }
+        cls = c;
+        next = (rank % banks) * span;
+        return;
+    }
+#endif
+    if constexpr (GM_PROBE_OWN_BANK == 2) {
+        uint32_t best = 0xFFFFFFFFu;
+        for (uint32_t b = 0; b < banks; ++b) {
+            const uint32_t xy = interleaved_addr_gen::get_noc_xy<true>(b, noc_index);
+            const int32_t dx = int32_t(xy & 0x3F) - int32_t(my_x[noc_index]);
+            const int32_t dy = int32_t((xy >> 6) & 0x3F) - int32_t(my_y[noc_index]);
+            const uint32_t d = uint32_t(dy < 0 ? -dy : dy) * 64 + uint32_t(dx < 0 ? -dx : dx);
+            if (d < best) {
+                best = d;
+                c = b;
+            }
+        }
+    }
+    cls = c;
+    next = ((lin / banks) % banks) * span;
+}
+FORCE_INLINE uint32_t page(uint32_t banks) { return cls + banks * next++; }
+}  // namespace gm_probe
+#endif
+
 namespace out_rows {
 // Write `cols` consecutive block tiles of output tile row `trow` (batch * tensor_m_tiles + row), block column 0 at
 // output column `col`, from L1 tiles packed `tile_bytes` apart at `l1`, through the output's TensorAccessor `acc`
@@ -215,6 +279,11 @@ FORCE_INLINE void write_row(
 #endif
     for (uint32_t n = 0; n < cols; ++n) {
         if (owns(n)) {
+#ifdef GM_PROBE_OWN_BANK
+            noc_async_write(l1, acc.get_noc_addr(gm_probe::page(TAIL_BANKS_PROBE)), tile_bytes);
+            l1 += tile_bytes;
+            continue;
+#endif
             noc_async_write(l1, acc.get_noc_addr(page + n * stride), tile_bytes);
         }
         l1 += tile_bytes;

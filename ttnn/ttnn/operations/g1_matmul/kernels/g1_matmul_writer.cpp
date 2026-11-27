@@ -172,6 +172,9 @@ void kernel_main() {
     const tail_split::Policy tail_pol = tail_split::read_policy(arg);
     [[maybe_unused]] const auto a_acc = TensorAccessor(a_args, a_addr, a_page_bytes);
     const auto out_acc = TensorAccessor(out_args, out_addr, o_page_bytes);
+#ifdef GM_PROBE_OWN_BANK
+    gm_probe::init(TAIL_BANKS_PROBE, GM_PROBE_SPAN);  // (perf tooling, see tail_split.hpp)
+#endif
 
     constexpr auto mc_act = dataflow_kernel_lib::
         McastArgs<get_named_compile_time_arg_val("act_ct_offset"), get_named_compile_time_arg_val("act_rt_offset")>();

@@ -1936,3 +1936,31 @@ None. The B delivery uses `dataflow_kernel_lib` `McastArgs` faces (one-shot fixe
 - Tests added: `tests/ttnn/unit_tests/operations/g1_matmul/test_g1_matmul_perf_upsample.py`:
   - `test_w_pass_takes_writer_reads` (plan pin);
   - `test_writer_reads_bit_identical` (ragged W pass in L1, bf16 DRAM with ragged N; with and without the split; bit-identical to the fixed injector and inside the tolerance).
+
+## Refinement 7 — PERF FOCUS 1, round 2: close the H pass to its roofline
+- Date: 2026-11-27
+- What was done:
+  - **Condition check.** Refinement 3 left the H pass at ~1.14× its 43.5 µs roofline (median 49.5 µs), which is the heading's no-code-change exit. Re-measured on today's tree (device kernel ns, fresh runs): 49.3 / 50.7 / 52.5 / 55.4 / 53.9 µs, median 52.5. That is the same code path as Refinement 3 (whose own range was 47.4–51.9); the H-pass family's run-to-run spread was already recorded in Refinement 6.
+  - **R1f-local premise settled before any build, and refuted.** R1f-local means each core owns one DRAM bank class, is placed near that bank, and A is multicast inside each class group. New perf tooling `GM_PROBE_OWN_BANK` (`tail_split.hpp`; host `ABLATE_DEFINES` only, compiled out otherwise) redirects every output tile a RISC writes to one bank class of its own, at the same bytes. Mode 3 takes balanced nearest-bank assignments of the 64 cores, solved from `get_optimal_dram_bank_to_logical_worker_assignment` per NoC (`agent_logs/r7_premise.sh`). Write-only (reads and math stubbed), one fresh run each:
+
+    | Writes | NoC1 only | both NoCs, 30 % on NoC0 |
+    |---|---|---|
+    | per tile (today's pattern) | 61.6 µs | 46.2 / 46.8 / 47.5 µs |
+    | one bank per core, no placement (mode 1) | 62.7 µs | — |
+    | one bank per RISC, nearest-bank placement (mode 3) | 55.1 µs | 47.0 / 47.6 µs (20 / 40 %: 49.8 / 47.4) |
+
+    Locality speeds up a one-NoC stream (−11 %). The two-NoC split already reaches the same floor, though, and R1f-local would add an A multicast on top. Not built (op_design.md notes it).
+  - **Bottleneck breakdown** (full H pass, single fresh runs unless noted):
+    - write-only 46–47.5 µs;
+    - B reads stubbed 50.4 / 49.9 / 50.4;
+    - reads + math without writes 29.6;
+    - reads only 35.8; math only 25.8;
+    - everything stubbed 16.5 (the last block's tail-split handshake, the reader's NoC0 tail writes).
+    - 96-core splits are slower: FORCE_SPLIT (32,1,3) 59.6, (32,3,1) 57.2; (32,1,2) 63.0.
+    - Conclusion: the op is bound by the DRAM sink rate for its 20 MB (~385–400 GB/s, ~77 % of the 512 GB/s peak; the roofline assumes 90 %). The duplicated L1 B reads cost ~2 µs on NoC0.
+  - **Reused / Added.** Reused: the R1d walk, the write split and the ablation tooling, unchanged. Added: the perf-tooling probe (`gm_probe` in `tail_split.hpp`, one `init` call each in the reader and writer under `#ifdef GM_PROBE_OWN_BANK`) and `agent_logs/r7_premise.sh`. No shipped-path change.
+- Accuracy achieved: PCC=0.999875, relative RMS=0.0172 on the H pass (unchanged path; `test_g1_matmul_perf_upsample.py` green, 28/28).
+- Golden test progress: no shipped-path change, so no golden slice was re-run. The unit bench file `test_g1_matmul_perf_upsample.py` passed 28/28.
+- Issues encountered: the probe's unbalanced nearest-bank mode (2) piles most cores on one bank (281 µs). Only the host-balanced mode 3 is a fair test.
+- **Remaining finding (not a follow-up).** The only term left above the DRAM floor is the per-batch duplicated B L1 read (~2 µs, ~4 %). The lever is a B multicast inside each batch's 2-core group (a batched, streamed B channel whose reader must still serve the write-split posts). Its ceiling sits inside the shape's ±5 % run-to-run band, so it was not built.
+- Tests added: none (perf tooling only: `GM_PROBE_OWN_BANK`, `agent_logs/r7_premise.sh`).
