@@ -8,8 +8,8 @@
 #include <stdexcept>
 #include <string>
 
-#include <tt-metalium/mesh_device.hpp>
-#include <tt-metalium/program.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt_stl/assert.hpp>
 
