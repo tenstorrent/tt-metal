@@ -9,31 +9,135 @@ Slurm cluster; blx04 stays the first box. Use exabox when blx04's queue is the b
 **First clip in at 01:15 PST 11-27:** bh-glx-120-a07u08 (bh_wan_machines), Slurm job 240095, run `smoke6s-1127T083132`: 1138 and 1149 ms/step, whole clip 10.43 and 10.48 s (blx04: 1042 and 1049 ms/step, 9.66 and 9.70 s). The cold fill took the first 4 device job(s) of 10 min each; the job that made the clip started with 105 G of caches and ran 407 s from start to end.
 <!-- t778-recipe-status-end -->
 
-- **Node choice:** `--node auto`. It takes bh-glx-120-a07u08 (`bh_wan_machines`) first, the node that runs H3 for
-  us, then the other candidates in the order of the node table. Only numbers from the same node compare: name
-  the node (`--node bh-glx-120-a07u08`) for both arms of an A/B. At most 2 nodes for all FastH3 tasks at a
-  time: the wrapper counts them for the whole account and queues a further job on a node already in use.
-- **Caches** (shared file system, every node sees them): converted weights in
-  `/data/smarton/fasth3/dit_cache/eros` (10Eros-Max on a 4x8 mesh; on blx04 the transformer is 39 G, the text
-  encoder 47 G, the VAE decoder 9 G, the audio decoder 0.5 G), kernels in `/data/smarton/fasth3/jit/<tree>`
-  (one per tree). A model's converted weights are published only when that model is complete.
-- **Cold job** (a checkpoint, mesh or dtype the cache does not have yet): `--time 10 --repeat 6 --prewarm`.
-  Each 10 min job converts and publishes what fits and exits 75 (the transformer took 209 s to convert, then
-  the write); the driver runs the job again on the same node until the clip is made. A new tree with the
-  weights cached only compiles its kernels: `--repeat 2`.
-- **Warm job** (weights and kernels cached): one job, `--time 10` until its run time is known, then the
-  measured time plus half. Never 20 min, and no value of 1200 anywhere (the wrapper refuses 20).
-- **One unit of another task:**
+State at 03:50 PST 11-27 (task #800). A device job is at most 10 min and stays so (coordinator decision of
+03:30 PST 11-27 on user msg 1050: "so the 600 s limit goes to device work"). A run that needs more is split into
+jobs that keep their rows; it never gets a longer job. Never 20 min, and no value of 1200 anywhere (the wrapper
+refuses 20).
+
+<!-- t800-batch-start -->
+**First batched runs (task #800), queued 03:27-03:50 PST 11-27, not ended yet:** run `t800-batch-1127T112650`
+(job 240600, bh-glx-120-a07u02, tree t764tip with weights and kernels cached; dense 6 s, seeds 0-2 x 2 reps)
+and a second run on a new tree (t800a, `--share-build` and `FH_SHARE_KERNELS=1`; its name is in
+`tt-project/t800/run2.run`). Their rows and the pass or fail of the two new options go here when they end.
+<!-- t800-batch-end -->
+
+### What is warm
+
+- **Weights (every node):** the four 10Eros-Max models are complete in
+  `/data/smarton/fasth3/dit_cache/eros/minimax-h3` (transformer 39 G, text encoder 47 G, VAE decoder 9 G, audio
+  decoder 0.5 G; shared file system, filled once by jobs 240036-240084). A job loads them in 27-62 s
+  (`4 HIT / 0 MISS`) on bh-glx-120-a07u08 and bh-glx-120-a07u02, which have read them before. A node's first
+  job reads them from the file server (231 s for the transformer in job 240145). Nobody converts them again.
+  Another checkpoint, mesh or dtype is not cached: see "Cold job".
+- **Kernels:** per tree in `/data/smarton/fasth3/jit/<tree>`, shared by the nodes. A new tree name starts at 0 M
+  and compiles about 1200 kernels, even at a code head another tree has compiled. With
+  `--env FH_SHARE_KERNELS=1` the cache is `/data/smarton/fasth3/jit/key-<build key>.<node>`: one per build key
+  and node, meant for every tree with the same built sources (new, under test in the second run above: do not
+  rely on it until the block above says it passed).
+- **Builds:** one per tree; with `--share-build` one per build key (see "Builds").
+
+### Where a 10 min device job goes (read from the logs)
+
+| Job (task) | Node | Kernel cache at start | Start-up | Weight load | First generation of the arm | Timed clips | End |
+|---|---|---|---|---|---|---|---|
+| 240095 (t778) | a07u08 | warm (job 240084 compiled it) | about 40 s | 40 s | 303 s | 2 x 10.5 s (6 s dense) | rc 0 after 407 s |
+| 240214 (t794) | a07u02 | 221 kernels missing (the decode) | 45 s | 27 s | 274 s (encode 19, denoise 67, decode 157: the compile) | 5 x 15 s (10 s clips) | stopped itself 55 s before the limit: exit 75, 6 of 15 cells kept |
+| 240196 (t789) | a07u08 | empty (new tree) | 42 s | 58 s | not finished after 443 s: 1239 kernels compiled without a break | 0 | exit 75 at the test's 494 s timeout |
+| 240202 (t789) | a07u02 | empty (new tree t789b, same code head as t789) | 39 s | 62 s | not finished after 434 s: 1198 kernels | 0 | exit 75, same |
+| 240207 (t793) | a07u08 | empty (0 M -> 2332 M) | 45 s | 58 s | not finished after 451 s: 1216 kernels | 0 of 5 cells | exit 75, same |
+
+Job 240206 (t791, rc 6 after 393 s) is no full-model job and was not out of time: its driver ends with 6 when
+one work item was given up on ("Statically allocated circular buffers in program 560 clash with L1 buffers").
+
+**Minutes of device work in a 10 min job, after load and compile:**
+
+- Fixed: start-up about 45 s (node checks, chip count, test start, mesh open), weight load 27-62 s, and the last
+  2 min are kept free (`FH_DEADLINE` is 45 s before the limit; the batch driver starts no generation that would
+  end later than 80 s before it: clip files, stills, device close).
+- **Warm** (weights and kernels cached): about 6.5 min, from 1.5 min to 8 min after the start. The first
+  generation of each arm traces the model and builds its programs: 4.5-5 min as measured (274 s, 303 s). One arm
+  then has 1.5-2 min of timed clips: 6 to 8 six-second clips (10.5 s each plus 1 s to write) or 4 to 5
+  ten-second clips (15 s each).
+- **Cold** (new kernel cache): none. The compile of about 1200 kernels takes the whole first job (over 7.5 min
+  after the load, no clip). The second job still compiles the rest of the decode (about 220 kernels, 157 s) and
+  has room for about 5 clips. From the third job on it is warm.
+
+### Sizing a batch so it ends rc 0
+
+- Cells = arms x seeds x reps. **One arm per job.** Each arm with its own graph (dense, sol, another frame
+  count or resolution) pays its own first generation of 4.5-5 min, and two of them do not fit in one job. Seeds
+  and reps of one arm reuse the trace: they are the cheap axis.
+- **Per job: one arm and at most 6 six-second cells or 4 ten-second cells.** More cells or more arms: give
+  `--repeat N`, N = arms x ceil(cells per arm / cells per job), plus 2 when the kernel cache is new.
+- **Keep rows per cell.** A rerun pays start-up, load and the first generation again (about 6 min), so a driver
+  that keeps nothing never finishes. `jobs/test_fh_batch.py` appends one row per cell to
+  `$FH_OUT/batch-rows.jsonl` when the cell ends, skips the cells already there, skips an arm that has no open
+  cell, and stops by itself before a generation that would not end in time (exit 75, rows kept; exit 0 only
+  when the plan is done).
+- Compare arms on one node: name it (`--node bh-glx-120-a07u08`) for every arm of an A/B.
+
+### A job that keeps exiting 75
+
+Exit 75 means "out of time, progress kept"; `--repeat N` queues the job again. What its 10 min went to:
+
+| The log shows | The 10 min went to | Fix |
+|---|---|---|
+| `kernel cache 0 M -> 2000+ M`, about 1200 "compile" lines, no timed clip | Kernel compile. The tree's name is new, so its kernel cache is empty, even when another tree at the same code head has compiled it all (t789b, t769b, t772b were second trees made only to run on the second node) | One tree for both nodes: the tree, its build and its kernel cache are on the shared file system, and since 03:30 PST 11-27 a submit leaves an unchanged tree alone while a job uses it. For a tree that is new anyway: `--env FH_SHARE_KERNELS=1` once it has passed |
+| a first generation of 4.5-5 min, a few clips, `plan open: n of m` | The plan has more cells or arms than one job holds | Size it as above; the rows are kept and the next job goes on |
+| the same cells again after a rerun | The driver keeps no rows: each rerun reloads and starts over | Rows per cell, as above |
+| `MISS` in the weight load, a convert, a long write | A checkpoint, mesh or dtype the weight cache does not have | "Cold job" below |
+| a build job of 4-16 min before the device job | The tree's built sources differ from every built tree, or `--share-build` was not given | "Builds" below |
+
+### Builds
+
+There is no place to build off the device nodes inside our rules. Slurm shows every exabox node as one whole
+galaxy (1 CPU and 1 MB of memory to the scheduler), so no partition is CPU-only and two jobs never share a
+node; the login node is shared and limits us to 512 processes (build 239880 failed on that limit). A build is a
+build job on one of our two nodes (3.6-16 min measured, limit 40 min) and takes device time from the queue
+behind it. On 11-27 between 01:35 and 03:16 PST six trees were built with the build key t764tip already had
+(jobs 240124, 240144, 240152, 240160, 240290, 240294: 65 min of node time). What keeps builds rare:
+
+- **One build per build key** (the key is a hash of the tree's built sources: C++, kernels, CMake; not Python).
+  With `--share-build`, when another tree with the same key is built, the login node copies that build into
+  the new tree (`remote/fh-share-build.sh`: libraries, `_ttnn.so`, `runtime/`, generated files; about a minute,
+  no Slurm job) and the run goes straight to its device job. When another run's build job of the same key is
+  queued or running, the run waits for it and then copies: never two builds of one key. Opt-in until the
+  second run above has passed.
+- **A Python-only change needs no build and no new tree:** submit the same worktree again.
+- **No second tree for the second node:** `--node` picks the node.
+
+### Commands
+
+- **Batched job (one model load, many seeds and reps):**
+  ```
+  tt-project/exabox/submit.sh <your worktree> tt-project/exabox/jobs/h3-batch.sh \
+    --with tt-project/exabox/jobs/test_fh_batch.py \
+    --env FH_BATCH_ARMS=dense --env FH_BATCH_SEEDS=0,1,2 --env FH_BATCH_REPS=2 --env FH_BATCH_FRAMES=158 \
+    --node bh-glx-120-a07u08 --time 10 --repeat 2 --name t<N>-<what> --purpose "t<N> <what>"
+  ```
+  Arms: `dense` (tested), `sol` and `sol@<tau>` (the switches of t764's driver; not run here yet). Also
+  `FH_BATCH_STEPS` (9), `FH_BATCH_PROMPT`, `FH_BATCH_CLIPS=1` (writes `mp4/<arm>_f<frames>_s<seed>.mp4` on the
+  last rep). A row holds arm, seed, rep, whole clip, text encode, denoise, tail, preamble, first step, ms/step,
+  VAE time, program cache misses, job and node. A driver of your own: `--with <file>` and
+  `--env FH_BATCH_DRIVER=<file name>`; it must define `test_fh_batch` and keep its rows the same way.
+- **One unit of t764's driver:**
   ```
   tt-project/exabox/submit.sh <your worktree> tt-project/exabox/jobs/h3-764.sh \
     --with tt-project/t764/test_t764_drive.py --env T764_FRAMES=158 --env T764_ARMS=dense \
     --node auto --time 10 --repeat 2 --name t<N>-<what> --purpose "t<N> <what>"
   ```
-  It prints `run=<RUN>`, the `retry_when` (`submit.sh status <RUN>`: exit 0 once the run ended) and the fetch
-  command (`submit.sh fetch <RUN>`: results in `/home/smarton/fasth3/data/exabox/<RUN>`, JOBS.md rewritten).
-  Your worktree is synced, and built on exabox when its built sources differ from the staged tree (a build job
-  of up to 40 min on the same node, no device use). A job script of your own gets `FH_OUT`, `FH_BIN`,
-  `FH_TREE_DIR` and `FH_DEADLINE` and sets its environment with `fh_h3_env` (see `jobs/h3-764.sh`).
+- A submit prints `run=<RUN>`, the `retry_when` (`submit.sh status <RUN>`: exit 0 once the run ended) and the
+  fetch command (`submit.sh fetch <RUN>`: results in `/home/smarton/fasth3/data/exabox/<RUN>`, JOBS.md
+  rewritten). Submit detached (`ttp detach <name> -- tt-project/exabox/submit.sh ...`): the first sync of a new
+  tree takes over 5 min on the login node. A job script of your own gets `FH_OUT`, `FH_BIN`, `FH_TREE_DIR` and
+  `FH_DEADLINE` and sets its environment with `fh_h3_env` (see `jobs/h3-batch.sh`).
+- **Node choice:** `--node auto` takes bh-glx-120-a07u08 (`bh_wan_machines`) first, then the other candidates of
+  the node table. At most 2 nodes for all FastH3 tasks at a time (now a07u08 and a07u02): the wrapper counts
+  them for the whole account and queues a further job on a node already in use.
+- **Cold job** (a checkpoint, mesh or dtype the weight cache does not have): `--time 10 --repeat 6 --prewarm`.
+  Each 10 min job converts and publishes what fits and exits 75; a model's converted weights are published
+  only when that model is complete, so one model's convert, its write (39-47 G at about 130 MB/s) and nothing
+  else go into one job. The 10Eros-Max fill took 4 such jobs (240036, 240045, 240062, 240084).
 - <!-- t778-repair -->**bh-glx-110-a06u08** (bh_sc36_6) stays out (02:30 PST 11-27): no repair job could be submitted (task #800 left the reset attempt out: bh-glx-120-a07u08 and a07u02 are FastH3's two nodes and the 2-node limit allows no third). It needs the cluster's admins. Fault: our job 239948 hung there in the weight upload (16 of 32 chips had missed the profiler's sync at its start) and was killed by its time limit; job 239960 then failed with 'Device 18 init: failed to initialize FW! Try resetting the board'. Logs: /home/smarton/fasth3/data/exabox/smoke6s-1127T072228 (quote: tt-project/t778/failed-239960.txt).
 
 ## Rules (the wrapper enforces the ones it can)
