@@ -1,6 +1,36 @@
 # t769 notes (10Eros-Max non-attention matmuls; batch member #774 below)
 
-## State 2026-11-27 07:50 PST (run 3125): read this first
+## State 2026-11-27 08:55 PST (run 3155): read this first
+
+Only the VBench verdict is open, and the last step is a script.
+- Scoring moved to an exabox node's CPUs: blx04's places took 18-24 min a clip (2 of 20 done by 08:40 PST).
+  `fasth3-score --exabox --list /home/smarton/fasth3/data/t769/q/clips-exa.txt` runs detached as `score769x`
+  (run 3155; log and rc file `tt-project/state/runs/3155/score769x.log`, `.rc`): Slurm job 241570 on
+  bh-glx-120-a07u02, CPU only, 30 min limit, submitted about 08:42 PST, 19 clips. At 08:54 PST it was still
+  pending behind #790's scoring job 241567 on that node (started 08:41 PST, ends by 09:11 PST), so it ends by
+  about 09:41 PST at the latest (`tt-project/exabox/JOBS.md`). The list is the 20 ex1 clips
+  (logs in `vb/<tag>.log`) plus `chk_t2v_ex1_s0`, the base s0 clip again (log in `vb-exa-check/`), to compare an
+  exabox score with blx04's. A rerun of the same command adopts the job and skips scored clips.
+  after769c (run 3110) still scores on blx04; a clip scored twice is harmless (the last `VB ` line wins, and
+  final769.py compares the two).
+- Last step: `tt-project/t769/final769.sh` (root commit `2e58f05cc50`), the wait's on_pass_cmd. It runs
+  `final769.py <vb> <vb-exa-check> <head>`: vbsum769's rule on balanced and lofi against base (4 dimensions, 5
+  seeds), writes `vb/vbench_<arm>.txt`, and prints the whole `done` hand-off (tables, verdicts, both follow-up
+  specs). rc 3: scores missing; 4: a dimension is "lower" (step 3 of "Final wake" below); 5: a clip scored on two
+  machines differs by over 1e-4. On those a worker judges; the hand-off text lives in final769.py.
+- Eyes: strips of all 5 seeds of balanced and of lofi looked at (`q/cmp/strip_<arm>_t2v_ex1_s<0-4>.png`): same
+  scene and layout as base, sharp text, no seams or artifacts; small details differ the way seeds do.
+- CPU on `920286a01ad8`, 08:47 PST: `test_minimax_h3_agmm_pins.py` and `test_minimax_h3_mm_fidelity.py`: 36 passed.
+- `ttp checks` (run 3125) passed on `920286a01ad8`: 3 checks; 7 tests of `test_ltx_dit_trace_reload.py` fail the
+  same way on the fork point.
+- ltx-rt today is `db64696263a`, 13 commits past the fork point. A test merge of the branch conflicts in one place,
+  `pipeline_minimax_h3.py`, and that is #774's `_step_cache` against ltx-rt's `_set_sol_attention`: not this
+  task's commits. origin/main has `minimax_h3/agmm_config.py` already.
+- Reconciled (8 x ms/step + rest of the denoise loop + outside the denoise = e2e s): 10 s today 16.92 + 0.11 +
+  1.76 = 18.79, after both stages 15.54 + 0.09 + 1.77 = 17.40; 6 s today 9.62 + 0.12 + 1.21 = 10.95, after
+  both stages 8.46 + 0.12 + 1.18 = 9.76.
+
+## State 2026-11-27 07:50 PST (run 3125)
 
 Head `920286a01ad8`. Code is in its likely final form; only the VBench verdict is open.
 - `9fc5df0709c0`: stage 2 delivery. A pruned checkpoint on Blackhole runs FF up and to_qkv at LoFi by default
