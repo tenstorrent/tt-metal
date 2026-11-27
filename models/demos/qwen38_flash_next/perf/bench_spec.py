@@ -159,6 +159,9 @@ def run(gen, a):
             "acceptance_mean": gen.last_spec_stats["acceptance_mean"],
             "acceptance_min": gen.last_spec_stats["acceptance_min"],
             "acceptance_per_user": gen.last_spec_stats["acceptance_per_user"],
+            # Per draft depth: P(draft j accepted | drafts before it accepted), the drafter's quality (Task 143).
+            "acceptance_by_depth": gen.last_spec_stats["acceptance_by_depth"],
+            "depth_reached": gen.last_spec_stats["depth_reached"],
             "first_difference": first_difference.tolist(),
             "first_difference_median": float(first_difference.float().median()),
             "users": int(same.numel()),
@@ -208,6 +211,12 @@ def report(result):
             f"{r['speedup']:6.2f}x  {r['users_identical']}/{r['users']}  {r.get('first_difference_median', '-')}  "
             f"{r.get('acceptance_mean', 0):.3f}/{r.get('acceptance_min', 0):.3f}"
         )
+    for k, r in result["spec"].items():
+        if "acceptance_by_depth" in r:
+            print(
+                f"DEPTH {k}  conditional acceptance {[round(x, 3) for x in r['acceptance_by_depth']]}  "
+                f"reached {r['depth_reached']}"
+            )
     # The batch above steps until its slowest user is done; serving (per-user progress) gives the mean user's rate.
     print("mean user (per-user progress): k  full step ms  tokens/step  ms/token  speedup")
     for k, r in result["spec"].items():

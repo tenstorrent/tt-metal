@@ -79,7 +79,11 @@ def test_fuse_matches_reference(mesh_device):
         got = ttnn.to_torch(chips[r * model.cols]).float()[0, 0]
         want = ref_head.fuse(h[r : r + 1].float(), embed[tokens[r]][None].float())[0]
         p = pcc(got, want)
-        print(f"mesh row {r}: fuse PCC {p:.6f}")
+        # The fuse arithmetic (QWEN38_MTP_FUSE_HIFI4, Task 143) shows in both numbers against the fp32 CPU fuse.
+        print(
+            f"mesh row {r}: fuse PCC {p:.6f} max |err| {float((got - want).abs().max()):.5f} "
+            f"({'default' if model.mtp.fuse_compute is None else 'hifi4'})"
+        )
         assert p >= FUSE_PCC, f"mesh row {r}: fuse PCC {p:.6f} < {FUSE_PCC}"
 
 

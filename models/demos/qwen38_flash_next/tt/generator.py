@@ -73,6 +73,18 @@ def eos_token_ids(checkpoint_dir):
     return tuple(eos) if isinstance(eos, (list, tuple)) else (eos,)
 
 
+def depth_acceptance_counts(offered, accepted, k):
+    """One verify step's per-depth counts: offered, accepted int [users] (drafts each user verified and accepted; a
+    greedy accept stops at the first miss, so accepted <= offered) -> (reached, hit) int64 [k]: per depth j = 1..k, the
+    users that reached depth j (draft j offered, drafts 1..j-1 accepted) and those that accepted draft j."""
+    offered, accepted = torch.as_tensor(offered, dtype=torch.long), torch.as_tensor(accepted, dtype=torch.long)
+    assert bool((accepted <= offered).all()), f"accepted {accepted.tolist()} beyond offered {offered.tolist()}"
+    depth = torch.arange(1, k + 1)
+    reached = (offered[:, None] >= depth) & (accepted[:, None] >= depth - 1)
+    hit = accepted[:, None] >= depth
+    return reached.sum(dim=0), hit.sum(dim=0)
+
+
 class Qwen38FlashNextGenerator:
     def __init__(self, model: Qwen38FlashNextModel, eos_token_ids=()):
         assert model.slots is not None, "the generator serves one user per chip: build the model with slot_users=True"
@@ -433,6 +445,9 @@ class Qwen38FlashNextGenerator:
         # user is done, so steps alone give the slowest user's rate, not the mean acceptance.
         active_steps, accepted = torch.zeros(n, dtype=torch.long), torch.zeros(n, dtype=torch.long)
         offered = torch.zeros(n, dtype=torch.long)  # drafts each user verified
+        # Over all users and steps, per draft depth j = 1..k: the verify steps that reached depth j (draft j offered and
+        # drafts 1..j-1 accepted) and those that accepted draft j (depth_acceptance: the drafter's conditional rate).
+        depth_reached, depth_hit = torch.zeros(k, dtype=torch.long), torch.zeros(k, dtype=torch.long)
         join_log = []
 
         def admit():
@@ -495,6 +510,9 @@ class Qwen38FlashNextGenerator:
                 accepted += torch.where(active, result.accepted, 0)
                 step_offered = torch.where(active, batch.draft_counts, 0)
                 offered += step_offered
+                reached, hit = depth_acceptance_counts(step_offered, torch.where(active, result.accepted, 0), k)
+                depth_reached += reached
+                depth_hit += hit
                 if policy is not None:
                     policy.update(step_offered, result.accepted, active)
                 steps += 1
@@ -536,6 +554,9 @@ class Qwen38FlashNextGenerator:
             "tokens_per_step_mean": float(tokens_per_step.mean()),
             "tokens_per_step_min": float(tokens_per_step.min()),
             "joins": join_log,
+            # Draft depth j = 1..k: P(draft j accepted | drafts 1..j-1 accepted), and how many steps reached depth j.
+            "acceptance_by_depth": (depth_hit.float() / depth_reached.clamp(min=1).float()).tolist(),
+            "depth_reached": depth_reached.tolist(),
         }
         if policy is not None:
             self.last_spec_stats["policy"] = policy.summary()

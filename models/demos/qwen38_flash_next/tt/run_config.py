@@ -42,6 +42,7 @@ module is the only Flash-Next code that reads these environment variables (tests
 | QWEN38_PREFIX_CACHE_SNAPSHOTS | GDN / PLE state snapshots per user (cache) | 4       |
 | QWEN38_SPEC_GDN_SCAN          | verify rows: GDN scan, PLE, attn proj      | 1       |
 | QWEN38_KV_WRITE_TRANSPOSED    | attention KV write: heads on dim 1         | 1       |
+| QWEN38_MTP_FUSE_HIFI4         | MTP fuse norms / projections HiFi4 + fp32  | 1       |
 | QWEN35_GDN_STATE_BF16         | bf16 GDN recurrent state (not supported)   | 0       |
 | QWEN35_GDN_DECODE_BF16        | bf16 unfused GDN decode (not supported)    | 0       |
 
@@ -167,6 +168,14 @@ SPEC_DEVICE_FEEDBACK_ENV = "QWEN38_SPEC_DEVICE_FEEDBACK"
 # aligned (an untilize / slice / tilize per tensor, ~29 us per attention layer [M, phase97 profile]). On by default (an
 # optimization, bitwise the same rows); off is the old path, for comparing the two on the Galaxy.
 KV_WRITE_TRANSPOSED_ENV = "QWEN38_KV_WRITE_TRANSPOSED"
+# The MTP draft head's fuse (Task 143, tt/mtp.py): its two rms_norms and two fc linears on HiFi4 with fp32
+# accumulation (tt/moe.py COMPUTE_HIFI4) instead of ttnn's default arithmetic (rms_norm HiFi4 without fp32
+# accumulation, the bf16 linears HiFi2 with bf16 partial sums). The weights stay bf16, so no cache change, and the target
+# verifies every draft, so the outputs do not depend on it. On by default: on the Galaxy (11-27, random weights) the
+# fuse's PCC against the fp32 CPU fuse rose from 0.99992 to 0.99999 and its max error fell from ~0.18 to ~0.036, at no
+# measurable cost on the 48-layer speculative bench (k = 3: 40.7 vs 40.5 ms/token per user, within run-to-run noise;
+# depth-1 acceptance 0.837 vs 0.825). Off is the old arithmetic, for comparing the two.
+MTP_FUSE_HIFI4_ENV = "QWEN38_MTP_FUSE_HIFI4"
 
 # Every variable this module reads: no other Flash-Next code may read them.
 SWITCH_ENVS = (
@@ -208,6 +217,7 @@ SWITCH_ENVS = (
     SPEC_GDN_SCAN_ENV,
     SPEC_DEVICE_FEEDBACK_ENV,
     KV_WRITE_TRANSPOSED_ENV,
+    MTP_FUSE_HIFI4_ENV,
 )
 
 # The model card's YaRN (factor 4 over 262,144 positions = 1,048,576), as the serving spec's --hf-overrides.
@@ -506,6 +516,8 @@ class RunConfig:
     spec_device_feedback: bool = True
     # The attention decode's KV write per head from the head-transposed k / v (KV_WRITE_TRANSPOSED_ENV).
     kv_write_transposed: bool = True
+    # The MTP fuse's norms and fc projections on HiFi4 with fp32 accumulation (MTP_FUSE_HIFI4_ENV).
+    mtp_fuse_hifi4: bool = True
 
     @classmethod
     def from_env(cls, environ=None):
@@ -560,6 +572,7 @@ class RunConfig:
             spec_gdn_scan=env_flag(SPEC_GDN_SCAN_ENV, default=True, environ=environ),
             spec_device_feedback=env_flag(SPEC_DEVICE_FEEDBACK_ENV, default=True, environ=environ),
             kv_write_transposed=env_flag(KV_WRITE_TRANSPOSED_ENV, default=True, environ=environ),
+            mtp_fuse_hifi4=env_flag(MTP_FUSE_HIFI4_ENV, default=True, environ=environ),
         )
 
     def apply_to_args(self, args):
@@ -568,7 +581,8 @@ class RunConfig:
         args.hc_fused_prefill into HyperConnection(fused=..., fused_prefill=...), decode_matmul_configs into the MoE,
         QSA indexer, GDN and attention decode configs, args.boundary_fused into the layer's DecodeBoundary); the weight
         loaders and layers read args.fused_input_proj, the model args.fused_candidates. args.spec_gdn_scan into
-        Qwen38GatedDeltaNet(prefix_scan=...), args.kv_write_transposed into Qwen38SlotAttention."""
+        Qwen38GatedDeltaNet(prefix_scan=...), args.kv_write_transposed into Qwen38SlotAttention; args.mtp_fuse_hifi4 into
+        the MTP head (tt/mtp.py fuse_compute_config)."""
         args.gdn_decode_fused = self.gdn_decode_fused
         args.fused_input_proj = self.fused_projections
         args.ngram_preload = self.ngram_preload
@@ -595,6 +609,7 @@ class RunConfig:
         args.fused_candidates = self.fused_candidates
         args.spec_gdn_scan = self.spec_gdn_scan
         args.kv_write_transposed = self.kv_write_transposed
+        args.mtp_fuse_hifi4 = self.mtp_fuse_hifi4
 
     def as_dict(self):
         return asdict(self)
@@ -687,7 +702,7 @@ def active_config(model, traced, sample_on_device=False):
     ple = [layer.ple for layer in layers if layer.ple is not None]
     kv = [getattr(layer.attention, "kv_dtype", None) for layer in layers if not layer.is_linear]
     args = model.args
-    return {
+    config = {
         "traced_decode": _on_off(traced),
         # The entry point's own mode string (the vLLM wrapper: on / off / unsupported), else on / off.
         "sample_on_device": sample_on_device if isinstance(sample_on_device, str) else _on_off(sample_on_device),
@@ -746,8 +761,12 @@ def active_config(model, traced, sample_on_device=False):
         "max_seq_len": args.max_seq_len,
         "layers": model.n_layers,
         "rope": f"{args.rope.rope_type}({getattr(args, 'rope_parameters_source', '?')})",
-        "tt_metal": tt_metal_commit(),
     }
+    mtp = getattr(model, "mtp", None)
+    if mtp is not None:  # the draft head's fuse arithmetic (Task 143), read from the built head; only with a head
+        config["mtp_fuse"] = "hifi4" if mtp.fuse_compute is not None else "default"
+    config["tt_metal"] = tt_metal_commit()
+    return config
 
 
 def describe(config):

@@ -34,6 +34,7 @@ import torch
 import ttnn
 from models.demos.qwen38_flash_next.tt.decoder_layer import Qwen38FlashNextDecoderLayer
 from models.demos.qwen38_flash_next.tt.hyper_connection import HyperConnection, expand_streams
+from models.demos.qwen38_flash_next.tt.moe import COMPUTE_HIFI4
 
 MTP_ROLLBACK_NAME = "mtp"
 
@@ -42,6 +43,14 @@ def mtp_layer_index(args):
     """The layer index the MTP decoder layer is built as: the model's last attention layer, so it gets the attention
     layer type (args.attention_type_list) and no PLE."""
     return max(i for i, t in enumerate(args.attention_type_list) if t != "linear_attention")
+
+
+def fuse_compute_config(args):
+    """The compute config of the fuse's rms_norms and fc linears: HiFi4 with fp32 accumulation with
+    args.mtp_fuse_hifi4 (QWEN38_MTP_FUSE_HIFI4, on by default, tt/run_config.py), else None (ttnn's defaults:
+    rms_norm HiFi4 without fp32 accumulation, a bf16 linear HiFi2 with bf16 partial sums). Args without the field (built
+    outside RunConfig) take the default."""
+    return COMPUTE_HIFI4 if getattr(args, "mtp_fuse_hifi4", True) else None
 
 
 class Qwen38MtpHead:
@@ -54,6 +63,7 @@ class Qwen38MtpHead:
         mesh, args = model.mesh, model.args
         self.dim, self.hc_count = args.dim, args.hc_count
         self.eps = args.norm_eps
+        self.fuse_compute = fuse_compute_config(args)  # None: ttnn's default arithmetic
 
         def put(name, t, dtype=ttnn.bfloat16):
             return ttnn.as_tensor(
@@ -103,21 +113,24 @@ class Qwen38MtpHead:
         """The MTP residual: h [1, 1, N, 4H] (the main model's final residual of N rows), tokens [rows, N] host ids of
         the token after each row's (ids: the same on device) -> [1, 1, N, 4H]."""
         n, H, hc = h.shape[-2], self.dim, self.hc_count
+        compute = self.fuse_compute
         emb = self.model.embed_tokens(tokens, ids)  # [1, 1, N, H]
-        normed = ttnn.rms_norm(emb, epsilon=self.eps)
+        normed = ttnn.rms_norm(emb, epsilon=self.eps, compute_kernel_config=compute)
         ttnn.deallocate(emb)
         scaled = ttnn.multiply(normed, self.norm_embedding)
         ttnn.deallocate(normed)
-        e = ttnn.linear(scaled, self.fc_embedding)
+        e = ttnn.linear(scaled, self.fc_embedding, compute_kernel_config=compute)
         ttnn.deallocate(scaled)
         # Per-stream norm: the streams of a row as rows of H ([N, 4H] -> [4N, H]), normed, scaled by their own weights.
         streams = ttnn.reshape(h, (1, 1, n * hc, H))
-        normed = ttnn.rms_norm(streams, epsilon=self.eps)
+        normed = ttnn.rms_norm(streams, epsilon=self.eps, compute_kernel_config=compute)
         ttnn.deallocate(streams)
         normed = ttnn.reshape(normed, (1, 1, n, hc * H))
         scaled = ttnn.multiply(normed, self.norm_hidden)
         ttnn.deallocate(normed)
-        s = ttnn.linear(ttnn.reshape(scaled, (1, 1, n * hc, H)), self.fc_hidden)  # fc_hidden on every stream
+        s = ttnn.linear(
+            ttnn.reshape(scaled, (1, 1, n * hc, H)), self.fc_hidden, compute_kernel_config=compute
+        )  # fc_hidden on every stream
         ttnn.deallocate(scaled)
         s = ttnn.reshape(s, (1, 1, n, hc * H))
         e4 = expand_streams(e, hc)  # the embedding term on every stream

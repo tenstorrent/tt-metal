@@ -543,9 +543,15 @@ def test_the_host_loop_grids_and_stats(monkeypatch, drafter, k, wrong_depth):
         "tokens": result.tokens.tolist(),
         "steps": result.decode_steps,
         "finished": result.finished,
-        "stats": gen.last_spec_stats,
+        # The golden predates the per-depth counts (Task 143): they are checked below, the rest against the golden.
+        "stats": {key: v for key, v in gen.last_spec_stats.items() if key not in DEPTH_STATS},
         "grids": [[g.long().flatten().tolist() for g in entry[1:]] for entry in log],
     }
+    stats = gen.last_spec_stats
+    assert len(stats["acceptance_by_depth"]) == len(stats["depth_reached"]) == k
+    assert sum(stats["accepted"]) == round(
+        sum(a * r for a, r in zip(stats["acceptance_by_depth"], stats["depth_reached"]))
+    )
     for u, p in enumerate(prompts):
         want = _greedy(p, 14)
         if u == 4:  # stopped at its EOS: the EOS repeats after it
@@ -554,6 +560,9 @@ def test_the_host_loop_grids_and_stats(monkeypatch, drafter, k, wrong_depth):
         assert digest["tokens"][u] == want, f"user {u}"
     assert result.finished == [False] * 4 + [True] + [False] * 2
     assert hashlib.sha256(repr(digest).encode()).hexdigest() == HOST_LOOP_GOLDEN[(drafter, k, wrong_depth)], digest
+
+
+DEPTH_STATS = ("acceptance_by_depth", "depth_reached")
 
 
 def test_slot_index_tensors_address_each_users_chip(expect_error):

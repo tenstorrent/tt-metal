@@ -349,18 +349,32 @@ def bfp_round_trip(w_out_in, mantissa_bits):
     return q.to(torch.bfloat16).transpose(-1, -2).contiguous()
 
 
-# Rounding schemes of the drafter's weights (--rounding): mantissa bits of (the MTP layer, the lm_head the drafts use).
-ROUNDINGS = {"none": (None, None), "bfp8": (7, 7), "bfp8_head4": (7, 3), "bfp4": (3, 3)}
+# Rounding schemes of the drafter's weights (--rounding): mantissa bits of (the MTP layer's attention and shared
+# expert, its routed gate / up, its routed down, the lm_head the drafts use); None keeps bf16.
+# - device: what the head runs today: its decoder layer takes the target's QWEN38_MOE_EXPERT_WEIGHTS (bfp4 by default,
+#   tt/run_config.py), the attention / shared expert and the lm_head are bfp8_b.
+# - bfp8: every drafter weight bfp8_b (Task 143 tried the head's routed experts in bf8 on the Galaxy: acceptance and
+#   ms/token level with bfp4, so the head keeps the target's format).
+# - bfp4_gate_up: routed gate / up bfp4, down bfp8.
+ROUNDINGS = {
+    "none": (None, None, None, None),
+    "device": (7, 3, 3, 7),
+    "bfp8": (7, 7, 7, 7),
+    "bfp4_gate_up": (7, 3, 7, 7),
+    "bfp8_head4": (7, 7, 7, 3),
+    "bfp4": (3, 3, 3, 3),
+}
 
 
 def emulated_rounding(state, lm_head, scheme):
     """The MTP weights (state, in place) and the lm_head rounded per ROUNDINGS[scheme] (pure torch) -> the lm_head."""
-    layer_bits, head_bits = ROUNDINGS[scheme]
+    layer_bits, gate_up_bits, down_bits, head_bits = ROUNDINGS[scheme]
     if layer_bits is not None:
         for k in BFP8_ON_DEVICE:
             state[k] = bfp_round_trip(state[k], layer_bits)
-        for k in EXPERTS:
-            state[k] = torch.stack([bfp_round_trip(w, layer_bits) for w in state[k]])
+    for k, bits in zip(EXPERTS, (gate_up_bits, down_bits)):  # EXPERTS: (gate_up_proj, down_proj)
+        if bits is not None:
+            state[k] = torch.stack([bfp_round_trip(w, bits) for w in state[k]])
     if head_bits is not None:
         lm_head = torch.cat([bfp_round_trip(c, head_bits) for c in lm_head.split(16384)])  # in parts: memory
     return lm_head
@@ -443,7 +457,8 @@ def main(argv=None):
         "--rounding",
         default="none",
         choices=sorted(ROUNDINGS),
-        help="pure-torch block-float emulation of the drafter weights (MTP layer, lm_head): bfp8 = as on device today; "
+        help="pure-torch block-float emulation of the drafter weights (ROUNDINGS): device = as on device today (routed "
+        "experts bfp4, the rest bfp8); bfp8 = every drafter weight bfp8; bfp4_gate_up; "
         "bfp8_head4 = a bfp4 lm_head copy for drafting; bfp4 = every drafter weight in bfp4",
     )
     ch.add_argument("--threads", type=int, default=32)
