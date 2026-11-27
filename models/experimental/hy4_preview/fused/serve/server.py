@@ -70,6 +70,8 @@ class Server:
         self.engine = engine
         self.log = open(out / "requests.jsonl", "a", buffering=1) if out else None
         self.scheduler = Scheduler(cfg, self.engine, eos_id=self.encoder.eos_id, on_done=self._done)
+        if out:  # (one line before every device call of a prefill pass: a hung pass is the last line)
+            self.scheduler.pass_log = open(out / "prefill_passes.log", "a", buffering=1)
         self.pool = ThreadPoolExecutor(cfg.host_workers, thread_name_prefix="host")
         self.loop = None
         self.t0 = time.time()
