@@ -66,3 +66,50 @@
 - Tests added: `test_indexer_fused.py::test_indexer_fused_rope_hadamard` (Kimi S128, GLM, DeepSeek, Kimi S2560 x DEST
   width); `test_indexer_fused_precision_baseline.py` gains a variant axis (rope on GLM, DeepSeek, Kimi S2560);
   `test_indexer_fused_perf.py` profiles Kimi nope, GLM rope and GLM nope; new `q_rope` device zone.
+
+## Refinement 2 — Unstarve the shared-operand reads (both injectors) on the perf-flagged case
+- Date: 2026-11-27
+- What was done:
+  - Calculator prediction (written before building; `estimate.py estimate`, phase "Refinement 2" in `dm_estimates.json`):
+    DRAM read of the shared operands, current single injectors vs rotating front-loaded senders: qr 8.37 → 1.72 µs
+    (1 core vs 6 cores), wk 7.21 → 1.84 µs, weights_proj 2.85 → 0.74 µs (1 vs 4 cores). Rank only; it models neither
+    contention with the 64 wq_b readers nor the multicast.
+  - Built three levers as host knobs (`indexer_fused_program_descriptor.py`), measured each with the eval harness
+    (5 experiments, fastest / slowest chip, Kimi S640 PERF FOCUS, baseline 44.60 / 48.04 µs):
+    1. Rotating front-loaded senders (`QR_SENDERS_MAX`, `KW_SENDERS_MAX`; `indexer_fused_injector.hpp` `RoundClass`:
+       round r sent by sender r % n on cores outside every group, each sender reads all its rounds at the start into its
+       own staging slots and refills a slot after each send). Measured alone (NoC0): 45.75 / 52.38 (worse). Zones:
+       the qr stream still ended at ~37 µs; the DRAM read was not what paced it.
+    2. Both multicasts on NoC1 (`QR_MCAST_NOC`, `KW_MCAST_NOC`; sender kernels on NoC1): the receivers' own DRAM
+       reads (wq_b into the Q cores, hidden into the A cells) arrive on NoC0 and shared the links with the multicast
+       trees. Single senders: **37.69 / 40.66** (kept). qr alone on NoC1: 41.81; [wk|wp] alone on NoC1: 41.45.
+       With rotating senders on top: qr 8 senders 38.89, [wk|wp] 4 senders 39.31, both 39.66 (all slower than single).
+    3. wq_b streamed by the Q writer (BRISC / NoC1, `WQB_ON_WRITER`, `DEPTH_WQB` blocks in flight with per-slot NoC
+       transaction ids, `indexer_fused_q.hpp`) so the Q reader acks qr rounds without waiting on its wq_b barrier:
+       depth 3 47.37, depth 2 46.00, depth 1 40.73 (with rotating senders); single senders depth 1 44.80 (qr NoC0) /
+       45.56 (qr NoC1). Slower: more wq_b traffic in flight delays the A cells' hidden reads, and the A exchange tail
+       ends the op.
+  - Shipped: levers 1 and 3 parked at byte-identical defaults (`QR_SENDERS_MAX = KW_SENDERS_MAX = 1` = one fixed
+    sender, now on the free row below the Q rectangle for qr; `WQB_ON_WRITER = False`), lever 2 on.
+  - Ablations (one profiled call, chip 3): with the Q matmul stubbed the qr stream still ended at 34.5 µs; with wq_b
+    reads also stubbed it ended at 20.5 µs (the multicast alone, ~2.8 µs per 80 KB round, matching the planner's
+    16.9 µs isolated estimate); with the qr multicast and the matmul stubbed, the wq_b read alone (NoC1, one block in
+    flight) took 33 µs (~200 GB/s). The Q stream is bound by the wq_b read and the multicast together, not by the qr
+    DRAM read.
+  - Final zones (one call, chip 3): wk stream ends 17.5 µs (was ~22), weights_proj 24.5 (~31), A matmuls 25.0 (33-35),
+    qr stream 32.7 (37-42), Q writes end 38.1, A writer (exchange tail) ends 38.3.
+  - Reused: both injector kernels (now generic rotating senders), both Mcast channels, the Q reader's wq_b loop
+    (factored into `issue_wqb_block`). Added: `RoundClass`, `indexer_fused_q.hpp`, six knobs.
+- Perf (eval harness, 5 experiments, `eval.ccl_perf compare`): Kimi nope PERF FOCUS 44.60 → **37.89 µs** fastest, 48.04 →
+  **40.78 µs** slowest (verdict: win). GLM-5.3 rope 58.14 → 50.26 / 60.33 → 51.99; DeepSeek-V3.2 rope 68.76 → 62.81 /
+  72.64 → 66.10.
+- Accuracy achieved: unchanged math path (data movement only); all unit and golden tolerance checks pass (PCC ≥ 0.9999
+  on q / cache / weights per helpers.TOLERANCES).
+- Golden test progress: targeted slice 31/31 (all `fp32_dest_acc_en=False`, bf8, `num_links=2` cells, both variants,
+  both topologies, plus the 3 LOOSE_CASES); `test_regression.py` 17/17; unit `test_indexer_fused.py` 36/36.
+- Issues encountered: the refinement's premise (the qr / [wk|wp] DRAM reads starved by the wq_b readers) did not hold.
+  Distributing and front-loading those reads moved nothing; NoC link sharing between the multicast trees and the
+  receivers' DRAM reads did. The calculator's 10x read ranking was right about the read and did not apply to the
+  bottleneck.
+- Tests added: none (the existing unit / golden / perf-driver suites cover the touched paths; the rotating-sender path was
+  checked on kimi S640 ring, S128 linear and GLM rope before being parked).

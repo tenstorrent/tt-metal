@@ -9,14 +9,15 @@ Single source: every locally allocated Q / A CB size is defined once, in `_q_cbs
 
 Symbols: `R = rows_per_a_core`, `E = 4 + Hw`, `Rb`, `Kt_a`, `kb_a` (largest divisor of `Kt_a` ≤ `KB_A_MAX` = 14),
 `kb_q` (largest divisor of `Kt_q` ≤ `KB_Q_MAX` = 8 that fits), `C = q_cols_per_core`, `DEPTH_Q = DEPTH_A = 2`,
+`DEPTH_WQB = 1` (used only with `WQB_ON_WRITER`),
 `DEPTH_PORT = 8`, `R_fin_k ≤ R`, `L` links. Format widths: bf16 2048 B, bf8 1088 B, fp32 4096 B.
 
-## Q core (64 cores; the qr injector declares the same CBs: its `cb_qr_block` is the multicast source slot)
+## Q core (64 cores; the qr senders (`QR_SENDERS_MAX`, default one core on the free row below the Q rectangle) declare the same CBs: their `cb_qr_block` / `cb_q_rot` / `cb_q_trans` / `cb_q_rope_cs` slots are the multicast staging slots)
 
 | CB | Capacity (pages) | Live set | Axis accounting | Page format | Producer | Consumer | Lifetime | Shares with / why not |
 |----|------------------|----------|-----------------|-------------|----------|----------|----------|-----------------------|
 | `cb_qr_block` | `DEPTH_Q·Rb·kb_q` | `2·Rb·kb_q` (one block computing, one landing) | {q_row: spans → Rb, q_k: streams → kb_q window, q_col: —} | qr dtype (input, never through DEST) | reader (mcast credit) / injector (source) | compute | call | none — the double buffer lets the injector multicast block k+1 during compute of k |
-| `cb_wqb_block` | `DEPTH_Q·kb_q·C` | `2·kb_q·C` | {q_k: streams → kb_q, q_col: spans → C, q_row: —} | weight dtype (input) | reader | compute | call | none — concurrent with `cb_qr_block` |
+| `cb_wqb_block` | `DEPTH_Q·kb_q·C` (`DEPTH_WQB·kb_q·C` with `WQB_ON_WRITER`) | `2·kb_q·C` | {q_k: streams → kb_q, q_col: spans → C, q_row: —} | weight dtype (input) | reader (writer with `WQB_ON_WRITER`) | compute | call | none — concurrent with `cb_qr_block` |
 | `cb_q_interm` | `Rb·C` | `Rb·C` (the accumulating output block) | {q_row: spans → Rb, q_col: spans → C, q_k: — (accumulated)} | Float32 (Q DEST is fp32: `Q_FP32_ACCUMULATE`) | compute | compute | call | cannot be `cb_q_out`: a bf8 out would round every K-block spill |
 | `cb_q_out` | `Rb·C` | `Rb·C` | {q_row: spans → Rb, q_col: spans → C} | Bfp8_b (output ABI) | compute | writer | call | aliasing `cb_qr_block` rejected: differing page format; 11 KiB |
 
@@ -40,7 +41,7 @@ Q total: `2·Rb·kb_q·2048 + 2·kb_q·C·w + Rb·C·(4096 + 1088)` (w = 1088 bf
 Kimi (Rb 5, kb_q 8, C 2, bf8): 160 + 34 + 40 + 10.6 ≈ 245 KiB. S=2560 (Rb 20): 640 + 34 + 160 + 42 ≈ 876 KiB.
 Scales with Rb·kb_q (q_row x q_k) and Rb·C; `kb_q` is clamped down when the budget does not hold it.
 
-## A core (num_a_cores; Kimi 20; the [wk|wp] injector declares the same CBs as its multicast source slots)
+## A core (num_a_cores; Kimi 20; the [wk|wp] senders (`KW_SENDERS_MAX`, default one core at the port row's right end) declare the same CBs as their multicast staging slots)
 
 | CB | Capacity (pages) | Live set | Axis accounting | Page format | Producer | Consumer | Lifetime | Shares with / why not |
 |----|------------------|----------|-----------------|-------------|----------|----------|----------|-----------------------|
@@ -119,8 +120,8 @@ All per-core totals ≤ ~900 KiB on every INPUTS entry, under the Blackhole L1 b
 | Tensor | DRAM crossings | Why that many | Cross-core traffic added |
 |--------|----------------|---------------|--------------------------|
 | hidden_states (2.29 MB) | 1 | each row band read once by its A core; the second matmul pass re-pushes the resident band | 0 |
-| qr (0.49 MB) | 1 | read once by the qr injector | multicast once to 64 Q cores (one tree, ≤16 KiB transfers) |
-| wk (0.24 MB) + weights_proj (0.11 MB) | 1 | read once by the [wk\|wp] injector | multicast once to the A cores |
+| qr (0.49 MB) | 1 | read once by the qr sender(s) | multicast once to 64 Q cores on NoC1 (`QR_MCAST_NOC`) |
+| wk (0.24 MB) + weights_proj (0.11 MB) | 1 | read once by the [wk\|wp] sender(s) | multicast once to the A cores on NoC1 (`KW_MCAST_NOC`) |
 | wq_b (6.68 MB) | 1 | each Q core reads only its columns | 0 |
 | k_norm γ, β (16 KiB) | Rb (one read per A core holding a fin-k row; Kimi 5 per chip) | 16 KiB per fin core is below the cost of a third multicast channel; 80 KiB per chip | 0 |
 | positions (12 B) | 1 per kernel that needs them | must be read on device every call | 0 |

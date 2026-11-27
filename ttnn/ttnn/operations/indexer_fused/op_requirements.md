@@ -89,7 +89,7 @@ DeepSeek-V3.2 68.8 / 72.6 (target 47.0). GLM zones: the qr stream ends at ~50-53
 ~3.5 µs last-K-block compute + 4.8-5.9 µs rope stage + ~2.5 µs writes — the Q tail, not the constants' arrival
 (front-loading them was measured 2-3 µs slower).
 
-### [ ] Refinement 2 — Unstarve the shared-operand reads (both injectors) on the perf-flagged case
+### [x] Refinement 2 — Unstarve the shared-operand reads (both injectors) on the perf-flagged case
 
 **Type**: perf (local data movement; not a cross-device item)
 
@@ -114,6 +114,16 @@ multi-sender redistribution (l1_write) is not modelled, so the end-to-end delta 
 
 **Done when**: fastest chip lower beyond noise and slowest chip not higher on the perf-flagged case
 (`eval.ccl_perf compare` against the 44.67 µs baseline), the golden suite green, and no regression across the guard set.
+
+**Outcome**: 44.60 → 37.89 µs fastest, 48.04 → 40.78 µs slowest (`compare`: win); GLM rope 58.14 → 50.26, DeepSeek rope
+68.76 → 62.81. The win came from moving both multicasts (and their senders) to NoC1, off the NoC0 links carrying the
+receivers' wq_b / hidden DRAM reads. Rotating front-loaded senders (the suggested lever) and wq_b streamed by the Q writer
+measured slower; both are parked as knobs at byte-identical defaults (`QR_SENDERS_MAX = KW_SENDERS_MAX = 1`,
+`WQB_ON_WRITER = False`). Now: A matmuls end at ~25 µs and the exchange tail (Refinement 3) ends at ~38 µs, level with the Q
+stream (~38 µs), which is bound by the per-round coupling of the qr multicast handshake (~2.8 µs per 80 KB round alone)
+with the wq_b block read (the wq_b read alone ~33 µs at one block in flight, ~200 GB/s). Next: pipeline qr rounds (ack
+round k+1 before waiting for k, or larger `kb_q` rounds) and the bank-stride wq_b column map (Refinement 4); not done here
+because both reshape the Q stream, which is Refinement 4's scope, and the A tail must shrink first for either to show.
 
 ### [ ] Refinement 3 — OVERLAP: hide the k/w exchange tail behind local work
 
