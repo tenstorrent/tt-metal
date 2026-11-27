@@ -149,3 +149,7 @@ bh-glx-120-a07u08 first while it is idle or runs a job of ours: it takes our CPU
 | 241889 | bh-glx-120-a07u08 | bh_wan_machines | cpu | 11-27 11:49:57 PST | 11-27 12:13:15 PST | COMPLETED rc=0 | t832 scoring 18 clips |
 | 241890 | bh-glx-120-a07u02 | bh_wan_machines | cpu | 11-27 12:14:04 PST | 11-27 12:37:58 PST | COMPLETED rc=0 | t832 scoring 18 clips |
 | 241904 | bh-glx-120-a07u08 | bh_wan_machines | cpu | 11-27 12:17:28 PST | 11-27 12:22:53 PST | COMPLETED rc=0 | t832 scoring 17 clips |
+| 241933 | bh-glx-120-a07u02 | bh_wan_machines | cpu | 11-27 14:12:34 PST | 11-27 14:37:59 PST | COMPLETED rc=0 | t774 scoring 12 clips |
+| 241934 | bh-glx-120-a06u08 | bh_wan_machines | cpu | 11-27 14:22:31 PST | 11-27 14:48:02 PST | COMPLETED rc=0 | t774 scoring 12 clips |
+| 242056 | bh-glx-120-a07u02 | bh_wan_machines | cpu | never started | - | PENDING exit=0:0 | t774 scoring 12 clips |
+| 242075 | bh-glx-120-a06u08 | bh_wan_machines | cpu | never started | - | PENDING exit=0:0 | t774 scoring 4 clips |
