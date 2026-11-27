@@ -203,13 +203,15 @@ class Server:
         return web.json_response(self.stats())
 
     async def policy(self, request):
-        """POST /admin/policy?name=<ratio|decode_first|...>[&k=N][&max_wait_s=S]: the loop's choice between a prefill
-        pass and a decode pass from its next choice on."""
+        """POST /admin/policy?name=<ratio|decode_first|...>[&k=N][&max_wait_s=S][&queue=fifo|srpt|sjf]: the loop's
+        choice between a prefill pass and a decode pass from its next choice on, and the prefill queue's order."""
         q = request.query
         try:
             name = q["name"]
             k = int(q["k"]) if "k" in q else None
             wait = float(q["max_wait_s"]) if "max_wait_s" in q else None
+            queue = q.get("queue")
+            assert queue in (None, "fifo", "srpt", "sjf"), f"queue={queue}"
             from models.experimental.hy4_preview.fused.serve import policy as pol
 
             described = pol.make(name, self.scheduler.cfg.policy_k if k is None else k,
@@ -217,8 +219,8 @@ class Server:
                                  self.scheduler.cfg.prefill_cap).describe()  # fmt: skip
         except Exception as e:
             return web.json_response({"error": f"name=<policy>[&k=N][&max_wait_s=S]: {e}"}, status=400)
-        self.scheduler.set_policy(name, k, wait)
-        return web.json_response({"policy_asked": described})
+        self.scheduler.set_policy(name, k, wait, queue)
+        return web.json_response({"policy_asked": described, "queue": queue or self.scheduler.queue})
 
     async def clear_store(self, request):
         """POST /admin/clear_store: every stored conversation is forgotten once no request is being served (GET

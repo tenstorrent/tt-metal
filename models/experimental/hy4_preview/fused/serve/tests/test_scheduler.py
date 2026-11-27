@@ -773,5 +773,8 @@ def test_sjf_queue_takes_the_shortest_job():
     sched.start()
     assert client.wait(long_, short_) == ["length"] * 2
     assert short_.t_pf_start < long_.t_pf_start
+    assert sched.queue == "sjf" and sched.stats()["queue"] == "sjf"
+    sched.set_policy("ratio", 4, 2.0, queue="fifo")
+    assert sched.queue == "fifo"
     sched.stop()
     assert sched.fatal is None

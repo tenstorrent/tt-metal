@@ -133,6 +133,7 @@ class Scheduler:
     def __init__(self, cfg: ServeConfig, engine, eos_id: Optional[int] = None, on_done: Optional[Callable] = None):
         self.cfg, self.engine, self.eos_id, self.on_done = cfg, engine, eos_id, on_done
         self.policy = pol.make(cfg.policy, cfg.policy_k, cfg.max_wait_s, cfg.prefill_cap)
+        self.queue = cfg.queue  # the prefill queue's order (set_policy(queue=) changes it while serving)
         assert (engine.rows, engine.chunk) == (cfg.rows, cfg.chunk), (engine.rows, engine.chunk, cfg.rows, cfg.chunk)
         # an engine on the device says how many frames its pool has and how long a conversation may be (its key
         # store and workbench); the emulated one takes the configuration's
@@ -229,7 +230,7 @@ class Scheduler:
             waiting_row=len(self.ready), rows_bound=sum(r is not None for r in self.rows),
             kv_used_tokens=self.store.used_tokens, kv_capacity_tokens=self.store.capacity_tokens,
             kv_conversations=sum(1 for c in self.store.conversations.values() if c.frames),
-            store=vars(self.store.stats).copy(), policy=self.policy.describe(), queue=self.cfg.queue,
+            store=vars(self.store.stats).copy(), policy=self.policy.describe(), queue=self.queue,
             block_max=self.block_max, rows_in_passes=getattr(e, "rows_in_passes", None),
             blocks_by_rows={str(k): v for k, v in sorted(getattr(e, "block_rows", {}).items())},
             blocks_drafts_accepted={f"{k}:{a}": v for (k, a), v in sorted(getattr(e, "accepted", {}).items())},
@@ -252,9 +253,13 @@ class Scheduler:
             for req in list(self.wait_kv) + list(self.pfq) + list(self.ready) + [r for r in self.rows if r is not None]:
                 req.emit(None, "error: the device thread stopped")
 
-    def set_policy(self, name: str, k: Optional[int] = None, max_wait_s: Optional[float] = None) -> None:
+    def set_policy(self, name: str, k: Optional[int] = None, max_wait_s: Optional[float] = None, queue: Optional[str] = None) -> None:
         """From any thread: how the loop chooses between a prefill pass and a decode pass, from its next choice on
-        (policy.make's names; k and max_wait_s default to the configuration's)."""
+        (policy.make's names; k and max_wait_s default to the configuration's); queue: the prefill queue's order
+        (fifo | srpt | sjf; None: as it is)."""
+        if queue is not None:
+            assert queue in ("fifo", "srpt", "sjf"), queue
+            self.queue = str(queue)
         self._policy_next = (str(name), self.cfg.policy_k if k is None else int(k),
                              self.cfg.max_wait_s if max_wait_s is None else float(max_wait_s))  # fmt: skip
         self._wake.set()
@@ -315,7 +320,7 @@ class Scheduler:
             rows_free=self.cfg.rows - active,
             ready=want - active,
             decode_since_prefill=self._decode_since_prefill,
-            next_prefill_passes=pol.pick_prefill(self.pfq, self.cfg.queue).passes_left if self.pfq else 0,
+            next_prefill_passes=pol.pick_prefill(self.pfq, self.queue).passes_left if self.pfq else 0,
             prefill_since_decode=self._prefill_since_decode,
             unbound=min(len(self.ready), self.cfg.rows - bound),
             decoding=tuple((r.max_new, r.generated) for r in self.rows if r is not None),
@@ -447,7 +452,7 @@ class Scheduler:
         self.ready.append(req)
 
     def _prefill_pass(self) -> None:
-        req = pol.pick_prefill(self.pfq, self.cfg.queue)
+        req = pol.pick_prefill(self.pfq, self.queue)
         e = self.engine
         if self.bench is not req:
             other = self.bench
