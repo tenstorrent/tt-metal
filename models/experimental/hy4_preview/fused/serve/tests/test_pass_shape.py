@@ -72,3 +72,9 @@ def test_default_is_consistent_with_its_table():
     assert PS.table_ms((2,)) == 26.418 and PS.table_ms((4,)) == 29.872 and PS.table_ms((1,) * 8) == 33.477
     assert PS.table_ms((2,), "before") == 29.476 and PS.table_ms((4,), "before") == 31.242
     assert PS.BEFORE.row_ms == pytest.approx(0.836, abs=0.01) and shape.row_ms == pytest.approx(1.18, abs=0.01)
+
+
+def test_context_term():
+    assert PS.context_ms(PS.TABLE_CONTEXT) == 0.0
+    assert PS.context_ms(535_958) == pytest.approx(0.435, abs=0.01)  # (21 layers x 21.6 us measured: 0.45 ms)
+    assert -0.1 < PS.context_ms(16_384) < 0.0

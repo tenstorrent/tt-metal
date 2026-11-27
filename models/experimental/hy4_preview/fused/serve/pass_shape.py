@@ -22,7 +22,7 @@ plane is from the table; ``table_ms`` gives a measured layout itself.
 What is NOT in it: the host's part of a pass in the loop (the writes before it and the reads behind it: ``host_ms``,
 0 unless given), the prefill stack, and the contexts: the table is measured at the AgentX contexts (median 94K, one
 conversation at 536K in the layouts of 8), and a full-indexer layer's scan follows its longest row's context by a
-few microseconds a layer (goal50/shape/NOTES.md, the scan by context).
+few microseconds a layer (``context_ms``; goal50/shape/NOTES.md, the scan by context).
 """
 
 from __future__ import annotations
@@ -90,6 +90,20 @@ class PassShape:
         this one and nothing else ran)."""
         widths = [int(w) for w in widths]
         return 1e3 * self.tokens_per_ms(widths, accept) / len(widths)
+
+
+# A full-indexer layer's scan follows its LONGEST row's context (the rows' scan cores are parallel): 0.0015 us a
+# stripe row a layer (goal50/shape/NOTES.md step 3: one row at 16K / 94K / 215K / 536K: 24.6 / 28.5 / 33.1 / 50.1 us
+# a scan on one chip), 32 positions a stripe row, 21 full-indexer layers.
+SCAN_MS_PER_POSITION = 21 * 0.0015e-3 / 32
+TABLE_CONTEXT = 93_654  # the median context: where the table's small layouts were measured
+
+
+def context_ms(longest_context: int) -> float:
+    """What a pass costs more (or less) than the table's when the longest context of its rows is ``longest_context``
+    positions instead of the median one: + 0.44 ms at 536K, - 0.08 at 16K. Add it to pass_ms when the scheduler knows
+    the contexts; the layouts of 8 conversations in the table already hold the 536K conversation."""
+    return SCAN_MS_PER_POSITION * (int(longest_context) - TABLE_CONTEXT)
 
 
 def fit(table, steps_ms: float = 0.0, source: str = "") -> PassShape:
