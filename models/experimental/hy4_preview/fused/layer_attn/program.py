@@ -593,6 +593,7 @@ class AttnLayer:
         act_unicast=None,
         post_unicast=None,
         x4=None,
+        live=None,
     ):
         """parse_only: every chip's sender is built parse-only (layer_common Sender(parse_page=...)): it writes its
         argument table as it read it to arena offset A_PARSE on the sender core and sends nothing; ``parsed`` then
@@ -681,8 +682,18 @@ class AttnLayer:
         assert self.x4 in ("col", "col2", "push", "quad"), self.x4
         if rows != L.ROWS or virtual is not None:
             self.x4 = "col"
+        # live (8 rows, x4 "col"; None: HY4_ATTN_LIVE=1): X4's payloads hold the partials of the rows in use only
+        # (kernels/attn_live.hpp): the pass's live mask is one host-written word on every core (set_live; every row
+        # at construction), the coordinator hands its ops over with the bytes of the rows sent (the sender's
+        # hand-over words), a merge core takes its row's partial at its place in a landing. The attention cores, the
+        # relays, the merge kernel, the post hub and every count are what they were. A second program set on a host
+        # takes the host's (the mask and the words are the host's).
+        if live is None:
+            live = _os.environ.get("HY4_ATTN_LIVE", "0") == "1" if host is None else host.live
+        self.live = bool(live) and rows == L.ROWS and self.x4 == "col" and (host is None or host.rows == L.ROWS)
+        assert host is None or host.rows != L.ROWS or self.live == host.live, "a second set has its host's live form"
         if host is None:
-            self.n_words = A_WORDS if rows == L.ROWS and self.x4 == "col" else WORDS16
+            self.n_words = A_WORDS if rows == L.ROWS and self.x4 == "col" and not self.live else WORDS16
             self.arena = tp.core_buffer(mesh_device, tp.grid_set(mesh_device), self.lay.arena, ttnn.uint32, width=256)
             self.words = tp.core_buffer(
                 mesh_device, tp.grid_set(mesh_device), 4 * self.n_words, ttnn.uint32, width=self.n_words
@@ -695,8 +706,17 @@ class AttnLayer:
         self.mask = (
             None if rows == L.ROWS else tp.core_buffer(mesh_device, tp.grid_set(mesh_device), 64, ttnn.uint32, width=16)
         )
+        self.live_mask = self._live_set = None
+        if self.live:
+            self.live_mask = (
+                tp.core_buffer(mesh_device, tp.grid_set(mesh_device), 64, ttnn.uint32, width=16)
+                if host is None
+                else host.live_mask
+            )
         self.parse = tp.core_buffer(mesh_device, [SENDER], Sender.PARSE_PAGE_BYTES, ttnn.uint32) if parse_only else None
         ttnn.synchronize_device(mesh_device)
+        if self.live and host is None:
+            self.set_live()  # (a zeroed mask would send row 0 alone)
         self.arena_address = tp.address(self.arena)
         self.words_address = tp.address(self.words)
         self.t = tp.Transport(
@@ -1995,6 +2015,7 @@ class AttnLayer:
             relay_defines += [("HY4A_COL_PARTS", f"{L.ROWS // COL2_USERS}u")]
         desc.kernels = list(desc.kernels) + [self._dm(relay, merge_set, rt, b0, ttnn.NOC.NOC_0, defines=relay_defines)]
         io = [self.kv, self.sel, self.q, self.out] + sm.io_extra() + ([self.mask] if r16 else [])
+        io += [self.live_mask] if self.live else []
         if stage != "all":
             return desc, io
 
@@ -2009,7 +2030,7 @@ class AttnLayer:
                 self.wait_limit,
                 served=self.aword(W_SERVED),
                 parse_page=tp.address(self.parse) if self.parse_only else None,
-                handovers=self.aword(W_HAND) if r16 or col2 else None,
+                handovers=self.aword(W_HAND) if r16 or col2 or self.live else None,
             )
             if not root:
                 t.reduce_ops(sender, coord)
@@ -2083,9 +2104,10 @@ class AttnLayer:
                 + [col_ops.get(g, NONE) for g in range(8)]
                 + [att(u, 0) for u in range(L.ROWS)]
                 + ([] if r16 else sequence)
+                + ([self.aword(W_HAND)] if self.live else [])
             )
             coord_kernel = "attn_coord16.cpp" if r16 else "attn_coord.cpp"
-            coord_defines = []
+            coord_defines = list(self.live_defines())
             if col2:
                 # the lane of a column op: the fabric connection its first hop takes
                 node = lambda p: self.mesh.get_fabric_node_id(ttnn.MeshCoordinate(*p))
@@ -2178,7 +2200,8 @@ class AttnLayer:
                     ttnn.NOC.NOC_1,
                     ct=ct + ([M_CTL] if r16 else []),
                     defines=([("HY4A_SINK_ARGS", "1")] if self.sink_args else [])
-                    + ([("HY4A_FIXED_ORDER", "1")] if self.fixed_order else []),
+                    + ([("HY4A_FIXED_ORDER", "1")] if self.fixed_order else [])
+                    + self.live_defines(),
                 ),
                 ttnn.KernelDescriptor(
                     kernel_source=str(KERNEL_DIR / ("attn_merge16_compute.cpp" if r16 else "attn_merge_compute.cpp")),
@@ -2529,6 +2552,23 @@ class AttnLayer:
     # ------------------------------------------------------------------------------------------ host side
     def _replicated(self, data, dtype, layout=ttnn.ROW_MAJOR_LAYOUT):
         return ttnn.from_torch(data, dtype=dtype, layout=layout, mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh))
+
+    def live_defines(self):
+        return [("HY4A_LIVE", f"{tp.address(self.live_mask)}u")] if self.live else []
+
+    def set_live(self, mask=0xFF):
+        """live=True: the rows in use in the next passes, bit u = token row u (it stays until the next call; every
+        row at construction). One host write of a word to every core of every chip (the mask is the host set's: a
+        second program set's call writes the same tensor). A row whose bit is clear must idle (no token: its count
+        in the selection is 0); its partials do not travel in X4."""
+        assert self.live and 0 <= mask < (1 << L.ROWS), mask
+        words = torch.zeros(self.grid[0] * self.grid[1], 16, dtype=torch.int32)
+        words[:, 0] = mask
+        ttnn.synchronize_device(self.mesh)
+        ttnn.copy_host_to_device_tensor(self._replicated(words, ttnn.uint32), self.live_mask)
+        ttnn.synchronize_device(self.mesh)
+        owner = self if self.host is None else self.host
+        owner._live_set = mask
 
     def set_mask(self, mask=0xFFFF):
         """The pass's row mask (16 rows): bit r = token row r is live. A host write of one word per core; a row that
@@ -3089,7 +3129,7 @@ class AttnLayer:
         tensors += [self.key_wb, self.key_h, self.key_frames.tensor if self.key_frames is not None else None]
         tensors += [self.f] if self.f is not self.site_f else []
         if self.host is None:  # (a second program set leaves its host's tensors and the streams it reads alone)
-            tensors += [self.arena, self.words, self.xn, self.y, self.site_f, self.streams]
+            tensors += [self.arena, self.words, self.xn, self.y, self.site_f, self.streams, self.live_mask]
             tensors += [self.site.coef, self.site.stat]
         for prog in (self.pre, self.query, self.post):
             if prog is not None:

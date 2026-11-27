@@ -340,7 +340,7 @@ def check_p2(case, stage, label):
         if p < 0.999:
             failed.append(f"chip {coord}: post partial pcc {p:.5f}")
         partials[coord] = v["out"]
-    if case.virtual is not None and case.virtual[0] and case.n_rows == L.ROWS:
+    if case.virtual is not None and case.virtual[0] and case.n_rows == L.ROWS and not getattr(a, "live", False):
         # the last column op's own copy on core VIRT: this chip's partials of that head group, as they were sent
         (coord,) = topo.chips
         g = case.virtual[0][-1]

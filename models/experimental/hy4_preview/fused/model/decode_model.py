@@ -741,8 +741,9 @@ class DecodeModel:
         return ms
 
     def live_row_tensors(self) -> list:
-        """The MLP halves' row-mask words that are device tensors of their own (the host writes them: _set_live_rows)."""
-        out = []
+        """The MLP halves' row-mask words that are device tensors of their own, and the attention half's live mask
+        (AttnLayer(live=True)): what the host writes when the rows in use change (_set_live_rows)."""
+        out = [self.st.a.live_mask] if getattr(self.st.a, "live", False) else []
         for m in self.st.mlps.values():
             rows = getattr(getattr(m, "op", None), "rows", None)
             if getattr(m, "row_mask", False) and isinstance(rows, ttnn.Tensor):
@@ -751,7 +752,8 @@ class DecodeModel:
 
     def _set_live_rows(self, active) -> None:
         """Tell the MLP half which rows decode in this pass (one host write to all chips, one word for every MoE
-        layer), only when the set differs from what the device holds. The first step (it compiles) and the step that
+        layer), and the attention half when its X4 follows the rows in use (AttnLayer(live=True): one more word on
+        every core), only when the set differs from what the device holds. The first step (it compiles) and the step that
         is captured run with all rows; the write is made here, with the pass's other inputs: after the pass before
         has completed (step synchronizes) and before this one is queued or captured."""
         mask = sum(1 << r for r in range(ROWS) if active[r])
@@ -765,6 +767,9 @@ class DecodeModel:
             if m is not None and getattr(m, "row_mask", False) and isinstance(getattr(m.op, "rows", None), ttnn.Tensor):
                 m.set_rows(mask)
                 wrote = True
+        if getattr(self.st.a, "live", False):
+            self.st.a.set_live(mask)
+            wrote = True
         self._rows_mask = mask if wrote else (1 << ROWS) - 1
 
     def _launch(self, after=None):

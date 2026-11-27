@@ -1,0 +1,153 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Program P2 with X4 cut to the rows in use (AttnLayer(live=True); kernels/attn_live.hpp), run alone: the rungs and
+the checks of test_p2.py (its Case2 and check_p2: the words at rest, the partials, ctx of every LIVE row against the
+merge of the device partials of the chips that land on it, the post partial, F against the two-stage sum), per live
+mask. A row that is not live keeps the test's selection (rows are read for it), so its attention core leaves a
+partial that is not empty: nothing of it may reach a live row.
+
+    HY4_MOCK=1 ... pytest <this file> -k mock
+    TT_METAL_OPERATION_TIMEOUT_SECONDS=15 pytest <this file> -x -k "rung and solo_x4"     (one chip, no fabric)
+    then "rung and pair_col", "rung and col8", "rung and galaxy"
+    HY4_P2_LIVE_MASKS="all,four" picks the masks (default: every one of MASKS)
+
+Also checked here: per chip and sender op the hand-overs the sender closed (one each), and on the one-chip rung
+with virtual partners the bytes of the last column op as they were sent: the live rows' partials in row order.
+test_equal: the 32-chip P2 with every row live against the same P2 built without ``live``: F equal in every bit.
+Lines start with HY4_SHAPE.
+"""
+
+import os
+
+import pytest
+import torch
+from loguru import logger
+
+import ttnn
+from models.experimental.hy4_preview.fused.layer_attn import program as A
+from models.experimental.hy4_preview.fused.layer_attn.tests.test_p1 import galaxy
+from models.experimental.hy4_preview.fused.layer_attn.tests.test_p2 import RUNGS, Case2, check_p2, stage_times
+from models.experimental.hy4_preview.fused.projections import layout as L
+
+MASKS = {"all": 0xFF, "four": 0x0F, "sparse": 0xA5, "two": 0x03, "one": 0x10, "none": 0x00}
+PICK = [m for m in os.environ.get("HY4_P2_LIVE_MASKS", ",".join(MASKS)).split(",") if m]
+LIVE_RUNGS = ["solo", "solo_x4", "pair_col", "pair_row", "square", "col8", "row4", "galaxy"]
+
+
+class LiveCase(Case2):
+    def prefill(self):
+        super().prefill()
+        self.a.set_live(self.mask)
+
+    def virtual_mask(self):
+        return self.mask or 1  # (no row live: row 0's partials travel)
+
+
+def sent_rows(mask):
+    rows = [u for u in range(L.ROWS) if (mask >> u) & 1]
+    return rows or [0]
+
+
+def check_live(case, label):
+    """The sender's count of closed hand-overs per op; the last column op's bytes on the virtual core."""
+    a, failed = case.a, []
+    words = a.read_words()
+    sender = A.SENDER[1] * a.grid[0] + A.SENDER[0]
+    for coord, asked in a.hand_overs.items():
+        closed = [int(words[coord][sender][A.W_HAND + 4 * k + 3]) for k in range(len(asked))]
+        if closed != asked:
+            failed.append(f"chip {coord}: the sender closed {closed} hand-overs per op, asked {asked}")
+        heads = [int(words[coord][sender][A.W_HAND + 4 * k]) for k in range(len(asked))]
+        want = (1 << 31) | (len(sent_rows(case.mask)) * A.PART)
+        if any(h not in (0, want) for h in heads):
+            failed.append(f"chip {coord}: hand-over words {[hex(h) for h in heads]}, wanted 0 or {hex(want)}")
+    if case.virtual is not None and case.virtual[0]:
+        (coord,) = a.topo.chips
+        g = case.virtual[0][-1]
+        image = a.read_arena(coord)
+        v = a.read_p2(coord, image)
+        sent = a.arena_bytes(image, A.VIRT, 0, A.GROUP_BYTES)
+        tiles = A.PART // A.ROW_TILE
+        same = True
+        for k, u in enumerate(sent_rows(case.mask)):
+            part = L.from_row_tiles(A.bytes_bf16(sent[k * A.PART : (k + 1) * A.PART], (tiles, A.ROW_TILE // 2)))
+            heads = slice(8 * g, 8 * g + 8)
+            same &= torch.equal(part[:, 0], v["max"][u, heads]) and torch.equal(part[:, 1], v["sum"][u, heads])
+            same &= torch.equal(part[:, L.TILE :], v["o"][u, heads])
+        if not same:
+            failed.append(f"the payload of the column op for group {g} is not the sent rows' partials in row order")
+    logger.info(
+        f"HY4_SHAPE {label}: rows sent {sent_rows(case.mask)}; hand-overs closed as asked on {len(a.hand_overs)} chips: "
+        f"{not any('hand-overs' in f for f in failed)}; failures {failed or 'none'}"
+    )
+    assert not failed, f"{label}: " + "; ".join(failed[:6])
+
+
+def make(mesh_device, rung, mask, **kw):
+    chips, stage = RUNGS[rung]
+    if rung == "solo_x4":
+        kw["virtual"] = (list(range(1, 8)), [1, 2, 3])
+    case = LiveCase(mesh_device, chips=chips, live=True, mask=MASKS[mask], sink_args=True, fixed_order=True, **kw)
+    assert case.a.live
+    if case.virtual is not None:  # (the partners' landings: the sent rows' partials, as the partners would send them)
+        real = case.a.p2_virtual_prefill
+        case.a.p2_virtual_prefill = lambda col, row, m=None: real(col, row, case.virtual_mask())
+    return case, stage
+
+
+@galaxy
+def test_mock(mesh_device):
+    """The 32-chip P2 in the live form compiles (the coordinator and the merge cores with HY4A_LIVE, the sender with
+    its hand-over words)."""
+    case, stage = make(mesh_device, "galaxy", "four")
+    case.prefill()
+    case.a.run_p2(stage)
+    logger.info(f"HY4_SHAPE p2 live: the 32-chip P2 built; hand-overs per op {sorted(set(map(tuple, case.a.hand_overs.values())))}")
+
+
+@galaxy
+@pytest.mark.parametrize("mask", PICK)
+@pytest.mark.parametrize("rung", LIVE_RUNGS)
+def test_rung(mesh_device, rung, mask):
+    timing = bool(os.environ.get("HY4_ATTN_TIMING"))
+    case, stage = make(mesh_device, rung, mask, timing=timing)
+    a = case.a
+    for step in ("", " step 2"):  # the second step: the same inputs through the same words, landings and stagings
+        case.prefill()
+        ttnn.synchronize_device(mesh_device)
+        a.run_p2(stage)
+        if A.is_mock():
+            return
+        ttnn.synchronize_device(mesh_device)
+        label = f"p2 live {rung} mask {mask}{step}"
+        check_live(case, label)
+        check_p2(case, stage, label)
+        if timing and stage == "all" and not step:
+            stage_times(case, label)
+
+
+@galaxy
+def test_equal(mesh_device):
+    """Every row live: F of the live form against F of the form without it, on the same inputs (one mesh, the two
+    layers one after the other)."""
+    out = {}
+    for live in (False, True):
+        chips, stage = RUNGS[os.environ.get("HY4_P2_LIVE_EQUAL", "galaxy")]
+        cls = LiveCase if live else Case2
+        case = cls(mesh_device, chips=chips, sink_args=True, fixed_order=True, **(dict(live=True) if live else {}))
+        case.prefill()
+        ttnn.synchronize_device(mesh_device)
+        case.a.run_p2(stage)
+        if not A.is_mock():
+            ttnn.synchronize_device(mesh_device)
+            check_p2(case, stage, f"p2 {'live form' if live else 'as it was'}")
+            out[live] = case.a.read_root()["f"]
+        ttnn.deallocate(case.kv)
+        ttnn.deallocate(case.sel)
+        case.a.release()
+    if A.is_mock():
+        return
+    wrong = int((out[True] != out[False]).sum())
+    logger.info(f"HY4_SHAPE p2 live against the form without it, every row live: F differs in {wrong} of {out[True].numel()}")
+    assert wrong == 0
