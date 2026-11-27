@@ -5,7 +5,7 @@
 #   run791.sh <snap> profile <op> <rows> [arm] [counters]                      one op under the device profiler
 #                                                                              -> $R/prof_<snap>/<op>_<rows>_<arm>/zones.json
 # <op>: ff1|to_qkv|to_out|ff2. <rows>: per-device rows (9216 = 10 s t2v, 6112 = 6 s t2v). [arm]: table (default) or
-# m,k,n,sb_h,sb_w,last:hifi2|lofi. [counters]: TT_METAL_PROFILE_PERF_COUNTERS bit field (default 7: fpu, pack, unpack).
+# m,k,n,sb_h,sb_w,last:hifi2|lofi. [counters]: TT_METAL_PROFILE_PERF_COUNTERS bit field (default 0: the csv's counter rows carry no names).
 #   run791.sh <snap> arm <name> <frames> <quality|speed> <agmm> <ffup> <qkv> [edges]   e2e clips (test_t791_drive.py)
 #                                                                              -> $R/out_<name>_f<frames>/, complete_<set>
 #   run791.sh <snap> diag <name> <frames> <agmm> <ffup> <qkv> [edges]          cross-chip matmul time per op, one clip
@@ -30,7 +30,7 @@ for f in $W/ttnn/ttnn/_ttnn.so $W/build_Release/lib/_ttnncpp.so; do [ -r $f ] ||
 source /home/smarton/fasth3/tt-metal/python_env/bin/activate
 export LD_LIBRARY_PATH=$W/build_Release/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 export TT_METAL_HOME=$W PYTHONPATH=$S:$W/ttnn:$W/tools PYTHONDONTWRITEBYTECODE=1 TMPDIR=$R/tmp HF_HUB_OFFLINE=1
-export TT_METAL_CACHE=$R/jit
+export TT_METAL_CACHE=$R/jit_$SNAP  # per snapshot: p2 changes SUM_COUNT, which firmware and kernels must share
 unset CI LTX_TRACED H3_SOL_ATTN H3_SOL_TAU MINIMAX_H3_SDPA_MM_FIDELITY MINIMAX_H3_RECAPTURE_KEEPS_AUDIO MINIMAX_H3_DIT_FSDP \
   MINIMAX_H3_TOPOLOGY MINIMAX_H3_ADALN_PRECOMPUTE MINIMAX_H3_ADALN_PRECOMPUTE_ROWS MINIMAX_H3_AGMM_MODE \
   MINIMAX_H3_FF_UP_MM_FIDELITY MINIMAX_H3_QKV_MM_FIDELITY MINIMAX_H3_AGMM_PIN_5376_5376 MINIMAX_H3_AGMM_PIN_5376_7168 \
@@ -58,7 +58,7 @@ case $MODE in
     if [ $MODE = profile ]; then A=${3:-table}; OUT=$R/prof_$SNAP/${OP}_${ROWS}_$(echo "$A" | tr ',:' '__')
       # sum zones and hardware counters only work with the legacy device profiler, never with accumulate mode
       export T791_MODE=profile T791_ARM=$A TT_METAL_DEVICE_PROFILER=1 TT_METAL_PROFILER_SUM=1 \
-        TT_METAL_PROFILE_PERF_COUNTERS=${4:-7} TT_METAL_PROFILER_MID_RUN_DUMP=1 \
+        TT_METAL_PROFILE_PERF_COUNTERS=${4:-0} TT_METAL_PROFILER_MID_RUN_DUMP=1 \
         TT_METAL_PROFILER_DISABLE_PUSH_TO_TRACY=1 TT_METAL_PROFILER_DIR=$OUT/prof; fi;;
   arm) NAME=${1:?name}; FRAMES=${2:?frames}; SET=${3:?quality|speed}; settings "${@:4:4}"
     OUT=$R/out_${NAME}_f$FRAMES; SRC=test_t791_drive.py; KEXPR=test_t791_arm; DONE=complete_$SET
@@ -88,9 +88,9 @@ echo "[t791] $ID host=$(hostname) head=$(cat $S/SNAP_HEAD) $(date '+%F %T %Z')" 
 timeout --foreground -k 10 $((left - 5)) python -u -m pytest -c $S/pytest.ini --rootdir=$S -sv -p no:cacheprovider \
   --timeout=$((left - 15)) "$DRV" -k $KEXPR 2>&1 | tee -a run.log; prc=${PIPESTATUS[0]}
 [ "$DONE" = complete ] || [ ! -e complete ] || mv complete $DONE
-if [ $MODE = profile ] && [ -e $DONE ]; then  # host only: the csv into the zone table, then pack the csv
+if [ $MODE = profile ] && [ -e $DONE ]; then  # the csv becomes zones.json off the device: parse791.sh (job 740 held the box for it)
   csv=$(ls prof/.logs/profile_log_device.csv prof/profile_log_device.csv 2>/dev/null | head -1)
-  if [ -n "$csv" ] && python $D/prof791.py "$csv" zones.json 2>&1 | tee -a run.log; then gzip -1 -f "$csv"; else rm -f $DONE; fi
+  [ -n "$csv" ] || { echo "[t791] no profiler csv" | tee -a run.log; rm -f $DONE; }
 fi
 echo "[t791] $ID rc=$prc done=$([ -e $DONE ] && echo yes || echo no) $(date '+%F %T %Z')" | tee -a run.log
 echo "T791_EXIT=$prc"; exit $prc

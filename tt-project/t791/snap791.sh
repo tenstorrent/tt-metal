@@ -9,7 +9,7 @@
 set -eo pipefail
 N=${1:?name}; C=${2:-HEAD}; P=/home/smarton/fasth3/tt-metal/tt-project; W=$P/worktrees/t791; R=/home/smarton/fasth3/data/t791
 B=$(cat $P/t791/COMMIT.build); sha=$(git -C $W rev-parse "$C^{commit}")
-bad=$(git -C $W diff --name-only $B $sha | grep -vE '^(models/tt_dit/.*\.py|NOTES\.md|ttnn/cpp/.*/device/kernels/[^/]*\.cpp)$' || true)
+bad=$(git -C $W diff --name-only $B $sha | grep -vE '^(models/tt_dit/.*\.py|NOTES\.md|ttnn/cpp/.*/device/kernels/[^/]*\.cpp|tt_metal/hw/inc/hostdev/profiler_common\.h)$' || true)
 [ -z "$bad" ] || { echo "changed since the build $B outside models/tt_dit Python and device kernels: $bad"; exit 2; }
 S=$R/snap/$N; [ ! -e $S ] || { echo "snapshot $N exists"; exit 2; }
 T=$S.tmp; rm -rf $T; mkdir -p $T/models

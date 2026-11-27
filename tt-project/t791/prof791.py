@@ -2,13 +2,15 @@
 """t791: turn the device profiler's csv of one test_t791_ops.py profile job into the zone table of that op.
 
 Usage: prof791.py <profile_log_device.csv> <out.json>
-Per matmul core (a core with one of the MM-* sum zones of the two matmul compute kernels) and per call: the kernel
-span of each processor, the MM-* sums (unpack: waits for in0 and in1; math: wait for a free Dst, matmul issue; pack:
-waits for output room and for math) and the hardware counters as value / reference count. Reported per chip as the
-median over its matmul cores, then as median, min and max over the 32 chips, in ms and as a share of the math
-kernel span. op_ms is a chip's span from its first kernel start to its last kernel end, all cores.
-The warm call is dropped when the profiler gives every call its own run id; otherwise all calls are averaged
-(merged_runs true).
+Per matmul core (a core with the MM-MATH-ISSUE sum zone of the two matmul compute kernels) and per call: the kernel
+span of each processor and every sum zone of the core: the kernels' MM-* sums (unpack: waits for in0, in1, the
+partials and the fused-add operand; math: wait for a free Dst, matmul issue; pack: waits for output room and for
+math; MM-ADDCMUL-PHASE@<risc>: the whole fused bias and addcmul phase) and the CB API's own, named <zone>@<risc>
+(CB-COMPUTE-WAIT-FRONT@TRISC_0: all waits for input; CB-COMPUTE-RESERVE-BACK@TRISC_2: all waits for output room).
+Reported per chip as the median over its matmul cores, then as median, min and max over the 32 chips, in ms and as
+a share of the math kernel span. op_ms is a chip's span from its first kernel start to its last kernel end, all cores.
+The profiler gives every call of every chip its own run id: each chip's first one (the warm call) is dropped;
+a chip with one run id only is averaged whole (merged_runs true).
 """
 import collections
 import json
@@ -49,11 +51,14 @@ def main(path, out):
     assert freq, "no ARCH header line"
     ms = lambda cycles: cycles / (freq * 1e3)
 
-    mm_runs = sorted({k[0] for k in sums if k[4].startswith("MM-")})
-    all_runs = sorted({k[0] for k in spans})
-    runs = mm_runs or all_runs
-    merged = len(runs) < 2
-    keep = set(runs if merged else runs[1:])  # the first run is the warm call
+    chip_runs = collections.defaultdict(set)  # chip -> its run ids, one per call
+    for k in sums:
+        if k[4] == MATH_ZONE:
+            chip_runs[k[1]].add(k[0])
+    merged = any(len(r) < 2 for r in chip_runs.values())
+    keep = set()
+    for r in chip_runs.values():
+        keep.update(sorted(r) if len(r) < 2 else sorted(r)[1:])  # a chip's first run is its warm call
 
     def span(key):  # (total cycles, calls, first start, last end)
         ev = spans.get(key, [])
@@ -64,6 +69,13 @@ def main(path, out):
 
     per_chip = collections.defaultdict(lambda: collections.defaultdict(list))  # (run, chip) -> metric -> [per core]
     math_cores = {(k[0], k[1], k[2]): k[3] for k in sums if k[4] == MATH_ZONE}
+    mm_sums = collections.defaultdict(dict)  # (run, chip, core) -> sum zone -> cycles
+    for (r, c, co, risc, zone), total in sums.items():
+        name = zone if zone.startswith("MM-") and zone != "MM-ADDCMUL-PHASE" else f"{zone}@{risc}"
+        mm_sums[(r, c, co)][name] = mm_sums[(r, c, co)].get(name, 0) + total
+    core_counters = collections.defaultdict(dict)  # (run, chip, core) -> counter -> [value, ref]
+    for (r, c, co, name), v in counters.items():
+        core_counters[(r, c, co)][name] = v
     for (run, chip, core), math_risc in math_cores.items():
         if run not in keep:
             continue
@@ -73,12 +85,11 @@ def main(path, out):
         m = per_chip[(run, chip)]
         m["math_kernel_ms"].append(ms(cyc / calls))
         m["calls"].append(calls)
-        for (r, c, co, risc, zone), total in sums.items():
-            if (r, c, co) == (run, chip, core) and zone.startswith("MM-"):
-                m[zone + "_ms"].append(ms(total / calls))
-                m[zone + "_share"].append(total / cyc if cyc else 0.0)
-        for (r, c, co, name), (value, ref) in counters.items():
-            if (r, c, co) == (run, chip, core) and ref:
+        for zone, total in mm_sums[(run, chip, core)].items():
+            m[zone + "_ms"].append(ms(total / calls))
+            m[zone + "_share"].append(total / cyc if cyc else 0.0)
+        for name, (value, ref) in core_counters[(run, chip, core)].items():
+            if ref:
                 m["ctr_" + name].append(value / ref)
     # the chip's whole span and its data-movement kernels, all cores
     edges = collections.defaultdict(lambda: [None, None])
