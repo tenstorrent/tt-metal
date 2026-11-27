@@ -4,6 +4,8 @@
 #                   weights and converted caches into the node's page cache (FH_PREWARM=1), writes the node facts
 #   FH_MODE=device  runs $FH_JOBDIR/job.sh on the node, ending inside the job's time (at most 30 min); the trees
 #                   must be built for their synced state (a build job does that; device time is not for compiling)
+#   FH_MODE=cpu     no device use: runs $FH_JOBDIR/job.sh on the node's CPUs (scoring, fh-score-run.py), ending
+#                   inside the job's time (at most 30 min); needs no tree
 # Ends itself; writes $FH_JOBDIR/job-<id>.rc ("JOB_RC=<rc> <UTC>") and start/end lines in $F/alloc.log.
 #SBATCH -N 1
 set -o pipefail
@@ -56,6 +58,14 @@ if [ "$FH_MODE" = build ]; then
   done
   if [ -n "$WARM" ]; then left=$((END - $(date +%s) - 60)); timeout $left tail --pid=$WARM -f /dev/null; kill $WARM 2>/dev/null; WARM=; log "page cache read ended"; free -g | sed -n 2p; fi
   log "build job done"; exit 0
+fi
+
+if [ "$FH_MODE" = cpu ]; then
+  export FH_OUT=$J FH_BIN=$F/bin FH_DEADLINE=$((END - 45)); left=$((FH_DEADLINE - $(date +%s) + 15))
+  [ ! -f $J/job.env ] || { set -a; . $J/job.env; set +a; }
+  log "cpu step: job.sh, up to $left s"
+  ( cd $J && timeout --foreground -k 15 $left bash $J/job.sh ) 2>&1 | tee $J/job-$SLURM_JOB_ID.out; rc=${PIPESTATUS[0]}
+  log "cpu step rc=$rc after $(( $(date +%s) - T0 )) s"; exit $rc
 fi
 
 [ "$FH_MODE" = device ] || { log "unknown FH_MODE=$FH_MODE"; exit 5; }

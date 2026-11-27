@@ -371,6 +371,31 @@ converted caches into that node's page cache, which helps the next device job on
 | Toolkit (copied from `tt-project/exabox/remote/` at each submit) | `bin/` |
 | Run folders | `runs/<run>` |
 | Every submit, start and end | `alloc.log` (source of `tt-project/exabox/JOBS.md`) |
+| VBench env for scoring (uv, python 3.10, blx04's `t707/vbench_env` package list with CPU torch and headless OpenCV; `.fh-ok` holds the list's hash) | `vbench_env` |
+| VBench model weights (908 M, file sizes equal to blx04's `t707/vbench_cache`; CLIP under `home/.cache/clip`) | `vbench_cache` |
+| Scoring batches (list, logs, job output; the clips are removed once the logs are fetched) and `env.log` | `score/<run>/b<k>` |
+
+## Scoring on the nodes' CPUs (task #819, user msg 1108)
+
+blx04 serves users and scores at most 4 clips at once; the rest runs here. `harness/bin/fasth3-score --list FILE`
+sends a list with more than 4 clips left to exabox by itself (`--exabox` forces it, `--local` keeps it on blx04);
+`harness/bin/fasth3-score-exabox` is the driver. It copies the clips to `score/<run>/b<k>/clips/`, submits one
+job per batch with `fh-submit.sh --mode cpu` (at most 2 at a time, so device jobs keep room under the 4-node
+limit), polls once a minute over the shared connection, fetches the logs into the list's log files and
+refreshes `JOBS.md`. On the node `remote/fh-score-run.py` runs the same `fasth3-score-clip.py` blx04 runs, 2
+threads per process, up to 24 processes at once (2 CPUs and 9 G each), the fast dimensions of a clip in one
+process and `motion_smoothness` and `dynamic_degree` each in their own. A batch that runs out of time exits 75
+and gets one more 30 min job that keeps the finished parts.
+
+- **A cpu job asks Slurm for a whole node and nothing else**: `-N 1 --exclusive --time=<min>`. The nodes are
+  configured `CPUTot=1 RealMemory=1`, so `--cpus-per-task=48` or `--mem=64G` is refused ("Requested node
+  configuration is not available"). The job sees all 56 CPUs and limits itself.
+- A cpu job takes no device and no hugepages, needs no tree, and is never 20 minutes (8 to 30, 21 for 20).
+- Staging (once, and again when blx04's environment changes): `tt-project/exabox/score-stage.sh req` writes
+  `remote/score-requirements.txt` from blx04's environment, `cache` copies the weights, `env` builds the
+  environment on the login node (`remote/fh-score-env.sh`, about 10 min, log `score/env.log`), `status` exits 0
+  once both are ready. The driver refuses to submit (exit 75, the list then runs on blx04) until they are.
+- The login node has no `libGL.so.1`: the environment uses `opencv-python-headless` of blx04's OpenCV version.
 
 ## Nodes (partition `bh_wan_machines`, read 22:47 PST 2026-11-26)
 

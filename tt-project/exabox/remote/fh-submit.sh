@@ -21,8 +21,12 @@
 # A node that fails the cluster's own prolog health check is drained by the cluster when our job starts on it
 # (job 239740 on bh-glx-120-a08u02, 2026-11-27) and the job goes back to pending: the run's driver (fh-run.sh)
 # then cancels our job and writes the node to $F/bad-nodes.log. Only the cluster's admins resume such a node.
-# usage: fh-submit.sh --mode build|device --dir <job dir> --trees A[,B] [--node N|auto] [--time MIN] [--name S]
-#                     [--part P] [--prewarm] [--purpose "text"]
+#   - a cpu job (scoring: harness/bin/fasth3-score --exabox) runs $DIR/job.sh on the node's CPUs: no device use,
+#     no tree, 10 min unless asked and at most 30. It takes the whole node like every job here (--exclusive), so it
+#     never runs beside a timed device job. No --cpus-per-task or --mem: this cluster's nodes are configured as
+#     cpu=1,mem=1M and it refuses both ("Requested node configuration is not available", sbatch --test-only 11-27)
+# usage: fh-submit.sh --mode build|device|cpu --dir <job dir> --trees A[,B] [--node N|auto] [--time MIN] [--name S]
+#                     [--part P] [--prewarm] [--purpose "text"]      (--trees: not for a cpu job)
 #        fh-submit.sh --check --mode device [--node N,N|auto]     read-only: which candidates take a job now
 # prints "job=<id> node=<node>" as soon as the job is queued; exit 3 = our jobs already use 4 other nodes,
 # 4 = no usable node, 5 = bad call, 2 = sbatch failed. Every submit, cancel and end is a line in $F/alloc.log.
@@ -35,7 +39,8 @@ while [ $# -gt 0 ]; do case $1 in
   --purpose) PURPOSE=$2; shift 2;; --check) CHECK=1; shift;; *) echo "[fh-submit] unknown option $1"; exit 5;; esac; done
 # device jobs: 10 min unless asked, at most 30 (coordinator decision 04:55 PST 11-27, charter Resources); never 20
 # for any job (R-378b, user msg #945: no 1200 s setting); builds at most 45
-case $MODE in device) MAX=30; MIN=${MIN:-10};; build) MAX=45; MIN=${MIN:-40};; *) echo "[fh-submit] --mode build|device"; exit 5;; esac
+case $MODE in device) MAX=30; MIN=${MIN:-10};; build) MAX=45; MIN=${MIN:-40};; cpu) MAX=30; MIN=${MIN:-10}; TREES=${TREES:-none};;
+  *) echo "[fh-submit] --mode build|device|cpu"; exit 5;; esac
 case $MIN in ''|*[!0-9]*) echo "[fh-submit] --time takes whole minutes"; exit 5;; esac
 [ "$MIN" -ge 1 ] && [ "$MIN" -le $MAX ] && [ "$MIN" != 20 ] || { echo "[fh-submit] refused: --time $MIN (a $MODE job gets 1-$MAX min, never 20; split a longer run into jobs)"; exit 5; }
 [ "$PART" != bh_sc36_2 ] || { echo "[fh-submit] refused: bh_sc36_2 is not ours to use"; exit 5; }
