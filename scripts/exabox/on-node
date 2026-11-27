@@ -1,0 +1,64 @@
+#!/bin/bash
+# usage: [NODE_JOB=<jobid>] on-node "<command>"     (one string, run by bash; several args are quoted and joined)
+# Runs a command in $XRUN_REPO as a Slurm step inside your reservation job (no ssh to the node, so no extra
+# watcher threads). The job is NODE_JOB if set (it must be running), else your running job named
+# $XRUN_RESERVATION_NAME if set, else your only running job outside the build partition.
+# A reservation job can end and be followed by a queued one with the same name: with XRUN_RESERVATION_NAME set,
+# on-node waits up to XRUN_RESERVATION_WAIT seconds (default 900) for it to start, also when NODE_JOB has ended.
+# XRUN_CWD=<dir> runs the command there instead of $XRUN_REPO.
+#
+# Checkout lock: a build relinks the libraries every test of the same checkout loads, so steps take a lock on the
+# node, keyed by the checkout: shared for tests and commands, exclusive for a build (XRUN_REPO_LOCK=exclusive, set by
+# xrun build). XRUN_REPO_LOCK=none skips it.
+. "$(dirname "$(readlink -f "$0")")/env.sh"
+[ $# -gt 0 ] || { echo "usage: on-node \"<command>\"" >&2; exit 2; }
+if [ $# -eq 1 ]; then CMD="$1"; else CMD="$(printf "%q " "$@")"; fi
+
+find_by_name() {
+  local deadline=$(( $(date +%s) + ${XRUN_RESERVATION_WAIT:-900} )) jobs
+  while :; do
+    jobs="$(squeue -u "$USER" -h -t RUNNING -n "$XRUN_RESERVATION_NAME" -o %i 2>/dev/null)"
+    [ -n "$jobs" ] || [ "$(date +%s)" -ge "$deadline" ] && break
+    sleep 10
+  done
+  echo "$jobs"
+}
+
+JOB="${NODE_JOB:-}"
+if [ -n "$JOB" ] && [ "$(squeue -h -j "$JOB" -t RUNNING -o %i 2>/dev/null)" != "$JOB" ]; then
+  if [ -z "${XRUN_RESERVATION_NAME:-}" ]; then
+    echo "[on-node] NODE_JOB=$JOB is not running; set NODE_JOB to your new reservation job, or XRUN_RESERVATION_NAME" >&2
+    exit 2
+  fi
+  echo "[on-node] NODE_JOB=$JOB is not running; looking for your job named $XRUN_RESERVATION_NAME" >&2
+  JOB=""
+fi
+if [ -z "$JOB" ]; then
+  if [ -n "${XRUN_RESERVATION_NAME:-}" ]; then
+    JOBS="$(find_by_name)"
+  else
+    JOBS="$(squeue -u "$USER" -h -t RUNNING -o '%i %P' 2>/dev/null | awk -v p="$XRUN_BUILD_PARTITION" '$2 != p {print $1}')"
+  fi
+  case "$(echo "$JOBS" | grep -c .)" in
+    0) echo "[on-node] no running reservation job found (set NODE_JOB=<jobid> or XRUN_RESERVATION_NAME=<job name>)" >&2; exit 2 ;;
+    1) JOB="$JOBS" ;;
+    *) echo "[on-node] several running jobs ($(echo $JOBS)); set NODE_JOB=<jobid> or XRUN_RESERVATION_NAME=<job name>" >&2; exit 2 ;;
+  esac
+  [ -n "${NODE_JOB:-}" ] && echo "[on-node] using job $JOB" >&2
+fi
+
+LOCK=""
+case "${XRUN_REPO_LOCK:-shared}" in
+  none) ;;
+  shared|exclusive)
+    LOCKFILE="/tmp/xrun-$USER/repo-$(printf %s "$XRUN_REPO" | sha1sum | cut -c1-12).lock"
+    if [ "${XRUN_REPO_LOCK:-shared}" = exclusive ]; then MODE=-x; WHAT="tests and commands"; else MODE=-s; WHAT="a build"; fi
+    LOCK="mkdir -p /tmp/xrun-$USER && exec 8>$LOCKFILE && { flock -n $MODE 8 || { echo '[on-node] waiting for $WHAT of this checkout to finish' >&2; flock $MODE 8; }; } && "
+    ;;
+  *) echo "[on-node] XRUN_REPO_LOCK=$XRUN_REPO_LOCK: use shared, exclusive or none" >&2; exit 2 ;;
+esac
+
+# The step inherits the caller's soft process limit (512 on a login node), but RLIMIT_NPROC counts every thread of the
+# user on the node: one ttnn process is ~250 threads, so two sessions sharing a node starve JIT compiles
+# ("posix_spawnp: Operation not permitted"). Lift the soft limit to the node's hard limit inside the step.
+exec srun --jobid="$JOB" --overlap -N1 bash -c "ulimit -Su \$(ulimit -Hu) 2>/dev/null; ${LOCK}cd $(printf %q "${XRUN_CWD:-$XRUN_REPO}") && $CMD"

@@ -1,4 +1,10 @@
 #!/bin/bash
+# Slurm login node: this machine has no devices; route to the reserved node (see scripts/exabox/README.md).
+_XR="$(dirname "$0")/exabox/xrun"
+if [ -z "${XRUN_BYPASS:-}" ] && [ -x "$_XR" ] && [ "$("$_XR" mode)" = login ]; then
+    exec "$_XR" test "$@"
+fi
+unset _XR
 # run_safe_pytest.sh - Cooperative device-aware test runner
 #
 # Uses flock to serialize device access across multiple agents/terminals.
@@ -90,8 +96,11 @@ DISPATCH_TIMEOUT="${SAFE_PYTEST_DISPATCH_TIMEOUT:-5}"
 TRIAGE_SCRIPT="${REPO_DIR}/tools/tt-triage.py"
 WATCHER_LOG="${REPO_DIR}/generated/watcher/watcher.log"
 TRIAGE_OUT_DIR="${REPO_DIR}/generated/tt-triage"
-LOCK_FILE="/tmp/tt-device.lock"
-DIRTY_FLAG="/tmp/tt-device.dirty"
+# Device lock, dirty flag and reset targets, per chip set under TT_VISIBLE_DEVICES (see scripts/tt-device-lock.sh).
+. "$(dirname "$(readlink -f "$0")")/tt-device-lock.sh"
+tt_device_lock_setup
+LOCK_FILE="$TT_DEVICE_LOCK_FILE"
+DIRTY_FLAG="$TT_DEVICE_DIRTY_FLAG"
 TRIAGE_LOG="/tmp/safe-pytest-triage-$$.log"
 TRIAGE_REPORT="${TRIAGE_OUT_DIR}/triage.txt"
 PROFILE_REPORTS_DIR="${REPO_DIR}/generated/profiler/reports"
@@ -471,7 +480,7 @@ if [[ "$SIM_MODE" == false ]]; then
 
     LOCK_WAIT_INTERVAL=20
     LOCK_WAIT_TOTAL=0
-    while ! flock -w "$LOCK_WAIT_INTERVAL" 9; do
+    while ! flock "$TT_DEVICE_LOCK_MODE" -w "$LOCK_WAIT_INTERVAL" 9; do
         LOCK_WAIT_TOTAL=$((LOCK_WAIT_TOTAL + LOCK_WAIT_INTERVAL))
         TS="[$(date '+%Y-%m-%d %H:%M:%S')]"
         HOLDER_PID=$(_find_lock_holder "$LOCK_FILE")
@@ -488,6 +497,7 @@ if [[ "$SIM_MODE" == false ]]; then
             echo "$TS SAFE_PYTEST: waiting for device (${LOCK_WAIT_TOTAL}s) — holder unknown"
         fi
     done
+    tt_device_lock_chips || { echo "SAFE_PYTEST_ERROR: could not lock chips ${TT_DEVICE_CHIPS[*]}"; exit 3; }
     TT_TIMING_LOCK_ACQUIRED_MS=$(date +%s%3N)
     echo "SAFE_PYTEST: Device lock acquired"
 
@@ -498,7 +508,7 @@ if [[ "$SIM_MODE" == false ]]; then
     # --- Check if device needs reset from previous hang ---
     if [[ -f "$DIRTY_FLAG" ]]; then
         echo "SAFE_PYTEST: Device marked dirty from previous hang, resetting..."
-        if ! tt-smi -r; then
+        if ! tt_device_reset; then
             echo "SAFE_PYTEST_ERROR: Device reset (tt-smi -r) failed"
             exit 3
         fi
@@ -833,7 +843,7 @@ fi
 _clear_dirty_flag() {
     if [[ "$ETH_STUCK" == true ]]; then
         echo "SAFE_PYTEST: Active Ethernet cores stuck after the run, resetting device..."
-        if tt-smi -r; then
+        if tt_device_reset; then
             sleep 2
             rm -f "$DIRTY_FLAG"
             echo "SAFE_PYTEST: Device reset complete"
@@ -892,7 +902,7 @@ fi
 if [[ "$IS_HANG" == true ]]; then
     if [[ "$SIM_MODE" == false ]]; then
         echo "SAFE_PYTEST: Resetting device..."
-        if tt-smi -r; then
+        if tt_device_reset; then
             sleep 2
             rm -f "$DIRTY_FLAG"
             echo "SAFE_PYTEST: Device reset complete"
