@@ -60,6 +60,7 @@
 
 using namespace compute_kernel_lib;
 using namespace agrn;
+static_assert(dest16 == !DST_ACCUM_MODE, "AGRN_DEST16 must mirror fp32_dest_acc_en");
 
 // rsqrt(sum * (1/W) + eps) on column 0 of DST[dst]: VectorMode::C visits faces 0/2, the body the even-parity
 // vectors (column 0 lives only there). Base op FinalizeInvRms.
@@ -671,11 +672,13 @@ ALWI void ln_local_stats(uint32_t crt, uint32_t cw, uint32_t inv_n_bits, bool ta
             NoOp{},
             tail ? ReducePartialScaler::only_partial() : ReducePartialScaler::none());
     }
-    // K (stat 2): tf32-exact, so the copy is exact
-    eltwise_chain(
-        IterationShape::tiles(crt),
-        CopyTile<input(cb_ln_shift, WaitPolicy::None, PopPolicy::None, InputTileMapping::Block)>{},
-        PackTile<output(cb_partial)>{});
+    // K (stat 2): tf32-exact, so the copy is exact. 16-bit DEST: K == m, the writer publishes it from m's record.
+    if constexpr (!ln_k_is_m) {
+        eltwise_chain(
+            IterationShape::tiles(crt),
+            CopyTile<input(cb_ln_shift, WaitPolicy::None, PopPolicy::None, InputTileMapping::Block)>{},
+            PackTile<output(cb_partial)>{});
+    }
 }
 
 // Gathered tiles of one row chunk ([m, T, K] x gt per row, partition j -> column j % 32 of gather tile j / 32, all

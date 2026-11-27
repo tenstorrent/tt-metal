@@ -513,3 +513,30 @@ Nothing graduated, so no raw LLK or helper bypass was added.
   `perf_experiments/fabric_mcast_relay` bench's own mesh fixture with the op tests (`devices_still_open`); that bench
   (Perf 2 record) fails on its own with or without this change. Every op test file passes run on its own.
 - Tests added: none (the gate's failing case pins it).
+
+## Refinement 2 — 16-bit-DEST LN local-stats prefix: fused one-tile-column stats and a cheaper record hand-off
+- Date: 2026-11-27
+- What was done (reiterate run, case `73e2c368790d`, LN 640×32 + γ + β, 16-bit DEST):
+  - Compute: `ln_fused_local` (Refinement 4's one-tile-column local stats) is gated on `cw_nom == 1` only, no longer on
+    `DST_ACCUM_MODE`. `SfpuRowSum` takes its DEST format from the build (Float32 / Float16_b). Under 16-bit DEST the
+    m row sum is one SFPU chain packed to `cb_partial` and `cb_ln_m` (was two FPU reduces) and T is formed in one chain
+    with the SFPU row sum (was the `cb_ln_sq` round trip + AccumulateViaAdd reduce). Still a compile-time gate: the
+    general path is compiled out of cw_nom == 1 builds (R4b kernel-config lesson).
+  - Record hand-off: the writer publishes each stat as soon as compute pushes it (cb_partial is stat-major), one barrier
+    at the end, instead of waiting for all stats. Under 16-bit DEST (new host define `AGRN_DEST16`, compute
+    static_asserts it mirrors `DST_ACCUM_MODE`) K = Col-bcast(m) equals m bit for bit, so (non-pre_combine LN) compute
+    no longer pushes the K tiles and the writer publishes m's record as the K record too (`ln_k_is_m`,
+    `nstats_pushed` in agrn_worker_args.hpp). The stats-table layout (nstats = 3) is unchanged.
+  - Reused: the fp32-DEST fused chains, writer publish loop, record staging. Added: format-parametric SfpuRowSum,
+    `AGRN_DEST16` define, per-stat streaming publish.
+- Perf (traced, ccl_perf, 5 experiments): fastest 25.588 → 24.169 µs, slowest 25.951 → 24.615 µs (−1.42 / −1.34 µs,
+  noise 0.05; fused local stats alone −0.66 µs, record hand-off −0.76 µs more).
+- Accuracy achieved: target and every LN 16-bit-DEST golden cell within helpers.TOLERANCES (PCC / RMS not separately
+  logged by the runner).
+- Golden test progress: LN × fp32_dest_acc_en=False slice (175 cells, every one this change can reach) 106 passed,
+  69 xfailed (registry, unchanged); broader slice incl. fp32-DEST LN and RMS representatives 248 passed, 3 skipped,
+  73 xfailed, 0 failed; eval.regression on a target + loose-case slice: clean.
+- Issues encountered: running test_all_gather_rms_norm.py in one process hits `open_mesh_device` "Resource temporarily
+  unavailable" after ~11 tests (host resource limit on the shared node); the remaining 14 pass when run in batches.
+  One transient board wedge (a tilize from from_torch hung in firmware init on a freshly reset device) cleared on its own.
+- Tests added: none (the golden 16-bit LN cells and test_l1_interleaved_output's bf16acc case cover the new paths).

@@ -104,16 +104,25 @@ void kernel_main() {
 
     if constexpr (!pre_combine) {
         // ---- publish_records_block ----
-        const uint32_t n = w.crt * nstats;
+        // cb_partial is pushed stat-major ([stat][row]) as compute finishes each stat: publish every stat as soon as
+        // it lands (m leaves while T is still being computed), one barrier at the end. ln_k_is_m: K = m bit-exactly,
+        // its record is m's (compute pushes no K tiles).
+        const uint32_t n = w.crt * nstats_pushed;
         {
             AGRN_ZONE("wr_wait_partial");
-            cb_wait_front(cb_partial, n);
+            cb_wait_front(cb_partial, w.crt);
         }
         AGRN_ZONE("wr_records");
-        for (uint32_t s = 0; s < nstats; ++s) {
+        for (uint32_t s = 0; s < nstats_pushed; ++s) {
+            cb_wait_front(cb_partial, (s + 1) * w.crt);
             for (uint32_t r = 0; r < w.crt; ++r) {
-                // cb_partial is pushed stat-major: [stat][row]
-                publish_to_hubs(extract_record(s * w.crt + r), w.row_start + r, s, w.m);
+                const uint32_t rec = extract_record(s * w.crt + r);
+                publish_to_hubs(rec, w.row_start + r, s, w.m);
+                if constexpr (ln_k_is_m) {
+                    if (s == 0) {
+                        publish_to_hubs(rec, w.row_start + r, nstats - 1, w.m);  // K record
+                    }
+                }
             }
         }
         noc_async_write_barrier();

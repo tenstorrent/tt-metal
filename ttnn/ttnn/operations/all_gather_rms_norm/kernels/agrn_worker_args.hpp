@@ -85,6 +85,16 @@ constexpr uint32_t st_ctr = get_compile_time_arg_val(ST_TAIL_IDX + 4);   // port
 constexpr uint32_t WORKER_CT_ARGS = ST_TAIL_IDX + 5;                     // TensorAccessorArgs follow (reader / writer)
 
 constexpr uint32_t KT = pre_combine ? 1 : K;  // members per (slot, row) in the stats table
+// 16-bit DEST (host define AGRN_DEST16): every LN local value is a DEST bf16, so the shift K = Col-bcast(m) equals m
+// bit for bit — the writer publishes the K record from m's record and compute pushes only [m][T] to cb_partial.
+// (pre_combine owners publish (mean, M2, mean) records through their own path: unchanged.)
+#ifdef AGRN_DEST16
+constexpr bool dest16 = true;
+#else
+constexpr bool dest16 = false;
+#endif
+constexpr bool ln_k_is_m = is_ln && dest16 && !pre_combine;
+constexpr uint32_t nstats_pushed = ln_k_is_m ? nstats - 1 : nstats;  // local stats compute pushes per row
 constexpr uint32_t P = G * KT;                // stats partitions per row of the cross-chip combine
 constexpr uint32_t gt_pc = (K + 31) / 32;     // gather tiles of the on-chip pre-combine (P = K)
 constexpr uint32_t n_owners = pre_combine ? (R + rows_per_owner - 1) / rows_per_owner : 0;

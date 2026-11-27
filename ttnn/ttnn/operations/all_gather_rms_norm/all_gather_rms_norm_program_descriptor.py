@@ -943,6 +943,10 @@ def create_mesh_program_descriptor(
     defines = [("AGRN_PROFILE_ZONES", "1")] if os.environ.get("AGRN_PROFILE_ZONES") == "1" else []
     # perf ablations (stubbed payloads, output garbage): env AGRN_ABLATE="NO_BULK,NO_OWN_WAIT" -> AGRN_ABL_<name>
     defines += [(f"AGRN_ABL_{n.strip()}", "1") for n in os.environ.get("AGRN_ABLATE", "").split(",") if n.strip()]
+    # 16-bit DEST: the worker kernels' DEST width, for the dataflow kernels too (compute asserts it matches
+    # DST_ACCUM_MODE). LN records: K == m bit-exactly there, so the writer publishes K from m's record.
+    if not fp32_dest:
+        defines += [("AGRN_DEST16", "1")]
     in_addr = int(input_tensor.buffer_address())
     out_addr = int(output_tensor.buffer_address())
     dst_addr = int(dst_tensor.buffer_address())
