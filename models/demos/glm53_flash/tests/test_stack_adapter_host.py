@@ -1184,6 +1184,12 @@ def test_prefix_cache_holds_lru_and_eviction_fallbacks(monkeypatch):
     # ---- GLM53_STACK_PREFIX_EXACT (grid 512 here, min gain 128): F's last chunk [512, 700) ends off the grid and off
     #      the 128 boundary -> split at 640: [512, 640) head-less with the snapshot at 640 (superseding F's 512 tail),
     #      then [640, 700) sampled; the next turn (vLLM proposes its full 64-token blocks, 640) attaches at 640
+    # the default min gain (GLM53_STACK_PREFIX_EXACT_MIN unset): a last chunk whose last 128 boundary gains 1,023
+    # tokens over the chunk's start stays whole, one that gains 1,024 splits there (grid 8,192: no grid boundary inside)
+    if "GLM53_STACK_PREFIX_EXACT_MIN" not in os.environ:
+        n_splits, pc.exact, backend.prefill_chunk_tokens = pc.stats["exact_splits"], True, 8192
+        assert pc.exact_splits([1025], [2100]) == {} and pc.exact_splits([1024], [2100]) == {0: 2048}
+        pc.stats["exact_splits"] = n_splits
     backend.prefill_chunk_tokens, pc.exact, pc.exact_min = 512, True, 128
     f = _prompt(700, 91)
     row_f = [1 + 3 * BPS + 12 + j for j in range(-(-len(f) // BLOCK_SIZE))]  # unused blocks of request 3's pool
@@ -4855,7 +4861,7 @@ def test_prefill_tail_split_pieces(monkeypatch):
     assert [p.n_valid for p in out] == [2048, 2048, 54] and gen.counters["prefill_tail_splits"] == 1
     covers(c64, out)
     assert gen.counters["prefill_split_ms_saved"] > 0
-    c1m = chunk(1040384, 4150)  # 3 x 2,048 at ~1 M (~3.0 s) lose to one 8,192 replay (~2.5 s)
+    c1m = chunk(1040384, 4150)  # 3 x 2,048 at ~1 M lose to one 8,192 replay (_PF_SPLIT_COSTS_DEFAULT)
     assert gen._tail_split([c1m]) == [c1m] and gen.counters["prefill_tail_splits"] == 1
     assert gen._tail_split([chunk(65536, 2000)]) == [chunk(65536, 2000)]  # (fits the smallest bucket: whole)
     out = gen._tail_split([c64, chunk(69686, 4150, off=4157)])  # auto: every chunk of the call
@@ -4907,6 +4913,10 @@ def test_prefill_tail_split_pieces(monkeypatch):
     assert replays(out) == [1024, 2048, 2048] and sum(p.n_valid for p in out) == 4150
     assert g3._tail_split([chunk(65536, 1000)]) == [chunk(65536, 1000)]  # (fits the smallest bucket: whole)
     assert g3._tail_split([c1m]) == [c1m]
+    # a full 8,192-token chunk stays one 8,192 replay at every window: cold / continuation chunks at 0, 64 K and 120 K
+    for s in (0, 65536, 122880):
+        assert g3._tail_split([chunk(s, 8192)]) == [chunk(s, 8192)]
+        assert g3._split_cost_ms(8192, s) < 4 * g3._split_cost_ms(2048, s)
     assert "ttnn" not in sys.modules
 
 

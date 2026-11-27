@@ -149,8 +149,11 @@ PREFIX_HEAD = int(os.environ.get("GLM53_STACK_PREFIX_HEAD", "16384"))
 # its last 8,192 boundary (AgentX re-prefilled ~4 K tokens per turn there). Only when P gains at least
 # GLM53_STACK_PREFIX_EXACT_MIN tokens over the grid snapshot (the tail costs one more, small-bucket replay). A hit
 # then resumes off the chunk grid, so its text can move at a near-tie vs a cold prefill (chunk boundaries differ).
+# Default 1,024: a turn whose tail gains 1,024 tokens or more snapshots at its end, so the next turn does not
+# re-prefill that tail. The minimum weighs the split's extra replay (the < 128-row remainder, in the smallest bucket)
+# against the tail the next turn then skips; the tail-split cost table (generator._PF_SPLIT_COSTS_DEFAULT) prices both.
 PREFIX_EXACT = os.environ.get("GLM53_STACK_PREFIX_EXACT", "0") == "1"
-PREFIX_EXACT_MIN = int(os.environ.get("GLM53_STACK_PREFIX_EXACT_MIN", "2048"))
+PREFIX_EXACT_MIN = int(os.environ.get("GLM53_STACK_PREFIX_EXACT_MIN", "1024"))
 # GLM53_STACK_PREFIX_EXACT_UNCUT (default 1; F44 C3 fix): the exact split's gain is measured over the last position
 # the request actually holds a snapshot of before its last chunk -- the chunk's start. The plugin's scheduler cuts only
 # a PARTIAL chunk on the snapshot grid (vllm_tt_plugin scheduler._align_prefill_chunk_end leaves the chunk that

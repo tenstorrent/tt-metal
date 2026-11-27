@@ -144,12 +144,22 @@ class ChunkPlan:
     physical: int  # padded length passed to the backend (multiple of MODEL_PREFILL_ALIGN)
 
 
-# GLM53_PF_TAIL_SPLIT=auto's per-key cost table (bucket: start=ms, ...; ...): the BH Galaxy 8x4 prefill key bench at SEQ 1 M
-# (chain_pf1m_2 pf1m_bench / pf1m_bench_1k, 2026-11-14, median of 5 replays); GLM53_PF_SPLIT_COSTS overrides it per system
+# GLM53_PF_TAIL_SPLIT=auto's per-key cost table (bucket: start=ms, ...; ...): the BH Galaxy 8x4 prefill key bench at SEQ
+# 1 M on the galaxy defaults it prices -- GLM53_PF_SPARSE_RESHARD=a2a and the 1 M window ladder
+# (galaxy_defaults.SPARSE_T); re-bench when either changes (test_mk_e2e GLM53_MK_PF_BENCH=5: median of 5
+# device-synced replays of each window's last chunk). A step per captured rung T: a piece starting at s runs on the
+# smallest T >= s + bucket (start 0 = the dense key). One 8,192 replay costs less than 4 x 2,048 at every window, so a
+# full 8,192 chunk stays whole. GLM53_PF_SPLIT_COSTS overrides it per system
 _PF_SPLIT_COSTS_DEFAULT = (
-    "1024:0=225.0,261120=431.4,523264=554.1,785408=679.6,1047552=802.5;"
-    "2048:0=334.0,260096=608.6,522240=739.3,784384=871.9,1046528=1000.9;"
-    "8192:0=1849.9,253952=1910.6,516096=2115.4,778240=2318.1,1040384=2525.6"
+    "1024:0=226.9,1=252.0,31744=252.0,31745=267.1,64512=267.1,64513=283.6,97280=283.6,97281=297.5,130048=297.5,"
+    "130049=328.6,195584=328.6,195585=359.8,261120=359.8,261121=486.7,523264=486.7,523265=612.0,785408=612.0,"
+    "785409=733.7,1047552=733.7;"
+    "2048:0=327.3,1=354.7,30720=354.7,30721=370.8,63488=370.8,63489=388.0,96256=388.0,96257=405.1,129024=405.1,"
+    "129025=437.9,194560=437.9,194561=469.3,260096=469.3,260097=601.4,522240=601.4,522241=734.1,784384=734.1,"
+    "784385=865.5,1046528=865.5;"
+    "8192:0=1213.8,1=1210.9,24576=1210.9,24577=1236.8,57344=1236.8,57345=1264.3,90112=1264.3,90113=1288.8,"
+    "122880=1288.8,122881=1337.5,188416=1337.5,188417=1383.6,253952=1383.6,253953=1582.2,516096=1582.2,"
+    "516097=1788.7,778240=1788.7,778241=1994.4,1040384=1994.4"
 )
 
 
@@ -1904,10 +1914,11 @@ class Glm53Generator(_ReadinessGenerator):
 
         GLM53_PF_TAIL_SPLIT = auto: EVERY chunk of the call is split into b-row pieces exactly when the pieces' summed
         cost (_split_cost_ms at each piece's own start) is below the chunk's natural bucket at its start -- the long-
-        context term (the indexer key read / latent gather over the cached context) is paid once per replay, so at a
-        ~1 M offset 3 x 2,048 rows (~3.0 s) lose to one 8,192 replay (~2.5 s) while near the start of the window the
-        pieces win (2 x 2,048 at 64 K ~0.8 s vs 8,192 ~1.9 s). Served AgentX warm turns (uncached suffix p50 ~2.4 K at
-        offsets p50 ~65 K) are the target. The estimated saving is counted in prefill_split_ms_saved."""
+        context term (the indexer key read / latent gather over the cached context) is paid once per replay, so deep
+        into the window a few small pieces lose to one large replay while near its start they win (the prices:
+        _PF_SPLIT_COSTS_DEFAULT); a full 8,192-token chunk stays whole at every window. Short uncached suffixes at
+        moderate offsets (served AgentX warm turns) are the target. The estimated saving is counted in
+        prefill_split_ms_saved."""
         auto, k = pf_tail_split_mode()
         tpp = getattr(self.backend, "tpp", None)
         if (not auto and k < 2) or not plans or tpp is None or len(tpp.buckets) < 2:
