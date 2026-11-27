@@ -23,8 +23,9 @@ for unit in ("fasth3_f158", "fasth3sol_f158", "eros4_f158", "fasth3_f243", "fast
         print(f"   cache misses {[r.get('cache_misses') for r in timed][:2]}")
     vb = {}
     for s in range(5):
-        p = R / "vb" / f"{unit}_s{s}.log"
-        m = re.search(r"^VB (\{.*\})$", p.read_text(), re.M) if p.exists() else None
+        m = None
+        for p in (R / "vb" / f"{unit}_s{s}.log", R / "vb" / f"{unit}_s{s}.exa.out"):  # .exa.out: one clip sent to exabox
+            m = m or (re.search(r"^VB (\{.*\})$", p.read_text(), re.M) if p.exists() else None)
         if m:
             vb[s] = {k: v for k, v in json.loads(m.group(1)).items() if isinstance(v, (int, float))}
     for k in sorted({k for d in vb.values() for k in d}):

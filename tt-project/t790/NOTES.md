@@ -212,3 +212,28 @@ The look (run 3156, 8 frames per clip and the middle frame at full size, 5 seeds
   and sharpness; no seams or block edges in the full-size middle frames or the centre crops.
 Audio levels (not listened to): 10Eros-Max 6 s mean -34.5 to -36.5 dB, max -16.6 to -21.7; FastH3 6 s mean -24.1 to
 -32.0, max -3.7 to -18.3; FastH3 10 s mean -25.4 to -33.0, max -3.1 to -14.9.
+
+### Run 3156, 08:50 PST: last device job in, cache removed, waiting only on exabox VBench
+
+| FastH3 + Sol (4 sparse; 'pre-fix: speed only', #794) | 10 s | 8.874 (8.968, 9.886, 8.875, 8.377, 8.367) | text encode 0.362 | denoise 6.490 | forward 1 1706.4 ms | later 1585.5 ms (1558.4-1619.3) | VAE decode 1.930 (1.37-2.94) | audio 0.057 | other 0.058 | job 840 |
+- FastH3 dense -> Sol, 10 s: whole -2.394 s = forward 1 -0.623 + later -0.660 x 3 (-1.979) = -2.602 (denoise measured
+  -2.579) + text encode +0.161 (0.22-0.41 s in job 840 against 0.20 s in job 789: host, same code) + VAE decode -0.013
+  + other +0.022, residue +0.015. Per-step 2245.3 / 1585.5 = 1.416x (line: 1.55x).
+- 10Eros-Max + Sol at 10 s for comparison (#793, blx04 job 811): later forwards 1426 ms, whole clip 8.09 s with all
+  four sparse, 8.66 s with the first forward dense.
+- Distance to 3.7 s at 10 s: FastH3 + Sol 8.87 s (2.4x), dense 11.27 s (3.0x); the four forwards alone 6.49 s.
+- Done at 08:47 PST: /home/smarton/fasth3/cache-t790 removed (63 G), change 6379 closed; `ttp checks` passed on
+  349d4a3f814b (state/runs/3156/checks.log; the 7 trace-reload failures pre-exist on the base); look sheets copied to
+  /home/smarton/fasth3/private/fasth3-preview-sheet/ (README.txt there).
+- Scoring: exabox Slurm 241567 (bh-glx-120-a07u02, 14 clips, started 08:41 PST, 24 min limit) = detached `score790x`;
+  241626 (bh-glx-120-a06u08, eros4_f158_s0 alone, 21 min limit) = detached `score790y`, its VB line lands in
+  data/t790/vb/eros4_f158_s0.exa.out (sum790.py reads it). That clip had stood 39 min behind other tasks for a blx04
+  place; the blx04 list (run 3111's `score790`) was left alone and only repeats clips.
+- Wake probe: `bash tt-project/t790/wait790.sh` (0 once score790x and score790y ended).
+
+Next wake: 1. `tt-project/harness/bin/fasth3-cpu env T790_NOSCORE=1 bash tt-project/t790/post790.sh`, then
+`grep -n 'VB ' /home/smarton/fasth3/data/t790/summary.txt` (a clip without a score: tail of
+state/runs/3156/score790x.log; rerun `fasth3-score --exabox --list data/t790/vb/.list.exa`, it resumes). 2. Verdict:
+VBench of FastH3 dense against 10Eros-Max dense (6 s, 10 s) and of FastH3 + Sol against FastH3 dense (6 s), plus the
+look above. 3. Message to the chat (rows above, reconciliations, verdict, distances), `ttp note --to sulphur` (rows and
+clip paths), `ttp obligation receipt o93`, result.json done.
