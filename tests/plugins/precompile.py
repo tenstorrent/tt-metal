@@ -310,7 +310,24 @@ def _settings(ttnn):
         (gc.enable if value[0] else gc.disable)()
         gc.set_threshold(*value[1])
 
+    fabric = ttnn._ttnn.fabric
+
+    def set_fabric(value):
+        # A dry body that ended early can leave a fabric config set that its own last lines would have cleared, and a
+        # fixture of the dry pass can leave settings that came with its config. The next set_fabric_config with
+        # another config would be fatal, and the real pass would start from other settings than a plain run.
+        arguments = {name: value[name] for name in ("reliability_mode", "fabric_tensix_config", "fabric_udm_mode")}
+        arguments["fabric_manager_mode"] = value["fabric_manager_mode"]
+        if value["max_packet_payload_size_bytes"] is not None:
+            arguments["router_config"] = fabric.FabricRouterConfig()
+            arguments["router_config"].max_packet_payload_size_bytes = value["max_packet_payload_size_bytes"]
+        fabric.set_fabric_config(value["fabric_config"], **arguments)
+        now = fabric.GetFabricSettings()
+        if now != value:
+            raise RuntimeError(f"set_fabric_config left {now!r}")
+
     settings = {
+        "fabric settings": (fabric.GetFabricSettings(), set_fabric),
         "ttnn.graph python stack traces": switch(
             graph.is_python_stack_trace_enabled, graph.enable_python_stack_traces, graph.disable_python_stack_traces
         ),
