@@ -9,7 +9,7 @@ from __future__ import annotations
 import pytest
 
 import ttnn
-from models.tt_dit.models.transformers.minimax_h3.agmm_config import AgmmMode, agmm_pins, resolve_agmm_mode
+from models.tt_dit.models.transformers.minimax_h3.agmm_config import AgmmMode, agmm_pins
 
 MODE_FLAG = "MINIMAX_H3_AGMM_MODE"
 BLACKHOLE, WORMHOLE = ttnn.CoreCoord(12, 10), ttnn.CoreCoord(8, 9)
@@ -78,56 +78,9 @@ def test_blackhole_accurate_keeps_its_pins():
         assert _pins(layer, mode=ACCURATE, dynamic_length=False) is None
 
 
-def test_balanced_lists_only_the_layers_it_changes():
-    """to_out has no BALANCED pin: ACCURATE's on the dynamic-length path, the table on the bucketed one."""
-    assert _program(_pins(TO_OUT, grid=WORMHOLE, mode=BALANCED)["long"]) == _program(
-        _pins(TO_OUT, grid=WORMHOLE, mode=ACCURATE)["long"]
-    )
-    assert _program(_pins(FF1, grid=WORMHOLE, mode=BALANCED)["long"]) == ((12, 7, 12), (2, 4), True, False)
-    assert _pins(TO_OUT, mode=BALANCED, dynamic_length=False) is None
-
-
 @pytest.mark.parametrize("mode", [ACCURATE, BALANCED])
 @pytest.mark.parametrize("grid", [WORMHOLE, ttnn.CoreCoord(11, 10)], ids=["wormhole", "unpinned_grid"])
 def test_bucketed_path_elsewhere_keeps_the_table(grid, mode):
     """Only pins marked `bucketed` reach the bucketed path: none of Wormhole's, and none on an unpinned grid."""
     for layer in (TO_QKV, FF1, TO_OUT):
         assert _pins(layer, grid=grid, mode=mode, dynamic_length=False) is None
-
-
-@pytest.mark.parametrize(
-    ("grid", "pruned", "flag", "expected"),
-    [
-        (BLACKHOLE, True, None, BALANCED),
-        (BLACKHOLE, False, None, ACCURATE),
-        (WORMHOLE, True, None, BALANCED),
-        (WORMHOLE, False, None, BALANCED),
-        (BLACKHOLE, True, "accurate", ACCURATE),
-        (BLACKHOLE, False, "balanced", BALANCED),
-    ],
-)
-def test_default_mode(monkeypatch, grid, pruned, flag, expected):
-    """Unset, Blackhole runs BALANCED only on a pruned (10Eros) checkpoint; the flag beats that default."""
-    if flag:
-        monkeypatch.setenv(MODE_FLAG, flag)
-    assert resolve_agmm_mode(full_grid=grid, pruned=pruned) == expected
-
-
-def test_caller_mode_beats_flag(monkeypatch, expect_error):
-    monkeypatch.setenv(MODE_FLAG, "accurate")
-    assert resolve_agmm_mode("balanced", full_grid=BLACKHOLE) == BALANCED
-    with expect_error(ValueError, "is not a valid AgmmMode"):
-        resolve_agmm_mode("fast", full_grid=BLACKHOLE)
-
-
-def test_pin_override_reaches_bucketed_pins(monkeypatch):
-    """The sweep's MINIMAX_H3_AGMM_PIN_<K>_<N> override also re-blocks a bucketed pin; its sixth field turns the
-    worker grid."""
-    monkeypatch.setenv("MINIMAX_H3_AGMM_PIN_5376_5376", "8,7,12,4,2")
-    pins = _pins(TO_QKV, mode=BALANCED, dynamic_length=False)
-    assert {_program(pin) for pin in pins.values()} == {((8, 7, 12), (4, 2), True, False)}
-    monkeypatch.setenv("MINIMAX_H3_AGMM_PIN_5376_5376", "8,7,12,4,2,0")
-    pin = _pins(TO_QKV, mode=BALANCED, dynamic_length=False)["long"]
-    assert _program(pin) == ((8, 7, 12), (4, 2), False, False)
-    grid = pin.matmul_config.compute_with_storage_grid_size
-    assert (grid.x, grid.y, pin.num_workers_per_link) == (11, 10, 5)

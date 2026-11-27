@@ -676,11 +676,7 @@ class MiniMaxH3Transformer3DModel(Module):
         for r in range(0, timesteps.shape[2], tile):
             end = min(r + tile, timesteps.shape[2])
             ts = ttnn.slice(timesteps, [0, 0, r, 0], [1, 1, end, timesteps.shape[3]])
-            ep = (
-                None
-                if endpoint_timesteps is None
-                else ttnn.slice(endpoint_timesteps, [0, 0, r, 0], [1, 1, end, endpoint_timesteps.shape[3]])
-            )
+            ep = None if endpoint_timesteps is None else ttnn.slice(endpoint_timesteps, [0, 0, r, 0], [1, 1, end, endpoint_timesteps.shape[3]])
             chunks.append(self._temb(ts, ep))
         temb = ttnn.concat(chunks, dim=2) if len(chunks) > 1 else chunks[0]
         try:

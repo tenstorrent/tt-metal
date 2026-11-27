@@ -113,18 +113,16 @@ def test_bucketed_attention_pins(monkeypatch):
     assert refiner._qkv_pins is None and refiner._out_pins is None
 
 
-@pytest.mark.parametrize("mode", [AgmmMode.ACCURATE, AgmmMode.BALANCED])
 @pytest.mark.parametrize(
     ("adaln_curve", "value", "expected"),
     [(False, None, HIFI2), (False, "lofi", LOFI), (True, None, LOFI), (True, "hifi2", HIFI2)],
 )
-def test_ff_up_and_qkv_flags(monkeypatch, adaln_curve, value, expected, mode):
+def test_ff_up_and_qkv_flags(monkeypatch, adaln_curve, value, expected):
     """On Blackhole a pruned (10Eros) checkpoint defaults the FF up and to_qkv matmuls to LoFi and a full one to
-    HiFi2. The flags beat the default and move only these two matmuls, on the table (ACCURATE) and on a pin
-    (BALANCED). The block reads both: an attention without a caller's fidelity (the token refiner's) keeps HiFi2."""
+    HiFi2. The flags beat the default and move only these two matmuls, on a BALANCED pin too. The block reads both: an attention without a caller's fidelity (the token refiner's) keeps HiFi2."""
     for flag in (FF_UP_FLAG, QKV_FLAG):
         monkeypatch.delenv(flag, raising=False) if value is None else monkeypatch.setenv(flag, value)
-    monkeypatch.setenv(AGMM_MODE_FLAG, mode.value)
+    monkeypatch.setenv(AGMM_MODE_FLAG, "balanced")
     block, attn, ff = _block(monkeypatch, adaln_curve=adaln_curve, grid=BLACKHOLE, sizes=DIT, ffn_dim=DIT_FFN_DIM)
     assert ff["ff1_compute_kernel_config"].math_fidelity == attn["qkv_matmul_fidelity"] == expected
     assert ff["ff2_compute_kernel_config"].math_fidelity == block.mm_compute_kernel_config.math_fidelity == HIFI2

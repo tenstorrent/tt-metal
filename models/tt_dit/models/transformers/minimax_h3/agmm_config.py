@@ -191,21 +191,21 @@ class AgmmPin(NamedTuple):
 def _pin_override(k: int, n: int, pin: AgmmLayerPin) -> AgmmLayerPin:
     """For sweeping: `MINIMAX_H3_AGMM_PIN_<K>_<N>="M,K,N"` replaces the layer's blocking at every length class and
     keeps its subblock and Dst accumulation; `"M,K,N,subblock_h,subblock_w"` also sets the subblock, with fp32 dest
-    accumulation off above 4 tiles; a sixth field (0 or 1) also sets `transpose_core_grid`."""
+    accumulation off above 4 tiles."""
     name = f"MINIMAX_H3_AGMM_PIN_{k}_{n}"
     value = os.environ.get(name)
     if not value:
         return pin
     fields = tuple(int(v) for v in value.split(","))
-    if len(fields) not in (3, 5, 6):
-        raise ValueError(f"{name}={value!r}: expected M,K,N[,subblock_h,subblock_w[,transpose]]")
-    pin = pin._replace(blockings={cls.name: fields[:3] for cls in LENGTH_CLASSES})
-    if len(fields) >= 5:
-        subblock_h, subblock_w = fields[3:5]
-        pin = pin._replace(subblock=(subblock_h, subblock_w), fp32_dest_acc_en=subblock_h * subblock_w <= 4)
-    if len(fields) == 6:
-        pin = pin._replace(transpose_core_grid=bool(fields[5]))
-    return pin
+    if len(fields) not in (3, 5):
+        raise ValueError(f"{name}={value!r}: expected M,K,N or M,K,N,subblock_h,subblock_w")
+    blockings = {cls.name: fields[:3] for cls in LENGTH_CLASSES}
+    if len(fields) == 3:
+        return pin._replace(blockings=blockings)
+    subblock_h, subblock_w = fields[3:]
+    return pin._replace(
+        blockings=blockings, subblock=(subblock_h, subblock_w), fp32_dest_acc_en=subblock_h * subblock_w <= 4
+    )
 
 
 def _with_fp32_dest_acc(
