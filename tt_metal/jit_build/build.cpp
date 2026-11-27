@@ -1352,9 +1352,10 @@ bool jit_build_once_no_wait(size_t hash, const std::function<void()>& build_fn) 
 
 namespace {
 // Kernel builds queued by dry runs wait in a queue of their own. One feeder thread hands them to the executor through
-// detail::async(), the entry every other user takes, and leaves one worker free of them: work that somebody waits
-// for (a test's own compile, a firmware build) still finds a worker behind a long backlog. A build names its owner,
-// the build environment manager it reads from, so that the owner can drop its builds before it goes away.
+// detail::async(), the entry every other user takes, and keeps as many of them outstanding there as the executor has
+// workers, never more: the backlog stays here, not in the executor. A thread that waits for the queue builds from it
+// as well, on top of that. A build names its owner, the build environment manager it reads from, so that the owner
+// can drop its builds before it goes away.
 struct AheadBuild {
     const void* owner;
     std::function<size_t()> build;
@@ -1364,6 +1365,7 @@ std::condition_variable ahead_changed;
 std::deque<AheadBuild> ahead_queue;
 std::unordered_map<const void*, size_t> ahead_running;  // builds taken off the queue and not finished, per owner
 size_t ahead_in_flight = 0;                             // the sum of ahead_running
+size_t ahead_on_workers = 0;                            // the ones of them the feeder handed to the executor
 size_t ahead_waiters = 0;                               // threads inside wait_for_ahead_builds
 bool ahead_builds_held = false;                         // experiment: queued builds stay in the queue
 bool ahead_feeder_stop = false;
@@ -1381,7 +1383,7 @@ AheadBuild take_ahead_build() {
     return item;
 }
 
-void run_ahead_build(const AheadBuild& item) {
+void run_ahead_build(const AheadBuild& item, bool on_worker) {
     try {
         ahead_built += item.build();
     } catch (const std::exception& e) {
@@ -1389,6 +1391,7 @@ void run_ahead_build(const AheadBuild& item) {
     }
     const std::lock_guard<std::mutex> lock(ahead_mutex);
     --ahead_in_flight;
+    ahead_on_workers -= on_worker ? 1 : 0;
     if (--ahead_running[item.owner] == 0) {
         ahead_running.erase(item.owner);
     }
@@ -1396,19 +1399,20 @@ void run_ahead_build(const AheadBuild& item) {
 }
 
 void feed_ahead_builds() {
-    const size_t limit = std::max<size_t>(1, detail::GetExecutor().num_workers() - 1);
+    const size_t limit = std::max<size_t>(1, detail::GetExecutor().num_workers());
     std::unique_lock<std::mutex> lock(ahead_mutex);
     while (true) {
         ahead_changed.wait(lock, [&] {
             const bool may_start = !ahead_builds_held || ahead_waiters > 0;
-            return ahead_feeder_stop || (!ahead_queue.empty() && may_start && ahead_in_flight < limit);
+            return ahead_feeder_stop || (!ahead_queue.empty() && may_start && ahead_on_workers < limit);
         });
         if (ahead_feeder_stop) {
             return;
         }
         auto item = std::make_shared<AheadBuild>(take_ahead_build());
+        ++ahead_on_workers;
         lock.unlock();
-        detail::async([item] { run_ahead_build(*item); });
+        detail::async([item] { run_ahead_build(*item, /*on_worker=*/true); });
         lock.lock();
     }
 }
@@ -1459,14 +1463,13 @@ size_t wait_for_ahead_builds(bool drop_queued) {
     if (drop_queued) {
         ahead_queue.clear();
     }
-    // A wait also starts held builds, and the waiting thread builds too: with the worker the feeder leaves free, a
-    // wait uses every CPU.
+    // A wait also starts held builds, and the waiting thread builds too, beside the ones on the workers.
     ++ahead_waiters;
     ahead_changed.notify_all();
     while (!ahead_queue.empty()) {
         const AheadBuild item = take_ahead_build();
         lock.unlock();
-        run_ahead_build(item);
+        run_ahead_build(item, /*on_worker=*/false);
         lock.lock();
     }
     ahead_changed.wait(lock, [] { return ahead_queue.empty() && ahead_in_flight == 0; });
