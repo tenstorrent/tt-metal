@@ -13,6 +13,11 @@ per module, the same hook as the Gemma4 sim_profile.py plugin (FastOperation / O
 tensor bookkeeping (HOST_ONLY_OPS) is left out. The count is of TT-NN calls, not of device programs: one call can
 launch several programs, and the profile's device_programs_per_chip gives that number. It does not depend on the
 device, so it is the hardware-free proxy metric: run it on the simulator or on silicon.
+
+L1Peak: the peak L1 that buffers (tensors) hold per bank while installed, sampled after every TT-NN op call (nested
+ones too), when the op's output exists and its inputs are not freed yet, with the op where it happened. Circular
+buffers are not buffers: tt-metal checks them against the lowest L1 buffer on every program enqueue (trace capture
+included) and throws on a clash, so the smallest largest-free-block seen is the room left for them.
 """
 
 import contextlib
@@ -220,3 +225,70 @@ class OpCounter:
                 "missing_layer_kinds": missing,
             }
         return out
+
+
+class L1Peak:
+    """Peak L1 buffer use per bank while installed: `with L1Peak(mesh) as p: ...; p.summary()`."""
+
+    def __init__(self, mesh):
+        self.mesh = mesh
+        self._originals = []
+        self.reset()
+
+    def reset(self):
+        self.calls = 0
+        self.peak_allocated = 0  # bytes per bank
+        self.peak_at = None  # (layer, module, op)
+        self.min_free = None  # largest free block per bank, bytes
+        self.min_free_at = None
+
+    def _sample(self, name):
+        v = ttnn.get_memory_view(self.mesh, ttnn.BufferType.L1)
+        self.total = v.total_bytes_per_bank
+        self.calls += 1
+        where = (_layer, current_module(), name)
+        if v.total_bytes_allocated_per_bank > self.peak_allocated:
+            self.peak_allocated, self.peak_at = v.total_bytes_allocated_per_bank, where
+        if self.min_free is None or v.largest_contiguous_bytes_free_per_bank < self.min_free:
+            self.min_free, self.min_free_at = v.largest_contiguous_bytes_free_per_bank, where
+
+    def __enter__(self):
+        import ttnn.decorators as decorators
+
+        self._sample("start")
+        for cls in (decorators.FastOperation, decorators.Operation):
+            original = cls.__call__
+            self._originals.append((cls, original))
+            peak = self
+
+            def wrapped(op, *args, _original=original, **kwargs):
+                result = _original(op, *args, **kwargs)
+                peak._sample(op.python_fully_qualified_name)
+                return result
+
+            cls.__call__ = wrapped
+        return self
+
+    def __exit__(self, *exc):
+        for cls, original in self._originals:
+            cls.__call__ = original
+        self._originals.clear()
+        return False
+
+    def summary(self):
+        return {
+            "op_calls": self.calls,
+            "l1_bytes_per_bank": self.total,
+            "peak_allocated_per_bank_bytes": self.peak_allocated,
+            "peak_at": list(self.peak_at),
+            "min_largest_free_per_bank_bytes": self.min_free,
+            "min_free_at": list(self.min_free_at),
+        }
+
+    def line(self):
+        kib = 1 << 10
+        return (
+            f"L1 per bank: peak {self.peak_allocated / kib:.0f} of {self.total / kib:.0f} KiB allocated "
+            f"(layer {self.peak_at[0]} {self.peak_at[1]} {self.peak_at[2]}), smallest largest-free block "
+            f"{self.min_free / kib:.0f} KiB (layer {self.min_free_at[0]} {self.min_free_at[1]} {self.min_free_at[2]})"
+        )

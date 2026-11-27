@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exact host-side Qwen4Exp n-gram indices and sparse mmap row lookup."""
+
 import math
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
@@ -392,6 +393,14 @@ class Qwen38NGramEmbedding:
             row_width=cfg.row_width,
             heads=cfg.heads,
         )
+
+    def preload(self, background=True):
+        """Load the table and, for a memory-mapped checkpoint table, read it into the page cache (NgramTable.preload);
+        other tables (a resident copy, a test tensor) are already in memory -> its NgramPreload (wait() waits for the
+        reads) or None."""
+        table = self.table
+        preload = getattr(table, "preload", None)
+        return preload(background=background) if preload is not None else None
 
     def close(self):
         """Wait for outstanding lookups and release the worker."""

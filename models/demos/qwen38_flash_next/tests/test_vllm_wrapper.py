@@ -2,6 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Qwen38FlashNextForCausalLM (the vLLM wrapper) on the host, with a recording stand-in model."""
 
+import dataclasses
+import math
+import sys
+import types
 from types import SimpleNamespace
 
 import pytest
@@ -20,7 +24,7 @@ from models.demos.qwen38_flash_next.tt.qwen38_vllm import (
     model_seq_len,
     served_max_position,
 )
-from models.demos.qwen38_flash_next.tt.run_config import GDN_DECODE_FUSED_ENV
+from models.demos.qwen38_flash_next.tt.run_config import GDN_DECODE_FUSED_ENV, PrefillPathCosts
 from models.demos.qwen38_flash_next.tt.slots import SlotTable
 
 ROWS, COLS = MESH_SHAPE
@@ -37,6 +41,7 @@ class RecordingModel:
     def __init__(self, prefill_chunk=3 * PREFILL_CHUNK, max_seq_len=4096, prefix_snapshots=0):
         self.rows, self.cols = ROWS, COLS
         self.prefill_chunk = prefill_chunk
+        self.split_chunk = 2 * PREFILL_CHUNK  # a row-split step covers ROWS * split_chunk tokens
         self.args = SimpleNamespace(max_seq_len=max_seq_len)
         self.mesh = None  # what check_trace_region is given (patched: no device)
         self.vocab = VOCAB
@@ -45,7 +50,15 @@ class RecordingModel:
         self.prefills, self.decodes, self.splits = [], [], []
         self.starts, self.saves = [], []  # per prefill_slots call: its start and save_at
         self.warm_ups = 0
+        self.snapshots = []  # snapshot_slot calls: (slot, position)
         self.split_unsupported = None  # Qwen38FlashNextModel.row_split_unsupported
+        self.preload_waits = 0  # wait_for_ngram_preload calls
+        # Host sampling here (tests/test_device_sampling.py drives the wrapper with device sampling).
+        self.device_sampling, self.device_sampler = False, None
+
+    def wait_for_ngram_preload(self, timeout_s=None):
+        self.preload_waits += 1
+        return "off"
 
     def row_split_unsupported(self):
         return self.split_unsupported
@@ -92,6 +105,15 @@ class RecordingModel:
 
     def split_fits(self, n):
         return n <= SPLIT_LIMIT
+
+    def snapshot_slot(self, slot, kinds=("end",)):
+        """Qwen38FlashNextModel.snapshot_slot's bookkeeping: a snapshot at the slot's position."""
+        chip = self.slots.chip(slot)
+        q = int(self.slots.position[chip])
+        assert q % self.prefill_chunk == 0 and self.prefix_cache.tokens[chip].numel() >= q
+        self.snapshots.append((slot, q))
+        self.prefix_cache.allocate(chip, q, set(kinds))
+        return q
 
     def decode_slots(self, tokens, active):
         self.decodes.append((tokens.clone(), active.clone()))
@@ -253,6 +275,16 @@ def test_traced_warmup_captures_the_decode_trace(traced):
     assert not traced.model.decodes
 
 
+def test_the_first_decode_warmup_waits_for_the_ngram_preload(traced):
+    """Startup ends with the n-gram table in the page cache: the first decode warmup (vllm-tt-plugin runs the untraced
+    one first) waits for the preload, once; a decode warmup before any other does too when it is the traced one."""
+    traced.warmup_model_decode(enable_trace=False)
+    assert traced.model.preload_waits == 1
+    traced.warmup_model_decode(enable_trace=True)
+    traced.warmup_model_decode(enable_trace=True)
+    assert traced.model.preload_waits == 1
+
+
 def test_active_configuration_is_logged_at_warmup_and_on_a_mode_change(traced, logged_configs):
     """The traced warmup logs the line at start-up (the untraced warmup the plugin runs first does not), and a later
     change of decode mode logs it again; sample-on-device is supported, and off unless the plugin's warmup turns it
@@ -287,6 +319,11 @@ def test_the_server_line_lists_its_row_split_and_revisions(traced, monkeypatch):
         qwen38_vllm, "log_active_config", lambda model, traced, sample_on_device=False, extra=None: extras.append(extra)
     )
     monkeypatch.setattr(qwen38_vllm, "repo_commit", lambda path: "unknown" if path is None else "abc1234567")
+    # serving_revisions finds the plugin's checkout by importing it: a stand-in, so the test does not depend on
+    # vllm_tt_plugin being installed where the tests run.
+    plugin = types.ModuleType("vllm_tt_plugin")
+    plugin.__file__ = "/srv/vllm-tt-plugin/src/vllm_tt_plugin/__init__.py"
+    monkeypatch.setitem(sys.modules, "vllm_tt_plugin", plugin)
     monkeypatch.setenv("APP_DIR", "/srv/tt-inference-server/vllm-tt-metal/src")
     traced.warmup_model_decode(enable_trace=True)
     assert extras == [
@@ -433,6 +470,7 @@ def test_capabilities_declare_what_is_implemented():
     assert caps.pop("supports_tt_lane_dp") is True
     assert caps.pop("supports_model_owned_rope_deltas") is True
     assert caps.pop("accepts_prefill_occupied_slots") is True
+    assert caps.pop("exposes_row_split_decision") is True
     assert caps.pop("supports_prefix_caching") is qwen38_vllm.PREFIX_CACHE
     assert caps.pop("has_row_local_kv_cache") is qwen38_vllm.PREFIX_CACHE
     assert caps.pop("supports_sample_on_device") is True
@@ -554,6 +592,175 @@ def test_a_row_split_drops_every_chips_snapshots(cached):
     assert list(model.prefix_cache.tokens) == [model.slots.chip(cached._chip_slot(5))]
     assert all(e is None for e in model.prefix_cache.entries[chip0])
     assert cached.model.plan_prefix_resume(cached._chip_slot(0), prefix, STRIDE).resume == 0
+
+
+# A resume costs 1 ms per token left (RecordingModel's passes of 384 tokens: left counts are whole passes here), a row
+# split 3.072 s at any length.
+FLAT_COSTS = PrefillPathCosts(resume=((0, ((0, 0.0), (1 << 17, 131.072))),), split=((0, 3.072), (1 << 17, 3.072)))
+
+
+def _resume_or_split(cached, left, monkeypatch=None, costs=FLAT_COSTS):
+    """A request alone whose first 2 * STRIDE tokens a finished request prefilled in its slot (a stride snapshot at
+    2 * STRIDE, vLLM's hit), with `left` tokens after them -> the model's calls of its prefill."""
+    model = cached.model
+    model.split_fits = lambda n: True
+    cached.path_costs = costs
+    prefix = torch.arange(2 * STRIDE + 256) % 700 + 1
+    _prefill_cached(cached, [prefix], slots=[5], start_pos=[0])  # occupied_slots unknown: no split
+    model.prefills.clear(), model.starts.clear()
+    prompt = torch.cat([prefix[: 2 * STRIDE], torch.full((left,), 3)])
+    cached.prefill_forward(
+        prompt[None].to(torch.int32),
+        page_table=None,
+        kv_cache=[],
+        prompt_lens=[prompt.numel()],
+        start_pos=torch.tensor([2 * STRIDE], dtype=torch.int32),
+        empty_slots=[5],
+        occupied_slots=[],
+    )
+    return model
+
+
+@pytest.mark.parametrize(
+    "left, split",
+    [(7 * 384, False), (8 * 384, False), (9 * 384, True)],
+    ids=["resume-faster", "equal-keeps-the-resume", "split-faster"],
+)
+def test_a_snapshot_hit_takes_the_faster_path(cached, monkeypatch, left, split):
+    """With a snapshot hit the request alone splits only when the row split is estimated faster than resuming from the
+    snapshot (strictly: a tie keeps the snapshots), and row_split_prefilled says which path it took."""
+    infos = []
+    monkeypatch.setattr(qwen38_vllm.logger, "info", infos.append)
+    model = _resume_or_split(cached, left)
+    decision = cached.row_split_decision
+    n = 2 * STRIDE + left
+    q = (n - 3) // 384 * 384  # a conversation turn: the split stops at a snapshot, the rest resumes from it
+    assert decision.resume == 2 * STRIDE and decision.t_resume == pytest.approx(left / 1000)
+    assert decision.snapshot == q and decision.t_split == pytest.approx(3.072 + (n - q) / 1000)
+    assert cached.row_split_prefilled is split and decision.split is split
+    if split:
+        assert [t.numel() for _, t in model.splits] == [q] and model.starts == [q]
+    else:
+        assert not model.splits and model.starts == [2 * STRIDE]
+    line = infos[-1]
+    assert f"snapshot at {2 * STRIDE}, {left} tokens left" in line
+    assert f"estimated resume {left / 1000:.2f} s, row split {decision.t_split:.2f} s" in line
+    assert ("path row split to" if split else f"path resume at {2 * STRIDE}") in line
+
+
+def test_the_slot_prefill_resumes_from_the_plan_the_path_was_chosen_by(cached, monkeypatch):
+    """A request alone whose resume wins: the plan use_row_split estimated from is the one the slot prefill runs (one
+    lookup), so the prefill resumes exactly where the estimate assumed."""
+    model = cached.model
+    lookups = []
+    plan_prefix_resume = model.plan_prefix_resume
+
+    def counting(slot, tokens, cached_tokens):
+        lookups.append(int(torch.as_tensor(tokens).numel()))
+        return plan_prefix_resume(slot, tokens, cached_tokens)
+
+    monkeypatch.setattr(model, "plan_prefix_resume", counting)
+    left = 7 * 384
+    _resume_or_split(cached, left)
+    decision = cached.row_split_decision
+    assert not decision.split and model.starts == [decision.resume] == [2 * STRIDE]
+    assert lookups.count(2 * STRIDE + left) == 1
+
+
+def test_the_split_turn_counts_its_snapshot(cached):
+    """A split conversation turn adds a snapshot_slot between its split and its resume: its cost
+    (PrefillPathCosts.snapshot) is part of the split's estimate. 9 passes left split without it (3.33 s against a
+    3.46 s resume) and resume with 0.5 s for the snapshot (3.83 s)."""
+    costs = dataclasses.replace(FLAT_COSTS, snapshot=0.5)
+    model = _resume_or_split(cached, 9 * 384, costs=costs)
+    decision = cached.row_split_decision
+    n = 2 * STRIDE + 9 * 384
+    q = (n - 3) // 384 * 384
+    assert decision.t_split == pytest.approx(3.072 + 0.5 + (n - q) / 1000)
+    assert not decision.split and not model.splits and model.starts == [2 * STRIDE]
+
+
+def _turn(wrapper, prompt, cached_tokens):
+    """One request alone (the earlier ones finished) with vLLM's hit of cached_tokens."""
+    prompt = torch.as_tensor(prompt)
+    return wrapper.prefill_forward(
+        prompt[None].to(torch.int32),
+        page_table=None,
+        kv_cache=[],
+        prompt_lens=[prompt.numel()],
+        start_pos=torch.tensor([cached_tokens], dtype=torch.int32),
+        empty_slots=[5],
+        occupied_slots=[],
+    )
+
+
+def test_a_split_conversation_turn_leaves_a_snapshot_for_the_next(cached):
+    """A turn alone that vLLM mostly has cached but no snapshot covers (the turn before was split, which saves none)
+    splits only up to the last 384-token position leaving 3 tokens, snapshots there and resumes the rest; the next
+    turn resumes from that snapshot instead of splitting its whole prompt again."""
+    model = cached.model
+    model.split_fits = lambda n: True
+    cached.path_costs = FLAT_COSTS
+    first = torch.arange(2 * STRIDE) % 900 + 1
+    _turn(cached, first, 0)  # a first turn: split whole, no snapshot
+    assert [t.numel() for _, t in model.splits] == [first.numel()] and not model.snapshots
+    second = torch.cat([first, torch.full((1000,), 5)])
+    logits = _turn(cached, second, first.numel())
+    q = (second.numel() - 3) // 384 * 384
+    assert cached.row_split_decision.resume == 0 and cached.row_split_decision.snapshot == q
+    assert [t.tolist() for _, t in model.splits[1:]] == [second[:q].tolist()]
+    assert model.snapshots == [(cached._chip_slot(5), q)] and model.starts == [q]
+    assert model.prefills[-1][cached._chip_slot(5)].tolist() == second.tolist()
+    assert int(logits[0, 0].argmax()) == cached._chip_slot(5)
+    third = torch.cat([second, torch.full((500,), 6)])
+    _turn(cached, third, second.numel() // 128 * 128)
+    assert cached.row_split_decision.resume == q and not cached.row_split_prefilled
+    assert len(model.splits) == 2 and model.starts[-1] == q
+    # A conversation turn that resumed: its decision names where the split would have stopped, but nothing is saved.
+    decision = cached.row_split_decision
+    assert not decision.split and decision.snapshot > 0 and model.snapshots == [(cached._chip_slot(5), q)]
+
+
+def test_a_prompt_vllm_has_little_of_splits_whole(cached):
+    """Less than half the prompt cached (a first turn, unrelated prompts): no snapshot, so no extra pass."""
+    cached.model.split_fits = lambda n: True
+    prompt = list(range(1, 3001))
+    _turn(cached, prompt, 1408)
+    assert cached.row_split_decision.snapshot == 0
+    assert [t.numel() for _, t in cached.model.splits] == [3000] and not cached.model.prefills
+
+
+def test_without_a_snapshot_hit_the_split_is_taken_as_before(cached, monkeypatch):
+    """No snapshot to resume from: a request that can split splits whatever the estimates, and there is no resume to
+    estimate (inf, logged as n/a): the resume table starts at a snapshot at 8K, not at a prefill from 0."""
+    infos = []
+    monkeypatch.setattr(qwen38_vllm.logger, "info", infos.append)
+    cached.path_costs = PrefillPathCosts(resume=((0, ((0, 0.0),)),), split=((0, 99.0), (1 << 17, 99.0)))
+    _prefill(cached, [list(range(LONG))], slots=[5], occupied_slots=[])
+    assert len(cached.model.splits) == 1 and cached.row_split_prefilled
+    decision = cached.row_split_decision
+    assert decision.resume == 0 and decision.split and decision.t_resume == math.inf
+    assert "no snapshot hit; estimated resume n/a, row split 99.00 s" in infos[-1]
+
+
+def test_a_failed_split_does_not_report_the_row_split(cached, monkeypatch, expect_error):
+    """row_split_prefilled says what ran: a split that raises leaves it False, even after an earlier split set it."""
+    _prefill(cached, [list(range(LONG))], slots=[5], occupied_slots=[])
+    assert cached.row_split_prefilled
+    cached.model.slots.live[:] = False
+
+    def fail(slot, tokens):
+        raise RuntimeError("device error")
+
+    monkeypatch.setattr(cached.model, "prefill_slot_split", fail)
+    with expect_error(RuntimeError, "device error"):
+        _prefill(cached, [list(range(LONG))], slots=[5], occupied_slots=[])
+    assert cached.row_split_decision.split and cached.row_split_prefilled is False
+
+
+def test_a_prefill_that_cannot_split_records_no_decision(wrapper):
+    _prefill(wrapper, [list(range(LONG))], slots=[5], occupied_slots=[0])
+    assert wrapper.row_split_decision is None and wrapper.row_split_prefilled is False
 
 
 class _Sampling:
@@ -832,3 +1039,210 @@ def test_fabric_router_config_follows_the_fabric2d_switch(monkeypatch, fabric2d)
         assert config is None
     else:
         assert config.max_packet_payload_size_bytes == FABRIC2D_MAX_PAYLOAD_BYTES
+
+
+def test_prefill_cache_dispatch_with_empty_save_plans():
+    """vLLM's empty save plans must not disable prefill replay."""
+    from unittest.mock import Mock
+
+    from models.demos.qwen38_flash_next.tt.model import Qwen38FlashNextModel
+
+    model = object.__new__(Qwen38FlashNextModel)
+    model.slot_prefill_cache_enabled = True
+    model._prefill_slots_cached = Mock(return_value={0: "cached"})
+    model._prefill_slots_eager = Mock(return_value={0: "eager"})
+
+    prompts = {0: [1, 2, 3]}
+
+    # vLLM passes a non-empty outer dictionary even without snapshots.
+    result = model.prefill_slots(
+        prompts,
+        start=0,
+        save_at={0: {}},
+    )
+    assert result == {0: "cached"}
+    model._prefill_slots_cached.assert_called_once()
+    model._prefill_slots_eager.assert_not_called()
+
+    model._prefill_slots_cached.reset_mock()
+    model._prefill_slots_eager.reset_mock()
+
+    # Real snapshot requests must retain eager semantics.
+    result = model.prefill_slots(
+        prompts,
+        start=0,
+        save_at={0: {128: {"gdn"}}},
+    )
+    assert result == {0: "eager"}
+    model._prefill_slots_cached.assert_not_called()
+    model._prefill_slots_eager.assert_called_once()
+
+    model._prefill_slots_cached.reset_mock()
+    model._prefill_slots_eager.reset_mock()
+
+    # Prefix resume must also remain eager.
+    result = model.prefill_slots(
+        prompts,
+        start=128,
+        save_at={0: {}},
+    )
+    assert result == {0: "eager"}
+    model._prefill_slots_cached.assert_not_called()
+    model._prefill_slots_eager.assert_called_once()
+
+
+@pytest.fixture
+def prefill_cache_startup(traced, monkeypatch):
+    """Record startup ordering without allocating device buffers."""
+    events = []
+    model = traced.model
+    model.slot_prefill_cache_enabled = True
+
+    warm_prefill = model.warm_up_prefill
+
+    def record_prefill():
+        events.append("prefill_capture")
+        return warm_prefill()
+
+    def record_decode_capture(trace):
+        events.append("decode_capture")
+        trace.warm_ups += 1
+
+    monkeypatch.setattr(model, "warm_up_prefill", record_prefill)
+    monkeypatch.setattr(
+        model,
+        "release_slot_prefill_trace_cache",
+        lambda: events.append("prefill_release"),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        RecordingTrace,
+        "warm_up_programs",
+        lambda self: events.append("decode_programs"),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        RecordingTrace,
+        "prepare_capture_inputs",
+        lambda self: events.append("decode_inputs"),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        RecordingTrace,
+        "release",
+        lambda self: events.append("decode_release"),
+        raising=False,
+    )
+    monkeypatch.setattr(RecordingTrace, "warm_up", record_decode_capture)
+
+    return traced, events
+
+
+def test_prefill_warmup_reserves_decode_inputs_before_capture(
+    prefill_cache_startup,
+):
+    wrapper, events = prefill_cache_startup
+
+    wrapper.warmup_model_prefill(enable_trace=False)
+    prepared = wrapper._decode_trace
+
+    wrapper.warmup_model_prefill(enable_trace=False)
+    wrapper.warmup_model_decode(enable_trace=True)
+
+    assert events == [
+        "decode_programs",
+        "decode_inputs",
+        "prefill_capture",
+        "decode_capture",
+    ]
+    assert wrapper._decode_trace is prepared
+    assert len(RecordingTrace.instances) == 1
+    assert not wrapper.model.slots.live.any()
+
+
+def test_prefill_warmup_without_trace_cache(prefill_cache_startup):
+    wrapper, events = prefill_cache_startup
+    wrapper.model.slot_prefill_cache_enabled = False
+
+    wrapper.warmup_model_prefill(enable_trace=False)
+
+    assert wrapper._decode_trace is None
+    assert events == ["prefill_capture"]
+
+    wrapper.warmup_model_decode(enable_trace=True)
+
+    assert events == ["prefill_capture", "decode_capture"]
+
+
+def test_failed_prefill_warmup_releases_prepared_decode_inputs(prefill_cache_startup, monkeypatch, expect_error):
+    wrapper, events = prefill_cache_startup
+
+    def fail():
+        events.append("prefill_capture")
+        raise RuntimeError("prefill capture failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(wrapper.model, "warm_up_prefill", fail)
+
+        with expect_error(RuntimeError, "prefill capture failed"):
+            wrapper.warmup_model_prefill(enable_trace=False)
+
+    assert events == [
+        "decode_programs",
+        "decode_inputs",
+        "prefill_capture",
+        "prefill_release",
+        "decode_release",
+    ]
+    assert wrapper._decode_trace is None
+    assert not wrapper.already_warmed_up_prefill
+    assert not wrapper.model.slots.live.any()
+
+    events.clear()
+    wrapper.warmup_model_prefill(enable_trace=False)
+    wrapper.warmup_model_decode(enable_trace=True)
+
+    assert events == [
+        "decode_programs",
+        "decode_inputs",
+        "prefill_capture",
+        "decode_capture",
+    ]
+
+
+def test_failed_decode_capture_invalidates_prefill_cache(prefill_cache_startup, monkeypatch, expect_error):
+    wrapper, events = prefill_cache_startup
+
+    wrapper.warmup_model_prefill(enable_trace=False)
+
+    def fail(self):
+        events.append("decode_capture")
+        raise RuntimeError("decode capture failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(RecordingTrace, "warm_up", fail)
+
+        with expect_error(RuntimeError, "decode capture failed"):
+            wrapper.warmup_model_decode(enable_trace=True)
+
+    assert events == [
+        "decode_programs",
+        "decode_inputs",
+        "prefill_capture",
+        "decode_capture",
+        "prefill_release",
+        "decode_release",
+    ]
+    assert wrapper._decode_trace is None
+    assert not wrapper.already_warmed_up_prefill
+
+    events.clear()
+    wrapper.warmup_model_prefill(enable_trace=False)
+    wrapper.warmup_model_decode(enable_trace=True)
+
+    assert events == [
+        "decode_programs",
+        "decode_inputs",
+        "prefill_capture",
+        "decode_capture",
+    ]

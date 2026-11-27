@@ -20,6 +20,9 @@ class FakeInputs:
         self.runtime_indexer_key_positions = start
         self.runtime_indexer_block_positions = start // 4
 
+    def update_runtime_kv_positions(self, start):
+        self.runtime_kv_positions = start
+
 
 def test_persistent_prefill_forwards_inputs(monkeypatch):
     model = object.__new__(Qwen38FlashNextModel)
@@ -34,6 +37,7 @@ def test_persistent_prefill_forwards_inputs(monkeypatch):
         start,
         valid_len=None,
         token_ids=None,
+        runtime_kv_positions=None,
         runtime_indexer_key_positions=None,
         runtime_indexer_block_positions=None,
     ):
@@ -41,6 +45,7 @@ def test_persistent_prefill_forwards_inputs(monkeypatch):
         captured["start"] = start
         captured["valid_len"] = valid_len
         captured["token_ids"] = token_ids
+        captured["kv_positions"] = runtime_kv_positions
         captured["key_positions"] = runtime_indexer_key_positions
         captured["block_positions"] = runtime_indexer_block_positions
         return "residual"
@@ -53,6 +58,7 @@ def test_persistent_prefill_forwards_inputs(monkeypatch):
     assert len(inputs.calls) == 1
     assert captured["start"] == 2048
     assert captured["token_ids"] is inputs.token_ids
+    assert captured["kv_positions"] == 2048
     assert captured["key_positions"] == 2048
     assert captured["block_positions"] == 512
     assert torch.equal(captured["tokens"], tokens)

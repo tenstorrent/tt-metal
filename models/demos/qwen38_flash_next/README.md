@@ -217,21 +217,24 @@ vllm-tt-plugin registers `Qwen4ExpForConditionalGeneration` to `tt/qwen38_vllm.p
 
 ### Run configuration
 
-The vLLM server, the bench and the demo run the same path: one user per chip (`slot_users=True`, `prefill_slots` / `decode_slots`), traced decode. The one-user-per-mesh-row path (`prefill()`, `decode()`, `prefill_one_prompt()`) is used by tests only, so a speedup that only works there does not reach serving. Compare numbers from `perf/bench.py --trace on`, which runs what the server runs.
+The vLLM server, the bench and the demo run the same path: one user per chip (`slot_users=True`, `prefill_slots` / `decode_slots`), traced decode. The one-user-per-mesh-row path (`prefill()`, `decode()`, `prefill_one_prompt()`) is used by tests only, so a speedup that only works there does not reach serving. Compare numbers from `perf/bench.py`, whose default (`--trace on`) runs what the server runs.
 
 Every switch that changes what the model runs is read in one place, [`tt/run_config.py`](tt/run_config.py) (`tests/test_run_config.py` fails if another module reads one). `Qwen38FlashNextModelArgs` takes a `RunConfig` (`RunConfig.from_env()` by default), so every entry point applies the same values the same way:
 
 | Variable | Switch | Default |
 |---|---|---|
 | `QWEN38_GDN_DECODE_FUSED` | Fused `gdn_decode` kernel for the GDN decode | `1` |
+| `QWEN38_GDN_DRAM_READERS` | GDN input projection ([qkv \| z \| a \| b]) as a DRAM-sharded decode matmul with this many readers per DRAM bank (`1`-`3`); unset: the interleaved weight. The weight is zero-padded to full bank shards. The output projection keeps the 1D decode config (`QWEN38_DECODE_MATMUL_1D`), faster there. Needs `QWEN38_FUSED_PROJ=1`. **Off by default: with 2 readers the input projection is ~20% faster (46.7 → 37.4 us per chip), but that is ~0.33 ms of an ~89 ms decode step, below the noise, and the padded weight makes prefill 1.4-2% slower. Turn it on (with `2`) only when decode is more DRAM-bound, so that the ~9 us per GDN layer shows in the full model** | unset |
 | `QWEN38_SPARSE_PREFILL` | Sparse MoE experts in prefill | `1` |
-| `QWEN38_MULTICORE_ROUTER` | Multicore TopK MoE router | `0` |
-| `QWEN38_FUSED_SHARED_EXPERT` | Shared expert gate / up / scale as one linear | `0` |
-| `QWEN38_FUSED_HC` | Fused hyper-connections in decode (`tt/fused/`): the read as two programs, the write as one (bitwise equal to the chain), instead of about 33 ttnn programs per hyper-connection; prefill keeps the chain. On the 4-layer profile, decode hyper-connection device time 1.34 → 0.97 ms and 977 → 737 programs per chip | `0` |
+| `QWEN38_SPARSE_MIN_TOKENS` | Fewest tokens per mesh row of a prefill pass that takes the sparse experts (a multiple of 64) | `1024` |
+| `QWEN38_MULTICORE_ROUTER` | Multicore TopK MoE router | `1` |
+| `QWEN38_FUSED_SHARED_EXPERT` | Shared expert gate / up / scale as one linear | `1` |
+| `QWEN38_FUSED_HC` | Fused hyper-connections in decode (`tt/fused/`): the read as two programs, the write as one (bitwise equal to the chain), instead of about 33 ttnn programs per hyper-connection; prefill keeps the chain. On the 4-layer profile, decode hyper-connection device time 1.34 → 0.97 ms and 977 → 737 programs per chip | `1` |
+| `QWEN38_FUSED_BOUNDARY` | Decode block boundaries through `tt/fused/boundary.py` (`DecodeBoundary`): the TP reduce of the block output, the hyper-connection write and the next read behind one call (the mixer -> MoE boundary so far). Needs `QWEN38_FUSED_HC=1`. Stage 1 (`fused_write`): the write runs inside the read's first program (one program and the residual's DRAM round trip fewer per boundary; about 1.2 % of the residual's elements round to the neighbouring bf16 value, 1 ulp). Off until the boundary profile and the 48-layer fused vs staged model test have run (TEN-122) | `0` |
 | `QWEN38_ASYNC_TP_REDUCE` | Asynchronous TP all-reduce in decode. It needs one decode token per mesh row, so it works in the one-user-per-row layout only; with one user per chip (server, bench, demo) it is logged as not supported and stays off | `0` |
 | `QWEN38_ROW_SPLIT` | Row-split prefill on the vLLM server: one request alone, longer than `QWEN38_SPLIT_MIN_TOKENS`, on all 8 mesh rows | `1` |
 | `QWEN38_SPLIT_MIN_TOKENS` | Shortest prompt that takes the row split | `2048` |
-| `QWEN38_SPARSE_FABRIC2D` | The sparse prefill MoE's dispatch / combine through `dispatch_fabric2d` / `combine_fabric2d`. Its ops need larger fabric packets: `demo.open_galaxy` (and so the bench) opens the mesh with `sparse_moe.fabric2d_router_config()`; a vLLM server must pass the same router config in its device parameters | `0` |
+| `QWEN38_SPARSE_FABRIC2D` | The sparse prefill MoE's dispatch / combine through `dispatch_fabric2d` / `combine_fabric2d`. Its ops need larger fabric packets: `demo.open_galaxy` (and so the bench) opens the mesh with `sparse_moe.fabric2d_router_config()`; a vLLM server must pass the same router config in its device parameters (vllm-tt-plugin's fabric_router_config hook) | `1` |
 | `QWEN38_FABRIC_PAYLOAD_BYTES` | Fabric packet payload `demo.open_galaxy` opens the mesh with, instead of the default or the fabric-2D one (experiments) | unset |
 | `QWEN38_TRACE_REGION_SIZE` | Trace region of the traced decode (bytes). The server opens the mesh with the spec's `override_tt_config` `trace_region_size` (vllm-tt-plugin's default is 50 MB): the vLLM wrapper checks it against this value before the start-up captures and stops with an error when they differ | 700 MB |
 | `QWEN38_HF_OVERRIDES` | RoPE without vLLM (bench, demo, tests); `none` runs `config.json`'s plain RoPE. The server passes `--hf-overrides` instead (see [YaRN](#yarn-1m-context)) | the server's YaRN |
@@ -239,7 +242,7 @@ Every switch that changes what the model runs is read in one place, [`tt/run_con
 | `QWEN38_PREFIX_CACHE_SNAPSHOTS` | GDN / PLE state snapshots per user with prefix caching (DRAM per chip: the model logs it); at least 1 | `4` |
 | `QWEN35_GDN_STATE_BF16`, `QWEN35_GDN_DECODE_BF16` | bf16 GDN state / decode math; read by the inherited qwen36 GDN as well, not supported: keep unset (bf16 state needs `QWEN38_GDN_DECODE_FUSED=0`) | `0` |
 
-The defaults are what serving runs, so the serving spec sets none of these and the bench, demo and server agree without any variable; a variable is for an experiment against the default. A switch takes `0` or `1`; any other value raises. Always on, with no switch: the fused GDN prefill, QSA sparse attention above 2048 tokens, the fp32 GDN g-gate, the fp8 KV cache of the one-user-per-chip attention. The checkpoint is always `Qwen/Qwen3.8-Flash-Next` at its pinned revision (`QWEN38_HF_REVISION` selects another one).
+The defaults are what serving runs, so the serving spec sets none of these and the bench, demo and server agree without any variable; a variable is for an experiment against the default. A switch takes `0` or `1` (`QWEN38_GDN_DRAM_READERS`: `1`-`3`); any other value raises. Always on, with no switch: the fused GDN prefill, QSA sparse attention above 2048 tokens, the fp32 GDN g-gate, the fp8 KV cache of the one-user-per-chip attention. The checkpoint is always `Qwen/Qwen3.8-Flash-Next` at its pinned revision (`QWEN38_HF_REVISION` selects another one).
 
 Every entry point logs what the built model actually runs, read from its layers, once at start-up and again when it changes:
 
@@ -258,7 +261,7 @@ python models/demos/qwen38_flash_next/perf/bench.py --label <name> \
 python models/demos/qwen38_flash_next/perf/compare.py <baseline>/timing <new>/timing
 ```
 
-- Use `--trace on` only: the `stack` step of `run_bench.sh` runs `--trace off`, which the server never does.
+- Keep the default `--trace on`: `--trace off` runs an eager decode, which the server never does.
 - A change counts only beyond the run-to-run spread (`compare.py`, at least 2 repetitions); check accuracy with `--golden` (recorded once on the baseline with `--record-golden`, `min_pcc` ≥ 0.95).
 - `trace events` must show `timed_captures: 0`: a trace captured inside a measured step adds seconds.
 - On the server the log must show `replaying the captured decode trace`, not `running op by op`, and the same `Flash-Next config` line.

@@ -25,17 +25,40 @@ import ttnn
 
 # masked_bincount needs a multiple of 64 tokens per chip; other token counts stay dense.
 SPARSE_TOKEN_MULTIPLE = 64
-# Fewest tokens per row that take the sparse experts. Each local expert's unified_routed_expert_moe call costs ~150 us
-# whatever its token count (16 per chip: a ~2.4 ms floor), while the dense experts grow ~23 us per token, so the MoE
-# module alone is faster sparse from 192 tokens per row (Galaxy, 512 experts, random weights). The full model gains
-# nothing measurable at 512 (TTFT within run-to-run spread) while its logits drift further from the dense path
-# (PCC 0.93), and gains 44% TTFT at 1920 (PCC 0.95): sparse from 1024.
+# Fewest tokens per row that take the sparse experts (QWEN38_SPARSE_MIN_TOKENS overrides it, tt/run_config.py). Each
+# local expert's unified_routed_expert_moe program costs ~60-80 us of device time at 512-2048 tokens per row (16 per
+# chip: ~1.0-1.2 ms per layer; ~150 us before TEN-93 skipped the expert kernel's all-padding down block), while the
+# dense experts grow ~23 us per token. The full model gains nothing measurable from a lower threshold: with the row
+# split on, TTFT at 256 / 512 / 1024 is within run-to-run spread (~1%) at batch 32 ISL 8192 and batch 1 ISL 32768, as
+# the eager prefill is bound by host dispatch (~70 us per op), and at 512 the logits drift further from the dense path
+# (PCC 0.93), while sparse beats dense by 44% TTFT at 1920 (PCC 0.95): sparse from 1024.
 SPARSE_MIN_TOKENS_PER_ROW = 16 * SPARSE_TOKEN_MULTIPLE
 
 
 def takes_sparse_path(n, min_tokens=SPARSE_MIN_TOKENS_PER_ROW):
-    """True when n tokens per row go through the sparse experts."""
-    return n % SPARSE_TOKEN_MULTIPLE == 0 and n >= min_tokens
+    """Use sparse experts above the threshold, padding unaligned inputs."""
+    return n >= min_tokens
+
+
+def padded_sparse_tokens(n):
+    """Return the token count rounded up to the sparse kernel alignment.
+
+    Unaligned sparse inputs are padded before dispatch, and their
+    outputs are sliced back to the original token count.
+    """
+    if n < 0:
+        raise ValueError("Token count must be non-negative")
+    return ((n + SPARSE_TOKEN_MULTIPLE - 1) // SPARSE_TOKEN_MULTIPLE) * SPARSE_TOKEN_MULTIPLE
+
+
+def sparse_padding_plan(n):
+    """Return (valid_tokens, padded_tokens, padding_tokens).
+
+    The padded range must be excluded from expert routing before
+    enabling non-aligned sparse execution.
+    """
+    padded = padded_sparse_tokens(n)
+    return n, padded, padded - n
 
 
 # Dispatch / combine metadata per token: [source chip, token index, top-k slot].
@@ -135,6 +158,43 @@ def to_deepseek_ids(indices, rows, cols, experts_per_device, ops=ttnn):
     ops.deallocate(col_part)
     ops.deallocate(row_slot)
     return out
+
+
+def pad_sparse_expert_indices(indices, n, padded_n, n_experts):
+    """Right-pad converted DeepSeek expert IDs with sentinel E."""
+    if n < 0 or padded_n < n or padded_n % SPARSE_TOKEN_MULTIPLE:
+        raise ValueError("Invalid padded sparse token count")
+
+    if padded_n == n:
+        return indices
+
+    padding = ((0, 0), (0, 0), (0, padded_n - n), (0, 0))
+
+    return ttnn.pad(
+        indices,
+        padding,
+        value=n_experts,
+    )
+
+
+def pad_sparse_inputs(x, weights, n, padded_n):
+    """Right-pad sparse MoE hidden states and routing weights.
+
+    x:       [1, 1, N, H]
+    weights: [1, 1, N, top_k]
+    """
+    if padded_n < n or padded_n % SPARSE_TOKEN_MULTIPLE:
+        raise ValueError("Invalid padded sparse token count")
+
+    if padded_n == n:
+        return x, weights
+
+    padding = ((0, 0), (0, 0), (0, padded_n - n), (0, 0))
+
+    x_padded = ttnn.pad(x, padding, value=0.0)
+    weights_padded = ttnn.pad(weights, padding, value=0.0)
+
+    return x_padded, weights_padded
 
 
 def dispatch_buffer_rows(rows, n, top_k, experts_per_device):
@@ -305,6 +365,28 @@ class SparseRoutedExperts:
         epd, ops = self.experts_per_device, ttnn.experimental.deepseek_prefill
         indices = to_deepseek_ids(fn_indices, self.rows, self.cols, epd)
 
+        original_n = n
+        padded_n = padded_sparse_tokens(n)
+
+        # x and weights belong to the caller. In particular, moe.forward()
+        # still needs the original x for the shared-expert branch.
+        padded_x = None
+        padded_weights = None
+
+        if padded_n != n:
+            padded_x, padded_weights = pad_sparse_inputs(x, weights, n, padded_n)
+            indices_padded = pad_sparse_expert_indices(indices, n, padded_n, cfg.n_experts)
+
+            # Use padded tensors locally without taking ownership
+            # of the caller's original input buffers.
+            x = padded_x
+            weights = padded_weights
+
+            # Padding may share the original device allocation.
+            ttnn.deallocate(indices, force=False)
+            indices = indices_padded
+            n = padded_n
+
         # Per-expert token counts of this chip, then the column's dispatch offsets, total counts and region offsets.
         histograms = ops.masked_bincount(ttnn.reshape(indices, (n, k)), self.dispatch_table, cfg.n_experts, k)
         offsets, counts, region_offsets, all_offsets = ops.offset_cumsum(
@@ -434,4 +516,20 @@ class SparseRoutedExperts:
         ttnn.deallocate(combined)
         ttnn.deallocate(w_rm)
         ttnn.deallocate(idx_rm)
+
+        if padded_n != original_n:
+            # Padding may alias caller-owned buffers. Do not force
+            # deallocation while other references remain live.
+            ttnn.deallocate(padded_x, force=False)
+            ttnn.deallocate(padded_weights, force=False)
+
+            result = ttnn.slice(
+                partial,
+                (0, 0, 0, 0),
+                (1, 1, original_n, cfg.hidden),
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            ttnn.deallocate(partial, force=False)
+            return result
+
         return partial

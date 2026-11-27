@@ -58,10 +58,14 @@ def _model(prefill_chunk, max_seq_len, budget=2048):
     m.kept = set()  # columns that have had a prefill
     m._indexer = lambda: indexer
     m._ple_history_kept = lambda c: c in m.kept
+    # No slot-prefill trace (TEN-64.2, QWEN38_SLOT_PREFILL_CACHE, off by default) in these tests.
+    m.slot_prefill_cache_enabled = False
+    m._has_slot_prefill_trace = lambda: False
     m.serving_prefill_keys = lambda: Qwen38FlashNextModel.serving_prefill_keys(m)
     # The row split (prefill_slot_split) with the model's 2048 tokens per row and step and its QSA budget.
     m.split_fits = lambda n: row_split_fits(n, ROWS, PREFILL_CHUNK_TOKENS, max_seq_len, dense_limit=budget)
     m._row_split_plan = lambda n: plan_row_split(n, ROWS, PREFILL_CHUNK_TOKENS, dense_limit=budget)
+    m._split_variant = lambda plan: Qwen38FlashNextModel._split_variant(m, plan)
     m._split_step_keys = lambda steps: Qwen38FlashNextModel._split_step_keys(m, steps)
     m.serving_split_keys = lambda: Qwen38FlashNextModel.serving_split_keys(m)
     return m
@@ -181,7 +185,11 @@ def test_failed_warm_pass_runs_again_on_retry(expect_error):
     m = _model(1024, 8192)
     m.slots = SlotTable(ROWS, COLS)
     m.decode_trace = None
+    m._trace_sets = lambda: Qwen38FlashNextModel._trace_sets(m)
+    m._traces_exist = lambda: Qwen38FlashNextModel._traces_exist(m)
+    m._has_slot_prefill_trace = lambda: False
     m._warm_shapes = set()
+    m.slot_prefill_cache_enabled = False
     m.layers = []
     m.ensure_warm = lambda keys: Qwen38FlashNextModel.ensure_warm(m, keys)
     m._mark_warm = lambda keys: Qwen38FlashNextModel._mark_warm(m, keys)
@@ -273,7 +281,10 @@ class FakeModel:
         self.mesh = None
         self.slots = object()
         self.layers = []
+        # The token ids inside the packed inputs (tests/test_device_token_feedback.py captures with the shared ids).
+        self.device_token_feedback = False
         self.steps = 0
+        self._warm_shapes = set()
         self.tensors = []  # every input tensor allocated
 
     def decode_widths(self):
@@ -283,7 +294,7 @@ class FakeModel:
         return set(keys)
 
     def _mark_warm(self, keys):
-        pass
+        self._warm_shapes.update(keys)
 
     def decode_inputs(self, tokens, active, inputs, width):
         if "packed" not in inputs.tensors:  # allocated on the first write, then written in place
@@ -401,17 +412,80 @@ def _assert_rolled_back_since(trace, device, begun):
     assert set(range(begun + 1, device.next_id + 1)) <= set(device.released)
 
 
+@pytest.mark.parametrize(
+    "device",
+    [
+        dict(sizes=[75 * MIB, 78 * MIB, 83 * MIB], region=1000 * MIB, fail_end=2),
+        dict(sizes=[75 * MIB, 78 * MIB, 83 * MIB], region=1000 * MIB, fail_step=2),
+    ],
+    indirect=True,
+    ids=["end_trace_capture", "step"],
+)
+def test_failed_capture_preserves_prepared_inputs(device, expect_error):
+    """Rollback frees new inputs but retains inputs reserved before prefill capture."""
+    model = FakeModel(device, widths=[512, 1024])
+
+    trace = SlotDecodeTrace(model)
+    trace.prepare_capture_inputs()
+
+    prepared = dict(trace._prepared_capture_inputs)
+    assert set(prepared) == {512, 1024}
+
+    reserved = [tensor for inp in prepared.values() for tensor in inp.tensors.values()]
+    assert reserved
+
+    # Include a width whose inputs were not prepared.
+    model.widths = [512, 1024, 2048]
+
+    with expect_error(RuntimeError, "QSA width 2048"):
+        trace.capture_all()
+
+    # Every native decode trace and its outputs must be rolled back.
+    assert trace.traces == {}
+    assert trace.trace_bytes == {}
+    assert trace.captured == []
+    assert device.live == {}
+    assert sorted(device.released) == list(range(1, device.next_id + 1))
+
+    # Prepared inputs retain their original ownership.
+    assert set(trace._prepared_capture_inputs) == set(prepared)
+
+    for width, inp in prepared.items():
+        assert trace._prepared_capture_inputs[width] is inp
+
+    for tensor in reserved:
+        assert all(tensor is not freed for freed in device.freed)
+
+    # Only the prepared inputs may remain allocated.
+    for tensor in model.tensors:
+        if all(tensor is not item for item in reserved):
+            assert any(tensor is freed for freed in device.freed), tensor.name
+
+    # Startup cleanup releases the retained inputs.
+    trace.release()
+
+    assert not trace._prepared_capture_inputs
+
+    for tensor in model.tensors:
+        assert sum(tensor is freed for freed in device.freed) == 1, tensor.name
+
+
 # ------------------------------------------------------------------------------------- sampling candidates
 def _candidates_model(monkeypatch):
     """The parts of Qwen38FlashNextModel its sampling-candidate methods use, the device part stubbed."""
     monkeypatch.setattr(ttnn, "deallocate", lambda t: None)
     m = SimpleNamespace(_warm_shapes=set(), decode_trace=None)
+    m._has_slot_prefill_trace = lambda: False
     m.ensure_warm = lambda keys: Qwen38FlashNextModel.ensure_warm(m, keys)
+    m._trace_sets = lambda: Qwen38FlashNextModel._trace_sets(m)
+    m._traces_exist = lambda: Qwen38FlashNextModel._traces_exist(m)
     m._mark_warm = lambda keys: Qwen38FlashNextModel._mark_warm(m, keys)
     m._program_count = lambda: 0
     m._check_no_new_programs = lambda programs, what: None
     m._candidates_device = lambda logits, logits_rm: (SimpleNamespace(name="idx"), SimpleNamespace(name="val"))
     m._candidates_host = lambda idx, val: ("ids", "values")
+    m.candidates_device = lambda logits, logits_rm: Qwen38FlashNextModel.candidates_device(m, logits, logits_rm)
+    m.device_sampling = False  # (tests/test_device_sampling.py warms the device draw)
     return m
 
 
@@ -427,5 +501,5 @@ def test_candidates_warmed_before_the_capture_run_after_it(monkeypatch):
 def test_candidates_never_warmed_fail_once_traces_exist(monkeypatch, expect_error):
     m = _candidates_model(monkeypatch)
     m.decode_trace = SimpleNamespace(traces={128: object()})
-    with expect_error(RuntimeError, "never ran before the decode traces were captured"):
+    with expect_error(RuntimeError, "never ran before the traces were captured"):
         Qwen38FlashNextModel.sampling_candidates(m, logits=None, logits_rm=None)

@@ -18,6 +18,7 @@ Layout (same scheme as models/demos/gpt_oss/tt/experts_throughput):
 forward(x): x [1, 1, N, H] TILE (N tokens of this row) -> [1, 1, N, H] TILE, replicated on the row.
 """
 
+import collections
 import functools
 import os
 from dataclasses import dataclass
@@ -29,6 +30,8 @@ from loguru import logger
 import ttnn
 from models.demos.blackhole.qwen36.tt import tp_common as tpc
 from models.demos.qwen38_flash_next.sim import PACKER_L1_ACC
+from models.demos.qwen38_flash_next.tt.fused import router_tail as fused_router_tail
+from models.demos.qwen38_flash_next.tt.matmul_configs import call_program_config
 from models.demos.qwen38_flash_next.tt.sparse_moe import SPARSE_MIN_TOKENS_PER_ROW, SparseRoutedExperts
 from models.tt_dit.utils.tensor import prepare_for_fused_swiglu
 
@@ -46,6 +49,25 @@ COMPUTE_HIFI2 = ttnn.types.BlackholeComputeKernelConfig(
 COMPUTE_SPARSE_EXPERTS = ttnn.types.BlackholeComputeKernelConfig(
     math_fidelity=ttnn.MathFidelity.LoFi, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=PACKER_L1_ACC
 )
+# The routed experts' weight formats (gate / up, down) per QWEN38_MOE_EXPERT_WEIGHTS (tt/run_config.py).
+# The decode expert matmuls are bound by DRAM bandwidth (gate / up 75.6 us at 72% of the peak, m = 32, bf8_b), so the
+# bytes per weight set their time: a bfp4_b tile is ~576 B against ~1088 B for bf8_b. bfp4-gate-up keeps the down
+# projection in bf8_b, as upstream DeepSeek V3 does (models/demos/deepseek_v3/tt/experts.py). The device cache file
+# names carry the dtype, so each format has its own cache files.
+EXPERT_WEIGHTS = {
+    "bf8": (ttnn.bfloat8_b, ttnn.bfloat8_b),
+    "bfp4": (ttnn.bfloat4_b, ttnn.bfloat4_b),
+    "bfp4-gate-up": (ttnn.bfloat4_b, ttnn.bfloat8_b),
+}
+DEFAULT_EXPERT_WEIGHTS = "bfp4"
+
+
+def expert_weights_name(cfg):
+    """The EXPERT_WEIGHTS name of a MoE config's routed-expert dtypes, 'custom' for a pair without a name."""
+    pair = (getattr(cfg, "expert_dtype", ttnn.bfloat8_b), getattr(cfg, "expert_down_dtype", ttnn.bfloat8_b))
+    return next((name for name, dtypes in EXPERT_WEIGHTS.items() if dtypes == pair), "custom")
+
+
 # Router logits decide the expert selection: keep them as exact as the matmul allows.
 COMPUTE_HIFI4 = ttnn.types.BlackholeComputeKernelConfig(
     math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=PACKER_L1_ACC
@@ -112,6 +134,84 @@ def tilize_combine_output(combined):
     return ttnn.reshape(flat, (k, 1, n, hidden))
 
 
+def split_experts(act, epd, inter, memory_config, as_view):
+    """[1, 1, m, epd*I] -> [1, epd, m, I] for the batched down projection. Returns (per-expert tensor, the tensor to
+    free once the down projection has read it).
+
+    as_view (m one tile row, TILE layout, interleaved): expert j's columns are tiles j*I/32 .. (j+1)*I/32 - 1 of that
+    row, which is where [1, epd, m, I] keeps expert j's tiles, so the split is a view of act's buffer (no op); act
+    stays allocated until the down projection has read it through the view. Otherwise tile-aligned column slices +
+    concat (reshape + permute pads the expert dim to a tile and was ~5x slower on hardware, decode, Galaxy); act is
+    freed here."""
+    m = act.shape[-2]
+    if as_view:
+        assert m == ttnn.TILE_SIZE and act.layout == ttnn.TILE_LAYOUT and inter % ttnn.TILE_SIZE == 0
+        return ttnn.experimental.view(act, [1, epd, m, inter]), act
+    per_expert = [ttnn.slice(act, (0, 0, 0, j * inter), (1, 1, m, (j + 1) * inter)) for j in range(epd)]
+    ttnn.deallocate(act)
+    out = ttnn.concat(per_expert, dim=1, memory_config=memory_config)
+    for t in per_expert:
+        ttnn.deallocate(t)
+    return out, out
+
+
+def weight_selector_constants(k, n):
+    """The constant halves of the routing-weight selector of weighted_sum_over_k, as torch [1, 1, ., k * n]:
+    expand[j, j' * n + t] = 1 if j' == j (repeats weight j over a slot's n columns), and
+    mask[t', j * n + t] = 1 if t == t' (keeps each token's own column)."""
+    cols = torch.arange(k * n)
+    expand = (cols[None, :] // n == torch.arange(k)[:, None]).to(torch.bfloat16)
+    mask = (cols[None, :] % n == torch.arange(n)[:, None]).to(torch.bfloat16)
+    return expand[None, None], mask[None, None]
+
+
+def weighted_sum_eltwise(combined, weights, memory_config):
+    """sum_j weights[t, j] * combined[j, 0, t, :] as tilize, weights to [k, 1, N, 1], multiply and sum over k (the
+    path without decode_glue). combined: the ROW_MAJOR combine output [k, 1, N, H]; weights [1, 1, N, k] (TILE).
+    -> [1, 1, N, H] TILE."""
+    k, _, n, _ = combined.shape
+    tiled = tilize_combine_output(combined)
+    w = ttnn.to_layout(weights, ttnn.ROW_MAJOR_LAYOUT)
+    w = ttnn.permute(ttnn.reshape(w, (1, 1, n, k)), (3, 1, 2, 0))  # [k, 1, N, 1]
+    w = ttnn.to_layout(w, ttnn.TILE_LAYOUT)
+    weighted = ttnn.mul(tiled, w, memory_config=memory_config)
+    ttnn.deallocate(tiled)
+    ttnn.deallocate(w)
+    partial = ttnn.sum(weighted, dim=0, keepdim=True)
+    ttnn.deallocate(weighted)
+    return partial
+
+
+def weighted_sum_over_k(combined, weights, expand, mask, memory_config):
+    """sum_j weights[t, j] * combined[j, 0, t, :] for every token t, as one matmul.
+
+    combined: the ROW_MAJOR combine output [k, 1, N, H] (slot j of token t: its j-th expert's output, or 0);
+    weights: the routing weights [1, 1, N, k] (TILE); expand, mask: weight_selector_constants(k, N) on the device.
+    The slots are flattened to rows j * N + t (a view of the row-major tensor) and tilized as one matrix; the selector
+    S[t, j * N + t'] = weights[t, j] if t' == t else 0 (weights times expand, times mask) sums them: S @ flat. The
+    matmul accumulates in fp32 (COMPUTE_HIFI4). -> [1, 1, N, H] TILE."""
+    k, _, n, hidden = combined.shape
+    flat = ttnn.to_layout(ttnn.reshape(combined, (1, 1, k * n, hidden)), ttnn.TILE_LAYOUT, memory_config=memory_config)
+    repeated = ttnn.matmul(weights, expand, compute_kernel_config=COMPUTE_HIFI4, memory_config=memory_config)
+    selector = ttnn.mul(repeated, mask, memory_config=memory_config)
+    ttnn.deallocate(repeated)
+    out = ttnn.matmul(selector, flat, compute_kernel_config=COMPUTE_HIFI4, memory_config=memory_config)
+    ttnn.deallocate(selector)
+    ttnn.deallocate(flat)
+    return out
+
+
+def packed_local_experts(w, n_devices, experts_per_device, hidden, inter):
+    """[E, I, H] (HF out x in) -> [1, devices, H, epd * I]: a device's experts side by side, expert j in columns
+    j*I:(j+1)*I, so one 2D matmul serves all local experts. Also used by perf/prebuild_expert_cache.py."""
+    return (
+        w.transpose(1, 2)
+        .reshape(n_devices, experts_per_device, hidden, inter)
+        .permute(0, 2, 1, 3)
+        .reshape(1, n_devices, hidden, experts_per_device * inter)
+    )
+
+
 def concat_shared_weights(gate, up, scale, tp):
     """[H, I] gate / up and [H, 1] scale -> [H, tp * (2 * I / tp + TILE)]: TP shard d is [gate_d | up_d | scale | 0],
     the scale column replicated into every shard and zero-padded to a tile, so one linear yields all three. The
@@ -136,7 +236,11 @@ class MoEConfig:
     shared_inter: int
     norm_topk_prob: bool = True
     multicore_router: bool = False
-    expert_dtype: object = ttnn.bfloat8_b
+    expert_dtype: object = ttnn.bfloat8_b  # routed gate / up weights
+    expert_down_dtype: object = ttnn.bfloat8_b  # routed down weights
+    # Dense routed-expert matmuls (decode, short prefill) in LoFi instead of HiFi2 (the fidelity check
+    # with bfp4_b weights). Not a serving switch: the tests and latency runs compare the two.
+    expert_lofi: bool = False
     tp_axis: int = 1  # shared-expert TP / final all_reduce axis
     ep_axis: int = 0  # dispatch / combine axis
     # Prefill (tokens per row a multiple of 64, at least sparse_min_tokens) through the sparse experts
@@ -155,10 +259,29 @@ class MoEConfig:
     # Fused routed gate/up SwiGLU, disabled by default.
     fused_routed_swiglu: bool = False
     fused_routed_swiglu_min_m: int = 256
+    # Decode (the dispatched tokens fill at most one tile row): the routed path's intermediates in L1 instead of DRAM,
+    # except the dispatch outputs (all_to_all_combine_untilize needs the metadata in DRAM).
+    decode_l1: bool = False
+    # Decode: fewer ops between the routed path's big ops. The expert split of the activations is a view instead of
+    # 16 slices and a concat, and the routing-weighted sum over k is one matmul (weighted_sum_over_k) instead of the
+    # weights' relayout, the multiply and the reduction.
+    decode_glue: bool = False
+    # Decode (one tile row of tokens): the router tail after the router matmul as one program
+    # (tt/fused/router_tail.py) instead of the selection below; ROW_MAJOR uint16 ids, as all_to_all_dispatch takes them.
+    fused_router_tail: bool = False
+    # Decode (one tile row of dispatched tokens): the routed gate / up projections on the program config of
+    # tt/matmul_configs.py instead of the default matmul program.
+    decode_matmul_configs: bool = False
 
     @classmethod
     def from_args(cls, args, **overrides):
+        weights = getattr(args, "moe_expert_weights", DEFAULT_EXPERT_WEIGHTS)
+        if weights not in EXPERT_WEIGHTS:
+            raise ValueError(f"expert weights {weights!r}: expected one of {sorted(EXPERT_WEIGHTS)}")
+        gate_up_dtype, down_dtype = EXPERT_WEIGHTS[weights]
         kw = dict(
+            expert_dtype=gate_up_dtype,
+            expert_down_dtype=down_dtype,
             hidden=args.dim,
             n_experts=args.moe_num_experts,
             top_k=args.moe_top_k,
@@ -168,6 +291,7 @@ class MoEConfig:
             multicore_router=getattr(args, "moe_multicore_router", False),
             tp_axis=getattr(args, "tp_axis", 1),
             sparse_prefill=getattr(args, "moe_sparse_prefill", False),
+            sparse_min_tokens=getattr(args, "moe_sparse_min_tokens", SPARSE_MIN_TOKENS_PER_ROW),
             fused_shared_expert=getattr(args, "moe_fused_shared_expert", False),
             sparse_fabric2d=getattr(args, "moe_sparse_fabric2d", False),
             fused_routed_swiglu=(
@@ -175,12 +299,51 @@ class MoEConfig:
                 or getattr(args, "moe_fused_routed_swiglu", False)
             ),
             fused_routed_swiglu_min_m=int(os.getenv("TT_QWEN38_FUSED_ROUTED_SWIGLU_MIN_M", "256")),
+            decode_l1=getattr(args, "moe_decode_l1", False),
+            decode_glue=getattr(args, "moe_decode_glue", False),
+            fused_router_tail=getattr(args, "moe_fused_router_tail", False),
+            decode_matmul_configs=getattr(args, "moe_decode_matmul_configs", False),
         )
         kw.update(overrides)
         return cls(**kw)
 
 
+# The expert selection a MoE layer runs (Qwen38MoE.router_path), as the active-configuration line, the router call
+# counters (Qwen38MoE.router_calls) and the log name it.
+# Multicore TopK16 (ttnn.experimental.topk_large_indices) cut to Top10, the FP32 logits of the ten gathered. Its indices
+# come from the TopK XL compute kernel, not from an index tile written by a dataflow kernel, so the NoC-built index tile
+# of the topk / sort / sampling readers (upstream tt-metal #53618) does not change it.
+ROUTER_MULTICORE = "multicore_topk16"
+# BF16 ttnn.topk Top10 (its reader builds the index tile), the FP32 logits of the ten gathered.
+ROUTER_TOPK = "topk"
+# Without norm_topk_prob: ttnn.topk over the softmax probabilities (multicore_router does not apply).
+ROUTER_TOPK_PROBS = "topk_probs"
+# Decode with fused_router_tail: softmax over all experts, top-k of the FP32 probabilities, renormalized, one program.
+ROUTER_FUSED_TAIL = "fused_tail"
+ROUTER_DESCRIPTIONS = {
+    ROUTER_MULTICORE: "multicore TopK16 (topk_large_indices) -> Top10, FP32 logits gathered",
+    ROUTER_TOPK: "BF16 ttnn.topk Top10, FP32 logits gathered",
+    ROUTER_TOPK_PROBS: "ttnn.topk Top10 of the softmax probabilities",
+    ROUTER_FUSED_TAIL: "fused router tail: softmax, Top10 of the FP32 probabilities, renormalized, one program",
+}
+
 _LOGGED_PATHS = set()
+_LOGGED_ROUTERS = set()
+
+
+def router_path(cfg):
+    """The expert selection a MoE of this config runs (ROUTER_*)."""
+    if not cfg.norm_topk_prob:
+        return ROUTER_TOPK_PROBS
+    return ROUTER_MULTICORE if cfg.multicore_router else ROUTER_TOPK
+
+
+def _log_router(path):
+    """Log the expert selection the MoE layers run, once per path per process (a traced decode logs it at capture)."""
+    if path in _LOGGED_ROUTERS:
+        return
+    _LOGGED_ROUTERS.add(path)
+    logger.info(f"MoE router: {path} ({ROUTER_DESCRIPTIONS[path]})")
 
 
 def _log_path(n, sparse_on, sparse):
@@ -220,10 +383,18 @@ class Qwen38MoE:
         # Select routing implementation once, before TTNN trace capture.
         if cfg.multicore_router and cfg.top_k != 10:
             raise ValueError("Multicore MoE router currently requires top_k=10")
-        self._use_multicore_router = cfg.multicore_router
+        self.router_path = router_path(cfg)
+        if cfg.multicore_router and self.router_path != ROUTER_MULTICORE:
+            logger.warning(f"multicore_router is on but the router selects over probabilities: {self.router_path} runs")
+        # route() calls per expert selection that ran, counted by the selection itself; in a traced decode the
+        # capture's calls, whose ops every replay runs.
+        self.router_calls = collections.Counter()
+        self._use_multicore_router = self.router_path == ROUTER_MULTICORE
         self._select_router_logits = (
             self._select_router_logits_multicore if self._use_multicore_router else self._select_router_logits_standard
         )
+        # The fused router tail's index tiles and lane cores, made before any trace capture and owned by this MoE.
+        self._router_tail = fused_router_tail.prepare(mesh) if cfg.fused_router_tail else None
         rows, cols = mesh.shape
         nd = rows * cols
         if cfg.n_experts % nd != 0:
@@ -269,16 +440,11 @@ class Qwen38MoE:
 
         # Routed experts: [E, 2I, H] -> gate/up packed per device [1, nd, H, epd * I] (a device's experts side by
         # side, expert j in columns j*I:(j+1)*I), so one 2D matmul serves all local experts; down [E, H, I] ->
-        # [1, E, I, H]. I is tile-aligned, so packing keeps every bf8_b block of the per-expert layout.
+        # [1, E, I, H]. I is tile-aligned, so packing keeps every block-float block of the per-expert layout.
         epd = self.experts_per_device
 
         def packed(w):  # [E, I, H] -> [1, nd, H, epd * I]
-            return (
-                w.transpose(1, 2)
-                .reshape(nd, epd, cfg.hidden, inter)
-                .permute(0, 2, 1, 3)
-                .reshape(1, nd, cfg.hidden, epd * inter)
-            )
+            return packed_local_experts(w, nd, epd, cfg.hidden, inter)
 
         self.w_gate = put(lambda: packed(gate_up()[:, :inter]), expert_shard, "experts_gate_packed", cfg.expert_dtype)
         self.w_up = put(lambda: packed(gate_up()[:, inter:]), expert_shard, "experts_up_packed", cfg.expert_dtype)
@@ -338,8 +504,10 @@ class Qwen38MoE:
 
         gate_up.cache_clear()
         self.w_down = put(
-            lambda: sd["experts.down_proj"].transpose(1, 2)[None], expert_shard, "experts_down", cfg.expert_dtype
+            lambda: sd["experts.down_proj"].transpose(1, 2)[None], expert_shard, "experts_down", cfg.expert_down_dtype
         )
+        # The dense routed path's matmuls (decode and the prefill passes below the sparse minimum).
+        self.expert_compute = COMPUTE_SPARSE_EXPERTS if cfg.expert_lofi else COMPUTE_HIFI2
         # Sparse prefill experts (tt/sparse_moe.py) read these same packed weights: no second copy.
         self.sparse = (
             SparseRoutedExperts(
@@ -407,14 +575,26 @@ class Qwen38MoE:
             self.w_sh_gate_up_scale = None
 
         self.mapping = expert_mapping(mesh, cfg.n_experts)
+        # The routing-weight selector's constants per token count (weighted_sum_over_k), built here for the decode
+        # token counts (one token per row; one per user of a row with one user per chip) so that no trace capture
+        # has to create them; another decode token count builds its own on its first (eager) call.
+        self._weight_selectors = {}
+        if cfg.decode_glue:
+            for n in sorted({1, cols}):
+                self._weight_selector(n)
 
     # ------------------------------------------------------------------------------------------ router
+
+    def _count_router(self, path):
+        self.router_calls[path] += 1
+        _log_router(path)
 
     def _select_router_logits_multicore(self, logits):
         """Experimental direct Top10 from sorted multicore Top16."""
         bf16 = row_major = indices16 = indices16_tiled = None
-        refined_ids = selected = None
+        refined_ids = selected = ids = None
         success = False
+        self._count_router(ROUTER_MULTICORE)
 
         try:
             bf16 = ttnn.typecast(
@@ -445,9 +625,12 @@ class Qwen38MoE:
                 dim=-1,
                 index=refined_ids,
             )
+            # route() returns uint16 ids, as ttnn.topk does: the sparse prefill MoE's masked_bincount and the decode
+            # all_to_all_dispatch take only uint16 (topk_large_indices gives wider ones).
+            ids = refined_ids if refined_ids.dtype == ttnn.uint16 else ttnn.typecast(refined_ids, ttnn.uint16)
 
             success = True
-            return refined_ids, selected
+            return ids, selected
 
         finally:
             tensors = [
@@ -455,6 +638,8 @@ class Qwen38MoE:
                 indices16,
                 indices16_tiled,
             ]
+            if ids is not None and ids is not refined_ids:
+                tensors.append(refined_ids)  # the uint16 copy is returned
 
             # TEN-83: row_major may alias bf16 when no layout
             # conversion is required. Deallocate it only once.
@@ -462,7 +647,7 @@ class Qwen38MoE:
                 tensors.append(row_major)
 
             if not success:
-                tensors.extend([refined_ids, selected])
+                tensors.extend([ids if ids is not None else refined_ids, selected])
 
             for tensor in tensors:
                 if tensor is not None:
@@ -472,6 +657,7 @@ class Qwen38MoE:
         """Select experts with BF16 TopK and recover original FP32 logits."""
         logits_bf16 = values = indices = selected = None
         success = False
+        self._count_router(ROUTER_TOPK)
 
         try:
             logits_bf16 = ttnn.typecast(
@@ -506,6 +692,12 @@ class Qwen38MoE:
                 if tensor is not None:
                     ttnn.deallocate(tensor)
 
+    def _decode_config(self, name, x, w, batch=1):
+        """The tuned decode program config of matmul `name` (tt/matmul_configs.py) for x [.., m, k] x w [.., k, n],
+        or None (the default program) with QWEN38_DECODE_MATMUL_CONFIGS off or outside decode (more than one tile
+        row)."""
+        return call_program_config(self.cfg.decode_matmul_configs, name, x, w, self.grid, batch=batch)
+
     def route(self, x):
         """Route tokens to experts and compute routing weights."""
         cfg = self.cfg
@@ -523,11 +715,21 @@ class Qwen38MoE:
             logits = ttnn.linear(
                 x,
                 self.w_router,
+                program_config=self._decode_config("router", x, self.w_router),
                 compute_kernel_config=COMPUTE_HIFI4,
                 dtype=ttnn.float32,
             )
 
-            if cfg.norm_topk_prob:
+            if cfg.fused_router_tail and fused_router_tail.supports(
+                logits, n_experts=cfg.n_experts, top_k=cfg.top_k, norm_topk_prob=cfg.norm_topk_prob
+            ):
+                self._count_router(ROUTER_FUSED_TAIL)
+                weights_rm, indices = fused_router_tail.router_tail(logits, self._router_tail, top_k=cfg.top_k)
+                # The k-sum (weighted_sum_over_k) takes TILE weights; the ids stay ROW_MAJOR uint16 for the dispatch.
+                weights = ttnn.to_layout(weights_rm, ttnn.TILE_LAYOUT)
+                ttnn.deallocate(weights_rm)
+
+            elif cfg.norm_topk_prob:
                 indices, kept = self._select_router_logits(logits)
 
                 weights_fp32 = ttnn.softmax(
@@ -539,6 +741,7 @@ class Qwen38MoE:
                 weights = ttnn.typecast(weights_fp32, ttnn.bfloat16)
 
             else:
+                self._count_router(ROUTER_TOPK_PROBS)
                 probs_fp32 = ttnn.softmax(
                     logits,
                     dim=-1,
@@ -569,24 +772,57 @@ class Qwen38MoE:
                         ttnn.deallocate(tensor)
 
     # ----------------------------------------------------------------------------------------- experts
+    def _weight_selector(self, n):
+        """weight_selector_constants(top_k, n) on the device, replicated, cached per n."""
+        if n not in self._weight_selectors:
+            self._weight_selectors[n] = tuple(
+                ttnn.from_torch(
+                    t,
+                    device=self.mesh,
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.TILE_LAYOUT,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
+                )
+                for t in weight_selector_constants(self.cfg.top_k, n)
+            )
+        return self._weight_selectors[n]
+
+    def _routed_memory_config(self, m):
+        """Where the routed path keeps its intermediates for m dispatched rows: L1 at decode (decode_l1, at most one
+        tile row), else DRAM."""
+        return ttnn.L1_MEMORY_CONFIG if self.cfg.decode_l1 and m <= ttnn.TILE_SIZE else ttnn.DRAM_MEMORY_CONFIG
+
     def _routed_partial(self, x, indices, weights):
         """Routed experts of this column for the row's N tokens -> [1,1,N,H] partial (sum over columns = output)."""
         cfg = self.cfg
         n = x.shape[-2]
         k = cfg.top_k
         epd = self.experts_per_device
+        m = n * self.ep_size
+        mem = self._routed_memory_config(m)
 
-        x_rm = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT)
-        # topk already returns uint16 indices [1, 1, N, k], the dtype and shape all_to_all_dispatch expects.
-        idx_rm = ttnn.to_layout(ttnn.reshape(indices, (1, 1, n, k)), ttnn.ROW_MAJOR_LAYOUT)
+        x_rm = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT, memory_config=mem)
+        # all_to_all_dispatch takes ROW_MAJOR uint16 indices [1, 1, N, k]. The fused router tail returns them in that
+        # form: use them as they are (the caller frees them); the other selections return TILE ids to convert.
+        own_idx = not (indices.layout == ttnn.ROW_MAJOR_LAYOUT and indices.dtype == ttnn.uint16)
+        if own_idx:
+            # topk already returns uint16 indices [1, 1, N, k], the dtype and shape all_to_all_dispatch expects.
+            idx_rm = ttnn.to_layout(ttnn.reshape(indices, (1, 1, n, k)), ttnn.ROW_MAJOR_LAYOUT, memory_config=mem)
+            # all_to_all_dispatch requires UINT16 expert indices.
+            if idx_rm.dtype != ttnn.uint16:
+                idx_u16 = ttnn.typecast(idx_rm, ttnn.uint16, memory_config=mem)
+                ttnn.deallocate(idx_rm)
+                idx_rm = idx_u16
+        else:
+            # Used as they are, without a reshape that could turn into a copy nobody frees.
+            if tuple(int(v) for v in indices.shape) != (1, 1, n, k):
+                raise ValueError(f"ROW_MAJOR uint16 expert ids must be [1, 1, {n}, {k}], got {list(indices.shape)}")
+            idx_rm = indices
 
-        # all_to_all_dispatch requires UINT16 expert indices.
-        if idx_rm.dtype != ttnn.uint16:
-            idx_u16 = ttnn.typecast(idx_rm, ttnn.uint16)
-            ttnn.deallocate(idx_rm)
-            idx_rm = idx_u16
-
-        # Tokens of all ep_size rows of this column, gathered to the chips holding their experts.
+        # Tokens of all ep_size rows of this column, gathered to the chips holding their experts. Both outputs stay in
+        # DRAM: they share one memory config, and all_to_all_combine_untilize reads the metadata one DRAM bank at a time
+        # (it requires DRAM-interleaved metadata).
         dispatched, metadata = ttnn.all_to_all_dispatch(
             x_rm,
             idx_rm,
@@ -596,10 +832,10 @@ class Qwen38MoE:
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
         ttnn.deallocate(x_rm)
-        ttnn.deallocate(idx_rm)
+        if own_idx:
+            ttnn.deallocate(idx_rm)
 
-        m = n * self.ep_size
-        h = ttnn.to_layout(ttnn.reshape(dispatched, (1, 1, m, cfg.hidden)), ttnn.TILE_LAYOUT)
+        h = ttnn.to_layout(ttnn.reshape(dispatched, (1, 1, m, cfg.hidden)), ttnn.TILE_LAYOUT, memory_config=mem)
         ttnn.deallocate(dispatched)
         # Every local expert runs on every dispatched token; combine keeps only the outputs of the experts each
         # token actually selected. Gate/up of all local experts are one 2D matmul each ([m, H] x [H, epd*I]).
@@ -609,8 +845,8 @@ class Qwen38MoE:
                 input_tensor=h,
                 weight_tensor=self.w_gate_up_fused,
                 config=self.fused_routed_mm_cfg,
-                compute_kernel_config=COMPUTE_HIFI2,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                compute_kernel_config=self.expert_compute,
+                memory_config=mem,
                 dtype=ttnn.bfloat16,
                 fuse_swiglu=True,
             )
@@ -619,46 +855,41 @@ class Qwen38MoE:
             if tuple(act.shape) != expected_shape:
                 raise RuntimeError(f"fused output shape {tuple(act.shape)}, " f"expected {expected_shape}")
         else:
+            # The default program: at decode it beat every swept config (tt/matmul_configs.py DECODE_CONFIGS).
+            # A tuned config when tt/matmul_configs.py has one for this weight dtype; else the default program.
+            gate_up_config = self._decode_config("routed_gate", h, self.w_gate)
             gate = ttnn.matmul(
                 h,
                 self.w_gate,
-                compute_kernel_config=COMPUTE_HIFI2,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                program_config=gate_up_config,
+                compute_kernel_config=self.expert_compute,
+                memory_config=mem,
             )
             up = ttnn.matmul(
                 h,
                 self.w_up,
-                compute_kernel_config=COMPUTE_HIFI2,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                program_config=gate_up_config,
+                compute_kernel_config=self.expert_compute,
+                memory_config=mem,
             )
             ttnn.deallocate(h)
-            act = ttnn.mul(
-                gate,
-                up,
-                input_tensor_a_activations=[ttnn.UnaryOpType.SILU],
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            )
+            act = ttnn.mul(gate, up, input_tensor_a_activations=[ttnn.UnaryOpType.SILU], memory_config=mem)
             ttnn.deallocate(gate)
             ttnn.deallocate(up)
-        # [1, 1, m, epd*I] -> [1, epd, m, I] for the batched down projection. Tile-aligned column slices + concat;
-        # reshape + permute pads the expert dim to a tile and was ~5x slower on hardware (decode, Galaxy).
-        per_expert = [ttnn.slice(act, (0, 0, 0, j * cfg.inter), (1, 1, m, (j + 1) * cfg.inter)) for j in range(epd)]
-        ttnn.deallocate(act)
-        act = ttnn.concat(per_expert, dim=1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        for t in per_expert:
-            ttnn.deallocate(t)
+        per_expert_act, act = split_experts(act, epd, cfg.inter, mem, as_view=cfg.decode_glue and m == ttnn.TILE_SIZE)
         out = ttnn.matmul(
-            act,
+            per_expert_act,
             self.w_down,
-            program_config=down_program_config(n, m, cfg.inter, cfg.hidden, self.grid),
-            compute_kernel_config=COMPUTE_HIFI2,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            program_config=down_program_config(n, m, cfg.inter, cfg.hidden, self.grid)
+            or self._decode_config("routed_down", per_expert_act, self.w_down, batch=epd),
+            compute_kernel_config=self.expert_compute,
+            memory_config=mem,
         )
         ttnn.deallocate(act)
         # Untilize only the 32-row blocks the combine reads (rows of experts some token selected), not the whole
         # expert output; the other rows stay unwritten.
         out_tiled = ttnn.reshape(out, (epd, 1, m, cfg.hidden))
-        out = ttnn.all_to_all_combine_untilize(out_tiled, metadata, self.mapping)
+        out = ttnn.all_to_all_combine_untilize(out_tiled, metadata, self.mapping, memory_config=mem)
         ttnn.deallocate(out_tiled)
 
         combined = ttnn.all_to_all_combine(
@@ -667,22 +898,19 @@ class Qwen38MoE:
             self.mapping,
             cluster_axis=cfg.ep_axis,
             output_shard_dim=2,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            memory_config=mem,
             fast_metadata_scan=True,
         )  # [k, 1, N, H]: slot j holds expert idx[j]'s output if that expert lives on this column, else 0
         ttnn.deallocate(out)
         ttnn.deallocate(metadata)
-        combined = tilize_combine_output(combined)
 
-        w = ttnn.to_layout(weights, ttnn.ROW_MAJOR_LAYOUT)
-        w = ttnn.permute(ttnn.reshape(w, (1, 1, n, k)), (3, 1, 2, 0))  # [k, 1, N, 1]
-        w = ttnn.to_layout(w, ttnn.TILE_LAYOUT)
-        weighted = ttnn.mul(combined, w, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        ttnn.deallocate(combined)
-        ttnn.deallocate(w)
-        partial = ttnn.sum(weighted, dim=0, keepdim=True)
-        ttnn.deallocate(weighted)
-        return partial
+        if cfg.decode_glue and n <= ttnn.TILE_SIZE:
+            expand, mask = self._weight_selector(n)
+            partial = weighted_sum_over_k(combined, weights, expand, mask, mem)
+            ttnn.deallocate(combined)
+            return partial
+
+        return weighted_sum_eltwise(combined, weights, mem)
 
     def _shared_projections_fused(self, x):
         """gate / up [1,1,N,I/tp] and the scale logit [1,1,N,1] of this column from one linear over the fused
@@ -709,13 +937,19 @@ class Qwen38MoE:
         if self.w_sh_gate_up_scale is not None:
             gate, up, logit = self._shared_projections_fused(x)
         else:
-            gate = ttnn.linear(x, self.w_sh_gate, compute_kernel_config=COMPUTE_HIFI2)
-            up = ttnn.linear(x, self.w_sh_up, compute_kernel_config=COMPUTE_HIFI2)
+            gate_up_config = self._decode_config("shared_gate", x, self.w_sh_gate)
+            gate = ttnn.linear(x, self.w_sh_gate, program_config=gate_up_config, compute_kernel_config=COMPUTE_HIFI2)
+            up = ttnn.linear(x, self.w_sh_up, program_config=gate_up_config, compute_kernel_config=COMPUTE_HIFI2)
             logit = None
         act = ttnn.mul(gate, up, input_tensor_a_activations=[ttnn.UnaryOpType.SILU])
         ttnn.deallocate(gate)
         ttnn.deallocate(up)
-        down = ttnn.linear(act, self.w_sh_down, compute_kernel_config=COMPUTE_HIFI2)
+        down = ttnn.linear(
+            act,
+            self.w_sh_down,
+            program_config=self._decode_config("shared_down", act, self.w_sh_down),
+            compute_kernel_config=COMPUTE_HIFI2,
+        )
         ttnn.deallocate(act)
         if logit is None:
             logit = ttnn.linear(x, self.w_sh_scale, compute_kernel_config=COMPUTE_HIFI4)
@@ -734,22 +968,31 @@ class Qwen38MoE:
         sparse = self.uses_sparse_experts(x.shape[-2])
         if sparse:
             self.sparse.check_tokens(x.shape[-2])  # before any op, so a refused pass leaves nothing allocated
+
         indices, weights = self.route(x)
+
         _log_path(x.shape[-2], self.cfg.sparse_prefill, sparse)
+
         if sparse:
             routed = self.sparse.routed_partial(x, indices, weights)
         else:
             routed = self._routed_partial(x, indices, weights)
+
         ttnn.deallocate(indices)
         ttnn.deallocate(weights)
+
         shared = self._shared_partial(x)
+
         partial = ttnn.add(routed, shared, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
         ttnn.deallocate(routed)
         ttnn.deallocate(shared)
+
         out = (
             self.async_tp_reducer.reduce(partial, decode=x.shape[-2] == 1)
             if self.async_tp_reducer is not None
             else ttnn.all_reduce(partial, cluster_axis=self.cfg.tp_axis, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         )
+
         ttnn.deallocate(partial)
         return out

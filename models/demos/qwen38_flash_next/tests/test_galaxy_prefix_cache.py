@@ -20,6 +20,9 @@ serving strides of 8K tokens do not fit this 1024-token model):
 5. test_row_split_drops_every_snapshot: a row-split prefill (one request alone) overwrites every chip's KV, so every
    snapshot is dropped and a prompt whose prefix was snapshotted before it is prefilled from 0 (and matches HF). Its
    model is test_slot_split_prefill's (the split needs a QSA budget that is a multiple of rows * 128).
+6. test_conversation_alone_takes_the_faster_path: a multi-turn conversation at concurrency 1 through the vLLM wrapper
+   (TEN-96): each turn takes the slot prefill or the row split as the cost table estimates (a table scaled to this
+   model's passes), every turn's logits match HF, and nothing compiles after warm_up_prefill.
 
 Resume and snapshot positions are multiples of the model's prefill_chunk (256 here, 128 in the row-split test).
 Hardware only (sparse_sdpa).
@@ -37,6 +40,8 @@ from models.demos.qwen38_flash_next.tests.galaxy import parametrize_galaxy, pcc
 from models.demos.qwen38_flash_next.tt.model import PREFILL_CHUNK, Qwen38FlashNextModel
 from models.demos.qwen38_flash_next.tt.model_config import Qwen38FlashNextModelArgs
 from models.demos.qwen38_flash_next.tt.qsa_indexer import IndexerConfig
+from models.demos.qwen38_flash_next.tt.qwen38_vllm import Qwen38FlashNextForCausalLM
+from models.demos.qwen38_flash_next.tt.run_config import PrefillPathCosts
 from models.demos.qwen38_flash_next.tt.slot_trace import TRACE_REGION_SIZE, SlotDecodeTrace
 from models.demos.qwen38_flash_next.tt.weight_mapping import StateDictCheckpoint
 
@@ -235,3 +240,93 @@ def test_row_split_drops_every_snapshot(mesh_device):
     assert plan.resume == 0 and plan.held == 0
     out = model.prefill_slots({3: again}, save_at=plan.saves)
     _check(out[3], reference(again)[-1], "slot 3 after the row split, from 0")
+
+
+# test_conversation_alone_takes_the_faster_path: a resume costs 1.25 s per 128-token pass, a row split 10 s for one
+# 1024-token step (8 rows x 128) and 2 s per step after, so the table decides between the two paths at this model's
+# lengths as run_config.PREFILL_PATH_COSTS does at the served model's.
+SCALED_COSTS = PrefillPathCosts(resume=((0, ((128, 1.25), (8192, 80.0))),), split=((1024, 10.0), (8192, 24.0)))
+
+
+@torch.no_grad()
+@parametrize_galaxy(trace_region_size=TRACE_REGION_SIZE)
+@pytest.mark.timeout(3 * 3600)
+@pytest.mark.skipif(ON_SIMULATOR, reason="sparse_sdpa: hardware only")
+def test_conversation_alone_takes_the_faster_path(mesh_device):
+    """Turns of one conversation, alone on the mesh, through Qwen38FlashNextForCausalLM.prefill_forward (vLLM slot 5,
+    vLLM's hit: the previous turn's prompt in whole 128-token blocks):
+
+    1. 1000 tokens: not above split_min_tokens, a slot prefill from 0 (no hit, no snapshot).
+    2. +900 (1900): still a slot prefill; it learns vLLM's hit (a snapshot at 896).
+    3. +400 (2300): can split; resume at 896 (1404 left, 11 passes: 13.75 s) beats the split (to 2176 and a resumed
+       pass: 15 s).
+    4. +1600 (3900): resume at 1792 (2108 left, 17 passes: 21.25 s) loses to the split, which drops every snapshot: a
+       conversation turn, it splits to 3840, snapshots there and resumes the last 60 tokens (17.25 s).
+    5. +100 (4000): resumes from the split turn's snapshot at 3840.
+    """
+    os.environ.setdefault("HF_MODEL", "Qwen/Qwen3.8-Flash-Next")
+    args = Qwen38FlashNextModelArgs(mesh_device, max_batch_size=1, max_seq_len=SPLIT_MAX_SEQ_LEN)
+    args.moe_num_experts = N_EXPERTS
+    cfg = ref.text_config(
+        num_experts=N_EXPERTS, ngram_vocab_size_base=ref.TEST_NGRAM_VOCAB_BASE, indexer_budget=SPLIT_BUDGET
+    )
+    hf_model = ref.causal_lm(cfg, N_LAYERS)
+    model = Qwen38FlashNextModel(
+        mesh_device,
+        args,
+        StateDictCheckpoint(ref.state_dict(hf_model)),
+        n_layers=N_LAYERS,
+        text_config=cfg,
+        indexer_cfg=replace(IndexerConfig.from_args(args), budget=SPLIT_BUDGET),
+        prefill_chunk=PREFILL_CHUNK,
+        slot_users=True,
+        prefix_snapshots=2,
+    )
+    rows, cols = mesh_device.shape
+    wrapper = Qwen38FlashNextForCausalLM(model, per_lane=cols)
+    wrapper.split_min_tokens = 2048
+    wrapper.path_costs = SCALED_COSTS
+    g = torch.Generator().manual_seed(23)
+    vllm_slot = 5
+    chip = model.slots.chip(wrapper._chip_slot(vllm_slot))
+
+    print(f"warm-up: prefill {model.warm_up_prefill()}")
+    programs = model._program_count()
+    assert programs is not None, "the device does not report its program cache"
+
+    def turn(prompt, cached):
+        out = wrapper.prefill_forward(
+            prompt[None].to(torch.int32),
+            page_table=None,
+            kv_cache=[],
+            prompt_lens=[prompt.numel()],
+            start_pos=torch.tensor([cached], dtype=torch.int32),
+            empty_slots=[vllm_slot],
+            occupied_slots=[],
+        )
+        n = prompt.numel()
+        _check(out[0, 0], ref.run_causal_lm(hf_model, prompt[None])[0][-1], f"turn of {n} tokens")
+        assert model._program_count() == programs, f"turn of {n} tokens compiled programs after the warm-up"
+        return wrapper.row_split_decision
+
+    def snapshots():
+        return sorted(e.position for e in model.prefix_cache.entries[chip] if e)
+
+    prompt = torch.randint(0, cfg.vocab_size, (1000,), generator=g)
+    assert turn(prompt, 0) is None and not wrapper.row_split_prefilled
+
+    # (extra tokens, expected (resume, split, snapshot) or None: cannot split, expected snapshots after the turn)
+    turns = [(900, None, [896]), (400, (896, False, 2176), [896, 1792]), (1600, (1792, True, 3840), [3840])]
+    turns.append((100, (3840, False, 3968), [3840]))
+    for extra, expected, after in turns:
+        cached = prompt.numel() // 128 * 128
+        prompt = torch.cat([prompt, torch.randint(0, cfg.vocab_size, (extra,), generator=g)])
+        decision = turn(prompt, cached)
+        print(f"{prompt.numel()} tokens, vLLM hit {cached}: {decision}")
+        if expected is None:
+            assert decision is None and not wrapper.row_split_prefilled
+        else:
+            resume, split, snapshot = expected
+            assert (decision.resume, decision.split, decision.snapshot) == expected
+            assert wrapper.row_split_prefilled is split
+        assert snapshots() == after, f"turn of {prompt.numel()} tokens: snapshots {snapshots()}, expected {after}"

@@ -256,6 +256,56 @@ def test_single_routed_expert_functional(
     )
 
 
+# The down K-loop runs ceil(hidden_tiles / w) blocks of w = ceil(hidden_tiles / 11) tiles (one per gate/up column of
+# the 11-wide grid); the compute tail-skips the last block's padding, and a gate/up column of pure N padding (no down
+# K-block) has its activated tiles dropped. One case per shape of that mapping, as (hidden_dim, id):
+_DOWN_K_BLOCK_CASES = [
+    (704, "div-full"),  # 22 tiles, w 2: 11 whole blocks, no padding
+    (2048, "nondiv-full"),  # 64 tiles, w 6: 11 blocks, the last partial (DeepSeek V3)
+    (640, "div-padcol"),  # 20 tiles, w 2: 10 whole blocks, one all-padding column (Qwen3.8 Flash-Next)
+    (2880, "div-padcol-w9"),  # 90 tiles, w 9: 10 whole blocks, one all-padding column (GPT-OSS 120B)
+    (1536, "nondiv-padcol"),  # 48 tiles, w 5: 10 blocks, the last partial, one all-padding column (MiniMax M2.7)
+]
+
+
+@pytest.mark.parametrize("hidden_dim", [h for h, _ in _DOWN_K_BLOCK_CASES], ids=[i for _, i in _DOWN_K_BLOCK_CASES])
+@pytest.mark.parametrize("x_row_major", [True, False], ids=["x_rm", "x_tile"])
+def test_single_routed_expert_down_k_blocks(device, hidden_dim: int, x_row_major: bool):
+    """Intermediate dims divisible and not divisible by the down K-block width, with and without an all-padding
+    gate/up column: the down matmul must never reduce a padding K-tile (the readers no longer zero-fill them)."""
+    run_single_routed_expert(
+        device, _ISL_ALLOCATED_TOKENS, 2048, hidden_dim, active_tokens=768, x_row_major=x_row_major
+    )
+
+
+# Active-token counts for the chunked down K-loop: chunks of 64 tiles (2048 tokens), a tail chunk's per_core_M the
+# smallest divisor of 8 covering it (adaptive_chunk.hpp), as (active_tokens, id).
+_DOWN_K_CHUNK_CASES = [
+    (0, "0chunks"),
+    (32, "1chunk-tail1"),
+    (2080, "2chunks-tail1"),
+    (2560, "2chunks-tail2"),
+    (3001, "2chunks-tail4"),
+    (4064, "2chunks-tail8"),
+    (4096, "2chunks-full"),
+    (5120, "3chunks-tail4"),
+]
+
+
+@pytest.mark.parametrize("active_tokens", [t for t, _ in _DOWN_K_CHUNK_CASES], ids=[i for _, i in _DOWN_K_CHUNK_CASES])
+@pytest.mark.parametrize(
+    "hidden_dim",
+    [h for h, i in _DOWN_K_BLOCK_CASES if i in ("nondiv-full", "div-padcol", "nondiv-padcol")],
+    ids=["nondiv-full", "div-padcol", "nondiv-padcol"],
+)
+@pytest.mark.skipif(not is_blackhole(), reason="device-side count-aware sparsity is Blackhole-only")
+def test_single_routed_expert_down_k_blocks_chunks(device, hidden_dim: int, active_tokens: int):
+    """The all-padding gate/up column's reader drops its activated tiles every chunk, as many as the compute pushes
+    (per_core_M * per_core_N_gu, per_core_M per chunk, the tail's smaller). The activated CB holds one full chunk, so a
+    count off by one on any chunk but the last hangs the next (a dispatch timeout); the output is checked as well."""
+    run_single_routed_expert(device, _ISL_ALLOCATED_TOKENS, 2048, hidden_dim, active_tokens=active_tokens)
+
+
 @pytest.mark.parametrize(
     "allocated_tokens, active_tokens, emb_dim, hidden_dim",
     _isl_params(_ISL_EXHAUSTIVE_SWEEP, only_models=_ISL_EXHAUSTIVE_MODELS),

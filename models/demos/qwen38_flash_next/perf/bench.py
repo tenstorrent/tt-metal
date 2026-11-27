@@ -38,7 +38,9 @@ from pathlib import Path
 import torch
 
 from models.demos.qwen38_flash_next.perf import env_info, golden, instrument, stats
+from models.demos.qwen38_flash_next.tt.matmul_configs import selected_decode_configs
 from models.demos.qwen38_flash_next.tt.model import PREFILL_CHUNK
+from models.demos.qwen38_flash_next.tt.sampling import UserParams
 
 # KV cache length of the default matrix: room for the 4096-token input (above the 2048-token QSA budget) and 128
 # output tokens. Without --max-seq-len the run takes the longest input plus the output, in whole prefill chunks.
@@ -71,9 +73,9 @@ def parse_args(argv=None):
     p.add_argument("--batch", default="8,32", help="users per run, comma-separated (supported: 1..32, one per chip)")
     p.add_argument(
         "--trace",
-        default=None,
-        help="trace modes, comma-separated (off: eager decode, on: traced); default off,on, and off with --profile "
-        "(which profiles one mode)",
+        choices=("on", "off"),
+        default="on",
+        help="decode mode: on (default) traced, as the server runs it; off eager",
     )
     p.add_argument(
         "--token-select",
@@ -81,6 +83,14 @@ def parse_args(argv=None):
         default="device",
         help="decode steps: greedy tokens picked on device (default; only the ids are read back) or host argmax of the\n"
         "full logits (the accuracy guard and --record-golden always read the logits)",
+    )
+    p.add_argument(
+        "--sampling",
+        choices=("greedy", "generation_config"),
+        default="greedy",
+        help="decode token selection: greedy, or sampled with the checkpoint's generation_config (temperature 1.0,\n"
+        "top_k 20, top_p 0.95): drawn on device with QWEN38_DEVICE_SAMPLING=1, else on the host (the switch's\n"
+        "default); not with --golden / --record-golden (they read the logits)",
     )
     p.add_argument("--n-layers", type=int, default=None, help="first n decoder layers (default: all 48)")
     p.add_argument("--warmup", type=int, default=1, help="untimed iterations per configuration")
@@ -116,6 +126,12 @@ def parse_args(argv=None):
         "`python -m tracy -p`); shows what fills the host time between ops, at the cost of a longer host wall time",
     )
     p.add_argument("--count-ops", action="store_true", help="count TT-NN ops per prefill / decode step only")
+    p.add_argument(
+        "--l1-peak",
+        action="store_true",
+        help="record the peak L1 buffer use per bank in the startup (decode trace captures) and in each\n"
+        "configuration's warm-up (instrument.L1Peak; slower host)",
+    )
     p.add_argument("--random-weights", action="store_true", help="seeded random weights (op counts, simulator)")
     p.add_argument("--random-experts", type=int, default=512, help="routed experts with --random-weights")
     p.add_argument("--out", type=Path, help="output directory (default: generated/qwen38_bench/<time>_<label>)")
@@ -125,14 +141,12 @@ def parse_args(argv=None):
     a = p.parse_args(argv)
     a.isl = [int(x) for x in a.isl.split(",")]
     a.batch = [int(x) for x in a.batch.split(",")]
-    a.trace = [x.strip() for x in (a.trace or ("off" if a.profile else "off,on")).split(",")]
-    if not set(a.trace) <= {"off", "on"}:
-        p.error(f"--trace: off and/or on, not {a.trace}")
-    if a.profile and len(a.trace) != 1:
-        p.error("--profile profiles one decode mode: give --trace off or --trace on")
+    a.trace = [a.trace]
     a.golden_logit_steps = [int(x) for x in a.golden_logit_steps.split(",")]
     if a.golden and a.record_golden:
         p.error("--golden teacher-forces the run, --record-golden records a free-running one: give one of them")
+    if a.sampling != "greedy" and (a.golden or a.record_golden or a.token_select != "device"):
+        p.error("--sampling generation_config needs --token-select device and no golden")
     if a.reps < 1 or a.warmup < 0:
         p.error("--reps >= 1 and --warmup >= 0")
     if a.random_weights and (a.golden or a.record_golden):
@@ -216,11 +230,16 @@ def memory(mesh):
     return out
 
 
+# --sampling generation_config: the checkpoint's generation_config, what vLLM applies to the graded serving's requests.
+GENERATION_CONFIG_SAMPLING = UserParams(temperature=1.0, top_k=20, top_p=0.95)
+
+
 class Runner:
-    def __init__(self, generator, osl, device_tokens=True):
+    def __init__(self, generator, osl, device_tokens=True, sampling=None):
         self.generator = generator
         self.osl = osl
         self.device_tokens = device_tokens  # decode steps pick greedy tokens on device (no logits readback)
+        self.sampling = sampling  # UserParams: decode steps sample (generator.decode_forward(sampling=...))
 
     def iteration(self, tokens, users, guard=None, recorder=None, counter=None):
         """One prefill + osl - 1 decode steps -> timings. guard teacher-forces and checks the logits; recorder
@@ -243,7 +262,9 @@ class Runner:
             # The accuracy guard and the golden recorder need the logits: host argmax then.
             device_tokens = self.device_tokens and guard is None and recorder is None
             t0 = time.perf_counter()
-            if device_tokens:
+            if device_tokens and self.sampling is not None:
+                logits, nxt = None, gen.decode_forward(feed, sampling=self.sampling)
+            elif device_tokens:
                 logits, nxt = None, gen.decode_forward(feed, greedy=True)
             else:
                 logits = gen.decode_forward(feed)
@@ -369,7 +390,8 @@ def _write_csv(path, rows):
 
 
 def run_matrix(a, mesh, generator, tokenizer, out, rows, n_layers):
-    runner = Runner(generator, a.osl, device_tokens=a.token_select == "device")
+    sampling = GENERATION_CONFIG_SAMPLING if a.sampling == "generation_config" else None
+    runner = Runner(generator, a.osl, device_tokens=a.token_select == "device", sampling=sampling)
     gold = golden.load(a.golden) if a.golden else None
     recorded = {}
     # --record-golden records the first repetition of the largest supported batch of every input length.
@@ -387,6 +409,7 @@ def run_matrix(a, mesh, generator, tokenizer, out, rows, n_layers):
                     "batch": users,
                     "trace": trace,
                     "token_select": a.token_select,
+                    "sampling": a.sampling,
                     "n_layers": n_layers,
                     "note": note,
                 }
@@ -410,8 +433,12 @@ def run_matrix(a, mesh, generator, tokenizer, out, rows, n_layers):
                 else:
                     tokens = with_users(base_tokens, users)
                 events = [trace_events(generator)]
-                for _ in range(a.warmup):
-                    runner.iteration(tokens, users)
+                with instrument.L1Peak(mesh) if a.l1_peak else contextlib.nullcontext() as l1:
+                    for _ in range(a.warmup):
+                        runner.iteration(tokens, users)
+                if l1:
+                    config["l1_peak_warmup"] = l1.summary()
+                    print(f"  warm-up {l1.line()}", flush=True)
                 events.append(trace_events(generator))
                 runs, accuracy, timed_steps = [], [], 0
                 for rep in range(a.reps):
@@ -524,6 +551,8 @@ def run_profile(a, mesh, generator, tokenizer, out, rows):
             "batch": a.profile_batch,
             "trace": a.trace[0],
             "active_config": generator.active_config(),
+            # The program each one-tile-row decode matmul call got (tt/matmul_configs.py), by call shape.
+            "decode_matmul_selected": selected_decode_configs(),
             "n_layers": model.n_layers,
             "full_layers": model.args.hf_config.get_text_config().num_hidden_layers,
             "note": note,
@@ -663,8 +692,12 @@ def main(argv=None):
         if "on" in a.trace and not (a.count_ops or a.profile):
             # The serving startup of a traced decode: every prefill variant up to --max-seq-len, then the trace of
             # every QSA width; afterwards nothing compiles or captures (trace events stay 0 in warm-up and reps).
-            report = generator.warm_up()
+            with instrument.L1Peak(mesh) if a.l1_peak else contextlib.nullcontext() as l1:
+                report = generator.warm_up()
             out.results.update(startup=report, memory_after_startup=memory(mesh))
+            if l1:
+                out.results.update(l1_peak_startup=l1.summary())
+                print(f"startup {l1.line()}", flush=True)
             out.flush()
             decode = report["decode"]
             print(
@@ -673,12 +706,20 @@ def main(argv=None):
                 f"{sum(decode['trace_bytes'].values()) / 2**20:.1f} MiB of traces)",
                 flush=True,
             )
+        if not a.count_ops:
+            # The timed and profiled runs start with the n-gram table in the page cache (bounded wait; the traced
+            # startup above waited already), so that a cold first lookup does not land in the measured steps.
+            model.wait_for_ngram_preload()
+            out.results.update(ngram_preload=model.ngram_preload_report())
+            out.flush()
         if a.count_ops:
             run_count_ops(a, generator, tokenizer, out, rows, model.n_layers)
         elif a.profile:
             run_profile(a, mesh, generator, tokenizer, out, rows)
         else:
             run_matrix(a, mesh, generator, tokenizer, out, rows, model.n_layers)
+        # The program each one-tile-row decode matmul call of the run got (tt/matmul_configs.py), by call shape.
+        out.results["decode_matmul_selected"] = selected_decode_configs()
         out.results["finished"] = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
         out.flush()
     finally:

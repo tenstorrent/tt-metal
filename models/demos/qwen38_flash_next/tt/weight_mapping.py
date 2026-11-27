@@ -23,6 +23,8 @@ import json
 import os
 import re
 import struct
+import threading
+import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Dict
@@ -179,6 +181,22 @@ class NgramTable:
         assert all(m.shape == self._maps[0].shape for m in self._maps), "n-gram shards differ in shape"
         self.num_rows = self.rows_per_shard * len(self._maps)
 
+    def byte_ranges(self):
+        """(file, byte offset, bytes) of every shard's rows in its safetensors file."""
+        return tuple((m.filename, m.offset, m.nbytes) for m in self._maps)
+
+    def preload(self, background=True):
+        """Read every shard into the page cache (NgramPreload): a decode step's ~500 random rows then come from memory,
+        not from disk (with a fresh page cache the lookup took ~110 ms per decode step of 32 users vs ~2 ms warm).
+        background: in a daemon thread, so that startup does not wait for it; NgramPreload.wait waits for it.
+        -> the NgramPreload (done when it returns, unless background)."""
+        return NgramPreload(self.byte_ranges()).start(background=background)
+
+    def resident_fraction(self):
+        """The share of the table's pages in the page cache now (mincore over the memory maps); None where mincore
+        is not available. A preload that completed does not keep them there: the kernel may evict them."""
+        return resident_fraction(self._maps)
+
     def __getitem__(self, ids):
         """ids: integer tensor of global row indices, any shape -> bf16 tensor [*ids.shape, dim]."""
         flat = ids.reshape(-1).long()
@@ -258,6 +276,139 @@ class ResidentNGramTable:
             out[mask] = self._shards[shard_idx][local_rows[mask]]
 
         return out.reshape(*original_shape, self.dim)
+
+
+# Bytes per read of the preload: large sequential reads (the disk's best pattern), one reused buffer.
+PRELOAD_READ_BYTES = 64 << 20
+# The preload's progress is logged at every PRELOAD_LOG_BYTES read (~10 lines for the 95.4 GiB table).
+PRELOAD_LOG_BYTES = 10 << 30
+
+
+class NgramPreload:
+    """Reading byte ranges of files (the n-gram table's shards) into the page cache, with a completion signal.
+
+    For each range: posix_fadvise(WILLNEED) queues the kernel's readahead, then the range is read through once, in
+    PRELOAD_READ_BYTES reads, so that completion means every page was read into the page cache (the advice alone
+    returns before the disk has read anything). Page cache, not process memory: the kernel may evict pages later under
+    memory pressure (NgramTable.resident_fraction tells how much is resident).
+
+    States: started (start() was called), done (the reads finished or failed: wait() returns), failed (error is set).
+    bytes_read / total_bytes and seconds give progress and duration."""
+
+    def __init__(self, ranges, read_bytes=PRELOAD_READ_BYTES):
+        self.ranges = tuple(ranges)  # (path, byte offset, bytes)
+        self.total_bytes = sum(n for _, _, n in self.ranges)
+        self.read_bytes = read_bytes
+        self.bytes_read = 0
+        self.seconds = None  # from start to done
+        self.error = None
+        self.started = False
+        self._done = threading.Event()
+        self._thread = None
+
+    @property
+    def done(self):
+        return self._done.is_set()
+
+    @property
+    def failed(self):
+        return self.error is not None
+
+    def state(self):
+        """'loading', 'ready' or 'failed' (not 'ready' before start())."""
+        if not self.done:
+            return "loading"
+        return "failed" if self.failed else "ready"
+
+    def describe(self):
+        """Progress for a log line: '<read> of <total> GiB in <s> s' (+ the error)."""
+        gib = 1 << 30
+        took = f" in {self.seconds:.1f} s" if self.seconds is not None else ""
+        error = f" ({type(self.error).__name__}: {self.error})" if self.failed else ""
+        return f"{self.bytes_read / gib:.1f} of {self.total_bytes / gib:.1f} GiB read{took}{error}"
+
+    def start(self, background=True):
+        """Start the reads, in a daemon thread unless not background (then they are done on return). -> self"""
+        assert not self.started, "an NgramPreload runs once"
+        self.started = True
+        if background:
+            self._thread = threading.Thread(target=self._run, name="ngram-preload", daemon=True)
+            self._thread.start()
+        else:
+            self._run()
+        return self
+
+    def wait(self, timeout=None):
+        """Wait up to timeout seconds (None: until done) -> True when it finished without an error."""
+        assert self.started, "wait() before start()"
+        return self._done.wait(timeout) and not self.failed
+
+    def _run(self):
+        from loguru import logger
+
+        t0 = time.perf_counter()
+        next_log = PRELOAD_LOG_BYTES
+        buf = bytearray(min(self.read_bytes, max(self.total_bytes, 1)))
+        view = memoryview(buf)
+        try:
+            for path, offset, nbytes in self.ranges:
+                fd = os.open(path, os.O_RDONLY)
+                try:
+                    os.posix_fadvise(fd, offset, nbytes, os.POSIX_FADV_WILLNEED)
+                    end = offset + nbytes
+                    pos = offset
+                    while pos < end:
+                        got = os.preadv(fd, [view[: min(len(buf), end - pos)]], pos)
+                        if got <= 0:
+                            raise OSError(f"{path}: end of file at byte {pos}, expected {end}")
+                        pos += got
+                        self.bytes_read += got
+                        if self.bytes_read >= next_log:
+                            logger.info(f"n-gram table preload: {self.describe()}")
+                            next_log += PRELOAD_LOG_BYTES
+                finally:
+                    os.close(fd)
+        except Exception as e:  # reported by state() / wait() and logged; decode still works from disk
+            self.error = e
+        finally:
+            self.seconds = time.perf_counter() - t0
+            self._done.set()
+        if self.failed:
+            logger.warning(f"n-gram table preload failed: {self.describe()}")
+        else:
+            logger.info(f"n-gram table preload done: {self.describe()}")
+
+
+def resident_fraction(arrays, chunk_bytes=1 << 30):
+    """The share of the pages of these memory-mapped arrays (np.memmap) in the page cache now, by mincore(2) in
+    chunk_bytes pieces; None where mincore is not available (not Linux / no libc)."""
+    import ctypes
+    import ctypes.util
+    import mmap
+
+    try:
+        libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6", use_errno=True)
+        mincore = libc.mincore
+    except (OSError, AttributeError):
+        return None
+    mincore.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_ubyte))
+    page = mmap.PAGESIZE
+    resident = total = 0
+    for a in arrays:
+        if a.nbytes == 0:
+            continue
+        # The map starts on a page boundary at or before the array's data: round the data address down to it.
+        start = a.ctypes.data - a.ctypes.data % page
+        end = a.ctypes.data + a.nbytes
+        for lo in range(start, end, chunk_bytes):
+            length = min(chunk_bytes, end - lo)
+            pages = -(-length // page)
+            vec = (ctypes.c_ubyte * pages)()
+            if mincore(ctypes.c_void_p(lo), ctypes.c_size_t(length), vec) != 0:
+                return None
+            resident += int(np.count_nonzero(np.frombuffer(vec, dtype=np.uint8) & 1))  # bit 0: page resident
+            total += pages
+    return resident / total if total else 1.0
 
 
 def _memmap_bf16(path, key):

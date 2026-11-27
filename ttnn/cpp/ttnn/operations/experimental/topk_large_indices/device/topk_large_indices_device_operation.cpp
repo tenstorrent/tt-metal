@@ -26,6 +26,10 @@ void validate_static_args(const operation_attributes_t& attrs, const tensor_args
         "topk_large_indices supports k in [16, {}] in multiples of 16, got {}",
         max_supported_k,
         attrs.k);
+    TT_FATAL(
+        attrs.expand_ratio == 1 || attrs.expand_ratio == 4,
+        "topk_large_indices expand_ratio must be 1 or 4, got {}",
+        attrs.expand_ratio);
     const tt::ARCH arch = tt::tt_metal::hal::get_arch();
     TT_FATAL(
         arch == tt::ARCH::BLACKHOLE, "topk_large_indices is only supported on Blackhole architecture, got {}", arch);
@@ -92,6 +96,7 @@ ttsl::hash::hash_t TopkLargeIndicesDeviceOperation::compute_program_hash(
 
     return tt::tt_metal::operation::hash_operation<TopkLargeIndicesDeviceOperation>(
         attrs.k,
+        attrs.expand_ratio,
         input.dtype(),
         input.layout(),
         input.memory_config().memory_layout(),
@@ -108,7 +113,7 @@ spec_return_value_t TopkLargeIndicesDeviceOperation::compute_output_specs(
     for (uint32_t i = 0; i < input_shape.rank(); ++i) {
         output_shape_vec.push_back(input_shape[i]);
     }
-    output_shape_vec.back() = attrs.k;
+    output_shape_vec.back() = attrs.k * attrs.expand_ratio;
 
     const auto memory_config = tensor_args.input_tensor.memory_config();
     return tt::tt_metal::TensorSpec(
@@ -122,18 +127,22 @@ tensor_return_value_t TopkLargeIndicesDeviceOperation::create_output_tensors(
 }
 
 std::tuple<TopkLargeIndicesDeviceOperation::operation_attributes_t, TopkLargeIndicesDeviceOperation::tensor_args_t>
-TopkLargeIndicesDeviceOperation::invoke(const Tensor& input_tensor, uint32_t k, std::optional<uint32_t> valid_length) {
-    return {operation_attributes_t{.k = k, .valid_length = valid_length}, tensor_args_t{.input_tensor = input_tensor}};
+TopkLargeIndicesDeviceOperation::invoke(
+    const Tensor& input_tensor, uint32_t k, std::optional<uint32_t> valid_length, uint32_t expand_ratio) {
+    return {
+        operation_attributes_t{.k = k, .expand_ratio = expand_ratio, .valid_length = valid_length},
+        tensor_args_t{.input_tensor = input_tensor}};
 }
 
 }  // namespace ttnn::operations::experimental::topk_large_indices
 
 namespace ttnn::experimental {
 
-Tensor topk_large_indices(const Tensor& input_tensor, uint32_t k, std::optional<uint32_t> valid_length) {
+Tensor topk_large_indices(
+    const Tensor& input_tensor, uint32_t k, std::optional<uint32_t> valid_length, uint32_t expand_ratio) {
     auto [operation_attributes, tensor_args] =
         operations::experimental::topk_large_indices::TopkLargeIndicesDeviceOperation::invoke(
-            input_tensor, k, valid_length);
+            input_tensor, k, valid_length, expand_ratio);
     return ttnn::device_operation::launch<
         operations::experimental::topk_large_indices::TopkLargeIndicesDeviceOperation>(
         operation_attributes, tensor_args);

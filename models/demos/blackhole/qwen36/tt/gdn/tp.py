@@ -7,6 +7,7 @@ Reuses `recurrent_gated_delta_rule_decode_reordered_ttnn` (decode_fused: the fus
 ttnn.transformer.gdn_decode op instead); weights interleaved. GDN norm uses raw weight
 (no +1) + SiLU(z) or sigmoid(z) gate (args.gdn_output_gate) — distinct from QK/layer norms.
 """
+
 import os
 
 import torch
@@ -86,8 +87,9 @@ def load_gdn_weights_tp(mesh, sd, args, cache_dir=None):
     tw = {}
     # Column-parallel qkvz (DRAM-sharded decode matmul when enabled); distinct .dramshard cache
     qkvz_sharded = getattr(args, "gdn_qkvz_weight_memcfg", None) is not None
-    # Fold a/b into qkvz → one matmul outputs [qkv|z|a|b] (default when DRAM-sharded)
-    fuse_ab = qkvz_sharded
+    # Fold a/b into qkvz → one matmul outputs [qkv|z|a|b]: default with DRAM-sharded weights; without them (the 2D
+    # Galaxy layout sets none) only with args.fused_input_proj (Qwen3.8-Flash-Next, an interleaved weight).
+    fuse_ab = qkvz_sharded or getattr(args, "fused_input_proj", False)
     if fuse_ab:
         fused = torch.cat(
             [
@@ -106,13 +108,13 @@ def load_gdn_weights_tp(mesh, sd, args, cache_dir=None):
         )
         # proj_1d_decode: interleaved weight (fast small-grid 1D decode matmul; prefill AGMM verified
         # bit-identical on interleaved). Distinct cache suffix.
-        _proj1d = getattr(args, "proj_1d_decode", False)
+        interleaved = getattr(args, "proj_1d_decode", False) or not qkvz_sharded
         tw["qkvz"] = tpc.shard_w(
             fused,
             mesh,
             dim=-1,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG if _proj1d else args.gdn_qkvzab_weight_memcfg,
-            cache_path=c("qkvzab" + (".il" if _proj1d else ".dramshard")),
+            memory_config=ttnn.DRAM_MEMORY_CONFIG if interleaved else args.gdn_qkvzab_weight_memcfg,
+            cache_path=c("qkvzab" + (".il" if interleaved else ".dramshard")),
             dtype=ttnn.bfloat8_b,
         )
     else:
@@ -202,10 +204,14 @@ class TPGatedDeltaNet:
         self.cfg = tpc.COMPUTE_HIFI2
         # Must match load_gdn_weights_tp gates
         self._dram_sharded = getattr(args, "gdn_qkvz_weight_memcfg", None) is not None
-        self._fuse_ab = self._dram_sharded
+        # Folded [qkv|z|a|b] weight: with the DRAM-sharded weights, or interleaved with args.fused_input_proj (must
+        # match load_gdn_weights_tp).
+        self._fuse_ab = self._dram_sharded or getattr(args, "fused_input_proj", False)
         # Fuse prefill norm-allgather + qkvzab in-proj into all_gather_minimal_matmul_async.
-        # Requires the folded qkvzab weight; norm's post-AG is disabled in layer.py (GDN, prefill).
-        self._fuse_agmm = self._fuse_ab
+        # Requires the folded qkvzab weight; norm's post-AG is disabled in layer.py (GDN, prefill). Only with the
+        # DRAM-sharded weights of the 1D layout: the 2D layout's norm keeps its all-gather (x is replicated, not
+        # K-sharded), and the fused op's fabric mux path is not built for 2D fabric.
+        self._fuse_agmm = self._fuse_ab and self._dram_sharded
         # PREFILL out-proj fusion (matmul_reduce_scatter, (8,8) grid). Slight TTFT cost at small ISL
         # (~13k crossover from a fixed warmup/compile overhead) but a large win at long ISL (e.g.
         # 128k ~-2s); overlaps the fp32 GDN-out reduce-scatter with the matmul.

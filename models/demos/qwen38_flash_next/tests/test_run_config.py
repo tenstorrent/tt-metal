@@ -3,6 +3,7 @@
 """tt/run_config.py on the host: the switches, their single reader, and the active-configuration line."""
 
 import json
+import math
 import re
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,26 +14,46 @@ import ttnn
 from models.demos.qwen38_flash_next.perf import compare
 from models.demos.qwen38_flash_next.perf.compare import config_diff
 from models.demos.qwen38_flash_next.tt import run_config as rc
-from models.demos.qwen38_flash_next.tt.moe import MoEConfig
+from models.demos.qwen38_flash_next.tt.moe import (
+    ROUTER_MULTICORE,
+    ROUTER_TOPK,
+    ROUTER_TOPK_PROBS,
+    MoEConfig,
+    router_path,
+)
 from models.demos.qwen38_flash_next.tt.run_config import RunConfig
 
 PACKAGE = Path(rc.__file__).resolve().parents[1]
 
 
 def test_defaults_without_any_variable():
-    """The defaults are what serving runs: the fused GDN decode, the sparse prefill MoE and the row split on, the
-    other switches off."""
+    """The defaults are what serving runs (the table in tt/run_config.py)."""
     assert RunConfig.from_env({}) == RunConfig()
     assert RunConfig().as_dict() == {
         "gdn_decode_fused": True,
+        "gdn_dram_readers": None,
         "sparse_prefill": True,
-        "multicore_router": False,
-        "fused_shared_expert": False,
-        "fused_hc": False,
+        "sparse_min_tokens": 1024,
+        "multicore_router": True,
+        "fused_shared_expert": True,
+        "fused_hc": True,
+        "moe_decode_l1": True,
+        "moe_decode_glue": True,
+        "fused_router_tail": True,
+        "moe_expert_weights": "bfp4",
+        "fused_projections": True,
+        "ngram_preload": True,
+        "ngram_preload_wait_s": 300,
+        "fused_boundary": False,
         "async_tp_reduce": False,
         "row_split": True,
+        "slot_prefill_cache": False,
         "split_min_tokens": 2048,
         "sparse_fabric2d": True,
+        "decode_matmul_configs": True,
+        "fused_candidates": True,
+        "device_token_feedback": True,
+        "device_sampling": False,
     }
     assert rc.trace_region_size({}) == rc.DEFAULT_TRACE_REGION_SIZE == 700 << 20
     assert rc.hf_overrides({}) is None
@@ -47,9 +68,19 @@ def test_defaults_without_any_variable():
         (rc.MULTICORE_ROUTER_ENV, "multicore_router"),
         (rc.FUSED_SHARED_EXPERT_ENV, "fused_shared_expert"),
         (rc.FUSED_HC_ENV, "fused_hc"),
+        (rc.MOE_DECODE_L1_ENV, "moe_decode_l1"),
+        (rc.MOE_DECODE_GLUE_ENV, "moe_decode_glue"),
+        (rc.FUSED_ROUTER_TAIL_ENV, "fused_router_tail"),
+        (rc.FUSED_PROJ_ENV, "fused_projections"),
+        (rc.NGRAM_PRELOAD_ENV, "ngram_preload"),
         (rc.ASYNC_TP_REDUCE_ENV, "async_tp_reduce"),
         (rc.ROW_SPLIT_ENV, "row_split"),
         (rc.SPARSE_FABRIC2D_ENV, "sparse_fabric2d"),
+        (rc.SLOT_PREFILL_CACHE_ENV, "slot_prefill_cache"),
+        (rc.DECODE_MATMUL_CONFIGS_ENV, "decode_matmul_configs"),
+        (rc.FUSED_CANDIDATES_ENV, "fused_candidates"),
+        (rc.DEVICE_TOKEN_FEEDBACK_ENV, "device_token_feedback"),
+        (rc.DEVICE_SAMPLING_ENV, "device_sampling"),
     ],
 )
 def test_each_switch_reads_its_variable(env, field):
@@ -59,12 +90,112 @@ def test_each_switch_reads_its_variable(env, field):
     assert RunConfig.from_env({env: ""}).as_dict() == default  # empty = unset
 
 
+def test_the_expert_weight_format(expect_error):
+    """QWEN38_MOE_EXPERT_WEIGHTS picks the routed experts' dtypes (gate / up, down) through MoEConfig.from_args; bfp4
+    when unset; an unknown name raises. The names are the ones tt/moe.py knows."""
+    import ttnn
+    from models.demos.qwen38_flash_next.tt.moe import DEFAULT_EXPERT_WEIGHTS, EXPERT_WEIGHTS, expert_weights_name
+
+    assert set(rc.EXPERT_WEIGHT_FORMATS) == set(EXPERT_WEIGHTS)
+    assert RunConfig().moe_expert_weights == DEFAULT_EXPERT_WEIGHTS == "bfp4"
+    assert RunConfig.from_env({rc.MOE_EXPERT_WEIGHTS_ENV: ""}) == RunConfig()
+    expected = {
+        "bf8": (ttnn.bfloat8_b, ttnn.bfloat8_b),
+        "bfp4": (ttnn.bfloat4_b, ttnn.bfloat4_b),
+        "bfp4-gate-up": (ttnn.bfloat4_b, ttnn.bfloat8_b),
+    }
+    dims = dict(
+        dim=2560,
+        moe_num_experts=512,
+        moe_top_k=10,
+        moe_intermediate_size=640,
+        moe_shared_intermediate_size=2560,
+        moe_norm_topk_prob=True,
+    )
+    for name, dtypes in expected.items():
+        config = RunConfig.from_env({rc.MOE_EXPERT_WEIGHTS_ENV: name})
+        assert config.as_dict() == {**RunConfig().as_dict(), "moe_expert_weights": name}
+        args = SimpleNamespace(**dims)
+        config.apply_to_args(args)
+        cfg = MoEConfig.from_args(args)
+        assert (cfg.expert_dtype, cfg.expert_down_dtype) == dtypes
+        assert expert_weights_name(cfg) == name
+    with expect_error(ValueError, "QWEN38_MOE_EXPERT_WEIGHTS='bf4'"):
+        RunConfig.from_env({rc.MOE_EXPERT_WEIGHTS_ENV: "bf4"})
+    with expect_error(ValueError, "expected one of"):
+        MoEConfig.from_args(SimpleNamespace(**dims, moe_expert_weights="fp8"))
+
+
+def test_the_fused_boundary_needs_the_fused_hyper_connections(expect_error):
+    """QWEN38_FUSED_BOUNDARY composes the fused hyper-connection programs: with QWEN38_FUSED_HC on (the default) it
+    reaches args.boundary_fused, with QWEN38_FUSED_HC=0 it raises."""
+    config = RunConfig.from_env({rc.FUSED_BOUNDARY_ENV: "1"})
+    assert RunConfig.from_env({rc.FUSED_BOUNDARY_ENV: "1", rc.FUSED_HC_ENV: "1"}) == config
+    assert config.as_dict() == {**RunConfig().as_dict(), "fused_hc": True, "fused_boundary": True}
+    assert RunConfig.from_env({rc.FUSED_BOUNDARY_ENV: "0"}) == RunConfig()
+    args = SimpleNamespace()
+    config.apply_to_args(args)
+    assert args.boundary_fused and args.hc_fused
+    with expect_error(ValueError, "QWEN38_FUSED_BOUNDARY=1 needs QWEN38_FUSED_HC=1"):
+        RunConfig.from_env({rc.FUSED_BOUNDARY_ENV: "1", rc.FUSED_HC_ENV: "0"})
+
+
 def test_the_row_split_threshold(monkeypatch):
     """QWEN38_SPLIT_MIN_TOKENS overrides the threshold, whose default is the model's PREFILL_CHUNK_TOKENS."""
     from models.demos.qwen38_flash_next.tt.model import PREFILL_CHUNK_TOKENS
 
     assert RunConfig().split_min_tokens == PREFILL_CHUNK_TOKENS
     assert RunConfig.from_env({rc.SPLIT_MIN_TOKENS_ENV: "4096"}).split_min_tokens == 4096
+
+
+def test_the_sparse_moe_threshold(expect_error):
+    """QWEN38_SPARSE_MIN_TOKENS overrides the sparse MoE threshold, whose default is sparse_moe's, and reaches
+    MoEConfig through the model args; it must be a positive multiple of the sparse token multiple."""
+    from models.demos.qwen38_flash_next.tt.sparse_moe import SPARSE_MIN_TOKENS_PER_ROW, SPARSE_TOKEN_MULTIPLE
+
+    assert RunConfig().sparse_min_tokens == SPARSE_MIN_TOKENS_PER_ROW
+    assert rc.SPARSE_TOKEN_MULTIPLE == SPARSE_TOKEN_MULTIPLE
+    config = RunConfig.from_env({rc.SPARSE_MIN_TOKENS_ENV: "256"})
+    assert config.sparse_min_tokens == 256
+    args = SimpleNamespace(
+        dim=2560,
+        moe_num_experts=512,
+        moe_top_k=10,
+        moe_intermediate_size=640,
+        moe_shared_intermediate_size=640,
+        moe_norm_topk_prob=True,
+    )
+    config.apply_to_args(args)
+    assert MoEConfig.from_args(args).sparse_min_tokens == 256
+    for bad in ("0", "100"):
+        with expect_error(ValueError, "must be a positive multiple of 64"):
+            RunConfig.from_env({rc.SPARSE_MIN_TOKENS_ENV: bad})
+
+
+@pytest.mark.parametrize("value", ["64", "1024", " 128 "])
+def test_the_sparse_moe_threshold_accepts_multiples_of_64(value):
+    """64 (the smallest), 1024 (the default, set explicitly) and surrounding blanks are taken."""
+    assert RunConfig.from_env({rc.SPARSE_MIN_TOKENS_ENV: value}).sparse_min_tokens == int(value)
+
+
+@pytest.mark.parametrize(
+    "value, message",
+    [
+        ("", "is set but empty"),
+        ("  ", "is set but empty"),
+        ("abc", "expected an integer"),
+        ("1e3", "expected an integer"),
+        ("64.0", "expected an integer"),
+        ("-64", "must be a positive multiple of 64"),
+        ("63", "must be a positive multiple of 64"),
+        ("1023", "must be a positive multiple of 64"),
+    ],
+)
+def test_the_sparse_moe_threshold_rejects(value, message, expect_error):
+    """An empty value raises instead of silently taking the default, and so does anything not a positive multiple of
+    64."""
+    with expect_error(ValueError, message):
+        RunConfig.from_env({rc.SPARSE_MIN_TOKENS_ENV: value})
 
 
 def test_bf16_gdn_state_needs_the_unfused_decode(expect_error):
@@ -93,6 +224,24 @@ def test_prefix_cache_values_are_checked(expect_error):
         rc.prefix_cache({rc.PREFIX_CACHE_ENV: "true"})
     with expect_error(ValueError, "at least one snapshot"):
         rc.prefix_snapshots({rc.PREFIX_CACHE_SNAPSHOTS_ENV: "0"})
+
+
+def test_gdn_dram_readers_switch():
+    """QWEN38_GDN_DRAM_READERS is unset by default (the interleaved GDN projections), takes 1-3 readers per DRAM bank
+    and reaches the model args."""
+    assert rc.gdn_dram_readers({}) is None and rc.gdn_dram_readers({rc.GDN_DRAM_READERS_ENV: ""}) is None
+    for readers in (1, 2, 3):
+        assert RunConfig.from_env({rc.GDN_DRAM_READERS_ENV: str(readers)}).gdn_dram_readers == readers
+    args = SimpleNamespace()
+    RunConfig.from_env({rc.GDN_DRAM_READERS_ENV: "2"}).apply_to_args(args)
+    assert args.gdn_dram_readers == 2
+    assert rc.GDN_DRAM_READERS_ENV in rc.SWITCH_ENVS
+
+
+@pytest.mark.parametrize("raw", ["0", "4"])
+def test_gdn_dram_readers_values_are_checked(raw, expect_error):
+    with expect_error(ValueError, "expected 1-3 readers per DRAM bank"):
+        rc.gdn_dram_readers({rc.GDN_DRAM_READERS_ENV: raw})
 
 
 def test_trace_region_and_overrides_from_the_environment():
@@ -163,14 +312,30 @@ def test_the_switches_reach_the_model_args():
         moe_shared_intermediate_size=512,
         moe_norm_topk_prob=True,
     )
+    assert not (MoEConfig.from_args(args).decode_l1 or MoEConfig.from_args(args).decode_glue)  # no RunConfig applied
     RunConfig(sparse_prefill=True, multicore_router=True, fused_shared_expert=True, fused_hc=True).apply_to_args(args)
     cfg = MoEConfig.from_args(args)
     assert cfg.sparse_prefill and cfg.multicore_router and cfg.fused_shared_expert and args.hc_fused
-    assert args.gdn_decode_fused  # the default
-    RunConfig(gdn_decode_fused=False, sparse_prefill=False).apply_to_args(args)
+    assert cfg.decode_l1 and cfg.decode_glue  # the defaults
+    assert args.gdn_decode_fused and args.fused_candidates  # the defaults
+    assert args.decode_matmul_configs  # the default
+    RunConfig(decode_matmul_configs=False).apply_to_args(args)
+    assert not args.decode_matmul_configs
+    RunConfig(
+        gdn_decode_fused=False,
+        sparse_prefill=False,
+        multicore_router=False,
+        fused_shared_expert=False,
+        fused_hc=False,
+        moe_decode_l1=False,
+        moe_decode_glue=False,
+        fused_candidates=False,
+    ).apply_to_args(args)
     cfg = MoEConfig.from_args(args)
     assert not (cfg.sparse_prefill or cfg.multicore_router or cfg.fused_shared_expert or args.gdn_decode_fused)
-    assert not args.hc_fused
+    assert not (cfg.decode_l1 or cfg.decode_glue)
+    assert not args.hc_fused and not args.boundary_fused
+    assert not args.fused_candidates
 
 
 # An environment read of a variable: os.environ.get("X" / os.getenv("X" / os.environ["X" / .setdefault("X".
@@ -192,7 +357,13 @@ def test_run_config_is_the_only_reader_of_the_switches():
 
 def _layer(linear, decode_fused=False, ple=None, kv_dtype=None, sparse_prefill=False):
     cfg = SimpleNamespace(
-        sparse_prefill=sparse_prefill, sparse_fabric2d=False, multicore_router=False, fused_shared_expert=False
+        sparse_prefill=sparse_prefill,
+        sparse_fabric2d=False,
+        multicore_router=False,
+        fused_shared_expert=False,
+        decode_l1=False,
+        decode_glue=False,
+        decode_matmul_configs=False,
     )
     attention = (
         SimpleNamespace(decode_fused=decode_fused, _row_rec=SimpleNamespace(dtype=ttnn.float32))
@@ -200,9 +371,8 @@ def _layer(linear, decode_fused=False, ple=None, kv_dtype=None, sparse_prefill=F
         else SimpleNamespace(kv_dtype=kv_dtype)
     )
     hc = SimpleNamespace(fused=False)
-    return SimpleNamespace(
-        is_linear=linear, attention=attention, moe=SimpleNamespace(cfg=cfg), ple=ple, attn_hc=hc, mlp_hc=hc
-    )
+    moe = SimpleNamespace(cfg=cfg, router_path=ROUTER_TOPK)
+    return SimpleNamespace(is_linear=linear, attention=attention, moe=moe, ple=ple, attn_hc=hc, mlp_hc=hc)
 
 
 def _model(layers, slots=True):
@@ -216,6 +386,9 @@ def _model(layers, slots=True):
         async_tp_reducer=SimpleNamespace(enabled=False),
         prefill_chunk=1024,
         n_layers=len(layers),
+        fused_candidates=True,
+        device_token_feedback=True,
+        device_sampling=True,
     )
 
 
@@ -240,12 +413,25 @@ def test_active_config_reads_the_built_model(monkeypatch):
         "sparse_prefill": "off",
         "sparse_fabric2d": "off",
         "multicore_router": "off",
+        "router": "topk",
         "fused_shared_expert": "off",
         "fused_hc": "off",
+        "moe_decode_l1": "off",
+        "moe_decode_glue": "off",
+        "fused_router_tail": "off",
+        "moe_expert_weights": "bf8",
+        "fused_projections": "off",
+        "ngram_preload": "off",
+        "fused_boundary": "off",
+        "decode_matmul_configs": "off",
         "async_tp_reduce": "n/a",
         "gdn_decode_fused": "on",
+        "gdn_dram_readers": "off",
         "gdn_state": "fp32",
         "tiled_ple": "off",
+        "fused_candidates": "on",
+        "device_token_feedback": "on",
+        "device_sampling": "on",
         "kv_cache": "fp8_e4m3",
         "trace_region_mb": 700,
         "prefill_chunk": 1024,
@@ -255,6 +441,44 @@ def test_active_config_reads_the_built_model(monkeypatch):
         "tt_metal": "abc1234567",
     }
     assert rc.describe(config).startswith("Flash-Next config: traced_decode=on sample_on_device=off layout=slot ")
+
+
+def test_the_line_shows_the_gdn_dram_readers(monkeypatch):
+    """The readers per DRAM bank when the built GDN layers run DRAM-sharded projections."""
+    monkeypatch.setattr(rc, "tt_metal_commit", lambda: "abc1234567")
+    model = _model(_cycle())
+    model.args.gdn_dram_readers = 2
+    for layer in model.layers:
+        if layer.is_linear:
+            layer.attention._dram_sharded = True
+    assert rc.active_config(model, traced=True)["gdn_dram_readers"] == 2
+
+
+def test_the_line_shows_the_router_the_layers_run(monkeypatch):
+    """router: the expert selection the built MoE layers run (Qwen38MoE.router_path), not the switch; mixed when they
+    differ. ngram_preload: on when the model started a preload (its progress is not part of the line)."""
+    monkeypatch.setattr(rc, "tt_metal_commit", lambda: "x")
+    layers = _cycle()
+    for layer in layers:
+        layer.moe.cfg.multicore_router = True
+        layer.moe.router_path = ROUTER_MULTICORE
+    model = _model(layers)
+    model.ngram_preload = SimpleNamespace(state=lambda: "loading")
+    config = rc.active_config(model, traced=True)
+    assert config["multicore_router"] == "on" and config["router"] == "multicore_topk16"
+    assert config["ngram_preload"] == "on"
+    layers[3].moe.router_path = ROUTER_TOPK
+    assert rc.active_config(model, traced=True)["router"] == "mixed"
+
+
+def test_router_path_follows_the_switch_and_the_selection():
+    """The multicore router replaces the TopK over the logits; without norm_topk_prob the selection is over the
+    probabilities, where it does not apply."""
+    cfg = MoEConfig(hidden=64, n_experts=512, top_k=10, inter=32, shared_inter=128)
+    assert router_path(cfg) == ROUTER_TOPK
+    assert router_path(MoEConfig(**{**cfg.__dict__, "multicore_router": True})) == ROUTER_MULTICORE
+    probs = MoEConfig(**{**cfg.__dict__, "multicore_router": True, "norm_topk_prob": False})
+    assert router_path(probs) == ROUTER_TOPK_PROBS
 
 
 def test_async_tp_reduce_is_for_the_row_layout_only(monkeypatch):
@@ -270,6 +494,8 @@ def test_async_tp_reduce_is_for_the_row_layout_only(monkeypatch):
     row = _model(_cycle(), slots=False)
     row.async_tp_reducer.enabled = True
     assert rc.active_config(row, traced=False)["async_tp_reduce"] == "on"
+    assert rc.active_config(row, traced=False)["fused_candidates"] == "n/a", "slot decode only"
+    assert rc.active_config(row, traced=False)["device_token_feedback"] == "n/a", "slot decode only"
 
 
 def test_a_layer_that_differs_shows_as_mixed(monkeypatch):
@@ -388,3 +614,111 @@ def test_the_gdn_state_comes_from_the_allocated_state(monkeypatch):
     assert rc.active_config(model, traced=True)["gdn_state"] == "bf16"
     row_layout = SimpleNamespace(decode_fused=True, rec_state=SimpleNamespace(dtype=ttnn.float32))
     assert rc._state_dtype(row_layout) == "fp32"
+
+
+def test_the_line_shows_the_fused_projections_of_the_built_layers(monkeypatch):
+    """fused_projections reads the layers: on when every GDN layer folds [qkv | z | a | b] and every attention layer
+    runs the fused [q | k | v | gate] projection, mixed when they disagree."""
+    monkeypatch.setattr(rc, "tt_metal_commit", lambda: "abc1234567")
+    layers = _cycle()
+    for layer in layers:
+        setattr(layer.attention, "_fuse_ab" if layer.is_linear else "_fused_qkv", True)
+    assert rc.active_config(_model(layers), traced=True)["fused_projections"] == "on"
+    next(l for l in layers if not l.is_linear).attention._fused_qkv = False
+    assert rc.active_config(_model(layers), traced=True)["fused_projections"] == "mixed"
+
+
+def test_fused_projections_reach_the_model_args():
+    args = SimpleNamespace()
+    RunConfig().apply_to_args(args)
+    assert args.fused_input_proj is True  # the default
+    RunConfig(fused_projections=False).apply_to_args(args)
+    assert args.fused_input_proj is False
+
+
+COSTS = ((128, 1.0), (1024, 2.0), (2048, 4.0), (4096, 8.0))
+
+
+@pytest.mark.parametrize(
+    "tokens, seconds",
+    [
+        (64, 1.0),  # below the table: its first point
+        (128, 1.0),
+        (576, 1.5),  # inside the first step: interpolated
+        (1024, 2.0),
+        (1025, 4.0),  # one token past the first step: a whole second pass
+        (2048, 4.0),
+        (3000, 6.0),  # rounded up to 3072, between 2048 and 4096
+        (4096, 8.0),
+        (8192, 16.0),  # past the table: the last two points extrapolate
+    ],
+)
+def test_prefill_costs_interpolate_whole_passes(tokens, seconds):
+    assert rc.interpolate_cost(COSTS, tokens, step=1024) == pytest.approx(seconds)
+
+
+def test_extrapolation_past_the_table_is_never_below_linear():
+    # Faster than linear (x^2 through (2, 4), (4, 16)): the power law, above the linear 28 at 6.
+    assert rc._interpolate(((2, 4.0), (4, 16.0)), 6) == pytest.approx(36.0)
+    # Slower than linear (x^0.5 through (4, 2), (16, 4)): the linear estimate, above the power law's 5.66 at 32.
+    assert rc._interpolate(((4, 2.0), (16, 4.0)), 32) == pytest.approx(4.0 + 2.0 * 16 / 12)
+    # A point at 0 has no power law: linear.
+    assert rc._interpolate(((0, 1.0), (1000, 3.0)), 2000) == pytest.approx(5.0)
+    # Inside the table nothing changes.
+    assert rc._interpolate(((2, 4.0), (4, 16.0)), 3) == pytest.approx(10.0)
+
+
+def test_the_measured_split_extrapolates_by_its_growth():
+    """Past 256K the split grows as measured from 128K to 256K (x^1.4), not linearly: dearer, so a long resume is
+    not given up for a split estimated too cheap."""
+    split = lambda n: rc.PREFILL_PATH_COSTS.t_split(n, 8 * 2048)  # noqa: E731
+    k = math.log(69.62 / 26.41) / math.log(2)
+    assert split(524288) == pytest.approx(69.62 * 2**k)  # ~184 s
+    assert split(524288) > 69.62 + (69.62 - 26.41) * 2  # the linear 156 s
+    assert split(1048576) == pytest.approx(69.62 * 4**k)  # ~484 s
+
+
+def test_resume_costs_are_linear_in_the_snapshot_position():
+    costs = rc.PrefillPathCosts(resume=((0, ((1024, 1.0),)), (1000, ((1024, 3.0),))), split=((1024, 1.0),))
+    assert costs.t_resume(0, 512, 1024) == pytest.approx(1.0)
+    assert costs.t_resume(250, 512, 1024) == pytest.approx(1.5)
+    assert costs.t_resume(2000, 512, 1024) == pytest.approx(5.0)  # past the positions: extrapolated
+
+
+def test_measured_prefill_costs_choose_as_measured():
+    """The Galaxy timings (2026-11-22). From a snapshot at 8K: up to one 1024-token pass left beats any row split; two
+    passes lose to a split of up to 16K (one split step) but beat a 32K split. Deeper snapshots make every pass dearer:
+    8K left after a snapshot at 128K resume in ~35 s, slower than the ~32 s split of the whole prompt; 2K left there
+    resume in ~9 s. Past 128K a pass hardly gets dearer (2026-11-23): at ~200K, 8K left resume (~35 s) faster than a
+    split (~53 s), 16K left do not."""
+    costs = rc.PREFILL_PATH_COSTS
+    resume = lambda position, left: costs.t_resume(position, left, 1024)
+    split = lambda n: costs.t_split(n, 8 * 2048)
+    assert resume(8192, 1024) < min(split(n) for n in (4096, 8192, 16384, 32768, 65536))
+    assert split(16384) < resume(8192, 2048) < split(32768)
+    assert resume(8192, 1100) == pytest.approx(resume(8192, 2048))
+    assert split(16385) == pytest.approx(split(32768))
+    assert resume(131072, 4096) == pytest.approx(17.90) and split(262144) == pytest.approx(69.62)
+    assert resume(131072, 8192) > split(131072 + 8192)
+    assert resume(131072, 2048) < split(131072 + 2048)
+    assert resume(8192, 1024) < resume(65536, 1024) < resume(131072, 1024)
+    assert resume(196608, 1024) == pytest.approx(4.83) and resume(262144, 1024) == pytest.approx(4.98)
+    assert resume(196608, 8192) < split(196608 + 8192)
+    assert resume(196608, 16384) > split(196608 + 16384)
+
+
+def test_the_decode_matmul_configs_switch():
+    """On by default; reaches the MoE config and the QSA indexer's args."""
+    assert rc.DECODE_MATMUL_CONFIGS_ENV in rc.SWITCH_ENVS
+    args = SimpleNamespace(
+        dim=2560,
+        moe_num_experts=512,
+        moe_top_k=10,
+        moe_intermediate_size=640,
+        moe_shared_intermediate_size=640,
+        moe_norm_topk_prob=True,
+    )
+    RunConfig.from_env({}).apply_to_args(args)
+    assert MoEConfig.from_args(args).decode_matmul_configs and args.decode_matmul_configs
+    RunConfig.from_env({rc.DECODE_MATMUL_CONFIGS_ENV: "0"}).apply_to_args(args)
+    assert not MoEConfig.from_args(args).decode_matmul_configs and not args.decode_matmul_configs
