@@ -271,6 +271,13 @@ class TtnnOps:
         self.owned.append(t)
         return t
 
+    def _own_new(self, out, source):
+        """out made from source: owned unless it is source itself or a view of it (a whole-range slice returns its
+        input: freeing it would free the caller's tensor)."""
+        if out is not source and out.buffer_address() != source.buffer_address():
+            self.owned.append(out)
+        return out
+
     def free_owned(self):
         for t in self.owned:
             self.ttnn.deallocate(t)
@@ -305,13 +312,13 @@ class TtnnOps:
     def ids(self, t, a, b):
         """t: uint32 ROW_MAJOR [1, N] per chip (an id row) -> fp32 TILE [1, 1, 1, b - a] (exact below 2^24)."""
         ttnn = self.ttnn
-        part = self._own(ttnn.slice(t, (0, a), (1, b)))
-        part = ttnn.reshape(part, (1, 1, 1, b - a))  # a view
-        tiled = self._own(ttnn.to_layout(part, ttnn.TILE_LAYOUT))
+        part = self._own_new(ttnn.slice(t, (0, a), (1, b)), t)
+        shaped = self._own_new(ttnn.reshape(part, (1, 1, 1, b - a)), part)  # a view, normally
+        tiled = self._own_new(ttnn.to_layout(shaped, ttnn.TILE_LAYOUT), shaped)
         return self._own(ttnn.typecast(tiled, ttnn.float32))
 
     def state(self, t, a, b):
-        return self._own(self.ttnn.slice(t, (0, 0, 0, a), (1, 1, 1, b)))
+        return self._own_new(self.ttnn.slice(t, (0, 0, 0, a), (1, 1, 1, b)), t)
 
     def matmul(self, a, b):
         return self._own(self.ttnn.matmul(a, b, compute_kernel_config=self.compute, dtype=self.ttnn.float32))
