@@ -22,9 +22,11 @@
 #                       the fused decode model); topup: generator_vllm_topup.HYV4EngineTopUp (the same, and the lower
 #                       half of a freed frame copied instead of prefilled again); decode: generator_vllm.HYV4ForCausalLM
 #                       (decode-only: a prompt is fed token by token); or module.path:Class
-#   verify blocks       HY4_VLLM_MODEL_ARGS with "draft_steps" and, as an argument,
-#                       --speculative-config '{"method": "custom_class", "model": "vllm_tt_plugin.model_owned_drafter",
-#                       "num_speculative_tokens": 1}'; HY4_VLLM_BLOCK_RULE young (default) | equal
+#   verify blocks       HY4_VLLM_MODEL_ARGS with "draft_steps" (0 .. 2: blocks of up to 2 + draft_steps rows) and, as
+#                       an argument, --speculative-config '{"method": "custom_class", "model":
+#                       "vllm_tt_plugin.model_owned_drafter", "num_speculative_tokens": K}' (K = 1 .. 1 + draft_steps);
+#                       HY4_VLLM_BLOCK_RULE auto (default: short with the plugin's output budgets) | short | young |
+#                       equal; HY4_VLLM_ACCEPT_HIST, HY4_VLLM_DRAFT_PASS_S, HY4_VLLM_DEAL_LOG (generator_vllm_engine.py)
 #   HY4_VLLM_MODEL, HY4_VLLM_MODEL_ARGS     the class's model factory and its keyword arguments (JSON)
 #   HY4_VLLM_MOCK=1     the simulated 32-chip mesh (TT_METAL_MOCK_CLUSTER_DESC_PATH): no board, no lock
 #   HY4_KTREE           the tt-metal worktree with the model's Python and kernels (default: this file's)

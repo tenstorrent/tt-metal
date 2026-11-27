@@ -51,10 +51,21 @@ be read ([8, vocab] from DRAM, about 9 ms more a pass) and vLLM's host sampler s
 logprobs. Without it a step the plugin wants host-sampled (a sampled request, or a prefill step with an intermediate
 chunk in it) gets ONE-HOT logits of the model's argmax: greedy whatever was asked, said once in the log.
 
+Verify blocks (``draft_steps`` in the model's arguments, --speculative-config with the plugin's model-owned drafter).
+The model is the draft form on the base model's RANGE form (``pool_range_model.RangePoolModel``:
+``DecodeModel(mtp=True)``): the MTP layer runs on every live row of every pass, the plain first-token pass included,
+so a request's entries of the layer begin at its last prompt position n - 1 and every block of it carries that as
+its ``start``; every live row runs the draft steps, so any anchor (the last row whose token was right) hands on as
+many drafts as the next block can use. The rows are dealt by the serving loop's rule (``_deal``). What the plugin's
+contract costs against the loop: it asks the class for drafts after a DECODE step only, so a request's first decode
+step verifies none (counted: ``draftless_first_steps``), where the loop's second pass already does.
+
 Environment: HY4_VLLM_MODEL_ARGS (JSON keyword arguments of PrefillDecodeModel: layers, shared_layers, reserve_gb,
-check_every, keep_logits, ...; max_positions defaults to --max-model-len rounded up to frames), HY4_VLLM_POOL_FRAMES
-(the pool's frames = vLLM's KV blocks; required: the plugin sizes its block pool before the model exists),
-HY4_VLLM_STATS (a JSON file the counters are written to, at most once a second).
+check_every, keep_logits, draft_steps, ...; max_positions defaults to --max-model-len rounded up to frames),
+HY4_VLLM_POOL_FRAMES (the pool's frames = vLLM's KV blocks; required: the plugin sizes its block pool before the
+model exists), HY4_VLLM_STATS (a JSON file the counters are written to, at most once a second), HY4_VLLM_BLOCK_RULE
+(auto | short | young | equal), HY4_VLLM_ACCEPT_HIST and HY4_VLLM_DRAFT_PASS_S (the rule's gains and what a drafting
+pass costs more: see ``_deal``), HY4_VLLM_DEAL_LOG (a JSON line a deal).
 """
 
 from __future__ import annotations
@@ -69,9 +80,16 @@ from loguru import logger
 
 from models.experimental.hy4_preview.fused.serve.generator_vllm import MODEL_ARGS_ENV, MODEL_ENV, _ints, mesh_fabric
 
-DEFAULT_MODEL = "models.experimental.hy4_preview.fused.model.prefill_decode_model:PrefillDecodeModel"
+# (PrefillDecodeModel with the draft form on the base model's range form: pool_range_model.py)
+DEFAULT_MODEL = "models.experimental.hy4_preview.fused.serve.pool_range_model:RangePoolModel"
 POOL_ENV, STATS_ENV = "HY4_VLLM_POOL_FRAMES", "HY4_VLLM_STATS"
 RULE_ENV, DRAFT_S_ENV, DEAL_LOG_ENV = "HY4_VLLM_BLOCK_RULE", "HY4_VLLM_DRAFT_PASS_S", "HY4_VLLM_DEAL_LOG"
+ACCEPT_ENV = "HY4_VLLM_ACCEPT_HIST"
+# The row rule's gains: blocks of three drafts with 0 / 1 / 2 / 3 accepted. The default is the host control behind a
+# PREFILLED prompt (the MTP layer has entries from the first decode position on only; the chain every row runs:
+# 0.786 / 1.271 / 1.525 drafts a block of 1 / 2 / 3), the serving loop's default since its round six (config.py
+# ACCEPT_HIST "prefilled" on hy4-kernel/g50-engine). HY4_VLLM_ACCEPT_HIST: a name of config.ACCEPT_HIST or four counts.
+ACCEPT_PREFILLED = (214, 301, 231, 254)
 FRAME = 8192  # positions of a pool frame (kv_store/frames.py FRAME_TOKENS) = the vLLM block size
 ROWS = 8  # decode rows of a pass
 _IGNORED = {"page_tables_per_layer", "prompt_tokens", "output_tokens", "finishing_slots", "rope_deltas_all_users"}
@@ -81,6 +99,20 @@ def pool_frames_env() -> int:
     value = os.environ.get(POOL_ENV)
     assert value, f"{POOL_ENV}: the pool's frames (the plugin sizes its KV block pool before the model is built)"
     return int(value)
+
+
+def accept_hist() -> tuple:
+    """The histogram the row rule's gains are of (HY4_VLLM_ACCEPT_HIST; the default: ACCEPT_PREFILLED)."""
+    from models.experimental.hy4_preview.fused.serve.config import ACCEPT_HIST
+
+    value = os.environ.get(ACCEPT_ENV, "prefilled")
+    if value in ACCEPT_HIST:
+        return tuple(ACCEPT_HIST[value])
+    if value == "prefilled":
+        return ACCEPT_PREFILLED
+    hist = tuple(int(v) for v in value.split(","))
+    assert len(hist) == 4 and sum(hist) > 0 and min(hist) >= 0, f"{ACCEPT_ENV}={value}: a name of ACCEPT_HIST or four counts"
+    return hist
 
 
 def mock_bench(mesh_device, layers: int, max_positions: int):
@@ -142,7 +174,10 @@ class HYV4EngineForCausalLM:
         # verify blocks: rows of the widest block (1: the model has no drafts)
         self.max_block = int(getattr(model, "max_block", 1))
         self._cap = self.max_block - 1  # drafts a conversation: the model's, cut to the launch's K at the first proposal
-        self._start = [None] * self.rows  # per slot: the request's first decode position (the drafter's first entry)
+        # per slot: the request's first decode position, n - 1 of a prompt of n tokens: the MTP layer's first entry
+        # (the draft tail runs in EVERY pass of a model with drafts, the plain first-token pass included; the prefill
+        # stack does not run the layer). A block's ``start``: the fill's and the steps' range begins there.
+        self._start = [None] * self.rows
         self._kept = [None] * self.rows  # per slot: (position of the last committed token, its id, the drafts behind it)
         self._extra, self._dealt = {}, None  # row -> the rows dealt to its blocks; the live rows they were dealt for
         self._turn = 0
@@ -154,7 +189,7 @@ class HYV4EngineForCausalLM:
         self._deal_log = os.environ.get(DEAL_LOG_ENV)  # a JSON line a deal (tests: what was dealt, from what)
         self.deals = {"short": 0, "young": 0, "equal": 0}
         self.blocks, self.accepted = {}, {}  # blocks by rows; by (drafts, accepted)
-        self.count = {k: 0 for k in ("prefill_steps", "prefill_passes", "prefill_tokens", "decode_steps", "decode_passes", "first_token_passes", "rows_in_passes", "copy_in", "copy_out", "frames_copied", "tables", "split_steps", "logit_reads", "onehot_steps", "block_passes", "tokens_committed", "drafts_cut")}  # fmt: skip
+        self.count = {k: 0 for k in ("prefill_steps", "prefill_passes", "prefill_tokens", "decode_steps", "decode_passes", "first_token_passes", "rows_in_passes", "copy_in", "copy_out", "frames_copied", "tables", "split_steps", "logit_reads", "onehot_steps", "block_passes", "tokens_committed", "drafts_cut", "drafts_not_sent", "draftless_first_steps")}  # fmt: skip
         self.busy_s = {"prefill": 0.0, "decode": 0.0, "copy": 0.0, "tables": 0.0, "prefill_call": 0.0, "decode_call": 0.0}
         self._stats_path, self._stats_at, self._t0 = os.environ.get(STATS_ENV), 0.0, time.time()
 
@@ -355,8 +390,10 @@ class HYV4EngineForCausalLM:
     def _deal(self, live: list, generated: list, limits: list = None) -> None:
         """The row rule (the serving loop's: policy.deal_rows, as scheduler.Scheduler._layout calls it): every live
         conversation has its row; a further row of the pass goes where weight x expected commit is largest, as long
-        as it raises the pass's weighted tokens a second (the measured acceptance, the pass's cost by its live
-        rows, what a pass with drafts costs more). The weights (policy.block_weights):
+        as it raises the pass's weighted tokens a second (the acceptance of ``accept_hist()``, the pass's cost by its
+        live rows; a pass with drafts costs nothing more: the draft tail is in every pass of a model with drafts,
+        the loop's ``draft_always``; HY4_VLLM_DRAFT_PASS_S for a model whose tail only a drafting pass pays for).
+        The weights (policy.block_weights):
           "short"  1 / the request's output limit: the client's per-user figure is a mean over requests, so a row is
                    worth most on the request with the fewest tokens. ``limits``: per live row, from the plugin's
                    ``output_budgets`` (the tokens left) plus the tokens the request has so far.
@@ -368,12 +405,13 @@ class HYV4EngineForCausalLM:
         if self._dealt == live:
             return
         from models.experimental.hy4_preview.fused.serve import policy
-        from models.experimental.hy4_preview.fused.serve.config import ServeConfig, accept_ge
+        from models.experimental.hy4_preview.fused.serve.config import ServeConfig
 
         if self._deal_cfg is None:
-            cfg = ServeConfig(rows=self.rows, pass_rows=True)
-            self._deal_cfg = (cfg, accept_ge(cfg.accept), float(os.environ.get(DRAFT_S_ENV, "0.005")))
-        cfg, gains, draft_s = self._deal_cfg
+            cfg, hist = ServeConfig(rows=self.rows, pass_rows=True), accept_hist()
+            gains = tuple(sum(hist[k:]) / sum(hist) for k in (1, 2, 3))  # (as scheduler.Scheduler takes them)
+            self._deal_cfg = (cfg, hist, gains, float(os.environ.get(DRAFT_S_ENV, "0.0")))
+        cfg, hist, gains, draft_s = self._deal_cfg
         known = limits is not None and all(v is not None for v in limits)
         rule = self.block_rule
         if rule == "auto" or (rule == "short" and not known):
@@ -384,7 +422,7 @@ class HYV4EngineForCausalLM:
             with open(self._deal_log, "a") as f:
                 f.write(json.dumps({
                     "live": live, "born": [self._born[row] for row in live], "generated": generated, "limits": limits,
-                    "rule": rule, "block_max": 1 + self._cap, "rotate": self._turn, "draft_s": draft_s, "width": width,
+                    "rule": rule, "block_max": 1 + self._cap, "rotate": self._turn, "draft_s": draft_s, "hist": hist, "width": width,
                 }) + "\n")  # fmt: skip
         self._turn += 1
         self.deals[rule] += 1
@@ -420,6 +458,12 @@ class HYV4EngineForCausalLM:
         for row in live:
             frames, token, position = steps[row]
             mine = tuple(int(t) for t in drafts.get(row, ()))
+            if not mine:  # (counted: a step that could have verified drafts the device had made, and was sent none)
+                kept = self._kept[row]
+                if kept is not None and kept[2] and kept[:2] == (position, token) and (left.get(row) is None or left[row] > 1):
+                    self.count["drafts_not_sent"] += 1
+                elif kept is None and position == self._born[row]:
+                    self.count["draftless_first_steps"] += 1  # (the plugin asks for drafts after a decode step only)
             room = min(len(self._extra[row]), (len(frames) * FRAME - 1 - position))  # (rows; positions the table maps)
             if left.get(row) is not None:
                 room = min(room, max(left[row] - 1, 0))  # (a block of d drafts commits up to d + 1 tokens)
@@ -549,8 +593,8 @@ class HYV4EngineForCausalLM:
                 position = stop
             if final[i]:
                 firsts[slots[i]] = (frames, int(tokens[i, end - 1]), end - 1)
-                # (the drafter's entries: from the first position a block pass runs; the pass below is a plain one)
-                self._start[slots[i]], self._kept[slots[i]], self._born[slots[i]] = end, None, end
+                # (the drafter's entries: from the pass below on, a plain pass at end - 1: the tail runs in it too)
+                self._start[slots[i]], self._kept[slots[i]], self._born[slots[i]] = end - 1, None, end
                 self._dealt = None  # (a conversation joins: the rows are dealt again at the next block pass)
         self.count["prefill_steps"] += 1
         on_device = sampling_params is not None
@@ -628,9 +672,8 @@ class HYV4EngineForCausalLM:
                 ids[row, : len(committed)] = torch.tensor(committed, dtype=torch.int32)
                 count[row] = len(committed)
             return VerifyOutput(spec_mode="fused_sample", accepted_token_ids=ids, accepted_counts=count)
-        for row, (_, _, position) in steps.items():  # (a plain pass: no drafts behind it, and the drafter's
-            self._kept[row] = None  # entries are taken to start again behind it)
-            self._start[row] = position + 1
+        for row in steps:  # (a plain pass: no drafts are taken from it; the drafter's entries go on through it,
+            self._kept[row] = None  # the tail runs on every live row of every pass)
         self._dealt = None
         ids, logits = self._step(steps, not on_device)
         self.count["decode_steps"] += 1
@@ -669,6 +712,10 @@ class HYV4EngineForCausalLM:
             "logits": self.supports_logits,
             "max_block": self.max_block,
             "block_rule": self.block_rule,
+            # the draft form the model runs ("rows": the range form, every live row runs the draft steps), and the
+            # host's writes of the starts page (one when a row is bound to another request)
+            "draft_chain": getattr(getattr(self.model, "dm", None), "draft_chain", None) if self.max_block > 1 else None,
+            "starts_writes": getattr(getattr(self.model, "dm", None), "starts_writes", None),
             "deals": dict(self.deals),
             "blocks_by_rows": {str(k): v for k, v in sorted(self.blocks.items())},
             "accepted": {f"{k[0]}:{k[1]}": v for k, v in sorted(self.accepted.items())},

@@ -228,6 +228,61 @@ def test_verify_blocks_through_the_speculative_contract():
     assert m.count["tokens_committed"] > m.count["decode_steps"] * 2
 
 
+def test_a_blocks_start_is_the_requests_first_decode_position():
+    """The draft form's range (DecodeModel.set_draft_starts): every block of a request carries ``start`` = n - 1 of
+    its prompt of n tokens, the position of the plain pass that made its first token (the MTP layer's first entry):
+    through block passes, a host-sampled (plain) step between them, a move to another slot, and for a second turn
+    over the first one's frames (whose entries end below the new start). The stand-in checks the range itself."""
+    m, blocks = make(draft_steps=2)
+    seen, inner = [], m.model.decode_blocks
+    m.model.decode_blocks = lambda bs: seen.extend((b.rows[0], b.start, b.position) for b in bs) or inner(bs)
+    rng = random.Random(11)
+    a, b = rand(rng, 9000), rand(rng, 300)
+    fa, fb = frames_for(blocks, len(a)), frames_for(blocks, len(b))
+    outs = {0: [prefill(m, a, fa, slot=0)], 1: [prefill(m, b, fb, slot=1)]}
+    convs = {0: (fa, a), 1: (fb, b)}
+
+    def step(rows, sampling=True, remap=None):
+        B = 8
+        tokens, pos = torch.zeros(B, 1, dtype=torch.int32), torch.full((B,), -1, dtype=torch.int32)
+        tables = [[] for _ in range(B)]
+        for row, key in rows.items():
+            frames, prompt = convs[key]
+            tokens[row, 0], pos[row], tables[row] = outs[key][-1], len(prompt) + len(outs[key]) - 1, frames
+        out = m.decode_forward(tokens=tokens, start_pos=pos, page_table=page(tables), kv_cache=None, sampling_params=object() if sampling else None, slot_remap=remap)  # fmt: skip
+        for row, key in rows.items():
+            outs[key].append(int(out[row]) if sampling else int(out[row, 0].argmax()))
+
+    for _ in range(3):
+        step({0: 0, 1: 1})
+    step({0: 0, 1: 1}, sampling=False)  # a plain pass: the layer's entries go on through it
+    for _ in range(3):
+        step({0: 0, 1: 1})
+    assert {(row, start) for row, start, _ in seen} == {(0, len(a) - 1), (1, len(b) - 1)}
+    del seen[:]
+    remap = torch.tensor([1, 0, 2, 3, 4, 5, 6, 7], dtype=torch.int32)  # b's request moves to slot 0, a's to slot 1
+    step({0: 1, 1: 0}, remap=remap)
+    step({0: 1, 1: 0})
+    assert {(row, start) for row, start, _ in seen} == {(0, len(b) - 1), (1, len(a) - 1)}
+    assert outs[0] == expected(a, len(outs[0])) and outs[1] == expected(b, len(outs[1]))
+    # the second turn of b: its prompt holds the first turn's output; the start is the new prompt's last position
+    del seen[:]
+    turn2 = b + outs[1] + rand(rng, 50)
+    m.release_request(0)
+    first = prefill(m, turn2, fb, slot=2)
+    convs[2], outs[2] = (fb, turn2), [first]
+    for _ in range(3):
+        step({2: 2})
+    assert {start for _, start, _ in seen} == {len(turn2) - 1} and outs[2] == expected(turn2, len(outs[2]))
+    assert m.model.ranges_checked >= 10
+    # ... and the stand-in refuses a start below it (the fill would read entries no decode pass of the request made)
+    from models.experimental.hy4_preview.fused.serve.engine import Block
+
+    position = len(turn2) + len(outs[2]) - 1
+    with pytest.raises(AssertionError, match="has no entry of this conversation"):
+        inner([Block((2,), outs[2][-1], position, (), 1, len(b) + len(outs[1]))])
+
+
 def test_the_lower_half_of_a_freed_frame_is_copied_instead_of_prefilled_again():
     """generator_vllm_topup.HYV4EngineTopUp: a second turn whose prefix ends in the UPPER half of the stored
     conversation's last frame: vLLM's hit is the full frames below; the pass over the lower half is a pool copy."""
@@ -286,6 +341,7 @@ def test_the_free_rows_go_to_the_youngest_conversations():
 def test_the_short_rule_deals_what_the_serving_loop_deals():
     """With the requests' output limits known the class deals by the loop's rule "short": for random sets of
     decoding requests its rows equal scheduler.Scheduler._layout's (the loop's own method on its own requests)."""
+    from models.experimental.hy4_preview.fused.serve.generator_vllm_engine import ACCEPT_PREFILLED as hist
     from models.experimental.hy4_preview.fused.serve.vllm_check_deal import loop_widths
 
     rng, differ = random.Random(8), 0
@@ -300,8 +356,9 @@ def test_the_short_rule_deals_what_the_serving_loop_deals():
         m._deal(live, generated, limits)
         width = [1 + len(m._extra[row]) for row in live]
         assert m.deals["short"] == 1 and sum(width) <= 8
-        assert width == loop_widths(limits, generated, block_max, rotate, 0.005), (case, limits, generated)
-        differ += width != loop_widths(limits, generated, block_max, rotate, 0.005, rule="young")
+        # (the class's defaults: the gains of the acceptance behind a prefilled prompt, no cost for a pass with drafts)
+        assert width == loop_widths(limits, generated, block_max, rotate, 0.0, hist=hist), (case, limits, generated)
+        differ += width != loop_widths(limits, generated, block_max, rotate, 0.0, rule="young", hist=hist)
         rows = [row for extra in m._extra.values() for row in extra]
         assert len(set(rows)) == len(rows) and not set(rows) & set(live)
     assert differ > 5  # (the rule matters: "young" would deal other rows in many of the cases)

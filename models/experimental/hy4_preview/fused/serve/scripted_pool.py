@@ -27,6 +27,7 @@ from types import SimpleNamespace
 import numpy as np
 
 FRAME = 8192
+TOPK = 2048  # positions the MTP layer attends to (its fill reads the newest that many from a block's start on)
 LOW, SPAN = 1000, 99000  # outputs are ordinary text tokens: ids in [LOW, LOW + SPAN)
 
 
@@ -52,11 +53,14 @@ class ScriptedPoolModel:
     pooled = True
     _opened = False  # (as a device model built on a mesh someone else opened)
 
-    def __init__(self, mesh_device=None, max_positions=65536, pool_frames=64, vocab=120832, pass_s=0.0, prefill_s=0.0, keep_logits=False, draft_steps=None, draft_miss=5, **ignored):  # fmt: skip
+    def __init__(self, mesh_device=None, max_positions=65536, pool_frames=64, vocab=120832, pass_s=0.0, prefill_s=0.0, keep_logits=False, draft_steps=None, draft_miss=5, chain_whole=False, **ignored):  # fmt: skip
         self.mesh = mesh_device
         # the draft form: blocks of up to 2 + draft_steps rows; a draft is wrong once in ``draft_miss`` positions
         self.max_block = 1 if draft_steps is None else 2 + int(draft_steps)
         self.draft_miss = int(draft_miss)
+        # the chain: False (the device's range form: every live row runs the draft steps) any anchor hands on what the
+        # block wanted; True (the form before): only a block accepted WHOLE hands on more than one draft
+        self.chain_whole = bool(chain_whole)
         self.block_stats = {"blocks": 0, "rows": 0, "committed": 0}
         self.max_positions = -(-int(max_positions) // FRAME) * FRAME
         self.bench_frames = self.max_positions // FRAME
@@ -65,6 +69,12 @@ class ScriptedPoolModel:
         self.pass_s, self.prefill_s = float(pass_s), float(prefill_s)
         self.pool = [np.full(FRAME, -1, dtype=np.int32) for _ in range(self.pool_frames)]
         self.bench = [np.full(FRAME, -1, dtype=np.int32) for _ in range(self.bench_frames)]
+        # the MTP layer's entries (a model with drafts): per pool frame the token a DECODE pass ran at each position
+        # (every pass of such a model runs the layer on its live rows; the prefill stack does not, and a copy between
+        # the workbench and the pool leaves the layer's slot as it is). An entry is the conversation's where it
+        # equals the pool's token; decode_blocks checks the range a block's ``start`` names.
+        self.mtp = [np.full(FRAME, -1, dtype=np.int32) for _ in range(self.pool_frames)]
+        self.ranges_checked = 0
         self.tables = [[] for _ in range(self.rows)]
         self.dm = SimpleNamespace(supports_logits=bool(keep_logits))
         self.calls = {"copy_in": 0, "copy_out": 0, "copy_pool": 0, "prefill": 0, "tables": 0, "decode": 0}
@@ -88,9 +98,9 @@ class ScriptedPoolModel:
 
     def copy_pool(self, pairs) -> None:
         self.calls["copy_pool"] += 1
-        sources = [self.pool[int(a)].copy() for a, _ in pairs]
-        for (_, b), frame in zip(pairs, sources):
-            self.pool[int(b)] = frame
+        sources = [(self.pool[int(a)].copy(), self.mtp[int(a)].copy()) for a, _ in pairs]
+        for (_, b), (frame, entries) in zip(pairs, sources):
+            self.pool[int(b)], self.mtp[int(b)] = frame, entries
 
     # ---- prefill ---------------------------------------------------------------------------------------------------
     def prefill_bench(self, ids, start: int, end: int) -> None:
@@ -142,6 +152,7 @@ class ScriptedPoolModel:
                 f"row {row}: position {int(np.argmax(history < 0))} below {position} was never written on frames {table}"
             )
             self.pool[table[position // FRAME]][position % FRAME] = token
+            self.mtp[table[position // FRAME]][position % FRAME] = token
             nxt = pool_token(np.append(history, np.int32(token)))
             out.append(nxt)
             if want_logits:
@@ -157,7 +168,7 @@ class ScriptedPoolModel:
         draft j at position P + j and WRITES it there, right or wrong, as the device does; the leading drafts that
         equal the model's own tokens are accepted. Returns [(accepted, tokens, drafts)]: the drafts behind the last
         committed token are this stand-in's guesses (the model's own token, except where it is made wrong), as many
-        as the block wanted, and only one behind a block that was not accepted whole (the device's chain form)."""
+        as the block wanted (``chain_whole``: only one behind a block that was not accepted whole)."""
         assert self.max_block > 1, "a model without drafts"
         seen, out = set(), []
         assert blocks, "a pass without a block"
@@ -172,12 +183,24 @@ class ScriptedPoolModel:
             assert int(b.start) <= P + 1 and (P + k) // FRAME < len(table), (b.start, P, k, len(table))
             history = np.concatenate([self.pool[f] for f in table[: (P + k) // FRAME + 1]])[:P]
             assert (history >= 0).all(), f"rows {rows}: a position below {P} was never written on frames {table}"
+            # the fill's range: the layer's entries of [max(start, P + 1 - TOPK), P - 1] must be this conversation's
+            # (decode passes ran them): a start below the request's first decode position reads another's entries
+            lo = max(int(b.start), P + 1 - TOPK, 0)
+            if lo < P:
+                entries = np.concatenate([self.mtp[f] for f in table[: (P - 1) // FRAME + 1]])[lo:P]
+                wrong = np.flatnonzero(entries != history[lo:P])
+                assert not len(wrong), (
+                    f"rows {rows}: start {int(b.start)}, position {P}: the MTP layer has no entry of this conversation "
+                    f"at position {lo + int(wrong[0])} ({len(wrong)} of {P - lo} in the fill's range)"
+                )
+                self.ranges_checked += 1
             history = [int(t) for t in history]
             inputs = [int(b.token)] + drafts
             tokens, accepted = [], 0
             for j, token in enumerate(inputs):  # every row runs and writes; the accepted prefix is what counts
                 position = P + j
                 self.pool[table[position // FRAME]][position % FRAME] = token
+                self.mtp[table[position // FRAME]][position % FRAME] = token
             for j, token in enumerate(inputs):
                 history.append(token)
                 tokens.append(pool_token(history))
@@ -186,7 +209,7 @@ class ScriptedPoolModel:
                 else:
                     break
             n = min(int(b.want), self.max_block - 1)
-            if accepted < k:
+            if self.chain_whole and accepted < k:
                 n = min(n, 1)
             made, ahead = [], history + [tokens[-1]]
             for _ in range(n):
