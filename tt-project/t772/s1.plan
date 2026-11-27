@@ -1,0 +1,42 @@
+# t772 stage 1: <model> <arm> <frames> <tasks> <seeds>; 158 frames = 6 s, 243 = 10 s
+# A: dense, HyperFlow's recipe (hf; hf1 on 4 forwards) and our default (d1) at 6 s
+eros8 dense 158 t2v,fl2v 0,1
+eros8 hf 158 t2v,fl2v 0,1
+eros8 d1 158 t2v,fl2v 0,1
+hyperflow dense 158 t2v,fl2v 0,1
+hyperflow hf 158 t2v,fl2v 0,1
+hyperflow d1 158 t2v,fl2v 0,1
+eros4 dense 158 t2v,fl2v 0,1
+eros4 hf1 158 t2v,fl2v 0,1
+eros4 d1 158 t2v,fl2v 0,1
+lightx2v dense 158 t2v,fl2v 0,1
+lightx2v hf1 158 t2v,fl2v 0,1
+lightx2v d1 158 t2v,fl2v 0,1
+# B: the same at 10 s
+eros8 dense 243 t2v,fl2v 0,1
+eros8 hf 243 t2v,fl2v 0,1
+eros8 d1 243 t2v,fl2v 0,1
+hyperflow dense 243 t2v,fl2v 0,1
+hyperflow hf 243 t2v,fl2v 0,1
+hyperflow d1 243 t2v,fl2v 0,1
+eros4 dense 243 t2v,fl2v 0,1
+eros4 hf1 243 t2v,fl2v 0,1
+eros4 d1 243 t2v,fl2v 0,1
+lightx2v dense 243 t2v,fl2v 0,1
+lightx2v hf1 243 t2v,fl2v 0,1
+lightx2v d1 243 t2v,fl2v 0,1
+# C: the other arms at 6 s, standard H3 (50 steps), tau 0.5
+eros8 all 158 t2v,fl2v 0,1
+eros8 d2 158 t2v,fl2v 0,1
+hyperflow all 158 t2v,fl2v 0,1
+hyperflow d2 158 t2v,fl2v 0,1
+eros4 all 158 t2v,fl2v 0,1
+eros4 hf 158 t2v,fl2v 0,1
+lightx2v all 158 t2v,fl2v 0,1
+lightx2v hf 158 t2v,fl2v 0,1
+base dense 158 t2v 0
+base nv10 158 t2v 0
+eros8 tau05 158 t2v,fl2v 0,1
+hyperflow tau05 158 t2v,fl2v 0,1
+eros4 tau05 158 t2v,fl2v 0,1
+lightx2v tau05 158 t2v,fl2v 0,1
