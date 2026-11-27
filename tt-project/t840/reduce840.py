@@ -138,6 +138,17 @@ def assign(order, launches, typed):
     if not err and len(seq) != sum(o["runs"] for o in order) and len(seq) % len(order) == 0:
         # t767's blx04 CSV holds 4 launches a case where the order file says 5: trust the CSV when it divides evenly
         order = [dict(o, runs=len(seq) // len(order)) for o in order]
+    if typed and not err and len(seq) != sum(o["runs"] for o in order):
+        # launches of a kind the arm does not mark (dense, gather on the arm without their marks) are missing from the
+        # CSV: match each kind's launches to that kind's cases, evenly, in order
+        got = {}
+        for t in ("sparse", "dense", "gather"):
+            cs = [o for o in order if case_type(o["case"]) == t]
+            ls = [l for l in seq if launch_type(l) == t]
+            n = len(ls) // len(cs) if cs and ls and len(ls) % len(cs) == 0 else 0
+            for i, o in enumerate(cs):
+                got[o["case"]] = ls[i * n : (i + 1) * n] if n else None
+        return got
     got, pos = {}, 0
     for o in order[: err[0] if err else len(order)]:
         got[o["case"]] = seq[pos : pos + o["runs"]]
