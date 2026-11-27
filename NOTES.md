@@ -121,3 +121,26 @@ wall = to_step1 (prompt, setup and the dense first step) + the 3 later steps + a
   tests, checks, ponytail review) needs about $30 more: ask for it in the hand-off.
 - Eval runs with the root's python: `/home/smarton/fasth3/tt-metal/python_env/bin/python3 tt-project/t772/eval772.py
   [--root ...] [--only <cell dir name, e.g. base_f158>] [--stills]`.
+
+## State at 05:20 PST 11-27 (run 3074)
+- Verdict sent to sulphur: notes 18bc81e5b8459c41 and e07e5a6ca634c8e6 (reply to f47e6425cc89b203); o130 receipt
+  recorded. Sol stays off by default on every model. Rows and the verdict: tt-project/t772/RESULTS.md (root commit
+  0fb3b646f305).
+- LightX2V `hf` (2 dense steps, 2 dense layers, no sinks), 5 seeds: video 30-32 dB at 6 s and 10 s; audio passes only
+  on t2v at 6 s (0.935); fl2v 6 s 0.873, t2v 10 s 0.879, fl2v 10 s 0.857 (mark 0.88). 10 s rows ran with the #794 fix
+  (job 810). At 10 s the stage after denoise is 1.45 s or 2.1-3.4 s per clip in every arm: count Sol's gain on the
+  steps only (1.13-1.15x on the clip).
+- Code to review and land: branch `ttp/t772-sol-land` in /home/smarton/fasth3/data/t772/basetree, on origin/ltx-rt
+  89c4371ab162: 8eddef365078 (schedule), 3cdf2bac6f91 (no-sinks switch), 38fe2e4b91fb (review fixes: warm-up runs one
+  step past the dense steps; schedule in its own field; CPU tests of the hookup). Sol default off. This worktree's
+  `models/` stays at 60a701ca0a6f because jobs of #790, #793 and #807 run from it with a diff guard on that commit.
+- CPU tests on 38fe2e4b91fb: `SRC_TREE=/home/smarton/fasth3/data/t772/basetree BUILD_TREE=<root>/tt-project/worktrees/t764
+  tt-project/t772/cpu772.sh` -> 212 passed, 1 skipped. `ttp checks --worktree <basetree>` started detached
+  (`ttp checks --result tt-project/state/runs/3074`).
+- Running: blx04 job 813 = chain line lx5d2 (LightX2V `d2`, 2 dense steps with sinks, 5 seeds, 158 frames);
+  VBench `vb158c` (dense + hf, 20 clips, 8 wide, 40-65 min a clip) -> /home/smarton/fasth3/data/t772/vb/vbench_lightx2v_f158.hf.txt.
+- Next: `eval772.py --stills --only lightx2v_f158` for the d2 rows; if d2 passes both marks on both tasks, VBench
+  (`tt-project/t772/vb772.sh lightx2v_f158 d2`), d2 at 243 frames with the #794 fix, then the default-on (per-adapter
+  table keyed by the LoRA file stem; `H3_SOL_ATTN=0` stays the off switch). A default-on also needs Sol state per
+  bucket with a run-time packed length, or every new prompt length pays a compile and an untraced gen.
+- Exabox: both runs ended without Sol rows (kernel cache not kept between jobs; a cold Sol arm does not fit 10 min).
