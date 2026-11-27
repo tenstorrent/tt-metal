@@ -654,7 +654,8 @@ def _geometry(a, b, out, fp32_dest_acc_en, epilogue="none", row=None, residual=N
     b_shape = list(b.shape)
     lead = a_shape[:-2]
     img_m_tiles = _cdiv(a_shape[-2], TILE)
-    tensor_k_tiles = _cdiv(a_shape[-1], TILE)
+    # Each A segment is tile-padded on its own along K (op_design.md, Tile geometry): sum of per-segment ceils.
+    tensor_k_tiles = sum(_cdiv(list(t.shape)[-1], TILE) for t in a_segs)
     tensor_n_tiles = _cdiv(b_shape[-1], TILE)
     out_n_tiles = sum(_cdiv(list(o.shape)[-1], TILE) for o in outs)
     lead_prod = 1
