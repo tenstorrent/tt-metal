@@ -1,0 +1,256 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""The traced sampled verify step (item 6, tt/spec_trace.py SlotVerifyTrace(sampled=True)) and the read-back of its
+outputs (tt/model.py VerifySampledOutputs, _candidates_host on verify rows): host tests, no device (ttnn calls are
+stubbed, the model is a stand-in).
+
+- a sampling step replays the width's sampled variant: verify replay, wait, the candidates read, the host targets, the
+  targets written as the MTP head's ids, MTP replay, wait, the drafts read; its commit replays the sampled commit trace;
+- an all-greedy step on the same trace replays the greedy traces exactly as before (the sampled variant untouched);
+- a sampling step on a trace captured without the sampled variant is refused;
+- with the accept on device (tt/accept_device.py), a greedy step replays its accept trace and its commit only records
+  the selection; a sampled step between greedy ones replays no accept trace, and its commit writes the GDN selection
+  from the host (the device accept is greedy only);
+- VerifySampledOutputs lays the token-major rows out as [rows, cols, n, ...] (the layout of verify_picks), and
+  _candidates_host reads M rows per mesh row (cols in a decode step, n * cols in a verify step).
+The device side (the sampled head's candidates on n * cols rows, the captures): Galaxy tests, not run here.
+"""
+
+from collections import deque
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from models.demos.qwen38_flash_next.tt import model as model_module
+from models.demos.qwen38_flash_next.tt import spec_trace
+from models.demos.qwen38_flash_next.tt.model import Qwen38FlashNextModel, VerifySampledOutputs
+from models.demos.qwen38_flash_next.tt.sampling import SlotRequest, TokenSampler, UserParams
+from models.demos.qwen38_flash_next.tt.spec_sampling import VerifySampling
+from models.demos.qwen38_flash_next.tt.spec_trace import SAMPLED, SlotVerifyTrace
+
+ROWS, COLS, K, VOCAB, KC = 2, 4, 3, 64, 8
+N = K + 1
+
+
+def _token_major(x):
+    """[rows, cols, n, ...] -> [rows, n * cols, ...] (row t * cols + c)."""
+    return x.transpose(1, 2).reshape(x.shape[0], -1, *x.shape[3:])
+
+
+def _verify_logits():
+    return torch.randn(ROWS, COLS, N, VOCAB, generator=torch.Generator().manual_seed(5)) * 3
+
+
+def _chip_candidates(logits):
+    part = VOCAB // COLS
+    vals, idx = logits.reshape(*logits.shape[:-1], COLS, part).topk(KC, dim=-1)
+    return idx + (torch.arange(COLS) * part)[:, None], vals
+
+
+def _trace(monkeypatch, log, sampled=True):
+    logits = _verify_logits()
+    picks = logits.argmax(dim=-1)
+    ids, vals = _chip_candidates(logits)
+    drafts = picks + 1
+    monkeypatch.setattr(
+        spec_trace.ttnn, "execute_trace", lambda mesh, tid, cq_id, blocking: log.append(("replay", tid))
+    )
+    monkeypatch.setattr(spec_trace.ttnn, "record_event", lambda mesh, cq: "event")
+    monkeypatch.setattr(spec_trace.ttnn, "event_synchronize", lambda event: log.append(("wait",)))
+    monkeypatch.setattr(
+        spec_trace.ttnn, "copy_host_to_device_tensor", lambda host, dev, cq_id: log.append(("write ids", dev, host))
+    )
+    reads = {("idx", "val"): picks, ("midx", "mval"): drafts, ("smidx", "smval"): drafts + 1}
+
+    def candidates_host(cidx, cval):
+        log.append(("read", "candidates"))
+        return _token_major(ids), _token_major(vals)
+
+    model = SimpleNamespace(
+        rows=ROWS,
+        cols=COLS,
+        mesh=None,
+        args=SimpleNamespace(max_seq_len=4096),
+        slots=SimpleNamespace(position=torch.zeros(ROWS, COLS, dtype=torch.long), live=torch.ones(ROWS, COLS).bool()),
+        decode_width=lambda active, positions: 512,
+        verify_inputs=lambda tokens, active, inputs, width, **extra: log.append(("inputs", extra)) or [],
+        check_verify_positions=lambda takes: None,
+        verify_picks=lambda idx, val: log.append(("read", (idx, val))) or reads[(idx, val)],
+        _candidates_host=candidates_host,
+        decode_logits_read=lambda rm: log.append(("read", "logits")) or rm,
+        _logits_compose=lambda host: _token_major(logits),
+        _token_ids=lambda tokens, on_device: tokens,
+        select_gdn_slots=lambda kept, active: log.append(("select",)),
+    )
+    model.verify_input_activity = Qwen38FlashNextModel.verify_input_activity.__get__(model)
+    trace = SlotVerifyTrace.__new__(SlotVerifyTrace)
+    trace.model, trace.k, trace.mtp, trace.sampled = model, K, True, sampled
+    trace.picks_on_device, trace.sampled_replays, trace.commits = False, 0, 0
+    trace._pending, trace.replays, trace.step_times, trace.drafts = None, {}, deque(), None
+    trace.accept_on_device, trace.defer_chain, trace._accepted, trace.chain = False, True, False, None
+    trace.masks = SimpleNamespace(write=lambda kept: log.append(("masks",)))
+    entry = {
+        "inputs": None,
+        "verify": "verify",
+        "mtp": "mtp",
+        "commit": "commit",
+        "rollback": True,
+        "mtp_ids": "mtp ids",
+        "outputs": ("idx", "val"),
+        "mtp_outputs": ("midx", "mval"),
+    }
+    if sampled:
+        entry[SAMPLED] = {
+            "verify": "sampled verify",
+            "mtp": "sampled mtp",
+            "commit": "sampled commit",
+            "rollback": True,
+            "mtp_ids": "sampled mtp ids",
+            "outputs": ("idx", "val", "cidx", "cval", "rm"),
+            "mtp_outputs": ("smidx", "smval"),
+        }
+    trace.traces = {512: entry}
+    return trace, picks, drafts
+
+
+def _requests(params):
+    return VerifySampling(
+        {(r, c): SlotRequest(r * COLS + c, params) for r in range(ROWS) for c in range(COLS)}, TokenSampler(VOCAB, 0)
+    )
+
+
+def test_a_sampling_step_replays_the_sampled_variant(monkeypatch):
+    log = []
+    trace, picks, drafts = _trace(monkeypatch, log)
+    tokens = torch.randint(0, VOCAB, (ROWS, COLS, N), generator=torch.Generator().manual_seed(3))
+    params = UserParams(temperature=0.7, top_k=5)
+    targets = trace.verify(tokens, torch.ones(ROWS, COLS, dtype=torch.bool), sampling=_requests(params))
+    names = [e[0] if e[0] != "replay" else f"replay {e[1]}" for e in log]
+    assert names == [
+        "inputs",
+        "replay sampled verify",
+        "wait",
+        "read",  # the candidates: every user samples, so no greedy picks and no logits are read
+        "write ids",
+        "replay sampled mtp",
+        "wait",
+        "read",
+    ], names
+    assert [e[1] for e in log if e[0] == "read"] == ["candidates", ("smidx", "smval")]
+    written = [e for e in log if e[0] == "write ids"][0]
+    assert written[1] == "sampled mtp ids" and torch.equal(written[2], targets.permute(0, 2, 1).reshape(ROWS, -1))
+    assert torch.equal(trace.drafts, drafts + 1) and trace.sampled_replays == 1
+    assert trace.step_times[-1]["sampled"] and trace.last_sampled_reads == ["candidates"]
+    # Each user's targets: its accepted drafts, then its emitted token (one of its top-5), repeated after it.
+    for r in range(ROWS):
+        for c in range(COLS):
+            row = targets[r, c].tolist()
+            a = 0
+            while a < K and row[a] == int(tokens[r, c, a + 1]):
+                a += 1
+            assert int(row[a]) in _verify_logits()[r, c, a].topk(5).indices.tolist()
+            assert row[a:] == [row[a]] * (N - a)
+    log.clear()
+    trace.commit(torch.ones(ROWS, COLS, dtype=torch.long))
+    assert [e for e in log if e[0] == "replay"] == [("replay", "sampled commit")]
+
+
+def test_an_all_greedy_step_keeps_the_greedy_traces(monkeypatch):
+    log = []
+    trace, picks, drafts = _trace(monkeypatch, log)
+    tokens = torch.zeros(ROWS, COLS, N, dtype=torch.long)
+    got = trace.verify(tokens, torch.ones(ROWS, COLS, dtype=torch.bool), sampling=_requests(UserParams()))
+    assert torch.equal(got, picks) and torch.equal(trace.drafts, drafts)
+    assert [e[0] for e in log] == ["inputs", "replay", "wait", "read", "write ids", "replay", "wait", "read"]
+    assert [e[1] for e in log if e[0] == "replay"] == ["verify", "mtp"]
+    assert trace.sampled_replays == 0 and not trace.step_times[-1]["sampled"]
+    log.clear()
+    trace.commit(torch.ones(ROWS, COLS, dtype=torch.long))
+    assert [e for e in log if e[0] == "replay"] == [("replay", "commit")]
+
+
+def test_a_sampling_step_needs_the_sampled_variant(monkeypatch, expect_error):
+    trace, _, _ = _trace(monkeypatch, [], sampled=False)
+    with expect_error(AssertionError, "sampled=True"):
+        trace.verify(
+            torch.zeros(ROWS, COLS, N, dtype=torch.long),
+            torch.ones(ROWS, COLS, dtype=torch.bool),
+            sampling=_requests(UserParams(temperature=1.0, top_k=4)),
+        )
+
+
+def test_sampled_outputs_layout():
+    logits = _verify_logits()
+    ids, vals = _chip_candidates(logits)
+    model = SimpleNamespace(
+        rows=ROWS,
+        cols=COLS,
+        verify_picks=lambda idx, val: logits.argmax(-1),
+        _candidates_host=lambda cidx, cval: (_token_major(ids), _token_major(vals)),
+        decode_logits_read=lambda rm: rm,
+        _logits_compose=lambda host: _token_major(logits),
+    )
+    out = VerifySampledOutputs(model, "idx", "val", "cidx", "cval", "rm")
+    got_ids, got_vals = out.candidates()
+    assert torch.equal(got_ids, ids) and torch.equal(got_vals, vals)
+    assert torch.equal(out.logits(), logits) and torch.equal(out.picks(), logits.argmax(-1))
+    out.candidates()
+    assert out.reads == ["candidates", "logits", "picks"]  # each read once
+
+
+@pytest.mark.parametrize("m", [COLS, N * COLS])
+def test_candidates_host_reads_m_rows_per_mesh_row(monkeypatch, m):
+    """_candidates_host: per chip [1, 1, M, K] composed (0, 3) -> [rows, M, chips, K], ids offset by the chip's part."""
+    k = model_module.CANDIDATES_PER_CHIP
+    idx = torch.randint(0, VOCAB // COLS, (ROWS, m, COLS, k), generator=torch.Generator().manual_seed(9))
+    composed = idx.reshape(ROWS, 1, m, COLS * k)  # dims (0, 3): rows stacked, the row's chips side by side
+    monkeypatch.setattr(model_module.ttnn, "ConcatMesh2dToTensor", lambda *a, **kw: None)
+    monkeypatch.setattr(model_module.ttnn, "to_torch", lambda t, mesh_composer=None: composed)
+    model = SimpleNamespace(rows=ROWS, cols=COLS, vocab=VOCAB, mesh=SimpleNamespace(shape=(ROWS, COLS)))
+    ids, vals = Qwen38FlashNextModel._candidates_host(model, "idx", "val")
+    assert ids.shape == (ROWS, m, COLS, k)
+    assert torch.equal(ids, idx + (torch.arange(COLS) * (VOCAB // COLS)).reshape(1, 1, COLS, 1))
+
+
+def test_a_sampled_step_between_device_accepted_greedy_steps(monkeypatch):
+    """Accept on device: greedy steps replay verify, MTP, (one wait), accept; their commit writes nothing (the accept
+    trace wrote the selection, the host records it). A sampled step in between replays the sampled variant only (no
+    accept trace) and its commit writes the selection from the host; the next greedy step accepts on device again."""
+    log = []
+    trace, picks, drafts = _trace(monkeypatch, log)
+    model = trace.model
+    model.gdn_selection = SimpleNamespace(values=torch.zeros(ROWS, COLS, dtype=torch.long))
+    model.verify_picks_and_drafts_from_ids = lambda both: log.append(("read", both)) or (picks, drafts)
+    trace.picks_on_device = trace.accept_on_device = True
+    entry = trace.traces[512]
+    entry.update(
+        accept="accept",
+        rollback=False,
+        outputs=("idx", "val", "picks ids"),
+        mtp_outputs=("midx", "mval", "drafts ids", "both"),
+    )
+    entry[SAMPLED]["rollback"] = False
+    active = torch.ones(ROWS, COLS, dtype=torch.bool)
+    limits = torch.full((ROWS, COLS), 7)
+    kept = torch.full((ROWS, COLS), 2)
+
+    def step(sampling):
+        log.clear()
+        trace.verify(torch.zeros(ROWS, COLS, N, dtype=torch.long), active, limits=limits, sampling=sampling)
+        verify_log = list(log)
+        log.clear()
+        trace.commit(kept)
+        return verify_log, list(log)
+
+    greedy = _requests(UserParams())
+    verify_log, commit_log = step(greedy)
+    assert [e[1] for e in verify_log if e[0] == "replay"] == ["verify", "mtp", "accept"]
+    assert torch.equal(verify_log[0][1]["limits"], limits)  # set 0's state row carries them for the accept
+    assert commit_log == [] and torch.equal(model.gdn_selection.values, kept - 1)
+    model.gdn_selection.values.zero_()
+    verify_log, commit_log = step(_requests(UserParams(temperature=0.7, top_k=5)))
+    assert [e[1] for e in verify_log if e[0] == "replay"] == ["sampled verify", "sampled mtp"]
+    assert not trace._accepted and commit_log == [("select",)]  # the host writes the selection
+    verify_log, commit_log = step(greedy)
+    assert [e[1] for e in verify_log if e[0] == "replay"] == ["verify", "mtp", "accept"] and commit_log == []

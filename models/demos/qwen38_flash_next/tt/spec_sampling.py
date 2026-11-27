@@ -16,11 +16,22 @@ the residual is taken over the union of the two candidate sets.
 
 temperature 0 is greedy: p and q put all their mass on their argmax, so a draft is accepted exactly when it is the
 target's argmax and the emitted token is the target's argmax (tt/speculative.py accept, bit for bit).
+
+The serving path (item 6, below rejection_verify): the drafts are point masses (MTP argmax, prompt lookup), so the
+rule reduces to point_mass_accept, drawn with vLLM's sampler (tt/sampling.py) on the verify rows' device candidates
+(sample_verify_targets; Qwen38FlashNextModel._verify_sampled, tt/spec_trace.py's sampled variant).
 """
 
 from dataclasses import dataclass
 
 import torch
+
+from models.demos.qwen38_flash_next.tt.sampling import (
+    PATH_CANDIDATES,
+    PATH_FULL_NEEDS_LOGITS,
+    PATH_FULL_TIES,
+    merge_candidates,
+)
 
 
 @dataclass
@@ -110,3 +121,106 @@ def draw_drafts(draft, params, generator):
     """Draft tokens drawn from the drafter's candidates: Candidates [k, K] -> int64 [k] (greedy: the argmaxes)."""
     probs = candidate_probs(draft, params)
     return torch.tensor([_draw(draft.ids[j], probs[j], generator) for j in range(probs.shape[0])], dtype=torch.long)
+
+
+# --- Sampled verify with point-mass drafts (upstream spec-decoding item 6) ---------------------------------------------
+#
+# The MTP head's drafts are the argmax of its distribution, and prompt-lookup drafts are copies: either way draft d_j is
+# a point mass q_j = delta(d_j). Rejection sampling then reduces to: accept d_j with probability min(1, p_j(d_j) / 1) =
+# p_j(d_j); on rejection draw from the residual max(0, p_j - delta(d_j)) / (1 - p_j(d_j)) = p_j conditioned on x != d_j;
+# when every draft is accepted draw the bonus token from p_{k+1}. Drawing x_j ~ p_j and accepting while x_j == d_j does
+# exactly that (P(x_j == d_j) = p_j(d_j); given x_j != d_j, x_j is distributed as p_j conditioned on != d_j). Simpler
+# still: every emitted token is x_j, a plain draw from the target's distribution after the emitted prefix. So the step
+# draws row by row, lazily, one draw per emitted token: with the same logits a seeded request emits the very tokens a
+# plain sampled decode emits (TokenSampler draws from the same generator in the same order). p_j is the vLLM sampler's
+# distribution (tt/sampling.py: temperature, top-k, top-p), drawn from the verify rows' candidates exactly as a plain
+# decode step draws from its own (TokenSampler.from_candidates, its coverage check and full-logit fallback included).
+#
+# rejection_verify above stays the general rule (drafts drawn from a non-degenerate q); with q a point mass it gives the
+# same distribution.
+
+
+def point_mass_accept(drafts, draw):
+    """One user's sampled verify step with point-mass drafts. drafts: its d draft tokens; draw(j): a token drawn from
+    the target's distribution after input j (called lazily, in order, only for the rows the step reaches) -> (a, emitted
+    = drafts[:a] + [x_a]) as speculative.accept returns them. draw = picks.__getitem__ is accept() itself."""
+    for j, d in enumerate(int(t) for t in drafts):
+        x = int(draw(j))
+        if x != d:
+            return j, [int(t) for t in drafts[:j]] + [x]
+    return len(drafts), [int(t) for t in drafts] + [int(draw(len(drafts)))]
+
+
+def point_mass_residual(probs, d):
+    """The rejection residual of a point-mass draft d: max(0, p - delta(d)) normalised -> probs [V] (float64), or None
+    when p(d) = 1 (a draft that is always accepted). point_mass_accept draws from it implicitly; the tests compare."""
+    r = probs.double().clone()
+    r[d] = (r[d] - 1.0).clamp(min=0.0)
+    total = float(r.sum())
+    return None if total <= 0 else r / total
+
+
+@dataclass
+class VerifySampling:
+    """A verify step's sampling (the verifiers' verify(..., sampling=)): requests {(row, col): sampling.SlotRequest} of
+    the active slots, sampler: sampling.TokenSampler. active: whether any request samples (an all-greedy step keeps the
+    greedy verify, bit for bit)."""
+
+    requests: dict
+    sampler: object
+
+    @property
+    def active(self):
+        return any(not req.params.greedy for req in self.requests.values())
+
+    def targets(self, outputs, tokens, takes):
+        return sample_verify_targets(outputs, tokens, takes, self.requests, self.sampler)
+
+
+def sample_verify_targets(outputs, tokens, takes, requests, sampler):
+    """The targets of a sampled verify step (item 6), as greedy picks for speculative.accept: per sampled user, inputs
+    0..a hold drafts[:a] then the emitted token x_a (point_mass_accept), so accept(drafts, targets) gives the step's a and
+    tokens; the rows past a repeat x_a (dropped by the commit; the MTP head's rows there roll back with it).
+
+    outputs: a VerifySampledOutputs (tt/model.py: picks(), candidates() (ids, vals) [rows, cols, n, chips, K],
+    logits() [rows, cols, n, vocab], each read on first use); tokens int [rows, cols, n]: the step's inputs (last
+    emitted token, then the drafts); takes bool [rows, cols, n]: the inputs each slot takes (0..d); requests {(row, col):
+    sampling.SlotRequest} of the active slots; sampler: sampling.TokenSampler (its per-slot generators; path_counts
+    counts every drawn row). Greedy users take the greedy picks unchanged (bit for bit the greedy step's). Penalties and
+    logprobs are not served here (their history would include the step's own accepted drafts) -> NotImplementedError.
+    -> targets int64 [rows, cols, n]."""
+    tokens = torch.as_tensor(tokens, dtype=torch.long)
+    takes = torch.as_tensor(takes, dtype=torch.bool)
+    sampled = {chip: req for chip, req in requests.items() if not req.params.greedy}
+    for req in sampled.values():
+        if req.params.has_penalties or req.params.logprobs:
+            raise NotImplementedError(f"slot {req.slot}: penalties / logprobs in a sampled verify step")
+    greedy_users = len(sampled) < len(requests)
+    targets = outputs.picks().clone() if greedy_users else torch.zeros_like(tokens)
+    for chip, req in sampled.items():
+        d = int(takes[chip].sum()) - 1
+        assert d >= 0, f"slot {req.slot}: a sampled user that takes no input"
+        drafts = tokens[chip][1 : 1 + d].tolist()
+        a, emitted = point_mass_accept(drafts, lambda j, chip=chip, req=req: _draw_row(outputs, chip, j, req, sampler))
+        row = torch.full((tokens.shape[-1],), emitted[-1], dtype=torch.long)
+        row[:a] = torch.as_tensor(emitted[:a], dtype=torch.long)
+        targets[chip] = row
+    return targets
+
+
+def _draw_row(outputs, chip, j, req, sampler):
+    """One token of user chip after its input j, as sampling.sample_step draws a decode step's: from the merged
+    candidates when they serve the request (and cover its top-k), else from the full logits."""
+    p = req.params
+    if not sampler.needs_logits(p):
+        ids, vals = outputs.candidates()
+        chip_vals = vals[chip][j]  # [chips, K]
+        merged_ids, merged_vals = merge_candidates(ids[chip][j].reshape(-1), chip_vals.reshape(-1))
+        token = sampler.from_candidates(req.slot, p, merged_ids, merged_vals, chip_vals)
+        if token is not None:
+            sampler.path_counts[PATH_CANDIDATES] += 1
+            return token
+        sampler.path_counts[PATH_FULL_TIES] += 1
+    else:
+        sampler.path_counts[PATH_FULL_NEEDS_LOGITS] += 1
+    return sampler.from_logits(req.slot, p, outputs.logits()[chip][j])[0]

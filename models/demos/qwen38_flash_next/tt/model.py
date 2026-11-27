@@ -62,7 +62,7 @@ from models.demos.qwen38_flash_next.tt.fused.gdn_verify import SEL_WIDTH
 from models.demos.qwen38_flash_next.tt.gdn import gdn_state_dtype, verify_keep_rows
 from models.demos.qwen38_flash_next.tt.gdn_slots import GdnSlotSelection, selection_after_commit
 from models.demos.qwen38_flash_next.tt.hyper_connection import HyperConnection, expand_streams
-from models.demos.qwen38_flash_next.tt.lm_head_topk import LMCandidatesOp
+from models.demos.qwen38_flash_next.tt.lm_head_topk import FACE, LMCandidatesOp
 from models.demos.qwen38_flash_next.tt.moe import MoEConfig
 from models.demos.qwen38_flash_next.tt.ngram_embedding import NGramConfig, Qwen38NGramEmbedding
 from models.demos.qwen38_flash_next.tt.ple_slots import slot_masks
@@ -555,6 +555,8 @@ class Qwen38FlashNextModel:
         # the op is built on its first use (the decode traces' warm-up, warm_sampling_candidates) and allocates per call.
         self.fused_candidates = getattr(args, "fused_candidates", run_config.fused_candidates)
         self._candidate_op = None
+        # The candidate programs of the sampled verify steps (_verify_candidates_device), one per row count n * cols.
+        self._verify_candidate_ops = {}
         self.position = 0
         # TEN-39: overlap host N-gram lookup with preceding decoder layers.
         # Set False for synchronous baseline measurements and debugging.
@@ -1385,14 +1387,15 @@ class Qwen38FlashNextModel:
             raise RuntimeError(f"the chips of a mesh row disagree: {host.tolist()}")
         return host[:, 0].reshape(self.rows, fields, self.cols).unbind(dim=1)
 
-    def _candidates_device(self, logits, logits_rm):
+    def _candidates_device(self, logits, logits_rm, fused=None):
         """Device logits (_logits_device) and their ROW_MAJOR copy (_greedy_device) -> each chip's CANDIDATES_PER_CHIP
         best logits per user of its row, over its vocab part (tt/sampling.py): (index in the part [1, 1, cols, K]
         uint32, exact fp32 value [1, 1, cols, K], both ROW_MAJOR). ttnn.topk takes bf16 only, so it picks the positions
         (stable: lowest index among equal values) on a bf16 copy padded with -inf to a power of two, and the fp32
         logits are gathered there, from the ROW_MAJOR copy (on TILE, gather reads the whole part per tile row). Device ops only (a decode trace
-        captures them). The caller keeps logits and owns the outputs. With fused_candidates: _candidates_program."""
-        if self.fused_candidates:
+        captures them). The caller keeps logits and owns the outputs. With fused_candidates: _candidates_program.
+        fused: override fused_candidates (False: the top-k chain, any row count; _verify_candidates_device)."""
+        if self.fused_candidates if fused is None else fused:
             return self._candidates_program(logits)
         x = ttnn.typecast(logits, ttnn.bfloat16)
         width = x.shape[-1]
@@ -1462,14 +1465,15 @@ class Qwen38FlashNextModel:
         self._mark_warm(keys)
 
     def _candidates_host(self, idx, val):
-        """_candidates_device's outputs -> (global vocabulary ids [rows, cols, chips, K] long, fp32 values [rows, cols,
-        chips, K]): user (r, c), the K candidates of each chip of row r. Reads 2 x K values per user and chip."""
+        """_candidates_device's outputs -> (global vocabulary ids [rows, M, chips, K] long, fp32 values [rows, M,
+        chips, K]): row m of mesh row r (M = cols users in a decode step, n * cols token-major rows in a sampled verify
+        step), the K candidates of each chip of row r. Reads 2 x K values per row and chip."""
         cols = self.cols
         compose = ttnn.ConcatMesh2dToTensor(self.mesh, mesh_shape=tuple(self.mesh.shape), dims=(0, 3))
         k = CANDIDATES_PER_CHIP
-        # per chip [1, 1, users, K] -> [rows, 1, users, chips * K] -> [rows, users, chips, K]
-        idx_h = ttnn.to_torch(idx, mesh_composer=compose).reshape(self.rows, cols, cols, k).long()
-        val_h = ttnn.to_torch(val, mesh_composer=compose).reshape(self.rows, cols, cols, k).float()
+        # per chip [1, 1, M, K] -> [rows, 1, M, chips * K] -> [rows, M, chips, K]
+        idx_h = ttnn.to_torch(idx, mesh_composer=compose).reshape(self.rows, -1, cols, k).long()
+        val_h = ttnn.to_torch(val, mesh_composer=compose).reshape(self.rows, -1, cols, k).float()
         ids = idx_h + (torch.arange(cols) * (self.vocab // cols)).reshape(1, 1, cols, 1)
         return ids, val_h
 
@@ -4153,17 +4157,19 @@ class Qwen38FlashNextModel:
             values[layer.layer_idx] = emb.reshape(cols, rows, n, -1).transpose(0, 1).contiguous().to(torch.bfloat16)
         return values, contexts
 
-    def verify_slots_device(self, inputs, keep=False):
+    def verify_slots_device(self, inputs, keep=False, head=None):
         """A one-pass verify step on device from its inputs (verify_inputs): every slot's n inputs through the layers at
         once (VerifyPass) -> (each chip's greedy candidate index / value per row of its mesh row, rows token-major
         (_greedy_device), the VerifyPass with its state snapshots). Device ops only, the same for a given QSA width: a
         verify trace captures them, the unpacking of the inputs and the snapshots included. keep: the pass's final
         residual and unpacked inputs stay alive for the MTP head (mtp_verify_device) -> (idx, val, vpass, h, owned);
-        the caller frees h and owned."""
+        the caller frees h and owned. head: what the pass reads out of its final residual (default _verify_greedy:
+        (idx, val)); with _verify_sampled the step returns its five outputs in place of (idx, val)."""
         owned, h, vpass = [], None, None
+        head = self._verify_greedy if head is None else head
         try:
             h, vpass = self._verify_pass(inputs, owned)
-            idx, val = self._verify_greedy(h)
+            outs = head(h)
         except Exception:
             if vpass is not None:
                 vpass.free_snapshots()
@@ -4175,7 +4181,7 @@ class Qwen38FlashNextModel:
                     ttnn.deallocate(h)
                 for t in owned:
                     ttnn.deallocate(t)
-        return (idx, val, vpass, h, owned) if keep else (idx, val, vpass)
+        return (*outs, vpass, h, owned) if keep else (*outs, vpass)
 
     def mtp_verify_device(self, h, vpass, ids):
         """Device ops only (an MTP trace captures them): the MTP head on a verify pass (its final residual h, the
@@ -4247,6 +4253,33 @@ class Qwen38FlashNextModel:
         ttnn.deallocate(rm)
         return idx, val
 
+    def _verify_sampled(self, h):
+        """The sampled verify head (item 6): the pass's logits -> (greedy idx, val as _verify_greedy; each chip's
+        CANDIDATES_PER_CHIP candidates per row (_verify_candidates_device); the ROW_MAJOR logits, kept for the rare row
+        the candidates cannot serve). Device ops only (a sampled verify trace captures them); the caller owns all."""
+        logits = self._logits_device(h)
+        try:
+            idx, val, rm = self._greedy_device(logits)
+            cidx, cval = self._verify_candidates_device(logits, rm)
+        finally:
+            ttnn.deallocate(logits)
+        return idx, val, cidx, cval, rm
+
+    def _verify_candidates_device(self, logits, logits_rm):
+        """_candidates_device on a verify pass's n * cols rows: the candidate programs (fused_candidates) when the rows
+        fit their one tile face (n * cols <= 16, k <= 3 on the 4-column mesh), else the bf16 top-k chain."""
+        users = logits.shape[-2]
+        if self.fused_candidates and users <= FACE:
+            op = self._verify_candidate_ops.get(users)
+            if op is None:
+                op = LMCandidatesOp(self.mesh, users, self.vocab // self.cols, CANDIDATES_PER_CHIP)
+                self._verify_candidate_ops[users] = op
+            idx, val, greedy_idx, greedy_val = op(logits)
+            ttnn.deallocate(greedy_idx)
+            ttnn.deallocate(greedy_val)
+            return idx, val
+        return self._candidates_device(logits, logits_rm, fused=False)
+
     def _mtp_verify_drafts(self, h, vpass, picks):
         """The MTP head on a verify pass: pair j of a user is (its residual after input j, its pick j) at input j's
         position, so the head runs on the same VerifyPass with the picks as tokens (and records its own state
@@ -4303,12 +4336,14 @@ class Qwen38FlashNextModel:
         n = picks.shape[1] // self.cols
         return picks.reshape(self.rows, n, self.cols).permute(0, 2, 1).contiguous()
 
-    def verify_slots(self, tokens, active):
+    def verify_slots(self, tokens, active, sample=None):
         """A one-pass speculative verify step, eager: verify_inputs, the main layers, the greedy picks and, with the MTP
         head loaded, its drafts -> (picks int64 [rows, cols, n] (pick i follows input i), the VerifyPass (its
         snapshots: the state after each input but the last), the host n-gram contexts after each input but the last,
         drafts int64 [rows, cols, n] or None (_mtp_verify_drafts)). Every active slot's position advances by n;
-        spec_verify.OnePassVerifier.commit rolls back."""
+        spec_verify.OnePassVerifier.commit rolls back. sample: None (greedy), or a sampled step (item 6): a callable
+        VerifySampledOutputs -> the step's targets int64 [rows, cols, n] (tt/spec_sampling.py sample_verify_targets),
+        returned in place of the picks; the MTP head then takes the targets as its tokens."""
         tokens = torch.as_tensor(tokens, dtype=torch.long)
         n = tokens.shape[-1]
         active = self.verify_input_activity(active, n)
@@ -4318,10 +4353,18 @@ class Qwen38FlashNextModel:
             contexts = self.verify_inputs(tokens, active, inputs)
             h, vpass = self._verify_pass(inputs, owned)
             try:
-                idx, val = self._verify_greedy(h)
-                picks = self.verify_picks(idx, val)
-                ttnn.deallocate(idx)
-                ttnn.deallocate(val)
+                if sample is None:
+                    idx, val = self._verify_greedy(h)
+                    picks = self.verify_picks(idx, val)
+                    ttnn.deallocate(idx)
+                    ttnn.deallocate(val)
+                else:
+                    outs = self._verify_sampled(h)
+                    try:
+                        picks = sample(VerifySampledOutputs(self, *outs))
+                    finally:
+                        for t in outs:
+                            ttnn.deallocate(t)
                 if self.mtp is not None:
                     drafts = self._mtp_verify_drafts(h, vpass, picks)
             except Exception:
@@ -4359,6 +4402,46 @@ class Qwen38FlashNextModel:
         out = ttnn.matmul(sel_t, h, compute_kernel_config=COMPUTE_EXACT)
         ttnn.deallocate(sel_t)
         return out
+
+
+class VerifySampledOutputs:
+    """The outputs of a sampled verify step (Qwen38FlashNextModel._verify_sampled: greedy idx / val, candidates idx /
+    val, ROW_MAJOR logits; token-major rows), read back on demand by tt/spec_sampling.py sample_verify_targets:
+    picks() the greedy picks [rows, cols, n] (verify_picks: the greedy users' targets, bit for bit the greedy step's),
+    candidates() (global ids long, fp32 values) [rows, cols, n, chips, K], logits() [rows, cols, n, vocab] (only for a
+    row whose candidates may miss a kept logit, or a request beyond MAX_CANDIDATE_TOP_K). Each is read once; read them
+    before the next replay overwrites the trace's outputs. reads: what was read."""
+
+    def __init__(self, model, idx, val, cidx, cval, rm):
+        self.model, self.tensors = model, (idx, val, cidx, cval, rm)
+        self._picks = self._candidates = self._logits = None
+        self.reads = []
+
+    def _token_major(self, x):
+        """[rows, n * cols, ...] token-major -> [rows, cols, n, ...]."""
+        cols = self.model.cols
+        n = x.shape[1] // cols
+        return x.reshape(x.shape[0], n, cols, *x.shape[2:]).transpose(1, 2).contiguous()
+
+    def picks(self):
+        if self._picks is None:
+            self.reads.append("picks")
+            self._picks = self.model.verify_picks(*self.tensors[:2])
+        return self._picks
+
+    def candidates(self):
+        if self._candidates is None:
+            self.reads.append("candidates")
+            ids, vals = self.model._candidates_host(*self.tensors[2:4])
+            self._candidates = (self._token_major(ids), self._token_major(vals))
+        return self._candidates
+
+    def logits(self):
+        if self._logits is None:
+            self.reads.append("logits")
+            model = self.model
+            self._logits = self._token_major(model._logits_compose(model.decode_logits_read(self.tensors[4])))
+        return self._logits
 
 
 class DecodeStepOutputs:

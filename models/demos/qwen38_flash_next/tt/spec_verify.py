@@ -265,11 +265,13 @@ class _Verifier:
             model.prepare_gdn_scan(k)
         self.chain = model.prepare_mtp_chain(k) if self.uses_mtp_chain else None
 
-    def verify(self, tokens, active):
+    def verify(self, tokens, active, sampling=None):
         """tokens int [rows, cols, k + 1]: each slot's inputs (its last emitted token, then its drafts); active bool
         [rows, cols] (the slots that take the step) or [rows, cols, k + 1] (the inputs each slot takes: 0..d for d
         drafts, model.verify_input_activity) -> greedy picks int64 [rows, cols, k + 1] (pick i follows input i). The
-        state then holds the inputs taken until commit()."""
+        state then holds the inputs taken until commit(). sampling: a tt/spec_sampling.py VerifySampling; when one of
+        its requests samples, the step returns its sampled targets instead (sample_verify_targets: accept() of them
+        is the point-mass rejection sampling of the drafts); None or all greedy: the greedy step."""
         model, k = self.model, self.k
         assert self._pending is None, "verify: commit the previous step first"
         tokens = torch.as_tensor(tokens, dtype=torch.long)
@@ -278,13 +280,17 @@ class _Verifier:
         active = inputs_taken[..., 0]
         model.check_verify_positions(inputs_taken)
         start = model.slots.position.clone()
-        picks, snapshots, contexts = self._run(tokens, inputs_taken)
+        sample = None
+        if sampling is not None and sampling.active:
+            sample = lambda outputs: sampling.targets(outputs, tokens, inputs_taken)  # noqa: E731
+        picks, snapshots, contexts = self._run(tokens, inputs_taken, sample)
         self._pending = (start, active, snapshots, contexts)
         return picks
 
-    def _run(self, tokens, active):
-        """active: the inputs each slot takes [rows, cols, k + 1] -> (picks [rows, cols, k + 1], k state snapshots
-        {name: copy}, k host n-gram contexts); the active slots' positions + k + 1."""
+    def _run(self, tokens, active, sample=None):
+        """active: the inputs each slot takes [rows, cols, k + 1]; sample: None or the sampled step's targets callable
+        (model.verify_slots) -> (picks [rows, cols, k + 1], k state snapshots {name: copy}, k host n-gram contexts); the
+        active slots' positions + k + 1."""
         raise NotImplementedError
 
     def commit(self, kept):
@@ -322,15 +328,16 @@ class OnePassVerifier(_Verifier):
         drafts 2..k chained on the MTP head (Qwen38FlashNextModel.mtp_chain_drafts) -> int64 [rows, cols, k]."""
         return self.model.mtp_chain_drafts(first, kept, active, limits, self.k, from_verify, depth=depth)
 
-    def _run(self, tokens, active):
-        picks, vpass, contexts, self.drafts = self.model.verify_slots(tokens, active)
+    def _run(self, tokens, active, sample=None):
+        picks, vpass, contexts, self.drafts = self.model.verify_slots(tokens, active, sample=sample)
         return picks, vpass.snapshots, contexts
 
 
 class ReferenceVerifier(_Verifier):
     """The k + 1 inputs as k + 1 plain decode steps (the semantics; the test reference of OnePassVerifier)."""
 
-    def _run(self, tokens, active):
+    def _run(self, tokens, active, sample=None):
+        assert sample is None, "the reference verify step is greedy only"
         model, k = self.model, self.k
         snapshots, contexts, picks = [], [], []
         try:
