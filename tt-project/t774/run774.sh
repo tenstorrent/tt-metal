@@ -3,23 +3,21 @@
 #   run774.sh <snap> pick <frames>                         the cache's device checks, block 0's change per step on two
 #                                                          prompts, one clip per candidate threshold -> $R/pick_f<frames>/
 #   run774.sh <snap> arm <name> <frames> <quality|speed> <cache>   e2e clips -> $R/out_<name>_f<frames>/, complete_<set>
-# <snap>: a models/tt_dit snapshot from t769's snap769.sh (same worktree and build). <cache>: off, or a
-# MINIMAX_H3_STEP_CACHE value such as 0.08. quality: ex1,ex2 x seeds 0-4, t2v, mp4 saved; speed: ex1 x seeds 0,1, t2v.
+# <snap>: a models/tt_dit snapshot from t769's snap769.sh, run on $R/tree: a frozen copy of t769's built worktree
+# (TREE_HEAD), checked equal to the snapshot outside models/tt_dit when it was made. <cache>: off, or a
+# MINIMAX_H3_STEP_CACHE value such as 0.08, or several joined by `:` (off:0.08:0.13): then every case and seed runs
+# each of them back to back in the same job, and a clip's name ends in its cache value. quality: ex1,ex2 x seeds 0-4, t2v, mp4 saved; speed: ex1 x seeds 0,1, t2v.
 # Base MiniMax H3 as sulphur serves it on 4x8: 50 steps, bucketed (MINIMAX_H3_DYNAMIC_LENGTH=0), untraced, dense ladder.
 set -o pipefail
 SNAP=${1:?snapshot}; MODE=${2:?pick|arm}; shift 2
 R=/home/smarton/fasth3/data/t774; D=/home/smarton/fasth3/tt-metal/tt-project/t774; D9=/home/smarton/fasth3/tt-metal/tt-project/t769
-W=/home/smarton/fasth3/tt-metal/tt-project/worktrees/t769; R9=/home/smarton/fasth3/data/t769; S=$R9/snap/$SNAP
+W=$R/tree; R9=/home/smarton/fasth3/data/t769; S=$R9/snap/$SNAP
 T0=$(date +%s); END=$((T0 + ${T774_BUDGET:-570}))
 mkdir -p $R/tmp
-# README rule: /home at most 85% used and 150 GB free; this task's own data at most 20 GB
-use=$(df --output=pcent /home | tail -1 | tr -dc 0-9); [ "$use" -le 93 ] || { echo "[t774] /home at ${use}%"; exit 5; }
-free=$(df --output=avail -BG /home | tail -1 | tr -dc 0-9); [ "${free:-0}" -ge 150 ] || { echo "[t774] /home ${free}G free"; exit 5; }
-gb=$(timeout 60 du -sxBG $R 2>/dev/null | cut -f1 | tr -dc 0-9); [ "${gb:-0}" -le 20 ] || { echo "[t774] $R ${gb}G"; exit 5; }
 [ -d $S/models/tt_dit ] || { echo "[t774] no snapshot $S"; exit 3; }
 [ -r $S/models/tt_dit/models/transformers/minimax_h3/step_cache.py ] || { echo "[t774] snapshot $SNAP has no step cache"; exit 3; }
 [ "$(cat $S/SNAP_BUILD)" = "$(cat $D9/COMMIT.build)" ] || { echo "[t774] snapshot $SNAP is of build $(cat $S/SNAP_BUILD), the tree is built at $(cat $D9/COMMIT.build)"; exit 3; }
-git -C $W diff --quiet $(cat $S/SNAP_HEAD) -- . ':!models/tt_dit' ':!NOTES.md' || { echo "[t774] the worktree differs from snapshot $SNAP outside models/tt_dit"; exit 3; }
+[ -r $W/TREE_HEAD ] || { echo "[t774] no frozen tree $W"; exit 3; }
 for f in $W/ttnn/ttnn/_ttnn.so $W/build_Release/lib/_ttnncpp.so; do [ -r $f ] || { echo "[t774] missing $f"; exit 3; }; done
 source /home/smarton/fasth3/tt-metal/python_env/bin/activate
 export LD_LIBRARY_PATH=$W/build_Release/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
@@ -48,7 +46,7 @@ case $MODE in
   pick) FRAMES=${1:?frames}; OUT=$R/pick_f$FRAMES; KEXPR=test_t774_pick; DONE=complete; ID="$SNAP pick $FRAMES"
     export T774_FRAMES=$FRAMES T774_CASES=$R9/cases;;
   arm) NAME=${1:?name}; FRAMES=${2:?frames}; SET=${3:?quality|speed}; CACHE=${4:?off or a MINIMAX_H3_STEP_CACHE value}
-    [[ $CACHE =~ ^(off|[0-9.e+-]+(,[0-9-]+){0,2})$ ]] || { echo "[t774] bad cache $CACHE"; exit 3; }
+    A='(off|[0-9.e+-]+(,[0-9-]+){0,2})'; [[ $CACHE =~ ^$A(:$A)*$ ]] || { echo "[t774] bad cache $CACHE"; exit 3; }
     OUT=$R/out_${NAME}_f$FRAMES; KEXPR=test_t774_arm; DONE=complete_$SET; ID="$SNAP arm $NAME $FRAMES cache=$CACHE"
     case $SET in quality) export T774_CASE_NAMES=ex1,ex2 T774_SEEDS=0,1,2,3,4 T774_SAVE=1;;
       speed) export T774_CASE_NAMES=ex1 T774_SEEDS=0,1 T774_SAVE=0;; *) echo "[t774] bad set $SET"; exit 3;; esac

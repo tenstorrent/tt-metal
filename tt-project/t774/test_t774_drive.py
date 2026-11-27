@@ -41,6 +41,7 @@ SAVE = os.environ.get("T774_SAVE", "0") == "1"
 FRAMES = int(os.environ.get("T774_FRAMES", "158"))
 STEPS = int(os.environ.get("T774_STEPS", "50"))  # sulphur's h3.FULL_STEPS, passed as num_inference_steps
 CACHE = os.environ.get("T774_CACHE", "off")
+ARMS = CACHE.split(":")  # several: each case and seed runs every arm back to back, the clip tag ends in the arm
 THRESHOLDS = [float(t) for t in os.environ.get("T774_THRESHOLDS", "").split(",") if t.strip()]
 TARGETS = (0.5, 0.6, 0.7)  # reused share of the steps a candidate threshold aims at
 HEIGHT, WIDTH, WARM_STEPS = 768, 1344, 4
@@ -375,11 +376,15 @@ def test_t774_arm(mesh_device):
     pipeline, submesh = _pipeline(mesh_device)
     cases = json.loads((CASES_DIR / "cases.json").read_text())
     # per mode: one short warm clip (first of its shape: kernels), then every case and seed not yet done
-    done, last_wall, stopped = [], None, None
+    done, walls, stopped = [], {}, None
     try:
         for mode in MODES:
-            plan = [(c, s, f"{mode}_{c}_s{s}") for c in CASES for s in SEEDS]
-            plan = [p for p in plan if not (OUT / f"gen_{p[2]}.json").exists()]
+            end = lambda a: f"_{a}" if len(ARMS) > 1 else ""
+            plan = [(c, s, a, f"{mode}_{c}_s{s}{end(a)}") for c in CASES for s in SEEDS for a in ARMS]
+            plan = [p for p in plan if not (OUT / f"gen_{p[3]}.json").exists()]
+            for a in ARMS:  # clips of earlier jobs say how long an arm takes
+                prev = [json.loads(f.read_text())["wall_s"] for f in OUT.glob(f"gen_{mode}_*_s*{end(a)}.json")] if end(a) else []
+                walls.update({a: max(prev)} if prev else {})
             if not plan:
                 continue
             if not _room(150):
@@ -388,16 +393,16 @@ def test_t774_arm(mesh_device):
             pipeline.release_traces()  # a new rung allocates: drop the audio trace, as sulphur's guard does
             prompt, kw = _conditioning(cases[CASES[0]], mode)
             warm = _gen(pipeline, prompt, kw, 100, f"{mode}_warm", steps=WARM_STEPS, cache="off")
-            if CACHE != "off":
+            if ARMS != ["off"]:
                 _gen(pipeline, prompt, kw, 100, f"{mode}_cache_warm", steps=WARM_STEPS, cache=ALWAYS)
             dense = sum(warm["steps"][1:]) / max(1, len(warm["steps"]) - 1)
-            for case, seed, tag in plan:
-                need = 1.3 * (last_wall or (STEPS * dense + 30)) + 30
+            for case, seed, arm, tag in plan:
+                need = 1.3 * (walls.get(arm) or walls.get("off") or (STEPS * dense + 30)) + 30
                 if not _room(need):
                     stopped = f"no room for {tag}: need {need:.0f}s, {END - time.time():.0f}s left"
                     break
                 prompt, kw = _conditioning(cases[case], mode)
-                last_wall = _gen(pipeline, prompt, kw, seed, tag, cache=CACHE, save=SAVE)["wall_s"]
+                walls[arm] = _gen(pipeline, prompt, kw, seed, tag, cache=arm, save=SAVE)["wall_s"]
                 done.append(tag)
             if stopped:
                 break
