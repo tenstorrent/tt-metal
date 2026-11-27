@@ -56,6 +56,24 @@ def common_prefix(a, b):
 
 
 @dataclass
+class KeepStats:
+    """What keeping other chips' snapshots (no row split, use_row_split) cost and gave, since the index was cleared:
+    whether it pays is reused_tokens (prefill a resume skipped) against extra_s (time the keeping requests lost)."""
+
+    decisions: int = 0  # requests that resumed instead of row-splitting to keep other chips' snapshots
+    kept_tokens: int = 0  # the kept snapshots' depth, summed over the chips of each decision
+    extra_s: float = 0.0  # estimated seconds those requests lost against the split (0 where the resume was faster)
+    reuses: int = 0  # later resumes from a kept snapshot (before its chip's KV was overwritten)
+    reused_tokens: int = 0  # the tokens those resumes skipped
+
+    def __str__(self):
+        return (
+            f"{self.decisions} keeps, {self.kept_tokens} snapshot tokens kept, +{self.extra_s:.1f} s estimated, "
+            f"{self.reuses} resumes from them ({self.reused_tokens} tokens)"
+        )
+
+
+@dataclass
 class Entry:
     position: int
     kinds: set
@@ -109,6 +127,10 @@ class PrefixSnapshotIndex:
         self.entries = {(r, c): [None] * self.size for r in range(self.rows) for c in range(self.cols)}
         self.clock = 0
         self.resumed_tokens = self.recomputed_tokens = 0
+        self.keeps = KeepStats()
+        # {chip: deepest snapshot position a keep decision preserved there}, while the chip still holds it: a later
+        # resume on the chip from at most that deep is a reuse of what the keep saved (use).
+        self.kept = {}
 
     def _tick(self):
         self.clock += 1
@@ -157,6 +179,7 @@ class PrefixSnapshotIndex:
         prompt, and no snapshot is valid. The counters stay."""
         self.tokens = {}
         self.entries = {chip: [None] * self.size for chip in self.entries}
+        self.kept.clear()
 
     def begin(self, chip, tokens):
         """A prefill of `tokens` on the chip starts: from here on its KV / QSA rows past the shared prefix are being
@@ -167,6 +190,10 @@ class PrefixSnapshotIndex:
         self.entries[chip] = [e if e is not None and e.position <= keep else None for e in self.entries[chip]]
         if chip in self.tokens:
             self.tokens[chip] = self.tokens[chip][:keep]
+        if chip in self.kept:  # the kept snapshots past the shared prefix are gone
+            self.kept[chip] = min(self.kept[chip], max((e.position for e in self.entries[chip] if e), default=0))
+            if not self.kept[chip]:
+                del self.kept[chip]
 
     def use(self, chip, position):
         """The prefill resumes from the chip's entry at `position` -> its index."""
@@ -176,6 +203,9 @@ class PrefixSnapshotIndex:
         e.hits += 1
         e.last_use = self._tick()
         e.used_at = self.now()
+        if position <= self.kept.get(chip, 0):
+            self.keeps.reuses += 1
+            self.keeps.reused_tokens += position
         return i
 
     def reserve(self, chip, position):
@@ -238,6 +268,16 @@ class PrefixSnapshotIndex:
             if q:
                 out[chip] = q
         return out
+
+    def keep(self, recent, extra_s):
+        """A request resumed instead of row-splitting to keep `recent` ({chip: deepest snapshot position}, what
+        recent() returned), estimated extra_s seconds slower than the split for it (0 when the resume was faster
+        anyway)."""
+        self.keeps.decisions += 1
+        self.keeps.kept_tokens += sum(recent.values())
+        self.keeps.extra_s += max(0.0, float(extra_s))
+        for chip, q in recent.items():
+            self.kept[chip] = max(self.kept.get(chip, 0), q)
 
     def commit(self, chip, tokens):
         """The prefill of `tokens` on the chip finished: its KV holds them (its decode writes past them)."""
