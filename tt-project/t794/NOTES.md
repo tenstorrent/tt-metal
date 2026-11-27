@@ -81,3 +81,57 @@ Expected about 3 ms per step (50 K gathers, about 60 us each).
 - Ponytail review (opus, fresh context): no block findings, 3 nits on the test, left as they are.
 - The driver in the exabox run folder was replaced once before the device job started (address reads guarded);
   it equals the committed tt-project/t794/test_t794_drive.py (md5 5aff22ce831d2051fba20c55dbfb297f).
+
+## State at 03:15 PST 11-27: cause proven at 243 frames; last device job goes to blx04
+
+### Result so far (exabox job 240214, node bh-glx-120-a07u02, one model load)
+Code a182fbb4a6a5 (the head 9142aca30618 changes a docstring only), seed 0, 9 steps, 243 frames, 1344x768.
+`sync` = base code with a device sync before every pre-pass call (the reference), `plain` = base code, `fix` = the
+K gather waits on a ring barrier.
+
+| gen | mode | md5 video | same as reference | PSNR vs reference | ms/step | whole gen |
+|---|---|---|---|---|---|---|
+| 0 | sync | 1751e9fdbd54f95cab94b9edd49faec1 | reference | - | 1572 | 274.0 s (first gen) |
+| 1 | plain | 8809b03ba8bea5c45b01c82b0e533910 | no | 19.72 dB | 1476 | 14.9 s |
+| 2 | fix | 1751e9fdbd54f95cab94b9edd49faec1 | yes | - | 1484 | 15.0 s |
+| 3 | plain | adcc8a848a4396cfc39bc2a651167270 | no | 18.26 dB | 1485 | 15.0 s |
+| 4 | fix | 1751e9fdbd54f95cab94b9edd49faec1 | yes | - | 1493 | 15.0 s |
+| 5 | fix | 1751e9fdbd54f95cab94b9edd49faec1 | yes | - | 1495 | 15.0 s |
+
+- Base code: 2 of 2 gens differ from the reference and from each other, already after forward 1.
+- With the fix: 3 of 3 gens equal the reference (video and audio md5; audio ec2dc0813e9d743c8d96d01c243bcfce).
+- The same video and audio md5 are what blx04 gave for task 773's first gen
+  (/home/smarton/fasth3/data/t773/out_time-243/run.log), so the fixed output agrees across two boxes.
+- Per step: plain 1476, 1485; fix 1484, 1493, 1495. Both arms drift up about 5 ms per gen in run order. Fix gen 2
+  against the mean of its two plain neighbours (1480.5): +3.5 ms. Mean of fix minus mean of plain: +10 ms (0.7%),
+  which includes the drift. Whole gen: 14.9-15.0 s in both arms (8 forwards), so the two views agree: no cost that
+  shows above the drift. The barrier is on the Sol path only (H3_SOL_ATTN=1, default off).
+- Files: /home/smarton/fasth3/data/exabox/t794-cause-1127T093130/t794/result-240214.json.
+
+### Where the time of the three exabox jobs went
+| job | node | weight load | kernel compile | gens finished | end |
+|---|---|---|---|---|---|
+| 240145 | bh-glx-120-a07u02 (first FastH3 use: cold disk) | all 10 min (transformer cache 231 s, text encoder over 260 s) | none reached | 0 | exit 75 |
+| 240177 | same | about 100 s | the rest: new build, cache 106754 -> 108515 M | 0 | exit 75 |
+| 240214 | same | 27.8 s | inside the first gen: 274 s (first step 38.9 s, preamble 17.1 s, the rest text encoder and decode first runs) | 6 (5 warm gens of 15 s) | exit 75: a hashed gen needed 101 s, 73 s were left |
+
+Lesson: a new build tree on a new exabox node costs two 10 min jobs before the first gen. Device jobs used: 3 of the
+4 allowed, 30 box-minutes (plus build job 240124, CPU only). The run's "FAILED" status only reflects exit 75
+(plan open); the 243-frame comparison is complete.
+
+### Last job (4 of 4): blx04 broker, one batched preemptable 600 s job
+Why blx04: weights and kernels are warm there (task 773's cache, hard-linked to /home/smarton/fasth3/data/t794/jit),
+the fault was first seen there, and exabox would need the 158-frame kernels compiled cold.
+- Built tree worktrees/t764 (dd353bb06b04; ttnn/ and tt_metal/ equal f5a3c0431f34), Python from worktrees/t794.
+- Files: run794.sh (job), spec-fix.txt, blx04-submit.sh, chain794.sh (resubmits only after a preempt).
+- Plan, most important first: sync, plain, fix, fix (243) | sync@158, fix@158, fix@158, plain@158 | synchash, hash
+  (243, forward 1: the first tensor that differs).
+- Expected on blx04: load about 150 s, first gen 57 s, warm gens 14 s, first gen at 158 about 40 s.
+- Results: /home/smarton/fasth3/data/t794/out/t794/result-<pid>.json, hashes-<pid>.json, progress.json;
+  log /home/smarton/fasth3/data/t794/out/run-<n>.log. Chain: t794/chain794.log, chain794.state, chain794.done.
+
+### Next step on wake
+1. `cat t794/chain794.done t794/chain794.log`; read result-*.json (same_as_ref per gen, first_diff of the hash gen).
+2. If the job was killed: `rm -f worktrees/t794/models/tt_dit/tests/models/minimax_h3/test_t794_drive.py`.
+3. Fill the cells fix-158-md5 and mask-hash-243-gen1-vs-gen2, write the rows here, tp-commit, obligation o93
+   receipt, hand off done. No fifth device job: the spec caps them at 4. The review lands the fix; no push from here.
