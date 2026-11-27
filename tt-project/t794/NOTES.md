@@ -190,3 +190,31 @@ Device jobs used: 4 of 4 (exabox 240145, 240177, 240214 on bh-glx-120-a07u02; bl
 runs on any box (blx04 broker at 03:52 PST: jobs 795-798 all ended, none of this task queued; exabox run
 t794-cause-1127T093130 ended 02:57 PST by `exabox/submit.sh status`; no chain794, run794 or h3-794 process here).
 run794.sh now takes the clip length as its argument and runs one length per job.
+
+## Review #811 (2026-11-27): 158-frame check and landing state
+
+Verdict on 9142aca30618: pass, no blocking finding. Not blocking: the device bench in
+`test_sol_prepass_minimax_h3.py` still times `_gather` without the barrier.
+
+158-frame check (6 s, 1344x768, 10Eros-Max, seed 0, 8 steps), blx04 broker job 806, 04:40-04:43 PST,
+`/home/smarton/fasth3/data/t794/out/t794-158/result-2483963.json`:
+
+| gen | mode | same_as_ref | PSNR against the reference | ms/step | wall s |
+|---|---|---|---|---|---|
+| 0 | sync (reference) | true | - | 876 | 29.74 |
+| 1 | plain | true | identical bytes | 760 | 9.08 |
+| 2 | fix | true | identical bytes | 761 | 9.67 |
+| 3 | fix | true | identical bytes | 761 | 9.75 |
+| 4 | plain | true | identical bytes | 761 | 8.59 |
+| 5 | fix | true | identical bytes | 761 | 9.64 |
+
+All six clips: video md5 2bbbc0a78bc5a9a159675ce44fe2f8c4, audio md5 8f6b11b2e294a56f36e1ebd7ec32a4f8.
+The fix gives the reference bytes 3 of 3 times. Plain Sol also matched at 158 frames: the race shows only at
+243 frames. The barrier costs 0-1 ms per step at 6 s.
+CPU test `test_sol_prepass_gather_minimax_h3.py::test_k_gather_waits_on_a_ring_barrier`: passes on the fix
+(9142aca30618 and its rebase 4f2e44f50ab5), fails on the base at the barrier assert.
+
+Landing: the two commits rebased onto ltx-rt db64696263a9 are 4f2e44f50ab5 (tree ae2c5ed282a4). The standard
+Sol-off e2e on that head has not run yet: blx04 jobs 819 and 827 ended at pytest collection (the job script
+named a test id without the box's arch prefix; fixed in t811/run811.sh, root commit 53b18318ba24). It is
+restaged as chain811c (08:22 PST); results go to /home/smarton/fasth3/data/t811/out/ (`bash t811/judge811.sh`).
