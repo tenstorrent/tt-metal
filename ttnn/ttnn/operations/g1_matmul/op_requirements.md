@@ -76,7 +76,7 @@ Moves the 40 `output_placement=interleaved` + 21 `output_placement=sharded` xfai
 
 **Done when**: all `output_placement` cells, FEATURE_CASES and `test_output_placement` pass. `verify_supported` reports **0 `supported_marked_xfail`** (the 172 dram_sharded explicit-spec cells and the 2 COL_MAJOR block-shard cells pass). Every prior cell stays green.
 
-### [ ] Refinement 3 — Speed up PERF FOCUS 1: the PDL bilinear-upsample H pass
+### [x] Refinement 3 — Speed up PERF FOCUS 1: the PDL bilinear-upsample H pass
 
 **Type**: perf
 
@@ -100,6 +100,12 @@ Settle the R1f premise with the one experiment the design names (write-only on t
 - Measured device-ns on the flagged H pass improves toward its 43.5 µs roofline, and its soft precision gate (LOW_FIDELITY_TOLERANCES bf8b / 16-bit DEST: PCC ≥ 0.999, rel-RMS ≤ 0.06; Phase 0: 0.999875 / 0.0172) still holds.
 - The golden suite is green.
 - No regression across the config-spanning guard set: one representative per distinct kernel path × layout × placement, covering at least R1, R1a, R1b, R1d, R1e, R2 / R2a, R3 / R3a, R4, and DRAM vs L1 outputs. The other PDL variants (`_upsample_h(19)`, the bf16 H passes, the L1-output H pass) are in the guard set.
+
+**Outcome**:
+- **Result.** H pass **67.2 → ~49.5 µs** (device kernel ns; median of 6 fresh runs, range 47.4–51.9). That is 1.14× its 43.5 µs roofline. Precision is unchanged (PCC 0.999875 / rel-RMS 0.0172). L1-output H pass 49.1 → 40.1 µs (2 runs each). 19-channel H pass flat (−1.5%, noise band).
+- **R1f refuted.** The design's premise was settled first, write-only: contiguous same-bank runs are slower than per-tile writes (4 / 8 / 32 pages: 73 / 76 / 81 µs; bank-staggered 64 / 67 / 69 µs; per-tile 60–62 µs). R1f was not built.
+- **What binds.** The NoC1 paths into the banks. Splitting every block's writes across both NoCs (`OUT_SPLIT_ALL_BLOCKS`, 30% on NoC0) lowers the write-only floor to 45.7 µs. The full op sits ~4 µs above that floor: the read prologue (A plus the first B block before the first write), NoC0 shared between the reader's B / A reads and its write share, and the per-batch post / done lockstep.
+- **Next.** Refinement 7's R1f-local or a B multicast inside each batch's 2-core group (cuts NoC0 read traffic), and a 2-deep post mailbox (the writer need not wait on the reader per batch). Not done here: each is a topology change beyond this refinement's transfer-shape scope, and the op is already within 1.15× of its roofline.
 
 ### [ ] Refinement 4 — Operand addressing: transposes, shared A, non-aligned K and N
 

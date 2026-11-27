@@ -52,7 +52,7 @@ F(block_m, block_n, block_k) =
   ≤ l1_cb_budget
 ```
 
-`F` is affine in `block_k` for fixed (m, n), so S2's `block_k_max` is one division. Fixed per-core extras outside `F`: the `ttnn.Mcast` semaphores (2 per channel). Shard-backed CBs add 0 bytes, because their tensors are already subtracted from the budget.
+`F` is affine in `block_k` for fixed (m, n), so S2's `block_k_max` is one division. Fixed per-core extras outside `F`: the `ttnn.Mcast` semaphores (2 per channel), and the R1 tail-split words (3 semaphores; 6 under Refinement 3's whole-walk split `OUT_SPLIT_ALL_BLOCKS`, whose posts carry their region). No CB was added, resized or removed by Refinement 3, and the data-movement budget is unchanged (same bytes; only the NoC each output page takes changes). Shard-backed CBs add 0 bytes, because their tensors are already subtracted from the budget.
 
 Worked values (11×10 grid, budget ≈ 1.4 MB; the host computes the real number):
 

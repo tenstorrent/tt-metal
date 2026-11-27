@@ -5,3 +5,5 @@
 {"event":"test_run","status":"pass","test":"tt-probe accuracy over routed paths","detail":"PCC>=0.999995 rel-RMS 0.0017 on HS->DRAM, BS->L1, COL_MAJOR BS->BS/L1, I->BS/HS, WS->DRAM","ts":"2026-11-27T19:04:02+00:00"}
 {"event":"test_run","status":"pass","test":"test_g1_matmul_perf_upsample.py + test_g1_matmul.py","detail":"83 passed 29 xfailed with OUT_SPLIT_ALL_BLOCKS (30%)","ts":"2026-11-27T19:25:18+00:00"}
 {"event":"hypothesis","detail":"R1f premise refuted: same-bank runs slower (73-81us wo vs 60-62 per tile). Binding term is NoC1 paths into banks; both-NoC split of every block, bank-even ownership, per-core skew: H pass 67.2 -> ~49.5us","ts":"2026-11-27T19:25:18+00:00"}
+{"event":"test_run","status":"pass","test":"golden loose slice 16 pass/27 xfail; unit 99 pass/29 xfail; guard geomean 0.989 worst +2.9%","ts":"2026-11-27T19:38:11+00:00"}
+{"event":"fix_applied","detail":"OUT_SPLIT_ALL_BLOCKS: whole-walk two-NoC write split, bank-even + per-core-skewed page ownership at 30%, DRAM and L1 interleaved outputs; H pass 67.2 -> ~49.5us, L1-out 49 -> 40us","ts":"2026-11-27T19:38:11+00:00"}

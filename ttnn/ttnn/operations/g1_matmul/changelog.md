@@ -1717,3 +1717,50 @@ None. The B delivery uses `dataflow_kernel_lib` `McastArgs` faces (one-shot fixe
 - Issues encountered: None. Every target path passed on its first device run.
 - Remaining finding (not a follow-up): a routed sink costs one NoC write per output tile into the shard owner. For interleaved A → sharded output, R1g (pin R1's split to the output shard grid) would make it in place. No model or FEATURE_CASE carries a time target for it.
 - Tests added: 2 cases in `test_g1_matmul.py::test_output_placement`. One is dram_sharded with an explicit WS spec `[32, 192]` on 8×1 (not R4's bank spec: routed through the sharded accessor with C = 1). The other is height_sharded A with an explicit HS spec `[256, 512]` on 8×1 (not A's grid: routed).
+
+## Refinement 3 — Speed up PERF FOCUS 1: the PDL bilinear-upsample H pass
+- Date: 2026-11-27
+- What was done:
+  - **R1f premise settled first, and refuted.** Write-only on the H pass (reads stubbed with `GM_ABLATE_DM`, math stubbed with the new `GM_ABLATE_MM`, tail split off), one fresh run each:
+
+    | Writes | 4-page runs | 8-page runs | 32-page runs | per tile |
+    |---|---|---|---|---|
+    | every core walks the classes in the same order | 73.2 µs | 75.9 µs | 81.1 µs | 61.6 µs (60.0 batched by 8) |
+    | bank-staggered (each core starts at its own class) | 63.8 µs | 66.9 µs | 68.7 µs | — |
+
+    Longer same-bank runs are slower, so the transfer shape does not bind. R1f was not built (op_design.md notes it).
+  - **Binding term: the NoC1 paths into the banks.** Writing the output over both NoCs lowered the write-only floor from 59.3 µs (NoC1 only) to 49.4 µs (36% on NoC0), measured with one block per core. The existing tail split applied this only to the last block (1/4 of the H pass output), because holding an earlier batch for the reader deadlocked (Refinement 12 of the seed).
+  - **Lever: the whole-walk write split** (`OUT_SPLIT_ALL_BLOCKS`, kernels `TAIL_SPLIT_ALL`):
+    - **Every batch.** On a plain R1 / R1d walk with an interleaved output that is ≥ `OUT_SPLIT_MIN_SHARE` of the walk's bytes, the writer posts EVERY output batch to the reader.
+    - **Posts carry their region.** Three more semaphore words (first row, column, rows | columns), so the reader needs no copy of the writer's walk.
+    - **No deadlock.** The reader serves posts while it waits for input space (`reserve_serving` around the plain walk's `cb_reserve_back`) and drains the rest after its walk.
+    - **Ownership: `OUT_SPLIT_NC_PCT` (30) % of the pages** (`tail_split::reader_owns_page`), a Bresenham pattern over the page index with two corrections, each measured:
+      - Skewed by bank round (`p + p / banks`): an unskewed period sharing a factor with the 8 banks puts the reader's whole share on 2–4 banks (write-only 63.6 / 65.0 µs at 25 / 50% vs 46.0 µs at 36%). A column cut of the 8-column blocks puts it on banks 0–2 (86.6 µs).
+      - Staggered per core (`core_skew` from the region args, identical on both RISCs): unstaggered, every core's rows start on a multiple of 8, so all 64 readers hit the same banks at the same time (full op at 25%: 62.8 → 56.2 µs once staggered).
+    - **Share sweep**, full op: 20 / 25 / 28 / 30 / 32 / 33 / 36 / 42% = 56.3 / 56.2 / 54.4 / 48.9–51.9 / 52.5 / 52.3 / 55.6 / 63.5 µs.
+  - **Measured, not kept:**
+    - `OUT_WRITE_BATCH_ROW_GROUPS` 2 / 4 / 8 under the split: 49.4 / 53.3 / 49.2 µs, noise.
+    - `DEPTH_OUT` 4: 48.4 / 51.8 / 50.9 µs, noise.
+    - `RESIDENT_SPLIT_BLOCKS` 2 / 8: 77.2 / 56.5 µs, so 4 stays.
+  - **Reused / Added.**
+    - Reused: the tail split (writer post / reader serve / done handshake, `out_rows::write_row`, semaphores), the R1 / R1d walk, CBs and blocking unchanged.
+    - Added: `TAIL_SPLIT_ALL` / `TAIL_BANKS` / `TAIL_SEM_ROW` / `_COL` / `_DIM` defines, `tail_split::Region` / `post_region` / `read_region` / `reader_owns_page` / `core_skew`, reader `serve_posted` / `try_serve` / `reserve_serving` and zone `rd_split_write`, host `OUT_SPLIT_ALL_BLOCKS` / `OUT_SPLIT_NC_PCT` / `OUT_SPLIT_MIN_SHARE` and `out_split_all()`, compute perf-tooling define `GM_ABLATE_MM`.
+    - No new kernel file, CB or descriptor branch.
+- Perf (device kernel ns, one fresh run each unless noted):
+
+  | Case | Before | After |
+  |---|---|---|
+  | PERF FOCUS 1 H pass (roofline 43.5, stock 123.0) | 67.2 µs | **~49.5 µs** (median of 6: 47.4–51.9) |
+  | L1-output H pass | 49.6 / 48.6 µs | 39.5 / 40.6 µs |
+  | 19-channel H pass | 49.5 / 48.6 µs | 48.5 / 47.9 µs |
+
+  - **Guard.** `test_g1_matmul.py` (acceptance: every regime R1 / R1a / R1b / R1d / R1e, R2, R3, R4, R4w, DRAM and L1 outputs) plus the PDL bench, profiled once on this phase's base kernels and descriptor and once on the new code (`agent_logs/r3_guard_*.txt`). 66 ops above 8 µs: geomean 0.989×, worst +2.9% on code-identical paths (noise band). Only the H pass family takes the split. No golden INPUTS / API_INPUTS shape enables it in DRAM or L1 for the five dtype cells probed (bf16 / fp32-DEST, bf8b / 16-bit DEST, fp32 A, bf4b B, bf8b / fp32-DEST).
+- Accuracy achieved: PCC=0.999875, relative RMS=0.0172 on the H pass, the L1-output H pass and the 19-channel H pass (bf8b LoFi, 16-bit DEST; gate 0.999 / 0.06; Phase 0: 0.999875 / 0.0172). The forced split is bit-identical to the tail-only split.
+- Golden test progress: `test_golden.py -k "loose or (batched and interleaved and bfloat8_b)"`: 16 passed, 27 xfailed (other refinements' axes), 0 failed. Unit: `test_g1_matmul.py` + `test_g1_matmul_perf_upsample.py` 99 passed, 29 xfailed.
+- Issues encountered: none beyond the measured dead ends above.
+- **Remaining finding (not a follow-up).** At ~1.14× the roofline, the full op sits ~4 µs above its split write-only floor (45.7 µs). What remains: the read prologue, the reader's NoC0 shared between its B / A reads and its write share (compute-stubbed reads + writes measured 64.9 µs, worse than the paced full op), and the per-batch post / done lockstep. Next levers: Refinement 7's R1f-local, or a B multicast inside each batch's 2-core group and a 2-deep post mailbox.
+- Tests added: `tests/ttnn/unit_tests/operations/g1_matmul/test_g1_matmul_perf_upsample.py`:
+  - the 7 PDL model calls at the model's config (accuracy-checked; the perf bench under `--profile`, with `G1_MATMUL_KNOBS` / `G1_MATMUL_NOCHECK`);
+  - `test_h_pass_takes_split`;
+  - `test_out_split_all_forced`: ragged batched (DRAM and L1 output), two multi-K-block walks, write batch 4, at 25 / 30 / 50%, bit-identical to the tail-only split.
+  - Perf tooling: `agent_logs/r3_prof.sh`, `agent_logs/r3_guard.sh`.

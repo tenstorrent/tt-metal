@@ -187,7 +187,10 @@ OUT_WRITE_BATCH_ROW_GROUPS = 1
 TAIL_NC_PCT = 36
 # Whole-walk write split knob (Refinement 3, PERF FOCUS 1: the PDL H pass; kernels TAIL_SPLIT_ALL). The tail split
 # above, applied to EVERY output batch of a plain R1 / R1d walk instead of the last block's: the reader writes
-# OUT_SPLIT_NC_PCT % of every row on NoC0 (into the banks' NoC0 endpoints) while the writer writes the rest on NoC1.
+# OUT_SPLIT_NC_PCT % of the output pages on NoC0 (into the banks' NoC0 endpoints) while the writer writes the rest on
+# NoC1. Measured (device us, one fresh run each, medians where repeated): H pass 67.2 -> 49.5 (median of 6 at 30 %;
+# 25 / 28 / 32 / 33 / 36 / 42 %: 56.2 / 54.4 / 52.5 / 52.3 / 55.6 / 63.5); L1-output H pass 49.6 / 48.6 -> 39.5 / 40.6;
+# 19-channel H pass 49.5 / 48.6 -> 48.5 / 47.9.
 # The reader serves the writer's posts while it waits for input space, so an earlier held batch cannot deadlock.
 # Premise (H pass, 32 x 512x128x1024 bf8b, 64 cores, reads + compute stubbed): NoC1 only 59.3 us, 36 % on NoC0 49.4 us,
 # while the design's R1f same-bank runs measured SLOWER than per-tile writes (4 / 8 / 32-tile runs: 73 / 76 / 81 us,
@@ -1844,12 +1847,13 @@ def bank_tail_policy(geom: Geometry, grid: GridChoice, bank_cols, out):
 
 def out_split_all(geom: Geometry, grid: GridChoice, blk: "Blocking", out):
     """OUT_SPLIT_ALL_BLOCKS: the write split covers the whole walk. Only on a plain R1 / R1d walk (per-core operand
-    reads: the reader blocks nowhere but its input reserves, where it serves the writer's posts) with a DRAM
-    interleaved output that is at least OUT_SPLIT_MIN_SHARE of the walk's DRAM bytes."""
+    reads: the reader blocks nowhere but its input reserves, where it serves the writer's posts) with an interleaved
+    output (DRAM or L1: the L1-output H pass measured 49 -> 40 us) that is at least OUT_SPLIT_MIN_SHARE of the walk's
+    bytes (output + read_traffic)."""
     mc = out.memory_config()
     if not OUT_SPLIT_ALL_BLOCKS or grid.placement == "bank":
         return False
-    if mc.buffer_type != ttnn.BufferType.DRAM or mc.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:
+    if mc.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:
         return False
     if operand_mode(geom, grid, blk) != 0 or r1_b_mcast(geom, grid, blk) or r1a_split(geom, grid, blk):
         return False
@@ -1878,7 +1882,7 @@ def _attach_tail_split(descriptor, readers, writer, core_ranges, blk, geom, out,
     if all_blocks:
         common += [
             ("TAIL_SPLIT_ALL", "1"),
-            ("TAIL_BANKS", str(ttnn.get_memory_view(out.device(), ttnn.BufferType.DRAM).num_banks)),
+            ("TAIL_BANKS", str(ttnn.get_memory_view(out.device(), out.memory_config().buffer_type).num_banks)),
             ("TAIL_SEM_ROW", str(base + 3)),
             ("TAIL_SEM_COL", str(base + 4)),
             ("TAIL_SEM_DIM", str(base + 5)),

@@ -88,3 +88,58 @@ def test_pdl_upsample_perf(device, name, a_shape, b_shape, dtype, fidelity, a_mc
         expected_layout=ttnn.TILE_LAYOUT,
         tolerance=LOW_FIDELITY_TOLERANCES[(dtype, False)],
     )
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Refinement 3: the whole-walk write split (OUT_SPLIT_ALL_BLOCKS) beyond the shapes the host gate picks it for
+# ---------------------------------------------------------------------------------------------------------------
+
+
+def test_h_pass_takes_split(device):
+    """The flagged H pass runs the whole-walk write split (the plan the perf numbers were measured on)."""
+    A = create_ttnn_input_tensor(torch.randn(1, 32, 512, 128), device, dtype=BF8, layout=ttnn.TILE_LAYOUT)
+    B = create_ttnn_input_tensor(
+        torch.randn(1, 32, 128, 1024), device, dtype=BF8, layout=ttnn.TILE_LAYOUT, memory_config=L1
+    )
+    O = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 32, 512, 1024]), BF8, ttnn.TILE_LAYOUT, device, DRAM)
+    geom, grid, blk, _ = pd.plan(A, B, O, False, device, math_fidelity=LOFI)
+    assert pd.out_split_all(geom, grid, blk, O)
+
+
+@pytest.mark.parametrize("pct", [25, 30, 50])
+@pytest.mark.parametrize(
+    "a_shape,b_shape,dtype,fp32_acc,fidelity,write_batch,o_mc",
+    [
+        # batched, ragged M (300 rows: 10 tiles over 2 row regions), A resident over N-blocks; DRAM and L1 output
+        ((1, 7, 300, 128), (1, 7, 128, 320), BF16, True, ttnn.MathFidelity.HiFi4, 1, DRAM),
+        ((1, 7, 300, 128), (1, 7, 128, 320), BF16, True, ttnn.MathFidelity.HiFi4, 1, L1),
+        # multi-K-block walks (partials): 4 K-blocks of a 1x1 block; 8 K-blocks, 3x2 blocks, ragged row region
+        ((1, 4, 64, 1024), (1, 4, 1024, 64), BF8, False, ttnn.MathFidelity.HiFi4, 1, DRAM),
+        ((1, 2, 256, 2048), (1, 2, 2048, 256), BF8, False, ttnn.MathFidelity.HiFi4, 1, DRAM),
+        # the 19-channel H pass with write batching: several row groups per post
+        ((1, 19, 512, 128), (1, 19, 128, 1024), BF8, False, LOFI, 4, DRAM),
+    ],
+    ids=["ragged_batched", "ragged_batched_l1_out", "multi_kblock", "multi_kblock_ragged", "write_batch4"],
+)
+def test_out_split_all_forced(device, monkeypatch, a_shape, b_shape, dtype, fp32_acc, fidelity, write_batch, o_mc, pct):
+    """Forced on (output-share gate off) on R1 / R1d walks with ragged edges, multi-K-block walks, write batching and
+    NoC0 shares whose Bresenham period shares factors with the bank count: bit-identical to the tail-only split."""
+    torch.manual_seed(7)
+    A = torch.randn(a_shape)
+    B = torch.randn(b_shape) / math.sqrt(a_shape[-1])
+    ta = create_ttnn_input_tensor(A, device, dtype=dtype, layout=ttnn.TILE_LAYOUT)
+    tb = create_ttnn_input_tensor(B, device, dtype=dtype, layout=ttnn.TILE_LAYOUT)
+    cfg = ttnn.ComputeConfigDescriptor(math_fidelity=fidelity, fp32_dest_acc_en=fp32_acc, math_approx_mode=True)
+    monkeypatch.setattr(pd, "OUT_WRITE_BATCH_ROW_GROUPS", write_batch)
+    monkeypatch.setattr(pd, "OUT_SPLIT_ALL_BLOCKS", False)
+    ref = ttnn.to_torch(g1_matmul(ta, tb, memory_config=o_mc, compute_kernel_config=cfg))
+    monkeypatch.setattr(pd, "OUT_SPLIT_ALL_BLOCKS", True)
+    monkeypatch.setattr(pd, "OUT_SPLIT_MIN_SHARE", 0.0)
+    monkeypatch.setattr(pd, "OUT_SPLIT_NC_PCT", pct)
+    O = ttnn.allocate_tensor_on_device(ttnn.Shape([*a_shape[:-1], b_shape[-1]]), dtype, ttnn.TILE_LAYOUT, device, o_mc)
+    geom, grid, blk, _ = pd.plan(ta, tb, O, fp32_acc, device, math_fidelity=fidelity)
+    if not pd.out_split_all(geom, grid, blk, O):
+        pytest.skip(f"plan {grid} is not a plain R1 / R1d walk on this grid")
+    O.deallocate()
+    got = ttnn.to_torch(g1_matmul(ta, tb, memory_config=o_mc, compute_kernel_config=cfg))
+    assert torch.equal(got, ref)
