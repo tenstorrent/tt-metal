@@ -5,7 +5,10 @@ slot 0 decodes a prompt uninterrupted (the reference); slot 1 decodes the same p
 host (its state at the q consumed tokens + the next token), dirtied by another prompt, and the state is restored into
 slot 2 (other KV blocks), which decodes on. Slot 2's tokens after the swap must equal the reference's, and its logits
 bit-identical (the same state, the same kernels). The Qwen3.8 checkpoint, the PP prefill, a rows build of 8.
-usage: python -m qwen36_resident.tests.swap_engine [--prompt 3000] [--k1 24] [--k2 32] [--max-len 4096]
+--share (Strata (나), with RESIDENT_HOST_SHARE=1): the prompts go through the host prefix cache (slot 0 stores the
+prompt's last boundary, slot 1 hits it), so slot 1's swap-out takes that entry's KV pieces and reads only the positions
+past it — the restore and the bit-identity must not change; the times show what the shared pieces save.
+usage: python -m qwen36_resident.tests.swap_engine [--prompt 3000] [--k1 24] [--k2 32] [--max-len 4096] [--share]
 """
 
 import argparse
@@ -36,6 +39,7 @@ def main():
     ap.add_argument("--k1", type=int, default=24)
     ap.add_argument("--k2", type=int, default=32)
     ap.add_argument("--max-len", type=int, default=4096)
+    ap.add_argument("--share", action="store_true", help="prompts through the prefix cache (RESIDENT_HOST_SHARE=1)")
     a = ap.parse_args()
     ids = torch.load(a.corpus)["ids"]
     prompt = ids[5000 : 5000 + a.prompt].tolist()
@@ -76,6 +80,12 @@ def main():
         m.reset()
         eng = RowsEngine(m, pp, emb, vocab, d.vocab_chip, B, 1024, mesh=mesh)
         eng.swap = SwapStore(int(40e9))
+        if a.share:
+            from qwen36_resident import vllm_rows as VR
+            from qwen36_resident.prefix_cache import PrefixCache
+
+            assert VR.HOST_SHARE, "--share needs RESIDENT_HOST_SHARE=1"
+            eng.prefix_cache = PrefixCache(int(80e9))
         phase("models")
 
         def step(slot, tok, pos):
@@ -88,8 +98,10 @@ def main():
             return m.logits()[slot, :, : d.vocab_chip].reshape(-1)[:vocab].float().clone()
 
         def prefill(slot, toks):
+            t0 = time.perf_counter()
             eng.prefill_whole(toks[:-1], slot, tables[slot], eng.pick_chunk(len(toks) - 1))
             ttnn.synchronize_device(mesh)
+            return time.perf_counter() - t0
 
         P = len(prompt)
         # the reference: slot 0, uninterrupted
@@ -103,7 +115,9 @@ def main():
         ref = seq[P:]
         phase(f"slot 0: reference, {len(ref)} tokens")
         # slot 1: k1 steps, then out to host
-        prefill(1, prompt)
+        t_p1 = prefill(1, prompt)
+        par = eng.entry_of.get(1, (0, None))[0]
+        phase(f"slot 1: prompt prefilled ({1e3 * t_p1:.0f} ms; the slot's parent entry {par} tokens)")
         got = list(prompt)
         lg = step(1, got[-1], P - 1)
         for k in range(a.k1):
@@ -114,7 +128,10 @@ def main():
         t0 = time.perf_counter()
         kept = eng.swap_out(1, tables[1], q, got, device_tok=False)
         t_out = time.perf_counter() - t0
-        phase(f"slot 1: swapped out at q = {q} (kept {kept}, {1e3 * t_out:.0f} ms, {eng.swap.bytes / 1e6:.0f} MB host)")
+        phase(
+            f"slot 1: swapped out at q = {q} (kept {kept}, {1e3 * t_out:.0f} ms, {eng.swap.bytes / 1e6:.0f} MB host; "
+            f"{getattr(eng, 'swap_why', '')})"
+        )
         prefill(1, other)  # (slot 1 reused by another prompt)
         step(1, other[-1], len(other) - 1)
         m_ = eng.swap.match(got)
