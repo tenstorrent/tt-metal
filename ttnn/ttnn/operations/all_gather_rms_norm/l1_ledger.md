@@ -224,3 +224,17 @@ effect); not done to keep one CB layout per program variant. Data-movement budge
   pages = 122 880 B) pushed the region to 421 824 B — the program's CB clash. Now `cb_stage` gets
   min(128 KiB, 281 600 − 187 328 − 64) = 94 208 B → 23 pages; the walk tail beyond the staged prefix reads back from the
   output shard. Every other shape is unchanged (the cap, not the room, binds).
+
+## Reiterate Refinement 3 — direct own-entry staging into the ports' packet slots
+
+| CB / semaphore | Index | Size | Change / why |
+|---|---|---|---|
+| `cb_port_chunks` (ports) | 21 | unchanged | **Also the direct staging target**: when every lane's own entry fits the port CB (≤ 2 · batch_chunks packets, own slot ≤ `STAGE_DIRECT_MAX_PAGES` = 64 pages), each worker writes each own page straight into its packet slot (host table page → lane, slot page) on both ports of its lane — fwd copy from the writer (NoC1), bwd copy from the worker's reader (NoC0). The port pushes those packets without reading them. Live from the normalize to the sender's pop of the own packets; the relay entries reuse the slots only after that pop (the port waited every direct writer before its first push). |
+| `cb_stage` (workers) | 34 | 0 when every chip's own entry is all direct (dropped from the CB list), else unchanged | the chunk homes are not needed when no page is staged on a worker. |
+| `cb_rstd_b` (LN, non-fused combine) | 17 | allocated, now idle on `ln_block` | rstd is broadcast inside the normalize chain from `cb_inv` (column 0), as the fused fp32 path already did; `ln_block_pc` still materializes it. |
+| `sem_direct` (program semaphore 8) | — | — | port: one increment per worker with direct pages in its lane (per-launch reset; no re-arm). |
+| `sem_out_local` (program semaphore 9) | — | — | worker: writer → own reader, the normalized block is packed (the reader then writes the bwd copies). |
+
+Data-movement budget: DRAM crossings unchanged (the own DRAM write still follows the stage increments). On-chip NoC:
+the own slot crosses once worker → port (two copies, one per direction, now one per NoC) instead of worker → chunk home →
+port (and the port's staged L1 read is gone).

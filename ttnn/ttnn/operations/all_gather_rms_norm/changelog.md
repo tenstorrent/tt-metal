@@ -540,3 +540,57 @@ Nothing graduated, so no raw LLK or helper bypass was added.
   unavailable" after ~11 tests (host resource limit on the shared node); the remaining 14 pass when run in batches.
   One transient board wedge (a tilize from from_torch hung in firmware init on a freshly reset device) cleared on its own.
 - Tests added: none (the golden 16-bit LN cells and test_l1_interleaved_output's bf16acc case cover the new paths).
+
+## Refinement 3 — rstd → first own packet: shorten the normalize / stage / own-write hand-off
+- Date: 2026-11-27
+- What was done (reiterate run, case `73e2c368790d`, LN 640×32 + TILE γ/β, 16-bit DEST, HiFi2; 20 workers × 1 tile):
+  - **Direct own-entry staging** (OVERLAP, knob `STAGE_DIRECT`=1, all-or-nothing by default): when every lane's own
+    entry fits the port CB (≤ 2·`BATCH_CHUNKS` packets) and the own slot is ≤ `STAGE_DIRECT_MAX_PAGES` (64) pages,
+    each worker writes its normalized pages **straight into their packet slots of the lane ports' `cb_port_chunks`**.
+    A host table maps each page to its lane and port-CB page: `Walk.packet_pages`, a page-level replica of
+    `for_each_packet`, checked against `Walk.chunks` on 3000 random geometries. The port pushes those packets
+    without reading them, gated by one program semaphore (`sem_direct`, one increment per writer of its lane).
+    With every page direct, `cb_stage` and the persistent readiness counter (`st_ctr` increments and re-arm) drop
+    out. Gone from the chain: the chunk-home hop, the port's staged L1 read, and the `stage_pos` walk math.
+  - **Direct copies split over both NoCs** (`STAGE_DIRECT_SPLIT_NOC`=1). The ablation showed the two copies of a lane
+    (fwd and bwd port, neighbouring cores) sharing NoC1 were the bound: barrier max ~1.1 µs with both copies,
+    ~0.55 µs with one. Now the writer (NoC1) writes the fwd copies, and the worker's reader (NoC0, idle by then)
+    writes the bwd copies. The writer sends the reader one local semaphore once the block is packed
+    (`sem_out_local`). `cb_out_block` is resident, so the reader is not a second CB consumer.
+  - **rstd broadcast in the normalize chain** (compute, every non-fused LN build = 16-bit DEST): `UnaryBcast<Col>` of
+    `cb_inv` inside the normalize chain. This replaces the `unary_bcast` pass into `cb_rstd_b`, the same broadcast
+    the fused fp32 path already uses.
+  - Parked lever (correct, measured slower): **own pull** (`OWN_PULL`=0). Each worker announces own-ready before its
+    DRAM own write, and the ports pull the own entry page by page from the workers' `cb_out_block`. Target
+    24.168 → 24.656 µs, because the per-page pull on the port cost ~0.6 µs more than the hop it removed.
+  - Parked lever: **direct prefix** (`STAGE_DIRECT_PACKETS` > 0). Only the first packets go direct, the rest stay
+    staged. 1 packet: 24.125 µs, 2 packets: 24.071 µs, vs 23.802 µs all direct (pre-split build). The staged rest
+    still needs every worker plus a port read before its packet.
+  - Reused: the stage_on protocol, cb_port_chunks, the port reader's own-entry loop, the fused path's in-chain
+    broadcast element. Added: `Walk.packet_pages`, the direct table and the `sem_direct` / `sem_out_local` program
+    semaphores, `stage_direct_bwd` (reader), and `inc_direct`.
+- Perf (traced, eval ccl_perf, 5 experiments, fastest / slowest chip):
+  - Before this refinement (R2 build): 24.168 / 24.612 µs.
+  - Direct staging: 23.734 / 24.171. All-or-nothing default: 23.754 / 24.173.
+  - rstd in chain: 23.523 / 23.974.
+  - NoC split: **23.113 / 23.590 µs** (−1.06 / −1.02 µs).
+  - `compare` vs the harness baseline 25.580 / 25.957: delta −2.467 / −2.367 µs, verdict win. Not dispatch-bound.
+- Accuracy achieved: target config (row offset 2.0) PCC = 0.999987, relative RMS = 0.0050 on all 4 devices
+  (bf16, 16-bit DEST tolerance).
+- Golden test progress, slices of baseline-passing cells, 0 failures:
+  - After step 1: a stratified direct-path slice (topology × placement × layout × norm, small and wide shapes, misc
+    tests), 293/293.
+  - After the compute change: every LN × fp32_dest_acc_en=False cell + misc, 138/138.
+  - After the NoC split: the direct-eligible slice, 250/250.
+  - Op unit tests: 47/47 (25 main + 13 sharded + 9 width-precombine).
+- Issues encountered: two runs died with a device timeout. Triage showed a `from_torch` tilize program on device 1
+  stuck in Tensix init before this op ran, plus uncorrected GDDR EDC errors on device 1 (board, not op; same
+  transient as R2). Both reruns were clean.
+- Tests added: `test_all_gather_rms_norm_perf_probe.py::test_perf_probe_ln_dest16` (zone-profile driver for the target
+  config) and `::test_accuracy_ln_dest16` (prints per-device PCC / RMS of the target config).
+- Remaining headroom (finding, final zone profile, per worker): normalize chain ~1.07 µs for one tile (7 chain
+  elements, fixed init/reconfig cost), then the fwd direct copy + barrier ~0.5 µs, then the increment round trip
+  ~0.36 µs. The direct copies of a chip all converge on ONE lane: the own slot's pages for chip p sit in DRAM banks
+  p and p+4 of 8, both the same parity, so link (p mod 2) carries the whole own entry and the other link carries none.
+  Balancing the own entry over both links is a walk / lane-assignment (TRANSPORT) change shared with the relay
+  protocol, so it is left for the bulk refinement.
