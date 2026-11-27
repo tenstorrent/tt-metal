@@ -38,6 +38,7 @@ def test_a_small_grid_keeps_the_default_program():
 def _moe(decode_matmul_configs, decode_config="decode-config"):
     moe = SimpleNamespace(
         cfg=SimpleNamespace(inter=INTER, hidden=HIDDEN, decode_matmul_configs=decode_matmul_configs, decode_glue=True),
+        expert_compute="expert-compute",  # Qwen38MoE's (main: HiFi2, or LoFi with expert_lofi)
         experts_per_device=EPD,
         grid=GRID,
         w_down="w_down",

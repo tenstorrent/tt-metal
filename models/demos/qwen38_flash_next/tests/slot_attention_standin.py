@@ -280,13 +280,20 @@ class TorchTT:
                 if index != -1:
                     cache.data[c, 0, 0, index] = row.data[c, 0, b, 0]
 
-    def topk_large_indices(self, x, k):
-        """The k largest of each row (ties: the lower index first); SENTINEL where fewer than k are finite."""
+    def topk_large_indices(self, x, k, expand_ratio=None):
+        """The k largest of each row (ties: the lower index first); SENTINEL where fewer than k are finite. With
+        expand_ratio r (the op's fused expansion, main's TEN-79): each block's r tokens, part o holding block * r + o
+        for every block (SENTINEL stays SENTINEL), the parts side by side, as the ops it replaced made them."""
         self._op("topk_large_indices", x)
         values = x.data
         order = torch.sort(values, dim=-1, descending=True, stable=True).indices[..., :k]
         finite = torch.gather(values, -1, order) > float("-inf")
-        return Dist(torch.where(finite, order, torch.tensor(SENTINEL)))
+        blocks = torch.where(finite, order, torch.tensor(SENTINEL))
+        if expand_ratio is None:
+            return Dist(blocks)
+        sentinel = blocks == SENTINEL
+        parts = [torch.where(sentinel, blocks, blocks * expand_ratio + o) for o in range(expand_ratio)]
+        return Dist(torch.cat(parts, dim=-1), "rm")
 
 
 def rope_rows(x, cos, sin, rd):
