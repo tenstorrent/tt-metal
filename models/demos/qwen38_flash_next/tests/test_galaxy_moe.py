@@ -20,6 +20,7 @@ from models.demos.qwen38_flash_next.tests.galaxy import assert_rows_match, param
 from models.demos.qwen38_flash_next.tt.moe import (
     COMPUTE_HIFI2,
     ROUTER_FUSED_TAIL,
+    EXPERT_WEIGHTS,
     MoEConfig,
     Qwen38MoE,
     down_program_config,
@@ -93,7 +94,10 @@ def _moe_config(
     fused_shared_expert=False,
     decode_l1=False,
     decode_glue=False,
+    expert_weights="bf8",
+    expert_lofi=False,
 ):
+    expert_dtype, expert_down_dtype = EXPERT_WEIGHTS[expert_weights]
     return MoEConfig(
         hidden=cfg.hidden_size,
         n_experts=n_experts,
@@ -107,6 +111,9 @@ def _moe_config(
         fused_shared_expert=fused_shared_expert,
         decode_l1=decode_l1,
         decode_glue=decode_glue,
+        expert_dtype=expert_dtype,
+        expert_down_dtype=expert_down_dtype,
+        expert_lofi=expert_lofi,
     )
 
 
@@ -122,6 +129,8 @@ def _setup(
     fused_shared_expert=False,
     decode_l1=False,
     decode_glue=False,
+    expert_weights="bf8",
+    expert_lofi=False,
 ):
     rows = mesh_device.shape[0]
     cfg = ref.text_config(num_experts=n_experts)
@@ -139,6 +148,8 @@ def _setup(
             fused_shared_expert,
             decode_l1,
             decode_glue,
+            expert_weights,
+            expert_lofi,
         ),
         ref.state_dict(hf_moe),
     )
@@ -938,3 +949,204 @@ def test_fused_router_tail_in_trace(mesh_device):
     worst = min(pcc(eager[r, c], baseline[r, c]) for r in range(rows) for c in range(cols))
     print(f"TEN102_ROUTER_TAIL trace: replay == eager; vs the multicore router worst PCC {worst:.6f}")
     assert worst >= 0.99, f"fused tail vs the multicore router: PCC {worst:.6f}"
+
+
+# The routed experts' weights in bfp4_b (tt/moe.py EXPERT_WEIGHTS, QWEN38_MOE_EXPERT_WEIGHTS). Random weights:
+# the bound is a floor for the quantisation on random data, set below the bf8_b paths' 0.99; the accuracy on the real
+# checkpoint is decided by the model evaluations. Each case prints its PCC against HF, the bf8 path's PCC against HF,
+# and the PCC between the two, as BFP4_EXPERTS lines:
+#
+#   pytest models/demos/qwen38_flash_next/tests/test_galaxy_moe.py -k bfp4 -s | grep BFP4_EXPERTS
+BFP4_MIN_PCC = 0.97
+BFP4_FORMATS = ["bfp4", "bfp4-gate-up"]
+
+
+def _worst_pcc(actual, reference):
+    """Worst PCC over the chips of actual [rows, cols, ...] against reference [rows, ...] or [rows, cols, ...]."""
+    rows, cols = actual.shape[:2]
+    per_chip = reference.dim() == actual.dim()
+    return min(
+        pcc(actual[r, c], reference[r, c] if per_chip else reference[r]) for r in range(rows) for c in range(cols)
+    )
+
+
+def _forward_with_reference(mesh_device, n_experts, tokens, **kw):
+    """(device output [rows, cols, N, H], HF reference [rows, N, H] routed to the device's experts)."""
+    cfg, hf_moe, moe, x, x_tt = _setup(mesh_device, n_experts, tokens, **kw)
+    idx_tt, _ = moe.route(x_tt)
+    idx = per_device(mesh_device, ttnn.typecast(idx_tt, ttnn.uint32)).long()
+    out = per_device(mesh_device, moe.forward(x_tt))
+    rows = mesh_device.shape[0]
+    reference = torch.stack([ref.run_moe(hf_moe, x[r], indices=idx[r, 0]) for r in range(rows)])
+    return out, reference
+
+
+def _report_bfp4(what, weights, tokens, out, out_bf8, reference):
+    pcc_hf, pcc_hf_bf8, pcc_vs_bf8 = (
+        _worst_pcc(out, reference),
+        _worst_pcc(out_bf8, reference),
+        _worst_pcc(out, out_bf8),
+    )
+    print(
+        f"BFP4_EXPERTS path={what} weights={weights} tokens={tokens} pcc_hf={pcc_hf:.6f} "
+        f"pcc_hf_bf8={pcc_hf_bf8:.6f} pcc_vs_bf8={pcc_vs_bf8:.6f}",
+        flush=True,
+    )
+    return pcc_hf
+
+
+@torch.no_grad()
+@parametrize_galaxy()
+@pytest.mark.parametrize("weights", BFP4_FORMATS)
+@pytest.mark.parametrize(
+    "tokens",
+    [
+        pytest.param(1, id="decode"),
+        pytest.param(4, id="slot-decode"),  # one user per chip, the serving decode
+        pytest.param(32, id="decode32"),
+    ],
+)
+def test_bfp4_experts_decode_matches_hf(mesh_device, tokens, weights):
+    """The dense decode path with the serving switches (decode_l1, decode_glue) on bfp4_b expert weights vs HF, next to
+    the bf8_b path on the same weights and inputs (the router weights do not change, so both route alike)."""
+    kw = dict(decode_l1=True, decode_glue=True)
+    out, reference = _forward_with_reference(mesh_device, 512, tokens, expert_weights=weights, **kw)
+    out_bf8, _ = _forward_with_reference(mesh_device, 512, tokens, expert_weights="bf8", **kw)
+    pcc_hf = _report_bfp4("decode", weights, tokens, out, out_bf8, reference)
+    assert torch.isfinite(out).all()
+    assert pcc_hf >= BFP4_MIN_PCC, f"bfp4 experts ({weights}) decode N={tokens}: PCC {pcc_hf:.6f} < {BFP4_MIN_PCC}"
+
+
+@torch.no_grad()
+@parametrize_galaxy(fabric_router_config=fabric2d_router_config())
+@pytest.mark.parametrize("weights", BFP4_FORMATS)
+@pytest.mark.parametrize("tokens", SPARSE_TOKENS)
+def test_bfp4_experts_sparse_prefill_matches_hf(mesh_device, tokens, weights):
+    """The sparse prefill experts (unified_routed_expert_moe, LoFi, fabric-2D transport as served) read the same bfp4_b
+    weights as the decode: one format, no second copy."""
+    kw = dict(sparse_prefill=True, sparse_fabric2d=True)
+    out, reference = _forward_with_reference(mesh_device, 512, tokens, expert_weights=weights, **kw)
+    out_bf8, _ = _forward_with_reference(mesh_device, 512, tokens, expert_weights="bf8", **kw)
+    pcc_hf = _report_bfp4("sparse-prefill", weights, tokens, out, out_bf8, reference)
+    assert torch.isfinite(out).all()
+    assert pcc_hf >= BFP4_MIN_PCC, f"bfp4 experts ({weights}) sparse N={tokens}: PCC {pcc_hf:.6f} < {BFP4_MIN_PCC}"
+
+
+@torch.no_grad()
+@parametrize_galaxy()
+@pytest.mark.parametrize("weights", ["bf8"] + BFP4_FORMATS)
+@pytest.mark.parametrize("tokens", [pytest.param(4, id="slot-decode"), pytest.param(32, id="decode32")])
+def test_expert_lofi_matches_hifi2(mesh_device, tokens, weights):
+    """MoEConfig.expert_lofi: the dense routed matmuls in LoFi against HiFi2 on the same weights (the fidelity
+    check of the bfp4_b weights). Prints both against HF and their max abs difference (BFP4_EXPERTS path=lofi lines)."""
+    kw = dict(decode_l1=True, decode_glue=True, expert_weights=weights)
+    hifi2, reference = _forward_with_reference(mesh_device, 512, tokens, **kw)
+    lofi, _ = _forward_with_reference(mesh_device, 512, tokens, expert_lofi=True, **kw)
+    pcc_lofi, pcc_hifi2 = _worst_pcc(lofi, reference), _worst_pcc(hifi2, reference)
+    print(
+        f"BFP4_EXPERTS path=lofi weights={weights} tokens={tokens} pcc_hf_lofi={pcc_lofi:.6f} "
+        f"pcc_hf_hifi2={pcc_hifi2:.6f} pcc_lofi_vs_hifi2={_worst_pcc(lofi, hifi2):.6f} "
+        f"max_abs_diff={(lofi - hifi2).abs().max().item():.6g}",
+        flush=True,
+    )
+    assert pcc_lofi >= (0.99 if weights == "bf8" else BFP4_MIN_PCC)
+
+
+@torch.no_grad()
+@parametrize_galaxy()
+@pytest.mark.parametrize("weights", BFP4_FORMATS)
+def test_bfp4_experts_load_from_device_cache(mesh_device, tmp_path, weights):
+    """A bfp4 format writes its own cache files (the dtype is in the name) next to the bf8_b ones, and a second build
+    loads them without reading the checkpoint, bit-identical."""
+    n_experts, tokens = 64, 32
+    cfg, hf_moe, _, _, x_tt = _setup(mesh_device, n_experts, tokens)
+    gate_up_dtype, down_dtype = EXPERT_WEIGHTS[weights]
+    moe_cfg = _moe_config(cfg, n_experts, expert_weights=weights)
+    Qwen38MoE(mesh_device, _moe_config(cfg, n_experts), ref.state_dict(hf_moe), cache_dir=tmp_path)  # bf8 files
+    first = Qwen38MoE(mesh_device, moe_cfg, ref.state_dict(hf_moe), cache_dir=tmp_path)
+    names = {p.name for p in tmp_path.iterdir()}
+    for name, dtype in (("experts_gate_packed", gate_up_dtype), ("experts_up_packed", gate_up_dtype)):
+        assert f"{name}_dtype_{dtype.name}_layout_TILE.tensorbin" in names
+        assert f"{name}_dtype_BFLOAT8_B_layout_TILE.tensorbin" in names
+    assert f"experts_down_dtype_{down_dtype.name}_layout_TILE.tensorbin" in names
+    cached = Qwen38MoE(mesh_device, moe_cfg, _NoReads(), cache_dir=tmp_path)
+    assert cached.w_gate.dtype == gate_up_dtype and cached.w_down.dtype == down_dtype
+    out_first = per_device(mesh_device, first.forward(x_tt))
+    out_cached = per_device(mesh_device, cached.forward(x_tt))
+    torch.testing.assert_close(out_cached, out_first, rtol=0, atol=0)
+
+
+@torch.no_grad()
+@parametrize_galaxy()
+@pytest.mark.parametrize("expert_weights", ["bfp4", "bfp4-gate-up"])
+def test_decode_matmul_configs_bfp4_match_default(mesh_device, expert_weights):
+    """The tuned decode matmul configs (swept on bf8_b) on the bfp4_b expert weights: the serving decode (4 tokens per
+    row, l1-view) with the configs vs the same MoE on the default program, and vs HF at the bfp4 floor."""
+    cfg, hf_moe, default, x, x_tt = _setup(
+        mesh_device, 512, 4, decode_l1=True, decode_glue=True, expert_weights=expert_weights
+    )
+    tuned = Qwen38MoE(mesh_device, dataclasses.replace(default.cfg, decode_matmul_configs=True), ref.state_dict(hf_moe))
+    idx_tt, _ = tuned.route(x_tt)
+    idx = per_device(mesh_device, ttnn.typecast(idx_tt, ttnn.uint32)).long()
+    expected = per_device(mesh_device, default.forward(x_tt))
+    actual = per_device(mesh_device, tuned.forward(x_tt))
+    rows, cols = mesh_device.shape
+    reference = torch.stack([ref.run_moe(hf_moe, x[r], indices=idx[r, 0]) for r in range(rows)])
+    worst = min((pcc(actual[r, c], expected[r, c]), r, c) for r in range(rows) for c in range(cols))
+    hf = min(pcc(actual[r, c], reference[r]) for r in range(rows) for c in range(cols))
+    print(
+        f"BFP4_DECODE_CONFIGS weights={expert_weights}: vs default worst PCC {worst[0]:.6f} "
+        f"identical {torch.equal(actual, expected)}, vs HF worst PCC {hf:.4f}"
+    )
+    assert worst[0] >= DECODE_CONFIGS_MIN_PCC, f"{expert_weights}: PCC {worst[0]:.6f} vs the default program"
+    assert hf >= BFP4_MIN_PCC, f"{expert_weights}: PCC {hf:.4f} vs HF"
+
+
+# The routed experts' cache files perf/prebuild_expert_cache.py writes, and their checkpoint tensors.
+ROUTED_EXPERT_CACHE_FILES = ("experts_gate_packed", "experts_up_packed", "experts_down")
+ROUTED_EXPERT_TENSORS = ("experts.gate_up_proj", "experts.down_proj")
+
+
+class _NoRoutedExpertReads:
+    """A layer's MoE state dict whose routed-expert tensors may not be read (the build must take them from its cache);
+    every other tensor reads through."""
+
+    def __init__(self, sd):
+        self._sd = sd
+
+    def __getitem__(self, key):
+        if key in ROUTED_EXPERT_TENSORS:
+            raise AssertionError(f"read the checkpoint's {key}: a prebuilt routed-expert cache file was not used")
+        return self._sd[key]
+
+
+@torch.no_grad()
+@parametrize_galaxy()
+def test_prebuilt_expert_cache_matches_checkpoint(mesh_device, tmp_path):
+    """The bfp4 expert cache files perf/prebuild_expert_cache.py writes on the host (mock mesh) load into the same MoE
+    as weights read from the checkpoint: layer 0 of the real model, built once from QWEN38_PREBUILT_CACHE (the prebuilt
+    layers.0/mlp) and once from the checkpoint into an empty cache, decode of the slot layout, bit-identical outputs."""
+    import os
+    from pathlib import Path
+
+    from models.demos.qwen38_flash_next.tt.weight_mapping import Qwen4ExpCheckpoint
+
+    prebuilt, model = os.environ.get("QWEN38_PREBUILT_CACHE"), os.environ.get("HF_MODEL")
+    if not prebuilt or not model or not Path(model).is_dir():
+        pytest.skip("needs QWEN38_PREBUILT_CACHE (a prebuilt layers.0/mlp dir) and HF_MODEL (a local checkpoint dir)")
+    sd = Qwen4ExpCheckpoint(model).layer(0).sub("layers.0.mlp.")
+    cfg = ref.text_config()
+    moe_cfg = _moe_config(cfg, cfg.num_experts, decode_l1=True, decode_glue=True, expert_weights="bfp4")
+    for name in ROUTED_EXPERT_CACHE_FILES:
+        assert (Path(prebuilt) / f"{name}_dtype_BFLOAT4_B_layout_TILE.tensorbin").is_file(), f"no prebuilt {name}"
+    # The prebuilt build must take every routed-expert weight from the prebuilt files: a read of the routed experts'
+    # checkpoint tensors would regenerate a missing file and still match. The other weights (router, shared expert)
+    # are not prebuilt and come from the checkpoint.
+    guarded = _NoRoutedExpertReads(sd)
+    from_cache = Qwen38MoE(mesh_device, moe_cfg, guarded, cache_dir=Path(prebuilt))
+    from_ckpt = Qwen38MoE(mesh_device, moe_cfg, sd, cache_dir=tmp_path)
+    rows, tokens = mesh_device.shape[0], mesh_device.shape[1]
+    x = to_rows(mesh_device, torch.randn(rows, 1, tokens, cfg.hidden_size).to(torch.bfloat16))
+    a, b = per_device(mesh_device, from_cache.forward(x)), per_device(mesh_device, from_ckpt.forward(x))
+    print(f"BFP4_EXPERT_CACHE prebuilt vs checkpoint: max_abs_diff={(a - b).abs().max().item():.3g}", flush=True)
+    torch.testing.assert_close(a, b, rtol=0, atol=0)

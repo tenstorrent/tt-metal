@@ -49,6 +49,25 @@ COMPUTE_HIFI2 = ttnn.types.BlackholeComputeKernelConfig(
 COMPUTE_SPARSE_EXPERTS = ttnn.types.BlackholeComputeKernelConfig(
     math_fidelity=ttnn.MathFidelity.LoFi, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=PACKER_L1_ACC
 )
+# The routed experts' weight formats (gate / up, down) per QWEN38_MOE_EXPERT_WEIGHTS (tt/run_config.py).
+# The decode expert matmuls are bound by DRAM bandwidth (gate / up 75.6 us at 72% of the peak, m = 32, bf8_b), so the
+# bytes per weight set their time: a bfp4_b tile is ~576 B against ~1088 B for bf8_b. bfp4-gate-up keeps the down
+# projection in bf8_b, as upstream DeepSeek V3 does (models/demos/deepseek_v3/tt/experts.py). The device cache file
+# names carry the dtype, so each format has its own cache files.
+EXPERT_WEIGHTS = {
+    "bf8": (ttnn.bfloat8_b, ttnn.bfloat8_b),
+    "bfp4": (ttnn.bfloat4_b, ttnn.bfloat4_b),
+    "bfp4-gate-up": (ttnn.bfloat4_b, ttnn.bfloat8_b),
+}
+DEFAULT_EXPERT_WEIGHTS = "bfp4"
+
+
+def expert_weights_name(cfg):
+    """The EXPERT_WEIGHTS name of a MoE config's routed-expert dtypes, 'custom' for a pair without a name."""
+    pair = (getattr(cfg, "expert_dtype", ttnn.bfloat8_b), getattr(cfg, "expert_down_dtype", ttnn.bfloat8_b))
+    return next((name for name, dtypes in EXPERT_WEIGHTS.items() if dtypes == pair), "custom")
+
+
 # Router logits decide the expert selection: keep them as exact as the matmul allows.
 COMPUTE_HIFI4 = ttnn.types.BlackholeComputeKernelConfig(
     math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=PACKER_L1_ACC
@@ -182,6 +201,17 @@ def weighted_sum_over_k(combined, weights, expand, mask, memory_config):
     return out
 
 
+def packed_local_experts(w, n_devices, experts_per_device, hidden, inter):
+    """[E, I, H] (HF out x in) -> [1, devices, H, epd * I]: a device's experts side by side, expert j in columns
+    j*I:(j+1)*I, so one 2D matmul serves all local experts. Also used by perf/prebuild_expert_cache.py."""
+    return (
+        w.transpose(1, 2)
+        .reshape(n_devices, experts_per_device, hidden, inter)
+        .permute(0, 2, 1, 3)
+        .reshape(1, n_devices, hidden, experts_per_device * inter)
+    )
+
+
 def concat_shared_weights(gate, up, scale, tp):
     """[H, I] gate / up and [H, 1] scale -> [H, tp * (2 * I / tp + TILE)]: TP shard d is [gate_d | up_d | scale | 0],
     the scale column replicated into every shard and zero-padded to a tile, so one linear yields all three. The
@@ -206,7 +236,11 @@ class MoEConfig:
     shared_inter: int
     norm_topk_prob: bool = True
     multicore_router: bool = False
-    expert_dtype: object = ttnn.bfloat8_b
+    expert_dtype: object = ttnn.bfloat8_b  # routed gate / up weights
+    expert_down_dtype: object = ttnn.bfloat8_b  # routed down weights
+    # Dense routed-expert matmuls (decode, short prefill) in LoFi instead of HiFi2 (the fidelity check
+    # with bfp4_b weights). Not a serving switch: the tests and latency runs compare the two.
+    expert_lofi: bool = False
     tp_axis: int = 1  # shared-expert TP / final all_reduce axis
     ep_axis: int = 0  # dispatch / combine axis
     # Prefill (tokens per row a multiple of 64, at least sparse_min_tokens) through the sparse experts
@@ -241,7 +275,13 @@ class MoEConfig:
 
     @classmethod
     def from_args(cls, args, **overrides):
+        weights = getattr(args, "moe_expert_weights", DEFAULT_EXPERT_WEIGHTS)
+        if weights not in EXPERT_WEIGHTS:
+            raise ValueError(f"expert weights {weights!r}: expected one of {sorted(EXPERT_WEIGHTS)}")
+        gate_up_dtype, down_dtype = EXPERT_WEIGHTS[weights]
         kw = dict(
+            expert_dtype=gate_up_dtype,
+            expert_down_dtype=down_dtype,
             hidden=args.dim,
             n_experts=args.moe_num_experts,
             top_k=args.moe_top_k,
@@ -400,16 +440,11 @@ class Qwen38MoE:
 
         # Routed experts: [E, 2I, H] -> gate/up packed per device [1, nd, H, epd * I] (a device's experts side by
         # side, expert j in columns j*I:(j+1)*I), so one 2D matmul serves all local experts; down [E, H, I] ->
-        # [1, E, I, H]. I is tile-aligned, so packing keeps every bf8_b block of the per-expert layout.
+        # [1, E, I, H]. I is tile-aligned, so packing keeps every block-float block of the per-expert layout.
         epd = self.experts_per_device
 
         def packed(w):  # [E, I, H] -> [1, nd, H, epd * I]
-            return (
-                w.transpose(1, 2)
-                .reshape(nd, epd, cfg.hidden, inter)
-                .permute(0, 2, 1, 3)
-                .reshape(1, nd, cfg.hidden, epd * inter)
-            )
+            return packed_local_experts(w, nd, epd, cfg.hidden, inter)
 
         self.w_gate = put(lambda: packed(gate_up()[:, :inter]), expert_shard, "experts_gate_packed", cfg.expert_dtype)
         self.w_up = put(lambda: packed(gate_up()[:, inter:]), expert_shard, "experts_up_packed", cfg.expert_dtype)
@@ -469,8 +504,10 @@ class Qwen38MoE:
 
         gate_up.cache_clear()
         self.w_down = put(
-            lambda: sd["experts.down_proj"].transpose(1, 2)[None], expert_shard, "experts_down", cfg.expert_dtype
+            lambda: sd["experts.down_proj"].transpose(1, 2)[None], expert_shard, "experts_down", cfg.expert_down_dtype
         )
+        # The dense routed path's matmuls (decode and the prefill passes below the sparse minimum).
+        self.expert_compute = COMPUTE_SPARSE_EXPERTS if cfg.expert_lofi else COMPUTE_HIFI2
         # Sparse prefill experts (tt/sparse_moe.py) read these same packed weights: no second copy.
         self.sparse = (
             SparseRoutedExperts(
@@ -801,7 +838,7 @@ class Qwen38MoE:
                 input_tensor=h,
                 weight_tensor=self.w_gate_up_fused,
                 config=self.fused_routed_mm_cfg,
-                compute_kernel_config=COMPUTE_HIFI2,
+                compute_kernel_config=self.expert_compute,
                 memory_config=mem,
                 dtype=ttnn.bfloat16,
                 fuse_swiglu=True,
@@ -812,8 +849,22 @@ class Qwen38MoE:
                 raise RuntimeError(f"fused output shape {tuple(act.shape)}, " f"expected {expected_shape}")
         else:
             # The default program: at decode it beat every swept config (tt/matmul_configs.py DECODE_CONFIGS).
-            gate = ttnn.matmul(h, self.w_gate, compute_kernel_config=COMPUTE_HIFI2, memory_config=mem)
-            up = ttnn.matmul(h, self.w_up, compute_kernel_config=COMPUTE_HIFI2, memory_config=mem)
+            # A tuned config when tt/matmul_configs.py has one for this weight dtype; else the default program.
+            gate_up_config = self._decode_config("routed_gate", h, self.w_gate)
+            gate = ttnn.matmul(
+                h,
+                self.w_gate,
+                program_config=gate_up_config,
+                compute_kernel_config=self.expert_compute,
+                memory_config=mem,
+            )
+            up = ttnn.matmul(
+                h,
+                self.w_up,
+                program_config=gate_up_config,
+                compute_kernel_config=self.expert_compute,
+                memory_config=mem,
+            )
             ttnn.deallocate(h)
             act = ttnn.mul(gate, up, input_tensor_a_activations=[ttnn.UnaryOpType.SILU], memory_config=mem)
             ttnn.deallocate(gate)
@@ -824,7 +875,7 @@ class Qwen38MoE:
             self.w_down,
             program_config=down_program_config(n, m, cfg.inter, cfg.hidden, self.grid)
             or self._decode_config("routed_down", per_expert_act, self.w_down, batch=epd),
-            compute_kernel_config=COMPUTE_HIFI2,
+            compute_kernel_config=self.expert_compute,
             memory_config=mem,
         )
         ttnn.deallocate(act)

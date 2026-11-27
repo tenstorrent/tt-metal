@@ -195,7 +195,37 @@ def test_every_decode_config_matmul_sweeps_the_models_call(name):
 
 
 def test_routed_down_is_the_only_l1_call():
-    assert [name for name, mm in mc.DECODE_MATMULS.items() if mm.production_l1] == ["routed_down"]
+    # routed_down and its bfloat4_b cases: the same call on another weight format
+    assert [name for name, mm in mc.DECODE_MATMULS.items() if mm.production_l1] == [
+        "routed_down",
+        "routed_down_bfp4",
+        "routed_down_bfp4_lofi",
+    ]
+
+
+def test_bfp4_weights_take_their_own_entry_else_the_bf8_one(monkeypatch):
+    """config_key: bfloat4_b weights look up `<name>_bfp4` when it exists; decode_program_config takes that entry,
+    falls back to the bf8 entry when the bfp4 one has no config, and gives None (the default program) when neither
+    has."""
+    assert mc.config_key("routed_down", ttnn.bfloat4_b) == "routed_down_bfp4"
+    assert mc.config_key("routed_down", ttnn.bfloat8_b) == "routed_down"
+    assert mc.config_key("router", ttnn.bfloat4_b) == "router"  # no bfp4 entry
+    grid = ttnn.CoreCoord(12, 10)
+
+    def down(dtype):
+        return mc.decode_program_config("routed_down", 32, 640, 2560, dtype, grid, batch=16)
+
+    def gate(dtype):
+        return mc.decode_program_config("routed_gate", 32, 2560, 16 * 640, dtype, grid)
+
+    assert down(ttnn.bfloat4_b).compute_with_storage_grid_size.x == mc.DECODE_CONFIGS["routed_down_bfp4"][0][0]
+    assert down(ttnn.bfloat8_b).compute_with_storage_grid_size.x == mc.DECODE_CONFIGS["routed_down"][0][0]
+    assert gate(ttnn.bfloat4_b).compute_with_storage_grid_size.x == mc.DECODE_CONFIGS["routed_gate_bfp4"][0][0]
+    assert gate(ttnn.bfloat8_b) is None  # bf8 gate / up: the default program
+    monkeypatch.delitem(mc.DECODE_CONFIGS, "routed_down_bfp4")
+    monkeypatch.delitem(mc.DECODE_CONFIGS, "routed_gate_bfp4")
+    assert str(down(ttnn.bfloat4_b)) == str(down(ttnn.bfloat8_b))  # no bfp4 entry: the bf8 one
+    assert gate(ttnn.bfloat4_b) is None
 
 
 # ----------------------------------------------------------------------------- layouts and the selection report

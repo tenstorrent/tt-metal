@@ -108,6 +108,38 @@ DECODE_MATMULS = {
         DecodeMatmul(
             "hc_up", 32, 320, 4 * 2560, ttnn.bfloat16, ttnn.MathFidelity.HiFi4, activation="sigmoid", calls_per_step=96
         ),
+        # The routed experts on bfloat4_b weights (QWEN38_MOE_EXPERT_WEIGHTS=bfp4; bfp4-gate-up keeps the bf8 down).
+        # Half the weight bytes of bf8_b, so the bf8 sweep's answer (the default program for gate / up, 8x5 for the
+        # down projection) need not hold: the decode reads them far below the DRAM peak. The LoFi cases check whether
+        # the bfp4 configs gain from the lower fidelity (bit-identical to HiFi2 on bfp4_b weights).
+        DecodeMatmul(
+            "routed_gate_bfp4", 32, 2560, 16 * 640, ttnn.bfloat4_b, ttnn.MathFidelity.HiFi2, calls_per_step=96
+        ),
+        DecodeMatmul(
+            "routed_gate_bfp4_lofi", 32, 2560, 16 * 640, ttnn.bfloat4_b, ttnn.MathFidelity.LoFi, calls_per_step=96
+        ),
+        DecodeMatmul(
+            "routed_down_bfp4",
+            32,
+            640,
+            2560,
+            ttnn.bfloat4_b,
+            ttnn.MathFidelity.HiFi2,
+            batch=16,
+            calls_per_step=48,
+            production_l1=True,
+        ),
+        DecodeMatmul(
+            "routed_down_bfp4_lofi",
+            32,
+            640,
+            2560,
+            ttnn.bfloat4_b,
+            ttnn.MathFidelity.LoFi,
+            batch=16,
+            calls_per_step=48,
+            production_l1=True,
+        ),
         # The routed experts at 1 token per mesh row (m = 1 x 8 rows), the one-user-per-row decode. Swept only: that
         # layout keeps the default programs (decode_configs_in_layout). The slot decode keeps m = 32 at any batch
         # (4 slots per row, idle ones padded). m = 8 pads to the same single tile row: on the Galaxy (2026-11-17)
@@ -366,8 +398,14 @@ def production_variants(mm, device_grid):
 # Not here: slot_qg (88.6 us default vs 92.8 at best), slot_qkvg (98.7 vs 101.5), lm_head (494 vs 495). The 12-column
 # grids need the Galaxy's 12 x 10 compute grid: on a chip with 11 columns decode_program_config() keeps the default
 # program (logged).
+# The routed experts on bfloat4_b weights (one-chip sweep, traced time per call, all variants bit-identical to the
+# default program): gate / up 66.5 -> 55.3 us (the default program, 222 GB/s, against 11x10 in0_block_w 5, 267 GB/s);
+# down 70.8 -> 61.2 us (8x5 in0_block_w 10 against 10x8 in0_block_w 20, output in L1 as the model keeps it). LoFi is
+# within 1-2 us of HiFi2 on the same configs, so the fidelity stays.
 DECODE_CONFIGS = {
     "routed_down": ((8, 5), 10),
+    "routed_gate_bfp4": ((11, 10), 5),
+    "routed_down_bfp4": ((10, 8), 20),
     "router": ((8, 4), 20),
     "qsa_qk": ((10, 2), 20),
     "shared_gate": ((8, 4), 40),
@@ -418,15 +456,26 @@ def selected_decode_configs():
     return dict(_SELECTED)
 
 
+def config_key(name, weight_dtype):
+    """The DECODE_MATMULS / DECODE_CONFIGS key of decode matmul `name` on weights of weight_dtype: `<name>_bfp4` for
+    bfloat4_b weights when that matmul has a bfp4 entry, else `name`."""
+    bfp4 = f"{name}_bfp4"
+    return bfp4 if weight_dtype == ttnn.bfloat4_b and bfp4 in DECODE_MATMULS else name
+
+
 def decode_program_config(name, m, k, n, weight_dtype, device_grid, batch=1):
-    """Program config of the decode matmul `name` (a DECODE_CONFIGS key) at the call's shape [batch, m, k] x
-    [batch, k, n], or None (the caller keeps its own program) when m is more than one tile row (prefill) or the
-    config fails check() for this shape on this device. The answer for each one-tile-row shape is logged once and kept
+    """Program config of the decode matmul `name` at the call's shape [batch, m, k] x [batch, k, n]: the DECODE_CONFIGS
+    entry of config_key(name, weight_dtype), else of `name`; None (the caller keeps its own program) when neither has
+    one, when m is more than one tile row (prefill) or when the config fails check() for this shape on this device. The answer for each one-tile-row shape is logged once and kept
     for selected_decode_configs()."""
-    mm = replace(DECODE_MATMULS[name], m=m, k=k, n=n, weight_dtype=weight_dtype, batch=batch)
+    key = config_key(name, weight_dtype)
+    entry = DECODE_CONFIGS.get(key) or DECODE_CONFIGS.get(name)
+    if entry is None:
+        return None  # no tuned config for this matmul: the caller keeps the default program
+    mm = replace(DECODE_MATMULS[key], m=m, k=k, n=n, weight_dtype=weight_dtype, batch=batch)
     if mm.tiles[0] != 1:
         return None
-    grid, in0_block_w = DECODE_CONFIGS[name]
+    grid, in0_block_w = entry
     config = mcast_1d_config(mm, grid, in0_block_w)
     problems = check(mm, config, device_grid)
     _record_selection(mm, config if not problems else None, problems)
