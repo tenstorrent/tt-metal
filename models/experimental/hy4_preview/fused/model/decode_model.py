@@ -339,6 +339,10 @@ class DecodeModel:
         self.draft_steps = []  # set_draft_input(steps=): per draft step its tensors and programs
         self.draft_ranges, self.draft_starts_page = False, None  # set_draft_input(ranges=): the starts page
         self.draft_chain, self.draft_idle = "last", None  # set_draft_input(chain=)
+        # set_draft_input(split=): the draft tail as traces of its own behind the pass's (the fill; the draft steps),
+        # so that a pass runs only as much of it as its blocks want (set_draft_level): _tail_traces {"fill": id,
+        # "steps": id}; _tail_level: what the next pass runs (1: the fill, 2: and the steps); _tail_ran: the last pass's
+        self.tail_split, self._tail_traces, self._tail_level, self._tail_ran = False, None, 2, 2
         # draft_start[r]: the first position of row r's conversation the MTP layer has an entry for (set_draft_starts,
         # or assigned by the caller: the next pass takes it); _starts_page: what the chips' starts page holds
         self.draft_start = [0] * ROWS
@@ -688,7 +692,8 @@ class DecodeModel:
             cos, sin = rope_cos_sin(torch.tensor([0 if p is None else p for p in pos]), self.acfg)
             st.set_rope(*frames.rope_tables(cos, sin))
             st.set_contexts([0 if p is None else p + 1 for p in pos])
-        if self.draft_steps and self.draft_chain == "rows":  # (every live row runs the steps, i positions on)
+        if self.draft_steps and self.draft_chain == "rows" and self._tail_level >= 2:
+            # (every live row runs the steps, i positions on; a pass that does not run them leaves their pages alone)
             self._write_step_rows({r: p for r, p in enumerate(pos) if p is not None}, self._advance)
         self._set_live_rows(active)
         return active
@@ -724,14 +729,14 @@ class DecodeModel:
             keep = list(self.sin.steps)
             self.sin.write(pos, steps=[0] * ROWS)
             self.ein.write_ids(self.feed.force, tokens, forced=True)
-            for step in self.draft_steps:  # (the steps' rows stay where the pass ran them)
+            for step in self.draft_steps if self._tail_ran >= 2 else ():  # (the steps' rows stay where the pass ran them)
                 s = step["sin"]
                 back = [p if p >= EF.IDLE_FROM else p - a for p, a in zip(s.held, s.steps)]
                 s.write([None if p >= EF.IDLE_FROM else p for p in back], steps=[0] * ROWS)
         ttnn.synchronize_device(self.mesh)
         t0 = time.perf_counter()
         for _ in range(replays):
-            ttnn.execute_trace(self.mesh, self._trace_id, cq_id=0, blocking=False)
+            self._replay(self._tail_ran)
         ttnn.synchronize_device(self.mesh)
         ms = 1e3 * (time.perf_counter() - t0) / replays
         if self.feed is not None:
@@ -772,9 +777,17 @@ class DecodeModel:
             wrote = True
         self._rows_mask = mask if wrote else (1 << ROWS) - 1
 
-    def _launch(self, after=None):
-        """IN, the layers' programs, HEAD. after(name): called after each program has ended on every chip (the
-        host may read between programs: an untraced step only)."""
+    def _replay(self, level: int = 2) -> None:
+        """Queue the pass: its trace, and with a split tail the fill's and (level 2) the steps' behind it."""
+        ttnn.execute_trace(self.mesh, self._trace_id, cq_id=0, blocking=False)
+        if self._tail_traces is not None:
+            ttnn.execute_trace(self.mesh, self._tail_traces["fill"], cq_id=0, blocking=False)
+            if level >= 2:
+                ttnn.execute_trace(self.mesh, self._tail_traces["steps"], cq_id=0, blocking=False)
+
+    def _launch(self, after=None, tail=True):
+        """IN, the layers' programs, HEAD, and (tail) the draft tail. after(name): called after each program has
+        ended on every chip (the host may read between programs: an untraced step only)."""
         st, mesh = self.st, self.mesh
         if self.programs is None:
             if self.mtp:  # (the Stack holds one more layer: the verify pass is the backbone's)
@@ -789,7 +802,7 @@ class DecodeModel:
             self._launch_in()
             Stack.launch(self.programs)
             self.head.launch(self.ids_out, self.kept)
-            if self.draft_block is not None:
+            if self.draft_block is not None and tail:
                 self._draft_tail()
             return
         self._launch_in()
@@ -816,22 +829,37 @@ class DecodeModel:
     def _step(self, tokens, positions, after=None):
         active = self._inputs(tokens, positions)
         t0 = time.perf_counter()
+        ran = 2  # (what of the draft tail this pass runs: everything, unless its traces are split)
         if after is not None or not self.traced or self.steps == 0 or is_mock():
+            assert self._tail_level >= 2 or is_mock(), "a pass launched program by program runs the whole tail"
             self._launch(after)  # (the first step compiles every program)
         elif self._trace_id is None:
             # (a capture RECORDS the step's programs and runs none of them: on the board the ids, the logits and the
             # stores were those of the step before after it, log mf_dm_L6_P31_tr; this step is the first replay)
+            split = self.tail_split and self.draft_block is not None
             self._trace_id = ttnn.begin_trace_capture(self.mesh, cq_id=0)
             try:
-                self._launch()
+                self._launch(tail=not split)
             finally:
                 ttnn.end_trace_capture(self.mesh, self._trace_id, cq_id=0)
-            ttnn.execute_trace(self.mesh, self._trace_id, cq_id=0, blocking=False)
+            if split:
+                traces = {}
+                for name, launch in (("fill", self._tail_fill), ("steps", self._tail_steps)):
+                    traces[name] = ttnn.begin_trace_capture(self.mesh, cq_id=0)
+                    try:
+                        launch()
+                    finally:
+                        ttnn.end_trace_capture(self.mesh, traces[name], cq_id=0)
+                self._tail_traces = traces
+            ran = self._tail_level
+            self._replay(ran)
         else:
-            ttnn.execute_trace(self.mesh, self._trace_id, cq_id=0, blocking=False)
+            ran = self._tail_level
+            self._replay(ran)
+        self._tail_ran = ran
         if self.feed is not None:
             self.feed.queued()  # (clears the forced ids behind the pass; the host's copy of the pages advances)
-            if self.draft_block is not None:
+            if self.draft_block is not None and ran >= 2:
                 for step in self.draft_steps:
                     step["sin"].queued()
         self.steps += 1
@@ -903,6 +931,9 @@ class DecodeModel:
         return out
 
     def release_trace(self):
+        for trace in (self._tail_traces or {}).values():
+            ttnn.release_trace(self.mesh, trace)
+        self._tail_traces = None
         if self.draft_trace is not None:
             ttnn.release_trace(self.mesh, self.draft_trace)
             self.draft_trace = None
@@ -918,7 +949,7 @@ class DecodeModel:
     # Its input today comes from the host (draft_pass(x, ..): the block input computed from read_hidden()); its
     # selection is the table the backbone's last full-indexer layer left in the verify pass (every position up to
     # the row's own while the context fits the top-k), or a table the host writes (visible=).
-    def set_draft_input(self, block, steps: int = 0, ranges: bool = True, chain=None) -> None:
+    def set_draft_input(self, block, steps: int = 0, ranges: bool = True, chain=None, split=None) -> None:
         """The draft pass INSIDE the pass (no host between the verify and the draft): ``block`` (fused/mtp
         block_input.py DeviceBlockInput) computes the layer's block input on the device from the HEAD's ids and the
         hidden the HEAD broadcast; behind it the MTP layer's P1 (with the post-mix of that input), P2, MLP and the
@@ -950,7 +981,14 @@ class DecodeModel:
               the cache, nothing for the host to say per pass (the steps' rows are the pass's rows).
           "last": only the rows ``set_step_rows`` names (a block's last row) run the steps, one position further a
               step, appending the layer's entry there and reading up to it (the reference's chain): the chain is
-              the conversation's only when the block was accepted whole."""
+              the conversation's only when the block was accepted whole.
+
+        split (None: HY4_DM_TAIL_SPLIT=1; chain "rows" with steps): the pass's trace ends with the HEAD, and the fill
+        and the draft steps are two traces of their own, queued behind it without the host in between. A pass then
+        runs the steps only when a block wants more than one draft (``set_draft_level``; ``decode_blocks`` sets it
+        from the blocks' ``want``): in the "rows" chain a step writes nothing to the layer's cache, so a pass
+        without them leaves the device exactly as a pass with them, minus the steps' ids. The fill always runs (it
+        appends the layer's entry of the pass's positions)."""
         assert self.mtp and self.steps == 0 and self.programs is None and self.draft_passes == 0
         assert self.mtp_state.sel is None and 0 <= int(steps) <= len(block.step_projs), steps
         self.draft_block = block
@@ -962,8 +1000,17 @@ class DecodeModel:
             self.draft_starts_page = a.page16([0] * ROWS, starts=True)
             self.draft_idle = a.page16([IDLE] * ROWS + [0] * ROWS)  # (a positions page on which no row appends)
         self.draft_steps = [self._new_draft_step() for _ in range(int(steps))]
+        if split is None:
+            split = os.environ.get("HY4_DM_TAIL_SPLIT", "0") == "1"
+        self.tail_split = bool(split) and self.traced and self.draft_chain == "rows" and bool(self.draft_steps)
         if self.draft_steps:
             self._write_step_rows({})
+
+    def set_draft_level(self, level: int = 2) -> None:
+        """split=True: how much of the draft tail the NEXT passes run: 1: the fill (one draft a row), 2: the fill and
+        the draft steps (the default). Without split every pass runs the whole tail and this does nothing."""
+        assert level in (1, 2), level
+        self._tail_level = int(level) if self.tail_split else 2
 
     def _new_draft_step(self) -> dict:
         """A draft step's own tensors: what the MTP layer's P1 and P2 take from the pass's (positions, the RoPE tiles
@@ -1107,9 +1154,17 @@ class DecodeModel:
                 else:
                     with self._as_step(step):  # (the MLP program is the fill's: nothing of it is the step's own)
                         step["programs"] = self._draft_programs(post=True)[:2] + self.draft_programs[2:]
+        self._tail_fill()
+        self._tail_steps()
+
+    def _tail_fill(self):
+        """The fill: the block input from the HEAD's ids, the MTP layer, the draft head (after _draft_tail built the
+        programs: the model's first pass)."""
         self.draft_block.launch(self.ids_out)
         Stack.launch(self.draft_programs)
         self.draft_head.launch(self.draft_ids, None)
+
+    def _tail_steps(self):
         ids = self.draft_ids
         for i, step in enumerate(self.draft_steps):
             self.draft_block.launch_step(i, ids, step=step["sin"])
@@ -1167,10 +1222,12 @@ class DecodeModel:
         self.set_advance(advance)
         if self.draft_steps:
             self.set_step_rows({b.rows[-1]: positions[b.rows[-1]] for b in blocks if int(b.want) > 1}, advance)
+        if self.tail_split:  # (the draft steps only when a block can use more than the fill's draft)
+            self.set_draft_level(2 if any(int(b.want) > 1 for b in blocks) else 1)
         ids = self.step(tokens, positions)
         want = any(b.want for b in blocks)
         drafts = self.read_drafts() if want else None
-        chain = self.read_draft_steps() if want and self._step_rows else []
+        chain = self.read_draft_steps() if want and self._step_rows and self._tail_ran >= 2 else []
         out = []
         for b in blocks:
             a = 0

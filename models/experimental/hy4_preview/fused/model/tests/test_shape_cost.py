@@ -15,11 +15,22 @@ A layout is the widths of its blocks, "+" between them: "1+1" two conversations 
 four rows, "2+2+2" three conversations of two rows; the blocks take the token rows from row 0 on (HY4_SHAPE_SPREAD=1:
 a second sweep with the blocks spread over the 8 rows, to see whether the place of a live row matters); the rows
 behind them idle the way the serving loop leaves them (no token: position idle, context 0, the MLP half's mask).
+Behind the passes of the layouts 1, 2, 4, 2+2 and 8 x 1 the draft tail is also timed alone (traces of their own: the
+whole tail, and the fill without the draft steps): what a pass would save that needs no drafts, or one draft only.
 Conversation c's block runs the positions FEED - 10 .. of its text (committed tokens the feed wrote: the pass
 rewrites those rows with the same values, so a layout's pass does not depend on the layouts before it).
 
-HY4_SHAPE_ROWS (default "": the model as built): the value of DecodeModel.set_shape_rows for the sweep, a second sweep
-after the first (the pass with its fixed stages following the rows in use), on the same build.
+HY4_SHAPE_CONTEXTS ("": the fed form above; "agentx": the eight contexts of AGENTX_SHAPE.md; or eight numbers): the
+conversations are NOT fed: the key store is filled by the host with random keys (a chip's keys: one random block
+rolled by the chip's index), the latent store stays zero, and conversation c is bound at its context. The scan
+then reads the keys of that many positions, the selection is 2,048 positions spread over the context (64 a chip,
+as a real long conversation's; the fed form has 128 on half the chips and none on the others), the row readers read
+zero rows there: the pass's TIME at the real shape, nothing of its values. The conversations in context order:
+median first, the longest (535,958) last, so only layouts with 8 conversations hold it; HY4_SHAPE_MAXPOS
+(786,432: the serving form's) positions a row.
+
+HY4_SHAPE_LIVES ("0"; "0,1": two builds in one job, before and after): the model as it is / with HY4_ATTN_LIVE=1.
+HY4_SHAPE_OUT=<path prefix>: the table as <prefix>_live<0|1>.json.
 
 Lines start with HY4_SHAPE. The last line is a table: layout, live rows, conversations, ms (min of three), the
 expert union of the last MoE layer.
@@ -51,6 +62,9 @@ OUT = os.environ.get("HY4_SHAPE_OUT", "")
 DEFAULT = "1,1+1,1+1+1,1+1+1+1,1+1+1+1+1+1,1+1+1+1+1+1+1+1,2,3,4,2+2,3+3,4+4,2+2+2,2+2+2+2,4+2,4+2+2,4+1+1,2+1,2+1+1,3+1"
 LAYOUTS = [tuple(int(w) for w in s.split("+")) for s in os.environ.get("HY4_SHAPE_LAYOUTS", DEFAULT).split(",") if s]
 REPLAYS = int(os.environ.get("HY4_SHAPE_REPLAYS", "20"))
+# the draft tail alone, measured behind the pass of these layouts (HY4_SHAPE_TAIL=0: not at all)
+TAIL = os.environ.get("HY4_SHAPE_TAIL", "1") == "1"
+TAIL_AT = [(1,), (2,), (4,), (2, 2), (1,) * 8]
 TRACE_REGION = 64 << 20
 galaxy = pytest.mark.parametrize(
     "device_params, mesh_device",
@@ -79,7 +93,7 @@ def rows_of(layout, spread=False):
 
 def build(mesh_device):
     kw = dict(
-        layers=TD.LAYERS, max_positions=16_384, trace=True, mlp_split=TD.SPLIT, check_every=0, tables=True, feed=True
+        layers=TD.LAYERS, max_positions=MAXPOS, trace=True, mlp_split=TD.SPLIT, check_every=0, tables=True, feed=True
     )
     if not DRAFT:
         from models.experimental.hy4_preview.fused.model.decode_model import DecodeModel
@@ -111,8 +125,9 @@ def union_of(model, rows):
     return len({int(v) for r in rows for v in ids[r].tolist()} - {0xFFFF})
 
 
-def one_pass(model, feeds, layout, spread, base):
-    """One pass of the layout through decode_blocks (or step, a model without drafts). Returns the live rows."""
+def one_pass(model, feeds, layout, spread, bases):
+    """One pass of the layout through decode_blocks (or step, a model without drafts): conversation c's block from
+    position bases[c] on. Returns the live rows."""
     blocks_rows = rows_of(layout, spread)
     frames = [model.identity_frames(r) for r in range(ROWS)]  # (an idle row keeps a slot no block uses)
     used = set(range(len(layout)))
@@ -126,9 +141,19 @@ def one_pass(model, feeds, layout, spread, base):
             table[r] = frames[free.pop()]
     model.set_tables(table)
     live = [r for rows in blocks_rows for r in rows]
+    if CONTEXTS and model.draft_block is not None:  # (the MTP layer has entries of the answer so far: 80 positions)
+        starts = [0] * ROWS
+        for c, rows in enumerate(blocks_rows):
+            for r in rows:
+                starts[r] = max(CONTEXTS[c] - 80, 0)
+        model.set_draft_starts(starts)
+    at = lambda c, j: feeds[c][bases[c] % 2048 + j]  # (a token of the conversation's text; any token will do)
     if model.draft_block is not None:
+        # (what a block wants: every draft a pass makes, as the serving loop asks today; with the steps on demand
+        # the drafts a block of this width can use, at least one)
+        want = lambda rows: max(len(rows) - 1, 1) if model.tail_split else model.max_block - 1
         blocks = [
-            Block(rows, feeds[c][base], base, tuple(feeds[c][base + 1 : base + len(rows)]), model.max_block - 1)
+            Block(rows, at(c, 0), bases[c], tuple(at(c, j) for j in range(1, len(rows))), want(rows))
             for c, rows in enumerate(blocks_rows)
         ]
         model.decode_blocks(blocks)
@@ -136,8 +161,8 @@ def one_pass(model, feeds, layout, spread, base):
         tokens, positions = [None] * ROWS, [0] * ROWS
         for c, rows in enumerate(blocks_rows):
             for j, r in enumerate(rows):
-                tokens[r], positions[r] = feeds[c][base + j], base + j
-                model.bind_row(r, base + j)
+                tokens[r], positions[r] = at(c, j), bases[c] + j
+                model.bind_row(r, bases[c] + j)
         advance = [1] * ROWS
         for rows in blocks_rows:
             for r in rows:
@@ -147,18 +172,63 @@ def one_pass(model, feeds, layout, spread, base):
     return live
 
 
+def tail_ms(model):
+    """ms of the draft tail of the LAST pass alone, as traces of their own (20 replays behind one synchronize, three
+    times): (the whole tail: block input, MTP layer, draft head, then the draft steps; the fill alone: without the
+    steps). The steps' pages advance with every replay (their RoPE tiles move on; nothing else reads them): the
+    device-held inputs are marked unknown behind it, so the next pass writes them again."""
+    from models.experimental.hy4_preview.fused.model.program import Stack
+
+    mesh = model.mesh
+
+    def fill():
+        model.draft_block.launch(model.ids_out)
+        Stack.launch(model.draft_programs)
+        model.draft_head.launch(model.draft_ids, None)
+
+    out = []
+    for launch in (model._draft_tail, fill):
+        trace = ttnn.begin_trace_capture(mesh, cq_id=0)
+        launch()
+        ttnn.end_trace_capture(mesh, trace, cq_id=0)
+        times = []
+        for _ in range(3):
+            ttnn.synchronize_device(mesh)
+            t0 = time.perf_counter()
+            for _ in range(REPLAYS):
+                ttnn.execute_trace(mesh, trace, cq_id=0, blocking=False)
+            ttnn.synchronize_device(mesh)
+            times.append(1e3 * (time.perf_counter() - t0) / REPLAYS)
+        ttnn.release_trace(mesh, trace)
+        out.append(round(min(times), 3))
+    model._foreign = True
+    return tuple(out)
+
+
 def sweep(model, feeds, label, spread=False):
-    base = 0 if is_mock() else FEED - 10
+    if CONTEXTS:
+        bases = [c + 2 for c in CONTEXTS]
+    else:
+        bases = [0 if is_mock() else FEED - 10] * ROWS
     out = []
     for layout in LAYOUTS:
-        live = one_pass(model, feeds, layout, spread, base)
+        live = one_pass(model, feeds, layout, spread, bases)
         if is_mock():
             continue
         ms = [model.time_pass(REPLAYS) for _ in range(3)]
         union = union_of(model, live)
+        tail = tail_ms(model) if TAIL and model.draft_block is not None and layout in TAIL_AT else None
         status = model.status()
         assert not status, (layout, status)
+        if tail is not None:
+            logger.info(
+                f"HY4_SHAPE {label} layout {'+'.join(map(str, layout))}: THE DRAFT TAIL alone as a trace: {tail[0]} ms "
+                f"(block input, MTP layer, draft head, {len(model.draft_steps)} draft steps); without the steps "
+                f"{tail[1]} ms; the pass with it {round(min(ms), 3)} ms"
+            )
         row = dict(
+            tail=tail,
+            level=getattr(model, "_tail_ran", 2),
             layout="+".join(str(w) for w in layout),
             rows=len(live),
             convs=len(layout),
@@ -175,37 +245,85 @@ def sweep(model, feeds, label, spread=False):
     return out
 
 
+# the builds of one job, one after the other on the mesh: "0": the model as it is; "1": HY4_ATTN_LIVE=1 (X4 cut to the
+# rows in use, fused/layer_attn AttnLayer(live=True)); "2": that and HY4_DM_TAIL_SPLIT=1 (the draft steps only in a
+# pass with a block of more than two rows: a block then wants its width - 1 drafts, at least one). "0,2": before and
+# after in one sitting.
+LIVES = [v for v in os.environ.get("HY4_SHAPE_LIVES", "0").split(",") if v]
+FORMS = {"0": "as it is", "1": "X4 by the rows in use", "2": "X4 by the rows in use, draft steps on demand"}
+# (median first, the longest last)
+AGENTX = [92682, 115666, 71284, 144011, 45609, 175480, 215110, 535958]
+_ctx = os.environ.get("HY4_SHAPE_CONTEXTS", "")
+CONTEXTS = AGENTX if _ctx == "agentx" else [int(v) for v in _ctx.split(",") if v]
+assert len(CONTEXTS) in (0, ROWS), CONTEXTS
+MAXPOS = int(os.environ.get("HY4_SHAPE_MAXPOS", "786432" if CONTEXTS else "16384"))
+
+
+def random_keys(model, seed=5):
+    """The key store filled with random keys by the host: per chip one random block [stripe rows, 128] (the same
+    for every user and layer: the queries differ), rolled by 131 rows a chip so that no two chips hold the same
+    scores. Returns the seconds it took."""
+    t0 = time.perf_counter()
+    slots, _, rows, dim = (int(v) for v in model.keys.shape)
+    base = torch.randn(1, 1, rows, dim, generator=torch.Generator().manual_seed(seed))
+    shards = []
+    for chip in range(model.mesh.get_num_devices()):
+        keys = torch.roll(base, 131 * chip, dims=2).expand(slots, 1, rows, dim).contiguous()
+        shards.append(ttnn.from_torch(keys, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT))
+    ttnn.copy_host_to_device_tensor(ttnn.from_host_shards(shards, model.mesh.shape), model.keys)
+    ttnn.synchronize_device(model.mesh)
+    return time.perf_counter() - t0
+
+
 @pytest.mark.timeout(0)
 @galaxy
-def test_shape_cost(mesh_device):
+@pytest.mark.parametrize("live", LIVES)
+def test_shape_cost(mesh_device, monkeypatch, live):
+    monkeypatch.setenv("HY4_ATTN_LIVE", "0" if live == "0" else "1")
+    monkeypatch.setenv("HY4_DM_TAIL_SPLIT", "1" if live == "2" else "0")
     text = [int(t) for t in TD.golden_of(3000)["input_ids"]]
     feed = FEED if not is_mock() else 2
     assert len(text) >= feed + 7 * 37 + 1
     feeds = [text[37 * r :] for r in range(ROWS)]
     form = f"draft form, {STEPS} draft steps" if DRAFT else "plain model, no MTP layer"
-    label = f"shape cost [{TD.LAYERS} layers, experts {TD.SPLIT}, {form}, {feed} positions fed, ring + {RING} B]"
-    model = build(mesh_device)
-    t0 = time.perf_counter()
-    for s in range(feed):
-        model.step([feeds[r][s] for r in range(ROWS)], [s] * ROWS)
-    logger.info(
-        f"HY4_SHAPE {label}: fed in {time.perf_counter() - t0:.0f} s; L1 tensors {model.st.l1_bytes()} B a core; "
-        f"status {'-' if is_mock() else (model.status() or 'at rest')}"
+    label = (
+        f"shape cost [{TD.LAYERS} layers, experts {TD.SPLIT}, {form}, "
+        f"{'contexts ' + str(CONTEXTS) if CONTEXTS else str(feed) + ' positions fed'}, ring + {RING} B, "
+        f"{FORMS[live]}]"
     )
+    model = build(mesh_device)
+    assert bool(getattr(model.st.a, "live", False)) == (live != "0")
+    assert bool(getattr(model, "tail_split", False)) == (live == "2" and DRAFT and STEPS > 0)
+    t0 = time.perf_counter()
+    if CONTEXTS:
+        # nothing is fed: random keys, zero rows, every conversation bound at its context; two passes there (the
+        # first compiles, the second is captured)
+        wrote = 0.0 if is_mock() else random_keys(model)
+        if model.draft_block is not None:
+            model.set_draft_starts([max(c - 80, 0) for c in CONTEXTS])  # (the MTP layer: entries of an answer so far)
+        for k in range(2):
+            for r in range(ROWS):
+                model.bind_row(r, CONTEXTS[r] + k)
+            model.step([feeds[r][k] for r in range(ROWS)], [CONTEXTS[r] + k for r in range(ROWS)])
+        logger.info(
+            f"HY4_SHAPE {label}: NOT fed: random keys written in {wrote:.0f} s, the conversations bound at "
+            f"{CONTEXTS} of {model.max_positions} positions; L1 tensors {model.st.l1_bytes()} B a core; status "
+            f"{'-' if is_mock() else (model.status() or 'at rest')}"
+        )
+    else:
+        for s in range(feed):
+            model.step([feeds[r][s] for r in range(ROWS)], [s] * ROWS)
+        logger.info(
+            f"HY4_SHAPE {label}: fed in {time.perf_counter() - t0:.0f} s; L1 tensors {model.st.l1_bytes()} B a core; "
+            f"status {'-' if is_mock() else (model.status() or 'at rest')}"
+        )
     table = sweep(model, feeds, label)
     if SPREAD:
         table += sweep(model, feeds, label, spread=True)
-    shape = os.environ.get("HY4_SHAPE_ROWS", "")
-    if shape and hasattr(model, "set_shape_rows"):
-        model.set_shape_rows(shape)
-        after = sweep(model, feeds, label + f" SHAPE ROWS {shape}")
-        for row in after:
-            row["shape_rows"] = shape
-        table += after
     if is_mock():
         logger.info(f"HY4_SHAPE {label}: built, compiled and stepped {len(LAYOUTS)} layouts on the mock")
         return
     logger.info(f"HY4_SHAPE {label} TABLE " + json.dumps(table))
     if OUT:
-        with open(OUT, "w") as f:
+        with open(f"{OUT}_live{live}.json", "w") as f:
             json.dump(dict(label=label, table=table), f, indent=1)
