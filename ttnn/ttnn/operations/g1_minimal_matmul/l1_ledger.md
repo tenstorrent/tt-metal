@@ -106,3 +106,10 @@ Per regime, for the chosen split (`nb_m`, `nb_n` = blocks per core along m / n; 
 > Implemented: the same (`R1a` / `R1b` / `R1b-bank` / `R1e`, chosen per shape by `split_cost`). The implemented split **is** the cheapest-traffic split.
 > The deferred `R1f` deliberately spends +1× A of DRAM (+5.2 MB on PERF FOCUS 1) to lift occupancy from 88 to 110 cores on compute-bound 16-tile-row shapes. It is deferred because it is a layout on top of R1a's walk, CBs and compute (built in the PERF FOCUS 1 round), and R1a's per-zone channels keep it reachable.
 > The deferred `R1g` moves the same bytes as R1a. It buys write / compute overlap, not bytes.
+
+**Implementation status (g1_minimal_matmul Phase 0).** The descriptor allocates exactly the rows above (`cb_act_tiles`,
+`cb_weight_tiles`, `cb_output_tiles`; `cb_partials` iff `num_k_blocks > 1` or an epilogue pass; `cb_bias_row` iff a
+bias; `cb_act_stage` / `cb_weight_stage` iff the R1a split lines; `cb_xchg` iff the R1b-bank swiglu exchange), every
+page count from the `Blocking` fields. The solve's `_footprint()` prices the output row group at the taller of the
+operand-aware and the area-first subblock height (conservative by at most one row group of `cb_output_tiles`). The
+data-movement budget above is unchanged: no regime's crossings changed in the port.

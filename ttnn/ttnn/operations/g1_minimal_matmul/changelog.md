@@ -1,5 +1,40 @@
-> **Seed.** This file comes from genify_matmul (tt-metal #65149 / #65150), copied and renamed to g1_minimal_matmul as the starting point of this run. It describes the seed, not yet g1_minimal_matmul's API.
+> **Seed.** Everything below the `g1_minimal_matmul Phase 0` entry comes from genify_matmul (tt-metal #65149 / #65150), copied and renamed as the starting point of this run, and describes the seed's measured history.
 # Changelog: g1_minimal_matmul
+
+## g1_minimal_matmul Phase 0 — the stock minimal_matmul API on the seed's interleaved regimes
+- **Date**: 2026-11-27
+- **What was done** (op_design.md, Seed port map):
+  - Op file rewritten for stock `ttnn.experimental.minimal_matmul`'s signature: `input_tensor` (a tensor or
+    `[prefix, suffix]`), `weight_tensor`, `bias_tensor`, `fused_activation`, `config` (never read),
+    `memory_config` (default: A's), `dtype`, `compute_kernel_config` (default HiFi2 / fp32 DEST / approx off),
+    `fuse_swiglu`. Contract `ValueError`s before `validate()`; registry axes exactly feature_spec TARGET's
+    (`dtype`, `weight_dtype`, `layout`, `fp32_dest_acc_en`, `bias`, `activation`, `alignment`, `a_input`,
+    `a_batch`); sharded operands / outputs refused.
+  - Kept the seed's interleaved regimes unchanged in behaviour: R1 (+ operand residency), R1a (fixed staggered
+    injectors + prefetch, split lines, head ramp), R1b, R1b-bank (+ swiglu partner exchange), R1e, the tail write
+    split, the split cost model, the L1 solve, operand-aware subblocks, the raw K-walk, SwiGluMul.
+  - Removed (unreachable under this API): R2 / R2a / R3 / R3a / R4 and their CBs / CT roles / `ds_act.hpp`; batched
+    B (R1d: `grid_b`, `block_batches`, `weight_batch_stride`); `chunks` (`out_chunks.hpp` -> `out_rows.hpp`);
+    addcmul and bias_relu; the parked distributed R1 B multicast.
+  - A = [prefix, suffix]: exactly two segments, `tensor_k_tiles = Σ ceil(K_i / 32)` (each segment tile-padded on
+    its own; `B[-2] == pad32(K_p) + pad32(K_s)`).
+  - Epilogue CT encoding: `has_bias` + activation code (0 none, 3 swiglu); silu / gelu codes reserved.
+- **SUPPORTED**: dtype bf16; weight_dtype bf16 / bfp8 / bfp4; TILE; fp32_dest_acc_en True; bias none;
+  activation none / swiglu; alignment tile_aligned / m_non_aligned; a_input tensor / concat_k; a_batch single /
+  folded. EXCLUSIONS: (fp32, fp32_dest_acc_en False).
+- **Tests**: acceptance 43 passed (`--dev` and production); plan pins 7 passed (R1a both sub-modes, R1b, R1b-bank
+  exchange, R1e one-K-block S1, concat seam inside a K-block, folded M padding); golden 83 passed, 64 skipped
+  (INVALID), 2208 xfailed, 0 XPASS.
+- **Device kernel time** (Blackhole p300c 11×10, one fresh run each; Qwen3.8 prefill call: bf16 A, bfp4 B, LoFi,
+  fp32 DEST): 512×5120×8704 **175.2 µs** (stock 214.4, roofline 107.2; 110 cores);
+  4096×1536×5120 **225.8 µs** (stock 298.8, roofline 151.3); 512×1536×5120 44.6 µs (stock 52.1, 80 cores);
+  2048×5120×8704 425.7 µs (stock 564.5).
+- **Helper bypasses**: unchanged from the seed (op_design.md, Raw-API entries): raw K-walk, SwiGluMul,
+  rx_split ack/wait.
+- **Deferred** (op_design.md): R1f two-zone split (PERF FOCUS 1), R1g B-resident streamed-output walk (PERF FOCUS
+  2), R1c split-K; silu / gelu / bias + activation epilogues; bfp8 / bfp4 / fp32 A; 16-bit DEST; K / N
+  non-aligned.
+
 
 ## Phase 0 — Core Implementation
 - **Date**: 2026-11-17
