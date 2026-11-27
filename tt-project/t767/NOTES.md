@@ -239,15 +239,33 @@ which is limited by L1 at 10 s (12-13 resident slots of 69.6 KB + 4 K/V pages of
 Stopped my chain `chain767g` and killed my job 705 (the HiFi 10 s profile). No job of mine is on blx04.
 `ttp lock --probe blx04` exits 75 at 22:50 PST. No device step until it passes.
 
-## Next step (after `ttp lock --probe blx04` passes)
-Branch is at base ce7d111b5cdd with no code commit. One kernel-only snapshot per lever (`snap767.sh`), A/B on
-`sparse:sol:s5l24,sparse:rand0.2,sparse:rand0.1` at `9600:73419` through `chain767.sh`, in this order:
-1. balance pre-pass: `improve` rounds 8 -> 2 and 0 (`kImproveRounds`, device side only). READY: snapshots `imp2`,
-   `imp0` and plan `ab1.plan` (base, imp2, imp0; 3 jobs) exist. Launch:
-   `ttp detach chain767h --idle-ok "waits on the blx04 broker" -- env CHAIN_SUBMIT_WAIT=45 CHAIN_SUBMIT_TRIES=300 bash /home/smarton/fasth3/tt-metal/tt-project/t767/chain767.sh /home/smarton/fasth3/tt-metal/tt-project/t767/ab1.plan`
-   then read `/home/smarton/fasth3/data/t767/out_{base,imp2,imp0}_ab1/results.jsonl` (done marker `t767/ab1.done`);
-2. member tables built before the end-of-step PACK_DONE wait (`sparse_ring_streaming.hpp` 1330-1412);
-3. producer: issue the DRAM read of the next piece before the credit wait and multicast (reader 896-949).
-Keep what pays, then the 6 s point, HiFi, nightly sparse tests, and a draft PR to main only if the sum is at
-least 25% at d 0.2 on the 10 s shape; otherwise hand back the numbers. No-sink masks once #772 has them.
-The wider-step redesign is a separate plan item, not part of this A/B.
+## Run 2982 (23:00-23:20 PST): A/B of the balance pre-pass, levers decided
+- User msg #1021 (23:04 PST): "keep work efficient (no idle loops, no re-runs of finished measurements)". So the A/B has
+  no base arm: base rows are profile 2's (`out_base_r9600/results.jsonl`: Sol s5l24 11.70, rand0.2 10.34, rand0.1 8.21,
+  s5l0 12.14, s1l24 11.96, Sol at k_chunk 512 11.27). `chain767h` (ab1, with a base arm) was stopped before it
+  submitted anything; `ab1.*` is unused.
+- Running: `chain767i` on `t767/ab2.plan` (2 jobs: `imp2` = `kImproveRounds` 2, `imp0` = 0; 10 s point; imp0 also runs
+  Sol at k_chunk 512, s5l0, s1l24). Results: `/home/smarton/fasth3/data/t767/out_imp2_ab2/results.jsonl`,
+  `out_imp0_ab2/results.jsonl`; log `t767/ab2.log`; done marker `t767/ab2.done`; detach rc
+  `tt-project/state/runs/2982/chain767i.rc`. At 23:08 PST it waits: the broker refuses a submit while another FastH3
+  job is running or queued.
+- Not implemented, by decision: member tables built before the end-of-step wait (the PACK_DONE waits are Tensix-side
+  stalls, so the table builds may already overlap them; it needs a second set of member tables on a 4 KB stack);
+  pipelined producer (changes the reserve / fetch / multicast order for a modeled 2.5%). Neither can reach 25%.
+- One pass at 10 s stays ruled out: a slot holds Q (8 tiles), the output accumulator (8 tiles) and its max / sum /
+  alpha state, 69.6 KB in all (`lay_out_cbs`, factory 1083-1125); 20 slots do not fit beside the K/V pages.
+
+### Where a member-step's fixed cost sits (from profile 4, rand0.2 against rand0.1, rough: member-step counts estimated)
+Two-case fit per stage, us per member-step / us per kept pair: S1 0.6 / 0.11; S2 + rescale test 0.5 / 0; S5 + S6
+0.7 / 0.24; S6b 0.2 / 0. So S2 and S6b are pure per-member cost, and S1 is mostly per-member. The rescale test
+(S2b, streaming.hpp 690-748) is once per group: two pack round trips (PACK_DONE at 721-723 and 735-742) and a
+`read_tile_value`; this is the 2.4 us per step. A cut here must keep the lazy threshold, or the output changes.
+
+## Next step
+1. Read the A/B (above). A rounds value that pays on Sol with no loss on random masks is a one-line change
+   (`sparse_ring_balance_plan.hpp` 259). It cannot reach the 25% minimum alone (bound 0.7 ms of 11.7), so no draft PR
+   to main from it: hand it to the ltx-rt landing follow-up with the numbers.
+2. The step left for the 25% minimum and the 1.55x line: cut the per-member fixed cost of the step (S1 0.6, S2 0.5,
+   S5/S6 0.7, S6b 0.2 us per member-step) or carry more kept pairs per member-step (wider steps cost L1: 8 K/V pages
+   = about 4 slots = a third pass at 10 s), then its A/B at the 10 s and 6 s points, HiFi, the nightly sparse tests.
+3. Not done: the HiFi 10 s stage profile (job 705 was killed for update 8); no-sink masks (#772); #768.

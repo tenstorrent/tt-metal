@@ -1,0 +1,2 @@
+i2 imp2 9600:73419 sparse:sol:s5l24,sparse:rand0.2,sparse:rand0.1 ab2
+i0 imp0 9600:73419 sparse:sol:s5l24,sparse:rand0.2,sparse:rand0.1,sparse@512:sol:s5l24,sparse:sol:s5l0,sparse:sol:s1l24 ab2
