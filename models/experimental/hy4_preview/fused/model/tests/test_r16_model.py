@@ -404,6 +404,20 @@ def test_blocks():
         text = texts()
         prompts = [text[c][:n_prompt] for c in range(groups)]
         model.set_tables([model.identity_frames(width * (r // width)) for r in range(rows)])
+        # HY4_R16_PROBE: the first passes program by program (a first board run): a synchronize behind IN, every
+        # layer program, HEAD and the whole draft tail
+        probe, probed, plain_step = int(os.environ.get("HY4_R16_PROBE", "0")), [0], model.step
+
+        def step(tokens, positions, want_logits=False):
+            if probed[0] >= probe:
+                return plain_step(tokens, positions, want_logits=want_logits)
+            n = probed[0]
+            probed[0] += 1
+            return model._step(
+                tokens, positions, after=lambda name: logger.info(f"HY4_R16 {label}: pass {n}: {name} ended on every chip")
+            )
+
+        model.step = step
 
         def run(w):
             """Greedy generation with blocks of up to ``w`` rows. -> (tokens a conversation, passes, the accepted
