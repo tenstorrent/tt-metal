@@ -479,9 +479,9 @@ def _claim_dry_pass(config):
     """One dry pass and one build stage per run.
 
     Under pytest-xdist every worker collects every test, and the workers share the kernel cache. The first worker to
-    take a lock file in the cache, named after the run, runs the dry pass and the build stage for all tests. The
-    others wait at the lock, find it marked done and go straight to the real pass: their tests find the kernels on
-    disk, as a second run with a full cache does.
+    take a lock file in the run's temporary directory runs the dry pass and the build stage for all tests. The others
+    wait at the lock, find it marked done and go straight to the real pass: their tests find the kernels on disk, as
+    a second run with a full cache does.
 
     Returns a function to call with whether the dry pass and the builds were completed, or None when this worker has
     nothing to do: another worker did it, or that worker did not finish (it died, which frees the lock unmarked, or
@@ -494,16 +494,26 @@ def _claim_dry_pass(config):
     import fcntl
     import threading
 
-    os.makedirs(_cache_root(), exist_ok=True)
-    path = os.path.join(_cache_root(), f"precompile-{worker.get('testrunuid', 'run')}.lock")
+    # The directory all workers of one run share: each worker's base temporary directory is a child of it.
+    try:
+        shared = str(config._tmp_path_factory.getbasetemp().parent)
+    except Exception:
+        shared = _cache_root()
+        os.makedirs(shared, exist_ok=True)
+    path = os.path.join(shared, f"precompile-{worker.get('testrunuid', 'run')}.lock")
     lock = open(path, "a+")
     waited = time.monotonic()
+    # A sign of life is a change of the file's modification time between two looks of this worker; the time itself
+    # is not compared with this machine's clock.
+    seen, seen_at = os.path.getmtime(path), time.monotonic()
     while True:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             break
         except OSError:
-            if time.time() - os.path.getmtime(path) > _XDIST_STALE_SECONDS:
+            if os.path.getmtime(path) != seen:
+                seen, seen_at = os.path.getmtime(path), time.monotonic()
+            if time.monotonic() - seen_at > _XDIST_STALE_SECONDS:
                 lock.close()
                 _say(
                     f"\nPRECOMPILE: off for this worker. The pytest-xdist worker that runs the dry pass has shown no "
@@ -552,10 +562,47 @@ def _claim_dry_pass(config):
     return release
 
 
+def _back_to_chip_access(ttnn):
+    """Ask for normal devices again, at the end of the dry pass. Metal then tears the dry pass's device context down,
+    and chip reads and writes work again from here.
+
+    Metal refuses while a device opened without chip access is still open. The dry pass closes its devices with its
+    fixtures, so such a device is one that a test keeps alive: in a module global, a cache, the frame of a body that
+    failed. A full garbage collection closes what nothing reaches any more, and devices that are still reachable are
+    closed here. If Metal still refuses, the session ends with that message: its tests would be handed devices that
+    reach no chip."""
+    try:
+        return ttnn._ttnn.device.RequestChipAccess(live=True)
+    except RuntimeError:
+        pass
+    gc.collect()
+    left_open = [candidate for candidate in gc.get_objects() if type(candidate) is ttnn.MeshDevice]
+    for device in left_open:
+        try:
+            ttnn.close_mesh_device(device)
+        except Exception:
+            pass
+    try:
+        ttnn._ttnn.device.RequestChipAccess(live=True)
+    except RuntimeError as error:
+        pytest.exit(
+            "PRECOMPILE: a device opened in the dry pass is still open and could not be closed. The real pass cannot "
+            "start: Metal would give its tests devices that reach no chip. Close the device in the test or fixture "
+            f"that keeps it, or run with --no-precompile. Metal: {str(error).splitlines()[0]}",
+            returncode=pytest.ExitCode.INTERNAL_ERROR,
+        )
+    _say(
+        f"\nPRECOMPILE: a device of the dry pass was still open after its last test and was closed here "
+        f"({len(left_open)} still reachable, the rest by a garbage collection).",
+        flush=True,
+    )
+
+
 def _before_real_pass(ttnn):
-    """Called once between the passes: the dry pass has closed its devices, and with the build barrier every queued
-    build has been joined. Next, pytest sets up the first real test. The place for what has to be done to the board
-    before real opens, and nowhere else. Empty."""
+    """Called once between the passes: the dry pass has closed its devices, Metal has torn their context down (chip
+    reads and writes work again), and with the build barrier every queued build has been joined. Next, pytest sets
+    up the first real test. The place for what has to be done to the board before real opens, and nowhere else.
+    Empty."""
 
 
 @pytest.hookimpl(tryfirst=True)
@@ -625,8 +672,8 @@ def _dry_pass_and_build_stage(session, why):
         _restore(replaced)
         if unmark_read_backs and unmark_read_backs():
             _say("\nPRECOMPILE: marked data outlived the dry pass and was turned back into plain tensors", flush=True)
-        # Last, because it is fatal while a device of the dry pass is still open.
-        ttnn._ttnn.device.RequestChipAccess(live=True)
+        # Last, because it can end the session: see there.
+        _back_to_chip_access(ttnn)
     random.setstate(rng[0])
     numpy.random.set_state(rng[1])
     torch.set_rng_state(rng[2])

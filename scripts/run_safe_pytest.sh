@@ -86,7 +86,7 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         --precompile | --no-precompile)
-            # Up-front precompile (tests/plugins/precompile.py) decides by itself; these force it on or off.
+            # Up-front precompile (tests/plugins/precompile.py): on, or off also when PRECOMPILE is set.
             [[ "$1" == --precompile ]] && export PRECOMPILE=on || export PRECOMPILE=off
             shift
             ;;
@@ -263,7 +263,9 @@ fi
 if [[ "$FAIL_FAST" == true ]]; then
     PYTEST_CMD+=(-x)
 fi
-if [[ "$SIM_MODE" == false && "$PROFILE_MODE" == false && "${PRECOMPILE:-auto}" != off ]]; then
+# Up-front precompile is loaded only when it was asked for (--precompile, or PRECOMPILE set and not off): a run that
+# does not ask pays nothing for it.
+if [[ "$PROFILE_MODE" == false && -n "${PRECOMPILE:-}" && "${PRECOMPILE}" != off ]]; then
     PYTEST_CMD+=(-p tests.plugins.precompile)
 fi
 PYTEST_CMD+=("${TEST_PATH}" "$@")
