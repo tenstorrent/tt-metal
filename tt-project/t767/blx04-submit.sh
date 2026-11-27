@@ -13,6 +13,14 @@ WD=$(get WORKDIR); ENV=$(get ENV); TO=$(get TIMEOUT); CMD=$(get CMD); NEEDS=$(ge
 [ "${TTP_NO_DEVICE:-0}" != 1 ] || { echo "TTP_NO_DEVICE=1: this task holds no device"; exit 75; }
 $R/bin/fasth3-box-health blx04
 ttp occupancy blx04 --step test >/dev/null || { echo "blx04 held by a live stream"; exit 75; }
+# #764's chain goes first (coordinator, 2026-11-26): hold while its newest cell is pending or refused, at most 12 min
+for i in $(seq 72); do
+  hold=0
+  for f in $P/t764/chain764*.state; do
+    case "$(tail -1 "$f" 2>/dev/null | cut -f2)" in pending|refused) hold=1;; esac
+  done
+  [ $hold = 1 ] || break; sleep 10
+done
 if tt-device-mcp status 2>&1 | sed -n '/^RUNNING/,/^RECENT/p' | grep -q 'fasth3/'; then
   echo "a FastH3 job is already running or queued on blx04"; exit 75
 fi
