@@ -34,7 +34,7 @@ void WriteToDeviceSharded(
     Buffer& buffer, ttsl::Span<const uint8_t> host_buffer, const CoreRangeSet* logical_core_filter) {
     // A dry run sends nothing to the device (experimental/dry_run.hpp). The interleaved path asks the graph tracker's
     // hook, which says the same.
-    if (experimental::dry_run::active(buffer.device())) {
+    if (internal::dry_run::active(buffer.device())) {
         return;
     }
     TT_FATAL(
@@ -312,7 +312,7 @@ void ReadFromDeviceSharded(Buffer& buffer, uint8_t* host_buffer) {
 void ReadFromDevice(Buffer& buffer, uint8_t* host_buffer) {
     ZoneScoped;
     // A dry run reads nothing from the device; the destination is left unfilled (experimental/dry_run.hpp).
-    if (experimental::dry_run::active(buffer.device())) {
+    if (internal::dry_run::active(buffer.device())) {
         return;
     }
     if (buffer.buffer_layout() == TensorMemoryLayout::INTERLEAVED) {

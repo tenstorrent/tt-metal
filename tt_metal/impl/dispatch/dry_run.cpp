@@ -19,31 +19,28 @@
 #include "jit_build/build.hpp"
 #include "llrt/tt_cluster.hpp"
 
-namespace tt::tt_metal::experimental::dry_run {
-
+namespace tt::tt_metal {
 namespace {
 // Process-wide, so work started from any thread sees it.
-std::atomic<int> depth{0};
+std::atomic<int> dry_run_depth{0};
 // Device opens and closes in progress on any thread; a dry run is off for the process while one is.
-std::atomic<int> suspended{0};
+std::atomic<int> dry_run_suspended{0};
 }  // namespace
+}  // namespace tt::tt_metal
 
-void begin() { depth.fetch_add(1, std::memory_order_acq_rel); }
+namespace tt::tt_metal::experimental::dry_run {
+
+void begin() { dry_run_depth.fetch_add(1, std::memory_order_acq_rel); }
 
 void end() {
-    int current = depth.load(std::memory_order_acquire);
-    while (current > 0 && !depth.compare_exchange_weak(current, current - 1, std::memory_order_acq_rel)) {
+    int current = dry_run_depth.load(std::memory_order_acquire);
+    while (current > 0 && !dry_run_depth.compare_exchange_weak(current, current - 1, std::memory_order_acq_rel)) {
     }
 }
 
-bool active() { return depth.load(std::memory_order_acquire) > 0 && suspended.load(std::memory_order_acquire) == 0; }
-
-bool active(const MetalContext& context) { return active() || context.chip_access() == ChipAccess::None; }
-bool active(const IDevice* device) { return active(MetalContext::instance(extract_context_id(device))); }
-bool active(const distributed::MeshDevice* mesh_device) { return active(mesh_device->impl().metal_context()); }
-
-Suspended::Suspended() { suspended.fetch_add(1, std::memory_order_acq_rel); }
-Suspended::~Suspended() { suspended.fetch_sub(1, std::memory_order_acq_rel); }
+bool active() {
+    return dry_run_depth.load(std::memory_order_acquire) > 0 && dry_run_suspended.load(std::memory_order_acquire) == 0;
+}
 
 size_t finish_queued_builds(bool drop_queued) { return wait_for_ahead_builds(drop_queued); }
 
@@ -51,7 +48,15 @@ size_t finish_queued_builds(bool drop_queued) { return wait_for_ahead_builds(dro
 
 namespace tt::tt_metal::internal::dry_run {
 
-bool active(const distributed::MeshDevice& mesh_device) { return experimental::dry_run::active(&mesh_device); }
+bool active(const MetalContext& context) {
+    return experimental::dry_run::active() || context.chip_access() == ChipAccess::None;
+}
+bool active(const IDevice* device) { return active(MetalContext::instance(extract_context_id(device))); }
+bool active(const distributed::MeshDevice* mesh_device) { return active(mesh_device->impl().metal_context()); }
+bool active(const distributed::MeshDevice& mesh_device) { return active(&mesh_device); }
+
+Suspended::Suspended() { dry_run_suspended.fetch_add(1, std::memory_order_acq_rel); }
+Suspended::~Suspended() { dry_run_suspended.fetch_sub(1, std::memory_order_acq_rel); }
 
 void hold_queued_builds(bool hold) { hold_ahead_builds(hold); }
 

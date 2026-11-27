@@ -483,6 +483,8 @@ std::optional<CachedProgramFactory> create_mesh_workload_or_queue_kernel_builds(
                 tensor_coords.merge(ttnn::MeshCoordinateRange(coord, coord));
             }
         }
+        // The member name queue_kernel_builds is reserved for the spec adapters of
+        // mesh_device_operation_adapter.hpp: a workload factory that defines it is taken to build from ProgramSpecs.
         if constexpr (requires { &WorkloadFactory::queue_kernel_builds; }) {
             if (may_queue_kernel_builds && tt::tt_metal::internal::dry_run::active(*mesh_device)) {
                 WorkloadFactory::queue_kernel_builds(

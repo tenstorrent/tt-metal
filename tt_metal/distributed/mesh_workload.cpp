@@ -1218,7 +1218,7 @@ void prepare(distributed::MeshDevice& mesh_device, distributed::MeshWorkload& wo
     // check would leave the caller unable to fix the workload and retry.
     TT_FATAL(!workload.get_programs().empty(), "Cannot prepare a MeshWorkload that has no programs");
     // A dry run queues the workload's kernel builds and prepares nothing (experimental/dry_run.hpp).
-    if (experimental::dry_run::active(&mesh_device)) {
+    if (internal::dry_run::active(&mesh_device)) {
         workload.impl().queue_builds(&mesh_device);
         return;
     }

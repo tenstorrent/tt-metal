@@ -13,7 +13,8 @@ namespace tt::tt_metal::experimental::dry_run {
 /**
  * Start a dry run. Until the matching end(), on any thread, command queues send no work to a device: programs are not
  * launched, and buffer writes and reads, events, finishes and trace replays return without touching it. A read
- * leaves its destination unfilled. Opening and closing devices works as usual.
+ * leaves its destination unfilled. Opening and closing devices works as usual: while a device is being opened or
+ * closed, on any thread, the dry run is off for the whole process, so work another thread enqueues meanwhile is sent.
  *
  * A program that would have been launched has its kernel builds queued instead. They run in the background in the
  * order they were queued, outlive the device, and fill the kernel cache. Work that follows the dry run does not have

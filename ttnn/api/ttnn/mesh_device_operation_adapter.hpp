@@ -1419,7 +1419,9 @@ public:
         }
 
         // In place of create_mesh_workload while work for the device is not sent: the builds of the kernels the
-        // factory's spec lowers to are queued and no workload is constructed (internal/dry_run.hpp).
+        // factory's spec lowers to are queued and no workload is constructed (internal/dry_run.hpp). Of
+        // create_mesh_workload's steps make_shared_variables is not made: a binding to a GlobalSemaphore that is not
+        // the caller's is rejected, and bindings are resolved, when the workload is created for real.
         static void queue_kernel_builds(
             const operation_attributes_t& attrs,
             const ttnn::MeshCoordinateRangeSet& tensor_coords,

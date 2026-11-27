@@ -409,7 +409,7 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
     ZoneScopedN("EnqueueProgram");
     auto lock = lock_api_function_();
     // A dry run sends no work to the device (experimental/dry_run.hpp).
-    if (experimental::dry_run::active(mesh_device_)) {
+    if (internal::dry_run::active(mesh_device_)) {
         return;
     }
     in_use_ = true;
@@ -664,7 +664,7 @@ void FDMeshCommandQueue::enqueue_write_shard_to_core(
 
     auto lock = lock_api_function_();
     // A dry run sends no work to the device (experimental/dry_run.hpp).
-    if (experimental::dry_run::active(mesh_device_)) {
+    if (internal::dry_run::active(mesh_device_)) {
         return;
     }
     if (!mesh_device_->impl().is_local(address.device_coord)) {
@@ -712,7 +712,7 @@ void FDMeshCommandQueue::enqueue_write_dram_core_counter(
     // the MeshDevice api lock across this write and the sequence it is part of, and that lock is
     // non-recursive, so re-locking would self-deadlock. See the declaration's contract.
 
-    if (experimental::dry_run::active(mesh_device_) || this->get_target_device_type() == tt::TargetDevice::Mock ||
+    if (internal::dry_run::active(mesh_device_) || this->get_target_device_type() == tt::TargetDevice::Mock ||
         this->get_target_device_type() == tt::TargetDevice::Emule) {
         return;
     }
@@ -756,7 +756,7 @@ void FDMeshCommandQueue::enqueue_read_shard_from_core(
     TTZoneScopedD(DISPATCH);
     auto lock = lock_api_function_();
 
-    if (experimental::dry_run::active(mesh_device_) || this->get_target_device_type() == tt::TargetDevice::Mock ||
+    if (internal::dry_run::active(mesh_device_) || this->get_target_device_type() == tt::TargetDevice::Mock ||
         this->get_target_device_type() == tt::TargetDevice::Emule) {
         return;
     }
@@ -855,7 +855,7 @@ void FDMeshCommandQueue::throw_if_reader_failed() {
 void FDMeshCommandQueue::finish_nolock(ttsl::Span<const SubDeviceId> sub_device_ids) {
     ZoneScopedN("FDMeshCommandQueue::finish_nolock");
 
-    if (experimental::dry_run::active(mesh_device_) || this->get_target_device_type() == tt::TargetDevice::Mock ||
+    if (internal::dry_run::active(mesh_device_) || this->get_target_device_type() == tt::TargetDevice::Mock ||
         this->get_target_device_type() == tt::TargetDevice::Emule) {
         return;
     }
@@ -1081,7 +1081,7 @@ MeshEvent FDMeshCommandQueue::enqueue_record_event_helper(
     bool notify_host,
     const std::optional<MeshCoordinateRange>& device_range,
     ThreadPool::AfterFanOut after) {
-    if (experimental::dry_run::active(mesh_device_) || this->get_target_device_type() == tt::TargetDevice::Mock ||
+    if (internal::dry_run::active(mesh_device_) || this->get_target_device_type() == tt::TargetDevice::Mock ||
         this->get_target_device_type() == tt::TargetDevice::Emule) {
         // Return a dummy event for mock devices
         return MeshEvent(0, *this, device_range.value_or(MeshCoordinateRange(mesh_device_->shape())));
@@ -1164,7 +1164,7 @@ MeshEvent FDMeshCommandQueue::enqueue_record_event_to_host(
 void FDMeshCommandQueue::enqueue_wait_for_event(const MeshEvent& sync_event) {
     auto lock = lock_api_function_();
     // A dry run sends no work to the device (experimental/dry_run.hpp).
-    if (experimental::dry_run::active(mesh_device_)) {
+    if (internal::dry_run::active(mesh_device_)) {
         return;
     }
     in_use_ = true;
@@ -1681,7 +1681,7 @@ void FDMeshCommandQueue::write_go_signal_sequences_to_unused_sub_grids(
 void FDMeshCommandQueue::enqueue_trace(const MeshTraceId& trace_id, bool blocking) {
     auto lock = lock_api_function_();
     // A dry run sends no work to the device (experimental/dry_run.hpp).
-    if (experimental::dry_run::active(mesh_device_)) {
+    if (internal::dry_run::active(mesh_device_)) {
         return;
     }
     TT_FATAL(!trace_id_.has_value(), "Trace replay is not supported during trace capture.");
@@ -1702,7 +1702,7 @@ void FDMeshCommandQueue::enqueue_command_list(
     const std::function<void()>& before_submit) {
     auto lock = lock_api_function_();
     // A dry run sends no work to the device (experimental/dry_run.hpp).
-    if (experimental::dry_run::active(mesh_device_)) {
+    if (internal::dry_run::active(mesh_device_)) {
         return;
     }
     TT_FATAL(!trace_id_.has_value(), "Command-list replay is not supported during trace capture.");
@@ -1724,7 +1724,7 @@ void FDMeshCommandQueue::enqueue_command_list_patch(
     TTZoneScopedD(DISPATCH);
     auto lock = lock_api_function_();
     TT_FATAL(!trace_id_.has_value(), "Command-list patches are not supported during trace capture.");
-    if (experimental::dry_run::active(mesh_device_) || this->get_target_device_type() == tt::TargetDevice::Mock ||
+    if (internal::dry_run::active(mesh_device_) || this->get_target_device_type() == tt::TargetDevice::Mock ||
         this->get_target_device_type() == tt::TargetDevice::Emule) {
         return;
     }

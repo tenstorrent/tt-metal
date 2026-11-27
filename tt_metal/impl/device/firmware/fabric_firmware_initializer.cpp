@@ -593,7 +593,7 @@ std::unique_ptr<Program> FabricFirmwareInitializer::compile_fabric(
         return std::move(build->program);
     }
     auto fabric_program = tt::tt_fabric::compile_fabric_program(descriptor_->env_impl(), dev, std::move(*build));
-    if (!experimental::dry_run::active(descriptor_->metal_context())) {
+    if (!internal::dry_run::active(descriptor_->metal_context())) {
         fabric_program->impl().finalize_offsets(dev);
     }
     return fabric_program;

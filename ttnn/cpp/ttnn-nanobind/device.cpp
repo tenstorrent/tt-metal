@@ -465,18 +465,20 @@ void device_module(nb::module_& m_device) {
         "RequestChipAccess",
         &tt::tt_metal::internal::dry_run::request_chip_access,
         nb::arg("live"),
-        "Ask that devices are opened without chip access (live=False) from the next initialization of the default "
-        "Metal context on: host state only, nothing reset, loaded or launched, no work sent. live=True asks for normal "
-        "devices again. An open that needs the chip (watcher, profiler, dprint) stays normal.");
+        "Internal, for tests/plugins/precompile.py; not a user API. Ask that devices are opened without chip access "
+        "(live=False) from the next initialization of the default Metal context on: host state only, nothing reset, "
+        "loaded or launched, no work sent. live=True asks for normal devices again. An open that needs the chip (a "
+        "mock or emulated cluster, the watcher, a profiler, dprint) stays normal.");
     m_device.def(
         "ChipAccessFallbacks",
         &tt::tt_metal::internal::dry_run::chip_access_fallbacks,
-        "{reason: count} of the opens that asked for no chip access (RequestChipAccess(live=False)) and were opened "
-        "normally because they need the chip.");
+        "Internal, for tests/plugins/precompile.py; not a user API. {reason: count} of the opens that asked for no "
+        "chip access (RequestChipAccess(live=False)) and were opened normally because they need the chip.");
     m_device.def(
         "BlockedChipAccesses",
         &tt::tt_metal::internal::dry_run::blocked_chip_accesses,
-        "How many chip reads and writes were attempted, and blocked, on devices opened without chip access.");
+        "Internal, for tests/plugins/precompile.py; not a user API. How many chip reads and writes were attempted, "
+        "and blocked, on devices opened without chip access.");
     m_device.def(
         "FinishQueuedBuilds",
         [](bool drop_queued) {
@@ -489,7 +491,8 @@ void device_module(nb::module_& m_device) {
     m_device.def(
         "QueuedBuildsBuilt",
         &tt::tt_metal::internal::dry_run::queued_builds_built,
-        "How many kernels the builds queued by dry runs have built in this process so far. Does not wait.");
+        "Internal, for tests/plugins/precompile.py; not a user API. How many kernels the builds queued by dry runs "
+        "have built in this process so far. Does not wait.");
 
     m_device.def("ClearKernelCache", &tt::tt_metal::experimental::ClearKernelCache, R"doc(
         Clear the in-memory kernel compilation hash lookup cache.

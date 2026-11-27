@@ -219,7 +219,7 @@ void EnqueueMeshWorkload(
         return;
     }
     // A dry run launches nothing, as there: the workload's kernel builds are queued (experimental/dry_run.hpp).
-    if (dry_run::active(&device)) {
+    if (internal::dry_run::active(&device)) {
         workload.impl().queue_builds(&device);
         return;
     }

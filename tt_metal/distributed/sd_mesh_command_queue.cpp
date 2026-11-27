@@ -514,7 +514,7 @@ void SDMeshCommandQueue::enqueue_write_dram_core_counter(
     uint32_t value,
     bool /*blocking*/,
     ttsl::Span<const SubDeviceId> sub_device_ids) {
-    if (experimental::dry_run::active(mesh_device_) || this->get_target_device_type() == tt::TargetDevice::Mock) {
+    if (internal::dry_run::active(mesh_device_) || this->get_target_device_type() == tt::TargetDevice::Mock) {
         return;
     }
     // No lock_api_function_() here: the caller (TensorPrefetcherManager) already holds
@@ -544,7 +544,7 @@ void SDMeshCommandQueue::finish(ttsl::Span<const SubDeviceId>) {
         return;
     }
     // A dry run launched nothing, so there is nothing to wait for (experimental/dry_run.hpp).
-    if (experimental::dry_run::active(mesh_device_)) {
+    if (internal::dry_run::active(mesh_device_)) {
         return;
     }
     auto lock = lock_api_function_();

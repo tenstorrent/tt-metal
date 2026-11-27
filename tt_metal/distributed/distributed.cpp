@@ -35,7 +35,7 @@ void EnqueueMeshWorkload(MeshCommandQueue& mesh_cq, MeshWorkload& mesh_workload,
         return;
     }
     // A dry run queues the workload's kernel builds and launches nothing (experimental/dry_run.hpp).
-    if (experimental::dry_run::active(mesh_cq.device())) {
+    if (internal::dry_run::active(mesh_cq.device())) {
         mesh_workload.impl().queue_builds(mesh_cq.device());
         return;
     }
@@ -154,7 +154,7 @@ void EnqueueMeshWorkload(MeshCommandQueue& mesh_cq, MeshWorkload& mesh_workload,
 
 void EventSynchronize(const MeshEvent& event) {
     // A dry run records no events, so there is nothing to wait for (experimental/dry_run.hpp).
-    if (experimental::dry_run::active(event.device())) {
+    if (internal::dry_run::active(event.device())) {
         return;
     }
     if (!event.device()->impl().metal_env().get_rtoptions().get_fast_dispatch()) {
@@ -182,7 +182,7 @@ void EventSynchronize(const MeshEvent& event) {
 }
 
 bool EventQuery(const MeshEvent& event) {
-    if (experimental::dry_run::active(event.device())) {
+    if (internal::dry_run::active(event.device())) {
         return true;
     }
     if (!event.device()->impl().metal_env().get_rtoptions().get_fast_dispatch()) {
