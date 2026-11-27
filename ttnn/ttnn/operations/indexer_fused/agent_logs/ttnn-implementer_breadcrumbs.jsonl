@@ -17,3 +17,4 @@
 {"event":"test_run","test":"test_indexer_fused.py -k ring","status":"pass","note":"WQB_READ_AHEAD=2","ts":"2026-11-27T19:21:17+00:00"}
 {"event":"test_run","test":"perf_measure.py","status":"pass","note":"kb_q4 + bank_stride 33.03/35.63 (kb4 contiguous 36.27/38.81)","ts":"2026-11-27T19:30:41+00:00"}
 {"event":"test_run","test":"test_indexer_fused.py","status":"pass","note":"36/36 kb_q4+bank_stride","ts":"2026-11-27T19:38:44+00:00"}
+{"event":"test_run","test":"golden test_golden.py -k nope or loose or (rope_hadamard and 2560)","status":"pass","note":"131/131","ts":"2026-11-27T19:49:41+00:00"}

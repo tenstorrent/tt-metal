@@ -153,7 +153,7 @@ their Q stream 3-4 us slower than 2/3, so 2/3 wait for 0/1's k STARTs every call
 the FIN LayerNorm (3.3 us for one row; a 5-phase SFPU fusion measured 5.9 us, so it needs an FPU-side broadcast fusion).
 Not done here: both are outside this refinement's exchange scope, and neither can show until Q stops binding.
 
-### [ ] Refinement 4 — Q-stream knob co-tune on the perf-flagged case
+### [x] Refinement 4 — Q-stream knob co-tune on the perf-flagged case
 
 **Type**: perf (local)
 
@@ -173,3 +173,12 @@ co-tune, not a predicted win.
 
 **Done when**: measured fastest-chip win beyond noise with slowest not higher on the perf-flagged case, golden green,
 no regression across the guard set (including the GLM rope_hadamard case from Refinement 1).
+
+**Outcome**: `KB_Q_MAX` 8 -> 4 and the `bank_stride` Q column map (`Q_COL_MAP`, nope): 38.17 / 40.64 -> **33.04 / 35.59 µs**
+fastest / slowest (`compare`: win); GLM / DeepSeek rope unchanged, GLM / DeepSeek nope S=640 -5.6 / -6.6 µs. Both won
+against the calculator's ranking; the one candidate it ranked ahead (wq_b read-ahead, `WQB_READ_AHEAD`) measured slower
+at 2 and 3 and is parked at 1. qr on NoC0 slower, fp32 Q DEST free, 32 Q cores not built (>15% behind). Bottleneck now:
+DRAM service shared by the wq_b stream and the A side (wq_b alone 25 µs vs 15.7 estimated; unpaced it starves the
+[wk | wp] injector), and the Q stream and the A tail end together (~37-38 µs). Next: the Q tail after the last read
+(compute ~1.8 µs + q writes ~2.5 µs per call) and the FIN LayerNorm (Refinement 3's finding); not done here, both are
+outside the Q-stream knob set.

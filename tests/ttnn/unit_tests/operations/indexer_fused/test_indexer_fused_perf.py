@@ -20,7 +20,14 @@ if ABLATION:
 from ttnn.operations.indexer_fused import indexer_fused
 from eval.golden_tests.indexer_fused.helpers import IndexerCase
 from eval.golden_tests.indexer_fused.topology import ring_mock_meshes
-from tests.ttnn.unit_tests.operations.indexer_fused.test_indexer_fused import FABRIC_PARAMS, GLM, KIMI, _axes, _inputs
+from tests.ttnn.unit_tests.operations.indexer_fused.test_indexer_fused import (
+    DEEPSEEK,
+    FABRIC_PARAMS,
+    GLM,
+    KIMI,
+    _axes,
+    _inputs,
+)
 
 RING = [pytest.param(shape, tp, id=f"{shape[0]}x{shape[1]}") for shape, tp in ring_mock_meshes()[:1]]
 
@@ -81,13 +88,15 @@ def test_perf_focus_synced(mesh_device, tp_axis):
 )
 @pytest.mark.parametrize("mesh_device,tp_axis", RING, indirect=["mesh_device"])
 def test_perf_focus_ablation(mesh_device, tp_axis):
-    """The eval/ccl_perf.py protocol on the Kimi PERF FOCUS case without the golden check, for stubbed-payload
-    ablations of the kernels (wrong output by design)."""
+    """The eval/ccl_perf.py protocol on the Kimi PERF FOCUS case (or IF_PERF_MODEL = glm / deepseek, IF_PERF_VARIANT)
+    without the golden check, for stubbed-payload ablations of the kernels (wrong output by design) and for timing
+    S=640 cells that are not perf cases."""
+    model = {"kimi": KIMI, "glm": GLM, "deepseek": DEEPSEEK}[os.environ.get("IF_PERF_MODEL", "kimi")]
     case = IndexerCase(
-        _inputs(640, KIMI),
+        _inputs(640, model),
         mesh_device=mesh_device,
         extras={"seed": 1},
         op=indexer_fused,
-        **_axes(1 - tp_axis, ttnn.Topology.Ring, 2, False, "nope"),
+        **_axes(1 - tp_axis, ttnn.Topology.Ring, 2, False, os.environ.get("IF_PERF_VARIANT", "nope")),
     )
     ccl_perf.run(mesh_device, case.call, experiments=5, out_path=None, label=ABLATION)

@@ -8,7 +8,7 @@ Single source: every locally allocated Q / A CB size is defined once, in `_q_cbs
 (`indexer_fused_program_descriptor.py`); the host L1 budget check and the program both read those tables.
 
 Symbols: `R = rows_per_a_core`, `E = 4 + Hw`, `Rb`, `Kt_a`, `kb_a` (largest divisor of `Kt_a` ≤ `KB_A_MAX` = 14),
-`kb_q` (largest divisor of `Kt_q` ≤ `KB_Q_MAX` = 8 that fits), `C = q_cols_per_core`, `DEPTH_Q = DEPTH_A = 2`,
+`kb_q` (largest divisor of `Kt_q` ≤ `KB_Q_MAX` = 4 that fits; Refinement 4: 8 → 4), `C = q_cols_per_core`, `DEPTH_Q = DEPTH_A = 2`,
 `DEPTH_WQB = 1` (used only with `WQB_ON_WRITER`),
 `DEPTH_PORT = 8`, `R_fin_k ≤ R`, `L` links. Format widths: bf16 2048 B, bf8 1088 B, fp32 4096 B.
 
@@ -17,7 +17,7 @@ Symbols: `R = rows_per_a_core`, `E = 4 + Hw`, `Rb`, `Kt_a`, `kb_a` (largest divi
 | CB | Capacity (pages) | Live set | Axis accounting | Page format | Producer | Consumer | Lifetime | Shares with / why not |
 |----|------------------|----------|-----------------|-------------|----------|----------|----------|-----------------------|
 | `cb_qr_block` | `DEPTH_Q·Rb·kb_q` | `2·Rb·kb_q` (one block computing, one landing) | {q_row: spans → Rb, q_k: streams → kb_q window, q_col: —} | qr dtype (input, never through DEST) | reader (mcast credit) / injector (source) | compute | call | none — the double buffer lets the injector multicast block k+1 during compute of k |
-| `cb_wqb_block` | `DEPTH_Q·kb_q·C` (`DEPTH_WQB·kb_q·C` with `WQB_ON_WRITER`) | `2·kb_q·C` | {q_k: streams → kb_q, q_col: spans → C, q_row: —} | weight dtype (input) | reader (writer with `WQB_ON_WRITER`) | compute | call | none — concurrent with `cb_qr_block` |
+| `cb_wqb_block` | `DEPTH_Q·kb_q·C` (`DEPTH_WQB·kb_q·C` with `WQB_ON_WRITER`, `WQB_READ_AHEAD·kb_q·C` when `WQB_READ_AHEAD` > 1; `wqb_depth()`) | `2·kb_q·C` | {q_k: streams → kb_q, q_col: spans → C, q_row: —} | weight dtype (input) | reader (writer with `WQB_ON_WRITER`) | compute | call | none — concurrent with `cb_qr_block` |
 | `cb_q_interm` | `Rb·C` | `Rb·C` (the accumulating output block) | {q_row: spans → Rb, q_col: spans → C, q_k: — (accumulated)} | Float32 (Q DEST is fp32: `Q_FP32_ACCUMULATE`) | compute | compute | call | cannot be `cb_q_out`: a bf8 out would round every K-block spill |
 | `cb_q_out` | `Rb·C` | `Rb·C` | {q_row: spans → Rb, q_col: spans → C} | Bfp8_b (output ABI) | compute | writer | call | aliasing `cb_qr_block` rejected: differing page format; 11 KiB |
 
@@ -33,12 +33,12 @@ rope_hadamard (Refinement 1) Q core: `C = 4·heads_per_core` (whole heads: GLM/K
 | `cb_q_rot_ext` | 24 | 24 (`[T@Rot rows 0..1 ; Rot]`, 6 x 4) | constant | Float16_b | compute | compute (rope matmul in1, retained across chunks) | rope stage | one producer (compute builds both parts: matmul then copy) |
 | `cb_q_rope_in` | `rr·heads·6` | one chunk | {q_row: spans → rr, q_col: heads x 6 K tiles} | Float16_b | compute (strided packs) | compute (rope matmul in0) | per chunk | bf16: the matmul's SrcB precision at HiFi2 |
 
-GLM (Rb 5, rr 1, kb_q 8, C 4): qr 160 + wq_b 68 + interm 80 + out 8.5 + cs 16 + rot/trans/ext 82 + rope_in 12 ≈ 427 KiB.
+GLM (Rb 5, rr 1, kb_q 4, C 4; kb_q 8 before Refinement 4): qr 80 + wq_b 34 + interm 80 + out 8.5 + cs 16 + rot/trans/ext 82 + rope_in 12 ≈ 313 KiB.
 Kimi S=2560 on a 2x2 mesh (Rb 40, rr 2, kb_q 2): 320 + 17 + 640 + 17 + 32 + 82 + 24 ≈ 1.13 MiB (the case that forced the chunked
 cs / output streams: whole-block cs + output was 1.51 MB at kb_q 1, over the ~1.30 MB budget).
 
 Q total: `2·Rb·kb_q·2048 + 2·kb_q·C·w + Rb·C·(4096 + 1088)` (w = 1088 bf8 / 2048 bf16 weights).
-Kimi (Rb 5, kb_q 8, C 2, bf8): 160 + 34 + 40 + 10.6 ≈ 245 KiB. S=2560 (Rb 20): 640 + 34 + 160 + 42 ≈ 876 KiB.
+Kimi (Rb 5, kb_q 4, C 2, bf8): 80 + 17 + 40 + 10.6 ≈ 148 KiB (kb_q 8: 245 KiB). S=2560 (Rb 20): 320 + 17 + 160 + 42 ≈ 539 KiB.
 Scales with Rb·kb_q (q_row x q_k) and Rb·C; `kb_q` is clamped down when the budget does not hold it.
 
 ## A core (num_a_cores; Kimi 20; the [wk|wp] senders (`KW_SENDERS_MAX`, default one core at the port row's right end) declare the same CBs as their multicast staging slots)
@@ -109,7 +109,7 @@ Port total ≈ 64 KiB + 256 B + `slots·16·(1+2R)` B.
 | `Kt_a = Hs/32` | ≤ 56 in INPUTS | band predicate above |
 | `Kt_q = Q/32` | ≤ 64 | only `kb_q` blocks resident |
 | `kb_a` | ≤ 14 | divisor of `Kt_a` |
-| `kb_q` | ≤ 8 | divisor of `Kt_q` that fits (`_q_cbs` under the budget) |
+| `kb_q` | ≤ 4 | divisor of `Kt_q` that fits (`_q_cbs` under the budget) |
 | `C = H·4 / 64` | 2 (H 32), 4 (H 64) | `H % 32 == 0` |
 | `Hw = H/32`, `E = 4 + Hw` | Hw ≤ 2, E ≤ 6 | `H % 32 == 0` |
 | `L` | 1..`L_disc` | ValueError above `L_disc` |
@@ -146,6 +146,9 @@ cross-core NoC ≈ 0.49 MB + 0.36 MB multicast + 0.15 MB pulls; fabric ≈ 0.15 
 | | 2 | batch 16 | 15676 | yes | 17408 |
 | | 3 | batch 4 | 15821 | yes | 4352 |
 | | 4 | 96 cores, batch 16 | 16019 | yes | 17408 |
+| wq_b stream, Refinement 4 (`98a4efba`, real Q core list) | 1 | contiguous 2 cols, batch 16, NoC0 | 15658 | yes | 17408 |
+| | 4 | `bank_stride` 2 cols (one 2-tile request per k-row), batch 16 | 17699 | no | 17408 |
+| | built | `bank_stride` (`Q_COL_MAP`), kb_q 4: measured the faster map in the op (-3.2 µs), against the ranking | — | — | 8704 |
 | hidden stream (`fd7c65aa`) | 1 | 40 cores, batch 4, NoC0 | 5726 | yes | 8192 |
 | | 2 | **20 cores, batch 8, NoC0** (Phase 0: one row per A core) | 5844 | yes | 16384 |
 | q write (`085af8da`) | 1 | 64 cores, batch 10, NoC1 | 1910 | yes | 10880 |

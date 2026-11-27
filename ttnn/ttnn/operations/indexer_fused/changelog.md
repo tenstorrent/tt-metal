@@ -195,3 +195,50 @@
   depth. Plan: build the read-ahead (`WQB_READ_AHEAD`), then measure kb_q 4 (within 15%) and recheck the others on top.
   Not built: `bank_stride` (behind on both tools; DM sweep 13% behind, no candidate beats the current schedule),
   32 Q cores (>15% behind); 48 / 101 Q cores do not split 128 columns over whole Q rows (only 8 / 16 / 32 / 64 do).
+- What was done:
+  - `WQB_READ_AHEAD` (new knob, `indexer_fused_q.hpp` `WqbStream`: wq_b blocks in flight on the Q reader with one NoC
+    transaction id per slot, exact slot reservations, the qr round acked before the wq_b barrier; the writer-side
+    `stream_wqb` now uses the same struct). Measured slower at every depth and parked at 1 (the built loop):
+    kb_q 8: 38.17 -> 39.66 µs; kb_q 4: 36.27 -> 37.14; final map: 33.03 -> 33.99 (depth 2), 35.56 (depth 3).
+    Zones (kb_q 8): the Q stream does not end earlier (chips 0/1 q_rd 38.4-39.0 -> 40.1 µs), the [wk | wp] injector
+    ends 2.4 µs later. The model's depth-2 gain does not exist on device.
+  - `KB_Q_MAX` 8 -> **4** (fastest / slowest µs, contiguous map: 2: 42.38 / 44.13, 3: 36.34 / 38.74, **4: 36.27 /
+    38.81**, 6: 38.02 / 40.28, 8: 38.17 / 40.64, 16: 39.98 / 42.32). Zones: Q read on chips 0/1 ends 36.8 µs (was
+    38.4-39.0), the last-K-block compute tail 2.8 -> 1.8 µs.
+  - `Q_COL_MAP` (new knob, nope only; rope_hadamard keeps whole heads contiguous): `bank_stride` = core i owns columns
+    n0 + 8j in one DRAM bank at adjacent slots, read as one C-tile request per k-row (`issue_wqb_block<col_stride>`);
+    the Q writer maps column j to n0 + j·col_stride; the bank count comes from the DRAM memory view. **33.03 / 35.63 µs**
+    at kb_q 4 (contiguous 36.27 / 38.81). `bank_spread` (consecutive cores on consecutive banks) 34.14 / 36.98. kb_q
+    re-swept on `bank_stride`: 3: 35.38 / 37.97, **4: 33.03 / 35.63**, 6: 31.96 / 38.03 (slowest +2.4: rejected by the
+    compare rule), 8: 33.89 / 40.14, 12: 38.47 / 43.46. Zones: the chip 0/1 vs 2/3 skew of the Q stream is gone (Q
+    read ends ~33 µs on all four chips; was 33-35 vs 36.8).
+  - Re-checked on top: qr multicast on NoC0 39.97 (kb_q 4 contiguous) and 38.60 (final) — NoC1 stays;
+    `Q_FP32_ACCUMULATE` off 36.33 vs 36.27 (noise) — fp32 Q DEST stays. Q core count: only 8 / 16 / 32 / 64 cores split
+    128 columns over whole rows; 32 is >15% behind in the op model and was not built.
+  - Ablation (kb_q 8, contiguous): qr multicast stubbed (receivers skip the round, sender idle) makes the op slower,
+    40.97 / 44.39 µs: the wq_b read alone takes 25.2 µs on chips 2/3 and 32 µs on chips 0/1 (estimate 15.66 µs,
+    `estimate.py measure` -37.9%), and the unpaced stream starves the [wk | wp] injector (wk 10 -> 24 µs). The Q stream
+    is DRAM-service bound, shared with the A side, not per-core latency bound: more requests in flight do not help;
+    fewer, larger requests (bank_stride) and smaller K-blocks (kb_q 4) do.
+  - Reused: `issue_wqb_block` (templated on the column stride), the Q reader / writer loops, the CT / RT arg wiring
+    (`q_rt` now carries the per-core n0 from the map). Added: `WqbStream`, `wqb_depth()`, `Q_COL_MAP`, `WQB_READ_AHEAD`,
+    `IF_PERF_MODEL` / `IF_PERF_VARIANT` on `test_perf_focus_ablation` (time GLM / DeepSeek S=640 cells).
+- Calculator vs device: the op model ranked the built design first and read-ahead as the only win (-29%); on device
+  read-ahead lost and both knobs it ranked behind won (kb_q 4: model +10%, device -5%; bank_stride: model +4.5% / DM
+  sweep +13%, device -9%). The model does not see the DRAM service contention between the Q and A streams, nor the
+  per-chip skew.
+- Perf (eval harness, 5 experiments, `eval.ccl_perf compare`): Kimi nope PERF FOCUS 38.17 -> **33.04 µs** fastest,
+  40.64 -> **35.59 µs** slowest (verdict: win; noise 0.20 / 0.38). GLM-5.3 rope 50.49 / 51.48 (R3: 50.47 / 52.22),
+  DeepSeek-V3.2 rope 62.48 / 65.65 (R3: 62.46 / 65.63): unchanged (rope keeps the contiguous map; kb_q 8 on GLM rope
+  50.54 / 52.27). Non-perf S=640 nope cells, same protocol without the golden check: GLM dims 47.01 -> 41.39,
+  DeepSeek dims (H = 64, C = 4) 60.08 -> 53.47.
+- Final zones (synced, Kimi): Q read ends 32.9-33.6 µs, Q writes 37.4-38.0, A writer (exchange tail) 36.7-38.1 on
+  every chip: the Q stream and the A tail now end together.
+- Accuracy achieved: same sums (kb_q changes only the K-block grouping of the fp32 DEST accumulation); golden
+  tolerance checks pass on every cell run (PCC ≥ 0.9999 on q / cache / weights per helpers.TOLERANCES).
+- Golden test progress: targeted slice 131/131 (every `variant=nope` cell = the bank_stride path, both weight dtypes and
+  topologies, S=2560; rope at S=2560 for the kb_q clamp; the 3 LOOSE_CASES); `test_regression.py` + `test_ring_mock.py`
+  33/33; unit `test_indexer_fused.py` 36/36.
+- Issues encountered: single unsynced calls (`--profile` unit tests) showed GLM nope 59-64 -> 64.7 µs, a skew artefact;
+  the synced protocol shows a 5.6 µs win.
+- Tests added: `test_perf_focus_ablation` takes `IF_PERF_MODEL` / `IF_PERF_VARIANT`.

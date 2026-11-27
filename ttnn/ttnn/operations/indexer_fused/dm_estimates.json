@@ -4953,7 +4953,19 @@
     "note": "One family: the order is as reliable as that family's ranking."
    },
    "calculator": "5c96a38e1499653a",
-   "measurements": []
+   "measurements": [
+    {
+     "group": "contiguous_2col (built) batch=16 noc=0",
+     "measured_ns": 25200.0,
+     "measured_at": "2026-11-27T19:27:00+00:00",
+     "recorded_utc": "2026-11-27T19:50:50.755050+00:00",
+     "estimate_ns": 15657.777777777777,
+     "error_pct": -37.86596119929453,
+     "frozen_first": true,
+     "verdict": "recorded: estimates rank schedules only; compare the measured candidates' order with the estimated order",
+     "note": ""
+    }
+   ]
   }
  ]
 }
