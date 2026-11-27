@@ -132,7 +132,7 @@ class Request:
 class Scheduler:
     def __init__(self, cfg: ServeConfig, engine, eos_id: Optional[int] = None, on_done: Optional[Callable] = None):
         self.cfg, self.engine, self.eos_id, self.on_done = cfg, engine, eos_id, on_done
-        self.policy = pol.make(cfg.policy, cfg.policy_k, cfg.max_wait_s)
+        self.policy = pol.make(cfg.policy, cfg.policy_k, cfg.max_wait_s, cfg.prefill_cap)
         assert (engine.rows, engine.chunk) == (cfg.rows, cfg.chunk), (engine.rows, engine.chunk, cfg.rows, cfg.chunk)
         # an engine on the device says how many frames its pool has and how long a conversation may be (its key
         # store and workbench); the emulated one takes the configuration's
@@ -158,6 +158,7 @@ class Scheduler:
         self._admit_seq = 0
         self._kv_dirty = True
         self._decode_since_prefill = 0
+        self._prefill_since_decode = 0
         self._passes_since_tables = 0
         self.t_start = time.perf_counter()
         self.fatal = None
@@ -281,7 +282,7 @@ class Scheduler:
                 self._apply_clear()
             if self._policy_next is not None:
                 asked, self._policy_next = self._policy_next, None
-                self.policy = pol.make(*asked)
+                self.policy = pol.make(*asked, self.cfg.prefill_cap)
                 self._decode_since_prefill = 0
             self._drop_cancelled()
             self._admit()
@@ -309,6 +310,8 @@ class Scheduler:
             ready=want - active,
             decode_since_prefill=self._decode_since_prefill,
             next_prefill_passes=pol.pick_prefill(self.pfq, self.cfg.queue).passes_left if self.pfq else 0,
+            prefill_since_decode=self._prefill_since_decode,
+            unbound=min(len(self.ready), self.cfg.rows - bound),
         )
 
     def _take_incoming(self) -> None:
@@ -458,6 +461,8 @@ class Scheduler:
         req.passes += 1
         self.c["prefill_passes"] += 1
         self._decode_since_prefill = 0
+        self._prefill_since_decode += 1
+        self.c["prefill_run_max"] = max(self.c.get("prefill_run_max", 0), self._prefill_since_decode)
         if end == req.n:
             e.copy_out(self.store.copy_out(req.key, req.saved, req.n))
             req.saved = req.n
@@ -576,6 +581,7 @@ class Scheduler:
         self.c["rows_served"] += live
         self._passes_since_tables += 1
         self._decode_since_prefill += 1
+        self._prefill_since_decode = 0
         for req, tokens in zip(active, committed):
             req.row_passes += 1
             req.passes_decode += 1

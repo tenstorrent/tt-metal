@@ -51,7 +51,7 @@ class PolicySim(base.Sim):
         )  # fmt: skip
         super().__init__(reqs, trees, engine, concurrency, duration, **kw)
         self.cfg = cfg
-        self.policy = pol.make(cfg.policy, cfg.policy_k, cfg.max_wait_s)
+        self.policy = pol.make(cfg.policy, cfg.policy_k, cfg.max_wait_s, cfg.prefill_cap)
         self.round_robin, self.fix_compaction, self.store_costs = round_robin, fix_compaction, store_costs
         self.host_s = host_s  # None or f(req) -> seconds of host work before a request reaches the loop
         # The client's end of a benchmark (aiperf, read from its log and source): nothing is issued after the
@@ -72,6 +72,8 @@ class PolicySim(base.Sim):
         self.bench = None
         self.tables_dirty = False
         self.decode_since_prefill = 0
+        self.prefill_since_decode = 0
+        self.prefill_run_max = 0
         self.passes_since_tables = 0
         self.admit_seq = 0
         self.n_table = self.n_swap = self.n_rebind = 0
@@ -144,7 +146,8 @@ class PolicySim(base.Sim):
             prefill_waiting=len(self.pfq),
             oldest_wait_s=max((self.now - q.t_admit for q in self.pfq), default=0.0),
             rows_active=active, rows_free=self.cfg.rows - active, ready=want - active,
-            decode_since_prefill=self.decode_since_prefill,
+            decode_since_prefill=self.decode_since_prefill, prefill_since_decode=self.prefill_since_decode,
+            unbound=0 if self.round_robin else min(len(self.ready), self.cfg.rows - sum(b is not None for b in self.bound)),
         )  # fmt: skip
 
     def _kick(self):
@@ -191,6 +194,8 @@ class PolicySim(base.Sim):
             run.pf_pos += take
             run.pf_left -= take
             self.decode_since_prefill = 0
+            self.prefill_since_decode += 1
+            self.prefill_run_max = max(self.prefill_run_max, self.prefill_since_decode)
             if run.pf_left <= 0:
                 self.pfq.remove(run)
                 self.bench = None
@@ -254,6 +259,7 @@ class PolicySim(base.Sim):
         self.n_pass += 1
         self.rows_served += k
         self.decode_since_prefill += 1
+        self.prefill_since_decode = 0
         self.passes_since_tables += 1
         t0 = self.now
 

@@ -213,7 +213,8 @@ class Server:
             from models.experimental.hy4_preview.fused.serve import policy as pol
 
             described = pol.make(name, self.scheduler.cfg.policy_k if k is None else k,
-                                 self.scheduler.cfg.max_wait_s if wait is None else wait).describe()  # fmt: skip
+                                 self.scheduler.cfg.max_wait_s if wait is None else wait,
+                                 self.scheduler.cfg.prefill_cap).describe()  # fmt: skip
         except Exception as e:
             return web.json_response({"error": f"name=<policy>[&k=N][&max_wait_s=S]: {e}"}, status=400)
         self.scheduler.set_policy(name, k, wait)

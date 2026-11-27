@@ -147,6 +147,7 @@ class BlockSim(PolicySim):
         self.n_pass += 1
         self.rows_served += cfg.rows - spare
         self.decode_since_prefill += 1
+        self.prefill_since_decode = 0
         self.passes_since_tables += 1
         t0 = self.now
 
@@ -223,6 +224,7 @@ class BlockSim(PolicySim):
         self.n_pass += 1
         self.rows_served += live
         self.decode_since_prefill += 1
+        self.prefill_since_decode = 0
         self.passes_since_tables += 1
         t0 = self.now
 

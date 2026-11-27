@@ -461,6 +461,70 @@ def test_block_max_changed_while_serving():
     assert sched.fatal is None
 
 
+class WatchedPrefill(CheckedEngine):
+    """Asserts the two rules every policy runs under (policy.Capped) at each prefill pass, from the scheduler's own
+    state: no prefilled request waits beside a free row; at most ``cap`` prefill passes in a row while a request
+    is bound or ready."""
+
+    sched = None
+    run = run_max = run_max_idle = idle_run = 0
+
+    def prefill_pass(self, start, end, ids):
+        s = self.sched
+        bound, ready = sum(r is not None for r in s.rows), len(s.ready)
+        assert not (ready and bound < s.cfg.rows), f"a prefill pass while {ready} prefilled requests wait beside {s.cfg.rows - bound} free rows"
+        if bound or ready:
+            self.run += 1
+            self.run_max = max(self.run_max, self.run)
+            assert self.run <= s.cfg.prefill_cap, f"{self.run} prefill passes in a row while {bound} rows decode"
+            self.idle_run = 0
+        else:  # (nothing can decode: nothing to put between two prefill passes)
+            self.idle_run += 1
+            self.run_max_idle = max(self.run_max_idle, self.idle_run)
+        super().prefill_pass(start, end, ids)
+
+    def decode_pass(self, steps):
+        self.run = self.idle_run = 0
+        return super().decode_pass(steps)
+
+    def decode_blocks(self, blocks):
+        self.run = self.idle_run = 0
+        return super().decode_blocks(blocks)
+
+
+# The warm-up of the AgentX client as the server saw it in the life that hung in it (g50e_serve_r7, run B, 23:53 UTC):
+# seven NEW prompts at once, one output token each (the client warms the server's cache), then their next turns.
+R7B_WARMUP = [65766, 49110, 100189, 165396, 190676, 315372, 433792]
+
+
+@pytest.mark.parametrize(
+    "policy, k, wait, cap",
+    [("few_rows", 2, 0.0, 8), ("decode_first", 4, 0.0, 8), ("few_rows", 2, 5.0, 4), ("ratio", 4, 2.0, 8), ("prefill_first", 0, 0.0, 6)],
+)
+def test_no_policy_runs_prefill_only(policy, k, wait, cap):
+    """r7's run B arrival pattern under every policy (max_wait_s 0: the "or after W seconds" clause true all the time,
+    as it was in the warm-up), with two requests decoding beside it: never more than the cap of prefill passes in a
+    row while something can decode, never a prefilled request waiting beside a free row; every request served."""
+    cfg = ServeConfig.load(time_scale=0.0, policy=policy, policy_k=k, max_wait_s=wait, prefill_cap=cap, kv_tokens=400 * FRAME)
+    eng = WatchedPrefill(cfg)
+    sched = Scheduler(cfg, eng)
+    eng.sched = sched
+    client = Client(sched)
+    rng = np.random.default_rng(17)
+    new = lambda n: rng.integers(0, 120000, n).astype(np.int32)
+    long_ = [client.send(new(9000 + 500 * i), 3000, ignore_eos=True) for i in range(2)]  # (decoding all the while)
+    warm = [client.send(new(n), 1, ignore_eos=True) for n in R7B_WARMUP]
+    sched.start()
+    assert client.wait(*warm) == ["length"] * len(warm)
+    turns = [client.send(np.concatenate([r.ids, new(700)]), 1, ignore_eos=True) for r in warm[:3]]
+    assert client.wait(*turns, *long_) == ["length"] * 5
+    assert all(len(client.out[r.rid]) == r.max_new for r in warm + turns + long_)
+    assert 1 <= eng.run_max <= cap and sched.stats()["prefill_passes"] >= sum(-(-n // 4096) for n in R7B_WARMUP)
+    sched.store.check()
+    sched.stop()
+    assert sched.fatal is None
+
+
 def test_few_rows_policy():
     """few_rows: a prefill pass only while at most N conversations decode, or once the oldest request has waited W."""
     from models.experimental.hy4_preview.fused.serve import policy as pol
@@ -495,7 +559,7 @@ def test_policy_changed_while_serving():
         if sched.policy.describe().startswith("decode_first"):
             break
         time.sleep(0.001)
-    assert sched.policy.describe() == "decode_first(max_wait 0.5 s)"
+    assert sched.policy.describe().startswith("decode_first(max_wait 0.5 s)")
     second = [client.send(rng.integers(0, 120000, 9000).astype(np.int32), 30, ignore_eos=True) for _ in range(5)]
     assert client.wait(*second) == ["length"] * 5
     assert all(len(client.out[r.rid]) == 30 for r in first + second)
