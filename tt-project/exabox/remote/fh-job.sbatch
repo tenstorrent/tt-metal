@@ -7,6 +7,9 @@
 # Ends itself; writes $FH_JOBDIR/job-<id>.rc ("JOB_RC=<rc> <UTC>") and start/end lines in $F/alloc.log.
 #SBATCH -N 1
 set -o pipefail
+# sbatch carries the submit shell's soft limits into the job (the login node allows 512 processes): a 64-core build
+# and a 32-chip run need more (job 239880: "ccache: Failed to fork", "posix_spawn: Operation not permitted")
+ulimit -Su "$(ulimit -Hu)" 2>/dev/null; ulimit -Sn "$(ulimit -Hn)" 2>/dev/null
 . /data/smarton/fasth3/bin/fh-lib.sh
 J=$FH_JOBDIR; NODE=$(hostname -s); T0=$(date +%s); END=$((T0 + FH_MINUTES * 60)); SAMPLER=; WARM=
 IFS=, read -ra TREES <<<"$FH_TREES"
@@ -18,6 +21,7 @@ log "start node=$NODE job=$SLURM_JOB_ID mode=$FH_MODE trees=$FH_TREES minutes=$F
 { echo "node=$NODE job=$SLURM_JOB_ID $(date -u +%FT%TZ)"; echo "kernel=$(uname -r) os=$(. /etc/os-release; echo $PRETTY_NAME)"
   echo "cores=$(nproc) cpu=$(lscpu | sed -n 's/^Model name: *//p' | head -1)"; free -g | sed -n 2p
   echo "chips=$(ls /dev/tenstorrent 2>/dev/null | wc -l) aiclk_as_found=$(fh_aiclk)"
+  echo "ulimit_u=$(ulimit -Su)/$(ulimit -Hu) ulimit_n=$(ulimit -Sn)/$(ulimit -Hn)"
   echo "fw=$(cat /sys/class/tenstorrent/tenstorrent\!*/tt_fw_bundle_ver 2>/dev/null | sort | uniq -c | awk '{printf "%sx%s ", $1, $2}')"
   grep -E 'HugePages_(Total|Free)|Hugepagesize' /proc/meminfo | tr -s ' ' | tr '\n' ' '; echo
   df -h / /tmp /dev/shm /data 2>/dev/null | sed 's/^/df: /'

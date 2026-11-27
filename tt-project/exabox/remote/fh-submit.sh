@@ -74,7 +74,7 @@ pick=; for n in $cands; do why=$(usable $n); if [ -z "$why" ]; then pick=$n; bre
 PART=$(fh_part $pick $PART)
 export FH_MODE=$MODE FH_JOBDIR=$DIR FH_TREES=$TREES FH_MINUTES=$MIN FH_NAME=$NAME FH_PREWARM=$PREWARM
 j=$(sbatch --parsable -p $PART -w $pick -N 1 --exclusive --time=$MIN -J smarton-fasth3-$NAME --comment "trees=$TREES" -o $DIR/slurm-%j.out \
-  --export=ALL $F/bin/fh-job.sbatch 2>&1 | grep -vi topology | tail -1)
+  --propagate=NONE --export=ALL $F/bin/fh-job.sbatch 2>&1 | grep -vi topology | tail -1)
 case $j in ''|*[!0-9]*) echo "[fh-submit] sbatch failed: $j"; exit 2;; esac
 fh_alloc "submit job=$j node=$pick part=$PART mode=$MODE min=$MIN name=$NAME trees=$TREES purpose=${PURPOSE// /_}"
 flock -u 8
