@@ -4,7 +4,7 @@
 
 The TTNN IsIn operation, `ttnn.experimental.isin`, checks, for every value of an `elements` tensor, whether the same value appears anywhere in a `test_elements` tensor.
 
-The operation is a host-side wrapper around a single device operation. The wrapper flattens both inputs to 1-D row-major tensors. The device operation splits `elements` into chunks that fit in a core's L1 memory and assigns whole chunks to cores. Each core compares every value of its chunks with the values of `test_elements`, one pair at a time, until it finds a match. The comparisons run on one of the core's data-movement processors. Finally, the wrapper restores the shape and layout.
+Both tensors are flattened: isin treats each of them as one 1-D list of values instead of processing rows independently.
 
 ## Brief Functional Description
 
@@ -33,30 +33,7 @@ isin(elements, test_elements, invert=True) -> [[T, F, T],
 
 #### TTNN
 
-```python
-import torch
-import ttnn
-
-device = ttnn.open_device(device_id=0)
-
-elements = ttnn.from_torch(torch.tensor([[1, 2, 3], [4, 5, 6]]), dtype=ttnn.int32, device=device)
-test_elements = ttnn.from_torch(torch.tensor([2, 5, 9]), dtype=ttnn.int32, device=device)
-
-mask = ttnn.experimental.isin(elements, test_elements)
-print(ttnn.to_torch(mask))
-# tensor([[         0, 4294967295,          0],
-#         [         0, 4294967295,          0]], dtype=torch.uint32)
-print(ttnn.to_torch(mask) != 0)
-# tensor([[False,  True, False],
-#         [False,  True, False]])
-
-inverted = ttnn.experimental.isin(elements, test_elements, invert=True)
-print(ttnn.to_torch(inverted) != 0)
-# tensor([[ True, False,  True],
-#         [ True, False,  True]])
-
-ttnn.close_device(device)
-```
+See `test_isin` in [`tests/ttnn/docs_examples/test_data_movement_examples.py`](../../../../../../../tests/ttnn/docs_examples/test_data_movement_examples.py).
 
 #### Metalium
 
@@ -103,19 +80,20 @@ Both inputs must have the same dtype. The output is always `uint32`.
 | `uint8` | ✓ | |
 | `bfloat16` | ✓ | Compared by bit pattern: `-0.0` does not match `0.0`, and `NaN` matches a `NaN` with the same bits. |
 | `float32` | ✓ | Compared as floating-point values: `-0.0` matches `0.0`, and `NaN` never matches. |
-| `bfloat8_b`, `bfloat4_b` | ✗ | |
+| `bfloat8_b`, `bfloat4_b` | ✗ | Rejected; see [Usage Limitations](#usage-limitations). |
 
 #### Supported tensor shapes
 
 - Any rank, including rank 0 (a single value). The two shapes are independent and need not be multiples of the tile size.
 - `test_elements` may be empty. Every result is then False, or True with `invert=True`.
-- `elements` must not be empty.
+- `elements` may be empty. Nothing then runs on the device: the result is an empty `uint32` tensor with the shape, layout and memory configuration of `elements`, or `out` if it is given (see [Preallocated output](#preallocated-output-out)).
 
 #### Preallocated output (`out`)
 
 - `out` must be a `uint32`, row-major, 1-D, interleaved tensor with one value per value of `elements`, in DRAM or L1. It must not share storage with `test_elements`.
-- Only the dtype is checked. With another shape or layout, `out` gets wrong values, and the write can overwrite memory past the end of `out`.
+- For a non-empty `elements`, only the dtype of `out` is checked. With another shape or layout, `out` gets wrong values, and the write can overwrite memory past the end of `out`.
 - If `elements` is 1-D and row-major, the returned tensor is `out` itself. Otherwise `out` holds the flat mask, and the returned tensor is `out` reshaped to the shape of `elements` (and converted to `TILE` if `elements` is tiled).
+- If `elements` is empty, `out` must be an empty `uint32` tensor. It is returned as it is, without being reshaped.
 
 ### Usage Limitations
 
@@ -123,15 +101,13 @@ Both inputs must have the same dtype. The output is always `uint32`.
 | --- | --- | --- |
 | Inputs with different dtypes | `elements.dtype: ..., test_elements.dtype: ..., they must be equal` | Convert one input with `ttnn.typecast`, if its values fit in the other dtype. |
 | A sharded input | `Elements tensor is sharded` or `Test elements tensor is sharded`. DRAM-sharded inputs fail earlier, with `Input tensor must be in L1`. | Convert it to interleaved, for example with `ttnn.to_memory_config(x, ttnn.DRAM_MEMORY_CONFIG)`. |
-| A `bfloat8_b` input | `Statically allocated circular buffers ... beyond max L1 size` | Convert both inputs to `bfloat16` with `ttnn.typecast`. |
-| A `bfloat4_b` input | `Only TILE layout is supported for BFLOAT8_B dtype!` | Convert both inputs to `bfloat16` with `ttnn.typecast`. |
-| An empty `elements` | `Failed to generate binaries for isin_reader` | Skip the call. |
-| A host or deallocated `test_elements` | `Device Operations expect device tensors as inputs` or `Input Tensor is not allocated` | Move it to the device with `ttnn.to_device`, and keep it allocated. |
-| A host or deallocated `elements` | The process crashes with a segmentation fault. | Move it to the device with `ttnn.to_device`, and keep it allocated. |
+| A `bfloat8_b` or `bfloat4_b` input | `elements.dtype: BFLOAT8_B is not supported, supported dtypes are BFLOAT16, FLOAT32, INT32, UINT32, UINT16 and UINT8` (`BFLOAT4_B` for `bfloat4_b`) | Convert both inputs to `bfloat16` with `ttnn.typecast`. |
+| A host or deallocated input | `Elements tensor is not on a device` or `Elements tensor's buffer is null`. For `test_elements`, the same messages start with `Test elements`. | Move it to the device with `ttnn.to_device`, and keep it allocated. |
 | A Python number, list or `torch` tensor as an input, or an optional argument passed by position | `TypeError: ... incompatible function arguments` | Use `ttnn.from_torch(..., device=device)`, and pass `assume_unique`, `invert` and `out` by keyword. |
 | An `out` that is not `uint32` | `Preallocated output should be of uint32 dtype` | See [Preallocated output](#preallocated-output-out). |
 | An `out` with another shape or layout | No error: wrong values, and memory past `out` can be overwritten. | Use a 1-D row-major `out`. |
-| Inputs in L1 that are not small, or large tensors already in L1 | `Statically allocated circular buffers in program ... clash with L1 buffers` | Keep the inputs and other large tensors in DRAM. |
+| An empty `elements` with an `out` that is not empty | `Preallocated output should be empty when elements is empty, got shape ...` | Pass an empty `uint32` `out`, or no `out`. |
+| Inputs in L1 that are not small, or large tensors already in L1 | `Statically allocated dataflow buffers in program ... clash with L1 buffers` | Keep the inputs and other large tensors in DRAM. |
 | A very large `elements` | `Out of Memory: ... DRAM buffer ... where each bank needs to store ...` | Call isin on smaller parts of `elements`. |
 | `bfloat16` values `-0.0`, `0.0` or `NaN` | No error; they are compared by bit pattern, so `-0.0` does not match `0.0`, and `NaN` matches a `NaN` with the same bits. | If `-0.0` must match `0.0` and `NaN` must never match, create the tensors as `float32`. Converting `bfloat16` tensors with `ttnn.typecast` is not enough: on a Wormhole N150 it makes `-0.0` match `0.0`, but turns `NaN` into `inf`. |
 
@@ -141,21 +117,22 @@ Why the memory limits exist:
 
 ## Tensor Transformations
 
-The host-side wrapper (`preprocess_isin_inputs()` and `process_isin_output()` in `isin.cpp`) prepares the inputs before the device operation and restores the output afterwards. These steps are transparent to the user.
+The host-side wrapper (`validate_inputs()`, `preprocess_isin_inputs()` and `process_isin_output()` in `isin.cpp`) checks and prepares the inputs before the device operation and restores the output afterwards. These steps are transparent to the user.
 
 ### Pre-IsIn Transformations
 
-1. **Dtype check**: both inputs must have the same dtype.
-2. **Chunk size**: computed from the L1 size of a core (see [Work Distribution](#work-distribution)).
-3. **Layout normalization**: each `TILE` input is converted to `ROW_MAJOR`, with one untilize operation per tiled input.
-4. **Flattening**: each input with rank > 1 is reshaped to 1-D. For an input with a single row (for example `[1, 1, N]`) only the metadata changes. With more rows, a reshape operation copies the data.
+1. **Input checks**: both inputs must be device tensors with an allocated buffer, have the same dtype, and have a supported dtype (see [Usage Limitations](#usage-limitations)).
+2. **Empty `elements`**: if `elements` has no values, the wrapper returns at once, and nothing runs on the device (see [Supported tensor shapes](#supported-tensor-shapes)).
+3. **Chunk size**: computed from the L1 size of a core (see [Work Distribution](#work-distribution)).
+4. **Layout normalization**: each `TILE` input is converted to `ROW_MAJOR`, with one untilize operation per tiled input.
+5. **Flattening**: each input with rank > 1 is reshaped to 1-D. For an input with a single row (for example `[1, 1, N]`) only the metadata changes. With more rows, a reshape operation copies the data.
 
 ### Post-IsIn Transformations
 
 1. **Shape restoration**: unless `elements` is 1-D, the flat mask is reshaped to the shape of `elements`.
 2. **Layout restoration**: if `elements` is in `TILE` layout, the mask is converted back to `TILE` with one tilize operation.
 
-So a call runs between 0 and 6 helper operations around the IsIn device operation.
+So a call with a non-empty `elements` runs between 0 and 6 helper operations around the IsIn device operation.
 
 ### Example Transformation Flow
 
@@ -227,42 +204,42 @@ The kernel compares values as the C++ type that matches the dtype (`df_to_std` i
 | `int32`, `uint32` | `uint32_t` | Exact 32-bit equality. |
 | `uint16`, `bfloat16` | `uint16_t` | Exact 16-bit equality. For `bfloat16` this compares bit patterns. |
 | `uint8` | `uint8_t` | Exact 8-bit equality. |
-| `float32` | `float` | Floating-point equality. Each comparison compiles to a call to a software routine (`__eqsf2` / `__nesf2`). |
+| `float32` | `float` | Floating-point equality. Each comparison compiles to a call to a software routine (`__eqsf2`). |
 
 ## Kernel Architecture
 
 ### Reader-Writer Split Architecture
 
-Each core runs two data-movement kernels and no compute kernel:
+Each core runs two data-movement kernels and no compute kernel. They pass data through three dataflow buffers (DFBs), the Metal 2.0 replacement for circular buffers:
 
 ```
 DRAM or L1                                one core
-elements (flat)       --- chunk --->   c_0: elements chunk        reader (NCRISC): reads,
-test_elements (flat)  --- chunk --->   c_1: test_elements chunk   compares, fills c_2
-output mask (flat)    <--- chunk ---   c_2: output chunk          writer (BRISC): writes c_2
+elements (flat)       --- chunk --->   elements DFB:      elements chunk        reader (NCRISC): reads,
+test_elements (flat)  --- chunk --->   test_elements DFB: test_elements chunk   compares, fills the output DFB
+output mask (flat)    <--- chunk ---   output DFB:        output chunk          writer (BRISC): writes it back
 ```
 
 #### Reader Kernel Responsibilities
 
-`isin_reader.cpp` runs on RISCV_1 (NCRISC). For each chunk of `elements` assigned to the core, it reads the chunk into `c_0`, prefills the output chunk in `c_2`, reads `test_elements` chunk by chunk into `c_1` and runs the compare loop on each, then hands the output chunk to the writer.
+`isin_reader.cpp` runs on RISCV_1 (NCRISC). For each chunk of `elements` assigned to the core, it reads the chunk into the `elements` DFB, prefills the output chunk in the `output` DFB, reads `test_elements` chunk by chunk into the `test_elements` DFB and runs the compare loop on each, then hands the output chunk to the writer.
 
 #### Writer Kernel Responsibilities
 
-`isin_writer.cpp` runs on RISCV_0 (BRISC). It waits for each output chunk in `c_2` and writes it to the output buffer at the matching offset.
+`isin_writer.cpp` runs on RISCV_0 (BRISC). It waits for each output chunk in the `output` DFB and writes it to the output tensor at the matching offset.
 
-### Circular Buffer Management
+### Dataflow Buffer Management
 
-| CB | Holds | Size (one page) |
+| DFB | Holds | Size (one entry) |
 | --- | --- | --- |
-| `c_0` | one chunk of `elements` | `chunk × elements_bytes` |
-| `c_1` | one chunk of `test_elements` | `chunk × test_elements_bytes` |
-| `c_2` | one chunk of the `uint32` output | `chunk × 4` |
+| `elements` | one chunk of `elements` | `chunk × elements_bytes` |
+| `test_elements` | one chunk of `test_elements` | `chunk × test_elements_bytes` |
+| `output` | one chunk of the `uint32` output | `chunk × 4` |
 
-Each CB holds one chunk, with no double buffering. The sizes follow the chunk length, not the size of the inputs, so they take about 80% of L1 on every core used, even for tiny inputs.
+Each DFB has a single entry that holds one chunk, so there is no double buffering. The reader is both the producer and the consumer of the `elements` and `test_elements` DFBs; the `output` DFB passes each finished chunk from the reader to the writer. The sizes follow the chunk length, not the size of the inputs, so they take about 80% of L1 on every core used, even for tiny inputs.
 
 ### Program Caching
 
-A call with a new size, dtype, `invert` or `assume_unique` value, or memory configuration of `elements` adds a new entry to the program cache. The sizes of both inputs, the chunk length and `invert` are compile-time kernel arguments, so new values of these also compile new kernels. The buffer addresses are runtime arguments, so later calls with new data of the same shapes reuse the cached program.
+A call adds a new entry to the program cache when the size or dtype of an input changes, when `out` is passed, when the memory configuration of an input or of `out` changes, or when `invert` or `assume_unique` changes. The entry depends on the number of values, not on the shape: `[4, 25]` and `[100]` share it, although the helper operations of the 2-D call add entries of their own. The sizes of both inputs, the chunk length and `invert` are compile-time kernel arguments, so new values of these also compile new kernels. The tensors are bound to the kernels at each launch, so later calls with new data of the same sizes reuse the cached program.
 
 ## Performance Characteristics
 
