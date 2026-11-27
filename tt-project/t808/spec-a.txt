@@ -1,0 +1,7 @@
+ID=t808-a
+TASK=t808
+CONFIG=t808-a
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t808
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t808/run808.sh 158 8 2t,5t,0 5 5
