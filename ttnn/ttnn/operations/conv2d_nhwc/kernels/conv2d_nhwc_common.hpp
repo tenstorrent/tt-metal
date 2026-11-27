@@ -181,4 +181,13 @@ inline FillTiles fill_tiles(const FillExtent& f) {
     return t;
 }
 
+// First-fill split (TILE-input window fills, host _fill_split_applies): a core's FIRST fill is read by
+// both data-movement RISCs, each on its own NoC. The writer reads blocks [0, half) and the reader -- idle
+// until compute untilizes that fill -- reads [half, count) into the same cb_input_tiles slots and hands
+// each batch to the writer (still the sole cb_input_tiles producer) through a token page in
+// cb_split_token. half is a multiple of the writer batch, so both sides cut batches at the same block
+// indices. Only when the fill fits the ring (it then starts at slot 0 with no wrap).
+constexpr bool c_fill_split = get_named_compile_time_arg_val("fill_split") != 0;
+inline uint32_t split_half(uint32_t count, uint32_t batch) { return (count / 2 / batch) * batch; }
+
 }  // namespace conv2d_nhwc

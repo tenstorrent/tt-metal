@@ -38,6 +38,7 @@ CB_OUTPUT_ROWS = 6  # compute -> writer: untilized tile-rows
 CB_WINDOW_STAGING = 7  # reader-private: bank-run DRAM staging for the window fill (R1, interleaved)
 CB_INPUT_SHARD = 8  # zero-copy over this core's own activation shard (BLOCK / WIDTH sharded input)
 CB_INPUT_TILES = 9  # reader -> compute: TILE-input band tiles of one window row x 32 columns (R12)
+CB_SPLIT_TOKEN = 12  # reader -> writer: first-fill split batch tokens (TILE-input window, per-step weight mcast)
 CB_INPUT_ROWS = 10  # compute -> reader: those tiles untilized (window format), placed into the window
 NUM_CIRCULAR_BUFFERS = 64  # length of ComputeConfigDescriptor.unpack_to_dest_mode (one entry per CB index)
 
@@ -63,6 +64,7 @@ WINDOW_CACHE_DEPTH = 1
 # cb_input_tiles holds a whole fill (capped at FILL_TILES_RING_MAX_BYTES) so all of a fill's reads are
 # issued while compute still runs the previous unit; cb_input_rows holds FILL_RING_BATCHES batches.
 FILL_BATCH_TILES = 16
+SPLIT_TOKEN_PAGES = 32  # >= the reader's batches per split fill (<= ring / 2 / batch + 1, measured <= 8)
 FILL_RING_BATCHES = 2
 FILL_TILES_RING_MAX_BYTES = 256 * 1024
 # Lamp L1: accumulate K-blocks in L1 with the packer instead of software spill/reload (lossless:
@@ -1130,6 +1132,15 @@ def create_program_descriptor(
     bank_run = _bank_run_applies(g, plan, fm, input_tensor, output_tensor, num_n_blocks)
     bank_run_coalesced = bank_run and _bank_run_coalesced_write(plan, output_tensor, num_n_blocks)
     # --- shared named CT args (single source of truth for every knob) --------
+    # First-fill split (kernels/conv2d_nhwc_common.hpp c_fill_split): a core's first TILE-input window fill
+    # is read by the writer AND the reader (idle until compute untilizes that fill), one half each on its own
+    # NoC. Measured (perf_experiments/fill_reads, bit-identical): conv2d-008 154.7 -> 143.1 us (first fill
+    # max 29.6 -> 13.8 us), -043 -7.5%, -047 -8.6%; 013 / 015 / 045 flat. Only with the per-step weight
+    # multicast, whose handshake makes every core's first K-block wait on the slowest core's first fill.
+    # Carve-out (measured regression): no per-step multicast (resident-weight broadcast / own reads) --
+    # conv2d-009 measured 109 -> 111-118 us (cores run free; the earlier second fills collide with the
+    # tail cores' output writes).
+    fill_split = bool(weight_mcast and g.tiled and plan.regime == "window")
     common = dict(
         cb_window_cache=CB_WINDOW_CACHE,
         cb_fill_constants=CB_FILL_CONSTANTS,
@@ -1211,6 +1222,8 @@ def create_program_descriptor(
         in_ct=_cdiv(g.C_in, 32),
         in_ct_block=fm.in_ct_block,
         fill_batch=_fill_batch(fm),
+        fill_split=int(fill_split),
+        cb_split_token=CB_SPLIT_TOKEN,
         fill_tiles_ring=_fill_tiles_ring(fm, plan.cache_rows, plan.cache_cols) if g.tiled else 1,
         fill_rows_ring=_fill_rows_ring(fm),
         in_tile_bytes=fm.t_in,
@@ -1312,6 +1325,16 @@ def create_program_descriptor(
     if g.sharded:
         # Zero-copy: the own shard is consumed in place (globally allocated over the input buffer).
         cbs.append(ttnn.cb_descriptor_from_sharded_tensor(CB_INPUT_SHARD, input_tensor))
+    if fill_split:
+        cbs.append(
+            ttnn.CBDescriptor(
+                total_size=SPLIT_TOKEN_PAGES * 16,
+                core_ranges=all_cores,
+                format_descriptors=[
+                    ttnn.CBFormatDescriptor(buffer_index=CB_SPLIT_TOKEN, data_format=ttnn.bfloat16, page_size=16)
+                ],
+            )
+        )
     descriptor = ttnn.ProgramDescriptor(cbs=cbs)
     if weight_mcast:
         # Receiver groups = WEIGHT_MCAST_GROUPS row-major bands of the grid (every core holds a unit).

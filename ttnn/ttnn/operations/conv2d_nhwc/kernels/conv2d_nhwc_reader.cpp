@@ -424,6 +424,73 @@ void kernel_main() {
     [[maybe_unused]] uint32_t sl_dst[is_sharded ? num_slices : 1];
     [[maybe_unused]] uint32_t sl_bytes[is_sharded ? num_slices : 1];
 
+    // First-fill split (conv2d_nhwc_common.hpp c_fill_split): this RISC is idle until compute untilizes the
+    // first fill, so it reads that fill's second half on its own NoC (same walk as the writer's fill_tiles_of)
+    // and pushes one cb_split_token page per writer-sized batch. Measured on conv2d-008: first fill max
+    // 29.6 -> 13.8 us, 154 -> 141 us (perf_experiments/fill_reads).
+    if constexpr (conv2d_nhwc::c_fill_split && in_tiled && is_window) {
+        if (num_units > 0) {
+            MaybeDeviceZoneScope("reader_split_reads");
+            constexpr uint32_t wfb = get_named_compile_time_arg_val("fill_batch");
+            constexpr uint32_t cb_tok = get_named_compile_time_arg_val("cb_split_token");
+            const uint32_t unit = first_unit;
+            const uint32_t ct0 = ((unit / num_n_blocks) % num_bands) * band_cin / 32;
+            const conv2d_nhwc::MBlock mb = conv2d_nhwc::decode_m_block(conv2d_nhwc::unit_m_block(unit));
+            const conv2d_nhwc::FillExtent fx = conv2d_nhwc::fill_extent(mb);
+            const conv2d_nhwc::FillTiles ft = conv2d_nhwc::fill_tiles(fx);
+            if (ft.count <= fill_tiles_ring) {
+                const uint32_t half = conv2d_nhwc::split_half(ft.count, wfb);
+                const uint32_t tiles_base = get_write_ptr(cb_input_tiles);
+                const bool whole_block =
+                    ct0 + in_ct_block <= in_ct && (!is_sharded || ct0 / shard_ch == (ct0 + in_ct_block - 1) / shard_ch);
+                uint32_t idx = 0, cur = 0;
+                for (uint32_t r = 0; r < fx.need_rows; ++r) {
+                    const int32_t ih = fx.ih_base + static_cast<int32_t>(r);
+                    const bool row_in = pad_mode == conv2d_nhwc::PAD_ZEROS
+                                            ? (ih >= 0 && ih < static_cast<int32_t>(img_h) && fx.c_a < fx.c_b)
+                                            : true;
+                    if (!row_in) {
+                        continue;
+                    }
+                    const uint32_t tr_row = (mb.n * img_h + conv2d_nhwc::map_coord(ih, img_h)) * in_wt;
+                    for (uint32_t wt = ft.wt_lo; wt <= ft.wt_hi; ++wt, ++idx) {
+                        if (idx < half) {
+                            continue;
+                        }
+                        const uint32_t tr = tr_row + wt;
+                        const uint32_t dst = tiles_base + idx * tiles_block_bytes;
+                        auto src_of = [&](uint32_t ct) -> uint64_t {
+                            if constexpr (is_sharded) {
+                                const uint32_t sh_row = tr / shard_px;
+                                const uint32_t sh_col = ct / shard_ch;
+                                if (sh_row == own_shard_row && sh_col == own_slice) {
+                                    const uint32_t local =
+                                        (tr - sh_row * shard_px) * shard_ch + (ct - sh_col * shard_ch);
+                                    return get_noc_addr(shard_base + local * in_tile_bytes);
+                                }
+                            }
+                            return in_acc.get_noc_addr(tr * in_ct + ct);
+                        };
+                        if (is_sharded && whole_block) {
+                            noc_async_read(src_of(ct0), dst, tiles_block_bytes);
+                        } else {
+                            for (uint32_t i = 0; i < in_ct_block; ++i) {
+                                const uint32_t ct = (ct0 + i) < in_ct ? (ct0 + i) : (in_ct - 1);
+                                noc_async_read(src_of(ct), dst + i * in_tile_bytes, in_tile_bytes);
+                            }
+                        }
+                        if (++cur == wfb || idx + 1 == ft.count) {
+                            noc_async_read_barrier();
+                            cb_reserve_back(cb_tok, 1);
+                            cb_push_back(cb_tok, 1);
+                            cur = 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     if constexpr (weight_bcast) {
         // Slots 0..num_k_blocks-1 are free (nothing pushed yet): the whole resident weight lands in one
         // multicast round; the unit loop then only reserves / pushes them.

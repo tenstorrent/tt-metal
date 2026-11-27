@@ -90,6 +90,7 @@ constexpr uint32_t shard_ch = get_named_compile_time_arg_val("shard_ch");
 constexpr uint32_t cb_input_shard = get_named_compile_time_arg_val("cb_input_shard");
 constexpr uint32_t num_slices = get_named_compile_time_arg_val("num_slices");
 constexpr uint32_t tiles_block_bytes = in_ct_block * in_tile_bytes;
+constexpr uint32_t cb_split_token = get_named_compile_time_arg_val("cb_split_token");
 
 }  // namespace
 
@@ -169,6 +170,11 @@ void kernel_main() {
             const conv2d_nhwc::FillExtent fx = conv2d_nhwc::fill_extent(mb);
             const conv2d_nhwc::FillTiles ft = conv2d_nhwc::fill_tiles(fx);
             uint32_t left = ft.count, cur = 0, batch = 0;
+            // First-fill split (conv2d_nhwc_common.hpp): blocks >= half are the reader's; their batch is
+            // complete when its token arrives (instead of this RISC's read barrier).
+            const bool split = conv2d_nhwc::c_fill_split && local == 0 && ft.count <= fill_tiles_ring;
+            const uint32_t half = split ? conv2d_nhwc::split_half(ft.count, fill_batch) : 0xFFFFFFFFu;
+            uint32_t blk = 0;
             for (uint32_t r = 0; r < fx.need_rows && left > 0; ++r) {
                 const int32_t ih = fx.ih_base + static_cast<int32_t>(r);
                 // zeros: out-of-image rows are zero slots (no tiles). Other modes: every row is mapped.
@@ -187,13 +193,20 @@ void kernel_main() {
                     }
                     const uint32_t dst = tiles_base + tiles_wr * tiles_block_bytes;
                     tiles_wr = tiles_wr + 1 == fill_tiles_ring ? 0 : tiles_wr + 1;
-                    for (uint32_t i = 0; i < in_ct_block; ++i) {
-                        read_tile(tr, (ct0 + i) < in_ct ? (ct0 + i) : (in_ct - 1), dst + i * in_tile_bytes);
+                    if (blk++ < half) {
+                        for (uint32_t i = 0; i < in_ct_block; ++i) {
+                            read_tile(tr, (ct0 + i) < in_ct ? (ct0 + i) : (in_ct - 1), dst + i * in_tile_bytes);
+                        }
                     }
                     --left;
                     if (++cur == batch) {
                         flush_run();
-                        noc_async_read_barrier();
+                        if (blk > half) {
+                            cb_wait_front(cb_split_token, 1);
+                            cb_pop_front(cb_split_token, 1);
+                        } else {
+                            noc_async_read_barrier();
+                        }
                         for (uint32_t i = 0; i < cur; ++i) {
                             cb_push_back(cb_input_tiles, in_ct_block);
                         }
