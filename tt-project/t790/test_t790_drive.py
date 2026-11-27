@@ -227,7 +227,11 @@ def test_t790(mesh_device):
         logger.info(f"t790 gen {json.dumps(rec)}")
 
     try:
-        for frames, out, todo in units:
+        for i, (frames, out, todo) in enumerate(units):
+            if i:
+                # The audio decoder refuses a traced decode at a new shape while the last length's trace is live
+                # (job 782: "audio CCL is not prepared for this decoder/shape"); a release makes the cold gen re-warm.
+                pipeline.release_traces()
             run(frames, out, todo[0], "cold")
             for rep in todo:
                 run(frames, out, rep, "timed")

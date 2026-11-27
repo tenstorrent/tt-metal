@@ -93,3 +93,31 @@ Next step (replaces points 1-3 above): when the probe passes, read `chain/batch.
 `/home/smarton/fasth3/data/t790/summary.txt`; a failed job: last 20 lines and first error line of
 `out/<model>_log/run.last.log`. Look at `data/t790/sheets/*.jpg`. Then points 4-6 above (verdict, rows,
 reconciliation, note to sulphur, remove cache-t790 and close ledger #6379, receipt o93).
+
+## Run 3046 (02:57 PST 11-27 on)
+
+- Job 774 (exit 7): spent its 401 s on the cold fill (weight cache written, merged file since deleted), no gens: as planned.
+- **Job 782 (blx04, g15blx04, 02:47-02:51 PST): the checkpoint loads and renders.** FastH3 Preview v1 dense-datafree,
+  4 forwards (rungs 999/749/500/250), 158 frames, 1344x768, dense attention, 5 seeds, traced, no cache misses:
+
+  | seed | whole clip s | text encode s | denoise s | steps 2-4 ms | audio s | VAE s | other s |
+  |---|---|---|---|---|---|---|---|
+  | 0 | 6.70 | 0.19 | 4.90 | 1185 1184 1185 | 0.05 | 1.51 | 0.04 |
+  | 1 | 6.14 | 0.20 | 4.85 | 1186 1189 1188 | 0.05 | 1.01 | 0.03 |
+  | 2 | 6.86 | 0.20 | 4.89 | 1193 1194 1194 | 0.04 | 1.69 | 0.03 |
+  | 3 | 6.74 | 0.20 | 4.89 | 1195 1200 1192 | 0.05 | 1.58 | 0.02 |
+  | 4 | 6.91 | 0.19 | 4.88 | 1195 1193 1191 | 0.05 | 1.76 | 0.03 |
+
+  Mean whole clip 6.67 s, denoise 4.88 s, VAE 1.51 s. Step 1 with its setup is denoise minus steps 2-4: about
+  1.30-1.33 s. `step_own_ms` is empty (the step-start hook matched nothing in this tree): step 1 alone is not split.
+  Cold gen 32.7 s. Clips `/home/smarton/fasth3/data/t790/out/fasth3_f158/seed{0..4}.mp4`, rows `results.jsonl` there.
+- Job 782 then failed (exit 1) at the in-process switch to 243 frames. First error line of its own code path, and
+  the pytest summary: `RuntimeError: audio CCL is not prepared for this decoder/shape; warm before capture`
+  (`models/tt_dit/models/audio_vae/vocoder_ltx.py:497`, from `_decode_audio` of the 243-frame cold gen). Cause: the
+  vocoder refuses a traced decode at a new shape while the 158-frame audio trace is live. Not a checkpoint fault.
+  Fix (driver only, CPU-checked by py_compile): `pipeline.release_traces()` between clip lengths, the pipeline's own
+  release, after which the cold gen re-warms. Worst case of the fix: the old behaviour (the chain's next job runs
+  the second length in a fresh process).
+- Job 789 (submitted 02:57 PST, queued behind users): 243 frames alone in a fresh process (158 is done.r5).
+- Then after790 runs eros.plan (`eros4 158,243 5`, one job with the fix). Probe `wait790.sh` now also passes when a
+  chain driver is gone (`ttp detach --check`), so a reboot wakes the task.
