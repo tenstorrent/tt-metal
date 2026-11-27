@@ -91,7 +91,8 @@ def main():
                 if arm.name != "dense":
                     q = {}
                     for clip in sorted(arm.glob(f"{task}_s*.mp4")):
-                        ref = cell / "dense" / clip.name
+                        # <arm>.rN is a repeat of <arm>: its row is the run-to-run noise floor, not a compare with dense
+                        ref = cell / (arm.name.split(".r")[0] if ".r" in arm.name else "dense") / clip.name
                         if not ref.exists():
                             continue
                         seed = clip.stem.split("_s")[1]

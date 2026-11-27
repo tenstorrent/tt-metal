@@ -1,0 +1,5 @@
+# t772 stage 2: <model> <arm> <frames> <tasks> <seeds>
+# Sol against Sol, same seed and recipe (arm hf.r2 is read against hf of stage 1 B): the run-to-run noise floor at
+# 243 frames that task #773 found (18-25 dB); 158-frame runs repeat bit for bit (#773 job 699), so no 158 repeat.
+eros8 hf.r2 243 t2v,fl2v 0,1
+hyperflow hf.r2 243 t2v,fl2v 0,1

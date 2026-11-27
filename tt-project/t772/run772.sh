@@ -35,7 +35,7 @@ case $MODEL in
   base) ;;
   *) echo "[t772] bad model $MODEL"; exit 3;; esac
 sol() { export H3_SOL_ATTN=1 H3_SOL_DENSE_STEPS=$1 H3_SOL_DENSE_LAYERS=$2 H3_SOL_TAU=$3 H3_SOL_SINKS=$4; }
-case $ARM in
+case ${ARM%%.r*} in  # <arm>.rN: a repeat of <arm> in its own folder (run-to-run noise floor)
   dense) ;;
   hf) sol 2 2 1.0 0;; hf1) sol 1 2 1.0 0;; d1) sol 1 2 1.0 1;; d2) sol 2 2 1.0 1;; all) sol 0 0 1.0 1;;
   tau05) sol 1 2 0.5 1;; nv10) sol 10 2 1.0 0;;
