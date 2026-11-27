@@ -141,12 +141,13 @@ ttnn::Tensor post_combine_reduce(
     const std::optional<ttnn::Tensor>& indices,
     const std::optional<ttnn::Tensor>& expert_dispatch_table,
     uint32_t expert_dim,
-    const tt::tt_metal::MemoryConfig& output_memory_config) {
+    const tt::tt_metal::MemoryConfig& output_memory_config,
+    bool batch_reader) {
     namespace pcr = ttnn::operations::experimental::deepseek_prefill::post_combine_reduce;
     using OperationType = pcr::PostCombineReduceDeviceOperation;
 
     return ttnn::device_operation::launch<OperationType>(
-        pcr::PostCombineReduceParams{expert_dim, output_memory_config},
+        pcr::PostCombineReduceParams{expert_dim, output_memory_config, batch_reader},
         pcr::PostCombineReduceInputs{combine_output, weights, indices, expert_dispatch_table});
 }
 

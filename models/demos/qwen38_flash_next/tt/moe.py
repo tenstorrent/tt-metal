@@ -319,6 +319,7 @@ class MoEConfig:
     # Prefill (tokens per row a multiple of 64, at least sparse_min_tokens) through the sparse experts
     # (tt/sparse_moe.py) instead of every local expert on every dispatched row; both paths share the expert weights.
     sparse_prefill: bool = False
+    batch_post_combine: bool = False
     sparse_min_tokens: int = SPARSE_MIN_TOKENS_PER_ROW
     # Shared expert gate/up/scale as one linear over the concatenated [gate | up | scale | 0] weight, then slices.
     fused_shared_expert: bool = False
@@ -368,6 +369,7 @@ class MoEConfig:
             tp_axis=getattr(args, "tp_axis", 1),
             sparse_prefill=getattr(args, "moe_sparse_prefill", False),
             sparse_min_tokens=getattr(args, "moe_sparse_min_tokens", SPARSE_MIN_TOKENS_PER_ROW),
+            batch_post_combine=getattr(args, "moe_batch_post_combine", False),
             fused_shared_expert=getattr(args, "moe_fused_shared_expert", False),
             sparse_fabric2d=getattr(args, "moe_sparse_fabric2d", False),
             fused_routed_swiglu=(

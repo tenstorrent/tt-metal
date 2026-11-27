@@ -95,6 +95,7 @@ def _moe_config(
     decode_glue=False,
     expert_weights="bf8",
     expert_lofi=False,
+    batch_post_combine=False,
 ):
     expert_dtype, expert_down_dtype = EXPERT_WEIGHTS[expert_weights]
     return MoEConfig(
@@ -113,6 +114,7 @@ def _moe_config(
         expert_dtype=expert_dtype,
         expert_down_dtype=expert_down_dtype,
         expert_lofi=expert_lofi,
+        batch_post_combine=batch_post_combine,
     )
 
 
@@ -130,6 +132,7 @@ def _setup(
     decode_glue=False,
     expert_weights="bf8",
     expert_lofi=False,
+    batch_post_combine=False,
 ):
     rows = mesh_device.shape[0]
     cfg = ref.text_config(num_experts=n_experts)
@@ -149,6 +152,7 @@ def _setup(
             decode_glue,
             expert_weights,
             expert_lofi,
+            batch_post_combine=batch_post_combine,
         ),
         ref.state_dict(hf_moe),
     )

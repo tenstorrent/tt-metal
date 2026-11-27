@@ -19,6 +19,7 @@ the dense path's, so both paths pick the same experts (a router with permuted co
 differently).
 """
 
+
 import torch
 
 import ttnn
@@ -512,6 +513,7 @@ class SparseRoutedExperts:
             self.dispatch_table,
             expert_dim=3,
             output_memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            batch_reader=cfg.batch_post_combine,
         )  # [1, 1, N, H] TILE
         ttnn.deallocate(combined)
         ttnn.deallocate(w_rm)
