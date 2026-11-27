@@ -102,6 +102,14 @@
 #ifndef GM_OUT_STRIDE
 #define GM_OUT_STRIDE 1
 #endif
+// R1b-bank B request pacing (Refinement 5, host BANK_B_PACE): K-block kb's B reads are issued no earlier than
+// kb * GM_B_PACE cycles after this reader started (the chip-wide wall clock). Every member of a bank then requests
+// K-block kb in the same window, so the bank serves its NoC-far (fill-row) members inside that window instead of
+// after its near members drained their whole stream (they starve: Qwen3.8 gate_up fill cores got their first
+// 55 KB K-block after 35 us). 0 = issue as soon as the B ring has a free slot.
+#ifndef GM_B_PACE
+#define GM_B_PACE 0
+#endif
 #ifndef GM_R1A_DEPTH
 #define GM_R1A_DEPTH 2
 #endif
@@ -326,6 +334,11 @@ void kernel_main() {
     static_assert(!bank_runs || GM_BANK_STRIDE != 0);
     static_assert(GM_BANK_STRIDE == 0 || (act_on_writer && !weight_resident && !act_resident));
     constexpr uint32_t num_row_groups = block_m_tiles / sb_h;
+    static_assert(GM_B_PACE == 0 || bank_runs, "B request pacing is the bank-local stream's");
+    [[maybe_unused]] volatile tt_reg_ptr uint32_t* wall_clock_lo =
+        reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
+    [[maybe_unused]] const uint32_t b_pace_t0 = GM_B_PACE != 0 ? *wall_clock_lo : 0;
+    [[maybe_unused]] uint32_t b_pace_seq = 0;  // B K-blocks issued so far (the pacing schedule's index)
 
     constexpr uint32_t act_block_tiles = block_m_tiles * block_k_tiles;
     constexpr uint32_t weight_block_tiles = block_k_tiles * block_n_tiles;
@@ -855,6 +868,13 @@ void kernel_main() {
                                     }
                                     if (load_weight) {
                                         row_tail_l1 = weight_l1 + weight_block_bytes;
+                                    }
+                                }
+                                if constexpr (GM_B_PACE != 0) {
+                                    // (wrap-safe: unsigned distance on the 32-bit wall clock)
+                                    MaybeDeviceZoneScope("rd_pace");
+                                    const uint32_t due = (b_pace_seq++) * static_cast<uint32_t>(GM_B_PACE);
+                                    while (static_cast<uint32_t>(*wall_clock_lo - b_pace_t0) < due) {
                                     }
                                 }
                                 {

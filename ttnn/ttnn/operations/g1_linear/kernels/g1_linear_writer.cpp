@@ -428,6 +428,12 @@ void kernel_main() {
                                     while (!rx.ready(r)) {
                                         if (cur_left != 0) {
                                             cur_issue(1);  // one read per poll: paced by the NoC's own injection
+                                        } else {
+                                            // Refinement 5: the next turn's slots may free (this core's compute
+                                            // pops a K-block) while it waits, so retry the turn start per poll;
+                                            // else the turn's reads start only after this round lands, in front
+                                            // of the send (Qwen3.8 gate_up round 4: ~4.6 us of blocking issue).
+                                            try_start_turn();
                                         }
                                     }
                                     rx.wait(r);

@@ -85,7 +85,7 @@ def test_prefill128(device, knobs, m, k, n, a_l1):
     print(f"\nPLAN {m}x{k}x{n} a_l1={a_l1}: {grid}\n  {blk}")
     if grid.placement == "bank" and os.environ.get("G1_LAYOUT"):
         gx, gy = device.compute_with_storage_grid_size().x, device.compute_with_storage_grid_size().y
-        lay = pd.bank_layout(geom, gx, gy)
+        lay = pd.bank_layout(geom, gx, gy, fill=pd.bank_fill(geom, grid))
         for y in range(gy):
             print(f"LAYOUT y {y} " + " ".join(f"{lay[(x, y)][0]}:{lay[(x, y)][2]}" for x in range(gx)))
     out = g1_linear(a, b, dtype=BF16, compute_kernel_config=cfg)

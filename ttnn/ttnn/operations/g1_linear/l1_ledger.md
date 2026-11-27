@@ -73,6 +73,7 @@ Worked values (11×10 grid; the host computes the real budget):
 | out (bf16, 2.23 MB) | 1 | Written once after the K-walk (bank-strided, tail split NoC0 / NoC1) | none |
 
 Total: DRAM 27.3 MB, which at 460.8 GB/s (90% of 512) is the 59.2 µs roofline. NoC: 1.31 MB of A multicast (≈15 µs ingress per core, hidden under B). Refinement 3: crossings unchanged (blocking unchanged); only the rings are shallower (3), which throttles the A rounds and the fast cores' B run-ahead so the fill-row cores' bank requests are not starved. Core-local: each K-block is read once from its CB; partials are read and written once per K-block.
+Refinement 5: crossings, bytes and CBs unchanged. Only the column-to-core map moves: `BANK_LOCAL_REQ_AWARE = "p"` ranks cores by NoC0 response hops, and `BANK_LOCAL_FILL_MIN` keeps 96 of 110 cores working with the same 3-column busiest core. The 14 idle cores still receive the A rounds (every core of the rectangle is in the A handshake) and walk a 0-column block. No CB was added, resized or removed.
 
 ### PERF FOCUS 2: Qwen3.8 decode MLP down, 1×4352×5120, dram_sharded, R4
 

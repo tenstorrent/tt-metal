@@ -232,7 +232,7 @@ gate and keep their plans (ungated, the split cost out_proj +5 %). What binds no
 the last piece further without an extra round, for example by finer B pushes inside the last K-block, consumed
 k-outer. It was not tried because it needs a compute walk that consumes B in sub-K-block steps.
 
-### [ ] Refinement 5 — Speed up PERF FOCUS 1 (prefill gate_up, A in L1): tail overlap / A-round restructure
+### [x] Refinement 5 — Speed up PERF FOCUS 1 (prefill gate_up, A in L1): tail overlap / A-round restructure
 
 **Type**: perf
 
@@ -256,3 +256,33 @@ overlap, this phase takes the A-round restructure, or files a measured null.
   precision gate holding and `test_regression.py` bit-identical;
 - the golden suite is green;
 - no regression across Refinement 3's guard set.
+
+**Outcome**: 67.6 → 58.0 µs (−14 %; 5 fresh runs 57.7–58.9; base 67.0–68.8 in the same session), under the 59.2 µs
+roofline. Stock is 105.4. PCC 0.999993 / rel-RMS 0.0049, bit-identical (blocking and K order unchanged;
+`test_regression.py` 19 / 19). The measured binding was the A-round synchronization. At depth 3, round r waits for
+every core to consume K-block r − 3, and the slowest consumer was a B-starved fill core. Its fill row sat one row
+above banks 0 / 4's home row, so its NoC0 responses wrapped the +y seam (11 column hops), and its first K-block landed
+after 35 µs. Round 3 landed at 45 µs and round 4 at 56 µs on every core.
+- **The restructure taken is the A-round participants' placement**:
+  - `BANK_LOCAL_REQ_AWARE = "p"` ranks the shared-row deal, the fill choice and the run order by NoC0 response hops.
+  - `BANK_LOCAL_FILL_MIN` fills only the cores that lower the busiest core's units: 96 working cores, still 3 columns.
+  - Round 4 now lands at 46.8 µs and the median core ends at 52.5 µs.
+- **The bank family moves with it** (base → new, µs):
+  - gate_up with A in DRAM: 70–72 → 61.
+  - down: 40.7 → 36.3; down with A in DRAM: 43 → 37.
+  - qkvg: 46.7 → 41.5.
+  - M = 64 gate_up: 68 → 60.
+  - 256×6144×9216 bf8b: 153–156 → 142.
+  - 32×15360×3072: 126.4 → 114.4.
+  - FLUX.2 linear_2: 170–177 → 156.
+  - Flat: in_proj, out_proj / o_proj, M = 256 / 512.
+- **Measured, not taken**:
+  - Tail overlap (`nb_n = 2`): its premise is false. The output write tail is ~0.3 µs, and a second A sweep costs
+    ≈29 µs of multicast.
+  - Home-row B request pacing (`BANK_B_PACE`, parked off): median core 61 → 55 µs on the old layout but no wall
+    move; +1.5 µs on the new one.
+  - The injector's per-poll turn start: kept, flat.
+- **What binds now:** the last bank member's B ends at ~52.8 µs, then one 5.7 µs K-block of compute (wall ~58.5).
+- **Next:** an R1b K tail split (`GM_K_TAIL`, as on R4), so that this compute after the last B shrinks to ~2.9 µs.
+  Not tried, because the rotating-injector A reads in the writer still address K-blocks by `num_k_blocks`, not
+  through `KS`.

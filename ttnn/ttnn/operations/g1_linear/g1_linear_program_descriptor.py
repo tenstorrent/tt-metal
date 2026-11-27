@@ -345,7 +345,8 @@ BANK_LOCAL_PLACEMENT = "row"
 # every row either homes a bank or fills in for the most loaded one); an int pins a band of the first rows.
 BANK_LOCAL_ROWS = None
 # "row" placement: True = every core of no home row joins the most loaded class (by units per core), nearest its
-# homes; False = home rows only (the other cores idle).
+# homes; False = home rows only (the other cores idle); "min" (Refinement 5) = only the fill cores that lower the
+# busiest core's units (the rest idle).
 BANK_LOCAL_ROW_FILL = True
 # "row" placement, request-path aware (Refinement 3). A bank's optimal NoC0 reader (its home) sits just east of the bank's
 # DRAM column, so its responses travel one hop -- but NoC0 runs +x, so its READ REQUESTS travel the whole row ring back
@@ -358,13 +359,31 @@ BANK_LOCAL_ROW_FILL = True
 # "r" a class's longer runs go to its soonest-reaching cores. Measured on PERF FOCUS 1 (depth-3 rings, 67.8-70.5 us):
 # "srf" 97.0, "s" 76.7, "f" 87.8, "r" 67.7 / 69.6 -- the hop rank explains the order within a home row but not which
 # fill / shared-row assignment streams fastest, so it is parked. "" = Manhattan distance to the homes (Refinement 15).
-BANK_LOCAL_REQ_AWARE = ""
+# "p" (Refinement 5, default): rank a class's cores -- the shared home row's deal, the fill choice, the run order -- by
+# the NoC0 RESPONSE path's torus hops from the bank's home ((x - hx) mod W, then (y - hy) mod H): NoC0 runs +x then +y,
+# so a core one row ABOVE the home (Manhattan 1) receives over the whole +y seam wrap, and a shared home row's cores
+# west of a bank's DRAM column receive over the other bank's row segment. PERF FOCUS 1 68.7 -> 62-64 us alone
+# (fill row 8 sat one row above banks 0 / 4's home row 9: 11 column hops), 58 us with BANK_LOCAL_FILL_MIN.
+BANK_LOCAL_REQ_AWARE = "p"
 # Split-ranking prices of the bank-local split: its B stream's DRAM rate (bank runs: ~460 GB/s at 1.35 GHz) and
 # its A injector (one rectangle: each A byte is multicast once) in streamed-byte equivalents (cf. ACT_STREAM_*).
 BANK_LOCAL_DRAM_BYTES_PER_CYCLE = 330
 BANK_LOCAL_INJECTOR_COST = 9
 # ... and the A stream's per-round floor (handshake + multicast latency of one K-block round, ~2 us measured).
 BANK_LOCAL_ROUND_CYCLES = 2700
+# Refinement 5: B request pacing on the bank-local stream (GM_B_PACE). False = off; an int = a fixed period in
+# cycles per K-block on every core; (home, fill) or "home/fill" = per home-row / fill-row core (0 = unpaced); "auto" =
+# on act_heavy walks, single-bank home-row cores paced at one busiest-bank K-block per BANK_B_PACE_BYTES_PER_CYCLE,
+# the rest unpaced. Measured on PERF FOCUS 1 (changelog, Refinement 5): with the seam-wrapping fill row it moved the
+# median core 61.4 -> 55 us but not the wall; with the "p" placement and BANK_LOCAL_FILL_MIN it costs 58.6 -> 60.3 us.
+# Parked (off).
+BANK_B_PACE = False
+BANK_B_PACE_BYTES_PER_CYCLE = 52
+# Refinement 5: fill only the cores that lower the busiest core's units ("row" placement; the other fill cores idle):
+# a fill core streams its bank over other rows' links and ends its B last, so a fill core that does not lower the
+# busiest core's work only lengthens the tail. "auto" = when the busiest core carries more than one unit (bank_fill_min);
+# True = every bank-local walk; False = every fill core works (BANK_LOCAL_ROW_FILL).
+BANK_LOCAL_FILL_MIN = "auto"
 # N quantum on a 1-D N split (Refinement 9). Q_N_MAX makes a 4-wide subblock exist when a core owns one
 # tile row; when it owns all rows (grid_m == 1) a subblock of height h (the largest power of two <= 4
 # dividing core_m) needs only q_n = Q_N_MAX / h columns. FLUX FF1 256x6144x18432: core_n 8 -> 6
@@ -706,7 +725,7 @@ def _even_runs(n, cores):
     return out
 
 
-def bank_layout(geom: Geometry, gx: int, rows: int, placement=None):
+def bank_layout(geom: Geometry, gx: int, rows: int, placement=None, fill=None):
     """The bank-local split of the first `rows` grid rows: {(x, y): (class u, first class unit t0, units w)} for
     every core of the rectangle (w = 0: an idle core), by BANK_LOCAL_PLACEMENT; None when infeasible.
       "row"    each class owns the cores of its banks' home rows (the row of the bank's optimal NoC0 reader, so
@@ -716,6 +735,7 @@ def bank_layout(geom: Geometry, gx: int, rows: int, placement=None):
                quotas tracking the class sizes.
       "spread" row-major cores dealt round-robin over the classes. Both work min(cores, units) cores."""
     placement = placement or BANK_LOCAL_PLACEMENT
+    fill = BANK_LOCAL_ROW_FILL if fill is None else fill
     unit, U, sizes = bank_classes(geom)
     cores = [(x, y) for y in range(rows) for x in range(gx)]
     homes = [[geom.bank_home[unit * u + i] for i in range(unit)] for u in range(U)]
@@ -727,10 +747,19 @@ def bank_layout(geom: Geometry, gx: int, rows: int, placement=None):
     def req(c, u):  # BANK_LOCAL_REQ_AWARE: a NoC0 read request's +x hops (row ring) to the bank's DRAM column
         return min((hx - 0.5 - c[0]) % gx for hx, _ in homes[u])
 
+    resp_aware = "p" in BANK_LOCAL_REQ_AWARE
+
+    def near_key(c, u):  # "p" (Refinement 5): the NoC0 response's torus hops from the home (+x, then +y)
+        if resp_aware:
+            return min((c[0] - hx) % gx + (c[1] - hy) % rows for hx, hy in homes[u])
+        return dist(c, u)
+
     if placement == "row" and local:
         members = {u: [] for u in range(U)}
         for x, y in cores:
-            cands = [(abs(x - hx), u) for u in range(U) for hx, hy in homes[u] if hy == y]
+            cands = [
+                ((x - hx) % gx if resp_aware else abs(x - hx), u) for u in range(U) for hx, hy in homes[u] if hy == y
+            ]
             if cands:
                 members[min(cands)[1]].append((x, y))
         if "s" in BANK_LOCAL_REQ_AWARE:
@@ -751,15 +780,36 @@ def bank_layout(geom: Geometry, gx: int, rows: int, placement=None):
             return None
         # BANK_LOCAL_ROW_FILL: the cores of no home row join, one at a time, the class whose cores carry the most
         # units (banks sharing a home row would otherwise stream on half the cores), nearest to its homes first.
-        spare = [xy for xy in cores if all(xy not in m for m in members.values())] if BANK_LOCAL_ROW_FILL else []
-        for _ in range(len(spare)):
+        spare = [xy for xy in cores if all(xy not in m for m in members.values())] if fill else []
+        n_fill = len(spare)
+        if fill == "min":
+            # Refinement 5: only as many fill cores as lower the busiest core's run (the K-walk's compute); the
+            # rest idle (a fill core streams its bank over other rows' links and finishes its B last).
+            counts = {u: len(members[u]) for u in range(U)}
+            target = None
+            for i in range(len(spare) + 1):
+                busiest = max(_cdiv(sizes[u], counts[u]) for u in range(U) if sizes[u])
+                if target is None:
+                    sim = dict(counts)
+                    for _ in range(len(spare)):
+                        v = max(range(U), key=lambda v: (sizes[v] / sim[v] if sim[v] else 0, -v))
+                        sim[v] += 1
+                    target = max(_cdiv(sizes[u], sim[u]) for u in range(U) if sizes[u])
+                if busiest <= target:
+                    n_fill = i
+                    break
+                v = max(range(U), key=lambda v: (sizes[v] / counts[v] if counts[v] else 0, -v))
+                counts[v] += 1
+        for _ in range(n_fill):
             u = max(range(U), key=lambda u: (sizes[u] / len(members[u]) if members[u] else 0, -u))
-            xy = min(spare, key=lambda c: (req(c, u) if "f" in BANK_LOCAL_REQ_AWARE else 0, dist(c, u), c[1], c[0]))
+            xy = min(spare, key=lambda c: (req(c, u) if "f" in BANK_LOCAL_REQ_AWARE else 0, near_key(c, u), c[1], c[0]))
             spare.remove(xy)
             members[u].append(xy)
         out = {xy: (0, 0, 0) for xy in cores}
         for u in range(U):
-            near = sorted(members[u], key=lambda c: (req(c, u) if "r" in BANK_LOCAL_REQ_AWARE else 0, dist(c, u), c))
+            near = sorted(
+                members[u], key=lambda c: (req(c, u) if "r" in BANK_LOCAL_REQ_AWARE else 0, near_key(c, u), c)
+            )
             for xy, (t0, w) in zip(near, _even_runs(sizes[u], len(near))):
                 out[xy] = (u, t0, w)
         return out
@@ -808,7 +858,7 @@ def bank_candidates(geom: Geometry, gx: int, gy: int):
 def bank_core_columns(geom: Geometry, grid: GridChoice, gx: int):
     """{(x, y): (col0, cols_valid)} in B columns for a `bank` split (bank_layout): units U * unit columns apart."""
     unit, U, _ = bank_classes(geom)
-    layout = bank_layout(geom, gx, grid.grid_n // gx)
+    layout = bank_layout(geom, gx, grid.grid_n // gx, fill=bank_fill(geom, grid))
     return {xy: (unit * (u + U * t0), unit * w) for xy, (u, t0, w) in layout.items()}
 
 
@@ -1831,10 +1881,14 @@ def create_program_descriptor(
         for gi, g in enumerate(rect_groups([core for _, _, _, core in cores])):
             groups[(0, 0, gi)] = [ttnn.CoreRange(c, c) for c in g]
     else:
+        # BANK_B_PACE (Refinement 5): one reader per B request period as well (a CT define).
+        pace = bank_b_pace(geom, grid, blk, gx) or {}
         for (x, y), role in reader_roles.items():
-            groups.setdefault(role, []).append(ttnn.CoreRange(ttnn.CoreCoord(x, y), ttnn.CoreCoord(x, y)))
+            key = (*role, pace.get((x, y), 0))
+            groups.setdefault(key, []).append(ttnn.CoreRange(ttnn.CoreCoord(x, y), ttnn.CoreCoord(x, y)))
     readers = []
-    for (a_sends, b_sends, *_), ranges in sorted(groups.items()):
+    reader_pace = {}  # id(reader kernel) -> its GM_B_PACE
+    for (a_sends, b_sends, *rest), ranges in sorted(groups.items()):
         group_cores = ttnn.CoreRangeSet(ranges)
         rt = ttnn.RuntimeArgs()
         for r in ranges:
@@ -1856,6 +1910,8 @@ def create_program_descriptor(
                 config=ttnn.ReaderConfigDescriptor(),  # NCRISC / NoC0
             )
         )
+        if not b_mcast and rest:
+            reader_pace[id(readers[-1])] = rest[0]
     writer = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "g1_linear_writer.cpp"),
         core_ranges=core_ranges,
@@ -1920,6 +1976,8 @@ def create_program_descriptor(
                 ("GM_BANK_RUNS", "1"),
                 ("GM_OUT_STRIDE", str(out_stride)),
             ]
+            if reader_pace.get(id(k)):
+                k.defines = list(k.defines) + [("GM_B_PACE", str(reader_pace[id(k)]))]
         writer.defines = list(writer.defines) + [("GM_OUT_STRIDE", str(out_stride))]
     _attach_k_head_ramp(readers, compute, blk, mode, geom.has_bias, writer if split else None, geom.transpose_a)
     walk, *streams = split_cost_terms(geom, grid, blk)
@@ -1937,6 +1995,47 @@ def create_program_descriptor(
         ]
     descriptor.kernels = [*readers, writer, compute]
     return descriptor
+
+
+def bank_fill_min(geom: Geometry, grid: GridChoice):
+    """BANK_LOCAL_FILL_MIN (Refinement 5): this bank-local split fills only the cores that lower the busiest core's
+    units. "auto": when the busiest core carries more than one unit (with one unit per core the full pool already
+    gives every unit to one of its class's nearest cores and idles the rest: 32x15360x3072 114 us full vs 122 min)."""
+    if grid.placement != "bank" or not BANK_LOCAL_FILL_MIN:
+        return False
+    return BANK_LOCAL_FILL_MIN is True or grid.core_n_tiles > bank_classes(geom)[0]
+
+
+def bank_fill(geom: Geometry, grid: GridChoice):
+    """The bank layout's fill mode on this split (bank_layout's `fill`)."""
+    return "min" if BANK_LOCAL_ROW_FILL is True and bank_fill_min(geom, grid) else BANK_LOCAL_ROW_FILL
+
+
+def bank_b_pace(geom: Geometry, grid: GridChoice, blk: "Blocking", gx: int):
+    """BANK_B_PACE (Refinement 5): {(x, y): B request period in cycles per K-block (0 = unpaced)} over a bank-local
+    R1b split's cores, or None when no core is paced. "auto": home-row cores at the period in which the busiest
+    bank streams one K-block of its columns at BANK_B_PACE_BYTES_PER_CYCLE, fill-row cores unpaced."""
+    if not BANK_B_PACE or grid.placement != "bank" or blk.num_k_blocks < 2:
+        return None
+    unit, U, sizes = bank_classes(geom)
+    layout = bank_layout(geom, gx, grid.grid_n // gx, fill=bank_fill(geom, grid))
+    # A home row of ONE class: its cores are the bank's near readers. A row homing several banks carries all their
+    # streams on its links and finishes last whatever its pacing, so its cores are never paced (as fill cores).
+    row_classes = {}
+    for u in range(U):
+        for i in range(unit):
+            row_classes.setdefault(geom.bank_home[unit * u + i][1], set()).add(u)
+    home_rows = {u: {y for y, us in row_classes.items() if us == {u}} for u in range(U)}
+    if BANK_B_PACE == "auto":
+        if not act_heavy(geom, grid):
+            return None
+        bank_kblock = unit * max(sizes) * blk.block_k_tiles * geom.b_tile_bytes
+        knob = (_cdiv(bank_kblock, BANK_B_PACE_BYTES_PER_CYCLE), 0)
+    else:
+        knob = tuple(int(v) for v in BANK_B_PACE.split("/")) if isinstance(BANK_B_PACE, str) else BANK_B_PACE
+    p_home, p_fill = knob if isinstance(knob, tuple) else (knob, knob)
+    out = {xy: int(p_home if xy[1] in home_rows[u] else p_fill) for xy, (u, _, _) in layout.items()}
+    return out if any(out.values()) else None
 
 
 def bank_tail_policy(geom: Geometry, grid: GridChoice, bank_cols, out):

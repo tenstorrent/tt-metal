@@ -1903,3 +1903,63 @@ None. The B delivery uses `dataflow_kernel_lib` `McastArgs` faces (one-shot fixe
     weight + bias.
   - `test_g1_linear_r4_bench.py`: the 10-case decode bench, plus `test_tail_plan`, which pins the gate (down and LM
     head tail-bound; out_proj and gate_up not).
+
+## Refinement 5 — Speed up PERF FOCUS 1 (prefill gate_up, A in L1): tail overlap / A-round restructure
+- Date: 2026-11-27
+- What was done:
+  - **Breakdown first** (per-core zone maps, `agent_logs/r5/{zones,seq,banks}.py`). Focus 128×5120×8704 bf16 × bfp4, LoFi, fp32 DEST, A L1, R1b-bank, 110 cores, 5 K-blocks of 32, depth-3 rings: 67.3 µs.
+    - The A rounds landed on every core at 9.4 / 15.6 / 22.7 / **45.1 / 55.7** µs. The median core then needed 5.7 µs for its last K-block (61.4); the output write tail was only ~0.3 µs.
+    - Rounds 3 and 4 waited on acks. At depth 3, round r needs every core to have consumed K-block r − 3. The slowest consumers were fill cores of banks 0 / 4 on logical row 8, one row above those banks' home row 9: their NoC0 responses wrap the whole +y seam (11 column hops). Their first 55 KB K-block landed at 35 µs, against ~10 µs for home-row cores.
+    - Each bank's stream ended at 50.6–54.5 µs, at the bank floor. The fill-row members got their B last, in a burst, which left them 2 K-blocks of compute after it (stragglers at 64–67 µs).
+  - **Tail overlap (`nb_n = 2`): not built.** Its premise (a ≈5 µs output write after the last B K-block) is false: `wr_write` ends ~0.3 µs after `cmp_matmul`. The second A sweep it needs costs 5 more rounds of ~5.8 µs multicast (each 256 KB round sends at ~44 GB/s), which by itself exceeds the B floor.
+  - **Lever taken: the A-round participants' placement** (`g1_linear_program_descriptor.py`):
+    - `BANK_LOCAL_REQ_AWARE = "p"` (new default letter) replaces Manhattan distance with the NoC0 response path's torus hops from the bank's home, `(x − hx) mod W + (y − hy) mod H` (NoC0 runs +x, then +y). It is used in the shared home row's deal, the fill choice and the run order. A core one row above a home row is now the farthest choice, not the nearest, and a shared row's cores west of a bank's DRAM column go to the other bank.
+    - `BANK_LOCAL_FILL_MIN = "auto"`: `bank_layout(fill="min")` adds fill cores only while they lower the busiest core's units; the rest idle. This applies when the busiest core carries more than one unit (`bank_fill_min`). With one unit per core the full pool already gives every unit to a near core: 32×15360×3072 measured 114 µs with the full pool vs 122 with min.
+    - `bank_core_columns` and the descriptor use the gated fill. `bank_candidates` keeps the full fill, so `core_n_tiles` (the busiest core) is unchanged by construction.
+    - Focus layout: 96 of 110 cores work, busiest core 3 columns as before. The last A round lands at 46.8 µs and the median core ends at 52.5 µs.
+  - **Writer (A rounds): the rotating injector retries its next turn's start on every poll of the data flag** (`try_start_turn()` when `cur_left == 0`). Before, a turn whose slots freed during the wait started only after the round landed, as a blocking issue in front of the send: round 4 had 45.2–48.7 µs of `wr_a_issue`. Correct, but measured flat (focus 67.8 vs 67.3 on the old layout; family within noise on the new one), because the send then waits on the acks instead. Kept.
+  - **Parked: B request pacing** (`BANK_B_PACE`, reader `GM_B_PACE`, zone `rd_pace`, default False, compiled out).
+    - Mechanism: K-block kb's B reads are issued no earlier than kb × period on the wall clock. The period is a fixed int, "home/fill" per core class, or "auto" (one busiest-bank K-block per `BANK_B_PACE_BYTES_PER_CYCLE`, home rows of one bank only). Each distinct period is its own reader kernel (role-group key).
+    - On the old layout, home rows at 11000–12000 cycles moved the median core 61.4 → 55 µs, but not the wall: the seam-wrapping fill row still bound, 66.6–68 µs over 5 alternating reps.
+    - With the new layout it costs +1.5 µs (60.2 vs 58.6), because the paced cores' bank is never the late one any more.
+    - Bit-identical output (`test_bank_pace_correct`).
+  - **Reused / Added.**
+    - Reused: `bank_layout`'s "row" placement and fill loop, `bank_classes`, the R1b reader's K-walk, and the writer's rotating-injector loop.
+    - Added: the "p" ranking (`near_key`), the "min" fill mode (`fill=` parameter), `bank_fill_min` / `bank_fill` / `bank_b_pace`, the `GM_B_PACE` reader define, and the per-poll turn start.
+    - No new CB, kernel file or descriptor branch. The DRAM crossings are unchanged (`l1_ledger.md`).
+- Accuracy achieved: PCC 0.999993, relative RMS 0.0049 on the focus and the whole M = 128 family [128×{5120×8704, 5120×4160, 1536×5120, 4352×5120, 5120×3584}, A L1 / DRAM]. FLUX.2 linear_2 fp32 / bf16: 0.999994 / 0.0067 / 0.0047. The bank family's other shapes: 0.999903 – 0.999993. Output is bit-identical to before (same blocking and K order; only the column-to-core map moved).
+- Perf (device µs; base = the old placement and full fill in the same session, 2 runs; new = defaults, 3 runs):
+
+  | Case | Base | New | Change |
+  |---|---|---|---|
+  | **gate_up 128×5120×8704, A L1 (PERF FOCUS 1)** | 67.2–68.7 | 57.7–58.0 | −14 % (roofline 59.2, stock 105.4) |
+  | gate_up, A in DRAM | 69.8–72.2 | 60.0–61.9 | −13 % |
+  | down 128×4352×5120, L1 / DRAM | 40.7 / 43.2 | 36.3 / 37.0 | −11 / −14 % |
+  | qkvg 128×5120×3584 | 46.7 | 41.5 | −11 % |
+  | in_proj 128×5120×4160 | 49.0–50.4 | 48.5–50.2 | flat |
+  | out_proj / o_proj 128×1536×5120 | 20.1 / 19.3 | 19.8 / 19.0 | flat |
+  | FLUX.2 linear_2 1×6144×6144 fp32 / bf16 | 170–174 / 176–178 | 156–157 / 156 | −9 / −11 % |
+  | 32×15360×3072 | 126.4 | 114.4 | −10 % |
+  | 64×5120×8704 | 68.1 | 59.5–60.2 | −12 % |
+  | 256×5120×8704 / 512×5120×8704 | 88.5 / 179 | 87.1 / 177–179 | flat |
+  | 256×6144×9216 bf8b | 153–156 | 140.5–144 | −8 % |
+
+  - Every other regime (R1, R1a, R1a split, R1b flat, R1d, R1e, R4) is untouched by construction:
+    - the layout knobs act on `placement == "bank"` only;
+    - `GM_B_PACE` is 0, so it is compiled out;
+    - the writer change sits in the rotating-injector loop, which only the bank split runs.
+- **What binds now:** the last bank member's B ends at ~52.8 µs, plus its last K-block of compute (5.7 µs, wall ~58.5).
+  - Next: an R1b K tail split (`GM_K_TAIL`, as on R4), so the compute after the last B is a ~2.9 µs piece.
+  - Not tried: the writer's rotating-injector A reads address K-blocks by `num_k_blocks`, not through `KS`.
+- Golden test progress:
+  - `test_golden.py -k "test_op_loose or bfloat4_b"`: 502 passed, 96 xfailed (the permanent EXCLUSIONS), 0 failed.
+  - `test_regression.py`: 19 / 19.
+  - Unit `test_g1_linear.py` + `test_g1_linear_regimes.py`: 166 / 166.
+- Issues encountered:
+  - Run-to-run spread on the focus is ±1.5–2 µs, so every decision used alternating repeats. The first pacing numbers (64.6 / 65.3 µs) were lucky draws and did not survive 5-rep medians.
+  - Multi-case `--profile` runs sometimes crash `tracy-capture` or drop rows; those runs were re-run.
+- Tests added:
+  - `tests/ttnn/unit_tests/operations/g1_linear/test_g1_linear_r5_bank_layout.py`.
+    - `test_bank_fill_plan`: min fill on gate_up, the full pool on 32×15360×3072; the same busiest core and units, fewer working cores; no working core one row above its home.
+    - `test_bank_pace_correct`: unpaced / home-paced / all-paced give the same bits.
+  - The r3 bench's `G1_LAYOUT` print now shows the gated layout.
