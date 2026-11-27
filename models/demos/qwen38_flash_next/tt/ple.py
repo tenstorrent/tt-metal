@@ -133,6 +133,9 @@ class Qwen38PLE:
             dtype=ttnn.float32,
         )
 
+        # Persistent broadcast weights.
+        self._prepare_batch_broadcast_weights()
+
     def _group_rms(self, x, weight):
         """RMSNorm per residual stream, preserving input precision."""
         cfg = self.cfg
@@ -158,7 +161,66 @@ class Qwen38PLE:
         if out.dtype != weight.dtype:
             weight = ttnn.typecast(weight, out.dtype)
 
-        return ttnn.mul(out, weight)
+        return self._mul_batch_broadcast(out, weight)
+
+    _PREFILL_OPT_MIN_TOKENS = 1024
+
+    def _mul_batch_broadcast(self, x, weight):
+        """Optional batch-broadcast multiplication.
+
+        Uses persistent expanded weights where available.
+        Uses the original operation for short or unsupported inputs.
+        """
+        import os
+
+        n, c = x.shape[-2], x.shape[-1]
+
+        mode = os.getenv("QWEN38_PLE_BATCH_BCAST", "auto")
+        if mode == "0" or (mode != "1" and n < self._PREFILL_OPT_MIN_TOKENS):
+            return ttnn.mul(x, weight)
+
+        if n < 32 or n % 32 != 0 or tuple(x.shape)[:2] != (1, 1) or tuple(weight.shape) != (1, 1, 1, c):
+            return ttnn.mul(x, weight)
+
+        expanded = next(
+            (cached for original, cached in self._ple_bcast_weights if original is weight and cached.dtype == x.dtype),
+            None,
+        )
+
+        if expanded is None:
+            return ttnn.mul(x, weight)
+
+        # Rank-4 batch representation.
+        x_batch = ttnn.reshape(x, (1, n // 32, 32, c))
+
+        result_batch = ttnn.mul(x_batch, expanded)
+
+        # Reshape back to the original token-major representation.
+        return ttnn.reshape(result_batch, tuple(x.shape))
+
+    def _prepare_batch_broadcast_weights(self):
+        """Prepare persistent expanded broadcast weights."""
+        import os
+
+        self._ple_bcast_weights = []
+
+        if os.getenv("QWEN38_PLE_BATCH_BCAST", "auto") == "0":
+            return
+
+        weights = [
+            self.norm_key,
+            self.norm_query,
+            self.norm_conv,
+            *self.conv_taps,
+        ]
+
+        for weight in weights:
+            expanded = ttnn.repeat(
+                weight,
+                ttnn.Shape((1, 1, 32, 1)),
+            )
+
+            self._ple_bcast_weights.append((weight, expanded))
 
     def _to_tiled_fp32_history(self, history):
         """Convert convolution history to persistent TILE FP32.
@@ -336,10 +398,11 @@ class Qwen38PLE:
             )
             segment = ttnn.to_layout(segment, ttnn.TILE_LAYOUT)
 
-            segment_fp32 = ttnn.typecast(segment, ttnn.float32)
+            # Avoid redundant FP32 -> FP32 typecasts.
+            segment_fp32 = segment if segment.dtype == ttnn.float32 else ttnn.typecast(segment, ttnn.float32)
             # Tap is already FP32.
 
-            term = ttnn.mul(segment_fp32, tap)
+            term = self._mul_batch_broadcast(segment_fp32, tap)
 
             if accum is None:
                 accum = term
@@ -349,7 +412,8 @@ class Qwen38PLE:
                 ttnn.deallocate(term)
                 accum = updated
 
-            ttnn.deallocate(segment_fp32)
+            if segment_fp32 is not segment:
+                ttnn.deallocate(segment_fp32)
             # Persistent convolution tap: do not deallocate.
             ttnn.deallocate(segment)
 
@@ -482,18 +546,50 @@ class Qwen38PLE:
         ttnn.deallocate(scaled_dot)
         ttnn.deallocate(gate_fp32)
 
-        v = ttnn.repeat(value, ttnn.Shape((1, 1, cfg.hc_count, 1)))
-        # Repeat along sequence then rearrange to per-token stream order.
-        if n == 1:
-            # TEN-51: swapping the singleton sequence dimension
-            # does not change element order during decode.
-            # Keep the required grouped shape for the gate.
-            v = ttnn.reshape(v, (value.shape[0], 1, cfg.hc_count, cfg.hidden))
+        # Direct token-major value replication.
+        # Preserve the original implementation as fallback.
+        import os
+
+        repeat_mode = os.getenv("QWEN38_PLE_DIRECT_VALUE_REPEAT", "auto")
+        use_direct_repeat = repeat_mode == "1" or (repeat_mode != "0" and n >= self._PREFILL_OPT_MIN_TOKENS)
+
+        if use_direct_repeat and hasattr(ttnn, "repeat_interleave"):
+            v = ttnn.repeat_interleave(
+                value,
+                repeats=cfg.hc_count,
+                dim=2,
+            )
         else:
-            # Preserve the original stream/token ordering for prefill.
-            v = ttnn.reshape(v, (value.shape[0], 1, cfg.hc_count, n, cfg.hidden))
-            v = ttnn.permute(v, (0, 1, 3, 2, 4))
-            v = ttnn.reshape(v, (value.shape[0], 1, n * cfg.hc_count, cfg.hidden))
+            v = ttnn.repeat(
+                value,
+                ttnn.Shape((1, 1, cfg.hc_count, 1)),
+            )
+            if n == 1:
+                v = ttnn.reshape(
+                    v,
+                    (value.shape[0], 1, cfg.hc_count, cfg.hidden),
+                )
+            else:
+                v = ttnn.reshape(
+                    v,
+                    (
+                        value.shape[0],
+                        1,
+                        cfg.hc_count,
+                        n,
+                        cfg.hidden,
+                    ),
+                )
+                v = ttnn.permute(v, (0, 1, 3, 2, 4))
+                v = ttnn.reshape(
+                    v,
+                    (
+                        value.shape[0],
+                        1,
+                        n * cfg.hc_count,
+                        cfg.hidden,
+                    ),
+                )
         gated = ttnn.mul(v, gate)
         gated = ttnn.reshape(gated, (value.shape[0], 1, n, cfg.channels))
         normed = self._group_rms(gated, self.norm_conv)
