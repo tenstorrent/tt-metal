@@ -34,16 +34,25 @@ def test_dry_run_then_real_run(device):
 
 
 def test_dry_run_queues_kernel_builds(device):
-    """An op launched in a dry run has its kernel builds queued; they are built without the op being launched for
-    real."""
+    """An op launched in a dry run has its kernel builds listed, and nothing is built until the queue is finished.
+    Finishing it accounts for every listed build without the op being launched for real: built by the queue, or
+    found built where an earlier run, or the dry pass of this run, built the kernel."""
     tt_input = ttnn.from_torch(torch.rand(1, 1, 32, 32), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
-    # Forget which kernels this process has built already, so the queued builds are not skipped as known.
+    # Forget which kernels this process has built already, so the builds are not skipped as known.
     ttnn.device.ClearKernelCache()
-    built_before = ttnn._ttnn.device.FinishQueuedBuilds(drop_queued=False)
+    ttnn._ttnn.device.FinishQueuedBuilds(drop_queued=False)
+    before = ttnn._ttnn.device.QueuedBuildsReport()
+    assert before["listed"] == 0
 
     _dry(ttnn.log, tt_input)
 
-    assert ttnn._ttnn.device.FinishQueuedBuilds(drop_queued=False) > built_before
+    listed = ttnn._ttnn.device.QueuedBuildsReport()["listed"]
+    assert listed > 0
+    ttnn._ttnn.device.FinishQueuedBuilds(drop_queued=False)
+    after = ttnn._ttnn.device.QueuedBuildsReport()
+    assert after["listed"] == 0
+    assert (after["built"] + after["present"]) - (before["built"] + before["present"]) == listed
+    assert (after["failed"], after["dropped"]) == (before["failed"], before["dropped"])
 
 
 def test_auto_is_off_in_a_run_that_stops_at_a_failure(monkeypatch):
