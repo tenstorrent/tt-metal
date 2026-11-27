@@ -82,9 +82,7 @@ SENDER = (6, 8)
 # sender kernel unchanged, on the fabric's link 1 only, the first sender on link 0 only): a core of the post
 # rectangle that no unit, hub or sender of P2 uses ((5, 9): the MoE hub's core in the MLP program; (6, 9), the other
 # spare core of the rectangle, holds the model's canary in P2); in P2 it runs the sender and a second X4
-# coordinator, with two column staging slots at the END of its arena copy ([167,936, 307,200): no new L1 tensor;
-# the MoE hub's x and output ranges on that core are [0, 196,608): the slots lie over the output range's last
-# 28,672 B, which nothing reads between an MLP program and the next one: P2 runs between them)
+# coordinator, with its staging in its arena copy (no new L1 tensor): A_S2_COL, A_S2_ROW below
 SENDER2 = (5, 9)
 REDUCE = [(6, 4), (6, 5), (6, 6), (6, 7)]
 PRE_RECT, PRE_HUB = ((0, 0), (3, 3)), (3, 3)
@@ -128,6 +126,21 @@ A_ATT_FINAL = 0
 A_K_RELAY = 32_768
 PART = 17 * ROW_TILE  # 8,704
 GROUP_BYTES = L.ROWS * PART  # 69,632: the 8 users' partials of one head group
+# the second sender core (SENDER2 = the MoE hub's core) in P2: two column staging slots and the row staging of 4
+# users (link2 >= 2). What else the model keeps in that core's arena copy, and when:
+#   [0, 98,304)         the MoE hub's x: written by the MLP program's (and the HEAD's) broadcast; the draft form's
+#                       block input reads it in the programs right behind a HEAD (no P2 between): scratch in P2
+#   [98,304, 196,608)   the MoE hub's output (and the block input's partial, hidden -> gather: adjacent programs);
+#                       [98,304, 226,368) the HEAD's logits and lists (inside the HEAD): scratch in P2
+#   [229,376, 230,720)  the draft form's block-input status words (mtp/block_input.py status_offset): they must be
+#                       AT REST between programs: nothing of P2 may lie over them
+# So: slot 0 and the row staging over the hub's output range, slot 1 at the end of the arena (free in every form);
+# [202,752, 237,568) is left alone. (Until 2026-11-27 the slots were [167,936, 307,200): slot 0 lay over the draft
+# form's status words.)
+A_S2_COL = (98_304, 237_568)
+A_S2_ROW = A_S2_COL[0] + GROUP_BYTES  # 167,936 .. 202,752
+A_S2_FREE = (A_S2_ROW + GROUP_BYTES // 2, A_S2_COL[1])  # what the second sender core's P2 never writes above its slot 0
+assert A_S2_COL[1] + GROUP_BYTES == ARENA_BYTES and A_S2_FREE[0] <= A_S2_FREE[1]
 NONE = 0xFFFF
 # circular buffers of a merge core (kernels/attn_merge_*.cpp)
 M_ACC_O, M_ACC_MS, M_SEND_MS, M_SEND_O, M_SINK, M_FINAL, M_IN, M_T0_MS, M_T0_O, M_T1_MS, M_T1_O = range(11)
@@ -1932,6 +1945,14 @@ class AttnLayer:
         """The mask of the chips of head group ``group`` (mesh row) that take part: bit j = the chip of column j."""
         return sum(1 << (self.topo.chip(c) % 4) for c in self.topo.chips if self.topo.chip(c) // 4 == group)
 
+    def s2_ranges(self):
+        """[(offset, bytes)] of the arena on SENDER2 that P2 writes (link2; empty without it): whatever must be at
+        rest on that core between programs has to lie outside them."""
+        if not self.link2:
+            return []
+        out = [(A_S2_COL[0], GROUP_BYTES), (A_S2_COL[1], GROUP_BYTES)]
+        return out + ([(A_S2_ROW, GROUP_BYTES // 2)] if self.link2 >= 2 else [])
+
     def col_planes(self, coord, groups):
         """{g: 0 | 1}: the fabric link (routing plane) of this chip's column op to head group g's owner, for the
         groups it sends. The ops are dealt so that the payload-hops of each first-hop direction are split as evenly
@@ -2097,13 +2118,14 @@ class AttnLayer:
             planes = self.col_planes(coord, [g for g in sequence if g in rows]) if link2 else {}
             sender2, col_ops2 = None, {}
             if any(planes.values()):
+                assert lay.arena == ARENA_BYTES, "link2: the second sender core's staging is placed in the 8-row arena"
                 sender2 = Sender(self.mesh, coord, SENDER2, ready, self.wait_limit, served=self.aword(W_SERVED), link=1)
             # this chip's partials of head group g: to the chip of mesh row g in its column, in the order they are served
             # (the coordinator fills the two staging slots in turn in that order)
             for g in [g for g in sequence if g in rows]:
                 if planes.get(g):
                     col_ops2[g] = sender2.op(
-                        self.at(lay.arena - 2 * GROUP_BYTES) + (len(col_ops2) % 2) * GROUP_BYTES,
+                        self.at(A_S2_COL[len(col_ops2) % 2]),
                         GROUP_BYTES,
                         col_chunk,
                         MERGE[r],
@@ -2133,7 +2155,7 @@ class AttnLayer:
                         **col_hand,
                     )
             row_op = row_op2 = NONE
-            row2_at = lay.arena - 2 * GROUP_BYTES - GROUP_BYTES // 2  # the second sender core's row staging (4 users)
+            row2_at = A_S2_ROW  # the second sender core's row staging (4 users)
             if cols and virtual:
                 row_op = sender.op(
                     self.at(lay.row_stage),
@@ -2217,7 +2239,8 @@ class AttnLayer:
                 x2, y2 = SENDER2
                 rt2 = ttnn.RuntimeArgs()
                 rt2[x2][y2] = (
-                    [r, self.at(lay.att_final), PART, self.at(lay.arena - 2 * GROUP_BYTES), GROUP_BYTES, ready, row_op2]
+                    # (the coordinator's slot k is at "staging + k x slot bytes": the two slots' distance)
+                    [r, self.at(lay.att_final), PART, self.at(A_S2_COL[0]), A_S2_COL[1] - A_S2_COL[0], ready, row_op2]
                     + [col_ops2.get(g, NONE) for g in range(8)]
                     + [att(u, 0) for u in range(L.ROWS)]
                     + [g if g in col_ops2 else r for g in sequence]
