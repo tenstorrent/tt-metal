@@ -130,3 +130,4 @@ do not edit by hand. Times are America/Los_Angeles. Every job is one whole node,
 | 241736 | bh-glx-120-a07u02 | bh_wan_machines | device | never started | - | PENDING exit=0:0 | t832 low-res first steps, HyperFlow 8-step, 158 frames, Sol: default against k=2 and k=4 at 896x512, seeds 0 and 1 |
 | 241744 | bh-glx-120-a07u02 | bh_wan_machines | device | never started | - | PENDING exit=0:0 | t847: device profile of the small H3 step kernels at 9216 rows (item 2 of #806) |
 | 241745 | bh-glx-120-a06u08 | bh_wan_machines | device | never started | - | PENDING exit=0:0 | t847: H3 stage-start timing, one arm repeated against arms alternating (follow-up of #789) |
+| 241746 | bh-glx-110-a08u14 | bh_110a_sc16 | device | never started | - | PENDING exit=0:0 | t849 pre-check of bh-glx-110-a08u14, seconds, no device use: free hugepages, memory, chips that read all ones |
