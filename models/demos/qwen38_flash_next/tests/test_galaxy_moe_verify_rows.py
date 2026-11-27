@@ -246,11 +246,23 @@ def _routed_stages(moe, x, indices, weights):
 
     act = gate_up()
 
-    as_view = cfg.decode_glue and m == ttnn.TILE_SIZE
+    by_rows = cfg.decode_glue and m % ttnn.TILE_SIZE == 0 and m // ttnn.TILE_SIZE < epd  # as Qwen38MoE._routed_down
+    T = ttnn.TILE_SIZE
 
-    def split():  # split_experts without freeing act (replayed): a view at one tile row, else slices + concat
-        if as_view:
+    def split():  # split_experts without freeing act (replayed): views of each tile row (+ row slices, concat), else
+        # expert column slices + concat
+        if by_rows and m == T:
             return ttnn.experimental.view(act, [1, epd, m, cfg.inter])
+        if by_rows:
+            blocks = [ttnn.slice(act, (0, 0, r * T, 0), (1, 1, (r + 1) * T, act.shape[-1])) for r in range(m // T)]
+            views = [ttnn.experimental.view(b, [1, epd, T, cfg.inter]) for b in blocks]
+            out = ttnn.concat(views, dim=2, memory_config=mem)
+            for b in blocks:
+                ttnn.deallocate(b)
+            return out
+        return split_columns()
+
+    def split_columns():  # the split before 2026-11-27 at verify shapes, timed next to split
         parts = [ttnn.slice(act, (0, 0, 0, j * cfg.inter), (1, 1, m, (j + 1) * cfg.inter)) for j in range(epd)]
         out = ttnn.concat(parts, dim=1, memory_config=mem)
         for t in parts:
@@ -287,14 +299,16 @@ def _routed_stages(moe, x, indices, weights):
 
     combined = combine()
     stages = {"dispatch": dispatch, "tilize": tilize, "gate_up": gate_up, "down": down, "combine": combine}
-    if not as_view:
+    is_view = by_rows and m == T  # no op
+    if not is_view:
         stages["split"] = split
+        stages["split_columns"] = split_columns
     if cfg.decode_glue and n <= ttnn.TILE_SIZE:
         from models.demos.qwen38_flash_next.tt.moe import weighted_sum_over_k
 
         expand, mask = moe._weight_selector(n)
         stages["weighted_sum"] = lambda: weighted_sum_over_k(combined, weights, expand, mask, mem)
-    made = [x_rm, idx_rm, dispatched, metadata, h, act, out, combined] + ([] if as_view else [per_expert])
+    made = [x_rm, idx_rm, dispatched, metadata, h, act, out, combined] + ([] if is_view else [per_expert])
     return stages, made
 
 
@@ -315,7 +329,7 @@ def test_moe_routed_stage_costs(mesh_device, k):
         total = 0.0
         for name, call in stages.items():
             ms = replay_ms(mesh_device, call)
-            total += ms
+            total += 0.0 if name == "split_columns" else ms  # the old split, for comparison only
             print(
                 f"MOE_ROUTED_STAGE k={k} dispatched_rows={n * moe.ep_size} stage={name} ms={ms:.4f} "
                 f"ms_per_{MODEL_MOE_LAYERS}_layers={ms * MODEL_MOE_LAYERS:.3f}",

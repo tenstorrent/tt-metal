@@ -168,15 +168,28 @@ def split_experts(act, epd, inter, memory_config, as_view):
     """[1, 1, m, epd*I] -> [1, epd, m, I] for the batched down projection. Returns (per-expert tensor, the tensor to
     free once the down projection has read it).
 
-    as_view (m one tile row, TILE layout, interleaved): expert j's columns are tiles j*I/32 .. (j+1)*I/32 - 1 of that
-    row, which is where [1, epd, m, I] keeps expert j's tiles, so the split is a view of act's buffer (no op); act
-    stays allocated until the down projection has read it through the view. Otherwise tile-aligned column slices +
-    concat (reshape + permute pads the expert dim to a tile and was ~5x slower on hardware, decode, Galaxy); act is
-    freed here."""
+    as_view (m a multiple of one tile row, TILE layout, interleaved): within one tile row (32 dispatched rows), expert
+    j's columns are tiles j*I/32 .. (j+1)*I/32 - 1 of that row, which is where [1, epd, 32, I] keeps expert j's tiles,
+    so the split of one tile row is a view of its buffer (no op). At m == 32 (a decode step) that is all: act stays
+    allocated until the down projection has read it through the view. At m > 32 (a speculative verify step's rows)
+    each tile row is sliced off (a tile-aligned row slice), viewed, and the views concatenated on the token dim: m / 32
+    slices and one concat instead of epd column slices and one concat (17 ops per layer at epd = 16; 3 at m = 64, 5 at
+    m = 128); the same values, moved. Otherwise tile-aligned column slices + concat (reshape + permute pads the expert
+    dim to a tile and was ~5x slower on hardware, decode, Galaxy); act is freed here."""
     m = act.shape[-2]
+    T = ttnn.TILE_SIZE
     if as_view:
-        assert m == ttnn.TILE_SIZE and act.layout == ttnn.TILE_LAYOUT and inter % ttnn.TILE_SIZE == 0
-        return ttnn.experimental.view(act, [1, epd, m, inter]), act
+        assert m % T == 0 and act.layout == ttnn.TILE_LAYOUT and inter % T == 0
+        if m == T:
+            return ttnn.experimental.view(act, [1, epd, m, inter]), act
+        width = act.shape[-1]
+        blocks = [ttnn.slice(act, (0, 0, r * T, 0), (1, 1, (r + 1) * T, width)) for r in range(m // T)]
+        ttnn.deallocate(act)
+        views = [ttnn.experimental.view(b, [1, epd, T, inter]) for b in blocks]
+        out = ttnn.concat(views, dim=2, memory_config=memory_config)
+        for b in blocks:  # the views share these buffers
+            ttnn.deallocate(b)
+        return out, out
     per_expert = [ttnn.slice(act, (0, 0, 0, j * inter), (1, 1, m, (j + 1) * inter)) for j in range(epd)]
     ttnn.deallocate(act)
     out = ttnn.concat(per_expert, dim=1, memory_config=memory_config)
@@ -961,7 +974,10 @@ class Qwen38MoE:
     def _routed_down(self, act, n, m, mem):
         """The batched expert down projection of act [1, 1, m, epd*I] -> [1, epd, m, H] (act freed)."""
         cfg, epd = self.cfg, self.experts_per_device
-        per_expert_act, act = split_experts(act, epd, cfg.inter, mem, as_view=cfg.decode_glue and m == ttnn.TILE_SIZE)
+        # By tile-row views when that takes fewer ops than one slice per expert (m / 32 row slices < epd: decode and
+        # verify shapes; a prefill's thousands of rows keep the expert slices).
+        by_rows = m % ttnn.TILE_SIZE == 0 and m // ttnn.TILE_SIZE < epd
+        per_expert_act, act = split_experts(act, epd, cfg.inter, mem, as_view=cfg.decode_glue and by_rows)
         out = ttnn.matmul(
             per_expert_act,
             self.w_down,
