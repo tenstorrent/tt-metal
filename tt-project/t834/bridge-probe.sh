@@ -42,8 +42,8 @@ last=$(stat -c %Y "$STAMP" 2>/dev/null || echo 0)
 if [ $((now - last)) -ge 900 ]; then
   touch "$STAMP"
   # the first call queues the read (rc 75); a call that returns an old answer is repeated once
-  timeout 40 "$TTP" gh-queue run -- pr view 66680 --repo tenstorrent/tt-metal --json headRefOid >/dev/null 2>&1
-  [ $? -eq 75 ] || timeout 40 "$TTP" gh-queue run -- pr view 66680 --repo tenstorrent/tt-metal --json headRefOid >/dev/null 2>&1
+  timeout 20 "$TTP" gh-queue run -- pr view 66680 --repo tenstorrent/tt-metal --json headRefOid >/dev/null 2>&1
+  [ $? -eq 75 ] || timeout 20 "$TTP" gh-queue run -- pr view 66680 --repo tenstorrent/tt-metal --json headRefOid >/dev/null 2>&1
 fi
 echo "t834: waiting for the user's workstation to run a tt-project gh bridge >= $NEED (newest version seen in the last 40 min: ${seen#NO })"
 exit 1
