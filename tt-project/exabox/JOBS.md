@@ -128,3 +128,5 @@ do not edit by hand. Times are America/Los_Angeles. Every job is one whole node,
 | 241727 | bh-glx-120-b04u08 | bh_wan_machines | device | 11-27 09:47:32 PST | 11-27 09:47:45 PST | FAILED rc=33 | t849 pre-check of bh-glx-120-b04u08, seconds, no device use: free hugepages, memory, chips that read all ones |
 | 241735 | bh-glx-120-a09u08 | bh_wan_machines | device | 11-27 09:49:03 PST | 11-27 09:49:04 PST | FAILED rc=32 | t849 pre-check of bh-glx-120-a09u08, seconds, no device use: free hugepages, memory, chips that read all ones |
 | 241736 | bh-glx-120-a07u02 | bh_wan_machines | device | never started | - | PENDING exit=0:0 | t832 low-res first steps, HyperFlow 8-step, 158 frames, Sol: default against k=2 and k=4 at 896x512, seeds 0 and 1 |
+| 241744 | bh-glx-120-a07u02 | bh_wan_machines | device | never started | - | PENDING exit=0:0 | t847: device profile of the small H3 step kernels at 9216 rows (item 2 of #806) |
+| 241745 | bh-glx-120-a06u08 | bh_wan_machines | device | never started | - | PENDING exit=0:0 | t847: H3 stage-start timing, one arm repeated against arms alternating (follow-up of #789) |
