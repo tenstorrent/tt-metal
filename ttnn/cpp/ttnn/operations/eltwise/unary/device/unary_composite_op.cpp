@@ -317,21 +317,22 @@ Tensor normalize_hw(const Tensor& y, const std::optional<MemoryConfig>& output_m
     // 2^-128. Only 1 / scale is needed. The rsqrt rides on the multiply by 1 / scale that forms the
     // factor, and 1 / scale goes first, so for a bfloat8_b input that factor is bfloat16, like 1 / scale.
     // The output needs d with its sign, so |d| is a tensor of its own. It sets the scale, the square
-    // overwrites it, and it is freed before the output is allocated.
-    Tensor abs_deviation = ttnn::abs(y_minus_mean_y, output_mem_config);
-    const Tensor scale_bits = detail::_deviation_scale_bits(abs_deviation, output_mem_config);
-    const Tensor reciprocal_of_scale = detail::_reciprocal_from_bits(scale_bits, output_mem_config);
-    Tensor scaled_var = detail::_mean_of_squares(y, abs_deviation, reciprocal_of_scale, output_mem_config);
+    // overwrites it, and it is freed before the output is allocated. As in _mean_squared_deviation_hw,
+    // every tensor before the output stays where y is; only the output goes to output_mem_config.
+    Tensor abs_deviation = ttnn::abs(y_minus_mean_y);
+    const Tensor scale_bits = detail::_deviation_scale_bits(abs_deviation, std::nullopt);
+    const Tensor reciprocal_of_scale = detail::_reciprocal_from_bits(scale_bits, std::nullopt);
+    Tensor scaled_var = detail::_mean_of_squares(y, abs_deviation, reciprocal_of_scale, std::nullopt);
     abs_deviation.deallocate();
     // The rsqrt writes its result in scaled_var's format before the multiply reads it, and makes inf of the zero tile
     // padding. In bfloat8_b that inf would flush the real value beside it to 0, so the rsqrt reads a bfloat16 copy.
     if (scaled_var.dtype() != DataType::FLOAT32 && scaled_var.dtype() != DataType::BFLOAT16) {
-        scaled_var = ttnn::typecast(scaled_var, DataType::BFLOAT16, output_mem_config);
+        scaled_var = ttnn::typecast(scaled_var, DataType::BFLOAT16);
     }
     const std::array rsqrt_of_scaled_var = {
         operations::unary::EltwiseUnaryWithParam{operations::unary::UnaryOpType::RSQRT}};
     Tensor inv_std = ttnn::multiply(
-        reciprocal_of_scale, scaled_var, std::nullopt, output_mem_config, std::nullopt, {}, {}, rsqrt_of_scaled_var);
+        reciprocal_of_scale, scaled_var, std::nullopt, std::nullopt, std::nullopt, {}, {}, rsqrt_of_scaled_var);
     return ttnn::multiply(y_minus_mean_y, inv_std, std::nullopt, output_mem_config);
 }
 
