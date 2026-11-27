@@ -71,7 +71,7 @@ for line in open(p).read().split("\n"):
     if line.startswith("<!-- t778-handover-end"): skip = False; continue
     if skip: continue
     if line.startswith("| 6 s (158 frames) |"): line = row
-    if line.startswith("The five candidates are idle and pass"):
+    if line.startswith("The four candidates are idle and pass"):
         out += ["<!-- t778-handover-start -->", hand, "", "```", nodes, "```", "", "<!-- t778-handover-end -->"]
     out.append(line)
 open(p + ".new", "w").write("\n".join(out))
@@ -104,7 +104,7 @@ First clip: 10Eros-Max, 6 s (158 frames), 1344x768, 9 steps (8 forwards), seed 0
 - blx04 (broker job 688): 1042 and 1049 ms/step, whole clip 9.66 and 9.70 s
 - clip md5 $MD5: $SAME
 
-Nodes: {node} ran the clip; no other node has run H3 for us yet. The wrapper tries your five bh_wan_machines candidates first (bh-glx-120-a07u08, -a06u02, -a07u02, -a06u08, -a09u02: health check passed, 32/32 chips), then fallback nodes in bh_110a_quad9, bh_110a_sc16 and bh_sc36_6 (never bh_sc36_2), and takes the first that has been idle 2 h. Kept off, all in bh_wan_machines: bh-glx-120-a08u02, -b02u02, -b02u08, -b03u02 (tray power faults, the data centre repairs them) and bh-glx-120-a09u08 (too little free host memory). The rest of the partition is drained, down or in use by others.
+Nodes: {node} ran the clip; no other node has run H3 for us yet. The wrapper tries four bh_wan_machines candidates first (bh-glx-120-a07u08, -a07u02, -a06u08, -a09u02: health check passed, 32/32 chips), then fallback nodes in bh_110a_quad9, bh_110a_sc16 and bh_sc36_6 (never bh_sc36_2), and takes the first that has been idle 2 h. Kept off, all in bh_wan_machines: bh-glx-120-a08u02, -b02u02, -b02u08, -b03u02 (tray power faults, the data centre repairs them) and bh-glx-120-a09u08 (too little free host memory). Held for others and refused by the wrapper: bh-glx-120-a06u02 and -a08u08. The rest of the partition is drained, down or in use by others.
 
 Wrapper: tt-project/exabox/submit.sh, guide and node table in tt-project/exabox/EXABOX.md, every job in tt-project/exabox/JOBS.md. Example:
 tt-project/exabox/submit.sh tt-project/worktrees/t764tip tt-project/exabox/jobs/h3-764.sh --with tt-project/t764/test_t764_drive.py --env T764_FRAMES=158 --env T764_ARMS=dense --wait-node 300 --repeat 6 --purpose "<task and what>"
@@ -116,7 +116,8 @@ Open problems:
 1. The exabox-login alias runs through your Mac and drops while it sleeps. Runs end by themselves on the cluster; results are fetched when the alias is back.
 2. A node may be taken only after 2 h idle, and the cluster's own health jobs count as use: its sweep of 22:22-22:30 PST kept the bh_wan_machines nodes from us until about 00:30 PST, so the first jobs went to whichever allowed node was free first.
 3. A device job is capped at 10 min, so a new tree or clip length needs several jobs to fill its caches (this clip came from device job $NJOBS of the run). The 10 s clip is not measured yet.
-4. At most 2 FastH3 jobs run on exabox at a time, and only numbers from the same node compare: exabox against blx04 places a node, it is not an A/B."""
+4. At most 2 FastH3 jobs run on exabox at a time, and only numbers from the same node compare: exabox against blx04 places a node, it is not an A/B.
+5. The first build job (239880) failed: Slurm carried the login node's limit of 512 processes into the job. Every job now raises its own limits; a job script that sets limits itself should not lower them."""
 res = {
  "status": "done",
  "summary": f"Exabox runs H3: 10Eros-Max 6 s dense on {node} (Slurm job {job}, run {run}): {rows}; blx04 job 688: 1042 and 1049 ms/step, 9.66 and 9.70 s. Clip md5 $MD5 ($SAME). Weights (111 G, sha256 checked), tree f5a3c0431f34 with build, env and caches are staged under /data/smarton/fasth3/. submit.sh ran end to end (sync, build job, device jobs, status, fetch); EXABOX.md has the node table and the example call, JOBS.md every job; committed at $HEADC. $QTXT. This hand-off was written model-free by tt-project/t778/finish778.sh after its checks passed.",

@@ -10,7 +10,7 @@ Slurm cluster; blx04 stays the first box. Use exabox when blx04's queue is the b
 - At most 2 FastH3 jobs on exabox at any time, counted for the whole account and across all callers (submits
   are serialised by a lock on the cluster; the wrapper refuses a third job). With `--wait-node` a caller that
   loses a node or the limit to another caller waits again instead of failing.
-- Before sbatch the wrapper refuses a node that is on the keep-off list (`FH_KEEP_OFF` in `remote/fh-lib.sh`),
+- Before sbatch the wrapper refuses a node that is on the keep-off list (`FH_KEEP_OFF` in `remote/fh-lib.sh`) or held for others (`FH_HELD`),
   that showed under 32 chips on the bus or bound in the cluster's last fabric health log, that has under 64 G
   of free host memory (`FH_MIN_FREE_G`), that has a job queued on it, or that one of our own jobs found unfit
   in the last 12 h (`/data/smarton/fasth3/nodes/<node>.bad`). Each job also checks chips and memory itself
@@ -115,21 +115,21 @@ not. All 16 nodes are Blackhole galaxies (32 chips). "CI health" is the cluster'
 | Node | Slurm | CI health 22:22-22:30 PST | Free memory | Quad's records | Use |
 |---|---|---|---|---|---|
 | bh-glx-120-a07u08 | idle | 32 chips on the bus, 32 bound; tests and triage PASS | 317 G | none | candidate 1 |
-| bh-glx-120-a06u02 | idle | 32/32; tests and triage PASS | 214 G | 0/32 chips since 11-12 (repaired since: 32/32 now) | candidate 2 |
-| bh-glx-120-a07u02 | idle | 32/32; tests PASS; triage WARN (PCIe bridge AER) | 321 G | under 32/32 chips, 52 refusals | candidate 3 |
-| bh-glx-120-a06u08 | idle | 32/32; tests and triage PASS | 239 G | 2 passes, 58 hangs | candidate 4 |
-| bh-glx-120-a09u02 | idle | 32/32; tests PASS; triage WARN (PCIe bridge AER) | 103 G | tray 4 lost | candidate 5 |
+| bh-glx-120-a06u02 | idle | 32/32; tests and triage PASS | 214 G | 0/32 chips since 11-12 (repaired since: 32/32 now) | **no: held for others** (lent to another person for reboot tests; project Quad's note, 11-26) |
+| bh-glx-120-a07u02 | idle | 32/32; tests PASS; triage WARN (PCIe bridge AER) | 321 G | under 32/32 chips, 52 refusals | candidate 2 |
+| bh-glx-120-a06u08 | idle | 32/32; tests and triage PASS | 239 G | 2 passes, 58 hangs | candidate 3 |
+| bh-glx-120-a09u02 | idle | 32/32; tests PASS; triage WARN (PCIe bridge AER) | 103 G | tray 4 lost | candidate 4 |
 | bh-glx-120-a09u08 | idle | 32/32; tests PASS; triage WARN | 8.6 G | about 6 G free memory | no: too little free host memory |
 | bh-glx-120-a08u02 | drained by the cluster when our build job 239740 was about to start, 22:19 PST (`Reason=prolog:hc:239740:smi_snapshot`): the health check every job's prolog runs could not read all chips, because tray 4 (8 of the 32 chips) has had no power since 05:22 PST 11-26 (data centre ticket DIIM-909) | failed at 07:02 PST (no device answer on one PCIe id) | - | tray 4 powered off since 05:22 PST 11-26 (DIIM-909) | **keep off** |
 | bh-glx-120-b02u02 | drained (`dev_count_check`) | - | - | tray power fault (DIIM-913) | **keep off** |
 | bh-glx-120-b02u08 | down | - | - | tray power fault (DIIM-963) | **keep off** |
 | bh-glx-120-b03u02 | drained (`dev_count_check`) | - | - | tray power fault (DIIM-912) | **keep off** |
-| bh-glx-120-a08u08 | drained ("erisc tests") | - | - | - | no |
+| bh-glx-120-a08u08 | drained ("erisc tests") | - | - | - | **no: held for others** (another user's hold; project Quad's note, 11-26) |
 | bh-glx-120-b03u08 | drained (held by a person) | - | - | - | no |
 | bh-glx-120-b04u08, b05u02 | down | - | - | - | no |
 | bh-glx-120-b04u02, b05u08 | allocated to other users | - | - | - | no |
 
-The five candidates are idle and pass every check except the 2 h idle rule: the CI sweep ended 22:30 PST, so
+The four candidates are idle and pass every check except the 2 h idle rule: the CI sweep ended 22:30 PST, so
 they may be taken from about 00:30 PST 11-27. Which of them really loads H3 is known only after a device job:
 the run folder's `node-<node>.txt` and `/data/smarton/fasth3/nodes/<node>.txt` hold what each job found.
 A drained node is never resumed by us; a keep-off node leaves `FH_KEEP_OFF` only when the data centre has
@@ -138,7 +138,7 @@ repaired it and the cluster's own health check passes again.
 ### Fallback nodes in other partitions (read 23:07 PST 2026-11-26)
 
 Since the coordinator's steer of 23:04 PST 11-26 the wrapper does not wait on `bh_wan_machines` alone: `--node auto`
-(the default) tries the five candidates above first, then the fallback nodes below in this order, and takes the
+(the default) tries the four candidates above first, then the fallback nodes below in this order, and takes the
 first that passes every check (2 h idle, plain idle state, health record, memory). So a `bh_wan_machines` node
 wins whenever one qualifies. The list is `FH_FALLBACK` in `remote/fh-lib.sh` ("node:partition"); `bh_sc36_2` and
 its sub-partitions are refused in `remote/fh-submit.sh`.
@@ -148,17 +148,27 @@ its sub-partitions are refused in `remote/fh-submit.sh`.
 | bh-glx-110-a10u02, a10u08, a10u14, a10u20 | `bh_110a_quad9` | idle | last cluster health check 11-07/11-08: 32/32, PASS | 253-295 G (a10u20 not read) | a 6 h job on all four, ended 21:11 PST 11-26 | fallback 1-4, from 23:11 PST |
 | bh-glx-110-a09u08 | `bh_110a_sc16` | idle | CI health 22:30 PST 11-26: 32/32, PASS | 231 G | CI health job, ended 22:30 PST | fallback 5, from 00:30 PST |
 | bh-glx-110-a09u20 | `bh_110a_sc16` | idle | CI health 22:30 PST 11-26: 32/32, PASS | 157 G | a user's job to 22:17 PST, CI health to 22:30 PST | fallback 6, from 00:30 PST |
-| bh-glx-110-a06u08 | `bh_sc36_6` | idle | none (no health log of it) | 229 G | a user's job, ended 17:58 PST 11-26 | fallback 7; the only node usable at 23:08 PST: our build job 239880 started on it at 23:10 PST and the prolog health check passed. As found: 64 cores, 32 chips at 1350 MHz, firmware 19.16.0.0 |
+| bh-glx-110-a06u08 | `bh_sc36_6` | idle | none (no health log of it) | 229 G | a user's job, ended 17:58 PST 11-26 | fallback 7; the only node usable at 23:08 PST: our build job 239880 started on it at 23:10 PST and the prolog health check passed. As found: 64 cores, 566 G memory (489 G available), 32 chips at 1350 MHz, firmware 19.16.0.0, root disk 98% full (we write to /data). Job 239880 failed after 3.5 min on the process limit below, not on the node; build job 239902 runs on it since 23:27 PST |
 | bh-glx-110-a01u14 | `bh_sc36_6` | idle | none | 210 G | another user's bring-up jobs every few hours (last 22:33 PST) | no |
 
 A fallback node without a fresh health record is checked by the job itself in its first seconds (32 chips,
 memory: exit 30 or 32, the node is then skipped for 12 h) and by the cluster's prolog check.
 
+## Process limits in a job
+
+Slurm here hands the submit shell's soft limits to the job (`PropagateResourceLimits=ALL`), and the login node
+allows 512 processes per user. A 64-core build, and likely a 32-chip run, needs more: build job 239880 died with
+`ccache: error: Failed to fork: Resource temporarily unavailable` and `cannot execute '.../cc1plus':
+posix_spawn: Operation not permitted`. `remote/fh-job.sbatch` now raises its soft limits to the node's hard
+limits at its start (2,318,132 processes and 131,072 open files on bh-glx-110-a06u08) and writes them into
+`node-<node>.txt` (`ulimit_u=`, `ulimit_n=`). `sbatch --propagate=NONE` is not a way out: this cluster answers
+it with `Batch job submission failed: Unspecified error`. A job script must not lower the limits again.
+
 ## Exabox against blx04 (dense, 10Eros-Max, 1344x768, 9 steps = 8 forwards, seed 0, LoFi)
 
 | Clip | blx04 (broker job 688) | exabox |
 |---|---|---|
-| 6 s (158 frames) | 1042 and 1049 ms/step; gen wall 9.66 and 9.70 s; clip md5 a38d0b828c08289b1323836d82cedb4c | not measured yet (run `smoke6s-1127T065117`, see `tt-project/t778/NOTES.md`) |
+| 6 s (158 frames) | 1042 and 1049 ms/step; gen wall 9.66 and 9.70 s; clip md5 a38d0b828c08289b1323836d82cedb4c | not measured yet (run `smoke6s-1127T072228`, see `tt-project/t778/NOTES.md`) |
 | 10 s (243 frames) | 1877 and 1889 ms/step | not measured |
 
 Use these only to place a node, never as an A/B: both arms of an A/B run on the same node in the same job.

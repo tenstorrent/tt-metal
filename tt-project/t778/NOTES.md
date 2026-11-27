@@ -5,7 +5,7 @@ State at 22:55 PST 2026-11-26 (exabox clocks are UTC = PST + 8 h).
 ## Done
 
 - Node table: `tt-project/exabox/EXABOX.md`, section "Nodes". Five candidates of partition `bh_wan_machines`
-  (a07u08, a06u02, a07u02, a06u08, a09u02) are idle and showed 32/32 chips in the cluster's CI health sweep
+  (a07u08, a07u02, a06u08, a09u02; a06u02 was one until Quad's note said it is held for others) are idle and showed 32/32 chips in the cluster's CI health sweep
   of 22:22-22:30 PST. Under the 2 h idle rule (a CI health job counts as another user's job) they may be taken
   from about 00:30 PST 11-27. Keep-off list (coordinator update 22:35 PST, tray power faults): a08u02
   (DIIM-909; drained by the cluster when our build job 239740 started, change #6367), b02u02, b02u08, b03u02.
@@ -59,6 +59,23 @@ candidates, so this run may wait behind them.
 
 Local watcher `watch778c` (detached, `tt-project/t778/watch778.sh`): reports each finished Slurm job of the
 run and records progress on order o93 every 100 min; it ends when the run ends or after 9 h.
+
+## Second launch (run 2998, 23:27 PST 11-26): run `smoke6s-1127T072228`
+
+Run `smoke6s-1127T065117` ended `RUN_RC=1`: its build job 239880 (bh-glx-110-a06u08, 23:10-23:13 PST) failed with
+`ccache: error: Failed to fork: Resource temporarily unavailable` and `riscv-tt-elf-g++: fatal error: cannot
+execute '.../cc1plus': posix_spawn: Operation not permitted`. Cause: Slurm carries the login node's soft limit
+of 512 processes into the job. Fix (commits 326ec0ff4746, 23d78d1298c6): `fh-job.sbatch` raises its soft limits
+to the node's hard limits. `sbatch --propagate=NONE` was tried and dropped: the cluster refuses such a submit
+(`Unspecified error`; two refused submits at 23:22 and 23:24 PST, no job made).
+
+The same launch command (same options, same job script) made run **`smoke6s-1127T072228`**, folder
+`/data/smarton/fasth3/runs/smoke6s-1127T072228`, done file `run.rc` there. Build job **239902** runs on
+bh-glx-110-a06u08 since 23:27 PST with `ulimit_u=2318132`, continuing the first build (291 steps left).
+Everywhere below, read `smoke6s-1127T072228` for `smoke6s-1127T065117`.
+
+Also in run 2998 (coordinator update 23:25 PST): bh-glx-120-a06u02 and bh-glx-120-a08u08 are held for others;
+`FH_HELD` in `remote/fh-lib.sh` makes `fh-submit.sh` refuse both before sbatch, and a06u02 left `FH_NODES`.
 
 ## Next step (on the wake)
 
