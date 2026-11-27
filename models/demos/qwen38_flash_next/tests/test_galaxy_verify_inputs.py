@@ -112,7 +112,7 @@ def test_packed_sets_unpack_like_separate_writes(mesh_device):
 
     owned, separate = [], []
     try:
-        sets = packed.device_sets(owned)
+        sets = model.verify_device_sets(packed, owned)
         for t, view in enumerate(packed.sets):
             one = SlotDecodeInputs()
             one.tokens, one.positions, one.active, one.width = view.tokens, view.positions, view.active, view.width
@@ -152,7 +152,7 @@ def test_one_set_equals_plain_decode_inputs(mesh_device):
     plain = model.decode_inputs(tokens, active)
     owned = []
     try:
-        (verify_set,) = packed.device_sets(owned)
+        (verify_set,) = model.verify_device_sets(packed, owned)
         differ = _differ(model, verify_set, plain)
         print(f"VERIFY_INPUTS k0: {len(differ)} fields differ {differ}")
         assert not differ, f"k = 0 verify inputs differ from plain decode inputs in {differ}"

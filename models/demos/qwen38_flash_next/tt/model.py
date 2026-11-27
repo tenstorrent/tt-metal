@@ -788,6 +788,15 @@ class Qwen38FlashNextModel:
             state[:, :, d] = state_rows(positions[d], takes[d])
         ttnn.copy_host_to_device_tensor(self._chain_state_host(state), self.mtp_chain_state, cq_id=DECODE_CQ)
 
+    def verify_device_sets(self, inputs, owned):
+        """Device: a verify step's input sets (VerifyInputs.device_sets) with their position packs built on device
+        from the row's state rows (verify_device_positions) -> [SlotDecodeInputs]; tensors made go into owned."""
+        build = None
+        if self.verify_device_positions:
+            ops, layout = self.pack_ops(), self.pack_layout()
+            build = lambda state_bits: build_pack_from_bits(ops, state_bits, layout)  # noqa: E731
+        return inputs.device_sets(owned, build_positions=build)
+
     def _check_rope_rows(self, positions, takes):
         """decode_fields' bound check for a state the device turns into a pack: ttnn.embedding does not check the RoPE
         rows it reads."""
@@ -3395,11 +3404,7 @@ class Qwen38FlashNextModel:
         """The main layers on a verify step's inputs -> (final residual [1, 1, n * cols, 4H] per mesh row, rows
         token-major; the VerifyPass). The unpacked inputs go into owned (the caller frees them after every pass that
         uses the VerifyPass's steps, the MTP head's included)."""
-        build = None
-        if self.verify_device_positions:
-            ops, layout = self.pack_ops(), self.pack_layout()
-            build = lambda state_bits: build_pack_from_bits(ops, state_bits, layout)  # noqa: E731
-        sets = inputs.device_sets(owned, build_positions=build)
+        sets = self.verify_device_sets(inputs, owned)
         steps = [self._decode_pass(step_in, owned) for step_in in sets]
         n = len(sets)
         # Token-major rows: mesh row r's row t * cols + c is user c's input t.

@@ -61,7 +61,7 @@ def _pass(model, gen, cfg, n, seed, owned):
     active = torch.ones(users, dtype=torch.bool)
     inputs = VerifyInputs(n)
     model.verify_inputs(_grid(model, gen, tokens, 0, shape=(n,)), _grid(model, gen, active, False, torch.bool), inputs)
-    steps = [model._decode_pass(s, owned) for s in inputs.device_sets(owned)]
+    steps = [model._decode_pass(s, owned) for s in model.verify_device_sets(inputs, owned)]
     return inputs, steps
 
 

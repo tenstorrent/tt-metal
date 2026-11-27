@@ -174,7 +174,7 @@ def _costs_by_part(mesh_device, model, gen, vocab, k, stack):
     def unpack(mode):
         def fn():
             made = []
-            sets = inputs.device_sets(made)
+            sets = model.verify_device_sets(inputs, made)
             for s in sets if mode == "verify" else sets[:1]:
                 model._decode_pass(s, made)
             return made
