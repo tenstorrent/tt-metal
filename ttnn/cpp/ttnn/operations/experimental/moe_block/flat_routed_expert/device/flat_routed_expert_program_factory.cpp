@@ -448,6 +448,31 @@ FlatProgramHandles add_flat_routed_expert_program(
         cfg.y_l1 && std::getenv("FLAT_PSEUDO_PORTS") ? uint32_t(std::atoi(std::getenv("FLAT_PSEUDO_PORTS"))) : 0u;
     options["zz_iso"] =
         std::getenv("FLAT_ISO") ? uint32_t(std::atoi(std::getenv("FLAT_ISO"))) : 0u;  // (MEASUREMENT ONLY)
+    {  // (MEASUREMENT: FLAT_W1_CORES, zz_probes.hpp)
+        uint32_t m[6] = {0, 0, 0, 0, 0, 0};
+        if (const char* e = std::getenv("FLAT_W1_CORES"); e != nullptr) {
+            std::string s(e);
+            for (size_t i = 0; i < s.size();) {
+                size_t j = s.find(';', i);
+                if (j == std::string::npos) {
+                    j = s.size();
+                }
+                const std::string xy = s.substr(i, j - i);
+                i = j + 1;
+                const size_t c = xy.find(',');
+                if (c == std::string::npos) {
+                    continue;
+                }
+                const uint32_t b = std::stoul(xy.substr(c + 1)) * 16 + std::stoul(xy.substr(0, c));
+                TT_FATAL(b < 192, "FLAT_W1_CORES: {}", xy);
+                m[b / 32] |= 1u << (b % 32);
+            }
+        }
+        for (uint32_t w = 0; w < 6; ++w) {
+            options[fmt::format("zz_w1m{}", w)] = m[w];
+        }
+    }
+    options["zz_no_math"] = std::getenv("FLAT_NO_MATH") ? uint32_t(std::atoi(std::getenv("FLAT_NO_MATH"))) : 0u;
     options["zz_flat_probes"] = std::getenv("FLAT_ZZ_PROBES") != nullptr && std::getenv("FLAT_ZZ_PROBES")[0] == '1';
     options["y_row_major_rows"] = 0;  // (the down kernels': their column width's)
     options["down_core_count"] = ND;

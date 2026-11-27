@@ -139,7 +139,9 @@ FORCE_INLINE void free_weight_block() {
 // (MEASUREMENT ONLY: gate_up_k_steps 0 - the per-step matmul_block loop, the A/B)
 constexpr bool k_steps_call = get_named_compile_time_arg_val("gate_up_k_steps") != 0;
 __attribute__((noinline)) void matmul_x_block_short(uint32_t x_index, uint32_t w_index, uint32_t rows) {
-    if constexpr (custom_mm) {
+    if constexpr (custom_mm && (zz::no_math & 1)) {  // (one K step: ~1/32 of the math)
+        custom_mm_block(x_cb, weight_cb, x_index, w_index, 0, 1, row_width, rows);
+    } else if constexpr (custom_mm) {
         custom_mm_block(x_cb, weight_cb, x_index, w_index, 0, x_block_k_tiles, row_width, rows);
     } else if constexpr (k_steps_call) {
         matmul_block_k(
@@ -155,7 +157,9 @@ __attribute__((noinline)) void matmul_x_block_short(uint32_t x_index, uint32_t w
 template <uint32_t FULL>
 FORCE_INLINE void matmul_x_block(uint32_t x_index, uint32_t w_index, uint32_t rows) {
     if (rows == FULL) [[likely]] {
-        if constexpr (custom_mm) {
+        if constexpr (custom_mm && (zz::no_math & 1)) {
+            custom_mm_block(x_cb, weight_cb, x_index, w_index, 0, 1, row_width, FULL);
+        } else if constexpr (custom_mm) {
             custom_mm_block(x_cb, weight_cb, x_index, w_index, 0, x_block_k_tiles, row_width, FULL);
         } else if constexpr (k_steps_call) {
             matmul_block_k(

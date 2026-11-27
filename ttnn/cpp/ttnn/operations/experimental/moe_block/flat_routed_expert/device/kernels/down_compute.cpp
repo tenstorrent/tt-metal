@@ -171,16 +171,18 @@ void compute_schedule() {
                             reads_per_load
                                 ? weight_block_in_region(load * blocks_per_expert + block, region_first_slot + block)
                                 : weight_block(entry * blocks_per_expert + block);
-                        custom_mm_block(
-                            h_cb,
-                            weight_cb,
-                            row + block * k_tiles_per_block * row_tiles,
-                            block_offset,
-                            0,
-                            k_tiles_per_block,
-                            columns,
-                            1,
-                            row_tiles);
+                        if constexpr ((zz::no_math & 2) == 0) {
+                            custom_mm_block(
+                                h_cb,
+                                weight_cb,
+                                row + block * k_tiles_per_block * row_tiles,
+                                block_offset,
+                                0,
+                                k_tiles_per_block,
+                                columns,
+                                1,
+                                row_tiles);
+                        }
                         if (frees_weights && row == rows - 1) {
                             cb_pop_front(weight_cb, block_tiles);
                             ++blocks_freed;
@@ -193,19 +195,21 @@ void compute_schedule() {
                             reads_per_load
                                 ? weight_block_in_region(load * blocks_per_expert + block, region_first_slot + block)
                                 : weight_block(entry * blocks_per_expert + block);
-                        matmul_block_k<true>(
-                            h_cb,
-                            weight_cb,
-                            row + block * k_tiles_per_block * row_tiles,
-                            block_offset + first_column,
-                            0,
-                            false,
-                            width,
-                            1,
-                            in0_block_k_tiles,
-                            k_tiles_per_block,
-                            columns,
-                            row_tiles);
+                        if constexpr ((zz::no_math & 2) == 0) {
+                            matmul_block_k<true>(
+                                h_cb,
+                                weight_cb,
+                                row + block * k_tiles_per_block * row_tiles,
+                                block_offset + first_column,
+                                0,
+                                false,
+                                width,
+                                1,
+                                in0_block_k_tiles,
+                                k_tiles_per_block,
+                                columns,
+                                row_tiles);
+                        }
                         if (frees_weights && last_pass && row == rows - 1) {
                             cb_pop_front(weight_cb, block_tiles);
                             ++blocks_freed;
@@ -220,16 +224,18 @@ void compute_schedule() {
                                                             load * blocks_per_expert + block, region_first_slot + block)
                                                       : weight_block(entry * blocks_per_expert + block);
                     }
-                    matmul_block(
-                        h_cb,
-                        weight_cb,
-                        row + k * row_tiles,
-                        block_offset + (k % k_tiles_per_block) * columns + first_column,
-                        0,
-                        false,
-                        width,
-                        1,
-                        in0_block_k_tiles);
+                    if constexpr ((zz::no_math & 2) == 0) {
+                        matmul_block(
+                            h_cb,
+                            weight_cb,
+                            row + k * row_tiles,
+                            block_offset + (k % k_tiles_per_block) * columns + first_column,
+                            0,
+                            false,
+                            width,
+                            1,
+                            in0_block_k_tiles);
+                    }
                     // the weights' last row (final column pass): each block goes as soon as it is used, so the next
                     // expert's blocks stream into the ring while this row still runs
                     if (frees_weights && last_pass && row == rows - 1 &&

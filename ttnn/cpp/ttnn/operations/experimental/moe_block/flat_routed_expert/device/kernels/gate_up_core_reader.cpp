@@ -137,10 +137,13 @@ void kernel_main() {
         *sem(flat_options::gate_up_mailbox_sem) = 1;
     }
     // (MEASUREMENT FLAT_GU_W_NOC1: this RISC reads the gate/up weights, on NOC1, with the NCRISC's args)
-    constexpr bool w_brisc = get_named_compile_time_arg_val("gate_up_w_brisc") != 0;
+    const bool w_brisc =
+        (get_named_compile_time_arg_val("gate_up_w_brisc") != 0 ||
+         (zz::w1_any && my_y[0] * 16 + my_x[0] < 192 &&
+          ((zz::w1m[(my_y[0] * 16 + my_x[0]) / 32] >> ((my_y[0] * 16 + my_x[0]) % 32)) & 1) != 0));
     GateUpWeightReads gr;
     bool g_done = true;
-    if constexpr (w_brisc) {
+    if (w_brisc) {
         while (*sem(flat_options::gate_up_mailbox_sem) != 2) {
             invalidate_l1_cache();
         }
@@ -418,7 +421,7 @@ void kernel_main() {
     }
     *sem(flat_options::x_consumed_sem) = x_cons;
     *sem(flat_options::x_end_sem) = x_cons + 1;
-    if constexpr (w_brisc) {
+    if (w_brisc) {
         gr.finish();
     }
     noc_async_write_barrier();

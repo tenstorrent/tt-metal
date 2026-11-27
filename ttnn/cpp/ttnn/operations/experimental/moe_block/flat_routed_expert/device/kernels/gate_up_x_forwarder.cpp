@@ -79,8 +79,11 @@ void kernel_main() {
     bool g_done = true;
     volatile tt_l1_ptr uint32_t* mailbox =
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(schedule_scratch(ScratchOwner::Ncrisc));
-    constexpr bool w_brisc = get_named_compile_time_arg_val("gate_up_w_brisc") != 0;
-    if constexpr (w_brisc) {
+    const bool w_brisc =
+        (get_named_compile_time_arg_val("gate_up_w_brisc") != 0 ||
+         (zz::w1_any && my_y[0] * 16 + my_x[0] < 192 &&
+          ((zz::w1m[(my_y[0] * 16 + my_x[0]) / 32] >> ((my_y[0] * 16 + my_x[0]) % 32)) & 1) != 0));
+    if (w_brisc) {
         // (MEASUREMENT FLAT_GU_W_NOC1: the receiver reads the weights on NOC1 - its args in this RISC's second scratch)
         volatile tt_l1_ptr uint32_t* mailbox_set = sem(flat_options::gate_up_mailbox_sem);
         while (*mailbox_set == 0) {
@@ -92,6 +95,7 @@ void kernel_main() {
             wa[i] = moe_block_args::arg(6 + i);
         }
         *mailbox_set = 2;
+        ZZ_EMIT("ZZ-GU-W1", 1u);
     } else {
         volatile tt_l1_ptr uint32_t* mailbox_set = sem(flat_options::gate_up_mailbox_sem);
         while (*mailbox_set == 0) {
@@ -107,6 +111,7 @@ void kernel_main() {
             sem(flat_options::gate_up_grant_sem),
             sem(flat_options::gate_up_data_sem));
         g_done = gr.total == 0;
+        ZZ_EMIT("ZZ-GU-BANK", gr.bank);
     }
     // a short last sub-block: its blocks' pieces past its row tiles holding tokens carry nothing - counted (XARR), not
     // written. The entries (sub-blocks | last one's row tiles << 16) follow the loads list in the mailbox.

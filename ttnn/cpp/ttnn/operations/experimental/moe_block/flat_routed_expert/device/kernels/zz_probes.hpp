@@ -18,6 +18,25 @@ inline constexpr bool on = get_named_compile_time_arg_val("zz_flat_probes") != 0
 // gate/up weight reads, 2 down weight reads, 4 x DRAM reads, 8 x helper -> primary landing writes, 16 x primary ->
 // snake head writes, 32 x snake forwarding, 64 h gate/up -> down chain heads, 128 h along the down chains, 256 y writes
 inline constexpr uint32_t iso = get_named_compile_time_arg_val("zz_iso");
+// (host FLAT_NO_MATH: 1 the gate/up matmuls skipped, 2 the down matmuls skipped - every CB and count kept; timing only)
+// (host FLAT_W1_CORES="x,y;x,y..." (NOC0 coordinates): those gate/up cores read their weights on the receiver BRISC,
+// NOC1 - FLAT_GU_W_NOC1 a core; bit y * 16 + x of the 6 words)
+inline constexpr uint32_t w1m[6] = {
+    get_named_compile_time_arg_val("zz_w1m0"),
+    get_named_compile_time_arg_val("zz_w1m1"),
+    get_named_compile_time_arg_val("zz_w1m2"),
+    get_named_compile_time_arg_val("zz_w1m3"),
+    get_named_compile_time_arg_val("zz_w1m4"),
+    get_named_compile_time_arg_val("zz_w1m5")};
+constexpr bool w1_any_f() {
+    uint32_t a = 0;
+    for (uint32_t w : w1m) {
+        a |= w;
+    }
+    return a != 0;
+}
+inline constexpr bool w1_any = w1_any_f();
+inline constexpr uint32_t no_math = get_named_compile_time_arg_val("zz_no_math");
 // preload emulation (host FLAT_PRE_X / FLAT_PRE_W; timing only, the data is garbage): the first pre_x x sub-blocks
 // count as already in every gate/up core's x ring (not sent by the primaries, not forwarded), the first pre_w loads'
 // gate/up and down weights as already landed (not read)

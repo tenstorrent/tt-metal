@@ -26,6 +26,78 @@ void kernel_main() {
     constexpr uint32_t seg = 2048;
     const uint32_t role = get_arg_val<uint32_t>(0);
     const uint32_t ring = get_write_ptr(tt::CBIndex::c_0);
+    if (role >= 2) {
+        // timed (MEASUREMENT, dram_mix_bench.py): read for `cycles` from the kernel's start, then record the bytes.
+        // role 2 x: the gather pattern above, repeated (sub-block, super-block j of this reader's turn), `batch` chunks
+        // of 32 rows of 2 KB in flight. role 3 weight-like: pages bank, bank + 8, ... of the hog buffer, `inflight`
+        // reads of pbytes in flight (a barrier per wave). args: 1 buffer, 2 cycles, then x: 3 rows, 4 soff, 5 stride, 6
+        // nsb, 7 mt, 8 batch, 9 idx address; weight-like: 3 bank, 4 pages in its bank, 5 page bytes, 6 inflight
+        const uint32_t cycles = get_arg_val<uint32_t>(2);
+        uint64_t bytes = 0;
+        const uint32_t t0 = get_timestamp_32b();
+        if (role == 2) {
+            const uint32_t rows = get_arg_val<uint32_t>(3), soff = get_arg_val<uint32_t>(4),
+                           stride = get_arg_val<uint32_t>(5), nsb = get_arg_val<uint32_t>(6),
+                           mt = get_arg_val<uint32_t>(7), batch = get_arg_val<uint32_t>(8);
+            const auto xg = TensorAccessor(ax, get_arg_val<uint32_t>(1), row_bytes);
+            const uint32_t idx_l1 = get_write_ptr(tt::CBIndex::c_1);
+            const auto ig = TensorAccessor(ai, get_arg_val<uint32_t>(9), rows * 4);
+            noc_async_read(ig.get_noc_addr(0), idx_l1, rows * 4);
+            noc_async_read_barrier();
+            volatile tt_l1_ptr uint32_t* idx = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(idx_l1);
+            DeviceZoneScopedN("XT");
+            const uint32_t sub_rows = mt * 32, subs = rows / sub_rows;
+            uint32_t g = soff, in_batch = 0;
+            while (get_timestamp_32b() - t0 < cycles) {
+                const uint32_t s = (g / nsb) % subs, j = g % nsb;
+                g += stride;
+                for (uint32_t m = 0; m < mt; ++m) {
+                    const uint32_t dst = ring + in_batch * 32 * seg, r0 = s * sub_rows + m * 32;
+                    for (uint32_t r = 0; r < 32; ++r) {
+                        noc_async_read(xg.get_noc_addr(idx[r0 + r], j * seg), dst + r * seg, seg);
+                    }
+                    bytes += 32 * seg;
+                    if (++in_batch == batch) {
+                        noc_async_read_barrier();
+                        in_batch = 0;
+                    }
+                }
+            }
+            noc_async_read_barrier();
+        } else {
+            const uint32_t bank = get_arg_val<uint32_t>(3), npages = get_arg_val<uint32_t>(4);
+            const uint32_t pbytes = get_arg_val<uint32_t>(5), inflight = get_arg_val<uint32_t>(6);
+            const auto hg = TensorAccessor(ah, get_arg_val<uint32_t>(1), pbytes);
+            DeviceZoneScopedN("WT");
+            // (rolling, as the op's weight readers: transaction id a slot, a new read as soon as the oldest landed)
+            uint32_t p = 0, iss = 0, done = 0;
+            const uint64_t b0 = get_noc_addr_from_bank_id<true>(bank, get_arg_val<uint32_t>(1));
+            (void)hg;
+            while (get_timestamp_32b() - t0 < cycles) {
+                while (iss - done < inflight) {
+                    const uint32_t i = iss % inflight;
+                    noc_async_read_set_trid(1 + i);
+                    noc_async_read(b0 + p * pbytes, ring + i * pbytes, pbytes);
+                    p = p + 1 == npages ? 0 : p + 1;
+                    ++iss;
+                }
+                while (!noc_cmd_buf_ready(noc_index, read_cmd_buf)) {
+                }
+                while (done < iss && ncrisc_noc_read_with_transaction_id_flushed(noc_index, 1 + done % inflight)) {
+                    ++done;
+                    bytes += pbytes;
+                }
+            }
+            noc_async_read_barrier();
+            noc_async_read_set_trid(0);
+        }
+        if (role == 2) {
+            DeviceTimestampedData("XBYTES", (uint32_t)(bytes >> 10));
+        } else {
+            DeviceTimestampedData("WBYTES", (uint32_t)(bytes >> 10));
+        }
+        return;
+    }
     if (role == 0) {
         const uint32_t rows = get_arg_val<uint32_t>(2), soff = get_arg_val<uint32_t>(3),
                        stride = get_arg_val<uint32_t>(4);

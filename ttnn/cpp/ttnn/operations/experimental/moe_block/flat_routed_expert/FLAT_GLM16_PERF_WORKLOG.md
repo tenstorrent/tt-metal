@@ -816,3 +816,67 @@ read - the x supply n / (n - 1)x as fast, fewer DRAM bytes too, so it overstates
 
 ~1.5x the x supply (the 4-reader rate of x_read_bench) is worth <= ~1.7% at M 320, ~1% at M 80, nothing at M 480 - and
 part of that is the skipped bytes. Not built.
+
+## Why DRAM utilization drops with M (steady-state DRAM mix bench + no-math runs)
+
+Question: DRAM utilization goes from ~90% (M 80) to ~81% (M 320) and ~69% (M 480). Is the DRAM worse at mixed x /
+weight traffic, or is something else the limit before the math is?
+
+### 1. The DRAM under a constant mix (zz_noc_bench/dram_mix_bench.py, MEASUREMENT ONLY)
+
+Every reader reads nonstop for 400 us (x_read_kernel.cpp roles 2 / 3), bytes counted per reader. x readers: today's
+gather pattern (2 KB pieces of interleaved bf16 rows through a shuffled row index), the 2 helpers first, then the
+primaries, then free cores, BRISC on NOC1 unless noted. Weight-like readers: N a bank on the free cores nearest the
+bank's NOC0 optimal core, each reading only its bank, 8 KB reads, D in flight (rolling, transaction ids), NOC0.
+
+| x readers | weight readers | x GB/s | weights GB/s | total GB/s (% 512) | x share |
+|---|---|---|---|---|---|
+| 2 | - | 110.8 | - | 110.8 | 100% |
+| 4 | - | 152.7 | - | 152.7 | 100% |
+| - | 1 a bank, 16 KB x 8 | - | 511.1 | 511.1 (99.8%) | 0 |
+| 2 | 4 a bank, depth 2 | 99.6 | 409.7 | 509.3 (99.5%) | 19.6% |
+| 2 | 12 a bank, depth 1 / 2 | 99.6 | 410.6 | 510.2 (99.6%) | 19.5% |
+| 4 | 12 a bank | 143.5 | 367.1 | 510.6 (99.7%) | 28.1% |
+| 8 | 12 a bank | 190.1 | 323.2 | 513.3 (100%) | 37.0% |
+| 2 on NOC0 | 12 a bank | 12.5 | 491.6 | 504.0 (98.4%) | 2.5% |
+
+The DRAM holds ~510 GB/s at any x share from 0 to 37% (the op needs 4-20%). The mix costs nothing; only x on the
+weights' NoC (NOC0) starves x.
+
+### 2. The op without the math (FLAT_NO_MATH, timing only)
+
+FLAT_NO_MATH=1: gate/up matmul calls take 1 K step (~1/32 of the math; skipping the custom_mm call entirely hangs:
+LLK state); 2: down matmul calls skipped; 3: both. GLM 4x4 uniform, us (DRAM floor = the call's bytes / 510):
+
+| M | today | NO_MATH 3 | DRAM floor | DRAM util today |
+|---|---|---|---|---|
+| 80 | 796.5 | 782.7 | 713 | 89.5% |
+| 160 | 893.4 | 878.4 | 761 | 85.2% |
+| 240 | 962.5 | 938.6 | 808 | 84.0% |
+| 320 | 1054.0 | 1012.9 | 855 | 81.1% |
+| 480 | 1371.3 | 1302.9 | 950 | 69.3% |
+
+The math is not what holds the DRAM back: without it the op is 2-5% faster. NO_MATH 3 + FLAT_ISO at M 320: only the
+weight streams (508) 722.9, only the x path / h / y (3) 724.2, nothing (511) 445.5 (the helpers' tilize: XT span 418
+us, busy), all of it 1012.9. At M 160: 710.6 / 457.5 / 253.7 / 878.4.
+
+### 3. What it is: the snake couples every gate/up core to the one starved of weights
+
+Probes, real M 240 (962 us): gate/up x wait 221 us median, weight wait 39 median - but weight wait + x wait is ~265
+us on every one of the 64 cores (M 320: ~135). A few cores wait for weights 120-240 us; the snake (40 / 24 cores in
+series, ring slots freed only when consumed and forwarded) holds every other core to their pace, as x wait. Upstream:
+the west primary waits 314 us for head slots, the east one 346 us for data (its helpers held by the west's landing
+credits).
+
+The starved cores share a bank with cores that are not (bank 3: (3,6) 239 us, (5,6) 188, (4,6) 88, the rest ~30).
+Moving the worst 5 to NOC1 weight reads (FLAT_W1_CORES, the receiver BRISC): those become fast, others of the same
+banks become the starved ones ((4,6) 202, (3,7) 190, (4,7) 209), 962 -> 953 us. One core of a bank always loses
+the bank's arbitration for a while, and the coupling turns its loss into everyone's.
+
+Capping read-ahead (FLAT_W_CAP: 40 / 32 / 24 slots) only slows it: 963 / 982 / 1041 us; 16 deadlocks (measurement
+only; the board was reset).
+
+What would keep the DRAM at ~90% until the math binds: fair progress among a bank's readers (no core falls behind the
+others of its bank: the per-bank token, or a shared per-bank progress counter that a core more than L chunks ahead
+waits on), or less coupling (more x ring slack - L1-limited today). Upper bound at M 240: the floor is 808 us (-16%);
+how much fairness gets of it is not measured.
