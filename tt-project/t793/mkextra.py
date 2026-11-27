@@ -5,7 +5,7 @@ out = sys.argv[1]
 left = ("Not measured here: HyperFlow with stage lines (its rows are #772's) and the all-sparse arm at 6 s (still derived: 4.3 s). "
         "The 6 s, 5 s, fl2v and all-sparse cells were planned for exabox but ran on blx04 (one 10-minute broker job, 811, 451 s): "
         "a 6 s cell cannot finish in a 10-minute job on exabox, where each untimed warm-up generation takes 135-169 s against about 30 s on blx04. "
-        "The exabox run gave the paired 10 s row (4 device jobs, 40 node-minutes) and was then ended. "
+        "The exabox run gave the paired 10 s row (4 device jobs of at most 10 minutes, 28.5 node-minutes used) and was then ended. "
         "Clip times on blx04 carry a VAE decode swing of up to 1 s or more per rep while the host is busy (load average about 115); the per-step figures are steady to a few ms.")
 e = {"rows": [], "recon": [], "dist": [], "left": left, "result": {
  "summary": "The scoreboard is complete: all seven cells of the spec are measured with stage lines (10Eros-Max 10 s, 6 s, 5 s and fl2v 6 s; LightX2V 10 s and 6 s; standard H3 50 steps 6 s), plus the 10 s arm with all four forwards sparse, and every paired row reconciles to a residue of 0.000 s. New in this run: standard H3 (blx04 job 797: 60.25 s dense, 43.67 s Sol, 1.42x per step), the paired 10Eros-Max 10 s row from exabox (Slurm 240611: 10.51 -> 8.56 s, 1.43x), and blx04 job 811 with four cells in one model load (6 s 5.47 -> 4.62 s, 1.36x; 5 s 4.63 -> 3.70 s, 1.26x; fl2v 6 s 6.17 -> 6.52 s, 1.21x, Sol clip slower because of a busy-host VAE decode; 10 s all-sparse 8.09 s against 8.66 s default Sol). No row meets either line: the closest to NVIDIA's 3.73 s is 8.00 s (2.14x), and the best sparse-step ratio is 1.43x against the 1.55x line. The exabox run was ended because its 10-minute jobs cannot finish a 6 s cell; no job over 10 minutes was queued. Notes and the plan rows in t775 are committed; o93 progress and receipt recorded. Per-arm progress was not added to the driver (a blx04 cell runs whole in one process, and a row from arms of two jobs would break the one-job rule).",
@@ -18,7 +18,7 @@ e = {"rows": [], "recon": [], "dist": [], "left": left, "result": {
              "eros_fl2v_6s_dense_s": 6.17, "eros_fl2v_6s_sol_s": 6.52, "eros_fl2v_6s_step_ratio": 1.21,
              "h3_50step_6s_dense_s": 60.25, "h3_50step_6s_sol_s": 43.67, "h3_50step_step_ratio": 1.42,
              "lightx2v_10s_dense_s": 12.21, "lightx2v_10s_sol_s": 9.85, "lightx2v_6s_dense_s": 6.17, "lightx2v_6s_sol_s": 5.02, "lightx2v_step_ratio": 1.43,
-             "closest_to_nvidia_10s_x": 2.14, "blx04_jobs_batched": 4, "blx04_box_minutes_batched": 23.7, "exabox_device_jobs": 4, "exabox_node_minutes": 40},
+             "closest_to_nvidia_10s_x": 2.14, "blx04_jobs_batched": 4, "blx04_box_minutes_batched": 23.7, "exabox_device_jobs": 4, "exabox_node_minutes": 28.5},
  "tried": [
   {"title": "Sol default against dense, 10Eros-Max 10 s, paired in one exabox job (240611)", "outcome": "kept", "result": "10.51 -> 8.56 s; step 1.43x; residue 0.000 s"},
   {"title": "Sol with all 4 forwards sparse against default Sol, 10Eros-Max 10 s, blx04 job 811", "outcome": "kept", "result": "8.66 -> 8.09 s; first forward 1.88 -> 1.44 s; residue 0.000 s"},

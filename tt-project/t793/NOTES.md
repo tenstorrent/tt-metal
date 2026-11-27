@@ -134,7 +134,7 @@ replaced too (old copy kept beside it as `test_t793_alt.py.before-release-fix`).
 behaviour: one cell per job, progress kept.
 
 Jobs and box time so far for the batched rows: blx04 2 jobs (769: 259 s, 787: 255 s; 8.6 box-minutes, 20 gens);
-exabox 1 CPU build job (240160) and 1 device job (240207, 10 node-minutes, kernel compile only, no row).
+exabox 1 CPU build job (240160) and 1 device job (240207, 9.3 node-minutes of its 10-minute limit, kernel compile only, no row).
 
 ## Measured, batched form: 10Eros-Max 10 s paired (exabox) and standard H3 50 steps 6 s (blx04)
 
@@ -245,7 +245,8 @@ ONE job. The second cell of job 811 is the first device run of the `release_trac
 failure).
 
 Jobs and box time for the batched rows, all: blx04 4 jobs (769: 259 s, 787: 255 s, 797: 458 s, 811: 451 s with
-all four cells of `alt2.plan`; 23.7 box-minutes, 70 gens); exabox 1 CPU build job and 4 device jobs (40 node-minutes, 1 cell).
+all four cells of `alt2.plan`; 23.7 box-minutes, 70 gens); exabox 1 CPU build job and 4 device jobs (10-minute limit each; 28.5 node-minutes used by the Slurm records in
+`tt-project/exabox/JOBS.md`: 9.3, 6.6, 8.0 and 4.5; 1 cell), and one more queued job (240741) cancelled before it started.
 
 ## Reconciliation of the 10 s 4-forward row
 
