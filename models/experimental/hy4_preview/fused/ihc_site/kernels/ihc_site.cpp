@@ -61,6 +61,9 @@
 #pragma GCC optimize("O2")
 #elif defined(HY4_IHC_OPT_SIZE) && HY4_IHC_OPT_SIZE == 3
 #pragma GCC optimize("Oz")
+#elif defined(HY4_IHC_OPT_SIZE) && HY4_IHC_OPT_SIZE == 4 && (defined(TRISC_UNPACK) || defined(TRISC_PACK))
+// (4: -Os on the unpack and the pack thread only; the math thread, where the kernel's time is, stays at -O3)
+#pragma GCC optimize("Os")
 #endif
 #include "api/compute/cb_api.h"
 #include "api/compute/common.h"
