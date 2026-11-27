@@ -4,7 +4,7 @@
 
 The TTNN IsIn operation, `ttnn.experimental.isin`, checks, for every value of an `elements` tensor, whether the same value appears anywhere in a `test_elements` tensor.
 
-The operation is a host-side wrapper around a single device operation. The wrapper flattens both inputs to 1-D row-major tensors. The device operation splits `elements` into chunks that fit in a core's L1 memory and assigns whole chunks to cores. Each core compares every value of its chunks with the values of `test_elements`, one pair at a time, until it finds a match. The comparisons run on one of the core's data-movement processors. Finally, the wrapper restores the shape and layout.
+Both tensors are flattened: isin treats each of them as one 1-D list of values instead of processing rows independently.
 
 ## Brief Functional Description
 
@@ -33,30 +33,7 @@ isin(elements, test_elements, invert=True) -> [[T, F, T],
 
 #### TTNN
 
-```python
-import torch
-import ttnn
-
-device = ttnn.open_device(device_id=0)
-
-elements = ttnn.from_torch(torch.tensor([[1, 2, 3], [4, 5, 6]]), dtype=ttnn.int32, device=device)
-test_elements = ttnn.from_torch(torch.tensor([2, 5, 9]), dtype=ttnn.int32, device=device)
-
-mask = ttnn.experimental.isin(elements, test_elements)
-print(ttnn.to_torch(mask))
-# tensor([[         0, 4294967295,          0],
-#         [         0, 4294967295,          0]], dtype=torch.uint32)
-print(ttnn.to_torch(mask) != 0)
-# tensor([[False,  True, False],
-#         [False,  True, False]])
-
-inverted = ttnn.experimental.isin(elements, test_elements, invert=True)
-print(ttnn.to_torch(inverted) != 0)
-# tensor([[ True, False,  True],
-#         [ True, False,  True]])
-
-ttnn.close_device(device)
-```
+See `test_isin` in [`tests/ttnn/docs_examples/test_data_movement_examples.py`](../../../../../../../tests/ttnn/docs_examples/test_data_movement_examples.py).
 
 #### Metalium
 
