@@ -828,11 +828,12 @@ def test_k31_packed_pipeline_matches_one_rank(mesh_device, device_params, traced
             programs = mesh_device.num_program_cache_entries()
             assert rt1.prefill_forward(act, caches1, chunks) is None
             compiled[1] += mesh_device.num_program_cache_entries() - programs
+            # Layer by layer in pack order. Empty positions send none: they skip attention, traced too.
             want = [
                 (c.slot_id, c.actual_start, c.actual_end)
+                for _ in range(acks_per_chunk)
                 for c in chunks
                 if not c.is_empty
-                for _ in range(acks_per_chunk)
             ]
             got = _read_d2h_records(d2h, len(want))
             assert got == want, f"forward {f}: D2H records {got} != {want}"
