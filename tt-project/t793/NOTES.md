@@ -1,6 +1,6 @@
 # t793: same-clip scoreboard for the 3.7 s target (o93, plan #775 task A; continues #784)
 
-Status 03:15 PST 11-27: measured so far are the two 10 s 10Eros-Max rows (one-arm jobs, reconciled below) and, in
+Status 03:08 PST 11-27: measured so far are the two 10 s 10Eros-Max rows (one-arm jobs, reconciled below) and, in
 the batched form, LightX2V at 10 s and 6 s (blx04 jobs 769 and 787; section "Measured, batched form"). Still to run:
 the five 10Eros-Max cells on exabox (chain `exachain793`: tree built, kernels compiled once, the next job is queued
 behind other FastH3 jobs) and standard H3 at 50 steps on blx04 (chain `chain793alt`, waits for a gap between users'
@@ -81,7 +81,7 @@ It failed in the untimed switch gen of the next cell (158 frames). First error l
 job_s=259` / `[t793] lightx2v did not pass`. Cause: a fault of this task's driver, not of the model or the box. At a
 cell start the driver released only the denoise traces; the audio decoder's trace of the last clip length stayed
 live, and the vocoder refuses its eager warm for a new shape while another of its traces is live
-(`vocoder_ltx.py:485-497`). The chain's next job (787) ran the 6 s cell alone and passed. Fix (03:10 PST, driver
+(`vocoder_ltx.py:485-497`). The chain's next job (787) ran the 6 s cell alone and passed. Fix (03:05 PST, driver
 only, checked by `py_compile`, not yet run on a device): `_force_cold` now calls `pipeline.release_traces()`, the
 pipeline's own full release, as #790's driver does since its job 782. The copy in the queued exabox run's folder was
 replaced too (old copy kept beside it as `test_t793_alt.py.before-release-fix`). Worst case of the fix is the old
@@ -204,11 +204,11 @@ HyperFlow is in acceptance line 2 but not in this task's cell list; its dense an
   job (so its job starts at once and is not cancelled in the queue by sulphur's users-first guard), and tries a line
   up to 12 times while it makes progress or was preempted. State `alt1.state`, results `alt1.results`, end marker
   `alt1.done`. Tree `tt-project/worktrees/t772` at 60a701ca0a6f, caches `/home/smarton/fasth3/data/t772/{jit,dit_cache/all}`.
-- Exabox run `t793-e1-1127T095047` (node bh-glx-120-a07u08, AI clock 32x1350) at 03:15 PST: CPU build job 240160
+- Exabox run `t793-e1-1127T095047` (node bh-glx-120-a07u08, AI clock 32x1350) at 03:08 PST: CPU build job 240160
   done (02:16 PST); device job 240207 (02:43-02:53 PST) compiled kernels for the new tree until pytest's timeout
   (kernel cache 0 -> 2332 M, no cell done, exit 75 by design: `[exa793] progress kept, cells left: run it again`);
   job 240329 (repeat 2 of 12) is pending behind six other FastH3 jobs for the two nodes FastH3 may use.
-- blx04 chain at 03:15 PST: unit `lx2v` done (jobs 769, 787); unit `h3-50` waits for a broker with no job running or
+- blx04 chain at 03:08 PST: unit `lx2v` done (jobs 769, 787); unit `h3-50` waits for a broker with no job running or
   queued (sulphur's and #790's jobs hold it).
 - What changed for user msgs 1057 and 1064 (orders o126, o128): the blx04 jobs no longer wait for 03:00 PST or for
   sulphur's stream-proof file; they run in the gaps as preemptable batch jobs after `ttp occupancy blx04 --step test`
@@ -244,6 +244,8 @@ the cell as not reported when it fails.
 
 1. Wait: `tt-project/t793/probe793.sh` (passes when both chains have ended, or 90 min after the first one ended,
    or at the time limit in `probe.limit`).
+   A wake at the time limit (04:55 PST 11-27) while the exabox run is still going: `tt-project/exabox/submit.sh
+   fetch t793-e1-1127T095047` brings the cells finished so far; commit their rows, then wait again.
 2. Read `exa.results` and `alt1.results`; for a failed job quote its last 20 log lines and first error line
    (exabox: `job-<id>.out` in the fetched run folder; blx04: `out_alt/logs/` and `tt-device-mcp logs`).
 3. `python3 tt-project/t793/table793alt.py` -> the full table here, with each row's distance to NVIDIA's figure
