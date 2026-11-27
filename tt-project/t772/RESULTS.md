@@ -49,3 +49,13 @@ whole clip = to first step done (prompt, setup, dense first step) + 3 later step
 
 Sol saves 0.83 s (t2v) and 0.58-0.74 s (fl2v) in the 3 later steps; the first step is dense and costs 0.03-0.24 s more with
 Sol; the stage after denoise moves between 0.96 and 2.12 s from clip to clip and hides the saving in two rows (n=2 each).
+
+## Base H3 (50 steps, t2v, seed 0), 6 s, blx04 job 768 (dense and Sol in one job, one model load)
+| arm | dense + sparse steps | ms/step dense | ms/step sparse | x step | clip s | x clip | PSNR dB | audio cos | box |
+|---|---|---|---|---|---|---|---|---|---|
+| dense | 49 + 0 | 1200 | - | 1.00 | 61.34 | 1.00 | - | - | blx04 |
+| nv10 (NVIDIA's recipe: 10 dense steps, 2 dense layers, tau 1.0, no sinks) | 10 + 39 | 1202 | 832 | 1.44 | 45.88 | 1.34 | 21.7 | 0.51 | blx04 |
+
+Reconciliation: 39 sparse steps x 369 ms = 14.34 s in the steps; setup and first step +0.01 s; after denoise 2.09 -> 0.96 s
+(1.14 s, the clip-to-clip swing of that stage, not Sol); sum 15.46 s = the clip change, residue 0.00 s. Quality on one seed is
+below the first-pass marks (23 dB, audio 0.88): no pass yet, base stays dense until VBench and the 5-seed look.
