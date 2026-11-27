@@ -225,6 +225,14 @@ class MiniMaxH3Attention(Module):
             fp32_dest_acc_en=True,
             packer_l1_acc=True,
         )
+        # The to_qkv matmul's own config, so MINIMAX_H3_QKV_MM_FIDELITY can lower its fidelity alone.
+        self.qkv_compute_kernel_config = ttnn.init_device_compute_kernel_config(
+            mesh_device.arch(),
+            math_fidelity=math_fidelity_from_env("MINIMAX_H3_QKV_MM_FIDELITY", ttnn.MathFidelity.HiFi2),
+            math_approx_mode=True,
+            fp32_dest_acc_en=True,
+            packer_l1_acc=True,
+        )
         self._qkv_pins = self._out_pins = self._ring_sdpa_configs = None
         if self.use_fused_agmm and (dynamic_length or is_sequence_parallel):
             pin_kwargs = dict(
@@ -234,7 +242,11 @@ class MiniMaxH3Attention(Module):
                 mode=agmm_mode,
                 dynamic_length=dynamic_length,
             )
-            self._qkv_pins = agmm_pins(hidden_size, 3 * self.inner_dim // tp_factor, **pin_kwargs)
+            self._qkv_pins = agmm_pins(
+                hidden_size,
+                3 * self.inner_dim // tp_factor,
+                **pin_kwargs | {"compute_kernel_config": self.qkv_compute_kernel_config},
+            )
             self._out_pins = agmm_pins(self.inner_dim, hidden_size // tp_factor, **pin_kwargs)
         if dynamic_length and self.use_ring:
             grid = compute_grid_key(full_grid)
@@ -578,7 +590,13 @@ class MiniMaxH3Attention(Module):
             force_transpose=False,
             use_persistent_buffer=self.use_persistent_ccl_buffers,
             persistent_buffer_rows=self.ag_row_capacity,
-            **self._agmm_kwargs(self._qkv_pins, self.hidden_size, 3 * self.inner_dim // tp_factor, spatial_1BND),
+            **self._agmm_kwargs(
+                self._qkv_pins,
+                self.hidden_size,
+                3 * self.inner_dim // tp_factor,
+                spatial_1BND,
+                self.qkv_compute_kernel_config,
+            ),
         )
 
         def create_heads(inp: ttnn.Tensor) -> ttnn.Tensor:
@@ -707,13 +725,14 @@ class MiniMaxH3Attention(Module):
             out = ttnn.addcmul(addcmul_residual, out, addcmul_gate)
         return out
 
-    def _agmm_kwargs(self, pins: dict | None, k: int, n: int, x: ttnn.Tensor) -> dict:
+    def _agmm_kwargs(self, pins: dict | None, k: int, n: int, x: ttnn.Tensor, compute_kernel_config=None) -> dict:
         """The fused all-gather matmul's blocking and compute kwargs at `x`'s per-device rows (class pin or swept
         table); only the compute config on the unfused path, whose matmul overruns L1 with the swept blockings at
-        long sequence lengths."""
+        long sequence lengths. `compute_kernel_config` is the layer's own where it has one."""
+        compute_kernel_config = compute_kernel_config or self.mm_compute_kernel_config
         if not self.use_fused_agmm:
-            return {"compute_kernel_config": self.mm_compute_kernel_config}
-        return agmm_kwargs(pins, k, n, x.padded_shape[-2], self.mm_compute_kernel_config)
+            return {"compute_kernel_config": compute_kernel_config}
+        return agmm_kwargs(pins, k, n, x.padded_shape[-2], compute_kernel_config)
 
     def _ring_sdpa_program_config(self, seq_local: int) -> ttnn.SDPAProgramConfig:
         """The per-device length's class pin on the dynamic-length path, else the length-keyed table."""
