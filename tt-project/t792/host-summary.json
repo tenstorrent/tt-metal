@@ -1,0 +1,198 @@
+[
+ {
+  "overlap": 32,
+  "chunks": 9,
+  "assemble": "after",
+  "n": 4,
+  "wall": 0.819,
+  "walls": [
+   0.771,
+   0.864,
+   0.815,
+   0.824
+  ],
+  "total": 0.819,
+  "dev_side": 0.692,
+  "blend": 0.127,
+  "device": 0.349,
+  "readback": 0.297,
+  "take": 0.0,
+  "load1": 72.1,
+  "same": [],
+  "vs64": [
+   {
+    "identical": false,
+    "psnr_db": 44.36,
+    "worst_frame_psnr_db": 44.02
+   }
+  ]
+ },
+ {
+  "overlap": 32,
+  "chunks": 9,
+  "assemble": "beside",
+  "n": 4,
+  "wall": 0.725,
+  "walls": [
+   0.724,
+   0.718,
+   0.726,
+   0.725
+  ],
+  "total": 0.724,
+  "dev_side": 0.696,
+  "blend": 0.026,
+  "device": 0.358,
+  "readback": 0.291,
+  "take": 0.0,
+  "load1": 72.7,
+  "same": [
+   true
+  ],
+  "vs64": []
+ },
+ {
+  "overlap": 32,
+  "chunks": 14,
+  "assemble": "after",
+  "n": 4,
+  "wall": 1.237,
+  "walls": [
+   1.266,
+   1.206,
+   1.23,
+   1.244
+  ],
+  "total": 1.236,
+  "dev_side": 1.079,
+  "blend": 0.156,
+  "device": 0.548,
+  "readback": 0.44,
+  "take": 0.0,
+  "load1": 67.15,
+  "same": [],
+  "vs64": [
+   {
+    "identical": false,
+    "psnr_db": 44.4,
+    "worst_frame_psnr_db": 43.75
+   }
+  ]
+ },
+ {
+  "overlap": 32,
+  "chunks": 14,
+  "assemble": "beside",
+  "n": 4,
+  "wall": 1.326,
+  "walls": [
+   5.814,
+   1.107,
+   1.104,
+   1.544
+  ],
+  "total": 1.325,
+  "dev_side": 1.08,
+  "blend": 0.245,
+  "device": 0.559,
+  "readback": 0.446,
+  "take": 0.0,
+  "load1": 67.3,
+  "same": [
+   true
+  ],
+  "vs64": []
+ },
+ {
+  "overlap": 64,
+  "chunks": 9,
+  "assemble": "after",
+  "n": 4,
+  "wall": 1.142,
+  "walls": [
+   1.613,
+   1.346,
+   0.938,
+   0.934
+  ],
+  "total": 1.141,
+  "dev_side": 0.781,
+  "blend": 0.36,
+  "device": 0.403,
+  "readback": 0.291,
+  "take": 0.0,
+  "load1": 58.25,
+  "same": [],
+  "vs64": []
+ },
+ {
+  "overlap": 64,
+  "chunks": 9,
+  "assemble": "beside",
+  "n": 4,
+  "wall": 0.811,
+  "walls": [
+   3.766,
+   0.808,
+   0.811,
+   0.811
+  ],
+  "total": 0.81,
+  "dev_side": 0.784,
+  "blend": 0.026,
+  "device": 0.424,
+  "readback": 0.277,
+  "take": 0.0,
+  "load1": 58.25,
+  "same": [
+   true
+  ],
+  "vs64": []
+ },
+ {
+  "overlap": 64,
+  "chunks": 14,
+  "assemble": "after",
+  "n": 4,
+  "wall": 1.432,
+  "walls": [
+   1.728,
+   1.413,
+   1.426,
+   1.438
+  ],
+  "total": 1.431,
+  "dev_side": 1.254,
+  "blend": 0.171,
+  "device": 0.666,
+  "readback": 0.484,
+  "take": 0.0,
+  "load1": 52.7,
+  "same": [],
+  "vs64": []
+ },
+ {
+  "overlap": 64,
+  "chunks": 14,
+  "assemble": "beside",
+  "n": 4,
+  "wall": 1.286,
+  "walls": [
+   1.287,
+   1.286,
+   1.286,
+   1.283
+  ],
+  "total": 1.285,
+  "dev_side": 1.258,
+  "blend": 0.027,
+  "device": 0.711,
+  "readback": 0.446,
+  "take": 0.0,
+  "load1": 52.7,
+  "same": [
+   true
+  ],
+  "vs64": []
+ }
+]

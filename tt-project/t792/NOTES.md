@@ -61,3 +61,14 @@ head 663e216688ca. Rewritten 02:20 PST 11-27 (run 3030).
    "reconcile: per-step x steps + stages = whole clip, residue named"), the quality verdict and the distance to both
    acceptance lines; `ttp obligation receipt o93` once checked. Steps 4-6 of the spec are already a follow-up (run
    3004): do not file them twice.
+
+## Host rows read (run 3060, 03:30 PST 11-27)
+blx04 job 792 (host unit, 32 rows, done 03:21 PST): rows in tt-project/t792/rows/host.job792.results.jsonl, medians in
+tt-project/t792/host-summary.json. The host was busy (load 52-72, serving has the CPU: ledger #6389), so this is the loaded-host row.
+Medians of 4, seconds, wall / device side (total - blend) / clip assembly:
+- 10 s, overlap 64: after 1.432 / 1.254 / 0.171; beside 1.286 / 1.258 / 0.027 (same output).
+- 10 s, overlap 32: after 1.237 / 1.079 / 0.156; beside 1.326 / 1.080 / 0.245 (reps 5.814, 1.107, 1.104, 1.544: host swing).
+- 6 s, overlap 64: after 1.142 / 0.781 / 0.360 (reps 1.613, 1.346, 0.938, 0.934); beside 0.811 / 0.784 / 0.026 (first rep 3.766).
+- 6 s, overlap 32: after 0.819 / 0.692 / 0.127; beside 0.725 / 0.696 / 0.026.
+Overlap 32 against 64 on the same latents: 44.4 dB (worst frame 43.75 at 10 s, 44.02 at 6 s): output changes, seam look still owed.
+Still open: chain s4 unit dump (5 seeds + seam decodes), then steps 3-5 of "Next step on wake".
