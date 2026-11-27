@@ -186,12 +186,15 @@ def split_experts(act, epd, inter, memory_config, as_view):
 
 
 def weight_selector_constants(k, n):
-    """The constant halves of the routing-weight selector of weighted_sum_over_k, as torch [1, 1, ., k * n]:
-    expand[j, j' * n + t] = 1 if j' == j (repeats weight j over a slot's n columns), and
-    mask[t', j * n + t] = 1 if t == t' (keeps each token's own column)."""
-    cols = torch.arange(k * n)
-    expand = (cols[None, :] // n == torch.arange(k)[:, None]).to(torch.bfloat16)
-    mask = (cols[None, :] % n == torch.arange(n)[:, None]).to(torch.bfloat16)
+    """The constant halves of the routing-weight selector of weighted_sum_over_k, as torch [1, 1, ., k * TILE]: slot j
+    of token t is row j * TILE + t of the slot-per-tile-row flat matrix (one tile row per slot, whatever n), so
+    expand[j, j' * TILE + t] = 1 if j' == j (repeats weight j over slot j's tile row), and
+    mask[t', j * TILE + t] = 1 if t == t' (keeps each token's own row)."""
+    T = ttnn.TILE_SIZE
+    assert n <= T, f"the slot-per-tile-row selector takes up to {T} tokens per row, got {n}"
+    cols = torch.arange(k * T)
+    expand = (cols[None, :] // T == torch.arange(k)[:, None]).to(torch.bfloat16)
+    mask = (cols[None, :] % T == torch.arange(n)[:, None]).to(torch.bfloat16)
     return expand[None, None], mask[None, None]
 
 
@@ -215,13 +218,24 @@ def weighted_sum_eltwise(combined, weights, memory_config):
 def weighted_sum_over_k(combined, weights, expand, mask, memory_config):
     """sum_j weights[t, j] * combined[j, 0, t, :] for every token t, as one matmul.
 
-    combined: the ROW_MAJOR combine output [k, 1, N, H] (slot j of token t: its j-th expert's output, or 0);
+    combined: the ROW_MAJOR combine output [k, 1, N, H] (slot j of token t: its j-th expert's output, or 0), N <= 32;
     weights: the routing weights [1, 1, N, k] (TILE); expand, mask: weight_selector_constants(k, N) on the device.
-    The slots are flattened to rows j * N + t (a view of the row-major tensor) and tilized as one matrix; the selector
-    S[t, j * N + t'] = weights[t, j] if t' == t else 0 (weights times expand, times mask) sums them: S @ flat. The
-    matmul accumulates in fp32 (COMPUTE_HIFI4). -> [1, 1, N, H] TILE."""
+    Each slot is zero-padded to one whole tile row and the slots flattened to rows j * 32 + t (tilized as one
+    matrix); the selector S[t, j * 32 + t'] = weights[t, j] if t' == t else 0 (weights times expand, times mask) sums
+    them: S @ flat, accumulated in fp32 (COMPUTE_HIFI4). A token's k terms are then one per K tile, in tile j, at its
+    own row, for any N: the same accumulation for a plain step's 4 tokens per row and a verify step's 8 .. 16, so the
+    rows round alike. Flattened at rows j * N + t (until 2026-11-27) a token's terms fell into 2 K tiles at N = 4 and
+    3 .. 5 at N = 8 .. 16, and 65 / 10240 sums rounded differently (test_moe_rows_bitwise_by_stage). The padding is
+    explicit zeros: a tile's padding is not, and S's zeros times a non-finite value would not be 0. -> [1, 1, N, H]
+    TILE."""
     k, _, n, hidden = combined.shape
-    flat = ttnn.to_layout(ttnn.reshape(combined, (1, 1, k * n, hidden)), ttnn.TILE_LAYOUT, memory_config=memory_config)
+    T = ttnn.TILE_SIZE
+    padded = combined
+    if n < T:
+        padded = ttnn.pad(combined, [(0, 0), (0, 0), (0, T - n), (0, 0)], 0.0, memory_config=memory_config)
+    flat = ttnn.to_layout(ttnn.reshape(padded, (1, 1, k * T, hidden)), ttnn.TILE_LAYOUT, memory_config=memory_config)
+    if padded is not combined:
+        ttnn.deallocate(padded)
     repeated = ttnn.matmul(weights, expand, compute_kernel_config=COMPUTE_HIFI4, memory_config=memory_config)
     selector = ttnn.mul(repeated, mask, memory_config=memory_config)
     ttnn.deallocate(repeated)
