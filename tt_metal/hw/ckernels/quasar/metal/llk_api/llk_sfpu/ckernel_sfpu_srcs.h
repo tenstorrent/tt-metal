@@ -87,8 +87,9 @@ struct SfpuSrcsUnaryOp {
         const std::uint32_t l1_out_addr_16B,
         const DataFormat l1_out_format);
 
-    template <std::uint8_t INSTRN_COUNT = 1>
-    static void run(const std::uint32_t num_tiles);
+    // params: the op's runtime parameters, if it has any.
+    template <std::uint8_t INSTRN_COUNT = 1, typename... Params>
+    static void run(const std::uint32_t num_tiles, const Params... params);
 };
 
 /** @brief Unary SrcS op. Sfpi serves every MATH; LoadMacro versions are specialized next to the op. */
@@ -107,9 +108,11 @@ struct SrcsUnary<MATH, LAYOUT, SfpuImpl::Sfpi> : SfpuSrcsUnaryOp<SrcsUnary<MATH,
         }
     }
 
-    sfpi_inline static void calculate() {
+    template <typename... Params>
+    sfpi_inline static void calculate(const Params... params) {
         using Operand = SfpuOperand<SfpuReg::SrcS, SfpiFormat<LAYOUT, typename Layout::value_type>>;
-        calculate_unary_operands<MATH, Layout::ops>(Operand{Layout::in0}, Operand{Layout::out});
+        calculate_unary_operands<MATH, Layout::ops>(
+            math_setup<MATH>(params...), Operand{Layout::in0}, Operand{Layout::out});
     }
 };
 
@@ -134,8 +137,9 @@ struct SfpuSrcsBinaryOp {
         const std::uint32_t l1_out_addr_16B,
         const DataFormat l1_out_format);
 
-    template <std::uint8_t INSTRN_COUNT = 1>
-    static void run(const std::uint32_t num_tiles);
+    // params: the op's runtime parameters, if it has any.
+    template <std::uint8_t INSTRN_COUNT = 1, typename... Params>
+    static void run(const std::uint32_t num_tiles, const Params... params);
 };
 
 /** @brief Binary SrcS op; only Sfpi exists. */
@@ -154,9 +158,11 @@ struct SrcsBinary<MATH, LAYOUT, SfpuImpl::Sfpi> : SfpuSrcsBinaryOp<SrcsBinary<MA
         }
     }
 
-    sfpi_inline static void calculate() {
+    template <typename... Params>
+    sfpi_inline static void calculate(const Params... params) {
         using Operand = SfpuOperand<SfpuReg::SrcS, SfpiFormat<LAYOUT, typename Layout::value_type>>;
-        calculate_binary_operands<MATH, Layout::ops>(Operand{Layout::in0}, Operand{Layout::in1}, Operand{Layout::out});
+        calculate_binary_operands<MATH, Layout::ops>(
+            math_setup<MATH>(params...), Operand{Layout::in0}, Operand{Layout::in1}, Operand{Layout::out});
     }
 };
 

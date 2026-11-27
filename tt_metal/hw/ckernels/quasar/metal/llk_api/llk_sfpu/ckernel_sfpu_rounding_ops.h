@@ -10,6 +10,8 @@
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "ckernel_ops.h"
+#include "ckernel_sfpu_operand.h"
+#include "ckernel_sfpu_srcs.h"
 #include "ckernel_trisc_common.h"
 #include "cmath_common.h"
 #include "sfpi.h"
@@ -138,30 +140,63 @@ inline void _calculate_frac_() {
     }
 }
 
-// Scale by 10^decimals, round-even to integer, scale back. Template name APPROXIMATION_MODE
-// (BH used APPROXIMATE) so the compute-API pack (APPROX, ITERATIONS) matches other unaries.
-template <bool APPROXIMATION_MODE, int ITERATIONS = SFPU_ITERATIONS>
-inline void _calculate_round_(const int decimals) {
-    const auto exp10i = [](int n) {
-        if (n > 38) {
-            return 1.0F / 0.0F;
-        }
-        if (n < -45) {
-            return 0.0F;
-        }
-        return PRECOMPUTED_POW10_TABLE[n + 45];
+/** @brief Round-to-decimals math policy: scale by 10^decimals, round-even, scale back; shared by Dest and SrcS. */
+struct RoundMath {
+    using value_type = sfpi::vFloat;
+
+    // 10^decimals and 10^-decimals, kept in registers across the rows.
+    struct Setup {
+        sfpi::vFloat coeff;
+        sfpi::vFloat inverse;
     };
 
-    const sfpi::vFloat coeff = exp10i(decimals);
-    const sfpi::vFloat inverse = exp10i(-decimals);
+    // decimals: number of decimal places to round to.
+    sfpi_inline static Setup setup(const int decimals) {
+        const auto exp10i = [](int n) {
+            if (n > 38) {
+                return 1.0F / 0.0F;
+            }
+            if (n < -45) {
+                return 0.0F;
+            }
+            return PRECOMPUTED_POW10_TABLE[n + 45];
+        };
+
+        return {exp10i(decimals), exp10i(-decimals)};
+    }
+
+    sfpi_inline static sfpi::vFloat apply(const Setup& setup, sfpi::vFloat v) {
+        return setup.inverse * _round_even_(v * setup.coeff);
+    }
+};
+
+/**
+ * @brief Round a Dest span to a number of decimals, in place.
+ *
+ * Template name APPROXIMATION_MODE (BH used APPROXIMATE) so the compute-API pack (APPROX, ITERATIONS)
+ * matches other unaries.
+ *
+ * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
+ * @param decimals: number of decimal places to round to.
+ */
+template <
+    bool APPROXIMATION_MODE,
+    int ITERATIONS = SFPU_ITERATIONS,
+    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+inline void _calculate_round_(const int decimals) {
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    const auto setup = math_setup<RoundMath>(decimals);
 
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        const sfpi::vFloat v = sfpi::dst_reg[0];
-        sfpi::dst_reg[0] = inverse * _round_even_(v * coeff);
+        calculate_unary_operands<RoundMath, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
+
+/** @brief SrcS round-to-decimals op type, run(num_tiles, decimals); Sfpi only. */
+template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
+using RoundSrcs = SrcsUnary<RoundMath, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 // Stochastic FP32 → BF16 narrow. Matches the Blackhole compute-API signature.
 template <bool APPROXIMATION_MODE, int ITERATIONS = SFPU_ITERATIONS>

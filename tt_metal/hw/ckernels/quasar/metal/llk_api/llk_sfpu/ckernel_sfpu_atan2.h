@@ -9,7 +9,9 @@
 
 #include "ckernel.h"
 #include "ckernel_defs.h"
+#include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_recip.h"
+#include "ckernel_sfpu_srcs.h"
 #include "ckernel_trisc_common.h"
 #include "sfpi.h"
 
@@ -136,6 +138,19 @@ sfpi_inline sfpi::vFloat _sfpu_atan2_(sfpi::vFloat y, sfpi::vFloat x) {
     return r;
 }
 
+/** @brief atan2 math policy (inputs: y, x), shared by Dest and SrcS. */
+template <bool APPROXIMATION_MODE, bool IS_FP32>
+struct Atan2Math {
+    using value_type = sfpi::vFloat;
+
+    // LUT-only reciprocal, or the Newton-Raphson constant for the precise FP32 path.
+    static void init_op() { _init_reciprocal_<APPROXIMATION_MODE || !IS_FP32>(); }
+
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat y, sfpi::vFloat x) {
+        return _sfpu_atan2_<APPROXIMATION_MODE, IS_FP32>(y, x);
+    }
+};
+
 /**
  * @brief Apply atan2 over two Dest operand tiles into a result tile.
  *
@@ -146,6 +161,7 @@ sfpi_inline sfpi::vFloat _sfpu_atan2_(sfpi::vFloat y, sfpi::vFloat x) {
  *         Selects the 7-term vs 3-term polynomial and whether the result is
  *         rounded to bf16.
  * @tparam TILE_SHAPE: Destination tile shape used to derive the operand stride.
+ * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
  * @param dst_index_in0: Dest tile index of the y operand.
  * @param dst_index_in1: Dest tile index of the x operand.
  * @param dst_index_out: Dest tile index the result is written to; may alias either operand.
@@ -156,21 +172,28 @@ template <
     bool APPROXIMATION_MODE,
     int ITERATIONS = SFPU_ITERATIONS,
     bool is_fp32_dest_acc_en = false,
-    trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Tile32x32>
+    trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Tile32x32,
+    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_sfpu_atan2(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     constexpr std::uint32_t dst_tile_size_sfpi = 1U << (trisc::get_dest_tile_size_log2(TILE_SHAPE) - 1);
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    const Operand in0{static_cast<int>(dst_index_in0 * dst_tile_size_sfpi)};
+    const Operand in1{static_cast<int>(dst_index_in1 * dst_tile_size_sfpi)};
+    const Operand out{static_cast<int>(dst_index_out * dst_tile_size_sfpi)};
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat in0 = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
-        sfpi::vFloat in1 = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi];
-
-        sfpi::vFloat result = _sfpu_atan2_<APPROXIMATION_MODE, is_fp32_dest_acc_en>(in0, in1);
-
-        sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi] = result;
+        calculate_binary_operands<Atan2Math<APPROXIMATION_MODE, is_fp32_dest_acc_en>, 1 /*ITERATIONS*/>(in0, in1, out);
         sfpi::dst_reg++;
     }
 }
+
+/** @brief SrcS atan2 op type; Sfpi only. */
+template <sfpi::DataLayout LAYOUT, bool APPROXIMATION_MODE = false, SfpuImpl IMPL = SfpuImpl::Sfpi>
+using Atan2Srcs = SrcsBinary<
+    Atan2Math<APPROXIMATION_MODE, SrcsLayout<LAYOUT>::is_32bit>,
+    LAYOUT,
+    resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 /**
  * @brief Initialisation hook for atan2; programs the reciprocal used to form @c a.
@@ -182,7 +205,7 @@ inline void calculate_sfpu_atan2(
  */
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
 inline void calculate_sfpu_atan2_init() {
-    _init_reciprocal_<APPROXIMATION_MODE || !is_fp32_dest_acc_en>();
+    Atan2Math<APPROXIMATION_MODE, is_fp32_dest_acc_en>::init_op();
 }
 
 }  // namespace sfpu

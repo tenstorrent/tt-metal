@@ -10,6 +10,8 @@
 #include "ckernel_defs.h"
 #include "ckernel_sfpu_conversions.h"
 #include "sfpi.h"
+#include "ckernel_sfpu_operand.h"
+#include "ckernel_sfpu_srcs.h"
 
 namespace ckernel::sfpu {
 
@@ -23,51 +25,101 @@ enum {
 };
 
 /**
+ * @brief Float binop with a scalar math policy: binop(x, scalar), or scalar - x for RSUB; shared by Dest and SrcS.
+ *
+ * @tparam BINOP_MODE: ADD, SUB, MUL, DIV or RSUB; DIV expects the reciprocal of the scalar.
+ * @tparam IS_FP32: 32-bit register; on a 16-bit one RSUB rounds its result to bf16 nearest-even, as on BH.
+ */
+template <int BINOP_MODE, bool IS_FP32>
+struct BinopWithScalarMath {
+    using value_type = sfpi::vFloat;
+
+    // SFPSTORE truncates to bf16 and logit's log amplifies that, so RSUB rounds to nearest even as torch does.
+    static constexpr bool round_to_bf16_rne = BINOP_MODE == RSUB && !IS_FP32;
+
+    // The scalar and the RNE constants, kept in registers across the rows.
+    struct Setup {
+        sfpi::vFloat parameter;
+        // Unassigned unless round_to_bf16_rne.
+        sfpi::vUInt rne_bias;
+        sfpi::vUInt rne_mask;
+    };
+
+    // param: the scalar as an fp32 bit pattern.
+    sfpi_inline static Setup setup(const std::uint32_t param) {
+        Setup values{__builtin_bit_cast(float, param), {}, {}};
+        if constexpr (round_to_bf16_rne) {
+            values.rne_bias = kBf16RneBias;
+            values.rne_mask = kBf16RneMask;
+        }
+        return values;
+    }
+
+    sfpi_inline static sfpi::vFloat apply(const Setup& setup, sfpi::vFloat val) {
+        sfpi::vFloat result;
+
+        if constexpr (BINOP_MODE == ADD) {
+            result = val + setup.parameter;
+        } else if constexpr (BINOP_MODE == SUB) {
+            result = val - setup.parameter;
+        } else if constexpr (BINOP_MODE == MUL || BINOP_MODE == DIV) {
+            result = val * setup.parameter;
+        } else if constexpr (BINOP_MODE == RSUB) {
+            result = setup.parameter - val;
+            if constexpr (round_to_bf16_rne) {
+                result = float32_to_bf16_rne(result, setup.rne_bias, setup.rne_mask);
+            }
+        }
+
+        return result;
+    }
+};
+
+/**
  * @brief Elementwise float binop with a scalar on the Dest tile: y = binop(x, scalar), or scalar - x for RSUB.
  *
  * @tparam APPROXIMATION_MODE: unused, preserved to match the BH metal signature
  * @tparam BINOP_MODE: ADD, SUB, MUL, DIV or RSUB; DIV expects the host to pass the reciprocal of the scalar
  * @tparam ITERATIONS: number of sfpi rows to process (one call per face)
  * @tparam is_fp32_dest_acc_en: with a 16-bit Dest, RSUB rounds its result to bf16 nearest-even, as on BH
+ * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
  * @param param: fp32 scalar encoded as uint32
  */
-template <bool APPROXIMATION_MODE, int BINOP_MODE, int ITERATIONS, bool is_fp32_dest_acc_en>
+template <
+    bool APPROXIMATION_MODE,
+    int BINOP_MODE,
+    int ITERATIONS,
+    bool is_fp32_dest_acc_en,
+    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 void calculate_binop_with_scalar(std::uint32_t param) {
-    const sfpi::vFloat parameter = __builtin_bit_cast(float, param);
-    // SFPSTORE truncates to bf16 and logit's log amplifies that, so RSUB rounds to nearest even as torch does.
-    constexpr bool round_to_bf16_rne = BINOP_MODE == RSUB && !is_fp32_dest_acc_en;
-    // The RNE constants are bound once, not per row. Unassigned unless the rounding below uses them.
-    sfpi::vUInt rne_bias;
-    sfpi::vUInt rne_mask;
-    if constexpr (round_to_bf16_rne) {
-        rne_bias = kBf16RneBias;
-        rne_mask = kBf16RneMask;
-    }
+    using Math = BinopWithScalarMath<BINOP_MODE, is_fp32_dest_acc_en>;
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    const auto setup = math_setup<Math>(param);
     for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat val = sfpi::dst_reg[0];
-        sfpi::vFloat result;
-
-        if constexpr (BINOP_MODE == ADD) {
-            result = val + parameter;
-        } else if constexpr (BINOP_MODE == SUB) {
-            result = val - parameter;
-        } else if constexpr (BINOP_MODE == MUL || BINOP_MODE == DIV) {
-            result = val * parameter;
-        } else if constexpr (BINOP_MODE == RSUB) {
-            result = parameter - val;
-            if constexpr (round_to_bf16_rne) {
-                result = float32_to_bf16_rne(result, rne_bias, rne_mask);
-            }
-        }
-
-        sfpi::dst_reg[0] = result;
+        calculate_unary_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
 
-template <bool APPROXIMATION_MODE, int ITERATIONS, bool is_fp32_dest_acc_en>
+/** @brief SrcS float binop-with-scalar op type, run(num_tiles, param); Sfpi only. */
+template <int BINOP_MODE, sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
+using BinopWithScalarSrcs = SrcsUnary<
+    BinopWithScalarMath<BINOP_MODE, SrcsLayout<LAYOUT>::is_32bit>,
+    LAYOUT,
+    resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
+
+/**
+ * @brief y = x * scalar on the Dest tile: @ref calculate_binop_with_scalar with MUL.
+ *
+ * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
+ */
+template <
+    bool APPROXIMATION_MODE,
+    int ITERATIONS,
+    bool is_fp32_dest_acc_en,
+    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 void calculate_mul(std::uint32_t param) {
-    calculate_binop_with_scalar<APPROXIMATION_MODE, MUL, ITERATIONS, is_fp32_dest_acc_en>(param);
+    calculate_binop_with_scalar<APPROXIMATION_MODE, MUL, ITERATIONS, is_fp32_dest_acc_en, LAYOUT>(param);
 }
 
 /**

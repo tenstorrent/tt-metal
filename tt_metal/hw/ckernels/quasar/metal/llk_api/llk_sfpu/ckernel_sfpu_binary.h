@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <limits>
+#include <type_traits>
 
 #include "ckernel.h"
 #include "ckernel_defs.h"
@@ -36,6 +37,63 @@ struct BinaryFloatMath {
         } else {
             return a * b;
         }
+    }
+};
+
+/**
+ * @brief Float DIV (in0 / in1) math policy with the special cases listed at @ref calculate_sfpu_binary; shared by
+ * Dest and SrcS.
+ *
+ * @tparam IS_FP32: 32-bit register; a 16-bit one takes the result rounded to bf16 nearest-even.
+ */
+template <bool IS_FP32>
+struct DivFloatMath {
+    using value_type = sfpi::vFloat;
+
+    // The bf16 RNE constants, kept in registers across the rows (two SFPLOADI per row otherwise).
+    // Unassigned on a 32-bit register, which does not round.
+    struct Setup {
+        sfpi::vUInt rne_bias;
+        sfpi::vUInt rne_mask;
+    };
+
+    // DIV always runs the Newton-refined _sfpu_reciprocal_<2>, so the Newton constant is
+    // needed in every mode, not just the non-approximate one.
+    static void init_op() { _init_reciprocal_</*APPROXIMATION_MODE=*/false>(); }
+
+    sfpi_inline static Setup setup() {
+        Setup values;
+        if constexpr (!IS_FP32) {
+            values.rne_bias = kBf16RneBias;
+            values.rne_mask = kBf16RneMask;
+        }
+        return values;
+    }
+
+    sfpi_inline static sfpi::vFloat apply(const Setup& setup, sfpi::vFloat in0, sfpi::vFloat in1) {
+        constexpr int reciprocal_iterations = 2;  // Two Newton-Raphson iterations
+        sfpi::vFloat result = in0 * _sfpu_reciprocal_<reciprocal_iterations>(in1);
+
+        v_if(in1 == 0) {
+            v_if(in0 == 0) { result = std::numeric_limits<float>::quiet_NaN(); }
+            v_else {
+                result = std::numeric_limits<float>::infinity();
+                result = sfpi::copysgn(result, in0);
+            }
+            v_endif;
+        }
+        // sfpi's vFloat equality subtracts the operands as integers and tests the
+        // difference as sign-magnitude, so it matches x == -x as well as x == x. Take the
+        // magnitude from the shortcut and the sign from the quotient, correct for both.
+        v_elseif(in0 == in1) { result = sfpi::copysgn(sfpi::vFloat(1.0f), result); }
+        v_endif;
+
+        if constexpr (!IS_FP32) {
+            // Software RNE conversion to match FPU bf16 rounding (Quasar SFPSTORE
+            // truncates by default).
+            result = float32_to_bf16_rne(result, setup.rne_bias, setup.rne_mask);
+        }
+        return result;
     }
 };
 
@@ -135,13 +193,15 @@ inline void calculate_sfpu_binary(
         return;
     }
     constexpr std::uint32_t dst_tile_size_sfpi = 1U << (trisc::get_dest_tile_size_log2(TILE_SHAPE) - 1);
-    constexpr bool round_div_to_bf16 = BINOP == BinaryOp::DIV && !is_fp32_dest_acc_en;
+    // One row's math. DivFloatMath's setup holds DIV's bf16 RNE constants; the other ops have no setup.
+    using Math = std::conditional_t<BINOP == BinaryOp::DIV, DivFloatMath<is_fp32_dest_acc_en>, BinaryFloatMath<BINOP>>;
+    const auto setup = math_setup<Math>();
     // The bf16 RNE constants are bound once per face, not re-materialised on every row (two
     // SFPLOADI per row otherwise). Unassigned unless a path below rounds in software, which also
     // gates their use.
     sfpi::vUInt rne_bias;
     sfpi::vUInt rne_mask;
-    if constexpr (round_to_bf16_rne || round_div_to_bf16) {
+    if constexpr (round_to_bf16_rne) {
         rne_bias = kBf16RneBias;
         rne_mask = kBf16RneMask;
     }
@@ -151,41 +211,13 @@ inline void calculate_sfpu_binary(
     const Operand operand_out{static_cast<int>(dst_index_out * dst_tile_size_sfpi)};
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        if constexpr (BINOP != BinaryOp::DIV && !round_to_bf16_rne) {
-            calculate_binary_operands<BinaryFloatMath<BINOP>, 1 /*ITERATIONS*/>(operand_in0, operand_in1, operand_out);
+        if constexpr (!round_to_bf16_rne) {
+            calculate_binary_operands<Math, 1 /*ITERATIONS*/>(setup, operand_in0, operand_in1, operand_out);
         } else {
+            // ADD, SUB or RSUB narrowed to bf16 in software.
             sfpi::vFloat in0 = operand_in0.load(0);
             sfpi::vFloat in1 = operand_in1.load(0);
-            sfpi::vFloat result = 0.0f;
-
-            if constexpr (BINOP == BinaryOp::DIV) {
-                constexpr int reciprocal_iterations = 2;  // Two Newton-Raphson iterations
-                result = in0 * _sfpu_reciprocal_<reciprocal_iterations>(in1);
-
-                v_if(in1 == 0) {
-                    v_if(in0 == 0) { result = std::numeric_limits<float>::quiet_NaN(); }
-                    v_else {
-                        result = std::numeric_limits<float>::infinity();
-                        result = sfpi::copysgn(result, in0);
-                    }
-                    v_endif;
-                }
-                // sfpi's vFloat equality subtracts the operands as integers and tests the
-                // difference as sign-magnitude, so it matches x == -x as well as x == x. Take the
-                // magnitude from the shortcut and the sign from the quotient, correct for both.
-                v_elseif(in0 == in1) { result = sfpi::copysgn(sfpi::vFloat(1.0f), result); }
-                v_endif;
-
-                if constexpr (round_div_to_bf16) {
-                    // Software RNE conversion to match FPU bf16 rounding (Quasar SFPSTORE
-                    // truncates by default).
-                    result = float32_to_bf16_rne(result, rne_bias, rne_mask);
-                }
-            } else {
-                // ADD, SUB or RSUB narrowed to bf16 in software.
-                result = float32_to_bf16_rne(BinaryFloatMath<BINOP>::apply(in0, in1), rne_bias, rne_mask);
-            }
-
+            sfpi::vFloat result = float32_to_bf16_rne(BinaryFloatMath<BINOP>::apply(in0, in1), rne_bias, rne_mask);
             operand_out.store(0, result);
         }
         sfpi::dst_reg++;
@@ -264,13 +296,17 @@ template <
 inline void calculate_binary_comp_fp32(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     constexpr std::uint32_t dst_tile_size_sfpi = 1U << (trisc::get_dest_tile_size_log2(TILE_SHAPE) - 1);
+    // gt/ge are lt/le with the operands swapped, so the second tile is loaded first.
+    constexpr bool swap_operands = OP == SfpuType::gt || OP == SfpuType::ge;
+    constexpr SfpuType ROW_OP = OP == SfpuType::gt ? SfpuType::lt : (OP == SfpuType::ge ? SfpuType::le : OP);
+    const std::uint32_t idx_a = (swap_operands ? dst_index_in1 : dst_index_in0) * dst_tile_size_sfpi;
+    const std::uint32_t idx_b = (swap_operands ? dst_index_in0 : dst_index_in1) * dst_tile_size_sfpi;
+    const std::uint32_t idx_out = dst_index_out * dst_tile_size_sfpi;
     using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
-    const Operand in0{static_cast<int>(dst_index_in0 * dst_tile_size_sfpi)};
-    const Operand in1{static_cast<int>(dst_index_in1 * dst_tile_size_sfpi)};
-    const Operand out{static_cast<int>(dst_index_out * dst_tile_size_sfpi)};
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_binary_operands<CompFloatMath<OP>, 1 /*ITERATIONS*/>(in0, in1, out);
+        calculate_binary_operands<CompFloatMath<ROW_OP>, 1 /*ITERATIONS*/>(
+            Operand{static_cast<int>(idx_a)}, Operand{static_cast<int>(idx_b)}, Operand{static_cast<int>(idx_out)});
         sfpi::dst_reg++;
     }
 }
@@ -285,9 +321,8 @@ inline void calculate_binary_comp_fp32(
 template <[[maybe_unused]] bool APPROXIMATION_MODE, BinaryOp BINOP>
 inline void sfpu_binary_init() {
     if constexpr (BINOP == BinaryOp::DIV) {
-        // DIV always runs the Newton-refined _sfpu_reciprocal_<2>, so the Newton constant is
-        // needed in every mode, not just the non-approximate one.
-        _init_reciprocal_</*APPROXIMATION_MODE=*/false>();
+        // The constant does not depend on the register width.
+        DivFloatMath<false /*IS_FP32*/>::init_op();
     }
 }
 
@@ -299,6 +334,11 @@ using RsubSrcs =
     SrcsBinary<BinaryFloatMath<BinaryOp::RSUB>, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
 using MulSrcs = SrcsBinary<BinaryFloatMath<BinaryOp::MUL>, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
+
+/** @brief SrcS float DIV op type; Sfpi only. */
+template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
+using DivSrcs =
+    SrcsBinary<DivFloatMath<SrcsLayout<LAYOUT>::is_32bit>, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 /** @brief SrcS float compare op type (OP one of SfpuType::eq/ne/lt/gt/le/ge); Sfpi only. */
 template <SfpuType OP, sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>

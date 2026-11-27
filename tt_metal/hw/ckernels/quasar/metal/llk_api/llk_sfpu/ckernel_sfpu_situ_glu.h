@@ -8,7 +8,9 @@
 
 #include "cmath_common.h"
 #include "ckernel_sfpu_exp.h"
+#include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_softcap.h"
+#include "ckernel_sfpu_srcs.h"
 #include "ckernel_sfpu_tanh.h"
 
 // SiTU-GLU activation, a fused binary SFPU op:
@@ -68,35 +70,66 @@ sfpi_inline sfpi::vFloat _situ_glu_sigmoid_(sfpi::vFloat x) {
     return _situ_glu_reciprocal_<is_fp32_dest_acc_en ? 2 : 1>(1.0f + exp_neg_x);
 }
 
-template <bool is_fp32_dest_acc_en, int ITERATIONS = 8, class Config = SituGluConfigKimi>
-inline void calculate_situ_glu(const uint gate_tile_idx, const uint up_tile_idx, const uint out_tile_idx) {
-    constexpr float beta_gate = Config::beta_gate;
-    constexpr float inv_beta_gate = 1.0f / Config::beta_gate;
-    constexpr float beta_up = Config::beta_up;
-    constexpr float inv_beta_up = 1.0f / Config::beta_up;
-    constexpr uint dst_tile_size = 32;  // 32 rows per tile in SFPU addressing
+/** @brief SiTU-GLU math policy (inputs: gate, up), shared by Dest and SrcS. */
+template <bool IS_FP32, class Config = SituGluConfigKimi>
+struct SituGluMath {
+    using value_type = sfpi::vFloat;
 
-    for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat gate = sfpi::dst_reg[gate_tile_idx * dst_tile_size];
-        sfpi::vFloat up = sfpi::dst_reg[up_tile_idx * dst_tile_size];
+    // One tanh init serves the whole op; the sigmoid half claims no vConstFloatPrgm.
+    static void init_op() { tanh_init</*APPROXIMATION_MODE=*/false, /*is_fp32_dest_acc_en=*/false>(); }
+
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat gate, sfpi::vFloat up) {
+        constexpr float beta_gate = Config::beta_gate;
+        constexpr float inv_beta_gate = 1.0f / Config::beta_gate;
+        constexpr float beta_up = Config::beta_up;
+        constexpr float inv_beta_up = 1.0f / Config::beta_up;
 
         // sigmoid takes the raw gate, not the capped value.
-        sfpi::vFloat situ_a =
-            _sfpu_softcap_(gate, beta_gate, inv_beta_gate) * _situ_glu_sigmoid_<is_fp32_dest_acc_en>(gate);
+        sfpi::vFloat situ_a = _sfpu_softcap_(gate, beta_gate, inv_beta_gate) * _situ_glu_sigmoid_<IS_FP32>(gate);
 
         sfpi::vFloat result = situ_a * _sfpu_softcap_(up, beta_up, inv_beta_up);
-        if constexpr (!is_fp32_dest_acc_en) {
+        if constexpr (!IS_FP32) {
             result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
         }
+        return result;
+    }
+};
 
-        sfpi::dst_reg[out_tile_idx * dst_tile_size] = result;
+/**
+ * @brief SiTU-GLU over the gate and up Dest tiles into a result tile.
+ *
+ * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
+ * @note Call @ref situ_glu_init before this.
+ */
+template <
+    bool is_fp32_dest_acc_en,
+    int ITERATIONS = 8,
+    class Config = SituGluConfigKimi,
+    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+inline void calculate_situ_glu(
+    const std::uint32_t gate_tile_idx, const std::uint32_t up_tile_idx, const std::uint32_t out_tile_idx) {
+    constexpr std::uint32_t dst_tile_size = 32;  // 32 rows per tile in SFPU addressing
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    const Operand gate{static_cast<int>(gate_tile_idx * dst_tile_size)};
+    const Operand up{static_cast<int>(up_tile_idx * dst_tile_size)};
+    const Operand out{static_cast<int>(out_tile_idx * dst_tile_size)};
+
+    for (int d = 0; d < ITERATIONS; d++) {
+        calculate_binary_operands<SituGluMath<is_fp32_dest_acc_en, Config>, 1 /*ITERATIONS*/>(gate, up, out);
         sfpi::dst_reg++;
     }
 }
 
+/** @brief SrcS SiTU-GLU op type; Sfpi only. */
+template <sfpi::DataLayout LAYOUT, class Config = SituGluConfigKimi, SfpuImpl IMPL = SfpuImpl::Sfpi>
+using SituGluSrcs = SrcsBinary<
+    SituGluMath<SrcsLayout<LAYOUT>::is_32bit, Config>,
+    LAYOUT,
+    resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
+
 inline void situ_glu_init() {
-    // One tanh init serves the whole op; the sigmoid half claims no vConstFloatPrgm.
-    tanh_init</*APPROXIMATION_MODE=*/false, /*is_fp32_dest_acc_en=*/false>();
+    // The init does not depend on the register width.
+    SituGluMath<true /*IS_FP32*/>::init_op();
 }
 
 }  // namespace ckernel::sfpu

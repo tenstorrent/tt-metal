@@ -4,13 +4,16 @@
 
 #pragma once
 
+#include <cstdint>
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "ckernel_sfpu_conversions.h"
 #include "cmath_common.h"
 #include "sfpi.h"
 #include "ckernel_sfpu_exp.h"
+#include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_polyval.h"
+#include "ckernel_sfpu_srcs.h"
 
 using namespace sfpi;
 
@@ -392,31 +395,58 @@ sfpi_inline sfpi::vFloat _sfpu_binary_power_<true>(sfpi::vFloat base, sfpi::vFlo
     return _sfpu_binary_power_f32_(base, pow);
 }
 
-template <bool APPROXIMATION_MODE, int ITERATIONS, bool is_fp32_dest_acc_en>
-inline void calculate_sfpu_binary_pow(const uint dst_index_in0, const uint dst_index_in1, const uint dst_index_out) {
+/** @brief Two-tile power math policy (inputs: base, exponent), shared by Dest and SrcS. */
+template <bool IS_FP32>
+struct BinaryPowMath {
+    using value_type = sfpi::vFloat;
+
+    static void init_op() {
+        sfpi::vConstFloatPrgm0 = 1.442695f;
+        sfpi::vConstFloatPrgm1 = -127.0f;
+    }
+
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat base, sfpi::vFloat pow) {
+        return _sfpu_binary_power_<IS_FP32>(base, pow);
+    }
+};
+
+/**
+ * @brief base ** exponent over two Dest operand tiles into a result tile.
+ *
+ * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
+ * @note Call @ref sfpu_binary_pow_init before this.
+ */
+template <
+    bool APPROXIMATION_MODE,
+    int ITERATIONS,
+    bool is_fp32_dest_acc_en,
+    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+inline void calculate_sfpu_binary_pow(
+    const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     // size of each tile in Dest is 64/SFP_DESTREG_STRIDE = 32 rows when using sfpi to load/store
-    constexpr uint dst_tile_size_sfpi = 32;
-    const uint in0_offset = dst_index_in0 * dst_tile_size_sfpi;
-    const uint in1_offset = dst_index_in1 * dst_tile_size_sfpi;
-    const uint out_offset = dst_index_out * dst_tile_size_sfpi;
+    constexpr std::uint32_t dst_tile_size_sfpi = 32;
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    const Operand in0{static_cast<int>(dst_index_in0 * dst_tile_size_sfpi)};
+    const Operand in1{static_cast<int>(dst_index_in1 * dst_tile_size_sfpi)};
+    const Operand out{static_cast<int>(dst_index_out * dst_tile_size_sfpi)};
 
     // Unroll is perf-neutral on BH. Only unrolled in WH_B0.
     for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat in0 = sfpi::dst_reg[in0_offset];
-        sfpi::vFloat in1 = sfpi::dst_reg[in1_offset];
-
-        sfpi::vFloat result = _sfpu_binary_power_<is_fp32_dest_acc_en>(in0, in1);
-
-        sfpi::dst_reg[out_offset] = result;
+        calculate_binary_operands<BinaryPowMath<is_fp32_dest_acc_en>, 1 /*ITERATIONS*/>(in0, in1, out);
         sfpi::dst_reg++;
     }
 }
 
+/** @brief SrcS two-tile power op type; Sfpi only. */
+template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
+using BinaryPowSrcs =
+    SrcsBinary<BinaryPowMath<SrcsLayout<LAYOUT>::is_32bit>, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
+
 template <bool APPROXIMATION_MODE>
 inline void sfpu_binary_pow_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
-    sfpi::vConstFloatPrgm0 = 1.442695f;
-    sfpi::vConstFloatPrgm1 = -127.0f;
+    // The constants do not depend on the register width.
+    BinaryPowMath<true /*IS_FP32*/>::init_op();
 }
 
 }  // namespace sfpu

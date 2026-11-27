@@ -195,10 +195,10 @@ inline void SfpuSrcsUnaryOp<Op>::init(
 }
 
 template <typename Op>
-template <std::uint8_t INSTRN_COUNT>
-inline void SfpuSrcsUnaryOp<Op>::run(const std::uint32_t num_tiles) {
+template <std::uint8_t INSTRN_COUNT, typename... Params>
+inline void SfpuSrcsUnaryOp<Op>::run(const std::uint32_t num_tiles, const Params... params) {
     llk_sfpu_srcs_unary_impl<INSTRN_COUNT, !Op::hw_clears_valids>(
-        num_tiles, Op::Layout::format, [] { Op::calculate(); });
+        num_tiles, Op::Layout::format, [&] { Op::calculate(params...); });
 }
 
 template <typename Op>
@@ -216,10 +216,10 @@ inline void SfpuSrcsBinaryOp<Op>::init(
 }
 
 template <typename Op>
-template <std::uint8_t INSTRN_COUNT>
-inline void SfpuSrcsBinaryOp<Op>::run(const std::uint32_t num_tiles) {
+template <std::uint8_t INSTRN_COUNT, typename... Params>
+inline void SfpuSrcsBinaryOp<Op>::run(const std::uint32_t num_tiles, const Params... params) {
     llk_sfpu_srcs_binary_impl<INSTRN_COUNT, !Op::hw_clears_valids>(
-        num_tiles, Op::Layout::format, [] { Op::calculate(); });
+        num_tiles, Op::Layout::format, [&] { Op::calculate(params...); });
 }
 
 }  // namespace ckernel::sfpu

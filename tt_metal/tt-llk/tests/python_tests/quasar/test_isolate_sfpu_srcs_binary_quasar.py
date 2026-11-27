@@ -41,6 +41,8 @@ from helpers.utils import passed_test, result_tensor
 SUM_RANGE_SAFETY_FACTOR = 0.45
 # Applied to sqrt(format maximum): |a * b| <= 81% of it.
 PRODUCT_RANGE_SAFETY_FACTOR = 0.9
+# atan2 operands, as in the Dest binary sweep: mixed signs reach all four quadrants.
+ATAN2_INPUT_RANGE = 5.0
 
 SRCS_COMPARE_OPS = [
     MathOperation.SfpuElwLt,
@@ -54,6 +56,7 @@ SRCS_BINARY_OPS = [
     MathOperation.SfpuElwsub,
     MathOperation.SfpuElwrsub,
     MathOperation.SfpuElwmul,
+    MathOperation.SfpuAtan2,
 ] + SRCS_COMPARE_OPS
 
 # The UNP_S MX decode port does not depend on the op; the square and add SrcS tests cover it.
@@ -76,6 +79,8 @@ def _magnitude_cap(mathop, data_format):
     elem_max = format_elem_max(data_format)
     if mathop == MathOperation.SfpuElwmul:
         return math.sqrt(elem_max) * PRODUCT_RANGE_SAFETY_FACTOR
+    if mathop == MathOperation.SfpuAtan2:
+        return ATAN2_INPUT_RANGE
     return elem_max * SUM_RANGE_SAFETY_FACTOR
 
 

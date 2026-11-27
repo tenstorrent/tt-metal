@@ -36,6 +36,18 @@ inline constexpr bool has_setup<MATH, std::void_t<decltype(&MATH::setup)>> = tru
 
 struct NoSetup {};
 
+// The type of that value: MATH::Setup, or NoSetup.
+template <typename MATH, typename = void>
+struct math_setup_type {
+    using type = NoSetup;
+};
+template <typename MATH>
+struct math_setup_type<MATH, std::void_t<decltype(&MATH::setup)>> {
+    using type = typename MATH::Setup;
+};
+template <typename MATH>
+using math_setup_t = typename math_setup_type<MATH>::type;
+
 // MATH::apply on one row; a policy with setup() takes its value as the first argument.
 template <typename MATH, typename Setup, typename... Values>
 sfpi_inline auto math_apply([[maybe_unused]] const Setup& setup, Values... values) {
@@ -49,15 +61,18 @@ sfpi_inline auto math_apply([[maybe_unused]] const Setup& setup, Values... value
 }  // namespace detail
 
 /**
- * @brief The value a math policy keeps for a row loop: MATH::setup() when the policy has one, else an empty value.
+ * @brief The value a math policy keeps for a row loop: MATH::setup(params...) when the policy has one, else an
+ *        empty value.
  *
+ * @param params: The op's runtime parameters, if it has any.
  * @note Take it once before the rows; apply() gets it as its first argument.
  */
-template <typename MATH>
-sfpi_inline auto math_setup() {
+template <typename MATH, typename... Params>
+sfpi_inline auto math_setup(const Params... params) {
     if constexpr (detail::has_setup<MATH>) {
-        return MATH::setup();
+        return MATH::setup(params...);
     } else {
+        static_assert(sizeof...(Params) == 0, "runtime parameters reach a math policy through its setup()");
         return detail::NoSetup{};
     }
 }
@@ -119,7 +134,7 @@ private:
 template <typename MATH, int ITERATIONS, typename Setup, typename Input, typename Output>
 sfpi_inline void calculate_unary_operands(const Setup& setup, const Input& input, const Output& output) {
     static_assert(ITERATIONS > 0, "A unary SFPU op requires at least one SFPI access");
-    static_assert(std::is_same_v<Setup, decltype(math_setup<MATH>())>, "setup must be the value of math_setup<MATH>()");
+    static_assert(std::is_same_v<Setup, detail::math_setup_t<MATH>>, "setup must be the value of math_setup<MATH>()");
     static_assert(
         std::is_same_v<
             decltype(detail::math_apply<MATH>(setup, std::declval<typename Input::value_type>())),
@@ -147,7 +162,7 @@ template <typename MATH, int ITERATIONS, typename Setup, typename Input0, typena
 sfpi_inline void calculate_binary_operands(
     const Setup& setup, const Input0& input0, const Input1& input1, const Output& output) {
     static_assert(ITERATIONS > 0, "A binary SFPU op requires at least one SFPI access");
-    static_assert(std::is_same_v<Setup, decltype(math_setup<MATH>())>, "setup must be the value of math_setup<MATH>()");
+    static_assert(std::is_same_v<Setup, detail::math_setup_t<MATH>>, "setup must be the value of math_setup<MATH>()");
     static_assert(
         std::is_same_v<
             decltype(detail::math_apply<MATH>(

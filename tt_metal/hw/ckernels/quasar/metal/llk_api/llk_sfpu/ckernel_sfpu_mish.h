@@ -80,8 +80,8 @@ struct MishMath {
             }
             v_else {
                 // Stable for x < 0: output x * u(u+2) / denom is itself small
-                sfpi::vFloat number = u * (u + 2.0f);
-                result = x * (number * inv_denom);
+                sfpi::vFloat numerator = u * (u + 2.0f);
+                result = x * (numerator * inv_denom);
             }
             v_endif;
         }

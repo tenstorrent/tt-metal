@@ -13,16 +13,18 @@
 #include "llk_sfpu/ckernel_sfpu_activations.h"
 #include "llk_sfpu/ckernel_sfpu_add.h"
 #include "llk_sfpu/ckernel_sfpu_add1.h"
+#include "llk_sfpu/ckernel_sfpu_atan2.h"
 #include "llk_sfpu/ckernel_sfpu_binary.h"
 #include "llk_sfpu/ckernel_sfpu_cast_fp32_to_fp16a.h"
 #include "llk_sfpu/ckernel_sfpu_cbrt.h"
 #include "llk_sfpu/ckernel_sfpu_digamma.h"
-#include "llk_sfpu/ckernel_sfpu_erf.h"
 #include "llk_sfpu/ckernel_sfpu_erfc.h"
 #include "llk_sfpu/ckernel_sfpu_exp2.h"
 #include "llk_sfpu/ckernel_sfpu_expm1.h"
+#include "llk_sfpu/ckernel_sfpu_i1.h"
 #include "llk_sfpu/ckernel_sfpu_identity.h"
 #include "llk_sfpu/ckernel_sfpu_lgamma.h"
+#include "llk_sfpu/ckernel_sfpu_log.h"
 #include "llk_sfpu/ckernel_sfpu_mish.h"
 #include "llk_sfpu/ckernel_sfpu_negative.h"
 #include "llk_sfpu/ckernel_sfpu_recip.h"
@@ -63,13 +65,14 @@ SRCS_UNARY_OP(cbrt, CbrtSrcs);
 SRCS_UNARY_OP(cosh, CoshSrcs);
 SRCS_UNARY_OP(cosine, CosineSrcs);
 SRCS_UNARY_OP(digamma, DigammaSrcs);
-SRCS_UNARY_OP(erf, ErfSrcs);
 SRCS_UNARY_OP(erfc, ErfcSrcs);
 SRCS_UNARY_OP(exp2, Exp2Srcs);
 SRCS_UNARY_OP(expm1, Expm1Srcs);
 SRCS_UNARY_OP(hardsigmoid, HardsigmoidSrcs);
+SRCS_UNARY_OP(i1, I1Srcs);
 SRCS_UNARY_OP(identity, IdentitySrcs);
 SRCS_UNARY_OP(lgamma, LgammaStirlingSrcs);
+SRCS_UNARY_OP(log, LogSrcs);
 SRCS_UNARY_OP(mish, MishSrcs);
 SRCS_UNARY_OP(negative, NegativeSrcs);
 SRCS_UNARY_OP(reciprocal, RecipSrcs);
@@ -111,6 +114,7 @@ SRCS_BINARY_OP(LT, LtSrcs);
 SRCS_BINARY_OP(GT, GtSrcs);
 SRCS_BINARY_OP(LE, LeSrcs);
 SRCS_BINARY_OP(GE, GeSrcs);
+SRCS_BINARY_OP(ATAN2, ckernel::sfpu::Atan2Srcs);
 
 #undef SRCS_BINARY_OP
 
