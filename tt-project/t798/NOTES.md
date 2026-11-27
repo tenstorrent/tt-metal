@@ -48,3 +48,11 @@ not publish either.
 - Wait with `ttp ci`; triage failures against main.
 - Then `ttp note --reply 838abb69bbf8079e "<new head, CI state>"` to sulphur.
 - The PR stays a draft: no `gh pr ready`, no reviewer requests.
+
+## State at 07:20 PST 2026-11-27 (run 3118)
+- `ttp checks` no longer stops at the key-shape scan (harness 0.2.1635; note `aa17ecfd98b657a0` is still
+  open, no fix recorded). Detached checks started on head `31ec69e3a220`, run dir `state/runs/3118`;
+  result: `ttp checks --result /home/smarton/fasth3/tt-metal/tt-project/state/runs/3118`.
+- origin/main is now `af1ab71e15da`, 29 commits past the merged `4212b8a95a88`. None touches
+  `models/tt_dit/`, so the head still merges cleanly; no second merge made.
+- `ttp push --own` was not tried (the review publishes); whether its scan still refuses is not known.
