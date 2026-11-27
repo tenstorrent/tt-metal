@@ -1,11 +1,13 @@
 #!/bin/bash
-# t811 blx04 broker job: the repo's H3 e2e test (test_t2va_e2e_wall[NOTSET-4x8], unmodified) with Sol off (the default) on
-# the landing head of task 794's fix, then the same test on its base (origin/ltx-rt 89c4371ab162) and a byte compare
-# of the two arms' files. 10Eros-Max as sulphur serves it: 6 s (158 frames), 1344x768, 9 steps, seed 0, 2 measured
-# runs per arm, each arm its own model load.
-# Built tree (read only): worktrees/t764 (dd353bb06b04: ttnn and tt_metal equal 89c4371ab162).
-# Python under test: worktrees/t811-land (tree ed783281f3a2: 89c4371ab162 plus task 794's two commits) and
-# worktrees/t811-base (89c4371ab162). Kernel cache: $R/jit, hard links of t794's and t764's.
+# t811 blx04 broker job: the repo's H3 e2e test (test_t2va_e2e_wall, the 4x8 ring row, unmodified) with Sol off (the
+# default) on the landing head of task 794's fix, then the same test on its base (origin/ltx-rt db64696263a9) and a
+# byte compare of the two arms' files. 10Eros-Max as sulphur serves it: 6 s (158 frames), 1344x768, 9 steps, seed 0,
+# 2 measured runs per arm, each arm its own model load.
+# The test is picked with -k, not by id: the id starts with the arch the box reports (blackhole-4x8 on a device
+# job, NOTSET-4x8 in a shell with no device), so a fixed id collects nothing on one of the two (jobs 819 and 827).
+# Built tree (read only): worktrees/t764 (dd353bb06b04: ttnn and tt_metal equal db64696263a9).
+# Python under test: worktrees/t811-land (tree ae2c5ed282a4: db64696263a9 plus task 794's two commits) and
+# worktrees/t811-base (db64696263a9). Kernel cache: $R/jit, hard links of t794's and t764's.
 # Disk is checked before the submit, not here. The job ends itself before 600 s; a resubmit after a preempt skips
 # an arm that has its out/<arm>.ok. The base arm starts only if the time left covers it.
 # Exit 0: head passed, and base (if it ran) passed with the same bytes. 8: the bytes differ. Anything else: failed,
@@ -52,7 +54,8 @@ arm() {  # <label> <worktree>: one pytest process, the e2e test at that worktree
   echo "[t811] arm=$L host=$(hostname) commit=$(git -C $W rev-parse HEAD) built=dd353bb06b04 $(date -u '+%F %T') UTC, $left s" | tee $LOG
   env | grep -E '^(MINIMAX|TT_|HF_|H3_|LTX_|PYTHONPATH|HOME)' | sort >> $LOG
   timeout --foreground -k 10 $((left - 5)) python -u -m pytest -c $W/pytest.ini --rootdir=$W -sv -p no:cacheprovider \
-    --timeout=$((left - 15)) "$W/models/tt_dit/tests/models/minimax_h3/test_e2e_wall_minimax_h3.py::test_t2va_e2e_wall[NOTSET-4x8]" \
+    --timeout=$((left - 15)) -k "test_t2va_e2e_wall and 4x8 and not line and not WH" \
+    $W/models/tt_dit/tests/models/minimax_h3/test_e2e_wall_minimax_h3.py \
     2>&1 | tee -a $LOG; prc=${PIPESTATUS[0]}
   grep -E 'H3_E2E \{' $LOG | sed 's/^.*H3_E2E //' | cut -c1-900
   echo "[t811] $L rc=$prc" | tee -a $LOG
