@@ -333,3 +333,151 @@
     - a rolling window across vertically consecutive units;
     - L1-sharded output.
 - Tests added: `test_conv2d_nhwc_tile_direct.py`, 5 cases. They cover interleaved bf16 (ragged H and C_out), interleaved bf8 + relu, HEIGHT, BLOCK (one K-block row split over several shard runs) and WIDTH. Each asserts that regime "tiles" was selected.
+
+## Perf 1
+- Date: 2026-11-27. Perf tournament, round 1 (three waves). `SUPPORTED` is unchanged.
+- **Focus:** conv2d-009 (PERF FOCUS priority 1): (1,256,512,64), C_out 128, 3×3, s1, p1; bf8 act / weight / out; TILE in and out; HEIGHT_SHARDED input with DRAM output; fp32 DEST, LoFi, ReLU. Bar 41.6 µs.
+- **Result on the focus:** 134.1 → **108.0–109.2 µs**, about 1.23× (3 runs, final commit). The bar is still not met.
+- **Measurement:** device kernel ns via `--profile`, one fresh run per point. Contested cells were re-measured as alternating HEAD / candidate pairs on the same chip. Stage zones come from `MaybeDeviceZoneScope` (see Instrumentation).
+
+### Instrumentation (permanent)
+- **Header:** `ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp` (new in this tree): `MaybeDeviceZoneScope` = `DeviceZoneScopedN`.
+- **Always-on zones**, per unit or per fill:
+  - reader: `reader_unit`, `reader_fill`, `reader_uiw_token`, `reader_w_bcast`;
+  - compute: `compute_unit`, `compute_window_wait`, `compute_untilize_fill`;
+  - writer: `writer_unit`, `writer_first_wait`, `writer_fill_reads`, `writer_final_barrier`.
+- **Per-K-block zones are opt-in** through `ConvKBlockZone` in `conv2d_nhwc_common.hpp`. Set `TT_CONV2D_NHWC_KB_ZONES=1` and the host defines `CONV2D_NHWC_KB_ZONES`. Covered zones: `reader_w_reserve`, `reader_a_reserve`, `reader_gather_issue`, `reader_kb_barrier`, `reader_w_mcast`, `compute_tilize`.
+  - Why opt-in: these zones run up to hundreds of times per core, and under the profiler they cost real time. Always on, they measured conv2d-031 6.93 → 7.64 µs and 012 20.3 → 24.7 µs; with them compiled out, both returned to baseline.
+
+### Measured breakdown (conv2d-009, HEAD fead77c, 134.1 µs)
+- **Plan:** window regime, bm=13 (13 output rows × 32 cols), bn=4, bk=6, 3 K-blocks, resident weights, 110 cores × 3 units.
+- **Zones, p50:**
+  - compute threads are the critical path at ~125 µs; the writer sat in `writer_first_wait` for 94 µs;
+  - `compute_tilize` 29 µs, including its wait on the gather;
+  - `compute_untilize_fill` 35 µs, including its wait on the reader's fill reads;
+  - `reader_fill` 46, `reader_gather_issue` 23, `reader_w_reserve` 18 µs.
+- **Cumulative peel** (payload stubbed, synchronization kept), µs: full 134.7 → −write 133.0 → −gather 127.3 → −fill reads 114.2 → −untilize 104.6 → −tilize 83.9 → −matmul 64.0.
+  - Solo removals were all smaller: −matmul 118.9, −tilize 117.6, −gather+fill 122.5.
+- **What the 64 µs floor holds:**
+  - the fp32 partial packs: 3 K-blocks × 52 tiles per unit, ≈30 µs of matmul-loop time with the LLK matmul skipped;
+  - a ≈22 µs reader ↔ compute fill ping-pong stall.
+- **Ranked by measured headroom:**
+  1. compute: partial spills and the fill chain;
+  2. tilize, 20.7 µs;
+  3. matmul, 19.8 µs;
+  4. fill reads, 13 µs;
+  5. untilize, 9.6 µs;
+  6. gather, 5.7 µs;
+  7. writer, 1.7 µs.
+- **Ceiling:** no DM ceiling was needed. Compute was the critical path, and the output write (17.8 MB to DRAM) peeled for only 1.7 µs.
+
+### Portfolio and verdicts (009 numbers are HEAD-of-that-wave → candidate, same chip)
+
+**Wave 1** (base fead77c)
+
+| Idea | Verdict | 009 (µs) | Domain / notes |
+|---|---|---|---|
+| fill_ahead: the reader issues the next fill early | NULL / regression in every variant (134.6–140.0) | — | The fill is NoC-throughput bound and the reader is near-critical. |
+| → **writer_fill**: BRISC reads the fill a unit ahead, merging same-shard runs | **WIN** | 134.9 → 130.8 | All TILE-input window cells: 008 −8.6%, 013 −10%, 043 −7.6%, 045 −8.9%; RM flat. |
+| fullk_row_stream: whole K per output block on the gather path | NULL | 134.8 → 133.7 | 013 −4.5%, 032 −7–10%. The fill path absorbed the gain. |
+| **tilize_from_window**: compute tilizes A panels from the window; no gather | **WIN** | 134.2 → 128.1 | Every window cell, minus one carve-out (below). 013 −36%, 043 −46%, 032 −12.6%, 047 −12%, 008 −7.3%. |
+
+**Wave 2** (base 16769b4)
+
+| Idea | Verdict | 009 (µs) | Domain / notes |
+|---|---|---|---|
+| **fullk_on_tfw**: one whole-K block per unit; bf8 A; fill placed before the weight | **WIN** | 127.9 → 115.2 | 013 −9%, 047 −5%. Gates below. L1-inexpressible at the solved extents: 008, 015, 043. |
+| untilize_into_window v1 | NULL on 009 (127.3 → 126.6) | — | 043 −24%. Re-done in wave 3. |
+| **tail_balance**: cb_output_rows holds a whole unit | **WIN** at the time | 126.9 → 119.0 | Under whole-K, 009 is flat (114–117 either way) and 008 is −2–3%. Kept as the one path: it is correct and host-only, and flat is not a carve-out. |
+
+**Wave 3** (base 5eaad7c)
+
+| Idea | Verdict | 009 (µs) | Domain / notes |
+|---|---|---|---|
+| **weight_bcast_startup**: a resident weight is multicast once in a prologue | **WIN** | 114.5 → 109.5 | 012 −23%, 032 −22%, 003 / 027 −10%, 005 −5%. The per-step variant measured 133.8 µs and is deleted. |
+| fill_overread: edge split | MIXED, not graduated | 117.3 → 110.1 | Measured regressions on 013 (+8.6%) and 015 (+3.8%). It rewrites the same fill path untilize_into_window replaces. |
+| fill_overread: wider units | NULL | 110–111 | At a fixed bm the unit width does not matter. bm=20 (2 units/core) measured 102.6 µs, a lead for the extent solve. |
+| **untilize_into_window v2** (ported on whole-K) | **WIN** | 115.4 → 108.9 | 043 −24%; 008 / 013 / 015 flat. Reflect and replicate added; bit-identical everywhere. |
+
+**Precision:** every graduated path is bit-identical to its baseline under the same compute config, or (whole-K with bf8 A) has identical PCC and rel-RMS: 009 PCC 0.99976, rel-RMS 0.0242.
+
+**Precision-trading option, recorded and not graduated:** whole-K on 16-bit DEST. conv2d-026 rel-RMS went 0.0143 → 0.0225 (within contract, 0.13) at flat device time.
+
+### What graduated (commits 16769b4, 5eaad7c, 5387943)
+
+Each pattern is the single path for its domain.
+
+- **tilize_from_window.**
+  - **Domain:** every window-regime cell whose M-tiles each lie in one output row.
+  - **Deleted on that path:** the reader's im2col gather and cb_im2col_rows.
+  - **Window:** whole-window CB pages, 2 deep when that fits the budget.
+  - **Carve-out (inexpressible):** RM output where a 32-row M-tile spans two output rows (021, 031, 036–039, 042). Those panel rows are not at one uniform stride, so they keep the gather.
+- **writer_fill.** The writer is the sole producer of cb_input_tiles for every TILE-input window cell. The reader's fill tile reads are deleted. No carve-out.
+- **fullk_on_tfw.** On tfw cells, every unit is one K-block when that footprint fits, and the A block is bf8 for one-band bf8 TILE input. Carve-outs:
+  - **16-bit DEST** (precision): measured 1.6× rel-RMS.
+  - **Plans where whole K would cost the second tfw window** (measured regression): 029 went 1542 → 1884 µs.
+  - **Reader order:** fill-before-weight only when there is a single weight slot. Weight-first with one slot deadlocks, and fill-first elsewhere was mixed (030 +7%, 015 +5%).
+- **Whole-unit cb_output_rows.** Applies wherever it fits the budget; no carve-out.
+- **untilize_into_window.**
+  - **Domain:** TILE-input tfw cells with one channel band and zeros, reflect or replicate padding.
+  - **Deleted on that path:** the reader's placement copies and the cb_input_rows ping-pong; cb_input_rows becomes a one-page token.
+  - **Carve-outs (inexpressible):** circular padding (the mapped tile would be packed outside the window row) and multi-band input (an untilized row is not one slot).
+  - **Shared budget:** `_tfw_window_cbs` is used by both the descriptor and `_fullk_plan`.
+- **weight_bcast_startup.** Applies to every resident-weight plan on ≥ 2 cores.
+  - **Carve-out (measured regression):** single-tile weights. conv2d-011 went 8.2 → 9.1 µs (+11%).
+
+### Whole op and guard set
+
+All 47 golden cells, one profiled run each on chip 0: fead77c baseline vs the final commit's code (µs).
+
+**Focus and high-perf cells**
+
+| Cell | Before | After | Change |
+|---|---|---|---|
+| 009 | 133.0 | 110.0 (108.0–109.2 on re-runs) | |
+| 008 | 175.7 | 154.8 | −12% |
+| 013 | 42.5 | 21.4 | now under its 26.9 bar |
+| 015 | 45.2 | 41.4 | |
+| 017 | 23.0 | 23.2 | flat; tiles regime, untouched |
+| 005 | 1065 | 995 | |
+
+**Largest other gains**
+
+| Cell | Before | After |
+|---|---|---|
+| 026 | 755 | 238 |
+| 043 | 269 | 95 |
+| 030 | 244 | 126 |
+| 032 | 64.4 | 43.1 |
+| 024 | 353 | 275 |
+| 029 | 1858 | 1464 |
+| 041 | 26.1 | 18.7 |
+| 034 | 42.8 | 34.1 |
+| 044 | 12.3 | 9.7 |
+| 027 | 517 | 458 |
+| 003 | 900 | 802 |
+
+**No-regression result.** Every cell flagged above +3% was re-measured as alternating HEAD / candidate pairs:
+- 012 and 031: profiler zone cost, fixed by making the per-K-block zones opt-in.
+- 016, 030, 040: noise. 040 over 4 pairs: 30.9 vs 30.1 µs median.
+- 036 (untouched path): +1.1% median over 7 pairs.
+- 038 is below the 32-tile measurement floor.
+
+**Golden and unit tests:** golden 63/63 after every graduation and on the final commit. Unit directory: 241 passed, 58 skipped.
+
+### Remaining headroom on 009 (108 µs vs the 41.6 µs bar)
+- **Startup tail:** compute p50 85 µs vs max 107 µs. The slow cores wait in `compute_untilize_fill` (p50 25 / max 46 µs) on the writer's first fill reads (`writer_fill_reads` max 56 µs), which run under startup NoC contention.
+- **Leads:**
+  - fewer, larger units: bm=20 measured 102.6 µs, and the extent solve does not consider it yet;
+  - splitting the first fill's reads between writer and reader;
+  - a rolling window across vertically adjacent units.
+- **Per unit:** tilize from the window is ≈7.5 µs per unit, and matmul plus output pack are ≈13 µs per unit.
+
+### Helper bypasses
+| helper | kind | what was missing / hard | helper ns | raw ns | site |
+|---|---|---|---|---|---|
+| compute_kernel_lib::tilize | capability | The helper can only tilize from the front of its input CB: it waits and pops per block, and the unpack address is the CB read pointer. It has no way to tilize from an arbitrary L1 offset inside a resident CB page that must not be popped per panel, at a row stride (s_w × tap_tiles) different from the block width. Wanted: a tilize variant taking a source address and a row stride. | 134200 (gather + helper tilize, conv2d-009) | 128100 | kernels/conv2d_nhwc_compute.cpp:105 (`tilize_from_window_block`; unpack-pointer move at :147) |
+| compute_kernel_lib::untilize | capability | The helper always packs at its own output CB's write pointer and reserves / pushes per block. It cannot pack a block to a destination address inside another CB's page (the window slot of an untilized tile-row). Wanted: an untilize variant taking a destination address and row pitch, with no CB push. | 115400 (helper untilize + reader placement, conv2d-009); 124700 on conv2d-043 | 108900; 94800 on conv2d-043 | kernels/conv2d_nhwc_compute.cpp:182 (`untilize_into_window`; pack-pointer move at :208) |
+
+### Summary
+All 9 ideas were measured. 6 graduated (tilize_from_window, writer_fill, fullk_on_tfw, whole-unit output CB, untilize_into_window, weight_bcast_startup). 2 were null (reader-side fill_ahead, fullk_row_stream on the gather path) and 1 mixed and not graduated (fill_overread edge split). conv2d-009 went 134.1 → 108–109 µs with no guard-set regression.
