@@ -489,6 +489,7 @@ def test_the_drafts_stack_reads_every_depth_at_once(monkeypatch, expect_error):
     monkeypatch.setattr(model_module.ttnn, "ConcatMesh2dToTensor", lambda *a, **kw: None)
     monkeypatch.setattr(model_module.ttnn, "to_torch", lambda t, mesh_composer=None: composed)
     model = SimpleNamespace(rows=ROWS, cols=COLS, mesh=None, mtp_drafts_stack=SimpleNamespace(shape=(depths, COLS)))
+    model._row_chips_host = lambda t: None  # the every-chip read (the one-chip read: test_one_chip_row_reads)
     got = Qwen38FlashNextModel.chain_drafts_host(model, 2)
     assert len(got) == 2 and torch.equal(got[0], drafts[:, 1]) and torch.equal(got[1], drafts[:, 2])
     composed[0, COLS] += 1  # chip 1 of row 0 disagrees
@@ -562,3 +563,17 @@ def test_slot_index_tensors_address_each_users_chip(expect_error):
     assert [(int(r), int(c)) for r, c in zip(rows, cols)] == [divmod(s, COLS) for s in slots]
     with expect_error(AssertionError, "two users on one chip"):
         slot_index_tensors([1, 3, 1], COLS)
+
+
+def test_one_chip_row_reads(monkeypatch):
+    """_row_chips_host reads chip (r, 0) of every mesh row (mesh order r * cols + c) and stacks them; off: None."""
+    from models.demos.qwen38_flash_next.tt import model as model_module
+
+    chips = [torch.full((1, 3), 10 * r + c) for r in range(ROWS) for c in range(COLS)]
+    monkeypatch.setattr(model_module.ttnn, "get_device_tensors", lambda t: chips)
+    monkeypatch.setattr(model_module.ttnn, "to_torch", lambda t: t)
+    model = SimpleNamespace(rows=ROWS, cols=COLS, row_reads_one_chip=True)
+    got = Qwen38FlashNextModel._row_chips_host(model, "t")
+    assert torch.equal(got, torch.stack([torch.full((1, 3), 10 * r) for r in range(ROWS)]))
+    model.row_reads_one_chip = False
+    assert Qwen38FlashNextModel._row_chips_host(model, "t") is None

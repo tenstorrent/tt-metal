@@ -17,6 +17,7 @@ A batch of one prompt longer than split_min_tokens takes the row split (prefill_
 QWEN38_SPLIT_MIN_TOKENS in tt/run_config.py), so the bench measures the server's prefill path.
 """
 
+import gc
 import time
 from typing import NamedTuple
 
@@ -448,6 +449,9 @@ class Qwen38FlashNextGenerator:
 
         t0 = time.perf_counter()
         admit()
+        # No Python GC pauses inside the step loop (a collection can stall a step by ~1 ms); re-enabled after it.
+        gc_was_enabled = gc.isenabled()
+        gc.disable()
         while not all(done):
             active = running()
             # A step never verifies past a user's max_new_tokens: the last pass of a user drafts at most its tokens
@@ -488,6 +492,8 @@ class Qwen38FlashNextGenerator:
             # alone (and its first-draft pass overwrites the chain residual, which their chains have read by now).
             admit()
         assert not pending, f"{len(pending)} joins never found a free slot"
+        if gc_was_enabled:
+            gc.enable()
         decode_s = time.perf_counter() - t0
         model.settle_gdn_slots()  # the GDN prefix scan's states back into the live slot, for whatever runs next
         self.slots = [s for i, s in enumerate(user_slot) if holder[s] == i]  # each slot's last user, in user order

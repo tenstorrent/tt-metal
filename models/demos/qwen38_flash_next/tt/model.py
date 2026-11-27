@@ -482,6 +482,8 @@ class Qwen38FlashNextModel:
         # A verify step's position packs built on device from a 64-value state per input set (tt/decode_pack_device.py)
         # instead of written by the host (~2.4 ms per set of host fields + mesh host tensor at 32 users, 11-26 [M]).
         self.verify_device_positions = True
+        # Row-replicated id reads from one chip per mesh row (_row_chips_host): 8 reads instead of 32.
+        self.row_reads_one_chip = True
         self._chain_state_zero = None
         self._pack_ops = None
         self._pack_layout = None
@@ -780,6 +782,10 @@ class Qwen38FlashNextModel:
         oldest first (the chips of a row must agree)."""
         stack = self.mtp_drafts_stack
         d_all = stack.shape[0]
+        one = self._row_chips_host(stack)
+        if one is not None:
+            rows = one.reshape(self.rows, d_all, self.cols).long()
+            return [rows[:, d] for d in range(d_all - depths, d_all)]
         compose = ttnn.ConcatMesh2dToTensor(self.mesh, mesh_shape=(self.rows, self.cols), dims=(0, 1))
         host = ttnn.to_torch(stack, mesh_composer=compose).reshape(self.rows, d_all, self.cols, self.cols).long()
         if not torch.equal(host, host[:, :, :1].expand_as(host)):
@@ -1070,11 +1076,23 @@ class Qwen38FlashNextModel:
                 ttnn.deallocate(t)
         return out
 
+    def _row_chips_host(self, t):
+        """A tensor every chip of a mesh row holds the same (merged ids) -> host [rows, *chip shape], read from one
+        chip per row (column 0: 8 chip reads instead of 32, 2026-11-27) when row_reads_one_chip, else None (the caller
+        reads every chip and checks that a row's chips agree)."""
+        if not getattr(self, "row_reads_one_chip", False):
+            return None
+        chips = ttnn.get_device_tensors(t)  # mesh order: chip (r, c) at r * cols + c
+        return torch.stack([ttnn.to_torch(chips[r * self.cols]) for r in range(self.rows)])
+
     def _row_ids_host(self, ids):
         """_resolve_greedy_device's ids of any number of rows M (uint32 [1, M] per chip, the same on every chip of a
         mesh row) -> host [rows, M] (long). One read; the chips of a row must agree."""
-        compose = ttnn.ConcatMesh2dToTensor(self.mesh, mesh_shape=tuple(self.mesh.shape), dims=(0, 1))
         m = ids.shape[-1]
+        one = self._row_chips_host(ids)
+        if one is not None:
+            return one.reshape(self.rows, m).long()
+        compose = ttnn.ConcatMesh2dToTensor(self.mesh, mesh_shape=tuple(self.mesh.shape), dims=(0, 1))
         host = ttnn.to_torch(ids, mesh_composer=compose).reshape(self.rows, self.cols, m).long()
         if not torch.equal(host, host[:, :1].expand_as(host)):
             raise RuntimeError(f"the chips of a mesh row disagree: {host.tolist()}")
@@ -1088,6 +1106,9 @@ class Qwen38FlashNextModel:
     def _row_values_host(self, t, fields):
         """A per-row uint32 tensor of `fields` values per user ([1, fields * cols] per chip, field-major), the same on
         every chip of a row -> `fields` host tensors [rows, cols] (long). One read; the chips of a row must agree."""
+        one = self._row_chips_host(t)
+        if one is not None:
+            return one.reshape(self.rows, fields, self.cols).long().unbind(dim=1)
         compose = ttnn.ConcatMesh2dToTensor(self.mesh, mesh_shape=tuple(self.mesh.shape), dims=(0, 1))
         host = ttnn.to_torch(t, mesh_composer=compose).reshape(self.rows, self.cols, fields * self.cols).long()
         if not torch.equal(host, host[:, :1].expand_as(host)):
@@ -3544,8 +3565,14 @@ class Qwen38FlashNextModel:
         """The verify picks' and the MTP drafts' device ids stacked in one tensor (uint32 [2, n * cols] per chip:
         row 0 the picks, row 1 the drafts, token-major; tt/spec_trace.py) -> (picks, drafts), each int64
         [rows, cols, n] as verify_picks_from_ids: one read instead of two (~1.9 ms each on the Galaxy host [M])."""
-        compose = ttnn.ConcatMesh2dToTensor(self.mesh, mesh_shape=tuple(self.mesh.shape), dims=(0, 1))
         m = both.shape[-1]
+        one = self._row_chips_host(both)
+        if one is not None:
+            host = one.reshape(self.rows, 2, 1, m).long()
+            n = m // self.cols
+            out = host[:, :, 0].reshape(self.rows, 2, n, self.cols).permute(1, 0, 3, 2).contiguous()
+            return out[0], out[1]
+        compose = ttnn.ConcatMesh2dToTensor(self.mesh, mesh_shape=tuple(self.mesh.shape), dims=(0, 1))
         host = ttnn.to_torch(both, mesh_composer=compose).reshape(self.rows, 2, self.cols, m).long()
         if not torch.equal(host, host[:, :, :1].expand_as(host)):
             raise RuntimeError(f"the chips of a mesh row disagree: {host.tolist()}")

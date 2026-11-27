@@ -111,6 +111,7 @@ def test_the_stacked_picks_and_drafts_read_as_two_reads_would(monkeypatch, expec
     monkeypatch.setattr(model_module.ttnn, "ConcatMesh2dToTensor", lambda *a, **kw: None)
     monkeypatch.setattr(model_module.ttnn, "to_torch", lambda t, mesh_composer=None: composed)
     model = SimpleNamespace(rows=ROWS, cols=COLS, mesh=SimpleNamespace(shape=(ROWS, COLS)))
+    model._row_chips_host = lambda t: None  # the every-chip read
     got_picks, got_drafts = Qwen38FlashNextModel.verify_picks_and_drafts_from_ids(
         model, SimpleNamespace(shape=(2, n * COLS))
     )
