@@ -111,5 +111,6 @@ do not edit by hand. Times are America/Los_Angeles. Every job is one whole node,
 | 241525 | bh-glx-120-a06u08 | bh_wan_machines | device | 11-27 08:12:34 PST | 11-27 08:26:10 PST | FAILED rc=75 | t832 low-res first steps, 10Eros-Max 10 s Sol: default against k=2 at 896x512 in repeated blocks, 4 then 8 forwards |
 | 241550 | bh-glx-120-a06u08 | bh_wan_machines | device | 11-27 08:26:15 PST | 11-27 08:45:14 PST | COMPLETED rc=0 | t832 low-res first steps, 10Eros-Max 10 s Sol: default against k=2 at 896x512 in repeated blocks, 4 then 8 forwards |
 | 241554 | bh-glx-120-a07u02 | bh_wan_machines | cpu | 11-27 08:32:05 PST | 11-27 08:34:59 PST | COMPLETED rc=0 | t819 scoring 6 clips |
-| 241567 | bh-glx-120-a07u02 | bh_wan_machines | cpu | 11-27 08:41:04 PST | - | RUNNING exit=0:0 | t790 scoring 14 clips |
-| 241570 | bh-glx-120-a07u02 | bh_wan_machines | cpu | never started | - | PENDING exit=0:0 | t769 scoring 19 clips |
+| 241567 | bh-glx-120-a07u02 | bh_wan_machines | cpu | 11-27 08:41:04 PST | 11-27 08:57:06 PST | COMPLETED rc=0 | t790 scoring 14 clips |
+| 241570 | bh-glx-120-a07u02 | bh_wan_machines | cpu | 11-27 08:57:06 PST | - | RUNNING exit=0:0 | t769 scoring 19 clips |
+| 241626 | bh-glx-120-a06u08 | bh_wan_machines | cpu | 11-27 08:49:15 PST | 11-27 08:56:36 PST | COMPLETED rc=0 | t790 scoring 1 clips |
