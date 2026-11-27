@@ -13,6 +13,8 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "t707"))
 from vbsum707 import CASES, DIMS, MODES, SEEDS, load, pooled_sd
 
+DIMS = [d for d in DIMS if d != "dynamic_degree"]  # vb769.py does not score it
+
 
 def compare(vb, base, arm):
     res, missing = {}, []

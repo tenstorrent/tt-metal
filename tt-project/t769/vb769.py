@@ -1,6 +1,6 @@
 # t769: score clips one after another in ONE process. Why: the scoring cap on blx04 (user msg 1108): a task starts
 # its clips one after another, never several at once (harness/bin/fasth3-vbcap pauses the excess; a paused process
-# is not hung). Same VBench call and dimensions as t444/vb444.py, one new VBench object per clip.
+# is not hung). Same VBench call as t444/vb444.py, one new VBench object per clip.
 # Usage: vb769.py <list file> <log dir> [rows file]
 #   list file: "<mp4> <tag>" per line, re-read after each clip, so lines may be added, removed or reordered while
 #   this runs. A tag with a "VB " line in <log dir>/<tag>.log is skipped. Ends when no line is left to score.
@@ -13,7 +13,9 @@ torch.set_num_threads(int(os.environ.get("T769_VB_THREADS", "2")))
 torch.serialization.add_safe_globals([typing.OrderedDict])
 from vbench import VBench
 
-DIMS = ["subject_consistency", "background_consistency", "motion_smoothness", "dynamic_degree", "imaging_quality"]
+# No dynamic_degree: a 0/1 per clip that decides nothing by #707's rule (cmp769.py's motion figure answers it) and
+# about half of a clip's scoring time on blx04's 4 shared places.
+DIMS = ["subject_consistency", "background_consistency", "motion_smoothness", "imaging_quality"]
 
 
 def done(log):
