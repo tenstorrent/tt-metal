@@ -576,7 +576,7 @@ class MlpLayer:
         """16 rows, RoutedExperts(relocate=) of the root's instance: every core of the rectangular placement that is
         a core of the second site leaves it; a working one goes to the idle core of its role (outside the site) whose
         grid row is nearest (a DRAM read travels east along its bank's row, then south)."""
-        pl = moe.place_rect(self.mesh, gate_up_per_bank // 2, down_per_bank // 2)
+        pl = moe.place_rect(self.mesh, gate_up_per_bank // 2, down_per_bank // 2, route=self.op.place == "route")
         site = set(self.site2_cores)
         xy = lambda c: (c.x, c.y)
         moves, taken = {}, set()

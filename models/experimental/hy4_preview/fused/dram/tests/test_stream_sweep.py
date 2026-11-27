@@ -10,11 +10,13 @@ max of LAUNCHES launches), the slowest and the fastest bank, the link model's fi
             other side where it has one
     row     every reader on the bank's endpoint row, from the anchor east (links.row_cores)
     n0+n1   n0 readers a bank on NoC 0 (row) and n1 on NoC 1 (links.two_noc)
-HY4_DRAM_CASES selects by name (comma separated; default: all). Mock: every case's program is compiled and
+HY4_DRAM_STREAM_CASES selects by name (comma separated; default: all). Mock: every case's program is compiled and
 checked. test_mesh runs two cases on all 32 chips at once (every chip on its own; the placement is chip (0, 0)'s)."""
 
+import json
 import os
 import statistics
+from pathlib import Path
 
 import pytest
 from loguru import logger
@@ -33,7 +35,8 @@ galaxy = pytest.mark.parametrize("device_params, mesh_device", [(pb.device_param
 def chip_like(device):
     """A links.Chip whose NoC 0 anchors are the device's (the harvesting of the columns that matter)."""
     anchors = [(a.x, a.y) for a in bank_anchors(device)]
-    for mask in (0b11 << 12, (1 << 13) | (1 << 6), (1 << 6) | (1 << 5), 1 << 12, 1 << 6, 0):
+    board = json.loads((Path(__file__).parent.parent / "board_chips.json").read_text())["0, 0"]["harvest_mask"]
+    for mask in (board, 1 << 12, 1 << 6, 0b11 << 12, (1 << 13) | (1 << 6), (1 << 6) | (1 << 5), 0):
         chip = K.Chip(mask)
         if chip.anchors(0) == anchors:
             return chip
@@ -88,7 +91,7 @@ def measure(device, op, readers, tag, chip):
 def test_sweep(device):
     chip = chip_like(device)
     table = cases(chip)
-    names = [n for n in os.environ.get("HY4_DRAM_CASES", ",".join(table)).split(",") if n]
+    names = [n for n in os.environ.get("HY4_DRAM_STREAM_CASES", ",".join(table)).split(",") if n]
     logger.info(f"HY4_DRAM stream anchors {chip.anchors(0)} (model chip mask {chip.harvest_mask:#x}); cases {names}")
     ops = {}
     for name in names:

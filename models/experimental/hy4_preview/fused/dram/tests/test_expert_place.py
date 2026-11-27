@@ -79,11 +79,11 @@ def weights():
 
 @pytest.mark.parametrize("device_params", [{"trace_region_size": TRACE_REGION}], indirect=True)
 @pytest.mark.parametrize("case", _selected)
-def test_expert_place(device, weights, case, monkeypatch):
+def test_expert_place(device, weights, case):
     route, kwargs, defines = CASES[case]
-    monkeypatch.setattr(MP, "PLACE_ROUTE", route)
     (s_gu, s_dn), (gate, up, down) = weights
     kw = dict(MODEL, mode="rect", down_per_bank=4, fidelity="p02", defines=list(defines))
+    kw["place"] = "route" if route else "rect"
     kw.update(kwargs)
     op = MP.RoutedExperts(
         device, SHARE, router=True, num_experts=E, expert_base=BASE, expert_count=COUNT, n_plain=1, plain_id0=COUNT,

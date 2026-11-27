@@ -410,6 +410,7 @@ class RoutedExperts:
         relocate=None,
         tensors_from=None,
         out_split=False,
+        place=None,
     ):
         """router: the hub runs the router on the chip (8 router cores, one per 32 experts; set_router gives it the
         weights) instead of taking the routing result from the host. expert_base / expert_count: the chip's own
@@ -580,9 +581,14 @@ class RoutedExperts:
         self.G, self.D, self.NF = gate_up_per_bank, down_per_bank, finishers
         self.banks = list(range(BANKS)) if banks is None else list(banks)
         n_router = self.router_cols if router else 0
+        self.place = None
         if mode == "rect":
             assert banks is None and self.G % 2 == 0 and self.D % 2 == 0, "mode rect: all banks, two rows a bank"
-            self.placement = pl = place_rect(device, self.G // 2, self.D // 2)
+            # place (mode "rect"): "rect" / "route" = place_rect's row rule for this instance; None: the
+            # environment's (HY4_MOE_PLACE, default "rect": the placement as it was)
+            assert place in (None, "rect", "route"), place
+            self.place = ("route" if PLACE_ROUTE else "rect") if place is None else place
+            self.placement = pl = place_rect(device, self.G // 2, self.D // 2, route=self.place == "route")
             assert finishers <= len(pl.finisher_cells) and n_router <= len(pl.router_cells)
             self.hub = pl.hub
             self.fin = pl.finisher_cells[:finishers]

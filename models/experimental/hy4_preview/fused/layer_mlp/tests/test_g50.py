@@ -97,6 +97,9 @@ OPTIONS = {
         router_prefetch=128,
     ),
     "default": {},  # MlpLayer's own defaults (layer_mlp/program.py moe_defaults, the environment)
+    # the defaults with fused/moe place_rect's "route" rule (HY4_MOE_PLACE=route): a bank's cores on its endpoint's row
+    "bankrow": dict(place="route"),
+    "bankrect": dict(place="rect"),  # (the defaults again, named: the placement as it was whatever the environment)
 }
 MASK = 0x5A
 UNION = 48
