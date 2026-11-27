@@ -1,10 +1,9 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// [wk | weights_proj] injector: every kb_a x 4 K-block of wk, then every kb_a x Hw K-block of weights_proj, read
-// once and multicast to the A cells. Its own cb_wk_block / cb_wp_block are the staging slots (same addresses as the
-// receivers'), so source and destination addresses coincide. rope_hadamard: the rotation (16 tiles) and trans_matrix
-// (1 tile) are read at the start and multicast after the last weights_proj block.
+// [wk | weights_proj] senders (rotating, indexer_fused_injector.hpp): the kb_a x 4 K-blocks of wk, then the
+// kb_a x Hw K-blocks of weights_proj; rope_hadamard then the rotation (16 tiles) and trans_matrix (1 tile). Every
+// sender reads its rounds at the start and multicasts each in its turn to the A cells.
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
@@ -18,26 +17,6 @@
 #include "indexer_fused_injector.hpp"
 
 using namespace dataflow_kernel_lib;
-
-// K-block kb of a (Kt_a x cols) row-major weight is the contiguous pages kb * kb_a * cols .. + kb_a * cols.
-template <typename Accessor, typename Pipe>
-FORCE_INLINE void stream_weight(
-    uint32_t cb,
-    const Accessor& src,
-    Pipe& pipe,
-    uint32_t depth,
-    uint32_t kb_a,
-    uint32_t num_k_blocks,
-    uint32_t cols,
-    uint32_t tile_bytes) {
-    const uint32_t block_tiles = kb_a * cols;
-    multicast_blocks(
-        cb, depth, block_tiles, block_tiles * tile_bytes, num_k_blocks, pipe, [&](uint32_t kb, uint32_t dst) {
-            for (uint32_t t = 0; t < block_tiles; ++t) {
-                noc_async_read_tile(kb * block_tiles + t, src, dst + t * tile_bytes);
-            }
-        });
-}
 
 void kernel_main() {
     constexpr uint32_t cb_wk_block = get_compile_time_arg_val(0);
@@ -65,30 +44,57 @@ void kernel_main() {
 
     Noc noc;
     auto pipe = mc.sender(noc);
-    [[maybe_unused]] uint32_t rot_l1 = 0, trans_l1 = 0;
-    if constexpr (rope) {
-        // Read now (the first weight block's barrier covers it), multicast after the weights.
+    // K-block kb of a (Kt_a x cols) row-major weight is the contiguous pages kb * kb_a * cols .. + kb_a * cols.
+    auto weight_read = [](const auto& src, uint32_t block_tiles, uint32_t tile_bytes) {
+        return [&src, block_tiles, tile_bytes](uint32_t kb, uint32_t dst) {
+            for (uint32_t t = 0; t < block_tiles; ++t) {
+                noc_async_read_tile(kb * block_tiles + t, src, dst + t * tile_bytes);
+            }
+        };
+    };
+    auto wk_blocks = indexer_fused::round_class(
+        0, num_k_blocks, cb_wk_block, depth, kb_a * 4, wk_tile_bytes, weight_read(wk, kb_a * 4, wk_tile_bytes));
+    auto wp_blocks = indexer_fused::round_class(
+        num_k_blocks,
+        num_k_blocks,
+        cb_wp_block,
+        depth,
+        kb_a * Hw,
+        wp_tile_bytes,
+        weight_read(wp, kb_a * Hw, wp_tile_bytes));
+    if constexpr (!rope) {
+        wk_blocks.prefetch(mc);
+        wp_blocks.prefetch(mc);
+        {
+            DeviceZoneScopedN("inj_wk");
+            wk_blocks.send(mc, pipe);
+        }
+        DeviceZoneScopedN("inj_wp");
+        wp_blocks.send(mc, pipe);
+    } else {
         const auto rot = TensorAccessor(rot_args, get_common_arg_val<uint32_t>(2), rope_tile_bytes);
         const auto trans = TensorAccessor(trans_args, get_common_arg_val<uint32_t>(3), rope_tile_bytes);
-        cb_reserve_back(cb_rot, 16);
-        cb_reserve_back(cb_trans, 1);
-        rot_l1 = get_write_ptr(cb_rot);
-        trans_l1 = get_write_ptr(cb_trans);
-        for (uint32_t t = 0; t < 16; ++t) {
-            noc_async_read_tile(t, rot, rot_l1 + t * rope_tile_bytes);
+        auto rot_round = indexer_fused::round_class(
+            2 * num_k_blocks, 1, cb_rot, 1, 16, rope_tile_bytes, [&](uint32_t, uint32_t dst) {
+                for (uint32_t t = 0; t < 16; ++t) {
+                    noc_async_read_tile(t, rot, dst + t * rope_tile_bytes);
+                }
+            });
+        auto trans_round = indexer_fused::round_class(
+            2 * num_k_blocks + 1, 1, cb_trans, 1, 1, rope_tile_bytes, [&](uint32_t, uint32_t dst) {
+                noc_async_read_tile(0, trans, dst);
+            });
+        wk_blocks.prefetch(mc);
+        wp_blocks.prefetch(mc);
+        rot_round.prefetch(mc);
+        trans_round.prefetch(mc);
+        {
+            DeviceZoneScopedN("inj_wk");
+            wk_blocks.send(mc, pipe);
         }
-        noc_async_read_tile(0, trans, trans_l1);
-    }
-    {
-        DeviceZoneScopedN("inj_wk");
-        stream_weight(cb_wk_block, wk, pipe, depth, kb_a, num_k_blocks, 4, wk_tile_bytes);
-    }
-    {
         DeviceZoneScopedN("inj_wp");
-        stream_weight(cb_wp_block, wp, pipe, depth, kb_a, num_k_blocks, Hw, wp_tile_bytes);
-    }
-    if constexpr (rope) {
-        pipe.send(rot_l1, rot_l1, 16 * rope_tile_bytes);
-        pipe.send(trans_l1, trans_l1, rope_tile_bytes);
+        wp_blocks.send(mc, pipe);
+        rot_round.send(mc, pipe);
+        trans_round.send(mc, pipe);
     }
 }

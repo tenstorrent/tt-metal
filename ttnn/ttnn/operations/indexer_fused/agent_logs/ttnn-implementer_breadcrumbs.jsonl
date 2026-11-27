@@ -6,3 +6,6 @@
 {"event":"hypothesis","what":"GLM rope tail is the constants arriving after the qr stream","ts":"2026-11-27T17:07:23+00:00"}
 {"event":"test_run","what":"constants ahead of stream","result":"+2.3us GLM, rejected; q_rope only 5.9->4.8us","ts":"2026-11-27T17:07:23+00:00"}
 {"event":"fix_applied","what":"ROPE_ROWS_MAX 2 (1 row at Rb=5): writes overlap rope compute","result":"GLM -0.67us, DS -2.5us","ts":"2026-11-27T17:07:23+00:00"}
+{"event":"tool_use","tool":"Skill","skill":"perf-calculator","args":"","ts":"2026-11-27T17:26:29+00:00"}
+{"event":"test_run","status":"pass","test":"tests/ttnn/unit_tests/operations/indexer_fused/test_indexer_fused.py","result":"36 passed","config":"QR/KW mcast NoC1, single senders, wq_b on reader","ts":"2026-11-27T17:48:37+00:00"}
+{"event":"perf","case":"Kimi S640 PERF FOCUS","base":"44.595/48.036","final":"37.893/40.783","levers":{"noc1_both":"win","rotating_senders":"slower, parked at 1","wqb_on_writer":"slower, parked False"},"ts":"2026-11-27T17:48:37+00:00"}

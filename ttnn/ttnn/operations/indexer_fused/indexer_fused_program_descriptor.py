@@ -27,9 +27,23 @@ KERNEL_DIR = Path(__file__).parent / "kernels"
 Q_GRID = (8, 8)  # largest Q rectangle (x, y) at logical (0, 1): up to 64 Q cores, whole rows of Q_GRID[0]
 KB_Q_MAX = 8  # q_k block (tiles); the largest divisor of Kt_q <= this
 KB_A_MAX = 14  # hs_k block (tiles); the largest divisor of Kt_a <= this
-DEPTH_Q = 2  # cb_qr_block / cb_wqb_block depth (K-blocks)
+DEPTH_Q = 2  # cb_qr_block depth (K-blocks)
+DEPTH_WQB = 1  # cb_wqb_block depth (K-blocks) when the Q writer streams wq_b (WQB_ON_WRITER); 1 measured best
 DEPTH_A = 2  # cb_wk_block / cb_wp_block depth (K-blocks)
 DEPTH_PORT = 8  # cb_port_stage / cb_port_desc depth (entries)
+# Shared-operand multicasts (Refinement 2, Kimi S640 perf case, fastest chip). Each multicast and its sender's DRAM
+# reads run on NoC1, off the NoC0 links that carry the receivers' own DRAM reads (wq_b into the Q cores, hidden into
+# the A cells): qr 41.45 -> 37.69 us, [wk | wp] 41.81 -> 37.69 us.
+QR_MCAST_NOC = ttnn.NOC.NOC_1
+KW_MCAST_NOC = ttnn.NOC.NOC_1
+# Rotating senders (cores outside every group: qr on the free row below the Q rectangle, [wk | wp] on the port row
+# right of the ports), each reading its rounds from DRAM at the start and multicasting them in turn; capped by the
+# round count. 1 = one fixed sender. Rotation measured slower (qr 8: 38.89 us, [wk | wp] 4: 39.31 us, vs 37.69 us).
+QR_SENDERS_MAX = 1
+KW_SENDERS_MAX = 1
+# wq_b streamed by the Q writer (BRISC, NoC1) instead of the Q reader, which then acks each qr round without waiting
+# for its own wq_b block. Measured slower (44.80 us at depth 1): the extra wq_b pressure delays the A cells' reads.
+WQB_ON_WRITER = False
 ROPE_ROWS_MAX = 2  # rope_hadamard Q stage: tile-rows per rope + rotation pass (a divisor of Rb <= this that fits);
 # small chunks let the q writes overlap the rope compute (Rb=5: 1 row measured 0.7-2.5 us faster than 5)
 DEPTH_ROPE = 2  # rope_hadamard Q stage: cos / sin row chunks and bf8 output chunks in flight
@@ -149,7 +163,7 @@ def _q_cbs(plan, kb_q, rope_rows, dtypes, interm_dtype):
     out_rows, out_depth = q_out_chunks(plan.Rb, rope_rows if plan.rope else plan.Rb)
     cbs = [
         (CB_QR_BLOCK, dtypes["qr"], DEPTH_Q * plan.Rb * kb_q, None),
-        (CB_WQB_BLOCK, dtypes["weight"], DEPTH_Q * kb_q * plan.C, None),
+        (CB_WQB_BLOCK, dtypes["weight"], (DEPTH_WQB if WQB_ON_WRITER else DEPTH_Q) * kb_q * plan.C, None),
         (CB_Q_INTERM, interm_dtype, plan.Rb * plan.C, None),
         (CB_Q_OUT, ttnn.bfloat8_b, out_depth * out_rows * plan.C, None),
     ]
@@ -250,9 +264,19 @@ class Plan:
         self.num_cells = len(self.cells)
         assert self.R <= self.Rb, "a cell's rows must not span more than two TP ranks (chain ordering)"
 
-        self.qr_injector = ttnn.CoreCoord(0, 0)
-        self.kw_injector = ttnn.CoreCoord(self.gx - 1, 0)
         x0 = self.gx // 2 - self.L
+        num_kb_q = self.Kt_q // _largest_divisor_le(self.Kt_q, KB_Q_MAX)  # upper bound before the L1 clamp below
+        qr_rounds = num_kb_q + (2 + self.Rb if self.rope else 0)
+        kw_rounds = 2 * (self.Kt_a // self.kb_a) + (2 if self.rope else 0)
+        # qr senders: the row below the Q rectangle when the grid has one, else the port row's left corner.
+        free_row = Q_GRID[1] + 1
+        if free_row < self.gy:
+            n = max(1, min(QR_SENDERS_MAX, qx, qr_rounds))
+            self.qr_senders = [ttnn.CoreCoord(x, free_row) for x in range(n)]
+        else:
+            self.qr_senders = [ttnn.CoreCoord(0, 0)]
+        n = max(1, min(KW_SENDERS_MAX, self.gx - (x0 + 2 * self.L), kw_rounds))
+        self.kw_senders = [ttnn.CoreCoord(self.gx - n + i, 0) for i in range(n)]
         self.ports = {(d, l): ttnn.CoreCoord(x0 + 2 * l + d, 0) for l in range(self.L) for d in (FWD, BWD)}
         self.ports_crs = _crs(list(self.ports.values()))
         self.mailbox_slots = -(-self.num_cells // self.L)
@@ -396,6 +420,12 @@ def _subblock(rows, cols, limit):
     return sb_h, sb_w
 
 
+def _sender_config(senders):
+    if len(senders) == 1:
+        return ttnn.McastExplicitFixedSenderConfig(senders)
+    return ttnn.McastRotatingSenderConfig(_crs(senders), sender_order=ttnn.McastCoreOrder.RowMajor)
+
+
 def _dm(risc, noc):
     return ttnn.DataMovementConfigDescriptor(processor=risc, noc=noc)
 
@@ -432,8 +462,8 @@ def create_mesh_program_descriptor(
     R, Hw, E = plan.R, plan.Hw, plan.E
     tile = ttnn.tile_size
     bf16, bf8, f32 = ttnn.bfloat16, ttnn.bfloat8_b, ttnn.float32
-    q_inj_crs = _crs([plan.qr_injector])
-    kw_inj_crs = _crs([plan.kw_injector])
+    q_inj_crs = _crs(plan.qr_senders)
+    kw_inj_crs = _crs(plan.kw_senders)
     q_group = q_inj_crs.merge(plan.q_crs)
     a_group = kw_inj_crs.merge(plan.cells_crs)
     pos_page = int(kv.buffer_aligned_page_size())
@@ -523,7 +553,7 @@ def create_mesh_program_descriptor(
             common_runtime_args=[qr.buffer_address(), kv.buffer_address()]
             + [rope_addr[k] for k in ("cos", "sin", "rot", "trans")]
             + [t, s],
-            config=_dm(ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.NOC_0),
+            config=_dm(ttnn.DataMovementProcessor.RISCV_1, QR_MCAST_NOC),
         )
         q_rt = ttnn.RuntimeArgs()
         for i, c in enumerate(plan.q_cores):
@@ -545,6 +575,7 @@ def create_mesh_program_descriptor(
                 CB_Q_ROT,
                 CB_Q_TRANS,
                 q_out_rows,
+                int(WQB_ON_WRITER),
             ]
             + _ta(wq_b),
             common_runtime_args=[wq_b.buffer_address()],
@@ -580,8 +611,11 @@ def create_mesh_program_descriptor(
         q_writer = ttnn.KernelDescriptor(
             kernel_source=str(KERNEL_DIR / "q_writer.cpp"),
             core_ranges=plan.q_crs,
-            compile_time_args=[CB_Q_OUT, plan.Rb, plan.C, q_sb_h, q_sb_w, tile(bf8), q_out_rows] + _ta(q_out),
-            common_runtime_args=[q_out.buffer_address()],
+            compile_time_args=[CB_Q_OUT, plan.Rb, plan.C, q_sb_h, q_sb_w, tile(bf8), q_out_rows]
+            + [int(WQB_ON_WRITER), CB_WQB_BLOCK, plan.kb_q, plan.Nq_t, num_kb_q, tile(wq_b.dtype), DEPTH_WQB]
+            + _ta(q_out)
+            + _ta(wq_b),
+            common_runtime_args=[q_out.buffer_address(), wq_b.buffer_address()],
             runtime_args=q_rt,
             config=_dm(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.NOC_1),
         )
@@ -609,7 +643,7 @@ def create_mesh_program_descriptor(
             + _ta(rope_t["rot"])
             + _ta(rope_t["trans"]),
             common_runtime_args=[wk.buffer_address(), wp.buffer_address(), rope_addr["rot"], rope_addr["trans"]],
-            config=_dm(ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.NOC_0),
+            config=_dm(ttnn.DataMovementProcessor.RISCV_1, KW_MCAST_NOC),
         )
         a_rt = ttnn.RuntimeArgs()
         w_rt = ttnn.RuntimeArgs()
@@ -732,18 +766,18 @@ def create_mesh_program_descriptor(
         program.semaphores = []
         mc_qr = ttnn.Mcast(
             mesh,
-            ttnn.McastConfig(noc=ttnn.NOC.NOC_0, handshake=True),
+            ttnn.McastConfig(noc=QR_MCAST_NOC, handshake=True),
             plan.q_crs,
             plan.num_q,
-            ttnn.McastExplicitFixedSenderConfig([plan.qr_injector]),
+            _sender_config(plan.qr_senders),
         )
         mc_qr.attach(program, "qr", [qr_inj, q_reader], 0)
         mc_kw = ttnn.Mcast(
             mesh,
-            ttnn.McastConfig(noc=ttnn.NOC.NOC_0, handshake=True),
+            ttnn.McastConfig(noc=KW_MCAST_NOC, handshake=True),
             plan.cells_crs,
             plan.num_cells,
-            ttnn.McastExplicitFixedSenderConfig([plan.kw_injector]),
+            _sender_config(plan.kw_senders),
         )
         mc_kw.attach(program, "kw", [kw_inj, a_reader], mc_qr.next_semaphore_id())
 
@@ -821,8 +855,14 @@ def create_mesh_program_descriptor(
                 KB_Q_MAX,
                 KB_A_MAX,
                 DEPTH_Q,
+                DEPTH_WQB,
                 DEPTH_A,
                 DEPTH_PORT,
+                tuple((c.x, c.y) for c in plan.qr_senders),
+                tuple((c.x, c.y) for c in plan.kw_senders),
+                WQB_ON_WRITER,
+                str(QR_MCAST_NOC),
+                str(KW_MCAST_NOC),
                 Q_FP32_ACCUMULATE,
                 str(EXCHANGE_DTYPE),
                 plan.rope,

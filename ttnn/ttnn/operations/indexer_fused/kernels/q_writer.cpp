@@ -3,10 +3,12 @@
 
 // Q writer: the Rb x C output block (subblock-major in cb_q_out) to the head-split q pages, in chunks of out_rows rows
 // (nope: the whole block, one barrier per call; rope_hadamard: the rope chunks, flushed before each chunk is released).
+// wqb_on_writer: first streams this core's wq_b K-blocks (indexer_fused_q.hpp) on this RISC's NoC.
 // Column n of the projection is head n / 4, channel tile n % 4: page (h * Rb + i) * 4 + n % 4.
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
+#include "indexer_fused_q.hpp"
 
 void kernel_main() {
     constexpr uint32_t cb_q_out = get_compile_time_arg_val(0);
@@ -16,7 +18,15 @@ void kernel_main() {
     constexpr uint32_t sb_w = get_compile_time_arg_val(4);
     constexpr uint32_t q_tile_bytes = get_compile_time_arg_val(5);
     constexpr uint32_t out_rows = get_compile_time_arg_val(6);
-    constexpr auto q_args = TensorAccessorArgs<7>();
+    constexpr bool wqb_on_writer = get_compile_time_arg_val(7) != 0;
+    constexpr uint32_t cb_wqb_block = get_compile_time_arg_val(8);
+    constexpr uint32_t kb_q = get_compile_time_arg_val(9);
+    constexpr uint32_t Nq_t = get_compile_time_arg_val(10);
+    constexpr uint32_t num_k_blocks = get_compile_time_arg_val(11);
+    constexpr uint32_t wqb_tile_bytes = get_compile_time_arg_val(12);
+    constexpr uint32_t wqb_depth = get_compile_time_arg_val(13);
+    constexpr auto q_args = TensorAccessorArgs<14>();
+    constexpr auto wqb_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
     constexpr uint32_t out_tiles = out_rows * C;
     constexpr uint32_t sb_tiles = sb_h * sb_w;
     constexpr uint32_t in1_num_subblocks = C / sb_w;
@@ -25,6 +35,11 @@ void kernel_main() {
     const uint32_t n0 = get_arg_val<uint32_t>(0);
     const auto q = TensorAccessor(q_args, q_addr, q_tile_bytes);
 
+    if constexpr (wqb_on_writer) {
+        DeviceZoneScopedN("q_wqb");
+        const auto wqb = TensorAccessor(wqb_args, get_common_arg_val<uint32_t>(1), wqb_tile_bytes);
+        indexer_fused::stream_wqb<cb_wqb_block, kb_q, C, Nq_t, num_k_blocks, wqb_tile_bytes, wqb_depth>(wqb, n0);
+    }
     DeviceZoneScopedN("q_wr");
     for (uint32_t r0 = 0; r0 < Rb; r0 += out_rows) {
         cb_wait_front(cb_q_out, out_tiles);

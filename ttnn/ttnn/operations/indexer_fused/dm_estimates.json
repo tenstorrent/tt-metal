@@ -1659,6 +1659,316 @@
    },
    "calculator": "5c96a38e1499653a",
    "measurements": []
+  },
+  {
+   "id": "290087c6",
+   "utc": "2026-11-27T17:26:30.187841+00:00",
+   "phase": "Refinement 2",
+   "label": "current: single injectors",
+   "schedule": {
+    "op": "indexer_fused",
+    "case": "Kimi S640 qr/[wk|wp] shared-operand reads: current single injectors",
+    "groups": [
+     {
+      "name": "qr_injector",
+      "family": "dram_read",
+      "cores": [
+       [
+        0,
+        0
+       ]
+      ],
+      "bytes": 2048,
+      "pages_per_core": 240,
+      "batch": 40,
+      "noc": 0,
+      "placement": "interleaved"
+     },
+     {
+      "name": "wk_injector",
+      "family": "dram_read",
+      "cores": [
+       [
+        10,
+        0
+       ]
+      ],
+      "bytes": 1088,
+      "pages_per_core": 224,
+      "batch": 56,
+      "noc": 0,
+      "placement": "interleaved"
+     },
+     {
+      "name": "wp_injector",
+      "family": "dram_read",
+      "cores": [
+       [
+        10,
+        0
+       ]
+      ],
+      "bytes": 2048,
+      "pages_per_core": 56,
+      "batch": 14,
+      "noc": 0,
+      "placement": "interleaved"
+     }
+    ]
+   },
+   "result": {
+    "op": "indexer_fused",
+    "case": "Kimi S640 qr/[wk|wp] shared-operand reads: current single injectors",
+    "aiclk_mhz": 1350,
+    "groups": [
+     {
+      "name": "qr_injector",
+      "family": "dram_read",
+      "status": "estimated",
+      "pass_ns": 8373.333333333334,
+      "details": {
+       "pass_cycles": 11304.0,
+       "steady_cycles_per_pass": 11311.0,
+       "binding": "latency and issue (no resource above 90% busy)",
+       "lower_bounds_cycles": {
+        "noc_link": 6930.000000000001,
+        "dram_channel": 1320.0
+       },
+       "issue_cycles_per_request": [
+        35.375,
+        0
+       ],
+       "noc": 0,
+       "cores": 1
+      },
+      "steady_ns_per_pass": 8378.518518518518
+     },
+     {
+      "name": "wk_injector",
+      "family": "dram_read",
+      "status": "estimated",
+      "pass_ns": 7210.37037037037,
+      "details": {
+       "pass_cycles": 9734.0,
+       "steady_cycles_per_pass": 9741.0,
+       "binding": "latency and issue (no resource above 90% busy)",
+       "lower_bounds_cycles": {
+        "noc_link": 3528.0,
+        "dram_channel": 644.0
+       },
+       "issue_cycles_per_request": [
+        35.375,
+        0
+       ],
+       "noc": 0,
+       "cores": 1
+      },
+      "steady_ns_per_pass": 7215.555555555556
+     },
+     {
+      "name": "wp_injector",
+      "family": "dram_read",
+      "status": "estimated",
+      "pass_ns": 2849.6296296296296,
+      "details": {
+       "pass_cycles": 3847.0,
+       "steady_cycles_per_pass": 3854.0,
+       "binding": "latency and issue (no resource above 90% busy)",
+       "lower_bounds_cycles": {
+        "noc_link": 1617.0,
+        "dram_channel": 308.0
+       },
+       "issue_cycles_per_request": [
+        35.375,
+        0
+       ],
+       "noc": 0,
+       "cores": 1
+      },
+      "steady_ns_per_pass": 2854.814814814815
+     }
+    ],
+    "note": "pass_ns: one pass over the group's pages, first-request latency included (compare with a single-pass measurement). steady_ns_per_pass: per pass once repeated. Every estimate ranks schedules; none is a target."
+   },
+   "calculator": "5c96a38e1499653a",
+   "measurements": []
+  },
+  {
+   "id": "6cb02187",
+   "utc": "2026-11-27T17:26:30.379606+00:00",
+   "phase": "Refinement 2",
+   "label": "candidate: rotating front-loaded senders",
+   "schedule": {
+    "op": "indexer_fused",
+    "case": "Kimi S640: rotating senders, front-loaded (qr 6 rounds on 8 row-9 cores, [wk|wp] 8 rounds on 4 row-0 cores)",
+    "groups": [
+     {
+      "name": "qr_senders",
+      "family": "dram_read",
+      "cores": [
+       [
+        0,
+        9
+       ],
+       [
+        1,
+        9
+       ],
+       [
+        2,
+        9
+       ],
+       [
+        3,
+        9
+       ],
+       [
+        4,
+        9
+       ],
+       [
+        5,
+        9
+       ]
+      ],
+      "bytes": 2048,
+      "pages_per_core": 40,
+      "batch": 40,
+      "noc": 0,
+      "placement": "interleaved"
+     },
+     {
+      "name": "wk_senders",
+      "family": "dram_read",
+      "cores": [
+       [
+        7,
+        0
+       ],
+       [
+        8,
+        0
+       ],
+       [
+        9,
+        0
+       ],
+       [
+        10,
+        0
+       ]
+      ],
+      "bytes": 1088,
+      "pages_per_core": 56,
+      "batch": 56,
+      "noc": 0,
+      "placement": "interleaved"
+     },
+     {
+      "name": "wp_senders",
+      "family": "dram_read",
+      "cores": [
+       [
+        7,
+        0
+       ],
+       [
+        8,
+        0
+       ],
+       [
+        9,
+        0
+       ],
+       [
+        10,
+        0
+       ]
+      ],
+      "bytes": 2048,
+      "pages_per_core": 14,
+      "batch": 14,
+      "noc": 0,
+      "placement": "interleaved"
+     }
+    ]
+   },
+   "result": {
+    "op": "indexer_fused",
+    "case": "Kimi S640: rotating senders, front-loaded (qr 6 rounds on 8 row-9 cores, [wk|wp] 8 rounds on 4 row-0 cores)",
+    "aiclk_mhz": 1350,
+    "groups": [
+     {
+      "name": "qr_senders",
+      "family": "dram_read",
+      "status": "estimated",
+      "pass_ns": 1723.7037037037037,
+      "details": {
+       "pass_cycles": 2327.0,
+       "steady_cycles_per_pass": 2124.0,
+       "binding": "NoC link ['link', 0, 0, 11, 1, 11]",
+       "lower_bounds_cycles": {
+        "noc_link": 1979.9999999999998,
+        "dram_channel": 1320.0
+       },
+       "issue_cycles_per_request": [
+        35.375,
+        0
+       ],
+       "noc": 0,
+       "cores": 6
+      },
+      "steady_ns_per_pass": 1573.3333333333333
+     },
+     {
+      "name": "wk_senders",
+      "family": "dram_read",
+      "status": "estimated",
+      "pass_ns": 1840.7407407407409,
+      "details": {
+       "pass_cycles": 2485.0,
+       "steady_cycles_per_pass": 2440.0,
+       "binding": "latency and issue (no resource above 90% busy)",
+       "lower_bounds_cycles": {
+        "noc_link": 1008.0,
+        "dram_channel": 644.0
+       },
+       "issue_cycles_per_request": [
+        35.375,
+        0
+       ],
+       "noc": 0,
+       "cores": 4
+      },
+      "steady_ns_per_pass": 1807.4074074074074
+     },
+     {
+      "name": "wp_senders",
+      "family": "dram_read",
+      "status": "estimated",
+      "pass_ns": 740.1851851851852,
+      "details": {
+       "pass_cycles": 999.25,
+       "steady_cycles_per_pass": 990.25,
+       "binding": "latency and issue (no resource above 90% busy)",
+       "lower_bounds_cycles": {
+        "noc_link": 462.0,
+        "dram_channel": 308.0
+       },
+       "issue_cycles_per_request": [
+        35.375,
+        0
+       ],
+       "noc": 0,
+       "cores": 4
+      },
+      "steady_ns_per_pass": 733.5185185185186
+     }
+    ],
+    "note": "pass_ns: one pass over the group's pages, first-request latency included (compare with a single-pass measurement). steady_ns_per_pass: per pass once repeated. Every estimate ranks schedules; none is a target."
+   },
+   "calculator": "5c96a38e1499653a",
+   "measurements": []
   }
  ]
 }
