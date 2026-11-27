@@ -18,6 +18,9 @@ loop (Qwen38FlashNextGenerator.generate_speculative), on the bounded random-weig
   the step keeps everything.
 - test_join_leaves_running_users_alone: a request joining a running generation (generate_speculative joins) leaves
   the running users' tokens bit for bit, eager and traced.
+- test_a_user_at_the_end_of_its_context: a user whose prompt leaves fewer positions than a step's k + 1 inputs takes
+  fewer drafts, down to its last token alone, and stops with its context full; the verify passes' fixed-width KV write
+  lands its stale rows in the cache's headroom (VERIFY_KV_HEADROOM). Reference = plain greedy, traced = eager.
 """
 
 import pytest
@@ -25,7 +28,7 @@ import torch
 
 from models.demos.qwen38_flash_next.sim import ON_SIMULATOR
 from models.demos.qwen38_flash_next.tests.galaxy import parametrize_galaxy, pcc
-from models.demos.qwen38_flash_next.tests.test_galaxy_slots import _model, _session_state
+from models.demos.qwen38_flash_next.tests.test_galaxy_slots import MAX_SEQ_LEN, _model, _session_state
 from models.demos.qwen38_flash_next.tt.generator import Qwen38FlashNextGenerator
 from models.demos.qwen38_flash_next.tt.slot_trace import TRACE_REGION_SIZE
 from models.demos.qwen38_flash_next.tt.spec_verify import OnePassVerifier, ReferenceVerifier
@@ -223,3 +226,52 @@ def test_join_leaves_running_users_alone(mesh_device, traced):
     assert torch.equal(joined.tokens[2][:4], together.tokens[2][:4]), "the joiner's first tokens differ"
     if traced:
         gen.release_trace()
+
+
+CONTEXT_LEFT = 10  # positions the long user's prompt leaves: fewer than a step's k + 1 inputs near the end
+
+
+@torch.no_grad()
+@parametrize_galaxy(trace_region_size=TRACE_REGION_SIZE)
+@pytest.mark.timeout(3600)
+@pytest.mark.skipif(ON_SIMULATOR, reason="sparse_sdpa: hardware only")
+def test_a_user_at_the_end_of_its_context(mesh_device):
+    """Two users: a short prompt, and one of MAX_SEQ_LEN - CONTEXT_LEFT tokens (both repeat a phrase, so prompt lookup
+    offers k drafts that the context end has to cap). The long user gets CONTEXT_LEFT + 1 tokens (the prefill's, then
+    one per position left) and stops with its position at max_seq_len; nothing asserts or writes past the KV cache.
+    - reference verify steps: plain greedy's tokens exactly (generate() over the same CONTEXT_LEFT + 1 tokens);
+    - one-pass, eager and traced (the fixed-width KV write): traced == eager bit for bit; vs plain printed (the dense
+      blocks see more rows per call, test_speculative_generation_matches_greedy)."""
+    model, _, cfg = _model(mesh_device)
+    assert model.args.max_seq_len == MAX_SEQ_LEN
+    gen = Qwen38FlashNextGenerator(model)
+    g = torch.Generator().manual_seed(61)
+    vocab = min(cfg.vocab_size, 2000)
+    short = torch.randint(10, vocab, (12,), generator=g).repeat(8)  # 96 tokens
+    long_ = torch.randint(10, vocab, (10,), generator=g).repeat(MAX_SEQ_LEN // 10)[: MAX_SEQ_LEN - CONTEXT_LEFT]
+    prompts = [short, long_]
+    fits = CONTEXT_LEFT + 1
+
+    def run(**kwargs):
+        out = gen.generate_speculative(prompts, NEW_TOKENS, K, stop_at_eos=False, **kwargs)
+        position = int(model.slots.position[divmod(gen.slots[1], model.cols)])
+        assert position == MAX_SEQ_LEN, f"the long user stopped at position {position}, not with its context full"
+        assert out.tokens.shape[1] == NEW_TOKENS, "the short user still gets all its tokens"
+        return out
+
+    plain = gen.generate(prompts, fits, stop_at_eos=False)
+    reference = run(one_pass=False)
+    assert torch.equal(reference.tokens[:, :fits], plain.tokens), "reference speculative tokens differ from greedy"
+    eager = run()
+    gen.trace, gen.spec_tokens = True, K
+    traced = run()
+    for name, spec in (("one-pass eager", eager), ("one-pass traced", traced)):
+        for u in range(len(prompts)):
+            diff = torch.nonzero(spec.tokens[u, :fits] != plain.tokens[u]).flatten()
+            if diff.numel():
+                print(f"{name}: user {u} first difference vs plain at token {int(diff[0])}")
+    print(
+        f"verify steps: reference {reference.decode_steps}, one-pass {eager.decode_steps}, plain {plain.decode_steps}"
+    )
+    assert torch.equal(traced.tokens, eager.tokens), "traced speculative tokens differ from eager at the context end"
+    gen.release_trace()
