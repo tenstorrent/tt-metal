@@ -1,10 +1,11 @@
 # t793: same-clip scoreboard for the 3.7 s target (o93, plan #775 task A; continues #784)
 
-Status 03:08 PST 11-27: measured so far are the two 10 s 10Eros-Max rows (one-arm jobs, reconciled below) and, in
-the batched form, LightX2V at 10 s and 6 s (blx04 jobs 769 and 787; section "Measured, batched form"). Still to run:
-the five 10Eros-Max cells on exabox (chain `exachain793`: tree built, kernels compiled once, the next job is queued
-behind other FastH3 jobs) and standard H3 at 50 steps on blx04 (chain `chain793alt`, waits for a gap between users'
-jobs). Nothing lands from this task: measurement and notes only.
+Status 05:10 PST 11-27: measured are 10Eros-Max at 10 s (one-arm blx04 jobs 730 and 736, and paired in one exabox
+job, 240611), LightX2V at 10 s and 6 s (blx04 jobs 769, 787) and standard H3 at 50 steps, 6 s (blx04 job 797). Every
+paired row reconciles to 0.000 s. Still to run, on blx04 (chain `chain793alt2`, plan `alt2.plan`, first job 811):
+10Eros-Max 6 s and 5 s with stage lines, fl2v 6 s, and the 10 s all-sparse arm. The exabox run was ended: a 6 s cell
+does not fit its 10-minute jobs (section "Exabox outcome"). HyperFlow rows are #772's. Nothing lands from this task:
+measurement and notes only.
 
 ## Measured so far (blx04, node g15blx04, one Blackhole Galaxy 4x8; 10Eros-Max, 4 forwards, 1344x768, t2v with audio)
 
@@ -89,6 +90,58 @@ behaviour: one cell per job, progress kept.
 
 Jobs and box time so far for the batched rows: blx04 2 jobs (769: 259 s, 787: 255 s; 8.6 box-minutes, 20 gens);
 exabox 1 CPU build job (240160) and 1 device job (240207, 10 node-minutes, kernel compile only, no row).
+
+## Measured, batched form: 10Eros-Max 10 s paired (exabox) and standard H3 50 steps 6 s (blx04)
+
+Same method as the LightX2V rows: both arms in one process, interleaved, one model load, 3 timed traced reps per arm.
+Median (range); seconds unless marked. Rows from different nodes are not compared with each other.
+
+| model | clip | arm | forwards | clip wall | text encode | preamble | forward 1 | later forwards each | VAE decode | audio | other | text encode + denoise + VAE decode | job | node |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 10Eros-Max | 10 s (243 f) | dense | 4 | 10.51 (10.43-10.52) | 0.20 | 0.11 | 2.15 (2.12-2.16) | 2161 ms (2143-2162) | 1.43 (1.43-1.44) | 0.06 | 0.05 | 10.42 | Slurm 240611 | exabox bh-glx-120-a07u08 |
+| 10Eros-Max | 10 s (243 f) | Sol | 4 | 8.56 (8.53-8.65) | 0.21 | 0.11 | 2.13 (2.13-2.16) | 1513 ms (1499-1522) | 1.45 (1.43-1.47) | 0.06 | 0.04 | 8.46 | Slurm 240611 | exabox bh-glx-120-a07u08 |
+| standard H3 | 6 s (158 f) | dense | 49 (50 steps) | 60.25 (60.17-61.06) | 0.21 | 0.14 | 1.21 | 1203 ms (1199-1203) | 0.89 (0.87-1.68) | 0.05 | 0.03 | 60.17 | 797 | blx04 g15blx04 |
+| standard H3 | 6 s (158 f) | Sol | 49 (50 steps) | 43.67 (43.38-43.99) | 0.25 | 0.15 | 1.21 | 850 ms (842-857) | 1.13 (0.90-1.42) | 0.04 | 0.06 | 43.57 | 797 | blx04 g15blx04 |
+
+Reconciliation (mean of 3 reps each; per-step saving times the steps it applies to, plus each stage outside the steps):
+- 10Eros-Max 10 s, exabox: clip 10.489 -> 8.578 s (-1.911 s). Later steps 2161 -> 1513 ms x 3 = -1.943 s expected,
+  -1.932 s measured; denoise tail +0.011, VAE decode +0.015, other -0.006; residue 0.000 s. This is the paired form
+  of the 730/736 row: on a quiet node the VAE decode is 1.43-1.47 s in every rep and the whole Sol saving shows in
+  the clip time (the blx04 pair showed 0.37 s of it because its VAE decode swung by 1.05 s).
+- standard H3 6 s, blx04: clip 60.492 -> 43.680 s (-16.813 s). Later steps 1203 -> 850 ms x 48 = -16.946 s expected,
+  -16.900 s measured; text encode +0.068, preamble -0.017, other +0.025; residue 0.000 s. The timed reps of job 797
+  had program-cache misses (17 dense, 4 Sol in all): the step time is steady across reps (1199-1203 and 842-857 ms),
+  so they did not move the row by more than its range.
+
+Distance to the two acceptance lines:
+- 10Eros-Max 10 s (exabox): dense 2.79x NVIDIA's 3.73 s (+6.69 s); Sol 2.27x (+4.73 s). Sparse step 1.43x over
+  dense (line 1.55x = 1394 ms; 119 ms per step still to cut).
+- standard H3 6 s: sparse step 1.42x over dense (line 1.55x = 776 ms; 74 ms per step still to cut). NVIDIA
+  publishes no 6 s row and no optimized 49-forward row: its Base H3 rows (49 forwards, 8 GB200) are 18.25 s at 5 s
+  and 50.66 s at 10 s, about 27.5 s at 6 s by interpolation; against that, dense is 2.19x and Sol 1.59x. Against
+  the 4-forward 6 s figure (2.25 s, interpolated) the row is 26.7x and 19.4x, which is a different recipe.
+
+## Exabox outcome and the change of plan (05:00 PST 11-27)
+
+Exabox run `t793-e1-1127T095047` on bh-glx-120-a07u08: 1 CPU build job (240160) and 4 device jobs of 10 minutes
+(240207 kernel compile only, 240329, 240611, 240668; each ended out of time with progress kept, exit 75 by design).
+One cell of five finished (`243:t2v:dense+sol`, the rows above). A 6 s cell cannot finish there in a 10-minute job:
+start-up and load take about 70 s and each untimed warm-up generation at 158 frames takes 135-169 s (about 30 s on
+blx04); a cell has 4 arm switches, so about 700 s. The coordinator's update of 04:57 PST allows exabox jobs of up to
+30 minutes, but the wrapper still refuses `--time` above 10 (`tt-project/exabox/submit.sh:96`) and the harness rule
+caps a device job at 600 s on every path, so no longer job was queued. Instead: chain `exachain793` stopped, the run
+cancelled through the wrapper (including pending job 240741), its finished cell fetched (`t793/exafetch.sh` ->
+`/home/smarton/fasth3/data/t793/out_exa`), and the 4 cells left went to blx04, where a whole cell takes 125-160 s
+and 2 or 3 cells fit one 10-minute broker job (`alt2.plan`: `158:t2v:dense+sol`, `124:t2v:dense+sol`,
+`158:fl2v:dense+sol`, `243:t2v:solall+sol`; chain `chain793alt2`, first job 811 at 05:05 PST).
+
+Per-arm progress (item 3 of that update) was not added to the driver: on blx04 a cell runs whole in one process, so
+no arm or warm-up is repeated, and a row built from arms of two jobs would break the rule that both arms come from
+ONE job. The second cell of job 811 is the first device run of the `release_traces()` fix (job 769's audio trace
+failure).
+
+Jobs and box time for the batched rows, all: blx04 3 jobs done (769: 259 s, 787: 255 s, 797: 458 s; 16.2 box-minutes,
+30 gens) plus the alt2 chain; exabox 1 CPU build job and 4 device jobs (40 node-minutes, 1 cell).
 
 ## Reconciliation of the 10 s 4-forward row
 
@@ -242,15 +295,13 @@ the cell as not reported when it fails.
 
 ## Next step
 
-1. Wait: `tt-project/t793/probe793.sh` (passes when both chains have ended, or 90 min after the first one ended,
-   or at the time limit in `probe.limit`).
-   A wake at the time limit (04:55 PST 11-27) while the exabox run is still going: `tt-project/exabox/submit.sh
-   fetch t793-e1-1127T095047` brings the cells finished so far; commit their rows, then wait again.
-2. Read `exa.results` and `alt1.results`; for a failed job quote its last 20 log lines and first error line
-   (exabox: `job-<id>.out` in the fetched run folder; blx04: `out_alt/logs/` and `tt-device-mcp logs`).
-3. `python3 tt-project/t793/table793alt.py` -> the full table here, with each row's distance to NVIDIA's figure
-   (3.73 s at 10 s; 1.65 s at 5 s; 6 s not published, 2.25 s by interpolation) and to the 1.55x per-step line.
-4. Replace the remaining derived rows in `tt-project/t775/NOTES.md` (5 s, 6 s, 50 steps; the 10 s row and the
-   LightX2V rows are done).
+1. Wait: `tt-project/t793/probe793.sh` (passes when chain `chain793alt2` has ended: `alt2.done` or its rc file; or
+   at the time limit in `probe.limit`).
+2. Read `alt2.results`; for a failed job quote its last 20 log lines and first error line (`out_alt/logs/` and
+   `tt-device-mcp logs`).
+3. `python3 tt-project/t793/table793alt.py` -> the last rows here (10Eros-Max 6 s, 5 s, fl2v 6 s, 10 s all-sparse),
+   with each row's distance to NVIDIA's figure (3.73 s at 10 s; 1.65 s at 5 s; 6 s not published, 2.25 s by
+   interpolation) and to the 1.55x per-step line.
+4. Replace the derived rows left in `tt-project/t775/NOTES.md` (5 s, 6 s with stage lines, all-sparse).
 5. `ttp obligation progress o93` (receipt once the table is checked), tp-commit, result.json with the table as `message`.
 No picture compare between Sol runs at 10 s (#773: two runs of one seed differ by 18-25 dB there).

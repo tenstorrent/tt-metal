@@ -1,0 +1,4 @@
+# t793 10Eros-Max cells left after exabox run t793-e1-1127T095047 (a 6 s cell does not fit its 10 min jobs: a warm-up
+# gen takes 135-169 s there against about 30 s here). One unit: each job loads the model once and runs the cells that fit.
+# <key> <model> <cells> <cycles> <min_cycles> <switch_steps>
+eros eros4 158:t2v:dense+sol,124:t2v:dense+sol,158:fl2v:dense+sol,243:t2v:solall+sol 3 3 0
