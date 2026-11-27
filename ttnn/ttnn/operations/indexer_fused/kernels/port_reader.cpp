@@ -13,11 +13,16 @@
 
 using namespace indexer_fused;
 
-constexpr uint32_t MAX_CELLS = 32;
-constexpr uint32_t MAX_CELL_ENTRIES = 16;
-
 struct Desc {
     uint32_t x, y, landing, sem, bytes, pad[3];
+};
+
+// Per-call tables live in cb_port_meta (L1), not on the RISC stack.
+struct Cell {
+    uint32_t x, y, count, served;
+};
+struct Entry {
+    uint32_t src_off, bytes, landing, sem;
 };
 
 void kernel_main() {
@@ -37,8 +42,9 @@ void kernel_main() {
     constexpr uint32_t slot_tiles = get_compile_time_arg_val(13);
     constexpr uint32_t pos_page_bytes = get_compile_time_arg_val(14);
     constexpr uint32_t mailbox_slot_bytes = get_compile_time_arg_val(15);
-    constexpr auto pos_args = TensorAccessorArgs<16>();
-    static_assert(2 * R <= MAX_CELL_ENTRIES, "entries per A cell");
+    constexpr uint32_t meta_head_bytes = get_compile_time_arg_val(16);
+    constexpr auto pos_args = TensorAccessorArgs<17>();
+    constexpr uint32_t max_entries = 2 * R;
 
     uint32_t a = 0;
     const uint32_t kv_addr = get_common_arg_val<uint32_t>(a++);
@@ -76,17 +82,18 @@ void kernel_main() {
     const Geometry geo{G, p, S_t, Rb, ring != 0, rotation_tiles(kv, S, sp, s)};
 
     // This port's entries, per served cell, in the cell's send order.
-    uint32_t n_cells = 0;
-    uint32_t cell_x[MAX_CELLS], cell_y[MAX_CELLS], count[MAX_CELLS], served[MAX_CELLS];
-    uint32_t off[MAX_CELLS][MAX_CELL_ENTRIES], ntl[MAX_CELLS][MAX_CELL_ENTRIES], dst[MAX_CELLS][MAX_CELL_ENTRIES];
-    uint32_t part_of[MAX_CELLS][MAX_CELL_ENTRIES];
+    const uint32_t served_cells = (num_cells + L - 1 - link) / L;
+    volatile tt_l1_ptr Cell* cells = reinterpret_cast<volatile tt_l1_ptr Cell*>(meta + meta_head_bytes);
+    volatile tt_l1_ptr Entry* entries =
+        reinterpret_cast<volatile tt_l1_ptr Entry*>(meta + meta_head_bytes + served_cells * sizeof(Cell));
     uint32_t total = 0;
-    for (uint32_t c = link; c < num_cells; c += L) {
-        const uint32_t j = n_cells++;
-        cell_x[j] = get_common_arg_val<uint32_t>(cells_idx + 2 * c);
-        cell_y[j] = get_common_arg_val<uint32_t>(cells_idx + 2 * c + 1);
-        count[j] = 0;
-        served[j] = 0;
+    for (uint32_t j = 0; j < served_cells; ++j) {
+        const uint32_t c = link + j * L;
+        volatile tt_l1_ptr Cell* cell = &cells[j];
+        cell->x = get_common_arg_val<uint32_t>(cells_idx + 2 * c);
+        cell->y = get_common_arg_val<uint32_t>(cells_idx + 2 * c + 1);
+        cell->served = 0;
+        uint32_t count = 0;
         const uint32_t r0 = c * R;
         const uint32_t rows = r0 >= S_t ? 0 : (S_t - r0 < R ? S_t - r0 : R);
         for_each_send(
@@ -94,41 +101,41 @@ void kernel_main() {
                 if (dir != my_dir) {
                     return;
                 }
-                const uint32_t k = count[j]++;
-                off[j][k] = o;
-                ntl[j][k] = n;
-                part_of[j][k] = part;
-                dst[j][k] = landing_base[part][dir] + i * n * xtile_bytes;
+                volatile tt_l1_ptr Entry* e = &entries[j * max_entries + count++];
+                e->src_off = send_base + o * xtile_bytes;
+                e->bytes = n * xtile_bytes;
+                e->landing = landing_base[part][dir] + i * n * xtile_bytes;
+                e->sem = arrive_addr[part][dir];
             });
-        total += count[j];
+        cell->count = count;
+        total += count;
     }
 
     uint32_t done = 0;
     while (done < total) {
         invalidate_l1_cache();
-        for (uint32_t j = 0; j < n_cells; ++j) {
-            if (served[j] == count[j]) {
+        for (uint32_t j = 0; j < served_cells; ++j) {
+            volatile tt_l1_ptr Cell* cell = &cells[j];
+            const uint32_t k = cell->served;
+            if (k == cell->count) {
                 continue;
             }
             volatile tt_l1_ptr uint32_t* posted =
                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(mailbox_addr + j * mailbox_slot_bytes);
-            if (*posted <= served[j]) {
+            if (*posted <= k) {
                 continue;
             }
-            const uint32_t k = served[j]++;
+            cell->served = k + 1;
+            volatile tt_l1_ptr Entry* e = &entries[j * max_entries + k];
             cb_reserve_back(cb_port_stage, slot_tiles);
             cb_reserve_back(cb_port_desc, 1);
-            const uint32_t bytes = ntl[j][k] * xtile_bytes;
-            noc_async_read(
-                get_noc_addr(cell_x[j], cell_y[j], send_base + off[j][k] * xtile_bytes),
-                get_write_ptr(cb_port_stage),
-                bytes);
+            noc_async_read(get_noc_addr(cell->x, cell->y, e->src_off), get_write_ptr(cb_port_stage), e->bytes);
             volatile tt_l1_ptr Desc* d = reinterpret_cast<volatile tt_l1_ptr Desc*>(get_write_ptr(cb_port_desc));
-            d->x = cell_x[j];
-            d->y = cell_y[j];
-            d->landing = dst[j][k];
-            d->sem = arrive_addr[part_of[j][k]][my_dir];
-            d->bytes = bytes;
+            d->x = cell->x;
+            d->y = cell->y;
+            d->landing = e->landing;
+            d->sem = e->sem;
+            d->bytes = e->bytes;
             noc_async_read_barrier();
             cb_push_back(cb_port_stage, slot_tiles);
             cb_push_back(cb_port_desc, 1);
@@ -139,9 +146,10 @@ void kernel_main() {
     reinterpret_cast<volatile tt_l1_ptr Desc*>(get_write_ptr(cb_port_desc))->bytes = 0;
     cb_push_back(cb_port_desc, 1);
 
-    for (uint32_t j = 0; j < n_cells; ++j) {
-        if (served[j] > 0) {
-            noc_semaphore_inc(get_noc_addr(mailbox_addr + j * mailbox_slot_bytes), 0u - served[j]);
+    for (uint32_t j = 0; j < served_cells; ++j) {
+        const uint32_t n = cells[j].served;
+        if (n > 0) {
+            noc_semaphore_inc(get_noc_addr(mailbox_addr + j * mailbox_slot_bytes), 0u - n);
         }
     }
     noc_async_atomic_barrier();

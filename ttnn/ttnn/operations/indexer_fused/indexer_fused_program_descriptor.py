@@ -320,6 +320,8 @@ def create_mesh_program_descriptor(
     payload = int(ttnn.get_tt_fabric_max_payload_size_bytes())
     arrive = res.arrive_addrs
 
+    # port reader: position scratch + per served cell (x, y, count, served) + per entry (src, bytes, landing, sem)
+    port_meta_bytes = META_STRIDE + plan.mailbox_slots * 16 * (1 + 2 * R)
     cbs = [
         # Q group (+ the qr injector, whose cb_qr_block is the multicast staging slot at the same address)
         _cb(CB_QR_BLOCK, qr.dtype, DEPTH_Q * plan.Rb * plan.kb_q, q_group),
@@ -363,7 +365,7 @@ def create_mesh_program_descriptor(
     cbs += [
         _cb(CB_PORT_STAGE, EXCHANGE_DTYPE, DEPTH_PORT * plan.slot_tiles, plan.ports_crs),
         _cb(CB_PORT_DESC, ttnn.uint32, DEPTH_PORT + 1, plan.ports_crs, page_size=DESC_BYTES),
-        _cb(CB_PORT_META, ttnn.uint32, 1, plan.ports_crs, page_size=META_STRIDE),
+        _cb(CB_PORT_META, ttnn.uint32, 1, plan.ports_crs, page_size=port_meta_bytes),
     ]
 
     geo_ct = [plan.S_t, plan.Rb, plan.G, int(plan.ring), plan.sp, plan.S]
@@ -600,7 +602,7 @@ def create_mesh_program_descriptor(
             core_ranges=plan.ports_crs,
             compile_time_args=[CB_PORT_STAGE, CB_PORT_DESC, CB_PORT_META, R, Hw]
             + geo_ct
-            + [plan.L, res.x_tile, plan.slot_tiles, pos_page, MAILBOX_SLOT_BYTES]
+            + [plan.L, res.x_tile, plan.slot_tiles, pos_page, MAILBOX_SLOT_BYTES, META_STRIDE]
             + _ta(kv),
             common_runtime_args=[kv.buffer_address(), t, s, res.mailbox_addr, res.send_addr]
             + [res.landing_addr(part, d) for part in (0, 1) for d in (FWD, BWD)]

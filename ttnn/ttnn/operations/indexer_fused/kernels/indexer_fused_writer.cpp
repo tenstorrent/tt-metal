@@ -15,8 +15,6 @@
 
 using namespace indexer_fused;
 
-constexpr uint32_t MAX_ENTRIES = 64;
-
 void kernel_main() {
     constexpr uint32_t cb_kw_send = get_compile_time_arg_val(0);
     constexpr uint32_t cb_k_cache = get_compile_time_arg_val(1);
@@ -42,7 +40,7 @@ void kernel_main() {
     constexpr auto pos_args = TensorAccessorArgs<weights_args.next_compile_time_args_offset()>();
     constexpr uint32_t CG = sp * S;
     constexpr uint32_t w = S / G;
-    static_assert(2 * R <= MAX_ENTRIES, "entries per A cell");
+    constexpr uint32_t MAX_ENTRIES = 2 * R;
 
     uint32_t a = 0;
     const uint32_t cache_addr = get_common_arg_val<uint32_t>(a++);

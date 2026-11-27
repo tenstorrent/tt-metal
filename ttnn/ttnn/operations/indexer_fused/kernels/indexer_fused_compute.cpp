@@ -16,14 +16,15 @@
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/matmul.h"
 #include "api/compute/cb_api.h"
-#include "api/compute/eltwise_unary/binop_with_scalar.h"
-#include "api/compute/eltwise_unary/rsqrt.h"
+#include "api/compute/pack.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "ttnn/cpp/ttnn/kernel_lib/matmul_block_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/chain.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/convenience.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/binary/sfpu/basic.hpp"
+#include "ttnn/cpp/ttnn/kernel_lib/eltwise/unary/scalar.hpp"
+#include "ttnn/cpp/ttnn/kernel_lib/eltwise/unary/math.hpp"
 #include "indexer_fused_roles.hpp"
 
 namespace ckl = compute_kernel_lib;
@@ -159,6 +160,9 @@ ALWI void kw_partial(Buf& band, Buf& w, Buf& out, uint32_t cols, uint32_t out_cb
         ckl::NoIn0Source,
         ckl::NoIn1BaseOffset,
         true>(band, w, out, out, ckl::MatmulBlockShape::of(R, 1, 1, cols, kb_a, num_k_blocks));
+    // The Interm + packer_l1_acc path leaves the packer accumulating into L1 (matmul_block_helpers.inl:414) and the
+    // helper has no reset; every later pack of this kernel must overwrite.
+    pack_reconfig_l1_acc(0);
     cb_push_back(out_cb, R * cols);
     cb_wait_front(out_cb, R * cols);
 }
@@ -269,19 +273,13 @@ void kernel_main() {
             cb_k_sq,
             cb_reduce_scaler,
             cb_ln_stat,
-            ckl::ReduceInputPolicy::BulkWaitBulkPop>(
-            ksq,
-            scaler,
-            stat,
-            ckl::ReduceInputBlockShape::of(n_fin, 4),
-            ckl::ReduceInputMemoryLayout::contiguous(),
-            ckl::NoAccumulation{},
-            [](uint32_t dst) {
-                binop_with_scalar_tile_init();
-                add_unary_tile(dst, eps_bits);
-                rsqrt_tile_init();
-                rsqrt_tile(dst);
-            });
+            ckl::ReduceInputPolicy::BulkWaitBulkPop>(ksq, scaler, stat, ckl::ReduceInputBlockShape::of(n_fin, 4));
+        ckl::eltwise_chain(
+            ckl::IterationShape::tiles(n_fin),
+            ckl::CopyTile<ckl::input(cb_ln_stat)>{stat},
+            ckl::AddUnary<Dst::D0>{eps_bits},
+            ckl::Rsqrt<>{},
+            ckl::PackTile<ckl::output(cb_ln_stat)>{stat});
         // (x - mean) * rstd
         ckl::mul<
             ckl::input(cb_k_cent, WaitPolicy::Upfront, PopPolicy::AtEnd, InputTileMapping::Block),

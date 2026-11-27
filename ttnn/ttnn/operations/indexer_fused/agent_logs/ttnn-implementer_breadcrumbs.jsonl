@@ -1,0 +1,1 @@
+{"event":"fix_applied","detail":"port_reader tables moved off the RISC stack (hang); pack_reconfig_l1_acc(0) after A matmul_block Interm+packer_l1_acc (every later pack accumulated into stale L1: vareps = 2*var observed via DEVICE_PRINT)","ts":"2026-11-27T15:08:21+00:00"}
