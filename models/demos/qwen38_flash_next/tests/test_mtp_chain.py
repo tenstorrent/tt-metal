@@ -514,10 +514,12 @@ def _recording_generator(monkeypatch, k, wrong_depth, eos):
 
 
 # sha256 of the digest below as the per-user Python loops gave it (2026-11-27, before the index tensors).
+# Re-recorded with joins (2026-11-27): a finished user gives up its slot (it can take a join), so its chip's grid
+# entries are those of an empty chip from then on; every user's tokens are unchanged (asserted above the digest).
 HOST_LOOP_GOLDEN = {
-    ("mtp", 3, 2): "9d5e2ed6bc45495f9b6e943712321b7a8b243b470a590470913de8fa9acb4592",
-    ("lookup", 3, None): "b13a2fe7425799bd164eba93468711a2cb6d4129364eb4ed2b9d640ecc36c281",
-    ("mtp", 4, None): "4666cddb474f75653540f120b8fc398a3bb46cdfd918b5e9448c382386c4f0ac",
+    ("mtp", 3, 2): "e4056b771f61da8e49892ef1a300be50a902ae7d343cf47cbe8ecaea7880726d",
+    ("lookup", 3, None): "73cc10346780053b942dd97c91481701e92a2e846fb01145030da90ba243559c",
+    ("mtp", 4, None): "0b40ee3a50e2111b9f416119a737af0fabe8b747ebc3d8a2bb4ce44a03dbc1e6",
 }
 
 
