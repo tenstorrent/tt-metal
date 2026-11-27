@@ -1,6 +1,40 @@
 > **Seed.** This file comes from genify_matmul (tt-metal #65149 / #65150), copied and renamed to g1_linear as the starting point of this run. It describes the seed, not yet g1_linear's API.
 # Changelog: g1_linear
 
+## g1_linear Phase 0 — the ttnn.linear API on the seed (tt-metal #66960)
+- **Date**: 2026-11-27
+- **What was done** (op_design.md, "Phase 0 delta from the seed"):
+  - **Signature** = stock `ttnn.linear`'s (`bias`, `transpose_a/b`, `memory_config`, `dtype`, `program_config`,
+    `activation`, `compute_kernel_config`, `core_grid`). `program_config` / `core_grid` never reach the plan; only
+    `program_config.fused_activation` is read (it is the activation).
+  - **Contract (ValueError) → validate() → layout gates**, in that order. New taggers `transpose` (inputs[2]),
+    `alignment` on the logical (transposed) M/K/N, `weight_batch`; the A-and-B placement rule; the `bias` axis
+    (`row` = interleaved (N,) / (1, …, 1, N), rank ≤ 4).
+  - **Output shape** = `broadcast_shapes(A'[:-1] + (N,), bias.shape)` (a higher-rank bias prepends 1s; same pages).
+  - **dram_sharded requested output spec** honored exactly: a spec other than the op's own selects the accessor-write
+    path (`cb_output_tiles` + the output's sharded `TensorAccessor`); in place (`cb_output_shard`) only for the op's
+    own spec with one worker per bank.
+  - **Epilogue CT args**: `has_bias` (reader + compute) and `activation` (compute; enum `ACTIVATIONS`) replace the
+    seed's `epilogue` enum. Phase 0 runs (0, none) and (1, none); the (1, relu) arm is the seed's bias_relu code.
+  - **Seed code removed** (unreachable by this API): swiglu / addcmul epilogues (`g1_linear_swiglu_sfpu.hpp`, the
+    swiglu bank exchange `GM_SWX` / `CB_XCHG`, `cb_gate_row`, `cb_residual_tiles`), split output (`out_chunks.hpp`
+    → a single-tensor `out_row.hpp`), A as K segments (`a_segments.hpp`), R2 / R2a `height_sharded`, R3 / R3a
+    `block_sharded` (`cb_act_shard`, own_kb, the sharded-B channels and every `GM_BS_*` / `BS_*` / `SHARDED_B_*`
+    knob). Reader / compute CT layouts renumbered (reader 30 scalar args + A, B, bias accessors; compute 19).
+  - Kept unchanged: R1, R1a (+ split lines), R1b, R1b-bank, R1d, R1e, R4, the split cost model, the raw K-walk, the
+    head ramp, the tail-write policy.
+  - `select_regime()` (op_design.md, Regimes) + `test_g1_linear_regimes.py` pin the acceptance shapes' regimes
+    (host planner only).
+- **SUPPORTED**: dtype {bf16, bf8b, fp32}, weight_dtype {bf16, bf8b, bf4b}, layout TILE, fp32_dest_acc_en {T, F},
+  placement {interleaved, dram_sharded}, bias {none, row}, activation {none}, transpose {none}, alignment
+  {tile_aligned, m_non_aligned}, weight_batch {single, batched}. EXCLUSIONS: fp32 × 16-bit DEST; dram_sharded ×
+  batched.
+- **Tests**: `test_g1_linear.py` 109 / 109 (both `--dev` and production timing); `test_g1_linear_regimes.py` 12 / 12.
+- **Not in Phase 0** (designed, refinements): activations relu / silu / gelu (Epilogue table), transposes a / b
+  (page maps + `transpose_act_kblock`, `cb_act_transposed`).
+- **Planner note**: decode-shaped (1, 1, 32, 1024) × (1024, 2048) bf4b with A in DRAM plans flat R1b, not R1b-bank
+  (the bank candidate loses `split_cost` there); the regime pin accepts either A-broadcast regime.
+
 ## Phase 0 — Core Implementation
 - **Date**: 2026-11-17
 - **What was done**: Initial implementation via the incremental pipeline (planner → implementer →

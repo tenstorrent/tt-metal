@@ -1,0 +1,1 @@
+{"event":"test_run","status":"pass","test":"tests/ttnn/unit_tests/operations/g1_linear/test_g1_linear.py","modes":["dev","prod"],"note":"after seed-code removal + has_bias/activation CT","ts":"2026-11-27T17:53:36+00:00"}
