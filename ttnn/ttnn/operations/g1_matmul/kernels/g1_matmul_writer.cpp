@@ -52,7 +52,7 @@
 #include "ttnn/ttnn/operations/g1_matmul/kernels/tail_split.hpp"
 #include "ttnn/ttnn/operations/g1_matmul/kernels/line_stream.hpp"
 #include "ttnn/ttnn/operations/g1_matmul/kernels/g1_matmul_kschedule.hpp"
-#include "g1_matmul_rx_split.hpp"
+#include "ttnn/ttnn/operations/g1_matmul/kernels/g1_matmul_rx_split.hpp"
 #include <type_traits>
 
 // R1b bank-local stream (Refinement 15): output column c of a core's region is col0 + c * GM_OUT_STRIDE (the B

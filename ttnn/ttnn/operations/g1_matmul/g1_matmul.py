@@ -236,14 +236,19 @@ def _output_memory_config(placement, a, b, memory_config):
         return ttnn.DRAM_MEMORY_CONFIG
     if memory_config.memory_layout == _ML.INTERLEAVED or memory_config.shard_spec is not None:
         return memory_config
-    if placement == "dram_sharded":
-        op_mc = dram_sharded_output_memory_config(a, b)
-    elif placement == "height_sharded":
-        op_mc = height_sharded_output_memory_config(a, b)
-    elif placement == "block_sharded":
-        op_mc = block_sharded_output_memory_config(a, b)
-    else:
-        raise UnsupportedAxisValue(f"g1_matmul: no shard-spec picker for placement {placement!r} yet")
+    # The pickers validate A's shard geometry: a geometry the regime cannot read in place is a support
+    # refusal (as in _validate_regime_layout), never a bare ValueError.
+    try:
+        if placement == "dram_sharded":
+            op_mc = dram_sharded_output_memory_config(a, b)
+        elif placement == "height_sharded":
+            op_mc = height_sharded_output_memory_config(a, b)
+        elif placement == "block_sharded":
+            op_mc = block_sharded_output_memory_config(a, b)
+        else:
+            raise UnsupportedAxisValue(f"g1_matmul: no shard-spec picker for placement {placement!r} yet")
+    except (DramShardedLayoutError, BlockShardedLayoutError) as e:
+        raise UnsupportedAxisValue(f"g1_matmul: {e}") from e
     return ttnn.MemoryConfig(memory_config.memory_layout, memory_config.buffer_type, op_mc.shard_spec)
 
 

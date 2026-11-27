@@ -1626,3 +1626,32 @@ None. The B delivery uses `dataflow_kernel_lib` `McastArgs` faces (one-shot fixe
   both; placement interleaved / height_sharded / block_sharded / dram_sharded; transpose_a / transpose_b False;
   activation "none"; output_dtype none / bf16 / bf8b / fp32; output_placement follows_a; alignment tile_aligned /
   m_non_aligned; weight_batch single / batched.
+
+## Phase 0 — Verification (g1_matmul API)
+- **Date**: 2026-11-27
+- **What was done**: verifier pass on the Phase 0 implementation (planner → implementer → verifier); see
+  `verification_report.md`. Code review fixes:
+  - `_output_memory_config` now turns a spec picker's shard-geometry error into `UnsupportedAxisValue`. It used
+    to raise a bare `BlockShardedLayoutError`, and 2 golden cells failed as contract errors.
+  - Stale CB comments, the writer's one relative include, and `l1_ledger.md` currency (`cb_act_transposed`
+    marked planned; the R1e / R4 / R3 depth rules added to the symbol table).
+- **SUPPORTED at Phase 0**: dtype=[bf16, bf8b, fp32], weight_dtype=[bf16, bf8b, bf4b], layout=[TILE],
+  fp32_dest_acc_en=[True, False], placement=[interleaved, height_sharded, block_sharded, dram_sharded],
+  transpose_a=[False], transpose_b=[False], activation=[none], output_dtype=[none, bf16, bf8b, fp32],
+  output_placement=[follows_a], alignment=[tile_aligned, m_non_aligned], weight_batch=[single, batched].
+- **Accuracy achieved** (`test_g1_matmul_precision_baseline.py`, 4 shapes × 4 cells, 16/16 pass):
+  - fp32 DEST bf16: PCC ≥ 0.9999985, max_abs ≤ 0.016, rel-RMS ≤ 0.0017.
+  - fp32 A: PCC 0.9999999, rel-RMS ≤ 0.0008.
+  - bf8b with 16-bit DEST: PCC ≥ 0.99990, max_abs ≤ 0.10, rel-RMS ≤ 0.021 (HiFi4) / ≤ 0.019 (LoFi).
+  - 16-bit DEST shows a +0.5–1.5% got/true median rounding bias with a broad spread (not a scale bug; probe in
+    the report).
+- **Golden suite at Phase 0** (`verifier_report.json`): 644 supported_pass, 1581 xfail_expected,
+  0 xpass_drift, 0 xfail_wrong_mode.
+  - 2 supported_fail are harness artifacts that pass standalone: L1 profiling on a refused call, and the
+    program cache under a module-scoped device.
+  - 174 supported_marked_xfail are runtime refusals of explicit dram_sharded output specs and COL_MAJOR block
+    shards (Refinement 2).
+- **Perf baseline** (device ns): PERF FOCUS 1 H pass 65.3 µs (roofline 43.5, stock 123.0); PERF FOCUS 2 W pass
+  10.6 µs (roofline 5.04, stock 15.4).
+- **Tests added**: `test_g1_matmul_precision_baseline.py`. `test_g1_matmul.py` (acceptance) already existed.
+- **Queue**: `op_requirements.md`, Refinements 1–7 (gen, gen, perf, gen, gen, perf, perf).

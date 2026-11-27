@@ -49,13 +49,13 @@ TILE = 32
 # ---- CB indices (op_design.md, Circular Buffers) ----
 CB_ACT_TILES = 0  # A K-blocks, reader -> compute
 CB_WEIGHT_TILES = 1  # B K-blocks, reader -> compute
-CB_ACT_SHARD = 5  # R3: A's own L1 shard (zero-copy), reader (push only) -> compute (own K-block)
+CB_ACT_SHARD = 5  # R2 / R3: A's own L1 shard (zero-copy), reader (push only) -> compute (own K-block)
 # R1a split lines (Refinement 16): one K-block staging buffer per line stream, raw scratch of ONE RISC (no CB protocol):
 # the injector reads its next turn there, then multicasts it into the line's ring slot.
 CB_ACT_STAGE = 6  # A row line, writer
 CB_WEIGHT_STAGE = 7  # B column line, reader
 CB_OUTPUT_TILES = 16  # output row groups, compute -> writer
-CB_OUTPUT_SHARD = 17  # R4: the output's own L1 shard (zero-copy), compute -> writer (wait/pop only)
+CB_OUTPUT_SHARD = 17  # R2 / R3 / R4 in place: the output's own L1 shard (zero-copy), compute -> writer (wait/pop)
 CB_PARTIALS = 24  # K-accumulator (packer L1 acc), compute -> compute; num_k_blocks > 1 only
 
 # ---- Buffer-depth knobs ----
