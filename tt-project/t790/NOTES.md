@@ -121,3 +121,15 @@ reconciliation, note to sulphur, remove cache-t790 and close ledger #6379, recei
 - Job 789 (submitted 02:57 PST, queued behind users): 243 frames alone in a fresh process (158 is done.r5).
 - Then after790 runs eros.plan (`eros4 158,243 5`, one job with the fix). Probe `wait790.sh` now also passes when a
   chain driver is gone (`ttp detach --check`), so a reboot wakes the task.
+
+### Run 3046, 03:15 PST: Sol arm added (root commit fbda77ca8cd2)
+- New unit `fasth3sol 158,243 5` at the end of `eros.plan`: the FastH3 checkpoint with this tree's training-free Sol
+  (H3_SOL_ATTN=1, tau 1.0, every forward; run790.sh sets it). It is not the trained VSA mask (backend missing on TT);
+  it gives the sparse step of the same tree and checkpoint for the 1.55x line, and Sol clips of the same seeds.
+  Output `out/fasth3sol_f158|f243`; sheets `sheets/sol_f<frames>_s<seed>.jpg` (dense over Sol); device-lint passes.
+- sum790.py now reads `step_ms` (steps 2-4) and prints step 1 with its setup; the step-start hook finds nothing on this
+  tree (`set_sol_dense_step` is not on ltx-rt), so `step_own_ms`, `step1_s` and `preamble_s` stay None.
+- Order of blx04 jobs left: 789 (fasth3 243 frames), then eros4 158,243, then fasth3sol 158,243, then post790.sh.
+  Marker: chain/eros.done. Probe: `bash tt-project/t790/wait790.sh`.
+- At the wake: read chain/batch.results, chain/eros.results, data/t790/summary.txt, sheets; then the old "Next step"
+  points 4-6 (verdict, rows, reconciliation, note to sulphur, remove cache-t790, close ledger #6379, receipt o93).
