@@ -22,6 +22,8 @@ class View:
     ready: int  # prefilled requests that wait for a row (all rows taken)
     decode_since_prefill: int  # decode passes since the last prefill pass
     next_prefill_passes: int = 0  # passes the request that would get the next prefill pass still needs
+    prefill_since_decode: int = 0  # prefill passes since the last decode pass
+    unbound: int = 0  # prefilled requests a row is free for and that are not bound yet (a decode pass binds them)
 
     @property
     def can_decode(self) -> bool:
@@ -106,16 +108,61 @@ class FillRows(Policy):
         return f"fill_rows(prefill first while a row is free and the prefill has <= {self.short} passes; else 1 prefill : {self.k} decode)"
 
 
-def make(name: str, k: int = 12, max_wait_s: float = 2.0) -> Policy:
+class FewRows(Policy):
+    """Prefill passes gathered into the moments when few conversations are live: a prefill pass only while at most
+    ``rows`` conversations decode (0: none, which is decode first), or when the oldest request has waited
+    ``max_wait_s`` for its prefill (then prefill passes run until no request is that old)."""
+
+    name = "few_rows"
+
+    def __init__(self, rows: int = 2, max_wait_s: float = 5.0):
+        self.rows, self.max_wait_s = rows, max_wait_s
+
+    def choose(self, v: View) -> str:
+        if v.prefill_waiting and (v.rows_active <= self.rows or v.oldest_wait_s >= self.max_wait_s):
+            return PREFILL
+        return DECODE if v.can_decode else IDLE
+
+    def describe(self) -> str:
+        return f"few_rows(prefill while <= {self.rows} rows decode, or after {self.max_wait_s:g} s)"
+
+
+class Capped(Policy):
+    """Two rules over any policy. (1) A prefilled request that a row is free for gets its row before anything else
+    (a decode pass binds it): no policy leaves a prefilled request waiting beside free rows. (2) At most ``cap``
+    prefill passes in a row while anything can decode (0: no cap): no policy runs prefill-only through a phase in
+    which prefill demand never ends (the client's warm-up; a policy's "or after W seconds" clause is true all the
+    time there)."""
+
+    def __init__(self, inner: Policy, cap: int = 0):
+        self.inner, self.cap, self.name = inner, int(cap), inner.name
+
+    def choose(self, v: View) -> str:
+        if v.unbound > 0:
+            return DECODE
+        what = self.inner.choose(v)
+        if what == PREFILL and self.cap > 0 and v.can_decode and v.prefill_since_decode >= self.cap:
+            return DECODE
+        return what
+
+    def describe(self) -> str:
+        return self.inner.describe() + (f", at most {self.cap} prefill passes in a row" if self.cap > 0 else "")
+
+
+def make(name: str, k: int = 12, max_wait_s: float = 2.0, cap: int = 0) -> Policy:
     if name == "prefill_first":
-        return PrefillFirst()
-    if name == "decode_first":
-        return DecodeFirst(max_wait_s)
-    if name == "ratio":
-        return Ratio(k)
-    if name == "fill_rows":
-        return FillRows(k)
-    raise ValueError(f"unknown policy {name!r}")
+        inner = PrefillFirst()
+    elif name == "few_rows":  # (k: the rows)
+        inner = FewRows(k, max_wait_s)
+    elif name == "decode_first":
+        inner = DecodeFirst(max_wait_s)
+    elif name == "ratio":
+        inner = Ratio(k)
+    elif name == "fill_rows":
+        inner = FillRows(k)
+    else:
+        raise ValueError(f"unknown policy {name!r}")
+    return Capped(inner, cap)
 
 
 def pick_prefill(queue, order: str):

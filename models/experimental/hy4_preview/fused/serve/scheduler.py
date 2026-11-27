@@ -132,7 +132,7 @@ class Request:
 class Scheduler:
     def __init__(self, cfg: ServeConfig, engine, eos_id: Optional[int] = None, on_done: Optional[Callable] = None):
         self.cfg, self.engine, self.eos_id, self.on_done = cfg, engine, eos_id, on_done
-        self.policy = pol.make(cfg.policy, cfg.policy_k, cfg.max_wait_s)
+        self.policy = pol.make(cfg.policy, cfg.policy_k, cfg.max_wait_s, cfg.prefill_cap)
         assert (engine.rows, engine.chunk) == (cfg.rows, cfg.chunk), (engine.rows, engine.chunk, cfg.rows, cfg.chunk)
         # an engine on the device says how many frames its pool has and how long a conversation may be (its key
         # store and workbench); the emulated one takes the configuration's
@@ -158,6 +158,7 @@ class Scheduler:
         self._admit_seq = 0
         self._kv_dirty = True
         self._decode_since_prefill = 0
+        self._prefill_since_decode = 0
         self._passes_since_tables = 0
         self.t_start = time.perf_counter()
         self.fatal = None
@@ -166,6 +167,7 @@ class Scheduler:
         self.block_max = min(cfg.block_max, getattr(engine, "max_block", 1)) if hasattr(engine, "decode_blocks") else 1
         self._block_max_next = None  # set_block_max: applied by the loop before its next decode pass
         self._clear_asked = False  # clear_store: applied by the loop when nothing is being served
+        self._policy_next = None  # set_policy: applied by the loop before its next choice
         hist = cfg.hist()  # (the rule's gains: of the histogram the configuration names or gives)
         self._accept_ge = tuple(sum(hist[k:]) / sum(hist) for k in (1, 2, 3))
         self._rotate = 0
@@ -244,6 +246,13 @@ class Scheduler:
             for req in list(self.wait_kv) + list(self.pfq) + list(self.ready) + [r for r in self.rows if r is not None]:
                 req.emit(None, "error: the device thread stopped")
 
+    def set_policy(self, name: str, k: Optional[int] = None, max_wait_s: Optional[float] = None) -> None:
+        """From any thread: how the loop chooses between a prefill pass and a decode pass, from its next choice on
+        (policy.make's names; k and max_wait_s default to the configuration's)."""
+        self._policy_next = (str(name), self.cfg.policy_k if k is None else int(k),
+                             self.cfg.max_wait_s if max_wait_s is None else float(max_wait_s))  # fmt: skip
+        self._wake.set()
+
     def clear_store(self) -> None:
         """From any thread: forget every stored conversation as soon as no request is being served (a second
         measurement in the same process starts as the first did: nothing cached, nothing known)."""
@@ -271,6 +280,10 @@ class Scheduler:
             self._take_incoming()
             if self._clear_asked:
                 self._apply_clear()
+            if self._policy_next is not None:
+                asked, self._policy_next = self._policy_next, None
+                self.policy = pol.make(*asked, self.cfg.prefill_cap)
+                self._decode_since_prefill = 0
             self._drop_cancelled()
             self._admit()
             view = self._view()
@@ -297,6 +310,8 @@ class Scheduler:
             ready=want - active,
             decode_since_prefill=self._decode_since_prefill,
             next_prefill_passes=pol.pick_prefill(self.pfq, self.cfg.queue).passes_left if self.pfq else 0,
+            prefill_since_decode=self._prefill_since_decode,
+            unbound=min(len(self.ready), self.cfg.rows - bound),
         )
 
     def _take_incoming(self) -> None:
@@ -446,6 +461,8 @@ class Scheduler:
         req.passes += 1
         self.c["prefill_passes"] += 1
         self._decode_since_prefill = 0
+        self._prefill_since_decode += 1
+        self.c["prefill_run_max"] = max(self.c.get("prefill_run_max", 0), self._prefill_since_decode)
         if end == req.n:
             e.copy_out(self.store.copy_out(req.key, req.saved, req.n))
             req.saved = req.n
@@ -564,6 +581,7 @@ class Scheduler:
         self.c["rows_served"] += live
         self._passes_since_tables += 1
         self._decode_since_prefill += 1
+        self._prefill_since_decode = 0
         for req, tokens in zip(active, committed):
             req.row_passes += 1
             req.passes_decode += 1
