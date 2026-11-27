@@ -2,14 +2,14 @@
 
 Branch `ttp/t792-h3-vae-decode-and-the-stages-outside-the`, base ltx-rt f5a3c0431f34, head 84dc215fa1b9
 (diff against base: 4 files, +109/-33, tile overlap only).
-All times PST. Run 3004 handed off `waiting` on the s2 chain at about 00:40 PST 11-27.
+All times PST. Run 3004 handed off `waiting` on the s2 chain at about 00:35 PST 11-27.
 
 ## Code on the branch (opt-in, default path unchanged)
 - e6259f76cc78 + 5079292c30b2 step 3: `H3_VAE_TILE_OVERLAP` (unset = 64) -> `MiniMaxH3Vae(decode_tile_overlap=px)`;
   set, the strip stitch also packs an extra chunk onto every spare mesh column (`strip_waves`). At 1344x768 overlap 32
   is a 4x6 grid: 14 chunks = 11 waves (13 today), 9 chunks = 7 waves (8 today).
 - Step 1 (several waves per decoder call, `H3_VAE_WAVES_PER_CALL`, 8a1a17788230 + ca3e1a9f9a45) was taken back out in
-  84dc215fa1b9 at 00:35 PST, before wpc4 ran: 2 waves per call measured 6-7% slower (below). The code stays in the
+  84dc215fa1b9 at about 00:30 PST, before wpc4 ran: 2 waves per call measured 6-7% slower (below). The code stays in the
   branch history; if wpc4 is faster than wpc1 after all, bring it back with `git revert 84dc215fa1b9` and run
   `run792.sh bitwise@<head>` (after removing `out/bitwise/done`, a by-hand skip marker: that unit never ran).
 - CPU tests: `source ../../t792/env.sh && python3 -m pytest --rootdir=. --confcutdir=. -p no:cacheprovider -q
