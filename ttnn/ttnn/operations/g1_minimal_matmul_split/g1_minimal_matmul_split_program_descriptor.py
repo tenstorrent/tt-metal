@@ -302,6 +302,10 @@ ACT_STREAM_AHEAD = 2
 ACT_STREAM_INJECTOR_COST = 18
 # R1b injector: index of the broadcasting core in the split's row-wise core order.
 ACT_STREAM_INJECTOR = 0
+# R1b B stream ahead (Refinement 4 of g1_minimal_matmul_split, master.md trid_double_issue): K-blocks of B bank-run
+# reads each reader keeps in flight (a transaction id per K-block, only the oldest retired before its push; clamped
+# to the B ring depth). 1 = read, barrier, push one K-block at a time (the Phase 0 stream).
+ACT_STREAM_B_AHEAD = 1
 # R1b rotating injectors (Refinement 15): A K-block round r is read and multicast by injector r % n, each injector
 # reading its next turn while the others multicast (one injector reads + multicasts serially: Qwen3.8 M = 128 down
 # streamed its 1.1 MB A in 38 us). n cores evenly spaced in the split's row-wise order; clamped below the act ring
@@ -328,6 +332,14 @@ ACT_STREAM_BANK_LOCAL = True
 # its responses crossed). "near": each class takes, in turn, its nearest free core (Manhattan); "spread": row-major
 # cores dealt round-robin over the classes.
 BANK_LOCAL_PLACEMENT = "row"
+# Core -> home distance of the "row" placement (the shared-home-row split, the fill order, the run order).
+# "east" (Refinement 4 of g1_minimal_matmul_split): NoC0 delivers a bank's read responses EAST along its endpoint's
+# row first (the home core is the endpoint's first worker to the east), then down the core's column, so the x term
+# is the eastward distance (x - hx) mod gx. On Blackhole banks 0 and 4 share an endpoint row (home row 9): splitting
+# it by |x - hx| gave bank 4 cores at x 4..6 whose responses wrap round the row through bank 0's first links, so
+# bank 0's stream was the slowest of the eight (prompt-stream QKV: its cores' mean B time 254 vs 248-251 us, the
+# op's wall). "manhattan": |x - hx| + |y - hy| (Refinement 15's metric).
+BANK_LOCAL_ROW_METRIC = "east"
 # Grid rows of the bank-local split (its rectangle is the first rows): None = the whole grid (with "row" placement
 # every row either homes a bank or fills in for the most loaded one); an int pins a band of the first rows.
 BANK_LOCAL_ROWS = None
@@ -644,9 +656,14 @@ def bank_layout(geom: Geometry, gx: int, rows: int, placement=None):
     homes = [[geom.bank_home[unit * u + i] for i in range(unit)] for u in range(U)]
     local = geom.tensor_n_tiles % geom.b_banks == 0  # a class's units stay in its banks on every K row
     if placement == "row" and local:
+
+        def dist(c, homes_u):  # BANK_LOCAL_ROW_METRIC
+            east = BANK_LOCAL_ROW_METRIC == "east"
+            return min(((c[0] - hx) % gx if east else abs(c[0] - hx)) + abs(c[1] - hy) for hx, hy in homes_u)
+
         members = {u: [] for u in range(U)}
         for x, y in cores:
-            cands = [(abs(x - hx), u) for u in range(U) for hx, hy in homes[u] if hy == y]
+            cands = [(dist((x, y), [(hx, hy)]), u) for u in range(U) for hx, hy in homes[u] if hy == y]
             if cands:
                 members[min(cands)[1]].append((x, y))
         if any(not members[u] for u in range(U) if sizes[u]):
@@ -656,12 +673,12 @@ def bank_layout(geom: Geometry, gx: int, rows: int, placement=None):
         spare = [xy for xy in cores if all(xy not in m for m in members.values())] if BANK_LOCAL_ROW_FILL else []
         for _ in range(len(spare)):
             u = max(range(U), key=lambda u: (sizes[u] / len(members[u]) if members[u] else 0, -u))
-            xy = min(spare, key=lambda c: (min(abs(c[0] - hx) + abs(c[1] - hy) for hx, hy in homes[u]), c[1], c[0]))
+            xy = min(spare, key=lambda c: (dist(c, homes[u]), c[1], c[0]))
             spare.remove(xy)
             members[u].append(xy)
         out = {xy: (0, 0, 0) for xy in cores}
         for u in range(U):
-            near = sorted(members[u], key=lambda c: (min(abs(c[0] - hx) + abs(c[1] - hy) for hx, hy in homes[u]), c))
+            near = sorted(members[u], key=lambda c: (dist(c, homes[u]), c))
             for xy, (t0, w) in zip(near, _even_runs(sizes[u], len(near))):
                 out[xy] = (u, t0, w)
         return out
@@ -1765,6 +1782,10 @@ def create_program_descriptor(a, b, out, compute_config, epilogue="none", row=No
         bank = grid.placement == "bank"
         injectors = act_stream_injectors(blk, rounds * blk.num_k_blocks) if bank else 1
         _attach_act_stream(descriptor, writer, core_ranges, device, injectors)
+        b_ahead = act_stream_b_ahead(blk)
+        if b_ahead > 1:
+            for k in readers:
+                k.defines = list(k.defines) + [("GM_B_AHEAD", str(b_ahead)), ("GM_B_DEPTH", str(blk.depth_weight))]
     elif not split:  # (split: the writer's `act` channel is the A row line, attached above)
         ttnn.attach_absent_mcast(writer, "act")  # the writer's A role (R1b stream / R1a A line) is absent
     _attach_tail_split(descriptor, readers, writer, core_ranges, blk, out_block_n_tiles, geom, out)
@@ -1908,6 +1929,11 @@ def _attach_tail_split(descriptor, readers, writer, core_ranges, blk, out_block_
     for r in readers:
         r.defines = list(r.defines) + rd
     writer.defines = list(writer.defines) + common
+
+
+def act_stream_b_ahead(blk: "Blocking"):
+    """ACT_STREAM_B_AHEAD clamped to the B ring (an R1b K-walk reserves every in-flight K-block's slot)."""
+    return max(1, min(ACT_STREAM_B_AHEAD, blk.depth_weight))
 
 
 def act_stream_injectors(blk: "Blocking", rounds: int):

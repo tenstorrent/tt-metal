@@ -96,3 +96,9 @@ Totals per tier (one-block regions): single QKV 184 MB DRAM, double img 176 MB, 
 `cb_output_tiles` keep the nominal `block_m · block_n` / row-group capacity and the same push / pop counts; a clipped
 block simply leaves its padded columns unwritten (the writer already drops them). The ramp's short deliveries still
 occupy one nominal slot each. The data-movement budget above is unchanged.
+
+**Refinement 4 (no L1 change).** `BANK_LOCAL_ROW_METRIC = "east"` only re-assigns which core owns which bank-class run
+of the R1b-bank split (same units, same per-core widths, same CBs); every B column is still read exactly once, so the
+data-movement budget above is unchanged (prompt QKV B 113.2 MB, `time_mod` B 642 MB, one crossing each). The parked
+`ACT_STREAM_B_AHEAD` knob (default 1) addresses slots inside the existing `cb_weight_tiles` ring (`depth_weight`
+K-blocks, reserved before issue) and adds no buffer.

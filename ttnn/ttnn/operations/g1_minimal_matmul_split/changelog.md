@@ -1794,3 +1794,54 @@ None. The B delivery uses `dataflow_kernel_lib` `McastArgs` faces (one-shot fixe
   zero-column block, three N-blocks, a 2 × 2 subblock straddler, plain R1; each with / without the ramp, plain and
   GELU); `perf/test_perf_qkv_blocks.py` (perf tooling, opt-in `G1_MINIMAL_MATMUL_SPLIT_PERF=1`: knob / forced-shape
   / ablation variants on the flagged shape and the guard set).
+
+## Refinement 4 — Speed up the second perf-flagged profile (prompt-stream QKV): weight streaming at the DRAM roofline
+- Date: 2026-11-27
+- What was done:
+  - **Measured first** (`perf/test_perf_prompt_stream.py`, one fresh-cache profiled run per variant, p300c 110 cores).
+    Prompt QKV (1, 256, 6144) × 9216, 3 chunks, R1b-bank, 8 × 3 tiles per core: default 286–292 µs over 5 runs; B
+    stream alone (compute + A stubbed) 266.3; no compute 271.6; no B 140.5; all stubbed 37.7. `time_mod`: default
+    1436 ≈ B alone 1436 (purely B-bound).
+  - **Lamp L3 levers, as named**: `ACT_STREAM_DEPTH` 3 / 5 / 6 / 8+ → 293.7 / 285.7 / 279.9 / 276–279 µs (the solve
+    shrinks `block_k`, depth caps at 7). **B ahead (`trid_double_issue`)**: new knob `ACT_STREAM_B_AHEAD` (reader
+    defines `GM_B_AHEAD` / `GM_B_DEPTH`): the R1b reader reserves the next K-blocks' ring slots, issues their bank
+    runs under per-K-block trids and retires only the oldest before its push. It LOST: 2 / 3 / 4 K-blocks in flight →
+    301.9 / 339.3 / 342.3 µs (B alone 266 → 284; `time_mod` 1437 → 1479 / 1599). More bytes in flight per core is
+    contention, not latency.
+  - **Per-core / per-bank-class zone breakdown** (device log, `rd_reserve` / `rd_barrier`, NCRISC end per core): the
+    wall was set by bank class 0 (mean 254 µs vs 248–251 for the other seven; its row-5 fill cores at 263–267 even in
+    the B-only ablation), while most cores idled in `rd_reserve`. Banks 0 and 4 share an endpoint row (home row 9);
+    NoC0 delivers responses EAST along the endpoint row first, and the shared row was split by |x − home x|, giving
+    bank 4 the cores at x 4–6 (and fill cores west of its home) whose responses wrap round the row through bank 0's
+    first links. B-ahead made exactly those cores worse (bank-0 row-8 cores 249 → 284).
+  - **Fix: `BANK_LOCAL_ROW_METRIC = "east"`** (host-only, `bank_layout` "row"): the shared-home-row split, the fill
+    order and the near-first run order use the NoC0 eastward distance `(x − hx) mod gx + |y − hy|`. Bank 4 keeps x ≥ 7
+    on the shared row; bank 0 takes x 0–6. Old metric kept as `"manhattan"`.
+  - Reused: `bank_layout`'s "row" placement, its fill loop and `_even_runs`; the reader's R1b K-walk and its
+    `weight_base` ring addressing (as the R1a prefetch). Added: the distance metric knob, the parked
+    `ACT_STREAM_B_AHEAD` branch in the reader (`act_stream_b_ahead()`), no CB / kernel file / descriptor branch.
+- Device time (one fresh-cache run each unless noted; manhattan → east, µs): **prompt QKV 291.7 → 256.2** (median of
+  5 before ≈ 290, of 3 after 256; roofline 262.8; Phase 0 283.5), **`time_mod` 1432.1 → 1299.7** (roofline 1409),
+  B-only floor 268.0 → 240.7 (236.3 in a repeat), all eight bank classes now finish within 232–236 µs. Guard set:
+  mid 512×5120×3072 145.4 → 143.9, prompt bias+GELU 337.3 → 307.5, prompt swiglu partner exchange (×18432) 545.2 →
+  497.6, M = 128 bias 4096×6144 138.7 → 118.3. R1a / R1e / plain R1 shapes are untouched (no bank split, compile-time
+  identical). On top of the new placement: B-ahead 2 → 254.1 (prompt) / 1325.1 (`time_mod`), depth 5 / 6 / 8 →
+  253.6 / 249.9 / 252.5 — all inside this board's run-to-run noise (default 247.8–259.8 in repeats), so depth stays
+  4 and B-ahead stays parked at 1 (byte-identical stream).
+- Finding (remaining headroom): the B stream is now balanced at the bank rate (~480 GB/s B-only); the ~20 µs between
+  the B-only floor and the op is compute / A-round coupling on a few late cores (e.g. one bank-4 core at 259 µs with
+  everything else ≤ 253). `split_cost` still prices the bank split at `BANK_LOCAL_DRAM_BYTES_PER_CYCLE = 330`
+  (~445 GB/s); the measured rate is higher now, but re-pricing would move other shapes' regime choices, so it is left
+  for the tournament rounds. `split_reader` (B on both DM RISCs) was not built: the per-class ablation shows the
+  stream bank-bound and balanced, not issue-bound.
+- Accuracy achieved: PCC=0.999994, relative RMS=0.0046 on the prompt QKV (bf16, HiFi2, fp32 DEST); `time_mod`
+  PCC=0.999991 relRMS=0.0049; bias+GELU 0.0041; swiglu exchange 0.0082; mid 512 0.0046; M = 128 bias 0.0033 —
+  unchanged by the placement (each output column's K order is the same; only its core moves).
+- Golden test progress: targeted slice — all LOOSE_CASES + FEATURE_CASES + test_regression (magnitude / all-positive /
+  bit-identical): 24 / 24; cartesian cells of the bank-split shapes (time_mod form 1×1024×1088, deep K 32×4096×512,
+  wide N 512×256×8192): 234 passed, 90 xfailed (the permanent fp32 × 16-bit-DEST EXCLUSIONs), 0 failed.
+- Issues encountered: None (no hang; B-ahead correct at every depth, just slower).
+- Tests added: `test_g1_minimal_matmul_split_regimes.py::test_bank_row_split_east` (6 host-only cases: every unit owned
+  once and the shared home row split east, plain and swiglu-exchange units); `perf/test_perf_prompt_stream.py` (perf
+  tooling, opt-in `G1_MINIMAL_MATMUL_SPLIT_PERF=1`: knob / ablation variants on the prompt QKV, `time_mod` and the
+  bank-split guard set). Unit: acceptance + regimes 123 + 6 passed.

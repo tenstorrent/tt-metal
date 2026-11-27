@@ -87,6 +87,16 @@
 #ifndef GM_OUT_STRIDE
 #define GM_OUT_STRIDE 1
 #endif
+// R1b B stream ahead (host ACT_STREAM_B_AHEAD, Refinement 4, master.md trid_double_issue): K-blocks of B bank-run
+// reads a core keeps in flight. K-block j's reads go out under trid (j % GM_B_AHEAD) + 1 into ring slot j % GM_B_DEPTH
+// (cb_weight_tiles is exactly GM_B_DEPTH K-blocks); retiring K-block kb leaves kb + 1 .. kb + GM_B_AHEAD - 1 on the
+// wire, so a core's B stream never drains to zero at a K-block boundary. 1 = read, barrier, push (one K-block).
+#ifndef GM_B_AHEAD
+#define GM_B_AHEAD 1
+#endif
+#ifndef GM_B_DEPTH
+#define GM_B_DEPTH 1
+#endif
 #ifndef GM_R1A_DEPTH
 #define GM_R1A_DEPTH 2
 #endif
@@ -310,6 +320,8 @@ void kernel_main() {
     constexpr bool reads_act = !act_on_writer && !r1a_split && (!operand_mcast || a_sends);
     constexpr bool reads_weight = !r1a_split && (!operand_mcast || b_sends);
     constexpr bool r1a_prefetch = GM_R1A_AHEAD > 1;
+    constexpr bool b_ahead = act_on_writer && GM_B_AHEAD > 1;  // R1b: several B K-blocks in flight
+    static_assert(!b_ahead || (GM_B_AHEAD <= GM_B_DEPTH && !weight_resident && !r1a_prefetch && !gm_ks::ramp));
 #ifdef GM_ABLATE_DM
     constexpr bool gm_ablate_dm = true;
 #else
@@ -576,6 +588,7 @@ void kernel_main() {
                     }
                 }
             };
+            [[maybe_unused]] uint32_t b_issued = 0;  // B ahead: K-blocks of this block whose reads are out
             for (uint32_t kb = 0; kb < KS::n; ++kb) {
                 const uint32_t k_valid = KS::kv(kb);
                 const uint32_t k0 = KS::k0(kb);
@@ -635,6 +648,33 @@ void kernel_main() {
                                 issue(kb + 1);
                             }
                         }
+                    } else if constexpr (b_ahead) {
+                        // R1b B ahead: K-blocks [b_issued, hi) go out now (kb's own went out one K-block ago,
+                        // except at the block's head), each into its ring slot under its own trid; then only kb's
+                        // trid is retired, so its successors stay on the wire across the wait.
+                        const uint32_t hi = kb + GM_B_AHEAD < KS::n ? kb + GM_B_AHEAD : KS::n;
+                        {
+                            MaybeDeviceZoneScope("rd_reserve");
+                            cb_reserve_back(cb_weight_tiles, (hi - kb) * weight_block_tiles);
+                        }
+                        if constexpr (!gm_ablate_dm) {
+                            {
+                                MaybeDeviceZoneScope("rd_issue");
+                                for (; b_issued < hi; ++b_issued) {
+                                    const uint32_t seq = r1a_seq + b_issued - kb;
+                                    dataflow_kernel_lib::set_read_trid(noc, seq % GM_B_AHEAD + 1);
+                                    read_weight(
+                                        weight_base + (seq % GM_B_DEPTH) * weight_block_bytes,
+                                        b_base,
+                                        KS::k0(b_issued),
+                                        KS::kv(b_issued),
+                                        blk_cols);
+                                }
+                                dataflow_kernel_lib::set_read_trid(noc, 0);
+                            }
+                            MaybeDeviceZoneScope("rd_barrier");
+                            dataflow_kernel_lib::async_read_barrier_with_trid(noc, r1a_seq % GM_B_AHEAD + 1);
+                        }
                     } else {
                         MaybeDeviceZoneScope("rd_reserve");
                         if (load_act) {
@@ -653,7 +693,7 @@ void kernel_main() {
                         }
                     }
 #ifndef GM_ABLATE_DM
-                    else if constexpr (reads_act || reads_weight) {
+                    else if constexpr ((reads_act || reads_weight) && !b_ahead) {
                         if constexpr (r1_b_distributed) {
                             // A slice sender: its K-row slice of B (+ the row tail on the last slice), read and
                             // multicast before its own A.

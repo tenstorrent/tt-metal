@@ -395,3 +395,36 @@ def test_column_clip(device, monkeypatch, tensor_n, core_n, block_n, sb_h, sb_w,
     _run(device, a_shape, b_shape, 1)
     # gelu rides the raw walk's streamed copy on the same clipped blocks
     _run(device, a_shape, b_shape, 1, gelu=True)
+
+
+# Refinement 4: the bank-local "row" placement measures distance EAST (NoC0 delivers a bank's responses east along its
+# endpoint's row first), so on a row homing two banks no core of the eastern bank sits west of its home -- its
+# responses would wrap round the row through the western bank's first links (prompt-stream QKV: bank 0 was the slow
+# bank, 291.7 -> 256.2 us). Host-only: the Blackhole p300c NoC0 homes of the eight banks, an 11 x 10 grid.
+_BH_HOMES = ((0, 9), (0, 0), (0, 7), (0, 3), (7, 9), (7, 1), (7, 6), (7, 4))
+
+
+@pytest.mark.parametrize("tensor_n", [288, 1632, 96])
+@pytest.mark.parametrize("swiglu_xchg", [False, True])
+def test_bank_row_split_east(monkeypatch, tensor_n, swiglu_xchg):
+    monkeypatch.setattr(pd, "BANK_LOCAL_PLACEMENT", "row")
+    monkeypatch.setattr(pd, "BANK_LOCAL_ROW_METRIC", "east")
+
+    class _Geom:
+        swiglu = swiglu_xchg
+        xchg = swiglu_xchg
+        b_banks = 8
+        tensor_n_tiles = tensor_n
+        bank_home = _BH_HOMES
+
+    gx, rows = 11, 10
+    layout = pd.bank_layout(_Geom, gx, rows)
+    assert layout is not None
+    _, _, sizes = pd.bank_classes(_Geom)
+    for u, size in enumerate(sizes):  # every unit owned exactly once
+        assert sum(w for (uu, _, w) in layout.values() if uu == u and w) == size
+    # the shared home row (banks 0 and 4, row 9): bank 0 owns x < 7, bank 4 x >= 7 (its home)
+    for x in range(gx):
+        u, _, w = layout[(x, 9)]
+        if w:
+            assert u == (0 if x < 7 else 4), (x, u)

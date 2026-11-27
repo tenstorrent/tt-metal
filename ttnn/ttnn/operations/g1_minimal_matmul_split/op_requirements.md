@@ -155,7 +155,7 @@ follow-on for the tournament rounds. Guard set (µs, before → after): QKV img 
 286.0, QKV 2304 + GELU 1459.8 → 1423.8, 4096 × 1536 × 5120 367.0 → 368.3, 512 × 5120 × 3072 145.4 → 145.8, QKV 2304
 swiglu 1103.3 → 1103.3 (bias / swiglu / R1e / R1b-bank walks are compile-time unchanged).
 
-### [ ] Refinement 4 — Speed up the second perf-flagged profile (prompt-stream QKV): weight streaming at the DRAM roofline
+### [x] Refinement 4 — Speed up the second perf-flagged profile (prompt-stream QKV): weight streaming at the DRAM roofline
 
 **Type**: perf
 
@@ -175,6 +175,22 @@ phases only; this is the second flagged shape (taken in order after Refinement 3
 **Done when**: measured device-ns on the flagged shape improves beyond noise (> 3 %) from 283.5 µs toward
 262.8 µs, its precision gate still holds, the golden suite is green, and there is no regression across the
 config-spanning guard set (as Refinement 3's, `time_mod` included).
+**Outcome**: prompt-stream QKV 291.7 → **256.2 µs** (−12 %; median of 5 runs before ≈ 290, of 3 after 256; below the
+262.8 µs roofline), `time_mod` 1432 → **1300 µs** (−9 %, below its 1409 µs roofline), PCC 0.999994 / relRMS 0.0046
+unchanged (placement only). The bottleneck was not stream depth but one slow DRAM bank: per-class B ablation showed
+bank 0's cores (mean 254 µs vs 248–251) setting the wall, because banks 0 and 4 share an endpoint row and the
+shared-row split by |x − home x| put bank 4 cores west of its home, whose NoC0 responses wrap east round the row
+through bank 0's first links. Lever: `BANK_LOCAL_ROW_METRIC = "east"` (host-only: shared-row split, fill order and
+run order by NoC0 eastward distance) — B-only floor 268 → 236 µs with all eight classes within 232–236 µs. Named
+levers measured and parked: `ACT_STREAM_B_AHEAD` (trid double-issue of the B bank runs; implemented, default 1 =
+byte-identical stream) lost under the old placement (289.7 → 301.9 / 339 µs at 2 / 3) and is flat-to-worse after it
+(254.1 µs, time_mod 1325); `ACT_STREAM_DEPTH` 5 / 6 / 8 (249.9–253.6 µs) is inside this board's ±2–4 % run noise, kept
+at 4. Guard set (manhattan → east, µs): mid 512×5120×3072 145.4 → 143.9, prompt bias+GELU 337.3 → 307.5, prompt
+swiglu exchange 545.2 → 497.6, M = 128 bias 138.7 → 118.3; R1a / R1e shapes untouched (no bank split). Remaining:
+~20 µs between the B-only floor (236) and the op (256) is compute / A-round coupling on a few late cores; next is a
+`split_cost` re-price of the bank split (`BANK_LOCAL_DRAM_BYTES_PER_CYCLE` 330 → ~355 measured) — not done here to
+keep every other shape's regime choice fixed — and `split_reader` (B on both DM RISCs), not built because the B
+stream is now balanced at the bank rate rather than issue-bound.
 
 ### [ ] Refinement 5 — Single-block QKV toward the FPU peak: a non-uniform region split
 

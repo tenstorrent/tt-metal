@@ -8,3 +8,6 @@
 {"event":"tool_use","tool":"Skill","skill":"perf-measure","args":"","ts":"2026-11-27T19:06:53+00:00"}
 {"event":"test_run","what":"R3 baseline+ablation flagged QKV","default_ns":1106167,"abl_dm":1054021,"abl_compute":863219,"abl_all":233519,"r7x29_1x1_bk3":1186644,"r7x32_7x16_1x4_bk9":1173024,"r7x32_1x4_bk2":1194693,"ts":"2026-11-27T19:06:53+00:00"}
 {"event":"test_run","what":"R3 final","flagged_before_ns":1105890,"flagged_after_ns":1055864,"clip_only":1074757,"ramp_only":1086284,"golden_slice":"95/95","unit":"142 passed","ts":"2026-11-27T19:18:20+00:00"}
+{"event":"hypothesis","refinement":4,"text":"prompt QKV R1b-bank: B stream latency-bound per core -> trid double-issue","ts":"2026-11-27T19:45:43+00:00"}
+{"event":"test_run","refinement":4,"text":"B ahead 2/3/4 slower (289.7->301.9/339/342); per-class ablation: bank 0 slow (shared home row 9 with bank 4, wrap-around NoC0 responses)","ts":"2026-11-27T19:45:43+00:00"}
+{"event":"fix_applied","refinement":4,"text":"BANK_LOCAL_ROW_METRIC=east: prompt 291.7->256.2us, time_mod 1432->1300us, guard set all faster; B-ahead parked at 1, depth kept 4","ts":"2026-11-27T19:45:43+00:00"}
