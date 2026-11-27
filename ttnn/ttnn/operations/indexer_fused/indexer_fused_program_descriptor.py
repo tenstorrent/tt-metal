@@ -52,6 +52,10 @@ WQB_ON_WRITER = False
 # wq_b blocks in flight on the Q reader (NoC0, one transaction id per slot); the reader acks each qr round without
 # waiting on the barrier of the block it just issued. 1 = one block issued, acked, then its barrier (the built loop).
 WQB_READ_AHEAD = 1
+# Q column map (nope only; rope_hadamard keeps whole heads contiguous): "contiguous" (core i owns n0 .. n0 + C - 1) or
+# "bank_stride" (core i owns n0 + j * banks: one bank, adjacent slots, one C-tile read per k-row; consecutive cores on
+# one bank) or "bank_spread" (the same per-core read, consecutive cores on consecutive banks).
+Q_COL_MAP = "bank_stride"
 ROPE_ROWS_MAX = 2  # rope_hadamard Q stage: tile-rows per rope + rotation pass (a divisor of Rb <= this that fits);
 # small chunks let the q writes overlap the rope compute (Rb=5: 1 row measured 0.7-2.5 us faster than 5)
 DEPTH_ROPE = 2  # rope_hadamard Q stage: cos / sin row chunks and bf8 output chunks in flight
@@ -264,6 +268,18 @@ class Plan:
         qy = self.num_q // qx
         self.C = self.Nq_t // self.num_q
         self.q_cores = [ttnn.CoreCoord(x, 1 + y) for y in range(qy) for x in range(qx)]
+        banks = ttnn.get_memory_view(mesh, ttnn.BufferType.DRAM).num_banks
+        per_bank = self.Nq_t // banks
+        stride_ok = not self.rope and self.Nq_t % banks == 0 and per_bank % self.C == 0
+        if Q_COL_MAP == "bank_spread":
+            stride_ok = stride_ok and self.num_q % banks == 0
+        self.col_stride = banks if Q_COL_MAP != "contiguous" and stride_ok else 1
+        if self.col_stride == 1:
+            self.q_n0 = [i * self.C for i in range(self.num_q)]
+        elif Q_COL_MAP == "bank_stride":
+            self.q_n0 = [(i * self.C % per_bank) * banks + i * self.C // per_bank for i in range(self.num_q)]
+        else:
+            self.q_n0 = [(i // banks) * self.C * banks + i % banks for i in range(self.num_q)]
         self.q_crs = _rect(0, 1, qx - 1, qy)
         self.kb_a = _largest_divisor_le(self.Kt_a, KB_A_MAX)
 
@@ -580,7 +596,7 @@ def create_mesh_program_descriptor(
         )
         q_rt = ttnn.RuntimeArgs()
         for i, c in enumerate(plan.q_cores):
-            q_rt[c.x][c.y] = [i * plan.C]
+            q_rt[c.x][c.y] = [plan.q_n0[i]]
         q_reader = ttnn.KernelDescriptor(
             kernel_source=str(KERNEL_DIR / "q_reader.cpp"),
             core_ranges=plan.q_crs,
@@ -600,6 +616,7 @@ def create_mesh_program_descriptor(
                 q_out_rows,
                 int(WQB_ON_WRITER),
                 WQB_READ_AHEAD,
+                plan.col_stride,
             ]
             + _ta(wq_b),
             common_runtime_args=[wq_b.buffer_address()],
@@ -637,6 +654,7 @@ def create_mesh_program_descriptor(
             core_ranges=plan.q_crs,
             compile_time_args=[CB_Q_OUT, plan.Rb, plan.C, q_sb_h, q_sb_w, tile(bf8), q_out_rows]
             + [int(WQB_ON_WRITER), CB_WQB_BLOCK, plan.kb_q, plan.Nq_t, num_kb_q, tile(wq_b.dtype), DEPTH_WQB]
+            + [plan.col_stride]
             + _ta(q_out)
             + _ta(wq_b),
             common_runtime_args=[q_out.buffer_address(), wq_b.buffer_address()],
@@ -891,6 +909,8 @@ def create_mesh_program_descriptor(
                 tuple((c.x, c.y) for c in plan.kw_senders),
                 WQB_ON_WRITER,
                 WQB_READ_AHEAD,
+                plan.col_stride,
+                tuple(plan.q_n0),
                 str(QR_MCAST_NOC),
                 str(KW_MCAST_NOC),
                 Q_FP32_ACCUMULATE,

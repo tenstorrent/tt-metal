@@ -15,3 +15,5 @@
 {"event":"tool_use","tool":"Skill","skill":"perf-calculator","args":"","ts":"2026-11-27T19:14:30+00:00"}
 {"event":"test_run","test":"perf_measure.py (Kimi S640 PERF FOCUS)","status":"pass","note":"R4 baseline 38.167 fastest / 40.642 slowest","ts":"2026-11-27T19:19:46+00:00"}
 {"event":"test_run","test":"test_indexer_fused.py -k ring","status":"pass","note":"WQB_READ_AHEAD=2","ts":"2026-11-27T19:21:17+00:00"}
+{"event":"test_run","test":"perf_measure.py","status":"pass","note":"kb_q4 + bank_stride 33.03/35.63 (kb4 contiguous 36.27/38.81)","ts":"2026-11-27T19:30:41+00:00"}
+{"event":"test_run","test":"test_indexer_fused.py","status":"pass","note":"36/36 kb_q4+bank_stride","ts":"2026-11-27T19:38:44+00:00"}

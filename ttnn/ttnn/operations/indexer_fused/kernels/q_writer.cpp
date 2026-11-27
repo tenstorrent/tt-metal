@@ -25,7 +25,8 @@ void kernel_main() {
     constexpr uint32_t num_k_blocks = get_compile_time_arg_val(11);
     constexpr uint32_t wqb_tile_bytes = get_compile_time_arg_val(12);
     constexpr uint32_t wqb_depth = get_compile_time_arg_val(13);
-    constexpr auto q_args = TensorAccessorArgs<14>();
+    constexpr uint32_t col_stride = get_compile_time_arg_val(14);
+    constexpr auto q_args = TensorAccessorArgs<15>();
     constexpr auto wqb_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
     constexpr uint32_t out_tiles = out_rows * C;
     constexpr uint32_t sb_tiles = sb_h * sb_w;
@@ -38,7 +39,8 @@ void kernel_main() {
     if constexpr (wqb_on_writer) {
         DeviceZoneScopedN("q_wqb");
         const auto wqb = TensorAccessor(wqb_args, get_common_arg_val<uint32_t>(1), wqb_tile_bytes);
-        indexer_fused::stream_wqb<cb_wqb_block, kb_q, C, Nq_t, num_k_blocks, wqb_tile_bytes, wqb_depth>(wqb, n0);
+        indexer_fused::stream_wqb<cb_wqb_block, kb_q, C, Nq_t, num_k_blocks, wqb_tile_bytes, wqb_depth, col_stride>(
+            wqb, n0);
     }
     DeviceZoneScopedN("q_wr");
     for (uint32_t r0 = 0; r0 < Rb; r0 += out_rows) {
@@ -48,7 +50,7 @@ void kernel_main() {
             const uint32_t sb = t / sb_tiles;
             const uint32_t in_sb = t % sb_tiles;
             const uint32_t i = r0 + (sb / in1_num_subblocks) * sb_h + in_sb / sb_w;
-            const uint32_t n = n0 + (sb % in1_num_subblocks) * sb_w + in_sb % sb_w;
+            const uint32_t n = n0 + ((sb % in1_num_subblocks) * sb_w + in_sb % sb_w) * col_stride;
             noc_async_write_tile(((n / 4) * Rb + i) * 4 + n % 4, q, src + t * q_tile_bytes);
         }
         noc_async_writes_flushed();

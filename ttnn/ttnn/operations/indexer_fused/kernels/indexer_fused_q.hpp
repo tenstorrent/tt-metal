@@ -11,11 +11,18 @@
 
 namespace indexer_fused {
 
-template <uint32_t kb_q, uint32_t C, uint32_t Nq_t, uint32_t tile_bytes, typename Accessor>
+// col_stride 1: columns n0 .. n0 + C - 1. col_stride = the DRAM bank count: columns n0 + j * col_stride sit in one bank
+// at adjacent slots, read as one C-tile request per k-row.
+template <uint32_t kb_q, uint32_t C, uint32_t Nq_t, uint32_t tile_bytes, uint32_t col_stride, typename Accessor>
 FORCE_INLINE void issue_wqb_block(const Accessor& wqb, uint32_t n0, uint32_t kb, uint32_t wdst) {
     for (uint32_t kk = 0; kk < kb_q; ++kk) {
-        for (uint32_t j = 0; j < C; ++j) {
-            noc_async_read_tile((kb * kb_q + kk) * Nq_t + n0 + j, wqb, wdst + (kk * C + j) * tile_bytes);
+        const uint32_t row = (kb * kb_q + kk) * Nq_t + n0;
+        if constexpr (col_stride == 1) {
+            for (uint32_t j = 0; j < C; ++j) {
+                noc_async_read_tile(row + j, wqb, wdst + (kk * C + j) * tile_bytes);
+            }
+        } else {
+            noc_async_read(wqb.get_noc_addr(row), wdst + kk * C * tile_bytes, C * tile_bytes);
         }
     }
 }
@@ -31,6 +38,7 @@ template <
     uint32_t num_k_blocks,
     uint32_t tile_bytes,
     uint32_t depth,
+    uint32_t col_stride,
     typename Accessor>
 struct WqbStream {
     static_assert(depth >= 1 && depth < 16, "one NoC transaction id per slot");
@@ -87,7 +95,7 @@ struct WqbStream {
 private:
     FORCE_INLINE void issue() {
         noc_async_read_set_trid(issued % depth + 1);
-        issue_wqb_block<kb_q, C, Nq_t, tile_bytes>(wqb, n0, issued, base + (issued % depth) * block_bytes);
+        issue_wqb_block<kb_q, C, Nq_t, tile_bytes, col_stride>(wqb, n0, issued, base + (issued % depth) * block_bytes);
         ++issued;
     }
 };
@@ -100,9 +108,10 @@ template <
     uint32_t num_k_blocks,
     uint32_t tile_bytes,
     uint32_t depth,
+    uint32_t col_stride,
     typename Accessor>
 FORCE_INLINE void stream_wqb(const Accessor& wqb, uint32_t n0) {
-    WqbStream<cb_wqb_block, kb_q, C, Nq_t, num_k_blocks, tile_bytes, depth, Accessor> s(wqb, n0);
+    WqbStream<cb_wqb_block, kb_q, C, Nq_t, num_k_blocks, tile_bytes, depth, col_stride, Accessor> s(wqb, n0);
     s.prime();
     for (uint32_t kb = 0; kb < num_k_blocks; ++kb) {
         s.land(kb);
