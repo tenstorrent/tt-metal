@@ -155,7 +155,7 @@ def main():
             "waiting_for": "exabox run t767-batch-1127T100356: units ab6.1, ns:s2nc, ns:s2f, nf:s2nc (job 240607 pending on bh-glx-120-a07u08 behind other FastH3 jobs), or 05:25 PST, whichever is first",
             "wait_kind": "self",
             "retry_after_s": 1800,
-            "retry_when": "bash %s/probe767.sh %s || test \"$(date +%%s)\" -ge %d" % (T, SUB, bound),
+            "retry_when": "bash %s/probe767.sh %s 99 || test \"$(date +%%s)\" -ge %d" % (T, SUB, bound),
             "on_pass_cmd": "bash %s/wake767.sh %s" % (T, SUB),
             "wake_tier": "standard",
             "next_step": ("Read /home/smarton/fasth3/data/t767/report767.txt (6 s A/B table, the third 10 s round from exabox job 240299, nightly "
