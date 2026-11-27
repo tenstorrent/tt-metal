@@ -109,3 +109,11 @@ reconcile (seed 1): 1.87 s/step x 4 = 7.48 + preamble 0.2 + text encode 0.24 + d
 = 11.04 of 11.1 s; residue 0.06 s = audio decode. Seed 4: 7.48 + 0.2 + 0.24 + 1.52 + 0.11 + 0.06 = 9.61 of 9.7 s.
 This task changes no step. The no-consumer decode in this test pays the host assembly swing (0.27-1.76 s);
 H3_VAE_ASSEMBLE_BESIDE_DECODE=1 brings it to about 0.03 s (job 792). Not measured as a whole clip with the switch on.
+
+## Fix round after review #813 (task #823, 07:25 PST 11-27)
+
+Branch ttp/t823-h3-vae-decode-and-the-stages-outside-the, head 67e56b93d5ba (+27/-1 over f5a3c0431f34, 3 files).
+This replaces "two switches, both off by default" above:
+- H3_VAE_ASSEMBLE_BESIDE_DECODE is on by default; =0 turns it off (review A/B, blx04 job 812: same bytes, 9.345 -> 9.241 s whole clip).
+- H3_VAE_TILE_OVERLAP, decode_tile_overlap, strip_waves and pack_spare_columns are cut (overlap 32 failed its seam check).
+  The cut code is kept at tag archive/t792-overlap32-packing (663e216688ca).
