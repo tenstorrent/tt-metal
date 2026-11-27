@@ -29,7 +29,7 @@ h1{font-size:22px;margin:0 0 6px}h2{font-size:17px;margin:28px 0 8px}h3{font-siz
 table{border-collapse:collapse;margin:8px 0}td,th{border:1px solid #c9c9c9;padding:4px 7px;vertical-align:top;text-align:left}
 th{background:#eee}td.n{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
 .box{background:#fff;border:1px solid #c9c9c9;padding:10px 14px;margin:10px 0;max-width:1250px}
-.look{background:#fffbe6;border-left:4px solid #d4b106;padding:8px 12px;margin:8px 0;max-width:1250px;white-space:pre-wrap}
+.look{background:#fffbe6;border-left:4px solid #d4b106;padding:8px 12px;margin:8px 0;max-width:1250px;white-space:pre-wrap} .mark { color: #b00020; }
 .old{color:#8a5a00}.miss{color:#a8071a}.small{font-size:12.5px;color:#555}
 img.t{max-width:1250px;width:100%;border:1px solid #999}code{background:#eee;padding:0 3px}
 """
@@ -91,10 +91,94 @@ def links(cid):
     return f'<a href="png/{q}.png">PNG</a> · <a href="mp4/{q}.mp4">side-by-side mp4</a>'
 
 
+AUDM = [("lufs", "Loudness LUFS", 1), ("lra", "Range LU", 1), ("peak", "True peak dBTP", 1), ("clipped", "Clipped %", 4),
+        ("floor", "Noise floor dBFS", 1), ("voiced", "Pitched, voice range %", 1)]
+
+
+def aud_marks(c, arm, aud):
+    """Measures where the Sol clip is worse than its dense clip by more than the dense clips of the two seeds differ; None when not measured."""
+    d, s, o = (aud.get(f"{c['id']}_dense"), aud.get(f"{c['id']}_{arm}"), aud.get(f"{c['id'][:-1]}{1 - int(c['id'][-1])}_dense"))
+    if not d or not s or not o:
+        return None
+    sp = {k: abs(d[k] - o[k]) for k, _, _ in AUDM}
+    out = []
+    if d["lufs"] - s["lufs"] > max(sp["lufs"], 1.0):
+        out.append(f"quieter by {d['lufs'] - s['lufs']:.1f} LU (dense seeds differ by {sp['lufs']:.1f})")
+    if s["clipped"] - d["clipped"] > max(sp["clipped"], 0.01):
+        out.append(f"clipped samples {s['clipped']:.3f}% against {d['clipped']:.3f}%")
+    if s["peak"] > -1.0 and s["peak"] - d["peak"] > max(sp["peak"], 1.0):
+        out.append(f"true peak {s['peak']:.1f} dBTP against {d['peak']:.1f}")
+    if s["floor"] - d["floor"] > max(sp["floor"], 1.0):
+        out.append(f"noise floor {s['floor'] - d['floor']:.1f} dB higher (dense seeds differ by {sp['floor']:.1f})")
+    if abs(s["voiced"] - d["voiced"]) > max(sp["voiced"], 10.0):
+        out.append(f"pitched share {s['voiced']:.0f}% against {d['voiced']:.0f}% (dense seeds differ by {sp['voiced']:.0f} points): listen")
+    return out
+
+
+def aud_short(c, arm, aud):
+    m = aud_marks(c, arm, aud)
+    return "not measured" if m is None else ("<b class='mark'>marked:</b> " + esc("; ".join(m)) if m else "no measure worse")
+
+
+def aud_block(c, arm, aud):
+    d, s = aud.get(f"{c['id']}_dense"), aud.get(f"{c['id']}_{arm}")
+    if not d or not s:
+        return "<div class='small'>Audio quality: not measured yet.</div>"
+    rows = ""
+    for name, key, m in (("dense", f"{c['id']}_dense", d), (f"Sol {arm}", f"{c['id']}_{arm}", s)):
+        rows += (f"<tr><td>{esc(name)}</td>" + "".join(f"<td class='n'>{m[k]:.{p}f}</td>" for k, _, p in AUDM)
+                 + f"<td><audio controls preload='none' src='audio/{quote(key)}.m4a'></audio></td></tr>")
+    return ("<table><tr><th>Audio, each clip by itself</th>" + "".join(f"<th>{t}</th>" for _, t, _ in AUDM) + "<th>Listen</th></tr>" + rows + "</table>"
+            f"<div class='small'>Audio quality, Sol against dense: {aud_short(c, arm, aud)}.</div>")
+
+
+def eyes_of(cid, text, eyes):
+    """(short verdict for the table, sentence for the cell)."""
+    if cid in eyes.get("user", []):
+        return "pass (yours)", "PASS: your own look (message 1179)."
+    if cid in eyes.get("fail", {}):
+        return "<b class='mark'>FAIL</b>", "FAIL: " + eyes["fail"][cid] + ". Shown for you to see first; nothing is dropped on it."
+    if cid in eyes.get("borderline", {}):
+        return "<b class='mark'>borderline</b>", "BORDERLINE: " + eyes["borderline"][cid] + "."
+    if not text:
+        return "not looked at", "not looked at yet."
+    base = "PASS: same scene and composition, equally sharp also in the 2x crop, no seams, tile lines or smearing; the differences are content."
+    if cid in eyes.get("remark", {}):
+        return "pass, with a remark", base + " Remark: " + eyes["remark"][cid] + "."
+    return "pass", base
+
+
+def eyes_block(cid, text, eyes):
+    q = quote(cid)
+    spot = f" · spot crop (dense | Sol, 3x): <a href='spots/{q}.png'>{PUB}/spots/{esc(cid)}.png</a>" if (PUB / "spots" / f"{cid}.png").exists() else ""
+    return (f"<div class='look'><b>Eyes</b> (the worker's, by the rule of message 1179): {esc(eyes_of(cid, text, eyes)[1])} "
+            f"<span class='small'>Pictures: <a href='png/{q}.png'>{PUB}/png/{esc(cid)}.png</a> (5 frames, difference x4, 2x crop row) · "
+            f"tiles the worker read: {WORK}/look/{esc(cid)}/{spot}</span></div>")
+
+
+def aud_summary(cs, aud):
+    out = []
+    for model in MODELS:
+        for arm in (MAIN[model], SECOND[model]):
+            pairs = [(aud[f"{c['id']}_dense"], aud[f"{c['id']}_{arm}"]) for c in cs if c["model"] == model and f"{c['id']}_{arm}" in aud and f"{c['id']}_dense" in aud]
+            if not pairs:
+                continue
+            dl = [s["lufs"] - d["lufs"] for d, s in pairs]
+            out.append(f"<b>{MODELS[model]} {arm}</b>: Sol is quieter than dense in {sum(1 for x in dl if x < 0)} of {len(dl)} pairs "
+                       f"(loudness difference {min(dl):+.1f} to {max(dl):+.1f} LU, mean {sum(dl) / len(dl):+.1f}); true peak dense {max(d['peak'] for d, _ in pairs):.1f} dBTP "
+                       f"at most, Sol {max(s['peak'] for _, s in pairs):.1f}; clipped samples dense {max(d['clipped'] for d, _ in pairs):.4f}% at most, Sol {max(s['clipped'] for _, s in pairs):.4f}%; "
+                       f"noise floor difference {min(s['floor'] - d['floor'] for d, s in pairs):+.1f} to {max(s['floor'] - d['floor'] for d, s in pairs):+.1f} dB")
+    loud = sorted(k for k, m in aud.items() if m["voiced"] > 25)
+    return ("<div class='small'><b>Audio quality, all cells.</b> " + ". ".join(out) + ". Clips with a pitched share above 25% (possible voice or tone; listen): "
+            + (", ".join(f"{esc(k)} ({aud[k]['voiced']:.0f}%)" for k in loud) or "none") + ". All other clips are under 13%: no speech found by this measure, so no speech or sync measure was run.</div>")
+
+
 def main():
     cs = cells()
     look = json.loads((HERE / "look.json").read_text()) if (HERE / "look.json").exists() else {}
     status = (HERE / "status.html").read_text() if (HERE / "status.html").exists() else ""
+    aud = json.loads((WORK / "audio.json").read_text()) if (WORK / "audio.json").exists() else {}
+    eyes = json.loads((HERE / "eyes.json").read_text()) if (HERE / "eyes.json").exists() else {}
     results = (HERE / "chain828.results").read_text().splitlines() if (HERE / "chain828.results").exists() else []
 
     have, missing, old, unbuilt = [], [], [], []
@@ -142,7 +226,7 @@ last; columns dense | Sol | absolute difference x4; the bottom row is a 2x crop 
 side-by-side mp4 (dense left, Sol right, same frames, dense audio). PSNR, PCC and audio cosine compare Sol with the dense clip of the same seed
 and are a first check only: sparse attention changes details, so low PSNR alone says little. VBench (subject_consistency,
 background_consistency, imaging_quality, motion_smoothness; dynamic_degree left out, as in task 807) scores each clip by itself. The text
-under each cell marked <i>worker's look</i> is what the AI worker saw in the full-size frames; the verdict is yours.
+under each cell marked <i>worker's look</i> is what the AI worker saw in the full-size frames. <b>Eyes</b> is the worker's pass or fail of each cell by the rule of message 1179 (same scene and composition, equally sharp also in the 2x crop, no seams, tile lines or smearing; differences in content are not damage); the two cells you judged yourself carry your verdict. A fail or a borderline cell is shown with its pictures for you to see first; nothing is dropped on it. Five stills cannot show flicker: the mp4 is for that. <b>Audio quality</b> (message 1179) measures each clip's own audio track, dense and Sol alike: integrated loudness and loudness range (ffmpeg ebur128), true peak, share of clipped samples, noise floor (the level of the quietest tenth of 50 ms frames) and the share of 64 ms frames with a clear pitch in the voice range (80-400 Hz, autocorrelation; it marks any pitched sound, so it is an upper bound for speech, and no speech recogniser was run). A measure is marked where Sol is worse than dense by more than the dense clips of the cell's two seeds differ from each other (and by at least 1 dB, 0.01% clipped samples or 10 points of pitched share). The cosine only says how different the Sol waveform is from dense: a first pass, not a quality measure. The worker cannot listen: both audio tracks have a player under each cell.
 <br><span class='small'>Sol works on blocks of 64 tokens in sequence order (one token = 16x16 pixels here), so a block edge would show as a step
 on the 16-pixel grid. "Block-edge ratio" below is the mean luma step across the lines of a 16- or 32-pixel grid over the mean step
 elsewhere (1.00 = no grid); dense is shown beside Sol as the reference. "Frame change" is the mean absolute luma change between consecutive
@@ -184,7 +268,7 @@ sparsity numbers are for VSA/SLA in ComfyUI; ours is the Sol kernel, so "13%" an
 
     # ---- main table
     h.append("<h2>The 16 cells</h2><table><tr><th>Model</th><th>Length</th><th>Job</th><th>Seed</th><th>Sol arm</th><th>PSNR dB</th><th>PCC</th>"
-             "<th>Audio cosine</th><th>VBench dense</th><th>VBench Sol</th><th>Clip s<br>dense → Sol</th><th>Step ms<br>dense → Sol sparse</th>"
+             "<th>Audio similarity to dense<br>(cosine, first pass only)</th><th>Eyes</th><th>Audio quality<br>Sol against dense</th><th>VBench dense</th><th>VBench Sol</th><th>Clip s<br>dense → Sol</th><th>Step ms<br>dense → Sol sparse</th>"
              "<th>Clips from</th><th>Open</th></tr>")
     for c in cs:
         head = f"<td>{MODELS[c['model']]}</td><td>{LENGTH[c['frames']]}</td><td>{JOB[c['task']]}</td><td class='n'>{c['seed']}</td>"
@@ -202,11 +286,13 @@ sparsity numbers are for VSA/SLA in ComfyUI; ours is the Sol kernel, so "13%" an
             cls = " class='old'" if "replaced" in c["note"] else ""
             h.append(
                 f"<tr>{head}<td><b>{a['arm']}</b>{'' if a['arm'] == MAIN[c['model']] else ' (second arm)'}</td><td class='n'>{d['psnr']:.2f}</td><td class='n'>{d['pcc']:.4f}</td>"
-                f"<td class='n'>{d['audio_cos']:.3f}</td><td class='n'>{vb_cell(vb_read(c, 'dense'))}</td><td class='n'>{vb_cell(vb_read(c, a['arm']))}</td>"
+                f"<td class='n'>{d['audio_cos']:.3f}</td><td>{eyes_of(cid, look.get(cid + '@' + c['source']), eyes)[0]}</td><td><span class='small'>{aud_short(c, a['arm'], aud)}</span></td>"
+                f"<td class='n'>{vb_cell(vb_read(c, 'dense'))}</td><td class='n'>{vb_cell(vb_read(c, a['arm']))}</td>"
                 f"<td class='n'>{td['clip']:.2f} → {ts['clip']:.2f}</td><td class='n'>{td['med']:.0f} → {ts['med_sparse']:.0f}</td>"
                 f"<td{cls}><span class='small'>{src}</span></td><td><a href='#{quote(cid)}'>look</a> · {links(cid)}</td></tr>"
             )
     h.append("</table>")
+    h.append(aud_summary(cs, aud))
     h.append("<div class='small'>Arms: " + " · ".join(f"<b>{k}</b> = {esc(v)}" for k, v in ARMS.items()) + ". PSNR, PCC and audio cosine: Sol against the dense clip "
              "of the same seed. Step ms: median of steps 2-8 for dense; median of steps 3-8 for Sol (its steps 1 and 2 run dense).</div>")
 
@@ -264,7 +350,7 @@ sparsity numbers are for VSA/SLA in ComfyUI; ours is the Sol kernel, so "13%" an
             cr = d["crop"]
             h.append(
                 "<div class='small'>"
-                f"PSNR {d['psnr']:.2f} dB (lowest frame {d['psnr_min_frame']:.2f}), PCC {d['pcc']:.4f}, audio cosine {d['audio_cos']:.3f} "
+                f"PSNR {d['psnr']:.2f} dB (lowest frame {d['psnr_min_frame']:.2f}), PCC {d['pcc']:.4f}, audio similarity to dense (cosine, first pass only) {d['audio_cos']:.3f} "
                 f"(audio RMS dense {d['audio_rms'][0]:.4f}, Sol {d['audio_rms'][1]:.4f}). "
                 f"Frame change: dense {d['change']['dense']:.2f}, Sol {d['change']['sol']:.2f} (largest single step {d['change_max']['dense']:.2f} and {d['change_max']['sol']:.2f}). "
                 f"Block-edge ratio at 16 px: dense {d['grid']['dense']['16']:.3f}, Sol {d['grid']['sol']['16']:.3f}, difference image {d['grid']['diff']['16']:.3f}; "
@@ -272,7 +358,9 @@ sparsity numbers are for VSA/SLA in ComfyUI; ours is the Sol kernel, so "13%" an
                 f"Crop row: frame {cr['frame'] + 1} at x {cr['x0']}, y {cr['y0']}.<br>"
                 f"{esc(reconcile('Dense', c['dense_row'], False))}<br>{esc(reconcile('Sol ' + a['arm'], a['row'], True))}</div>"
             )
+            h.append(aud_block(c, a['arm'], aud))
             text = look.get(f"{cid}@{c['source']}")
+            h.append(eyes_block(cid, text, eyes))
             h.append(f"<div class='look'><b>Worker's look</b> (the AI worker's reading of the full-size frames; not a verdict): "
                      + (esc(text) if text else "not written yet for these clips.") + "</div>")
 

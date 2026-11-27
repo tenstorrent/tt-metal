@@ -43,3 +43,18 @@ Sheet: /home/smarton/fasth3/private/sol-sheet/index.html (png/, thumb/, mp4/ bes
    text to look828.py TEXT under `<cell>_<arm>@<source>`, then `bash t828/refresh828.sh`.
 4. All 16 cells in from final sources: second `ttp notify` (full sheet up, the path), `ttp obligation receipt o144`.
 5. Update status.html (temp file + rename), commit with tp-commit, hand off.
+
+## Run 3165 (09:27 PST 11-27): full sheet up; msg 1179 additions made; VBench still scoring
+
+- All 16 cells in from final sources (inventory.md): blx04 jobs 828, 839, 841, 842, 844 (chain828 ended, chain828.done). 28 looks written.
+  Second notify sent, o144 receipt given.
+- Msg 1179 (order o152) additions, on the page: audio quality per clip (audio828.py -> /home/smarton/fasth3/data/t828/audio.json,
+  tracks in sol-sheet/audio/), eyes verdict per cell and arm (eyes.json: user, fail, borderline, remark), spot crops (spot828.py ->
+  sol-sheet/spots/), cosine relabelled "first pass only". Run audio828.py and spot828.py through harness/bin/fasth3-cpu.
+- Findings so far: eyes: card13 7 pass + 1 borderline (6 s text seed 1, slightly softer fur); hf 8 pass; c@1.97 fails both 6 s text
+  cells (softer), passes the other 6; d2 passes 4. Audio: no clipping, peaks far from full scale; 10Eros-Max Sol quieter than dense in
+  all 16 pairs (card13 mean -3.7 LU); HyperFlow hf mixed (mean -1.1 LU). Cause of the 10Eros-Max level drop not looked into.
+- VBench: scored = 10Eros-Max 6 s text (task 807's) and HyperFlow 6 s text seed 0 (fast three). In flight: scorex828.sh (detached as
+  score828x in run 3165: 68 lines on exabox, Slurm 241679 and 241680, pending at 09:19 PST) and score828.sh (run 3132, blx04, 2 lines a round).
+- Next wake: read t828/refresh.log and the VBench cells (python -I t828/cells828.py), run bash t828/refresh828.sh, write the final
+  16-cell table (eyes, VBench against dense, audio) and the line "holds up the same way", update status.html, commit, hand off.
