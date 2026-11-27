@@ -6,9 +6,10 @@
 # k<k>/audio.txt and k<k>/listen/*.wav. A rerun skips what is done.
 set -u
 P=/home/smarton/fasth3/tt-metal; D=$P/tt-project/t789; R=/home/smarton/fasth3/data/t789
-C=/home/smarton/fasth3/data/t707; V=$C/vbench_env; O=$R/cmp; PAR=${PAR:-6}; PY=$P/python_env/bin/python
-export VBENCH_CACHE_DIR=$C/vbench_cache TORCH_HOME=$C/vbench_cache/torch_hub HF_HOME=$C/vbench_cache/hf XDG_CACHE_HOME=$C/vbench_cache/xdg
-export CUDA_VISIBLE_DEVICES= OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 PYTHONDONTWRITEBYTECODE=1 TMPDIR=$R/tmp
+O=$R/cmp; PY=$P/python_env/bin/python; export TMPDIR=$R/tmp
+# blx04 serves users (user msg 1108): VBench goes through harness/bin/fasth3-score (4 places, CPUs 24-31); the
+# rest runs at nice 19 on CPUs 16-23
+taskset -cp 16-23 $$ > /dev/null; renice -n 19 $$ > /dev/null
 ARMS=${ARMS:-"1 2"}; first=${ARMS%% *}
 mkdir -p $O/sheets $O/tmp $R/tmp; for k in $ARMS; do mkdir -p $O/vb/k$k; done
 clip() { echo $R/out/eros8_f158_dense_k$1/t2v_fox_s$2.mp4; }
@@ -29,21 +30,16 @@ for s in 0 1 2 3 4; do
   done
 done
 say "sheets: $(ls $O/sheets | wc -l) files"
-one() { # <arm> <k> <tag> <dir>: one clip per process
-  local arm=$1 k=$2 tag=$3 dir=$4 f t0; f=$(clip $k ${tag##*_s}); t0=$(date +%s)
-  grep -qs '^VB ' $dir/${arm}_$tag.log && return 0
-  [ -s $f ] || { say "no mp4 for k$k $tag"; return 1; }
-  nice -n 19 $V/bin/python $P/tt-project/t444/vb444.py $f ${arm}_$tag > $dir/${arm}_$tag.log 2>&1 < /dev/null
-  grep -qs '^VB ' $dir/${arm}_$tag.log && say "k$k $tag done in $(( $(date +%s) - t0 )) s" || say "k$k $tag FAILED: $(tail -1 $dir/${arm}_$tag.log | cut -c1-200)"
-}
-for pass in 1 2; do
-  for s in 0 1 2 3 4; do
-    for k in 0 $ARMS; do
-      while [ "$(jobs -rp | wc -l)" -ge "$PAR" ]; do wait -n; done
-      if [ $k = 0 ]; then one hifi2 0 t2v_fox_s$s $O/vb/k$first & else one lofi $k t2v_fox_s$s $O/vb/k$k & fi
-    done
+: > $O/vb/.list
+for s in 0 1 2 3 4; do
+  for k in 0 $ARMS; do
+    f=$(clip $k $s); [ -s $f ] || { say "no mp4 for k$k s$s"; continue; }
+    if [ $k = 0 ]; then echo "$f hifi2_t2v_fox_s$s - $O/vb/k$first/hifi2_t2v_fox_s$s.log"
+    else echo "$f lofi_t2v_fox_s$s - $O/vb/k$k/lofi_t2v_fox_s$s.log"; fi >> $O/vb/.list
   done
-  wait
+done
+for pass in 1 2; do  # the second pass retries the clips that failed
+  $P/tt-project/harness/bin/fasth3-score --list $O/vb/.list
 done
 for k in $ARMS; do
   [ $k = $first ] || cp $O/vb/k$first/hifi2_*.log $O/vb/k$k/ 2>/dev/null

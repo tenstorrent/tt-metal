@@ -1,27 +1,22 @@
 #!/bin/bash
 # t790 quality step (CPU only, niced; no device): for every clip the chain made (data/t790/out/<model>_f<frames>/
-# seed<k>.mp4), VBench with #707's env and model cache (tt-project/t444/vb444.py, one clip per process, 4 at a
-# time), contact sheets (8 frames of fasth3 over the same 8 of eros4, per length and seed), a full-size middle frame
+# seed<k>.mp4), VBench through harness/bin/fasth3-score (one clip after another),
+# contact sheets (8 frames of fasth3 over the same 8 of eros4, per length and seed), a full-size middle frame
 # side by side, audio levels, then sum790.py's table. Clips with a result are skipped: it can be rerun.
 set -o pipefail
 P=/home/smarton/fasth3/tt-metal; D=$P/tt-project/t790; R=/home/smarton/fasth3/data/t790; C=/home/smarton/fasth3/data/t707
-V=$C/vbench_env; O=$R/vb; Q=$R/sheets; PAR=${T790_PAR:-4}
-export VBENCH_CACHE_DIR=$C/vbench_cache TORCH_HOME=$C/vbench_cache/torch_hub HF_HOME=$C/vbench_cache/hf XDG_CACHE_HOME=$C/vbench_cache/xdg
-export CUDA_VISIBLE_DEVICES= OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 PYTHONDONTWRITEBYTECODE=1 TMPDIR=$R/tmp
+O=$R/vb; Q=$R/sheets; export TMPDIR=$R/tmp
+# blx04 serves users (user msg 1108): VBench goes through harness/bin/fasth3-score (4 places, CPUs 24-31); the
+# ffmpeg sheets run at nice 19 on CPUs 16-23
+taskset -cp 16-23 $$ > /dev/null; renice -n 19 $$ > /dev/null
 mkdir -p $O $Q $R/tmp; cd $R
 say() { echo "[post790 $(TZ=America/Los_Angeles date '+%H:%M:%S %Z')] $*"; }
-one() { # one <unit> <seed>
-  local tag=$1_s$2 f=$R/out/$1/seed$2.mp4
-  grep -qs '^VB ' $O/$tag.log && return 0
-  [ -s $f ] || return 0
-  nice -n 19 $V/bin/python $P/tt-project/t444/vb444.py $f $tag > $O/$tag.log 2>&1
-  grep -qs '^VB ' $O/$tag.log && say "$tag done" || say "$tag FAILED: $(tail -1 $O/$tag.log | cut -c1-200)"
-}
-for pass in 1 2; do
-  for s in 0 1 2 3 4; do for u in fasth3_f158 eros4_f158 fasth3_f243 eros4_f243 fasth3sol_f158 fasth3sol_f243; do
-    while [ "$(jobs -rp | wc -l)" -ge "$PAR" ]; do wait -n; done
-    one $u $s &
-  done; done; wait
+: > $O/.list
+for s in 0 1 2 3 4; do for u in fasth3_f158 eros4_f158 fasth3_f243 eros4_f243 fasth3sol_f158 fasth3sol_f243; do
+  [ -s $R/out/$u/seed$s.mp4 ] && echo "$R/out/$u/seed$s.mp4 ${u}_s$s - $O/${u}_s$s.log" >> $O/.list
+done; done
+for pass in 1 2; do  # the second pass retries the clips that failed
+  $P/tt-project/harness/bin/fasth3-score --list $O/.list
 done
 for fr in 158 243; do for s in 0 1 2 3 4; do
   a=$R/out/fasth3_f$fr/seed$s.mp4; b=$R/out/eros4_f$fr/seed$s.mp4; [ -s $a ] && [ -s $b ] || continue

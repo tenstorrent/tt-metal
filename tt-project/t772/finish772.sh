@@ -12,7 +12,7 @@ cd $P || exit 1
 mkdir -p $D/tmp
 export CUDA_VISIBLE_DEVICES= OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 PYTHONDONTWRITEBYTECODE=1 TMPDIR=$D/tmp
 arms=(lightx2v_f158.d2); ls $D/vb/lightx2v_f158.hf_*.log > /dev/null 2>&1 && arms+=(lightx2v_f158.hf)
-nice -n 19 $R7/vbench_env/bin/python $P/tt-project/t769/vbsum769.py $D/vb lightx2v_f158.dense "${arms[@]}" > $D/tmp/vbsum772.out 2>&1
+nice -n 19 $P/python_env/bin/python $P/tt-project/t769/vbsum769.py $D/vb lightx2v_f158.dense "${arms[@]}" > $D/tmp/vbsum772.out 2>&1
 echo "[finish772] vbsum769 exit $? (1 = some clip pairs missing; the ex2 pairs always are)"
 if [ -s $T/c6.results ] && ls $D/out/lightx2v_f243/d2/*.mp4 > /dev/null 2>&1; then
   timeout 420 nice -n 19 $P/python_env/bin/python3 $T/eval772.py --stills --only lightx2v_f243 > $D/eval_f243.md 2>&1

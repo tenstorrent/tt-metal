@@ -8,11 +8,12 @@
 #   then vbsum769.py data/t769/vb <base arm> <arm>... prints each arm against the base arm.
 set -o pipefail
 P=/home/smarton/fasth3/tt-metal; R=/home/smarton/fasth3/data/t769; R7=/home/smarton/fasth3/data/t707
-V=$R7/vbench_env; O=$R/vb; N=${T769_VB_THREADS:-2}
+O=$R/vb; N=2
 export VBENCH_CACHE_DIR=$R7/vbench_cache TORCH_HOME=$R7/vbench_cache/torch_hub HF_HOME=$R7/vbench_cache/hf XDG_CACHE_HOME=$R7/vbench_cache/xdg
 export CUDA_VISIBLE_DEVICES= OMP_NUM_THREADS=$N MKL_NUM_THREADS=$N T769_VB_THREADS=$N PYTHONDONTWRITEBYTECODE=1 TMPDIR=$R/tmp TZ=America/Los_Angeles
 [ $# -ge 1 ] && [ -s "$1" ] || { echo "usage: vb769.sh <list file> [rows file]"; exit 2; }
 mkdir -p $O $R/tmp; cd $R
 # one instance at a time: a second one would be a second scoring process of this task
 exec 9> $O/.lock; flock -n 9 || { echo "[vb769] another vb769.sh is scoring: add lines to its list instead"; exit 3; }
-nice -n 19 $V/bin/python $P/tt-project/t769/vb769.py "$1" $O ${2:+"$2"} 9>&-
+# through fasth3-score: it takes one of the 4 scoring places on blx04 (2 threads, nice 19, CPUs 24-31)
+$P/tt-project/harness/bin/fasth3-score --py $P/tt-project/t769/vb769.py "$1" $O ${2:+"$2"} 9>&-
