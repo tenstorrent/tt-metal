@@ -109,5 +109,7 @@ do not edit by hand. Times are America/Los_Angeles. Every job is one whole node,
 | 241402 | bh-glx-120-a07u08 | bh_wan_machines | device | 11-27 07:23:24 PST | 11-27 07:25:29 PST | FAILED rc=6 | t806: FF up zone profile with the math thread's commits, block init and start-up zoned (8 sum slots), 10 s, 10 s LoFi, 6 s |
 | 241474 | bh-glx-120-a06u08 | bh_wan_machines | device | 11-27 07:52:24 PST | 11-27 08:02:22 PST | COMPLETED rc=0 | t806: FF up zone profile with the math thread's commits, block init and start-up zoned (8 sum slots), 10 s, 10 s LoFi, 6 s |
 | 241525 | bh-glx-120-a06u08 | bh_wan_machines | device | 11-27 08:12:34 PST | 11-27 08:26:10 PST | FAILED rc=75 | t832 low-res first steps, 10Eros-Max 10 s Sol: default against k=2 at 896x512 in repeated blocks, 4 then 8 forwards |
-| 241550 | bh-glx-120-a06u08 | bh_wan_machines | device | 11-27 08:26:15 PST | - | RUNNING exit=0:0 | t832 low-res first steps, 10Eros-Max 10 s Sol: default against k=2 at 896x512 in repeated blocks, 4 then 8 forwards |
+| 241550 | bh-glx-120-a06u08 | bh_wan_machines | device | 11-27 08:26:15 PST | 11-27 08:45:14 PST | COMPLETED rc=0 | t832 low-res first steps, 10Eros-Max 10 s Sol: default against k=2 at 896x512 in repeated blocks, 4 then 8 forwards |
 | 241554 | bh-glx-120-a07u02 | bh_wan_machines | cpu | 11-27 08:32:05 PST | 11-27 08:34:59 PST | COMPLETED rc=0 | t819 scoring 6 clips |
+| 241567 | bh-glx-120-a07u02 | bh_wan_machines | cpu | 11-27 08:41:04 PST | - | RUNNING exit=0:0 | t790 scoring 14 clips |
+| 241570 | bh-glx-120-a07u02 | bh_wan_machines | cpu | never started | - | PENDING exit=0:0 | t769 scoring 19 clips |
