@@ -180,6 +180,26 @@ void bind_fabric_api(nb::module_& mod) {
 #pragma GCC diagnostic pop
 
     mod.def(
+        "GetFabricSettings",
+        []() {
+            const auto settings = tt::tt_metal::internal::get_default_context_fabric_settings();
+            nb::dict d;
+            d["fabric_config"] = nb::cast(settings.fabric_config);
+            d["reliability_mode"] = nb::cast(settings.reliability_mode);
+            d["fabric_manager_mode"] = nb::cast(settings.fabric_manager);
+            d["fabric_tensix_config"] = nb::cast(settings.fabric_tensix_config);
+            d["fabric_udm_mode"] = nb::cast(settings.fabric_udm_mode);
+            d["max_packet_payload_size_bytes"] = nb::cast(settings.max_packet_payload_size_bytes);
+            return d;
+        },
+        R"(
+            Read only: the fabric settings of the default context as set_fabric_config (or a close, or fabric enabled
+            for dispatch) left them, as a dict of fabric_config, reliability_mode, fabric_manager_mode,
+            fabric_tensix_config, fabric_udm_mode, max_packet_payload_size_bytes (None when not overridden). Does not
+            create the default context; every value is at its default when it does not exist.
+        )");
+
+    mod.def(
         "setup_fabric_connection",
         [](const tt::tt_metal::distributed::MeshDevice& mesh_device,
            const tt::tt_fabric::FabricNodeId& src_fabric_node_id,

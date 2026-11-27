@@ -838,6 +838,20 @@ std::vector<std::pair<std::string, std::string>> fabric_kernel_defines(
 
 }  // namespace
 
+FabricSettings get_default_context_fabric_settings() {
+    if (!tt::tt_metal::MetalContext::instance_exists()) {
+        return {};
+    }
+    const auto& context = tt::tt_metal::MetalContext::instance();
+    return FabricSettings{
+        .fabric_config = context.get_fabric_config(),
+        .reliability_mode = context.get_fabric_reliability_mode(),
+        .fabric_manager = context.get_fabric_manager(),
+        .fabric_tensix_config = context.get_fabric_tensix_config(),
+        .fabric_udm_mode = context.get_fabric_udm_mode(),
+        .max_packet_payload_size_bytes = context.get_fabric_router_config().max_packet_payload_size_bytes};
+}
+
 // Query the kernel defines required by the current fabric configuration.
 // Pure query — no PD mutation, no side effects. Call before kernel compilation.
 std::vector<std::pair<std::string, std::string>> get_fabric_kernel_defines(

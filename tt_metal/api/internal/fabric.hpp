@@ -9,6 +9,7 @@
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include <tt-umd/types/core_coordinates.hpp>
+#include <optional>
 #include <utility>
 #include <vector>
 #include <string>
@@ -31,6 +32,20 @@ namespace tt::tt_metal::internal {
 // These APIs separate compile-time concerns (kernel defines) from runtime concerns (semaphores +
 // RT args), enabling an eager-compile model where defines are queried before kernel build and
 // connections are set up after build without post_build hooks.
+
+// The fabric settings of the default context, as the last set_fabric_config (or a close, or fabric enabled for
+// dispatch) left them. Read only: when the default context does not exist it is not created, and every field is at
+// its default. For checks that nothing changed them, e.g. the precompile plugin after each dry-run body.
+struct FabricSettings {
+    tt::tt_fabric::FabricConfig fabric_config = tt::tt_fabric::FabricConfig::DISABLED;
+    tt::tt_fabric::FabricReliabilityMode reliability_mode =
+        tt::tt_fabric::FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE;
+    tt::tt_fabric::FabricManagerMode fabric_manager = tt::tt_fabric::FabricManagerMode::DEFAULT;
+    tt::tt_fabric::FabricTensixConfig fabric_tensix_config = tt::tt_fabric::FabricTensixConfig::DISABLED;
+    tt::tt_fabric::FabricUDMMode fabric_udm_mode = tt::tt_fabric::FabricUDMMode::DISABLED;
+    std::optional<size_t> max_packet_payload_size_bytes;  // FabricRouterConfig
+};
+FabricSettings get_default_context_fabric_settings();
 
 // Query the kernel defines required by the current fabric configuration and API type.
 // Pure query — no PD mutation, no side effects. Safe to call before kernel compilation.
