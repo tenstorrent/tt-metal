@@ -120,22 +120,29 @@ class Pack:
     def touch(self) -> None:
         self.dirty = True
 
-    def words(self) -> torch.Tensor:
-        """The tensor as the host would write it now: [pages, page_words] int64."""
-        out = torch.zeros(self.pages, self.page_words, dtype=torch.int64)
+    def image(self) -> list:
+        """The tensor as the host would write it now: ``pages`` lists of ``page_words`` ints below 2**32 (plain
+        lists: a tensor filled word by word costs more than the write)."""
+        blank = [0] * self.page_words
+        out = [blank] * self.pages
         for slot, fn in self.content.items():
             w = fn()
             if w is not None:
-                w = torch.as_tensor(w, dtype=torch.int64).flatten()
-                out[_DRAM_BANKS * slot, : len(w)] = w & 0xFFFFFFFF
+                w = [int(v) & 0xFFFFFFFF for v in (w.flatten().tolist() if hasattr(w, "flatten") else w)]
+                out[_DRAM_BANKS * slot] = w + [0] * (self.page_words - len(w))
         return out
+
+    def words(self) -> torch.Tensor:
+        """``image`` as [pages, page_words] int64."""
+        return torch.tensor(self.image(), dtype=torch.int64)
 
     def flush(self) -> bool:
         """ONE host write of every slot to every chip, if a slot was touched. True: written."""
         if not self.dirty:
             return False
-        w = self.words()
-        host = torch.where(w >= 1 << 31, w - (1 << 32), w).to(torch.int32).reshape(1, 1, self.pages, self.page_words)
+        import numpy as np
+
+        host = torch.from_numpy(np.array(self.image(), dtype=np.uint32).view(np.int32)).reshape(1, 1, self.pages, self.page_words)
         if self._mapper is None:
             self._mapper = ttnn.ReplicateTensorToMesh(self.mesh)
         ttnn.copy_host_to_device_tensor(
@@ -171,12 +178,18 @@ def write_ids(tensor, ids, forced=False, vocab=None):
     """ids: up to 8 ints (None: leave the word 0). forced: mark every given id as a forced one. vocab: the table's
     size: every id is asserted inside it before the write (EndsIn.write_ids passes it: the kernel's clamp of an id
     outside the table is then reached only by a corrupted tensor)."""
-    words = id_words(ids, forced, vocab).reshape(1, ID_WORDS)
     if isinstance(tensor, PageView):  # (a slot of a Pack: the pack's next flush writes it, with the pass's other pages)
-        held = words.flatten().clone()
+        held = [0] * ID_WORDS
+        for r, v in enumerate(ids):
+            if v is not None:
+                assert 0 <= int(v) < FORCED and (
+                    vocab is None or int(v) < vocab
+                ), f"row {r}: token id {v} outside the vocabulary of {vocab}"
+                held[r] = int(v) | (FORCED if forced else 0)
         tensor.pack.content[tensor.slot] = lambda: held
         tensor.pack.touch()
         return
+    words = id_words(ids, forced, vocab).reshape(1, ID_WORDS)
     words = torch.where(words >= 1 << 31, words - (1 << 32), words).to(torch.int32)
     ttnn.copy_host_to_device_tensor(ttnn.from_torch(words, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT), tensor)
 
@@ -553,11 +566,12 @@ class StepInputs:
         self.steps = [1] * self.rows
         self.passes = 0
 
-    def _page_now(self) -> torch.Tensor:
-        """The page as the chips hold it (the host's count of it): ``held`` positions, the increments, the passes."""
-        words = torch.zeros(PAGE_WORDS, dtype=torch.int64)
+    def _page_now(self) -> list:
+        """The page as the chips hold it (the host's count of it): ``held`` positions, the increments, the passes
+        (page_words' layout, as a list of ints)."""
+        words = [0] * PAGE_WORDS
         if self.rows != ROWS:
-            words[:16] = IDLE
+            words[:16] = [IDLE] * 16
         for r, p in enumerate(self.held):
             words[r] = int(p) & 0xFFFFFFFF
         for r, v in enumerate(self.steps):
