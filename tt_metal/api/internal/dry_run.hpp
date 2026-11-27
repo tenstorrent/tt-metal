@@ -4,6 +4,10 @@
 
 #pragma once
 
+#include <cstddef>
+#include <map>
+#include <string>
+
 namespace tt::tt_metal {
 struct ProgramSpec;
 namespace distributed {
@@ -17,7 +21,10 @@ namespace tt::tt_metal::internal::dry_run {
 // Internal, unstable API - read the stability/usage conditions in tt_metal/api/internal/README.md
 // before depending on anything here.
 //
-// What Metal offers the ttnn op adapter around a dry run (tt-metalium/experimental/dry_run.hpp).
+// What Metal offers the ttnn op adapter and the up-front precompile plugin (tests/plugins/precompile.py) around a dry
+// run (tt-metalium/experimental/dry_run.hpp).
+
+// ---- for the ttnn op adapter ----
 
 // Whether work for this device is not sent to it: a dry run is on, or the device was opened without chip access.
 bool active(const distributed::MeshDevice& mesh_device);
@@ -39,5 +46,38 @@ bool active(const distributed::MeshDevice& mesh_device);
 // Beyond the lowering it does validate the kernels' placement and makes the per-kernel checks of preparing a build.
 void queue_kernel_builds(
     distributed::MeshDevice& mesh_device, const distributed::MeshCoordinateRange& devices, const ProgramSpec& spec);
+
+// ---- for the precompile plugin ----
+
+// Mark the stretch of a process in which dry runs happen, device opens and closes between them included. It does not
+// choose how devices are opened (request_chip_access does). A fabric mesh opened in a dry pass without a router launch
+// (FabricManagerMode::ENABLED) queues the routers' kernel builds, so the first open that launches the routers finds
+// them built.
+void set_pass(bool in_dry_pass);
+bool in_pass();
+
+// While held, queued kernel builds are recorded but not started; releasing the hold, or finishing the queue, starts
+// them. The plugin holds the queue through its dry pass and builds it between the passes.
+void hold_queued_builds(bool hold);
+
+// How many kernels queued builds have built in this process so far. Does not wait for any.
+size_t queued_builds_built();
+
+// Devices without chip access. Such a device builds all its host state (allocator, dispatch core layout, build
+// environment, kernels to compile) but does not reset, load or launch anything on the chip, and closing it sends
+// nothing either. Its Metal context holds that as ChipAccess::None; the full contract is in
+// tt_metal/impl/context/chip_access.hpp. Work for such a device is never sent, as in a dry run, and any chip read or
+// write that is still attempted throws in the cluster, which counts them: blocked_chip_accesses() is the count of the
+// default context's cluster.
+//
+// request_chip_access(false) asks for such devices from the next initialization of the default Metal context on,
+// request_chip_access(true) for normal ones again. It is a request: a context that is initialized keeps what it has,
+// and an open that needs the chip (watcher, profiler, dprint, a fabric router launch, a mock or emulated cluster) is a
+// normal open whatever was asked: chip_access_fallbacks() counts those opens of the default context by reason, and
+// Metal logs a warning for each reason once. Asking for normal devices while devices without chip access are open is
+// fatal.
+void request_chip_access(bool live);
+std::map<std::string, size_t> chip_access_fallbacks();
+size_t blocked_chip_accesses();
 
 }  // namespace tt::tt_metal::internal::dry_run

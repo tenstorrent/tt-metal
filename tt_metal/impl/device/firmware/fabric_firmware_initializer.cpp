@@ -14,7 +14,6 @@
 #include <enchantum/enchantum.hpp>
 #include <tt_stl/assert.hpp>
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/experimental/dry_run.hpp>
 #include <llrt/tt_cluster.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include "device/device_impl.hpp"
@@ -369,7 +368,7 @@ void FabricFirmwareInitializer::init(
         build_fabric_programs(/*parallel=*/false);
     } else {
         // The fabric manager launched the routers; build them again, uncompiled, for their channel layouts.
-        if (experimental::dry_run::in_pass()) {
+        if (internal::dry_run::in_pass()) {
             // A dry pass opens its meshes this way to skip the router launch (tests/plugins/precompile.py). Queue the
             // routers' kernel builds, so the first open that launches them finds them built.
             queue_router_builds_ = true;

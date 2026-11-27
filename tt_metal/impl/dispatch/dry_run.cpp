@@ -24,7 +24,6 @@ namespace tt::tt_metal::experimental::dry_run {
 namespace {
 // Process-wide, so work started from any thread sees it.
 std::atomic<int> depth{0};
-std::atomic<bool> pass{false};
 }  // namespace
 
 void begin() { depth.fetch_add(1, std::memory_order_acq_rel); }
@@ -46,11 +45,22 @@ Suspended::~Suspended() { depth.fetch_add(depth_, std::memory_order_acq_rel); }
 
 size_t finish_queued_builds(bool drop_queued) { return wait_for_ahead_builds(drop_queued); }
 
-size_t queued_builds_built() { return ahead_builds_built(); }
+}  // namespace tt::tt_metal::experimental::dry_run
+
+namespace tt::tt_metal::internal::dry_run {
+
+namespace {
+std::atomic<bool> pass{false};
+}  // namespace
+
+bool active(const distributed::MeshDevice& mesh_device) { return experimental::dry_run::active(&mesh_device); }
+
+void set_pass(bool in_dry_pass) { pass.store(in_dry_pass, std::memory_order_release); }
+bool in_pass() { return pass.load(std::memory_order_acquire); }
 
 void hold_queued_builds(bool hold) { hold_ahead_builds(hold); }
 
-void set_pass(bool in_dry_pass) { pass.store(in_dry_pass, std::memory_order_release); }
+size_t queued_builds_built() { return ahead_builds_built(); }
 
 void request_chip_access(bool live) {
     MetalContext::request_default_chip_access(live ? ChipAccess::Live : ChipAccess::None);
@@ -65,13 +75,5 @@ size_t blocked_chip_accesses() {
     // Python opens its devices on the default context; asking must not create it.
     return MetalContext::instance_exists() ? MetalContext::instance().get_cluster().blocked_chip_io() : 0;
 }
-
-bool in_pass() { return pass.load(std::memory_order_acquire); }
-
-}  // namespace tt::tt_metal::experimental::dry_run
-
-namespace tt::tt_metal::internal::dry_run {
-
-bool active(const distributed::MeshDevice& mesh_device) { return experimental::dry_run::active(&mesh_device); }
 
 }  // namespace tt::tt_metal::internal::dry_run

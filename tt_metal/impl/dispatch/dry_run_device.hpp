@@ -5,6 +5,7 @@
 #pragma once
 
 #include <tt-metalium/experimental/dry_run.hpp>
+#include <internal/dry_run.hpp>
 
 namespace tt::tt_metal {
 class IDevice;
@@ -18,5 +19,18 @@ namespace tt::tt_metal::experimental::dry_run {
 bool active(const MetalContext& context);
 bool active(const IDevice* device);
 bool active(const distributed::MeshDevice* mesh_device);
+
+// No dry run for the lifetime of the object. Opening and closing a device must reach it also when a test does so
+// inside its body: the device's own programs are built and launched for real.
+class Suspended {
+public:
+    Suspended();
+    ~Suspended();
+    Suspended(const Suspended&) = delete;
+    Suspended& operator=(const Suspended&) = delete;
+
+private:
+    int depth_;
+};
 
 }  // namespace tt::tt_metal::experimental::dry_run
