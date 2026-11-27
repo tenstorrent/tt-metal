@@ -67,7 +67,44 @@ beta7 has seeds 0-1 only, so no VBench there: PSNR, PCC, audio cosine and stills
 
 ## Jobs
 
-- blx04 broker job 803: `v1` line, try 1 (submitted 04:16 PST 11-27). Later ids: `chain807.results`.
+- blx04 broker jobs (all exit 0 so far): 803 and 805 (`v1` line, ended 04:30 and 04:40 PST 11-27), 807 (`hit`,
+  ended 04:48 PST), 809 (`p10`, submitted 04:52 PST). Later ids: `chain807.results`.
+
+## Results so far (05:05 PST 11-27; v1.0, 6 s, seeds 0-4; full tables `eval-v1.md`)
+
+- Share kept (`fit.json`): tau 1.13 keeps 21.1%, tau 1.28 keeps 18.5% (theory said 13% and 10%), so both card arms
+  are 8 points off and the `hit` line ran `c@1.68` (13.0% kept) and `c@1.97` (10.0% kept).
+- Every Sol arm misses the gate on v1.0 (PSNR 15.5-21.0 dB, audio cosine mean 0.68-0.81). 8 forwards: card13 21.0 dB,
+  card10 20.6, c@1.68 19.5, c@1.97 18.8, d1 17.6, wf10 15.5. Sparse step 1.36x (d1) to 1.50x (c@1.97) of dense;
+  whole 6 s clip 9.85 s dense, 7.66-7.92 s sparse at 8 forwards; 5.83 s dense, 4.26-4.62 s sparse at 4 forwards.
+  No arm reaches the 1.55x a step of msg #999. 10 s row arms (best PSNR, none passes): card13 and card10.
+- Stills (sheets under `out/v1/stills/`, made 04:53 PST; viewed: all six 8-forward sheets, the 4-forward card13
+  sheet and card13's seed-0 still; the other five 4-forward sheets not viewed yet): no arm shows blur, blocks or
+  broken shapes. card13 and card10 keep dense's layout in every seed (small changes in pose and breath steam);
+  c@1.68 and c@1.97 drift a little more (fox moved in seeds 1 and 3); d1 drifts more (fox smaller or moved in seeds
+  1-3); wf10 is a different take of the scene in every seed (other trees and pose, seed 4 face darker). So the low
+  PSNR is mostly a different but clean clip, not a damaged one; VBench decides the rest.
+- Audio differs from dense in every arm (cosine mean 0.72-0.79 at 8 forwards, minimum 0.51-0.71). Nothing in this
+  task says whether it is worse or only different: VBench has no audio score and nobody has listened.
+- Sulphur's answer (note 0484ba9786aed1f2, coordinator update 04:32 PST): the motion clause is prompt text only;
+  sharpening is an ffmpeg filter in the streamed mp4 encode, after decode; it serves
+  `/mnt/sulphur/models/v1/v1t.safetensors` on OM-F3-GBH01/02 (not our boxes: never touch them), not checked
+  byte-identical to any blx04 copy, and advises TenStrip's public file for the A/B. Rule for the report: name the
+  weights file of each row; beta7 rows are `10Eros_Max_h3_8stepTURBO_beta7_fix1.safetensors`, 'identity with the
+  served file unverified'.
+
+## Report (`report.md`, `mkresult807.py`)
+
+`report.md` is the report for result.json `message` with the fixed parts written (arms, both v1.0 6 s tables,
+reconcile, sources, card table, weights, files) and `{{marks}}` for what is still open: `ANSWER` (first paragraph:
+which setting is quality-safe, what it saves, the gap to NVIDIA's 3.7 s on the 10 s clip), `vb8.<arm>` and
+`vb4.<arm>` (VBench against dense, from `vbench-v1.md`), `v8.<arm>` and `v4.<arm>` (verdict), arms `d1 card13 card10
+c168 c197 wf10`, `V10S` (the paired 10 s row from `eval-final.md`, 'with #794's fix'), `BETA7` (two beta7 tables,
+seeds 0-1, d1 rows marked pre-fix, weights line), `STILLS`, `JOBS`, `FOLLOWUPS` (top-k mode and per-step tau list,
+only if an arm is quality-safe or clean in stills: the stills are clean, so both are proposed). At the final wake:
+write the fill values and the other result fields as two JSON files in the run folder, then
+`python3 -I tt-project/t807/mkresult807.py <fill.json> <fields.json> $TTP_RUN_DIR/result.json` (it refuses while a
+mark is left).
 
 ## Wake probe
 
