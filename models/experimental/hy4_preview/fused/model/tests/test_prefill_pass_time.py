@@ -352,3 +352,41 @@ def test_two_stacks(mesh_device):
         first.close()
         if shared is not None:
             shared.close()
+
+
+@galaxy
+@pytest.mark.timeout(0)
+def test_sliced_stage_times(mesh_device):
+    """HY4_SHARED_STAGE_TIMES=1 HY4_PDM_SHARED=1,2: the sliced MoE's own stage times (tt/hy4/shared_experts.py: a
+    wait behind every stage, eager) for a chunk full of tokens and for chunks that hold HY4_TTFT_NEW tokens, behind
+    8,192: which stages follow the tokens. The stack untraced; lines HY4_TTFT .. SLICED."""
+    if is_mock() or not SHARED or not os.environ.get("HY4_SHARED_STAGE_TIMES"):
+        pytest.skip("HY4_SHARED_STAGE_TIMES=1 HY4_PDM_SHARED=<layers> on the board")
+    from models.experimental.hy4_preview.fused.moe.shared import SharedLayers
+
+    mesh, n = mesh_device, TD.LAYERS
+    ids3000 = [int(t) for t in TD.golden_of(3000)["input_ids"]]
+    ids = (ids3000 * 8)[: 3 * pb.CHUNK]
+    shared = SharedLayers(mesh, SHARED)
+    shared.register()
+    bridge = pb.PrefillBridge(mesh, num_layers=n, num_users=1, max_seq_len=16384, layout=LAYOUT)
+    try:
+        bridge.build()
+        sliced = [blk.ffn.hy4_sliced for blk in bridge.runtime.model.layers if getattr(getattr(blk, "ffn", None), "hy4_sliced", None)]
+        assert sliced, "no sliced layer in the stack"
+        for new in [pb.CHUNK] + [v for v in NEW if v < pb.CHUNK]:
+            best = None
+            for _ in range(REPS):
+                bridge.prefill(ids[: 2 * pb.CHUNK + new])  # (two full chunks, then a chunk of ``new`` tokens)
+                stages = [dict(m.last_stage_ms) for m in sliced]  # (the LAST chunk's)
+                total = sum(sum(st.values()) for st in stages)
+                if best is None or total < best[0]:
+                    best = (total, stages)
+            for layer, st in zip(SHARED, best[1]):
+                logger.info(
+                    f"HY4_TTFT SLICED [{n} layers, shared {SHARED}] a chunk of {new} tokens behind {2 * pb.CHUNK}, layer "
+                    f"{layer}: {sum(st.values()):.2f} ms eager in all: {st}"
+                )
+    finally:
+        bridge.close()
+        shared.close()
