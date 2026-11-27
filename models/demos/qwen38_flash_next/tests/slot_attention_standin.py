@@ -83,6 +83,7 @@ class TorchTT:
     def __init__(self):
         self.ops = 0
         self.counts = {}
+        self.cache_writes = []  # paged_update_cache calls: (users, share_cache)
         self.experimental = SimpleNamespace(
             paged_update_cache=self.paged_update_cache, topk_large_indices=self.topk_large_indices
         )
@@ -237,13 +238,20 @@ class TorchTT:
         return Dist(whole[None].expand(COLS, *whole.shape).clone())
 
     # ---- caches and selection
-    def paged_update_cache(self, cache, row, update_idxs_tensor):
-        """Chip c writes row [1, 1, 1, D] to cache row update_idxs[c] (-1: skips)."""
+    def paged_update_cache(self, cache, row, update_idxs_tensor, share_cache=None):
+        """Chip c writes row [1, B, 1, D] (B users) to its cache [1, 1, rows, D]: user b's row to cache row
+        update_idxs[b] (-1: skips), in user order. B > 1 needs share_cache (the cache has one batch)."""
         self._op("paged_update_cache", row, update_idxs_tensor)
+        users = row.shape[1]
+        assert row.shape == (1, users, 1, cache.shape[-1]), f"cache row input {row.shape}"
+        assert update_idxs_tensor.data[0].numel() == users, f"{users} users, update_idxs {update_idxs_tensor.shape}"
+        assert users == 1 or share_cache, f"{users} users into a one-batch cache without share_cache"
+        self.cache_writes.append((users, bool(share_cache)))
         for c in range(COLS):
-            index = int(update_idxs_tensor.data[c].flatten()[0])
-            if index != -1:
-                cache.data[c, 0, 0, index] = row.data[c, 0, 0, 0]
+            for b in range(users):
+                index = int(update_idxs_tensor.data[c].flatten()[b])
+                if index != -1:
+                    cache.data[c, 0, 0, index] = row.data[c, 0, b, 0]
 
     def topk_large_indices(self, x, k):
         """The k largest of each row (ties: the lower index first); SENTINEL where fewer than k are finite."""
@@ -360,7 +368,7 @@ def make_attention(seed=0, kv_write_transposed=True):
     idx.q_norm = _replicated(1.0 + _ints(1, 1, 1, HDI, seed=seed + 7) / 8)
     idx.k_norm = _replicated(1.0 + _ints(1, 1, 1, HDI, seed=seed + 8) / 8)
     idx._rope_offset = 0
-    idx._row_shard = lambda: "row_shard"
+    idx._row_shard = lambda cores=1: f"row_shard x{cores}"
 
     def project(x):
         qk = linear(x, w["i"]).data  # [COLS, 1, 1, T, (NHI + 1) * HDI]

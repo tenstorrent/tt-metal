@@ -215,11 +215,14 @@ class VerifyAttentionRows:
     of input 0 (uint32 per chip, SKIP when the chip's user takes no input: update_padded_kv_cache writes all n rows from
     there or none); qsa: QSADecodeInputs whose q_cos / q_sin / store_cos / store_sin [1, 1, n, rope_dim], query / hold
     [1, 1, n, 1], dense / mask / inv TILE and tail ROW_MAJOR [1, 1, n, width] hold n rows (width: the widest input's
-    block columns); keeps / store_indices: the n inputs' keep [1, 1, 1, 1] and store_index tensors as they are."""
+    block columns); keeps / store_indices: the n inputs' keep [1, 1, 1, 1] and store_index tensors as they are;
+    store_rows: the n store indices as one int32 ROW_MAJOR [n] (one page: paged_update_cache's update_idxs for the
+    n block rows in one write, SlotQSAIndexer._store_blocks), None at n = 1 (the decode's write)."""
 
-    def __init__(self, n, cos, sin, kv_rows, qsa, keeps, store_indices):
+    def __init__(self, n, cos, sin, kv_rows, qsa, keeps, store_indices, store_rows=None):
         self.n, self.cos, self.sin, self.kv_rows = n, cos, sin, kv_rows
         self.qsa, self.keeps, self.store_indices = qsa, keeps, store_indices
+        self.store_rows = store_rows
 
 
 # The decode inputs a verify pass's attention takes as n rows, and the dim they stack on.
@@ -253,6 +256,7 @@ def verify_attention_rows(steps, owned, max_seq_len):
     qsa = QSADecodeInputs(max(q.width for q in qsas))
     for name in VERIFY_ROW_FIELDS:
         qsa.tensors[name] = stacked([getattr(q, name) for q in qsas], dim=2)
+    store_indices = [q.store_index for q in qsas]
     return VerifyAttentionRows(
         n,
         stacked([step.cos for step in steps], dim=1),
@@ -260,8 +264,28 @@ def verify_attention_rows(steps, owned, max_seq_len):
         first.rows,
         qsa,
         [q.keep for q in qsas],
-        [q.store_index for q in qsas],
+        store_indices,
+        store_rows=None if n == 1 else verify_store_rows(store_indices, owned),
     )
+
+
+def verify_store_rows(store_indices, owned):
+    """The n inputs' store indices (int32 ROW_MAJOR [1, 1, 1, 1] each, -1: no block completes) -> int32 ROW_MAJOR [n]
+    in input order: paged_update_cache reads its update_idxs as one page, so the [1, 1, n, 1] stack (one page per row;
+    a last-dim concat of 4-byte rows is refused as unaligned) is reshaped to one row. New tensors go into owned."""
+    n = len(store_indices)
+    stack = ttnn.concat(store_indices, dim=2)  # [1, 1, n, 1]
+    owned.append(stack)
+    rows = ttnn.reshape(stack, (n,))
+    if not _shares_buffer(rows, stack):  # a page-size change is a copy on the device
+        owned.append(rows)
+    return rows
+
+
+def _shares_buffer(a, b):
+    """Whether a is a view of b's buffer (freed with b); a tensor without buffer addresses (the host stand-in) is."""
+    address = getattr(a, "buffer_address", None)
+    return address is None or address() == b.buffer_address()
 
 
 class SlotQSAIndexer(Qwen38QSAIndexer):
@@ -790,7 +814,7 @@ class SlotQSAIndexer(Qwen38QSAIndexer):
             sums.append(s)
         ttnn.deallocate(k_taken)
         after = sums[1] if n == 1 else ttnn.concat(sums[1:], dim=2)  # [1, 1, n, D]: the sum after each input
-        self._store_blocks(after, qsa.store_cos, qsa.store_sin, rows.store_indices)
+        self._store_blocks(after, qsa.store_cos, qsa.store_sin, rows.store_indices, rows.store_rows)
         if after is not sums[1]:
             ttnn.deallocate(after)
         row_slot_write(ttnn, sums[1:], self._acc, self._acc_ahead)
@@ -848,12 +872,13 @@ class SlotQSAIndexer(Qwen38QSAIndexer):
         ttnn.deallocate(out_t)
         return out
 
-    def _store_blocks(self, sums, cos, sin, indices):
+    def _store_blocks(self, sums, cos, sin, indices, rows=None):
         """Pooled keys of the blocks the running sums complete (sum / ratio, k_layernorm, RoPE at the block start) into
         the block cache: sums fp32 [1, 1, n, head_dim] (the sum after each of n tokens), cos / sin [1, 1, n, rope_dim]
         at each one's block start, indices: n int32 [1, 1, 1, 1] block rows (-1: the block does not complete there, or
-        the chip does not take that token: skip). Row-wise up to the cache writes, then one paged_update_cache per row
-        (a decode: one)."""
+        the chip does not take that token: skip). Row-wise up to the cache writes. rows (a verify pass, n > 1: the same
+        indices as one int32 [n], VerifyAttentionRows.store_rows): all n rows in one paged_update_cache, each row a
+        "user" of the shared cache (share_cache); else one paged_update_cache per row (a decode: one)."""
         c = self.cfg
         pooled = ttnn.typecast(ttnn.multiply(sums, 1.0 / c.compress_ratio), ttnn.bfloat16)
         normed = self._norm(pooled, self.k_norm)
@@ -862,6 +887,9 @@ class SlotQSAIndexer(Qwen38QSAIndexer):
         ttnn.deallocate(normed)
         n = block.shape[-2]
         assert len(indices) == n, f"{len(indices)} block indices for {n} sums"
+        if rows is not None and n > 1:
+            self._store_block_rows(block, rows)
+            return
         for t, store_index in enumerate(indices):
             one = block if n == 1 else ttnn.slice(block, (0, 0, t, 0), (1, 1, t + 1, c.head_dim))
             row = ttnn.to_memory_config(one, self._row_shard())
@@ -872,11 +900,31 @@ class SlotQSAIndexer(Qwen38QSAIndexer):
             ttnn.deallocate(row)
         ttnn.deallocate(block)
 
-    def _row_shard(self):
-        """One block key [1, 1, 1, head_dim] as paged_update_cache wants it: height-sharded on one core."""
+    def _store_block_rows(self, block, rows):
+        """The n block keys block bf16 [1, 1, n, head_dim] (consumed) into the block cache at rows (int32 [n], -1: skip)
+        in one paged_update_cache: row t is user t of a shared cache (share_cache: the users' rows go into the one
+        cache, the kernel's cores take them one after the other, each reading the cache tile after the previous one
+        wrote it, so two rows in one 32-row tile keep both). The same rows land as with one write per row: the op
+        copies each user's row into its cache row unchanged (the decode's write), and the transpose only moves rows.
+        A pass of n <= compress_ratio inputs closes at most one block per chip; the others skip."""
+        n = block.shape[-2]
+        users = ttnn.transpose(block, 1, 2)  # [1, n, 1, D]: one row per user, as paged_update_cache takes them
+        ttnn.deallocate(block)
+        sharded = ttnn.to_memory_config(users, self._row_shard(n))  # one row (a 32-row tile) per core
+        ttnn.deallocate(users)
+        ttnn.experimental.paged_update_cache(self._block_cache, sharded, update_idxs_tensor=rows, share_cache=True)
+        ttnn.deallocate(sharded)
+
+    def _row_shard(self, cores=1):
+        """Block keys [1, cores, 1, head_dim] as paged_update_cache wants them: height-sharded, one key (a tile row) per
+        core; one core is (0, 0) (the decode's write)."""
+        if cores == 1:
+            grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))})
+        else:
+            grid = ttnn.num_cores_to_corerangeset(cores, self.mesh.compute_with_storage_grid_size(), row_wise=True)
         return ttnn.create_sharded_memory_config(
             shape=(ttnn.TILE_SIZE, self.cfg.head_dim),
-            core_grid=ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))}),
+            core_grid=grid,
             strategy=ttnn.ShardStrategy.HEIGHT,
             orientation=ttnn.ShardOrientation.ROW_MAJOR,
             use_height_and_width_as_shard_shape=True,

@@ -199,18 +199,59 @@ def _ops(monkeypatch, path, n):
 def test_op_count_per_extra_input(monkeypatch):
     """The ops of the real code per attention layer (the stand-in methods' own ops, projections, head split / concat,
     RoPE and cache ops inside, count once each), dense regime: per extra input the per-input path repeats its whole
-    chain, the rows path adds the block sum's slice + multiply + add and the block store's slice + reshard + write."""
+    chain, the rows path adds only the block sum's slice + multiply + add (the block store writes every row in one
+    transpose + reshard + write, _store_block_rows)."""
     sizes = (2, 3, 5)  # from 2 inputs: n = 1 slices whole tensors, which the device returns as they are
     per_input = [_ops(monkeypatch, "per_input", n) for n in sizes]
     rows = [_ops(monkeypatch, "rows", n) for n in sizes]
     print(f"ops per attention layer at n = {sizes}: per input {per_input}, rows {rows}")
     per_input_delta, rows_delta = per_input[1] - per_input[0], rows[1] - rows[0]
     assert per_input[2] - per_input[0] == 3 * per_input_delta
-    assert rows_delta == 6, rows
+    assert rows_delta == 3, rows
     # n = 5 = k + 1 fills every ahead slot: the slot write needs no slice of the slots past the pass (its values still
     # go in with one dim-0 concat, as at every n > 2).
     assert rows[2] - rows[0] == 3 * rows_delta - 1, rows
     assert per_input_delta > 5 * rows_delta, (per_input, rows)
+
+
+@pytest.mark.parametrize("k", [1, 3, 4])
+def test_block_store_one_write_per_pass(k, monkeypatch):
+    """The block store of a pass is one paged_update_cache of its n rows (share_cache, one user per row), whichever
+    inputs close a block (none, one, or two at n = 5 > compress_ratio), at the per-chip indices of verify_store_rows;
+    a decode (n = 1) keeps its own write of one row. The rows and caches equal the per-input path's (bitwise)."""
+    tt, ref, new, selection = _pair(monkeypatch, k, seed=20 + k)
+    n = k + 1
+    position = torch.tensor([3, 47, 8, 46])  # chip 0 closes block 0 at input 0; chip 1 at 47 (and 51 when n = 5)
+    takes = torch.ones(COLS, n, dtype=torch.bool)
+    takes[2] = False  # a held user: every row skips
+    takes[3, 1:] = False  # one real input, closing nothing
+    took = takes[:, 0]
+    kept = torch.ones(COLS, dtype=torch.long)
+    steps = _steps(ref.indexer, position, takes, SPARSE_WIDTH)
+    owned = []
+    rows = verify_attention_rows(steps, owned, MAX_SEQ)
+    assert rows.store_rows.shape == (n,)
+    want_rows = torch.stack([s.qsa.store_index.data.flatten() for s in steps], dim=1)  # [COLS, n]
+    assert torch.equal(rows.store_rows.data, want_rows)
+    assert int(want_rows[0, 0]) == 0 and int(want_rows[1, 0]) == 11 and bool((want_rows[2] == -1).all())
+    x = _x_rows(n, seed=31)
+    tt.cache_writes.clear()
+    got = new.forward_verify_slots(x, rows).data
+    assert tt.cache_writes == [(n, True)], tt.cache_writes
+    tt.cache_writes.clear()
+    want = _per_input_pass(tt, ref, x, steps, kept, took)
+    assert tt.cache_writes == [(1, False)] * n
+    assert torch.equal(got, want)
+    assert torch.equal(ref.indexer._block_cache.data, new.indexer._block_cache.data)
+    if n > RATIO:
+        assert new.indexer._block_cache.data[1, 0, 0, 12].abs().sum() > 0, "the second block chip 1 closes (at 51)"
+
+
+def test_one_input_has_no_store_rows(monkeypatch):
+    tt, ref, new, selection = _pair(monkeypatch, 1, seed=2)
+    step = st.decode_step(ref.indexer, torch.tensor([3, 4, 7, 0]), torch.ones(COLS, dtype=torch.bool), DENSE_WIDTH)
+    owned = []
+    assert verify_attention_rows([step], owned, MAX_SEQ).store_rows is None and owned == []
 
 
 # --------------------------------------------- wiring
