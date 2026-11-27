@@ -176,13 +176,15 @@ struct LnCenterScale : TernaryOp<LnCenterScale, Dst::D0, Dst::D1, Dst::D3, Dst::
         MATH((_llk_math_eltwise_unary_sfpu_params_(ln_center_scale_body, to_u32(Dst::D0) + off, VectorMode::RC)));
     }
 };
-// In-tile row collapse (column 0 = sum over the 32 columns), exact fp32 SFPU — the reduce helper's
-// AccumulateViaAdd finalize as a chain element.
+// In-tile row collapse (column 0 = sum over the 32 columns) — the reduce helper's AccumulateViaAdd finalize as a
+// chain element. The SFPU sums in fp32 registers; the DEST format follows the build (fp32 DEST: Float32, exact;
+// 16-bit DEST: Float16_b, the fp32 sum rounded once to the DEST width — no worse than the FPU reduce it replaces).
+constexpr DataFormat sfpu_row_sum_fmt = DST_ACCUM_MODE ? DataFormat::Float32 : DataFormat::Float16_b;
 template <Dst Slot>
 struct SfpuRowSum : UnaryOp<SfpuRowSum<Slot>, Slot> {
-    static ALWI void init() { sfpu_reduce_init<PoolType::SUM, DataFormat::Float32>(); }
+    static ALWI void init() { sfpu_reduce_init<PoolType::SUM, sfpu_row_sum_fmt>(); }
     static ALWI void exec_impl(uint32_t off) {
-        sfpu_reduce<PoolType::SUM, DataFormat::Float32, ReduceDim::REDUCE_ROW>(to_u32(Slot) + off);
+        sfpu_reduce<PoolType::SUM, sfpu_row_sum_fmt, ReduceDim::REDUCE_ROW>(to_u32(Slot) + off);
     }
 };
 // In-DEST transpose of one slot (exact for fp32 DEST: no srcA round trip). Raw compute API, the base op's
@@ -200,11 +202,13 @@ struct MulScalarElem : UnaryOp<MulScalarElem<Slot>, Slot> {
     static ALWI void init() { binop_with_scalar_tile_init(); }
     ALWI void exec(uint32_t /*i*/, uint32_t off) const { mul_unary_tile(to_u32(Slot) + off, bits); }
 };
-// LN local stats over a one-tile-column block take the chain paths above (exact SFPU row sums need fp32 DEST).
+// LN local stats over a one-tile-column block take the chain paths above, in both DEST widths (Refinement 4: fp32
+// DEST; reiterate Refinement 2: 16-bit DEST, SfpuRowSum on Float16_b DEST — one row sum for m instead of two FPU
+// reduces, T in one chain instead of a cb_ln_sq round trip + AccumulateViaAdd).
 // Compile-time gate: member cw = min(cw_nom, Wlt - m cw_nom), so every member has cw == 1 iff cw_nom == 1. Gating on
 // the compile-time fact (not a runtime cw == 1 branch) keeps the fast path out of builds that cannot use it — with
 // both paths compiled in, fp32-DEST LN builds outgrew the kernel config buffer (64x1000 WIDTH_SHARDED LN).
-constexpr bool ln_fused_local = DST_ACCUM_MODE && cw_nom == 1;
+constexpr bool ln_fused_local = cw_nom == 1;
 struct LnCombFinalize : compute_kernel_lib::BinaryOp<LnCombFinalize, Dst::D0, Dst::D1, Dst::D0> {
     uint32_t inv_w_bits;
     uint32_t eps_bits;
