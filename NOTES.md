@@ -144,3 +144,30 @@ wall = to_step1 (prompt, setup and the dense first step) + the 3 later steps + a
   table keyed by the LoRA file stem; `H3_SOL_ATTN=0` stays the off switch). A default-on also needs Sol state per
   bucket with a run-time packed length, or every new prompt length pays a compile and an untraced gen.
 - Exabox: both runs ended without Sol rows (kernel cache not kept between jobs; a cold Sol arm does not fit 10 min).
+
+## State at 05:45 PST 11-27 (run 3074, hand-off)
+
+- blx04 job 813 ended: LightX2V `d2` (2 dense + 2 sparse steps, 2 dense blocks, sinks, tau 1), 5 seeds, 6 s, passes
+  both first marks on both tasks: t2v 30.02 dB / audio 0.964, 1.417x per sparse step, clip 6.185 -> 5.358 s;
+  fl2v 32.57 dB / 0.966, 1.232x, clip 6.925 -> 6.374 s. Lowest frame 27.99 dB (t2v), 27.15 dB (fl2v); sheets at
+  quarter size show no loss. Table and breakdown: `tt-project/t772/RESULTS.md` (root commit 15b826a93e40),
+  logs `tt-project/state/runs/3074/evald2.log`, `frd2.log`.
+- Verdict: Sol stays off by default on every model. LightX2V `d2` is the one candidate; open before a default-on:
+  VBench at 6 s, d2 at 10 s (with the #794/#811 fix), and the cost of a new prompt length (compile, untraced gen,
+  recapture). Sulphur has it as notes 18bc81e5b8459c41, e07e5a6ca634c8e6, 26e6502297408d19 (texts in
+  `tt-project/state/runs/3074/verdict*.txt`).
+- Landing branch `ttp/t772-sol-land` head 2de4abecc017 (default 2 dense steps, so `H3_SOL_ATTN=1` alone is `d2`;
+  Sol still off by default), on origin/ltx-rt 89c4371ab162. CPU: 212 passed, 1 skipped
+  (`tt-project/state/runs/3074/out/clip-2.log`). This commit came after the ponytail review. `ttp checks` runs
+  detached on it (`ttp checks --result tt-project/state/runs/3074`); at 05:40 it was waiting for test slots.
+- Detached, still running at hand-off (run folder `tt-project/state/runs/3074`):
+  - `c6x772`: chain `chainb772.sh c6` = LightX2V d2 at 243 frames, 5 seeds, with the #794 fix swapped in by
+    `runb772.sh`. Not submitted yet at 05:40 (sulphur holds blx04); it gives up after 160 refused tries (about 2 h).
+    Rows land in `tt-project/t772/c6.results`, log `c6.log`. If it gave up: relaunch
+    `ttp detach c6x772 --idle-ok "waits on the blx04 broker" -- tt-project/t772/chainb772.sh c6`.
+  - `vb158c` (VBench dense + hf) and `vb158d` (VBench d2) at 6 s ->
+    `/home/smarton/fasth3/data/t772/vb/vbench_lightx2v_f158.{hf,d2}.txt`.
+- Next (the `continue:` follow-up): `eval772.py --stills --only lightx2v_f243` and
+  `frames772.py lightx2v_f243 d2` once c6 has rows; read the two VBench verdict files; look at d2 frames full size.
+  Only if marks, VBench and the look pass at 6 s and 10 s: LightX2V-only default-on keyed by the LoRA file stem
+  (`H3_SOL_ATTN=0` stays the off switch) on `ttp/t772-sol-land`, CPU tests, review, landing; tell sulphur.
