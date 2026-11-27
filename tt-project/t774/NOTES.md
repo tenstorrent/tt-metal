@@ -54,3 +54,13 @@ to the blx04 change ledger (`ttp machines change add blx04 ...`), and hand off d
 Open point for the review: the device evidence is from fbdc36cd1a9 on #769's tree; the branch head is the same
 change on current ltx-rt with CPU tests only (no ltx-rt build of ours exists), and the cache was not run with
 H3_SOL_ATTN=1.
+
+## Plan c3 progress (10:17 PST 11-27)
+
+- Job 851 (ab6.1, 10:03-10:10 PST, 6.4 box-minutes): 0 clips. Its warm clip took 223.3 s
+  (encoder 25.8, denoise 61.6 for 3 steps, audio 104.6, VAE 31.3): the first run on the frozen
+  tree, so its compiled-kernel cache was most likely cold. After it 136 s were left and the first
+  clip needed 146 s, so the job ended clean (`[t774] done 0 clips this job`). Not a failure, not
+  a measurement; nothing to redo.
+- Job 853 (ab6.2, submitted 10:14 PST): pipeline built in 89 s, warm clip steady 1.19 s/step:
+  the cache is warm now. About 3 sets of 4 arms fit a job, so ab6 needs about 4 more jobs.
