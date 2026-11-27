@@ -47,6 +47,13 @@ void GdnDecodeDeviceOperation::validate_on_program_cache_miss(
         in.beta.logical_shape());
     TT_FATAL(in.g.logical_shape() == ttnn::Shape({B, 1, H}), "gdn_decode: g must be [B, 1, H], got {}", in.g.logical_shape());
     TT_FATAL(ss == ttnn::Shape({B, H, K, V}), "gdn_decode: state must be [B, H, K, V] = [{}, {}, {}, {}], got {}", B, H, K, V, ss);
+    if (in.mask.has_value()) {
+        check(*in.mask, "mask", 3);
+        TT_FATAL(
+            in.mask->logical_shape() == ttnn::Shape({B, 1, 1}),
+            "gdn_decode: mask must be [B, 1, 1], got {}",
+            in.mask->logical_shape());
+    }
     TT_FATAL(K % TILE_WIDTH == 0 && V % TILE_WIDTH == 0, "gdn_decode: K ({}) and V ({}) must be multiples of 32", K, V);
     TT_FATAL(
         std::isfinite(attrs.scale) && attrs.scale > 0.0f, "gdn_decode: scale must be positive and finite, got {}",
@@ -75,11 +82,13 @@ Tensor gdn_decode(
     const Tensor& state,
     float scale,
     float eps,
-    const tt::tt_metal::MemoryConfig& output_mem_config) {
+    const tt::tt_metal::MemoryConfig& output_mem_config,
+    const std::optional<Tensor>& mask) {
     using OperationType = GdnDecodeDeviceOperation;
     auto attrs =
         OperationType::operation_attributes_t{.output_mem_config = output_mem_config, .scale = scale, .eps = eps};
-    auto tensor_args = OperationType::tensor_args_t{.q = q, .k = k, .v = v, .beta = beta, .g = g, .state = state};
+    auto tensor_args =
+        OperationType::tensor_args_t{.q = q, .k = k, .v = v, .beta = beta, .g = g, .state = state, .mask = mask};
     return ttnn::device_operation::launch<OperationType>(attrs, tensor_args);
 }
 

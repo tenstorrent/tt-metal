@@ -34,6 +34,8 @@ void bind_gdn_decode(nb::module_& mod) {
             scale (float): multiplies q after its l2 norm, usually K ** -0.5.
             eps (float): l2 norm epsilon, usually L2_NORM_EPS from ttnn_delta_rule_ops (as in l2_norm_ttnn).
             memory_config (ttnn.MemoryConfig, optional): memory config of o. Defaults to v's.
+            mask (ttnn.Tensor, optional): [B, 1, 1], FLOAT32. 0 leaves user b's state unwritten (a user that does
+                not take the step; its o is still written). Defaults to every user's state written.
 
         Returns:
             ttnn.Tensor: o [B, 1, H, V], FLOAT32.
@@ -52,7 +54,8 @@ void bind_gdn_decode(nb::module_& mod) {
         nb::kw_only(),
         nb::arg("scale"),
         nb::arg("eps"),
-        nb::arg("memory_config") = nb::none());
+        nb::arg("memory_config") = nb::none(),
+        nb::arg("mask") = nb::none());
 }
 
 }  // namespace ttnn::operations::transformer

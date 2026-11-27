@@ -35,6 +35,7 @@ Tensor gdn_decode(
     const Tensor& state,
     float scale,
     float eps,
-    const tt::tt_metal::MemoryConfig& output_mem_config);
+    const tt::tt_metal::MemoryConfig& output_mem_config,
+    const std::optional<Tensor>& mask = std::nullopt);
 
 }  // namespace ttnn::prim

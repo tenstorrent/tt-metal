@@ -1055,9 +1055,10 @@ class TPGatedDeltaNet:
         partial = ttnn.reshape(partial, (1, B, T, partial.shape[-1]))
         return tpc.tp_all_reduce(partial, self.mesh, self.tt_ccl, self.args)
 
-    def _recurrence_decode_fused(self, q, k, v, beta, g):
+    def _recurrence_decode_fused(self, q, k, v, beta, g, mask=None):
         """One decode recurrence step through ttnn.transformer.gdn_decode, which updates rec_state in place.
         q, k [B,1,Nv,Dk] raw (the op l2-normalizes them), v [B,1,Nv,Dv], beta, g [B,1,Nv]; consumes them and returns o [B,1,Nv,Dv] fp32.
+        mask: fp32 [B,1,1] or None; 0 leaves user b's rec_state unwritten (not consumed).
         Always fp32, so QWEN35_GDN_DECODE_BF16 does not apply."""
         _L1 = ttnn.L1_MEMORY_CONFIG
         if self._stable_state:
@@ -1086,11 +1087,20 @@ class TPGatedDeltaNet:
             ttnn.deallocate(t)
 
         o = ttnn.transformer.gdn_decode(
-            q32, k32, v32, beta32, g32, self.rec_state, scale=self.scale, eps=L2_NORM_EPS, memory_config=_L1
+            q32, k32, v32, beta32, g32, self.rec_state, scale=self.scale, eps=L2_NORM_EPS, memory_config=_L1, mask=mask
         )
         for t in (q32, k32, v32, beta32, g32):
             ttnn.deallocate(t)
         return o
+
+    def _conv_window_push(self, qkv):
+        """Decode conv window shift, in place: every tap moves one back (tap 0 drops out) and qkv becomes tap K - 1.
+        Consumes qkv."""
+        st = self.conv_states
+        for j in range(self.K - 1):
+            ttnn.copy(st[j + 1], st[j])
+        ttnn.copy(qkv, st[self.K - 1])
+        ttnn.deallocate(qkv)
 
     def forward_decode(self, x):
         tw, B, Nk, Nv, Dk, Dv = self.tw, self.B, self.Nk, self.Nv, self.Dk, self.Dv
@@ -1103,11 +1113,8 @@ class TPGatedDeltaNet:
         qkv, z, a, b = self._project_qkvzab(x, B, out_mc=_L1)
 
         # Conv1d shift-register + weighted sum + SiLU
+        self._conv_window_push(qkv)
         st = self.conv_states
-        for j in range(self.K - 1):
-            ttnn.copy(st[j + 1], st[j])
-        ttnn.copy(qkv, st[self.K - 1])
-        ttnn.deallocate(qkv)
         conv = ttnn.multiply(st[0], tw["conv_taps"][0], memory_config=_L1)
         for j in range(1, self.K):
             conv = ttnn.mac(st[j], tw["conv_taps"][j], conv)

@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <optional>
+
 #include "ttnn/tensor/tensor.hpp"
 
 namespace ttnn::prim {
@@ -21,6 +23,7 @@ struct GdnDecodeInputs {
     Tensor beta;   // [B, 1, H]
     Tensor g;      // [B, 1, H]
     Tensor state;  // [B, H, K, V], updated in place
+    std::optional<Tensor> mask;  // [B, 1, 1]: 0 leaves user b's state unwritten (a user that does not take the step)
 };
 
 }  // namespace ttnn::prim

@@ -23,6 +23,7 @@ namespace ttnn::transformer {
  *   beta  [B, 1, H]
  *   g     [B, 1, H]      log-space decay
  *   state [B, H, K, V]   updated in place
+ *   mask  [B, 1, 1]      optional: 0 leaves user b's state unwritten (a user that does not take the step)
  *
  * All inputs fp32, TILE, interleaved. Returns o [B, 1, H, V] fp32 in memory_config (default: v's).
  */
@@ -35,6 +36,7 @@ ttnn::Tensor gdn_decode(
     const ttnn::Tensor& state,
     float scale,
     float eps,
-    const std::optional<ttnn::MemoryConfig>& memory_config = std::nullopt);
+    const std::optional<ttnn::MemoryConfig>& memory_config = std::nullopt,
+    const std::optional<ttnn::Tensor>& mask = std::nullopt);
 
 }  // namespace ttnn::transformer

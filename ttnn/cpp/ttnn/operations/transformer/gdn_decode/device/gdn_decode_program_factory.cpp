@@ -35,6 +35,7 @@ constexpr uint32_t h32 = tt::CBIndex::c_7;
 constexpr uint32_t qc = tt::CBIndex::c_8;
 constexpr uint32_t o = tt::CBIndex::c_16;
 constexpr uint32_t h_out = tt::CBIndex::c_17;
+constexpr uint32_t mask = tt::CBIndex::c_18;
 constexpr uint32_t decay_k = tt::CBIndex::c_21;
 constexpr uint32_t decay_q = tt::CBIndex::c_22;
 constexpr uint32_t inv_norm = tt::CBIndex::c_23;
@@ -85,6 +86,10 @@ tt::tt_metal::ProgramDescriptor GdnDecodeProgramFactory::create_descriptor(
     add_cb({cb::h, cb::h32}, 2 * Kt);
     add_cb({cb::o}, 2);
     add_cb({cb::h_out}, 2 * Kt);
+    const bool has_mask = in.mask.has_value();
+    if (has_mask) {
+        add_cb({cb::mask}, 1);  // the writer's scratch for user b's mask value
+    }
     for (uint32_t idx :
          {cb::kh, cb::qh, cb::qk, cb::decay, cb::beta_f, cb::bqk, cb::bdelta, cb::decay_k, cb::decay_q}) {
         add_cb({idx}, 1);
@@ -111,8 +116,12 @@ tt::tt_metal::ProgramDescriptor GdnDecodeProgramFactory::create_descriptor(
     TensorAccessorArgs(*in.state.buffer()).append_to(reader_ct);
 
     std::vector<uint32_t> writer_ct = dims;
+    writer_ct.push_back(has_mask ? 1 : 0);
     TensorAccessorArgs(*output.buffer()).append_to(writer_ct);
     TensorAccessorArgs(*in.state.buffer()).append_to(writer_ct);
+    if (has_mask) {
+        TensorAccessorArgs(*in.mask->buffer()).append_to(writer_ct);
+    }
 
     KernelDescriptor reader;
     reader.kernel_source = kdir + "dataflow/reader_gdn_decode.cpp";
@@ -155,7 +164,11 @@ tt::tt_metal::ProgramDescriptor GdnDecodeProgramFactory::create_descriptor(
     for (const auto& core : corerange_to_cores(all_cores, std::nullopt)) {
         const uint32_t units = core_group_1.contains(core) ? units_per_core_1 : units_per_core_2;
         reader.emplace_runtime_args(core, {q_buf, k_buf, v_buf, g_buf, beta_buf, h_buf, start_unit, units});
-        writer.emplace_runtime_args(core, {o_buf, h_buf, start_unit, units});
+        if (has_mask) {
+            writer.emplace_runtime_args(core, {o_buf, h_buf, start_unit, units, in.mask->buffer()});
+        } else {
+            writer.emplace_runtime_args(core, {o_buf, h_buf, start_unit, units});
+        }
         // first_vt tells compute where in its head the core's range starts, so it knows when a head begins and ends.
         compute.emplace_runtime_args(core, {units, start_unit % Vt});
         start_unit += units;

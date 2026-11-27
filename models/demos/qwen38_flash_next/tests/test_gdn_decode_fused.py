@@ -129,6 +129,46 @@ def test_gdn_decode_fused_matches_reference(mesh_device, batch, state_memory):
         _assert_edge_heads(step, "fp64", o, o_ref, h, h_ref)
 
 
+@torch.no_grad()
+@parametrize_galaxy()
+@pytest.mark.parametrize("batch", [32, 7])
+def test_gdn_decode_fused_mask(mesh_device, batch):
+    """The op's mask [B, 1, 1] (a decode step of slots.DecodeKeep): a user with mask 0 keeps its state bit for bit,
+    with beta and g left as they are (the op does not write its state); the others match the reference. Which users
+    are paused changes every step."""
+    gen = torch.Generator().manual_seed(2)
+    h_ref = (torch.randn(batch, H, K, V, generator=gen) * 0.1).double()
+    h_dev = _upload(mesh_device, h_ref.float(), ttnn.DRAM_MEMORY_CONFIG)
+    h_addr = h_dev.buffer_address()
+
+    for step in range(STEPS):
+        q, k = _raw_qk(gen, batch)
+        v = torch.randn(batch, 1, H, V, generator=gen)
+        beta = torch.rand(batch, 1, H, generator=gen)
+        g = -torch.rand(batch, 1, H, generator=gen) * 2
+        take = torch.rand(batch, generator=gen) < 0.5
+        take[step % batch] = True  # at least one user takes the step
+        mask = take.float()[:, None, None]
+
+        h_before = _device0(h_dev)
+        dev = [_upload(mesh_device, x, ttnn.L1_MEMORY_CONFIG) for x in (q, k, v, beta, g)]
+        mask_dev = _upload(mesh_device, mask, ttnn.L1_MEMORY_CONFIG)
+        o_dev = ttnn.transformer.gdn_decode(*dev, h_dev, scale=SCALE, eps=EPS, mask=mask_dev)
+        for t in (*dev, mask_dev):
+            ttnn.deallocate(t)
+        o_ref, h_next = _reference_step(q.double(), k.double(), v.double(), beta.double(), g.double(), h_ref)
+        h_ref = torch.where(take[:, None, None, None], h_next, h_ref)
+
+        o, h = _device0(o_dev), _device0(h_dev)
+        ttnn.deallocate(o_dev)
+        assert h_dev.buffer_address() == h_addr, "state must be updated in place"
+        assert torch.equal(h[~take], h_before[~take]), f"step {step}: a paused user's state changed"
+        o_pcc, h_pcc = pcc(o[take], o_ref[take]), pcc(h[take], h_ref[take])
+        print(f"step {step}: {int(take.sum())}/{batch} users take it, o pcc {o_pcc:.7f}, h pcc {h_pcc:.7f}")
+        assert o_pcc >= PCC, f"step {step}: output PCC {o_pcc:.7f} < {PCC}"
+        assert h_pcc >= PCC, f"step {step}: state PCC {h_pcc:.7f} < {PCC}"
+
+
 def _upload_bf16(mesh_device, x):
     return ttnn.from_torch(
         x,
