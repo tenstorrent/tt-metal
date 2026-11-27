@@ -113,6 +113,8 @@ inline void llk_unpack_A_init(
             }
         } else {
             static_assert(!unpack_to_dest, "unpack_to_dest is not supported for unary broadcast");
+            // The broadcast LLK takes the TensorShape and scales its L1 tile index by the face count itself;
+            // it asserts the shapes it does not support (COL and unpack_to_dest need 32x32 tiles).
             constexpr std::uint32_t unp_sel = unpack_to_dest ? p_unpacr::UNP_A : p_unpacr::UNP_B;
             _llk_unpack_unary_broadcast_operands_init_<unp_sel, BType, DST_ACCUM_MODE, unpack_to_dest, acc_to_dest>(
                 bfd_id, tensor_shape, 1 /*num_tiles*/);
