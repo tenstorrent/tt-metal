@@ -805,7 +805,7 @@ class ResidentRowsAdapter:
                 kept = self.engine.swap_out(
                     r, self.tables[r], q, [int(t) for t in token_ids], self.dev_tok.get(r, False), self.seen.get(r)
                 )
-                why = "" if kept else f" ({getattr(self.engine, 'swap_why', '')})"
+                why = f" ({getattr(self.engine, 'swap_why', '')})"
                 logger.info(
                     f"swap: resident slot {r} preempted at {q} tokens, state {'kept' if kept else 'dropped'}{why}"
                 )
@@ -939,12 +939,28 @@ class RowsEngine:
         fails (memory) skips the entry — the request goes on uncached rather than the server dying (a 250K store on
         batch-dflash2, ~45 MB free next to its two builds, crashed the engine before the pieces, 2026-11-24)"""
         try:
+            t0 = time.perf_counter()
             parent = self._parent(r, H)
             host = self.model.snapshot_to_host(self.model.snapshot_slot(r, n_tokens=H, table=blocks, parent=parent))
             self.prefix_cache.insert(ids, H, host, self._entry_bytes(host, parts, lo, H), shared=_kv_shared(host))
             self.entry_of[r] = (H, host)  # (S4-1: the slot's KV is this entry's below H)
+            logger.info(
+                f"prefix cache: entry at {H} tokens (resident slot {r}, KV from "
+                f"{parent['n_tokens'] if parent else 0}: {(time.perf_counter() - t0) * 1000:.0f} ms); {self.tier_line()}"
+            )
         except RuntimeError as e:
             logger.warning(f"prefix cache: no entry at {H} tokens ({str(e)[:160]})")
+
+    def tier_line(self):
+        """(Strata (나)) the host tier's state for the log: entries, bytes / budget, evictions, hits"""
+        out = []
+        for name, st in (("prefix", self.prefix_cache), ("swap", getattr(self, "swap", None))):
+            if st is not None:
+                out.append(
+                    f"{name} {len(st)} entries {st.bytes / 1e9:.1f} / {st.budget / 1e9:.0f} GB, "
+                    f"{st.stats['evictions']} evicted, {st.stats['hits']} hits"
+                )
+        return "host tier: " + "; ".join(out)
 
     def _parent(self, r, n_tokens):
         """(Strata (나)) the host entry slot r's pool KV agrees with below its length (restored from / stored at), as a
@@ -982,6 +998,8 @@ class RowsEngine:
         n, ids_t = len(ids), torch.as_tensor(ids)
         self.entry_of.pop(r, None)
         h, snap = pc.lookup(ids)
+        if h:
+            logger.info(f"prefix cache: hit at {h} of {n} tokens (resident slot {r})")
         h0 = h  # (this pass's taps start at the restored prefix)
         entry_parts = snap.get("taps") if h else None
         H = max(pc.boundaries(n), default=0)
@@ -1100,9 +1118,15 @@ class RowsEngine:
                 nxt = int(w[0])
         if len(toks) < q or q <= 0 or len(tokens) > q + 1:  # (more tokens than the state consumed + 1: inconsistent)
             return False
+        t0 = time.perf_counter()
         parent = self._parent(r, q)
         host = self.model.snapshot_to_host(self.model.snapshot_slot(r, n_tokens=q, table=table, parent=parent))
-        return self.swap.insert(toks, nxt, host, _host_bytes(host), shared=_kv_shared(host))
+        kept = self.swap.insert(toks, nxt, host, _host_bytes(host), shared=_kv_shared(host))
+        self.swap_why += (
+            f"; KV from {parent['n_tokens'] if parent else 0}: {(time.perf_counter() - t0) * 1000:.0f} ms; "
+            f"{self.tier_line()}"
+        )
+        return kept
 
     # ------------------------------------------------------------------ Strata S4-1: entries through answers
     def forget(self, r):
