@@ -90,8 +90,11 @@ def _prefilled(mesh_device, seed):
 @parametrize_galaxy(trace_region_size=TRACE_REGION_SIZE)
 @pytest.mark.timeout(1800)
 @pytest.mark.skipif(ON_SIMULATOR, reason="hardware only")
-def test_packed_sets_unpack_like_separate_writes(mesh_device):
+@pytest.mark.parametrize("row_tokens", [False, True], ids=["one-row", "row-tokens"])
+def test_packed_sets_unpack_like_separate_writes(mesh_device, row_tokens):
+    """row_tokens: the token rows once per mesh row in their own tensor (model.verify_row_tokens)."""
     model, gen, cfg, first = _prefilled(mesh_device, seed=41)
+    model.verify_row_tokens = row_tokens
     users = first.shape[0]
     g = torch.Generator().manual_seed(43)
     drafts = torch.randint(10, min(cfg.vocab_size, VOCAB_LIMIT), (users, K), generator=g)
