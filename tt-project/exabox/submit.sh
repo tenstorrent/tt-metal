@@ -12,9 +12,9 @@
 #       changed, then runs the job script as one device job (at most 10 min) on one node. Prints the run
 #       name, the remote run folder and the retry_when line.
 #       An idle candidate node is taken first; when all are busy the job waits in Slurm's queue behind the jobs
-#       on the least busy one. Our jobs use at most 2 different nodes: a further job queues on one of those two.
+#       on the least busy one. Our jobs use at most 4 different nodes (EXABOX.md, Rules): a further job queues on one of those.
 #       --wait-node MIN: only for when nothing can be queued at all (no candidate takes jobs, or --node names a
-#       third node): the run's driver tries again every 2 min for up to MIN minutes (at most 600). Default 0.
+#       fifth node): the run's driver tries again every 2 min for up to MIN minutes (at most 600). Default 0.
 #       --repeat N: run the device job up to N times (at most 12) while the job script exits 75, which means "out of
 #       time, progress kept" (a cold node type fills its caches over several 10-minute jobs). Default 1.
 #   submit.sh <local worktree> --build-only [--time MIN] [--node N] [--prewarm]     sync and build, no device job
@@ -24,7 +24,7 @@
 #   submit.sh resume <run>      start the run's driver again after the login node lost it (adopts its jobs)
 #   submit.sh nodes [N,N]       read-only: which of our candidate nodes take a job now (idle or busy), and why not
 #   submit.sh jobs              rewrite tt-project/exabox/JOBS.md from the cluster's records and commit it
-# Limits it enforces (fh-submit.sh on the login node, right before sbatch): our jobs use at most 2 nodes at a time;
+# Limits it enforces (fh-submit.sh on the login node, right before sbatch): our jobs use at most 4 nodes at a time;
 # never a keep-off, held, drained, down or reserved node, one under 32/32 chips or a bh_sc36_2 node; no qos or
 # priority option (we never preempt); device job <= 10 min, build job <= 45 min, never 20.
 set -o pipefail

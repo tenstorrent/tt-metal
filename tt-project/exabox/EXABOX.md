@@ -9,18 +9,38 @@ Slurm cluster; blx04 stays the first box. Use exabox when blx04's queue is the b
 **First clip in at 01:15 PST 11-27:** bh-glx-120-a07u08 (bh_wan_machines), Slurm job 240095, run `smoke6s-1127T083132`: 1138 and 1149 ms/step, whole clip 10.43 and 10.48 s (blx04: 1042 and 1049 ms/step, 9.66 and 9.70 s). The cold fill took the first 4 device job(s) of 10 min each; the job that made the clip started with 105 G of caches and ran 407 s from start to end.
 <!-- t778-recipe-status-end -->
 
-State at 03:50 PST 11-27 (task #800). A device job is at most 10 min and stays so (coordinator decision of
+State at 04:45 PST 11-27 (task #800). A device job is at most 10 min and stays so (coordinator decision of
 03:30 PST 11-27 on user msg 1050: "so the 600 s limit goes to device work"). A run that needs more is split into
 jobs that keep their rows; it never gets a longer job. Never 20 min, and no value of 1200 anywhere (the wrapper
 refuses 20).
 
 <!-- t800-batch-start -->
-**First batched runs (task #800), queued on bh-glx-120-a07u02, not ended yet (03:45 PST 11-27):** run
-`t800-batch-1127T112650` (job 240600; tree t764tip with weights and kernels cached; dense 6 s, seeds 0-2 x 2
-reps) and run `t800-share-1127T114049` (job 240620; new tree t800a with `--share-build` and
-`FH_SHARE_KERNELS=1`). Build by copy worked at the submit: t800a took the build of t764tip in 48 s on the login
-node and no build job was queued; whether the copied build and the per-key kernel cache run is what job 240620
-and its repeat show. Their rows and the pass or fail of the two options go here when they end.
+**First batched job (task #800): job 240600 on bh-glx-120-a07u02, rc 0 after 311 s (03:42-03:48 PST 11-27).**
+Run `t800-batch-1127T112650`, tree t764tip, dense 6 s, seeds 0-2 x 2 reps in one model load. Weights reused
+(load 29.7 s, `4 HIT / 0 MISS`), kernel cache reused (3206 M, nothing compiled, 0 program cache misses), first
+generation 160.6 s (text encode 24.3, denoise 83.3, decode and audio 53.0), then the 6 timed clips in 70 s:
+
+| Seed, rep | Whole clip | Text encode | Denoise | Decode and audio | Step |
+|---|---|---|---|---|---|
+| 0, 0 | 10.569 s | 0.242 s | 9.356 s | 0.971 s | 1157 ms |
+| 0, 1 | 10.661 s | 0.241 s | 9.444 s | 0.976 s | 1170 ms |
+| 1, 0 | 10.727 s | 0.241 s | 9.520 s | 0.967 s | 1178 ms |
+| 1, 1 | 10.764 s | 0.232 s | 9.573 s | 0.959 s | 1186 ms |
+| 2, 0 | 10.829 s | 0.242 s | 9.632 s | 0.955 s | 1194 ms |
+| 2, 1 | 10.847 s | 0.226 s | 9.663 s | 0.958 s | 1200 ms |
+
+Median 1182 ms/step and 10.75 s per clip (blx04: 1046 ms/step, 9.64 s). Each row adds up: denoise = preamble
+0.1 + first step 1.1-1.2 + 7 x the step time, residue under 0.07 s; the VAE is 0.88-0.89 s of the tail. The
+seed 0 clip's md5 is a38d0b828c08289b1323836d82cedb4c, equal to blx04's. The step time rose 3.7% from the first
+clip to the sixth while the chip clocks fell under load (see "Exabox against blx04"): in an A/B, compare clips
+at the same position in the job or alternate the arms. Rows and clips:
+`/home/smarton/fasth3/data/exabox/t800-batch-1127T112650/`.
+
+<!-- t800-run2 -->**Build by copy and the kernel cache per build key (run `t800-share-1127T114049`, new tree t800a):**
+the build by copy worked (48 s on the login node, no build job). Job 240620 on bh-glx-120-a07u02 compiled the
+kernels into the new cache `jit/key-bb82109aee38.bh-glx-120-a07u02` (0 M -> 2459 M) and exited 75 after 538 s,
+as planned. RUN2-VERDICT: its repeat, job 240666, had not ended at 04:45 PST; until this line says it passed,
+do not rely on `FH_SHARE_KERNELS`.
 <!-- t800-batch-end -->
 
 ### What is warm
@@ -35,7 +55,8 @@ and its repeat show. Their rows and the pass or fail of the two options go here 
   and compiles about 1200 kernels, even at a code head another tree has compiled. With
   `--env FH_SHARE_KERNELS=1` the cache is `/data/smarton/fasth3/jit/key-<build key>.<node>`: one per build key
   and node, meant for every tree with the same built sources (new, under test in the second run above: do not
-  rely on it until the block above says it passed).
+  rely on it until the block above says it passed). In that mode each node compiles once more: a repeat that
+  lands on another node starts at 0 M.
 - **Builds:** one per tree; with `--share-build` one per build key (see "Builds").
 
 ### Where a 10 min device job goes (read from the logs)
@@ -47,6 +68,8 @@ and its repeat show. Their rows and the pass or fail of the two options go here 
 | 240196 (t789) | a07u08 | empty (new tree) | 42 s | 58 s | not finished after 443 s: 1239 kernels compiled without a break | 0 | exit 75 at the test's 494 s timeout |
 | 240202 (t789) | a07u02 | empty (new tree t789b, same code head as t789) | 39 s | 62 s | not finished after 434 s: 1198 kernels | 0 | exit 75, same |
 | 240207 (t793) | a07u08 | empty (0 M -> 2332 M) | 45 s | 58 s | not finished after 451 s: 1216 kernels | 0 of 5 cells | exit 75, same |
+| 240600 (t800) | a07u02 | complete (3206 M, nothing compiled) | about 45 s | 30 s | 161 s (encode 24, denoise 83, decode and audio 53) | 6 x 10.7 s (6 s dense) | rc 0 after 311 s |
+| 240620 (t800) | a07u02 | empty (`FH_SHARE_KERNELS=1`: new cache per build key and node, 0 M -> 2459 M) | about 45 s | 48 s | not finished: kernels compiled without a break | 0 of 2 cells | exit 75 after 538 s |
 
 Job 240206 (t791, rc 6 after 393 s) is no full-model job and was not out of time: its driver ends with 6 when
 one work item was given up on ("Statically allocated circular buffers in program 560 clash with L1 buffers").
@@ -56,27 +79,35 @@ one work item was given up on ("Statically allocated circular buffers in program
 - Fixed: start-up about 45 s (node checks, chip count, test start, mesh open), weight load 27-62 s, and the last
   2 min are kept free (`FH_DEADLINE` is 45 s before the limit; the batch driver starts no generation that would
   end later than 80 s before it: clip files, stills, device close).
-- **Warm** (weights and kernels cached): about 6.5 min, from 1.5 min to 8 min after the start. The first
-  generation of each arm traces the model and builds its programs: 4.5-5 min as measured (274 s, 303 s). One arm
-  then has 1.5-2 min of timed clips: 6 to 8 six-second clips (10.5 s each plus 1 s to write) or 4 to 5
-  ten-second clips (15 s each).
+- **Warm** (weights and every kernel cached): about 6.5 min, from 1.5 min to 8 min after the start. The first
+  generation of each arm traces the model and builds its programs: 161 s with a complete kernel cache (job
+  240600); the 274 s and 303 s of jobs 240214 and 240095 still held the compile of the decode's kernels. One arm
+  then has about 4 min of timed clips: job 240600 had its 6 six-second clips (10.7 s each plus 1 s to write)
+  5 min after its start, with room for about 12 more. Two arms in one job leave about 75 s after their two
+  first generations: 3 six-second clips per arm.
 - **Cold** (new kernel cache): none. The compile of about 1200 kernels takes the whole first job (over 7.5 min
   after the load, no clip). The second job still compiles the rest of the decode (about 220 kernels, 157 s) and
   has room for about 5 clips. From the third job on it is warm.
 
 ### Sizing a batch so it ends rc 0
 
-- Cells = arms x seeds x reps. **One arm per job.** Each arm with its own graph (dense, sol, another frame
-  count or resolution) pays its own first generation of 4.5-5 min, and two of them do not fit in one job. Seeds
-  and reps of one arm reuse the trace: they are the cheap axis.
-- **Per job: one arm and at most 6 six-second cells or 4 ten-second cells.** More cells or more arms: give
-  `--repeat N`, N = arms x ceil(cells per arm / cells per job), plus 2 when the kernel cache is new.
+- Cells = arms x seeds x reps. Each arm with its own graph (dense, sol, another frame count or resolution)
+  pays its own first generation (161 s for dense 6 s with a complete kernel cache; an arm whose kernels are new
+  compiles first, see "Cold"). Seeds and reps of one arm reuse the trace: they are the cheap axis.
+- **Per job with the kernels cached: one arm with up to 15 six-second cells, or the two arms of an A/B with 3
+  six-second cells each** (job 240600: 6 cells done 5 min into its 10). Ten-second cells: 4 per job as measured
+  in job 240214 with a partly cold cache; not measured with a complete one. More cells: give `--repeat N`,
+  N = ceil(cells / cells per job), plus 2 when the kernel cache is new. A repeat pays start-up, load and the
+  first generations again (about 4 min for one arm).
 - **Keep rows per cell.** A rerun pays start-up, load and the first generation again (about 6 min), so a driver
   that keeps nothing never finishes. `jobs/test_fh_batch.py` appends one row per cell to
   `$FH_OUT/batch-rows.jsonl` when the cell ends, skips the cells already there, skips an arm that has no open
   cell, and stops by itself before a generation that would not end in time (exit 75, rows kept; exit 0 only
   when the plan is done).
-- Compare arms on one node: name it (`--node bh-glx-120-a07u08`) for every arm of an A/B.
+- **An A/B is one job on one node:** give both arms to one batched job (`--env FH_BATCH_ARMS=dense,sol`).
+  `auto` sends the job to whichever of our nodes is free, and a repeat after exit 75 goes back to the node its
+  run started on. Arms that cannot share a job name the same node with `--node`. Never compare rows from two
+  nodes: a07u02 ran 1157-1200 ms/step (job 240600) where a07u08 ran 1138-1149 (job 240095).
 
 ### A job that keeps exiting 75
 
@@ -95,7 +126,7 @@ Exit 75 means "out of time, progress kept"; `--repeat N` queues the job again. W
 There is no place to build off the device nodes inside our rules. Slurm shows every exabox node as one whole
 galaxy (1 CPU and 1 MB of memory to the scheduler), so no partition is CPU-only and two jobs never share a
 node; the login node is shared and limits us to 512 processes (build 239880 failed on that limit). A build is a
-build job on one of our two nodes (3.6-16 min measured, limit 40 min) and takes device time from the queue
+build job on one of our nodes (3.6-16 min measured, limit 40 min) and takes device time from the queue
 behind it. On 11-27 between 01:35 and 03:16 PST six trees were built with the build key t764tip already had
 (jobs 240124, 240144, 240152, 240160, 240290, 240294: 65 min of node time). What keeps builds rare:
 
@@ -133,9 +164,12 @@ behind it. On 11-27 between 01:35 and 03:16 PST six trees were built with the bu
   rewritten). Submit detached (`ttp detach <name> -- tt-project/exabox/submit.sh ...`): the first sync of a new
   tree takes over 5 min on the login node. A job script of your own gets `FH_OUT`, `FH_BIN`, `FH_TREE_DIR` and
   `FH_DEADLINE` and sets its environment with `fh_h3_env` (see `jobs/h3-batch.sh`).
-- **Node choice:** `--node auto` takes bh-glx-120-a07u08 (`bh_wan_machines`) first, then the other candidates of
-  the node table. At most 2 nodes for all FastH3 tasks at a time (now a07u08 and a07u02): the wrapper counts
-  them for the whole account and queues a further job on a node already in use.
+- **Node choice:** leave `--node` out (`auto`): the job goes to whichever of our nodes is free, an idle one
+  first, else the one with the fewest jobs queued. Our nodes, at most 4 for all FastH3 tasks at a time
+  (coordinator, 04:15 PST 11-27): bh-glx-120-a07u08, bh-glx-120-a07u02, then bh-glx-120-a09u02 and
+  bh-glx-120-a09u08, each in use once its stage job has cleared it (see "Rules" and "Nodes"). The wrapper
+  counts the nodes for the whole account and queues a further job on one already in use. One job runs on one
+  node; a repeat after exit 75 goes back to its run's node.
 - **Cold job** (a checkpoint, mesh or dtype the weight cache does not have): `--time 10 --repeat 6 --prewarm`.
   Each 10 min job converts and publishes what fits and exits 75; a model's converted weights are published
   only when that model is complete, so one model's convert, its write (39-47 G at about 130 MB/s) and nothing
@@ -151,12 +185,21 @@ behind it. On 11-27 between 01:35 and 03:16 PST six trees were built with the bu
   earlier "idle 2 h" rule is gone). A node that runs another user's job is fine: our job waits in Slurm's
   queue behind it. We never preempt: no qos or priority option. An idle candidate is taken first, then the
   candidate with the fewest jobs on it.
-- At most 2 nodes for all of FastH3 at any time, counted for the whole account and across all callers (submits
-  are serialised by a lock on the cluster). Our queued and running jobs never use a third node: a further job
-  queues on one of the two nodes already in use.
-- Before sbatch the wrapper refuses a node that is on the keep-off list (`FH_KEEP_OFF` in `remote/fh-lib.sh`) or held for others (`FH_HELD`),
-  that showed under 32 chips on the bus or bound in the cluster's last fabric health log, that has under 64 G
-  of free host memory while idle (`FH_MIN_FREE_G`), or that one of our own jobs found unfit
+- At most 4 nodes for all of FastH3 at any time (2 until 04:15 PST 11-27), counted for the whole account and
+  across all callers (submits are serialised by a lock on the cluster): bh-glx-120-a07u08 and a07u02, then the
+  staged bh-glx-120-a09u02 and bh-glx-120-a09u08 (`FH_STAGED` in `remote/fh-lib.sh`), the fourth only after the
+  third. A staged node is part of `auto` once `/data/smarton/fasth3/nodes/<node>.ok` exists: task #800's stage
+  job (`tt-project/t800/stage.sh`, a job named `stage-*`) writes it after a job of ours ended rc 0 there with
+  the node still healthy in Slurm. A fifth node is never asked for; the spare (bh-glx-120-a06u08) and the other
+  partitions' fallback nodes are taken only as our first or second node. **If a staged node drains or a job
+  hangs on it:** `rm /data/smarton/fasth3/nodes/<node>.ok` on the login node takes it out of `auto` (a drained
+  node is refused anyway); go back to the nodes that work and say so in your hand-off.
+- `auto` sends each job to whichever of these nodes is free. Both arms of an A/B go into one job, so they run
+  on one node; a repeat after exit 75 goes back to the node its run started on while that node takes jobs.
+- Before sbatch the wrapper refuses a node that is on the keep-off list (`FH_KEEP_OFF` in `remote/fh-lib.sh`)
+  or held for others (`FH_HELD`), that showed under 32 chips on the bus or bound in the cluster's last fabric
+  health log, that has under 64 G of free host memory while idle and before our first job on it
+  (`FH_MIN_FREE_G`; Slurm counts page cache as used), or that one of our own jobs found unfit
   in the last 12 h (`/data/smarton/fasth3/nodes/<node>.bad`). Each job also checks chips and memory itself
   (exit 30: under 32 chips, exit 32: too little memory) and the run then moves to the next candidate (at most
   2 more nodes per run).
@@ -203,9 +246,10 @@ tt-project/exabox/submit.sh jobs              # rewrites JOBS.md from the cluste
 `submit.sh <local worktree> <job script> [--time MIN] [--node N] [--tree2 <worktree>] [--with FILE]...
 [--env K=V]... [--name S] [--purpose TEXT] [--build-time MIN] [--prewarm] [--wait-node MIN] [--repeat N]`
 
-- `--node N[,N]`: candidates in order; default `auto` = `FH_NODES`, then `FH_FALLBACK`, in `remote/fh-lib.sh`.
+- `--node N[,N]`: candidates in order; default `auto` = `FH_NODES`, the cleared `FH_STAGED` nodes, `FH_SPARE`, then
+  `FH_FALLBACK`, in `remote/fh-lib.sh`.
 - `--wait-node MIN` (default 0, at most 600): only for the case that nothing can be queued at all (no candidate
-  takes jobs, or `--node` names a third node while our jobs use two others): the run's driver tries again every
+  takes jobs, or `--node` names a fifth node while our jobs use four others): the run's driver tries again every
   2 min for up to MIN minutes. Without it the run ends at once with `RUN_RC=11` (refused).
 - `--repeat N` (default 1, at most 12): run the device job again while the job script exits 75, which means
   "out of time, progress kept". Use it for the first runs of a new tree or clip length: they fill the
@@ -263,9 +307,9 @@ not. All 16 nodes are Blackhole galaxies (32 chips). "CI health" is the cluster'
 | bh-glx-120-a07u08 | idle | 32 chips on the bus, 32 bound; tests and triage PASS | 317 G | none | candidate 1 |
 | bh-glx-120-a06u02 | idle | 32/32; tests and triage PASS | 214 G | 0/32 chips since 11-12 (repaired since: 32/32 now) | **no: held for others** (lent to another person for reboot tests; project Quad's note, 11-26) |
 | bh-glx-120-a07u02 | idle | 32/32; tests PASS; triage WARN (PCIe bridge AER) | 321 G | under 32/32 chips, 52 refusals | candidate 2 |
-| bh-glx-120-a06u08 | idle | 32/32; tests and triage PASS | 239 G | 2 passes, 58 hangs | candidate 3 |
-| bh-glx-120-a09u02 | idle | 32/32; tests PASS; triage WARN (PCIe bridge AER) | 103 G | tray 4 lost | candidate 4 |
-| bh-glx-120-a09u08 | idle | 32/32; tests PASS; triage WARN | 8.6 G | about 6 G free memory | no: too little free host memory |
+| bh-glx-120-a06u08 | idle | 32/32; tests and triage PASS | 239 G | 2 passes, 58 hangs | spare: only as our first or second node |
+| bh-glx-120-a09u02 | idle | 32/32; tests PASS; triage WARN (PCIe bridge AER) | 103 G | tray 4 lost | **node 3** (staged). STAGE3: stage job 240694 running at 04:45 PST; in `auto` once `nodes/bh-glx-120-a09u02.ok` exists |
+| bh-glx-120-a09u08 | idle | 32/32; tests PASS; triage WARN | 8.6 G | about 6 G free memory | **node 4** (staged, after node 3; the 8.6 G is Slurm's FreeMem, which counts page cache as used: the stage job reads the memory really available). STAGE4: not started at 04:45 PST |
 | bh-glx-120-a08u02 | drained by the cluster when our build job 239740 was about to start, 22:19 PST (`Reason=prolog:hc:239740:smi_snapshot`): the health check every job's prolog runs could not read all chips, because tray 4 (8 of the 32 chips) has had no power since 05:22 PST 11-26 (data centre ticket DIIM-909) | failed at 07:02 PST (no device answer on one PCIe id) | - | tray 4 powered off since 05:22 PST 11-26 (DIIM-909) | **keep off** |
 | bh-glx-120-b02u02 | drained (`dev_count_check`) | - | - | tray power fault (DIIM-913) | **keep off** |
 | bh-glx-120-b02u08 | down | - | - | tray power fault (DIIM-963) | **keep off** |
@@ -332,7 +376,16 @@ it with `Batch job submission failed: Unspecified error`. A job script must not 
 
 | Clip | blx04 (broker job 688) | exabox |
 |---|---|---|
-| 6 s (158 frames) | 1042 and 1049 ms/step; gen wall 9.66 and 9.70 s; clip md5 a38d0b828c08289b1323836d82cedb4c | 1138 and 1149 ms/step (+9.4% against blx04); gen wall 10.43 and 10.48 s; clip md5 a38d0b828c08289b1323836d82cedb4c; node bh-glx-120-a07u08 (bh_wan_machines), Slurm job 240095, 01:15 PST 11-27; chip clocks as found: 32x1350 MHz before the job, 32x1350 MHz while it ran |
+| 6 s (158 frames) | 1042 and 1049 ms/step; gen wall 9.66 and 9.70 s; clip md5 a38d0b828c08289b1323836d82cedb4c | 1138 and 1149 ms/step (+9.4% against blx04); gen wall 10.43 and 10.48 s; clip md5 a38d0b828c08289b1323836d82cedb4c; node bh-glx-120-a07u08 (bh_wan_machines), Slurm job 240095, 01:15 PST 11-27; chip clocks: 32x1350 MHz before the job and while it loaded and traced, 1068-1312 MHz in the one sample taken during a timed clip. Node bh-glx-120-a07u02, job 240600, 03:47 PST 11-27: 1157-1200 ms/step, median 1182 (+13%); gen wall 10.57-10.85 s; same md5 |
 | 10 s (243 frames) | 1877 and 1889 ms/step | not measured |
 
 Use these only to place a node, never as an A/B: both arms of an A/B run on the same node in the same job.
+
+**The chip clocks fall under load on exabox.** The 20 s samples of `tt_aiclk` (`aiclk-<job>.txt` in each run
+folder) show 32 x 1350 MHz while the model loads and traces, and 1031-1312 MHz (mean 1158-1187) in the samples
+taken while timed denoise steps ran: job 240095 at 01:15:08 PST, job 240600 at 03:45:45, 03:47:25 and 03:47:46
+PST (two samples in between show 5 chips at 1256-1337). That is 12-14% under 1350 MHz at the mean, about the
+size of the gap to blx04 (9-13% per step) and in line with the step time rising over a job (1157 to 1200 ms
+over six clips). An earlier version of this page said the clocks stayed at 1350 MHz while job 240095 ran: that
+came from the samples before its timed clips. Not measured: what lowers the clock (temperature, power or a
+firmware limit) and whether blx04's chips do the same under this load.
