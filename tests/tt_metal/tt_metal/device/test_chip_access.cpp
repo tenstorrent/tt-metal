@@ -585,9 +585,9 @@ size_t opens_refused_for(const std::string& reason) {
     EXPECT_EQ(context.chip_access(), ChipAccess::Live) << reason;
     EXPECT_TRUE(context.get_cluster().chip_io_enabled()) << reason;
     EXPECT_TRUE(context.get_cluster().launches_firmware()) << reason;
-    const auto& fallbacks = context.chip_access_fallbacks();
-    const auto counted = fallbacks.find(reason);
-    const size_t opens = counted == fallbacks.end() ? 0 : counted->second;
+    const auto& counts = context.chip_access_fallbacks();
+    const auto counted = counts.find(reason);
+    const size_t opens = counted == counts.end() ? 0 : counted->second;
     mesh->close();
     MetalContext::request_default_chip_access(ChipAccess::Live);
     return opens;
