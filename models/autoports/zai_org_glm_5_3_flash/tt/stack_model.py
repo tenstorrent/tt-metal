@@ -2456,7 +2456,11 @@ class StackBackend(ModelBackend):
 
                 logger.info(f"StackBackend: GLM53_PF_KDA_SNAPSHOT active (the KDA state at a checkpoint cut inside "
                             f"every prefill replay: {sum(pl.kind != SPARSE_DSA for pl in self.tpp.layers)} KDA "
-                            f"layers' bounded cut scans over {self.tpp._kda_sp_ranks()} rank(s))")  # fmt: skip
+                            f"layers' bounded cut scans over {self.tpp._kda_sp_ranks()} rank(s))"
+                            + (f"; GLM53_STACK_PREFIX_CUT: the DSA rings at the cut too (the "
+                               f"{sum(pl.kind == SPARSE_DSA for pl in self.tpp.layers)} sparse_dsa layers'"
+                               + (" + the MTP indexer's" if self.tpp._mtp_ring_cut() else "") + " ring cut scratches)"
+                               if getattr(self.tpp, "ring_cut", False) else ""))  # fmt: skip
             self._prep_dram("before TPPrefill.compile")
             self.tpp.compile()
             self._prep_dram("after TPPrefill.compile")

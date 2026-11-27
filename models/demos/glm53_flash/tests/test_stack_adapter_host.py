@@ -1422,7 +1422,9 @@ def test_prefix_cache_holds_lru_and_eviction_fallbacks(monkeypatch):
                            start_pos=[640], empty_slots=[0], sampling_params=_greedy(1))  # fmt: skip
     # the device side (a stub-ttnn child): the bounded cut scan per KDA rank, kda_prefill_tp's extra scan + conv
     # history into the cut scratch (knob off: the served calls only), TPPrefill.prefill's copy of the cut scratches +
-    # the DSA rows below the cut behind the replay, StackBackend.prefill_chunk's pass-through
+    # the DSA rows below the cut behind the replay, StackBackend.prefill_chunk's pass-through; the DSA rings AT the cut
+    # (GLM53_STACK_PREFIX_CUT: the ring-rows rule, the ring cut scratch written by the per-request program and copied
+    # instead of the slot's pass-end ring == a prefill ended at P bitwise on torch stand-ins, the forward's arming)
     _stub_child(_CUT_CHILD, "CUT_OK")
     assert "ttnn" not in sys.modules
 
@@ -1542,9 +1544,11 @@ assert not torch.equal(cut_history(qkv, rows_f, e_f), conv_history(qkv, carry0, 
 PT.ttnn = real_ttnn
 
 # ---- 3. TPPrefill.prefill: with cut_snap the cut scratches (S pages / conv row of every KDA layer) + the slot's DSA rows
-#         of the units below the cut go to the entry's virtual slot right BEHIND the replay that wrote them; knob off
-#         (no cut): the served write + replay only; a cut its chunk does not carry / no GLM53_PF_KDA_SNAPSHOT: refused
-#         before any device work
+#         of the units below the cut + every prefill indexer's ring cut scratch (GLM53_STACK_PREFIX_CUT: the ring AT the
+#         cut, in place of the slot's ring = the pass's end) go to the entry's virtual slot right BEHIND the replay that
+#         wrote them; a ring no prefill indexer writes moves from the slot; knob off (no cut): the served write + replay
+#         only; a cut its chunk does not carry / no GLM53_PF_KDA_SNAPSHOT / sparse_dsa layers without the ring cut:
+#         refused before any device work
 order = []
 
 
@@ -1554,13 +1558,24 @@ def T(addr, shape):
 
 lay = [SimpleNamespace(kind=DENSE_KDA, scratch=SimpleNamespace(S=T(0x10, (1, 2, 128, 128)), C=T(0x11, (1, 3, 32, 768))),
                        cut_scratch=SimpleNamespace(S=T(0x20, (1, 2, 128, 128)), C=T(0x21, (1, 3, 32, 768)))),
-       SimpleNamespace(kind=SPARSE_DSA)]
+       SimpleNamespace(kind=SPARSE_DSA, mla=SimpleNamespace(idx=SimpleNamespace(ring=T(0x400, (11, 1, 32, 256)),
+                                                                                 ring_cut=T(0x500, (1, 1, 32, 256)))))]
 states = [[(T(0x100 + c_, (4, 2, 128, 128)), T(0x200 + c_, (1, 3, 32, 768))), None] for c_ in range(3)]
+
+
+def dsa_ops(kv, dst, src, upto=None):  # StackBackend._dsa_ops' records: a pooled-key store (64 tiles a slot: the units
+    # < upto), the sparse_dsa indexer's ring (0x400) and a ring no prefill indexer writes (0x600)
+    m = 64 if upto is None else -(-upto // 128) * 4
+    return [(1, 0x300, src * 64, 0x300, dst * 64, m, 2048, 0), (1, 0x400, src * 8, 0x400, dst * 8, 8, 2048, 0),
+            (1, 0x600, src * 8, 0x600, dst * 8, 8, 2048, 0)]
+
+
 tp = object.__new__(PT.TPPrefill)
 tp.b = SimpleNamespace(chunk=4, slot_ops=SimpleNamespace(run=lambda ops: order.append(("ops", list(ops)))),
-                       _dsa_ops=lambda kv, dst, src, upto=None: [("dsa", dst, src, upto)])
+                       _dsa_ops=dsa_ops, snapshot_has_mtp=lambda: False)
 tp.kv, tp.layers, tp.start_align, tp.max_batch, tp.slot_rows = SimpleNamespace(states=states, extra={}), lay, 64, 8, 11
 tp.kda_snapshot, tp.sio, tp.counters, tp.mtp_mode, tp.nohead, tp.traces_nh = True, object(), dict(slot_ops=0), "", False, {}
+tp.dsa, tp.ring_cut, tp._mtp_ix = True, True, None
 tp.plan, tp.bucket_for, tp._sparse = (lambda s, n: (1024, 0)), (lambda n, sparse=False: 1024), (lambda s, n: False)
 tp._check_window = lambda *a: None
 tp.replay = lambda c, t=0, head=True: order.append(("replay", c))
@@ -1577,16 +1592,35 @@ assert tp.prefill(tok, slot=5, chunk_start=1024, n_valid=700) == 1024
 assert order == [("write", None, None), ("replay", 1024)] and tp.kv.extra == {}  # knob off: no cut, no copies
 order.clear()
 tp.prefill(tok, slot=5, chunk_start=1024, n_valid=700, snap_at=1664, cut_snap=2)  # entry 2 = virtual slot 10
-ops = [(1, 0x20, 0, 0x102, 2 * 32, 32, 4096, 0), (2, 0x21, 0, 0x202, 0, 72, 2048, 2), ("dsa", 10, 5, 1664)]
+ops = [(1, 0x20, 0, 0x102, 2 * 32, 32, 4096, 0), (2, 0x21, 0, 0x202, 0, 72, 2048, 2),
+       (1, 0x300, 5 * 64, 0x300, 10 * 64, 52, 2048, 0),  # the pooled keys of the 13 units below the cut, from the slot
+       (1, 0x500, 0, 0x400, 10 * 8, 8, 2048, 0),  # the ring from the ring cut scratch (not slot 5's)
+       (1, 0x600, 5 * 8, 0x600, 10 * 8, 8, 2048, 0)]  # a ring no prefill indexer writes: from the slot
 assert order == [("write", 1664, None), ("replay", 1024), ("ops", ops)], order
 assert tp.kv.extra["kda_snap_at"] == (5, 1664) and tp.counters["kda_cut_snapshots"] == 1
 assert tp.state_ops(5, into_scratch=False)[:2] == [(1, 0x10, 0, 0x101, 32, 32, 4096, 0), (2, 0x11, 0, 0x201, 0, 72, 2048, 1)]
 assert refused(lambda: tp.state_ops(5, into_scratch=True, cut=True), AssertionError)
 tp.prefill(tok, slot=5, chunk_start=2048, n_valid=700)  # the next replay rewrites the cut scratches: the tag goes
 assert tp.kv.extra["kda_snap_at"] is None and tp.counters["kda_cut_snapshots"] == 1
+# the MTP layer's indexer (GLM53_SPEC_MTP_SPARSE; its ring is the 0x600 record here): when the snapshot moves the MTP
+# state (snapshot_has_mtp) _mtp_ring_cut gives it a ring cut scratch and the entry takes the MTP ring from that scratch;
+# otherwise it has none and the record keeps the slot as its source
+for has in (True, False):
+    tp.b.snapshot_has_mtp = lambda h=has: h
+    tp._mtp_ix = SimpleNamespace(ring=T(0x600, (11, 1, 32, 256)),
+                                 ring_cut=T(0x700, (1, 1, 32, 256)) if tp._mtp_ring_cut() else None)  # fmt: skip
+    mtp = (1, 0x700, 0, 0x600, 10 * 8, 8, 2048, 0) if has else (1, 0x600, 5 * 8, 0x600, 10 * 8, 8, 2048, 0)
+    got = tp._cut_dsa_ops(10, 5, 1664)
+    assert got == ops[2:4] + [mtp], (has, got)
+tp.ring_cut, tp.b.snapshot_has_mtp = False, (lambda: True)
+assert tp._mtp_ring_cut() is False
+tp.ring_cut = True
+tp.b.snapshot_has_mtp, tp._mtp_ix = (lambda: False), None
 order.clear()
 assert refused(lambda: tp.prefill(tok, slot=5, chunk_start=1024, n_valid=700, snap_at=3072, cut_snap=2))
 tp.kda_snapshot = False
+assert refused(lambda: tp.prefill(tok, slot=5, chunk_start=1024, n_valid=700, snap_at=1664, cut_snap=2))
+tp.kda_snapshot, tp.ring_cut = True, False  # sparse_dsa layers without GLM53_STACK_PREFIX_CUT: no ring at the cut
 assert refused(lambda: tp.prefill(tok, slot=5, chunk_start=1024, n_valid=700, snap_at=1664, cut_snap=2))
 assert order == []
 
@@ -1605,6 +1639,132 @@ sb.prefill_chunk(tok, **kw)
 assert got[0]["cut_snap"] == 2 and got[0]["snap_at"] == 1664 and "cut_snap" not in got[1], got
 sb.tpp = None
 assert refused(lambda: sb.prefill_chunk(tok, snap_at=1664, cut_snap=2, **kw))
+
+# ---- 5. the DSA ring AT the cut (GLM53_STACK_PREFIX_CUT): the slot's ring is the one the same pass rewrote for its
+#         END, so an entry that copied it would differ from a prefill ended at P in every sparse_dsa layer's ring
+#   5a. dsa_ring_rows == the chunk-end ring-rows rule written out inline (knob off: the same ring rows); at the cut it
+#       selects what a chunk that ended at P writes (positions P-4..P-1), not the pass end's
+def ring_rows_inline(chunk_start, n_valid, c):  # the chunk-end ring rows, written out
+    end = chunk_start + n_valid
+    rr = torch.full((1, 32), c, dtype=torch.int32)
+    base = 4 * (end // 4)
+    for j in range(4):
+        pos = base + j if base + j < end else base - 4 + j
+        if 0 <= pos - chunk_start < n_valid:
+            rr[0, j] = pos - chunk_start
+    return rr
+
+
+for c in (128, 1024, 2048, 8192):
+    for s0 in (0, 128, 32768):
+        for n in {1, 2, 3, 4, 5, 127, 128, c // 2 + 3, c - 1, c}:
+            assert torch.equal(PT.dsa_ring_rows(s0, s0 + n, n, c), ring_rows_inline(s0, n, c)), (c, s0, n)
+cut_rows = PT.dsa_ring_rows(32768, 34304, 34304 - 32768, 2048)  # the gate: A's tail [32768, 34467), P 34304
+assert torch.equal(cut_rows, ring_rows_inline(32768, 34304 - 32768, 2048))  # == B_ref's last piece [32768, 34304)
+assert cut_rows[0, :4].tolist() == [1532, 1533, 1534, 1535] and bool((cut_rows[0, 4:] == 2048).all())
+assert ring_rows_inline(32768, 34467 - 32768, 2048)[0, :4].tolist() == [1696, 1697, 1698, 1695]  # the pass end's
+
+
+#   5b. the replay's ring writes on torch stand-ins -- the REAL write_ring / _ring_src / _ring_to / _cut_dsa_ops, with
+#       page_gather and SlotOps as tile-page copies: A's pass [s, e) carrying the cut P writes the ring cut scratch,
+#       _cut_dsa_ops copies it into the entry, which then equals B_ref's slot ring after its chunk [s, P) bitwise; the
+#       slot's ring (a copy from the slot, the negative control) does not; a batched program (_ring_cut_now False) and
+#       knob off (no scratch / no input) write the served ring only
+class Buf:  # a TILE-layout DRAM tensor [rows, 1, 32, 256]: page p = row p // 8, column tile p % 8
+    def __init__(self, addr, t):
+        self.t, self.addr, self.shape, self.padded_shape = t, addr, tuple(t.shape), tuple(t.shape)
+
+    def buffer_address(self):
+        return self.addr
+
+    def page(self, p):
+        return self.t[p // 8, 0, :, (p % 8) * 32 : (p % 8 + 1) * 32]
+
+
+def page_gather(src, table, dst, n_pages, tiles_per_page, ncores=16, scatter=False, **k):
+    assert scatter and tiles_per_page == 1 and n_pages == PT.RING_TILES == 8
+    for i in range(n_pages):  # scatter: dst page table[i] <- src tile i
+        dst.page(int(table[0, i])).copy_(src[0, 0, :, i * 32 : (i + 1) * 32])
+
+
+T5 = SimpleNamespace(**vars(T_))
+T5.pad = lambda t, pads, value: torch.nn.functional.pad(t, (pads[1][0], pads[1][1], pads[0][0], pads[0][1]), value=value)
+T5.embedding = lambda idx, table, layout=None, dtype=None: table[idx.long()]
+real_pg, PT.page_gather, PT.ttnn = PT.page_gather, page_gather, T5
+s, c, P, e = 1024, 512, 1024 + 256, 1024 + 299  # e as 34,467: the pass ends inside a pool, its ring rows wrap
+KG = torch.randn(e + 64, 256, generator=g_)  # every position's [k | g] (fp32, as _kg_rm)
+
+
+def kg_pass(start, n_valid):  # one replay's [k | g] rows: its valid rows' positions, garbage padding rows
+    rows = torch.randn(c, 256, generator=g_) * 100
+    rows[:n_valid] = KG[start : start + n_valid]
+    return rows.reshape(1, 1, c, 256)
+
+
+ring, scr = Buf(0x400, torch.zeros(11, 1, 32, 256, dtype=bf)), Buf(0x500, torch.zeros(1, 1, 32, 256, dtype=bf))
+bufs = {0x400: ring, 0x500: scr}
+pages = lambda slot: torch.arange(8).reshape(1, -1) + 8 * slot  # noqa: E731
+ix = object.__new__(PT.DsaIndexer)
+ix.ring, ix.ring_cut = ring, scr
+ix.tpp = SimpleNamespace(_ring_cut_now=True, ring_cut_pages=torch.arange(8).reshape(1, -1))
+SA, SR, ENT = 0, 2, 8  # A's slot, B_ref's slot, pool entry 0 (virtual slot 8)
+ix.write_ring(kg_pass(s, e - s), SimpleNamespace(ring_rows=PT.dsa_ring_rows(s, e, e - s, c), ring_pages=pages(SA),
+                                                  cut_ring_rows=PT.dsa_ring_rows(s, P, P - s, c)), c)  # fmt: skip
+tp5 = object.__new__(PT.TPPrefill)
+tp5.layers, tp5._mtp_ix, tp5.kv = [SimpleNamespace(kind=SPARSE_DSA, mla=SimpleNamespace(idx=ix))], None, None
+tp5.b = SimpleNamespace(_dsa_ops=lambda kv, dst, src, upto=None: [(1, 0x400, src * 8, 0x400, dst * 8, 8, 2048, 0)])
+
+
+def slot_ops(ops):  # SlotOps kind 1: n pages from (src, page) to (dst, page)
+    for kind, sa, so, da, do_, n, nbytes, _ in ops:
+        assert kind == 1 and nbytes == 2048
+        for k in range(n):
+            bufs[da].page(do_ + k).copy_(bufs[sa].page(so + k).clone())
+
+
+cut_ops = tp5._cut_dsa_ops(ENT, SA, P)
+assert cut_ops == [(1, 0x500, 0, 0x400, ENT * 8, 8, 2048, 0)], cut_ops
+slot_ops(cut_ops)
+# B_ref: a prefill that ENDED at P -- its last chunk [s, P) in the same bucket (other padding rows), no cut
+ci_r = SimpleNamespace(ring_rows=PT.dsa_ring_rows(s, P, P - s, c), ring_pages=pages(SR),
+                       cut_ring_rows=torch.full((1, 32), c))  # fmt: skip
+ix.write_ring(kg_pass(s, P - s), ci_r, c)
+i16 = lambda t: t.contiguous().view(torch.int16)  # noqa: E731
+ref = ring.t[SR]
+assert torch.equal(i16(ring.t[ENT]), i16(ref)), "the in-pass entry's ring != the ring of a prefill ended at P"
+assert torch.equal(ref[0, :4], KG[P - 4 : P].to(bf)) and not bool(ref[0, 4:].any())  # rows 0..3 = positions P-4..P-1
+assert torch.equal(ring.t[SA][0, :4], KG[[e - 3, e - 2, e - 1, e - 4]].to(bf))  # the slot: the pass end's ring ...
+assert not torch.equal(i16(ring.t[SA]), i16(ref))  # ... which a copy from the slot would put into the entry
+calls = []
+PT.page_gather = lambda src, table, dst, *a, **k: calls.append(dst.addr)
+ix.tpp._ring_cut_now = False  # a batched / packed program (never carries a cut)
+ix.write_ring(kg_pass(s, P - s), ci_r, c)
+ix.tpp._ring_cut_now = True
+ix.write_ring(kg_pass(s, P - s), SimpleNamespace(ring_rows=ci_r.ring_rows, ring_pages=ci_r.ring_pages,
+                                                  cut_ring_rows=None), c)  # fmt: skip  # knob off: no input
+ix.ring_cut = None  # knob off: no scratch
+ix.write_ring(kg_pass(s, P - s), ci_r, c)
+assert tp5._cut_dsa_ops(ENT, SA, P) == [(1, 0x400, SA * 8, 0x400, ENT * 8, 8, 2048, 0)]  # no scratch: the slot's
+ix.ring_cut = scr
+ix.write_ring(kg_pass(s, P - s), ci_r, c)  # armed: the served write + the cut's
+assert calls == [0x400, 0x400, 0x400, 0x400, 0x500], calls
+PT.page_gather, PT.ttnn = real_pg, real_ttnn
+
+# ---- 6. TPPrefill.forward (the per-request program, captured per bucket) arms the ring cut write around its layers and
+#         the MTP fill and disarms it before the head; knob off: never armed
+seen = []
+tf = object.__new__(PT.TPPrefill)
+tf.ring_cut, tf._ring_cut_now, tf.sio, tf._probe, tf.persistent, tf.mtp_mode = True, False, None, {}, set(), "trace"
+tf.layers = [SimpleNamespace(L=3), SimpleNamespace(L=7)]
+tf.chunk_inputs, tf.mode, tf.pad_inputs, tf.embed = (lambda c: "ci"), (lambda c: "sp"), (lambda k, r: None), (lambda ci: "x")
+tf.layer = lambda li, x, ci, sp: (seen.append(("layer", li, tf._ring_cut_now)), x)[1]
+tf._mtp_fill = lambda x, c, sp, ci: seen.append(("mtp", tf._ring_cut_now))
+tf.forward(1024, head=False)
+assert seen == [("layer", 0, True), ("layer", 1, True), ("mtp", True)] and tf._ring_cut_now is False, seen
+seen.clear()
+tf.ring_cut = False
+tf.forward(1024, head=False)
+assert seen == [("layer", 0, False), ("layer", 1, False), ("mtp", False)] and tf._ring_cut_now is False, seen
 print("CUT_OK")
 """
 
