@@ -1,47 +1,62 @@
-# t789 notes: low-res first steps on H3 alone (o93, plan #775 task E)
+# t789: low-res first steps on H3 alone (o93, plan #775 task E; continues #780)
 
-Times are PST. Node: blx04 (g15blx04) only, through its broker. Exabox not used: no H3 device job had passed there
-by 00:03 PST 11-27 (#778's 239948 rc=75, 239960 rc=1).
+State at 02:15 PST 2026-11-27 (run 3025). Read this first; do not redo finished work.
 
-## Done
-- Step 1 (sources): the Sol-H3 paper (arXiv 2609.35110) does not give the stage-2 start sigma or a re-noise rule;
-  NVIDIA's upscaler and translator are not released; the community upscaler (HF LBH-123-AI/Minimax_h3_latent_Upscaler)
-  has no loader code we found. Only the interpolation fallback is built: the upscaler arm is not done.
-- Step 2 (CPU): commits 8198dd705f0a and 78921da13bf4 (review fix: the low-res stage always runs dense) on ttp/t789-low-res-first-steps-on-h3-alone-o93-plan, switch
-  `MINIMAX_H3_LOWRES_STEPS=k`, off by default. New test file
-  `models/tt_dit/tests/models/minimax_h3/test_lowres_steps_minimax_h3.py`. 213 passed, 1 skipped with the three spec
-  files and test_decode_order. On the base files the new test fails at import (`LOWRES_STEPS_ENV`).
-  Committed with `SKIP=check-models-do-not-import-tests`: that hook fails on an untouched LTX file of the base
-  (`models/tt_dit/tools/diffvae_bench.py:756`).
-- Build of the worktree: rc 0 (`build789.sh`, 00:03 PST 11-27).
-- Scope of the switch: t2va only (no keyframe or reference rows). DenoiseStep events restart their numbering in
-  stage 2. Low-res steps run dense (Sol's plan is for the full-size rung).
+## Code (done, CPU-checked, reviewed once)
+- Branch `ttp/t789-low-res-first-steps-on-h3-alone-o93-plan`, base f5a3c0431f34, head 78921da13bf4
+  (8198dd705f0a the switch, 78921da13bf4 the review fix: the low-res first stage always runs dense).
+- Switch: `MINIMAX_H3_LOWRES_STEPS=k` (default off, read per request): first k forwards at 672x384, x2 latent
+  upscale, the rest at 1344x768. t2va only. Diff: 3 files, +381/-11.
+- CPU test (213 passed, 1 skipped on the head): see `self_check` in result.json of run 3025; the new test file
+  `models/tt_dit/tests/models/minimax_h3/test_lowres_steps_minimax_h3.py` fails at import on the base.
 
-## Running: chain s1 (launched 00:12 PST 11-27 with `ttp detach chain789`)
-`chain789.sh s1.plan`: one preemptable broker job per line, 600 s limit, resumable.
-1. spike: `eros8 158 dense 0|1|2 5` = 10Eros-Max, 6 s, 8 forwards, dense, seeds 0-4, default against k=1 and k=2.
-2. `post`: `post789.sh` (CPU): contact sheets, VBench (5 dims), audio check.
-3. headline rows: `eros4 243 sol 0|1|2 3` = 10 s, 4 forwards, Sol, 3 timed gens each.
+## Device plan (batched, exabox only; replaces the one-arm blx04 chain s1)
+The old chain `chain789.sh s1` (blx04, one arm per job) was stopped at 01:20 PST with nothing finished: its only
+job (blx04 753) was killed with 0 gens, `s1.done` holding `0` is the chain's exit trap, not a result.
+New plan: one job loads the model once and alternates every k (0 = default, 1, 2) gen by gen, so each A/B shares
+the node, the job and the traces. No tau 0 / tau -100 arms; blx04 job 685's baselines are not re-run.
 
-Where results land:
-- `tt-project/t789/s1.results` (one line per job: id, exit, gens), `s1.done` (0 = all units ok), `s1.post.log`,
-  `s1.safety_stop` (only on a device fault).
-- `/home/smarton/fasth3/data/t789/out/<model>_f<frames>_<arm>_k<k>/`: `results.jsonl` (kind cold|warm|timed; wall_s,
-  sections_s, step_end_s, log = the pipeline's "denoise breakdown" lines, one per resolution stage), `run.log`,
-  `t2v_fox_s<seed>.mp4`, `.audio.npy`.
-- `/home/smarton/fasth3/data/t789/cmp/`: `sheets/s<seed>.png` (rows k=0,1,2), `sheets/detail_s<seed>.png`,
-  `vb/k<k>/vbench.txt`, `k<k>/audio.txt`, `k<k>/listen/*.wav`.
+| run | tree on exabox | node | clip | arm | forwards | k | seeds | timed gens | jobs |
+|---|---|---|---|---|---|---|---|---|---|
+| A `t789-a158` | `t789` (from `tt-project/worktrees/t789`) | bh-glx-120-a07u08 | 6 s, 158 f | dense | 8 then 4 | 0,1,2 | 5 | 30, with clips | 1 build + up to 7 device (expect 5) |
+| B `t789-b243` | `t789b` (from `/home/smarton/fasth3/data/t789/t789b`, detached at the head) | bh-glx-120-a07u02 | 10 s, 243 f | Sol | 4 then 8 | 0,1,2 | 3 | 18, with clips | 1 build + up to 8 device (expect 6) |
 
-## Next step (the wake after `s1.done` exists)
-1. Read `s1.results`; for a failed job quote its last 20 log lines and first error line.
-2. Step 3 findings from the k>0 `results.jsonl` rows: how many warm-ups until steady, cache misses, whether both
-   traces stay resident (a warm gen has two "denoise breakdown" lines with no slow first step).
-3. Spike verdict: look at the 5 sheets and 5 detail sheets, read `vbench.txt` and `audio.txt` for k=1 and k=2.
-   Stop rule: if both clearly fail, outcome rejected, with the clips.
-4. Rows: per-step (steady ms/step of each stage) and whole clip (wall_s) at 6 s 8 forwards dense (spike units) and
-   10 s 4 forwards Sol (headline units). Before numbers already on record for the same C++ base (t764, blx04 job 685):
-   10 s dense 1873-1888 ms/step, Sol 1414 ms/step, wall 13.1-13.2 s at 8 forwards; 6 s dense 1043-1049, Sol 762-763.
-5. If an arm passes: chain s2 for the remaining rows (6 s Sol, 10 s 8 forwards), HyperFlow and LightX2V (Turbo
-   pipeline: check that `_denoise_lowres` applies there), the full gate with a second prompt; else hand off rejected.
-6. Before the final hand-off: `ttp slop --diff f5a3c0431f34..HEAD`, the opus ponytail review, `ttp checks`,
-   `ttp obligation receipt o93`.
+Job count and box time: 2 build jobs (CPU only, 5-11 min each with ccache) + about 11 device jobs of 10 min
+= about 130 box-minutes, cap 15 device jobs (150 min). The old plan was 15+ one-arm jobs (about 4 h).
+The first 2-3 device jobs of each tree only fill its kernel cache (exit 75, `--repeat` reruns them).
+Run A is the spike (step 4: 8 forwards, 5 seeds, default against k=1 and k=2) and gives the 6 s dense rows;
+run B gives the headline 10 s rows (4 forwards first) with Sol at full resolution.
+
+Files: `h3-789.sh` (exabox job script), `test_t789_drive.py` (driver, passed with --with), `submit789.sh`
+(submits A then B through `tt-project/exabox/submit.sh`; run names land in
+`/home/smarton/fasth3/data/t789/exa.runs`, each call's output in `sub-<tag>.log` there), `wait789.sh`
+(retry_when: exit 0 once both runs ended). Results on exabox: `/data/smarton/fasth3/t789/f<frames>_<arm>/`
+(results.jsonl, one line per gen; clips `t2v_fox_f<forwards>_k<k>_s<seed>.mp4` + `.audio.npy`; `done`),
+hard-linked into each run's `out/`.
+
+A first foreground submit of run A at 01:35 PST was cut by my own 285 s timeout during the tree sync; it left
+the tree `t789` at the head and an empty run folder (removed). No Slurm job came of it.
+
+## Next step (the judging wake)
+1. `tt-project/t789/wait789.sh` exits 0 → for each run in exa.runs: `tt-project/exabox/submit.sh status <run>`,
+   then `tt-project/exabox/submit.sh fetch <run>` → `/home/smarton/fasth3/data/exabox/<run>/out/f<frames>_<arm>/`.
+   A run that ended `RUN_RC=1` with exit 75 jobs only ran out of repeats: submit it again (the store resumes).
+   A failing k>0 gen fails the test: its traceback in `job-<id>.out` is the step 3 finding.
+2. Rows from results.jsonl: per-step time per stage (`step_end_s`, the "denoise breakdown" lines), wall, sections;
+   k=0 against k=1/k=2 in the same job. Step 3: do both rungs' traces stay when k alternates (walls of the
+   "warm" gens, cache_misses). Reconcile: per-step saving x steps + stages outside the steps = whole-clip change,
+   residue named. Never an A/B against blx04 numbers.
+3. Quality (CPU on blx04): link the fetched clips to where `post789.sh` expects them (or pass paths), contact
+   sheets, VBench (`tt-project/t444/vb444.py`), audio (`tt-project/t707/audio707.py`); 5 seeds, frame-by-frame
+   look. Stop rule: every arm clearly fails → outcome rejected, with the clips.
+4. If an arm passes: 6 s Sol rows, HyperFlow and LightX2V (check their weight caches exist on exabox first; no
+   conversion inside a measurement job), second prompt, models where default-on is justified.
+5. Before the final hand-off: `ttp slop --diff f5a3c0431f34..HEAD`, `ttp checks`, remove worktree
+   `/home/smarton/fasth3/data/t789/t789b`, `ttp obligation receipt o93`.
+
+## Orders that touched this task
+- msg 1027: exabox jobs are queued at once, no idle-time condition.
+- msg 1050 (common update B): batch, drop ruled-out arms, use both nodes, no weight conversion in a timed job.
+- o126 (msg 1057, 01:33 PST): no fixed 03:00 hold on blx04; its pause lifts when sulphur's hold file is gone and
+  `ttp lock blx04` is allowed. This run's resource is exabox only, so both runs stay on exabox; a later blx04
+  job goes through `blx04-submit.sh`, users first.
