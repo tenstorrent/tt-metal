@@ -224,6 +224,7 @@ Every switch that changes what the model runs is read in one place, [`tt/run_con
 | Variable | Switch | Default |
 |---|---|---|
 | `QWEN38_GDN_DECODE_FUSED` | Fused `gdn_decode` kernel for the GDN decode | `1` |
+| `QWEN38_GDN_DRAM_READERS` | GDN input projection ([qkv \| z \| a \| b]) as a DRAM-sharded decode matmul with this many readers per DRAM bank (`1`-`3`); unset: the interleaved weight. The weight is zero-padded to full bank shards. The output projection keeps the 1D decode config (`QWEN38_DECODE_MATMUL_1D`), faster there. Needs `QWEN38_FUSED_PROJ=1`. **Off by default: with 2 readers the input projection is ~20% faster (46.7 → 37.4 us per chip), but that is ~0.33 ms of an ~89 ms decode step, below the noise, and the padded weight makes prefill 1.4-2% slower. Turn it on (with `2`) only when decode is more DRAM-bound, so that the ~9 us per GDN layer shows in the full model** | unset |
 | `QWEN38_SPARSE_PREFILL` | Sparse MoE experts in prefill | `1` |
 | `QWEN38_SPARSE_MIN_TOKENS` | Fewest tokens per mesh row of a prefill pass that takes the sparse experts (a multiple of 64) | `1024` |
 | `QWEN38_MULTICORE_ROUTER` | Multicore TopK MoE router | `1` |
@@ -241,7 +242,7 @@ Every switch that changes what the model runs is read in one place, [`tt/run_con
 | `QWEN38_PREFIX_CACHE_SNAPSHOTS` | GDN / PLE state snapshots per user with prefix caching (DRAM per chip: the model logs it); at least 1 | `4` |
 | `QWEN35_GDN_STATE_BF16`, `QWEN35_GDN_DECODE_BF16` | bf16 GDN state / decode math; read by the inherited qwen36 GDN as well, not supported: keep unset (bf16 state needs `QWEN38_GDN_DECODE_FUSED=0`) | `0` |
 
-The defaults are what serving runs, so the serving spec sets none of these and the bench, demo and server agree without any variable; a variable is for an experiment against the default. A switch takes `0` or `1`; any other value raises. Always on, with no switch: the fused GDN prefill, QSA sparse attention above 2048 tokens, the fp32 GDN g-gate, the fp8 KV cache of the one-user-per-chip attention. The checkpoint is always `Qwen/Qwen3.8-Flash-Next` at its pinned revision (`QWEN38_HF_REVISION` selects another one).
+The defaults are what serving runs, so the serving spec sets none of these and the bench, demo and server agree without any variable; a variable is for an experiment against the default. A switch takes `0` or `1` (`QWEN38_GDN_DRAM_READERS`: `1`-`3`); any other value raises. Always on, with no switch: the fused GDN prefill, QSA sparse attention above 2048 tokens, the fp32 GDN g-gate, the fp8 KV cache of the one-user-per-chip attention. The checkpoint is always `Qwen/Qwen3.8-Flash-Next` at its pinned revision (`QWEN38_HF_REVISION` selects another one).
 
 Every entry point logs what the built model actually runs, read from its layers, once at start-up and again when it changes:
 

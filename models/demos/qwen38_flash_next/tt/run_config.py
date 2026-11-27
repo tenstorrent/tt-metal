@@ -9,6 +9,7 @@ module is the only Flash-Next code that reads these environment variables (tests
 | Variable                      | Switch                                     | Default |
 |-------------------------------|--------------------------------------------|---------|
 | QWEN38_GDN_DECODE_FUSED       | fused gdn_decode kernel for the GDN decode | 1       |
+| QWEN38_GDN_DRAM_READERS       | DRAM-sharded GDN in-proj, readers per bank | -       |
 | QWEN38_SPARSE_PREFILL         | sparse MoE experts in prefill              | 1       |
 | QWEN38_SPARSE_MIN_TOKENS      | fewest tokens per row of a sparse MoE pass | 1024    |
 | QWEN38_MULTICORE_ROUTER       | multicore TopK MoE router                  | 1       |
@@ -62,6 +63,9 @@ from pathlib import Path
 from loguru import logger
 
 GDN_DECODE_FUSED_ENV = "QWEN38_GDN_DECODE_FUSED"
+# The GDN input projection as a DRAM-sharded decode matmul with this many readers per DRAM bank (1-3, Task 65.4);
+# unset: the interleaved linear.
+GDN_DRAM_READERS_ENV = "QWEN38_GDN_DRAM_READERS"
 SPARSE_PREFILL_ENV = "QWEN38_SPARSE_PREFILL"
 # The fewest tokens per mesh row of a prefill pass that takes the sparse experts (MoEConfig.sparse_min_tokens): a
 # multiple of sparse_moe.SPARSE_TOKEN_MULTIPLE, for tuning the threshold against the dense path.
@@ -133,6 +137,7 @@ PREFIX_CACHE_SNAPSHOTS_ENV = "QWEN38_PREFIX_CACHE_SNAPSHOTS"
 # Every variable this module reads: no other Flash-Next code may read them.
 SWITCH_ENVS = (
     GDN_DECODE_FUSED_ENV,
+    GDN_DRAM_READERS_ENV,
     SPARSE_PREFILL_ENV,
     SPARSE_MIN_TOKENS_ENV,
     MULTICORE_ROUTER_ENV,
@@ -346,6 +351,15 @@ def prefix_snapshots(environ=None):
     return n
 
 
+def gdn_dram_readers(environ=None):
+    """Readers per DRAM bank of the DRAM-sharded GDN in-proj (QWEN38_GDN_DRAM_READERS, 1-3), None when unset."""
+    raw = _environ(environ).get(GDN_DRAM_READERS_ENV)
+    n = int(raw) if raw else None
+    if n not in (None, 1, 2, 3):
+        raise ValueError(f"{GDN_DRAM_READERS_ENV}={n}: expected 1-3 readers per DRAM bank")
+    return n
+
+
 def gdn_state_bf16(environ=None):
     """bf16 GDN recurrent state (QWEN35_GDN_STATE_BF16), read as the inherited qwen36 GDN reads it."""
     return env_flag(GDN_STATE_BF16_ENV, environ=environ)
@@ -361,6 +375,8 @@ class RunConfig:
     """The switches a model is built with. Defaults are what every entry point runs without any variable set."""
 
     gdn_decode_fused: bool = True
+    # The GDN input projection as a DRAM-sharded decode matmul, this many readers per DRAM bank; None: interleaved.
+    gdn_dram_readers: int | None = None
     # The routed experts of a prefill pass run sparsely (tt/sparse_moe.py) from SPARSE_MIN_TOKENS_PER_ROW tokens per
     # row, in both layouts; shorter passes and decode stay dense.
     sparse_prefill: bool = True
@@ -451,6 +467,7 @@ class RunConfig:
             )
         return cls(
             gdn_decode_fused=gdn_decode_fused,
+            gdn_dram_readers=gdn_dram_readers(environ),
             sparse_prefill=env_flag(SPARSE_PREFILL_ENV, default=True, environ=environ),
             sparse_min_tokens=sparse_min_tokens,
             multicore_router=env_flag(MULTICORE_ROUTER_ENV, default=True, environ=environ),
@@ -485,6 +502,7 @@ class RunConfig:
         args.fused_input_proj = self.fused_projections
         args.ngram_preload = self.ngram_preload
         args.ngram_preload_wait_s = self.ngram_preload_wait_s
+        args.gdn_dram_readers = self.gdn_dram_readers
         args.moe_sparse_prefill = self.sparse_prefill
         args.moe_sparse_min_tokens = self.sparse_min_tokens
         args.moe_multicore_router = self.multicore_router
@@ -626,6 +644,11 @@ def active_config(model, traced, sample_on_device=False):
         # n/a with one user per chip: the async all-reduce needs one decode token per row (check_async_tp_reduce).
         "async_tp_reduce": "n/a" if model.slots is not None else _on_off(model.async_tp_reducer.enabled),
         "gdn_decode_fused": _on_off(_same(bool(g.decode_fused) for g in gdn)),
+        # Readers per DRAM bank of the DRAM-sharded GDN input projection (QWEN38_GDN_DRAM_READERS), off: interleaved.
+        "gdn_dram_readers": _same(
+            getattr(args, "gdn_dram_readers", None) if getattr(g, "_dram_sharded", False) else "off" for g in gdn
+        )
+        or "n/a",
         "gdn_state": _same(_state_dtype(g) for g in gdn) or "n/a",
         "tiled_ple": _on_off(_same(bool(p.use_tiled_conv) for p in ple)),
         # n/a in the row layout: the sampling candidates are a slot-decode output.

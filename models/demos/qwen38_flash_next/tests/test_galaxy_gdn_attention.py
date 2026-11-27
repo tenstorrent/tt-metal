@@ -13,11 +13,10 @@ import torch
 
 import ttnn
 from models.demos.blackhole.qwen36.tt.attention.tp import TPAttention, load_attention_weights_tp
-from models.demos.blackhole.qwen36.tt.gdn.tp import load_gdn_weights_tp
 from models.demos.qwen38_flash_next.sim import ON_SIMULATOR
 from models.demos.qwen38_flash_next.tests import hf_reference as ref
 from models.demos.qwen38_flash_next.tests.galaxy import assert_rows_match, parametrize_galaxy, per_device, to_rows
-from models.demos.qwen38_flash_next.tt.gdn import Qwen38GatedDeltaNet
+from models.demos.qwen38_flash_next.tt.gdn import Qwen38GatedDeltaNet, load_gdn_weights
 from models.demos.qwen38_flash_next.tt.model_config import Qwen38FlashNextModelArgs
 from models.tt_transformers.tt.ccl import TT_CCL
 
@@ -50,7 +49,7 @@ def test_gdn_2d_tp_matches_hf(mesh_device, seq_len, decode_fused):
     gdn = Qwen38GatedDeltaNet(
         mesh_device,
         args,
-        load_gdn_weights_tp(mesh_device, ref.state_dict(hf_gdn), args),
+        load_gdn_weights(mesh_device, ref.state_dict(hf_gdn), args),
         TT_CCL(mesh_device),
         decode_fused=decode_fused,
     )
@@ -86,7 +85,7 @@ def test_gdn_2d_tp_fused_decode_trace(mesh_device, seq_len):
     gdn = Qwen38GatedDeltaNet(
         mesh_device,
         args,
-        load_gdn_weights_tp(mesh_device, ref.state_dict(hf_gdn), args),
+        load_gdn_weights(mesh_device, ref.state_dict(hf_gdn), args),
         TT_CCL(mesh_device),
         decode_fused=True,
     )

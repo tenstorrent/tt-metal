@@ -75,6 +75,50 @@ def softplus_add_fp32(a, bias):
     )
 
 
+def load_gdn_qkvzab_dram_sharded(mesh, sd, args, cache_dir=None):
+    """The folded [qkv | z | a | b] GDN input weight, DRAM-sharded for QWEN38_GDN_DRAM_READERS (Task 65.4): folded as
+    qwen36's load_gdn_weights_tp folds it, each chip's columns zero-padded to the full width of its bank shards. The
+    prefill matmul reads a DRAM-sharded weight with partly filled last banks wrongly (test_gdn_dram_sharded_layout);
+    _project_qkvzab slices the padded columns' outputs away."""
+    P = "linear_attn." if any(k.startswith("linear_attn.") for k in sd) else ""
+    qkv_key = P + ("in_proj_qkv.weight" if (P + "in_proj_qkv.weight") in sd else "qkv_proj.weight")
+    qkv = tpc.prepare_gdn_qkv(
+        sd[qkv_key], args.gdn_key_dim, args.gdn_value_dim, args.gdn_nk, args.gdn_dk, args.gdn_nv, args.gdn_dv, args.tp
+    )
+    z, a, b = (sd[P + f"in_proj_{n}.weight"] for n in "zab")
+    qkv_per, z_per, nv_per = args.gdn_qkv_dim_tp, args.gdn_z_dim_tp, args.gdn_nv_tp
+    blocks = []
+    for d in range(args.tp):
+        block = torch.cat(
+            [
+                qkv[d * qkv_per : (d + 1) * qkv_per],
+                z[d * z_per : (d + 1) * z_per],
+                a[d * nv_per : (d + 1) * nv_per],
+                b[d * nv_per : (d + 1) * nv_per],
+            ],
+            dim=0,
+        )
+        blocks.append(torch.nn.functional.pad(block, (0, 0, 0, args.gdn_qkvzab_padded_dim_tp - block.shape[0])))
+    return tpc.shard_w(
+        torch.cat(blocks, dim=0),
+        mesh,
+        dim=-1,
+        memory_config=args.gdn_qkvzab_weight_memcfg,
+        cache_path=None if cache_dir is None else str(cache_dir / "qkvzab.dramshard.padded"),
+        dtype=ttnn.bfloat8_b,
+    )
+
+
+def load_gdn_weights(mesh, sd, args, cache_dir=None):
+    """qwen36's load_gdn_weights_tp; with QWEN38_GDN_DRAM_READERS the folded qkvzab weight it loads interleaved is
+    replaced by the padded DRAM-sharded one (load_gdn_qkvzab_dram_sharded)."""
+    tw = qwen36_gdn.load_gdn_weights_tp(mesh, sd, args, cache_dir=cache_dir)
+    if getattr(args, "gdn_dram_readers", None):
+        ttnn.deallocate(tw["qkvz"])
+        tw["qkvz"] = load_gdn_qkvzab_dram_sharded(mesh, sd, args, cache_dir=cache_dir)
+    return tw
+
+
 @contextmanager
 def _fp32_g_gate():
     saved = qwen36_gdn._softplus_add
@@ -108,6 +152,19 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
         self._keep = None
         self._wide_conv1d_wprep = {}
         self.wide_prefill_max_tokens = int(os.environ.get("QWEN38_GDN_WIDE_PREFILL_MAX_TOKENS", "256"))
+        # DRAM-sharded input projection (QWEN38_GDN_DRAM_READERS): qwen36 then also fuses the prefill all-gather into
+        # the qkvzab matmul, which takes a K-sharded input; the Flash-Next decoder layer gives the GDN the replicated one.
+        self._fuse_agmm = False
+        # The padded DRAM-sharded qkvzab weight (load_gdn_weights with QWEN38_GDN_DRAM_READERS).
+        self._dram_sharded = tw["qkvz"].memory_config().memory_layout == ttnn.TensorMemoryLayout.WIDTH_SHARDED
+
+    def _project_qkvzab(self, x, S, out_mc=None):
+        """qwen36's projection, with a prefill's q / k / v / z / a / b in DRAM as on the interleaved weights: with the
+        DRAM-sharded fused weight qwen36 would place them in L1 (out_mc), where a long chunk's z clashes with the scan
+        kernel's buffers."""
+        if self._fuse_ab and S > tpc.TILE_SIZE:
+            out_mc = None
+        return super()._project_qkvzab(x, S, out_mc=out_mc)
 
     def _conv1d_prefill_optimized(self, qkv, T, conv_state):
         """Depthwise causal conv1d + SiLU via ttnn.conv1d. Returns (out [1,T,C], new_state [1,K-1,C]) DRAM TILE.
