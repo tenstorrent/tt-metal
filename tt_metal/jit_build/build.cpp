@@ -3,8 +3,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "build.hpp"
+#include "kernel_build_job.hpp"
 
 #include "build_cache_telemetry.hpp"
+#include "build_env_manager.hpp"
+#include "genfiles.hpp"
 #include "jit_build_cache.hpp"
 #include "jit_device_config.hpp"
 
@@ -16,8 +19,6 @@
 #include <array>
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
-#include <deque>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -30,7 +31,6 @@
 #include <mutex>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <unordered_map>
 #include <vector>
 #include <unordered_set>
@@ -44,6 +44,7 @@
 #include <fmt/ranges.h>
 
 #include <tt_stl/assert.hpp>
+#include <tt_stl/unreachable.hpp>
 #include "common/executor.hpp"
 #include "common/stable_hash.hpp"
 #include "common/env_lib.hpp"
@@ -746,6 +747,30 @@ JitBuildState::JitBuildState(const JitBuildEnv& env, const JitBuiltStateConfig& 
     }
 }
 
+JitBuildState::JitBuildState(const JitBuildState& other, const JitBuildEnv& env) :
+    env_(env),
+    is_fw_(other.is_fw_),
+    process_defines_at_compile_(other.process_defines_at_compile_),
+    firmware_is_kernel_object_(other.firmware_is_kernel_object_),
+    out_path_(other.out_path_),
+    target_name_(other.target_name_),
+    target_full_path_(other.target_full_path_),
+    cflags_(other.cflags_),
+    defines_(other.defines_),
+    includes_(other.includes_),
+    lflags_(other.lflags_),
+    linker_script_(other.linker_script_),
+    srcs_(other.srcs_),
+    objs_(other.objs_),
+    temp_objs_(other.temp_objs_),
+    extra_link_objs_(other.extra_link_objs_),
+    weakened_firmware_name_(other.weakened_firmware_name_),
+    is_compute_(other.is_compute_),
+    rvv_cflags_(other.rvv_cflags_),
+    default_compile_opt_level_(other.default_compile_opt_level_),
+    default_linker_opt_level_(other.default_linker_opt_level_),
+    build_state_hash_(other.build_state_hash_) {}
+
 static constexpr std::string_view BUILD_STATE_HASH_FILE = ".build_state";
 
 bool JitBuildState::build_state_matches(const string& out_dir) const {
@@ -1350,151 +1375,321 @@ bool jit_build_once_no_wait(size_t hash, const std::function<void()>& build_fn) 
     return status != JitBuildCache::BuildOnceStatus::InProgress;
 }
 
-namespace {
-// Kernel builds queued by dry runs wait in a queue of their own. One feeder thread hands them to the executor through
-// detail::async(), the entry every other user takes, and keeps as many of them outstanding there as the executor has
-// workers, never more: the backlog stays here, not in the executor. A thread that waits for the queue builds from it
-// as well, on top of that. A build names its owner, the build environment manager it reads from, so that the owner
-// can drop its builds before it goes away.
-struct AheadBuild {
-    const void* owner;
-    std::function<size_t()> build;
-};
-std::mutex ahead_mutex;  // guards the state below
-std::condition_variable ahead_changed;
-std::deque<AheadBuild> ahead_queue;
-std::unordered_map<const void*, size_t> ahead_running;  // builds taken off the queue and not finished, per owner
-size_t ahead_in_flight = 0;                             // the sum of ahead_running
-size_t ahead_on_workers = 0;                            // the ones of them the feeder handed to the executor
-size_t ahead_waiters = 0;                               // threads inside wait_for_ahead_builds
-bool ahead_builds_held = false;                         // experiment: queued builds stay in the queue
-bool ahead_feeder_stop = false;
-std::thread ahead_feeder;
-std::atomic<size_t> ahead_built{0};
-// Kernels whose build has been queued in this process; forgotten with the build cache.
-std::unordered_set<size_t> ahead_build_hashes;
-
-// Takes the next build off the queue for the caller to run. Under ahead_mutex.
-AheadBuild take_ahead_build() {
-    AheadBuild item = std::move(ahead_queue.front());
-    ahead_queue.pop_front();
-    ++ahead_in_flight;
-    ++ahead_running[item.owner];
-    return item;
-}
-
-void run_ahead_build(const AheadBuild& item, bool on_worker) {
-    try {
-        ahead_built += item.build();
-    } catch (const std::exception& e) {
-        log_debug(tt::LogBuildKernels, "A kernel build queued by a dry run failed: {}", e.what());
+void build_kernel(
+    const JitBuildEnv& env,
+    const JitBuildSettings& settings,
+    const KernelSource& kernel_src,
+    const KernelBuildPlan& plan) {
+    TT_ASSERT(!plan.targets.empty());
+    switch (plan.genfiles) {
+        case KernelGenfiles::KernelInclude: jit_build_genfiles_kernel_include(env, settings, kernel_src); break;
+        case KernelGenfiles::TriscsSrc: jit_build_genfiles_triscs_src(env, settings, kernel_src); break;
     }
-    const std::lock_guard<std::mutex> lock(ahead_mutex);
-    --ahead_in_flight;
-    ahead_on_workers -= on_worker ? 1 : 0;
-    if (--ahead_running[item.owner] == 0) {
-        ahead_running.erase(item.owner);
-    }
-    ahead_changed.notify_all();
-}
-
-void feed_ahead_builds() {
-    const size_t limit = std::max<size_t>(1, detail::GetExecutor().num_workers());
-    std::unique_lock<std::mutex> lock(ahead_mutex);
-    while (true) {
-        ahead_changed.wait(lock, [&] {
-            const bool may_start = !ahead_builds_held || ahead_waiters > 0;
-            return ahead_feeder_stop || (!ahead_queue.empty() && may_start && ahead_on_workers < limit);
-        });
-        if (ahead_feeder_stop) {
-            return;
+    switch (plan.grouping) {
+        case KernelBuildGrouping::EachInParallel: {
+            std::vector<std::shared_future<void>> events;
+            for (const JitBuildState* target : plan.targets) {
+                launch_build_step([target, &settings] { target->build(&settings); }, events);
+            }
+            sync_build_steps(events);
+            break;
         }
-        auto item = std::make_shared<AheadBuild>(take_ahead_build());
-        ++ahead_on_workers;
-        lock.unlock();
-        detail::async([item] { run_ahead_build(*item, /*on_worker=*/true); });
-        lock.lock();
+        case KernelBuildGrouping::EachInTurn:
+            for (const JitBuildState* target : plan.targets) {
+                jit_build(*target, &settings);
+            }
+            break;
+        case KernelBuildGrouping::CompileFirstLinkAll: jit_build_for_processors(plan.targets, &settings); break;
     }
 }
 
-// Process exit: the backlog is dropped, never run. A build already on a worker finishes there.
-void stop_ahead_builds() {
-    {
-        const std::lock_guard<std::mutex> lock(ahead_mutex);
-        ahead_queue.clear();
-        ahead_feeder_stop = true;
+KernelBuildOnce jit_build_kernel_once(
+    size_t kernel_hash,
+    const std::string& kernel_name,
+    const JitBuildEnv& env,
+    const JitBuildOptions& options,
+    const std::function<void()>& generate,
+    bool no_wait) {
+    const auto build = [&] {
+        try {
+            jit_build_genfiles_descriptors(env, options);
+            generate();
+        } catch (std::runtime_error& ex) {
+            TT_THROW("Failed to generate binaries for {} {}", kernel_name, ex.what());
+        }
+    };
+    if (!no_wait) {
+        if (JitBuildCache::inst().build_once(kernel_hash, build)) {
+            return KernelBuildOnce::BuiltByCaller;
+        }
+        BuildCacheTelemetry::inst().record_jit_once_dedup();
+        return KernelBuildOnce::AlreadyBuilt;
     }
-    ahead_changed.notify_all();
-    if (ahead_feeder.joinable()) {
-        ahead_feeder.join();
+    switch (JitBuildCache::inst().build_once_no_wait(kernel_hash, build)) {
+        case JitBuildCache::BuildOnceStatus::BuiltByCaller: return KernelBuildOnce::BuiltByCaller;
+        case JitBuildCache::BuildOnceStatus::AlreadyBuilt:
+            BuildCacheTelemetry::inst().record_jit_once_dedup();
+            return KernelBuildOnce::AlreadyBuilt;
+        case JitBuildCache::BuildOnceStatus::InProgress: return KernelBuildOnce::InProgress;
     }
+    ttsl::unreachable();
+}
+
+namespace {
+// The queue of jit_build/kernel_build_job.hpp: one entry per kernel hash that was ever claimed since the build cache was
+// last cleared. It owns no thread and registers nothing for process exit. It is never destroyed: a list that was not
+// built is memory the process gives back when it ends, and nothing of it runs then.
+struct QueuedBuilds {
+    struct Entry {
+        QueuedBuildState state = QueuedBuildState::NotListed;
+        std::shared_ptr<const KernelBuildJob> job;  // while Listed, once handed over
+    };
+    std::mutex mutex;  // guards everything below
+    std::unordered_map<size_t, Entry> entries;
+    std::vector<size_t> listed;  // the hashes that have a job, in the order they were listed
+    QueuedBuildsResult total;
+};
+
+QueuedBuilds& queued_builds() {
+    static auto* const queue = new QueuedBuilds;
+    return *queue;
+}
+
+// The line of an error message that says most: the compiler's first "error:" line, else the message of a TT_THROW
+// (the line after "info:"), else the first line.
+std::string first_error_line(std::string_view what) {
+    constexpr size_t max_length = 400;
+    const auto line_at = [&](size_t pos) {
+        const size_t begin = what.rfind('\n', pos) == std::string_view::npos ? 0 : what.rfind('\n', pos) + 1;
+        const size_t end = std::min(what.find('\n', pos), what.size());
+        return std::string(what.substr(begin, std::min(end - begin, max_length)));
+    };
+    if (const size_t pos = what.find("error:"); pos != std::string_view::npos) {
+        return line_at(pos);
+    }
+    if (const size_t pos = what.rfind("\ninfo:\n"); pos != std::string_view::npos && pos + 7 < what.size()) {
+        return line_at(pos + 7);
+    }
+    const size_t first = what.find_first_not_of('\n');
+    return first == std::string_view::npos ? std::string("no message") : line_at(first);
+}
+
+// Records the end of a build. `stage` is the result of the stage that ran it.
+void end_build(
+    QueuedBuildsResult& stage,
+    size_t kernel_hash,
+    const std::string& kernel_name,
+    QueuedBuildState state,
+    bool built_here,
+    const std::string& error) noexcept {
+    auto& queue = queued_builds();
+    const std::lock_guard<std::mutex> lock(queue.mutex);
+    queue.entries[kernel_hash] = {.state = state, .job = nullptr};
+    for (QueuedBuildsResult* result : {&stage, &queue.total}) {
+        switch (state) {
+            case QueuedBuildState::Built: result->built += built_here ? 1 : 0; break;
+            case QueuedBuildState::Failed:
+                result->failed++;
+                result->failures.push_back(kernel_name + ": " + error);
+                break;
+            default: result->dropped++; break;
+        }
+    }
+}
+
+// What a build reads besides the tree it is built from. A kernel given as a file is compiled from that file.
+bool inputs_present(const KernelBuildJob& job) {
+    std::error_code ec;
+    return job.source.source_type_ != KernelSource::FILE_PATH || fs::exists(job.source.path_, ec);
+}
+
+// One job of the local stage. Nothing leaves it: whatever happens, the job's end is recorded.
+void run_queued_build(const KernelBuildJob& job, QueuedBuildsResult& stage, std::mutex& stage_mutex) noexcept {
+    QueuedBuildState state = QueuedBuildState::Failed;
+    bool built_here = false;
+    std::string error = "unknown error";
+    try {
+        if (!inputs_present(job)) {
+            state = QueuedBuildState::Dropped;
+        } else {
+            // No wait when another thread is building this kernel: that build's result is the one in use.
+            switch (jit_build_kernel_once(
+                job.kernel_hash,
+                job.kernel_name,
+                job.env->build_env,
+                job.options,
+                [&] { build_kernel(job.env->build_env, *job.settings, job.source, job.plan); },
+                /*no_wait=*/true)) {
+                case KernelBuildOnce::BuiltByCaller:
+                    built_here = true;
+                    state = QueuedBuildState::Built;
+                    break;
+                case KernelBuildOnce::AlreadyBuilt: state = QueuedBuildState::Built; break;
+                case KernelBuildOnce::InProgress: state = QueuedBuildState::Dropped; break;
+            }
+        }
+    } catch (const std::exception& e) {
+        error = first_error_line(e.what());
+    } catch (...) {
+        error = "an exception that is not a std::exception";
+    }
+    if (state == QueuedBuildState::Failed) {
+        try {
+            log_warning(tt::LogBuildKernels, "A kernel build queued by a dry run failed: {}: {}", job.kernel_name, error);
+        } catch (...) {
+        }
+    }
+    const std::lock_guard<std::mutex> lock(stage_mutex);
+    end_build(stage, job.kernel_hash, job.kernel_name, state, built_here, error);
 }
 }  // namespace
 
-void hold_ahead_builds(bool hold) {
-    {
-        const std::lock_guard<std::mutex> lock(ahead_mutex);
-        ahead_builds_held = hold;
+bool claim_kernel_build(size_t kernel_hash) {
+    auto& queue = queued_builds();
+    const std::lock_guard<std::mutex> lock(queue.mutex);
+    auto& entry = queue.entries[kernel_hash];
+    switch (entry.state) {
+        case QueuedBuildState::Listed:
+        case QueuedBuildState::Building:
+        case QueuedBuildState::Built: return false;
+        case QueuedBuildState::NotListed:
+        case QueuedBuildState::Failed:
+        case QueuedBuildState::Dropped: break;
     }
-    ahead_changed.notify_all();
+    entry.state = QueuedBuildState::Listed;
+    return true;
 }
 
-bool first_ahead_build_of(size_t kernel_hash) {
-    const std::lock_guard<std::mutex> lock(ahead_mutex);
-    return ahead_build_hashes.insert(kernel_hash).second;
+void list_kernel_build(KernelBuildJob job) {
+    auto shared = std::make_shared<const KernelBuildJob>(std::move(job));
+    auto& queue = queued_builds();
+    const std::lock_guard<std::mutex> lock(queue.mutex);
+    auto& entry = queue.entries[shared->kernel_hash];
+    TT_ASSERT(entry.state == QueuedBuildState::Listed && !entry.job, "A kernel build is listed for a claimed hash");
+    queue.listed.push_back(shared->kernel_hash);
+    entry.job = std::move(shared);
 }
 
-void queue_ahead_build(const void* owner, std::function<size_t()> build_fn) {
-    {
-        const std::lock_guard<std::mutex> lock(ahead_mutex);
-        ahead_queue.push_back({owner, std::move(build_fn)});
-        if (!ahead_feeder.joinable() && !ahead_feeder_stop) {
-            // The executor exists before the exit handler is registered, so it is destroyed after the handler ran.
-            detail::GetExecutor();
-            ahead_feeder = std::thread(feed_ahead_builds);
-            std::atexit(stop_ahead_builds);
+void unclaim_kernel_build(size_t kernel_hash) {
+    auto& queue = queued_builds();
+    const std::lock_guard<std::mutex> lock(queue.mutex);
+    if (auto it = queue.entries.find(kernel_hash);
+        it != queue.entries.end() && it->second.state == QueuedBuildState::Listed && !it->second.job) {
+        queue.entries.erase(it);
+    }
+}
+
+QueuedBuildState queued_build_state(size_t kernel_hash) {
+    auto& queue = queued_builds();
+    const std::lock_guard<std::mutex> lock(queue.mutex);
+    const auto it = queue.entries.find(kernel_hash);
+    return it == queue.entries.end() ? QueuedBuildState::NotListed : it->second.state;
+}
+
+namespace {
+std::vector<std::shared_ptr<const KernelBuildJob>> take_listed() {
+    auto& queue = queued_builds();
+    const std::lock_guard<std::mutex> lock(queue.mutex);
+    std::vector<std::shared_ptr<const KernelBuildJob>> jobs;
+    jobs.reserve(queue.listed.size());
+    for (const size_t hash : queue.listed) {
+        auto& entry = queue.entries[hash];
+        // A hash claimed again after its job was taken has no job yet; its listing follows.
+        if (entry.state == QueuedBuildState::Listed && entry.job) {
+            entry.state = QueuedBuildState::Building;
+            jobs.push_back(std::move(entry.job));
         }
     }
-    ahead_changed.notify_all();
+    queue.listed.clear();
+    return jobs;
 }
+}  // namespace
 
-size_t wait_for_ahead_builds(bool drop_queued) {
-    std::unique_lock<std::mutex> lock(ahead_mutex);
-    if (drop_queued) {
-        ahead_queue.clear();
+std::vector<KernelBuildJob> take_listed_kernel_builds() {
+    std::vector<KernelBuildJob> jobs;
+    for (const auto& job : take_listed()) {
+        jobs.push_back(*job);
     }
-    // A wait also starts held builds, and the waiting thread builds too, beside the ones on the workers.
-    ++ahead_waiters;
-    ahead_changed.notify_all();
-    while (!ahead_queue.empty()) {
-        const AheadBuild item = take_ahead_build();
-        lock.unlock();
-        run_ahead_build(item, /*on_worker=*/false);
-        lock.lock();
+    return jobs;
+}
+
+void end_kernel_build(const KernelBuildJob& job, QueuedBuildState state, const std::string& error) {
+    TT_ASSERT(
+        state == QueuedBuildState::Built || state == QueuedBuildState::Failed || state == QueuedBuildState::Dropped);
+    QueuedBuildsResult stage;
+    end_build(stage, job.kernel_hash, job.kernel_name, state, /*built_here=*/true, first_error_line(error));
+}
+
+QueuedBuildsResult build_queued_kernels(bool drop_listed) {
+    QueuedBuildsResult stage;
+    std::mutex stage_mutex;
+    try {
+        const auto jobs = take_listed();
+        if (drop_listed) {
+            for (const auto& job : jobs) {
+                end_build(stage, job->kernel_hash, job->kernel_name, QueuedBuildState::Dropped, false, {});
+            }
+            return stage;
+        }
+        if (jobs.empty()) {
+            return stage;
+        }
+        // Runners take the jobs in the order they were listed. One runs here; the others are handed to the executor
+        // through its public entry, as many as it has workers at most, so at no time more of this stage's tasks are
+        // outstanding there than it has workers. A runner the executor declines to take runs on this thread.
+        std::atomic<size_t> next{0};
+        const auto run_jobs = [&]() noexcept {
+            for (size_t i = next.fetch_add(1); i < jobs.size(); i = next.fetch_add(1)) {
+                run_queued_build(*jobs[i], stage, stage_mutex);
+            }
+        };
+        const size_t runners = std::min(jobs.size() - 1, std::max<size_t>(1, detail::GetExecutor().num_workers()));
+        std::vector<std::shared_future<void>> on_executor;
+        on_executor.reserve(runners);
+        try {
+            for (size_t i = 0; i < runners && next.load() < jobs.size(); i++) {
+                on_executor.push_back(detail::async(run_jobs));
+            }
+        } catch (...) {
+            // The executor took no more: the runners it has, and this thread, build the rest.
+        }
+        run_jobs();
+        for (auto& runner : on_executor) {
+            try {
+                runner.get();
+            } catch (...) {
+            }
+        }
+    } catch (...) {
+        try {
+            log_warning(tt::LogBuildKernels, "The stage of kernel builds queued by dry runs ended early");
+        } catch (...) {
+        }
     }
-    ahead_changed.wait(lock, [] { return ahead_queue.empty() && ahead_in_flight == 0; });
-    --ahead_waiters;
-    return ahead_built;
+    return stage;
 }
 
-void drop_ahead_builds_of(const void* owner) {
-    std::unique_lock<std::mutex> lock(ahead_mutex);
-    std::erase_if(ahead_queue, [owner](const AheadBuild& item) { return item.owner == owner; });
-    ahead_changed.wait(lock, [owner] { return !ahead_running.contains(owner); });
+QueuedBuildsResult queued_builds_result() {
+    auto& queue = queued_builds();
+    const std::lock_guard<std::mutex> lock(queue.mutex);
+    return queue.total;
 }
 
-size_t ahead_builds_built() { return ahead_built; }
-
-bool ahead_builds_pending() {
-    const std::lock_guard<std::mutex> lock(ahead_mutex);
-    return !ahead_queue.empty() || ahead_in_flight > 0;
+size_t queued_builds_listed() {
+    auto& queue = queued_builds();
+    const std::lock_guard<std::mutex> lock(queue.mutex);
+    return queue.listed.size();
 }
 
 void jit_build_cache_clear() {
     JitBuildCache::inst().clear();
     {
-        const std::lock_guard<std::mutex> lock(ahead_mutex);
-        ahead_build_hashes.clear();
+        // What the queue built can be built again; a listed job is still wanted, and a running one ends by itself.
+        auto& queue = queued_builds();
+        const std::lock_guard<std::mutex> lock(queue.mutex);
+        std::erase_if(queue.entries, [](const auto& entry) {
+            return entry.second.state != QueuedBuildState::Listed && entry.second.state != QueuedBuildState::Building;
+        });
     }
     jit_build::clear_file_hash_cache();
 }

@@ -25,8 +25,6 @@
 
 namespace tt::tt_metal {
 
-BuildEnvManager::~BuildEnvManager() { drop_ahead_builds_of(this); }
-
 BuildEnvManager::BuildEnvManager(const Hal& hal) {
     uint32_t kernel_index = 0;
     uint32_t firmware_index = 0;
@@ -168,7 +166,6 @@ void BuildEnvManager::add_build_env(
     const std::lock_guard<std::mutex> lock(this->lock);
     uint64_t build_key = compute_build_key(dev_config, rtoptions);
     auto device_kernel_defines = initialize_device_kernel_defines(dev_config);
-    device_configs_[device_id] = dev_config;
     frozen_build_envs_.erase(device_id);
     auto& dev_build_env = device_id_to_build_env_[device_id];
     dev_build_env.build_env.init(build_key, dev_config, rtoptions, device_kernel_defines);
@@ -194,11 +191,20 @@ std::shared_ptr<const DeviceBuildEnv> BuildEnvManager::frozen_build_env(ChipId d
     TT_ASSERT(device_id_to_build_env_.contains(device_id), "Couldn't find build env for device {}.", device_id);
     auto& frozen = frozen_build_envs_[device_id];
     if (!frozen) {
+        const DeviceBuildEnv& live = device_id_to_build_env_[device_id];
         auto copy = std::make_shared<DeviceBuildEnv>();
-        copy->build_env = device_id_to_build_env_[device_id].build_env;
-        // Constructed on the copy while it still reads the runtime options; the states keep referring to it.
-        copy->kernel_build_states = create_build_state(copy->build_env, device_configs_.at(device_id), false);
+        copy->build_env = live.build_env;
         copy->build_env.freeze();
+        copy->firmware_precompiled = live.firmware_precompiled;
+        // Exact copies of the build states, reading the copied environment.
+        for (const auto& [from, to] :
+             {std::pair{&live.kernel_build_states, &copy->kernel_build_states},
+              std::pair{&live.firmware_build_states, &copy->firmware_build_states}}) {
+            to->reserve(from->size());
+            for (const JitBuildState& state : *from) {
+                to->emplace_back(state, copy->build_env);
+            }
+        }
         frozen = std::move(copy);
     }
     return frozen;

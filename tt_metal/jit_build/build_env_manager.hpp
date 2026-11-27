@@ -13,7 +13,6 @@
 #include <vector>
 
 #include "build.hpp"
-#include "jit_device_config.hpp"
 #include <tt-umd/types/cluster_descriptor_types.hpp>
 
 namespace tt::tt_metal {
@@ -44,9 +43,7 @@ struct BuildEnvInfo {
 class BuildEnvManager {
 public:
     explicit BuildEnvManager(const Hal& hal);
-    // Kernel builds queued by a dry run read this manager's build environments: the ones that have not started are
-    // dropped and the running ones are waited for.
-    ~BuildEnvManager();
+    ~BuildEnvManager() = default;
     BuildEnvManager(const BuildEnvManager&) = delete;
     BuildEnvManager& operator=(const BuildEnvManager&) = delete;
     BuildEnvManager(BuildEnvManager&&) = delete;
@@ -58,11 +55,11 @@ public:
 
     // Getter functions for build envs/keys/states
     const DeviceBuildEnv& get_device_build_env(ChipId device_id);
-    // A copy of the device's build environment and kernel build states for kernel builds queued by a dry run
-    // (experimental/dry_run.hpp). It holds the option values a build reads and no pointer into this manager or its
-    // context, and each queued build shares its ownership: the build may run after the device has closed, the
-    // environment has changed or the context is gone. One copy serves the builds queued until the device's
-    // environment is made anew.
+    // An immutable copy of the device's build environment and build states for kernel builds queued by a dry run
+    // (jit_build/kernel_build_job.hpp). It holds the option values a build reads and no pointer into this manager, its
+    // context or the runtime options, and every job made from it shares its ownership: a job is built after the
+    // device has closed, and may be built after the environment has changed or the manager is gone. One copy serves
+    // the jobs made until the device's environment is made anew.
     std::shared_ptr<const DeviceBuildEnv> frozen_build_env(ChipId device_id);
 
     // Helper functions to extract build states from the build env.
@@ -97,8 +94,7 @@ public:
 
 private:
     std::unordered_map<ChipId, DeviceBuildEnv> device_id_to_build_env_;
-    // For frozen_build_env: what each device's environment was made from, and its current frozen copy.
-    std::unordered_map<ChipId, JitDeviceConfig> device_configs_;
+    // For frozen_build_env: each device's current frozen copy.
     std::unordered_map<ChipId, std::shared_ptr<const DeviceBuildEnv>> frozen_build_envs_;
 
     // A device-agnostic mapping from programmable_core_type and processor_class to unique index + processor_type_count.

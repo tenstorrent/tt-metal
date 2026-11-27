@@ -7,9 +7,11 @@
 #include <bitset>
 #include <span>
 #include <tt_stl/aligned_allocator.hpp>
+#include <tt_stl/assert.hpp>
 #include <functional>
 #include <future>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -27,6 +29,7 @@ class RunTimeOptions;
 namespace tt::tt_metal {
 
 struct JitDeviceConfig;
+struct KernelSource;
 class Hal;
 
 static constexpr uint32_t CACHE_LINE_ALIGNMENT = 64;
@@ -69,7 +72,11 @@ public:
 
     tt::ARCH get_arch() const { return arch_; }
     uint32_t get_max_dfbs() const { return max_dfbs_; };
-    const tt::llrt::RunTimeOptions& get_rtoptions() const { return *rtoptions_; }
+    // Not on a frozen environment (freeze()): it has no runtime options, and a build must not ask for them.
+    const tt::llrt::RunTimeOptions& get_rtoptions() const {
+        TT_FATAL(rtoptions_ != nullptr, "A frozen build environment has no runtime options");
+        return *rtoptions_;
+    }
     // The runtime options a build reads while it runs: live, or the values freeze() took.
     struct BuildTimeOptions {
         bool force_jit_compile = false;
@@ -82,8 +89,7 @@ public:
     };
     BuildTimeOptions build_time_options() const;
     // Take the build-time option values now and drop the pointer to the runtime options, so that builds on this
-    // environment read nothing of the context it was made in. For a copy whose build states are already constructed
-    // (BuildEnvManager::frozen_build_env).
+    // environment read nothing of the context it was made in. For a copy (BuildEnvManager::frozen_build_env).
     void freeze();
     const std::string& get_root_path() const { return root_; }
     const std::string& get_out_root_path() const { return out_root_; }
@@ -190,6 +196,10 @@ protected:
 
 public:
     JitBuildState(const JitBuildEnv& env, const JitBuiltStateConfig& build_config, const Hal& hal);
+    // `other` as it is, reading `env`, which is a copy of the environment `other` reads. For
+    // BuildEnvManager::frozen_build_env: a copied environment gets exact copies of its build states, with no second
+    // pass over the runtime options or the HAL.
+    JitBuildState(const JitBuildState& other, const JitBuildEnv& env);
 
     void build(const JitBuildSettings* settings, std::span<const JitBuildState* const> link_targets = {}) const;
 
@@ -251,29 +261,51 @@ void jit_build_once(size_t hash, const std::function<void()>& build_fn);
 // another thread builds the same hash.
 bool jit_build_once_no_wait(size_t hash, const std::function<void()>& build_fn);
 
-// Queue a kernel build for a dry run (experimental/dry_run.hpp). It waits in a queue of its own and reaches an
-// executor worker through detail::async(), after the builds queued before it; one worker is left free of queued
-// builds. build_fn returns how many kernels it built. Nothing waits for it, and a failure is dropped: the program that
-// needs the kernel builds it again and reports the failure itself. owner is the build environment manager the build
-// reads from: it drops its builds before it is destroyed. At process exit the queue is dropped, not run.
-void queue_ahead_build(const void* owner, std::function<size_t()> build_fn);
-// Drop the owner's builds that have not started and wait for its running ones.
-void drop_ahead_builds_of(const void* owner);
-// True the first time it is asked about a kernel hash since the build cache was last cleared. Each test builds its
-// programs anew, so a dry pass meets the same kernel many times; it is queued once.
-bool first_ahead_build_of(size_t kernel_hash);
-// Wait for the queued builds; with drop_queued, the ones that have not started are dropped instead of run. The
-// waiting thread runs queued builds itself.
-// Returns how many kernels queued builds have built in this process.
-size_t wait_for_ahead_builds(bool drop_queued = false);
-// How many kernels queued builds have built in this process so far. Does not wait.
-size_t ahead_builds_built();
-// Whether a queued build has not finished yet.
-bool ahead_builds_pending();
-// Experiment: while held, queued builds are recorded but not started; releasing the hold, or a wait, starts them.
-void hold_ahead_builds(bool hold);
+// ---- One kernel's build, on values -------------------------------------------------------------------------------
+//
+// A kernel is built by one routine, build_kernel(), from four inputs: the build environment, the kernel's settings
+// (JitBuildSettings), its source and a plan. The constructor path (Kernel::build_task) gives it the live kernel and the
+// device's environment; a build queued by a dry run gives it a KernelBuildJob's own copies.
 
-// Clear the JIT build cache so that subsequent jit_build_once() calls re-execute.
+// Which source files the build generates before it compiles.
+enum class KernelGenfiles : uint8_t { KernelInclude, TriscsSrc };
+// How the kernel's targets are built.
+//   EachInParallel: every target compiles and links on its own, the targets side by side on the executor.
+//   EachInTurn: the same, one target after the other.
+//   CompileFirstLinkAll: the first target compiles, every target (the first included) links those objects.
+enum class KernelBuildGrouping : uint8_t { EachInParallel, EachInTurn, CompileFirstLinkAll };
+
+// What a kernel class knows about its build besides its settings. The targets are build states of the
+// DeviceBuildEnv the plan was made for, which has to outlive the plan.
+struct KernelBuildPlan {
+    KernelGenfiles genfiles = KernelGenfiles::KernelInclude;
+    KernelBuildGrouping grouping = KernelBuildGrouping::EachInTurn;
+    std::vector<const JitBuildState*> targets;
+};
+
+// Writes the kernel's generated sources and builds every target of the plan.
+void build_kernel(
+    const JitBuildEnv& env,
+    const JitBuildSettings& settings,
+    const KernelSource& kernel_src,
+    const KernelBuildPlan& plan);
+
+// The one wrapper around a kernel's build, for the constructor path and for queued builds alike: under
+// JitBuildCache (once per kernel_hash in the process) it writes the descriptor files of `options` and runs
+// `generate`, which writes the generated sources, compiles and links. A std::runtime_error from either is thrown on
+// as "Failed to generate binaries for <kernel_name> <what>". With no_wait it returns InProgress instead of waiting
+// while another thread builds the same hash.
+enum class KernelBuildOnce : uint8_t { BuiltByCaller, AlreadyBuilt, InProgress };
+KernelBuildOnce jit_build_kernel_once(
+    size_t kernel_hash,
+    const std::string& kernel_name,
+    const JitBuildEnv& env,
+    const JitBuildOptions& options,
+    const std::function<void()>& generate,
+    bool no_wait = false);
+
+// Clear the JIT build cache so that subsequent jit_build_once() calls re-execute. The queue of jit_build/kernel_build_job.hpp
+// forgets the hashes it has built, failed or dropped; listed jobs stay listed.
 void jit_build_cache_clear();
 
 }  // namespace tt::tt_metal
