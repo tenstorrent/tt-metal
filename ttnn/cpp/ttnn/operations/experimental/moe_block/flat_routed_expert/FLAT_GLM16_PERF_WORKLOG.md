@@ -1048,3 +1048,21 @@ Under weight-like DRAM load (dram_mix's role 3: N readers a bank on the free cor
   the same bytes costs them nothing. Under that load the NOC0 multicast itself drops to ~40-52 GB/s; NOC1 holds 58.
 - The op's FLAT_X_MCAST=7 (linked within a super-block: 8 packets, ~60 GB/s alone) issued at ~53 GB/s in the op -
   consistent; its loss was the 40-core lockstep, and it would also take a quarter of the weight stream.
+
+Why NOC1 multicast was slower (mcast_bench, 8704 B pieces, GB/s; no other traffic):
+
+| case | NOC0 | NOC1 |
+|---|---|---|
+| west 4 wide x 10 tall from (1,4), unlinked / linked 16 / whole stream | 26.1 / 68.4 / 79.1 | 17.3 / 57.8 / 66.6 |
+| same from (6,9) (south-east of it) | 19.3 / 64.5 / 79.0 | 24.4 / 60.6 / 65.8 |
+| 10 wide x 4 tall (0..9 x 0..3) from (0,5), unlinked / whole | 19.0 / 65.3 | 20.1 / 80.4 |
+| one column (10) / one row (8), whole | 80.7 / 77.7 | 76.6 / 77.7 |
+| unicast, 1 hop / wrapping round the row | 80.9 | 81.0 / 80.9 |
+| west, whole stream, on the other RISC (BRISC NOC0 / NCRISC NOC1) | 79.1 | 66.6 |
+
+- Unlinked: the route from the sender to the NoC's start corner sets it (NOC0 enters at the north-west corner, NOC1
+  at the south-east): from (1,4), west of the rectangle, NOC0 is faster; from (6,9) NOC1 is.
+- Linked: the tree's shape. The NoC's first dimension (NOC0 X, NOC1 Y) is the trunk, every trunk router forks a branch
+  along the second. A 10-long trunk caps at ~65-67 GB/s, a 4-long one runs at the unicast rate (~79-80): the 4 x 10
+  west rectangle is fast on NOC0 (trunk 4) and slow on NOC1 (trunk 10); transposed, the other way round. Not the RISC,
+  not NOC1 itself (its unicast is full rate).
