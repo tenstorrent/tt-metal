@@ -161,8 +161,8 @@ def test_turns_of_several_conversations(policy, queue):
 
 
 def test_restart_on_a_finer_grid():
-    """ServeConfig(grid=) / an engine's ``grid``: a continued conversation restarts at keep // grid * grid, so a turn
-    that adds fewer tokens than a pass holds takes ONE pass wherever the previous prompt ended."""
+    """ServeConfig(grid=) / an engine's ``grid``: a continued conversation restarts on the grid below its last kept
+    row, so a turn that adds fewer tokens than a pass holds takes ONE pass wherever the previous prompt ended."""
     cfg, eng, sched, client = make(kv_tokens=40 * FRAME, grid=32)
     assert sched.grid == sched.store.grid == eng.grid == 32
     rng = np.random.default_rng(2)
@@ -176,7 +176,8 @@ def test_restart_on_a_finer_grid():
     on_period = []
     for r, f in zip(second, first):
         assert r.kind == "continue" and r.key == f.key and r.shared == f.n
-        assert r.restart == f.n // 32 * 32 and r.passes == 1, (r.restart, r.passes)
+        # (the grid below the previous prompt's last row: that row is the first turn's decode pass's, never kept)
+        assert r.restart == (f.n - 1) // 32 * 32 and r.passes == 1, (r.restart, r.passes)
         assert ("prefill", r.restart, r.n) in eng.ops
         on_period.append(-(-(r.n - f.n // CHUNK * CHUNK) // CHUNK))
     assert on_period == [1, 1, 2, 2]  # (what the same turns take when a pass starts on the 4,096 grid)
@@ -184,13 +185,21 @@ def test_restart_on_a_finer_grid():
     longer = np.concatenate([convs[0], rng.integers(0, 120000, 9000).astype(np.int32)])
     r = client.send(longer, 2)
     client.wait(r)
-    start = second[0].n // 32 * 32
+    start = (second[0].n - 1) // 32 * 32
     assert r.restart == start and r.passes == 3
     assert [op for op in eng.ops if op[0] == "prefill"][-3:] == [
         ("prefill", start, start + CHUNK),
         ("prefill", start + CHUNK, start + 2 * CHUNK),
         ("prefill", start + 2 * CHUNK, r.n),
     ]
+    # a prompt that ends ON the grid, then a turn that keeps all of it: its last row is the one the first turn's
+    # decode pass wrote, so the restart is one grid step below (never above a decode-written row)
+    on_grid = rng.integers(0, 120000, 13 * 512).astype(np.int32)
+    a = client.send(on_grid, 2)
+    client.wait(a)
+    b = client.send(np.concatenate([on_grid, rng.integers(0, 120000, 300).astype(np.int32)]), 2)
+    client.wait(b)
+    assert b.kind == "continue" and b.shared == a.n and b.restart == a.n - 32 and b.passes == 1
     sched.store.check()
     sched.stop()
     assert sched.fatal is None

@@ -299,13 +299,19 @@ class KvStore:
         self.touch(key)
         want = conv.cached if shared_prefix is None else shared_prefix
         keep = min(conv.cached, want)
+        # On a finer grid the restart never keeps the conversation's LAST cached row: the previous request's first
+        # decode pass wrote it over the prefill's (the step of the last prompt token), so a prompt that keeps all of
+        # the previous one and ends on the grid would otherwise restart above a decode-written row; with this the
+        # rows below a restart are the prefill's, as in a prompt brought in fresh. (On the period the restart is
+        # left as it always was.)
+        rows = keep if self.grid == PERIOD else min(keep, max(conv.cached - 1, 0))
         reprefill = max(min(want, conv.evicted_cached) - keep, 0)
         self.stats.reprefill_tokens += reprefill
         conv.evicted_cached = 0
         conv.cached = keep  # what follows is overwritten by this request's prefill and decode
         return Grant(
             keep=keep,
-            restart=keep // self.grid * self.grid,
+            restart=rows // self.grid * self.grid,
             frames=list(conv.frames),
             new_frames=conv.frames[len(before) :] if conv.frames[: len(before)] == before else list(conv.frames),
             reprefill=reprefill,

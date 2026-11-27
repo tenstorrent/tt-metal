@@ -489,16 +489,24 @@ def fine_grid(eng, label):
     # the pass times of record, in one sitting
     full_start = max(on_period - CHUNK, 0)
     record = {}
-    for name, start, end in (
+    on_tile = ctx // 32 * 32
+    cases = [
         (f"a full pass [{full_start}, {full_start + CHUNK})", full_start, min(full_start + CHUNK, n)),
         (f"the period's last pass [{on_period}, {n}): {n - on_period} tokens", on_period, min(on_period + CHUNK, n)),
         (f"the fine pass [{on_grid}, {n}): {n - on_grid} tokens", on_grid, min(on_grid + CHUNK, n)),
-    ):
+    ]
+    if on_tile != on_grid:  # (timing only, last: what a pass of the delta alone would take; it leaves rows of a grid of 32)
+        cases.append((f"timing only, a start on the 32-row tile [{on_tile}, {n}): {n - on_tile} tokens", on_tile, n))
+    for name, start, end in cases:
         ts = []
-        for _ in range(reps):
-            t0 = time.perf_counter()
-            eng.prefill_pass(start, end, second)
-            ts.append(time.perf_counter() - t0)
+        model.prefill_grid = 32 if start % grid else grid
+        try:
+            for _ in range(reps):
+                t0 = time.perf_counter()
+                eng.prefill_pass(start, end, second)
+                ts.append(time.perf_counter() - t0)
+        finally:
+            model.prefill_grid = grid
         record[name] = f"min {1e3 * min(ts):.1f} median {1e3 * sorted(ts)[len(ts) // 2]:.1f} max {1e3 * max(ts):.1f} ms"
     status = {} if is_mock() else model.status()
     logger.info(
@@ -778,7 +786,8 @@ def scheduled(model, label):
             for c, r, f in zip(convs, second, first):
                 if f.n >= CHUNK:
                     assert r.kind == "continue" and r.key == f.key and r.shared == f.n
-                    assert r.restart == f.n // sched.grid * sched.grid and r.passes == -(-(r.n - r.restart) // CHUNK)
+                    last = f.n if sched.grid == CHUNK else f.n - 1  # (a finer grid never keeps the decode-written row)
+                    assert r.restart == last // sched.grid * sched.grid and r.passes == -(-(r.n - r.restart) // CHUNK)
                 else:
                     assert r.kind == "new"
             short = np.concatenate([convs[1][: CHUNK + 100], new(900)])
