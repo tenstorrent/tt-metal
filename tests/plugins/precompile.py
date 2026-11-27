@@ -518,6 +518,11 @@ def pytest_runtestloop(session):
     # Opens that needed the chip (watcher, profiler, dprint, a fabric router launch) were normal opens also in the dry
     # pass.
     fallbacks = ttnn._ttnn.device.ChipAccessFallbacks()
+    # Kernels the dry pass built itself, not through the queue: by opens that kept chip access (dispatch and router
+    # kernels) and by bodies that compile in line. They are in the cache before the real pass starts, so they are not
+    # late. Exact when the queue is held until here (PRECOMPILE_BUILD=after); otherwise a queued build that is running
+    # at this moment is counted here.
+    _STATE["in_dry_pass"] = max(0, _kernels_in_cache() - present - ttnn._ttnn.device.QueuedBuildsBuilt())
     if build_after:
         ttnn._ttnn.device.FinishQueuedBuilds(drop_queued=False)
         print(
@@ -544,5 +549,10 @@ def pytest_sessionfinish(session):
 
         # Nothing needs a kernel any more: builds still in the queue are dropped.
         ahead = ttnn._ttnn.device.FinishQueuedBuilds()
-        late = _kernels_in_cache() - _STATE["present"] - ahead
-        print(f"\nPRECOMPILE: {ahead} kernels built ahead, {late} built late by the test that needed them.", flush=True)
+        in_dry_pass = _STATE.get("in_dry_pass", 0)
+        late = _kernels_in_cache() - _STATE["present"] - ahead - in_dry_pass
+        print(
+            f"\nPRECOMPILE: {ahead} kernels built ahead by the queue, {in_dry_pass} built in the dry pass outside the "
+            f"queue, {late} built late in the real pass by the test that needed them.",
+            flush=True,
+        )

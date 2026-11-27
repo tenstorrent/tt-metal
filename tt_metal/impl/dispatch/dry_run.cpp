@@ -51,6 +51,8 @@ Suspended::~Suspended() { depth.fetch_add(depth_, std::memory_order_acq_rel); }
 
 size_t finish_queued_builds(bool drop_queued) { return wait_for_ahead_builds(drop_queued); }
 
+size_t queued_builds_built() { return ahead_builds_built(); }
+
 void hold_queued_builds(bool hold) { hold_ahead_builds(hold); }
 
 void set_pass(bool in_dry_pass) { pass.store(in_dry_pass, std::memory_order_release); }

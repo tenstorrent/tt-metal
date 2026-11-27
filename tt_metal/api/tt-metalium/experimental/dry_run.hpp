@@ -7,7 +7,6 @@
 #include <cstddef>
 #include <map>
 #include <string>
-#include <vector>
 
 namespace tt::tt_metal {
 struct ProgramSpec;
@@ -67,6 +66,9 @@ struct Scope {
  * that needs the kernel builds it again when it compiles, and reports the failure then.
  */
 size_t finish_queued_builds(bool drop_queued = true);
+
+/** How many kernels queued builds have built in this process so far. Does not wait for any. */
+size_t queued_builds_built();
 
 /** Experiment: while held, queued kernel builds are recorded but not started; releasing the hold starts them all. */
 void hold_queued_builds(bool hold);

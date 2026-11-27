@@ -266,6 +266,8 @@ bool first_ahead_build_of(size_t kernel_hash);
 // waiting thread runs queued builds itself.
 // Returns how many kernels queued builds have built in this process.
 size_t wait_for_ahead_builds(bool drop_queued = false);
+// How many kernels queued builds have built in this process so far. Does not wait.
+size_t ahead_builds_built();
 // Whether a queued build has not finished yet.
 bool ahead_builds_pending();
 // Experiment: while held, queued builds are recorded but not started; releasing the hold, or a wait, starts them.

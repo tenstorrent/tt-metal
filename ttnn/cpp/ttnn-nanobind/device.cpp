@@ -489,6 +489,10 @@ void device_module(nb::module_& m_device) {
         nb::arg("drop_queued") = true,
         "Wait for the running kernel builds a dry run queued; the ones that have not started are dropped, or run as "
         "well with drop_queued=False. Returns how many kernels the queued builds built.");
+    m_device.def(
+        "QueuedBuildsBuilt",
+        &tt::tt_metal::experimental::dry_run::queued_builds_built,
+        "How many kernels the builds queued by dry runs have built in this process so far. Does not wait.");
 
     m_device.def("ClearKernelCache", &tt::tt_metal::experimental::ClearKernelCache, R"doc(
         Clear the in-memory kernel compilation hash lookup cache.

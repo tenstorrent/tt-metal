@@ -1481,6 +1481,8 @@ void drop_ahead_builds_of(const void* owner) {
     ahead_changed.wait(lock, [owner] { return !ahead_running.contains(owner); });
 }
 
+size_t ahead_builds_built() { return ahead_built; }
+
 bool ahead_builds_pending() {
     const std::lock_guard<std::mutex> lock(ahead_mutex);
     return !ahead_queue.empty() || ahead_in_flight > 0;
