@@ -101,10 +101,16 @@ output. Saving: about 0.5 s per served request on average, about 1.1 s on a work
 
 wall 11.745 s = encoder 0.189 + 0.024 between stages + denoise 9.364 + audio 0.046 + VAE 2.122.
 Denoise 9.364 = set-up 0.957 (preamble 0.1, table write of 72 rows until 0.89, 0.07 before the first
-forward's timer) + 8 forwards x 1.049 (8.393) + 0.014 after the last. VAE 2.122 = device 0.45 + join
-and readback 0.30 + blend 1.33 + 0.04 rest. Residue: under 0.01 s.
+forward's timer) + 8 forwards x 1.049 (8.393) + 0.014 after the last. VAE 2.122 = device 0.45 +
+readback, join and host prep 0.30 + blend 1.33 + 0.04 rest. Residue: under 0.01 s.
 With both fixed: set-up 0.15 s and VAE 0.86 s, so this clip takes about 9.67 s. #808's medians
 (denoise 9.32, VAE 1.29, wall 10.93) are per-stage medians and differ from their sum by 0.06 s.
+
+## What this means for #808's numbers
+
+Every timed clip of #808 paid a table write that a steady service does not pay: 0.92 s in the default
+arm, and 0.67-1.32 s plus 0.75-1.62 s (two stages) in the two-stage arms. So #808's comparison
+understates the two-stage arms against the default by about 1-2 s per clip.
 
 ## What our measurement jobs should change
 
