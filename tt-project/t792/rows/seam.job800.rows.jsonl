@@ -1,0 +1,5 @@
+{"seam": "c14_s0", "vs_overlap64": {"identical": false, "psnr_db": 46.84, "worst_frame_psnr_db": 45.26}}
+{"seam": "c14_s1", "vs_overlap64": {"identical": false, "psnr_db": 50.08, "worst_frame_psnr_db": 48.54}}
+{"seam": "c14_s2", "vs_overlap64": {"identical": false, "psnr_db": 45.45, "worst_frame_psnr_db": 41.94}}
+{"seam": "c14_s3", "vs_overlap64": {"identical": false, "psnr_db": 47.05, "worst_frame_psnr_db": 45.27}}
+{"seam": "c14_s4", "vs_overlap64": {"identical": false, "psnr_db": 52.58, "worst_frame_psnr_db": 51.46}}

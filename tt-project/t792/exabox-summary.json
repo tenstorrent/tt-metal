@@ -1,0 +1,302 @@
+[
+ {
+  "overlap": 32,
+  "chunks": 9,
+  "host": "idle",
+  "assemble": "after",
+  "n": 4,
+  "wall": 0.786,
+  "walls": [
+   0.784,
+   0.787,
+   0.783,
+   0.791
+  ],
+  "dev_side": 0.727,
+  "blend": 0.057,
+  "device": 0.345,
+  "readback": 0.346,
+  "waves": 7,
+  "units": 216,
+  "load1": 20.7,
+  "same": [],
+  "vs64": [
+   {
+    "identical": false,
+    "psnr_db": 44.36,
+    "worst_frame_psnr_db": 44.02
+   }
+  ]
+ },
+ {
+  "overlap": 32,
+  "chunks": 9,
+  "host": "idle",
+  "assemble": "beside",
+  "n": 4,
+  "wall": 0.753,
+  "walls": [
+   0.754,
+   0.754,
+   0.75,
+   0.752
+  ],
+  "dev_side": 0.727,
+  "blend": 0.025,
+  "device": 0.35,
+  "readback": 0.346,
+  "waves": 7,
+  "units": 216,
+  "load1": 19.4,
+  "same": [
+   true
+  ],
+  "vs64": []
+ },
+ {
+  "overlap": 32,
+  "chunks": 14,
+  "host": "idle",
+  "assemble": "after",
+  "n": 4,
+  "wall": 1.222,
+  "walls": [
+   1.221,
+   1.223,
+   1.219,
+   1.228
+  ],
+  "dev_side": 1.133,
+  "blend": 0.088,
+  "device": 0.521,
+  "readback": 0.558,
+  "waves": 11,
+  "units": 336,
+  "load1": 25.2,
+  "same": [],
+  "vs64": [
+   {
+    "identical": false,
+    "psnr_db": 44.4,
+    "worst_frame_psnr_db": 43.75
+   }
+  ]
+ },
+ {
+  "overlap": 32,
+  "chunks": 14,
+  "host": "idle",
+  "assemble": "beside",
+  "n": 4,
+  "wall": 1.163,
+  "walls": [
+   1.162,
+   1.161,
+   1.164,
+   1.165
+  ],
+  "dev_side": 1.137,
+  "blend": 0.025,
+  "device": 0.557,
+  "readback": 0.517,
+  "waves": 11,
+  "units": 336,
+  "load1": 25.2,
+  "same": [
+   true
+  ],
+  "vs64": []
+ },
+ {
+  "overlap": 64,
+  "chunks": 9,
+  "host": "idle",
+  "assemble": "after",
+  "n": 4,
+  "wall": 0.881,
+  "walls": [
+   0.879,
+   0.879,
+   0.885,
+   0.883
+  ],
+  "dev_side": 0.826,
+  "blend": 0.054,
+  "device": 0.409,
+  "readback": 0.382,
+  "waves": 8,
+  "units": 252,
+  "load1": 20.6,
+  "same": [],
+  "vs64": []
+ },
+ {
+  "overlap": 64,
+  "chunks": 9,
+  "host": "idle",
+  "assemble": "beside",
+  "n": 4,
+  "wall": 0.855,
+  "walls": [
+   0.851,
+   0.86,
+   0.863,
+   0.848
+  ],
+  "dev_side": 0.824,
+  "blend": 0.025,
+  "device": 0.423,
+  "readback": 0.368,
+  "waves": 8,
+  "units": 252,
+  "load1": 19.9,
+  "same": [
+   true
+  ],
+  "vs64": []
+ },
+ {
+  "overlap": 64,
+  "chunks": 9,
+  "host": "loaded",
+  "assemble": "after",
+  "n": 4,
+  "wall": 1.981,
+  "walls": [
+   1.739,
+   2.222,
+   2.433,
+   1.721
+  ],
+  "dev_side": 1.686,
+  "blend": 0.302,
+  "device": 1.371,
+  "readback": 0.172,
+  "waves": 8,
+  "units": 252,
+  "load1": 23.65,
+  "same": [],
+  "vs64": []
+ },
+ {
+  "overlap": 64,
+  "chunks": 9,
+  "host": "loaded",
+  "assemble": "beside",
+  "n": 4,
+  "wall": 2.468,
+  "walls": [
+   2.58,
+   2.524,
+   1.998,
+   2.412
+  ],
+  "dev_side": 1.789,
+  "blend": 0.63,
+  "device": 1.443,
+  "readback": 0.181,
+  "waves": 8,
+  "units": 252,
+  "load1": 24.3,
+  "same": [
+   true
+  ],
+  "vs64": []
+ },
+ {
+  "overlap": 64,
+  "chunks": 14,
+  "host": "idle",
+  "assemble": "after",
+  "n": 4,
+  "wall": 1.412,
+  "walls": [
+   1.404,
+   1.4,
+   1.428,
+   1.419
+  ],
+  "dev_side": 1.326,
+  "blend": 0.084,
+  "device": 0.67,
+  "readback": 0.59,
+  "waves": 13,
+  "units": 392,
+  "load1": 6.15,
+  "same": [],
+  "vs64": []
+ },
+ {
+  "overlap": 64,
+  "chunks": 14,
+  "host": "idle",
+  "assemble": "beside",
+  "n": 4,
+  "wall": 1.353,
+  "walls": [
+   1.355,
+   1.352,
+   1.351,
+   1.359
+  ],
+  "dev_side": 1.327,
+  "blend": 0.025,
+  "device": 0.686,
+  "readback": 0.577,
+  "waves": 13,
+  "units": 392,
+  "load1": 6.4,
+  "same": [
+   true
+  ],
+  "vs64": []
+ },
+ {
+  "overlap": 64,
+  "chunks": 14,
+  "host": "loaded",
+  "assemble": "after",
+  "n": 4,
+  "wall": 3.005,
+  "walls": [
+   2.994,
+   3.016,
+   3.078,
+   2.659
+  ],
+  "dev_side": 2.465,
+  "blend": 0.5,
+  "device": 1.933,
+  "readback": 0.26,
+  "waves": 13,
+  "units": 392,
+  "load1": 17.7,
+  "same": [],
+  "vs64": []
+ },
+ {
+  "overlap": 64,
+  "chunks": 14,
+  "host": "loaded",
+  "assemble": "beside",
+  "n": 4,
+  "wall": 3.064,
+  "walls": [
+   3.094,
+   3.49,
+   2.926,
+   3.034
+  ],
+  "dev_side": 2.519,
+  "blend": 0.64,
+  "device": 2.044,
+  "readback": 0.256,
+  "waves": 13,
+  "units": 392,
+  "load1": 18.85,
+  "same": [
+   true
+  ],
+  "vs64": []
+ }
+]

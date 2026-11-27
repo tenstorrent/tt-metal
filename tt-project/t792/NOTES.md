@@ -72,3 +72,40 @@ Medians of 4, seconds, wall / device side (total - blend) / clip assembly:
 - 6 s, overlap 32: after 0.819 / 0.692 / 0.127; beside 0.725 / 0.696 / 0.026.
 Overlap 32 against 64 on the same latents: 44.4 dB (worst frame 43.75 at 10 s, 44.02 at 6 s): output changes, seam look still owed.
 Still open: chain s4 unit dump (5 seeds + seam decodes), then steps 3-5 of "Next step on wake".
+
+## Final rows (run 3069, 04:20 PST 11-27): all jobs ended, no job of mine is queued or running
+
+Code: branch ttp/t792-h3-vae-decode-and-the-stages-outside-the, head 663e216688ca (7 commits over f5a3c0431f34).
+Two switches, both off by default: H3_VAE_ASSEMBLE_BESIDE_DECODE=1 (same output bit for bit), H3_VAE_TILE_OVERLAP=32 (output changes).
+
+Jobs:
+- blx04 job 792 (g15blx04, 03:21 PST): host rows, 32 rows -> rows/host.job792.results.jsonl, host-summary.json
+- blx04 job 800 (g15blx04, ended 04:05 PST): 5 seeds whole clip + seam decodes at overlap 64 and 32 -> rows/seam.job800.rows.jsonl
+- exabox Slurm job 240296, bh-glx-120-a07u08, 03:15:59-03:21:56 PST: all six timing units (idle host and 28 CPU hogs), 48 rows
+  -> rows/exabox.240296.a07u08.results.jsonl, exabox-summary.json. Exit 75 = out of time, progress kept.
+- exabox Slurm job 240592, bh-glx-120-a07u02, 03:35:57-03:36:47 PST: packed spare-columns device test, 1 passed.
+
+Decode, medians of 4, wall s (device side / host assembly):
+| box, host            | clip | today             | beside            | overlap 32        | both              |
+| exabox a07u08, idle  | 10 s | 1.412 (1.326/0.084) | 1.353 (1.327/0.025) | 1.222 (1.133/0.088) | 1.163 (1.137/0.025) |
+| exabox a07u08, idle  | 6 s  | 0.881 (0.826/0.054) | 0.855 (0.824/0.025) | 0.786 (0.727/0.057) | 0.753 (0.727/0.025) |
+| exabox a07u08, hogs  | 10 s | 3.005 (2.465/0.50)  | 3.064 (2.519/0.64)  | -                 | -                 |
+| exabox a07u08, hogs  | 6 s  | 1.981 (1.686/0.30)  | 2.468 (1.789/0.63)  | -                 | -                 |
+| blx04, serving busy  | 10 s | 1.432 (1.254/0.171) | 1.286 (1.258/0.027) | 1.237 (1.079/0.156) | 1.326 (1.080/0.245; quiet reps 1.10-1.11) |
+| blx04, serving busy  | 6 s  | 1.142 (0.781/0.360) | 0.811 (0.784/0.026) | 0.819 (0.692/0.127) | 0.725 (0.696/0.026) |
+Under CPU hogs on half the cores the device stage itself grows (0.67 -> 1.93 s at 10 s): the threads that drive
+the chips lose the CPU, and assembling beside the decode does not help (it adds 3 more busy threads). On blx04,
+where serving keeps its own cores, only the host assembly swings, and beside removes it.
+
+Seam check, overlap 32 against 64, 10 s, 5 seeds (rows/seam.o32-vs-o64.json, stills in $R/seam/check/):
+PSNR 46.8, 50.1, 45.5, 47.1, 52.6 dB (worst frame 40.6). Column step at the tile edges (207 and 639 on all 5
+seeds, 863 on 3, 415 on 2) stands up to 1.39x above the overlap-64 decode (seed 4, smooth sky); rows <= 1.06x.
+No seam seen in 2 stills at full size; the 16x difference panel shows tile rectangles in the sky.
+Verdict: small but systematic -> overlap 32 stays off. A default flip needs VBench + a moving-picture look.
+
+Whole clip (blx04 job 800, dense 10Eros-Max, 10 s, 243 frames, 1344x768, 4 forwards, default switches, busy host):
+seed 0 cold 45.9 s; warm 11.1, 10.9, 10.4, 9.7 s. Host assembly inside the decode: 1.76, 1.47, 0.96, 0.27 s.
+reconcile (seed 1): 1.87 s/step x 4 = 7.48 + preamble 0.2 + text encode 0.24 + decode 3.01 + latents save 0.11
+= 11.04 of 11.1 s; residue 0.06 s = audio decode. Seed 4: 7.48 + 0.2 + 0.24 + 1.52 + 0.11 + 0.06 = 9.61 of 9.7 s.
+This task changes no step. The no-consumer decode in this test pays the host assembly swing (0.27-1.76 s);
+H3_VAE_ASSEMBLE_BESIDE_DECODE=1 brings it to about 0.03 s (job 792). Not measured as a whole clip with the switch on.
