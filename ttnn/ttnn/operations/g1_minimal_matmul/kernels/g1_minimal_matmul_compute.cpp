@@ -1,28 +1,23 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// g1_minimal_matmul compute — block operations `matmul_accumulate_block` + `epilogue_block` of regime R1.
+// g1_minimal_matmul compute — block operations `matmul_accumulate_block` + `epilogue_block` (op_design.md, Block
+// Operation Realization).
 //
-// Epilogue none: one compute_kernel_lib::matmul_block call per block of this core's region. The
-// helper walks the num_k_blocks K-blocks (waiting / popping cb_act_tiles and cb_weight_tiles per
-// K-block), accumulates the partial sums of the whole block in cb_partials with packer L1
-// accumulation (TileRowMajor spill, exact one-block capacity), reloads them on the last K-block and
-// packs the result row group by row group into cb_output_tiles. With a single K-block there is no
-// accumulator: cb_output_tiles is passed as the helper's same-format interm placeholder.
-// The ragged last K-block is handled by LastKBlockInnerDim (only last_block_k_tiles FMA steps).
+// Identity (no epilogue pass, #2a): one compute_kernel_lib::matmul_block call per block of this core's region. The
+// helper walks the K deliveries (waiting / popping cb_act_tiles and cb_weight_tiles per K-block), accumulates the
+// partial sums of the whole block in cb_partials with packer L1 accumulation (TileRowMajor spill, exact one-block
+// capacity), reloads them on the last K-block and packs the result row group by row group into cb_output_tiles. With
+// a single K-block there is no accumulator: cb_output_tiles is passed as the helper's same-format interm placeholder.
+// The ragged last K-block is handled by LastKBlockInnerDim (only the delivery's FMA steps).
 //
-// Epilogue != none (op_design.md Block Operation Realization 2', 3a-3c): matmul_block packs its last
-// K-block into cb_partials (LastBlockTarget::Interm, the whole block stays fronted there), then ONE
-// epilogue block op reads it and packs cb_output_tiles row by row:
-//   bias / bias_relu  add_bias_bcast_rows<RowBroadcast, TileRowMajor> (+ PACK_RELU for bias_relu)
-//   swiglu            eltwise_chain over (block_m, block_n/2): gate (Strided base 0) -> D0,
-//                     up (Strided base block_n/2) -> D1, SwiGluMul (one fused SFPU pass, Perf 1,
-//                     g1_minimal_matmul_swiglu_sfpu.hpp); the reader permuted B so all gate tiles
-//                     of the N-block precede all up tiles. R4 keeps B in natural (gate, up) pair
-//                     order instead and walks the block flat with row stride 2 (swiglu_natural_pairs).
-//   addcmul           eltwise_chain over (block_m, block_n): FPU Mul with the row-broadcast gate, then
-//                     SFPU AddBinary of the streamed residual (no DEST reuse ahead of an FPU op).
-// The bias / gate row is waited once before the first batch's epilogue and popped after the last.
+// Epilogue pass (#2b + #3): the K-walk packs its last K-block into cb_partials (the whole block stays fronted there),
+// then ONE epilogue block op reads it and packs cb_output_tiles row by row:
+//   bias     add_bias_bcast_rows<RowBroadcast, TileRowMajor> (#3b; identity activation)
+//   swiglu   eltwise_chain over (block_m, block_n/2): gate (Strided base 0) -> D0, up (Strided base block_n/2) -> D1,
+//            SwiGluMul (one fused SFPU pass, g1_minimal_matmul_swiglu_sfpu.hpp); the reader permuted B so all gate
+//            tiles of the N-block precede all up tiles (#3c, no bias).
+// The bias row is waited before the epilogue and popped after it.
 //
 // SwiGluMul (Perf 2): rewritten as a hand-scheduled SFPLOADMACRO instruction stream -- isolated focus epilogue
 // 61.8 -> 46.6 us (bf16 grade), fp32 grade 75.7 -> 54.9 us, same precision; RAW-LLK, justified at the head of
@@ -49,12 +44,6 @@
 // (sb_h > sb_w > 1, 16-bit DEST only), operand residency, and the epilogue-none walks the host leaves on
 // LastBlockTarget::Out (NONE_RAW_WALK gate: data-movement-bound splits).
 //
-// Regime R3 `block_sharded` (Refinement 5): K-block `own_kb` (this core's grid column) is its own resident
-// A shard, pushed by the reader into cb_act_shard (backed on the shard, zero-copy); the helper's
-// In0SourceFn selects that CB for the block (same data format as cb_act_tiles: both are A). Under the
-// rotating row multicast (`own_round_slot`) the reader also pushes the own round's lockstep slot of
-// cb_act_tiles; a PostKBlockFn retires it unread. Every other regime passes own_kb = NO_OWN_KB.
-//
 // Operand residency (Refinement 8, R1 / R1a one-K-block walks). `weight_resident`: the core's single B
 // block (its whole column range) is pushed once and reused by every M-block of the walk -- matmul_block's
 // in1 policy WaitAndRetainOnLastBlock (wait, never pop with one K-block) -- and popped here after the
@@ -70,7 +59,6 @@
 #include "ttnn/cpp/ttnn/kernel_lib/matmul_block_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/bias_add_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/chain.hpp"
-#include "ttnn/cpp/ttnn/kernel_lib/eltwise/binary/sfpu/basic.hpp"  // AddBinary (addcmul)
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
 #include "ttnn/ttnn/operations/g1_minimal_matmul/kernels/g1_minimal_matmul_swiglu_sfpu.hpp"
 #include "ttnn/ttnn/operations/g1_minimal_matmul/kernels/g1_minimal_matmul_kwalk.hpp"
@@ -84,7 +72,7 @@
 //   cmp_matmul     the block's whole K-walk (matmul_block / kw::matmul_accumulate_interm); on the epilogue-none raw
 //                  walk it includes the streamed identity copy of the last K-block's row groups
 //   cmp_out_tail   (epilogue-none raw walk, inside cmp_matmul) the copy of the block's last row group, after the walk
-//   cmp_epilogue   the fused epilogue over the accumulated block (bias / swiglu / addcmul)
+//   cmp_epilogue   the fused epilogue over the accumulated block (bias / swiglu)
 
 namespace ckl = compute_kernel_lib;
 
@@ -92,50 +80,33 @@ constexpr uint32_t cb_act_tiles = get_compile_time_arg_val(0);
 constexpr uint32_t cb_weight_tiles = get_compile_time_arg_val(1);
 constexpr uint32_t cb_output_tiles = get_compile_time_arg_val(2);
 constexpr uint32_t cb_partials = get_compile_time_arg_val(3);
-constexpr uint32_t block_batches = get_compile_time_arg_val(4);
-constexpr uint32_t in0_num_subblocks = get_compile_time_arg_val(5);
-constexpr uint32_t in1_num_subblocks = get_compile_time_arg_val(6);
-constexpr uint32_t sb_h = get_compile_time_arg_val(7);
-constexpr uint32_t sb_w = get_compile_time_arg_val(8);
-constexpr uint32_t block_k_tiles = get_compile_time_arg_val(9);
-constexpr uint32_t num_k_blocks = get_compile_time_arg_val(10);
-constexpr uint32_t last_block_k_tiles = get_compile_time_arg_val(11);
-constexpr uint32_t block_n_tiles = get_compile_time_arg_val(12);
-constexpr uint32_t epilogue = get_compile_time_arg_val(13);  // 0 none, 1 bias, 2 bias_relu, 3 swiglu, 4 addcmul
-constexpr uint32_t cb_row = get_compile_time_arg_val(14);    // bias (1, 2) or gate (4) N-block row
-constexpr uint32_t cb_residual_tiles = get_compile_time_arg_val(15);
-constexpr uint32_t block_m_tiles = get_compile_time_arg_val(16);
-constexpr uint32_t epilogue_block_tiles = get_compile_time_arg_val(17);  // chain DEST lanes per acquire
+constexpr uint32_t in0_num_subblocks = get_compile_time_arg_val(4);
+constexpr uint32_t in1_num_subblocks = get_compile_time_arg_val(5);
+constexpr uint32_t sb_h = get_compile_time_arg_val(6);
+constexpr uint32_t sb_w = get_compile_time_arg_val(7);
+constexpr uint32_t block_k_tiles = get_compile_time_arg_val(8);
+constexpr uint32_t num_k_blocks = get_compile_time_arg_val(9);
+constexpr uint32_t last_block_k_tiles = get_compile_time_arg_val(10);
+constexpr uint32_t block_n_tiles = get_compile_time_arg_val(11);
+constexpr uint32_t act = get_compile_time_arg_val(12);  // 0 none, 3 swiglu (1 silu, 2 gelu: not built yet)
+constexpr bool has_bias = get_compile_time_arg_val(13) != 0;
+constexpr uint32_t cb_bias_row = get_compile_time_arg_val(14);
+constexpr uint32_t block_m_tiles = get_compile_time_arg_val(15);
+constexpr uint32_t epilogue_block_tiles = get_compile_time_arg_val(16);  // chain DEST lanes per acquire
 // 1: silu runs the full-precision (fp32) sigmoid; 0: the bf16-precision sigmoid (host picks 0 only
 // for a non-fp32 output, whose own rounding dominates).
-constexpr bool silu_fp32_precision = get_compile_time_arg_val(18) != 0;
-// swiglu B-column order inside the block: 0 = gate half then up half (the R1 / R1a reader permutes per
-// tile); 1 = natural (gate, up) tile pairs (R4 reads whole bank-shard rows in one coalesced read).
-constexpr bool swiglu_natural_pairs = get_compile_time_arg_val(19) != 0;
-constexpr uint32_t cb_act_shard = get_compile_time_arg_val(20);      // R3: A's resident shard (zero-copy)
-constexpr bool own_round_slot = get_compile_time_arg_val(21) != 0;   // R3a: retire the own round's slot
-constexpr bool weight_resident = get_compile_time_arg_val(22) != 0;  // B fronted once, reused per block
-constexpr bool act_resident = get_compile_time_arg_val(23) != 0;     // A fronted once per M-block
-static_assert(!(weight_resident || act_resident) || (num_k_blocks == 1 && block_batches == 1));
+constexpr bool silu_fp32_precision = get_compile_time_arg_val(17) != 0;
+constexpr bool weight_resident = get_compile_time_arg_val(18) != 0;  // B fronted once, reused per block
+constexpr bool act_resident = get_compile_time_arg_val(19) != 0;     // A fronted once per M-block
+static_assert(!(weight_resident || act_resident) || num_k_blocks == 1);
 static_assert(!(weight_resident && act_resident));
-constexpr uint32_t NO_OWN_KB = 0xFFFFFFFFu;
 
-constexpr bool has_epilogue = epilogue != 0;
-constexpr bool is_bias = epilogue == 1 || epilogue == 2;
-constexpr bool is_bias_relu = epilogue == 2;
-constexpr bool is_swiglu = epilogue == 3;
-constexpr bool is_addcmul = epilogue == 4;
-constexpr bool has_row = is_bias || is_addcmul;
+constexpr bool is_swiglu = act == 3;
+static_assert(act == 0 || is_swiglu, "silu / gelu epilogues: not built yet (op_design.md Realization #3a / #3b)");
+static_assert(!(is_swiglu && has_bias), "swiglu + bias: not built yet (op_design.md Realization #3c)");
+constexpr bool has_epilogue = has_bias || act != 0;
 constexpr uint32_t half_n = block_n_tiles / 2;
 constexpr uint32_t block_tiles = block_m_tiles * block_n_tiles;
-// swiglu walk over the block (Strided tile = base + r * row_stride + c). Permuted halves: grid
-// (block_m, half_n), gate at row-stride block_n from 0, up from half_n. Natural pairs: the gate of
-// output tile t = m * half_n + p is block tile m * block_n + 2p = 2t, its up 2t + 1, so a flat
-// (block_m * half_n, 1) walk with row stride 2 reads both and packs t in row-major output order.
-constexpr uint32_t swiglu_rows = swiglu_natural_pairs ? block_m_tiles * half_n : block_m_tiles;
-constexpr uint32_t swiglu_cols = swiglu_natural_pairs ? 1 : half_n;
-constexpr uint32_t swiglu_stride = swiglu_natural_pairs ? 2 : block_n_tiles;
-constexpr uint32_t swiglu_up_base = swiglu_natural_pairs ? 1 : half_n;
 
 // FMA step count per K-block: the balanced split leaves the last K-block narrower; the reader
 // pushes the nominal block_k pages, so the garbage tail must never be summed.
@@ -145,28 +116,6 @@ using KS = gm_ks::Sched<block_k_tiles, num_k_blocks, last_block_k_tiles>;
 static_assert(!gm_ks::ramp || num_k_blocks > 1, "a one-K-block walk keeps its single DEST accumulation");
 struct LastKBlockInnerDim {
     ALWI uint32_t operator()(uint32_t block, uint32_t /*block_k*/) const { return KS::kv(block); }
-};
-
-// R3: K-block own_kb reads this core's resident A shard instead of cb_act_tiles.
-struct OwnShardSource {
-    uint32_t own_kb;
-    ALWI uint32_t operator()(uint32_t block, uint32_t in0_cb_id) const {
-        return block == own_kb ? cb_act_shard : in0_cb_id;
-    }
-};
-
-// R3a: the own round's cb_act_tiles slot only kept the row's write pointers in lockstep; retire it.
-struct RetireOwnRoundSlot {
-    uint32_t own_kb;
-    ALWI void operator()(uint32_t block, uint32_t /*num_k_blocks*/, bool /*is_last*/) const {
-        if constexpr (own_round_slot) {
-            if (block == own_kb) {
-                CircularBuffer act_buf(cb_act_tiles);
-                act_buf.wait_front(block_m_tiles * block_k_tiles);
-                act_buf.pop_front(block_m_tiles * block_k_tiles);
-            }
-        }
-    }
 };
 
 // Epilogue none: no accumulator CB when there is a single K-block; the helper only needs a
@@ -203,8 +152,7 @@ ALWI void run_matmul(
     CircularBuffer& weight_buf,
     CircularBuffer& out_buf,
     CircularBuffer& interm_buf,
-    const ckl::MatmulBlockShape& shape,
-    uint32_t own_kb) {
+    const ckl::MatmulBlockShape& shape) {
     ckl::matmul_block<
         /*transpose=*/false,
         /*packer_l1_acc=*/true,
@@ -215,10 +163,9 @@ ALWI void run_matmul(
         weight_resident ? ckl::InputPolicy::WaitAndRetainOnLastBlock : ckl::InputPolicy::WaitAndPopPerKBlock,
         ckl::NoPostCompute,
         ckl::NoPreKBlock,
-        RetireOwnRoundSlot,
+        ckl::NoPostKBlock,
         /*untilize_block_ct_dim=*/0,
-        LastKBlockInnerDim,
-        OwnShardSource>(
+        LastKBlockInnerDim>(
         act_buf,
         weight_buf,
         out_buf,
@@ -228,9 +175,8 @@ ALWI void run_matmul(
         ckl::NoPreKBlock{},
         /*in1_per_core_w=*/block_n_tiles,
         /*out_row_width=*/block_n_tiles,
-        RetireOwnRoundSlot{own_kb},
-        LastKBlockInnerDim{},
-        OwnShardSource{own_kb});
+        ckl::NoPostKBlock{},
+        LastKBlockInnerDim{});
 }
 
 // epilogue_block: cb_partials (one fronted block) -> cb_output_tiles (row by row).
@@ -239,30 +185,22 @@ ALWI void run_epilogue(
     CircularBuffer& row_buf,
     CircularBuffer& out_buf,
     DataflowBuffer& partials_dfb,
-    DataflowBuffer& row_dfb,
-    DataflowBuffer& residual_dfb,
     DataflowBuffer& out_dfb) {
     using namespace ckl;
-    if constexpr (is_bias) {
-        // The helper waits / pops cb_partials per row group; the bias row lifecycle is the caller's.
-        if constexpr (is_bias_relu) {
-            pack_relu_config(ReluConfig::zero());
-        }
+    if constexpr (has_bias) {
+        // #3b: the helper waits / pops cb_partials per row group; the bias row lifecycle is the caller's.
         add_bias_bcast_rows<BiasBroadcast::RowBroadcast, OutputCBLayout::TileRowMajor>(
             partials_buf,
             row_buf,
             out_buf,
             BiasAddShape::of(in0_num_subblocks, in1_num_subblocks, sb_h, sb_w, block_n_tiles));
-        if constexpr (is_bias_relu) {
-            pack_relu_config(ReluConfig::none());
-        }
     } else if constexpr (is_swiglu) {
-        // Strided addressing requires caller-managed (None, None) lifecycles on cb_partials.
+        // #3c: Strided addressing requires caller-managed (None, None) lifecycles on cb_partials.
         // SwiGluMul grade: fp32 (degree-4 2^f, two Newton steps) for an fp32 output on 32-bit DEST, else bf16.
         constexpr bool swiglu_fp32_grade = silu_fp32_precision && DST_ACCUM_MODE;
         partials_buf.wait_front(block_tiles);
         eltwise_chain(
-            IterationShape::grid(swiglu_rows, swiglu_cols).block_size(epilogue_block_tiles),
+            IterationShape::grid(block_m_tiles, half_n).block_size(epilogue_block_tiles),
             CopyTile<
                 input(
                     cb_partials,
@@ -271,7 +209,7 @@ ALWI void run_epilogue(
                     InputTileMapping::Block,
                     DataFormatReconfig::Enabled,
                     TileAddressing::Strided),
-                Dst::D0>{partials_dfb, StridedTileRange{0, swiglu_stride}},
+                Dst::D0>{partials_dfb, StridedTileRange{0, block_n_tiles}},
             CopyTile<
                 input(
                     cb_partials,
@@ -280,24 +218,11 @@ ALWI void run_epilogue(
                     InputTileMapping::Block,
                     DataFormatReconfig::Enabled,
                     TileAddressing::Strided),
-                Dst::D1>{partials_dfb, StridedTileRange{swiglu_up_base, swiglu_stride}},
+                Dst::D1>{partials_dfb, StridedTileRange{half_n, block_n_tiles}},
             SwiGluMul<swiglu_fp32_grade>{},  // result lands in the up slot (D1)
             PackTile<
                 output(cb_output_tiles, ReservePolicy::PerOuter, PushPolicy::PerOuter),
                 SwiGluMul<swiglu_fp32_grade>::out_slot>{out_dfb});
-        partials_buf.pop_front(block_tiles);
-    } else if constexpr (is_addcmul) {
-        partials_buf.wait_front(block_tiles);
-        eltwise_chain(
-            IterationShape::grid(block_m_tiles, block_n_tiles),
-            BinaryFpu<
-                BinaryFpuOp::Mul,
-                input(cb_partials, WaitPolicy::None, PopPolicy::None, InputTileMapping::Block),
-                input(cb_row, BroadcastDim::Row, WaitPolicy::None, PopPolicy::None, InputTileMapping::Row),
-                Dst::D0>{partials_dfb, row_dfb},
-            CopyTile<input(cb_residual_tiles), Dst::D1>{residual_dfb},
-            AddBinary<Dst::D0, Dst::D1, Dst::D0>{},
-            PackTile<output(cb_output_tiles, ReservePolicy::PerOuter, PushPolicy::PerOuter)>{out_dfb});
         partials_buf.pop_front(block_tiles);
     }
 }
@@ -309,7 +234,7 @@ ALWI void run_epilogue(
 // rows are shared: the gate core runs rows [0, GM_SWX_ROWS), the up core rows [GM_SWX_ROWS, block_m) (none when
 // GM_SWX_ROWS == block_m: one-sided exchange). out(r, c) = silu(gate(r, c)) * up(r, c), packed row by row.
 constexpr uint32_t swx_rows = GM_SWX_ROWS;
-static_assert(is_swiglu && block_batches == 1);
+static_assert(is_swiglu && !has_bias);
 static_assert(swx_rows == block_m_tiles || 2 * swx_rows == block_m_tiles);
 template <uint32_t cb_gate, uint32_t cb_up>
 ALWI void swx_chain(DataflowBuffer& gate_dfb, DataflowBuffer& up_dfb, DataflowBuffer& out_dfb, uint32_t base) {
@@ -357,12 +282,11 @@ ALWI void swx_epilogue(bool up) {
 
 void kernel_main() {
     const uint32_t num_blocks = get_arg_val<uint32_t>(0);
-    const uint32_t own_kb = get_arg_val<uint32_t>(1);  // R3: this core's K shard; NO_OWN_KB elsewhere
-    // A residency: blocks per M-block (N-blocks, n fastest); A is popped after each group. R1 only.
-    [[maybe_unused]] const uint32_t nb_n = act_resident ? get_arg_val<uint32_t>(2) : 1;
+    // A residency: blocks per M-block (N-blocks, n fastest); A is popped after each group.
+    [[maybe_unused]] const uint32_t nb_n = act_resident ? get_arg_val<uint32_t>(1) : 1;
 #ifdef GM_SWX
-    // t2p2_swiglu_bank_exchange: role 0 = gate core, 1 = up core (swx_epilogue), 2 = idle core.
-    const uint32_t swx_role = get_arg_val<uint32_t>(3);  // 2 = idle (no columns): no epilogue
+    // swiglu bank exchange: role 0 = gate core, 1 = up core (swx_epilogue), 2 = idle core.
+    const uint32_t swx_role = get_arg_val<uint32_t>(2);  // 2 = idle (no columns): no epilogue
     const bool swx_up = swx_role == 1;
     const bool swx_epi = swx_role == 0 || (swx_up && swx_rows != block_m_tiles);
 #endif
@@ -384,22 +308,16 @@ void kernel_main() {
                 block_k_tiles,
                 num_k_blocks,
                 last_block_k_tiles,
-                /*stream_out=*/true>(
-                cb_act_tiles,
-                cb_weight_tiles,
-                cb_partials,
-                cb_output_tiles,
-                OwnShardSource{own_kb},
-                RetireOwnRoundSlot{own_kb});
+                /*stream_out=*/true>(cb_act_tiles, cb_weight_tiles, cb_partials, cb_output_tiles);
         }
     } else if constexpr (!has_epilogue) {
-        const auto shape = ckl::MatmulBlockShape::of(
-            in0_num_subblocks, in1_num_subblocks, sb_h, sb_w, block_k_tiles, KS::n, block_batches);
+        const auto shape =
+            ckl::MatmulBlockShape::of(in0_num_subblocks, in1_num_subblocks, sb_h, sb_w, block_k_tiles, KS::n, 1);
         for (uint32_t block_idx = 0; block_idx < num_blocks; ++block_idx) {
             const bool act_last_use = !act_resident || (block_idx + 1) % nb_n == 0;
             {
                 MaybeDeviceZoneScope("cmp_matmul");
-                run_matmul<ckl::LastBlockTarget::Out>(act_buf, weight_buf, out_buf, interm_buf, shape, own_kb);
+                run_matmul<ckl::LastBlockTarget::Out>(act_buf, weight_buf, out_buf, interm_buf, shape);
             }
             if constexpr (act_resident) {
                 if (act_last_use) {
@@ -408,59 +326,46 @@ void kernel_main() {
             }
         }
     } else {
-        // One batch slice per matmul call: cb_partials holds exactly one block, and the epilogue
-        // must drain it before the next slice is accumulated.
-        const auto shape = ckl::MatmulBlockShape::of(
-            in0_num_subblocks, in1_num_subblocks, sb_h, sb_w, block_k_tiles, KS::n, /*batch=*/1);
-        CircularBuffer row_buf(has_row ? cb_row : cb_partials);
-        DataflowBuffer partials_dfb(cb_partials), row_dfb(has_row ? cb_row : cb_partials),
-            residual_dfb(is_addcmul ? cb_residual_tiles : cb_partials), out_dfb(cb_output_tiles);
+        // cb_partials holds exactly one block: the epilogue drains it before the next block is accumulated.
+        const auto shape =
+            ckl::MatmulBlockShape::of(in0_num_subblocks, in1_num_subblocks, sb_h, sb_w, block_k_tiles, KS::n, 1);
+        CircularBuffer row_buf(has_bias ? cb_bias_row : cb_partials);
+        DataflowBuffer partials_dfb(cb_partials), out_dfb(cb_output_tiles);
         for (uint32_t block_idx = 0; block_idx < num_blocks; ++block_idx) {
-            for (uint32_t bi = 0; bi < block_batches; ++bi) {
-                {
-                    MaybeDeviceZoneScope("cmp_matmul");
-                    if constexpr (!kwalk_expressible) {
-                        run_matmul<ckl::LastBlockTarget::Interm>(
-                            act_buf, weight_buf, out_buf, interm_buf, shape, own_kb);
-                    } else {
-                        kw::matmul_accumulate_interm<
-                            sb_h,
-                            sb_w,
-                            in0_num_subblocks,
-                            in1_num_subblocks,
-                            block_k_tiles,
-                            num_k_blocks,
-                            last_block_k_tiles>(
-                            cb_act_tiles,
-                            cb_weight_tiles,
-                            cb_partials,
-                            cb_output_tiles,
-                            OwnShardSource{own_kb},
-                            RetireOwnRoundSlot{own_kb});
-                    }
+            {
+                MaybeDeviceZoneScope("cmp_matmul");
+                if constexpr (!kwalk_expressible) {
+                    run_matmul<ckl::LastBlockTarget::Interm>(act_buf, weight_buf, out_buf, interm_buf, shape);
+                } else {
+                    kw::matmul_accumulate_interm<
+                        sb_h,
+                        sb_w,
+                        in0_num_subblocks,
+                        in1_num_subblocks,
+                        block_k_tiles,
+                        num_k_blocks,
+                        last_block_k_tiles>(cb_act_tiles, cb_weight_tiles, cb_partials, cb_output_tiles);
                 }
-                // The helper leaves packer L1 accumulation on after a multi-K-block walk; the
-                // epilogue packs fresh tiles (bias helper prerequisite: caller disables L1_ACC).
-                pack_reconfig_l1_acc(0);
-                if constexpr (has_row) {
-                    if (bi == 0) {
-                        row_buf.wait_front(block_n_tiles);
-                    }
-                }
-#ifdef GM_SWX
-                // an up core of a one-sided exchange runs no rows: its writer ships and pops the partials
-                if (swx_epi) {
-                    MaybeDeviceZoneScope("cmp_epilogue");
-                    swx_epilogue(swx_up);
-                }
-#else
-                {
-                    MaybeDeviceZoneScope("cmp_epilogue");
-                    run_epilogue(interm_buf, row_buf, out_buf, partials_dfb, row_dfb, residual_dfb, out_dfb);
-                }
-#endif
             }
-            if constexpr (has_row) {
+            // The walk leaves packer L1 accumulation on after a multi-K-block walk; the
+            // epilogue packs fresh tiles (bias helper prerequisite: caller disables L1_ACC).
+            pack_reconfig_l1_acc(0);
+            if constexpr (has_bias) {
+                row_buf.wait_front(block_n_tiles);
+            }
+#ifdef GM_SWX
+            // an up core of a one-sided exchange runs no rows: its writer ships and pops the partials
+            if (swx_epi) {
+                MaybeDeviceZoneScope("cmp_epilogue");
+                swx_epilogue(swx_up);
+            }
+#else
+            {
+                MaybeDeviceZoneScope("cmp_epilogue");
+                run_epilogue(interm_buf, row_buf, out_buf, partials_dfb, out_dfb);
+            }
+#endif
+            if constexpr (has_bias) {
                 row_buf.pop_front(block_n_tiles);
             }
             if constexpr (act_resident) {

@@ -1,32 +1,21 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// g1_minimal_matmul writer (BRISC / NoC1) — block operation `store_block` of regime R1.
+// g1_minimal_matmul writer (BRISC / NoC1) — block operation `store_block` (op_design.md, Block schedule).
 //
-// Drains the output CB in row groups of sb_h x out_block_n tiles (TileRowMajor, matching the
-// matmul_block helper's per-row-group push) and writes the valid tiles to the interleaved output
-// (DRAM or L1) through TensorAccessor. Padded rows / columns of ragged edge blocks are skipped.
-// One flush per `write_batch` row groups (the CB slot may be reused once the writes have left L1), one
-// barrier at the end.
+// Drains the output CB in row groups of sb_h x out_block_n tiles (TileRowMajor, matching the compute's per-row-group
+// push) and writes the valid tiles to the interleaved output (DRAM or L1) through TensorAccessor. Padded rows /
+// columns of ragged edge blocks are skipped. One flush per `write_batch` row groups (the CB slot may be reused once
+// the writes have left L1), one barrier at the end. Every leading dim of A is folded into the output's rows.
 //
-// Regime R4 (`out_in_place` = 1): the output CB is backed on this core's own L1 output shard and the
-// compute packs straight into it, so the writer only retires the row groups (wait / pop, no NoC).
+// Regime R1b A stream (`act_mode` = 1): on a 1-D N split every core needs every A K-block, so this RISC produces
+// cb_act_tiles: before each block's output it walks the block's K-blocks, the injector (the channel's fixed sender,
+// or rotating senders on the bank-local split) reading each A K-block from DRAM / L1 into its slot and multicasting
+// it to every core's same slot, the others acking and waiting. The reader streams only B.
 //
-// Regime R4 A rounds (`ds_act` = 1, Refinement 6 DS_ACT_ON_WRITER): this RISC is idle until the block's
-// output, so it runs the A broadcast (g1_minimal_matmul_ds_act.hpp) on BRISC / NoC1 while the reader streams
-// B on NCRISC / NoC0 -- the rounds no longer sit between the B stream's issues and barriers. Per block
-// row it produces cb_act_tiles for the K-walk (reserve, round, push), then drains that row's output.
-// Cores of the broadcast that are not bank workers (`ds_worker` = 0) send their own rounds and exit.
-//
-// Regime R1b A stream (`act_mode` = 2, Refinement 9): on a 1-D N split every core needs every A K-block,
-// so this RISC produces cb_act_tiles: before each block's output it walks the block's K-blocks, the
-// injector (the channel's fixed sender) reading each A K-block from DRAM / L1 into its slot and
-// multicasting it to every core's same slot, the others acking and waiting. The reader streams only B.
-//
-// Regime R1a split lines (`act_mode` = 3, Refinement 16, host R1A_SPLIT_LINES): this RISC runs the A ROW LINE of
-// R1a (line_stream.hpp: rotating injectors, each line core reading + multicasting every grid_n-th A K-block of its
-// row region) and produces cb_act_tiles; the reader runs the B column line. Per block: its K-walk of A, then its
-// output.
+// Regime R1a split lines (`act_mode` = 2, host R1A_SPLIT_LINES): this RISC runs the A ROW LINE of R1a
+// (line_stream.hpp: rotating injectors, each line core reading + multicasting every grid_n-th A K-block of its row
+// region) and produces cb_act_tiles; the reader runs the B column line. Per block: its K-walk of A, then its output.
 
 // Per-stage device zones (Perf 1, PERMANENT -- free with the profiler off; never remove, extend instead):
 //   wr_wait_out   cb_wait_front on a row-group batch   (starved: compute has not packed it yet)
@@ -36,7 +25,6 @@
 // Perf 2 tail write split (tail_split.hpp): on the core's LAST block the writer posts each output batch to the
 // reader (idle once its K-walk is done), writes its own share on NoC1 and pops only after the reader's share
 // left L1. PERF FOCUS 1 write stream 60 -> 44 us (17.8 MB from 110 cores; all-NoC1 ~300 GB/s, split ~410).
-//   wr_ds_round   one R4 A round (reserve + round + push), per K-block
 //   wr_a_inject / wr_a_receive   one R1b A K-walk (injector: reads + multicasts; receiver: acks + waits)
 //   wr_a_barrier / wr_a_send     (Refinement 15) the fixed injector's per-K-block read barrier / multicast (incl. acks)
 //   wr_a_rotate   one R1b A K-walk under rotating injectors (sends on this core's turns, receives otherwise)
@@ -47,10 +35,9 @@
 #include "api/dataflow/noc.h"
 #include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/local_copy_helpers_dataflow.hpp"
-#include "ttnn/ttnn/operations/g1_minimal_matmul/kernels/g1_minimal_matmul_ds_act.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
 #include "ttnn/ttnn/operations/g1_minimal_matmul/kernels/tail_split.hpp"
-#include "ttnn/ttnn/operations/g1_minimal_matmul/kernels/out_chunks.hpp"
+#include "ttnn/ttnn/operations/g1_minimal_matmul/kernels/out_rows.hpp"
 #include "ttnn/ttnn/operations/g1_minimal_matmul/kernels/a_segments.hpp"
 #include "ttnn/ttnn/operations/g1_minimal_matmul/kernels/line_stream.hpp"
 #include "ttnn/ttnn/operations/g1_minimal_matmul/kernels/g1_minimal_matmul_kschedule.hpp"
@@ -102,37 +89,32 @@ FORCE_INLINE uint32_t block_extent(uint32_t valid, uint32_t start, uint32_t nomi
 
 void kernel_main() {
     constexpr uint32_t cb_output_tiles = get_compile_time_arg_val(0);
-    constexpr uint32_t block_batches = get_compile_time_arg_val(1);
-    constexpr uint32_t block_m_tiles = get_compile_time_arg_val(2);
-    constexpr uint32_t out_block_n_tiles = get_compile_time_arg_val(3);
-    constexpr uint32_t sb_h = get_compile_time_arg_val(4);
-    constexpr uint32_t o_tile_bytes = get_compile_time_arg_val(5);
-    constexpr uint32_t o_page_bytes = get_compile_time_arg_val(6);
-    constexpr bool out_in_place = get_compile_time_arg_val(7) != 0;
-    // A role of this RISC: 0 none, 1 = R4's A rounds (from resident shards), 2 = R1b's A stream (Refinement 9).
-    constexpr uint32_t act_mode = get_compile_time_arg_val(8);
-    constexpr bool ds_act = act_mode == 1;      // R4: the A rounds run here
-    constexpr bool act_stream = act_mode == 2;  // R1b: the A K-block broadcast runs here
-    constexpr bool act_line = act_mode == 3;    // R1a split lines: the A row line runs here
-    constexpr bool ds_worker = get_compile_time_arg_val(9) != 0;
-    constexpr uint32_t cb_act_tiles = get_compile_time_arg_val(10);
-    constexpr uint32_t block_k_tiles = get_compile_time_arg_val(11);
-    constexpr uint32_t num_k_blocks = get_compile_time_arg_val(12);
-    constexpr uint32_t k_blocks_per_round = get_compile_time_arg_val(13);
-    constexpr uint32_t a_tile_bytes = get_compile_time_arg_val(14);
-    constexpr uint32_t act_cb_blocks = get_compile_time_arg_val(15);
-    // Write batching (Refinement 8): row groups drained per wait / flush / pop. The output CB holds
-    // DEPTH_OUT batches, so compute fills one while the writer's NoC writes of the other are in flight.
-    constexpr uint32_t write_batch = get_compile_time_arg_val(16);
-    // R1b A stream (Refinement 9): the K-walk's ragged last K-block, A's page size, A residency.
-    constexpr uint32_t last_block_k_tiles = get_compile_time_arg_val(17);
-    constexpr uint32_t a_page_bytes = get_compile_time_arg_val(18);
-    constexpr bool act_resident = get_compile_time_arg_val(19) != 0;
+    constexpr uint32_t block_m_tiles = get_compile_time_arg_val(1);
+    constexpr uint32_t out_block_n_tiles = get_compile_time_arg_val(2);
+    constexpr uint32_t sb_h = get_compile_time_arg_val(3);
+    constexpr uint32_t o_tile_bytes = get_compile_time_arg_val(4);
+    constexpr uint32_t o_page_bytes = get_compile_time_arg_val(5);
+    // A role of this RISC: 0 none, 1 = R1b's A stream, 2 = R1a's A row line (split lines).
+    constexpr uint32_t act_mode = get_compile_time_arg_val(6);
+    constexpr bool act_stream = act_mode == 1;  // R1b: the A K-block broadcast runs here
+    constexpr bool act_line = act_mode == 2;    // R1a split lines: the A row line runs here
+    constexpr uint32_t cb_act_tiles = get_compile_time_arg_val(7);
+    constexpr uint32_t block_k_tiles = get_compile_time_arg_val(8);
+    constexpr uint32_t num_k_blocks = get_compile_time_arg_val(9);
+    constexpr uint32_t a_tile_bytes = get_compile_time_arg_val(10);
+    constexpr uint32_t act_cb_blocks = get_compile_time_arg_val(11);  // cb_act_tiles depth in K-blocks
+    // Write batching: row groups drained per wait / flush / pop. The output CB holds DEPTH_OUT batches, so compute
+    // fills one while the writer's NoC writes of the other are in flight.
+    constexpr uint32_t write_batch = get_compile_time_arg_val(12);
+    // A stream: the K-walk's ragged last K-block, A's page size, A residency.
+    constexpr uint32_t last_block_k_tiles = get_compile_time_arg_val(13);
+    constexpr uint32_t a_page_bytes = get_compile_time_arg_val(14);
+    constexpr bool act_resident = get_compile_time_arg_val(15) != 0;
     // R1b injector stall-shadow: A K-blocks the injector keeps in flight (each its own read trid), so the
     // DRAM read of K-block kb+1 overlaps the multicast of kb. 1 = read, barrier, send (no overlap).
-    constexpr uint32_t act_ahead = get_compile_time_arg_val(20);
-    constexpr auto out_args = TensorAccessorArgs<21>();
-    // A's accessor (R1b's injector reads A); every other writer passes the output's args as a stand-in.
+    constexpr uint32_t act_ahead = get_compile_time_arg_val(16);
+    constexpr auto out_args = TensorAccessorArgs<17>();
+    // A's accessor (the A stream / line reads A); every other writer passes the output's args as a stand-in.
     [[maybe_unused]] constexpr auto a_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
 
     constexpr uint32_t row_group_tiles = sb_h * out_block_n_tiles;
@@ -143,31 +125,23 @@ void kernel_main() {
 
     uint32_t arg = 0;
     const uint32_t out_addr = get_arg_val<uint32_t>(arg++);
-    const uint32_t b0 = get_arg_val<uint32_t>(arg++);
-    const uint32_t batches_valid = get_arg_val<uint32_t>(arg++);
     const uint32_t row0 = get_arg_val<uint32_t>(arg++);
     const uint32_t rows_valid = get_arg_val<uint32_t>(arg++);
     const uint32_t col0 = get_arg_val<uint32_t>(arg++);
     const uint32_t cols_valid = get_arg_val<uint32_t>(arg++);
-    const uint32_t nb_b = get_arg_val<uint32_t>(arg++);
     const uint32_t nb_m = get_arg_val<uint32_t>(arg++);
     const uint32_t nb_n = get_arg_val<uint32_t>(arg++);
-    const uint32_t tensor_m_tiles = get_arg_val<uint32_t>(arg++);
-    // Output tiles per tile row of one output tensor (N_out, or N_out / chunks for a split output).
-    const uint32_t out_n_tiles = get_arg_val<uint32_t>(arg++);
-    // R4 A rounds: the A shard's L1 address. R1b: A's buffer address.
+    [[maybe_unused]] const uint32_t tensor_m_tiles = get_arg_val<uint32_t>(arg++);
+    const uint32_t out_n_tiles = get_arg_val<uint32_t>(arg++);  // output tiles per tile row
+    // A stream / line: A's buffer address, its K tiles and (A = [prefix, suffix]) the segment table.
     [[maybe_unused]] const uint32_t a_addr = act_mode != 0 ? get_arg_val<uint32_t>(arg++) : 0;
-    [[maybe_unused]] const uint32_t tensor_k_tiles =
-        (act_stream || act_line) ? get_arg_val<uint32_t>(arg++) : 0;  // R1b / R1a split
-    // Refinement 14: R1b's A as K segments (a_segments.hpp): the segment table follows (GM_A_SEGMENTS > 1).
+    [[maybe_unused]] const uint32_t tensor_k_tiles = act_mode != 0 ? get_arg_val<uint32_t>(arg++) : 0;
     [[maybe_unused]] a_segments::Table a_tab{};
-    if constexpr (act_stream || act_line) {
+    if constexpr (act_mode != 0) {
         a_tab = a_segments::read_table(a_addr, tensor_k_tiles, arg);
     }
-    // Refinement 13 split output: chunk 0 is out_addr, chunks 1.. follow (out_chunks.hpp).
-    const out_chunks::Table out_tab = out_chunks::read_table(out_addr, out_n_tiles, arg);
-    // Perf 1 (tournament 2) tail policy: the host's per-core reader share of the tail (GM_TAIL_POLICY; else
-    // TAIL_NC_PCT).
+    const auto out_acc = TensorAccessor(out_args, out_addr, o_page_bytes);
+    // Tail policy: the host's per-core reader share of the tail (GM_TAIL_POLICY; else TAIL_NC_PCT).
     const tail_split::Policy tail_pol = tail_split::read_policy(arg);
 #ifdef GM_SWX
     // t2p2_swiglu_bank_exchange (host BANK_LOCAL_SWIGLU_XCHG): swiglu on one-column bank units -- a core's block is
@@ -209,7 +183,6 @@ void kernel_main() {
     constexpr auto mc_act = dataflow_kernel_lib::
         McastArgs<get_named_compile_time_arg_val("act_ct_offset"), get_named_compile_time_arg_val("act_rt_offset")>();
     static_assert(mc_act.active == (act_mode != 0));
-    static_assert(!(act_stream || act_line) || block_batches == 1);
     static_assert(!act_line || (!act_resident && act_ahead == 1));
     // K deliveries of a block (the Perf 2 head ramp, g1_minimal_matmul_kschedule.hpp, on the R1a split A line only; the
     // identity [block_k.., last] everywhere else): an A round is one delivery, laid out with row stride block_k, or
@@ -226,8 +199,6 @@ void kernel_main() {
     Noc noc;
     [[maybe_unused]] auto a_sender = mc_act.optional_sender(noc);
     [[maybe_unused]] auto a_receiver = mc_act.optional_receiver(noc);
-    [[maybe_unused]] const g1_ds::ActKBlocks<block_m_tiles, block_k_tiles, k_blocks_per_round, a_tile_bytes> ds_blocks{
-        a_addr};
     constexpr uint32_t act_block_tiles = block_m_tiles * block_k_tiles;
     [[maybe_unused]] constexpr uint32_t act_block_bytes = act_block_tiles * a_tile_bytes;
     [[maybe_unused]] uint32_t act_seq = 0;  // R1b: A K-blocks pushed so far (the write pointer's ring slot)
@@ -262,8 +233,8 @@ void kernel_main() {
     };
     // Rotating injectors: the ring base (the CB is exactly act_cb_blocks K-blocks) and this core's pending turn.
     [[maybe_unused]] const uint32_t act_ring_base = get_write_ptr(cb_act_tiles);
-    [[maybe_unused]] const uint32_t act_rounds = nb_b * nb_m * nb_n * k_deliveries;
-    // Round r's block rows: rounds walk (mb, nbk, kb) with kb fastest (nb_b = block_batches = 1 under R1b).
+    [[maybe_unused]] const uint32_t act_rounds = nb_m * nb_n * k_deliveries;
+    // Round r's block rows: rounds walk (mb, nbk, kb) with kb fastest.
     [[maybe_unused]] auto round_rows = [&](uint32_t r, uint32_t& blk_r0, uint32_t& blk_rows) {
         blk_r0 = ((r / k_deliveries) / nb_n % nb_m) * block_m_tiles;
         blk_rows = block_extent(rows_valid, blk_r0, block_m_tiles);
@@ -393,10 +364,6 @@ void kernel_main() {
         act_line ? act_rounds : 0,
         act_line ? gm_line::first_turn<a_line_span>(mc_act) : a_line_span,
         act_line ? get_write_ptr(GM_LINE_STAGE_CB) : 0);
-    if constexpr (ds_act && !ds_worker) {
-        g1_ds::send_only(ds_blocks, mc_act, a_sender, get_write_ptr(cb_act_tiles), act_cb_blocks, nb_m, num_k_blocks);
-        return;
-    }
 
     // tail_writes_both_nocs: the post / done words (semaphores, zero-initialized).
     [[maybe_unused]] uint32_t tail_seq = 0;
@@ -406,26 +373,14 @@ void kernel_main() {
     const uint32_t tail_done = get_semaphore(TAIL_SEM_DONE);
 #endif
 
-    for (uint32_t bb = 0; bb < nb_b; ++bb) {
-        const uint32_t blk_b0 = bb * block_batches;
-        const uint32_t blk_b_valid =
-            (batches_valid - blk_b0) < block_batches ? (batches_valid - blk_b0) : block_batches;
+    {
         for (uint32_t mb = 0; mb < nb_m; ++mb) {
             const uint32_t blk_r0 = mb * block_m_tiles;
             const uint32_t blk_rows = block_extent(rows_valid, blk_r0, block_m_tiles);
-            if constexpr (ds_act) {
-                // This block row's K-walk of A (R4: nb_b = nb_n = block_batches = 1).
-                for (uint32_t kb = 0; kb < num_k_blocks; ++kb) {
-                    MaybeDeviceZoneScope("wr_ds_round");
-                    cb_reserve_back(cb_act_tiles, act_block_tiles);
-                    g1_ds::worker_round(ds_blocks, mc_act, a_sender, a_receiver, mb, kb, get_write_ptr(cb_act_tiles));
-                    cb_push_back(cb_act_tiles, act_block_tiles);
-                }
-            }
             for (uint32_t nbk = 0; nbk < nb_n; ++nbk) {
                 const uint32_t blk_c0 = nbk * out_block_n_tiles;
                 const uint32_t blk_cols = block_extent(cols_valid, blk_c0, out_block_n_tiles);
-                const out_chunks::Col blk_col = out_chunks::locate(out_tab, col0 + blk_c0 * GM_OUT_STRIDE);
+                const uint32_t blk_col = col0 + blk_c0 * GM_OUT_STRIDE;
 #ifdef GM_SWX
                 if (swx_expect != 0) {
                     MaybeDeviceZoneScope("wr_swx_ready");
@@ -634,13 +589,12 @@ void kernel_main() {
                         const uint32_t blk_row = swx_row0 + r;
                         if (blk_row < blk_rows) {
                             MaybeDeviceZoneScope("wr_write");
-                            out_chunks::write_row(
-                                out_args,
-                                out_tab,
-                                o_page_bytes,
+                            out_rows::write_row(
+                                out_acc,
+                                out_n_tiles,
                                 o_tile_bytes,
                                 get_read_ptr(cb_output_tiles),
-                                (b0 + blk_b0) * tensor_m_tiles + row0 + blk_r0 + blk_row,
+                                row0 + blk_r0 + blk_row,
                                 blk_col,
                                 blk_cols,
                                 [&](uint32_t) { return true; },
@@ -652,60 +606,48 @@ void kernel_main() {
                     continue;  // (the generic output loop below is the non-exchange path)
                 }
 #endif
-                const bool last_block = bb + 1 == nb_b && mb + 1 == nb_m && nbk + 1 == nb_n;
-                for (uint32_t bi = 0; bi < block_batches; ++bi) {
-                    const bool batch_valid = bi < blk_b_valid;
-                    const uint32_t batch = b0 + blk_b0 + bi;
-                    // tail_writes_both_nocs: the LAST batch of the core's LAST block is split with the reader.
-                    // Its output exists only once the reader has pushed its final K-block, so the reader is
-                    // free to serve it. An earlier batch of a multi-batch block (R1d) must NOT be held for the
-                    // reader: the reader is still walking the block's later batches, the held output CB stalls
-                    // compute, compute stops freeing the input CBs, and the reader never gets there (Refinement
-                    // 12: bf16 PDL H pass, block_batches = 32, deadlock).
-                    const bool tail = tail_split::active && !out_in_place && last_block && bi + 1 == block_batches;
-                    for (uint32_t g = 0; g < num_row_groups; g += write_batch) {
-                        {
-                            MaybeDeviceZoneScope("wr_wait_out");
-                            cb_wait_front(cb_output_tiles, batch_tiles);
-                        }
-#if TAIL_SPLIT_MODE != 0
-                        if (tail) {
-                            ++tail_seq;
-                            tail_split::post(tail_mbox, tail_post, get_read_ptr(cb_output_tiles), tail_seq);
-                        }
-#endif
-                        if (!out_in_place && batch_valid) {
-                            MaybeDeviceZoneScope("wr_write");
-                            const uint32_t l1_base = get_read_ptr(cb_output_tiles);
-                            for (uint32_t r = 0; r < batch_rows; ++r) {
-                                const uint32_t blk_row = g * sb_h + r;
-                                if (blk_row >= blk_rows) {
-                                    break;
-                                }
-                                out_chunks::write_row(
-                                    out_args,
-                                    out_tab,
-                                    o_page_bytes,
-                                    o_tile_bytes,
-                                    l1_base + r * out_block_n_tiles * o_tile_bytes,
-                                    batch * tensor_m_tiles + row0 + blk_r0 + blk_row,
-                                    blk_col,
-                                    blk_cols,
-                                    [&](uint32_t n) {
-                                        return !tail || !tail_split::reader_owns(n, blk_cols, tail_pol);
-                                    },
-                                    GM_OUT_STRIDE);
-                            }
-                            noc_async_writes_flushed();  // slot is free once the writes left L1
-                        }
-#if TAIL_SPLIT_MODE != 0
-                        if (tail) {
-                            MaybeDeviceZoneScope("wr_tail_wait_reader");
-                            tail_split::wait_at_least(tail_done, tail_seq);  // the reader's share left L1
-                        }
-#endif
-                        cb_pop_front(cb_output_tiles, batch_tiles);
+                // tail_writes_both_nocs: the core's LAST block is split with the reader. Its output exists only once
+                // the reader has pushed its final K-block, so the reader is free to serve it.
+                const bool tail = tail_split::active && mb + 1 == nb_m && nbk + 1 == nb_n;
+                for (uint32_t g = 0; g < num_row_groups; g += write_batch) {
+                    {
+                        MaybeDeviceZoneScope("wr_wait_out");
+                        cb_wait_front(cb_output_tiles, batch_tiles);
                     }
+#if TAIL_SPLIT_MODE != 0
+                    if (tail) {
+                        ++tail_seq;
+                        tail_split::post(tail_mbox, tail_post, get_read_ptr(cb_output_tiles), tail_seq);
+                    }
+#endif
+                    {
+                        MaybeDeviceZoneScope("wr_write");
+                        const uint32_t l1_base = get_read_ptr(cb_output_tiles);
+                        for (uint32_t r = 0; r < batch_rows; ++r) {
+                            const uint32_t blk_row = g * sb_h + r;
+                            if (blk_row >= blk_rows) {
+                                break;
+                            }
+                            out_rows::write_row(
+                                out_acc,
+                                out_n_tiles,
+                                o_tile_bytes,
+                                l1_base + r * out_block_n_tiles * o_tile_bytes,
+                                row0 + blk_r0 + blk_row,
+                                blk_col,
+                                blk_cols,
+                                [&](uint32_t n) { return !tail || !tail_split::reader_owns(n, blk_cols, tail_pol); },
+                                GM_OUT_STRIDE);
+                        }
+                        noc_async_writes_flushed();  // slot is free once the writes left L1
+                    }
+#if TAIL_SPLIT_MODE != 0
+                    if (tail) {
+                        MaybeDeviceZoneScope("wr_tail_wait_reader");
+                        tail_split::wait_at_least(tail_done, tail_seq);  // the reader's share left L1
+                    }
+#endif
+                    cb_pop_front(cb_output_tiles, batch_tiles);
                 }
             }
         }

@@ -142,13 +142,6 @@ ALWI void math_call(uint32_t in0_cb, uint32_t in1_cb) {
 }
 #endif
 
-struct DefaultIn0 {
-    ALWI uint32_t operator()(uint32_t /*kb*/, uint32_t in0_cb) const { return in0_cb; }
-};
-struct NoPostKBlock {
-    ALWI void operator()(uint32_t, uint32_t, bool) const {}
-};
-
 // Identity copy of `ntiles` fronted partials tiles (from the read pointer + src0) into out_cb (reserved by the
 // caller, at offsets dst0..), DEST-half-sized batches. Leaves unpack / math in copy mode and the packer on
 // out_cb's format with L1 accumulation off.
@@ -183,16 +176,8 @@ template <
     uint32_t block_k,
     uint32_t num_k_blocks,
     uint32_t last_block_k,
-    bool stream_out = false,
-    typename In0SourceFn = DefaultIn0,
-    typename PostKBlockFn = NoPostKBlock>
-ALWI void matmul_accumulate_interm(
-    uint32_t in0_cb,
-    uint32_t in1_cb,
-    uint32_t partials_cb,
-    uint32_t out_cb = 0,
-    In0SourceFn in0_source = {},
-    PostKBlockFn post_k_block = {}) {
+    bool stream_out = false>
+ALWI void matmul_accumulate_interm(uint32_t in0_cb, uint32_t in1_cb, uint32_t partials_cb, uint32_t out_cb = 0) {
     constexpr uint32_t block_m = in0_num_subblocks * sb_h;
     constexpr uint32_t block_n = in1_num_subblocks * sb_w;
     constexpr uint32_t block_tiles = block_m * block_n;
@@ -213,7 +198,7 @@ ALWI void matmul_accumulate_interm(
     for (uint32_t kb = 0; kb < KS::n; ++kb) {
         const uint32_t inner = KS::kv(kb);
         const uint32_t a_stride = gm_ks::compact_a ? inner : block_k;  // A slot row stride (tiles)
-        const uint32_t a_cb = in0_source(kb, in0_cb);
+        const uint32_t a_cb = in0_cb;
         const bool last_kb = kb == KS::n - 1;
         cb_wait_front(a_cb, in0_block_tiles);
         cb_wait_front(in1_cb, in1_block_tiles);
@@ -271,7 +256,6 @@ ALWI void matmul_accumulate_interm(
         }
         cb_pop_front(a_cb, in0_block_tiles);
         cb_pop_front(in1_cb, in1_block_tiles);
-        post_k_block(kb, KS::n, last_kb);
     }
     if constexpr (stream_out) {
         // the last row group: the only serialized part of the streamed copy (the others ride the last K-block).
