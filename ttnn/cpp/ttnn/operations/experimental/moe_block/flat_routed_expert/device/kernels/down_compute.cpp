@@ -51,6 +51,11 @@ constexpr bool reads_per_load = flat_options::down_weights_per_load;
 // custom_mm with a full [32, 32] in0 tile (named arg down_custom_mm, host FLAT_DN_CMM=0 off): one call a weight block,
 // kt = the block's K tiles, ct = all the core's columns (one DEST pass), h read k-tile-major (in0 k step row_tiles)
 constexpr bool down_custom_mm = get_named_compile_time_arg_val("down_custom_mm") != 0;
+// Where custom_mm is not taken (row-major y - the fused op's -, or not LoFi): the Blackhole matmul row MOP - one reuse
+// row, a weight block's K steps in one matmul_block_k<row_mop> call, h stepped by its row tiles a K step (pseudo
+// combine, GLM-5.3 4x4 M 480: 1449.3 -> 1386.7 us, 64 experts a chip M 480 5414.4 -> 5244.3; host FLAT_DN_ROWMOP=0:
+// off)
+constexpr bool down_row_mop = zz::dn_row_mop != 0;
 static_assert(columns <= 16 && k_tiles % k_tiles_per_block == 0 && k_tiles % in0_block_k_tiles == 0);
 static_assert(ring_blocks >= blocks_per_expert);
 static_assert(!reads_per_load || ring_blocks == flat_options::gate_up_ring_regions * blocks_per_expert);
@@ -103,6 +108,8 @@ void compute_schedule() {
     compute_kernel_hw_startup<SrcOrder::Reverse>(h_cb, weight_cb, out_cb);
     if constexpr (cmm) {
         custom_mm_block_init(h_cb, weight_cb, out_cb, columns);
+    } else if constexpr (down_row_mop) {
+        matmul_block_init<true>(h_cb, weight_cb, false, pass_columns, 1, in0_block_k_tiles);
     } else {
         matmul_block_init(h_cb, weight_cb, false, pass_columns, 1, in0_block_k_tiles);
     }
@@ -151,7 +158,11 @@ void compute_schedule() {
                 const uint32_t width = columns - first_column < pass_columns ? columns - first_column : pass_columns;
                 const bool last_pass = first_column + width == columns;
                 if constexpr (columns > pass_columns) {
-                    matmul_block_init(h_cb, weight_cb, false, width, 1, in0_block_k_tiles);
+                    if constexpr (down_row_mop && !cmm) {
+                        matmul_block_init<true>(h_cb, weight_cb, false, width, 1, in0_block_k_tiles);
+                    } else {
+                        matmul_block_init(h_cb, weight_cb, false, width, 1, in0_block_k_tiles);
+                    }
                 }
                 tile_regs_acquire();
                 if constexpr (cmm) {
@@ -176,8 +187,33 @@ void compute_schedule() {
                         }
                     }
                 }
+                if constexpr (down_row_mop && !cmm) {
+                    for (uint32_t block = 0; block < blocks_per_expert; ++block) {
+                        const uint32_t block_offset =
+                            reads_per_load
+                                ? weight_block_in_region(load * blocks_per_expert + block, region_first_slot + block)
+                                : weight_block(entry * blocks_per_expert + block);
+                        matmul_block_k<true>(
+                            h_cb,
+                            weight_cb,
+                            row + block * k_tiles_per_block * row_tiles,
+                            block_offset + first_column,
+                            0,
+                            false,
+                            width,
+                            1,
+                            in0_block_k_tiles,
+                            k_tiles_per_block,
+                            columns,
+                            row_tiles);
+                        if (frees_weights && last_pass && row == rows - 1) {
+                            cb_pop_front(weight_cb, block_tiles);
+                            ++blocks_freed;
+                        }
+                    }
+                }
                 uint32_t block_offset = 0;
-                for (uint32_t k = 0; !cmm && k < k_tiles; ++k) {
+                for (uint32_t k = 0; !cmm && !down_row_mop && k < k_tiles; ++k) {
                     const uint32_t block = k / k_tiles_per_block;
                     if (k % k_tiles_per_block == 0) {
                         block_offset = reads_per_load ? weight_block_in_region(

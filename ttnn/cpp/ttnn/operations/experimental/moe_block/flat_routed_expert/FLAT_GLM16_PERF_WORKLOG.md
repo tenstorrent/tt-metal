@@ -753,3 +753,13 @@ init<true>; Blackhole, one reuse row: rt or ct 1), cycles a tile:
 
 With a single row and 4+ output tiles the row MOP matches custom_mm; the gate/up block (2 rows x 2 tiles: one
 gate/up pair a core) has no row-MOP form - custom_mm is its only fast path.
+
+## The down matmul's row MOP where custom_mm is not taken (default; FLAT_DN_ROWMOP=0 off)
+
+matmul_block_k got an in0_k_stride (default 1; its unpack loop steps in0 by it) so the K-major h can feed the
+Blackhole row MOP (matmul_block_k<row_mop>: one reuse row, a weight block's K steps in one call, the DEST offset set
+once). down_compute.cpp takes it where custom_mm is not (row-major y - the fused op's - or not LoFi); with tile y and
+LoFi custom_mm stays. Pseudo combine (8 ports, block cfg), us, off / on: 16 experts M 80 775.0 / 774.3, M 320 1039.2 /
+1029.8, M 480 1449.3 / 1386.7 (-4.3%); 64 experts M 320 3862.0 / 3854.5, M 480 5414.4 / 5244.3 (-3.1%); row-major y
+to DRAM M 320 1126.6 / 1120.1. Tests: checks non-perf 62/62, test_flat_routed_expert + _xh 25/25, every model's
+accuracy with FLAT_BLOCK_CFG=1 FLAT_YRM=1 31/31.
