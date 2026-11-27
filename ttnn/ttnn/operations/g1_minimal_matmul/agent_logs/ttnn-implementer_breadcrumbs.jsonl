@@ -1,1 +1,2 @@
 {"event":"test_run","status":"pass","test":"tests/ttnn/unit_tests/operations/g1_minimal_matmul/test_g1_minimal_matmul.py","modes":["--dev","prod"],"result":"43 passed","note":"after removing sharded/batched/chunks/addcmul/bias_relu seed code","ts":"2026-11-27T17:51:23+00:00"}
+{"event":"friction","what":"none","ts":"2026-11-27T18:04:09+00:00"}
