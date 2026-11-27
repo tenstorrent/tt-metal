@@ -18,6 +18,7 @@ from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from cells828 import ARMS, DIMS, JOB, LENGTH, MAIN, MODELS, PUB, SECOND, WORK, cells, vb_read
+import final828
 
 HERE = Path(__file__).resolve().parent
 SHORT = {"subject_consistency": "subject", "background_consistency": "background", "imaging_quality": "imaging", "motion_smoothness": "motion"}
@@ -220,6 +221,9 @@ def main():
              f"and {nvb} also have motion_smoothness; the rest are scoring or wait for their final clips.</p>")
     h.append("</div>")
 
+    h.append(final828.block())
+    exported = {r["cid"]: final828.aud_text(r) for r in final828.rows()[0]}
+
     # ---- how to read
     h.append("""<div class='box'><b>How to read it.</b> Each cell has one full-resolution PNG (5 frames at the same indices: first, 25%, 50%, 75%,
 last; columns dense | Sol | absolute difference x4; the bottom row is a 2x crop of the 672x384 region with the largest difference) and one
@@ -268,17 +272,17 @@ sparsity numbers are for VSA/SLA in ComfyUI; ours is the Sol kernel, so "13%" an
 
     # ---- main table
     h.append("<h2>The 16 cells</h2><table><tr><th>Model</th><th>Length</th><th>Job</th><th>Seed</th><th>Sol arm</th><th>PSNR dB</th><th>PCC</th>"
-             "<th>Audio similarity to dense<br>(cosine, first pass only)</th><th>Eyes</th><th>Audio quality<br>Sol against dense</th><th>VBench dense</th><th>VBench Sol</th><th>Clip s<br>dense → Sol</th><th>Step ms<br>dense → Sol sparse</th>"
+             "<th>Audio similarity to dense<br>(cosine, first pass only)</th><th>Eyes</th><th>Audio quality<br>Sol against dense, raw track</th><th>Audio after sulphur's export<br>(task 853)</th><th>VBench dense</th><th>VBench Sol</th><th>Clip s<br>dense → Sol</th><th>Step ms<br>dense → Sol sparse</th>"
              "<th>Clips from</th><th>Open</th></tr>")
     for c in cs:
         head = f"<td>{MODELS[c['model']]}</td><td>{LENGTH[c['frames']]}</td><td>{JOB[c['task']]}</td><td class='n'>{c['seed']}</td>"
         if not c["source"]:
-            h.append(f"<tr>{head}<td colspan='10' class='miss'>not in yet: no clips exist; job line {LINE.get((c['model'], c['frames']), '?')} of this task generates dense and Sol in one job</td></tr>")
+            h.append(f"<tr>{head}<td colspan='11' class='miss'>not in yet: no clips exist; job line {LINE.get((c['model'], c['frames']), '?')} of this task generates dense and Sol in one job</td></tr>")
             continue
         for a in c["arms"]:
             d = load(c, a["arm"])
             if not d:
-                h.append(f"<tr>{head}<td>{a['arm']}</td><td colspan='9' class='miss'>clips exist, sheet being built</td></tr>")
+                h.append(f"<tr>{head}<td>{a['arm']}</td><td colspan='10' class='miss'>clips exist, sheet being built</td></tr>")
                 continue
             td, ts = timing(c["dense_row"]), timing(a["row"])
             cid = f"{c['id']}_{a['arm']}"
@@ -286,7 +290,7 @@ sparsity numbers are for VSA/SLA in ComfyUI; ours is the Sol kernel, so "13%" an
             cls = " class='old'" if "replaced" in c["note"] else ""
             h.append(
                 f"<tr>{head}<td><b>{a['arm']}</b>{'' if a['arm'] == MAIN[c['model']] else ' (second arm)'}</td><td class='n'>{d['psnr']:.2f}</td><td class='n'>{d['pcc']:.4f}</td>"
-                f"<td class='n'>{d['audio_cos']:.3f}</td><td>{eyes_of(cid, look.get(cid + '@' + c['source']), eyes)[0]}</td><td><span class='small'>{aud_short(c, a['arm'], aud)}</span></td>"
+                f"<td class='n'>{d['audio_cos']:.3f}</td><td>{eyes_of(cid, look.get(cid + '@' + c['source']), eyes)[0]}</td><td><span class='small'>{aud_short(c, a['arm'], aud)}</span></td><td><span class='small'>{esc(exported.get(cid, ''))}</span></td>"
                 f"<td class='n'>{vb_cell(vb_read(c, 'dense'))}</td><td class='n'>{vb_cell(vb_read(c, a['arm']))}</td>"
                 f"<td class='n'>{td['clip']:.2f} → {ts['clip']:.2f}</td><td class='n'>{td['med']:.0f} → {ts['med_sparse']:.0f}</td>"
                 f"<td{cls}><span class='small'>{src}</span></td><td><a href='#{quote(cid)}'>look</a> · {links(cid)}</td></tr>"
@@ -331,7 +335,7 @@ sparsity numbers are for VSA/SLA in ComfyUI; ours is the Sol kernel, so "13%" an
     h.append("</table>")
     h.append("<div class='small'>Each score is one clip scored by itself (higher is better; 0 to 1). For scale, task 807's dense clips of 10Eros-Max 6 s text, "
              "seeds 0-4, spread seed to seed with a standard deviation of 0.0108 (subject), 0.0080 (background) and 0.0121 (imaging). "
-             "10Eros-Max 6 s text scores are task 807's own (same clips); all others are scored by this task. motion_smoothness takes about 10 minutes a clip and arrives last.</div>")
+             "10Eros-Max 6 s text scores are task 807's own (same clips); all others are scored by this task (on the exabox nodes' CPUs, Slurm jobs 241679, 241680 and 241684).</div>")
 
     # ---- per cell
     h.append("<h2>Cell by cell</h2>")

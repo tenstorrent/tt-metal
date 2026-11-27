@@ -58,3 +58,22 @@ Sheet: /home/smarton/fasth3/private/sol-sheet/index.html (png/, thumb/, mp4/ bes
   score828x in run 3165: 68 lines on exabox, Slurm 241679 and 241680, pending at 09:19 PST) and score828.sh (run 3132, blx04, 2 lines a round).
 - Next wake: read t828/refresh.log and the VBench cells (python -I t828/cells828.py), run bash t828/refresh828.sh, write the final
   16-cell table (eyes, VBench against dense, audio) and the line "holds up the same way", update status.html, commit, hand off.
+
+## Run 3208 (15:20 PST 11-27): scoring complete, final table on the page: task finished
+
+- Scoring ended 11:30 PST: scorex828 68 of 68 lines (exabox Slurm 241679, 241680), score828 round 2 six lines (241684). All 44 clips
+  have the four VBench dimensions. Both detached drivers exited 0; nothing of this task runs any more.
+- New: final828.py (reads eyes.json, the VBench logs and task 853's /home/smarton/fasth3/data/t853/export853.json; writes nothing).
+  page828.py shows its block() under the status box (summary table: every pair by eyes, VBench against dense, audio raw LU, audio after
+  export, task 853's verdict; links to task 853's two pages) and a column "Audio after sulphur's export" in the main table.
+  `python -I t828/final828.py` prints the same as text. Audio was not measured again (coordinator update 10:40 PST).
+- VBench rule (final828.py docstring): a dimension is "lower" when Sol is below the dense clip of the same seed by more than the two
+  dense seeds differ in that model and job type (the larger of 6 s and 10 s). Image jobs share first and last frame, so their dense
+  seeds differ far less (10Eros-Max imaging: 0.0009) than text jobs (0.0201).
+- Result, main arms. 10Eros-Max card13: eyes 7 pass + 1 borderline (6 s text seed 1); VBench lower on imaging_quality in the 4 image
+  cells (-0.5% to -1.3%; lower in 7 of 8 cells, mean -0.0044), text cells within the dense seed spread; audio after export still
+  quieter in 8 of 8 (task 853). HyperFlow hf: eyes 8 pass; VBench within the dense seed spread in 7 of 8 (6 s image seed 0: motion
+  -0.0005; motion lower in 8 of 8 cells, mean -0.0007); audio after export level in 3 of 8.
+  Second arms: c@1.97 eyes fail both 6 s text cells (softer), VBench lower on imaging in the 4 image cells (-0.9% to -2.9%), audio
+  quieter 8 of 8; d2 eyes 4 pass, VBench same, audio quieter 4 of 4.
+- These are cell results for the user's own verdict; no line here says what a model does next.
