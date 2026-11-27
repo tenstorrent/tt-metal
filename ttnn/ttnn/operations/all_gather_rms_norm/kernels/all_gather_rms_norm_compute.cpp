@@ -791,7 +791,10 @@ ALWI void ln_combine_m2(uint32_t n, Post post) {
 // (gamma / beta waited by the caller). bcast_in_chain: d / rstd are column-0 tiles (cb_ln_m / cb_inv, the fused
 // combine) broadcast inside the chain (UnaryBcast: the same FPU column broadcast unary_bcast would materialize in
 // cb_mean_b / cb_rstd_b, without the extra pack + unpack per tile); otherwise the materialized broadcasts are read.
-template <uint32_t cbx, bool bcast_in_chain = false>
+// bcast_rstd_in_chain (the non-fused combine): rstd alone is read as the column-0 cb_inv tile and broadcast in the
+// chain (d still comes materialized from cb_mean_b, which the M2 chain needs anyway) — no cb_rstd_b pass between the
+// combine and the normalize.
+template <uint32_t cbx, bool bcast_in_chain = false, bool bcast_rstd_in_chain = bcast_in_chain>
 ALWI void ln_normalize(uint32_t n, uint32_t cw) {
     constexpr auto xs_in = x_input<cbx>;
     constexpr auto rstd_in = input(cb_rstd_b, WaitPolicy::None, PopPolicy::None, InputTileMapping::Col);
@@ -803,8 +806,10 @@ ALWI void ln_normalize(uint32_t n, uint32_t cw) {
         bcast_in_chain,
         UnaryBcast<BroadcastDim::Col, d_col_in, Dst::D2>,
         CopyTile<mean_b_in, Dst::D2>>;  // d = mean - K
-    using LoadRstd = std::
-        conditional_t<bcast_in_chain, UnaryBcast<BroadcastDim::Col, rstd_col_in, Dst::D3>, CopyTile<rstd_in, Dst::D3>>;
+    using LoadRstd = std::conditional_t<
+        bcast_rstd_in_chain,
+        UnaryBcast<BroadcastDim::Col, rstd_col_in, Dst::D3>,
+        CopyTile<rstd_in, Dst::D3>>;
     if constexpr (has_gamma && has_beta) {
         eltwise_chain(
             IterationShape::grid(n, cw),
@@ -942,8 +947,7 @@ ALWI void ln_block(const WorkerId& w, FinalizeInvRms finalize, uint32_t inv_n_bi
         {
             AGRN_ZONE("c_m2_done");
         }
-        unary_bcast<BroadcastDim::Col, input(cb_inv), output(cb_rstd_b)>(IterationShape::tiles(crt));
-        cb_wait_front(cb_rstd_b, crt);
+        cb_wait_front(cb_inv, crt);  // rstd (column 0): broadcast inside the normalize chain
     }
 
     {
@@ -951,16 +955,15 @@ ALWI void ln_block(const WorkerId& w, FinalizeInvRms finalize, uint32_t inv_n_bi
     }
     // ---- normalize_block ----
     wait_affine(cw);
-    ln_normalize<cb_xs, ln_fused_comb>(crt, cw);
+    ln_normalize<cb_xs, ln_fused_comb, true>(crt, cw);
     pop_affine(cw);
     {
         AGRN_ZONE("c_norm_done");
     }
+    cb_pop_front(cb_inv, crt);
     if constexpr (ln_fused_comb) {
-        cb_pop_front(cb_inv, crt);
         cb_pop_front(cb_ln_m, crt);
     } else {
-        cb_pop_front(cb_rstd_b, crt);
         cb_pop_front(cb_mean_b, crt);
     }
     cb_pop_front(cb_ln_shift, crt);
