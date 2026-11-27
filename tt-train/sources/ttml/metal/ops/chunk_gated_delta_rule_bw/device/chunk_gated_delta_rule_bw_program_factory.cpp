@@ -39,6 +39,11 @@ constexpr uint32_t kNumConstMasks = 5U;  // LT, NSTRICT, UT, SLT, SUT
 constexpr uint32_t kNumVecASlots = 5U;   // decay, gamma, w, beta, dc1
 constexpr uint32_t kNumVecBSlots = 9U;   // stage-G column accumulators
 
+// The most scan units (value head, V block) the V split aims for.  Measured on Blackhole (110 cores) at K = V = 64
+// and 128, BH = 1 .. 32, T = 4096 and 8192, chunk 32 and 64: within 2% of the best split everywhere; capping at 2
+// blocks instead is 7-9% slower at BH = 1 and 2, keeping BH * NVB within the grid is 13-18% slower at BH = 12 and 24.
+constexpr uint32_t kMaxScanUnits = 24U;
+
 constexpr uint32_t kBlockDepth = 1U;   // a resident block CB
 constexpr uint32_t kAccumDepth = 2U;   // a block CB updated in place (push the new block, pop the old)
 constexpr uint32_t kEgressDepth = 2U;  // blocks in flight to the writer
@@ -244,14 +249,15 @@ Geometry make_geometry(const operation_attributes_t& args, const tensor_args_t& 
         .f32 = tt::tile_size(tt::DataFormat::Float32)};
     const uint64_t budget = tt::tt_metal::hal::get_max_worker_l1_unreserved_size() - kL1KernelConfigReserve;
     // The stage-S scan is a serial chain over the chunks of one value head, but its V-blocks are independent
-    // (every step contracts over K and C, never over V), so the blocks are the unit of scan parallelism.  With
-    // fewer value heads than cores the scan would leave most of the grid idle, so split V into as many blocks as
-    // keep BH * NVB within the grid; with at least a core per head this is one block and Vb is only L1-bound.
+    // (every step contracts over K and C, never over V), so the blocks are the unit of scan parallelism.  More
+    // blocks shorten the chain each core runs, but every block re-reads the step's K-side operands and stage G
+    // runs one pass per block, so splitting only pays while the scan units are few: V is split into as many
+    // blocks as keep BH * NVB within kMaxScanUnits (and the grid); past that Vb is only L1-bound.
     const auto grid = tensor_args.q.device()->compute_with_storage_grid_size();
-    const uint32_t num_grid_cores = static_cast<uint32_t>(grid.x * grid.y);
+    const uint32_t max_scan_units = std::min(kMaxScanUnits, static_cast<uint32_t>(grid.x * grid.y));
     uint32_t vb_start = geo.Vt;
     for (uint32_t nvb = geo.Vt; nvb > 1U; --nvb) {
-        if (geo.Vt % nvb == 0U && geo.BH * nvb <= num_grid_cores) {
+        if (geo.Vt % nvb == 0U && geo.BH * nvb <= max_scan_units) {
             vb_start = geo.Vt / nvb;
             break;
         }

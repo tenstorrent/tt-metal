@@ -92,8 +92,9 @@ SHAPES = [
 ]
 SHAPE_IDS = [f"B{s[0]}_T{s[1]}_HK{s[2]}_HV{s[3]}_K{s[4]}_V{s[5]}_c{c}" for s, c in SHAPES]
 
-# The factory splits V into blocks until B*HV*NVB reaches the core count, so Vb > 1 needs B*HV*Vt above it.
-# B*HV = 160 with Vt = 2 is above both 110 and 130 cores: Vb = 2, and 320 items, so every core runs several.
+# The factory splits V into blocks while B*HV*NVB stays within 24 scan units (`kMaxScanUnits`), so Vb > 1 needs
+# B*HV*Vt above that.  B*HV = 160 with Vt = 2: Vb = 2, and 320 items, more than 110 or 130 cores, so every core runs
+# several.
 MANY_ITEMS_SHAPE = ((5, 128, 2, 32, 64, 64), 64)
 
 # More shapes: GVA at G = 4, 8 and 32 (HV = 8, 16, 32), and K > V.
@@ -106,9 +107,9 @@ COVERAGE_SHAPES = [
 COVERAGE_IDS = [f"B{s[0]}_T{s[1]}_HK{s[2]}_HV{s[3]}_K{s[4]}_V{s[5]}_c{c}" for s, c in COVERAGE_SHAPES]
 
 # (K, V, chunk): one row per V-block geometry the L1 budget produces (Vt tiles of V, Vb of them per block), run at
-# B*HV = 72 (`BLOCK_BATCH_HEADS`): fewer heads would leave the grid idle and the factory would pick Vb = 1 for every
-# row.  The values below were read off the factory on Blackhole (110 cores; 130 give the same); a budget change that
-# moves a row to another Vb leaves the row valid and only makes this comment stale.
+# B*HV = 16 (`BLOCK_BATCH_HEADS`): B*HV*2 is above the factory's 24 scan units, so V is not split for scan parallelism
+# and only L1 bounds Vb (with B*HV = 2 every row ran at Vb = 1).  The values below were read off the factory on
+# Blackhole; a budget change that moves a row to another Vb leaves the row valid and only makes this comment stale.
 #   K=32  V=32   c32: Vt 1 Vb 1      K=32  V=128 c32: Vt 4 Vb 4 (the whole of V)
 #   K=64  V=192  c64: Vt 6 Vb 3      K=96  V=96  c64: Vt 3 Vb 3 (the whole of V), odd Kt
 #   K=128 V=256  c32: Vt 8 Vb 4      K=192 V=192 c32: Vt 6 Vb 3
@@ -124,7 +125,7 @@ BLOCK_SHAPES = [
     (160, 160, 32),
 ]
 BLOCK_IDS = [f"K{k}_V{v}_c{c}" for k, v, c in BLOCK_SHAPES]
-BLOCK_BATCH_HEADS = (3, 24)  # B, HV: B*HV*2 is above the core count, so only L1 bounds Vb
+BLOCK_BATCH_HEADS = (1, 16)  # B, HV
 
 
 @pytest.fixture(scope="module")
