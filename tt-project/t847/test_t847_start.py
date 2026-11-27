@@ -154,7 +154,6 @@ def _gen(pipeline, seed, k, timeline):
     return out, rec
 
 
-@pytest.mark.timeout(10800)
 @pytest.mark.parametrize(("mesh_device", "device_params"), GALAXY_MESHES[:1], indirect=["mesh_device", "device_params"])
 def test_t847_start(mesh_device):
     signal.signal(signal.SIGTERM, _term)
