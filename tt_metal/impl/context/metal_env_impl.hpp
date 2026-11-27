@@ -89,7 +89,7 @@ public:
     // the rebuilt mesh would differ.
     void enable_fabric_for_dispatch();
     // Whether the control plane holds a fabric context. Read only: does not build a control plane.
-    bool has_fabric_context() const { return control_plane_ != nullptr && control_plane_->has_fabric_context(); }
+    bool has_fabric_context() const;
     void initialize_fabric_config();
     void initialize_fabric_tensix_datamover_config(const tt_fabric::FabricTensixSessionInputs& inputs);
     void teardown_fabric_config();

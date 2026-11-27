@@ -347,6 +347,10 @@ void check_dispatch_fabric_preserves_system_mesh(
 
 }  // namespace
 
+bool MetalEnvImpl::has_fabric_context() const {
+    return control_plane_ != nullptr && control_plane_->has_fabric_context();
+}
+
 void MetalEnvImpl::enable_fabric_for_dispatch() {
     TT_FATAL(
         this->fabric_config_ == tt_fabric::FabricConfig::DISABLED,
