@@ -1,24 +1,52 @@
 # t769 notes (10Eros-Max non-attention matmuls; batch member #774 below)
 
-## Where it stands (2026-11-26 23:50 PST)
+## Where it stands (2026-11-27 01:55 PST)
 
 Branch `ttp/t769-10eros-max-non-attention-matmuls-user-97`, base origin/ltx-rt `b6a4576a6e21` (also the build).
 Code commits: `6416a68287ed` stage 1 pins (provisional) + tests, `4b78db4b90bf` stage 2 flags + test,
 `5664d0bbdea5` pin override sixth field, `7c2275e0acbe` `MINIMAX_H3_MM_HIFI2_EDGE_BLOCKS` (plan #775's rail),
 `fbdc36cd1a9f` #774's step cache (host code + 17 tests), `b113066194dd` the swept BH BALANCED pins (stage 1's
 delivery commit: pruned 10Eros on Blackhole already defaults to BALANCED, `MINIMAX_H3_AGMM_MODE=accurate` restores
-today's table). All Python only; the worktree build is unchanged.
+today's table). All Python only. origin/ltx-rt has moved to `f5a3c0431f34` (compiled sources differ): the branch
+stays on its base for the A/B (both arms on one tree); the landing step rebases and runs one e2e on the exact head.
 
-Tooling: `tt-project/t769/` (run769.sh, test_t769_sweep.py, test_t769_drive.py, snap769.sh, blx04-submit.sh,
-chain769.sh, pick769.py, sum769.py, a.plan, b.plan) and `tt-project/t774/` (below). Data:
-`/home/smarton/fasth3/data/t769`. Snapshots (`data/t769/snap/`): `b5664` = `5664d0bbdea5` (chain A), `bfbdc` =
-`fbdc36cd1a9f` (#774), `bb1130` = `b113066194dd` (chain B).
+The e2e A/B moved to exabox (00:55 PST 11-27 update, user: one load per job, every arm in the same job on the same
+node, both nodes). The old one-arm blx04 chains A (`chain769a4`), B (`chain769b`) and the VBench watcher `vb769ab`
+were stopped by pid group at about 01:40 PST; their finished units stand (sweeps 9216 and 6112, and `bal10`'s job
+744). Chain C (`chain774c`, #774's) was left running; its submits go through `blx04-submit.sh`, so blx04's hold
+gates it.
 
-Chains (detached from run 2957; each has `<plan>.done`, `.state`, `.log`, `.results` in `tt-project/t769/`):
-- A = `chain769a4`, `a.plan`: sweep 9216 (done), sweep 6112, base 10 s quality, base 6 s speed, base diag.
-- B = `chain769b`, `b.plan` on `bb1130`: balanced 10 s quality, FF up LoFi 10 s speed, to_qkv LoFi 10 s speed,
-  balanced 6 s speed. Launched 23:43 PST. A and B race for the same one-FastH3-job gap; either order is fine.
-No e2e number yet.
+Batched runs (driver `tt-project/t769/test_t769_batch.py`, job script `tt-project/t769/exa769.sh`, root commit
+`d108127bdff5`; the driver builds the pipeline once and switches the arm in the live blocks, `_apply_arm`, with a
+start-up check that re-applying the built arm changes nothing). Arms: `base` (accurate, HiFi2 = today), `balanced`
+(stage 1), `ffup` / `qkv` (balanced + one LoFi family, speed only), `lofi` (balanced + both), `rail` (lofi with
+`MINIMAX_H3_MM_HIFI2_EDGE_BLOCKS=2,3`). t2v only: exabox has no converted VAE encoder for fl2v, and a measurement
+job may not convert weights.
+- X = run `t769-x-1127T094159`, tree `t769`, node bh-glx-120-a07u08 (build job 240141 first): 10 s, case ex1,
+  seeds 0-4, the four quality arms saved as mp4, `ffup` and `qkv` in the first 4 rounds, then a per-op diag clip
+  for base, balanced and lofi.
+- Y = run `t769-y-<stamp>` (the name is the `run=` line in `tt-project/state/runs/3024/submit-y2.log`, rc in
+  `submit-y2.rc`; the submit was started detached at 02:07 PST and first waits for the `exabox` lock), tree `t769b`
+  = a second git worktree of this branch's head at `/home/smarton/fasth3/data/t769/t769b` (a tree with a queued
+  job of ours cannot be re-sent, and `submit.sh` resolves links, so a link to this worktree was refused: rc 5),
+  node bh-glx-120-a07u02: 6 s, case ex1, seeds 0-3, four arms, no mp4, diag; then 10 s, case ex2, seeds 0-4, the
+  four quality arms saved. Once Y has ended: `git worktree remove /home/smarton/fasth3/data/t769/t769b`.
+Both `--time 10 --repeat 6 --wait-node 60`. Job count: 2 CPU-only build jobs, then about 4 device jobs per run
+(the first mostly compiles kernels for the new tree) = about 8 jobs, 80 box-minutes, against about 18 one-arm jobs
+(180 box-minutes, a model load each) left in the old plan. Dropped: the separate diag and 6 s units (now inside
+the batch), fl2v clips, and a re-run of balanced 10 s on blx04.
+Results per run after `tt-project/exabox/submit.sh fetch <run>`: `/home/smarton/fasth3/data/exabox/<run>/out/`
+`gen_<arm>_t2v_<case>_s<seed>_f<frames>.json` (`cold` true = the arm's first clip of that job: a valid video, not
+a timing sample; `job`, `round`), `diag_<arm>_f<frames>.json`, `arm_<arm>.json`, `load_<job>.json`, mp4s.
+
+Finished measurements (never re-run):
+- Sweep 6112 (job 741, `data/t769/sweep_b5664/sweep_6112.jsonl`): FF up table (6, 3, 16) 3.148 ms/call, best
+  (8, 6, 16) subblock (4, 2) 2.494 ms = 32.7 ms/step; to_qkv table (4, 6, 16) 2.3105, best (8, 7, 12) subblock
+  (4, 2) 1.8131 ms = 24.9 ms/step. The best blockings equal the 9216 ones: decision 3 below is settled, "short"
+  = the long blocking, no code change; about 58 ms/step expected at 6 s t2v.
+- Balanced 10 s on blx04 (job 744, t2v, 9 clips, `data/t769/out_balanced_f243/`): forwards 2-8 median 1778 ms,
+  denoising 14.27-14.37 s, mean wall 16.76 s. Against #793's accurate runs on another commit (jobs 730/736,
+  1873-1893 ms/step) that is about 100 ms/step lower, but it is not a same-job A/B: the paired answer is run X.
 
 Sweep 9216 (job 725, 82 rows, `data/t769/sweep_b5664/sweep_9216.jsonl`), `pick769.py` (50 calls/step):
 - FF up (5376, 7168): table (4, 3, 16) 4.476 ms/call; best (8, 6, 16) subblock (4, 2) fp32 off 3.814 ms =
@@ -58,24 +86,28 @@ buffers, 8 forwards (`num_inference_steps=9`). Rows per device: 10 s t2v 9216, 1
 
 ## Next steps, #769
 
-1. When `tt-project/t769/wait769.sh` passes (the four decision arms are complete, or both chains ended): `python tt-project/t769/pick769.py /home/smarton/fasth3/data/t769/sweep_b5664`
-   for the 6112 rows (decision 3 above). `cat tt-project/t769/{a,b}.results` for failed lines.
-2. `python tt-project/t769/sum769.py base balanced ffup qkv`: stage 1 is kept when the 10 s saving is at least
-   38 ms/step (else S1 = accurate and the two LoFi arms are redone on accurate); a LoFi family is kept at 38 ms/step
-   or more against `balanced`.
-3. Chain D (`d.plan`, same launch as B with name `chain769d`): `lofi10 bb1130 arm lofi 243 quality <S1> <ff> <qkv>`,
-   `lofi6 bb1130 arm lofi 158 speed <S1> <ff> <qkv>`, `lofidiag bb1130 diag lofi 243 <S1> <ff> <qkv>`, and the rail
-   arm `rail10 bb1130 arm lofirail 243 quality <S1> <ff> <qkv> 2,3` (22:35 PST amendment).
-4. Quality by #707's method on the saved mp4s (ex1/ex2 x t2v/fl2v x seeds 0-4): `tt-project/t769/vb769.sh <base
-   arm> <arm>...` (VBench env and weights of `data/t707`, results in `data/t769/vb/`, then `vbsum769.py` prints each
-   arm against the base by `vbsum707.py`'s rule; checked: it reproduces #707's table from #707's logs). `vb769ab`
-   is detached from run 2957 with `T769_VB_WAIT=1`: it starts on base and balanced once both quality sets are
-   complete (about 3 h for 40 clips). For chain D: `T769_VB_WAIT=1 vb769.sh base lofi lofirail`, detached.
-   Stills: `ffmpeg -loglevel error -y -ss 3 -i <mp4> -frames:v 1 <png>`.
-5. Delivery: stage 1 is `b113066194dd`; stage 2 needs one commit making the passing families the 10Eros default on
-   Blackhole (the fidelity flags restore HiFi2). Then the two tables, the cross-chip matmul time left per op from
-   the diag, the landing spec and the draft-PR spec. Before `done`: new tests on the base, `ttp checks`,
-   `ttp slop --diff b6a4576a6e21..HEAD`, the opus ponytail review, `tp-commit --check`.
+1. `tt-project/exabox/submit.sh status <run>` for X and Y (exit 0 = ended), then `fetch <run>`. Read `run.rc`
+   (`RUN_RC=0` passed) and `out/complete`. A run that ended without `complete` and without a failure: submit it
+   again under a new `--name` with the plan cut to the clips that are missing (a new run folder starts empty).
+2. Tables: `python3 tt-project/t769/sum769b.py /home/smarton/fasth3/data/exabox/<run X>/out <run Y>/out` (checked
+   on made-up records only). Per arm and length: the median of forwards 2-8 over clips with `cold` false, denoising
+   s and wall s; paired differences only between clips of the same round and the same `job`; the wall change split
+   into steps, first forward, other sections and the rest; the per-op table from the diag clips. Stage 1 =
+   balanced vs base, stage 2 = ffup, qkv, lofi, rail vs balanced. Keep rule: 38 ms/step or more at 10 s.
+   Wait probe: `tt-project/t769/wait769x.sh <run>` (exit 0 = ended, or Y's submit failed).
+3. Quality by #707's method on the saved mp4s (ex1/ex2 x seeds 0-4, t2v): link them into the layout `vb769.sh`
+   expects (`data/t769/out_<arm>_f243/t2v_<case>_s<seed>.mp4`), then `tt-project/t769/vb769.sh base balanced lofi
+   rail` detached (about 3 h for 40 clips; results in `data/t769/vb/`, `vbsum769.py` prints each arm against
+   base). Stills: `ffmpeg -loglevel error -y -ss 3 -i <mp4> -frames:v 1 <png>`.
+4. Delivery: stage 1 is `b113066194dd`; stage 2 needs one commit making the passing families the 10Eros default on
+   Blackhole (the fidelity flags restore HiFi2), with CPU tests. Then the two tables, the landing spec and the
+   draft-PR spec. Before `done`: new tests on the base, `ttp checks`, `ttp slop --diff b6a4576a6e21..HEAD`, the
+   opus ponytail review, `tp-commit --check`.
+5. blx04 is open again (order o128, user msg #1064, 01:51 PST): FastH3 shares it with users through the broker,
+   jobs preemptable after `ttp occupancy blx04 --step test`, one model load and every arm that fits in 600 s per
+   job; the bulk stays on exabox. Use it for what exabox cannot run (fl2v: blx04 has the converted VAE encoder);
+   the batched driver needs a blx04 job script first (model: `run769.sh`). Never mix a blx04 number with an exabox
+   number in one A/B.
 
 Not mine: to_out and FF down (plan #775 task B). Sulphur owns the 8-thread cap and the LoFi SDPA A/B.
 
