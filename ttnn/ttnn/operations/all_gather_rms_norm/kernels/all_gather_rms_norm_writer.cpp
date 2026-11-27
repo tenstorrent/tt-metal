@@ -214,6 +214,23 @@ void kernel_main() {
             AGRN_ZONE("wr_stage");
             stage_dist_block(w, get_common_arg_val<uint32_t>(CRT_P));
         }
+        // own_bands > 1: my band's counter (a global semaphore, same address on every port core)
+        const uint32_t sem = own_bands > 1 ? get_common_arg_val<uint32_t>(CRT_BANDS + w.g * own_bands / n_groups)
+                                           : get_semaphore(sem_own_ready);
+        auto announce_own = [&]() {
+            for (uint32_t i = 0; i < n_ports; ++i) {
+                const uint32_t c = get_common_arg_val<uint32_t>(CRT_PORT_NOC + i);
+                noc_semaphore_inc(get_noc_addr(c & 0xFFFF, c >> 16, sem), 1);
+            }
+            noc_async_atomic_barrier();
+        };
+        if constexpr (own_pull) {
+            // the ports pull the block from cb_out_block (L1): announce it as soon as it is packed, the DRAM own
+            // write follows off the critical path (the atomic barrier keeps the increments ahead of its burst)
+            AGRN_ZONE("wr_pull_inc");
+            cb_wait_front(cb_out_block, w.crt * w.cw);
+            announce_own();
+        }
         AGRN_ZONE("wr_own");
         const auto dst = TensorAccessor(dst_args, get_common_arg_val<uint32_t>(CRT_DST_ADDR), out_page_bytes);
         if constexpr (out_in_place) {
@@ -231,14 +248,9 @@ void kernel_main() {
             }
         }
         noc_async_write_barrier();
-        // own_bands > 1: my band's counter (a global semaphore, same address on every port core)
-        const uint32_t sem = own_bands > 1 ? get_common_arg_val<uint32_t>(CRT_BANDS + w.g * own_bands / n_groups)
-                                           : get_semaphore(sem_own_ready);
-        for (uint32_t i = 0; i < n_ports; ++i) {
-            const uint32_t c = get_common_arg_val<uint32_t>(CRT_PORT_NOC + i);
-            noc_semaphore_inc(get_noc_addr(c & 0xFFFF, c >> 16, sem), 1);
+        if constexpr (!own_pull) {
+            announce_own();  // the ports read the own pages back from the destination (or the staging)
         }
-        noc_async_atomic_barrier();
     }
 
     // ---- assemble_block (R_U) ----

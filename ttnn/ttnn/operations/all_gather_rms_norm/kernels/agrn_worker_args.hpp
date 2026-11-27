@@ -82,7 +82,19 @@ constexpr uint32_t st_nch = get_compile_time_arg_val(ST_TAIL_IDX + 1);   // chun
 constexpr uint32_t st_nact = get_compile_time_arg_val(ST_TAIL_IDX + 2);  // staging cores (active workers)
 constexpr uint32_t st_tbl = get_compile_time_arg_val(ST_TAIL_IDX + 3);   // common-arg index of their NoC coords
 constexpr uint32_t st_ctr = get_compile_time_arg_val(ST_TAIL_IDX + 4);   // port readiness counter (L1 address)
-constexpr uint32_t WORKER_CT_ARGS = ST_TAIL_IDX + 5;                     // TensorAccessorArgs follow (reader / writer)
+// Own-entry pull (Refinement 3 of the reiterate run, OVERLAP; host knob OWN_PULL, gated to small per-worker blocks):
+// the writer announces own_ready as soon as its normalized block sits in cb_out_block — BEFORE the DRAM own write —
+// and the ports pull the own entry page by page straight from the workers' cb_out_block (port own_from_dst = 0).
+// No staging hop and no write barrier between the normalize and the readiness signal. Excludes stage_on.
+constexpr bool own_pull = get_compile_time_arg_val(ST_TAIL_IDX + 5) != 0;
+// Direct own-entry staging (reiterate Refinement 3, OVERLAP; host knob STAGE_DIRECT): every own page goes straight
+// into its packet slot of cb_port_chunks on both ports of its lane (common-arg table st_dtbl: per own-slot page
+// rr * Wlt + jj, lane << 16 | page in the port CB), so the port pushes the own packets without reading them.
+constexpr bool st_direct = get_compile_time_arg_val(ST_TAIL_IDX + 6) != 0;
+constexpr uint32_t st_dtbl = get_compile_time_arg_val(ST_TAIL_IDX + 7);
+constexpr uint32_t WORKER_CT_ARGS = ST_TAIL_IDX + 8;  // TensorAccessorArgs follow (reader / writer)
+static_assert(!(own_pull && stage_on), "own_pull replaces the own-entry staging");
+static_assert(!st_direct || (stage_on && !is_ru), "direct staging is a stage_on mode of the aligned walk");
 
 constexpr uint32_t KT = pre_combine ? 1 : K;  // members per (slot, row) in the stats table
 // 16-bit DEST (host define AGRN_DEST16): every LN local value is a DEST bf16, so the shift K = Col-bcast(m) equals m
@@ -236,8 +248,25 @@ inline void stage_chunk_home(uint32_t g, uint32_t& core, uint32_t& slot) {
 // keeps the increments ahead of the DRAM own-write burst on this NoC (measured: without it the call is slower).
 inline void stage_dist_block(const WorkerId& w, uint32_t p) {
     const uint32_t blk = get_read_ptr(cb_out_block);
-    const uint32_t stage = get_write_ptr(cb_stage);  // same address on every core
-    for (uint32_t r = 0; r < w.crt; ++r) {
+    if constexpr (st_direct) {
+        // each page into its packet slot of both lane ports' cb_port_chunks (same address on every core)
+        const uint32_t chunks = get_write_ptr(cb_port_chunks);
+        for (uint32_t r = 0; r < w.crt; ++r) {
+            for (uint32_t j = 0; j < w.cw; ++j) {
+                const uint32_t t = r * w.cw + j;
+                const uint32_t e = get_common_arg_val<uint32_t>(st_dtbl + (w.row_start + r) * Wlt + w.w_start + j);
+                const uint32_t dst_l1 = chunks + (e & 0xFFFF) * out_page_bytes;
+                cb_wait_front(cb_out_block, t + 1);
+                for (uint32_t d = 0; d < 2; ++d) {
+                    const uint32_t xy = get_common_arg_val<uint32_t>(CRT_PORT_NOC + d * st_L + (e >> 16));
+                    noc_async_write(
+                        blk + t * out_page_bytes, get_noc_addr(xy & 0xFFFF, xy >> 16, dst_l1), out_page_bytes);
+                }
+            }
+        }
+    }
+    const uint32_t stage = stage_on && !st_direct ? get_write_ptr(cb_stage) : 0u;  // same address on every core
+    for (uint32_t r = 0; r < (st_direct ? 0u : w.crt); ++r) {
         for (uint32_t j = 0; j < w.cw; ++j) {
             StagePos o;
             if (!stage_pos(p, w.row_start + r, w.w_start + j, o)) {

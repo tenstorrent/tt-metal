@@ -72,6 +72,7 @@ void kernel_main() {
     // readiness counter (st_ctr, this core's L1) once its pages landed there. Every port re-arms it, staged or not.
     const bool st_on = get_arg_val<uint32_t>(a++) != 0;
     uint32_t st_pages = 0, st_ctr = 0, st_nact = 1, st_nch = 0, st_lane = 0, st_L = 1, st_cp = 1;
+    bool st_direct = false;  // the workers wrote the own packets straight into my cb_chunks slots (no reads)
     if (st_on) {
         st_pages = get_arg_val<uint32_t>(a++);  // staged pages of my lane walk (a prefix)
         st_ctr = get_arg_val<uint32_t>(a++);
@@ -80,6 +81,7 @@ void kernel_main() {
         st_lane = get_arg_val<uint32_t>(a++);
         st_L = get_arg_val<uint32_t>(a++);
         st_cp = get_arg_val<uint32_t>(a++);
+        st_direct = get_arg_val<uint32_t>(a++) != 0;
     }
     const uint32_t st_tbl = workers_idx;  // the staging cores are the active workers (same NoC coord list)
 
@@ -278,7 +280,7 @@ void kernel_main() {
                 }
             }
             noc_async_read_set_trid(1 + issued % read_depth);
-            if (staged) {
+            if (staged && !st_direct) {
                 // one L1 read per chunk piece (the packet's pages are consecutive in the lane walk: <= 2 pieces)
                 uint32_t s0 = st_s;
                 const uint32_t s1 = st_s + pk.pages;

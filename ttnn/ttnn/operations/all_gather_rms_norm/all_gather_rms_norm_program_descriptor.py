@@ -137,12 +137,26 @@ OWN_BANDS_MAX = 16  # persistent band counters (global semaphores) per port core
 # counter on every port; the port reads each own packet with <= 2 L1 reads instead of DRAM bank runs after the own
 # write. cb_stage is capped by STAGE_L1_BUDGET per core: past it, a lane's walk tail goes the DRAM read-back way.
 STAGE_L1_BUDGET = 128 * 1024
+# Own-entry pull (reiterate Refinement 3, OVERLAP): when every worker's normalized block is at most OWN_PULL_MAX_PAGES
+# pages, the worker announces own_ready as soon as the block is packed (before its DRAM own write) and the ports pull
+# the own entry straight from the workers' cb_out_block — no staging hop + write barrier between the normalize and
+# the first own packet. Bigger blocks keep the staging (fewer, wider port reads per packet). OWN_PULL=0: off.
+# Measured on the 640x32 LN target: 24.17 -> 24.66 us (the per-page pull on the port costs more than the staging hop it
+# removes) — parked at 0 (live knob).
+OWN_PULL = 0
+OWN_PULL_MAX_PAGES = 1
+# Direct own-entry staging (reiterate Refinement 3, OVERLAP): when every lane's own entry fits the port CB (<= 2 x
+# BATCH_CHUNKS packets) and the own slot has at most STAGE_DIRECT_MAX_PAGES pages, each worker writes its normalized
+# pages straight into the packet slots of its lane's two ports' cb_port_chunks (host table: page -> lane, slot page)
+# instead of a chunk home on a worker core; the port then pushes the own packets without reading them (no cb_stage).
+STAGE_DIRECT = 1
+STAGE_DIRECT_MAX_PAGES = 64  # common-arg table size cap (one arg per own-slot page)
 # Interleaved destinations with more banks than this (L1 interleaved: ~one per core) walk row-major, one page per run,
 # instead of bank-major (Refinement 5). AGRN_L1I_BANK_WALK_MAX_NB=1000 forces the bank-major walk (perf A/B).
 L1I_BANK_WALK_MAX_NB = 16
 STAGE_MAX_LANES = 4
 STAGE_MAX_NB = 16
-STAGE_CT = 7 + STAGE_MAX_LANES + STAGE_MAX_NB + 5  # agrn_worker_args.hpp stage block
+STAGE_CT = 7 + STAGE_MAX_LANES + STAGE_MAX_NB + 8  # agrn_worker_args.hpp stage block (+ own_pull, direct)
 NOC_READER = ttnn.NOC.RISCV_0_default  # NoC0 (fabric_all_gather's convention)
 NOC_WRITER = ttnn.NOC.RISCV_1_default  # NoC1
 
@@ -443,6 +457,64 @@ class Walk:
                     self._add(st, n)
                     jj += n * nb
         return st[0] + (1 if st[1] else 0)
+
+    def packet_pages(self, q, part, first_bank, stride):
+        """The packets of slot q for one lane / part, each the list of its pages (rr, jj) in packet order (host replica
+        of agrn_port_common.hpp for_each_packet, page by page: a run's pages step jj by run_stride)."""
+        step = 1 if self.shard_w else self.nb
+        n_lanes = self.rows_eff if self.shard_w else self.nb
+        if first_bank >= n_lanes:
+            return []
+        nl = (n_lanes - first_bank + stride - 1) // stride
+        lo = nl // 2 if part == 2 else 0
+        hi = nl // 2 if part == 1 else nl
+        base = q * self.slot_stride
+        pkts, cur = [], {"nr": 0, "pages": []}
+
+        def flush():
+            if cur["nr"]:
+                pkts.append(cur["pages"])
+                cur["nr"], cur["pages"] = 0, []
+
+        def add_run(rr, jj, n):
+            if not self.split_runs:
+                if cur["nr"] == self.scatter_runs or len(cur["pages"]) + n > self.run_pages:
+                    flush()
+                cur["nr"] += 1
+                cur["pages"] += [(rr, jj + t * step) for t in range(n)]
+                return
+            while n:
+                if cur["nr"] == self.scatter_runs or len(cur["pages"]) == self.run_pages:
+                    flush()
+                m = min(n, self.run_pages - len(cur["pages"]))
+                cur["nr"] += 1
+                cur["pages"] += [(rr, jj + t * step) for t in range(m)]
+                jj += m * step
+                n -= m
+
+        for i in range(lo, hi):
+            if i == nl // 2:
+                flush()
+            if self.shard_w:
+                rr = first_bank + i * stride
+                jj = 0
+                while jj < self.cols_eff:
+                    gc = base + jj
+                    seg_end = min(self.cols_eff, (gc // self.shard_w + 1) * self.shard_w - base)
+                    n = min(seg_end - jj, self.run_pages)
+                    add_run(rr, jj, n)
+                    jj += n
+                continue
+            b = first_bank + i * stride
+            for rr in range(self.rows_eff):
+                rb = base + rr * self.row_stride
+                jj = (b - rb) % self.nb
+                while jj < self.cols_eff:
+                    n = min((self.cols_eff - 1 - jj) // self.nb + 1, self.run_pages)
+                    add_run(rr, jj, n)
+                    jj += n * self.nb
+        flush()
+        return pkts
 
     def _chunks_sharded(self, q, part, first_row, stride):
         if first_row >= self.rows_eff:
@@ -752,7 +824,17 @@ def create_mesh_program_descriptor(
     ready_addr, bulk_addr, stats_addr, *band_addrs, stage_ctr_addr = global_semaphores(mesh_device, plan)
     # own-ready bands (OVERLAP): band of row-group g = g * own_bands // n_groups (same formula on the workers); the
     # staged (R_U) slot is flat and the WIDTH pre-combine has one group: one counter (the program semaphore) there
-    stage_on = L <= STAGE_MAX_LANES and (walk.shard_w > 0 or nb <= STAGE_MAX_NB)  # CT tables cap (feasibility)
+    own_pull = (
+        bool(_knob("OWN_PULL", OWN_PULL))
+        and not is_ru
+        and not out_in_place
+        and split.rows_hi * split.cw_nom <= _knob("OWN_PULL_MAX_PAGES", OWN_PULL_MAX_PAGES)
+    )
+    if own_pull:
+        own_from_dst = 0  # the port's own entry pulls the pages from the workers' cb_out_block
+    stage_on = (
+        not own_pull and L <= STAGE_MAX_LANES and (walk.shard_w > 0 or nb <= STAGE_MAX_NB)
+    )  # CT tables cap (feasibility)
     own_bands = (
         1
         if (is_ru or pre_combine or stage_on)
@@ -1040,6 +1122,37 @@ def create_mesh_program_descriptor(
     stage_plans = {coord: stage_plan(ch["p"], stage_budget) for coord, ch in chips.items()}
     stage_max_pages = max([sp["max_pages"] for sp in stage_plans.values() if sp] + [0])
 
+    def direct_table(coord):
+        """Direct own-entry staging of chip coord: per own-slot page (rr * Wlt + jj) its lane << 16 | its page in the
+        lane's port CB (packet i * run_pages + position), or None when the own entry does not fit it."""
+        p = chips[coord]["p"]
+        if (
+            stage_plans[coord] is None
+            or is_ru
+            or geo.R * geo.Wlt > _knob("STAGE_DIRECT_MAX_PAGES", STAGE_DIRECT_MAX_PAGES)
+        ):
+            return None
+        f, b = _schedule(p, G, ring, balance)
+        for d, sends in (("fwd", f), ("bwd", b)):
+            peer = chips[coord]["next"] if d == "fwd" else chips[coord]["prev"]
+            if peer is not None and sends and sends[0] != (p, 0):
+                return None  # the own entry must be the first, whole-slot entry of every sending port
+        table = [None] * (geo.R * geo.Wlt)
+        for l in range(L):
+            pkts = walk.packet_pages(p, 0, l, L)
+            if len(pkts) > 2 * batch_chunks:
+                return None  # the own packets must sit in the port CB at once
+            for i, pages in enumerate(pkts):
+                for o, (rr, jj) in enumerate(pages):
+                    table[rr * geo.Wlt + jj] = (l << 16) | (i * run_pages + o)
+        return None if any(t is None for t in table) else table
+
+    # one decision for every chip (identical CB lists: cb_stage is dropped only if every chip goes direct)
+    direct_tables = {coord: direct_table(coord) for coord in chips} if _knob("STAGE_DIRECT", STAGE_DIRECT) else {}
+    st_direct = bool(direct_tables) and all(t is not None for t in direct_tables.values())
+    if st_direct:
+        stage_max_pages = 0
+
     mesh_desc = ttnn.MeshProgramDescriptor()
     for coord, ch in chips.items():
         p = ch["p"]
@@ -1067,9 +1180,13 @@ def create_mesh_program_descriptor(
                 split.n_active,
                 0,  # common-arg index of the staging core table (patched below)
                 stage_ctr_addr,
+                int(own_pull),
+                int(st_direct),
+                0,  # common-arg index of the direct table (patched below)
             ]
         )
-        ST_TBL_CT = len(worker_ct) - 2
+        ST_TBL_CT = len(worker_ct) - 5
+        ST_DTBL_CT = len(worker_ct) - 1
         assert len(worker_ct) == len(worker_ct_base) + STAGE_CT
         port_ct = list(port_ct_base)
         port_ct[28] = int(sp is not None)
@@ -1159,6 +1276,9 @@ def create_mesh_program_descriptor(
         if sp:
             worker_ct[ST_TBL_CT] = len(common)
             common += active_noc  # staging cores (worker order)
+        if st_direct:
+            worker_ct[ST_DTBL_CT] = len(common)
+            common += direct_tables[coord]  # own-slot page -> lane, port-CB page
         kernels = [
             ttnn.KernelDescriptor(
                 kernel_source=str(KERNEL_DIR / "all_gather_rms_norm_reader.cpp"),
@@ -1224,7 +1344,8 @@ def create_mesh_program_descriptor(
                 r_args += band_need + band_row_end + band_addrs  # own_bands > 1: band gating of the own entry
                 # own-entry staging: my lane's staged pages, readiness counter, chunk-home geometry
                 if sp:
-                    r_args += [1, sp["lanes"][l]["tot"], stage_ctr_addr, split.n_active, sp["nch_max"], l, L, stage_cp]
+                    tot = sum(len(pk) for pk in walk.packet_pages(p, 0, l, L)) if st_direct else sp["lanes"][l]["tot"]
+                    r_args += [1, tot, stage_ctr_addr, split.n_active, sp["nch_max"], l, L, stage_cp, int(st_direct)]
                 else:
                     r_args += [0]
                 reader_rt[core.x][core.y] = r_args
