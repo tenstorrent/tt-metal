@@ -70,3 +70,4 @@
    data/t790/sheets/*.jpg, verdict over 5 seeds, rows with stage lines, the reconciliation (step saving times
    steps plus stages outside the steps against the whole-clip change), distance to 3.7 s and to 1.55x.
 5. Rows and clip paths to sulphur (`ttp note --to sulphur`), remove the cache, o93 receipt, final hand-off.
+6. The VSA-H3 follow-up (gap list above) was filed in run 3028's hand-off: do not file it again.
