@@ -1,6 +1,6 @@
 # t769 notes (10Eros-Max non-attention matmuls; batch member #774 below)
 
-## State 2026-11-27 10:45 PST (#858, run 3190): fix of review #852, fl2v chain running, read this first
+## State 2026-11-27 10:37 PST (#858, run 3190): fix of review #852, fl2v chain running, read this first
 
 Task #858 fixes review #852's two findings on this branch. It does not push: #859 re-reviews first.
 
@@ -39,7 +39,7 @@ Next (the wake after the chain ends):
    and the pick test below; the held draft-PR spec unchanged. Fail: quote the log, do not widen the work; hand back with the pick between sweeping
    the pins at 9728 and 6592 rows and keeping fl2v on today's settings.
 
-Pick test (10:45 PST, temp worktree, removed): on origin/ltx-rt `98bac7b10f3e` the ten code commits pick cleanly in
+Pick test (10:35 PST, temp worktree, removed): on origin/ltx-rt `98bac7b10f3e` the ten code commits pick cleanly in
 history order, tree `2112de08aef2` (23 passed). By stage: stage 1's three commits plus `45abe222602b`'s hunks in
 `agmm_config.py` and `test_minimax_h3_agmm_pins.py` give tree `267cb9379719` (18 passed); stage 2's five plus the
 rest of `45abe222602b` and `9946d9659952` give the same final tree.
