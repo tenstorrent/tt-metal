@@ -8,6 +8,8 @@ D=$(cd "$(dirname "$0")" && pwd); R=/home/smarton/fasth3/data/t769
 source /home/smarton/fasth3/tt-metal/tt-project/harness/templates/chain/chainlib.sh
 M=$D/$N.done; rm -f "$M"
 CHAIN_STATE=$D/$N.state; CHAIN_LOG=$D/$N.log; CHAIN_SSH=
+# a refused submit is retried every 30 s (coordinator: every 30-60 s), for up to 8 h of refusals
+CHAIN_SUBMIT_TRIES=1000; CHAIN_SUBMIT_WAIT=30
 FAIL=0
 trap 'rc=$?; [ $rc = 0 ] && rc=$FAIL; echo $rc > "$M"' EXIT
 device_fault_after() {
