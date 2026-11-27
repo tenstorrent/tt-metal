@@ -70,7 +70,16 @@ def main(argv):
                 d = d[:3] + ["..."] + d[r["k"] - 1 : r["k"] + 3] + ["..."] + d[-2:]
             arm = f"f{r['forwards']} k{r['k']}{r['scale'] and '@' + r['scale']}"
             miss = sum(r["cache_misses"].values()) if r["cache_misses"] else "-"
-            print(f"   {r['utc'][11:]} {r['kind']:5} g{r['group']} {arm:12} s{r['seed']} {r['wall_s']:8.3f} job {r['job']} miss {miss} | {d}")
+            print(f"   {r['utc'][11:]} {r['kind']:5} g{r['group']} {arm:12} s{r['seed']} {r['wall_s']:8.3f} job {r['job']} miss {miss} vae {r['sections_s']['vae']:.2f} | {d}")
+        # VAE decode of the first clip against the later ones, per job (the spec's update): the first gen of a
+        # process compiles; "first clean" is the first gen whose VAE compiled nothing.
+        for job in sorted({r["job"] for r in gens}):
+            js = [r for r in gens if r["job"] == job]
+            clean = [r["sections_s"]["vae"] for r in js if r["cache_misses"] and r["cache_misses"].get("vae") == 0]
+            if clean:
+                later = clean[1:] or clean
+                print(f"   vae decode, job {job}: first gen {js[0]['sections_s']['vae']:.2f} s (vae misses {(js[0]['cache_misses'] or {}).get('vae', '-')}); "
+                      f"first clean {clean[0]:.2f} s; {len(clean) - 1} later clean gens median {med(later):.2f} (min {min(later):.2f}, max {max(later):.2f})")
         cells = defaultdict(list)
         for r in gens:
             if r["kind"] == "timed" and ended.get(r["group"]) == r["job"]:

@@ -5,10 +5,12 @@
 #   post832.sh noscore   all but the scoring
 # Out, under $D = /home/smarton/fasth3/data/t832:
 #   rows-all.txt, rows-all.json      rows832.py over every run's results.jsonl
+#   table-all.md                     table832.py: one reconciled line per arm, for the report
 #   q/<phase>/ov_f<forwards>_s<seed>.png    rows: the default, then each arm (order in rows_f<forwards>.txt);
 #                                           columns: 5 frames at 448x256
 #   q/<phase>/crop_f<forwards>_s<seed>.png  same rows; 2 of those frames, the centre 672x384 at full resolution
 #   q/<phase>/audio_f<forwards>_<arm>/audio.txt   tt-project/t707/audio707.py, arm against the default
+#   audioq.txt                           audioq832.py: each clip's loudness, true peak, clipping and noise floor
 #   vb.list, vb/<phase>__<clip>.log, vbsum.txt    VBench (3 fast dimensions) and its table (vbsum832.py)
 # CPU work goes through fasth3-cpu (one process at a time), scoring only through fasth3-score.
 cd /home/smarton/fasth3/tt-metal || exit 2
@@ -31,6 +33,7 @@ phases=$(printf '%s\n' "${!DIR[@]}" | sort)
 [ -n "$phases" ] || { echo "[post832] no fetched results"; exit 1; }
 $PY $T/rows832.py --json $D/rows-all.json $(for ph in $phases; do echo ${DIR[$ph]}/results.jsonl; done) > $D/rows-all.txt 2>&1
 echo "[post832] rows: $(grep -c '^-- group' $D/rows-all.txt) arms in $D/rows-all.txt"
+$PY $T/table832.py $D/rows-all.json > $D/table-all.md 2>&1
 : > $D/vb.list
 for ph in $phases; do
   d=${DIR[$ph]}; o=$Q/$ph; mkdir -p $o
@@ -70,6 +73,9 @@ for ph in $phases; do
   done
   echo "[post832] $ph: $(ls $o/*.png 2>/dev/null | wc -l) sheets, $(ls $o/*/audio.txt 2>/dev/null | wc -l) audio tables"
 done
+# audio by its own quality, the default and the arms alike (message id 1179)
+$CPU $PY -u $T/audioq832.py $(for ph in $phases; do echo ${DIR[$ph]}; done) > $D/audioq.txt 2> $D/audioq.err
+echo "[post832] audio quality: $(grep -c '^   f' $D/audioq.txt) clips in $D/audioq.txt"
 echo "[post832] $(wc -l < $D/vb.list) clips in $D/vb.list"
 [ "$1" = noscore ] && exit 0
 tt-project/harness/bin/fasth3-score --list $D/vb.list > $D/vb-score.log 2>&1; src=$?
