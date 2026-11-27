@@ -110,6 +110,8 @@
 #include "ttnn/ttnn/operations/g1_matmul/kernels/g1_matmul_kschedule.hpp"
 #include "ttnn/ttnn/operations/g1_matmul/kernels/line_stream.hpp"
 #include "ttnn/ttnn/operations/g1_matmul/kernels/g1_matmul_operand.hpp"
+#include "ttnn/ttnn/operations/g1_matmul/kernels/g1_matmul_rx_split.hpp"
+#include <type_traits>
 
 // R1a injector stall-shadow (Refinement 11, host R1A_INJECTOR_AHEAD): a line injector issues K-block kb+1's
 // DRAM reads (own transaction id) before it multicasts kb, so its line's read and multicast overlap instead
@@ -628,6 +630,15 @@ void kernel_main() {
 
     Noc noc;
     [[maybe_unused]] auto act_pipe = make_line_pipe < a_sends, operand_mcast && !r1a_split && !a_rotate > (mc_act, noc);
+    // The resident R1a walk's A line under the whole-walk write split (Refinement 6): receivers ack / poll / wait the A
+    // rounds themselves (g1_matmul_rx_split.hpp), serving the writer's posts while they wait.
+    constexpr bool a_wr_serving =
+        operand_mcast && weight_resident && !r1a_split && !a_rotate && TAIL_SPLIT_MODE != 0 && TAIL_SPLIT_ALL != 0;
+    using ARx = std::conditional_t<
+        a_wr_serving && !a_sends,
+        gm_rx::SplitReceiver<std::remove_cv_t<decltype(mc_act)>, get_named_compile_time_arg_val("act_rt_offset")>,
+        gm_rx::NoReceiver>;
+    [[maybe_unused]] ARx a_split_rx(noc);
     [[maybe_unused]] auto weight_pipe = make_line_pipe < b_sends, operand_mcast && !r1a_split > (mc_weight, noc);
 
     // A broadcast faces (std::nullopt where this core has no such role): R4's rotating A rounds (when
@@ -1268,12 +1279,31 @@ void kernel_main() {
                                 if (a_wr_injector && load_act) {
                                     // M-block r1a_seq landed in its slot (the writer's post counts M-blocks).
                                     MaybeDeviceZoneScope("rd_a_wr_wait");
-                                    noc_semaphore_wait_min(
-                                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(GM_A_WR_SEM)),
-                                        r1a_seq + 1);
+                                    volatile tt_l1_ptr uint32_t* landed =
+                                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(GM_A_WR_SEM));
+#if TAIL_SPLIT_MODE != 0 && TAIL_SPLIT_ALL != 0
+                                    // (the writer reads A between its output batches: serve them while waiting, or
+                                    // it never reaches this M-block's read)
+                                    while (tail_split::read(reinterpret_cast<uint32_t>(landed)) < r1a_seq + 1) {
+                                        try_serve();
+                                    }
+#endif
+                                    noc_semaphore_wait_min(landed, r1a_seq + 1);
                                 }
 #endif
-                                if (load_act && !a_rotate) {
+#if TAIL_SPLIT_MODE != 0 && TAIL_SPLIT_ALL != 0
+                                if (a_wr_serving && !a_sends && load_act) {
+                                    // A receiver under the whole-walk write split: ack, then serve the writer's posts
+                                    // while the round's data is in flight (the blocking receive would hold them).
+                                    MaybeDeviceZoneScope("rd_mcast_a");
+                                    a_split_rx.ack(r1a_seq);
+                                    while (!a_split_rx.ready(r1a_seq)) {
+                                        try_serve();
+                                    }
+                                    a_split_rx.wait(r1a_seq);
+                                }
+#endif
+                                if (load_act && !a_rotate && !(a_wr_serving && !a_sends)) {
                                     MaybeDeviceZoneScope("rd_mcast_a");
                                     // A's slot goes whole (its rows are block_k apart); B's valid rows of a head ramp
                                     // delivery are a prefix of its slot, so only they go on the wire.

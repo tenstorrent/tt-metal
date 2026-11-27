@@ -1886,3 +1886,53 @@ None. The B delivery uses `dataflow_kernel_lib` `McastArgs` faces (one-shot fixe
     - R2 / R3 / R4 / R4w with each activation, plus routed sinks;
     - fp32 B with a poisoned K tail (bf16, bf8b with 16-bit DEST, fp32 A), and fp32 B on every regime.
   - Perf probe `probes/perf_probe_r5_activation.py`, run by path under `--profile`.
+
+## Refinement 6 — Speed up PERF FOCUS 2: the PDL bilinear-upsample W pass
+- Date: 2026-11-27
+- What was done:
+  - **Breakdown first.** W pass (32 × 128x256 @ 256x1024, bf8b, LoFi, 16-bit DEST, A and the output in L1): R1a on 10×11 cores, weight-resident, 4 M-blocks of 4×8 A tiles. New perf tooling: writer stub `GM_ABLATE_WR`, `FORCE_SPLIT` and `agent_logs/r6_zones.py` (per-zone and per-core maps).
+    - Device µs: full 11.1; −compute 9.8; −operand DM 8.1; −write 10.8.
+    - Compute only 6.3; writes only 7.2; operand DM only 9.7 (6.1 with the reads stubbed); everything stubbed 1.5.
+    - Two terms bind. The fixed A-line injector reads (~0.85 µs of NoC issue per 32-tile M-block) and then multicasts, serially on one RISC. The NoC1-only L1 output writes show a row gradient (2 → 5 µs per core).
+  - **Lever 1, `R1A_A_WRITER_READS` (kept).**
+    - On the weight-resident R1a walk, the A-line injector's BRISC reads the line's M-blocks `R1A_A_WRITER_AHEAD` (2) ahead of its own output drains, into `cb_act_tiles` deepened to all `nb_m` M-blocks (fresh slots). It posts a local semaphore per M-block.
+    - The reader waits for each post and runs the unchanged R1a multicast. The read of s+1 overlaps the multicast of s.
+    - The A line ends 9.0 → 6.6 µs after start; the median core finishes 1.8 µs earlier.
+    - Ahead 1 / 3: 12.9 / 11.3 µs on the W pass; 36.2 µs on the bf16 W pass at 3.
+  - **Lever 2, the whole-walk write split on that walk (`OUT_SPLIT_R1A_WRITER_READS`, kept).**
+    - The receivers ack / poll / wait their A rounds through `g1_matmul_rx_split.hpp` and serve the writer's posts meanwhile. The injector serves while it waits for its writer's post.
+    - Write-only floor over both NoCs: 6.9 → 5.1 µs, with the row gradient gone.
+  - **Measured and not kept:**
+    - Same-RISC A prefetch of the next M-block: 12.1 µs.
+    - Rotating A injectors (a reader-side `gm_line::Stream`): 13.9 µs, a grid-wide L1 read burst. Parked as `R1A_RESIDENT_ROTATE = False`.
+    - Every core pushing its own L1 bank's A tiles: multicast into the row lines 148 µs (~110 concurrent multicasts per rectangle serialize); unicast to the injectors 14.1 µs. Removed.
+    - Incremental interleaved-L1 page addressing (`gm_l1::PageWalk`): flat, because the 110-bank divide is already a multiply. Parked as `L1_PAGE_WALK = False`.
+    - Write split on the fixed-injector walk: W pass 13.2 µs, bf16 W pass 35.2. Parked as `OUT_SPLIT_R1A_RESIDENT = False`.
+    - Forced splits 11×8 rect_t / 9×11: 12.0 / 14.5 µs.
+    - `RESIDENT_SPLIT_BLOCKS` 7: flat.
+    - `TAIL_NC_PCT` 20 / 50: flat.
+    - `OUT_WRITE_BATCH_ROW_GROUPS` 2: 11.6 µs.
+  - **Reused / Added.**
+    - Reused: the R1a line channels and handshake, the tail split's post / serve machinery, `gm_rx::SplitReceiver`, the resident walk, CBs and blocking.
+    - Added: host `R1A_A_WRITER_READS` / `_AHEAD`, `OUT_SPLIT_R1A_WRITER_READS` / `OUT_SPLIT_R1A_RESIDENT` / `OUT_SPLIT_MODES`, `Blocking.act_writer_reads` / `act_rotate`, `r1a_resident_walk()`, `_attach_act_writer_reads()`.
+    - Added: kernels `GM_R1A_A_WR` (writer read-ahead plus the reader's wait), the serving A receive, the parked `GM_R1A_A_ROTATE` and `GM_A_L1_WALK` / `GM_OUT_L1_WALK`.
+    - No new kernel file and no new descriptor branch.
+- Perf (device kernel ns, fresh runs):
+
+  | Case | Before | After |
+  |---|---|---|
+  | PERF FOCUS 2 W pass (roofline 5.04, stock 15.4) | 11.2 µs (median of 5) | 11.3 µs (median of 5: 10.99–11.39), flat |
+  | bf16 HiFi2 W pass (A and output in DRAM) | 39.0 µs (median of 3) | **32.8 µs** (median of 3) |
+
+  - **Guard** (`agent_logs/r6_guard.sh`: acceptance plus the PDL bench, base = the levers off): 76 ops above 8 µs, geomean 0.995×.
+    - Beyond ±3%: the bf16 W pass 0.85×, one acceptance op (call 76800) 0.85×, and H-pass variants 0.94–1.05×.
+    - The H-pass variants' walks (batched R1d) never take the new path. Re-measured alternating, they spread 39–55 µs in both settings (Refinement 3 recorded the same).
+- Accuracy achieved: PCC=0.999578, relative RMS=0.0170 on the W pass (bf8b LoFi, 16-bit DEST; gate 0.999 / 0.06). PCC=0.999824, relative RMS=0.0087 on the bf16 HiFi2 W pass. The new path is bit-identical to the fixed injector (`test_writer_reads_bit_identical`).
+- Golden test progress: `test_golden.py -k "loose or feature or (single and interleaved and tile_aligned and BFLOAT8_B and not True)"`: 65 passed, 13 xfailed (permanent EXCLUSIONS), 0 failed. Unit: the whole `tests/ttnn/unit_tests/operations/g1_matmul/` directory, 203 passed, plus the new perf-file cases (28 passed).
+- Issues encountered:
+  - Parking `R1A_RESIDENT_ROTATE` once disabled the writer reads too (the shared shape predicate checked the knob). The predicate is now `r1a_resident_walk()`.
+  - Holding the writer's posts while its own injector waited for A reads would deadlock, so the injector serves while it waits.
+- **Remaining finding (not a follow-up).** On the flagged W pass the A L1 reads, the A multicasts and the 4.46 MB all-to-all L1 output writes share one saturated NoC. Shortening any one of them moves the wall to the others. Next: an A delivery off the worker-L1 write paths, or an output placement with shorter write paths (scheme changes).
+- Tests added: `tests/ttnn/unit_tests/operations/g1_matmul/test_g1_matmul_perf_upsample.py`:
+  - `test_w_pass_takes_writer_reads` (plan pin);
+  - `test_writer_reads_bit_identical` (ragged W pass in L1, bf16 DRAM with ragged N; with and without the split; bit-identical to the fixed injector and inside the tolerance).

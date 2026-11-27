@@ -143,3 +143,63 @@ def test_out_split_all_forced(device, monkeypatch, a_shape, b_shape, dtype, fp32
     O.deallocate()
     got = ttnn.to_torch(g1_matmul(ta, tb, memory_config=o_mc, compute_kernel_config=cfg))
     assert torch.equal(got, ref)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Refinement 6: the resident R1a walk's A line read by the injector's writer (R1A_A_WRITER_READS) + the serving
+# whole-walk write split (OUT_SPLIT_R1A_WRITER_READS)
+# ---------------------------------------------------------------------------------------------------------------
+
+
+def test_w_pass_takes_writer_reads(device):
+    """The flagged W pass runs the writer-read A line and the serving write split (the plan the numbers were measured
+    on)."""
+    A = create_ttnn_input_tensor(
+        torch.randn(1, 32, 128, 256), device, dtype=BF8, layout=ttnn.TILE_LAYOUT, memory_config=L1
+    )
+    B = create_ttnn_input_tensor(torch.randn(1, 1, 256, 1024), device, dtype=BF8, layout=ttnn.TILE_LAYOUT)
+    O = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 32, 128, 1024]), BF8, ttnn.TILE_LAYOUT, device, L1)
+    geom, grid, blk, _ = pd.plan(A, B, O, False, device, math_fidelity=LOFI)
+    assert blk.act_writer_reads and blk.depth_act == -(-grid.core_m_tiles // blk.block_m_tiles)
+    assert pd.out_split_all(geom, grid, blk, O)
+
+
+@pytest.mark.parametrize(
+    "a_shape,b_shape,dtype,a_mc,o_mc",
+    [
+        # the W pass with ragged rows (M = 4000: the last line and the last M-block short), A / out in L1
+        ((1, 32, 125, 256), (1, 1, 256, 1024), BF8, L1, L1),
+        # bf16, A / out in DRAM, a narrower N (other split, ragged columns)
+        ((1, 16, 128, 256), (1, 1, 256, 704), BF16, DRAM, DRAM),
+    ],
+    ids=["w_pass_ragged_l1", "bf16_dram_ragged_n"],
+)
+@pytest.mark.parametrize("split", [True, False], ids=["split", "no_split"])
+def test_writer_reads_bit_identical(device, monkeypatch, a_shape, b_shape, dtype, a_mc, o_mc, split):
+    """Writer-read A line (with / without the serving write split) == the fixed A injector, bit for bit."""
+    torch.manual_seed(11)
+    A = torch.randn(a_shape)
+    B = torch.randn(b_shape) / math.sqrt(a_shape[-1])
+    ta = create_ttnn_input_tensor(A, device, dtype=dtype, layout=ttnn.TILE_LAYOUT, memory_config=a_mc)
+    tb = create_ttnn_input_tensor(B, device, dtype=dtype, layout=ttnn.TILE_LAYOUT)
+    cfg = ttnn.ComputeConfigDescriptor(math_fidelity=LOFI, fp32_dest_acc_en=False, math_approx_mode=True)
+    O = ttnn.allocate_tensor_on_device(ttnn.Shape([*a_shape[:-1], b_shape[-1]]), dtype, ttnn.TILE_LAYOUT, device, o_mc)
+    geom, grid, blk, _ = pd.plan(ta, tb, O, False, device, math_fidelity=LOFI)
+    O.deallocate()
+    if not blk.act_writer_reads:
+        pytest.skip(f"plan {grid} is not a resident R1a walk on this grid")
+    monkeypatch.setattr(pd, "R1A_A_WRITER_READS", False)
+    ref = ttnn.to_torch(g1_matmul(ta, tb, memory_config=o_mc, compute_kernel_config=cfg))
+    monkeypatch.setattr(pd, "R1A_A_WRITER_READS", True)
+    monkeypatch.setattr(pd, "OUT_SPLIT_R1A_WRITER_READS", split)
+    got = ttnn.to_torch(g1_matmul(ta, tb, memory_config=o_mc, compute_kernel_config=cfg))
+    assert torch.equal(got, ref)
+    expected = torch.matmul(quantize(A, dtype), quantize(B, dtype))
+    check_output(
+        ttnn.from_torch(got, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device),
+        expected,
+        shape=list(expected.shape),
+        dtype=dtype,
+        expected_layout=ttnn.TILE_LAYOUT,
+        tolerance=LOW_FIDELITY_TOLERANCES[(dtype, False)],
+    )

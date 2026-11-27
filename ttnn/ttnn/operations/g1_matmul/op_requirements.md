@@ -158,7 +158,7 @@ Moves the 365 activation and 491 `weight_dtype=float32` xfail_expected cells (ov
 
 **Done when**: every cell whose only refusals were `activation` ∈ {relu, silu, gelu} or `weight_dtype=float32` passes. The golden cartesian reports 0 xfail_expected outside the permanent EXCLUSIONS. Every prior cell stays green.
 
-### [ ] Refinement 6 — Speed up PERF FOCUS 2: the PDL bilinear-upsample W pass
+### [x] Refinement 6 — Speed up PERF FOCUS 2: the PDL bilinear-upsample W pass
 
 **Type**: perf
 
@@ -180,6 +180,23 @@ No SUPPORTED change.
 - Measured device-ns on the flagged W pass improves toward its 5.04 µs roofline, and its soft precision gate (bf8b / 16-bit DEST LoFi: PCC ≥ 0.999, rel-RMS ≤ 0.06; Phase 0: 0.999868 / 0.0170) still holds.
 - The golden suite is green.
 - No regression across the config-spanning guard set (as Refinement 3, plus the bf16 HiFi2 W pass).
+
+**Outcome**:
+- **Result.** Flagged bf8 W pass: **11.2 → ~11.3 µs**, median of 5 fresh runs each. That is flat, inside the noise band, and still 2.2× its 5.04 µs roofline. The guard's bf16 HiFi2 W pass (A and the output in DRAM): **39.0 → 32.8 µs**, −16%, median of 3 each. Precision is unchanged: the new path is bit-identical to the fixed injector, by test. Flagged pass PCC 0.999578, rel-RMS 0.0170.
+- **Measured bottleneck.** The ablation put the operand delivery first: 9.7 µs alone, 6.1 µs with the reads stubbed. The fixed A-line injector read and then multicast each M-block on one RISC.
+  - Built `R1A_A_WRITER_READS`: the injector's writer RISC reads ahead and the reader only multicasts. The A line now ends 9.0 → 6.6 µs after start.
+  - The wall then moved to the NoC1-only L1 output writes: write-only floor 6.9 µs, with a row gradient on the lower-middle grid rows.
+  - Built the serving write split on that walk (receivers serve posts while they wait for A rounds). Over both NoCs the write floor is 5.1 µs and the row gradient disappears.
+  - Combined, the A reads, A multicasts and all-to-all output writes saturate the shared NoC, so the flagged wall did not move.
+- **Measured dead ends**:
+  - Same-RISC A prefetch: 12.1 µs.
+  - Rotating A injectors: 13.9 µs. Parked as `R1A_RESIDENT_ROTATE`.
+  - Every core pushing its own L1 bank's A tiles: 148 µs as multicasts, 14.1 µs unicast to the injectors.
+  - Other splits: 12.0 / 14.5 µs.
+  - Finer M-blocks: flat.
+  - Incremental L1 page addressing: flat. Parked as `L1_PAGE_WALK`.
+  - Write split on the fixed injector walk: 13.2 µs. Parked as `OUT_SPLIT_R1A_RESIDENT`.
+- **Next.** Cut the A traffic that shares the NoC with the output writes. One way is an A delivery whose reads stay off the worker-L1 write paths, e.g. an A row read once from its own row's banks. The other is an output placement that shortens the all-to-all writes. Both are scheme changes beyond this refinement's lever set, and they are what the trailing perf rounds start from.
 
 ### [ ] Refinement 7 — PERF FOCUS 1, round 2: close the H pass to its roofline
 

@@ -231,6 +231,12 @@ OUT_SPLIT_MIN_SHARE = 0.5
 # ... on walks of these operand modes (0 = plain R1 / R1d; 1 = R1a, where the reader serves posts only at its reserves:
 # measured on the W pass 11.1 -> 13.2 us with the fixed A injectors, 11.2 / 11.4 us with R1A_A_WRITER_READS).
 OUT_SPLIT_MODES = (0,)
+# ... and on the R1A_A_WRITER_READS walk, whose reader serves the posts while it waits for its A rounds.
+OUT_SPLIT_R1A_WRITER_READS = True
+# ... and on the fixed-injector resident R1a walk (its receivers serve the posts while they wait for A rounds).
+OUT_SPLIT_R1A_RESIDENT = (
+    False  # parked: W pass 11.2 -> 13.2 us (the fixed injector reads / sends block), bf16 W pass 39.0 -> 35.2
+)
 # Tail write policy knob (Perf 1 of tournament 2, t2_tail_write_stream; R1b bank-local split, DRAM output, Blackhole).
 # Every core of the bank split writes ONE bank. Under the TAIL_NC_PCT split ~2/3 of a core's tail went out on NoC1 to
 # the bank's NoC1 endpoint, which sits in another grid row than the bank's NoC0 endpoint (the cores' home row): those
@@ -1063,11 +1069,11 @@ def r1a_prefetch(geom: Geometry, grid: GridChoice, blk: "Blocking"):
     )
 
 
-def r1a_rotate_shape(geom: Geometry, grid: GridChoice, blk: "Blocking"):
-    """R1A_RESIDENT_ROTATE: a weight-resident R1a walk of more than one M-block (one K-block, one batch per block)."""
+def r1a_resident_walk(geom: Geometry, grid: GridChoice, blk: "Blocking"):
+    """A weight-resident R1a walk of more than one M-block (one K-block, one batch per block): the walk
+    R1A_RESIDENT_ROTATE and R1A_A_WRITER_READS restructure."""
     return (
-        R1A_RESIDENT_ROTATE
-        and operand_mode(geom, grid, blk) == 1
+        operand_mode(geom, grid, blk) == 1
         and blk.weight_resident
         and blk.num_k_blocks == 1
         and blk.block_batches == 1
@@ -1076,11 +1082,16 @@ def r1a_rotate_shape(geom: Geometry, grid: GridChoice, blk: "Blocking"):
     )
 
 
+def r1a_rotate_shape(geom: Geometry, grid: GridChoice, blk: "Blocking"):
+    """R1A_RESIDENT_ROTATE on the resident R1a walk."""
+    return R1A_RESIDENT_ROTATE and r1a_resident_walk(geom, grid, blk)
+
+
 def r1a_writer_reads_shape(geom: Geometry, grid: GridChoice, blk: "Blocking"):
     """R1A_A_WRITER_READS: the weight-resident R1a walk of a plain (untransposed, unshared, single-B) A."""
     return (
         R1A_A_WRITER_READS
-        and r1a_rotate_shape(geom, grid, blk)
+        and r1a_resident_walk(geom, grid, blk)
         and not (geom.a_transposed or geom.shared_a)
         and geom.tensor_batches == 1
     )
@@ -2148,11 +2159,15 @@ def out_split_all(geom: Geometry, grid: GridChoice, blk: "Blocking", out):
         return False
     if mc.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:
         return False
-    if (
-        operand_mode(geom, grid, blk) not in OUT_SPLIT_MODES
-        or r1_b_mcast(geom, grid, blk)
-        or r1a_split(geom, grid, blk)
-    ):
+    mode = operand_mode(geom, grid, blk)
+    # (the writer-read R1a resident walk serves the posts at every wait of its A line: R1A_A_WRITER_READS)
+    r1a_serving = (
+        mode == 1
+        and r1a_resident_walk(geom, grid, blk)
+        and not blk.act_rotate
+        and (OUT_SPLIT_R1A_WRITER_READS if blk.act_writer_reads else OUT_SPLIT_R1A_RESIDENT)
+    )
+    if (mode not in OUT_SPLIT_MODES and not r1a_serving) or r1_b_mcast(geom, grid, blk) or r1a_split(geom, grid, blk):
         return False
     out_bytes = geom.tensor_batches * geom.tensor_m_tiles * geom.out_n_tiles * geom.o_tile_bytes
     return out_bytes >= OUT_SPLIT_MIN_SHARE * (out_bytes + read_traffic(geom, grid, blk))
