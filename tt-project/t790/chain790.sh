@@ -48,5 +48,5 @@ while read -r model frames reps; do
   if [ $ok = 1 ]; then STREAK=0; else FAIL=$((FAIL + 1)); STREAK=$((STREAK + 1)); fi
   [ $STREAK -lt 2 ] || { echo "two failed units in a row: stopped" >> $S/$N.results; break; }
 done < "$PLAN"
-bash $D/post790.sh > $S/$N.post.log 2>&1 < /dev/null || echo "post790 rc=$?" >> $S/$N.results
-ttp progress report result --key t790-$N-post "VBench, sheets and summary: $(tail -1 $S/$N.post.log | cut -c1-120)" || true
+[ -n "$T790_NOPOST" ] || bash $D/post790.sh > $S/$N.post.log 2>&1 < /dev/null || echo "post790 rc=$?" >> $S/$N.results
+[ -n "$T790_NOPOST" ] || ttp progress report result --key t790-$N-post "VBench, sheets and summary: $(tail -1 $S/$N.post.log | cut -c1-120)" || true
