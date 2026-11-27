@@ -18,6 +18,7 @@
 
 #include "impl/context/context_types.hpp"
 #include "impl/context/metal_context.hpp"
+#include "impl/dispatch/dry_run_device.hpp"
 #include "impl/emulation/host_sanitizers.hpp"
 #include "llrt/tt_cluster.hpp"
 #include "tracy/Tracy.hpp"
@@ -31,6 +32,11 @@ using experimental::per_core_allocation::get_shard_base_address;
 
 void WriteToDeviceSharded(
     Buffer& buffer, ttsl::Span<const uint8_t> host_buffer, const CoreRangeSet* logical_core_filter) {
+    // A dry run sends nothing to the device (experimental/dry_run.hpp). The interleaved path asks the graph tracker's
+    // hook, which says the same.
+    if (experimental::dry_run::active(buffer.device())) {
+        return;
+    }
     TT_FATAL(
         host_buffer.size() <= buffer.size(),
         "Bounds-Error -- Attempting to write {} bytes to a {} byte buffer",
@@ -305,6 +311,10 @@ void ReadFromDeviceSharded(Buffer& buffer, uint8_t* host_buffer) {
 
 void ReadFromDevice(Buffer& buffer, uint8_t* host_buffer) {
     ZoneScoped;
+    // A dry run reads nothing from the device; the destination is left unfilled (experimental/dry_run.hpp).
+    if (experimental::dry_run::active(buffer.device())) {
+        return;
+    }
     if (buffer.buffer_layout() == TensorMemoryLayout::INTERLEAVED) {
         ReadFromDeviceInterleavedContiguous(buffer, host_buffer);
     } else if (is_sharded(buffer.buffer_layout())) {

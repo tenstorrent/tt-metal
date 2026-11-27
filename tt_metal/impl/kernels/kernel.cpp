@@ -1322,14 +1322,21 @@ std::function<void()> EthernetKernel::build_task(IDevice* device, std::shared_pt
 }
 
 void DramKernel::generate_binaries(IDevice* device, JitBuildOptions& /*build_options*/) const {
-    jit_build_genfiles_kernel_include(device_build_env_for(*device).build_env, *this, this->kernel_src_);
+    this->build_task(device)();
+}
+
+std::function<void()> DramKernel::build_task(IDevice* device, std::shared_ptr<const DeviceBuildEnv> owned) const {
+    const DeviceBuildEnv& device_env = owned ? *owned : device_build_env_for(*device);
+    const JitBuildEnv& env = device_env.build_env;
     uint32_t dram_core_type = MetalContext::instance(this->get_context_id())
                                   .hal()
                                   .get_programmable_core_type_index(this->get_kernel_programmable_core_type());
     uint32_t dm_class_idx = enchantum::to_underlying(HalProcessorClassType::DM);
-    jit_build(
-        build_env_manager_for(*device).get_kernel_build_state(device->build_id(), dram_core_type, dm_class_idx, 0),
-        this);
+    const JitBuildState& build_state = kernel_build_states_in(device_env, *device, dram_core_type, dm_class_idx)[0];
+    return [this, owned = std::move(owned), &env, &build_state] {
+        jit_build_genfiles_kernel_include(env, *this, this->kernel_src_);
+        jit_build(build_state, this);
+    };
 }
 
 void ComputeKernel::generate_binaries(IDevice* device, JitBuildOptions& /*build_options*/) const {
@@ -1537,17 +1544,25 @@ uint32_t experimental::quasar::DispatchEngineKernel::get_kernel_processor_type(i
 }
 
 void experimental::quasar::DispatchEngineKernel::generate_binaries(IDevice* device, JitBuildOptions&) const {
-    jit_build_genfiles_kernel_include(device_build_env_for(*device).build_env, *this, this->kernel_src_);
+    this->build_task(device)();
+}
+
+std::function<void()> experimental::quasar::DispatchEngineKernel::build_task(
+    IDevice* device, std::shared_ptr<const DeviceBuildEnv> owned) const {
+    const DeviceBuildEnv& device_env = owned ? *owned : device_build_env_for(*device);
+    const JitBuildEnv& env = device_env.build_env;
     const uint32_t dispatch_core_type =
         MetalContext::instance(this->get_context_id())
             .hal()
             .get_programmable_core_type_index(this->get_kernel_programmable_core_type());
     const uint32_t dm_class_idx = enchantum::to_underlying(HalProcessorClassType::DM);
     const int riscv_id = static_cast<std::underlying_type_t<DataMovementProcessor>>(this->dm_processors_[0]);
-    jit_build(
-        build_env_manager_for(*device).get_kernel_build_state(
-            device->build_id(), dispatch_core_type, dm_class_idx, riscv_id),
-        this);
+    const JitBuildState& build_state =
+        kernel_build_states_in(device_env, *device, dispatch_core_type, dm_class_idx)[riscv_id];
+    return [this, owned = std::move(owned), &env, &build_state] {
+        jit_build_genfiles_kernel_include(env, *this, this->kernel_src_);
+        jit_build(build_state, this);
+    };
 }
 
 void experimental::quasar::DispatchEngineKernel::read_binaries(IDevice* device, const std::string& binary_root) {
@@ -1686,28 +1701,34 @@ std::vector<uint32_t> QuasarDataMovementKernel::get_processor_indices_for_binary
 }
 
 void QuasarDataMovementKernel::generate_binaries(IDevice* device, JitBuildOptions&) const {
-    jit_build_genfiles_kernel_include(device_build_env_for(*device).build_env, *this, this->kernel_src_);
+    this->build_task(device)();
+}
+
+std::function<void()> QuasarDataMovementKernel::build_task(
+    IDevice* device, std::shared_ptr<const DeviceBuildEnv> owned) const {
+    const DeviceBuildEnv& device_env = owned ? *owned : device_build_env_for(*device);
+    const JitBuildEnv& env = device_env.build_env;
     const uint32_t tensix_core_type = MetalContext::instance(this->get_context_id())
                                           .hal()
                                           .get_programmable_core_type_index(this->get_kernel_programmable_core_type());
     const uint32_t dm_class_idx = enchantum::to_underlying(HalProcessorClassType::DM);
-    BuildEnvManager& build_env_manager = build_env_manager_for(*device);
+    const JitBuildStateSubset states = kernel_build_states_in(device_env, *device, tensix_core_type, dm_class_idx);
 
-    if (config_.is_legacy_kernel) {
-        std::vector<const JitBuildState*> targets;
-        targets.reserve(this->dm_processors_.size());
-        for (const auto& proc : this->dm_processors_) {
-            int id = static_cast<std::underlying_type_t<DataMovementProcessor>>(proc);
-            targets.push_back(
-                &build_env_manager.get_kernel_build_state(device->build_id(), tensix_core_type, dm_class_idx, id));
-        }
-        jit_build_for_processors(targets, this);
-    } else {
-        const int canonical_id = static_cast<std::underlying_type_t<DataMovementProcessor>>(this->dm_processors_[0]);
-        const JitBuildState& build_state =
-            build_env_manager.get_kernel_build_state(device->build_id(), tensix_core_type, dm_class_idx, canonical_id);
-        jit_build(build_state, this);
+    // A legacy kernel is compiled once and linked for every DM it runs on; any other is built for its first DM only.
+    std::vector<const JitBuildState*> targets;
+    const size_t num_targets = config_.is_legacy_kernel ? this->dm_processors_.size() : 1;
+    targets.reserve(num_targets);
+    for (size_t i = 0; i < num_targets; i++) {
+        targets.push_back(&states[static_cast<std::underlying_type_t<DataMovementProcessor>>(this->dm_processors_[i])]);
     }
+    return [this, owned = std::move(owned), &env, targets = std::move(targets), legacy = config_.is_legacy_kernel] {
+        jit_build_genfiles_kernel_include(env, *this, this->kernel_src_);
+        if (legacy) {
+            jit_build_for_processors(targets, this);
+        } else {
+            jit_build(*targets[0], this);
+        }
+    };
 }
 
 void QuasarDataMovementKernel::read_binaries(IDevice* device, const std::string& binary_root) {
@@ -1820,28 +1841,33 @@ std::vector<uint32_t> QuasarComputeKernel::get_processor_indices_for_binary(int 
     return indices;
 }
 
-void QuasarComputeKernel::generate_binaries(IDevice* device, JitBuildOptions&) const {
-    jit_build_genfiles_triscs_src(device_build_env_for(*device).build_env, *this, this->kernel_src_);
+void QuasarComputeKernel::generate_binaries(IDevice* device, JitBuildOptions&) const { this->build_task(device)(); }
+
+std::function<void()> QuasarComputeKernel::build_task(
+    IDevice* device, std::shared_ptr<const DeviceBuildEnv> owned) const {
+    const DeviceBuildEnv& device_env = owned ? *owned : device_build_env_for(*device);
+    const JitBuildEnv& env = device_env.build_env;
     const auto& hal = MetalContext::instance(this->get_context_id()).hal();
     const auto core_type = this->get_kernel_programmable_core_type();
     const uint32_t tensix_core_type = hal.get_programmable_core_type_index(core_type);
     const uint32_t compute_class_idx = enchantum::to_underlying(HalProcessorClassType::COMPUTE);
+    const JitBuildStateSubset states = kernel_build_states_in(device_env, *device, tensix_core_type, compute_class_idx);
 
     // One compile/link per TRISC slot (UNPACK/MATH/PACK/ISOLATE_SFPU), shared across all NEOs using that slot.
     std::vector<const JitBuildState*> build_states;
     build_states.reserve(this->trisc_binary_groups_.size());
-    BuildEnvManager& build_env_manager = build_env_manager_for(*device);
     for (const auto& group : this->trisc_binary_groups_) {
-        const int processor_id = static_cast<int>(enchantum::to_underlying(group[0]));
-        build_states.push_back(&build_env_manager.get_kernel_build_state(
-            device->build_id(), tensix_core_type, compute_class_idx, processor_id));
+        build_states.push_back(&states[enchantum::to_underlying(group[0])]);
     }
     validate_rvv_opt_in(*this, std::ranges::any_of(this->trisc_binary_groups_, [&](const auto& group) {
         return hal.get_supports_rvv(core_type, HalProcessorClassType::COMPUTE, enchantum::to_underlying(group[0]));
     }));
-    for (const JitBuildState* build_state : build_states) {
-        jit_build(*build_state, this);
-    }
+    return [this, owned = std::move(owned), &env, build_states = std::move(build_states)] {
+        jit_build_genfiles_triscs_src(env, *this, this->kernel_src_);
+        for (const JitBuildState* build_state : build_states) {
+            jit_build(*build_state, this);
+        }
+    };
 }
 
 void QuasarComputeKernel::read_binaries(IDevice* device, const std::string& binary_root) {

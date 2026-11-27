@@ -775,6 +775,8 @@ public:
 
     uint32_t get_kernel_processor_type(int index) const override;
     void generate_binaries(IDevice* device, JitBuildOptions& build_options) const override;
+    std::function<void()> build_task(
+        IDevice* device, std::shared_ptr<const DeviceBuildEnv> owned = nullptr) const override;
     void read_binaries(IDevice* device, const std::string& binary_root) override;
 
     bool configure(
@@ -828,6 +830,8 @@ public:
 
     uint32_t get_kernel_processor_type(int index) const override;
     void generate_binaries(IDevice* device, JitBuildOptions& build_options) const override;
+    std::function<void()> build_task(
+        IDevice* device, std::shared_ptr<const DeviceBuildEnv> owned = nullptr) const override;
     void read_binaries(IDevice* device, const std::string& binary_root) override;
 
     bool configure(
@@ -1002,6 +1006,8 @@ public:
     uint32_t get_kernel_processor_type(int index) const override;
     std::vector<uint32_t> get_processor_indices_for_binary(int binary_index) const override;
     void generate_binaries(IDevice* device, JitBuildOptions& build_options) const override;
+    std::function<void()> build_task(
+        IDevice* device, std::shared_ptr<const DeviceBuildEnv> owned = nullptr) const override;
     void read_binaries(IDevice* device, const std::string& binary_root) override;
 
     bool configure(
@@ -1081,6 +1087,8 @@ public:
     uint32_t get_kernel_processor_type(int index) const override;
     std::vector<uint32_t> get_processor_indices_for_binary(int binary_index) const override;
     void generate_binaries(IDevice* device, JitBuildOptions& build_options) const override;
+    std::function<void()> build_task(
+        IDevice* device, std::shared_ptr<const DeviceBuildEnv> owned = nullptr) const override;
     void read_binaries(IDevice* device, const std::string& binary_root) override;
 
     bool configure(
