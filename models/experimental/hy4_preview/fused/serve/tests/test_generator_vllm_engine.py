@@ -341,7 +341,9 @@ def test_the_free_rows_go_to_the_youngest_conversations():
 def test_the_short_rule_deals_what_the_serving_loop_deals():
     """With the requests' output limits known the class deals by the loop's rule "short": for random sets of
     decoding requests its rows equal scheduler.Scheduler._layout's (the loop's own method on its own requests)."""
-    from models.experimental.hy4_preview.fused.serve.generator_vllm_engine import ACCEPT_PREFILLED as hist
+    from models.experimental.hy4_preview.fused.serve.config import ACCEPT_HIST
+
+    hist = ACCEPT_HIST["prefilled"]
     from models.experimental.hy4_preview.fused.serve.vllm_check_deal import loop_widths
 
     rng, differ = random.Random(8), 0

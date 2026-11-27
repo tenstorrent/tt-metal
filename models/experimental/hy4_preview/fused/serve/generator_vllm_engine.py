@@ -52,8 +52,8 @@ logprobs. Without it a step the plugin wants host-sampled (a sampled request, or
 chunk in it) gets ONE-HOT logits of the model's argmax: greedy whatever was asked, said once in the log.
 
 Verify blocks (``draft_steps`` in the model's arguments, --speculative-config with the plugin's model-owned drafter).
-The model is the draft form on the base model's RANGE form (``pool_range_model.RangePoolModel``:
-``DecodeModel(mtp=True)``): the MTP layer runs on every live row of every pass, the plain first-token pass included,
+The model is the draft form on the base model's RANGE form (PrefillDecodeModel builds ``DecodeModel(mtp=True)``):
+the MTP layer runs on every live row of every pass, the plain first-token pass included,
 so a request's entries of the layer begin at its last prompt position n - 1 and every block of it carries that as
 its ``start``; every live row runs the draft steps, so any anchor (the last row whose token was right) hands on as
 many drafts as the next block can use. The rows are dealt by the serving loop's rule (``_deal``). What the plugin's
@@ -80,16 +80,10 @@ from loguru import logger
 
 from models.experimental.hy4_preview.fused.serve.generator_vllm import MODEL_ARGS_ENV, MODEL_ENV, _ints, mesh_fabric
 
-# (PrefillDecodeModel with the draft form on the base model's range form: pool_range_model.py)
-DEFAULT_MODEL = "models.experimental.hy4_preview.fused.serve.pool_range_model:RangePoolModel"
+DEFAULT_MODEL = "models.experimental.hy4_preview.fused.model.prefill_decode_model:PrefillDecodeModel"
 POOL_ENV, STATS_ENV = "HY4_VLLM_POOL_FRAMES", "HY4_VLLM_STATS"
 RULE_ENV, DRAFT_S_ENV, DEAL_LOG_ENV = "HY4_VLLM_BLOCK_RULE", "HY4_VLLM_DRAFT_PASS_S", "HY4_VLLM_DEAL_LOG"
 ACCEPT_ENV = "HY4_VLLM_ACCEPT_HIST"
-# The row rule's gains: blocks of three drafts with 0 / 1 / 2 / 3 accepted. The default is the host control behind a
-# PREFILLED prompt (the MTP layer has entries from the first decode position on only; the chain every row runs:
-# 0.786 / 1.271 / 1.525 drafts a block of 1 / 2 / 3), the serving loop's default since its round six (config.py
-# ACCEPT_HIST "prefilled" on hy4-kernel/g50-engine). HY4_VLLM_ACCEPT_HIST: a name of config.ACCEPT_HIST or four counts.
-ACCEPT_PREFILLED = (214, 301, 231, 254)
 FRAME = 8192  # positions of a pool frame (kv_store/frames.py FRAME_TOKENS) = the vLLM block size
 ROWS = 8  # decode rows of a pass
 _IGNORED = {"page_tables_per_layer", "prompt_tokens", "output_tokens", "finishing_slots", "rope_deltas_all_users"}
@@ -101,15 +95,17 @@ def pool_frames_env() -> int:
     return int(value)
 
 
-def accept_hist() -> tuple:
-    """The histogram the row rule's gains are of (HY4_VLLM_ACCEPT_HIST; the default: ACCEPT_PREFILLED)."""
+def accept_hist(cfg) -> tuple:
+    """The histogram the row rule's gains are of (blocks of three drafts with 0 / 1 / 2 / 3 accepted): the serving
+    loop's configured one (config.py: "prefilled", the host control behind a prefilled prompt), or
+    HY4_VLLM_ACCEPT_HIST: a name of config.ACCEPT_HIST or four counts."""
     from models.experimental.hy4_preview.fused.serve.config import ACCEPT_HIST
 
-    value = os.environ.get(ACCEPT_ENV, "prefilled")
+    value = os.environ.get(ACCEPT_ENV)
+    if not value:
+        return tuple(cfg.hist())
     if value in ACCEPT_HIST:
         return tuple(ACCEPT_HIST[value])
-    if value == "prefilled":
-        return ACCEPT_PREFILLED
     hist = tuple(int(v) for v in value.split(","))
     assert len(hist) == 4 and sum(hist) > 0 and min(hist) >= 0, f"{ACCEPT_ENV}={value}: a name of ACCEPT_HIST or four counts"
     return hist
@@ -155,6 +151,10 @@ class HYV4EngineForCausalLM:
 
     def __init__(self, model, max_batch_size: int, max_seq_len: int, pool_frames: int):
         assert getattr(model, "pooled", False), "PrefillDecodeModel(pool_frames=): the workbench + pool form"
+        # vLLM owns the blocks and hands out blocks no step has written (a decode pass that crosses 8,192 positions
+        # enters one): every pool frame must hold finite rows from the build on (PrefillDecodeModel zero_pool, the
+        # default: _make_pool zero-fills the pool's two tensors before this object exists)
+        assert getattr(model, "zero_pool", True), "PrefillDecodeModel(zero_pool=False): vLLM hands out unwritten frames"
         self.model = model
         self.rows, self.chunk, self.grid = int(model.rows), int(model.prefill_chunk), int(model.prefill_grid)
         self.pool_frames, self.bench_frames = int(model.pool_frames), int(model.bench_frames)
@@ -408,9 +408,11 @@ class HYV4EngineForCausalLM:
         from models.experimental.hy4_preview.fused.serve.config import ServeConfig
 
         if self._deal_cfg is None:
-            cfg, hist = ServeConfig(rows=self.rows, pass_rows=True), accept_hist()
+            cfg = ServeConfig(rows=self.rows, pass_rows=True)
+            hist = accept_hist(cfg)
             gains = tuple(sum(hist[k:]) / sum(hist) for k in (1, 2, 3))  # (as scheduler.Scheduler takes them)
-            self._deal_cfg = (cfg, hist, gains, float(os.environ.get(DRAFT_S_ENV, "0.0")))
+            draft_s = 0.0 if cfg.draft_always else cfg.draft_pass_s  # (as Scheduler._layout hands it to the rule)
+            self._deal_cfg = (cfg, hist, gains, float(os.environ.get(DRAFT_S_ENV, draft_s)))
         cfg, hist, gains, draft_s = self._deal_cfg
         known = limits is not None and all(v is not None for v in limits)
         rule = self.block_rule
@@ -716,6 +718,7 @@ class HYV4EngineForCausalLM:
             # host's writes of the starts page (one when a row is bound to another request)
             "draft_chain": getattr(getattr(self.model, "dm", None), "draft_chain", None) if self.max_block > 1 else None,
             "starts_writes": getattr(getattr(self.model, "dm", None), "starts_writes", None),
+            "pool_zeroed_s": getattr(self.model, "zero_pool_s", None),  # (None: a model that says nothing of it)
             "deals": dict(self.deals),
             "blocks_by_rows": {str(k): v for k, v in sorted(self.blocks.items())},
             "accepted": {f"{k[0]}:{k[1]}": v for k, v in sorted(self.accepted.items())},
