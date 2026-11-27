@@ -23,6 +23,11 @@
 #ifndef HY4L_TIMING
 #define HY4L_TIMING 0
 #endif
+// counts of W_X a hub waits for: 1 (the root's broadcast is one op), or 2 (transport.py x_planes=2: the broadcast
+// over the fabric's two links, a half of x from each of the root's two sender cores)
+#ifndef HY4L_X_PARTS
+#define HY4L_X_PARTS 1
+#endif
 
 namespace hy4l {
 

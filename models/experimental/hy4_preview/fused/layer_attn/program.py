@@ -857,6 +857,12 @@ class AttnLayer:
         if self.link2 >= 3:
             self.t.set_plane2(SENDER2, self.at(A_S2_X5))
             assert A_S2_X5 + (self.t.parts - self.t.split) * self.t.part_bytes <= A_S2_COL[0]
+        # (4: also X1, the broadcast of x in P1: the ROOT's (5, 9), free in P1, runs the collective's sender on link 1
+        # for the second half of x, staged in the same range of its arena copy; the site's cores 8..15 stage there
+        # and every pre hub waits for two counts: Transport.set_x_plane2)
+        self.x_planes = 2 if self.link2 >= 4 and not parse_only else 1
+        if self.x_planes == 2:
+            self.t.set_x_plane2(SENDER2, self.at(A_S2_X5))
         self.root_hold_us = float(os.environ.get("HY4_ATTN_ROOT_HOLD_US", "26" if self.proj_ring == "all" else "0"))
         # act_unicast: the query group's nope units hand their tiles to their head's absorption units by unicasts
         # (fused/projections ProjProgram(act_unicast=True)) instead of four multicasts over the group's rectangle at
@@ -1314,6 +1320,12 @@ class AttnLayer:
         if block is not None:
             c = self.site.cores[0]
             blocks = dict(block=block, blocks=self.rows // L.ROWS, gather_core=self.noc_word((c.x, c.y)))
+        if self.x_planes == 2:  # the second half of x through the root's second sender core
+            assert block is None
+            sender2, staging2, ready2, bit2 = self.t.x_source2_args()
+            half = len(self.site.cores) // 2
+            assert half * (self.lay.payload // len(self.site.cores)) == self.t.x_half
+            blocks = dict(sender2=sender2, staging2=staging2, ready2=ready2, ready_bit2=bit2, split=half)
         return NormOut(
             **blocks,
             gamma=self.gamma,
@@ -1357,7 +1369,7 @@ class AttnLayer:
             parse_page=tp.address(self.parse) if self.parse_only else None,
         )
         if root:
-            t.broadcast_op(sender)
+            t.broadcast_op(sender, self.x_planes)
         routes = self._all_routes(coord)
         # (row_tile: a [rows, 32] BF16 tile. The pre hub puts the statistic tile 4 row tiles into Xa's staging; it
         # travels as a Float32 page whose first quarter (16 rows: half) it is; the rest of the page is added lane
@@ -1475,9 +1487,10 @@ class AttnLayer:
                 int(has_pool),
             ]
             + ([self.noc_word(QUERY_HUB), self.rope.buffer_address(), P.PRE_HIDDEN_TILES] if self.index_query else []),
-            defines=[("HY4A_PRE_IDX", str(P.PRE_IDX)), ("HY4A_XA_IDX_TILE", str(XA_IDX_TILE))]
-            if self.index_query
-            else (),
+            defines=(
+                [("HY4A_PRE_IDX", str(P.PRE_IDX)), ("HY4A_XA_IDX_TILE", str(XA_IDX_TILE))] if self.index_query else []
+            )
+            + t.x_defines(self.x_planes),
         )
         desc.kernels = list(desc.kernels) + list(d.kernels)
         desc.cbs = list(desc.cbs) + list(d.cbs)
@@ -1627,6 +1640,10 @@ class AttnLayer:
             ]
         sender.finish(desc)
         self.parsed[("p1", coord)] = sender.parsed
+        if root and self.x_planes == 2:
+            second = Sender(self.mesh, coord, SENDER2, ready, self.wait_limit, link=1)
+            t.broadcast_op2(second)
+            second.finish(desc)
         return desc, io
 
     def _append_chip(self, coord):

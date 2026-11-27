@@ -75,6 +75,13 @@ SENDER = (6, 9)
 # reduce core, and the root has no second sender); it is the attention's sender core, whose arena copy holds X1's /
 # X5's staging in that range: scratch between programs (P1 / P2 write it before they read it).
 SENDER2 = (6, 8)
+# HY4_MLP_LINK2=2: also the broadcast X1' over the two links (Transport.set_x_plane2): the ROOT runs the collective's
+# sender a second time, on X_SENDER2 with link 1, for the second half of x (the site's cores 8..15 stage their
+# shards there, site core 0 adds both ready bits: fused/ihc_site NormOut.sender2), and every hub waits for two
+# counts (mlp_hub.cpp HY4L_X_PARTS). (0, 5) is an idle gate|up core of the MoE piece's placement (one of the cores
+# a head's reduce takes); on the root it then runs no MoE kernel (_kernel_cores). Its staging: the same range of
+# its arena copy (a row reader's core in the attention's P2: no role of its own there).
+X_SENDER2 = (0, 5)
 # The reduce cores of a head: HY4_MLP_REDUCE=4 the half as it was (4 cores, a part of the payload is 12 tiles);
 # 8 (default since 2026-11-26: the transport alone 62.1 -> 53.0 us, log g50m_xfer_lat): the two rows of the first side that no DRAM bank owns (the MoE piece's idle gate|up and down cores
 # there run nothing on a head: _kernel_cores), a 4 x 2 rectangle, and on the root the four cores the site leaves
@@ -490,13 +497,22 @@ class MlpLayer:
         self.root_reduce = [tuple(c) for c in self.t.reduce_cores(self.topo.root)]
         # link2: X6 over the two fabric links (SENDER2 above); 8 token rows, a transport whose staging is an arena
         # (read when the layer is built: a test builds several forms in one process)
-        link2 = os.environ.get("HY4_MLP_LINK2", "0") == "1"
-        self.link2 = bool(link2 and rows == L.ROWS and getattr(self.t, "_arena", False))
+        # (a level: 1 the reduce; 2 also the broadcast)
+        link2 = int(os.environ.get("HY4_MLP_LINK2", "0"))
+        self.link2 = link2 if rows == L.ROWS and getattr(self.t, "_arena", False) else 0
         if self.link2:
             assert SENDER2 not in self.reduce and SENDER2 != tuple(hub), "link2: (6, 8) has another role on a chip"
             if self.t.sender2 is None:
                 self.t.set_plane2(SENDER2)
             assert self.t.sender2 == SENDER2
+        if self.link2 >= 2:
+            working = {(c.x, c.y) for c in list(self.op_root.all_g) + list(self.op_root.all_d)}
+            other = working | set(self.root_reduce) | {(c.x, c.y) for c in self.op_root.fin} | {SENDER, tuple(hub)}
+            other |= {(c.x, c.y) for c in self.op_root.r_cores}
+            assert X_SENDER2 in self.reduce and X_SENDER2 not in other, "link2: (0, 5) is not an idle core of the root"
+            if self.t.x_sender2 is None:
+                self.t.set_x_plane2(X_SENDER2)
+            assert self.t.x_sender2 == X_SENDER2
         assert self.t.payload_bytes == self.payload, (self.t.payload_bytes, self.payload)
         self.cfg = IHCConfig(dim=HIDDEN)
         self.site = site if site is not None else IhcSite(mesh_device, self.cfg, f_dtype=ttnn.bfloat16, **SITE)
@@ -609,6 +625,8 @@ class MlpLayer:
         if not head:
             return g, d
         taken = set(self.root_reduce if op is self.op_root else self.reduce)
+        if op is self.op_root and getattr(self, "link2", 0) >= 2:  # (the root's second sender core)
+            taken.add(X_SENDER2)
         keep = lambda cores: [c for c in cores if (c.x, c.y) not in taken]
         return keep(g), keep(d)
 
@@ -691,6 +709,12 @@ class MlpLayer:
         blocks = {}
         if block is not None:
             blocks = dict(block=block, blocks=self.rows // L.ROWS, gather_core=self.t.noc_word((root.x, root.y)))
+        if self.link2 >= 2:  # the second half of x through the root's second sender core
+            assert block is None
+            sender2, staging2, ready2, bit2 = self.t.x_source2_args()
+            half = len(self.site.cores) // 2
+            assert half * (self.payload // len(self.site.cores)) == self.t.x_half
+            blocks = dict(sender2=sender2, staging2=staging2, ready2=ready2, ready_bit2=bit2, split=half)
         return NormOut(
             **blocks,
             gamma=self.gamma,
@@ -734,7 +758,8 @@ class MlpLayer:
                 rt += op.bias_args()
                 hub.defines = list(hub.defines) + [("HY4_MLP_BASE", str(len(rt)))]
         planes = 2 if self.link2 and not root else 1
-        hub.defines = list(hub.defines) + t.feed_defines(planes)
+        x_planes = 2 if self.link2 >= 2 else 1
+        hub.defines = list(hub.defines) + t.feed_defines(planes) + t.x_defines(x_planes)
         rt += [self.n_down(coord), op.out.buffer_address()] + t.feed_args(coord, planes)
         hub.runtime_args[op.hub.x][op.hub.y] = rt
         if topo.is_head(coord):
@@ -785,7 +810,7 @@ class MlpLayer:
             desc.cbs = list(desc.cbs) + list(s_desc.cbs)
             desc.semaphores = list(desc.semaphores) + list(s_desc.semaphores)
             io = io + s_io
-        t.add_sender(desc, coord, planes)
+        t.add_sender(desc, coord, planes, x_planes)
         if root and self.site_resident:
             io = io + self._place_resident(desc, resident_cbs)
         return desc, io

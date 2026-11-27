@@ -419,7 +419,12 @@ void kernel_main() {
 #else
         constexpr uint32_t block_args = 0;
 #endif
-        constexpr uint32_t arg = 3 + 2 * K + (norm_out ? 7 + block_args : 0);
+#ifdef HY4_IHC_READY2
+        constexpr uint32_t ready2_args = 3;  // (op.py NormOut.sender2: the second sender core, its ready word, its bit)
+#else
+        constexpr uint32_t ready2_args = 0;
+#endif
+        constexpr uint32_t arg = 3 + 2 * K + (norm_out ? 7 + block_args + ready2_args : 0);
         if constexpr (stream_table) {
             // the second half of the fn^T pages of this core's run (reader: fetch_site_stream); three arguments: the
             // table's address, the bank, the run's offset
@@ -575,6 +580,16 @@ void kernel_main() {
                 }
                 noc_semaphore_inc(
                     get_noc_addr(sx, sy, get_arg_val<uint32_t>(base + 2)), get_arg_val<uint32_t>(base + 3));
+#ifdef HY4_IHC_READY2
+                // (op.py NormOut.sender2: the broadcast over the fabric's two links: the cores of the second half wrote
+                // their shards into the second sender core's staging; its op is made ready with the first's)
+                {
+                    const uint32_t s2 = get_arg_val<uint32_t>(base + 7);
+                    noc_semaphore_inc(
+                        get_noc_addr(s2 & 0xFFFF, s2 >> 16, get_arg_val<uint32_t>(base + 8)),
+                        get_arg_val<uint32_t>(base + 9));
+                }
+#endif
                 noc_async_atomic_barrier();
                 // measurement: this kernel's start and the moment the op was made ready (wall clock, low words)
                 const uint32_t stamps = get_arg_val<uint32_t>(base + 6);
