@@ -97,8 +97,7 @@ class MiniMaxH3TransformerBlock(Module):
         grid = mesh_device.compute_with_storage_grid_size()
         agmm_mode = resolve_agmm_mode(agmm_mode, full_grid=grid, pruned=adaln_curve)
         # A pruned (10Eros) checkpoint on Blackhole runs the FF up and to_qkv matmuls at LoFi unless their flags say
-        # otherwise: theirs is the only output checked at LoFi on these two (task #769: about 99 ms less per step at
-        # 243 frames on 4x8). Every other checkpoint keeps HiFi2.
+        # otherwise: theirs is the only output checked at LoFi on these two. Every other checkpoint keeps HiFi2.
         lofi_default = adaln_curve and compute_grid_key(grid) == BLACKHOLE_COMPUTE_GRID
         ff_up_qkv_fidelity = ttnn.MathFidelity.LoFi if lofi_default else ttnn.MathFidelity.HiFi2
 
