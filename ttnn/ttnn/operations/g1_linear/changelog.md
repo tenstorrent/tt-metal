@@ -30,6 +30,21 @@
   {tile_aligned, m_non_aligned}, weight_batch {single, batched}. EXCLUSIONS: fp32 × 16-bit DEST; dram_sharded ×
   batched.
 - **Tests**: `test_g1_linear.py` 109 / 109 (both `--dev` and production timing); `test_g1_linear_regimes.py` 12 / 12.
+- **Golden suite** (`test_golden.py` + `test_regression.py`): 311 passed, 288 skipped (INVALID), 1458 xfailed
+  (activation / transpose cells outside SUPPORTED), 0 failed, 0 xpass.
+- **Perf probe** (`test_g1_linear_perf_probe.py`, `--profile`, DEVICE KERNEL DURATION, one fresh run; stock =
+  feature_spec `achievable_ns`):
+
+  | Call | Regime | Cores | g1_linear | stock |
+  |---|---|---|---|---|
+  | Qwen prefill MLP gate_up 128×5120×8704, A in L1 | R1b family | 110 | 72.5 µs | 105.4 µs |
+  | Qwen prefill out_proj 128×1536×5120, A in L1 | R1b family | 110 | 20.3 µs | 27.3 µs |
+  | Qwen prefill qkvg 128×5120×3584, A in DRAM | R1b family | 110 | 46.0 µs | 52.9 µs |
+  | Qwen decode MLP down 1×4352×5120 | R4 | 100 | 29.6 µs | 36.9 µs |
+  | Qwen decode GDN in_proj 1×5120×4608 | R4 | 91 | 31.7 µs | 37.5 µs |
+  | Qwen decode out_proj 1×1536×5120 | R4 | 110 | 11.5 µs | 15.3 µs |
+  | FLUX timestep linear_1 1×256×6144 fp32, HiFi2 | R1b | 110 | 9.8 µs | 12.8 µs |
+
 - **Not in Phase 0** (designed, refinements): activations relu / silu / gelu (Epilogue table), transposes a / b
   (page maps + `transpose_act_kblock`, `cb_act_transposed`).
 - **Planner note**: decode-shaped (1, 1, 32, 1024) × (1024, 2048) bf4b with A in DRAM plans flat R1b, not R1b-bank
