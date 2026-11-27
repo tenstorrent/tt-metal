@@ -1,0 +1,6 @@
+VB {"tag": "eros4_f158_dense_s0", "subject_consistency": 0.9658954041019366, "background_consistency": 0.98199780826356, "imaging_quality": 0.724089625394797}
+VB {"tag": "eros4_f158_dense_s1", "subject_consistency": 0.9617558341876716, "background_consistency": 0.9798381364649269, "imaging_quality": 0.6996381667897671}
+VB {"tag": "eros4_f158_dense_s2", "subject_consistency": 0.961942288716128, "background_consistency": 0.9682720341500203, "imaging_quality": 0.7039009164254877}
+VB {"tag": "eros4_f158_dense_s3", "subject_consistency": 0.9539941353782727, "background_consistency": 0.9717277850315069, "imaging_quality": 0.7155179267593578}
+VB {"tag": "eros4_f158_dense_s4", "subject_consistency": 0.9780224641417242, "background_consistency": 0.9735603581188591, "imaging_quality": 0.7061045190352427}
+VB {"tag": "eros8_f158_dense_s0", "subject_consistency": 0.9672752542860189, "background_consistency": 0.9631800066893268, "imaging_quality": 0.7269360047352466}
