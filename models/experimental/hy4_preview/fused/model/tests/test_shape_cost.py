@@ -288,18 +288,28 @@ assert len(CONTEXTS) in (0, ROWS), CONTEXTS
 MAXPOS = int(os.environ.get("HY4_SHAPE_MAXPOS", "786432" if CONTEXTS else "16384"))
 
 
+_KEYS = {}
+
+
 def random_keys(model, seed=5):
     """The key store filled with random keys by the host: per chip one random block [stripe rows, 128] (the same
     for every user and layer: the queries differ), rolled by 131 rows a chip so that no two chips hold the same
     scores. Returns the seconds it took."""
     t0 = time.perf_counter()
     slots, _, rows, dim = (int(v) for v in model.keys.shape)
-    base = torch.randn(1, 1, rows, dim, generator=torch.Generator().manual_seed(seed))
-    shards = []
-    for chip in range(model.mesh.get_num_devices()):
-        keys = torch.roll(base, 131 * chip, dims=2).expand(slots, 1, rows, dim).contiguous()
-        shards.append(ttnn.from_torch(keys, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT))
-    ttnn.copy_host_to_device_tensor(ttnn.from_host_shards(shards, model.mesh.shape), model.keys)
+    shape = (slots, rows, dim, model.mesh.get_num_devices(), seed)
+    if shape not in _KEYS:  # (the host's tiles are kept for the job's next build: the conversion is the slow part)
+        base = torch.randn(1, 1, rows, dim, generator=torch.Generator().manual_seed(seed))
+        _KEYS.clear()
+        _KEYS[shape] = [
+            ttnn.from_torch(
+                torch.roll(base, 131 * chip, dims=2).expand(slots, 1, rows, dim).contiguous(),
+                dtype=ttnn.bfloat8_b,
+                layout=ttnn.TILE_LAYOUT,
+            )
+            for chip in range(model.mesh.get_num_devices())
+        ]
+    ttnn.copy_host_to_device_tensor(ttnn.from_host_shards(_KEYS[shape], model.mesh.shape), model.keys)
     ttnn.synchronize_device(model.mesh)
     return time.perf_counter() - t0
 

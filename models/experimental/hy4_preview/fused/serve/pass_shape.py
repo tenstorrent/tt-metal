@@ -147,11 +147,66 @@ def best_widths(conversations: int, rows: int = 8, block_max: int = 4, accept=AC
     return best
 
 
-# ---- the measured table (filled from the job of record; goal50/shape/NOTES.md names the log) -----------------------
-# (rows in use, conversations, ms of the pass's trace, the pass ran the draft steps)
-MEASURED: dict = {}
-MEASURED_SOURCE = ""
-STEPS_MS = 0.0
+# ---- the measured table: the job of record g50w_sh_cost_L78 (2026-11-27 20:34 UTC, goal50/shape/NOTES.md) ----------
+# 78 layers + the MTP layer, experts tp8g4, the serving form's decode model (frame tables, block input on the device,
+# 2 draft steps, range form, chain "rows", inputs on the device), the DEFAULT kernel config ring, the conversations
+# bound at the AgentX contexts (92,682 / 115,666 / 71,284 / 144,011 / 45,609 / 175,480 / 215,110 / 535,958; the layouts
+# take them in that order, so only the layouts of 8 conversations hold the longest) over host-written random keys and
+# zero rows (the pass's time, not its values); every layout's trace 20 times back to back behind one synchronize, the
+# least of three. "before": the trunk 1452287f24f as it is (every pass runs the draft steps). "after": HY4_ATTN_LIVE=1
+# (X4 by the rows in use) and HY4_DM_TAIL_SPLIT=1 (the draft steps only in a pass with a block of more than two rows).
+# layout -> (rows in use, conversations, ms of the pass on the device, the pass ran the draft steps)
+MEASURED: dict = {
+    "before": {
+        "1": (1, 1, 28.5, True),
+        "1+1": (2, 2, 29.494, True),
+        "1+1+1": (3, 3, 30.263, True),
+        "1+1+1+1": (4, 4, 30.729, True),
+        "1+1+1+1+1+1": (6, 6, 32.519, True),
+        "1+1+1+1+1+1+1+1": (8, 8, 34.591, True),
+        "2": (2, 1, 29.476, True),
+        "3": (3, 1, 30.329, True),
+        "4": (4, 1, 31.242, True),
+        "2+2": (4, 2, 31.116, True),
+        "3+3": (6, 2, 32.959, True),
+        "4+4": (8, 2, 34.388, True),
+        "2+2+2": (6, 3, 32.923, True),
+        "2+2+2+2": (8, 4, 34.172, True),
+        "4+2": (6, 2, 32.982, True),
+        "4+2+2": (8, 3, 34.182, True),
+        "4+1+1": (6, 3, 32.745, True),
+        "2+1": (3, 2, 30.287, True),
+        "2+1+1": (4, 3, 31.11, True),
+        "3+1": (4, 2, 31.203, True),
+    },
+    "after": {
+        "1": (1, 1, 25.154, False),
+        "1+1": (2, 2, 26.364, False),
+        "1+1+1": (3, 3, 27.448, False),
+        "1+1+1+1": (4, 4, 28.132, False),
+        "1+1+1+1+1+1": (6, 6, 30.674, False),
+        "1+1+1+1+1+1+1+1": (8, 8, 33.477, False),
+        "2": (2, 1, 26.418, False),
+        "3": (3, 1, 28.725, True),
+        "4": (4, 1, 29.872, True),
+        "2+2": (4, 2, 28.57, False),
+        "3+3": (6, 2, 32.361, True),
+        "4+4": (8, 2, 34.518, True),
+        "2+2+2": (6, 3, 31.087, False),
+        "2+2+2+2": (8, 4, 33.048, False),
+        "4+2": (6, 2, 32.384, True),
+        "4+2+2": (8, 3, 34.316, True),
+        "4+1+1": (6, 3, 32.124, True),
+        "2+1": (3, 2, 27.493, False),
+        "2+1+1": (4, 3, 28.574, False),
+        "3+1": (4, 2, 29.821, True),
+    },
+}
+MEASURED_SOURCE = "g50w_sh_cost_L78"
+# the two draft steps alone (the tail's trace less the fill's, the mean of five layouts): what a pass of blocks of at
+# most two rows does not pay in the "after" form
+STEPS_MS = 1.188
+STEPS_MS_BEFORE = 1.234
 
 
 def table_ms(widths, form: str = "after"):
@@ -169,3 +224,5 @@ def _default() -> PassShape:
 
 
 DEFAULT = _default()
+# the trunk as it is (the steps run in every pass: they are in the plane's base)
+BEFORE = fit([row[:3] for row in MEASURED["before"].values()], 0.0, MEASURED_SOURCE + " (as it is)")

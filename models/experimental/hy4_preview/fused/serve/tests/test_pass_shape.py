@@ -59,8 +59,16 @@ def test_default_is_consistent_with_its_table():
         assert abs(shape.pass_ms(rows, convs, steps) - ms) <= shape.residual_ms + 1e-6, key
     # the plane is a description of the table: within 5 % of every measured layout
     assert shape.residual_ms <= 0.05 * min(row[2] for row in after.values())
-    # more rows never cost less, and the measured gain of the change is not negative anywhere
+    # the changes against the trunk as it was, layout by layout: never more than 0.2 ms dearer (8 rows in blocks
+    # that run the draft steps pay the two extra trace boundaries and the hand-over words: + 0.13 ms measured), and a
+    # pass of at most 4 rows in use at least 1.3 ms cheaper
     before = PS.MEASURED.get("before", {})
     for key, row in after.items():
         if key in before:
-            assert row[2] <= before[key][2] + 0.05, (key, row[2], before[key][2])
+            assert row[2] <= before[key][2] + 0.2, (key, row[2], before[key][2])
+            if row[0] <= 4:
+                assert row[2] <= before[key][2] - 1.3, (key, row[2], before[key][2])
+    # the figures of record
+    assert PS.table_ms((2,)) == 26.418 and PS.table_ms((4,)) == 29.872 and PS.table_ms((1,) * 8) == 33.477
+    assert PS.table_ms((2,), "before") == 29.476 and PS.table_ms((4,), "before") == 31.242
+    assert PS.BEFORE.row_ms == pytest.approx(0.836, abs=0.01) and shape.row_ms == pytest.approx(1.18, abs=0.01)
