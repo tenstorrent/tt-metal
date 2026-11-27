@@ -261,3 +261,31 @@ def test_std_var_hw_bfloat8_b(shape, device):
         assert out.dtype == ttnn.bfloat8_b, f"{op} on bfloat8_b returns {out.dtype}"
         error = (ttnn.to_torch(out).double() - expected).abs().max().item()
         assert error <= BFLOAT8_B_ATOL, f"{op} on bfloat8_b is {error:g} off, more than {BFLOAT8_B_ATOL:g}"
+
+
+# memory_config applies to the output only. A height-sharded memory_config made for the [N, C, H, W] output used to
+# reach the [N, C, 1, 1] tensors too, whose padded 32-wide tile cannot take a 64-wide shard, and normalize_hw raised.
+# Eight 64x64 planes, one per core: the planes of test_normalize_hw_planes_of_different_magnitude, twice, with the
+# input in DRAM or height-sharded like the output.
+@pytest.mark.requires_grid_size((8, 1))
+@pytest.mark.parametrize("torch_dtype, ttnn_dtype", DTYPES, ids=DTYPE_IDS)
+@pytest.mark.parametrize("input_placement", ["dram", "height_sharded"], ids=["dram_input", "height_sharded_input"])
+def test_normalize_hw_height_sharded_memory_config(input_placement, torch_dtype, ttnn_dtype, device):
+    shape = torch.Size([1, 8, 64, 64])
+    memory_config = ttnn.create_sharded_memory_config(list(shape), ttnn.CoreGrid(y=1, x=8), ttnn.ShardStrategy.HEIGHT)
+    sign, data = _planes([1e-25, 1.0, 1e18, 1e25] * 2, torch_dtype, shape)
+    tt_in = ttnn.from_torch(
+        data,
+        dtype=ttnn_dtype,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=memory_config if input_placement == "height_sharded" else ttnn.DRAM_MEMORY_CONFIG,
+    )
+
+    output = ttnn.normalize_hw(tt_in, memory_config=memory_config)
+
+    assert output.memory_config().memory_layout == memory_config.memory_layout
+    assert output.memory_config().buffer_type == memory_config.buffer_type
+    assert_with_ulp(
+        expected_result=sign.double(), actual_result=ttnn.to_torch(output), ulp_threshold=ULP_THRESHOLD[torch_dtype]
+    )
