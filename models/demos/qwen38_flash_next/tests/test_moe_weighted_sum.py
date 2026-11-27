@@ -51,47 +51,52 @@ def test_more_tokens_than_a_tile_row_are_refused(expect_error):
 
 @pytest.mark.parametrize("n, padded", [(4, True), (T, False)])
 def test_the_sum_pads_each_slot_to_a_tile_row(monkeypatch, n, padded):
+    """flat_slot_rows: below one tile row of tokens, one tilize_with_val_padding (zeros) to [K, 1, T, H] and a
+    tile-aligned reshape (a view, not freed apart from the matrix) to [1, 1, K * T, H]; no row-major pad first."""
     log = []
 
     class Fake:
-        def __init__(self, name, shape):
-            self.name, self.shape = name, shape
+        def __init__(self, name, shape, address):
+            self.name, self.shape, self._address = name, shape, address
+
+        def buffer_address(self):
+            return self._address
 
     tt = moe_module.ttnn
     monkeypatch.setattr(
         tt,
-        "pad",
-        lambda x, pad, value, memory_config=None: log.append(("pad", pad, value)) or Fake("padded", (K, 1, T, H)),
+        "tilize_with_val_padding",
+        lambda x, shape, value, memory_config=None: log.append(("tilize_padded", x.name, tuple(shape), value))
+        or Fake("tiled", tuple(shape), 7),
     )
     monkeypatch.setattr(
-        tt, "reshape", lambda x, shape: log.append(("reshape", x.name, shape)) or Fake("flat_rm", shape)
+        tt, "reshape", lambda x, shape: log.append(("reshape", x.name, shape)) or Fake("flat", shape, x._address)
     )
     monkeypatch.setattr(
-        tt, "to_layout", lambda x, layout, memory_config=None: log.append(("tilize", x.name)) or Fake("flat", x.shape)
+        tt,
+        "to_layout",
+        lambda x, layout, memory_config=None: log.append(("tilize", x.name)) or Fake("flat", x.shape, 9),
     )
     monkeypatch.setattr(
-        tt, "matmul", lambda a, b, **kw: log.append(("matmul", a.name, b.name)) or Fake(f"{a.name}@{b.name}", None)
+        tt,
+        "matmul",
+        lambda a, b, **kw: log.append(("matmul", a.name, b.name)) or Fake(f"{a.name}@{b.name}", None, 0),
     )
-    monkeypatch.setattr(tt, "mul", lambda a, b, **kw: log.append(("mul", a.name, b.name)) or Fake("selector", None))
+    monkeypatch.setattr(tt, "mul", lambda a, b, **kw: log.append(("mul", a.name, b.name)) or Fake("selector", None, 0))
     monkeypatch.setattr(tt, "deallocate", lambda x: log.append(("free", x.name)))
-    combined = Fake("combined", (K, 1, n, H))
-    out = weighted_sum_over_k(combined, Fake("weights", None), Fake("expand", None), Fake("mask", None), "L1")
+    combined = Fake("combined", (K, 1, n, H), 3)
+    out = weighted_sum_over_k(combined, Fake("weights", None, 0), Fake("expand", None, 0), Fake("mask", None, 0), "L1")
     assert out.name == "selector@flat"
-    src = "padded" if padded else "combined"
-    want = (
-        ([("pad", [(0, 0), (0, 0), (0, T - n), (0, 0)], 0.0)] if padded else [])
-        + [
-            ("reshape", src, (1, 1, K * T, H)),
-            ("tilize", "flat_rm"),
-        ]
-        + ([("free", "padded")] if padded else [])
-        + [
-            ("matmul", "weights", "expand"),
-            ("mul", "weights@expand", "mask"),
-            ("free", "weights@expand"),
-            ("matmul", "selector", "flat"),
-            ("free", "selector"),
-            ("free", "flat"),
-        ]
+    flat = (
+        [("tilize_padded", "combined", (K, 1, T, H), 0.0), ("reshape", "tiled", (1, 1, K * T, H))]
+        if padded
+        else [("reshape", "combined", (1, 1, K * T, H)), ("tilize", "flat")]
     )
-    assert log == want
+    assert log == flat + [
+        ("matmul", "weights", "expand"),
+        ("mul", "weights@expand", "mask"),
+        ("free", "weights@expand"),
+        ("matmul", "selector", "flat"),
+        ("free", "selector"),
+        ("free", "flat"),  # the view of the tiled slots: frees their buffer
+    ]

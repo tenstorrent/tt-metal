@@ -228,6 +228,27 @@ def weighted_sum_eltwise(combined, weights, memory_config):
     return partial
 
 
+def flat_slot_rows(combined, memory_config):
+    """The combine output [k, 1, N, H] (ROW_MAJOR) -> the matrix weighted_sum_over_k multiplies: TILE [1, 1, k * 32,
+    H], slot j's tokens in rows j * 32 .. j * 32 + N - 1 and explicit zeros in the rest of its tile row.
+
+    One tilize_with_val_padding: it pads each slot to 32 rows with zeros while it tilizes, and its tiles ([k, 1, 32, H],
+    slot after slot) are already those of [1, 1, k * 32, H] (a tile-aligned reshape). Until 2026-11-27 a row-major pad
+    to [k, 1, 32, H] came first (a 1.6 MB pass at k = 10, N = 4 for 200 KB of rows), then the tilize: the same matrix,
+    one data pass more."""
+    k, _, n, hidden = combined.shape
+    T = ttnn.TILE_SIZE
+    if n >= T:
+        return ttnn.to_layout(
+            ttnn.reshape(combined, (1, 1, k * n, hidden)), ttnn.TILE_LAYOUT, memory_config=memory_config
+        )
+    tiled = ttnn.tilize_with_val_padding(combined, ttnn.Shape([k, 1, T, hidden]), 0.0, memory_config=memory_config)
+    flat = ttnn.reshape(tiled, (1, 1, k * T, hidden))
+    if flat.buffer_address() != tiled.buffer_address():  # a copy after all: the tiled slots are not needed
+        ttnn.deallocate(tiled)
+    return flat
+
+
 def weighted_sum_over_k(combined, weights, expand, mask, memory_config):
     """sum_j weights[t, j] * combined[j, 0, t, :] for every token t, as one matmul.
 
@@ -243,12 +264,7 @@ def weighted_sum_over_k(combined, weights, expand, mask, memory_config):
     TILE."""
     k, _, n, hidden = combined.shape
     T = ttnn.TILE_SIZE
-    padded = combined
-    if n < T:
-        padded = ttnn.pad(combined, [(0, 0), (0, 0), (0, T - n), (0, 0)], 0.0, memory_config=memory_config)
-    flat = ttnn.to_layout(ttnn.reshape(padded, (1, 1, k * T, hidden)), ttnn.TILE_LAYOUT, memory_config=memory_config)
-    if padded is not combined:
-        ttnn.deallocate(padded)
+    flat = flat_slot_rows(combined, memory_config)
     repeated = ttnn.matmul(weights, expand, compute_kernel_config=COMPUTE_HIFI4, memory_config=memory_config)
     selector = ttnn.mul(repeated, mask, memory_config=memory_config)
     ttnn.deallocate(repeated)

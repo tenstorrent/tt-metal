@@ -304,11 +304,46 @@ def _routed_stages(moe, x, indices, weights):
         stages["split"] = split
         stages["split_columns"] = split_columns
     if cfg.decode_glue and n <= ttnn.TILE_SIZE:
-        from models.demos.qwen38_flash_next.tt.moe import weighted_sum_over_k
+        from models.demos.qwen38_flash_next.tt.moe import COMPUTE_HIFI4, flat_slot_rows, weighted_sum_over_k
 
         expand, mask = moe._weight_selector(n)
         stages["weighted_sum"] = lambda: weighted_sum_over_k(combined, weights, expand, mask, mem)
+        # Its parts (timed only, not in the sum): the padded matrix as built now (one tilize_with_val_padding) and as
+        # before 2026-11-27 (row-major pad, then tilize), the selector, the matmul.
+        k_slots, T = combined.shape[0], ttnn.TILE_SIZE
+
+        def flat_old():
+            padded = ttnn.pad(combined, [(0, 0), (0, 0), (0, T - n), (0, 0)], 0.0, memory_config=mem)
+            flat = ttnn.to_layout(
+                ttnn.reshape(padded, (1, 1, k_slots * T, cfg.hidden)), ttnn.TILE_LAYOUT, memory_config=mem
+            )
+            ttnn.deallocate(padded)
+            return flat
+
+        def selector():
+            repeated = ttnn.matmul(weights, expand, compute_kernel_config=COMPUTE_HIFI4, memory_config=mem)
+            out = ttnn.mul(repeated, mask, memory_config=mem)
+            ttnn.deallocate(repeated)
+            return out
+
+        sel_t, flat_t = selector(), flat_slot_rows(combined, mem)
+        made_parts = [sel_t, flat_t]
+        stages["wsum_part_flat"] = lambda: flat_slot_rows(combined, mem)
+        stages["wsum_part_flat_old"] = flat_old
+        stages["wsum_part_selector"] = selector
+        stages["wsum_part_matmul"] = lambda: ttnn.matmul(
+            sel_t, flat_t, compute_kernel_config=COMPUTE_HIFI4, memory_config=mem
+        )
+        new, old_flat = flat_slot_rows(combined, mem), flat_old()
+        same = torch.equal(
+            ttnn.to_torch(ttnn.get_device_tensors(new)[0]), ttnn.to_torch(ttnn.get_device_tensors(old_flat)[0])
+        )
+        print(f"MOE_ROUTED_STAGE n={n} wsum flat new == old bitwise={same}", flush=True)
+        assert same, "the one-pass padded matrix differs from the pad + tilize one"
+        ttnn.deallocate(new)
+        ttnn.deallocate(old_flat)
     made = [x_rm, idx_rm, dispatched, metadata, h, act, out, combined] + ([] if is_view else [per_expert])
+    made += locals().get("made_parts", [])
     return stages, made
 
 
@@ -329,7 +364,8 @@ def test_moe_routed_stage_costs(mesh_device, k):
         total = 0.0
         for name, call in stages.items():
             ms = replay_ms(mesh_device, call)
-            total += 0.0 if name == "split_columns" else ms  # the old split, for comparison only
+            parts_only = name == "split_columns" or name.startswith("wsum_part")  # timed for comparison, not summed
+            total += 0.0 if parts_only else ms
             print(
                 f"MOE_ROUTED_STAGE k={k} dispatched_rows={n * moe.ep_size} stage={name} ms={ms:.4f} "
                 f"ms_per_{MODEL_MOE_LAYERS}_layers={ms * MODEL_MOE_LAYERS:.3f}",
