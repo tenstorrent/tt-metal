@@ -392,7 +392,8 @@ INSTANTIATE_TEST_SUITE_P(
         AccuracyCase{{1, 128, 2, 4, 64, 64, 32}, true, true, false},    // GVA G=2, both states
         AccuracyCase{{2, 128, 1, 3, 64, 64, 64}, true, false, true},    // GVA G=3, batch 2, chunk 64, head-major d_out
         AccuracyCase{{1, 128, 2, 2, 64, 128, 64}, false, true, false},  // K != V
-        // 320 items, more than the 110 or 130 cores, at Vb = 2 (B*HV*Vt is over the core count), with bf16 gates.
+        // 320 items, more than the 110 or 130 cores, at Vb = 2 (V is not split: B*HV is far over 24 scan units),
+        // with bf16 gates.
         AccuracyCase{{5, 64, 2, 32, 64, 64, 32}, true, true, false, kBF16}));
 
 // Heads per chip of the Qwen3.8 TP=4 shape (4 key heads, 12 value heads, K = V = 128) at a sequence the double
