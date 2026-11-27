@@ -246,9 +246,13 @@ def _decide(session):
     return False, f"auto, no rule decides on yet; {seen}"
 
 
+def _cache_root():
+    return os.environ.get("TT_METAL_CACHE") or os.path.join(os.path.expanduser("~"), ".cache", "tt-metal-cache")
+
+
 def _kernels_in_cache():
     """Number of kernels (kernels/<name>/<hash>) in Metal's kernel cache."""
-    root = os.environ.get("TT_METAL_CACHE") or os.path.join(os.path.expanduser("~"), ".cache", "tt-metal-cache")
+    root = _cache_root()
     count = 0
     try:
         for build_key in os.scandir(root):
@@ -455,6 +459,88 @@ def _say(text, **print_arguments):
     _STATE.setdefault("lines", []).extend(line for line in text.splitlines() if line.strip())
 
 
+# A pytest-xdist worker that waits for the worker running the dry pass gives up when that worker has shown no sign of
+# life for this long, and runs its tests as without the plugin.
+_XDIST_STALE_SECONDS = float(os.environ.get("PRECOMPILE_XDIST_STALE_SECONDS", "300"))
+
+
+def _claim_dry_pass(config):
+    """One dry pass and one build stage per run.
+
+    Under pytest-xdist every worker collects every test, and the workers share the kernel cache. The first worker to
+    take a lock file in the cache, named after the run, runs the dry pass and the build stage for all tests. The
+    others wait at the lock, find it marked done and go straight to the real pass: their tests find the kernels on
+    disk, as a second run with a full cache does.
+
+    Returns a function to call with whether the dry pass and the builds were completed, or None when this worker has
+    nothing to do: another worker did it, or that worker did not finish (it died, which frees the lock unmarked, or
+    showed no sign of life for _XDIST_STALE_SECONDS). A PRECOMPILE line says which.
+    Without pytest-xdist there is nothing to claim.
+    """
+    worker = getattr(config, "workerinput", None)
+    if worker is None:
+        return lambda done: None
+    import fcntl
+    import threading
+
+    os.makedirs(_cache_root(), exist_ok=True)
+    path = os.path.join(_cache_root(), f"precompile-{worker.get('testrunuid', 'run')}.lock")
+    lock = open(path, "a+")
+    waited = time.monotonic()
+    while True:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except OSError:
+            if time.time() - os.path.getmtime(path) > _XDIST_STALE_SECONDS:
+                lock.close()
+                _say(
+                    f"\nPRECOMPILE: off for this worker. The pytest-xdist worker that runs the dry pass has shown no "
+                    f"sign of life for {_XDIST_STALE_SECONDS:.0f} s; this worker's tests run as without the plugin.",
+                    flush=True,
+                )
+                return None
+            time.sleep(0.2)
+    waited = time.monotonic() - waited
+    lock.seek(0)
+    state = lock.read()
+    if state:
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        lock.close()
+        if "done" in state:
+            _say(
+                f"\nPRECOMPILE: on. Another pytest-xdist worker ran the dry pass and the builds for the run "
+                f"({state.splitlines()[0]}); this worker waited {waited:.1f} s for them.",
+                flush=True,
+            )
+        else:
+            _say(
+                f"\nPRECOMPILE: off for this worker. The pytest-xdist worker that started the dry pass did not finish "
+                f"it ({state.splitlines()[0]}); this worker's tests run as without the plugin.",
+                flush=True,
+            )
+        return None
+    lock.write(f"started by {worker.get('workerid', '?')}, pid {os.getpid()}\n")
+    lock.flush()
+    stop = threading.Event()
+
+    def show_life():
+        while not stop.wait(5):
+            os.utime(path)
+
+    threading.Thread(target=show_life, daemon=True).start()
+
+    def release(done):
+        stop.set()
+        if done:
+            lock.write("done\n")
+            lock.flush()
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        lock.close()
+
+    return release
+
+
 def _before_real_pass(ttnn):
     """Called once between the passes: the dry pass has closed its devices, and with the build barrier every queued
     build has been joined. Next, pytest sets up the first real test. The place for what has to be done to the board
@@ -464,14 +550,27 @@ def _before_real_pass(ttnn):
 @pytest.hookimpl(tryfirst=True)
 def pytest_runtestloop(session):
     if session.config.pluginmanager.hasplugin("dsession"):
-        # The controller of a pytest-xdist run collects and runs nothing itself. Each worker has its own process,
-        # devices and dry pass, and its lines are printed when it ends.
+        # The controller of a pytest-xdist run collects and runs nothing itself. One of its workers runs the dry pass
+        # (_claim_dry_pass), and every worker's lines are printed when it ends.
         return None
     start = time.monotonic()
     on, why = _decide(session)
     if not on or session.testsfailed or session.config.option.collectonly:
         _say(f"\nPRECOMPILE: off ({why}). Deciding took {time.monotonic() - start:.2f} s.", flush=True)
         return None
+    release = _claim_dry_pass(session.config)
+    if release is None:
+        return None  # under pytest-xdist: another worker ran the dry pass for the run, or did not finish it
+    done = False
+    try:
+        _dry_pass_and_build_stage(session, why)
+        done = True
+    finally:
+        release(done)
+    return None  # pytest's own loop now runs the real pass
+
+
+def _dry_pass_and_build_stage(session, why):
     import numpy
     import torch
     import ttnn
@@ -559,7 +658,6 @@ def pytest_runtestloop(session):
         f"{' (' + ', '.join(f'{reason} {count}' for reason, count in sorted(fallbacks.items())) + ')' if fallbacks else ''}.",
         flush=True,
     )
-    return None  # pytest's own loop now runs the real pass
 
 
 def pytest_sessionfinish(session):
@@ -570,19 +668,32 @@ def pytest_sessionfinish(session):
         ahead = ttnn._ttnn.device.FinishQueuedBuilds()
         in_dry_pass = _STATE.get("in_dry_pass", 0)
         late = _kernels_in_cache() - _STATE["present"] - ahead - in_dry_pass
-        shared = hasattr(session.config, "workerinput")
-        _say(
-            f"\nPRECOMPILE: {ahead} kernels built ahead by the queue, {in_dry_pass} built in the dry pass outside the "
-            f"queue, {late} built late in the real pass by the test that needed them"
-            f"{' or, the kernel cache being shared, built by another pytest-xdist worker' if shared else ''}.",
-            flush=True,
-        )
+        if hasattr(session.config, "workeroutput"):
+            # The other workers of the run build late kernels into the same cache until they end: the controller
+            # counts once all have (pytest_sessionfinish there).
+            session.config.workeroutput["precompile_counts"] = (_STATE["present"], ahead, in_dry_pass)
+        else:
+            _say(_last_line(ahead, in_dry_pass, late), flush=True)
     if hasattr(session.config, "workeroutput"):
         session.config.workeroutput["precompile"] = _STATE.get("lines", [])
+    elif "run_counts" in _STATE:
+        # pytest-xdist controller, after its last worker ended.
+        present, ahead, in_dry_pass = _STATE["run_counts"]
+        print(_last_line(ahead, in_dry_pass, _kernels_in_cache() - present - ahead - in_dry_pass), flush=True)
+
+
+def _last_line(ahead, in_dry_pass, late):
+    return (
+        f"\nPRECOMPILE: {ahead} kernels built ahead by the queue, {in_dry_pass} built in the dry pass outside the "
+        f"queue, {late} built late in the real pass by the test that needed them."
+    )
 
 
 @pytest.hookimpl(optionalhook=True)
 def pytest_testnodedown(node, error):
     """pytest-xdist controller: a worker has ended; print what its plugin said."""
-    for line in getattr(node, "workeroutput", {}).get("precompile", ()):
+    output = getattr(node, "workeroutput", {})
+    for line in output.get("precompile", ()):
         print(f"[{node.gateway.id}] {line}", flush=True)
+    if "precompile_counts" in output:
+        _STATE["run_counts"] = tuple(output["precompile_counts"])
