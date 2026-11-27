@@ -1,0 +1,12 @@
+pout10 p1 profile to_out 9216
+pff2_10 p1 profile ff2 9216
+pff1_10 p1 profile ff1 9216
+pqkv10 p1 profile to_qkv 9216
+oout10 p1 ops to_out 9216
+off2_10 p1 ops ff2 9216
+pout6 p1 profile to_out 6112
+pff2_6 p1 profile ff2 6112
+pff1_6 p1 profile ff1 6112
+pqkv6 p1 profile to_qkv 6112
+oout6 p1 ops to_out 6112
+off2_6 p1 ops ff2 6112
