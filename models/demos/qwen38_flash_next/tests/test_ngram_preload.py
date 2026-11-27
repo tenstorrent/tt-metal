@@ -12,6 +12,7 @@ import time
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 import torch
 
 from models.demos.qwen38_flash_next.tests import benchmark_ngram_preload as bench
@@ -190,3 +191,53 @@ def test_cold_and_warm_lookup_benchmark(tmp_path):
     assert result["preload"]["bytes_read"] == result["preload"]["total_bytes"] == 2 * rows_per_shard * cfg.row_width * 2
     for phase in ("before_preload", "after_preload", "repeat"):
         assert result[phase]["steps"] == 3 and 0 <= result[phase]["median_ms"] <= result[phase]["max_ms"]
+
+
+def _old_gather(table, ids):
+    """NgramTable.__getitem__ before 2026-11-26 (a nonzero + np.memmap index per shard): the reference."""
+    flat = ids.reshape(-1).long()
+    shard, row = flat // table.rows_per_shard, flat % table.rows_per_shard
+    out = np.empty((flat.numel(), table.dim), dtype=np.uint16)
+    for s in torch.unique(shard).tolist():
+        sel = (shard == s).nonzero().flatten()
+        out[sel.numpy()] = table._maps[s][row[sel].numpy()]
+    return torch.from_numpy(out).view(torch.bfloat16).reshape(*ids.shape, table.dim)
+
+
+@pytest.mark.parametrize("shape", [(64,), (4, 8, 16), (0,)])
+def test_the_gather_returns_the_per_shard_loops_rows(tmp_path, shape):
+    """Unsorted ids with repeats, across every shard, any shape (and none): the same bits as the old per-shard loop."""
+    table, _, _ = _table(tmp_path, shards=3)
+    ids = torch.randint(0, table.num_rows, shape, generator=torch.Generator().manual_seed(5))
+    got, want = table[ids], _old_gather(table, ids)
+    assert got.shape == (*shape, DIM) and torch.equal(got.view(torch.int16), want.view(torch.int16))
+
+
+def test_the_gather_rejects_rows_past_the_table(tmp_path, expect_error):
+    table, _, _ = _table(tmp_path)
+    with expect_error(AssertionError, "out of range"):
+        table[torch.tensor([table.num_rows])]
+
+
+def test_populating_the_page_tables_keeps_the_rows(tmp_path):
+    table, _, values = _table(tmp_path)
+    assert table.populate_page_tables()  # Linux >= 5.14 (MADV_POPULATE_READ)
+    got = table[torch.tensor([1, ROWS + 2])].view(torch.uint16).numpy()
+    assert np.array_equal(got, np.stack([values[0][1], values[1][2]]))
+
+
+def test_a_preload_populates_the_page_tables_after_it_is_done(tmp_path):
+    """The table's preload runs populate_page_tables once the reads are reported done; a failing step is recorded,
+    not raised, and leaves the preload ready."""
+    table, _, _ = _table(tmp_path)
+    seen = []
+    preload = NgramPreload(table.byte_ranges(), after=lambda: seen.append(preload.done) or True)
+    preload.start(background=False)
+    assert seen == [True] and preload.after_ok is True and preload.state() == "ready"
+
+    def broken():
+        raise OSError("no madvise")
+
+    preload = NgramPreload(table.byte_ranges(), after=broken).start(background=False)
+    assert preload.after_ok is False and preload.state() == "ready"
+    assert table.preload(background=False).after_ok is True  # the table's own preload populates

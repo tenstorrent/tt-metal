@@ -31,14 +31,17 @@ def test_defaults_without_any_variable():
     assert RunConfig.from_env({}) == RunConfig()
     assert RunConfig().as_dict() == {
         "gdn_decode_fused": True,
+        "gdn_dram_readers": None,
         "sparse_prefill": True,
         "sparse_min_tokens": 1024,
         "multicore_router": True,
         "fused_shared_expert": True,
         "fused_hc": True,
+        "fused_hc_prefill": True,
         "moe_decode_l1": True,
         "moe_decode_glue": True,
         "fused_router_tail": True,
+        "moe_expert_weights": "bfp4",
         "fused_projections": True,
         "ngram_preload": True,
         "ngram_preload_wait_s": 300,
@@ -53,6 +56,9 @@ def test_defaults_without_any_variable():
         "fused_candidates": True,
         "device_token_feedback": True,
         "device_sampling": False,
+        "spec_gdn_scan": True,
+        "spec_device_feedback": True,
+        "kv_write_transposed": True,
     }
     assert rc.trace_region_size({}) == rc.DEFAULT_TRACE_REGION_SIZE == 700 << 20
     assert rc.hf_overrides({}) is None
@@ -67,6 +73,7 @@ def test_defaults_without_any_variable():
         (rc.MULTICORE_ROUTER_ENV, "multicore_router"),
         (rc.FUSED_SHARED_EXPERT_ENV, "fused_shared_expert"),
         (rc.FUSED_HC_ENV, "fused_hc"),
+        (rc.FUSED_HC_PREFILL_ENV, "fused_hc_prefill"),
         (rc.MOE_DECODE_L1_ENV, "moe_decode_l1"),
         (rc.MOE_DECODE_GLUE_ENV, "moe_decode_glue"),
         (rc.FUSED_ROUTER_TAIL_ENV, "fused_router_tail"),
@@ -80,6 +87,9 @@ def test_defaults_without_any_variable():
         (rc.FUSED_CANDIDATES_ENV, "fused_candidates"),
         (rc.DEVICE_TOKEN_FEEDBACK_ENV, "device_token_feedback"),
         (rc.DEVICE_SAMPLING_ENV, "device_sampling"),
+        (rc.SPEC_GDN_SCAN_ENV, "spec_gdn_scan"),
+        (rc.SPEC_DEVICE_FEEDBACK_ENV, "spec_device_feedback"),
+        (rc.KV_WRITE_TRANSPOSED_ENV, "kv_write_transposed"),
     ],
 )
 def test_each_switch_reads_its_variable(env, field):
@@ -87,6 +97,42 @@ def test_each_switch_reads_its_variable(env, field):
     for raw, value in (("1", True), ("0", False)):
         assert RunConfig.from_env({env: raw}).as_dict() == {**default, field: value}
     assert RunConfig.from_env({env: ""}).as_dict() == default  # empty = unset
+
+
+def test_the_expert_weight_format(expect_error):
+    """QWEN38_MOE_EXPERT_WEIGHTS picks the routed experts' dtypes (gate / up, down) through MoEConfig.from_args; bfp4
+    when unset; an unknown name raises. The names are the ones tt/moe.py knows."""
+    import ttnn
+    from models.demos.qwen38_flash_next.tt.moe import DEFAULT_EXPERT_WEIGHTS, EXPERT_WEIGHTS, expert_weights_name
+
+    assert set(rc.EXPERT_WEIGHT_FORMATS) == set(EXPERT_WEIGHTS)
+    assert RunConfig().moe_expert_weights == DEFAULT_EXPERT_WEIGHTS == "bfp4"
+    assert RunConfig.from_env({rc.MOE_EXPERT_WEIGHTS_ENV: ""}) == RunConfig()
+    expected = {
+        "bf8": (ttnn.bfloat8_b, ttnn.bfloat8_b),
+        "bfp4": (ttnn.bfloat4_b, ttnn.bfloat4_b),
+        "bfp4-gate-up": (ttnn.bfloat4_b, ttnn.bfloat8_b),
+    }
+    dims = dict(
+        dim=2560,
+        moe_num_experts=512,
+        moe_top_k=10,
+        moe_intermediate_size=640,
+        moe_shared_intermediate_size=2560,
+        moe_norm_topk_prob=True,
+    )
+    for name, dtypes in expected.items():
+        config = RunConfig.from_env({rc.MOE_EXPERT_WEIGHTS_ENV: name})
+        assert config.as_dict() == {**RunConfig().as_dict(), "moe_expert_weights": name}
+        args = SimpleNamespace(**dims)
+        config.apply_to_args(args)
+        cfg = MoEConfig.from_args(args)
+        assert (cfg.expert_dtype, cfg.expert_down_dtype) == dtypes
+        assert expert_weights_name(cfg) == name
+    with expect_error(ValueError, "QWEN38_MOE_EXPERT_WEIGHTS='bf4'"):
+        RunConfig.from_env({rc.MOE_EXPERT_WEIGHTS_ENV: "bf4"})
+    with expect_error(ValueError, "expected one of"):
+        MoEConfig.from_args(SimpleNamespace(**dims, moe_expert_weights="fp8"))
 
 
 def test_the_fused_boundary_needs_the_fused_hyper_connections(expect_error):
@@ -189,6 +235,24 @@ def test_prefix_cache_values_are_checked(expect_error):
         rc.prefix_snapshots({rc.PREFIX_CACHE_SNAPSHOTS_ENV: "0"})
 
 
+def test_gdn_dram_readers_switch():
+    """QWEN38_GDN_DRAM_READERS is unset by default (the interleaved GDN projections), takes 1-3 readers per DRAM bank
+    and reaches the model args."""
+    assert rc.gdn_dram_readers({}) is None and rc.gdn_dram_readers({rc.GDN_DRAM_READERS_ENV: ""}) is None
+    for readers in (1, 2, 3):
+        assert RunConfig.from_env({rc.GDN_DRAM_READERS_ENV: str(readers)}).gdn_dram_readers == readers
+    args = SimpleNamespace()
+    RunConfig.from_env({rc.GDN_DRAM_READERS_ENV: "2"}).apply_to_args(args)
+    assert args.gdn_dram_readers == 2
+    assert rc.GDN_DRAM_READERS_ENV in rc.SWITCH_ENVS
+
+
+@pytest.mark.parametrize("raw", ["0", "4"])
+def test_gdn_dram_readers_values_are_checked(raw, expect_error):
+    with expect_error(ValueError, "expected 1-3 readers per DRAM bank"):
+        rc.gdn_dram_readers({rc.GDN_DRAM_READERS_ENV: raw})
+
+
 def test_trace_region_and_overrides_from_the_environment():
     assert rc.trace_region_size({rc.TRACE_REGION_SIZE_ENV: str(512 << 20)}) == 512 << 20
     assert rc.hf_overrides({rc.HF_OVERRIDES_ENV: '{"text_config": {}}'}) == '{"text_config": {}}'
@@ -281,6 +345,12 @@ def test_the_switches_reach_the_model_args():
     assert not (cfg.decode_l1 or cfg.decode_glue)
     assert not args.hc_fused and not args.boundary_fused
     assert not args.fused_candidates
+    assert args.spec_gdn_scan  # the default: on (Galaxy 48-layer bench, 2026-11-26)
+    RunConfig(spec_gdn_scan=False).apply_to_args(args)
+    assert not args.spec_gdn_scan
+    assert args.kv_write_transposed  # the default: on (an optimization)
+    RunConfig(kv_write_transposed=False).apply_to_args(args)
+    assert not args.kv_write_transposed
 
 
 # An environment read of a variable: os.environ.get("X" / os.getenv("X" / os.environ["X" / .setdefault("X".
@@ -315,7 +385,7 @@ def _layer(linear, decode_fused=False, ple=None, kv_dtype=None, sparse_prefill=F
         if linear
         else SimpleNamespace(kv_dtype=kv_dtype)
     )
-    hc = SimpleNamespace(fused=False)
+    hc = SimpleNamespace(fused=False, fused_prefill=False)
     moe = SimpleNamespace(cfg=cfg, router_path=ROUTER_TOPK)
     return SimpleNamespace(is_linear=linear, attention=attention, moe=moe, ple=ple, attn_hc=hc, mlp_hc=hc)
 
@@ -361,15 +431,18 @@ def test_active_config_reads_the_built_model(monkeypatch):
         "router": "topk",
         "fused_shared_expert": "off",
         "fused_hc": "off",
+        "fused_hc_prefill": "off",
         "moe_decode_l1": "off",
         "moe_decode_glue": "off",
         "fused_router_tail": "off",
+        "moe_expert_weights": "bf8",
         "fused_projections": "off",
         "ngram_preload": "off",
         "fused_boundary": "off",
         "decode_matmul_configs": "off",
         "async_tp_reduce": "n/a",
         "gdn_decode_fused": "on",
+        "gdn_dram_readers": "off",
         "gdn_state": "fp32",
         "tiled_ple": "off",
         "fused_candidates": "on",
@@ -384,6 +457,17 @@ def test_active_config_reads_the_built_model(monkeypatch):
         "tt_metal": "abc1234567",
     }
     assert rc.describe(config).startswith("Flash-Next config: traced_decode=on sample_on_device=off layout=slot ")
+
+
+def test_the_line_shows_the_gdn_dram_readers(monkeypatch):
+    """The readers per DRAM bank when the built GDN layers run DRAM-sharded projections."""
+    monkeypatch.setattr(rc, "tt_metal_commit", lambda: "abc1234567")
+    model = _model(_cycle())
+    model.args.gdn_dram_readers = 2
+    for layer in model.layers:
+        if layer.is_linear:
+            layer.attention._dram_sharded = True
+    assert rc.active_config(model, traced=True)["gdn_dram_readers"] == 2
 
 
 def test_the_line_shows_the_router_the_layers_run(monkeypatch):

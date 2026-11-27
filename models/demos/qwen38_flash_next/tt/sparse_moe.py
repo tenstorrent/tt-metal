@@ -382,7 +382,8 @@ class SparseRoutedExperts:
             x = padded_x
             weights = padded_weights
 
-            ttnn.deallocate(indices)
+            # Padding may share the original device allocation.
+            ttnn.deallocate(indices, force=False)
             indices = indices_padded
             n = padded_n
 
@@ -517,10 +518,10 @@ class SparseRoutedExperts:
         ttnn.deallocate(idx_rm)
 
         if padded_n != original_n:
-            # Padding creates separate device buffers. Release only
-            # these temporaries; caller-owned x/weights remain live.
-            ttnn.deallocate(padded_x)
-            ttnn.deallocate(padded_weights)
+            # Padding may alias caller-owned buffers. Do not force
+            # deallocation while other references remain live.
+            ttnn.deallocate(padded_x, force=False)
+            ttnn.deallocate(padded_weights, force=False)
 
             result = ttnn.slice(
                 partial,
@@ -528,7 +529,7 @@ class SparseRoutedExperts:
                 (1, 1, original_n, cfg.hidden),
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )
-            ttnn.deallocate(partial)
+            ttnn.deallocate(partial, force=False)
             return result
 
         return partial

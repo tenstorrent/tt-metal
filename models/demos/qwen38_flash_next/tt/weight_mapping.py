@@ -113,8 +113,13 @@ class Qwen4ExpCheckpoint:
         self._layers: Dict[int, Dict[str, str]] = {}  # layer -> {short key: original key}
         self._globals: Dict[str, str] = {}
         self._ngram: Dict[int, str] = {}  # n-gram shard index -> original key
+        self._mtp: Dict[str, str] = {}  # MTP head: key without "mtp." -> original key
         for key, filename in weight_map.items():
-            if "visual" in key or key.startswith("mtp"):
+            if key.startswith("mtp."):
+                self._file_of[key] = filename
+                self._mtp[key[len("mtp.") :]] = key
+                continue
+            if "visual" in key:
                 continue
             self._file_of[key] = filename
             short = _short_key(key)
@@ -158,6 +163,24 @@ class Qwen4ExpCheckpoint:
         """Lazy state dict of the non-layer weights: tok_embeddings, hyper_connection_mixer.*, output."""
         return LazyStateDict(self, self._globals)
 
+    def mtp(self):
+        """Lazy state dict of the MTP head (keys without "mtp.": fc_*, pre_fc_norm_*, layers.0.*,
+        hyper_connection_mixer.*); empty for a checkpoint without one."""
+        return LazyStateDict(self, self._mtp)
+
+    def model_keys(self, n_layers=None):
+        """Original keys of the text model: the globals and every layer below n_layers (all when None); no n-gram
+        shards (see ngram_table), MTP or vision keys."""
+        layers = self.layer_indices if n_layers is None else [i for i in self.layer_indices if i < n_layers]
+        return list(self._globals.values()) + [k for i in layers for k in self._layers[i].values()]
+
+    def mapped(self, key):
+        """Tensor of an original key memory-mapped from its shard file, no copy: its pages are read on first touch
+        and stay in the page cache (shared, evictable), so a whole-model CPU reference needs no host copy of the
+        weights. Copy-on-write: writing to it changes only this process's pages, never the file."""
+        torch_dtype, bits = _memmap(self.local_file(self._file_of[key]), key, writable=True)
+        return torch.from_numpy(bits).view(torch_dtype)
+
     def ngram_table(self):
         """The PLE n-gram embedding table, read row-wise through a memory map."""
         assert self._ngram, "checkpoint has no n-gram table"
@@ -180,6 +203,7 @@ class NgramTable:
         self.dim = self._maps[0].shape[1]
         assert all(m.shape == self._maps[0].shape for m in self._maps), "n-gram shards differ in shape"
         self.num_rows = self.rows_per_shard * len(self._maps)
+        self._views = [m.view(np.ndarray) for m in self._maps]  # plain ndarrays: no np.memmap per-index overhead
 
     def byte_ranges(self):
         """(file, byte offset, bytes) of every shard's rows in its safetensors file."""
@@ -187,10 +211,11 @@ class NgramTable:
 
     def preload(self, background=True):
         """Read every shard into the page cache (NgramPreload): a decode step's ~500 random rows then come from memory,
-        not from disk (with a fresh page cache the lookup took ~110 ms per decode step of 32 users vs ~2 ms warm).
+        not from disk (with a fresh page cache the lookup took ~110 ms per decode step of 32 users vs ~2 ms warm). Then
+        maps them into this process (populate_page_tables), after the preload reports done.
         background: in a daemon thread, so that startup does not wait for it; NgramPreload.wait waits for it.
         -> the NgramPreload (done when it returns, unless background)."""
-        return NgramPreload(self.byte_ranges()).start(background=background)
+        return NgramPreload(self.byte_ranges(), after=self.populate_page_tables).start(background=background)
 
     def resident_fraction(self):
         """The share of the table's pages in the page cache now (mincore over the memory maps); None where mincore
@@ -198,15 +223,47 @@ class NgramTable:
         return resident_fraction(self._maps)
 
     def __getitem__(self, ids):
-        """ids: integer tensor of global row indices, any shape -> bf16 tensor [*ids.shape, dim]."""
-        flat = ids.reshape(-1).long()
-        assert int(flat.min()) >= 0 and int(flat.max()) < self.num_rows, "n-gram row index out of range"
-        shard, row = flat // self.rows_per_shard, flat % self.rows_per_shard
-        out = np.empty((flat.numel(), self.dim), dtype=np.uint16)
-        for s in torch.unique(shard).tolist():
-            sel = (shard == s).nonzero().flatten()
-            out[sel.numpy()] = self._maps[s][row[sel].numpy()]
+        """ids: integer tensor of global row indices, any shape -> bf16 tensor [*ids.shape, dim].
+
+        The ids sorted (sparse_rows passes them sorted already), each shard's run found by its boundaries, one slice
+        per shard hit on plain ndarray views of the maps: a decode step's ~500 rows touch ~126 of the 128 shards, and
+        a per-shard nonzero / np.memmap index cost ~12 us each (~1.5 ms per call, 2026-11-26 CPU profile)."""
+        flat = ids.reshape(-1).long().numpy()
+        out = np.empty((flat.size, self.dim), dtype=np.uint16)
+        if flat.size:
+            assert int(flat.min()) >= 0 and int(flat.max()) < self.num_rows, "n-gram row index out of range"
+            order = np.argsort(flat, kind="stable")
+            ordered = flat[order]
+            shard = ordered // self.rows_per_shard
+            row = ordered - shard * self.rows_per_shard
+            bounds = np.flatnonzero(np.diff(shard)) + 1
+            for a, b in zip(np.concatenate(([0], bounds)).tolist(), np.concatenate((bounds, [flat.size])).tolist()):
+                out[order[a:b]] = self._views[int(shard[a])][row[a:b]]
         return torch.from_numpy(out).view(torch.bfloat16).reshape(*ids.shape, self.dim)
+
+    def populate_page_tables(self):
+        """Map every page of the table into this process now (madvise MADV_POPULATE_READ, Linux >= 5.14) -> True when
+        done. The page cache holding the table is not enough: each first touch of a page by the process is a minor
+        fault (~6 us; ~500 per decode step of random rows, about half the lookup time, 2026-11-26 CPU profile). Costs
+        ~8-15 s for the 95 GiB table and ~192 MiB of page tables; pages the kernel evicts later fault in again as
+        before. Through ctypes, so the GIL is released while it runs (a background preload thread)."""
+        import ctypes
+        import ctypes.util
+        import mmap
+
+        name = ctypes.util.find_library("c")
+        if name is None:
+            return False
+        libc = ctypes.CDLL(name, use_errno=True)
+        libc.madvise.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int)
+        page = mmap.PAGESIZE
+        for m in self._maps:
+            start = m.ctypes.data - m.ctypes.data % page
+            end = m.ctypes.data + m.nbytes
+            for pos in range(start, end, POPULATE_CHUNK_BYTES):
+                if libc.madvise(pos, min(POPULATE_CHUNK_BYTES, end - pos), MADV_POPULATE_READ) != 0:
+                    return False  # an older kernel (EINVAL) or an unreadable page: lookups fault in as before
+        return True
 
 
 class ResidentNGramTable:
@@ -282,6 +339,9 @@ class ResidentNGramTable:
 PRELOAD_READ_BYTES = 64 << 20
 # The preload's progress is logged at every PRELOAD_LOG_BYTES read (~10 lines for the 95.4 GiB table).
 PRELOAD_LOG_BYTES = 10 << 30
+# madvise(2) MADV_POPULATE_READ (Linux >= 5.14): fault the table's pages into the process's page tables up front.
+MADV_POPULATE_READ = 22
+POPULATE_CHUNK_BYTES = 1 << 30
 
 
 class NgramPreload:
@@ -295,8 +355,10 @@ class NgramPreload:
     States: started (start() was called), done (the reads finished or failed: wait() returns), failed (error is set).
     bytes_read / total_bytes and seconds give progress and duration."""
 
-    def __init__(self, ranges, read_bytes=PRELOAD_READ_BYTES):
+    def __init__(self, ranges, read_bytes=PRELOAD_READ_BYTES, after=None):
         self.ranges = tuple(ranges)  # (path, byte offset, bytes)
+        self.after = after  # () -> bool, run once the reads are done and reported (NgramTable.populate_page_tables)
+        self.after_ok = None  # its result: None until it ran (or with no after / a failed preload)
         self.total_bytes = sum(n for _, _, n in self.ranges)
         self.read_bytes = read_bytes
         self.bytes_read = 0
@@ -375,8 +437,16 @@ class NgramPreload:
             self._done.set()
         if self.failed:
             logger.warning(f"n-gram table preload failed: {self.describe()}")
-        else:
-            logger.info(f"n-gram table preload done: {self.describe()}")
+            return
+        logger.info(f"n-gram table preload done: {self.describe()}")
+        if self.after is not None:
+            t1 = time.perf_counter()
+            try:
+                self.after_ok = bool(self.after())
+            except Exception as e:  # an optimisation only: lookups work without it
+                self.after_ok = False
+                logger.warning(f"n-gram table page tables not populated: {type(e).__name__}: {e}")
+            logger.info(f"n-gram table page tables populated: {self.after_ok} in {time.perf_counter() - t1:.1f} s")
 
 
 def resident_fraction(arrays, chunk_bytes=1 << 30):
@@ -411,16 +481,33 @@ def resident_fraction(arrays, chunk_bytes=1 << 30):
     return resident / total if total else 1.0
 
 
-def _memmap_bf16(path, key):
-    """Read-only [rows, cols] uint16 memmap of one BF16 tensor in a safetensors file."""
+# safetensors dtype -> (numpy dtype of the same width that holds the bits, torch dtype). numpy has no bf16: int16.
+_SAFETENSORS_DTYPES = {
+    "BF16": (np.int16, torch.bfloat16),
+    "F32": (np.float32, torch.float32),
+    "I64": (np.int64, torch.int64),
+}
+
+
+def _memmap(path, key, writable=False):
+    """One tensor of a safetensors file as a numpy memmap -> (torch dtype, memmap holding its bits). writable: a
+    copy-on-write map (torch.from_numpy needs a writable array; the file is never written), read-only otherwise."""
     with open(path, "rb") as f:
         header_len = struct.unpack("<Q", f.read(8))[0]
         meta = json.loads(f.read(header_len))[key]
-    assert meta["dtype"] == "BF16", f"{key}: expected BF16, got {meta['dtype']}"
+    np_dtype, torch_dtype = _SAFETENSORS_DTYPES[meta["dtype"]]
     start, end = meta["data_offsets"]
     shape = tuple(meta["shape"])
-    assert end - start == 2 * int(np.prod(shape))
-    return np.memmap(path, dtype=np.uint16, mode="r", offset=8 + header_len + start, shape=shape)
+    assert end - start == np.dtype(np_dtype).itemsize * int(np.prod(shape)), f"{key}: size does not match its shape"
+    bits = np.memmap(path, dtype=np_dtype, mode="c" if writable else "r", offset=8 + header_len + start, shape=shape)
+    return torch_dtype, bits
+
+
+def _memmap_bf16(path, key):
+    """Read-only [rows, cols] uint16 memmap of one BF16 tensor in a safetensors file."""
+    torch_dtype, bits = _memmap(path, key)
+    assert torch_dtype == torch.bfloat16, f"{key}: expected BF16, got {torch_dtype}"
+    return bits.view(np.uint16)
 
 
 def load_qwen4_exp_state_dict(model_path, n_layers=None, repo_id=None, include_ngram_table=False):
@@ -453,9 +540,14 @@ class StateDictCheckpoint:
         self._sd = {}
         self._layers: Dict[int, Dict[str, str]] = {}
         self._globals: Dict[str, str] = {}
+        self._mtp: Dict[str, str] = {}
         ngram = {}
         for key, tensor in state_dict.items():
-            if "visual" in key or key.startswith("mtp"):
+            if key.startswith("mtp."):
+                self._sd[key] = tensor
+                self._mtp[key[len("mtp.") :]] = key
+                continue
+            if "visual" in key:
                 continue
             short = _short_key(key)
             m = NGRAM_SHARD_RE.search(short)
@@ -485,6 +577,9 @@ class StateDictCheckpoint:
 
     def globals(self):
         return LazyStateDict(self, self._globals)
+
+    def mtp(self):
+        return LazyStateDict(self, self._mtp)
 
     def ngram_table(self):
         assert self._ngram is not None, "state dict has no n-gram table"

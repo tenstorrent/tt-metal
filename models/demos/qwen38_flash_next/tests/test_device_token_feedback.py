@@ -265,6 +265,9 @@ class TraceModel(TokenModel):
     def decode_widths(self):
         return [NARROW, WIDE]
 
+    def settle_gdn_slots(self):
+        pass  # no speculative verify step here: nothing left in GDN prefix slots (SlotDecodeTrace settles first)
+
     def ensure_warm(self, keys):
         return keys
 

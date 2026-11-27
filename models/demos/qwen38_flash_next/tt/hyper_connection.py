@@ -27,16 +27,28 @@ GDN / attention / MoE blocks; weights replicated on all 32 chips. Same code for 
 
 With fused=True (QWEN38_FUSED_HC, tt/run_config.py), a decode step (one tile row) runs the read as two programs
 (tt/fused/hc_read.py: norm, W_di, act and gains, then gate and stream sum; the chain's rounding points, not its summation
-order) and the write as one (tt/fused/hc_write.py, bitwise equal to the chain below); prefill keeps the chain.
+order) and the write as one (tt/fused/hc_write.py, bitwise equal to the chain below). A prefill runs the same fused
+write (any number of tile rows) with fused_prefill (QWEN38_FUSED_HC_PREFILL), and in the read the stream norms
+(tt/fused/hc_stream_norm.py), the activations (tt/fused/hc_act.py) and the gate and stream sum
+(tt/fused/hc_stream_sum.py) as one program each.
+
+Prefill and decode are told apart by shape: one tile row (N <= 32) is decode, more is prefill. That holds because the
+model pads every prefill pass, prefix resumes and row-split steps included, to a multiple of PREFILL_CHUNK (128)
+tokens (model.py prefill_passes, _slot_passes; row_split.py plan_row_split): a 1-token prompt or resume still runs
+128 rows here. So QWEN38_FUSED_HC_PREFILL alone controls every prefill, and QWEN38_FUSED_HC every decode step
+(tests/test_warm_plan.py pins the padding).
 """
 
+import os
 from pathlib import Path
 
 import torch
+from loguru import logger
 
 import ttnn
 from models.demos.qwen38_flash_next.sim import PACKER_L1_ACC
-from models.demos.qwen38_flash_next.tt.fused import hc_read, hc_write
+from models.demos.qwen38_flash_next.tt.fused import hc_act, hc_read, hc_stream_norm, hc_stream_sum, hc_write
+from models.demos.qwen38_flash_next.tt.fused import program as fp
 
 TILE = ttnn.TILE_SIZE
 
@@ -131,17 +143,56 @@ def expand_streams(x, hc_count):
     return ttnn.concat([x] * hc_count, dim=-1)
 
 
+_LOGGED_WRITE_PATHS = set()
+
+
+def _operand(t):
+    return f"{tuple(t.shape)} {t.dtype} {t.layout} {t.memory_config()}"
+
+
+def _log_write_path(takes, h, y, gains):
+    """Once per distinct operand set: whether the fused write took it (fused on), with each operand's shape, dtype,
+    layout and memory config, so a run shows why it fell back to the chain."""
+    key = (takes, _operand(h), _operand(y), _operand(gains))
+    if key in _LOGGED_WRITE_PATHS:
+        return
+    _LOGGED_WRITE_PATHS.add(key)
+    path = "fused write" if takes else "fused write NOT taken (chain)"
+    logger.info(f"hyper-connection {path}: h {key[1]} | y {key[2]} | gains {key[3]}")
+
+
 class HyperConnection:
-    def __init__(self, mesh, hidden, hc_count, hc_lowrank, sd, eps=1e-6, combine=True, cache_dir=None, fused=False):
+    def __init__(
+        self,
+        mesh,
+        hidden,
+        hc_count,
+        hc_lowrank,
+        sd,
+        eps=1e-6,
+        combine=True,
+        cache_dir=None,
+        fused=False,
+        fused_prefill=False,
+    ):
         """sd: HF weights relative to the module (hc_norm.weight, input_mix_weight_down.weight,
         input_mix_weight_up.weight and, with combine, block_inject_weight.weight); a lazy mapping is read only
         for uncached weights. combine=False builds the final hyper_connection_mixer (no injection).
         cache_dir: device-weight cache directory (e.g. args.layer_cache_dir(i) / "attn_hyper_connection").
-        fused: the fused decode programs (tt/fused/) where they take the operands, the chain otherwise."""
+        fused: the fused decode programs (tt/fused/) where they take the operands, the chain otherwise.
+        fused_prefill: for a prefill (more than one tile row) the fused write (tt/fused/hc_write.py) and the read's
+        stream norms and gate and stream sum (tt/fused/hc_stream_norm.py, hc_stream_sum.py)."""
+        self._fused_prefill = False
         self.mesh = mesh
         self.norm_scale = self.norm_scale_all = None  # norm_scale_all: the fused read's (see fused)
         self.hidden = hidden
         self.hc_count = hc_count
+
+        # TEN-83: independently configurable stream reduction.
+        self.balanced_stream_reduce = os.getenv("QWEN38_BALANCED_STREAM_REDUCE", "0") == "1"
+        if self.balanced_stream_reduce and self.hc_count != 4:
+            raise ValueError("Balanced stream reduction requires hc_count=4, " f"got hc_count={self.hc_count}")
+
         self.lowrank = hc_lowrank
         self.eps = eps
         self.combine = combine
@@ -189,6 +240,7 @@ class HyperConnection:
         # [1, 1, 1, H] in TILE layout is the RMSNorm weight format (one tile row, padded).
         self.norm_scale = [put(lambda s=s: norm_scale(s), f"hc_norm_{s}", dtype=ttnn.float32) for s in range(hc_count)]
         self.fused = fused  # with fused: the fused read's joined norm scale (see the property)
+        self.fused_prefill = fused_prefill  # it needs the joined norm scale too
 
         def w_di():
             w = torch.zeros(width, self.di_width)
@@ -216,7 +268,18 @@ class HyperConnection:
         return ttnn.slice(t, (0, 0, 0, s * self.hidden), (1, 1, n, (s + 1) * self.hidden), memory_config=memory_config)
 
     def _mix(self, h):
-        """h [1, 1, N, 4H] -> (block input x [1, 1, N, H], down/inject projection [1, 1, N, 320 (+32)])."""
+        """h [1, 1, N, 4H] -> (block input x [1, 1, N, H], down/inject projection [1, 1, N, 320 (+32)] or None, gains
+        or None): see _mix_from_norm."""
+        prefill = self.fused_prefill and not fp.is_row_tile(h)
+        if prefill and hc_stream_norm.supports(h, self.norm_scale_all, self.hc_count):
+            # the stream slices, RMSNorms and the concat as one program (tt/fused/hc_stream_norm.py).
+            xn = hc_stream_norm.hc_stream_norm(h, self.norm_scale_all, self.hc_count, self.eps)
+        else:
+            xn = self._stream_norms(h)
+        return self._mix_from_norm(xn, prefill)
+
+    def _stream_norms(self, h):
+        """The chain's stream norms: S slices, S ttnn.rms_norm and the concat -> xn [1, 1, N, 4H] bf16."""
         memory_config, program_config = norm_sharding(self.grid, h.shape[-2], self.hidden) or (None, None)
         normed = []
         for s in range(self.hc_count):
@@ -235,6 +298,12 @@ class HyperConnection:
         xn = ttnn.concat(normed, dim=-1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         for t in normed:
             ttnn.deallocate(t)
+        return xn
+
+    def _mix_from_norm(self, xn, prefill):
+        """xn -> (x, di, gains): W_di, the activations, the gate and the stream sum (fused in a prefill with
+        fused_prefill). di is None and gains [1, 1, N, 32] bf16 when the fused activations made the gains (hc_act.py,
+        inject only); otherwise gains is None and di carries the inject logits for forward_pre."""
 
         di = ttnn.linear(
             xn,
@@ -243,35 +312,62 @@ class HyperConnection:
             compute_kernel_config=COMPUTE_HIFI4,
             dtype=ttnn.float32,
         )
-        n = di.shape[-2]
-        down = ttnn.slice(di, (0, 0, 0, 0), (1, 1, n, self.lowrank)) if self.combine else di
-        act_fp32 = ttnn.silu(down)
-        if self.combine:
-            ttnn.deallocate(down)
-        act = ttnn.typecast(act_fp32, ttnn.bfloat16)
-        ttnn.deallocate(act_fp32)
+        gains = None
+        if prefill and hc_act.supports(di, self.lowrank, self.combine):
+            # the slices, silu, sigmoid and typecasts as one program (tt/fused/hc_act.py): act and the gains.
+            act, gains = hc_act.hc_act(di, self.lowrank, self.combine)
+            ttnn.deallocate(di)
+            di = None
+        else:
+            n = di.shape[-2]
+            down = ttnn.slice(di, (0, 0, 0, 0), (1, 1, n, self.lowrank)) if self.combine else di
+            act_fp32 = ttnn.silu(down)
+            if self.combine:
+                ttnn.deallocate(down)
+            act = ttnn.typecast(act_fp32, ttnn.bfloat16)
+            ttnn.deallocate(act_fp32)
         # core_grid makes the matmul program apply the sigmoid before packing; without it, linear runs the
         # activation as a separate unary op on the bf16 output.
         gate = ttnn.linear(
             act, self.w_up, activation="sigmoid", compute_kernel_config=COMPUTE_HIFI4, core_grid=self.core_grid
         )
         ttnn.deallocate(act)
+        if prefill and hc_stream_sum.supports(gate, xn, self.hc_count):
+            # gated, the stream slices, the fp32 adds and the typecast as one program (tt/fused/hc_stream_sum.py).
+            x_bf16 = hc_stream_sum.hc_stream_sum(gate, xn, self.hc_count)
+            ttnn.deallocate(gate)
+            ttnn.deallocate(xn)
+            return x_bf16, di, gains
         gated = ttnn.multiply(gate, xn)
         ttnn.deallocate(gate)
         ttnn.deallocate(xn)
 
         # Sum of the streams accumulated in fp32 (HF takes the mean in fp32), rounded to bf16 once.
-        x = self._stream(gated, 0)
-        for s in range(1, self.hc_count):
-            xs = self._stream(gated, s)
-            x_next = ttnn.add(x, xs, dtype=ttnn.float32)
-            ttnn.deallocate(x)
-            ttnn.deallocate(xs)
-            x = x_next
+        if self.balanced_stream_reduce:
+            if self.hc_count != 4:
+                raise ValueError("Balanced stream reduction requires hc_count=4, " f"got hc_count={self.hc_count}")
+            # TEN-83: balanced four-stream FP32 reduction.
+            # Reduces serial addition depth from 3 to 2.
+            streams = [self._stream(gated, s) for s in range(4)]
+            left = ttnn.add(streams[0], streams[1], dtype=ttnn.float32)
+            right = ttnn.add(streams[2], streams[3], dtype=ttnn.float32)
+            for stream in streams:
+                ttnn.deallocate(stream)
+            x = ttnn.add(left, right, dtype=ttnn.float32)
+            ttnn.deallocate(left)
+            ttnn.deallocate(right)
+        else:
+            x = self._stream(gated, 0)
+            for s in range(1, self.hc_count):
+                xs = self._stream(gated, s)
+                x_next = ttnn.add(x, xs, dtype=ttnn.float32)
+                ttnn.deallocate(x)
+                ttnn.deallocate(xs)
+                x = x_next
         ttnn.deallocate(gated)
         x_bf16 = ttnn.typecast(x, ttnn.bfloat16)
         ttnn.deallocate(x)
-        return x_bf16, di
+        return x_bf16, di, gains
 
     @property
     def fused(self):
@@ -284,7 +380,25 @@ class HyperConnection:
         fused). Switch it on before capturing a trace: the build allocates. Switched off it keeps that tensor, which a
         captured trace may still read."""
         self._fused = bool(value)
-        if self._fused and self.norm_scale_all is None and self.norm_scale is not None:
+        if self._fused:
+            self._join_norm_scale()
+
+    @property
+    def fused_prefill(self):
+        return self._fused_prefill
+
+    @fused_prefill.setter
+    def fused_prefill(self, value):
+        """The fused prefill programs (tt/fused/hc_write.py, hc_stream_norm.py, hc_stream_sum.py) on or off; switched on
+        it builds the joined norm scale once, as fused does."""
+        self._fused_prefill = bool(value)
+        if self._fused_prefill:
+            self._join_norm_scale()
+
+    def _join_norm_scale(self):
+        """The fused programs' norm scales: all streams in one row [1, 1, 1, 4H] fp32 (about 1.25 MiB of DRAM per
+        instance), built once."""
+        if self.norm_scale_all is None and self.norm_scale is not None:
             self.norm_scale_all = ttnn.concat(self.norm_scale, dim=-1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
     def _fused_read(self, h):
@@ -306,7 +420,9 @@ class HyperConnection:
         fused = self._fused_read(h)
         if fused is not None:
             return fused
-        x, di = self._mix(h)
+        x, di, gains = self._mix(h)
+        if gains is not None:
+            return x, gains
         n = di.shape[-2]
         inj = ttnn.slice(di, (0, 0, 0, self.lowrank), (1, 1, n, self.di_width))
         ttnn.deallocate(di)
@@ -322,7 +438,11 @@ class HyperConnection:
         # addcmul and the fused write take one dtype: the GDN blocks return their all-reduced output in fp32 (prefill
         # and decode), rounded to bf16 here first on both paths, so they stay bitwise equal.
         y_cast = ttnn.typecast(y, h.dtype) if y.dtype != h.dtype else y
-        if self.fused and hc_write.supports(h, y_cast, gains, self.hc_count):
+        fused = self.fused if fp.is_row_tile(h) else self.fused_prefill
+        takes = fused and hc_write.supports(h, y_cast, gains, self.hc_count)
+        if fused:
+            _log_write_path(takes, h, y_cast, gains)
+        if takes:
             out = hc_write.hc_write(h, y_cast, gains, self.hc_count)
         else:
             inj = ttnn.linear(gains, self.inject_expand, compute_kernel_config=COMPUTE_HIFI4)  # 2 sigmoid(.) per stream
@@ -339,6 +459,7 @@ class HyperConnection:
         fused = self._fused_read(h)
         if fused is not None:
             return fused[0]
-        x, di = self._mix(h)
-        ttnn.deallocate(di)
+        x, di, _ = self._mix(h)
+        if di is not None:
+            ttnn.deallocate(di)
         return x

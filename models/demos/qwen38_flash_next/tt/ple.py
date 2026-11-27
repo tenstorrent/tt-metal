@@ -19,6 +19,7 @@ import torch
 
 import ttnn
 from models.demos.qwen38_flash_next.sim import PACKER_L1_ACC
+from models.demos.qwen38_flash_next.tt.ple_slots import ple_conv_rows
 
 COMPUTE_HIFI4 = ttnn.types.BlackholeComputeKernelConfig(
     math_fidelity=ttnn.MathFidelity.HiFi4,
@@ -133,6 +134,9 @@ class Qwen38PLE:
             dtype=ttnn.float32,
         )
 
+        # Persistent broadcast weights.
+        self._prepare_batch_broadcast_weights()
+
     def _group_rms(self, x, weight):
         """RMSNorm per residual stream, preserving input precision."""
         cfg = self.cfg
@@ -158,7 +162,66 @@ class Qwen38PLE:
         if out.dtype != weight.dtype:
             weight = ttnn.typecast(weight, out.dtype)
 
-        return ttnn.mul(out, weight)
+        return self._mul_batch_broadcast(out, weight)
+
+    _PREFILL_OPT_MIN_TOKENS = 1024
+
+    def _mul_batch_broadcast(self, x, weight):
+        """Optional batch-broadcast multiplication.
+
+        Uses persistent expanded weights where available.
+        Uses the original operation for short or unsupported inputs.
+        """
+        import os
+
+        n, c = x.shape[-2], x.shape[-1]
+
+        mode = os.getenv("QWEN38_PLE_BATCH_BCAST", "auto")
+        if mode == "0" or (mode != "1" and n < self._PREFILL_OPT_MIN_TOKENS):
+            return ttnn.mul(x, weight)
+
+        if n < 32 or n % 32 != 0 or tuple(x.shape)[:2] != (1, 1) or tuple(weight.shape) != (1, 1, 1, c):
+            return ttnn.mul(x, weight)
+
+        expanded = next(
+            (cached for original, cached in self._ple_bcast_weights if original is weight and cached.dtype == x.dtype),
+            None,
+        )
+
+        if expanded is None:
+            return ttnn.mul(x, weight)
+
+        # Rank-4 batch representation.
+        x_batch = ttnn.reshape(x, (1, n // 32, 32, c))
+
+        result_batch = ttnn.mul(x_batch, expanded)
+
+        # Reshape back to the original token-major representation.
+        return ttnn.reshape(result_batch, tuple(x.shape))
+
+    def _prepare_batch_broadcast_weights(self):
+        """Prepare persistent expanded broadcast weights."""
+        import os
+
+        self._ple_bcast_weights = []
+
+        if os.getenv("QWEN38_PLE_BATCH_BCAST", "auto") == "0":
+            return
+
+        weights = [
+            self.norm_key,
+            self.norm_query,
+            self.norm_conv,
+            *self.conv_taps,
+        ]
+
+        for weight in weights:
+            expanded = ttnn.repeat(
+                weight,
+                ttnn.Shape((1, 1, 32, 1)),
+            )
+
+            self._ple_bcast_weights.append((weight, expanded))
 
     def _to_tiled_fp32_history(self, history):
         """Convert convolution history to persistent TILE FP32.
@@ -338,10 +401,11 @@ class Qwen38PLE:
             )
             segment = ttnn.to_layout(segment, ttnn.TILE_LAYOUT)
 
-            segment_fp32 = ttnn.typecast(segment, ttnn.float32)
+            # Avoid redundant FP32 -> FP32 typecasts.
+            segment_fp32 = segment if segment.dtype == ttnn.float32 else ttnn.typecast(segment, ttnn.float32)
             # Tap is already FP32.
 
-            term = ttnn.mul(segment_fp32, tap)
+            term = self._mul_batch_broadcast(segment_fp32, tap)
 
             if accum is None:
                 accum = term
@@ -351,7 +415,8 @@ class Qwen38PLE:
                 ttnn.deallocate(term)
                 accum = updated
 
-            ttnn.deallocate(segment_fp32)
+            if segment_fp32 is not segment:
+                ttnn.deallocate(segment_fp32)
             # Persistent convolution tap: do not deallocate.
             ttnn.deallocate(segment)
 
@@ -430,6 +495,35 @@ class Qwen38PLE:
         history_users: decode of N users of a mesh row, one token each (row u = user u), with their histories
         [N, 1, L, C] TILE fp32 (see _conv_users); history / valid_len / history_select are then unused.
         """
+        gated, normed = self._pre_conv(hyper_input, ngram_embeddings, conv_mask)
+        if history_users is not None:  # decode of the users of a mesh row: one token each (_conv_users)
+            conv, next_history = self._conv_users(normed, history_users)
+        else:
+            conv, next_history = self._conv(normed, history, valid_len, history_select)
+        injection = ttnn.add(gated, conv)
+        # Caller owns hyper_input, ngram_embeddings, and returned history/output.
+        return injection, next_history
+
+    __call__ = forward
+
+    def forward_rows(self, hyper_input, ngram_embeddings, history_users, n):
+        """A verify pass of n inputs per user of a mesh row in one call (tt/ple_slots.py): hyper_input [1, 1, n * U, 4H]
+        and ngram_embeddings [1, 1, n * U, E] token-major (row t * U + b: user b's input t), history_users [U, 1, L, C]
+        TILE fp32 (each user's start history) -> (injection [1, 1, n * U, C], ext [U, 1, L + n, C]: [history; the
+        inputs], whose rows hold the history after every input, ple_slots.ple_write_slots). Every op before the conv
+        is row-wise, and the conv makes each (input, user) window as _conv_users does, so each row is bitwise the
+        per-input forward(history_users=...) of its input: on the device as long as n * U rows fit in one tile row
+        (n * U <= 32, e.g. k <= 7 at U = 4), where the n-gram key / value linears run the same matmul program as over U
+        rows; past that the program (and its K accumulation order) may differ by a bf16 step (review2 finding 4)."""
+        users = history_users.shape[0]
+        gated, normed = self._pre_conv(hyper_input, ngram_embeddings, None)
+        x = normed if normed.dtype == ttnn.float32 else ttnn.typecast(normed, ttnn.float32)
+        conv, ext = ple_conv_rows(ttnn, x, history_users, self.conv_window_mask, n, users)
+        injection = ttnn.add(gated, conv)
+        return injection, ext
+
+    def _pre_conv(self, hyper_input, ngram_embeddings, conv_mask):
+        """Everything of forward before the conv, row-wise: -> (gated, normed) [1, 1, N, C]."""
         cfg = self.cfg
         n = hyper_input.shape[-2]
         if hyper_input.shape[-1] != cfg.channels:
@@ -486,30 +580,54 @@ class Qwen38PLE:
         ttnn.deallocate(scaled_dot)
         ttnn.deallocate(gate_fp32)
 
-        v = ttnn.repeat(value, ttnn.Shape((1, 1, cfg.hc_count, 1)))
-        # Repeat along sequence then rearrange to per-token stream order.
-        if n == 1:
-            # TEN-51: swapping the singleton sequence dimension
-            # does not change element order during decode.
-            # Keep the required grouped shape for the gate.
-            v = ttnn.reshape(v, (value.shape[0], 1, cfg.hc_count, cfg.hidden))
+        # Direct token-major value replication.
+        # Preserve the original implementation as fallback.
+        import os
+
+        repeat_mode = os.getenv("QWEN38_PLE_DIRECT_VALUE_REPEAT", "auto")
+        use_direct_repeat = repeat_mode == "1" or (repeat_mode != "0" and n >= self._PREFILL_OPT_MIN_TOKENS)
+
+        if use_direct_repeat and hasattr(ttnn, "repeat_interleave"):
+            v = ttnn.repeat_interleave(
+                value,
+                repeats=cfg.hc_count,
+                dim=2,
+            )
         else:
-            # Preserve the original stream/token ordering for prefill.
-            v = ttnn.reshape(v, (value.shape[0], 1, cfg.hc_count, n, cfg.hidden))
-            v = ttnn.permute(v, (0, 1, 3, 2, 4))
-            v = ttnn.reshape(v, (value.shape[0], 1, n * cfg.hc_count, cfg.hidden))
+            v = ttnn.repeat(
+                value,
+                ttnn.Shape((1, 1, cfg.hc_count, 1)),
+            )
+            if n == 1:
+                v = ttnn.reshape(
+                    v,
+                    (value.shape[0], 1, cfg.hc_count, cfg.hidden),
+                )
+            else:
+                v = ttnn.reshape(
+                    v,
+                    (
+                        value.shape[0],
+                        1,
+                        cfg.hc_count,
+                        n,
+                        cfg.hidden,
+                    ),
+                )
+                v = ttnn.permute(v, (0, 1, 3, 2, 4))
+                v = ttnn.reshape(
+                    v,
+                    (
+                        value.shape[0],
+                        1,
+                        n * cfg.hc_count,
+                        cfg.hidden,
+                    ),
+                )
         gated = ttnn.mul(v, gate)
         gated = ttnn.reshape(gated, (value.shape[0], 1, n, cfg.channels))
         normed = self._group_rms(gated, self.norm_conv)
         if conv_mask is not None:
             gated = ttnn.mul(gated, conv_mask)
             normed = ttnn.mul(normed, conv_mask)
-        if history_users is not None:  # decode of the users of a mesh row: one token each (_conv_users)
-            conv, next_history = self._conv_users(normed, history_users)
-        else:
-            conv, next_history = self._conv(normed, history, valid_len, history_select)
-        injection = ttnn.add(gated, conv)
-        # Caller owns hyper_input, ngram_embeddings, and returned history/output.
-        return injection, next_history
-
-    __call__ = forward
+        return gated, normed
