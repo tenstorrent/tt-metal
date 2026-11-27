@@ -1964,3 +1964,120 @@ None. The B delivery uses `dataflow_kernel_lib` `McastArgs` faces (one-shot fixe
 - Issues encountered: the probe's unbalanced nearest-bank mode (2) piles most cores on one bank (281 µs). Only the host-balanced mode 3 is a fair test.
 - **Remaining finding (not a follow-up).** The only term left above the DRAM floor is the per-batch duplicated B L1 read (~2 µs, ~4 %). The lever is a B multicast inside each batch's 2-core group (a batched, streamed B channel whose reader must still serve the write-split posts). Its ceiling sits inside the shape's ±5 % run-to-run band, so it was not built.
 - Tests added: none (perf tooling only: `GM_PROBE_OWN_BANK`, `agent_logs/r7_premise.sh`).
+
+## Perf 1 — perf tournament round 1 (PERF FOCUS: the PDL bilinear-upsample H pass)
+- Date: 2026-11-27. Focus = `LOOSE_CASES[0]`, the flagged H pass: A (1,32,512,128) @ B (1,32,128,1024), bf8b both, LoFi,
+  fp32_dest_acc_en=False, approx on, A and output in DRAM, B in L1 (in SUPPORTED; full config measured, no stand-in).
+  Plan: R1d, `GridChoice(grid_b=32, grid_m=2, grid_n=1)`, 64 cores, per core 8 x 32 output tiles, K = 4, block 8 x 8
+  (4 N-blocks), whole-walk write split (30 % of pages on the reader / NoC0). Roofline 43.5 µs, stock 123.0 µs.
+  2nd flagged case, the W pass, measured alongside. Device kernel ns, one fresh run per variant unless noted.
+
+### Measured breakdown (focus, before)
+- Instrumentation: the op already carried `MaybeDeviceZoneScope` at every stage boundary (reader `rd_issue` /
+  `rd_barrier` / `rd_reserve` / `rd_split_write` / `rd_tail_write`, compute `cmp_matmul`, writer `wr_wait_out` /
+  `wr_write` / `wr_tail_wait_reader` / `wr_final_barrier`). This round adds `rd_b_pair` (the new B exchange wait).
+  The ring reuses `wr_wait_out` / `wr_write` / `wr_tail_wait_reader`.
+- Full op: 49.0 / 49.4 µs. Cumulative peel (ablation defines, one run each):
+
+  | Stubbed | µs |
+  |---|---|
+  | nothing | 49.0 |
+  | reads (`GM_ABLATE_DM`) | 47.6 |
+  | reads + math (write-only) | 46.3 / 47.5 |
+  | writes (NoC1-only config + `GM_ABLATE_WR`): reads + math | 23.3 |
+  | writes + math: reads only | 26.8 |
+  | writes + reads: math only | 14.5 |
+  | everything | 3.4 |
+  | math only (reads + writes run) | 55.8 |
+  | NoC1-only full / write-only (no split) | 66.8 / 61.5 |
+
+- **Ranked bottleneck: the output write stream** (write-only is 94 % of the wall). Reads + math (23 µs) are hidden
+  under it.
+- Per-core zone maps (`agent_logs/r6_zones.py`) show a strong west→east gradient. Write-only BRISC end time is ~19 µs at
+  virtual x = 1 and 40–48 µs at x = 14/15; BRISC `wr_write` sum runs from 10.8 to 41 µs; NCRISC `rd_split_write` is a
+  uniform ~11 µs.
+- A crude aggregate write rate (zone bytes over time) holds ~450–500 GB/s through the bulk, then decays over an
+  8–10 µs tail as the west cores finish. Ramp: the first write lands at ~5 µs and the full rate arrives at ~11 µs.
+  Per-batch lockstep `wr_tail_wait_reader`: p50 6.4 µs, max 17.6 µs.
+- **Ceiling gate** (`/perf-ceiling-dm` Step 4b, analytic): 20.0 MB DRAM at 512 GB/s = 39.1 µs (42.5 at 92 %). The
+  `noc_estimate` CLI is not built in this tree. The ~6 µs left is the unfairness tail and the ramp, not the sink.
+
+### Portfolio (3 experiments, one perf-part-optimizer each) and verdicts
+| Idea (`perf_experiments/<slug>/`) | Verdict | Focus before → after | Domain / notes |
+|---|---|---|---|
+| `route_aware_write_split`: page ownership by NoC geometry (per-bank shortest NoC, per-core share gradients, run-time claiming, phase-aware) | **NULL** | 50.1 → best 49.1 (hopsplit_60_0, median of 3, noise) | Write-only −4.6 % does not carry to the full op. h_pass_19ch +7.4 % (regression). Inexpressible on L1 outputs (110 banks). Raising NoC0 past ~30 % overloads NoC0: the top rows are read-bound on NoC0 while the east cores are NoC1-write-bound. |
+| `b_mcast_batch_group`: B[b] shared by the batch's 2-core group (symmetric pair half-exchange: each core reads half the K rows and unicasts it into the peer's slot) | **WIN off-focus**, focus regression | 52.1 → 53.6 (subagent); coordinator 49.6 → 52.9 (medians of 3) | h_pass_l1_out 45.4 → 32.9 (−27 %); multi_kblock / ragged_batched flat. Bit-exact. A 2-core multicast saves nothing over a unicast, so the exchange is unicast. |
+| `write_split_decouple`: remove the per-batch writer↔reader lockstep. (a) multi-slot post ring; (b) the writer issues both NoCs; (c) whole-batch hand-off | **NULL on focus**; (a) **WIN on the W pass** | (a) 49.8 → 51.2; (b) → 52.4 (regression); (c) → 48.6 (noise) | (a) W pass 11.29 → 10.54, h_pass_l1_out +5.2 %. (c) W pass −9.4 %, but h_pass_l1_out +6.6 % and w_pass_bf16 +4.6 %. (b) regresses and cannot run on R1a. On the east cores the writer waits on the reader only 2.5–7 µs: the long pole is its own NoC1 share. |
+
+### Aggregation (coordinator; medians of 3, interleaved, device µs)
+| Case | base | pair | ring (a) | both |
+|---|---|---|---|---|
+| h_pass (focus, DRAM out) | 49.05 | 53.87 | 51.36 | 53.30 |
+| h_pass_l1_out | 48.60 | 33.10 | 49.11 | 33.51 |
+| w_pass (2nd focus) | 11.30 | 11.09 (path not taken) | 10.40 | 10.53 |
+| w_pass_bf16 | 32.87 | 32.99 | 32.96 | 33.14 |
+| h_pass_19ch | 48.31 | 48.30 (path not taken) | 47.44 | 46.90 |
+
+The two compose (reader B delivery vs the write hand-off). Each regresses only on the focus shape's DRAM-output split
+stream, consistently across runs: a measured carve-out for both.
+
+### What graduated (each the unqualified path outside its carve-outs)
+- **B pair half-exchange** (reader `GM_B_PAIR`, host `pair_mode` in `_create_interleaved_program_descriptor`).
+  - Domain: every plain R1 / R1d walk (mode 0, not R1_B_MCAST, not R1a split lines, not the bank split) with
+    `grid_m > 1`.
+  - The peer is (b, i ^ 1, j). A core without a matching peer (different B walk, 0 rows) reads its whole delivery.
+  - Three local semaphores (READY / LANDED / SRC), allocated after the tail split's. Every new wait serves the
+    writer's split posts (deadlock rule of Refinements 3 / 12).
+  - **Carve-outs (measured, `if (carve-out) legacy else new`):**
+    1. a walk whose whole-walk write split streams into DRAM (`dram_split_stream`): flagged H pass 49.1 → 53.9;
+    2. a multi-K-block walk (`num_k_blocks > 1`): deep-K 64x8192x256 bf8b 36.7 / 36.7 / 37.3 → 40.7 / 40.8 / 40.8,
+       alternating, found by the guard set. The pair couples one round per K-block to its slower core.
+  - The full-delivery read stays as the unpaired path, so nothing is deleted.
+- **Post ring** (`TAIL_RING`; `tail_split::Slot` / `slot_at`; writer ring path; reader `serve_posted` reads its slot;
+  host `CB_SPLIT_RING` = 25, 16 B x `DEPTH_OUT` slots).
+  - Domain: every whole-walk write split. The writer keeps up to `DEPTH_OUT` batches in flight, tags its share with
+    the slot's write trid, and retires the oldest only when the ring is full or the batch is already served.
+  - **Carve-out (measured):** a split streaming into DRAM (`dram_split_stream`) keeps the one-batch lockstep and its
+    region semaphores. Flagged H pass 49.05 → 51.36 with the ring (subagent: 49.8 → 51.2).
+- Not graduated: route-aware ownership (NULL), writer-issues-both-NoCs and whole-batch hand-off (regressions), the
+  adaptive / claiming owners (regressions).
+
+### Whole op before / after (final code, device µs)
+| Case | before | after |
+|---|---|---|
+| **h_pass (focus)** | 49.0 / 49.4 / 49.05 (median) | 47.2 / 52.7, the same code path (both carve-outs). **Unchanged.** |
+| h_pass_l1_out (LOOSE_CASES test_tt_upsample variant) | 48.6 (median; 45.1–50.4) | **33.2 / 33.9** (−31 %) |
+| **w_pass (2nd focus)** | 11.30 (median; 11.15–11.45) | **10.29 / 10.30** (−8.9 %) |
+| h_pass_19ch / w_pass_bf16 / h_pass_bf16 | 48.3 / 32.9 / ~134.5 | 47.2–47.5 / 32.2–33.5 / 133.6–136.2 (flat) |
+
+The flagged H pass did not move. This round's measurements support the earlier Refinement 7 reading: the write tail
+is not a hand-off or ownership problem the cheap levers can fix (NoC0 has no spare share; NoC1 is unfair west→east).
+
+### Guard (no regression)
+- `agent_logs/p1_guard.sh`: the acceptance file (every regime R1 / R1a / R1b / R1d / R1e, R2, R3, R4, R4w; DRAM and
+  L1 outputs) plus the PDL bench. Profiled on the base (b675907e3b2, op files stashed) and on the final code:
+  `p1_guard_base.txt` / `p1_guard_new.txt` (`p1_guard_new_v1.txt` = before the multi-K carve-out).
+- 76 ops above 8 µs, geomean **0.9935×**.
+  - Faster: L1-output H pass 0.751×; four ~10 µs acceptance ops 0.94–0.97×; W pass 0.955×.
+  - Beyond +3 %: four ops at +3.2–3.7 % (50.8 / 8.4 / 14.1 / 49.0 µs). Each was within ±3 % in the v1 run, which
+    applied the new paths to a superset of cells. The carve-out only returns cells to legacy, so these are run-to-run
+    noise.
+  - The deep-K op regressed in v1 (38.3 → 40.8, confirmed alternating 3×) and is back at 38.3 after the carve-out.
+- Golden: `eval/golden_tests/g1_matmul/` **2063 passed, 49 skipped, 348 xfailed (EXCLUSIONS), 0 failed**, both on the
+  pre-carve-out code (one run) and on the final code (`test_regression` + `test_translated` 494 passed; `test_golden`
+  in two `--splits` groups, 776 + 793 passed).
+- Unit tests: the six `g1_matmul` test files, 208 passed. The perf bench's accuracy checks cover h_pass_l1_out / w_pass
+  on the new paths. `test_out_split_all_forced` (L1 and DRAM outputs, bit-identical to the tail-only split) covers the
+  ring.
+
+### Helper bypasses
+| helper | kind | what was missing / hard | helper ns | raw ns | site |
+|---|---|---|---|---|---|
+| `dataflow_kernel_lib` McastPipe / ChainPipe (multicast / chain helpers) | capability | They deliver ONE sender's payload per round. A symmetric two-sender exchange (both cores send their half and receive the peer's half into the same CB slot in the same round, with a per-round READY / LANDED handshake whose waits run a caller callback, here serving write-split posts) has no helper face. A 2-core multicast would carry one sender only. | — (no helper expresses it; the per-core-read baseline: L1-output H pass 48 600) | 33 100 | `kernels/g1_matmul_reader.cpp:1344` (`rd_b_pair`), head comment at line 6 |
+| `local_copy_helpers_dataflow` trid API (`set_read_trid` / `async_read_barrier_with_trid`) | capability | Trids exist only for reads. The ring needs per-batch write trids (`noc_async_write_one_packet_with_trid`) and a non-blocking "this trid's writes have left L1" probe (`ncrisc_noc_nonposted_write_with_transaction_id_sent`). Otherwise a CB slot can't be freed while a newer batch is still issuing; `noc_async_writes_flushed` waits for every write on the RISC. | 11 300 (lockstep, flushed per batch) | 10 300 | `kernels/g1_matmul_writer.cpp:636` (ring write), head comment at line 12 |
+
+### Next levers (not done)
+- The flagged H pass's remaining loss is the NoC1 west→east unfairness tail (~8 µs). NoC0 has no spare share in the
+  full op, because its top rows are bound by operand reads. A lever has to cut NoC0 read traffic AND move write share
+  together, e.g. the pair exchange without per-round coupling (whole-B-per-core prefetch at the walk start, possible
+  on the single-K-block H pass) combined with a higher NoC0 write share on the east cores.

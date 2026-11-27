@@ -132,6 +132,29 @@ FORCE_INLINE Region read_region(uint32_t row_addr, uint32_t col_addr, uint32_t d
     return {*word(row_addr), dim >> 16, *word(col_addr), dim & 0xFFFFu};
 }
 
+// TAIL_RING (define; absent / 0 = one-batch lockstep; Perf 1 of this run, perf_experiments/write_split_decouple): under
+// TAIL_SPLIT_ALL the writer posts batch after batch into a ring of TAIL_RING mailbox slots (raw L1 of the TAIL_RING_CB
+// scratch CB, one Slot per batch) and retires (its own share left L1 by its slot's write trid, the reader's `done`
+// reached the batch's post, pop) the OLDEST batch only when the ring / output CB is full or the batch is already
+// served -- so it never idles on the reader between batches. The reader serves slot (served % TAIL_RING). Host: every
+// split except one streaming into DRAM (measured slower there: flagged H pass 49.1 -> 51.4 us; W pass 11.30 -> 10.40).
+#ifndef TAIL_RING
+#define TAIL_RING 0
+#endif
+#ifndef TAIL_RING_TRID0
+#define TAIL_RING_TRID0 8  // ring slot i's writer share: write trid TAIL_RING_TRID0 + i (on the writer's own NoC)
+#endif
+constexpr uint32_t ring = TAIL_RING;
+struct Slot {
+    uint32_t l1;    // the batch's L1 address in the output CB
+    uint32_t trow;  // first output tile row
+    uint32_t col;   // first output column
+    uint32_t dim;   // rows << 16 | cols
+};
+FORCE_INLINE volatile tt_l1_ptr Slot* slot_at(uint32_t base, uint32_t i) {
+    return reinterpret_cast<volatile tt_l1_ptr Slot*>(base) + i;
+}
+
 FORCE_INLINE void wait_at_least(uint32_t addr, uint32_t v) {
     do {
         invalidate_l1_cache();

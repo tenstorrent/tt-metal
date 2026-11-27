@@ -63,6 +63,7 @@ CB_ACT_TRANSPOSED = 8  # transpose_a: one K-block of A transposed tile by tile, 
 CB_OUTPUT_TILES = 16  # output row groups, compute -> writer
 CB_OUTPUT_SHARD = 17  # R2 / R3 / R4 in place: the output's own L1 shard (zero-copy), compute -> writer (wait/pop)
 CB_PARTIALS = 24  # K-accumulator (packer L1 acc), compute -> compute; num_k_blocks > 1 only
+CB_SPLIT_RING = 25  # whole-walk write split: the writer's post ring (16 B per slot), writer -> reader (raw L1)
 
 # ---- Buffer-depth knobs ----
 DEPTH_ACT = 2  # A K-blocks in flight
@@ -1906,6 +1907,7 @@ def _create_interleaved_program_descriptor(a, b, out, compute_config, transpose_
     reader_args = {}  # core -> reader runtime args (placed per role group below)
     bank_cols = bank_core_columns(geom, grid, gx) if grid.placement == "bank" else None
     tail_pol = bank_tail_policy(geom, grid, bank_cols, out)  # TAIL_POLICY: per-core tail reader share
+    pair_walk = {}  # B pair half-exchange: (b, i, j) -> (core, B delivery walk key, rows_valid)
     for bi, i, j, core in cores:
         b0 = bi * grid.core_batches
         batches_valid = min(grid.core_batches, geom.tensor_batches - b0)
@@ -1935,6 +1937,7 @@ def _create_interleaved_program_descriptor(a, b, out, compute_config, transpose_
             nb_n = _cdiv(cols_valid, blk.block_n_tiles)
             reader_roles[(core.x, core.y)] = (0, 0)
         region = [b0, batches_valid, row0, rows_valid, col0, cols_valid, nb_b, nb_m, nb_n]
+        pair_walk[(bi, i, j)] = (core, (b0, batches_valid, col0, cols_valid, nb_b, nb_m, nb_n), rows_valid)
         reader_args[(core.x, core.y)] = [
             a_addr,
             b_addr,
@@ -1958,6 +1961,34 @@ def _create_interleaved_program_descriptor(a, b, out, compute_config, transpose_
         writer_rt[core.x][core.y] = wrt
         compute_rt[core.x][core.y] = [nb_b * nb_m * nb_n, NO_OWN_KB, nb_n]
 
+    split_all = out_split_all(geom, grid, blk, out) and tail_pol is None
+    # B pair half-exchange (Perf 1, kernels GM_B_PAIR): on a plain R1 / R1d walk with an M split, B does not vary along
+    # m, so the cores of logical rows i and i ^ 1 of one (batch, column) region each read half of every B delivery and
+    # write it into the peer's slot. A core whose peer is missing or walks a different B sequence reads it all.
+    # Measured (device us, medians of 3): L1-output H pass 48.6 -> 33.1. Carve-outs (measured regressions; the pair
+    # couples every B round to its slower core), which keep per-core B reads:
+    #  - a walk whose whole-walk write split streams into DRAM (flagged H pass 49.1 -> 53.9: the DRAM write pace);
+    #  - a multi-K-block walk (one coupled round per K-block: deep-K 64x8192x256 bf8b 36.7-37.3 -> 40.7-40.8).
+    pair_mode = (
+        mode == 0
+        and not b_mcast
+        and not split
+        and grid.placement != "bank"
+        and grid.grid_m > 1
+        and not dram_split_stream(out, split_all)
+        and blk.num_k_blocks == 1
+    )
+    pair_arg = None
+    if pair_mode:
+        pair_arg = len(next(iter(reader_args.values())))
+        assert all(len(v) == pair_arg for v in reader_args.values())
+        for (bi, i, j), (core, walk, rows_valid) in pair_walk.items():
+            peer = pair_walk.get((bi, i ^ 1, j))
+            if peer is not None and peer[1] == walk and rows_valid > 0 and peer[2] > 0:
+                v = device.worker_core_from_logical_core(peer[0])
+                reader_args[(core.x, core.y)] += [1, v.x, v.y, i & 1]
+            else:
+                reader_args[(core.x, core.y)] += [0, 0, 0, 0]
     # One reader kernel per (a_sends, b_sends) role group: under R1a the line injectors are CT-
     # specialized, so every core hosts exactly one reader. Plain R1 is a single group (0, 0); under R1_B_MCAST one
     # per B group (a rectangle of the split's cores, each its own channel), keyed (0, 0, group).
@@ -2062,11 +2093,24 @@ def _create_interleaved_program_descriptor(a, b, out, compute_config, transpose_
         blk,
         geom,
         out,
-        all_blocks=out_split_all(geom, grid, blk, out) and tail_pol is None,
+        all_blocks=split_all,
     )
     if tail_pol is not None:
         for k in (*readers, writer):
             k.defines = list(k.defines) + [("GM_TAIL_POLICY", "1")]
+    if pair_mode:  # READY / LANDED / SRC: three local semaphores per core
+        sem = max([sm.id for sm in descriptor.semaphores], default=-1) + 1
+        descriptor.semaphores = list(descriptor.semaphores) + [
+            ttnn.SemaphoreDescriptor(id=sem + s, core_ranges=core_ranges, initial_value=0) for s in range(3)
+        ]
+        for k in readers:
+            k.defines = list(k.defines) + [
+                ("GM_B_PAIR", "1"),
+                ("GM_B_PAIR_ARG", str(pair_arg)),
+                ("GM_B_PAIR_READY", str(sem)),
+                ("GM_B_PAIR_LANDED", str(sem + 1)),
+                ("GM_B_PAIR_SRC", str(sem + 2)),
+            ]
     if grid.placement == "bank":
         U, _ = bank_classes(geom)
         for k in readers:
@@ -2149,6 +2193,12 @@ def bank_tail_policy(geom: Geometry, grid: GridChoice, bank_cols, out):
     return pol
 
 
+def dram_split_stream(out, split_all):
+    """The whole-walk write split streams the output into DRAM (interleaved). Perf 1's carve-out for the post ring and
+    the B pair exchange: on this stream (the flagged H pass, bound by its DRAM write sink) both measured slower."""
+    return split_all and out.memory_config().buffer_type == ttnn.BufferType.DRAM
+
+
 def out_split_all(geom: Geometry, grid: GridChoice, blk: "Blocking", out):
     """OUT_SPLIT_ALL_BLOCKS: the write split covers the whole walk. Only on a plain R1 / R1d walk (per-core operand
     reads: the reader blocks nowhere but its input reserves, where it serves the writer's posts) with an interleaved
@@ -2205,6 +2255,15 @@ def _attach_tail_split(descriptor, readers, writer, core_ranges, blk, geom, out,
         ("TAIL_O_TILE_BYTES", str(geom.o_tile_bytes)),
         ("TAIL_O_PAGE_BYTES", str(out.buffer_aligned_page_size())),
     ]
+    if all_blocks and not dram_split_stream(out, all_blocks):
+        # The post ring (Perf 1, kernels TAIL_RING): one slot per output-CB batch (DEPTH_OUT), so the writer posts and
+        # writes batch after batch and retires the oldest only when it must. Measured (device us, medians of 3): W pass
+        # 11.30 -> 10.40, L1-output H pass / bf16 W pass / 19-channel H pass flat. Carve-out (measured regression): a
+        # split streaming into DRAM keeps the one-batch lockstep (flagged H pass 49.1 -> 51.4).
+        descriptor.cbs = list(descriptor.cbs) + [_cb(CB_SPLIT_RING, ttnn.bfloat16, 16, DEPTH_OUT, core_ranges)]
+        ring = [("TAIL_RING", str(DEPTH_OUT)), ("TAIL_RING_CB", str(CB_SPLIT_RING))]
+        rd += ring
+        writer.defines = list(writer.defines) + ring
     for r in readers:
         r.defines = list(r.defines) + rd
     writer.defines = list(writer.defines) + common

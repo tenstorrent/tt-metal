@@ -3,6 +3,20 @@
 
 // g1_matmul reader (NCRISC / NoC0) — block operation `load_kblocks` of regime R1.
 //
+// B pair half-exchange (GM_B_PAIR, Perf 1 of this run; perf_experiments/b_mcast_batch_group): on a plain R1 / R1d walk
+// with grid_m > 1 the two cores of a pair (logical rows i, i ^ 1 of one (batch, column) region: the same B delivery
+// sequence) each read HALF of every B delivery's K rows from B's interleaved pages into their own slot and
+// unicast-write that half into the peer's slot (same L1 address: identical CBs and walks keep the weight CB pointers in
+// lockstep). Handshake per round, local semaphores only: READY (peer's slot for this round is reserved; atomic inc) and
+// LANDED (peer's half has landed in my slot; a 4-byte write of the peer's SRC cell, ordered after the flushed payload
+// on the same NoC / VC -- the chain pipe's publish pattern). Every wait serves the writer's whole-walk write-split
+// posts. Cores without a matching peer read the whole delivery (has_peer = 0). Measured (device us, medians of 3):
+// L1-output H pass 48.6 -> 33.1. Host carve-outs (measured regressions) keep per-core B reads: a whole-walk write split
+// streaming into DRAM (the flagged H pass, 49.1 -> 53.9) and a multi-K-block walk (deep-K bf8b 64x8192x256, 37.0
+// -> 40.8). RAW-NoC justification: dataflow_kernel_lib McastPipe / ChainPipe deliver ONE sender's payload per round; a
+// symmetric two-sender half exchange (both cores send and receive in the same round, into the CB slot) has no helper
+// face.
+//
 // For every block of this core's region (b-block, m-block, n-block; n fastest) and every K-block,
 // reads A[block_m x block_k] and B[block_k x block_n] from interleaved DRAM/L1 through
 // TensorAccessor, ONE barrier per K-block covering both operands, one reserve/push per operand.
@@ -227,6 +241,9 @@ namespace {
 // conv1 on 103 cores: ~17 us of B reads). 0 = every core reads its own B.
 #ifndef GM_R1_B_MCAST
 #define GM_R1_B_MCAST 0
+#endif
+#ifndef GM_B_PAIR
+#define GM_B_PAIR 0
 #endif
 
 // Valid extent of a block starting at `start` inside a region of `valid` tiles (0 when the block lies
@@ -580,15 +597,27 @@ void kernel_main() {
 #if TAIL_SPLIT_MODE != 0 && TAIL_SPLIT_ALL != 0
     // TAIL_SPLIT_ALL (Refinement 3): the reader's share of EVERY writer batch, each post carrying its region. The
     // writer holds one batch at a time (it pops only after `done`), so one mailbox serves the walk.
+#if TAIL_RING == 0
     const uint32_t tail_row = get_semaphore(TAIL_SEM_ROW);
     const uint32_t tail_col = get_semaphore(TAIL_SEM_COL);
     const uint32_t tail_dim = get_semaphore(TAIL_SEM_DIM);
+#else
+    const uint32_t ring_mb = get_write_ptr(TAIL_RING_CB);  // the writer's post ring (tail_split.hpp TAIL_RING)
+#endif
     const uint32_t t_posts = t_nb_b * t_nb_m * t_nb_n * block_batches * t_groups_per_batch;
     const uint32_t t_skew = tail_split::core_skew(t_b0, t_row0, t_col0, t_nb_m * block_m_tiles, t_nb_n * t_out_block_n);
     auto serve_posted = [&]() {
         MaybeDeviceZoneScope("rd_split_write");
+#if TAIL_RING == 0
         const tail_split::Region g = tail_split::read_region(tail_row, tail_col, tail_dim);
         const uint32_t l1_base = tail_split::read(tail_mbox);
+#else
+        invalidate_l1_cache();
+        volatile tt_l1_ptr tail_split::Slot* sl = tail_split::slot_at(ring_mb, tail_served % tail_split::ring);
+        const uint32_t dim = sl->dim;
+        const tail_split::Region g = {sl->trow, dim >> 16, sl->col, dim & 0xFFFFu};
+        const uint32_t l1_base = sl->l1;
+#endif
         for (uint32_t r = 0; r < g.rows; ++r) {
             out_rows::write_row(
                 t_out_acc,
@@ -630,6 +659,36 @@ void kernel_main() {
 
     const auto a_acc = TensorAccessor(a_args, a_addr, a_page_bytes);
     const auto b_acc = TensorAccessor(b_args, b_addr, b_page_bytes);
+
+    // GM_B_PAIR: [has_peer, peer_x, peer_y, half] at RT arg GM_B_PAIR_ARG.
+    constexpr bool b_pair = GM_B_PAIR != 0;
+#if GM_B_PAIR != 0
+    const bool pair_on = get_arg_val<uint32_t>(GM_B_PAIR_ARG) != 0;
+    const uint32_t pair_x = get_arg_val<uint32_t>(GM_B_PAIR_ARG + 1);
+    const uint32_t pair_y = get_arg_val<uint32_t>(GM_B_PAIR_ARG + 2);
+    const uint32_t pair_half = get_arg_val<uint32_t>(GM_B_PAIR_ARG + 3);
+    const uint32_t pair_ready = get_semaphore(GM_B_PAIR_READY);
+    const uint32_t pair_landed = get_semaphore(GM_B_PAIR_LANDED);
+    const uint32_t pair_src = get_semaphore(GM_B_PAIR_SRC);
+    const uint64_t peer_ready_noc = get_noc_addr(pair_x, pair_y, pair_ready);
+    const uint64_t peer_landed_noc = get_noc_addr(pair_x, pair_y, pair_landed);
+#else
+    constexpr bool pair_on = false;
+    [[maybe_unused]] constexpr uint32_t pair_x = 0, pair_y = 0, pair_half = 0, pair_ready = 0, pair_landed = 0,
+                                        pair_src = 0;
+    [[maybe_unused]] constexpr uint64_t peer_ready_noc = 0, peer_landed_noc = 0;
+#endif
+    [[maybe_unused]] uint32_t pair_round = 0;
+    // Wait for a local semaphore word to reach v, serving the writer's posts meanwhile (deadlock rule: every reader
+    // wait on another core's progress must serve, Refinement 3 / 12).
+    [[maybe_unused]] auto pair_wait = [&](uint32_t addr, uint32_t v) {
+#if TAIL_SPLIT_MODE != 0 && TAIL_SPLIT_ALL != 0
+        while (tail_split::read(addr) < v) {
+            try_serve();
+        }
+#endif
+        tail_split::wait_at_least(addr, v);
+    };
 
     Noc noc;
     [[maybe_unused]] auto act_pipe = make_line_pipe < a_sends, operand_mcast && !r1a_split && !a_rotate > (mc_act, noc);
@@ -1177,6 +1236,11 @@ void kernel_main() {
                                 }
                                 if (load_weight) {
                                     reserve_serving(cb_weight_tiles, weight_block_tiles);
+                                    if constexpr (b_pair) {
+                                        if (pair_on && batch_valid) {
+                                            noc_semaphore_inc(peer_ready_noc, 1);  // my slot of this round is free
+                                        }
+                                    }
                                 }
                             }
                             const uint32_t act_l1 = get_write_ptr(cb_act_tiles);
@@ -1253,12 +1317,46 @@ void kernel_main() {
                                         read_act(act_l1, a_row_base, k0, blk_rows, k_valid);
                                     }
                                     if (batch_valid && reads_weight && load_weight && !r1_b_mcast) {
-                                        read_weight(weight_l1, b_base, k0, k_valid, blk_cols);
+                                        if (pair_on) {
+                                            // my half of the delivery's K rows (half 0: the first ceil(kv / 2))
+                                            const uint32_t per = (k_valid + 1) / 2;
+                                            const uint32_t r0 = pair_half ? per : 0;
+                                            const uint32_t nr = pair_half ? k_valid - per : per;
+                                            if (nr != 0) {
+                                                read_weight(
+                                                    weight_l1 + r0 * block_n_tiles * b_tile_bytes,
+                                                    b_base,
+                                                    k0 + r0,
+                                                    nr,
+                                                    blk_cols);
+                                            }
+                                        } else {
+                                            read_weight(weight_l1, b_base, k0, k_valid, blk_cols);
+                                        }
                                     }
                                 }
                                 {
                                     MaybeDeviceZoneScope("rd_barrier");
                                     noc_async_read_barrier();  // one barrier per K-block, both operands
+                                }
+                                if constexpr (b_pair) {
+                                    if (pair_on && batch_valid && load_weight) {
+                                        MaybeDeviceZoneScope("rd_b_pair");
+                                        const uint32_t per = (k_valid + 1) / 2;
+                                        const uint32_t r0 = pair_half ? per : 0;
+                                        const uint32_t nr = pair_half ? k_valid - per : per;
+                                        constexpr uint32_t row_bytes = block_n_tiles * b_tile_bytes;
+                                        pair_wait(pair_ready, pair_round + 1);  // the peer's slot is reserved
+                                        if (nr != 0) {
+                                            const uint32_t l1 = weight_l1 + r0 * row_bytes;
+                                            noc_async_write(l1, get_noc_addr(pair_x, pair_y, l1), nr * row_bytes);
+                                        }
+                                        noc_async_writes_flushed();  // payload departed (and the last signal's source)
+                                        *tail_split::word(pair_src) = pair_round + 1;
+                                        noc_semaphore_set_remote(pair_src, peer_landed_noc);
+                                        pair_wait(pair_landed, pair_round + 1);  // the peer's half landed here
+                                        ++pair_round;
+                                    }
                                 }
                                 if constexpr (r1_b_distributed) {
                                     if (load_weight) {
@@ -1348,4 +1446,8 @@ void kernel_main() {
         noc_async_write_barrier();
     }
 #endif
+    if constexpr (b_pair) {
+        noc_async_write_barrier();
+        noc_async_atomic_barrier();
+    }
 }

@@ -9,6 +9,13 @@
 // One flush per `write_batch` row groups (the CB slot may be reused once the writes have left L1), one
 // barrier at the end.
 //
+// Post ring (TAIL_RING, Perf 1 of this run; tail_split.hpp): under the whole-walk write split (except a split streaming
+// into DRAM) the writer keeps up to DEPTH_OUT batches in flight with the reader and tags its own share of each batch
+// with that ring slot's write trid. RAW-NoC justification: the slot is freed when ITS writes have left L1
+// (ncrisc_noc_nonposted_write_with_transaction_id_sent) while a later batch's writes are still issuing; the dataflow
+// helpers expose trids for reads only (local_copy_helpers_dataflow set_read_trid / async_read_barrier_with_trid), and a
+// whole-RISC noc_async_writes_flushed would wait for the newer batch too. Measured W pass 11.30 -> 10.40 us.
+//
 // Regime R4 (`out_in_place` = 1): the output CB is backed on this core's own L1 output shard and the
 // compute packs straight into it, so the writer only retires the row groups (wait / pop, no NoC).
 //
@@ -340,11 +347,38 @@ void kernel_main() {
     const uint32_t tail_mbox = get_semaphore(TAIL_SEM_MBOX);
     const uint32_t tail_post = get_semaphore(TAIL_SEM_POST);
     const uint32_t tail_done = get_semaphore(TAIL_SEM_DONE);
-#if TAIL_SPLIT_ALL != 0
+#if TAIL_SPLIT_ALL != 0 && TAIL_RING == 0
     const uint32_t tail_row = get_semaphore(TAIL_SEM_ROW);
     const uint32_t tail_col = get_semaphore(TAIL_SEM_COL);
     const uint32_t tail_dim = get_semaphore(TAIL_SEM_DIM);
 #endif
+#endif
+#if TAIL_SPLIT_MODE != 0 && TAIL_SPLIT_ALL != 0 && TAIL_RING != 0
+    // The post ring (tail_split.hpp TAIL_RING): batches posted / written but not yet popped; the CB front is the
+    // oldest.
+    static_assert(tail_split::ring >= 1);
+    constexpr uint32_t ring_batch_bytes = batch_tiles * o_tile_bytes;
+    const uint32_t ring_mb = get_write_ptr(TAIL_RING_CB);
+    uint32_t ring_inflight = 0;
+    uint32_t ring_oldest = 0;              // core batch index of the oldest in-flight batch
+    uint32_t ring_q = 0;                   // core batch index of the next batch
+    uint32_t ring_rseq[tail_split::ring];  // per slot: the reader `done` value that frees it
+    auto ring_can_retire = [&]() {
+        const uint32_t i = ring_oldest % tail_split::ring;
+        return tail_split::read(tail_done) >= ring_rseq[i] &&
+               ncrisc_noc_nonposted_write_with_transaction_id_sent(noc_index, TAIL_RING_TRID0 + i);
+    };
+    auto ring_retire = [&]() {
+        const uint32_t i = ring_oldest % tail_split::ring;
+        {
+            MaybeDeviceZoneScope("wr_tail_wait_reader");
+            tail_split::wait_at_least(tail_done, ring_rseq[i]);  // the reader's share left L1
+        }
+        while (!ncrisc_noc_nonposted_write_with_transaction_id_sent(noc_index, TAIL_RING_TRID0 + i));
+        cb_pop_front(cb_output_tiles, batch_tiles);
+        --ring_inflight;
+        ++ring_oldest;
+    };
 #endif
 
 #if GM_R1A_A_WR != 0
@@ -553,6 +587,78 @@ void kernel_main() {
                     const bool tail = tail_split::active && !out_in_place &&
                                       (tail_split::all_blocks || (last_block && bi + 1 == block_batches));
                     for (uint32_t g = 0; g < num_row_groups; g += write_batch) {
+#if TAIL_SPLIT_MODE != 0 && TAIL_SPLIT_ALL != 0 && TAIL_RING != 0
+                        if (tail) {
+                            if (ring_inflight == tail_split::ring) {
+                                ring_retire();  // ring / CB slots full: the oldest goes first
+                            }
+                            {
+                                MaybeDeviceZoneScope("wr_wait_out");
+                                while (
+                                    !cb_pages_available_at_front(cb_output_tiles, (ring_inflight + 1) * batch_tiles)) {
+                                    if (ring_inflight != 0 && ring_can_retire()) {
+                                        ring_retire();
+                                    }
+                                }
+                            }
+                            const uint32_t i = ring_q % tail_split::ring;
+                            uint32_t l1_base = get_read_ptr(cb_output_tiles) + ring_inflight * ring_batch_bytes;
+                            if (l1_base >= get_local_cb_interface(cb_output_tiles).fifo_limit) {
+                                l1_base -= get_local_cb_interface(cb_output_tiles).fifo_size;
+                            }
+                            const uint32_t g_row = g * sb_h;
+                            const uint32_t left = blk_rows > g_row ? blk_rows - g_row : 0;
+                            const uint32_t rows = batch_valid ? (left < batch_rows ? left : batch_rows) : 0;
+                            const uint32_t trow0 = batch * tensor_m_tiles + row0 + blk_r0 + g_row;
+                            {
+                                volatile tt_l1_ptr tail_split::Slot* sl =
+                                    tail_split::slot_at(ring_mb, tail_seq % tail_split::ring);
+                                sl->l1 = l1_base;
+                                sl->trow = trow0;
+                                sl->col = blk_col;
+                                sl->dim = (rows << 16) | blk_cols;
+                                ++tail_seq;
+                                *tail_split::word(tail_post) = tail_seq;  // the seq word last: the reader polls it
+                                ring_rseq[i] = tail_seq;
+                            }
+#ifndef GM_ABLATE_WR  // perf tooling (host ABLATE_DEFINES): the writer's own share is stubbed
+                            {
+                                MaybeDeviceZoneScope("wr_write");
+                                for (uint32_t r = 0; r < rows; ++r) {
+                                    const uint32_t trow = trow0 + r;
+                                    const uint32_t page0 = trow * out_n_tiles + blk_col;
+                                    uint32_t l1 = l1_base + r * out_block_n_tiles * o_tile_bytes;
+#if GM_OUT_L1_WALK != 0
+                                    gm_l1::PageWalk w(
+                                        page0, out_acc.bank_base_address, out_acc.get_aligned_page_size());
+#endif
+                                    for (uint32_t n = 0; n < blk_cols; ++n) {
+                                        const uint32_t page = page0 + n * GM_OUT_STRIDE;
+                                        if (!tail_split::reader_owns_page(page, split_skew)) {
+#if GM_OUT_L1_WALK != 0
+                                            noc_async_write_one_packet_with_trid(
+                                                l1, w.noc_addr(), o_tile_bytes, TAIL_RING_TRID0 + i);
+#else
+                                            noc_async_write_one_packet_with_trid(
+                                                l1, out_acc.get_noc_addr(page), o_tile_bytes, TAIL_RING_TRID0 + i);
+#endif
+                                        }
+#if GM_OUT_L1_WALK != 0
+                                        w.next();
+#endif
+                                        l1 += o_tile_bytes;
+                                    }
+                                }
+                            }
+#endif
+                            ++ring_inflight;
+                            ++ring_q;
+                            while (ring_inflight != 0 && ring_can_retire()) {
+                                ring_retire();  // opportunistic: already served and left L1
+                            }
+                            continue;
+                        }
+#endif
                         {
                             MaybeDeviceZoneScope("wr_wait_out");
                             cb_wait_front(cb_output_tiles, batch_tiles);
@@ -560,7 +666,7 @@ void kernel_main() {
 #if TAIL_SPLIT_MODE != 0
                         if (tail) {
                             ++tail_seq;
-#if TAIL_SPLIT_ALL != 0
+#if TAIL_SPLIT_ALL != 0 && TAIL_RING == 0
                             {
                                 const uint32_t g_row = g * sb_h;
                                 const uint32_t left = blk_rows > g_row ? blk_rows - g_row : 0;
@@ -623,6 +729,12 @@ void kernel_main() {
             }
         }
     }
+#if TAIL_SPLIT_MODE != 0 && TAIL_SPLIT_ALL != 0 && TAIL_RING != 0
+    while (ring_inflight != 0) {
+        ring_retire();
+    }
+    NOC_CMD_BUF_WRITE_REG(noc_index, write_cmd_buf, NOC_PACKET_TAG, 0);  // clear the trid tag the ring left
+#endif
     MaybeDeviceZoneScope("wr_final_barrier");
     noc_async_write_barrier();
 }
