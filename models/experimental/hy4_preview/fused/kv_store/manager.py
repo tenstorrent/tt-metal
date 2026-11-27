@@ -147,6 +147,13 @@ class KvStore:
         self.on_evict = on_evict
         self.stats = Stats()
 
+    def set_grid(self, grid: int) -> None:
+        """The restart grid from now on. Only on an empty store: a stored conversation's restart was planned on the
+        grid it was stored under (the decode-written last row, ``begin``)."""
+        assert grid >= 32 and grid % 32 == 0 and PERIOD % grid == 0, f"a restart grid of {grid} positions"
+        assert not any(c.frames for c in self.conversations.values()), "the restart grid changes on a cleared store"
+        self.grid = int(grid)
+
     @classmethod
     def for_budget(cls, tokens: float, **kw) -> "KvStore":
         """A pool of at most ``tokens`` tokens."""

@@ -52,6 +52,15 @@ class BoardEngine:
         self.block_rows, self.accepted = {}, {}  # blocks by their rows; by (drafts, drafts accepted)
         self._cost = None
 
+    def set_grid(self, grid: int) -> None:
+        """A prefill pass may start at a multiple of ``grid`` from now on: PrefillDecodeModel.prefill_grid (the
+        stack's ONE trace takes a chunk from any 32-row tile; the grid is the host's rule) and this engine's. On the
+        thread that owns the device (the scheduler calls it there, on a cleared store)."""
+        grid = int(grid)
+        assert grid >= 32 and grid % 32 == 0 and self.chunk % grid == 0, f"prefill_grid {grid}"
+        self.model.prefill_grid = grid
+        self.grid = grid
+
     @classmethod
     def open(cls, **kwargs) -> "BoardEngine":
         """Open the mesh and build the model (PrefillDecodeModel.open's arguments; pool_frames defaults to "auto")."""

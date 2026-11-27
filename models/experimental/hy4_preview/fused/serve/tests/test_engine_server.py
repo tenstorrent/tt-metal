@@ -16,6 +16,7 @@ import socket
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 
 import pytest
@@ -87,6 +88,22 @@ def test_board_path_with_a_stand_in(tmp_path):
         with urllib.request.urlopen(f"{base}/stats", timeout=5) as r:
             stats = json.load(r)
         assert stats["kv_capacity_tokens"] == 6 * 8192 and stats["done"] == 2
+        # POST /admin/model?prefill_grid=: asked, in force once the store is cleared; a bad grid is refused
+        assert stats["prefill_grid"] == 4096
+        with urllib.request.urlopen(urllib.request.Request(f"{base}/admin/model?prefill_grid=512", b""), timeout=5) as r:
+            assert json.load(r)["prefill_grid_asked"] == 512
+        for _ in range(100):
+            with urllib.request.urlopen(f"{base}/stats", timeout=5) as r:
+                stats = json.load(r)
+            if stats["prefill_grid"] == 512:
+                break
+            time.sleep(0.05)
+        assert stats["prefill_grid"] == 512 and stats["kv_conversations"] == 0 and stats["store_clears"] == 1, stats
+        try:
+            urllib.request.urlopen(urllib.request.Request(f"{base}/admin/model?prefill_grid=1000", b""), timeout=5)
+            raise AssertionError("a grid of 1000 was taken")
+        except urllib.error.HTTPError as error:
+            assert error.code == 400
         proc.send_signal(signal.SIGTERM)
         out, _ = proc.communicate(timeout=60)
     finally:

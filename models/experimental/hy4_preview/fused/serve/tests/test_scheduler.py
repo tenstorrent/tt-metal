@@ -205,6 +205,48 @@ def test_restart_on_a_finer_grid():
     assert sched.fatal is None
 
 
+def test_grid_set_while_serving():
+    """Scheduler.set_grid (POST /admin/model?prefill_grid=): the store is cleared when nothing is served and the
+    grid changes with the clear; before it the period, after it the new grid; a grid that is not a divisor of the
+    chunk on the 32-row tile is refused and changes nothing."""
+    import time as _time
+
+    cfg, eng, sched, client = make(kv_tokens=40 * FRAME)
+    assert sched.grid == sched.store.grid == eng.grid == CHUNK and sched.stats()["prefill_grid"] == CHUNK
+    rng = np.random.default_rng(3)
+    turns = lambda c: np.concatenate([c, rng.integers(0, 120000, 700).astype(np.int32)])
+    a = rng.integers(0, 120000, 12200).astype(np.int32)
+    r1 = client.send(a, 2)
+    client.wait(r1)
+    r2 = client.send(turns(a), 2)
+    client.wait(r2)
+    assert r2.kind == "continue" and r2.restart == 12200 // CHUNK * CHUNK and r2.passes == 2
+    with pytest.raises(ValueError):
+        sched.set_grid(1000)
+    assert sched.grid == CHUNK and sched.stats().get("store_clears", 0) == 0
+    sched.set_grid(512)
+    deadline = _time.time() + 10
+    while sched.grid != 512 and _time.time() < deadline:
+        _time.sleep(0.01)
+    assert sched.grid == sched.store.grid == eng.grid == 512 and sched.stats()["prefill_grid"] == 512
+    assert sched.stats()["store_clears"] == 1 and not sched.store.conversations
+    r3 = client.send(a, 2)  # (the store was cleared: a new conversation, from 0)
+    client.wait(r3)
+    assert r3.kind == "new" and r3.restart == 0
+    r4 = client.send(turns(a), 2)
+    client.wait(r4)
+    assert r4.kind == "continue" and r4.restart == (12200 - 1) // 512 * 512 and r4.passes == 1
+    assert ("prefill", r4.restart, r4.n) in eng.ops
+    sched.set_grid(CHUNK)  # (and back)
+    deadline = _time.time() + 10
+    while sched.grid != CHUNK and _time.time() < deadline:
+        _time.sleep(0.01)
+    assert sched.grid == sched.store.grid == eng.grid == CHUNK and sched.stats()["store_clears"] == 2
+    sched.store.check()
+    sched.stop()
+    assert sched.fatal is None
+
+
 def test_decode_contract_and_rows():
     cfg, eng, sched, client = make(start=False, rows=4, kv_tokens=64 * FRAME)
     seen = []
