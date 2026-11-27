@@ -1,17 +1,18 @@
 #!/bin/bash
-# t769: once the exabox login tunnel answers, fetch runs X and Y, write the speed read-out, link the saved 10 s
+# t769: once the project's shared exabox connection (harness/bin/fasth3-exabox-conn) is up, fetch runs X and Y, write the speed read-out, link the saved 10 s
 # clips, run the frame check and score the clips in ONE VBench process (scoring cap on blx04, user msg 1108).
-# CPU and network only: it opens no device and submits no job. Every ssh and rsync runs under `timeout`.
+# CPU and network only: it opens no device and submits no job. Every exabox call goes over the shared connection
+# under `timeout`; none opens a connection of its own.
 # Safe to rerun: a fetch only adds files, links are redone, scored clips are skipped.
 # Launch (from data/t769, so each scored clip counts as a result):
-#   ttp detach --resumable --results 'vb/*.log' --idle-ok "waits for the exabox tunnel, then one scoring process" --step none after769 -- bash <this>
+#   ttp detach --resumable --results 'vb/*.log' --idle-ok "waits for the exabox connection, then one scoring process" --step none after769 -- bash <this>
 # Dry run on copies (no ssh, no scoring): T769_R=<dir> T769_E=<dir with <run>/out> T769_DRY=1.
 # Results: $O/rows.txt (one line per finished step: the wake probe counts them), $O/readout.md (speed),
 #          $O/have.txt (what each run holds), $Q/cmp/table.txt (frame check), $O/vbench.txt (VBench).
 set -o pipefail
 P=/home/smarton/fasth3/tt-metal; T=$P/tt-project/t769; R=${T769_R:-/home/smarton/fasth3/data/t769}; E=${T769_E:-/home/smarton/fasth3/data/exabox}
 X=${T769_X:-t769-x-1127T094159}; Y=${T769_Y:-t769-y-1127T095608}
-O=$R/readout; Q=$R/q; S=$P/tt-project/exabox/submit.sh
+O=$R/readout; Q=$R/q; C=$P/tt-project/harness/bin/fasth3-exabox-conn; F=/data/smarton/fasth3/runs
 mkdir -p $O $Q $R/vb $R/tmp
 say() { echo "[after769 $(TZ=America/Los_Angeles date '+%m-%d %H:%M %Z')] $*"; }
 row() { # a finished step: one line in rows.txt and a progress report (obligation o93)
@@ -19,24 +20,25 @@ row() { # a finished step: one line in rows.txt and a progress report (obligatio
   case $* in *FAILED*) k=failure;; *) k=result;; esac
   [ "${T769_DRY:-0}" = 1 ] || ttp progress report $k "t769 after769: $*" > /dev/null 2>&1 || true
 }
-up() { timeout 15 ssh -o BatchMode=yes -o ConnectTimeout=8 exabox-login true 2> /dev/null; }
+up() { local n=0; until $C up; do n=$((n + 1)); [ $n -lt 2160 ] || return 1; sleep 60; done; } # one local check a minute, up to 36 h
 
 if [ "${T769_DRY:-0}" != 1 ]; then
-# 1. the tunnel (kept by the user's Mac): up to 36 h, one quick probe every 5 minutes
-n=0; until up; do n=$((n + 1)); [ $n -lt 432 ] || { row "FAILED: the exabox tunnel did not answer in 36 h, nothing fetched"; exit 75; }; sleep 300; done
-say "tunnel answers"
+# 1. the shared connection (only the project's keeper opens it)
+up || { row "FAILED: the shared exabox connection did not come up in 36 h, nothing fetched"; exit 75; }
+say "shared connection is up"
 
 # 2. fetch. Y may still run: wait for its end up to 40 minutes, then take what it has.
-fetch() { # fetch <run>: up to 4 tries, each at most 15 minutes (rsync keeps what it copied)
-  local i; for i in 1 2 3 4; do
-    timeout 900 $S fetch $1 > $O/fetch-$1.log 2>&1 && return 0
+fetch() { # fetch <run>: up to 4 tries, each at most 15 minutes once it has the exabox lock (rsync keeps what it copied)
+  local i; mkdir -p $E/$1; for i in 1 2 3 4; do
+    up && timeout 2700 ttp lock exabox -- timeout 900 rsync -a --max-size=300m --exclude '*.bundle' --exclude home --exclude tmp \
+      -e "ssh $($C opts)" exabox-login:$F/$1/ $E/$1/ > $O/fetch-$1.log 2>&1 && return 0
     say "fetch $1 try $i failed: $(tail -1 $O/fetch-$1.log | cut -c1-200)"; sleep 120
   done; return 1
 }
 fetch $X || { row "FAILED: fetch of $X failed 4 times: $(tail -1 $O/fetch-$X.log | cut -c1-160)"; exit 1; }
 for i in 1 2 3 4 5 6 7 8; do
-  timeout 60 $S status $Y > $O/status-$Y.log 2>&1; rc=$?
-  [ $rc = 0 ] && break; say "run Y: status rc=$rc (1 = running), try $i"; sleep 300
+  timeout 60 $C ssh "cd $F/$Y && { [ -f run.rc ] || ! kill -0 \$(cat driver.pid 2> /dev/null) 2> /dev/null; }" > $O/status-$Y.log 2>&1; rc=$?
+  [ $rc = 0 ] && break; say "run Y: status rc=$rc (1 = running, 255 = connection down), try $i"; sleep 300
 done
 fetch $Y || say "fetch of $Y failed: the read-out uses X alone"
 fi
