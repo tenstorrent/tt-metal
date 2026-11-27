@@ -75,9 +75,31 @@ Sol against dense by about 3 ms per layer.
 
 ## Results, 6 s (158 frames)
 
-Not in at the 21:15 PST hand-off: chain764 was still on before-158 (its submit waited behind #767's job 687).
-Rows go here from /home/smarton/fasth3/data/t764/out_{before,after}_f158/ (run.log "denoise breakdown" lines, mp4/diag.json)
-once chain764.results lists before-158 and after-158.
+Same setup as the 10 s rows (10Eros-Max, 1344x768, 9 steps = 8 forwards, seed 0, LoFi in both arms, Sol at tau 1.0).
+Read with `python3 tt-project/t777/analyze.py rows` (task #777 continues #764).
+
+| tree | arm | ms/step (2 gens) | gen wall s | eager ms per attention call |
+|---|---|---|---|---|
+| before (ltx-rt 1f6fc2948dfa + hookup), job 688 | dense LoFi | 1042, 1049 | 9.66, 9.70 | 12.19 |
+| before, job 688 | Sol | 908, 910 | 8.50, 8.53 | sparse 10.42 (p10 10.0, p90 10.7) + pre-pass 1.48 |
+| after, AFTER158_JOB | dense LoFi | AFTER158_DENSE | | |
+| after, AFTER158_JOB | Sol | AFTER158_SOL | | |
+
+- Before: Sol is 1.15x per step (1046 -> 909 ms) and 1.14x e2e (9.68 -> 8.52 s). At 6 s the old tree already gains,
+  unlike 10 s (1.06x): the op is shorter (12.2 ms dense), so the overloaded core costs less in absolute terms.
+- Mask at tau 1.0, 6 s (10 dumps): density 0.216-0.248, 96 blocks per shard, 9 sink blocks, per-core max/mean 3.06-3.47,
+  per-SP-device max/mean 1.24-1.30, row 0 is 0.970 dense.
+
+## Pre-pass calls over 3 ms (`analyze.py prepass`)
+
+- 50 of the 51-65 calls over 3 ms are the first Sol forward of the cold eager gen: each layer's first call builds and
+  uploads its constants (SolPrepass.prepare: pooling matrix, band, sink row, forced blocks), 6-16 ms per layer, and the
+  very first call also compiles the pre-pass kernels (92 ms on a warm JIT cache, 2.3-3.6 s cold). This is a one-time
+  cost per pipeline and length; the timed gens run after it, so it is not in the ms/step rows.
+- Forwards 1-7: 0-5 calls over 3 ms per forward (3-10 ms, one of 23 ms), on no fixed layer: host jitter in the eager
+  path, not a pattern. Steady median 1.2-1.6 ms per call, 57-95 ms per forward.
+- That bounds the pre-pass at 4-6% of a 10 s Sol step (1414 ms) and 6-9% of a 6 s step (909 ms). The eager number
+  includes host dispatch of the pool, two all-gathers and the route program; the traced share is not split out here.
 
 ## Hand-off state
 
