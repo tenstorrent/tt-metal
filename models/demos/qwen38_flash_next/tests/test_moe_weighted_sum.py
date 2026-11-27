@@ -51,46 +51,56 @@ def test_more_tokens_than_a_tile_row_are_refused(expect_error):
 
 @pytest.mark.parametrize("n, padded", [(4, True), (T, False)])
 def test_the_sum_pads_each_slot_to_a_tile_row(monkeypatch, n, padded):
-    """flat_slot_rows: below one tile row of tokens, one tilize_with_val_padding (zeros) to [K, 1, T, H] and a
-    tile-aligned reshape (a view, not freed apart from the matrix) to [1, 1, K * T, H]; no row-major pad first."""
+    """flat_slot_rows: below one tile row of tokens, a row-major pad of each slot to [K, 1, T, H] (zeros), a reshape to
+    [1, 1, K * T, H] and a tilize. The fake reshape checks the logical volume as ttnn does (TT_FATAL new_volume ==
+    old_volume): tilize_with_val_padding + a reshape of its tiles failed there on the Galaxy (2026-11-27), its
+    output keeps the logical shape [K, 1, N, H]."""
     log = []
 
     class Fake:
-        def __init__(self, name, shape, address):
-            self.name, self.shape, self._address = name, shape, address
+        def __init__(self, name, shape):
+            self.name, self.shape = name, shape
 
-        def buffer_address(self):
-            return self._address
+    def volume(shape):
+        out = 1
+        for d in shape:
+            out *= d
+        return out
+
+    def reshape(x, shape):
+        assert volume(x.shape) == volume(shape), f"reshape {x.shape} -> {shape}: new_volume == old_volume"
+        log.append(("reshape", x.name, shape))
+        return Fake(f"{x.name}_view", shape)
+
+    def pad(x, padding, value, memory_config=None):
+        log.append(("pad", x.name, tuple(map(tuple, padding)), value))
+        return Fake("padded", tuple(d + lo + hi for d, (lo, hi) in zip(x.shape, padding)))
 
     tt = moe_module.ttnn
+    monkeypatch.setattr(tt, "pad", pad)
+    monkeypatch.setattr(tt, "reshape", reshape)
     monkeypatch.setattr(
-        tt,
-        "tilize_with_val_padding",
-        lambda x, shape, value, memory_config=None: log.append(("tilize_padded", x.name, tuple(shape), value))
-        or Fake("tiled", tuple(shape), 7),
-    )
-    monkeypatch.setattr(
-        tt, "reshape", lambda x, shape: log.append(("reshape", x.name, shape)) or Fake("flat", shape, x._address)
-    )
-    monkeypatch.setattr(
-        tt,
-        "to_layout",
-        lambda x, layout, memory_config=None: log.append(("tilize", x.name)) or Fake("flat", x.shape, 9),
+        tt, "to_layout", lambda x, layout, memory_config=None: log.append(("tilize", x.name)) or Fake("flat", x.shape)
     )
     monkeypatch.setattr(
         tt,
         "matmul",
-        lambda a, b, **kw: log.append(("matmul", a.name, b.name)) or Fake(f"{a.name}@{b.name}", None, 0),
+        lambda a, b, **kw: log.append(("matmul", a.name, b.name)) or Fake(f"{a.name}@{b.name}", None),
     )
-    monkeypatch.setattr(tt, "mul", lambda a, b, **kw: log.append(("mul", a.name, b.name)) or Fake("selector", None, 0))
+    monkeypatch.setattr(tt, "mul", lambda a, b, **kw: log.append(("mul", a.name, b.name)) or Fake("selector", None))
     monkeypatch.setattr(tt, "deallocate", lambda x: log.append(("free", x.name)))
-    combined = Fake("combined", (K, 1, n, H), 3)
-    out = weighted_sum_over_k(combined, Fake("weights", None, 0), Fake("expand", None, 0), Fake("mask", None, 0), "L1")
+    combined = Fake("combined", (K, 1, n, H))
+    out = weighted_sum_over_k(combined, Fake("weights", None), Fake("expand", None), Fake("mask", None), "L1")
     assert out.name == "selector@flat"
     flat = (
-        [("tilize_padded", "combined", (K, 1, T, H), 0.0), ("reshape", "tiled", (1, 1, K * T, H))]
+        [
+            ("pad", "combined", ((0, 0), (0, 0), (0, T - n), (0, 0)), 0.0),
+            ("reshape", "padded", (1, 1, K * T, H)),
+            ("tilize", "padded_view"),
+            ("free", "padded"),
+        ]
         if padded
-        else [("reshape", "combined", (1, 1, K * T, H)), ("tilize", "flat")]
+        else [("reshape", "combined", (1, 1, K * T, H)), ("tilize", "combined_view")]
     )
     assert log == flat + [
         ("matmul", "weights", "expand"),
@@ -98,5 +108,5 @@ def test_the_sum_pads_each_slot_to_a_tile_row(monkeypatch, n, padded):
         ("free", "weights@expand"),
         ("matmul", "selector", "flat"),
         ("free", "selector"),
-        ("free", "flat"),  # the view of the tiled slots: frees their buffer
+        ("free", "flat"),
     ]
