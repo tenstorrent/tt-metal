@@ -59,6 +59,7 @@ CB_ACT_SHARD = 5  # R2 / R3: A's own L1 shard (zero-copy), reader (push only) ->
 # the injector reads its next turn there, then multicasts it into the line's ring slot.
 CB_ACT_STAGE = 6  # A row line, writer
 CB_WEIGHT_STAGE = 7  # B column line, reader
+CB_ACT_TRANSPOSED = 8  # transpose_a: one K-block of A transposed tile by tile, compute -> compute (Refinement 4)
 CB_OUTPUT_TILES = 16  # output row groups, compute -> writer
 CB_OUTPUT_SHARD = 17  # R2 / R3 / R4 in place: the output's own L1 shard (zero-copy), compute -> writer (wait/pop)
 CB_PARTIALS = 24  # K-accumulator (packer L1 acc), compute -> compute; num_k_blocks > 1 only
@@ -239,6 +240,9 @@ GRID_W_SLACK = 0.25
 SPLIT_COST_MODEL = True
 FPU_CYCLES_PER_TILE_K = 17.5  # per fidelity phase (LoFi 1, HiFi2 2, HiFi3 3, HiFi4 4); measured 16.6-18.0 LoFi
 UNPACK_CYCLES_PER_TILE = 12  # one operand tile unpack per K step: a 1 x w subblock costs (1 + w) / w of it
+# transpose_a (Refinement 4): unpack-with-transpose + datacopy + pack of one A tile (estimate; prices the phase in
+# split_cost so a transposed A prefers splits with fewer N-blocks).
+TRANSPOSE_TILE_CYCLES = 64
 # Operand-aware unpack cost (Refinement 16, SUBBLOCK_UNPACK_AWARE). Per K step an sb_h x sb_w subblock unpacks sb_h A
 # tiles (SrcB, each reused across the sb_w columns) and sb_w B tiles (SrcA, reused across the sb_h rows) on the two
 # unpackers, so an output tile costs max(FPU, unpack(A) / sb_w, unpack(B) / sb_h), unpack(t) = bytes /
@@ -530,6 +534,15 @@ class Geometry:
     # of a bank are contiguous: the bank-local stream can read bank runs), else 0.
     b_banks: int = 0
     bank_home: tuple = ()  # per DRAM bank: its optimal NoC0 reader (x, y) (bank-local placement)
+    # Refinement 4 operand addressing (kernels/g1_matmul_operand.hpp): the stored layouts behind the logical tiles.
+    a_transposed: bool = False  # A stored (..., K, M): the reader's transposed page map + compute's transpose phase
+    b_transposed: bool = False  # B stored (..., N, K): transposed page map + matmul_block<transpose=true>
+    shared_a: bool = False  # batched_shared_a: A's batch stride is 0 (one A for every batch of B)
+    img_m_tiles: int = 1  # A tile rows per image (the transposed A map's stride)
+    k_tail: int = TILE  # valid K lanes of the last K tile (TILE = aligned: no mask)
+    # cb_act_transposed's tile bytes (the ledger's TA term; 0 when A is not transposed): A's tile for 16 / 32-bit A,
+    # Float16_b for a block-float A (a transposed re-pack to bfp would regroup the shared exponents).
+    t_tile_bytes: int = 0
 
 
 @dataclass(frozen=True)
@@ -589,18 +602,30 @@ _FIDELITY_PHASES = {
 }
 
 
-def _geometry(a, b, out, fp32_dest_acc_en, math_fidelity=None):
-    a_shape = list(a.shape)
-    b_shape = list(b.shape)
-    lead = a_shape[:-2]
+def _transposed_dtype(a):
+    """cb_act_transposed's format: A's for 16 / 32-bit A, Float16_b for a block-float A (exact)."""
+    return ttnn.bfloat16 if a.dtype in (ttnn.bfloat8_b, ttnn.bfloat4_b) else a.dtype
+
+
+def _logical(t, transposed):
+    s = list(t.shape)
+    return s[:-2] + [s[-1], s[-2]] if transposed else s
+
+
+def _geometry(a, b, out, fp32_dest_acc_en, math_fidelity=None, transpose_a=False, transpose_b=False):
+    """Tile geometry of the LOGICAL operands (after the transposes). The batch extent comes from the output's
+    leading dims (the batch-rule table): a shared A's leading dims are all 1."""
+    a_shape = _logical(a, transpose_a)
+    b_shape = _logical(b, transpose_b)
     img_m_tiles = _cdiv(a_shape[-2], TILE)
     tensor_k_tiles = _cdiv(a_shape[-1], TILE)
     tensor_n_tiles = _cdiv(b_shape[-1], TILE)
     out_n_tiles = _cdiv(list(out.shape)[-1], TILE)
     lead_prod = 1
-    for d in lead:
+    for d in list(out.shape)[:-2]:
         lead_prod *= d
     batched = any(d > 1 for d in b_shape[:-2])
+    shared_a = batched and all(d == 1 for d in a_shape[:-2])
     if batched:
         tensor_batches = lead_prod
         tensor_m_tiles = img_m_tiles
@@ -629,9 +654,44 @@ def _geometry(a, b, out, fp32_dest_acc_en, math_fidelity=None):
         b_in_l1=b.memory_config().buffer_type == ttnn.BufferType.L1,
         out_in_l1=out.memory_config().buffer_type == ttnn.BufferType.L1,
         fidelity_phases=_FIDELITY_PHASES.get(math_fidelity, 4),
-        b_banks=_bank_run_banks(b),
-        bank_home=_bank_homes(b),
+        # A transposed B's K rows are not contiguous bank runs (no R1b-bank).
+        b_banks=0 if transpose_b else _bank_run_banks(b),
+        bank_home=() if transpose_b else _bank_homes(b),
+        a_transposed=bool(transpose_a),
+        b_transposed=bool(transpose_b),
+        shared_a=shared_a,
+        img_m_tiles=img_m_tiles,
+        k_tail=a_shape[-1] - TILE * (tensor_k_tiles - 1),
+        t_tile_bytes=ttnn.tile_size(_transposed_dtype(a)) if transpose_a else 0,
     )
+
+
+_B_MASK_FMT = {ttnn.bfloat16: 0, ttnn.float32: 1, ttnn.bfloat8_b: 2, ttnn.bfloat4_b: 3}
+
+
+def operand_defines(geom: Geometry, b):
+    """The page-map / K-tail-mask defines of kernels/g1_matmul_operand.hpp (every kernel of every regime gets
+    them; all at their defaults the kernels are the Phase 0 ones byte-for-byte)."""
+    defs = []
+    if geom.a_transposed:
+        defs += [("GM_A_T", "1"), ("GM_A_IMG_M", str(geom.img_m_tiles)), ("GM_CB_ACT_T", str(CB_ACT_TRANSPOSED))]
+    if geom.shared_a:
+        defs.append(("GM_A_SHARED", "1"))
+    if geom.b_transposed:
+        defs.append(("GM_B_T", "1"))
+    if geom.k_tail != TILE:
+        defs += [("GM_K_TAIL", str(geom.k_tail)), ("GM_B_FMT", str(_B_MASK_FMT[b.dtype]))]
+    return defs
+
+
+def _attach_defines(descriptor, defs):
+    if not defs:
+        return descriptor
+    kernels = list(descriptor.kernels)
+    for k in kernels:
+        k.defines = list(k.defines) + list(defs)
+    descriptor.kernels = kernels
+    return descriptor
 
 
 def _bank_homes(t):
@@ -836,6 +896,7 @@ def uses_act_stream(geom: Geometry, grid: GridChoice, blk: "Blocking"):
     out_bytes = geom.tensor_m_tiles * geom.out_n_tiles * geom.o_tile_bytes
     return (
         ACT_STREAM_MCAST
+        and not geom.a_transposed  # the writer's A stream reads the plain A map
         and b_bytes >= out_bytes
         and geom.tensor_batches == 1
         and grid.grid_b == 1
@@ -927,6 +988,7 @@ def _r1a_split_shape(geom: Geometry, grid: GridChoice, blk: "Blocking"):
     if not (
         R1A_SPLIT_LINES
         and mode == 1
+        and not geom.a_transposed  # the writer's A row line reads the plain A map
         and blk.block_batches == 1
         and geom.tensor_batches == 1
         and not (blk.weight_resident or blk.act_resident)
@@ -1037,6 +1099,10 @@ def split_cost(geom: Geometry, grid: GridChoice, blk: "Blocking"):
 def split_cost_terms(geom: Geometry, grid: GridChoice, blk: "Blocking"):
     """(K-walk, DRAM stream, busiest core's reads, busiest core's writes) in cycles."""
     walk = padded_work(grid, blk) * geom.tensor_k_tiles * tile_k_cycles(geom, blk.sb_h, blk.sb_w)
+    if geom.a_transposed:
+        # transpose_a: the transpose phase copies every A tile of every K-block (per N-block) through DEST.
+        nb_n = _cdiv(grid.core_n_tiles, blk.block_n_tiles)
+        walk += grid.core_batches * grid.core_m_tiles * geom.tensor_k_tiles * nb_n * TRANSPOSE_TILE_CYCLES
     out_bytes = geom.tensor_batches * geom.tensor_m_tiles * geom.out_n_tiles * geom.o_tile_bytes
     if geom.out_in_l1:
         out_bytes *= L1_READ_COST  # Refinement 19: an L1 output's writes only load the NoC (as L1 operand reads)
@@ -1183,6 +1249,7 @@ def _footprint(geom, bm, bn, bk, partials, out_in_place=False, depth_weight=None
         + depth_weight * bk * bn * geom.b_tile_bytes
         + (bm * bn * geom.p_tile_bytes if partials else 0)
         + (0 if out_in_place else DEPTH_OUT * sb_h * bn * geom.o_tile_bytes)
+        + bm * bk * geom.t_tile_bytes  # TA: cb_act_transposed, one K-block (transpose_a only; 0 otherwise)
     )
 
 
@@ -1190,7 +1257,7 @@ def _block_k_max(geom, bm, bn, budget, depths=None):
     """Largest block_k with F(bm, bn, block_k, partials=True) <= budget (F is affine in block_k)."""
     da, dw = depths or (DEPTH_ACT, DEPTH_WEIGHT)
     fixed = _footprint(geom, bm, bn, 0, partials=True)
-    per_k = da * bm * geom.a_tile_bytes + dw * bn * geom.b_tile_bytes
+    per_k = da * bm * geom.a_tile_bytes + dw * bn * geom.b_tile_bytes + bm * geom.t_tile_bytes
     if budget < fixed:
         return 0
     return (budget - fixed) // per_k
@@ -1223,6 +1290,8 @@ def _resident_split(geom: Geometry, grid: GridChoice):
     if RESIDENT_SPLIT_BLOCKS <= 1 or grid.core_batches != 1:
         return None
     if cm * geom.a_tile_bytes <= cn * geom.b_tile_bytes:
+        if geom.a_transposed:
+            return None  # transpose_a: the transpose phase consumes A per K-block (no A residency)
         bn = min(cn, _round_up(_cdiv(cn, RESIDENT_SPLIT_BLOCKS), grid.q_n))
         if bn < cn:
             return replace(_make_blocking(geom, 1, cm, bn, tk), act_resident=True)
@@ -1439,10 +1508,10 @@ def l1_cb_budget(device, op_tensors):
     return room - L1_RESERVE_BYTES
 
 
-def plan(a, b, out, fp32_dest_acc_en, device, math_fidelity=None):
+def plan(a, b, out, fp32_dest_acc_en, device, math_fidelity=None, transpose_a=False, transpose_b=False):
     """The full blocking decision (geometry, grid, blocking). Exposed for tests / perf tooling.
     `math_fidelity` feeds the split cost model (None = HiFi4, the op's default)."""
-    geom = _geometry(a, b, out, fp32_dest_acc_en, math_fidelity)
+    geom = _geometry(a, b, out, fp32_dest_acc_en, math_fidelity, transpose_a, transpose_b)
     grid_size = device.compute_with_storage_grid_size()
     gx, gy = grid_size.x, grid_size.y
     budget = l1_cb_budget(device, [a, b, out])
@@ -1557,16 +1626,33 @@ def _compute_ct(cb_out, blk, own_round_slot=False):
     ]
 
 
-def create_program_descriptor(a, b, out, compute_config, placement="interleaved"):
+def create_program_descriptor(a, b, out, compute_config, placement="interleaved", transpose_a=False, transpose_b=False):
     """Regime selection: R4 for placement dram_sharded, R3 / R2 for block_sharded / height_sharded, else the R1
-    family (sub-selecting R1a / R1b / R1d / R1e)."""
+    family (sub-selecting R1a / R1b / R1d / R1e). Every regime's kernels get the operand-addressing defines
+    (kernels/g1_matmul_operand.hpp): the transposed / shared-A page maps (interleaved only, per EXCLUSIONS) and the
+    K-tail mask (every placement)."""
     if placement in ("dram_sharded", "width_sharded"):
-        return create_dram_sharded_program_descriptor(a, b, out, compute_config, placement=placement)
-    if placement in ("block_sharded", "height_sharded"):
-        return create_block_sharded_program_descriptor(a, b, out, compute_config, placement=placement)
+        descriptor = create_dram_sharded_program_descriptor(a, b, out, compute_config, placement=placement)
+    elif placement in ("block_sharded", "height_sharded"):
+        descriptor = create_block_sharded_program_descriptor(a, b, out, compute_config, placement=placement)
+    else:
+        descriptor = _create_interleaved_program_descriptor(a, b, out, compute_config, transpose_a, transpose_b)
+    geom = _geometry(a, b, out, bool(compute_config.fp32_dest_acc_en), None, transpose_a, transpose_b)
+    return _attach_defines(descriptor, operand_defines(geom, b))
+
+
+def _create_interleaved_program_descriptor(a, b, out, compute_config, transpose_a, transpose_b):
+    """The R1 family (R1 / R1a / R1b / R1d / R1e)."""
     device = a.device()
     geom, grid, blk, (gx, gy) = plan(
-        a, b, out, bool(compute_config.fp32_dest_acc_en), device, math_fidelity=compute_config.math_fidelity
+        a,
+        b,
+        out,
+        bool(compute_config.fp32_dest_acc_en),
+        device,
+        math_fidelity=compute_config.math_fidelity,
+        transpose_a=transpose_a,
+        transpose_b=transpose_b,
     )
     cores, core_ranges = _logical_cores(grid, gx)
     # R1_B_MCAST (Refinement 19): B's one delivery needs one slot (B is resident).
@@ -1596,6 +1682,17 @@ def create_program_descriptor(a, b, out, compute_config, placement="interleaved"
         # Exactly one block (mechanism cap: in-place packer L1 accumulation).
         cbs.append(
             _cb(CB_PARTIALS, geom.p_dtype, geom.p_tile_bytes, blk.block_m_tiles * blk.block_n_tiles, core_ranges)
+        )
+    if geom.a_transposed:
+        # transpose_a (Refinement 4): one K-block of A, transposed tile by tile by compute (the matmul's in0).
+        cbs.append(
+            _cb(
+                CB_ACT_TRANSPOSED,
+                _transposed_dtype(a),
+                geom.t_tile_bytes,
+                blk.block_m_tiles * blk.block_k_tiles,
+                core_ranges,
+            )
         )
 
     # ---- Kernels ----
@@ -1786,7 +1883,9 @@ def create_program_descriptor(a, b, out, compute_config, placement="interleaved"
         writer.defines = list(writer.defines) + [("GM_OUT_STRIDE", str(U))]
     _attach_k_head_ramp(readers, compute, blk, mode, writer if split else None)
     walk, *streams = split_cost_terms(geom, grid, blk)
-    if NONE_RAW_WALK and walk >= NONE_RAW_WALK_MIN_RATIO * max(streams):
+    # (The raw K-walk multiplies untransposed operands only: transposes stay on the helper walk.)
+    transposed = geom.a_transposed or geom.b_transposed
+    if NONE_RAW_WALK and not transposed and walk >= NONE_RAW_WALK_MIN_RATIO * max(streams):
         compute.defines = list(compute.defines) + [("GM_NONE_RAW_WALK", "1")]
     if r1a_prefetch(geom, grid, blk):
         defs = [("GM_R1A_AHEAD", str(R1A_INJECTOR_AHEAD)), ("GM_R1A_DEPTH", str(min(blk.depth_act, blk.depth_weight)))]
@@ -2099,8 +2198,9 @@ def dram_sharded_topology(a, b, geom=None) -> DramShardedTopology:
     nt = _cdiv(b_shape[-1], TILE)
 
     b_spec = b_mc.shard_spec
-    b_rows = 1
-    for d in b_shape[:-1]:
+    # Every batch's K rows tile-padded on their own (a non-aligned K: the shard holds the padded rows).
+    b_rows = _round_up(b_shape[-2], TILE)
+    for d in b_shape[:-2]:
         b_rows *= d
     if b_spec.shape[0] != b_rows or b_spec.shape[1] % TILE:
         raise DramShardedLayoutError(f"dram_sharded needs B column shards of all {b_rows} rows; got {b_spec.shape}")

@@ -107,8 +107,11 @@ SUPPORTED = {
     # interleaved -> R1 family; height_sharded -> R2 / R2a; block_sharded -> R3 / R3a; dram_sharded -> R4;
     # width_sharded -> R4w (Refinement 1: R4's A rounds to an N split over the output's width-shard cores).
     "placement": ["interleaved", "height_sharded", "block_sharded", "width_sharded", "dram_sharded"],
-    "transpose_a": [False],
-    "transpose_b": [False],
+    # Refinement 4 (interleaved placement; the sharded EXCLUSIONS stay): transposed page maps in the reader
+    # (kernels/g1_matmul_operand.hpp); transpose_b -> matmul_block<transpose=true>, transpose_a -> the compute's
+    # transpose_a_kblock phase into cb_act_transposed.
+    "transpose_a": [False, True],
+    "transpose_b": [False, True],
     "activation": ["none"],
     # The output CB's page format is the requested dtype; the packer converts from DEST.
     "output_dtype": ["none", ttnn.bfloat16, ttnn.bfloat8_b, ttnn.float32],
@@ -117,9 +120,13 @@ SUPPORTED = {
     # sink, cb_output_tiles + the writer through the output's TensorAccessor (Refinement 2).
     "output_placement": ["follows_a", "interleaved", "sharded"],
     # m_non_aligned: M is tiled with ceil per image, every image tile-padded on its own; padded A rows only
-    # feed padded output rows.
-    "alignment": ["tile_aligned", "m_non_aligned"],
-    "weight_batch": ["single", "batched"],
+    # feed padded output rows. n_non_aligned: likewise, padded B columns only feed padded output columns.
+    # k_non_aligned (Refinement 4, every placement): every B landing zeroes the padded K lanes of its last K row
+    # (mask_k_tail), so no K padding reaches the output whatever the (finite) tile padding holds.
+    "alignment": ["tile_aligned", "k_non_aligned", "n_non_aligned", "m_non_aligned"],
+    # batched_shared_a (Refinement 4, interleaved only per EXCLUSIONS): A's batch stride 0, the output takes B's
+    # leading dims.
+    "weight_batch": ["single", "batched", "batched_shared_a"],
 }
 
 
@@ -376,6 +383,14 @@ def g1_matmul(
     out_dtype = dtype if dtype is not None else input_tensor_a.dtype
     # allocate_tensor_on_device takes positional args only.
     output = ttnn.allocate_tensor_on_device(ttnn.Shape(out_shape), out_dtype, ttnn.TILE_LAYOUT, device, out_mc)
-    program_descriptor = create_program_descriptor(input_tensor_a, input_tensor_b, output, cfg, placement=placement)
+    program_descriptor = create_program_descriptor(
+        input_tensor_a,
+        input_tensor_b,
+        output,
+        cfg,
+        placement=placement,
+        transpose_a=bool(transpose_a),
+        transpose_b=bool(transpose_b),
+    )
     # Exactly one dispatch; the output tensor last.
     return ttnn.generic_op([input_tensor_a, input_tensor_b, output], program_descriptor)

@@ -109,6 +109,7 @@
 #include "ttnn/ttnn/operations/g1_matmul/kernels/tail_split.hpp"
 #include "ttnn/ttnn/operations/g1_matmul/kernels/g1_matmul_kschedule.hpp"
 #include "ttnn/ttnn/operations/g1_matmul/kernels/line_stream.hpp"
+#include "ttnn/ttnn/operations/g1_matmul/kernels/g1_matmul_operand.hpp"
 
 // R1a injector stall-shadow (Refinement 11, host R1A_INJECTOR_AHEAD): a line injector issues K-block kb+1's
 // DRAM reads (own transaction id) before it multicasts kb, so its line's read and multicast overlap instead
@@ -386,6 +387,8 @@ void kernel_main() {
     constexpr uint32_t unit_stride = GM_BANK_STRIDE != 0 ? GM_BANK_STRIDE : 1;
     constexpr bool bank_runs = GM_BANK_RUNS != 0;
     static_assert(!bank_runs || GM_BANK_STRIDE != 0);
+    static_assert(!bank_runs || !gm_op::b_t, "a K row of a transposed B is not one contiguous bank run");
+    static_assert(!(dram_sharded || block_sharded) || !(gm_op::a_t || gm_op::b_t || gm_op::a_shared));
     static_assert(GM_BANK_STRIDE == 0 || (act_on_writer && !weight_resident && !act_resident));
     [[maybe_unused]] constexpr uint32_t num_row_groups = block_m_tiles / sb_h;
 
@@ -636,7 +639,17 @@ void kernel_main() {
             for (uint32_t r = 0; r < blk_rows; ++r) {
                 uint32_t page = (a_row_base + r) * tensor_k_tiles + k0;
                 uint32_t l1 = act_l1 + r * block_k_tiles * a_tile_bytes;
-                if constexpr (GM_A_INFLIGHT == 0 && GM_A_STAGGER == 0) {
+                if constexpr (gm_op::a_t) {
+                    // transpose_a: A stored (K, M) per image; the slot keeps the logical (row, k) order and compute
+                    // transposes each tile (transpose_a_kblock).
+                    for (uint32_t k = 0; k < k_valid; ++k) {
+                        noc_async_read(
+                            a_acc.get_noc_addr(gm_op::a_page(a_row_base + r, k0 + k, tensor_k_tiles)),
+                            l1,
+                            a_tile_bytes);
+                        l1 += a_tile_bytes;
+                    }
+                } else if constexpr (GM_A_INFLIGHT == 0 && GM_A_STAGGER == 0) {
                     // (the plain issue loop: every regime but the tall M-only split)
                     for (uint32_t k = 0; k < k_valid; ++k) {
                         noc_async_read(a_acc.get_noc_addr(page + k), l1, a_tile_bytes);
@@ -673,13 +686,18 @@ void kernel_main() {
             }
         }
     };
-    // B K-block: CB slot k*block_n + c  <-  page b_base + (k0 + k) * Nt + c * unit_stride.
+    // B K-block: CB slot k*block_n + c  <-  page b_base + (k0 + k) * k_step + c * unit_stride * n_step, b_base =
+    // gm_op::b_col_base(batch base, first column) (k_step = Nt, n_step = 1; transpose_b: 1, Kt). This is the one
+    // landing of every interleaved B slice (R1 / R1a lines / R1e one-shot / R2 / R3 and their B channels), so the
+    // K-tail mask runs here: once the slice's reads land, before any caller pushes or forwards it.
+    const uint32_t b_k_step = gm_op::b_k_step(tensor_n_tiles);
+    const uint32_t b_n_step = gm_op::b_n_step(tensor_k_tiles) * unit_stride;
     auto read_weight = [&](uint32_t weight_l1, uint32_t b_base, uint32_t k0, uint32_t k_valid, uint32_t blk_cols) {
 #ifdef GM_ABLATE_B
         return;
 #endif
         for (uint32_t k = 0; k < k_valid; ++k) {
-            uint32_t page = b_base + (k0 + k) * tensor_n_tiles;
+            uint32_t page = b_base + (k0 + k) * b_k_step;
             uint32_t l1 = weight_l1 + k * block_n_tiles * b_tile_bytes;
             if constexpr (bank_runs) {
                 // Bank-local stream: the row's units are one run of consecutive pages of one bank.
@@ -688,11 +706,12 @@ void kernel_main() {
                 }
             } else {
                 for (uint32_t n = 0; n < blk_cols; ++n) {
-                    noc_async_read(b_acc.get_noc_addr(page + unit_stride * n), l1, b_tile_bytes);
+                    noc_async_read(b_acc.get_noc_addr(page + b_n_step * n), l1, b_tile_bytes);
                     l1 += b_tile_bytes;
                 }
             }
         }
+        gm_op::mask_k_tail_rows(noc, weight_l1, k0, k_valid, tensor_k_tiles, block_n_tiles, blk_cols, b_tile_bytes);
     };
 
     // R2a B-read helper (GM_BS_ROLE 3, BRISC of a one-shot walk's injector): the second half of the walk's only B
@@ -704,7 +723,7 @@ void kernel_main() {
         MaybeDeviceZoneScope("rd_b_helper");
         read_weight(
             get_write_ptr(cb_weight_tiles) + b_split_row * block_n_tiles * b_tile_bytes,
-            col0,
+            gm_op::b_col_base(0, col0, tensor_k_tiles),
             b_split_row,
             tensor_k_tiles - b_split_row,
             cols_valid < block_n_tiles ? cols_valid : block_n_tiles);
@@ -772,6 +791,16 @@ void kernel_main() {
             // One worker per bank: rows [k0, k0 + k_valid) of the bank's column shard are one run.
             noc_async_read(b_acc.get_noc_addr(b_base + k0j * tensor_n_tiles), l1, kvj * block_n_tiles * b_tile_bytes);
         }
+        // (R4 / R4w B landing: the K-tail mask before the K-block is pushed.)
+        gm_op::mask_k_tail_rows(
+            noc,
+            l1,
+            k0j,
+            kvj,
+            tensor_k_tiles,
+            block_n_tiles,
+            ds_b_read_mode == 0 ? block_n_tiles : cols_valid,
+            b_tile_bytes);
     };
 
     // R1a split lines: this core's B column line (rotating injectors). Round r = (block, K-block) of the walk.
@@ -789,7 +818,7 @@ void kernel_main() {
         if (k_lo < kv) {
             read_weight(
                 l1 + k_lo * block_n_tiles * b_tile_bytes,
-                col0 + c0 * unit_stride,
+                gm_op::b_col_base(0, col0 + c0 * unit_stride, tensor_k_tiles),
                 KS::k0(d) + k_lo,
                 (k_hi < kv ? k_hi : kv) - k_lo,
                 block_extent(cols_valid, c0, block_n_tiles));
@@ -824,8 +853,9 @@ void kernel_main() {
                 for (uint32_t bi = 0; bi < block_batches; ++bi) {
                     const bool batch_valid = bi < blk_b_valid;
                     const uint32_t batch = b0 + blk_b0 + bi;
-                    const uint32_t a_row_base = batch * tensor_m_tiles + row0 + blk_r0;
-                    const uint32_t b_base = batch * weight_batch_stride + col0 + blk_c0 * unit_stride;
+                    const uint32_t a_row_base = gm_op::a_row(batch, row0 + blk_r0, tensor_m_tiles);
+                    const uint32_t b_base =
+                        gm_op::b_col_base(batch * weight_batch_stride, col0 + blk_c0 * unit_stride, tensor_k_tiles);
                     for (uint32_t kb = 0; kb < KS::n; ++kb) {
                         const uint32_t k_valid = KS::kv(kb);
                         const uint32_t k0 = KS::k0(kb);

@@ -33,12 +33,28 @@
 // last block. `act_resident` (the twin): each M-block's A is pushed once and reused by its nb_n N-blocks
 // (in0 WaitAndRetainOnLastBlock), popped here after the last one. The header hands those pops to the
 // caller under this policy.
+//
+// Operand transposes (Refinement 4, host defines GM_A_T / GM_B_T, interleaved placement only):
+//   transpose_b: matmul_block<transpose=true> -- the unpacker transposes each B tile on its way to SrcA (the reader
+//                lands B's stored (N, K) tiles at their logical (k, n) slots).
+//   transpose_a: block operation `transpose_a_kblock` (TransposeAKBlock below) as matmul_block's PreKBlockFn: per K
+//                delivery, the K-block of stored (K, M) A tiles in cb_act_tiles (landed at their logical (row, k)
+//                slots) is transposed tile by tile into cb_act_transposed, which is the matmul's in0; the helper
+//                restores matmul state after it (InitMode::ShortAfterPreKBlock). RAW compute API (transpose_init /
+//                transpose_block / pack_tile): no helper expresses a 32x32 tile transpose -- matmul_block's own
+//                `transpose` acts on in1 only, and no eltwise_chain element issues transpose_init (op_design.md,
+//                "Helpers considered and rejected for transpose_a_kblock"); the PreKBlockFn hook is the helper's
+//                sanctioned extension point for it. cb_act_transposed is Float16_b for a block-float A (exact).
+//   Both keep the helper walk (the raw K-walk multiplies untransposed operands only) and no A residency.
 
 #include <cstdint>
 #include "api/compute/matmul.h"
 #include "api/compute/pack.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/compute_kernel_api.h"
+#include "api/compute/transpose.h"
+#include "api/compute/reconfig_data_format.h"
+#include "ttnn/cpp/ttnn/kernel_lib/dest_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/matmul_block_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
 #include "ttnn/ttnn/operations/g1_matmul/kernels/g1_matmul_kwalk.hpp"
@@ -76,6 +92,23 @@ static_assert(!(weight_resident || act_resident) || (num_k_blocks == 1 && block_
 static_assert(!(weight_resident && act_resident));
 constexpr uint32_t NO_OWN_KB = 0xFFFFFFFFu;
 
+// Refinement 4 operand transposes (host operand_defines; kernels/g1_matmul_operand.hpp has the reader's page maps).
+#ifndef GM_A_T
+#define GM_A_T 0
+#endif
+#ifndef GM_B_T
+#define GM_B_T 0
+#endif
+#ifndef GM_CB_ACT_T
+#define GM_CB_ACT_T 8
+#endif
+constexpr bool transpose_a = GM_A_T != 0;
+constexpr bool transpose_b = GM_B_T != 0;
+constexpr uint32_t cb_act_transposed = GM_CB_ACT_T;
+static_assert(!transpose_a || !act_resident, "the transpose phase consumes A per K-block");
+// The matmul's in0: the transposed copy under transpose_a, else the reader's (or the shard's) A.
+constexpr uint32_t cb_in0 = transpose_a ? cb_act_transposed : cb_act_tiles;
+
 // FMA step count per K-block: the balanced split leaves the last K-block narrower; the reader
 // pushes the nominal block_k pages, so the garbage tail must never be summed.
 // The K deliveries (Perf 2 head ramp, g1_matmul_kschedule.hpp): the identity [block_k.., last] without
@@ -108,14 +141,53 @@ struct RetireOwnRoundSlot {
     }
 };
 
+// Block operation `transpose_a_kblock` (transpose_a only): K delivery `block`'s A tiles, cb_act_tiles ->
+// cb_act_transposed at the same slot indices (row r's valid K tiles r * block_k + [0, kv)), DEST_AUTO_LIMIT tiles per
+// DEST acquire. One transpose_init + format reconfig per K-block, not per tile; matmul state is restored by the
+// helper (ShortAfterPreKBlock). The packer's L1 accumulation (left on by the previous K-block's partial pack) is
+// turned off first: the transposed tiles overwrite their slots.
+struct TransposeAKBlock {
+    ALWI void operator()(uint32_t block, uint32_t /*num_k_blocks*/, bool /*is_last*/) const {
+        if constexpr (transpose_a) {
+            constexpr uint32_t tiles = block_m_tiles * block_k_tiles;
+            const uint32_t kv = KS::kv(block);
+            CircularBuffer in_buf(cb_act_tiles), out_buf(cb_act_transposed);
+            reconfig_data_format_srca(cb_act_tiles);  // the transpose unpacks A on SrcA (the matmul left B there)
+            pack_reconfig_data_format(cb_act_transposed);
+            PACK((llk_pack_reconfig_l1_acc(0)));
+            transpose_init(cb_act_tiles);
+            in_buf.wait_front(tiles);
+            out_buf.reserve_back(tiles);
+            for (uint32_t r = 0; r < block_m_tiles; ++r) {
+                for (uint32_t k0 = 0; k0 < kv; k0 += compute_kernel_lib::DEST_AUTO_LIMIT) {
+                    const uint32_t n = (kv - k0) < compute_kernel_lib::DEST_AUTO_LIMIT
+                                           ? (kv - k0)
+                                           : compute_kernel_lib::DEST_AUTO_LIMIT;
+                    const uint32_t t0 = r * block_k_tiles + k0;
+                    tile_regs_acquire();
+                    transpose_block(cb_act_tiles, t0, 0, n);
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    for (uint32_t j = 0; j < n; ++j) {
+                        pack_tile<true>(j, cb_act_transposed, t0 + j);
+                    }
+                    tile_regs_release();
+                }
+            }
+            out_buf.push_back(tiles);
+            in_buf.pop_front(tiles);
+        }
+    }
+};
+
 // No accumulator CB when there is a single K-block: the helper only needs a same-format placeholder.
 constexpr uint32_t cb_interm = num_k_blocks > 1 ? cb_partials : cb_output_tiles;
 
 // The raw K-walk is written for sb_h x sb_w subblocks with a row walk (sb_w >= sb_h) or a one-column walk
 // (sb_w == 1) over a whole block, with both operands waited / popped per K-block. Carve-outs (helper): a
 // multi-column column walk (sb_h > sb_w > 1, 16-bit DEST only), operand residency (WaitAndRetainOnLastBlock).
-constexpr bool kwalk_expressible = (sb_w >= sb_h || sb_w == 1) && !act_resident && !weight_resident &&
-                                   block_m_tiles == in0_num_subblocks * sb_h &&
+constexpr bool kwalk_expressible = (sb_w >= sb_h || sb_w == 1) && !act_resident && !weight_resident && !transpose_a &&
+                                   !transpose_b && block_m_tiles == in0_num_subblocks * sb_h &&
                                    block_n_tiles == in1_num_subblocks * sb_w;
 // Refinement 11 (host NONE_RAW_WALK -> GM_NONE_RAW_WALK): a multi-K-block walk takes the raw K-walk; it
 // accumulates the whole block in cb_partials and streams each row group of the last K-block to cb_output_tiles.
@@ -133,15 +205,15 @@ ALWI void run_matmul(
     const ckl::MatmulBlockShape& shape,
     uint32_t own_kb) {
     ckl::matmul_block<
-        /*transpose=*/false,
+        transpose_b,
         /*packer_l1_acc=*/true,
         target,
         ckl::OutputCBLayout::TileRowMajor,
-        ckl::matmul_config::InitMode::Short,
+        transpose_a ? ckl::matmul_config::InitMode::ShortAfterPreKBlock : ckl::matmul_config::InitMode::Short,
         act_resident ? ckl::InputPolicy::WaitAndRetainOnLastBlock : ckl::InputPolicy::WaitAndPopPerKBlock,
         weight_resident ? ckl::InputPolicy::WaitAndRetainOnLastBlock : ckl::InputPolicy::WaitAndPopPerKBlock,
         ckl::NoPostCompute,
-        ckl::NoPreKBlock,
+        TransposeAKBlock,
         RetireOwnRoundSlot,
         /*untilize_block_ct_dim=*/0,
         LastKBlockInnerDim,
@@ -152,7 +224,7 @@ ALWI void run_matmul(
         interm_buf,
         shape,
         ckl::NoPostCompute{},
-        ckl::NoPreKBlock{},
+        TransposeAKBlock{},
         /*in1_per_core_w=*/block_n_tiles,
         /*out_row_width=*/block_n_tiles,
         RetireOwnRoundSlot{own_kb},
@@ -167,9 +239,9 @@ void kernel_main() {
     [[maybe_unused]] const uint32_t nb_n = act_resident ? get_arg_val<uint32_t>(2) : 1;
 
     // matmul maps in0 -> SrcB, in1 -> SrcA: Reverse is mandatory.
-    compute_kernel_hw_startup<SrcOrder::Reverse>(cb_act_tiles, cb_weight_tiles, cb_output_tiles);
+    compute_kernel_hw_startup<SrcOrder::Reverse>(cb_in0, cb_weight_tiles, cb_output_tiles);
 
-    CircularBuffer act_buf(cb_act_tiles), weight_buf(cb_weight_tiles), out_buf(cb_output_tiles), interm_buf(cb_interm);
+    CircularBuffer act_buf(cb_in0), weight_buf(cb_weight_tiles), out_buf(cb_output_tiles), interm_buf(cb_interm);
 
     if constexpr (none_raw_walk) {
         for (uint32_t block_idx = 0; block_idx < num_blocks; ++block_idx) {
