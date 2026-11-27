@@ -1,0 +1,1 @@
+SKIP: pre-check run stage-check-a07u08-1127T174606 (job 241724): did not run ([fh-job 17:46:23] 8 of 33 chips read 0xffffffff (clock, id or firmware; clocks as found: 24x800 8x4294967295 ): the board needs a reset by the cluster's admins; run.rc RUN_RC=11 2026-11-27T17:46:33Z device job none none (run2, run 1 of at most 1) )

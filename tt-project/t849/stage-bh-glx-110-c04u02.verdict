@@ -1,0 +1,1 @@
+SKIP: pre-check run stage-check-c04u02-1127T175511 (job 241747): NODE_CHECK=unfit (NODE_CHECK=unfit; run.rc RUN_RC=1 2026-11-27T17:55:54Z device job 241747 FAILED (run, run 1 of at most 1) )
