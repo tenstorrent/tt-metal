@@ -8,8 +8,10 @@
   sol  : H3_SOL_ATTN=1 (the pipeline releases its traces and goes cold), a cold eager diagnostic gen, then T764_REPS
          timed traced gens at seed 0
 Per-call diagnostics (cold eager gens only): each attention op and the Sol pre-pass between two device syncs, and,
-for a few layers of step 2, the Sol block mask read back from the SP ring of TP rank 0 (density, per-device and
-per-core kept blocks). Results: $T764_OUT/diag.json and the pipeline's "denoise breakdown" lines.
+for a few layers of forwards 2 and 6, the Sol block mask read back from the SP ring of TP rank 0 (density, per-device
+and per-core kept blocks). Results: $T764_OUT/diag.json and the pipeline's "denoise breakdown" lines.
+An arm "sol@<tau>" runs Sol at that H3_SOL_TAU. T764_MASK_DIR saves those masks (npz, bool [shards, H, nb, nb*shards]);
+T764_DUMP_QK=1 also saves the Q and K the attention op got (fp16 [shards, H, rows, D]) for the same layers.
 """
 
 from __future__ import annotations
@@ -38,6 +40,9 @@ FRAMES = int(os.environ["T764_FRAMES"])
 REPS = int(os.environ.get("T764_REPS", "2"))
 ARMS = os.environ.get("T764_ARMS", "dense,sol").split(",")
 MASK_LAYERS = {0, 12, 24, 36, 48}
+MASK_STEPS = {1, 5}
+MASK_DIR = os.environ.get("T764_MASK_DIR")
+DUMP_QK = os.environ.get("T764_DUMP_QK") == "1"
 EROS_PROMPT = (
     "A red fox trots across a snowy meadow at sunrise toward the camera, breath steaming, pine forest behind, "
     "soft golden light, the camera tracks back slowly"
@@ -85,7 +90,7 @@ def _mask_stats(prepass, mask, sdpa_grid):
     total = sum(float(m.numel()) for m in per_dev)
     kept = sum(float(m.sum()) for m in per_dev)
     dev_load = row_kept.sum((1, 2))
-    return {
+    return torch.stack(per_dev).bool(), {
         "density": kept / total,
         "nb": geo.nb,
         "n_blocks": geo.nb * geo.shards,
@@ -102,6 +107,32 @@ def _mask_stats(prepass, mask, sdpa_grid):
     }
 
 
+def _ring(prepass, t):
+    devs = ttnn.get_device_tensors(t)
+    cols = tuple(prepass.mesh_device.shape)[1]
+    return [devs[s * cols] if prepass.sp_axis == 0 else devs[s] for s in range(prepass.geo.shards)]
+
+
+def _dump(prepass, mask, q, k, name, scale):
+    import numpy as np
+
+    d = Path(MASK_DIR)
+    d.mkdir(parents=True, exist_ok=True)
+    geo = prepass.geo
+    meta = dict(rows=geo.rows, logical_n=geo.logical_n, shards=geo.shards, nb=geo.nb, sink_tokens=prepass._key[1],
+                tau=prepass.tau, scale=scale, block=sol_mod.BLOCK)
+    tmp = d / f".{name}.tmp.npz"
+    np.savez_compressed(tmp, mask=mask.numpy(), **meta)
+    tmp.rename(d / f"mask_{name}.npz")
+    if DUMP_QK:
+        t = time.perf_counter()
+        qk = {n: torch.stack([ttnn.to_torch(x)[0].to(torch.float16) for x in _ring(prepass, src)]) for n, src in (("q", q), ("k", k))}
+        tmp = d / f".{name}.tmp.pt"
+        torch.save(dict(qk, **meta), tmp)
+        tmp.rename(d / f"qk_{name}.pt")
+        logger.info(f"t764 dumped qk {name} q {tuple(qk['q'].shape)} in {time.perf_counter() - t:.1f} s")
+
+
 def _install(mesh_device):
     DIAG["mesh"] = mesh_device
     tr = ttnn.transformer
@@ -116,11 +147,17 @@ def _install(mesh_device):
         idx = DIAG["n_prepass"]
         DIAG["n_prepass"] += 1
         layers = DIAG["layers_per_step"]
-        if layers and idx // layers == 1 and idx % layers in MASK_LAYERS:
-            st = _mask_stats(self, out["block_mask"], DIAG["sdpa_grid"])
-            st["layer"] = idx % layers
+        step, layer = divmod(idx, layers) if layers else (0, -1)
+        if step in MASK_STEPS and layer in MASK_LAYERS:
+            mask, st = _mask_stats(self, out["block_mask"], DIAG["sdpa_grid"])
+            st.update(arm=DIAG["arm"], step=step, layer=layer, tau=self.tau)
             DIAG["masks"].append(st)
-            logger.info(f"t764 mask layer {st['layer']}: {json.dumps({k: v for k, v in st.items() if 'per_device' not in k})}")
+            logger.info(f"t764 mask {json.dumps({k: v for k, v in st.items() if 'per_device' not in k})}")
+            if MASK_DIR:
+                try:
+                    _dump(self, mask, q, k, f"{DIAG['arm'].replace('@', '_tau')}_step{step}_layer{layer}", scale)
+                except Exception as e:  # a dump never fails the timing run
+                    logger.warning(f"t764 dump failed: {e!r}")
         return out
 
     sol_mod.SolPrepass.forward = forward
@@ -155,13 +192,15 @@ def test_t764_eros(mesh_device):
     request = dict(num_frames=FRAMES, height=768, width=1344, num_inference_steps=9)
     results = {"frames": FRAMES, "fidelity": DIAG["fidelity"], "sdpa_grid": DIAG["sdpa_grid"], "arms": {}}
     for arm in ARMS:
-        if arm == "sol":
+        os.environ.pop("H3_SOL_ATTN", None)
+        os.environ.pop("H3_SOL_TAU", None)
+        if arm.startswith("sol"):
             os.environ["H3_SOL_ATTN"] = "1"
-        else:
-            os.environ.pop("H3_SOL_ATTN", None)
+            if "@" in arm:
+                os.environ["H3_SOL_TAU"] = arm.split("@")[1]
         DIAG.update(on=True, arm=arm, n_prepass=0)
         t = time.perf_counter()
-        pipeline(EROS_PROMPT, seed=0, **request)
+        out = pipeline(EROS_PROMPT, seed=0, **request)
         cold = time.perf_counter() - t
         DIAG["on"] = False
         walls = []
@@ -171,14 +210,18 @@ def test_t764_eros(mesh_device):
             out = pipeline(EROS_PROMPT, seed=0, **request)
             walls.append(time.perf_counter() - t)
             logger.info(f"t764 gen wall arm={arm} rep={rep} {walls[-1]:.3f} s")
-        _write(out, f"{arm}_f{FRAMES}_s0")
+        _write(out, f"{arm.replace('@', '_tau')}_f{FRAMES}_s0")
         calls = {k: v for k, v in DIAG["calls"].items() if k.startswith(f"{arm}:")}
         results["arms"][arm] = {
             "cold_gen_s": cold,
             "gen_wall_s": walls,
             "calls_ms_median": {k: statistics.median(v[1:] or v) for k, v in calls.items()},
             "calls_n": {k: len(v) for k, v in calls.items()},
+            "calls_ms": {k: [round(x, 3) for x in v] for k, v in calls.items()},
         }
         (OUT / "diag.json").write_text(json.dumps(dict(results, masks=DIAG["masks"]), indent=1))
     os.environ.pop("H3_SOL_ATTN", None)
+    os.environ.pop("H3_SOL_TAU", None)
+    for a in results["arms"].values():
+        a.pop("calls_ms")
     logger.info(f"t764 diag {json.dumps(results)}")
