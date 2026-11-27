@@ -16,7 +16,15 @@ import ttnn
 from ttnn.operations._op_contract import ExcludedCell, UnsupportedAxisValue
 from ttnn.operations.ccl import Topology
 
-from .indexer_fused_program_descriptor import D, Plan, Resources, create_mesh_program_descriptor, discover_links
+from .indexer_fused_program_descriptor import (
+    D,
+    Exchange,
+    MeshResources,
+    Plan,
+    call_dtypes,
+    create_mesh_program_descriptor,
+    discover_links,
+)
 
 # ---------------------------------------------------------------------------
 # 1. INPUT_TAGGERS — none: every axis is read from the call.
@@ -28,7 +36,7 @@ INPUT_TAGGERS = {}
 # ---------------------------------------------------------------------------
 SUPPORTED = {
     "dtype": [ttnn.bfloat16],
-    "weight_dtype": [ttnn.bfloat8_b],
+    "weight_dtype": [ttnn.bfloat8_b, ttnn.bfloat16],
     "layout": [ttnn.TILE_LAYOUT],
     "variant": ["nope"],
     "fp32_dest_acc_en": [False, True],
@@ -175,16 +183,7 @@ def validate(
 
 
 _PLAN_CACHE = {}
-_RES_CACHE = {}  # one persistent exchange resource set per mesh (L1 scratch, mailbox, counters)
-
-
-def _drop_foreign_resources(mesh, rkey):
-    """Free the mesh's persistent resources unless they match rkey, so only one set occupies L1 at a time."""
-    held = _RES_CACHE.get(id(mesh))
-    if held is not None and held[1] != rkey:
-        ttnn.synchronize_device(mesh)
-        held[2].release()
-        del _RES_CACHE[id(mesh)]
+_RES_CACHE = {}  # one MeshResources per mesh: counters and mailboxes, never freed by a later call
 
 
 def indexer_fused(
@@ -240,16 +239,18 @@ def indexer_fused(
     Q, HD = list(wq_b.shape)[-2:]
     H = HD // D
 
-    pkey = (id(mesh), S, Hs, Q, H, sp_axis, ring, links)
-    if pkey not in _PLAN_CACHE:
-        _drop_foreign_resources(mesh, None)
-        _PLAN_CACHE[pkey] = (mesh, Plan(mesh, S=S, Hs=Hs, Q=Q, H=H, sp_axis=sp_axis, ring=ring, num_links=links))
-    plan = _PLAN_CACHE[pkey][1]
-    rkey = (plan.R, plan.Hw, plan.num_cells, tuple(sorted((k, v.x, v.y) for k, v in plan.ports.items())))
-    _drop_foreign_resources(mesh, rkey)
     if id(mesh) not in _RES_CACHE:
-        _RES_CACHE[id(mesh)] = (mesh, rkey, Resources(plan))
-    res = _RES_CACHE[id(mesh)][2]
+        _RES_CACHE[id(mesh)] = (mesh, MeshResources(mesh))
+    res = _RES_CACHE[id(mesh)][1]
+    dtypes = call_dtypes(hidden_states, qr, wk, weights_proj, k_norm_weight)
+    pkey = (id(mesh), S, Hs, Q, H, sp_axis, ring, links, tuple(str(v) for v in dtypes.values()))
+    if pkey not in _PLAN_CACHE:
+        _PLAN_CACHE[pkey] = (
+            mesh,
+            Plan(mesh, S=S, Hs=Hs, Q=Q, H=H, sp_axis=sp_axis, ring=ring, num_links=links, dtypes=dtypes),
+        )
+    plan = _PLAN_CACHE[pkey][1]
+    xch = Exchange(plan)
 
     G = plan.G
     q_out = ttnn.allocate_tensor_on_device(
@@ -261,6 +262,7 @@ def indexer_fused(
     desc = create_mesh_program_descriptor(
         plan,
         res,
+        xch,
         hidden=hidden_states,
         qr=qr,
         wk=wk,
@@ -293,7 +295,7 @@ def indexer_fused(
             slot_idx,
             kv_actual_global,
             valid_global,
-            res.scratch,
+            xch.scratch,
             res.mailbox,
             q_out,
             w_out,

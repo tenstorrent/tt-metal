@@ -47,19 +47,18 @@ constexpr uint32_t cb_w_partial = get_compile_time_arg_val(9);
 constexpr uint32_t cb_kw_send = get_compile_time_arg_val(10);
 constexpr uint32_t cb_k_sum = get_compile_time_arg_val(11);
 constexpr uint32_t cb_k_cent = get_compile_time_arg_val(12);
-constexpr uint32_t cb_k_sq = get_compile_time_arg_val(13);
-constexpr uint32_t cb_ln_stat = get_compile_time_arg_val(14);
-constexpr uint32_t cb_k_cache = get_compile_time_arg_val(15);
-constexpr uint32_t cb_weights_out = get_compile_time_arg_val(16);
-constexpr uint32_t R = get_compile_time_arg_val(17);
-constexpr uint32_t Kt_a = get_compile_time_arg_val(18);
-constexpr uint32_t kb_a = get_compile_time_arg_val(19);
-constexpr uint32_t Hw = get_compile_time_arg_val(20);
-constexpr uint32_t S_t = get_compile_time_arg_val(21);
-constexpr uint32_t Rb = get_compile_time_arg_val(22);
-constexpr uint32_t G = get_compile_time_arg_val(23);
-constexpr uint32_t ring = get_compile_time_arg_val(24);
-constexpr uint32_t eps_bits = get_compile_time_arg_val(25);
+constexpr uint32_t cb_ln_stat = get_compile_time_arg_val(13);
+constexpr uint32_t cb_k_cache = get_compile_time_arg_val(14);
+constexpr uint32_t cb_weights_out = get_compile_time_arg_val(15);
+constexpr uint32_t R = get_compile_time_arg_val(16);
+constexpr uint32_t Kt_a = get_compile_time_arg_val(17);
+constexpr uint32_t kb_a = get_compile_time_arg_val(18);
+constexpr uint32_t Hw = get_compile_time_arg_val(19);
+constexpr uint32_t S_t = get_compile_time_arg_val(20);
+constexpr uint32_t Rb = get_compile_time_arg_val(21);
+constexpr uint32_t G = get_compile_time_arg_val(22);
+constexpr uint32_t ring = get_compile_time_arg_val(23);
+constexpr uint32_t eps_bits = get_compile_time_arg_val(24);
 constexpr uint32_t num_k_blocks = Kt_a / kb_a;
 
 using ckl::Dst;
@@ -186,7 +185,7 @@ void kernel_main() {
     DataflowBuffer band(cb_hidden_band), wk(cb_wk_block), wp(cb_wp_block);
     DataflowBuffer kpart(cb_k_partial), wpart(cb_w_partial), send(cb_kw_send);
     DataflowBuffer lkf(cb_land_k_fwd), lkb(cb_land_k_bwd), lwf(cb_land_w_fwd), lwb(cb_land_w_bwd);
-    DataflowBuffer ksum(cb_k_sum), kcent(cb_k_cent), ksq(cb_k_sq), stat(cb_ln_stat), kcache(cb_k_cache);
+    DataflowBuffer ksum(cb_k_sum), kcent(cb_k_cent), stat(cb_ln_stat), kcache(cb_k_cache);
     DataflowBuffer gamma(cb_gamma), beta(cb_beta), scaler(cb_reduce_scaler), wout(cb_weights_out);
 
     bool landed[2][2] = {{false, false}, {false, false}};
@@ -277,15 +276,16 @@ void kernel_main() {
             // (x - mean)^2
             ckl::square<
                 ckl::input(cb_k_cent, WaitPolicy::Upfront, PopPolicy::None, InputTileMapping::Block),
-                ckl::output(cb_k_sq)>(grid, kcent, ksq);
+                ckl::output(cb_k_sum)>(grid, kcent, ksum);
             // rstd = 1 / sqrt(mean((x - mean)^2) + eps)
             ckl::reduce<
                 PoolType::AVG,
                 ReduceDim::REDUCE_ROW,
-                cb_k_sq,
+                cb_k_sum,
                 cb_reduce_scaler,
                 cb_ln_stat,
-                ckl::ReduceInputPolicy::BulkWaitBulkPop>(ksq, scaler, stat, ckl::ReduceInputBlockShape::of(n_fin, 4));
+                ckl::ReduceInputPolicy::WaitAndPopPerTile>(
+                ksum, scaler, stat, ckl::ReduceInputBlockShape::of(n_fin, 4));
             ckl::eltwise_chain(
                 ckl::IterationShape::tiles(n_fin),
                 ckl::CopyTile<ckl::input(cb_ln_stat)>{stat},
@@ -297,13 +297,13 @@ void kernel_main() {
                 ckl::input(cb_k_cent, WaitPolicy::Upfront, PopPolicy::AtEnd, InputTileMapping::Block),
                 ckl::input(
                     cb_ln_stat, ckl::BroadcastDim::Col, WaitPolicy::Upfront, PopPolicy::AtEnd, InputTileMapping::Col),
-                ckl::output(cb_k_sq)>(grid, kcent, stat, ksq);
+                ckl::output(cb_k_sum)>(grid, kcent, stat, ksum);
             // * gamma
             ckl::mul<
-                ckl::input(cb_k_sq),
+                ckl::input(cb_k_sum),
                 ckl::input(
                     cb_gamma, ckl::BroadcastDim::Row, WaitPolicy::Upfront, PopPolicy::None, InputTileMapping::Row),
-                ckl::output(cb_k_cent)>(grid, ksq, gamma, kcent);
+                ckl::output(cb_k_cent)>(grid, ksum, gamma, kcent);
             // + beta -> bf8 cache rows
             ckl::add<
                 ckl::input(cb_k_cent),

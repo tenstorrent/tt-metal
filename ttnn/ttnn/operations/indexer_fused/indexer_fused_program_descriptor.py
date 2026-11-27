@@ -29,6 +29,9 @@ KB_A_MAX = 14  # hs_k block (tiles); the largest divisor of Kt_a <= this
 DEPTH_Q = 2  # cb_qr_block / cb_wqb_block depth (K-blocks)
 DEPTH_A = 2  # cb_wk_block / cb_wp_block depth (K-blocks)
 DEPTH_PORT = 8  # cb_port_stage / cb_port_desc depth (entries)
+# Q matmul accumulates in fp32 DEST even under a bf16-DEST floor: measured free on the perf case (Q compute is off the
+# critical path) and it removes the +1.5% median magnitude bias of bf16 K-block accumulation in q.
+Q_FP32_ACCUMULATE = True
 EXCHANGE_DTYPE = ttnn.bfloat16  # chain entries on the fabric (partials MAY travel in bf16; sums are fp32)
 MAILBOX_SLOT_BYTES = 16
 META_STRIDE = 64  # one position word per 64 B (DRAM read alignment)
@@ -42,8 +45,8 @@ CB_HIDDEN_BAND, CB_WK_BLOCK, CB_WP_BLOCK, CB_META = 4, 5, 6, 7
 CB_GAMMA, CB_BETA, CB_REDUCE_SCALER = 8, 9, 10
 CB_LAND_K_FWD, CB_LAND_K_BWD, CB_LAND_W_FWD, CB_LAND_W_BWD = 11, 12, 13, 14
 CB_K_PARTIAL, CB_W_PARTIAL, CB_KW_SEND = 15, 16, 17
-CB_K_SUM, CB_K_CENT, CB_K_SQ, CB_LN_STAT, CB_K_CACHE, CB_WEIGHTS_OUT, CB_META_WRITER = 18, 19, 20, 21, 22, 23, 24
-CB_PORT_STAGE, CB_PORT_DESC, CB_PORT_META = 25, 26, 27
+CB_K_SUM, CB_K_CENT, CB_LN_STAT, CB_K_CACHE, CB_WEIGHTS_OUT, CB_META_WRITER = 18, 19, 20, 21, 22, 23
+CB_PORT_STAGE, CB_PORT_DESC, CB_PORT_META = 24, 25, 26
 
 FWD, BWD = 0, 1
 
@@ -117,10 +120,52 @@ def discover_links(mesh, sp_axis, ring):
     return _LINK_CACHE[key][1]
 
 
+def call_dtypes(hidden, qr, wk, wp, gamma):
+    return {"act": hidden.dtype, "qr": qr.dtype, "weight": wk.dtype, "wp": wp.dtype, "affine": gamma.dtype}
+
+
+def _q_cbs(plan, kb_q, dtypes, interm_dtype):
+    """(index, dtype, pages, page_size) of every Q-group CB: the single source of their sizes (budget and program)."""
+    return [
+        (CB_QR_BLOCK, dtypes["qr"], DEPTH_Q * plan.Rb * kb_q, None),
+        (CB_WQB_BLOCK, dtypes["weight"], DEPTH_Q * kb_q * plan.C, None),
+        (CB_Q_INTERM, interm_dtype, plan.Rb * plan.C, None),
+        (CB_Q_OUT, ttnn.bfloat8_b, plan.Rb * plan.C, None),
+    ]
+
+
+def _a_cbs(plan, dtypes):
+    """(index, dtype, pages, page_size) of every locally allocated A-group CB (the exchange CBs live in the per-call
+    scratch): the single source of their sizes (budget and program)."""
+    R, Hw, f32 = plan.R, plan.Hw, ttnn.float32
+    return [
+        (CB_HIDDEN_BAND, dtypes["act"], R * plan.Kt_a, None),
+        (CB_WK_BLOCK, dtypes["weight"], DEPTH_A * plan.kb_a * 4, None),
+        (CB_WP_BLOCK, dtypes["wp"], DEPTH_A * plan.kb_a * Hw, None),
+        (CB_META, ttnn.uint32, 1, META_STRIDE),
+        (CB_GAMMA, dtypes["affine"], 4, None),
+        (CB_BETA, dtypes["affine"], 4, None),
+        (CB_REDUCE_SCALER, ttnn.bfloat16, 1, None),
+        (CB_K_PARTIAL, f32, R * 4, None),
+        (CB_W_PARTIAL, f32, R * Hw, None),
+        (CB_K_SUM, f32, R * 4, None),
+        (CB_K_CENT, f32, R * 4, None),
+        # mean, var and rstd pushes never wrap: the rstd read is indexed (Col broadcast, WaitUpfront)
+        (CB_LN_STAT, f32, 3 * R, None),
+        (CB_K_CACHE, ttnn.bfloat8_b, R * 4, None),
+        (CB_WEIGHTS_OUT, ttnn.bfloat16, R * Hw, None),
+        (CB_META_WRITER, ttnn.uint32, 1, 3 * META_STRIDE),
+    ]
+
+
+def _cb_bytes(table):
+    return sum(pages * (page or ttnn.tile_size(dt)) for _, dt, pages, page in table)
+
+
 class Plan:
     """Geometry of one call shape: every block extent and core assignment, derived from the knobs above."""
 
-    def __init__(self, mesh, *, S, Hs, Q, H, sp_axis, ring, num_links):
+    def __init__(self, mesh, *, S, Hs, Q, H, sp_axis, ring, num_links, dtypes):
         self.mesh = mesh
         self.mesh_shape = tuple(mesh.shape)
         self.sp_axis = sp_axis
@@ -148,7 +193,7 @@ class Plan:
 
         # A cells: the region right of the Q rectangle, rows 1 .. gy - 1, column-major.
         a_x0, a_h = qx, self.gy - 1
-        a_cells_max = (self.gx - a_x0) * a_h
+        a_cells_max = a_region_cells(self.gx, self.gy)
         self.R = -(-self.S_t // min(self.S_t, a_cells_max))
         used = -(-self.S_t // self.R)
         aw = -(-used // a_h)
@@ -166,30 +211,23 @@ class Plan:
         self.mailbox_slots = -(-self.num_cells // self.L)
         self.slot_tiles = max(4, self.Hw)
 
-        # L1 budget per core: the CB region below this op's persistent L1 buffers (exchange scratch, mailbox).
+        # L1 budget per core: the CB region below the per-call exchange scratch (MeshResources are already allocated
+        # when a Plan is built, so free_l1 excludes them).
         x_tile = ttnn.tile_size(EXCHANGE_DTYPE)
-        self.scratch_shard_bytes = 3 * self.R * self.E * x_tile
+        self.scratch_tiles = 3 * self.R * self.E
         free_l1 = ttnn.get_memory_view(mesh, ttnn.BufferType.L1).largest_contiguous_bytes_free_per_bank
-        budget = free_l1 - L1_RESERVE - self.scratch_shard_bytes - self.mailbox_slots * MAILBOX_SLOT_BYTES
-        # Mechanism cap (op_design.md): kb_q is the largest divisor of Kt_q <= KB_Q_MAX whose Q footprint fits.
-        bf16, bf8, f32 = (ttnn.tile_size(d) for d in (ttnn.bfloat16, ttnn.bfloat8_b, ttnn.float32))
-
-        def q_bytes(kb):
-            return DEPTH_Q * kb * (self.Rb * bf16 + self.C * bf8) + self.Rb * self.C * (f32 + bf8)
-
-        fits = [d for d in range(1, KB_Q_MAX + 1) if self.Kt_q % d == 0 and q_bytes(d) <= budget]
+        budget = free_l1 - L1_RESERVE - self.scratch_tiles * x_tile
+        # Mechanism cap (op_design.md): kb_q is the largest divisor of Kt_q <= KB_Q_MAX whose Q footprint fits
+        # (interm at its widest, fp32).
+        fits = [
+            d
+            for d in range(1, KB_Q_MAX + 1)
+            if self.Kt_q % d == 0 and _cb_bytes(_q_cbs(self, d, dtypes, ttnn.float32)) <= budget
+        ]
         if not fits:
             raise ValueError(f"indexer_fused: the Q block (Rb={self.Rb}, C={self.C}) does not fit L1")
         self.kb_q = max(fits)
-        a_bytes = (
-            self.R * self.Kt_a * bf16
-            + DEPTH_A * self.kb_a * (4 * bf8 + self.Hw * bf16)
-            + self.R * 4 * f32 * 4
-            + self.R * self.Hw * (f32 + bf16)
-            + self.R * (f32 + 4 * bf8)
-            + 9 * bf16
-        )
-        if a_bytes > budget:
+        if _cb_bytes(_a_cbs(self, dtypes)) > budget:
             raise ValueError(f"indexer_fused: the A band (R={self.R}, Kt_a={self.Kt_a}) does not fit L1")
 
     def rows_of(self, c):
@@ -205,73 +243,40 @@ class Plan:
         return (grp[t + 1] if t + 1 < self.G else None), (grp[t - 1] if t > 0 else None)
 
 
-class Resources:
-    """Persistent per-(mesh, plan) state: the exchange scratch on the A cells (send entries + four landing zones at
-    the same L1 address on every chip), the port mailboxes, the arrival counters and the ready counters. Created once
-    (zeroed, one synchronize); every call re-arms what it consumed."""
+def a_region_cells(gx, gy):
+    """Cells of the A region (right of the Q rectangle, rows 1 .. gy - 1): the upper bound on A cells."""
+    return (gx - Q_GRID[0]) * (gy - 1)
 
-    def __init__(self, plan: Plan):
+
+class MeshResources:
+    """Per-mesh persistent state, independent of the call shape: the four arrival counters on the whole A region, the
+    port ready counter and the port mailboxes on the whole port row. Created once per mesh (zeroed, one synchronize)
+    and never freed by a later call; every call re-arms what it consumed."""
+
+    def __init__(self, mesh):
         import torch  # host-side only
 
-        mesh = plan.mesh
-        R, E, Hw = plan.R, plan.E, plan.Hw
-        self.x_tile = ttnn.tile_size(EXCHANGE_DTYPE)
-        tiles = 3 * R * E
-        self.off_send = 0
-        self.off_land = {
-            (0, FWD): R * E,
-            (0, BWD): R * E + 4 * R,
-            (1, FWD): R * E + 8 * R,
-            (1, BWD): R * E + 8 * R + Hw * R,
-        }
-        mc = ttnn.MemoryConfig(
-            ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
-            ttnn.BufferType.L1,
-            ttnn.ShardSpec(plan.cells_crs, (tiles * 32, 32), ttnn.ShardOrientation.ROW_MAJOR),
-        )
-        self.scratch = ttnn.from_torch(
-            torch.zeros(plan.num_cells * tiles * 32, 32),
-            dtype=EXCHANGE_DTYPE,
-            layout=ttnn.TILE_LAYOUT,
-            device=mesh,
-            memory_config=mc,
-            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
-        )
-        words = plan.mailbox_slots * MAILBOX_SLOT_BYTES // 4
-        n_ports = len(plan.ports)
+        grid = mesh.compute_with_storage_grid_size()
+        gx, gy = grid.x, grid.y
+        a_crs = _rect(Q_GRID[0], 1, gx - 1, gy - 1)
+        port_row = _rect(0, 0, gx - 1, 0)
+        words = a_region_cells(gx, gy) * MAILBOX_SLOT_BYTES // 4
         mb_mc = ttnn.MemoryConfig(
             ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
             ttnn.BufferType.L1,
-            ttnn.ShardSpec(plan.ports_crs, (1, words), ttnn.ShardOrientation.ROW_MAJOR),
+            ttnn.ShardSpec(port_row, (1, words), ttnn.ShardOrientation.ROW_MAJOR),
         )
         self.mailbox = ttnn.from_torch(
-            torch.zeros(n_ports, words, dtype=torch.int32),
+            torch.zeros(gx, words, dtype=torch.int32),
             dtype=ttnn.uint32,
             layout=ttnn.ROW_MAJOR_LAYOUT,
             device=mesh,
             memory_config=mb_mc,
             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
         )
-        self.arrive_sems = [ttnn.create_global_semaphore(mesh, plan.cells_crs, 0) for _ in range(4)]
-        self.ready_sem = ttnn.create_global_semaphore(mesh, plan.ports_crs, 0)
+        self.arrive_sems = [ttnn.create_global_semaphore(mesh, a_crs, 0) for _ in range(4)]
+        self.ready_sem = ttnn.create_global_semaphore(mesh, port_row, 0)
         ttnn.synchronize_device(mesh)  # every counter is zero before any chip's first call increments a neighbour's
-
-    def release(self):
-        ttnn.deallocate(self.scratch)
-        ttnn.deallocate(self.mailbox)
-        self.arrive_sems = []
-        self.ready_sem = None
-
-    @property
-    def scratch_addr(self):
-        return int(self.scratch.buffer_address())
-
-    def landing_addr(self, part, d):
-        return self.scratch_addr + self.off_land[(part, d)] * self.x_tile
-
-    @property
-    def send_addr(self):
-        return self.scratch_addr + self.off_send * self.x_tile
 
     @property
     def arrive_addrs(self):
@@ -285,6 +290,42 @@ class Resources:
     @property
     def mailbox_addr(self):
         return int(self.mailbox.buffer_address())
+
+
+class Exchange:
+    """Per-call exchange scratch on the A cells: the send entries and the four landing zones, one L1 height-sharded
+    buffer at the same address on every chip (one mesh allocation). An op intermediate: allocated by the call, freed
+    when the caller drops it; the ready fence keeps every neighbour's writes inside this call's program."""
+
+    def __init__(self, plan: Plan):
+        R, E, Hw = plan.R, plan.E, plan.Hw
+        self.x_tile = ttnn.tile_size(EXCHANGE_DTYPE)
+        self.off_send = 0
+        self.off_land = {
+            (0, FWD): R * E,
+            (0, BWD): R * E + 4 * R,
+            (1, FWD): R * E + 8 * R,
+            (1, BWD): R * E + 8 * R + Hw * R,
+        }
+        mc = ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+            ttnn.BufferType.L1,
+            ttnn.ShardSpec(plan.cells_crs, (plan.scratch_tiles * 32, 32), ttnn.ShardOrientation.ROW_MAJOR),
+        )
+        self.scratch = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([plan.num_cells * plan.scratch_tiles * 32, 32]), EXCHANGE_DTYPE, ttnn.TILE_LAYOUT, plan.mesh, mc
+        )
+
+    @property
+    def scratch_addr(self):
+        return int(self.scratch.buffer_address())
+
+    def landing_addr(self, part, d):
+        return self.scratch_addr + self.off_land[(part, d)] * self.x_tile
+
+    @property
+    def send_addr(self):
+        return self.scratch_addr + self.off_send * self.x_tile
 
 
 def _cb(idx, dtype, pages, crs, page_size=None):
@@ -312,7 +353,8 @@ def _dm(risc, noc):
 
 def create_mesh_program_descriptor(
     plan: Plan,
-    res: Resources,
+    res: MeshResources,
+    xch: Exchange,
     *,
     hidden,
     qr,
@@ -343,8 +385,9 @@ def create_mesh_program_descriptor(
     a_group = kw_inj_crs.merge(plan.cells_crs)
     pos_page = int(kv.buffer_aligned_page_size())
     virt = lambda c: mesh.worker_core_from_logical_core(c)
-    q_interm_dtype = f32 if fp32_dest_acc_en else bf16
-    q_dest_limit = 4 if fp32_dest_acc_en else 8
+    q_fp32 = fp32_dest_acc_en or Q_FP32_ACCUMULATE
+    q_interm_dtype = f32 if q_fp32 else bf16
+    q_dest_limit = 4 if q_fp32 else 8
     q_sb_h, q_sb_w = _subblock(plan.Rb, plan.C, q_dest_limit)
     num_kb_q = plan.Kt_q // plan.kb_q
     eps_bits = _f32_bits(epsilon)
@@ -354,32 +397,15 @@ def create_mesh_program_descriptor(
 
     # port reader: position scratch + per served cell (x, y, count, served) + per entry (src, bytes, landing, sem)
     port_meta_bytes = META_STRIDE + plan.mailbox_slots * 16 * (1 + 2 * R)
-    cbs = [
-        # Q group (+ the qr injector, whose cb_qr_block is the multicast staging slot at the same address)
-        _cb(CB_QR_BLOCK, qr.dtype, DEPTH_Q * plan.Rb * plan.kb_q, q_group),
-        _cb(CB_WQB_BLOCK, wq_b.dtype, DEPTH_Q * plan.kb_q * plan.C, q_group),
-        _cb(CB_Q_INTERM, q_interm_dtype, plan.Rb * plan.C, q_group),
-        _cb(CB_Q_OUT, bf8, plan.Rb * plan.C, q_group),
-        # A group (+ the [wk | wp] injector, staging slots at the receivers' addresses)
-        _cb(CB_HIDDEN_BAND, hidden.dtype, R * plan.Kt_a, a_group),
-        _cb(CB_WK_BLOCK, wk.dtype, DEPTH_A * plan.kb_a * 4, a_group),
-        _cb(CB_WP_BLOCK, wp.dtype, DEPTH_A * plan.kb_a * Hw, a_group),
-        _cb(CB_META, ttnn.uint32, 1, a_group, page_size=META_STRIDE),
-        _cb(CB_GAMMA, gamma.dtype, 4, a_group),
-        _cb(CB_BETA, beta.dtype, 4, a_group),
-        _cb(CB_REDUCE_SCALER, bf16, 1, a_group),
-        _cb(CB_K_PARTIAL, f32, R * 4, a_group),
-        _cb(CB_W_PARTIAL, f32, R * Hw, a_group),
-        _cb(CB_K_SUM, f32, R * 4, a_group),
-        _cb(CB_K_CENT, f32, R * 4, a_group),
-        _cb(CB_K_SQ, f32, R * 4, a_group),
-        _cb(CB_LN_STAT, f32, R, a_group),
-        _cb(CB_K_CACHE, bf8, R * 4, a_group),
-        _cb(CB_WEIGHTS_OUT, bf16, R * Hw, a_group),
-        _cb(CB_META_WRITER, ttnn.uint32, 1, a_group, page_size=3 * META_STRIDE),
-        # exchange scratch (persistent, same address on every chip)
+    dtypes = call_dtypes(hidden, qr, wk, wp, gamma)
+    # Q group (+ the qr injector, whose cb_qr_block is the multicast staging slot at the same address); A group
+    # (+ the [wk | wp] injector, staging slots at the receivers' addresses)
+    cbs = [_cb(i, dt, n, q_group, ps) for i, dt, n, ps in _q_cbs(plan, plan.kb_q, dtypes, q_interm_dtype)]
+    cbs += [_cb(i, dt, n, a_group, ps) for i, dt, n, ps in _a_cbs(plan, dtypes)]
+    cbs += [
+        # exchange scratch (per call, same address on every chip)
         ttnn.cb_descriptor_from_sharded_tensor(
-            CB_KW_SEND, res.scratch, res.off_send * res.x_tile, R * E * res.x_tile, plan.cells_crs
+            CB_KW_SEND, xch.scratch, xch.off_send * xch.x_tile, R * E * xch.x_tile, plan.cells_crs
         ),
     ]
     for (part, d), idx in (
@@ -391,7 +417,7 @@ def create_mesh_program_descriptor(
         n = R * (4 if part == 0 else Hw)
         cbs.append(
             ttnn.cb_descriptor_from_sharded_tensor(
-                idx, res.scratch, res.off_land[(part, d)] * res.x_tile, n * res.x_tile, plan.cells_crs
+                idx, xch.scratch, xch.off_land[(part, d)] * xch.x_tile, n * xch.x_tile, plan.cells_crs
             )
         )
     cbs += [
@@ -463,7 +489,7 @@ def create_mesh_program_descriptor(
                 q_sb_w,
             ],
             config=ttnn.ComputeConfigDescriptor(
-                math_fidelity=math_fidelity, fp32_dest_acc_en=fp32_dest_acc_en, math_approx_mode=False
+                math_fidelity=math_fidelity, fp32_dest_acc_en=q_fp32, math_approx_mode=False
             ),
         )
         q_writer = ttnn.KernelDescriptor(
@@ -557,7 +583,6 @@ def create_mesh_program_descriptor(
                 CB_KW_SEND,
                 CB_K_SUM,
                 CB_K_CENT,
-                CB_K_SQ,
                 CB_LN_STAT,
                 CB_K_CACHE,
                 CB_WEIGHTS_OUT,
@@ -643,10 +668,10 @@ def create_mesh_program_descriptor(
             core_ranges=plan.ports_crs,
             compile_time_args=[CB_PORT_STAGE, CB_PORT_DESC, CB_PORT_META, R, Hw]
             + geo_ct
-            + [plan.L, res.x_tile, plan.slot_tiles, pos_page, MAILBOX_SLOT_BYTES, META_STRIDE, DEPTH_PORT]
+            + [plan.L, xch.x_tile, plan.slot_tiles, pos_page, MAILBOX_SLOT_BYTES, META_STRIDE, DEPTH_PORT]
             + _ta(kv),
-            common_runtime_args=[kv.buffer_address(), t, s, res.mailbox_addr, res.send_addr]
-            + [res.landing_addr(part, d) for part in (0, 1) for d in (FWD, BWD)]
+            common_runtime_args=[kv.buffer_address(), t, s, res.mailbox_addr, xch.send_addr]
+            + [xch.landing_addr(part, d) for part in (0, 1) for d in (FWD, BWD)]
             + arrive
             + [plan.num_cells]
             + cell_coords,
@@ -656,7 +681,7 @@ def create_mesh_program_descriptor(
         port_sender = ttnn.KernelDescriptor(
             kernel_source=str(KERNEL_DIR / "port_sender.cpp"),
             core_ranges=plan.ports_crs,
-            compile_time_args=[CB_PORT_STAGE, CB_PORT_DESC, payload, plan.slot_tiles, res.x_tile, DEPTH_PORT],
+            compile_time_args=[CB_PORT_STAGE, CB_PORT_DESC, payload, plan.slot_tiles, xch.x_tile, DEPTH_PORT],
             runtime_args=ps_rt,
             config=_dm(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.NOC_1),
         )
@@ -676,8 +701,15 @@ def create_mesh_program_descriptor(
                 plan.ring,
                 plan.L,
                 str(hidden.dtype),
+                str(qr.dtype),
                 str(wk.dtype),
                 str(wq_b.dtype),
+                str(wp.dtype),
+                str(gamma.dtype),
+                str(beta.dtype),
+                tuple(cache.shape),
+                repr(cache.memory_config()),
+                pos_page,
                 str(math_fidelity),
                 fp32_dest_acc_en,
                 eps_bits,
@@ -689,6 +721,7 @@ def create_mesh_program_descriptor(
                 DEPTH_Q,
                 DEPTH_A,
                 DEPTH_PORT,
+                Q_FP32_ACCUMULATE,
                 str(EXCHANGE_DTYPE),
             )
         )
