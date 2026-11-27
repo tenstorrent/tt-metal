@@ -49,7 +49,7 @@
 - **Compute config**: caller's HiFi fidelity; A compute always fp32 DEST; Q compute fp32 DEST (`Q_FP32_ACCUMULATE`, measured free)
 - **Golden baseline**: 137 supported_pass / 122 xfail_expected / 0 supported_fail / 0 xpass_drift / 0 xfail_wrong_mode (`verifier_report.json`); the one other failure, `test_regression.py::test_trace_replay`, is a harness L1-capture fixture mismatch (passes under `run_safe_pytest.sh`)
 
-### [ ] Refinement 1 — `rope_hadamard` variant (RoPE + Hadamard on keys and queries)
+### [x] Refinement 1 — `rope_hadamard` variant (RoPE + Hadamard on keys and queries)
 
 **Goal**: add `"rope_hadamard"` to `SUPPORTED["variant"]`, natively inside the existing device program (regime R1 of
 `op_design.md`). Keys: on each fin-k row, after `ln_apply_block` and before the bfloat8_b pack, apply interleaved RoPE
@@ -81,6 +81,13 @@ the GLM-5.3 and DeepSeek-V3.2 `LOOSE_CASES`.
 **Done when**: every `variant=rope_hadamard` golden cell passes (verifier: 0 xfail_expected left, 0 loud categories),
 `test_ring_mock.py` and `test_regression.py` stay green, the GLM-5.3 and DeepSeek-V3.2 loose cases pass correctness,
 and the Kimi nope perf case shows no regression.
+
+**Result**: `rope_hadamard` in SUPPORTED. Golden: 114/114 rope cells on this 2x2 cluster, `test_ring_mock.py` + `test_regression.py`
+33/33, all three LOOSE_CASES pass. Kimi nope perf case 44.78 → 44.73 µs fastest / 47.84 → 47.79 slowest (`eval.ccl_perf
+compare`: null within noise). Rope perf cases (5 experiments): GLM-5.3 58.1 µs fastest / 60.3 slowest (target 32.7),
+DeepSeek-V3.2 68.8 / 72.6 (target 47.0). GLM zones: the qr stream ends at ~50-53 µs on 32 whole-head Q cores, then
+~3.5 µs last-K-block compute + 4.8-5.9 µs rope stage + ~2.5 µs writes — the Q tail, not the constants' arrival
+(front-loading them was measured 2-3 µs slower).
 
 ### [ ] Refinement 2 — Unstarve the shared-operand reads (both injectors) on the perf-flagged case
 

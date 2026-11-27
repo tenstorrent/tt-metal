@@ -17,6 +17,7 @@ from ttnn.operations.indexer_fused import indexer_fused
 from tests.ttnn.unit_tests.operations.indexer_fused.test_indexer_fused import (
     DEEPSEEK,
     FABRIC_PARAMS,
+    GLM,
     KIMI,
     _axes,
     _inputs,
@@ -27,6 +28,14 @@ SHAPES = [
     pytest.param(_inputs(640, KIMI), id="kimi_S640"),
     pytest.param(_inputs(640, DEEPSEEK), id="deepseek_S640_H64"),
     pytest.param(_inputs(2560, KIMI), id="kimi_S2560"),
+]
+ROPE_SHAPES = [
+    pytest.param(_inputs(640, GLM), id="glm_S640"),
+    pytest.param(_inputs(640, DEEPSEEK), id="deepseek_S640_H64"),
+    pytest.param(_inputs(2560, KIMI), id="kimi_S2560"),
+]
+CASES = [pytest.param(p.values[0], "nope", id=f"{p.id}-nope") for p in SHAPES] + [
+    pytest.param(p.values[0], "rope_hadamard", id=f"{p.id}-rope_hadamard") for p in ROPE_SHAPES
 ]
 
 
@@ -57,9 +66,9 @@ def _measure(name, actual, expected, readback_dtype, fp32_dest_acc_en):
 @pytest.mark.parametrize("mesh_device", [system_mesh_shape()], indirect=True, ids=["system_mesh"])
 @pytest.mark.parametrize("weight_dtype", [ttnn.bfloat8_b, ttnn.bfloat16], ids=["w_bf8", "w_bf16"])
 @pytest.mark.parametrize("fp32_dest_acc_en", [False, True], ids=["bf16_dest", "fp32_dest"])
-@pytest.mark.parametrize("inputs", SHAPES)
-def test_precision_baseline(inputs, fp32_dest_acc_en, weight_dtype, mesh_device):
-    axes = _axes(0, ttnn.Topology.Linear, 1, fp32_dest_acc_en)
+@pytest.mark.parametrize("inputs,variant", CASES)
+def test_precision_baseline(inputs, variant, fp32_dest_acc_en, weight_dtype, mesh_device):
+    axes = _axes(0, ttnn.Topology.Linear, 1, fp32_dest_acc_en, variant)
     axes["weight_dtype"] = weight_dtype
     case = IndexerCase(inputs, mesh_device=mesh_device, extras={"seed": 7}, op=indexer_fused, **axes)
     mesh_shape = tuple(mesh_device.shape)

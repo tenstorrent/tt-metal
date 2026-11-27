@@ -70,6 +70,7 @@ void kernel_main() {
         // The packer is left L1-accumulating (matmul_block_helpers.inl); every later pack must overwrite.
         pack_reconfig_l1_acc(0);
         cb_push_back(cb_q_interm, Rb * C);
+        DeviceZoneScopedN("q_rope");
         indexer_fused::build_rot_ext<cb_trans, cb_rot, cb_rot_ext>(trans, rot, ext);
         cb_wait_front(cb_q_interm, Rb * C);
         for (uint32_t r = 0; r < Rb; r += rope_rows) {

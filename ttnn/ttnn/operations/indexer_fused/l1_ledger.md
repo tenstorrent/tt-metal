@@ -20,6 +20,22 @@ Symbols: `R = rows_per_a_core`, `E = 4 + Hw`, `Rb`, `Kt_a`, `kb_a` (largest divi
 | `cb_q_interm` | `Rb·C` | `Rb·C` (the accumulating output block) | {q_row: spans → Rb, q_col: spans → C, q_k: — (accumulated)} | Float32 (Q DEST is fp32: `Q_FP32_ACCUMULATE`) | compute | compute | call | cannot be `cb_q_out`: a bf8 out would round every K-block spill |
 | `cb_q_out` | `Rb·C` | `Rb·C` | {q_row: spans → Rb, q_col: spans → C} | Bfp8_b (output ABI) | compute | writer | call | aliasing `cb_qr_block` rejected: differing page format; 11 KiB |
 
+rope_hadamard (Refinement 1) Q core: `C = 4·heads_per_core` (whole heads: GLM/Kimi 32 Q cores, DeepSeek 64), `rr = rope_rows`
+(largest divisor of Rb ≤ `ROPE_ROWS_MAX` = 2 that fits, jointly with `kb_q`), `dr = min(DEPTH_ROPE = 2, Rb/rr)`:
+
+| CB | Capacity (pages) | Live set | Axis accounting | Page format | Producer | Consumer | Lifetime | Shares with / why not |
+|----|------------------|----------|-----------------|-------------|----------|----------|----------|-----------------------|
+| `cb_q_interm` | `Rb·C` | `Rb·C` | as above | Float32 | compute (matmul, tile-row major) | compute (rope stage, indexed) | call | rope reads it by offset: the fp32 matmul output is the rope input (no extra copy) |
+| `cb_q_out` | `dr·rr·C` | one chunk computing, one writing | {q_row: streams → rr window, q_col: spans → C} | Bfp8_b | compute (rope matmul) | writer (flush per chunk) | call | chunked so the writes overlap the rope compute (measured win) |
+| `cb_q_rope_cs` | `dr·4·rr` | `4·rr` per chunk (cos rows, then sin rows) | {q_row: streams → rr} | Float16_b | reader (mcast credit) / qr injector (source slots) | compute | after the matmul | shared by every Q core of the chip: multicast once, never per-core DRAM reads |
+| `cb_q_rot`, `cb_q_trans` | 16, 1 | 16, 1 | constant (D = 128) | Float16_b | reader (mcast credit) / injector source | compute (`build_rot_ext`) | rope stage | multicast once per chip |
+| `cb_q_rot_ext` | 24 | 24 (`[T@Rot rows 0..1 ; Rot]`, 6 x 4) | constant | Float16_b | compute | compute (rope matmul in1, retained across chunks) | rope stage | one producer (compute builds both parts: matmul then copy) |
+| `cb_q_rope_in` | `rr·heads·6` | one chunk | {q_row: spans → rr, q_col: heads x 6 K tiles} | Float16_b | compute (strided packs) | compute (rope matmul in0) | per chunk | bf16: the matmul's SrcB precision at HiFi2 |
+
+GLM (Rb 5, rr 1, kb_q 8, C 4): qr 160 + wq_b 68 + interm 80 + out 8.5 + cs 16 + rot/trans/ext 82 + rope_in 12 ≈ 427 KiB.
+Kimi S=2560 on a 2x2 mesh (Rb 40, rr 2, kb_q 2): 320 + 17 + 640 + 17 + 32 + 82 + 24 ≈ 1.13 MiB (the case that forced the chunked
+cs / output streams: whole-block cs + output was 1.51 MB at kb_q 1, over the ~1.30 MB budget).
+
 Q total: `2·Rb·kb_q·2048 + 2·kb_q·C·w + Rb·C·(4096 + 1088)` (w = 1088 bf8 / 2048 bf16 weights).
 Kimi (Rb 5, kb_q 8, C 2, bf8): 160 + 34 + 40 + 10.6 ≈ 245 KiB. S=2560 (Rb 20): 640 + 34 + 160 + 42 ≈ 876 KiB.
 Scales with Rb·kb_q (q_row x q_k) and Rb·C; `kb_q` is clamped down when the budget does not hold it.
@@ -43,6 +59,17 @@ Scales with Rb·kb_q (q_row x q_k) and Rb·C; `kb_q` is clamped down when the bu
 | `cb_k_cache` | `R·4` | `R_fin_k·4` | {a_row: spans → R, ln_ch: spans → 4} | Bfp8_b (cache ABI) | compute | writer | fin | packed in the destination format directly |
 | `cb_weights_out` | `R·Hw` | `R_fin_w·Hw` | {a_row: spans → R, kw_col: spans → Hw} | Float16_b (output ABI) | compute | writer | fin | fin-w combine packs straight into it |
 | `cb_kw_send`, `cb_landing_{k,w}_{fwd,bwd}` | `R·E`; `R·4` x2; `R·Hw` x2 | all entries of the call | {a_row: spans → R, kw_col: spans → 4 / Hw / E} | Float16_b (transport dtype; deliberate 16-bit page under fp32 DEST — partials may travel in bf16) | compute / reader (credit) | writer / compute | call | not local CBs: views into the per-call exchange scratch (below) |
+
+rope_hadamard A cells (fin-k rows only use them; every cell receives the rotation multicast):
+
+| CB | Capacity (pages) | Live set | Axis accounting | Page format | Producer | Consumer | Lifetime | Shares with / why not |
+|----|------------------|----------|-----------------|-------------|----------|----------|----------|-----------------------|
+| `cb_k_norm` | `R·4` | `R_fin_k·4` | {a_row: spans → R, ln_ch: spans → 4} | Float32 | compute (LayerNorm + β) | compute (rope, indexed) | fin | `cb_k_sum` / `cb_k_cent` rejected: their FIFO reuse wraps when `R_fin_k < R`, and the rope reads by offset |
+| `cb_a_rope_cs` | `4·R` | `4·R_fin_k` (cos rows, then sin rows) | {a_row: spans → R} | Float16_b | reader (DRAM, own rows' positions) | compute | fin | per-row: not shared across cells |
+| `cb_a_rot`, `cb_a_trans`, `cb_a_rot_ext` | 16, 1, 24 | same | constant | Float16_b | reader (mcast credit) / compute | compute | fin | multicast by the [wk\|wp] injector after the weights |
+| `cb_a_rope_in` | `6·R` | `6·R_fin_k` | {a_row: spans → R} | Float16_b | compute | compute (rope matmul) | fin | — |
+
+A rope adds `R·4·4096 + 4R·2048 + 41·2048 + 6R·2048` (R 1: 122 KiB; R 3: 202 KiB).
 
 A local total: `R·Kt_a·2048 + 2·kb_a·(4·w + Hw·2048) + R·(4·3 + Hw + 3)·4096 + R·(4·1088 + Hw·2048) + 9·2048 + 256`.
 Kimi (R 1, Kt_a 56, kb_a 14, Hw 1, bf8): 112 + 119 + 56 + 64 + 6.3 + 18 ≈ 375 KiB; plus the exchange scratch 30 KiB.
@@ -99,6 +126,8 @@ All per-core totals ≤ ~900 KiB on every INPUTS entry, under the Blackhole L1 b
 | positions (12 B) | 1 per kernel that needs them | must be read on device every call | 0 |
 | k / w partials | 0 | resident in L1 until sent or summed | A → port pulls: 15 rows x 10 KiB = 150 KiB; fabric: ring (G-1)/2·B per link direction (B = 51 KiB) |
 | q (0.70 MB out) | 1 write | packed bf8 straight to DRAM | 0 |
+| rope_hadamard: rotation + trans_matrix (34 KiB) | 2 (qr injector for the Q group, [wk\|wp] injector for the A cells) | the two groups have separate multicast channels | multicast once to each group |
+| rope_hadamard: cos / sin rows | 1 per chip for the Q rows (Rb x 4 tiles, qr injector); 1 per fin-k row on the A side (4 tiles) | Q rows are shared by every Q core; A rows are per cell | Q: multicast once in `rope_rows` chunks |
 | weights (10 KiB out) | 1 write | | 0 |
 | cache window (21.8 KiB out) | 1 write | only this device's stripe rows in the window | 0 |
 
@@ -138,3 +167,5 @@ Phase 0 builds rank 1 of each (hidden: the tied rank 2, which is the 20-core one
 | `cb_q_interm` | always Float32 (`Q_FP32_ACCUMULATE`) | removes the bf16 K-block accumulation bias; measured free on the perf case |
 | `DEPTH_PORT` | 8 (was 2) | the port batches every posted entry with one read barrier / one flush |
 | `kb_a` | `KB_A_MAX` = 14 (Kimi: 4 multicast rounds instead of 14) | measured 55.1 → 44.6 µs fastest chip |
+| rope_hadamard Q split | whole heads per Q core (`q_cols_per_core % 4 == 0`): 32 Q cores for H = 32, 64 for H = 64; nope keeps 64 x 2 | rope + rotation mix a head's 4 column tiles |
+| rope_hadamard stage | RoPE folded into the rotation matmul (K = 6: `[x0·s, x1·s, x0·c, x1·c, x2, x3] @ [T@Rot(0,:); T@Rot(1,:); Rot]`) | one matmul instead of x@T + mul/add + @Rot; valid because cos/sin are pair-constant and T only mixes within pairs |

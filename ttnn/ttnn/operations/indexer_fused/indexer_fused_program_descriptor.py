@@ -30,7 +30,8 @@ KB_A_MAX = 14  # hs_k block (tiles); the largest divisor of Kt_a <= this
 DEPTH_Q = 2  # cb_qr_block / cb_wqb_block depth (K-blocks)
 DEPTH_A = 2  # cb_wk_block / cb_wp_block depth (K-blocks)
 DEPTH_PORT = 8  # cb_port_stage / cb_port_desc depth (entries)
-ROPE_ROWS_MAX = 8  # rope_hadamard Q stage: tile-rows per rope + rotation pass (a divisor of Rb <= this that fits)
+ROPE_ROWS_MAX = 2  # rope_hadamard Q stage: tile-rows per rope + rotation pass (a divisor of Rb <= this that fits);
+# small chunks let the q writes overlap the rope compute (Rb=5: 1 row measured 0.7-2.5 us faster than 5)
 DEPTH_ROPE = 2  # rope_hadamard Q stage: cos / sin row chunks and bf8 output chunks in flight
 # Q matmul accumulates in fp32 DEST even under a bf16-DEST floor: measured free on the perf case (Q compute is off the
 # critical path) and it removes the +1.5% median magnitude bias of bf16 K-block accumulation in q.
