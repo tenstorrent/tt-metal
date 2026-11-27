@@ -5,7 +5,7 @@ first attempt, cherry-picked onto origin/ltx-rt aedc3555778; the one conflict, `
 `_set_sol_attention` in `pipeline_minimax_h3.py`, keeps both). Switch `MINIMAX_H3_STEP_CACHE="<threshold>[,<warmup
 steps>[,<max reused in a row>]]"`, unset = off. No notes commit on the branch: it lands on ltx-rt by fast-forward.
 
-CPU tests (11-27 10:15): `LD_LIBRARY_PATH=$W/build_Release/lib TT_METAL_HOME=$W PYTHONPATH=$PWD:$W/ttnn:$W/tools
+CPU tests (11-27 10:02): `LD_LIBRARY_PATH=$W/build_Release/lib TT_METAL_HOME=$W PYTHONPATH=$PWD:$W/ttnn:$W/tools
 python -m pytest --rootdir=. -q models/tt_dit/tests/unit/test_minimax_h3_step_cache.py
 models/tt_dit/tests/models/minimax_h3/test_scheduler_minimax_h3.py .../test_policy_minimax_h3.py` with
 W=/home/smarton/fasth3/data/t774/tree and the root's python_env: 201 passed, 1 skipped. The new test file on the base
