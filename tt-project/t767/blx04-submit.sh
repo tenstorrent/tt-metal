@@ -12,6 +12,11 @@ WD=$(get WORKDIR); ENV=$(get ENV); TO=$(get TIMEOUT); CMD=$(get CMD); NEEDS=$(ge
 [ -e $P/state/user-backup-done ] || { echo "device work stopped (user #360): no state/user-backup-done"; exit 75; }
 [ "${TTP_NO_DEVICE:-0}" != 1 ] || { echo "TTP_NO_DEVICE=1: this task holds no device"; exit 75; }
 $R/bin/fasth3-box-health blx04
+# Disk is checked here, before the submit, never inside the job: /home at most 93% used and 150 GB free, this task's data at most 20 GB.
+DR=/home/smarton/fasth3/data/t767
+use=$(df --output=pcent /home | tail -1 | tr -dc 0-9); [ "$use" -le 93 ] || { echo "/home at ${use}%: not submitting"; exit 75; }
+free=$(df --output=avail -BG /home | tail -1 | tr -dc 0-9); [ "${free:-0}" -ge 150 ] || { echo "/home ${free}G free: not submitting"; exit 75; }
+gb=$(timeout 60 du -sxBG $DR 2>/dev/null | cut -f1 | tr -dc 0-9); [ "${gb:-0}" -le 20 ] || { echo "$DR ${gb}G: not submitting"; exit 75; }
 ttp occupancy blx04 --step test >/dev/null || { echo "blx04 held by a live stream"; exit 75; }
 # #764's chain goes first (coordinator, 2026-11-26): hold while its newest cell is pending or refused, at most 12 min
 for i in $(seq 72); do

@@ -389,3 +389,16 @@ largest part and A/B it the same way (kernel-only arms need no rebuild: add them
   ideal at d 0.1 / 0.2 / 0.3 on both shapes, before and after.
 - Job count for update B: old plan 9 one-arm jobs; now 1 exabox run of at most 10 jobs (expected 6-8, about 60-80
   box-minutes) plus one CPU build, and at most 1 blx04 job of 10 min.
+
+## Run 3044 (03:00 PST 11-27): the exit-5 jobs, disk check moved before the submit
+- blx04 jobs 776, 781, 786 (chain ab4, tries 1-3) each ended in under 1 s with `[t767] /home at 86%`, exit 5: run767.sh's own
+  in-job check (at most 85% of /home). Job 786 started 10:52:02 UTC; the coordinator's edit to 93% reached run767.sh at
+  10:52:04 UTC (file mtime), two seconds later. No other copy of the script exists: the job runs tt-project/t767/run767.sh.
+- Fix: the three disk checks (93% of /home, 150 GB free, this task's data at most 20 GB) now sit in blx04-submit.sh, before
+  the submit; run767.sh has none. Dry run on the host at 03:01 PST: use 86, free 2095 G, own data 5 G: pass.
+- Chain ab4 (pid 811615) is on its 4th and last try (ab4.4), refused each minute while another FastH3 job is running or
+  queued on blx04 (t790's 789 behind sulphur's 788). Its job is the same batched A/B: base against s2nc at 10 s, two rounds.
+- Exabox run t767-batch-1127T100356: build 240190 done (COMPLETED 0, 30 min on a07u08); run job 240299 PENDING on
+  bh-glx-120-a07u08 behind t772's build 240294 (started 02:59 PST, limit 40 min) and other FastH3 jobs.
+- Next: `bash tt-project/t767/wake767.sh tt-project/state/runs/3029/sub767c.log` once either box has rows; then the
+  before/after table and the hand-off (budget: about $24 left of the $120 chain limit).
