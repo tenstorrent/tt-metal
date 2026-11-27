@@ -771,7 +771,12 @@ def _last_line(ahead, in_dry_pass, late):
 def pytest_testnodedown(node, error):
     """pytest-xdist controller: a worker has ended; print what its plugin said."""
     output = getattr(node, "workeroutput", {})
-    for line in output.get("precompile", ()):
+    lines = output.get("precompile", ())
+    reporter = node.config.pluginmanager.get_plugin("terminalreporter")
+    if lines and reporter is not None:
+        # The reporter may be in the middle of a line (the last test result): the worker's lines start on their own.
+        reporter.ensure_newline()
+    for line in lines:
         print(f"[{node.gateway.id}] {line}", flush=True)
     if "precompile_counts" in output:
         _STATE["run_counts"] = tuple(output["precompile_counts"])
