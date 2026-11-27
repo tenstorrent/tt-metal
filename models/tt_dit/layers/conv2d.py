@@ -553,6 +553,11 @@ class Conv2d(Module):
 
         fixed = self.fixed_slice_hw is not None
         if fixed:
+            # Fixed slices read a row-major input; the channel gather above
+            # leaves it tiled. Fixed slices are size-free, so the untilize is
+            # too.
+            if x.layout != ttnn.ROW_MAJOR_LAYOUT:
+                x = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT, runtime_shapes=True)
             num_slices = None
             slice_config = ttnn.Conv2dSliceConfig(
                 slice_height=self.fixed_slice_hw[0], slice_width=self.fixed_slice_hw[1]
@@ -680,13 +685,11 @@ def warm_fixed_slice_flatten(
     output channel count in ``channels``.
 
     With fixed slices the flatten is a tiled reshape that serves every shape
-    with the same channel count and at least one output tile per core, but it
-    runs only where the width is not whole tiles, so a model warmed at a size
-    whose widths are whole tiles would build its entries at the first new size.
-    This one covers bfloat16 in DRAM."""
+    with the same channel count, but it runs only where the width is not whole
+    tiles, so a model warmed at a size whose widths are whole tiles would build
+    its entries at the first new size. This one covers bfloat16 in DRAM."""
     for c in dict.fromkeys(channels):
-        # 128 rows of 40 pixels, not whole tiles, and 160 output tile rows, at
-        # least one per core on any chip.
+        # 128 rows of 40 pixels, not whole tiles.
         x = ttnn.from_torch(
             torch.zeros(1, 128, 40, c),
             dtype=dtype,
