@@ -1,0 +1,8 @@
+ID=t864-decode
+TASK=t864
+CONFIG=t864-decode
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t864
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t864/run864.sh
+NEEDS=/home/smarton/models/minimax-h3,/home/smarton/models/10eros-max/10Eros_Max_h3_8stepTURBO_beta7_fix1.safetensors
