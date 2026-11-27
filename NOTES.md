@@ -12,7 +12,7 @@ Finding 1 (cuts, CPU only): done.
   that `test_bucketed_attention_pins` already makes was left.
 - `9946d9659952`: that test's docstring rewrapped to 120 columns (ponytail note). Code head: `9946d9659952`.
 - The two test files: 23 passed on `9946d9659952` (run 3190 `out/clip-1.log`). `ttp checks` on `45abe222602b`: rc 0
-  (the 7 `test_ltx_dit_trace_reload.py` failures are on the base too); rerun on `9946d9659952` started 10:35 PST.
+  (the 7 `test_ltx_dit_trace_reload.py` failures are on the base too); rerun on `9946d9659952`: rc 0 too (run 3190 `checks.json`).
 - Ponytail lane (opus, fresh context): no block findings.
 
 Finding 2 (fl2v on blx04 with the defaults): chain running.
@@ -33,10 +33,20 @@ Next (the wake after the chain ends):
    tt-project/t858/look858.py` writes `/home/smarton/fasth3/data/t769/fl2v858/strip_f<n>.png` and `ends_f<n>.png`
    (given first and last images beside the clips' frames). Read the PNGs: first and last frames follow the given
    images, no seams or artifacts, defaults not worse than off.
-4. Pass: write the numbers and clip paths here and in the hand-off, add 'fl2v checked on blx04 job <id>' to the
-   landing spec (run 3171's result.json `followups[0].spec`, with the two #858 commits under stage 1, picked last,
-   and 23 tests instead of 36). Fail: quote the log, do not widen the work; hand back with the pick between sweeping
+4. Pass: write the numbers and clip paths here and in the hand-off. The follow-ups for the hand-off come from
+   `python -I tt-project/t858/followups858.py "fl2v checked on blx04 jobs <ids>: <one line>"` (root commit
+   e0ec989ae50): run 3171's landing spec with the code head `9946d9659952`, `45abe222602b` split by stage, 23 tests,
+   and the pick test below; the held draft-PR spec unchanged. Fail: quote the log, do not widen the work; hand back with the pick between sweeping
    the pins at 9728 and 6592 rows and keeping fl2v on today's settings.
+
+Pick test (10:45 PST, temp worktree, removed): on origin/ltx-rt `98bac7b10f3e` the ten code commits pick cleanly in
+history order, tree `2112de08aef2` (23 passed). By stage: stage 1's three commits plus `45abe222602b`'s hunks in
+`agmm_config.py` and `test_minimax_h3_agmm_pins.py` give tree `267cb9379719` (18 passed); stage 2's five plus the
+rest of `45abe222602b` and `9946d9659952` give the same final tree.
+
+First fl2v result (job 856, defaults, 10 s): 18.57 s e2e (denoising 15.33, VAE decode 2.38), about 1907 ms/step, no
+crash; first frame against the given first image 29.4 dB, last 31.9 dB. Job 858 (off switches, 10 s) went in at
+10:33 PST.
 
 ## State 2026-11-27 09:50 PST (run 3171): finished, read this first
 
