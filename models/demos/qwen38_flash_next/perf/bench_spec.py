@@ -119,6 +119,7 @@ def run(gen, a):
             "split": plain_split,
             "ms_per_token": 1e3 * plain.decode_s / out_tokens,
             "seconds": time.perf_counter() - t0,
+            "tokens": plain.tokens.tolist(),  # [users, osl]: the greedy reference for offline near-tie checks
         },
         "spec": {},
     }
@@ -152,6 +153,8 @@ def run(gen, a):
             "first_difference": first_difference.tolist(),
             "first_difference_median": float(first_difference.float().median()),
             "users": int(same.numel()),
+            # the users that leave the plain output: their tokens (the rest equal plain["tokens"])
+            "tokens_differing": {u: spec.tokens[u].tolist() for u in differs.any(dim=1).nonzero().flatten().tolist()},
             **mean_user_rate(gen, spec, result["plain"]["ms_per_token"]),
         }
     if a.policy:
