@@ -209,12 +209,26 @@ void kernel_main() {
                     l_local),
                 1);
         } else {
+#ifdef SM_LAYER_S2
+            // SM_LAYER_S2 (LayerIo(sender2=...); layer_attn AttnLayer(link2=True)): the chip has a SECOND sender core,
+            // on the fabric's second link, whose coordinator sends the head groups of a mask (three common runtime
+            // arguments at index tbl_s2: the mask, the core's NoC x, y). A partial of such a group is counted there.
+            constexpr uint32_t TBL_S2 = get_named_compile_time_arg_val("tbl_s2");
+            const bool second = ((get_common_arg_val<uint32_t>(TBL_S2) >> group) & 1u) != 0;
+            noc_semaphore_inc(
+                get_noc_addr(
+                    get_common_arg_val<uint32_t>(second ? TBL_S2 + 1 : TBL_L + 1),
+                    get_common_arg_val<uint32_t>(second ? TBL_S2 + 2 : TBL_L + 2),
+                    l_cgroup + 4 * group),
+                1);
+#else
             noc_semaphore_inc(
                 get_noc_addr(
                     get_common_arg_val<uint32_t>(TBL_L + 1),
                     get_common_arg_val<uint32_t>(TBL_L + 2),
                     l_cgroup + 4 * group),
                 1);
+#endif
 #ifdef SM_LAYER_PUSH
             push_due = true;
 #endif

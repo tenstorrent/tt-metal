@@ -78,6 +78,14 @@ CHIPS = L.CHIPS
 
 # ---- cores (PLAN.md section 3) -------------------------------------------------------------------------------------
 SENDER = (6, 8)
+# the chip's SECOND sender core (AttnLayer(link2=True) / HY4_LINK2=1; the lead's rule of 2026-11-27: the collective's
+# sender kernel unchanged, on the fabric's link 1 only, the first sender on link 0 only): a core of the post
+# rectangle that no unit, hub or sender of P2 uses ((5, 9): the MoE hub's core in the MLP program; (6, 9), the other
+# spare core of the rectangle, holds the model's canary in P2); in P2 it runs the sender and a second X4
+# coordinator, with two column staging slots at the END of its arena copy ([167,936, 307,200): no new L1 tensor;
+# the MoE hub's x and output ranges on that core are [0, 196,608): the slots lie over the output range's last
+# 28,672 B, which nothing reads between an MLP program and the next one: P2 runs between them)
+SENDER2 = (5, 9)
 REDUCE = [(6, 4), (6, 5), (6, 6), (6, 7)]
 PRE_RECT, PRE_HUB = ((0, 0), (3, 3)), (3, 3)
 QUERY_RECT, QUERY_HUB = ((7, 0), (10, 3)), (10, 3)
@@ -596,6 +604,7 @@ class AttnLayer:
         act_unicast=None,
         post_unicast=None,
         x4=None,
+        link2=None,
     ):
         """parse_only: every chip's sender is built parse-only (layer_common Sender(parse_page=...)): it writes its
         argument table as it read it to arena offset A_PARSE on the sender core and sends nothing; ``parsed`` then
@@ -821,6 +830,10 @@ class AttnLayer:
         # site by 6.7 us; x reaches the root's pre hub about 50 us after the start, the stream of a unit takes
         # under 20). The environment's HY4_ATTN_ROOT_HOLD_US, else 26 with whole-stream rings and 0 without.
         self.post_hold_us = float(os.environ.get("HY4_ATTN_POST_HOLD_US", "0"))
+        # link2 (HY4_LINK2=1; 8 rows, x4 "col", every chip present or not): X4's column ops of a chip are dealt over the
+        # fabric's two links: the groups of _col_planes' second set go through SENDER2 (link 1), the others, the row
+        # op and X5 through SENDER (link 0) as before
+        self.link2 = (os.environ.get("HY4_LINK2") == "1" if link2 is None else bool(link2)) and rows == L.ROWS
         self.root_hold_us = float(os.environ.get("HY4_ATTN_ROOT_HOLD_US", "26" if self.proj_ring == "all" else "0"))
         # act_unicast: the query group's nope units hand their tiles to their head's absorption units by unicasts
         # (fused/projections ProjProgram(act_unicast=True)) instead of four multicasts over the group's rectangle at
@@ -1917,6 +1930,28 @@ class AttnLayer:
         """The mask of the chips of head group ``group`` (mesh row) that take part: bit j = the chip of column j."""
         return sum(1 << (self.topo.chip(c) % 4) for c in self.topo.chips if self.topo.chip(c) // 4 == group)
 
+    def col_planes(self, coord, groups):
+        """{g: 0 | 1}: the fabric link (routing plane) of this chip's column op to head group g's owner, for the
+        groups it sends. The ops are dealt so that the payload-hops of each first-hop direction are split as evenly
+        as the ops allow (longest first, alternately): the bytes on the busiest directed link of a plane are what
+        bounds the stage. Without link2: every op on link 0."""
+        if not self.link2:
+            return {g: 0 for g in groups}
+        rows_n = self.topo.mesh_shape[0]
+        r, c = coord
+        node = lambda p: self.mesh.get_fabric_node_id(ttnn.MeshCoordinate(*p))
+        by_direction = {}
+        for g in groups:
+            hops = min((g - r) % rows_n, (r - g) % rows_n)
+            by_direction.setdefault(ttnn.get_eth_forwarding_direction(node(coord), node((g, c))), []).append((hops, g))
+        planes, load = {}, [0, 0]
+        for direction in sorted(by_direction, key=lambda d: -sum(h for h, _ in by_direction[d])):
+            for hops, g in sorted(by_direction[direction], reverse=True):
+                plane = 0 if load[0] <= load[1] else 1
+                planes[g] = plane
+                load[plane] += hops
+        return planes
+
     def col_sequence(self, r):
         """The 7 other head groups (mesh rows of the column) in the order the chip of mesh row ``r`` serves its
         column ops of X4 (AttnLayer(col_order=))."""
@@ -1960,6 +1995,11 @@ class AttnLayer:
         quad, col2, push = self.x4 == "quad", self.x4 in ("col2", "push"), self.x4 == "push"
         has_opp = quad and self.x4q_partners(coord)[2] is not None
 
+        # (link2: the head groups whose column op leaves through the second sender core: their partials are counted there)
+        s2_mask = 0
+        if stage == "all" and self.link2 and not (r16 or col2 or quad or self.virtual is not None or self.parse_only):
+            planes = self.col_planes(coord, [g for g in self.col_sequence(r) if g in rows])
+            s2_mask = sum(1 << g for g, plane in planes.items() if plane)
         # sparse attention: queries from the landings, partials at a fixed address
         lio = LayerIo(
             arena,
@@ -1977,6 +2017,7 @@ class AttnLayer:
             stamps=t.word_address(tp.W_STAMP) if self.timing else None,
             # (the K relay's memory: the reader cores' arena copies, which have no role on an 8-row layout)
             relay=self.at(A_K_RELAY) if lay.cap == L.ROWS and sm.k_relay else None,
+            sender2=(SENDER2, s2_mask) if s2_mask else None,
             early=self.early_q,
             x4q=(c, [self.at(A_X4Q_PIECES + k * X4Q_PIECE) for k in range(4)]) if self.x4 == "quad" else None,
             # (cb_over: the attention cores' query pages and partial buffers in the arena's range above every role
@@ -2046,9 +2087,27 @@ class AttnLayer:
             col_chunk = PART if col2 else chunk
             sequence = self.col_sequence(r)
             assert sorted(sequence) == [g for g in range(topo.mesh_shape[0]) if g != r] and len(sequence) == 7
+            # (link2: the column ops of plane 1 go through the second sender core, from its own two staging slots)
+            link2 = self.link2 and not (r16 or col2 or virtual or self.parse_only)
+            planes = self.col_planes(coord, [g for g in sequence if g in rows]) if link2 else {}
+            sender2, col_ops2 = None, {}
+            if any(planes.values()):
+                sender2 = Sender(self.mesh, coord, SENDER2, ready, self.wait_limit, served=self.aword(W_SERVED), link=1)
             # this chip's partials of head group g: to the chip of mesh row g in its column, in the order they are served
             # (the coordinator fills the two staging slots in turn in that order)
             for g in [g for g in sequence if g in rows]:
+                if planes.get(g):
+                    col_ops2[g] = sender2.op(
+                        self.at(lay.arena - 2 * GROUP_BYTES) + (len(col_ops2) % 2) * GROUP_BYTES,
+                        GROUP_BYTES,
+                        col_chunk,
+                        MERGE[r],
+                        self.at(lay.m_col),
+                        self.aword(W_COLARR),
+                        [unicast((g, c))],
+                        own=False,
+                    )
+                    continue
                 slot = self.at(lay.col) + (0 if r16 else (len(col_ops) % 2) * GROUP_BYTES)
                 if col2:
                     slot = self.at(lay.staging)
@@ -2103,7 +2162,9 @@ class AttnLayer:
                 + ([self.aword(W_HAND)] if r16 else [])
                 + [col_ops.get(g, NONE) for g in range(8)]
                 + [att(u, 0) for u in range(L.ROWS)]
-                + ([] if r16 else sequence)
+                # (a group of the second sender is not this coordinator's: its place in the order holds the chip's own
+                # group, which the coordinator skips)
+                + ([] if r16 else [r if g in col_ops2 else g for g in sequence])
             )
             coord_kernel = "attn_coord16.cpp" if r16 else "attn_coord.cpp"
             coord_defines = []
@@ -2134,6 +2195,21 @@ class AttnLayer:
             desc.kernels = list(desc.kernels) + [
                 self._dm(coord_kernel, tp.core_set([SENDER]), rt, b1, ttnn.NOC.NOC_1, defines=coord_defines)
             ]
+            if sender2 is not None:
+                # the second sender core's coordinator: the same kernel, its groups only, no row op
+                x2, y2 = SENDER2
+                rt2 = ttnn.RuntimeArgs()
+                rt2[x2][y2] = (
+                    [r, self.at(lay.att_final), PART, self.at(lay.arena - 2 * GROUP_BYTES), GROUP_BYTES, ready, NONE]
+                    + [col_ops2.get(g, NONE) for g in range(8)]
+                    + [att(u, 0) for u in range(L.ROWS)]
+                    + [g if g in col_ops2 else r for g in sequence]
+                )
+                desc.kernels = list(desc.kernels) + [
+                    self._dm("attn_coord.cpp", tp.core_set([SENDER2]), rt2, b1, ttnn.NOC.NOC_1)
+                ]
+                sender2.finish(desc)
+                self.parsed[("p2s2", coord)] = sender2.parsed
             # the merge cores
             ct = [len(rows), len(cols), M_ACC_MS, M_ACC_O, M_SEND_MS, M_SEND_O, M_SINK, M_FINAL, M_IN]
             col_mask, row_mask = sum(1 << g for g in rows), sum(1 << k for k in cols)

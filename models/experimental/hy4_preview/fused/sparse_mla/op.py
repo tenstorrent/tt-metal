@@ -144,6 +144,7 @@ class LayerIo:
         mask=None,
         stamps=None,
         relay=None,
+        sender2=None,
         early=False,
         x4q=None,
         push=None,
@@ -173,6 +174,9 @@ class LayerIo:
         # relay: the L1 address (the same on every reader core) of persistent memory for the K relay of a two-converter
         # S-block (kernels/sm_mcast.cpp SM_K_RELAY: K_RELAY_BYTES of it), or None
         self.relay = None if relay is None else int(relay)
+        # sender2: (core, mask of head groups) of the chip's second sender core (the fabric's second link), or None:
+        # an attention core counts the final partial of a group of the mask there (kernels/sm_attn_io.cpp SM_LAYER_S2)
+        self.sender2 = None if sender2 is None else (tuple(sender2[0]), int(sender2[1]))
         self.mask = None if mask is None else int(mask)
         self.arena, self.final_offset = arena, int(final_offset)
         self.q_go, self.q_landing, self.local_word, self.group_words = (
@@ -735,6 +739,13 @@ class SparseMla:
                 assert not layer_rows and len(layer_io.merge_cores) == cfg.groups, "the pair pieces: 8 token rows"
                 io_defines += [("SM_LAYER_X4Q", "1")]
                 io_rt += [layer_io.x4q[0]] + layer_io.x4q[1]
+        named_io = list(named_a)
+        if layer_io is not None and layer_io.sender2 is not None:
+            assert not layer_rows and layer_io.x4q is None and layer_io.push is None, "the second sender: the col form"
+            s2 = noc(layer_io.sender2[0])
+            named_io += [("tbl_s2", len(io_rt))]
+            io_defines += [("SM_LAYER_S2", "1")]
+            io_rt += [layer_io.sender2[1], s2.x, s2.y]
         k_defines, k_args = self._selection_form(ranges, counts, 1 + len(self.coords))
         io_form_defines, io_form_args = self._selection_form(ranges, counts, len(io_rt))
         io_defines, io_rt = io_defines + io_form_defines, io_rt + io_form_args
@@ -807,7 +818,7 @@ class SparseMla:
                         kernel_source=KERNEL_DIR + "sm_attn_io.cpp",
                         core_ranges=cores,
                         compile_time_args=io_ct,
-                        named_compile_time_args=named_a,
+                        named_compile_time_args=named_io,
                         defines=io_defines + (fwd + [("SM_FWD_TAKE", "8")] if fwd else []),
                         common_runtime_args=io_rt,
                         config=_dm(ttnn.DataMovementProcessor.RISCV_1, io_noc),
