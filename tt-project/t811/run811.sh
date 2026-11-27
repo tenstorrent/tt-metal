@@ -1,5 +1,5 @@
 #!/bin/bash
-# t811 blx04 broker job: the repo's H3 e2e test (test_t2va_e2e_wall[4x8], unmodified) with Sol off (the default) on
+# t811 blx04 broker job: the repo's H3 e2e test (test_t2va_e2e_wall[NOTSET-4x8], unmodified) with Sol off (the default) on
 # the landing head of task 794's fix, then the same test on its base (origin/ltx-rt 89c4371ab162) and a byte compare
 # of the two arms' files. 10Eros-Max as sulphur serves it: 6 s (158 frames), 1344x768, 9 steps, seed 0, 2 measured
 # runs per arm, each arm its own model load.
@@ -14,7 +14,7 @@ set -o pipefail
 R=/home/smarton/fasth3/data/t811; B=/home/smarton/fasth3/tt-metal/tt-project/worktrees/t764
 WL=/home/smarton/fasth3/tt-metal/tt-project/worktrees/t811-land
 WB=/home/smarton/fasth3/tt-metal/tt-project/worktrees/t811-base
-LAND_TREE=ed783281f3a2196f3edd3996f8be28fdc20127f6; BASE=89c4371ab162f8f12420b22a0eefdbc696b9f4ca
+LAND_TREE=ae2c5ed282a42c05d7fd770ecd8863d1a9e3f3b9; BASE=db64696263a9df4e32f72cee51e6ea8b4281a564
 T0=$(date +%s); END=$((T0 + ${T811_BUDGET:-570}))
 [ "$(git -C $WL rev-parse 'HEAD^{tree}')" = $LAND_TREE ] || { echo "[t811] $WL is not at tree $LAND_TREE"; exit 3; }
 [ "$(git -C $WB rev-parse HEAD)" = $BASE ] || { echo "[t811] $WB is not at $BASE"; exit 3; }
@@ -29,7 +29,7 @@ export TT_METAL_HOME=$B PYTHONDONTWRITEBYTECODE=1 TMPDIR=$R/tmp HF_HUB_OFFLINE=1
 export TT_METAL_CACHE=$R/jit
 unset H3_SOL_ATTN H3_SOL_TAU MINIMAX_H3_SDPA_MM_FIDELITY MINIMAX_H3_RECAPTURE_KEEPS_AUDIO MINIMAX_H3_DIT_FSDP \
   MINIMAX_H3_TOPOLOGY MINIMAX_H3_ADALN_PRECOMPUTE MINIMAX_H3_ADALN_PRECOMPUTE_ROWS SLURM_JOB_ID \
-  H3_E2E_PROMPT RUN_VBENCH
+  H3_E2E_PROMPT RUN_VBENCH H3_VAE_ASSEMBLE_BESIDE_DECODE
 for v in $(env | grep -oE '^H3_SOL_[A-Z0-9_]*'); do unset $v; done
 export MINIMAX_H3_MODEL_PATH=/home/smarton/models/minimax-h3
 export H3_TRANSFORMER_FILE=/home/smarton/models/10eros-max/10Eros_Max_h3_8stepTURBO_beta7_fix1.safetensors
@@ -52,12 +52,13 @@ arm() {  # <label> <worktree>: one pytest process, the e2e test at that worktree
   echo "[t811] arm=$L host=$(hostname) commit=$(git -C $W rev-parse HEAD) built=dd353bb06b04 $(date -u '+%F %T') UTC, $left s" | tee $LOG
   env | grep -E '^(MINIMAX|TT_|HF_|H3_|LTX_|PYTHONPATH|HOME)' | sort >> $LOG
   timeout --foreground -k 10 $((left - 5)) python -u -m pytest -c $W/pytest.ini --rootdir=$W -sv -p no:cacheprovider \
-    --timeout=$((left - 15)) "$W/models/tt_dit/tests/models/minimax_h3/test_e2e_wall_minimax_h3.py::test_t2va_e2e_wall[4x8]" \
+    --timeout=$((left - 15)) "$W/models/tt_dit/tests/models/minimax_h3/test_e2e_wall_minimax_h3.py::test_t2va_e2e_wall[NOTSET-4x8]" \
     2>&1 | tee -a $LOG; prc=${PIPESTATUS[0]}
   grep -E 'H3_E2E \{' $LOG | sed 's/^.*H3_E2E //' | cut -c1-900
   echo "[t811] $L rc=$prc" | tee -a $LOG
   if [ "$prc" = 0 ] && grep -qE "^=+ 1 passed" $LOG && ! grep -qE "^=+ .*(failed|error|skipped)" $LOG; then
     (cd $H/h3_e2e_wall && md5sum run*/video.y4m run*/audio.wav) > $OUT/md5-$L.txt || return 6
+    [ $L = head ] && mv "$(ls $H/h3_e2e_wall/run*/video.y4m | head -1)" $OUT/head-run0.y4m  # kept for the seam look
     rm -f $H/h3_e2e_wall/run*/video.y4m; touch $OUT/$L.ok; return 0
   fi
   return ${prc/#0/6}
@@ -69,9 +70,11 @@ left=$((END - $(date +%s))); need=$(((took > 150 ? took : 150) + 40))
 if [ ! -e $OUT/base.ok ] && [ $left -lt $need ]; then
   echo "[t811] base arm skipped: $left s left, it needs $need s"; echo "T811_EXIT=0"; exit 0
 fi
+# The base arm is the ltx-rt tip without the fix, assembling the clip after the decode (the path before #824).
+export H3_VAE_ASSEMBLE_BESIDE_DECODE=0
 arm base $WB; rc=$?
 [ $rc = 0 ] || { echo "T811_EXIT=$rc (base arm)"; exit $rc; }
 if cmp -s $OUT/md5-head.txt $OUT/md5-base.txt; then
-  echo "[t811] head and base wrote the same bytes:"; cat $OUT/md5-head.txt; echo "T811_EXIT=0"; exit 0
+  echo "[t811] head (defaults) and base (tip, clip assembled after decode) wrote the same bytes:"; cat $OUT/md5-head.txt; echo "T811_EXIT=0"; exit 0
 fi
 echo "[t811] head and base files differ:"; diff $OUT/md5-head.txt $OUT/md5-base.txt; echo "T811_EXIT=8"; exit 8
