@@ -13,20 +13,24 @@ module is the only Flash-Next code that reads these environment variables (tests
 | QWEN38_SPARSE_MIN_TOKENS      | fewest tokens per row of a sparse MoE pass | 1024    |
 | QWEN38_MULTICORE_ROUTER       | multicore TopK MoE router                  | 1       |
 | QWEN38_FUSED_SHARED_EXPERT    | shared expert gate/up/scale as one linear  | 1       |
-| QWEN38_FUSED_HC               | fused hyper-connection programs in decode  | 0       |
+| QWEN38_FUSED_HC               | fused hyper-connection programs in decode  | 1       |
 | QWEN38_MOE_DECODE_L1          | decode MoE routed-path intermediates in L1 | 1       |
 | QWEN38_MOE_DECODE_GLUE        | decode MoE: split view, k-sum as a matmul  | 1       |
+| QWEN38_FUSED_ROUTER_TAIL      | decode MoE router tail as one program      | 1       |
 | QWEN38_FUSED_PROJ             | fused attention / GDN input projections    | 1       |
 | QWEN38_NGRAM_PRELOAD          | n-gram table into the page cache at start  | 1       |
 | QWEN38_NGRAM_PRELOAD_WAIT_S   | most seconds startup waits for the preload | 300     |
 | QWEN38_FUSED_BOUNDARY         | decode block boundaries (needs FUSED_HC)   | 0       |
 | QWEN38_ASYNC_TP_REDUCE        | async TP all-reduce in decode (row layout) | 0       |
-| QWEN38_DECODE_MATMUL_1D       | 1D program configs, decode projections     | 1       |
 | QWEN38_ROW_SPLIT              | row-split prefill at concurrency 1 (vLLM)  | 1       |
 | QWEN38_SPLIT_MIN_TOKENS       | shortest prompt that takes the row split   | 2048    |
 | QWEN38_SPARSE_FABRIC2D        | fabric-2D dispatch / combine (sparse MoE)  | 1       |
 | QWEN38_FABRIC_PAYLOAD_BYTES   | fabric packet payload (bytes, experiments) | -       |
+| QWEN38_DECODE_MATMUL_CONFIGS  | tuned decode matmul configs (slot layout)  | 1       |
+| QWEN38_FUSED_CANDIDATES       | sampling candidates from one program pair  | 1       |
 | QWEN38_TRACE_REGION_SIZE      | trace region the traced decode needs       | 700 MB  |
+| QWEN38_DEVICE_TOKEN_FEEDBACK  | greedy ids merged and fed back on device   | 1       |
+| QWEN38_DEVICE_SAMPLING        | sampled tokens drawn on device (vLLM)      | 0       |
 | QWEN38_HF_OVERRIDES           | RoPE without vLLM (none: config.json's)    | YaRN    |
 | QWEN38_PREFIX_CACHE           | prefix caching on the vLLM server          | 0       |
 | QWEN38_PREFIX_CACHE_SNAPSHOTS | GDN / PLE state snapshots per user (cache) | 4       |
@@ -70,6 +74,11 @@ FUSED_HC_ENV = "QWEN38_FUSED_HC"
 # ops (the expert split of the activations as a view, the routing-weighted sum over k as one matmul).
 MOE_DECODE_L1_ENV = "QWEN38_MOE_DECODE_L1"
 MOE_DECODE_GLUE_ENV = "QWEN38_MOE_DECODE_GLUE"
+# Decode MoE router tail as one program (tt/fused/router_tail.py): softmax, top-k, renormalization and the casts /
+# layouts after the router matmul, instead of ~10 programs with a single-core gather. On by default: replay matches
+# eager, the traced slot decode matches HF, serving compiles nothing after start-up, and decode at ISL 8192 / batch 32
+# takes 76.0 ms per step against 78.0 ms with the multicore router (same code, 2026-11-26).
+FUSED_ROUTER_TAIL_ENV = "QWEN38_FUSED_ROUTER_TAIL"
 # One input-projection matmul per layer: the GDN's [qkv | z | a | b] and the one-user-per-chip attention's
 # [q | k | v | gate] weights, interleaved in DRAM (Galaxy sets no DRAM-sharded weights, which used to turn both off).
 FUSED_PROJ_ENV = "QWEN38_FUSED_PROJ"
@@ -84,14 +93,16 @@ NGRAM_PRELOAD_WAIT_ENV = "QWEN38_NGRAM_PRELOAD_WAIT_S"
 # (DecodeBoundary); it composes the fused hyper-connection programs, so it needs QWEN38_FUSED_HC=1.
 FUSED_BOUNDARY_ENV = "QWEN38_FUSED_BOUNDARY"
 ASYNC_TP_REDUCE_ENV = "QWEN38_ASYNC_TP_REDUCE"
-# The decode projections the Galaxy sweep validated (GDN separate qkvz / out, slot attention k / v / out) with the 1D
-# configs of tt/decode_matmul.py instead of the TTNN default ones.
-DECODE_MATMUL_1D_ENV = "QWEN38_DECODE_MATMUL_1D"
 ROW_SPLIT_ENV = "QWEN38_ROW_SPLIT"
 SLOT_PREFILL_CACHE_ENV = "QWEN38_SLOT_PREFILL_CACHE"
 SPLIT_MIN_TOKENS_ENV = "QWEN38_SPLIT_MIN_TOKENS"
 TRACE_REGION_SIZE_ENV = "QWEN38_TRACE_REGION_SIZE"
 HF_OVERRIDES_ENV = "QWEN38_HF_OVERRIDES"
+# Device token feedback: the decode step's greedy ids merged on device and fed to the next step through one token-id
+# tensor every QSA width's trace shares; the host writes ids only when they differ (RunConfig.device_token_feedback).
+DEVICE_TOKEN_FEEDBACK_ENV = "QWEN38_DEVICE_TOKEN_FEEDBACK"
+# Sampled decode tokens drawn on device from the candidates (RunConfig.device_sampling, off by default: see there).
+DEVICE_SAMPLING_ENV = "QWEN38_DEVICE_SAMPLING"
 # The sparse prefill MoE's token transport through dispatch_fabric2d / combine_fabric2d (MoEConfig.sparse_fabric2d). Its
 # ops need larger fabric packets than the default, so the mesh must be opened with sparse_moe.fabric2d_router_config()
 # (demo.open_galaxy does; vllm-tt-plugin takes it from Qwen38FlashNextForCausalLM.fabric_router_config).
@@ -99,6 +110,12 @@ SPARSE_FABRIC2D_ENV = "QWEN38_SPARSE_FABRIC2D"
 # The fabric packet payload demo.open_galaxy opens the mesh with, overriding the one the fabric-2D MoE needs: an
 # experiment switch (e.g. to measure the larger packets alone), unset normally.
 FABRIC_PAYLOAD_BYTES_ENV = "QWEN38_FABRIC_PAYLOAD_BYTES"
+# Program configs for the skinny decode matmuls from tt/matmul_configs.py (DECODE_CONFIGS) instead of the default
+# matmul program (the MoE, QSA indexer, GDN and one-user-per-chip attention projections); prefill keeps the default.
+DECODE_MATMUL_CONFIGS_ENV = "QWEN38_DECODE_MATMUL_CONFIGS"
+# The sampling candidates of a decode step from the LM-head candidate programs (tt/lm_head_topk.py LMCandidatesOp)
+# instead of the typecast / pad / bf16 top-k / typecast / untilize / gather chain (RunConfig.fused_candidates).
+FUSED_CANDIDATES_ENV = "QWEN38_FUSED_CANDIDATES"
 GDN_STATE_BF16_ENV = "QWEN35_GDN_STATE_BF16"
 GDN_DECODE_BF16_ENV = "QWEN35_GDN_DECODE_BF16"
 # Prefix caching on the vLLM server (tt/prefix_cache.py), opt-in until it is validated on the Galaxy: the vLLM wrapper
@@ -117,12 +134,12 @@ SWITCH_ENVS = (
     FUSED_HC_ENV,
     MOE_DECODE_L1_ENV,
     MOE_DECODE_GLUE_ENV,
+    FUSED_ROUTER_TAIL_ENV,
     FUSED_PROJ_ENV,
     NGRAM_PRELOAD_ENV,
     NGRAM_PRELOAD_WAIT_ENV,
     FUSED_BOUNDARY_ENV,
     ASYNC_TP_REDUCE_ENV,
-    DECODE_MATMUL_1D_ENV,
     ROW_SPLIT_ENV,
     SLOT_PREFILL_CACHE_ENV,
     SPLIT_MIN_TOKENS_ENV,
@@ -134,6 +151,10 @@ SWITCH_ENVS = (
     FABRIC_PAYLOAD_BYTES_ENV,
     PREFIX_CACHE_ENV,
     PREFIX_CACHE_SNAPSHOTS_ENV,
+    DECODE_MATMUL_CONFIGS_ENV,
+    FUSED_CANDIDATES_ENV,
+    DEVICE_TOKEN_FEEDBACK_ENV,
+    DEVICE_SAMPLING_ENV,
 )
 
 # The model card's YaRN (factor 4 over 262,144 positions = 1,048,576), as the serving spec's --hf-overrides.
@@ -331,17 +352,21 @@ class RunConfig:
     sparse_min_tokens: int = 1024  # SPARSE_MIN_TOKENS_PER_ROW (tt/sparse_moe.py)
     multicore_router: bool = True
     fused_shared_expert: bool = True
-    fused_hc: bool = False
+    # The hyper-connection read / write of a decode step as 3 fused programs instead of ~33 ttnn ops (TEN-80); prefill
+    # keeps the op chain.
+    fused_hc: bool = True
     moe_decode_l1: bool = True
     moe_decode_glue: bool = True
+    fused_router_tail: bool = True
     fused_projections: bool = True
     ngram_preload: bool = True
     ngram_preload_wait_s: int = DEFAULT_NGRAM_PRELOAD_WAIT_S
-    # Off until its fused_write stage (tt/fused/boundary.py) is Galaxy-validated (bitwise vs the layer without it, trace
-    # replay, 48-layer bench); it needs fused_hc, itself off by default while PR #74 is in review. On by default after.
+    # Off: the fused_write stage (tt/fused/boundary.py) is checked at boundary level only (match, trace replay); its
+    # boundary profile (test_profile_boundary.py) and the 48-layer fused vs staged model test
+    # (test_galaxy_boundary_model.py) have not run, so neither the gain nor how its 1-ulp residual rounding spreads over
+    # 48 layers is known. TEN-122 runs both and turns it on if they pass and the profile shows a gain.
     fused_boundary: bool = False
     async_tp_reduce: bool = False
-    decode_matmul_1d: bool = True
     # The vLLM wrapper's row-split prefill: one request alone, longer than split_min_tokens, on all 8 mesh rows.
     row_split: bool = True
     slot_prefill_cache: bool = False
@@ -352,6 +377,42 @@ class RunConfig:
     # with sparse_moe.fabric2d_router_config(): demo.open_galaxy and tests/galaxy.py do; serving needs vllm-tt-plugin's
     # fabric_router_config hook (plugin PR #4), else the fabric-2D MoE cannot be built.
     sparse_fabric2d: bool = True
+    # Decode matmuls on the configs of tt/matmul_configs.py (see DECODE_MATMUL_CONFIGS_ENV): the routed down projection,
+    # router, QSA q/k and shared-expert matmuls (each bit-identical or at PCC >= 0.99999 against the default program),
+    # and the GDN separate qkvz / out and attention k / v / out projections (PCC >= 0.9999). Each config was swept on
+    # the Galaxy at its serving-decode shape; prefill keeps its configs, and so does the one-user-per-row layout
+    # (tt/decoder_layer.py with_layout_decode_configs, projection_decode_configs).
+    decode_matmul_configs: bool = True
+    # TEN-115 2A: a sampled step's candidates (each chip's 64 best logits per user, index + exact fp32 value) from two
+    # programs on the fp32 logits (tt/lm_head_topk.py LMCandidatesOp: per-core top-64 by exact fp32 order keys, then a
+    # per-chip merge) instead of typecast, pad, bf16 top-64, typecast, untilize and gather. Same outputs (layout, dtype,
+    # shape) for _candidates_host; the selection is exact in fp32 rather than bf16. On: Galaxy 2026-11-18, exact against
+    # torch's stable top-64 on 32 chips and in a trace replay; per call 24.6 -> 2.6 ms traced (26.6 -> 4.3 ms eager +
+    # read), 4-layer traced sampled step (T 1.0, top_k 20, top_p 0.95) 44.53 -> 21.84 ms vs 14.68 ms greedy
+    # (tests/test_galaxy_lm_candidates.py). Through the 48 layers in the serving form (traced decode, mixed greedy /
+    # sampled users, 1 / 8 / 32 active slots, prefix-cache resume): test_fused_candidates_serving_48_layers.
+    fused_candidates: bool = True
+    # Device token feedback (TEN-111): the decode step embeds its token ids from one persistent device tensor shared by
+    # every QSA width's trace (slots.DecodeTokenIds), merges its greedy ids over the mesh row on device
+    # (Qwen38FlashNextModel._resolve_greedy_device) and copies them there for the next step; the host reads back only
+    # those ids (4 per chip instead of 2 candidates per user and chip) and writes ids only when the next step's differ
+    # on an active lane (a sampled token, a user that joined). Off: the host merges the candidates and writes the ids
+    # inside the packed token inputs of each width (token_pack) every step. The same tokens either way (the merge is
+    # exact, ties to the lowest id); on by default (new optimizations ship on). Galaxy checks: test_device_greedy.py and
+    # test_galaxy_slots.py::test_device_token_feedback_matches_host_tokens.
+    # A step whose greedy ids are not read (logits, sampling) costs one more small write than off.
+    device_token_feedback: bool = True
+    # Device sampling (TEN-111 increment 1c, tt/device_sampling.py): a sampled request's token (temperature > 0,
+    # top_k <= 32, no penalties, no logprobs) is drawn on device from the step's candidates and fed back like a greedy
+    # one, so the host neither merges candidates nor draws nor writes ids; other requests keep the host sampler
+    # (tt/sampling.py). Needs device_token_feedback (off with it). The tokens differ from the host sampler's (another
+    # RNG); the distribution matches vLLM's only up to the bf16 inside ttnn.sampling (its logits, probabilities and
+    # uniform). OFF by default, against the ship-on rule, for that reason: without the fp32 cut the emulated TV distance
+    # from vLLM reaches ~13 % when a bf16 tie lands on the top-k / top-p cut; with it (DeviceSampler fp32_cut, the
+    # default) the emulated TV is ~1 % (max ~3 %) but unmeasured on the Galaxy. Turn it on once
+    # tests/test_device_sampling.py::test_device_sampling_distribution_galaxy shows the gap at the serving settings
+    # (T 1.0, top_k 20, top_p 0.95) within sampling noise.
+    device_sampling: bool = False
 
     @classmethod
     def from_env(cls, environ=None):
@@ -366,7 +427,7 @@ class RunConfig:
             raise ValueError(
                 f"{SPARSE_MIN_TOKENS_ENV}={sparse_min_tokens}: must be a positive multiple of {SPARSE_TOKEN_MULTIPLE}"
             )
-        fused_hc = env_flag(FUSED_HC_ENV, environ=environ)
+        fused_hc = env_flag(FUSED_HC_ENV, default=True, environ=environ)
         fused_boundary = env_flag(FUSED_BOUNDARY_ENV, environ=environ)
         if fused_boundary and not fused_hc:
             raise ValueError(
@@ -381,26 +442,30 @@ class RunConfig:
             fused_hc=fused_hc,
             moe_decode_l1=env_flag(MOE_DECODE_L1_ENV, default=True, environ=environ),
             moe_decode_glue=env_flag(MOE_DECODE_GLUE_ENV, default=True, environ=environ),
+            fused_router_tail=env_flag(FUSED_ROUTER_TAIL_ENV, default=True, environ=environ),
             fused_projections=env_flag(FUSED_PROJ_ENV, default=True, environ=environ),
             ngram_preload=env_flag(NGRAM_PRELOAD_ENV, default=True, environ=environ),
             ngram_preload_wait_s=int(_environ(environ).get(NGRAM_PRELOAD_WAIT_ENV) or cls.ngram_preload_wait_s),
             fused_boundary=fused_boundary,
             async_tp_reduce=env_flag(ASYNC_TP_REDUCE_ENV, environ=environ),
-            decode_matmul_1d=env_flag(DECODE_MATMUL_1D_ENV, default=True, environ=environ),
             row_split=env_flag(ROW_SPLIT_ENV, default=True, environ=environ),
             slot_prefill_cache=env_flag(SLOT_PREFILL_CACHE_ENV, environ=environ),
             split_min_tokens=int(_environ(environ).get(SPLIT_MIN_TOKENS_ENV) or cls.split_min_tokens),
             sparse_fabric2d=env_flag(SPARSE_FABRIC2D_ENV, default=True, environ=environ),
+            decode_matmul_configs=env_flag(DECODE_MATMUL_CONFIGS_ENV, default=True, environ=environ),
+            fused_candidates=env_flag(FUSED_CANDIDATES_ENV, default=True, environ=environ),
+            device_token_feedback=env_flag(DEVICE_TOKEN_FEEDBACK_ENV, default=True, environ=environ),
+            device_sampling=env_flag(DEVICE_SAMPLING_ENV, environ=environ),
         )
 
     def apply_to_args(self, args):
         """The decoder layer reads the GDN, MoE and hyper-connection switches from the ModelArgs (args.gdn_decode_fused
         into Qwen38GatedDeltaNet(decode_fused=...), the moe_* fields into MoEConfig.from_args, args.hc_fused into
-        HyperConnection(fused=...), decode_matmul_1d into the decode projections' configs, args.boundary_fused into the
-        layer's DecodeBoundary); the weight loaders and layers read args.fused_input_proj."""
+        HyperConnection(fused=...), decode_matmul_configs into the MoE, QSA indexer, GDN and attention decode configs,
+        args.boundary_fused into the layer's DecodeBoundary); the weight loaders and layers read
+        args.fused_input_proj, the model args.fused_candidates."""
         args.gdn_decode_fused = self.gdn_decode_fused
         args.fused_input_proj = self.fused_projections
-        args.decode_matmul_1d = self.decode_matmul_1d
         args.ngram_preload = self.ngram_preload
         args.ngram_preload_wait_s = self.ngram_preload_wait_s
         args.moe_sparse_prefill = self.sparse_prefill
@@ -410,8 +475,14 @@ class RunConfig:
         args.hc_fused = self.fused_hc
         args.moe_decode_l1 = self.moe_decode_l1
         args.moe_decode_glue = self.moe_decode_glue
+        args.moe_fused_router_tail = self.fused_router_tail
         args.boundary_fused = self.fused_boundary
         args.moe_sparse_fabric2d = self.sparse_fabric2d
+        args.moe_decode_matmul_configs = self.decode_matmul_configs
+        # The QSA indexer (IndexerConfig.from_args), the GDN and attention projections
+        # (decoder_layer.projection_decode_configs).
+        args.decode_matmul_configs = self.decode_matmul_configs
+        args.fused_candidates = self.fused_candidates
 
     def as_dict(self):
         return asdict(self)
@@ -494,7 +565,6 @@ def _boundary_mode(layer):
 def active_config(model, traced, sample_on_device=False):
     """What the built model runs, read from its layers (so a test that changes a layer shows here too).
     traced: the decode replays captured traces. sample_on_device: tokens are selected on the device."""
-    from models.demos.qwen38_flash_next.tt import decode_matmul
     from models.demos.qwen38_flash_next.tt.slot_trace import TRACE_REGION_SIZE, trace_region_bytes
 
     layers = model.layers
@@ -518,6 +588,7 @@ def active_config(model, traced, sample_on_device=False):
         "fused_hc": _on_off(_same(hc.fused for layer in layers for hc in (layer.attn_hc, layer.mlp_hc))),
         "moe_decode_l1": _on_off(_same(c.decode_l1 for c in moe)),
         "moe_decode_glue": _on_off(_same(c.decode_glue for c in moe)),
+        "fused_router_tail": _on_off(_same(getattr(c, "fused_router_tail", False) for c in moe)),
         # One input-projection matmul per GDN ([qkv | z | a | b]) and attention ([q | k | v | gate]) layer.
         "fused_projections": _on_off(
             _same(
@@ -530,13 +601,19 @@ def active_config(model, traced, sample_on_device=False):
         "ngram_preload": _on_off(getattr(model, "ngram_preload", None) is not None),
         # The DecodeBoundary mode the layers run (staged / fused), off without one.
         "fused_boundary": _same(_boundary_mode(layer) for layer in layers) or "n/a",
+        "decode_matmul_configs": _on_off(_same(c.decode_matmul_configs for c in moe)),
         # n/a with one user per chip: the async all-reduce needs one decode token per row (check_async_tp_reduce).
         "async_tp_reduce": "n/a" if model.slots is not None else _on_off(model.async_tp_reducer.enabled),
         "gdn_decode_fused": _on_off(_same(bool(g.decode_fused) for g in gdn)),
-        # Read from the args the layers run with (the configs and the switch live there, tt/decode_matmul.py).
-        "decode_matmul_1d": _on_off(decode_matmul.active_configs(args) is not None),
         "gdn_state": _same(_state_dtype(g) for g in gdn) or "n/a",
         "tiled_ple": _on_off(_same(bool(p.use_tiled_conv) for p in ple)),
+        # n/a in the row layout: the sampling candidates are a slot-decode output.
+        "fused_candidates": _on_off(getattr(model, "fused_candidates", None)) if model.slots is not None else "n/a",
+        # n/a in the row layout: only the slot decode (one user per chip) has the shared token-id input.
+        "device_token_feedback": (
+            _on_off(getattr(model, "device_token_feedback", None)) if model.slots is not None else "n/a"
+        ),
+        "device_sampling": _on_off(getattr(model, "device_sampling", None)) if model.slots is not None else "n/a",
         "kv_cache": _same(str(d).split(".")[-1].lower() for d in kv if d is not None) or "n/a",
         # The region the mesh has (the server's comes from the serving spec), else the one the model expects.
         "trace_region_mb": (trace_region_bytes(model.mesh) if hasattr(model, "mesh") else TRACE_REGION_SIZE) >> 20,

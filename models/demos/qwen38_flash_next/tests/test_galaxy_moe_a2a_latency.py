@@ -274,3 +274,45 @@ def test_weighted_sum_latency(mesh_device, tokens_per_row, path):
         flush=True,
     )
     _free([combined, weights, expand, mask])
+
+
+# The decode router tail as one program (MoEConfig.fused_router_tail) against the multicore router, on the serving
+# decode MoE (fused shared expert, decode L1 / glue, the tuned decode matmul configs), slot decode, traced:
+#
+#   route  Qwen38MoE.route (router matmul + the selection)
+#   moe    Qwen38MoE.forward
+#
+#   pytest models/demos/qwen38_flash_next/tests/test_galaxy_moe_a2a_latency.py -k router_tail_latency -s \
+#       | grep MOE_ROUTER_TAIL_LATENCY
+@torch.no_grad()
+@parametrize_galaxy(trace_region_size=TRACE_REGION_BYTES)
+@pytest.mark.parametrize("router", ["multicore", "fused-tail"])
+@pytest.mark.parametrize("target", ["route", "moe"])
+def test_router_tail_latency(mesh_device, target, router):
+    rows = mesh_device.shape[0]
+    cfg = ref.text_config()
+    moe_cfg = MoEConfig(
+        hidden=cfg.hidden_size,
+        n_experts=cfg.num_experts,
+        top_k=cfg.num_experts_per_tok,
+        inter=cfg.moe_intermediate_size,
+        shared_inter=cfg.shared_expert_intermediate_size,
+        norm_topk_prob=cfg.norm_topk_prob,
+        multicore_router=True,
+        fused_shared_expert=True,
+        decode_l1=True,
+        decode_glue=True,
+        decode_matmul_configs=True,
+        fused_router_tail=router == "fused-tail",
+    )
+    moe = Qwen38MoE(mesh_device, moe_cfg, ref.state_dict(ref.moe(cfg)))
+    tokens_per_row = SLOT_DECODE_TOKENS_PER_ROW
+    x = to_rows(mesh_device, torch.randn(rows, 1, tokens_per_row, cfg.hidden_size).to(torch.bfloat16))
+    call = (lambda: moe.route(x)) if target == "route" else (lambda: moe.forward(x))
+    ms = replay_ms(mesh_device, call)
+    print(
+        f"MOE_ROUTER_TAIL_LATENCY target={target} router={router} tokens_per_row={tokens_per_row} "
+        f"us_per_call={ms * 1e3:.1f} ms_per_48_layers={ms * 48:.2f}",
+        flush=True,
+    )
+    _free([x])

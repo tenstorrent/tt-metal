@@ -33,6 +33,7 @@ replaced here by the hyper-connections.
 
 import math
 import os
+from dataclasses import replace
 from pathlib import Path
 
 import torch
@@ -44,9 +45,12 @@ from models.demos.qwen38_flash_next.tt.attention import Qwen38Attention
 from models.demos.qwen38_flash_next.tt.fused.boundary import GATHER, REDUCE, DecodeBoundary
 from models.demos.qwen38_flash_next.tt.gdn import Qwen38GatedDeltaNet
 from models.demos.qwen38_flash_next.tt.hyper_connection import HyperConnection
+from models.demos.qwen38_flash_next.tt.matmul_configs import decode_configs_in_layout
 from models.demos.qwen38_flash_next.tt.moe import MoEConfig, Qwen38MoE
 from models.demos.qwen38_flash_next.tt.ple import PLEConfig, Qwen38PLE
 from models.demos.qwen38_flash_next.tt.ple_state import PLEUserState
+from models.demos.qwen38_flash_next.tt.qsa_indexer import IndexerConfig
+from models.demos.qwen38_flash_next.tt.row_split import zero_
 from models.demos.qwen38_flash_next.tt.slot_attention import Qwen38SlotAttention
 from models.demos.qwen38_flash_next.tt.slots import per_chip, per_chip_local
 
@@ -57,6 +61,28 @@ SUPPORTED_LAYER_TYPES = ("linear_attention", "indexed_attention")
 def _sub(sd, name):
     """Weights of sub-module name, prefix stripped; a lazy checkpoint view stays lazy."""
     return sd.sub(f"{name}.") if hasattr(sd, "sub") else substate(sd, name)
+
+
+def with_layout_decode_configs(cfg, slot_users):
+    """cfg (MoEConfig or IndexerConfig) with its decode_matmul_configs switch kept only in the one-user-per-chip layout
+    (matmul_configs.decode_configs_in_layout): the one-user-per-row layout keeps the default programs of the router,
+    routed down, shared expert and QSA q/k matmuls whatever QWEN38_DECODE_MATMUL_CONFIGS says."""
+    return replace(cfg, decode_matmul_configs=decode_configs_in_layout(cfg.decode_matmul_configs, slot_users))
+
+
+def projection_decode_configs(args, slot_users):
+    """Whether the GDN and one-user-per-chip attention projections run their DECODE_CONFIGS configs: the switch
+    (args.decode_matmul_configs, QWEN38_DECODE_MATMUL_CONFIGS) in the one-user-per-chip layout
+    (matmul_configs.decode_configs_in_layout), on the 2D mesh only. There qwen36 turns its own decode configs off
+    (is_2d_tp clears proj_1d_decode); on a 1D mesh its _col_proj / _row_proj decode branches stay in charge."""
+    qwen36_decode_configs_off = getattr(args, "is_2d_tp", False)
+    enabled = decode_configs_in_layout(getattr(args, "decode_matmul_configs", False), slot_users)
+    if not (enabled and qwen36_decode_configs_off):
+        return False
+    # The GDN out config replaces qwen36's _row_proj, skipping its DRAM-sharded branch (_out_sharded): it needs the
+    # interleaved out weight qwen36 loads on the 2D mesh.
+    assert getattr(args, "gdn_out_weight_memcfg", None) is None, "the GDN out decode config needs an interleaved weight"
+    return True
 
 
 def gdn_row_prefill():
@@ -171,7 +197,14 @@ class Qwen38FlashNextDecoderLayer:
         if self.is_linear:
             tw = load_gdn_weights_tp(mesh, _sub(sd, "linear_attn"), args, cache_dir=tp_cache)
             decode_fused = getattr(args, "gdn_decode_fused", True) if gdn_decode_fused is None else gdn_decode_fused
-            self.attention = Qwen38GatedDeltaNet(mesh, args, tw, tt_ccl, decode_fused=decode_fused)
+            self.attention = Qwen38GatedDeltaNet(
+                mesh,
+                args,
+                tw,
+                tt_ccl,
+                decode_fused=decode_fused,
+                decode_matmul_configs=projection_decode_configs(args, slot_users),
+            )
             if slot_users is not None:
                 self.attention.init_users(slot_users)
         elif slot_users is not None:
@@ -181,18 +214,27 @@ class Qwen38FlashNextDecoderLayer:
                 _sub(sd, "self_attn"),
                 tt_ccl,
                 cache_dir=None if cache_dir is None else cache_dir / "full",
-                indexer_cfg=indexer_cfg,
+                indexer_cfg=with_layout_decode_configs(indexer_cfg or IndexerConfig.from_args(args), slot_users),
+                decode_matmul_configs=projection_decode_configs(args, slot_users),
             )
         else:
             self.attention = Qwen38Attention(
-                mesh, args, _sub(sd, "self_attn"), tt_ccl, cache_dir=tp_cache, indexer_cfg=indexer_cfg
+                mesh,
+                args,
+                _sub(sd, "self_attn"),
+                tt_ccl,
+                cache_dir=tp_cache,
+                indexer_cfg=with_layout_decode_configs(indexer_cfg or IndexerConfig.from_args(args), slot_users),
             )
 
         # Explicit override for Galaxy tests and demo entry points; default stays standard.
         router_enabled = getattr(args, "moe_multicore_router", False) if multicore_router is None else multicore_router
         self.moe = Qwen38MoE(
             mesh,
-            MoEConfig.from_args(args, multicore_router=router_enabled, sparse_max_tokens=max_tokens_per_row),
+            with_layout_decode_configs(
+                MoEConfig.from_args(args, multicore_router=router_enabled, sparse_max_tokens=max_tokens_per_row),
+                slot_users,
+            ),
             _sub(sd, "mlp"),
             cache_dir=None if cache_dir is None else cache_dir / "mlp",
             async_tp_reducer=async_tp_reducer,
@@ -241,22 +283,25 @@ class Qwen38FlashNextDecoderLayer:
         if self.is_linear:
             self.attention.begin_split_user(c)
         if self.ple is not None:
-            self.ple_state.reset(self.ngram.cfg.eos_token_id)
+            # The split's PLE conv history stays allocated (the last step copies the decode history into it in place,
+            # a fixed address for a captured step); the split steps never read it (their history comes from halos).
+            self.ple_state.reset(self.ngram.cfg.eos_token_id, release_device=False)
 
     def end_slot_split(self, c, completed=True):
         """After the last row-split step: the GDN state, the n-gram context and the PLE conv history into column c's
         slot (every mesh row gets the same; the user's own row is the one that decodes).
-        completed=False (a step failed; the model frees the slot): the GDN state attributes are still restored and the
-        split's carries freed, but nothing of the PLE moves into the slot (its conv history may not exist yet)."""
+        completed=False (a step failed; the model frees the slot): the GDN state attributes are still restored, but
+        nothing of the PLE moves into the slot (its conv history may not exist yet). The split's buffers stay
+        allocated."""
         if self.is_linear:
             self.attention.end_split_user(c)
         if self.ple is None:
             return
-        if getattr(self, "_ple_carry", None) is not None:  # left by a split that stopped before its last step
-            ttnn.deallocate(self._ple_carry)
-            self._ple_carry = None
         if not completed:
-            self.ple_state.reset(self.ngram.cfg.eos_token_id)  # frees a partial conv history, if any
+            # A failed split: nothing of the PLE moves into the slot; its host state is reset. The split's device
+            # buffers (halo carry, conv history) stay allocated for the next split, which zeroes / rewrites them in
+            # place (fixed addresses a captured split step holds, split_trace.py).
+            self.ple_state.reset(self.ngram.cfg.eos_token_id, release_device=False)
             return
         if self.ple_state.conv_history is None:
             raise RuntimeError("end_slot_split: the split completed without a PLE conv history (last step not run)")
@@ -264,8 +309,8 @@ class Qwen38FlashNextDecoderLayer:
         state.token_context = self.ple_state.token_context.clone()
         if state.conv_history is not None:
             ttnn.deallocate(state.conv_history)
-        state.conv_history, self.ple_state.conv_history = self.ple_state.conv_history, None
-        self._put_history(c)  # consumes it
+        state.conv_history = ttnn.clone(self.ple_state.conv_history)  # the split's buffer stays for the next one
+        self._put_history(c)  # consumes the copy
 
     # ---- Prefix-cache snapshots (tt/prefix_cache.py) ----
 
@@ -531,16 +576,37 @@ class Qwen38FlashNextDecoderLayer:
             if persistent_emb is None:
                 ttnn.deallocate(emb)
 
+    def _ple_split_host(self, step):
+        """Host side of a row-split step's PLE: after the last step, the n-gram context decode continues from."""
+        if step.is_last:
+            self.ple_state.token_context = step.final_context(
+                self.ngram.cfg.ngram_size - 1, self.ngram.cfg.eos_token_id
+            )
+
+    def split_host_effects(self, step):
+        """Everything a row-split step changes on the host (no device work): what a trace replay of the step must
+        still do (split_trace.py). The eager step does the same from inside its forward."""
+        if self.ple is not None:
+            self._ple_split_host(step)
+        if not self.is_linear:
+            self.attention.indexer.split_advance(step)
+
     def _ple_split(self, h, row_ids, step):
         """PLE term of a row-split prefill step (tt/row_split.py). row_ids [mesh rows, C]: each row's token ids; the
         n-gram context and the conv history of each row come from the tokens / inputs just before its chunk."""
         split = step.mesh_split
-        context = step.row_context(self.ngram.cfg.ngram_size - 1, self.ngram.cfg.eos_token_id)
-        emb, _ = self.ngram.forward(row_ids, previous_context=context)
-        if step.is_first:
-            if getattr(self, "_ple_carry", None) is not None:
-                ttnn.deallocate(self._ple_carry)
-            self._ple_carry = None
+
+        def ngram_host(s):  # the step's row ids and the n-gram context before each row's chunk
+            context = s.row_context(self.ngram.cfg.ngram_size - 1, self.ngram.cfg.eos_token_id)
+            host, _ = self.ngram.forward_host(s.row_ids(), previous_context=context)  # [rows, C, E]
+            return host.reshape(host.shape[0], 1, host.shape[1], host.shape[2])  # as ngram.forward uploads it
+
+        # This layer's n-gram embeddings into its persistent step input (not freed here).
+        emb_dtype = self.ngram.dtype if self.ngram.dtype is not None else ttnn.bfloat16
+        emb = step.input(("ngram", self.layer_idx), ngram_host, emb_dtype)
+        carry = getattr(self, "_ple_carry", None)
+        if step.is_first and carry is not None:
+            zero_(carry)  # sequence start: zeros before position 0 (in place: a fixed address for a captured step)
         halos = []
 
         def history(x_rm):
@@ -548,27 +614,35 @@ class Qwen38FlashNextDecoderLayer:
             n, ch = x_rm.shape[-2], x_rm.shape[-1]
             L = self.ple.cfg.history_len
             tail = ttnn.to_layout(ttnn.slice(x_rm, (0, 0, n - L, 0), (1, 1, n, ch)), ttnn.TILE_LAYOUT)
-            if self._ple_carry is None:  # sequence start: zeros before position 0
-                self._ple_carry = ttnn.zeros_like(tail)
-            halo, next_carry = split.halo(tail, self._ple_carry)
+            if getattr(self, "_ple_carry", None) is None or tuple(self._ple_carry.shape) != tuple(tail.shape):
+                if getattr(self, "_ple_carry", None) is not None:
+                    ttnn.deallocate(self._ple_carry)
+                assert step.is_first, "the PLE halo carry changed shape inside a prompt"
+                self._ple_carry = ttnn.zeros_like(tail)  # allocated once, then zeroed / advanced in place
+            halo = split.halo(tail, self._ple_carry)  # advances the carry in place
             ttnn.deallocate(tail)
-            ttnn.deallocate(self._ple_carry)
-            self._ple_carry = next_carry
             halos.append(ttnn.to_layout(halo, ttnn.ROW_MAJOR_LAYOUT))
             ttnn.deallocate(halo)
             return halos[-1]
 
-        # In the last step, next_history = the L conv inputs before position last_valid of each row's chunk (picked by a
-        # one-hot input, so the program does not depend on where the prompt ends); the row holding the prompt's last
-        # token has the decode history.
-        select = None
+        # In the last step, next_history = the L conv inputs before position last_valid of each row's chunk (a one-hot
+        # selection of [history | chunk], a step input); the row holding the prompt's last token has the decode history.
+        # A one-hot pick (a step input) is exact for bf16 [history | chunk]; another dtype keeps the slice at the host
+        # value last_valid (ple._conv resolves the callable once the dtype is known).
+        select = valid = None
         if step.is_last:
             L = self.ple.cfg.history_len
-            select = step.window_select(L, L + step.chunk, step.last_valid)
+            valid = step.last_valid
+
+            def select(joined):
+                if joined.dtype != ttnn.bfloat16:
+                    assert not step.capturing, "a traced split step needs a bf16 PLE conv (one-hot history pick)"
+                    return None
+                return step.window_select("ple_history_select", L, L + step.chunk, lead=1)
+
         injection, next_history = self.ple.forward(
-            hyper_input=h, ngram_embeddings=emb, history=history, history_select=select
+            hyper_input=h, ngram_embeddings=emb, history=history, valid_len=valid, history_select=select
         )
-        ttnn.deallocate(emb)
         for t in halos:
             ttnn.deallocate(t)
         if step.is_last:
@@ -579,7 +653,7 @@ class Qwen38FlashNextDecoderLayer:
                 if next_history.layout == ttnn.TILE_LAYOUT
                 else ttnn.to_layout(next_history, ttnn.TILE_LAYOUT)
             )
-            picked = split.select_row(window, step.last_row_weights(window.dtype))
+            picked = split.select_row(window, step.last_row_onehot(window.dtype))
             if window is not next_history:
                 ttnn.deallocate(window)
             if getattr(self.ple, "use_tiled_conv", False):
@@ -587,13 +661,15 @@ class Qwen38FlashNextDecoderLayer:
             else:
                 history = ttnn.to_layout(picked, ttnn.ROW_MAJOR_LAYOUT)
                 ttnn.deallocate(picked)
+            if self.ple_state.conv_history is None:
+                # The first split prompt: the split's history buffer is allocated here, so that this eager step runs
+                # the same in-place copy as a captured last step (a capture must not compile it: split_trace.py).
+                self.ple_state.conv_history = ttnn.allocate_tensor_on_device(
+                    history.shape, history.dtype, history.layout, self.mesh, history.memory_config()
+                )
             self.ple_state.keep_history(history)  # in place when the shape matches (a captured decode trace's address)
-            if self._ple_carry is not None:  # the last step's carry is not needed after the prompt
-                ttnn.deallocate(self._ple_carry)
-                self._ple_carry = None
-            self.ple_state.token_context = step.final_context(
-                self.ngram.cfg.ngram_size - 1, self.ngram.cfg.eos_token_id
-            )
+            if not step.capturing:
+                self._ple_split_host(step)
         ttnn.deallocate(next_history)
         return injection
 

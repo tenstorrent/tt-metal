@@ -26,6 +26,8 @@ are the 8 mesh rows, each with up to 4 slots (its columns), so vLLM's global slo
 - sampling (supports_sample_on_device; serve with override_tt_config sample_on_device_mode "all" or "decode_only"):
   with sampling_params, decode returns the token ids (tt/sampling.py: greedy and top_k <= 32 from on-device
   candidates, the rest from the full logits in the same step) and prefill samples from the prompt's last logits.
+  With QWEN38_DEVICE_SAMPLING=1 (default off, tt/run_config.py) the sampled requests with top_k <= 32 and no penalties
+  or logprobs are drawn on device (tt/device_sampling.py) and fed to the next step there; the host samples the rest.
 
 The model keeps its own per-chip KV caches and GDN / PLE state, so the paged KV cache and page tables vLLM passes in
 are accepted but unused, as in qwen36_vllm. The model owns its RoPE (text only, no M-RoPE deltas), up to the
@@ -382,8 +384,10 @@ class Qwen38FlashNextForCausalLM:
         if self.row_split_decision is not None:
             done += f"; {self.row_split_decision}"
         logger.info(done)
-        for s in slots:
+        for s, cs in zip(slots, chip_slots):
             self.sampler.start(s)  # a new request: its seeded generator restarts
+            if model.device_sampler is not None:  # and its device seed base (tt/device_sampling.py)
+                model.device_sampler.start(divmod(cs, model.cols))
         if sampling_params is None:
             return torch.stack([logits[cs] for cs in chip_slots])[:, None]
         params = params_per_slot(sampling_params, k)  # in call order
@@ -464,16 +468,19 @@ class Qwen38FlashNextForCausalLM:
         else:
             outputs = model.decode_slots_outputs(grid_tokens, active)
         try:
-            picked, logprobs = sample_step(outputs, requests, self.sampler)
+            # With device sampling the device draws the requests it serves; the host samples none of them.
+            picked, logprobs = sample_step(outputs, requests, self.sampler, on_device=model.device_sampling)
         finally:
             outputs.close()
         self._decode_steps += 1
         if self._decode_steps % SAMPLING_REPORT_STEPS == 0:
             counts = self.sampler.take_path_counts()
             logger.info(
-                f"Sampled decode tokens, last {SAMPLING_REPORT_STEPS} steps: greedy {counts['greedy']}, candidates "
+                f"Sampled decode tokens, last {SAMPLING_REPORT_STEPS} steps: device draw {counts['device']}, greedy "
+                f"{counts['greedy']}, candidates "
                 f"{counts['candidates']}, full logits {counts['full_needs_logits']} (request parameters) + "
-                f"{counts['full_ties']} (bf16 ties at the top-k cut)"
+                f"{counts['full_ties']} (bf16 ties at the top-k cut) + {counts['device_full_ties']} (device requests, "
+                f"bf16 ties at the top-k cut)"
             )
         token_ids = [picked.get(chip_of.get(slot), 0) for slot in range(n)]
         lps = [logprobs.get(chip_of.get(slot)) for slot in range(n)]
@@ -506,6 +513,12 @@ class Qwen38FlashNextForCausalLM:
         model = self.model
         logger.info("Qwen3.8-Flash-Next warmup: every prefill program variant and one decode step")
         try:
+            if getattr(model, "slot_prefill_cache_enabled", False):
+                if self._decode_trace is None:
+                    self._decode_trace = SlotDecodeTrace(model)
+                self._decode_trace.warm_up_programs()
+                self._decode_trace.prepare_capture_inputs()
+
             model.warm_up_prefill()
             length = min(PREFILL_CHUNK, model.args.max_seq_len - 1)
             token = model.prefill_slots({0: torch.zeros(length, dtype=torch.long)})[0].argmax()
@@ -514,11 +527,25 @@ class Qwen38FlashNextForCausalLM:
             tokens = torch.zeros(model.rows, model.cols, dtype=torch.long)
             tokens[0, 0] = token
             model.decode_slots(tokens, active)
+        except BaseException:
+            self._release_failed_warmup()
+            raise
         finally:
             model.slots.live[:] = False  # the warm-up's pad users, also when it fails
             if getattr(model, "prefix_cache", None) is not None:  # nothing of the warm-up is a prefix of a request
                 model.prefix_cache.clear()
         self.already_warmed_up_prefill = True
+
+    def _release_failed_warmup(self):
+        """Release startup traces in dependency order before retrying."""
+        if getattr(self.model, "slot_prefill_cache_enabled", False):
+            self.model.release_slot_prefill_trace_cache()
+
+        if self._decode_trace is not None:
+            self._decode_trace.release()
+            self._decode_trace = None
+
+        self.already_warmed_up_prefill = False
 
     def sample_on_device_mode(self):
         """Token selection as the server runs it: 'unsupported' (this class declares no device sampling; vllm-tt-plugin
@@ -560,7 +587,11 @@ class Qwen38FlashNextForCausalLM:
         if self._decode_trace is None:
             self._decode_trace = SlotDecodeTrace(self.model)
         logger.info("Qwen3.8-Flash-Next warmup: capturing the decode traces of every QSA width")
-        self._decode_trace.warm_up()
+        try:
+            self._decode_trace.warm_up()
+        except BaseException:
+            self._release_failed_warmup()
+            raise
 
     # vLLM ``VllmModelForTextGeneration`` protocol shim, as in gemma4's generator_vllm: vLLM has no upstream
     # qwen4_exp model, so its ``runner_type == "generate"`` check inspects this class and looks for these methods.

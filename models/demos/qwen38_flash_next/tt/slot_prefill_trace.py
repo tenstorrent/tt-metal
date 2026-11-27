@@ -20,8 +20,9 @@ class SlotPrefillSignature:
     # Branches in decoder_layer._ple_slots and _attend_slots.
     active_columns: tuple
     waiting_rows: tuple
-    # Until GDN/PLE history selectors are persistent runtime inputs, their
-    # values are compile-time semantics, not interchangeable trace inputs.
+    # Exact lengths are required outside isolated single-pass prefills.
+    # For completed single-pass prompts, persistent GDN/PLE/QSA inputs
+    # carry the actual lengths and this field records the active pattern.
     valid_lengths: tuple
     # Indexer accumulator/tail behavior depends on which prompts end here.
     ending_rows: tuple
@@ -43,7 +44,10 @@ def signature(start, length, valid, ends):
         length=int(length),
         active_columns=tuple(bool(valid[:, c].any()) for c in range(valid.shape[1])),
         waiting_rows=tuple(tuple(bool(x) for x in (valid[:, c] == 0).tolist()) for c in range(valid.shape[1])),
-        valid_lengths=tuple(tuple(int(x) for x in row) for row in valid.tolist()),
+        valid_lengths=tuple(
+            tuple(int(x) for x in row)
+            for row in ((valid > 0).to(torch.int64) if start == 0 and torch.equal(ends, valid > 0) else valid).tolist()
+        ),
         ending_rows=tuple(tuple(bool(x) for x in row) for row in ends.tolist()),
     )
 
@@ -175,6 +179,7 @@ class PersistentSlotPrefillBuffers:
         self.chunks = {}
         self.gdn = {}
         self.ple = {}
+        self.output = None
         self._released = False
         self._registered = False
 
@@ -193,6 +198,29 @@ class PersistentSlotPrefillBuffers:
         self.ple = dict(ple)
         self._registered = True
 
+    def register_output(self, output):
+        """Take ownership of an output allocated before trace capture."""
+        if self._released or not self._registered:
+            raise RuntimeError("Cannot register output without persistent inputs")
+        if self.output is not None:
+            raise RuntimeError("Persistent prefill output already registered")
+        if output is None:
+            raise ValueError("Persistent prefill output cannot be None")
+        self.output = output
+
+    def run_into_output(self, run):
+        """Record computation and copy into the prepared output address."""
+        if self._released or self.output is None:
+            raise RuntimeError("Persistent prefill output not prepared")
+        temporary = run()
+        if temporary is self.output:
+            return self.output
+        try:
+            ttnn.copy(temporary, self.output)
+        finally:
+            ttnn.deallocate(temporary)
+        return self.output
+
     def refresh(self, inputs, chunks, gdn, ple, mesh=None, ratio=None):
         """Refresh capture-owned device inputs before a compatible replay.
 
@@ -209,14 +237,14 @@ class PersistentSlotPrefillBuffers:
             ("ple", self.ple, ple),
         ):
             if old.keys() != new.keys():
-                raise ValueError(f"TEN-64 {name} keys changed; recapture required")
+                raise ValueError(f"{name} keys changed; recapture required")
         if mesh is not None:
             if ratio is None:
-                raise ValueError("TEN-64 chunk refresh requires compression ratio")
+                raise ValueError("chunk refresh requires compression ratio")
             for key, target in self.chunks.items():
                 source = chunks[key]
                 if target.length != source.length:
-                    raise ValueError("TEN-64 chunk length changed")
+                    raise ValueError("chunk length changed")
             for key, target in self.chunks.items():
                 source = chunks[key]
                 target.copy_from(source)
@@ -246,6 +274,10 @@ class PersistentSlotPrefillBuffers:
             for key, obj in list(collection.items()):
                 obj.free()
                 del collection[key]
+
+        if self.output is not None:
+            ttnn.deallocate(self.output)
+            self.output = None
 
         self._released = True
 
@@ -299,10 +331,10 @@ class SlotPrefillTraceCache:
 
     def create(self, signature):
         if signature in self.entries:
-            raise RuntimeError("TEN-64 trace signature already exists; " "explicitly invalidate before recapture")
+            raise RuntimeError("trace signature already exists; " "explicitly invalidate before recapture")
 
         if len(self.entries) >= self.max_entries:
-            raise RuntimeError("TEN-64 prefill trace cache is full; " "new traces must be captured during startup")
+            raise RuntimeError("prefill trace cache is full; " "new traces must be captured during startup")
 
         entry = SlotPrefillTraceCacheEntry(self.mesh, signature)
         self.entries[signature] = entry

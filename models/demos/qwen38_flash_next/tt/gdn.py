@@ -35,6 +35,7 @@ The recurrent state of a user is a contiguous run of tiles of the batch, so _put
 page copy (update_padded_kv_cache direct_offset) whose offset is a runtime argument: one program for every user, and no
 rewrite of the other users' rows.
 """
+
 import os
 from contextlib import contextmanager
 
@@ -46,8 +47,8 @@ from models.demos.blackhole.qwen36.tt import tp_common as tpc
 from models.demos.blackhole.qwen36.tt.gdn import fused_chunk
 from models.demos.blackhole.qwen36.tt.gdn import tp as qwen36_gdn
 from models.demos.blackhole.qwen36.tt.gdn.tp import TPGatedDeltaNet
-from models.demos.qwen38_flash_next.tt.decode_matmul import decode_configs
-from models.demos.qwen38_flash_next.tt.row_split import ROW_ALIGN
+from models.demos.qwen38_flash_next.tt.matmul_configs import call_program_config
+from models.demos.qwen38_flash_next.tt.row_split import ROW_ALIGN, zero_
 from models.demos.qwen38_flash_next.tt.run_config import GDN_STATE_BF16_ENV, gdn_state_bf16
 from models.demos.qwen38_flash_next.tt.slots import per_chip
 
@@ -85,10 +86,14 @@ def _fp32_g_gate():
 
 
 class Qwen38GatedDeltaNet(TPGatedDeltaNet):
-    def __init__(self, mesh, args, tw, tt_ccl, decode_fused=True):
+    def __init__(self, mesh, args, tw, tt_ccl, decode_fused=True, decode_matmul_configs=False):
+        """decode_matmul_configs: the decode projections (separate [qkv | z], out) on their DECODE_CONFIGS configs
+        (tt/matmul_configs.py; the decoder layer passes decoder_layer.projection_decode_configs)."""
         super().__init__(mesh, args, tw, tt_ccl)
         # Decode recurrence through the fused ttnn.transformer.gdn_decode op instead of the ttnn op chain.
         self.decode_fused = decode_fused
+        self.decode_matmul_configs = decode_matmul_configs
+        self.grid = mesh.compute_with_storage_grid_size()
         # TEN-53: experimental wider depthwise prefill convolution.
         # Disabled by default pending Galaxy validation.
         self.enable_wider_prefill_conv = os.environ.get("QWEN38_GDN_WIDE_PREFILL_CONV", "0") == "1"
@@ -256,23 +261,67 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
         return result
 
     def _col_proj(self, x, weight, decode_progcfg, out_memory_config=ttnn.DRAM_MEMORY_CONFIG):
-        """qwen36's column-parallel projection; in a decode step with QWEN38_DECODE_MATMUL_1D, the separate [qkv | z]
-        weight (tw["qkvz"] without the folded a / b, the only one of _project_qkvzab's projections swept) runs its 1D
-        config (tt/decode_matmul.py) on the interleaved weight."""
-        configs = decode_configs(self.args, x)
+        """qwen36's column-parallel projection; with decode_matmul_configs, a decode step of the separate [qkv | z]
+        weight (tw["qkvz"] without the folded a / b, the only one of _project_qkvzab's projections with a config) runs
+        its config (tt/matmul_configs.py "gdn_qkvz") on the interleaved weight. Selected by projection, not by shape."""
         separate_qkvz_weight = weight is self.tw["qkvz"] and not self._fuse_ab
-        if configs is not None and separate_qkvz_weight:
-            return tpc.matmul_1d_decode(x, weight, configs.gdn_qkvz, self.cfg, out_memory_config=out_memory_config)
+        config = (
+            call_program_config(self.decode_matmul_configs, "gdn_qkvz", x, weight, self.grid)
+            if separate_qkvz_weight
+            else None
+        )
+        if config is not None:
+            return tpc.matmul_1d_decode(x, weight, config, self.cfg, out_memory_config=out_memory_config)
         return super()._col_proj(x, weight, decode_progcfg, out_memory_config=out_memory_config)
 
     def _row_proj(self, x, weight):
-        """The out projection: in a decode step with QWEN38_DECODE_MATMUL_1D its 1D config, output in DRAM for the
-        all-reduce (as qwen36's proj_1d_decode branch); else qwen36's (the TTNN default decode config on the 2D
-        mesh)."""
-        configs = decode_configs(self.args, x)
-        if configs is None:
+        """Bound the GDN output projection's L1 footprint for large prefills."""
+        max_tokens = 4096
+        tokens = x.shape[-2]
+
+        if tokens <= max_tokens:
+            config = call_program_config(
+                self.decode_matmul_configs,
+                "gdn_out",
+                x,
+                weight,
+                self.grid,
+            )
+            if config is not None:
+                return tpc.matmul_1d_decode(
+                    x,
+                    weight,
+                    config,
+                    self.cfg,
+                    out_memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
             return super()._row_proj(x, weight)
-        return tpc.matmul_1d_decode(x, weight, configs.gdn_out, self.cfg, out_memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+        # Split only the independent token dimension. Keep the original
+        # projection implementation and perform TP reduction after joining.
+        parts = []
+        try:
+            for start in range(0, tokens, max_tokens):
+                end = min(start + max_tokens, tokens)
+                x_part = ttnn.slice(
+                    x,
+                    (0, start, 0),
+                    (x.shape[0], end, x.shape[-1]),
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+                try:
+                    parts.append(super()._row_proj(x_part, weight))
+                finally:
+                    ttnn.deallocate(x_part)
+
+            return ttnn.concat(
+                parts,
+                dim=1,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+        finally:
+            for part in parts:
+                ttnn.deallocate(part)
 
     def forward_prefill(self, *args, **kwargs):
         with _fp32_g_gate():
@@ -376,20 +425,22 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
         self.B = 1
         self.rec_state, self.conv_states, self.conv_carry = rec, conv, carry
 
-    def _put_user(self, user):
-        """Write the B = 1 state back into the user's rows of the batch, in place (consumes it). The recurrent state
-        (the bulk) is a page copy at a runtime offset; the conv window (K rows of one tile row) is rebuilt by
-        _write_index."""
+    def _put_user(self, user, keep=False):
+        """Write the B = 1 state back into the user's rows of the batch, in place (consumes it; keep=True: leaves it,
+        for the split's fixed buffers). The recurrent state (the bulk) is a page copy at a runtime offset; the conv
+        window (K rows of one tile row) is rebuilt by _write_index."""
         rows = self.Nv * self.Dk  # one user's rows of the [1, 1, users * Nv * Dk, Dv] view
         batch = ttnn.view(self._row_rec, (1, 1, self.n_users * rows, self.Dv))
         src = ttnn.view(self.rec_state, (1, 1, rows, self.Dv))
         ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
             batch, src, 0, 0, 1, user * rows, 0, direct_offset=True
         )
-        ttnn.deallocate(self.rec_state)
+        if not keep:
+            ttnn.deallocate(self.rec_state)
         for row, c in zip(self._row_conv, self.conv_states):
-            self._write_index(row, c, user, dim=1)
-        self._write_index(self._row_carry, self.conv_carry, user, dim=0)
+            self._write_index(row, ttnn.clone(c) if keep else c, user, dim=1)  # _write_index consumes its source
+        carry = ttnn.clone(self.conv_carry) if keep else self.conv_carry
+        self._write_index(self._row_carry, carry, user, dim=0)
         self.rec_state = self.conv_states = self.conv_carry = None
 
     def restart_rows(self, user, new_rows):
@@ -406,23 +457,32 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
         ttnn.deallocate(keep)
         self._put_user(user)
 
+    def _split_user_state(self):
+        """The B = 1 state buffers of a slot row-split prefill (recurrent state, conv window), allocated once and kept:
+        the split steps read and write them at fixed addresses (a captured step replays on them)."""
+        if getattr(self, "_split_rec", None) is None:
+            self._split_rec = ttnn.slice(self._row_rec, (0, 0, 0, 0), (1, self.Nv, self.Dk, self.Dv))
+            self._split_conv = [ttnn.slice(c, (0, 0, 0), (1, 1, self.qkv_dim_tp)) for c in self._row_conv]
+            # The prefill conv carry too: the user's own row of _row_carry would put the column into a traced step.
+            self._split_conv_carry = ttnn.slice(self._row_carry, (0, 0, 0), (1, self.K - 1, self.qkv_dim_tp))
+        return self._split_rec, self._split_conv, self._split_conv_carry
+
     def begin_split_user(self, user):
         """A row-split prefill of a new user in column `user` (Qwen38FlashNextModel.prefill_slot_split): point the
-        state attributes at B = 1 copies of the user's rows (_take_user) and start them from zeros. The split leaves
-        the same state on every mesh row; end_split_user writes it back into the user's rows of every row's batch."""
-        self._take_user(user)
+        state attributes at the fixed B = 1 split buffers (_split_user_state, conv carry included), all zeroed in
+        place. The split leaves the same state on every mesh row; end_split_user writes it back into the user's rows of
+        every row's batch."""
+        rec, conv, carry = self._split_user_state()
+        self.B = 1
+        self.rec_state, self.conv_states, self.conv_carry = rec, conv, carry
         for buf in [self.rec_state, self.conv_carry, *self.conv_states]:
-            zero = ttnn.zeros_like(buf)
-            ttnn.copy(zero, buf)
-            ttnn.deallocate(zero)
+            zero_(buf)
 
     def end_split_user(self, user):
-        """After the last row-split step: the user's state back into the batch (_put_user). After a failed step too:
-        the state attributes are restored either way, and the conv carry a split that stopped early keeps is freed."""
-        if getattr(self, "_split_carry", None) is not None:
-            ttnn.deallocate(self._split_carry)
-            self._split_carry = None
-        self._put_user(user)
+        """After the last row-split step (or a failed one): the user's state copied back into the batch (_put_user),
+        the state attributes restored; the split buffers stay allocated for the next split, which zeroes them in place
+        (the conv carry goes into the user's row of _row_carry)."""
+        self._put_user(user, keep=True)
 
     def restart_users(self, new):
         """New sequences in the slots new (bool [rows, users]): zero those users' state on those mesh rows, all users
@@ -710,39 +770,40 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
             self.rec_state.dtype == ttnn.float32
         ), f"row-split prefill needs the fp32 GDN state (unset {GDN_STATE_BF16_ENV})"
         if step.is_first:
-            # A new sequence: reset_state zeroed rec_state; the conv halo before position 0 is zeros.
-            if getattr(self, "_split_carry", None) is not None:
-                ttnn.deallocate(self._split_carry)
-            self._split_carry = ttnn.zeros(
-                (1, 1, K1, D), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.mesh, memory_config=_dram
-            )
+            # A new sequence: reset_state zeroed rec_state; the conv halo before position 0 is zeros. The carry is
+            # allocated once and then zeroed / advanced in place (fixed address for a captured step).
+            if getattr(self, "_split_carry", None) is None:
+                self._split_carry = ttnn.zeros(
+                    (1, 1, K1, D), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.mesh, memory_config=_dram
+                )
+            else:
+                zero_(self._split_carry)
 
         qkv, z, a, b = self._project_qkvzab(x, T, out_mc=ttnn.L1_MEMORY_CONFIG)
 
         # Conv halo: the K-1 conv inputs before each row's chunk (row r - 1's last ones; the carry on row 0).
         tail = ttnn.slice(qkv, (0, T - K1, 0), (1, T, D), memory_config=_dram)
-        halo4, next_carry = split.halo(ttnn.reshape(tail, (1, 1, K1, D)), self._split_carry)
+        halo4 = split.halo(ttnn.reshape(tail, (1, 1, K1, D)), self._split_carry)  # advances the carry in place
         ttnn.deallocate(tail)
-        ttnn.deallocate(self._split_carry)
-        self._split_carry = next_carry
         halo = ttnn.reshape(halo4, (1, K1, D))
         decode_window = None
         if step.is_last:
-            # Decode conv window: the last K-1 real conv inputs, from the row holding the prompt's last token.
+            # Decode conv window: the last K-1 real conv inputs, from the row holding the prompt's last token. Both
+            # picks are one-hot step inputs (no host value of where the prompt ends in the ops); exact for bf16.
             # (no to_memory_config copy of qkv: when qkv is already in DRAM it returns qkv itself)
             joined = ttnn.concat([halo, qkv], dim=1, memory_config=_dram)
-            # joined rows last_valid .. last_valid + K-1 = the K-1 inputs before position last_valid, picked by a
-            # one-hot input (not slice bounds), so the program is the same wherever the prompt ends.
-            sel = step.window_select(K1, K1 + T, step.last_valid, rank=3)
-            window = split.select_rows(sel, joined)
+            # joined rows last_valid .. last_valid + K-1 = the K-1 inputs before position last_valid
+            if joined.dtype == ttnn.bfloat16:
+                select = step.window_select("gdn_window_select", K1, K1 + T, dtype=joined.dtype)
+                window = ttnn.matmul(select, joined, compute_kernel_config=_EXACT, memory_config=_dram)
+            else:  # a one-hot matmul is not exact in fp32: the slice at the host value
+                assert not step.capturing, "a traced split step needs the bf16 conv inputs (one-hot window pick)"
+                last = step.last_valid
+                window = ttnn.slice(joined, (0, last, 0), (1, last + K1, D), memory_config=_dram)
             ttnn.deallocate(joined)
-            if window.dtype != qkv.dtype:
-                cast = ttnn.typecast(window, qkv.dtype)
-                ttnn.deallocate(window)
-                window = cast
-            picked = split.select_row(ttnn.reshape(window, (1, 1, K1, D)), step.last_row_weights(window.dtype))
+            window4 = ttnn.reshape(window, (1, 1, K1, D))
+            decode_window = ttnn.reshape(split.select_row(window4, step.last_row_onehot(window.dtype)), (1, K1, D))
             ttnn.deallocate(window)
-            decode_window = ttnn.reshape(picked, (1, K1, D))
         conv, conv_new_state = self._conv1d_prefill(qkv, T, halo)
         ttnn.deallocate(conv_new_state)
         ttnn.deallocate(qkv)
@@ -776,8 +837,11 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
             return_o_bh=self._gdn_fuse_out,
             const_tiles=self._fused_const_tiles,
         )
-        # Pass 1: this row's segment from a zero state -> local output o0 and B (the segment's state from zero).
-        o0, b_seg = chunk_gated_delta_rule_fused_adapter(q, k, v, beta, g, initial_state=None, **common)
+        # Pass 1: this row's segment from a zero state -> local output o0 and B (the segment's state from zero). The
+        # zero state is the prepared one: given none, the op uploads its own (not allowed in a traced split step).
+        o0, b_seg = chunk_gated_delta_rule_fused_adapter(
+            q, k, v, beta, g, initial_state=split.zero_state(Nv, Dk), **common
+        )
         zero_v = ttnn.zeros_like(v)
         ttnn.deallocate(v)
         # Pass 2: from the identity state with v = 0 -> A (the segment's state transition).
@@ -823,9 +887,6 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
 
         ttnn.copy(final, self.rec_state)
         ttnn.deallocate(final)
-        if step.is_last:
-            ttnn.deallocate(self._split_carry)
-            self._split_carry = None
         if decode_window is not None:
             self._set_decode_conv_window(decode_window)
             ttnn.deallocate(decode_window)

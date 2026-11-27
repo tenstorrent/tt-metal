@@ -86,20 +86,96 @@ void kernel_main() {
 
     constexpr uint32_t cb_indices = get_compile_time_arg_val(0);
     constexpr uint32_t cb_indices_scratch = get_compile_time_arg_val(1);
-    constexpr uint32_t indices_page_bytes = get_compile_time_arg_val(2);
+    constexpr uint32_t output_page_bytes = get_compile_time_arg_val(2);
     constexpr uint32_t source_slices_per_row = get_compile_time_arg_val(3);
     constexpr uint32_t output_slices_per_row = get_compile_time_arg_val(4);
     constexpr uint32_t indices_slice_bytes = get_compile_time_arg_val(5);
-    constexpr auto indices_args = TensorAccessorArgs<6>();
+    constexpr uint32_t cb_expanded = get_compile_time_arg_val(6);
+    constexpr uint32_t expand_ratio = get_compile_time_arg_val(7);
+    constexpr auto indices_args = TensorAccessorArgs<8>();
 
-    const auto indices = TensorAccessor(indices_args, indices_addr, indices_page_bytes);
+    const auto indices = TensorAccessor(indices_args, indices_addr, output_page_bytes);
     CircularBuffer indices_cb(cb_indices);
     Noc noc;
 
-    if constexpr (source_slices_per_row == 32) {
+    if constexpr (expand_ratio > 1) {
+        CircularBuffer expanded_cb(cb_expanded);
+
+        if constexpr (source_slices_per_row == 32) {
+            for (uint32_t local_row = 0; local_row < num_rows; ++local_row) {
+                const uint32_t row = start_row + local_row;
+
+                indices_cb.wait_front(1);
+                expanded_cb.reserve_back(1);
+
+                const volatile uint32_t* src = reinterpret_cast<const volatile uint32_t*>(indices_cb.get_read_ptr());
+                volatile uint32_t* dst = reinterpret_cast<volatile uint32_t*>(expanded_cb.get_write_ptr());
+
+                constexpr uint32_t k = output_slices_per_row * 16;
+
+                for (uint32_t offset = 0; offset < expand_ratio; ++offset) {
+                    for (uint32_t j = 0; j < k; ++j) {
+                        const uint32_t b = src[j];
+                        dst[offset * k + j] = (b & 0x80000000u) ? 0xFFFFFFFFu : b * expand_ratio + offset;
+                    }
+                }
+
+                indices_cb.pop_front(1);
+                expanded_cb.push_back(1);
+                expanded_cb.wait_front(1);
+
+                noc.async_write(
+                    expanded_cb, indices, output_page_bytes, {.offset_bytes = 0}, {.page_id = row, .offset_bytes = 0});
+
+                noc.async_write_barrier();
+                expanded_cb.pop_front(1);
+            }
+        } else {
+            CircularBuffer indices_scratch_cb(cb_indices_scratch);
+
+            for (uint32_t local_row = 0; local_row < num_rows; ++local_row) {
+                const uint32_t row = start_row + local_row;
+
+                indices_cb.wait_front(1);
+                indices_scratch_cb.reserve_back(1);
+
+                copy_row_to_scratch<source_slices_per_row, output_slices_per_row, indices_slice_bytes>(
+                    indices_cb, indices_scratch_cb, noc);
+
+                indices_cb.pop_front(1);
+                indices_scratch_cb.push_back(1);
+                indices_scratch_cb.wait_front(1);
+
+                expanded_cb.reserve_back(1);
+
+                const volatile uint32_t* src =
+                    reinterpret_cast<const volatile uint32_t*>(indices_scratch_cb.get_read_ptr());
+                volatile uint32_t* dst = reinterpret_cast<volatile uint32_t*>(expanded_cb.get_write_ptr());
+
+                constexpr uint32_t k = output_slices_per_row * 16;
+
+                for (uint32_t offset = 0; offset < expand_ratio; ++offset) {
+                    for (uint32_t j = 0; j < k; ++j) {
+                        const uint32_t b = src[j];
+                        dst[offset * k + j] = (b & 0x80000000u) ? 0xFFFFFFFFu : b * expand_ratio + offset;
+                    }
+                }
+
+                indices_scratch_cb.pop_front(1);
+                expanded_cb.push_back(1);
+                expanded_cb.wait_front(1);
+
+                noc.async_write(
+                    expanded_cb, indices, output_page_bytes, {.offset_bytes = 0}, {.page_id = row, .offset_bytes = 0});
+
+                noc.async_write_barrier();
+                expanded_cb.pop_front(1);
+            }
+        }
+    } else if constexpr (source_slices_per_row == 32) {
         for (uint32_t local_row = 0; local_row < num_rows; ++local_row) {
             const uint32_t row = start_row + local_row;
-            issue_contiguous_row_write(indices_cb, noc, indices, row, indices_page_bytes);
+            issue_contiguous_row_write(indices_cb, noc, indices, row, output_page_bytes);
             noc.async_writes_flushed();
             indices_cb.pop_front(1);
         }
@@ -108,7 +184,7 @@ void kernel_main() {
         for (uint32_t local_row = 0; local_row < num_rows; ++local_row) {
             const uint32_t row = start_row + local_row;
             issue_reordered_row_write<source_slices_per_row, output_slices_per_row, indices_slice_bytes>(
-                indices_cb, indices_scratch_cb, noc, indices, row, indices_page_bytes);
+                indices_cb, indices_scratch_cb, noc, indices, row, output_page_bytes);
 
             noc.async_writes_flushed();
             indices_scratch_cb.pop_front(1);
