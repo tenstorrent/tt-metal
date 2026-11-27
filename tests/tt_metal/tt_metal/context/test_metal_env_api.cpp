@@ -359,7 +359,7 @@ TEST(MetalEnv, DisablingFabricResetsItsSettings) {
     tt_fabric::FabricRouterConfig router_config;
     router_config.max_packet_payload_size_bytes = 2048;
     impl.set_fabric_config(
-        tt_fabric::FabricConfig::FABRIC_1D,
+        tt_fabric::FabricConfig::FABRIC_2D,
         tt_fabric::FabricReliabilityMode::RELAXED_SYSTEM_HEALTH_SETUP_MODE,
         std::nullopt,
         tt_fabric::FabricTensixConfig::MUX,
