@@ -16,10 +16,10 @@ namespace tt::tt_metal::experimental::dry_run {
  * leaves its destination unfilled. Opening and closing devices works as usual: while a device is being opened or
  * closed, on any thread, the dry run is off for the whole process, so work another thread enqueues meanwhile is sent.
  *
- * A program that would have been launched has its kernel builds queued instead. They run in the background in the
- * order they were queued, outlive the device, and fill the kernel cache. Work that follows the dry run does not have
- * to wait for them: a program that needs a kernel whose build is still queued builds it itself, and one that needs a
- * kernel being built waits for that build. Dry runs nest.
+ * A program that would have been launched has its kernel builds queued instead. A queued build does not start by
+ * itself: finish_queued_builds(false) builds everything that is queued, on all CPUs, and returns when it is done. The
+ * queue outlives the device and holds nothing of the program. Work that follows the dry run does not depend on it: a
+ * program that needs a kernel whose build is still queued builds it itself. Dry runs nest.
  *
  * A Program or MeshWorkload constructed from a ProgramSpec is compiled by its constructor in a dry run as anywhere
  * else.
@@ -41,10 +41,11 @@ struct Scope {
 };
 
 /**
- * End the queued kernel builds: the running ones are waited for, and the ones that have not started are dropped, or
- * with drop_queued false run and waited for as well. Dropping is for when nothing that follows needs the kernels.
- * Returns how many kernels queued builds have built in this process. A failed build is dropped as well: the program
- * that needs the kernel builds it again when it compiles, and reports the failure then.
+ * End the queued kernel builds: with drop_queued false they are built now, and the call returns when the last one
+ * has ended; with drop_queued true they are dropped. Dropping is for when nothing that follows needs the kernels.
+ * Returns how many kernels queued builds have built in this process. It does not throw for a build that fails: the
+ * failure is logged as a warning, and the program that needs the kernel builds it again when it compiles and reports
+ * the error then.
  */
 size_t finish_queued_builds(bool drop_queued = true);
 

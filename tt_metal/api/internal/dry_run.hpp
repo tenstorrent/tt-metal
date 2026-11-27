@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <map>
 #include <string>
+#include <vector>
 
 namespace tt::tt_metal {
 struct ProgramSpec;
@@ -49,12 +50,33 @@ void queue_kernel_builds(
 
 // ---- for the precompile plugin ----
 
-// While held, queued kernel builds are recorded but not started; releasing the hold, or finishing the queue, starts
-// them. The plugin holds the queue through its dry pass and builds it between the passes.
-void hold_queued_builds(bool hold);
+// Queued kernel builds are listed, never started, until the queue is finished: the plugin lists through its dry pass
+// and builds between the passes (experimental::dry_run::finish_queued_builds, or finish_queued_builds below, which
+// also says what happened).
 
-// How many kernels queued builds have built in this process so far. Does not wait for any.
+// How many kernels queued builds have built in this process so far. Does not wait for any and builds none.
 size_t queued_builds_built();
+
+// What became of queued builds. A failed build is one that threw; the program that needs the kernel builds it again
+// and reports the error. A dropped one was not built: the caller asked, its source file was gone, or another thread
+// was building the same kernel. Both can be queued again.
+struct QueuedBuildsCount {
+    size_t built = 0;
+    size_t failed = 0;
+    size_t dropped = 0;
+    // "<kernel name>/<kernel hash>/: <first line of the error>" for each failed build.
+    std::vector<std::string> failures;
+};
+struct QueuedBuilds {
+    QueuedBuildsCount stage;  // of this call
+    QueuedBuildsCount total;  // of the process so far, this call included
+};
+// experimental::dry_run::finish_queued_builds with the counts. It does not throw for a build that fails.
+QueuedBuilds finish_queued_builds(bool drop_queued);
+// The process's counts so far. Does not wait for any build and builds none.
+QueuedBuildsCount queued_builds();
+// How many builds are queued and not built.
+size_t queued_builds_listed();
 
 // Devices without chip access. Such a device builds all its host state (allocator, dispatch core layout, build
 // environment, kernels to compile) but does not reset, load or launch anything on the chip, and closing it sends

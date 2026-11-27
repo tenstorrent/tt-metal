@@ -459,10 +459,6 @@ void device_module(nb::module_& m_device) {
     m_device.def("EndDryRun", &tt::tt_metal::experimental::dry_run::end, "End the dry run started by BeginDryRun.");
     m_device.def("DryRunActive", &tt::tt_metal::experimental::dry_run::active, "Whether a dry run is on.");
     m_device.def(
-        "HoldQueuedBuilds",
-        &tt::tt_metal::internal::dry_run::hold_queued_builds,
-        "Experiment: while held (True), queued kernel builds are not started; False starts them all.");
-    m_device.def(
         "RequestChipAccess",
         &tt::tt_metal::internal::dry_run::request_chip_access,
         nb::arg("live"),
@@ -487,8 +483,23 @@ void device_module(nb::module_& m_device) {
             return tt::tt_metal::experimental::dry_run::finish_queued_builds(drop_queued);
         },
         nb::arg("drop_queued") = true,
-        "Wait for the running kernel builds a dry run queued; the ones that have not started are dropped, or run as "
-        "well with drop_queued=False. Returns how many kernels the queued builds built.");
+        "End the kernel builds dry runs queued: with drop_queued=False they are built now, on all CPUs, and the call "
+        "returns when the last one has ended; with drop_queued=True they are dropped. Returns how many kernels the "
+        "queued builds have built in this process.");
+    m_device.def(
+        "QueuedBuildsReport",
+        []() {
+            const auto counts = tt::tt_metal::internal::dry_run::queued_builds();
+            nb::dict report;
+            report["built"] = counts.built;
+            report["failed"] = counts.failed;
+            report["dropped"] = counts.dropped;
+            report["failures"] = counts.failures;
+            report["listed"] = tt::tt_metal::internal::dry_run::queued_builds_listed();
+            return report;
+        },
+        "What became of the kernel builds dry runs queued in this process: {'built', 'failed', 'dropped': counts, "
+        "'failures': ['<kernel>: <first line of the error>'], 'listed': queued and not built}. Builds nothing.");
     m_device.def(
         "QueuedBuildsBuilt",
         &tt::tt_metal::internal::dry_run::queued_builds_built,

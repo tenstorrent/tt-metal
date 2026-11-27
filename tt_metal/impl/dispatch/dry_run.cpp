@@ -16,7 +16,8 @@
 #include "impl/context/context_types.hpp"
 #include "impl/context/metal_context.hpp"
 #include "impl/dispatch/dry_run_device.hpp"
-#include "jit_build/build.hpp"
+#include "impl/program/queued_builds.hpp"
+#include "jit_build/kernel_build_job.hpp"
 #include "llrt/tt_cluster.hpp"
 
 namespace tt::tt_metal {
@@ -42,7 +43,10 @@ bool active() {
     return dry_run_depth.load(std::memory_order_acquire) > 0 && dry_run_suspended.load(std::memory_order_acquire) == 0;
 }
 
-size_t finish_queued_builds(bool drop_queued) { return wait_for_ahead_builds(drop_queued); }
+size_t finish_queued_builds(bool drop_queued) {
+    detail::finish_queued_kernel_builds(drop_queued);
+    return queued_builds_result().built;
+}
 
 }  // namespace tt::tt_metal::experimental::dry_run
 
@@ -58,9 +62,31 @@ bool active(const distributed::MeshDevice& mesh_device) { return active(&mesh_de
 Suspended::Suspended() { dry_run_suspended.fetch_add(1, std::memory_order_acq_rel); }
 Suspended::~Suspended() { dry_run_suspended.fetch_sub(1, std::memory_order_acq_rel); }
 
-void hold_queued_builds(bool hold) { hold_ahead_builds(hold); }
+size_t queued_builds_built() { return queued_builds_result().built; }
 
-size_t queued_builds_built() { return ahead_builds_built(); }
+QueuedBuilds finish_queued_builds(bool drop_queued) {
+    const auto to_report = [](QueuedBuildsResult&& result) {
+        return QueuedBuildsCount{
+            .built = result.built,
+            .failed = result.failed,
+            .dropped = result.dropped,
+            .failures = std::move(result.failures)};
+    };
+    QueuedBuilds report;
+    report.stage = to_report(detail::finish_queued_kernel_builds(drop_queued));
+    report.total = to_report(queued_builds_result());
+    return report;
+}
+
+QueuedBuildsCount queued_builds() {
+    auto result = queued_builds_result();
+    return {.built = result.built,
+            .failed = result.failed,
+            .dropped = result.dropped,
+            .failures = std::move(result.failures)};
+}
+
+size_t queued_builds_listed() { return tt::tt_metal::queued_builds_listed(); }
 
 void request_chip_access(bool live) {
     MetalContext::request_default_chip_access(live ? ChipAccess::Live : ChipAccess::None);

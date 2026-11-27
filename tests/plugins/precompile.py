@@ -658,13 +658,10 @@ def _dry_pass_and_build_stage(session, why):
     _STATE["dry"] = True
     # The build stage is a barrier: no kernel is built during the dry pass, everything it found is built when it ends,
     # and pytest sets up the first real test only after the last build was joined. So no fixture opens a device while
-    # compilers run. PRECOMPILE_BUILD=behind is the earlier behaviour, for comparison: builds start as they are queued
-    # and go on behind the real pass.
-    build_after = os.environ.get("PRECOMPILE_BUILD") != "behind"
+    # compilers run. Metal's queue has no other mode: a queued build starts only when FinishQueuedBuilds is called.
     try:
         # The devices of the dry pass are opened without chip access: host state only, nothing reset or launched.
         ttnn._ttnn.device.RequestChipAccess(live=False)
-        ttnn._ttnn.device.HoldQueuedBuilds(build_after)
         for i, item in enumerate(items):
             # log=False: no report of a dry body reaches the terminal, JUnit or -x. nextitem=None on the last item
             # tears every fixture down, so the real pass sets everything up again.
@@ -680,7 +677,6 @@ def _dry_pass_and_build_stage(session, why):
     finally:
         _STATE["dry"] = False
         dry_seconds = time.monotonic() - start
-        ttnn._ttnn.device.HoldQueuedBuilds(False)
         _restore(replaced)
         if unmark_read_backs and unmark_read_backs():
             _say("\nPRECOMPILE: marked data outlived the dry pass and was turned back into plain tensors", flush=True)
@@ -708,12 +704,23 @@ def _dry_pass_and_build_stage(session, why):
     fallbacks = ttnn._ttnn.device.ChipAccessFallbacks()
     # Kernels the dry pass built itself, not through the queue: by opens that kept chip access (dispatch and router
     # kernels) and by bodies that compile in line. They are in the cache before the real pass starts, so they are not
-    # late. Exact when the queue is held until here (PRECOMPILE_BUILD=after); otherwise a queued build that is running
-    # at this moment is counted here.
+    # late. Exact, because no queued build has started yet.
     _STATE["in_dry_pass"] = max(0, _kernels_in_cache() - present - ttnn._ttnn.device.QueuedBuildsBuilt())
-    if build_after:
-        ttnn._ttnn.device.FinishQueuedBuilds(drop_queued=False)
-        _say(f"\nPRECOMPILE: builds after the dry pass took {time.monotonic() - start - dry_seconds:.1f} s", flush=True)
+    before = ttnn._ttnn.device.QueuedBuildsReport()
+    ttnn._ttnn.device.FinishQueuedBuilds(drop_queued=False)
+    stage = ttnn._ttnn.device.QueuedBuildsReport()
+    failures = stage["failures"][len(before["failures"]) :]
+    _say(
+        f"\nPRECOMPILE: builds after the dry pass took {time.monotonic() - start - dry_seconds:.1f} s: "
+        f"{stage['built'] - before['built']} kernels built, {stage['failed'] - before['failed']} failed, "
+        f"{stage['dropped'] - before['dropped']} dropped"
+        f"{'; a failed kernel is built again by the test that needs it, which reports the error' if failures else ''}",
+        flush=True,
+    )
+    for failure in failures[:20]:
+        _say(f"PRECOMPILE BUILD FAILED {failure}", flush=True)
+    if len(failures) > 20:
+        _say(f"PRECOMPILE BUILD FAILED ... and {len(failures) - 20} more", flush=True)
     _before_real_pass(ttnn)
     _say(
         f"\nPRECOMPILE: on ({why}). Dry pass over {len(items) - _STATE.get('not_run_dry', 0)} tests took "
@@ -723,7 +730,7 @@ def _dry_pass_and_build_stage(session, why):
         f"{', '.join(f'{rule} {count}' for rule, count in sorted(_STATE['ended_by'].items()))}). "
         f"Kernels: {present} already present, "
         f"{_kernels_in_cache() - present} built so far; "
-        f"{'every queued build is done' if build_after else 'queued builds go on behind the real pass'}. "
+        f"every queued build has ended ({stage['failed'] - before['failed']} failed). "
         f"Chip accesses attempted in the dry pass: {ttnn._ttnn.device.BlockedChipAccesses()}. "
         f"Dry-pass opens that kept chip access (reset, firmware, launch): {sum(fallbacks.values())}"
         f"{' (' + ', '.join(f'{reason} {count}' for reason, count in sorted(fallbacks.items())) + ')' if fallbacks else ''}."
@@ -752,6 +759,10 @@ def pytest_sessionfinish(session):
             session.config.workeroutput["precompile_counts"] = (_STATE["present"], ahead, in_dry_pass)
         else:
             _say(_last_line(ahead, in_dry_pass, late), flush=True)
+            report = ttnn._ttnn.device.QueuedBuildsReport()
+            if report["failed"]:
+                names = ", ".join(failure.split(": ", 1)[0] for failure in report["failures"][:10])
+                _say(f"PRECOMPILE: {report['failed']} queued builds failed: {names}", flush=True)
     if hasattr(session.config, "workeroutput"):
         session.config.workeroutput["precompile"] = _STATE.get("lines", [])
     elif "run_counts" in _STATE:
