@@ -227,6 +227,9 @@ void MetalContext::initialize(
             }
         }
     }
+    // This initialize is the re-init a pending request asked for (e.g. fabric was set or disabled while no context was
+    // initialized, as at the end of a dry pass): the next open with the same parameters must not do it again.
+    force_reinit_ = false;
     // The one store of the context's chip access, and the cluster's I/O switch that follows it.
     chip_access_.store(access, std::memory_order_release);
     get_cluster().set_chip_io_enabled(access == ChipAccess::Live);

@@ -1827,7 +1827,9 @@ void Cluster::register_sim_fabric_endpoint_direction(
             static_cast<uint32_t>(direction),
             static_cast<uint32_t>(this->target_type_));
     }
-    if (this->target_type_ != tt::TargetDevice::Simulator) {
+    // Without chip I/O (a device without chip access, impl/context/chip_access.hpp) nothing is set up on the
+    // simulator: no router will run there, and the next open with chip access builds the routers and registers again.
+    if (this->target_type_ != tt::TargetDevice::Simulator || !this->chip_io_enabled()) {
         return;
     }
 #if defined(TT_UMD_BUILD_SIMULATION)
