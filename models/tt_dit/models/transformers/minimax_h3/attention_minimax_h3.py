@@ -5,13 +5,14 @@
 from __future__ import annotations
 
 import math
+import os
 
 import torch
 
 import ttnn
 from models.common.utility_functions import is_blackhole
 
-from ....layers.linear import ColParallelLinear
+from ....layers.linear import ColParallelLinear, RowParallelLinear
 from ....layers.module import Module
 from ....layers.normalization import DistributedRMSNorm
 from ....parallel.config import DiTParallelConfig
@@ -22,6 +23,7 @@ from ....utils.substate import pop_substate, rename_substate
 from ....utils.tensor import bf16_tensor, math_fidelity_from_env
 from .agmm_config import AgmmMode, agmm_kwargs, agmm_pins
 from .length_classes import LENGTH_CLASSES, length_class
+from .mmrs_config import pinned_mmrs_config
 from .sol_prepass import BLOCK as SOL_BLOCK
 from .sol_prepass import SolGeometry, SolPrepass
 
@@ -77,6 +79,15 @@ def prepare_rope_tables(cos: torch.Tensor, sin: torch.Tensor, head_dim: int) -> 
         zeros = torch.zeros(*sin.shape[:-1], pad, dtype=sin.dtype)
         cos, sin = torch.cat([cos, ones], dim=-1), torch.cat([sin, zeros], dim=-1)
     return cos, sin
+
+
+TO_OUT_ROW_PARALLEL_ENV = "MINIMAX_H3_TO_OUT_ROW_PARALLEL"
+
+
+def to_out_row_parallel() -> bool:
+    """Whether the DiT blocks build to_out row-parallel (off by default). That fractures its weight on the input
+    dim, so the pipeline keeps a separate weight cache for it."""
+    return os.environ.get(TO_OUT_ROW_PARALLEL_ENV, "0") == "1"
 
 
 class MiniMaxH3Attention(Module):
@@ -182,7 +193,18 @@ class MiniMaxH3Attention(Module):
             fsdp_mesh_axis=fsdp_mesh_axis,
             ccl_manager=ccl_manager,
         )
-        self.to_out = ColParallelLinear(
+        # MINIMAX_H3_TO_OUT_ROW_PARALLEL=1 makes to_out row-parallel like ff2: each device multiplies its own
+        # heads by its slice of the weight, and one fused matmul + reduce-scatter + addcmul sums the partials,
+        # so the attention output is never gathered. Measured 30 ms per step at 243 frames on a 4x8 Blackhole
+        # Galaxy. The sum order differs from the gathered matmul's, so the output is not bit-identical. Only
+        # the DiT blocks (sequence-parallel) pass the gated residual the fused op needs; the token refiner
+        # keeps the gathered matmul.
+        self._out_mmrs_pin = None
+        if to_out_row_parallel() and is_sequence_parallel and ccl_manager.topology == ttnn.Topology.Ring:
+            self._out_mmrs_pin = pinned_mmrs_config(
+                self.inner_dim // tp_factor, hidden_size, mesh_device.compute_with_storage_grid_size()
+            )
+        self.to_out = (ColParallelLinear if self._out_mmrs_pin is None else RowParallelLinear)(
             self.inner_dim,
             hidden_size,
             bias=False,
@@ -785,6 +807,19 @@ class MiniMaxH3Attention(Module):
             )
         spatial_1BND = ttnn.transformer.concatenate_heads(spatial_BHNE, runtime_rows=self.dynamic_length)
         spatial_1BND = ttnn.unsqueeze(spatial_1BND, 0)
+
+        if self._out_mmrs_pin is not None:
+            assert addcmul_residual is not None, "row-parallel to_out needs the gated residual"
+            # Device d's heads are the columns of its weight slice. No persistent reduce-scatter buffer, as
+            # measured: sharing ff2's (same output shape) is untested.
+            return self.to_out.forward_fused_addcmul(
+                spatial_1BND,
+                addcmul_residual,
+                addcmul_gate,
+                compute_kernel_config=self.mm_compute_kernel_config,
+                use_persistent_buffer=False,
+                mmrs_config=self._out_mmrs_pin,
+            )
 
         # Each device holds canonical heads [d * n_local, (d+1) * n_local), so gathering on TP
         # rebuilds the full inner_dim in canonical order for to_out -- fused into the matmul when
