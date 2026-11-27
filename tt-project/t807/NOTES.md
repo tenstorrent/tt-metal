@@ -70,7 +70,7 @@ beta7 has seeds 0-1 only, so no VBench there: PSNR, PCC, audio cosine and stills
 - blx04 broker jobs (all exit 0 so far): 803 and 805 (`v1` line, ended 04:30 and 04:40 PST 11-27), 807 (`hit`,
   ended 04:48 PST), 809 (`p10`, submitted 04:52 PST). Later ids: `chain807.results`.
 
-## Results so far (05:05 PST 11-27; v1.0, 6 s, seeds 0-4; full tables `eval-v1.md`)
+## Results so far (05:00 PST 11-27; v1.0, 6 s, seeds 0-4; full tables `eval-v1.md`)
 
 - Share kept (`fit.json`): tau 1.13 keeps 21.1%, tau 1.28 keeps 18.5% (theory said 13% and 10%), so both card arms
   are 8 points off and the `hit` line ran `c@1.68` (13.0% kept) and `c@1.97` (10.0% kept).
