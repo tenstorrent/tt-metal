@@ -1913,3 +1913,140 @@ None. The B delivery uses `dataflow_kernel_lib` `McastArgs` faces (one-shot fixe
   - `perf/test_perf_qkv_blocks.py` (opt-in perf tooling): fold / probe / block variants and `test_fold_guard` (fold on vs
     off on every changed plan class).
   - Unit dir: 171 passed.
+
+## Perf 1 — perf tournament round 1 (PERF FOCUS: single-block QKV (1, 2304, 6144) × 9216, 3 chunks)
+- **Date**: 2026-11-27
+- **Focus config** (LOOSE_CASES[0], exact): bf16 × bf16, TILE, DRAM interleaved, HiFi2, fp32_dest_acc_en=True,
+  math_approx_mode=True, no bias / activation. All in SUPPORTED. Plan before: R1a fold_t 12 × 9 (108 cores), region 6 × 32,
+  two 6 × 16 N-blocks, block_k 11, sb 1 × 4, K deliveries 4 6 7 9 | 15 × 11 | 1, cb_output_tiles 2 row groups (64 KB).
+
+### Measured breakdown (before; one fresh-cache profiled run each, µs)
+Cumulative peel. `GM_ABLATE_OUT` (new perf-tooling define, `out_chunks.hpp`) stubs the output tile writes; `GM_ABLATE_DM`
+stubs the operand reads and line multicasts; `SKIP_COMPUTE` stubs the math.
+
+| variant | µs |
+|---|---|
+| full | 1037.6 |
+| compute + output writes | 963.9 |
+| compute + input DM | 930.5 |
+| compute only | 900.1 (≈ 33 cycles per tile-K; 32 is the HiFi2 floor = 874 µs) |
+| input + output DM, no compute | 886.7 |
+| input DM only | 784.7 |
+| sync only | 140.6 |
+
+Zone timeline (`profile_log_device.csv`):
+- Every core starts writing its last block's output at about 981 µs and finishes between 987 and 1038 µs. That is 21.2 MB at about
+  370 GB/s; the DRAM-write ceiling, 90 % of 512 GB/s, would be about 46 µs.
+- Block 1's `cmp_matmul` runs 468–533 µs against about 450 µs compute only: the streamed copy blocks on `cb_reserve_back(cb_output_tiles)`
+  while the writer drains block 1. The cause in both places: a block's 96 output tiles become final only in its last
+  K-delivery, which was 1 tile wide (about 3 µs of math).
+
+**Ranked headroom:**
+1. **Output drain, paid twice: 107 µs** (full − (compute + input DM)).
+2. **Input-DM stalls: 30 µs alone, 74 µs with interplay.**
+3. **Compute: about 3 % above its floor.** That is inside the noise band, at roofline, and got no idea.
+
+Gate: the drain rate is about 81 % of the DRAM-write ceiling, so the headroom is in overlap (about 50 µs per block end),
+not in rate (about 11 µs).
+
+### Portfolio (3 experiments; `perf_experiments/<slug>/`)
+| idea | verdict | focus µs (base → best) | domain |
+|---|---|---|---|
+| `tail_drain_overlap` — never end a block on the ragged remainder delivery | **WIN** | 1037.3 → 1012.9 | everywhere the head ramp runs; no exception |
+| `drain_noc_balance` — drain rate / balance (reader-assisted drain, bank-staggered row walk, per-bank NoC choice) | **WIN** (`rec` composite) | 1038.8 → 1010.0 | rec: regressions on reader- or DRAM-bound walks without its bind bit; rotation regresses rows narrower than the bank count |
+| `block_out_buffer` — whole-block `cb_output_tiles`, L1 paid for by `block_k` | **WIN** | 1037.0 → 982.5 | everywhere, with fallback to free L1; no measured exception |
+
+Option menus (all variants bit-identical output: PCC 0.999994, relRMS 0.00438 on the focus shape).
+
+**`tail_drain_overlap`**
+- (a1) remainder folded into the ramp (4 6 7 10 | 15 × 11): 1013.4 / 1012.4. **Graduated.**
+- (a2) remainder delivered first: 1023–1025. Null; the next delivery lands late behind it.
+- (b) (a1) plus a row-group-major window over the last two deliveries: 1022–1031. Null; it waits for the last delivery to land.
+- Guard set (one run each): img 2048 938.6 → 918.5, bias −0.6 %, swiglu −0.4 %, GELU −0.9 %; 4096 × 1536 × 5120 and mid
+  512 flat.
+
+**`drain_noc_balance`** (base median 1038.8)
+- Bank-stagger rotation `rot1`: 1028.6. VAE (3-tile rows) +4 to +8 µs.
+- Per-bank NoC by hops: 1037.7 (null). By column: 1054.0 (regression).
+- Reader takes 36 % of every block (`all_pct`): 1020.8. With rotation: 1009.5, but VAE 206.9 (regression).
+- `idle_pct` (offer only while the reader is idle): 1031.3.
+- `rec` (idle offers + a bind bit when walk-bound + rotation on rows ≥ banks): 1010.0. img −1.5 %; VAE, prompt and mid flat.
+- (a) per-core NoC share: null. Reader and writer already finish together under the 36 % cut.
+
+**`block_out_buffer`**
+- "price" rule (whole block, block_k 11 → 9): 982.5 / 983.7. **Graduated.**
+- block_k 8, whole block: 986.0.
+- block_k 10 with 5 or 4 of 6 row groups: 1010.4 / 1011.2.
+- Controls, block_k 10 / 9 / 8 with 2 row groups: 1023.7 / 1020.8 / 1026.8. So the whole-block buffer alone is worth −38 µs.
+- A ring depth 1: 1723.6.
+- Aliasing: none provably safe. `cb_partials` is re-reserved whole by the next block, and the rings already hold its deliveries.
+- Guard set: img 2048 −5.4 %, 4096 × 1536 × 5120 −15.2 % (free L1), swiglu −2.4 %, GELU −0.6 %, prompt and mid flat.
+
+### Graduated (each the op's single path; the code it replaced is gone)
+1. **Whole-block output CB** (`_out_block()` in the descriptor, `Blocking.depth_out`; the CB is sized from it).
+   - `choose_blocking()` applies `_out_block()` to every solve, the xchg solve included. There is no knob and no dual path.
+     `DEPTH_OUT` (2) is now only the floor.
+   - Carve-outs, by meaning:
+     - A one-block core or a one-K-block walk has no block boundary to decouple, so its `block_k` is never cut.
+     - The R1b stream (operand mode 2) only takes free L1. It is DRAM-bound, and its ring depth / `block_k` set its stream rate
+       (Refinement 4 measured depth 3 / 5 / 8 = 293.7 / 285.7 / 276–279 µs).
+   - Where nothing fits, the current sizing stays (inexpressible).
+2. **Tail placement in the K schedule** (`kernels/g1_minimal_matmul_split_kschedule.hpp`, `gm_ks::Sched`).
+   - With the ramp, the ragged remainder is merged into the last head deliveries when it is smaller than the first head;
+     otherwise it is inserted, sorted, into the ramp. The last delivery is always a whole `block_k`.
+   - It is still the single source for the reader, the writer, the line stream and compute.
+   - `GM_K_RAMP = 0` is still the legacy identity, host-checked over 497 (bk, nkb, last) combinations.
+   - No carve-out.
+   - The focus shape now runs 3 5 6 8 8 | 18 × 9.
+3. **Bank-staggered row walk** (`out_chunks::write_row`, option (b) of `drain_noc_balance`; host define `GM_OUT_ROT_MIN`
+   = the output buffer's interleaved bank count).
+   - A contiguous row covering every bank starts at a per-core column offset `(x + 3y) % banks`. Ownership stays on the
+     position, so each RISC's tail share is still a contiguous run.
+   - The in-order walk is the `rot = 0` case of the same code.
+   - Carve-out (earned by measurement): rows narrower than the bank count are not rotated. VAE 3-tile rows measured +4 µs;
+     their start bank is already set by their column offset.
+   - Measured on top of 1 and 2: 4096 × 1536 × 5120 311.0 → 294.7 (−5.2 %), swiglu −1.0 %, focus −0.6 %, the rest flat.
+
+**Not graduated:** `rec`'s reader-assisted drain of every block (the offer protocol, the idle word, the bind bit).
+- Its target was block 1's drain gating compute. Graduation 1 removes that gating, so it is superseded.
+- It also carries measured regressions on reader- and DRAM-bound walks.
+- Its bind bit is deadlock-unsafe on the R1a prefetch, R1b B-ahead and split-line reserves unless those reserves poll.
+- It was not measured stacked on the graduated op. It is a candidate for round 2 if the final drain stays hot.
+
+### Whole op (one fresh-cache profiled run each, same session; µs; `perf/test_perf_t1_guard.py`)
+| case (path) | before | 1 + 2 | 1 + 2 + 3 (graduated) |
+|---|---|---|---|
+| **focus single-block QKV (R1a fold, raw walk)** | **1037.4** | 976.6 | **970.3** (−6.5 %) |
+| prompt QKV 256 (R1b-bank) | 251.7 | 257.7 | 252.4 (flat; same plan) |
+| img QKV 2048 (R1a rect) | 939.5 | 882.3 | 883.4 (−6.0 %) |
+| time_mod (R1b-bank, fp32 A, bias, 17 chunks) | 1306.2 | 1309.7 | 1298.8 (flat) |
+| VAE QKV bias (R1a, bias epilogue) | 191.0 | 190.4 | 191.5 (flat) |
+| QKV 2304 bias (raw bias walk) | 1039.0 | 989.3 | 985.4 (−5.2 %) |
+| QKV 2304 GELU | 1341.9 | 1332.0 | 1330.9 (−0.8 %, flat) |
+| QKV 2304 swiglu | 1012.3 | 983.8 | 974.0 (−3.8 %) |
+| 4096 × 1536 × 5120 (R1a helper walk) | 366.4 | 311.0 | 294.7 (−19.6 %) |
+| mid 512 × 5120 × 3072 (R1b-bank) | 144.2 | 144.3 | 144.1 (flat) |
+
+No regression beyond noise on any guard case.
+
+Peel after graduation (focus): full 969.8, compute + output 932.0, compute + input 923.0, compute only 900.0, DM only 852.9,
+input only 788.3. Exposed DM is down from 137 to 70 µs (output 47, input 38).
+- Next (round 2): the final block's drain. It is now overlapped with a 9-tile last delivery, but its tail still sets the end.
+- Next (round 2): the input-line stalls. DM-only is now 853 µs against 900 µs of compute.
+
+### Accuracy, tests
+- **Accuracy:** unchanged. Every output tile's K order and accumulation are the same; the schedule moves only delivery boundaries.
+  Focus PCC 0.999994, relRMS 0.00438; bias 0.00335; GELU 0.00560; swiglu 0.00823.
+- **Golden suite:** 730 passed, 72 skipped (INVALID), 250 xfailed (outside SUPPORTED), 0 failed.
+- **Unit dir** (acceptance, regimes, precision baseline): 171 passed. The guard set also ran under `--dev` with no hang.
+- **Tooling added:**
+  - `perf/test_perf_t1_guard.py`, the guard set at each LOOSE_CASE's exact config.
+  - `GM_ABLATE_OUT` and `G1_MMS_VARIANTS` variant selection in `perf/test_perf_qkv_blocks.py` (the peel variants).
+
+### Helper bypasses — none
+No raw-LLK path was added or changed this round:
+- Graduation 1 is host-only.
+- Graduation 2 is a constexpr schedule header.
+- Graduation 3 is dataflow address order only.
+
+The existing raw K-walk and SwiGLU bypasses are unchanged; their justifications stay at their sites.

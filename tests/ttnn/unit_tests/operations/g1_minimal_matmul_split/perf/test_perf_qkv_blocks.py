@@ -14,7 +14,12 @@ Refinement 5 (FOLD_SPLIT): default = the 12 x 9 fold_t (6 x 32 per core, 108 cor
 1037.5 / 1038.9 us vs r3_nofold 1058.4 / 1059.3 / 1059.9; compute only 965.7, data movement only 884.7. Fold modes:
 receive 1043.0 (DM only 952.0), self_read 1100.1 (1060.1); 9 x 12 fold 1044.4. probe_* variants run an 11 x 9 grid of
 the fold's region (66 of 72 rows: incomplete output by design, PCC not checked): 1022.6 / compute 960.0 / DM 855.0.
-test_fold_guard: every plan the fold changes, FOLD_SPLIT on vs off (numbers in the changelog)."""
+test_fold_guard: every plan the fold changes, FOLD_SPLIT on vs off (numbers in the changelog).
+
+Perf 1 (tournament) cumulative peel, before -> after (whole-block output CB + tail placement + bank-staggered rows):
+default 1037.6 -> 969.8, abl_dm (compute + output) 963.9 -> 932.0, abl_out (compute + input) 930.5 -> 923.0, abl_dm_out
+(compute only) 900.1 -> 900.0, abl_compute (DM only) 886.7 -> 852.9, abl_compute_out (input only) 784.7 -> 788.3,
+abl_all 140.6 -> 160.5."""
 
 from __future__ import annotations
 
@@ -56,6 +61,11 @@ VARIANTS = {
     "phase0": ({"CLIP_PADDED_COLUMNS": False, "NONE_RAW_WALK_RAMP": False}, None),
     "abl_dm": ({"ABLATE_DEFINES": "GM_ABLATE_DM"}, None),
     "abl_compute": ({"ABLATE_DEFINES": "SKIP_COMPUTE"}, None),
+    # Perf 1 (this op's tournament) cumulative peel: GM_ABLATE_OUT stubs the output tile writes.
+    "abl_out": ({"ABLATE_DEFINES": "GM_ABLATE_OUT"}, None),
+    "abl_dm_out": ({"ABLATE_DEFINES": "GM_ABLATE_DM+GM_ABLATE_OUT"}, None),
+    "abl_compute_out": ({"ABLATE_DEFINES": "SKIP_COMPUTE+GM_ABLATE_OUT"}, None),
+    "abl_all": ({"ABLATE_DEFINES": "SKIP_COMPUTE+GM_ABLATE_DM+GM_ABLATE_OUT"}, None),
     "r7x29_b7x29_1x1_bk3": ({}, (11, 10, 7, 29, "rect_t", 7, 29, 3, 2)),
     "r7x32_b7x16_1x4_bk9": ({}, (11, 9, 7, 32, "rect_t", 7, 16, 9, 2)),
     "r7x32_b7x32_1x4_bk2": ({}, (11, 9, 7, 32, "rect_t", 7, 32, 2, 2)),
@@ -101,6 +111,12 @@ VARIANTS = {
     "probe_r8x24_9x11_abl_dm": ({"ABLATE_DEFINES": "GM_ABLATE_DM"}, (9, 11, 8, 24, "rect")),
     "probe_r8x24_9x11_abl_compute": ({"ABLATE_DEFINES": "SKIP_COMPUTE"}, (9, 11, 8, 24, "rect")),
 }
+
+
+# Variant selection without a pytest -k expression (the Tracy wrapper mangles spaces / brackets in -k and node ids):
+# G1_MMS_VARIANTS=default,abl_dm,... keeps only those, in that order.
+if os.environ.get("G1_MMS_VARIANTS"):
+    VARIANTS = {v: VARIANTS[v] for v in os.environ["G1_MMS_VARIANTS"].split(",")}
 
 
 def _force(spec):

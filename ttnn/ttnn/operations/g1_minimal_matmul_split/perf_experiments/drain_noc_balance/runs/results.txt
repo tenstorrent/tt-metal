@@ -1,0 +1,48 @@
+base1 GenericOpDeviceOperation 1039372
+rot1 GenericOpDeviceOperation 1028631
+rot1 GenericOpDeviceOperation 1028525
+bm1 GenericOpDeviceOperation 1037741
+bm1 GenericOpDeviceOperation 1053954
+bm1 GenericOpDeviceOperation 1037774
+all1 GenericOpDeviceOperation 1020841
+all1 GenericOpDeviceOperation 1007699
+all1 GenericOpDeviceOperation 1028517
+all1 GenericOpDeviceOperation 1027085
+early1 GenericOpDeviceOperation 1015225
+early1 GenericOpDeviceOperation 1013714
+rep2 GenericOpDeviceOperation 1009491
+rep2 GenericOpDeviceOperation 1036833
+rep3 GenericOpDeviceOperation 1038827
+rep3 GenericOpDeviceOperation 1011224
+dom1 GenericOpDeviceOperation 936702
+dom1 GenericOpDeviceOperation 190685
+dom1 GenericOpDeviceOperation 923691
+dom1 GenericOpDeviceOperation 206858
+vae1 GenericOpDeviceOperation 198084
+vae1 GenericOpDeviceOperation 199627
+vae1 GenericOpDeviceOperation 191339
+idle1 GenericOpDeviceOperation 1021861
+idle1 GenericOpDeviceOperation 190562
+idle1 GenericOpDeviceOperation 1031336
+idle1 GenericOpDeviceOperation 185984
+idle1 GenericOpDeviceOperation 1029559
+idle1 GenericOpDeviceOperation 195458
+late1 GenericOpDeviceOperation 1022510
+late1 GenericOpDeviceOperation 196075
+late1 GenericOpDeviceOperation 1029356
+late1 GenericOpDeviceOperation 190605
+rec1 GenericOpDeviceOperation 1010047
+rec1 GenericOpDeviceOperation 922961
+rec1 GenericOpDeviceOperation 189593
+rec2 GenericOpDeviceOperation 260505
+rec2 GenericOpDeviceOperation 143730
+rec2 GenericOpDeviceOperation 256976
+rec2 GenericOpDeviceOperation 145323
+# legend (run tag: ops in order; DEVICE KERNEL DURATION ns; p300c Blackhole, 108-core fold plan on the focus)
+# base1: focus base | rot1: focus rot1, rot2 | bm1: focus bm_hops, bm_col, bm_hops_rot1
+# all1: focus all_pct, all_pct_rot1, all_bm, all_bm_rot1 | early1: focus all_rot1_e50, all_rot1_e20
+# rep2: focus all_pct_rot1, base | rep3: focus base, all_pct_rot1
+# dom1: base img2048, base vae, all_pct_rot1 img2048, all_pct_rot1 vae | vae1: vae all_pct, rot1 (old impl), base
+# idle1: idle_pct_rot1 focus, vae; idle_pct focus, vae; rot1 (division-free) focus, vae
+# late1: late_pct_rot1 focus, vae; late_pct focus, vae
+# rec1: rec focus, img2048, vae | rec2: base prompt256, base mid512, rec prompt256, rec mid512

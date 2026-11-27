@@ -63,7 +63,7 @@ def epilogue_code(epilogue, row):
 # ---- Buffer-depth knobs ----
 DEPTH_ACT = 2  # A K-blocks in flight
 DEPTH_WEIGHT = 2  # B K-blocks in flight
-DEPTH_OUT = 2  # output row groups in flight
+DEPTH_OUT = 2  # output row groups in flight (the floor; the solve grows it to a whole block, see _out_block)
 # Epilogue chain DEST lanes per acquire (eltwise_chain block_size; the chain clamps it to DEST).
 EPILOGUE_BLOCK_TILES = 4
 # swiglu silu precision knob: the fp32-precision sigmoid (exp polynomial + Newton reciprocal per row)
@@ -411,7 +411,9 @@ Q_N_ROW_AWARE = True
 # Perf tooling (Refinement 15, /perf-measure ablations): defines appended to every R1-family kernel. Payload stubs
 # that keep every handshake, barrier and trip count: SKIP_COMPUTE + CKL_ELTWISE_CHAIN_SKIP_COMPUTE (the math),
 # GM_ABLATE_A (the R1b injector's A reads), GM_ABLATE_A_SEND (the R1b multicast payload, 32 B per round),
-# GM_ABLATE_B (the reader's B reads), '+'-separated (a G1_MINIMAL_MATMUL_SPLIT_KNOBS value). Empty = production.
+# GM_ABLATE_B (the reader's B reads), GM_ABLATE_DM (every operand read / line delivery), GM_ABLATE_OUT (the output
+# tile writes, writer and reader tail share; Perf 1), '+'-separated (a G1_MINIMAL_MATMUL_SPLIT_KNOBS value).
+# Empty = production.
 ABLATE_DEFINES = ""
 
 
@@ -503,7 +505,7 @@ class Blocking:
     # A read once per core M-block and retained across its N-blocks (the twin: B streams in N-blocks);
     # needs one K-block.
     act_resident: bool = False
-    # Output row groups the writer drains per wait / flush / pop (cb_output_tiles holds DEPTH_OUT batches).
+    # Output row groups the writer drains per wait / flush / pop (cb_output_tiles holds depth_out batches).
     write_batch: int = 1
     # Operand CB depths in K-blocks (cb_act_tiles, cb_weight_tiles): DEPTH_ACT / DEPTH_WEIGHT, or
     # ACT_STREAM_DEPTH on an R1b K-walk. The L1 solve and the CB sizes both read them here.
@@ -512,6 +514,9 @@ class Blocking:
     # R1a split lines (Refinement 16): one K-block staging buffer per operand line stream (CB_ACT_STAGE /
     # CB_WEIGHT_STAGE), priced by the L1 solve. Only a walk solved with it runs the split lines.
     line_staging: bool = False
+    # cb_output_tiles capacity in write batches (Perf 1, _out_block): one whole block where the solve can pay for it,
+    # else DEPTH_OUT.
+    depth_out: int = DEPTH_OUT
 
     @property
     def use_partials(self):
@@ -583,6 +588,14 @@ def _bank_homes(t):
         return ()
     opt = ttnn.get_optimal_dram_bank_to_logical_worker_assignment(t.device(), ttnn.NOC.NOC_0)
     return tuple((c.x, c.y) for c in opt)
+
+
+def _out_rot_banks(t):
+    """Interleaved bank count of an output tensor's buffer (out_chunks' bank-staggered row walk), else 0."""
+    mc = t.memory_config()
+    if mc.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:
+        return 0
+    return ttnn.get_memory_view(t.device(), mc.buffer_type).num_banks
 
 
 def _bank_run_banks(t):
@@ -1250,6 +1263,57 @@ def _stream_depths(geom: Geometry, grid: GridChoice):
 
 
 def choose_blocking(geom: Geometry, grid: GridChoice, budget: int) -> Blocking:
+    return _out_block(geom, grid, _choose_blocking_base(geom, grid, budget), budget)
+
+
+def _blk_bytes(geom, blk, bk=None, depth_out=None):
+    """The solve's footprint of `blk` (optionally at K-block `bk` and an output CB of `depth_out` write batches)."""
+    bk = blk.block_k_tiles if bk is None else bk
+    depth_out = blk.depth_out if depth_out is None else depth_out
+    rg_bytes = blk.sb_h * geom.out_block_n(blk.block_n_tiles) * geom.o_tile_bytes
+    probe = replace(blk, block_k_tiles=bk)
+    return (
+        _footprint(geom, blk.block_m_tiles, blk.block_n_tiles, bk, blk.use_partials, blk.depth_weight, blk.depth_act)
+        + (depth_out * blk.write_batch - DEPTH_OUT) * rg_bytes
+        + (staging_bytes(geom, probe) if blk.line_staging else 0)
+    )
+
+
+def _out_block(geom, grid, blk, budget):
+    """Perf 1 (perf_experiments/block_out_buffer): cb_output_tiles holds the whole block (block_m / sb_h row groups).
+
+    A block's output is final only in its last K-delivery, so with DEPTH_OUT row groups the compute's streamed copy
+    waited on the writer's drain of the whole block at every block boundary (the next block's K-walk could not start).
+    A whole-block output CB lets compute copy the block out at full speed and walk the next block while the writer
+    drains. Paid for by a smaller block_k (down to the solve's floor, same block and operand mode) when the free L1
+    does not cover it; else the largest output depth the free L1 holds. PERF FOCUS (2304x6144x9216 chunks 3, HiFi2):
+    block_k 11 -> 9, 1037.0 -> 982.5 us (block_k 9 with 2 row groups alone: 1020.8; 4 / 5 of 6 row groups at
+    block_k 10: 1011 / 1010); QKV img 2048 939.4 -> 888.6; 4096x1536x5120 (12 row groups, free L1) 366.7 -> 310.9.
+    Carve-outs, by meaning: a one-block core or a one-K-block walk has no block boundary to decouple (its block_k is
+    never cut); the R1b stream (operand mode 2) is DRAM-bound and its block_k / ring depth set its stream rate
+    (Refinement 4: depth 3 / 5 / 8 = 293.7 / 285.7 / 276-279 us), so there it only takes free L1.
+    """
+    whole = (blk.block_m_tiles // blk.sb_h) // blk.write_batch  # write batches in one block
+    if whole <= blk.depth_out:
+        return blk
+    mode = operand_mode(geom, grid, blk)
+    multi_block = _cdiv(grid.core_m_tiles, blk.block_m_tiles) * _cdiv(grid.core_n_tiles, blk.block_n_tiles) > 1
+    if multi_block and blk.num_k_blocks > 1 and mode != 2:
+        floor = min(geom.tensor_k_tiles, BLOCK_K_FLOOR)
+        for bk in range(blk.block_k_tiles, floor - 1, -1):
+            if _blk_bytes(geom, blk, bk, whole) <= budget:
+                k, nkb, last = _k_split(geom.tensor_k_tiles, bk)
+                cand = replace(blk, block_k_tiles=k, num_k_blocks=nkb, last_block_k_tiles=last, depth_out=whole)
+                if operand_mode(geom, grid, cand) == mode:
+                    return cand
+                break
+    for d in range(whole, blk.depth_out, -1):  # free L1 only
+        if _blk_bytes(geom, blk, None, d) <= budget:
+            return replace(blk, depth_out=d)
+    return blk
+
+
+def _choose_blocking_base(geom: Geometry, grid: GridChoice, budget: int) -> Blocking:
     depths = _stream_depths(geom, grid)
     blk = _choose_blocking(geom, grid, budget, depths)
     if depths is not None and operand_mode(geom, grid, blk) != 2:
@@ -1658,7 +1722,7 @@ def create_program_descriptor(a, b, out, compute_config, epilogue="none", row=No
             CB_OUTPUT_TILES,
             out.dtype,
             geom.o_tile_bytes,
-            DEPTH_OUT * blk.write_batch * blk.sb_h * out_block_n_tiles,
+            blk.depth_out * blk.write_batch * blk.sb_h * out_block_n_tiles,
             core_ranges,
         ),
     ]
@@ -1882,6 +1946,11 @@ def create_program_descriptor(a, b, out, compute_config, epilogue="none", row=No
     if len(outs) > 1:
         for k in (*readers, writer):
             k.defines = list(k.defines) + [("GM_OUT_CHUNKS", str(len(outs)))]
+    # Perf 1: the bank-staggered row walk of out_chunks::write_row (rows covering every bank of the outputs' buffer).
+    rot_min = _out_rot_banks(outs[0])
+    if rot_min:
+        for k in (*readers, writer):
+            k.defines = list(k.defines) + [("GM_OUT_ROT_MIN", str(rot_min))]
     if grid.placement == "bank":
         unit, U, _ = bank_classes(geom)
         out_stride = U // 2 if geom.xchg else U  # xchg: output columns of a gate class are U / 2 apart

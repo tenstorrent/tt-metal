@@ -8,9 +8,10 @@
 // whole block_k-wide K-block of BOTH operands has been read and (R1a) multicast -- PERF FOCUS 1: 3.45 MB
 // chip-wide, the first K-block lands 15.7 us after kernel start, the K-walk's entire exposed data movement.
 // GM_K_RAMP = 1 carves a head ramp off the front of K: deliveries round(block_k * {2, 3, 4, 5} / 6) (block_k 12:
-// 4, 6, 8, 10 tiles, stopping before the head would cover all of K), then whole block_k deliveries, then the
-// remainder last. Each delivery lands before compute finishes the previous one (delivery time grows faster than
-// linearly in its width), so compute starts after a third of the bytes and never waits again. Measured: PERF
+// 4, 6, 8, 10 tiles, stopping before the head would cover all of K), then whole block_k deliveries; the remainder
+// is placed inside the ramp (see Tail placement below). Each delivery lands before compute finishes the previous
+// one (delivery time grows faster than linearly in its width), so compute starts after a third of the bytes and
+// never waits again. Measured: PERF
 // FOCUS 1 418.2 -> 409.6 us, 384x1536x1024 bias 35.6 -> 33.1 us, 8192x4096x64 (R1) 291.2 -> 282.2 us,
 // bit-identical on the raw walk. (Moving the ragged block first instead was measured NULL: the next full block
 // lands too late behind it.)
@@ -21,6 +22,21 @@
 // B's slot is K-row-major, so the valid tiles of a short delivery are always a prefix (kv * block_n).
 // With GM_K_RAMP = 0 the schedule is exactly the legacy [block_k.., last_block_k] (R2 / R3 / R4, R1b, residency,
 // one-K-block walks, and the R1a helper walk -- see the host's k_head_ramp()).
+//
+// Tail placement (perf tournament, perf_experiments/tail_drain_overlap): the ramp never ends a block on the ragged
+// remainder. The output of a block is final only in its LAST delivery; a remainder-wide last delivery (focus: 1 tile,
+// ~2-3 us of math) finalizes all row groups in a burst, so the whole block's output drain (chip-wide DRAM write) is
+// exposed at every block end -- and at a non-last block it also gates the next block (cb_output_tiles holds 2 row
+// groups). The remainder rem goes into the head ramp instead: merged into the last head deliveries (from the back,
+// each capped at block_k) when rem < the first head delivery, else inserted as its own delivery in sorted position
+// inside the ramp (a monotone ramp stays monotone). The last delivery is then a whole block_k (~25 us of math on the
+// focus), the stream_out copy releases one row group every ~4 us and the drain overlaps it. K stays walked in
+// increasing order (only delivery boundaries move). Measured (focus 2304x6144x9216 chunks 3, HiFi2 fp32 DEST):
+// 1037.1 / 1037.5 -> 1013.4 / 1012.4 us; QKV img 2048: 938.6 -> 918.5; bias / swiglu / GELU 2304 -0.6 / -0.4 / -0.9 %;
+// identical PCC / relative RMS. (Rem first -- a 1-tile delivery at the head -- measured 1023-1024 us: the next
+// delivery lands too late behind it; a skewed row-group-major window over the last two deliveries measured 1022-1031
+// us: it waits for the last delivery to land.) A merge that cannot place all of rem (capacity hn * block_k - head sum,
+// very short K only) leaves the rest as the last delivery.
 #include <cstdint>
 
 #ifndef GM_K_RAMP
@@ -70,22 +86,77 @@ struct Sched {
     }
     static constexpr uint32_t hs = head_prefix(hn);
     static constexpr uint32_t body = (tk - hs) / bk;
-    static constexpr uint32_t rem = (tk - hs) % bk;
+    static constexpr uint32_t rem0 = (tk - hs) % bk;  // the ragged remainder (placed inside the ramp)
+    static constexpr bool merge = ramp && hn != 0 && rem0 != 0 && rem0 < head_at<bk>(0);
+    static constexpr bool insert = ramp && hn != 0 && rem0 != 0 && !merge;
+    // merge: extra tiles of head i, filled from the last head backwards, each head capped at bk.
+    static constexpr uint32_t extra(uint32_t i) {
+        uint32_t left = rem0;
+        for (uint32_t j = hn; j-- > i;) {
+            const uint32_t cap = bk - head_at<bk>(j);
+            const uint32_t e = left < cap ? left : cap;
+            if (j == i) {
+                return e;
+            }
+            left -= e;
+        }
+        return 0;
+    }
+    static constexpr uint32_t extra_total() {
+        uint32_t e = 0;
+        for (uint32_t i = 0; i < hn; ++i) {
+            e += extra(i);
+        }
+        return e;
+    }
+    static constexpr uint32_t ex = merge ? extra_total() : 0;
+    // The part of the remainder that stays the last delivery (all of it without the ramp; else only what a merge
+    // cannot place).
+    static constexpr uint32_t rem = insert ? 0 : rem0 - ex;
+    // insert: position of the remainder delivery = number of heads <= rem0.
+    static constexpr uint32_t ins_pos() {
+        uint32_t p = 0;
+        while (p < hn && head_at<bk>(p) <= rem0) {
+            ++p;
+        }
+        return p;
+    }
+    static constexpr uint32_t ip = insert ? ins_pos() : 0xFFFFFFFFu;
+    static constexpr uint32_t merged_prefix(uint32_t i) {
+        uint32_t s = 0;
+        for (uint32_t j = 0; j < i && j < hn; ++j) {
+            s += head_at<bk>(j) + (merge ? extra(j) : 0);
+        }
+        return s;
+    }
     // Number of K deliveries (== nkb without the ramp).
-    static constexpr uint32_t n = hn + body + (rem != 0 ? 1 : 0);
+    static constexpr uint32_t n = hn + body + (rem != 0 ? 1 : 0) + (insert ? 1 : 0);
     static_assert(ramp || n == nkb, "the legacy schedule must be the identity");
     static_assert(head_at<bk>(3) <= bk, "a head delivery must fit one slot");
 
-    // K width of delivery i.
-    static inline __attribute__((always_inline)) uint32_t kv(uint32_t i) {
+    // The schedule before the insertion (heads (+ merge extras), body, tail rem).
+    static inline __attribute__((always_inline)) uint32_t kv_base(uint32_t i) {
         if (i < hn) {
-            return head_at<bk>(i);
+            return merge ? head_at<bk>(i) + extra(i) : head_at<bk>(i);
         }
         return (i - hn) < body ? bk : rem;
     }
+    static inline __attribute__((always_inline)) uint32_t k0_base(uint32_t i) {
+        return i < hn ? merged_prefix(i) : hs + ex + (i - hn) * bk;
+    }
+    // K width of delivery i.
+    static inline __attribute__((always_inline)) uint32_t kv(uint32_t i) {
+        if constexpr (insert) {
+            return i < ip ? kv_base(i) : (i == ip ? rem0 : kv_base(i - 1));
+        }
+        return kv_base(i);
+    }
     // First K tile of delivery i.
     static inline __attribute__((always_inline)) uint32_t k0(uint32_t i) {
-        return i < hn ? head_prefix(i) : hs + (i - hn) * bk;
+        if constexpr (insert) {
+            return i <= ip ? k0_base(i) : k0_base(i - 1) + rem0;
+        }
+        return k0_base(i);
     }
 };
 
