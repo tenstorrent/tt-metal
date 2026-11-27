@@ -34,6 +34,7 @@ def test_defaults_without_any_variable():
         "gdn_dram_readers": None,
         "sparse_prefill": True,
         "sparse_min_tokens": 1024,
+        "batch_post_combine": False,
         "multicore_router": True,
         "fused_shared_expert": True,
         "fused_hc": True,
@@ -84,6 +85,7 @@ def test_defaults_without_any_variable():
         (rc.ASYNC_TP_REDUCE_ENV, "async_tp_reduce"),
         (rc.ROW_SPLIT_ENV, "row_split"),
         (rc.SPARSE_FABRIC2D_ENV, "sparse_fabric2d"),
+        (rc.BATCH_POST_COMBINE_ENV, "batch_post_combine"),
         (rc.SLOT_PREFILL_CACHE_ENV, "slot_prefill_cache"),
         (rc.DECODE_MATMUL_CONFIGS_ENV, "decode_matmul_configs"),
         (rc.FUSED_CANDIDATES_ENV, "fused_candidates"),
@@ -375,6 +377,7 @@ def test_run_config_is_the_only_reader_of_the_switches():
 def _layer(linear, decode_fused=False, ple=None, kv_dtype=None, sparse_prefill=False):
     cfg = SimpleNamespace(
         sparse_prefill=sparse_prefill,
+        batch_post_combine=False,
         sparse_fabric2d=False,
         multicore_router=False,
         fused_shared_expert=False,
@@ -428,6 +431,7 @@ def test_active_config_reads_the_built_model(monkeypatch):
         "sample_on_device": "off",
         "layout": "slot",
         "sparse_prefill": "off",
+        "batch_post_combine": "off",
         "sparse_fabric2d": "off",
         "multicore_router": "off",
         "router": "topk",
@@ -741,3 +745,15 @@ def test_the_decode_matmul_configs_switch():
     assert MoEConfig.from_args(args).decode_matmul_configs and args.decode_matmul_configs
     RunConfig.from_env({rc.DECODE_MATMUL_CONFIGS_ENV: "0"}).apply_to_args(args)
     assert not MoEConfig.from_args(args).decode_matmul_configs and not args.decode_matmul_configs
+
+
+@pytest.mark.parametrize("raw, expected", [("0", False), ("1", True)])
+def test_batch_post_combine_reaches_model_args(raw, expected):
+    from types import SimpleNamespace
+
+    config = RunConfig.from_env({rc.BATCH_POST_COMBINE_ENV: raw})
+    args = SimpleNamespace()
+    config.apply_to_args(args)
+
+    assert config.batch_post_combine is expected
+    assert args.moe_batch_post_combine is expected

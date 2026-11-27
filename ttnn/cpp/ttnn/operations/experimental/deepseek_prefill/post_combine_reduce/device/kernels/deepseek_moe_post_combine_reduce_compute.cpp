@@ -23,6 +23,12 @@ constexpr uint32_t emb_dim_cb_tiles = get_compile_time_arg_val(1);
 // is true; it carries zero from the program factory otherwise.
 constexpr uint32_t dispatch_table_num_pages = get_compile_time_arg_val(2);
 constexpr bool use_dispatch_table_skip = get_compile_time_arg_val(3) != 0;
+constexpr bool valid_slots_only = get_compile_time_arg_val(4) != 0;
+
+// On the valid-slot path, non-local activation and weight pages
+// may be uninitialized. They must be consumed without reading them.
+static_assert(
+    !valid_slots_only || use_dispatch_table_skip, "Valid-slot-only reads require dispatch-table-based skipping");
 
 // Like read_tile_value but reads a uint16 element (zero-extended to uint32_t).
 // Indices arrive from DRAM as uint16 and stay uint16 in the CB; this avoids
@@ -102,7 +108,7 @@ void kernel_main() {
 
                     // On the last expert, if none were local, we must process it to
                     // initialize the accumulator. Writer guarantees the weight is zero
-                    // for this case, so multiply produces zeros.
+                    // for this case. The reader still fetches the final activation.
                     bool is_last = (expert_idx == num_experts - 1);
                     must_zero_init = is_last && first_active;
                     skip_expert = !is_local && !must_zero_init;
@@ -113,6 +119,9 @@ void kernel_main() {
                     skip_expert = (weight_val == 0) && !first_active;
                 }
 
+                // This branch must precede all activation and weight
+                // accesses on the valid-slot-only path. Multiplication
+                // by zero is not safe for uninitialized CB contents.
                 if (skip_expert) {
                     cb_combine_input.pop_front(emb_dim_cb_tiles);
                     cb_weights.pop_front(1);

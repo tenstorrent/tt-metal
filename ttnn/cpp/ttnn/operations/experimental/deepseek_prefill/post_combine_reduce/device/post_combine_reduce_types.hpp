@@ -14,6 +14,7 @@ namespace ttnn::operations::experimental::deepseek_prefill::post_combine_reduce 
 struct PostCombineReduceParams {
     uint32_t expert_dim;
     tt::tt_metal::MemoryConfig output_memory_config;
+    bool batch_reader = false;
 };
 
 struct PostCombineReduceInputs {

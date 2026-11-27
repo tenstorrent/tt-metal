@@ -60,6 +60,15 @@ void bind_post_combine_reduce(nb::module_& mod) {
                 output_memory_config (ttnn.MemoryConfig, optional): Output memory configuration.
                     Defaults to L1_MEMORY_CONFIG.
 
+                batch_reader (bool, optional): Batch activation reads
+                    for all expert slots of a token before a NoC barrier.
+                    When dispatch metadata is provided, skip non-local
+                    activation and weight reads and batch weight transfers.
+                    Defaults to False to preserve the original streaming
+                    behavior and lower L1 circular buffer footprint for
+                    existing callers. Enable explicitly for workloads
+                    where the additional L1 usage is acceptable.
+
             Returns:
                 ttnn.Tensor: Reduced output in TILE_LAYOUT ready for reduce_scatter.
                     Shape: [batch, dispatch_group_size, seq_len, emb_dim]
@@ -72,7 +81,8 @@ void bind_post_combine_reduce(nb::module_& mod) {
         nb::arg("expert_dispatch_table") = nb::none(),
         nb::kw_only(),
         nb::arg("expert_dim") = 3,
-        nb::arg("output_memory_config") = nb::none());
+        nb::arg("output_memory_config") = nb::none(),
+        nb::arg("batch_reader") = false);
 }
 
 }  // namespace ttnn::operations::experimental::deepseek_prefill::post_combine_reduce::detail

@@ -12,6 +12,7 @@ module is the only Flash-Next code that reads these environment variables (tests
 | QWEN38_GDN_DRAM_READERS       | DRAM-sharded GDN in-proj, readers per bank | -       |
 | QWEN38_SPARSE_PREFILL         | sparse MoE experts in prefill              | 1       |
 | QWEN38_SPARSE_MIN_TOKENS      | fewest tokens per row of a sparse MoE pass | 1024    |
+| QWEN38_BATCH_POST_COMBINE     | batched sparse MoE post-combine reads      | 0       |
 | QWEN38_MULTICORE_ROUTER       | multicore TopK MoE router                  | 1       |
 | QWEN38_FUSED_SHARED_EXPERT    | shared expert gate/up/scale as one linear  | 1       |
 | QWEN38_FUSED_HC               | fused hyper-connection programs in decode  | 1       |
@@ -76,6 +77,7 @@ SPARSE_PREFILL_ENV = "QWEN38_SPARSE_PREFILL"
 # multiple of sparse_moe.SPARSE_TOKEN_MULTIPLE, for tuning the threshold against the dense path.
 SPARSE_MIN_TOKENS_ENV = "QWEN38_SPARSE_MIN_TOKENS"
 SPARSE_TOKEN_MULTIPLE = 64  # sparse_moe.SPARSE_TOKEN_MULTIPLE (this module does not import ttnn)
+BATCH_POST_COMBINE_ENV = "QWEN38_BATCH_POST_COMBINE"
 MULTICORE_ROUTER_ENV = "QWEN38_MULTICORE_ROUTER"
 FUSED_SHARED_EXPERT_ENV = "QWEN38_FUSED_SHARED_EXPERT"
 # The hyper-connections' fused decode programs (tt/fused/), HyperConnection(fused=...).
@@ -172,6 +174,7 @@ SWITCH_ENVS = (
     GDN_DRAM_READERS_ENV,
     SPARSE_PREFILL_ENV,
     SPARSE_MIN_TOKENS_ENV,
+    BATCH_POST_COMBINE_ENV,
     MULTICORE_ROUTER_ENV,
     FUSED_SHARED_EXPERT_ENV,
     FUSED_HC_ENV,
@@ -419,6 +422,9 @@ class RunConfig:
     # row, in both layouts; shorter passes and decode stay dense.
     sparse_prefill: bool = True
     sparse_min_tokens: int = 1024  # SPARSE_MIN_TOKENS_PER_ROW (tt/sparse_moe.py)
+    # Opt-in: kernel speedup is validated, but full-model TTFT
+    # improvement has not been demonstrated; batching also uses more L1.
+    batch_post_combine: bool = False
     multicore_router: bool = True
     fused_shared_expert: bool = True
     # The hyper-connection read / write of a decode step as 3 fused programs instead of ~33 ttnn ops (TEN-80); prefill
@@ -525,6 +531,7 @@ class RunConfig:
             gdn_dram_readers=gdn_dram_readers(environ),
             sparse_prefill=env_flag(SPARSE_PREFILL_ENV, default=True, environ=environ),
             sparse_min_tokens=sparse_min_tokens,
+            batch_post_combine=env_flag(BATCH_POST_COMBINE_ENV, environ=environ),
             multicore_router=env_flag(MULTICORE_ROUTER_ENV, default=True, environ=environ),
             fused_shared_expert=env_flag(FUSED_SHARED_EXPERT_ENV, default=True, environ=environ),
             fused_hc=fused_hc,
@@ -569,6 +576,7 @@ class RunConfig:
         args.gdn_dram_readers = self.gdn_dram_readers
         args.moe_sparse_prefill = self.sparse_prefill
         args.moe_sparse_min_tokens = self.sparse_min_tokens
+        args.moe_batch_post_combine = self.batch_post_combine
         args.moe_multicore_router = self.multicore_router
         args.moe_fused_shared_expert = self.fused_shared_expert
         args.hc_fused = self.fused_hc
@@ -685,6 +693,7 @@ def active_config(model, traced, sample_on_device=False):
         "sample_on_device": sample_on_device if isinstance(sample_on_device, str) else _on_off(sample_on_device),
         "layout": "slot" if model.slots is not None else "row",
         "sparse_prefill": _on_off(_same(c.sparse_prefill for c in moe)),
+        "batch_post_combine": _on_off(_same(c.batch_post_combine for c in moe)),
         "sparse_fabric2d": _on_off(_same(c.sparse_fabric2d for c in moe)),
         "multicore_router": _on_off(_same(c.multicore_router for c in moe)),
         # The expert selection the built MoE layers run (moe.ROUTER_*), whatever the switch says.

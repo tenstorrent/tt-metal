@@ -10,6 +10,7 @@
 constexpr uint32_t cb_weights_id = tt::CBIndex::c_1;
 constexpr uint32_t cb_dispatch_table_id = tt::CBIndex::c_2;
 constexpr uint32_t cb_indices_id = tt::CBIndex::c_3;
+constexpr uint32_t cb_valid_slots_id = tt::CBIndex::c_4;
 constexpr uint32_t cb_output_id = tt::CBIndex::c_16;
 
 // Fixed CT arg layout for both paths. The dispatch_table / indices metadata
@@ -36,6 +37,8 @@ constexpr auto indices_accessor_args =
     TensorAccessorArgs<dispatch_table_accessor_args.next_compile_time_args_offset()>();
 constexpr bool use_dispatch_table_skip =
     get_compile_time_arg_val(indices_accessor_args.next_compile_time_args_offset()) != 0;
+constexpr bool valid_slots_only =
+    get_compile_time_arg_val(indices_accessor_args.next_compile_time_args_offset() + 1) != 0;
 
 constexpr uint32_t TOKENS_PER_CHUNK = 32;
 
@@ -122,18 +125,85 @@ void kernel_main() {
             uint32_t global_token_idx = token_start_idx + token_idx;
 
             bool has_local = true;
+            const tt_l1_ptr int32_t* dispatch_table = nullptr;
+            const tt_l1_ptr uint16_t* token_indices = nullptr;
+
             if constexpr (use_dispatch_table_skip) {
-                tt_l1_ptr int32_t* dispatch_table = reinterpret_cast<tt_l1_ptr int32_t*>(dispatch_table_write_addr);
+                dispatch_table = reinterpret_cast<tt_l1_ptr int32_t*>(dispatch_table_write_addr);
                 // Indices stay as uint16 in the CB — no in-place expansion.
-                tt_l1_ptr uint16_t* token_indices =
+                token_indices =
                     reinterpret_cast<tt_l1_ptr uint16_t*>(indices_write_addr + token_idx * indices_aligned_page_size);
                 has_local = false;
-                for (uint32_t k = 0; k < num_experts; ++k) {
-                    if (dispatch_table[token_indices[k]] != -1) {
-                        has_local = true;
-                        break;
+
+                if constexpr (valid_slots_only) {
+                    CircularBuffer cb_valid_slots(cb_valid_slots_id);
+                    cb_valid_slots.reserve_back(1);
+
+                    volatile tt_l1_ptr uint32_t* valid_slots =
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_valid_slots.get_write_ptr());
+
+                    for (uint32_t k = 0; k < num_experts; ++k) {
+                        const bool is_local = dispatch_table[token_indices[k]] != -1;
+
+                        valid_slots[k] = is_local ? 1u : 0u;
+                        has_local |= is_local;
+                    }
+
+                    // Preserve the original zero-weight initialization
+                    // path when this token has no local experts.
+                    if (!has_local) {
+                        valid_slots[num_experts - 1] = 1u;
+                    }
+
+                    // Publish before streaming weights to avoid a
+                    // circular dependency between reader and compute.
+                    cb_valid_slots.push_back(1);
+                } else {
+                    for (uint32_t k = 0; k < num_experts; ++k) {
+                        if (dispatch_table[token_indices[k]] != -1) {
+                            has_local = true;
+                            break;
+                        }
                     }
                 }
+            }
+
+            if constexpr (valid_slots_only) {
+                // Preserve logical weight slots, but fetch only local weights.
+                cb_weights.reserve_back(num_experts);
+
+                for (uint32_t expert_idx = 0; expert_idx < num_experts; ++expert_idx) {
+                    const bool zero_init = !has_local && expert_idx == num_experts - 1;
+                    const bool is_local = dispatch_table[token_indices[expert_idx]] != -1;
+
+                    // Compute consumes the logical slot but never reads its
+                    // contents when the expert is non-local.
+                    if (!is_local && !zero_init) {
+                        continue;
+                    }
+
+                    if (zero_init) {
+                        volatile tt_l1_ptr uint32_t* ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+                            cb_weights.get_write_ptr() + expert_idx * weight_tile_size);
+
+                        for (uint32_t i = 0; i < weight_tile_size / sizeof(uint32_t); ++i) {
+                            ptr[i] = 0;
+                        }
+                    } else {
+                        const uint32_t weight_page_idx = global_token_idx * num_experts + expert_idx;
+
+                        noc.async_read(
+                            weight_addrg,
+                            cb_weights,
+                            weight_tile_size,
+                            {.page_id = weight_page_idx},
+                            {.offset_bytes = expert_idx * weight_tile_size});
+                    }
+                }
+
+                noc.async_read_barrier();
+                cb_weights.push_back(num_experts);
+                continue;
             }
 
             for (uint32_t expert_idx = 0; expert_idx < num_experts; ++expert_idx) {
