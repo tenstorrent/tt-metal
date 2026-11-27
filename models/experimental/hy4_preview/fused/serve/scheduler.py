@@ -171,6 +171,8 @@ class Scheduler:
         hist = cfg.hist()  # (the rule's gains: of the histogram the configuration names or gives)
         self._accept_ge = tuple(sum(hist[k:]) / sum(hist) for k in (1, 2, 3))
         self._rotate = 0
+        # a decode pass by (conversations decoding, rows in use): passes, the engine's seconds, committed tokens
+        self.joint = {}
         self.c = {  # counters
             "submitted": 0, "admitted": 0, "done": 0, "cancelled": 0, "rejected": 0, "tokens": 0, "prompt_tokens": 0,
             "prefill_tokens": 0, "prefill_passes": 0, "decode_passes": 0, "rows_served": 0, "table_writes": 0,
@@ -231,7 +233,11 @@ class Scheduler:
             block_max=self.block_max, rows_in_passes=getattr(e, "rows_in_passes", None),
             blocks_by_rows={str(k): v for k, v in sorted(getattr(e, "block_rows", {}).items())},
             blocks_drafts_accepted={f"{k}:{a}": v for (k, a), v in sorted(getattr(e, "accepted", {}).items())},
+            # "<conversations>x<rows in use>": [decode passes, the engine's seconds in them, tokens they committed]
+            passes_by_users_rows={f"{u}x{r}": [v[0], round(v[1], 4), v[2]] for (u, r), v in sorted(self.joint.items())},
         )  # fmt: skip
+        if getattr(e, "clock", None) is not None:
+            out["pass_clock"] = e.clock.snapshot()
         return out
 
     # ---- the device thread ---------------------------------------------------------------------------------------
@@ -312,6 +318,7 @@ class Scheduler:
             next_prefill_passes=pol.pick_prefill(self.pfq, self.cfg.queue).passes_left if self.pfq else 0,
             prefill_since_decode=self._prefill_since_decode,
             unbound=min(len(self.ready), self.cfg.rows - bound),
+            decoding=tuple((r.max_new, r.generated) for r in self.rows if r is not None),
         )
 
     def _take_incoming(self) -> None:
@@ -577,6 +584,10 @@ class Scheduler:
             committed = [(tok,) for tok in self.engine.decode_pass(steps)]
             live = len(active)
         now = time.perf_counter()
+        cell = self.joint.setdefault((len(active), live), [0, 0.0, 0])
+        cell[0] += 1
+        cell[1] += getattr(self.engine, "last", {}).get("decode", 0.0)
+        cell[2] += sum(len(t) for t in committed)
         self.c["decode_passes"] += 1
         self.c["rows_served"] += live
         self._passes_since_tables += 1
@@ -610,6 +621,18 @@ class Scheduler:
         different S-blocks, rows 0 .. 7 filled first)."""
         users = [r for r in self.rows if r is not None]
         if not users:
+            return
+        if self.cfg.block_rule in ("rate", "rate_whole"):  # (a row only while it pays for its own milliseconds)
+            width = pol.deal_rows_rate(
+                len(users), self.cfg.rows, self.block_max, self._accept_ge, self.engine.pass_cost, self._rotate,
+                self.cfg.block_rule == "rate_whole",
+            )
+            self._rotate += 1
+            self.c["layouts"] += 1
+            first = 0
+            for r, w in zip(users, width):
+                r.width, r.block_rows = w, tuple(range(first, first + w))
+                first += w
             return
         weights = pol.block_weights(
             self.cfg.block_rule, [r.max_new for r in users], [r.generated for r in users], self.cfg.block_young

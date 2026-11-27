@@ -148,6 +148,7 @@ class PolicySim(base.Sim):
             rows_active=active, rows_free=self.cfg.rows - active, ready=want - active,
             decode_since_prefill=self.decode_since_prefill, prefill_since_decode=self.prefill_since_decode,
             unbound=0 if self.round_robin else min(len(self.ready), self.cfg.rows - sum(b is not None for b in self.bound)),
+            decoding=() if self.round_robin else tuple((b.req.osl, b.out) for b in self.bound if b is not None),
         )  # fmt: skip
 
     def _kick(self):
