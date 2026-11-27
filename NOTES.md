@@ -60,3 +60,35 @@ Zones at 6 s (6112 rows), ms per call, 50 calls per step:
   9.0. All under 20 ms per step: dropped, no e2e row or quality gate owed.
 - blx04 job 740 (to_out, 10 s, older snapshot; I ended it with `tt-device-mcp kill 740` because my parser was
   slow, not a device fault): op 1.664 ms, matmul issue 0.623, unpack waits 1.517, output back-pressure nil.
+
+## Run 3041 (03:10 PST 11-27): second exabox run read, product change committed
+
+State: code head bf45446d3774 (row-parallel to_out behind MINIMAX_H3_TO_OUT_ROW_PARALLEL, default off). CPU: whole
+test file 22 passed; on the base the new test fails 5 of 5 (am has no RowParallelLinear). Opus ponytail review: no
+block findings. No device test of the product path and no e2e row yet: both are in the follow-up.
+
+Second run exa-ops2-t791-1127T093920 (node bh-glx-120-a07u02; build 240131, device jobs 240136, 240153, 240206,
+each 10 min or less, about 25-30 box-minutes; run 1 was 1 build + 8 device jobs, about 13 box-minutes). It ended
+FAILED exit 6 because one item, ops:to_out_rp:9216, was given up after 4 tries: its blocking descent tried
+candidates that do not fit L1 ("Statically allocated ..." TT_THROW, e.g. (12,4,8,4,2,1) and (8,4,14,4,2,1)), each a
+recompile under the 150 s cap. Only its second reference and end marker are missing; no fourth cluster try.
+
+Zones at 10 s (9216 rows), ms per call, 50 calls per step: op / matmul issue / in0 wait / in1 wait
+- FF up 3.743 / 1.633 / 0.253 / 0.386, SwiGLU silu 0.469 + pack 0.509; about 1.5 ms of math-thread time in no zone
+- to_qkv 2.873 / 2.421 / 0.423 / 0.435
+- to_out 1.694 / 0.636 / 0.688 / 0.063 (41% waiting on the gathered input)
+- FF down 1.809 / 1.094 / 0.076 / 0.025
+- row-parallel to_out 1.510 / 1.004 / 0.480 / 0.016
+No op waits on its output. Sum 10.12 ms per block = 506 ms per step (6 s: 7.03 = 351).
+
+Arms (ms per call, saving per step = 50 x difference; same job, same node):
+- row-parallel to_out, 10 s: 2.2238 -> 1.6288 HiFi2 on ff2's pinned blocking = 29.8 ms/step (other pins 31-32, LoFi
+  adds 2: not taken). 6 s: 1.5904/1.5769 -> 1.1406 = 22.5 ms/step. KEPT (passes the 20 ms rule).
+- bfp8 on the wire for to_out: 8-10 ms/step at 10 s, none at 6 s; with the cast timed it is slower. Dropped.
+- FF up without SwiGLU (diagnostic): 4.6812 vs 4.0227 at 10 s = 33 ms/step; silu itself dominates, constants are
+  already hoisted, so no bit-identical fix; #769's balanced ff1 pin (fp32 Dst off) already takes the cheaper exp.
+- run 1 arms (all dropped): to_out LoFi 0.4, to_out pin 8.3, FF down LoFi 9.6, FF down pin 1.4, FF down LoFi + pin 11.9.
+
+Left for follow-ups: device smoke + e2e rows (6 s, 10 s) + quality gate of the flag; zones for FF up's un-zoned
+1.5 ms per call (compute.cpp of all_gather_minimal_matmul_async, between the matmul block and swiglu_block); the
+small step kernels (RMS norm) were not profiled here.
