@@ -481,3 +481,86 @@ All 47 golden cells, one profiled run each on chip 0: fead77c baseline vs the fi
 
 ### Summary
 All 9 ideas were measured. 6 graduated (tilize_from_window, writer_fill, fullk_on_tfw, whole-unit output CB, untilize_into_window, weight_bcast_startup). 2 were null (reader-side fill_ahead, fullk_row_stream on the gather path) and 1 mixed and not graduated (fill_overread edge split). conv2d-009 went 134.1 → 108–109 µs with no guard-set regression.
+
+## Perf 1 (tournament 2 — conv2d-008 focus)
+- Date: 2026-11-27. A second fan-out perf tournament (HEAD c278018); the "## Perf 1" entry above is the first. `SUPPORTED` is unchanged.
+- **Focus:** conv2d-008 (PERF FOCUS priority 1): (1,128,256,256) → 256, 3×3, s1, p1; bf8 act / weight / out; TILE in and out; HEIGHT_SHARDED; fp32 DEST, LoFi, ReLU. Bar 83.2 µs.
+- **Result on the focus:** 153.7 → **122.7–124.9 µs** (−20%), bit-identical output (PCC 0.99976, rel-RMS 0.0242 both). The bar is still not met.
+- **Measurement:** device kernel ns via `--profile` and the golden-runner perf probe, one fresh run per point. Contested cells were re-measured as alternating HEAD / candidate pairs on the same chip. Tools: `perf_experiments/_r2_tools/` (`prof.sh`, `all47.sh`, `zones.py`, and `ablation.patch`, the temporary stub switches; not committed into the op).
+
+### Measured breakdown (conv2d-008, HEAD c278018, 154.0 µs)
+- **Plan:** window regime with tfw + uiw; bm=5 (5 rows × 32 px); bn=8; bk=8 (one tap); nkb=9; weights streamed by lockstep multicast (depth 3); 110 cores, 208 units (2/core); L1 1.117 / 1.302 MB.
+- **Cumulative peel** (payload stubbed, synchronization kept), µs: full 154.0 → −output write 152.8 → −fill reads 125.8 → −untilize 119.0 → −weight read + multicast 119.0 → −tilize 100.9 → −matmul 54.1.
+- **The 54 µs floor** is compute_unit at 53 µs with everything stubbed: 9 K-blocks × 40 fp32 packer-L1-acc partial packs per unit (360 packs, ~87 cycles each).
+- **Ranked:**
+  1. partial spills, ~47 µs;
+  2. matmul (later measured at ~94% of LoFi FPU peak, see below);
+  3. fill reads, 27 µs (3 tile-columns read for a 34-column window, ~4.2× overread, plus startup contention);
+  4. tilize, 18 µs (360 panels per unit, of which only 168 are unique);
+  5. untilize, 6.8 µs;
+  6. write, 1.2 µs;
+  7. weights, 0.
+- **Ceiling:** no DM ceiling was needed. The partial spills were compute-thread work, and the matmul became the floor once they were gone.
+
+### Portfolio and verdicts (008, HEAD → candidate, µs; chips 1–3)
+
+| Idea | Verdict | 008 | Domain / notes |
+|---|---|---|---|
+| **rowstream_fullk** | **WIN** | 153.5 → 123.9 (3 runs) | Whole K in DEST per output subblock, so every output tile is packed once; resident weights via the one-shot broadcast; mode 2 tilizes the unit's unique window panels once (168 vs 360 on 008). Menu: per-M-tile dense A (helper-expressible) 136.0; dedup panel set 122.2–124.8; deferring the next fill's untilize was flat on 008 and worse on 009 (130 vs 119). The agent measured 009 +13% and 015 +6%. |
+| kcol_dedup | WIN, superseded | 155.0 → 123.7 (7 runs) | Converged on the same design (whole K + panel dedup + resident weights). Intermediate menu: dedup on the 1-tap K-blocks 141.5; one kernel column per K-block without dedup 143.7; column K-blocks + dedup 136.4. It conflicts with rowstream (same stage, same mechanism) and is not graduated. Rowstream wins more elsewhere (032 −22% vs −5–7%, 047 −18% vs flat). |
+| **fill_reads** (first fill split across NCRISC + BRISC) | **WIN** on per-step-multicast plans | 154.7 → 143.1 (3 runs) | 043 −7.5%, 047 −8.6% (047 now takes rowstream). Measured regression without the multicast lockstep: 009 108 → 111–119. NULL options: half-face side-tile reads 152.2 (≈18 small reads per row); fast block-address issue 153.4; batch 1 / 4 noise / 161. Regressions: trid lookahead 4 at 185–199 (congestion); wfast+rot unit order on 009. |
+
+### What graduated
+- **rowstream** (commit e99339a).
+  - **Domain:** fp32-DEST, one-band tfw cells that fit the L1 budget. TILE or RM output; with or without bias, which is folded into the whole-K weight slot as an extra tile-row; any padding mode tfw takes.
+  - **What it changes:** the panel-set A block, the raw-index whole-K matmul, and single output packs. The K-blocked tfw path stays for everything outside that domain.
+  - **Carve-outs, both measured regressions** (`_rowstream_carved_out`, written as narrow exceptions):
+    1. **No shared panels (block_h_out = 1, or no vertical tap overlap) and one unit per core.** Nothing is deduplicated, and the startup weight broadcast is exposed where the K-blocked plan streams weights under compute. 011 8.3 → 10.9, 015 41.5 → 43.8, 018 84.2 → 98.3, 044 9.7 → 11.7 µs. With ≥ 2 units it wins: 045 57.2 → 40.1, 010 30.4 → 29.1.
+    2. **The K-blocked plan already has resident weights, with ≥ 3 units per core.** 009 108.3 → 115.5 / 123.0: compute p50 improved 83.7 → 77.9, but writer_fill_reads max grew 56.8 → 73.1 on the contended slow cores. 029 1461 → 1540. 003 falls in the same class and was flat (804 → 783).
+  - **Not carved out:** 16-bit DEST was never in the domain (Perf 1's precision finding on whole-K, conv2d-026). L1-inexpressible cells (043, 001/002-class bf16 FLUX) fall back automatically.
+  - **Instrumentation:** new zones `compute_rs_tilize`, `compute_rs_weight_wait`, `compute_rs_matmul` (per unit); the existing `compute_unit`, `compute_untilize_fill` and `compute_window_wait` are kept on the new path.
+- **fill split** (commit 7e353a0).
+  - **What it does:** on TILE-input window plans with the per-step weight multicast, the reader reads the second half of each core's first fill, handing each batch to the writer via a 16 B token CB. The writer stays the only producer of `cb_input_tiles`.
+  - **Carve-out (measured regression):** plans without the multicast lockstep (009, above).
+  - **Inexpressible:** a first fill larger than the tiles ring; the kernel falls back to the writer-only path.
+
+### Whole op and guard set
+All 47 golden cells, one profiled run each on chip 0: HEAD c278018 vs the final code. Changes beyond ±2.5% (µs), only cells over 32 tiles:
+
+| Cell | HEAD | Final | Change |
+|---|---|---|---|
+| 008 (focus) | 153.7 | 122.7 | −20% |
+| 020 | 2558 | 1550–1592 | −38% |
+| 045 | 57.2 | 40.1 | −30% |
+| 032 | 43.0 | 33.6 | −22% |
+| 047 | 44.8 | 36.7 | −18% |
+| 013 | 22.1 | 20.3 | −8% |
+| 034 | 34.1 | 31.4 | −8% |
+| 043 | 94.3 | 87.8 | −7% |
+| 010 | 30.4 | 29.1 | −4% |
+
+- **No-regression check:**
+  - Flags on untouched paths were re-measured as 3 alternating pairs and are noise: 029 1477 vs 1485 (carved out); 041 19.9 vs 20.2; 036 73.2 vs 74.1; 012 tiles regime, 18–22 jitter.
+  - 005, 027 and 030 moved −3% or less.
+  - No other cell moved beyond ±2.5%.
+- **Golden:** 63/63 after each graduation and on the final commit. Unit directory: 241 passed, 58 skipped.
+
+### Remaining headroom on 008 (≈123 µs vs the 83.2 µs bar)
+- **The matmul is at the FPU roofline:** compute_rs_matmul is 74 µs for 2 units, ≈17 cycles per LoFi tile-matmul against 16 ideal. 208 units on 110 cores leave ~6% imbalance.
+- **What remains is serial with it on the compute threads:**
+  - window tilize: 18 µs p50, 28 max;
+  - fill untilize plus its wait on the fill reads: 25 µs p50, 36 max.
+- **The startup weight broadcast** (29 µs, NCRISC) is hidden (weight wait 0.03 µs), but it shares the NoC with the first fill.
+- **Leads:**
+  - the centre tap column (j = 1, pad 1) of each panel row is exactly the input tile, already bf8. Copy it as an A page instead of untilize → tilize: −1/3 of the tilize;
+  - a fill split adapted to the rowstream startup, with the broadcast and the first fill on different NoCs;
+  - 009's fill-read contention tail is the blocker for extending rowstream there.
+
+### Helper bypasses
+| helper | kind | what was missing / hard | helper ns | raw ns | site |
+|---|---|---|---|---|---|
+| compute_kernel_lib::matmul_block | capability | in0 is read at consecutive tile indices from the CB front (`in0_index++` per K step); there is no per-K-step in0 index or offset hook. So it cannot read an in0 view whose rows overlap: M-tile r's K tile (i, j, c) is panel (r·s_h + i·d_h, wl, j) of a shared panel set. Wanted: an in0 index functor (or row stride < block_k) on the in0 side. | 136000 (helper-expressible per-M-tile dense A, conv2d-008); 153700 (HEAD helper, 9 K-blocks) | 122700 | kernels/conv2d_nhwc_compute.cpp:470 (`rs_matmul_row`; justification at :343) |
+| compute_kernel_lib::tilize | capability | Same gap as Perf 1's tilize_from_window row: it tilizes only from the front of its input CB, with a wait / pop per block. Here every unique panel is tilized from an arbitrary slot inside the resident window page, at the window row stride. Wanted: a tilize taking a source address and row stride, with no CB pop. | 153700 (HEAD) | 122700 (shared with the row above; not separable) | kernels/conv2d_nhwc_compute.cpp:359 (`RsTilize`; unpack-pointer move at :372) |
+
+### Summary
+All 3 ideas were measured, plus their option menus. 2 graduated: rowstream (whole K + panel dedup + resident weights) and the first-fill split. 1 converged duplicate (kcol_dedup) was superseded. conv2d-008 went 153.7 → 122.7 µs (−20%), with wins on 020, 045, 032, 047, 013, 034 and 043, and no guard-set regression. The 83.2 µs bar is still not met: the matmul now runs near FPU peak, and the remaining gap is tilize / untilize compute-thread time plus fill-read contention.
