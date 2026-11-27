@@ -171,3 +171,18 @@ wall = to_step1 (prompt, setup and the dense first step) + the 3 later steps + a
   `frames772.py lightx2v_f243 d2` once c6 has rows; read the two VBench verdict files; look at d2 frames full size.
   Only if marks, VBench and the look pass at 6 s and 10 s: LightX2V-only default-on keyed by the LoRA file stem
   (`H3_SOL_ATTN=0` stays the off switch) on `ttp/t772-sol-land`, CPU tests, review, landing; tell sulphur.
+
+## State at 06:30 PST (run 3097, hand-off waiting, mechanical finish)
+
+- Orders: scoring on blx04 is capped at 4 FastH3 processes (user msg #1108, governor `harness/bin/fasth3-vbcap`): start
+  no further scoring in parallel; a paused clip is not hung; never kill or continue one by hand.
+- Done in this run: 5 not-yet-started hf clips skipped with lock dirs in `/home/smarton/fasth3/data/t772/vb`
+  (`lightx2v_f158.hf_{t2v_s3,t2v_s4,fl2v_s2,fl2v_s3,fl2v_s4}.lock`; hf already fails the audio mark; undo: rmdir).
+  Verdict unchanged and already sent to sulphur (notes 18bc81e5b8459c41, e07e5a6ca634c8e6, 26e6502297408d19).
+- Still running, detached under run 3074: `vb158c` (hf), `vb158d` (d2) VBench drivers and chain `c6x772` (10 s d2, behind
+  sulphur's blx04 hold; gives up after 160 refused submits, about 07:40 PST).
+- The wait: `tt-project/t772/wait772.sh` (exit 0 once the three ended). Then, model-free, `tt-project/t772/finish772.sh`
+  (the hand-off's on_pass_cmd): reruns `vbsum769.py` for d2 and hf against dense, runs `eval772.py --stills --only
+  lightx2v_f243` if c6 made clips, appends a section to RESULTS.md, commits it, and writes the final `done` hand-off
+  (from run 3074's prepared one) with the four follow-ups. Dry run: `FINISH772_DRY=1 TTP_RESULT=<file> bash finish772.sh`.
+- Left for the `continue:` follow-up: frames at full size, the LightX2V-only default-on if VBench and the 10 s marks pass.
