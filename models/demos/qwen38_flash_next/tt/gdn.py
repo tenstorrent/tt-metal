@@ -275,13 +275,53 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
         return super()._col_proj(x, weight, decode_progcfg, out_memory_config=out_memory_config)
 
     def _row_proj(self, x, weight):
-        """The out projection: with decode_matmul_configs, a decode step runs its config (tt/matmul_configs.py
-        "gdn_out"), output in DRAM for the all-reduce (as qwen36's proj_1d_decode branch); else qwen36's (the default
-        program on the 2D mesh)."""
-        config = call_program_config(self.decode_matmul_configs, "gdn_out", x, weight, self.grid)
-        if config is None:
+        """Bound the GDN output projection's L1 footprint for large prefills."""
+        max_tokens = 4096
+        tokens = x.shape[-2]
+
+        if tokens <= max_tokens:
+            config = call_program_config(
+                self.decode_matmul_configs,
+                "gdn_out",
+                x,
+                weight,
+                self.grid,
+            )
+            if config is not None:
+                return tpc.matmul_1d_decode(
+                    x,
+                    weight,
+                    config,
+                    self.cfg,
+                    out_memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
             return super()._row_proj(x, weight)
-        return tpc.matmul_1d_decode(x, weight, config, self.cfg, out_memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+        # Split only the independent token dimension. Keep the original
+        # projection implementation and perform TP reduction after joining.
+        parts = []
+        try:
+            for start in range(0, tokens, max_tokens):
+                end = min(start + max_tokens, tokens)
+                x_part = ttnn.slice(
+                    x,
+                    (0, start, 0),
+                    (x.shape[0], end, x.shape[-1]),
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+                try:
+                    parts.append(super()._row_proj(x_part, weight))
+                finally:
+                    ttnn.deallocate(x_part)
+
+            return ttnn.concat(
+                parts,
+                dim=1,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+        finally:
+            for part in parts:
+                ttnn.deallocate(part)
 
     def forward_prefill(self, *args, **kwargs):
         with _fp32_g_gate():
