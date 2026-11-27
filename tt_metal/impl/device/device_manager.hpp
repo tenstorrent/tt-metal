@@ -82,6 +82,10 @@ private:
     bool init_profiler_ = true;
     bool initialize_fabric_and_dispatch_fw_ = false;
     bool is_initialized_ = false;
+    // Fault injection for the tests of a failed open (DeviceManagerFaultForTest, a friend): open_devices throws
+    // after it has activated its devices, which no caller's arguments can make it do.
+    friend struct DeviceManagerFaultForTest;
+    bool throw_after_activation_for_test_ = false;
 
     mutable std::mutex lock_;
     std::vector<std::unique_ptr<Device>> devices_;

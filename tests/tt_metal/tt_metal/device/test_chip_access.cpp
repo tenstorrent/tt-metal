@@ -71,6 +71,17 @@ struct ChipIoSwitchForTest {
 };
 }  // namespace tt
 
+namespace tt::tt_metal {
+// The tests' way to a device manager's failed open: a friend of DeviceManager.
+struct DeviceManagerFaultForTest {
+    static void throw_after_activation(DeviceManager& manager, bool on) {
+        manager.throw_after_activation_for_test_ = on;
+    }
+    // As in a process whose first open is the one that fails: no open has succeeded yet.
+    static void forget_that_an_open_succeeded(DeviceManager& manager) { manager.is_initialized_ = false; }
+};
+}  // namespace tt::tt_metal
+
 // A named namespace: these tests are compiled in one unit with the other device tests.
 namespace tt::tt_metal::chip_access_test {
 
@@ -511,6 +522,34 @@ TEST_F(ChipAccessFixture, AnOpenWithoutChipAccessThatThrowsInTheDeviceManagerLea
     open_enqueue_close(ChipAccess::None, 0xC0FFEE08);
     const Opened live = open_enqueue_close(ChipAccess::Live, 0xC0FFEE09);
     expect_program_ran(live, 0xC0FFEE09);
+}
+
+// An open without chip access that throws after it activated its devices leaves them active, with no mesh that owns
+// them. They count as open, also when no open of the context has succeeded before (the first open of a process):
+// chip access is not given back over them, where the next open, with chip access, would take them as they are. The
+// next open without chip access takes them over, and its close closes them.
+TEST_F(ChipAccessFixture, DevicesAFailedOpenLeftActiveCountAsOpen) {
+    open_enqueue_close(ChipAccess::None, 0xC0FFEE11);
+    MetalContext& context = MetalContext::instance();
+    DeviceManager& manager = *context.device_manager();
+    DeviceManagerFaultForTest::forget_that_an_open_succeeded(manager);
+
+    DeviceManagerFaultForTest::throw_after_activation(manager, true);
+    EXPECT_ANY_THROW((void)distributed::MeshDevice::create_unit_mesh(0));
+    DeviceManagerFaultForTest::throw_after_activation(manager, false);
+    ASSERT_FALSE(manager.get_all_active_devices().empty()) << "the fault did not leave a device active";
+    ASSERT_FALSE(manager.is_initialized());
+
+    EXPECT_ANY_THROW(MetalContext::request_default_chip_access(ChipAccess::Live));
+    EXPECT_EQ(context.chip_access(), ChipAccess::None);
+
+    // Taken over and closed by an open that succeeds; then chip access is given back.
+    auto mesh = remember(distributed::MeshDevice::create_unit_mesh(0));
+    mesh->close();
+    EXPECT_TRUE(manager.get_all_active_devices().empty());
+    EXPECT_NO_THROW(MetalContext::request_default_chip_access(ChipAccess::Live));
+    const Opened live = open_enqueue_close(ChipAccess::Live, 0xC0FFEE12);
+    expect_program_ran(live, 0xC0FFEE12);
 }
 
 // A second context, on a mock cluster, beside a board's context without chip access: each cluster has its own switch.

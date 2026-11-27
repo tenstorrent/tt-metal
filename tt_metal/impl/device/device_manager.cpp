@@ -299,6 +299,7 @@ void DeviceManager::open_devices(const std::vector<ChipId>& device_ids) {
 
     skip_remote_devices_ = skip;
     add_devices_to_pool(device_ids_to_open);
+    TT_FATAL(!throw_after_activation_for_test_, "Test fault: open_devices throws after it activated its devices");
 
     // Initialize fabric tensix datamover config after devices are added to the pool
     ctx_.initialize_fabric_tensix_datamover_config();
