@@ -12,6 +12,9 @@ Rungs, smallest first (fused/README.md; each alone and with -x on its first run)
     ... -k "pair_row and exact", "pair_col and exact", "row and exact", "col and exact", "galaxy and exact"
     pytest <this file> -x -k latency
 
+HY4_XFER_PLANES=2: the reduce over the fabric's two links (Transport.set_plane2: a second sender core, SENDER2, with
+the collective's sender on link 1; half of the parts each). First on the board: pair_row, then row, col, galaxy.
+
 exact: three rounds on fresh data; x bit-equal on every chip, F the exact sum (the partials are small integers, so
 every Float32 add and both roundings to BFloat16 are exact), every word at rest afterwards.
 latency: the program as a trace, 20 replays and one synchronize, 1 and 8 calls per trace; stage times from the
@@ -37,6 +40,8 @@ REDUCE = [(5, 6), (5, 7), (5, 8), (6, 8)]
 ROOT_REDUCE = [(4, 6), (4, 7), (4, 8), (4, 9)]
 SITE_ORIGIN, SITE_COLS, SITE_ROWS = (5, 0), 2, 8  # the root's iHC site cores: F lands there
 CYCLE_NS = 1e3 / 1350  # the cores' wall clock counts AICLK cycles (1350 MHz), as fused/moe/tests/test_rate.py
+PLANES = int(os.environ.get("HY4_XFER_PLANES", "1"))
+SENDER2 = (6, 7)  # (free in this program on every chip but the root, where it is a site core: the root has no second sender)
 
 galaxy = pytest.mark.parametrize(
     "device_params, mesh_device",
@@ -102,6 +107,7 @@ class Setup:
             timing=timing,
             wait_limit=wait_limit,
             pair_sum=pair_sum,
+            sender2_core=SENDER2 if PLANES == 2 else None,
         )
         self.source = tp.core_buffer(mesh_device, [HUB], self.payload)
         self.partial = tp.core_buffer(mesh_device, [HUB], self.payload)
@@ -124,11 +130,14 @@ class Setup:
                 self.source,
                 self.partial,
                 f_split=((sites, tp.address(self.f)), (sites2, tp.address(self.f2))),
+                planes=PLANES,
             )
             self.io = self.io + [self.f, self.f2]
             self.chips = mesh_device.get_num_devices()
             return
-        self.io, self.desc = self.t.xfer_program(self.source, self.partial, self.targets, tp.address(self.f))
+        self.io, self.desc = self.t.xfer_program(
+            self.source, self.partial, self.targets, tp.address(self.f), planes=PLANES
+        )
         self.chips = mesh_device.get_num_devices()
 
     def set(self, seed):
@@ -165,7 +174,7 @@ class Setup:
             got = torch.cat((got, read_chip(self.f2, self.topo.chip(self.topo.root)).reshape(-1, 256)))
         diff = int((got != want).sum())
         logger.info(
-            f"HY4_MK8 xfer {label}: {len(self.topo.chips)} chips, x bit-equal on {len(self.topo.chips) - len(wrong_x)} of "
+            f"HY4_MK8 xfer {label}{' [two planes]' if PLANES == 2 else ''}: {len(self.topo.chips)} chips, x bit-equal on {len(self.topo.chips) - len(wrong_x)} of "
             f"them, F elements wrong {diff} of {want.numel()} (max abs err {float((got - want).abs().max()):.3g})"
         )
         assert not wrong_x, f"{label}: x differs on {wrong_x}"
@@ -218,7 +227,7 @@ def test_latency(mesh_device, rung):
             r = tracing.traced_ms(mesh_device, s.run, calls=calls)
             out[(timing, calls)] = r["replay_ms"] * 1e3
             logger.info(
-                f"HY4_MK8 xfer latency {rung} timing={timing} {calls} call(s) per trace: {r['replay_ms'] * 1e3:.1f} us per "
+                f"HY4_MK8 xfer latency {rung}{' [two planes]' if PLANES == 2 else ''} timing={timing} {calls} call(s) per trace: {r['replay_ms'] * 1e3:.1f} us per "
                 f"call (rounds {[round(v * 1e3, 1) for v in r['rounds_ms']]})"
             )
         s.check(x, partial, f"{rung} after the traces")
@@ -230,7 +239,7 @@ def test_latency(mesh_device, rung):
             red = s.t.stamps(lambda c: s.t.reduce_cores(c)[0] if s.topo.is_head(c) else None)[s.topo.root]
             x_sent, s1, s2, f = us(hub[1] - hub[0]), us(red[1] - red[0]), us(red[2] - red[0]), us(red[3] - red[0])
             logger.info(
-                f"HY4_MK8 xfer stages {rung} (us from the root's kernel start, {CYCLE_NS:.3f} ns a tick): X1' sent and "
+                f"HY4_MK8 xfer stages {rung}{' [two planes]' if PLANES == 2 else ''} (us from the root's kernel start, {CYCLE_NS:.3f} ns a tick): X1' sent and "
                 f"the root's own copy counted {x_sent:.1f}; X6 stage 1 landed on the root {s1:.1f}, stage 2 landed "
                 f"{s2:.1f}, F written {f:.1f}  =>  X1' {x_sent:.1f} us (send side), X6 {f - x_sent:.1f} us (from the "
                 f"root's x to F, the other chips' x arrival included), both {f:.1f} us; traced "
@@ -239,3 +248,28 @@ def test_latency(mesh_device, rung):
         for t in (s.source, s.partial, s.f, s.t.x):
             ttnn.deallocate(t)
         s.t.release()
+
+
+@galaxy
+def test_planes_layout(mesh_device):
+    """HY4_XFER_PLANES=2, host only (the descriptors; nothing runs): every chip but the root has the collective's
+    sender on SENDER and on SENDER2, the root on SENDER only; a chip's hub hands over in mode 2 and a head's reduce
+    cores of the second half name the second sender."""
+    if PLANES != 2:
+        pytest.skip("HY4_XFER_PLANES=2")
+    s = Setup(mesh_device, "galaxy")
+    t, cols = s.t, MESH[1]
+    for coord in s.topo.chips:
+        desc = s.desc[ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(*coord), ttnn.MeshCoordinate(*coord))]
+        senders = sorted(
+            (c.x, c.y)
+            for k in desc.kernels
+            if str(k.kernel_source).endswith("collective_sender.cpp")
+            for c in ttnn.corerange_to_cores(k.core_ranges)
+        )
+        root = coord == s.topo.root
+        assert senders == ([SENDER] if root else sorted([SENDER, SENDER2])), (coord, senders)
+        mode = t.feed_args(coord, 2)[0]
+        assert mode == (1 if s.topo.is_head(coord) else 2), (coord, mode)
+    assert t.split == len(REDUCE) // 2 and t.staging2_address == t.staging_address
+    logger.info(f"HY4_MK8 xfer two planes: {len(s.topo.chips)} programs, the second sender on {SENDER2} of {len(s.topo.chips) - 1} chips, split {t.split} of {t.parts} parts")

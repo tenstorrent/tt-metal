@@ -38,6 +38,8 @@ SPLIT = os.environ.get("HY4_XFER_SPLIT", "0") == "1"
 
 def setup(mesh_device, cores, rung, timing=False):
     tt.REDUCE, tt.ROOT_REDUCE = REDUCE_SETS[cores]
+    # (HY4_XFER_PLANES=2: the second sender core: with 8 reduce cores the MLP program's own, layer_mlp SENDER2)
+    tt.SENDER2 = (6, 8) if cores == 8 else (6, 7)
     if ROWS == 16:
         assert cores == 8
         tt.REDUCE = list(REDUCE16)

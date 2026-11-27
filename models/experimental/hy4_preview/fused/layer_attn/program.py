@@ -139,6 +139,9 @@ GROUP_BYTES = L.ROWS * PART  # 69,632: the 8 users' partials of one head group
 # form's status words.)
 A_S2_COL = (98_304, 237_568)
 A_S2_ROW = A_S2_COL[0] + GROUP_BYTES  # 167,936 .. 202,752
+# link2 >= 3: the second half of X5's parts (2 x 24,576 B; fused/layer_common Transport.set_plane2) at the head of
+# the hub's x range: the MLP program's broadcast (and a HEAD's) writes x after P2 and before anything reads it
+A_S2_X5 = 0
 A_S2_FREE = (A_S2_ROW + GROUP_BYTES // 2, A_S2_COL[1])  # what the second sender core's P2 never writes above its slot 0
 assert A_S2_COL[1] + GROUP_BYTES == ARENA_BYTES and A_S2_FREE[0] <= A_S2_FREE[1]
 NONE = 0xFFFF
@@ -848,7 +851,12 @@ class AttnLayer:
         # op and X5 through SENDER (link 0) as before
         # (a level: 1 the column stage; 2 also the row stage: the row op as two ops of 4 users' column results, one a
         # sender core, the merge cores of users 4..7 staging on the second)
+        # (3: also X5, the reduce of the chips' partials: half of its parts through the second sender core, both of
+        # its stages; Transport.set_plane2)
         self.link2 = (int(os.environ.get("HY4_LINK2", "0")) if link2 is None else int(link2)) if rows == L.ROWS else 0
+        if self.link2 >= 3:
+            self.t.set_plane2(SENDER2, self.at(A_S2_X5))
+            assert A_S2_X5 + (self.t.parts - self.t.split) * self.t.part_bytes <= A_S2_COL[0]
         self.root_hold_us = float(os.environ.get("HY4_ATTN_ROOT_HOLD_US", "26" if self.proj_ring == "all" else "0"))
         # act_unicast: the query group's nope units hand their tiles to their head's absorption units by unicasts
         # (fused/projections ProjProgram(act_unicast=True)) instead of four multicasts over the group's rectangle at
@@ -1951,7 +1959,8 @@ class AttnLayer:
         if not self.link2:
             return []
         out = [(A_S2_COL[0], GROUP_BYTES), (A_S2_COL[1], GROUP_BYTES)]
-        return out + ([(A_S2_ROW, GROUP_BYTES // 2)] if self.link2 >= 2 else [])
+        out += [(A_S2_ROW, GROUP_BYTES // 2)] if self.link2 >= 2 else []
+        return out + ([(A_S2_X5, (self.t.parts - self.t.split) * self.t.part_bytes)] if self.link2 >= 3 else [])
 
     def col_planes(self, coord, groups):
         """{g: 0 | 1}: the fabric link (routing plane) of this chip's column op to head group g's owner, for the
@@ -2086,6 +2095,7 @@ class AttnLayer:
         if stage != "all":
             return desc, io
 
+        x5_planes = 1
         if quad:
             sender = self._p2_quad(desc, coord, ready, rows, cols)
         else:
@@ -2099,8 +2109,6 @@ class AttnLayer:
                 parse_page=tp.address(self.parse) if self.parse_only else None,
                 handovers=self.aword(W_HAND) if r16 or col2 else None,
             )
-            if not root:
-                t.reduce_ops(sender, coord)
             chunk = min(t.chunk, GROUP_BYTES)
             col_ops = {}
             virtual = self.virtual is not None
@@ -2120,6 +2128,12 @@ class AttnLayer:
             if any(planes.values()):
                 assert lay.arena == ARENA_BYTES, "link2: the second sender core's staging is placed in the 8-row arena"
                 sender2 = Sender(self.mesh, coord, SENDER2, ready, self.wait_limit, served=self.aword(W_SERVED), link=1)
+            # (link2 >= 3: X5's parts over both sender cores, the second half the second sender's FIRST ops)
+            x5_planes = 2 if self.link2 >= 3 and sender2 is not None and not root else 1
+            if not root:
+                t.reduce_ops(sender, coord, x5_planes)
+            if x5_planes == 2:
+                t.reduce_ops2(sender2, coord)
             # this chip's partials of head group g: to the chip of mesh row g in its column, in the order they are served
             # (the coordinator fills the two staging slots in turn in that order)
             for g in [g for g in sequence if g in rows]:
@@ -2368,7 +2382,8 @@ class AttnLayer:
                 P.PRE_GATE_TILES * lay.row_tile,
                 L.HEADS_PER_CHIP * P.POST_CTX_TILES,
             ]
-            + t.feed_args(coord),
+            + t.feed_args(coord, x5_planes),
+            defines=t.feed_defines(x5_planes) if not topo.is_head(coord) else (),
         )
         desc.kernels = list(desc.kernels) + list(d.kernels)
         desc.cbs = list(desc.cbs) + list(d.cbs)
@@ -2392,7 +2407,7 @@ class AttnLayer:
                 site = [(k.x, k.y) for k in self.site.cores]
                 per = len(site) // t.parts
                 targets = [site[k * per : (k + 1) * per] for k in range(t.parts)]
-            t.add_reduce(desc, coord, targets, f_address)
+            t.add_reduce(desc, coord, targets, f_address, planes=x5_planes)
         if sender.ops:  # (the root alone has nothing to send)
             sender.finish(desc)
             self.parsed[("p2", coord)] = sender.parsed

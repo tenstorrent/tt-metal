@@ -68,6 +68,14 @@ PAYLOAD = 2 * L.ROWS * HIDDEN  # [8, 6144] BF16
 
 # Cores (PLAN.md section 2). The MoE piece's rectangular placement leaves (5, 6..8), (6, 8), (6, 9) free.
 SENDER = (6, 9)
+# HY4_MLP_LINK2=1 (MlpLayer.link2; off by default; the arena form with 8 reduce cores a head): the reduce X6 over the
+# fabric's TWO links (fused/layer_common Transport.set_plane2): every chip but the root runs the collective's sender
+# a second time, on SENDER2 with link 1 (the first holds link 0 only), half of the parts each; its staging is the
+# same range of ITS copy of the arena. (6, 8) is free in this program on every chip but the root (there it is a
+# reduce core, and the root has no second sender); it is the attention's sender core, whose arena copy holds X1's /
+# X5's staging in that range: scratch between programs (P1 / P2 write it before they read it).
+SENDER2 = (6, 8)
+LINK2_DEFAULT = os.environ.get("HY4_MLP_LINK2", "0") == "1"
 # The reduce cores of a head: HY4_MLP_REDUCE=4 the half as it was (4 cores, a part of the payload is 12 tiles);
 # 8 (default since 2026-11-26: the transport alone 62.1 -> 53.0 us, log g50m_xfer_lat): the two rows of the first side that no DRAM bank owns (the MoE piece's idle gate|up and down cores
 # there run nothing on a head: _kernel_cores), a 4 x 2 rectangle, and on the root the four cores the site leaves
@@ -481,6 +489,13 @@ class MlpLayer:
         self.t.pair_sum = self.pair_sum
         self.reduce = [tuple(c) for c in self.t.reduce_cores((-1, -1))]
         self.root_reduce = [tuple(c) for c in self.t.reduce_cores(self.topo.root)]
+        # link2: X6 over the two fabric links (SENDER2 above); 8 token rows, a transport whose staging is an arena
+        self.link2 = bool(LINK2_DEFAULT and rows == L.ROWS and getattr(self.t, "_arena", False))
+        if self.link2:
+            assert SENDER2 not in self.reduce and SENDER2 != tuple(hub), "link2: (6, 8) has another role on a chip"
+            if self.t.sender2 is None:
+                self.t.set_plane2(SENDER2)
+            assert self.t.sender2 == SENDER2
         assert self.t.payload_bytes == self.payload, (self.t.payload_bytes, self.payload)
         self.cfg = IHCConfig(dim=HIDDEN)
         self.site = site if site is not None else IhcSite(mesh_device, self.cfg, f_dtype=ttnn.bfloat16, **SITE)
@@ -717,7 +732,9 @@ class MlpLayer:
                 assert len(rt) == op.BIAS_ARG
                 rt += op.bias_args()
                 hub.defines = list(hub.defines) + [("HY4_MLP_BASE", str(len(rt)))]
-        rt += [self.n_down(coord), op.out.buffer_address()] + t.feed_args(coord)
+        planes = 2 if self.link2 and not root else 1
+        hub.defines = list(hub.defines) + t.feed_defines(planes)
+        rt += [self.n_down(coord), op.out.buffer_address()] + t.feed_args(coord, planes)
         hub.runtime_args[op.hub.x][op.hub.y] = rt
         if topo.is_head(coord):
             # (F as a View: a range of another tensor on the site's cores)
@@ -740,7 +757,7 @@ class MlpLayer:
                 site = [(c.x, c.y) for c in self.site.cores]
                 per = len(site) // t.parts
                 targets = [site[k * per : (k + 1) * per] for k in range(t.parts)]
-            t.add_reduce(desc, coord, targets, f_address)
+            t.add_reduce(desc, coord, targets, f_address, planes=planes)
         if root and self.rows != L.ROWS:
             # 16 rows: two sites side by side, one per row block (as the attention half's P1 at 16 rows). The
             # post-mix of a 16-row F (its [16, 32] tiles taken apart per block) is not built in fused/ihc_site.
@@ -767,7 +784,7 @@ class MlpLayer:
             desc.cbs = list(desc.cbs) + list(s_desc.cbs)
             desc.semaphores = list(desc.semaphores) + list(s_desc.semaphores)
             io = io + s_io
-        t.add_sender(desc, coord)
+        t.add_sender(desc, coord, planes)
         if root and self.site_resident:
             io = io + self._place_resident(desc, resident_cbs)
         return desc, io
