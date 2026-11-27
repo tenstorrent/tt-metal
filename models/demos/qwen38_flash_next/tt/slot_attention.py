@@ -1169,13 +1169,23 @@ class Qwen38SlotAttention(AttentionOpsMixin, TPAttention):
         return out
 
     def _gather_row(self, y):
-        """Gather per-chip user outputs into the replicated row residual."""
-        return ttnn.all_gather(
-            y,
-            dim=2,
-            cluster_axis=self.model_args.tp_axis,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )
+        """Each chip's [1, 1, N, dim] -> the row's [1, 1, cols * N, dim] in user order, on every chip of the row.
+
+        A TILE tensor whose N rows are not whole tiles (a decode step's one row per chip) is gathered row-major
+        (untilize, ttnn's native all_gather, tilize): tiled, the gather dim holds tile padding and ttnn runs its
+        "composite all_gather" (all_broadcast, then a concat on the padded dim, itself untilize / concat / tilize of
+        every part). The same rows; on the verify pass this route (d4e229977c) took the attention mixer's extra over
+        plain from 0.249 to 0.014 ms per layer (Galaxy, 2026-11-27). Whole tiles (prefill chunks) gather tiled."""
+        axis = self.model_args.tp_axis
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        if y.layout == ttnn.TILE_LAYOUT and y.shape[-2] % ttnn.TILE_SIZE != 0:
+            rm = ttnn.to_layout(y, ttnn.ROW_MAJOR_LAYOUT)
+            gathered = ttnn.all_gather(rm, dim=2, cluster_axis=axis, memory_config=dram)
+            ttnn.deallocate(rm)
+            out = ttnn.to_layout(gathered, ttnn.TILE_LAYOUT, memory_config=dram)
+            ttnn.deallocate(gathered)
+            return out
+        return ttnn.all_gather(y, dim=2, cluster_axis=axis, memory_config=dram)
 
     def forward_prefill_slots(self, x_row, cos, sin, chunk: PrefillChunk):
         """A prefill chunk of the new users. x_row [1, 1, cols * N, dim], cos / sin [1, 1, N, rope_dim] at the

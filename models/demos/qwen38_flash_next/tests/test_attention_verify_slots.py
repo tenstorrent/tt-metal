@@ -254,10 +254,12 @@ def _ops(monkeypatch, path, n):
     x = _x_rows(n, seed=3)
     tt.ops = 0
     if path == "per_input":
+        tt.counts = {}
         for t, step in enumerate(steps):
             ref.forward_decode_slots(
                 _token_rows(tt, x, t), step.cos, step.sin, step.rows, step.positions, step.active, qsa=step.qsa
             )
+        _ops.last_counts = dict(tt.counts)
         return tt.ops + 2 * n  # + VerifyPass.token_rows' slice is counted; + the snapshot clone and output concat
     owned = []
     rows = verify_attention_rows(steps, owned, MAX_SEQ)
@@ -288,6 +290,16 @@ def test_op_count_per_extra_input(monkeypatch):
     # 2026-11-27 they were (74, 80, 91) ops at these n.
     assert rows == [65, 68, 72], rows
     assert not {"slice_rm_path", "concat_rm_path", "all_gather_composite"} & set(_ops.last_counts), _ops.last_counts
+
+
+def test_plain_decode_gathers_row_major(monkeypatch):
+    """A plain decode step's attention (forward_decode_slots, one row per chip) gathers its output row-major
+    (_gather_row): ttnn's native all_gather, not the composite one of a tiled gather on a padded dim. 37 ops per
+    layer (41 with the composite gather, until 2026-11-27)."""
+    ops = _ops(monkeypatch, "per_input", 1) - 2  # the per-input path's own bookkeeping (+ 2 n) is not the decode's
+    assert ops == 37, ops
+    assert "all_gather_composite" not in _ops.last_counts, _ops.last_counts
+    assert _ops.last_counts["all_gather"] == 1
 
 
 @pytest.mark.parametrize("k", [1, 3, 4])
