@@ -1,5 +1,19 @@
 # t769 notes (10Eros-Max non-attention matmuls; batch member #774 below)
 
+## State 2026-11-27 15:45 PST (#858, run 3220): the final hand-off is written without a model run
+
+- Round 1 (below) stands: both lengths ran with the defaults, the look passes, the steps are faster at both lengths;
+  the 6 s e2e was 0.43 s higher only in the VAE decode's host clip assembly (not this change's; #864 lands its fix).
+- The 6 s repeat pair (chain858g, `tt-project/t858/g858.plan`; blx04 job 877 first) is read by
+  `tt-project/t858/final858.py`, the wait's `on_pass_cmd`. It writes the pair's table to
+  `/home/smarton/fasth3/data/t769/fl2v858/repeat.txt` and, on a pass, the `done` hand-off with the landing follow-ups
+  (`followups858.py`). Pass, on the three fl2v clips per arm (medians): the defaults are not slower per step and not
+  slower in e2e without the VAE decode stage.
+- Not a pass (exit 3: a job failed, clips missing, or the defaults slower): a worker wakes, quotes the job log's last
+  20 lines and first error line, and hands back with the numbers and the pick between sweeping the pins at 9728 and
+  6592 rows and keeping fl2v on today's settings. Do not widen the work.
+- `ttp checks` ran on this tip (notes only above the code head 9946d9659952).
+
 ## State 2026-11-27 15:27 PST (#858, run 3214): fl2v round 1 read, 6 s repeat pair running, read this first
 
 Finding 1 is done (section below). Finding 2, round 1: blx04 broker jobs 856 (defaults, 10 s), 858 (off switches,
