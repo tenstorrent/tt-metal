@@ -1,0 +1,148 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Chain roles of the rows-scattered reduce-scatter, shared by every kernel that needs them (A reader, A compute,
+// A writer, port reader). Pure integer math: the same answer on every core and every chip of a TP group.
+#pragma once
+
+#include <cstdint>
+
+namespace indexer_fused {
+
+enum Part : uint32_t { PART_K = 0, PART_W = 1 };
+enum Dir : uint32_t { FWD = 0, BWD = 1 };
+enum Kind : uint32_t { START = 0, RELAY = 1, FIN = 2 };
+
+struct Geometry {
+    uint32_t G;    // TP group size
+    uint32_t p;    // this chip's TP index
+    uint32_t S_t;  // tile-rows per chip
+    uint32_t Rb;   // tile-rows per TP rank
+    bool ring;     // ring schedule (G >= 3); Linear otherwise
+    uint32_t o_t;  // k rotation of this chip's rows, in tile-rows
+};
+
+struct Role {
+    uint32_t kind;
+    uint32_t dir;     // START / RELAY: the direction the entry travels
+    bool expect_fwd;  // FIN: an arrival travelling FWD lands here
+    bool expect_bwd;  // FIN: an arrival travelling BWD lands here
+};
+
+inline uint32_t destination(const Geometry& g, uint32_t part, uint32_t m) {
+    if (part == PART_K) {
+        uint32_t r = m + g.o_t;
+        if (r >= g.S_t) {
+            r -= g.S_t;
+        }
+        return r / g.Rb;
+    }
+    return m / g.Rb;
+}
+
+inline Role role_of(const Geometry& g, uint32_t part, uint32_t m) {
+    const uint32_t d = destination(g, part, m);
+    const uint32_t p = g.p;
+    const uint32_t G = g.G;
+    Role r{FIN, FWD, false, false};
+    if (!g.ring) {
+        if (p == d) {
+            r.expect_fwd = d > 0;
+            r.expect_bwd = d < G - 1;
+        } else if (p < d) {
+            r.kind = p == 0 ? START : RELAY;
+            r.dir = FWD;
+        } else {
+            r.kind = p == G - 1 ? START : RELAY;
+            r.dir = BWD;
+        }
+        return r;
+    }
+    const uint32_t n_fwd = (G - (m & 1)) / 2;
+    const uint32_t n_bwd = G - 1 - n_fwd;
+    if (p == d) {
+        r.expect_fwd = n_fwd >= 1;
+        r.expect_bwd = n_bwd >= 1;
+        return r;
+    }
+    const uint32_t df = (d + G - p) % G;
+    const uint32_t db = (p + G - d) % G;
+    if (df >= 1 && df <= n_fwd) {
+        r.kind = df == n_fwd ? START : RELAY;
+        r.dir = FWD;
+    } else {
+        r.kind = db == n_bwd ? START : RELAY;
+        r.dir = BWD;
+    }
+    return r;
+}
+
+// Send order of one A core's entries (the order compute packs them into cb_kw_send and the writer posts them):
+// k STARTs, w STARTs, k RELAYs FWD, k RELAYs BWD, w RELAYs FWD, w RELAYs BWD; rows ascending within each class.
+// Relays run FWD before BWD on every chip so no two chips can wait on each other's opposite direction.
+// f(part, row_local, kind, dir, entry_tiles, offset_tiles) is called once per entry, in that order.
+template <typename F>
+inline uint32_t for_each_send(const Geometry& g, uint32_t r0, uint32_t rows, uint32_t Hw, F&& f) {
+    uint32_t off = 0;
+    for (uint32_t cls = 0; cls < 6; ++cls) {
+        const uint32_t part = (cls == 1 || cls >= 4) ? PART_W : PART_K;
+        const uint32_t kind = cls < 2 ? START : RELAY;
+        const uint32_t dir = (cls == 3 || cls == 5) ? BWD : FWD;
+        const uint32_t ntiles = part == PART_K ? 4 : Hw;
+        for (uint32_t i = 0; i < rows; ++i) {
+            const Role r = role_of(g, part, r0 + i);
+            if (r.kind != kind || (kind == RELAY && r.dir != dir)) {
+                continue;
+            }
+            f(part, i, kind, r.dir, ntiles, off);
+            off += ntiles;
+        }
+    }
+    return off;
+}
+
+// Arrivals one A core expects per (part, direction): a RELAY one in its direction, a FIN one per side it waits on.
+struct Expected {
+    uint32_t n[2][2];
+};
+
+inline Expected expected_arrivals(const Geometry& g, uint32_t r0, uint32_t rows) {
+    Expected e{{{0, 0}, {0, 0}}};
+    for (uint32_t part = 0; part < 2; ++part) {
+        for (uint32_t i = 0; i < rows; ++i) {
+            const Role r = role_of(g, part, r0 + i);
+            if (r.kind == RELAY) {
+                e.n[part][r.dir] += 1;
+            } else if (r.kind == FIN) {
+                e.n[part][FWD] += r.expect_fwd ? 1 : 0;
+                e.n[part][BWD] += r.expect_bwd ? 1 : 0;
+            }
+        }
+    }
+    return e;
+}
+
+// k rotation of SP chip s: the boundary chip (kv / S) % sp starts mid-slab, kv % S rows in.
+inline uint32_t rotation_tiles(uint32_t kv, uint32_t S, uint32_t sp, uint32_t s) {
+    const uint32_t boundary = (kv / S) % sp;
+    return s == boundary ? (kv % S) / 32 : 0;
+}
+
+// Global position of the first row of tile-row m on SP chip s (helpers.rotated_chip_positions).
+inline uint32_t row_position(uint32_t kv, uint32_t S, uint32_t sp, uint32_t s, uint32_t m) {
+    const uint32_t CG = sp * S;
+    const uint32_t slab = kv / CG;
+    const uint32_t boundary = (kv / S) % sp;
+    uint32_t update_idxt;
+    if (s < boundary) {
+        update_idxt = (slab + 1) * S;
+    } else if (s == boundary) {
+        update_idxt = slab * S + kv % S;
+    } else {
+        update_idxt = slab * S;
+    }
+    const uint32_t lr = update_idxt + 32 * m;
+    return (lr / S) * CG + s * S + lr % S;
+}
+
+}  // namespace indexer_fused
