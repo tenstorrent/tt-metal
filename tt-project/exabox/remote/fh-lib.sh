@@ -12,7 +12,12 @@ FH_PART=bh_wan_machines                      # the user's partition; others only
 FH_NODES="bh-glx-120-a07u08 bh-glx-120-a07u02"
 # bh-glx-120-b05u08 and bh-glx-120-b04u08 (bh_wan_machines, idle at 09:42 PST 11-27): listed by task #849, each used
 # only once tt-project/t849/stage.sh cleared it (.ok), like the others.
-FH_STAGED="bh-glx-120-a09u08 bh-glx-120-a06u08 bh-glx-120-a09u02 bh-glx-120-b05u08 bh-glx-120-b04u08"
+# 09:49 PST: both had no free hugepages (jobs 241723, 241727: HugePages_Total 1412, Free 0, two hours after a
+# reboot; bh-glx-120-a06u08 has 4236 with 2824 free), so they stay out until a later pre-check passes.
+# Staged nodes of other partitions come last (charter: the user's bh_wan_machines nodes first, then Blackhole
+# galaxies in other partitions, never bh_sc36_2); FH_STAGED_PART names the partition of each, "node:partition".
+FH_STAGED="bh-glx-120-a09u08 bh-glx-120-a06u08 bh-glx-120-a09u02 bh-glx-120-b05u08 bh-glx-120-b04u08 bh-glx-110-a08u14 bh-glx-110-c04u02"
+FH_STAGED_PART="bh-glx-110-a08u14:bh_110a_sc16 bh-glx-110-c04u02:bh_sc36_5"
 # keep-off nodes that the pre-check alone (a job named stage-check*: seconds, no device use) may still run on, so
 # that "out until a later pre-check passes" can be tested: fh-job.sbatch counts the chips that read all ones at the
 # start of every job. A pass changes nothing by itself: the node leaves FH_KEEP_OFF by an edit here.
@@ -31,7 +36,7 @@ FH_FALLBACK="bh-glx-110-a10u02:bh_110a_quad9 bh-glx-110-a10u08:bh_110a_quad9 bh-
 # fh_part <node> [<default>]: the partition a node is taken through
 # never picked by "auto"; may be named with --node, "node:partition" (our repair job: jobs/repair-node.sh)
 FH_NAMED="bh-glx-110-a06u08:bh_sc36_6"
-fh_part() { local e; for e in $FH_FALLBACK $FH_NAMED; do [ "${e%%:*}" != "$1" ] || { echo "${e#*:}"; return; }; done; echo "${2:-$FH_PART}"; }
+fh_part() { local e; for e in $FH_FALLBACK $FH_NAMED $FH_STAGED_PART; do [ "${e%%:*}" != "$1" ] || { echo "${e#*:}"; return; }; done; echo "${2:-$FH_PART}"; }
 fh_cands() {  # what "auto" means
   echo $FH_NODES; local e; for e in $FH_STAGED; do [ ! -e $F/nodes/$e.ok ] || echo $e; done
   echo $FH_SPARE; for e in $FH_FALLBACK; do echo "${e%%:*}"; done
