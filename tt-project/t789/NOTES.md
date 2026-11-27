@@ -1,6 +1,6 @@
 # t789: low-res first steps on H3 alone (o93, plan #775 task E; continues #780)
 
-State at 02:15 PST 2026-11-27 (run 3025). Read this first; do not redo finished work.
+State at 01:42 PST 2026-11-27 (run 3025). Read this first; do not redo finished work.
 
 ## Code (done, CPU-checked, reviewed once)
 - Branch `ttp/t789-low-res-first-steps-on-h3-alone-o93-plan`, base f5a3c0431f34, head 78921da13bf4
@@ -65,3 +65,11 @@ the tree `t789` at the head and an empty run folder (removed). No Slurm job came
 - o126 (msg 1057, 01:33 PST): no fixed 03:00 hold on blx04; its pause lifts when sulphur's hold file is gone and
   `ttp lock blx04` is allowed. This run's resource is exabox only, so both runs stay on exabox; a later blx04
   job goes through `blx04-submit.sh`, users first.
+
+## State at 02:25 PST 11-27 (run 3037, a wake with nothing to judge yet)
+
+- Run A `t789-a158-1127T094556`: build job 240144 on bh-glx-120-a07u08, 01:57-02:07 PST, COMPLETED rc 0; first device job 240196 queued 02:07 PST.
+- Run B `t789-b243-1127T094653`: build job 240152 on bh-glx-120-a07u02, 01:59-02:09 PST, COMPLETED rc 0; first device job 240202 queued 02:09 PST.
+- Both nodes usable; each has about 4 FastH3 jobs queued, so one of my 10 min jobs runs about every 40 min. Likely end of both runs about 05:10 PST, judging files about 05:30 PST.
+- `judge789` (detached from run 3025, pid 34462) is alive: it rewrites `/home/smarton/fasth3/data/t789/status-a158.txt` every 2 min.
+- Budget: about $7 of the task's $75 is left. The judging wake must stay lean: read `rows-*.txt`, the 5 sheets, `cmp/vb/k*/vbench.txt`, `cmp/k*/audio.txt`, write the answer. Step 5 (HyperFlow, LightX2V, 6 s Sol rows) goes to a `continue:` follow-up.
