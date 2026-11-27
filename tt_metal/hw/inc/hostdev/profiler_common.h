@@ -15,7 +15,7 @@
 
 namespace kernel_profiler {
 
-static constexpr int SUM_COUNT = 2;
+static constexpr int SUM_COUNT = 8;  // task #791's profile only: slots 2 and up for the matmul kernels' own sums
 static constexpr uint32_t DRAM_PROFILER_ADDRESS_STALLED = 0xFFFFFFFF;
 
 // Static IDs need to be unique for these features

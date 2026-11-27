@@ -18,28 +18,33 @@
 #include <type_traits>
 #include "api/debug/kernel_profiler.hpp"
 
-// Device-profiler sum zones (TT_METAL_PROFILER_SUM=1), one pair per thread: unpack sums its waits for in0 and in1,
-// math its wait for a free Dst and its matmul issue, pack its waits for output room and for math. Empty otherwise.
-#if defined(TRISC_UNPACK)
-#define ZONE_UNPACK_1(name) DeviceZoneScopedSumN1(name)
-#define ZONE_UNPACK_2(name) DeviceZoneScopedSumN2(name)
+// Device-profiler sum zones (TT_METAL_PROFILER_SUM=1). Sum slots 0 and 1 are the CB API's own (all wait_front
+// waits on unpack, all reserve_back waits on pack), so these take slots 2 and up (SUM_COUNT is 8 for this profile):
+// unpack sums its waits for in0, in1, the partials and the fused-add operand; math its wait for a free Dst and its
+// matmul issue; pack its waits for output room and for math; math and pack their whole fused bias and addcmul
+// phase. Empty otherwise.
+#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL & PROFILER_OPT_DO_SUM)
+#define MM_ZONE(slot, name)                                                    \
+    DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+    auto constexpr hash = kernel_profiler::Hash16_CT(PROFILER_MSG_NAME(name)); \
+    kernel_profiler::profileScopeAccumulate<hash, slot> zone = kernel_profiler::profileScopeAccumulate<hash, slot>();
 #else
-#define ZONE_UNPACK_1(name)
-#define ZONE_UNPACK_2(name)
+#define MM_ZONE(slot, name)
+#endif
+#if defined(TRISC_UNPACK)
+#define ZONE_UNPACK(slot, name) MM_ZONE(slot, name)
+#else
+#define ZONE_UNPACK(slot, name)
 #endif
 #if defined(TRISC_MATH)
-#define ZONE_MATH_1(name) DeviceZoneScopedSumN1(name)
-#define ZONE_MATH_2(name) DeviceZoneScopedSumN2(name)
+#define ZONE_MATH(slot, name) MM_ZONE(slot, name)
 #else
-#define ZONE_MATH_1(name)
-#define ZONE_MATH_2(name)
+#define ZONE_MATH(slot, name)
 #endif
 #if defined(TRISC_PACK)
-#define ZONE_PACK_1(name) DeviceZoneScopedSumN1(name)
-#define ZONE_PACK_2(name) DeviceZoneScopedSumN2(name)
+#define ZONE_PACK(slot, name) MM_ZONE(slot, name)
 #else
-#define ZONE_PACK_1(name)
-#define ZONE_PACK_2(name)
+#define ZONE_PACK(slot, name)
 #endif
 
 // Program factory options: Blackhole row MOP (one math MOP per reuse row of a subblock), in1 in column chunks of
@@ -176,6 +181,8 @@ void add_bias_and_addcmul_block(
     uint32_t M_block_tiles,
     uint32_t N_block_tiles,
     uint32_t broadcast_ternary_b) {
+    ZONE_MATH(4, "MM-ADDCMUL-PHASE");
+    ZONE_PACK(4, "MM-ADDCMUL-PHASE");
     // Note: unary_bcast_tile does not work with fp32_acc_to_dest=True.
     // As a workaround, we perform addcmul through multiple LLKs calls (mul_tiles, mul_unary_tile, add_tiles_bcast).
 
@@ -196,7 +203,10 @@ void add_bias_and_addcmul_block(
     bias_cb.wait_front(N_block_tiles);
 
     // Unpacker waits for intermediate_cb to be ready
-    intermediate_cb.wait_front(out_block_num_tiles);
+    {
+        ZONE_UNPACK(4, "MM-PARTIALS-WAIT");
+        intermediate_cb.wait_front(out_block_num_tiles);
+    }
 
     for (uint32_t m = 0; m < M_block_tiles; m++) {
         for (uint32_t n = 0; n < N_block_tiles; n++) {
@@ -230,7 +240,10 @@ void add_bias_and_addcmul_block(
     // broadcast_ternary_b: 1 = single row broadcast, 0 = row-by-row streaming
     // ============================================
 
-    intermediate_cb.wait_front(out_block_num_tiles);
+    {
+        ZONE_UNPACK(4, "MM-PARTIALS-WAIT");
+        intermediate_cb.wait_front(out_block_num_tiles);
+    }
 
     uint32_t tile_id = 0;
 
@@ -341,7 +354,10 @@ void add_bias_and_addcmul_block(
     intermediate_cb.reserve_back(out_block_num_tiles);
     intermediate_cb.push_back(out_block_num_tiles);
 
-    intermediate_cb.wait_front(out_block_num_tiles);
+    {
+        ZONE_UNPACK(4, "MM-PARTIALS-WAIT");
+        intermediate_cb.wait_front(out_block_num_tiles);
+    }
 
     add_init(intermediate_cb.get_cb_id(), ternary_a_cb.get_cb_id());
     reconfig_data_format(intermediate_cb.get_cb_id(), ternary_a_cb.get_cb_id());
@@ -350,7 +366,10 @@ void add_bias_and_addcmul_block(
     tile_id = 0;
     for (uint32_t m = 0; m < M_block_tiles; m++) {
         // Wait for one row of ternary_a tiles
-        ternary_a_cb.wait_front(N_block_tiles);
+        {
+            ZONE_UNPACK(5, "MM-ADDEND-WAIT");
+            ternary_a_cb.wait_front(N_block_tiles);
+        }
 
         for (uint32_t n = 0; n < N_block_tiles; n++) {
             tile_regs_acquire();
@@ -388,7 +407,10 @@ void matmul_blocks_k(
     const uint32_t subblock_h,
     const uint32_t subblock_w) {
     if constexpr (DIRECT_OUT) {
-        partials_cb.wait_front(full_M_block_tiles * full_N_block_tiles);
+        {
+            ZONE_UNPACK(4, "MM-PARTIALS-WAIT");
+            partials_cb.wait_front(full_M_block_tiles * full_N_block_tiles);
+        }
     }
     const uint32_t num_m = ((DIRECT_OUT ? full_M_block_tiles : M_block_tiles) + subblock_h - 1) / subblock_h;
     const uint32_t num_n = ((DIRECT_OUT ? full_N_block_tiles : N_block_tiles) + subblock_w - 1) / subblock_w;
@@ -401,7 +423,7 @@ void matmul_blocks_k(
             const uint32_t N_start = (chunk_major ? outer : inner) * subblock_w;
             if constexpr (DIRECT_OUT) {
                 {
-                    ZONE_PACK_1("MM-OUT-RESERVE");
+                    ZONE_PACK(2, "MM-OUT-RESERVE");
                     out_cb.reserve_back(subblock_w);
                 }
                 if (M_start >= M_block_tiles || N_start >= N_block_tiles) {
@@ -416,14 +438,14 @@ void matmul_blocks_k(
                 const uint32_t in1_chunk_tiles = chunk_w * K_block_tiles;
                 const uint32_t in1_chunk = N_start / chunk_w;
                 if (M_start == 0 && N_start % chunk_w == 0) {
-                    ZONE_UNPACK_2("MM-IN1-WAIT");
+                    ZONE_UNPACK(3, "MM-IN1-WAIT");
                     in1_cb.wait_front((in1_chunk + 1) * in1_chunk_tiles);
                 }
                 in1_index = in1_chunk * in1_chunk_tiles + (N_start % chunk_w);
                 in1_k_stride = chunk_w;
             }
             {
-                ZONE_MATH_1("MM-DST-ACQUIRE");
+                ZONE_MATH(2, "MM-DST-ACQUIRE");
                 tile_regs_acquire();
             }
             if constexpr (DIRECT_OUT) {
@@ -436,7 +458,7 @@ void matmul_blocks_k(
                     in0_cb.get_cb_id(), in1_cb.get_cb_id(), false /*transpose*/, subblock_w, subblock_h, K_block_tiles);
             }
             {
-                ZONE_MATH_2("MM-MATH-ISSUE");
+                ZONE_MATH(3, "MM-MATH-ISSUE");
                 matmul_block_k<row_mop>(
                     in0_cb.get_cb_id(),
                     in1_cb.get_cb_id(),
@@ -452,7 +474,7 @@ void matmul_blocks_k(
             }
             tile_regs_commit();
             {
-                ZONE_PACK_2("MM-DST-WAIT");
+                ZONE_PACK(3, "MM-DST-WAIT");
                 tile_regs_wait();
             }
             if constexpr (DIRECT_OUT) {
@@ -573,16 +595,16 @@ void kernel_main() {
             pack_reconfig_data_format(intermediate_cb_id);
             // Accumulation buffer
             {
-                ZONE_PACK_1("MM-OUT-RESERVE");
+                ZONE_PACK(2, "MM-OUT-RESERVE");
                 intermediate_cb.reserve_back(out_block_num_tiles);
             }
             for (uint32_t k_block = 0; k_block < K_num_blocks; k_block++) {
                 {
-                    ZONE_UNPACK_1("MM-IN0-WAIT");
+                    ZONE_UNPACK(2, "MM-IN0-WAIT");
                     in0_cb.wait_front(in0_block_num_tiles);
                 }
                 if constexpr (in1_chunk_w == 0) {  // chunked: matmul_blocks_k waits for each chunk
-                    ZONE_UNPACK_2("MM-IN1-WAIT");
+                    ZONE_UNPACK(3, "MM-IN1-WAIT");
                     in1_cb.wait_front(in1_block_num_tiles);
                 }
 
@@ -650,10 +672,13 @@ void kernel_main() {
 #ifdef FUSE_SWIGLU
             // SwiGLU collapses the interleaved gate/up block to half its N width.
             {
-                ZONE_PACK_1("MM-OUT-RESERVE");
+                ZONE_PACK(2, "MM-OUT-RESERVE");
                 out_cb.reserve_back(out_block_num_tiles >> 1);
             }
-            intermediate_cb.wait_front(out_block_num_tiles);
+            {
+                ZONE_UNPACK(4, "MM-PARTIALS-WAIT");
+                intermediate_cb.wait_front(out_block_num_tiles);
+            }
 #ifdef FUSE_BIAS
             in2_cb.wait_front(N_block_tiles);
 #endif
@@ -666,10 +691,13 @@ void kernel_main() {
 
 #elif !defined(FUSE_TERNARY)
             {
-                ZONE_PACK_1("MM-OUT-RESERVE");
+                ZONE_PACK(2, "MM-OUT-RESERVE");
                 out_cb.reserve_back(out_block_num_tiles);
             }
-            intermediate_cb.wait_front(out_block_num_tiles);
+            {
+                ZONE_UNPACK(4, "MM-PARTIALS-WAIT");
+                intermediate_cb.wait_front(out_block_num_tiles);
+            }
 #ifndef FUSE_BIAS
             copy_block(intermediate_cb, out_cb, M_block_tiles, N_block_tiles);
 #else
@@ -681,7 +709,7 @@ void kernel_main() {
 
 #else   // FUSE_TERNARY is set
             {
-                ZONE_PACK_1("MM-OUT-RESERVE");
+                ZONE_PACK(2, "MM-OUT-RESERVE");
                 out_cb.reserve_back(out_block_num_tiles);
             }
             add_bias_and_addcmul_block(
