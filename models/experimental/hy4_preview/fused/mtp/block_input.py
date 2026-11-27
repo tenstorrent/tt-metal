@@ -186,7 +186,9 @@ class DeviceBlockInput:
             device=mesh,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
-        self.force = EF.id_tensor(mesh)
+        # (a model built with HY4_DM_PACK: the forced ids are a slot of its pack of host-written pages)
+        wpack = getattr(model, "wpack", None)
+        self.force = EF.id_tensor(mesh) if wpack is None else wpack.view(4)
         self._forced = [None] * ROWS
         # 3. the hidden half. Input: the chip's 6 tiles of the hub's x range; output: the hub's output range (both in
         # the arena, as the MoE's); the parameter page, the statistic tile and the status words small tensors on the hub

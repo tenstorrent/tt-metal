@@ -296,15 +296,31 @@ class BlockSim(PolicySim):
             h = cfg.hist()
             self._ge = tuple(sum(h[k:]) / sum(h) for k in (1, 2, 3))
         dt = 0.0
+        # requests that FEED a small delta through decode rows (--feed): up to feed_width consecutive prompt
+        # positions a pass on spare rows, no output until the last of them (whose pass gives the first token); the
+        # decoding requests are dealt the rows that are left
+        feeders = [u for u in users if getattr(u, "feed_left", 0) > 0]
+        feed_w, spare = {}, cfg.rows - len(users)
+        for u in feeders:
+            extra = max(0, min(self.feed_width - 1, spare, u.feed_left - 1))
+            feed_w[id(u)] = 1 + extra
+            spare -= extra
+        users_all, users = users, [u for u in users if id(u) not in feed_w]
+        sig = tuple(sorted(feed_w.values()))
+        if sig != getattr(self, "_feed_sig", ()):  # (the feeders' rows changed: the others are dealt again)
+            self._feed_sig, self.tables_dirty = sig, True
         if self.tables_dirty:  # the binding changed: the rows are dealt again, the tables written
             # (deal_cost: the cost function the rows are DEALT with when it is not the pass's own: the board's
             # scheduler deals with BoardEngine.pass_cost, the measured halves' model)
-            cost = getattr(self, "deal_cost", None) or cfg.decode_cost
+            base_cost = getattr(self, "deal_cost", None) or cfg.decode_cost
+            fed_rows = sum(feed_w.values())
+            cost = (lambda n: base_cost(n + fed_rows)) if fed_rows else base_cost
+            rows_left = cfg.rows - fed_rows
             if cfg.block_rule in ("rate", "rate_whole"):
-                dealt = pol.deal_rows_rate(len(users), cfg.rows, self.verify, self._ge, cost, self._rot, cfg.block_rule == "rate_whole")
+                dealt = pol.deal_rows_rate(len(users), rows_left, self.verify, self._ge, cost, self._rot, cfg.block_rule == "rate_whole")
             else:
                 dealt = pol.deal_rows(
-                    len(users), cfg.rows, self.verify, self._ge, cost, 0.0 if cfg.draft_always else cfg.draft_pass_s, self._rot,
+                    len(users), rows_left, self.verify, self._ge, cost, 0.0 if cfg.draft_always else cfg.draft_pass_s, self._rot,
                     pol.block_weights(cfg.block_rule, [u.req.osl for u in users], [u.out for u in users], cfg.block_young),
                     cfg.block_rule == "short_floor",
                 )
@@ -320,8 +336,8 @@ class BlockSim(PolicySim):
         width = {}
         for u in users:  # cut to the drafts there are (none in a request's first pass) and to the tokens left
             width[id(u)] = max(1, min(u.dealt, 1 + getattr(u, "drafts", 0), int(u.req.osl - u.out)))
-        live = sum(width.values())
-        self.joint[(len(users), live)] = self.joint.get((len(users), live), 0) + 1
+        live = sum(width.values()) + sum(feed_w.values())
+        self.joint[(len(users_all), live)] = self.joint.get((len(users_all), live), 0) + 1
         tail = (cfg.draft_always and self.verify > 1) or any(u.dealt > 1 for u in users)
         dt += cfg.decode_cost(live) + (cfg.draft_pass_s if tail else 0.0)  # the drafter
         dt += cfg.step_pass_s if any(u.dealt > 2 for u in users) else 0.0  # (a block wants more than one draft)
@@ -337,6 +353,19 @@ class BlockSim(PolicySim):
             self.busy = False
             self.t_decode += min(self.now, self.T) - t0
             finished, emitted = [], 0.0
+            for run in feeders:  # (forced prompt tokens: no output until the last of them has run)
+                run.row_passes += 1
+                run.feed_left -= feed_w[id(run)]
+                self.feed_passes += 1
+                if run.feed_left <= 0:  # the last prompt token's pass: its token is the request's first
+                    run.out += 1
+                    run.drafts = 0
+                    emitted += 1
+                    run.first = self.now
+                    run.max_gap = 0.0
+                    run.last_t = self.now
+                    if run.out >= run.req.osl:
+                        finished.append(run)
             for run in users:
                 w = width[id(run)]
                 run.row_passes += 1
