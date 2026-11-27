@@ -357,10 +357,7 @@ void MetalEnvImpl::enable_fabric_for_dispatch() {
     this->fabric_reliability_mode_ = tt_fabric::FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE;
     this->num_fabric_active_routing_planes_ = 1;
     // Fabric for dispatch is plain FABRIC_1D, whatever an earlier fabric was set up with.
-    this->fabric_tensix_config_ = tt_fabric::FabricTensixConfig::DISABLED;
-    this->fabric_udm_mode_ = tt_fabric::FabricUDMMode::DISABLED;
-    this->fabric_manager_ = tt_fabric::FabricManagerMode::DEFAULT;
-    this->fabric_router_config_ = tt_fabric::FabricRouterConfig{};
+    this->reset_fabric_settings();
 
     {
         std::lock_guard<std::mutex> lock(control_plane_mutex_);
@@ -391,8 +388,7 @@ bool MetalEnvImpl::set_fabric_config(
     // Reject transitions that would reinitialize the control plane while devices are still open.
     // Callers must close the mesh device first. Going TO DISABLED is allowed
     if (fabric_config != tt_fabric::FabricConfig::DISABLED) {
-        const bool devices_still_open = MetalContext::instance_exists() && MetalContext::instance().device_manager() &&
-                                        !MetalContext::instance().device_manager()->get_all_active_devices().empty();
+        const bool devices_still_open = MetalContext::devices_open_in(*this);
         TT_FATAL(
             !devices_still_open,
             "SetFabricConfig({}) is not allowed while devices are still open: it would reinitialize the control "
@@ -451,14 +447,11 @@ bool MetalEnvImpl::set_fabric_config(
 
         std::move(rollback).cancel();
         // The settings that belong to a fabric config go with it: a later fabric must not inherit the manager mode,
-        // tensix config, UDM mode or router config of an earlier one. While devices of this environment are still
-        // open their fabric teardown reads them, so then they stay until a DISABLED call with none open (a fixture's
-        // after its close); enable_fabric_for_dispatch() sets its own.
+        // tensix config, UDM mode or router config of an earlier one. While devices of this environment are open their
+        // fabric teardown still reads them, so then they stay: the close resets them once that teardown has run
+        // (disable_fabric_after_teardown). DISABLED while devices are open, then close: reset at the close.
         if (!MetalContext::devices_open_in(*this)) {
-            this->fabric_tensix_config_ = tt_fabric::FabricTensixConfig::DISABLED;
-            this->fabric_udm_mode_ = tt_fabric::FabricUDMMode::DISABLED;
-            this->fabric_manager_ = tt_fabric::FabricManagerMode::DEFAULT;
-            this->fabric_router_config_ = tt_fabric::FabricRouterConfig{};
+            this->reset_fabric_settings();
         }
         this->teardown_fabric_config();
         return false;
@@ -527,10 +520,21 @@ bool MetalEnvImpl::set_fabric_config(
     return true;
 }
 
+void MetalEnvImpl::reset_fabric_settings() {
+    this->fabric_tensix_config_ = tt_fabric::FabricTensixConfig::DISABLED;
+    this->fabric_udm_mode_ = tt_fabric::FabricUDMMode::DISABLED;
+    this->fabric_manager_ = tt_fabric::FabricManagerMode::DEFAULT;
+    this->fabric_router_config_ = tt_fabric::FabricRouterConfig{};
+}
+
+void MetalEnvImpl::disable_fabric_after_teardown() {
+    this->set_fabric_config(tt_fabric::FabricConfig::DISABLED);
+    this->reset_fabric_settings();
+}
+
 void MetalEnvImpl::teardown_fabric_config() {
     // defer clear_fabric_context to fabric firmware teardown if devices are still open
-    const bool devices_still_open = MetalContext::instance_exists() && MetalContext::instance().device_manager() &&
-                                    !MetalContext::instance().device_manager()->get_all_active_devices().empty();
+    const bool devices_still_open = MetalContext::devices_open_in(*this);
 
     this->fabric_config_ = tt_fabric::FabricConfig::DISABLED;
     this->get_cluster().configure_ethernet_cores_for_fabric_routers(this->fabric_config_);
