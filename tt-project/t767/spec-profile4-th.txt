@@ -1,0 +1,7 @@
+ID=t767-th
+TASK=t767
+CONFIG=t767-th
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t767
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t767/run767.sh prof 9600:73419 sparse-hifi:rand0.1,sparse-hifi:rand0.2 p9600h

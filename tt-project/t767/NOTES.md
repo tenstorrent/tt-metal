@@ -151,9 +151,100 @@ the runner README; run767.sh now checks /home at most 85% used, 150 GB free and 
   `worktrees/t764/models/tt_dit/tests/models/minimax_h3/test_sol_prepass_minimax_h3.py::torch_reference`.
 - Input from the mask stats above: 84-93% of pieces used per head, so whole-piece skips are rare in raster order.
 
-## Next step
-1. When `t767/profile3.done` exists: reduce each `out_prof_p*` folder, name the floor's cause, implement in order of
-   measured cost, one snapshot per kernel edit, A/B on Sol s5l24, rand0.1/0.2/0.3 at 9600:73419 and 6144:48219, LoFi
-   and HiFi; no-sink masks once #772 has them. Then nightly sparse tests on device (`run767.sh <snap> pytest ...`).
-2. Deliver: commit on the branch, `ttp checks`, slop, ponytail review, `ttp push --own --detach`, draft PR to main via
-   `ttp gh-queue` (build command `./build_metal.sh --enable-ccache`), ltx-rt landing follow-up spec. #768: go/no-go.
+## Step 2 profile 4 result: 10 s point (9600 rows, logical_n 73419, 2 passes), job 702, done 22:25 PST
+Out: `/home/smarton/fasth3/data/t767/out_prof_p9600` (cases 0 kept:diag, 1 rand0.2, 2 rand0.1, 3 sol:s5l24). Prof mode
+runs 3-6% above normal mode. Mean / max ms per core:
+
+| | kept diag | rand0.2 | rand0.1 | sol s5l24 |
+|---|---|---|---|---|
+| op ms (prof mode) | 7.251 | 10.971 | 8.653 | 11.988 |
+| compute kernel | 6.346/7.168 | 9.416/10.664 | 7.707/8.449 | 10.102/11.742 |
+| plan wait | 1.899 | 0.384 | 1.017 | 0.396 |
+| pop_kv | 3.232 | 0.059 | 0.058 | 0.246/2.035 |
+| run_step (steps) | 0.064 (4) | 7.231/8.160 (369) | 5.148/5.560 (357) | 7.203/9.108 (363) |
+| K/Q wait (inside run_step) | 0.029 | 0.338/0.739 | 0.590/1.162 | 0.966/3.016 |
+| S1 QK^T | | 2.075 | 1.332 | 1.803 |
+| S2 row max + rescale test | | 1.181 | 0.855 | 0.972 |
+| S5+S6 | | 2.905 | 1.803 | 2.787 |
+| S6b+end | | 0.494 | 0.370 | 0.476 |
+| pooled | 0 | 0.634 | 0.634 | 0.628 |
+| member tables | 0.625 | 0.796 | 0.751 | 0.769 |
+| pass 1 start -> end (max) | 0.478 -> 4.032 | 0.514 -> 4.824 (6.119) | 0.478 -> 4.285 | 1.194 -> 5.546 (7.696) |
+| reader: balance pre-pass | 0.398 | 0.434 | 0.398 | 1.114/1.226 |
+| reader: plan build | 0.507 | 0.509 | 0.510 | 0.504 |
+| reader: stream total | 4.017 | 7.541 | 5.416 | 7.643 |
+| reader: consumer wait | 3.121 | 5.344 | 3.794 | 5.568 |
+| reader: DRAM fetch / multicast (mean of all cores) | 0.369 / 0.158 | 0.375 / 0.176 | 0.378 / 0.184 | 0.374 / 0.168 |
+
+HiFi profile at 10 s: not taken (job 705 killed by me at 84.6 s for update 8, see below).
+
+### Cost model (fits rand0.2 at 10 s, the 6 s single-step profile and the dense call)
+compute time = 0.53 us x kept block pairs + 1.26 us x member-steps (a resident unit with a kept block in the step)
++ 2.4 us x steps + 2.3 us x step_pieces call (member tables), plus per call: pooled 0.63 ms, plan wait 0.4,
+pre-pass 0.4 (static split kept) or 1.1-1.2 (planned), start-up 0.3. Dense LoFi = 12.1 ms pairs + 7.2 ms member-steps.
+At d 0.2 random with pair steps (8 K blocks per step) a member-step carries 1.85 kept pairs against dense 4, so a
+kept pair costs 1.45 us against dense 0.85. This is why cost does not follow density.
+
+rand0.2 at 10 s (op 10.97): kept math 2.64 (25%), member-step overhead 3.4 (33%), step syncs 0.9 (9%), member
+tables 0.8 (8%), pooled 0.63 (6%), pre-pass + plan wait 0.8 (8%), start-up 0.3 (3%), two-head cores' extra 1.25 (12%).
+Unused-piece traffic is already skipped (a piece is pushed only if a member of the head's chain keeps a block of it).
+The floor (kept diag 7.27): pass 1 is gated by the ring gather to about 4.0 ms, pass 2 is the producer alone, 2.3 ms
+(7.7 us per piece: DRAM fetch 4.9 + multicast 2.2-3.9, serial).
+
+### Sol s5l24 (`maskstat767.py`, `perdev767.py`, `dev1767.py`, `tl767.py`)
+- Mask [8 shards, 14 heads, 150 Q blocks, 1200 K blocks], density 0.208; row density p50 0.202, p95 0.268, max 0.956.
+  Sink rows = first 14 Q blocks of shard 0 per head: 1.17% of rows, 5.4% of kept blocks. Columns kept > 0.99: 2.1% of
+  columns, 10% of kept blocks; columns > 0.5: 9.1% of columns, 32.7% of kept blocks.
+- All 32 devices end at about the same time (kernel max 10.71-11.74; the 11.74 is on devices 1/5/9/13, not a sink
+  device). So the sink rows do not gate the op; no-sink masks mainly lower density by about 5%.
+- Devices 17/21/25/29 keep the static split (pre-pass 0.43) and wait more (K/Q wait 1.69, pop_kv 0.48).
+- One-head cores of a head group end together; work 5.6-7.4 ms, waits (K/Q + pop_kv) 1.2-3.4 ms each. Two-head cores
+  never wait and end pass 1 before their groups (4.43-5.04 against 5.6).
+- Refuted: sink rows gate the op; two-head cores gate pass 1; member tables as the main term; "stream is dense".
+
+### Stream model (`sim767.py <mask npz|rand:d> <shard> [two=0] [p=us] [B=pages] [order=alt]`, CPU only, 23:05 PST)
+One head group, one pass: producer p us per pushed piece with B pages of credit against its cores' step times from
+the cost model, planner replicated (static check, heaviest-first deal, even pass split in table order).
+One-head cores only (`two=0`; the model overcharges two-head cores about 3x against the measurement, so leave them out):
+
+| mask | pass ms | busiest core's work | mean work | p 5 us | B 8 pages | every-other-unit pass split |
+|---|---|---|---|---|---|---|
+| sol s5l24 shard 1 | 3.42 | 3.02 | 2.94 | 3.27 | 3.17 | 3.39 |
+| rand0.2 | 3.61 | 3.48 | 3.42 | 3.56 | | |
+
+So the bursty-producer reading explains only about 0.4 ms per pass on Sol; a pipelined producer is worth about
+0.3 ms per call (2.5%), an 8-page buffer about 0.5 ms (4%, and it costs L1). Measured Sol passes take 4.4-5.0 ms,
+so about 1 ms per pass of wait is still unexplained by the model (candidates: the static-split slack of 20% on 4
+devices, two-head cores, the gather gate in pass 1).
+
+### Levers, with size (10 s, LoFi; none implemented)
+| lever | size | status |
+|---|---|---|
+| k_chunk 512 (caller knob, not bitwise) | -10% rand0.2, -4% Sol, -4% rand0.1 | measured; k_chunk 384: -7% / -3% |
+| pair steps on two-head cores | <= 10% random, <= 4% Sol | bounded by the k_chunk 512 run |
+| head-aligned static split; two-head extra steps in the plan | none | measured, dropped |
+| one pass at 10 s | does not fit L1 | ruled out |
+| cheaper balance pre-pass for planned masks (fewer improve rounds; assignment does not change the output) | <= 0.7 ms Sol (6%) | not tried |
+| member tables built during the PACK_DONE wait; plan built earlier | <= 0.8 ms (7%); 0.4 ms (3%) | not tried |
+| pipelined producer (DRAM read of piece k+1 during the multicast of k; reader 896-949) | 0.3 ms model (2.5%) | not tried |
+| 8-page K/V buffer | 0.5 ms model (4%), costs L1 | not tried |
+| wider steps (16 K blocks per step) | -16% model at rand0.2 if L1 were free; 8 pages cost about 4 slots = a third pass at 10 s | needs a host + kernel redesign |
+
+Conclusion: no single identical-output change gives the 25% minimum at d 0.2 on the 10 s shape. The small levers
+add up to about 10-20%. The two large terms (member-step overhead 33%, kept math 25%) belong to the step structure:
+reaching 0.30 of dense at d 0.2 needs more kept pairs per member-step (wider steps, or K blocks compacted per unit),
+which is limited by L1 at 10 s (12-13 resident slots of 69.6 KB + 4 K/V pages of 69.6 KB).
+
+## Update 8 (22:41 PST): blx04 goes to task #780 (user msg #1014)
+Stopped my chain `chain767g` and killed my job 705 (the HiFi 10 s profile). No job of mine is on blx04.
+`ttp lock --probe blx04` exits 75 at 23:10 PST. No device step until it passes.
+
+## Next step (after `ttp lock --probe blx04` passes)
+Branch is at base ce7d111b5cdd with no code commit. One kernel-only snapshot per lever (`snap767.sh`), A/B on
+`sparse:sol:s5l24,sparse:rand0.2,sparse:rand0.1` at `9600:73419` through `chain767.sh`, in this order:
+1. balance pre-pass: `improve` rounds 8 -> 2 (and 0) in `sparse_ring_balance_plan.hpp` (device side only);
+2. member tables built before the end-of-step PACK_DONE wait (`sparse_ring_streaming.hpp` 1330-1412);
+3. producer: issue the DRAM read of the next piece before the credit wait and multicast (reader 896-949).
+Keep what pays, then the 6 s point, HiFi, nightly sparse tests, and a draft PR to main only if the sum is at
+least 25% at d 0.2 on the 10 s shape; otherwise hand back the numbers. No-sink masks once #772 has them.
+The wider-step redesign is a separate plan item, not part of this A/B.
