@@ -7,13 +7,11 @@
 
 #include <algorithm>
 #include <any>
-#include <cstdlib>
 #include <string>
 #include <string_view>
 #include <nlohmann/json.hpp>
 #include <tt_stl/assert.hpp>
 
-#include <tt-metalium/experimental/dry_run.hpp>
 #include <tt-metalium/workload/program.hpp>
 #include "impl/context/metal_context.hpp"
 #include "impl/dispatch/dry_run_device.hpp"
@@ -156,12 +154,6 @@ void GraphTracker::track_program(Program* program, const IDevice* device) {
     // assigned yet either, matching how a capture reports this program's circular buffers.
     if (hook_program(program)) {
         track_program_l1(*this, program->impl(), device);
-        // Experiment (TT_METAL_DRY_NO_DISPATCH=1): inside a precompile dry pass the kernel builds of a hooked program
-        // are queued here. This is the one place that sees every program a NO_DISPATCH capture does not launch.
-        static const bool queue_builds = std::getenv("TT_METAL_DRY_NO_DISPATCH") != nullptr;
-        if (queue_builds && experimental::dry_run::in_pass()) {
-            program->impl().queue_builds(const_cast<IDevice*>(device));
-        }
     }
 }
 

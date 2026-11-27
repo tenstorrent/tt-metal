@@ -5,7 +5,6 @@
 #pragma once
 
 #include <concepts>
-#include <cstdlib>
 #include <exception>
 #include <memory>
 #include <optional>
@@ -73,14 +72,6 @@ inline bool graph_capture_blocks_dispatch() {
         }
     }
     return false;
-}
-
-// Experiment (TT_METAL_DRY_NO_DISPATCH_ALLOC=1): in a precompile dry pass a blocking capture allocates buffers for
-// real, so its workloads are kept in the program cache as a real run keeps them. A cached workload keeps the tensors
-// it owns, and with them the addresses that later buffers get and that programs compile in.
-inline bool capture_skips_program_cache() {
-    static const bool allocates = std::getenv("TT_METAL_DRY_NO_DISPATCH_ALLOC") != nullptr;
-    return graph_capture_blocks_dispatch() && !(allocates && tt::tt_metal::experimental::dry_run::in_pass());
 }
 
 template <typename device_operation_t>
@@ -413,7 +404,7 @@ void use_cached_mesh_workload(
         using cached_mesh_workload_t = typename WorkloadFactory::cached_mesh_workload_t;
         auto& cached_mesh_workload = cached_program_factory.cached_program.template get<cached_mesh_workload_t>();
 
-        if (!capture_skips_program_cache()) {
+        if (!graph_capture_blocks_dispatch()) {
             if constexpr (requires { &WorkloadFactory::apply_descriptor; }) {
                 WorkloadFactory::apply_descriptor(
                     cached_mesh_workload, operation_attributes, tensor_args, tensor_return_value);

@@ -16,7 +16,6 @@ kernel that was not found is built by the test that needs it, as without this pl
 """
 
 import gc
-import inspect
 import os
 import random
 import signal
@@ -30,12 +29,6 @@ _MODE = os.environ.get("PRECOMPILE", "auto")
 _BODY_SECONDS = float(os.environ.get("PRECOMPILE_BODY_SECONDS", "60"))
 _STATE = {"dry": False, "bodies": 0, "ended_early": 0, "timed_out": 0, "body_seconds": 0.0, "left_changed": []}
 _STATE.update(in_body=False, read_back=False, ended_by={})
-# Experiment, PRECOMPILE_NO_DISPATCH=1 (off by default): a dry body runs inside a graph capture in NO_DISPATCH mode, in
-# place of ttnn.device.BeginDryRun, and the devices of the dry pass are opened for real. Metal queues the kernel builds
-# of the programs such a capture does not launch. A test that starts a graph capture itself gets no dry body.
-# PRECOMPILE_NO_DISPATCH_ALLOC=1 also leaves buffer allocation on, so buffers get the addresses of a real run, not 0.
-_NO_DISPATCH = os.environ.get("PRECOMPILE_NO_DISPATCH") == "1"
-_STATE.update(no_body={}, capture_seconds=0.0, capture_nodes=0)
 
 
 # Calls that reach the device outside the command queue, or wait for an answer no blocked op will send: a dry body ends
@@ -167,59 +160,6 @@ def _mark_read_backs(ttnn):
     return undo
 
 
-def _stop_in_body(real, rule):
-    def stop(*args, **kwargs):
-        if _STATE["in_body"]:
-            raise _BodyStop(rule)
-        return real(*args, **kwargs)
-
-    return stop
-
-
-def _starts_graph_capture(function, seen, depth=3):
-    """Whether the source of a function, or of a test-tree function it names, mentions starting a graph capture."""
-    function = inspect.unwrap(function)
-    code = getattr(function, "__code__", None)
-    if code is None or code in seen or "/site-packages/" in code.co_filename or "/ttnn/ttnn/" in code.co_filename:
-        return False
-    seen.add(code)
-    try:
-        source = inspect.getsource(function)
-    except (OSError, TypeError):
-        return False
-    if "graph_capture" in source or "graph.capture" in source:
-        return True
-    names = getattr(function, "__globals__", {})
-    named = (names.get(name) for name in code.co_names)
-    return depth > 0 and any(_starts_graph_capture(f, seen, depth - 1) for f in named if inspect.isfunction(f))
-
-
-def _has_own_graph_capture(item, known={}):
-    """Whether a test, a helper it names or one of its fixtures starts a graph capture (found in their source)."""
-    fixtures = getattr(getattr(item, "_fixtureinfo", None), "name2fixturedefs", {})
-    functions = [getattr(item, "function", None)] + [defs[-1].func for defs in fixtures.values() if defs]
-    for function in functions:
-        if function not in known:
-            known[function] = function is not None and _starts_graph_capture(function, set())
-    return any(known[function] for function in functions)
-
-
-def _begin_dry_run(ttnn):
-    if not _NO_DISPATCH:
-        return ttnn._ttnn.device.BeginDryRun()
-    # Started below ttnn.graph's Python wrapper, so the capture records no Python arguments.
-    ttnn._ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NO_DISPATCH)
-
-
-def _end_dry_run(ttnn):
-    if not _NO_DISPATCH:
-        return ttnn._ttnn.device.EndDryRun()
-    start = time.monotonic()
-    while ttnn.graph.is_graph_capture_active():  # a capture the body left open ends first
-        _STATE["capture_nodes"] += len(ttnn.graph.end_graph_capture())
-    _STATE["capture_seconds"] += time.monotonic() - start
-
-
 def _unfilled(empty):
     def stand_in(*args, generator=None, **kwargs):
         return empty(*args, **kwargs)
@@ -256,16 +196,6 @@ def _stand_ins():
         for name in names.split():
             if hasattr(module, name):
                 stand_ins[id(getattr(module, name))] = _stop_after_read_back(getattr(module, name))
-    if _NO_DISPATCH:
-        begin = importlib.import_module("ttnn.graph").begin_graph_capture
-        stand_ins[id(begin)] = _stop_in_body(begin, "graph capture started in the body")
-        # A NO_DISPATCH capture does not hold back the replay of a trace: on the chip it ends in a device timeout.
-        replay = importlib.import_module("ttnn").execute_trace
-        stand_ins[id(replay)] = _stop_in_body(replay, "trace replayed in the body")
-        # A capture sees a launch only when a device operation makes it. This test op enqueues its program itself.
-        direct = getattr(importlib.import_module("ttnn.experimental"), "test_tensor_prefetcher_pipe_validator", None)
-        if direct is not None:
-            stand_ins[id(direct)] = _stop_in_body(direct, "program launched outside a device operation")
     return stand_ins
 
 
@@ -485,15 +415,11 @@ def pytest_pyfunc_call(pyfuncitem):
     def on_alarm(signum, frame):
         raise _BodyTimeout()
 
-    if _NO_DISPATCH and ttnn.graph.is_graph_capture_active():
-        # A capture a fixture started is the outer one and decides what is dispatched: no dry body inside it.
-        _STATE["no_body"][pyfuncitem.nodeid] = "a fixture's graph capture is active"
-        return True
     _STATE["bodies"] += 1
     settings = _settings(ttnn)
     previous = signal.signal(signal.SIGALRM, on_alarm)
     signal.setitimer(signal.ITIMER_REAL, _BODY_SECONDS)
-    _begin_dry_run(ttnn)
+    ttnn._ttnn.device.BeginDryRun()
     body_start = time.monotonic()
     _STATE["in_body"], ended_by = True, "ran to its end"
     try:
@@ -514,7 +440,7 @@ def pytest_pyfunc_call(pyfuncitem):
         _STATE["body_seconds"] += time.monotonic() - body_start
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, previous)
-        _end_dry_run(ttnn)
+        ttnn._ttnn.device.EndDryRun()
     _put_back(ttnn, settings, pyfuncitem.nodeid)
     # What the body left behind must be gone before its fixtures close the device. Its objects are young; a full
     # collection costs about 70 ms per test with torch and ttnn loaded.
@@ -557,34 +483,21 @@ def pytest_runtestloop(session):
     # Experiment, PRECOMPILE_BUILD=after: no kernel is built during the dry pass; everything it found is built when
     # it ends, and the real pass starts once that is done.
     build_after = os.environ.get("PRECOMPILE_BUILD") == "after"
-    dry_items = items
-    if _NO_DISPATCH:
-        # Metal reads this once: builds are queued for the programs a capture does not launch.
-        os.environ["TT_METAL_DRY_NO_DISPATCH"] = "1"
-        if os.environ.get("PRECOMPILE_NO_DISPATCH_ALLOC") == "1":
-            os.environ["TT_METAL_DRY_NO_DISPATCH_ALLOC"] = "1"
-        dry_items = [item for item in items if not _has_own_graph_capture(item)]
-        own = set(map(id, items)) - set(map(id, dry_items))
-        _STATE["no_body"].update((item.nodeid, "starts a graph capture") for item in items if id(item) in own)
     try:
         ttnn._ttnn.device.SetDryPass(True)
-        # The devices of the dry pass are opened without chip access: host state only, nothing reset or launched. The
-        # capture experiment opens them normally.
-        ttnn._ttnn.device.RequestChipAccess(live=_NO_DISPATCH)
+        # The devices of the dry pass are opened without chip access: host state only, nothing reset or launched.
+        ttnn._ttnn.device.RequestChipAccess(live=False)
         ttnn._ttnn.device.HoldQueuedBuilds(build_after)
-        for i, item in enumerate(dry_items):
+        for i, item in enumerate(items):
             # log=False: no report of a dry body reaches the terminal, JUnit or -x. nextitem=None on the last item
             # tears every fixture down, so the real pass sets everything up again.
-            runtestprotocol(item, nextitem=dry_items[i + 1] if i + 1 < len(dry_items) else None, log=False)
+            runtestprotocol(item, nextitem=items[i + 1] if i + 1 < len(items) else None, log=False)
     finally:
         _STATE["dry"] = False
         gc.collect = real_collect
         dry_seconds = time.monotonic() - start
         ttnn._ttnn.device.HoldQueuedBuilds(False)
         ttnn._ttnn.device.SetDryPass(False)
-        for name in ("TT_METAL_DRY_NO_DISPATCH", "TT_METAL_DRY_NO_DISPATCH_ALLOC"):
-            if _NO_DISPATCH:
-                os.environ.pop(name, None)
         ttnn.set_fabric_config = real_set_fabric_config
         _reset_fabric_manager(ttnn, real_set_fabric_config)
         _restore(replaced)
@@ -610,7 +523,7 @@ def pytest_runtestloop(session):
             print("PRECOMPILE SETTING ... all of them with PRECOMPILE_SHOW_SETTINGS=1", flush=True)
     print("\nPRECOMPILE: memory after the dry pass %d MB, %d MB after giving back what it freed" % _release_memory())
     # Opens that needed the chip (watcher, profiler, dprint, a fabric router launch) were normal opens also in the dry
-    # pass. The capture experiment asks for normal opens, so it has none to report.
+    # pass.
     fallbacks = ttnn._ttnn.device.ChipAccessFallbacks()
     if build_after:
         ttnn._ttnn.device.FinishQueuedBuilds(drop_queued=False)
@@ -629,16 +542,6 @@ def pytest_runtestloop(session):
         f"{' (' + ', '.join(f'{reason} {count}' for reason, count in sorted(fallbacks.items())) + ')' if fallbacks else ''}.",
         flush=True,
     )
-    if _NO_DISPATCH:
-        no_body = _STATE["no_body"]
-        functions = sorted({nodeid.split("[")[0] for nodeid in no_body})
-        print(
-            f"\nPRECOMPILE: dry bodies ran inside NO_DISPATCH graph captures: {_STATE['capture_nodes']} graph nodes, "
-            f"{_STATE['capture_seconds']:.1f} s to end them. No dry body for {len(no_body)} tests in {len(functions)} "
-            f"test functions that start a graph capture themselves.",
-            flush=True,
-        )
-        print("".join(f"PRECOMPILE NO BODY {name}\n" for name in functions), end="", flush=True)
     return None  # pytest's own loop now runs the real pass
 
 

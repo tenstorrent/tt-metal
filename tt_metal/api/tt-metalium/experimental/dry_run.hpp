@@ -108,8 +108,7 @@ size_t blocked_chip_accesses();
  * queues_spec_builds() and, if true, calls queue_spec_builds() in place of constructing: the spec is validated as the
  * constructor would, its kernel builds are queued, and no Program comes out. Internal, for the ttnn op adapter.
  *
- * True in a dry run, on a device without chip access, and - experiment, TT_METAL_DRY_NO_DISPATCH=1 - in a dry pass
- * inside a graph capture that launches no programs.
+ * True in a dry run and on a device without chip access.
  */
 bool queues_spec_builds(const distributed::MeshDevice& mesh_device);
 void queue_spec_builds(

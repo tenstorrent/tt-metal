@@ -5,11 +5,9 @@
 #include <tt-metalium/experimental/dry_run.hpp>
 
 #include <atomic>
-#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
-#include <tt-metalium/graph_tracking.hpp>
 #include <tt-metalium/mesh_device.hpp>
 #include <tt-metalium/program.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
@@ -75,10 +73,7 @@ size_t blocked_chip_accesses() {
 
 bool in_pass() { return pass.load(std::memory_order_acquire); }
 
-bool queues_spec_builds(const distributed::MeshDevice& mesh_device) {
-    static const bool in_captures = std::getenv("TT_METAL_DRY_NO_DISPATCH") != nullptr;
-    return active(&mesh_device) || (in_captures && in_pass() && GraphTracker::instance().hook_program(nullptr));
-}
+bool queues_spec_builds(const distributed::MeshDevice& mesh_device) { return active(&mesh_device); }
 
 void queue_spec_builds(
     distributed::MeshDevice& mesh_device, const distributed::MeshCoordinateRange& devices, const ProgramSpec& spec) {
