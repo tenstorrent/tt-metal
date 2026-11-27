@@ -9,6 +9,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -22,6 +23,8 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+#include <unistd.h>
 
 #include <tt-umd/pcie/pci_device.hpp>
 
@@ -53,6 +56,7 @@
 #include "impl/device/device_manager.hpp"
 #include "impl/kernels/kernel.hpp"
 #include "impl/program/program_impl.hpp"
+#include "jit_build/build_cache_telemetry.hpp"
 #include "jit_build/build_env_manager.hpp"
 #include "llrt/hal.hpp"
 #include "llrt/rtoptions.hpp"
@@ -78,9 +82,9 @@ const CoreCoord CORE{0, 0};
 
 struct Opened {
     uint64_t build_key = 0;
-    std::vector<std::string> kernels;  // "<name>/<hash>/" of every kernel of the corpus
-    bool has_marker = false;           // the corpus has the marker kernel (not on Quasar)
-    uint32_t marker_read_back = 0;     // only on a device with chip access, and with the marker kernel
+    uint32_t compiled = 0;          // compiler and linker runs between making the corpus and the end of its enqueue
+    bool has_marker = false;        // the corpus has the marker kernel (not on Quasar)
+    uint32_t marker_read_back = 0;  // only on a device with chip access, and with the marker kernel
 };
 
 // Meshes the tests open, closed again by the fixture when a check or a throw ended a test before its own close: a
@@ -128,7 +132,9 @@ ProgramSpec make_one_kernel_spec() {
 // A small corpus: a data-movement kernel with runtime args, one with compile-time args and defines, a compute kernel.
 // On Quasar, whose kernels are other classes that these legacy configs do not make, the corpus is the one-kernel
 // ProgramSpec: there is no marker to read back there.
-distributed::MeshWorkload make_corpus(distributed::MeshDevice& mesh, uint32_t marker_addr, uint32_t marker) {
+// `variant` is a define of one kernel: a value no run has used gives that kernel a hash no run has built.
+distributed::MeshWorkload make_corpus(
+    distributed::MeshDevice& mesh, uint32_t marker_addr, uint32_t marker, const std::string& variant = "1") {
     if (is_quasar(mesh)) {
         return distributed::MeshWorkload(mesh, make_one_kernel_spec());
     }
@@ -147,24 +153,11 @@ distributed::MeshWorkload make_corpus(distributed::MeshDevice& mesh, uint32_t ma
             .processor = DataMovementProcessor::RISCV_0,
             .noc = NOC::RISCV_0_default,
             .compile_args = {7, 11},
-            .defines = {{"CHIP_ACCESS_TEST", "1"}}});
+            .defines = {{"CHIP_ACCESS_TEST", variant}}});
     CreateKernel(program, BLANK_COMPUTE_KERNEL, CORE, ComputeConfig{});
     distributed::MeshWorkload workload;
     workload.add_program(distributed::MeshCoordinateRange(mesh.shape()), std::move(program));
     return workload;
-}
-
-std::vector<std::string> kernel_names(distributed::MeshWorkload& workload, const Hal& hal) {
-    std::vector<std::string> names;
-    for (auto& [range, program] : workload.get_programs()) {
-        for (uint32_t index = 0; index < hal.get_programmable_core_type_count(); index++) {
-            for (const auto& [handle, kernel] : program.impl().get_kernels(index)) {
-                names.push_back(kernel->get_full_kernel_name());
-            }
-        }
-    }
-    std::sort(names.begin(), names.end());
-    return names;
 }
 
 uint32_t scratch_address(IDevice* device) {
@@ -173,7 +166,7 @@ uint32_t scratch_address(IDevice* device) {
 }
 
 // Open device 0 with the access asked for, enqueue the corpus, close.
-Opened open_enqueue_close(ChipAccess access, uint32_t marker) {
+Opened open_enqueue_close(ChipAccess access, uint32_t marker, const std::string& variant = "1") {
     MetalContext::request_default_chip_access(access);
     auto mesh = remember(distributed::MeshDevice::create_unit_mesh(0));
     MetalContext& context = mesh->impl().metal_context();
@@ -191,11 +184,20 @@ Opened open_enqueue_close(ChipAccess access, uint32_t marker) {
         std::vector<uint32_t> zero{0};
         detail::WriteToDeviceL1(device, CORE, addr, zero);
     }
-    auto workload = make_corpus(*mesh, addr, marker);
+    auto& telemetry = BuildCacheTelemetry::inst();
+    const bool telemetry_was_enabled = telemetry.is_enabled();
+    if (!telemetry_was_enabled) {
+        telemetry.enable();
+    }
+    const uint32_t compiled_before = telemetry.get_compile_count();
+    auto workload = make_corpus(*mesh, addr, marker, variant);
     auto& cq = mesh->mesh_command_queue();
     distributed::EnqueueMeshWorkload(cq, workload, /*blocking=*/false);
     distributed::Finish(cq);
-    opened.kernels = kernel_names(workload, context.hal());
+    opened.compiled = telemetry.get_compile_count() - compiled_before;
+    if (!telemetry_was_enabled) {
+        telemetry.disable();
+    }
     if (access == ChipAccess::Live && opened.has_marker) {
         std::vector<uint32_t> words;
         detail::ReadFromDeviceL1(device, CORE, addr, sizeof(uint32_t), words);
@@ -269,15 +271,26 @@ protected:
     }
 };
 
-TEST_F(ChipAccessFixture, BuildKeyAndKernelHashesEqualALiveOpen) {
-    const Opened live = open_enqueue_close(ChipAccess::Live, 0xC0FFEE01);
-    expect_program_ran(live, 0xC0FFEE01);
-    const Opened none = open_enqueue_close(ChipAccess::None, 0xC0FFEE01);
+// What an open without chip access lists for the build stage is what a Live open then needs: the same build key, and
+// after the stage the Live open's enqueue of the same programs compiles nothing. One kernel of the corpus has a
+// hash no run has built before, so the kernel cache on disk cannot stand in for the queue.
+TEST_F(ChipAccessFixture, TheBuildStageBuildsWhatALiveOpenNeeds) {
+    const uint64_t ticks = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::string variant = std::to_string(ticks ^ (static_cast<uint64_t>(::getpid()) << 40));
 
+    const Opened none = open_enqueue_close(ChipAccess::None, 0xC0FFEE01, variant);
+    const auto builds = internal::dry_run::finish_queued_builds(/*drop_queued=*/false);
+    EXPECT_EQ(builds.stage.failed, 0u);
+    if (none.has_marker) {
+        // The legacy corpus is listed, not compiled, by the open without chip access; its new kernel is the stage's.
+        EXPECT_EQ(none.compiled, 0u) << "the enqueue on a device without chip access compiled";
+        EXPECT_GE(builds.stage.built, 1u) << "the stage did not build the kernel no run has built before";
+    }
+
+    const Opened live = open_enqueue_close(ChipAccess::Live, 0xC0FFEE01, variant);
+    expect_program_ran(live, 0xC0FFEE01);
     EXPECT_EQ(none.build_key, live.build_key);
-    ASSERT_EQ(live.kernels.size(), live.has_marker ? 3u : 1u);
-    // The names end in the kernel hash, which takes in the build key, the HAL's addresses and the compile options.
-    EXPECT_EQ(none.kernels, live.kernels);
+    EXPECT_EQ(live.compiled, 0u) << "the Live open compiled a kernel the open without chip access did not list";
 }
 
 TEST_F(ChipAccessFixture, NoClusterIoIsAttemptedAndADirectAttemptThrows) {
