@@ -84,3 +84,4 @@ do not edit by hand. Times are America/Los_Angeles. Every job is one whole node,
 | 240684 | bh-glx-120-a07u08 | bh_wan_machines | device | never started | - | PENDING exit=0:0 | t769 batched A/B, 10 s ex1: base, balanced, LoFi arms in one job |
 | 240694 | bh-glx-120-a09u02 | bh_wan_machines | device | 11-27 04:33:42 PST | - | RUNNING exit=0:0 | t800 stage job: the first job of ours on bh-glx-120-a09u02 (batched dense 6 s, seed 0 x 2), to clear it as a FastH3 node |
 | 240695 | bh-glx-120-a07u02 | bh_wan_machines | device | never started | - | PENDING exit=0:0 | t769 batched A/B, 6 s ex1 then 10 s ex2: base, balanced, LoFi arms in one job |
+| 240708 | bh-glx-120-a07u08 | bh_wan_machines | device | never started | - | PENDING exit=0:0 | t800 batched job on a07u08: dense 6 s, seeds 0-2 x 2 reps in one model load, weights and kernel cache reused (o124 receipt) |
