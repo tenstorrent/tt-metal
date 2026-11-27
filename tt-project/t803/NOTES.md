@@ -190,7 +190,8 @@ scales; the 3D one wins at the scales it was trained on (2x, 2.25x, 2.5x, 4x).
 - Ops needed on TT: 3D conv at 512 channels, GroupNorm, SiLU, depthwise temporal conv, a x2 resize, one Linear: the
   same family as our VAE decoder blocks. Nothing new in kind (assumption: grouped temporal conv needs a check).
 - First cost guess (my arithmetic, not measured): 48 convs of 512x512x27 weights; 12 blocks over 37x24x42 cells and
-  12 over 37x48x84 give about 32 trillion multiply-adds for a 5 s clip, roughly double for 10 s. NVIDIA reports the
+  12 over 37x48x84 give about 32 trillion multiply-adds at NVIDIA's shape (37 latent frames); it grows in step with
+  the frame count. NVIDIA reports the
   upscaler plus adapter at 2.8% (RTX 5090) to 3.8% (Spark) of its pipeline time. On the host CPU in torch it would
   take tens of seconds: fine for a quality test, not for serving. Serving needs a TT port.
 - 0.4-0.6 MP at 16:9 on our grid (16x per side): 864x480 = 54x30 cells, 960x544 = 60x34, 1056x608 = 66x38, against
