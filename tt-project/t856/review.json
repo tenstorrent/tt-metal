@@ -1,0 +1,36 @@
+{
+ "summary": "Review verdict: PASS (my own review and the ponytail lane). #848's head 3f6678aa7edf is ltx-rt aedc35557784 plus #835's seven commits unchanged and two fix commits that hold exactly re-review #836's four items; nothing else changed. Checks: the recorded `ttp checks` pass was reused (six test files: 215 passed, 1 skipped), and 7 of 8 hand-made mutations of the new code make the new tests fail. Landing e2e on the exact head with the switch at its default (off): blx04 broker job @JOB@ passed and wrote the same video and audio bytes as the ltx-rt tip. ttp push: pushed 3f6678aa7edfa52e92c6cf85cb1bfc0150b96b29 to ltx-rt (git ls-remote tip @TIP@); #835 is recorded as superseded by it. Notes, none blocking: (1) ponytail lane: test_lowres_steps_minimax_h3.py:133 assigns `_layout_` and never reads it; (2) no test pins the trilinear upscale mode (changing it to nearest still passes all 13 tests); (3) with the switch on, DenoiseStep events count each stage on its own (i of k, then i of total-k), so a progress display restarts; (4) a malformed MINIMAX_H3_LOWRES_SCALE raises only when the switch is on; (5) the scan delta (magic +9, a 403-line function) is test literals, sqrt(2) and the 1/2 default, and _denoise was long before.",
+ "artifacts": [
+  "/home/smarton/fasth3/tt-metal/tt-project/state/runs/3182/ponytail.json",
+  "/home/smarton/fasth3/tt-metal/tt-project/state/runs/3182/out/mutate.py",
+  "/home/smarton/fasth3/tt-metal/tt-project/state/runs/3182/out/mut-tri.log",
+  "/home/smarton/fasth3/tt-metal/tt-project/t856/e2e.verdict",
+  "/home/smarton/fasth3/data/t856/out/run-head.0.log",
+  "/home/smarton/fasth3/data/t856/out/md5-head.txt",
+  "/home/smarton/fasth3/tt-metal/tt-project/t856"
+ ],
+ "metrics": {
+  "reviewed_head": "3f6678aa7edfa52e92c6cf85cb1bfc0150b96b29",
+  "review_verdict": "PASS",
+  "ponytail_verdict": "pass",
+  "checks": "recorded pass reused (run 3176): 215 passed, 1 skipped",
+  "mutations_caught": "7 of 8",
+  "e2e_bytes_vs_ltx_rt_tip": "same"
+ },
+ "tried": [
+  {
+   "title": "mutation check of the low-res stage (8 mutations)",
+   "outcome": "kept",
+   "result": "7 caught; trilinear to nearest not caught (note)"
+  },
+  {
+   "title": "landing e2e on the exact head, switch off, byte compare with the ltx-rt tip",
+   "outcome": "kept",
+   "result": "passed, same bytes"
+  }
+ ],
+ "context_gaps": [
+  "t794/blx04-submit.sh refuses under TTP_NO_DEVICE=1, so a review task needs its own submit copy for the landing e2e",
+  "ttp push reads the ponytail lane verdict from $TTP_RUN_DIR, which an on_pass_cmd does not have: the push needs one worker wake"
+ ]
+}

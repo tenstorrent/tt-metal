@@ -1,0 +1,1 @@
+{"verdict": "pass", "head": "3f6678aa7edfa52e92c6cf85cb1bfc0150b96b29", "findings": [{"severity": "note", "text": "models/tt_dit/tests/models/minimax_h3/test_lowres_steps_minimax_h3.py:133 — `_layout_` is assigned but never read. Write `_, noise, audio, result = ...` instead."}], "thread": true}
