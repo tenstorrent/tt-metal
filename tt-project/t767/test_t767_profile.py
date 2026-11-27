@@ -76,8 +76,8 @@ def build_mask(name, geo, S, H):
 
 
 def piece_stats(mask, case):
-    """Per core (flat (head, Q block) units split evenly, one device): share of streamed pieces some resident Q block
-    keeps, and kept blocks per used piece. Device 0, TP rank 0."""
+    """Per core (flat (head, Q block) units split evenly, one device): share of streamed pieces (and of K blocks) some
+    resident Q block keeps, kept blocks per used piece; the same shares per head (all its Q blocks). Device 0, TP 0."""
     geo, nb, nb_pad = case.geo, case.geo.nb(), case.geo.nb_pad()
     cols, rws = case.rt.sdpa_compute_grid
     cores, hp = cols * rws, case.heads_per_device
@@ -86,16 +86,20 @@ def piece_stats(mask, case):
     pieces = -(-nb // bpp)
     m = torch.nn.functional.pad(m, (0, pieces * bpp - nb)).view(hp * nb, case.S, pieces, bpp)
     per = -(-hp * nb // cores)
-    used, blocks, members = [], [], []
+    used, blocks, members, block_union = [], [], [], []
     for c in range(0, hp * nb, per):
         kept = m[c : c + per]  # [units on the core, S, pieces, bpp]
         any_piece = kept.sum((0, 3)) > 0
         used.append(float(any_piece.float().mean()))
+        block_union.append(float((kept.sum(0) > 0).sum()) / (case.S * nb))
         blocks.append(float(kept.sum()) / max(1, int(any_piece.sum())))
         members.append(float((kept.sum(3) > 0).sum()) / max(1, int(any_piece.sum())))
     return {
         "q_blocks_per_core": per,
         "pieces_used": round(statistics.mean(used), 4),
+        "blocks_used": round(statistics.mean(block_union), 4),
+        "pieces_used_head": round(float((m.view(hp, nb, case.S, pieces, bpp).sum((1, 4)) > 0).float().mean()), 4),
+        "blocks_used_head": round(float((m.view(hp, nb, case.S, pieces, bpp).sum(1) > 0).sum()) / (hp * case.S * nb), 4),
         "kept_blocks_per_used_piece": round(statistics.mean(blocks), 2),
         "members_per_used_piece": round(statistics.mean(members), 2),
     }
