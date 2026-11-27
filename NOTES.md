@@ -105,3 +105,19 @@ wall = to_step1 (prompt, setup and the dense first step) + the 3 later steps + a
 5. Per-model default-on only for a model that passes; else it stays dense with its numbers. Send the per-model verdict to sulphur:
    `ttp note --reply eca8283075ff3ae2 "<verdict>"`. Then CPU tests, ttp checks, base-commit run of the new test, slop, ponytail
    review, hand-off (no_push: lands on ltx-rt by its own step).
+
+## State at 02:35 PST 11-27 (run 3036)
+- blx04 is shared with users (message id 1064): no hold; our jobs are preemptable and users take the box at once. Jobs 761 (lx)
+  and 765 (hyp) were ended by the broker 2 s after submit ("CANCELLED before it started", users' jobs 762 and 766 took the box);
+  the old chain read that as "no progress" and stopped both lines. Fixed in chainb772.sh (root commit 46e8298cb156): a job killed
+  before its first clip waits 120 s and takes the next try; bl.plan tries 16 (lx) and 12 (hyp).
+- Base H3 done (job 768): nv10 1.44x per sparse step, clip 61.34 -> 45.88 s (1.34x), PSNR 21.7 dB, audio cosine 0.51, seed 0
+  only. Rows and the reconciliation are in tt-project/t772/RESULTS.md. No pass yet.
+- The exabox chain waited on a line task #778 never wrote ("First clip in at"), although its clip rendered (Slurm job 240095).
+  It now also accepts that job's finished row in exabox/JOBS.md. No Slurm job of ours existed before 02:25 PST.
+- Running, detached from run 3036: bl772 (`ttp detach --check .../state/runs/3036/bl772.rc`, rows bl.results) and exa772
+  (`.../exa772.rc`, rows exa.results, log exa.log). Relaunch either unchanged to adopt its jobs.
+- Budget: about $80 of $85 spent. The next wake (eval of all cells, VBench on the 5 seeds, verdict to sulphur, defaults, CPU
+  tests, checks, ponytail review) needs about $30 more: ask for it in the hand-off.
+- Eval runs with the root's python: `/home/smarton/fasth3/tt-metal/python_env/bin/python3 tt-project/t772/eval772.py
+  [--root ...] [--only <cell dir name, e.g. base_f158>] [--stills]`.
