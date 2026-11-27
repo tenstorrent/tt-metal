@@ -137,6 +137,16 @@ R1A_LINE_STARTUP_SHARE = 1
 # it is gated to compute-bound splits: split_cost's K-walk >= NONE_RAW_WALK_MIN_RATIO x every other term.
 NONE_RAW_WALK = True
 NONE_RAW_WALK_MIN_RATIO = 1.25
+# Column clip (Refinement 3): the epilogue-none raw K-walk computes only each block's valid columns (the region's
+# cols_valid, which the reader / writer already clip to), so a block that overhangs its region -- PERF FOCUS 1's 29
+# columns in two 15-wide N-blocks -- skips the padded column instead of computing it (a 1 x tail subblock on a row
+# walk). False: every block computes its nominal width (the pre-Refinement-3 walk).
+CLIP_PADDED_COLUMNS = True
+# K head ramp on the epilogue-none raw walk (Refinement 3): the raw K-walk lays A out with the delivery's row stride
+# (GM_COMPACT_A) whatever the epilogue, so the head ramp's short first deliveries (kernels/..._kschedule.hpp) apply to
+# the epilogue-none raw walk too: compute starts after a fraction of the first K-block instead of a whole one.
+# False: the epilogue-none walk keeps the legacy [block_k.., last] deliveries.
+NONE_RAW_WALK_RAMP = True
 # Operand residency knob (Refinement 8). A per-core walk that is ONE block with ONE K-block that K cannot
 # split (S1, K < SINGLE_WALK_K_BLOCKS * BLOCK_K_FLOOR: short-K shapes, whose output is many times their
 # inputs, so the output write stream binds) reads its whole A and B before compute starts, and the
@@ -735,7 +745,7 @@ def uses_act_stream(geom: Geometry, grid: GridChoice, blk: "Blocking"):
     )
 
 
-def k_head_ramp(blk: "Blocking", mode: int, epilogue: str, split: bool = False):
+def k_head_ramp(blk: "Blocking", mode: int, epilogue: str, split: bool = False, none_raw: bool = False):
     """Perf 2 head ramp (kernels/g1_minimal_matmul_split_kschedule.hpp) -> (ramp, compact_a) for an R1-descriptor walk.
 
     The ramp is the K-walk's delivery schedule wherever it can be expressed. Carve-outs (inexpressible, not
@@ -748,8 +758,10 @@ def k_head_ramp(blk: "Blocking", mode: int, epilogue: str, split: bool = False):
         gone: measured flat to +2.3%). Not under the split lines (`split`, Refinement 16): there the A slot goes out on
         its own RISC and the ramp's short head is what lets the first round land early (R1A_SPLIT_RAMP).
     compact_a: A laid out with the delivery's row stride -- the raw K-walk only (epilogue, 1 x sb_w subblocks).
+    none_raw (Refinement 3, NONE_RAW_WALK_RAMP): an epilogue-none walk that runs on the raw K-walk (none_raw_walk()),
+    so it is a raw walk too.
     """
-    raw_walk = epilogue != "none" and blk.sb_h == 1 and not (blk.weight_resident or blk.act_resident)
+    raw_walk = (epilogue != "none" or none_raw) and blk.sb_h == 1 and not (blk.weight_resident or blk.act_resident)
     if mode == 2 or blk.weight_resident or blk.act_resident or blk.num_k_blocks <= 1:
         return False, False
     if mode == 1 and not raw_walk and not (split and R1A_SPLIT_RAMP):
@@ -757,14 +769,27 @@ def k_head_ramp(blk: "Blocking", mode: int, epilogue: str, split: bool = False):
     return True, raw_walk
 
 
-def _attach_k_head_ramp(readers, compute, blk, mode, epilogue, writer=None):
-    """`writer`: the split lines' A-line writer (it walks the same deliveries), else None."""
-    ramp, compact_a = k_head_ramp(blk, mode, epilogue, split=writer is not None)
+def _attach_k_head_ramp(readers, compute, blk, mode, epilogue, writer=None, none_raw=False):
+    """`writer`: the split lines' A-line writer (it walks the same deliveries), else None. `none_raw`: the
+    epilogue-none walk runs on the raw K-walk and takes the ramp (NONE_RAW_WALK_RAMP)."""
+    ramp, compact_a = k_head_ramp(blk, mode, epilogue, split=writer is not None, none_raw=none_raw)
     if not ramp:
         return
     defs = [("GM_K_RAMP", "1"), ("GM_COMPACT_A", "1" if compact_a else "0")]
     for k in [*readers, compute] + ([writer] if writer is not None else []):
         k.defines = list(k.defines) + defs
+
+
+def none_raw_walk(geom: Geometry, grid: GridChoice, blk: "Blocking"):
+    """NONE_RAW_WALK: the epilogue-none multi-K-block walk runs on the raw K-walk (compute GM_NONE_RAW_WALK): a
+    compute-bound split (K-walk >= NONE_RAW_WALK_MIN_RATIO x every other split_cost term) whose subblock the raw walk
+    expresses (the kernel's kwalk_expressible: no residency, sb_w >= sb_h or sb_w == 1)."""
+    if not (NONE_RAW_WALK and geom.epilogue == "none" and blk.num_k_blocks > 1):
+        return False
+    if blk.weight_resident or blk.act_resident or not (blk.sb_w >= blk.sb_h or blk.sb_w == 1):
+        return False
+    walk, *streams = split_cost_terms(geom, grid, blk)
+    return walk >= NONE_RAW_WALK_MIN_RATIO * max(streams)
 
 
 def r1_b_mcast_split(geom: Geometry, grid: GridChoice):
@@ -1662,7 +1687,8 @@ def create_program_descriptor(a, b, out, compute_config, epilogue="none", row=No
             wrt += xchg_rt
             reader_args[(core.x, core.y)] += xchg_rt[:1]
         writer_rt[core.x][core.y] = wrt
-        compute_rt[core.x][core.y] = [nb_m * nb_n, nb_n] + xchg_rt[:1]
+        # [blocks, N-blocks, the region's valid columns (CLIP_PADDED_COLUMNS), swiglu-exchange role]
+        compute_rt[core.x][core.y] = [nb_m * nb_n, nb_n, cols_valid] + xchg_rt[:1]
 
     # One reader kernel per (a_sends, b_sends) role group: under R1a the line injectors are CT-specialized, so every
     # core hosts exactly one reader. Plain R1 is a single group (0, 0); under R1_B_MCAST one per B group (a rectangle
@@ -1760,10 +1786,14 @@ def create_program_descriptor(a, b, out, compute_config, epilogue="none", row=No
         writer.defines = list(writer.defines) + [("GM_OUT_STRIDE", str(out_stride))]
     if geom.xchg:
         _attach_xchg(descriptor, readers, writer, compute, core_ranges, blk, geom)
-    _attach_k_head_ramp(readers, compute, blk, mode, epilogue, writer if split else None)
-    walk, *streams = split_cost_terms(geom, grid, blk)
-    if NONE_RAW_WALK and epilogue == "none" and walk >= NONE_RAW_WALK_MIN_RATIO * max(streams):
+    raw_none = none_raw_walk(geom, grid, blk)
+    # The injector prefetch walks the legacy deliveries (the reader asserts it): no ramp there.
+    ramp_none = raw_none and NONE_RAW_WALK_RAMP and not r1a_prefetch(geom, grid, blk)
+    _attach_k_head_ramp(readers, compute, blk, mode, epilogue, writer if split else None, none_raw=ramp_none)
+    if raw_none:
         compute.defines = list(compute.defines) + [("GM_NONE_RAW_WALK", "1")]
+        if CLIP_PADDED_COLUMNS:
+            compute.defines = list(compute.defines) + [("GM_CLIP_COLS", "1")]
     if r1a_prefetch(geom, grid, blk):
         defs = [("GM_R1A_AHEAD", str(R1A_INJECTOR_AHEAD)), ("GM_R1A_DEPTH", str(min(blk.depth_act, blk.depth_weight)))]
         for k in readers:

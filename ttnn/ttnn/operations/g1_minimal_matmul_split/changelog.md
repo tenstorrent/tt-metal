@@ -1748,3 +1748,49 @@ None. The B delivery uses `dataflow_kernel_lib` `McastArgs` faces (one-shot fixe
   deep-K helper walk and raw K-walk (multi K-block); fp32 B on R1a / R1b-bank (incl. exchange) / R1e bias+swiglu /
   deep-K raw walk, fp32 A x fp32 B on R1a gelu and M=1 bias, and fp32 B x K=1500 bank bias+gelu. `_plan` / `_run`
   take A / B dtypes (bias in B's dtype). Unit dir: 133 passed, 1 skipped.
+
+## Refinement 3 — Speed up the perf-flagged profile (single-block QKV): balance and block shape
+- Date: 2026-11-27
+- What was done (two knob-level levers on the epilogue-none raw K-walk, the walk PERF FOCUS 1 runs on):
+  - **Measured first.** Phase-0 behaviour 1105.9 µs = R1a over 11 × 10 rect_t, 7 × 29 regions in two 7 × 15 N-blocks
+    (1 × 3, bk 10): 210 computed tiles per core. Ablation: compute + output only 1054.0 µs (≈ 36 cycles per tile-K at
+    HiFi2, FPU-bound), data movement only 863.2, both stubbed 233.5 — the walk binds, DM adds ~52 µs.
+    Forced block shapes (perf/test_perf_qkv_blocks.py): 7 × 29 one block (fp32 accumulator 831 KB → bk 3, 1 × 1)
+    1186.6 µs; 7 × 32 regions at 1 × 4 (2 × 7 × 16, bk 9) 1173.0; one 7 × 32 block bk 2 1194.7. 1 × 3 and 1 × 4 run
+    at the same rate per tile, so the subblock area does not pay; the padded column does. Deeper rings (depth 3, bk 7,
+    injector prefetch) 1114.9 and split lines 1107.8: the DM exposure is not ring depth.
+  - **Column clip** (`CLIP_PADDED_COLUMNS = True`, compute define `GM_CLIP_COLS`): compute now gets the region's
+    `cols_valid` (compute RT arg 2; the swiglu-exchange role moves to 3) and the raw walk computes only each block's
+    valid columns — `kw::matmul_accumulate_interm(..., n_cols)` runs the whole 1 × sb_w subblocks then a 1 × tail
+    subblock (`kw::math_tail`, runtime width; the unpack MOP takes ct_dim at run time and every 1 × w walk is the same
+    reuse-A replay), skipping subblocks wholly past the valid columns (zero-column blocks too); a multi-row subblock
+    walk computes its straddling subblock whole. The CB protocol is unchanged; the unwritten padded columns are the
+    ones the writer already drops. 7 × 29 in 15-wide blocks now computes 203 tiles per core.
+  - **K head ramp on the epilogue-none raw walk** (`NONE_RAW_WALK_RAMP = True`): the raw walk lays A out with the
+    delivery's row stride whatever the epilogue, so `k_head_ramp(..., none_raw=True)` now ramps it too (it was
+    limited to epilogue walks because epilogue none used to run on the helper). Host predicate `none_raw_walk()` is the
+    single source for the raw-walk gate (define + ramp + clip); not with the R1a injector prefetch (legacy deliveries).
+  - Reused: the raw K-walk, the reader / writer's `cols_valid` clip, the Perf-2 head ramp schedule. Added: the tail
+    subblock + n_cols argument, two host knobs, `none_raw_walk()`. No L1 / DRAM-traffic change (ledger note added).
+- Device time (p300c, one fresh-cache profiled run each, same session): PERF FOCUS 1 1105.9 → **1055.9 µs (−4.5 %)**;
+  clip only 1074.8, ramp only 1086.3. New ablation: compute-only 1015.2 µs (= 203/210 of before), DM-only 857.4.
+  Guard set (before → after, µs): QKV img 2048 (R1a) 949.4 → 938.2, prompt 256 (R1b-bank) 289.3 → 286.0, QKV 2304 +
+  GELU 1459.8 → 1423.8, 4096 × 1536 × 5120 (R1a, nkb 6) 367.0 → 368.3, 512 × 5120 × 3072 (R1b-bank) 145.4 → 145.8,
+  QKV 2304 swiglu 1103.3 → 1103.3. Bias / swiglu / R1e walks are compile-time unchanged.
+- Finding (remaining headroom): the walk is FPU-bound at ~35 cycles per tile-K on 203 tiles; the rest of the gap to the
+  858 µs peak is the uniform split's 203 vs 188.5 tiles (Refinement 5) and ~41 µs of exposed line-multicast DM.
+  `split_cost`'s `padded_work` still prices nominal blocks (kept so no other shape's split changes); a clip-aware
+  `padded_work` would let the ranking see the clipped walk. Also observed: exact GELU on the epilogue-none raw walk's
+  streamed copy costs ~370 µs on this shape (1423.8 vs 1055.9) — the packer-thread GELU on 203 tiles per core is
+  the binding stage there.
+- Accuracy achieved: PCC=0.999994, relative RMS=0.0044 on the flagged shape (bf16 × bf16, HiFi2, fp32 DEST) —
+  unchanged (the clip and the ramp are bit-for-bit the same K order per valid tile); 4096 × 1536 × 5120 relRMS 0.0046;
+  GELU 0.0056; clip regime tests at HiFi4 under `helpers.TOLERANCES`.
+- Golden test progress: targeted slice — all 5 LOOSE_CASES + bf16 epilogue-none cartesian + test_regression:
+  59 / 59 passed; bf16 GELU cells 36 / 36 passed. Unit: acceptance + regimes 111 + 12 new, precision baseline 19
+  (1 skipped).
+- Issues encountered: None (no hang; every variant correct first run).
+- Tests added: `test_g1_minimal_matmul_split_regimes.py::test_column_clip` (12 cases: tails of width 1 / 2 / 3, a
+  zero-column block, three N-blocks, a 2 × 2 subblock straddler, plain R1; each with / without the ramp, plain and
+  GELU); `perf/test_perf_qkv_blocks.py` (perf tooling, opt-in `G1_MINIMAL_MATMUL_SPLIT_PERF=1`: knob / forced-shape
+  / ablation variants on the flagged shape and the guard set).

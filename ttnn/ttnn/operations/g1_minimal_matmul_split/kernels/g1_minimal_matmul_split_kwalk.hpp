@@ -141,6 +141,19 @@ ALWI void math_call(uint32_t in0_cb, uint32_t in1_cb) {
         }
     }
 }
+
+// Refinement 3 (column clip): the 1 x w tail subblock of a row walk, w in [1, W] chosen at run time (W = sb_w - 1).
+// Every 1 x w walk is a reuse-A row walk, the same replay / clear pattern as the 1 x sb_w passes around it.
+template <uint32_t W>
+ALWI void math_tail(uint32_t w, uint32_t in0_cb, uint32_t in1_cb) {
+    if constexpr (W > 0) {
+        if (w == W) {
+            math_call<1, W>(in0_cb, in1_cb);
+        } else {
+            math_tail<W - 1>(w, in0_cb, in1_cb);
+        }
+    }
+}
 #endif
 
 struct DefaultIn0 {
@@ -181,6 +194,11 @@ ALWI void copy_tiles(uint32_t partials_cb, uint32_t out_cb, uint32_t src0, uint3
 // for the epilogue). stream_out == true (epilogue none): see the head comment (3.); out_cb receives the
 // block row group by row group (reserve / push per row group) and partials_cb ends empty.
 // Leaves packer L1 accumulation enabled (caller disables it, as with the helper).
+// n_cols (Refinement 3, column clip): the block's valid columns (default: all). Only they are computed: the
+// subblocks wholly past them are skipped and, on a row walk (sb_h == 1), the straddling one runs as a 1 x tail
+// subblock; a multi-row walk computes the straddling subblock whole. The skipped columns of cb_partials / out_cb are
+// left unwritten (garbage) -- the caller's consumers must drop them (the writer writes only a block's valid columns).
+// The CB protocol (waits, pops, reserves, pushes, row-group sizes) is unchanged.
 template <
     uint32_t sb_h,
     uint32_t sb_w,
@@ -199,7 +217,8 @@ ALWI void matmul_accumulate_interm(
     uint32_t partials_cb,
     uint32_t out_cb = 0,
     In0SourceFn in0_source = {},
-    PostKBlockFn post_k_block = {}) {
+    PostKBlockFn post_k_block = {},
+    uint32_t n_cols = in1_num_subblocks * sb_w) {
     constexpr uint32_t block_m = in0_num_subblocks * sb_h;
     constexpr uint32_t block_n = in1_num_subblocks * sb_w;
     constexpr uint32_t block_tiles = block_m * block_n;
@@ -208,6 +227,9 @@ ALWI void matmul_accumulate_interm(
     constexpr uint32_t in1_block_tiles = block_k * block_n;
     constexpr uint32_t copy_batch = sb_h * sb_w;  // the walk's own DEST-half budget
     static_assert(Walk<sb_h, sb_w>::contiguous, "multi-column column walk (sb_h > sb_w > 1): use the helper");
+    // Column clip: full subblocks, then (row walk only) the 1 x n_tail subblock.
+    const uint32_t n_tail = sb_h == 1 ? n_cols % sb_w : 0;
+    const uint32_t n_full = sb_h == 1 ? n_cols / sb_w : (n_cols + sb_w - 1) / sb_w;
 
     reconfig_data_format(in1_cb, in0_cb);  // SrcA = in1, SrcB = in0
     PACK((pack_reconfig_data_format(partials_cb)));
@@ -228,7 +250,7 @@ ALWI void matmul_accumulate_interm(
             PACK((llk_pack_reconfig_l1_acc(1)));
         }
         for (uint32_t m = 0; m < in0_num_subblocks; ++m) {
-            for (uint32_t n = 0; n < in1_num_subblocks; ++n) {
+            for (uint32_t n = 0; n < n_full; ++n) {
                 tile_regs_acquire();
                 MATH((pass_begin<sb_h, sb_w>(in0_cb, in1_cb)));
                 uint32_t in0_index = m * sb_h * a_stride;
@@ -252,6 +274,30 @@ ALWI void matmul_accumulate_interm(
                     }
                 }
                 tile_regs_release();
+            }
+            if constexpr (sb_h == 1 && sb_w > 1) {
+                if (n_tail != 0) {  // the straddling subblock: 1 x n_tail (reuse-A row walk, unpack MOP ct = n_tail)
+                    tile_regs_acquire();
+                    MATH((pass_begin<sb_h, sb_w>(in0_cb, in1_cb)));
+                    uint32_t in0_index = m * a_stride;
+                    uint32_t in1_index = n_full * sb_w;
+                    for (uint32_t k = 0; k < inner; ++k) {
+#ifndef SKIP_COMPUTE
+                        UNPACK((llk_unpack_AB_matmul(a_cb, in1_cb, in0_index, in1_index, n_tail, 1, block_k)));
+                        MATH((math_tail<sb_w - 1>(n_tail, in0_cb, in1_cb)));
+#endif
+                        in0_index++;
+                        in1_index += block_n;
+                    }
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    const uint32_t pushed = (stream_out && last_kb) ? m * rg_tiles : 0;
+                    const uint32_t col_base = m * rg_tiles + n_full * sb_w - pushed;
+                    for (uint32_t c = 0; c < n_tail; ++c) {
+                        pack_tile<true>(c, partials_cb, col_base + c);
+                    }
+                    tile_regs_release();
+                }
             }
             if constexpr (stream_out) {
                 if (last_kb) {

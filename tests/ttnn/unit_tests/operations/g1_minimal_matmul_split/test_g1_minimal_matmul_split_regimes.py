@@ -355,3 +355,43 @@ def test_format_regime(
         a_dtype=a_dtype,
         b_dtype=b_dtype,
     )
+
+
+# ---------------------------------------------------------------------------
+# Refinement 3: the epilogue-none raw K-walk's column clip (CLIP_PADDED_COLUMNS) and K head ramp
+# (NONE_RAW_WALK_RAMP). Forced (grid, block) shapes on a 2 x 2 split (M = 8 tiles, K = 16 tiles in 4 K-blocks) whose
+# N-blocks overhang their region: 1 x tail subblocks of every width, a block with zero valid columns (a ragged edge
+# region), three N-blocks per region, a multi-row subblock (computes its straddling subblock whole), plain R1.
+# (tensor_n_tiles, core_n_tiles, block_n_tiles, sb_h, sb_w, operand_mcast)
+# ---------------------------------------------------------------------------
+CLIP_CASES = [
+    pytest.param(58, 29, 15, 1, 3, True, id="tail2_29in15"),  # the PERF FOCUS shape's 15 + 14 split
+    pytest.param(42, 29, 16, 1, 4, True, id="tail1_zero_cols"),  # 16 + 13 / 13 + 0
+    pytest.param(54, 27, 16, 1, 4, True, id="tail3"),  # 16 + 11
+    pytest.param(58, 29, 12, 1, 4, True, id="three_nblocks"),  # 12 + 12 + 5
+    pytest.param(58, 29, 16, 2, 2, True, id="multirow_subblock"),  # 16 + 13: the 2 x 2 straddler runs whole
+    pytest.param(50, 29, 16, 1, 4, False, id="plain_r1"),  # per-core block counts (16 + 13 / 16 + 5)
+]
+
+
+@pytest.mark.parametrize("ramp", [True, False], ids=["ramp", "no_ramp"])
+@pytest.mark.parametrize("tensor_n, core_n, block_n, sb_h, sb_w, operand_mcast", CLIP_CASES)
+def test_column_clip(device, monkeypatch, tensor_n, core_n, block_n, sb_h, sb_w, operand_mcast, ramp):
+    _grid_ok(device)
+    monkeypatch.setattr(pd, "NONE_RAW_WALK_MIN_RATIO", 0.0)  # the raw walk on this small (stream-bound) shape
+    monkeypatch.setattr(pd, "NONE_RAW_WALK_RAMP", ramp)
+    monkeypatch.setattr(pd, "OPERAND_MCAST", operand_mcast)
+    bk, nkb = 4, 4
+
+    def choose_split(geom, gx, gy, budget):
+        grid = pd.GridChoice(2, 2, 4, core_n, 1, "rect")
+        return grid, pd.Blocking(4, block_n, bk, nkb, bk, sb_h, sb_w, "none")
+
+    monkeypatch.setattr(pd, "choose_split", choose_split)
+    a_shape, b_shape = (1, 8 * TILE, nkb * bk * TILE), (nkb * bk * TILE, tensor_n * TILE)
+    geom, grid, blk = _plan(device, a_shape, b_shape, 1)
+    assert pd.none_raw_walk(geom, grid, blk)
+    assert pd.regime(geom, grid, blk) == ("R1a" if operand_mcast else "R1"), (grid, blk)
+    _run(device, a_shape, b_shape, 1)
+    # gelu rides the raw walk's streamed copy on the same clipped blocks
+    _run(device, a_shape, b_shape, 1, gelu=True)

@@ -90,3 +90,9 @@ Totals per tier (one-block regions): single QKV 184 MB DRAM, double img 176 MB, 
 > boundaries), so the prompt QKV and `time_mod` rows above are what runs, not the flat R1b fallback. Every implemented split is also the
 > cheapest-traffic split among the candidates for its case; split-K (R1c) moves the same operand bytes plus a combine and
 > stays deferred because no model call under-fills the grid.
+
+**Refinement 3 (no L1 change).** The column clip (`CLIP_PADDED_COLUMNS`) and the epilogue-none K head ramp
+(`NONE_RAW_WALK_RAMP`) change no CB size, depth or page format and no DRAM crossing: `cb_partials` /
+`cb_output_tiles` keep the nominal `block_m · block_n` / row-group capacity and the same push / pop counts; a clipped
+block simply leaves its padded columns unwritten (the writer already drops them). The ramp's short deliveries still
+occupy one nominal slot each. The data-movement budget above is unchanged.

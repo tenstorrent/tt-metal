@@ -120,7 +120,7 @@ fails on precision stays failing and is named, not excluded.
 golden suite has 0 supported_fail / 0 xpass_drift / 0 xfail_wrong_mode, and the only xfail_expected cells left are
 the two permanent precision EXCLUSIONS (`SUPPORTED` == `TARGET`).
 
-### [ ] Refinement 3 — Speed up the perf-flagged profile (single-block QKV): balance and block shape
+### [x] Refinement 3 — Speed up the perf-flagged profile (single-block QKV): balance and block shape
 
 **Type**: perf
 
@@ -141,6 +141,19 @@ balance (8 × 28 @ 1 × 4 vs 7 × 29 @ 1 × 1 vs a 7 × 28 block plus a 7 × 1 s
 `LOW_FIDELITY_TOLERANCES[(bfloat16, True)]` gate still holds, the golden suite is green, and there is no
 regression across the config-spanning guard set (one representative per regime R1 / R1a / R1b-bank / R1e ×
 epilogue none / bias / swiglu × DRAM / L1 placement — including the other four LOOSE_CASES).
+**Outcome**: 1105.9 → 1055.9 µs (−4.5 %, one fresh-cache profiled run each, same session), relRMS 0.0044, the LOOSE
+gate holds. Two levers on the epilogue-none raw K-walk: the column clip (`CLIP_PADDED_COLUMNS`: compute walks only a
+block's valid columns, a 1 × tail subblock — 203 tiles per core, not 210; alone −2.8 %) and the K head ramp on that walk
+(`NONE_RAW_WALK_RAMP`; alone −1.8 %). The whole-region / subblock-area alternatives the lamp named lose: forced 7 × 29
+one block at 1 × 1 / bk 3 1186.6 µs (L1 forces bk 3 with the 831 KB fp32 accumulator, and 1 × 1 costs ~10 %), 7 × 32
+region at 1 × 4 (2 × 7 × 16, bk 9) 1173.0, one 7 × 32 block bk 2 1194.7; 1 × 3 and 1 × 4 run at the same ~35 cycles
+per tile-K at HiFi2. Bottleneck now: the K-walk itself (compute-only ablation 1015 µs = 203 tiles × 192 K × 35.2 cycles)
+plus ~41 µs of exposed data movement (DM-only 857 µs; depth-3 rings / split lines measured flat). Next: Refinement 5's
+non-uniform split (188.5 tiles per core) is the remaining compute lever; `split_cost`'s `padded_work` still prices the
+nominal blocks (not changed here to keep every other shape's choice fixed) — making it clip-aware is a cost-model
+follow-on for the tournament rounds. Guard set (µs, before → after): QKV img 2048 949.4 → 938.2, prompt 256 289.3 →
+286.0, QKV 2304 + GELU 1459.8 → 1423.8, 4096 × 1536 × 5120 367.0 → 368.3, 512 × 5120 × 3072 145.4 → 145.8, QKV 2304
+swiglu 1103.3 → 1103.3 (bias / swiglu / R1e / R1b-bank walks are compile-time unchanged).
 
 ### [ ] Refinement 4 — Speed up the second perf-flagged profile (prompt-stream QKV): weight streaming at the DRAM roofline
 

@@ -151,8 +151,17 @@ constexpr bool kwalk_expressible = (sb_w >= sb_h || sb_w == 1) && !act_resident 
 #define GM_NONE_RAW_WALK 0
 #endif
 constexpr bool none_raw_walk = GM_NONE_RAW_WALK != 0 && !has_epilogue && num_k_blocks > 1 && kwalk_expressible;
+// Refinement 3 (host CLIP_PADDED_COLUMNS -> GM_CLIP_COLS): the epilogue-none raw walk computes only each block's valid
+// columns (block_extent of the core's region, as the reader / writer already clip them), so a region whose width the
+// N-block does not divide (PERF FOCUS: 29 columns in 15-wide blocks) no longer computes its padded tail column(s).
+#ifndef GM_CLIP_COLS
+#define GM_CLIP_COLS 0
+#endif
+// The epilogue-none raw K-walk only (the other walks compute nominal blocks).
+constexpr bool clip_cols = GM_CLIP_COLS != 0 && none_raw_walk;
 // A compaction (head ramp) needs the raw walk: compute_kernel_lib::matmul_block strides A rows by block_k.
-static_assert(!gm_ks::compact_a || (has_epilogue && kwalk_expressible), "GM_COMPACT_A needs the raw K-walk");
+static_assert(
+    !gm_ks::compact_a || ((has_epilogue || none_raw_walk) && kwalk_expressible), "GM_COMPACT_A needs the raw K-walk");
 // The unpacker strides an sb_h > 1 subblock's A rows by block_k (llk_unpack_AB_matmul kt_dim): no compaction there
 // (the host's k_head_ramp only compacts 1 x sb_w walks).
 static_assert(!gm_ks::compact_a || sb_h == 1, "GM_COMPACT_A needs 1 x sb_w subblocks");
@@ -355,9 +364,11 @@ ALWI void swx_epilogue(uint32_t role) {
 void kernel_main() {
     const uint32_t num_blocks = get_arg_val<uint32_t>(0);
     // A residency: blocks per M-block (N-blocks, n fastest); A is popped after each group.
-    [[maybe_unused]] const uint32_t nb_n = act_resident ? get_arg_val<uint32_t>(1) : 1;
+    [[maybe_unused]] const uint32_t nb_n = (act_resident || clip_cols) ? get_arg_val<uint32_t>(1) : 1;
+    // The core region's valid columns (column clip; the reader / writer's cols_valid).
+    [[maybe_unused]] const uint32_t cols_valid = clip_cols ? get_arg_val<uint32_t>(2) : 0;
 #ifdef GM_SWX
-    const uint32_t swx_role = get_arg_val<uint32_t>(2);  // 0 gate, 1 up, 2 idle (no columns)
+    const uint32_t swx_role = get_arg_val<uint32_t>(3);  // 0 gate, 1 up, 2 idle (no columns)
 #endif
 
     // matmul maps in0 -> SrcB, in1 -> SrcA: Reverse is mandatory.
@@ -371,6 +382,11 @@ void kernel_main() {
 
     if constexpr (none_raw_walk) {
         for (uint32_t block_idx = 0; block_idx < num_blocks; ++block_idx) {
+            uint32_t n_cols = block_n_tiles;
+            if constexpr (clip_cols) {
+                const uint32_t c0 = (block_idx % nb_n) * block_n_tiles;  // n fastest
+                n_cols = cols_valid <= c0 ? 0 : (cols_valid - c0 < block_n_tiles ? cols_valid - c0 : block_n_tiles);
+            }
             // cmp_matmul includes the streamed identity copy (the last K-block's row groups -> cb_output_tiles)
             MaybeDeviceZoneScope("cmp_matmul");
             kw::matmul_accumulate_interm<
@@ -384,7 +400,7 @@ void kernel_main() {
                 /*stream_out=*/true,
                 kw::DefaultIn0,
                 kw::NoPostKBlock,
-                FinalAct>(cb_act_tiles, cb_weight_tiles, cb_partials, cb_output_tiles);
+                FinalAct>(cb_act_tiles, cb_weight_tiles, cb_partials, cb_output_tiles, {}, {}, n_cols);
         }
     } else if constexpr (!has_epilogue) {
         const auto shape =
