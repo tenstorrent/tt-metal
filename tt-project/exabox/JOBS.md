@@ -96,3 +96,4 @@ do not edit by hand. Times are America/Los_Angeles. Every job is one whole node,
 | 240788 | bh-glx-120-a07u02 | bh_wan_machines | device | never started | - | PENDING exit=0:0 | t769 batched A/B, 6 s ex1 then 10 s ex2: base, balanced, LoFi arms in one job |
 | 240828 | bh-glx-120-a07u08 | bh_wan_machines | device | never started | - | PENDING exit=0:0 | t789 low-res first steps spike: 6 s dense, k=0/1/2 and late hand-offs, then an 896x512 first pass, 5 seeds, 8 and 4 forwards |
 | 240834 | bh-glx-120-a09u08 | bh_wan_machines | device | 11-27 05:13:50 PST | 11-27 05:13:50 PST | FAILED rc=32 | t800 pre-check of bh-glx-120-a09u08, seconds, no device use: free hugepages, memory, load |
+| 240835 | bh-glx-120-a06u08 | bh_wan_machines | device | 11-27 05:14:12 PST | - | RUNNING exit=0:0 | t800 pre-check of bh-glx-120-a06u08, seconds, no device use: free hugepages, memory, load |
