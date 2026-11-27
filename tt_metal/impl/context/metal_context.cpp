@@ -433,7 +433,10 @@ void MetalContext::teardown() {
 }
 
 bool MetalContext::devices_open() const {
-    return device_manager_ && device_manager_->is_initialized() && !device_manager_->get_all_active_devices().empty();
+    // Not asked of DeviceManager::is_initialized(): that is set only when an open has succeeded, and an open that
+    // threw after it activated devices leaves them active. They count: a context that changed its chip access with
+    // such devices in place would hand them to the next open as they are.
+    return device_manager_ && !device_manager_->get_all_active_devices().empty();
 }
 
 const char* MetalContext::reason_to_keep_chip_access(

@@ -90,7 +90,9 @@ namespace tt::tt_metal {
 //     again from there), or at the next initialize() that decides Live. The open that follows initializes the chips
 //     in full, as the first open of a process does.
 //   - Changing the access of a context while devices created from it are open is fatal. So is asking for Live while
-//     devices opened without chip access are open: a dry pass must close its devices before it ends.
+//     devices opened without chip access are open: a dry pass must close its devices before it ends. Devices that
+//     an open activated before it threw count as open, also when no open of the context has succeeded yet: they
+//     were built without chip access and are not handed to an open with it.
 //   - A MetalContext::initialize() without chip access that throws part-way leaves a half-built context. It is
 //     marked, and torn down before it is used again: by the next initialize(), which then starts from nothing, or
 //     when Live is requested. Nothing is torn down while the failed open unwinds.
