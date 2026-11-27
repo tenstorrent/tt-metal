@@ -282,6 +282,12 @@ TAIL_POLICY_TORUS = {"BLACKHOLE": (17, 12)}
 # unpacks per K step). Measured on PERF FOCUS 1 (LoFi, block 6x28): 2x2 477.8 us vs 1x4 463.7 us, so
 # the wide subblock stays the default.
 SUBBLOCK_MIN_UNPACK = False
+# Mixed-width N subblocks (Perf 1 round 1, perf_experiments/ragged_subblock_88core): the raw K-walk covers a block_n
+# that the subblock width does not divide with ceil(block_n / sb_w) 1-row subblocks whose widths differ by at most one
+# (25 / 4 -> 4 4 4 4 3 3 3, kw::NSplit), so choose_subblock also offers (1, w) for a w that does not divide block_n,
+# priced per width (blk_tile_k_cycles). Measured: Qwen gate_up 512x5120x8704 8x10 2x28 157.8 -> 8x11 2x25 144.3 us
+# (compute-only 112.7 -> 101.2 us). Carve-outs (cannot): a bias epilogue (add_bias_bcast_rows' BiasAddShape needs a
+# dividing subblock), operand-resident / R1g / R1e walks (helper walk), and subblocks taller than one row.
 Q_N_MAX = 4  # subblock quantum on core_n_tiles (a 4-tile subblock always exists)
 # Core-assignment knob: a factorization whose per-core output tiles W are within (1 + GRID_W_SLACK)
 # of the best W competes on aggregate DRAM read traffic (R summed over the used cores). R1 has no
@@ -1067,6 +1073,23 @@ def tile_k_cycles(geom: Geometry, sb_h: int, sb_w: int):
     return max(fpu, UNPACK_CYCLES_PER_TILE * (sb_h + sb_w) / (sb_h * sb_w))
 
 
+def ragged_widths(block_n, sb_w):
+    """The 1-row subblock widths of a mixed-width N walk (kw::NSplit): widths differ by at most one."""
+    nsb = _cdiv(block_n, sb_w)
+    if block_n % sb_w == 0:
+        return [sb_w] * nsb
+    lo, hi = divmod(block_n, nsb)
+    return [lo + 1] * hi + [lo] * (nsb - hi)
+
+
+def blk_tile_k_cycles(geom: Geometry, blk: "Blocking"):
+    """tile_k_cycles of the block's walk: a ragged N walk averages its subblock widths."""
+    if blk.block_n_tiles % blk.sb_w == 0:
+        return tile_k_cycles(geom, blk.sb_h, blk.sb_w)
+    ws = ragged_widths(blk.block_n_tiles, blk.sb_w)
+    return sum(w * tile_k_cycles(geom, 1, w) for w in ws) / blk.block_n_tiles
+
+
 def padded_work(grid: GridChoice, blk: "Blocking"):
     """Output tiles a core's walk computes: every core walks the nominal blocks of the grid-uniform region
     (a ragged last block still runs its full block_m x block_n)."""
@@ -1082,7 +1105,7 @@ def split_cost(geom: Geometry, grid: GridChoice, blk: "Blocking"):
 
 def split_cost_terms(geom: Geometry, grid: GridChoice, blk: "Blocking"):
     """(K-walk, DRAM stream, busiest core's reads, busiest core's writes) in cycles."""
-    walk = padded_work(grid, blk) * geom.tensor_k_tiles * tile_k_cycles(geom, blk.sb_h, blk.sb_w)
+    walk = padded_work(grid, blk) * geom.tensor_k_tiles * blk_tile_k_cycles(geom, blk)
     if blk.r1g:
         # R1g: every core's first M-block waits for its column line's injector to read the resident slab (one core's
         # read rate), and nothing else overlaps that start: Qwen3.8 out_proj 4096x1536x5120 measured 169 us on 10 x 11
@@ -1298,7 +1321,7 @@ def _logical_cores(grid: GridChoice, gx: int, y0: int = 0):
 # ---------------------------------------------------------------------------
 
 
-def choose_subblock(block_m, block_n, dest_limit, geom=None):
+def choose_subblock(block_m, block_n, dest_limit, geom=None, ragged=True):
     """Largest sb_h*sb_w <= dest_limit with sb_h | block_m, sb_w | block_n. Ties: SUBBLOCK_MIN_UNPACK
     prefers the smallest operand-unpack count per subblock (sb_h + sb_w per K step), then larger sb_w;
     otherwise larger sb_w. `geom` (the R1 family, SUBBLOCK_UNPACK_AWARE): the cheapest tile_k_cycles first, then
@@ -1314,6 +1337,23 @@ def choose_subblock(block_m, block_n, dest_limit, geom=None):
         for w in _divisors(block_n):
             if h * w <= dest_limit and key(h, w) > key(*best):
                 best = (h, w)
+    # Ragged N (1-row subblocks, width not dividing block_n): only where it is STRICTLY cheaper than the best dividing
+    # subblock (a divisor subblock whose operand unpack binds, e.g. 2 x 25 -> 2 x 1 at 23.5 vs 1 x 4/3 at 17.5); ties
+    # keep the dividing subblock. Not under a bias epilogue (BiasAddShape needs a dividing subblock).
+    ragged_ok = ragged and geom is not None and SUBBLOCK_UNPACK_AWARE and not _has_bias(geom.epilogue)
+    if ragged_ok:
+
+        def rcost(w):
+            ws = ragged_widths(block_n, w)
+            return sum(x * tile_k_cycles(geom, 1, x) for x in ws) / block_n
+
+        div_cost = tile_k_cycles(geom, *best)
+        rbest = None
+        for w in range(2, min(dest_limit, block_n) + 1):
+            if block_n % w and rcost(w) < div_cost and (rbest is None or (-rcost(w), w) > (-rcost(rbest), rbest)):
+                rbest = w
+        if rbest is not None:
+            best = (1, rbest)
     return best
 
 
@@ -1360,9 +1400,10 @@ def _k_split(tk, bk_max):
     return block_k, num_k_blocks, last
 
 
-def _make_blocking(geom, bm, bn, bk_max, depths=None):
+def _make_blocking(geom, bm, bn, bk_max, depths=None, ragged=True):
+    """`ragged` False: a dividing subblock (operand-resident walks: the raw K-walk does not express them)."""
     block_k, nkb, last = _k_split(geom.tensor_k_tiles, min(bk_max, geom.block_k_cap))
-    sb_h, sb_w = choose_subblock(bm, bn, geom.dest_limit, geom)
+    sb_h, sb_w = choose_subblock(bm, bn, geom.dest_limit, geom, ragged=ragged)
     da, dw = depths or (DEPTH_ACT, DEPTH_WEIGHT)
     return Blocking(bm, bn, block_k, nkb, last, sb_h, sb_w, geom.epilogue, depth_act=da, depth_weight=dw)
 
@@ -1378,12 +1419,12 @@ def _resident_split(geom: Geometry, grid: GridChoice):
     if cm * geom.a_tile_bytes <= cn * geom.b_tile_bytes:
         bn = min(cn, _round_up(_cdiv(cn, RESIDENT_SPLIT_BLOCKS), grid.q_n))
         if bn < cn:
-            return replace(_make_blocking(geom, cm, bn, tk), act_resident=True)
+            return replace(_make_blocking(geom, cm, bn, tk, ragged=False), act_resident=True)
     else:
         sb_h, _ = choose_subblock(cm, cn, geom.dest_limit, geom)
         bm = min(cm, _round_up(_cdiv(cm, RESIDENT_SPLIT_BLOCKS), sb_h))
         if bm < cm:
-            return replace(_make_blocking(geom, bm, cn, tk), weight_resident=True)
+            return replace(_make_blocking(geom, bm, cn, tk, ragged=False), weight_resident=True)
     return None
 
 
@@ -1418,7 +1459,7 @@ def _r1g_blocking(geom: Geometry, grid: GridChoice, budget: int):
     if out_bytes / DRAM_BYTES_PER_CYCLE < R1G_MIN_TAIL_RATIO * _r1g_slab_cycles(geom, grid):
         return None
     bm = min(grid.core_m_tiles, R1G_BLOCK_M_TILES)
-    blk = replace(_make_blocking(geom, bm, cn, tk), weight_resident=True, depth_weight=1, r1g=True)
+    blk = replace(_make_blocking(geom, bm, cn, tk, ragged=False), weight_resident=True, depth_weight=1, r1g=True)
     if operand_mode(geom, grid, blk) != 1:
         return None
     fp = _footprint(geom, bm, cn, tk, blk.use_partials, depth_weight=blk.depth_weight, depth_act=blk.depth_act)
@@ -1535,7 +1576,7 @@ def _choose_blocking(geom: Geometry, grid: GridChoice, budget: int, depths=None)
         whole_fits = _footprint(geom, cm, cn, tk, partials=False) <= budget
         sb_h, _ = choose_subblock(cm, cn, geom.dest_limit, geom)
         bm = min(cm, _round_up(_cdiv(cm, RESIDENT_SPLIT_BLOCKS), sb_h))
-        resident = replace(_make_blocking(geom, bm, cn, tk), weight_resident=True)
+        resident = replace(_make_blocking(geom, bm, cn, tk, ragged=False), weight_resident=True)
         # (+ the bias row's tail pages riding the resident B slot, create_program_descriptor's row_tail)
         row_tail_bytes = _cdiv(cn * geom.row_tile_bytes, geom.b_tile_bytes) * geom.b_tile_bytes
         exact = _footprint(geom, bm, cn, tk, partials=resident.use_partials, depth_weight=1) + row_tail_bytes
@@ -1780,7 +1821,7 @@ def _compute_ct(blk, epilogue, out):
         CB_OUTPUT_TILES,
         CB_PARTIALS,
         blk.block_m_tiles // blk.sb_h,  # in0_num_subblocks
-        blk.block_n_tiles // blk.sb_w,  # in1_num_subblocks
+        _cdiv(blk.block_n_tiles, blk.sb_w),  # in1_num_subblocks (ragged N: ceil)
         blk.sb_h,
         blk.sb_w,
         blk.block_k_tiles,
@@ -2088,7 +2129,10 @@ def _build_program(a_segs, b, out, compute_config, epilogue, row, device, geom, 
         _attach_xchg(descriptor, readers, writer, compute, core_ranges, blk, geom)
     _attach_k_head_ramp(readers, compute, blk, mode, epilogue, writer if split else None)
     walk, *streams = split_cost_terms(dg, grid, blk)
-    if NONE_RAW_WALK and epilogue == "none" and walk >= NONE_RAW_WALK_MIN_RATIO * max(streams):
+    ragged = blk.block_n_tiles % blk.sb_w != 0
+    if ragged:
+        compute.defines = list(compute.defines) + [("GM_RAGGED_N", "1")]
+    if NONE_RAW_WALK and epilogue == "none" and (ragged or walk >= NONE_RAW_WALK_MIN_RATIO * max(streams)):
         compute.defines = list(compute.defines) + [("GM_NONE_RAW_WALK", "1")]
     if DEST16_NO_RELOAD and not compute_config.fp32_dest_acc_en and blk.num_k_blocks > 1:
         compute.defines = list(compute.defines) + [("GM_DEST16_NO_RELOAD", "1")]

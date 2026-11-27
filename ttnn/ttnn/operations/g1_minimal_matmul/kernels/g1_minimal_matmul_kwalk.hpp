@@ -162,6 +162,58 @@ ALWI void copy_tiles(uint32_t partials_cb, uint32_t out_cb, uint32_t src0, uint3
     }
 }
 
+// Mixed-width N subblocks (Perf 1 round 1, perf_experiments/ragged_subblock_88core): a block_n that sb_w does not
+// divide is covered by in1_num_subblocks = nsb = ceil(block_n / sb_w) 1-row subblocks whose widths differ by at most
+// one: the first n_first of w_first, the rest of w_rest (25 / 4 -> 4 4 4 4 3 3 3). Every 1-row width keeps reuse_a
+// (ct >= rt), so the unpack MOP, the 15-MVMUL replay and the walk's address modifiers are width-independent: no
+// re-init between widths, only the unpack / math ct_dim. RAW-LLK (extends this file's justified walk): the helper's
+// matmul_block requires block_n == in1_num_subblocks * sb_w. Measured: Qwen gate_up 512x5120x8704 on 8 x 11 at 2 x 25
+// 144.3 us vs 8 x 10 at 2 x 28 157.8 us; compute-only 17.07 vs 16.98 cycles per tile-K (1 x 4 walk).
+template <uint32_t block_n, uint32_t nsb, uint32_t sb_w, bool mixed>
+struct NSplit {
+    static constexpr uint32_t lo = mixed ? block_n / nsb : sb_w;
+    static constexpr uint32_t n_first = mixed ? block_n % nsb : nsb;
+    static constexpr uint32_t w_first = mixed ? lo + 1 : sb_w;
+    static constexpr uint32_t w_rest = lo;
+    static_assert(n_first * w_first + (nsb - n_first) * w_rest == block_n, "mixed-width split must cover block_n");
+    static_assert(w_first >= 1 && w_rest >= 1 && w_first <= sb_w && w_rest <= sb_w);
+    static constexpr uint32_t offset(uint32_t n) {
+        return n < n_first ? n * w_first : n_first * w_first + (n - n_first) * w_rest;
+    }
+};
+
+// One subblock pass: sb_h x W output tiles over `inner` K steps, packed (L1 acc) at row-group base rg_base + col0.
+template <uint32_t sb_h, uint32_t W, uint32_t block_n, uint32_t block_k>
+ALWI void subblock_pass(
+    uint32_t a_cb,
+    uint32_t in1_cb,
+    uint32_t partials_cb,
+    uint32_t inner,
+    uint32_t in0_index,
+    uint32_t col0,
+    uint32_t rg_base) {
+    tile_regs_acquire();
+    MATH((pass_begin<sb_h, W>(a_cb, in1_cb)));
+    uint32_t in1_index = col0;
+    for (uint32_t k = 0; k < inner; ++k) {
+#ifndef SKIP_COMPUTE
+        UNPACK((llk_unpack_AB_matmul(a_cb, in1_cb, in0_index, in1_index, W, sb_h, block_k)));
+        MATH((math_call<sb_h, W>(a_cb, in1_cb)));
+#endif
+        in0_index++;
+        in1_index += block_n;
+    }
+    tile_regs_commit();
+    tile_regs_wait();
+    const uint32_t col_base = rg_base + col0;
+    for (uint32_t r = 0; r < sb_h; ++r) {
+        for (uint32_t c = 0; c < W; ++c) {
+            pack_tile<true>(r * W + c, partials_cb, col_base + r * block_n + c);
+        }
+    }
+    tile_regs_release();
+}
+
 // Accumulate one (in0_num_subblocks x sb_h) x (in1_num_subblocks x sb_w) block over the gm_ks K deliveries into
 // partials_cb (fp32, packer L1 acc), tile row-major, row stride block_n. Waits / pops in0 and in1 per K-block;
 // reserves the whole block in partials_cb before. stream_out == false: pushes it after (it ends fronted there
@@ -176,10 +228,15 @@ template <
     uint32_t block_k,
     uint32_t num_k_blocks,
     uint32_t last_block_k,
-    bool stream_out = false>
+    bool stream_out = false,
+    bool ragged = false,
+    uint32_t block_n_arg = in1_num_subblocks * sb_w>
 ALWI void matmul_accumulate_interm(uint32_t in0_cb, uint32_t in1_cb, uint32_t partials_cb, uint32_t out_cb = 0) {
     constexpr uint32_t block_m = in0_num_subblocks * sb_h;
-    constexpr uint32_t block_n = in1_num_subblocks * sb_w;
+    constexpr uint32_t block_n = block_n_arg;
+    using NS = NSplit<block_n, in1_num_subblocks, sb_w, ragged>;
+    static_assert(!ragged || sb_h == 1, "ragged N subblocks: 1-row subblocks only (every width keeps reuse_a)");
+    static_assert(ragged || block_n == in1_num_subblocks * sb_w);
     constexpr uint32_t block_tiles = block_m * block_n;
     constexpr uint32_t rg_tiles = sb_h * block_n;  // one row group
     constexpr uint32_t in0_block_tiles = block_m * block_k;
@@ -206,30 +263,17 @@ ALWI void matmul_accumulate_interm(uint32_t in0_cb, uint32_t in1_cb, uint32_t pa
             PACK((llk_pack_reconfig_l1_acc(1)));
         }
         for (uint32_t m = 0; m < in0_num_subblocks; ++m) {
+            // stream_out pushes row groups on the last K-block: offsets are relative to the moving write ptr
+            const uint32_t pushed = (stream_out && last_kb) ? m * rg_tiles : 0;
+            const uint32_t in0_index = m * sb_h * a_stride;
             for (uint32_t n = 0; n < in1_num_subblocks; ++n) {
-                tile_regs_acquire();
-                MATH((pass_begin<sb_h, sb_w>(in0_cb, in1_cb)));
-                uint32_t in0_index = m * sb_h * a_stride;
-                uint32_t in1_index = n * sb_w;
-                for (uint32_t k = 0; k < inner; ++k) {
-#ifndef SKIP_COMPUTE
-                    UNPACK((llk_unpack_AB_matmul(a_cb, in1_cb, in0_index, in1_index, sb_w, sb_h, block_k)));
-                    MATH((math_call<sb_h, sb_w>(in0_cb, in1_cb)));
-#endif
-                    in0_index++;
-                    in1_index += block_n;
+                if (n < NS::n_first) {
+                    subblock_pass<sb_h, NS::w_first, block_n, block_k>(
+                        a_cb, in1_cb, partials_cb, inner, in0_index, n * NS::w_first, m * rg_tiles - pushed);
+                } else {
+                    subblock_pass<sb_h, NS::w_rest, block_n, block_k>(
+                        a_cb, in1_cb, partials_cb, inner, in0_index, NS::offset(n), m * rg_tiles - pushed);
                 }
-                tile_regs_commit();
-                tile_regs_wait();
-                // stream_out pushes row groups on the last K-block: offsets are relative to the moving write ptr
-                const uint32_t pushed = (stream_out && last_kb) ? m * rg_tiles : 0;
-                const uint32_t col_base = m * rg_tiles + n * sb_w - pushed;
-                for (uint32_t r = 0; r < sb_h; ++r) {
-                    for (uint32_t c = 0; c < sb_w; ++c) {
-                        pack_tile<true>(r * sb_w + c, partials_cb, col_base + r * block_n + c);
-                    }
-                }
-                tile_regs_release();
             }
             if constexpr (stream_out) {
                 if (last_kb) {

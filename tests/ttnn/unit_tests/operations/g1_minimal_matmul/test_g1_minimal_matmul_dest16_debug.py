@@ -57,7 +57,7 @@ def test_dest16_reload_equals_one_chain(device, monkeypatch):
     # sb_w = 2 is an illegal blocking (the real choose_subblock never returns one) and the output is garbage: pin the
     # split ranking this bit-identity comparison was written against.
     monkeypatch.setattr(PD, "SPLIT_TRAILING_OUTPUT", False)
-    monkeypatch.setattr(PD, "choose_subblock", lambda bm, bn, dl, geom=None: (2, 2))
+    monkeypatch.setattr(PD, "choose_subblock", lambda bm, bn, dl, geom=None, ragged=True: (2, 2))
     monkeypatch.setattr(PD, "NONE_RAW_WALK", False)
     monkeypatch.setattr(PD, "DEST16_NO_RELOAD", False)
     reload_out, refq = _run(device, a, b, ttnn.bfloat8_b, ttnn.MathFidelity.HiFi2)

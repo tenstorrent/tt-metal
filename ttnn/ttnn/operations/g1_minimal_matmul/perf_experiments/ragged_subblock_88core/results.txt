@@ -1,0 +1,80 @@
+== co_8x10_raw | G1_MINIMAL_MATMUL_KNOBS=GM_ABLATE_OUT+GM_ABLATE_DM RG_ZONE=512,5120,8704,8,10,2,28,4,rect G1MM_PD_SET=NONE_RAW_WALK_MIN_RATIO=0
+   ns=['112704'] [] ['RG_WIDTHS [4, 4, 4, 4, 4, 4, 4]']
+   grid=GridChoice(grid_m=8, grid_n=10, core_m_tiles=2, core_n_tiles=28, q_n=4, placement='rect', zones=())
+   blk=Blocking(block_m_tiles=2, block_n_tiles=28, block_k_tiles=18, num_k_blocks=9, last_block_k_tiles=16, sb_h=1, sb_w=4, epilogue='none', weight_resident=False, act_resident=False, write_batch=1, depth_act=2, depth_weight=2, line_staging=True, r1g=False)
+== co_8x11_bal | G1_MINIMAL_MATMUL_KNOBS=GM_ABLATE_OUT+GM_ABLATE_DM RG_ZONE=512,5120,8704,8,11,2,25,1,rect G1MM_PD_SET=RAGGED_SUBBLOCK=2
+   ns=['101171'] [] ['RG_WIDTHS [4, 4, 4, 4, 3, 3, 3]']
+   grid=GridChoice(grid_m=8, grid_n=11, core_m_tiles=2, core_n_tiles=25, q_n=1, placement='rect', zones=())
+   blk=Blocking(block_m_tiles=2, block_n_tiles=25, block_k_tiles=18, num_k_blocks=9, last_block_k_tiles=16, sb_h=1, sb_w=4, epilogue='none', weight_resident=False, act_resident=False, write_batch=1, depth_act=2, depth_weight=2, line_staging=True, r1g=False)
+== co_8x11_tail | G1_MINIMAL_MATMUL_KNOBS=GM_ABLATE_OUT+GM_ABLATE_DM RG_ZONE=512,5120,8704,8,11,2,25,1,rect G1MM_PD_SET=RAGGED_SUBBLOCK=1
+   ns=['102979'] [] ['RG_WIDTHS [4, 4, 4, 4, 4, 4, 1]']
+   grid=GridChoice(grid_m=8, grid_n=11, core_m_tiles=2, core_n_tiles=25, q_n=1, placement='rect', zones=())
+   blk=Blocking(block_m_tiles=2, block_n_tiles=25, block_k_tiles=18, num_k_blocks=9, last_block_k_tiles=16, sb_h=1, sb_w=4, epilogue='none', weight_resident=False, act_resident=False, write_batch=1, depth_act=2, depth_weight=2, line_staging=True, r1g=False)
+== co_8x11_bal_w3 | G1_MINIMAL_MATMUL_KNOBS=GM_ABLATE_OUT+GM_ABLATE_DM RG_ZONE=512,5120,8704,8,11,2,25,1,rect G1MM_PD_SET=RAGGED_SUBBLOCK=2,RAGGED_FORCE_SBW=3
+   ns=['103253'] [] ['RG_WIDTHS [3, 3, 3, 3, 3, 3, 3, 2, 2]']
+   grid=GridChoice(grid_m=8, grid_n=11, core_m_tiles=2, core_n_tiles=25, q_n=1, placement='rect', zones=())
+   blk=Blocking(block_m_tiles=2, block_n_tiles=25, block_k_tiles=18, num_k_blocks=9, last_block_k_tiles=16, sb_h=1, sb_w=3, epilogue='none', weight_resident=False, act_resident=False, write_batch=1, depth_act=2, depth_weight=2, line_staging=True, r1g=False)
+== full_base_plan | RG_CHECK=1
+   ns=['157811'] ['RG_PCC 0.999884 rel_rms 0.00490'] ['RG_WIDTHS [4, 4, 4, 4, 4, 4, 4]']
+   grid=GridChoice(grid_m=8, grid_n=10, core_m_tiles=2, core_n_tiles=28, q_n=4, placement='rect', zones=())
+   blk=Blocking(block_m_tiles=2, block_n_tiles=28, block_k_tiles=18, num_k_blocks=9, last_block_k_tiles=16, sb_h=1, sb_w=4, epilogue='none', weight_resident=False, act_resident=False, write_batch=1, depth_act=2, depth_weight=2, line_staging=True, r1g=False)
+== full_8x10_raw | RG_CHECK=1 RG_ZONE=512,5120,8704,8,10,2,28,4,rect G1MM_PD_SET=NONE_RAW_WALK_MIN_RATIO=0
+   ns=['155359'] ['RG_PCC 0.999881 rel_rms 0.00469'] ['RG_WIDTHS [4, 4, 4, 4, 4, 4, 4]']
+   grid=GridChoice(grid_m=8, grid_n=10, core_m_tiles=2, core_n_tiles=28, q_n=4, placement='rect', zones=())
+   blk=Blocking(block_m_tiles=2, block_n_tiles=28, block_k_tiles=18, num_k_blocks=9, last_block_k_tiles=16, sb_h=1, sb_w=4, epilogue='none', weight_resident=False, act_resident=False, write_batch=1, depth_act=2, depth_weight=2, line_staging=True, r1g=False)
+== full_8x11_bal | RG_CHECK=1 RG_ZONE=512,5120,8704,8,11,2,25,1,rect G1MM_PD_SET=RAGGED_SUBBLOCK=2
+   ns=["csv error [Errno 2] No such file or directory: ''"] ['RG_PCC 0.999881 rel_rms 0.00469'] ['RG_WIDTHS [4, 4, 4, 4, 3, 3, 3]']
+   grid=GridChoice(grid_m=8, grid_n=11, core_m_tiles=2, core_n_tiles=25, q_n=1, placement='rect', zones=())
+   blk=Blocking(block_m_tiles=2, block_n_tiles=25, block_k_tiles=18, num_k_blocks=9, last_block_k_tiles=16, sb_h=1, sb_w=4, epilogue='none', weight_resident=False, act_resident=False, write_batch=1, depth_act=2, depth_weight=2, line_staging=True, r1g=False)
+== full_8x11_tail | RG_CHECK=1 RG_ZONE=512,5120,8704,8,11,2,25,1,rect G1MM_PD_SET=RAGGED_SUBBLOCK=1
+   ns=["csv error [Errno 2] No such file or directory: ''"] ['RG_PCC 0.999881 rel_rms 0.00469'] ['RG_WIDTHS [4, 4, 4, 4, 4, 4, 1]']
+   grid=GridChoice(grid_m=8, grid_n=11, core_m_tiles=2, core_n_tiles=25, q_n=1, placement='rect', zones=())
+   blk=Blocking(block_m_tiles=2, block_n_tiles=25, block_k_tiles=18, num_k_blocks=9, last_block_k_tiles=16, sb_h=1, sb_w=4, epilogue='none', weight_resident=False, act_resident=False, write_batch=1, depth_act=2, depth_weight=2, line_staging=True, r1g=False)
+== full_8x11_bal | RG_CHECK=1 RG_ZONE=512,5120,8704,8,11,2,25,1,rect G1MM_PD_SET=RAGGED_SUBBLOCK=2
+   ns=['148686'] ['RG_PCC 0.999881 rel_rms 0.00469'] ['RG_WIDTHS [4, 4, 4, 4, 3, 3, 3]']
+   grid=GridChoice(grid_m=8, grid_n=11, core_m_tiles=2, core_n_tiles=25, q_n=1, placement='rect', zones=())
+   blk=Blocking(block_m_tiles=2, block_n_tiles=25, block_k_tiles=18, num_k_blocks=9, last_block_k_tiles=16, sb_h=1, sb_w=4, epilogue='none', weight_resident=False, act_resident=False, write_batch=1, depth_act=2, depth_weight=2, line_staging=True, r1g=False)
+== full_8x11_tail | RG_CHECK=1 RG_ZONE=512,5120,8704,8,11,2,25,1,rect G1MM_PD_SET=RAGGED_SUBBLOCK=1
+   ns=['144133'] ['RG_PCC 0.999881 rel_rms 0.00469'] ['RG_WIDTHS [4, 4, 4, 4, 4, 4, 1]']
+   grid=GridChoice(grid_m=8, grid_n=11, core_m_tiles=2, core_n_tiles=25, q_n=1, placement='rect', zones=())
+   blk=Blocking(block_m_tiles=2, block_n_tiles=25, block_k_tiles=18, num_k_blocks=9, last_block_k_tiles=16, sb_h=1, sb_w=4, epilogue='none', weight_resident=False, act_resident=False, write_batch=1, depth_act=2, depth_weight=2, line_staging=True, r1g=False)
+== ab_8x10_raw | G1_MINIMAL_MATMUL_KNOBS=GM_ABLATE_B RG_ZONE=512,5120,8704,8,10,2,28,4,rect G1MM_PD_SET=NONE_RAW_WALK_MIN_RATIO=0
+   ns=['137391'] [] ['RG_WIDTHS [4, 4, 4, 4, 4, 4, 4]']
+   grid=GridChoice(grid_m=8, grid_n=10, core_m_tiles=2, core_n_tiles=28, q_n=4, placement='rect', zones=())
+   blk=Blocking(block_m_tiles=2, block_n_tiles=28, block_k_tiles=18, num_k_blocks=9, last_block_k_tiles=16, sb_h=1, sb_w=4, epilogue='none', weight_resident=False, act_resident=False, write_batch=1, depth_act=2, depth_weight=2, line_staging=True, r1g=False)
+== ab_8x11_bal | G1_MINIMAL_MATMUL_KNOBS=GM_ABLATE_B RG_ZONE=512,5120,8704,8,11,2,25,1,rect G1MM_PD_SET=RAGGED_SUBBLOCK=2
+   ns=['124689'] [] ['RG_WIDTHS [4, 4, 4, 4, 3, 3, 3]']
+   grid=GridChoice(grid_m=8, grid_n=11, core_m_tiles=2, core_n_tiles=25, q_n=1, placement='rect', zones=())
+   blk=Blocking(block_m_tiles=2, block_n_tiles=25, block_k_tiles=18, num_k_blocks=9, last_block_k_tiles=16, sb_h=1, sb_w=4, epilogue='none', weight_resident=False, act_resident=False, write_batch=1, depth_act=2, depth_weight=2, line_staging=True, r1g=False)
+== full_8x11_tail_r | RG_ZONE=512,5120,8704,8,11,2,25,1,rect G1MM_PD_SET=RAGGED_SUBBLOCK=1
+   ns=['144004'] [] ['RG_WIDTHS [4, 4, 4, 4, 4, 4, 1]']
+   grid=GridChoice(grid_m=8, grid_n=11, core_m_tiles=2, core_n_tiles=25, q_n=1, placement='rect', zones=())
+   blk=Blocking(block_m_tiles=2, block_n_tiles=25, block_k_tiles=18, num_k_blocks=9, last_block_k_tiles=16, sb_h=1, sb_w=4, epilogue='none', weight_resident=False, act_resident=False, write_batch=1, depth_act=2, depth_weight=2, line_staging=True, r1g=False)
+== full_8x11_bal_r | RG_ZONE=512,5120,8704,8,11,2,25,1,rect G1MM_PD_SET=RAGGED_SUBBLOCK=2
+   ns=['144252'] [] ['RG_WIDTHS [4, 4, 4, 4, 3, 3, 3]']
+   grid=GridChoice(grid_m=8, grid_n=11, core_m_tiles=2, core_n_tiles=25, q_n=1, placement='rect', zones=())
+   blk=Blocking(block_m_tiles=2, block_n_tiles=25, block_k_tiles=18, num_k_blocks=9, last_block_k_tiles=16, sb_h=1, sb_w=4, epilogue='none', weight_resident=False, act_resident=False, write_batch=1, depth_act=2, depth_weight=2, line_staging=True, r1g=False)
+== full_8x11_bal_r | RG_ZONE=512,5120,8704,8,11,2,25,1,rect G1MM_PD_SET=RAGGED_SUBBLOCK=2
+   ns=['142458'] [] ['RG_WIDTHS [4, 4, 4, 4, 3, 3, 3]']
+   grid=GridChoice(grid_m=8, grid_n=11, core_m_tiles=2, core_n_tiles=25, q_n=1, placement='rect', zones=())
+   blk=Blocking(block_m_tiles=2, block_n_tiles=25, block_k_tiles=18, num_k_blocks=9, last_block_k_tiles=16, sb_h=1, sb_w=4, epilogue='none', weight_resident=False, act_resident=False, write_batch=1, depth_act=2, depth_weight=2, line_staging=True, r1g=False)
+== full_8x11_tail_r | RG_ZONE=512,5120,8704,8,11,2,25,1,rect G1MM_PD_SET=RAGGED_SUBBLOCK=1
+   ns=['144370'] [] ['RG_WIDTHS [4, 4, 4, 4, 4, 4, 1]']
+   grid=GridChoice(grid_m=8, grid_n=11, core_m_tiles=2, core_n_tiles=25, q_n=1, placement='rect', zones=())
+   blk=Blocking(block_m_tiles=2, block_n_tiles=25, block_k_tiles=18, num_k_blocks=9, last_block_k_tiles=16, sb_h=1, sb_w=4, epilogue='none', weight_resident=False, act_resident=False, write_batch=1, depth_act=2, depth_weight=2, line_staging=True, r1g=False)
+== loose_r0 | RG_LOOSE_ONLY=5,6,11,19 G1MM_PD_SET=RAGGED_SUBBLOCK=0 RG_CHECK=1
+   ns=72596 RG_PCC 1.000000 RG_RUN 05_A1x512x5120_B5120x3584_none_none 8x10 2x12 q4 rect | blk 2x12 sb 1x4 bk 20x8 r1g=False wres=False widths=[4, 4, 4]
+   ns=123796 RG_PCC 0.999976 RG_RUN 06_A1x1024x5120_B5120x4160_none_none 11x9 3x15 q1 rect_t | blk 3x15 sb 1x3 bk 20x8 r1g=False wres=False widths=[3, 3, 3, 3, 3]
+   ns=222368 RG_PCC 0.999937 RG_RUN 11_A1x2048x5120_B5120x4160_none_none 10x11 7x12 q4 rect | blk 7x12 sb 1x4 bk 20x8 r1g=False wres=False widths=[4, 4, 4]
+   ns=368780 RG_PCC 0.999753 RG_RUN 19_A1x4096x5120_B5120x3584_none_none 11x10 12x12 q4 rect_t | blk 12x12 sb 1x4 bk 13x13 r1g=False wres=False widths=[4, 4, 4]
+== loose_r2 | RG_LOOSE_ONLY=5,6,11,19 G1MM_PD_SET=RAGGED_SUBBLOCK=2 RG_CHECK=1
+   ns=68667 RG_PCC 1.000000 RG_RUN 05_A1x512x5120_B5120x3584_none_none 8x11 2x11 q1 rect | blk 2x11 sb 1x4 bk 20x8 r1g=False wres=False widths=[4, 4, 3]
+   ns=112477 RG_PCC 0.999974 RG_RUN 06_A1x1024x5120_B5120x4160_none_none 11x10 3x13 q1 rect_t | blk 3x13 sb 1x4 bk 20x8 r1g=False wres=False widths=[4, 3, 3, 3]
+   ns=206919 RG_PCC 0.999937 RG_RUN 11_A1x2048x5120_B5120x4160_none_none 11x10 6x13 q1 rect_t | blk 6x13 sb 1x4 bk 20x8 r1g=False wres=False widths=[4, 3, 3, 3]
+   ns=374107 RG_PCC 0.999753 RG_RUN 19_A1x4096x5120_B5120x3584_none_none 10x11 13x11 q1 rect | blk 13x11 sb 1x4 bk 12x14 r1g=False wres=False widths=[4, 4, 3]
+== force_r0 | RG_LOOSE_ONLY=22,30 G1MM_PD_SET=RAGGED_SUBBLOCK=0 RG_CHECK=1
+   ns=523059 RG_PCC 0.999991 RG_RUN 22_A1x1x256x6144_B6144x18432_swiglu_none 1x96 8x6 q2 flat | blk 8x6 sb 2x2 bk 10x20 r1g=False wres=False widths=[2, 2, 2]
+   ns=93595 RG_PCC 0.999997 RG_RUN 30_A1x512x5120_B5120x3072_none_none 8x11 2x9 q1 rect | blk 2x9 sb 1x3 bk 20x8 r1g=False wres=False widths=[3, 3, 3]
+== force_tail4 | RG_LOOSE_ONLY=22,30 G1MM_PD_SET=RAGGED_SUBBLOCK=1,RAGGED_FORCE_SBW=4 RG_CHECK=1
+   ns=523261 RG_PCC 0.999991 RG_RUN 22_A1x1x256x6144_B6144x18432_swiglu_none 1x96 8x6 q2 flat | blk 8x6 sb 1x4 bk 10x20 r1g=False wres=False widths=[4, 2]
+   ns=90224 RG_PCC 0.999998 RG_RUN 30_A1x512x5120_B5120x3072_none_none 8x11 2x9 q1 rect | blk 2x9 sb 1x4 bk 20x8 r1g=False wres=False widths=[4, 4, 1]

@@ -143,9 +143,19 @@ struct LastKBlockInnerDim {
 // written for sb_h x sb_w subblocks with a row walk (sb_w >= sb_h) or a one-column walk (sb_w == 1) over a whole
 // block, with both operands waited / popped per K-block. Carve-outs (helper): a multi-column column walk
 // (sb_h > sb_w > 1, 16-bit DEST only), and operand residency (WaitAndRetainOnLastBlock).
+// Perf 1 round 1 (perf_experiments/ragged_subblock_88core): GM_RAGGED_N lets the raw walk cover a block_n that sb_w
+// does not divide with ceil(block_n / sb_w) 1-row subblocks of two widths differing by one (kw::NSplit; RAW-LLK,
+// justified at kw::NSplit: Qwen gate_up 157.8 -> 144.3 us on an 88-core split).
+#ifndef GM_RAGGED_N
+#define GM_RAGGED_N 0
+#endif
+constexpr bool ragged_n = GM_RAGGED_N != 0;
+constexpr bool ragged_ok = ragged_n && sb_h == 1 && block_n_tiles <= in1_num_subblocks * sb_w &&
+                           block_n_tiles > (in1_num_subblocks - 1) * sb_w;
 constexpr bool kwalk_expressible = (sb_w >= sb_h || sb_w == 1) && !act_resident && !weight_resident &&
                                    block_m_tiles == in0_num_subblocks * sb_h &&
-                                   block_n_tiles == in1_num_subblocks * sb_w;
+                                   (block_n_tiles == in1_num_subblocks * sb_w || ragged_ok);
+static_assert(!ragged_n || kwalk_expressible, "GM_RAGGED_N needs the raw walk");
 // 16-bit DEST precision (host DEST16_NO_RELOAD -> GM_DEST16_NO_RELOAD): a multi-K-block walk must not take
 // matmul_block<Out>, whose last K-block reloads the partials into DEST and keeps accumulating there. That is
 // bit-identical to ONE in-DEST chain over all of K (the DEST16_BLOCK_K_MAX cap is void on that walk), and a 16-bit DEST
@@ -179,6 +189,7 @@ constexpr bool none_interm_walk = dest16_no_reload && !has_epilogue && !kwalk_ex
 #endif
 constexpr bool none_raw_walk =
     (GM_NONE_RAW_WALK != 0 || dest16_no_reload) && !has_epilogue && num_k_blocks > 1 && kwalk_expressible;
+static_assert(!ragged_n || none_raw_walk || (has_epilogue && !has_bias), "GM_RAGGED_N: raw walk, no bias helper");
 // A compaction (head ramp) needs the raw walk: compute_kernel_lib::matmul_block strides A rows by block_k.
 static_assert(!gm_ks::compact_a || (has_epilogue && kwalk_expressible), "GM_COMPACT_A needs the raw K-walk");
 // The unpacker strides an sb_h > 1 subblock's A rows by block_k (llk_unpack_AB_matmul kt_dim): no compaction there
@@ -454,7 +465,9 @@ void kernel_main() {
                 block_k_tiles,
                 num_k_blocks,
                 last_block_k_tiles,
-                /*stream_out=*/true>(cb_act_tiles, cb_weight_tiles, cb_partials, cb_output_tiles);
+                /*stream_out=*/true,
+                ragged_n,
+                block_n_tiles>(cb_act_tiles, cb_weight_tiles, cb_partials, cb_output_tiles);
         }
     } else if constexpr (!has_epilogue && !none_interm_walk) {
         const auto shape =
@@ -492,7 +505,10 @@ void kernel_main() {
                         in1_num_subblocks,
                         block_k_tiles,
                         num_k_blocks,
-                        last_block_k_tiles>(cb_act_tiles, cb_weight_tiles, cb_partials, cb_output_tiles);
+                        last_block_k_tiles,
+                        /*stream_out=*/false,
+                        ragged_n,
+                        block_n_tiles>(cb_act_tiles, cb_weight_tiles, cb_partials, cb_output_tiles);
                 }
             }
             // The walk leaves packer L1 accumulation on after a multi-K-block walk; the
