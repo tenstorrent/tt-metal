@@ -120,6 +120,10 @@ class ServeConfig:
     step_pass_s: float = 0.0
     # the histogram itself (blocks of depth 3 with 0 / 1 / 2 / 3 drafts accepted) in place of ACCEPT_HIST[accept]
     accept_hist: tuple = ()
+    # the simulator: answers of more than accept_long_tokens tokens draw their accepted drafts from
+    # accept_hist_long instead (0: one histogram for every answer)
+    accept_long_tokens: int = 0
+    accept_hist_long: tuple = ()
     # Store copies (host-bound launches on 32 chips): fixed + per frame. Fitted to the store's replay log: copy-in
     # 2.3 ms at 10 frames per request, copy-out 2.9 ms at 3.2 frames, 0.085 ms per frame (untraced 12 -> 64 frames).
     copy_in_s: float = 0.00145

@@ -370,7 +370,10 @@ class BlockSim(PolicySim):
                 w = width[id(run)]
                 run.row_passes += 1
                 self.width_rows[w] = self.width_rows.get(w, 0) + 1
-                d = self._rng.choices((0, 1, 2, 3), weights=cfg.hist())[0]
+                # (answers longer than accept_long_tokens draw from their own histogram: on the board the long
+                # answers, which repeat themselves, take most drafts, the short ones fewer than the mean)
+                long_ = cfg.accept_long_tokens and run.req.osl > cfg.accept_long_tokens
+                d = self._rng.choices((0, 1, 2, 3), weights=cfg.accept_hist_long if long_ else cfg.hist())[0]
                 gain = min(1 + min(w - 1, d), run.req.osl - run.out)
                 run.out += gain
                 run.drafts = run.dealt - 1
