@@ -673,3 +673,40 @@ barrier + landed atomics of the hand-off add ~nothing (70.2 / 217.3). For the ha
 (the grid's free cores) are fixed by the plan, and which NoC a writer uses to reach a port decides whether the rows
 merge onto shared links - per (writer, port) pair. Small writes themselves cost ~25-45 cycles of the sender's RISC
 each: fewer, larger writes (or the stateful calls) are the only per-sender lever.
+
+## NoC event traces (TT_METAL_DEVICE_PROFILER_NOC_EVENTS): the hand-off's cost is its issue loop, not the NoC
+
+Captured with TT_METAL_DEVICE_PROFILER_NOC_EVENTS=1 (+ _RPT_PATH): noc_trace_dev0_ID*.json, one event a NoC call
+(src / dst NoC coordinates, noc, bytes, issue timestamp, vc). Analyzed with zz_noc_bench/noc_links.py (dimension-order
+routes on the 17 x 12 torus - NOC_0 +X then +Y, NOC_1 -Y then -X; flits a directed link, whole span and 10 us bins),
+h_gaps.py (the down BRISCs' h-chain pieces and what is issued between them), y_spacing.py (the small hand-off writes'
+issue spacing). Limits: a RISC records at most 2904 events (a compile-time profiler buffer) - the analyses keep the
+window every RISC still records (~238 us of a M 320 call); tracing adds ~55 cycles a NoC call (the microbenchmark's
+384 B write: 43.4 untraced, 98.6 traced) and stretches the call.
+
+- Validation (microbenchmark, 32 senders -> a row of 8 receivers, NOC1): the receivers' row's westbound links at 0.65
+  flits / cycle over the whole span, ejection 0.13 a receiver - the funnel found by timing.
+- Pseudo hand-off, M 80: NOC1 links <= 0.18 flits / cycle (NCRISC and BRISC hand-off alike; the hand-off adds 16 MB).
+- M 320, complete window: no NOC1 link saturated in any 10 us bin (peaks 0.75 NCRISC / 0.66 BRISC); the BRISC version
+  moves less (60.6 vs 75.4 MB) - its h chain is slower without the links being the bound. Down BRISCs: h bytes 63.4 ->
+  43.7 MB, h-piece gap p90 572 -> 7541 cycles, 283 gaps holding >= 20 hand-off writes (median 7907 cycles): while the
+  BRISC issues a hand-off unit, the h chain (3 pieces in flight, ~145 cycles each on the wire) stops.
+- The small hand-off writes are issued ~144 cycles apart (traced; ~90 untraced) on either RISC, against 43 for the
+  microbenchmark's bare write: the per-row work (three divisions - row % ports, rows_issued % slots, row % trailer
+  writers - the grant check, the NoC address) is the cost. On the NCRISC that is ~0.5 ms of NCRISC time a 1 ms call,
+  mostly hidden behind the weight reads.
+
+Fix (kept, y_row_major.hpp issue_handoff_unit): no division a row - the pseudo destination and the trailer owner as
+counters from one division a unit, each destination's ring slot as a wrapping offset, its NoC address base computed
+once (State::dest_noc, slot_off, slot_end; the slots restart every call as rows_issued % slots did). Traced spacing
+144 -> 125 (~90 -> ~70 untraced). us, 8 pseudo ports, block cfg:
+
+| | NCRISC before / lean | BRISC before / lean |
+|---|---|---|
+| 16 experts M 80 | 774.0 / 776.0 | 790.8 / 786.3 |
+| 16 experts M 320 | ~1068 / 1042.6 | 1563.7 / 1222.9 |
+| 16 experts M 480 | ~1455 / 1453.7 | 2363.3 / 1694.2 |
+| 64 experts M 320 | ~3970 / 3894.2 | 6645.9 / 4432.4 |
+| 64 experts M 480 | 5415.4 / 5415.0 | 9629.6 / 6335.7 |
+
+The hand-off stays on the NCRISC; the BRISC would need its h chain unblocked during a unit (units of a few rows).
