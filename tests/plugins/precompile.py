@@ -251,7 +251,8 @@ def _cache_root():
 
 
 def _kernels_in_cache():
-    """Number of kernels (kernels/<name>/<hash>) in Metal's kernel cache."""
+    """Number of built kernels in Metal's kernel cache: kernels/<name>/<hash> with a binary (<target>/<target>.elf).
+    A kernel whose build is only queued may have its directory and generated files already; it does not count."""
     root = _cache_root()
     count = 0
     try:
@@ -260,10 +261,20 @@ def _kernels_in_cache():
             if os.path.isdir(kernels):
                 for name in os.scandir(kernels):
                     if name.is_dir():
-                        count += sum(1 for _ in os.scandir(name.path))
+                        count += sum(1 for kernel in os.scandir(name.path) if _has_binary(kernel.path))
     except OSError:
         pass
     return count
+
+
+def _has_binary(kernel_directory):
+    try:
+        for target in os.scandir(kernel_directory):
+            if target.is_dir() and os.path.exists(os.path.join(target.path, target.name + ".elf")):
+                return True
+    except OSError:
+        pass
+    return False
 
 
 def _open_fabric_without_routers(ttnn):
@@ -667,7 +678,8 @@ def pytest_sessionfinish(session):
         # Nothing needs a kernel any more: builds still in the queue are dropped.
         ahead = ttnn._ttnn.device.FinishQueuedBuilds()
         in_dry_pass = _STATE.get("in_dry_pass", 0)
-        late = _kernels_in_cache() - _STATE["present"] - ahead - in_dry_pass
+        # Not below zero: the queue also counts a kernel it builds again after a test cleared the kernel cache.
+        late = max(0, _kernels_in_cache() - _STATE["present"] - ahead - in_dry_pass)
         if hasattr(session.config, "workeroutput"):
             # The other workers of the run build late kernels into the same cache until they end: the controller
             # counts once all have (pytest_sessionfinish there).
@@ -679,7 +691,7 @@ def pytest_sessionfinish(session):
     elif "run_counts" in _STATE:
         # pytest-xdist controller, after its last worker ended.
         present, ahead, in_dry_pass = _STATE["run_counts"]
-        print(_last_line(ahead, in_dry_pass, _kernels_in_cache() - present - ahead - in_dry_pass), flush=True)
+        print(_last_line(ahead, in_dry_pass, max(0, _kernels_in_cache() - present - ahead - in_dry_pass)), flush=True)
 
 
 def _last_line(ahead, in_dry_pass, late):
