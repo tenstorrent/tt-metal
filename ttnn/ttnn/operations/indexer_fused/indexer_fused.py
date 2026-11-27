@@ -7,7 +7,9 @@ Per device (s, t), D = 128, r = S/G:
     k        = layer_norm(sum_t' hidden[s,t'] @ wk[s,t'], eps) * k_norm_weight + k_norm_bias -> index_kv_cache (bf8)
     weights  = (sum_t' hidden[s,t'] @ weights_proj[s,t'])[t*r : (t+1)*r]                     (1, 1, r, H) bf16
     q        = heads(qr[s,t] @ wq_b)                                                           (1, H, r, 128) bf8
-See op_design.md (regime R0) for the work split and the rows-scattered fabric reduce-scatter.
+variant rope_hadamard (rope_tensors + rotation): interleaved RoPE on channels 0..63 of every key row and query head at
+their positions, then @ rotation, before the bf8 cast.
+See op_design.md (regimes R0, R1) for the work split and the rows-scattered fabric reduce-scatter.
 """
 
 from __future__ import annotations
@@ -38,7 +40,7 @@ SUPPORTED = {
     "dtype": [ttnn.bfloat16],
     "weight_dtype": [ttnn.bfloat8_b, ttnn.bfloat16],
     "layout": [ttnn.TILE_LAYOUT],
-    "variant": ["nope"],
+    "variant": ["nope", "rope_hadamard"],
     "fp32_dest_acc_en": [False, True],
     "sp_axis": [0, 1],
     "topology": [Topology.Linear, Topology.Ring],
@@ -148,6 +150,25 @@ def validate(
         "wk": (wk, [Hs, D]),
         "weights_proj": (weights_proj, [Hs, H]),
     }
+    if variant == "rope_hadamard":
+        try:
+            rope = {k: rope_tensors[k] for k in ("cos_matrix", "sin_matrix", "trans_matrix")}
+        except (KeyError, TypeError) as exc:
+            raise ValueError("indexer_fused: rope_tensors needs cos_matrix, sin_matrix and trans_matrix") from exc
+        expect["cos_matrix"] = (rope["cos_matrix"], [64])
+        expect["sin_matrix"] = (rope["sin_matrix"], [64])
+        expect["trans_matrix"] = (rope["trans_matrix"], [32, 32])
+        expect["rotation"] = (rotation, [D, D])
+        for name in ("cos_matrix", "sin_matrix", "trans_matrix", "rotation"):
+            t = expect[name][0]
+            mc = t.memory_config()
+            if (
+                t.dtype != ttnn.bfloat16
+                or t.layout != ttnn.TILE_LAYOUT
+                or mc.buffer_type != ttnn.BufferType.DRAM
+                or mc.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED
+            ):
+                raise ValueError(f"indexer_fused: {name} must be bfloat16 TILE DRAM interleaved")
     for name, (tensor, shape) in expect.items():
         if list(tensor.shape)[-len(shape) :] != shape:
             raise ValueError(f"indexer_fused: {name} must be {shape}, got {list(tensor.shape)}")
@@ -238,16 +259,17 @@ def indexer_fused(
     _, _, S, Hs = list(hidden_states.shape)
     Q, HD = list(wq_b.shape)[-2:]
     H = HD // D
+    rope = _variant(rope_tensors, rotation) == "rope_hadamard"
 
     if id(mesh) not in _RES_CACHE:
         _RES_CACHE[id(mesh)] = (mesh, MeshResources(mesh))
     res = _RES_CACHE[id(mesh)][1]
     dtypes = call_dtypes(hidden_states, qr, wk, weights_proj, k_norm_weight)
-    pkey = (id(mesh), S, Hs, Q, H, sp_axis, ring, links, tuple(str(v) for v in dtypes.values()))
+    pkey = (id(mesh), S, Hs, Q, H, sp_axis, ring, links, tuple(str(v) for v in dtypes.values()), rope)
     if pkey not in _PLAN_CACHE:
         _PLAN_CACHE[pkey] = (
             mesh,
-            Plan(mesh, S=S, Hs=Hs, Q=Q, H=H, sp_axis=sp_axis, ring=ring, num_links=links, dtypes=dtypes),
+            Plan(mesh, S=S, Hs=Hs, Q=Q, H=H, sp_axis=sp_axis, ring=ring, num_links=links, dtypes=dtypes, rope=rope),
         )
     plan = _PLAN_CACHE[pkey][1]
     xch = Exchange(plan)
@@ -259,6 +281,14 @@ def indexer_fused(
     w_out = ttnn.allocate_tensor_on_device(
         ttnn.Shape([1, 1, S // G, H]), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
     )
+    rope_args = {}
+    if rope:
+        rope_args = {
+            "cos": rope_tensors["cos_matrix"],
+            "sin": rope_tensors["sin_matrix"],
+            "trans": rope_tensors["trans_matrix"],
+            "rot": rotation,
+        }
     desc = create_mesh_program_descriptor(
         plan,
         res,
@@ -281,6 +311,7 @@ def indexer_fused(
         epsilon=epsilon,
         math_fidelity=cfg.math_fidelity,
         fp32_dest_acc_en=bool(cfg.fp32_dest_acc_en),
+        **rope_args,
     )
     ttnn.generic_op(
         [
@@ -295,6 +326,7 @@ def indexer_fused(
             slot_idx,
             kv_actual_global,
             valid_global,
+            *rope_args.values(),
             xch.scratch,
             res.mailbox,
             q_out,

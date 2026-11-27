@@ -7,7 +7,8 @@
 //   kw_partial(w)   re-pushed band @ weights_proj -> cb_w_partial (R x Hw fp32)
 //   kw_send(w)      w START rows
 //   combine(k)      RELAY rows FWD then BWD: partial + arrival -> cb_kw_send; FIN rows: partial + arrivals ->
-//                   cb_k_sum (fp32), then the key LayerNorm -> cb_k_cache (bf8)
+//                   cb_k_sum (fp32), then the key LayerNorm -> cb_k_cache (bf8); rope_hadamard: LayerNorm ->
+//                   cb_k_norm (fp32), RoPE at the rows' positions + rotation (indexer_fused_rope.hpp) -> cb_k_cache
 //   combine(w)      RELAY rows FWD then BWD; FIN rows -> cb_weights_out (bf16)
 // Every fp32 partial enters DEST through an fp32 unpack-to-dest copy and arrivals are added on the SFPU, so no
 // cross-device sum passes through a SrcA/SrcB register.
@@ -27,6 +28,7 @@
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/unary/scalar.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/unary/math.hpp"
 #include "indexer_fused_roles.hpp"
+#include "indexer_fused_rope.hpp"
 
 namespace ckl = compute_kernel_lib;
 using namespace indexer_fused;
@@ -59,6 +61,13 @@ constexpr uint32_t Rb = get_compile_time_arg_val(21);
 constexpr uint32_t G = get_compile_time_arg_val(22);
 constexpr uint32_t ring = get_compile_time_arg_val(23);
 constexpr uint32_t eps_bits = get_compile_time_arg_val(24);
+constexpr bool rope = get_compile_time_arg_val(25) != 0;
+constexpr uint32_t cb_rope_cs = get_compile_time_arg_val(26);
+constexpr uint32_t cb_rot = get_compile_time_arg_val(27);
+constexpr uint32_t cb_trans = get_compile_time_arg_val(28);
+constexpr uint32_t cb_rot_ext = get_compile_time_arg_val(29);
+constexpr uint32_t cb_rope_in = get_compile_time_arg_val(30);
+constexpr uint32_t cb_k_norm = get_compile_time_arg_val(31);
 constexpr uint32_t num_k_blocks = Kt_a / kb_a;
 
 using ckl::Dst;
@@ -304,12 +313,24 @@ void kernel_main() {
                 ckl::input(
                     cb_gamma, ckl::BroadcastDim::Row, WaitPolicy::Upfront, PopPolicy::None, InputTileMapping::Row),
                 ckl::output(cb_k_cent)>(grid, ksum, gamma, kcent);
-            // + beta -> bf8 cache rows
-            ckl::add<
-                ckl::input(cb_k_cent),
-                ckl::input(
-                    cb_beta, ckl::BroadcastDim::Row, WaitPolicy::Upfront, PopPolicy::None, InputTileMapping::Row),
-                ckl::output(cb_k_cache)>(grid, kcent, beta, kcache);
+            // + beta -> bf8 cache rows; rope_hadamard: fp32 rows, then RoPE at the rows' positions + rotation
+            constexpr auto beta_in = ckl::input(
+                cb_beta, ckl::BroadcastDim::Row, WaitPolicy::Upfront, PopPolicy::None, InputTileMapping::Row);
+            if constexpr (rope) {
+                DataflowBuffer knorm(cb_k_norm), cs(cb_rope_cs), rot(cb_rot), trans(cb_trans), ext(cb_rot_ext);
+                DataflowBuffer rin(cb_rope_in);
+                ckl::add<ckl::input(cb_k_cent), beta_in, ckl::output(cb_k_norm)>(grid, kcent, beta, knorm);
+                build_rot_ext<cb_trans, cb_rot, cb_rot_ext>(trans, rot, ext);
+                cb_wait_front(cb_k_norm, n_fin * 4);
+                cb_wait_front(cb_rope_cs, n_fin * 4);
+                rope_rotate_block<cb_k_norm, cb_rope_cs, cb_rope_in, cb_rot_ext, cb_k_cache>(
+                    knorm, cs, rin, ext, kcache, n_fin, 1, 0, 4, 0, 2 * n_fin);
+                cb_pop_front(cb_k_norm, n_fin * 4);
+                cb_pop_front(cb_rope_cs, n_fin * 4);
+                cb_pop_front(cb_rot_ext, 24);
+            } else {
+                ckl::add<ckl::input(cb_k_cent), beta_in, ckl::output(cb_k_cache)>(grid, kcent, beta, kcache);
+            }
             cb_pop_front(cb_gamma, 4);
             cb_pop_front(cb_beta, 4);
             cb_pop_front(cb_reduce_scaler, 1);

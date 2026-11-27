@@ -128,21 +128,21 @@ inline uint32_t rotation_tiles(uint32_t kv, uint32_t S, uint32_t sp, uint32_t s)
     return s == boundary ? (kv % S) / 32 : 0;
 }
 
+// First local row of SP chip s after the KV-pad-aware rotation (update_idxt of helpers.rotated_chip_positions).
+// Tile-row m carries local rows update_rows + 32 * m; that is also its row in the chip's block-cyclic RoPE table shard.
+inline uint32_t update_rows(uint32_t kv, uint32_t S, uint32_t sp, uint32_t s) {
+    const uint32_t slab = kv / (sp * S);
+    const uint32_t boundary = (kv / S) % sp;
+    if (s < boundary) {
+        return (slab + 1) * S;
+    }
+    return s == boundary ? slab * S + kv % S : slab * S;
+}
+
 // Global position of the first row of tile-row m on SP chip s (helpers.rotated_chip_positions).
 inline uint32_t row_position(uint32_t kv, uint32_t S, uint32_t sp, uint32_t s, uint32_t m) {
-    const uint32_t CG = sp * S;
-    const uint32_t slab = kv / CG;
-    const uint32_t boundary = (kv / S) % sp;
-    uint32_t update_idxt;
-    if (s < boundary) {
-        update_idxt = (slab + 1) * S;
-    } else if (s == boundary) {
-        update_idxt = slab * S + kv % S;
-    } else {
-        update_idxt = slab * S;
-    }
-    const uint32_t lr = update_idxt + 32 * m;
-    return (lr / S) * CG + s * S + lr % S;
+    const uint32_t lr = update_rows(kv, S, sp, s) + 32 * m;
+    return (lr / S) * (sp * S) + s * S + lr % S;
 }
 
 }  // namespace indexer_fused

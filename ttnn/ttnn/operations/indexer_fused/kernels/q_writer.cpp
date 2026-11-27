@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// Q writer: the Rb x C output block (subblock-major in cb_q_out) to the head-split q pages, one barrier per call.
+// Q writer: the Rb x C output block (subblock-major in cb_q_out) to the head-split q pages, in chunks of out_rows rows
+// (nope: the whole block, one barrier per call; rope_hadamard: the rope chunks, flushed before each chunk is released).
 // Column n of the projection is head n / 4, channel tile n % 4: page (h * Rb + i) * 4 + n % 4.
 #include <cstdint>
 
@@ -14,8 +15,9 @@ void kernel_main() {
     constexpr uint32_t sb_h = get_compile_time_arg_val(3);
     constexpr uint32_t sb_w = get_compile_time_arg_val(4);
     constexpr uint32_t q_tile_bytes = get_compile_time_arg_val(5);
-    constexpr auto q_args = TensorAccessorArgs<6>();
-    constexpr uint32_t out_tiles = Rb * C;
+    constexpr uint32_t out_rows = get_compile_time_arg_val(6);
+    constexpr auto q_args = TensorAccessorArgs<7>();
+    constexpr uint32_t out_tiles = out_rows * C;
     constexpr uint32_t sb_tiles = sb_h * sb_w;
     constexpr uint32_t in1_num_subblocks = C / sb_w;
 
@@ -24,15 +26,18 @@ void kernel_main() {
     const auto q = TensorAccessor(q_args, q_addr, q_tile_bytes);
 
     DeviceZoneScopedN("q_wr");
-    cb_wait_front(cb_q_out, out_tiles);
-    const uint32_t src = get_read_ptr(cb_q_out);
-    for (uint32_t t = 0; t < out_tiles; ++t) {
-        const uint32_t sb = t / sb_tiles;
-        const uint32_t in_sb = t % sb_tiles;
-        const uint32_t i = (sb / in1_num_subblocks) * sb_h + in_sb / sb_w;
-        const uint32_t n = n0 + (sb % in1_num_subblocks) * sb_w + in_sb % sb_w;
-        noc_async_write_tile(((n / 4) * Rb + i) * 4 + n % 4, q, src + t * q_tile_bytes);
+    for (uint32_t r0 = 0; r0 < Rb; r0 += out_rows) {
+        cb_wait_front(cb_q_out, out_tiles);
+        const uint32_t src = get_read_ptr(cb_q_out);
+        for (uint32_t t = 0; t < out_tiles; ++t) {
+            const uint32_t sb = t / sb_tiles;
+            const uint32_t in_sb = t % sb_tiles;
+            const uint32_t i = r0 + (sb / in1_num_subblocks) * sb_h + in_sb / sb_w;
+            const uint32_t n = n0 + (sb % in1_num_subblocks) * sb_w + in_sb % sb_w;
+            noc_async_write_tile(((n / 4) * Rb + i) * 4 + n % 4, q, src + t * q_tile_bytes);
+        }
+        noc_async_writes_flushed();
+        cb_pop_front(cb_q_out, out_tiles);
     }
     noc_async_write_barrier();
-    cb_pop_front(cb_q_out, out_tiles);
 }

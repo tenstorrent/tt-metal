@@ -5,7 +5,8 @@
 
 Per chip, on the compute grid (gx x gy, 11 x 10 on Blackhole):
   row 0      qr injector (0, 0), [wk | weights_proj] injector (gx - 1, 0), 2 * L port cores (centred)
-  Q group    the Q_GRID rectangle at (0, 1): q = heads(qr @ wq_b), columns split, qr multicast by the injector
+  Q group    a Q_GRID-wide rectangle at (0, 1): q = heads(qr @ wq_b), columns split (whole heads under rope_hadamard),
+             qr multicast by the injector
   A group    the cells right of the Q rectangle: hidden row bands, k / w partials ([wk | wp] multicast), the
              rows-scattered chain exchange through the ports, key LayerNorm + cache write, head weights write
 Every block knob below is a single host constant; CB sizes, trip counts and the grid derive from them.
@@ -23,12 +24,14 @@ import ttnn
 KERNEL_DIR = Path(__file__).parent / "kernels"
 
 # ---- Blocking-model knobs (op_design.md, Blocking Model) -------------------------------------------------------
-Q_GRID = (8, 8)  # Q rectangle (x, y) at logical (0, 1): num_q_cores = 64
+Q_GRID = (8, 8)  # largest Q rectangle (x, y) at logical (0, 1): up to 64 Q cores, whole rows of Q_GRID[0]
 KB_Q_MAX = 8  # q_k block (tiles); the largest divisor of Kt_q <= this
 KB_A_MAX = 14  # hs_k block (tiles); the largest divisor of Kt_a <= this
 DEPTH_Q = 2  # cb_qr_block / cb_wqb_block depth (K-blocks)
 DEPTH_A = 2  # cb_wk_block / cb_wp_block depth (K-blocks)
 DEPTH_PORT = 8  # cb_port_stage / cb_port_desc depth (entries)
+ROPE_ROWS_MAX = 8  # rope_hadamard Q stage: tile-rows per rope + rotation pass (a divisor of Rb <= this that fits)
+DEPTH_ROPE = 2  # rope_hadamard Q stage: cos / sin row chunks and bf8 output chunks in flight
 # Q matmul accumulates in fp32 DEST even under a bf16-DEST floor: measured free on the perf case (Q compute is off the
 # critical path) and it removes the +1.5% median magnitude bias of bf16 K-block accumulation in q.
 Q_FP32_ACCUMULATE = True
@@ -47,6 +50,11 @@ CB_LAND_K_FWD, CB_LAND_K_BWD, CB_LAND_W_FWD, CB_LAND_W_BWD = 11, 12, 13, 14
 CB_K_PARTIAL, CB_W_PARTIAL, CB_KW_SEND = 15, 16, 17
 CB_K_SUM, CB_K_CENT, CB_LN_STAT, CB_K_CACHE, CB_WEIGHTS_OUT, CB_META_WRITER = 18, 19, 20, 21, 22, 23
 CB_PORT_STAGE, CB_PORT_DESC, CB_PORT_META = 24, 25, 26
+# rope_hadamard (indexer_fused_rope.hpp): [cos rows | sin rows], rotation, trans_matrix, [T@Rot rows 0..1 ; Rot], the
+# K = 6 rope matmul input; Q group and A group each own a set. cb_k_norm: the A LayerNorm output before rope.
+CB_Q_ROPE_CS, CB_Q_ROT, CB_Q_TRANS, CB_Q_ROT_EXT, CB_Q_ROPE_IN = 27, 28, 29, 30, 31
+CB_A_ROPE_CS, CB_A_ROT, CB_A_TRANS, CB_A_ROT_EXT, CB_A_ROPE_IN, CB_K_NORM = 32, 33, 34, 35, 36, 37
+ROPE_K = 6  # in0 tiles per row of the rope matmul
 
 FWD, BWD = 0, 1
 
@@ -124,21 +132,49 @@ def call_dtypes(hidden, qr, wk, wp, gamma):
     return {"act": hidden.dtype, "qr": qr.dtype, "weight": wk.dtype, "wp": wp.dtype, "affine": gamma.dtype}
 
 
-def _q_cbs(plan, kb_q, dtypes, interm_dtype):
-    """(index, dtype, pages, page_size) of every Q-group CB: the single source of their sizes (budget and program)."""
+def _rope_cbs(cs, rot, trans, ext, rope_in, cs_pages, rope_in_pages):
+    bf16 = ttnn.bfloat16
     return [
+        (cs, bf16, cs_pages, None),
+        (rot, bf16, 16, None),
+        (trans, bf16, 1, None),
+        (ext, bf16, ROPE_K * 4, None),
+        (rope_in, bf16, rope_in_pages, None),
+    ]
+
+
+def _q_cbs(plan, kb_q, rope_rows, dtypes, interm_dtype):
+    """(index, dtype, pages, page_size) of every Q-group CB: the single source of their sizes (budget and program)."""
+    out_rows, out_depth = q_out_chunks(plan.Rb, rope_rows if plan.rope else plan.Rb)
+    cbs = [
         (CB_QR_BLOCK, dtypes["qr"], DEPTH_Q * plan.Rb * kb_q, None),
         (CB_WQB_BLOCK, dtypes["weight"], DEPTH_Q * kb_q * plan.C, None),
         (CB_Q_INTERM, interm_dtype, plan.Rb * plan.C, None),
-        (CB_Q_OUT, ttnn.bfloat8_b, plan.Rb * plan.C, None),
+        (CB_Q_OUT, ttnn.bfloat8_b, out_depth * out_rows * plan.C, None),
     ]
+    if plan.rope:
+        cbs += _rope_cbs(
+            CB_Q_ROPE_CS,
+            CB_Q_ROT,
+            CB_Q_TRANS,
+            CB_Q_ROT_EXT,
+            CB_Q_ROPE_IN,
+            out_depth * 4 * out_rows,
+            out_rows * plan.C // 4 * ROPE_K,
+        )
+    return cbs
+
+
+def q_out_chunks(Rb, rows):
+    """(rows per chunk, chunks in flight) of the Q output and the rope cos / sin stream: nope writes the whole block."""
+    return rows, min(DEPTH_ROPE, Rb // rows)
 
 
 def _a_cbs(plan, dtypes):
     """(index, dtype, pages, page_size) of every locally allocated A-group CB (the exchange CBs live in the per-call
     scratch): the single source of their sizes (budget and program)."""
     R, Hw, f32 = plan.R, plan.Hw, ttnn.float32
-    return [
+    cbs = [
         (CB_HIDDEN_BAND, dtypes["act"], R * plan.Kt_a, None),
         (CB_WK_BLOCK, dtypes["weight"], DEPTH_A * plan.kb_a * 4, None),
         (CB_WP_BLOCK, dtypes["wp"], DEPTH_A * plan.kb_a * Hw, None),
@@ -156,6 +192,11 @@ def _a_cbs(plan, dtypes):
         (CB_WEIGHTS_OUT, ttnn.bfloat16, R * Hw, None),
         (CB_META_WRITER, ttnn.uint32, 1, 3 * META_STRIDE),
     ]
+    if plan.rope:
+        # cb_k_norm is pushed once per call (indexed reads must not wrap, unlike the reused cb_k_sum / cb_k_cent)
+        cbs += [(CB_K_NORM, f32, R * 4, None)]
+        cbs += _rope_cbs(CB_A_ROPE_CS, CB_A_ROT, CB_A_TRANS, CB_A_ROT_EXT, CB_A_ROPE_IN, 4 * R, ROPE_K * R)
+    return cbs
 
 
 def _cb_bytes(table):
@@ -165,7 +206,7 @@ def _cb_bytes(table):
 class Plan:
     """Geometry of one call shape: every block extent and core assignment, derived from the knobs above."""
 
-    def __init__(self, mesh, *, S, Hs, Q, H, sp_axis, ring, num_links, dtypes):
+    def __init__(self, mesh, *, S, Hs, Q, H, sp_axis, ring, num_links, dtypes, rope=False):
         self.mesh = mesh
         self.mesh_shape = tuple(mesh.shape)
         self.sp_axis = sp_axis
@@ -174,6 +215,7 @@ class Plan:
         self.ring = bool(ring) and self.G >= 3
         self.L = num_links
         self.S, self.Hs, self.Q, self.H = S, Hs, Q, H
+        self.rope = bool(rope)
         self.S_t = S // 32
         self.Rb = self.S_t // self.G
         self.Kt_a, self.Kt_q = Hs // 32, Q // 32
@@ -182,10 +224,14 @@ class Plan:
 
         grid = mesh.compute_with_storage_grid_size()
         self.gx, self.gy = grid.x, grid.y
-        qx, qy = Q_GRID
-        assert qx < self.gx and qy + 1 <= self.gy, "Q rectangle does not fit the grid"
-        self.num_q = qx * qy
-        assert self.Nq_t % self.num_q == 0, f"{self.Nq_t} q columns do not split over {self.num_q} Q cores"
+        qx, qy_max = Q_GRID
+        assert qx < self.gx and qy_max + 1 <= self.gy, "Q rectangle does not fit the grid"
+        # Columns split over whole rows of Q cores; rope_hadamard keeps every head (4 columns) on one core.
+        unit = 4 if self.rope else 1
+        fits_q = [n for n in range(qx, qx * qy_max + 1, qx) if self.Nq_t % n == 0 and (self.Nq_t // n) % unit == 0]
+        assert fits_q, f"{self.Nq_t} q columns do not split over whole Q rows"
+        self.num_q = max(fits_q)
+        qy = self.num_q // qx
         self.C = self.Nq_t // self.num_q
         self.q_cores = [ttnn.CoreCoord(x, 1 + y) for y in range(qy) for x in range(qx)]
         self.q_crs = _rect(0, 1, qx - 1, qy)
@@ -218,15 +264,17 @@ class Plan:
         free_l1 = ttnn.get_memory_view(mesh, ttnn.BufferType.L1).largest_contiguous_bytes_free_per_bank
         budget = free_l1 - L1_RESERVE - self.scratch_tiles * x_tile
         # Mechanism cap (op_design.md): kb_q is the largest divisor of Kt_q <= KB_Q_MAX whose Q footprint fits
-        # (interm at its widest, fp32).
+        # (interm at its widest, fp32); then rope_rows the largest divisor of Rb <= ROPE_ROWS_MAX that still fits.
+        rope_rows_opts = [d for d in range(min(self.Rb, ROPE_ROWS_MAX), 0, -1) if self.Rb % d == 0]
         fits = [
-            d
+            (d, rr)
             for d in range(1, KB_Q_MAX + 1)
-            if self.Kt_q % d == 0 and _cb_bytes(_q_cbs(self, d, dtypes, ttnn.float32)) <= budget
+            for rr in (rope_rows_opts if self.rope else [self.Rb])
+            if self.Kt_q % d == 0 and _cb_bytes(_q_cbs(self, d, rr, dtypes, ttnn.float32)) <= budget
         ]
         if not fits:
             raise ValueError(f"indexer_fused: the Q block (Rb={self.Rb}, C={self.C}) does not fit L1")
-        self.kb_q = max(fits)
+        self.kb_q, self.rope_rows = max(fits)
         if _cb_bytes(_a_cbs(self, dtypes)) > budget:
             raise ValueError(f"indexer_fused: the A band (R={self.R}, Kt_a={self.Kt_a}) does not fit L1")
 
@@ -374,6 +422,10 @@ def create_mesh_program_descriptor(
     epsilon,
     math_fidelity,
     fp32_dest_acc_en,
+    cos=None,
+    sin=None,
+    trans=None,
+    rot=None,
 ):
     mesh = plan.mesh
     R, Hw, E = plan.R, plan.Hw, plan.E
@@ -388,7 +440,17 @@ def create_mesh_program_descriptor(
     q_fp32 = fp32_dest_acc_en or Q_FP32_ACCUMULATE
     q_interm_dtype = f32 if q_fp32 else bf16
     q_dest_limit = 4 if q_fp32 else 8
-    q_sb_h, q_sb_w = _subblock(plan.Rb, plan.C, q_dest_limit)
+    # rope_hadamard: one head (4 tiles) per subblock row, so the rope stage's unit-major output is row-major
+    q_sb_h, q_sb_w = (1, 4) if plan.rope else _subblock(plan.Rb, plan.C, q_dest_limit)
+    rope = int(plan.rope)
+    # nope: placeholder accessors (never constructed by the kernels) and zero addresses
+    rope_t = (
+        {"cos": cos, "sin": sin, "trans": trans, "rot": rot}
+        if plan.rope
+        else dict.fromkeys(("cos", "sin", "trans", "rot"), gamma)
+    )
+    rope_addr = {k: (v.buffer_address() if plan.rope else 0) for k, v in rope_t.items()}
+    rope_tile = tile(bf16)
     num_kb_q = plan.Kt_q // plan.kb_q
     eps_bits = _f32_bits(epsilon)
     T_local_tiles = int(cache.shape[2]) // 32
@@ -400,7 +462,10 @@ def create_mesh_program_descriptor(
     dtypes = call_dtypes(hidden, qr, wk, wp, gamma)
     # Q group (+ the qr injector, whose cb_qr_block is the multicast staging slot at the same address); A group
     # (+ the [wk | wp] injector, staging slots at the receivers' addresses)
-    cbs = [_cb(i, dt, n, q_group, ps) for i, dt, n, ps in _q_cbs(plan, plan.kb_q, dtypes, q_interm_dtype)]
+    cbs = [
+        _cb(i, dt, n, q_group, ps) for i, dt, n, ps in _q_cbs(plan, plan.kb_q, plan.rope_rows, dtypes, q_interm_dtype)
+    ]
+    q_out_rows, q_out_depth = q_out_chunks(plan.Rb, plan.rope_rows)
     cbs += [_cb(i, dt, n, a_group, ps) for i, dt, n, ps in _a_cbs(plan, dtypes)]
     cbs += [
         # exchange scratch (per call, same address on every chip)
@@ -448,8 +513,15 @@ def create_mesh_program_descriptor(
         qr_inj = ttnn.KernelDescriptor(
             kernel_source=str(KERNEL_DIR / "qr_injector.cpp"),
             core_ranges=q_inj_crs,
-            compile_time_args=[CB_QR_BLOCK, plan.Rb, plan.kb_q, plan.Kt_q, tile(qr.dtype), DEPTH_Q] + _ta(qr),
-            common_runtime_args=[qr.buffer_address()],
+            compile_time_args=[CB_QR_BLOCK, plan.Rb, plan.kb_q, plan.Kt_q, tile(qr.dtype), DEPTH_Q]
+            + [rope, CB_Q_ROPE_CS, CB_Q_ROT, CB_Q_TRANS, rope_tile, plan.S, plan.sp, pos_page]
+            + [q_out_rows, q_out_depth]
+            + _ta(qr)
+            + _ta(kv)
+            + sum((_ta(rope_t[k]) for k in ("cos", "sin", "rot", "trans")), []),
+            common_runtime_args=[qr.buffer_address(), kv.buffer_address()]
+            + [rope_addr[k] for k in ("cos", "sin", "rot", "trans")]
+            + [t, s],
             config=_dm(ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.NOC_0),
         )
         q_rt = ttnn.RuntimeArgs()
@@ -467,6 +539,11 @@ def create_mesh_program_descriptor(
                 plan.Kt_q,
                 plan.Nq_t,
                 tile(wq_b.dtype),
+                rope,
+                CB_Q_ROPE_CS,
+                CB_Q_ROT,
+                CB_Q_TRANS,
+                q_out_rows,
             ]
             + _ta(wq_b),
             common_runtime_args=[wq_b.buffer_address()],
@@ -487,6 +564,13 @@ def create_mesh_program_descriptor(
                 num_kb_q,
                 q_sb_h,
                 q_sb_w,
+                rope,
+                CB_Q_ROPE_CS,
+                CB_Q_ROT,
+                CB_Q_TRANS,
+                CB_Q_ROT_EXT,
+                CB_Q_ROPE_IN,
+                plan.rope_rows,
             ],
             config=ttnn.ComputeConfigDescriptor(
                 math_fidelity=math_fidelity, fp32_dest_acc_en=q_fp32, math_approx_mode=False
@@ -495,7 +579,7 @@ def create_mesh_program_descriptor(
         q_writer = ttnn.KernelDescriptor(
             kernel_source=str(KERNEL_DIR / "q_writer.cpp"),
             core_ranges=plan.q_crs,
-            compile_time_args=[CB_Q_OUT, plan.Rb, plan.C, q_sb_h, q_sb_w, tile(bf8)] + _ta(q_out),
+            compile_time_args=[CB_Q_OUT, plan.Rb, plan.C, q_sb_h, q_sb_w, tile(bf8), q_out_rows] + _ta(q_out),
             common_runtime_args=[q_out.buffer_address()],
             runtime_args=q_rt,
             config=_dm(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.NOC_1),
@@ -514,10 +598,16 @@ def create_mesh_program_descriptor(
                 tile(wk.dtype),
                 tile(wp.dtype),
                 DEPTH_A,
+                rope,
+                CB_A_ROT,
+                CB_A_TRANS,
+                rope_tile,
             ]
             + _ta(wk)
-            + _ta(wp),
-            common_runtime_args=[wk.buffer_address(), wp.buffer_address()],
+            + _ta(wp)
+            + _ta(rope_t["rot"])
+            + _ta(rope_t["trans"]),
+            common_runtime_args=[wk.buffer_address(), wp.buffer_address(), rope_addr["rot"], rope_addr["trans"]],
             config=_dm(ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.NOC_0),
         )
         a_rt = ttnn.RuntimeArgs()
@@ -545,10 +635,13 @@ def create_mesh_program_descriptor(
             ]
             + geo_ct
             + [tile(hidden.dtype), tile(gamma.dtype), pos_page]
+            + [rope, CB_A_ROPE_CS, CB_A_ROT, CB_A_TRANS, rope_tile]
             + _ta(hidden)
             + _ta(gamma)
             + _ta(beta)
-            + _ta(kv),
+            + _ta(kv)
+            + _ta(rope_t["cos"])
+            + _ta(rope_t["sin"]),
             common_runtime_args=[
                 hidden.buffer_address(),
                 gamma.buffer_address(),
@@ -557,7 +650,8 @@ def create_mesh_program_descriptor(
                 t,
                 s,
             ]
-            + arrive,
+            + arrive
+            + [rope_addr["cos"], rope_addr["sin"]],
             runtime_args=a_rt,
             config=_dm(ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.NOC_0),
         )
@@ -595,6 +689,13 @@ def create_mesh_program_descriptor(
                 plan.G,
                 int(plan.ring),
                 eps_bits,
+                rope,
+                CB_A_ROPE_CS,
+                CB_A_ROT,
+                CB_A_TRANS,
+                CB_A_ROT_EXT,
+                CB_A_ROPE_IN,
+                CB_K_NORM,
             ],
             common_runtime_args=[t],
             runtime_args=a_rt,
@@ -723,6 +824,8 @@ def create_mesh_program_descriptor(
                 DEPTH_PORT,
                 Q_FP32_ACCUMULATE,
                 str(EXCHANGE_DTYPE),
+                plan.rope,
+                ROPE_ROWS_MAX,
             )
         )
         r, c = coord

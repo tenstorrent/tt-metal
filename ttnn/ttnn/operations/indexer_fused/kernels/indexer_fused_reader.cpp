@@ -6,7 +6,8 @@
 //   pass 1: this cell's hidden band (R rows x Kt_a, K-blocks of kb_a) from DRAM, wk K-blocks by multicast
 //   pass 2: the resident band re-pushed (credit only: capacity == band, so the ring wraps onto the same pages),
 //           weights_proj K-blocks by multicast
-//   fin-k rows: gamma, beta, the 1/128 reduce scaler
+//   fin-k rows: gamma, beta, the 1/128 reduce scaler; rope_hadamard: the rows' cos / sin table rows (on-device
+//               positions) and the multicast rotation + trans_matrix (received by every cell, kept by fin-k cells)
 //   landing: per (part, direction), wait for every expected fabric arrival, re-arm the counter, push the credit
 // An idle cell (no rows) only acknowledges the multicast rounds.
 #include <cstdint>
@@ -48,14 +49,22 @@ void kernel_main() {
     constexpr uint32_t hidden_tile_bytes = get_compile_time_arg_val(18);
     constexpr uint32_t affine_tile_bytes = get_compile_time_arg_val(19);
     constexpr uint32_t pos_page_bytes = get_compile_time_arg_val(20);
-    constexpr auto hidden_args = TensorAccessorArgs<21>();
+    constexpr bool rope = get_compile_time_arg_val(21) != 0;
+    constexpr uint32_t cb_rope_cs = get_compile_time_arg_val(22);
+    constexpr uint32_t cb_rot = get_compile_time_arg_val(23);
+    constexpr uint32_t cb_trans = get_compile_time_arg_val(24);
+    constexpr uint32_t rope_tile_bytes = get_compile_time_arg_val(25);
+    constexpr auto hidden_args = TensorAccessorArgs<26>();
     constexpr auto gamma_args = TensorAccessorArgs<hidden_args.next_compile_time_args_offset()>();
     constexpr auto beta_args = TensorAccessorArgs<gamma_args.next_compile_time_args_offset()>();
     constexpr auto pos_args = TensorAccessorArgs<beta_args.next_compile_time_args_offset()>();
+    [[maybe_unused]] constexpr auto cos_args = TensorAccessorArgs<pos_args.next_compile_time_args_offset()>();
+    [[maybe_unused]] constexpr auto sin_args = TensorAccessorArgs<cos_args.next_compile_time_args_offset()>();
     constexpr auto mc =
         McastArgs<get_named_compile_time_arg_val("kw_ct_offset"), get_named_compile_time_arg_val("kw_rt_offset")>();
     constexpr uint32_t num_k_blocks = Kt_a / kb_a;
     constexpr uint32_t band_block = R * kb_a;
+    constexpr uint32_t rope_rounds = rope ? 2 : 0;  // rotation, trans_matrix
 
     uint32_t a = 0;
     const uint32_t hidden_addr = get_common_arg_val<uint32_t>(a++);
@@ -70,13 +79,15 @@ void kernel_main() {
             arrive_addr[part][dir] = get_common_arg_val<uint32_t>(a++);
         }
     }
+    [[maybe_unused]] const uint32_t cos_addr = get_common_arg_val<uint32_t>(a++);
+    [[maybe_unused]] const uint32_t sin_addr = get_common_arg_val<uint32_t>(a++);
     const uint32_t r0 = get_arg_val<uint32_t>(0);
     const uint32_t rows = get_arg_val<uint32_t>(1);
 
     Noc noc;
     auto pipe = mc.receiver(noc);
     if (rows == 0) {
-        for (uint32_t round = 0; round < 2 * num_k_blocks; ++round) {
+        for (uint32_t round = 0; round < 2 * num_k_blocks + rope_rounds; ++round) {
             pipe.receive(round);
         }
         return;
@@ -129,6 +140,20 @@ void kernel_main() {
     for (uint32_t i = 0; i < rows; ++i) {
         fin_k += role_of(geo, PART_K, r0 + i).kind == FIN ? 1 : 0;
     }
+    if constexpr (rope) {
+        uint32_t round = 2 * num_k_blocks;
+        auto receive_const = [&](uint32_t cb, uint32_t n) {
+            if (fin_k > 0) {
+                cb_reserve_back(cb, n);
+            }
+            pipe.receive(round++);
+            if (fin_k > 0) {
+                cb_push_back(cb, n);
+            }
+        };
+        receive_const(cb_rot, 16);
+        receive_const(cb_trans, 1);
+    }
     if (fin_k > 0) {
         const auto gamma = TensorAccessor(gamma_args, gamma_addr, affine_tile_bytes);
         const auto beta = TensorAccessor(beta_args, beta_addr, affine_tile_bytes);
@@ -140,11 +165,35 @@ void kernel_main() {
             noc_async_read_tile(j, gamma, gdst + j * affine_tile_bytes);
             noc_async_read_tile(j, beta, bdst + j * affine_tile_bytes);
         }
+        if constexpr (rope) {
+            // cos rows then sin rows of the fin-k rows, in row order; tile-row m sits at table tile-row u0 + m.
+            const auto cos_t = TensorAccessor(cos_args, cos_addr, rope_tile_bytes);
+            const auto sin_t = TensorAccessor(sin_args, sin_addr, rope_tile_bytes);
+            const uint32_t u0 = update_rows(kv, S, sp, s) / 32;
+            cb_reserve_back(cb_rope_cs, 4 * fin_k);
+            const uint32_t cdst = get_write_ptr(cb_rope_cs);
+            const uint32_t sdst = cdst + 2 * fin_k * rope_tile_bytes;
+            uint32_t f = 0;
+            for (uint32_t i = 0; i < rows; ++i) {
+                if (role_of(geo, PART_K, r0 + i).kind != FIN) {
+                    continue;
+                }
+                for (uint32_t j = 0; j < 2; ++j) {
+                    const uint32_t page = (u0 + r0 + i) * 2 + j;
+                    noc_async_read_tile(page, cos_t, cdst + (2 * f + j) * rope_tile_bytes);
+                    noc_async_read_tile(page, sin_t, sdst + (2 * f + j) * rope_tile_bytes);
+                }
+                ++f;
+            }
+        }
         DataflowBuffer scaler(cb_reduce_scaler);
         calculate_and_prepare_reduce_scaler<cb_reduce_scaler, PoolType::AVG, ReduceDim::REDUCE_ROW, 128>(scaler);
         noc_async_read_barrier();
         cb_push_back(cb_gamma, 4);
         cb_push_back(cb_beta, 4);
+        if constexpr (rope) {
+            cb_push_back(cb_rope_cs, 4 * fin_k);
+        }
     }
 
     DeviceZoneScopedN("a_land");

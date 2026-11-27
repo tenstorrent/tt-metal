@@ -48,12 +48,12 @@ SHAPES = [
 ]
 
 
-def _axes(sp_axis, topology, num_links, fp32_dest_acc_en):
+def _axes(sp_axis, topology, num_links, fp32_dest_acc_en, variant="nope"):
     return {
         "dtype": ttnn.bfloat16,
         "weight_dtype": ttnn.bfloat8_b,
         "layout": ttnn.TILE_LAYOUT,
-        "variant": "nope",
+        "variant": variant,
         "fp32_dest_acc_en": fp32_dest_acc_en,
         "sp_axis": sp_axis,
         "topology": topology,
@@ -80,6 +80,17 @@ def _run_schedule(mesh_device, inputs, axes):
 @pytest.mark.parametrize("inputs", SHAPES)
 def test_indexer_fused_linear(inputs, sp_axis, fp32_dest_acc_en, mesh_device):
     _run_schedule(mesh_device, inputs, _axes(sp_axis, ttnn.Topology.Linear, 1, fp32_dest_acc_en))
+
+
+ROPE_SHAPES = [SHAPES[0], SHAPES[3], SHAPES[4], pytest.param(_inputs(2560, KIMI), id="kimi_S2560_rope_rows_chunked")]
+
+
+@pytest.mark.parametrize("device_params", [FABRIC_PARAMS], indirect=True, ids=["fabric_2d_torus_xy"])
+@pytest.mark.parametrize("mesh_device", [system_mesh_shape()], indirect=True, ids=["system_mesh"])
+@pytest.mark.parametrize("fp32_dest_acc_en", [False, True], ids=["bf16_dest", "fp32_dest"])
+@pytest.mark.parametrize("inputs", ROPE_SHAPES)
+def test_indexer_fused_rope_hadamard(inputs, fp32_dest_acc_en, mesh_device):
+    _run_schedule(mesh_device, inputs, _axes(0, ttnn.Topology.Linear, 1, fp32_dest_acc_en, "rope_hadamard"))
 
 
 RING_MESHES = [
