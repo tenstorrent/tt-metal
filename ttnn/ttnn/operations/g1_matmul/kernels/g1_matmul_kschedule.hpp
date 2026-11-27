@@ -15,10 +15,10 @@
 // bit-identical on the raw walk. (Moving the ragged block first instead was measured NULL: the next full block
 // lands too late behind it.)
 //
-// Every delivery still occupies one nominal CB slot (block_m x block_k A, block_k x block_n B); push / pop counts
-// are nominal. GM_COMPACT_A = 1 (raw K-walk only: compute_kernel_lib::matmul_block strides A rows by block_k) lays
-// A out with row stride kv (the delivery's K width), so an R1a line injector multicasts only block_m * kv A tiles.
-// B's slot is K-row-major, so the valid tiles of a short delivery are always a prefix (kv * block_n).
+// Every delivery still occupies one nominal CB slot (block_m x block_k A, block_k x block_n B) with A at row stride
+// block_k; push / pop counts are nominal. B's slot is K-row-major, so the valid tiles of a short delivery are
+// always a prefix (kv * block_n). (The seed's GM_COMPACT_A, A at the delivery's row stride, served only the
+// epilogue walks, which this op's API cannot reach.)
 // With GM_K_RAMP = 0 the schedule is exactly the legacy [block_k.., last_block_k] (R2 / R3 / R4, R1b, residency,
 // one-K-block walks, and the R1a helper walk -- see the host's k_head_ramp()).
 #include <cstdint>
@@ -26,15 +26,10 @@
 #ifndef GM_K_RAMP
 #define GM_K_RAMP 0
 #endif
-#ifndef GM_COMPACT_A
-#define GM_COMPACT_A 0
-#endif
 
 namespace gm_ks {
 
 constexpr bool ramp = GM_K_RAMP != 0;
-constexpr bool compact_a = GM_COMPACT_A != 0;
-static_assert(!compact_a || ramp);
 
 template <uint32_t bk>
 constexpr uint32_t head_at(uint32_t i) {

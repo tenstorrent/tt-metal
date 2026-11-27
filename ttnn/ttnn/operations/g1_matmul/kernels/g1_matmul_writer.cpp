@@ -50,8 +50,6 @@
 #include "ttnn/ttnn/operations/g1_matmul/kernels/g1_matmul_ds_act.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
 #include "ttnn/ttnn/operations/g1_matmul/kernels/tail_split.hpp"
-#include "ttnn/ttnn/operations/g1_matmul/kernels/out_chunks.hpp"
-#include "ttnn/ttnn/operations/g1_matmul/kernels/a_segments.hpp"
 #include "ttnn/ttnn/operations/g1_matmul/kernels/line_stream.hpp"
 #include "ttnn/ttnn/operations/g1_matmul/kernels/g1_matmul_kschedule.hpp"
 #include "g1_matmul_rx_split.hpp"
@@ -153,58 +151,17 @@ void kernel_main() {
     const uint32_t nb_m = get_arg_val<uint32_t>(arg++);
     const uint32_t nb_n = get_arg_val<uint32_t>(arg++);
     const uint32_t tensor_m_tiles = get_arg_val<uint32_t>(arg++);
-    // Output tiles per tile row of one output tensor (N_out, or N_out / chunks for a split output).
+    // Output tiles per tile row (N_out).
     const uint32_t out_n_tiles = get_arg_val<uint32_t>(arg++);
     // R4 A rounds: the A shard's L1 address. R1b: A's buffer address.
     [[maybe_unused]] const uint32_t a_addr = act_mode != 0 ? get_arg_val<uint32_t>(arg++) : 0;
     [[maybe_unused]] const uint32_t tensor_k_tiles =
         (act_stream || act_line) ? get_arg_val<uint32_t>(arg++) : 0;  // R1b / R1a split
-    // Refinement 14: R1b's A as K segments (a_segments.hpp): the segment table follows (GM_A_SEGMENTS > 1).
-    [[maybe_unused]] a_segments::Table a_tab{};
-    if constexpr (act_stream || act_line) {
-        a_tab = a_segments::read_table(a_addr, tensor_k_tiles, arg);
-    }
-    // Refinement 13 split output: chunk 0 is out_addr, chunks 1.. follow (out_chunks.hpp).
-    const out_chunks::Table out_tab = out_chunks::read_table(out_addr, out_n_tiles, arg);
     // Perf 1 (tournament 2) tail policy: the host's per-core reader share of the tail (GM_TAIL_POLICY; else
     // TAIL_NC_PCT).
     const tail_split::Policy tail_pol = tail_split::read_policy(arg);
-#ifdef GM_SWX
-    // t2p2_swiglu_bank_exchange (host BANK_LOCAL_SWIGLU_XCHG): swiglu on one-column bank units -- a core's block is
-    // all gate columns (role 0) or all up columns (role 1). Per block, after its K-walk, each core writes the partner
-    // rows of its accumulated block (cb_partials, partials format) into its partners' GM_SWX_CB at the same block
-    // positions (same L1 address on every core: one block, the write pointer never leaves the base), bumps their DATA
-    // by the tiles sent, then waits for its own DATA and fronts GM_SWX_CB to compute. The gate core keeps rows
-    // [0, GM_SWX_ROWS) and sends the rest, the up core sends rows [0, GM_SWX_ROWS) and keeps the rest (one-sided:
-    // GM_SWX_ROWS == block_m, the up core keeps none: its writer pops the partials and writes no output). READY: a
-    // receiver frees GM_SWX_CB (reserve) and signals each partner once per block before the walk.
-    // Table: role, expected tiles per block, parts, 5 words per part (noc x, noc y, my col, partner col, cols).
-    // The tail write split is off under GM_SWX: this RISC writes every output row of the core.
-    constexpr uint32_t swx_cb = GM_SWX_CB;
-    constexpr uint32_t swx_pcb = GM_SWX_PARTIALS_CB;
-    constexpr uint32_t swx_tile_bytes = GM_SWX_TILE_BYTES;
-    constexpr uint32_t swx_block_n = out_block_n_tiles;  // one output column per B column
-    constexpr uint32_t swx_blk_tiles = block_m_tiles * swx_block_n;
-    constexpr uint32_t swx_rows = GM_SWX_ROWS;
-    static_assert(swx_rows == block_m_tiles || 2 * swx_rows == block_m_tiles);
-    const uint32_t swx_role = get_arg_val<uint32_t>(arg++);  // 0 gate, 1 up, 2 idle (no columns)
-    const bool swx_up = swx_role == 1;
-    const uint32_t swx_expect = get_arg_val<uint32_t>(arg++);
-    const uint32_t swx_nparts = get_arg_val<uint32_t>(arg++);
-    const uint32_t swx_part0 = arg;
-    auto swx_part = [&](uint32_t p, uint32_t i) { return get_arg_val<uint32_t>(swx_part0 + 5 * p + i); };
-    const uint32_t swx_ready = get_semaphore(GM_SWX_SEM_READY);
-    const uint32_t swx_data = get_semaphore(GM_SWX_SEM_DATA);
-    // rows this core sends / keeps (output rows of each block: [swx_row0, swx_row0 + swx_out_rows))
-    const uint32_t swx_send_lo = swx_up ? 0 : swx_rows;
-    const uint32_t swx_send_hi = swx_up ? swx_rows : block_m_tiles;
-    const uint32_t swx_row0 = swx_up ? swx_rows : 0;
-    const uint32_t swx_out_rows = swx_role == 2 ? 0 : swx_up ? block_m_tiles - swx_rows : swx_rows;
-    const bool swx_sends = swx_send_hi > swx_send_lo && swx_nparts != 0;
-    uint32_t swx_seq = 0;
-#endif
-
     [[maybe_unused]] const auto a_acc = TensorAccessor(a_args, a_addr, a_page_bytes);
+    const auto out_acc = TensorAccessor(out_args, out_addr, o_page_bytes);
 
     constexpr auto mc_act = dataflow_kernel_lib::
         McastArgs<get_named_compile_time_arg_val("act_ct_offset"), get_named_compile_time_arg_val("act_rt_offset")>();
@@ -212,8 +169,7 @@ void kernel_main() {
     static_assert(!(act_stream || act_line) || block_batches == 1);
     static_assert(!act_line || (!act_resident && act_ahead == 1));
     // K deliveries of a block (the Perf 2 head ramp, g1_matmul_kschedule.hpp, on the R1a split A line only; the
-    // identity [block_k.., last] everywhere else): an A round is one delivery, laid out with row stride block_k, or
-    // the delivery's width kv under GM_COMPACT_A.
+    // identity [block_k.., last] everywhere else): an A round is one delivery, laid out with row stride block_k.
     // (Writers without an A stream carry placeholder K args: give them the trivially consistent nominal schedule.)
     using KS = gm_ks::Sched<block_k_tiles, num_k_blocks, (act_line || act_stream) ? last_block_k_tiles : block_k_tiles>;
     static_assert(!gm_ks::ramp || act_line);
@@ -234,29 +190,14 @@ void kernel_main() {
     // R1b: A K-block j of the block rows starting at `blk_r0` (`blk_rows` valid) into the ring slot at `l1_slot`.
     [[maybe_unused]] auto read_act_kblock = [&](uint32_t l1_slot, uint32_t blk_r0, uint32_t blk_rows, uint32_t j) {
         const uint32_t k_valid = (j == num_k_blocks - 1) ? last_block_k_tiles : block_k_tiles;
-        if constexpr (a_segments::num > 1) {
-            const a_segments::Pos at = a_segments::locate(a_tab, j * block_k_tiles);
-            for (uint32_t r = 0; r < blk_rows; ++r) {
-                a_segments::read_row(
-                    a_args,
-                    a_tab,
-                    a_page_bytes,
-                    a_tile_bytes,
-                    l1_slot + r * block_k_tiles * a_tile_bytes,
-                    row0 + blk_r0 + r,
-                    at,
-                    k_valid);
-            }
-        } else {
-            for (uint32_t r = 0; r < blk_rows; ++r) {
-                const uint32_t page = (row0 + blk_r0 + r) * tensor_k_tiles + j * block_k_tiles;
-                uint32_t l1 = l1_slot + r * block_k_tiles * a_tile_bytes;
-                for (uint32_t k = 0; k < k_valid; ++k) {
+        for (uint32_t r = 0; r < blk_rows; ++r) {
+            const uint32_t page = (row0 + blk_r0 + r) * tensor_k_tiles + j * block_k_tiles;
+            uint32_t l1 = l1_slot + r * block_k_tiles * a_tile_bytes;
+            for (uint32_t k = 0; k < k_valid; ++k) {
 #ifndef GM_ABLATE_A
-                    noc_async_read(a_acc.get_noc_addr(page + k), l1, a_tile_bytes);
+                noc_async_read(a_acc.get_noc_addr(page + k), l1, a_tile_bytes);
 #endif
-                    l1 += a_tile_bytes;
-                }
+                l1 += a_tile_bytes;
             }
         }
     };
@@ -323,20 +264,15 @@ void kernel_main() {
             return;
         }
         act_pending += act_injectors;
-        if constexpr (a_segments::num > 1) {
-            MaybeDeviceZoneScope("wr_a_issue");
-            issue_turn(p);  // segmented A: one burst
-        } else {
-            uint32_t blk_r0, blk_rows;
-            round_rows(p, blk_r0, blk_rows);
-            const uint32_t j = p % num_k_blocks;
-            cur_turn = p;
-            cur_kv = (j == num_k_blocks - 1) ? last_block_k_tiles : block_k_tiles;
-            cur_left = blk_rows * cur_kv;
-            cur_page = (row0 + blk_r0) * tensor_k_tiles + j * block_k_tiles;
-            cur_l1 = act_ring_base + (p % act_cb_blocks) * act_block_bytes;
-            cur_k = 0;
-        }
+        uint32_t blk_r0, blk_rows;
+        round_rows(p, blk_r0, blk_rows);
+        const uint32_t j = p % num_k_blocks;
+        cur_turn = p;
+        cur_kv = (j == num_k_blocks - 1) ? last_block_k_tiles : block_k_tiles;
+        cur_left = blk_rows * cur_kv;
+        cur_page = (row0 + blk_r0) * tensor_k_tiles + j * block_k_tiles;
+        cur_l1 = act_ring_base + (p % act_cb_blocks) * act_block_bytes;
+        cur_k = 0;
     };
     // R1a split lines: this core's A row line (rotating injectors); round r = (block, K-block) of the walk.
     constexpr uint32_t a_line_span = act_line ? mc_act.num_senders : 1;
@@ -352,30 +288,14 @@ void kernel_main() {
         }
         const uint32_t n = (k_hi < kv ? k_hi : kv) - k_lo;
         const uint32_t k0 = KS::k0(d) + k_lo;
-        const uint32_t a_stride = gm_ks::compact_a ? kv : block_k_tiles;
-        if constexpr (a_segments::num > 1) {
-            const a_segments::Pos at = a_segments::locate(a_tab, k0);
-            for (uint32_t rr = 0; rr < blk_rows; ++rr) {
-                a_segments::read_row(
-                    a_args,
-                    a_tab,
-                    a_page_bytes,
-                    a_tile_bytes,
-                    l1 + (rr * a_stride + k_lo) * a_tile_bytes,
-                    row0 + blk_r0 + rr,
-                    at,
-                    n);
-            }
-        } else {
-            for (uint32_t rr = 0; rr < blk_rows; ++rr) {
-                const uint32_t page = (row0 + blk_r0 + rr) * tensor_k_tiles + k0;
-                uint32_t dst = l1 + (rr * a_stride + k_lo) * a_tile_bytes;
-                for (uint32_t k = 0; k < n; ++k) {
+        for (uint32_t rr = 0; rr < blk_rows; ++rr) {
+            const uint32_t page = (row0 + blk_r0 + rr) * tensor_k_tiles + k0;
+            uint32_t dst = l1 + (rr * block_k_tiles + k_lo) * a_tile_bytes;
+            for (uint32_t k = 0; k < n; ++k) {
 #ifndef GM_ABLATE_A
-                    noc_async_read(a_acc.get_noc_addr(page + k), dst, a_tile_bytes);
+                noc_async_read(a_acc.get_noc_addr(page + k), dst, a_tile_bytes);
 #endif
-                    dst += a_tile_bytes;
-                }
+                dst += a_tile_bytes;
             }
         }
     };
@@ -425,22 +345,11 @@ void kernel_main() {
             for (uint32_t nbk = 0; nbk < nb_n; ++nbk) {
                 const uint32_t blk_c0 = nbk * out_block_n_tiles;
                 const uint32_t blk_cols = block_extent(cols_valid, blk_c0, out_block_n_tiles);
-                const out_chunks::Col blk_col = out_chunks::locate(out_tab, col0 + blk_c0 * GM_OUT_STRIDE);
-#ifdef GM_SWX
-                if (swx_expect != 0) {
-                    MaybeDeviceZoneScope("wr_swx_ready");
-                    cb_reserve_back(swx_cb, swx_blk_tiles);  // compute released the previous block
-                    for (uint32_t p = 0; p < swx_nparts; ++p) {
-                        noc_semaphore_inc(get_noc_addr(swx_part(p, 0), swx_part(p, 1), swx_ready), 1);
-                    }
-                }
-#endif
+                const uint32_t blk_col = col0 + blk_c0 * GM_OUT_STRIDE;
                 if constexpr (act_line) {
                     for (uint32_t d = 0; d < k_deliveries; ++d) {
-                        // Only the delivery's valid A tiles go on the wire under GM_COMPACT_A (else the full slot).
-                        const uint32_t bytes =
-                            (gm_ks::compact_a ? block_m_tiles * KS::kv(d) : act_block_tiles) * a_tile_bytes;
-                        gm_line::round_if<act_line>(a_line, noc, a_sender, a_receiver, a_line_read, bytes);
+                        gm_line::round_if<act_line>(
+                            a_line, noc, a_sender, a_receiver, a_line_read, act_block_tiles * a_tile_bytes);
                     }
                 }
                 if constexpr (act_stream) {
@@ -520,29 +429,14 @@ void kernel_main() {
                                     ring_base + ((act_seq + j - issued_from) % act_cb_blocks) * act_block_bytes;
                                 const uint32_t k_valid = (j == num_k_blocks - 1) ? last_block_k_tiles : block_k_tiles;
                                 dataflow_kernel_lib::set_read_trid(noc, j % act_ahead + 1);
-                                if constexpr (a_segments::num > 1) {
-                                    const a_segments::Pos at = a_segments::locate(a_tab, j * block_k_tiles);
-                                    for (uint32_t r = 0; r < blk_rows; ++r) {
-                                        a_segments::read_row(
-                                            a_args,
-                                            a_tab,
-                                            a_page_bytes,
-                                            a_tile_bytes,
-                                            l1_slot + r * block_k_tiles * a_tile_bytes,
-                                            row0 + blk_r0 + r,
-                                            at,
-                                            k_valid);
-                                    }
-                                } else {
-                                    for (uint32_t r = 0; r < blk_rows; ++r) {
-                                        const uint32_t page = (row0 + blk_r0 + r) * tensor_k_tiles + j * block_k_tiles;
-                                        uint32_t l1 = l1_slot + r * block_k_tiles * a_tile_bytes;
-                                        for (uint32_t k = 0; k < k_valid; ++k) {
+                                for (uint32_t r = 0; r < blk_rows; ++r) {
+                                    const uint32_t page = (row0 + blk_r0 + r) * tensor_k_tiles + j * block_k_tiles;
+                                    uint32_t l1 = l1_slot + r * block_k_tiles * a_tile_bytes;
+                                    for (uint32_t k = 0; k < k_valid; ++k) {
 #ifndef GM_ABLATE_A
-                                            noc_async_read(a_acc.get_noc_addr(page + k), l1, a_tile_bytes);
+                                        noc_async_read(a_acc.get_noc_addr(page + k), l1, a_tile_bytes);
 #endif
-                                            l1 += a_tile_bytes;
-                                        }
+                                        l1 += a_tile_bytes;
                                     }
                                 }
                             };
@@ -581,77 +475,6 @@ void kernel_main() {
                         }
                     }
                 }
-#ifdef GM_SWX
-                ++swx_seq;
-                {
-                    {
-                        MaybeDeviceZoneScope("wr_swx_wait_partials");
-                        cb_wait_front(swx_pcb, swx_blk_tiles);
-                    }
-                    if (swx_sends) {
-                        {
-                            MaybeDeviceZoneScope("wr_swx_wait_ready");
-                            noc_semaphore_wait_min(
-                                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(swx_ready), swx_nparts * swx_seq);
-                        }
-                        MaybeDeviceZoneScope("wr_swx_send");
-                        const uint32_t src = get_read_ptr(swx_pcb);
-                        const uint32_t dst = get_write_ptr(swx_cb);
-                        for (uint32_t p = 0; p < swx_nparts; ++p) {
-                            const uint32_t x = swx_part(p, 0), y = swx_part(p, 1), c_me = swx_part(p, 2),
-                                           c_peer = swx_part(p, 3), n = swx_part(p, 4);
-                            for (uint32_t r = swx_send_lo; r < swx_send_hi; ++r) {
-                                noc_async_write(
-                                    src + (r * swx_block_n + c_me) * swx_tile_bytes,
-                                    get_noc_addr(x, y, dst + (r * swx_block_n + c_peer) * swx_tile_bytes),
-                                    n * swx_tile_bytes);
-                            }
-                        }
-                        noc_async_write_barrier();
-                        for (uint32_t p = 0; p < swx_nparts; ++p) {
-                            noc_semaphore_inc(
-                                get_noc_addr(swx_part(p, 0), swx_part(p, 1), swx_data),
-                                (swx_send_hi - swx_send_lo) * swx_part(p, 4));
-                        }
-                    }
-                    if (swx_out_rows == 0) {
-                        cb_pop_front(swx_pcb, swx_blk_tiles);  // one-sided up / idle core: compute runs no epilogue
-                    }
-                    if (swx_expect != 0) {
-                        {
-                            MaybeDeviceZoneScope("wr_swx_wait_data");
-                            noc_semaphore_wait_min(
-                                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(swx_data), swx_expect * swx_seq);
-                        }
-                        cb_push_back(swx_cb, swx_blk_tiles);
-                    }
-                    // the core's output rows, one row of out_block_n tiles per compute push
-                    for (uint32_t r = 0; r < swx_out_rows; ++r) {
-                        {
-                            MaybeDeviceZoneScope("wr_wait_out");
-                            cb_wait_front(cb_output_tiles, out_block_n_tiles);
-                        }
-                        const uint32_t blk_row = swx_row0 + r;
-                        if (blk_row < blk_rows) {
-                            MaybeDeviceZoneScope("wr_write");
-                            out_chunks::write_row(
-                                out_args,
-                                out_tab,
-                                o_page_bytes,
-                                o_tile_bytes,
-                                get_read_ptr(cb_output_tiles),
-                                (b0 + blk_b0) * tensor_m_tiles + row0 + blk_r0 + blk_row,
-                                blk_col,
-                                blk_cols,
-                                [&](uint32_t) { return true; },
-                                GM_OUT_STRIDE);
-                            noc_async_writes_flushed();
-                        }
-                        cb_pop_front(cb_output_tiles, out_block_n_tiles);
-                    }
-                    continue;  // (the generic output loop below is the non-exchange path)
-                }
-#endif
                 const bool last_block = bb + 1 == nb_b && mb + 1 == nb_m && nbk + 1 == nb_n;
                 for (uint32_t bi = 0; bi < block_batches; ++bi) {
                     const bool batch_valid = bi < blk_b_valid;
@@ -682,10 +505,9 @@ void kernel_main() {
                                 if (blk_row >= blk_rows) {
                                     break;
                                 }
-                                out_chunks::write_row(
-                                    out_args,
-                                    out_tab,
-                                    o_page_bytes,
+                                out_rows::write_row(
+                                    out_acc,
+                                    out_n_tiles,
                                     o_tile_bytes,
                                     l1_base + r * out_block_n_tiles * o_tile_bytes,
                                     batch * tensor_m_tiles + row0 + blk_r0 + blk_row,
@@ -712,7 +534,4 @@ void kernel_main() {
     }
     MaybeDeviceZoneScope("wr_final_barrier");
     noc_async_write_barrier();
-#ifdef GM_SWX
-    noc_async_atomic_barrier();  // the READY / DATA increments left
-#endif
 }

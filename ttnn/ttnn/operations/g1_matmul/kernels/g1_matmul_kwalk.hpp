@@ -27,7 +27,7 @@
 //     no per-row-group reserve/push and no per-K-block drain wait/pop on the UNPACK thread (which made
 //     the unpacker wait for the packer to finish each K-block before unpacking the next).
 //  The packer data format / L1-acc state is also set once (K-block 0 / 1) instead of per subblock.
-//  3. stream_out (epilogue none): the last K-block pushes the partials row group by row group and the identity
+//  3. Streamed output: the last K-block pushes the partials row group by row group and the identity
 //     copy (copy_tile -> pack_tile, the same numerics as the CopyTile -> PackTile chain) moves each fronted row
 //     group to the output CB one row group behind the walk, so the output leaves during the last K-block instead
 //     of after the walk. The helper has no "accumulate in an L1 partials block, emit per row group on the last
@@ -171,9 +171,8 @@ ALWI void copy_tiles(uint32_t partials_cb, uint32_t out_cb, uint32_t src0, uint3
 
 // Accumulate one (in0_num_subblocks x sb_h) x (in1_num_subblocks x sb_w) block over the gm_ks K deliveries into
 // partials_cb (fp32, packer L1 acc), tile row-major, row stride block_n. Waits / pops in0 and in1 per K-block;
-// reserves the whole block in partials_cb before. stream_out == false: pushes it after (it ends fronted there
-// for the epilogue). stream_out == true (epilogue none): see the head comment (3.); out_cb receives the
-// block row group by row group (reserve / push per row group) and partials_cb ends empty.
+// reserves the whole block in partials_cb before. See the head comment (3.): out_cb receives the block row group by
+// row group (reserve / push per row group) and partials_cb ends empty.
 // Leaves packer L1 accumulation enabled (caller disables it, as with the helper).
 template <
     uint32_t sb_h,
@@ -183,14 +182,13 @@ template <
     uint32_t block_k,
     uint32_t num_k_blocks,
     uint32_t last_block_k,
-    bool stream_out = false,
     typename In0SourceFn = DefaultIn0,
     typename PostKBlockFn = NoPostKBlock>
 ALWI void matmul_accumulate_interm(
     uint32_t in0_cb,
     uint32_t in1_cb,
     uint32_t partials_cb,
-    uint32_t out_cb = 0,
+    uint32_t out_cb,
     In0SourceFn in0_source = {},
     PostKBlockFn post_k_block = {}) {
     constexpr uint32_t block_m = in0_num_subblocks * sb_h;
@@ -212,7 +210,6 @@ ALWI void matmul_accumulate_interm(
     using KS = gm_ks::Sched<block_k, num_k_blocks, last_block_k>;
     for (uint32_t kb = 0; kb < KS::n; ++kb) {
         const uint32_t inner = KS::kv(kb);
-        const uint32_t a_stride = gm_ks::compact_a ? inner : block_k;  // A slot row stride (tiles)
         const uint32_t a_cb = in0_source(kb, in0_cb);
         const bool last_kb = kb == KS::n - 1;
         cb_wait_front(a_cb, in0_block_tiles);
@@ -224,7 +221,7 @@ ALWI void matmul_accumulate_interm(
             for (uint32_t n = 0; n < in1_num_subblocks; ++n) {
                 tile_regs_acquire();
                 MATH((pass_begin<sb_h, sb_w>(in0_cb, in1_cb)));
-                uint32_t in0_index = m * sb_h * a_stride;
+                uint32_t in0_index = m * sb_h * block_k;
                 uint32_t in1_index = n * sb_w;
                 for (uint32_t k = 0; k < inner; ++k) {
 #ifndef SKIP_COMPUTE
@@ -236,8 +233,8 @@ ALWI void matmul_accumulate_interm(
                 }
                 tile_regs_commit();
                 tile_regs_wait();
-                // stream_out pushes row groups on the last K-block: offsets are relative to the moving write ptr
-                const uint32_t pushed = (stream_out && last_kb) ? m * rg_tiles : 0;
+                // the last K-block pushes row groups: offsets are relative to the moving write ptr
+                const uint32_t pushed = last_kb ? m * rg_tiles : 0;
                 const uint32_t col_base = m * rg_tiles + n * sb_w - pushed;
                 for (uint32_t r = 0; r < sb_h; ++r) {
                     for (uint32_t c = 0; c < sb_w; ++c) {
@@ -246,7 +243,7 @@ ALWI void matmul_accumulate_interm(
                 }
                 tile_regs_release();
             }
-            if constexpr (stream_out) {
+            {
                 if (last_kb) {
                     cb_push_back(partials_cb, rg_tiles);
                     if (m > 0) {  // copy the previous row group, one behind the walk
@@ -273,7 +270,7 @@ ALWI void matmul_accumulate_interm(
         cb_pop_front(in1_cb, in1_block_tiles);
         post_k_block(kb, KS::n, last_kb);
     }
-    if constexpr (stream_out) {
+    {
         // the last row group: the only serialized part of the streamed copy (the others ride the last K-block).
         // PERMANENT zone (free with the profiler off); one execution per block, as the old per-block cmp_epilogue.
         // OCCUPANCY: includes the wait on the packer's last row group and the reserve on out_cb (writer drain).
@@ -287,8 +284,6 @@ ALWI void matmul_accumulate_interm(
         copy_tiles<copy_batch>(partials_cb, out_cb, 0, 0, rg_tiles);
         cb_push_back(out_cb, rg_tiles);
         cb_pop_front(partials_cb, rg_tiles);
-    } else {
-        cb_push_back(partials_cb, block_tiles);
     }
 }
 

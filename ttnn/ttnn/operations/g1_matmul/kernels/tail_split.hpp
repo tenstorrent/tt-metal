@@ -29,7 +29,7 @@
 #endif
 // GM_TAIL_POLICY (Perf 1 of tournament 2, host TAIL_POLICY): the host's per-core tail policy for the bank-local
 // split with a DRAM output -- the reader's tile count of every tail row, instead of TAIL_NC_PCT -- arrives as one
-// runtime arg right after the output chunk table, on both RISCs. Each RISC keeps its own NoC's DRAM endpoints.
+// runtime arg right after the output region args, on both RISCs. Each RISC keeps its own NoC's DRAM endpoints.
 // Absent (0): TAIL_NC_PCT.
 #ifndef GM_TAIL_POLICY
 #define GM_TAIL_POLICY 0
@@ -87,3 +87,30 @@ FORCE_INLINE uint32_t read(uint32_t addr) {
     return *word(addr);
 }
 }  // namespace tail_split
+
+namespace out_rows {
+// Write `cols` consecutive block tiles of output tile row `trow` (batch * tensor_m_tiles + row), block column 0 at
+// output column `col`, from L1 tiles packed `tile_bytes` apart at `l1`, through the output's TensorAccessor `acc`
+// (`row_tiles` = output tiles per tile row). `owns(n)` selects the tiles this RISC writes (n = 0 .. cols-1); the
+// others are skipped. `stride` (Refinement 15, the R1b bank-local stream): block column n lands at output column
+// col + n * stride. Shared by the writer and the reader's tail share (one source of the output page map).
+template <typename Acc, typename Owns>
+FORCE_INLINE void write_row(
+    const Acc& acc,
+    uint32_t row_tiles,
+    uint32_t tile_bytes,
+    uint32_t l1,
+    uint32_t trow,
+    uint32_t col,
+    uint32_t cols,
+    Owns owns,
+    uint32_t stride = 1) {
+    const uint32_t page = trow * row_tiles + col;
+    for (uint32_t n = 0; n < cols; ++n) {
+        if (owns(n)) {
+            noc_async_write(l1, acc.get_noc_addr(page + n * stride), tile_bytes);
+        }
+        l1 += tile_bytes;
+    }
+}
+}  // namespace out_rows

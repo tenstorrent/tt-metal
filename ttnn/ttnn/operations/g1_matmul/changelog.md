@@ -1594,3 +1594,35 @@ The exchange itself uses no raw LLK: standard dataflow API (`noc_async_write`, s
 
 ### Helper bypasses
 None. The B delivery uses `dataflow_kernel_lib` `McastArgs` faces (one-shot fixed sender; parked: rotating + Counter). A uses `TensorAccessor` plus `set_read_trid` / `async_read_barrier_with_trid`. Compute is unchanged.
+
+---
+
+# g1_matmul (this run): the `ttnn.matmul` API on the seed
+
+## Phase 0 — g1_matmul API + dead seed paths removed
+- **Date**: 2026-11-27
+- **What was done** (op_design.md, "Phase 0 delta from the seed"):
+  - `g1_matmul.py` rewritten for ttnn.matmul's signature: `transpose_a/b`, `memory_config`, `dtype`,
+    `program_config` (never read; `fused_activation` set → ValueError), `activation`, `compute_kernel_config`,
+    `core_grid` (never read). Validation order per the design: rank 0 ValueError, rank 1 UnsupportedAxisValue,
+    contract ValueErrors (K after the transposes, the batch-rule table, fused_activation, non-str activation),
+    `validate()` (SUPPORTED, then EXCLUSIONS), then the regime layout gates.
+  - Registry axes mirror `axes.py::classify_call`: `placement` (dram_sharded now also checks A is L1
+    width-sharded), `output_placement`, `transpose_a/b`, `activation`, `output_dtype`; `tag_weight_batch`
+    gains `batched_shared_a`. EXCLUSIONS = the design's table (15 cells).
+  - `memory_config=None` is DRAM interleaved for every placement; a sharded config without a shard spec gets
+    the regime's spec (HS / BS / DS pickers). Output shape from the batch-rule table (B's extra leading 1s).
+  - Dead paths removed (host + kernels): the bias / bias_relu / swiglu / addcmul epilogues and their CBs
+    (indices 2-4, 25), the swiglu partner exchange (GM_SWX, BANK_LOCAL_SWIGLU*), `g1_matmul_swiglu_sfpu.hpp`,
+    the split output (`out_chunks.hpp`, GM_OUT_CHUNKS), A as K segments (`a_segments.hpp`, GM_A_SEGMENTS),
+    the R2a / R3a / R1 B-channel row tails (GM_BS_ROW_TAIL, row rounds), and GM_COMPACT_A (served only the
+    epilogue raw walk). The raw K-walk now always streams its output (the former epilogue-none mode). The
+    single output row write lives in `tail_split.hpp::out_rows::write_row`, shared by writer and reader tail.
+  - Kept unchanged: split cost model, L1 solve, every regime (R1 / R1a / R1b / R1d / R1e, R2 / R2a, R3 / R3a,
+    R4), the head ramp, the tail write split / policy, `l1_cb_budget`.
+- **Tests**: acceptance `test_g1_matmul.py` 64 passed / 39 xfailed (every xfail a TARGET support refusal) in
+  both `--dev` and production mode; `eval/golden_tests/g1_matmul/test_regression.py` 10 passed / 4 xfailed.
+- **SUPPORTED at Phase 0**: dtype bf16 / bf8b / fp32; weight_dtype bf16 / bf8b / bf4b; TILE; fp32_dest_acc_en
+  both; placement interleaved / height_sharded / block_sharded / dram_sharded; transpose_a / transpose_b False;
+  activation "none"; output_dtype none / bf16 / bf8b / fp32; output_placement follows_a; alignment tile_aligned /
+  m_non_aligned; weight_batch single / batched.

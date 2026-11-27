@@ -49,9 +49,6 @@ TILE = 32
 # ---- CB indices (op_design.md, Circular Buffers) ----
 CB_ACT_TILES = 0  # A K-blocks, reader -> compute
 CB_WEIGHT_TILES = 1  # B K-blocks, reader -> compute
-CB_BIAS_ROW = 2  # bias N-block row (bias / bias_relu), reader -> compute, one per block
-CB_GATE_ROW = 3  # gate N-block row (addcmul), reader -> compute, one per block
-CB_RESIDUAL_TILES = 4  # residual row groups (addcmul), reader -> compute
 CB_ACT_SHARD = 5  # R3: A's own L1 shard (zero-copy), reader (push only) -> compute (own K-block)
 # R1a split lines (Refinement 16): one K-block staging buffer per line stream, raw scratch of ONE RISC (no CB protocol):
 # the injector reads its next turn there, then multicasts it into the line's ring slot.
@@ -59,23 +56,12 @@ CB_ACT_STAGE = 6  # A row line, writer
 CB_WEIGHT_STAGE = 7  # B column line, reader
 CB_OUTPUT_TILES = 16  # output row groups, compute -> writer
 CB_OUTPUT_SHARD = 17  # R4: the output's own L1 shard (zero-copy), compute -> writer (wait/pop only)
-CB_PARTIALS = 24  # K-accumulator (packer L1 acc), compute -> compute; num_k_blocks > 1 or epilogue != none
-CB_XCHG = 25  # swiglu partner exchange: the up partner's accumulated up block (partials format), NoC -> compute
-
-# ---- Epilogue kinds (compile-time arg shared by reader and compute) ----
-EPILOGUES = {"none": 0, "bias": 1, "bias_relu": 2, "swiglu": 3, "addcmul": 4}
+CB_PARTIALS = 24  # K-accumulator (packer L1 acc), compute -> compute; num_k_blocks > 1 only
 
 # ---- Buffer-depth knobs ----
 DEPTH_ACT = 2  # A K-blocks in flight
 DEPTH_WEIGHT = 2  # B K-blocks in flight
 DEPTH_OUT = 2  # output row groups in flight
-DEPTH_RESIDUAL = 2  # residual row groups in flight (addcmul)
-# Epilogue chain DEST lanes per acquire (eltwise_chain block_size; the chain clamps it to DEST).
-EPILOGUE_BLOCK_TILES = 4
-# swiglu silu precision knob: the fp32-precision sigmoid (exp polynomial + Newton reciprocal per row)
-# made the epilogue SFPU-bound. With a non-fp32 output the bf16-precision sigmoid is enough (the output
-# rounding dominates); a float32 output always keeps the fp32 sigmoid.
-SWIGLU_FAST_SILU = True
 
 # ---- Blocking knobs ----
 BLOCK_K_FLOOR = 8  # smallest K-block the solve accepts (clamped to tensor_k_tiles)
@@ -134,9 +120,9 @@ R1A_SPLIT_RAMP = True
 R1A_LINE_WINDOW = 2
 # ... and at round 0 a later turn spreads its share over this many extra rounds (round 0's own read stays ahead).
 R1A_LINE_STARTUP_SHARE = 1
-# Epilogue-none K-walk (Refinement 11): True runs an R1 / R1a / R1b epilogue-none multi-K-block walk with 1 x sb_w
+# Raw K-walk (Refinement 11): True runs an R1 / R1a / R1b multi-K-block walk with sb_h x sb_w
 # subblocks on the raw K-walk (kw::matmul_accumulate_interm, Perf 1: no per-tile DEST-offset write) into
-# cb_partials, then an identity copy to the output, instead of matmul_block<Out>'s last-K-block partials reload.
+# cb_partials, streaming each last-K-block row group to the output, instead of matmul_block<Out>'s last-K-block partials reload.
 # False: the helper walk. Measured: FLUX single QKV / out 1176 -> 1121 / 1492 -> 1428 us, Qwen prefill qkvg
 # M = 4096 390 -> 374 us; on walks whose data movement binds, the copy tail (serialized after the walk, where the
 # helper's reload overlapped its last K-block) loses 2-4% (text-encoder qkv / o_proj, Qwen M = 512 in_proj), so
@@ -170,8 +156,8 @@ R1_A_STAGGER = True
 # it (dec res3 8192x512x64 on 37 cores 12.4 -> 16.8 us at 2; res3.0 conv1 on 27 cores 41.2 -> 44.4).
 R1_A_INFLIGHT_MIN_CORES = 64
 # B multicast on a plain R1 walk with B resident (Refinement 19): one injector per rectangle of the split's cores
-# reads B (+ the bias / gate row in cb_weight_tiles' tail) once and multicasts it handshake-free (the walk's only B
-# delivery). False: every core reads all of B and the row itself -- the same pages from every core, a bank-serialized
+# reads B once and multicasts it handshake-free (the walk's only B delivery). False: every core reads all of B
+# itself -- the same pages from every core, a bank-serialized
 # DRAM hot spot on a split over the whole grid (res3.0 conv1 32768x256x128 on 103 cores: ~17 us).
 R1_B_MCAST = True
 R1_B_INJECTOR = 0  # the group core (row-major) that reads and multicasts
@@ -313,8 +299,8 @@ ACT_STREAM_NOC = ttnn.NOC.NOC_1
 # bank. Small-M weight streaming was bound by the B stream's per-tile reads (Qwen3.8 M = 128 gate_up: 576 B bfp4
 # pages, 25 MB at ~300 GB/s, the slowest cores 3x behind the fastest), and its flat 1-D split is two rectangles,
 # so the A broadcast went out twice. True: the split candidate `bank` -- the whole compute grid (one multicast
-# rectangle), each core owning a run of bank-strided units (B columns; swiglu: (gate, up) pairs) of one bank
-# class, read as ONE contiguous bank run per K row (two under swiglu) and placed by BANK_LOCAL_PLACEMENT; the
+# rectangle), each core owning a run of bank-strided units (B columns) of one bank
+# class, read as ONE contiguous bank run per K row and placed by BANK_LOCAL_PLACEMENT; the
 # output columns follow the same stride. The split cost model ranks it beside the flat R1b split. False: off.
 ACT_STREAM_BANK_LOCAL = True
 # Core -> bank-class assignment of the `bank` split (bank_layout). "row" (measured best): a bank's units go to the
@@ -327,31 +313,9 @@ BANK_LOCAL_PLACEMENT = "row"
 # Grid rows of the bank-local split (its rectangle is the first rows): None = the whole grid (with "row" placement
 # every row either homes a bank or fills in for the most loaded one); an int pins a band of the first rows.
 BANK_LOCAL_ROWS = None
-# swiglu under the bank-local split with (gate, up) PAIR units (BANK_LOCAL_SWIGLU_XCHG off). A (gate, up) pair's two
-# tiles live in banks 2s and 2s + 1, whose home rows differ, so half of every core's bytes cross grid rows: Qwen3.8 M = 128 gate_up B alone 76 us (home rows only) /
-# 100 us (filled) vs 93 us flat, the whole op 101 / 111 vs 109 us; FLUX FF1 667 vs 631 us. False: swiglu keeps the
-# flat R1b split.
-BANK_LOCAL_SWIGLU = False
 # "row" placement: True = every core of no home row joins the most loaded class (by units per core), nearest its
 # homes; False = home rows only (the other cores idle).
 BANK_LOCAL_ROW_FILL = True
-# swiglu under the bank-local split with a gate / up PARTNER EXCHANGE (tournament 2, t2p2_swiglu_bank_exchange): the
-# split's unit is one B column (8 classes, every core streams ONE bank on its home row, as the non-swiglu split), so a
-# core owns gate columns (even banks) or up columns (odd banks). After the K-walk an up core ships its accumulated up
-# block (cb_partials: the K-accumulated value in the partials format, fp32 under fp32_dest_acc_en) to the gate
-# core(s) owning the matching gate columns (writer RISC, NoC writes into their CB_XCHG + a semaphore handshake); the
-# gate core runs the swiglu epilogue on (its partials, CB_XCHG) and writes the output. True: every swiglu cell the
-# bank split can express takes it; False: BANK_LOCAL_SWIGLU decides (pair units).
-BANK_LOCAL_SWIGLU_XCHG = True
-# The exchange's output rows: True = shared (an even block_m: the gate core keeps rows [0, block_m / 2) and sends the
-# rest of its gate tiles to the up core, which keeps rows [block_m / 2, block_m): both halves of the epilogue and of
-# the exchange run in parallel); False = one-sided (the up core ships its whole block, the gate core runs every row).
-BANK_LOCAL_SWIGLU_XCHG_SPLIT = True
-# The swiglu cells that take the exchange split. "r1b" (measured): the cells whose own choice is an R1b walk -- the flat
-# 1-D N split it replaces (Qwen3.8 M = 128 gate_up 108.8 -> 69.1 us, M = 256 138.7 -> 102.2, M = 32 96.5 -> 75.2, FLUX
-# FF1 623.7 -> 524.0). "all": also the R1a cells -- the split cost model ranks the bank split ahead there but it loses
-# (Qwen3.8 M = 512 gate_up R1a 156.2 us -> 206.1 us: every core streams all 16 A rows).
-BANK_LOCAL_SWIGLU_XCHG_SCOPE = "r1b"
 # Split-ranking prices of the bank-local split: its B stream's DRAM rate (bank runs: ~460 GB/s at 1.35 GHz) and
 # its A injector (one rectangle: each A byte is multicast once) in streamed-byte equivalents (cf. ACT_STREAM_*).
 BANK_LOCAL_DRAM_BYTES_PER_CYCLE = 330
@@ -373,8 +337,8 @@ DS_READ_NOC = ttnn.NOC.NOC_0
 # nearest free cores), each streaming ITS column sub-range of every K row and computing those columns.
 # DS_CORE_N_TILES_MIN: the narrowest per-core column range the split may cut to (one fp32-DEST subblock
 # wide); the split takes the smallest divisor of the bank width >= it whose core count fits the grid.
-# DS_CORES_PER_BANK: None = that automatic choice; an int forces C (it must divide the bank width, in
-# whole swiglu pairs); 1 = one core per bank, the Refinement 4 topology (output packed in place).
+# DS_CORES_PER_BANK: None = that automatic choice; an int forces C (it must split the bank width into C
+# non-empty slices); 1 = one core per bank, the Refinement 4 topology (output packed in place).
 DS_CORE_N_TILES_MIN = 4
 DS_CORES_PER_BANK = None
 # Refinement 17: the auto C is the SMALLEST split whose per-core compute hides under the bank's stream --
@@ -433,11 +397,10 @@ SHARDED_B_ROUND_BYTES = 32 * 1024
 BS_B_MCAST_MIN_SAVED_BYTES = 3 * 1024 * 1024
 # Refinement 18: a walk of exactly ONE B round in ONE chunk (every PDL R2 1x1 conv: one K-block, one block)
 # lands its B in slots no core has used yet, so the receivers' ready acks guard nothing. True: that channel
-# runs handshake-free (McastConfig(handshake=False), linked flag) and carries ONE delivery per walk -- with a
-# bias / gate row, [B round | row] from cb_weight_tiles' tail (GM_BS_ROW_TAIL), each core copying the row into
-# cb_row -- so there is one flag set and one clear (two flag deliveries without acks could race a clear; a
+# runs handshake-free (McastConfig(handshake=False), linked flag) and carries ONE delivery per walk -- so there
+# is one flag set and one clear (two flag deliveries without acks could race a clear; a
 # counter signal instead needs a write barrier per rectangle: measured slower). PDL heads (32768x32x32, 103
-# cores): the B round and the row round were ~1.3 / ~1.4 us each. False: the Refinement 10 handshaked rounds.
+# cores): the B round was ~1.3 us. False: the Refinement 10 handshaked rounds.
 SHARDED_B_ONE_SHOT = True
 # Refinement 18, R2 only: B groups. One injector multicasting B to an HS core set of several rectangles sends
 # the rectangles one after another (PDL res3: the 9-core partial row got B ~1.35 us after the 77-core block).
@@ -447,8 +410,8 @@ SHARDED_B_ONE_SHOT = True
 SHARDED_B_RECT_GROUPS = True
 SHARDED_B_GROUP_ROWS = None
 # Refinement 18, R3 with the output packed in place (no writer work): the walk's B half (B rounds / per-core B
-# reads, the bias / gate row) runs on BRISC / NoC1 -- a second instance of the reader kernel (GM_BS_ROLE 2) in
-# the writer's slot -- and the A half (the row exchange, residual) stays on NCRISC (GM_BS_ROLE 1), so a column's
+# reads) runs on BRISC / NoC1 -- a second instance of the reader kernel (GM_BS_ROLE 2) in
+# the writer's slot -- and the A half (the row exchange) stays on NCRISC (GM_BS_ROLE 1), so a column's
 # B rounds overlap its row's A rounds instead of queueing behind them on one RISC. False: one reader (R10).
 BS_B_ON_WRITER = True
 # ... and on that split's per-core B path (no weight channel), cb_weight_tiles holds up to this many K-blocks
@@ -536,33 +499,14 @@ class Geometry:
     p_dtype: object
     dest_limit: int
     block_k_cap: int  # longest in-DEST K chain (DEST16_BLOCK_K_MAX with 16-bit DEST, else all of K)
-    epilogue: str = "none"
-    row_tile_bytes: int = 0  # bias (bias / bias_relu) or gate (addcmul) tile bytes, else 0
-    r_tile_bytes: int = 0  # residual tile bytes (addcmul), else 0
     a_in_l1: bool = False  # operand A / B is an L1 tensor (split ranking: L1_READ_COST)
     b_in_l1: bool = False
     out_in_l1: bool = False  # the output is an L1 tensor (Refinement 19: its writes load the NoC, not DRAM)
     fidelity_phases: int = 4  # math fidelity passes per tile-K (split_cost); LoFi 1 .. HiFi4 4
     # Refinement 15: DRAM banks of an interleaved DRAM B whose aligned page is exactly its tile (consecutive pages
-    # of a bank are contiguous: the bank-local stream can read bank runs), else 0; output tensors (chunks).
+    # of a bank are contiguous: the bank-local stream can read bank runs), else 0.
     b_banks: int = 0
-    out_chunks: int = 1
     bank_home: tuple = ()  # per DRAM bank: its optimal NoC0 reader (x, y) (bank-local placement)
-    # BANK_LOCAL_SWIGLU_XCHG: swiglu on one-column bank units (gate and up columns on different cores, exchanged)
-    xchg: bool = False
-
-    @property
-    def swiglu(self):
-        return self.epilogue == "swiglu"
-
-    @property
-    def q_n_min(self):
-        # swiglu: whole (gate, up) tile pairs per core and per block (N % 64 == 0 makes Nt even).
-        return 2 if self.swiglu and not self.xchg else 1
-
-    def out_block_n(self, block_n_tiles):
-        # xchg: a gate core's block is all gate columns, one output column each
-        return block_n_tiles // 2 if self.swiglu and not self.xchg else block_n_tiles
 
 
 @dataclass(frozen=True)
@@ -587,7 +531,6 @@ class Blocking:
     last_block_k_tiles: int
     sb_h: int
     sb_w: int
-    epilogue: str = "none"
     # B read once per core and retained across its M-blocks (RESIDENT_SPLIT_BLOCKS); needs one K-block,
     # block_batches == 1 and the core's whole column range in one N-block.
     weight_resident: bool = False
@@ -606,9 +549,8 @@ class Blocking:
 
     @property
     def use_partials(self):
-        # The K-accumulator exists for a multi-K-block walk, and always under an epilogue (the
-        # matmul packs its last K-block there for the epilogue to read: LastBlockTarget::Interm).
-        return self.num_k_blocks > 1 or self.epilogue != "none"
+        # The K-accumulator exists only for a multi-K-block walk (one K-block accumulates wholly in DEST).
+        return self.num_k_blocks > 1
 
 
 # ---------------------------------------------------------------------------
@@ -624,39 +566,14 @@ _FIDELITY_PHASES = {
 }
 
 
-def _out_list(out):
-    """The output tensor(s): one tensor, or the `chunks` equal-width column chunks of a split output
-    (Refinement 13; interleaved placement only). The geometry is the LOGICAL output, the chunks side by side."""
-    return list(out) if isinstance(out, (list, tuple)) else [out]
-
-
-def _a_list(a):
-    """The A operand(s): one tensor, or the K segments [A_0, A_1, ...] of A = concat(A_i, dim=-1) (Refinement 14;
-    interleaved placement only). The segments share leading dims, M, dtype and memory config, so segment 0 stands
-    in for every per-tensor property; the geometry is the LOGICAL A, the segments side by side along K."""
-    return list(a) if isinstance(a, (list, tuple)) else [a]
-
-
-def _a_segment_table(a_segs):
-    """The reader / R1b-writer RT segment table (kernels/a_segments.hpp): [kt_0, .., kt_{s-1}, addr_1, ..,
-    addr_{s-1}] for s > 1 segments, empty for one tensor (segment 0's address is the existing A-address arg)."""
-    if len(a_segs) == 1:
-        return []
-    return [_cdiv(list(t.shape)[-1], TILE) for t in a_segs] + [t.buffer_address() for t in a_segs[1:]]
-
-
-def _geometry(a, b, out, fp32_dest_acc_en, epilogue="none", row=None, residual=None, math_fidelity=None):
-    outs = _out_list(out)
-    out = outs[0]
-    a_segs = _a_list(a)
-    a = a_segs[0]
-    a_shape = list(a.shape)[:-1] + [sum(list(t.shape)[-1] for t in a_segs)]
+def _geometry(a, b, out, fp32_dest_acc_en, math_fidelity=None):
+    a_shape = list(a.shape)
     b_shape = list(b.shape)
     lead = a_shape[:-2]
     img_m_tiles = _cdiv(a_shape[-2], TILE)
     tensor_k_tiles = _cdiv(a_shape[-1], TILE)
     tensor_n_tiles = _cdiv(b_shape[-1], TILE)
-    out_n_tiles = sum(_cdiv(list(o.shape)[-1], TILE) for o in outs)
+    out_n_tiles = _cdiv(list(out.shape)[-1], TILE)
     lead_prod = 1
     for d in lead:
         lead_prod *= d
@@ -685,15 +602,11 @@ def _geometry(a, b, out, fp32_dest_acc_en, epilogue="none", row=None, residual=N
         p_dtype=p_dtype,
         dest_limit=4 if fp32_dest_acc_en else 8,
         block_k_cap=tensor_k_tiles if fp32_dest_acc_en else min(tensor_k_tiles, DEST16_BLOCK_K_MAX),
-        epilogue=epilogue,
-        row_tile_bytes=ttnn.tile_size(row.dtype) if row is not None else 0,
-        r_tile_bytes=ttnn.tile_size(residual.dtype) if residual is not None else 0,
         a_in_l1=a.memory_config().buffer_type == ttnn.BufferType.L1,
         b_in_l1=b.memory_config().buffer_type == ttnn.BufferType.L1,
         out_in_l1=out.memory_config().buffer_type == ttnn.BufferType.L1,
         fidelity_phases=_FIDELITY_PHASES.get(math_fidelity, 4),
         b_banks=_bank_run_banks(b),
-        out_chunks=len(outs),
         bank_home=_bank_homes(b),
     )
 
@@ -753,11 +666,11 @@ def grid_candidates(geom: Geometry, gx: int, gy: int):
                 core_b = _cdiv(tb, gb)
                 core_m = _cdiv(tm, gm)
                 n_per = _cdiv(tn, gn)
-                q_n = max(geom.q_n_min, min(Q_N_MAX // _row_subblock_h(geom, gm, core_m), _pow2_floor(n_per)))
-                # SPLIT_COST_MODEL (Refinement 11): also the epilogue's own quantum, so a column count that the
+                q_n = max(1, min(Q_N_MAX // _row_subblock_h(geom, gm, core_m), _pow2_floor(n_per)))
+                # SPLIT_COST_MODEL (Refinement 11): also the unit quantum, so a column count that the
                 # 4-tile subblock quantum would round away stays a candidate (Qwen in_proj M = 1024: 11x10
                 # with 3x13 regions instead of 8x11 with 4x12); split_cost prices its narrower subblock.
-                for q in (q_n, geom.q_n_min) if SPLIT_COST_MODEL else (q_n,):
+                for q in (q_n, 1) if SPLIT_COST_MODEL else (q_n,):
                     core_n = _round_up(n_per, q)
                     ub, um, un = _cdiv(tb, core_b), _cdiv(tm, core_m), _cdiv(tn, core_n)
                     placement = _placement_for(ub, um, un, gx, gy)
@@ -769,26 +682,16 @@ def grid_candidates(geom: Geometry, gx: int, gy: int):
 
 
 def bank_eligible(geom: Geometry):
-    """ACT_STREAM_BANK_LOCAL: single B and one output tensor, B interleaved in DRAM with contiguous bank runs;
-    swiglu only under BANK_LOCAL_SWIGLU."""
-    return (
-        ACT_STREAM_BANK_LOCAL
-        and (BANK_LOCAL_SWIGLU or not geom.swiglu or geom.xchg)
-        and geom.b_banks > 0
-        and geom.out_chunks == 1
-        and geom.tensor_batches == 1
-        and geom.weight_batch_stride == 0
-    )
+    """ACT_STREAM_BANK_LOCAL: single B, B interleaved in DRAM with contiguous bank runs."""
+    return ACT_STREAM_BANK_LOCAL and geom.b_banks > 0 and geom.tensor_batches == 1 and geom.weight_batch_stride == 0
 
 
 def bank_classes(geom: Geometry):
-    """(unit, U, sizes): the bank-local stream's units (one B column, or a swiglu (gate, up) pair of 2) fall in U
-    = banks / unit classes -- unit i is in class i % U, so class u's units are U apart and, for unit = 1, all in
-    bank u (unit = 2: gates in bank 2u, ups in 2u + 1) whenever the row length is a multiple of the banks."""
-    unit = 2 if geom.swiglu and not geom.xchg else 1
-    U = geom.b_banks // unit
-    n_units = geom.tensor_n_tiles // unit
-    return unit, U, [len(range(u, n_units, U)) for u in range(U)]
+    """(U, sizes): the bank-local stream's units (one B column each) fall in U = banks classes -- unit i is in class
+    i % U, so class u's units are U apart and all in bank u whenever the row length is a multiple of the banks."""
+    U = geom.b_banks
+    n_units = geom.tensor_n_tiles
+    return U, [len(range(u, n_units, U)) for u in range(U)]
 
 
 def _even_runs(n, cores):
@@ -811,9 +714,9 @@ def bank_layout(geom: Geometry, gx: int, rows: int, placement=None):
                quotas tracking the class sizes.
       "spread" row-major cores dealt round-robin over the classes. Both work min(cores, units) cores."""
     placement = placement or BANK_LOCAL_PLACEMENT
-    unit, U, sizes = bank_classes(geom)
+    U, sizes = bank_classes(geom)
     cores = [(x, y) for y in range(rows) for x in range(gx)]
-    homes = [[geom.bank_home[unit * u + i] for i in range(unit)] for u in range(U)]
+    homes = [[geom.bank_home[u]] for u in range(U)]
     local = geom.tensor_n_tiles % geom.b_banks == 0  # a class's units stay in its banks on every K row
     if placement == "row" and local:
         members = {u: [] for u in range(U)}
@@ -868,22 +771,21 @@ def bank_candidates(geom: Geometry, gx: int, gy: int):
     run (bank_layout); the nominal per-core width is the longest run."""
     if not bank_eligible(geom):
         return []
-    unit, _, _ = bank_classes(geom)
     out = []
     for rows in [gy if BANK_LOCAL_ROWS is None else BANK_LOCAL_ROWS]:
         layout = bank_layout(geom, gx, rows)
         if layout is None or gx * rows < 2:
             continue
-        core_n = unit * max(w for _, _, w in layout.values())
-        out.append(GridChoice(1, 1, gx * rows, 1, geom.tensor_m_tiles, core_n, unit, "bank"))
+        core_n = max(w for _, _, w in layout.values())
+        out.append(GridChoice(1, 1, gx * rows, 1, geom.tensor_m_tiles, core_n, 1, "bank"))
     return out
 
 
 def bank_core_columns(geom: Geometry, grid: GridChoice, gx: int):
-    """{(x, y): (col0, cols_valid)} in B columns for a `bank` split (bank_layout): units U * unit columns apart."""
-    unit, U, _ = bank_classes(geom)
+    """{(x, y): (col0, cols_valid)} in B columns for a `bank` split (bank_layout): units U columns apart."""
+    U, _ = bank_classes(geom)
     layout = bank_layout(geom, gx, grid.grid_n // gx)
-    return {xy: (unit * (u + U * t0), unit * w) for xy, (u, t0, w) in layout.items()}
+    return {xy: (u + U * t0, w) for xy, (u, t0, w) in layout.items()}
 
 
 def uses_operand_mcast(geom: Geometry, grid: GridChoice, blk: "Blocking"):
@@ -921,36 +823,32 @@ def uses_act_stream(geom: Geometry, grid: GridChoice, blk: "Blocking"):
     )
 
 
-def k_head_ramp(blk: "Blocking", mode: int, epilogue: str, split: bool = False):
-    """Perf 2 head ramp (kernels/g1_matmul_kschedule.hpp) -> (ramp, compact_a) for an R1-descriptor walk.
+def k_head_ramp(blk: "Blocking", mode: int, split: bool = False):
+    """Perf 2 head ramp (kernels/g1_matmul_kschedule.hpp): does an R1-descriptor walk deliver K on the ramp?
 
     The ramp is the K-walk's delivery schedule wherever it can be expressed. Carve-outs (inexpressible, not
     unmeasured):
       - R1b: the writer's A stream runs its own K loop over nominal K-blocks;
       - residency walks and one-K-block walks: one delivery by construction (a ramp there would introduce
         packer L1 accumulation where K accumulates wholly in DEST -- a precision change, not a speedup);
-      - R1a on the matmul_block helper walk (epilogue none, sb_h > 1): the helper strides A rows by block_k, so A
-        cannot be compacted and a short head delivery still multicasts a full A slot (the ramp's mechanism is
-        gone: measured flat to +2.3%). Not under the split lines (`split`, Refinement 16): there the A slot goes out on
-        its own RISC and the ramp's short head is what lets the first round land early (R1A_SPLIT_RAMP).
-    compact_a: A laid out with the delivery's row stride -- the raw K-walk only (epilogue, 1 x sb_w subblocks).
+      - R1a's fixed line injectors: A is not compacted (its slot rows stay block_k apart), so a short head delivery
+        still multicasts a full A slot (the ramp's mechanism is gone: measured flat to +2.3%). Not under the split
+        lines (`split`, Refinement 16): there the A slot goes out on its own RISC and the ramp's short head is what
+        lets the first round land early (R1A_SPLIT_RAMP).
     """
-    raw_walk = epilogue != "none" and blk.sb_h == 1 and not (blk.weight_resident or blk.act_resident)
     if mode == 2 or blk.weight_resident or blk.act_resident or blk.num_k_blocks <= 1:
-        return False, False
-    if mode == 1 and not raw_walk and not (split and R1A_SPLIT_RAMP):
-        return False, False
-    return True, raw_walk
+        return False
+    if mode == 1 and not (split and R1A_SPLIT_RAMP):
+        return False
+    return True
 
 
-def _attach_k_head_ramp(readers, compute, blk, mode, epilogue, writer=None):
+def _attach_k_head_ramp(readers, compute, blk, mode, writer=None):
     """`writer`: the split lines' A-line writer (it walks the same deliveries), else None."""
-    ramp, compact_a = k_head_ramp(blk, mode, epilogue, split=writer is not None)
-    if not ramp:
+    if not k_head_ramp(blk, mode, split=writer is not None):
         return
-    defs = [("GM_K_RAMP", "1"), ("GM_COMPACT_A", "1" if compact_a else "0")]
     for k in [*readers, compute] + ([writer] if writer is not None else []):
-        k.defines = list(k.defines) + defs
+        k.defines = list(k.defines) + [("GM_K_RAMP", "1")]
 
 
 def r1_b_mcast_split(geom: Geometry, grid: GridChoice):
@@ -989,7 +887,7 @@ def r1a_prefetch(geom: Geometry, grid: GridChoice, blk: "Blocking"):
         and blk.num_k_blocks > 1
         and blk.block_batches == 1
         and not (blk.weight_resident or blk.act_resident)
-        and not k_head_ramp(blk, mode, geom.epilogue)[0]
+        and not k_head_ramp(blk, mode)
         and blk.depth_act == blk.depth_weight >= R1A_PREFETCH_DEPTH  # one ring depth addresses both
     )
 
@@ -1138,7 +1036,7 @@ def split_cost_terms(geom: Geometry, grid: GridChoice, blk: "Blocking"):
         # on its R1 split).
         rounds = _cdiv(grid.core_m_tiles, blk.block_m_tiles) * _cdiv(grid.core_n_tiles, blk.block_n_tiles)
         core_cycles = max(b_core / CORE_READ_BYTES_PER_CYCLE, rounds * blk.num_k_blocks * BANK_LOCAL_ROUND_CYCLES)
-    core_out = grid.core_batches * grid.core_m_tiles * geom.out_block_n(grid.core_n_tiles) * geom.o_tile_bytes
+    core_out = grid.core_batches * grid.core_m_tiles * grid.core_n_tiles * geom.o_tile_bytes
     return walk, dram, core_cycles, core_out / CORE_WRITE_BYTES_PER_CYCLE
 
 
@@ -1249,8 +1147,7 @@ def choose_subblock(block_m, block_n, dest_limit, geom=None):
 
 
 def _footprint(geom, bm, bn, bk, partials, out_in_place=False, depth_weight=None, act_cb=True, depth_act=None):
-    """F(block_m, block_n, block_k) of l1_ledger.md, epilogue terms included (E_bias, E_addcmul).
-    An epilogue always needs cb_partials (the matmul's last K-block lands there). `out_in_place`: the
+    """F(block_m, block_n, block_k) of l1_ledger.md. `out_in_place`: the
     output CB is backed on the output tensor's own L1 shard (R4), so it adds no CB bytes. `act_cb` False:
     A is consumed straight from its resident shard (R2 / single-K-shard R3), no cb_act_tiles."""
     depth_act = DEPTH_ACT if depth_act is None else depth_act
@@ -1258,15 +1155,11 @@ def _footprint(geom, bm, bn, bk, partials, out_in_place=False, depth_weight=None
     # The output row group's height: the R1 family's operand-aware subblock or the sharded regimes' area-first one,
     # whichever is taller (the footprint is shared, so it must not under-price either).
     sb_h = max(choose_subblock(bm, bn, geom.dest_limit, geom)[0], choose_subblock(bm, bn, geom.dest_limit)[0])
-    partials = partials or geom.epilogue != "none"
     return (
         (depth_act * bm * bk * geom.a_tile_bytes if act_cb else 0)
         + depth_weight * bk * bn * geom.b_tile_bytes
         + (bm * bn * geom.p_tile_bytes if partials else 0)
-        + (0 if out_in_place else DEPTH_OUT * sb_h * geom.out_block_n(bn) * geom.o_tile_bytes)
-        + bn * geom.row_tile_bytes  # cb_bias_row / cb_gate_row: one N-block row
-        + DEPTH_RESIDUAL * sb_h * bn * geom.r_tile_bytes  # cb_residual_tiles
-        + (bm * bn * geom.p_tile_bytes if geom.xchg else 0)  # CB_XCHG: the up partner's block
+        + (0 if out_in_place else DEPTH_OUT * sb_h * bn * geom.o_tile_bytes)
     )
 
 
@@ -1295,7 +1188,7 @@ def _make_blocking(geom, block_b, bm, bn, bk_max, depths=None):
     block_k, nkb, last = _k_split(geom.tensor_k_tiles, min(bk_max, geom.block_k_cap))
     sb_h, sb_w = choose_subblock(bm, bn, geom.dest_limit, geom)
     da, dw = depths or (DEPTH_ACT, DEPTH_WEIGHT)
-    return Blocking(block_b, bm, bn, block_k, nkb, last, sb_h, sb_w, geom.epilogue, depth_act=da, depth_weight=dw)
+    return Blocking(block_b, bm, bn, block_k, nkb, last, sb_h, sb_w, depth_act=da, depth_weight=dw)
 
 
 def _resident_split(geom: Geometry, grid: GridChoice):
@@ -1367,7 +1260,7 @@ def choose_blocking(geom: Geometry, grid: GridChoice, budget: int) -> Blocking:
     # MIN_K_BLOCKS: an R1a walk without the head ramp (the ramp already shortens the fill on the raw walk:
     # 384x1536x1024 bias +5% re-split under it).
     mode = operand_mode(geom, grid, blk)
-    if 1 < blk.num_k_blocks < MIN_K_BLOCKS and mode == 1 and not k_head_ramp(blk, mode, geom.epilogue)[0]:
+    if 1 < blk.num_k_blocks < MIN_K_BLOCKS and mode == 1 and not k_head_ramp(blk, mode):
         bk, nkb, last = _k_split(geom.tensor_k_tiles, max(BLOCK_K_FLOOR, _cdiv(geom.tensor_k_tiles, MIN_K_BLOCKS)))
         finer = replace(blk, block_k_tiles=bk, num_k_blocks=nkb, last_block_k_tiles=last)
         if bk < blk.block_k_tiles and operand_mode(geom, grid, finer) == 1:
@@ -1393,7 +1286,7 @@ def choose_blocking(geom: Geometry, grid: GridChoice, budget: int) -> Blocking:
                 blk = deeper
     # Write batching: grows only the output CB term of F (DEPTH_OUT * batch row groups).
     groups = blk.block_m_tiles // blk.sb_h
-    row_group_bytes = blk.sb_h * geom.out_block_n(blk.block_n_tiles) * geom.o_tile_bytes
+    row_group_bytes = blk.sb_h * blk.block_n_tiles * geom.o_tile_bytes
     base = _footprint(
         geom,
         blk.block_m_tiles,
@@ -1453,13 +1346,13 @@ def _choose_blocking(geom: Geometry, grid: GridChoice, budget: int, depths=None)
     # (Refinement 11): minimize the block's split_cost instead -- it prices the padded work of a block that
     # does not divide the region (every core walks nominal blocks: FLUX single out's 7x20 region in 12-wide
     # blocks computed 7x24, 1760 us; 10-wide blocks, 1x2 subblock, 1544 us) against the re-reads -- and let
-    # block_n step by the epilogue's own quantum (q_n_min) as well as the split's subblock quantum q_n.
+    # block_n step by the unit quantum (1) as well as the split's subblock quantum q_n.
     def solved(bm, bn):
         if one_k_block and _footprint(geom, bm, bn, tk, partials=False) <= budget:
             return _make_blocking(geom, block_b, bm, bn, tk)
         return _make_blocking(geom, block_b, bm, bn, _block_k_max(geom, bm, bn, budget, depths), depths)
 
-    quanta = sorted({grid.q_n, geom.q_n_min}) if SPLIT_COST_MODEL else [grid.q_n]
+    quanta = sorted({grid.q_n, 1}) if SPLIT_COST_MODEL else [grid.q_n]
     best_key, best = None, None
     seen = set()
     for nb_m in range(1, cm + 1):
@@ -1523,70 +1416,15 @@ def l1_cb_budget(device, op_tensors):
     return room - L1_RESERVE_BYTES
 
 
-def plan(a, b, out, fp32_dest_acc_en, device, epilogue="none", row=None, residual=None, math_fidelity=None):
+def plan(a, b, out, fp32_dest_acc_en, device, math_fidelity=None):
     """The full blocking decision (geometry, grid, blocking). Exposed for tests / perf tooling.
-    `row` is the bias (bias / bias_relu) or gate (addcmul) tensor, `residual` the addcmul residual;
     `math_fidelity` feeds the split cost model (None = HiFi4, the op's default)."""
-    geom = _geometry(a, b, out, fp32_dest_acc_en, epilogue, row, residual, math_fidelity)
+    geom = _geometry(a, b, out, fp32_dest_acc_en, math_fidelity)
     grid_size = device.compute_with_storage_grid_size()
     gx, gy = grid_size.x, grid_size.y
-    budget = l1_cb_budget(device, [t for t in (*_a_list(a), b, *_out_list(out), row, residual) if t is not None])
+    budget = l1_cb_budget(device, [a, b, out])
     grid, blocking = choose_split(geom, gx, gy, budget)
-    if BANK_LOCAL_SWIGLU_XCHG and geom.swiglu and xchg_applies(geom, grid, blocking):
-        xchg = xchg_plan(replace(geom, xchg=True), gx, gy, budget)
-        if xchg is not None:
-            return (*xchg, (gx, gy))
     return geom, grid, blocking, (gx, gy)
-
-
-def xchg_applies(geom: Geometry, grid: GridChoice, blk: Blocking):
-    """BANK_LOCAL_SWIGLU_XCHG_SCOPE: "r1b" = the cells whose chosen split is an R1b walk (the flat 1-D N split the
-    exchange replaces); "all" = every cell the bank split can express."""
-    return BANK_LOCAL_SWIGLU_XCHG_SCOPE == "all" or operand_mode(geom, grid, blk) == 2
-
-
-def xchg_plan(geom: Geometry, gx: int, gy: int, budget: int):
-    """BANK_LOCAL_SWIGLU_XCHG: (geom, grid, blocking) of the one-column bank split of a swiglu cell, or None when it
-    cannot be expressed: no bank candidate (bank_eligible: interleaved DRAM B of bank runs, one output; every class
-    local: N % banks == 0), the walk misses R1b, or a core's columns span more than one N-block (the exchange
-    pairs whole blocks)."""
-    if not bank_eligible(geom) or geom.b_banks % 2 or geom.tensor_n_tiles % geom.b_banks:
-        return None
-    for grid in bank_candidates(geom, gx, gy):
-        try:
-            blk = choose_blocking(geom, grid, budget)
-        except RuntimeError:
-            continue
-        if operand_mode(geom, grid, blk) == 2 and blk.block_n_tiles == grid.core_n_tiles:
-            return geom, grid, blk
-    return None
-
-
-def xchg_partners(geom: Geometry, grid: GridChoice, gx: int):
-    """{(x, y): (role, parts)} of the exchange: role 0 = gate core, 1 = up core; parts = (x, y, my_c0, peer_c0, cols):
-    the partner core whose block columns [peer_c0, peer_c0 + cols) hold the same class units as this core's
-    [my_c0, my_c0 + cols). Gate class 2s and up class 2s + 1 hold the same class units t (output column s + (U / 2) t),
-    each cut into its own runs; idle cores (no columns) are role 2: no parts, no epilogue, no output."""
-    layout = bank_layout(geom, gx, grid.grid_n // gx)
-    gates = {}
-    for xy, (u, t0, w) in layout.items():
-        if w and u % 2 == 0:
-            gates.setdefault(u, []).append((xy, t0, w))
-    out = {xy: ((u % 2) if w else 2, []) for xy, (u, t0, w) in layout.items()}
-    for xy, (u, t0, w) in layout.items():
-        if not w or u % 2 == 0:
-            continue
-        for gxy, g0, gw in gates.get(u - 1, []):
-            lo, hi = max(t0, g0), min(t0 + w, g0 + gw)
-            if lo < hi:
-                out[xy][1].append((gxy[0], gxy[1], lo - t0, lo - g0, hi - lo))
-                out[gxy][1].append((xy[0], xy[1], lo - g0, lo - t0, hi - lo))
-    return out
-
-
-# ---------------------------------------------------------------------------
-# Program descriptor
-# ---------------------------------------------------------------------------
 
 
 def _cb(index, dtype, page_size, num_pages, core_ranges):
@@ -1597,20 +1435,22 @@ def _cb(index, dtype, page_size, num_pages, core_ranges):
     )
 
 
-# Reader CT args [24, 32): regime R4 role (dram_sharded, worker, K-blocks per A round, act CB depth in
+# Reader CT args [18, 26): regime R4 role (dram_sharded, worker, K-blocks per A round, act CB depth in
 # K-blocks, per-row B slice reads, weight CB depth in K-blocks, B K-blocks in flight, A rounds on the
 # reader). Every non-R4 reader passes these defaults.
 _DS_ROLE_ABSENT = (0, 0, 1, DEPTH_ACT, 0, DEPTH_WEIGHT, 1, 1)
 # Writer CT args [8, 16): the R4 A-round role when it runs on the writer (ds_act, worker, cb_act_tiles,
 # block_k, num_k_blocks, K-blocks per round, A tile bytes, act CB depth). Every other writer: absent.
 _DS_WRITER_ACT_ABSENT = (0, 0, CB_ACT_TILES, 1, 1, 1, 0, DEPTH_ACT)
-# Reader CT args [33, 40): regime R3 / R2 role (block_sharded, row multicast, cb_act_shard id) and the
+# Reader CT args [26, 33): regime R3 / R2 role (block_sharded, row multicast, cb_act_shard id) and the
 # R2a / R3a weight multicast (on, chunks per B round, K rows per chunk, K-blocks per B round).
 _BS_ROLE_ABSENT = (0, 0, CB_ACT_SHARD, 0, 1, 1, 1)
 
 
-def _reader_ct(geom, blk, a, b, epilogue, cb_row, row_t, res_t):
-    """Reader CT args [0, 22): CB ids, block knobs, page sizes, epilogue operands, operand residency."""
+def _reader_ct(geom, blk, a, b):
+    """Reader CT args [0, 15): CB ids, block knobs, page sizes, the output row-group height, operand residency.
+    [15, 18) (operand mode, A / B line injector) follow per kernel group, then the R4 and R3 roles, then the
+    accessors."""
     return [
         CB_ACT_TILES,
         CB_WEIGHT_TILES,
@@ -1624,30 +1464,19 @@ def _reader_ct(geom, blk, a, b, epilogue, cb_row, row_t, res_t):
         geom.b_tile_bytes,
         a.buffer_aligned_page_size(),
         b.buffer_aligned_page_size(),
-        EPILOGUES[epilogue],
-        cb_row,
-        CB_RESIDUAL_TILES,
         blk.sb_h,
-        ttnn.tile_size(row_t.dtype),
-        row_t.buffer_aligned_page_size(),
-        ttnn.tile_size(res_t.dtype),
-        res_t.buffer_aligned_page_size(),
         int(blk.weight_resident),
         int(blk.act_resident),
     ]
 
 
-def _reader_accessor_ct(a, b, row_t, res_t):
-    ct = []
-    for t in (a, b, row_t, res_t):
-        ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
-    return ct
+def _reader_accessor_ct(a, b):
+    return [*ttnn.TensorAccessorArgs(a).get_compile_time_args(), *ttnn.TensorAccessorArgs(b).get_compile_time_args()]
 
 
 def _writer_ct(
     cb_out,
     blk,
-    out_block_n_tiles,
     geom,
     out,
     out_in_place,
@@ -1665,7 +1494,7 @@ def _writer_ct(
         cb_out,
         blk.block_batches,
         blk.block_m_tiles,
-        out_block_n_tiles,
+        blk.block_n_tiles,
         blk.sb_h,
         geom.o_tile_bytes,
         out.buffer_aligned_page_size(),
@@ -1681,7 +1510,7 @@ def _writer_ct(
     ]
 
 
-def _compute_ct(cb_out, blk, epilogue, cb_row, out, swiglu_natural_pairs, own_round_slot=False):
+def _compute_ct(cb_out, blk, own_round_slot=False):
     return [
         CB_ACT_TILES,
         CB_WEIGHT_TILES,
@@ -1696,15 +1525,7 @@ def _compute_ct(cb_out, blk, epilogue, cb_row, out, swiglu_natural_pairs, own_ro
         blk.num_k_blocks,
         blk.last_block_k_tiles,
         blk.block_n_tiles,
-        EPILOGUES[epilogue],
-        cb_row,
-        CB_RESIDUAL_TILES,
         blk.block_m_tiles,
-        EPILOGUE_BLOCK_TILES,
-        0 if (SWIGLU_FAST_SILU and out.dtype != ttnn.float32) else 1,  # silu_fp32_precision
-        # swiglu: the block's B columns are in natural (gate, up) tile-pair order (R4 coalesced bank
-        # reads) instead of the reader's gate-half / up-half permutation (R1 / R1a).
-        int(swiglu_natural_pairs),
         CB_ACT_SHARD,
         # R3a: the reader pushes a lockstep cb_act_tiles slot on the core's own K turn; compute retires it.
         int(own_round_slot),
@@ -1713,50 +1534,20 @@ def _compute_ct(cb_out, blk, epilogue, cb_row, out, swiglu_natural_pairs, own_ro
     ]
 
 
-def create_program_descriptor(
-    a, b, out, compute_config, epilogue="none", row=None, residual=None, placement="interleaved"
-):
-    """`row` = bias (bias / bias_relu) or gate (addcmul); `residual` = addcmul residual. Regime
-    selection: R4 for placement dram_sharded, R3 for block_sharded, else R1 (sub-selecting R1a)."""
+def create_program_descriptor(a, b, out, compute_config, placement="interleaved"):
+    """Regime selection: R4 for placement dram_sharded, R3 / R2 for block_sharded / height_sharded, else the R1
+    family (sub-selecting R1a / R1b / R1d / R1e)."""
     if placement == "dram_sharded":
-        return create_dram_sharded_program_descriptor(
-            a, b, out, compute_config, epilogue=epilogue, row=row, residual=residual
-        )
+        return create_dram_sharded_program_descriptor(a, b, out, compute_config)
     if placement in ("block_sharded", "height_sharded"):
-        return create_block_sharded_program_descriptor(
-            a, b, out, compute_config, epilogue=epilogue, row=row, residual=residual, placement=placement
-        )
-    a_segs = _a_list(a)  # Refinement 14: A as K segments (R1 family only)
-    device = a_segs[0].device()
+        return create_block_sharded_program_descriptor(a, b, out, compute_config, placement=placement)
+    device = a.device()
     geom, grid, blk, (gx, gy) = plan(
-        a,
-        b,
-        out,
-        bool(compute_config.fp32_dest_acc_en),
-        device,
-        epilogue=epilogue,
-        row=row,
-        residual=residual,
-        math_fidelity=compute_config.math_fidelity,
+        a, b, out, bool(compute_config.fp32_dest_acc_en), device, math_fidelity=compute_config.math_fidelity
     )
     cores, core_ranges = _logical_cores(grid, gx)
-    # Split output (Refinement 13): the chunks share one memory config / dtype / shape, so chunk 0 stands in
-    # for every per-tensor property; the writer (and the reader's tail share) route each output tile column
-    # to its chunk through the address table appended to their runtime args (kernels/out_chunks.hpp).
-    outs = _out_list(out)
-    out = outs[0]
-    out_row_tiles = geom.out_n_tiles // len(outs)  # tiles per tile row of ONE output tensor
-    chunk_addrs = [o.buffer_address() for o in outs[1:]]
-    # A as K segments (Refinement 14): segment 0 stands in for A's per-tensor properties; the reader (and R1b's
-    # A-streaming writer) map each K tile to its segment through the table in their RT args (a_segments.hpp).
-    a = a_segs[0]
-    a_seg_table = _a_segment_table(a_segs)
-
-    out_block_n_tiles = geom.out_block_n(blk.block_n_tiles)  # swiglu halves the output width
-    cb_row = CB_GATE_ROW if epilogue == "addcmul" else CB_BIAS_ROW
-    # R1_B_MCAST (Refinement 19): B's one delivery needs one slot (B is resident), plus the row's tail pages.
+    # R1_B_MCAST (Refinement 19): B's one delivery needs one slot (B is resident).
     b_mcast = r1_b_mcast(geom, grid, blk)
-    row_tail = _cdiv(blk.block_n_tiles * geom.row_tile_bytes, geom.b_tile_bytes) if b_mcast and row is not None else 0
 
     # ---- CBs: every page count derives from the block / depth knobs ----
     cbs = [
@@ -1767,14 +1558,14 @@ def create_program_descriptor(
             CB_WEIGHT_TILES,
             b.dtype,
             geom.b_tile_bytes,
-            (1 if b_mcast else blk.depth_weight) * blk.block_k_tiles * blk.block_n_tiles + row_tail,
+            (1 if b_mcast else blk.depth_weight) * blk.block_k_tiles * blk.block_n_tiles,
             core_ranges,
         ),
         _cb(
             CB_OUTPUT_TILES,
             out.dtype,
             geom.o_tile_bytes,
-            DEPTH_OUT * blk.write_batch * blk.sb_h * out_block_n_tiles,
+            DEPTH_OUT * blk.write_batch * blk.sb_h * blk.block_n_tiles,
             core_ranges,
         ),
     ]
@@ -1783,34 +1574,12 @@ def create_program_descriptor(
         cbs.append(
             _cb(CB_PARTIALS, geom.p_dtype, geom.p_tile_bytes, blk.block_m_tiles * blk.block_n_tiles, core_ranges)
         )
-    if row is not None:
-        # One N-block row of the bias / gate, refreshed once per block.
-        cbs.append(_cb(cb_row, row.dtype, geom.row_tile_bytes, blk.block_n_tiles, core_ranges))
-    if residual is not None:
-        cbs.append(
-            _cb(
-                CB_RESIDUAL_TILES,
-                residual.dtype,
-                geom.r_tile_bytes,
-                DEPTH_RESIDUAL * blk.sb_h * blk.block_n_tiles,
-                core_ranges,
-            )
-        )
-
-    if geom.xchg:
-        # The up partner's accumulated block (exactly one block, written over the NoC, partials format).
-        cbs.append(_cb(CB_XCHG, geom.p_dtype, geom.p_tile_bytes, blk.block_m_tiles * blk.block_n_tiles, core_ranges))
-
-    # Absent epilogue tensors: B stands in for the accessor CT args (never dereferenced).
-    row_t = row if row is not None else b
-    res_t = residual if residual is not None else b
 
     # ---- Kernels ----
-    # xchg: the reader streams one-column bank units (no gate / up permutation): its walk is the epilogue-none one.
-    reader_ct = _reader_ct(geom, blk, a, b, "none" if geom.xchg else epilogue, cb_row, row_t, res_t)
-    # [operand_mcast, a_sends, b_sends] + the R4 role args go between reader_ct and the accessors,
+    reader_ct = _reader_ct(geom, blk, a, b)
+    # [operand_mode, a_sends, b_sends] + the R4 / R3 role args go between reader_ct and the accessors,
     # set per kernel group below.
-    reader_accessor_ct = _reader_accessor_ct(a, b, row_t, res_t)
+    reader_accessor_ct = _reader_accessor_ct(a, b)
     mode = operand_mode(geom, grid, blk)
     operand_mcast = mode == 1  # R1a
     act_stream = mode == 2  # R1b
@@ -1823,23 +1592,17 @@ def create_program_descriptor(
     writer_ct = _writer_ct(
         CB_OUTPUT_TILES,
         blk,
-        out_block_n_tiles,
         geom,
         out,
         out_in_place=False,
         act_stream_a=a if (act_stream or split) else None,
         act_mode=3 if split else 2,
     )
-    compute_ct = _compute_ct(CB_OUTPUT_TILES, blk, epilogue, cb_row, out, swiglu_natural_pairs=False)
+    compute_ct = _compute_ct(CB_OUTPUT_TILES, blk)
 
     writer_rt = ttnn.RuntimeArgs()
     compute_rt = ttnn.RuntimeArgs()
     a_addr, b_addr, out_addr = a.buffer_address(), b.buffer_address(), out.buffer_address()
-    row_addr = row.buffer_address() if row is not None else 0
-    res_addr = residual.buffer_address() if residual is not None else 0
-    out_div = 2 if geom.swiglu else 1  # B columns per output column
-    xchg = xchg_partners(geom, grid, gx) if geom.xchg else None
-    virt = lambda x, y: (lambda v: (v.x, v.y))(device.worker_core_from_logical_core(ttnn.CoreCoord(x, y)))
     reader_roles = {}  # core -> (a_sends, b_sends)
     reader_args = {}  # core -> reader runtime args (placed per role group below)
     bank_cols = bank_core_columns(geom, grid, gx) if grid.placement == "bank" else None
@@ -1878,36 +1641,18 @@ def create_program_descriptor(
             geom.tensor_k_tiles,
             geom.tensor_n_tiles,
             geom.weight_batch_stride,
-            row_addr,
-            res_addr,
             NO_OWN_KB,
-            *a_seg_table,
         ]
-        # The writer walks output columns: swiglu halves col0 / cols_valid (both even, q_n >= 2).
-        out_region = [b0, batches_valid, row0, rows_valid, col0 // out_div, cols_valid // out_div, nb_b, nb_m, nb_n]
-        xchg_rt = []
-        if xchg is not None:
-            # A gate core writes its gate columns' outputs (gate column 2s + 2Ut <-> output s + Ut); an up core none.
-            role, parts = xchg[(core.x, core.y)]
-            keep = (xchg_rows(blk), blk.block_m_tiles - xchg_rows(blk), 0)[role]  # output rows of each block
-            out_region[5] = cols_valid if keep else 0
-            expect = keep * cols_valid  # partner tiles per block (the kept rows of this core's columns)
-            xchg_rt = [role, expect, len(parts)]
-            for px, py, s0, d0, n in parts:
-                xchg_rt += [*virt(px, py), s0, d0, n]
         # R1b / R1a split lines: the writer reads A.
-        a_stream_rt = [a_addr, geom.tensor_k_tiles, *a_seg_table] if (act_stream or split) else []
-        wrt = [out_addr, *out_region, geom.tensor_m_tiles, out_row_tiles, *a_stream_rt, *chunk_addrs]
+        a_stream_rt = [a_addr, geom.tensor_k_tiles] if (act_stream or split) else []
+        wrt = [out_addr, *region, geom.tensor_m_tiles, geom.out_n_tiles, *a_stream_rt]
         # Tail write split (Perf 2): the reader serves part of the last block's writes on NoC0.
-        reader_args[(core.x, core.y)] += [out_addr, *out_region, geom.tensor_m_tiles, out_row_tiles, *chunk_addrs]
-        if tail_pol is not None:  # GM_TAIL_POLICY: right after the chunk table on both RISCs
+        reader_args[(core.x, core.y)] += [out_addr, *region, geom.tensor_m_tiles, geom.out_n_tiles]
+        if tail_pol is not None:  # GM_TAIL_POLICY: right after the output region on both RISCs
             wrt += list(tail_pol[(core.x, core.y)])
             reader_args[(core.x, core.y)] += list(tail_pol[(core.x, core.y)])
-        if xchg is not None:
-            wrt += xchg_rt
-            reader_args[(core.x, core.y)] += xchg_rt[:1]
         writer_rt[core.x][core.y] = wrt
-        compute_rt[core.x][core.y] = [nb_b * nb_m * nb_n, NO_OWN_KB, nb_n] + xchg_rt[:1]
+        compute_rt[core.x][core.y] = [nb_b * nb_m * nb_n, NO_OWN_KB, nb_n]
 
     # One reader kernel per (a_sends, b_sends) role group: under R1a the line injectors are CT-
     # specialized, so every core hosts exactly one reader. Plain R1 is a single group (0, 0); under R1_B_MCAST one
@@ -1994,31 +1739,22 @@ def create_program_descriptor(
         _attach_act_stream(descriptor, writer, core_ranges, device, injectors)
     elif not split:  # (split: the writer's `act` channel is the A row line, attached above)
         ttnn.attach_absent_mcast(writer, "act")  # the writer's A role (R4 rounds / R1b stream) is absent
-    _attach_tail_split(descriptor, readers, writer, core_ranges, blk, out_block_n_tiles, geom, out)
+    _attach_tail_split(descriptor, readers, writer, core_ranges, blk, geom, out)
     if tail_pol is not None:
         for k in (*readers, writer):
             k.defines = list(k.defines) + [("GM_TAIL_POLICY", "1")]
-    if len(outs) > 1:
-        for k in (*readers, writer):
-            k.defines = list(k.defines) + [("GM_OUT_CHUNKS", str(len(outs)))]
-    if len(a_segs) > 1:
-        for k in (*readers, writer):
-            k.defines = list(k.defines) + [("GM_A_SEGMENTS", str(len(a_segs)))]
     if grid.placement == "bank":
-        unit, U, _ = bank_classes(geom)
-        out_stride = U // 2 if geom.xchg else U  # xchg: output columns of a gate class are U / 2 apart
+        U, _ = bank_classes(geom)
         for k in readers:
             k.defines = list(k.defines) + [
-                ("GM_BANK_STRIDE", str(unit * U)),
+                ("GM_BANK_STRIDE", str(U)),
                 ("GM_BANK_RUNS", "1"),
-                ("GM_OUT_STRIDE", str(out_stride)),
+                ("GM_OUT_STRIDE", str(U)),
             ]
-        writer.defines = list(writer.defines) + [("GM_OUT_STRIDE", str(out_stride))]
-    if geom.xchg:
-        _attach_xchg(descriptor, readers, writer, compute, core_ranges, blk, geom)
-    _attach_k_head_ramp(readers, compute, blk, mode, epilogue, writer if split else None)
+        writer.defines = list(writer.defines) + [("GM_OUT_STRIDE", str(U))]
+    _attach_k_head_ramp(readers, compute, blk, mode, writer if split else None)
     walk, *streams = split_cost_terms(geom, grid, blk)
-    if NONE_RAW_WALK and epilogue == "none" and walk >= NONE_RAW_WALK_MIN_RATIO * max(streams):
+    if NONE_RAW_WALK and walk >= NONE_RAW_WALK_MIN_RATIO * max(streams):
         compute.defines = list(compute.defines) + [("GM_NONE_RAW_WALK", "1")]
     if r1a_prefetch(geom, grid, blk):
         defs = [("GM_R1A_AHEAD", str(R1A_INJECTOR_AHEAD)), ("GM_R1A_DEPTH", str(min(blk.depth_act, blk.depth_weight)))]
@@ -2032,45 +1768,16 @@ def create_program_descriptor(
     return descriptor
 
 
-def xchg_rows(blk: Blocking):
-    """The gate core's output rows of each block (GM_SWX_ROWS): half under BANK_LOCAL_SWIGLU_XCHG_SPLIT (even
-    block_m), else all."""
-    m = blk.block_m_tiles
-    return m // 2 if BANK_LOCAL_SWIGLU_XCHG_SPLIT and m % 2 == 0 else m
-
-
-def _attach_xchg(descriptor, readers, writer, compute, core_ranges, blk, geom):
-    """BANK_LOCAL_SWIGLU_XCHG: two semaphores (READY on an up core: its gate partners' CB_XCHG is free; DATA on a gate
-    core: up tiles landed) and the GM_SWX defines (role = the last RT arg of the reader / compute, the writer's xchg
-    table after its tail policy)."""
-    sems = list(descriptor.semaphores)
-    base = max([sm.id for sm in sems], default=-1) + 1
-    for i in range(2):
-        sems.append(ttnn.SemaphoreDescriptor(id=base + i, core_ranges=core_ranges, initial_value=0))
-    descriptor.semaphores = sems
-    defs = [
-        ("GM_SWX", "1"),
-        ("GM_SWX_CB", str(CB_XCHG)),
-        ("GM_SWX_PARTIALS_CB", str(CB_PARTIALS)),
-        ("GM_SWX_TILE_BYTES", str(geom.p_tile_bytes)),
-        ("GM_SWX_SEM_READY", str(base)),
-        ("GM_SWX_SEM_DATA", str(base + 1)),
-        ("GM_SWX_ROWS", str(xchg_rows(blk))),
-    ]
-    for k in (*readers, writer, compute):
-        k.defines = list(k.defines) + defs
-
-
 def bank_tail_policy(geom: Geometry, grid: GridChoice, bank_cols, out):
     """TAIL_POLICY: {(x, y): (reader tiles of every tail row,)} for a bank-local split whose cores each write ONE DRAM
-    bank (no swiglu, output rows a whole number of bank rounds, DRAM interleaved output), on an arch with a known NoC
+    bank (output rows a whole number of bank rounds, DRAM interleaved output), on an arch with a known NoC
     torus; None otherwise (TAIL_NC_PCT everywhere).
 
     Hops in virtual NoC coordinates: a bank's NoC0 / NoC1 endpoint is the DRAM column just west of its optimal NoC0 /
     NoC1 worker, in that worker's row. NoC0 (the reader) runs east then south to the NoC0 endpoint, NoC1 (the writer)
     north then west to the NoC1 endpoint. All the core's tail tiles go on the NoC with fewer hops; ties keep the
     TAIL_NC_PCT split."""
-    if not TAIL_POLICY or grid.placement != "bank" or geom.swiglu or bank_cols is None:
+    if not TAIL_POLICY or grid.placement != "bank" or bank_cols is None:
         return None
     mc = out.memory_config()
     if mc.buffer_type != ttnn.BufferType.DRAM or mc.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:
@@ -2106,7 +1813,7 @@ def bank_tail_policy(geom: Geometry, grid: GridChoice, bank_cols, out):
     return pol
 
 
-def _attach_tail_split(descriptor, readers, writer, core_ranges, blk, out_block_n_tiles, geom, out):
+def _attach_tail_split(descriptor, readers, writer, core_ranges, blk, geom, out):
     """Tail write split: the reader (NCRISC / NoC0) writes TAIL_NC_PCT % of every output row of the core's
     LAST block, the writer (BRISC / NoC1) the rest; a post / done handshake on three local semaphores keeps
     the writer the output CB's only consumer."""
@@ -2123,7 +1830,7 @@ def _attach_tail_split(descriptor, readers, writer, core_ranges, blk, out_block_
         ("TAIL_SEM_DONE", str(base + 2)),
     ]
     rd = common + [
-        ("TAIL_OUT_BLOCK_N", str(out_block_n_tiles)),
+        ("TAIL_OUT_BLOCK_N", str(blk.block_n_tiles)),
         ("TAIL_WRITE_BATCH", str(blk.write_batch)),
         ("TAIL_O_TILE_BYTES", str(geom.o_tile_bytes)),
         ("TAIL_O_PAGE_BYTES", str(out.buffer_aligned_page_size())),
@@ -2282,7 +1989,7 @@ def _core_key(c, row_major):
     return (c.y, c.x) if row_major else (c.x, c.y)
 
 
-def dram_sharded_topology(a, b, swiglu=False, geom=None) -> DramShardedTopology:
+def dram_sharded_topology(a, b, geom=None) -> DramShardedTopology:
     """Validate the R4 operand layout and derive its topology (pure host, cheap). `geom` (the plan) feeds the
     cores_per_bank cost rule; without it (layout checks, the output placement) C is the slice-width rule --
     neither caller reads it (the output shards sit on the primaries)."""
@@ -2319,8 +2026,6 @@ def dram_sharded_topology(a, b, swiglu=False, geom=None) -> DramShardedTopology:
     if b_spec.shape[0] != b_rows or b_spec.shape[1] % TILE:
         raise DramShardedLayoutError(f"dram_sharded needs B column shards of all {b_rows} rows; got {b_spec.shape}")
     sw = b_spec.shape[1] // TILE
-    if swiglu and sw % 2:
-        raise DramShardedLayoutError("dram_sharded swiglu needs whole (gate, up) tile pairs per bank shard")
     used_banks = _cdiv(nt, sw)
     bank_cores = list(ttnn.corerange_to_cores(b_spec.grid, None, b_spec.orientation == ttnn.ShardOrientation.ROW_MAJOR))
     optimal = ttnn.get_optimal_dram_bank_to_logical_worker_assignment(a.device(), DS_READ_NOC)
@@ -2332,7 +2037,6 @@ def dram_sharded_topology(a, b, swiglu=False, geom=None) -> DramShardedTopology:
         sw,
         used_banks,
         grid.x * grid.y,
-        swiglu,
         cost=(geom, kt) if geom is not None else None,
         seg_cap=_ds_segment_cap(primaries, grid) if DS_PLACEMENT == "segment" else None,
     )
@@ -2344,18 +2048,17 @@ def dram_sharded_topology(a, b, swiglu=False, geom=None) -> DramShardedTopology:
     )
 
 
-def ds_cores_per_bank(bank_n_tiles, used_banks, grid_cores, swiglu=False, cost=None, seg_cap=None):
+def ds_cores_per_bank(bank_n_tiles, used_banks, grid_cores, cost=None, seg_cap=None):
     """The cores_per_bank split: (C, cw). Bank slice j = columns [j*cw, (j+1)*cw) of the bank shard, the last
     one possibly narrower (Refinement 17: C need not divide the bank width), every slice non-empty, whole
-    (gate, up) pairs under swiglu, and C * banks fits the grid. DS_CORES_PER_BANK forces C.
+    and C * banks fits the grid. DS_CORES_PER_BANK forces C.
     Auto with `cost` (geom, tensor_k_tiles; Refinement 17): the smallest C whose compute hides under the bank
     stream (DS_COMPUTE_SHARE), within `seg_cap` (the home-row segments) when one there does. Without it
     (or DS_COMPUTE_SHARE None): the narrowest slice >= DS_CORE_N_TILES_MIN (one fp32-DEST subblock wide)."""
-    granule = 2 if swiglu else 1
     c_max = max(1, grid_cores // used_banks)
 
     def slices(c):
-        cw = _round_up(_cdiv(bank_n_tiles, c), granule)
+        cw = _cdiv(bank_n_tiles, c)
         return _cdiv(bank_n_tiles, cw), cw
 
     if DS_CORES_PER_BANK is not None:
@@ -2364,7 +2067,7 @@ def ds_cores_per_bank(bank_n_tiles, used_banks, grid_cores, swiglu=False, cost=N
             raise ValueError(f"DS_CORES_PER_BANK={DS_CORES_PER_BANK} does not split {bank_n_tiles} bank columns")
         return c, cw
     if cost is None or DS_COMPUTE_SHARE is None:
-        cw_min = _round_up(min(DS_CORE_N_TILES_MIN, bank_n_tiles), granule)
+        cw_min = min(DS_CORE_N_TILES_MIN, bank_n_tiles)
         return slices(min(c_max, _cdiv(bank_n_tiles, cw_min)))
     geom, kt = cost
     stream = kt * bank_n_tiles * geom.b_tile_bytes / DS_BANK_BYTES_PER_CYCLE
@@ -2432,16 +2135,15 @@ def _ds_bank_cores(primaries, cores_per_bank, grid):
     return workers
 
 
-def dram_sharded_output_memory_config(a, b, swiglu=False):
+def dram_sharded_output_memory_config(a, b):
     """The op-built output placement: L1 width-sharded, one shard per bank worker (shard w on bank w's
     worker), all padded rows, the bank's output columns."""
-    topo = dram_sharded_topology(a, b, swiglu)
+    topo = dram_sharded_topology(a, b)
     m_rows = 1
     for d in list(a.shape)[:-2]:
         m_rows *= d
     m_rows *= _round_up(list(a.shape)[-2], TILE)
-    out_sw = topo.bank_n_tiles // 2 if swiglu else topo.bank_n_tiles
-    spec = ttnn.ShardSpec(topo.primary_ranges, [m_rows, out_sw * TILE], ttnn.ShardOrientation.ROW_MAJOR)
+    spec = ttnn.ShardSpec(topo.primary_ranges, [m_rows, topo.bank_n_tiles * TILE], ttnn.ShardOrientation.ROW_MAJOR)
     return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1, spec)
 
 
@@ -2466,7 +2168,7 @@ def choose_dram_sharded_blocking(geom: Geometry, topo: DramShardedTopology, budg
                 continue
             last = kt - (nkb - 1) * bk
             sb_h, sb_w = choose_subblock(bm, bn, geom.dest_limit)
-            return Blocking(1, bm, bn, bk, nkb, last, sb_h, sb_w, geom.epilogue)
+            return Blocking(1, bm, bn, bk, nkb, last, sb_h, sb_w)
     raise RuntimeError(f"g1_matmul: even the minimum dram_sharded block does not fit the L1 CB budget of {budget}")
 
 
@@ -2489,20 +2191,18 @@ def ds_weight_depth(geom: Geometry, topo: DramShardedTopology, blk: Blocking, bu
     return DEPTH_WEIGHT
 
 
-def plan_dram_sharded(
-    a, b, out, fp32_dest_acc_en, epilogue="none", row=None, residual=None, math_fidelity=ttnn.MathFidelity.HiFi4
-):
+def plan_dram_sharded(a, b, out, fp32_dest_acc_en, math_fidelity=ttnn.MathFidelity.HiFi4):
     """R4 blocking decision (geometry, topology, blocking). Exposed for tests / perf tooling. `math_fidelity`
     feeds the cores_per_bank cost rule (HiFi4, the op's default, when the caller has no compute config)."""
-    geom = _geometry(a, b, out, fp32_dest_acc_en, epilogue, row, residual, math_fidelity)
-    topo = dram_sharded_topology(a, b, geom.swiglu, geom)
-    budget = l1_cb_budget(a.device(), [t for t in (a, b, out, row, residual) if t is not None])
+    geom = _geometry(a, b, out, fp32_dest_acc_en, math_fidelity)
+    topo = dram_sharded_topology(a, b, geom)
+    budget = l1_cb_budget(a.device(), [a, b, out])
     return geom, topo, choose_dram_sharded_blocking(geom, topo, budget)
 
 
-def create_dram_sharded_program_descriptor(a, b, out, compute_config, epilogue="none", row=None, residual=None):
+def create_dram_sharded_program_descriptor(a, b, out, compute_config):
     """Regime R4. Kernel groups: the reader runs on every core the A broadcast touches -- the bank
-    workers (ds_worker = 1: B stream + A rounds + epilogue operands) and the other cores of the
+    workers (ds_worker = 1: B stream + A rounds) and the other cores of the
     broadcast (ds_worker = 0: A's shard cores that are not workers send their rounds; the rest of the
     receiver rectangle only lands the multicast and exits). Compute and writer run on the workers."""
     device = a.device()
@@ -2511,16 +2211,11 @@ def create_dram_sharded_program_descriptor(a, b, out, compute_config, epilogue="
         b,
         out,
         bool(compute_config.fp32_dest_acc_en),
-        epilogue=epilogue,
-        row=row,
-        residual=residual,
         math_fidelity=compute_config.math_fidelity,
     )
-    budget = l1_cb_budget(device, [t for t in (a, b, out, row, residual) if t is not None])
+    budget = l1_cb_budget(device, [a, b, out])
     depth_weight = ds_weight_depth(geom, topo, blk, budget)
     b_ahead = max(1, min(DS_B_AHEAD, depth_weight))
-    out_block_n_tiles = geom.out_block_n(blk.block_n_tiles)
-    cb_row = CB_GATE_ROW if epilogue == "addcmul" else CB_BIAS_ROW
     nb_m = geom.tensor_m_tiles // blk.block_m_tiles
     k_blocks_per_round = blk.num_k_blocks // topo.num_shards
 
@@ -2559,29 +2254,15 @@ def create_dram_sharded_program_descriptor(a, b, out, compute_config, epilogue="
         # output shard (on the bank's primary worker) through the output's sharded accessor.
         cb_out = CB_OUTPUT_TILES
         cbs.append(
-            _cb(CB_OUTPUT_TILES, out.dtype, geom.o_tile_bytes, DEPTH_OUT * blk.sb_h * out_block_n_tiles, worker_ranges)
+            _cb(CB_OUTPUT_TILES, out.dtype, geom.o_tile_bytes, DEPTH_OUT * blk.sb_h * blk.block_n_tiles, worker_ranges)
         )
     if blk.use_partials:
         cbs.append(
             _cb(CB_PARTIALS, geom.p_dtype, geom.p_tile_bytes, blk.block_m_tiles * blk.block_n_tiles, worker_ranges)
         )
-    if row is not None:
-        cbs.append(_cb(cb_row, row.dtype, geom.row_tile_bytes, blk.block_n_tiles, worker_ranges))
-    if residual is not None:
-        cbs.append(
-            _cb(
-                CB_RESIDUAL_TILES,
-                residual.dtype,
-                geom.r_tile_bytes,
-                DEPTH_RESIDUAL * blk.sb_h * blk.block_n_tiles,
-                worker_ranges,
-            )
-        )
 
-    row_t = row if row is not None else b
-    res_t = residual if residual is not None else b
-    reader_ct = _reader_ct(geom, blk, a, b, epilogue, cb_row, row_t, res_t)
-    reader_accessor_ct = _reader_accessor_ct(a, b, row_t, res_t)
+    reader_ct = _reader_ct(geom, blk, a, b)
+    reader_accessor_ct = _reader_accessor_ct(a, b)
     act_on_writer = DS_ACT_ON_WRITER
 
     def writer_ct(worker):
@@ -2599,14 +2280,11 @@ def create_dram_sharded_program_descriptor(a, b, out, compute_config, epilogue="
             if act_on_writer
             else _DS_WRITER_ACT_ABSENT
         )
-        return _writer_ct(cb_out, blk, out_block_n_tiles, geom, out, out_in_place=topo.out_in_place, ds_act_role=role)
+        return _writer_ct(cb_out, blk, geom, out, out_in_place=topo.out_in_place, ds_act_role=role)
 
-    compute_ct = _compute_ct(cb_out, blk, epilogue, cb_row, out, swiglu_natural_pairs=True)
+    compute_ct = _compute_ct(cb_out, blk)
 
     a_addr, b_addr, out_addr = a.buffer_address(), b.buffer_address(), out.buffer_address()
-    row_addr = row.buffer_address() if row is not None else 0
-    res_addr = residual.buffer_address() if residual is not None else 0
-    out_div = 2 if geom.swiglu else 1
     sw, cw, cpb = topo.bank_n_tiles, topo.core_n_tiles, topo.cores_per_bank
 
     def worker_cols(i):
@@ -2628,8 +2306,6 @@ def create_dram_sharded_program_descriptor(a, b, out, compute_config, epilogue="
             geom.tensor_k_tiles,
             geom.tensor_n_tiles,
             0,
-            row_addr,
-            res_addr,
             NO_OWN_KB,
         ]
 
@@ -2639,7 +2315,7 @@ def create_dram_sharded_program_descriptor(a, b, out, compute_config, epilogue="
     for w, core in enumerate(topo.workers):
         worker_rt[core.x][core.y] = reader_args(w)
         col0, cols_valid = worker_cols(w)
-        out_region = [0, 1, 0, geom.tensor_m_tiles, col0 // out_div, cols_valid // out_div, 1, nb_m, 1]
+        out_region = [0, 1, 0, geom.tensor_m_tiles, col0, cols_valid, 1, nb_m, 1]
         writer_rt[core.x][core.y] = [out_addr, *out_region, geom.tensor_m_tiles, geom.out_n_tiles, *a_rt]
         compute_rt[core.x][core.y] = [nb_m, NO_OWN_KB]
     for x, y in others:
@@ -2827,18 +2503,18 @@ def _block_shard_grid(spec):
     return box
 
 
-def block_sharded_output_memory_config(a, b, swiglu=False):
+def block_sharded_output_memory_config(a, b):
     """The default output placement when none is requested: L1 block-sharded on A's grid, A's shard
     height, the output's columns split over the grid columns."""
     spec = a.memory_config().shard_spec
     box = _block_shard_grid(spec)
-    out_n_tiles = _cdiv(list(b.shape)[-1] // (2 if swiglu else 1), TILE)
+    out_n_tiles = _cdiv(list(b.shape)[-1], TILE)
     width = _cdiv(out_n_tiles, box.grid_size().x) * TILE
     out_spec = ttnn.ShardSpec(spec.grid, [spec.shape[0], width], ttnn.ShardOrientation.ROW_MAJOR)
     return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.BLOCK_SHARDED, ttnn.BufferType.L1, out_spec)
 
 
-def block_sharded_topology(a, out_mc, swiglu=False, out_n=None) -> BlockShardedTopology:
+def block_sharded_topology(a, out_mc, out_n=None) -> BlockShardedTopology:
     """Validate the R3 layout (A and the requested output placement) and derive its topology."""
     a_mc = a.memory_config()
     if a_mc.buffer_type != ttnn.BufferType.L1 or a_mc.memory_layout != ttnn.TensorMemoryLayout.BLOCK_SHARDED:
@@ -2871,16 +2547,16 @@ def block_sharded_topology(a, out_mc, swiglu=False, out_n=None) -> BlockShardedT
     return BlockShardedTopology(box, rows, cols, shard_m, shard_k, out_w)
 
 
-def height_sharded_output_memory_config(a, b, swiglu=False):
+def height_sharded_output_memory_config(a, b):
     """The default R2 output placement when none is requested: L1 height-sharded on A's cores, A's shard
     height, the whole output width."""
     spec = a.memory_config().shard_spec
-    out_n_tiles = _cdiv(list(b.shape)[-1] // (2 if swiglu else 1), TILE)
+    out_n_tiles = _cdiv(list(b.shape)[-1], TILE)
     out_spec = ttnn.ShardSpec(spec.grid, [spec.shape[0], out_n_tiles * TILE], spec.orientation)
     return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, out_spec)
 
 
-def height_sharded_topology(a, out_mc, swiglu=False, out_n=None) -> BlockShardedTopology:
+def height_sharded_topology(a, out_mc, out_n=None) -> BlockShardedTopology:
     """Validate the R2 layout (A L1 height-sharded with all of K per shard, the output L1 height-sharded on
     A's cores with A's shard height and the whole output width) and derive its topology: R3's single-column
     case on A's shard cores in shard order."""
@@ -2930,13 +2606,13 @@ def choose_block_sharded_blocking(geom: Geometry, topo: BlockShardedTopology, bu
     nkb = _cdiv(kt, bk)
     last = kt - (nkb - 1) * bk
     partials = nkb > 1
-    bn_full = topo.out_w_tiles * (2 if geom.swiglu else 1)
+    bn_full = topo.out_w_tiles
     act_cb = not topo.act_resident
     m_ext = rows.rows_per_batch
 
     def blocking(bm, bn):
         sb_h, sb_w = choose_subblock(bm, bn, geom.dest_limit)
-        return Blocking(rows.block_batches, bm, bn, bk, nkb, last, sb_h, sb_w, geom.epilogue)
+        return Blocking(rows.block_batches, bm, bn, bk, nkb, last, sb_h, sb_w)
 
     def fits(bm, bn, in_place, walk_blocks):
         depth_w = _weight_depth(walk_blocks * nkb * rows.block_batches)
@@ -2947,9 +2623,8 @@ def choose_block_sharded_blocking(geom: Geometry, topo: BlockShardedTopology, bu
     for bm in bm_options:
         if fits(bm, bn_full, True, m_ext // bm):
             return blocking(bm, bn_full), True
-    q = geom.q_n_min
-    for nb_n in range(2, _cdiv(bn_full, q) + 1):
-        bn = _round_up(_cdiv(bn_full, nb_n), q)
+    for nb_n in range(2, bn_full + 1):
+        bn = _cdiv(bn_full, nb_n)
         if fits(m_ext, bn, False, nb_n):
             return blocking(m_ext, bn), False
     raise RuntimeError(f"g1_matmul: even the minimum block_sharded block does not fit the L1 CB budget of {budget}")
@@ -3056,29 +2731,10 @@ def _sharded_b_channel(
         return None
 
 
-def sharded_b_one_shot(geom: Geometry, blk: Blocking, walk_k_blocks, b_round, b_chunks, budget, in_place, act_cb):
-    """Refinement 18: (one_shot, row_tail_pages). The R2a / R3a weight channel runs handshake-free with one
-    delivery per walk when the walk is a single B round sent as one chunk; a bias / gate row then rides in
-    `row_tail_pages` extra cb_weight_tiles pages past the round (0 without a row). Off (False, 0) when the knob
-    is off or the tail does not fit the L1 budget (a second, row delivery would need the handshake)."""
-    if not (SHARDED_B_ONE_SHOT and walk_k_blocks == b_round and b_chunks == 1):
-        return False, 0
-    if geom.epilogue not in ("bias", "bias_relu", "addcmul"):
-        return True, 0
-    tail = _cdiv(blk.block_n_tiles * geom.row_tile_bytes, geom.b_tile_bytes)
-    f = _footprint(
-        geom,
-        blk.block_m_tiles,
-        blk.block_n_tiles,
-        blk.block_k_tiles,
-        partials=blk.use_partials,
-        out_in_place=in_place,
-        depth_weight=_sharded_b_depth(b_round, walk_k_blocks),
-        act_cb=act_cb,
-    )
-    if f + tail * geom.b_tile_bytes > budget:
-        return False, 0
-    return True, tail
+def sharded_b_one_shot(walk_k_blocks, b_round, b_chunks):
+    """Refinement 18: the R2a / R3a weight channel runs handshake-free with one delivery per walk when the walk is a
+    single B round sent as one chunk (SHARDED_B_ONE_SHOT)."""
+    return SHARDED_B_ONE_SHOT and walk_k_blocks == b_round and b_chunks == 1
 
 
 def _weight_depth(walk_k_blocks):
@@ -3087,23 +2743,19 @@ def _weight_depth(walk_k_blocks):
     return DEPTH_WEIGHT if walk_k_blocks > 1 else 1
 
 
-def plan_block_sharded(
-    a, b, out, fp32_dest_acc_en, epilogue="none", row=None, residual=None, placement="block_sharded"
-):
+def plan_block_sharded(a, b, out, fp32_dest_acc_en, placement="block_sharded"):
     """R3 / R2 blocking decision (geometry, topology, shard-row mapping, blocking, out_in_place). Exposed for
     tests / perf tooling. placement "height_sharded" is R2: R3's single-K-shard case on A's shard cores."""
-    geom = _geometry(a, b, out, fp32_dest_acc_en, epilogue, row, residual)
+    geom = _geometry(a, b, out, fp32_dest_acc_en)
     topology = height_sharded_topology if placement == "height_sharded" else block_sharded_topology
-    topo = topology(a, out.memory_config(), geom.swiglu)
+    topo = topology(a, out.memory_config())
     rows = shard_rows(geom.tensor_batches, geom.tensor_m_tiles, topo.shard_m_tiles)
-    budget = l1_cb_budget(a.device(), [t for t in (a, b, out, row, residual) if t is not None])
+    budget = l1_cb_budget(a.device(), [a, b, out])
     blk, in_place = choose_block_sharded_blocking(geom, topo, budget, rows)
     return geom, topo, rows, blk, in_place
 
 
-def create_block_sharded_program_descriptor(
-    a, b, out, compute_config, epilogue="none", row=None, residual=None, placement="block_sharded"
-):
+def create_block_sharded_program_descriptor(a, b, out, compute_config, placement="block_sharded"):
     """Regime R3 (block_sharded) and R2 (height_sharded). One reader / compute / writer per shard core;
     under R3 every core is both a sender (its own K turn) and a receiver (its row peers' turns) of its grid
     row's A exchange. R2 (one K shard) has no exchange: each core's resident shard is its whole A."""
@@ -3113,18 +2765,12 @@ def create_block_sharded_program_descriptor(
         b,
         out,
         bool(compute_config.fp32_dest_acc_en),
-        epilogue=epilogue,
-        row=row,
-        residual=residual,
         placement=placement,
     )
     grid = topo.core_set
-    out_block_n_tiles = geom.out_block_n(blk.block_n_tiles)
-    cb_row = CB_GATE_ROW if epilogue == "addcmul" else CB_BIAS_ROW
     cb_out = CB_OUTPUT_SHARD if in_place else CB_OUTPUT_TILES
     row_mcast = BS_ROW_MCAST and topo.cols > 1
-    out_div = 2 if geom.swiglu else 1
-    bn_full = topo.out_w_tiles * out_div  # B columns per grid column
+    bn_full = topo.out_w_tiles  # B columns per grid column
     # Every core of a row walks the same nominal block sequence (lockstep CB pointers for the multicast).
     nb_m = rows.rows_per_batch // blk.block_m_tiles
     nb_n = _cdiv(bn_full, blk.block_n_tiles)
@@ -3132,7 +2778,7 @@ def create_block_sharded_program_descriptor(
     cb_act_compute = CB_ACT_SHARD if topo.act_resident else CB_ACT_TILES
     walk_k_blocks = nb_m * nb_n * blk.num_k_blocks * blk.block_batches
     # The B round as the channel would carry it (one round in one chunk selects the one-shot channel).
-    budget = l1_cb_budget(device, [t for t in (a, b, out, row, residual) if t is not None])
+    budget = l1_cb_budget(device, [a, b, out])
     act_cb = not topo.act_resident
     # R3 split roles (BS_B_ON_WRITER): the B half on BRISC / NoC1 when the output needs no writer.
     split_roles = BS_B_ON_WRITER and topo.cols > 1 and in_place
@@ -3146,7 +2792,7 @@ def create_block_sharded_program_descriptor(
         round_bytes=BS_SPLIT_B_ROUND_BYTES if split_roles else None,
     )
     b_chunks, b_chunk_k = sharded_b_chunks(geom, blk, b_round)
-    one_shot, row_tail = sharded_b_one_shot(geom, blk, walk_k_blocks, b_round, b_chunks, budget, in_place, act_cb)
+    one_shot = sharded_b_one_shot(walk_k_blocks, b_round, b_chunks)
     b_noc = ttnn.NOC.NOC_1 if split_roles else ttnn.NOC.NOC_0
     # One weight channel per B group (R3 / single-group R2: one channel over the whole core set).
     b_groups = sharded_b_groups(topo)
@@ -3160,7 +2806,7 @@ def create_block_sharded_program_descriptor(
     if split_roles and mc_weight is None and a_round_bytes < BS_SPLIT_MIN_A_ROUND_BYTES and not single_row:
         split_roles = False  # (no channel was built, so nothing is bound to NoC1)
     if mc_weight is None:
-        b_round, b_chunks, b_chunk_k, row_tail = 1, 1, 1, 0
+        b_round, b_chunks, b_chunk_k = 1, 1, 1
     depth_weight = _sharded_b_depth(b_round, walk_k_blocks)
     if split_roles and mc_weight is None and walk_k_blocks > depth_weight:
         # The split's per-core B path: read ahead (BS_SPLIT_B_DEPTH K-blocks) while L1 allows.
@@ -3194,7 +2840,7 @@ def create_block_sharded_program_descriptor(
             act_cb=True,
             depth_act=blk.num_k_blocks,
         )
-        a_one_shot = kwalk <= BS_A_ONE_SHOT_MAX_KWALK_CYCLES and f + row_tail * geom.b_tile_bytes <= budget
+        a_one_shot = kwalk <= BS_A_ONE_SHOT_MAX_KWALK_CYCLES and f <= budget
     depth_act = blk.num_k_blocks if a_one_shot else DEPTH_ACT
 
     # ---- CBs ----
@@ -3203,14 +2849,7 @@ def create_block_sharded_program_descriptor(
     act_shard_cb.core_ranges = grid
     cbs = [
         act_shard_cb,
-        # (+ the one-shot channel's row tail: the walk's first bias / gate row rides in B's delivery)
-        _cb(
-            CB_WEIGHT_TILES,
-            b.dtype,
-            geom.b_tile_bytes,
-            depth_weight * blk.block_k_tiles * blk.block_n_tiles + row_tail,
-            grid,
-        ),
+        _cb(CB_WEIGHT_TILES, b.dtype, geom.b_tile_bytes, depth_weight * blk.block_k_tiles * blk.block_n_tiles, grid),
     ]
     if not topo.act_resident:
         cbs.append(
@@ -3222,30 +2861,15 @@ def create_block_sharded_program_descriptor(
         out_shard_cb.core_ranges = grid
         cbs.append(out_shard_cb)
     else:
-        cbs.append(_cb(CB_OUTPUT_TILES, out.dtype, geom.o_tile_bytes, DEPTH_OUT * blk.sb_h * out_block_n_tiles, grid))
+        cbs.append(_cb(CB_OUTPUT_TILES, out.dtype, geom.o_tile_bytes, DEPTH_OUT * blk.sb_h * blk.block_n_tiles, grid))
     if blk.use_partials:
         cbs.append(_cb(CB_PARTIALS, geom.p_dtype, geom.p_tile_bytes, blk.block_m_tiles * blk.block_n_tiles, grid))
-    if row is not None:
-        cbs.append(_cb(cb_row, row.dtype, geom.row_tile_bytes, blk.block_n_tiles, grid))
-    if residual is not None:
-        cbs.append(
-            _cb(
-                CB_RESIDUAL_TILES,
-                residual.dtype,
-                geom.r_tile_bytes,
-                DEPTH_RESIDUAL * blk.sb_h * blk.block_n_tiles,
-                grid,
-            )
-        )
-
-    row_t = row if row is not None else b
-    res_t = residual if residual is not None else b
 
     def reader_ct(mc, act=True):
         # A group without a channel (a single-core R2 group) reads its own B: one K-block per round. `act` False:
         # the B-half kernel of the split roles (no A exchange there).
         return [
-            *_reader_ct(geom, blk, a, b, epilogue, cb_row, row_t, res_t),
+            *_reader_ct(geom, blk, a, b),
             0,  # operand_mcast
             0,  # a_sends
             0,  # b_sends
@@ -3257,16 +2881,14 @@ def create_block_sharded_program_descriptor(
             b_chunks if mc is not None else 1,
             b_chunk_k if mc is not None else 1,
             b_round if mc is not None else 1,
-            *_reader_accessor_ct(a, b, row_t, res_t),
+            *_reader_accessor_ct(a, b),
         ]
 
-    writer_ct = _writer_ct(cb_out, blk, out_block_n_tiles, geom, out, out_in_place=in_place)
-    compute_ct = _compute_ct(cb_out, blk, epilogue, cb_row, out, swiglu_natural_pairs=False, own_round_slot=row_mcast)
+    writer_ct = _writer_ct(cb_out, blk, geom, out, out_in_place=in_place)
+    compute_ct = _compute_ct(cb_out, blk, own_round_slot=row_mcast)
     compute_ct[0] = cb_act_compute
 
     a_addr, b_addr, out_addr = a.buffer_address(), b.buffer_address(), out.buffer_address()
-    row_addr = row.buffer_address() if row is not None else 0
-    res_addr = residual.buffer_address() if residual is not None else 0
     reader_args, writer_rt, compute_rt = {}, ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     for r in range(topo.rows):
         b0, batches_valid, row0, rows_valid = rows.region(geom, r, topo.shard_m_tiles)
@@ -3283,12 +2905,9 @@ def create_block_sharded_program_descriptor(
                 geom.tensor_k_tiles,
                 geom.tensor_n_tiles,
                 geom.weight_batch_stride,
-                row_addr,
-                res_addr,
                 c,  # own_kb
             ]
-            out_region = [b0, batches_valid, row0, rows_valid, col0 // out_div, cols_valid // out_div, 1, nb_m, nb_n]
-            writer_rt[core.x][core.y] = [out_addr, *out_region, geom.tensor_m_tiles, geom.out_n_tiles]
+            writer_rt[core.x][core.y] = [out_addr, *region, geom.tensor_m_tiles, geom.out_n_tiles]
             compute_rt[core.x][core.y] = [nb_m * nb_n, c]
 
     def reader(cores, mc, role=0):
@@ -3304,8 +2923,6 @@ def create_block_sharded_program_descriptor(
             # NCRISC / NOC_0; the split roles' B half and the B-read helper: BRISC / NOC_1 (the writer's slot)
             config=ttnn.WriterConfigDescriptor() if role in (2, 3) else ttnn.ReaderConfigDescriptor(),
         )
-        if row_tail and mc is not None and role != 1:
-            k.defines = list(k.defines) + [("GM_BS_ROW_TAIL", "1")]
         if role:
             k.defines = list(k.defines) + [("GM_BS_ROLE", str(role))]
         if a_one_shot and role != 2:
