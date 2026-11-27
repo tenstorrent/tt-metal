@@ -82,6 +82,7 @@ class SlotVerifyTrace:
         self.defer_chain = True  # the generator turns it off for a step policy (its next width is chosen after accept)
         self._accepted = False  # the last verify step's accept ran on device (commit writes nothing)
         self._chain_pending = None  # (depths, enqueue time) of a chain verify() enqueued, until chain_drafts collects
+        self._ahead = None  # (active, limits, next width) for the next step's position rows (_build_ahead)
         model.verify_traces.append(self)
 
     def width(self, active, positions=None):
@@ -192,7 +193,9 @@ class SlotVerifyTrace:
 
     def chain_drafts(self, first, kept, active, limits, from_verify=True, depth=None):
         """As spec_verify.OnePassVerifier.chain_drafts, each depth a replay of the chain trace of its QSA width. After
-        a step whose accept ran on device the chain is already enqueued (verify): collect it."""
+        a step whose accept ran on device the chain is already enqueued (verify): collect it. Either way the next
+        step's position rows are built while the chain runs (_build_ahead, just before its wait)."""
+        self._ahead = (active, limits, self.k if depth is None else depth)
         if getattr(self, "_chain_pending", None) is not None:
             assert from_verify and depth in (None, self.k), "a chain enqueued by verify serves its own width only"
             return self._collect_chain(first, active, limits)
@@ -237,17 +240,35 @@ class SlotVerifyTrace:
         depths, t0 = self._chain_pending
         self._chain_pending = None
         t1 = time.perf_counter()
+        self._build_ahead()  # the next step's position rows while the chain runs
+        t2 = time.perf_counter()
         ttnn.event_synchronize(ttnn.record_event(model.mesh, DECODE_CQ))
         outs = model.chain_drafts_host(len(depths))
-        if self.step_times:
+        if self.step_times:  # the enqueue (and the host's accept in between), the wait + read after the ahead build
             self.step_times[-1]["chain_enqueue_ms"] = 1e3 * (t1 - t0)
-            self.step_times[-1]["chain_wait_read_ms"] = 1e3 * (time.perf_counter() - t1)
+            self.step_times[-1]["chain_wait_read_ms"] = 1e3 * (time.perf_counter() - t2)
         first = torch.as_tensor(first, dtype=torch.long)
         takes = chain_activity(torch.as_tensor(active, dtype=torch.bool), limits, self.k)
         drafts = first[..., None].repeat(1, 1, self.k)
         for d, out in zip(depths, outs):
             drafts[..., d - 1] = torch.where(takes[d - 2], out, drafts[..., d - 2])
         return drafts
+
+    def _build_ahead(self):
+        """With the chain enqueued and before waiting for it: the next verify step's position rows
+        (model.verify_positions_ahead), from the users chain_drafts got (active after this step, their limits) and
+        the next step's width (its drafts: the chain's depth). Each user takes input 0 and min(width, limit) drafts, as
+        SpeculativeBatch.verify_inputs / input_activity give them with the chain's drafts; a step that differs (a
+        join, a drafter with fewer drafts) builds its own (verify_inputs checks)."""
+        ahead, self._ahead = getattr(self, "_ahead", None), None
+        if ahead is None:
+            return
+        active, limits, width = ahead
+        active = torch.as_tensor(active, dtype=torch.bool)
+        limits = torch.as_tensor(limits, dtype=torch.long)
+        drafts = limits.clamp(min=0, max=width)
+        takes = active[..., None] & (torch.arange(width + 1) <= drafts[..., None])
+        self.model.verify_positions_ahead(takes, limits if getattr(self, "accept_on_device", False) else None)
 
     def _chain_depth_traced(self, chain, tokens, takes, positions):
         model = self.model
@@ -278,6 +299,8 @@ class SlotVerifyTrace:
             "inputs_write_ms",
             "chain_enqueue_ms",
             "chain_wait_read_ms",
+            "inputs_ahead_ms",
+            "inputs_ahead_hit",
         ):
             values = [s[key] for s in steps if key in s]
             if values:
@@ -627,13 +650,17 @@ class DeviceChain:
         model = self.trace.model
         assert list(depths) == self.enqueued, f"collect {list(depths)}, enqueued {self.enqueued}"
         t1 = time.perf_counter()
+        build_ahead = getattr(self.trace, "_build_ahead", None)  # (test fakes of the trace have none)
+        if build_ahead is not None:
+            build_ahead()  # the next step's position rows while the chain runs
+        t2 = time.perf_counter()
         ttnn.event_synchronize(ttnn.record_event(model.mesh, DECODE_CQ))
         self.reads += 1
         out = model.chain_drafts_host(len(depths))  # one read: the trace pushed every depth's drafts on the stack
         steps = getattr(self.trace, "step_times", None)
-        if steps:  # this chain follows the last verify step: its host time and its wait + read
+        if steps:  # this chain follows the last verify step: its host time and its wait + read (after the ahead build)
             self.trace.step_times[-1]["chain_enqueue_ms"] = 1e3 * (t1 - getattr(self, "_t0", t1))
-            self.trace.step_times[-1]["chain_wait_read_ms"] = 1e3 * (time.perf_counter() - t1)
+            self.trace.step_times[-1]["chain_wait_read_ms"] = 1e3 * (time.perf_counter() - t2)
         return out
 
 

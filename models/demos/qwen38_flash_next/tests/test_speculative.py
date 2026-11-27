@@ -9,7 +9,13 @@ import pytest
 import torch
 
 from models.demos.qwen38_flash_next.perf import spec_acceptance
-from models.demos.qwen38_flash_next.tt.speculative import PromptLookupDrafter, SpeculativeBatch, accept, simulate
+from models.demos.qwen38_flash_next.tt.speculative import (
+    GivenDrafter,
+    PromptLookupDrafter,
+    SpeculativeBatch,
+    accept,
+    simulate,
+)
 
 
 def _drafter(tokens, max_ngram=3, min_ngram=1):
@@ -316,7 +322,13 @@ def _stub_model(monkeypatch, rows=2, cols=4, start=(10, 20)):
     m.verify_device_positions = False  # the host position packs (the device-built ones: test_verify_inputs_states_...)
     m._check_tokens = lambda tokens, what: None
     m._verify_ngram = lambda tokens, active: ({}, [{} for _ in range(tokens.shape[-1] - 1)])
-    for name in ("verify_input_activity", "verify_inputs"):
+    for name in (
+        "verify_input_activity",
+        "verify_inputs",
+        "_verify_position_rows",
+        "verify_positions_ahead",
+        "_take_positions_ahead",
+    ):
         setattr(m, name, getattr(Qwen38FlashNextModel, name).__get__(m))
     return m
 
@@ -423,6 +435,82 @@ def test_verify_row_tokens_split_holds_the_same_bits(monkeypatch):
         assert torch.equal(positions[..., t * pw : (t + 1) * pw], host[..., position_at : position_at + pw])
         row = token_rows[..., t * tw : (t + 1) * tw].expand(-1, 4, -1, -1)
         assert torch.equal(row, host[..., token_at : token_at + tw]), f"set {t} tokens"
+
+
+@pytest.mark.parametrize("row_tokens", [False, True])
+@pytest.mark.parametrize("device_positions", [False, True])
+def test_positions_built_ahead_hold_the_same_bits(monkeypatch, row_tokens, device_positions):
+    """verify_positions_ahead (under the MTP chain) then verify_inputs writes exactly the row(s) verify_inputs builds
+    alone, the accept's state columns included; a prediction that does not hold (other activity, other limits, moved
+    positions) is not used, and one prediction serves one step only."""
+    from models.demos.qwen38_flash_next.tt import model as model_module
+
+    m = _stub_model(monkeypatch)
+    monkeypatch.setattr(model_module, "row_host_tensor", lambda mesh, rows_int32: rows_int32)
+    m.verify_row_tokens, m.verify_device_positions, m.spec_accept_on_device = row_tokens, device_positions, True
+    m._check_rope_rows = lambda positions, takes: None
+    k = 3
+    tokens = torch.arange(2 * 4 * (k + 1)).reshape(2, 4, k + 1) + 100
+    takes = torch.arange(k + 1)[None, None, :] <= torch.tensor([[3, 0, 1, 2], [0, 3, 3, 1]])[..., None]
+    takes[1, 0] = False  # an inactive user
+    limits = torch.tensor([[5, 0, 1, 2], [9, 4, 3, 1]])
+
+    def written(ahead=None):
+        inputs = _StubVerifyInputs(k + 1)
+        if ahead is not None:
+            m.verify_positions_ahead(*ahead)
+        m.verify_inputs(tokens, takes, inputs, limits=limits)
+        return inputs.written[0], inputs.last_times["inputs_ahead_hit"]
+
+    alone, hit = written()
+    assert hit == 0.0
+    ahead, hit = written((takes, limits))
+    assert hit == 1.0 and len(ahead) == len(alone)
+    for a, b in zip(ahead, alone):
+        assert a == b if isinstance(a, int) else torch.equal(a, b)
+    other = takes.clone()
+    other[0, 0, 3] = False
+    for prediction in ((other, limits), (takes, limits + 1), (takes, None)):
+        got, hit = written(prediction)
+        assert hit == 0.0 and torch.equal(got[0], alone[0])
+    m.verify_positions_ahead(takes, limits)
+    m.slots.position = m.slots.position + 1  # a commit after the prediction
+    got, hit = written()
+    assert hit == 0.0
+    m.slots.position = m.slots.position - 1
+    m.verify_positions_ahead(takes, limits)
+    written()
+    assert written()[1] == 0.0, "one prediction, one step"
+
+
+@pytest.mark.parametrize("width", [1, 2, 3])
+def test_ahead_activity_is_the_batchs_with_chain_drafts(width):
+    """SlotVerifyTrace._build_ahead predicts the inputs each user's next step takes from (active, limits, width): equal
+    to SpeculativeBatch.input_activity after verify_inputs with the MTP chain's drafts (width of them per user)."""
+    from types import SimpleNamespace
+
+    from models.demos.qwen38_flash_next.tt.spec_trace import SlotVerifyTrace
+
+    users, k = 8, 3
+    limits = torch.tensor([5, 0, 1, 2, 3, -1, 9, 2])
+    active = torch.tensor([True, True, True, False, True, True, True, True])
+    batch = SpeculativeBatch(users, k)
+    batch.drafters = [GivenDrafter() for _ in range(users)]
+    batch.start([[1, 2, 3]] * users, list(range(users)))
+    for d in batch.drafters:
+        d.next = list(range(50, 50 + width))
+    batch.verify_inputs(limits=limits, width=width)
+    want = batch.input_activity(active).reshape(2, 4, width + 1)
+    seen = {}
+    fake = SimpleNamespace(
+        k=k,
+        accept_on_device=True,
+        model=SimpleNamespace(verify_positions_ahead=lambda takes, lim: seen.update(takes=takes, limits=lim)),
+    )
+    fake._ahead = (active.reshape(2, 4), limits.reshape(2, 4), width)
+    SlotVerifyTrace._build_ahead(fake)
+    assert torch.equal(seen["takes"], want) and torch.equal(seen["limits"], limits.reshape(2, 4))
+    assert fake._ahead is None
 
 
 def test_input_activity_must_be_a_prefix(monkeypatch, expect_error):

@@ -3457,28 +3457,18 @@ class Qwen38FlashNextModel:
         assert len(inputs) == n, f"{len(inputs)} input sets for {n} inputs per slot"
         assert not (active[..., 0] & ~self.slots.live).any(), "verify of a slot without a user"
         start = self.slots.position
+        row_tokens = getattr(self, "verify_row_tokens", False)  # (test fakes have no switch)
+        ahead = self._take_positions_ahead(start, active, limits)  # built while the last chain ran, if it still holds
         t0 = time.perf_counter()
         ngram, contexts = self._verify_ngram(tokens, active[..., 0])
-        row_tokens = getattr(self, "verify_row_tokens", False)  # (test fakes have no switch)
         t1 = time.perf_counter()
-        position_rows, token_rows = [], []
+        position_rows = ahead["rows"] if ahead is not None else self._verify_position_rows(start, active, limits)
+        token_rows = []
         for t, view in enumerate(inputs.sets):
             takes = active[..., t]
-            positions = torch.where(takes, start + t, start)
-            assert not takes.any() or int(positions[takes].max()) < self.args.max_seq_len, "verify past max_seq_len"
             self._check_tokens(tokens[..., t], "verify")
-            view.tokens, view.positions, view.active = tokens[..., t], positions, takes
-            view.width = self.decode_width(takes, positions) if width is None else width
-            if self.verify_device_positions:  # the set's state row; the device builds its pack (_verify_pass)
-                self._check_rope_rows(positions, takes)
-                state = state_rows(positions, takes)
-                if t == 0 and getattr(self, "spec_accept_on_device", False):
-                    drafts = torch.where(active[..., 0], active.sum(dim=-1) - 1, -1)
-                    no_limit = torch.full_like(drafts, 1 << 20)
-                    state = accept_state(state, drafts, no_limit if limits is None else limits)
-                position_rows.append(state.view(torch.int32)[:, :, None])
-            else:
-                position_rows.append(self.decode_pack().host(self.decode_fields(positions, takes)))
+            view.tokens, view.positions, view.active = tokens[..., t], torch.where(takes, start + t, start), takes
+            view.width = self.decode_width(takes, view.positions) if width is None else width
             input_ngram = {i: values[:, :, t] for i, values in ngram.items()}
             fields = self.token_fields(tokens[..., t], takes, ngram=input_ngram, with_ids=True)
             if row_tokens:  # every chip of a row holds the same token row: pack it once per row
@@ -3487,7 +3477,9 @@ class Qwen38FlashNextModel:
         t2 = time.perf_counter()
         token_host = None
         if row_tokens:
-            host = packed_host_tensor(self.mesh, torch.cat(position_rows, dim=-1))
+            host = ahead["host"] if ahead is not None else None
+            if host is None:
+                host = packed_host_tensor(self.mesh, torch.cat(position_rows, dim=-1))
             token_host = row_host_tensor(self.mesh, torch.cat(token_rows, dim=-1))
         else:
             host = packed_host_tensor(self.mesh, pack_verify_sets(position_rows, token_rows))
@@ -3502,8 +3494,73 @@ class Qwen38FlashNextModel:
             "inputs_fields_ms": 1e3 * (t2 - t1),
             "inputs_host_tensor_ms": 1e3 * (t3 - t2),
             "inputs_write_ms": 1e3 * (time.perf_counter() - t3),
+            # the position rows (and, with row tokens, their host tensor) built ahead under the chain: their time, not
+            # in the step's (inputs_ahead_hit 0: the step's inputs differed from the prediction, built here)
+            "inputs_ahead_ms": ahead["ms"] if ahead is not None else 0.0,
+            "inputs_ahead_hit": float(ahead is not None),
         }
         return contexts
+
+    def _verify_position_rows(self, start, active, limits=None):
+        """The position part of a verify step's inputs (verify_inputs): per input set t, every chip's state row (the
+        device builds its pack from it) or, without device positions, its host position pack, at p + t of each slot
+        that takes input t. With spec_accept_on_device set 0's row also carries the draft counts and limits
+        (accept_device.accept_state). Positions and activity only, no tokens: it can be built before the drafts
+        exist (verify_positions_ahead) -> [int32 [rows, cols, 1, w]] per set."""
+        rows = []
+        for t in range(active.shape[-1]):
+            takes = active[..., t]
+            positions = torch.where(takes, start + t, start)
+            assert not takes.any() or int(positions[takes].max()) < self.args.max_seq_len, "verify past max_seq_len"
+            if self.verify_device_positions:  # the set's state row; the device builds its pack (_verify_pass)
+                self._check_rope_rows(positions, takes)
+                state = state_rows(positions, takes)
+                if t == 0 and getattr(self, "spec_accept_on_device", False):
+                    drafts = torch.where(active[..., 0], active.sum(dim=-1) - 1, -1)
+                    no_limit = torch.full_like(drafts, 1 << 20)
+                    state = accept_state(state, drafts, no_limit if limits is None else limits)
+                rows.append(state.view(torch.int32)[:, :, None])
+            else:
+                rows.append(self.decode_pack().host(self.decode_fields(positions, takes)))
+        return rows
+
+    def verify_positions_ahead(self, active, limits=None):
+        """Build the next verify step's position rows now, from what the host already knows (the slots' positions after
+        the last commit, the inputs each slot will take: verify_input_activity's, limits as verify_inputs gets them),
+        while the device runs the MTP chain whose drafts the token rows still wait for (spec_trace). With row token
+        rows (verify_row_tokens) the positions have their own host tensor: built here too. The next verify_inputs uses
+        them only if its positions, activity and limits are the ones predicted (_take_positions_ahead); otherwise it
+        builds its own, as before."""
+        t0 = time.perf_counter()
+        start = self.slots.position.clone()
+        active = torch.as_tensor(active, dtype=torch.bool).clone()
+        rows = self._verify_position_rows(start, active, limits)
+        row_tokens = getattr(self, "verify_row_tokens", False)
+        host = packed_host_tensor(self.mesh, torch.cat(rows, dim=-1)) if row_tokens else None
+        limits = None if limits is None else torch.as_tensor(limits).clone()
+        self._positions_ahead = {"start": start, "active": active, "limits": limits, "rows": rows, "host": host}
+        self._positions_ahead["ms"] = 1e3 * (time.perf_counter() - t0)
+
+    def _take_positions_ahead(self, start, active, limits):
+        """verify_positions_ahead's rows, if they were built for exactly these positions, inputs and limits (and the
+        same row-token layout); cleared either way -> its dict or None."""
+        ahead, self._positions_ahead = getattr(self, "_positions_ahead", None), None
+        if ahead is None:
+            return None
+        same_limits = (ahead["limits"] is None and limits is None) or (
+            ahead["limits"] is not None
+            and limits is not None
+            and torch.equal(ahead["limits"], torch.as_tensor(limits).to(ahead["limits"].dtype))
+        )
+        same_layout = (ahead["host"] is not None) == bool(getattr(self, "verify_row_tokens", False))
+        holds = (
+            same_limits
+            and same_layout
+            and torch.equal(ahead["start"], start)
+            and ahead["active"].shape == active.shape
+            and torch.equal(ahead["active"], active)
+        )
+        return ahead if holds else None
 
     def _verify_ngram(self, tokens, active):
         """The PLE n-gram embeddings of a verify step's n inputs per user, one host lookup per PLE layer for every user
