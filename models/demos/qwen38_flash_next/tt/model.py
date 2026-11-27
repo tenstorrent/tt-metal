@@ -93,6 +93,7 @@ from models.demos.qwen38_flash_next.tt.slots import (
     pack_verify_sets,
     packed_host_tensor,
     per_chip,
+    row_host_tensor,
 )
 from models.demos.qwen38_flash_next.tt.sparse_moe import Fabric2dBuffers
 from models.demos.qwen38_flash_next.tt.spec_verify import VerifyPass
@@ -493,6 +494,12 @@ class Qwen38FlashNextModel:
         # has run on the Galaxy (its device ops are checked bitwise by test_galaxy_accept_device, the step end to end
         # by chain_gen / slots_hf / e2e48_scan, none run yet): QWEN38_SPEC_ACCEPT_ON_DEVICE=1.
         self.spec_accept_on_device = os.getenv("QWEN38_SPEC_ACCEPT_ON_DEVICE", "0") == "1"
+        # A verify step's token rows (ids + n-gram embeddings, the same on every chip of a mesh row) packed once per row
+        # and mapped to the row's chips (slots.row_host_tensor, 8 conversions instead of 32), in their own tensor next
+        # to the per-chip position rows: the host tensor was ~3.1 ms of the step's ~7.9 ms of inputs (11-27 [M]). Off
+        # by default until the Galaxy has run it (test_galaxy_verify_inputs, e2e48_scan's inputs_host_tensor_ms):
+        # QWEN38_VERIFY_ROW_TOKENS=1.
+        self.verify_row_tokens = os.getenv("QWEN38_VERIFY_ROW_TOKENS", "0") == "1"
         self._accept_ops = None
         self._chain_state_zero = None
         self._pack_ops = None
@@ -3452,6 +3459,7 @@ class Qwen38FlashNextModel:
         start = self.slots.position
         t0 = time.perf_counter()
         ngram, contexts = self._verify_ngram(tokens, active[..., 0])
+        row_tokens = getattr(self, "verify_row_tokens", False)  # (test fakes have no switch)
         t1 = time.perf_counter()
         position_rows, token_rows = [], []
         for t, view in enumerate(inputs.sets):
@@ -3473,12 +3481,20 @@ class Qwen38FlashNextModel:
                 position_rows.append(self.decode_pack().host(self.decode_fields(positions, takes)))
             input_ngram = {i: values[:, :, t] for i, values in ngram.items()}
             fields = self.token_fields(tokens[..., t], takes, ngram=input_ngram, with_ids=True)
+            if row_tokens:  # every chip of a row holds the same token row: pack it once per row
+                fields = {name: v[:, :1] for name, v in fields.items()}
             token_rows.append(self.verify_token_pack().host(fields))
         t2 = time.perf_counter()
-        host = packed_host_tensor(self.mesh, pack_verify_sets(position_rows, token_rows))
+        token_host = None
+        if row_tokens:
+            host = packed_host_tensor(self.mesh, torch.cat(position_rows, dim=-1))
+            token_host = row_host_tensor(self.mesh, torch.cat(token_rows, dim=-1))
+        else:
+            host = packed_host_tensor(self.mesh, pack_verify_sets(position_rows, token_rows))
         t3 = time.perf_counter()
         position_width = STATE_WIDTH if self.verify_device_positions else self.decode_pack().width
-        inputs.write(self.mesh, host, position_width, self.verify_token_pack().width)
+        split = {} if token_host is None else {"token_host": token_host}
+        inputs.write(self.mesh, host, position_width, self.verify_token_pack().width, **split)
         # Where the host time goes (spec_trace split_summary): the n-gram lookups, the position / token fields and
         # their packs, the mesh host tensor (shard per chip), the write.
         inputs.last_times = {

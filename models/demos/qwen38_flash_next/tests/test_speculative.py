@@ -281,8 +281,8 @@ class _StubVerifyInputs:
     def __len__(self):
         return len(self.sets)
 
-    def write(self, mesh, host, position_width, token_width):
-        self.written.append((host, position_width, token_width))
+    def write(self, mesh, host, position_width, token_width, token_host=None):
+        self.written.append((host, position_width, token_width) + (() if token_host is None else (token_host,)))
 
 
 def _stub_model(monkeypatch, rows=2, cols=4, start=(10, 20)):
@@ -399,6 +399,30 @@ def test_verify_inputs_states_build_the_host_packs(monkeypatch):
         assert torch.equal(emulate(state, layout), want), f"set {t}: the device pack differs from the host's"
         token = m.token_pack().host(m.token_fields(tokens[..., t], takes[..., t]))
         assert torch.equal(host[..., token_at : token_at + tw], token), f"set {t} tokens"
+
+
+def test_verify_row_tokens_split_holds_the_same_bits(monkeypatch):
+    """verify_row_tokens: the position rows alone (set t at t * position width) and the token rows once per mesh row
+    (row_host_tensor, set t at t * token width) carry exactly the combined row's bits."""
+    from models.demos.qwen38_flash_next.tt import model as model_module
+    from models.demos.qwen38_flash_next.tt.slots import verify_set_layout
+
+    m = _stub_model(monkeypatch)
+    monkeypatch.setattr(model_module, "row_host_tensor", lambda mesh, rows_int32: rows_int32)
+    k = 2
+    tokens = torch.arange(2 * 4 * (k + 1)).reshape(2, 4, k + 1) + 100
+    takes = torch.arange(k + 1)[None, None, :] <= torch.tensor([[2, 0, 1, 2], [0, 2, 2, 1]])[..., None]
+    combined, split = _StubVerifyInputs(k + 1), _StubVerifyInputs(k + 1)
+    m.verify_inputs(tokens, takes, combined)
+    m.verify_row_tokens = True
+    m.verify_inputs(tokens, takes, split)
+    host, pw, tw = combined.written[0]
+    positions, pw2, tw2, token_rows = split.written[0]
+    assert (pw2, tw2) == (pw, tw) and token_rows.shape[1] == 1, "one token row per mesh row"
+    for t, (position_at, token_at) in enumerate(verify_set_layout(pw, tw, k + 1)):
+        assert torch.equal(positions[..., t * pw : (t + 1) * pw], host[..., position_at : position_at + pw])
+        row = token_rows[..., t * tw : (t + 1) * tw].expand(-1, 4, -1, -1)
+        assert torch.equal(row, host[..., token_at : token_at + tw]), f"set {t} tokens"
 
 
 def test_input_activity_must_be_a_prefix(monkeypatch, expect_error):

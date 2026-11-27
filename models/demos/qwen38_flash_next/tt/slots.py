@@ -230,6 +230,18 @@ def packed_host_tensor(mesh, rows_int32):
     )
 
 
+def row_host_tensor(mesh, rows_int32):
+    """int32 [rows, 1, 1, width] -> the uint32 host tensor whose chips of mesh row r all hold row r (no device): a row's
+    values converted once and replicated across its chips (packed_host_tensor converts every chip's copy)."""
+    rows, cols = mesh.shape
+    return ttnn.from_torch(
+        rows_int32,
+        dtype=ttnn.uint32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=(rows, cols), dims=(0, None)),
+    )
+
+
 class DecodePack:
     """The per-chip inputs of a decode step packed into one uint32 row [1, 1, 1, width] per chip: one host-to-device
     write per step instead of one per input. Every field is a run of 32-bit values (integers, or fp32 bit patterns)
@@ -403,24 +415,40 @@ class VerifyInputs:
         assert n >= 1, f"{n} input sets"
         self.sets = [SlotDecodeInputs() for _ in range(n)]
         self.tensor = None
-        self.layout = None  # verify_set_layout of the written row
+        self.token_tensor = None  # split rows (write with token_host): the token packs, one row per mesh row
+        self.layout = None  # verify_set_layout of the written row (split: positions and tokens each from 0)
         self.widths = None  # (position width, token width)
+        self.split = None
         self.writes = 0
 
     def __len__(self):
         return len(self.sets)
 
-    def write(self, mesh, host, position_width, token_width):
+    def write(self, mesh, host, position_width, token_width, token_host=None):
         """host: the packed host tensor (packed_host_tensor of pack_verify_sets) -> the device row, allocated on the
-        first write and written in place after (copy_host_to_device_tensor), on DECODE_CQ as SlotDecodeInputs.write."""
+        first write and written in place after (copy_host_to_device_tensor), on DECODE_CQ as SlotDecodeInputs.write.
+        token_host: split rows: host holds every set's position row only (set t at t * position_width) and token_host
+        the token rows (row_host_tensor, set t at t * token_width), written into their own tensor."""
         widths = (position_width, token_width)
+        split = token_host is not None
         assert self.widths in (None, widths), f"pack widths {widths}, the row was laid out for {self.widths}"
-        self.widths, self.layout = widths, verify_set_layout(position_width, token_width, len(self.sets))
-        self.writes += 1
-        if self.tensor is None:
-            self.tensor = ttnn.to_device(host, mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG, queue_id=DECODE_CQ)
+        assert self.split in (None, split), "a verify row's split is fixed by its first write"
+        n = len(self.sets)
+        if split:
+            layout = [(t * position_width, t * token_width) for t in range(n)]
         else:
-            ttnn.copy_host_to_device_tensor(host, self.tensor, cq_id=DECODE_CQ)
+            layout = verify_set_layout(position_width, token_width, n)
+        self.widths, self.layout, self.split = widths, layout, split
+        self.writes += 1
+        for name, value in (("tensor", host), ("token_tensor", token_host)):
+            if value is None:
+                continue
+            if getattr(self, name) is None:
+                setattr(
+                    self, name, ttnn.to_device(value, mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG, queue_id=DECODE_CQ)
+                )
+            else:
+                ttnn.copy_host_to_device_tensor(value, getattr(self, name), cq_id=DECODE_CQ)
 
     def device_sets(self, owned, build_positions=None):
         """Device: every set as a SlotDecodeInputs whose packed / token_packed are slices of the row (new tensors, put
@@ -435,8 +463,12 @@ class VerifyInputs:
             one = SlotDecodeInputs()
             one.tokens, one.positions, one.active, one.width = view.tokens, view.positions, view.active, view.width
             one.ids_in_token_pack = True  # Qwen38FlashNextModel.verify_token_pack: the set's ids are in its token row
-            for name, at, width in (("packed", position_at, position_width), ("token_packed", token_at, token_width)):
-                one.tensors[name] = ttnn.slice(self.tensor, (0, 0, 0, at), (1, 1, 1, at + width))
+            token_source = self.token_tensor if self.split else self.tensor
+            for name, source, at, width in (
+                ("packed", self.tensor, position_at, position_width),
+                ("token_packed", token_source, token_at, token_width),
+            ):
+                one.tensors[name] = ttnn.slice(source, (0, 0, 0, at), (1, 1, 1, at + width))
                 owned.append(one.tensors[name])
             out.append(one)
         if build_positions is not None:
@@ -450,3 +482,6 @@ class VerifyInputs:
         if self.tensor is not None:
             ttnn.deallocate(self.tensor)
             self.tensor = None
+        if self.token_tensor is not None:
+            ttnn.deallocate(self.token_tensor)
+            self.token_tensor = None
