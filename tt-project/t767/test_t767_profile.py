@@ -110,10 +110,8 @@ def timed(bench, name):
     if name == "dense-hifi":
         case = bench.shape(ROWS, LOGICAL_N)
         return P.traced_ms(mesh, bench.dense()), {}
-    case = bench.shape(ROWS, LOGICAL_N, lofi=True)
-    if name == "gather":
-        return P.traced_ms(mesh, bench.gather()), {}
-    if name == "dense":
+    if name == "dense":  # main's dense ring op takes one dtype: bf16 Q, K and V with LoFi matmuls
+        case = bench.shape(ROWS, LOGICAL_N)
         q, k, v = bench.tensors
         qc, kc = P.DENSE_CHUNKS[ROWS]
         cfg = ttnn.SDPAProgramConfig(
@@ -144,6 +142,9 @@ def timed(bench, name):
             rt.ccl_column,
         )
         return P.traced_ms(mesh, fn), {"chunks": [qc, kc]}
+    case = bench.shape(ROWS, LOGICAL_N, lofi=True)
+    if name == "gather":
+        return P.traced_ms(mesh, bench.gather()), {}
     mode, mask_name = name.split(":", 1)
     mask = build_mask(mask_name, case.geo, case.S, case.H)
     info = {"density": round(_density(mask, case.geo, case.S), 4), **piece_stats(mask, case)}
