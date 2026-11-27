@@ -9,7 +9,7 @@
 #             [--env K=V]... [--name S] [--purpose TEXT] [--build-time MIN] [--prewarm] [--wait-node MIN] [--repeat N]
 #       syncs the worktree (its HEAD by git bundle, its uncommitted and untracked files as a patch) to
 #       /data/smarton/fasth3/trees/<worktree folder name>, builds it in a CPU-only job when its compiled sources
-#       changed, then runs the job script as one device job (at most 10 min) on one node. Prints the run
+#       changed, then runs the job script as one device job (10 min; --time up to 30, never 20) on one node. Prints the run
 #       name, the remote run folder and the retry_when line.
 #       An idle candidate node is taken first; when all are busy the job waits in Slurm's queue behind the jobs
 #       on the least busy one. Our jobs use at most 4 different nodes (EXABOX.md, Rules): a further job queues on one of those.
@@ -28,7 +28,7 @@
 #       shorter line (remote/fh-move.sh has the rules); the job id stays; each move is a line in JOBS.md
 # Limits it enforces (fh-submit.sh on the login node, right before sbatch): our jobs use at most 4 nodes at a time;
 # never a keep-off, held, drained, down or reserved node, one under 32/32 chips or a bh_sc36_2 node; no qos or
-# priority option (we never preempt); device job <= 10 min, build job <= 45 min, never 20.
+# priority option (we never preempt); device job <= 30 min (default 10), build job <= 45 min, never 20.
 set -o pipefail
 ROOT=/home/smarton/fasth3/tt-metal; X=$ROOT/tt-project/exabox; H=${FH_HOST:-exabox-login}; F=/data/smarton/fasth3
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=15 $H"
@@ -92,8 +92,10 @@ while [ $# -gt 0 ]; do case $1 in
   --env) case $2 in [A-Za-z_]*=*) ENVS+=("$2");; *) die "--env takes K=V";; esac; shift 2;; --name) NAME=$2; shift 2;;
   --purpose) PURPOSE=$2; shift 2;; --prewarm) PREWARM=1; shift;; --share-build) SHARE_BUILD=1; shift;; --wait-node) WAIT_NODE=$2; shift 2;; --repeat) REPEAT=$2; shift 2;; *) die "unknown option $1";; esac; done
 MIN=${MIN:-10}
+# never 20 min for any job: R-378b (user msg #945: no 1200 s setting of any kind)
 for m in "$MIN" "$BUILD_MIN"; do case $m in ''|*[!0-9]*|20) die "times are whole minutes, and never 20";; esac; done
-[ "$MIN" -ge 1 ] && [ "$MIN" -le 10 ] || die "a device job gets at most 10 min (--time $MIN): split the run into jobs"
+# a device job: 10 min unless asked, at most 30 (coordinator decision 04:55 PST 11-27, charter Resources)
+[ "$MIN" -ge 1 ] && [ "$MIN" -le 30 ] || die "a device job gets at most 30 min (--time $MIN), never 20: split the run into jobs"
 [ "$BUILD_MIN" -ge 1 ] && [ "$BUILD_MIN" -le 45 ] || die "a build job gets at most 45 min"
 case $WAIT_NODE in ''|*[!0-9]*) die "--wait-node takes whole minutes";; esac; [ "$WAIT_NODE" -le 600 ] || die "--wait-node is at most 600 min"
 case $REPEAT in ''|*[!0-9]*) die "--repeat takes a count";; esac; [ "$REPEAT" -ge 1 ] && [ "$REPEAT" -le 12 ] || die "--repeat is 1 to 12"
@@ -136,7 +138,11 @@ for f in "${WITH[@]}"; do cp "$f" $TMP/; done
 rm -f $TMP/*.bundle $TMP/*.patch $TMP/*.index
 rsync -a -e "ssh -o BatchMode=yes -o ConnectTimeout=15" $TMP/ $H:$R/ || die "run folder transfer failed"
 if [ $BUILD_ONLY != 1 ]; then
-  $ROOT/tt-project/harness/templates/device-lint.sh $H --workdir $R --timeout $((MIN * 60)) "$LT" bash $R/job.sh
+  # the lint is told the job's real limit. Its own cap is 600 s unless LINT_CAP says more (at most 1800), and
+  # device-lint.sh does not carry LINT_CAP over its ssh: for a job over 10 min the same lint is called the same way with it
+  if [ "$MIN" -gt 10 ]; then
+    $SSH "LINT_CAP=1800 bash -s -- --device $(printf '%q ' --workdir $R --timeout $((MIN * 60)) "$LT" bash $R/job.sh)" < $ROOT/tt-project/harness/templates/blx03-runner/lint.sh
+  else $ROOT/tt-project/harness/templates/device-lint.sh $H --workdir $R --timeout $((MIN * 60)) "$LT" bash $R/job.sh; fi
   lrc=$?; [ $lrc != 2 ] || { say "the device lint refused the job script: nothing submitted"; exit 2; }
   [ $lrc = 0 ] || say "device lint could not run (rc $lrc); continuing"
 fi

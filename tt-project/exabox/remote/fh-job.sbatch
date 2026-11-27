@@ -2,7 +2,7 @@
 # fh-job.sbatch: FastH3's one job on an exabox Blackhole galaxy node. Submit only through fh-submit.sh.
 #   FH_MODE=build   no device use: builds each tree in FH_TREES (incremental, shared ccache), optionally reads the
 #                   weights and converted caches into the node's page cache (FH_PREWARM=1), writes the node facts
-#   FH_MODE=device  runs $FH_JOBDIR/job.sh on the node, ending inside the job's time (at most 10 min); the trees
+#   FH_MODE=device  runs $FH_JOBDIR/job.sh on the node, ending inside the job's time (at most 30 min); the trees
 #                   must be built for their synced state (a build job does that; device time is not for compiling)
 # Ends itself; writes $FH_JOBDIR/job-<id>.rc ("JOB_RC=<rc> <UTC>") and start/end lines in $F/alloc.log.
 #SBATCH -N 1

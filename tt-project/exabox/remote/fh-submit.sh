@@ -13,7 +13,7 @@
 #     node) and takes jobs: not drained, down, reserved, in maintenance or failing. A node that runs another
 #     user's job is fine: our job waits in Slurm's queue behind it (no qos or priority option: we never
 #     preempt).
-#   - a device job gets at most 10 min, a build job (no device use) at most 45 min; never 20 min
+#   - a device job gets 10 min unless asked and at most 30, a build job (no device use) at most 45 min; never 20 min
 #   - the cluster's last fabric health check of the node (ci-provisioner's fabric-health-<node> job) passed
 #     and its log shows 32 chips on the bus and 32 bound; the node is not on the keep-off list (FH_KEEP_OFF)
 #     and not held for others (FH_HELD); no job of ours found it unfit (under 32 chips, too little memory:
@@ -33,7 +33,9 @@ while [ $# -gt 0 ]; do case $1 in
   --mode) MODE=$2; shift 2;; --dir) DIR=$2; shift 2;; --trees) TREES=$2; shift 2;; --node) NODE=$2; shift 2;;
   --time) MIN=$2; shift 2;; --name) NAME=$2; shift 2;; --part) PART=$2; shift 2;; --prewarm) PREWARM=1; shift;;
   --purpose) PURPOSE=$2; shift 2;; --check) CHECK=1; shift;; *) echo "[fh-submit] unknown option $1"; exit 5;; esac; done
-case $MODE in device) MAX=10; MIN=${MIN:-10};; build) MAX=45; MIN=${MIN:-40};; *) echo "[fh-submit] --mode build|device"; exit 5;; esac
+# device jobs: 10 min unless asked, at most 30 (coordinator decision 04:55 PST 11-27, charter Resources); never 20
+# for any job (R-378b, user msg #945: no 1200 s setting); builds at most 45
+case $MODE in device) MAX=30; MIN=${MIN:-10};; build) MAX=45; MIN=${MIN:-40};; *) echo "[fh-submit] --mode build|device"; exit 5;; esac
 case $MIN in ''|*[!0-9]*) echo "[fh-submit] --time takes whole minutes"; exit 5;; esac
 [ "$MIN" -ge 1 ] && [ "$MIN" -le $MAX ] && [ "$MIN" != 20 ] || { echo "[fh-submit] refused: --time $MIN (a $MODE job gets 1-$MAX min, never 20; split a longer run into jobs)"; exit 5; }
 [ "$PART" != bh_sc36_2 ] || { echo "[fh-submit] refused: bh_sc36_2 is not ours to use"; exit 5; }
@@ -43,19 +45,17 @@ case $NAME in *[!A-Za-z0-9._-]*) echo "[fh-submit] bad --name"; exit 5;; esac
 avail=$(df --output=avail -BG /data | tail -1 | tr -dc 0-9); [ "${avail:-0}" -ge 300 ] || { echo "[fh-submit] /data has only ${avail}G free"; exit 4; }
 
 usable() {  # prints the reason a node cannot take our job; empty = usable (idle, or busy: the job queues)
-  local n=$1 info state ours fhc k bus free bad part prev=
+  local n=$1 info state ours fhc k bus free bad part
   part=$(fh_part $n $PART)
   for k in $FH_KEEP_OFF; do [ "${k%%:*}" != "$n" ] || { echo "on the keep-off list (${k#*:}, until the data centre repairs it)"; return; }; done
   for k in $FH_HELD; do [ "${k%%:*}" != "$n" ] || { k=${k#*:}; echo "held for others (${k//_/ })"; return; }; done
-  for k in $FH_STAGED; do  # the third and fourth node: one at a time, each cleared by its stage job
-    if [ "$k" = "$n" ]; then
-      [ ! -e $F/nodes/$n.ok ] || break
-      [ -z "$prev" ] || { echo "staged: not before $prev is cleared"; return; }
-      case $NAME in stage*) ;; *) echo "staged: not cleared yet (no $F/nodes/$n.ok: its stage job has not ended rc 0)"; return;; esac
-      break
-    fi
-    [ -e $F/nodes/$k.ok ] || prev=$k
-  done
+  case " $FH_STAGED " in *" $n "*)  # a node beyond the first two: the pre-check, then the stage job, then everyone
+    [ -e $F/nodes/$n.ok ] || case $NAME in
+      stage-check*) ;;  # jobs/node-check.sh: seconds, no device use
+      stage*) [ -e $F/nodes/$n.fit ] || { echo "staged: no pre-check passed here (no $F/nodes/$n.fit: run jobs/node-check.sh as stage-check-<node> first)"; return; };;
+      *) echo "staged: not cleared yet (no $F/nodes/$n.ok: its stage job has not ended rc 0)"; return;;
+    esac;;
+  esac
   info=$(fh_slurm scontrol show node -o "$n") || true
   [ -n "$info" ] || { echo "unknown to Slurm"; return; }
   state=$(grep -oP 'State=\K\S+' <<<"$info")
@@ -112,6 +112,15 @@ if [ -z "$pick" ]; then
 fi
 [ "$pickd" = 0 ] || echo "[fh-submit] $pick is busy: the job queues behind $pickd job(s)"
 PART=$(fh_part $pick $PART)
+# a repeat of a run whose last job was cut by its limit (job script exit 75) gets 30 min, so a batch that needs
+# more than 10 ends in one more job instead of several (coordinator, 04:55 PST 11-27). On for every run while
+# $F/long-repeat.on exists (off again: rm it), or for one run that brings a file long-repeat.on (--with).
+if [ $MODE = device ] && [ "$MIN" -lt 30 ] && { [ -e $F/long-repeat.on ] || [ -e $DIR/long-repeat.on ]; }; then
+  last=$(ls -t $DIR/job-*.rc 2>/dev/null | head -1)
+  if [ -n "$last" ] && grep -q '^JOB_RC=75 ' $last && [ -e ${last%.rc}.out ]; then
+    echo "[fh-submit] this run's last job was cut by its $MIN min limit (exit 75): this one gets 30 min"; MIN=30
+  fi
+fi
 export FH_MODE=$MODE FH_JOBDIR=$DIR FH_TREES=$TREES FH_MINUTES=$MIN FH_NAME=$NAME FH_PREWARM=$PREWARM
 # no --propagate=NONE here: this cluster refuses such a submit ("Unspecified error"); fh-job.sbatch raises its own limits
 j=$(sbatch --parsable -p $PART -w $pick -N 1 --exclusive --time=$MIN -J smarton-fasth3-$NAME --comment "trees=$TREES" -o $DIR/slurm-%j.out \

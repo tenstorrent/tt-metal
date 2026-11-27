@@ -8,7 +8,8 @@
 # --with; it must keep the rows file and the "fh-batch plan done: N of M" line), FH_SHARE_KERNELS (fh-h3-env.sh).
 # Results: batch-rows.jsonl in the run folder, one line per finished cell with its stage times; clips in mp4/.
 # Exit 0 = every cell done. Exit 75 = out of time with cells or kernels gained: submit.sh --repeat N runs the
-# job again and the driver skips the cells already in the rows file. Log: h3-<job id>.log in the run folder.
+# job again and the driver skips the cells already in the rows file. A job that finished no cell and compiled no
+# kernels exits with pytest's code, so the repeat stops there. Log: h3-<job id>.log in the run folder.
 set -o pipefail
 . $FH_BIN/fh-h3-env.sh
 W=$FH_TREE_DIR; fh_h3_env $W || { echo "[h3-batch] tree or weights not ready"; exit 3; }
@@ -22,10 +23,13 @@ cp $SRC $DRV; trap 'rm -f $DRV; rm -rf $TMPDIR' EXIT
 cd $FH_OUT || exit 3
 LOG=h3-${SLURM_JOB_ID:-$$}.log
 rows() { cat batch-rows.jsonl 2>/dev/null | grep -c .; true; }
-kern() { timeout 30 du -sm $TT_METAL_CACHE 2>/dev/null | awk '{s = $1} END {print s + 0}'; }  # kernel cache, M
-r0=$(rows); k0=$(kern)
+# kernel cache size in M, read for real. A du cut after 30 s on a cold file server printed 0, so "0 M -> 3161 M"
+# passed for growth when nothing had changed (jobs 240329, 240668). The read before the job now runs beside
+# the model load with no time cut; a size that could not be read is "?" and is never taken for growth.
+kern() { du -sm $TT_METAL_CACHE 2>/dev/null | awk '{s = $1} END {print s + 0}'; }
+K0F=$(mktemp); r0=$(rows); ( kern > $K0F.part && mv $K0F.part $K0F ) & KPID=$!
 left=$((FH_DEADLINE - $(date +%s)))
-echo "[h3-batch] arms=$FH_BATCH_ARMS seeds=$FH_BATCH_SEEDS reps=$FH_BATCH_REPS frames=$FH_BATCH_FRAMES host=$(hostname -s) commit=$(git -C $W rev-parse HEAD) aiclk=$(fh_aiclk) $(date -u '+%F %T') UTC, $left s, rows $r0, kernel cache $k0 M ($TT_METAL_CACHE)" | tee $LOG
+echo "[h3-batch] arms=$FH_BATCH_ARMS seeds=$FH_BATCH_SEEDS reps=$FH_BATCH_REPS frames=$FH_BATCH_FRAMES host=$(hostname -s) commit=$(git -C $W rev-parse HEAD) aiclk=$(fh_aiclk) $(date -u '+%F %T') UTC, $left s, rows $r0, kernel cache $TT_METAL_CACHE" | tee $LOG
 env | grep -E '^(MINIMAX|TT_|HF_|H3_|LTX_|FH_BATCH|FH_SHARE|PYTHONPATH)' | sort >> $LOG
 # pytest's own timeout fires first so the device closes in the test's teardown; the hard stop is the backstop
 timeout --foreground -k 10 $((left - 25)) python -u -m pytest -c $W/pytest.ini --rootdir=$W -sv -p no:cacheprovider \
@@ -36,8 +40,11 @@ md5sum mp4/*.mp4 2>/dev/null | tee -a $LOG
 grep -oE 'fh-batch (model load|cold generation|row|plan|out of time).*' $LOG | tail -40
 plan=$(grep -oE 'fh-batch plan done: [0-9]+ of [0-9]+' $LOG | tail -1); n=$(awk '{print $4}' <<<"$plan"); m=$(awk '{print $6}' <<<"$plan")
 if [ "$prc" = 0 ] && grep -qE "^=+ 1 passed" $LOG && ! grep -qE "^=+ .*(failed|error|skipped)" $LOG && [ -n "$m" ] && [ "$n" = "$m" ]; then echo "H3_BATCH_EXIT=0"; exit 0; fi
-r1=$(rows); k1=$(kern); rc=${prc/#0/6}
-# the plan is open: run again if this job gained cells, or ran out of time while the kernel cache grew
-if [ "$r1" -gt "$r0" ]; then rc=75; elif [ "$(date +%s)" -ge $((FH_DEADLINE - 100)) ] && [ "$k1" -gt $((k0 + 50)) ]; then rc=75; fi
-echo "[h3-batch] plan open (pytest rc $prc; cells $r0 -> $r1 of ${m:-?}; kernel cache $k0 M -> $k1 M)$([ $rc = 75 ] && echo ': out of time with progress kept, run it again')" | tee -a $LOG
+r1=$(rows); rc=${prc/#0/6}
+timeout 60 tail --pid=$KPID -f /dev/null 2>/dev/null; kill $KPID 2>/dev/null
+k0=$(cat $K0F 2>/dev/null); k1=$(timeout 60 du -sm $TT_METAL_CACHE 2>/dev/null | awk '{print $1 + 0}'); rm -f $K0F $K0F.part
+grew=0; case ${k0:-x}${k1:-x} in *[!0-9]*) ;; *) [ "$k1" -le $((k0 + 50)) ] || grew=1;; esac
+# the plan is open: run again only if this job finished cells, or ran out of time while the kernel cache grew
+if [ "$r1" -gt "$r0" ]; then rc=75; elif [ "$(date +%s)" -ge $((FH_DEADLINE - 100)) ] && [ $grew = 1 ]; then rc=75; fi
+echo "[h3-batch] plan open (pytest rc $prc; cells $r0 -> $r1 of ${m:-?}; kernel cache ${k0:-?} M -> ${k1:-?} M)$([ $rc = 75 ] && echo ': out of time with progress kept, run it again' || echo ': nothing finished in this job (no cell, no kernel growth), so it is not run again')" | tee -a $LOG
 echo "H3_BATCH_EXIT=$rc"; exit $rc
