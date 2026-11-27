@@ -1,0 +1,9 @@
+# <key> <snapshot> <rows[:logical_n]> <cases> <tag>
+# sulphur's 10 s point (9600 rows, 73419 real tokens): real Sol masks (#764 dumps), random masks, k_chunk variants
+s10 base 9600:73419 gather,dense,sparse:sol:s5l24,sparse:sol:s5l0,sparse:sol:s5l12,sparse:sol:s5l36,sparse:sol:s5l48,kept:sol:s5l24,sparse:rand0.1,sparse:rand0.2,sparse:rand0.3,kept:diag,sparse@512:sol:s5l24,sparse@384:sol:s5l24,sparse@512:rand0.2,sparse@384:rand0.2,sparse@512:rand0.1,sparse:sol:s1l24,kept:rand1,kept:rand0.2 r9600
+# no compute steps (K / V streamed and popped only): what the stream and the fixed part cost without math
+a10 nostep 9600:73419 kept:sol:s5l24,kept:rand0.2,kept:rand1,kept:diag r9600
+# 6 s point, estimated (6144 rows, 47 frames x 1008 + 843 sink tokens): correct it from #764's 158-frame run
+p6 base 6144:48219 gather,dense,sparse:rand0.1,sparse:rand0.2,sparse:rand0.3,kept:diag r6144
+# HiFi sparse against HiFi dense at the 10 s point
+h10 base 9600:73419 dense-hifi,sparse-hifi:sol:s5l24,sparse-hifi:rand0.2,sparse-hifi:rand0.1 r9600

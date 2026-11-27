@@ -28,6 +28,17 @@ done = {json.loads(l)["case"] for l in open(path) if l.strip()} if os.path.exist
 print(",".join(c for c in cases.split(",") if f"{rows.split(':')[0]}/{c}" not in done))
 PY
 }
+# #764's chain goes first on blx04 (coordinator, 2026-11-26): while its newest cell is pending or refused, hold our
+# next submit, at most 12 min.
+wait764() {
+  local f i
+  for i in $(seq 72); do
+    for f in /home/smarton/fasth3/tt-metal/tt-project/t764/chain764*.state; do
+      case "$(tail -1 "$f" 2>/dev/null | cut -f2)" in pending|refused) sleep 10; continue 2;; esac
+    done
+    return 0
+  done
+}
 while read -r key snap rows rest; do
   case "$key" in ''|\#*) continue;; esac
   spec=$D/spec-$N-$key.txt; ok=0
@@ -36,6 +47,7 @@ while read -r key snap rows rest; do
     else set -- $rest; l=$(left $snap $rows $1 $2); [ -n "$l" ] || { ok=1; break; }; cmd="$snap $rows $l ${2:-r$rows}"; fi
     printf 'ID=t767-%s\nTASK=t767\nCONFIG=t767-%s\nTIMEOUT=600\nWORKDIR=%s\nENV=%s\nCMD=bash %s/run767.sh %s\n' \
       "$key" "$key" $R /home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml $D "$cmd" > $spec
+    wait764
     rc=0; chain_job $key.$t $D/blx04-submit.sh $spec < /dev/null || rc=$?
     if [ -n "$CHAIN_JOB_ID" ] && ev=$(device_fault_after "$CHAIN_JOB_ID"); then
       printf 'job %s (%s): %s\n' "$CHAIN_JOB_ID" "$key" "$ev" > $D/$N.safety_stop

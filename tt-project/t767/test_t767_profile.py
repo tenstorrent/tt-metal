@@ -3,9 +3,9 @@
 #   T767_ROWS   rows per device (9184 = 10 s)      T767_CASES  comma list, see `timed`
 #   T767_LOGICAL_N  real tokens over the ring (default: every row; sulphur's 10 s bucket: rows 9600, 73419)
 #   T767_OUT    results.jsonl folder (appended; cases already there are skipped)   T767_DEADLINE  epoch to stop at
-# Cases: gather | dense | dense-hifi | <sparse|kept>:<mask>, mask = rand<d> (band +-1, block 0 per shard, random d),
+# Cases: gather | dense | dense-hifi | <sparse|kept>[-hifi][@<k_chunk>]:<mask>, mask = rand<d> (band +-1, block 0 per shard, random d),
 #   diag (the diagonal only), steps<n> (every n-th Q block keeps one block of every 256-token piece: all steps, no
-#   math), clus<d> / uneven<d> / band<d> (make_structured_mask), sol:<npz> (a #764 mask dump).
+#   math), clus<d> / uneven<d> / band<d> (make_structured_mask), sol:<npz> or sol:s<step>l<layer> (a #764 10 s mask dump).
 import json
 import os
 import statistics
@@ -32,7 +32,7 @@ LOGICAL_N = int(os.environ.get("T767_LOGICAL_N", "0")) or None
 CASES = [c for c in os.environ.get("T767_CASES", "gather,dense,sparse:rand0.2").split(",") if c]
 OUT = os.environ.get("T767_OUT", ".")
 DEADLINE = float(os.environ.get("T767_DEADLINE", "0")) or time.time() + 480
-K_CHUNK = 256
+K_CHUNK = 256  # the case's K / V piece in tokens (<mode>@<k> sets it)
 P.DENSE_CHUNKS.setdefault(ROWS, (320, 384) if ROWS <= 6144 else (256, 512))
 
 
@@ -68,7 +68,11 @@ def build_mask(name, geo, S, H):
     if name.startswith("steps"):
         return steps_mask(geo, S, H, int(name[5:]))
     if name.startswith("sol:"):
-        return sol_mask(name[4:], geo, S, H)
+        tag = name[4:]
+        if not tag.startswith("/"):
+            step, layer = tag[1:].split("l")
+            tag = f"/home/smarton/fasth3/data/t764/masks/f243/mask_sol_step{step}_layer{layer}.npz"
+        return sol_mask(tag, geo, S, H)
     for prefix, structure in (("clus", "clustered"), ("uneven", "uneven"), ("band", "band")):
         if name.startswith(prefix):
             return make_structured_mask(geo, S, H, structure=structure, density=float(name[len(prefix) :]))
@@ -142,10 +146,16 @@ def timed(bench, name):
             rt.ccl_column,
         )
         return P.traced_ms(mesh, fn), {"chunks": [qc, kc]}
-    case = bench.shape(ROWS, LOGICAL_N, lofi=True)
     if name == "gather":
+        bench.shape(ROWS, LOGICAL_N, lofi=True)
         return P.traced_ms(mesh, bench.gather()), {}
+    global K_CHUNK
     mode, mask_name = name.split(":", 1)
+    mode, _, k = mode.partition("@")
+    K_CHUNK = int(k or 256)
+    hifi = mode.endswith("-hifi")
+    mode = mode[:-5] if hifi else mode
+    case = bench.shape(ROWS, LOGICAL_N, lofi=not hifi)
     mask = build_mask(mask_name, case.geo, case.S, case.H)
     info = {"density": round(_density(mask, case.geo, case.S), 4), **piece_stats(mask, case)}
     t_mask = case._upload(mask, case.dims(0, 1), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
