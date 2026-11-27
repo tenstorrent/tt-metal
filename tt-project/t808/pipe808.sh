@@ -17,7 +17,7 @@ while [ ! -s $D/a.done ]; do sleep 30; done
 [ "$(cat $D/a.done)" = 0 ] || end 1 "chain a ended $(cat $D/a.done)"
 step "chain a done: $(wc -l < $R/out/f${FRAMES}_fw$FW/results.jsonl) gens, $(ls $R/lat/lowres_*.npy | wc -l) low-res latents"
 mkdir -p $R/tmp/pytest
-(cd $R/tmp/pytest && T808_LATENT=$R/lat/lowres_f${FW}_k5_s0_n$FRAMES.npy OMP_NUM_THREADS=8 timeout -k 10 900 $PY -m pytest -p no:cacheprovider -q \
+(cd $R/tmp/pytest && PYTHONPATH=$D T808_LATENT=$R/lat/lowres_f${FW}_k5_s0_n$FRAMES.npy OMP_NUM_THREADS=8 timeout -k 10 900 $PY -m pytest -p no:cacheprovider -q \
   "$D/test_h3_latent_upscaler.py::test_real_weights_double_height_and_width" > $D/cputest.log 2>&1); rc=$?
 step "CPU test on a saved latent rc=$rc: $(tail -1 $D/cputest.log)"
 [ $rc = 0 ] || end 2 "CPU test failed"

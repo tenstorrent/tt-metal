@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: MIT
 """CPU checks of t808's copy of the published H3 x2 latent upscaler (no device).
 
-Run by exact id from the task folder's parent with the tree's Python environment, e.g.
-  python -m pytest -p no:cacheprovider tt-project/t808/test_h3_latent_upscaler.py::test_real_weights_double_height_and_width
+Run by exact id with the tree's Python environment and the task folder on PYTHONPATH (the tree's pytest.ini sets
+--import-mode=importlib, which does not put the test's folder on sys.path), e.g.
+  PYTHONPATH=tt-project/t808 python -m pytest -p no:cacheprovider \
+    tt-project/t808/test_h3_latent_upscaler.py::test_real_weights_double_height_and_width
 T808_WEIGHTS: the .safetensors file. T808_LATENT: a saved low-res latent (.npy, (1, 24, T, 24, 42), normalized);
 T808_TEST_FRAMES: how many of its frames the weights test runs (default 6; 0 = all, minutes on a CPU).
 """
