@@ -1,0 +1,4 @@
+# the pick first (it settles the threshold), then the uncached baselines, which do not depend on it
+pick6 bfbdc pick 158
+off6 bfbdc arm off 158 quality off
+off10 bfbdc arm off 243 speed off

@@ -3,12 +3,12 @@
 # (top level and models/), except models/tt_dit, a real copy of that commit. run769.sh runs pytest with the snapshot
 # as rootdir and first on PYTHONPATH, so a queued job runs that commit's model code however the worktree moves on.
 # Everything else (the build, ttnn, conftest) is the worktree's: refused when anything but Python under
-# models/tt_dit changed since the build (COMMIT.build).
+# models/tt_dit (or NOTES.md) changed since the build (COMMIT.build).
 # Usage: snap769.sh <name> [commit]
 set -eo pipefail
 N=${1:?name}; C=${2:-HEAD}; P=/home/smarton/fasth3/tt-metal/tt-project; W=$P/worktrees/t769; R=/home/smarton/fasth3/data/t769
 B=$(cat $P/t769/COMMIT.build); sha=$(git -C $W rev-parse "$C^{commit}")
-bad=$(git -C $W diff --name-only $B $sha | grep -vE '^models/tt_dit/.*\.py$' || true)
+bad=$(git -C $W diff --name-only $B $sha | grep -vE '^(models/tt_dit/.*\.py|NOTES\.md)$' || true)
 [ -z "$bad" ] || { echo "changed since the build $B outside models/tt_dit Python: $bad"; exit 2; }
 S=$R/snap/$N; [ ! -e $S ] || { echo "snapshot $N exists"; exit 2; }
 T=$S.tmp; rm -rf $T; mkdir -p $T/models
