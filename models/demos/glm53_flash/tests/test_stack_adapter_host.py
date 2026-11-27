@@ -1021,6 +1021,31 @@ class _MockPrefix1Backend(_MockPrefixBackend):
     snapshot_entries = 1
 
 
+class _MockPrefixCutBackend(_MockPrefixBackend):
+    """+ the TP prefill's in-replay cut state (GLM53_PF_KDA_SNAPSHOT: ``kda_checkpoint_in_replay``): the chunk that
+    carries the cut ``snap_at`` with ``cut_snap`` hands that entry the slot's state AT the cut -- the tokens it consumed
+    through snap_at -- in the same replay. ``cut_wrong`` (the negative control): the chunk's END state instead, what a
+    snapshot_after on the whole last pass would hold"""
+
+    kda_checkpoint_in_replay = True
+    cut_wrong = False
+
+    def __init__(self, max_batch: int):
+        super().__init__(max_batch)
+        self.cuts: list = []  # (slot, chunk_start, n_valid, snap_at, cut_snap) of every chunk that wrote a cut snapshot
+
+    def prefill_chunk(self, tokens, *, kv_cache, slot, chunk_start, n_valid, logits_rows, sample=None, io=None,
+                      snap_at=None, cut_snap=None, **kw):  # fmt: skip
+        out = super().prefill_chunk(tokens, kv_cache=kv_cache, slot=slot, chunk_start=chunk_start, n_valid=n_valid,
+                                    logits_rows=logits_rows, sample=sample, io=io, **kw)  # fmt: skip
+        if cut_snap is not None:
+            assert snap_at is not None and chunk_start < snap_at <= chunk_start + n_valid, (snap_at, chunk_start)
+            self.cuts.append((slot, chunk_start, n_valid, snap_at, cut_snap))
+            st = kv_cache.state[slot]
+            kv_cache.state[self.max_batch + cut_snap] = list(st if self.cut_wrong else st[:snap_at])
+        return out
+
+
 def _prefix_adapter(monkeypatch, backend_cls=None):
     """the adapter under GLM53_STACK_PREFIX=1 (read at import: the module flag) on the prefix-capable mock"""
     monkeypatch.setattr(gvs, "PREFIX_CACHE", True)
@@ -1305,7 +1330,283 @@ def test_prefix_cache_holds_lru_and_eviction_fallbacks(monkeypatch):
     _prefill_steps(ad, kv, h, _blocks(1, len(h)), slot=3, ends=[128, len(h)])
     assert list(pc.store.entries) == [pc.store.key(h, 128)] and pc.stats["snapshots_skipped"] == 1
     assert ad.confirm_prefix_cache_hit(q, [], 256) == 0  # the aborted request's hit is gone: vLLM is told so
+
+    # ---- GLM53_STACK_PREFIX_CUT (+ GLM53_PF_KDA_SNAPSHOT): the exact split's snapshot inside the last pass. F's last
+    #      chunk [512, 700) runs as ONE replay (the split above: [512, 640) + [640, 700), 3 replays for F; here 2) whose
+    #      pass hands the entry the state at 640 (snapshot_cut); the store registers it at 640 exactly as the split's
+    #      (key, pages, the 512 tail superseded). G's uncut [384, 700) cuts at 640 too. F's next turn attaches at 640
+    #      and equals its cold prefill (state, first token). Under the knob GLM53_STACK_PREFIX_EXACT_MIN defaults to 128
+    monkeypatch.setattr(gvs, "PREFIX_CUT", True)
+    with expect_error(ValueError, "GLM53_STACK_PREFIX_CUT=1 needs the TP prefill"):
+        _prefix_adapter(monkeypatch)  # no in-replay cut state on the backend: refused when the cache is built
+    with expect_error(ValueError, "GLM53_STACK_PREFIX_CUT=1 needs GLM53_PF_KDA_SNAPSHOT=1"):
+        monkeypatch.setattr(gvs, "PREFIX_CACHE", True)
+        monkeypatch.delenv("GLM53_PF_KDA_SNAPSHOT", raising=False)
+        GLM53StackForCausalLM.initialize_vllm_model(None, None, B, SEQ)  # ... and before the build on a launch
+    root = Path(__file__).resolve().parents[4]
+    code = (
+        "import importlib, os, sys\nfrom models.demos.glm53_flash.tt import generator_vllm_stack as g\n"
+        "off = g.PREFIX_EXACT_MIN\nos.environ['GLM53_STACK_PREFIX_CUT'] = '1'\n"
+        "print('EXACT_MIN', off, importlib.reload(g).PREFIX_EXACT_MIN, 'ttnn' in sys.modules)"
+    )
+    env = {**{k: v for k, v in os.environ.items() if not k.startswith("GLM53_")}, "PYTHONPATH": str(root)}
+    r = subprocess.run(
+        [sys.executable, "-c", code], cwd=str(root), env=env, capture_output=True, text=True, timeout=300
+    )
+    assert "EXACT_MIN 1024 128 False" in r.stdout, (r.stdout[-500:], r.stderr[-2000:])  # knob off: the 1,024 default
+    ad, backend, gen, kv = _prefix_adapter(monkeypatch, _MockPrefixCutBackend)
+    pc = ad.prefix
+    assert pc.cut
+    backend.prefill_chunk_tokens, pc.exact, pc.exact_min, pc.head = 512, True, 128, 128
+    fc = _prompt(700, 91)
+    row_fc = _blocks(3, len(fc))
+    n, nc = len(backend.state_io), len(backend.chunks)
+    first_fc = _prefill_steps(ad, kv, fc, row_fc, slot=3, ends=[512, len(fc)])
+    g = ad._alias[3]
+    e640 = pc.store.entries[pc.store.key(fc, 640)]
+    assert [c_[:3] for c_ in backend.chunks[nc:]] == [(g, 0, 512), (g, 512, 188)]  # 2 replays: no [640, 700) one
+    assert [r[1:] for r in backend.state_io[n:]] == [(0, None, 0), (512, None, None)]  # 512 snapshot_after; 640 cut
+    assert backend.cuts == [(g, 512, 188, 640, e640.device_entry)] and kv.state[B + e640.device_entry] == fc[:640]
+    assert e640.n_tokens == 640 and list(e640.pages) == row_fc[:10] and pc.store.key(fc, 512) not in pc.store.entries
+    assert kv.state[g] == fc and first_fc == (fc[-1] + 1) % VOCAB and pc.tail[g] == pc.store.key(fc, 640)
+    assert pc.stats["exact_splits"] == pc.stats["exact_cuts"] == 1 and gen.counters["prefix_cut_snapshots"] == 1
+    ad.release_request(3)
+    # F's next turn (vLLM proposes its 10 full blocks): attaches the in-pass snapshot at 640; == its cold prefill
+    f2 = fc[:640] + _prompt(30, 95)
+    assert ad.confirm_prefix_cache_hit(f2, [], 640) == 640
+    row_f2 = row_fc[:10] + _blocks(0, len(f2))[10:]
+    out = ad.prefill_forward(_history([f2]), page_table=_table([row_f2], 1), kv_cache=kv, prompt_lens=[len(f2)],
+                             start_pos=[640], empty_slots=[0], sampling_params=_greedy(1))  # fmt: skip
+    g2 = ad._alias[0]
+    assert backend.state_io[-1] == (g2, 640, e640.device_entry, None) and pc.stats["attaches"] == 1
+    out_c = ad.prefill_forward(_history([f2]), page_table=_table([_blocks(2, len(f2))], 1), kv_cache=kv,
+                               prompt_lens=[len(f2)], start_pos=[0], empty_slots=[1], sampling_params=_greedy(1))  # fmt: skip
+    assert (
+        kv.state[g2] == kv.state[ad._alias[1]] == f2
+        and int(out[0][0, 0]) == int(out_c[0][0, 0]) == (f2[-1] + 1) % VOCAB
+    )
+    assert pc.stats["snapshots_skipped"] >= 1 and len(backend.cuts) == 1  # the cold f2's 640 is registered already
+    ad.release_request(0)
+    ad.release_request(1)
+    # G: [0, 384) (snapshot at 384), then the uncut [384, 700) -> cut at 640 in its one replay
+    gq = _prompt(700, 37)
+    nc = len(backend.chunks)
+    _prefill_steps(ad, kv, gq, [1 + 16 + j for j in range(-(-len(gq) // BLOCK_SIZE))], slot=3, ends=[384, len(gq)])
+    g = ad._alias[3]
+    assert [c_[1:3] for c_ in backend.chunks[nc:]] == [(0, 384), (384, 316)]
+    assert backend.cuts[-1][:4] == (g, 384, 316, 640)
+    assert kv.state[B + backend.cuts[-1][4]] == gq[:640] and pc.stats["exact_cuts"] == 2
+    ad.release_request(3)
+    # the generator's refusals (no state touched): a cut outside its chunk, two snapshots on one row, no cut state
+    hist, tbl = _history([gq]), _table([_blocks(1, len(gq))], 1)
+    with expect_error(ValueError, "snapshot_cut row 0: the cut 704"):
+        gen.prefill_forward(
+            hist, page_table=tbl, kv_cache=kv, prompt_lens=[700], empty_slots=[1], snapshot_cut={0: (0, 704)}
+        )
+    with expect_error(ValueError, "one snapshot per row"):
+        gen.prefill_forward(hist, page_table=tbl, kv_cache=kv, prompt_lens=[700], empty_slots=[1],
+                            snapshot_cut={0: (0, 640)}, snapshot_after={0: 1})  # fmt: skip
+    backend.kda_checkpoint_in_replay = False
+    with expect_error(ValueError, "snapshot_cut needs a kda_checkpoint_in_replay backend"):
+        gen.prefill_forward(
+            hist, page_table=tbl, kv_cache=kv, prompt_lens=[700], empty_slots=[1], snapshot_cut={0: (0, 640)}
+        )
+    # negative control: an entry that takes the pass's END state (700 tokens) at 640 is caught by the next turn
+    ad, backend, gen, kv = _prefix_adapter(monkeypatch, _MockPrefixCutBackend)
+    backend.cut_wrong, backend.prefill_chunk_tokens, ad.prefix.exact, ad.prefix.exact_min = True, 512, True, 128
+    _prefill_steps(ad, kv, fc, row_fc, slot=3, ends=[512, len(fc)])
+    ad.release_request(3)
+    assert ad.confirm_prefix_cache_hit(f2, [], 640) == 640
+    with expect_error(AssertionError, "state holds 700 tokens, chunk starts at 640"):
+        ad.prefill_forward(_history([f2]), page_table=_table([row_f2], 1), kv_cache=kv, prompt_lens=[len(f2)],
+                           start_pos=[640], empty_slots=[0], sampling_params=_greedy(1))  # fmt: skip
+    # the device side (a stub-ttnn child): the bounded cut scan per KDA rank, kda_prefill_tp's extra scan + conv
+    # history into the cut scratch (knob off: the served calls only), TPPrefill.prefill's copy of the cut scratches +
+    # the DSA rows below the cut behind the replay, StackBackend.prefill_chunk's pass-through
+    _stub_child(_CUT_CHILD, "CUT_OK")
     assert "ttnn" not in sys.modules
+
+
+_CUT_CHILD = r"""
+import sys
+from types import SimpleNamespace
+from unittest import mock
+
+import torch
+
+sys.modules["ttnn"] = mock.MagicMock()  # prefill_tp / stack_model module-level ttnn imports; every op below is a mock
+import ttnn  # noqa: E402
+
+from models.autoports.zai_org_glm_5_3_flash.tt import prefill_tp as PT  # noqa: E402
+from models.autoports.zai_org_glm_5_3_flash.tt import stack_model as STM  # noqa: E402
+from models.autoports.zai_org_glm_5_3_flash.tt.config import DENSE_KDA, SPARSE_DSA  # noqa: E402
+
+
+def refused(fn, err=ValueError):
+    try:
+        fn()
+    except err:
+        return True
+    return False
+
+
+# ---- 1. the bounded cut scan's interval per KDA rank. kda chronology.hpp derive / derive_interval, mirrored: every rank
+#         of the mesh's axis 0 holds the WHOLE chunk; under kda_cut_bounds each runs exactly the cut's rows / 32 first
+#         chunks of it; the served unbounded scan (start 0) gives every rank its whole chunk; a replicated [0, rows)
+#         bound (the negative control) leaves every rank but 0 with no valid row -- its cut state never written
+def derive(start, rank, parts, rows):
+    return dict(first=(start // rows) % parts, head=rows - start % rows, split=parts > 1 and start % rows != 0,
+                valid=rows)
+
+
+def derive_interval(start, end, rank, parts, rows):
+    t, length = derive(start, rank, parts, rows), end - start
+    if parts == 1:
+        t["valid"] = length
+        return t
+    step = (rank + parts - t["first"]) % parts
+    tail_begin = t["head"] + (parts - 1) * rows
+    if step == 0:
+        t["valid"] = min(length, t["head"]) + max(0, length - tail_begin)
+    else:
+        begin = t["head"] + (step - 1) * rows
+        t["valid"] = 0 if length <= begin else min(length - begin, rows)
+    return t
+
+
+for c, rows, ranks in ((1024, 32, 8), (1024, 640, 8), (2048, 1280, 8), (8192, 8192, 8), (2048, 640, 1), (1024, 96, 4)):
+    starts, ends = PT.kda_cut_bounds(c, rows, ranks)
+    assert len(starts) == len(ends) == ranks
+    for r in range(ranks):
+        t = derive_interval(starts[r], ends[r], r, ranks, c)
+        assert t["valid"] == rows and not t["split"] and (ranks == 1 or t["first"] == r), (c, rows, r, t)
+        assert derive(0, r, ranks, c)["valid"] == c
+    if ranks > 1:
+        assert [derive_interval(0, rows, r, ranks, c)["valid"] for r in range(ranks)] == [rows] + [0] * (ranks - 1)
+assert all(refused(lambda a=a: PT.kda_cut_bounds(*a)) for a in ((1024, 0, 8), (1024, 48, 8), (1024, 1056, 8)))
+assert PT.kda_snap_rows(1664, 1024, 700, 1024) == (True, 640) and PT.kda_snap_rows(None, 1024, 700, 1024) == (False, 32)
+
+# ---- 2. kda_prefill_tp: knob off = the served calls only; snap = ONE more recurrent_chunk_scan with the served call's
+#         prepared inputs and entry state, bounded by the per-rank words, and the conv history at the cut's fp32 end
+#         (_cut_history), both written into the cut scratch (after the served state into the scratch)
+conv_history, cut_history = PT._conv_history, PT._cut_history  # (the real ones: part 2b)
+kops = ttnn.experimental.kda
+kops.qkv_causal_conv1d_silu.return_value = ("q", "k", "v")
+kops.prepare_chunk_recurrence.return_value = ("vb", "kd", "qd", "intra", "kdt", "fd", "tinv")
+scans, hist, writes = [], [], []
+kops.recurrent_chunk_scan.side_effect = lambda *a, **k: (scans.append((a, k)), ("y%d" % len(scans), "S%d" % len(scans)))[1]
+PT.pf_mm = lambda ds, x, **k: mock.MagicMock()
+PT._conv_history = lambda qkv, carry, rows, end: (hist.append(end), "carry@" + end)[1]
+PT._cut_history = lambda qkv, rows, end: (hist.append("cut@" + end), "carry@" + end)[1]
+ttnn.reshape.side_effect = lambda t, shape, *a: t if isinstance(t, str) else mock.MagicMock()
+kda = SimpleNamespace(h=2, d=128, width=256, ds_qkv=None, ds_lowrank=None, _pf=lambda *a: "gate", w_gb=None,
+                      ckc_fp32="ckc32", _decay=lambda f: mock.MagicMock(), read_slot=lambda st, s: ("carry0", "s0"),
+                      row_ids=mock.MagicMock(), taps_prefill=(), conv_program=None, zero_u32="ZERO", ckc_kda=None,
+                      o_norm=None, eps=1e-6, ds_o=None, write_slot=lambda st, s, c_, r_: writes.append((st, s, c_, r_)))
+x = SimpleNamespace(shape=(1, 1, 64, 4096))
+PT.kda_prefill_tp(kda, x, "scratch", "VE", "VEF", scan="op")
+assert len(scans) == 1 and "actual_end" not in scans[0][1] and scans[0][1]["actual_start"] == "ZERO"
+assert hist == ["VEF"] and writes == [("scratch", 0, "carry@VEF", "S1")], writes
+scans.clear(), hist.clear(), writes.clear()
+PT.kda_prefill_tp(kda, x, "scratch", "VE", "VEF", scan="op", snap=("SEU", "cut_scratch", "SSU", "SEF"))
+assert len(scans) == 2 and scans[1][0] == scans[0][0] and scans[0][0][:7] == ("vb", "kd", "qd", "intra", "kdt",
+                                                                             scans[0][0][5], "tinv")
+assert "actual_end" not in scans[0][1] and scans[0][1]["actual_start"] == "ZERO"
+assert scans[1][1]["actual_start"] == "SSU" and scans[1][1]["actual_end"] == "SEU" and scans[1][1]["groups_per_head"] == 1
+assert scans[1][1]["tail_entry_states"] is scans[0][1]["tail_entry_states"]
+assert hist == ["VEF", "cut@SEF"] and writes == [("scratch", 0, "carry@VEF", "S1"), ("cut_scratch", 0, "carry@SEF", "S2")]
+assert refused(lambda: PT.kda_prefill_tp(kda, x, "scratch", "VE", "VEF", scan="grouped", snap=("a", "b", "c", "d")),
+               AssertionError)
+
+# ---- 2b. _cut_history == _conv_history bitwise at every cut (>= 32 rows: no predecessor row), on torch ops standing in
+#          for ttnn's (exact 0 / 1 selections, fp32 accumulation, a select); negative control: a 2-row end needs the
+#          predecessor carry, which only _conv_history reads
+bf = torch.bfloat16
+T_ = SimpleNamespace(
+    slice=lambda t, a, b: t[tuple(slice(x, y) for x, y in zip(a, b))], reshape=lambda t, sh: t.reshape(sh),
+    eq=lambda a, b: (a == b).float(), add=lambda a, b: a + b, lt=lambda a, b: (a < b).float(),
+    concat=lambda ts, dim: torch.cat(ts, dim=dim), typecast=lambda t, dt: t.to(bf if dt is PT.BF16 else torch.float32),
+    matmul=lambda a, b, **k: (a.float() @ b.float()).to(bf), to_layout=lambda t, lay, **k: t,
+    where=lambda c, a, b: torch.where(c != 0, a, b), deallocate=lambda t: None, TILE_LAYOUT=0, ROW_MAJOR_LAYOUT=1)
+real_ttnn, PT.ttnn = PT.ttnn, T_
+g_ = torch.Generator().manual_seed(7)
+qkv, carry0 = torch.randn(1, 1, 64, 12, generator=g_).to(bf), torch.randn(1, 3, 12, generator=g_).to(bf)
+rows_f = torch.arange(64, dtype=torch.float32).reshape(1, 1, 64, 1)
+for end in (32, 64):
+    e_f = torch.full((1, 1, 1, 1), float(end))
+    a_, b_ = cut_history(qkv, rows_f, e_f), conv_history(qkv, carry0, rows_f, e_f)
+    assert a_.dtype == b_.dtype == bf and torch.equal(a_.view(torch.int16), b_.view(torch.int16)), end
+    assert torch.equal(a_.reshape(3, 12), qkv[0, 0, end - 3 : end]), end
+e_f = torch.full((1, 1, 1, 1), 2.0)
+assert not torch.equal(cut_history(qkv, rows_f, e_f), conv_history(qkv, carry0, rows_f, e_f))
+PT.ttnn = real_ttnn
+
+# ---- 3. TPPrefill.prefill: with cut_snap the cut scratches (S pages / conv row of every KDA layer) + the slot's DSA rows
+#         of the units below the cut go to the entry's virtual slot right BEHIND the replay that wrote them; knob off
+#         (no cut): the served write + replay only; a cut its chunk does not carry / no GLM53_PF_KDA_SNAPSHOT: refused
+#         before any device work
+order = []
+
+
+def T(addr, shape):
+    return SimpleNamespace(shape=shape, padded_shape=shape, buffer_address=lambda a=addr: a)
+
+
+lay = [SimpleNamespace(kind=DENSE_KDA, scratch=SimpleNamespace(S=T(0x10, (1, 2, 128, 128)), C=T(0x11, (1, 3, 32, 768))),
+                       cut_scratch=SimpleNamespace(S=T(0x20, (1, 2, 128, 128)), C=T(0x21, (1, 3, 32, 768)))),
+       SimpleNamespace(kind=SPARSE_DSA)]
+states = [[(T(0x100 + c_, (4, 2, 128, 128)), T(0x200 + c_, (1, 3, 32, 768))), None] for c_ in range(3)]
+tp = object.__new__(PT.TPPrefill)
+tp.b = SimpleNamespace(chunk=4, slot_ops=SimpleNamespace(run=lambda ops: order.append(("ops", list(ops)))),
+                       _dsa_ops=lambda kv, dst, src, upto=None: [("dsa", dst, src, upto)])
+tp.kv, tp.layers, tp.start_align, tp.max_batch, tp.slot_rows = SimpleNamespace(states=states, extra={}), lay, 64, 8, 11
+tp.kda_snapshot, tp.sio, tp.counters, tp.mtp_mode, tp.nohead, tp.traces_nh = True, object(), dict(slot_ops=0), "", False, {}
+tp.plan, tp.bucket_for, tp._sparse = (lambda s, n: (1024, 0)), (lambda n, sparse=False: 1024), (lambda s, n: False)
+tp._check_window = lambda *a: None
+tp.replay = lambda c, t=0, head=True: order.append(("replay", c))
+
+
+def write_inputs(c, tokens, **k):
+    order.append(("write", k.get("snap_at"), k.get("state_snap")))
+    return k.get("snap_at") is not None and not PT.ci_carry_missed(k["chunk_start"], k["n_valid"], k["snap_at"])
+
+
+tp.write_inputs = write_inputs
+tok = torch.zeros(1024, dtype=torch.int64)
+assert tp.prefill(tok, slot=5, chunk_start=1024, n_valid=700) == 1024
+assert order == [("write", None, None), ("replay", 1024)] and tp.kv.extra == {}  # knob off: no cut, no copies
+order.clear()
+tp.prefill(tok, slot=5, chunk_start=1024, n_valid=700, snap_at=1664, cut_snap=2)  # entry 2 = virtual slot 10
+ops = [(1, 0x20, 0, 0x102, 2 * 32, 32, 4096, 0), (2, 0x21, 0, 0x202, 0, 72, 2048, 2), ("dsa", 10, 5, 1664)]
+assert order == [("write", 1664, None), ("replay", 1024), ("ops", ops)], order
+assert tp.kv.extra["kda_snap_at"] == (5, 1664) and tp.counters["kda_cut_snapshots"] == 1
+assert tp.state_ops(5, into_scratch=False)[:2] == [(1, 0x10, 0, 0x101, 32, 32, 4096, 0), (2, 0x11, 0, 0x201, 0, 72, 2048, 1)]
+assert refused(lambda: tp.state_ops(5, into_scratch=True, cut=True), AssertionError)
+tp.prefill(tok, slot=5, chunk_start=2048, n_valid=700)  # the next replay rewrites the cut scratches: the tag goes
+assert tp.kv.extra["kda_snap_at"] is None and tp.counters["kda_cut_snapshots"] == 1
+order.clear()
+assert refused(lambda: tp.prefill(tok, slot=5, chunk_start=1024, n_valid=700, snap_at=3072, cut_snap=2))
+tp.kda_snapshot = False
+assert refused(lambda: tp.prefill(tok, slot=5, chunk_start=1024, n_valid=700, snap_at=1664, cut_snap=2))
+assert order == []
+
+# ---- 4. StackBackend.prefill_chunk -> _prefill_chunk_tp -> TPPrefill.prefill: cut_snap passes through (and only when
+#         given: the knob-off call is the served one); the decode-step prefill refuses it
+got = []
+sb = object.__new__(STM.StackBackend)
+kvo = SimpleNamespace(extra={})
+sb.tpp = SimpleNamespace(kv=kvo, sio=object(), nohead_ready=lambda s, n: True,
+                         prefill=lambda tokens, **k: (got.append(k), 1024)[1])
+sb._mtp_prefill_chunk = lambda *a: None
+sb.counters = dict(prefill_tokens=0)
+kw = dict(kv_cache=kvo, slot=5, chunk_start=1024, n_valid=700, logits_rows="none", io="io")
+sb.prefill_chunk(tok, snap_at=1664, cut_snap=2, **kw)
+sb.prefill_chunk(tok, **kw)
+assert got[0]["cut_snap"] == 2 and got[0]["snap_at"] == 1664 and "cut_snap" not in got[1], got
+sb.tpp = None
+assert refused(lambda: sb.prefill_chunk(tok, snap_at=1664, cut_snap=2, **kw))
+print("CUT_OK")
+"""
 
 
 class _MockHostTierBackend(_MockPrefixBackend):

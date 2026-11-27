@@ -2221,17 +2221,22 @@ class Glm53Generator(_ReadinessGenerator):
         state_snap: Optional[int] = None,
         snap_at: Optional[int] = None,
         mm: Optional[tuple] = None,
+        cut_snap: Optional[int] = None,
     ):
         """Chunked prefill of one user into `slot`: plan, pad, run, slice. Returns logits [n, V] (all), [1, V] (last)
         or the first token sampled on device (int) when `sample` is given and host sampling is off; with `no_head`
         (an intermediate chunk of a longer prompt: its token would be discarded) no chunk produces logits or samples
         and it returns None. Updates the slot's cache length and decode-token state.
         `state_src`: the snapshot entry the first chunk starts from (a prefix-cache attach at start_pos > 0);
-        `state_snap`: the entry that also receives the state after the last chunk (a prefix-cache snapshot).
+        `state_snap`: the entry that also receives the state after the last chunk (a prefix-cache snapshot);
+        `cut_snap` (with `snap_at`): the entry that receives the state at the cut snap_at, written by the planned chunk
+        that carries it (the in-pass prefix snapshot, GLM53_PF_KDA_SNAPSHOT).
         `mm`: (positions [m] absolute, rows [m, hidden]) -- the prompt's image feature rows; the rows inside
         [start_pos, start_pos + n) replace those positions' token embeddings (mm_chunk_ids, per planned chunk), the
         others are ignored. Such a prompt runs chunk by chunk (no layer-major group)."""
         n = int(ids.numel())
+        if cut_snap is not None and not (snap_at is not None and start_pos < int(snap_at) <= start_pos + n):
+            raise ValueError(f"cut_snap: the cut {snap_at} outside the prefill ({start_pos}, {start_pos + n}]")
         mm = self._mm_rows(mm, start_pos, n)
         in_trace = bool(getattr(self.backend, "prefill_state_io", False))
         if state_src is not None and not in_trace:  # plain DMA before the chunk (no in-trace state I/O)
@@ -2295,6 +2300,8 @@ class Glm53Generator(_ReadinessGenerator):
             if snap_at is not None and pl.start < int(snap_at) <= pl.start + pl.n_valid:
                 sio["snap_at"] = int(snap_at)  # one-replay store: this chunk also writes the KDA state at the cut
                 self.counters["kda_snapshot_chunks"] = self.counters.get("kda_snapshot_chunks", 0) + 1
+                if cut_snap is not None:  # ... and the snapshot entry takes it (the in-pass prefix snapshot)
+                    sio["cut_snap"] = int(cut_snap)
             out = self.backend.prefill_chunk(
                 chunk,
                 kv_cache=b.kv_cache,
@@ -2434,6 +2441,7 @@ class Glm53Generator(_ReadinessGenerator):
         head_rows: Optional[Sequence[bool]] = None,
         snapshot_at: Optional[dict] = None,
         mm_rows: Optional[dict] = None,
+        snapshot_cut: Optional[dict] = None,
         **kwargs: Any,
     ):
         """Low level: prefill `tokens [B, P_padded]` (real lengths `prompt_lens`) into fixed slots (`empty_slots`, or
@@ -2454,6 +2462,11 @@ class Glm53Generator(_ReadinessGenerator):
         the row's page table); `snapshot_after[i]` = the entry that receives row i's state after this chunk (its end
         must be a snapshot boundary). Both ride inside the prefill trace on backends with `prefill_state_io`, else
         they are plain device copies around the chunk; neither row joins a batched admission.
+        `snapshot_cut[i]` = (entry, cut) (GLM53_PF_KDA_SNAPSHOT, a `kda_checkpoint_in_replay` backend): the entry that
+        receives row i's state at the absolute position `cut` inside this chunk (start_pos[i] < cut <= start_pos[i] +
+        prompt_lens[i], a multiple of the continuation alignment) instead of at its end -- written by the replay of the
+        planned chunk that carries the cut (the in-pass prefix snapshot: no separate replay ends there); never with
+        snapshot_after / snapshot_at on the same row; such a row runs the per-user path.
         `head_rows[i]` False (chunk pipelining, doc/ttnn/09-vllm/chunk_pipelining.md): the same head-less row as
         `sample_rows[i]` False, also without `sampling_params` (its result row is then zero logits).
         `mm_rows[i]` = (positions [m] absolute, rows [m, hidden] bf16): row i's image feature rows (its rows inside
@@ -2530,6 +2543,20 @@ class Glm53Generator(_ReadinessGenerator):
                 raise ValueError(f"snapshot_after row {i}: snapshot entry {ent} outside [0, {n_entries})")
             if skip[i]:
                 pass  # an intermediate chunk may well end on a boundary: its state is a valid snapshot
+        snapshot_cut = {int(k): (int(v[0]), int(v[1])) for k, v in (snapshot_cut or {}).items()}
+        for i, (ent, cut) in snapshot_cut.items():
+            if not 0 <= i < batch or not 0 <= ent < n_entries:
+                raise ValueError(f"snapshot_cut row {i}: snapshot entry {ent} outside [0, {n_entries})")
+            if not starts[i] < cut <= starts[i] + lens[i] or cut % self.backend.continuation_align:
+                raise ValueError(
+                    f"snapshot_cut row {i}: the cut {cut} is not a multiple of {self.backend.continuation_align} "
+                    f"inside the chunk ({starts[i]}, {starts[i] + lens[i]}]"
+                )
+            if i in snapshot_after or (snapshot_at and snapshot_at.get(i)) or return_all_logits:
+                raise ValueError(f"snapshot_cut row {i}: one snapshot per row (not with snapshot_after / snapshot_at / "
+                                 "return_all_logits)")  # fmt: skip
+            if not getattr(self.backend, "kda_checkpoint_in_replay", False):
+                raise ValueError("snapshot_cut needs a kda_checkpoint_in_replay backend (GLM53_PF_KDA_SNAPSHOT)")
         page_table = torch.as_tensor(page_table)
         self._write_page_rows(
             b,
@@ -2546,8 +2573,9 @@ class Glm53Generator(_ReadinessGenerator):
             raise ValueError("return_all_logits and head_rows are exclusive")
         done = {}
         # one-replay store A rows (snapshot_at: a storing row's KDA checkpoint cut inside its chunk) bypass the packed and
-        # batched groups too: their replays write no per-segment snapshot, so the export would find none
-        snaps = {int(k) for k, v in (snapshot_at or {}).items() if v}
+        # batched groups too: their replays write no per-segment snapshot, so the export would find none (and so do the
+        # in-pass prefix snapshot rows, snapshot_cut)
+        snaps = {int(k) for k, v in (snapshot_at or {}).items() if v} | set(snapshot_cut)
         caps = getattr(self.backend, "prefill_packed_caps", lambda: {})() or {}
         if (sampling_params is not None and not return_all_logits and not self.host_sampling and batch >= 2
                 and caps.get("continuation") and caps.get("no_head")):  # fmt: skip
@@ -2600,6 +2628,9 @@ class Glm53Generator(_ReadinessGenerator):
                 if not getattr(self.backend, "kda_checkpoint_in_replay", False):
                     raise ValueError("snapshot_at needs a kda_checkpoint_in_replay backend (GLM53_PF_KDA_SNAPSHOT)")
                 sio["snap_at"] = int(snapshot_at[i])
+            if i in snapshot_cut:  # the in-pass prefix snapshot: the entry takes row i's state at the cut
+                sio["cut_snap"], sio["snap_at"] = snapshot_cut[i]
+                self.counters["prefix_cut_snapshots"] = self.counters.get("prefix_cut_snapshots", 0) + 1
             if i in snapshot_after:
                 self.counters["prefix_snapshots"] = self.counters.get("prefix_snapshots", 0) + 1
             if skip[i]:  # an intermediate chunk: no head, no sample (the slot's RNG does not advance)
