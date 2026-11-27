@@ -64,6 +64,7 @@ def _trace(monkeypatch, on_device, log):
         _token_ids=lambda tokens, on_device: "host ids",
     )
     model.verify_input_activity = Qwen38FlashNextModel.verify_input_activity.__get__(model)
+    model.check_verify_positions = Qwen38FlashNextModel.check_verify_positions.__get__(model)
     trace = SlotVerifyTrace.__new__(SlotVerifyTrace)
     trace.model, trace.k, trace.mtp = model, K, True
     trace.picks_on_device = on_device

@@ -158,7 +158,9 @@ def _stub_generator(monkeypatch, users):
 
     monkeypatch.setattr(gen_module, "OnePassVerifier", _OracleVerifier)
     g = Qwen38FlashNextGenerator.__new__(Qwen38FlashNextGenerator)
-    g.model = SimpleNamespace(rows=1, cols=users, settle_gdn_slots=lambda: None)
+    g.model = SimpleNamespace(
+        rows=1, cols=users, settle_gdn_slots=lambda: None, context_room=lambda: torch.full((1, users), 1 << 20)
+    )
     g.eos_token_ids, g.trace, g.slots = (), False, list(range(users))
     g.last_prefill_path = "slots"
 

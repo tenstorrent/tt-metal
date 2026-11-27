@@ -241,6 +241,7 @@ def _generator(monkeypatch, k, wrong_depth=None):
         mtp=object(),
         mtp_first_draft=lambda first, live: _next(first),
         settle_gdn_slots=lambda: None,
+        context_room=lambda: torch.full((ROWS, COLS), 1 << 20),  # no context end in these tests
     )
     gen = gen_module.Qwen38FlashNextGenerator(model)
 

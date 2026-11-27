@@ -86,10 +86,12 @@ class SlotVerifyTrace:
         model.verify_traces.append(self)
 
     def width(self, active, positions=None):
-        """The QSA width of a verify step from these positions (default now): its last inputs' (p + k)."""
+        """The QSA width of a verify step from these positions (default now): its last inputs' (p + k), at most the
+        last position (a user near the end of its context takes fewer inputs; the ones past it are not real)."""
         model = self.model
         start = model.slots.position if positions is None else positions
-        return model.decode_width(active, torch.where(active, start + self.k, start))
+        last = (start + self.k).clamp(max=model.args.max_seq_len - 1)
+        return model.decode_width(active, torch.where(active, last, start))
 
     def verify(self, tokens, active, limits=None):
         """As spec_verify.OnePassVerifier.verify (active: per slot or per input, model.verify_input_activity), on the
@@ -100,8 +102,8 @@ class SlotVerifyTrace:
         inputs_taken = model.verify_input_activity(active, k + 1)
         active = inputs_taken[..., 0]
         assert not (active & ~model.slots.live).any(), "verify of a slot without a user"
+        model.check_verify_positions(inputs_taken)
         start = model.slots.position.clone()
-        assert not active.any() or int(start[active].max()) + k < model.args.max_seq_len, "verify past max_seq_len"
         width = self.width(active)
         if width not in self.traces:
             self.capture_all()

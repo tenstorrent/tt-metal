@@ -228,6 +228,11 @@ class VerifyAttentionRows:
         self.start_masks = start_masks
 
 
+# Rows past max_seq_len in each slot KV cache: a verify pass writes its n <= one tile row of inputs' rows from input 0's
+# position (forward_verify_rows), so a user whose only real input sits at the last positions still writes inside the
+# buffer. No query reads them (verify_attention_rows).
+VERIFY_KV_HEADROOM = ttnn.TILE_SIZE
+
 # The decode inputs a verify pass's attention takes as n rows, and the dim they stack on.
 VERIFY_ROW_FIELDS = ("q_cos", "q_sin", "store_cos", "store_sin", "query", "hold", "dense", "mask", "inv", "tail")
 
@@ -239,14 +244,23 @@ def verify_attention_rows(steps, owned, max_seq_len):
     Stale rows: the KV write takes all n rows of a user from its input 0's row, so a user with fewer drafts than k writes
     rows past its last real input too, and every pass writes rows past what the host will accept. Every such row is
     rewritten before any query reads it: a later query of the same pass at position q reads rows <= q only (its index
-    row), and the next pass starts at the user's next position and writes its rows first. The rows must stay inside the
-    cache, which the device does not check (rows past it are dropped silently): asserted here."""
+    row), and the next pass starts at the user's next position and writes its rows first. Asserted here: every real
+    input is inside max_seq_len, and the written rows (stale ones too) inside the buffer, max_seq_len +
+    VERIFY_KV_HEADROOM rows (the device does not check). So a user near the end of its context verifies with fewer
+    drafts (the generator caps them by the positions left), down to its last token alone."""
     n = len(steps)
     first = steps[0]
     taking = torch.as_tensor(first.active, dtype=torch.bool)
     if taking.any():
+        last_real = max(
+            int(torch.as_tensor(s.positions)[torch.as_tensor(s.active, dtype=torch.bool)].max())
+            for s in steps
+            if torch.as_tensor(s.active, dtype=torch.bool).any()
+        )
+        assert last_real < max_seq_len, f"a verify input at position {last_real}: past max_seq_len {max_seq_len}"
         last_row = int(torch.as_tensor(first.positions)[taking].max()) + n - 1
-        assert last_row < max_seq_len, f"verify rows up to {last_row} outside the KV cache ({max_seq_len} rows)"
+        capacity = max_seq_len + VERIFY_KV_HEADROOM
+        assert last_row < capacity, f"verify rows up to {last_row} outside the KV cache ({capacity} rows)"
 
     def stacked(parts, dim):
         if len(parts) == 1:
@@ -1143,7 +1157,9 @@ class Qwen38SlotAttention(AttentionOpsMixin, TPAttention):
         """Allocate the per-chip caches (kept across users: a query reads only rows its user wrote)."""
         if self.kv_caches is None:
             self.kv_caches = [
-                SparseKVCache(self.mesh, self.model_args.max_seq_len, self.HD, dtype=self.kv_dtype)
+                SparseKVCache(
+                    self.mesh, self.model_args.max_seq_len, self.HD, dtype=self.kv_dtype, headroom=VERIFY_KV_HEADROOM
+                )
                 for _ in range(self.NKV)
             ]
             self.indexer.reset_state(self.model_args.max_seq_len)

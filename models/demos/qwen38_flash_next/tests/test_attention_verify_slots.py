@@ -21,7 +21,7 @@ from models.demos.qwen38_flash_next.tests.slot_attention_standin import COLS, DI
 from models.demos.qwen38_flash_next.tt.decoder_layer import Qwen38FlashNextDecoderLayer
 from models.demos.qwen38_flash_next.tt.gdn_slots import own_selection_host
 from models.demos.qwen38_flash_next.tt.ple_slots import slot_masks
-from models.demos.qwen38_flash_next.tt.slot_attention import verify_attention_rows
+from models.demos.qwen38_flash_next.tt.slot_attention import VERIFY_KV_HEADROOM, verify_attention_rows
 from models.demos.qwen38_flash_next.tt.spec_verify import verify_recorded_states
 
 DENSE_WIDTH = st.BUDGET // RATIO  # block_topk: every row dense, scores skipped
@@ -236,14 +236,36 @@ def test_one_input_is_plain_decode(monkeypatch):
     assert torch.equal(ref.indexer._acc.data, new.indexer._acc.data)
 
 
-def test_rows_past_the_cache_refused(monkeypatch, expect_error):
+def test_a_user_at_its_last_positions_verifies_its_real_inputs(monkeypatch):
+    """Its real inputs inside max_seq_len, the stale rows past it (the pass writes rows p .. p + 3 from input 0's
+    position) inside the cache's headroom: accepted."""
     tt, ref, new, selection = _pair(monkeypatch, 3, seed=5)
-    position = torch.tensor([MAX_SEQ - 3, 0, 0, 0])
+    # (user 0's position, inputs it takes): its last token alone at the last position; a token and one draft
+    for start, taken in ((MAX_SEQ - 1, 1), (MAX_SEQ - 2, 2)):
+        position = torch.tensor([start, 0, 0, 0])
+        takes = torch.zeros(COLS, 4, dtype=torch.bool)
+        takes[0, :taken] = True
+        takes[1:, 0] = True
+        verify_attention_rows(_steps(ref.indexer, position, takes, DENSE_WIDTH), [], MAX_SEQ)
+
+
+def test_a_real_input_past_the_context_refused(monkeypatch, expect_error):
+    tt, ref, new, selection = _pair(monkeypatch, 3, seed=5)
+    position = torch.tensor([MAX_SEQ - 2, 0, 0, 0])
     takes = torch.zeros(COLS, 4, dtype=torch.bool)
-    takes[0, 0] = True  # one real input: the pass still writes rows p .. p + 3
-    steps = _steps(ref.indexer, position, takes, DENSE_WIDTH)
+    takes[0, :3] = True  # input 2 at MAX_SEQ
+    with expect_error(AssertionError, "past max_seq_len"):
+        verify_attention_rows(_steps(ref.indexer, position, takes, DENSE_WIDTH), [], MAX_SEQ)
+
+
+def test_rows_past_the_headroom_refused(monkeypatch, expect_error):
+    tt, ref, new, selection = _pair(monkeypatch, 3, seed=5)
+    n = VERIFY_KV_HEADROOM + 2  # more stale rows than the headroom holds (no verify pass has that many inputs)
+    position = torch.tensor([MAX_SEQ - 1, 0, 0, 0])
+    takes = torch.zeros(COLS, n, dtype=torch.bool)
+    takes[0, 0] = True
     with expect_error(AssertionError, "outside the KV cache"):
-        verify_attention_rows(steps, [], MAX_SEQ)
+        verify_attention_rows(_steps(ref.indexer, position, takes, DENSE_WIDTH), [], MAX_SEQ)
 
 
 def _ops(monkeypatch, path, n):

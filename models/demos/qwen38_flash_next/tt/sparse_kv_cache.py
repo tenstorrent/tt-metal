@@ -24,15 +24,18 @@ KV_FORMATS = {ttnn.bfloat16: "BF16", ttnn.fp8_e4m3: "FP8_E4M3"}
 
 
 class SparseKVCache:
-    def __init__(self, mesh, max_seq_len, head_dim, dtype=ttnn.bfloat16):
-        """Zeroed cache of max_seq_len rows [V | K] on every device (one KV head)."""
+    def __init__(self, mesh, max_seq_len, head_dim, dtype=ttnn.bfloat16, headroom=0):
+        """Zeroed cache of max_seq_len rows [V | K] on every device (one KV head), plus headroom rows past them that no
+        query reads: a fixed-width write of rows p .. p + N - 1 (a verify pass, whose inputs past a user's last real
+        one write stale rows) stays inside the buffer when p is near max_seq_len (write_at)."""
         assert dtype in KV_FORMATS, f"KV cache dtype {dtype}: one of {list(KV_FORMATS)}"
         self.mesh = mesh
         self.head_dim = head_dim
         self.max_seq_len = max_seq_len
+        self.capacity = max_seq_len + headroom  # rows in the buffer
         self.dtype = dtype
         rows = ttnn.zeros(
-            (1, 1, max_seq_len, 2 * head_dim),
+            (1, 1, self.capacity, 2 * head_dim),
             dtype=ttnn.bfloat16,
             layout=ttnn.ROW_MAJOR_LAYOUT,
             device=mesh,
@@ -95,7 +98,8 @@ class SparseKVCache:
     def write_at(self, k, v, positions):
         """k, v [1, 1, N, head_dim] -> cache rows from each chip's own position: positions is uint32 [1, 1, 1, 1] per
         chip (tt/slots.py per_chip_positions; SKIP leaves that chip's cache unchanged). The caller keeps the rows
-        inside the cache (positions + N <= max_seq_len)."""
+        inside the buffer (positions + N <= capacity; the device does not check) and the rows a query reads below
+        max_seq_len."""
         self.prepare_trace_write()
         rm = self._rows(k, v)
 

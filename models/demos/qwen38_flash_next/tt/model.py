@@ -1942,7 +1942,10 @@ class Qwen38FlashNextModel:
         # requested. Only non-empty per-slot save plans require eager
         # execution; never bypass actual prefix snapshot writes.
         has_snapshot_requests = any(bool(plan) for plan in (save_at or {}).values())
-        if self.slot_prefill_cache_enabled and start == 0 and not has_snapshot_requests:
+        # The traced (cached) prefill has no MTP prompt pass and keeps no last prompt residuals (_mtp_last_h): with the
+        # MTP head loaded, eager only, so a request's first draft never reads stale or missing prompt state.
+        needs_mtp_prompt_state = getattr(self, "mtp", None) is not None
+        if self.slot_prefill_cache_enabled and start == 0 and not has_snapshot_requests and not needs_mtp_prompt_state:
             return self._prefill_slots_cached(prompts, all_logits=all_logits, save_at=save_at)
 
         return self._prefill_slots_eager(
@@ -3453,6 +3456,22 @@ class Qwen38FlashNextModel:
         takes_a_later_input_only = (active[..., 1:] & ~active[..., :-1]).any()
         assert not takes_a_later_input_only, "a slot's active inputs must be a prefix 0..d of its inputs"
         return active.clone()
+
+    def check_verify_positions(self, inputs_taken):
+        """A verify step's inputs taken (verify_input_activity's) from the slots' positions now: every taken input
+        inside the context. Only those: a user near its end takes fewer drafts (the generator caps them by the positions
+        left, context_room), down to its last token alone; the KV rows its other inputs write land in the cache's
+        headroom (slot_attention VERIFY_KV_HEADROOM), and no query reads them."""
+        start = self.slots.position
+        taken = inputs_taken[..., 0]
+        last_taken = start + inputs_taken.sum(dim=-1) - 1
+        assert not taken.any() or int(last_taken[taken].max()) < self.args.max_seq_len, "verify past max_seq_len"
+
+    def context_room(self):
+        """int64 [rows, cols]: the drafts each slot's next verify step can take inside its context (its inputs sit at
+        positions p .. p + drafts, all below max_seq_len); 0 at the last position: its token alone, a plain step;
+        negative: the context is full (no next input fits)."""
+        return self.args.max_seq_len - 1 - self.slots.position
 
     def verify_inputs(self, tokens, active, inputs, width=None, limits=None):
         """The host part of a verify step (tt/spec_verify.py): input t of every slot that takes it (tokens int [rows,

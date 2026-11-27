@@ -43,8 +43,9 @@ class _Device:
     """Per-slot state of the stand-in model: ctx[slot] = its prompt + kept inputs; last[slot] = its last emitted token
     as the MTP head saw it (the first token after mtp_first_draft, the pick after the kept inputs after a commit)."""
 
-    def __init__(self, wrong_chain=False):
+    def __init__(self, wrong_chain=False, max_seq_len=1 << 20):
         self.ctx, self.last = {}, {}
+        self.max_seq_len = max_seq_len
         self.prefills, self.first_drafts = [], []
         self.wrong_chain = wrong_chain
 
@@ -68,6 +69,13 @@ class _Device:
             slots.append(s)
         self.first_drafts.append(sorted(slots))
         return drafts
+
+    def context_room(self):
+        """As Qwen38FlashNextModel.context_room: a slot's position is its context's length (prompt + kept inputs)."""
+        room = torch.full((ROWS, COLS), self.max_seq_len - 1, dtype=torch.long)
+        for s, ctx in self.ctx.items():
+            room[divmod(s, COLS)] -= len(ctx)
+        return room
 
 
 class _Verifier:
@@ -94,6 +102,7 @@ class _Verifier:
                 assert bool(active[r, c, :n].all()), "the inputs a slot takes are a prefix"
                 s = r * COLS + c
                 assert s in dev.ctx, f"verify of slot {s} before its prefill"
+                assert len(dev.ctx[s]) + n - 1 < dev.max_seq_len, f"slot {s}: an input past max_seq_len"
                 taken[s] = n
                 ctx = list(dev.ctx[s])
                 for t in range(n):
@@ -128,10 +137,10 @@ class _Verifier:
         return out
 
 
-def _generator(monkeypatch, mtp=False, eos=(), wrong_chain=False):
+def _generator(monkeypatch, mtp=False, eos=(), wrong_chain=False, max_seq_len=1 << 20):
     from models.demos.qwen38_flash_next.tt import generator as gen_module
 
-    device = _Device(wrong_chain)
+    device = _Device(wrong_chain, max_seq_len)
     verifiers = {}
 
     def make_verifier(model, k):
@@ -149,6 +158,7 @@ def _generator(monkeypatch, mtp=False, eos=(), wrong_chain=False):
         prefill_slots=device.prefill_slots,
         mtp_first_draft=device.mtp_first_draft,
         settle_gdn_slots=lambda: None,
+        context_room=device.context_room,
     )
     gen = gen_module.Qwen38FlashNextGenerator(model, eos_token_ids=eos)
 
@@ -305,3 +315,42 @@ def test_joins_with_a_step_policy(monkeypatch):
     for u, p in enumerate(prompts + [p for _, p in joins]):
         assert result.tokens[u].tolist() == _greedy(p, n), f"user {u}"
     assert policy.acceptance.shape[0] == 4
+
+
+@pytest.mark.parametrize("drafter", ["lookup", "mtp"])
+def test_users_at_the_end_of_their_context_take_fewer_drafts_and_stop_there(monkeypatch, drafter):
+    """A user whose context ends inside a step's k + 1 inputs takes only the drafts that fit, down to its last token
+    alone (a plain step), and stops once its context is full; the verifier (asserts every taken input is inside
+    max_seq_len) never sees a later one. The other user keeps its full steps."""
+    k = 3
+    short, long_ = _prompts([3]), _prompts([10], length=14)
+    max_seq_len = 24  # long_'s 19 prompt tokens leave positions 19..23: 5 inputs, 6 tokens out
+    gen, device, verifiers = _generator(monkeypatch, mtp=drafter == "mtp", max_seq_len=max_seq_len)
+    n = 12
+    result = gen.generate_speculative(short + long_, n, k, stop_at_eos=False, drafter=drafter)
+    assert result.tokens[0].tolist() == _greedy(short[0], n)
+    fits = max_seq_len - long_[0].numel() + 1  # its tokens in: the first from the prefill, one per position left
+    assert result.tokens[1].tolist()[:fits] == _greedy(long_[0], fits)
+    assert len(device.ctx[gen.slots[1]]) == max_seq_len  # every position used, none past it
+    last_step = max(i for i, taken in enumerate(verifiers[k].taken) if gen.slots[1] in taken)
+    assert verifiers[k].taken[last_step][gen.slots[1]] < k + 1  # the last step took fewer inputs than k + 1
+
+
+def test_a_failing_step_loop_turns_gc_back_on(monkeypatch, expect_error):
+    """The step loop runs with Python GC off; an exception inside it must not leave GC off for the process."""
+    import gc
+
+    gen, device, verifiers = _generator(monkeypatch)
+
+    def failing_verify(self, tokens, active):
+        assert not gc.isenabled(), "the loop runs with GC off"
+        raise RuntimeError("verify failed")
+
+    monkeypatch.setattr(_Verifier, "verify", failing_verify)
+    assert gc.isenabled()
+    try:
+        with expect_error(RuntimeError, "verify failed"):
+            gen.generate_speculative(_prompts([3]), 4, 2, stop_at_eos=False)
+        assert gc.isenabled()
+    finally:
+        gc.enable()

@@ -375,10 +375,21 @@ class Qwen38FlashNextGenerator:
         def tokens_left():
             return torch.tensor([max_new_tokens - len(row) for row in out])
 
+        def context_room():
+            """Per user: model.context_room at its slot (drafts that fit in its context; < 0: the context is full)."""
+            room = model.context_room()
+            return torch.tensor([int(room[divmod(user_slot[i], model.cols)]) for i in range(len(out))])
+
+        def draft_limits():
+            """Per user: the most drafts its next step may take: its tokens left - 1 (a step never verifies past
+            max_new_tokens; the pass adds one token of its own), and the positions left in its context (a user at its
+            last positions takes fewer drafts, down to a plain step)."""
+            return torch.minimum(tokens_left() - 1, context_room().clamp(min=0))
+
         def next_width():
             if policy is None:
                 return k
-            return policy.choose(running(), limits=tokens_left() - 1)
+            return policy.choose(running(), limits=draft_limits())
 
         width = next_width()
         verifier = verifiers[width]
@@ -394,7 +405,7 @@ class Qwen38FlashNextGenerator:
             """Each active user's next drafts: draft 1 = firsts (grid), 2..depth chained on the chain of `source` (the
             verifier whose step made draft 1: its rows are the chain's input), at most its tokens left - 1 (as
             verify_inputs' limits)."""
-            limits = tokens_left() - 1
+            limits = draft_limits()
             drafts = firsts[..., None]
             if depth > 1:
                 # depth only when it differs from the source's own k (a step policy changed the width).
@@ -409,6 +420,9 @@ class Qwen38FlashNextGenerator:
         for v in verifiers.values():  # a step policy picks the next width after the accept: no chain inside verify
             if hasattr(v, "defer_chain"):
                 v.defer_chain = policy is None and mtp
+        # Decode time from here: the first MTP drafts (the head's pair at the last prompt position, then its chain) are
+        # work every request needs before its first verify step, so they count in its TPOT, not between the timers.
+        t0 = time.perf_counter()
         if mtp:  # the first drafts: the MTP head's pair (last prompt residual, first output token)
             batch.drafters = [GivenDrafter() for _ in range(n)]
             live = running()
@@ -450,56 +464,61 @@ class Qwen38FlashNextGenerator:
                 offered = torch.cat([offered, torch.zeros(1, dtype=torch.long)])
                 join_log.append({"user": u, "slot": slot, "step": steps, "prefill_s": time.perf_counter() - tj})
 
-        t0 = time.perf_counter()
         admit()
-        # No Python GC pauses inside the step loop (a collection can stall a step by ~1 ms); re-enabled after it.
+        # No Python GC pauses inside the step loop (a collection can stall a step by ~1 ms); re-enabled after it, also
+        # when it raises (else GC stays off for the whole process).
         gc_was_enabled = gc.isenabled()
         gc.disable()
-        while not all(done):
-            active = running()
-            # A step never verifies past a user's max_new_tokens: the last pass of a user drafts at most its tokens
-            # left - 1 (the pass adds one token of its own).
-            inputs = batch.verify_inputs(limits=tokens_left() - 1, width=width)  # [users, width + 1]
-            takes = batch.input_activity(active)  # [users, width + 1]: input 0 and the user's real drafts
-            grid_tokens = torch.zeros(model.rows, model.cols, width + 1, dtype=torch.long)
-            grid_active = torch.zeros(model.rows, model.cols, width + 1, dtype=torch.bool)
-            for i, rc in held():
-                grid_tokens[rc] = inputs[i]
-                grid_active[rc] = takes[i]
-            if getattr(verifier, "accept_on_device", False):  # the device accept's chain activity needs the limits
-                picks = verifier.verify(grid_tokens, grid_active, limits=grid(tokens_left() - 1))
-            else:
-                picks = verifier.verify(grid_tokens, grid_active)
-            target = torch.zeros(len(out), width + 1, dtype=torch.long)  # a user that gave up its slot is inactive
-            for i, rc in held():
-                target[i] = picks[rc]
-            result = batch.advance(target, active)
-            kept = grid(result.kept)
-            verifier.commit(kept)
-            active_steps += active.long()
-            accepted += torch.where(active, result.accepted, 0)
-            step_offered = torch.where(active, batch.draft_counts, 0)
-            offered += step_offered
-            if policy is not None:
-                policy.update(step_offered, result.accepted, active)
-            steps += 1
-            for i, emitted in enumerate(result.emitted):
-                for t in emitted:
-                    if done[i]:
-                        break
-                    out[i].append(t)
-                    done[i] = (stop_at_eos and t in eos) or len(out[i]) == max_new_tokens
-            source, width = verifier, next_width() if not all(done) else width
-            verifier = verifiers[width]
-            if mtp:  # each user's next drafts: the head's draft after its last kept input, then its chain
-                firsts = source.drafts.gather(-1, (kept - 1).clamp(min=0)[..., None])[..., 0]
-                set_mtp_drafts(firsts, result.kept, active & ~torch.tensor(done), True, source, width)
-            # Joins after the running users' next drafts exist: a join's prefill and first draft leave their state
-            # alone (and its first-draft pass overwrites the chain residual, which their chains have read by now).
-            admit()
-        assert not pending, f"{len(pending)} joins never found a free slot"
-        if gc_was_enabled:
-            gc.enable()
+        try:
+            while not all(done):
+                active = running()
+                # A step never verifies past a user's max_new_tokens or its context: draft_limits.
+                limits = draft_limits()
+                inputs = batch.verify_inputs(limits=limits, width=width)  # [users, width + 1]
+                takes = batch.input_activity(active)  # [users, width + 1]: input 0 and the user's real drafts
+                grid_tokens = torch.zeros(model.rows, model.cols, width + 1, dtype=torch.long)
+                grid_active = torch.zeros(model.rows, model.cols, width + 1, dtype=torch.bool)
+                for i, rc in held():
+                    grid_tokens[rc] = inputs[i]
+                    grid_active[rc] = takes[i]
+                if getattr(verifier, "accept_on_device", False):  # the device accept's chain activity needs the limits
+                    picks = verifier.verify(grid_tokens, grid_active, limits=grid(limits))
+                else:
+                    picks = verifier.verify(grid_tokens, grid_active)
+                target = torch.zeros(len(out), width + 1, dtype=torch.long)  # a user that gave up its slot is inactive
+                for i, rc in held():
+                    target[i] = picks[rc]
+                result = batch.advance(target, active)
+                kept = grid(result.kept)
+                verifier.commit(kept)
+                active_steps += active.long()
+                accepted += torch.where(active, result.accepted, 0)
+                step_offered = torch.where(active, batch.draft_counts, 0)
+                offered += step_offered
+                if policy is not None:
+                    policy.update(step_offered, result.accepted, active)
+                steps += 1
+                for i, emitted in enumerate(result.emitted):
+                    for t in emitted:
+                        if done[i]:
+                            break
+                        out[i].append(t)
+                        done[i] = (stop_at_eos and t in eos) or len(out[i]) == max_new_tokens
+                full = context_room() < 0  # its next input would sit at max_seq_len
+                for i, _ in held():
+                    done[i] = done[i] or bool(full[i])
+                source, width = verifier, next_width() if not all(done) else width
+                verifier = verifiers[width]
+                if mtp:  # each user's next drafts: the head's draft after its last kept input, then its chain
+                    firsts = source.drafts.gather(-1, (kept - 1).clamp(min=0)[..., None])[..., 0]
+                    set_mtp_drafts(firsts, result.kept, active & ~torch.tensor(done), True, source, width)
+                # Joins after the running users' next drafts exist: a join's prefill and first draft leave their state
+                # alone (and its first-draft pass overwrites the chain residual, which their chains have read by now).
+                admit()
+            assert not pending, f"{len(pending)} joins never found a free slot"
+        finally:
+            if gc_was_enabled:
+                gc.enable()
         decode_s = time.perf_counter() - t0
         model.settle_gdn_slots()  # the GDN prefix scan's states back into the live slot, for whatever runs next
         self.slots = [s for i, s in enumerate(user_slot) if holder[s] == i]  # each slot's last user, in user order

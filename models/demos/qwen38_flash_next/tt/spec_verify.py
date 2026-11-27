@@ -273,8 +273,8 @@ class _Verifier:
         assert tuple(tokens.shape) == (model.rows, model.cols, k + 1), f"inputs {tuple(tokens.shape)}, k={k}"
         inputs_taken = model.verify_input_activity(active, k + 1)
         active = inputs_taken[..., 0]
+        model.check_verify_positions(inputs_taken)
         start = model.slots.position.clone()
-        assert not active.any() or int(start[active].max()) + k < model.args.max_seq_len, "verify past max_seq_len"
         picks, snapshots, contexts = self._run(tokens, inputs_taken)
         self._pending = (start, active, snapshots, contexts)
         return picks
