@@ -1,38 +1,62 @@
 # Task #791 notes (H3 non-attention step time: zone profile, to_out and FF down)
 
-Times are PST. State at 00:40 PST 2026-11-27.
+State at 01:45 PST 2026-11-27. Device work is on exabox only (blx04 comes back when sulphur's hold file is gone
+and `ttp lock blx04` is allowed, user #1057; nothing of mine is queued there).
 
 ## Branch
-- Base `33409a262e2b` (#769's head). Landing content: commits `8fc086b52ca4` and `c755dbfebd39` only
-  (`MINIMAX_H3_TO_OUT_MM_FIDELITY`, `MINIMAX_H3_FF_DOWN_MM_FIDELITY`, off by default, with tests).
-- Profile-only, not for landing: `f6a12730df60` and `811a664264bb` (sum zones in the two matmul compute kernels,
-  SUM_COUNT 8). Revert both before the review, but only after no p2 job can still run on blx04 (kernels compile
-  from this worktree; run791.sh refuses a worktree that differs from the snapshot outside models/tt_dit).
-- Opus ponytail review of the landing diff: no block findings; its three notes are in `c755dbfebd39`.
-- Tests: `models/tt_dit/tests/unit/test_minimax_h3_mm_fidelity.py`, 17 passed; on the base
-  `test_to_out_and_ff_down_flags` fails (4 failed).
 
-## Running
-- blx04: detached chain `chain791b` (plan `tt-project/t791/b.plan`, snapshot p2 = `811a664264bb`): the four 10 s
-  profiles (to_out, ff2, ff1, to_qkv at 9216 rows). Done marker `tt-project/t791/b.done`; log `b.log`.
-  Output: `/home/smarton/fasth3/data/t791/prof_p2/<op>_9216_table/`.
-- exabox: run `exa-ops-t791-1127T082411` (build job 240022 on bh-glx-110-a06u08, then up to 12 device jobs of
-  10 min): arm timings of to_out and ff2 at 9216 and 6112 rows (table and pins, HiFi2 and LoFi) and the four 6 s
-  profiles. Status: `tt-project/exabox/submit.sh status exa-ops-t791-1127T082411`.
+`ttp/t791-h3-non-attention-step-time-beyond-769-o9`, base 33409a262e2b (#769's unlanded stack).
+- 8fc086b52ca4 + c755dbfebd39: `MINIMAX_H3_TO_OUT_MM_FIDELITY`, `MINIMAX_H3_FF_DOWN_MM_FIDELITY` (default HiFi2) and
+  `test_to_out_and_ff_down_flags`. Measured: under the stop rule (below), so not worth landing by themselves.
+- b4671d1d1c79 reverts the two profile-only commits. The zone patch (kernel sum zones, SUM_COUNT 8, SwiGLU zones)
+  is `tt-project/t791/zones-profile.patch` in the project root; apply it uncommitted before a profile submit
+  (`git apply`), remove it after the wrapper synced (`git apply -R`). It never lands.
+- Harness and job scripts are in the root checkout under `tt-project/t791/` (tp-commit d1ce6fb4d1b9).
+
+## Running: exabox run exa-ops2-t791-1127T093920 (bh-glx-120-a07u02, up to 5 jobs of 10 min, about 30 box-minutes)
+
+Build job 240131 first (the kernel files changed), then device jobs. One job runs every item that fits.
+Items: profile ff1 9216 (with SwiGLU zones); ops ff1 and ff1_noact 9216 (what the fused SwiGLU costs);
+ops to_out_rp, to_out_bf8, to_out_cast8 9216 (each times today's to_out in the same job as ref_hifi2);
+profiles to_out, ff2, to_qkv 9216; ops to_out_rp, to_out_bf8, ff1, ff1_noact 6112; profile to_out_rp 9216.
+- status: `tt-project/exabox/submit.sh status exa-ops2-t791-1127T093920` (0 ended, 1 running)
+- then: `tt-project/exabox/submit.sh fetch exa-ops2-t791-1127T093920`, `python3 tt-project/t791/sum791.py`
 
 ## Next step (the wake)
-1. `tt-project/t791/wake791.sh` (parses blx04 CSVs off the device, fetches the exabox run, writes
-   `/home/smarton/fasth3/data/t791/RESULTS.md`). Read that one file.
-2. Record the exabox jobs (`tt-project/exabox/submit.sh jobs`): cluster, job id, node, start, end, purpose.
-3. Judge: where each op's time goes (MM-IN0-WAIT = activations from the gather, MM-PARTIALS-WAIT = loop-back,
-   MM-ADDEND-WAIT = fused-add operand, MM-MATH-ISSUE = FPU); arms under 20 ms per step at 10 s are dropped.
-4. Revert the two profile-only commits, `ttp checks`, `ttp slop --diff 33409a262e2b..HEAD`, `tp-commit --check`.
-5. e2e rows (6 s, 10 s; dense and Sol) and the quality gate for a passing arm: a `continue:` follow-up, using
-   #769's drive (`tt-project/t769/run769.sh <snap> arm ...`) as the model, on a snapshot without the zones.
 
-## Result so far (blx04 job 740, to_out at 10 s, snapshot p1; I ended the job with `tt-device-mcp kill 740`
-## because my parser was slow on the device, not a device fault)
-- Per call: op 1.66 ms, FPU issue 0.62 ms (38%), unpack thread waits for input 1.52 ms (93%), weights 0.07 ms,
-  output back-pressure nil. 50 calls per step: 83 ms of device span, 31 ms of FPU work.
-- p1's zones shared slots 0 and 1 with the CB API's own sums, so the split of the input wait by stream is
-  missing there: p2 fixes it.
+1. Fetch and read the run. Stop rule: an arm under 20 ms per step at 10 s is dropped.
+2. to_out_rp (row-parallel to_out, no gather) or bfp8 on the wire at 20 ms/step or more: write it behind an off
+   switch, default off (attention_minimax_h3.py line 812; `RowParallelLinear(7168, 5376, bias=False)` and
+   `forward_fused_addcmul(x, residual, gate, mmrs_config=FusedMMRSConfig(CoreCoord(12, 8), ...))`), CPU test that
+   fails on the base. It changes rounding, so the quality gate (VBench, 5 seeds) is owed before default-on: a
+   follow-up once the exabox weight caches are warm.
+3. SwiGLU zones: if copy, Dst hand-offs and init calls (not silu itself) carry the epilogue, batch several pairs
+   per Dst acquire in `swiglu_block` (bit-identical). If silu itself does, the fp32 Dst mode decides its cost
+   (fp32 arm of the exp against exp_21f): #769's balanced pins turn fp32 Dst off for FF up, say so there.
+4. Fused norm kernels only if a profile shows 0.3 s or more per 8-step clip. Not shown so far.
+5. Hand-off: measurement only unless step 2 or 3 gives a product change; `message` with the reconciliation.
+
+## Results so far
+
+Exabox run exa-ops-t791-1127T082411 (a07u02; build 240022 on a06u08; device jobs 240043, 240047, 240049, 240052,
+240054, 240057, 240058, 240067; 00:39-00:53 PST; about 13 box-minutes). Tables:
+`python3 tt-project/t791/sum791.py`, data in /home/smarton/fasth3/data/exabox/exa-ops-t791-1127T082411/.
+
+Zones at 6 s (6112 rows), ms per call, 50 calls per step:
+
+| | FF up | FF down | to_out | to_qkv |
+|---|---|---|---|---|
+| op span | 2.690 | 1.282 | 1.130 | 1.926 |
+| matmul issue (math thread) | 1.145 | 0.733 | 0.426 | 1.615 |
+| unpack waits on the gathered input | 0.088 | 0.051 | 0.469 | 0.256 |
+| unpack waits on weights | 0.265 | 0.018 | 0.028 | 0.318 |
+| waits on output room, partials, Dst | ~0 | ~0 | ~0 | ~0 |
+
+- to_out waits on the gather for 42% of its span. FF up: about 1.5 ms of the math thread is outside the matmul
+  and the waits (fused SwiGLU suspected; the second run measures it). to_qkv's math thread is stalled inside the
+  matmul zone by the unpacker's waits. No op waits on its output.
+- Arms, saving per step at 10 s against table HiFi2 (same node): to_out LoFi 0.4, best to_out pin 8.3 (HiFi2
+  [4,8,8,4,2,T]), FF down LoFi 9.6, FF down LoFi + pin 11.9, FF down pin at HiFi2 1.4. At 6 s: at most 2.1 and
+  9.0. All under 20 ms per step: dropped, no e2e row or quality gate owed.
+- blx04 job 740 (to_out, 10 s, older snapshot; I ended it with `tt-device-mcp kill 740` because my parser was
+  slow, not a device fault): op 1.664 ms, matmul issue 0.623, unpack waits 1.517, output back-pressure nil.
