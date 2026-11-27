@@ -429,7 +429,8 @@ class SparseMla:
                 + list(stamp)
                 + self._rstamp()
                 # (the next own slab's rows requested before this slab's scales are copied: SM_READ_AHEAD)
-                + ([("SM_READ_AHEAD", "1")] if os.environ.get("HY4_SM_READ_AHEAD") == "1" else []),
+                + ([("SM_READ_AHEAD", "1")] if os.environ.get("HY4_SM_READ_AHEAD") == "1" else [])
+                + ([("SM_SCALE_FAST", "1")] if os.environ.get("HY4_SM_SCALE_FAST") == "1" else []),
                 common_runtime_args=[kv.buffer_address(), sel.buffer_address(), layer] + form_args,
                 config=_dm(ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.NOC_1),
                 **({"compiler_include_paths": [KV_STORE_KERNELS]} if self.geometry is not None else {}),

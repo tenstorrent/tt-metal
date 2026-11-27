@@ -241,6 +241,35 @@ void kernel_main() {
                 request(i + 1, rows_base + ((pushed + 1) % 2) * sm::TILE_ROWS * STRIDE);
                 SM_RS_SLAB(pushed + 1, 0);
             }
+#ifdef SM_SCALE_FAST
+            // SM_SCALE_FAST (HY4_SM_SCALE_FAST=1, with SM_READ_AHEAD): the same 128 words to the same places (row r's
+            // four scale words, the 16 B behind its latent bytes, into column 0 of row r of the four scale tiles), as a
+            // loop over the rows with the four words of a row in registers: the copy is 2.2 us of the reader's 3.4 us
+            // a slab (stamps, g50c_rs1_base). The rows landed before the barrier above, which leaves the L1 cache
+            // invalidated; the reads requested since go to the other slab.
+            {
+                static_assert(SCALE_BLOCKS == 4 && STRIDE % 4 == 0 && LATENT % 4 == 0);
+                invalidate_l1_cache();
+                tt_l1_ptr uint32_t* out = reinterpret_cast<tt_l1_ptr uint32_t*>(scale_at);
+                const tt_l1_ptr uint32_t* in = reinterpret_cast<const tt_l1_ptr uint32_t*>(dst + LATENT);
+                for (uint32_t r = 0; r < rows; ++r) {
+                    const uint32_t at = sm::tile_col0_offset(r);
+                    const uint32_t s0 = in[0], s1 = in[1], s2 = in[2], s3 = in[3];
+                    out[at] = s0;
+                    out[1024 + at] = s1;
+                    out[2048 + at] = s2;
+                    out[3072 + at] = s3;
+                    in += STRIDE / 4;
+                }
+                for (uint32_t r = rows; r < sm::TILE_ROWS; ++r) {
+                    const uint32_t at = sm::tile_col0_offset(r);
+                    out[at] = 0;
+                    out[1024 + at] = 0;
+                    out[2048 + at] = 0;
+                    out[3072 + at] = 0;
+                }
+            }
+#else
             volatile tt_l1_ptr uint32_t* packed = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst);
             volatile tt_l1_ptr uint32_t* scales = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scale_at);
             for (uint32_t r = 0; r < sm::TILE_ROWS; ++r) {
@@ -249,6 +278,7 @@ void kernel_main() {
                     scales[blk * 1024 + at] = r < rows ? packed[(r * STRIDE + LATENT) / 4 + blk] : 0;
                 }
             }
+#endif
             if (rows < sm::TILE_ROWS) {
                 noc.async_write_zeros(rows_cb, (sm::TILE_ROWS - rows) * STRIDE, {.offset_bytes = rows * STRIDE});
                 noc.write_zeros_l1_barrier();
