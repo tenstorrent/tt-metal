@@ -1,4 +1,4 @@
-> **Seed.** This file comes from genify_matmul (tt-metal #65149 / #65150), copied and renamed to g1_minimal_matmul_split as the starting point of this run. It describes the seed, not yet g1_minimal_matmul_split's API.
+> **Seed.** The entries before "g1_minimal_matmul_split Phase 0" come from genify_matmul (tt-metal #65149 / #65150), copied and renamed as the starting point of this run; they describe the seed. The last entry is this op.
 # Changelog: g1_minimal_matmul_split
 
 ## Phase 0 — Core Implementation
@@ -1594,3 +1594,48 @@ The exchange itself uses no raw LLK: standard dataflow API (`noc_async_write`, s
 
 ### Helper bypasses
 None. The B delivery uses `dataflow_kernel_lib` `McastArgs` faces (one-shot fixed sender; parked: rotating + Counter). A uses `TensorAccessor` plus `set_read_trid` / `async_read_barrier_with_trid`. Compute is unchanged.
+
+---
+
+## g1_minimal_matmul_split Phase 0 — the seed adapted to the minimal_matmul_split API
+- **Date**: 2026-11-27
+- **What was done** (op_design.md, rewritten by the planner for this API):
+  - Op file: the stock signature (`chunks=3`, `dim`, `bias_tensor`, `fused_activation`, `config` — never read,
+    `memory_config` defaulting to A's, `dtype`, `compute_kernel_config`, `fuse_swiglu`), always a list; contract
+    checks 1–5 (`ValueError`, stock phrases, stock order) before `validate()`; registry axes dtype / weight_dtype /
+    layout / fp32_dest_acc_en / bias / activation + taggers alignment / chunks / chunk_tiles;
+    `default_compute_kernel_config()` = HiFi2, fp32 DEST, no approx.
+  - Removed every path this API cannot reach: R2 / R3 / R4 (sharded A, dram-sharded B, in-place outputs), batched B
+    (`grid_b`, `block_batches`, `weight_batch_stride`), A as K segments, relu / addcmul epilogues — host knobs,
+    descriptor builders, kernel branches, `a_segments.hpp`, `g1_minimal_matmul_split_ds_act.hpp`. CT / RT arg layouts
+    compacted; CB indices of the surviving CBs unchanged.
+  - **R1b-bank for chunked outputs**: `out_chunks::write_row` now takes the block's first global output column and
+    walks a column stride across chunk boundaries, so `bank_eligible` no longer requires `chunks == 1`.
+    `bank_tail_policy` keys on the per-chunk row width (a core's columns stay in one bank when every chunk row is a
+    whole number of bank rounds).
+  - **Swiglu exchange ownership** (design: Inter-Tensix contracts): the writer no longer waits / pops `cb_partials`.
+    Compute pushes a one-page `cb_xchg_token` after the K-walk; the writer exports the partner rows from the fronted
+    block, flushes, and pushes `cb_xchg` as the credit; compute waits `cb_xchg` before popping `cb_partials` — on idle
+    and one-sided cores too.
+  - `plan()` / new `regime()` exposed; `test_g1_minimal_matmul_split_regimes.py` pins the regime per shape class and
+    runs the knob-forced fallbacks (plain R1, flat R1b incl. pair-unit swiglu, R1e) end to end.
+- **Tests**: acceptance 70 / 70; regimes 11 / 11; golden suite 270 passed, 710 xfailed (outside SUPPORTED),
+  72 skipped (INVALID), 0 failed.
+- **Device kernel time, LOOSE_CASES** (p300c, 110 cores, one fresh-cache profiled run each):
+
+  | Case | Regime | This run | Stock (achievable) | Seed | Roofline |
+  |------|--------|----------|--------------------|------|----------|
+  | single-block QKV (1, 2304, 6144) × 9216, 3 chunks | R1a | 1107.9 µs | 1244.6 µs | 1104 µs | 1226 µs |
+  | double-block QKV prompt (1, 256, 6144) × 9216, 3 chunks | R1b-bank | **284.6 µs** | 452.9 µs | 331 µs | ~263 µs |
+  | double-block QKV img (1, 2048, 6144) × 9216, 3 chunks | R1a | 951.4 µs | 1216.2 µs | — | — |
+  | time_mod (1, 1, 6144) fp32 × 52224, bias, 17 chunks | R1b-bank | **1432.1 µs** | 2310.7 µs | 1626 µs | ~1409 µs |
+  | VAE QKV (1, 1, 16384, 512) × 768, bias, 3 chunks | R1a (72 cores) | 189.5 µs | 181.5 µs | — | ~93 µs |
+
+  The two weight-streaming cases moved because the bank-run B stream now serves chunked outputs (the seed fell back to
+  the flat R1b split whenever `chunks > 1`).
+- **Finding (lamp L7, VAE QKV)**: the one case slower than stock. `split_cost` ranks every candidate on its DRAM term
+  (~147k cycles ≈ 109 µs for the chosen 9 × 8 R1a vs 190 µs measured), so the model does not separate the tall-narrow
+  candidates; with R1a forced off it picks a 43-core split (≈ 300 µs), and the 103-core M-only R1 split is priced out
+  by per-core B re-reads (R1e needs B resident, 786 KB). What has to change: a write-rate-aware term for this
+  write-bound shape (25 MB out vs 17 MB A) and an R1e variant that streams B in K-blocks instead of holding it
+  resident. Not attempted in this phase.

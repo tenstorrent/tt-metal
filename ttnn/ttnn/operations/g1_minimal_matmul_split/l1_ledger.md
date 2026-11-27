@@ -70,15 +70,18 @@ Bytes per tensor (DRAM, every model call DRAM interleaved):
 | `time_mod`, A (1, 1, 6144) fp32 × (6144, 52224), bias, 17 chunks (R1b-bank) | A 0.79 MB (one fp32 tile row) | 1 | as above | A broadcast to the grid |
 | | B 641.7 MB | 1 | as above | none |
 | | bias 3.3 MB / outputs 3.3 MB (17 × 0.19) | 1 / 1 | bias read with B's column stride | none |
-| VAE mid-block QKV, A (1, 1, 16384, 512) × (512, 768), bias (R1e) | A 16.8 MB | 1 | M-only split: each core reads its own rows once | none |
-| | B 0.79 MB + bias 49 KB | ≤ 2 (once per multicast rectangle) | one injector per rectangle, B resident across M-blocks | B + bias multicast to every core of its rectangle |
+| VAE mid-block QKV, A (1, 1, 16384, 512) × (512, 768), bias (R1a as chosen on the 11 × 10 p300c: 9 × 8 rectangle, region 57 × 3 tiles in two 29-row M-blocks, 2 K-blocks of 8) | A 16.8 MB | 1 (`nb_n` = 1) | each row line's injector reads its rows once | A multicast to the 7 line peers |
+| | B 0.79 MB + bias 49 KB | `nb_m` = 2 per column line (B: 1.6 MB); bias once per block per core | column-line injectors re-read B per M-block | B multicast to the 8 column peers |
 | | outputs 25.2 MB | 1 | — | none |
+| (R1e, the lamp-L7 alternative: M-only split, B resident per rectangle) | A 16.8 / B ≤ 1.6 / out 25.2 MB | 1 / ≤ 2 / 1 | as R1e | B + bias multicast per rectangle |
 
 Totals per tier (one-block regions): single QKV 184 MB DRAM, double img 176 MB, prompt 121 MB, `time_mod` 649 MB, VAE
 43 MB; NoC adds the operand multicasts above (no partial-sum combine anywhere).
 
 > Cheapest-traffic split considered: per case, the row above is the minimum (every tensor crosses DRAM once) except R1a's
-> `nb_n` / `nb_m` re-reads when the L1 solve cuts the region (≤ 1 extra A pass on PERF FOCUS 1, 28 MB) and R1e's second B
-> rectangle (0.8 MB). Implemented: R1a / R1b-bank / R1e as selected by `split_cost`. Every implemented split is also the
+> `nb_n` / `nb_m` re-reads when the L1 solve cuts the region (≤ 1 extra A pass on PERF FOCUS 1, 28 MB; one extra B pass on
+> VAE, 0.8 MB) and R1e's second B rectangle (0.8 MB). Implemented: R1a / R1b-bank / R1e as selected by `split_cost`.
+> R1b-bank now also serves chunked outputs (`out_chunks::write_row` walks the bank-strided output columns across chunk
+> boundaries), so the prompt QKV and `time_mod` rows above are what runs, not the flat R1b fallback. Every implemented split is also the
 > cheapest-traffic split among the candidates for its case; split-K (R1c) moves the same operand bytes plus a combine and
 > stays deferred because no model call under-fills the grid.
