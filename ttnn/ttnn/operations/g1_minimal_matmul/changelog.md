@@ -36,6 +36,34 @@
   non-aligned.
 
 
+## g1_minimal_matmul Phase 0 — Verification
+- **Date**: 2026-11-27
+- **What was done**: verifier pass (code review, golden + `eval.verify_supported`, precision baseline, perf
+  baseline, refinement queue). Fixes:
+  - **Drift**: bias (identity epilogue), `k_non_aligned` and `n_non_aligned` already computed correctly behind
+    `validate()`. They are now claimed in SUPPORTED, with a new EXCLUSION `{bias, swiglu}` (not built; Refinement 1).
+  - **DRY**: `Blocking.act_kblock_tiles` / `weight_kblock_tiles` / `block_tiles` are the one source for every CB
+    page count and the staging price.
+  - **L1 ledger**: corrected the `cb_xchg` capacity (a whole block, position-addressed), the `cb_weight_tiles`
+    depth under R1e and the `F` exchange term. Added measured notes: PERF FOCUS 1 runs R1b-bank on 110 cores; R1c's
+    "no under-fill" deferral reason is false for proj_out 2048×3072×128.
+  - **Perf tooling**: the ablation hook (`G1_MINIMAL_MATMUL_KNOBS`) is wired test-side in the loose-perf probe.
+- **SUPPORTED at Phase 0 (after verification)**: dtype=[bf16], weight_dtype=[bf16, bfp8, bfp4], layout=[TILE],
+  fp32_dest_acc_en=[True], bias=[none, bias], activation=[none, swiglu], alignment=[tile_aligned, m_non_aligned,
+  k_non_aligned, n_non_aligned], a_input=[tensor, concat_k], a_batch=[single, folded]. EXCLUSIONS: (fp32,
+  16-bit DEST), (bias, swiglu).
+- **Accuracy achieved**: PCC 0.999989–0.999999, max_abs_err 0.015–0.104, rel-RMS 0.0017–0.0082, ULP p99 4 (HiFi4)
+  to 72 (HiFi2 swiglu), measured on 6 shapes via `test_g1_minimal_matmul_precision_baseline.py`.
+- **Golden suite at Phase 0**: 224 supported_pass, 0 supported_fail / xpass_drift / xfail_wrong_mode, 2234
+  xfail_expected, 64 invalid_skipped (`verifier_report_summary.json`). 36 / 36 LOOSE_CASES pass.
+- **Device time** (BH 11×10, every LOOSE_CASE): all beat stock. PERF FOCUS 1: 174.9 µs (roofline 107.2). PERF FOCUS
+  2: 226.6 µs (roofline 151.3). Table: `agent_logs/verifier_loose_perf_baseline.txt`.
+- **Issues encountered**: the drift above. No kernel bugs found.
+- **Tests added**: `test_g1_minimal_matmul_precision_baseline.py`, `test_g1_minimal_matmul_extended.py` (the
+  `dtype=` output override: fp32 / bfp8 / bfp4 × identity / swiglu), `test_g1_minimal_matmul_loose_perf.py` (every
+  LOOSE_CASE at its model config, for `--profile`, with an ablation hook).
+- **Queue**: `op_requirements.md`, Refinements 1–4 (epilogue completeness, numerics, PERF FOCUS 1, PERF FOCUS 2).
+
 ## Phase 0 — Core Implementation
 - **Date**: 2026-11-17
 - **What was done**: Initial implementation via the incremental pipeline (planner → implementer →

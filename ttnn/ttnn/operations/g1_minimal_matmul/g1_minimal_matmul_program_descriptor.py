@@ -356,7 +356,9 @@ Q_N_ROW_AWARE = True
 # Perf tooling (Refinement 15, /perf-measure ablations): defines appended to every R1-family kernel. Payload stubs
 # that keep every handshake, barrier and trip count: SKIP_COMPUTE + CKL_ELTWISE_CHAIN_SKIP_COMPUTE (the math),
 # GM_ABLATE_A (the R1b injector's A reads), GM_ABLATE_A_SEND (the R1b multicast payload, 32 B per round),
-# GM_ABLATE_B (the reader's B reads), '+'-separated (a G1_MINIMAL_MATMUL_KNOBS value). Empty = production.
+# GM_ABLATE_B (the reader's B reads), '+'-separated. Empty = production. Set per run by the perf probe
+# tests/ttnn/unit_tests/operations/g1_minimal_matmul/test_g1_minimal_matmul_loose_perf.py from the env var
+# G1_MINIMAL_MATMUL_KNOBS (never read here: production builds carry no env-dependent defines).
 ABLATE_DEFINES = ""
 
 
@@ -454,6 +456,20 @@ class Blocking:
     # R1a split lines (Refinement 16): one K-block staging buffer per operand line stream (CB_ACT_STAGE /
     # CB_WEIGHT_STAGE), priced by the L1 solve. Only a walk solved with it runs the split lines.
     line_staging: bool = False
+
+    # One K-block of each operand and one output block, in tiles: the single source for every CB page count, the
+    # staging price and the kernels' per-K-block push / pop counts derived from the extents above.
+    @property
+    def act_kblock_tiles(self):
+        return self.block_m_tiles * self.block_k_tiles
+
+    @property
+    def weight_kblock_tiles(self):
+        return self.block_k_tiles * self.block_n_tiles
+
+    @property
+    def block_tiles(self):
+        return self.block_m_tiles * self.block_n_tiles
 
     @property
     def use_partials(self):
@@ -804,7 +820,7 @@ def r1a_prefetch(geom: Geometry, grid: GridChoice, blk: "Blocking"):
 
 def staging_bytes(geom: Geometry, blk: "Blocking"):
     """The split lines' staging buffers: one K-block of each operand."""
-    return blk.block_k_tiles * (blk.block_m_tiles * geom.a_tile_bytes + blk.block_n_tiles * geom.b_tile_bytes)
+    return blk.act_kblock_tiles * geom.a_tile_bytes + blk.weight_kblock_tiles * geom.b_tile_bytes
 
 
 def _r1a_split_shape(geom: Geometry, grid: GridChoice, blk: "Blocking"):
@@ -1505,14 +1521,12 @@ def create_program_descriptor(a, b, out, compute_config, epilogue="none", row=No
 
     # ---- CBs: every page count derives from the block / depth knobs ----
     cbs = [
-        _cb(
-            CB_ACT_TILES, a.dtype, geom.a_tile_bytes, blk.depth_act * blk.block_m_tiles * blk.block_k_tiles, core_ranges
-        ),
+        _cb(CB_ACT_TILES, a.dtype, geom.a_tile_bytes, blk.depth_act * blk.act_kblock_tiles, core_ranges),
         _cb(
             CB_WEIGHT_TILES,
             b.dtype,
             geom.b_tile_bytes,
-            (1 if b_mcast else blk.depth_weight) * blk.block_k_tiles * blk.block_n_tiles + row_tail,
+            (1 if b_mcast else blk.depth_weight) * blk.weight_kblock_tiles + row_tail,
             core_ranges,
         ),
         _cb(
@@ -1525,15 +1539,15 @@ def create_program_descriptor(a, b, out, compute_config, epilogue="none", row=No
     ]
     if blk.use_partials:
         # Exactly one block (mechanism cap: in-place packer L1 accumulation).
-        cbs.append(
-            _cb(CB_PARTIALS, geom.p_dtype, geom.p_tile_bytes, blk.block_m_tiles * blk.block_n_tiles, core_ranges)
-        )
+        cbs.append(_cb(CB_PARTIALS, geom.p_dtype, geom.p_tile_bytes, blk.block_tiles, core_ranges))
     if row is not None:
         # One N-block row of the bias, refreshed once per block.
         cbs.append(_cb(CB_BIAS_ROW, row.dtype, geom.row_tile_bytes, blk.block_n_tiles, core_ranges))
     if geom.xchg:
         # The up partner's accumulated block (exactly one block, written over the NoC, partials format).
-        cbs.append(_cb(CB_XCHG, geom.p_dtype, geom.p_tile_bytes, blk.block_m_tiles * blk.block_n_tiles, core_ranges))
+        # Position-addressed like cb_partials (the partner's rows land at their block positions), so the capacity is the
+        # whole block although only the partner's rows (half under BANK_LOCAL_SWIGLU_XCHG_SPLIT) are live.
+        cbs.append(_cb(CB_XCHG, geom.p_dtype, geom.p_tile_bytes, blk.block_tiles, core_ranges))
 
     # Absent bias: B stands in for the accessor CT args (never dereferenced).
     row_t = row if row is not None else b
@@ -1554,8 +1568,8 @@ def create_program_descriptor(a, b, out, compute_config, epilogue="none", row=No
     split = r1a_split(geom, grid, blk)  # R1a split lines: A row lines on the writer, both lines rotating
     if split:
         # The line streams' staging buffers (one K-block each; raw scratch of the writer / the reader).
-        cbs.append(_cb(CB_ACT_STAGE, a.dtype, geom.a_tile_bytes, blk.block_m_tiles * blk.block_k_tiles, core_ranges))
-        cbs.append(_cb(CB_WEIGHT_STAGE, b.dtype, geom.b_tile_bytes, blk.block_k_tiles * blk.block_n_tiles, core_ranges))
+        cbs.append(_cb(CB_ACT_STAGE, a.dtype, geom.a_tile_bytes, blk.act_kblock_tiles, core_ranges))
+        cbs.append(_cb(CB_WEIGHT_STAGE, b.dtype, geom.b_tile_bytes, blk.weight_kblock_tiles, core_ranges))
     act_offset, weight_offset = injector_offsets(grid)
     writer_ct = _writer_ct(
         blk,

@@ -1,0 +1,55 @@
+{
+ "source": "python3 -m eval.verify_supported /tmp/g1mm_verify/golden2 ttnn.operations.g1_minimal_matmul (full per-test report: 1.5 MB, kept in the results dir)",
+ "summary": {
+  "total": 2565,
+  "supported_pass": 224,
+  "supported_fail": 0,
+  "supported_marked_xfail": 0,
+  "supported_skipped": 0,
+  "supported_other": 0,
+  "xfail_expected": 2234,
+  "xpass_drift": 0,
+  "xfail_wrong_mode": 0,
+  "xfail_other": 0,
+  "invalid_skipped": 64,
+  "invalid_unexpected": 0,
+  "infeasible_skipped": 0,
+  "no_axes_found": 43
+ },
+ "loud": {
+  "supported_fail": [],
+  "xpass_drift": [],
+  "xfail_wrong_mode": [],
+  "supported_marked_xfail": []
+ },
+ "supported_pass_by_test": {
+  "test_op": 78,
+  "test_op_loose": 36,
+  "test_op_feature": 3,
+  "test_linear": 1,
+  "test_linear_fp32_dest_full_sync": 2,
+  "test_linear_granular_write_ordering": 1,
+  "test_linear_fused_concat": 3,
+  "test_linear_fused_concat_non_aligned": 2,
+  "test_linear_dtype_compute_config": 6,
+  "test_linear_block_padding": 64,
+  "test_linear_tile_padding": 1,
+  "test_linear_dtypes": 6,
+  "test_linear_core_grid": 4,
+  "test_linear_batch_broadcast": 4,
+  "test_linear_padded_wan_shapes": 3,
+  "test_linear_swiglu": 6,
+  "test_program_cache_hit_bias": 1,
+  "test_program_cache_hit_fused_concat": 1,
+  "test_program_cache_hit_fused_concat_refuses_logical_row_mismatch": 1,
+  "test_run_performance": 1
+ },
+ "xfail_expected_by_test": {
+  "test_op": 2162,
+  "test_op_feature": 1,
+  "test_linear_dtype_compute_config": 42,
+  "test_linear_dtypes": 21,
+  "test_linear_swiglu": 6,
+  "test_linear_swiglu_bf16_dest": 2
+ }
+}

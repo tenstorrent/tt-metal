@@ -18,13 +18,13 @@ Every regime of the op (R1, R1a, R1b, R1b-bank, R1e; deferred R1f / R1g / R1c) u
 | CB | Capacity (pages) | Live set | Axis accounting | Page format | Producer | Consumer | Lifetime | Shares with / why not |
 |----|------------------|----------|-----------------|-------------|----------|----------|----------|-----------------------|
 | `cb_act_tiles` (0) | `depth_act · block_m · block_k` | one delivery in compute + `depth_act − 1` in flight (R1a prefetch: one more being multicast) | `{lead: folded, m: spans → block_m, n: streams (re-delivered per N-block unless act_resident), k: spans → block_k (one delivery window)}` | A dtype | reader; writer under the R1a split lines and R1b (one producer per program) | compute | kernel | **None.** It is in0 of the matmul while `cb_weight_tiles` is in1; both are live together, and the helper needs distinct CBs. The depth is double buffering (R1a prefetch 3: the injector's kb+1 in flight; R1b 4: three K-blocks of slack against the broadcast lockstep). |
-| `cb_weight_tiles` (1) | `depth_weight · block_k · block_n` (+ `row_tail = ceil(block_n · bias_tile / b_tile)` under R1e with a bias) | one delivery + in flight. Resident walks (weight_resident, R1e, R1g): the whole `K × block_n` slab. | `{lead: folded, m: streams (resident across m-blocks under weight_resident / R1e / R1g), n: spans → block_n, k: spans → block_k (R1g / R1e: all K)}` | B dtype (the R1e tail holds raw bias-dtype bytes, never pushed) | reader | compute | kernel | **None.** It is in1 of the same matmul, live with `cb_act_tiles`. The depth is double buffering. The R1e tail rides B's one-shot multicast, so the bias costs no separate delivery. |
+| `cb_weight_tiles` (1) | `depth_weight · block_k · block_n`; under R1e (`r1_b_mcast`) depth **1** (B is resident, one delivery) `+ row_tail = ceil(block_n · bias_tile / b_tile)` with a bias | one delivery + in flight. Resident walks (weight_resident, R1e, R1g): the whole `K × block_n` slab. | `{lead: folded, m: streams (resident across m-blocks under weight_resident / R1e / R1g), n: spans → block_n, k: spans → block_k (R1g / R1e: all K)}` | B dtype (the R1e tail holds raw bias-dtype bytes, never pushed) | reader | compute | kernel | **None.** It is in1 of the same matmul, live with `cb_act_tiles`. The depth is double buffering. The R1e tail rides B's one-shot multicast, so the bias costs no separate delivery. |
 | `cb_bias_row` (2) | `block_n` (allocated iff `has_bias`) | the whole N-block row, read for every row group of the block | `{lead: folded, m: streams (row-broadcast), n: spans → block_n, k: streams (unused)}` | bias dtype (independent of A / B; fp32 allowed) | reader | compute | one block | **None.** It is live across the whole epilogue, concurrent with `cb_partials` and `cb_output_tiles`. Single slot: one fetch per block; when `nb_n == 1` the reader re-pushes the same slot without re-reading. A second slot is a perf lamp. |
 | `cb_act_stage` (6) | `block_m · block_k` (R1a split lines only) | this core's next A-line turn, from its first chunk read until its send | `{lead: folded, m: spans → block_m, n: streams, k: spans → block_k}` | A dtype | writer (scratch) | writer (multicast source) | kernel | **None.** It cannot be a ring slot of `cb_act_tiles`: a slot frees only when compute pops the round `depth_act` earlier, which put the read on the critical path (seed Refinement 16, measured 84 → 75.6 µs). |
 | `cb_weight_stage` (7) | `block_k · block_n` (R1a split lines only) | this core's next B-line turn | `{lead: folded, m: streams, n: spans → block_n, k: spans → block_k}` | B dtype | reader (scratch) | reader (multicast source) | kernel | **None.** Same reason (the B line's twin). It cannot alias `cb_act_stage`: both lines' turns are in flight at once on different RISCs. |
 | `cb_output_tiles` (16) | `DEPTH_OUT · OUT_WRITE_BATCH_ROW_GROUPS · sb_h · out_block_n` | one row-group batch being packed + one draining | `{lead: folded, m: streams (row groups of sb_h), n: spans → out_block_n, k: streams (written once per block)}` | output dtype (`dtype` override, else A's) | compute | writer (the reader's tail share reads its L1 without popping, under the post / done handshake) | kernel | **None.** Packing straight into this destination is already pattern 1. It cannot alias `cb_partials`: the formats differ (Float32 vs output) and both are live during the epilogue / last K-block drain. The depth is double buffering against the writer. |
 | `cb_partials` (24) | `block_m · block_n` **exactly** (mechanism cap: packer L1 accumulation needs the ring to return to the block base). Allocated iff `num_k_blocks > 1` or an epilogue pass exists (`has_bias` or `act ≠ none`). | the whole block: every output tile's running sum is live across all K-blocks | `{lead: folded, m: spans → block_m, n: spans → block_n, k: streams (accumulated in place)}` | `Float32` if `fp32_dest_acc_en`, else `Float16_b` (audit 2: matches DEST width) | compute | compute | one block | **None.** It cannot fold into DEST (a block of up to ~200 tiles against 4–8 DEST tiles), which is why it exists. It cannot share with `cb_output_tiles` (format, concurrency). With one K-block and no epilogue pass it is **omitted**, and `cb_output_tiles` is the helper's interm placeholder. |
-| `cb_xchg` (25) | the exchanged half block: `ceil(block_m / 2) · block_n` (R1b-bank swiglu exchange only) | the partner's accumulated up (or gate) half block | `{lead: folded, m: spans → block_m / 2, n: spans → block_n, k: streams (arrives once, K-accumulated)}` | partials format (Float32 under fp32 DEST) | writer (the partner's NoC write lands it; the local writer completes the CB handshake) | compute | one block | **None.** It is live together with this core's own `cb_partials` (the epilogue reads both). It cannot reuse `cb_act_tiles` / `cb_weight_tiles`: the next block's deliveries may already be landing in their rings. |
+| `cb_xchg` (25) | `block_m · block_n` (`blk.block_tiles`; R1b-bank swiglu exchange only) | the partner's rows of the accumulated block: `block_m − GM_SWX_ROWS` rows (= `block_m / 2` under `BANK_LOCAL_SWIGLU_XCHG_SPLIT`, the default), landed at their own block positions | `{lead: folded, m: spans → block_m (position-addressed; half live), n: spans → block_n, k: streams (arrives once, K-accumulated)}` | partials format (Float32 under fp32 DEST) | writer (the partner's NoC write lands it; the local writer completes the CB handshake) | compute | one block | **None.** It is live together with this core's own `cb_partials` (the epilogue reads both). It cannot reuse `cb_act_tiles` / `cb_weight_tiles`: the next block's deliveries may already be landing in their rings. **Capacity 2× the live set (verifier audit):** the exchange is position-addressed (the up core reads its gate tiles at base `GM_SWX_ROWS · block_n`, exactly as in `cb_partials`), so the whole block is allocated. Shrinking it to the live half needs a row-offset in the writer's send address and the compute chain's Strided base; folded into Refinement 2 (bias), which reworks this exchange for swiglu + bias anyway. |
 
 **Removed from the seed's inventory:**
 - `cb_gate_row` (3) and `cb_residual_tiles` (4): addcmul is not in this API.
@@ -66,11 +66,15 @@ F(block_m, block_n, block_k) =
     + DEPTH_OUT · OUT_WRITE_BATCH_ROW_GROUPS · sb_h · out_block_n · o_tile   # n
     + has_bias · block_n · bias_tile                               # n
     + S · block_k · (block_m · a_tile + block_n · b_tile)          # m·k + k·n;  S = [R1a split lines]
-    + X · ceil(block_m / 2) · block_n · p_tile                     # m·n;  X = [R1b-bank swiglu exchange]
+    + X · block_m · block_n · p_tile                               # m·n;  X = [R1b-bank swiglu exchange] (position-addressed)
   ≤ l1_cb_budget
 ```
 
 `F` is affine in `block_k` for fixed (m, n), so S2's `block_k_max` is one division. Every term is a product of block extents and bounded symbols.
+
+`_footprint()` prices `cb_weight_tiles` at `depth_weight` (2) even under R1e, whose allocation is one slot: the solve
+over-prices an R1e walk by one B block (conservative, never an OOM; recorded by the verifier, see
+`verification_report.md`).
 
 ## Data-movement budget
 
@@ -89,6 +93,13 @@ Per regime, for the chosen split (`nb_m`, `nb_n` = blocks per core along m / n; 
 |-------|------|---------------------------|
 | R1a, 8 bands × 11, `nb = 1` (seed) | A 5.24 + B 25.07 + out 8.91 = **39.2 MB** (the minimum) | 88 cores, 50 tiles on the busiest |
 | R1f, zone 1 8 × 11 over N1 = 220 plus zone 2 2 × 11 over N2 = 52 | **44.5 MB** (A twice) | 110 cores, 40 tiles on the busiest |
+| **R1b-bank 1 × 110 (what `plan()` picks today; verifier, measured)** | **39.2 MB** (the minimum: A broadcast once, B bank-local once) | 110 cores, 16 × 3 = 48 tiles on the busiest |
+
+> **Verifier note (2026-11-27, measured on BH 11×10).** The split the op actually selects for PERF FOCUS 1 is R1b-bank on all
+> 110 cores, not the 88-core R1a the table above starts from, so R1f's occupancy argument no longer applies to this
+> shape. Device time 174.9 µs; DM-only ablation (`SKIP_COMPUTE`) 162.0 µs; operand reads stubbed
+> (`GM_ABLATE_A+GM_ABLATE_B`) 149.8 µs; modeled K-walk ~100 µs. The gap is the broadcast / handshake schedule of the
+> DRAM-minimum split (39.2 MB at ~242 GB/s effective), not bytes and not occupancy (Refinement 3).
 
 - NoC under R1a: 52 MB of A deliveries plus 175 MB of B deliveries summed over receivers.
 - Core-local: each delivery is read once from its CB, and the partials are packed once per K-block.
@@ -106,6 +117,12 @@ Per regime, for the chosen split (`nb_m`, `nb_n` = blocks per core along m / n; 
 > Implemented: the same (`R1a` / `R1b` / `R1b-bank` / `R1e`, chosen per shape by `split_cost`). The implemented split **is** the cheapest-traffic split.
 > The deferred `R1f` deliberately spends +1× A of DRAM (+5.2 MB on PERF FOCUS 1) to lift occupancy from 88 to 110 cores on compute-bound 16-tile-row shapes. It is deferred because it is a layout on top of R1a's walk, CBs and compute (built in the PERF FOCUS 1 round), and R1a's per-zone channels keep it reachable.
 > The deferred `R1g` moves the same bytes as R1a. It buys write / compute overlap, not bytes.
+>
+> **Verifier note (R1c deferral reason).** op_design.md defers R1c because "no LOOSE or FEATURE case under-fills the
+> grid (`grid_m'·grid_n' < C/2`)". That is not true on 11×10: FLUX.2 proj_out 2048×3072×128 (N = 4 tiles) runs on 44
+> cores (< 55), 56.8 µs against a 30.2 µs roofline (1.88×). R1c is an occupancy lever, not a traffic one (same DRAM
+> crossings), so the ledger's cheapest-traffic conclusion stands. The deferral now rests on the perf queue targeting
+> the two PERF FOCUS shapes first (`verification_report.md`, Recommendations).
 
 **Implementation status (g1_minimal_matmul Phase 0).** The descriptor allocates exactly the rows above (`cb_act_tiles`,
 `cb_weight_tiles`, `cb_output_tiles`; `cb_partials` iff `num_k_blocks > 1` or an epilogue pass; `cb_bias_row` iff a

@@ -93,12 +93,16 @@ SUPPORTED = {
     "weight_dtype": [ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b],
     "layout": [ttnn.TILE_LAYOUT],
     "fp32_dest_acc_en": [True],
-    "bias": ["none"],
+    # bias (identity epilogue, #3b add_bias_bcast_rows): built in every regime by the seed (the reader's row read, the
+    # R1e row tail); claimed by the verifier on golden evidence. bias + swiglu is an EXCLUSION below.
+    "bias": ["none", "bias"],
     # swiglu: the fused (gate, up) tile-pair epilogue (eltwise_chain + SwiGluMul), incl. the R1b-bank exchange.
     "activation": ["none", "swiglu"],
     # m_non_aligned: M is tiled with ceil per image, every image is tile-padded on its own, and padded A rows
-    # only feed padded output rows.
-    "alignment": ["tile_aligned", "m_non_aligned"],
+    # only feed padded output rows. k_non_aligned / n_non_aligned (host-only knob-turn, op_design.md TARGET table):
+    # ceil per segment in the K geometry / ceil(N/32); the zero tile padding of A and B makes padded K contribute 0 and
+    # padded output columns land in the output's own padding. Claimed by the verifier on golden evidence.
+    "alignment": ["tile_aligned", "m_non_aligned", "k_non_aligned", "n_non_aligned"],
     # concat_k: the reader maps each K tile to its segment (a_segments.hpp); the concat is never built.
     "a_input": ["tensor", "concat_k"],
     # folded: the leading dims fold into M (B is shared).
@@ -113,6 +117,9 @@ SUPPORTED = {
 EXCLUSIONS = [
     # Precision convention (task rule): fp32 activations need the fp32 DEST accumulator. Permanent.
     {"dtype": ttnn.float32, "fp32_dest_acc_en": False},
+    # swiglu + bias: the fused bias-then-SwiGLU epilogue (Realization #3c with BinaryFpu<Add, Row>, plus the R1b-bank
+    # exchange) is not built yet; the kernels static_assert it. Refinement 1 removes this entry.
+    {"bias": "bias", "activation": "swiglu"},
 ]
 
 

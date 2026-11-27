@@ -1,0 +1,170 @@
+# Operation Requirements: g1_minimal_matmul
+
+## Definition
+- **Formula**: `out = act(A @ B + bias)`. Every leading dim of A folds into M; each leading slice is tile-padded on
+  its own. `A` may be `[prefix, suffix]`, read as one A along K with a padded-K seam (`B[-2] == pad32(K_p) + pad32(K_s)`).
+  act ∈ identity | silu `y·σ(y)` | exact (erf) gelu | swiglu: `out[..., 32j+c] = silu(Y[..., 64j+c]) · Y[..., 64j+32+c]`.
+  The bias is added first, then the activation; with swiglu it goes into both tiles of each (gate, up) pair.
+- **PyTorch Reference**:
+  ```python
+  def ref(a, b, bias=None, act="none"):   # a: (..., M, K) or [prefix, suffix]; b: (..., K, N), leading dims 1
+      if isinstance(a, (list, tuple)):
+          pad = lambda t: torch.nn.functional.pad(t, (0, -(-t.shape[-1] // 32) * 32 - t.shape[-1]))
+          a = torch.cat([pad(a[0]), pad(a[1])], dim=-1)
+      y = a.float() @ b.reshape(b.shape[-2:]).float()
+      if bias is not None:
+          y = y + bias.reshape(-1).float()
+      if act == "silu":   return torch.nn.functional.silu(y)
+      if act == "gelu":   return torch.nn.functional.gelu(y)            # exact (erf)
+      if act == "swiglu":
+          g = y.reshape(*y.shape[:-1], y.shape[-1] // 64, 2, 32)
+          return (torch.nn.functional.silu(g[..., 0, :]) * g[..., 1, :]).reshape(*y.shape[:-1], -1)
+      return y
+  ```
+- **Import Path**: `from ttnn.operations.g1_minimal_matmul import g1_minimal_matmul`
+- **Function Signature**:
+  `g1_minimal_matmul(input_tensor, weight_tensor, bias_tensor=None, *, fused_activation=None, config=None,
+  memory_config=None, dtype=None, compute_kernel_config: ttnn.ComputeConfigDescriptor = None, fuse_swiglu=False)
+  -> ttnn.Tensor` (stock `ttnn.experimental.minimal_matmul`'s signature; `config` is never read).
+
+## Phases
+
+> **Non-regression rule**: Every refinement must pass all tests from prior phases.
+> **Drift signal**: XPASS-strict failures mean the implementer added support but forgot to update SUPPORTED. The implementer fixes by updating SUPPORTED.
+> **Checkbox protocol**: Implementer marks `[x]` when the refinement is complete and all tests pass, `[~]` when real work landed but at least one named axis value is deferred (treated as completed by the queue, surfaced as partial), `[ ]` only when nothing usable was produced.
+> **Refinement ID + follow-up naming (mandatory — the runner parses this)**: Primary refinements are `Refinement N` (e.g. `Refinement 1`, `Refinement 2`). When you ship `[~]` partial and file the sharper follow-up the partial-tick protocol requires, name it by appending a lowercase letter to the parent's number: `Refinement 1b`, `Refinement 1c`, … (never `Refinement 1.5`, `Refinement 1 (follow-up)`, or a fresh number). Order follow-ups immediately after their parent so the queue runs them before later refinements — a partial's remaining-blocker follow-up must be picked next, not leapfrogged. The runner's parser matches exactly `Refinement \d+[a-z]?`; any other shape is invisible to the queue and silently skipped.
+
+### [x] Phase 0 — Core Implementation
+
+- **SUPPORTED dtype**: [bfloat16]
+- **SUPPORTED weight_dtype**: [bfloat16, bfloat8_b, bfloat4_b]
+- **SUPPORTED layout**: [TILE]
+- **SUPPORTED fp32_dest_acc_en**: [True]
+- **SUPPORTED bias**: ["none", "bias"] (verifier claimed `"bias"` on golden evidence; `{bias, swiglu}` is an EXCLUSION)
+- **SUPPORTED activation**: ["none", "swiglu"]
+- **SUPPORTED shape-derived axes**: alignment ∈ {tile_aligned, m_non_aligned, k_non_aligned, n_non_aligned}
+  (the verifier claimed k / n on golden evidence); a_input ∈ {tensor, concat_k}; a_batch ∈ {single, folded}
+- **EXCLUSIONS**: `{dtype: float32, fp32_dest_acc_en: False}` (permanent, precision convention);
+  `{bias: "bias", activation: "swiglu"}` (Refinement 1 removes it)
+- **Cores**: full grid; the regime (R1 / R1a fixed or split lines / R1b / R1b-bank / R1e) and its split come from
+  `choose_split()` over `device.compute_with_storage_grid_size()`
+- **Compute config**: caller's `ComputeConfigDescriptor` honoured (fidelity, approx, dst_full_sync); default HiFi2 /
+  fp32 DEST / approx off via `default_compute_kernel_config()`
+- **Golden baseline**: 224 supported_pass, 0 supported_fail, 0 xpass_drift, 0 xfail_wrong_mode, 2234 xfail_expected,
+  64 invalid_skipped (per `verifier_report_summary.json`). Every LOOSE_CASE (36 / 36) passes.
+
+### [ ] Refinement 1 — Fused epilogue completeness: silu, gelu, and bias with every activation
+
+**Goal**: add `"silu"` and `"gelu"` (exact erf GELU, param 0 / False) to `SUPPORTED["activation"]` and delete the
+`{"bias": "bias", "activation": "swiglu"}` EXCLUSION, so that every `bias × activation` cell runs as **one** fused
+epilogue pass that packs the output tile (op_design.md, Block Operation Realization #3a / #3b / #3c). This means:
+- the helper walk with `matmul_block<…, Activation = SiluActivation | GeluActivation<0>>`;
+- `add_bias_bcast_rows<RowBroadcast, TileRowMajor, NoPostBias, Activation>`;
+- the swiglu chain with `BinaryFpu<Add, …, BroadcastDim::Row>` for the gate and up bias halves, ahead of `SwiGluMul`;
+- a kernel-local exact unary element (`silu_tile`, `gelu_tile<false>`) on the raw-K-walk drain.
+
+Every built regime has to carry it: R1 (with residency), R1a fixed / prefetch / split lines (head ramp), R1b,
+R1b-bank including its swiglu partner exchange (bias + swiglu on the `cb_xchg` path), and R1e (bias row riding B's
+tail). The `ACTIVATIONS` codes 1 / 2 the descriptor already reserves are the CT encoding; the `static_assert`s in the
+compute and reader kernels that refuse silu / gelu / swiglu + bias go away.
+
+**Verifier notes**:
+- Unlock class: a phase addition, with no blocking change (op_design.md "TARGET axis values as regimes"). The block knobs, CBs and split are unchanged. Only `use_partials` (already true under any epilogue) and the epilogue body change.
+- Hardest generality item, so it goes first. Refinement 2 widens dtypes over the epilogue code this refinement writes; doing them in the other order would mean re-touching every epilogue path.
+- No inventory skill covers fused epilogues; the realization table in op_design.md is the spec.
+- Mechanism cap (op_design.md): the chain's `Gelu<>` calls the **fast** `gelu_tile()`. Use `GeluActivation<0>` or a `gelu_tile<false>` element, or GELU fails the golden PCC silently.
+- Keep the raw K-walk (`kw::matmul_accumulate_interm`) and `SwiGluMul` on every path where they run today. They are measured perf (op_design.md Raw-API entries); do not fall back to the helper walk to make room for the activation.
+- **L1 ledger fold-in.** `cb_xchg` is allocated at a whole block (position-addressed) while its live set is the partner's half block under `BANK_LOCAL_SWIGLU_XCHG_SPLIT` (l1_ledger.md). This refinement reworks that exchange for bias anyway. Shrink the CB to the live rows (row-offset the writer's send address and the chain's Strided base), or record why not in the ledger.
+- Perf guard: the identity and swiglu LOOSE_CASES (no bias, no unary) must not regress, since their CT path is unchanged. The VAE bias cases (LOOSE 34 / 35) are the bias representatives.
+
+**Done when**: every golden `test_op` cell with `activation ∈ {silu, gelu}` or `bias = "bias", activation = "swiglu"` whose other axes are SUPPORTED passes. The translated `test_linear_swiglu[*-bias-*]` pass. `verify_supported` shows 0 loud categories. No device-ns regression on the identity / swiglu guard set (one LOOSE case per regime: R1a 4096×1536×5120, R1b-bank 512×5120×8704, swiglu FLUX FF1 256×6144×18432, segments 2048×12288×6144, R1e 16384×512×256 bias).
+
+### [ ] Refinement 2 — Numerical configurability: A dtypes, fp32 weights, 16-bit DEST
+
+**Goal**: add `ttnn.bfloat8_b`, `ttnn.bfloat4_b` and `ttnn.float32` to `SUPPORTED["dtype"]`, `ttnn.float32` to
+`SUPPORTED["weight_dtype"]`, and `False` to `SUPPORTED["fp32_dest_acc_en"]`, across every epilogue Refinement 1 built.
+Concretely: `cb_act_tiles` (and the A staging / stream paths) take A's format; the L1 solve prices fp32's 4 KB tiles;
+`cb_partials` / `cb_xchg` switch to Float16_b under 16-bit DEST, with `dest_limit = 8` and
+`block_k ≤ DEST16_BLOCK_K_MAX` (the host knobs already exist). The `SwiGluMul` grade and the default output dtype
+follow A. Cells that fail out of the box with a structural cause go to `EXCLUSIONS`, never to their own refinement.
+The permanent `{float32, fp32_dest_acc_en=False}` EXCLUSION stays.
+
+**Implementation skill**: /numeric-formats-metal
+
+**Verifier notes**:
+- Every value here is a knob-turn (op_design.md TARGET table): CB formats and tile bytes come from the tensors, and the DEST width sets `dest_limit` / `block_k_cap`. No new topology.
+- It comes after Refinement 1 so that each new dtype is wired once through the finished epilogue set.
+- 16-bit DEST changes the solve. `block_k ≤ 8` means more K-blocks, and the R1a / R1b multicast gates (`MCAST_MIN_KBLOCK_BYTES`, `ACT_STREAM_MIN_KBLOCK_BYTES`) can flip regimes. fp32 A or B doubles the operand rings. The new paths must still fill the grid and keep both dataflow halves batched (performance conformance), so check `plan()` for a 16-bit-DEST and an fp32-A shape against their fp32-DEST / bf16 twins.
+- Raw K-walk carve-out: `kwalk_expressible` sends `sb_h > sb_w > 1` under 16-bit DEST to the helper walk. That fallback is legitimate, but it must not leave cells unrunnable.
+- **L1 ledger fold-in.** `_footprint()` prices `cb_weight_tiles` at `depth_weight` (2) even under R1e, where one slot is allocated. With fp32 B that over-price doubles. Price R1e's one-slot B in the solve while touching the tile-byte pricing.
+- Targets beyond the cartesian: FEATURE `out_bfp8` (swiglu, 16-bit DEST, bfp8 output); translated `test_linear_dtypes`, `test_linear_dtype_compute_config`, `test_linear_swiglu_bf16_dest`.
+
+**Done when**: every golden cell whose new axis values are now SUPPORTED passes, or sits in `EXCLUSIONS` with a stated structural reason. `OOM` and `numerical-precision` failures are never excluded; they stay failing and get a follow-up `Refinement 2b`. FEATURE `out_bfp8` passes, and `verify_supported` shows 0 loud categories. Phase 0 cells don't regress: no device-ns regression on the guard set named in Refinement 1.
+
+### [ ] Refinement 3 — Speed up PERF FOCUS 1: Qwen3.8 prefill MLP gate_up at 512 tokens
+
+**Type**: perf
+
+**Goal**: `feature_spec.LOOSE_CASES[0]` is flagged `attention: PERF FOCUS`: `(1, 512, 5120) @ (5120, 8704)`, bf16 A,
+**bfp4 B**, **LoFi**, **fp32 DEST**, no bias, no activation, `memory_config=DRAM`, `dtype=bf16`. Its roofline is
+107.2 µs (compute) and stock runs 214.4 µs. Phase 0 measures **174.9 µs** (1.63× roofline). Optimize this exact
+config toward the roofline, using the relevant patterns in `ttnn/ttnn/operations/examples/master.md`. No SUPPORTED
+change.
+
+Measured profile (BH 11×10, verifier):
+- `plan()` picks **R1b-bank on all 110 cores** (1 × 110 N split, 16 × 3 tiles per core, 1 × 3 subblocks, K-blocks of 8 → 20 broadcast rounds, ring depth 4).
+- DM-only (`SKIP_COMPUTE`): 162.0 µs.
+- Operand reads stubbed (`GM_ABLATE_A+GM_ABLATE_B`): 149.8 µs.
+- Modeled K-walk: ~100 µs.
+
+The time therefore goes to the data-movement / synchronization schedule of a split that already moves the DRAM minimum
+(39.2 MB at ~242 GB/s effective), not to occupancy and not to bytes. In master.md, the data-movement entries
+(bytes in flight / `trid_double_issue`, `shared_input_reuse` / broadcast round cost, `bank_stagger`) and
+`compute_block_size` apply. The cheap knob-turns:
+- a coarser `block_k` (fewer broadcast rounds; whole tiles only, coarser amortizes);
+- the `ACT_STREAM_INJECTORS` / `ACT_STREAM_DEPTH` / `ACT_STREAM_AHEAD` co-tune.
+
+The op_design.md R1f two-zone scheme is the scheme-change candidate. Its premise (lift R1a from 88 to 110 cores) is
+stale for this shape, so R1f has to beat R1b-bank on device-ns, not R1a on paper. The perf probe
+`test_g1_minimal_matmul_loose_perf.py` (`G1MM_LOOSE_ONLY=0`, `G1_MINIMAL_MATMUL_KNOBS=<ablation>`) reproduces these
+numbers under `--profile`.
+
+**Verifier notes**: the anchor holds. This case's full contract (bf16 A, bfp4 B, LoFi, fp32 DEST, DRAM, identity) is
+SUPPORTED at Phase 0, so Refinements 1 and 2 are not prerequisites; the perf slot follows the 2:1 cadence. A lever
+that changes the R1b-bank schedule also moves the other M = 512 Qwen projections (LOOSE 2–5, 1.46–1.82× roofline),
+so check them as most-impacted siblings.
+
+**Done when**: measured device-ns improves on LOOSE_CASES[0] toward the 107.2 µs roofline, and the golden suite stays
+green. No regression across the config-spanning guard set: one representative per distinct kernel path × placement.
+That means R1 residency, R1a fixed, R1a split lines, R1b, R1b-bank (± swiglu exchange), R1e, concat segments, and an
+L1-placed A.
+
+### [ ] Refinement 4 — Speed up PERF FOCUS 2: Qwen3.8 prefill o_proj / GDN out_proj at 4096 tokens
+
+**Type**: perf
+
+**Goal**: `feature_spec.LOOSE_CASES[1]` is flagged `attention: PERF FOCUS (2nd)`: `(1, 4096, 1536) @ (1536, 5120)`,
+bf16 A, **bfp4 B**, **LoFi**, **fp32 DEST**, no bias, no activation, `memory_config=DRAM`, `dtype=bf16`. Its
+roofline is 151.3 µs (DRAM-bound: a 42 MB bf16 output) and stock runs 298.8 µs. Phase 0 measures **226.6 µs**
+(1.50× roofline). Optimize this exact config, using the relevant patterns in
+`ttnn/ttnn/operations/examples/master.md`. No SUPPORTED change.
+
+Measured profile (verifier):
+- `plan()` picks **R1a fixed, rect 10 × 11** (13 × 15 tiles per core, `block_k` 8 → 6 K-blocks, 1 × 3 subblocks).
+- Operand reads stubbed: 222.1 µs, so the reads do not bind.
+- DM-only: 182.4 µs.
+
+The output stream trails the short K-walk instead of overlapping it, which is the "Overlap (output tail)" perf lamp
+in op_design.md. The scheme-change candidate is op_design.md's deferred **R1g** (`interleaved_b_resident_stream_out`).
+That is R1a with the B slab delivered once down the column line and held resident (`WaitAndRetainOnLastBlock`),
+walking M-blocks so that block i's rows are written while block i+1 multiplies. It needs no new CB and is
+predicate-guarded, with R1a as the fallback. The knob-turns to measure alongside it are `OUT_WRITE_BATCH_ROW_GROUPS`
+and `DEPTH_OUT` (the writer's batch) and `BLOCK_K_FLOOR`.
+
+**Verifier notes**:
+- Generality candidates run out after Refinement 2, so the queue continues with perf slots only.
+- R1g is a new walk topology (a scheme-change), which is why it is a whole phase on its own. It shares nothing with Refinement 3's lever.
+- The same shape at M = 1024 / 2048 (LOOSE 7, 12: 1.94× / 1.69× roofline) is the most-impacted sibling; check that it moves too.
+
+**Done when**: measured device-ns improves on LOOSE_CASES[1] toward the 151.3 µs roofline, and the golden suite stays
+green. No regression across the config-spanning guard set named in Refinement 3.
