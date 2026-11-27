@@ -1042,6 +1042,22 @@ def soak(model, label):
         f"{eng.summary()}; passes of the stack {model.passes} ({1e3 * model.prefill_s / max(1, model.passes):.0f} ms each, the "
         f"restore {1e3 * model.restore_s / max(1, model.passes):.2f} ms)"
     )
+    final = sched.stats()
+    logger.info(
+        f"HY4_BE {label} soak: decode passes by <conversations>x<rows in use> [passes, seconds, tokens]: "
+        f"{final['passes_by_users_rows']}; the engine's decode {1e3 * final['engine_s']['decode'] / max(1, final['decode_passes']):.2f} ms a pass"
+    )
+    if eng.clock is not None:  # (HY4_PASS_CLOCK=1: the host calls of a decode pass, serve/pass_clock.py)
+        from models.experimental.hy4_preview.fused.serve import pass_clock
+
+        parts = pass_clock.split({}, eng.clock.snapshot(), final["decode_passes"])
+        logger.info(
+            f"HY4_BE {label} soak pass clock, over {final['decode_passes']} decode passes: "
+            + "; ".join(
+                f"{k}: {v['ms_a_pass']:.3f} ms a pass ({v['calls_a_pass']:.2f} calls of {v['ms_a_call']:.3f} ms)"
+                for k, v in sorted(parts.items(), key=lambda kv: -kv[1]["ms_a_pass"])
+            )
+        )
     assert sched.fatal is None, sched.fatal
     assert not bad and sched.stats()["prefill_passes"] >= passes, (bad[:4], sched.stats()["prefill_passes"])
     sched.store.check()

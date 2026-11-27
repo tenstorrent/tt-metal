@@ -103,6 +103,9 @@ class ServeConfig:
     # needs no knowledge of the length; "equal": equal blocks first. Dealt where the binding changes (dealing again
     # every 8 or 32 passes gave nothing in the simulator). The real client at 8 users, 16 rows, blocks up to 4:
     # short 43.1 / 44.5 per user avg / p50, young 39.9 / 40.6, equal 31.5 / 28.6 (RESULTS.md 12.4).
+    # "rate" (policy.deal_rows_rate): a conversation takes a further row only while the row's expected tokens per
+    # millisecond it adds to the pass beat the tokens per millisecond the conversation's block has without it (with a
+    # pass that costs the same whatever its rows: every row that has a draft).
     block_rule: str = "short"
     block_young: int = 128
     draft_pass_s: float = 0.0024
@@ -128,12 +131,25 @@ class ServeConfig:
     # (the host's work between two passes overlaps the device's, as with a queued launch); 0: it starts when called.
     absorb_loop_s: float = 0.0
 
+    # A pass that follows its rows in use (the form the decode pass is being given): pass_host_s + pass_a_s +
+    # pass_b_s x rows in use. pass_a_s = 0: off (decode_pass_s / pass_rows as above). pass_host_s: what the loop
+    # adds to the device's pass (the host's writes before it and reads behind it).
+    pass_a_s: float = 0.0
+    pass_b_s: float = 0.0
+    pass_host_s: float = 0.0
+    # A shorter prefill pass for a small delta: a request whose NEW prompt tokens (to the token, not to the grid) are
+    # at most prefill_short_tokens is prefilled from its exact position in ONE pass of prefill_short_s (0 tokens:
+    # off). The simulator's form of a prefill pass sized to its delta.
+    prefill_short_tokens: int = 0
+    prefill_short_s: float = 0.0
+
     # ---- the scheduler -------------------------------------------------------------------------------------------
     policy: str = "prefill_first"  # prefill_first | decode_first | ratio | fill_rows
     policy_k: int = 12  # ratio / fill_rows: decode passes between two prefill passes while rows are active
     max_wait_s: float = 2.0  # decode_first: a request waits at most this long for its prefill to start
     prefill_cap: int = 8  # at most this many prefill passes in a row while anything can decode (0: no cap)
-    queue: str = "fifo"  # order of the prefill queue: fifo | srpt (fewest remaining passes first)
+    queue: str = "fifo"  # order of the prefill queue: fifo | srpt (fewest remaining passes first) | sjf (the least
+    #                      work left to the last token: passes and answer; policy.pick_prefill)
     row_quantum: int = 0  # passes between two rounds of row hand-overs (0: a row is kept to the end)
     first_burst: int = 0  # > 0: a request gets this many tokens as soon as it is prefilled, then rows go to the
     #                       OLDEST requests until they end (no round robin); hand-overs every row_quantum passes
@@ -158,6 +174,8 @@ class ServeConfig:
 
     def decode_cost(self, live_rows: int) -> float:
         """Seconds of a decode pass with ``live_rows`` rows in use (drafts not included)."""
+        if self.pass_a_s > 0:
+            return self.pass_host_s + self.pass_a_s + self.pass_b_s * live_rows
         if not self.pass_rows:
             return self.decode_pass_s
         program = 16 if self.rows > 8 else 8
