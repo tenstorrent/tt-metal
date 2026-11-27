@@ -100,4 +100,7 @@ j=$(sbatch --parsable -p $PART -w $pick -N 1 --exclusive --time=$MIN -J smarton-
 case $j in ''|*[!0-9]*) echo "[fh-submit] sbatch failed: $j"; exit 2;; esac
 fh_alloc "submit job=$j node=$pick part=$PART mode=$MODE min=$MIN name=$NAME trees=$TREES purpose=${PURPOSE// /_}"
 flock -u 8
+# the driver (chain_job) reads the job's state from sacct right after this line: wait until sacct knows the job
+# (run smoke6s-1127T083132: sacct had no record 1 s after sbatch, and the driver took job 240036 for lost)
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ -z "$(fh_slurm sacct -n -X -P -j $j -o State)" ] || break; sleep 3; done
 echo "job=$j node=$pick"
