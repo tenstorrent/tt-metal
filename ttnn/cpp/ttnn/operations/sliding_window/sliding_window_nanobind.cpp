@@ -7,6 +7,7 @@
 #include "ttnn-nanobind/decorators.hpp"
 #include "sliding_window.hpp"
 #include "op_slicing/op_slicing.hpp"
+#include <tt_stl/assert.hpp>
 #include <tt_stl/reflection.hpp>
 
 using namespace tt::tt_metal;
@@ -38,6 +39,19 @@ void bind_sliding_window(nb::module_& mod) {
     py_op_slice_config.def(
         nb::init<Op2DSliceConfig::SliceType, uint32_t>(), nb::kw_only(), nb::arg("slice_type"), nb::arg("num_slices"));
     py_op_slice_config.def(nb::init<Op2DSliceConfig::SliceType>(), nb::kw_only(), nb::arg("slice_type"));
+    py_op_slice_config.def(
+        "__init__",
+        [](Op2DSliceConfig* self, uint32_t slice_height, uint32_t slice_width) {
+            TT_FATAL(
+                slice_height > 0 && slice_width > 0,
+                "Fixed 2D slices need a slice_height and slice_width above 0, got {} and {}",
+                slice_height,
+                slice_width);
+            new (self) Op2DSliceConfig{.slice_height = slice_height, .slice_width = slice_width};
+        },
+        nb::kw_only(),
+        nb::arg("slice_height"),
+        nb::arg("slice_width"));
     py_op_slice_config.def("__repr__", [](const Op2DSliceConfig& config) { return fmt::format("{}", config); });
     py_op_slice_config.def_rw(
         "slice_type",
@@ -56,6 +70,18 @@ void bind_sliding_window(nb::module_& mod) {
         | The corresponding input tensor needed to calculate that output is determined and sliced.
         | If the size of the slice dimension is not divisible by num_slices, then the last slice will be smaller than the rest.
         )doc");
+    py_op_slice_config.def_rw(
+        "slice_height",
+        &Op2DSliceConfig::slice_height,
+        R"doc(
+        | Setting slice_width selects fixed 2D slices. The output is cut into slices of slice_height x slice_width
+        | pixels, with the last slice along each axis shifted back to end at the edge, so every slice has the same
+        | shape and the per-slice programs are the same at every input size. slice_type and num_slices are then
+        | ignored. Fixed slices need a row-major interleaved DRAM input and a tiled output, and slice_width must be a
+        | whole number of tiles. conv2d supports them.
+        )doc");
+    py_op_slice_config.def_rw(
+        "slice_width", &Op2DSliceConfig::slice_width, "The width of fixed 2D slices, see slice_height.");
     nb::enum_<Op2DSliceConfig::SliceType>(py_op_slice_config, "SliceTypeEnum")
         .value("L1Full", Op2DSliceConfig::SliceType::L1_FULL)
         .value("DRAMSliceHeight", Op2DSliceConfig::SliceType::DRAM_HEIGHT)
