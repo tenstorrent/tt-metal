@@ -31,10 +31,13 @@
 # priority option (we never preempt); device job <= 30 min (default 10), build job <= 45 min, never 20.
 set -o pipefail
 ROOT=/home/smarton/fasth3/tt-metal; X=$ROOT/tt-project/exabox; H=${FH_HOST:-exabox-login}; F=/data/smarton/fasth3
-SSH="ssh -o BatchMode=yes -o ConnectTimeout=15 $H"
+# One place for the ssh options (coordinator, 06:15 PST 11-27: the tunnel behind the alias accepted TCP but sent no
+# banner): ConnectTimeout ends a call that gets no banner, ServerAlive ends one whose session went silent (45 s).
+SSHO="-o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3"
+SSH="ssh $SSHO $H"
 say() { echo "[exabox] $*" >&2; }
 die() { say "$*"; exit 5; }
-up() { $SSH true 2>/dev/null || { say "alias $H is down (the user's Mac sleeps?): retry_when: ssh -o ConnectTimeout=10 $H true || exit 1"; exit 255; }; }
+up() { timeout 30 $SSH true 2>/dev/null || { say "alias $H is down (the user's Mac sleeps?): retry_when: ssh -o ConnectTimeout=10 $H true || exit 1"; exit 255; }; }
 run_ok() { case $1 in ''|*[!A-Za-z0-9._-]*) die "bad run name '$1'";; esac; }
 jobs_md() {
   local tmp; tmp=$(mktemp)
@@ -66,7 +69,7 @@ case ${1:-} in
   jobs) up; jobs_md; cat $X/JOBS.md; exit 0;;
   fetch)
     run_ok "$2"; up; D=${3:-/home/smarton/fasth3/data/exabox/$2}; mkdir -p "$D"
-    rsync -a --max-size=300m --exclude '*.bundle' --exclude home --exclude tmp -e "ssh -o BatchMode=yes -o ConnectTimeout=15" $H:$F/runs/$2/ "$D"/ || { say "fetch failed"; exit 1; }
+    rsync -a --max-size=300m --exclude '*.bundle' --exclude home --exclude tmp -e "ssh $SSHO" $H:$F/runs/$2/ "$D"/ || { say "fetch failed"; exit 1; }
     jobs_md; echo "$D"; exit 0;;
   resume)
     run_ok "$2"; up; $SSH "cd $F/runs/$2 && { setsid nohup bash $F/bin/fh-run.sh $F/runs/$2 > driver.log 2>&1 < /dev/null & } ; sleep 2; cat driver.log" ; exit 0;;
@@ -77,7 +80,7 @@ case ${1:-} in
     jobs_md; exit 0;;
   move)
     shift; for a in "$@"; do case $a in --dry|--by|[A-Za-z0-9#]*) ;; *) die "bad argument '$a'";; esac; case $a in *[!A-Za-z0-9#-]*) die "bad argument '$a'";; esac; done
-    up; rsync -a -e "ssh -o BatchMode=yes -o ConnectTimeout=15" $X/remote/fh-move.sh $X/remote/fh-lib.sh $H:$F/bin/ || die "toolkit sync failed"
+    up; rsync -a -e "ssh $SSHO" $X/remote/fh-move.sh $X/remote/fh-lib.sh $H:$F/bin/ || die "toolkit sync failed"
     $SSH "bash $F/bin/fh-move.sh $*"; jobs_md > /dev/null; exit 0;;
   ''|-h|--help) sed -n 2,33p "$0"; exit 0;;
 esac
@@ -107,7 +110,7 @@ LT=${TTP_TASK:+t${TTP_TASK#t}}; LT=${LT:-fasth3}
 RUN=$NAME-$(date -u +%m%dT%H%M%S); R=$F/runs/$RUN
 up
 TMP=$(mktemp -d); trap 'rm -rf $TMP' EXIT
-rsync -a -e "ssh -o BatchMode=yes -o ConnectTimeout=15" $X/remote/ $ROOT/tt-project/harness/templates/chain/chainlib.sh $H:$F/bin/ || die "toolkit sync failed"
+rsync -a -e "ssh $SSHO" $X/remote/ $ROOT/tt-project/harness/templates/chain/chainlib.sh $H:$F/bin/ || die "toolkit sync failed"
 $SSH "mkdir -p $R $F/trees $F/runs" || die "cannot create $R"
 
 sync_tree() {  # <local worktree> <remote tree name>: bundle (only what the remote lacks) + patch, then fh-sync.sh
@@ -127,7 +130,7 @@ sync_tree() {  # <local worktree> <remote tree name>: bundle (only what the remo
     say "$name: uncommitted files go as a patch: $(GIT_INDEX_FILE=$idx git -C "$w" diff --cached --name-only HEAD | head -8 | tr '\n' ' ')"
     patch=$R/$name.patch
   else rm -f $TMP/$name.patch; fi
-  for f in $TMP/$name.bundle $TMP/$name.patch; do [ ! -f $f ] || rsync -a -e "ssh -o BatchMode=yes -o ConnectTimeout=15" $f $H:$R/ || die "$name: transfer failed"; done
+  for f in $TMP/$name.bundle $TMP/$name.patch; do [ ! -f $f ] || rsync -a -e "ssh $SSHO" $f $H:$R/ || die "$name: transfer failed"; done
   $SSH "bash $F/bin/fh-sync.sh $name $sha $bundle $patch" || die "$name: sync on exabox failed"
 }
 sync_tree "$W" $T1; [ -z "$W2" ] || sync_tree "$W2" $T2
@@ -136,7 +139,7 @@ sync_tree "$W" $T1; [ -z "$W2" ] || sync_tree "$W2" $T2
 [ $BUILD_ONLY = 1 ] || cp "$JOB" $TMP/job.sh
 for f in "${WITH[@]}"; do cp "$f" $TMP/; done
 rm -f $TMP/*.bundle $TMP/*.patch $TMP/*.index
-rsync -a -e "ssh -o BatchMode=yes -o ConnectTimeout=15" $TMP/ $H:$R/ || die "run folder transfer failed"
+rsync -a -e "ssh $SSHO" $TMP/ $H:$R/ || die "run folder transfer failed"
 if [ $BUILD_ONLY != 1 ]; then
   # the lint is told the job's real limit. Its own cap is 600 s unless LINT_CAP says more (at most 1800), and
   # device-lint.sh does not carry LINT_CAP over its ssh: for a job over 10 min the same lint is called the same way with it

@@ -326,6 +326,17 @@ converted caches into that node's page cache, which helps the next device job on
   <jobid>...` (`scontrol update JobId=<id> ReqNodeList=<node>`; only to a cleared node of ours with fewer of our
   jobs than are ahead of it; each move is logged in `alloc.log` and shown in JOBS.md). Leave a job where it is
   when its numbers are compared with an earlier job on that node.
+  **A move never sends a job to a node its own job script would refuse:** job 240877 (task 767) was moved to
+  bh-glx-120-a06u08 at 05:27 PST 11-27, started at once and ended rc=5 after 8 s, because its job script stops
+  when `/` is over 88% and that node's `/` is at 91% (tree, run folder, weights and kernel cache are on `/data`,
+  the same on every node: nothing was missing). `fh_root_unfit` (`remote/fh-lib.sh`) now keeps such a job off
+  such a node in `move` and in `auto`; each job records the node's `root_pct=` in `nodes/<node>.txt`.
+- **No `df` or `du` check of `/` in your job script:** the wrapper checks disk (`/data` in `fh-job.sbatch`). A
+  script that carries `df --output=pcent / ... -le NN ... exit` runs only on nodes at or under NN%.
+- **`exabox-login` does not answer** (the tunnel is kept by the user's Mac; down from about 06:00 PST 11-27):
+  the wrapper ends with rc 255 in under a minute (ssh options in one place, `SSHO` in `submit.sh`). Wait with
+  `retry_when: timeout 15 ssh -o BatchMode=yes -o ConnectTimeout=8 exabox-login true || exit 1`; jobs already
+  queued keep running and end by themselves.
 - **Pre-check and stage a new node:** `tt-project/t800/stage.sh` (pre-check `jobs/node-check.sh`, cold-start
   `jobs/warm-node.sh`, then one batched job); only task #800 or its follow-up runs it.
 
@@ -354,7 +365,7 @@ not. All 16 nodes are Blackhole galaxies (32 chips). "CI health" is the cluster'
 | bh-glx-120-a07u08 | idle | 32 chips on the bus, 32 bound; tests and triage PASS | 317 G | none | candidate 1 |
 | bh-glx-120-a06u02 | idle | 32/32; tests and triage PASS | 214 G | 0/32 chips since 11-12 (repaired since: 32/32 now) | **no: held for others** (lent to another person for reboot tests; project Quad's note, 11-26) |
 | bh-glx-120-a07u02 | idle | 32/32; tests PASS; triage WARN (PCIe bridge AER) | 321 G | under 32/32 chips, 52 refusals | candidate 2 |
-| bh-glx-120-a06u08 | idle | 32/32; tests and triage PASS | 239 G | 2 passes, 58 hangs | **node 3: in use since 05:27 PST 11-27** (`nodes/bh-glx-120-a06u08.ok`). Pre-check job 240835 (5648 MiB of hugepages free), cold-start jobs 240838 (cut on purpose, exit 75) and 240873 (its 30 min repeat: 108 G read in 214 s), stage job 240881 under a 15 min limit: rc 0 after 364 s, 2 cells 10.573 s / 1150 ms and 10.548 s / 1151 ms per step, md5 = reference, node idle afterwards |
+| bh-glx-120-a06u08 | idle | 32/32; tests and triage PASS | 239 G | 2 passes, 58 hangs | **node 3: in use since 05:27 PST 11-27** (`nodes/bh-glx-120-a06u08.ok`). Pre-check job 240835 (5648 MiB of hugepages free), cold-start jobs 240838 (cut on purpose, exit 75) and 240873 (its 30 min repeat: 108 G read in 214 s), stage job 240881 under a 15 min limit: rc 0 after 364 s, 2 cells 10.573 s / 1150 ms and 10.548 s / 1151 ms per step, md5 = reference, node idle afterwards. Its `/` is at 91% (84 G free): a job script with its own root-disk limit under that does not run here |
 | bh-glx-120-a09u02 | idle | 32/32; tests PASS; triage WARN (PCIe bridge AER) | 103 G | tray 4 lost | **out: no free hugepages** (HugePages_Free 0 of 1412 at 04:59 PST 11-27; stage job 240694 ended exit 124 in the weight load, 240766 was cancelled; cold-start job 240759 rc 0 in 210 s). Ledger #6409. Back only after a pre-check passes; we change nothing on the node |
 | bh-glx-120-a09u08 | idle | 32/32; tests PASS; triage WARN | 8.6 G | about 6 G free memory | **out: no memory** (pre-check job 240834, 05:13 PST 11-27: 4 G of 566 G available with the node idle, HugePages_Free 0 of 1412; the job ended exit 32 before any device use). Back only after a pre-check passes; we change nothing on the node |
 | bh-glx-120-a08u02 | drained by the cluster when our build job 239740 was about to start, 22:19 PST (`Reason=prolog:hc:239740:smi_snapshot`): the health check every job's prolog runs could not read all chips, because tray 4 (8 of the 32 chips) has had no power since 05:22 PST 11-26 (data centre ticket DIIM-909) | failed at 07:02 PST (no device answer on one PCIe id) | - | tray 4 powered off since 05:22 PST 11-26 (DIIM-909) | **keep off** |

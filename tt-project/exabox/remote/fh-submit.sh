@@ -49,6 +49,7 @@ usable() {  # prints the reason a node cannot take our job; empty = usable (idle
   part=$(fh_part $n $PART)
   for k in $FH_KEEP_OFF; do [ "${k%%:*}" != "$n" ] || { echo "on the keep-off list (${k#*:}, until the data centre repairs it)"; return; }; done
   for k in $FH_HELD; do [ "${k%%:*}" != "$n" ] || { k=${k#*:}; echo "held for others (${k//_/ })"; return; }; done
+  k=$(fh_root_unfit "$DIR/job.sh" $n); [ -z "$k" ] || { echo "$k"; return; }
   case " $FH_STAGED " in *" $n "*)  # a node beyond the first two: the pre-check, then the stage job, then everyone
     [ -e $F/nodes/$n.ok ] || case $NAME in
       stage-check*) ;;  # jobs/node-check.sh: seconds, no device use

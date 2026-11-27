@@ -137,6 +137,20 @@ State at 06:10 PST 2026-11-27 (exabox clocks and this host's `date` are UTC = PS
   `finish3.sh` got the file listing and `alloc.log` lines (`final.txt`) but no squeue or sinfo, and
   `submit.sh jobs` (JOBS.md) could not run: the next submit of any task rewrites it with the move line.
 
+## Results since 06:10 PST (run 3092, tunnel down)
+
+- **Job 240877 (task 767) died rc=5 after 8 s on bh-glx-120-a06u08** right after my move (JOBS.md, coordinator
+  06:15 PST). Cause from local records: `tt-project/t767/exa767.sh` line 28 stops when `/` is over 88%, and the
+  node's `/` was at 91% in pre-check job 240835 (`stage-check-a06u08-1127T131404/node-bh-glx-120-a06u08.txt`).
+  Tree, run folder, weights and kernel cache are on `/data`, the same on every node: nothing was missing. The
+  job's own log line is not read yet (tunnel). Task 767 told by `ttp note` at 06:25 PST.
+- **Fix, stub-tested, not yet on exabox:** `fh_root_unfit` in `remote/fh-lib.sh` (used by `usable()` in
+  `fh-submit.sh` and by `fh-move.sh`): a job script with its own root-disk limit is kept off a node whose last
+  recorded `root_pct=` is over it; `fh-job.sbatch` records `root_pct=` with every job. No record: no refusal.
+- **ssh stall:** `SSHO` in `submit.sh` (ConnectTimeout 15, ServerAlive 15 x 3) for every ssh and rsync, `up()`
+  under `timeout 30`. On the dead tunnel `submit.sh status <run>` ended rc 255 after 16 s.
+- Ledger: #6415 (`nodes/bh-glx-120-a06u08.ok`), #6416 (`long-repeat.on`), both made by hand in this run.
+
 ## Follow-ups for the final hand-off
 
 - Make `--share-build` and `FH_SHARE_KERNELS=auto` the default (run 2 passed); first one check that a
@@ -150,7 +164,13 @@ State at 06:10 PST 2026-11-27 (exabox clocks and this host's `date` are UTC = PS
 
 ## Next step (the wake)
 
-None: the task is done. Left for others is in "Follow-ups for the final hand-off" and the hand-off.
+The wait is on the exabox tunnel (`timeout 15 ssh -o BatchMode=yes -o ConnectTimeout=8 exabox-login true`). When it
+answers, `tt-project/t800/tunnel-back.sh` runs without a model (the hand-off's `on_pass_cmd`): it reads job
+240877's log into `diag240877.txt`, syncs the toolkit, records bh-glx-120-a06u08's `root_pct=91`, reads the queue
+and our jobs on that node since the move, rewrites JOBS.md, commits and writes the hand-off from
+`result-base.json` with `mkresult800.py` (done when the log shows `[t767] / at NN%` and no other FastH3 job
+failed on that node; needs_review otherwise). If it exits 1, a worker reads its output, runs it again with
+`TTP_RESULT=$TTP_RUN_DIR/result.json`, and judges `diag240877.txt` itself.
 
 ## Timing section of job 240095, second timed generation (verbatim, log prefix trimmed)
 

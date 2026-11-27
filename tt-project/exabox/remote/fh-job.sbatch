@@ -30,7 +30,7 @@ log "start node=$NODE job=$SLURM_JOB_ID mode=$FH_MODE trees=$FH_TREES minutes=$F
 } > $J/node-$NODE.txt 2>&1
 cat $J/node-$NODE.txt
 chips=$(ls /dev/tenstorrent 2>/dev/null | wc -l); memg=$(awk '/^MemAvailable/ {print int($2 / 1048576)}' /proc/meminfo)
-mkdir -p $F/nodes; echo "$(date -u +%FT%TZ) job=$SLURM_JOB_ID mode=$FH_MODE chips=$chips mem_available_g=$memg" >> $F/nodes/$NODE.txt
+mkdir -p $F/nodes; echo "$(date -u +%FT%TZ) job=$SLURM_JOB_ID mode=$FH_MODE chips=$chips mem_available_g=$memg root_pct=$(df --output=pcent / | tail -1 | tr -dc 0-9)" >> $F/nodes/$NODE.txt
 unfit() { log "$1"; echo "$(date -u +%FT%TZ) job=$SLURM_JOB_ID $1" >> $F/nodes/$NODE.bad; }  # fh-submit.sh then skips this node for 12 h
 [ "$chips" -ge 32 ] || unfit "only $chips chips in /dev/tenstorrent (need 32)"
 [ "${memg:-0}" -ge $FH_MIN_FREE_G ] || unfit "only ${memg} G of host memory available (need $FH_MIN_FREE_G G)"

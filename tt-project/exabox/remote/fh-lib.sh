@@ -30,6 +30,16 @@ fh_cands() {  # what "auto" means
   echo $FH_NODES; local e; for e in $FH_STAGED; do [ ! -e $F/nodes/$e.ok ] || echo $e; done
   echo $FH_SPARE; for e in $FH_FALLBACK; do echo "${e%%:*}"; done
 }
+# A job script with its own root-disk limit (`df --output=pcent / ... -le NN ... exit`) ends in seconds on a node whose
+# / is fuller: job 240877 (task 767, limit 88) died rc=5 after 8 s on bh-glx-120-a06u08 (/ at 91%) after a move
+# (task #800, 2026-11-27). fh_root_unfit <job.sh> <node> prints why such a job does not fit the node; the node's use
+# is the last root_pct= that fh-job.sbatch recorded in $F/nodes/<node>.txt (none recorded: no evidence against it).
+fh_root_limit() { [ -f "$1" ] || return 0; sed -n 's/.*df --output=pcent \/ .*-le \([0-9][0-9]*\).*exit.*/\1/p' "$1" | sort -n | head -1; }
+fh_root_unfit() {
+  local lim pct; lim=$(fh_root_limit "$1"); [ -n "$lim" ] || return 0
+  pct=$(grep -o 'root_pct=[0-9][0-9]*' $F/nodes/$2.txt 2>/dev/null | tail -1 | cut -d= -f2)
+  [ -z "$pct" ] || [ "$pct" -le "$lim" ] || echo "its / is at ${pct}% and this run's job.sh stops over ${lim}% (drop that check: the wrapper checks disk)"
+}
 fh_main() { case " $FH_NODES $FH_STAGED " in *" $1 "*) return 0;; esac; return 1; }  # one of our own nodes
 # keep every job off these until the data centre repairs them (tray power faults; coordinator update 22:35 PST 11-26)
 FH_KEEP_OFF="bh-glx-120-a08u02:DIIM-909 bh-glx-120-b02u02:DIIM-913 bh-glx-120-b02u08:DIIM-963 bh-glx-120-b03u02:DIIM-912"

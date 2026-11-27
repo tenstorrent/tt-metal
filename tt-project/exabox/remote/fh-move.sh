@@ -4,7 +4,9 @@
 # stays, so the owner's driver keeps tracking it (fh-run.sh reads the job's node from squeue and sacct). A job is
 # left where it is when: it is not pending; its run sets FH_SHARE_KERNELS (kernel cache per node); its run already
 # has timed rows from an earlier job (rows of one batch stay on one node); no cleared node has fewer of our jobs
-# than are ahead of it now. Give the ids oldest wait first. Only jobs whose arms are compared inside one job
+# than are ahead of it now; and it never goes to a node its own job script would refuse (fh_root_unfit in fh-lib.sh:
+# job 240877 died that way). Trees, run folders, weights and the kernel cache are on /data, the same on every node.
+# Give the ids oldest wait first. Only jobs whose arms are compared inside one job
 # belong here: a job whose numbers are compared with an earlier job on its node stays there.
 . /data/smarton/fasth3/bin/fh-lib.sh
 dry=; by=manual
@@ -26,7 +28,7 @@ for id in "$@"; do
   ! grep -q FH_SHARE_KERNELS $jd/job.env 2>/dev/null || { echo "job $id ($name): its kernel cache is per node: stays on $cur"; continue; }
   [ ! -s $jd/batch-rows.jsonl ] || { echo "job $id ($name): its run has timed rows from an earlier job: stays on $cur"; continue; }
   a=$(on $cur <<<"$snap" | awk -F'|' -v id=$id '$1 < id' | wc -l); best=; bl=999
-  for n in $ok; do [ $n != "$cur" ] || continue; l=$(on $n <<<"$snap" | wc -l); [ $l -ge $bl ] || { best=$n; bl=$l; }; done
+  for n in $ok; do [ $n != "$cur" ] || continue; why=$(fh_root_unfit $jd/job.sh $n); [ -z "$why" ] || { echo "job $id ($name): not to $n: $why"; continue; }; l=$(on $n <<<"$snap" | wc -l); [ $l -ge $bl ] || { best=$n; bl=$l; }; done
   [ -n "$best" ] && [ $bl -lt $a ] || { echo "job $id ($name): stays on $cur ($a of our jobs ahead; best other node ${best:-none} has $bl)"; continue; }
   [ -z "$dry" ] || { echo "job $id ($name): would move $cur -> $best ($a ahead on $cur, $bl on $best)"; continue; }
   out=$(scontrol update JobId=$id ReqNodeList=$best 2>&1 | grep -vi topology)
