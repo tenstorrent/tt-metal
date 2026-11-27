@@ -70,3 +70,14 @@ Expected about 3 ms per step (50 K gathers, about 60 us each).
 - o123 / o126 (blx04 users first, then free again): no job of this task went to blx04; device work is on exabox.
 - o124 point 2: one batched plan (one model load per job part, all arms and both lengths), weights already
   converted on the node by t778, no tau arms. Point 1 (the 1.4 s outside the steps) is not this task.
+
+## 01:50 PST
+
+- Branch head is now 9142aca30618 (docstring wording only, on top of a182fbb4a6a5, which is what the exabox tree
+  runs). CPU test at the head: 1 passed; with base f5a3c0431f34's sol_prepass.py: 1 failed.
+- `ttp checks` on 9142aca30618: rc 1 at harness/checks/ltx-unit-tests.sh, 7 failed / 175 passed / 2 skipped, all 7 in
+  models/tt_dit/tests/unit/test_ltx_dit_trace_reload.py ('Pipe' object has no attribute 'ccl_manager'). Same on the
+  base (runs 3004 and 3007 of other tasks); LTX tests, not touched (LTX work is stopped).
+- Ponytail review (opus, fresh context): no block findings, 3 nits on the test, left as they are.
+- The driver in the exabox run folder was replaced once before the device job started (address reads guarded);
+  it equals the committed tt-project/t794/test_t794_drive.py (md5 5aff22ce831d2051fba20c55dbfb297f).
