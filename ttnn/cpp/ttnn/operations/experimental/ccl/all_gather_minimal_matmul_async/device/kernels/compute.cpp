@@ -16,6 +16,31 @@
 #include "api/dataflow/circular_buffer.h"
 #include "ttnn/operations/common/shared_with_host/runtime_length.hpp"
 #include <type_traits>
+#include "api/debug/kernel_profiler.hpp"
+
+// Device-profiler sum zones (TT_METAL_PROFILER_SUM=1), one pair per thread: unpack sums its waits for in0 and in1,
+// math its wait for a free Dst and its matmul issue, pack its waits for output room and for math. Empty otherwise.
+#if defined(TRISC_UNPACK)
+#define ZONE_UNPACK_1(name) DeviceZoneScopedSumN1(name)
+#define ZONE_UNPACK_2(name) DeviceZoneScopedSumN2(name)
+#else
+#define ZONE_UNPACK_1(name)
+#define ZONE_UNPACK_2(name)
+#endif
+#if defined(TRISC_MATH)
+#define ZONE_MATH_1(name) DeviceZoneScopedSumN1(name)
+#define ZONE_MATH_2(name) DeviceZoneScopedSumN2(name)
+#else
+#define ZONE_MATH_1(name)
+#define ZONE_MATH_2(name)
+#endif
+#if defined(TRISC_PACK)
+#define ZONE_PACK_1(name) DeviceZoneScopedSumN1(name)
+#define ZONE_PACK_2(name) DeviceZoneScopedSumN2(name)
+#else
+#define ZONE_PACK_1(name)
+#define ZONE_PACK_2(name)
+#endif
 
 // Program factory options: Blackhole row MOP (one math MOP per reuse row of a subblock), in1 in column chunks of
 // in1_chunk_w columns (0: whole blocks, multicast only), the last K block packed straight to the output.
@@ -375,7 +400,10 @@ void matmul_blocks_k(
             const uint32_t M_start = (chunk_major ? inner : outer) * subblock_h;
             const uint32_t N_start = (chunk_major ? outer : inner) * subblock_w;
             if constexpr (DIRECT_OUT) {
-                out_cb.reserve_back(subblock_w);
+                {
+                    ZONE_PACK_1("MM-OUT-RESERVE");
+                    out_cb.reserve_back(subblock_w);
+                }
                 if (M_start >= M_block_tiles || N_start >= N_block_tiles) {
                     out_cb.push_back(subblock_w);
                     continue;
@@ -388,12 +416,16 @@ void matmul_blocks_k(
                 const uint32_t in1_chunk_tiles = chunk_w * K_block_tiles;
                 const uint32_t in1_chunk = N_start / chunk_w;
                 if (M_start == 0 && N_start % chunk_w == 0) {
+                    ZONE_UNPACK_2("MM-IN1-WAIT");
                     in1_cb.wait_front((in1_chunk + 1) * in1_chunk_tiles);
                 }
                 in1_index = in1_chunk * in1_chunk_tiles + (N_start % chunk_w);
                 in1_k_stride = chunk_w;
             }
-            tile_regs_acquire();
+            {
+                ZONE_MATH_1("MM-DST-ACQUIRE");
+                tile_regs_acquire();
+            }
             if constexpr (DIRECT_OUT) {
                 // The earlier K blocks' FP32 partials into DEST, then srcA's format and the matmul init back.
                 reconfig_data_format_srca(in1_cb.get_cb_id(), partials_cb.get_cb_id());
@@ -403,20 +435,26 @@ void matmul_blocks_k(
                 matmul_block_init<row_mop>(
                     in0_cb.get_cb_id(), in1_cb.get_cb_id(), false /*transpose*/, subblock_w, subblock_h, K_block_tiles);
             }
-            matmul_block_k<row_mop>(
-                in0_cb.get_cb_id(),
-                in1_cb.get_cb_id(),
-                M_start * K_block_tiles /*in0_index*/,
-                in1_index,
-                0 /*dst_index*/,
-                false /*transpose*/,
-                subblock_w,
-                subblock_h,
-                K_block_tiles /*kt_dim*/,
-                K_block_tiles /*k_steps*/,
-                in1_k_stride);
+            {
+                ZONE_MATH_2("MM-MATH-ISSUE");
+                matmul_block_k<row_mop>(
+                    in0_cb.get_cb_id(),
+                    in1_cb.get_cb_id(),
+                    M_start * K_block_tiles /*in0_index*/,
+                    in1_index,
+                    0 /*dst_index*/,
+                    false /*transpose*/,
+                    subblock_w,
+                    subblock_h,
+                    K_block_tiles /*kt_dim*/,
+                    K_block_tiles /*k_steps*/,
+                    in1_k_stride);
+            }
             tile_regs_commit();
-            tile_regs_wait();
+            {
+                ZONE_PACK_2("MM-DST-WAIT");
+                tile_regs_wait();
+            }
             if constexpr (DIRECT_OUT) {
                 for (uint32_t w = 0; w < subblock_w; w++) {
                     pack_tile<true>(w, out_cb.get_cb_id(), w);
@@ -534,10 +572,17 @@ void kernel_main() {
             reconfig_data_format(in1_cb_id, in0_cb_id);
             pack_reconfig_data_format(intermediate_cb_id);
             // Accumulation buffer
-            intermediate_cb.reserve_back(out_block_num_tiles);
+            {
+                ZONE_PACK_1("MM-OUT-RESERVE");
+                intermediate_cb.reserve_back(out_block_num_tiles);
+            }
             for (uint32_t k_block = 0; k_block < K_num_blocks; k_block++) {
-                in0_cb.wait_front(in0_block_num_tiles);
+                {
+                    ZONE_UNPACK_1("MM-IN0-WAIT");
+                    in0_cb.wait_front(in0_block_num_tiles);
+                }
                 if constexpr (in1_chunk_w == 0) {  // chunked: matmul_blocks_k waits for each chunk
+                    ZONE_UNPACK_2("MM-IN1-WAIT");
                     in1_cb.wait_front(in1_block_num_tiles);
                 }
 
@@ -604,7 +649,10 @@ void kernel_main() {
 
 #ifdef FUSE_SWIGLU
             // SwiGLU collapses the interleaved gate/up block to half its N width.
-            out_cb.reserve_back(out_block_num_tiles >> 1);
+            {
+                ZONE_PACK_1("MM-OUT-RESERVE");
+                out_cb.reserve_back(out_block_num_tiles >> 1);
+            }
             intermediate_cb.wait_front(out_block_num_tiles);
 #ifdef FUSE_BIAS
             in2_cb.wait_front(N_block_tiles);
@@ -617,7 +665,10 @@ void kernel_main() {
             intermediate_cb.pop_front(out_block_num_tiles);
 
 #elif !defined(FUSE_TERNARY)
-            out_cb.reserve_back(out_block_num_tiles);
+            {
+                ZONE_PACK_1("MM-OUT-RESERVE");
+                out_cb.reserve_back(out_block_num_tiles);
+            }
             intermediate_cb.wait_front(out_block_num_tiles);
 #ifndef FUSE_BIAS
             copy_block(intermediate_cb, out_cb, M_block_tiles, N_block_tiles);
@@ -629,7 +680,10 @@ void kernel_main() {
             intermediate_cb.pop_front(out_block_num_tiles);
 
 #else   // FUSE_TERNARY is set
-            out_cb.reserve_back(out_block_num_tiles);
+            {
+                ZONE_PACK_1("MM-OUT-RESERVE");
+                out_cb.reserve_back(out_block_num_tiles);
+            }
             add_bias_and_addcmul_block(
                 intermediate_cb,
                 in2_cb,

@@ -21,6 +21,31 @@
 #include "api/dataflow/circular_buffer.h"
 #include "minimal_matmul_runtime_args.hpp"
 #include "ttnn/operations/common/shared_with_host/runtime_length.hpp"
+#include "api/debug/kernel_profiler.hpp"
+
+// Device-profiler sum zones (TT_METAL_PROFILER_SUM=1), one pair per thread: unpack sums its waits for in0 and in1,
+// math its wait for a free Dst and its matmul issue, pack its waits for output room and for math. Empty otherwise.
+#if defined(TRISC_UNPACK)
+#define ZONE_UNPACK_1(name) DeviceZoneScopedSumN1(name)
+#define ZONE_UNPACK_2(name) DeviceZoneScopedSumN2(name)
+#else
+#define ZONE_UNPACK_1(name)
+#define ZONE_UNPACK_2(name)
+#endif
+#if defined(TRISC_MATH)
+#define ZONE_MATH_1(name) DeviceZoneScopedSumN1(name)
+#define ZONE_MATH_2(name) DeviceZoneScopedSumN2(name)
+#else
+#define ZONE_MATH_1(name)
+#define ZONE_MATH_2(name)
+#endif
+#if defined(TRISC_PACK)
+#define ZONE_PACK_1(name) DeviceZoneScopedSumN1(name)
+#define ZONE_PACK_2(name) DeviceZoneScopedSumN2(name)
+#else
+#define ZONE_PACK_1(name)
+#define ZONE_PACK_2(name)
+#endif
 
 // Renamed from copy_block to avoid an ambiguous overload with ckernel::copy_block (added to
 // api/compute/tile_move_copy.h in #49070), which has the identical (uint32_t, uint32_t, uint32_t,
@@ -360,13 +385,17 @@ void matmul_blocks(
     for (uint32_t M_start = 0; M_start < M_block_tiles; M_start += subblock_h) {
         uint32_t in1_index_offset = 0;
         for (uint32_t N_start = 0; N_start < N_block_tiles; N_start += subblock_w) {
-            tile_regs_acquire();
+            {
+                ZONE_MATH_1("MM-DST-ACQUIRE");
+                tile_regs_acquire();
+            }
 
             uint32_t dst_index = 0;
             uint32_t in0_index = in0_index_offset;
             uint32_t in1_index = in1_index_offset;
 
             for (uint32_t inner_dim = 0; inner_dim < K_block_tiles; inner_dim++) {
+                ZONE_MATH_2("MM-MATH-ISSUE");
                 matmul_block(
                     in0_cb,
                     in1_cb,
@@ -381,7 +410,10 @@ void matmul_blocks(
                 in1_index += full_N_block_tiles;
             }
             tile_regs_commit();
-            tile_regs_wait();
+            {
+                ZONE_PACK_2("MM-DST-WAIT");
+                tile_regs_wait();
+            }
             uint32_t write_dst_index = 0;
             for (uint32_t h = 0; h < subblock_h; h++) {
                 uint32_t h_tile_id = M_start + h;
@@ -494,10 +526,19 @@ void kernel_main() {
                 current_subblock_h /*rt_dim*/,
                 K_block_tiles /*kt_dim*/);
             // Accumulation buffer
-            cb_intermediate.reserve_back(out_block_num_tiles);
+            {
+                ZONE_PACK_1("MM-OUT-RESERVE");
+                cb_intermediate.reserve_back(out_block_num_tiles);
+            }
             for (uint32_t k_block = 0; k_block < K_num_blocks; k_block++) {
-                cb_in0.wait_front(in0_block_num_tiles);
-                cb_in1.wait_front(in1_block_num_tiles);
+                {
+                    ZONE_UNPACK_1("MM-IN0-WAIT");
+                    cb_in0.wait_front(in0_block_num_tiles);
+                }
+                {
+                    ZONE_UNPACK_2("MM-IN1-WAIT");
+                    cb_in1.wait_front(in1_block_num_tiles);
+                }
 
                 matmul_blocks(
                     in0_cb,
@@ -535,7 +576,10 @@ void kernel_main() {
 
 #ifdef FUSE_SWIGLU
             // SwiGLU collapses the interleaved gate/up block to half its N width.
-            cb_out.reserve_back(out_block_num_tiles >> 1);
+            {
+                ZONE_PACK_1("MM-OUT-RESERVE");
+                cb_out.reserve_back(out_block_num_tiles >> 1);
+            }
             cb_intermediate.wait_front(out_block_num_tiles);
 #ifdef FUSE_BIAS
             cb_in2.wait_front(N_block_tiles);
@@ -547,7 +591,10 @@ void kernel_main() {
             cb_intermediate.pop_front(out_block_num_tiles);
 
 #elif !defined(FUSE_TERNARY)
-            cb_out.reserve_back(out_block_num_tiles);
+            {
+                ZONE_PACK_1("MM-OUT-RESERVE");
+                cb_out.reserve_back(out_block_num_tiles);
+            }
             cb_intermediate.wait_front(out_block_num_tiles);
 #ifndef FUSE_BIAS
             copy_and_pack_block(intermediate_cb, out_cb, M_block_tiles, N_block_tiles);
@@ -559,7 +606,10 @@ void kernel_main() {
             cb_intermediate.pop_front(out_block_num_tiles);
 
 #else   // FUSE_TERNARY is set
-            cb_out.reserve_back(out_block_num_tiles);
+            {
+                ZONE_PACK_1("MM-OUT-RESERVE");
+                cb_out.reserve_back(out_block_num_tiles);
+            }
             add_bias_and_addcmul_block(
                 intermediate_cb,
                 in2_cb,
