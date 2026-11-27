@@ -27,10 +27,12 @@ from dataclasses import dataclass
 import torch
 
 from models.demos.qwen38_flash_next.tt.sampling import (
+    MAX_CANDIDATE_TOP_K,
     PATH_CANDIDATES,
     PATH_FULL_NEEDS_LOGITS,
     PATH_FULL_TIES,
-    merge_candidates,
+    candidates_cover_rows,
+    draw,
 )
 
 
@@ -197,29 +199,101 @@ def sample_verify_targets(outputs, tokens, takes, requests, sampler):
             raise NotImplementedError(f"slot {req.slot}: penalties / logprobs in a sampled verify step")
     greedy_users = len(sampled) < len(requests)
     targets = outputs.picks().clone() if greedy_users else torch.zeros_like(tokens)
-    for chip, req in sampled.items():
-        d = int(takes[chip].sum()) - 1
+    rows = _candidate_rows(outputs, sampled, sampler)
+    n = tokens.shape[-1]
+    token_lists, input_counts = tokens.tolist(), takes.sum(dim=-1).tolist()  # host lists: no per-user tensor ops
+    for (r, c), req in sampled.items():
+        d = input_counts[r][c] - 1
         assert d >= 0, f"slot {req.slot}: a sampled user that takes no input"
-        drafts = tokens[chip][1 : 1 + d].tolist()
-        a, emitted = point_mass_accept(drafts, lambda j, chip=chip, req=req: _draw_row(outputs, chip, j, req, sampler))
-        row = torch.full((tokens.shape[-1],), emitted[-1], dtype=torch.long)
-        row[:a] = torch.as_tensor(emitted[:a], dtype=torch.long)
-        targets[chip] = row
+        drafts = token_lists[r][c][1 : 1 + d]
+        a, emitted = point_mass_accept(
+            drafts, lambda j, chip=(r, c), req=req: _draw_row(outputs, rows.get(chip), chip, j, req, sampler)
+        )
+        token_lists[r][c] = emitted + [emitted[-1]] * (n - a - 1)
+    if sampled:
+        chips = list(sampled)
+        index = tuple(torch.tensor(dim) for dim in zip(*chips))
+        targets[index] = torch.tensor([token_lists[r][c] for r, c in chips], dtype=torch.long)
     return targets
 
 
-def _draw_row(outputs, chip, j, req, sampler):
+def _order_key(values):
+    """fp32 values -> int64 keys in the values' order (-0 == +0; NaN below -inf), as tt/lm_head_topk.py order_key."""
+    bits = (values.float() + 0.0).view(torch.int32).to(torch.int64)
+    keys = torch.where(bits < 0, -(bits & 0x7FFFFFFF), bits)
+    return torch.where(torch.isnan(values), torch.full_like(keys, _NAN_KEY), keys)
+
+
+_NAN_KEY = -0x7F800000 - 1
+_ID_BITS = 18  # vocabulary ids below 2^18 (248,320): (value key, id) packs into one int64 sort key
+# The merged prefix kept per verify row (_candidate_rows): twice MAX_CANDIDATE_TOP_K, so ties at the k-th rarely reach
+# its end (a row where they do takes the full logits).
+COMPACT = 2 * MAX_CANDIDATE_TOP_K
+
+
+def _candidate_rows(outputs, sampled, sampler):
+    """The candidate-served sampled users' distributions of every verify row, prepared in one batch, the same floats
+    TokenSampler.from_candidates computes per row (so a seeded draw is the same token) without its sorts (~1 ms per
+    128 x 256 sort on the host, 4 per row in the per-row path, 2026-11-27 [M]):
+    - the merge (merge_candidates: value descending, id ascending): its first COMPACT entries are one topk of a packed
+      (value, id) key;
+    - top-k keeps the values >= the k-th; the rest of the merged list is below the COMPACT-th, which must be below the
+      k-th after the temperature too, else the row is not covered (full logits), as for bf16 ties (candidates_cover);
+    - top-p runs on the ascending list top_k_top_p sorts to: -inf first, then the kept values ascending, built by
+      flipping the prefix (equal values have equal probabilities, so their order does not change the sums);
+    - the draw (sampling.draw) takes the kept values in merged order padded with -inf to the merged width M, so the
+      exponential noise pairs with the same candidates as in the per-row path.
+    -> {chip: (merged ids [n, COMPACT], kept logits [n, M], covered bool [n])}. The draws stay per row, lazy."""
+    served = [(chip, req.params) for chip, req in sampled.items() if not sampler.needs_logits(req.params)]
+    if not served:
+        return {}
+    ids, vals = outputs.candidates()
+    chip_ids = torch.stack([ids[chip] for chip, _ in served])  # [U, n, chips, K]
+    chip_vals = torch.stack([vals[chip] for chip, _ in served]).float()
+    u, n, chips, k = chip_vals.shape
+    rows, m = u * n, chips * k
+    flat_ids, flat_vals = chip_ids.reshape(rows, m), chip_vals.reshape(rows, m)
+    assert int(flat_ids.max()) < (1 << _ID_BITS), "vocabulary ids beyond the packed sort key"
+    c = min(COMPACT, m)
+    key = _order_key(flat_vals) * (1 << _ID_BITS) + ((1 << _ID_BITS) - 1 - flat_ids)  # value desc, id asc
+    top = key.topk(c, dim=-1, sorted=True).indices
+    ids_c, vals_c = flat_ids.gather(-1, top), flat_vals.gather(-1, top)
+    per_row = lambda f: [f(p) for _, p in served for _ in range(n)]  # noqa: E731
+    top_k = torch.tensor(per_row(lambda p: min(p.top_k, m)))
+    temperature = torch.tensor(per_row(lambda p: p.temperature), dtype=torch.float32)
+    covered = candidates_cover_rows(chip_vals.reshape(rows, chips, k), vals_c.gather(-1, (top_k - 1)[:, None])[:, 0])
+    scaled = vals_c / temperature[:, None]
+    kth = scaled.gather(-1, (top_k - 1)[:, None])
+    if c < m:  # the merged values past the prefix are <= its last: they must fall below the k-th, as in the full list
+        covered &= scaled[:, -1] < kth[:, 0]
+    scaled = scaled.masked_fill(scaled < kth, float("-inf"))
+    top_p = per_row(lambda p: p.top_p)
+    p_on = torch.tensor([p < 1.0 for p in top_p])
+    if bool(p_on.any()):
+        ascending = torch.full((rows, m), float("-inf"))
+        ascending[:, m - c :] = scaled.flip(-1)
+        cum = ascending.softmax(dim=-1).cumsum(dim=-1)
+        drop = cum <= torch.tensor([1 - p for p in top_p], dtype=torch.float32)[:, None]
+        drop[:, -1] = False  # at least one
+        scaled = scaled.masked_fill(p_on[:, None] & drop[:, m - c :].flip(-1), float("-inf"))
+    kept = torch.full((rows, m), float("-inf"))
+    kept[:, :c] = scaled
+    return {
+        chip: (ids_c[i * n : (i + 1) * n], kept[i * n : (i + 1) * n], covered[i * n : (i + 1) * n])
+        for i, (chip, _) in enumerate(served)
+    }
+
+
+def _draw_row(outputs, rows, chip, j, req, sampler):
     """One token of user chip after its input j, as sampling.sample_step draws a decode step's: from the merged
-    candidates when they serve the request (and cover its top-k), else from the full logits."""
+    candidates when they serve the request and cover its top-k (rows: _candidate_rows' entry of the user), else from
+    the full logits."""
     p = req.params
-    if not sampler.needs_logits(p):
-        ids, vals = outputs.candidates()
-        chip_vals = vals[chip][j]  # [chips, K]
-        merged_ids, merged_vals = merge_candidates(ids[chip][j].reshape(-1), chip_vals.reshape(-1))
-        token = sampler.from_candidates(req.slot, p, merged_ids, merged_vals, chip_vals)
-        if token is not None:
+    if rows is not None:
+        merged_ids, kept, covered = rows
+        if bool(covered[j]):
             sampler.path_counts[PATH_CANDIDATES] += 1
-            return token
+            return int(merged_ids[j][draw(kept[j], sampler.generator(req.slot, p.seed))])
         sampler.path_counts[PATH_FULL_TIES] += 1
     else:
         sampler.path_counts[PATH_FULL_NEEDS_LOGITS] += 1

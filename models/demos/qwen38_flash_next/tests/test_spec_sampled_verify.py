@@ -30,12 +30,15 @@ from models.demos.qwen38_flash_next.tt.sampling import (
     SlotRequest,
     TokenSampler,
     UserParams,
+    candidates_cover,
+    draw,
     merge_candidates,
     top_k_top_p,
 )
 from models.demos.qwen38_flash_next.tt.slots import SlotTable
 from models.demos.qwen38_flash_next.tt.spec_sampling import (
     VerifySampling,
+    _candidate_rows,
     point_mass_accept,
     point_mass_residual,
     sample_verify_targets,
@@ -388,3 +391,55 @@ def test_generator_all_greedy_keeps_the_greedy_step(bigram_generator):
     with_params = gen.generate_speculative(_prompts(), 20, k=2, stop_at_eos=False, sampling=UserParams())
     assert torch.equal(greedy.tokens, with_params.tokens)
     assert model.sampled_steps == 0 and model.greedy_steps == with_params.decode_steps
+
+
+class _Cands:
+    def __init__(self, ids, vals):
+        self.c = (ids, vals)
+
+    def candidates(self):
+        return self.c
+
+
+@pytest.mark.parametrize("ties", [False, True], ids=["fp32", "bf16_ties"])
+def test_batched_rows_equal_the_per_row_sampler(ties):
+    """_candidate_rows (one topk, no sorts) gives TokenSampler.from_candidates' distribution bit for bit: the same kept
+    logits in merged order (so the same token for the same generator), and a row it covers is one the per-row path
+    covers. Real shapes: 4 chips x 64 candidates of a 62,080-id part, many params; with bf16 values, many ties."""
+    g = torch.Generator().manual_seed(17)
+    rows, cols, n, chips, k, part = 2, 4, 4, 4, 64, 62080
+    vals = (torch.randn(rows, cols, n, chips, k, generator=g) * 4).sort(dim=-1, descending=True).values
+    if ties:
+        vals = vals.bfloat16().float()
+        vals[0, 0, 0] = 1.5  # every candidate tied: the per-row path is not covered either
+    ids = torch.randint(0, part, (rows, cols, n, chips, k), generator=g) + (torch.arange(chips) * part)[:, None]
+    params = {}
+    for r in range(rows):
+        for c in range(cols):
+            params[(r, c)] = UserParams(
+                temperature=[0.3, 0.7, 1.0, 1.6][c],
+                top_k=[1, 5, 20, 32][(r + c) % 4],
+                top_p=[1.0, 0.95, 0.8, 0.3][(2 * r + c) % 4],
+            )
+    requests = {chip: SlotRequest(i, p) for i, (chip, p) in enumerate(params.items())}
+    prepared = _candidate_rows(_Cands(ids, vals), requests, TokenSampler(chips * part))
+    narrower = 0
+    for chip, p in params.items():
+        merged_ids, kept, covered = prepared[chip]
+        for j in range(n):
+            chip_vals = vals[chip][j]
+            m_ids, m_vals = merge_candidates(ids[chip][j].reshape(-1), chip_vals.reshape(-1))
+            ref_covered = candidates_cover(chip_vals, m_vals[min(p.top_k, m_vals.numel()) - 1])
+            assert ref_covered or not bool(covered[j]), f"{chip} row {j}: covered here, not per row"
+            if not bool(covered[j]):
+                narrower += ref_covered
+                continue
+            want = top_k_top_p(m_vals / p.temperature, p.top_k, p.top_p)
+            assert torch.equal(kept[j], want), f"{chip} row {j}: kept logits differ"
+            assert torch.equal(merged_ids[j], m_ids[: merged_ids.shape[-1]])
+            for seed in range(5):
+                a = draw(kept[j], torch.Generator().manual_seed(seed))
+                b = draw(want, torch.Generator().manual_seed(seed))
+                assert a == b and int(merged_ids[j][a]) == int(m_ids[b])
+    assert narrower <= 2, f"{narrower} rows fell back to the full logits only because of the prefix"
+    assert not (ties and bool(prepared[(0, 0)][2][0])), "an all-tied row must take the full logits"
