@@ -37,6 +37,7 @@ inline constexpr uint32_t pseudo_ports = get_named_compile_time_arg_val("zz_pseu
 inline constexpr uint32_t pseudo_tiles = get_named_compile_time_arg_val("zz_pseudo_tiles");
 // row-major y written by the down BRISC (down_core_writer.cpp), not the weight-reading NCRISC (host FLAT_Y_BRISC=1)
 inline constexpr uint32_t y_brisc = get_named_compile_time_arg_val("zz_y_brisc");
+inline constexpr uint32_t y_stagger = get_named_compile_time_arg_val("zz_y_stagger");      // (host FLAT_Y_STAGGER=1)
 inline constexpr uint32_t y_cmd_buf = get_named_compile_time_arg_val("zz_y_cmd_buf");      // (host FLAT_Y_CMDBUF=1)
 inline constexpr uint32_t pseudo_pull = get_named_compile_time_arg_val("zz_pseudo_pull");  // (host FLAT_PSEUDO_PULL=1)
 }  // namespace zz

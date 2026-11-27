@@ -425,31 +425,46 @@ private:
             // taken at its home: the combine hangs)
             asm volatile("fence" ::: "memory");
         }
-        for (uint32_t row = state.tile_rows_issued; row < unit_end; ++row) {
-            const uint32_t d = destination_of(row);
-            const uint32_t slot =
-                state.dest_first_slot[d] + (state.rows_issued[d] % state.dest_slots[d]) * state.slot_stride;
-            ++state.rows_issued[d];
-            if constexpr ((zz::iso & 512) != 0) {  // (MEASUREMENT ISO 512: the hand-off's protocol without its data)
-                continue;
-            }
-            noc_async_write_one_packet_with_trid(
-                source + row * segment_bytes,
-                get_noc_addr(state.dest_x[d], state.dest_y[d], slot + column_offset, y_noc),
-                segment_bytes,
-                trid,
-                y_cmd_buf,
-                y_noc,
-                y_vc);
-            if (writes_trailer(row) && (zz::iso & 4096) == 0) {  // its trailer, staged above (ISO 4096: not written)
+        // (MEASUREMENT zz::y_stagger, pseudo ports: the unit's rows destination by destination, from destination
+        // writer_index % P on - at any moment the writers spread over the ports instead of all on one; each
+        // destination's rows still in row order, the order its slots are counted in)
+        // (stepping: destination d's rows are r0, r0 + P, ... - no division in the loop)
+        const uint32_t n_order = zz::y_stagger != 0 ? state.destinations : 1;
+        const uint32_t row_step = zz::y_stagger != 0 ? state.destinations : 1;
+        const uint32_t base_d = zz::y_stagger != 0 ? (first_row + state.tile_rows_issued) % state.destinations : 0;
+        uint32_t want_d = zz::y_stagger != 0 ? state.writer_index % state.destinations : 0;
+        for (uint32_t o = 0; o < n_order; ++o) {
+            const uint32_t r0 = state.tile_rows_issued +
+                                (zz::y_stagger != 0 ? (want_d + state.destinations - base_d) % state.destinations : 0);
+            want_d = want_d + 1 == state.destinations ? 0 : want_d + 1;
+            for (uint32_t row = r0; row < unit_end; row += row_step) {
+                const uint32_t d = zz::y_stagger != 0 ? (first_row + row) % state.destinations : destination_of(row);
+                const uint32_t slot =
+                    state.dest_first_slot[d] + (state.rows_issued[d] % state.dest_slots[d]) * state.slot_stride;
+                ++state.rows_issued[d];
+                if constexpr ((zz::iso & 512) != 0) {  // (MEASUREMENT ISO 512: the hand-off's protocol without its
+                                                       // data)
+                    continue;
+                }
                 noc_async_write_one_packet_with_trid(
-                    stage + row * fmt::kTrailerBytes,
-                    get_noc_addr(state.dest_x[d], state.dest_y[d], slot + hidden_tiles * 64, y_noc),
-                    fmt::kTrailerBytes,
+                    source + row * segment_bytes,
+                    get_noc_addr(state.dest_x[d], state.dest_y[d], slot + column_offset, y_noc),
+                    segment_bytes,
                     trid,
                     y_cmd_buf,
                     y_noc,
                     y_vc);
+                if (writes_trailer(row) &&
+                    (zz::iso & 4096) == 0) {  // its trailer, staged above (ISO 4096: not written)
+                    noc_async_write_one_packet_with_trid(
+                        stage + row * fmt::kTrailerBytes,
+                        get_noc_addr(state.dest_x[d], state.dest_y[d], slot + hidden_tiles * 64, y_noc),
+                        fmt::kTrailerBytes,
+                        trid,
+                        y_cmd_buf,
+                        y_noc,
+                        y_vc);
+                }
             }
         }
         state.unit_ends_tile[unit] = unit_end == rows ? 1 : 0;

@@ -623,3 +623,11 @@ across the command buffers) - and the BRISC's h-chain writes wait behind its stu
 stalls. From the NCRISC the same backlog delays only the down weight reads (deeply buffered).
 (2026-11-27: the host now shows both p150b boards; auto-discovery falls back to a 1x1 mesh and the device open fails
 on chip 0 - the runs use TT_VISIBLE_DEVICES=0.)
+
+Staggered writers (FLAT_Y_STAGGER=1, pseudo ports: writer w issues a unit's rows destination by destination from
+destination w % P on, each destination's rows in row order - the writers spread over the ports at any moment), us, 8
+ports: NCRISC 16 experts M 320 1095.7 (not staggered 1067.9), M 480 1450.3 (1462.4), 64 experts M 320 4097.0 (3962.0);
+BRISC 1655.4 / 2476.3 / 7126.8. (A first version scanning the unit 8 times with a division a row: NCRISC 1645.7 - RISC-V
+time, not NoC.) No gain: the incast explanation above does not hold. What remains: the BRISC hand-off's data writes
+and the h chain share the BRISC's NoC (both NOC1, or both NOC0 swapped), the NCRISC's do not - NIU issue order or the
+down columns' links, which dedicated NoC mode cannot separate (a RISC has one NoC).

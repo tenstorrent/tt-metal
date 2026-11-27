@@ -431,6 +431,7 @@ FlatProgramHandles add_flat_routed_expert_program(
     options["zz_dn_d1"] = std::getenv("FLAT_DN_D1") ? uint32_t(std::atoi(std::getenv("FLAT_DN_D1"))) : 0u;
     options["zz_gu_rif0"] = std::getenv("FLAT_GU_RIF0") ? uint32_t(std::atoi(std::getenv("FLAT_GU_RIF0"))) : 0u;
     options["zz_y_brisc"] = std::getenv("FLAT_Y_BRISC") && std::getenv("FLAT_Y_BRISC")[0] == '1' ? 1u : 0u;
+    options["zz_y_stagger"] = std::getenv("FLAT_Y_STAGGER") && std::getenv("FLAT_Y_STAGGER")[0] == '1' ? 1u : 0u;
     options["zz_y_cmd_buf"] = std::getenv("FLAT_Y_CMDBUF") && std::getenv("FLAT_Y_CMDBUF")[0] == '1' ? 1u : 0u;
     options["zz_pseudo_pull"] = std::getenv("FLAT_PSEUDO_PULL") && std::getenv("FLAT_PSEUDO_PULL")[0] == '1' ? 1u : 0u;
     options["zz_pseudo_tiles"] = std::getenv("FLAT_PSEUDO_TILES") && std::getenv("FLAT_PSEUDO_TILES")[0] == '1' &&
