@@ -217,7 +217,7 @@ class MiniMaxH3TransformerBlock(Module):
         if dynamic_length and self.tp_factor > 1 and ccl_manager.topology == ttnn.Topology.Ring:
             self._mmrs_pin = pinned_mmrs_config(ffn_dim // self.tp_factor, hidden_size, grid)
         # ff1 runs its pins' compute config (its own, with their Dst accumulation; the same in every length class),
-        # ff2 the block's.
+        # ff2 its own.
         ff1_compute_kernel_config = self.ff1_compute_kernel_config
         if self._ff1_pins is not None:
             ff1_compute_kernel_config = next(iter(self._ff1_pins.values())).compute_kernel_config

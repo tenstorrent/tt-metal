@@ -159,6 +159,8 @@ def test_to_out_and_ff_down_flags(monkeypatch, flag, keep_hifi2):
         attention.out_compute_kernel_config,
     )
     assert kwargs["compute_kernel_config"].math_fidelity == (lowered if flag == TO_OUT_FLAG else HIFI2)
+    pinned = _attention(monkeypatch, grid=BLACKHOLE, sizes=DIT, keep_hifi2=keep_hifi2, dynamic_length=True)
+    assert pinned._out_pins["long"].compute_kernel_config.math_fidelity == (lowered if flag == TO_OUT_FLAG else HIFI2)
     assert (
         attention.qkv_compute_kernel_config.math_fidelity == attention.mm_compute_kernel_config.math_fidelity == HIFI2
     )
@@ -166,7 +168,7 @@ def test_to_out_and_ff_down_flags(monkeypatch, flag, keep_hifi2):
 
 def test_hifi2_edge_blocks(monkeypatch, expect_error):
     """MINIMAX_H3_MM_HIFI2_EDGE_BLOCKS names the blocks at each end of the stack that keep HiFi2, and such a block
-    and its attention ignore both LoFi flags."""
+    and its attention ignore the LoFi flags."""
     monkeypatch.delenv(EDGE_FLAG, raising=False)
     assert tb.hifi2_edge_blocks(50) == set()
     monkeypatch.setenv(EDGE_FLAG, "2,3")
