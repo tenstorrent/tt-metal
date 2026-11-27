@@ -71,3 +71,25 @@
    steps plus stages outside the steps against the whole-clip change), distance to 3.7 s and to 1.55x.
 5. Rows and clip paths to sulphur (`ttp note --to sulphur`), remove the cache, o93 receipt, final hand-off.
 6. The VSA-H3 follow-up (gap list above) was filed in run 3028's hand-off: do not file it again.
+
+## Run 3038 (02:27-02:40 PST 11-27)
+
+- blx04 job 774 (FastH3 unit `fasth3 158,243 5`, chain790c) started 02:28 PST after 33 refused submits (sulphur's
+  test hold). By 02:33 PST it had written the weight cache from the merged file:
+  `/home/smarton/fasth3/cache-t790/dit/minimax-h3/transformer_resident_adaln_adapter_model_4ce198c83132_x1.0/TP4_0_SP8_1_mesh4x8_bf16` (63 G).
+  The fill is done: later jobs load from it; run790.sh deletes the 61.7 G merged file once it sees the entry.
+- Exabox run t790-eros4-1127T100319, Slurm job 240189 on bh-glx-120-a07u08, exit 3. Its whole log is one line, which
+  is also its first error line: `[x790] no converted 10Eros-Max weights under the eros cache folder (this job
+  converts none)`. Cause: exabox has no converted 10Eros-Max weights yet (the prepare-job recipe has not arrived).
+  Fetched to /home/smarton/fasth3/data/exabox/t790-eros4-1127T100319. No device time was used. Not resubmitted.
+- 10Eros-Max at 4 forwards now runs on blx04 instead, behind the FastH3 unit, so both models are on one node:
+  `eros.plan` (`eros4 158,243 5`), started by `after790.sh` (detached as `after790` in run 3038; it waits for
+  `chain/batch.done`, then runs `chain790.sh eros.plan`, whose post790.sh covers both models). Marker
+  `chain/eros.done`. #793 job 736 stays the first 243-frame timing (3 seeds); this unit adds the 158-frame row and
+  the 5-seed clips for the quality compare.
+- Probe: `bash tt-project/t790/wait790.sh` (passes on eros.done, or when a driver ended without its marker).
+
+Next step (replaces points 1-3 above): when the probe passes, read `chain/batch.results`, `chain/eros.results` and
+`/home/smarton/fasth3/data/t790/summary.txt`; a failed job: last 20 lines and first error line of
+`out/<model>_log/run.last.log`. Look at `data/t790/sheets/*.jpg`. Then points 4-6 above (verdict, rows,
+reconciliation, note to sulphur, remove cache-t790 and close ledger #6379, receipt o93).

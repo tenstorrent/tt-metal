@@ -1,0 +1,3 @@
+# 10Eros-Max at 4 forwards on blx04, after the FastH3 unit: the same-node rows and the 5-seed clips for the quality compare.
+# (exabox job 240189 ended with exit 3, not ready; the 243-frame timing alone exists from #793 job 736, 3 seeds, no 158-frame row.)
+eros4 158,243 5
