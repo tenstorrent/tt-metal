@@ -460,3 +460,22 @@ largest part and A/B it the same way (kernel-only arms need no rebuild: add them
 - Hand-off tool: `mkresult767.py waiting <epoch>` / `mkresult767.py final <six.txt> <nightly.txt> [nightly_ok]` writes
   result.json (10 s table, chat message, tried list, the two follow-up specs). The final wake only fills in the 6 s
   table and the nightly counts from `/home/smarton/fasth3/data/t767/report767.txt`.
+
+## Run 3067 (04:05-04:35 PST 11-27): 6 s rows in; nightly units blocked by my job script, fixed; mechanical finish
+
+- **6 s A/B is in** (exabox job 240607, bh-glx-120-a07u08, same job both arms, traced op ms, dense 11.843, gather 2.526, kept:diag 2.809):
+  rand0.1 (0.113) 3.474 -> 3.397 (-2.2%); rand0.2 (0.212) 4.797 -> 4.669 (-2.7%; 0.39 of dense, 1.9x ideal); rand0.3 (0.310) 5.953 -> 5.771
+  (-3.1%); Sol tau 1.0 (0.228) 5.461 -> 5.348 (-2.1%); Sol tau 100 (0.036) 3.240 -> 3.240 (0%).
+- **Third 10 s round** (exabox job 240299, another machine than blx04 job 791): rand0.2 10.443 -> 10.207 (-2.3%); Sol tau 1.0 11.846 -> 11.721
+  (-1.1%); rand0.1 -0.9%; rand0.3 -2.2%; dense 24.520. Same size as job 791: the verdict (2.4% against a 25% minimum, no PR) stands.
+- **Nightly units did not run in job 240607: my job script's fault, not a test's.** `exa767.sh` listed test ids with `--collect-only -q`;
+  the repo's pytest.ini adds `-vv`, so pytest printed the tree, not ids, and the unit stopped at "no test ids collected" (three units, one
+  try each). Checked on CPU with the repo's pytest.ini: `-qqq` prints the ids. Fixed in `exa767.sh` and in the run folder's `job.sh`
+  (old copy `job.sh.orig`); the three `try.*` markers went to `old/` so a real test failure still gets its one more try. Job 240658
+  (queued) runs them. The status parser was checked on CPU on a small pytest log.
+- **Finish is mechanical** (the on_pass contract: on a passed probe the command must write a done hand-off to `$TTP_RESULT`):
+  `final767.sh <submit log> <bound>` fetches the run, `final767.py` writes `final/six.txt`, `final/nightly.txt`, `final/jobs.txt` and
+  exits 0 (all green), 2 (nothing failed, a unit not finished) or 1 (a failure). 0, or 2 after the bound (05:40 PST; the run is cancelled
+  first), writes the final hand-off with `mkresult767.py final`; anything else exits 1 so a model run judges it.
+- Exabox jobs so far (all bh-glx-120-a07u08, self-ending): 240190 build 02:25-02:35 PST; 240299 03:22-03:29 PST (ab10.1); 240607
+  03:57-04:02 PST (ab6.1; the three nightly units stopped at the id listing); 240658 queued. 240184 was a build cancelled before it started.

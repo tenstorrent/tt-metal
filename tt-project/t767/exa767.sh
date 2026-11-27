@@ -106,7 +106,7 @@ nightly() {  # nightly <unit> <arm> [<-k expression>]: nightly sparse tests, in 
   local u=$1 n=$2 k=$3 d=$FH_OUT/nightly_${1/:/_} ids pt c t0 n0
   root $n || return 3; profenv $n; mkdir -p $d; touch $d/ran.txt
   if [ ! -s $d/ids.txt ]; then
-    python -m pytest -c $W/pytest.ini --rootdir=$W -p no:cacheprovider --collect-only -q $T/test_sparse_ring_sdpa.py ${k:+-k "$k"} 2> $d/collect.err | grep '::' > $d/ids.tmp
+    python -m pytest -c $W/pytest.ini --rootdir=$W -p no:cacheprovider --collect-only -qqq $T/test_sparse_ring_sdpa.py ${k:+-k "$k"} 2> $d/collect.err | grep '::' > $d/ids.tmp
     [ -s $d/ids.tmp ] || { log "$u: no test ids collected"; tail -5 $d/collect.err; return 1; }
     mv $d/ids.tmp $d/ids.txt
   fi

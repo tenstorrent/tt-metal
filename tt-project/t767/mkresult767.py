@@ -4,7 +4,7 @@
 #        mkresult767.py final <six.txt> <nightly.txt>    > $TTP_RUN_DIR/result.json
 #   six.txt: the 6 s table (markdown) or one line saying why it is missing; nightly.txt: one or two lines with the
 #   nightly sparse counts (ns:s2nc, ns:s2f, nf:s2nc). Add "nightly_ok" as a 4th argument only when all three passed.
-import json, sys
+import json, os, sys
 
 T = "/home/smarton/fasth3/tt-metal/tt-project/t767"
 SUB = "/home/smarton/fasth3/tt-metal/tt-project/state/runs/3029/sub767c.log"
@@ -22,7 +22,7 @@ TABLE10 = """| mask | density | before | after | change | after / dense | after 
 | one block per row | 0.001 | 7.27 | | | 0.31 | |
 | K/V gather alone | | 3.89 | | | | |"""
 
-MESSAGE = """Sparse attention kernel (#767): trimming the kernel gives 1-2.4%, not the 25% minimum, so I opened no PR. The gap to cost that follows density is a fixed 6-7 ms per call, not the per-block cost. Removing it needs a redesign of two things (below); by the cost model that is what reaches your 1.55x per step at 10 s.
+MESSAGE = """Sparse attention kernel (#767): trimming the kernel gives 1-3%, not the 25% minimum, so I opened no PR. The gap to cost that follows density is a fixed 6-7 ms per call, not the per-block cost. Removing it needs a redesign of two things (below); by the cost model that is what reaches your 1.55x per step at 10 s.
 
 **Measured, 10 s shape** (4x8, ms per call = K/V gather + attention, traced, median of 6; before and after in the same job, two rounds, blx04 job 791; ideal = density x dense):
 
@@ -66,6 +66,9 @@ TRIED = [
 ]
 
 METRICS = {
+    "dense_6s_ms": 11.843, "gather_6s_ms": 2.526, "kept_diag_6s_ms": 2.809,
+    "rand0.1_6s_before_after_ms": "3.474 / 3.397", "rand0.2_6s_before_after_ms": "4.797 / 4.669",
+    "rand0.3_6s_before_after_ms": "5.953 / 5.771", "sol_tau1_6s_before_after_ms": "5.461 / 5.348",
     "dense_10s_ms": 23.493, "gather_10s_ms": 3.889, "kept_diag_10s_ms": 7.266,
     "rand0.1_10s_before_after_ms": "8.213 / 8.062", "rand0.2_10s_before_after_ms": "10.363 / 10.113",
     "rand0.3_10s_before_after_ms": "12.606 / 12.301", "sol_tau1_10s_before_after_ms": "11.721 / 11.599",
@@ -74,6 +77,8 @@ METRICS = {
 }
 
 ARTIFACTS = [
+    "/home/smarton/fasth3/data/exabox/t767-batch-1127T100356",
+    "/home/smarton/fasth3/data/t767/report767.txt",
     T + "/NOTES.md",
     "/home/smarton/fasth3/data/t767/out_base_ab10_1795777842_r1/results.jsonl",
     "/home/smarton/fasth3/data/t767/out_s2nc_ab10_1795777842_r1/results.jsonl",
@@ -143,37 +148,40 @@ def main():
         r = dict(base)
         r.update({
             "status": "waiting",
-            "summary": ("The 10 s same-job A/B is in (blx04 job 791, two rounds): the first kernel cut (d149eaae9a9c) lowers the op by 2.4% at density "
-                        "0.2 (10.36 -> 10.11 ms), 1.8% at 0.1, 2.4% at 0.3 and 1.0-1.3% on the real Sol tau 1.0 mask, against a 25% minimum, so no "
-                        "PR is opened. The op at 10 s costs about 6.0 ms + 21.5 ms x density (dense 23.49): the per-block part is near the ideal and "
-                        "the fixed part (gather gate 3.9 ms, second K/V pass 2.3 ms, fixed costs 1.1 ms) is the whole gap. Review (opus, fresh "
-                        "context): no block; its stale-comment notes are fixed in 43c58ec30684; ttp checks pass on that head (3 of 3). Notes are "
-                        "committed (12ce01299438 and later). Still out, on exabox run t767-batch-1127T100356 (job 240607 queued behind other FastH3 "
-                        "jobs): the 6 s A/B and the nightly sparse tests on the cut (subset, subset with the second round forced, whole file). I "
-                        "took the units that would repeat finished rounds (ab10.2, ab6.2, p10, p6) out of its list, so 2-3 jobs are left "
-                        "instead of 6-7."),
-            "waiting_for": "exabox run t767-batch-1127T100356: units ab6.1, ns:s2nc, ns:s2f, nf:s2nc (job 240607 pending on bh-glx-120-a07u08 behind other FastH3 jobs), or 05:25 PST, whichever is first",
+            "summary": ("The before/after rows are all in. 10 s (blx04 job 791, two rounds, and exabox job 240299): the first kernel cut "
+                        "(d149eaae9a9c) lowers the op by 2.4% at density 0.2 (10.36 -> 10.11 ms), 1.8% at 0.1, 2.4% at 0.3 and 1.0-1.3% on the "
+                        "real Sol tau 1.0 mask. 6 s (exabox job 240607): 2.7% at density 0.2 (4.80 -> 4.67 ms, 0.39 of dense 11.84), 2.2% at 0.1, "
+                        "3.1% at 0.3, 2.1% on Sol tau 1.0. Against a 25% minimum, so no PR is opened. The op at 10 s costs about 6.0 ms + 21.5 ms "
+                        "x density: the fixed part (gather gate 3.9 ms, second K/V pass 2.3 ms, fixed costs 1.1 ms) is the whole gap. Review "
+                        "(opus, fresh context): no block; ttp checks pass on 43c58ec30684. Still out: the nightly sparse tests on the cut. Their "
+                        "three units failed in job 240607 on my job script, not on a test: the id collection printed no ids (pytest.ini's -vv "
+                        "needs --collect-only -qqq, not -q; checked on CPU). I fixed job.sh in the run folder and exa767.sh, and moved the three "
+                        "try markers aside, so job 240658 (queued) runs them. The finish is mechanical: final767.sh writes the final hand-off."),
+            "waiting_for": "exabox run t767-batch-1127T100356: units ns:s2nc, ns:s2f, nf:s2nc (job 240658 pending on bh-glx-120-a07u08 behind other FastH3 jobs), or 05:40 PST, whichever is first",
             "wait_kind": "self",
-            "retry_after_s": 1800,
+            "retry_after_s": 1500,
             "retry_when": "bash %s/probe767.sh %s 99 || test \"$(date +%%s)\" -ge %d" % (T, SUB, bound),
-            "on_pass_cmd": "bash %s/wake767.sh %s" % (T, SUB),
+            "on_pass_cmd": "bash %s/final767.sh %s %d" % (T, SUB, bound),
             "wake_tier": "standard",
-            "next_step": ("Read /home/smarton/fasth3/data/t767/report767.txt (6 s A/B table, the third 10 s round from exabox job 240299, nightly "
-                          "counts of ns:s2nc, ns:s2f, nf:s2nc), judge the nightly result, then write the final hand-off with "
-                          "`python3 %s/mkresult767.py final <six.txt> <nightly.txt> [nightly_ok]`; units still out at 05:25 PST are named as "
-                          "the one step left." % T),
-            "eta": "2026-11-27T05:00:00-08:00",
-            "eta_basis": "job 240607 starts after two queued 10 min FastH3 jobs on bh-glx-120-a07u08 (about 04:00 PST) and runs ab6.1; one or two reruns of 10 min follow, each behind other FastH3 jobs. Likely 05:00 PST, conservative 05:50 PST; the wake fires at 05:25 PST at the latest so the hand-off is in before 06:00 PST.",
+            "next_step": ("Only if final767.sh exits 1 (a failed or resultless nightly test, a fail marker, or the run ended unfinished before "
+                          "05:40 PST): read /home/smarton/fasth3/data/t767/final767.out and report767.txt, judge it, then write the final "
+                          "hand-off with `python3 %s/mkresult767.py final /home/smarton/fasth3/data/t767/final/six.txt "
+                          "/home/smarton/fasth3/data/t767/final/nightly.txt [nightly_ok]`. No resubmit, no new measurement." % T),
+            "eta": "2026-11-27T05:20:00-08:00",
+            "eta_basis": "job 240658 waits behind two or three queued 10 min FastH3 jobs on bh-glx-120-a07u08 (start about 04:40 PST) and runs the two subset units; the whole-file unit may need one more 10 min job behind others. Likely 05:20 PST; at 05:40 PST the finish script hands off with what is in, before 06:00 PST.",
             "cells": ["profile_10s", "op_d01", "op_d02", "op_d03"],
             "self_check": ("ttp checks: 3 of 3 passed on 43c58ec30684 (and on d149eaae9a9c before the comment fix). Ponytail lane (opus, fresh context, "
                            "spec + diff ce7d111b5cdd..d149eaae9a9c): no block finding; one fix (the second round needs a test that forces it: unit "
-                           "ns:s2f, still queued); three stale comments, fixed in 43c58ec30684 (comment-only). tp-commit --check lists none of "
-                           "mine. Nightly sparse tests on the cut have not run yet."),
+                           "ns:s2f, still queued); three stale comments, fixed in 43c58ec30684 (comment-only). final767.py's three exit paths "
+                           "(green, unfinished, failed) checked on a made-up copy; the -qqq id listing and the status parser checked on CPU with "
+                           "the repo's pytest.ini. tp-commit --check lists none of mine. Nightly sparse tests on the cut have not run yet."),
         })
     else:
         six = open(sys.argv[2]).read().strip()
         nightly = open(sys.argv[3]).read().strip()
         ok = len(sys.argv) > 4 and sys.argv[4] == "nightly_ok"
+        jf = os.path.join(os.path.dirname(os.path.abspath(sys.argv[2])), "jobs.txt")
+        jobs = " " + open(jf).read().strip() if os.path.exists(jf) else ""
         r = dict(base)
         r.update({
             "status": "done",
@@ -184,7 +192,7 @@ def main():
                         "the per-block part is near the ideal; the fixed part (gather gate 3.9 ms, second K/V pass 2.3 ms, fixed costs 1.1 ms) "
                         "is the whole gap, and a one-block-per-row mask already costs 0.31 of dense. Nightly sparse tests: " + nightly + " "
                         "6 s: " + six.splitlines()[0][:200] + " Two follow-ups carry the redesign (one K/V pass at 10 s and a gather that does "
-                        "not gate pass 1; model: about 1184 ms per step, 1.59x, if both deliver) and the ltx-rt landing spec."),
+                        "not gate pass 1; model: about 1184 ms per step, 1.59x, if both deliver) and the ltx-rt landing spec." + jobs),
             "message": MESSAGE.format(table10=TABLE10, six=six, nightly=nightly, branch=BRANCH, head=HEAD),
             "cells": ["profile_10s", "op_d01", "op_d02", "op_d03"] + (["nightly_sparse"] if ok else []),
             "self_check": ("ttp checks: 3 of 3 passed on 43c58ec30684. Ponytail lane (opus, fresh context, spec + diff ce7d111b5cdd..d149eaae9a9c): "
