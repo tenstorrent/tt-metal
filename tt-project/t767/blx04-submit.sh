@@ -17,6 +17,8 @@ ttp occupancy blx04 --step test >/dev/null || { echo "blx04 held by a live strea
 for i in $(seq 72); do
   hold=0
   for f in $P/t764/chain764*.state; do
+    # only a live chain turns its cell into a job (chain764b died refused at 21:38 PST 11-26, #777 relaunches it)
+    pgrep -f "t764/$(basename $f .state).sh" >/dev/null || continue
     case "$(tail -1 "$f" 2>/dev/null | cut -f2)" in pending|refused) hold=1;; esac
   done
   [ $hold = 1 ] || break; sleep 10

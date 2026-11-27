@@ -34,6 +34,7 @@ wait764() {
   local f i
   for i in $(seq 72); do
     for f in /home/smarton/fasth3/tt-metal/tt-project/t764/chain764*.state; do
+      pgrep -f "t764/$(basename $f .state).sh" >/dev/null || continue  # a dead chain submits nothing
       case "$(tail -1 "$f" 2>/dev/null | cut -f2)" in pending|refused) sleep 10; continue 2;; esac
     done
     return 0

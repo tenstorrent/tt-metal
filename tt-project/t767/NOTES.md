@@ -84,7 +84,7 @@ Findings:
   the goal needs the floor near the gather time. User #999 line: 1.55x per step = about 13.3 ms saved per layer against
   dense 24.2 (op + pre-pass), so the op alone at about 8.5-9.5 ms on Sol masks.
 
-## Step 2 profile 3 (stage timing; started 21:53 PST): chain `chain767d` (run 2955), plan `profile3.plan`
+## Step 2 profile 3 (stage timing; started 21:53 PST): chain `chain767e` (run 2955), plan `profile3.plan`
 - Snapshot `prof`: `t767_prof.hpp` + marks put in by `prof767.py` (slot map in that file and `reduce767.py`), DRAM
   device profiler (`run767.sh` sets the env for `prof*` snapshots; CSV moved to `<out>/profile_log_device.csv`).
 - Reduce: `python3 tt-project/t767/reduce767.py /home/smarton/fasth3/data/t767/out_prof_<tag>`.
@@ -102,6 +102,25 @@ Findings:
   3. Head-group piece union (reader skips read + multicast, members skip wait + pop): 8-16% of pieces on Sol masks.
 - Kernel-only edits: new snapshot (`snap767.sh <name>`, edit the worktree first or the snapshot copy for ablations).
   Factory edits: commit + rebuild (`build767.sh`), never while my jobs are queued.
+
+## Floor cause from the code (22:00 PST, read not measured; profile 3 must confirm)
+- The stream is dense whatever the mask. Reader (sparse_ring_reader.cpp about l.667): chain / group members "stream
+  every piece holding a live block of this shard" (`group_mcast = use_head_chain`): every piece is multicast to and
+  popped by every member core. So `kept:diag` also carries the full stream; `nostep` rand1 7.50 = diag 7.20 shows
+  only that member tables + pops add 0.3 ms. (My earlier reading "the stream costs 0.3 ms" was wrong.)
+- The 10 s shape very likely runs 2 passes. Per resident slot in L1: q_in 16,384 + prev_out 32,768 (Float32) +
+  sum_in 8,192 + max_A, exp_max_diff, stats_in 12,288 = 69,632 B. Fixed: K/V 3 pages 208,896 B, qk_im 131,072 B,
+  plan/out/bias about 30-40 KB. BH L1 about 1.45 MB usable (estimate) -> 15-16 slots. 9600 rows: 2100 chunks x 14
+  heads over about 105-110 cores = 20 per core -> 2 passes of 10; 6144 rows: 13 -> 1 pass. Factory: "a pass
+  re-streams every piece and repeats every step's fixed cost". Pass 1 hides under the gather (3.9 ms); pass 2 is
+  fully exposed: floor 7.2 at 10 s against 2.82 at 6 s (gather 2.50).
+- Piece skipping cannot follow density on random masks: P(core needs a piece) = 1 - 0.8^(40..80) = 1 at d 0.2.
+- Options weighed: one pass at 20 slots needs <= 56.8 KB per slot (shared exp_max_diff + stats_in scratch saves
+  8,192 B per slot, group cap 2 saves 65 KB, 2 K/V pages 70 KB: still about 30 KB short; prev_out bf16 would fit but
+  changes numerics). Else make pass 2 cheaper: whatever bounds its stream (profile slots 23-26), mask reads (slot
+  19: 20 chunks x 8 iterations of read + barrier per core), wider pieces (k_chunk 512: -10% rand0.2, -4% Sol).
+- If pass 2's cost went away: rand0.2 10.34 -> about 7.3 (-29%), Sol 11.7 -> about 8.7 (-26%), rand0.1 -> about 5.2.
+- 22:04 PST: chain767e's first job waits behind FastH3 job 696 (t773 time-243); chain_job retries every 300 s.
 
 ## #768 (not started)
 - CPU go/no-go needs post-RoPE Q/K dumps: #764's chain764b writes `qk_sol_tau1.0_step<S>_layer<L>.pt` under
