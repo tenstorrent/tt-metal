@@ -464,10 +464,19 @@ class TtSlicedRoutedExperts:
         [S / sp, topk] uint16, both TILE as the gate returns them. Returns [1, 1, S / sp, emb / tp] TILE."""
         marks = [("start", time.perf_counter())]
 
+        controller, layer = getattr(self, "trace_marks", None) or (None, -1)
+
         def mark(name):
             if self.stage_times and not MOCK:
                 ttnn.synchronize_device(self.mesh_device)
                 marks.append((name, time.perf_counter()))
+            # (splits a capture only with the stage marks on: utils/sub_device_trace.py. The path's last stage is
+            # closed by the layer's own mark "sliced": a segment with no device work cannot be closed.)
+            if controller is not None and not name.startswith("reduce-scatter over the hidden"):
+                controller.mark(("sl " + name, layer))
+
+        if controller is not None:
+            controller.mark(("sl (shared expert, TP gather of x: before the path)", layer))
 
         routing = self.routing_setup(
             ttnn_top_k_experts_indices=indices,

@@ -1040,6 +1040,8 @@ class TtMoe(LightweightModule):
                 topology=self.tp_topology,
                 num_workers_per_link=8,
             )
+        # (measurement: with the stage marks the sliced path marks its own stages too, "sl <stage>")
+        self.hy4_sliced.trace_marks = (self._trace_controller, getattr(self, "layer_idx", -1))
         routed_output = self.hy4_sliced(x, scores, indices)
         if self._trace_controller is not None:  # (the shared expert, the TP gather of x, the sliced routed experts)
             self._trace_controller.mark(("sliced", getattr(self, "layer_idx", -1)))

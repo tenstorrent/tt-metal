@@ -191,12 +191,21 @@ def test_sliced_layer_chip_local(device):
         # the op takes rank-2 weights: the views reshaped (no copy: the address must stay the view's)
         r2 = lambda views: [ttnn.reshape(v, (v.shape[-2], v.shape[-1])) for v in views]
         g2, u2, d2 = r2(g_views), r2(u_views), r2(d_views)
+        if os.environ.get("HY4_SHARE_FUSED_OWN", "0") == "1":
+            # the same weights as 64 x 3 tensors of their own (not views of the shared tensor): is it the views?
+            own = lambda w: ttnn.from_torch(
+                w.T.contiguous(), dtype=ttnn.bfloat4_b, layout=ttnn.TILE_LAYOUT, device=device, memory_config=dram
+            )
+            g2 = [own(gate[e]) for e in range(LOCAL)]
+            u2 = [own(up[e]) for e in range(LOCAL)]
+            d2 = [own(dn[e]) for e in range(LOCAL)]
+            logger.info(f"HY4_G50P local moe_fused_swiglu on tensors of its own: {g2[0].shape} {d2[0].shape}")
         logger.info(
             f"HY4_G50P local rank-2 views: addresses {[v.buffer_address() for v in g2[:3]]} against the views' "
             f"{[v.buffer_address() for v in g_views[:3]]}; {g2[1].shape} {g2[1].memory_config().memory_layout}"
         )
-        assert all(a.buffer_address() == b.buffer_address() for a, b in zip(g2 + u2 + d2, g_views + u_views + d_views))
-
+        if os.environ.get("HY4_SHARE_FUSED_OWN", "0") != "1":
+            assert all(a.buffer_address() == b.buffer_address() for a, b in zip(g2 + u2 + d2, g_views + u_views + d_views))
         def fused():
             ttnn.experimental.deepseek_prefill.moe_fused_swiglu(
                 buffer,
