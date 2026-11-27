@@ -333,12 +333,14 @@ converted caches into that node's page cache, which helps the next device job on
   such a node in `move` and in `auto`; each job records the node's `root_pct=` in `nodes/<node>.txt`.
 - **No `df` or `du` check of `/` in your job script:** the wrapper checks disk (`/data` in `fh-job.sbatch`). A
   script that carries `df --output=pcent / ... -le NN ... exit` runs only on nodes at or under NN%.
-- **`exabox-login` does not answer** (the tunnel is kept by the user's Mac; down from about 06:00 PST 11-27):
-  the wrapper ends with rc 255 in under a minute (ssh options in one place, `SSHO` in `submit.sh`). Wait with
-  `retry_when: tt-project/harness/bin/fasth3-box-health exabox || exit 1` (one ssh to the login node, at most
-  15 s, the same probe the 10-min health check `fasth3-health-exabox` runs: exit 0 once the tunnel answers, 1
-  with a line naming the tunnel while it is down); put it only on the exabox step, never on a task's blx04 or
-  CPU-only steps. Jobs already queued keep running and end by themselves.
+- **`exabox-login` does not answer** (from about 06:00 PST 11-27 the login node refused new ssh connections,
+  "Exceeded MaxStartups": exabox infra, not the tunnel, user msg #1120): the wrapper ends with rc 255 in under
+  a minute (ssh options in one place, `SSHO` in `submit.sh`). Wait with
+  `retry_when: /home/smarton/fasth3/tt-metal/tt-project/harness/bin/fasth3-exabox-conn up` (exit 0 once
+  FastH3's one shared connection is live; it opens no connection, and neither does the 10-min health check
+  `fasth3-health-exabox`; only schedule `exabox-conn` opens one, so never probe with an ssh of your own); put
+  it only on the exabox step, never on a task's blx04 or CPU-only steps. Jobs already queued keep running and
+  end by themselves.
 - **Pre-check and stage a new node:** `tt-project/t800/stage.sh` (pre-check `jobs/node-check.sh`, cold-start
   `jobs/warm-node.sh`, then one batched job); only task #800 or its follow-up runs it.
 
