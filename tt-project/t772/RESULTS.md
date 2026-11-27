@@ -111,7 +111,77 @@ commits a182fbb4a6a5 + 9142aca30618): **pre-fix: speed only**, their PSNR and au
 | lightx2v_f243 | hf1 | fl2v | 2 | 2594.2 | 1710.0 | 1.517 | 9.972 | 1.362 |  | 25.8 {'0': 25.56, '1': 26.04} | 0.7324 {'0': 0.7426, '1': 0.7221} |
 
 First-pass marks (PSNR >= 23 dB and audio cosine >= 0.88 against dense, both tasks):
-- LightX2V `hf` at 6 s passes on seeds 0 and 1 (t2v 29.5 dB / 0.957, fl2v 32.5 dB / 0.885). Every other LightX2V arm
-  fails on one mark (tau05 fl2v audio 0.761, d1 t2v 21.5 dB, hf1 audio 0.64-0.83, all 13-17 dB).
+- LightX2V `hf` at 6 s passes on seeds 0 and 1 (t2v 29.5 dB / 0.957, fl2v 32.5 dB / 0.885); on 5 seeds its fl2v audio
+  misses the mark (next section). Every other LightX2V arm fails on one mark (tau05 fl2v audio 0.761, d1 t2v 21.5 dB, hf1 audio 0.64-0.83, all 13-17 dB).
 - HyperFlow: no arm passes (best d2 fl2v 21.5 dB / 0.878; tau05 fl2v 20.5 dB / 0.947; t2v 16-20 dB on every arm).
 - hf.r2 against hf at 243 frames is the pre-fix repeat of one seed (24.9-28.5 dB): the race #794 fixes.
+
+## LightX2V `hf` on 5 seeds, 6 s and 10 s, as of 05:20 PST 11-27 (run 3074)
+`hf` = 2 dense steps of 4, 2 dense layers, tau 1.0, no sinks (`H3_SOL_ATTN=1 H3_SOL_DENSE_STEPS=2 H3_SOL_DENSE_LAYERS=2
+H3_SOL_SINKS=0`). blx04 broker jobs 795 + 808 (158 frames) and 798 + 810 (243 frames; job 810 ran dense seeds 2-4 and
+all 5 `hf` seeds with the pre-pass race fix, commits a182fbb4a6a5 + 9142aca30618, box tag `blx04 fix794`). Weights:
+base /home/smarton/models/minimax-h3 with LoRA minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16. Medians over the seeds.
+
+| cell | arm | task | n | ms/step dense | ms/step sparse | x step | clip s | x clip | PSNR dB (seeds 0-4) | audio cos (seeds 0-4) | marks |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| lightx2v_f158 | dense | t2v | 5 | 1190.8 | - | 1.0 | 6.185 | 1.0 | | | |
+| lightx2v_f158 | dense | fl2v | 5 | 1302.2 | - | 1.0 | 6.925 | 1.0 | | | |
+| lightx2v_f158 | hf | t2v | 5 | 1190.8 | 829.8 | 1.435 | 5.316 | 1.163 | 30.11 (29.73, 29.32, 29.98, 30.93, 30.6) | 0.9347 (0.9639, 0.9496, 0.9246, 0.9017, 0.9336) | pass |
+| lightx2v_f158 | hf | fl2v | 5 | 1302.2 | 951.0 | 1.369 | 6.158 | 1.125 | 32.2 (32.49, 32.46, 31.91, 31.55, 32.57) | 0.8733 (0.8706, 0.8993, 0.8637, 0.7928, 0.94) | audio fails |
+| lightx2v_f243 | dense | t2v | 5 | 2236.0 | - | 1.0 | 11.715 | 1.0 | | | |
+| lightx2v_f243 | dense | fl2v | 5 | 2596.5 | - | 1.0 | 13.92 | 1.0 | | | |
+| lightx2v_f243 | hf | t2v | 5 | 2236.0 | 1554.8 | 1.438 | 9.39 | 1.248 | 30.36 (31.6, 30.49, 30.94, 29.86, 28.9) | 0.8787 (0.9326, 0.8656, 0.8765, 0.8919, 0.8271) | audio fails by 0.001 |
+| lightx2v_f243 | hf | fl2v | 5 | 2596.5 | 1706.3 | 1.522 | 10.831 | 1.285 | 32.4 (32.62, 32.75, 31.81, 33.02, 31.78) | 0.8567 (0.9181, 0.9018, 0.7994, 0.8682, 0.796) | audio fails |
+
+Dense + sparse steps: dense 4 + 0, `hf` 2 + 2. Stills (dense | hf at mid clip) for all 5 seeds and both tasks:
+/home/smarton/fasth3/data/t772/out/stills/lightx2v_f{158,243}_hf_{t2v,fl2v}_s{0..4}.png; the two looked at
+(f158 t2v s1, fl2v s3) show the same scene with no visible loss.
+
+Where the clip time goes (medians per column; to step 1 = prompt, setup and step 1; steps 2-4; after denoise = decode, export):
+
+| cell | task | arm | to step 1 s | step 2 s | step 3 s | step 4 s | after denoise s | sum s | clip s | residue s |
+|---|---|---|---|---|---|---|---|---|---|---|
+| f158 | t2v | dense | 1.518 | 1.191 | 1.191 | 1.191 | 1.083 | 6.174 | 6.185 | 0.011 |
+| f158 | t2v | hf | 1.516 | 1.192 | 0.832 | 0.829 | 0.937 | 5.306 | 5.316 | 0.010 |
+| f158 | fl2v | dense | 2.051 | 1.304 | 1.301 | 1.303 | 0.960 | 6.918 | 6.925 | 0.007 |
+| f158 | fl2v | hf | 2.019 | 1.300 | 0.954 | 0.948 | 0.950 | 6.171 | 6.158 | -0.013 |
+| f243 | t2v | dense | 2.575 | 2.236 | 2.236 | 2.230 | 2.471 | 11.748 | 11.715 | -0.033 |
+| f243 | t2v | hf | 2.568 | 2.240 | 1.554 | 1.555 | 1.448 | 9.366 | 9.390 | 0.024 |
+| f243 | fl2v | dense | 3.385 | 2.596 | 2.597 | 2.597 | 2.742 | 13.917 | 13.920 | 0.003 |
+| f243 | fl2v | hf | 3.367 | 2.596 | 1.712 | 1.704 | 1.450 | 10.829 | 10.831 | 0.002 |
+
+The residue is the medians being taken per column. Sol's own saving is the two sparse steps: 0.72 s (t2v) and 0.70 s
+(fl2v) at 6 s, 1.36 s and 1.78 s at 10 s. At 10 s the stage after denoise is 1.44-1.47 s on some clips and 2.1-3.4 s
+on others in every arm (dense: 9 of 10 clips slow; hf: 9 of 10 fast; d1 and hf1 mixed), so 1.0-1.3 s of the 10 s clip
+difference in the first table is that stage, not Sol. Counting the steps only: 6 s 6.19 -> 5.47 s (1.13x) and
+6.93 -> 6.22 s (1.11x); 10 s 11.72 -> 10.36 s (1.13x) and 13.92 -> 12.14 s (1.15x). Denoise alone (4 steps): 1.18x and
+1.16x at 6 s, 1.18x and 1.21x at 10 s, against the 1.3x target; no arm reaches 1.55x per sparse step
+(best 1.52x, fl2v at 10 s).
+
+First gen after a change of Sol request, kernels already compiled (kind cold): 5.90, 6.73 s (t2v) and 6.83, 7.09 s
+(fl2v) at 6 s; 12.11 and 12.76 s at 10 s. Dense first gens after model load: 26-30 s (t2v), 12-18 s (fl2v) at 6 s.
+
+## Verdict per model (05:20 PST 11-27): Sol stays off by default everywhere
+Marks: mean PSNR >= 23 dB and mean audio cosine >= 0.88 against dense, both tasks, then VBench and the look.
+- LightX2V (4 forwards): `hf` passes video at 6 s and 10 s on 5 seeds (30-32 dB) and the audio mark only on t2v at
+  6 s; fl2v 6 s 0.873, t2v 10 s 0.879, fl2v 10 s 0.857. Not passed: stays dense. `d2` (2 dense steps with sinks) on 5
+  seeds is queued (chain line lx5d2); VBench for dense and `hf` at 6 s is running (vbench_lightx2v_f158.hf.txt).
+- HyperFlow (8 forwards): no arm passes at 6 s on 2 seeds (best d2 fl2v 21.5 dB / 0.878). Stays dense.
+- 10Eros-Max (8 and 4 forwards): no arm passes at 6 s on 2 seeds (best eros4 d1 20.2 dB / 0.90). Stays dense.
+  Measured on beta7 (10Eros_Max_h3_8stepTURBO_beta7_fix1.safetensors); the v1.0 row (d1 and dense) comes from the
+  card-arms task (#807).
+- Base H3 (50 steps): nv10 21.7 dB / 0.51 on one seed. Stays dense.
+- Sent to sulphur as notes 18bc81e5b8459c41 and e07e5a6ca634c8e6 (the second corrects the 10 s clip times).
+
+Serving cost that a default-on would also have to solve: the pipeline keeps one Sol request (rows per device, packed
+length, sink length) and the sparse op compiles the packed length into its kernels, so each new prompt length pays a
+compile, one untraced gen and a recapture, and warm-up over several rungs captures little (each rung is a new request).
+
+## Exabox (10Eros-Max, 243 and 158 frames): no Sol rows
+Runs t772-b243-1127T102559 (Slurm jobs 240290 build, 240550, 240601, 240646, 240683 on bh-glx-120-a07u02) and
+t772-c158-1127T102905 (240294 build, 240575, 240643 on bh-glx-120-a07u08) ended with only 2 timed dense gens at 243
+frames. The last job of each made no progress: `[exa772] pytest rc=124 passed=0, timed gens 2 -> 2, kernel cache
+0 M -> 0 M, arms left: 7` then `no progress in this job (no new timed gen, no new kernels): failed`, `T772_EXIT=6`
+(c158: `pytest rc=0 passed=1, timed gens 2 -> 2, kernel cache 2165 M -> 0 M, arms left: 8`). The kernel cache did not
+survive between jobs there, so a cold Sol arm does not fit a 10-minute job. Logs:
+/home/smarton/fasth3/data/exabox/t772-b243-1127T102559/ and .../t772-c158-1127T102905/.
