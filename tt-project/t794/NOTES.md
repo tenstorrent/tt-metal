@@ -2,6 +2,25 @@
 
 Times are PST (2026-11-27).
 
+## Final state (03:55 PST 11-27): fix proven at 243 frames on two boxes; the 158-frame check is the one open item
+
+- Cause: the K gather of the next block was not held behind a ring barrier (section "Suspected cause").
+- Fix: commit a182fbb4a6a5 (+ docstring 9142aca30618) on `ttp/t794-sol-at-10-s-two-runs-of-one-seed-differ-`,
+  base f5a3c0431f34. Sol path only (H3_SOL_ATTN=1, default off). Not pushed: the review lands it.
+- 243 frames: fix 5 of 5 gens equal the reference md5 1751e9fdbd54f95cab94b9edd49faec1 (exabox job 240214: 3,
+  blx04 job 796: 2); base 3 of 3 differ (19.72, 18.26, 19.1 dB). Same md5 on both boxes.
+- Per step: blx04 1414 (base) vs 1414 and 1415 (fix); exabox 1476 and 1485 (base) vs 1484, 1493, 1495 (fix).
+- 158 frames with the fix: NOT measured. Job 796 died at its first 158-frame gen, in my driver (below). All 4
+  device jobs of the spec are used, so no fifth job from this task. Ready to run for whoever is given one job:
+  `ttp detach chain794 --idle-ok "waits on the blx04 broker" -- bash tt-project/t794/chain794.sh 158`
+  (spec-158.txt, `run794.sh 158`: one load, 158 frames only, plan sync,plain,fix,fix,plain,fix, about 160 s;
+  device-lint passes at 03:50 PST). Result: /home/smarton/fasth3/data/t794/out/t794-158/result-<pid>.json,
+  every `fix` gen must have `same_as_ref` true. Known before the fix: 15 of 15 gens equal at 158 (job 699, #773).
+- Hash arm (mask-hash-243-gen1-vs-gen2): never reached, dropped. The barrier on the K gather alone restores the
+  reference, which already places the first differing tensor at the gathered K's buffer.
+
+The sections below are the history, oldest first.
+
 ## State (01:45 PST)
 
 - Fix and CPU test: commit a182fbb4a6a5 on `ttp/t794-sol-at-10-s-two-runs-of-one-seed-differ-` (base f5a3c0431f34).
@@ -130,8 +149,44 @@ the fault was first seen there, and exabox would need the 158-frame kernels comp
 - Results: /home/smarton/fasth3/data/t794/out/t794/result-<pid>.json, hashes-<pid>.json, progress.json;
   log /home/smarton/fasth3/data/t794/out/run-<n>.log. Chain: t794/chain794.log, chain794.state, chain794.done.
 
-### Next step on wake
-1. `cat t794/chain794.done t794/chain794.log`; read result-*.json (same_as_ref per gen, first_diff of the hash gen).
-2. If the job was killed: `rm -f worktrees/t794/models/tt_dit/tests/models/minimax_h3/test_t794_drive.py`.
-3. Fill the cells fix-158-md5 and mask-hash-243-gen1-vs-gen2, write the rows here, tp-commit, obligation o93
-   receipt, hand off done. No fifth device job: the spec caps them at 4. The review lands the fix; no push from here.
+### Result of the last job: blx04 broker job 796 (g15blx04, ended 03:38 PST, 215 s on the device, queued 813 s)
+Tree 9142aca30618 (Python) on built tree worktrees/t764, seed 0, 9 steps, 243 frames, model load 62.6 s.
+
+| gen | mode | md5 video | same as reference | PSNR | ms/step | whole gen |
+|---|---|---|---|---|---|---|
+| 0 | sync (reference) | 1751e9fdbd54f95cab94b9edd49faec1 | - | - | 1537 | 42.3 s (first gen) |
+| 1 | plain (base code) | b95ce91ba22a7b4cbdbfea0db474e2a6 | no | 19.1 dB | 1414 | 15.5 s |
+| 2 | fix | 1751e9fdbd54f95cab94b9edd49faec1 | yes | - | 1414 | 15.7 s |
+| 3 | fix | 1751e9fdbd54f95cab94b9edd49faec1 | yes | - | 1415 | 14.4 s |
+
+- Per-step lines, verbatim. plain: `denoise breakdown: preamble 0.1s (rope 0.0s) | first step 1.4s | steady 9.9s
+  over 7 steps (1414 ms/step)`. fix: `preamble 0.1s (rope 0.0s) | first step 1.5s | steady 9.9s over 7 steps
+  (1414 ms/step)` and `first step 1.4s | steady 9.9s over 7 steps (1415 ms/step)`.
+- Reconciled: 9 steps = first step 1.4-1.5 s + 7 steady steps 9.9 s + the last step, about 12.8 s of denoise in
+  both arms; the rest of the 14.4-15.7 s is text encode, VAE and audio decode, which the fix does not touch.
+- Audio md5 of both fix gens ec2dc0813e9d743c8d96d01c243bcfce (= reference and = exabox); plain 8ca244ec...
+- The reference md5 is the same as on exabox and as task 773's first gen on blx04.
+- Barrier count per fix gen: 400 K gathers with the barrier, 400 V gathers without.
+- Files: /home/smarton/fasth3/data/t794/out/t794/result-3776120.json, progress.json; log out/run-0.log.
+
+Why the job ended "failed" (exit 1) after gen 3: the plan's next entry was `sync@158`. Its denoise ran (`steady
+6.1s over 7 steps (877 ms/step)`), then the audio decode raised. First error line (run-0.log:864):
+`E   RuntimeError: audio CCL is not prepared for this decoder/shape; warm before capture`
+(models/tt_dit/models/audio_vae/vocoder_ltx.py:497). With LTX_TRACED=1 the audio decoder keeps the trace of the
+first clip length and refuses a second shape in the same model load. A fault of my mixed-length plan, not of the
+fix: task 773's job 699 ran 158 frames alone. Last lines of the log:
+```
+FAILED ../../../tt-metal/tt-project/worktrees/t794/models/tt_dit/tests/models/minimax_h3/test_t794_drive.py::test_t794_eros[blackhole-4x8] - RuntimeError: audio CCL is not prepared for this decoder/shape; warm before capture
+================== 1 failed, 2 warnings in 205.93s (0:03:25) ===================
+BuildKernels | JIT cache stats: 1428/1448 hits (98.6%)
+Device | Closing user mode device drivers
+UMD | Cluster destructor completed.
+[t794] rc=1 plan 0 -> 4
+T794_EXIT=1
+```
+Broker after the job: device healthy, no reset needed.
+
+Device jobs used: 4 of 4 (exabox 240145, 240177, 240214 on bh-glx-120-a07u02; blx04 796). Nothing of this task
+runs on any box (blx04 broker at 03:52 PST: jobs 795-798 all ended, none of this task queued; exabox run
+t794-cause-1127T093130 ended 02:57 PST by `exabox/submit.sh status`; no chain794, run794 or h3-794 process here).
+run794.sh now takes the clip length as its argument and runs one length per job.

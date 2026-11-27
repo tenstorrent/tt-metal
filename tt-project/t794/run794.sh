@@ -1,7 +1,9 @@
 #!/bin/bash
 # t794 blx04 broker job: does the K-gather barrier make the 10 s Sol clip repeat on blx04, where task 773 first saw
 # two gens of one seed differ, and is the 6 s clip still the same? One model load, one seed, the gens of T794_PLAN
-# (test_t794_drive.py). Built tree (read only): worktrees/t764 (dd353bb06b04: ttnn and tt_metal equal f5a3c0431f34).
+# (test_t794_drive.py). Argument: clip length in frames (none: 243; `158`: the 6 s check, results in out/t794-158).
+# One length per job: with LTX_TRACED=1 the audio decoder refuses a second shape in one model load (job 796).
+# Built tree (read only): worktrees/t764 (dd353bb06b04: ttnn and tt_metal equal f5a3c0431f34).
 # Python under test: worktrees/t794 at HEAD 9142aca30618. Kernel cache: a hard-link copy of t773's (warm at both
 # lengths). Disk is checked before the submit (chain794.sh), not here. The job ends itself before 600 s; a resubmit
 # after a preempt goes on where it stopped (out/t794/progress.json).
@@ -24,8 +26,10 @@ export H3_SOL_ATTN=1 MINIMAX_H3_MODEL_PATH=/home/smarton/models/minimax-h3
 export H3_TRANSFORMER_FILE=/home/smarton/models/10eros-max/10Eros_Max_h3_8stepTURBO_beta7_fix1.safetensors
 export H3_TRANSFORMER_LAYOUT=comfy_pruned MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1
 export TT_DIT_CACHE_DIR=/home/smarton/fasth3/data/t648/dit_cache/eros MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1
-OUT=$R/out; export T794_FRAMES=243 T794_DEADLINE=$((END - 45)) T794_OUT=$OUT/t794 T794_HASH_FWDS=${T794_HASH_FWDS:-1}
-export T794_PLAN=${T794_PLAN:-sync,plain,fix,fix,sync@158,fix@158,fix@158,plain@158,synchash,hash}
+OUT=$R/out; export T794_FRAMES=${1:-243} T794_DEADLINE=$((END - 45)) T794_OUT=$OUT/t794${1:+-$1}
+export T794_HASH_FWDS=${T794_HASH_FWDS:-1}
+if [ -n "$1" ]; then DEF=sync,plain,fix,fix,plain,fix; else DEF=sync,plain,fix,fix,synchash,hash; fi
+export T794_PLAN=${T794_PLAN:-$DEF}
 T=$W/models/tt_dit/tests/models/minimax_h3; DRV=$T/test_t794_drive.py
 for f in $B/ttnn/ttnn/_ttnn.so $B/build_Release/lib/_ttnncpp.so $MINIMAX_H3_MODEL_PATH/transformer $H3_TRANSFORMER_FILE \
     $H3_TRANSFORMER_FILE.sha256ok $TT_METAL_CACHE $TT_DIT_CACHE_DIR; do
