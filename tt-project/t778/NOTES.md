@@ -47,6 +47,13 @@ run and records progress on order o93 every 100 min; it ends when the run ends o
 
 ## Next step (on the wake)
 
+0. Since 23:10 PST 11-26 the wait ends model-free: once `submit.sh status smoke6s-1127T065117` exits 0 the daemon
+   runs `tt-project/t778/finish778.sh smoke6s-1127T065117` (the hand-off's `on_pass_cmd`). It does steps 1, 2, 3
+   and 5 below, but only on a clean pass (`RUN_RC=0`, pytest `1 passed`, two timed gens with ms/step in
+   300-4000, the clip's md5, none of the run's jobs left in squeue): it fills EXABOX.md, appends "Result" here,
+   commits and writes the `done` hand-off. On anything else it exits 1 printing `run.rc`, the driver log's tail
+   and the last job log's first error line and last 20 lines: a worker then does step 4. Safe to run twice.
+
 1. `tt-project/exabox/submit.sh status smoke6s-1127T065117` (exit 0 = ended), then
    `tt-project/exabox/submit.sh fetch smoke6s-1127T065117` (copies to
    `/home/smarton/fasth3/data/exabox/smoke6s-1127T065117` and rewrites JOBS.md).
