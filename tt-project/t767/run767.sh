@@ -17,6 +17,15 @@ source /home/smarton/fasth3/tt-metal/python_env/bin/activate
 export LD_LIBRARY_PATH=$W/build_Release/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 export TT_METAL_RUNTIME_ROOT=$S TT_METAL_HOME=$S PYTHONPATH=$W:$W/ttnn:$W/tools PYTHONDONTWRITEBYTECODE=1 TMPDIR=$R/tmp
 export TT_METAL_CACHE=$R/jit_$SNAP
+CSV=
+case $SNAP in prof*)  # stage timing through the DRAM device profiler (t767_prof.hpp marks in the snapshot)
+  export TT_METAL_DEVICE_PROFILER=1 TT_METAL_PROFILER_DISABLE_PUSH_TO_TRACY=1 T767_PROF=1 TT_METAL_PROFILER_DIR=$R/profiler_$SNAP
+  unset TT_METAL_WATCHER TT_METAL_DPRINT_CORES TT_METAL_STREAMING_PROFILER TT_METAL_PROFILER_SYNC \
+    TT_METAL_DEVICE_PROFILER_DISPATCH TT_METAL_PROFILER_MID_RUN_DUMP TT_METAL_KERNEL_PREWARM \
+    TT_METAL_DEVICE_PROFILER_NOC_EVENTS TT_METAL_PROFILER_SUM TT_METAL_PROFILER_ACCUMULATE \
+    TT_METAL_PROFILER_TRACE_TRACKING TT_METAL_PROFILER_DISABLE_DUMP_TO_FILES TT_METAL_MEM_PROFILER
+  CSV=$TT_METAL_PROFILER_DIR/.logs/profile_log_device.csv; mkdir -p $TT_METAL_PROFILER_DIR/.logs; rm -f $CSV;;
+esac
 unset CI
 T=$W/tests/nightly/blackhole/sdpa
 if [ "$ROWS" = pytest ]; then
@@ -34,5 +43,6 @@ echo "[t767] snap=$SNAP tag=$TAG args=${ARGS[*]} cases=${T767_CASES:-} host=$(ho
 timeout --foreground -k 10 $((left - 5)) python -u -m pytest -c $W/pytest.ini --rootdir=$W -sv -p no:cacheprovider \
   --timeout=$((left - 15)) "${ARGS[@]}" 2>&1 | tee -a run.log; prc=${PIPESTATUS[0]}
 echo "[t767] snap $SNAP tag $TAG rc=$prc $(date '+%F %T %Z')" | tee -a run.log
+if [ -n "$CSV" ]; then if [ -s $CSV ]; then mv $CSV $OUT/profile_log_device.csv; echo "[t767] profiler CSV $(du -h $OUT/profile_log_device.csv | cut -f1)"; else echo "[t767] no profiler CSV"; fi; fi
 if [ "$prc" = 0 ]; then echo "T767_EXIT=0"; exit 0; fi
 echo "T767_EXIT=$prc"; exit $prc

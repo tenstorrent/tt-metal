@@ -54,15 +54,42 @@ Density 0.20-0.22; pieces used per head 0.84-0.93 (per core with 19-20 flat Q bl
 0.19 0.12); per-core kept blocks max/mean 2.7-2.8 under a flat split (main's balance kernel, kUnitCost 24, is meant to
 even that out: not measured yet). Piece skipping at head-group level would remove only 8-16% of the pieces.
 
-## Step 2 profile 2 (running since 21:10 PST): chain `chain767b` (run 2941), plan `profile2.plan`
-- s10: base at 9600:73419: gather, dense, sparse on 5 step-5 Sol masks + one step-1, kept on one, rand 0.1/0.2/0.3,
-  kept:diag, k_chunk 384 / 512 variants (`sparse@512:...`), kept:rand1. Results `out_base_r9600/results.jsonl`.
-- a10: snapshot `nostep` (compute skips every step, K/V still streamed and popped; kept mode only): stream + fixed part
-  without math on Sol / rand0.2 / rand1 / diag. Results `out_nostep_r9600/results.jsonl`.
-  nostep:rand1 ~ nostep:diag -> the stream is not what bounds the floor (look at the fused gather and fixed parts);
-  nostep:rand1 well above -> stream-bound (producer read + multicast, one-piece credit lockstep).
-- p6: 6 s point estimated as 6144 rows, logical_n 48219 (47 x 1008 + 843): correct it from #764's 158-frame run log.
-- h10: HiFi dense and HiFi sparse at the 10 s point.
+## Step 2 profile 2 (done 21:40 PST, jobs up to 694): base ce7d111b, median of 6 replays, op = gather + SDPA
+10 s point as sulphur serves it: 9600 rows, logical_n 73419 (`out_base_r9600/results.jsonl`):
+
+| case | LoFi ms | HiFi ms | density | LoFi / dense |
+|---|---|---|---|---|
+| gather alone | 3.90 | | | |
+| dense | 23.27 | 28.73 | 1 | 1 |
+| sparse Sol s5l24 | 11.70 | 15.84 | 0.2176 | 0.50 |
+| sparse rand0.1 | 8.21 | 12.53 | 0.1085 | 0.353 |
+| sparse rand0.2 | 10.34 | 13.72 | 0.2076 | 0.445 |
+| sparse rand0.3 | 12.62 | | 0.3066 | 0.542 |
+| kept diag (floor) | 7.27 | | 0.0008 | 0.31 |
+
+Other LoFi: Sol s5l0 12.14, s5l12 11.67, s5l36 12.05, s5l48 12.06, s1l24 11.96; k_chunk 512: Sol 11.27, rand0.2 9.30,
+rand0.1 7.85; k_chunk 384: Sol 11.34, rand0.2 9.59; kept rand1 24.20.
+6 s point (6144 rows, logical_n 48219, `out_base_r6144`): gather 2.50, dense 11.41, rand0.1 3.45, rand0.2 4.77,
+rand0.3 5.91, kept diag 2.82.
+`nostep` (steps skipped, K/V still streamed and popped, member tables still built; `out_nostep_r9600`): rand1 7.50,
+Sol 7.70, rand0.2 7.46, diag 7.20.
+
+Findings:
+- The full K/V stream plus all member tables cost 0.3 ms (nostep rand1 7.50 vs diag 7.20): skipping unused-piece
+  traffic is worth 0.3 ms at most; the bfp8 K/V arm's 20% trigger is not met.
+- T(d) at 10 s = 7.2 ms floor + about 15 ms x density (dense slope is about 18.5): kept-block math already runs at or
+  under the dense rate. The floor is the problem: 7.2 ms with nothing kept, 3.9 of it the gather alone.
+  At 6 s the floor is 2.82 (gather 2.50): the 3.3 ms above the gather at 10 s is only 0.3 ms at 6 s.
+- Targets: minimum rand0.2 <= 7.76, Sol <= 8.77; goal 0.30 x dense = 6.98 at d 0.2 and 0.19 x dense = 4.42 at d 0.1:
+  the goal needs the floor near the gather time. User #999 line: 1.55x per step = about 13.3 ms saved per layer against
+  dense 24.2 (op + pre-pass), so the op alone at about 8.5-9.5 ms on Sol masks.
+
+## Step 2 profile 3 (stage timing; started 21:53 PST): chain `chain767d` (run 2955), plan `profile3.plan`
+- Snapshot `prof`: `t767_prof.hpp` + marks put in by `prof767.py` (slot map in that file and `reduce767.py`), DRAM
+  device profiler (`run767.sh` sets the env for `prof*` snapshots; CSV moved to `<out>/profile_log_device.csv`).
+- Reduce: `python3 tt-project/t767/reduce767.py /home/smarton/fasth3/data/t767/out_prof_<tag>`.
+- Questions: when each ring iteration's sync returns in the reader (is the floor gather-bound?), the reader's and the
+  compute's split per stage, why HiFi adds 4 ms at d 0.1.
 
 ## Design direction (from reading sparse_ring_streaming.hpp, not measured)
 - A member pays its softmax stats once per piece (row max merge, rescale test, max copy, exp, P@V L1-acc on/off, row
@@ -83,9 +110,8 @@ even that out: not measured yet). Piece skipping at head-group level would remov
 - Input from the mask stats above: 84-93% of pieces used per head, so whole-piece skips are rare in raster order.
 
 ## Next step
-1. When `state/runs/2941/chain767b.rc` exists: read `out_base_r9600`, `out_nostep_r9600`, `out_base_r6144` results,
-   fill the before table (ms, ratio to dense, ratio to d x dense) and split the floor.
-2. Implement in order of measured cost (design direction above), one snapshot per kernel edit, A/B on Sol s5l24,
-   rand0.1/0.2/0.3 at 9600:73419 and the 6 s point; then nightly sparse tests on device (`run767.sh <snap> pytest ...`).
-3. Deliver: commit on the branch, `ttp checks`, slop, ponytail review, `ttp push --own --detach`, draft PR to main via
+1. When `t767/profile3.done` exists: reduce each `out_prof_p*` folder, name the floor's cause, implement in order of
+   measured cost, one snapshot per kernel edit, A/B on Sol s5l24, rand0.1/0.2/0.3 at 9600:73419 and 6144:48219, LoFi
+   and HiFi; no-sink masks once #772 has them. Then nightly sparse tests on device (`run767.sh <snap> pytest ...`).
+2. Deliver: commit on the branch, `ttp checks`, slop, ponytail review, `ttp push --own --detach`, draft PR to main via
    `ttp gh-queue` (build command `./build_metal.sh --enable-ccache`), ltx-rt landing follow-up spec. #768: go/no-go.

@@ -1,0 +1,5 @@
+# <key> <snapshot> <rows[:logical_n]> <cases> <tag>
+# stage timing (prof snapshot: t767_prof.hpp marks, DRAM device profiler) at the 10 s and 6 s points
+t10 prof 9600:73419 kept:diag,sparse:rand0.2,sparse:rand0.1,sparse:sol:s5l24 p9600
+t6 prof 6144:48219 kept:diag,sparse:rand0.2 p6144
+th prof 9600:73419 sparse-hifi:rand0.1,sparse-hifi:rand0.2 p9600h

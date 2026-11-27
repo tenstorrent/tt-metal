@@ -109,6 +109,11 @@ def piece_stats(mask, case):
     }
 
 
+PROF = os.environ.get("T767_PROF") == "1"
+if PROF:
+    P.REPS = 3
+
+
 def timed(bench, name):
     rt, mesh = bench.rt, bench.rt.mesh_device
     if name == "dense-hifi":
@@ -183,6 +188,10 @@ def test_t767_profile(runtime):
                 break
             t0 = time.time()
             times, info = timed(bench, name)
+            if PROF:  # this case's kernel runs: REPS + 2 launches, read out before the next case
+                ttnn.ReadDeviceProfiler(bench.rt.mesh_device)
+                with open(os.path.join(OUT, "prof_order.jsonl"), "a") as f:
+                    f.write(json.dumps({"case": key, "runs": P.REPS + 2}) + "\n")
             rec = {"case": key, "rows": ROWS, "op_ms": statistics.median(times), "all_ms": times, **info}
             rec["wall_s"] = round(time.time() - t0, 1)
             logger.info(f"[t767] {json.dumps(rec)}")

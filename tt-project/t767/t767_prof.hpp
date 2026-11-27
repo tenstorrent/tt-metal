@@ -1,0 +1,65 @@
+// FastH3 t767 profiling only (never pushed): time sums and a per-ring-iteration timeline in the DRAM device
+// profiler buffer. One "T767" data entry per slot: data = slot << 56 | count << 32 | cycles. Timeline slots hold
+// cycles since this RISC's kernel start. Active only on DM RISCs and TRISC UNPACK of a PROFILE_KERNEL build.
+#pragma once
+#include <stdint.h>
+
+#if defined(PROFILE_KERNEL) && !defined(PROFILE_STREAMING) && !defined(DISPATCH_KERNEL) && \
+    (!defined(COMPILE_FOR_TRISC) || defined(TRISC_UNPACK))
+#define T767_ON 1
+#include "api/debug/kernel_profiler.hpp"
+namespace t767 {
+constexpr uint32_t SLOTS = 34;
+constexpr uint32_t WORDS_PER_ENTRY = 4;  // marker (2) + data high + data low
+inline volatile tt_l1_ptr uint32_t* acc = nullptr;
+inline uint32_t t_start = 0;
+inline uint32_t seq[2] = {0, 0};
+inline __attribute__((always_inline)) uint32_t now() {
+    return reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L)[0];
+}
+__attribute__((noinline)) void emit(uint64_t data) { DeviceTimestampedData("T767", data); }
+__attribute__((noinline)) void init() {
+    using namespace kernel_profiler;
+    acc = nullptr;
+    seq[0] = 0;
+    seq[1] = 0;
+    t_start = now();
+    if (wIndex + SLOTS * WORDS_PER_ENTRY + 16 * WORDS_PER_ENTRY >= PROFILER_L1_VECTOR_SIZE - stackSize) {
+        return;
+    }
+    volatile tt_l1_ptr uint32_t* first = &profiler_data_buffer[myRiscID].data[wIndex + PROFILER_L1_MARKER_UINT32_SIZE];
+    for (uint32_t s = 0; s < SLOTS; s++) {
+        emit(static_cast<uint64_t>(s) << 56);
+    }
+    acc = first;
+}
+__attribute__((noinline)) void add(uint32_t slot, uint32_t t0) {
+    const uint32_t dt = now() - t0;
+    if (acc != nullptr) {
+        volatile tt_l1_ptr uint32_t* e = acc + slot * WORDS_PER_ENTRY;
+        e[0] = e[0] + 1;
+        e[1] = e[1] + dt;
+    }
+}
+// Timeline: the which-th event of its kind (0: iteration start, 1: iteration end), at most 8 each.
+__attribute__((noinline)) void mark(uint32_t kind) {
+    const uint32_t i = seq[kind]++;
+    if (acc != nullptr && i < 8) {
+        volatile tt_l1_ptr uint32_t* e = acc + (kind * 8 + i) * WORDS_PER_ENTRY;
+        e[0] = e[0] + 1;
+        e[1] = now() - t_start;
+    }
+}
+}  // namespace t767
+#define T767_INIT() t767::init()
+#define T767_T0(tag) const uint32_t t767_t0_##tag = t767::now()
+#define T767_ADD(slot, tag) t767::add(slot, t767_t0_##tag)
+#define T767_MARK(kind) t767::mark(kind)
+#define T767_SYNC() ckernel::tensix_sync()
+#else
+#define T767_INIT()
+#define T767_T0(tag)
+#define T767_ADD(slot, tag)
+#define T767_MARK(kind)
+#define T767_SYNC()
+#endif
