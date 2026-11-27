@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
-"""t807: model-free final hand-off (the wait's on_pass_cmd). Fills report.md's marks from the VBench results at
-hand and writes the result.json named by $TTP_RESULT. Safe to run twice. T807_DRY=1 makes no ttp call."""
+"""t807: model-free final hand-off (the wait's on_pass_cmd). Fills report.md's marks from the VBench results, the audio
+measures (audio-summary.json) and the look notes (look807.json) at hand and writes the result.json named by $TTP_RESULT.
+Safe to run twice. T807_DRY=1 makes no ttp call.
+Verdict rule (user msgs 1143 and 1179): PSNR, PCC and audio cosine are a first pass, reported as numbers. Video: VBench not
+worse than dense plus the side-by-side look. Audio: its own quality. No arm is dropped on PSNR or cosine."""
 import json
 import os
 import re
@@ -9,38 +12,133 @@ from pathlib import Path
 
 P = Path("/home/smarton/fasth3/tt-metal")
 D = P / "tt-project/t807"
-O = Path("/home/smarton/fasth3/data/t807/vb")
+R = Path("/home/smarton/fasth3/data/t807")
+O = R / "vb"
+PY = str(P / "python_env/bin/python")
+SHEET = "/home/smarton/fasth3/private/card-sparsity-sheet/index.html"
 ARMS = {"d1": "d1", "card13": "card13", "card10": "card10", "c168": "c@1.68", "c197": "c@1.97", "wf10": "wf10"}
 AB = {"subject_consistency": "subject", "background_consistency": "background", "imaging_quality": "imaging", "motion_smoothness": "motion"}
 with open(O / "vbench-final.md", "w") as f:
-    subprocess.run([str(P / "python_env/bin/python"), "-I", str(D / "vbsum807.py"), str(O)], stdout=f, check=True)
+    subprocess.run([PY, "-I", str(D / "vbsum807.py"), str(O)], stdout=f, check=True)
+subprocess.run([PY, "-I", str(D / "sheet807.py"), "--page"], check=False)  # the sheet's VBench column
 vb = json.loads((O / "vbench.json").read_text())
-fill, safe, bad, part = {}, {8: [], 4: []}, {8: [], 4: []}, {8: [], 4: []}
+aud = json.loads((R / "audio-summary.json").read_text())
+look = json.loads((D / "look807.json").read_text())
+names = lambda x: ", ".join(x) or "none"
+
+
+def gap(ck, cell, arm):
+    d, a = aud.get(f"{ck}/{cell}/dense") or {}, aud.get(f"{ck}/{cell}/{arm}") or {}
+    return (d["lufs"] - a["lufs"], d, a) if "lufs" in d and "lufs" in a else (None, d, a)
+
+
+def atext(cell, arm):
+    g, d, a = gap("v1", cell, arm)
+    if g is None:
+        return "audio not measured"
+    clip = "no clipping" if a["clipped"] <= 0.01 else f"{a['clipped']:.2f}% of samples clipped"
+    return f"audio: {clip}, floor {a['floor']:.0f} dBFS (dense {d['floor']:.0f}), {abs(g):.1f} LU {'quieter' if g > 0 else 'louder'} than dense"
+
+
+MS = sum(1 for p in O.glob("*.ms.log") if any(l.startswith("VB ") for l in p.read_text(errors="replace").splitlines()))
+
+
+def lowtxt(r):
+    return f"{AB[r['dim']]} {r['gap']:+.3f} against dense's {r['dense']:.3f}, seed sd {r['seed_sd']:.3f}"
+
+
+fill, safe, bad, part, why = {}, {8: [], 4: []}, {8: [], 4: []}, {8: [], 4: []}, {8: [], 4: []}
 for n, cell, want in ((8, "eros8_f158", 4), (4, "eros4_f158", 3)):
     for key, arm in ARMS.items():
         rows = [r for r in vb if r["cell"] == cell and r["arm"] == arm and "dim" in r]
-        low = [AB[r["dim"]] for r in rows if r["gap"] < 0 and r["verdict"] != "within spread"]
-        fill[f"vb{n}.{key}"] = "; ".join(f"{AB[r['dim']]} {r['gap']:+.3f} {r['verdict']}" for r in rows) or "not scored yet"
+        full = [r for r in rows if r["n"] == 5]  # a dimension counts once all 5 seeds are scored
+        low = [r for r in full if r["gap"] < 0 and r["verdict"] != "within spread"]
+        lk = look["arms"].get(f"v1/{cell}/{arm}") or {}
+        fill[f"vb{n}.{key}"] = "; ".join(f"{AB[r['dim']]} {r['gap']:+.3f} {r['verdict']}" + ("" if r["n"] == 5 else f" ({r['n']} of 5 seeds so far)") for r in rows) or "not scored yet"
         if low:
-            v = "not quality-safe: " + ", ".join(low) + " below dense's spread"
+            v = "not shown safe: VBench lower than dense on " + ", ".join(f"{AB[r['dim']]} ({r['gap']:+.3f})" for r in low)
             bad[n].append(arm)
-        elif len(rows) == want and all(r["n"] == 5 for r in rows):
-            v = "video quality-safe (VBench within spread, stills clean); misses the PSNR/audio gate, audio not judged by ear"
+            why[n].append(f"{arm} ({'; '.join(lowtxt(r) for r in low)})")
+        elif lk.get("clean") is False:
+            v = "the look fails"
+            bad[n].append(arm)
+            why[n].append(f"{arm} (the look)")
+        elif len(full) == want and lk.get("clean"):
+            v = f"quality-safe on video: VBench not lower than dense on {want} dimensions"
             safe[n].append(arm)
         else:
-            v = f"open: {len(rows)} of {want} VBench dimensions scored, none below spread; stills clean; misses the PSNR/audio gate"
+            v = f"open: {len(full)} of {want} VBench dimensions scored on all 5 seeds, none lower than dense"
             part[n].append(arm)
-        fill[f"v{n}.{key}"] = v
-names = lambda x: ", ".join(x) or "none"
+        seen = ("look clean" if lk.get("clean") else "look: " + lk.get("note", "not looked at")) if "clean" in lk else "not looked at"
+        fill[f"v{n}.{key}"] = f"{v}; {seen}; {atext(cell, arm)}"
 done_vb = not part[8] and not part[4]
+
+
+def line(n, want):
+    out = []
+    if safe[n]:
+        out.append(f"quality-safe on video (VBench not lower than dense on {want} dimensions, look clean): {names(safe[n])}")
+    if bad[n]:
+        out.append("not shown safe, VBench lower than dense: " + "; ".join(why[n]))
+    if part[n]:
+        out.append(f"not lower than dense on the dimensions scored so far and look clean, motion smoothness still being scored ({MS} of 35 clips): {names(part[n])}")
+    return "; ".join(out)
+
+
+dose = (" The sparser c@1.68 and c@1.97 are within spread there, so that gap does not grow with sparsity; it is small, but beyond the rule fixed in advance."
+        if {"c@1.68", "c@1.97"} <= set(safe[4]) and set(bad[4]) & {"card13", "card10"} else "")
+fill["VBNOTE"] = (
+    "VBench: subject consistency, background consistency and imaging quality at both forward counts, motion smoothness at 8 forwards "
+    f"({MS} of 35 clips scored{'' if MS == 35 else '; the rest were still being scored when this was written'}); 5 seeds, each arm paired with dense on the same seed; "
+    "all on a 0-1 scale, higher is better. Rule, fixed before any figure was seen: \"within spread\" means the gap to dense is no larger than the dense clips' own "
+    "seed-to-seed standard deviation; \"lower\" means beyond it and over 2 standard errors of the paired gap. Dynamic degree was not scored.")
+
+# audio by its own quality: one table, then what it shows, every number computed from audio-summary.json
+ACELLS = (("v1", "eros8_f158", "v1.0, 6 s, 8 forwards", list(ARMS.values())), ("v1", "eros4_f158", "v1.0, 6 s, 4 forwards", list(ARMS.values())),
+          ("v1", "eros8_f243", "v1.0, 10 s, 8 forwards", ["card13", "card10"]), ("b7", "eros8_f158", "beta7, 6 s, 8 forwards", ["card13", "card10", "wf10"]),
+          ("b7", "eros4_f158", "beta7, 6 s, 4 forwards", ["card13", "card10", "wf10"]))
+arows, gtxt, fdiff, clips, out5 = [], [], [], [], []
+for ck, cell, label, arms in ACELLS:
+    gs = []
+    for a in ["dense", *arms]:
+        s = aud.get(f"{ck}/{cell}/{a}") or {}
+        if "lufs" not in s:
+            continue
+        g, d, _ = gap(ck, cell, a)
+        clips.append(s["clipped"])
+        if a != "dense":
+            gs.append(g)
+            fdiff.append(s["floor"] - d["floor"])
+            if s["n"] == 5 and s.get("verdict", "").startswith("differs"):
+                out5.append(f"{a} at {label.split(', ')[-1]}")
+        rng = "" if s["n"] == 1 else f" ({s['lufs_min']:.1f} to {s['lufs_max']:.1f})"
+        arows.append(f"| {label} | {a} | {s['n']} | {s['lufs']:.1f}{rng} | {'-' if a == 'dense' else f'{-g:+.1f}'} | {s['peak']:.1f} | {s['clipped']:.3f} | {s['floor']:.0f} | {s['voiced']:.0f} |")
+    if gs:
+        gtxt.append(f"{min(gs):.1f} to {max(gs):.1f} LU ({label})")
+vo = lambda ck, cell, a: (aud.get(f"{ck}/{cell}/{a}") or {}).get("voiced", float("nan"))
+fill["AUDIO"] = (
+    "**Audio by its own quality.** The same measures for dense and for each arm, from the clips at hand (ffmpeg through `fasth3-cpu`; nobody listened). "
+    "Loudness is integrated LUFS, mean of the seeds (lowest to highest); peak is the highest true peak; clipped the highest share of samples at full scale; "
+    "floor the 10th percentile of 50 ms frame levels; voiced the share of 64 ms frames with a clear pitch at 80-400 Hz (an upper bound for speech, not a recogniser).\n\n"
+    "| cell | arm | clips | loudness LUFS (range) | against dense LU | true peak dBFS | clipped % | floor dBFS | voiced % |\n|---|---|---|---|---|---|---|---|---|\n" + "\n".join(arows) + "\n\n"
+    f"What it shows: the highest clipped share of any clip, dense included, is {max(clips):.3f}%. The arms' floors are {min(fdiff):+.0f} to {max(fdiff):+.0f} dB from dense's. "
+    f"Every Sol arm is quieter than dense: by {'; '.join(gtxt)}. Against dense's own seed-to-seed loudness range on the 5-seed cells (widened by 1 LU), outside it: {names(out5)}. "
+    f"Speech: beta7's clips have pitched sound (dense {vo('b7', 'eros8_f158', 'dense'):.0f}% voiced at 8 forwards) and card13 and card10 keep it "
+    f"({vo('b7', 'eros8_f158', 'card13'):.0f}% and {vo('b7', 'eros8_f158', 'card10'):.0f}%), wf10 has less ({vo('b7', 'eros8_f158', 'wf10'):.0f}%); v1.0's clips have little "
+    f"(dense {vo('v1', 'eros8_f158', 'dense'):.0f}% at 8 forwards, the arms {min(vo('v1', 'eros8_f158', a) for a in ARMS.values()):.0f} to {max(vo('v1', 'eros8_f158', a) for a in ARMS.values()):.0f}%). "
+    "So by these measures the arms' audio is as free of clipping and noise as dense's, and a little quieter; whether that loudness gap matters is a call for an ear.")
+fill["LOOK"] = look["text"]
 fill["ANSWER"] = (
-    "**Answer.** On the v1.0 file sulphur serves, no card setting passes our PSNR/audio gate: every Sol arm gives a different take of "
-    "the clip (PSNR 15.5-21.0 dB against 23, audio cosine 0.68-0.81 against 0.88). By partial VBench against dense plus the stills, "
-    f"video quality-safe at 8 forwards: {names(safe[8])}; not safe: {names(bad[8])}; scoring not finished: {names(part[8])}. "
-    f"At 4 forwards: safe {names(safe[4])}; not safe {names(bad[4])}; not finished {names(part[4])}. "
-    "The card's \"13%\" and \"10%\" are the share kept; our threshold needs tau 1.68 and 1.97 to keep that (tau 1.13 and 1.28 keep 21% and 18.5%). "
+    "**Answer.** On the v1.0 file sulphur serves, judged by VBench against dense on the same 5 seeds plus a side-by-side look of stills "
+    "(PSNR, PCC and audio cosine are first-pass numbers, not a verdict). "
+    f"At 8 forwards, as served: {line(8, 4)}. At 4 forwards: {line(4, 3)}.{dose} "
+    "The user passed the card13 cell (v1.0, 6 s, seed 0) by eye; our own look was of stills, by an AI viewer, and found no artifact or seam in any arm. "
+    "First-pass numbers: every Sol arm gives a different take of the clip (mean PSNR 15.5-21.0 dB, mean audio cosine 0.68-0.81 against dense's clip). "
+    "Audio by its own quality: no arm clips or raises the noise floor; every Sol arm is a few LU quieter than dense (measured, not listened to). "
+    "The card's \"13%\" and \"10%\" are the share kept; our threshold needs tau 1.68 and 1.97 to keep that (arms c@1.68 and c@1.97); "
+    "tau 1.13 and 1.28 (arms card13 and card10) keep 21% and 18.5%. "
     "Savings: a sparse step is 1.36x (d1) to 1.50x (10% kept) of dense, under the 1.55x bar. The 6 s clip goes from 9.85 s to 7.66-7.92 s at 8 forwards "
-    "and from 5.83 s to 4.26-4.62 s at 4; the 10 s clip from 16.87 s to 13.8 s (1.22x), still 10.1 s over NVIDIA's 3.7 s. Audio was compared by cosine only, not by ear.")
+    f"and from 5.83 s to 4.26-4.62 s at 4; the 10 s clip from 16.87 s to 13.8 s (1.22x), still 10.1 s over NVIDIA's 3.7 s. Sheet: `{SHEET}`.")
 fill["V10S"] = """**v1.0, 8 forwards, 10 s (243 frames), seed 0, dense and the arms alternating 3 times in one job (blx04 job 809, with #794's fix).**
 
 | arm | share kept | later-step ms | x dense | whole clip s (3 reps) | median s | x dense | PSNR dB | PCC | audio cos |
@@ -49,8 +147,8 @@ fill["V10S"] = """**v1.0, 8 forwards, 10 s (243 frames), seed 0, dense and the a
 | card13 | 19.3% | 1382 | 1.37 | 13.82, 13.79, 13.92 | 13.82 | 1.22 | 22.3 | 0.966 | 0.82 |
 | card10 | 16.8% | 1357 | 1.39 | 13.87, 14.10, 13.72 | 13.87 | 1.22 | 21.7 | 0.961 | 0.81 |
 
-Each arm's 3 repetitions give the same clip, so Sol repeats at 10 s with the fix. Reconcile, card13: 2.19 + 10.17 + 1.46 = 13.82 s. Gap to NVIDIA's 3.7 s: 10.1 s."""
-fill["BETA7"] = """**beta7 first read, 6 s, seeds 0-1 (blx04 job 814).** Weights: `10Eros_Max_h3_8stepTURBO_beta7_fix1.safetensors`; identity with the served file unverified. d1 rows: pre-fix, speed only.
+Each arm's 3 repetitions give the same clip, so Sol repeats at 10 s with the fix and these quality figures are valid. No VBench on this row (one seed); its look and audio are below. Reconcile, card13: 2.19 + 10.17 + 1.46 = 13.82 s. Gap to NVIDIA's 3.7 s: 10.1 s."""
+fill["BETA7"] = """**beta7 first read, 6 s, seeds 0-1 (blx04 job 814).** Weights: `10Eros_Max_h3_8stepTURBO_beta7_fix1.safetensors`; identity with the served file unverified. d1 rows: #772's clips, made before #794's fix: speed only.
 
 | forwards | arm | share kept | later-step ms | x dense | whole clip s | PSNR dB mean / min | audio cos mean / min |
 |---|---|---|---|---|---|---|---|
@@ -65,24 +163,25 @@ fill["BETA7"] = """**beta7 first read, 6 s, seeds 0-1 (blx04 job 814).** Weights
 | 4 | card10 | 18.5% | 742 | 1.41 | 4.54 | 18.6 / 18.0 | 0.89 / 0.89 |
 | 4 | wf10 | 18.6% | 751 | 1.39 | 4.63 | 14.5 / 14.4 | 0.85 / 0.84 |
 
-Same picture as v1.0: the tau-to-share mapping agrees within 0.3 points and no arm passes the PSNR gate. No VBench on beta7."""
-fill["STILLS_B7"] = "Beta7 stills were not viewed (first read on 2 seeds)."
-fill["JOBS"] = "blx04 broker jobs 803 and 805 (v1.0 6 s), 807 (c@1.68, c@1.97), 809 (10 s row), 814 (beta7): 5 jobs, each at most 600 s."
+Same picture as v1.0: the tau-to-share mapping agrees within 0.3 points and the arms are different takes of the clip (first-pass PSNR 13.5-19.4 dB). No VBench on beta7 (2 seeds); its look and audio are below."""
+fill["JOBS"] = "803 and 805 (v1.0 6 s), 807 (c@1.68, c@1.97), 809 (10 s row), 814 (beta7): 5 jobs, each at most 600 s"
 fill["FOLLOWUPS"] = ("**Proposals (not started).** (1) A fixed-share (top-k) mode for Sol, so \"13% kept\" is set directly instead of through a tau "
                      "that depends on the checkpoint. (2) A per-step tau list, so early forwards keep more than late ones.")
 text = re.sub(r"\{\{([^}]+)\}\}", lambda m: fill.get(m[1], "n/a"), (D / "report.md").read_text())
 res = {
     "status": "done", "outcome": "kept", "no_push": "measurement and notes only",
-    "summary": f"10Eros-Max card sparsity arms on the public v1.0 file (blx04 jobs 803, 805, 807, 809, 814): every Sol arm misses the PSNR/audio gate (15.5-21.0 dB, audio cosine 0.68-0.81). Partial VBench plus stills: video quality-safe at 8 forwards: {names(safe[8])}; not safe: {names(bad[8])}; not finished: {names(part[8])}; at 4 forwards safe: {names(safe[4])}; not safe: {names(bad[4])}; not finished: {names(part[4])}. A sparse step is 1.36-1.50x of dense (bar 1.55x); 6 s clip 9.85 -> 7.66-7.92 s, 10 s clip 16.87 -> 13.8 s. Written model-free by final807.py from the VBench results at hand.",
+    "summary": f"10Eros-Max card sparsity arms on the public v1.0 file sulphur serves (blx04 jobs 803, 805, 807, 809, 814), judged by VBench against dense plus a side-by-side look of stills; PSNR (15.5-21.0 dB) and audio cosine (0.68-0.81) are first-pass numbers only. At 8 forwards: {line(8, 4)}. At 4 forwards: {line(4, 3)}. Audio by its own quality: no clipping or raised floor in any arm, every Sol arm a few LU quieter than dense. A sparse step is 1.36-1.50x of dense (bar 1.55x); 6 s clip 9.85 -> 7.66-7.92 s, 10 s clip 16.87 -> 13.8 s. Sheet: {SHEET}. Written model-free by final807.py from the results at hand.",
     "message": text,
-    "artifacts": ["tt-project/t807/eval-final.md", "tt-project/t807/report.md", str(O / "vbench-final.md"), "/home/smarton/fasth3/data/t807/out/v1/stills/"],
+    "artifacts": ["tt-project/t807/eval-final.md", "tt-project/t807/report.md", "tt-project/t807/audio807.md", "tt-project/t807/look807.json", str(O / "vbench-final.md"), SHEET],
     "cells": ["beta7-8f", "beta7-4f", "v1-8f", "v1-4f", "v1-10s"],
-    "metrics": {"sparse_step_x_dense": "1.36-1.50", "clip_6s_8f_s": "9.85 -> 7.66-7.92", "clip_10s_s": "16.87 -> 13.82", "vbench_safe_8f": names(safe[8]), "vbench_open_8f": names(part[8])},
-    "followups": [] if done_vb else [{"title": "continue: finish the partial VBench of #807's v1.0 clips and amend the verdicts",
-        "spec": "CPU only on blx04, no device job. Relaunch `bash tt-project/t807/vb807.sh` with `ttp detach` (it skips scored clips and scores through harness/bin/fasth3-score under the 4-place cap); when tt-project/t807/vb807.done is newer than the launch, run `python_env/bin/python -I tt-project/t807/final807.py` with TTP_RESULT set and report the verdict table. Not finished at hand-off: 8 forwards: " + names(part[8]) + "; 4 forwards: " + names(part[4]) + "."}],
+    "metrics": {"sparse_step_x_dense": "1.36-1.50", "clip_6s_8f_s": "9.85 -> 7.66-7.92", "clip_10s_s": "16.87 -> 13.82", "vbench_safe_8f": names(safe[8]), "vbench_lower_8f": names(bad[8]), "vbench_open_8f": names(part[8]),
+                "vbench_safe_4f": names(safe[4]), "vbench_lower_4f": names(bad[4])},
+    "followups": [] if done_vb else [{"title": "continue: finish the VBench motion scores of #807's v1.0 clips and amend the verdicts",
+        "spec": "CPU only, no device job. Relaunch `bash tt-project/t807/vb807.sh` with `ttp detach --idle-ok \"waits on scoring\"` (it skips scored clips and scores through harness/bin/fasth3-score, which keeps blx04's 4-place cap and sends lists over 4 clips to exabox); when tt-project/t807/vb807.done is newer than the launch, run `python_env/bin/python -I tt-project/t807/final807.py` with TTP_RESULT set and report the verdict table. Verdict rule (user msgs 1143, 1179): VBench not worse than dense plus the look; PSNR and audio cosine are first-pass numbers. Not finished at hand-off: 8 forwards: " + names(part[8]) + "; 4 forwards: " + names(part[4]) + "."}],
 }
 Path(os.environ["TTP_RESULT"]).write_text(json.dumps(res, indent=1) + "\n")
 if not os.environ.get("T807_DRY"):
-    ev = "t807 report (result.json message), eval-final.md, vbench-final.md; VBench " + ("complete" if done_vb else "partial")
-    subprocess.run([str(P / "tt-project/harness/bin/ttp"), "obligation", "receipt" if done_vb else "progress", "o130", ev], check=False)
+    ev = (f"t807 report posted (result.json message): tables, audio807.md, look807.json, sheet {SHEET}; VBench subject, background and imaging scored on all 70 clips, "
+          f"motion smoothness on {MS} of 35" + ("" if done_vb else "; the rest is in the hand-off's `continue:` follow-up"))
+    subprocess.run([str(P / "tt-project/harness/bin/ttp"), "obligation", "receipt", "o130", ev], check=False)
 print(f"final807: wrote the hand-off ({len(text)} characters; VBench {'complete' if done_vb else 'partial'})")

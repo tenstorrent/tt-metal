@@ -1,0 +1,86 @@
+{
+ "text": "**Side-by-side look.** Sheet: `/home/smarton/fasth3/private/card-sparsity-sheet/index.html`: for every arm and seed, dense on the left and the arm on the right at the same 5 frames (first, 25%, 50%, 75%, last), full size. What was looked at, by an AI viewer (a model reading the images, with one arm spot-checked a second time), not by a person: for all 20 arm cells, a full-size 672x384 cutout of the middle frame of every seed, taken where the arm differs most from dense; and the seed-0 5-frame sheets of the six v1.0 8-forward arms and the two 10 s arms at half size. Result: no tile seam, grid, blocks, banding, smearing or broken shape in any arm, on v1.0 or beta7, at 8 or 4 forwards, 6 s or 10 s. card13, card10 and the 10 s clips stay closest to dense in layout and detail; c@1.68, c@1.97 and d1 drift a little more; wf10 is a different take (most on beta7). The only possible softness is mild: slightly smoother face fur on single seeds of c@1.68, c@1.97, card10, wf10 and d1 at 8 forwards, and slightly muddier chest fur on beta7 card13 seed 1; the viewer was not sure any of it is real. Not covered by this look: motion and flicker (nobody watched the clips play; VBench motion smoothness covers motion), frames other than the middle one on seeds 1-4, and very fine seams on the half-size sheets. The user passed the card13 cell (v1.0, 6 s, seed 0) by eye.",
+ "by": "AI viewer (subagent) of look/*.png and seed-0 sheets, 10:00 PST 11-27; card13 v1.0 8f checked a second time",
+ "arms": {
+  "v1/eros8_f158/d1": {
+   "clean": true,
+   "note": "detail matches dense; moderate drift (seed 2 fox placed differently); seed 3 face maybe slightly softer, unsure"
+  },
+  "v1/eros8_f158/card13": {
+   "clean": true,
+   "note": "very close to dense; fur and whiskers on seeds 3 and 4 match dense at full size"
+  },
+  "v1/eros8_f158/card10": {
+   "clean": true,
+   "note": "close to dense; seed 4 face fur maybe slightly smoother, unsure"
+  },
+  "v1/eros8_f158/c@1.68": {
+   "clean": true,
+   "note": "layout close to dense; seed 4 face fur slightly smoother than dense (mild, unsure)"
+  },
+  "v1/eros8_f158/c@1.97": {
+   "clean": true,
+   "note": "small to moderate drift; seed 2 face slightly softer and seed 4 slightly smoother (mild, unsure)"
+  },
+  "v1/eros8_f158/wf10": {
+   "clean": true,
+   "note": "largest drift of the v1.0 arms (framing, more steam, sun position); seeds 2 and 4 faces maybe slightly smoother"
+  },
+  "v1/eros4_f158/d1": {
+   "clean": true,
+   "note": "detail about the same as dense; moderate drift"
+  },
+  "v1/eros4_f158/card13": {
+   "clean": true,
+   "note": "detail about the same as dense; moderate drift"
+  },
+  "v1/eros4_f158/card10": {
+   "clean": true,
+   "note": "nearly identical to card13; detail about the same as dense; moderate drift"
+  },
+  "v1/eros4_f158/c@1.68": {
+   "clean": true,
+   "note": "detail about the same as dense; moderate drift"
+  },
+  "v1/eros4_f158/c@1.97": {
+   "clean": true,
+   "note": "detail about the same as dense; moderate drift"
+  },
+  "v1/eros4_f158/wf10": {
+   "clean": true,
+   "note": "detail about the same as dense; moderate drift, seed 3 framing differs most"
+  },
+  "v1/eros8_f243/card13": {
+   "clean": true,
+   "note": "nearly identical to dense at full size; seed-0 sheet stays close to dense in all 5 frames"
+  },
+  "v1/eros8_f243/card10": {
+   "clean": true,
+   "note": "nearly identical to dense at full size; seed-0 sheet stays close to dense in all 5 frames"
+  },
+  "b7/eros8_f158/card13": {
+   "clean": true,
+   "note": "small drift; seed 1 chest fur greyer and slightly muddier than dense (mild)"
+  },
+  "b7/eros8_f158/card10": {
+   "clean": true,
+   "note": "small drift; seed 1 face is soft, but dense is out of focus there too"
+  },
+  "b7/eros8_f158/wf10": {
+   "clean": true,
+   "note": "large drift: seed 1 fox off to the right behind a steam cloud, seed 0 a different pose"
+  },
+  "b7/eros4_f158/card13": {
+   "clean": true,
+   "note": "detail about the same as dense; small to moderate drift"
+  },
+  "b7/eros4_f158/card10": {
+   "clean": true,
+   "note": "sharpness about the same as dense; small to moderate drift"
+  },
+  "b7/eros4_f158/wf10": {
+   "clean": true,
+   "note": "large drift: fox smaller and lower in the frame, hazier backlight; detail hard to compare"
+  }
+ }
+}

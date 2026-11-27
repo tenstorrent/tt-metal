@@ -123,3 +123,24 @@ so a t807 job may add kernel entries there (hash-keyed, the same binaries; FastH
    `out/v1/stills/`), view them. 'Quality-safe' = VBench within dense's seed spread and no visible loss in stills.
 3. After `chain807.done` and `vb807.done`: `eval-final.md`, then the report (result.json `message`) and
    `ttp obligation receipt o130`. If `vb807` or the chain died: relaunch the same command (both skip finished work).
+
+## Run 3167 (09:20-09:50 PST 11-27): new verdict rule, audio by its own quality, side-by-side sheet
+
+- Rule now (user msgs 1143, 1179): PSNR, PCC and audio cosine are a first pass, reported as numbers, never a verdict or a drop.
+  Video: VBench not worse than dense plus a side-by-side look. Audio: its own quality (loudness, clipping, floor, speech).
+  The user passed the card13 cell (v1.0, 6 s, seed 0) by eye.
+- `sheet807.py` (run as `harness/bin/fasth3-cpu python_env/bin/python -I tt-project/t807/sheet807.py`; `--page` rebuilds only the page):
+  audio measures of every clip (`/home/smarton/fasth3/data/t807/audio.json`, `audio-summary.json`, table `audio807.md`) and the sheet
+  `/home/smarton/fasth3/private/card-sparsity-sheet/` (`index.html`, `play.html`, `sheets/`, `look/`, `mp4/`; 920 MB, clips hardlinked).
+- Audio: no clipped sample in any clip, floors within 3 dB of dense and never higher, every Sol arm 1.7-4.8 LU quieter than dense
+  (wf10 most). Nobody listened.
+- Look: `look807.json` (an AI viewer read all 20 `look/*.png` and the seed-0 sheets of the v1.0 8-forward and 10 s arms; I read
+  card13 v1.0 8f myself): no seam, block or broken shape in any arm; possible mild softness on single seeds, unsure. Stills only.
+- VBench at 09:44 PST: fast set 70/70 scored; motion smoothness 3/35 (round started 09:29 PST, through `fasth3-score --list`).
+  4 forwards is final: d1, c@1.68, c@1.97 within spread on all 3; card13 and card10 lower on background (-0.007, -0.009; dense
+  0.975, sd 0.006); wf10 lower on imaging (-0.012; dense 0.710, sd 0.010). 8 forwards: nothing lower on the 3 fast dimensions.
+- `final807.py` rewritten to the new rule (no gate wording), fills `{{ANSWER}}`, `{{VBNOTE}}`, `{{AUDIO}}`, `{{LOOK}}` and the verdict
+  cells; a dimension counts only when all 5 seeds are scored. Dry run: `T807_DRY=1 TTP_RESULT=<file> python_env/bin/python -I tt-project/t807/final807.py`.
+- `wake807.sh final` now prints what it waits for (VBench scoring, with counts) and passes when `vb807.done` exists or at 11:30 PST.
+- Next step: none for a model. The wait's `on_pass_cmd` runs `final807.py`, which writes the final hand-off (report as `message`)
+  and files the o130 receipt. If motion smoothness is still partial then, the hand-off carries a `continue:` follow-up.
