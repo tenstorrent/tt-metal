@@ -72,6 +72,9 @@ class ScriptedModel:
             out[rc] = self._logits(s)
         return out.argmax(dim=-1) if greedy else out
 
+    def wait_for_ngram_preload(self):
+        return None
+
 
 def _generate(scripts, max_new_tokens, prompts=None, **kwargs):
     """scripts: one per user, in batch order."""
@@ -166,3 +169,55 @@ def test_generate_picks_decode_tokens_on_device():
     model, result = _generate([[1, 2, 3]], max_new_tokens=3)
     assert model.greedy, "generate reads only the greedy ids of a decode step"
     assert result.tokens.tolist() == [[1, 2, 3]]
+
+
+@pytest.mark.parametrize("failure_stage", [None, "prepare", "prefill", "decode"])
+def test_generator_prefill_cache_startup_order(monkeypatch, failure_stage, expect_error):
+    """Reserve decode inputs before prefill capture and release them last on failure."""
+    events = []
+    model = ScriptedModel({})
+    model.slot_prefill_cache_enabled = True
+
+    def record(stage):
+        events.append(stage)
+        if stage == failure_stage:
+            raise RuntimeError(f"{stage} failed")
+        return {}
+
+    class RecordingTrace:
+        def __init__(self, model):
+            self.model = model
+
+        def warm_up_programs(self):
+            return record("programs")
+
+        def prepare_capture_inputs(self):
+            return record("prepare")
+
+        def capture_all(self):
+            return record("decode")
+
+        def release(self):
+            events.append("decode_release")
+
+    monkeypatch.setattr(generator_module, "SlotDecodeTrace", RecordingTrace)
+    monkeypatch.setattr(model, "warm_up_prefill", lambda: record("prefill"), raising=False)
+    monkeypatch.setattr(
+        model, "release_slot_prefill_trace_cache", lambda: events.append("prefill_release"), raising=False
+    )
+
+    generator = Qwen38FlashNextGenerator(model, eos_token_ids=(IM_END,))
+
+    startup = ["programs", "prepare", "prefill", "decode"]
+
+    if failure_stage is None:
+        report = generator.warm_up()
+        assert generator.warm_up() is report
+        assert events == startup
+    else:
+        with expect_error(RuntimeError, f"{failure_stage} failed"):
+            generator.warm_up()
+
+        expected = startup[: startup.index(failure_stage) + 1]
+        assert events == expected + ["prefill_release", "decode_release"]
+        assert generator.warm_up_report is None
