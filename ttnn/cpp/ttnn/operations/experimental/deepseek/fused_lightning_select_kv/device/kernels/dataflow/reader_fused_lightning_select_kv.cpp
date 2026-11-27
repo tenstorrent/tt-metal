@@ -18,6 +18,7 @@
 #include "experimental/kernel_args.h"
 #include "ttnn/operations/data_movement/common/kernels/common.hpp"
 #include "ttnn/operations/experimental/deepseek/fused_lightning_select_kv/device/kernels/dataflow/gather_kv_rows.hpp"
+#include "ttnn/operations/experimental/deepseek/fused_lightning_select_kv/device/kernels/dataflow/select_helper.hpp"
 
 void kernel_main() {
     // ---- Compile-time args ----
@@ -85,8 +86,15 @@ void kernel_main() {
     DataflowBuffer cur_pos_dfb(dfb::cur_pos);    // producer -> writer (selectable keys per query row, part)
     DataflowBuffer blocks_dfb(dfb::blocks);      // producer -> writer (physical block of each local block)
     DataflowBuffer sel_dfb(dfb::sel);            // consumer <- writer (selected kv_cache rows)
+    DataflowBuffer helper_dfb(dfb::helper);      // consumer <- writer (owner-sum jobs, see select_helper.hpp)
 
     Noc noc;
+
+    // Before cur_pos is pushed (the writer posts no job before it has it): no job seen, none done.
+    volatile tt_l1_ptr uint32_t* const helper_mbox =
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(helper_dfb.get_read_ptr());
+    helper_mbox[kHelperSeq] = 0;
+    helper_mbox[kHelperDone] = 0;
 
     // Scoring inputs for compute. The query and weight rows are already in L1, so publishing them
     // is the whole job.
@@ -235,6 +243,57 @@ void kernel_main() {
 
     indices_dfb.wait_front(1);
     indices_dfb.pop_front(1);
+
+    // Serve the writer's owner-sum jobs until it posts the exit (after its first radix select).
+    {
+        uint32_t seen = 0;
+        while (true) {
+            uint32_t seq;
+            do {
+                invalidate_l1_cache();
+                seq = helper_mbox[kHelperSeq];
+            } while (seq == seen);
+            seen = seq;
+            if (helper_mbox[kHelperCmd] == kHelperCmdExit) {
+                break;
+            }
+            DeviceZoneScopedN("SEL-HELPER");
+            const uint32_t live = helper_mbox[kHelperLive];
+            const uint32_t num_active = helper_mbox[kHelperNumActive];
+            const uint32_t split = helper_mbox[kHelperSplit];
+            const uint32_t first_word = helper_mbox[kHelperFirstWord];
+            const uint32_t my_words = helper_mbox[kHelperMyWords];
+            const uint32_t first_slice = helper_mbox[kHelperFirstSlice];
+            const uint32_t scatter_addr = helper_mbox[kHelperScatterAddr];
+            const uint32_t hist_addr = helper_mbox[kHelperHistAddr];
+            const uint32_t chunk_words = helper_mbox[kHelperChunkWords];
+            const uint32_t row_slices = helper_mbox[kHelperRowSlices];
+            for (uint32_t c = split; c < num_active; ++c) {
+                noc.async_read(
+                    UnicastEndpoint{},
+                    UnicastEndpoint{},
+                    my_words * sizeof(uint32_t),
+                    {.noc_x = get_common_vararg(2 * c),
+                     .noc_y = get_common_vararg(2 * c + 1),
+                     .addr = hist_addr + first_word * sizeof(uint32_t)},
+                    {.addr = scatter_addr + c * chunk_words * sizeof(uint32_t)});
+            }
+            noc.async_read_barrier();
+            invalidate_l1_cache();
+            asm volatile("" ::: "memory");
+            // Partial sums go to entry split, the first of this half: slice s's bins are read for slice s only.
+            uint32_t* const part = reinterpret_cast<uint32_t*>(scatter_addr) + split * chunk_words;
+            for (uint32_t s = 0; s < my_words / 4; ++s) {
+                if (((live >> ((first_slice + s) / row_slices)) & 1) == 0) {
+                    continue;
+                }
+                sum_slice(part + s * 4, chunk_words, num_active - split, part + s * 4);
+            }
+            // Stores retire in order, so the writer that sees kHelperDone sees the sums.
+            asm volatile("" ::: "memory");
+            helper_mbox[kHelperDone] = seq;
+        }
+    }
 
 #ifndef PARTIAL_OUTPUT
     // The writer lists this core's selected rows once each, in local key order, with the query rows
