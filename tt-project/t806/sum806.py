@@ -11,9 +11,9 @@ import sys
 
 X = "/home/smarton/fasth3/data/exabox"
 BLOCKS = 50
-MATH = ("MM-STARTUP_ms", "MM-BLOCK-INIT_ms", "MM-DST-ACQUIRE_ms", "MM-MATH-ISSUE_ms", "MM-COMMIT_ms",
-        "MM-DIRECT-PREP_ms", "MM-SWIGLU-INIT_ms", "MM-SWIGLU-ACQUIRE_ms", "MM-SWIGLU-COPY_ms", "MM-SWIGLU-SILU_ms",
-        "MM-SWIGLU-MUL_ms")  # fmt: skip
+# Six own sum slots per thread (SUM_COUNT 8: 16 overflows the TRISC firmware). Not zoned in this set, so left in
+# "in no zone": the Dst acquire before each matmul (0.037 ms per call in task #791's run 2).
+MATH = ("MM-STARTUP_ms", "MM-BLOCK-INIT_ms", "MM-MATH-ISSUE_ms", "MM-COMMIT_ms", "MM-SWIGLU-ALL_ms")
 UNPACK = ("MM-IN0-WAIT_ms", "MM-IN1-WAIT_ms", "MM-PARTIALS-WAIT_ms", "MM-UNPACK-ISSUE_ms")
 PACK = ("MM-OUT-RESERVE_ms", "MM-DST-WAIT_ms", "MM-PACK_ms", "MM-SWIGLU-DST-WAIT_ms", "MM-SWIGLU-PACK_ms")
 HEAD = ("op_ms", "mm_TRISC_1_kernel_ms", "MM-MATH-MAIN_ms")

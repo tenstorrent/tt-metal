@@ -1,5 +1,5 @@
 diff --git a/tt_metal/hw/inc/hostdev/profiler_common.h b/tt_metal/hw/inc/hostdev/profiler_common.h
-index d82b1cd17f14..cf32c1fc2c43 100644
+index d82b1cd17f14..dade59349641 100644
 --- a/tt_metal/hw/inc/hostdev/profiler_common.h
 +++ b/tt_metal/hw/inc/hostdev/profiler_common.h
 @@ -15,7 +15,7 @@
@@ -7,26 +7,27 @@ index d82b1cd17f14..cf32c1fc2c43 100644
  namespace kernel_profiler {
  
 -static constexpr int SUM_COUNT = 2;
-+static constexpr int SUM_COUNT = 16;  // tasks #791 and #806's profile only: more sum zones per RISC
++static constexpr int SUM_COUNT = 8;  // tasks #791 and #806's profile only: more sum zones per RISC (16 overflows the TRISC firmware)
  static constexpr uint32_t DRAM_PROFILER_ADDRESS_STALLED = 0xFFFFFFFF;
  
  // Static IDs need to be unique for these features
 diff --git a/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/kernels/compute.cpp b/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/kernels/compute.cpp
-index 5bedcdea2289..0d24fb1f5a66 100644
+index 5bedcdea2289..8c07df3476f6 100644
 --- a/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/kernels/compute.cpp
 +++ b/ttnn/cpp/ttnn/operations/experimental/ccl/all_gather_minimal_matmul_async/device/kernels/compute.cpp
-@@ -16,6 +16,37 @@
+@@ -16,6 +16,38 @@
  #include "api/dataflow/circular_buffer.h"
  #include "ttnn/operations/common/shared_with_host/runtime_length.hpp"
  #include <type_traits>
 +#include "api/debug/kernel_profiler.hpp"
 +
 +// Device-profiler sum zones (TT_METAL_PROFILER_SUM=1). Sum slots 0 and 1 are the CB API's own (all wait_front
-+// waits on unpack, all reserve_back waits on pack), so these take slots 2 and up (SUM_COUNT is 8 for this profile):
-+// unpack sums its waits for in0, in1, the partials and the fused-add operand; math its wait for a free Dst and its
-+// matmul issue; pack its waits for output room and for math; math and pack their whole fused bias and addcmul
-+// phase. The fused SwiGLU epilogue: math its Dst wait, its copy of the pair, its silu and its multiply; pack its
-+// wait for math and its pack. Empty otherwise.
++// waits on unpack, all reserve_back waits on pack), so these take slots 2 to 7 (SUM_COUNT is 8 for this profile: 16
++// makes the TRISC firmware overflow its code region). Task #806's set, six per thread: unpack sums its waits for in0,
++// in1, the partials and the fused-add operand, its side of the matmul issue and its whole kernel_main; math its
++// Dst commits, its matmul issue, its start-up, its per-block init, its whole SwiGLU epilogue (or its bias and addcmul
++// phase) and its whole kernel_main; pack its waits for output room and for math, its packs and its SwiGLU wait and
++// pack (or its bias and addcmul phase). Empty otherwise.
 +#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL & PROFILER_OPT_DO_SUM)
 +#define MM_ZONE(slot, name)                                                    \
 +    DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
@@ -53,36 +54,19 @@ index 5bedcdea2289..0d24fb1f5a66 100644
  
  // Program factory options: Blackhole row MOP (one math MOP per reuse row of a subblock), in1 in column chunks of
  // in1_chunk_w columns (0: whole blocks, multicast only), the last K block packed straight to the output.
-@@ -34,12 +65,15 @@ constexpr bool direct_out = get_named_compile_time_arg_val("direct_out");
+@@ -34,6 +66,7 @@ constexpr bool direct_out = get_named_compile_time_arg_val("direct_out");
  // With FUSE_BIAS: bias is interleaved identically (tile 2p = gate bias, 2p+1 = up bias)
  // and added via row-broadcast before silu/mul: out = silu(gate + bias_gate) * (up + bias_up).
  void swiglu_block(uint32_t in_cb, uint32_t bias_cb, uint32_t out_cb, uint32_t M_block_tiles, uint32_t N_block_tiles) {
-+    {
-+        ZONE_MATH(11, "MM-SWIGLU-INIT");
++    ZONE_MATH(4, "MM-SWIGLU-ALL");  // slot 4 is free here: no addcmul phase in a SwiGLU build
  #ifdef FUSE_BIAS
--    reconfig_data_format(in_cb, bias_cb);
-+        reconfig_data_format(in_cb, bias_cb);
+     reconfig_data_format(in_cb, bias_cb);
  #else
--    reconfig_data_format_srca(in_cb);
-+        reconfig_data_format_srca(in_cb);
- #endif
--    pack_reconfig_data_format(out_cb);
-+        pack_reconfig_data_format(out_cb);
-+    }
- 
-     constexpr uint32_t GATE_DST = 0;
-     constexpr uint32_t UP_DST = 1;
-@@ -53,25 +87,43 @@ void swiglu_block(uint32_t in_cb, uint32_t bias_cb, uint32_t out_cb, uint32_t M_
-             const uint32_t gate_tile_id = row_base + gate_n;
+@@ -54,24 +87,36 @@ void swiglu_block(uint32_t in_cb, uint32_t bias_cb, uint32_t out_cb, uint32_t M_
              const uint32_t up_tile_id = gate_tile_id + 1;
  
--            tile_regs_acquire();
+             tile_regs_acquire();
 +            {
-+                ZONE_MATH(4, "MM-SWIGLU-ACQUIRE");  // slot 4 is free here: no addcmul phase in a SwiGLU build
-+                tile_regs_acquire();
-+            }
-+            {
-+                ZONE_MATH(5, "MM-SWIGLU-COPY");
  #ifdef FUSE_BIAS
 -            add_bcast_rows_init(in_cb, bias_cb);
 -            add_tiles_bcast<BroadcastType::ROW>(in_cb, bias_cb, gate_tile_id, gate_n, GATE_DST);
@@ -105,12 +89,10 @@ index 5bedcdea2289..0d24fb1f5a66 100644
 -            tile_regs_commit();
 +            }
 +            {
-+                ZONE_MATH(6, "MM-SWIGLU-SILU");
 +                silu_tile_init();
 +                silu_tile(GATE_DST);
 +            }
 +            {
-+                ZONE_MATH(7, "MM-SWIGLU-MUL");
 +                mul_binary_tile_init();
 +                mul_binary_tile(GATE_DST, UP_DST, GATE_DST);
 +                tile_regs_commit();
@@ -131,7 +113,7 @@ index 5bedcdea2289..0d24fb1f5a66 100644
          }
          cb_push_back(out_cb, out_N_block_tiles);
      }
-@@ -151,6 +203,8 @@ void add_bias_and_addcmul_block(
+@@ -151,6 +196,8 @@ void add_bias_and_addcmul_block(
      uint32_t M_block_tiles,
      uint32_t N_block_tiles,
      uint32_t broadcast_ternary_b) {
@@ -140,7 +122,7 @@ index 5bedcdea2289..0d24fb1f5a66 100644
      // Note: unary_bcast_tile does not work with fp32_acc_to_dest=True.
      // As a workaround, we perform addcmul through multiple LLKs calls (mul_tiles, mul_unary_tile, add_tiles_bcast).
  
-@@ -171,7 +225,10 @@ void add_bias_and_addcmul_block(
+@@ -171,7 +218,10 @@ void add_bias_and_addcmul_block(
      bias_cb.wait_front(N_block_tiles);
  
      // Unpacker waits for intermediate_cb to be ready
@@ -152,7 +134,7 @@ index 5bedcdea2289..0d24fb1f5a66 100644
  
      for (uint32_t m = 0; m < M_block_tiles; m++) {
          for (uint32_t n = 0; n < N_block_tiles; n++) {
-@@ -205,7 +262,10 @@ void add_bias_and_addcmul_block(
+@@ -205,7 +255,10 @@ void add_bias_and_addcmul_block(
      // broadcast_ternary_b: 1 = single row broadcast, 0 = row-by-row streaming
      // ============================================
  
@@ -164,7 +146,7 @@ index 5bedcdea2289..0d24fb1f5a66 100644
  
      uint32_t tile_id = 0;
  
-@@ -316,7 +376,10 @@ void add_bias_and_addcmul_block(
+@@ -316,7 +369,10 @@ void add_bias_and_addcmul_block(
      intermediate_cb.reserve_back(out_block_num_tiles);
      intermediate_cb.push_back(out_block_num_tiles);
  
@@ -176,7 +158,7 @@ index 5bedcdea2289..0d24fb1f5a66 100644
  
      add_init(intermediate_cb.get_cb_id(), ternary_a_cb.get_cb_id());
      reconfig_data_format(intermediate_cb.get_cb_id(), ternary_a_cb.get_cb_id());
-@@ -325,7 +388,10 @@ void add_bias_and_addcmul_block(
+@@ -325,7 +381,10 @@ void add_bias_and_addcmul_block(
      tile_id = 0;
      for (uint32_t m = 0; m < M_block_tiles; m++) {
          // Wait for one row of ternary_a tiles
@@ -188,7 +170,7 @@ index 5bedcdea2289..0d24fb1f5a66 100644
  
          for (uint32_t n = 0; n < N_block_tiles; n++) {
              tile_regs_acquire();
-@@ -363,7 +429,10 @@ void matmul_blocks_k(
+@@ -363,7 +422,10 @@ void matmul_blocks_k(
      const uint32_t subblock_h,
      const uint32_t subblock_w) {
      if constexpr (DIRECT_OUT) {
@@ -200,7 +182,7 @@ index 5bedcdea2289..0d24fb1f5a66 100644
      }
      const uint32_t num_m = ((DIRECT_OUT ? full_M_block_tiles : M_block_tiles) + subblock_h - 1) / subblock_h;
      const uint32_t num_n = ((DIRECT_OUT ? full_N_block_tiles : N_block_tiles) + subblock_w - 1) / subblock_w;
-@@ -375,7 +444,10 @@ void matmul_blocks_k(
+@@ -375,7 +437,10 @@ void matmul_blocks_k(
              const uint32_t M_start = (chunk_major ? inner : outer) * subblock_h;
              const uint32_t N_start = (chunk_major ? outer : inner) * subblock_w;
              if constexpr (DIRECT_OUT) {
@@ -212,7 +194,7 @@ index 5bedcdea2289..0d24fb1f5a66 100644
                  if (M_start >= M_block_tiles || N_start >= N_block_tiles) {
                      out_cb.push_back(subblock_w);
                      continue;
-@@ -388,13 +460,18 @@ void matmul_blocks_k(
+@@ -388,6 +453,7 @@ void matmul_blocks_k(
                  const uint32_t in1_chunk_tiles = chunk_w * K_block_tiles;
                  const uint32_t in1_chunk = N_start / chunk_w;
                  if (M_start == 0 && N_start % chunk_w == 0) {
@@ -220,19 +202,7 @@ index 5bedcdea2289..0d24fb1f5a66 100644
                      in1_cb.wait_front((in1_chunk + 1) * in1_chunk_tiles);
                  }
                  in1_index = in1_chunk * in1_chunk_tiles + (N_start % chunk_w);
-                 in1_k_stride = chunk_w;
-             }
--            tile_regs_acquire();
-+            {
-+                ZONE_MATH(2, "MM-DST-ACQUIRE");
-+                tile_regs_acquire();
-+            }
-             if constexpr (DIRECT_OUT) {
-+                ZONE_MATH(12, "MM-DIRECT-PREP");
-                 // The earlier K blocks' FP32 partials into DEST, then srcA's format and the matmul init back.
-                 reconfig_data_format_srca(in1_cb.get_cb_id(), partials_cb.get_cb_id());
-                 copy_init(partials_cb.get_cb_id());
-@@ -403,34 +480,47 @@ void matmul_blocks_k(
+@@ -403,34 +469,47 @@ void matmul_blocks_k(
                  matmul_block_init<row_mop>(
                      in0_cb.get_cb_id(), in1_cb.get_cb_id(), false /*transpose*/, subblock_w, subblock_h, K_block_tiles);
              }
@@ -274,7 +244,7 @@ index 5bedcdea2289..0d24fb1f5a66 100644
 +                    in1_k_stride);
 +            }
 +            {
-+                ZONE_MATH(8, "MM-COMMIT");
++                ZONE_MATH(2, "MM-COMMIT");
 +                tile_regs_commit();
 +            }
 +            {
@@ -304,15 +274,14 @@ index 5bedcdea2289..0d24fb1f5a66 100644
              if constexpr (DIRECT_OUT) {
                  out_cb.push_back(subblock_w);
              }
-@@ -491,12 +581,18 @@ void kernel_main() {
+@@ -491,12 +570,17 @@ void kernel_main() {
      CircularBuffer ternary_a_cb(ternary_a_cb_id);
      CircularBuffer ternary_b_cb(ternary_b_cb_id);
  
-+    ZONE_MATH(13, "MM-MATH-MAIN");
++    ZONE_MATH(7, "MM-MATH-MAIN");
 +    ZONE_UNPACK(7, "MM-UNPACK-MAIN");
-+    ZONE_PACK(8, "MM-PACK-MAIN");
 +    {
-+        ZONE_MATH(10, "MM-STARTUP");
++        ZONE_MATH(6, "MM-STARTUP");
  #ifdef SFPU_OP_INIT_ACTIVATION
 -    SFPU_OP_INIT_ACTIVATION
 +        SFPU_OP_INIT_ACTIVATION
@@ -326,7 +295,7 @@ index 5bedcdea2289..0d24fb1f5a66 100644
  
      constexpr uint32_t in0_block_num_tiles = M_block_tiles * K_block_tiles;
      constexpr uint32_t in1_block_num_tiles = K_block_tiles * N_block_tiles;
-@@ -524,20 +620,30 @@ void kernel_main() {
+@@ -524,20 +608,30 @@ void kernel_main() {
              current_N_block_tiles = n_tile_end - n_tile;
              current_subblock_w = std::min(current_N_block_tiles, subblock_w);
  
@@ -340,7 +309,7 @@ index 5bedcdea2289..0d24fb1f5a66 100644
 -            reconfig_data_format(in1_cb_id, in0_cb_id);
 -            pack_reconfig_data_format(intermediate_cb_id);
 +            {
-+                ZONE_MATH(9, "MM-BLOCK-INIT");
++                ZONE_MATH(5, "MM-BLOCK-INIT");
 +                matmul_block_init<row_mop>(
 +                    in0_cb_id,
 +                    in1_cb_id,
@@ -368,7 +337,7 @@ index 5bedcdea2289..0d24fb1f5a66 100644
                      in1_cb.wait_front(in1_block_num_tiles);
                  }
  
-@@ -604,8 +710,14 @@ void kernel_main() {
+@@ -604,8 +698,14 @@ void kernel_main() {
  
  #ifdef FUSE_SWIGLU
              // SwiGLU collapses the interleaved gate/up block to half its N width.
@@ -385,7 +354,7 @@ index 5bedcdea2289..0d24fb1f5a66 100644
  #ifdef FUSE_BIAS
              in2_cb.wait_front(N_block_tiles);
  #endif
-@@ -617,8 +729,14 @@ void kernel_main() {
+@@ -617,8 +717,14 @@ void kernel_main() {
              intermediate_cb.pop_front(out_block_num_tiles);
  
  #elif !defined(FUSE_TERNARY)
@@ -402,7 +371,7 @@ index 5bedcdea2289..0d24fb1f5a66 100644
  #ifndef FUSE_BIAS
              copy_block(intermediate_cb, out_cb, M_block_tiles, N_block_tiles);
  #else
-@@ -629,7 +747,10 @@ void kernel_main() {
+@@ -629,7 +735,10 @@ void kernel_main() {
              intermediate_cb.pop_front(out_block_num_tiles);
  
  #else   // FUSE_TERNARY is set
