@@ -79,8 +79,8 @@ Worked values (11×10 grid, budget ≈ 1.4 MB; the host computes the real number
 |--------|---|---|--------|
 | R2 / R2a | 0 (resident, zero-copy) | once (R2a multicast) / once per core (R2) | in place 0, or routed |
 | R3 / R3a | 0 DRAM; each shard multicast to `cols−1` row peers | once (R3a) / `rows` times | in place 0, or routed |
-| R4 | 0 DRAM; each shard broadcast once to the bank workers | once, bank-local | width-sharded in place (C = 1) / via the sharded accessor (C > 1) / routed |
-| R4w (built, Refinement 1) | 0 DRAM; each shard row-block multicast once to the output-shard workers (rect = the workers' bounding box) | once per m-block, disjoint columns per worker: once when `block_m` spans the rows (single B) / one image's rows (batched B, each `B[b]` read by its image's m-blocks) | in place (`cb_output_shard`, 0 bytes); routed is Refinement 2 |
+| R4 | 0 DRAM; each shard broadcast once to the bank workers | once, bank-local | width-sharded in place (C = 1 and R4's own spec) / via the output accessor (C > 1, or Refinement 2's routed sink: interleaved or any other spec) |
+| R4w (built, Refinement 1) | 0 DRAM; each shard row-block multicast once to the output-shard workers (rect = the workers' bounding box) | once per m-block, disjoint columns per worker: once when `block_m` spans the rows (single B) / one image's rows (batched B, each `B[b]` read by its image's m-blocks) | in place (`cb_output_shard`, 0 bytes) on its own width-shard cores; routed (Refinement 2: interleaved or a differing spec, workers = the op-picked spec's cores) one NoC write per tile, priced as `cb_output_tiles` |
 
 ### PERF FOCUS calls
 

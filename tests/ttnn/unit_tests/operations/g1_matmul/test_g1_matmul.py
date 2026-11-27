@@ -469,6 +469,9 @@ OUTPUT_PLACEMENT_CASES = [
     ("interleaved", ((1, 128, 32), (1, 32, 128)), ("block_sharded", [128, 128], (1, 1)), None),
     ("interleaved", ((1, 1, 32, 32), (1, 1, 32, 256)), ("width_sharded", [32, 32], (8, 1)), None),
     ("interleaved", ((1, 1, 512, 256), (256, 512)), ("height_sharded", None, None), None),  # op picks the spec
+    # Refinement 2: explicit specs that differ from the regime's own -> the routed sink through the sharded accessor.
+    ("dram_sharded", ((1, 2048), (2048, 1536)), ("width_sharded", [32, 192], (8, 1)), None),  # not R4's bank spec
+    ("height_sharded", ((1, 1, 2048, 256), (256, 512)), ("height_sharded", [256, 512], (8, 1)), None),  # not A's grid
 ]
 
 

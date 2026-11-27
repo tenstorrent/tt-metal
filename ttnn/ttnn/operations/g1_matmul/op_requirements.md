@@ -57,7 +57,7 @@ Moves the 364 `placement=width_sharded` xfail_expected cells (golden cartesian, 
 
 **Done when**: every golden / acceptance / translated cell whose only refusal was `placement=width_sharded` passes. `test_width_sharded` passes all 3 shapes. Acceptance, regression and every prior golden cell stay green.
 
-### [ ] Refinement 2 — Output placements that do not follow A, and every requested shard spec (routed sinks)
+### [x] Refinement 2 — Output placements that do not follow A, and every requested shard spec (routed sinks)
 
 **Goal**: add `"interleaved"` and `"sharded"` to `SUPPORTED["output_placement"]`, and honor **every** sharded `memory_config` exactly, with or without a shard spec:
 - **Sharded A → interleaved output** (DRAM or L1; `memory_config=None` = DRAM interleaved). R2 / R3 / R4 / R4w take the routed sink: `cb_output_tiles` plus the writer through the output's interleaved `TensorAccessor`, replacing `cb_output_shard`. `_validate_regime_layout` stops refusing it.

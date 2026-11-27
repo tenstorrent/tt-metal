@@ -1974,15 +1974,26 @@ class DramShardedTopology:
     # TensorAccessor; the "banks" are the output's width shards (bank_n_tiles = core_n_tiles = the shard width,
     # one worker each, cores_per_bank = 1, primaries = workers = the output's shard cores).
     b_interleaved: bool = False
+    # Routed sink (Refinement 2): the requested output is not the regime's own width shards on the workers (an
+    # interleaved output, or an explicit spec that differs), so every worker streams its columns through
+    # cb_output_tiles and the writer lands them through the output's TensorAccessor (interleaved or sharded).
+    out_routed: bool = False
 
     @property
     def num_shards(self):
         return len(self.a_cores)
 
     @property
-    def out_in_place(self):
-        # One core per bank owns its whole output shard and packs it in place; split banks stream it.
+    def whole_bank(self):
+        # One worker per bank: its B slice is whole bank rows (one coalesced run per K-block). Independent of
+        # where the output goes -- the reader's B addressing never changes with the output spec.
         return self.cores_per_bank == 1
+
+    @property
+    def out_in_place(self):
+        # One core per bank owns its whole output shard and packs it in place; split banks (and a routed
+        # output) stream it.
+        return self.cores_per_bank == 1 and not self.out_routed
 
     @property
     def worker_ranges(self):
@@ -2159,6 +2170,19 @@ def dram_sharded_output_memory_config(a, b):
     return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1, spec)
 
 
+def _spec_matches(mc, layout, spec):
+    """`mc` is L1 `layout` with exactly `spec`'s shape, grid and orientation (the regime can pack it in place)."""
+    got = mc.shard_spec
+    return (
+        mc.buffer_type == ttnn.BufferType.L1
+        and mc.memory_layout == layout
+        and got is not None
+        and list(got.shape) == list(spec.shape)
+        and got.grid == spec.grid
+        and got.orientation == spec.orientation
+    )
+
+
 def _bounding_rect(cores):
     xs, ys = [c.x for c in cores], [c.y for c in cores]
     return ttnn.CoreRange(ttnn.CoreCoord(min(xs), min(ys)), ttnn.CoreCoord(max(xs), max(ys)))
@@ -2171,21 +2195,26 @@ def width_sharded_topology(a, b, out_mc) -> DramShardedTopology:
     a_cores, a_row_major, kw, m_rows = _a_round_senders(a, "width_sharded")
     if b.memory_config().memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:
         raise DramShardedLayoutError("width_sharded reads B interleaved (DRAM or L1)")
-    if out_mc.buffer_type != ttnn.BufferType.L1 or out_mc.memory_layout != ttnn.TensorMemoryLayout.WIDTH_SHARDED:
-        raise DramShardedLayoutError(f"width_sharded packs an L1 WIDTH_SHARDED output in place; got {out_mc}")
-    spec = out_mc.shard_spec
-    if spec is None or spec.shape[0] != m_rows or spec.shape[1] % TILE:
-        raise DramShardedLayoutError(
-            f"width_sharded packs output width shards of all {m_rows} padded rows and whole tiles in place; "
-            f"got {spec.shape if spec is not None else None}"
-        )
-    w = spec.shape[1] // TILE
     nt = _cdiv(list(b.shape)[-1], TILE)
-    out_cores = list(ttnn.corerange_to_cores(spec.grid, None, spec.orientation == ttnn.ShardOrientation.ROW_MAJOR))
-    num_workers = _cdiv(nt, w)
-    if num_workers > len(out_cores):
-        raise DramShardedLayoutError(f"width_sharded output spec {spec} does not cover {nt} output column tiles")
-    workers = tuple(out_cores[:num_workers])
+    spec = out_mc.shard_spec
+    in_place = (
+        out_mc.buffer_type == ttnn.BufferType.L1
+        and out_mc.memory_layout == ttnn.TensorMemoryLayout.WIDTH_SHARDED
+        and spec is not None
+        and spec.shape[0] == m_rows
+        and spec.shape[1] % TILE == 0
+    )
+    if in_place:
+        w = spec.shape[1] // TILE
+        out_cores = list(ttnn.corerange_to_cores(spec.grid, None, spec.orientation == ttnn.ShardOrientation.ROW_MAJOR))
+        in_place = _cdiv(nt, w) <= len(out_cores)
+    if not in_place:
+        # Routed sink (Refinement 2): the workers are the op-picked spec's cores, the writer lands their columns
+        # through the output's accessor (interleaved, or a width-shard spec the workers do not own whole).
+        spec = width_sharded_output_memory_config(a, b).shard_spec
+        w = spec.shape[1] // TILE
+        out_cores = list(ttnn.corerange_to_cores(spec.grid, None, True))
+    workers = tuple(out_cores[: _cdiv(nt, w)])
     return DramShardedTopology(
         a_cores=tuple(a_cores),
         a_row_major=a_row_major,
@@ -2197,6 +2226,7 @@ def width_sharded_topology(a, b, out_mc) -> DramShardedTopology:
         workers=workers,
         rect=_bounding_rect(workers),
         b_interleaved=True,
+        out_routed=not in_place,
     )
 
 
@@ -2210,6 +2240,33 @@ def width_sharded_output_memory_config(a, b):
     cores = ttnn.num_cores_to_corerangeset(_cdiv(nt, w), grid, True)
     spec = ttnn.ShardSpec(cores, [_padded_m_rows(a), w * TILE], ttnn.ShardOrientation.ROW_MAJOR)
     return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1, spec)
+
+
+def interleaved_a_output_memory_config(device, layout, out_shape):
+    """The op-picked spec of a sharded output from an interleaved A (op_design.md, Output spec picker; the R1 family
+    writes it through the routed sink). rows = every folded output tile row (each image tile-padded on its own),
+    C = the compute grid. HS: h = ceil(rows / C) rows on ceil(rows / h) cores, the whole width. WS: as R4w's picker,
+    w = ceil(N / C) on ceil(N / w) cores, all rows. BS: the grid's columns over N and rows over M, each count
+    tightened to the shards it needs. ROW_MAJOR, row-wise from (0, 0)."""
+    grid = device.compute_with_storage_grid_size()
+    lead = 1
+    for d in list(out_shape)[:-2]:
+        lead *= d
+    rt, nt = lead * _cdiv(out_shape[-2], TILE), _cdiv(out_shape[-1], TILE)
+    ML = ttnn.TensorMemoryLayout
+    if layout == ML.HEIGHT_SHARDED:
+        h = _cdiv(rt, grid.x * grid.y)
+        cores, shape = ttnn.num_cores_to_corerangeset(_cdiv(rt, h), grid, True), [h * TILE, nt * TILE]
+    elif layout == ML.WIDTH_SHARDED:
+        w = _cdiv(nt, grid.x * grid.y)
+        cores, shape = ttnn.num_cores_to_corerangeset(_cdiv(nt, w), grid, True), [rt * TILE, w * TILE]
+    else:
+        w = _cdiv(nt, min(grid.x, nt))
+        h = _cdiv(rt, min(grid.y, rt))
+        end = ttnn.CoreCoord(_cdiv(nt, w) - 1, _cdiv(rt, h) - 1)
+        cores, shape = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), end)]), [h * TILE, w * TILE]
+    spec = ttnn.ShardSpec(cores, shape, ttnn.ShardOrientation.ROW_MAJOR)
+    return ttnn.MemoryConfig(layout, ttnn.BufferType.L1, spec)
 
 
 def choose_dram_sharded_blocking(geom: Geometry, topo: DramShardedTopology, budget: int) -> Blocking:
@@ -2267,6 +2324,10 @@ def plan_dram_sharded(a, b, out, fp32_dest_acc_en, math_fidelity=ttnn.MathFideli
         topo = width_sharded_topology(a, b, out.memory_config())
     else:
         topo = dram_sharded_topology(a, b, geom)
+        own = dram_sharded_output_memory_config(a, b).shard_spec
+        topo = replace(
+            topo, out_routed=not _spec_matches(out.memory_config(), ttnn.TensorMemoryLayout.WIDTH_SHARDED, own)
+        )
     budget = l1_cb_budget(a.device(), [a, b, out])
     return geom, topo, choose_dram_sharded_blocking(geom, topo, budget)
 
@@ -2298,7 +2359,7 @@ def create_dram_sharded_program_descriptor(a, b, out, compute_config, placement=
     if topo.b_interleaved:
         b_read_mode = DS_B_TILES
     else:
-        b_read_mode = DS_B_BANK_RUN if topo.out_in_place else DS_B_ROW_RUNS
+        b_read_mode = DS_B_BANK_RUN if topo.whole_bank else DS_B_ROW_RUNS
     # The walk's m-blocks over every padded row, batch-major (one image's rows per m-block under a batched B).
     rows_total = geom.tensor_batches * geom.tensor_m_tiles
     nb_m = rows_total // blk.block_m_tiles
@@ -2335,8 +2396,8 @@ def create_dram_sharded_program_descriptor(a, b, out, compute_config, placement=
         cb_out = CB_OUTPUT_SHARD
         cbs.append(ttnn.cb_descriptor_from_sharded_tensor(CB_OUTPUT_SHARD, out))
     else:
-        # cores_per_bank split: each worker streams its column slice; the writer lands it in the bank's
-        # output shard (on the bank's primary worker) through the output's sharded accessor.
+        # cores_per_bank split / routed sink: each worker streams its column slice; the writer lands it through
+        # the output's accessor (the bank's shard on its primary worker, or wherever the requested output lives).
         cb_out = CB_OUTPUT_TILES
         cbs.append(
             _cb(CB_OUTPUT_TILES, out.dtype, geom.o_tile_bytes, DEPTH_OUT * blk.sb_h * blk.block_n_tiles, worker_ranges)
@@ -2517,13 +2578,26 @@ class BlockShardedTopology:
     cols: int  # grid columns = K shards = K-blocks per walk
     shard_m_tiles: int
     shard_k_tiles: int
-    out_w_tiles: int  # output shard width (tiles)
+    out_w_tiles: int  # output columns per K-shard core (tiles): the in-place shard width, or the routed split
     core_list: tuple = ()  # R2: the shard cores in shard order (row r = core_list[r], cols = 1)
+    # Routed sink (Refinement 2): the requested output is not A's shard grid / height / orientation (an interleaved
+    # output, or a differing spec), so the output streams through cb_output_tiles and the writer's accessor.
+    out_routed: bool = False
+    # R3 COL_MAJOR block shards (stock's transpose_mcast): M over grid columns, K over grid rows -- the row exchange
+    # runs down grid columns and the B channel along grid rows.
+    col_major: bool = False
 
     def core(self, c, r):
         if self.core_list:
             return self.core_list[r * self.cols + c]
+        if self.col_major:
+            return ttnn.CoreCoord(self.grid.start.x + r, self.grid.start.y + c)
         return ttnn.CoreCoord(self.grid.start.x + c, self.grid.start.y + r)
+
+    @property
+    def exchange_order(self):
+        # Core order whose consecutive runs of `cols` cores are one M shard's K peers (the A exchange groups).
+        return ttnn.McastCoreOrder.ColumnMajor if self.col_major else ttnn.McastCoreOrder.RowMajor
 
     @property
     def core_set(self):
@@ -2580,56 +2654,60 @@ def _padded_m_rows(a):
 
 
 def _block_shard_grid(spec):
+    """(bounding box, K-shard count = grid columns for ROW_MAJOR / grid rows for COL_MAJOR, col_major)."""
     box = spec.grid.bounding_box()
     if spec.grid.num_cores() != box.grid_size().x * box.grid_size().y:
         raise BlockShardedLayoutError("block_sharded needs a rectangular shard grid")
-    if spec.orientation != ttnn.ShardOrientation.ROW_MAJOR:
-        raise BlockShardedLayoutError("block_sharded needs ROW_MAJOR shard orientation (K over grid columns)")
-    return box
+    col_major = spec.orientation == ttnn.ShardOrientation.COL_MAJOR
+    k_shards = box.grid_size().y if col_major else box.grid_size().x
+    return box, k_shards, col_major
 
 
 def block_sharded_output_memory_config(a, b):
-    """The default output placement when none is requested: L1 block-sharded on A's grid, A's shard
-    height, the output's columns split over the grid columns."""
+    """The default output placement when none is requested: L1 block-sharded on A's grid in A's orientation, A's
+    shard height, the output's columns split over the K-shard dimension of the grid (packed in place)."""
     spec = a.memory_config().shard_spec
-    box = _block_shard_grid(spec)
+    _, k_shards, _ = _block_shard_grid(spec)
     out_n_tiles = _cdiv(list(b.shape)[-1], TILE)
-    width = _cdiv(out_n_tiles, box.grid_size().x) * TILE
-    out_spec = ttnn.ShardSpec(spec.grid, [spec.shape[0], width], ttnn.ShardOrientation.ROW_MAJOR)
+    width = _cdiv(out_n_tiles, k_shards) * TILE
+    out_spec = ttnn.ShardSpec(spec.grid, [spec.shape[0], width], spec.orientation)
     return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.BLOCK_SHARDED, ttnn.BufferType.L1, out_spec)
 
 
-def block_sharded_topology(a, out_mc, out_n=None) -> BlockShardedTopology:
+def block_sharded_topology(a, out_mc, out_n) -> BlockShardedTopology:
     """Validate the R3 layout (A and the requested output placement) and derive its topology."""
     a_mc = a.memory_config()
     if a_mc.buffer_type != ttnn.BufferType.L1 or a_mc.memory_layout != ttnn.TensorMemoryLayout.BLOCK_SHARDED:
         raise BlockShardedLayoutError("block_sharded needs A L1 BLOCK_SHARDED (read A where it lives)")
     spec = a_mc.shard_spec
-    box = _block_shard_grid(spec)
+    box, cols, col_major = _block_shard_grid(spec)
     if spec.shape[0] % TILE or spec.shape[1] % TILE:
         raise BlockShardedLayoutError(f"block_sharded needs whole-tile A shards; got {spec.shape}")
     shard_m, shard_k = spec.shape[0] // TILE, spec.shape[1] // TILE
     mt = _padded_m_rows(a) // TILE
     kt = _cdiv(list(a.shape)[-1], TILE)
-    rows, cols = box.grid_size().y, box.grid_size().x
+    rows = box.grid_size().x if col_major else box.grid_size().y
     if _cdiv(mt, shard_m) != rows or _cdiv(kt, shard_k) != cols:
         raise BlockShardedLayoutError(
             f"block_sharded needs A's shard grid to be exactly (K shards) x (M shards) = "
             f"{_cdiv(kt, shard_k)} x {_cdiv(mt, shard_m)}; got {cols} x {rows}"
         )
-    if out_mc.buffer_type != ttnn.BufferType.L1 or out_mc.memory_layout != ttnn.TensorMemoryLayout.BLOCK_SHARDED:
-        raise BlockShardedLayoutError(f"block_sharded writes an L1 BLOCK_SHARDED output; got {out_mc}")
+    nt = _cdiv(out_n, TILE)
+    # In place iff the output is block-sharded on A's grid in A's orientation with A's shard height and whole-tile
+    # shards that leave no column unowned; else routed with the output columns split over the K-shard cores.
     o_spec = out_mc.shard_spec
-    if o_spec is None or o_spec.grid != spec.grid or o_spec.shape[0] != spec.shape[0]:
-        raise BlockShardedLayoutError(
-            "block_sharded writes the output on A's shard grid with A's shard height; " f"got {o_spec}"
-        )
-    if o_spec.orientation != ttnn.ShardOrientation.ROW_MAJOR or o_spec.shape[1] % TILE:
-        raise BlockShardedLayoutError(f"block_sharded needs a ROW_MAJOR whole-tile output shard; got {o_spec}")
-    out_w = o_spec.shape[1] // TILE
-    if out_n is not None and _cdiv(_cdiv(out_n, TILE), out_w) > cols:
-        raise BlockShardedLayoutError(f"block_sharded output shard width {o_spec.shape[1]} leaves columns unowned")
-    return BlockShardedTopology(box, rows, cols, shard_m, shard_k, out_w)
+    in_place = (
+        out_mc.buffer_type == ttnn.BufferType.L1
+        and out_mc.memory_layout == ttnn.TensorMemoryLayout.BLOCK_SHARDED
+        and o_spec is not None
+        and o_spec.grid == spec.grid
+        and o_spec.shape[0] == spec.shape[0]
+        and o_spec.orientation == spec.orientation
+        and o_spec.shape[1] % TILE == 0
+        and _cdiv(nt, o_spec.shape[1] // TILE) <= cols
+    )
+    out_w = o_spec.shape[1] // TILE if in_place else _cdiv(nt, cols)
+    return BlockShardedTopology(box, rows, cols, shard_m, shard_k, out_w, out_routed=not in_place, col_major=col_major)
 
 
 def height_sharded_output_memory_config(a, b):
@@ -2641,7 +2719,7 @@ def height_sharded_output_memory_config(a, b):
     return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, out_spec)
 
 
-def height_sharded_topology(a, out_mc, out_n=None) -> BlockShardedTopology:
+def height_sharded_topology(a, out_mc, out_n) -> BlockShardedTopology:
     """Validate the R2 layout (A L1 height-sharded with all of K per shard, the output L1 height-sharded on
     A's cores with A's shard height and the whole output width) and derive its topology: R3's single-column
     case on A's shard cores in shard order."""
@@ -2658,23 +2736,20 @@ def height_sharded_topology(a, out_mc, out_n=None) -> BlockShardedTopology:
     cores = ttnn.corerange_to_cores(spec.grid, None, row_wise)
     if rows > len(cores):
         raise BlockShardedLayoutError(f"height_sharded: {rows} A shards on {len(cores)} cores")
-    if out_mc.buffer_type != ttnn.BufferType.L1 or out_mc.memory_layout != ttnn.TensorMemoryLayout.HEIGHT_SHARDED:
-        raise BlockShardedLayoutError(f"height_sharded writes an L1 HEIGHT_SHARDED output; got {out_mc}")
+    nt = _cdiv(out_n, TILE)
+    # In place iff the output is height-sharded on A's cores with A's shard height and orientation and the whole
+    # output width; else routed (every core computes its rows x all columns and writes them through the accessor).
     o_spec = out_mc.shard_spec
-    if (
-        o_spec is None
-        or o_spec.grid != spec.grid
-        or o_spec.shape[0] != spec.shape[0]
-        or o_spec.orientation != spec.orientation
-    ):
-        raise BlockShardedLayoutError(
-            "height_sharded writes the output on A's shard cores with A's shard height and orientation; "
-            f"got {o_spec}"
-        )
-    out_w = o_spec.shape[1] // TILE
-    if o_spec.shape[1] % TILE or (out_n is not None and out_w != _cdiv(out_n, TILE)):
-        raise BlockShardedLayoutError(f"height_sharded needs a whole-width output shard; got {o_spec.shape}")
-    return BlockShardedTopology(None, rows, 1, shard_m, kt, out_w, tuple(cores[:rows]))
+    in_place = (
+        out_mc.buffer_type == ttnn.BufferType.L1
+        and out_mc.memory_layout == ttnn.TensorMemoryLayout.HEIGHT_SHARDED
+        and o_spec is not None
+        and o_spec.grid == spec.grid
+        and o_spec.shape[0] == spec.shape[0]
+        and o_spec.orientation == spec.orientation
+        and list(o_spec.shape)[1] == nt * TILE
+    )
+    return BlockShardedTopology(None, rows, 1, shard_m, kt, nt, tuple(cores[:rows]), out_routed=not in_place)
 
 
 def choose_block_sharded_blocking(geom: Geometry, topo: BlockShardedTopology, budget: int, rows=None):
@@ -2705,9 +2780,10 @@ def choose_block_sharded_blocking(geom: Geometry, topo: BlockShardedTopology, bu
         return f <= budget
 
     bm_options = sorted(_divisors(m_ext), reverse=True) if rows.block_batches == 1 else [m_ext]
+    in_place = not topo.out_routed  # a routed sink keeps block_n = the core's columns and streams its row groups
     for bm in bm_options:
-        if fits(bm, bn_full, True, m_ext // bm):
-            return blocking(bm, bn_full), True
+        if fits(bm, bn_full, in_place, m_ext // bm):
+            return blocking(bm, bn_full), in_place
     for nb_n in range(2, bn_full + 1):
         bn = _cdiv(bn_full, nb_n)
         if fits(m_ext, bn, False, nb_n):
@@ -2805,8 +2881,9 @@ def _sharded_b_channel(
     staggered = ttnn.McastFixedSenderConfig(
         sender_index=SHARDED_B_INJECTOR, placement=ttnn.McastSenderPlacement.Staggered
     )
-    # Groups = grid columns (R3; R2 is a single column of `rows` shard cores).
-    order = ttnn.McastCoreOrder.ColumnMajor if topo.core_list == () else ttnn.McastCoreOrder.RowMajor
+    # Groups = the cores sharing one N slice: grid columns (R3), grid rows (R3 COL_MAJOR); R2 is a single column
+    # of `rows` shard cores.
+    order = ttnn.McastCoreOrder.RowMajor if (topo.core_list or topo.col_major) else ttnn.McastCoreOrder.ColumnMajor
     receivers, size = topo.core_set, topo.rows
     if cores is not None:
         receivers, size = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores]), len(cores)
@@ -2833,7 +2910,7 @@ def plan_block_sharded(a, b, out, fp32_dest_acc_en, placement="block_sharded"):
     tests / perf tooling. placement "height_sharded" is R2: R3's single-K-shard case on A's shard cores."""
     geom = _geometry(a, b, out, fp32_dest_acc_en)
     topology = height_sharded_topology if placement == "height_sharded" else block_sharded_topology
-    topo = topology(a, out.memory_config())
+    topo = topology(a, out.memory_config(), list(out.shape)[-1])
     rows = shard_rows(geom.tensor_batches, geom.tensor_m_tiles, topo.shard_m_tiles)
     budget = l1_cb_budget(a.device(), [a, b, out])
     blk, in_place = choose_block_sharded_blocking(geom, topo, budget, rows)
@@ -3078,7 +3155,7 @@ def create_block_sharded_program_descriptor(a, b, out, compute_config, placement
             grid,
             topo.cols,
             ttnn.McastRotatingSenderConfig(),
-            ttnn.McastCoreOrder.RowMajor,
+            topo.exchange_order,
         )
         mc.attach(descriptor, "act", readers, 0)  # (R3: a single A reader)
         next_sem = mc.next_semaphore_id()

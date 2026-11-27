@@ -28,8 +28,10 @@ from .g1_matmul_program_descriptor import (
     block_sharded_topology,
     create_program_descriptor,
     dram_sharded_output_memory_config,
+    dram_sharded_topology,
     height_sharded_output_memory_config,
     height_sharded_topology,
+    interleaved_a_output_memory_config,
     shard_rows,
     width_sharded_output_memory_config,
     width_sharded_topology,
@@ -110,7 +112,10 @@ SUPPORTED = {
     "activation": ["none"],
     # The output CB's page format is the requested dtype; the packer converts from DEST.
     "output_dtype": ["none", ttnn.bfloat16, ttnn.bfloat8_b, ttnn.float32],
-    "output_placement": ["follows_a"],
+    # follows_a: the regime's own sink (in place where the computing core owns the requested shard). interleaved
+    # (sharded A) / sharded (interleaved A), and any explicit spec that differs from the regime's own: the routed
+    # sink, cb_output_tiles + the writer through the output's TensorAccessor (Refinement 2).
+    "output_placement": ["follows_a", "interleaved", "sharded"],
     # m_non_aligned: M is tiled with ceil per image, every image tile-padded on its own; padded A rows only
     # feed padded output rows.
     "alignment": ["tile_aligned", "m_non_aligned"],
@@ -233,7 +238,7 @@ def validate(
 # ---------------------------------------------------------------------------
 
 
-def _output_memory_config(placement, a, b, memory_config):
+def _output_memory_config(placement, a, b, memory_config, out_shape):
     """The output's memory config: exactly memory_config (None -> DRAM interleaved); a sharded config without
     a shard spec gets the spec the regime builds (op_design.md, Output spec picker)."""
     if memory_config is None:
@@ -243,7 +248,9 @@ def _output_memory_config(placement, a, b, memory_config):
     # The pickers validate A's shard geometry: a geometry the regime cannot read in place is a support
     # refusal (as in _validate_regime_layout), never a bare ValueError.
     try:
-        if placement == "dram_sharded":
+        if placement == "interleaved":
+            op_mc = interleaved_a_output_memory_config(a.device(), memory_config.memory_layout, out_shape)
+        elif placement == "dram_sharded":
             op_mc = dram_sharded_output_memory_config(a, b)
         elif placement == "height_sharded":
             op_mc = height_sharded_output_memory_config(a, b)
@@ -268,17 +275,15 @@ def _check_shard_batches(a, b, shard_m_tiles):
 
 
 def _validate_regime_layout(placement, a, b, out_mc):
+    """A's (and B's) shard geometry the regime cannot read in place is a support refusal. The output never is:
+    whatever memory_config asks for is written exactly -- in place where the computing core owns the requested
+    shard, else routed through the output's accessor (Refinement 2)."""
     try:
         if placement == "dram_sharded":
-            op_mc = dram_sharded_output_memory_config(a, b)
-            if out_mc.buffer_type != ttnn.BufferType.L1 or out_mc.memory_layout != _ML.WIDTH_SHARDED:
-                raise DramShardedLayoutError(f"dram_sharded writes an L1 WIDTH_SHARDED output; got {out_mc}")
-            spec = out_mc.shard_spec
-            if list(spec.shape) != list(op_mc.shard_spec.shape) or spec.grid != op_mc.shard_spec.grid:
-                raise DramShardedLayoutError(f"dram_sharded builds its own output shard spec {op_mc.shard_spec}")
+            dram_sharded_topology(a, b)
         elif placement == "width_sharded":
-            # R4w: A's shards each hold every padded row; the output is L1 width-sharded, all padded rows per
-            # shard, packed in place on its shard cores (a differing explicit spec is a routed sink: Refinement 2).
+            # R4w: A's shards each hold every padded row; the output packs in place on its width-shard cores, or
+            # streams through the routed sink from the op-picked workers.
             width_sharded_topology(a, b, out_mc)
         elif placement == "block_sharded":
             topo = block_sharded_topology(a, out_mc, out_n=list(b.shape)[-1])
@@ -286,9 +291,6 @@ def _validate_regime_layout(placement, a, b, out_mc):
         elif placement == "height_sharded":
             topo = height_sharded_topology(a, out_mc, out_n=list(b.shape)[-1])
             _check_shard_batches(a, b, topo.shard_m_tiles)
-        elif placement == "interleaved":
-            if out_mc.memory_layout != _ML.INTERLEAVED:
-                raise BlockShardedLayoutError("the interleaved placement writes an interleaved output")
     except (DramShardedLayoutError, BlockShardedLayoutError) as e:
         raise UnsupportedAxisValue(f"g1_matmul: {e}") from e
 
@@ -366,7 +368,7 @@ def g1_matmul(
         compute_kernel_config=compute_kernel_config,
     )
     placement = axes["placement"]
-    out_mc = _output_memory_config(placement, input_tensor_a, input_tensor_b, memory_config)
+    out_mc = _output_memory_config(placement, input_tensor_a, input_tensor_b, memory_config, out_shape)
     _validate_regime_layout(placement, input_tensor_a, input_tensor_b, out_mc)
 
     cfg = _resolve_compute_config(compute_kernel_config)

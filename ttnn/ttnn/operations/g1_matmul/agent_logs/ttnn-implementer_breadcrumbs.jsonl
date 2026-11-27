@@ -1,2 +1,5 @@
 {"event":"friction","what":"none","ts":"2026-11-27T17:56:23+00:00"}
 {"event":"test_run","refinement":"1 R4w width_sharded","result":"pass","detail":"test_width_sharded 3/3, golden width_sharded slice 144 pass 0 fail (216 other-axis refusals, 3 INFEASIBLE_L1 fp32 batched), R4 regression green, 2 new explicit-spec cases pass","ts":"2026-11-27T18:47:57+00:00"}
+{"event":"test_run","status":"pass","test":"test_g1_matmul.py::test_output_placement","detail":"7 pass, 1 xfail (silu, R5)","ts":"2026-11-27T18:58:34+00:00"}
+{"event":"test_run","status":"pass","test":"golden slice: translated output-placement/dram_sharded explicit specs/COL_MAJOR + served_shapes --runslow + sharded test_op regression + unit dir","detail":"153+86+65 passed, 0 failed; unit dir 92 pass 29 xfail","ts":"2026-11-27T19:02:52+00:00"}
+{"event":"test_run","status":"pass","test":"tt-probe accuracy over routed paths","detail":"PCC>=0.999995 rel-RMS 0.0017 on HS->DRAM, BS->L1, COL_MAJOR BS->BS/L1, I->BS/HS, WS->DRAM","ts":"2026-11-27T19:04:02+00:00"}
