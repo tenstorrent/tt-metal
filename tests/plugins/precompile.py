@@ -27,6 +27,10 @@ from _pytest.runner import runtestprotocol
 _MODE = os.environ.get("PRECOMPILE", "auto")
 # A dry body that runs longer than this is ended (a loop driven by device data that was never read, for example).
 _BODY_SECONDS = float(os.environ.get("PRECOMPILE_BODY_SECONDS", "60"))
+# PRECOMPILE_STRICT=1: no dry body on a device that kept chip access. Metal opens a dry-pass device normally when the
+# open needs the chip (the watcher, a profiler, dprint), and a dry body on such a device is the weaker dry run on a
+# real device. With this switch the first such open ends the dry pass; the tests after it are not run dry.
+_STRICT = os.environ.get("PRECOMPILE_STRICT") == "1"
 _STATE = {"dry": False, "bodies": 0, "ended_early": 0, "timed_out": 0, "body_seconds": 0.0, "left_changed": []}
 _STATE.update(in_body=False, read_back=False, ended_by={})
 
@@ -394,29 +398,39 @@ def pytest_pyfunc_call(pyfuncitem):
     _STATE["bodies"] += 1
     settings = _settings(ttnn)
     previous = signal.signal(signal.SIGALRM, on_alarm)
-    signal.setitimer(signal.ITIMER_REAL, _BODY_SECONDS)
     ttnn._ttnn.device.BeginDryRun()
     body_start = time.monotonic()
     _STATE["in_body"], ended_by = True, "ran to its end"
+    # The time limit is a one-shot timer whose signal raises wherever Python happens to be, the handlers and finally
+    # blocks below included. Whatever it interrupts, the dry run started above is ended: the timer is disarmed in the
+    # innermost finally, and if it fires even there, the next finally runs with no timer left to fire.
     try:
-        yield
-    except KeyboardInterrupt:
-        raise
+        try:
+            try:
+                signal.setitimer(signal.ITIMER_REAL, _BODY_SECONDS)
+                yield
+            except KeyboardInterrupt:
+                raise
+            except _BodyTimeout:
+                _STATE["timed_out"] += 1
+                ended_by = "time limit"
+            except BaseException as error:
+                # A failed check, a skip, or an error from reading data the device never produced: the body ends here.
+                _STATE["ended_early"] += 1
+                skipped = "Skip" in type(error).__name__
+                ended_by = error.args[0] if isinstance(error, _BodyStop) else "skip" if skipped else "error"
+            finally:
+                signal.setitimer(signal.ITIMER_REAL, 0)
+        finally:
+            signal.signal(signal.SIGALRM, previous)
+            ttnn._ttnn.device.EndDryRun()
+            _STATE["in_body"] = _STATE["read_back"] = False
     except _BodyTimeout:
+        # The limit fired while the end of the body was being handled.
         _STATE["timed_out"] += 1
         ended_by = "time limit"
-    except BaseException as error:
-        # A failed check, a skip, or an error from reading data the device never produced: the body ends here.
-        _STATE["ended_early"] += 1
-        skipped = "Skip" in type(error).__name__
-        ended_by = error.args[0] if isinstance(error, _BodyStop) else "skip" if skipped else "error"
-    finally:
-        _STATE["in_body"] = _STATE["read_back"] = False
-        _STATE["ended_by"][ended_by] = _STATE["ended_by"].get(ended_by, 0) + 1
-        _STATE["body_seconds"] += time.monotonic() - body_start
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, previous)
-        ttnn._ttnn.device.EndDryRun()
+    _STATE["ended_by"][ended_by] = _STATE["ended_by"].get(ended_by, 0) + 1
+    _STATE["body_seconds"] += time.monotonic() - body_start
     _put_back(ttnn, settings, pyfuncitem.nodeid)
     # What the body left behind must be gone before its fixtures close the device. Its objects are young; a full
     # collection costs about 70 ms per test with torch and ttnn loaded.
@@ -459,8 +473,9 @@ def _claim_dry_pass(config):
     try:
         shared = str(config._tmp_path_factory.getbasetemp().parent)
     except Exception:
-        shared = _cache_root()
-        os.makedirs(shared, exist_ok=True)
+        import tempfile
+
+        shared = tempfile.gettempdir()
     path = os.path.join(shared, f"precompile-{worker.get('testrunuid', 'run')}.lock")
     lock = open(path, "a+")
     waited = time.monotonic()
@@ -559,6 +574,22 @@ def _back_to_chip_access(ttnn):
     )
 
 
+def _end_dry_runs_left_on(ttnn):
+    """A dry run that is still on after the dry pass would make the whole real pass send nothing. Every dry body ends
+    the one it started, so this finds none; if it finds one it ends it, and the session ends with that message: the
+    plugin lost track of its own state."""
+    left_on = 0
+    while ttnn._ttnn.device.DryRunActive() and left_on < 1000:
+        ttnn._ttnn.device.EndDryRun()
+        left_on += 1
+    if left_on:
+        pytest.exit(
+            f"PRECOMPILE: a dry run was still on after the dry pass ({left_on} deep) and was ended here. The real "
+            "pass is not started: this is an error of the precompile plugin. Run with --no-precompile.",
+            returncode=pytest.ExitCode.INTERNAL_ERROR,
+        )
+
+
 def _before_real_pass(ttnn):
     """Called once between the passes: the dry pass has closed its devices, Metal has torn their context down (chip
     reads and writes work again), and with the build barrier every queued build has been joined. Next, pytest sets
@@ -621,6 +652,14 @@ def _dry_pass_and_build_stage(session, why):
             # log=False: no report of a dry body reaches the terminal, JUnit or -x. nextitem=None on the last item
             # tears every fixture down, so the real pass sets everything up again.
             runtestprotocol(item, nextitem=items[i + 1] if i + 1 < len(items) else None, log=False)
+            if _STRICT and ttnn._ttnn.device.ChipAccessFallbacks():
+                # What this test left set up for the next one is torn down, as after the last test.
+                try:
+                    session._setupstate.teardown_exact(None)
+                except Exception:
+                    pass
+                _STATE["not_run_dry"] = len(items) - i - 1
+                break
     finally:
         _STATE["dry"] = False
         dry_seconds = time.monotonic() - start
@@ -628,7 +667,8 @@ def _dry_pass_and_build_stage(session, why):
         _restore(replaced)
         if unmark_read_backs and unmark_read_backs():
             _say("\nPRECOMPILE: marked data outlived the dry pass and was turned back into plain tensors", flush=True)
-        # Last, because it can end the session: see there.
+        # Last, because they can end the session: see there.
+        _end_dry_runs_left_on(ttnn)
         _back_to_chip_access(ttnn)
     random.setstate(rng[0])
     numpy.random.set_state(rng[1])
@@ -659,7 +699,8 @@ def _dry_pass_and_build_stage(session, why):
         _say(f"\nPRECOMPILE: builds after the dry pass took {time.monotonic() - start - dry_seconds:.1f} s", flush=True)
     _before_real_pass(ttnn)
     _say(
-        f"\nPRECOMPILE: on ({why}). Dry pass over {len(items)} tests took {dry_seconds:.1f} s "
+        f"\nPRECOMPILE: on ({why}). Dry pass over {len(items) - _STATE.get('not_run_dry', 0)} tests took "
+        f"{dry_seconds:.1f} s "
         f"({_STATE['bodies']} bodies, {_STATE['ended_early']} ended early, {_STATE['timed_out']} timed out; "
         f"{_STATE['body_seconds']:.1f} s in bodies; ended by: "
         f"{', '.join(f'{rule} {count}' for rule, count in sorted(_STATE['ended_by'].items()))}). "
@@ -668,7 +709,13 @@ def _dry_pass_and_build_stage(session, why):
         f"{'every queued build is done' if build_after else 'queued builds go on behind the real pass'}. "
         f"Chip accesses attempted in the dry pass: {ttnn._ttnn.device.BlockedChipAccesses()}. "
         f"Dry-pass opens that kept chip access (reset, firmware, launch): {sum(fallbacks.values())}"
-        f"{' (' + ', '.join(f'{reason} {count}' for reason, count in sorted(fallbacks.items())) + ')' if fallbacks else ''}.",
+        f"{' (' + ', '.join(f'{reason} {count}' for reason, count in sorted(fallbacks.items())) + ')' if fallbacks else ''}."
+        + (
+            f" PRECOMPILE_STRICT=1: the dry pass ended at the first such open; {_STATE['not_run_dry']} tests were not "
+            "run dry."
+            if "not_run_dry" in _STATE
+            else ""
+        ),
         flush=True,
     )
 
