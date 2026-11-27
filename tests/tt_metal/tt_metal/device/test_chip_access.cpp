@@ -790,10 +790,8 @@ TEST(ChipAccessMock, CPU_EveryChipIoMethodOfTheClusterThrowsAndCountsWhileSwitch
     mesh->close();
 }
 
-// The runtime options that need the chip at open: with any of them a request for no chip access is not granted, the
-// open is a Live one, and the context counts it under the option's name. The watcher and dprint are set here. The two
-// profilers are read from the environment when the runtime options are created, so their rows run when this binary is
-// started with TT_METAL_DEVICE_PROFILER=1 or TT_METAL_STREAMING_PROFILER=1.
+// An open that asked for no chip access with an option that needs the chip: it is a Live open, and the context counts
+// it under the option's name. Returns the count after the open.
 size_t opens_refused_for(const std::string& reason) {
     MetalContext::request_default_chip_access(ChipAccess::None);
     auto mesh = distributed::MeshDevice::create_unit_mesh(0);
@@ -892,8 +890,9 @@ TEST(ChipAccessOptions, AnOptionThatNeedsTheChipKeepsChipAccessAndIsCounted) {
         return;
     }
 
+    // One option is enough for the wiring; the list itself is ChipAccessDecision's, with no device. Not the watcher:
+    // its two opens took 7.7 minutes on an N300.
     const std::vector<std::pair<const char*, std::function<void(llrt::RunTimeOptions&, bool)>>> options = {
-        {"watcher", [](llrt::RunTimeOptions& rtoptions, bool on) { rtoptions.set_watcher_enabled(on); }},
         {"dprint",
          [](llrt::RunTimeOptions& rtoptions, bool on) {
              rtoptions.set_feature_enabled(tt::llrt::RunTimeDebugFeatureDprint, on);
