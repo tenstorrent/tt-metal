@@ -501,6 +501,8 @@ def compare(mine, label, refs):
             continue
         ref = torch.load(path)
         common = [c for c in mine["convs"] if c in ref["convs"]]
+        if not common:
+            continue
         steps = min(mine["ids"].shape[0], ref["ids"].shape[0])
         first = max(mine["first_kept"], ref["first_kept"])
         same = total = 0
