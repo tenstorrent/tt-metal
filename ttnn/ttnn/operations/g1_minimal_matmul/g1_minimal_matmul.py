@@ -87,12 +87,14 @@ INPUT_TAGGERS = {
 # ---------------------------------------------------------------------------
 
 SUPPORTED = {
-    # Phase 0: bf16 A. bfp8 / bfp4 / fp32 A are knob-turns (cb_act_tiles format follows A).
-    "dtype": [ttnn.bfloat16],
-    # Every CB page format derives from its tensor; the matmul helpers own the unpack reconfig.
-    "weight_dtype": [ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b],
+    # Refinement 2: every A / B dtype is a knob-turn -- cb_act_tiles (+ the A staging / stream CBs) take A's format,
+    # cb_weight_tiles B's, and the L1 solve prices each operand's tile bytes (fp32: 4 KB tiles). The matmul and
+    # eltwise helpers own the unpack / pack data-format reconfig. The default output dtype is A's.
+    "dtype": [ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b, ttnn.float32],
+    "weight_dtype": [ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b, ttnn.float32],
     "layout": [ttnn.TILE_LAYOUT],
-    "fp32_dest_acc_en": [True],
+    # 16-bit DEST: cb_partials / cb_xchg in Float16_b, dest_limit 8, block_k <= DEST16_BLOCK_K_MAX (precision cap).
+    "fp32_dest_acc_en": [True, False],
     # bias: the reader's row read (in B's column order; the R1e row tail; both pair halves on the R1b-bank exchange),
     # added in the one fused epilogue pass with every activation (#3b add_bias_bcast_rows, #3c BinaryFpu<Add, Row>).
     "bias": ["none", "bias"],
