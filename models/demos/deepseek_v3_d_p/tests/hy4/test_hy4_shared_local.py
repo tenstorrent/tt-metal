@@ -29,6 +29,14 @@ from models.demos.deepseek_v3_d_p.tt.moe.tt_routed_expert import COMPUTE_KERNEL_
 MOCK = bool(os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH"))
 LAYER = int(os.environ.get("HY4_SHARE_LAYER", "1"))
 SLICE = int(os.environ.get("HY4_SHARE_SLICE", "2"))
+# HY4_SHARE_FUSED="gx,gy": also time moe_fused_swiglu (the op the hybrid split gives the lightly loaded experts) on the
+# same 64 views with that core grid. It has no ClampedSiluGlu: run with Silu, so TIMING and a PCC without the clamp.
+FUSED = [int(v) for v in os.environ.get("HY4_SHARE_FUSED", "").split(",") if v]
+# HY4_SHARE_TRIMS=1: also the untilize of the rows in use (kernels/used_untilize_*.cpp) against the stock untilize, on
+# the op's output and on x, and the row gather that skips tokens with no local pick; HY4_SHARE_TOKENS=<n>: only the
+# first n tokens are real (the others carry the gate's sentinel pick, as a padded chunk does)
+TRIMS = os.environ.get("HY4_SHARE_TRIMS", "0") == "1"
+TOKENS = int(os.environ.get("HY4_SHARE_TOKENS", "0"))
 CFG = base.CFG
 SP, LOCAL, E, K = 8, 64, 256, 8
 
@@ -90,6 +98,9 @@ def test_sliced_layer_chip_local(device):
     picks, weights = golden["topk_idx"].long(), golden["topk_w"].to(torch.bfloat16).float()
     S, H = x.shape
     chunk = S // SP
+    if TOKENS:
+        picks = picks.clone()
+        picks[TOKENS:] = E  # the sentinel: outside every group
     group = int(torch.bincount(picks.flatten() // LOCAL, minlength=4).argmax())
     base_id = group * LOCAL
 
@@ -97,6 +108,7 @@ def test_sliced_layer_chip_local(device):
     op = object.__new__(TtSlicedRoutedExperts)
     op.mesh_device, op.sp, op.local, op.topk, op.chunk, op.tokens, op.emb_dim = device, SP, LOCAL, K, chunk, S, H
     op.num_routed_experts = E
+    op.trims = frozenset()
     op.cap = -(-(4 * S + 32 * (LOCAL - 1)) // 32) * 32
     grid = device.compute_with_storage_grid_size()
     op.grid = (grid.x, grid.y)
@@ -124,6 +136,13 @@ def test_sliced_layer_chip_local(device):
             device, f"row gather, {n} processor(s) a core", lambda: op.gather_rows(x_rm, row_index, processors=n)
         )
     buffer = buffers[2]
+    if TRIMS:
+        op.trims = frozenset({"skip"})
+        buffers["2, tokens with no local pick not read"], _ = timed(
+            device, "row gather, 2 processors, tokens with no local pick not read",
+            lambda: op.gather_rows(x_rm, row_index, processors=2),
+        )  # fmt: skip
+        op.trims = frozenset()
 
     # the chip's slice of the group's experts, shared order
     chip = SLICE * 4 + group
@@ -157,7 +176,64 @@ def test_sliced_layer_chip_local(device):
             activation=ttnn.RoutedExpertActivation.ClampedSiluGlu,
         ),
     )
+    y_fused = None
+    if FUSED:
+        from models.demos.deepseek_v3_d_p.tt.moe.tt_routed_expert import _fused_compute_config
+
+        y_fused = ttnn.empty(
+            buffer.shape, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device, memory_config=dram
+        )
+
+        # the op takes rank-2 weights: the views reshaped (no copy: the address must stay the view's)
+        r2 = lambda views: [ttnn.reshape(v, (v.shape[-2], v.shape[-1])) for v in views]
+        g2, u2, d2 = r2(g_views), r2(u_views), r2(d_views)
+        logger.info(
+            f"HY4_G50P local rank-2 views: addresses {[v.buffer_address() for v in g2[:3]]} against the views' "
+            f"{[v.buffer_address() for v in g_views[:3]]}; {g2[1].shape} {g2[1].memory_config().memory_layout}"
+        )
+        assert all(a.buffer_address() == b.buffer_address() for a, b in zip(g2 + u2 + d2, g_views + u_views + d_views))
+
+        def fused():
+            ttnn.experimental.deepseek_prefill.moe_fused_swiglu(
+                buffer,
+                g2,
+                u2,
+                d2,
+                counts_tt,
+                op.local_ids,
+                input_m_tiles=S // 32,
+                core_grid=ttnn.CoreCoord(FUSED[0], FUSED[1]),
+                compute_kernel_config=_fused_compute_config(COMPUTE_KERNEL_CONFIG_LOFI),
+                activation=ttnn.RoutedExpertActivation.Silu,
+                output=y_fused,
+                expert_region_offsets=regions_tt,
+                read_x_at_offset=True,
+            )
+
+        fused()
+        ttnn.synchronize_device(device)
+        if not MOCK:
+            times = []
+            for _ in range(5):
+                t0 = time.perf_counter()
+                fused()
+                ttnn.synchronize_device(device)
+                times.append((time.perf_counter() - t0) * 1e3)
+            logger.info(
+                f"HY4_G50P local moe_fused_swiglu (64 views, grid {FUSED}, Silu): {min(times):.2f} ms min of 5 "
+                f"({[round(t, 2) for t in times]})"
+            )
     y_rm, _ = timed(device, "untilize expert output", lambda: ttnn.untilize(y, memory_config=dram))
+    y_used = x_stock = x_new = None
+    if TRIMS:
+        y_used, _ = timed(
+            device, f"untilize expert output, the {used} rows in use", lambda: op.untilize_used(y, counts_tt, regions_tt)
+        )
+        x_tile = ttnn.from_torch(
+            x.reshape(1, 1, S, H), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=dram
+        )
+        x_stock, _ = timed(device, "untilize x (stock)", lambda: ttnn.untilize(x_tile, memory_config=dram))
+        x_new, _ = timed(device, "untilize x (batched reads)", lambda: op.untilize_used(x_tile))
     part, _ = timed(
         device,
         "weighted sum of the local picks",
@@ -176,6 +252,15 @@ def test_sliced_layer_chip_local(device):
         logger.info("HY4_G50S local: built (mock)")
         return
 
+    if TRIMS:
+        a, b = ttnn.to_torch(y_rm).float().reshape(op.cap, H)[:used], ttnn.to_torch(y_used).float().reshape(op.cap, H)[:used]
+        bad = int((a != b).any(dim=1).sum())
+        logger.info(f"HY4_G50P local untilize of the rows in use: {bad} of {used} rows differ from the stock untilize's")
+        assert bad == 0
+        a, b = ttnn.to_torch(x_stock).float().reshape(S, H), ttnn.to_torch(x_new).float().reshape(S, H)
+        bad = int((a != b).any(dim=1).sum())
+        logger.info(f"HY4_G50P local untilize of x: {bad} of {S} rows differ from the stock untilize's")
+        assert bad == 0
     got_index = ttnn.to_torch(row_index).reshape(S, K).long()
     wrong = int((got_index != want_index).sum())
     logger.info(f"HY4_G50S local row index: {wrong} of {S * K} entries differ from the host's")
@@ -206,3 +291,15 @@ def test_sliced_layer_chip_local(device):
         f"error {err.max():.4f} (rms of the golden {want.pow(2).mean().sqrt():.4f})"
     )
     assert pcc > 0.99
+    if y_fused is not None:
+        f_rm = ttnn.untilize(y_fused, memory_config=dram)
+        f_part = ttnn.experimental.deepseek_prefill.post_combine_reduce(
+            f_rm, w_rm, idx_rm, mask_tt, expert_dim=3, combine_row_index=row_index, skip_row=op.cap,
+            output_memory_config=dram,
+        )
+        f_got = ttnn.to_torch(f_part).float().reshape(S, H)
+        logger.info(
+            f"HY4_G50P local moe_fused_swiglu partial: PCC {base._pcc(want.float(), f_got):.5f} against torch (with "
+            f"the clamp), {base._pcc(got, f_got):.5f} against the unified op's; max abs difference to the unified op's "
+            f"{(got - f_got).abs().max():.4f}"
+        )
