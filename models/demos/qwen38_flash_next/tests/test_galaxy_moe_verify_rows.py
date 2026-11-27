@@ -33,7 +33,6 @@ layers = (ms(k) - ms(0)) / k * 48.
   pytest models/demos/qwen38_flash_next/tests/test_galaxy_moe_verify_rows.py -s | grep MOE_VERIFY_ROWS
 """
 
-
 import pytest
 import torch
 
@@ -202,3 +201,177 @@ def test_moe_rows_bitwise_by_stage(mesh_device, k):
         print(f"MOE_STAGE k={k} stage={stage!r}: {_diff(got['verify'][stage], got['plain'][stage])}", flush=True)
     for x in shapes.values():
         ttnn.deallocate(x)
+
+
+def _routed_stages(moe, x, indices, weights):
+    """The routed path's inputs to each stage at x's shape (as Qwen38MoE._routed_partial, eager) -> (stage calls
+    {name: call() -> outputs}, made tensors to free). Each call reruns one stage on its precomputed inputs."""
+    from models.demos.qwen38_flash_next.tt.moe import COMPUTE_HIFI2
+
+    cfg, epd = moe.cfg, moe.experts_per_device
+    n, k = x.shape[-2], cfg.top_k
+    m = n * moe.ep_size
+    mem = moe._routed_memory_config(m)
+    x_rm = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT, memory_config=mem)
+    idx_rm = ttnn.to_layout(ttnn.reshape(indices, (1, 1, n, k)), ttnn.ROW_MAJOR_LAYOUT, memory_config=mem)
+    if idx_rm.dtype != ttnn.uint16:
+        idx_rm = ttnn.typecast(idx_rm, ttnn.uint16, memory_config=mem)
+
+    def dispatch():
+        return ttnn.all_to_all_dispatch(
+            x_rm,
+            idx_rm,
+            moe.mapping,
+            cluster_axis=cfg.ep_axis,
+            output_concat_dim=2,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+
+    dispatched, metadata = dispatch()
+
+    def tilize():
+        return ttnn.to_layout(ttnn.reshape(dispatched, (1, 1, m, cfg.hidden)), ttnn.TILE_LAYOUT, memory_config=mem)
+
+    h = tilize()
+
+    def gate_up():
+        gate = ttnn.matmul(h, moe.w_gate, compute_kernel_config=COMPUTE_HIFI2, memory_config=mem)
+        up = ttnn.matmul(h, moe.w_up, compute_kernel_config=COMPUTE_HIFI2, memory_config=mem)
+        act = ttnn.mul(gate, up, input_tensor_a_activations=[ttnn.UnaryOpType.SILU], memory_config=mem)
+        ttnn.deallocate(gate)
+        ttnn.deallocate(up)
+        return act
+
+    act = gate_up()
+
+    as_view = cfg.decode_glue and m == ttnn.TILE_SIZE
+
+    def split():  # split_experts without freeing act (replayed): a view at one tile row, else slices + concat
+        if as_view:
+            return ttnn.experimental.view(act, [1, epd, m, cfg.inter])
+        parts = [ttnn.slice(act, (0, 0, 0, j * cfg.inter), (1, 1, m, (j + 1) * cfg.inter)) for j in range(epd)]
+        out = ttnn.concat(parts, dim=1, memory_config=mem)
+        for t in parts:
+            ttnn.deallocate(t)
+        return out
+
+    per_expert = split()
+
+    def down():
+        return ttnn.matmul(
+            per_expert,
+            moe.w_down,
+            program_config=moe._down_config(per_expert, n, m),
+            compute_kernel_config=COMPUTE_HIFI2,
+            memory_config=mem,
+        )
+
+    out = down()
+    out_tiled = ttnn.reshape(out, (epd, 1, m, cfg.hidden))
+
+    def combine():
+        untiled = ttnn.all_to_all_combine_untilize(out_tiled, metadata, moe.mapping, memory_config=mem)
+        combined = ttnn.all_to_all_combine(
+            untiled,
+            metadata,
+            moe.mapping,
+            cluster_axis=cfg.ep_axis,
+            output_shard_dim=2,
+            memory_config=mem,
+            fast_metadata_scan=True,
+        )
+        ttnn.deallocate(untiled)
+        return combined
+
+    combined = combine()
+    stages = {"dispatch": dispatch, "tilize": tilize, "gate_up": gate_up, "down": down, "combine": combine}
+    if not as_view:
+        stages["split"] = split
+    if cfg.decode_glue and n <= ttnn.TILE_SIZE:
+        from models.demos.qwen38_flash_next.tt.moe import weighted_sum_over_k
+
+        expand, mask = moe._weight_selector(n)
+        stages["weighted_sum"] = lambda: weighted_sum_over_k(combined, weights, expand, mask, mem)
+    made = [x_rm, idx_rm, dispatched, metadata, h, act, out, combined] + ([] if as_view else [per_expert])
+    return stages, made
+
+
+@torch.no_grad()
+@parametrize_galaxy(trace_region_size=TRACE_REGION_BYTES)
+@pytest.mark.parametrize("k", list(range(MAX_K + 1)))
+def test_moe_routed_stage_costs(mesh_device, k):
+    """Traced device time of each stage of the routed path (dispatch, tilize, gate / up + SiLU-mul, down, combine
+    untilize + combine, routing-weight sum) at a width-k verify call's rows, each stage replayed alone on its
+    precomputed inputs: which stages grow with the verify rows. Prints MOE_ROUTED_STAGE lines."""
+    rows = mesh_device.shape[0]
+    cfg, moe = _serving_moe(mesh_device)
+    n = USERS_PER_ROW * (k + 1)
+    x = to_rows(mesh_device, torch.randn(rows, 1, n, cfg.hidden_size).to(torch.bfloat16))
+    indices, weights = moe.route(x)
+    stages, made = _routed_stages(moe, x, indices, weights)
+    try:
+        total = 0.0
+        for name, call in stages.items():
+            ms = replay_ms(mesh_device, call)
+            total += ms
+            print(
+                f"MOE_ROUTED_STAGE k={k} dispatched_rows={n * moe.ep_size} stage={name} ms={ms:.4f} "
+                f"ms_per_{MODEL_MOE_LAYERS}_layers={ms * MODEL_MOE_LAYERS:.3f}",
+                flush=True,
+            )
+        print(f"MOE_ROUTED_STAGE k={k} stage=sum ms={total:.4f}", flush=True)
+    finally:
+        for t in made + [x, indices, weights]:
+            ttnn.deallocate(t)
+
+
+@torch.no_grad()
+@parametrize_galaxy(trace_region_size=TRACE_REGION_BYTES)
+@pytest.mark.parametrize("k", list(range(MAX_K + 1)))
+def test_moe_gate_up_verify_configs(mesh_device, k):
+    """The routed gate (= up) projection [m, H] x [H, epd * I] at a width-k verify call's m = 32 (k + 1) dispatched
+    rows: the default program (today's call at every m) vs the 1D / 2D configs of the decode sweep
+    (matmul_configs.sweep_variants, fp32 accumulation on: the model's rounding), input and output in L1 as the model
+    runs it. Each variant's output compared bitwise with the default program's at the same m (the verify rows are
+    bitwise equal to the plain step's today). Prints MOE_GATE_UP lines."""
+    from dataclasses import replace
+
+    from models.demos.qwen38_flash_next.tt.matmul_configs import DECODE_MATMULS, sweep_variants
+    from models.demos.qwen38_flash_next.tt.moe import COMPUTE_HIFI2
+
+    rows = mesh_device.shape[0]
+    cfg, moe = _serving_moe(mesh_device)
+    m = ttnn.TILE_SIZE * (k + 1)
+    h = to_rows(mesh_device, torch.randn(rows, 1, m, cfg.hidden_size).to(torch.bfloat16))
+    h = ttnn.to_memory_config(h, ttnn.L1_MEMORY_CONFIG)
+    mm = replace(DECODE_MATMULS["routed_gate"], m=m)
+
+    def call(config):
+        return lambda: ttnn.matmul(
+            h,
+            moe.w_gate,
+            program_config=config,
+            compute_kernel_config=COMPUTE_HIFI2,
+            memory_config=ttnn.L1_MEMORY_CONFIG,
+        )
+
+    reference = _chip0(call(None)())
+    variants = [v for v in sweep_variants(mm, moe.grid) if v.fp32_acc and v.config is not None and not v.out_l1]
+    results = [("default", replay_ms(mesh_device, call(None)), True)]
+    for v in variants:
+        try:
+            out = call(v.config)()
+        except Exception as e:  # a config the program rejects at this shape: reported, not fatal
+            print(f"MOE_GATE_UP k={k} m={m} variant={v.name} error={str(e).splitlines()[0][:120]}", flush=True)
+            continue
+        same = bool(torch.equal(_chip0(out), reference))
+        ttnn.deallocate(out)
+        results.append((v.name, replay_ms(mesh_device, call(v.config)), same))
+    base = results[0][1]
+    for name, ms, same in sorted(results, key=lambda r: r[1]):
+        print(
+            f"MOE_GATE_UP k={k} m={m} variant={name} ms={ms:.4f} vs_default={base / ms:.2f}x bitwise={same} "
+            f"gate_and_up_per_{MODEL_MOE_LAYERS}_layers={2 * ms * MODEL_MOE_LAYERS:.2f}",
+            flush=True,
+        )
+    ttnn.deallocate(h)
