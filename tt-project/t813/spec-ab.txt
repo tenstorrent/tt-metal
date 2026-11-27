@@ -1,0 +1,7 @@
+ID=t813-ab
+TASK=t813
+CONFIG=t813-ab
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t813
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t813/run813.sh 663e216688ca50b873f51457030509d4909c2775
