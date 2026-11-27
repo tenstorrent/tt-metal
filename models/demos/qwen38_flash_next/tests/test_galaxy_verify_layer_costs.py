@@ -118,6 +118,17 @@ def _enable_verify_rows(model, k):
         assert layer.ple is None or layer.ple_scan_ready, f"layer {layer.layer_idx}: PLE rows not ready"
 
 
+def _part_rows(name, kind, decode_ms, verify_ms, k, stack):
+    """One part's LAYER_COST line (read_run.py parses it; the stack field names the weights) -> verify - decode ms."""
+    extra = verify_ms - decode_ms
+    print(
+        f"LAYER_COST k={k} part={name} kind={kind} decode_ms={decode_ms:.4f} verify_ms={verify_ms:.4f} "
+        f"extra_ms={extra:.4f} stack={stack}",
+        flush=True,
+    )
+    return extra
+
+
 @torch.no_grad()
 @parametrize_galaxy(trace_region_size=TRACE_REGION_SIZE)
 @pytest.mark.timeout(3600)
