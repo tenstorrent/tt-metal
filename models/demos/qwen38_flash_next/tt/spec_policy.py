@@ -6,6 +6,9 @@ A verify step of width k costs more the more rows it carries: on the Galaxy (8, 
 (expert-parallel dispatch / combine and more experts read), so a step's cost grows with live users x k, while its gain
 is each live user's expected tokens. With few live users a wide step is cheap and pays; with a full batch it may not
 (upstream MiMo / Gemma / Qwen3.8 spec engines all ended up choosing k from the live-user count, down to plain decode).
+That holds where a step carries only the live users' rows (upstream's row buckets). Our verify traces carry every
+slot's rows (inactive slots compute), so a step's cost depends on k only and the live count changes just the gain:
+StepCost(trace_users=32) models that.
 
 SpecPolicy picks, per step, the width (one of the captured verify widths) with the most expected tokens per ms:
 
@@ -47,17 +50,25 @@ class StepCost:
     chain). Defaults [D, 2026-11-27]: fitted to the 48-layer e2e (real checkpoint, ISL 1024, 32 users, traced, MTP):
     plain step 72.4 ms, full verify steps 94.3 / 110.0 / 120.2 ms at k = 1 / 2 / 3 [M] -> fixed 8.9, 0.27 ms per
     extra row (8.5 ms per extra input at 32 users), 4.5 ms per draft depth (the chain's device time per depth [M]);
-    within 0.5 ms at k = 1 and 3, 2.4 ms under at k = 2."""
+    within 0.5 ms at k = 1 and 3, 2.4 ms under at k = 2.
+
+    trace_users: the users whose rows a step carries whatever the live count. Our verify traces have one fixed shape
+    per k for all slots (one user per chip; an inactive slot's rows still go through every block, the MoE dispatch
+    included), so a step costs the same with 1 or 32 live users: trace_users = 32 models that. None (default): the
+    rows scale with the live users, which only a row-bucketed trace (upstream's 1/2/4/8-user buckets) would give.
+    The fit above is at 32 live users, where both agree."""
 
     plain_ms: float = 72.4
     verify_fixed_ms: float = 8.9
     per_row_ms: float = 0.27
     draft_ms: float = 4.5
+    trace_users: int = None
 
     def ms(self, k, live):
         if k == 0:
             return self.plain_ms
-        return self.plain_ms + self.verify_fixed_ms + self.per_row_ms * live * k + self.draft_ms * k
+        users = live if self.trace_users is None else self.trace_users
+        return self.plain_ms + self.verify_fixed_ms + self.per_row_ms * users * k + self.draft_ms * k
 
 
 @dataclass
@@ -112,6 +123,11 @@ class SpecPolicy:
     def reset_user(self, u):
         """User u's slot took a new request: back to the prior."""
         self.acceptance[u] = self.prior
+
+    def add_user(self):
+        """A user joined the running batch (generate_speculative joins): one more user, at the prior. -> its index."""
+        self.acceptance = torch.cat([self.acceptance, self.prior[None]])
+        return self.acceptance.shape[0] - 1
 
     def throughput(self, k, live, limits=None):
         """Expected tokens per ms of a width-k step: live bool [users]; limits int [users]: each user's draft cap (its
@@ -188,6 +204,9 @@ class KByLive:
         self.current, self.chosen = None, {}
 
     def reset_user(self, u):
+        pass
+
+    def add_user(self):
         pass
 
     def choose(self, live, limits=None):

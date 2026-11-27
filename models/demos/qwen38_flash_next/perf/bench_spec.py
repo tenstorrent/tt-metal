@@ -155,13 +155,15 @@ def run(gen, a):
             **mean_user_rate(gen, spec, result["plain"]["ms_per_token"]),
         }
     if a.policy:
-        from models.demos.qwen38_flash_next.tt.spec_policy import KByLive, SpecPolicy, TableCost
+        from models.demos.qwen38_flash_next.tt.spec_policy import KByLive, SpecPolicy, StepCost, TableCost
 
         if a.policy == "measured":  # this run's own step time of each k (its fixed-k runs above), at its batch
             table = {k: result["spec"][k]["step_ms_full"] for k in policy_widths(a)}
             policy = SpecPolicy(policy_widths(a), cost=TableCost(table))
         else:
-            policy = SpecPolicy(policy_widths(a)) if a.policy == "cost" else KByLive(a.policy)
+            # 'cost': the StepCost estimates of our fixed-shape traces (every slot's rows, live or not: trace_users).
+            cost = StepCost(trace_users=gen.batch_size)
+            policy = SpecPolicy(policy_widths(a), cost=cost) if a.policy == "cost" else KByLive(a.policy)
         assert set(policy.widths) <= set(a.k), f"policy widths {policy.widths} not all in --k {a.k}"
         spec = gen.generate_speculative(ids, a.osl, max(a.k), stop_at_eos=False, drafter=a.drafter, policy=policy)
         same = (spec.tokens == plain.tokens).all(dim=1)
