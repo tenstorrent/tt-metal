@@ -254,7 +254,8 @@ def one_run(rows, HALF, OUT, REF):
         # the pass's trace alone: all rows, then fewer live rows (the last rows idle)
         tokens = [text[c][STEPS] for c in convs]
         if model._trace_id is not None:
-            lives = [int(v) for v in os.environ.get("HY4_R16_LIVE", str(rows)).split(",") if v]
+            # (HY4_R16_LIVE: the live-row counts to time; those above the model's rows are another run's)
+            lives = [int(v) for v in os.environ.get("HY4_R16_LIVE", str(rows)).split(",") if v and int(v) <= rows]
             for live in lives:
                 model._inputs([tokens[r] if r < live else None for r in range(rows)], [STEPS] * rows)
                 rounds = [model.time_pass(20) for _ in range(3)]
