@@ -358,3 +358,34 @@ Batched plan (update B4), old plan 9 one-arm jobs of 10 min:
 Next step: when both ended, read the A/B (keep the cut at 2% or more with both nightly subsets green), split the tau
 100 floor (traced op time against #777's eager 13.4 ms; sink-row devices against the rest from p10), then cut the
 largest part and A/B it the same way (kernel-only arms need no rebuild: add them to kern767.tgz and T767_ARMS).
+
+### Run 3029, state at 02:08 PST (hand-off: waiting)
+- Exabox run `t767-batch-1127T100356` (submit log `tt-project/state/runs/3029/sub767c.log`): units
+  `ab10.1 p10 ab6.1 ns:s2nc ab6.2 p6 ns:s2f ab10.2 nf:s2nc`, arm `s2nc` (= commit d149eaae9a9c's kernels), 10-min jobs,
+  up to 10 of them, after one CPU build of the tree. It queued behind 4 FastH3 jobs on each of our two nodes.
+  Two earlier submits did not run: the first was refused by the device lint (exa767.sh lacked the df / du checks, now
+  added), the second (`t767-batch-1127T100140`) I cancelled while still queued to put the 10 s A/B first, so the
+  acceptance number does not depend on blx04.
+- blx04: chain `chainab4` (`ab4.log`, `ab4.state`, end marker `ab4.done`) retries the one batched 10 s A/B job every
+  60 s, up to 90 tries (until about 03:30 PST). Every try since 01:57 PST was refused: sulphur holds the box
+  (`blx04.test-hold`). If it runs, it is a second same-job A/B on another box, not a re-run.
+- The driver now also records an eager time per case (`eager_op_ms`: one call + one sync, median of 6) beside the
+  traced one, so the same job tells how much of #777's eager per-call floor (13.4 ms at tau 100, 10 s) is host time.
+- Stream model on the tau 100 mask (10 s, `sim767.py`, CPU): shard 0 is planned; its sink rows land in pass 1
+  (287 of 300 pieces, 2.5 ms, hidden under the gather gate of about 4.0 ms); pass 2 pushes 31 pieces (0.44 ms).
+  Other shards push 35-39 pieces per pass (0.5 ms per pass). So the model puts the traced tau 100 call at about
+  5.5-6.5 ms: gather-gated pass 1 about 4.0, pass 2 about 0.5, fixed costs 1.7-2.5. If the measurement agrees, more
+  than half of the pipeline's 13.4 ms is host time per eager call, and the gather gate is the largest device part;
+  neither is in the sparse kernel. The op's own cached-call host path is light (`override_runtime_arguments`: the
+  descriptor and four semaphore patches), so the eager cost would be the generic dispatch of a 32-device workload.
+- Wake tools: `probe767.sh <submit log> [n]` (retry_when: 0 once the run ended or n jobs ended, the build counts),
+  `wake767.sh <submit log>` (fetches the run, writes `/home/smarton/fasth3/data/t767/report767.txt` with `rep767.py`:
+  A/B tables with traced and eager times, nightly counts, markers, the blx04 A/B if it ran).
+- Next step on wake: read `report767.txt`. (1) A/B of s2nc at 10 s: keep the cut at 2% or more with ns:s2nc green.
+  (2) Floor split at tau 100: traced `op_ms` against `eager_op_ms` against 13.4 ms; gather; kept diag; then
+  `gunzip` p10's CSV and run `reduce767.py` / `perdev767.py` on it for the device parts. (3) Cut the largest part if
+  it is in this op and safe; a kernel-only arm goes into `kern767.tgz` and `T767_ARMS` of a new run (no rebuild).
+  (4) When the run has ended: 6 s A/B, ns:s2f, nf:s2nc. Then the hand-off table: ms per call, ratio to dense and to
+  ideal at d 0.1 / 0.2 / 0.3 on both shapes, before and after.
+- Job count for update B: old plan 9 one-arm jobs; now 1 exabox run of at most 10 jobs (expected 6-8, about 60-80
+  box-minutes) plus one CPU build, and at most 1 blx04 job of 10 min.
