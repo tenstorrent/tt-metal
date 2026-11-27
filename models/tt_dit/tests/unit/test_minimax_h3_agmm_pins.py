@@ -111,7 +111,13 @@ def test_caller_mode_beats_flag(monkeypatch, expect_error):
 
 
 def test_pin_override_reaches_bucketed_pins(monkeypatch):
-    """The sweep's MINIMAX_H3_AGMM_PIN_<K>_<N> override also re-blocks a bucketed pin."""
+    """The sweep's MINIMAX_H3_AGMM_PIN_<K>_<N> override also re-blocks a bucketed pin; its sixth field turns the
+    worker grid."""
     monkeypatch.setenv("MINIMAX_H3_AGMM_PIN_5376_5376", "8,7,12,4,2")
     pins = _pins(TO_QKV, mode=BALANCED, dynamic_length=False)
-    assert {_program(pin)[:2] for pin in pins.values()} == {((8, 7, 12), (4, 2))}
+    assert {_program(pin) for pin in pins.values()} == {((8, 7, 12), (4, 2), True, False)}
+    monkeypatch.setenv("MINIMAX_H3_AGMM_PIN_5376_5376", "8,7,12,4,2,0")
+    pin = _pins(TO_QKV, mode=BALANCED, dynamic_length=False)["long"]
+    assert _program(pin) == ((8, 7, 12), (4, 2), False, False)
+    grid = pin.matmul_config.compute_with_storage_grid_size
+    assert (grid.x, grid.y, pin.num_workers_per_link) == (11, 10, 5)
