@@ -288,3 +288,30 @@ time limit. Purpose: the 10 s Sol rows above.
 
 Scripts added: sheetb-789.sh (run B's detail sheets and audio check), vbsum789.py (table from
 score789.sh's logs).
+
+## Look and audio check of run B's clips: 10 s, Sol on (07:25 PST 11-27, run 3107)
+
+Sheets: /home/smarton/fasth3/data/t789/cmp/sheets/detailb{4,8}_s{0,1,2}.png (frames 80 and 200,
+full-resolution centre crops; rows at 4 forwards: k0, k1, k2, k3, k2@2/3; at 8 forwards: k0, k2,
+k6, k7, k2@2/3, k6@2/3). Two frames per clip, 3 seeds; not whole clips.
+- 4 forwards: k1 and k2 at 672x384 and k2 at 896x512 pass on all 3 seeds (the default with Sol is
+  itself soft at seeds 0 and 2; the low-res arms are no softer). k3 fails on all 3: doubled ear
+  contour at seed 2, dark streaks beside the eyes at seed 0, a crease across the forehead at seed 1.
+- 8 forwards: k2 and k6 pass at both sizes on all 3 seeds (small green flare-like specks on the
+  face where the sun is in frame). k7 fails on all 3 (smeared eyes and nose, rippled contours,
+  doubled ears).
+- Same rule as at 6 s: at least two full-size forwards after the hand-off.
+
+Audio check (#707's script, each arm against k0 of the same seed, 3 seeds; measured, nobody
+listened; results in cmp/b/f{4,8}_k*/audio.txt):
+- 896x512 arms (k2 of 4, k2 and k6 of 8): no figure differs. Log-mel distance 0.39-0.54 dB against
+  0.67 dB (4 forwards) and 1.18 dB (8 forwards) between two default seeds.
+- 672x384 arms: left-right correlation differs at 4 forwards (0.47 in the default, 0.67 at k1,
+  0.86 at k2, 0.88 at k3) and at 8 forwards with k6 and k7 (0.66 to 0.93; peak 0.08 to 0.25;
+  spectral centroid 814 to 515 Hz); k2 of 8: centroid 814 to 537 Hz. Log-mel distance 0.29-0.78 dB.
+So the 6 s finding repeats at 10 s with Sol: 896x512 leaves the audio alone, 672x384 pulls it
+toward mono. Cause not looked for.
+
+VBench: score789 (detached by run 3107, fast dimensions, 44 clips of run A) had scored 0 clips at
+07:21 PST: it waits on the 4 shared scoring places. Table once it has: `python_env/bin/python
+tt-project/t789/vbsum789.py`. Run B's clips are not in its lists.
