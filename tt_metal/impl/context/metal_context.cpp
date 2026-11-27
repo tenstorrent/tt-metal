@@ -67,7 +67,7 @@ std::array<std::atomic<MetalContext*>, MAX_CONTEXT_COUNT> g_instances{};
 std::atomic<MetalEnv*> g_default_env =
     nullptr;  // used for implicit creation of the default context -- legacy behaviour
 std::mutex g_instance_mutex;
-// request_default_chip_access() before the default context exists -- taken by its implicit creation
+// request_default_chip_access(), kept for the default context: taken when it is created, implicitly or from a MetalEnv
 std::atomic<ChipAccess> g_default_chip_access_request = ChipAccess::Live;
 bool registered_handlers = false;
 
@@ -129,19 +129,24 @@ void MetalContext::initialize_device_manager(
     bool initialize_fabric_and_dispatch_fw) {
     initialize(dispatch_core_config, num_hw_cqs, {l1_bank_remap.begin(), l1_bank_remap.end()}, worker_l1_size);
     init_context_descriptor(num_hw_cqs, l1_small_size, trace_region_size, worker_l1_size);
-    // A context without chip access that fails to open its devices is not left half-open and marked initialized, for
-    // the next open with the same parameters to build on: it was never on a chip, so it is closed and torn down
-    // here, and the next open starts from nothing. A context with chip access is left as main leaves it.
-    auto undo_open_without_chip_access = ttsl::make_cleanup([this] {
-        if (chip_access() != ChipAccess::None) {
+    // A context without chip access that fails to open its first devices is not left half-open and marked
+    // initialized, for the next open with the same parameters to build on: it was never on a chip, so it is closed and
+    // torn down here, and the next open starts from nothing. Not when devices of this context were already open:
+    // they are another mesh's, and the failed open leaves them and the context as a context with chip access is left,
+    // which is as main leaves it. The guard runs in a destructor, so nothing in it may throw.
+    const bool no_device_was_open = device_manager_->get_all_active_devices().empty();
+    auto undo_open_without_chip_access = ttsl::make_cleanup([this, no_device_was_open]() noexcept {
+        if (chip_access() != ChipAccess::None || !no_device_was_open) {
             return;
         }
         try {
             device_manager_->close_devices(device_manager_->get_all_active_devices(), /*skip_synchronize=*/true);
         } catch (const std::exception& e) {
             log_warning(tt::LogMetal, "Closing the devices of a failed open without chip access: {}", e.what());
+        } catch (...) {
+            log_warning(tt::LogMetal, "Closing the devices of a failed open without chip access failed");
         }
-        teardown();
+        teardown_failed_open();
     });
     device_manager_->initialize(device_ids, init_profiler, initialize_fabric_and_dispatch_fw, context_descriptor_);
     std::move(undo_open_without_chip_access).cancel();
@@ -230,9 +235,9 @@ void MetalContext::initialize(
 
     initialized_ = true;
     // As in initialize_device_manager(): a context without chip access that fails part-way is torn down again.
-    auto undo_init_without_chip_access = ttsl::make_cleanup([this, access] {
+    auto undo_init_without_chip_access = ttsl::make_cleanup([this, access]() noexcept {
         if (access == ChipAccess::None) {
-            teardown();
+            teardown_failed_open();
         }
     });
 
@@ -405,8 +410,9 @@ void MetalContext::teardown() {
     }
 
     // Also on a context without chip access: with no server thread running, detach only closes the kernel-name files
-    // that kernel registration opened. Skipping it leaks two file descriptors per open.
-    if (!get_cluster().is_mock_or_emulated()) {
+    // that kernel registration opened. Skipping it leaks two file descriptors per open. There is no server yet when
+    // an initialize() that failed before creating it is torn down.
+    if (watcher_server_ && !get_cluster().is_mock_or_emulated()) {
         watcher_server_->detach_devices();
     }
     watcher_server_.reset();
@@ -436,26 +442,60 @@ void MetalContext::teardown() {
     get_cluster().set_chip_io_enabled(true);
 }
 
+void MetalContext::teardown_failed_open() noexcept {
+    try {
+        teardown();
+        return;
+    } catch (const std::exception& e) {
+        log_warning(tt::LogMetal, "Tearing down a Metal context whose open without chip access failed: {}", e.what());
+    } catch (...) {
+        log_warning(tt::LogMetal, "Tearing down a Metal context whose open without chip access failed");
+    }
+    // What teardown() does first and last, so that the next open finds a context that is not initialized.
+    initialized_ = false;
+    chip_access_.store(ChipAccess::Live, std::memory_order_release);
+    get_cluster().set_chip_io_enabled(true);
+}
+
 bool MetalContext::devices_open() const {
     return device_manager_ && device_manager_->is_initialized() && !device_manager_->get_all_active_devices().empty();
+}
+
+const char* MetalContext::reason_to_keep_chip_access(
+    bool mock_or_emulated, bool more_than_one_rank, const llrt::RunTimeOptions& rtoptions) {
+    if (mock_or_emulated) {
+        return "mock or emulated cluster";
+    }
+    // Opening a mesh and building a control plane are collective steps of all ranks. A caller that opens without chip
+    // access on one rank and not on another (a dry body that ended early on one of them) would leave the others
+    // waiting, so a multi-host job is not offered it.
+    if (more_than_one_rank) {
+        return "multi-host";
+    }
+    if (rtoptions.get_watcher_enabled()) {
+        return "watcher";
+    }
+    if (rtoptions.get_profiler_enabled()) {
+        return "profiler";
+    }
+    if (rtoptions.get_streaming_profiler_enabled()) {
+        return "streaming profiler";
+    }
+    if (rtoptions.get_feature_enabled(tt::llrt::RunTimeDebugFeatureDprint)) {
+        return "dprint";
+    }
+    return nullptr;
 }
 
 ChipAccess MetalContext::decide_chip_access() {
     if (chip_access_request_.load(std::memory_order_acquire) == ChipAccess::Live) {
         return ChipAccess::Live;
     }
-    const char* needs_chip = nullptr;
-    if (get_cluster().is_mock_or_emulated()) {
-        needs_chip = "mock or emulated cluster";
-    } else if (rtoptions().get_watcher_enabled()) {
-        needs_chip = "watcher";
-    } else if (rtoptions().get_profiler_enabled()) {
-        needs_chip = "profiler";
-    } else if (rtoptions().get_streaming_profiler_enabled()) {
-        needs_chip = "streaming profiler";
-    } else if (rtoptions().get_feature_enabled(tt::llrt::RunTimeDebugFeatureDprint)) {
-        needs_chip = "dprint";
-    }
+    // The whole job's ranks, not this context's after a split (get_current_world()).
+    const bool more_than_one_rank = distributed::multihost::DistributedContext::is_initialized() &&
+                                    *distributed::multihost::DistributedContext::get_world_context()->size() > 1;
+    const char* needs_chip =
+        reason_to_keep_chip_access(get_cluster().is_mock_or_emulated(), more_than_one_rank, rtoptions());
     if (needs_chip == nullptr) {
         return ChipAccess::None;
     }

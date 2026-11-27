@@ -97,7 +97,7 @@ bool Device::smc_dispatch_telemetry_unavailable() const {
     // Versim has no firmware, so there is no SMC telemetry buffer to publish; neither has a context without chip
     // access.
     return context_->rtoptions().get_dispatch_telemetry_disabled() || context_->rtoptions().get_simulator_enabled() ||
-           context_->chip_access() == ChipAccess::None;
+           !context_->get_cluster().chip_io_enabled();
 }
 
 void Device::initialize_smc_dispatch_telemetry_control() {

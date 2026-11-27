@@ -388,11 +388,18 @@ public:
     // Chip I/O switch. On from construction; MetalContext switches it off for a context opened without chip access
     // (impl/context/chip_access.hpp) and on again when that context is torn down, and nothing else can. While it is
     // off, the methods of this class that read or write a chip (cores, DRAM, registers, resets, barriers, the clock,
-    // the ARC heartbeat, host system memory shared with the chip, device execution, ethernet link discovery and
-    // remote-transfer setup) and get_driver() throw before they reach the driver, and the attempt is counted.
+    // the ARC heartbeat, host system memory shared with the chip, device execution, ethernet link discovery,
+    // remote-transfer setup and the ethernet cores' internal routing) and get_driver() throw before they reach the
+    // driver, and the attempt is counted.
     // Not checked: descriptor and coordinate lookups, get_driver_unchecked(), get_ethernet_firmware_version (read
     // when the cluster was created), allocate_sysmem_buffer / map_sysmem_buffer / host_dma_address (host memory, set
-    // up through the kernel driver), and apply_tdp_limit_override (runs only in the constructor).
+    // up through the kernel driver), apply_tdp_limit_override (runs only in the constructor), and
+    // is_arc_telemetry_available, get_physical_slot, get_num_host_channels, get_host_channel_size and
+    // get_pcie_base_addr_from_device (answered by the driver; Metal reads no chip for them).
+    //
+    // Code below the Metal context asks this class, in one of two ways: launches_firmware() where the step needs
+    // firmware that runs (main asked "not mock or emulated" there), chip_io_enabled() where a mock or emulated
+    // target does the step too. MetalContext::chip_access() is the context's own.
     bool chip_io_enabled() const { return this->chip_io_enabled_.load(std::memory_order_acquire); }
     size_t blocked_chip_io() const { return this->blocked_chip_io_.load(std::memory_order_acquire); }
 

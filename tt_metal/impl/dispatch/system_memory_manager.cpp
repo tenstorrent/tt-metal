@@ -549,6 +549,8 @@ void SystemMemoryManager::send_completion_queue_read_ptr(const uint8_t cq_id) co
     const SystemMemoryCQInterface& cq_interface = this->cq_interfaces[cq_id];
 
     uint32_t read_ptr_and_toggle = cq_interface.completion_fifo_rd_ptr | (cq_interface.completion_fifo_rd_toggle << 31);
+    // A device without chip access has no window (the constructor): every caller returns before it gets here.
+    TT_FATAL(this->completion_q_windows[cq_id] != nullptr, "Completion queue write on a device without chip access");
     this->completion_q_windows[cq_id]->write32(this->completion_byte_addrs[cq_id], read_ptr_and_toggle);
     const uint32_t completion_q_rd_ptr =
         ctx_.dispatch_mem_map().get_host_command_queue_addr(CommandQueueHostAddrType::COMPLETION_Q_RD);
@@ -766,6 +768,8 @@ void SystemMemoryManager::fetch_queue_write(uint32_t command_size_B, const uint8
         entry_val |= this->prefetch_q_phases[cq_id] << phase_bit;
     }
 
+    // A device without chip access has no window (the constructor): every caller returns before it gets here.
+    TT_FATAL(this->prefetch_q_windows[cq_id] != nullptr, "Fetch queue write on a device without chip access");
     if (entry_bytes == 2) {
         this->prefetch_q_windows[cq_id]->write16(this->prefetch_q_dev_ptrs[cq_id], static_cast<uint16_t>(entry_val));
     } else {

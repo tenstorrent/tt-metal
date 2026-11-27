@@ -1360,7 +1360,7 @@ void FDMeshCommandQueue::reset_worker_state(
                 std::mem_fn(&LaunchMessageRingBufferState::reset));
         }
     };
-    if (mesh_device_->impl().metal_context().chip_access() == ChipAccess::None) {
+    if (!mesh_device_->impl().metal_context().get_cluster().chip_io_enabled()) {
         // No dispatcher is running on a device without chip access: the host half is done, nothing is sent.
         reset_host_state();
         return;

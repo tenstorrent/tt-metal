@@ -457,6 +457,7 @@ void device_module(nb::module_& m_device) {
         its kernel builds queued in the background instead. Used by up-front precompile.
         )doc");
     m_device.def("EndDryRun", &tt::tt_metal::experimental::dry_run::end, "End the dry run started by BeginDryRun.");
+    m_device.def("DryRunActive", &tt::tt_metal::experimental::dry_run::active, "Whether a dry run is on.");
     m_device.def(
         "HoldQueuedBuilds",
         &tt::tt_metal::internal::dry_run::hold_queued_builds,
