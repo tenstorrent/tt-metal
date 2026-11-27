@@ -492,11 +492,11 @@ class Qwen38FlashNextModel:
         # A traced speculative step accepts on device (tt/accept_device.py): the GDN slot selection, the chain's select,
         # position state and first tokens come from the picks and drafts in an accept trace replayed after the MTP
         # trace, and the chain is enqueued before the host reads anything (tt/spec_trace.py). Galaxy 2026-11-27: 48L e2e
-        # identical 32/32, select_ms 1.4 -> 0.04. Off by default because positions past 2^11 lose their low 13 bits in
-        # the device fp32 bitcast of the state row (test_galaxy_accept_device k = 2 / 3 at positions up to 2^20,
-        # test_galaxy_tilize_bits): the chain's positions would be wrong past 2048 tokens. On once the state row's
-        # positions go in as integers (typecast, exact below 2^24): QWEN38_SPEC_ACCEPT_ON_DEVICE=1.
-        self.spec_accept_on_device = os.getenv("QWEN38_SPEC_ACCEPT_ON_DEVICE", "0") == "1"
+        # identical 32/32, select_ms 1.4 -> 0.04. On since the state row's positions go in as integers (typecast, exact
+        # below 2^24; a fp32 bitcast kept 19 bits): Galaxy 2026-11-27 pm, test_galaxy_accept_device bitwise 12/12 at
+        # k = 1 / 2 / 3 with positions up to 2^20, 48L e2e identical 32/32 at k = 1 / 2 / 3. QWEN38_SPEC_ACCEPT_ON_DEVICE=0
+        # turns it off (the host accepts and writes the selection, the chain state and its first tokens).
+        self.spec_accept_on_device = os.getenv("QWEN38_SPEC_ACCEPT_ON_DEVICE", "1") == "1"
         # A verify step's token rows (ids + n-gram embeddings, the same on every chip of a mesh row) packed once per row
         # and mapped to the row's chips (slots.row_host_tensor, 8 conversions instead of 32), in their own tensor next
         # to the per-chip position rows. On by default: Galaxy 2026-11-27, test_galaxy_verify_inputs bitwise and 48L
