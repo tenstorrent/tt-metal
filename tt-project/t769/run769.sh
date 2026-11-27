@@ -21,7 +21,7 @@ free=$(df --output=avail -BG /home | tail -1 | tr -dc 0-9); [ "${free:-0}" -ge 1
 gb=$(timeout 60 du -sxBG $R 2>/dev/null | cut -f1 | tr -dc 0-9); [ "${gb:-0}" -le 20 ] || { echo "[t769] $R ${gb}G"; exit 5; }
 [ -d $S/models/tt_dit ] || { echo "[t769] no snapshot $S"; exit 3; }
 [ "$(cat $S/SNAP_BUILD)" = "$(cat $D/COMMIT.build)" ] || { echo "[t769] snapshot $SNAP is of build $(cat $S/SNAP_BUILD), the tree is built at $(cat $D/COMMIT.build)"; exit 3; }
-git -C $W diff --quiet $(cat $S/SNAP_HEAD) -- . ':!models/tt_dit' || { echo "[t769] the worktree differs from snapshot $SNAP outside models/tt_dit"; exit 3; }
+git -C $W diff --quiet $(cat $S/SNAP_HEAD) -- . ':!models/tt_dit' ':!NOTES.md' || { echo "[t769] the worktree differs from snapshot $SNAP outside models/tt_dit"; exit 3; }
 for f in $W/ttnn/ttnn/_ttnn.so $W/build_Release/lib/_ttnncpp.so; do [ -r $f ] || { echo "[t769] missing $f"; exit 3; }; done
 source /home/smarton/fasth3/tt-metal/python_env/bin/activate
 export LD_LIBRARY_PATH=$W/build_Release/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
