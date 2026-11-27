@@ -11,7 +11,8 @@ replay that waits for the device after every segment).
 Env: HY4_DM_LAYERS (6 | 78), HY4_TTFT_CHUNK (4096; another value builds a stack for TIMING only: its stripe is not
 decode's), HY4_TTFT_MAX_SEQ (131072), HY4_TTFT_CTX (contexts, "0,8192,32768,94208"), HY4_TTFT_NEW (new tokens,
 "32,512,1024,1600,2048,4096" cut to the chunk), HY4_TTFT_REPS (5), HY4_PDM_SHARED (layers with one copy of the experts:
-the stack runs them sliced), HY4_TTFT_MARKS (1: the stage split), HY4_PD_PREFILL (tp32).
+the stack runs them sliced), HY4_TTFT_MARKS (1: the stage split), HY4_TTFT_OVERLAP (0: the stack built without its sub-device window around
+dispatch: a one-segment capture), HY4_PD_PREFILL (tp32).
 Lines start with HY4_TTFT.
 """
 
@@ -37,6 +38,27 @@ REPS = int(os.environ.get("HY4_TTFT_REPS", "5"))
 LAYOUT = os.environ.get("HY4_PD_PREFILL", "tp32")
 SHARED = [int(v) for v in os.environ.get("HY4_PDM_SHARED", "").split(",") if v]
 MARKS = os.environ.get("HY4_TTFT_MARKS", "0") == "1"
+OVERLAP = {"": None, "0": False, "1": True}[os.environ.get("HY4_TTFT_OVERLAP", "")]  # (PrefillBridge(overlap_dispatch=))
+# HY4_TTFT_CASES: several builds in ONE job, each a test of its own (its own mesh): names joined by commas, a name a
+# set of flags joined by "+": "base" (the env above), "marks", "nomarks", "ov0" (overlap_dispatch False), "c<chunk>".
+CASES = [c for c in os.environ.get("HY4_TTFT_CASES", "base").split(",") if c]
+
+
+def case_of(name):
+    """(chunk, stage marks, overlap_dispatch) of a case name."""
+    chunk, marks, overlap = CHUNK, MARKS, OVERLAP
+    for flag in name.split("+"):
+        if flag == "marks":
+            marks = True
+        elif flag == "nomarks":
+            marks = False
+        elif flag == "ov0":
+            overlap = False
+        elif flag.startswith("c") and flag[1:].isdigit():
+            chunk = int(flag[1:])
+        else:
+            assert flag == "base", f"HY4_TTFT_CASES: flag {flag!r}"
+    return chunk, marks, overlap
 
 galaxy = pytest.mark.parametrize(
     "device_params, mesh_device",
@@ -149,13 +171,18 @@ def stage_table(segments, layers):
 
 @galaxy
 @pytest.mark.timeout(0)
-def test_prefill_pass_time(mesh_device):
+@pytest.mark.parametrize("case", CASES)
+def test_prefill_pass_time(mesh_device, case):
     if is_mock():
         pytest.skip("the prefill stack does not run on the mock")
+    from models.demos.deepseek_v3_d_p.utils import sub_device_trace
+
+    CHUNK, MARKS, OVERLAP = case_of(case)  # (shadow the module's: this case's)
+    sub_device_trace.MARKS = MARKS  # (read by the controller's mark() when the capture runs)
     mesh, n = mesh_device, TD.LAYERS
     label = (
         f"prefill pass [{n} layers, {LAYOUT}, chunk {CHUNK}, {MAX_SEQ} positions, shared {SHARED or 'none'}"
-        f"{', stage marks' if MARKS else ''}]"
+        f"{', stage marks' if MARKS else ''}{'' if OVERLAP is None else f', overlap_dispatch {OVERLAP}'}]"
     )
     ids3000 = [int(t) for t in TD.golden_of(3000)["input_ids"]]
     top = max(CTXS)
@@ -169,7 +196,8 @@ def test_prefill_pass_time(mesh_device):
         shared = SharedLayers(mesh, SHARED)
         shared.register()
     bridge = pb.PrefillBridge(
-        mesh, num_layers=n, num_users=1, max_seq_len=MAX_SEQ, use_trace=True, layout=LAYOUT, chunk=CHUNK
+        mesh, num_layers=n, num_users=1, max_seq_len=MAX_SEQ, use_trace=True, layout=LAYOUT, chunk=CHUNK,
+        overlap_dispatch=OVERLAP,
     )
     try:
         t0 = time.perf_counter()

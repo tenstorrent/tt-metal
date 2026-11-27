@@ -354,6 +354,10 @@ class PrefillBridge:
     ``chunk``: the stack's chunk in tokens. Only CHUNK (4,096) writes the 128-token stripe decode addresses (the
     stack's block is chunk / 32 on this mesh); any other value builds a stack whose caches decode cannot read: for
     timing a pass of another chunk length only (``stripe`` is then None).
+    ``overlap_dispatch``: None keeps the stack's default (its MoE loads a two-sub-device manager around dispatch, so a
+    captured pass is 2 segments a MoE layer with host switches between them); False builds it without (the stack's
+    PREFILL_OVERLAP_SHARED_EXPERT=0): the capture is ONE segment. With the tp32 layout's 2D shared expert, which runs
+    before dispatch on the whole grid, the window holds dispatch alone.
     """
 
     mesh_device: object
@@ -367,6 +371,7 @@ class PrefillBridge:
     use_trace: bool = False
     layout: str | None = None
     chunk: int = CHUNK
+    overlap_dispatch: bool | None = None
     seconds: dict = field(default_factory=dict)
 
     def __post_init__(self):
@@ -431,6 +436,7 @@ class PrefillBridge:
             tp_axis=1,
             sparse_kv_cache_format=MlaKvCacheFormat(self.kv_format),
             **({"use_trace": True} if self.use_trace else {}),
+            **({} if self.overlap_dispatch is None else {"overlap_shared_expert_with_dispatch": bool(self.overlap_dispatch)}),
         )
         restore = None
         if self.expert_dtype is not None:
