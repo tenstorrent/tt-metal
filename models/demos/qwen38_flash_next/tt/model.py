@@ -490,16 +490,17 @@ class Qwen38FlashNextModel:
         self.row_reads_one_chip = True
         # A traced speculative step accepts on device (tt/accept_device.py): the GDN slot selection, the chain's select,
         # position state and first tokens come from the picks and drafts in an accept trace replayed after the MTP
-        # trace, and the chain is enqueued before the host reads anything (tt/spec_trace.py). Off by default until it
-        # has run on the Galaxy (its device ops are checked bitwise by test_galaxy_accept_device, the step end to end
-        # by chain_gen / slots_hf / e2e48_scan, none run yet): QWEN38_SPEC_ACCEPT_ON_DEVICE=1.
+        # trace, and the chain is enqueued before the host reads anything (tt/spec_trace.py). Galaxy 2026-11-27: 48L e2e
+        # identical 32/32, select_ms 1.4 -> 0.04. Off by default because positions past 2^11 lose their low 13 bits in
+        # the device fp32 bitcast of the state row (test_galaxy_accept_device k = 2 / 3 at positions up to 2^20,
+        # test_galaxy_tilize_bits): the chain's positions would be wrong past 2048 tokens. On once the state row's
+        # positions go in as integers (typecast, exact below 2^24): QWEN38_SPEC_ACCEPT_ON_DEVICE=1.
         self.spec_accept_on_device = os.getenv("QWEN38_SPEC_ACCEPT_ON_DEVICE", "0") == "1"
         # A verify step's token rows (ids + n-gram embeddings, the same on every chip of a mesh row) packed once per row
         # and mapped to the row's chips (slots.row_host_tensor, 8 conversions instead of 32), in their own tensor next
-        # to the per-chip position rows: the host tensor was ~3.1 ms of the step's ~7.9 ms of inputs (11-27 [M]). Off
-        # by default until the Galaxy has run it (test_galaxy_verify_inputs, e2e48_scan's inputs_host_tensor_ms):
-        # QWEN38_VERIFY_ROW_TOKENS=1.
-        self.verify_row_tokens = os.getenv("QWEN38_VERIFY_ROW_TOKENS", "0") == "1"
+        # to the per-chip position rows. On by default: Galaxy 2026-11-27, test_galaxy_verify_inputs bitwise and 48L
+        # e2e identical 32/32, inputs_host_tensor_ms 3.0 -> 0.9. QWEN38_VERIFY_ROW_TOKENS=0: one row per chip.
+        self.verify_row_tokens = os.getenv("QWEN38_VERIFY_ROW_TOKENS", "1") == "1"
         self._accept_ops = None
         self._chain_state_zero = None
         self._pack_ops = None
