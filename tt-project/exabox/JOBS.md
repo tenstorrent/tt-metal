@@ -25,3 +25,4 @@ do not edit by hand. Times are America/Los_Angeles. Every job is one whole node,
 | 240084 | bh-glx-120-a07u08 | bh_wan_machines | device | 11-27 00:59:32 PST | 11-27 01:08:37 PST | FAILED rc=75 | t778 6 s dense smoke (10Eros-Max, 158 frames, 9 steps, seed 0) |
 | 240095 | bh-glx-120-a07u08 | bh_wan_machines | device | 11-27 01:08:40 PST | 11-27 01:15:27 PST | COMPLETED rc=0 | t778 6 s dense smoke (10Eros-Max, 158 frames, 9 steps, seed 0) |
 | 240124 | bh-glx-120-a07u08 | bh_wan_machines | build | 11-27 01:35:26 PST | - | RUNNING exit=0:0 | build for: t794 Sol 10 s repeatability: cause and fix |
+| 240131 | bh-glx-120-a07u02 | bh_wan_machines | build | 11-27 01:39:50 PST | - | RUNNING exit=0:0 | build for: t791 batched: 10 s zone profiles with SwiGLU zones, row-parallel to out, bfp8 on the wire, FF up without SwiGLU |
