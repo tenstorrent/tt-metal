@@ -130,8 +130,8 @@ class MiniMaxH3Attention(Module):
     ) -> None:
         """`dynamic_length` freezes every length-keyed choice at construction (one program per op for every
         length); `norm_row_capacity` (per-device rows) sizes the fused QK norms' program on that path, and
-        `agmm_mode` picks the all-gather matmul pins (`resolve_agmm_mode`). `keep_hifi2` holds the to_qkv matmul at
-        HiFi2 whatever MINIMAX_H3_QKV_MM_FIDELITY says."""
+        `agmm_mode` picks the all-gather matmul pins (`resolve_agmm_mode`). `keep_hifi2` holds the to_qkv and to_out
+        matmuls at HiFi2 whatever MINIMAX_H3_QKV_MM_FIDELITY and MINIMAX_H3_TO_OUT_MM_FIDELITY say."""
         super().__init__()
 
         self.kv_gather_capacity = kv_gather_capacity
@@ -233,14 +233,18 @@ class MiniMaxH3Attention(Module):
             fp32_dest_acc_en=True,
             packer_l1_acc=True,
         )
-        # The to_qkv matmul's own config, so MINIMAX_H3_QKV_MM_FIDELITY can lower its fidelity alone.
+        # The to_qkv and to_out matmuls' own configs, so MINIMAX_H3_QKV_MM_FIDELITY and
+        # MINIMAX_H3_TO_OUT_MM_FIDELITY can each lower one matmul's fidelity alone.
         hifi2 = ttnn.MathFidelity.HiFi2
-        self.qkv_compute_kernel_config = ttnn.init_device_compute_kernel_config(
-            mesh_device.arch(),
-            math_fidelity=hifi2 if keep_hifi2 else math_fidelity_from_env("MINIMAX_H3_QKV_MM_FIDELITY", hifi2),
-            math_approx_mode=True,
-            fp32_dest_acc_en=True,
-            packer_l1_acc=True,
+        self.qkv_compute_kernel_config, self.out_compute_kernel_config = (
+            ttnn.init_device_compute_kernel_config(
+                mesh_device.arch(),
+                math_fidelity=hifi2 if keep_hifi2 else math_fidelity_from_env(flag, hifi2),
+                math_approx_mode=True,
+                fp32_dest_acc_en=True,
+                packer_l1_acc=True,
+            )
+            for flag in ("MINIMAX_H3_QKV_MM_FIDELITY", "MINIMAX_H3_TO_OUT_MM_FIDELITY")
         )
         self._qkv_pins = self._out_pins = self._ring_sdpa_configs = None
         if self.use_fused_agmm and (dynamic_length or is_sequence_parallel):
@@ -256,7 +260,11 @@ class MiniMaxH3Attention(Module):
                 3 * self.inner_dim // tp_factor,
                 **pin_kwargs | {"compute_kernel_config": self.qkv_compute_kernel_config},
             )
-            self._out_pins = agmm_pins(self.inner_dim, hidden_size // tp_factor, **pin_kwargs)
+            self._out_pins = agmm_pins(
+                self.inner_dim,
+                hidden_size // tp_factor,
+                **pin_kwargs | {"compute_kernel_config": self.out_compute_kernel_config},
+            )
         if dynamic_length and self.use_ring:
             grid = compute_grid_key(full_grid)
             if grid not in DYNAMIC_RING_SDPA_CHUNKS:
@@ -809,7 +817,13 @@ class MiniMaxH3Attention(Module):
             addcmul_b=addcmul_gate if fuse_gate else None,
             use_persistent_buffer=self.use_persistent_ccl_buffers,
             persistent_buffer_rows=self.ag_row_capacity,
-            **self._agmm_kwargs(self._out_pins, self.inner_dim, self.hidden_size // tp_factor, spatial_1BND),
+            **self._agmm_kwargs(
+                self._out_pins,
+                self.inner_dim,
+                self.hidden_size // tp_factor,
+                spatial_1BND,
+                self.out_compute_kernel_config,
+            ),
         )
         if addcmul_residual is not None and not fuse_gate:
             out = ttnn.addcmul(addcmul_residual, out, addcmul_gate)

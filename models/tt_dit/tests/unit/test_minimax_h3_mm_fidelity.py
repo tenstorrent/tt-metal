@@ -19,6 +19,8 @@ from models.tt_dit.models.transformers.minimax_h3.agmm_config import AgmmMode
 SDPA_FLAG = "MINIMAX_H3_SDPA_MM_FIDELITY"
 FF_UP_FLAG = "MINIMAX_H3_FF_UP_MM_FIDELITY"
 QKV_FLAG = "MINIMAX_H3_QKV_MM_FIDELITY"
+TO_OUT_FLAG = "MINIMAX_H3_TO_OUT_MM_FIDELITY"
+FF_DOWN_FLAG = "MINIMAX_H3_FF_DOWN_MM_FIDELITY"
 EDGE_FLAG = "MINIMAX_H3_MM_HIFI2_EDGE_BLOCKS"
 AGMM_MODE_FLAG = "MINIMAX_H3_AGMM_MODE"
 
@@ -135,6 +137,31 @@ def test_ff_up_and_qkv_flags(monkeypatch, value, expected, mode):
     )
     assert kwargs["compute_kernel_config"].math_fidelity == expected
     assert attention.mm_compute_kernel_config.math_fidelity == HIFI2
+
+
+@pytest.mark.parametrize("flag", [TO_OUT_FLAG, FF_DOWN_FLAG])
+@pytest.mark.parametrize("keep_hifi2", [False, True])
+def test_to_out_and_ff_down_flags(monkeypatch, flag, keep_hifi2):
+    """Each flag moves only its own matmul's fidelity, and not in a block that keeps HiFi2; unset keeps HiFi2."""
+    for name in (FF_UP_FLAG, QKV_FLAG, TO_OUT_FLAG, FF_DOWN_FLAG):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(flag, "lofi")
+    lowered = HIFI2 if keep_hifi2 else LOFI
+    block, _, ff = _block(monkeypatch, grid=BLACKHOLE, sizes=DIT, ffn_dim=DIT_FFN_DIM, keep_hifi2=keep_hifi2)
+    assert ff["ff2_compute_kernel_config"].math_fidelity == (lowered if flag == FF_DOWN_FLAG else HIFI2)
+    assert ff["ff1_compute_kernel_config"].math_fidelity == block.mm_compute_kernel_config.math_fidelity == HIFI2
+    attention = _attention(monkeypatch, grid=BLACKHOLE, sizes=DIT, keep_hifi2=keep_hifi2)
+    kwargs = attention._agmm_kwargs(
+        attention._out_pins,
+        7168,
+        1344,
+        SimpleNamespace(padded_shape=[1, 1, 9216, 1792]),
+        attention.out_compute_kernel_config,
+    )
+    assert kwargs["compute_kernel_config"].math_fidelity == (lowered if flag == TO_OUT_FLAG else HIFI2)
+    assert (
+        attention.qkv_compute_kernel_config.math_fidelity == attention.mm_compute_kernel_config.math_fidelity == HIFI2
+    )
 
 
 def test_hifi2_edge_blocks(monkeypatch, expect_error):

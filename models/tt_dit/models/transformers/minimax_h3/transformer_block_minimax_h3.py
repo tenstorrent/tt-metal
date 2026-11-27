@@ -41,7 +41,7 @@ NUM_MODULATION_PARAMS = 6
 
 
 def hifi2_edge_blocks(num_layers: int) -> set[int]:
-    """The blocks that keep their FF up and to_qkv matmuls at HiFi2 whatever the fidelity flags say:
+    """The blocks that keep their FF up, FF down, to_qkv and to_out matmuls at HiFi2 whatever the fidelity flags say:
     MINIMAX_H3_MM_HIFI2_EDGE_BLOCKS="first,last" counts them at each end of the stack (unset: none). The ends of
     the stack are where low matmul precision shows most, so "2,3" runs LoFi in blocks 2..num_layers-4 only."""
     value = os.environ.get("MINIMAX_H3_MM_HIFI2_EDGE_BLOCKS", "")
@@ -105,8 +105,8 @@ class MiniMaxH3TransformerBlock(Module):
         """`dynamic_length` freezes the ff1 / ff2 blockings and the one-hot gathers' blocking at construction, so
         no per-block program depends on the length; `norm_row_capacity` (per-device rows) sizes the fused norms, and
         `agmm_mode` picks the all-gather matmul pins (`resolve_agmm_mode`, with a pruned checkpoint's default
-        under `adaln_curve`). `keep_hifi2` holds the FF up and to_qkv matmuls at HiFi2 whatever their fidelity
-        flags say (`hifi2_edge_blocks`)."""
+        under `adaln_curve`). `keep_hifi2` holds the FF up, FF down, to_qkv and to_out matmuls at HiFi2 whatever
+        their fidelity flags say (`hifi2_edge_blocks`)."""
         super().__init__()
 
         grid = mesh_device.compute_with_storage_grid_size()
@@ -186,14 +186,18 @@ class MiniMaxH3TransformerBlock(Module):
             fp32_dest_acc_en=True,
             packer_l1_acc=True,
         )
-        # The FF up matmul's own config, so MINIMAX_H3_FF_UP_MM_FIDELITY can lower its fidelity alone.
+        # The FF up and FF down matmuls' own configs, so MINIMAX_H3_FF_UP_MM_FIDELITY and
+        # MINIMAX_H3_FF_DOWN_MM_FIDELITY can each lower one matmul's fidelity alone.
         hifi2 = ttnn.MathFidelity.HiFi2
-        self.ff1_compute_kernel_config = ttnn.init_device_compute_kernel_config(
-            mesh_device.arch(),
-            math_fidelity=hifi2 if keep_hifi2 else math_fidelity_from_env("MINIMAX_H3_FF_UP_MM_FIDELITY", hifi2),
-            math_approx_mode=True,
-            fp32_dest_acc_en=True,
-            packer_l1_acc=True,
+        self.ff1_compute_kernel_config, self.ff2_compute_kernel_config = (
+            ttnn.init_device_compute_kernel_config(
+                mesh_device.arch(),
+                math_fidelity=hifi2 if keep_hifi2 else math_fidelity_from_env(flag, hifi2),
+                math_approx_mode=True,
+                fp32_dest_acc_en=True,
+                packer_l1_acc=True,
+            )
+            for flag in ("MINIMAX_H3_FF_UP_MM_FIDELITY", "MINIMAX_H3_FF_DOWN_MM_FIDELITY")
         )
         self.use_fused_agmm = ccl_manager.topology == ttnn.Topology.Ring and self.tp_factor > 1
         # ff1 packs gate and up together for the fused SwiGLU, so its per-device N is 2 * ffn_dim / tp.
@@ -229,7 +233,7 @@ class MiniMaxH3TransformerBlock(Module):
             fsdp_mesh_axis=fsdp_mesh_axis,
             ccl_manager=ccl_manager,
             ff1_compute_kernel_config=ff1_compute_kernel_config,
-            ff2_compute_kernel_config=self.mm_compute_kernel_config,
+            ff2_compute_kernel_config=self.ff2_compute_kernel_config,
         )
         self.adaln_proj = ColParallelLinear(
             time_embed_dim,
