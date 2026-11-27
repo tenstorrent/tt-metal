@@ -49,6 +49,7 @@ def _trace(monkeypatch, on_device, log):
         spec_trace.ttnn, "copy_host_to_device_tensor", lambda host, dev, cq_id: log.append(("write ids", dev))
     )
     reads = {"picks ids": picks, "drafts ids": drafts, ("idx", "val"): picks, ("midx", "mval"): drafts}
+    reads["both ids"] = (picks, drafts)
     model = SimpleNamespace(
         rows=ROWS,
         cols=COLS,
@@ -58,6 +59,7 @@ def _trace(monkeypatch, on_device, log):
         decode_width=lambda active, positions: 512,
         verify_inputs=lambda tokens, active, inputs, width: log.append(("inputs",)) or [],
         verify_picks_from_ids=lambda ids: log.append(("read", ids)) or reads[ids],
+        verify_picks_and_drafts_from_ids=lambda ids: log.append(("read", ids)) or reads[ids],
         verify_picks=lambda idx, val: log.append(("read", (idx, val))) or reads[(idx, val)],
         _token_ids=lambda tokens, on_device: "host ids",
     )
@@ -73,7 +75,7 @@ def _trace(monkeypatch, on_device, log):
             "mtp": "mtp",
             "mtp_ids": "mtp ids",
             "outputs": ("idx", "val", "picks ids") if on_device else ("idx", "val"),
-            "mtp_outputs": ("midx", "mval", "drafts ids") if on_device else ("midx", "mval"),
+            "mtp_outputs": ("midx", "mval", "drafts ids", "both ids") if on_device else ("midx", "mval"),
         }
     }
     return trace, picks, drafts
@@ -88,12 +90,34 @@ def test_traced_verify_reads_and_waits(monkeypatch, on_device):
     assert torch.equal(got, picks) and torch.equal(trace.drafts, drafts)
     names = [e[0] for e in log]
     if on_device:  # the head follows the verify replay with no host step between them
-        assert names == ["inputs", "replay", "replay", "wait", "read", "read"]
-        assert [e[1] for e in log if e[0] == "read"] == ["picks ids", "drafts ids"]
+        assert names == ["inputs", "replay", "replay", "wait", "read"]  # one read: the picks' and drafts' ids stacked
+        assert [e[1] for e in log if e[0] == "read"] == ["both ids"]
     else:  # the host merges the picks and writes them as the head's ids
         assert names == ["inputs", "replay", "wait", "read", "write ids", "replay", "wait", "read"]
     assert trace.step_times[-1]["mtp_ms"] == 0.0 or not on_device
     assert trace._pending is not None
+
+
+def test_the_stacked_picks_and_drafts_read_as_two_reads_would(monkeypatch, expect_error):
+    """verify_picks_and_drafts_from_ids: one [2, n * cols] tensor per chip (row 0 picks, row 1 drafts, token-major),
+    composed over the mesh as (rows * 2, cols * m) -> the same (picks, drafts) as verify_picks_from_ids of each."""
+    from models.demos.qwen38_flash_next.tt import model as model_module
+
+    n = K + 1
+    picks = torch.randint(0, 50, (ROWS, COLS, n), generator=torch.Generator().manual_seed(2))
+    drafts = picks + 100
+    per_row = torch.stack([_token_major(picks), _token_major(drafts)], dim=1)  # [rows, 2, n * cols]
+    composed = per_row[:, :, None, :].expand(ROWS, 2, COLS, n * COLS).reshape(ROWS * 2, COLS * n * COLS)
+    monkeypatch.setattr(model_module.ttnn, "ConcatMesh2dToTensor", lambda *a, **kw: None)
+    monkeypatch.setattr(model_module.ttnn, "to_torch", lambda t, mesh_composer=None: composed)
+    model = SimpleNamespace(rows=ROWS, cols=COLS, mesh=SimpleNamespace(shape=(ROWS, COLS)))
+    got_picks, got_drafts = Qwen38FlashNextModel.verify_picks_and_drafts_from_ids(
+        model, SimpleNamespace(shape=(2, n * COLS))
+    )
+    assert torch.equal(got_picks, picks) and torch.equal(got_drafts, drafts)
+    composed[ROWS * 2 - 1, 0] += 1  # a chip of the last row disagrees
+    with expect_error(RuntimeError, "disagree"):
+        Qwen38FlashNextModel.verify_picks_and_drafts_from_ids(model, SimpleNamespace(shape=(2, n * COLS)))
 
 
 @pytest.mark.parametrize("k", [0, 1, 3, 7])

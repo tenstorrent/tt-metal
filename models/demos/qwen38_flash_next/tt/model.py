@@ -3329,6 +3329,19 @@ class Qwen38FlashNextModel:
         n = picks.shape[1] // self.cols
         return picks.reshape(self.rows, n, self.cols).permute(0, 2, 1).contiguous()
 
+    def verify_picks_and_drafts_from_ids(self, both):
+        """The verify picks' and the MTP drafts' device ids stacked in one tensor (uint32 [2, n * cols] per chip:
+        row 0 the picks, row 1 the drafts, token-major; tt/spec_trace.py) -> (picks, drafts), each int64
+        [rows, cols, n] as verify_picks_from_ids: one read instead of two (~1.9 ms each on the Galaxy host [M])."""
+        compose = ttnn.ConcatMesh2dToTensor(self.mesh, mesh_shape=tuple(self.mesh.shape), dims=(0, 1))
+        m = both.shape[-1]
+        host = ttnn.to_torch(both, mesh_composer=compose).reshape(self.rows, 2, self.cols, m).long()
+        if not torch.equal(host, host[:, :, :1].expand_as(host)):
+            raise RuntimeError(f"the chips of a mesh row disagree: {host.tolist()}")
+        n = m // self.cols
+        out = host[:, :, 0].reshape(self.rows, 2, n, self.cols).permute(1, 0, 3, 2).contiguous()
+        return out[0], out[1]
+
     def verify_picks(self, idx, val):
         """verify_slots_device's greedy candidates -> picks int64 [rows, cols, n] (pick i follows input i)."""
         picks = self._greedy_host(idx, val)  # [rows, n * cols], token-major

@@ -97,9 +97,10 @@ class SlotVerifyTrace:
             if self.mtp:
                 ttnn.execute_trace(model.mesh, entry["mtp"], cq_id=DECODE_CQ, blocking=False)
             ttnn.event_synchronize(ttnn.record_event(model.mesh, DECODE_CQ))
-            picks = model.verify_picks_from_ids(entry["outputs"][2])
-            if self.mtp:
-                self.drafts = model.verify_picks_from_ids(entry["mtp_outputs"][2])
+            if self.mtp:  # the picks and the drafts in one read (the MTP trace stacks their ids)
+                picks, self.drafts = model.verify_picks_and_drafts_from_ids(entry["mtp_outputs"][3])
+            else:
+                picks = model.verify_picks_from_ids(entry["outputs"][2])
             t2 = t3 = time.perf_counter()  # one wait for both: verify_ms holds the MTP pass too, mtp_ms is 0
         else:
             picks, t2, t3 = self._verify_picks_host(entry)
@@ -355,10 +356,12 @@ class SlotVerifyTrace:
                 try:
                     entry["mtp_outputs"] = model.mtp_verify_device(entry["h"], entry["vpass"], entry["mtp_ids"])
                     if self.picks_on_device:
-                        entry["mtp_outputs"] = (
-                            *entry["mtp_outputs"],
-                            model._resolve_greedy_device(*entry["mtp_outputs"], users=(self.k + 1) * model.cols),
+                        drafts_ids = model._resolve_greedy_device(
+                            *entry["mtp_outputs"], users=(self.k + 1) * model.cols
                         )
+                        # The picks' and the drafts' ids stacked ([2, n * cols]): the host reads both at once.
+                        both = ttnn.concat([entry["outputs"][2], drafts_ids], dim=0)
+                        entry["mtp_outputs"] = (*entry["mtp_outputs"], drafts_ids, both)
                 finally:
                     ttnn.end_trace_capture(model.mesh, entry["mtp"], cq_id=DECODE_CQ)
             # Whether the commit has a state to roll back: none when every layer keeps its states in prefix slots (GDN
