@@ -157,3 +157,39 @@ Where the rows above stand against it (after tree, tau 1.0, 50 layers, 8 forward
 State 21:55 PST 11-26: #777 still has no `resource:blx04` label (labels: follows:764, pin:required), so its runs
 hold no device and the tau sweep has not started. The 21:41 wake fired because its probe matched the label's name
 inside the task's own hand-off text; the probe now reads the labels field only.
+
+## Preliminary split for #767 from rows already measured (estimate, 22:50 PST 11-26; the tau sweep replaces it)
+
+No sweep job has run yet (state below). This combines the traced rows above with #767's replay of the same op
+(tt-project/t767/NOTES.md, profile 2, jobs up to 694; its Sol rows replay the masks dumped here). Not a new measurement.
+
+| | 10 s (243 frames) | 6 s (158 frames) |
+|---|---|---|
+| dense op (#767 replay, LoFi) | 23.27 ms | 11.41 ms |
+| Sol in the pipeline, op + pre-pass (dense minus the traced saving per layer) | about 14.0 ms (saving 9.3) | about 5.7 ms (saving 5.7) |
+| 1.55x per step needs, op + pre-pass | about 9.9 ms (saving 13.3) | about 4.0 ms (saving 7.4) |
+| op alone on the dumped Sol masks (#767 replay, density 0.22) | 11.7-12.1 ms | not replayed (random 0.2: 4.77 ms) |
+| op with nothing kept but the diagonal (#767 "kept diag") | 7.27 ms | 2.82 ms |
+| op on random masks, #767's fit | 7.2 + 15 x density (5.9 + 22 x density over 0.1-0.3) | 2.0 + 13 x density |
+| left for the pre-pass and the rest (pipeline minus replay) | about 2 ms (eager pre-pass median 1.3) | about 1 ms (eager 1.15) |
+
+- 10 s: with the pre-pass share as it is, the op has to run in about 8 ms. Its cost with nothing kept is 7.27 ms, and
+  the real Sol mask costs about 1.3 ms more than a random mask of the same density (the dense sink rows). So no tau
+  reaches 1.55x at 10 s: even a mask of forced blocks only would sit at or over the budget. The fixed cost has to
+  drop first (#767: the 7.27 ms floor, 3.9 ms of it the gather), or the pre-pass share with it.
+- 6 s: the budget is about 3.0 ms for the op (4.0 less the pre-pass). The fit gives that at density about 0.08, against
+  0.22-0.25 at tau 1.0 and a 2.82 ms floor. A higher tau alone would have to drop about two thirds of the kept blocks,
+  which is a quality question (#772). Cutting the pre-pass (1.15 ms, over a quarter of the budget) or the floor is the
+  cheaper route here too.
+- What the sweep still adds: density per tau on real masks (tau 0, 1, 2, 100, -100), the density of forced blocks
+  alone (tau 100), the in-pipeline cost per kept block against #767's replay, and tau -100 against dense.
+- Basis: the dense op is 23.27 ms in #767's replay and 24.1-24.2 ms eager here; the per-layer numbers above move by
+  up to 1 ms with that choice, the conclusion at 10 s does not.
+
+State 22:50 PST 11-26: #777 now lists blx04, but `ttp lock --probe blx04` refuses it (exit 75): "user msg #1014
+(22:23 PST) ordered task #780 on blx04, newer than task #777's spec: its steps on blx04 are superseded until the
+coordinator re-specifies it or #780 ends". #780 (low-res first steps) is queued behind `landed:#737`. No driver is
+live, no sweep job ran, chain764b.state still holds only `sweep-243-A.1 refused`. Next step once the probe passes:
+`ttp occupancy blx04 --step test`, then
+`ttp detach chain764b --idle-ok "waits on the blx04 broker" -- bash tt-project/t764/chain764b.sh`, wait on
+tt-project/t764/chain764b.done, then `python3 tt-project/t777/analyze.py sweep`.
