@@ -161,8 +161,9 @@ def generate(model, rows, ids, n, gen, start, hub=None):
     """``gen`` tokens behind the prompt ids[:n] (in the rows' frames), blocks of up to ``model.max_block`` rows of
     ``rows`` through ``decode_blocks``; the layer reads its entries from ``start`` on (None: the model's
     prompt_entries decides). Returns (tokens, anchors {position: (drafts, deepest draft's (id, margin) | None)},
-    passes, the model's seconds a call)."""
+    passes, the model's seconds a call, blocks by (drafts, accepted))."""
     token, pos, drafts, out, anchors, passes, spent = int(ids[n - 1]), n - 1, (), [], {}, 0, 0.0
+    hist = {}  # blocks by (drafts, drafts accepted): the serving loop's counter
     keep = model.prompt_entries
     model.prompt_entries = keep if start is None else False
     try:
@@ -180,6 +181,7 @@ def generate(model, rows, ids, n, gen, start, hub=None):
             ((a, tokens, nxt),) = model.decode_blocks([b])
             spent += time.perf_counter() - t0
             passes += 1
+            hist[(w - 1, a)] = hist.get((w - 1, a), 0) + 1
             anchors[pos + a] = (
                 tuple(nxt),
                 hub.top(rows[a]) if hub is not None and len(nxt) == model.max_block - 1 else None,
@@ -188,7 +190,7 @@ def generate(model, rows, ids, n, gen, start, hub=None):
             token, pos, drafts = int(tokens[-1]), pos + a + 1, tuple(nxt)
     finally:
         model.prompt_entries = keep
-    return out[:gen], anchors, passes, spent / max(passes, 1)
+    return out[:gen], anchors, passes, spent / max(passes, 1), hist
 
 
 def feed(model, rows, ids, first, last, hub=None):
@@ -255,7 +257,10 @@ def one_prompt(model, label, rows, FA, FB, hub, name, ids, N, has_rows):
         )
         runs = {}
         for arm, start in arms:
-            tokens, anchors, passes, call_s = generate(model, rows, ids, N, GEN, start, hub if arm == "level" else None)
+            tokens, anchors, passes, call_s, hist = generate(
+                model, rows, ids, N, GEN, start, hub if arm == "level" else None
+            )
+            three = sum(v for (d, _), v in hist.items() if d == 3)
             runs[arm] = (tokens, anchors, passes)
             by = {}
             for q, (d, _) in sorted(anchors.items()):
@@ -265,7 +270,12 @@ def one_prompt(model, label, rows, FA, FB, hub, name, ids, N, has_rows):
                 f"HY4_PE {label} DRAFTS {name} ({N} prompt tokens through the stack in {len(times)} passes of "
                 f"{sum(times) / len(times):.2f} s) arm {arm} (the layer's entries from position "
                 f"{0 if start is None else start}): {GEN} tokens in {passes} passes: {GEN / passes:.3f} tokens a pass; "
-                f"{1e3 * call_s:.2f} ms a call; anchors by drafts handed on {by}; status {status or 'at rest'}"
+                f"{1e3 * call_s:.2f} ms a call; anchors by drafts handed on {by}; blocks by drafts:accepted "
+                f"{ {f'{d}:{a}': v for (d, a), v in sorted(hist.items())} }; of the {three} blocks with 3 drafts: none accepted "
+                f"{sum(v for (d, a), v in hist.items() if d == 3 and a == 0) / max(three, 1):.3f}, all "
+                f"{sum(v for (d, a), v in hist.items() if d == 3 and a == 3) / max(three, 1):.3f}; draft 1 right in "
+                f"{sum(v for (d, a), v in hist.items() if d and a) / max(sum(v for (d, a), v in hist.items() if d), 1):.3f} of the "
+                f"blocks that had one; status {status or 'at rest'}"
                 + (
                     f"; the hub's top id = the device's deepest draft at "
                     f"{sum(h[0] == d[-1] for d, h in anchors.values() if h is not None)} of "
@@ -353,6 +363,9 @@ def layouts(model, label, FA, name, ids, N):
         ("1x4 mixed", (0, 1, 2, 3), True, 0),
         ("1x4 mixed, a prefill pass before every 2nd pass", (0, 1, 2, 3), True, 2),
     ]
+    pick = os.environ.get("HY4_PE_LAY", "")  # (indices of the cases to run; default: all)
+    if pick:
+        cases = [cases[int(i)] for i in pick.split(",")]
     bad = {}
     for case, rows, mixed, every in cases:
         bind(rows)
