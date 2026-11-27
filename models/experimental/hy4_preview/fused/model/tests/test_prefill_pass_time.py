@@ -121,8 +121,12 @@ class Pass:
         c, out = self.controller, []
         t = time.perf_counter()
         pending = None
+        before, k = getattr(self, "before_segment", None), 0
         for kind, payload in c._program:
             if kind == c._TRACE:
+                if before is not None:  # (a soak's: the segment about to be waited for, on disk first)
+                    before(k)
+                k += 1
                 ttnn.execute_trace(self.mesh, payload, cq_id=c.cq_id, blocking=False)
                 ttnn.synchronize_device(self.mesh)
                 now = time.perf_counter()
@@ -444,3 +448,86 @@ def test_sliced_stage_times(mesh_device):
     finally:
         bridge.close()
         shared.close()
+
+
+@galaxy
+@pytest.mark.timeout(0)
+def test_stack_soak(mesh_device):
+    """HY4_SOAK_PASSES=<n>: the stack ALONE (no decode model, no pool), traced, replaying passes back to back: cold
+    prompts of HY4_SOAK_PROMPT tokens (random token ids, a new prompt from position 0 when one is done), every pass
+    full, until n passes ran or the device stops. BEFORE every replay one line (pass, prompt, start, end, UTC) is
+    written, flushed and synced to HY4_SOAK_FILE, a path OUTSIDE /mnt/data: the pass a time-out happens in is on
+    disk whatever the process can still do. HY4_SOAK_SYNC=1: a wait behind every trace segment (the time-out then
+    names the segment: the line "segment k" of the file is the last one that completed). It ends in a device
+    time-out when it reproduces the stack's hang: run it only when the lead has said so."""
+    passes = int(os.environ.get("HY4_SOAK_PASSES", "0"))
+    if is_mock() or not passes:
+        pytest.skip("HY4_SOAK_PASSES=<n> on the board (it may end in a device time-out: the lead decides)")
+    path = os.environ["HY4_SOAK_FILE"]
+    assert not os.path.realpath(path).startswith("/mnt/data"), "the counter file must survive an unmount of /mnt/data"
+    prompt = int(os.environ.get("HY4_SOAK_PROMPT", "200704"))
+    by_segment = os.environ.get("HY4_SOAK_SYNC", "0") == "1"
+    every = int(os.environ.get("HY4_SOAK_EVERY", "50"))
+    mesh, n = mesh_device, TD.LAYERS
+    assert prompt % CHUNK == 0 and prompt <= MAX_SEQ, (prompt, CHUNK, MAX_SEQ)
+    shared = None
+    if SHARED:
+        from models.experimental.hy4_preview.fused.moe.shared import SharedLayers
+
+        shared = SharedLayers(mesh, SHARED)
+        shared.register()
+    bridge = pb.PrefillBridge(
+        mesh, num_layers=n, num_users=1, max_seq_len=MAX_SEQ, use_trace=True, layout=LAYOUT, chunk=CHUNK,
+        overlap_dispatch=OVERLAP,
+    )
+    out = open(path, "a", buffering=1)
+
+    def line(text):
+        out.write(f"{time.strftime('%H:%M:%S', time.gmtime())} {text}\n")
+        out.flush()
+        os.fsync(out.fileno())
+
+    try:
+        bridge.build()
+        bridge.runtime.capture_trace(bridge.kv_caches)
+        ttnn.synchronize_device(mesh)
+        c = bridge.runtime._controller
+        label = (
+            f"soak [{n} layers, shared {len(SHARED)} layers, trims {os.environ.get('HY4_SHARED_TRIMS') or 'none'}, "
+            f"{c.num_segments} segments, prompts of {prompt}, {'a wait a segment' if by_segment else 'as served'}]"
+        )
+        line(f"START {label}: {passes} passes; pid {os.getpid()}")
+        logger.info(f"HY4_TTFT {label}: built and captured; counter file {path}")
+        run = Pass(bridge, CHUNK)
+        if by_segment:
+
+            def before_segment(k):
+                out.write(f" segment {k}\n")
+                out.flush()
+
+            run.before_segment = before_segment
+        done, conv, times = 0, 0, []
+        while done < passes:
+            g = torch.Generator().manual_seed(1000 + conv)
+            ids = torch.randint(1000, 100000, (prompt,), generator=g).tolist()
+            for start in range(0, prompt, CHUNK):
+                line(f"pass {done} prompt {conv} [{start}, {start + CHUNK})")
+                got = run(ids, start, start + CHUNK, by_segment=by_segment)
+                times.append(got["pass"])
+                done += 1
+                if done % every == 0:
+                    logger.info(
+                        f"HY4_TTFT {label}: {done} passes, the last {every}: min / median ms {ms(times[-every:])}, "
+                        f"max {1e3 * max(times[-every:]):.1f}"
+                    )
+                    line(f"ok {done} passes, median {1e3 * statistics.median(times[-every:]):.1f} ms")
+                if done >= passes:
+                    break
+            conv += 1
+        line(f"END {done} passes without a time-out")
+        logger.info(f"HY4_TTFT {label}: {done} passes without a time-out; min / median ms {ms(times)}")
+    finally:
+        out.close()
+        bridge.close()
+        if shared is not None:
+            shared.close()
