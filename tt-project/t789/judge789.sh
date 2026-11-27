@@ -8,6 +8,7 @@ cd /home/smarton/fasth3/tt-metal || exit 2
 X=tt-project/exabox/submit.sh; T=tt-project/t789; D=/home/smarton/fasth3/data/t789; PY=python_env/bin/python
 say() { echo "[judge789 $(TZ=America/Los_Angeles date '+%H:%M PST')] $*"; }
 rm -f $D/judge.done
+ARMS="1 2 6 7 2s23 6s23"  # the 8-forward arms beside k=0, as the driver tags their clips
 until [ -f $D/exa.submitted ]; do sleep 60; done
 post=
 while read -r tag run <&3; do
@@ -23,13 +24,13 @@ while read -r tag run <&3; do
   $PY $T/rows789.py $F/out/*/results.jsonl > $D/rows-$tag.txt 2>&1 || say "$tag rows failed"
   say "$tag rows: $D/rows-$tag.txt ($(grep -c '^-- f' $D/rows-$tag.txt) cells)"
   if [ $tag = a158 ]; then
-    for k in 0 1 2; do
+    for k in 0 $ARMS; do
       mkdir -p $D/out/eros8_f158_dense_k$k
       for s in 0 1 2 3 4; do for e in mp4 audio.npy; do
         f=$F/out/f158_dense/t2v_fox_f8_k${k}_s$s.$e; [ -s $f ] && ln -sfn $f $D/out/eros8_f158_dense_k$k/t2v_fox_s$s.$e
       done; done
     done
-    PAR=2 bash $T/post789.sh > $D/post789.log 2>&1 < /dev/null & post=$!
+    ARMS="$ARMS" PAR=2 bash $T/post789.sh > $D/post789.log 2>&1 < /dev/null & post=$!
   fi
 done 3< $D/exa.runs
 [ -z "$post" ] || { wait $post; say "post789 rc=$? $(tail -1 $D/post789.log)"; }

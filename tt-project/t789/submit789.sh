@@ -18,10 +18,13 @@ sub() {  # <tag> <worktree> <node> <repeat> <purpose> <K=V>...
   echo "$tag $run" >> $S
 }
 rc=0
+# Arms (test_t789_drive.py): k first forwards at 672x384; -2 and -1 leave 2 and 1 full-resolution forwards;
+# @2/3 is an 896x512 first pass (0.46 MP: inside the 0.4-0.6 MP of the 10Eros-Max card, msg 1075).
+KS=0,1,2,-2,-1,2@2/3,-2@2/3
 sub a158 tt-project/worktrees/t789 bh-glx-120-a07u08 7 \
-  "t789 low-res first steps spike: 6 s dense, k=0/1/2 alternating in one job, 5 seeds, 8 and 4 forwards" \
-  T789_FRAMES=158 T789_ARM=dense T789_FORWARDS=8,4 T789_KS=0,1,2 T789_SEEDS=5 || rc=1
+  "t789 low-res first steps spike: 6 s dense, k=0/1/2 and late hand-offs, then an 896x512 first pass, 5 seeds, 8 and 4 forwards" \
+  T789_FRAMES=158 T789_ARM=dense T789_FORWARDS=8,4 T789_KS=$KS T789_SEEDS=5 || rc=1
 sub b243 /home/smarton/fasth3/data/t789/t789b bh-glx-120-a07u02 8 \
-  "t789 low-res first steps: 10 s Sol rows, k=0/1/2 alternating in one job, 3 seeds, 4 and 8 forwards" \
-  T789_FRAMES=243 T789_ARM=sol T789_FORWARDS=4,8 T789_KS=0,1,2 T789_SEEDS=3 || rc=1
+  "t789 low-res first steps: 10 s Sol rows, k=0/1/2 and late hand-offs, then an 896x512 first pass, 3 seeds, 4 and 8 forwards" \
+  T789_FRAMES=243 T789_ARM=sol T789_FORWARDS=4,8 T789_KS=$KS T789_SEEDS=3 || rc=1
 exit $rc
