@@ -19,7 +19,7 @@ module is the only Flash-Next code that reads these environment variables (tests
 | QWEN38_MOE_DECODE_GLUE        | decode MoE: split view, k-sum as a matmul  | 1       |
 | QWEN38_FUSED_ROUTER_TAIL      | decode MoE router tail as one program      | 1       |
 | QWEN38_MOE_EXPERT_WEIGHTS     | routed experts: bf8 / bfp4 / bfp4-gate-up  | bfp4    |
-| QWEN38_MOE_FUSED_KSUM         | decode MoE k-sum as one program            | 0       |
+| QWEN38_MOE_FUSED_KSUM         | decode MoE k-sum as one program            | 1       |
 | QWEN38_FUSED_PROJ             | fused attention / GDN input projections    | 1       |
 | QWEN38_NGRAM_PRELOAD          | n-gram table into the page cache at start  | 1       |
 | QWEN38_NGRAM_PRELOAD_WAIT_S   | most seconds startup waits for the preload | 300     |
@@ -91,7 +91,8 @@ FUSED_ROUTER_TAIL_ENV = "QWEN38_FUSED_ROUTER_TAIL"
 MOE_EXPERT_WEIGHTS_ENV = "QWEN38_MOE_EXPERT_WEIGHTS"
 EXPERT_WEIGHT_FORMATS = ("bf8", "bfp4", "bfp4-gate-up")
 # Decode MoE (MoEConfig.fused_ksum, with decode_glue): the weighted sum over k after the combine as one program
-# (tt/fused/moe_ksum.py), the tilize of the combine output included. Off until it is the default.
+# (tt/fused/moe_ksum.py), the tilize of the combine output included. On by default: bit-identical to the four programs
+# it replaces, replay matches eager, the traced slot decode matches HF and serving compiles nothing after start-up.
 MOE_FUSED_KSUM_ENV = "QWEN38_MOE_FUSED_KSUM"
 # One input-projection matmul per layer: the GDN's [qkv | z | a | b] and the one-user-per-chip attention's
 # [q | k | v | gate] weights, interleaved in DRAM (Galaxy sets no DRAM-sharded weights, which used to turn both off).
@@ -395,7 +396,7 @@ class RunConfig:
     moe_decode_glue: bool = True
     fused_router_tail: bool = True
     moe_expert_weights: str = "bfp4"
-    moe_fused_ksum: bool = False
+    moe_fused_ksum: bool = True
     fused_projections: bool = True
     ngram_preload: bool = True
     ngram_preload_wait_s: int = DEFAULT_NGRAM_PRELOAD_WAIT_S
@@ -483,7 +484,7 @@ class RunConfig:
             moe_decode_glue=env_flag(MOE_DECODE_GLUE_ENV, default=True, environ=environ),
             fused_router_tail=env_flag(FUSED_ROUTER_TAIL_ENV, default=True, environ=environ),
             moe_expert_weights=expert_weights(environ),
-            moe_fused_ksum=env_flag(MOE_FUSED_KSUM_ENV, environ=environ),
+            moe_fused_ksum=env_flag(MOE_FUSED_KSUM_ENV, default=True, environ=environ),
             fused_projections=env_flag(FUSED_PROJ_ENV, default=True, environ=environ),
             ngram_preload=env_flag(NGRAM_PRELOAD_ENV, default=True, environ=environ),
             ngram_preload_wait_s=int(_environ(environ).get(NGRAM_PRELOAD_WAIT_ENV) or cls.ngram_preload_wait_s),

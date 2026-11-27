@@ -59,9 +59,9 @@ def test_the_kernels_exist():
         assert (moe_ksum.fp.REPO_ROOT / source).is_file()
 
 
-def test_the_switch_is_off_by_default_and_reaches_the_moe_args():
+def test_the_switch_is_on_by_default_and_reaches_the_moe_args():
     assert rc.MOE_FUSED_KSUM_ENV in rc.SWITCH_ENVS
-    assert rc.RunConfig.from_env({}).moe_fused_ksum is False
+    assert rc.RunConfig.from_env({}).moe_fused_ksum is True
     args = SimpleNamespace()
-    rc.RunConfig.from_env({rc.MOE_FUSED_KSUM_ENV: "1"}).apply_to_args(args)
-    assert args.moe_fused_ksum is True
+    rc.RunConfig.from_env({rc.MOE_FUSED_KSUM_ENV: "0"}).apply_to_args(args)
+    assert args.moe_fused_ksum is False

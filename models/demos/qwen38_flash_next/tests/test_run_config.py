@@ -41,7 +41,7 @@ def test_defaults_without_any_variable():
         "moe_decode_glue": True,
         "fused_router_tail": True,
         "moe_expert_weights": "bfp4",
-        "moe_fused_ksum": False,
+        "moe_fused_ksum": True,
         "fused_projections": True,
         "ngram_preload": True,
         "ngram_preload_wait_s": 300,
