@@ -47,6 +47,7 @@ under the device, so compare rows, not absolute values):
 |---|---|---|
 | today: 2 passes, pair steps, 4 pages | 3.35 + 3.49 = 6.84 | |
 | 1 pass, single steps, 2 pages (nearest to fitting: 121,812 B short) | 7.28 | +0.44, less 0.85 ms of one pass's fixed work = about 0.4 ms saved |
+| 1 pass, single steps, 1 page (the only layout that holds 19; 20 are 15,316 B short) | 10.31 | slower |
 | 1 pass, pair steps, 2 pages (packed state, the only pair-step layout that fits) | 8.28 | slower |
 | 1 pass, pair steps, 3 pages | 7.23 | slower |
 | 1 pass, pair steps, 4 pages (465,876 B short even with the smaller state) | 5.70 | -1.14, with 0.85 fixed = about 2.0 ms saved |
@@ -57,7 +58,9 @@ Other ways to one pass:
 - Slot reuse inside a pass: units alive at once per core (first to last kept piece) are 17 to 20 of 19-20, mean 19.1.
   Nothing to reuse.
 - Idle cores: the SDPA grid is 11 x 10; the 12th column is the gather's. H3 uses 2 links, so the gather takes 4 cores
-  plus one balance core: 5 idle per device. 115 cores still means 19 units on 30 cores; 18 is the most that fits.
+  plus one balance core: 5 idle per device. 115 cores still means 19 units on 30 cores; 18 is the most a 2-page
+  layout holds, and 19 or 20 fit only on a 1-page buffer with single steps, which the model puts at 10.31 ms of
+  pass time (`one820.sh`), 3.5 ms slower than today.
 - K/V kept on core between passes: one head's K/V is 20.9 MB against 1.39 MB of L1 per core. A free K/V source in
   pass 2 is worth at most about 0.4 ms (half of the 0.8 ms stream bound).
 - Wider steps (4 pieces, 8 pages): -1.29 ms in the model, needs 557 KB of K/V pages and 524 KB of work buffers:
@@ -115,6 +118,6 @@ the #767 branch.
 ## Files
 
 - `sim820.py`: #767's stream model with `passes=`, `gate=`, `t0=`, `live=1` and the `band:<density>` mask.
-- `model820.sh`, `more820.sh`, `tight820.sh`, `group820.sh`: the rows above
+- `model820.sh`, `more820.sh`, `tight820.sh`, `group820.sh`, `one820.sh`: the rows above
   (`tt-project/harness/bin/fasth3-cpu ./model820.sh <mask npz> 1`).
 - `l1budget820.py`: the L1 table (`python_env/bin/python3 l1budget820.py`).
