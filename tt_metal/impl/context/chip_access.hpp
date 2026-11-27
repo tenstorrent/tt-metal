@@ -19,8 +19,9 @@ namespace tt::tt_metal {
 //   - Asked for: MetalContext::request_chip_access() on a context, or request_default_chip_access() for the default
 //     context. The second is kept while the default context does not exist and taken by it when it is created, by
 //     its implicit creation and from a MetalEnv alike. No other context takes it.
-//   - Not granted, and opened Live whatever was asked: on a mock or emulated cluster, with the watcher, the profiler,
-//     the streaming profiler or dprint, and when the open launches fabric routers (see Fabric below).
+//   - Not granted, and opened Live whatever was asked: on a mock or emulated cluster, and with the watcher, the
+//     profiler, the streaming profiler or dprint. Fabric is no reason to keep chip access, whether the test asks for
+//     it or the device manager turns it on for dispatch, whatever the fabric manager mode.
 //   - A request that is not granted is never quiet: the reason is logged as a warning the first time, and the context
 //     counts those opens by reason (MetalContext::chip_access_fallbacks()), which the precompile plugin prints after
 //     its dry pass.
@@ -60,6 +61,8 @@ namespace tt::tt_metal {
 //          DispatchTopology::compile_cq_programs: the command-queue programs' kernel builds are queued; nothing is
 //          laid out or written.
 //          DispatchKernelInitializer::init_device_command_queues: the device-side command queue init.
+//          FabricFirmwareInitializer::init and configure: routing tables, router launch and router sync. The router
+//          programs are built and their kernel builds queued instead.
 //          SystemMemoryManager: the I/O windows of the command queues.
 //          Device: SMC dispatch telemetry.
 //          MeshDeviceImpl: the realtime profiler's socket, launch and sync; its two kernels' builds are queued.
@@ -67,6 +70,7 @@ namespace tt::tt_metal {
 //          reset (config buffer managers, expected worker counts, launch-message ring state) is done.
 //   close  MeshDeviceImpl::close_impl, FDMeshCommandQueue: last profiler read, worker-completion clear.
 //          DispatchKernelInitializer::teardown: dispatch terminate.
+//          FabricFirmwareInitializer::teardown: router and tensix mux terminate.
 //          RiscFirmwareInitializer::teardown: core assert, L1 ECC report, ethernet routing reset, the simulator's
 //          ethernet core teardown.
 //
@@ -85,22 +89,11 @@ namespace tt::tt_metal {
 //     are stale. Nothing may read device state back, and nothing may wait for a device.
 //   - Code that keeps a driver handle or a device handle from before the open (taken through get_driver() while the
 //     context was Live, or through get_driver_unchecked()) is not stopped by the cluster's switch.
+//   - Fabric routers are not launched and no routing table is written, so a fabric mesh opened this way carries no
+//     traffic. Its host state (fabric context, router channel layouts, the router kernels and their hashes) is the
+//     live board's, which is what an op needs to build its kernels.
 //   - A workload that is not made from a ProgramSpec is kept in the program cache by the op that made it, although
 //     it was never compiled: its kernel builds were queued. The cache goes with the device when it closes.
-//
-// Fabric, today.
-//   - The decision opens Live when the open would launch fabric routers: a manager mode that initializes fabric,
-//     with a fabric config or with fabric turned on for dispatch (fast dispatch to a remote chip, or a Galaxy).
-//     Such an open would otherwise throw at its first routing table write.
-//   - The precompile plugin sets the manager mode of a dry pass's fabric opens to one that does not initialize
-//     fabric, so those opens do not meet the condition above and are opened None. The fabric initializer then builds
-//     the router programs and queues their kernel builds; no routing table is written and nothing is launched or
-//     synced. What is left for the decision is fabric for dispatch on a remote chip, which the plugin does not set.
-// Fabric, planned.
-//   - A device without chip access that gets fabric, asked for by the test or turned on for dispatch, takes one
-//     route in the fabric initializer whatever the manager mode, keyed on Cluster::launches_firmware(): router
-//     programs built and their kernel builds queued, nothing written, launched, synced or terminated. With that
-//     route fabric is no reason to keep chip access, the decision does not look at it, and the plugin sets no mode.
 //
 // A dry run on a context that kept chip access (the request was not granted, or was never made).
 //   This is the older "dry run on a real device", and none of the promises above hold for it: the chips are reset,
@@ -110,9 +103,9 @@ namespace tt::tt_metal {
 //   the same op on the same device outside a dry run is a cache hit on such a workload, which is compiled and
 //   launched then; and calls that reach the chip around the command queue (slow dispatch, sockets, the core writer,
 //   the tensor prefetcher, global semaphores, direct L1 and DRAM access) are not stopped by Metal: the precompile
-//   plugin ends a dry body before them. It is kept because an open that launches fabric routers, and a run with the
-//   watcher, a profiler or dprint, cannot be opened in any other way today. To forbid it, decide_chip_access() would
-//   be fatal where it now returns Live, and dry_run::begin() fatal while a context with chip access has devices open.
+//   plugin ends a dry body before them. It is kept because a run with the watcher, a profiler or dprint cannot be
+//   opened in any other way today. To forbid it, decide_chip_access() would be fatal where it now returns Live, and
+//   dry_run::begin() fatal while a context with chip access has devices open.
 enum class ChipAccess : uint8_t { Live, None };
 
 }  // namespace tt::tt_metal

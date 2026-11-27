@@ -328,9 +328,10 @@ void FabricFirmwareInitializer::init(
     }
 
     if (has_flag(descriptor_->fabric_manager(), tt_fabric::FabricManagerMode::INIT_FABRIC)) {
-        // Reject fabric launch on a single-host mesh with fewer than 2 opened chips.
-        // Multi-host meshes with 1 local chip per rank are unaffected: peers live on other ranks. So are
-        // multi-mesh graphs (e.g. a pipeline of one-chip stages): peers live in the other meshes.
+        // Reject fabric launch on a single-host mesh with fewer than 2 opened chips, also without chip access, so an
+        // open without chip access fails where a normal open would. Multi-host meshes with 1 local chip per rank are
+        // unaffected: peers live on other ranks. So are multi-mesh graphs (e.g. a pipeline of one-chip stages): peers
+        // live in the other meshes.
         const auto local_mesh_ids = control_plane_.get_local_mesh_id_bindings();
         const auto& mesh_graph = control_plane_.get_mesh_graph();
         const size_t num_hosts = mesh_graph.get_host_ranks(local_mesh_ids.front()).size();
@@ -342,7 +343,22 @@ void FabricFirmwareInitializer::init(
             "devices) or call SetFabricConfig(FabricConfig::DISABLED) before opening a 1-chip mesh.",
             enchantum::to_string(fabric_config),
             devices_.size());
+    }
 
+    // No chip access (chip_access.hpp): the routers are built and their kernel builds queued, so the first open that
+    // launches them finds them built. No routing tables, no launch, no sync, nothing to terminate later. This holds for
+    // every fabric manager mode and for the fabric DeviceManager enables for dispatch.
+    if (!cluster_.launches_firmware()) {
+        build_fabric_programs(/*parallel=*/false, {}, /*compile=*/true, /*queue_builds=*/true);
+        for (auto& program : fabric_programs_) {
+            program.reset();
+        }
+        log_info(
+            tt::LogMetal, "Fabric {} built without chip access: router builds queued, nothing launched", fabric_config);
+        return;
+    }
+
+    if (has_flag(descriptor_->fabric_manager(), tt_fabric::FabricManagerMode::INIT_FABRIC)) {
         log_info(tt::LogMetal, "Initializing Fabric");
 #if defined(TT_UMD_BUILD_SIMULATION)
         if (rtoptions_.get_simulator_enabled()) {
@@ -368,26 +384,15 @@ void FabricFirmwareInitializer::init(
         build_fabric_programs(/*parallel=*/false);
     } else {
         // The fabric manager launched the routers; build them again, uncompiled, for their channel layouts.
-        if (internal::dry_run::in_pass()) {
-            // A dry pass opens its meshes this way to skip the router launch (tests/plugins/precompile.py). Queue the
-            // routers' kernel builds, so the first open that launches them finds them built.
-            queue_router_builds_ = true;
-            build_fabric_programs(/*parallel=*/false);
-            queue_router_builds_ = false;
-            for (auto& program : fabric_programs_) {
-                program.reset();
-            }
-        } else {
-            build_fabric_programs(/*parallel=*/false, {}, /*compile=*/false);
-        }
+        build_fabric_programs(/*parallel=*/false, {}, /*compile=*/false);
         log_info(tt::LogMetal, "Fabric initialized through Fabric Manager");
     }
 }
 
 void FabricFirmwareInitializer::configure() {
-    // Mock/Emule: no router ever runs, so the sync below would spin to its timeout and throw.
-    if (descriptor_->is_mock_device() || skip_fabric_fw_for_emule(cluster_)) {
-        log_info(tt::LogMetal, "Skipping fabric configure (router sync) for mock/emule devices");
+    // Mock/Emule/no chip access: no router ever runs, so the sync below would spin to its timeout and throw.
+    if (descriptor_->is_mock_device() || skip_fabric_fw_for_emule(cluster_) || !cluster_.launches_firmware()) {
+        log_info(tt::LogMetal, "Skipping fabric configure (router sync): no router was launched");
         initialized_.test_and_set();
         return;
     }
@@ -413,6 +418,11 @@ void FabricFirmwareInitializer::teardown(std::unordered_set<InitializerKey>& ini
         fabric_programs_.clear();
         build_session_.reset();
         init_done.erase(key);
+        return;
+    }
+    // No chip access: no router was launched, so there is nothing to terminate, whatever the manager mode says.
+    if (!cluster_.launches_firmware()) {
+        reset_state(init_done);
         return;
     }
     if (!has_flag(descriptor_->fabric_manager(), tt_fabric::FabricManagerMode::TERMINATE_FABRIC)) {
@@ -530,7 +540,7 @@ void FabricFirmwareInitializer::for_each_device(
 }
 
 void FabricFirmwareInitializer::build_fabric_programs(
-    bool parallel, const std::function<void(size_t)>& on_compiled, bool compile) {
+    bool parallel, const std::function<void(size_t)>& on_compiled, bool compile, bool queue_builds) {
     // Each task writes only its own slot, and the vector is not resized while tasks are running.
     fabric_programs_.clear();
     fabric_programs_.resize(devices_.size());
@@ -554,7 +564,9 @@ void FabricFirmwareInitializer::build_fabric_programs(
     }
     for_each_device(
         parallel,
-        [this, &builds](size_t i) { fabric_programs_[i] = compile_fabric(devices_[i], std::move(builds[i])); },
+        [this, &builds, queue_builds](size_t i) {
+            fabric_programs_[i] = compile_fabric(devices_[i], std::move(builds[i]), queue_builds);
+        },
         on_compiled);
 }
 
@@ -567,13 +579,13 @@ std::optional<tt::tt_fabric::FabricDeviceBuild> FabricFirmwareInitializer::build
 }
 
 std::unique_ptr<Program> FabricFirmwareInitializer::compile_fabric(
-    Device* dev, std::optional<tt::tt_fabric::FabricDeviceBuild> build) const {
+    Device* dev, std::optional<tt::tt_fabric::FabricDeviceBuild> build, bool queue_builds) const {
     if (!build) {
         // Compile failure mostly comes from Nebula (TG)
         log_trace(tt::LogMetal, "Did not build fabric on Device {}", dev->id());
         return nullptr;
     }
-    if (queue_router_builds_) {
+    if (queue_builds) {
         // The two steps of compile_fabric_program, with the kernel builds queued in place of the compile.
         build->builder->create_kernels();
         build->program->impl().queue_builds(

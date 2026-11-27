@@ -198,7 +198,8 @@ void export_channel_trimming_capture(tt::tt_metal::MetalEnvImpl& env) {
         return;
     }
 
-    if (cluster.is_mock_or_emulated()) {
+    // Mock, emulated, or no chip access: no router ran, so there is nothing to read back.
+    if (!cluster.launches_firmware()) {
         return;
     }
 

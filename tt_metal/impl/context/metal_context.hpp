@@ -182,8 +182,7 @@ public:
         uint8_t num_hw_cqs,
         const BankMapping& l1_bank_remap,
         size_t worker_l1_size,
-        bool minimal = false,
-        bool dispatch_needs_fabric = false);
+        bool minimal = false);
     void teardown();
 
     // Ask how this context reaches its chips from its next initialize() on (chip_access.hpp). A request only: a
@@ -283,16 +282,17 @@ private:
     void init_context_descriptor(int num_hw_cqs, size_t l1_small_size, size_t trace_region_size, size_t worker_l1_size);
     void init_risc_fw_context_descriptor(int num_hw_cqs, size_t worker_l1_size);
 
-    // The requested chip access, or Live where this open needs the chip: with the watcher, the profiler or dprint,
-    // when it launches fabric routers, and on a mock or emulated cluster.
-    ChipAccess decide_chip_access(bool dispatch_needs_fabric) const;
+    // The requested chip access, or Live where this open needs the chip: with the watcher, a profiler or dprint, and
+    // on a mock or emulated cluster; such a refused request is counted (chip_access_fallbacks_). Fabric is no such
+    // reason: without chip access its routers are built and queued, not launched (FabricFirmwareInitializer::init).
+    ChipAccess decide_chip_access();
     bool devices_open() const;
 
     bool initialized_ = false;
     bool force_reinit_ = false;
     std::atomic<ChipAccess> chip_access_{ChipAccess::Live};
     std::atomic<ChipAccess> chip_access_request_{ChipAccess::Live};
-    mutable std::map<std::string, size_t> chip_access_fallbacks_;
+    std::map<std::string, size_t> chip_access_fallbacks_;
 
     uint8_t num_hw_cqs_ = 0;
     BankMapping l1_bank_remap_;

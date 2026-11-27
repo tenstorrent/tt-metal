@@ -467,7 +467,7 @@ void device_module(nb::module_& m_device) {
         nb::arg("live"),
         "Ask that devices are opened without chip access (live=False) from the next initialization of the default "
         "Metal context on: host state only, nothing reset, loaded or launched, no work sent. live=True asks for normal "
-        "devices again. An open that needs the chip (watcher, profiler, dprint, a fabric router launch) stays normal.");
+        "devices again. An open that needs the chip (watcher, profiler, dprint) stays normal.");
     m_device.def(
         "ChipAccessFallbacks",
         &tt::tt_metal::internal::dry_run::chip_access_fallbacks,
@@ -477,10 +477,6 @@ void device_module(nb::module_& m_device) {
         "BlockedChipAccesses",
         &tt::tt_metal::internal::dry_run::blocked_chip_accesses,
         "How many chip reads and writes were attempted, and blocked, on devices opened without chip access.");
-    m_device.def(
-        "SetDryPass",
-        &tt::tt_metal::internal::dry_run::set_pass,
-        "Mark the start (True) and end (False) of a pass of dry runs, device opens between them included.");
     m_device.def(
         "FinishQueuedBuilds",
         [](bool drop_queued) {

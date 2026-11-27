@@ -49,8 +49,13 @@ private:
 
     // Every fabric launch builds through here: start the launch's build session, then build each device's fabric
     // program into fabric_programs_. on_compiled(i) runs on the calling thread, in device order, once device i is done.
-    // With compile false it stops after the layout exchange.
-    void build_fabric_programs(bool parallel, const std::function<void(size_t)>& on_compiled = {}, bool compile = true);
+    // With compile false it stops after the layout exchange. With queue_builds the kernels are created and their builds
+    // queued in place of the compile (a device without chip access).
+    void build_fabric_programs(
+        bool parallel,
+        const std::function<void(size_t)>& on_compiled = {},
+        bool compile = true,
+        bool queue_builds = false);
 
     // task(i) for every device, on worker threads when parallel; on_done(i) as in build_fabric_programs().
     void for_each_device(
@@ -60,7 +65,8 @@ private:
     // routers' channel layouts are exchanged across hosts, then each device's program is compiled (compile_fabric).
     // build_fabric returns nullopt, and compile_fabric then nullptr, for a device without routers.
     std::optional<tt::tt_fabric::FabricDeviceBuild> build_fabric(Device* dev) const;
-    std::unique_ptr<Program> compile_fabric(Device* dev, std::optional<tt::tt_fabric::FabricDeviceBuild> build) const;
+    std::unique_ptr<Program> compile_fabric(
+        Device* dev, std::optional<tt::tt_fabric::FabricDeviceBuild> build, bool queue_builds = false) const;
 
     // Write runtime args and launch messages for an already-compiled fabric program on one device.
     void configure_fabric(Device* dev, Program& fabric_program) const;
@@ -82,8 +88,6 @@ private:
     // Builder state for the current fabric launch. Created before the per-device compiles (which only read it)
     // and destroyed in reset_state(), so each launch, including a relaunch after teardown, gets a fresh one.
     std::unique_ptr<tt::tt_fabric::FabricBuildSession> build_session_;
-    // Set while a dry pass builds the routers only to queue their kernel builds (init()).
-    bool queue_router_builds_ = false;
     std::atomic_flag initialized_;
 };
 

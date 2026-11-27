@@ -277,45 +277,6 @@ def _has_binary(kernel_directory):
     return False
 
 
-def _open_fabric_without_routers(ttnn):
-    """Replace ttnn.set_fabric_config for the dry pass: a mesh opens without starting the fabric routers, so the open
-    does not wait for them to sync. Nothing is dispatched in a dry run, so they would have no work. Returns the real
-    function. A call that names a manager mode other than DEFAULT is passed through unchanged.
-
-    Not with the watcher on: it checks the kernel on every core, and the fabric cores of a mesh opened this way still
-    hold what the previous run left there."""
-    real = ttnn.set_fabric_config
-    if os.environ.get("TT_METAL_WATCHER"):
-        return real
-    default, enabled = ttnn.FabricManagerMode.DEFAULT, ttnn.FabricManagerMode.ENABLED
-    position = 5  # set_fabric_config(config, reliability_mode, num_planes, tensix, udm, manager, router)
-
-    def set_fabric_config(*args, **kwargs):
-        config = args[0] if args else kwargs.get("config")
-        if getattr(config, "name", None) != "DISABLED":
-            _STATE["dry_fabric_config"] = config
-            if len(args) > position:
-                if args[position] == default:
-                    args = args[:position] + (enabled,) + args[position + 1 :]
-            elif kwargs.get("fabric_manager_mode", default) == default:
-                kwargs = {**kwargs, "fabric_manager_mode": enabled}
-        return real(*args, **kwargs)
-
-    ttnn.set_fabric_config = set_fabric_config
-    return real
-
-
-def _reset_fabric_manager(ttnn, real_set_fabric_config):
-    """Metal keeps the manager mode of the last set_fabric_config call that was not DISABLED (a DISABLED call does
-    not store its own). After the dry pass that mode is the one that starts no routers, and the real pass's next open
-    would skip the ethernet-core resets a plain run does. Set the dry pass's last config once more with the default
-    mode, then disable it, as a fixture's teardown does. Host-side only: no device is open here."""
-    config = _STATE.pop("dry_fabric_config", None)
-    if config is not None:
-        real_set_fabric_config(config)
-        real_set_fabric_config(ttnn.FabricConfig.DISABLED)
-
-
 _SIGNALS = ("SIGINT", "SIGTERM", "SIGHUP", "SIGALRM", "SIGUSR1", "SIGUSR2")
 
 
@@ -643,7 +604,6 @@ def _dry_pass_and_build_stage(session, why):
     properties = [list(item.user_properties) for item in items]
     sections = [list(getattr(item, "_report_sections", ())) for item in items]
     settings = _settings(ttnn)
-    real_set_fabric_config = _open_fabric_without_routers(ttnn)
     replaced = _rebind(_stand_ins())
     unmark_read_backs = _mark_read_backs(ttnn) if _DRY_DATA else None
     start = time.monotonic()
@@ -654,7 +614,6 @@ def _dry_pass_and_build_stage(session, why):
     # and go on behind the real pass.
     build_after = os.environ.get("PRECOMPILE_BUILD") != "behind"
     try:
-        ttnn._ttnn.device.SetDryPass(True)
         # The devices of the dry pass are opened without chip access: host state only, nothing reset or launched.
         ttnn._ttnn.device.RequestChipAccess(live=False)
         ttnn._ttnn.device.HoldQueuedBuilds(build_after)
@@ -666,9 +625,6 @@ def _dry_pass_and_build_stage(session, why):
         _STATE["dry"] = False
         dry_seconds = time.monotonic() - start
         ttnn._ttnn.device.HoldQueuedBuilds(False)
-        ttnn._ttnn.device.SetDryPass(False)
-        ttnn.set_fabric_config = real_set_fabric_config
-        _reset_fabric_manager(ttnn, real_set_fabric_config)
         _restore(replaced)
         if unmark_read_backs and unmark_read_backs():
             _say("\nPRECOMPILE: marked data outlived the dry pass and was turned back into plain tensors", flush=True)
@@ -691,8 +647,7 @@ def _dry_pass_and_build_stage(session, why):
         if len(show) < len(left):
             _say("PRECOMPILE SETTING ... all of them with PRECOMPILE_SHOW_SETTINGS=1", flush=True)
     _say("\nPRECOMPILE: memory after the dry pass %d MB, %d MB after giving back what it freed" % _release_memory())
-    # Opens that needed the chip (watcher, profiler, dprint, a fabric router launch) were normal opens also in the dry
-    # pass.
+    # Opens that needed the chip (watcher, profiler, dprint) were normal opens also in the dry pass.
     fallbacks = ttnn._ttnn.device.ChipAccessFallbacks()
     # Kernels the dry pass built itself, not through the queue: by opens that kept chip access (dispatch and router
     # kernels) and by bodies that compile in line. They are in the cache before the real pass starts, so they are not

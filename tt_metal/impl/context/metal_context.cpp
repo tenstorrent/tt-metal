@@ -127,20 +127,7 @@ void MetalContext::initialize_device_manager(
     size_t worker_l1_size,
     bool init_profiler,
     bool initialize_fabric_and_dispatch_fw) {
-    // DeviceManager::open_devices turns fabric on for dispatch when fast dispatch has to reach a remote chip, and on
-    // a Galaxy. The context has to know before it decides its chip access: that fabric launches routers.
-    const bool dispatch_needs_fabric =
-        rtoptions().get_fast_dispatch() &&
-        (get_cluster().is_galaxy_cluster() || std::ranges::any_of(device_ids, [this](ChipId device_id) {
-             return get_cluster().get_associated_mmio_device(device_id) != device_id;
-         }));
-    initialize(
-        dispatch_core_config,
-        num_hw_cqs,
-        {l1_bank_remap.begin(), l1_bank_remap.end()},
-        worker_l1_size,
-        /*minimal=*/false,
-        dispatch_needs_fabric);
+    initialize(dispatch_core_config, num_hw_cqs, {l1_bank_remap.begin(), l1_bank_remap.end()}, worker_l1_size);
     init_context_descriptor(num_hw_cqs, l1_small_size, trace_region_size, worker_l1_size);
     // A context without chip access that fails to open its devices is not left half-open and marked initialized, for
     // the next open with the same parameters to build on: it was never on a chip, so it is closed and torn down
@@ -165,8 +152,7 @@ void MetalContext::initialize(
     uint8_t num_hw_cqs,
     const BankMapping& l1_bank_remap,
     size_t worker_l1_size,
-    bool minimal,
-    bool dispatch_needs_fabric) {
+    bool minimal) {
     ZoneScoped;
 
     // Workaround for galaxy, need to always re-init
@@ -193,7 +179,7 @@ void MetalContext::initialize(
         dispatch_core_config.get_dispatch_core_type(),
         resolve_dispatch_core_axis(dispatch_core_config, get_cluster().arch(), get_fabric_tensix_config()));
 
-    const ChipAccess access = decide_chip_access(dispatch_needs_fabric);
+    const ChipAccess access = decide_chip_access();
     if (initialized_ && access != chip_access()) {
         // A context that launched nothing cannot serve an open with chip access, and the other way round.
         TT_FATAL(
@@ -454,7 +440,7 @@ bool MetalContext::devices_open() const {
     return device_manager_ && device_manager_->is_initialized() && !device_manager_->get_all_active_devices().empty();
 }
 
-ChipAccess MetalContext::decide_chip_access(bool dispatch_needs_fabric) const {
+ChipAccess MetalContext::decide_chip_access() {
     if (chip_access_request_.load(std::memory_order_acquire) == ChipAccess::Live) {
         return ChipAccess::Live;
     }
@@ -469,10 +455,6 @@ ChipAccess MetalContext::decide_chip_access(bool dispatch_needs_fabric) const {
         needs_chip = "streaming profiler";
     } else if (rtoptions().get_feature_enabled(tt::llrt::RunTimeDebugFeatureDprint)) {
         needs_chip = "dprint";
-    } else if (
-        has_flag(get_fabric_manager(), tt_fabric::FabricManagerMode::INIT_FABRIC) &&
-        (tt_fabric::is_tt_fabric_config(get_fabric_config()) || dispatch_needs_fabric)) {
-        needs_chip = "fabric router launch";
     }
     if (needs_chip == nullptr) {
         return ChipAccess::None;

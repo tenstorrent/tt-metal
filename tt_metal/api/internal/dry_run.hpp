@@ -49,13 +49,6 @@ void queue_kernel_builds(
 
 // ---- for the precompile plugin ----
 
-// Mark the stretch of a process in which dry runs happen, device opens and closes between them included. It does not
-// choose how devices are opened (request_chip_access does). A fabric mesh opened in a dry pass without a router launch
-// (FabricManagerMode::ENABLED) queues the routers' kernel builds, so the first open that launches the routers finds
-// them built.
-void set_pass(bool in_dry_pass);
-bool in_pass();
-
 // While held, queued kernel builds are recorded but not started; releasing the hold, or finishing the queue, starts
 // them. The plugin holds the queue through its dry pass and builds it between the passes.
 void hold_queued_builds(bool hold);

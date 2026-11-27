@@ -51,14 +51,7 @@ size_t finish_queued_builds(bool drop_queued) { return wait_for_ahead_builds(dro
 
 namespace tt::tt_metal::internal::dry_run {
 
-namespace {
-std::atomic<bool> pass{false};
-}  // namespace
-
 bool active(const distributed::MeshDevice& mesh_device) { return experimental::dry_run::active(&mesh_device); }
-
-void set_pass(bool in_dry_pass) { pass.store(in_dry_pass, std::memory_order_release); }
-bool in_pass() { return pass.load(std::memory_order_acquire); }
 
 void hold_queued_builds(bool hold) { hold_ahead_builds(hold); }
 
