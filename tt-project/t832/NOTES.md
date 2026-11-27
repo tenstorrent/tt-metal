@@ -211,3 +211,27 @@ low-res failed on raw loudness alone. Do not chase the cause of the quieter audi
 `/home/smarton/fasth3/private/`. Judge each arm by the look first, then VBench; write the report with the job
 ids, nodes and box-minutes from `chain.summary` and `tt-project/exabox/JOBS.md`, with the line
 'reconcile: per-step x steps + stages = whole clip, residue named' and the verdict line of the 09:40 update.
+
+## Final (run 3205, 15:35 PST Nov 27): done
+
+The next-step list above is done. The report is `tt-project/t832/REPORT.md` (also the hand-off's message); the
+sheet is `/home/smarton/fasth3/private/lowres-rows-sheet/index.html` (built by `sheet832.py`: 38 frame sheets,
+53 clips, the timed rows, the look, VBench and audio per phase).
+
+- Timed rows, all arms as blocks: first 2 forwards at 896x512 save 0.58-0.67 s at 6 s and 1.37-1.54 s at 10 s;
+  10Eros-Max 10 s, 4 forwards: 7.50 s default, 6.13 s with the arm (target 3.7 s: 2.4 s left).
+- Standard H3 10 s: the seed-0 default gen had 17 compiles on its first step (5.16 s; wall 135.67 s). The clean
+  row is seed 1: 133.71 s default, 88.57 s arm, 45.14 s saved. `table-all.md` still shows the seed-0 row.
+- The look (mine, every crop sheet): 10Eros-Max 6 s at 896x512 passes on 5 of 5 seeds for 2 and for 3 low-res
+  forwards; HyperFlow passes; LightX2V fails on 4 of 4 clips (marks drawn on the fox); standard H3 has one clear
+  artifact in 4 clips (10 s seed 0, structures in the tree line); 10Eros-Max 10 s 8 forwards has a green flare
+  on the fox's forehead (1 seed). 672x384 does not pass: small artifacts on 3 of 5 seeds, near-silent audio on
+  3 of 5. No tile seams anywhere.
+- VBench: no arm at 896x512 worse than its default beyond seed spread; it does not see LightX2V's marks.
+- Audio: no clipping in 53 clips; raw level at 896x512 between -2.6 and +2.8 LU of the default on the 6 s and
+  2-seed cells, 2.8-4.3 LU down on the 10Eros-Max 10 s seed-0 clips; after sulphur's export task 853 found
+  about 3.4 LU down; cause with task 863.
+- Jobs: 12 device jobs, 227 box-minutes (4 out of time after a cold first gen, 100 box-minutes); 3 CPU scoring
+  jobs, 53 node-minutes.
+- Not run: 784x448 (odd latent width); task 772's Sol schedule picks beside the switch; 3 low-res forwards at
+  10 s; 5 seeds outside the 10Eros-Max 6 s batch.
