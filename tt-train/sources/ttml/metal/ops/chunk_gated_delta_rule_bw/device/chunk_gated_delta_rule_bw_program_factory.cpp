@@ -124,7 +124,7 @@ CbBlocks cb_blocks(uint32_t Ct, uint32_t Kt, uint32_t Vb) {
     };
 }
 
-std::array<uint32_t, kNumCbs> cb_pages(uint32_t Ct, uint32_t Kt, uint32_t Vb) {
+std::array<uint32_t, kNumCbs> cb_pages(uint32_t Ct, uint32_t Kt, uint32_t Vb, uint32_t load_vb_depth) {
     const auto blk = cb_blocks(Ct, Kt, Vb);
     std::array<uint32_t, kNumCbs> pages{};
     pages[kCbConst] = blk.nconst;
@@ -136,7 +136,7 @@ std::array<uint32_t, kNumCbs> cb_pages(uint32_t Ct, uint32_t Kt, uint32_t Vb) {
     pages[kCbDoIn] = kBlockDepth * Ct * Vb;
     pages[kCbGateIn] = kBlockDepth * 2U * Ct;
     pages[kCbLoadItem] = blk.litem;
-    pages[kCbLoadVb] = blk.lvb;
+    pages[kCbLoadVb] = load_vb_depth * blk.lvb;
     for (const uint32_t cb : {kCbKA, kCbKB, kCbKC, kCbKD, kCbKE, kCbKF, kCbKTr}) {
         pages[cb] = kAccumDepth * Ct * Kt;
     }
@@ -181,8 +181,8 @@ uint32_t stage_bytes(const TileSizes& tiles) {
     return std::max(tiles.in, tiles.gate) + 64U;
 }
 
-uint64_t cb_bytes(uint32_t Ct, uint32_t Kt, uint32_t Vb, const TileSizes& tiles) {
-    const auto pages = cb_pages(Ct, Kt, Vb);
+uint64_t cb_bytes(uint32_t Ct, uint32_t Kt, uint32_t Vb, uint32_t load_vb_depth, const TileSizes& tiles) {
+    const auto pages = cb_pages(Ct, Kt, Vb, load_vb_depth);
     uint64_t total = 0;
     for (uint32_t cb = 0; cb < kNumCbs; ++cb) {
         if (cb == kCbStage) {
@@ -263,7 +263,7 @@ Geometry make_geometry(const operation_attributes_t& args, const tensor_args_t& 
         }
     }
     for (uint32_t vb = vb_start; vb > 0U; --vb) {
-        if (geo.Vt % vb == 0U && cb_bytes(geo.Ct, geo.Kt, vb, tiles) <= budget) {
+        if (geo.Vt % vb == 0U && cb_bytes(geo.Ct, geo.Kt, vb, 1U, tiles) <= budget) {
             geo.Vb = vb;
             break;
         }
@@ -275,8 +275,12 @@ Geometry make_geometry(const operation_attributes_t& args, const tensor_args_t& 
         geo.Kt,
         geo.Vt,
         budget,
-        cb_bytes(geo.Ct, geo.Kt, 1U, tiles));
+        cb_bytes(geo.Ct, geo.Kt, 1U, 1U, tiles));
     geo.NVB = geo.Vt / geo.Vb;
+    // Double-buffering cb_load_vb takes DRAM latency off the scan's serial chain (the next step's block streams in
+    // while this one computes), but it is spent only on top of the chosen Vb: on Blackhole at K = V = 128, chunk 64,
+    // B * HV = 12, T = 8192, Vb = 2 single-buffered is 17% faster than Vb = 1 double-buffered.
+    geo.load_vb_depth = cb_bytes(geo.Ct, geo.Kt, geo.Vb, 2U, tiles) <= budget ? 2U : 1U;
 
     const uint32_t CtKt = geo.Ct * geo.Kt;
     const uint32_t CtVt = geo.Ct * geo.Vt;
@@ -356,7 +360,7 @@ tt::tt_metal::ProgramDescriptor ChunkGatedDeltaRuleBackwardProgramFactory::creat
 
     // ---------------- circular buffers ------------------------------------
     const auto blk = cb_blocks(geo.Ct, geo.Kt, geo.Vb);
-    const auto pages = cb_pages(geo.Ct, geo.Kt, geo.Vb);
+    const auto pages = cb_pages(geo.Ct, geo.Kt, geo.Vb, geo.load_vb_depth);
     for (uint32_t cb = 0; cb < kNumCbs; ++cb) {
         if (cb == kCbStage) {
             desc.cbs.push_back(make_cb_descriptor_bytes(all_cores, cb, tt::DataFormat::Float32, stage_bytes(tiles)));
