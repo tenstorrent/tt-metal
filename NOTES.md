@@ -47,7 +47,40 @@ audio cosine decide nothing: judge by VBench and the look over 5 seeds. Stage 2 
 eros8 and hyperflow `hf.r2` at 243 frames: run772.sh takes `<arm>.rN` as a repeat of `<arm>` in its own folder, and eval772.py reads
 that row against `<arm>` (the noise floor), not against dense. Mask reuse and fixed per-model masks are rejected (#773): not proposed.
 
+## State at 01:15 PST 11-27 (run 3016)
+- Done on blx04: 9 of 38 s1 units (6 s: eros8 dense/hf/d1, hyperflow dense/hf/d1, eros4 dense/hf1/d1; job 752 = eros4 d1: 770 vs
+  1045 ms 1.36x / 942 vs 1136 1.21x; 5.13 / 6.28 s; 20.2 / 18.8 dB; 0.90 / 0.82) and stage 2 (hf.r2 at 243: jobs 731, 737).
+  Table: tt-project/t772/RESULTS.md (tracked; add rows at each wake, with the box per row). No arm passes the gate yet.
+- blx04 is held for users' H3 until about 03:00 PST (tt-project/state/hold-blx04-users-first; blx04-submit.sh exits 75 while it is
+  fresh; never touch the file). The old one-arm chain (chain772) was stopped at 00:50 PST; no job of ours is on blx04. 29 units left.
+- Orders 00:59 PST (user #1042, #1050; coordinator turn 3013.10): device work on exabox meanwhile; batched jobs (one model load, all
+  arms and seeds that fit, both arms of a pair in one job on one node); no tau 0 / tau -100 arm (none was planned); tau05 stays (spec
+  cell tau05_6s, nearest to dense); no switch gen in batched mode (blx04 measured it); every result reconciles per-step saving x steps
+  + stages outside the steps against the whole-clip change (rows hold to_step1_s, step_ms, after_denoise_s); the 10 s 4-forward
+  reconciliation the user asked for (#1050: 458 ms/step saved but only 0.37 s per clip) reads from the eros4 243 cells of run b243.
+
+## Exabox plan (10Eros-Max only: its weights are staged there; the 300 G cap leaves no room for the two LoRA models)
+- Job script tt-project/t772/exa772.sh (batched, T772_CELLS=<model>:<frames>:<arm>+...), driver test_t772_drive.py (T772_CELLS
+  mode: arms switch in one process by H3_SOL_* since the schedule is read per request), chain exachain772.sh,
+  `ttp detach exa772` (state exa.state, rows exa.results, log exa.log, end exa.done; relaunch unchanged to adopt).
+- The chain waits for #778's "First clip in at" line at the top of tt-project/exabox/EXABOX.md, then two runs side by side:
+  c158 = eros8:158:dense+d2+tau05+all, eros4:158:dense+hf+tau05+all on bh-glx-120-a07u08 from tree t772 (this worktree);
+  b243 = eros8:243:dense+hf+hf.r2+d1, eros4:243:dense+hf1+d1 on bh-glx-120-a07u02 from tree t772b
+  (/home/smarton/fasth3/data/t772/t772b, a detached worktree at this HEAD: a tree with a queued job takes no second run).
+  Each tree needs one CPU build job first (shared ccache) and its own kernel cache.
+- Output on exabox /data/smarton/fasth3/t772/out, fetched and merged into /home/smarton/fasth3/data/t772/out_exa/<cell>/<arm>/
+  (`eval772.py --root .../out_exa`; <arm>/box names node and job). Slurm job rows: tt-project/exabox/JOBS.md.
+- Job count: 15 one-arm units become 2 runs; estimate c158 3-4 device jobs, b243 5-6, each up to 10 min, plus 2 build jobs: about
+  100 box-minutes of device time. Replace with the measured count from exa.results at the next wake.
+- Left for blx04 after the hold, as batched jobs (needs a batched run772.sh variant using T772_CELLS; one model per job): hyperflow
+  243 dense+hf+d1 and 158 d2+tau05+all; lightx2v 158 dense+hf1+d1+hf+tau05+all and 243 dense+hf1+d1; base 158 dense+nv10 (t2v,
+  seed 0). 14 units in about 6-8 jobs. Each needs its own dense of the same box where the earlier dense is not in the same job batch
+  (hyperflow 158 dense exists on blx04: job 715).
+
 ## Next steps
+0. Wake on exa.done: read exa.results, note each Slurm job (JOBS.md), `eval772.py --root /home/smarton/fasth3/data/t772/out_exa
+   --stills`, add rows to RESULTS.md with the box, do the #1050 reconciliation on eros4 243 (dense first step, mask pass, warm-up,
+   stages outside the steps). Then the blx04 batched runs for hyperflow, lightx2v, base.
 1. When probe772.sh s1 24 passes (A and B done) and s2 ended: eval772.py --stills; table per model and length with dense steps +
    sparse steps, per-sparse-step ratio, clip time, PSNR/audio (6 s) and the hf.r2 noise-floor row (10 s). A failed unit: quote its log.
 2. VBench (`ttp find vbench`, the existing driver) on dense and hf (hf1 on 4 forwards) clips; stage 3 plan: seeds 2,3,4 for dense and
