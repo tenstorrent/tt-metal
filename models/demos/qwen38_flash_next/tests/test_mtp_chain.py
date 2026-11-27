@@ -133,6 +133,8 @@ def _model(k, position, log):
         _chain_depth_eager=None,
         # The head's block sum from its selected prefix slot into the live sum, before the chain saves and reads it.
         settle_mtp_block_sum=lambda: log.append(("settle",)),
+        write_chain_state=lambda positions, takes: log.append(("state", positions.clone(), takes.clone())),
+        rows=ROWS,
     )
 
 
@@ -352,8 +354,8 @@ def test_deferred_chain_assembles_the_same_drafts_as_the_host_chain(seed):
 class _Deferred:
     """mtp_chain_drafts' deferred runner, recording what it is asked to do."""
 
-    def __init__(self, log, outs):
-        self.log, self.outs = log, outs
+    def __init__(self, log, outs, device_positions=False):
+        self.log, self.outs, self.device_positions = log, outs, device_positions
 
     def start(self, chain, first, active):
         self.log.append(("start", first.clone()))
@@ -364,6 +366,32 @@ class _Deferred:
     def collect(self, depths):
         self.log.append(("collect", list(depths)))
         return [self.outs[d] for d in depths]
+
+
+def test_chain_drafts_with_device_positions_write_every_depth_once():
+    """With the depths' position packs built on device (DeviceChain.device_positions): one write of every depth's
+    positions and takes before depth 2 (write_chain_state), and no select write between depths (the chain trace
+    switches to the residual itself)."""
+    k, log = 3, []
+    position = torch.tensor([[10, 20, 30, 40], [50, 60, 70, 80]])
+    model = _model(k, position, log)
+    kept = torch.full((ROWS, COLS), 2)
+    active = torch.ones(ROWS, COLS, dtype=torch.bool)
+    active[1, 3] = False
+    limits = torch.full((ROWS, COLS), k)
+    limits[0, 0] = 2  # takes depth 2, not depth 3
+    outs = {2: torch.full((ROWS, COLS), 6), 3: torch.full((ROWS, COLS), 7)}
+    Qwen38FlashNextModel.mtp_chain_drafts(
+        model, torch.full((ROWS, COLS), 5), kept, active, limits, k, True, deferred=_Deferred(log, outs, True)
+    )
+    names = [e[0] for e in log]
+    assert names == ["select", "settle", "save", "state", "start", "enqueue", "enqueue", "collect", "restore"]
+    _, positions, takes = log[3]
+    want_takes = chain_activity(active, limits, k)
+    assert torch.equal(takes, want_takes)
+    for d in (2, 3):
+        assert torch.equal(positions[d - 2], torch.where(want_takes[d - 2], position + d - 2, position)), f"depth {d}"
+    assert bool(takes[0, 0, 0]) and not bool(takes[1, 0, 0]) and not takes[:, 1, 3].any()
 
 
 def test_chain_drafts_on_device_launch_every_depth_then_read_once():
@@ -389,8 +417,8 @@ def test_chain_drafts_on_device_launch_every_depth_then_read_once():
 
 
 def test_device_chain_writes_tokens_once_and_reads_once(monkeypatch):
-    """spec_trace.DeviceChain: depth 2's input tokens written once (feed_token_ids), then per depth the position inputs,
-    the replay and the copy of its drafts into its slot (no wait); one wait and the reads at the end."""
+    """spec_trace.DeviceChain: depth 2's input tokens written once (feed_token_ids), then per depth the replay and the
+    copy of its drafts into its slot (no host write, no wait); one wait and the reads at the end."""
     from models.demos.qwen38_flash_next.tt import spec_trace
 
     log = []
@@ -411,7 +439,6 @@ def test_device_chain_writes_tokens_once_and_reads_once(monkeypatch):
         mtp_depth_ids=["slot2", "slot3"],
         feed_token_ids=lambda tokens, ids, active: log.append(("feed", tokens.clone())),
         decode_width=lambda takes, positions: width_of[int(positions.max())],
-        decode_position_inputs=lambda takes, inputs, width, positions: log.append(("positions", width)),
         _greedy_ids_host=lambda slot: {"slot2": 1, "slot3": 2}[slot],
     )
     entries = {
@@ -425,18 +452,8 @@ def test_device_chain_writes_tokens_once_and_reads_once(monkeypatch):
     chain.enqueue(None, 3, None, torch.full((ROWS, COLS), 3))
     assert ("wait",) not in log, "no wait before the last depth"
     assert chain.collect([2, 3]) == [1, 2]
-    assert [e[0] for e in log] == [
-        "feed",
-        "positions",
-        "replay",
-        "ids replayed",
-        "copy",
-        "positions",
-        "replay",
-        "ids replayed",
-        "copy",
-        "wait",
-    ]
-    assert log[4][1:] == ("ids512", "slot2") and log[8][1:] == ("ids1024", "slot3")
-    assert log[2][1] == "trace512" and log[6][1] == "trace1024"
+    # No position write per depth: the trace builds the depth's pack from the chain state (one write per chain).
+    assert [e[0] for e in log] == ["feed", "replay", "ids replayed", "copy", "replay", "ids replayed", "copy", "wait"]
+    assert log[3][1:] == ("ids512", "slot2") and log[6][1:] == ("ids1024", "slot3")
+    assert log[1][1] == "trace512" and log[4][1] == "trace1024"
     assert chain.reads == 1

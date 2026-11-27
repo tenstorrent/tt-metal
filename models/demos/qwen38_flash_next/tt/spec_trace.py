@@ -271,7 +271,9 @@ class SlotVerifyTrace:
         )
         chain.write_select(torch.zeros(model.rows, model.cols, dtype=torch.long) + (self.k + 1) * model.cols)
         chain.save_block_sum()
-        outputs = model.mtp_chain_device(chain_inputs, chain, feedback=self.chain_on_device)
+        outputs = model.mtp_chain_device(
+            chain_inputs, chain, feedback=self.chain_on_device, device_positions=self.chain_on_device
+        )
         chain.restore_block_sum()
         if self.chain_on_device:  # DeviceChain's copy of a depth's drafts into its slot: its program
             ttnn.copy(outputs[2], model.mtp_depth_ids[0])
@@ -379,7 +381,10 @@ class SlotVerifyTrace:
                 entry["chain"] = ttnn.begin_trace_capture(model.mesh, cq_id=DECODE_CQ)
                 try:
                     entry["chain_outputs"] = model.mtp_chain_device(
-                        entry["chain_inputs"], self.chain, feedback=self.chain_on_device
+                        entry["chain_inputs"],
+                        self.chain,
+                        feedback=self.chain_on_device,
+                        device_positions=self.chain_on_device,
                     )
                 finally:
                     ttnn.end_trace_capture(model.mesh, entry["chain"], cq_id=DECODE_CQ)
@@ -461,10 +466,17 @@ class SlotVerifyTrace:
             self.model.release_mtp_settle()
         if self.chain_token_ids is not None:
             self.chain_token_ids.free()
-        if not self.model.verify_traces:  # the last user of the per-depth draft slots
+        if not self.model.verify_traces:  # the last user of the per-depth draft slots and the chain state
             for t in self.model.mtp_depth_ids:
                 ttnn.deallocate(t)
             self.model.mtp_depth_ids = []
+            for name in ("mtp_chain_state", "_chain_state_zero"):
+                if getattr(self.model, name, None) is not None:
+                    ttnn.deallocate(getattr(self.model, name))
+                    setattr(self.model, name, None)
+            if getattr(self.model, "_pack_ops", None) is not None:
+                self.model._pack_ops.free()
+                self.model._pack_ops = None
         if self.masks is not None:
             self.masks.free()
             self.masks = None
@@ -474,11 +486,14 @@ class SlotVerifyTrace:
 class DeviceChain:
     """The chained MTP drafts of a SlotVerifyTrace fed on device (model.spec_device_feedback; the runner of
     Qwen38FlashNextModel.mtp_chain_drafts(deferred=...)): the host writes depth 2's input tokens (the first drafts)
-    into the chain's shared token ids, then per depth only the position inputs and the replay, whose trace merges the
-    depth's drafts on device and copies them into the token ids for the next depth; a device copy keeps each depth's
-    drafts in its slot (model.mtp_depth_ids). One wait and one read of all depths at the end, instead of a wait, a read
+    into the chain's shared token ids and every depth's positions into the model's chain state (one write,
+    device_positions), then per depth only the replay, whose trace builds the depth's position pack from that state
+    (tt/decode_pack_device.py), merges the depth's drafts on device and copies them into the token ids for the next
+    depth; a device copy keeps each depth's drafts in its slot (model.mtp_depth_ids). One wait and one read of all depths at the end, instead of a wait, a read
     and a host merge per depth (tt/mtp.py run_chain_deferred assembles them). The chain's n-gram row stays the zero
     row its compile wrote (the head takes none), so no token row is written per depth. reads: chains read back."""
+
+    device_positions = True  # mtp_chain_drafts writes the chain state; the traces build each depth's pack from it
 
     def __init__(self, trace):
         self.trace = trace
@@ -498,7 +513,6 @@ class DeviceChain:
         if width not in trace.traces:
             trace.capture_all()
         entry = trace.traces[width]
-        model.decode_position_inputs(takes, inputs=entry["chain_inputs"], width=width, positions=positions)
         ttnn.execute_trace(model.mesh, entry["chain"], cq_id=DECODE_CQ, blocking=False)
         trace.chain_token_ids.replayed()  # the replay writes this depth's drafts into the token ids
         ttnn.copy(entry["chain_outputs"][2], model.mtp_depth_ids[depth - 2])

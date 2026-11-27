@@ -41,6 +41,13 @@ import ttnn
 from models.demos.blackhole.qwen36.tt.tp_common import tp_mapper
 from models.demos.qwen38_flash_next.sim import PACKER_L1_ACC
 from models.demos.qwen38_flash_next.tt.attention import full_head_tables
+from models.demos.qwen38_flash_next.tt.decode_pack_device import (
+    STATE_WIDTH,
+    PackLayout,
+    TtnnOps,
+    build_pack_device,
+    state_rows,
+)
 from models.demos.qwen38_flash_next.tt.decoder_layer import Qwen38FlashNextDecoderLayer
 from models.demos.qwen38_flash_next.tt.device_memory import dram_line, dram_per_chip
 from models.demos.qwen38_flash_next.tt.device_sampling import DeviceSampler
@@ -464,6 +471,12 @@ class Qwen38FlashNextModel:
         self.spec_device_feedback = run_config.spec_device_feedback and self.device_token_feedback
         self.mtp_depth_ids = []  # per chain depth 2.., the depth's drafts on device (ensure_mtp_depth_slots)
         self._mtp_settle_trace = None  # the MTP head's block-sum settle, captured (capture_mtp_settle)
+        # The chained drafts' per-depth position state on device (row d - 2: depth d's, tt/decode_pack_device.py; a chain
+        # trace builds its pack from row 0 and shifts the rows up), allocated with the depth slots; the pack builder.
+        self.mtp_chain_state = None
+        self._chain_state_zero = None
+        self._pack_ops = None
+        self._pack_layout = None
         # Sampled tokens drawn on device from the candidates (tt/device_sampling.py): needs the device token
         # feedback (it combines the draw with the merged greedy ids and feeds the result back). Its persistent inputs
         # are allocated here, before any decode trace, whatever the switches say (a test switches them on a built
@@ -669,15 +682,24 @@ class Qwen38FlashNextModel:
             self.mtp_chains[k] = MtpChain(self, k, self.mtp_chain_residual)
         return self.mtp_chains[k]
 
-    def mtp_chain_device(self, inputs, chain, feedback=False):
+    def mtp_chain_device(self, inputs, chain, feedback=False, device_positions=False):
         """Device ops only (a chain trace captures them): one depth of a draft chain on the MTP head alone, a decode
         pass of its inputs (decode_position_inputs / decode_token_inputs: the users that run the depth, at their
         position + depth - 2, the previous depth's drafts as tokens): the input residual picked by chain.select from
         [chain.rows; chain.residual] (an exact one-hot matmul), the head, its greedy candidates (idx, val); the head's
         decoder-layer output goes into chain.residual for the next depth. feedback (spec_device_feedback): the
         candidates are merged on device (_resolve_greedy_device) and copied into inputs.token_ids, which the next
-        depth embeds -> (idx, val, ids)."""
+        depth embeds -> (idx, val, ids). device_positions: the depth's position pack is built here from row 0 of
+        mtp_chain_state (write_chain_state, once per chain) instead of written by the host per depth; after the depth
+        the state's rows shift up one and the select switches to the chain residual (chain.select_residual), so the
+        next depth needs no host write either."""
         owned = []
+        if device_positions:
+            state = self.mtp_chain_state
+            row = ttnn.slice(state, (0, 0, 0, 0), (1, 1, 1, STATE_WIDTH))
+            build_pack_device(self.pack_ops(), row, self.pack_layout(), inputs.packed)
+            if row.buffer_address() != state.buffer_address():  # one depth: the whole-range slice is the state itself
+                ttnn.deallocate(row)
         try:
             step = self._decode_pass(inputs, owned)
             source = ttnn.concat([chain.rows, chain.residual], dim=2)
@@ -692,6 +714,9 @@ class Qwen38FlashNextModel:
         finally:
             for t in owned:
                 ttnn.deallocate(t)
+        if device_positions:
+            self._advance_chain_state()
+            ttnn.copy(chain.select_residual, chain.select)
         if not feedback:
             return idx, val
         ids = self._resolve_greedy_device(idx, val)
@@ -704,6 +729,72 @@ class Qwen38FlashNextModel:
         while len(self.mtp_depth_ids) < n:
             assert not self.traces_exist(), f"MTP depth slots for {n} depths after a trace was captured: prepare first"
             self.mtp_depth_ids.append(self._token_ids(torch.zeros(self.rows, self.cols, dtype=torch.long)))
+        depths = max(n, 1)
+        if self.mtp_chain_state is None or self.mtp_chain_state.shape[-2] < depths:
+            assert not self.traces_exist(), f"MTP chain state for {n} depths after a trace was captured: prepare first"
+            for t in (self.mtp_chain_state, self._chain_state_zero):
+                if t is not None:
+                    ttnn.deallocate(t)
+            self.mtp_chain_state = ttnn.to_device(
+                self._chain_state_host(torch.zeros(self.rows, self.cols, depths, STATE_WIDTH)),
+                self.mesh,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            self._chain_state_zero = ttnn.to_device(
+                self._chain_state_host(torch.zeros(self.rows, self.cols, 1, STATE_WIDTH)),
+                self.mesh,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+        self.pack_ops()  # the builder's constants, before any capture
+
+    def pack_layout(self):
+        if self._pack_layout is None:
+            self._pack_layout = PackLayout.of(self)
+        return self._pack_layout
+
+    def pack_ops(self):
+        """The device pack builder (tt/decode_pack_device.py TtnnOps) with its column constants made."""
+        if self._pack_ops is None:
+            self._pack_ops = TtnnOps(self.mesh)
+            self._pack_ops.prepare(self.pack_layout())
+        return self._pack_ops
+
+    def _chain_state_host(self, state):
+        """fp32 [rows, cols, depths, STATE_WIDTH] -> the host tensor of the chain state (chip (r, c): [1, 1, depths,
+        STATE_WIDTH] fp32 ROW_MAJOR)."""
+        return ttnn.from_torch(
+            state[:, :, None].contiguous(),
+            dtype=ttnn.float32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh, mesh_shape=(self.rows, self.cols), dims=(0, 1)),
+        )
+
+    def write_chain_state(self, positions, takes):
+        """A chain's per-depth positions and takes (int / bool [depths, rows, cols], depth 2 first) -> the device chain
+        state, one write on DECODE_CQ (queued behind the step's replays). Rows past the given depths are zero."""
+        layout = self.pack_layout()
+        depths = self.mtp_chain_state.shape[-2]
+        assert positions.shape[0] <= depths, f"{positions.shape[0]} chain depths, state for {depths}"
+        if takes.any():  # decode_fields' bound checks: ttnn.embedding does not check the RoPE rows
+            top = int(positions[takes].max())
+            assert top < self.args.max_seq_len, "a chain depth past max_seq_len"
+            assert top + layout.rope_offset < self._rope_table.shape[-2], f"chain position {top} outside the RoPE table"
+        state = torch.zeros(self.rows, self.cols, depths, STATE_WIDTH)
+        for d in range(positions.shape[0]):
+            state[:, :, d] = state_rows(positions[d], takes[d])
+        ttnn.copy_host_to_device_tensor(self._chain_state_host(state), self.mtp_chain_state, cq_id=DECODE_CQ)
+
+    def _advance_chain_state(self):
+        """Device: the chain state's rows up one (row 0: the next depth's), a zero row last."""
+        state = self.mtp_chain_state
+        depths = state.shape[-2]
+        if depths < 2:
+            return
+        rest = ttnn.slice(state, (0, 0, 1, 0), (1, 1, depths, STATE_WIDTH))
+        shifted = ttnn.concat([rest, self._chain_state_zero], dim=2)
+        ttnn.deallocate(rest)
+        ttnn.copy(shifted, state)
+        ttnn.deallocate(shifted)
 
     def mtp_chain_drafts(
         self, first, kept, active, limits, k, from_verify=True, depth_runner=None, depth=None, deferred=None
@@ -720,7 +811,12 @@ class Qwen38FlashNextModel:
         collect(depths)) instead of depth_runner's read per depth (mtp.run_chain_deferred). The head's running block
         sum is put back afterwards. -> int64 [rows, cols, depth]."""
         depth = k if depth is None else depth
-        from models.demos.qwen38_flash_next.tt.mtp import chain_source_rows, run_chain, run_chain_deferred
+        from models.demos.qwen38_flash_next.tt.mtp import (
+            chain_activity,
+            chain_source_rows,
+            run_chain,
+            run_chain_deferred,
+        )
 
         chain = self.mtp_chains[k]
         runner = depth_runner or self._chain_depth_eager
@@ -744,10 +840,16 @@ class Qwen38FlashNextModel:
                 return run_chain(first, active, limits, depth, depth_step)
 
             def enqueue(d, takes):
-                if d == 3 and from_verify:  # as depth_step: from depth 3 on, the previous depth's residual
+                # as depth_step: from depth 3 on, the previous depth's residual (with device positions the chain
+                # trace switches the select itself)
+                if d == 3 and from_verify and not getattr(deferred, "device_positions", False):
                     chain.write_select(chain_source_rows(kept, self.cols, k, from_verify=False))
                 deferred.enqueue(chain, d, takes, torch.where(takes, base + d - 2, base))
 
+            if getattr(deferred, "device_positions", False) and depth > 1:  # every depth's positions, one write
+                takes = chain_activity(active, limits, depth)  # as run_chain_deferred's
+                positions = torch.stack([torch.where(takes[d - 2], base + d - 2, base) for d in range(2, depth + 1)])
+                self.write_chain_state(positions, takes)
             deferred.start(chain, torch.as_tensor(first, dtype=torch.long), active)
             return run_chain_deferred(first, active, limits, depth, enqueue, deferred.collect)
         finally:

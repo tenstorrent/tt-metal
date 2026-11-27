@@ -252,24 +252,35 @@ class MtpChain:
         acc = model.mtp.layer.attention.indexer._acc
         self.saved_block_sum = ttnn.clone(acc)
         self._inputs = SlotDecodeInputs()  # the select: one fixed tensor, a chain trace reads it where it was captured
-        self.write_select(torch.zeros(model.rows, model.cols, dtype=torch.long) + (k + 1) * model.cols)
+        residual = chain_source_rows(torch.ones(model.rows, model.cols, dtype=torch.long), model.cols, k, False)
+        self.write_select(residual)
+        # The select of every depth after the first (the previous depth's residual: the same for every user, whatever
+        # it kept), constant: a chain trace with device positions copies it into select after each depth.
+        self._residual = SlotDecodeInputs()
+        self._residual.write(model.mesh, "select", self._select_host(residual))
 
     @property
     def select(self):
         return self._inputs.tensors["select"]
 
-    def write_select(self, source):
-        """source int [rows, cols] (chain_source_rows) -> the select tensor, one host-to-device write."""
+    @property
+    def select_residual(self):
+        return self._residual.tensors["select"]
+
+    def _select_host(self, source):
         from models.demos.qwen38_flash_next.tt.slots import chip_blocks
 
         model = self.model
-        host = ttnn.from_torch(
+        return ttnn.from_torch(
             chip_blocks(chain_select_host(torch.as_tensor(source), model.cols, self.k)),
             dtype=ttnn.bfloat16,
             layout=ttnn.TILE_LAYOUT,
             mesh_mapper=ttnn.ShardTensor2dMesh(model.mesh, mesh_shape=(model.rows, model.cols), dims=(0, 1)),
         )
-        self._inputs.write(model.mesh, "select", host)
+
+    def write_select(self, source):
+        """source int [rows, cols] (chain_source_rows) -> the select tensor, one host-to-device write."""
+        self._inputs.write(self.model.mesh, "select", self._select_host(source))
 
     def save_block_sum(self):
         ttnn.copy(self.model.mtp.layer.attention.indexer._acc, self.saved_block_sum)
@@ -281,3 +292,4 @@ class MtpChain:
         for t in (self.rows, self.saved_block_sum):
             ttnn.deallocate(t)
         self._inputs.free()
+        self._residual.free()
