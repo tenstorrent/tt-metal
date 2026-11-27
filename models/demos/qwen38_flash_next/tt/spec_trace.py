@@ -486,6 +486,7 @@ class SlotVerifyTrace:
             # nothing (the empty trace and the mask writes cost ~6 ms of host time per step, 2026-11-24 [M]).
             entry["rollback"] = any(bool(snap) for snap in entry["vpass"].snapshots)
             if self.accept_on_device and not entry["rollback"] and entry["vpass"].ids_device is not None:
+                model.accept_ops(self.k)  # its constants exist before the capture (uploads are writes)
                 entry["accept"] = ttnn.begin_trace_capture(model.mesh, cq_id=DECODE_CQ)
                 try:
                     entry["accept_temps"] = model.accept_verify_device(

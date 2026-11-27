@@ -851,7 +851,13 @@ class Qwen38FlashNextModel:
         """The AcceptLayout of a verify step of k drafts on this model (its GDN selection's conv taps / slots, the chain
         state's rows)."""
         sel = self.gdn_selection
-        rows = self.mtp_chain_state.shape[-2] if self.mtp_chain_state is not None else 1
+        # The chain state's rows: the widest captured k's depths (ensure_mtp_depth_slots allocates them only when a k
+        # >= 2 compiles; a k = 1 step compiled before that must not get another layout, whose constants and programs
+        # would then be made inside its accept capture: "Writes are not supported during trace capture", 2026-11-27).
+        widest = max((t.k for t in getattr(self, "verify_traces", ())), default=k)
+        rows = max(widest - 1, 1)
+        if self.mtp_chain_state is not None:
+            rows = max(rows, self.mtp_chain_state.shape[-2])
         return AcceptLayout(
             cols=self.cols, k=k, taps=sel.conv_taps, slots=sel.slots, sel_width=SEL_WIDTH, chain_rows=rows
         )
