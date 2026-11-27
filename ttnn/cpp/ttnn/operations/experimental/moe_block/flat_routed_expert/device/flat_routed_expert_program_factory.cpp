@@ -257,6 +257,9 @@ FlatProgramHandles add_flat_routed_expert_program(
     // (MEASUREMENT ONLY, FLAT_X_MCAST=1: the primaries multicast x over their rectangles, no snake)
     const uint32_t x_mcast_bits = std::getenv("FLAT_X_MCAST") ? uint32_t(std::atoi(std::getenv("FLAT_X_MCAST"))) : 0u;
     const bool x_mcast = (x_mcast_bits & 1) != 0;
+    // (MEASUREMENT ONLY, FLAT_X_HMCAST=1 with FLAT_X_MCAST=1: the helpers multicast x into both rectangles themselves)
+    const bool x_hmcast = x_mcast && std::getenv("FLAT_X_HMCAST") != nullptr && std::getenv("FLAT_X_HMCAST")[0] != '0';
+    TT_FATAL(!x_hmcast || (NR == 2 && ngu <= 64), "FLAT_X_HMCAST: two rectangles, 64 gate/up cores at most");
     std::vector<uint32_t> rect_index(ngu, 0);
     std::vector<uint32_t> x_head(NR * KS, 0);  // each rectangle's snake heads (a K part each; gate/up index)
     // MEASUREMENT ONLY (never commit), FLAT_X_NOC1=1: the snakes forward on NOC1 (north / west first): mirrored - from the
@@ -319,6 +322,19 @@ FlatProgramHandles add_flat_routed_expert_program(
             const auto q = phys(c);
             log_info(tt::LogOp, "PLAN {} {} {} {} {}", c.x, c.y, q.x, q.y, what);
         };
+        log_info(
+            tt::LogOp,
+            "PLANSIZE x_ring_blocks {} (of MT {} rows; x blocks of XR {} rows: {} B) gate/up weight ring {} blocks of "
+            "{} B, k "
+            "blocks {}, x_slots(x path) {}",
+            p.x_ring_blocks,
+            MT,
+            XR,
+            x_bytes,
+            p.gate_up_weight_ring_blocks,
+            p.weight_block_tiles * w_tile,
+            p.gate_up_k_blocks,
+            p.x_ring_blocks * MT / XR);
         for (uint32_t b = 0; b < p.bank_anchor_cores.size(); ++b) {
             line(p.bank_anchor_cores[b], fmt::format("anchor bank {}", b));
         }
@@ -455,6 +471,7 @@ FlatProgramHandles add_flat_routed_expert_program(
     options["gate_up_w_brisc"] =
         gu_swap || (std::getenv("FLAT_GU_W_NOC1") != nullptr && std::getenv("FLAT_GU_W_NOC1")[0] == '1');
     options["x_mcast"] = x_mcast_bits;
+    options["zz_x_hmcast"] = x_hmcast ? uint32_t(std::atoi(std::getenv("FLAT_X_HMCAST"))) : 0u;
     options["gate_up_w_cap"] = std::getenv("FLAT_W_CAP") ? uint32_t(std::atoi(std::getenv("FLAT_W_CAP"))) : 0u;
     // Until a gate/up core has its first sub-block's x, it grants its weight reads 8 landing slots, not the ring's two
     // loads: the 64 cores' ring fill (2 experts' gate/up weights at once) slows the x snake's start, and the snake's
@@ -706,7 +723,10 @@ FlatProgramHandles add_flat_routed_expert_program(
         k_x_injectors.reserve(NR);
         // (MEASUREMENT ONLY, FLAT_X_NOC1=2: the primaries east of their rectangles inject on their BRISC, NOC1 - one
         // hop west into the snake head)
-        const bool inj_noc1 = std::getenv("FLAT_X_NOC1") != nullptr && std::getenv("FLAT_X_NOC1")[0] == '2';
+        // (MEASUREMENT ONLY, FLAT_X_MCAST_NOC1=1: the primaries multicast from their (idle) BRISC on NOC1, in place)
+        const bool inj_noc1 =
+            (std::getenv("FLAT_X_NOC1") != nullptr && std::getenv("FLAT_X_NOC1")[0] == '2') ||
+            (std::getenv("FLAT_X_MCAST_NOC1") != nullptr && std::getenv("FLAT_X_MCAST_NOC1")[0] == '1');
         for (uint32_t q = 0; q < NR; ++q) {
             k_x_injectors.push_back(
                 dm("x_injector_writer.cpp",
@@ -776,6 +796,16 @@ FlatProgramHandles add_flat_routed_expert_program(
                     .cat(dyn);
                 hl.lit(NR).lit(k);             // (x_injector_helper_writer.cpp: every NR-th super-block from k)
                 hl.lit(pk(p.relay_cores[1]));  // (the second primary)
+                if (x_hmcast) {  // (MEASUREMENT FLAT_X_HMCAST: this helper multicasts into both rectangles)
+                    hl.a(FlatAddr::Arena, p.x_ring_offset);
+                    for (uint32_t r = 0; r < NR; ++r) {
+                        const auto [qx0, qx1, qy0, qy1] = p.gate_up_rectangles[r];
+                        const auto d0 = phys(CoreCoord(qx0, qy0)), d1 = phys(CoreCoord(qx1, qy1));
+                        hl.lit(
+                            (uint32_t(d0.x) << 24) | (uint32_t(d0.y) << 16) | (uint32_t(d1.x) << 8) | uint32_t(d1.y));
+                    }
+                    hl.a(FlatAddr::Arena, p.relay_landing_offset).lit(ngu).lit(k == 0 ? XARR : 13u);
+                }
                 add_rt(k_x_helpers[k], rl, hl);
             }
         }
@@ -860,12 +890,22 @@ FlatProgramHandles add_flat_routed_expert_program(
                 add_rt(kr, gc, a);
                 // x ring, predecessor (+ its free word's sem), successor, relay + this core's word there
                 Args f;
-                f.a(FlatAddr::Arena, p.x_ring_offset)
-                    .lit(xlink[ci].pred)
-                    .lit(SFREE)
-                    .lit(xlink[ci].succ0)
-                    .lit(pk(p.relay_cores[p.rectangle_of(gc)]))
-                    .a(FlatAddr::Words, x_mcast ? 4 * rect_index[ci] : 4 * part_of(ci));  // (a snake's head: its word)
+                if (x_hmcast) {  // (FLAT_X_HMCAST: freed blocks to both helpers - RT 4 helper 0, RT 1 helper 1)
+                    f.a(FlatAddr::Arena, p.x_ring_offset)
+                        .lit(pk(p.relay_cores[NR + 1]))
+                        .lit(SFREE)
+                        .lit(0)
+                        .lit(pk(p.relay_cores[NR]))
+                        .a(FlatAddr::Arena, p.relay_landing_offset + 4 * ci);
+                } else {
+                    f.a(FlatAddr::Arena, p.x_ring_offset)
+                        .lit(xlink[ci].pred)
+                        .lit(SFREE)
+                        .lit(xlink[ci].succ0)
+                        .lit(pk(p.relay_cores[p.rectangle_of(gc)]))
+                        .a(FlatAddr::Words,
+                           x_mcast ? 4 * rect_index[ci] : 4 * part_of(ci));  // (a snake head: its word)
+                }
                 f.cat(gw);
                 if (std::getenv("FLAT_BANK_PACE") != nullptr) {  // (MEASUREMENT: the bank pacing args, RT 11..)
                     f.a(FlatAddr::Arena, p.arena_tiles * 2048 - 2048).lit(j).lit(p.gate_up_cores_per_weight_slot);

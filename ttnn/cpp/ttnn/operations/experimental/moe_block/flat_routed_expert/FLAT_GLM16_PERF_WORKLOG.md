@@ -980,3 +980,32 @@ M 240 swap + NOC0 chains (NOC0 order), probes: down h wait 379 us (swap alone 34
 / 512 max (the down h buffers free late), x wait 157 median. The h path is now the slow one: NOC0 carries every weight
 response (gate/up and down) and the h gather and chains queue behind them. With x on NOC1 h has to be on NOC1 or it
 loses more than the snake gains. Not kept.
+
+## x by multicast, again (no dynamic NoC, no L1 growth)
+
+The x ring is already deep: 28 blocks of MT 4 rows = 56 blocks of 2 row tiles (17408 B each, ~975 KB), ~2.3 passes;
+the gate/up weight ring 48 blocks of 9216 B (FLAT_DUMP_PLAN also logs PLANSIZE).
+
+| GLM 4x4 uniform, us | M 240 | M 320 |
+|---|---|---|
+| today (unicast snakes) | 962 | 1054 |
+| FLAT_X_MCAST=1 (primary multicasts each block to its rectangle, NOC0) | 1533.9 | 1959.1 |
+| =3 (linked within a super-block) | 1226.7 | 1584.3 |
+| =7 (linked + posted, arrivals multicast behind the data) | 1207.4 | 1558.0 |
+| =7 from the primary's BRISC on NOC1 (FLAT_X_MCAST_NOC1; corners swapped for NOC1) | | 2962.2 |
+| helpers multicast into both rectangles, no primaries (FLAT_X_HMCAST=1, acked, 4 batches in flight) | | 4350.2 |
+| same, posted (FLAT_X_HMCAST=2) | | 4194.2 |
+
+- Primary multicast on NOC0 (=7, M 320): the primary issues for 637 us of its 1513 (~63 GB/s into 40 cores), the
+  gate/up cores wait 622 us for x. With the gate/up weight reads skipped (ISO 1) or almost everything else skipped (ISO
+  451) it is the same (issue ~537 us, x wait ~550): not contention - one injector at ~63-73 GB/s (the snake head's
+  injection is no faster), and a slot is free only once the slowest of 40 frees it: the rectangle in lockstep.
+- On NOC1 the injection is 3x slower (issue 1795 us): NOC1 multicasts cross the helpers' DRAM read responses and the h
+  traffic.
+- Helper multicast (each helper its own super-blocks into both rectangles; the gate/up cores report freed blocks to
+  both helpers, arrivals per helper on semaphores 9 / 13, the contiguous prefix taken): two sources into one
+  rectangle collapse the multicast rate (~8 GB/s a helper; one helper waits 2106 us on slots, the other 206).
+- The FLAT_X_MCAST_NOC1 first run hung (NOC0 corner order on NOC1): fixed by swapping the corners.
+
+Multicast does not beat the snake here: one source per rectangle caps at the same injection rate as the snake's head
+and couples all 40 cores; more sources per rectangle collide. Not kept.

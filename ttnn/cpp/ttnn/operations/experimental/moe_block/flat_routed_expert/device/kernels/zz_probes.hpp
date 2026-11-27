@@ -70,6 +70,9 @@ inline constexpr uint32_t x_read_skip = get_named_compile_time_arg_val("zz_x_rea
 inline constexpr uint32_t dn_row_mop = get_named_compile_time_arg_val("zz_dn_row_mop");  // (host FLAT_DN_ROWMOP=1)
 inline constexpr uint32_t y_noc0 = get_named_compile_time_arg_val("zz_y_noc0");
 // (host FLAT_H_NOC0=1: the down NCRISC - NOC0, dedicated - forwards the h chain, not the BRISC)
+// (host FLAT_X_HMCAST=1 with FLAT_X_MCAST=1: the helpers multicast x straight into both rectangles' x rings, no
+// primaries; the gate/up cores' arrivals: helper 0's on x_arrived_sem, helper 1's on semaphore 13)
+inline constexpr uint32_t x_hmcast = get_named_compile_time_arg_val("zz_x_hmcast");
 inline constexpr uint32_t h_noc0 = get_named_compile_time_arg_val("zz_h_noc0");
 inline constexpr uint32_t y_stagger = get_named_compile_time_arg_val("zz_y_stagger");      // (host FLAT_Y_STAGGER=1)
 inline constexpr uint32_t y_cmd_buf = get_named_compile_time_arg_val("zz_y_cmd_buf");      // (host FLAT_Y_CMDBUF=1)

@@ -65,6 +65,114 @@ void kernel_main() {
     [[maybe_unused]] const uint32_t zz_start = ZZ_NOW();
     // (preload emulation: this helper's super-blocks of the preloaded x sub-blocks are skipped; rb counts the rest)
     const uint32_t p0 = zz::pre_x * nsb, b0 = p0 > x2k ? (p0 - x2k + x2s - 1) / x2s : 0;
+    if constexpr (zz::x_hmcast != 0) {
+        // (MEASUREMENT: multicast this helper's super-blocks into both rectangles' x rings. Args at 8 + the schedule
+        // args: the x ring (gate/up L1), rectangle 0's / 1's NOC0 corners (8 bits each: x0 y0 x1 y1), the freed words
+        // here (word i: gate/up core i's freed blocks), the gate/up cores, the arrival semaphore id there)
+        constexpr uint32_t kblk = flat_options::x_block_k_tiles, per_sb = sbt / kblk;
+        constexpr uint32_t x_slots = flat_options::x_ring_blocks, blk_bytes = mt * kblk * tb, piece = kblk * tb;
+        constexpr uint32_t a0 = 8 + kScheduleArgs;
+        const uint32_t ring = moe_block_args::arg(a0);
+        uint32_t rc[2][4];
+        uint32_t ndst[2];
+        for (uint32_t r = 0; r < 2; ++r) {
+            const uint32_t c = moe_block_args::arg(a0 + 1 + r);
+            rc[r][0] = c >> 24;
+            rc[r][1] = (c >> 16) & 0xFF;
+            rc[r][2] = (c >> 8) & 0xFF;
+            rc[r][3] = c & 0xFF;
+            ndst[r] = (rc[r][2] - rc[r][0] + 1) * (rc[r][3] - rc[r][1] + 1);
+        }
+        volatile tt_l1_ptr uint32_t* freed =
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(moe_block_args::arg(a0 + 3));
+        const uint32_t ngu = moe_block_args::arg(a0 + 4), arr_sem = moe_block_args::arg(a0 + 5);
+        for (uint32_t i = 0; i < ngu; ++i) {
+            freed[i] = 0;
+        }
+        volatile tt_l1_ptr uint32_t* xarr_word = freed + 64;  // (16-byte aligned, as the semaphore it lands in)
+        uint32_t xarr_val = 0;
+        auto freed_min = [&]() {
+            invalidate_l1_cache();
+            uint32_t m = freed[0];
+            for (uint32_t i = 1; i < ngu; ++i) {
+                m = freed[i] < m ? freed[i] : m;
+            }
+            return m;
+        };
+        auto mc = [&](uint32_t r, uint32_t src, uint32_t dst_l1, uint32_t len) {
+            while (!noc_cmd_buf_ready(noc_index, write_cmd_buf)) {
+            }
+            ncrisc_noc_fast_write_any_len<noc_mode>(
+                noc_index,
+                write_cmd_buf,
+                src,
+                get_noc_multicast_addr(rc[r][0], rc[r][1], rc[r][2], rc[r][3], dst_l1),
+                len,
+                NOC_MULTICAST_WRITE_VC,
+                true,
+                false,
+                ndst[r],
+                true,
+                zz::x_hmcast == 2);  // (2: posted)
+        };
+        // batches in flight: each retires (its arrivals multicast) once its writes are acknowledged, in order
+        constexpr uint32_t kDepth = 4;
+        uint32_t ack_target[kDepth] = {0};
+        uint32_t iss = 0, done = 0;
+        auto retire = [&](uint32_t keep) {
+            auto acked = [&](uint32_t i) {
+                return int32_t(NOC_STATUS_READ_REG(noc_index, NIU_MST_WR_ACK_RECEIVED) - ack_target[i % kDepth]) >= 0;
+            };
+            while (done < iss && (iss - done > keep || acked(done))) {
+                while (!acked(done)) {
+                }
+                xarr_val += per_sb * flat_options::x_chain_pieces;
+                *xarr_word = xarr_val;
+                for (uint32_t r = 0; r < 2; ++r) {
+                    mc(r, reinterpret_cast<uint32_t>(xarr_word), get_semaphore(arr_sem), 4);
+                }
+                ++done;
+            }
+        };
+        for (uint32_t b = b0; b < num_sb; ++b) {
+            const uint32_t g = x2k + (place + b * round_) * x2s;  // the super-block's place in the x stream
+            ZZ_WAIT(zz_tiles, while (!cb_pages_available_at_front(sb_cb, sb_tiles)) { retire(kDepth); });
+            ZZ_WAIT(zz_credit, while (g * per_sb + per_sb > freed_min() + x_slots) { retire(kDepth); });
+            retire(kDepth - 1);
+            const uint32_t lr = sub_block_row_tiles(schedule, g / nsb);
+            const uint32_t src = get_read_ptr(sb_cb);
+            for (uint32_t r = 0; r < 2; ++r) {
+                for (uint32_t k = 0; k < per_sb; ++k) {
+                    const uint32_t dst = ring + ((g * per_sb + k) % x_slots) * blk_bytes;
+                    for (uint32_t m = 0; m < lr; ++m) {
+                        mc(r, src + (m * sbt + k * kblk) * tb, dst + m * piece, piece);
+                    }
+                }
+            }
+            if constexpr (zz::x_hmcast == 2) {  // (posted: the arrivals right behind the data, same VC and paths)
+                xarr_val += per_sb * flat_options::x_chain_pieces;
+                *xarr_word = xarr_val;
+                for (uint32_t r = 0; r < 2; ++r) {
+                    mc(r, reinterpret_cast<uint32_t>(xarr_word), get_semaphore(arr_sem), 4);
+                }
+                ZZ_WAIT(zz_wbar, noc_async_posted_writes_flushed());  // (the word and the super-block read out)
+                cb_pop_front(sb_cb, sb_tiles);
+                continue;
+            }
+            ack_target[iss % kDepth] = noc_nonposted_writes_acked[noc_index];
+            ++iss;
+            ZZ_WAIT(zz_wbar, noc_async_writes_flushed());  // (the super-block read out of L1)
+            cb_pop_front(sb_cb, sb_tiles);
+        }
+        retire(0);
+        ZZ_EMIT("ZZ-XH-TILEWAIT", zz_tiles);
+        ZZ_EMIT("ZZ-XH-CREDIT", zz_credit);
+        ZZ_EMIT("ZZ-XH-WBAR", zz_wbar);
+        ZZ_EMIT("ZZ-XH-SPAN", ZZ_NOW() - zz_start);
+        noc_async_write_barrier();
+        noc_async_full_barrier();
+        return;
+    }
     for (uint32_t b = b0; b < num_sb; ++b) {
         const uint32_t rb = b - b0;
         ZZ_WAIT(zz_tiles, cb_wait_front(sb_cb, sb_tiles));

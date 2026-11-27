@@ -33,6 +33,9 @@ constexpr uint32_t kXnh = 2;  // the helper relays feeding a primary
 
 void kernel_main() {
     moe_block_args::load();  // (this core's args from the DRAM table, or the runtime args: moe_block_args.hpp)
+    if constexpr (zz::x_hmcast != 0) {  // (MEASUREMENT: the helpers multicast x themselves; the primaries idle)
+        return;
+    }
     constexpr uint32_t mt = flat_options::x_row_tiles;
     constexpr uint32_t tb = flat_options::x_tile_bytes;
     constexpr uint32_t x_slots = flat_options::x_ring_blocks;
@@ -57,8 +60,11 @@ void kernel_main() {
                                    ? get_named_compile_time_arg_val("x_mcast_vc")
                                    : NOC_MULTICAST_WRITE_VC;
     constexpr uint32_t kWords = 64;
-    const uint32_t msx = hxy >> 24, msy = (hxy >> 16) & 0xFF, mex = (hxy >> 8) & 0xFF, mey = hxy & 0xFF;
-    const uint32_t ndst = mcast ? (mex - msx + 1) * (mey - msy + 1) : 1;
+    // (on NOC1 a multicast's start is the NOC1 frame's first corner: the NOC0 rectangle's end - the corners swapped)
+    const uint32_t c0x = hxy >> 24, c0y = (hxy >> 16) & 0xFF, c1x = (hxy >> 8) & 0xFF, c1y = hxy & 0xFF;
+    const uint32_t msx = noc_index == 1 ? c1x : c0x, msy = noc_index == 1 ? c1y : c0y;
+    const uint32_t mex = noc_index == 1 ? c0x : c1x, mey = noc_index == 1 ? c0y : c1y;
+    const uint32_t ndst = mcast ? (c1x - c0x + 1) * (c1y - c0y + 1) : 1;
     const uint64_t head_xarr = mcast ? get_noc_multicast_addr(msx, msy, mex, mey, get_semaphore(xarr_sem))
                                      : get_noc_addr(hxy >> 16, hxy & 0xFFFF, get_semaphore(xarr_sem));
     volatile tt_l1_ptr uint32_t* freed = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(moe_block_args::arg(2));

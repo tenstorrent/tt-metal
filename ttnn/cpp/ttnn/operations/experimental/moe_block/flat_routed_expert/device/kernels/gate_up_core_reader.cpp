@@ -329,7 +329,12 @@ void kernel_main() {
             }
             ++pushed;
         }
-        const uint32_t arrived_p = *xarr_sem;     // pieces
+        uint32_t arrived_p = *xarr_sem;     // pieces
+        if constexpr (zz::x_hmcast != 0) {  // (helper 0's super-blocks 0, 2, .. here, helper 1's 1, 3, .. on sem 13)
+            constexpr uint32_t sbp = flat_options::super_block_tiles / flat_options::x_block_k_tiles * xp;
+            const uint32_t sa = arrived_p / sbp, sb1 = *sem(13) / sbp;
+            arrived_p = (2 * sa < 2 * sb1 + 1 ? 2 * sa : 2 * sb1 + 1) * sbp;
+        }
         // whole blocks (+ the preloaded ones, emulation)
         const uint32_t arrived =
             arrived_p / xp + zz::pre_x * (flat_options::super_blocks_per_sub_block * flat_options::super_block_tiles /

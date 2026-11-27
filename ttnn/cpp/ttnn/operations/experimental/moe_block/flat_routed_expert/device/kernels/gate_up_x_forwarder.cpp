@@ -190,7 +190,12 @@ void kernel_main() {
         const uint32_t cons = *xcons;
         const uint32_t freed = !x_fwd_brisc && sxy && fwd / xp < cons ? fwd / xp : cons;
         if (freed > rep) {
-            noc_semaphore_inc(pxy ? pred_free : relay_word, freed - rep);
+            if constexpr (zz::x_hmcast != 0) {  // (both helpers: RT 4 helper 0, RT 1 helper 1, the same word)
+                noc_semaphore_inc(relay_word, freed - rep);
+                noc_semaphore_inc(get_noc_addr(pxy >> 16, pxy & 0xFFFF, moe_block_args::arg(5)), freed - rep);
+            } else {
+                noc_semaphore_inc(pxy ? pred_free : relay_word, freed - rep);
+            }
             rep = freed;
         }
         const uint32_t end = *xend;
