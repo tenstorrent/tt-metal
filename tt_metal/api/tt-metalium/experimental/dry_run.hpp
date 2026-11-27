@@ -83,12 +83,12 @@ void set_pass(bool in_dry_pass);
 bool in_pass();
 
 /**
- * Devices without chip access (prototype). A device opened inside a dry pass builds all its host state (allocator,
- * dispatch core layout, build environment, kernels to compile) but does not reset, load or launch anything on the
- * chip, and closing it sends nothing either. Its Metal context holds that as ChipAccess::None. Work for such a device
- * is never sent, fixtures included, as in a dry run, and any chip read or write that is still attempted throws in
- * the cluster, which counts them: blocked_chip_accesses() is the count of the default context's cluster.
- * The first open outside the pass re-initializes the context for real.
+ * Devices without chip access (prototype). Such a device builds all its host state (allocator, dispatch core layout,
+ * build environment, kernels to compile) but does not reset, load or launch anything on the chip, and closing it
+ * sends nothing either. Its Metal context holds that as ChipAccess::None; the full contract is in
+ * tt_metal/impl/context/chip_access.hpp. Work for such a device is never sent, fixtures included, as in a dry run,
+ * and any chip read or write that is still attempted throws in the cluster, which counts them:
+ * blocked_chip_accesses() is the count of the default context's cluster.
  *
  * request_chip_access(false) asks for such devices from the next initialization of the default Metal context on,
  * request_chip_access(true) for normal ones again. It is a request: a context that is initialized keeps what it has,
