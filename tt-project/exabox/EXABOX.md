@@ -120,7 +120,7 @@ not. All 16 nodes are Blackhole galaxies (32 chips). "CI health" is the cluster'
 | bh-glx-120-a06u08 | idle | 32/32; tests and triage PASS | 239 G | 2 passes, 58 hangs | candidate 4 |
 | bh-glx-120-a09u02 | idle | 32/32; tests PASS; triage WARN (PCIe bridge AER) | 103 G | tray 4 lost | candidate 5 |
 | bh-glx-120-a09u08 | idle | 32/32; tests PASS; triage WARN | 8.6 G | about 6 G free memory | no: too little free host memory |
-| bh-glx-120-a08u02 | drained by the cluster (`prolog:hc:239740:smi_snapshot`, when our build job 239740 started, 22:19 PST) | failed at 07:02 PST (no device answer on one PCIe id) | - | tray 4 powered off since 05:22 PST 11-26 (DIIM-909) | **keep off** |
+| bh-glx-120-a08u02 | drained by the cluster when our build job 239740 was about to start, 22:19 PST (`Reason=prolog:hc:239740:smi_snapshot`): the health check every job's prolog runs could not read all chips, because tray 4 (8 of the 32 chips) has had no power since 05:22 PST 11-26 (data centre ticket DIIM-909) | failed at 07:02 PST (no device answer on one PCIe id) | - | tray 4 powered off since 05:22 PST 11-26 (DIIM-909) | **keep off** |
 | bh-glx-120-b02u02 | drained (`dev_count_check`) | - | - | tray power fault (DIIM-913) | **keep off** |
 | bh-glx-120-b02u08 | down | - | - | tray power fault (DIIM-963) | **keep off** |
 | bh-glx-120-b03u02 | drained (`dev_count_check`) | - | - | tray power fault (DIIM-912) | **keep off** |
@@ -135,10 +135,24 @@ the run folder's `node-<node>.txt` and `/data/smarton/fasth3/nodes/<node>.txt` h
 A drained node is never resumed by us; a keep-off node leaves `FH_KEEP_OFF` only when the data centre has
 repaired it and the cluster's own health check passes again.
 
-Fallback, only if no `bh_wan_machines` node can load H3 (never `bh_sc36_2` or its sub-partitions): idle
-Blackhole galaxies seen at 22:47 PST in `bh_sc36_6` (bh-glx-110-a01u14, a06u08), `bh_110a_sc16`
-(bh-glx-110-a09u08, a09u20) and `bh_110a_quad9` (bh-glx-110-a10u02, a10u08, a10u14), each with 150 G or more
-free. `remote/fh-submit.sh` takes `--part`; `submit.sh` does not pass it yet, on purpose.
+### Fallback nodes in other partitions (read 23:07 PST 2026-11-26)
+
+Since the coordinator's steer of 23:04 PST 11-26 the wrapper does not wait on `bh_wan_machines` alone: `--node auto`
+(the default) tries the five candidates above first, then the fallback nodes below in this order, and takes the
+first that passes every check (2 h idle, plain idle state, health record, memory). So a `bh_wan_machines` node
+wins whenever one qualifies. The list is `FH_FALLBACK` in `remote/fh-lib.sh` ("node:partition"); `bh_sc36_2` and
+its sub-partitions are refused in `remote/fh-submit.sh`.
+
+| Node | Partition | Slurm | Health record | Free memory | Last use by others | Use |
+|---|---|---|---|---|---|---|
+| bh-glx-110-a10u02, a10u08, a10u14, a10u20 | `bh_110a_quad9` | idle | last cluster health check 11-07/11-08: 32/32, PASS | 253-295 G (a10u20 not read) | a 6 h job on all four, ended 21:11 PST 11-26 | fallback 1-4, from 23:11 PST |
+| bh-glx-110-a09u08 | `bh_110a_sc16` | idle | CI health 22:30 PST 11-26: 32/32, PASS | 231 G | CI health job, ended 22:30 PST | fallback 5, from 00:30 PST |
+| bh-glx-110-a09u20 | `bh_110a_sc16` | idle | CI health 22:30 PST 11-26: 32/32, PASS | 157 G | a user's job to 22:17 PST, CI health to 22:30 PST | fallback 6, from 00:30 PST |
+| bh-glx-110-a06u08 | `bh_sc36_6` | idle | none (no health log of it) | 229 G | a user's job, ended 17:58 PST 11-26 | fallback 7; the only node usable at 23:08 PST: our build job 239880 started on it at 23:10 PST and the prolog health check passed. As found: 64 cores, 32 chips at 1350 MHz, firmware 19.16.0.0 |
+| bh-glx-110-a01u14 | `bh_sc36_6` | idle | none | 210 G | another user's bring-up jobs every few hours (last 22:33 PST) | no |
+
+A fallback node without a fresh health record is checked by the job itself in its first seconds (32 chips,
+memory: exit 30 or 32, the node is then skipped for 12 h) and by the cluster's prolog check.
 
 ## Exabox against blx04 (dense, 10Eros-Max, 1344x768, 9 steps = 8 forwards, seed 0, LoFi)
 

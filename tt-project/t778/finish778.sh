@@ -58,10 +58,11 @@ for j in $(ls $D/job-*.rc 2>/dev/null | sed 's/.*job-//; s/\.rc//'); do grep -q 
 QN=$(grep -c . <<<"$Q"); [ "$QN" = 0 ] && QTXT="squeue shows no FastH3 job" || QTXT="squeue shows $QN job(s) of other FastH3 tasks, none of this run"
 NODES=$(timeout 60 $X/submit.sh nodes 2>&1 | grep -E '^bh-glx|usable|our jobs' | cut -c1-200)
 locked 90 $X/submit.sh jobs > /dev/null 2>&1; grep -q "| $JOB |" $X/JOBS.md || fail "JOBS.md has no row for job $JOB (exabox lock busy or alias down)"
+PART=$(awk -F'|' -v j="$JOB" '{gsub(/ /, "", $2)} $2 == j {gsub(/ /, "", $4); print $4; exit}' $X/JOBS.md); PART=${PART:-partition not read}
 timeout 100 $X/submit.sh fetch $RUN > /dev/null 2>&1 && CLIP="clip and logs: $D" || CLIP="logs: $D (the clip stays on exabox: $F/runs/$RUN/mp4)"
 
-ROW="| 6 s (158 frames) | 1042 and 1049 ms/step; gen wall 9.66 and 9.70 s; clip md5 $BMD5 | $MS1 and $MS2 ms/step ($PCT% against blx04); gen wall $W1 and $W2 s; clip md5 $MD5; node $NODE, Slurm job $JOB, $WHEN; chip clocks as found: $CLK |"
-HAND="**State at hand-over ($(pst)).** $NODE ran the 6 s dense 10Eros-Max clip (Slurm job $JOB, run \`$RUN\`, device job $NJOBS of the run; host memory $MEM; chip clocks as found: $CLK). The other candidates have not run H3 for us yet. \`submit.sh nodes\` said:"
+ROW="| 6 s (158 frames) | 1042 and 1049 ms/step; gen wall 9.66 and 9.70 s; clip md5 $BMD5 | $MS1 and $MS2 ms/step ($PCT% against blx04); gen wall $W1 and $W2 s; clip md5 $MD5; node $NODE ($PART), Slurm job $JOB, $WHEN; chip clocks as found: $CLK |"
+HAND="**State at hand-over ($(pst)).** $NODE ($PART) ran the 6 s dense 10Eros-Max clip (Slurm job $JOB, run \`$RUN\`, device job $NJOBS of the run; host memory $MEM; chip clocks as found: $CLK). The other candidates have not run H3 for us yet. \`submit.sh nodes\` said:"
 python3 - "$X/EXABOX.md" "$ROW" "$HAND" "$NODES" <<'EOF'
 import sys
 p, row, hand, nodes = sys.argv[1:5]; out = []; skip = False
@@ -94,16 +95,16 @@ $TTP obligation progress o93 "exabox is usable for H3: 6 s dense 10Eros-Max clip
 
 python3 - "$RES" <<EOF
 import json, sys
-node, job, run = "$NODE", "$JOB", "$RUN"
+node, job, run, part = "$NODE", "$JOB", "$RUN", "$PART"
 rows = "$MS1 and $MS2 ms/step, whole clip $W1 and $W2 s"
 msg = f"""Exabox can run H3 speed measurements now, through tt-project/exabox/submit.sh.
 
-First clip: 10Eros-Max, 6 s (158 frames), 1344x768, 9 steps (8 forwards), seed 0, dense, LoFi, on {node} (Slurm job {job}, ended $WHEN):
+First clip: 10Eros-Max, 6 s (158 frames), 1344x768, 9 steps (8 forwards), seed 0, dense, LoFi, on {node} (partition {part}, Slurm job {job}, ended $WHEN):
 - exabox: {rows} ($PCT% per step against blx04); chip clocks as found: $CLK
 - blx04 (broker job 688): 1042 and 1049 ms/step, whole clip 9.66 and 9.70 s
 - clip md5 $MD5: $SAME
 
-Nodes (partition bh_wan_machines): {node} ran the clip. The other candidates (of a07u08, a06u02, a07u02, a06u08, a09u02) passed the cluster's health check with 32/32 chips but have not run H3 for us yet. Kept off: a08u02, b02u02, b02u08, b03u02 (tray power faults, the data centre repairs them) and a09u08 (too little free host memory). The rest of the partition is drained, down or in use by others.
+Nodes: {node} ran the clip; no other node has run H3 for us yet. The wrapper tries your five bh_wan_machines candidates first (bh-glx-120-a07u08, -a06u02, -a07u02, -a06u08, -a09u02: health check passed, 32/32 chips), then fallback nodes in bh_110a_quad9, bh_110a_sc16 and bh_sc36_6 (never bh_sc36_2), and takes the first that has been idle 2 h. Kept off, all in bh_wan_machines: bh-glx-120-a08u02, -b02u02, -b02u08, -b03u02 (tray power faults, the data centre repairs them) and bh-glx-120-a09u08 (too little free host memory). The rest of the partition is drained, down or in use by others.
 
 Wrapper: tt-project/exabox/submit.sh, guide and node table in tt-project/exabox/EXABOX.md, every job in tt-project/exabox/JOBS.md. Example:
 tt-project/exabox/submit.sh tt-project/worktrees/t764tip tt-project/exabox/jobs/h3-764.sh --with tt-project/t764/test_t764_drive.py --env T764_FRAMES=158 --env T764_ARMS=dense --wait-node 300 --repeat 6 --purpose "<task and what>"
@@ -113,19 +114,19 @@ Staged on exabox under /data/smarton/fasth3/: weights (111 G, every sha256 equal
 
 Open problems:
 1. The exabox-login alias runs through your Mac and drops while it sleeps. Runs end by themselves on the cluster; results are fetched when the alias is back.
-2. A node may be taken only after 2 h idle. The cluster's own health sweep at 22:22 PST counted as use, so the first job could start only about 00:30 PST.
+2. A node may be taken only after 2 h idle, and the cluster's own health jobs count as use: its sweep of 22:22-22:30 PST kept the bh_wan_machines nodes from us until about 00:30 PST, so the first jobs went to whichever allowed node was free first.
 3. A device job is capped at 10 min, so a new tree or clip length needs several jobs to fill its caches (this clip came from device job $NJOBS of the run). The 10 s clip is not measured yet.
 4. At most 2 FastH3 jobs run on exabox at a time, and only numbers from the same node compare: exabox against blx04 places a node, it is not an A/B."""
 res = {
  "status": "done",
  "summary": f"Exabox runs H3: 10Eros-Max 6 s dense on {node} (Slurm job {job}, run {run}): {rows}; blx04 job 688: 1042 and 1049 ms/step, 9.66 and 9.70 s. Clip md5 $MD5 ($SAME). Weights (111 G, sha256 checked), tree f5a3c0431f34 with build, env and caches are staged under /data/smarton/fasth3/. submit.sh ran end to end (sync, build job, device jobs, status, fetch); EXABOX.md has the node table and the example call, JOBS.md every job; committed at $HEADC. $QTXT. This hand-off was written model-free by tt-project/t778/finish778.sh after its checks passed.",
  "message": msg,
- "conclusion": f"Exabox can run H3 speed measurements now on {node} (other bh_wan_machines candidates are health-checked but untried); its dense 6 s step is $MS1 and $MS2 ms against blx04's 1042 and 1049 ($PCT%).",
+ "conclusion": f"Exabox can run H3 speed measurements now on {node} ({part}; the other candidates are untried); its dense 6 s step is $MS1 and $MS2 ms against blx04's 1042 and 1049 ($PCT%).",
  "artifacts": ["tt-project/exabox/submit.sh", "tt-project/exabox/EXABOX.md", "tt-project/exabox/JOBS.md", "tt-project/t778/NOTES.md", "$D", "exabox-login:$F/runs/$RUN"],
  "metrics": {"exabox_6s_dense_ms_per_step": "$MS1, $MS2", "exabox_6s_gen_wall_s": "$W1, $W2", "blx04_6s_dense_ms_per_step": "1042, 1049", "blx04_6s_gen_wall_s": "9.66, 9.70", "node": node, "slurm_job": job, "chip_clock_as_found": "$CLK", "device_jobs_in_run": "$NJOBS"},
  "outcome": "kept",
  "no_push": "measurement setup and notes only; nothing lands from this task",
- "cells": {"nodes-table": "tt-project/exabox/EXABOX.md, section Nodes", "weights-staged": "/data/smarton/fasth3/models, 46 files, sha256 equal to blx04's", "build-staged": "/data/smarton/fasth3/trees/t764tip built by the run's build job", "smoke-6s-dense": f"{node} job {job}: {rows}", "submit-wrapper": "tt-project/exabox/submit.sh, run end to end as " + run},
+ "cells": {"nodes-table": "tt-project/exabox/EXABOX.md, section Nodes", "weights-staged": "/data/smarton/fasth3/models, 46 files, sha256 equal to blx04's", "build-staged": "/data/smarton/fasth3/trees/t764tip built by the run's build job", "smoke-6s-dense": f"{node} ({part}) job {job}: {rows}", "submit-wrapper": "tt-project/exabox/submit.sh, run end to end as " + run},
  "context_gaps": ["Whether the cluster's own CI health jobs (user ci-provisioner, about 7 min) restart the 2 h idle clock: read strictly (they do); if they need not, it is one line in usable() of tt-project/exabox/remote/fh-submit.sh."],
  "followups": [],
 }

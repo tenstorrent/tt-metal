@@ -2,7 +2,8 @@
 # fh-submit.sh (exabox login node): the only way FastH3 takes an exabox node. One self-ending sbatch job on one
 # whole node, after re-checking the rules right before the submit:
 #   - at most FH_MAX_JOBS (2) of our jobs queued or running, counted for the whole account
-#   - the node is in the partition, its state is plain IDLE (not allocated, drained, down, reserved, mixed), and
+#   - the node is in its partition (bh_wan_machines, or the one FH_FALLBACK names for it; never a bh_sc36_2
+#     node), its state is plain IDLE (not allocated, drained, down, reserved, mixed), and
 #     it has been idle for 2 h, or the only jobs on it in the last 2 h were ours (sacct)
 #   - a device job gets at most 10 min, a build job (no device use) at most 45 min; never 20 min
 #   - the cluster's last fabric health check of the node (ci-provisioner's fabric-health-<node> job) passed
@@ -36,12 +37,14 @@ case $NAME in *[!A-Za-z0-9._-]*) echo "[fh-submit] bad --name"; exit 5;; esac
 avail=$(df --output=avail -BG /data | tail -1 | tr -dc 0-9); [ "${avail:-0}" -ge 300 ] || { echo "[fh-submit] /data has only ${avail}G free"; exit 4; }
 
 usable() {  # prints the reason a node cannot be taken now; empty = usable
-  local n=$1 info state lb now others ours fhc k bus free bad
+  local n=$1 info state lb now others ours fhc k bus free bad part
+  part=$(fh_part $n $PART)
   for k in $FH_KEEP_OFF; do [ "${k%%:*}" != "$n" ] || { echo "on the keep-off list (${k#*:}, until the data centre repairs it)"; return; }; done
   info=$(fh_slurm scontrol show node -o "$n") || true
   [ -n "$info" ] || { echo "unknown to Slurm"; return; }
   state=$(grep -oP 'State=\K\S+' <<<"$info"); [ "$state" = IDLE ] || { echo "state $state"; return; }
-  grep -oP 'Partitions=\K\S+' <<<"$info" | tr , '\n' | grep -qx "$PART" || { echo "not in partition $PART"; return; }
+  grep -oP 'Partitions=\K\S+' <<<"$info" | tr , '\n' | grep -qx "$part" || { echo "not in partition $part"; return; }
+  case ",$part,$(grep -oP 'Partitions=\K\S+' <<<"$info")" in *,bh_sc36_2*) echo "a bh_sc36_2 node: not ours to use"; return;; esac
   others=$(fh_slurm sacct -a -N "$n" -S now-2hours -X -n -P -o JobID,User,State | awk -F'|' -v u="$USER" '$2 != u' | head -1)
   [ -z "$others" ] || { echo "another user's job in the last 2 h ($others)"; return; }
   fhc=$(fh_slurm sacct -a -N "$n" -S now-3days -X -n -P -o JobID,JobName,State | awk -F'|' '$2 ~ /^fabric-health/ && $3 != "PENDING"' | tail -1)
@@ -60,14 +63,15 @@ usable() {  # prints the reason a node cannot be taken now; empty = usable
 
 if [ $CHECK = 1 ]; then  # read-only: say for each candidate whether it could be taken now
   echo "[fh-submit] our jobs now: $(fh_slurm squeue -h -u $USER -o '%i/%T/%N' | tr '\n' ' ')(limit $FH_MAX_JOBS)"
-  for n in $(for x in ${NODE//,/ }; do [ "$x" = auto ] && echo $FH_NODES || echo $x; done); do why=$(usable $n); echo "$n: ${why:-usable now}"; done; exit 0
+  for n in $(for x in ${NODE//,/ }; do [ "$x" = auto ] && fh_cands || echo $x; done | tr " " "\n" | awk '!s[$0]++'); do why=$(usable $n); echo "$n: ${why:-usable now}"; done; exit 0
 fi
 exec 8> $F/.submit.lock; flock -w 120 8 || { echo "[fh-submit] submit lock busy"; exit 4; }
 n_ours=$(fh_slurm squeue -h -u $USER -o %i | wc -l)
 [ "$n_ours" -lt $FH_MAX_JOBS ] || { echo "[fh-submit] refused: $n_ours of our jobs already hold or wait for nodes (limit $FH_MAX_JOBS)"; exit 3; }
-cands=$(for n in ${NODE//,/ }; do [ "$n" = auto ] && echo $FH_NODES || echo $n; done | tr " " "\n" | awk '!s[$0]++')
+cands=$(for n in ${NODE//,/ }; do [ "$n" = auto ] && fh_cands || echo $n; done | tr " " "\n" | awk '!s[$0]++')
 pick=; for n in $cands; do why=$(usable $n); if [ -z "$why" ]; then pick=$n; break; fi; echo "[fh-submit] $n: $why"; done
 [ -n "$pick" ] || { echo "[fh-submit] no usable node now"; exit 4; }
+PART=$(fh_part $pick $PART)
 export FH_MODE=$MODE FH_JOBDIR=$DIR FH_TREES=$TREES FH_MINUTES=$MIN FH_NAME=$NAME FH_PREWARM=$PREWARM
 j=$(sbatch --parsable -p $PART -w $pick -N 1 --exclusive --time=$MIN -J smarton-fasth3-$NAME --comment "trees=$TREES" -o $DIR/slurm-%j.out \
   --export=ALL $F/bin/fh-job.sbatch 2>&1 | grep -vi topology | tail -1)

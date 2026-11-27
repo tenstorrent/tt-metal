@@ -38,8 +38,23 @@ of time), then the 6 s dense device job on the same node (10 min each), repeated
 script exits 75. The first device jobs only fill the converted-weight cache (96 G on blx04) and the kernel
 cache; the clip and its timings come from the first job that passes.
 
-Expected: build starts about 00:30 PST, the run ends about 01:45-02:15 PST, at the latest about 03:50 PST.
-Other FastH3 tasks call `submit.sh` tonight too (user msg #1014): they share the 2-job limit and the five
+State at 23:12 PST 11-26: build job **239880** runs on **bh-glx-110-a06u08** (partition `bh_sc36_6`) since
+23:10 PST, 40 min limit; the cluster's prolog health check let it start. Node as found (`node-bh-glx-110-a06u08.txt`):
+64 cores (EPYC 9354P; the job sees all of them although Slurm lists CPUTot=1), 566 G memory with 222 G free,
+32 chips at 1350 MHz, firmware 19.16.0.0, clang++-20, ccache, cmake and ninja present, no system ffmpeg (not
+needed: the clip is written with PyAV from the python env), root disk 98% full (24 G free; we write to /data).
+The driver's "done" file is `/data/smarton/fasth3/runs/smoke6s-1127T065117/run.rc` (`RUN_RC=0` = passed);
+`submit.sh status smoke6s-1127T065117` reads it (exit 0 once the run has ended).
+
+Why this node: the coordinator's steer of 23:04 PST 11-26 (user msg #1021: "Get exabox onto a healthy node.")
+said not to wait on `bh_wan_machines` alone. `remote/fh-lib.sh` got `FH_FALLBACK` (seven nodes in
+`bh_110a_quad9`, `bh_110a_sc16`, `bh_sc36_6`, tried after the five `bh_wan_machines` candidates) and
+`remote/fh-submit.sh` takes each node's own partition and refuses `bh_sc36_2`. Installed on exabox at 23:08 PST;
+the waiting driver picked it up at its next 2-min check. Table: `tt-project/exabox/EXABOX.md`, "Fallback nodes".
+
+Expected: build ends about 23:30-23:50 PST (cold, no ccache hits), then the device jobs on the same node
+(10 min each, the first ones fill the caches); the run ends about 00:30-01:15 PST, at the latest about 02:30 PST.
+Other FastH3 tasks call `submit.sh` tonight too (user msg #1014): they share the 2-job limit and the
 candidates, so this run may wait behind them.
 
 Local watcher `watch778c` (detached, `tt-project/t778/watch778.sh`): reports each finished Slurm job of the
