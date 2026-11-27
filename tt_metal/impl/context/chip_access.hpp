@@ -30,12 +30,11 @@ namespace tt::tt_metal {
 // Up-front precompile asks for it around its dry pass, so that every test's devices can be opened to find the kernels
 // to build.
 //
-// From when it holds. From the initialize() that decides None, until the teardown of that context. Two things reach
-// the chips outside that span, whatever the access is, because they are not a context's work:
-//   - the construction of the tt::Cluster (driver open, topology discovery, the ethernet firmware version, the TDP
-//     limit override), which happens when the MetalEnv is created;
-//   - the physical discovery a control plane runs when it is built, on every change of the fabric config
-//     (Cluster::get_driver_unchecked()).
+// From when it holds. From the initialize() that decides None, until the teardown of that context. One thing reaches
+// the chips outside that span, whatever the access is, because it is not a context's work: the construction of the
+// tt::Cluster (driver open, topology discovery, the ethernet firmware version, the TDP limit override), which happens
+// when the MetalEnv is created. The physical discovery a control plane runs when it is built, on every change of the
+// fabric config, reads only the cluster description taken then (Cluster::get_driver_unchecked()), not a chip.
 //
 // What a None context and its devices are.
 //   - They report initialized. The cluster description, HAL, allocators, core mapping, dispatch core layout,
@@ -69,8 +68,9 @@ namespace tt::tt_metal {
 //          DispatchTopology::compile_cq_programs: the command-queue programs' kernel builds are queued; nothing is
 //          laid out or written.
 //          DispatchKernelInitializer::init_device_command_queues: the device-side command queue init.
-//          FabricFirmwareInitializer::init and configure: routing tables, router launch and router sync. The router
-//          programs are built and their kernel builds queued instead.
+//          FabricFirmwareInitializer::init and configure: the simulator's fabric registration, routing tables,
+//          configure_fabric_cores (router L1 clears), router launch and router sync. The router programs are built and
+//          their kernel builds queued instead, if the manager mode compiles them (router_build_without_firmware()).
 //          SystemMemoryManager: the I/O windows of the command queues.
 //          Device: SMC dispatch telemetry.
 //          MeshDeviceImpl: the realtime profiler's socket, launch and sync; its two kernels' builds are queued.

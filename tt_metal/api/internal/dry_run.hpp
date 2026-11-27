@@ -67,9 +67,9 @@ size_t queued_builds_built();
 // request_chip_access(true) for normal ones again. It is a request: a context with open devices keeps the access it
 // has, and an open that needs the chip (a mock or emulated cluster, the watcher, a profiler, dprint) is a normal open
 // whatever was asked: chip_access_fallbacks() counts those opens of the default context by reason, and Metal logs a
-// warning for each reason once. Fabric is no such reason. Asking for normal devices while devices without chip
-// access are open is fatal; with none open, the context without chip access is torn down in that call. Call it from
-// the thread that opens the devices.
+// warning for each reason once. Fabric is no such reason: a fabric mesh opened without chip access builds its routers
+// and launches nothing. Asking for normal devices while devices without chip access are open is fatal; with none
+// open, the context without chip access is torn down in that call. Call it from the thread that opens the devices.
 void request_chip_access(bool live);
 std::map<std::string, size_t> chip_access_fallbacks();
 size_t blocked_chip_accesses();
