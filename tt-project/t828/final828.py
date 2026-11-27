@@ -75,7 +75,7 @@ def vb_text(r):
     if not r["scored"]:
         return "not all scored yet"
     if r["low"]:
-        return "lower: " + ", ".join(f"{SHORT[d]} {r['delta'][d]:+.4f} ({100 * r['delta'][d] / r['dense'][d]:+.1f}%)" for d in r["low"])
+        return "lower: " + ", ".join(f"{SHORT[d]} {r['delta'][d]:+.4f} ({100 * r['delta'][d] / r['dense'][d]:+.2f}%)" for d in r["low"])
     worst = min(r["delta"], key=r["delta"].get)
     return "same" + (f" (largest drop: {SHORT[worst]} {r['delta'][worst]:+.4f})" if r["delta"][worst] < 0 else " (no dimension lower)")
 
