@@ -46,6 +46,8 @@ Asserts nothing about bitwise equality (a diagnostic): it fails only when the ru
   pytest models/demos/qwen38_flash_next/tests/test_galaxy_verify_drift.py -s | grep DRIFT
 """
 
+import os
+
 import pytest
 import torch
 
@@ -158,10 +160,18 @@ def _load(mesh_device, n_layers):
     )
     from models.demos.qwen38_flash_next.tt.generator import Qwen38FlashNextGenerator
 
-    gen = Qwen38FlashNextGenerator.from_pretrained(mesh_device, n_layers=n_layers, max_seq_len=REAL_MAX_SEQ_LEN)
+    # QWEN38_DRIFT_ISL (default the bench's 1024): a long prompt puts the decode positions past ~2050 tokens, the QSA
+    # sparse regime, where the plain decode's query position (from its pack) and the verify pass's (uploaded) must
+    # still agree bit for bit (the decode's was truncated past 2^11 until 2026-11-27). max_seq_len: the smallest power
+    # of two above the prompt and the test's steps.
+    isl = int(os.environ.get("QWEN38_DRIFT_ISL", REAL_ISL))
+    max_seq_len = REAL_MAX_SEQ_LEN
+    while max_seq_len < isl + 64:
+        max_seq_len *= 2
+    gen = Qwen38FlashNextGenerator.from_pretrained(mesh_device, n_layers=n_layers, max_seq_len=max_seq_len)
     model = gen.model
     tokenizer = AutoTokenizer.from_pretrained(model.args.CKPT_DIR)
-    ids = bench.long_text_tokens(tokenizer, model.rows * model.cols, REAL_ISL)
+    ids = bench.long_text_tokens(tokenizer, model.rows * model.cols, isl)
     logits = gen.prefill_forward([row for row in ids])
     first = logits.float().argmax(dim=-1)
     _enable_verify_rows(model, K)
