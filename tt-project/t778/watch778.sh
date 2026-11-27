@@ -17,7 +17,7 @@ while [ "$(date +%s)" -lt $end ]; do
   echo "[watch778 $(now_pst)] status rc=$rc: $line"
   if [ $rc = 0 ]; then $TTP obligation progress o93 "exabox run $RUN ended ($(now_pst)): $line" --task 778; exit 0; fi
   if [ $(( $(date +%s) - last )) -ge 6000 ]; then
-    [ $rc != 255 ] || line="the exabox-login alias is down; the run continues on the cluster by itself"
+    [ $rc != 255 ] || line="the shared connection to exabox-login is down (cause: fasth3-exabox-conn diagnose); the run continues on the cluster by itself"
     $TTP obligation progress o93 "exabox run $RUN (build + 6 s dense smoke) at $(now_pst): $line" --task 778 && last=$(date +%s)
   fi
   sleep 600

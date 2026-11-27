@@ -501,6 +501,6 @@ largest part and A/B it the same way (kernel-only arms need no rebuild: add them
 - Sixth exabox job of the run: 240877 on bh-glx-120-a06u08, 05:27:38-05:27:46 PST, rc 5, no result. It ended on my job
   script's own root-disk limit (88%; the node's / was at 91%) after task 800 moved it from a07u02 while pending (task
   800's record: tt-project/exabox/remote/fh-lib.sh lines 33-34; ledger tt-project/exabox/JOBS.md). Its log was not
-  read: the login tunnel is down since about 06:00 PST. Remove that limit from exa767.sh's job script before reuse.
+  read: exabox-login did not answer from about 06:00 PST (the login node refused new ssh connections, "Exceeded MaxStartups"; the tunnel was fine: user msg #1120). Remove that limit from exa767.sh's job script before reuse.
   Ledger times of the two before it: 240658 04:34-04:41 PST and 240728 05:10-05:17 PST, both on a07u02, both rc 75
   (ended at the batch's time bound with units left).

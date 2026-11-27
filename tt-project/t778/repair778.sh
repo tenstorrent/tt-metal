@@ -13,7 +13,8 @@
 set -o pipefail
 ROOT=/home/smarton/fasth3/tt-metal; X=$ROOT/tt-project/exabox; T=$ROOT/tt-project/t778; N=bh-glx-110-a06u08
 H=exabox-login; F=/data/smarton/fasth3; RF=$T/repair.run; TTP=$ROOT/tt-project/harness/bin/ttp
-RES=${TTP_RESULT:-$T/result-final.json}; SSH="ssh -o BatchMode=yes -o ConnectTimeout=15 $H"
+# every ssh and rsync below goes over FastH3's one shared connection (user msg #1120, #818): rc 255 while it is down, never a retry loop
+RES=${TTP_RESULT:-$T/result-final.json}; CONN=$ROOT/tt-project/harness/bin/fasth3-exabox-conn; SSH="$CONN ssh"
 pst() { TZ=America/Los_Angeles date ${1:+-d "$1"} '+%H:%M %Z %m-%d'; }
 case ${1:-} in
 submit)
@@ -40,7 +41,7 @@ case $run in
   ''|none:*) WHY="no repair job could be submitted (${run#none: })";;
   *) D=/home/smarton/fasth3/data/exabox/$run; mkdir -p $D
     timeout 40 $X/submit.sh status $run > /dev/null 2>&1 < /dev/null || { echo "[repair778] run $run has not ended"; exit 1; }
-    timeout 120 rsync -a --max-size=40m --exclude '*.bundle' --exclude home --exclude tmp -e "ssh -o BatchMode=yes -o ConnectTimeout=15" \
+    timeout 120 rsync -a --max-size=40m --exclude '*.bundle' --exclude home --exclude tmp -e "ssh $($CONN opts)" \
       $H:$F/runs/$run/ $D/ || { echo "[repair778] could not read the run folder from exabox"; exit 1; }
     L=$(ls $D/repair-*.log 2>/dev/null | sort -V | tail -1)
     if [ -n "$L" ]; then

@@ -1,4 +1,7 @@
 #!/bin/bash
+# Retired by #818 (user msg #1120): this script opened its own ssh connections to exabox-login (pcopy.sh in parallel).
+# Every FastH3 ssh to exabox now goes over the one shared connection: tt-project/harness/bin/fasth3-exabox-conn.
+echo "$0: retired (user msg #1120): opens its own ssh to exabox-login; use tt-project/harness/bin/fasth3-exabox-conn" >&2; exit 2
 # 255: tunnel down. 1: copy (run 851) still running, or it passed but /data has < 230 GB free.
 # 0: copy failed (needs a look), or copy passed and /data has >= 230 GB free (submit e2e).
 timeout 30 ssh -o BatchMode=yes -o ConnectTimeout=15 exabox-login true || exit 255

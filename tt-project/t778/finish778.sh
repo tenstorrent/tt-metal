@@ -10,7 +10,8 @@
 set -o pipefail
 ROOT=/home/smarton/fasth3/tt-metal; X=$ROOT/tt-project/exabox; T=$ROOT/tt-project/t778; RUN=${1:?run name}
 H=exabox-login; F=/data/smarton/fasth3; D=/home/smarton/fasth3/data/exabox/$RUN; TTP=$ROOT/tt-project/harness/bin/ttp
-RES=$T/result-clip.json; SSH="ssh -o BatchMode=yes -o ConnectTimeout=15 $H"
+# every ssh and rsync below goes over FastH3's one shared connection (user msg #1120, #818): rc 255 while it is down, never a retry loop
+RES=$T/result-clip.json; CONN=$ROOT/tt-project/harness/bin/fasth3-exabox-conn; SSH="$CONN ssh"
 pst() { TZ=America/Los_Angeles date ${1:+-d "$1"} '+%H:%M %Z %m-%d'; }
 locked() { local rc; timeout "$1" "${@:2}"; rc=$?; [ $rc = 75 ] || return $rc; sleep 10; timeout "$1" "${@:2}"; }
 fail() {
@@ -24,7 +25,7 @@ mkdir -p $D
 out=$(timeout 40 $X/submit.sh status $RUN 2>&1); rc=$?; [ $rc = 0 ] || { echo "$out" | tail -3; echo "[finish778] run not ended (status rc=$rc)"; exit 1; }
 # the small files first (the alias is slow): logs and results, not the clips
 timeout 120 rsync -a --max-size=40m --exclude '*.bundle' --exclude home --exclude tmp --exclude mp4 --exclude masks \
-  -e "ssh -o BatchMode=yes -o ConnectTimeout=15" $H:$F/runs/$RUN/ $D/ || { echo "[finish778] could not read the run folder from exabox"; exit 1; }
+  -e "ssh $($CONN opts)" $H:$F/runs/$RUN/ $D/ || { echo "[finish778] could not read the run folder from exabox"; exit 1; }
 grep -q '^RUN_RC=0 ' $D/run.rc 2>/dev/null || fail "the run did not pass"
 LOG=; for l in $(ls $D/h3-*.log 2>/dev/null | sort -rV); do grep -qE '^=+ 1 passed' $l && ! grep -qE '^=+ .*(failed|error|skipped)' $l && { LOG=$l; break; }; done
 [ -n "$LOG" ] || fail "no h3 job log with '1 passed'"
@@ -123,7 +124,7 @@ It prints the run's name; "submit.sh status <run>", "submit.sh fetch <run>" and 
 Staged on exabox under /data/smarton/fasth3/: weights (111 G, every sha256 equal to blx04's), the tree t764-sol-10eros-tip at f5a3c0431f34 with its build, the python env, and the converted-weight and kernel caches for 10Eros-Max.
 
 Open problems:
-1. The exabox-login alias runs through your Mac and drops while it sleeps. Runs end by themselves on the cluster; results are fetched when the alias is back.
+1. The exabox-login alias can stop answering (on 11-27 the login node refused new ssh connections, Exceeded MaxStartups; the tunnel was fine: user msg #1120). Runs end by themselves on the cluster; results are fetched when the shared connection (fasth3-exabox-conn) is up again.
 2. @@REPAIR@@
 3. A device job is capped at 10 min, so a new tree or clip length needs several jobs to fill its caches (this clip came from device job $NJOBS of the run; that job ran $EL s). The 10 s clip is not measured yet.
 6. Chip clocks: an idle node shows 800 MHz and a running job 1350 MHz. That is the idle clock after any device close, not a fault; we set no clock.

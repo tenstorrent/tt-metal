@@ -1,4 +1,7 @@
 #!/bin/bash
+# Retired by #818 (user msg #1120): this script opened its own ssh connections to exabox-login (pcopy.sh in parallel).
+# Every FastH3 ssh to exabox now goes over the one shared connection: tt-project/harness/bin/fasth3-exabox-conn.
+echo "$0: retired (user msg #1120): opens its own ssh to exabox-login; use tt-project/harness/bin/fasth3-exabox-conn" >&2; exit 2
 # pcopy.sh: copy the two big LTX-2.5 files to exabox in 1 GiB chunks over P parallel ssh streams
 # (one stream through the Mac tunnel ran at ~1.5 MB/s). Resumable: finished chunks are listed in $M.
 # Verifies each file by sha256 against its HF blob name, then prints PCOPY_OK.

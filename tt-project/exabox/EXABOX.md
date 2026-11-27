@@ -132,7 +132,7 @@ one work item was given up on ("Statically allocated circular buffers in program
 `/data/smarton/fasth3/long-repeat.on` exists on exabox (or the run brought a file `long-repeat.on` with
 `--with`), the wrapper gives the repeat 30 min instead of the run's `--time` (`remote/fh-submit.sh`; `alloc.log`
 then shows `min=30` in the submit line). Running chains gain at their next repeat without a resubmit. Off for
-everyone: `ssh exabox-login rm /data/smarton/fasth3/long-repeat.on`. **On since 05:27 PST 11-27:** task #800's
+everyone: `tt-project/harness/bin/fasth3-exabox-conn ssh rm /data/smarton/fasth3/long-repeat.on`. **On since 05:27 PST 11-27:** task #800's
 stage driver created the switch after job 240873 ran as the 30 min repeat of job 240838 (exit 75; `min=30` in
 `alloc.log`) and the 15 min stage job 240881 ended rc 0 on bh-glx-120-a06u08.
 
@@ -333,14 +333,29 @@ converted caches into that node's page cache, which helps the next device job on
   such a node in `move` and in `auto`; each job records the node's `root_pct=` in `nodes/<node>.txt`.
 - **No `df` or `du` check of `/` in your job script:** the wrapper checks disk (`/data` in `fh-job.sbatch`). A
   script that carries `df --output=pcent / ... -le NN ... exit` runs only on nodes at or under NN%.
+- **One shared connection to `exabox-login`** (user msg #1120, FastH3 #818): every ssh, scp and rsync from blx04
+  to exabox goes over the one master that schedule `exabox-conn` keeps (`fasth3-exabox-conn keep`, every 2 min;
+  after a refusal it waits 1, 2, 4, 8, then 15 min between attempts). Use only `tt-project/exabox/submit.sh`
+  (it does), `/home/smarton/fasth3/tt-metal/tt-project/harness/bin/fasth3-exabox-conn ssh '<remote commands>'`, or for rsync and scp
+  `-e "ssh $(/home/smarton/fasth3/tt-metal/tt-project/harness/bin/fasth3-exabox-conn opts)"` and `scp $(... opts)`. Never `ssh exabox-login` by itself, never a ControlMaster or
+  ControlPath of your own, never two calls in parallel (no `&`, no `xargs -P`). One call per step, carrying all
+  of the step's remote commands (`... ssh 'a; b; c'`): about 10 sessions fit on the connection. A poll through
+  the wrapper runs at most once a minute. A device-lint on exabox goes over it too (`templates/device-lint.sh`).
 - **`exabox-login` does not answer** (from about 06:00 PST 11-27 the login node refused new ssh connections,
-  "Exceeded MaxStartups": exabox infra, not the tunnel, user msg #1120): the wrapper ends with rc 255 in under
-  a minute (ssh options in one place, `SSHO` in `submit.sh`). Wait with
+  "Exceeded MaxStartups": exabox infra, not the tunnel, user msg #1120): every call ends with rc 255 at once
+  while the shared connection is down. rc 255 means not yet: never retry it in a loop and never by another
+  route (a direct ssh, another alias, another box). Wait with
   `retry_when: /home/smarton/fasth3/tt-metal/tt-project/harness/bin/fasth3-exabox-conn up` (exit 0 once
   FastH3's one shared connection is live; it opens no connection, and neither does the 10-min health check
   `fasth3-health-exabox`; only schedule `exabox-conn` opens one, so never probe with an ssh of your own); put
   it only on the exabox step, never on a task's blx04 or CPU-only steps. Jobs already queued keep running and
   end by themselves.
+  **Before a note, hand-off or message names a cause** (the tunnel, the user's Mac, the login node), run
+  `timeout 60 /home/smarton/fasth3/tt-metal/tt-project/harness/bin/fasth3-exabox-conn diagnose` and quote its `verdict:` and
+  `evidence:` lines. `tunnel down` only when the tunnel port on blx04 refuses the connection or nothing listens
+  on it; `login node refusing` when TCP opens but the far end closes, resets or sends no banner (exabox infra:
+  it asks nothing of the user's Mac); `authentication fails`; `up`. Its `load:` line counts our own ssh to the
+  alias: check that first.
 - **Pre-check and stage a new node:** `tt-project/t800/stage.sh` (pre-check `jobs/node-check.sh`, cold-start
   `jobs/warm-node.sh`, then one batched job); only task #800 or its follow-up runs it.
 

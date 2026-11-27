@@ -1,4 +1,7 @@
 #!/bin/bash
+# Retired by #818 (user msg #1120): this script opened its own ssh connections to exabox-login (pcopy.sh in parallel).
+# Every FastH3 ssh to exabox now goes over the one shared connection: tt-project/harness/bin/fasth3-exabox-conn.
+echo "$0: retired (user msg #1120): opens its own ssh to exabox-login; use tt-project/harness/bin/fasth3-exabox-conn" >&2; exit 2
 # pverify.sh: hash the transformer file per 1 GiB chunk on both sides, drop mismatched chunks from
 # pcopy.done, then rerun pcopy.sh (recopies only those chunks and re-checks the full sha256).
 set -eo pipefail

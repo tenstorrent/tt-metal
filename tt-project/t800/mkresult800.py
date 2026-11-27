@@ -23,7 +23,7 @@ else:
     confirm = ("NOT CONFIRMED: from local records I expected exa767.sh's own root-disk check (limit 88%; the node's / was at 91% in pre-check job 240835), "
                f"but the job's log does not show that line; its first error line: {first} (tt-project/t800/diag240877.txt has the last 20 lines).")
     short = f"cause not confirmed by its log (first error line: {first})"
-state = "The exabox tunnel was down from about 06:00 PST 11-27; when it came back this hand-off's script read the job log, synced the toolkit, recorded the node's root-disk use and rewrote JOBS.md."
+state = "exabox-login did not answer from about 06:00 PST 11-27 (the login node refused new ssh connections, 'Exceeded MaxStartups'; the tunnel was fine: user msg #1120); when FastH3's shared connection came up this hand-off's script read the job log, synced the toolkit, recorded the node's root-disk use and rewrote JOBS.md."
 if others:
     state += f" Other FastH3 jobs FAILED on bh-glx-120-a06u08 since the move and need a look: {', '.join(others)}."
 r["status"] = "done" if m and not others else "needs_review"
