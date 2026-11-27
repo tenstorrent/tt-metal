@@ -1714,3 +1714,37 @@ None. The B delivery uses `dataflow_kernel_lib` `McastArgs` faces (one-shot fixe
   on R1a, R1b-bank (incl. the swiglu partner exchange, asserted), M=1 17-chunk bias+gelu, pair-unit bank runs
   (exchange off), flat (gate, up) permutation, R1e (gelu, bias+gelu, bias+swiglu), deep-K gelu on the raw K-walk
   (forced) and on the helper walk. Unit dir: 117 passed, 1 skipped.
+
+## Refinement 2 — fp32 weights and K not tile-aligned
+- Date: 2026-11-27
+- What was done:
+  - `SUPPORTED["weight_dtype"]` += `ttnn.float32`, `SUPPORTED["alignment"]` += `"k_non_aligned"` (op file only). No
+    kernel or program-descriptor change was needed — the pass condition of /numeric-formats-metal held: every CB page
+    format already derives from its tensor (`cb_weight_tiles` / `CB_WEIGHT_STAGE` = B's dtype, the bias row = the bias
+    tensor's dtype, `cb_partials` = the DEST width), `matmul_block` / the raw K-walk own the unpacker reconfig, and the
+    L1 solve / `split_cost` already price `b_tile_bytes` (4 KB for fp32). The bank-local stream's
+    aligned-page == tile check holds for fp32 tiles. `tensor_k_tiles = ceil(K / 32)` was already the geometry and the
+    padded K tile's A columns / B rows are zero (ttnn.from_torch), so it is multiplied as is on every K-walk.
+  - Observed: on 512x1024x1536 bias, fp32 B moves the cost model from R1a to R1b-bank (B bytes double) — a cost-model
+    choice, not a fallback; fp32 A x fp32 B on the same shape stays R1a.
+  - `UnpackToDestFp32` on the partials reload was not needed: every fp32-output cell passes `(float32, True)`.
+  - Ledger: `cb_weight_tiles` format row now lists fp32. No L1 change (no CB added / resized beyond the B-dtype
+    page size the solve already accounts for); every INPUTS shape with fp32 B fits (LOOSE / FEATURE cases are all
+    bf16 B).
+- Accuracy achieved (HiFi4, fp32 DEST, vs fp32 torch on the device-held operand values): fp32 A x fp32 B
+  384x1536x3072 PCC=0.999999 relRMS=0.0015 (fp32 out; srcA/srcB TF32 truncation), 15x15x288 PCC=1.000000
+  relRMS=0.0012, M=1 1024x1088 17 chunks PCC=1.000000 relRMS=0.0014; bf16 A x fp32 B 384x1536x3072 PCC=1.000000
+  relRMS=0.0020, K=1500 R1b-bank PCC=0.999991 relRMS=0.0020; K=100 bf16 PCC=1.000000 relRMS=0.0017 (bf16 outputs
+  are bf16-rounding bound).
+- Golden test progress: targeted slice (every `weight_dtype=float32` / `alignment=k_non_aligned` cell, all
+  activations): 250 passed, 0 failed, 170 xfail_expected — all of them the two permanent fp32 x 16-bit-DEST
+  EXCLUSIONs — 48 invalid-skipped; translated `test_linear_split_dtypes[fp32]` and
+  `test_linear_split_variable_chunks[15-15-96-1..6]` pass. SUPPORTED == TARGET; the only remaining xfails are the
+  permanent EXCLUSIONs. Prior baseline 456 supported_pass (+250 from this refinement).
+- Perf: no program change for any previously supported cell (op-file-only diff), so no device-ns can move.
+- Issues encountered: None.
+- Tests added: `test_g1_minimal_matmul_split_regimes.py::test_format_regime` — 16 cases: K not tile-aligned on the
+  one-K-block walk, R1a (bias+gelu), R1b-bank (plain and the bias+swiglu partner exchange), M=1 17 chunks, R1e, the
+  deep-K helper walk and raw K-walk (multi K-block); fp32 B on R1a / R1b-bank (incl. exchange) / R1e bias+swiglu /
+  deep-K raw walk, fp32 A x fp32 B on R1a gelu and M=1 bias, and fp32 B x K=1500 bank bias+gelu. `_plan` / `_run`
+  take A / B dtypes (bias in B's dtype). Unit dir: 133 passed, 1 skipped.

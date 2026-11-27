@@ -89,7 +89,7 @@ gone, every golden cell inside the new SUPPORTED passes (0 supported_fail, 0 xpa
 the translated `test_linear_split_swiglu[bias-*]` pass, and the regime tests cover gelu and bias+swiglu on at
 least R1a, R1b-bank (incl. the swiglu partner exchange) and R1e.
 
-### [ ] Refinement 2 — fp32 weights and K not tile-aligned
+### [x] Refinement 2 — fp32 weights and K not tile-aligned
 
 **Goal**: add `ttnn.float32` to `SUPPORTED["weight_dtype"]` and `"k_non_aligned"` to `SUPPORTED["alignment"]`.
 - **fp32 B**: `cb_weight_tiles` page format = B's dtype (4 KB tiles; the L1 solve and `split_cost` already read

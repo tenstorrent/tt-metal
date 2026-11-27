@@ -76,7 +76,8 @@ SUPPORTED = {
     # Every CB page format derives from its tensor (A, B, bias, output) or from the DEST width (partials);
     # matmul_block owns the unpack / pack data-format reconfig.
     "dtype": [ttnn.bfloat16, ttnn.bfloat8_b, ttnn.float32],
-    "weight_dtype": [ttnn.bfloat16, ttnn.bfloat8_b],
+    # fp32 B: cb_weight_tiles takes B's format (4 KB tiles); the L1 solve / split_cost read b_tile_bytes.
+    "weight_dtype": [ttnn.bfloat16, ttnn.bfloat8_b, ttnn.float32],
     "layout": [ttnn.TILE_LAYOUT],
     "fp32_dest_acc_en": [True, False],
     "bias": [False, True],
@@ -84,7 +85,9 @@ SUPPORTED = {
     # (added on the chain's operand loads). gelu: exact GELU on the packer thread at the final pack (Refinement 1).
     "activation": ["none", "gelu", "swiglu"],
     # m_non_aligned: M tiles with ceil per image; padded A rows only feed padded (unwritten) output rows.
-    "alignment": ["tile_aligned", "m_non_aligned"],
+    # k_non_aligned: tensor_k_tiles = ceil(K / 32); A's padding columns and B's padding rows are zero (as
+    # ttnn.from_torch tiles them), so the padded K tile contributes 0 and is multiplied as is.
+    "alignment": ["tile_aligned", "m_non_aligned", "k_non_aligned"],
     # The writer maps every output tile column to its chunk (kernels/out_chunks.hpp), any chunk width.
     "chunks": ["single", "split"],
     "chunk_tiles": ["even", "odd"],

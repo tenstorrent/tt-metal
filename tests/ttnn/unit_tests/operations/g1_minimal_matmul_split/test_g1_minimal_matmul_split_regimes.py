@@ -31,9 +31,9 @@ def _grid_ok(device):
         pytest.skip(f"regime expectations assume a grid >= 8 x 8, got {g.x} x {g.y}")
 
 
-def _plan(device, a_shape, b_shape, chunks, epilogue="none", bias=None):
-    a = ttnn.from_torch(torch.zeros(a_shape), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
-    b = ttnn.from_torch(torch.zeros(b_shape), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+def _plan(device, a_shape, b_shape, chunks, epilogue="none", bias=None, a_dtype=ttnn.bfloat16, b_dtype=ttnn.bfloat16):
+    a = ttnn.from_torch(torch.zeros(a_shape), dtype=a_dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    b = ttnn.from_torch(torch.zeros(b_shape), dtype=b_dtype, layout=ttnn.TILE_LAYOUT, device=device)
     n_out = b_shape[-1] // (2 if epilogue == "swiglu" else 1)
     out_shape = ttnn.Shape(list(a_shape[:-1]) + [n_out // chunks])
     outs = [
@@ -42,7 +42,7 @@ def _plan(device, a_shape, b_shape, chunks, epilogue="none", bias=None):
     ]
     row = None
     if epilogue == "bias" or bias:
-        row = ttnn.from_torch(torch.zeros(1, b_shape[-1]), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+        row = ttnn.from_torch(torch.zeros(1, b_shape[-1]), dtype=b_dtype, layout=ttnn.TILE_LAYOUT, device=device)
     geom, grid, blk, _ = pd.plan(a, b, outs, True, device, epilogue=epilogue, row=row)
     return geom, grid, blk
 
@@ -78,23 +78,30 @@ def test_deep_k_walks_k_blocks(device):
     assert blk.num_k_blocks > 1, blk
 
 
-def _run(device, a_shape, b_shape, chunks, bias=False, swiglu=False, gelu=False):
+def _ref_cast(x, dtype):
+    """The host value a device tensor of `dtype` holds (fp32 stays fp32; bf16 / bfloat8_b references round to bf16)."""
+    return x.float() if dtype == ttnn.float32 else x.to(torch.bfloat16).float()
+
+
+def _run(
+    device, a_shape, b_shape, chunks, bias=False, swiglu=False, gelu=False, a_dtype=ttnn.bfloat16, b_dtype=ttnn.bfloat16
+):
     torch.manual_seed(7)
     A = torch.randn(a_shape)
     B = torch.randn(b_shape) / math.sqrt(b_shape[-2])
-    tt_a = ttnn.from_torch(A, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
-    tt_b = ttnn.from_torch(B, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    tt_a = ttnn.from_torch(A, dtype=a_dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    tt_b = ttnn.from_torch(B, dtype=b_dtype, layout=ttnn.TILE_LAYOUT, device=device)
     kwargs = dict(
         chunks=chunks,
         compute_kernel_config=ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
         ),
     )
-    y = A.to(torch.bfloat16).float() @ B.to(torch.bfloat16).float()
-    if bias:
+    y = _ref_cast(A, a_dtype) @ _ref_cast(B, b_dtype)
+    if bias:  # the bias in B's dtype (the golden cartesian's convention)
         row = torch.randn(1, b_shape[-1]) * 0.5
-        kwargs["bias_tensor"] = ttnn.from_torch(row, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
-        y = y + row.to(torch.bfloat16).float().reshape(-1)
+        kwargs["bias_tensor"] = ttnn.from_torch(row, dtype=b_dtype, layout=ttnn.TILE_LAYOUT, device=device)
+        y = y + _ref_cast(row, b_dtype).reshape(-1)
     if gelu:
         kwargs["fused_activation"] = (ttnn.UnaryOpType.GELU, False)
         y = torch.nn.functional.gelu(y)  # exact (erf)
@@ -104,14 +111,15 @@ def _run(device, a_shape, b_shape, chunks, bias=False, swiglu=False, gelu=False)
         t = y.reshape(*lead, n // (2 * TILE), 2, TILE)
         y = (torch.nn.functional.silu(t[..., 0, :]) * t[..., 1, :]).reshape(*lead, n // 2)
     outs = g1_minimal_matmul_split(tt_a, tt_b, **kwargs)
+    assert all(o.dtype == a_dtype for o in outs)
     for out, exp in zip(outs, torch.chunk(y, chunks, dim=-1)):
         check_output(
             out,
             exp.contiguous(),
             shape=list(exp.shape),
-            dtype=ttnn.bfloat16,
+            dtype=a_dtype,
             expected_layout=ttnn.TILE_LAYOUT,
-            tolerance=TOLERANCES[(ttnn.bfloat16, True)],
+            tolerance=TOLERANCES[(a_dtype, True)],
         )
 
 
@@ -201,3 +209,149 @@ def test_epilogue_regime(device, monkeypatch, knobs, a_shape, b_shape, chunks, b
     if knobs.get("NONE_RAW_WALK_MIN_RATIO") == 0.0:
         assert blk.num_k_blocks > 1 and blk.sb_w >= blk.sb_h, blk  # the raw walk's expressible shape
     _run(device, a_shape, b_shape, chunks, bias=bias, swiglu=activation == "swiglu", gelu=activation == "gelu")
+
+
+# ---------------------------------------------------------------------------
+# Refinement 2: fp32 weights and K not tile-aligned. tensor_k_tiles = ceil(K / 32); the padded K tile's A columns and
+# B rows are zero (ttnn.from_torch), so it is multiplied as is on every K-walk. fp32 B: cb_weight_tiles in B's format.
+# (knobs forced, shape, chunks, bias, activation, A dtype, B dtype, the regimes the plan may take, K-walk check)
+# ---------------------------------------------------------------------------
+_F32, _BF = ttnn.float32, ttnn.bfloat16
+FORMAT_CASES = [
+    # K not tile-aligned
+    pytest.param({}, (3, 64, 100), (100, 640), 5, True, "none", _BF, _BF, None, "one_k_block", id="k100_one_k_block"),
+    pytest.param({}, (1, 512, 1000), (1000, 1536), 3, True, "gelu", _BF, _BF, {"R1a"}, None, id="k1000_r1a_bias_gelu"),
+    pytest.param({}, (1, 256, 1500), (1500, 3072), 3, False, "none", _BF, _BF, {"R1b-bank"}, None, id="k1500_bank"),
+    pytest.param(
+        {}, (1, 256, 1500), (1500, 3072), 3, True, "swiglu", _BF, _BF, {"R1b-bank"}, None, id="k1500_bank_bias_xchg"
+    ),
+    pytest.param(
+        {}, (1, 1, 2040), (2040, 2176), 17, True, "none", _BF, _BF, {"R1b-bank"}, None, id="k2040_m1_17chunks"
+    ),
+    pytest.param(
+        {"OPERAND_MCAST": False},
+        (1, 1, 4096, 250),
+        (250, 384),
+        3,
+        True,
+        "none",
+        _BF,
+        _BF,
+        {"R1e", "R1"},
+        None,
+        id="k250_tall_r1e_bias",
+    ),
+    pytest.param(
+        {"NONE_RAW_WALK": False},
+        (1, 64, 8180),
+        (8180, 256),
+        1,
+        False,
+        "none",
+        _BF,
+        _BF,
+        None,
+        "multi_k_block",
+        id="k8180_deep_helper_walk",
+    ),
+    pytest.param(
+        {"NONE_RAW_WALK_MIN_RATIO": 0.0},
+        (1, 64, 8180),
+        (8180, 256),
+        1,
+        False,
+        "none",
+        _BF,
+        _BF,
+        None,
+        "multi_k_block",
+        id="k8180_deep_raw_walk",
+    ),
+    # fp32 B (bf16 A, and fp32 A x fp32 B — the stock dtype test)
+    # 4 KB B tiles double the weight bytes: the cost model may move this shape to the bank-run stream
+    pytest.param(
+        {}, (1, 512, 1024), (1024, 1536), 3, True, "none", _BF, _F32, {"R1a", "R1b-bank"}, None, id="fp32b_r1a_bias"
+    ),
+    pytest.param({}, (1, 512, 1024), (1024, 1536), 3, False, "gelu", _F32, _F32, {"R1a"}, None, id="fp32ab_r1a_gelu"),
+    pytest.param({}, (1, 256, 1536), (1536, 3072), 3, False, "none", _BF, _F32, {"R1b-bank"}, None, id="fp32b_bank"),
+    pytest.param(
+        {}, (1, 256, 1536), (1536, 3072), 3, True, "swiglu", _BF, _F32, {"R1b-bank"}, None, id="fp32b_bank_bias_xchg"
+    ),
+    pytest.param(
+        {}, (1, 1, 2048), (2048, 2176), 17, True, "none", _F32, _F32, {"R1b-bank"}, None, id="fp32ab_m1_17chunks_bias"
+    ),
+    pytest.param(
+        {"OPERAND_MCAST": False},
+        (1, 1, 4096, 256),
+        (256, 384),
+        3,
+        True,
+        "swiglu",
+        _BF,
+        _F32,
+        {"R1e", "R1"},
+        None,
+        id="fp32b_tall_r1e_bias_swiglu",
+    ),
+    pytest.param(
+        {"NONE_RAW_WALK_MIN_RATIO": 0.0},
+        (1, 64, 8192),
+        (8192, 256),
+        1,
+        False,
+        "none",
+        _BF,
+        _F32,
+        None,
+        "multi_k_block",
+        id="fp32b_deep_raw_walk",
+    ),
+    # both at once
+    pytest.param(
+        {},
+        (1, 256, 1500),
+        (1500, 3072),
+        3,
+        True,
+        "gelu",
+        _BF,
+        _F32,
+        {"R1b-bank"},
+        None,
+        id="fp32b_k1500_bank_bias_gelu",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "knobs, a_shape, b_shape, chunks, bias, activation, a_dtype, b_dtype, expected, kwalk", FORMAT_CASES
+)
+def test_format_regime(
+    device, monkeypatch, knobs, a_shape, b_shape, chunks, bias, activation, a_dtype, b_dtype, expected, kwalk
+):
+    _grid_ok(device)
+    for name, value in knobs.items():
+        monkeypatch.setattr(pd, name, value)
+    epilogue = "swiglu" if activation == "swiglu" else ("bias" if bias else "none")
+    geom, grid, blk = _plan(device, a_shape, b_shape, chunks, epilogue, bias=bias, a_dtype=a_dtype, b_dtype=b_dtype)
+    assert geom.tensor_k_tiles == -(-a_shape[-1] // TILE)
+    assert geom.b_tile_bytes == ttnn.tile_size(b_dtype)
+    if expected is not None:
+        if "R1b-bank" in expected and not geom.b_banks:
+            pytest.skip("B is not bank-run streamable on this device")
+        assert pd.regime(geom, grid, blk) in expected, (grid, blk)
+    if kwalk == "one_k_block":
+        assert blk.num_k_blocks == 1, blk
+    elif kwalk == "multi_k_block":
+        assert blk.num_k_blocks > 1, blk
+    _run(
+        device,
+        a_shape,
+        b_shape,
+        chunks,
+        bias=bias,
+        swiglu=activation == "swiglu",
+        gelu=activation == "gelu",
+        a_dtype=a_dtype,
+        b_dtype=b_dtype,
+    )
