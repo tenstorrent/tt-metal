@@ -33,6 +33,7 @@ import ttnn
 from models.demos.qwen38_flash_next.perf import instrument
 from models.demos.qwen38_flash_next.tests import hf_reference as ref
 from models.demos.qwen38_flash_next.tests.galaxy import GALAXY_MESH, parametrize_galaxy, to_rows
+from models.demos.qwen38_flash_next.tt.fused import moe_ksum
 from models.demos.qwen38_flash_next.tt.moe import (
     EXPERT_WEIGHTS,
     MoEConfig,
@@ -239,11 +240,12 @@ def _device_ops(call):
 
 @torch.no_grad()
 @parametrize_galaxy(trace_region_size=TRACE_REGION_BYTES)
-@pytest.mark.parametrize("path", ["eltwise", "glue"])
-@pytest.mark.parametrize("tokens_per_row", [1, SLOT_DECODE_TOKENS_PER_ROW, 32], ids=lambda n: f"{n}-per-row")
+@pytest.mark.parametrize("path", ["eltwise", "glue", "fused", "fused-c2", "fused-c4", "fused-c8"])
+@pytest.mark.parametrize("tokens_per_row", [1, SLOT_DECODE_TOKENS_PER_ROW, 8, 12, 16, 32], ids=lambda n: f"{n}-per-row")
 def test_weighted_sum_latency(mesh_device, tokens_per_row, path):
     """The routed path's weighted sum over k alone: eltwise (tilize, weights to [k, 1, N, 1], mul, sum over k) vs
-    decode_glue's (flat tilize, weights x expand, x mask, selector matmul), on the combine output [k, 1, N, H]
+    decode_glue's (flat tilize, weights x expand, x mask, selector matmul) vs fused (tt/fused/moe_ksum.py, one
+    program), on the combine output [k, 1, N, H]
     (ROW_MAJOR) and the routing weights [1, 1, N, k] (TILE), in L1 as decode_l1 keeps them. Per call: traced replay
     time, TT-NN calls from Python and device operations launched."""
     cfg = ref.text_config()
@@ -265,6 +267,10 @@ def test_weighted_sum_latency(mesh_device, tokens_per_row, path):
     expand, mask = (put(c, ttnn.TILE_LAYOUT) for c in weight_selector_constants(k, n))
     if path == "glue":
         call = lambda: weighted_sum_over_k(combined, weights, expand, mask, mem)
+    elif path.startswith("fused"):
+        # fused: moe_ksum.COLS_PER_CORE; fused-c<n>: n output columns per core
+        cols = int(path.split("-c")[1]) if "-c" in path else None
+        call = lambda: moe_ksum.weighted_k_sum(combined, weights, mem, cols_per_core=cols)
     else:
         call = lambda: weighted_sum_eltwise(combined, weights, mem)
     ms = replay_ms(mesh_device, call)
@@ -451,6 +457,60 @@ def test_bfp4_decode_configs_latency(mesh_device, monkeypatch, target, configs):
     print(
         f"MOE_BFP4_CONFIGS_LATENCY target={target} configs={configs} us_per_call={ms * 1e3:.1f} "
         f"ms_per_48_layers={ms * 48:.2f}",
+        flush=True,
+    )
+    _free([x, indices, weights])
+
+
+# The fused weighted sum over k (MoEConfig.fused_ksum) on the serving decode MoE (bfp4 experts, multicore router with
+# the fused router tail, fused shared expert, decode L1 / glue, tuned decode matmul configs), slot decode, traced, per
+# layer, with the fused k-sum off and on (fused-ksum-c<n>: n output columns per core, moe_ksum.COLS_PER_CORE):
+#
+#   pytest models/demos/qwen38_flash_next/tests/test_galaxy_moe_a2a_latency.py -k fused_ksum_moe_latency -s \
+#       | grep MOE_FUSED_KSUM_LATENCY
+@torch.no_grad()
+@parametrize_galaxy(trace_region_size=TRACE_REGION_BYTES)
+@pytest.mark.parametrize(
+    "fused_ksum, cols_per_core",
+    [(False, None), (True, None), (True, 2), (True, 4), (True, 8)],
+    ids=["glue", "fused-ksum", "fused-ksum-c2", "fused-ksum-c4", "fused-ksum-c8"],
+)
+@pytest.mark.parametrize("target", ["routed", "moe"])
+def test_fused_ksum_moe_latency(mesh_device, monkeypatch, target, fused_ksum, cols_per_core):
+    if cols_per_core is not None:
+        monkeypatch.setattr(moe_ksum, "COLS_PER_CORE", cols_per_core)
+    rows = mesh_device.shape[0]
+    cfg = ref.text_config()
+    gate_up_dtype, down_dtype = EXPERT_WEIGHTS["bfp4"]
+    moe_cfg = MoEConfig(
+        hidden=cfg.hidden_size,
+        n_experts=cfg.num_experts,
+        top_k=cfg.num_experts_per_tok,
+        inter=cfg.moe_intermediate_size,
+        shared_inter=cfg.shared_expert_intermediate_size,
+        norm_topk_prob=cfg.norm_topk_prob,
+        multicore_router=True,
+        expert_dtype=gate_up_dtype,
+        expert_down_dtype=down_dtype,
+        fused_shared_expert=True,
+        decode_l1=True,
+        decode_glue=True,
+        fused_router_tail=True,
+        fused_ksum=fused_ksum,
+        decode_matmul_configs=True,
+    )
+    moe = Qwen38MoE(mesh_device, moe_cfg, ref.state_dict(ref.moe(cfg)))
+    x = to_rows(mesh_device, torch.randn(rows, 1, SLOT_DECODE_TOKENS_PER_ROW, cfg.hidden_size).to(torch.bfloat16))
+    indices, weights = moe.route(x)
+    if target == "routed":
+        call = lambda: moe._routed_partial(x, indices, weights)
+    else:
+        call = lambda: moe.forward(x)
+    ms = replay_ms(mesh_device, call)
+    variant = "glue" if not fused_ksum else f"fused-ksum cols_per_core={moe_ksum.COLS_PER_CORE}"
+    print(
+        f"MOE_FUSED_KSUM_LATENCY target={target} variant={variant} "
+        f"us_per_call={ms * 1e3:.1f} ms_per_48_layers={ms * 48:.2f}",
         flush=True,
     )
     _free([x, indices, weights])

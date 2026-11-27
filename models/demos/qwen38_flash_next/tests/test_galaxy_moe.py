@@ -19,8 +19,8 @@ from models.demos.qwen38_flash_next.tests import hf_reference as ref
 from models.demos.qwen38_flash_next.tests.galaxy import assert_rows_match, parametrize_galaxy, pcc, per_device, to_rows
 from models.demos.qwen38_flash_next.tt.moe import (
     COMPUTE_HIFI2,
-    ROUTER_FUSED_TAIL,
     EXPERT_WEIGHTS,
+    ROUTER_FUSED_TAIL,
     MoEConfig,
     Qwen38MoE,
     split_experts,
@@ -1156,3 +1156,112 @@ def test_prebuilt_expert_cache_matches_checkpoint(mesh_device, tmp_path):
     a, b = per_device(mesh_device, from_cache.forward(x)), per_device(mesh_device, from_ckpt.forward(x))
     print(f"BFP4_EXPERT_CACHE prebuilt vs checkpoint: max_abs_diff={(a - b).abs().max().item():.3g}", flush=True)
     torch.testing.assert_close(a, b, rtol=0, atol=0)
+
+
+# The decode MoE's weighted sum over k as one program (tt/fused/moe_ksum.py, MoEConfig.fused_ksum).
+@torch.no_grad()
+@parametrize_galaxy()
+@pytest.mark.parametrize("cols_per_core", [1, 2, 4, 8], ids=lambda c: f"c{c}")
+@pytest.mark.parametrize("tokens", [1, 4, 32])
+def test_fused_ksum_matches_glue(mesh_device, tokens, cols_per_core):
+    """moe_ksum.weighted_k_sum vs weighted_sum_over_k (the decode_glue path) on the same combine output [k, 1, N, H]
+    (ROW_MAJOR, L1) and routing weights [1, 1, N, k] (TILE): the same selector matmul, so the same values within the
+    fp32 accumulation order."""
+    from models.demos.qwen38_flash_next.tt.fused import moe_ksum
+    from models.demos.qwen38_flash_next.tt.moe import weight_selector_constants, weighted_sum_over_k
+
+    cfg = ref.text_config()
+    k, hidden = cfg.num_experts_per_tok, cfg.hidden_size
+    mem = ttnn.L1_MEMORY_CONFIG
+    g = torch.Generator().manual_seed(5)
+
+    def put(t, layout):
+        return ttnn.from_torch(
+            t,
+            device=mesh_device,
+            dtype=ttnn.bfloat16,
+            layout=layout,
+            memory_config=mem,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+        )
+
+    combined_t = torch.randn(k, 1, tokens, hidden, generator=g).to(torch.bfloat16)
+    weights_t = torch.rand(1, 1, tokens, k, generator=g).to(torch.bfloat16)
+    combined, weights = put(combined_t, ttnn.ROW_MAJOR_LAYOUT), put(weights_t, ttnn.TILE_LAYOUT)
+    expand, mask = (put(c, ttnn.TILE_LAYOUT) for c in weight_selector_constants(k, tokens))
+    fused = per_device(mesh_device, moe_ksum.weighted_k_sum(combined, weights, mem, cols_per_core=cols_per_core))
+    glue = per_device(mesh_device, weighted_sum_over_k(combined, weights, expand, mask, mem))
+    reference = torch.einsum("tj,jth->th", weights_t[0, 0].float(), combined_t[:, 0].float())
+    rows, cols = mesh_device.shape
+    worst_glue = min(pcc(fused[r, c], glue[r, c]) for r in range(rows) for c in range(cols))
+    worst_ref = min(pcc(fused[r, c], reference) for r in range(rows) for c in range(cols))
+    max_diff = (fused - glue).abs().max().item()
+    print(
+        f"TEN102_KSUM N={tokens} cols_per_core={cols_per_core}: vs glue worst PCC {worst_glue:.6f} max abs diff {max_diff:.3g} identical "
+        f"{torch.equal(fused, glue)}; vs torch worst PCC {worst_ref:.6f}"
+    )
+    assert worst_glue >= 0.9999, f"fused k-sum vs the glue path: PCC {worst_glue:.6f}"
+    assert worst_ref >= 0.999, f"fused k-sum vs torch: PCC {worst_ref:.6f}"
+
+
+@torch.no_grad()
+@parametrize_galaxy()
+@pytest.mark.parametrize("cols_per_core", [1, 8], ids=lambda c: f"c{c}")
+def test_fused_ksum_rows_bitwise_across_token_counts(mesh_device, cols_per_core):
+    """A token's row of the fused k-sum is bitwise the same whatever the row's token count N (plain decode's 4, the
+    verify step's 8 .. 16, 32): its k terms sit one per K tile at its own row for every N. The first 4 tokens get the
+    same combine rows and routing weights at every N; their output rows must be identical."""
+    from models.demos.qwen38_flash_next.tt.fused import moe_ksum
+
+    cfg = ref.text_config()
+    k, hidden = cfg.num_experts_per_tok, cfg.hidden_size
+    mem = ttnn.L1_MEMORY_CONFIG
+    g = torch.Generator().manual_seed(11)
+    common = 4
+    slots = torch.randn(k, 1, 32, hidden, generator=g).to(torch.bfloat16)
+    w = torch.rand(1, 1, 32, k, generator=g).to(torch.bfloat16)
+
+    def put(t, layout):
+        return ttnn.from_torch(
+            t,
+            device=mesh_device,
+            dtype=ttnn.bfloat16,
+            layout=layout,
+            memory_config=mem,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+        )
+
+    rows = {}
+    for n in (4, 8, 12, 16, 32):
+        combined, weights = put(slots[:, :, :n].contiguous(), ttnn.ROW_MAJOR_LAYOUT), put(w[:, :, :n], ttnn.TILE_LAYOUT)
+        out = per_device(mesh_device, moe_ksum.weighted_k_sum(combined, weights, mem, cols_per_core=cols_per_core))
+        rows[n] = out[..., :common, :]
+    for n, r in rows.items():
+        assert torch.equal(r, rows[4]), f"rows of the first {common} tokens differ between N=4 and N={n}"
+    print(f"TEN102_KSUM bitwise rows across N = {sorted(rows)} (cols_per_core={cols_per_core}): identical")
+
+
+@torch.no_grad()
+@parametrize_galaxy(trace_region_size=MOE_TRACE_REGION_BYTES)
+def test_fused_ksum_moe_in_trace(mesh_device):
+    """The serving decode MoE with the fused k-sum vs without (4 tokens per row), and captured in a trace: replay ==
+    eager."""
+    tokens = 4
+    _cfg, hf_moe, default, x, x_tt = _setup(
+        mesh_device, 512, tokens, multicore_router=True, fused_shared_expert=True, decode_l1=True, decode_glue=True
+    )
+    fused = Qwen38MoE(mesh_device, dataclasses.replace(default.cfg, fused_ksum=True), ref.state_dict(hf_moe))
+    baseline = per_device(mesh_device, default.forward(x_tt))
+    eager = per_device(mesh_device, fused.forward(x_tt))
+    rows, cols = mesh_device.shape
+    worst = min(pcc(eager[r, c], baseline[r, c]) for r in range(rows) for c in range(cols))
+    trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+    traced = fused.forward(x_tt)
+    ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
+    for _ in range(3):
+        ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=True)
+        assert torch.equal(per_device(mesh_device, traced), eager), "trace replay differs from the eager call"
+    ttnn.release_trace(mesh_device, trace_id)
+    ttnn.deallocate(traced)
+    print(f"TEN102_KSUM MoE: vs the glue path worst PCC {worst:.6f}; trace replay == eager")
+    assert worst >= 0.9999, f"MoE with the fused k-sum vs without: PCC {worst:.6f}"

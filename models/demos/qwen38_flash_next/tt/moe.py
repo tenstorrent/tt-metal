@@ -30,6 +30,7 @@ from loguru import logger
 import ttnn
 from models.demos.blackhole.qwen36.tt import tp_common as tpc
 from models.demos.qwen38_flash_next.sim import PACKER_L1_ACC
+from models.demos.qwen38_flash_next.tt.fused import moe_ksum
 from models.demos.qwen38_flash_next.tt.fused import router_tail as fused_router_tail
 from models.demos.qwen38_flash_next.tt.matmul_configs import (
     DECODE_CONFIGS,
@@ -341,6 +342,9 @@ class MoEConfig:
     # Decode (one tile row of tokens): the router tail after the router matmul as one program
     # (tt/fused/router_tail.py) instead of the selection below; ROW_MAJOR uint16 ids, as all_to_all_dispatch takes them.
     fused_router_tail: bool = False
+    # Decode with decode_glue: the weighted sum over k after the combine as one program (tt/fused/moe_ksum.py) instead
+    # of weighted_sum_over_k's tilize, two selector ops and matmul.
+    fused_ksum: bool = False
     # Decode (one tile row of dispatched tokens): the routed gate / up projections on the program config of
     # tt/matmul_configs.py instead of the default matmul program.
     decode_matmul_configs: bool = False
@@ -374,6 +378,7 @@ class MoEConfig:
             decode_l1=getattr(args, "moe_decode_l1", False),
             decode_glue=getattr(args, "moe_decode_glue", False),
             fused_router_tail=getattr(args, "moe_fused_router_tail", False),
+            fused_ksum=getattr(args, "moe_fused_ksum", False),
             decode_matmul_configs=getattr(args, "moe_decode_matmul_configs", False),
         )
         kw.update(overrides)
@@ -968,8 +973,11 @@ class Qwen38MoE:
         ttnn.deallocate(metadata)
 
         if cfg.decode_glue and n <= ttnn.TILE_SIZE:
-            expand, mask = self._weight_selector(n)
-            partial = weighted_sum_over_k(combined, weights, expand, mask, mem)
+            if cfg.fused_ksum and moe_ksum.supports(combined, weights):
+                partial = moe_ksum.weighted_k_sum(combined, weights, mem)
+            else:
+                expand, mask = self._weight_selector(n)
+                partial = weighted_sum_over_k(combined, weights, expand, mask, mem)
             ttnn.deallocate(combined)
             return partial
 
