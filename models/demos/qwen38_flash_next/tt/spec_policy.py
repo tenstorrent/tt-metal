@@ -44,14 +44,15 @@ class StepCost:
     """Linear model of a step's time, ms, by width k and live users (estimates until a measured table replaces it):
     plain_ms for k = 0 (a plain decode step); a verify step adds verify_fixed_ms (verify inputs, slot selection, scan
     overhead), per_row_ms per extra row (live users x k: mostly MoE) and draft_ms per draft depth (the MTP head and its
-    chain). Defaults [E, 2026-11-25]: plain 83 ms (48 layers, traced, 11-23 e2e [M]); ~11 ms per extra input at 32
-    live users (4-layer stack x 12, Round 6 estimate) = 0.34 ms per row; 2.5-4 ms per draft depth (upstream TP8
-    drafters 2.3-3 ms)."""
+    chain). Defaults [D, 2026-11-27]: fitted to the 48-layer e2e (real checkpoint, ISL 1024, 32 users, traced, MTP):
+    plain step 72.4 ms, full verify steps 94.3 / 110.0 / 120.2 ms at k = 1 / 2 / 3 [M] -> fixed 8.9, 0.27 ms per
+    extra row (8.5 ms per extra input at 32 users), 4.5 ms per draft depth (the chain's device time per depth [M]);
+    within 0.5 ms at k = 1 and 3, 2.4 ms under at k = 2."""
 
-    plain_ms: float = 83.0
-    verify_fixed_ms: float = 12.0
-    per_row_ms: float = 0.34
-    draft_ms: float = 4.0
+    plain_ms: float = 72.4
+    verify_fixed_ms: float = 8.9
+    per_row_ms: float = 0.27
+    draft_ms: float = 4.5
 
     def ms(self, k, live):
         if k == 0:
