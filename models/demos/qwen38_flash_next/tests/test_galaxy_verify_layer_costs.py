@@ -28,6 +28,7 @@ extra_ms=..` lines and, per layer kind, the extra per layer scaled to the model'
 """
 
 import time
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -40,6 +41,8 @@ from models.demos.qwen38_flash_next.tt.slot_trace import TRACE_REGION_SIZE
 from models.demos.qwen38_flash_next.tt.spec_verify import VerifyPass
 
 REPLAYS = 20
+REAL_ISL, REAL_MAX_SEQ_LEN = 1024, 2048  # e2e48_scan's
+REAL_KS = (1, 3)
 MODEL_GDN_LAYERS, MODEL_ATTENTION_LAYERS = 36, 12  # Qwen3.8-Flash-Next's 48 layers
 
 
@@ -70,8 +73,8 @@ def layer_kind(layer):
     return kind + ("+ple" if layer.ple is not None else "")
 
 
-def _setup(mesh_device, k):
-    """The stack after a prefill with every verify-row path on and its prefix slots for k drafts -> (model, gen, cfg)."""
+def _random_stack(mesh_device):
+    """The 4-layer random stack of test_galaxy_slots after a short prefill -> (model, gen, vocab)."""
     from models.demos.qwen38_flash_next.tests.test_galaxy_slots import _model
     from models.demos.qwen38_flash_next.tests.test_galaxy_speculative import _repeating_prompts
     from models.demos.qwen38_flash_next.tt.generator import Qwen38FlashNextGenerator
@@ -79,6 +82,28 @@ def _setup(mesh_device, k):
     model, _, cfg = _model(mesh_device)
     gen = Qwen38FlashNextGenerator(model)
     gen.prefill_forward(_repeating_prompts(min(cfg.vocab_size, 2000), torch.Generator().manual_seed(41)))
+    return model, gen, cfg.vocab_size
+
+
+def _real_checkpoint(mesh_device, n_layers):
+    """The first n_layers of the real checkpoint (512 experts) after a prefill of the e2e bench's prompts: 32 users,
+    ISL 1024, a distinct report passage each (perf/bench.py long_text_tokens), max_seq_len 2048 as e2e48_scan's
+    (isl 1024 + osl 64 + k 3, rounded up to 1024) -> (model, gen, vocab)."""
+    from transformers import AutoTokenizer
+
+    from models.demos.qwen38_flash_next.perf import bench
+    from models.demos.qwen38_flash_next.tt.generator import Qwen38FlashNextGenerator
+
+    gen = Qwen38FlashNextGenerator.from_pretrained(mesh_device, n_layers=n_layers, max_seq_len=REAL_MAX_SEQ_LEN)
+    model = gen.model
+    tokenizer = AutoTokenizer.from_pretrained(model.args.CKPT_DIR)
+    ids = bench.long_text_tokens(tokenizer, model.rows * model.cols, REAL_ISL)
+    gen.prefill_forward([row for row in ids])
+    return model, gen, model.args.vocab_size
+
+
+def _enable_verify_rows(model, k):
+    """Every verify-row path on (GDN prefix scan, attention P3 + P4, PLE rows) with prefix slots for k drafts."""
     for layer in model.layers:
         if layer.is_linear:
             layer.attention.prefix_scan = True
@@ -91,17 +116,6 @@ def _setup(mesh_device, k):
         ready = layer.attention.scan_ready if layer.is_linear else layer.attention_scan_ready
         assert ready, f"layer {layer.layer_idx}: verify-row path not ready"
         assert layer.ple is None or layer.ple_scan_ready, f"layer {layer.layer_idx}: PLE rows not ready"
-    return model, gen, cfg
-
-
-def _part_rows(name, kind, decode_ms, verify_ms, k):
-    extra = verify_ms - decode_ms
-    print(
-        f"LAYER_COST k={k} part={name} kind={kind} decode_ms={decode_ms:.4f} verify_ms={verify_ms:.4f} "
-        f"extra_ms={extra:.4f}",
-        flush=True,
-    )
-    return extra
 
 
 @torch.no_grad()
@@ -110,9 +124,33 @@ def _part_rows(name, kind, decode_ms, verify_ms, k):
 @pytest.mark.skipif(ON_SIMULATOR, reason="sparse_sdpa: hardware only")
 @pytest.mark.parametrize("k", [1, 3])
 def test_verify_pass_costs_by_part(mesh_device, k):
+    model, gen, vocab = _random_stack(mesh_device)
+    _enable_verify_rows(model, k)
+    _costs_by_part(mesh_device, model, gen, vocab, k, stack="random4")
+
+
+@torch.no_grad()
+@parametrize_galaxy(trace_region_size=TRACE_REGION_SIZE)
+@pytest.mark.timeout(3600)
+@pytest.mark.skipif(ON_SIMULATOR, reason="sparse_sdpa: hardware only")
+@pytest.mark.parametrize("n_layers", [12, 24])
+def test_verify_pass_costs_real_checkpoint(mesh_device, n_layers):
+    """As test_verify_pass_costs_by_part on the first n_layers of the real checkpoint (512 experts, ISL 1024, 32
+    users): the 4-layer random stack explains ~21 of the 48-layer step's ~61 ms over plain (2026-11-26 night); whether
+    the rest grows with depth (12 vs 24) or sits between the layers (pass vs the sum of the layer parts). Slots for
+    k = 3, as e2e48_scan's (k 1 2 3); k = 1 and 3 on one model load."""
+    model, gen, vocab = _real_checkpoint(mesh_device, n_layers)
+    _enable_verify_rows(model, max(REAL_KS))
+    for k in REAL_KS:
+        _costs_by_part(mesh_device, model, gen, vocab, k, stack=f"real{n_layers}")
+
+
+def _costs_by_part(mesh_device, model, gen, vocab, k, stack):
+    """Traced device time of each part of a k-draft verify pass vs a plain step (LAYER_COST lines) and the extras
+    scaled to 48 layers (LAYER_COST_48L)."""
     from models.demos.qwen38_flash_next.tests.test_galaxy_attention_verify_slots import _pass
 
-    model, gen, cfg = _setup(mesh_device, k)
+    cfg = SimpleNamespace(vocab_size=vocab)  # what _pass reads
     owned = []
     inputs, steps = _pass(model, gen, cfg, k + 1, seed=7, owned=owned)
     plain = steps[0]
@@ -131,7 +169,7 @@ def test_verify_pass_costs_by_part(mesh_device, k):
     def both(name, kind, make):
         """make(mode) -> fn returning its new tensors; None skips that mode (0 ms)."""
         ms = {m: (time_traced(mesh_device, make(m)) if make(m) is not None else 0.0) for m in passes}
-        extra[name] = (kind, _part_rows(name, kind, ms["decode"], ms["verify"], k))
+        extra[name] = (kind, _part_rows(name, kind, ms["decode"], ms["verify"], k, stack))
 
     def unpack(mode):
         def fn():
@@ -174,8 +212,9 @@ def test_verify_pass_costs_by_part(mesh_device, k):
     owned += list(out.values())
     both("head", "pass", lambda m: lambda: list(model._verify_greedy(out[m])))
 
-    # Per layer kind: the mixer's (and PLE's) extra per layer, scaled to the model's layer counts. The stack's MoE has
-    # 64 experts: its extra is reported, not scaled (the 512-expert MoE's is test_galaxy_moe_verify_rows').
+    # Per layer kind: the mixer's (and PLE's) extra per layer, scaled to the model's layer counts. The random stack's
+    # MoE has 64 experts: its extra is reported, not scaled (the 512-expert MoE's is test_galaxy_moe_verify_rows');
+    # the real checkpoint's is scaled.
     def mean(names):
         vals = [extra[n][1] for n in names]
         return sum(vals) / len(vals) if vals else 0.0
@@ -196,11 +235,15 @@ def test_verify_pass_costs_by_part(mesh_device, k):
     )
     ple = sum(e for n, (_, e) in extra.items() if n.endswith(".ple"))
     per_pass = sum(extra[n][1] for n in ("unpack", "rows", "embed", "head"))
+    moe = mean([n for n in extra if n.endswith(".moe")])
+    between = extra["pass"][1] - sum(extra[n][1] for n in layers) - extra["embed"][1]
+    moe_note = "MoE not scaled (64-expert stack)" if stack == "random4" else f"MoE {moe:.3f} x 48 = {moe * 48:.1f} ms"
     print(
-        f"LAYER_COST_48L k={k}: GDN mixer {gdn:.3f} ms/layer x {MODEL_GDN_LAYERS} = {gdn * MODEL_GDN_LAYERS:.1f} ms, "
+        f"LAYER_COST_48L k={k} stack={stack}: GDN mixer {gdn:.3f} ms/layer x {MODEL_GDN_LAYERS} = {gdn * MODEL_GDN_LAYERS:.1f} ms, "
         f"attention mixer {attn:.3f} x {MODEL_ATTENTION_LAYERS} = {attn * MODEL_ATTENTION_LAYERS:.1f} ms, "
         f"PLE {ple:.2f} ms (once), HC / norms / rest of a layer {rest:.3f} x 48 = {rest * 48:.1f} ms, per pass "
-        f"(unpack, rows, embed, head) {per_pass:.2f} ms; MoE not scaled (64-expert stack) [traced, extra over plain]",
+        f"(unpack, rows, embed, head) {per_pass:.2f} ms; {moe_note}; between the layers {between:.3f} ms on "
+        f"{len(layers)} layers (pass {extra['pass'][1]:.2f} ms) [traced, extra over plain]",
         flush=True,
     )
     for t in owned:
