@@ -56,14 +56,42 @@ Log `/home/smarton/fasth3/data/t773/out_time-243/run.log`. Steady ms/step over f
 - Block overlap at 10 s (fox, seed 0, 10 layers, min / mean): previous step 0.905 / 0.923; frozen from forward 2
   0.744 / 0.804; from forward 3 0.794 / 0.840; layer above 0.364 / 0.471; layer below 0.372 / 0.484.
 
-## Running now (both detached from run 2959)
+## Job 699, `time-158` (6 s, 22:10-22:15 PST, completed, exit 0)
 
-- `chain773`: job 699 = `time-158` (submitted 22:10 PST), then the gate (10 s share 2.16%: go on) and the dump
-  jobs `dump-158-city`, `dump-158-kitchen`, `dump-158-fox1`, `dump-243-city`.
-- `post773` (`tt-project/t773/post773.sh`, rc `tt-project/state/runs/2959/post773.rc`): waits for the chain, runs
-  `overlap.py mass` on the Q/K dumps, the job `det-158` (dense x2, sol x2, hostdelay x2, fox seed 0: repeat check,
-  PSNR Sol against dense, masks of all layers), then writes `/home/smarton/fasth3/data/t773/post773.report.txt`:
-  the share report, the overlap tables for 6 s and 10 s and where the masks of `time-158` and `det-158` first differ.
+Log `/home/smarton/fasth3/data/t773/out_time-158/run.log`. Steady ms/step over forwards 2-8, three gens per mode
+(two for `held`); whole clip = wall time of one warm gen:
+
+| mode | ms/step | against `sol` | per call | share of the step | whole clip |
+|---|---|---|---|---|---|
+| sol | 760, 765, 765 | | | | 7.32-7.41 s |
+| pre2x (whole pre-pass twice) | 782, 780, 781 | +16 | +0.32 ms | 2.1% | 7.52-7.54 s |
+| route2x | 767, 766, 767 | +2 | +0.04 ms | 0.3% | 7.40-7.46 s |
+| pool2x | 773, 771, 771 | +6 | +0.12 ms | 0.8% | 7.42-7.56 s |
+| gather2x | 768, 770, 770 | +5 | +0.10 ms | 0.7% | 7.43-7.57 s |
+| held (no pre-pass after forward 1) | 749, 755 | -13 | -0.26 ms | -1.7% | 7.37-7.40 s |
+
+- Synced stage medians in the cold gen: pool 0.53 ms, each gather 0.30 ms, route 0.55 ms, sparse op 8.01 ms.
+- `held` saves 13 ms/step at 6 s (0.1 s over 8 forwards by the step sum; the whole-clip time does not move: 7.37-7.40 s
+  against 7.32-7.41 s) and its video is 19.0 dB PSNR away from `sol`. It is the upper bound: it also drops the K/V
+  pooling and both gathers, which a reused or fixed mask cannot (the sparse op reads the pooled K and V). The part a
+  reused mask can skip (route + Q pooling) is at most 2 + 6 = 8 ms/step at 6 s and 8 + 15 = 23 ms/step at 10 s by
+  the duplication measure, where removing everything gained 0.
+- At 6 s Sol repeats: all 15 gens of `sol` and the 2x modes have one md5 (video and audio). At 10 s (job 696) no two
+  of them matched, while the two `held` gens did. So the run-to-run difference at 10 s comes from the per-call
+  pre-pass at that length (masks or pooled K/V differ between runs), not from the sparse op with a held mask. Not
+  followed up here; it bears on any PSNR compare of Sol at 10 s (#772).
+
+## Decision (22:50 PST 11-26): no-go, outcome rejected
+
+Stop rule of the 22:35 PST update: under 20 ms/step saved at 6 s by dropping or reusing the pre-pass means stop.
+Measured: 13 ms/step at 6 s, 0 at 10 s, both for the upper bound. So no mask reuse and no fixed per-model masks
+are built; `ab_6s`, `ab_10s` and `quality_5seeds` have nothing to compare. The sized gain of the plan (0.4-0.9 s per
+10 s clip) assumed 1 ms or more per call; the pre-pass costs 0.61 ms per call at 10 s and 0.32 ms at 6 s when
+doubled, and the step does not get shorter when it is removed.
+
+What was stopped: the drivers `chain773` and `post773` (by process group, 22:50 PST). Never submitted:
+`dump-158-fox1`, `dump-243-city`, `det-158`. Job 710 (`dump-158-kitchen`) was already running and ended by itself
+(completed, exit 0, 144 s). No job of this task is queued or running on blx04.
 
 ## Decision rule (coordinator update 21:34 PST)
 
@@ -71,11 +99,3 @@ Log `/home/smarton/fasth3/data/t773/out_time-243/run.log`. Steady ms/step over f
 - Else judge per candidate. Mask reuse removes only route + Q pooling: that part must be worth it (2% of the step,
   0.5 ms per call), and the reused mask must keep at least 95% of the fresh mask's kept mass; fixed masks: 95% on
   held-out prompts at no more than 1.3x Sol's density.
-
-## Next step
-
-When `ttp detach --check tt-project/state/runs/2959/post773.rc` no longer exits 1: read
-`/home/smarton/fasth3/data/t773/post773.report.txt` and `tt-project/t773/chain773.results`. Judge 6 s (`pre2x`
-share, `held` against `sol`), the overlap tables (95% of the kept mass), `det-158` (does dense repeat, PSNR). If
-`held` gains nothing at 6 s too: no-go, hand back the table and the numbers; no code is built. A failed job: quote
-its last 20 log lines and first error line before naming a cause.
