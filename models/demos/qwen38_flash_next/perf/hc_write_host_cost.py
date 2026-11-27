@@ -16,6 +16,7 @@ Also times one ttnn.add of the same residual for scale. Host-side only; the outp
 import argparse
 import statistics
 import time
+import zlib
 
 import torch
 
@@ -49,6 +50,21 @@ def _host_ms(mesh, launch, calls):
     return statistics.median(times) * 1e3
 
 
+def _program_hash(io, kernels, cbs, max_cores):
+    """A custom_program_hash that changes with everything the program is built from: the operands' shapes, dtypes and
+    memory configs (the token count among them), each kernel's source, cores and compile-time args, the CB sizes and the
+    core cap. One run times several token counts on one mesh, and generic_op reuses a cached program by this hash alone,
+    so a constant would replay one shape's program on another's operands."""
+    parts = [max_cores]
+    for t in io:
+        parts += [tuple(t.padded_shape), t.dtype, t.layout, t.memory_config()]
+    for k in kernels:
+        parts += [k.kernel_source, k.core_ranges, k.compile_time_args, k.named_compile_time_args, k.defines]
+    for cb in cbs:
+        parts += [cb.total_size, cb.core_ranges]
+    return zlib.crc32(repr(parts).encode()) | 0x5EED_0000_0000
+
+
 def _variant(max_cores=None, custom_hash=False):
     """Patch hc_write for one variant; returns an undo."""
     split, run = fp.split_work, fp.run
@@ -57,9 +73,11 @@ def _variant(max_cores=None, custom_hash=False):
         fp.split_work = lambda units, grid, cores=None: split(units, grid, max_cores)
     if custom_hash:
 
-        def hashed_run(io, kernels, cbs, semaphores=()):
+        def hashed_run(io, kernels, cbs, semaphores=(), common_args=()):
+            for kernel, args in common_args:
+                kernel.common_runtime_args = args
             descriptor = ttnn.ProgramDescriptor(kernels=list(kernels), semaphores=list(semaphores), cbs=list(cbs))
-            descriptor.custom_program_hash = 0x5EED0000 + (max_cores or 0)
+            descriptor.custom_program_hash = _program_hash(io, kernels, cbs, max_cores)
             return ttnn.generic_op(list(io), descriptor)
 
         fp.run = hashed_run

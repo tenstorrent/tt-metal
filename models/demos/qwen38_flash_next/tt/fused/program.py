@@ -14,6 +14,7 @@ After upstream's models/demos/blackhole/qwen38_flash_next/ttnn/fused/program.py 
 model uses.
 """
 
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
@@ -54,6 +55,15 @@ class CoreWork:
     core: ttnn.CoreCoord
     start: int
     count: int
+
+
+def device_key(tensor):
+    """What a cached program descriptor depends on besides the operands: the device's architecture and compute grid
+    (the work split, the core ranges and the kernels' grid_y). Part of every fused program's cache key, so devices of
+    another architecture or grid in the same process never share a descriptor."""
+    device = tensor.device()
+    grid = device.compute_with_storage_grid_size()
+    return str(device.arch()), grid.x, grid.y
 
 
 def split_work(units, grid, cores=None):
@@ -153,7 +163,20 @@ def noc_xy(mesh, core):
     return c.x, c.y
 
 
-def run(io_tensors: Sequence, kernels, cbs, semaphores=()):
-    """Inputs first, the pre-allocated output last; returns the output."""
-    descriptor = ttnn.ProgramDescriptor(kernels=list(kernels), semaphores=list(semaphores), cbs=list(cbs))
+# Held while a launch sets the common runtime args of cached kernel descriptors and copies them (run).
+_LAUNCH_LOCK = threading.Lock()
+
+
+def run(io_tensors: Sequence, kernels, cbs, semaphores=(), common_args=()):
+    """Inputs first, the pre-allocated output last; returns the output.
+
+    common_args: (kernel, args) pairs, this launch's common runtime args (buffer addresses) for kernels of kernels.
+    The fused programs cache their kernel descriptors per shape and share them across launches, model instances and
+    threads, so the args are set and the descriptors copied under one lock: ttnn.ProgramDescriptor copies them by value
+    (C++ SmallVector<KernelDescriptor>), and generic_op (which releases the GIL) reads only this launch's copy, so no
+    other launch's addresses can reach it."""
+    with _LAUNCH_LOCK:
+        for kernel, args in common_args:
+            kernel.common_runtime_args = args
+        descriptor = ttnn.ProgramDescriptor(kernels=list(kernels), semaphores=list(semaphores), cbs=list(cbs))
     return ttnn.generic_op(list(io_tensors), descriptor)

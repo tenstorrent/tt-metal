@@ -39,7 +39,13 @@ def supports(di, lowrank, inject):
 
 
 def _program(di, act, gains, lowrank, inject):
-    key = (tuple(di.padded_shape), lowrank, inject, *(repr(t.memory_config()) for t in (di, act, gains)))
+    key = (
+        fp.device_key(di),
+        tuple(di.padded_shape),
+        lowrank,
+        inject,
+        *(repr(t.memory_config()) for t in (di, act, gains)),
+    )
     cached = _PROGRAMS.get(key)
     if cached is not None:
         return cached
@@ -92,10 +98,12 @@ def hc_act(di, lowrank, inject, memory_config=ttnn.DRAM_MEMORY_CONFIG):
         else act  # the writer never writes it without inject: act's address keeps its accessor args valid
     )
     reader, writer, compute, cbs, split = _program(di, act, gains, lowrank, inject)
-    reader.common_runtime_args = [di.buffer_address(), *split]
-    writer.common_runtime_args = [act.buffer_address(), gains.buffer_address(), *split]
+    addresses = [
+        (reader, [di.buffer_address(), *split]),
+        (writer, [act.buffer_address(), gains.buffer_address(), *split]),
+    ]
     io = [di, gains, act] if inject else [di, act]  # the output last (fp.run); gains is written as well
-    fp.run(io, [reader, writer, compute], cbs)
+    fp.run(io, [reader, writer, compute], cbs, common_args=addresses)
     for t in (act, gains) if inject else (act,):
         t.update_tensor_topology(di.tensor_topology())  # generic_op leaves the allocation's default placement
     return act, (gains if inject else None)

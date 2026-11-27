@@ -42,7 +42,12 @@ def supports(gate, xn, streams):
 def _program(gate, xn, output, streams):
     """(reader, writer, compute, cbs, split) for these operands' shapes and memory configs, split = (units per core,
     cores with one more); the buffer addresses are set per launch."""
-    key = (tuple(gate.padded_shape), streams, *(repr(t.memory_config()) for t in (gate, xn, output)))
+    key = (
+        fp.device_key(gate),
+        tuple(gate.padded_shape),
+        streams,
+        *(repr(t.memory_config()) for t in (gate, xn, output)),
+    )
     cached = _PROGRAMS.get(key)
     if cached is not None:
         return cached
@@ -76,8 +81,10 @@ def hc_stream_sum(gate, xn, streams, memory_config=ttnn.DRAM_MEMORY_CONFIG):
     shape = (1, 1, gate.shape[-2], gate.shape[-1] // streams)
     output = ttnn.allocate_tensor_on_device(shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, gate.device(), memory_config)
     reader, writer, compute, cbs, split = _program(gate, xn, output, streams)
-    reader.common_runtime_args = [gate.buffer_address(), xn.buffer_address(), *split]
-    writer.common_runtime_args = [output.buffer_address(), *split]
-    fp.run([gate, xn, output], [reader, writer, compute], cbs)
+    addresses = [
+        (reader, [gate.buffer_address(), xn.buffer_address(), *split]),
+        (writer, [output.buffer_address(), *split]),
+    ]
+    fp.run([gate, xn, output], [reader, writer, compute], cbs, common_args=addresses)
     output.update_tensor_topology(gate.tensor_topology())  # generic_op leaves the allocation's default placement
     return output

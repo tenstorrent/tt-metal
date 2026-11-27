@@ -61,6 +61,7 @@ def _program(h, y, gains, streams):
     core order (fp.split_work), and a launch sets only common args (the buffer addresses and the split). generic_op
     re-applies every per-core arg on each launch, ~5 us per core (2026-11-25: 0.95 ms on 130 cores, 0.34 on 8)."""
     key = (
+        fp.device_key(h),
         tuple(h.padded_shape),
         tuple(y.padded_shape),
         streams,
@@ -102,8 +103,10 @@ def hc_write(h, y, gains, streams):
     assert h.shape[-1] == streams * y.shape[-1], f"residual {tuple(h.shape)} is not {streams} streams of {y.shape[-1]}"
     reader, writer, compute, cbs, split = _program(h, y, gains, streams)
     output = ttnn.allocate_tensor_on_device(h.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, h.device(), h.memory_config())
-    reader.common_runtime_args = [h.buffer_address(), y.buffer_address(), gains.buffer_address(), *split]
-    writer.common_runtime_args = [output.buffer_address(), *split]
-    fp.run([h, y, gains, output], [reader, writer, compute], cbs)
+    addresses = [
+        (reader, [h.buffer_address(), y.buffer_address(), gains.buffer_address(), *split]),
+        (writer, [output.buffer_address(), *split]),
+    ]
+    fp.run([h, y, gains, output], [reader, writer, compute], cbs, common_args=addresses)
     output.update_tensor_topology(h.tensor_topology())  # generic_op leaves the allocation's default placement
     return output

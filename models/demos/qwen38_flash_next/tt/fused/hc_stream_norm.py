@@ -24,6 +24,11 @@ NAME = "hc_stream_norm"
 KERNELS = {k: fp.kernel_source(NAME, f"{k}.cpp") for k in ("reader", "compute", "writer")}
 CBS = {"cb_x": 0, "cb_w": 1, "cb_scaler": 2, "cb_sq": 3, "cb_acc": 4, "cb_r": 5, "cb_t": 6, "cb_out": 16}
 MAX_CHUNK = 8
+# L1 the circular buffers may take per core. A unit keeps a whole stream's residual in L1 (cb_x), so the CBs grow with
+# the hidden size; above this, supports() refuses and the caller runs the unfused chain instead of failing at launch.
+# Conservative against Wormhole's and Blackhole's 1.4-1.5 MB per core, which also hold the reserved region and any L1
+# tensors; Flash-Next (H 2560) needs 334 KiB.
+CB_L1_BUDGET = 512 * 1024
 _PROGRAMS = {}
 
 
@@ -36,9 +41,30 @@ def _chunk(hidden_tiles):
     return max(d for d in range(1, MAX_CHUNK + 1) if hidden_tiles % d == 0)
 
 
+def _cb_layout(hidden_tiles):
+    """name: (dtype, pages) of every circular buffer, per core."""
+    chunk = _chunk(hidden_tiles)
+    return {
+        "cb_x": (ttnn.bfloat16, hidden_tiles),  # the whole unit: read twice
+        "cb_w": (ttnn.float32, 2 * chunk),
+        "cb_scaler": (ttnn.bfloat16, 1),
+        "cb_sq": (ttnn.float32, chunk),
+        "cb_acc": (ttnn.float32, 2),
+        "cb_r": (ttnn.float32, 1),
+        "cb_t": (ttnn.float32, chunk),
+        "cb_out": (ttnn.bfloat16, 2 * chunk),
+    }
+
+
+def cb_bytes(hidden_tiles):
+    """L1 the circular buffers take per core for a stream of hidden_tiles tiles."""
+    return sum(fp.TILE_BYTES[dtype] * pages for dtype, pages in _cb_layout(hidden_tiles).values())
+
+
 def supports(h, scale, streams):
     """Whether hc_stream_norm(h, scale, streams, eps) takes these operands: h an interleaved bf16 TILE [1, 1, N, S*H]
-    (DRAM or L1, any number of tile rows), scale an interleaved fp32 TILE [1, 1, 1, S*H] (row 0 holds the scales)."""
+    (DRAM or L1, any number of tile rows), scale an interleaved fp32 TILE [1, 1, 1, S*H] (row 0 holds the scales), and
+    a stream small enough that its circular buffers fit CB_L1_BUDGET."""
     return (
         fp.tile_rows(h) is not None
         and h.dtype == ttnn.bfloat16
@@ -48,11 +74,18 @@ def supports(h, scale, streams):
         and scale.shape[-1] == h.shape[-1]
         and 1 <= streams <= fp.TILE
         and h.shape[-1] % (streams * fp.TILE) == 0
+        and cb_bytes(h.shape[-1] // streams // fp.TILE) <= CB_L1_BUDGET
     )
 
 
 def _program(h, scale, output, streams, eps):
-    key = (tuple(h.padded_shape), streams, eps, *(repr(t.memory_config()) for t in (h, scale, output)))
+    key = (
+        fp.device_key(h),
+        tuple(h.padded_shape),
+        streams,
+        eps,
+        *(repr(t.memory_config()) for t in (h, scale, output)),
+    )
     cached = _PROGRAMS.get(key)
     if cached is not None:
         return cached
@@ -86,17 +119,9 @@ def _program(h, scale, output, streams, eps):
         KERNELS["writer"], cores, fp.accessor_args(output), [], named=named, common_runtime_args=[0, *split]
     )
     compute = fp.compute_kernel(KERNELS["compute"], cores, [], named=named, fp32_dest=True, common_runtime_args=split)
-    layout = {  # name: (dtype, pages)
-        "cb_x": (ttnn.bfloat16, hidden_tiles),  # the whole unit: read twice
-        "cb_w": (ttnn.float32, 2 * chunk),
-        "cb_scaler": (ttnn.bfloat16, 1),
-        "cb_sq": (ttnn.float32, chunk),
-        "cb_acc": (ttnn.float32, 2),
-        "cb_r": (ttnn.float32, 1),
-        "cb_t": (ttnn.float32, chunk),
-        "cb_out": (ttnn.bfloat16, 2 * chunk),
-    }
-    cbs = [fp.cb_descriptor(CBS[name], dtype, pages, cores) for name, (dtype, pages) in layout.items()]
+    cbs = [
+        fp.cb_descriptor(CBS[name], dtype, pages, cores) for name, (dtype, pages) in _cb_layout(hidden_tiles).items()
+    ]
     _PROGRAMS[key] = cached = (reader, writer, compute, cbs, split)
     return cached
 
@@ -106,8 +131,10 @@ def hc_stream_norm(h, scale, streams, eps, memory_config=ttnn.DRAM_MEMORY_CONFIG
     (interleaved)."""
     output = ttnn.allocate_tensor_on_device(h.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, h.device(), memory_config)
     reader, writer, compute, cbs, split = _program(h, scale, output, streams, eps)
-    reader.common_runtime_args = [h.buffer_address(), scale.buffer_address(), *split]
-    writer.common_runtime_args = [output.buffer_address(), *split]
-    fp.run([h, scale, output], [reader, writer, compute], cbs)
+    addresses = [
+        (reader, [h.buffer_address(), scale.buffer_address(), *split]),
+        (writer, [output.buffer_address(), *split]),
+    ]
+    fp.run([h, scale, output], [reader, writer, compute], cbs, common_args=addresses)
     output.update_tensor_topology(h.tensor_topology())  # generic_op leaves the allocation's default placement
     return output

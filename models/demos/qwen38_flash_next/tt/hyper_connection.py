@@ -31,6 +31,12 @@ order) and the write as one (tt/fused/hc_write.py, bitwise equal to the chain be
 write (any number of tile rows) with fused_prefill (QWEN38_FUSED_HC_PREFILL), and in the read the stream norms
 (tt/fused/hc_stream_norm.py), the activations (tt/fused/hc_act.py) and the gate and stream sum
 (tt/fused/hc_stream_sum.py) as one program each.
+
+Prefill and decode are told apart by shape: one tile row (N <= 32) is decode, more is prefill. That holds because the
+model pads every prefill pass, prefix resumes and row-split steps included, to a multiple of PREFILL_CHUNK (128)
+tokens (model.py prefill_passes, _slot_passes; row_split.py plan_row_split): a 1-token prompt or resume still runs
+128 rows here. So QWEN38_FUSED_HC_PREFILL alone controls every prefill, and QWEN38_FUSED_HC every decode step
+(tests/test_warm_plan.py pins the padding).
 """
 
 from pathlib import Path

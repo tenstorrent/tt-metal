@@ -84,6 +84,19 @@ def _keys(m, prompts):
     return keys
 
 
+def test_every_prefill_pass_is_more_than_one_tile_row():
+    """The hyper-connections tell prefill from decode by shape (tt/hyper_connection.py: one tile row = decode), so no
+    prefill pass, from 0, resumed at any chunk or a row split's step, may be 32 tokens or fewer: each is a multiple of PREFILL_CHUNK.
+    """
+    assert PREFILL_CHUNK % 32 == 0 and PREFILL_CHUNK > 32
+    for prefill_chunk in (PREFILL_CHUNK, 1024, 2048):
+        for total in (1, 31, 32, 33, 127, 129, prefill_chunk + 1, 3 * prefill_chunk + 5):
+            for start, n in prefill_passes(total, prefill_chunk):  # a resume runs the suffix of these (_slot_passes)
+                assert n % PREFILL_CHUNK == 0 and n > 32, (total, prefill_chunk, start, n)
+            for step in plan_row_split(total, 8, prefill_chunk):  # a row split: each row's chunk per step
+                assert step.chunk % PREFILL_CHUNK == 0 and step.chunk > 32, (total, prefill_chunk, step)
+
+
 def test_prefill_passes():
     assert prefill_passes(100, 1024) == [(0, 128)]
     assert prefill_passes(1024, 1024) == [(0, 1024)]
