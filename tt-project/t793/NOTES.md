@@ -1,9 +1,9 @@
 # t793: same-clip scoreboard for the 3.7 s target (o93, plan #775 task A; continues #784)
 
-Status 01:40 PST 11-27: the 10 s rows are measured and reconciled (below). Both blx04 chains of this task are
-stopped (update B, msgs 1042 and 1050: blx04 serves users until about 03:00 PST and one-arm jobs are replaced by
-batched ones). The rows left run as batched exabox jobs, both arms alternating in one job (section "Plan for the
-rows left"). Nothing lands from this task: measurement and notes only.
+Status 01:55 PST 11-27: the 10 s rows are measured and reconciled (below). The rows left run as batched jobs, both
+arms of a row interleaved in one job with one model load (section "Plan for the rows left"): the 10Eros-Max rows on
+exabox (chain `exachain793`), LightX2V and standard H3 on blx04 (chain `chain793alt`). The old one-arm blx04 chains
+are stopped and not restarted. Nothing lands from this task: measurement and notes only.
 
 ## Measured so far (blx04, node g15blx04, one Blackhole Galaxy 4x8; 10Eros-Max, 4 forwards, 1344x768, t2v with audio)
 
@@ -85,55 +85,105 @@ The expected 4 x 0.458 = 1.834 s against the measured 0.373 s leaves 1.461 s:
   different jobs. Job 685 (both arms in one quiet job, decode equal within 30 ms) says it is. The rerun with both
   arms alternating in one exabox job settles it.
 
-## Still to measure (in queue order)
+## Plan for the rows left (batched; replaces the one-arm plans `s1.plan` and `s2.plan`)
 
-`s1.plan`: 5 s (124 f) dense and Sol; LightX2V 10 s dense and Sol; fl2v 6 s dense; standard H3 50 steps 6 s dense.
-`s2.plan`: 10Eros-Max 6 s dense and Sol with stage lines; LightX2V 6 s dense and Sol; 3 more reps of the 10 s rows.
-About 8 FastH3 chains share blx04's one slot tonight (2 of our jobs ran in the first 30 minutes), so the rest is
-likely done 03:00-04:30 PST, at the latest about 06:00 PST.
+Rule (coordinator updates of 00:55 and 01:20 PST, user msgs 1050, 1057, 1064): every row has both arms in ONE job,
+alternating, one model load, at least 3 timed reps each, stage times per rep; median and range are reported, and a row
+only when its stage differences add up to its clip difference. Device work goes to exabox; blx04 is shared with
+users, who go first.
+
+How one job runs (`test_t793_alt.py`): the model is loaded once and runs the cells that fit into the job's 600 s.
+A cell is one clip length and request shape with two arms. Inside a cell the arms are interleaved in mirrored order
+(cycle 0: a b, cycle 1: b a, cycle 2: a b), seed = cycle, 3 timed traced gens per arm. This is the reading of
+"alternating (dense, Sol, dense, Sol)" taken here, for two reasons: the pipeline drops its traces whenever the Sol
+setting of a request changes (`pipeline_minimax_h3.py:3419-3443`), so every arm switch needs one untimed eager gen
+before a timed one, and the mirrored order needs 4 such switches per cell instead of 6; and each arm sits equally
+early and late in the job, so a drift of the box over the job cancels. A row uses only the gens of one process (the
+cell's `done` file names it); a cell cut short is run again from its start by the next job.
+
+Arms: `dense` (no `H3_SOL_*`), `sol` (`H3_SOL_ATTN=1` alone: forward 1 dense, 2 dense layers, tau 1.0, sinks on;
+#772 calls it `d1`), `solall` (`H3_SOL_ATTN=1 H3_SOL_DENSE_STEPS=0`: every forward sparse, the lever the
+reconciliation above names). Dropped: tau 0 and tau -100 (ruled out by #772's tau sweep), and the one-arm repeats
+of the 10 s rows (`s2.plan`'s 3 more reps). The batched 10 s cell is not a repeat of jobs 730 and 736: it is the
+paired row the rule asks for, and it settles whether the Sol job's slower VAE decode was host load.
+
+| where | model | cells (frames:request:arms), in job order | jobs expected | box time expected |
+|---|---|---|---|---|
+| exabox, node bh-glx-120-a07u08, one run of `tt-project/exabox/submit.sh` (`--time 10 --repeat 12`) | 10Eros-Max, 4 forwards | 243:t2v:dense+sol, 158:t2v:dense+sol, 124:t2v:dense+sol, 158:fl2v:dense+sol, 243:t2v:solall+sol | 1 CPU build job, 2-4 jobs that compile kernels for the new tree, 4-5 measuring jobs | 60-90 node-minutes on one node |
+| blx04 (g15blx04), broker jobs through `blx04-submit.sh`, preemptable | LightX2V (4 forwards) | 243:t2v:dense+sol, 158:t2v:dense+sol (one model load for both) | 2-3 | 20-30 min |
+| blx04 | standard H3 (50 steps) | 158:t2v:dense+sol, 3 cycles wanted, counted from 1 whole cycle, switch gens at 2 steps | 1-2 | 10-20 min |
+
+Against the one-arm plan (11 jobs left in `s1.plan` and `s2.plan`, each with its own model load, about 110
+box-minutes of blx04): 5 jobs or fewer on blx04 (30-50 min) and one exabox run on one node.
+
+Why this split: exabox holds the converted weights of 10Eros-Max only (complete since Slurm job 240095 rendered the
+6 s clip warm on bh-glx-120-a07u08: 10.43 s and 10.49 s for 8 forwards). The LightX2V LoRA and the standard-H3
+converted weights are not staged there, and staging them is a cache fill this task was told not to start, so those
+two models run on blx04. Rows of one cell always share a node; an exabox row is never set against a blx04 row as an
+A/B (different AI clock and host), only against NVIDIA's figures and the 1.55x line.
+
+Standard H3 at 50 steps: one timed gen is about 55 s or more, so three cycles (6 timed gens and 4 switch gens) do not
+fit one 600 s job. The cell asks for 3 cycles, counts when at least 1 whole cycle is in, and runs its untimed switch
+gens at 2 steps; the notes will say how many reps the row has, and the timed gens' `cache_misses` show whether a
+2-step switch gen left compile work to a timed gen.
+
+The exabox run uses its own remote tree (`trees/t793`, from the local worktree `tt-project/worktrees/t793` at
+60a701ca0a6f) because a tree with a queued job cannot take a second run and another task's tree must not be moved.
+Its kernel cache starts empty; the first jobs compile kernels and end with exit 75, which `--repeat` reruns. It was
+submitted before #800's recipe note because it only reads the 10Eros-Max weight cache, which is complete.
+
+HyperFlow is in acceptance line 2 but not in this task's cell list; its dense and sparse rows are #772's
+(`tt-project/t772/NOTES.md`).
 
 ## What runs
 
-- Chain: `chain793.sh s1.plan`, detached as `chain793` (run 3005), then `chain793b.sh` (run 3011) with `s2.plan`; one blx04 broker job per plan line, each 600 s or
-  below, `--preemptable`, up to 4 tries per line while it still makes progress (cold kernel caches for 243 and 124 frames).
-- Plan (`s1.plan`): `eros4 243 t2v dense,sol 3` (NVIDIA's 3.73 s clip), `eros4 124 t2v dense,sol 3` (their 5 s clip),
-  `lightx2v 243 t2v dense,sol 3`, `eros4 158 fl2v dense 3`, `base 158 t2v dense 2` (standard H3, 50 steps).
-- One job = each arm in its own pytest process (`run793.sh` -> `test_t793_drive.py`): a cold eager gen, then timed traced
-  gens (seed = rep). Correction: the 10 s dense and Sol arms did not share a job; the dense arm ran in job 730 (23:46 PST) and the Sol
-  arm in job 736 (23:56 PST), 10 minutes apart on a busy box, so their box state differs. `sol` = `H3_SOL_ATTN=1` alone (the hookup
-  default: 1 dense step, 2 dense layers, tau 1.0, sinks on; #772 calls it `d1`).
-- Tree: `tt-project/worktrees/t772`, code at 60a701ca0a6f (ltx-rt f5a3c0431f34 plus the Sol schedule env change);
-  `run793.sh` refuses any other code. Caches: `/home/smarton/fasth3/data/t772/{jit,dit_cache/all}` (shared with #772).
-- All rows on blx04 (g15blx04, one Blackhole Galaxy 4x8). Exabox not used: no H3 gen proven there yet, no LightX2V
-  LoRA staged, and its numbers do not compare with blx04's.
+- `exachain793.sh` (detached as `exachain793`, run 3027): submits the exabox run, waits for it, fetches it to
+  `/home/smarton/fasth3/data/exabox/<run>` and merges its `out/` into `/home/smarton/fasth3/data/t793/out_exa`.
+  State `exa.state`, log `exa.log`, one line per run in `exa.results`, end marker `exa.done` (0 = every cell done).
+  One more run on the same node if cells are left and the last job still made progress. Job script `exa793.sh`.
+- `chain793alt.sh alt1.plan` (detached as `chain793alt`, run 3027): one blx04 broker job per plan line
+  (`run793alt.sh`), each 600 s or below and preemptable. It submits only while the broker shows no running or queued
+  job (so its job starts at once and is not cancelled in the queue by sulphur's users-first guard), and tries a line
+  up to 12 times while it makes progress or was preempted. State `alt1.state`, results `alt1.results`, end marker
+  `alt1.done`. Tree `tt-project/worktrees/t772` at 60a701ca0a6f, caches `/home/smarton/fasth3/data/t772/{jit,dit_cache/all}`.
+- What changed for user msgs 1057 and 1064 (orders o126, o128): the blx04 jobs no longer wait for 03:00 PST or for
+  sulphur's stream-proof file; they run in the gaps as preemptable batch jobs after `ttp occupancy blx04 --step test`
+  (inside `blx04-submit.sh`), and the bulk (5 of 8 cells) is on exabox.
 
 ## Stage lines (method of #697, tt-project/t697/NOTES.md:286-293)
 
 Per gen, from the pipeline's own section events and a stamp at each step's start (a class-level wrap of
 `set_sol_dense_step`, logging only): `encoder_s` (text encode), `vae_encode_s` (first frame, fl2v), `preamble_s`
 (denoise start to first step start), `step1_s`, `step_ms` (steps 2..n), `denoise_tail_s`, `audio_s`, `vae_s`,
-`other_s` (wall minus all sections), `cache_misses`. Rep 0 is the first traced gen (its decode is still warming);
-the table uses the later reps and shows rep 0 beside them.
+`other_s` (wall minus all sections), `cache_misses`. Together they are the gen's wall time, so the differences of a
+cell's two arms must sum to its clip difference; `table793alt.py` checks this per cell (tolerance 0.03 s) and prints
+the cell as not reported when it fails.
 
 ## Where results are
 
-- Per arm: `/home/smarton/fasth3/data/t793/out/<model>_f<frames>_<task>/<arm>/results.jsonl`, `run.log`, `done.r<reps>`.
-- Per job: `s1.results` here (key.try, job id, status, exit, gens, done); chain log `s1.log`; final rc `s1.done`.
-- Table: `python3 tt-project/t793/table793.py` (reads the files above and #772's 6 s arms).
+- Batched cells: `<root>/<model>_f<frames>_<task>/<arm>+<arm>/` with `results.jsonl` (one line per gen: `kind`
+  switch or timed, `cycle`, `arm`, `run` = job.pid, `box`), `done` (JSON: run, cycles) and one mp4. Roots:
+  `/home/smarton/fasth3/data/t793/out_exa` (exabox) and `/home/smarton/fasth3/data/t793/out_alt` (blx04; job logs in `logs/`).
+- Table of the batched cells: `python3 tt-project/t793/table793alt.py` (median and range per stage, job and node per
+  row, the reconciliation line per cell, the distance to both acceptance lines).
+- One-arm rows of the first night (10 s, jobs 730 and 736): `/home/smarton/fasth3/data/t793/out/`, table
+  `python3 tt-project/t793/table793.py` (also reads #772's 6 s arms).
+- Exabox job rows (Slurm id, node, start, end): `tt-project/exabox/JOBS.md`.
 
-## Rows not measured again (already on record from #772, same tree, same box)
+## Rows already on record from #772 (same tree, blx04; wall and later steps only, no stage lines)
 
 - 10Eros-Max 4 forwards, 6 s (158 f), t2v and fl2v: dense = blx04 job 720, hf1 = job 723
-  (`/home/smarton/fasth3/data/t772/out/eros4_f158/{dense,hf1}/`). #772's chain still has `eros4 d1 158` (= `sol`) and
-  `lightx2v dense|hf1|d1 158` ahead. If those are missing when the table is built, run
-  `s2.plan`: `eros4 158 t2v dense,sol 3` and `lightx2v 158 t2v dense,sol 3`.
+  (`/home/smarton/fasth3/data/t772/out/eros4_f158/{dense,hf1}/`). They stay in the table as #772's rows until the
+  batched 6 s cells are in.
 
 ## Next step
 
-1. Wait: `tt-project/t793/probe793.sh s1` (s1 ended) and `probe793.sh all` (s2 ended too).
-2. Read `s1.results` and `s2.results`; for a failed job quote its last 20 log lines and first error line.
-3. `python3 tt-project/t793/table793.py` -> the full table here, with each row's distance to NVIDIA's figure
-   (3.73 s at 10 s; 1.65 s / 1.43 s at 5 s) and to the 1.55x per-step line.
+1. Wait: `tt-project/t793/probe793.sh` (passes when both chains have ended, or 45 min after the first one ended,
+   or at the time limit in `probe.limit`).
+2. Read `exa.results` and `alt1.results`; for a failed job quote its last 20 log lines and first error line
+   (exabox: `job-<id>.out` in the fetched run folder; blx04: `out_alt/logs/` and `tt-device-mcp logs`).
+3. `python3 tt-project/t793/table793alt.py` -> the full table here, with each row's distance to NVIDIA's figure
+   (3.73 s at 10 s; 1.65 s at 5 s; 6 s not published, 2.25 s by interpolation) and to the 1.55x per-step line.
 4. Replace the remaining derived rows in `tt-project/t775/NOTES.md` (5 s, 6 s, 50 steps, LightX2V; the 10 s row is done).
 5. `ttp obligation progress o93` (receipt once the table is checked), tp-commit, result.json with the table as `message`.
 No picture compare between Sol runs at 10 s (#773: two runs of one seed differ by 18-25 dB there).

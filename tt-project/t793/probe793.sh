@@ -1,10 +1,17 @@
 #!/bin/bash
-# t793 wait probe (read-only): exit 0 once the wait is over, else 1.
-#   probe793.sh s1    wake once chain793 (s1.plan) has ended
-#   probe793.sh all   wake once the follow-on chain793b (s2.plan) has ended too
-D=/home/smarton/fasth3/tt-metal/tt-project/t793; S=/home/smarton/fasth3/tt-metal/tt-project/state/runs
-if [ -e $D/s2.done ]; then echo "t793: s2 ended rc=$(cat $D/s2.done)"; exit 0; fi
-if [ -e $S/3011/chain793b.rc ]; then echo "t793: follow-on ended without s2.done (rc $(cat $S/3011/chain793b.rc))"; exit 0; fi
-if [ -e $D/chain793b.pid ] && ! kill -0 "$(cat $D/chain793b.pid)" 2>/dev/null; then echo "t793: follow-on process is gone"; exit 0; fi
-if [ "${1:-all}" = s1 ] && { [ -e $D/s1.done ] || [ -e $S/3005/chain793.rc ]; }; then echo "t793: s1 ended rc=$(cat $D/s1.done 2>/dev/null)"; exit 0; fi
-echo "t793: waits on the blx04 broker (s1: $(tail -1 $D/s1.results 2>/dev/null | cut -c1-70); s2: $(tail -1 $D/s2.results 2>/dev/null | cut -c1-70))"; exit 1
+# t793 wait probe (read-only): exit 0 once the wait is over, else 1. The wait: the exabox chain (exachain793.sh,
+# end marker exa.done) and the blx04 chain (chain793alt.sh alt1.plan, end marker alt1.done), both detached in run 3027.
+# Passes when both have ended; or 45 min after the first one ended (its rows are judged while the other still
+# waits on its box); or at the time limit in probe.limit (a chain lost in a reboot leaves no marker).
+D=/home/smarton/fasth3/tt-metal/tt-project/t793; S=/home/smarton/fasth3/tt-metal/tt-project/state/runs/3027
+now=$(date +%s); n=0; old=0
+for m in "$D/exa.done $S/exachain793.rc" "$D/alt1.done $S/chain793alt.rc"; do
+  for f in $m; do
+    if [ -e $f ]; then n=$((n + 1)); [ $((now - $(stat -c %Y $f))) -ge 2700 ] && old=1; break; fi
+  done
+done
+st="exabox: $(tail -1 $D/exa.state 2>/dev/null), cells done $(ls /home/smarton/fasth3/data/t793/out_exa/*/*/done 2>/dev/null | wc -l) of 5; blx04: $(tail -1 $D/alt1.results 2>/dev/null | cut -c1-90), cells done $(ls /home/smarton/fasth3/data/t793/out_alt/*/*/done 2>/dev/null | wc -l) of 3"
+if [ $n = 2 ]; then echo "t793: both chains ended ($st)"; exit 0; fi
+if [ $n = 1 ] && [ $old = 1 ]; then echo "t793: one chain ended 45 min ago ($st)"; exit 0; fi
+if [ -r $D/probe.limit ] && [ $now -ge "$(cat $D/probe.limit)" ]; then echo "t793: time limit reached ($st)"; exit 0; fi
+echo "t793: waits on the exabox queue and the blx04 broker ($st)"; exit 1

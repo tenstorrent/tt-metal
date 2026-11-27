@@ -1,0 +1,4 @@
+# t793 batched rows that need blx04 (no LightX2V LoRA and no standard-H3 converted weights on exabox).
+# <key> <model> <cells> <cycles> <min_cycles> <switch_steps>
+lx2v lightx2v 243:t2v:dense+sol,158:t2v:dense+sol 3 3 0
+h3-50 base 158:t2v:dense+sol 3 1 2
