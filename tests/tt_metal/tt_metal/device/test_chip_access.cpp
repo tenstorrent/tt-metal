@@ -79,11 +79,59 @@ const CoreCoord CORE{0, 0};
 struct Opened {
     uint64_t build_key = 0;
     std::vector<std::string> kernels;  // "<name>/<hash>/" of every kernel of the corpus
-    uint32_t marker_read_back = 0;     // only on a device with chip access
+    bool has_marker = false;           // the corpus has the marker kernel (not on Quasar)
+    uint32_t marker_read_back = 0;     // only on a device with chip access, and with the marker kernel
 };
 
+// Meshes the tests open, closed again by the fixture when a check or a throw ended a test before its own close: a
+// device left open would fail every later test at its request for chip access.
+std::vector<std::shared_ptr<distributed::MeshDevice>>& opened_meshes() {
+    static std::vector<std::shared_ptr<distributed::MeshDevice>> meshes;
+    return meshes;
+}
+std::shared_ptr<distributed::MeshDevice> remember(std::shared_ptr<distributed::MeshDevice> mesh) {
+    opened_meshes().push_back(mesh);
+    return mesh;
+}
+void close_remembered_meshes() {
+    for (auto& mesh : opened_meshes()) {
+        try {
+            if (mesh && mesh->is_initialized()) {
+                mesh->close();
+            }
+        } catch (const std::exception&) {
+        }
+    }
+    opened_meshes().clear();
+}
+
+bool is_quasar(distributed::MeshDevice& mesh) {
+    return mesh.impl().metal_context().hal().get_arch() == tt::ARCH::QUASAR;
+}
+
+// A ProgramSpec with one data-movement kernel on node (0, 0).
+ProgramSpec make_one_kernel_spec() {
+    ProgramSpec spec;
+    spec.name = "chip_access_spec";
+    spec.kernels = {KernelSpec{
+        .unique_id = KernelSpecName{"dm_kernel"},
+        .source = KernelSpec::SourceCode{"void kernel_main() {}"},
+        .num_threads = 1,
+        .hw_config = DataMovementHardwareConfig{
+            .config_1xx = DataMovementHardwareConfig::DataMovement1XXConfig{
+                .processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0}}}};
+    spec.work_units = std::vector<WorkUnitSpec>{
+        WorkUnitSpec{.name = "work_unit", .kernels = {KernelSpecName{"dm_kernel"}}, .target_nodes = NodeCoord{0, 0}}};
+    return spec;
+}
+
 // A small corpus: a data-movement kernel with runtime args, one with compile-time args and defines, a compute kernel.
+// On Quasar, whose kernels are other classes that these legacy configs do not make, the corpus is the one-kernel
+// ProgramSpec: there is no marker to read back there.
 distributed::MeshWorkload make_corpus(distributed::MeshDevice& mesh, uint32_t marker_addr, uint32_t marker) {
+    if (is_quasar(mesh)) {
+        return distributed::MeshWorkload(mesh, make_one_kernel_spec());
+    }
     Program program = CreateProgram(mesh);
     KernelHandle marker_kernel = CreateKernel(
         program,
@@ -127,7 +175,7 @@ uint32_t scratch_address(IDevice* device) {
 // Open device 0 with the access asked for, enqueue the corpus, close.
 Opened open_enqueue_close(ChipAccess access, uint32_t marker) {
     MetalContext::request_default_chip_access(access);
-    auto mesh = distributed::MeshDevice::create_unit_mesh(0);
+    auto mesh = remember(distributed::MeshDevice::create_unit_mesh(0));
     MetalContext& context = mesh->impl().metal_context();
     EXPECT_EQ(context.chip_access(), access);
     EXPECT_EQ(context.get_cluster().chip_io_enabled(), access == ChipAccess::Live);
@@ -138,7 +186,8 @@ Opened open_enqueue_close(ChipAccess access, uint32_t marker) {
     auto* device = mesh->impl().get_devices().at(0);
     opened.build_key = context.build_env_manager().get_device_build_env(device->build_id()).build_key();
     const uint32_t addr = scratch_address(device);
-    if (access == ChipAccess::Live) {
+    opened.has_marker = !is_quasar(*mesh);
+    if (access == ChipAccess::Live && opened.has_marker) {
         std::vector<uint32_t> zero{0};
         detail::WriteToDeviceL1(device, CORE, addr, zero);
     }
@@ -147,13 +196,21 @@ Opened open_enqueue_close(ChipAccess access, uint32_t marker) {
     distributed::EnqueueMeshWorkload(cq, workload, /*blocking=*/false);
     distributed::Finish(cq);
     opened.kernels = kernel_names(workload, context.hal());
-    if (access == ChipAccess::Live) {
+    if (access == ChipAccess::Live && opened.has_marker) {
         std::vector<uint32_t> words;
         detail::ReadFromDeviceL1(device, CORE, addr, sizeof(uint32_t), words);
         opened.marker_read_back = words.at(0);
     }
     mesh->close();
     return opened;
+}
+
+// The Live open ran the corpus: its marker kernel wrote `marker`. Where the corpus has no marker kernel (Quasar) the
+// enqueue and the finish returning is all there is to see.
+void expect_program_ran(const Opened& live, uint32_t marker) {
+    if (live.has_marker) {
+        EXPECT_EQ(live.marker_read_back, marker);
+    }
 }
 
 bool on_a_simulator() { return std::getenv("TT_METAL_SIMULATOR") != nullptr; }
@@ -205,6 +262,7 @@ protected:
         if (!host_has_a_board_or_simulator()) {
             return;
         }
+        close_remembered_meshes();
         MetalContext::request_default_chip_access(ChipAccess::Live);
         // The builds a context without chip access queued are of no use to the next test.
         experimental::dry_run::finish_queued_builds();
@@ -213,11 +271,11 @@ protected:
 
 TEST_F(ChipAccessFixture, BuildKeyAndKernelHashesEqualALiveOpen) {
     const Opened live = open_enqueue_close(ChipAccess::Live, 0xC0FFEE01);
-    EXPECT_EQ(live.marker_read_back, 0xC0FFEE01u);
+    expect_program_ran(live, 0xC0FFEE01);
     const Opened none = open_enqueue_close(ChipAccess::None, 0xC0FFEE01);
 
     EXPECT_EQ(none.build_key, live.build_key);
-    ASSERT_EQ(live.kernels.size(), 3u);
+    ASSERT_EQ(live.kernels.size(), live.has_marker ? 3u : 1u);
     // The names end in the kernel hash, which takes in the build key, the HAL's addresses and the compile options.
     EXPECT_EQ(none.kernels, live.kernels);
 }
@@ -227,7 +285,7 @@ TEST_F(ChipAccessFixture, NoClusterIoIsAttemptedAndADirectAttemptThrows) {
     const size_t blocked_before = cluster.blocked_chip_io();
 
     MetalContext::request_default_chip_access(ChipAccess::None);
-    auto mesh = distributed::MeshDevice::create_unit_mesh(0);
+    auto mesh = remember(distributed::MeshDevice::create_unit_mesh(0));
     ASSERT_EQ(mesh->impl().metal_context().chip_access(), ChipAccess::None);
     auto* device = mesh->impl().get_devices().at(0);
     auto workload = make_corpus(*mesh, scratch_address(device), 0xC0FFEE02);
@@ -265,12 +323,12 @@ TEST_F(ChipAccessFixture, NoClusterIoIsAttemptedAndADirectAttemptThrows) {
 TEST_F(ChipAccessFixture, ALiveOpenAfterItRunsAProgram) {
     open_enqueue_close(ChipAccess::None, 0xC0FFEE03);
     const Opened live = open_enqueue_close(ChipAccess::Live, 0xC0FFEE04);
-    EXPECT_EQ(live.marker_read_back, 0xC0FFEE04u);
+    expect_program_ran(live, 0xC0FFEE04);
 }
 
 TEST_F(ChipAccessFixture, AskingForLiveWithSuchADeviceOpenIsFatal) {
     MetalContext::request_default_chip_access(ChipAccess::None);
-    auto mesh = distributed::MeshDevice::create_unit_mesh(0);
+    auto mesh = remember(distributed::MeshDevice::create_unit_mesh(0));
     ASSERT_EQ(mesh->impl().metal_context().chip_access(), ChipAccess::None);
     MetalContext& context = mesh->impl().metal_context();
     EXPECT_ANY_THROW(MetalContext::request_default_chip_access(ChipAccess::Live));
@@ -280,7 +338,7 @@ TEST_F(ChipAccessFixture, AskingForLiveWithSuchADeviceOpenIsFatal) {
     mesh.reset();
 
     // And so is the request: a refused one is not kept, so the next open is again without chip access.
-    mesh = distributed::MeshDevice::create_unit_mesh(0);
+    mesh = remember(distributed::MeshDevice::create_unit_mesh(0));
     EXPECT_EQ(context.chip_access(), ChipAccess::None);
     mesh->close();
 
@@ -290,28 +348,12 @@ TEST_F(ChipAccessFixture, AskingForLiveWithSuchADeviceOpenIsFatal) {
     EXPECT_TRUE(context.get_cluster().chip_io_enabled());
 }
 
-// A ProgramSpec with one data-movement kernel on node (0, 0).
-ProgramSpec make_one_kernel_spec() {
-    ProgramSpec spec;
-    spec.name = "chip_access_spec";
-    spec.kernels = {KernelSpec{
-        .unique_id = KernelSpecName{"dm_kernel"},
-        .source = KernelSpec::SourceCode{"void kernel_main() {}"},
-        .num_threads = 1,
-        .hw_config = DataMovementHardwareConfig{
-            .config_1xx = DataMovementHardwareConfig::DataMovement1XXConfig{
-                .processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0}}}};
-    spec.work_units = std::vector<WorkUnitSpec>{
-        WorkUnitSpec{.name = "work_unit", .kernels = {KernelSpecName{"dm_kernel"}}, .target_nodes = NodeCoord{0, 0}}};
-    return spec;
-}
-
 // The Metal 2.0 invariant on a device without chip access, where work is not sent although no dry run is on (the way
 // the precompile plugin's dry pass opens its devices): the three constructors from a ProgramSpec return compiled
 // objects, as anywhere else, and enqueuing one reaches no chip.
 TEST_F(ChipAccessFixture, SpecConstructorsCompileOnADeviceWithoutChipAccess) {
     MetalContext::request_default_chip_access(ChipAccess::None);
-    auto mesh = distributed::MeshDevice::create_unit_mesh(0);
+    auto mesh = remember(distributed::MeshDevice::create_unit_mesh(0));
     ASSERT_EQ(mesh->impl().metal_context().chip_access(), ChipAccess::None);
     ASSERT_FALSE(experimental::dry_run::active());
     ASSERT_TRUE(internal::dry_run::active(*mesh));
@@ -374,7 +416,7 @@ TEST_F(ChipAccessFixture, AnInitializeWithoutChipAccessThatThrowsIsTornDownBefor
     // The next opens work, without chip access and with it.
     open_enqueue_close(ChipAccess::None, 0xC0FFEE0C);
     const Opened live = open_enqueue_close(ChipAccess::Live, 0xC0FFEE0D);
-    EXPECT_EQ(live.marker_read_back, 0xC0FFEE0Du);
+    expect_program_ran(live, 0xC0FFEE0D);
     EXPECT_EQ(cluster.blocked_chip_io(), blocked_before);
 }
 
@@ -398,7 +440,7 @@ TEST_F(ChipAccessFixture, AnInitializeWithoutChipAccessThatThrowsIsTornDownWhenL
     EXPECT_EQ(context.chip_access(), ChipAccess::Live);
     EXPECT_TRUE(cluster.chip_io_enabled());
     const Opened live = open_enqueue_close(ChipAccess::Live, 0xC0FFEE10);
-    EXPECT_EQ(live.marker_read_back, 0xC0FFEE10u);
+    expect_program_ran(live, 0xC0FFEE10);
 }
 
 // A normal initialize that throws after the context was marked initialized and before its firmware initializer exists.
@@ -429,7 +471,7 @@ TEST_F(ChipAccessFixture, ALiveInitializeThatThrowsBeforeTheLaunchLeavesALiveCon
     EXPECT_EQ(cluster.blocked_chip_io(), blocked_before);
 
     const Opened live = open_enqueue_close(ChipAccess::Live, 0xC0FFEE06);
-    EXPECT_EQ(live.marker_read_back, 0xC0FFEE06u);
+    expect_program_ran(live, 0xC0FFEE06);
 }
 
 // An open without chip access that throws while the device manager opens the devices (the context itself was
@@ -455,13 +497,13 @@ TEST_F(ChipAccessFixture, AnOpenWithoutChipAccessThatThrowsInTheDeviceManagerLea
     // The next opens work, without chip access and with it.
     open_enqueue_close(ChipAccess::None, 0xC0FFEE08);
     const Opened live = open_enqueue_close(ChipAccess::Live, 0xC0FFEE09);
-    EXPECT_EQ(live.marker_read_back, 0xC0FFEE09u);
+    expect_program_ran(live, 0xC0FFEE09);
 }
 
 // A second context, on a mock cluster, beside a board's context without chip access: each cluster has its own switch.
 TEST_F(ChipAccessFixture, AMockContextBesideItIsNotAffected) {
     MetalContext::request_default_chip_access(ChipAccess::None);
-    auto mesh = distributed::MeshDevice::create_unit_mesh(0);
+    auto mesh = remember(distributed::MeshDevice::create_unit_mesh(0));
     MetalContext& board_context = mesh->impl().metal_context();
     ASSERT_EQ(board_context.chip_access(), ChipAccess::None);
 
@@ -555,7 +597,7 @@ MeshOpened open_system_mesh_and_close(ChipAccess access, Fabric fabric) {
     const size_t blocked_before = context.get_cluster().blocked_chip_io();
     const size_t fallbacks_before = fallbacks(context);
 
-    auto mesh = distributed::MeshDevice::create(distributed::MeshDeviceConfig(shape));
+    auto mesh = remember(distributed::MeshDevice::create(distributed::MeshDeviceConfig(shape)));
     EXPECT_EQ(mesh->impl().metal_context().chip_access(), access);
     MeshOpened opened;
     for (auto* device : mesh->impl().get_devices()) {
