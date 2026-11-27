@@ -479,3 +479,22 @@ largest part and A/B it the same way (kernel-only arms need no rebuild: add them
   first), writes the final hand-off with `mkresult767.py final`; anything else exits 1 so a model run judges it.
 - Exabox jobs so far (all bh-glx-120-a07u08, self-ending): 240190 build 02:25-02:35 PST; 240299 03:22-03:29 PST (ab10.1); 240607
   03:57-04:02 PST (ab6.1; the three nightly units stopped at the id listing); 240658 queued. 240184 was a build cancelled before it started.
+
+## Run 3094 (06:05-06:25 PST 11-27): final hand-off, no new job (05:57 PST budget order)
+
+- Verdict: the cut (d149eaae9a9c) gives 2.4% at density 0.2 at 10 s and 2.7% at 6 s against a 25% minimum: not met,
+  no PR, the cut stays on the task branch. Status done, outcome shelved; cell nightly_sparse not finished.
+- Per step and clip (computed; no clip ran with the cut): Sol tau 1.0 mask 0.12-0.15 ms per call at 10 s, 0.11 ms at
+  6 s; x 48 sparse calls = 6-7 ms of a 1425 ms step (10 s), 5 ms of a 774 ms step (6 s); x 3 sparse steps = about
+  0.02 s per clip (8.66 s and 4.62 s on blx04, #793's scoreboard). Residue not measurable (inside the clip's range).
+- Nightly on a device: subset on the cut 20 passed, 2 skipped (test_forced_passes[...-3]: '3 / 2 blocks per core
+  cannot be split into 3 passes'), job 240658 on bh-glx-120-a07u02; forced second round (`s2f`) 14 passed, 8 not run,
+  job 240728 on a07u02 (out of time); whole file (`nf:s2nc`) not run. The run ended by 05:28 PST with these two open.
+- Remaining cuts with expected gain (cost model, not measured): one K/V pass at 10 s 2.3 ms (20% of a Sol call);
+  ungated gather up to 2.5 ms (21%); more kept blocks per step up to 1.6 ms random / 0.9 ms Sol; four small trims at
+  most 2 ms together; k_chunk 512 measured -10% random / -4% Sol, not bitwise. 1 + 2 in full: 4.8 ms per call,
+  1425 -> about 1195 ms per step (1.58x over dense 1886), about 0.7 s per 10 s clip (8.66 -> about 8.0 s; NVIDIA 3.73).
+- Follow-ups handed to the coordinator: the redesign (1 + 2) and the ltx-rt landing of the cut with main's three
+  follow-ups (it carries the whole nightly file and the forced-round build). Hand-off writer: state/runs/3094/mk3094.py.
+- ssh to exabox-login gave no answer within 25-40 s at 06:10 PST (two reads); the 05:47 PST queue read showed no job
+  of this task.
