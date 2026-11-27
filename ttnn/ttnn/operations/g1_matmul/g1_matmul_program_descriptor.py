@@ -27,6 +27,11 @@ multicasts it, in its K turn (rotating senders), to the workers -- from the writ
 DS_ACT_ON_WRITER) so the rounds never stall the B stream. With one worker per bank the output is packed
 in place into its L1 width shard; split slices stream into the bank's shard through the output accessor.
 
+Regime R4w `width_sharded` (Refinement 1, the same descriptor with placement "width_sharded"): A is L1 width-
+sharded over K as in R4, B interleaved (DRAM or L1). The workers are the output's width-shard cores (op-picked
+spec: w = ceil(out_n_tiles / C) tiles wide, ceil(out_n_tiles / w) cores row-wise), each reading its own B
+columns tile by tile through B's accessor (issued before its A round) and packing its shard in place.
+
 Regime R3 `block_sharded` (Refinement 5, `create_block_sharded_program_descriptor`): A is L1 block-
 sharded (rows over grid rows, K over grid columns), B interleaved, the output L1 block-sharded on A's
 grid. Core (column c, row r) owns its shard rows x output shard c and walks K one A shard per K-block:
@@ -1537,8 +1542,8 @@ def _compute_ct(cb_out, blk, own_round_slot=False):
 def create_program_descriptor(a, b, out, compute_config, placement="interleaved"):
     """Regime selection: R4 for placement dram_sharded, R3 / R2 for block_sharded / height_sharded, else the R1
     family (sub-selecting R1a / R1b / R1d / R1e)."""
-    if placement == "dram_sharded":
-        return create_dram_sharded_program_descriptor(a, b, out, compute_config)
+    if placement in ("dram_sharded", "width_sharded"):
+        return create_dram_sharded_program_descriptor(a, b, out, compute_config, placement=placement)
     if placement in ("block_sharded", "height_sharded"):
         return create_block_sharded_program_descriptor(a, b, out, compute_config, placement=placement)
     device = a.device()
@@ -1965,6 +1970,10 @@ class DramShardedTopology:
     #                    bank; the last slice of a bank may be narrower when C does not divide the bank width)
     workers: tuple  # every compute core, bank-major: workers[w * C + j] owns bank w's column slice j
     rect: object  # CoreRange: the workers' bounding rectangle = the A broadcast's receiver group
+    # R4w `width_sharded` (Refinement 1): B is interleaved (DRAM or L1) and read tile by tile through its
+    # TensorAccessor; the "banks" are the output's width shards (bank_n_tiles = core_n_tiles = the shard width,
+    # one worker each, cores_per_bank = 1, primaries = workers = the output's shard cores).
+    b_interleaved: bool = False
 
     @property
     def num_shards(self):
@@ -1989,27 +1998,19 @@ def _core_key(c, row_major):
     return (c.y, c.x) if row_major else (c.x, c.y)
 
 
-def dram_sharded_topology(a, b, geom=None) -> DramShardedTopology:
-    """Validate the R4 operand layout and derive its topology (pure host, cheap). `geom` (the plan) feeds the
-    cores_per_bank cost rule; without it (layout checks, the output placement) C is the slice-width rule --
-    neither caller reads it (the output shards sit on the primaries)."""
-    a_mc, b_mc = a.memory_config(), b.memory_config()
+def _a_round_senders(a, regime):
+    """The A rounds' senders (R4 / R4w): A is L1 WIDTH_SHARDED over K, each shard holding every padded row.
+    Returns (a_cores in K order, a_row_major, kw = K tiles per shard, m_rows = the padded rows)."""
+    a_mc = a.memory_config()
     if a_mc.buffer_type != ttnn.BufferType.L1 or a_mc.memory_layout != ttnn.TensorMemoryLayout.WIDTH_SHARDED:
-        raise DramShardedLayoutError("dram_sharded needs A L1 WIDTH_SHARDED (read A where it lives)")
-    if b_mc.buffer_type != ttnn.BufferType.DRAM or b_mc.memory_layout != ttnn.TensorMemoryLayout.WIDTH_SHARDED:
-        raise DramShardedLayoutError("dram_sharded needs B DRAM WIDTH_SHARDED over the banks")
-    a_shape, b_shape = list(a.shape), list(b.shape)
-    m_rows = 1
-    for d in a_shape[:-2]:
-        m_rows *= d
-    m_rows *= _round_up(a_shape[-2], TILE)  # every image is tile-padded on its own
+        raise DramShardedLayoutError(f"{regime} needs A L1 WIDTH_SHARDED (read A where it lives)")
+    a_shape = list(a.shape)
+    m_rows = _padded_m_rows(a)
     kt = _cdiv(a_shape[-1], TILE)
-    nt = _cdiv(b_shape[-1], TILE)
-
     a_spec = a_mc.shard_spec
     if a_spec.shape[0] != m_rows or a_spec.shape[1] % TILE:
         raise DramShardedLayoutError(
-            f"dram_sharded needs A width shards holding all {m_rows} padded rows and whole K tiles; got {a_spec.shape}"
+            f"{regime} needs A width shards holding all {m_rows} padded rows and whole K tiles; got {a_spec.shape}"
         )
     kw = a_spec.shape[1] // TILE
     num_shards = _cdiv(kt, kw)
@@ -2017,7 +2018,21 @@ def dram_sharded_topology(a, b, geom=None) -> DramShardedTopology:
     a_cores = list(ttnn.corerange_to_cores(a_spec.grid, None, a_row_major))[:num_shards]
     # The broadcast's rotating senders take their turns in sorted core order: it must be the K order.
     if [_core_key(c, a_row_major) for c in a_cores] != sorted(_core_key(c, a_row_major) for c in a_cores):
-        raise DramShardedLayoutError("dram_sharded needs A's shard order to follow its grid's core order")
+        raise DramShardedLayoutError(f"{regime} needs A's shard order to follow its grid's core order")
+    return a_cores, a_row_major, kw, m_rows
+
+
+def dram_sharded_topology(a, b, geom=None) -> DramShardedTopology:
+    """Validate the R4 operand layout and derive its topology (pure host, cheap). `geom` (the plan) feeds the
+    cores_per_bank cost rule; without it (layout checks, the output placement) C is the slice-width rule --
+    neither caller reads it (the output shards sit on the primaries)."""
+    b_mc = b.memory_config()
+    a_cores, a_row_major, kw, _ = _a_round_senders(a, "dram_sharded")
+    if b_mc.buffer_type != ttnn.BufferType.DRAM or b_mc.memory_layout != ttnn.TensorMemoryLayout.WIDTH_SHARDED:
+        raise DramShardedLayoutError("dram_sharded needs B DRAM WIDTH_SHARDED over the banks")
+    a_shape, b_shape = list(a.shape), list(b.shape)
+    kt = _cdiv(a_shape[-1], TILE)
+    nt = _cdiv(b_shape[-1], TILE)
 
     b_spec = b_mc.shard_spec
     b_rows = 1
@@ -2041,8 +2056,7 @@ def dram_sharded_topology(a, b, geom=None) -> DramShardedTopology:
         seg_cap=_ds_segment_cap(primaries, grid) if DS_PLACEMENT == "segment" else None,
     )
     workers = _ds_bank_cores(primaries, cores_per_bank, grid)
-    xs, ys = [c.x for c in workers], [c.y for c in workers]
-    rect = ttnn.CoreRange(ttnn.CoreCoord(min(xs), min(ys)), ttnn.CoreCoord(max(xs), max(ys)))
+    rect = _bounding_rect(workers)
     return DramShardedTopology(
         tuple(a_cores), a_row_major, kw, sw, tuple(primaries), cores_per_bank, core_n_tiles, tuple(workers), rect
     )
@@ -2139,11 +2153,62 @@ def dram_sharded_output_memory_config(a, b):
     """The op-built output placement: L1 width-sharded, one shard per bank worker (shard w on bank w's
     worker), all padded rows, the bank's output columns."""
     topo = dram_sharded_topology(a, b)
-    m_rows = 1
-    for d in list(a.shape)[:-2]:
-        m_rows *= d
-    m_rows *= _round_up(list(a.shape)[-2], TILE)
-    spec = ttnn.ShardSpec(topo.primary_ranges, [m_rows, topo.bank_n_tiles * TILE], ttnn.ShardOrientation.ROW_MAJOR)
+    spec = ttnn.ShardSpec(
+        topo.primary_ranges, [_padded_m_rows(a), topo.bank_n_tiles * TILE], ttnn.ShardOrientation.ROW_MAJOR
+    )
+    return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1, spec)
+
+
+def _bounding_rect(cores):
+    xs, ys = [c.x for c in cores], [c.y for c in cores]
+    return ttnn.CoreRange(ttnn.CoreCoord(min(xs), min(ys)), ttnn.CoreCoord(max(xs), max(ys)))
+
+
+def width_sharded_topology(a, b, out_mc) -> DramShardedTopology:
+    """Validate the R4w operand layout (Refinement 1) and derive its topology: A's shard cores are the rotating
+    round senders (as R4), the workers are the output's width-shard cores (worker i owns output shard i =
+    columns [i*w, (i+1)*w), packed in place), B is interleaved and read through its accessor."""
+    a_cores, a_row_major, kw, m_rows = _a_round_senders(a, "width_sharded")
+    if b.memory_config().memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:
+        raise DramShardedLayoutError("width_sharded reads B interleaved (DRAM or L1)")
+    if out_mc.buffer_type != ttnn.BufferType.L1 or out_mc.memory_layout != ttnn.TensorMemoryLayout.WIDTH_SHARDED:
+        raise DramShardedLayoutError(f"width_sharded packs an L1 WIDTH_SHARDED output in place; got {out_mc}")
+    spec = out_mc.shard_spec
+    if spec is None or spec.shape[0] != m_rows or spec.shape[1] % TILE:
+        raise DramShardedLayoutError(
+            f"width_sharded packs output width shards of all {m_rows} padded rows and whole tiles in place; "
+            f"got {spec.shape if spec is not None else None}"
+        )
+    w = spec.shape[1] // TILE
+    nt = _cdiv(list(b.shape)[-1], TILE)
+    out_cores = list(ttnn.corerange_to_cores(spec.grid, None, spec.orientation == ttnn.ShardOrientation.ROW_MAJOR))
+    num_workers = _cdiv(nt, w)
+    if num_workers > len(out_cores):
+        raise DramShardedLayoutError(f"width_sharded output spec {spec} does not cover {nt} output column tiles")
+    workers = tuple(out_cores[:num_workers])
+    return DramShardedTopology(
+        a_cores=tuple(a_cores),
+        a_row_major=a_row_major,
+        shard_k_tiles=kw,
+        bank_n_tiles=w,
+        primaries=workers,
+        cores_per_bank=1,
+        core_n_tiles=w,
+        workers=workers,
+        rect=_bounding_rect(workers),
+        b_interleaved=True,
+    )
+
+
+def width_sharded_output_memory_config(a, b):
+    """The op-picked R4w output placement (op_design.md, Output spec picker): w = ceil(out_n_tiles / C) tiles
+    wide over the C grid cores, ceil(out_n_tiles / w) cores row-wise from (0, 0), all padded rows."""
+    _a_round_senders(a, "width_sharded")  # A's geometry is validated first (a support refusal, not a ValueError)
+    grid = a.device().compute_with_storage_grid_size()
+    nt = _cdiv(list(b.shape)[-1], TILE)
+    w = _cdiv(nt, grid.x * grid.y)
+    cores = ttnn.num_cores_to_corerangeset(_cdiv(nt, w), grid, True)
+    spec = ttnn.ShardSpec(cores, [_padded_m_rows(a), w * TILE], ttnn.ShardOrientation.ROW_MAJOR)
     return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1, spec)
 
 
@@ -2153,6 +2218,8 @@ def choose_dram_sharded_blocking(geom: Geometry, topo: DramShardedTopology, budg
     16-bit-DEST chain cap); block_m = the largest divisor of the rows that fits (the output shard is
     filled in place, so block_m must tile it exactly). An A K-block must be one contiguous run of the
     sender's row-major shard, so a K split (s > 1) requires block_m == 1.
+    Batched B (R4w): geom.tensor_m_tiles is one image's rows, so block_m divides it and an m-block never
+    straddles two images (the walk is batch-major: m-block mb is image mb // (img_m / block_m)).
     Preference: fewest B re-reads (largest block_m), then the fewest A rounds (smallest s)."""
     mt, kt, kw, bn = geom.tensor_m_tiles, geom.tensor_k_tiles, topo.shard_k_tiles, topo.core_n_tiles
     ragged_k = kt % kw != 0
@@ -2191,17 +2258,28 @@ def ds_weight_depth(geom: Geometry, topo: DramShardedTopology, blk: Blocking, bu
     return DEPTH_WEIGHT
 
 
-def plan_dram_sharded(a, b, out, fp32_dest_acc_en, math_fidelity=ttnn.MathFidelity.HiFi4):
-    """R4 blocking decision (geometry, topology, blocking). Exposed for tests / perf tooling. `math_fidelity`
-    feeds the cores_per_bank cost rule (HiFi4, the op's default, when the caller has no compute config)."""
+def plan_dram_sharded(a, b, out, fp32_dest_acc_en, math_fidelity=ttnn.MathFidelity.HiFi4, placement="dram_sharded"):
+    """R4 / R4w blocking decision (geometry, topology, blocking). Exposed for tests / perf tooling.
+    `math_fidelity` feeds the cores_per_bank cost rule (HiFi4, the op's default, when the caller has no compute
+    config). placement "width_sharded" = R4w: the workers are the output's shard cores."""
     geom = _geometry(a, b, out, fp32_dest_acc_en, math_fidelity)
-    topo = dram_sharded_topology(a, b, geom)
+    if placement == "width_sharded":
+        topo = width_sharded_topology(a, b, out.memory_config())
+    else:
+        topo = dram_sharded_topology(a, b, geom)
     budget = l1_cb_budget(a.device(), [a, b, out])
     return geom, topo, choose_dram_sharded_blocking(geom, topo, budget)
 
 
-def create_dram_sharded_program_descriptor(a, b, out, compute_config):
-    """Regime R4. Kernel groups: the reader runs on every core the A broadcast touches -- the bank
+# R4 / R4w reader B source (reader CT 22): one coalesced read of the K-block's rows of a bank shard (R4, one
+# worker per bank); one run per K row of a bank shard's column slice (R4, cores_per_bank > 1); one read per tile
+# through an interleaved B's accessor (R4w).
+DS_B_BANK_RUN, DS_B_ROW_RUNS, DS_B_TILES = 0, 1, 2
+
+
+def create_dram_sharded_program_descriptor(a, b, out, compute_config, placement="dram_sharded"):
+    """Regime R4 (and R4w, placement "width_sharded": workers = the output's width-shard cores, B interleaved).
+    Kernel groups: the reader runs on every core the A broadcast touches -- the bank
     workers (ds_worker = 1: B stream + A rounds) and the other cores of the
     broadcast (ds_worker = 0: A's shard cores that are not workers send their rounds; the rest of the
     receiver rectangle only lands the multicast and exits). Compute and writer run on the workers."""
@@ -2212,11 +2290,18 @@ def create_dram_sharded_program_descriptor(a, b, out, compute_config):
         out,
         bool(compute_config.fp32_dest_acc_en),
         math_fidelity=compute_config.math_fidelity,
+        placement=placement,
     )
     budget = l1_cb_budget(device, [a, b, out])
     depth_weight = ds_weight_depth(geom, topo, blk, budget)
     b_ahead = max(1, min(DS_B_AHEAD, depth_weight))
-    nb_m = geom.tensor_m_tiles // blk.block_m_tiles
+    if topo.b_interleaved:
+        b_read_mode = DS_B_TILES
+    else:
+        b_read_mode = DS_B_BANK_RUN if topo.out_in_place else DS_B_ROW_RUNS
+    # The walk's m-blocks over every padded row, batch-major (one image's rows per m-block under a batched B).
+    rows_total = geom.tensor_batches * geom.tensor_m_tiles
+    nb_m = rows_total // blk.block_m_tiles
     k_blocks_per_round = blk.num_k_blocks // topo.num_shards
 
     worker_ranges = topo.worker_ranges
@@ -2297,15 +2382,15 @@ def create_dram_sharded_program_descriptor(a, b, out, compute_config):
     def reader_args(w):
         # w = None: a non-worker core of the broadcast (no B columns; it reads only nb_m and a_addr).
         col0, cols_valid = worker_cols(w) if w is not None else (0, 0)
-        region = [0, 1, 0, geom.tensor_m_tiles, col0, cols_valid, 1, nb_m, 1]
+        region = [0, 1, 0, rows_total, col0, cols_valid, 1, nb_m, 1]
         return [
             a_addr,
             b_addr,
             *region,
-            geom.tensor_m_tiles,
+            geom.tensor_m_tiles,  # (rows per image under a batched B: m-block -> B batch)
             geom.tensor_k_tiles,
             geom.tensor_n_tiles,
-            0,
+            geom.weight_batch_stride,  # 0 for a single B
             NO_OWN_KB,
         ]
 
@@ -2315,7 +2400,7 @@ def create_dram_sharded_program_descriptor(a, b, out, compute_config):
     for w, core in enumerate(topo.workers):
         worker_rt[core.x][core.y] = reader_args(w)
         col0, cols_valid = worker_cols(w)
-        out_region = [0, 1, 0, geom.tensor_m_tiles, col0, cols_valid, 1, nb_m, 1]
+        out_region = [0, 1, 0, rows_total, col0, cols_valid, 1, nb_m, 1]
         writer_rt[core.x][core.y] = [out_addr, *out_region, geom.tensor_m_tiles, geom.out_n_tiles, *a_rt]
         compute_rt[core.x][core.y] = [nb_m, NO_OWN_KB]
     for x, y in others:
@@ -2336,7 +2421,7 @@ def create_dram_sharded_program_descriptor(a, b, out, compute_config):
                 int(worker),
                 k_blocks_per_round,
                 DEPTH_ACT,
-                int(not topo.out_in_place),  # ds_row_reads: the slice is not whole bank rows
+                b_read_mode,  # ds_b_read_mode: bank run / row runs / per-tile interleaved B
                 depth_weight,
                 b_ahead,
                 int(not act_on_writer),  # ds_reader_act

@@ -1,1 +1,2 @@
 {"event":"friction","what":"none","ts":"2026-11-27T17:56:23+00:00"}
+{"event":"test_run","refinement":"1 R4w width_sharded","result":"pass","detail":"test_width_sharded 3/3, golden width_sharded slice 144 pass 0 fail (216 other-axis refusals, 3 INFEASIBLE_L1 fp32 batched), R4 regression green, 2 new explicit-spec cases pass","ts":"2026-11-27T18:47:57+00:00"}

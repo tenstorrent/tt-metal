@@ -1655,3 +1655,46 @@ None. The B delivery uses `dataflow_kernel_lib` `McastArgs` faces (one-shot fixe
   10.6 µs (roofline 5.04, stock 15.4).
 - **Tests added**: `test_g1_matmul_precision_baseline.py`. `test_g1_matmul.py` (acceptance) already existed.
 - **Queue**: `op_requirements.md`, Refinements 1–7 (gen, gen, perf, gen, gen, perf, perf).
+
+## Refinement 1 — width_sharded placement (regime R4w: A's K-shard rounds broadcast to an N-split of workers)
+- Date: 2026-11-27
+- What was done: built **R4w** as a knob-turn of R4. It reuses R4's descriptor, rounds, CBs and kernels, and changes only the worker set and the B source.
+  - **Reused**:
+    - `create_dram_sharded_program_descriptor`, now with `placement=`: the whole R4 program (CBs, kernel groups, the "others" of the receiver rectangle, compute and writer args).
+    - `DramShardedTopology`, populated for R4w with the output's shards as the "banks": `cores_per_bank = 1`, `bank_n_tiles = core_n_tiles` = the output shard width, primaries = workers = the output's shard cores.
+    - The A rounds unchanged: `g1_matmul_ds_act.hpp`, `_attach_act_broadcast` (rotating senders = A's shard cores, receivers = the workers' bounding rectangle, handshake restricted to the workers), still on the writer RISC (`DS_ACT_ON_WRITER`).
+    - `choose_dram_sharded_blocking`, `ds_weight_depth` and the reader's trid B ring (`DS_B_AHEAD`): B is issued for K-block kb before the A round for kb, and each K-block retires on one barrier.
+    - The in-place output sink (`cb_descriptor_from_sharded_tensor`).
+  - **Added**:
+    - `width_sharded_topology(a, b, out_mc)`. A's checks are factored out of `dram_sharded_topology` into `_a_round_senders` and shared by both regimes. The bounding rectangle comes from `_bounding_rect`.
+    - `width_sharded_output_memory_config` (the op_design picker: `w = ceil(out_n_tiles / C)`, `ceil(out_n_tiles / w)` cores row-wise from (0,0), all padded rows). Refinement 2 can reuse it for interleaved-A → width-sharded outputs.
+    - Reader CT 22 widened from the `ds_row_reads` bool to `ds_b_read_mode` (`DS_B_BANK_RUN` / `DS_B_ROW_RUNS` / `DS_B_TILES`). Mode 2 reads each K row's valid columns tile by tile through the interleaved B accessor, under the K-block's trid.
+    - Batched B: the walk is batch-major over every padded row, with `nb_m = tensor_batches · tensor_m_tiles / block_m`. `block_m` divides one image's rows, so no m-block straddles two images. The reader's B ring adds `((j / num_k_blocks)·block_m / tensor_m_tiles)·weight_batch_stride`, which is 0 for a single B, so R4's addressing is unchanged.
+    - Op file: `"width_sharded"` added to `SUPPORTED["placement"]`. `_output_memory_config` gets the picker, and `_validate_regime_layout` gets the R4w gate. An explicit output spec is honored when its shards hold all padded rows in whole tiles (any core set and orientation, packed in place). A differing spec stays a support refusal; the routed sink belongs to Refinement 2.
+  - **EXCLUSIONS unchanged**: `transpose_* × width_sharded` and `batched_shared_a × width_sharded` stay. They are permanent task rules and do not come for free: a transposed A shard is not a contiguous row-major round source.
+- Accuracy achieved (HiFi4):
+  - PCC 0.999998 / rel-RMS 0.0017 on 64×1024×512 bf16, fp32 DEST.
+  - 0.999993 / 0.0017 on 2048×256×512.
+  - 1.000000 / 0.0017 on the batched 3×16×128×64 @ 3×16×64×64.
+  - 0.999957 / 0.0141 on 384×1536×1024 bf8b with 16-bit DEST.
+- Golden test progress, slice `-k "width_sharded and not dram"` (360 cells, cartesian + API + translated): **144 pass, 0 fail**. The other 216 are refused on other axes:
+  - 91 on weight_dtype fp32 (Refinement 5);
+  - 30 by the fp32 / 16-bit-DEST EXCLUSION;
+  - 55 on activations (Refinement 5);
+  - 36 on k_non_aligned / n_non_aligned (Refinement 4);
+  - 1 on output_placement sharded (Refinement 2);
+  - 3 **INFEASIBLE_L1** (batched fp32 A `3×16×128×64`: the 768 KB A shard plus the 768 KB full-height fp32 output shard exceed L1. The allocator reserves the same range on every core and a width shard cannot be shorter than all rows, so no spec fits).
+  - Regression slices green: `test_g1_matmul.py -k "sharded or output_placement or pdl"` 20 pass / 11 xfail; golden dram_sharded + translated DRAM-sharded tests 27 pass, with the 76 known `supported_marked_xfail` explicit-spec refusals (Refinement 2) unchanged.
+- Perf (device kernel ns, one fresh run each; findings, not targets):
+
+  | Shape | Cores | Time |
+  |---|---|---|
+  | 64×1024×512 bf16 | 32 | 26.0 µs |
+  | 2048×256×512 bf16 | 22 | 34.0 µs |
+  | batched 3×16×128×64 @ 3×16×64×64 | 2 | 84.6 µs |
+
+  - **Round-latency bound.** The golden auto-shard gives 1-tile K shards (kw = 1), so every round is a 1-tile-wide K-block paying one handshake across the worker rectangle. The batched case runs 96 rounds of 4 tiles each. The same finding was recorded for R3a.
+  - **Lever 1 (next).** Multi-image rounds under a batched B: consecutive images' rows of a shard are contiguous, so one round could fill several m-blocks' slots, given an image-blocked `cb_act_tiles` layout.
+  - **Lever 2.** Tall-M shapes (2048×256×512) are compute-bound on `N/32` workers with `w = 1`: a 64×1 block, 1×1 subblocks. The output spec splits only N. The next lever is an M split of each output shard over extra cores that write into the shard owner through the sharded accessor, like R4's `cores_per_bank` but along M.
+- Issues encountered: none (the 3 target cases passed on first run).
+- Tests added: `tests/ttnn/unit_tests/operations/g1_matmul/test_g1_matmul_width_sharded.py`, 2 cases. Each uses an explicit output spec on non-origin cores that are not A's (workers ≠ senders), one with a ragged last K shard (K = 10 tiles over shards of 3) and one with a ragged last output shard (N = 6 tiles over shards of 4).

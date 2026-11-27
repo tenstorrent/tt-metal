@@ -26,7 +26,7 @@ The seed (genify_matmul) also carried `cb_bias_row` (2), `cb_gate_row` (3), `cb_
 
 | Symbol | Bound | Predicate establishing it |
 |--------|-------|---------------------------|
-| `depth_act`, `depth_weight` | 2 by default; 3 for R1a prefetch, 4 (min 3) for R1b; `depth_weight` 1 on one-K-block sharded walks (`_weight_depth`) and on R1e's one-shot B multicast (`r1_b_mcast`: B is delivered once and stays resident); R4 `depth_weight` = `DS_DEPTH_WEIGHT` (2) when it fits, else `DEPTH_WEIGHT` (`ds_weight_depth`); R3 `depth_act` = `num_k_blocks` only under `BS_A_ONE_SHOT` (off; predicate-guarded by `F ≤ budget`, streaming `DEPTH_ACT` fallback) | host constants `DEPTH_*`, `R1A_PREFETCH_DEPTH`, `ACT_STREAM_DEPTH` / `ACT_STREAM_MIN_DEPTH`, `DS_DEPTH_WEIGHT`, `BS_A_ONE_SHOT`; each is priced by the solve |
+| `depth_act`, `depth_weight` | 2 by default; 3 for R1a prefetch, 4 (min 3) for R1b; `depth_weight` 1 on one-K-block sharded walks (`_weight_depth`) and on R1e's one-shot B multicast (`r1_b_mcast`: B is delivered once and stays resident); R4 / R4w `depth_weight` = `DS_DEPTH_WEIGHT` (2) when it fits, else `DEPTH_WEIGHT` (`ds_weight_depth`); R3 `depth_act` = `num_k_blocks` only under `BS_A_ONE_SHOT` (off; predicate-guarded by `F ≤ budget`, streaming `DEPTH_ACT` fallback) | host constants `DEPTH_*`, `R1A_PREFETCH_DEPTH`, `ACT_STREAM_DEPTH` / `ACT_STREAM_MIN_DEPTH`, `DS_DEPTH_WEIGHT`, `BS_A_ONE_SHOT`; each is priced by the solve |
 | `depth_out` | 2 | host constant `DEPTH_OUT` |
 | `write_batch` | 1 (parked knob; > 1 only if it fits) | `OUT_WRITE_BATCH_ROW_GROUPS` |
 | `sb_h`, `sb_w` | `sb_h·sb_w ≤ dest_limit` (4 fp32 DEST / 8), `sb_h ∣ block_m`, `sb_w ∣ block_n`; R1f: `sb_w = out_n_tiles / nb` or `sb_h = 1` | host `choose_subblock()` |
@@ -80,7 +80,7 @@ Worked values (11×10 grid, budget ≈ 1.4 MB; the host computes the real number
 | R2 / R2a | 0 (resident, zero-copy) | once (R2a multicast) / once per core (R2) | in place 0, or routed |
 | R3 / R3a | 0 DRAM; each shard multicast to `cols−1` row peers | once (R3a) / `rows` times | in place 0, or routed |
 | R4 | 0 DRAM; each shard broadcast once to the bank workers | once, bank-local | width-sharded in place (C = 1) / via the sharded accessor (C > 1) / routed |
-| R4w | 0 DRAM; each shard row-block multicast once to the output-shard workers | once (disjoint columns) | in place, or routed |
+| R4w (built, Refinement 1) | 0 DRAM; each shard row-block multicast once to the output-shard workers (rect = the workers' bounding box) | once per m-block, disjoint columns per worker: once when `block_m` spans the rows (single B) / one image's rows (batched B, each `B[b]` read by its image's m-blocks) | in place (`cb_output_shard`, 0 bytes); routed is Refinement 2 |
 
 ### PERF FOCUS calls
 

@@ -46,6 +46,11 @@
 // address the workers' slot as base + (K-block % depth) * slot bytes) or, inside the receiver
 // rectangle, just land the payload and exit.
 //
+// Regime R4w `width_sharded` (Refinement 1) is the R4 walk with the output's width-shard cores as workers and an
+// interleaved B (DRAM or L1): `ds_b_read_mode` 2 reads each K row's valid columns tile by tile through B's accessor,
+// still under the K-block's transaction id (one barrier per K-block). A batched B walks batch-major: m-block mb
+// reads B batch (mb * block_m) / tensor_m_tiles (weight_batch_stride; 0 for a single B, as R4's).
+//
 // Regime R3 `block_sharded` (Refinement 5, `block_sharded` = 1): A is L1 block-sharded (rows over grid
 // rows, K over grid columns), so a core owns the block rows of its grid row x the output columns of its
 // grid column (B column slice read from interleaved DRAM, R1's per-tile reads) and walks K one A shard
@@ -356,7 +361,11 @@ void kernel_main() {
     constexpr bool ds_worker = get_compile_time_arg_val(19) != 0;          // R4 bank worker (else sender / lander)
     constexpr uint32_t k_blocks_per_round = get_compile_time_arg_val(20);  // R4: K-blocks per A shard
     constexpr uint32_t act_cb_blocks = get_compile_time_arg_val(21);       // cb_act_tiles depth in K-blocks
-    constexpr bool ds_row_reads = get_compile_time_arg_val(22) != 0;       // R4: column slice, one read per K row
+    // R4 / R4w B source: 0 = one coalesced bank-shard run per K-block (R4, one worker per bank); 1 = one run per K
+    // row of a bank shard's column slice (R4, cores_per_bank > 1); 2 = one read per tile through an interleaved B's
+    // accessor (R4w, Refinement 1).
+    constexpr uint32_t ds_b_read_mode = get_compile_time_arg_val(22);
+    static_assert(ds_b_read_mode <= 2);
     constexpr uint32_t ds_weight_depth = get_compile_time_arg_val(23);     // R4: cb_weight_tiles depth in K-blocks
     constexpr uint32_t ds_b_ahead = get_compile_time_arg_val(24);          // R4: B K-blocks in flight (trids)
     constexpr bool ds_reader_act = get_compile_time_arg_val(25) != 0;      // R4: A rounds here (else the writer)
@@ -669,17 +678,34 @@ void kernel_main() {
     // far (every R1a K-block pushes both operands, so one sequence addresses both rings).
     [[maybe_unused]] const uint32_t act_base = get_write_ptr(cb_act_tiles);
     [[maybe_unused]] uint32_t r1a_seq = 0;
+    // R4w batched B (Refinement 1): the walk is batch-major and an m-block never straddles an image, so m-block
+    // j / num_k_blocks reads B batch (its first row) / tensor_m_tiles (rows per image); weight_batch_stride is 0 for
+    // a single B.
     [[maybe_unused]] auto ds_issue_weight = [&](uint32_t j) {
         cb_reserve_back(cb_weight_tiles, (j - ds_seq + 1) * weight_block_tiles);
         const uint32_t kbj = j % num_k_blocks;
         const uint32_t k0j = kbj * block_k_tiles;
         const uint32_t kvj = (kbj == num_k_blocks - 1) ? last_block_k_tiles : block_k_tiles;
         const uint32_t l1 = weight_base + (j % ds_weight_depth) * weight_block_bytes;
+        const uint32_t b_base = ((j / num_k_blocks) * block_m_tiles / tensor_m_tiles) * weight_batch_stride + col0;
         dataflow_kernel_lib::set_read_trid(noc, j % ds_b_ahead + 1);
 #ifdef GM_ABLATE_B
         return;
 #endif
-        if constexpr (ds_row_reads) {
+        if constexpr (ds_b_read_mode == 2) {
+            // R4w: interleaved B, this worker's valid columns of each K row tile by tile (adjacent pages sit in
+            // different banks); all under the K-block's transaction id, so the K-block still retires on ONE
+            // barrier. Columns past cols_valid (the last output shard's padding) keep stale tiles whose output
+            // columns are shard padding.
+            for (uint32_t k = 0; k < kvj; ++k) {
+                const uint32_t page = b_base + (k0j + k) * tensor_n_tiles;
+                uint32_t dst = l1 + k * block_n_tiles * b_tile_bytes;
+                for (uint32_t n = 0; n < cols_valid; ++n) {
+                    noc_async_read(b_acc.get_noc_addr(page + n), dst, b_tile_bytes);
+                    dst += b_tile_bytes;
+                }
+            }
+        } else if constexpr (ds_b_read_mode == 1) {
             // cores_per_bank split: this worker's slice of each K row is one run (the rows are not
             // adjacent) of its valid columns only (a bank's narrower last slice, the last bank's padding:
             // the slots past them hold stale tiles whose output columns are never written). A slice wholly
@@ -687,14 +713,14 @@ void kernel_main() {
             if (cols_valid != 0) {
                 for (uint32_t k = 0; k < kvj; ++k) {
                     noc_async_read(
-                        b_acc.get_noc_addr((k0j + k) * tensor_n_tiles + col0),
+                        b_acc.get_noc_addr(b_base + (k0j + k) * tensor_n_tiles),
                         l1 + k * block_n_tiles * b_tile_bytes,
                         cols_valid * b_tile_bytes);
                 }
             }
         } else {
             // One worker per bank: rows [k0, k0 + k_valid) of the bank's column shard are one run.
-            noc_async_read(b_acc.get_noc_addr(k0j * tensor_n_tiles + col0), l1, kvj * block_n_tiles * b_tile_bytes);
+            noc_async_read(b_acc.get_noc_addr(b_base + k0j * tensor_n_tiles), l1, kvj * block_n_tiles * b_tile_bytes);
         }
     };
 

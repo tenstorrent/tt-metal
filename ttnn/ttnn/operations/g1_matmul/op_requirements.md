@@ -37,7 +37,7 @@
 - **Compute config**: caller's `ComputeConfigDescriptor` passed through. Default HiFi4 + `fp32_dest_acc_en=True` + `math_approx_mode=False` (`default_compute_kernel_config()`).
 - **Golden baseline**: 644 supported_pass / 4 supported_fail (harness artifacts and one un-wrapped error type, triaged in `verification_report.md`; the error type is fixed) / 172 supported_marked_xfail (dram_sharded explicit output specs → Refinement 2) / 1581 xfail_expected / 0 xpass_drift / 0 xfail_wrong_mode.
 
-### [ ] Refinement 1 — width_sharded placement (regime R4w: A's K-shard rounds broadcast to an N-split of workers)
+### [x] Refinement 1 — width_sharded placement (regime R4w: A's K-shard rounds broadcast to an N-split of workers)
 
 **Goal**: add `"width_sharded"` to `SUPPORTED["placement"]` (A L1 WIDTH_SHARDED over K, B interleaved DRAM or L1, output L1 WIDTH_SHARDED; with no shard spec the op picks it). Build it as op_design.md's **R4w**:
 - The rotating senders are A's shard cores, reusing R4's A-round machinery (`g1_matmul_ds_act.hpp`, `McastRotatingSenderConfig`).

@@ -9,7 +9,8 @@ SUPPORTED, EXCLUSIONS and validate() are declared inline; the public entry point
 dispatches the program descriptor.
 
 Regimes (op_design.md, Blocking Model): placement interleaved -> the R1 family (R1 / R1a / R1b / R1d / R1e);
-height_sharded -> R2 / R2a; block_sharded -> R3 / R3a; dram_sharded -> R4. The op picks the split, blocking and
+height_sharded -> R2 / R2a; block_sharded -> R3 / R3a; dram_sharded -> R4; width_sharded -> R4w (A's K-shard
+rounds broadcast to the output's width-shard cores, B interleaved). The op picks the split, blocking and
 data movement itself; program_config and core_grid are accepted and never read.
 """
 
@@ -30,6 +31,8 @@ from .g1_matmul_program_descriptor import (
     height_sharded_output_memory_config,
     height_sharded_topology,
     shard_rows,
+    width_sharded_output_memory_config,
+    width_sharded_topology,
 )
 
 _ML = ttnn.TensorMemoryLayout
@@ -99,8 +102,9 @@ SUPPORTED = {
     "weight_dtype": [ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b],
     "layout": [ttnn.TILE_LAYOUT],
     "fp32_dest_acc_en": [True, False],
-    # interleaved -> R1 family; height_sharded -> R2 / R2a; block_sharded -> R3 / R3a; dram_sharded -> R4.
-    "placement": ["interleaved", "height_sharded", "block_sharded", "dram_sharded"],
+    # interleaved -> R1 family; height_sharded -> R2 / R2a; block_sharded -> R3 / R3a; dram_sharded -> R4;
+    # width_sharded -> R4w (Refinement 1: R4's A rounds to an N split over the output's width-shard cores).
+    "placement": ["interleaved", "height_sharded", "block_sharded", "width_sharded", "dram_sharded"],
     "transpose_a": [False],
     "transpose_b": [False],
     "activation": ["none"],
@@ -245,6 +249,8 @@ def _output_memory_config(placement, a, b, memory_config):
             op_mc = height_sharded_output_memory_config(a, b)
         elif placement == "block_sharded":
             op_mc = block_sharded_output_memory_config(a, b)
+        elif placement == "width_sharded":
+            op_mc = width_sharded_output_memory_config(a, b)
         else:
             raise UnsupportedAxisValue(f"g1_matmul: no shard-spec picker for placement {placement!r} yet")
     except (DramShardedLayoutError, BlockShardedLayoutError) as e:
@@ -270,6 +276,10 @@ def _validate_regime_layout(placement, a, b, out_mc):
             spec = out_mc.shard_spec
             if list(spec.shape) != list(op_mc.shard_spec.shape) or spec.grid != op_mc.shard_spec.grid:
                 raise DramShardedLayoutError(f"dram_sharded builds its own output shard spec {op_mc.shard_spec}")
+        elif placement == "width_sharded":
+            # R4w: A's shards each hold every padded row; the output is L1 width-sharded, all padded rows per
+            # shard, packed in place on its shard cores (a differing explicit spec is a routed sink: Refinement 2).
+            width_sharded_topology(a, b, out_mc)
         elif placement == "block_sharded":
             topo = block_sharded_topology(a, out_mc, out_n=list(b.shape)[-1])
             _check_shard_batches(a, b, topo.shard_m_tiles)
