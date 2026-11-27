@@ -814,6 +814,7 @@ def test_board_engine(mesh_device):
         shared_layers=() if is_mock() else SHARED,
         pool_frames=POOL,
         draft_steps=DRAFT,
+        shard_tables=os.environ.get("HY4_BE_SHARD_TABLES", "0") == "1",  # (the two token tables sharded by token id)
     )
     logger.info(f"HY4_BE {label}: built in {time.perf_counter() - t0:.0f} s; DRAM a chip {pb.dram(mesh)}")
     try:

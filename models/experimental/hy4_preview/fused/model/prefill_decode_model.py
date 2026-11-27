@@ -102,6 +102,10 @@ POOL_MARGIN_MB = {6: 64, 78: 128}
 # streams (as any MoE layer's: 167 MiB) and projection streams, the block input's hidden half, the pages of the fill
 # and the steps (measured: 1,613 MiB). The pool's latent frames get one more layer slot (the MTP layer's cache).
 DRAFT_MB = 1700
+# shard_tables=True: the embedding table and the draft form's token table held once on the mesh, by token id (46 MB a
+# chip each in place of 1,417; fused/model DecodeModel(shard_tables=True)): what the decode range then needs less,
+# MiB a chip, a table
+TABLE_SHARD_MB = 1370
 MTP_TABLE_DIR = os.environ.get("HY4_MTP_TABLE_DIR", "/mnt/data/zni/hy4/kernel/weights/mtp")
 
 
@@ -137,6 +141,7 @@ class PrefillDecodeModel:
         pool_frames=None,
         work_mb=None,
         draft_steps=None,
+        shard_tables=False,
     ):
         """pool_frames: None: every row's conversation in place in the stack's caches (8 rows of max_positions).
         A number or "auto": the workbench + pool form (the module docstring): the stack's caches are one slot of
@@ -155,6 +160,9 @@ class PrefillDecodeModel:
         that many draft steps in the pass's trace: ``decode_blocks`` runs verify blocks of up to ``max_block`` = 2 +
         draft_steps rows. The pool's latent frames then have one more layer slot (the layer's cache) and the decode
         range is DRAFT_MB larger.
+        shard_tables: the decode model's embedding table (and, with drafts, the draft form's token table) sharded by
+        token id (DecodeModel(shard_tables=True)); the default decode range is then TABLE_SHARD_MB smaller a table,
+        which pool_frames="auto" turns into pool frames (or the caller into fewer shared layers).
         max_positions: positions a row holds (frames of 8,192); the stack's caches are allocated for 8 rows of it
         (1,805 B a position a chip over the 78 + 21 layer slots). reserve_gb: the DRAM range of the decode side, per
         chip (default by depth; "use": what the decode side uses plus RESERVE_HEADROOM_MB). stores: only on the mock, where no stack is built: two tensors of the stack's
@@ -184,6 +192,9 @@ class PrefillDecodeModel:
             reserve = int(float(reserve_gb if reserve_gb is not None else RESERVE_GB.get(self.layers, 16.5)) * (1 << 30))
             if reserve_gb is None:  # (the shared layers' two streams are not allocated inside the range)
                 reserve -= len(self.shared_layers) * SHARED_MB << 20
+        self.shard_tables = bool(shard_tables)
+        if self.shard_tables and reserve_gb is None:
+            reserve -= (1 + (self.draft_steps is not None)) * TABLE_SHARD_MB << 20
         if self.draft_steps is not None and (reserve_gb is None or reserve_gb == "use"):
             reserve += DRAFT_MB << 20
             if reserve_gb == "use":  # (the base was measured before the pass's inputs were held on the device: the
@@ -259,6 +270,7 @@ class PrefillDecodeModel:
                 latent_scale=LATENT_SCALE,
                 stores=stores,
                 tables=self.pooled,
+                **({"shard_tables": True} if self.shard_tables else {}),
                 **(
                     dict(
                         expert_order="shared",
