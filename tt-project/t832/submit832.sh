@@ -29,6 +29,11 @@ for tag in "$@"; do
     # the same again with the driver's fixed time estimate, if the first run ended without the 4-forward group
     eros243b) sub $tag $N 30 2 "t832 low-res first steps, 10Eros-Max 10 s Sol: default against k=2 at 896x512 in repeated blocks, 4 then 8 forwards" \
       T832_MODEL=eros T832_FRAMES=243 T832_ARM=sol "T832_BLOCKS=4:0,4:2@2/3+8:0,8:2@2/3,8:4@2/3" T832_REPS=3 T832_SEEDS=0 || rc=1;;
+    # the 09:40 PST update: the 4-forward shape with 3 low-res forwards and 1 full-size one, 10Eros-Max 6 s Sol,
+    # seeds 0-4, beside the default and the 2-low arm (896x512 first, 672x384 last: it is the one cut if time runs
+    # out); one batch only
+    eros158) sub $tag $N 30 1 "t832 low-res first steps, 10Eros-Max 6 s Sol, 4 forwards: default against 2 and 3 low-res forwards at 896x512 and 3 at 672x384, seeds 0-4" \
+      T832_MODEL=eros T832_FRAMES=158 T832_ARM=sol "T832_BLOCKS=4:0,4:2@2/3,4:3@2/3,4:3@1/2" T832_REPS=3 T832_SEEDS=0,1,2,3,4 || rc=1;;
     # step 3: one model and one clip length per run, 2 seeds per arm (158 = 6 s first: it converts the model's
     # weights; 243 = 10 s after it). A trailing b: one more run of the same cell (it resumes from the store).
     lightx2v158|lightx2v158b|lightx2v243|lightx2v243b) fr=${tag#lightx2v}; fr=${fr%b}

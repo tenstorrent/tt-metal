@@ -132,3 +132,82 @@ the `vae decode, job` lines of `$D/rows-all.txt`, the sheets `$D/q/<phase>/ov_*.
 `score789` of run 3107 has ended. Judge each arm by the look first, then VBench; write the report with the job
 ids, nodes and box-minutes from `chain.summary`. A post step that failed: `bash tt-project/t832/post832.sh`
 again (clips already scored are skipped).
+
+## State (10:35 PST 11-27, run 3193)
+
+Worker runs: 3138 (07:51), 3168 (09:21), 3193 (10:15, woken by the spec's 09:40 PST update).
+
+**The 09:40 PST update: the 4-forward shape with 3 low-res forwards and 1 full-size one.** No batch still to
+submit loads 10Eros-Max, so it is one batch of its own: tag `eros158` in `submit832.sh` (30 minutes,
+`--repeat 1`: "at most one exabox batch"), run `t832-eros158-1127T183050`, Slurm job 241788, submitted
+10:31 PST, pending on bh-glx-120-a07u02. 10Eros-Max, 6 s (158 frames), Sol, 4 forwards, seeds 0-4, arms in
+this order: default, first 2 at 896x512 (the reference that passed #789's look), first 3 at 896x512, first 3
+at 672x384 (last: the one cut if the job runs out of time). Clips in phase `eros_f158_sol`:
+`t2v_fox_f4_k0_s<seed>.mp4`, `..._k2s23_...`, `..._k3s23_...`, `..._k3s12_...`. The upscale is the switch's own
+(trilinear). `post832.sh` scores this phase with motion_smoothness and dynamic_degree besides the 3 fast
+dimensions; the other phases keep the 3 fast ones. `vbsum832.py` prints all 5.
+
+**Tail chain** `chain832b.sh` (detached job `chain832b` of run 3193, rc
+`tt-project/state/runs/3193/chain832b.rc`): waits for run eros158 and fetches it, rows in
+`$D/rows-eros158.txt`; waits for `chain832` (run 3138) to end, so that two post steps never overlap; then
+`post832.sh` once more (`$D/post2.log`): it then covers eros158 too and skips clips already scored. A relaunch
+adopts what is there.
+
+**Step 3 at 10:33 PST**
+
+| tag | run | Slurm jobs | state |
+|---|---|---|---|
+| lightx2v158 | t832-lightx2v158-1127T171234 | 241672 (a06u08, 09:13-09:42, exit 75: out of time, progress kept), 241722 (a06u08, 10:09-10:27, exit 0) | done, fetched |
+| hyperflow158 | t832-hyperflow158-1127T171517 | 241678 (a07u02, exit 75), 241736 | 241736 running on a07u02 |
+| base158 | t832-base158-1127T171627 | 241682 (a07u02, exit 75), 241778 | 241778 pending on a07u02 |
+| eros158 | t832-eros158-1127T183050 | 241788 | pending on a07u02 |
+
+Still to submit by chain832: lightx2v243, hyperflow243, base243 (30 minutes each, one `b` rerun where a job
+ends with exit 75).
+
+LightX2V 6 s, Sol, 4 forwards (job 241722, 3 timed gens of seed 0, seed 1 beside it):
+
+| arm | whole clip s | low step | full step | switch | saved s | residue |
+|---|---|---|---|---|---|---|
+| default | 4.585 (seed 1: 4.58) | - | 0.822 | - | - | - |
+| first 2 at 896x512 | 3.920 (seed 1: 3.91) | 0.401 | 0.825 | 0.154 | 0.665 | -0.002 |
+
+- default: wall 4.585 = encoder 0.199 + denoising 3.419 + audio 0.046 + VAE 0.882 + gaps 0.029 (off by +0.010).
+- arm: wall 3.920 = encoder 0.205 + denoising 2.763 + audio 0.046 + VAE 0.875 + gaps 0.023 (off by +0.008).
+- saving 0.665 s = steps -0.836, start +0.027, switch +0.154, tail -0.001, encoder +0.006, VAE -0.007,
+  gaps -0.006; residue -0.002.
+- VAE, job 241722 on a06u08: first clean decode 0.88 s; 12 later ones median 0.88 s (0.86-0.90). No slow
+  first decode.
+
+**For the final report: where the 0.071 s goes** (10Eros-Max 10 s, 4 forwards, first 2 at 896x512, job 241550).
+Expected: 2 x (1.418 - 0.623) = 1.590 s, minus the 0.150 s switch = 1.440 s. Measured: 1.369 s. The 0.071 s
+between them, from `$D/rows-eros243.txt` line "against the default of this group":
+
+| term | s |
+|---|---|
+| denoising start longer in the arm (0.192 against 0.134) | +0.058 |
+| VAE (1.398 against 1.384) | +0.014 |
+| encoder (0.204 against 0.194) | +0.010 |
+| gaps between stages (0.050 against 0.043) | +0.007 |
+| the arm's two full-size steps 8 ms faster each (1.410 against 1.418) | -0.016 |
+| tail | -0.004 |
+| audio | -0.001 |
+| residue (medians of terms) | +0.003 |
+| sum | 0.071 |
+
+So 0.058 s of it is the longer start of the denoising stage in the arm (it sets up the second shape), the
+rest is run-to-run spread of stages the switch does not touch.
+
+**Audio rule for the final report** (user message id 1202: "sulphur's served export already levels H3 audio",
+"if they come out level with dense after it, it's not a blocker"): give the raw LU difference to the full-res
+run as a number; take the audio verdict from task #853's after-export result when it is in; never call
+low-res failed on raw loudness alone. Do not chase the cause of the quieter audio here.
+
+**Next step once `tt-project/state/runs/3193/chain832b.rc` exists** (`ttp detach --check` on it): read
+`$D/chain.summary`, `$D/post.log`, `$D/post2.log`, `$D/table-all.md`, the `vae decode, job` lines of
+`$D/rows-all.txt`, `$D/rows-eros158.txt`, the sheets `$D/q/<phase>/ov_*.png` and `crop_*.png`,
+`$D/audioq.txt`, `$D/vbsum.txt`, #789's scores (`python_env/bin/python tt-project/t789/vbsum789.py`) if
+`score789` of run 3107 has ended, and #853's result (`ttp task FastH3 show 853`). Put the eros158 sheet under
+`/home/smarton/fasth3/private/`. Judge each arm by the look first, then VBench; write the report with the job
+ids, nodes and box-minutes from `chain.summary` and `tt-project/exabox/JOBS.md`, with the line
+'reconcile: per-step x steps + stages = whole clip, residue named' and the verdict line of the 09:40 update.

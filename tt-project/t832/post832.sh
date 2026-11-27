@@ -37,6 +37,8 @@ $PY $T/table832.py $D/rows-all.json > $D/table-all.md 2>&1
 : > $D/vb.list
 for ph in $phases; do
   d=${DIR[$ph]}; o=$Q/$ph; mkdir -p $o
+  # the 3-low-of-4 shape (09:40 PST update) is also scored on the two motion dimensions
+  dims=$DIMS; [ $ph = eros_f158_sol ] && dims=$DIMS,motion_smoothness,dynamic_degree
   case $ph in *_f243_*) fr="40 80 120 160 200"; c1=80; c2=160;; *) fr="25 55 85 115 145"; c1=55; c2=115;; esac
   sel=$(for n in $fr; do printf 'eq(n\\,%s)+' $n; done); sel=${sel%+}
   for f in $(ls $d | sed -n 's/^t2v_fox_f\([0-9]*\)_k0_s[0-9]*\.mp4$/\1/p' | sort -un); do
@@ -51,7 +53,7 @@ for ph in $phases; do
           ov+=(-i $o/.ov_$a.png)
         $CPU ffmpeg -v error -y -threads 4 -i $c -vf "select='eq(n\,$c1)+eq(n\,$c2)',crop=672:384,tile=2x1" -frames:v 1 $o/.cr_$a.png &&
           cr+=(-i $o/.cr_$a.png)
-        echo "$c ${ph}__f${f}_${a}_s$s $DIMS $D/vb/${ph}__f${f}_${a}_s$s.log" >> $D/vb.list
+        echo "$c ${ph}__f${f}_${a}_s$s $dims $D/vb/${ph}__f${f}_${a}_s$s.log" >> $D/vb.list
       done
       n=$((${#ov[@]} / 2))
       if [ $n -ge 2 ] && [ ${#cr[@]} = ${#ov[@]} ]; then

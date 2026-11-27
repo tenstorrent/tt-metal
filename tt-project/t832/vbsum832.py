@@ -10,7 +10,7 @@ from collections import defaultdict
 from pathlib import Path
 
 D = Path(sys.argv[1] if len(sys.argv) > 1 else "/home/smarton/fasth3/data/t832/vb")
-DIMS = ("subject_consistency", "background_consistency", "imaging_quality")
+DIMS = ("subject_consistency", "background_consistency", "imaging_quality", "motion_smoothness", "dynamic_degree")
 got = defaultdict(dict)  # (phase, forwards, arm) -> seed -> {dim: value}
 for p in sorted(D.glob("*__f*_k*_s*.log")):
     ph, f, k, s = re.fullmatch(r"(\w+?)__f(\d+)_(k\w+)_s(\d+)", p.stem).groups()
