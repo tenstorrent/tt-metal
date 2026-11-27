@@ -111,6 +111,7 @@ class MiniMaxH3TransformerBlock(Module):
 
         grid = mesh_device.compute_with_storage_grid_size()
         agmm_mode = resolve_agmm_mode(agmm_mode, full_grid=grid, pruned=adaln_curve)
+        hifi2 = ttnn.MathFidelity.HiFi2
 
         self.use_persistent_ccl_buffers = use_persistent_ccl_buffers
         self.dynamic_length = dynamic_length
@@ -164,7 +165,8 @@ class MiniMaxH3TransformerBlock(Module):
             dynamic_length=dynamic_length,
             norm_row_capacity=norm_row_capacity,
             agmm_mode=agmm_mode,
-            keep_hifi2=keep_hifi2,
+            # MINIMAX_H3_QKV_MM_FIDELITY lowers the to_qkv matmul's fidelity alone, in the DiT blocks only.
+            qkv_matmul_fidelity=hifi2 if keep_hifi2 else math_fidelity_from_env("MINIMAX_H3_QKV_MM_FIDELITY", hifi2),
             # Pruned (10Eros) checkpoints run the ring QK^T / softmax @ V matmuls at LoFi unless
             # MINIMAX_H3_SDPA_MM_FIDELITY says otherwise: theirs is the only output checked at LoFi (slightly
             # softer fine detail for ~16% less denoise time per step). The other checkpoints keep HiFi2.
@@ -187,7 +189,6 @@ class MiniMaxH3TransformerBlock(Module):
             packer_l1_acc=True,
         )
         # The FF up matmul's own config, so MINIMAX_H3_FF_UP_MM_FIDELITY can lower its fidelity alone.
-        hifi2 = ttnn.MathFidelity.HiFi2
         self.ff1_compute_kernel_config = ttnn.init_device_compute_kernel_config(
             mesh_device.arch(),
             math_fidelity=hifi2 if keep_hifi2 else math_fidelity_from_env("MINIMAX_H3_FF_UP_MM_FIDELITY", hifi2),

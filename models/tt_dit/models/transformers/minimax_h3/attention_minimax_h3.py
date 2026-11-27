@@ -120,12 +120,12 @@ class MiniMaxH3Attention(Module):
         norm_row_capacity: int | None = None,
         agmm_mode: AgmmMode | str | None = None,
         sdpa_matmul_fidelity: ttnn.MathFidelity | None = None,
-        keep_hifi2: bool = False,
+        qkv_matmul_fidelity: ttnn.MathFidelity | None = None,
     ) -> None:
         """`dynamic_length` freezes every length-keyed choice at construction (one program per op for every
         length); `norm_row_capacity` (per-device rows) sizes the fused QK norms' program on that path, and
-        `agmm_mode` picks the all-gather matmul pins (`resolve_agmm_mode`). `keep_hifi2` holds the to_qkv matmul at
-        HiFi2 whatever MINIMAX_H3_QKV_MM_FIDELITY says."""
+        `agmm_mode` picks the all-gather matmul pins (`resolve_agmm_mode`). `qkv_matmul_fidelity` is the to_qkv
+        matmul's (None: HiFi2)."""
         super().__init__()
 
         self.kv_gather_capacity = kv_gather_capacity
@@ -217,9 +217,6 @@ class MiniMaxH3Attention(Module):
         # op's HiFi2). Only the ring joint SDPA path honours it: the exp ring path does not pass it.
         self.sdpa_matmul_fidelity = math_fidelity_from_env("MINIMAX_H3_SDPA_MM_FIDELITY", sdpa_matmul_fidelity)
 
-        # Pins per length class, resolved once: no table scan and no orientation flip per call. The bucketed path
-        # has them only where the mode pins it too (`agmm_pins`), and never for a replicated sequence (the token
-        # refiner): those pins are swept at the DiT blocks' row counts.
         self.mm_compute_kernel_config = ttnn.init_device_compute_kernel_config(
             mesh_device.arch(),
             math_fidelity=ttnn.MathFidelity.HiFi2,
@@ -227,15 +224,17 @@ class MiniMaxH3Attention(Module):
             fp32_dest_acc_en=True,
             packer_l1_acc=True,
         )
-        # The to_qkv matmul's own config, so MINIMAX_H3_QKV_MM_FIDELITY can lower its fidelity alone.
-        hifi2 = ttnn.MathFidelity.HiFi2
+        # The to_qkv matmul's own config, so the caller can lower its fidelity alone.
         self.qkv_compute_kernel_config = ttnn.init_device_compute_kernel_config(
             mesh_device.arch(),
-            math_fidelity=hifi2 if keep_hifi2 else math_fidelity_from_env("MINIMAX_H3_QKV_MM_FIDELITY", hifi2),
+            math_fidelity=ttnn.MathFidelity.HiFi2 if qkv_matmul_fidelity is None else qkv_matmul_fidelity,
             math_approx_mode=True,
             fp32_dest_acc_en=True,
             packer_l1_acc=True,
         )
+        # Pins per length class, resolved once: no table scan and no orientation flip per call. The bucketed path
+        # has them only where the mode pins it too (`agmm_pins`), and never for a replicated sequence (the token
+        # refiner): those pins are swept at the DiT blocks' row counts.
         self._qkv_pins = self._out_pins = self._ring_sdpa_configs = None
         if self.use_fused_agmm and (dynamic_length or is_sequence_parallel):
             pin_kwargs = dict(

@@ -118,14 +118,15 @@ def test_bucketed_attention_pins(monkeypatch):
 @pytest.mark.parametrize(("value", "expected"), [(None, HIFI2), ("lofi", LOFI)])
 def test_ff_up_and_qkv_flags(monkeypatch, value, expected, mode):
     """Each flag moves only its own matmul's fidelity, on the table (ACCURATE) and on a pin (BALANCED); unset
-    keeps HiFi2."""
+    keeps HiFi2. The block reads both: an attention without a caller's fidelity (the token refiner's) keeps HiFi2."""
     for flag in (FF_UP_FLAG, QKV_FLAG):
         monkeypatch.delenv(flag, raising=False) if value is None else monkeypatch.setenv(flag, value)
     monkeypatch.setenv(AGMM_MODE_FLAG, mode.value)
-    block, _, ff = _block(monkeypatch, grid=BLACKHOLE, sizes=DIT, ffn_dim=DIT_FFN_DIM)
-    assert ff["ff1_compute_kernel_config"].math_fidelity == expected
+    block, attn, ff = _block(monkeypatch, grid=BLACKHOLE, sizes=DIT, ffn_dim=DIT_FFN_DIM)
+    assert ff["ff1_compute_kernel_config"].math_fidelity == attn["qkv_matmul_fidelity"] == expected
     assert ff["ff2_compute_kernel_config"].math_fidelity == block.mm_compute_kernel_config.math_fidelity == HIFI2
-    attention = _attention(monkeypatch, grid=BLACKHOLE, sizes=DIT)
+    assert _attention(monkeypatch, grid=BLACKHOLE, sizes=DIT).qkv_compute_kernel_config.math_fidelity == HIFI2
+    attention = _attention(monkeypatch, grid=BLACKHOLE, sizes=DIT, qkv_matmul_fidelity=expected)
     kwargs = attention._agmm_kwargs(
         attention._qkv_pins,
         5376,
@@ -139,7 +140,7 @@ def test_ff_up_and_qkv_flags(monkeypatch, value, expected, mode):
 
 def test_hifi2_edge_blocks(monkeypatch, expect_error):
     """MINIMAX_H3_MM_HIFI2_EDGE_BLOCKS names the blocks at each end of the stack that keep HiFi2, and such a block
-    and its attention ignore both LoFi flags."""
+    ignores both LoFi flags."""
     monkeypatch.delenv(EDGE_FLAG, raising=False)
     assert tb.hifi2_edge_blocks(50) == set()
     monkeypatch.setenv(EDGE_FLAG, "2,3")
@@ -151,7 +152,4 @@ def test_hifi2_edge_blocks(monkeypatch, expect_error):
         monkeypatch.setenv(flag, "lofi")
     for keep_hifi2, expected in ((True, HIFI2), (False, LOFI)):
         _, attn, ff = _block(monkeypatch, keep_hifi2=keep_hifi2)
-        assert attn["keep_hifi2"] == keep_hifi2
-        assert ff["ff1_compute_kernel_config"].math_fidelity == expected
-        attention = _attention(monkeypatch, keep_hifi2=keep_hifi2)
-        assert attention.qkv_compute_kernel_config.math_fidelity == expected
+        assert ff["ff1_compute_kernel_config"].math_fidelity == attn["qkv_matmul_fidelity"] == expected
