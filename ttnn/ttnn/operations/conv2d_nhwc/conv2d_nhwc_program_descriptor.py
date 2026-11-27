@@ -51,6 +51,11 @@ WEIGHT_DEPTH = 2  # per-core weight reads; also the shallowest multicast depth
 # instead of one step (measured conv-002 at bm=2: 740 -> 695 us; conv-006 at bm=5: 426 -> 407 us).
 WEIGHT_MCAST_DEPTHS = (2, 3)
 OUTPUT_ROWS_DEPTH = 2
+# Perf 1: cb_output_rows is deepened to a whole unit's output (block_m_tiles x block_n_tiles) after the
+# solve whenever that fits the budget, so compute never stalls on the writer's output writes. Measured
+# on conv2d-009: unit-0 writes of the cores whose NoC1 path meets the other cores' fill-read traffic take
+# 15-24 us instead of 10 us; with a 2-deep CB compute waited them out (the whole kernel tail), with a
+# unit-deep CB they drain under the next unit's compute (126.9 -> 119.0 us, max/p50 1.15 -> 1.08).
 WINDOW_CACHE_DEPTH = 1
 # TILE input (R12) fill: the reader hands compute the window's input tile-blocks (in_ct_block tiles
 # each) FILL_BATCH_TILES at a time (one barrier per batch instead of a reader <-> compute round trip
@@ -346,6 +351,90 @@ def _tfw_applies(g, plan, out_tiled, chunks_per_tap):
     are not at one uniform stride, so a single strided tilize cannot read them; those keep the gather."""
     rows_aligned = out_tiled or (plan.block_w_out % 32 == 0 and g.W_out % 32 == 0)
     return bool(plan.regime == "window" and g.tap_stride % 32 == 0 and rows_aligned)
+
+
+# Perf 1 whole-K on tilize_from_window (measured conv2d-009 128.1 -> 115.2 us, conv2d-013 24.0 -> 21.9 us):
+# every unit is one K-block (block_k = K_band_tiles: all taps x all channel tiles), so the matmul
+# accumulates the whole K sum in DEST and packs only the final output — no fp32 partial spill / packer
+# L1-acc round trips. With tfw there is no cb_im2col_rows, so the A block (bm x K tiles) is the only
+# K-proportional buffer. Taken over the solved extents whenever the whole-K footprint fits the budget.
+FULLK_ON_TFW = 1
+BF8_TILE_BYTES = 1088
+
+
+def _a_bf8(g, fm, in_dtype):
+    """Tilize the A block to bfloat8_b. Lossless only for bfloat8_b TILE input on one band: an A tile row
+    is one pixel x 32 channels of a 32-aligned channel tile (tap_stride % 32 == 0), so its two 16-value
+    exponent groups are exactly the input tile's face-row groups (untilize to bf16 and back is exact;
+    padding pixels are zero and cannot raise a shared exponent)."""
+    return bool(fm.in_tiled and in_dtype == ttnn.bfloat8_b and g.num_bands == 1 and g.tap_stride % 32 == 0)
+
+
+def _fullk_layout_adjust(layout, nkb, fm, a_bf8):
+    """bf8 A block; a single whole-K block with TILE output never spills: partials keep one page (the
+    helper's CB binding / pack-format placeholder only)."""
+    if a_bf8:
+        layout[CB_IM2COL_TILES] = (BF8_TILE_BYTES, layout[CB_IM2COL_TILES][1])
+    if nkb == 1 and fm.out_tiled:
+        layout[CB_MATMUL_PARTIALS] = (layout[CB_MATMUL_PARTIALS][0], 1)
+    return layout
+
+
+def _fullk_plan(g, plan, has_bias, fm, num_banks, budget, out_tiled, in_dtype):
+    """The solved plan with block_k = K when tfw applies on fp32 DEST, the whole-K footprint fits and the
+    tfw window keeps its depth; else plan."""
+    if not FULLK_ON_TFW or not _tfw_applies(g, plan, out_tiled, 0) or plan.block_k_tiles >= g.K_band_tiles:
+        return plan
+    if not fm.fp32_dest:
+        # 16-bit DEST: the K-block split is a two-level sum (each block's DEST sum rounds separately,
+        # then one packer add), so one whole-K DEST chain is less accurate: conv2d-026 rel-RMS
+        # 0.0143 -> 0.0225 (in contract, 0.13) for a flat device time. fp32 DEST: same sum, no change.
+        return plan
+    taps, chunk = _k_split(g, g.K_band_tiles)
+    nkb = _cdiv(g.num_taps, taps) * _cdiv(g.tap_tiles, chunk) + has_bias
+    nnb = _cdiv(g.N_band_tiles, plan.block_n_tiles)
+    depth = plan.weight_depth
+    if not plan.weight_mcast and g.num_bands == 1 and nnb == 1 and WEIGHT_RESIDENT:
+        # Resident: one slot per K-block. A single slot needs the reader's fill_before_weight order
+        # (weight-first reserves unit u+1's slot before placing its fill, which compute untilizes
+        # before unit u's matmul pops the slot: measured hang with nkb = depth = 1).
+        depth = nkb
+    elif not plan.weight_mcast:
+        depth = WEIGHT_DEPTH
+    bk = taps * chunk
+    l1 = _l1_total(
+        g, plan.regime, plan.block_h_out, plan.block_w_out, plan.block_n_tiles, bk, has_bias, fm, num_banks, depth
+    )
+    cand = replace(
+        plan, k_block_taps=taps, k_block_chunk_tiles=chunk, block_k_tiles=bk, weight_depth=depth, l1_bytes=l1
+    )
+    window_bytes = plan.cache_rows * plan.cache_cols * g.tap_stride * g.e_act
+    # Keep the tfw window depth the solved plan gets (a second window lets fill N+1 land while compute
+    # tilizes from fill N; conv2d-029 measured 1542 -> 1884 us when whole K cost it).
+    base_layout = _cb_layout(
+        g,
+        plan.regime,
+        plan.block_h_out,
+        plan.block_w_out,
+        plan.block_n_tiles,
+        plan.block_k_tiles,
+        has_bias,
+        fm,
+        num_banks,
+        plan.weight_depth,
+    )
+    base_layout.pop(CB_IM2COL_ROWS)
+    base_rest = sum(p * n for p, n in base_layout.values()) - window_bytes
+    win_depth = TFW_WINDOW_DEPTH if base_rest + TFW_WINDOW_DEPTH * window_bytes <= budget else 1
+    layout = _cb_layout(
+        g, plan.regime, plan.block_h_out, plan.block_w_out, plan.block_n_tiles, bk, has_bias, fm, num_banks, depth
+    )
+    layout.pop(CB_IM2COL_ROWS)
+    layout[CB_WINDOW_CACHE] = (window_bytes, win_depth)
+    _fullk_layout_adjust(layout, nkb, fm, _a_bf8(g, fm, in_dtype))
+    if sum(p * n for p, n in layout.values()) > budget:
+        return plan
+    return cand
 
 
 def _cb_layout(g, regime, bh, bw, block_n, block_k, has_bias, fm, num_banks, weight_depth=WEIGHT_DEPTH):
@@ -776,6 +865,7 @@ def create_program_descriptor(
         _FIDELITY_PHASES[compute_cfg.math_fidelity],
         num_banks,
     )
+    plan = _fullk_plan(g, plan, has_bias, fm, num_banks, budget, out_tiled, in_dtype)
     staging_px = _staging_px(g, num_banks)
     shard = _shard_map(g, input_tensor)
     if g.tiled:
@@ -821,11 +911,13 @@ def create_program_descriptor(
     # --- CBs (sizes from _cb_layout: the same function the extent solve budgets) ---
     bm, bn, bk = plan.block_m_tiles, plan.block_n_tiles, plan.block_k_tiles
     chunk = plan.k_block_chunk_tiles
+    tfw = _tfw_applies(g, plan, out_tiled, chunks_per_tap)
+    a_bf8 = tfw and _a_bf8(g, fm, in_dtype)
     cb_dtype = {
         CB_WINDOW_CACHE: act_dtype,
         CB_FILL_CONSTANTS: act_dtype,
         CB_IM2COL_ROWS: act_dtype,
-        CB_IM2COL_TILES: in_dtype if plan.regime == "tiles" else act_dtype,
+        CB_IM2COL_TILES: in_dtype if plan.regime == "tiles" else (ttnn.bfloat8_b if a_bf8 else act_dtype),
         CB_WEIGHT_TILES: w_dtype,
         CB_MATMUL_PARTIALS: p_dtype,
         CB_OUTPUT_ROWS: out_dtype,
@@ -837,24 +929,32 @@ def create_program_descriptor(
         g, plan.regime, plan.block_h_out, plan.block_w_out, bn, bk, has_bias, fm, num_banks, plan.weight_depth
     )
     assert sum(p * n for p, n in layout.values()) == plan.l1_bytes
+    if tfw:
+        _fullk_layout_adjust(layout, num_k_blocks, fm, a_bf8)
     # tilize_from_window: compute tilizes the A panels straight out of the R1 window (no reader gather,
     # no cb_im2col_rows). The window becomes whole-window pages (fill N+1 lands while compute still
     # tilizes from fill N when two fit). Same plan as the gather path: the footprint only shrinks
     # (cb_im2col_rows out, at most one extra window in, checked against the budget), and the freed L1
     # is not re-spent by the solve.
-    tfw = _tfw_applies(g, plan, out_tiled, chunks_per_tap)
     tfw_window_depth = 1
     if tfw:
         rows, cols = plan.cache_rows, plan.cache_cols
         window_bytes = rows * cols * g.tap_stride * g.e_act
-        p_rows, n_rows = layout.pop(CB_IM2COL_ROWS)
+        layout.pop(CB_IM2COL_ROWS)
         # A second window (fill N+1 overlapping compute on fill N) only when it fits the solve's budget;
         # else one window: the reader refills it once compute has tilized its last K-block from it.
-        rest = plan.l1_bytes - p_rows * n_rows - window_bytes
+        rest = sum(p * n for p, n in layout.values()) - window_bytes
         tfw_window_depth = TFW_WINDOW_DEPTH if rest + TFW_WINDOW_DEPTH * window_bytes <= budget else 1
         layout[CB_WINDOW_CACHE] = (window_bytes, tfw_window_depth)
     if os.environ.get(LOG_PLAN_ENV):
-        print(f"conv2d_nhwc tilize_from_window={int(tfw)} window_depth={tfw_window_depth}")
+        print(
+            f"conv2d_nhwc tilize_from_window={int(tfw)} window_depth={tfw_window_depth} a_bf8={int(a_bf8)} "
+            f"l1={sum(p * n for p, n in layout.values())} budget={budget}"
+        )
+    # Whole-unit output CB (see OUTPUT_ROWS_DEPTH): grows the footprint only by this, against the same budget.
+    out_page, out_pages = layout[CB_OUTPUT_ROWS]
+    if bm * bn > out_pages and sum(p * n for p, n in layout.values()) + (bm * bn - out_pages) * out_page <= budget:
+        layout[CB_OUTPUT_ROWS] = (out_page, bm * bn)
     cbs = [
         ttnn.CBDescriptor(
             total_size=page_size * num_pages,
@@ -965,6 +1065,9 @@ def create_program_descriptor(
         bank_run_piece=max(1, BANK_RUN_PIECE_BYTES // in_page_bytes),
         out_write_batch=_out_write_batch(g, plan.regime, bm, fm) if bank_run else 1,
         tilize_from_window=int(tfw),
+        # Required (and only taken) with a single weight slot: see the reader's issue_weight. Elsewhere
+        # measured mixed (conv2d-030 +7%, -015 +5%, -047 +4%, -029 +3%, -040 -13%), so the order stays.
+        fill_before_weight=int(tfw and plan.weight_depth == 1),
         tfw_window_depth=tfw_window_depth,
         zero_im2col_ring=int(plan.regime == "direct" or (out_tiled and g.W_out % 32 != 0)),
     )

@@ -1,0 +1,30 @@
+--- a/ttnn/ttnn/operations/conv2d_nhwc/conv2d_nhwc_program_descriptor.py	2026-11-27 17:28:06.455403988 +0000
++++ b/ttnn/ttnn/operations/conv2d_nhwc/conv2d_nhwc_program_descriptor.py	2026-11-27 17:28:06.473404199 +0000
+@@ -51,6 +51,12 @@
+ # instead of one step (measured conv-002 at bm=2: 740 -> 695 us; conv-006 at bm=5: 426 -> 407 us).
+ WEIGHT_MCAST_DEPTHS = (2, 3)
+ OUTPUT_ROWS_DEPTH = 2
++# cb_output_rows is deepened to a whole unit's output (block_m_tiles x block_n_tiles) after the solve
++# whenever that fits the budget: compute then never stalls on the writer's output writes. Measured on
++# conv2d-009: unit-0 writes of the cores whose NoC1 path meets the other cores' fill-read traffic take
++# 15-24 us instead of 10 us; with a 2-deep CB compute waits them out (the whole kernel tail), with a
++# unit-deep CB they drain under the next unit's compute (126.9 -> 119.0 us, max/p50 1.15 -> 1.08).
++OUTPUT_ROWS_FULL_UNIT = 1
+ WINDOW_CACHE_DEPTH = 1
+ # TILE input (R12) fill: the reader hands compute the window's input tile-blocks (in_ct_block tiles
+ # each) FILL_BATCH_TILES at a time (one barrier per batch instead of a reader <-> compute round trip
+@@ -855,6 +861,14 @@
+         layout[CB_WINDOW_CACHE] = (window_bytes, tfw_window_depth)
+     if os.environ.get(LOG_PLAN_ENV):
+         print(f"conv2d_nhwc tilize_from_window={int(tfw)} window_depth={tfw_window_depth}")
++    if OUTPUT_ROWS_FULL_UNIT:
++        # A whole unit of output tiles (see OUTPUT_ROWS_FULL_UNIT); the solve's footprint only grows by
++        # this, checked against the same budget, and the plan itself is unchanged.
++        out_page, out_pages = layout[CB_OUTPUT_ROWS]
++        unit_pages = bm * bn
++        total = sum(p * n for p, n in layout.values())
++        if unit_pages > out_pages and total + (unit_pages - out_pages) * out_page <= budget:
++            layout[CB_OUTPUT_ROWS] = (out_page, unit_pages)
+     cbs = [
+         ttnn.CBDescriptor(
+             total_size=page_size * num_pages,

@@ -212,6 +212,7 @@ constexpr bool packet_copy = is_window && !run_copy && k_block_chunk_tiles * 32 
 // through cb_window_cache (two pages, one page = one window): reserve before a fill, push after it,
 // compute pops once the last unit using the window has tilized its last K-block.
 constexpr bool tfw = get_named_compile_time_arg_val("tilize_from_window") != 0;
+constexpr bool fill_before_weight = get_named_compile_time_arg_val("fill_before_weight") != 0;
 static_assert(!tfw || (is_window && slot_bytes % (32 * e_act) == 0), "tfw: tile-multiple window slots");
 constexpr uint32_t window_bytes = cache_rows * cache_cols * slot_bytes;
 constexpr uint32_t window_pages = tfw ? get_named_compile_time_arg_val("tfw_window_depth") : 1;
@@ -422,19 +423,31 @@ void kernel_main() {
             const uint32_t real_chunk = chunk_left < k_block_chunk_tiles ? chunk_left : k_block_chunk_tiles;
 
             // ---- load_weight_block: issued first (independent of the window fill) ----------------
-            {
-                ConvKBlockZone("reader_w_reserve");  // back-pressure: compute still holds the slot
-                cb_reserve_back(cb_weight_tiles, weight_block_pages);
-            }
-            const uint32_t w_base = get_write_ptr(cb_weight_tiles);
+            // fill_before_weight (host: a single weight slot): issued AFTER the window fill instead. (1) The fill's
+            // barriers would otherwise also wait on this weight block (a whole-K block is the full
+            // weight: 110 cores x 78 KB from DRAM at once on conv2d-009, ~21 us before the first
+            // fill could start). (2) With one K-block per unit the slot of unit u+1 frees only after
+            // unit u's matmul, while compute untilizes unit u+1's fill before that matmul: reserving
+            // it before the fill deadlocks with a single resident slot.
             const uint32_t w_step = u * num_k_blocks + kb;
-            // With prefetch, step s may have been read during step s-1 (it lands before this barrier).
-            if (!(weight_prefetch && prefetched_step == w_step) && injects(w_step) &&
-                !(weight_resident && w_step >= weight_depth)) {
-                load_weight_block(w_acc, b_acc, kb, n_block, band, w_base);
-            }
-            if constexpr (weight_mcast) {
-                ASSERT(w_base == w_cb_base + (w_step % weight_depth) * weight_block_bytes);
+            uint32_t w_base = 0;
+            auto issue_weight = [&]() {
+                {
+                    ConvKBlockZone("reader_w_reserve");  // back-pressure: compute still holds the slot
+                    cb_reserve_back(cb_weight_tiles, weight_block_pages);
+                }
+                w_base = get_write_ptr(cb_weight_tiles);
+                // With prefetch, step s may have been read during step s-1 (it lands before this barrier).
+                if (!(weight_prefetch && prefetched_step == w_step) && injects(w_step) &&
+                    !(weight_resident && w_step >= weight_depth)) {
+                    load_weight_block(w_acc, b_acc, kb, n_block, band, w_base);
+                }
+                if constexpr (weight_mcast) {
+                    ASSERT(w_base == w_cb_base + (w_step % weight_depth) * weight_block_bytes);
+                }
+            };
+            if constexpr (!fill_before_weight) {
+                issue_weight();
             }
 
             // ---- fill_window_block (R1): once per (m_block, band) change -----------------------
@@ -684,6 +697,9 @@ void kernel_main() {
                     cached_m_block = m_block;
                     cached_band = band;
                 }
+            }
+            if constexpr (fill_before_weight) {
+                issue_weight();
             }
 
             // ---- gather_im2col_block: block_m_tiles x k_block_taps panels -------------------------

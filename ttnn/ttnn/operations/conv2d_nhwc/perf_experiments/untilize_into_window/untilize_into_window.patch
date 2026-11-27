@@ -1,0 +1,306 @@
+diff -ru a/ttnn/ttnn/operations/conv2d_nhwc/conv2d_nhwc_program_descriptor.py b/ttnn/ttnn/operations/conv2d_nhwc/conv2d_nhwc_program_descriptor.py
+--- a/ttnn/ttnn/operations/conv2d_nhwc/conv2d_nhwc_program_descriptor.py
++++ b/ttnn/ttnn/operations/conv2d_nhwc/conv2d_nhwc_program_descriptor.py
+@@ -348,6 +348,30 @@
+     return bool(plan.regime == "window" and g.tap_stride % 32 == 0 and rows_aligned)
+ 
+ 
++# untilize_into_window: with TILE input the compute kernel's untilize packs each input tile-block (one
++# 32-pixel tile-row x the whole tap slot) straight into the window page, so the reader runs no placement
++# copies, cb_input_rows is a 1-page compute -> reader token and the compute <-> reader ping-pong is gone.
++# An untilized tile-row is 32 consecutive slots starting at window column 32*wt - iw_base, which is not
++# aligned to the window: the first / last tile-columns of a row are partial and their other rows land up to
++# 31 slots left / right of the row. Window rows therefore sit at pitch cache_cols + 31 with the row
++# origin 31 slots into the page: those spills only ever hit the inter-row gap, never a real slot
++# (L1: window page grows from rows*cols to rows*(cols+31)+31 slots; conv2d-009 +127 KB for 2 pages).
++UIW_ORIGIN = 31
++
++
++def _uiw_applies(g, tfw, padding_mode):
++    """Untilized tile-row == 32 whole window slots (one channel band covering the tap slot) and the
++    window is tilized in place by compute (tfw). Zeros padding only: other modes place mapped pixels
++    copied out of the untilized rows (kept on the HEAD path)."""
++    return bool(
++        tfw
++        and g.tiled
++        and g.num_bands == 1
++        and _in_ct_block(g) * 32 == g.tap_stride
++        and padding_mode == "zeros"
++    )
++
++
+ def _cb_layout(g, regime, bh, bw, block_n, block_k, has_bias, fm, num_banks, weight_depth=WEIGHT_DEPTH):
+     """Single source of truth for every CB's (page_size, num_pages), keyed by CB index.
+ 
+@@ -844,6 +868,8 @@
+     # is not re-spent by the solve.
+     tfw = _tfw_applies(g, plan, out_tiled, chunks_per_tap)
+     tfw_window_depth = 1
++    uiw = False
++    win_pitch, win_origin = plan.cache_cols, 0
+     if tfw:
+         rows, cols = plan.cache_rows, plan.cache_cols
+         window_bytes = rows * cols * g.tap_stride * g.e_act
+@@ -851,10 +877,21 @@
+         # A second window (fill N+1 overlapping compute on fill N) only when it fits the solve's budget;
+         # else one window: the reader refills it once compute has tilized its last K-block from it.
+         rest = plan.l1_bytes - p_rows * n_rows - window_bytes
++        uiw = _uiw_applies(g, tfw, padding_mode)
++        if uiw:
++            win_pitch, win_origin = cols + UIW_ORIGIN, UIW_ORIGIN
++            window_bytes = (rows * win_pitch + win_origin) * g.tap_stride * g.e_act
++            p_in, n_in = layout.pop(CB_INPUT_ROWS)
++            rest -= p_in * n_in
++            layout[CB_INPUT_ROWS] = (p_in, 1)  # compute (pack) -> reader token, one page per fill
++            rest += p_in
+         tfw_window_depth = TFW_WINDOW_DEPTH if rest + TFW_WINDOW_DEPTH * window_bytes <= budget else 1
+         layout[CB_WINDOW_CACHE] = (window_bytes, tfw_window_depth)
+     if os.environ.get(LOG_PLAN_ENV):
+-        print(f"conv2d_nhwc tilize_from_window={int(tfw)} window_depth={tfw_window_depth}")
++        print(
++            f"conv2d_nhwc tilize_from_window={int(tfw)} window_depth={tfw_window_depth} "
++            f"untilize_into_window={int(uiw)} win_pitch={win_pitch} l1={sum(p * n for p, n in layout.values())} budget={budget}"
++        )
+     cbs = [
+         ttnn.CBDescriptor(
+             total_size=page_size * num_pages,
+@@ -966,6 +1003,9 @@
+         out_write_batch=_out_write_batch(g, plan.regime, bm, fm) if bank_run else 1,
+         tilize_from_window=int(tfw),
+         tfw_window_depth=tfw_window_depth,
++        untilize_into_window=int(uiw),
++        win_pitch=win_pitch,
++        win_origin=win_origin,
+         zero_im2col_ring=int(plan.regime == "direct" or (out_tiled and g.W_out % 32 != 0)),
+     )
+     named = list(common.items())
+diff -ru a/ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_compute.cpp b/ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_compute.cpp
+--- a/ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_compute.cpp
++++ b/ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_compute.cpp
+@@ -88,7 +88,9 @@
+ constexpr uint32_t tfw_slot16 = get_named_compile_time_arg_val("tap_stride") * tfw_e_act / 16;
+ // Unpack row stride of a window panel, in tiles: consecutive matmul rows are s_w slots apart.
+ constexpr uint32_t tfw_stride_tiles = conv2d_nhwc::c_s_w * get_named_compile_time_arg_val("tap_stride") / 32;
+-constexpr uint32_t tfw_cache_cols = get_named_compile_time_arg_val("cache_cols");
++// Window row pitch / row origin in slots (HEAD: cache_cols / 0; untilize_into_window: cache_cols + 31 / 31).
++constexpr uint32_t tfw_win_pitch = get_named_compile_time_arg_val("win_pitch");
++constexpr uint32_t tfw_win_origin = get_named_compile_time_arg_val("win_origin");
+ constexpr uint32_t tfw_row_pitch = get_named_compile_time_arg_val("row_pitch");
+ constexpr bool tfw_has_bias = get_named_compile_time_arg_val("has_bias") != 0;
+ constexpr uint32_t tfw_k_block_pages = block_m_tiles * block_k_tiles;
+@@ -138,8 +140,8 @@
+                 const uint32_t t = tap_group * k_block_taps + lt;
+                 const uint32_t i = t / conv2d_nhwc::c_k_w;
+                 const uint32_t j = t - i * conv2d_nhwc::c_k_w;
+-                const uint32_t slot = (r * conv2d_nhwc::c_s_h + i * conv2d_nhwc::c_d_h) * tfw_cache_cols +
+-                                      c0 * conv2d_nhwc::c_s_w + j * conv2d_nhwc::c_d_w;
++                const uint32_t slot = (r * conv2d_nhwc::c_s_h + i * conv2d_nhwc::c_d_h) * tfw_win_pitch +
++                                      tfw_win_origin + c0 * conv2d_nhwc::c_s_w + j * conv2d_nhwc::c_d_w;
+                 src16 = win16 + slot * tfw_slot16 + chunk16;
+             }
+             UNPACK((get_local_cb_interface(cb_window_cache).fifo_rd_ptr = src16));
+@@ -160,6 +162,73 @@
+     }
+ }
+ 
++// ---- untilize_into_window (perf experiment) ----
++// TILE input: each fill input tile-block (one input tile-row = 32 image columns x the band's in_ct_block
++// channel tiles) untilizes into 32 consecutive window slots (untilized row == one slot), so the packer
++// writes it straight into the window page at window column 32*wt - iw_base of its row: no cb_input_rows
++// round trip and no reader placement copies. The first / last tile-column of a row is partial; its
++// out-of-window rows spill at most 31 slots left / right of the row, into the inter-row gap
++// (row pitch = cache_cols + 31, row origin 31 slots into the page; host _uiw_applies).
++// Raw-LLK bypass of compute_kernel_lib::untilize: the helper packs each block at its output CB's write
++// pointer and reserves / pushes it per block (capability: no destination-address / in-place-into-another-
++// CB's-page mode). The init / uninit are the helper's own (untilize_init / untilize_uninit); the block body
++// is the helper's per-dispatch block call; only the PACK thread's cb_input_rows write pointer is moved to
++// the window slot (restored after the fill), and cb_input_rows carries one token page per fill to the
++// reader (pack -> reader: the reader then pushes the window, so compute's tilize sees every packed byte).
++constexpr bool uiw = get_named_compile_time_arg_val("untilize_into_window") != 0;
++constexpr uint32_t uiw_window_depth = get_named_compile_time_arg_val("tfw_window_depth");
++static_assert(!uiw || (tfw && in_tiled && conv2d_nhwc::c_pad_mode == conv2d_nhwc::PAD_ZEROS), "uiw domain");
++
++ALWI void untilize_into_window(uint32_t unit, uint32_t page) {
++    using dispatch = compute_kernel_lib::UntilizeDispatchConfig<in_ct_block, cb_input_tiles, cb_input_rows>;
++    const auto mb = conv2d_nhwc::decode_m_block(conv2d_nhwc::unit_m_block(unit));
++    const auto fx = conv2d_nhwc::fill_extent(mb);
++    const auto ft = conv2d_nhwc::fill_tiles(fx);
++    if (ft.count > 0) {
++        reconfig_data_format_srca(cb_input_tiles);
++        pack_reconfig_data_format(cb_input_rows);
++        compute_kernel_lib::untilize_init<in_ct_block, cb_input_tiles, cb_input_rows>();
++        [[maybe_unused]] uint32_t saved16 = 0, page16 = 0;
++        PACK((saved16 = get_local_cb_interface(cb_input_rows).fifo_wr_ptr));
++        PACK(
++            (page16 = get_local_cb_interface(cb_window_cache).fifo_limit -
++                      get_local_cb_interface(cb_window_cache).fifo_size +
++                      page * get_local_cb_interface(cb_window_cache).fifo_page_size));
++        for (uint32_t r = 0; r < fx.need_rows; ++r) {
++            const int32_t ih = fx.ih_base + static_cast<int32_t>(r);
++            if (!(ih >= 0 && ih < static_cast<int32_t>(conv2d_nhwc::c_img_h) && fx.c_a < fx.c_b)) {
++                continue;  // zero row: the reader writes its slots
++            }
++            for (uint32_t wt = ft.wt_lo; wt <= ft.wt_hi; ++wt) {
++                [[maybe_unused]] const uint32_t slot = static_cast<uint32_t>(
++                    static_cast<int32_t>(r * tfw_win_pitch + tfw_win_origin + wt * 32) - fx.iw_base);
++                PACK((get_local_cb_interface(cb_input_rows).fifo_wr_ptr = page16 + slot * tfw_slot16));
++                if constexpr (dispatch::use_fast) {
++                    cb_wait_front(cb_input_tiles, in_ct_block);
++                    fast_untilize_block<in_ct_block>(cb_input_tiles, cb_input_rows);
++                    cb_pop_front(cb_input_tiles, in_ct_block);
++                } else if constexpr (dispatch::use_block_based_pack_path) {
++                    for (uint32_t b = 0; b < dispatch::num_sub_blocks; ++b) {
++                        cb_wait_front(cb_input_tiles, dispatch::sub_block_width);
++                        pack_untilize_block<dispatch::sub_block_width, in_ct_block>(
++                            cb_input_tiles, 1, cb_input_rows, b);
++                        cb_pop_front(cb_input_tiles, dispatch::sub_block_width);
++                    }
++                } else {
++                    cb_wait_front(cb_input_tiles, in_ct_block);
++                    pack_untilize_block<in_ct_block, in_ct_block>(cb_input_tiles, 1, cb_input_rows, 0);
++                    cb_pop_front(cb_input_tiles, in_ct_block);
++                }
++            }
++        }
++        PACK((get_local_cb_interface(cb_input_rows).fifo_wr_ptr = saved16));
++        compute_kernel_lib::untilize_uninit<in_ct_block, cb_input_tiles, cb_input_rows>();
++    }
++    // Token: every packed byte of this fill has landed (push stalls on the packer).
++    cb_reserve_back(cb_input_rows, 1);
++    cb_push_back(cb_input_rows, 1);
++}
++
+ // tilize_im2col_block: block_m_tiles * k_block_taps panels of k_block_chunk_tiles tiles each, in
+ // (tile-row, tap) order, so the tilized K-block is tile-row-major with row stride block_k_tiles.
+ // With TILE input, K-block 0 of a window-refilling unit first runs untilize_window_tiles.
+@@ -170,6 +239,10 @@
+     uint32_t window_tile_blocks = 0;  // this unit's own fill (first unit of the core only)
+     uint32_t next_tile_blocks = 0;    // the next unit's fill, untilized before the last K-block
+     TfwUnit tfw_unit{};
++    // untilize_into_window: global unit index of this unit's own fill / the next unit's fill (NONE: no
++    // fill) and the window page it lands in.
++    static constexpr uint32_t NONE = 0xFFFFFFFFu;
++    uint32_t uiw_cur_unit = NONE, uiw_cur_page = 0, uiw_next_unit = NONE, uiw_next_page = 0;
+     ALWI void operator()(uint32_t block, uint32_t /*num_blocks*/, bool /*is_last*/) const {
+         if constexpr (packer_l1_acc) {
+             // The helper leaves the packer's L1 accumulation armed after a K-block's spill (it
+@@ -177,7 +250,12 @@
+             // onto stale CB contents. Disarm it; the helper re-arms it for the next spill.
+             pack_reconfig_l1_acc(0);
+         }
+-        if constexpr (in_tiled && !tile_direct) {
++        if constexpr (uiw) {
++            if (block == 0 && uiw_cur_unit != NONE) {
++                MaybeDeviceZoneScope("compute_untilize_fill");
++                untilize_into_window(uiw_cur_unit, uiw_cur_page);
++            }
++        } else if constexpr (in_tiled && !tile_direct) {
+             if (block == 0 && window_tile_blocks > 0) {
+                 MaybeDeviceZoneScope("compute_untilize_fill");  // incl. waits on the reader's tile reads
+                 compute_kernel_lib::untilize<in_ct_block, cb_input_tiles, cb_input_rows>(window_tile_blocks);
+@@ -199,7 +277,12 @@
+             if (block == num_k_blocks - 1 && tfw_unit.release_window) {
+                 cb_pop_front(cb_window_cache, 1);
+             }
+-            if constexpr (in_tiled) {
++            if constexpr (uiw) {
++                if (block == num_k_blocks - 1 && uiw_next_unit != NONE) {
++                    MaybeDeviceZoneScope("compute_untilize_fill");  // lookahead, straight into the next page
++                    untilize_into_window(uiw_next_unit, uiw_next_page);
++                }
++            } else if constexpr (in_tiled) {
+                 // Lookahead untilize of the next unit's fill AFTER this window is released: with a
+                 // single window the reader can only place that fill once the window is free.
+                 if (block == num_k_blocks - 1 && next_tile_blocks > 0) {
+@@ -263,9 +346,20 @@
+     constexpr auto shape = MatmulBlockShape::of(
+         in0_num_subblocks, in1_num_subblocks, out_subblock_h, out_subblock_w, block_k_tiles, num_k_blocks);
+ 
++    uint32_t uiw_fills = 0;  // fills untilized so far: fill f lands in window page f % depth
+     for (uint32_t u = 0; u < num_units; ++u) {
+         MaybeDeviceZoneScope("compute_unit");  // tilize + matmul + output pack of one unit
+         TilizeIm2colBlock pre_k_block{};
++        if constexpr (uiw) {
++            if (u == 0) {
++                pre_k_block.uiw_cur_unit = first_unit;  // unit 0 always fills
++                pre_k_block.uiw_cur_page = uiw_fills++ % uiw_window_depth;
++            }
++            if (u + 1 < num_units && conv2d_nhwc::unit_fills_window(first_unit + u + 1, u + 1)) {
++                pre_k_block.uiw_next_unit = first_unit + u + 1;
++                pre_k_block.uiw_next_page = uiw_fills++ % uiw_window_depth;
++            }
++        }
+         if constexpr (in_tiled && !tile_direct) {
+             auto fill_blocks = [&](uint32_t local) -> uint32_t {
+                 const uint32_t unit = first_unit + local;
+diff -ru a/ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_reader.cpp b/ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_reader.cpp
+--- a/ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_reader.cpp
++++ b/ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_reader.cpp
+@@ -213,7 +213,16 @@
+ // compute pops once the last unit using the window has tilized its last K-block.
+ constexpr bool tfw = get_named_compile_time_arg_val("tilize_from_window") != 0;
+ static_assert(!tfw || (is_window && slot_bytes % (32 * e_act) == 0), "tfw: tile-multiple window slots");
+-constexpr uint32_t window_bytes = cache_rows * cache_cols * slot_bytes;
++// untilize_into_window (perf experiment): compute packs the fill's untilized tile-rows straight into the
++// window page (conv2d_nhwc_compute.cpp untilize_into_window); the reader only writes the zero slots, waits
++// for compute's one-page token on cb_input_rows, re-zeroes the right padding columns a partial last input
++// tile-column can overwrite (img_w % 32 != 0), then pushes the window. Window rows sit at win_pitch slots
++// with win_origin slots of lead-in (HEAD: cache_cols / 0).
++constexpr bool uiw = get_named_compile_time_arg_val("untilize_into_window") != 0;
++constexpr uint32_t win_pitch = get_named_compile_time_arg_val("win_pitch");
++constexpr uint32_t win_origin = get_named_compile_time_arg_val("win_origin");
++static_assert(!uiw || (tfw && in_tiled && whole_row_copy && pad_mode == conv2d_nhwc::PAD_ZEROS), "uiw domain");
++constexpr uint32_t window_bytes = (cache_rows * win_pitch + win_origin) * slot_bytes;
+ constexpr uint32_t window_pages = tfw ? get_named_compile_time_arg_val("tfw_window_depth") : 1;
+ 
+ // Zero an L1 range over the NoC (never a RISC store loop): the first MEM_ZEROS_SIZE bytes come from
+@@ -561,7 +570,7 @@
+                                                 ? (ih >= 0 && ih < static_cast<int32_t>(img_h) && c_a < c_b)
+                                                 : true;
+                         const uint32_t ih_src = conv2d_nhwc::map_coord(ih, img_h);
+-                        const uint32_t slot_row = win_base + r * cache_cols * slot_bytes;
++                        const uint32_t slot_row = win_base + (r * win_pitch + win_origin) * slot_bytes;
+                         // out-of-bounds slots: explicit zero copy (or mapped-pixel read) on every fill (they
+                         // face real weights). TILE input places mapped pixels from the untilized rows.
+                         for (uint32_t c = 0; c < need_cols; ++c) {
+@@ -579,6 +588,9 @@
+                         if (!row_in) {
+                             continue;
+                         }
++                        if constexpr (uiw) {
++                            continue;  // compute packs this row's tiles into the window itself
++                        }
+                         if constexpr (in_tiled) {
+                             for (uint32_t wt = ft.wt_lo; wt <= ft.wt_hi; ++wt) {
+                                 if (pq_n == fill_tiles_ring) {
+@@ -670,7 +682,29 @@
+                             }
+                         }
+                     }
+-                    if constexpr (in_tiled) {
++                    if constexpr (uiw) {
++                        {
++                            MaybeDeviceZoneScope("reader_uiw_token");  // compute's untilize into this page
++                            cb_wait_front(cb_input_rows, 1);
++                        }
++                        if constexpr (img_w % 32 != 0) {
++                            // The last input tile-column's W padding was packed over columns [c_b, ...).
++                            if (c_b < need_cols) {
++                                for (uint32_t r = 0; r < need_rows; ++r) {
++                                    const int32_t ih = ih_base + static_cast<int32_t>(r);
++                                    if (ih < 0 || ih >= static_cast<int32_t>(img_h) || c_a >= c_b) {
++                                        continue;
++                                    }
++                                    const uint32_t slot_row = win_base + (r * win_pitch + win_origin) * slot_bytes;
++                                    for (uint32_t c = c_b; c < need_cols; ++c) {
++                                        noc_async_read(get_noc_addr(zero_row), slot_row + c * slot_bytes, slot_bytes);
++                                    }
++                                }
++                            }
++                        }
++                        noc_async_read_barrier();
++                        cb_pop_front(cb_input_rows, 1);
++                    } else if constexpr (in_tiled) {
+                         while (pq_n > 0) {
+                             place_oldest_batch();
+                         }
