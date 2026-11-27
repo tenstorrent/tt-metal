@@ -9,7 +9,7 @@
 // cb_h / cb_h32 hold the group's G states, cb_hn / cb_hn32 G + 1 (each unit packs its new state while its old one is
 // still read; the others' old or new ones are there too), cb_v the group's G v tiles.
 //
-// Never compiled or run (2026-11-27, offline); bitwise test: test_galaxy_gdn_verify.
+// Galaxy: bitwise gdn_decode's at k = 0 .. 3 (2026-11-27, test_galaxy_gdn_verify).
 //
 // The ungrouped kernel: gdn_decode's compute
 // (ttnn/cpp/ttnn/operations/transformer/gdn_decode/device/kernels/compute/gdn_decode.cpp) run `tokens` times per work

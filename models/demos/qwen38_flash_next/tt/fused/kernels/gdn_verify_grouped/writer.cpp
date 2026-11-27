@@ -3,7 +3,7 @@
 //
 // GDN verify step (tt/fused/gdn_verify.py, grouped = True), writer. kernels/gdn_verify/writer.cpp in the grouped
 // order: per group of units of one head (the reader's unit_group_end), per token, each unit's o row and state, as
-// the grouped compute makes them. Never compiled or run (2026-11-27, offline).
+// the grouped compute makes them. Galaxy: bitwise gdn_decode's (2026-11-27, test_galaxy_gdn_verify).
 //
 // The ungrouped writer: a copy of gdn_decode's writer
 // (ttnn/cpp/ttnn/operations/transformer/gdn_decode/device/kernels/dataflow/writer_gdn_decode.cpp) with a token loop.

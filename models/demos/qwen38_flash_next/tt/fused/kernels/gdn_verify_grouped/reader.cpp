@@ -7,8 +7,7 @@
 // once at the start, and per token q, k, g and beta once (they depend on (b, j, t) only, not on the V-column tile),
 // and the G v tiles of the token (consecutive pages). Compute makes the token's scalars once per group.
 //
-// Never compiled or run (2026-11-27, offline): the bitwise test test_galaxy_gdn_verify compares it with the ungrouped
-// kernels and with gdn_decode.
+// Galaxy (2026-11-27): bitwise gdn_decode's at k = 0 .. 3 (test_galaxy_gdn_verify), faster than the ungrouped kernels.
 //
 // The ungrouped reader: a copy of gdn_decode's reader
 // (ttnn/cpp/ttnn/operations/transformer/gdn_decode/device/kernels/dataflow/reader_gdn_decode.cpp) with a token loop:

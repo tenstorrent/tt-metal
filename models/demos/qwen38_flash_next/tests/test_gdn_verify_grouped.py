@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""The grouped GDN verify kernels (tt/fused/kernels/gdn_verify_grouped, QWEN38_GDN_VERIFY_GROUPED) on the host. No
-device: the kernels have never compiled. Checked here: every named arg a kernel reads is passed; the unit groups (one
+"""The grouped GDN verify kernels (tt/fused/kernels/gdn_verify_grouped, QWEN38_GDN_VERIFY_GROUPED) on the host (the
+Galaxy side: test_galaxy_gdn_verify, bitwise and timed). Checked here: every named arg a kernel reads is passed; the unit groups (one
 (user, head) each, the slowest cores' two units in one group at the Galaxy's work split); the CB depths; the runtime
 args; and a step-by-step model of the three kernels' circular-buffer traffic (their reserve / push / wait / pop
 sequences in their loop order, with the host's page counts): no deadlock, compute and writer take every tile in the

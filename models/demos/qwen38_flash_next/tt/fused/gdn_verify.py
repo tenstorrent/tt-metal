@@ -21,7 +21,7 @@ copied: the commit of the recurrent state is gone. tokens = 1 with sel = 0 is ex
 
 Work split: B * H * Vt units over the compute grid (fp.split_work), as gdn_decode's split_work_to_cores.
 
-Grouped (QWEN38_GDN_VERIFY_GROUPED, kernels/gdn_verify_grouped): the consecutive units of a core with the same (user,
+Grouped (QWEN38_GDN_VERIFY_GROUPED, default on, kernels/gdn_verify_grouped): the consecutive units of a core with the same (user,
 head) are one group: their state columns are read together, and per token q, k, g, beta are read and the token's
 scalars (norms, q . k, exp(g), beta products: about 12 of a unit-token's ~24 tile matmuls and its SFPU block) made
 once for the group, not once per unit. At 192 units on a 110-core grid, cores 0 .. 81 hold two units of one head
@@ -42,10 +42,10 @@ GROUPED_ENV = "QWEN38_GDN_VERIFY_GROUPED"
 
 
 def grouped_default():
-    """The grouped kernels (module docstring). Off by default until the Galaxy has compiled and run them: they were
-    written offline (2026-11-27); test_galaxy_gdn_verify's bitwise test against the ungrouped kernels and gdn_decode,
-    then GDN_VERIFY_BENCH_TRACED (per extra token 22.9 us ungrouped, 11-24) decide. QWEN38_GDN_VERIFY_GROUPED=1."""
-    return os.getenv(GROUPED_ENV, "0") == "1"
+    """The grouped kernels (module docstring), on by default: on the Galaxy (2026-11-27) bitwise gdn_decode's at k = 0
+    .. 3 (test_galaxy_gdn_verify) and faster (traced, k = 3: 98.6 vs 122.9 us per call, per extra token 16.6 vs 23.0
+    us). QWEN38_GDN_VERIFY_GROUPED=0: the ungrouped kernels."""
+    return os.getenv(GROUPED_ENV, "1") == "1"
 
 
 # sel: one uint32 per user in one row-major row of SEL_WIDTH (the reader's single 128 B page); users <= SEL_WIDTH.
