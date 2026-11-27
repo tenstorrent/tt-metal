@@ -4,7 +4,11 @@ No product code lands from this task (`no_push`). Everything here is drivers, me
 
 ## Where things are
 
-- Code: `tt-project/worktrees/t807` at `COMMIT.t807` (60a701ca, the code #772 runs); binaries from `worktrees/t772`.
+- Code: `tt-project/worktrees/t807` at `COMMIT.t807` = 57a5048bffc1 (local tag `t807-run-tree`): 60a701ca (the code
+  #772 runs) plus #794's two Sol pre-pass commits a182fbb4a6a5 and 9142aca30618 (cherry-picked 04:21 PST 11-27,
+  before job 803 started; Python only, the K gather waits on a ring barrier; its host test passes here). Every
+  t807 device job ran this tree, so every Sol row of this task, 6 s and 10 s, has the fix. #772's beta7 d1 clips
+  that are reused here are pre-fix. Binaries from `worktrees/t772`.
 - Data: `/home/smarton/fasth3/data/t807/` (`out/<ckpt>/<model>_f<frames>/<arm>/`; job logs in `out/<ckpt>/batch/`).
   blx04 change #6403 records it and the worktree.
 - v1.0 file: `/home/sulphur/models/v1/v1t.safetensors`, 40,222,982,712 bytes, sha256
@@ -45,8 +49,10 @@ Job count planned: about 7 broker jobs (v1 3, hit 1, p10 2, b7 1), each at most 
 cosine, mean and minimum of the seeds; gate PSNR >= 23 dB and audio cosine >= 0.88. Later-step ms = median of the
 steps after the arm's dense steps. Whole clip = to_step1 + later steps + after_denoise (residue printed).
 
-Caveat for the 10 s row (#794): at 243 frames with Sol on, this tree's output is not repeatable gen to gen (the fix
-is #794's, not in 60a701ca). The 10 s row is a timing row; its quality numbers are not a verdict.
+10 s row (#794, coordinator update 04:19 PST 11-27): without #794's fix two Sol gens of one seed differ at 243
+frames. This task's jobs all run with the fix applied (see Code above), so the 10 s row's quality figures are valid
+and the row says so. #794 measured the fix at 0 to 4 ms a step. One clip length per job (v1 and b7 lines 158 frames,
+p10 line 243).
 
 ## Partial VBench (`vb807.sh`, detached as `vb807`; CPU only, nice 19)
 
