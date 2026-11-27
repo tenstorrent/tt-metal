@@ -187,12 +187,13 @@ public:
     void teardown();
 
     // Ask how this context reaches its chips from its next initialize() on (chip_access.hpp). A request only: a
-    // context that is initialized keeps the access it has until it is initialized again. Not every request for None
-    // is granted, see decide_chip_access(). Asking for Live while devices opened without chip access are still open
-    // is fatal.
+    // context with open devices keeps the access it has. Not every request for None is granted, see
+    // decide_chip_access(). Asking for Live while devices opened without chip access are still open is fatal; with
+    // none open, a context without chip access is torn down at once.
     void request_chip_access(ChipAccess access);
-    // The same for the default context, which legacy callers create implicitly by their first use: a request made
-    // before it exists is kept for it, as with experimental::configure_mock_mode().
+    // The same for the default context: a request made before it exists is kept for it, whether legacy callers
+    // create it implicitly by their first use (as with experimental::configure_mock_mode()) or create_instance()
+    // creates it from a MetalEnv.
     static void request_default_chip_access(ChipAccess access);
     // How many initializations of this context asked for no chip access and kept it (Live), by reason. Each reason
     // is also logged as a warning the first time.
@@ -290,7 +291,7 @@ private:
     bool initialized_ = false;
     bool force_reinit_ = false;
     std::atomic<ChipAccess> chip_access_{ChipAccess::Live};
-    ChipAccess chip_access_request_ = ChipAccess::Live;
+    std::atomic<ChipAccess> chip_access_request_{ChipAccess::Live};
     mutable std::map<std::string, size_t> chip_access_fallbacks_;
 
     uint8_t num_hw_cqs_ = 0;

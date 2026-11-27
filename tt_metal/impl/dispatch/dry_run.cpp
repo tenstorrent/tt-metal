@@ -24,6 +24,8 @@ namespace tt::tt_metal::experimental::dry_run {
 namespace {
 // Process-wide, so work started from any thread sees it.
 std::atomic<int> depth{0};
+// Device opens and closes in progress on any thread; a dry run is off for the process while one is.
+std::atomic<int> suspended{0};
 }  // namespace
 
 void begin() { depth.fetch_add(1, std::memory_order_acq_rel); }
@@ -34,14 +36,14 @@ void end() {
     }
 }
 
-bool active() { return depth.load(std::memory_order_acquire) > 0; }
+bool active() { return depth.load(std::memory_order_acquire) > 0 && suspended.load(std::memory_order_acquire) == 0; }
 
 bool active(const MetalContext& context) { return active() || context.chip_access() == ChipAccess::None; }
 bool active(const IDevice* device) { return active(MetalContext::instance(extract_context_id(device))); }
 bool active(const distributed::MeshDevice* mesh_device) { return active(mesh_device->impl().metal_context()); }
 
-Suspended::Suspended() : depth_(depth.exchange(0, std::memory_order_acq_rel)) {}
-Suspended::~Suspended() { depth.fetch_add(depth_, std::memory_order_acq_rel); }
+Suspended::Suspended() { suspended.fetch_add(1, std::memory_order_acq_rel); }
+Suspended::~Suspended() { suspended.fetch_sub(1, std::memory_order_acq_rel); }
 
 size_t finish_queued_builds(bool drop_queued) { return wait_for_ahead_builds(drop_queued); }
 

@@ -623,7 +623,7 @@ std::unordered_map<ChipId, std::vector<uint32_t>> DeviceManager::get_all_command
 
 bool DeviceManager::is_dispatch_firmware_active() const {
     auto it = initializers_.find(DispatchKernelInitializer::key);
-    return it != initializers_.end() && it->second->is_initialized();
+    return it != initializers_.end() && it->second->is_initialized() && ctx_.chip_access() == ChipAccess::Live;
 }
 
 bool DeviceManager::is_rt_profiler_device_init_complete(ChipId chip_id) const {

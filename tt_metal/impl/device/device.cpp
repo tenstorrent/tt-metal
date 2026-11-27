@@ -686,7 +686,11 @@ uint32_t Device::dram_size_per_channel() const {
     return MetalEnvAccessor(*env_).impl().get_cluster().get_soc_desc(id_).dram_view_size;
 }
 
-int Device::get_clock_rate_mhz() const { return MetalEnvAccessor(*env_).impl().get_cluster().get_device_aiclk(id_); }
+int Device::get_clock_rate_mhz() const {
+    // Not read from the chip of a device without chip access: 0, as its firmware initializer logs it.
+    const auto& cluster = MetalEnvAccessor(*env_).impl().get_cluster();
+    return cluster.chip_io_enabled() ? cluster.get_device_aiclk(id_) : 0;
+}
 
 CoreCoord Device::grid_size() const { return MetalEnvAccessor(*env_).impl().get_cluster().get_soc_desc(id_).grid_size; }
 

@@ -329,7 +329,9 @@ void RiscFirmwareInitializer::teardown(std::unordered_set<InitializerKey>& /*ini
     }
 
     // Keep simulator routing firmware alive until all cleanup that may access remote chips is done.
-    teardown_simulator_ethernet_cores();
+    if (cluster_.launches_firmware()) {
+        teardown_simulator_ethernet_cores();
+    }
 
     initialized_ = false;
 }

@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <tt_stl/cleanup.hpp>
 #include <tt_stl/fmt.hpp>
 #include <cstdint>
 #include <algorithm>
@@ -141,7 +142,22 @@ void MetalContext::initialize_device_manager(
         /*minimal=*/false,
         dispatch_needs_fabric);
     init_context_descriptor(num_hw_cqs, l1_small_size, trace_region_size, worker_l1_size);
+    // A context without chip access that fails to open its devices is not left half-open and marked initialized, for
+    // the next open with the same parameters to build on: it was never on a chip, so it is closed and torn down
+    // here, and the next open starts from nothing. A context with chip access is left as main leaves it.
+    auto undo_open_without_chip_access = ttsl::make_cleanup([this] {
+        if (chip_access() != ChipAccess::None) {
+            return;
+        }
+        try {
+            device_manager_->close_devices(device_manager_->get_all_active_devices(), /*skip_synchronize=*/true);
+        } catch (const std::exception& e) {
+            log_warning(tt::LogMetal, "Closing the devices of a failed open without chip access: {}", e.what());
+        }
+        teardown();
+    });
     device_manager_->initialize(device_ids, init_profiler, initialize_fabric_and_dispatch_fw, context_descriptor_);
+    std::move(undo_open_without_chip_access).cancel();
 }
 
 void MetalContext::initialize(
@@ -227,6 +243,12 @@ void MetalContext::initialize(
     set_l1_ecc_halt_detected(false);
 
     initialized_ = true;
+    // As in initialize_device_manager(): a context without chip access that fails part-way is torn down again.
+    auto undo_init_without_chip_access = ttsl::make_cleanup([this, access] {
+        if (access == ChipAccess::None) {
+            teardown();
+        }
+    });
 
     // Store the resolved config
     dispatch_core_config_ = resolved_config;
@@ -305,6 +327,7 @@ void MetalContext::initialize(
 
     // Minimal setup, don't initialize FW/Dispatch/etc.
     if (minimal) {
+        std::move(undo_init_without_chip_access).cancel();
         return;
     }
 
@@ -352,6 +375,7 @@ void MetalContext::initialize(
     if (watcher_server_ && access == ChipAccess::Live) {
         watcher_server_->attach_devices();
     }
+    std::move(undo_init_without_chip_access).cancel();
 }
 
 // IMPORTANT: This function is registered as an atexit handler. Creating threads during program termination may cause
@@ -431,7 +455,7 @@ bool MetalContext::devices_open() const {
 }
 
 ChipAccess MetalContext::decide_chip_access(bool dispatch_needs_fabric) const {
-    if (chip_access_request_ == ChipAccess::Live) {
+    if (chip_access_request_.load(std::memory_order_acquire) == ChipAccess::Live) {
         return ChipAccess::Live;
     }
     const char* needs_chip = nullptr;
@@ -441,6 +465,8 @@ ChipAccess MetalContext::decide_chip_access(bool dispatch_needs_fabric) const {
         needs_chip = "watcher";
     } else if (rtoptions().get_profiler_enabled()) {
         needs_chip = "profiler";
+    } else if (rtoptions().get_streaming_profiler_enabled()) {
+        needs_chip = "streaming profiler";
     } else if (rtoptions().get_feature_enabled(tt::llrt::RunTimeDebugFeatureDprint)) {
         needs_chip = "dprint";
     } else if (
@@ -463,19 +489,25 @@ ChipAccess MetalContext::decide_chip_access(bool dispatch_needs_fabric) const {
 }
 
 void MetalContext::request_chip_access(ChipAccess access) {
+    const bool leaves_none = initialized_ && chip_access() == ChipAccess::None && access == ChipAccess::Live;
     TT_FATAL(
-        !(initialized_ && chip_access() == ChipAccess::None && access == ChipAccess::Live && devices_open()),
+        !(leaves_none && devices_open()),
         "Chip access Live was requested while devices opened without chip access are still open. Close them first: "
         "they hold no firmware to talk to, and the next open initializes the chips from scratch.");
-    chip_access_request_ = access;
+    chip_access_request_.store(access, std::memory_order_release);
+    if (leaves_none) {
+        // Nothing of it is on a chip and no device is open: torn down now, not at the next open, so that the cluster's
+        // chip I/O is on again from here.
+        teardown();
+    }
 }
 
 void MetalContext::request_default_chip_access(ChipAccess access) {
-    g_default_chip_access_request.store(access, std::memory_order_release);
-    // Asking must not create the default context.
+    // Asking must not create the default context. The context is asked first: when it refuses, nothing is kept.
     if (instance_exists()) {
         instance().request_chip_access(access);
     }
+    g_default_chip_access_request.store(access, std::memory_order_release);
 }
 
 bool MetalContext::instance_exists(ContextId context_id) {
@@ -540,7 +572,8 @@ ContextId MetalContext::create_default_instance_implicit_locked() {
     MetalContext* instance = new MetalContext(DEFAULT_CONTEXT_ID, *g_default_env);
     // Set the env_owned_ to true so the MetalContext destructor will delete the env_
     instance->env_owned_ = true;
-    instance->chip_access_request_ = g_default_chip_access_request.load(std::memory_order_acquire);
+    instance->chip_access_request_.store(
+        g_default_chip_access_request.load(std::memory_order_acquire), std::memory_order_release);
 
     g_instances[DEFAULT_CONTEXT_ID.get()].store(instance, std::memory_order_release);
     return DEFAULT_CONTEXT_ID;
@@ -556,6 +589,9 @@ ContextId MetalContext::create_instance(MetalEnv& env_to_use) {
             TT_THROW("Only one silicon MetalContext instance may exist; context_id 0 is already in use.");
         }
         MetalContext* instance = new MetalContext(DEFAULT_CONTEXT_ID, env_to_use);
+        // The default context takes the kept request also when it is created from a MetalEnv.
+        instance->chip_access_request_.store(
+            g_default_chip_access_request.load(std::memory_order_acquire), std::memory_order_release);
         g_instances[DEFAULT_CONTEXT_ID.get()].store(instance, std::memory_order_release);
         return DEFAULT_CONTEXT_ID;
     }
