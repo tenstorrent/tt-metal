@@ -95,8 +95,8 @@ def test_t792(mesh_device):
         dtype=ttnn.bfloat16,
         device_stitch=True,
         pixel_denorm=(MINIMAX_H3_PIXEL_MEAN, MINIMAX_H3_PIXEL_STD),
-        waves_per_call=WPC,
-        # set only off the default: the first arms ran a commit without it
+        # each set only off its default: no commit under test has both options
+        **({"waves_per_call": WPC} if WPC != 1 else {}),
         **({"decode_tile_overlap": OVERLAP} if OVERLAP != 64 else {}),
     )
     vae.load_state(_decode_stage_state(weights_dir))
