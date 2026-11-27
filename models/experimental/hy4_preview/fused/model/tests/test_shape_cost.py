@@ -205,6 +205,35 @@ def tail_ms(model):
     return tuple(out)
 
 
+def split_check(model, feeds, label):
+    """The draft steps on demand (a split tail): the same pass of two blocks (4 and 2 rows) three times: wanting
+    every draft, wanting one (the steps do not run), wanting every draft again. The first and the third must give
+    the same tokens and the same drafts (the steps' pages are written again behind a pass that skipped them); the
+    second the same tokens and the first's first draft."""
+    bases = [c + 2 for c in CONTEXTS] if CONTEXTS else [FEED - 10] * ROWS
+    frames = [model.identity_frames(r) for r in range(ROWS)]
+    model.set_tables([frames[0]] * 4 + [frames[1]] * 2 + [frames[6], frames[7]])
+    if CONTEXTS:
+        model.set_draft_starts([max(CONTEXTS[c] - 80, 0) for c in (0, 0, 0, 0, 1, 1, 6, 7)])
+    at = lambda c, j: feeds[c][bases[c] % 2048 + j]
+    out = []
+    for want in (3, 1, 3):
+        blocks = [
+            Block(rows, at(c, 0), bases[c], tuple(at(c, j) for j in range(1, len(rows))), want)
+            for c, rows in enumerate(((0, 1, 2, 3), (4, 5)))
+        ]
+        out.append((model.decode_blocks(blocks), model._tail_ran))
+    (first, l1), (second, l2), (third, l3) = out
+    same = first == third
+    one = all(a[:2] == b[:2] and a[2][:1] == b[2][:1] for a, b in zip(first, second))
+    logger.info(
+        f"HY4_SHAPE {label} SPLIT CHECK: levels run {[l1, l2, l3]}; a pass that wants every draft before and behind a "
+        f"pass without the steps: {'equal' if same else 'DIFFERENT'} ({first} / {third}); the pass without the steps: "
+        f"its tokens and its first draft {'equal' if one else 'DIFFERENT'} ({second}); status {model.status() or 'at rest'}"
+    )
+    assert [l1, l2, l3] == [2, 1, 2] and same and one
+
+
 def sweep(model, feeds, label, spread=False):
     if CONTEXTS:
         bases = [c + 2 for c in CONTEXTS]
@@ -317,6 +346,9 @@ def test_shape_cost(mesh_device, monkeypatch, live):
             f"HY4_SHAPE {label}: fed in {time.perf_counter() - t0:.0f} s; L1 tensors {model.st.l1_bytes()} B a core; "
             f"status {'-' if is_mock() else (model.status() or 'at rest')}"
         )
+    if model.tail_split if hasattr(model, "tail_split") else False:
+        if not is_mock():
+            split_check(model, feeds, label)
     table = sweep(model, feeds, label)
     if SPREAD:
         table += sweep(model, feeds, label, spread=True)

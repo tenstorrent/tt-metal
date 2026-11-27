@@ -83,15 +83,22 @@ TRACE_REGION = 64 << 20  # what the tests open the mesh with
 # program.RING_EXTRA. The replay of the trace's layout (fused/mtp/tests/test_draft_ring.py) gives the 78-layer pass
 # with drafts one stalled launch of 323 for 16,192 .. 16,576 B (64 on the default ring).
 DRAFT_RING_EXTRA = 16_256
+# What X4 by the rows in use (fused/layer_attn AttnLayer(live=True), HY4_ATTN_LIVE=1) takes of every core's L1: the
+# sender's hand-over words (256 B) and the live mask (64 B). The draft form has not a byte to spare on its longest
+# ring (mtp/tests/test_block_input.py test_block_device: the MoE program's buffers end where the tensors begin), so
+# with it that ring is this much shorter. On the default ring (the serving form's) 16 KB are free either way.
+LIVE_L1 = 320
 
 
 def ring_worker_l1(draft: bool = False) -> int:
     """ttnn.open_mesh_device(worker_l1_size=) for the fused decode: program.worker_l1_size() (the ring RING_EXTRA or
-    HY4_RING_EXTRA bytes longer than the device's default); for the draft form at most DRAFT_RING_EXTRA longer."""
+    HY4_RING_EXTRA bytes longer than the device's default); for the draft form at most DRAFT_RING_EXTRA longer
+    (LIVE_L1 less with HY4_ATTN_LIVE=1)."""
     from models.experimental.hy4_preview.fused.model.program import DEFAULT_WORKER_L1, worker_l1_size
 
     size = worker_l1_size()
-    return max(size, DEFAULT_WORKER_L1 - DRAFT_RING_EXTRA) if draft else size
+    extra = DRAFT_RING_EXTRA - (LIVE_L1 if os.environ.get("HY4_ATTN_LIVE", "0") == "1" else 0)
+    return max(size, DEFAULT_WORKER_L1 - extra) if draft else size
 
 
 def mesh_requirements(draft: bool = False) -> dict:

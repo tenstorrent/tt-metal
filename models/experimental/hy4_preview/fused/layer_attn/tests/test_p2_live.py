@@ -36,12 +36,23 @@ LIVE_RUNGS = ["solo", "solo_x4", "pair_col", "pair_row", "square", "col8", "row4
 
 
 class LiveCase(Case2):
+    """``true_mask``: the pass's live rows (what set_live gets, and whose rows check_p2 looks at); ``mask``: the rows
+    whose partials travel (row 0 when no row is live): what the virtual partners land and what check_p2 counts the
+    payloads by."""
+
+    def __init__(self, *args, **kw):
+        super().__init__(*args, **kw)
+        self.set(self.mask)
+
+    def set(self, mask):
+        self.true_mask, self.mask = mask, mask or 1
+
+    def live(self, user) -> bool:
+        return bool((self.true_mask >> user) & 1)
+
     def prefill(self):
         super().prefill()
-        self.a.set_live(self.mask)
-
-    def virtual_mask(self):
-        return self.mask or 1  # (no row live: row 0's partials travel)
+        self.a.set_live(self.true_mask)
 
 
 def sent_rows(mask):
@@ -59,7 +70,7 @@ def check_live(case, label):
         if closed != asked:
             failed.append(f"chip {coord}: the sender closed {closed} hand-overs per op, asked {asked}")
         heads = [int(words[coord][sender][A.W_HAND + 4 * k]) for k in range(len(asked))]
-        want = (1 << 31) | (len(sent_rows(case.mask)) * A.PART)
+        want = (1 << 31) | (len(sent_rows(case.true_mask)) * A.PART)
         if any(h not in (0, want) for h in heads):
             failed.append(f"chip {coord}: hand-over words {[hex(h) for h in heads]}, wanted 0 or {hex(want)}")
     if case.virtual is not None and case.virtual[0]:
@@ -70,7 +81,7 @@ def check_live(case, label):
         sent = a.arena_bytes(image, A.VIRT, 0, A.GROUP_BYTES)
         tiles = A.PART // A.ROW_TILE
         same = True
-        for k, u in enumerate(sent_rows(case.mask)):
+        for k, u in enumerate(sent_rows(case.true_mask)):
             part = L.from_row_tiles(A.bytes_bf16(sent[k * A.PART : (k + 1) * A.PART], (tiles, A.ROW_TILE // 2)))
             heads = slice(8 * g, 8 * g + 8)
             same &= torch.equal(part[:, 0], v["max"][u, heads]) and torch.equal(part[:, 1], v["sum"][u, heads])
@@ -78,7 +89,7 @@ def check_live(case, label):
         if not same:
             failed.append(f"the payload of the column op for group {g} is not the sent rows' partials in row order")
     logger.info(
-        f"HY4_SHAPE {label}: rows sent {sent_rows(case.mask)}; hand-overs closed as asked on {len(a.hand_overs)} chips: "
+        f"HY4_SHAPE {label}: rows sent {sent_rows(case.true_mask)}; hand-overs closed as asked on {len(a.hand_overs)} chips: "
         f"{not any('hand-overs' in f for f in failed)}; failures {failed or 'none'}"
     )
     assert not failed, f"{label}: " + "; ".join(failed[:6])
@@ -90,9 +101,6 @@ def make(mesh_device, rung, mask, **kw):
         kw["virtual"] = (list(range(1, 8)), [1, 2, 3])
     case = LiveCase(mesh_device, chips=chips, live=True, mask=MASKS[mask], sink_args=True, fixed_order=True, **kw)
     assert case.a.live
-    if case.virtual is not None:  # (the partners' landings: the sent rows' partials, as the partners would send them)
-        real = case.a.p2_virtual_prefill
-        case.a.p2_virtual_prefill = lambda col, row, m=None: real(col, row, case.virtual_mask())
     return case, stage
 
 
@@ -151,3 +159,60 @@ def test_equal(mesh_device):
     wrong = int((out[True] != out[False]).sum())
     logger.info(f"HY4_SHAPE p2 live against the form without it, every row live: F differs in {wrong} of {out[True].numel()}")
     assert wrong == 0
+
+
+LIVE = {"8": 0xFF, "6": 0x3F, "4": 0x0F, "3": 0x07, "2": 0x03, "1": 0x01}
+
+
+@galaxy
+def test_latency(mesh_device):
+    """P2 ALONE as a trace on 32 chips (test_p2.py test_latency16's method: AttnLayer(p2_alone=True), 8 launches a
+    trace, 2,048 picks of every live row spread over the chips, none for a row that is not live), by the rows in
+    use: the P2 as it is and the live form, in one job; without stamps, then (HY4_P2_LIVE_STAMPS=1) with them."""
+    from models.experimental.hy4_preview.fused.common import tracing
+    from models.experimental.hy4_preview.fused.layer_attn.tests.test_p2 import spread_selection
+
+    out = {}
+    stamps = (False, True) if os.environ.get("HY4_P2_LIVE_STAMPS") == "1" else (False,)
+    for live_form in (False, True):
+        for timing in stamps:
+            cls = LiveCase if live_form else Case2
+            kw = dict(live=True) if live_form else {}
+            case = cls(
+                mesh_device, counts=[64] * L.ROWS, timing=timing, keep_out=False, sink_args=True, fixed_order=True,
+                p2_alone=True, **kw,
+            )  # fmt: skip
+            a = case.a
+            for name, mask in LIVE.items():
+                lo, hi, mean = spread_selection(case, mask)
+                if live_form:
+                    case.set(mask)
+                case.prefill()
+                ttnn.synchronize_device(mesh_device)
+                a.run_p2()
+                if A.is_mock():
+                    continue
+                ttnn.synchronize_device(mesh_device)
+                status = a.status()
+                assert not status, f"live form {live_form}, {name} rows: words not at rest after a launch: {status}"
+                r = tracing.traced_ms(mesh_device, a.run_p2, calls=8)
+                out[(live_form, name, timing)] = r["replay_ms"] * 1e3
+                status = a.status()
+                assert not status, f"live form {live_form}, {name} rows: words not at rest after the traces: {status}"
+                logger.info(
+                    f"HY4_SHAPE p2 latency, {'X4 by the rows in use' if live_form else 'as it is'}, {name} row(s) in "
+                    f"use, timing={timing}: {r['replay_ms'] * 1e3:.1f} us a launch (rounds "
+                    f"{[round(v * 1e3, 1) for v in r['rounds_ms']]}); selected rows a chip and live row {lo} to {hi}"
+                )
+                if timing:
+                    stage_times(case, f"p2 live latency, live form {live_form}, {name} rows")
+            ttnn.deallocate(case.kv)
+            ttnn.deallocate(case.sel)
+            a.release()
+    if out:
+        logger.info(
+            "HY4_SHAPE p2 latency SUMMARY (us a launch, no stamps), rows in use: as it is / X4 by the rows in use: "
+            + "; ".join(
+                f"{name}: {out[(False, name, False)]:.1f} / {out[(True, name, False)]:.1f}" for name in LIVE
+            )
+        )
