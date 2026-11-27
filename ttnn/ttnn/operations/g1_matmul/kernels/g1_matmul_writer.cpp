@@ -320,10 +320,18 @@ void kernel_main() {
 
     // tail_writes_both_nocs: the post / done words (semaphores, zero-initialized).
     [[maybe_unused]] uint32_t tail_seq = 0;
+    // TAIL_SPLIT_ALL: this core's page-ownership skew (the reader computes the same from the same region args).
+    [[maybe_unused]] const uint32_t split_skew =
+        tail_split::core_skew(b0, row0, col0, nb_m * block_m_tiles, nb_n * out_block_n_tiles);
 #if TAIL_SPLIT_MODE != 0
     const uint32_t tail_mbox = get_semaphore(TAIL_SEM_MBOX);
     const uint32_t tail_post = get_semaphore(TAIL_SEM_POST);
     const uint32_t tail_done = get_semaphore(TAIL_SEM_DONE);
+#if TAIL_SPLIT_ALL != 0
+    const uint32_t tail_row = get_semaphore(TAIL_SEM_ROW);
+    const uint32_t tail_col = get_semaphore(TAIL_SEM_COL);
+    const uint32_t tail_dim = get_semaphore(TAIL_SEM_DIM);
+#endif
 #endif
 
     for (uint32_t bb = 0; bb < nb_b; ++bb) {
@@ -485,7 +493,10 @@ void kernel_main() {
                     // reader: the reader is still walking the block's later batches, the held output CB stalls
                     // compute, compute stops freeing the input CBs, and the reader never gets there (Refinement
                     // 12: bf16 PDL H pass, block_batches = 32, deadlock).
-                    const bool tail = tail_split::active && !out_in_place && last_block && bi + 1 == block_batches;
+                    // TAIL_SPLIT_ALL (Refinement 3): every batch of the walk is split (the reader serves posts while
+                    // it waits for input space, so holding an earlier batch cannot deadlock).
+                    const bool tail = tail_split::active && !out_in_place &&
+                                      (tail_split::all_blocks || (last_block && bi + 1 == block_batches));
                     for (uint32_t g = 0; g < num_row_groups; g += write_batch) {
                         {
                             MaybeDeviceZoneScope("wr_wait_out");
@@ -494,6 +505,20 @@ void kernel_main() {
 #if TAIL_SPLIT_MODE != 0
                         if (tail) {
                             ++tail_seq;
+#if TAIL_SPLIT_ALL != 0
+                            {
+                                const uint32_t g_row = g * sb_h;
+                                const uint32_t left = blk_rows > g_row ? blk_rows - g_row : 0;
+                                tail_split::post_region(
+                                    tail_row,
+                                    tail_col,
+                                    tail_dim,
+                                    {batch * tensor_m_tiles + row0 + blk_r0 + g_row,
+                                     batch_valid ? (left < batch_rows ? left : batch_rows) : 0,
+                                     blk_col,
+                                     blk_cols});
+                            }
+#endif
                             tail_split::post(tail_mbox, tail_post, get_read_ptr(cb_output_tiles), tail_seq);
                         }
 #endif
@@ -505,16 +530,22 @@ void kernel_main() {
                                 if (blk_row >= blk_rows) {
                                     break;
                                 }
+                                const uint32_t trow = batch * tensor_m_tiles + row0 + blk_r0 + blk_row;
                                 out_rows::write_row(
                                     out_acc,
                                     out_n_tiles,
                                     o_tile_bytes,
                                     l1_base + r * out_block_n_tiles * o_tile_bytes,
-                                    batch * tensor_m_tiles + row0 + blk_r0 + blk_row,
+                                    trow,
                                     blk_col,
                                     blk_cols,
                                     [&](uint32_t n) {
-                                        return !tail || !tail_split::reader_owns(n, blk_cols, tail_pol);
+                                        if constexpr (tail_split::all_blocks) {
+                                            return !tail_split::reader_owns_page(
+                                                trow * out_n_tiles + blk_col + n * GM_OUT_STRIDE, split_skew);
+                                        } else {
+                                            return !tail || !tail_split::reader_owns(n, blk_cols, tail_pol);
+                                        }
                                     },
                                     GM_OUT_STRIDE);
                             }

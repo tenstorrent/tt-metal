@@ -185,6 +185,21 @@ OUT_WRITE_BATCH_ROW_GROUPS = 1
 # (PERF FOCUS 1, epilogue stubbed: write tail 60 -> 43 us, ~414 GB/s; 25 / 30 / 43 / 50 % all worse).
 # It is the R1 descriptor's only write path (R1 / R1a / R1b; R4 in-place output has nothing to write).
 TAIL_NC_PCT = 36
+# Whole-walk write split knob (Refinement 3, PERF FOCUS 1: the PDL H pass; kernels TAIL_SPLIT_ALL). The tail split
+# above, applied to EVERY output batch of a plain R1 / R1d walk instead of the last block's: the reader writes
+# OUT_SPLIT_NC_PCT % of every row on NoC0 (into the banks' NoC0 endpoints) while the writer writes the rest on NoC1.
+# The reader serves the writer's posts while it waits for input space, so an earlier held batch cannot deadlock.
+# Premise (H pass, 32 x 512x128x1024 bf8b, 64 cores, reads + compute stubbed): NoC1 only 59.3 us, 36 % on NoC0 49.4 us,
+# while the design's R1f same-bank runs measured SLOWER than per-tile writes (4 / 8 / 32-tile runs: 73 / 76 / 81 us,
+# 64 / 67 / 69 us bank-staggered, vs 60-62): the H pass is bound by the NoC1 paths into the banks, not by transfer
+# shape. False: the tail split only (the Phase 0 shape).
+OUT_SPLIT_ALL_BLOCKS = True
+# ... the reader's share: OUT_SPLIT_NC_PCT % of the output pages, spread evenly over the banks (tail_split.hpp
+# reader_owns_page; a column cut of a narrow block piles NoC0 onto a few banks).
+OUT_SPLIT_NC_PCT = 30
+# ... only when the output is at least this share of the walk's DRAM bytes (output + read_traffic): the split takes
+# NoC0 bandwidth from the walk's own reads.
+OUT_SPLIT_MIN_SHARE = 0.5
 # Tail write policy knob (Perf 1 of tournament 2, t2_tail_write_stream; R1b bank-local split, DRAM output, Blackhole).
 # Every core of the bank split writes ONE bank. Under the TAIL_NC_PCT split ~2/3 of a core's tail went out on NoC1 to
 # the bank's NoC1 endpoint, which sits in another grid row than the bank's NoC0 endpoint (the cores' home row): those
@@ -1744,7 +1759,16 @@ def create_program_descriptor(a, b, out, compute_config, placement="interleaved"
         _attach_act_stream(descriptor, writer, core_ranges, device, injectors)
     elif not split:  # (split: the writer's `act` channel is the A row line, attached above)
         ttnn.attach_absent_mcast(writer, "act")  # the writer's A role (R4 rounds / R1b stream) is absent
-    _attach_tail_split(descriptor, readers, writer, core_ranges, blk, geom, out)
+    _attach_tail_split(
+        descriptor,
+        readers,
+        writer,
+        core_ranges,
+        blk,
+        geom,
+        out,
+        all_blocks=out_split_all(geom, grid, blk, out) and tail_pol is None,
+    )
     if tail_pol is not None:
         for k in (*readers, writer):
             k.defines = list(k.defines) + [("GM_TAIL_POLICY", "1")]
@@ -1818,22 +1842,47 @@ def bank_tail_policy(geom: Geometry, grid: GridChoice, bank_cols, out):
     return pol
 
 
-def _attach_tail_split(descriptor, readers, writer, core_ranges, blk, geom, out):
+def out_split_all(geom: Geometry, grid: GridChoice, blk: "Blocking", out):
+    """OUT_SPLIT_ALL_BLOCKS: the write split covers the whole walk. Only on a plain R1 / R1d walk (per-core operand
+    reads: the reader blocks nowhere but its input reserves, where it serves the writer's posts) with a DRAM
+    interleaved output that is at least OUT_SPLIT_MIN_SHARE of the walk's DRAM bytes."""
+    mc = out.memory_config()
+    if not OUT_SPLIT_ALL_BLOCKS or grid.placement == "bank":
+        return False
+    if mc.buffer_type != ttnn.BufferType.DRAM or mc.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:
+        return False
+    if operand_mode(geom, grid, blk) != 0 or r1_b_mcast(geom, grid, blk) or r1a_split(geom, grid, blk):
+        return False
+    out_bytes = geom.tensor_batches * geom.tensor_m_tiles * geom.out_n_tiles * geom.o_tile_bytes
+    return out_bytes >= OUT_SPLIT_MIN_SHARE * (out_bytes + read_traffic(geom, grid, blk))
+
+
+def _attach_tail_split(descriptor, readers, writer, core_ranges, blk, geom, out, all_blocks=False):
     """Tail write split: the reader (NCRISC / NoC0) writes TAIL_NC_PCT % of every output row of the core's
     LAST block, the writer (BRISC / NoC1) the rest; a post / done handshake on three local semaphores keeps
-    the writer the output CB's only consumer."""
+    the writer the output CB's only consumer. `all_blocks` (OUT_SPLIT_ALL_BLOCKS): every output batch of the walk,
+    OUT_SPLIT_NC_PCT % on NoC0, each post carrying its region in three more semaphores."""
     sems = list(descriptor.semaphores)
     base = max([sm.id for sm in sems], default=-1) + 1
-    for i in range(3):  # mailbox (L1 address), post seq, done seq
+    n_sems = 6 if all_blocks else 3  # mailbox (L1 address), post seq, done seq [, region: row, col, rows|cols]
+    for i in range(n_sems):
         sems.append(ttnn.SemaphoreDescriptor(id=base + i, core_ranges=core_ranges, initial_value=0))
     descriptor.semaphores = sems
     common = [
         ("TAIL_SPLIT_MODE", "1"),
-        ("TAIL_NC_PCT", str(TAIL_NC_PCT)),
+        ("TAIL_NC_PCT", str(OUT_SPLIT_NC_PCT if all_blocks else TAIL_NC_PCT)),
         ("TAIL_SEM_MBOX", str(base)),
         ("TAIL_SEM_POST", str(base + 1)),
         ("TAIL_SEM_DONE", str(base + 2)),
     ]
+    if all_blocks:
+        common += [
+            ("TAIL_SPLIT_ALL", "1"),
+            ("TAIL_BANKS", str(ttnn.get_memory_view(out.device(), ttnn.BufferType.DRAM).num_banks)),
+            ("TAIL_SEM_ROW", str(base + 3)),
+            ("TAIL_SEM_COL", str(base + 4)),
+            ("TAIL_SEM_DIM", str(base + 5)),
+        ]
     rd = common + [
         ("TAIL_OUT_BLOCK_N", str(blk.block_n_tiles)),
         ("TAIL_WRITE_BATCH", str(blk.write_batch)),

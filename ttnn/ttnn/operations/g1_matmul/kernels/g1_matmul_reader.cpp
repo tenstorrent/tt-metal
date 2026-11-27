@@ -536,6 +536,56 @@ void kernel_main() {
         }
     };
 #endif
+#if TAIL_SPLIT_MODE != 0 && TAIL_SPLIT_ALL != 0
+    // TAIL_SPLIT_ALL (Refinement 3): the reader's share of EVERY writer batch, each post carrying its region. The
+    // writer holds one batch at a time (it pops only after `done`), so one mailbox serves the walk.
+    const uint32_t tail_row = get_semaphore(TAIL_SEM_ROW);
+    const uint32_t tail_col = get_semaphore(TAIL_SEM_COL);
+    const uint32_t tail_dim = get_semaphore(TAIL_SEM_DIM);
+    const uint32_t t_posts = t_nb_b * t_nb_m * t_nb_n * block_batches * t_groups_per_batch;
+    const uint32_t t_skew = tail_split::core_skew(t_b0, t_row0, t_col0, t_nb_m * block_m_tiles, t_nb_n * t_out_block_n);
+    auto serve_posted = [&]() {
+        MaybeDeviceZoneScope("rd_split_write");
+        const tail_split::Region g = tail_split::read_region(tail_row, tail_col, tail_dim);
+        const uint32_t l1_base = tail_split::read(tail_mbox);
+        for (uint32_t r = 0; r < g.rows; ++r) {
+            out_rows::write_row(
+                t_out_acc,
+                t_out_n_tiles,
+                t_o_tile_bytes,
+                l1_base + r * t_out_block_n * t_o_tile_bytes,
+                g.trow + r,
+                g.col,
+                g.cols,
+                [&](uint32_t n) {
+                    return tail_split::reader_owns_page(
+                        (g.trow + r) * t_out_n_tiles + g.col + n * GM_OUT_STRIDE, t_skew);
+                },
+                GM_OUT_STRIDE);
+        }
+        if (g.rows != 0) {
+            noc_async_writes_flushed();  // the reader's share left L1
+        }
+        *tail_split::word(tail_done) = ++tail_served;
+    };
+    // Serve the writer's pending post, if any (non-blocking).
+    auto try_serve = [&]() {
+        if (tail_served < t_posts && tail_split::read(tail_post) > tail_served) {
+            serve_posted();
+        }
+    };
+#endif
+    // Input-space wait of the plain R1 walk. Under TAIL_SPLIT_ALL the writer may hold an output batch for this RISC
+    // while compute waits for that batch's slot and this RISC waits for compute's input pops: serve while waiting.
+    [[maybe_unused]] auto reserve_serving = [&](uint32_t cb, uint32_t pages) {
+#if TAIL_SPLIT_MODE != 0 && TAIL_SPLIT_ALL != 0
+        try_serve();
+        while (!cb_pages_reservable_at_back(cb, pages)) {
+            try_serve();
+        }
+#endif
+        cb_reserve_back(cb, pages);
+    };
 
     const auto a_acc = TensorAccessor(a_args, a_addr, a_page_bytes);
     const auto b_acc = TensorAccessor(b_args, b_addr, b_page_bytes);
@@ -1005,10 +1055,10 @@ void kernel_main() {
                             } else {
                                 MaybeDeviceZoneScope("rd_reserve");
                                 if (load_act) {
-                                    cb_reserve_back(cb_act_tiles, act_block_tiles);
+                                    reserve_serving(cb_act_tiles, act_block_tiles);
                                 }
                                 if (load_weight) {
-                                    cb_reserve_back(cb_weight_tiles, weight_block_tiles);
+                                    reserve_serving(cb_weight_tiles, weight_block_tiles);
                                 }
                             }
                             const uint32_t act_l1 = get_write_ptr(cb_act_tiles);
@@ -1120,7 +1170,14 @@ void kernel_main() {
 #if TAIL_SPLIT_MODE != 0
     {
         MaybeDeviceZoneScope("rd_tail_write");
+#if TAIL_SPLIT_ALL != 0
+        while (tail_served < t_posts) {  // the walk's remaining posts
+            tail_split::wait_at_least(tail_post, tail_served + 1);
+            serve_posted();
+        }
+#else
         serve_before(0xFFFFFFFFu);  // the rest of the tail
+#endif
         noc_async_write_barrier();
     }
 #endif

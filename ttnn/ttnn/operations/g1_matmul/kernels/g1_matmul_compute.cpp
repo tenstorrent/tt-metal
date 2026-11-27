@@ -196,7 +196,29 @@ void kernel_main() {
         for (uint32_t block_idx = 0; block_idx < num_blocks; ++block_idx) {
             {
                 MaybeDeviceZoneScope("cmp_matmul");
+#ifdef GM_ABLATE_MM
+                // Perf tooling (host ABLATE_DEFINES): the helper walk's CB traffic with no math -- per batch, every
+                // K delivery's operand wait (+ pop unless resident), then the block's output pushes in the helper's
+                // quanta (one per row group, or per subblock under SubblockMajor). The output is garbage.
+                for (uint32_t bi = 0; bi < block_batches; ++bi) {
+                    for (uint32_t d = 0; d < KS::n; ++d) {
+                        act_buf.wait_front(block_m_tiles * block_k_tiles);
+                        weight_buf.wait_front(block_k_tiles * block_n_tiles);
+                        if constexpr (!act_resident) {
+                            act_buf.pop_front(block_m_tiles * block_k_tiles);
+                        }
+                        if constexpr (!weight_resident) {
+                            weight_buf.pop_front(block_k_tiles * block_n_tiles);
+                        }
+                    }
+                    for (uint32_t g = 0; g < in0_num_subblocks; ++g) {
+                        out_buf.reserve_back(sb_h * block_n_tiles);
+                        out_buf.push_back(sb_h * block_n_tiles);
+                    }
+                }
+#else
                 run_matmul<ckl::LastBlockTarget::Out>(act_buf, weight_buf, out_buf, interm_buf, shape, own_kb);
+#endif
             }
             if constexpr (act_resident) {
                 if ((block_idx + 1) % nb_n == 0) {

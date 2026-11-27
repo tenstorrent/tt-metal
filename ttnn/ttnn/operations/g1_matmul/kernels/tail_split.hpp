@@ -17,6 +17,14 @@
 // TAIL_SPLIT_MODE (define; absent = 0) / TAIL_NC_PCT:
 //   0 off (baseline: the writer writes everything on NoC1)
 //   1 column cut: the reader owns tiles n < blk_cols * TAIL_NC_PCT / 100 of every row, the writer the rest
+//
+// TAIL_SPLIT_ALL (define; absent = 0; Refinement 3, host OUT_SPLIT_ALL_BLOCKS): the split covers EVERY output batch
+// of the walk, not only the last block's. A write-bound walk (PDL H pass: 17.8 MB of interleaved DRAM output) is
+// limited by the NoC1 links into the banks' NoC1 endpoints; the reader's share goes out on NoC0 to the banks' NoC0
+// endpoints (write-only floor 59.3 -> 49.4 us). The R12 deadlock (writer holds a batch for a reader blocked on an
+// input reserve -> compute stalls) is avoided by the reader serving posts WHILE it waits for input space
+// (reserve_serving), so it is legal only on walks whose reader blocks nowhere else (host predicate). Each post
+// carries its own output region (TAIL_SEM_ROW / _COL / _DIM), so the reader needs no copy of the writer's walk.
 #pragma once
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
@@ -34,10 +42,14 @@
 #ifndef GM_TAIL_POLICY
 #define GM_TAIL_POLICY 0
 #endif
+#ifndef TAIL_SPLIT_ALL
+#define TAIL_SPLIT_ALL 0
+#endif
 
 namespace tail_split {
 constexpr uint32_t mode = TAIL_SPLIT_MODE;
 constexpr bool active = mode != 0;
+constexpr bool all_blocks = active && TAIL_SPLIT_ALL != 0;
 
 // The per-core tail policy (GM_TAIL_POLICY), or the defaults.
 struct Policy {
@@ -66,6 +78,29 @@ FORCE_INLINE bool reader_owns(uint32_t n, uint32_t blk_cols, const Policy& p) {
     }
 }
 
+// TAIL_SPLIT_ALL: does the reader own output page p? An even TAIL_NC_PCT % of the pages (a Bresenham pattern) over
+// t = p + p / TAIL_BANKS + skew:
+//   - the bank-round term gives every DRAM bank (page % banks) the same NoC0 share at any percentage. Unskewed, a
+//     period sharing a factor with the bank count lands the reader's whole share on a few banks (H pass write-only:
+//     25 % -> 2 of 8 banks 63.6 us, 50 % 65.0 us, 36 % (period 25) 46.0 us), and so does a column cut of a narrow
+//     block (3 of 8 columns: 86.6 us);
+//   - `skew` (core_skew, per core) staggers the cores: their regions start on rows / columns that are multiples of
+//     the block, so with a period dividing that stride every core's reader would hit the same banks at the same
+//     moment (full H pass at 25 %: 62.8 us vs 52.6 us at 30 %).
+#ifndef TAIL_BANKS
+#define TAIL_BANKS 1
+#endif
+FORCE_INLINE bool reader_owns_page(uint32_t p, uint32_t skew) {
+    const uint32_t t = p + p / TAIL_BANKS + skew;
+    return ((t + 1) * TAIL_NC_PCT) / 100 != (t * TAIL_NC_PCT) / 100;
+}
+
+// The core's skew: its region's index along each split axis (b0, then the row / column region of its extent), from
+// the region args the writer and the reader both receive, so both RISCs compute the same ownership.
+FORCE_INLINE uint32_t core_skew(uint32_t b0, uint32_t row0, uint32_t col0, uint32_t m_extent, uint32_t n_extent) {
+    return b0 + row0 / (m_extent ? m_extent : 1) + col0 / (n_extent ? n_extent : 1);
+}
+
 FORCE_INLINE volatile tt_l1_ptr uint32_t* word(uint32_t addr) {
     return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr);
 }
@@ -74,6 +109,27 @@ FORCE_INLINE volatile tt_l1_ptr uint32_t* word(uint32_t addr) {
 FORCE_INLINE void post(uint32_t mbox_addr, uint32_t seq_addr, uint32_t l1, uint32_t seq) {
     *word(mbox_addr) = l1;
     *word(seq_addr) = seq;
+}
+
+// One posted output batch's region (TAIL_SPLIT_ALL): first output tile row, rows, first output column, columns.
+struct Region {
+    uint32_t trow;
+    uint32_t rows;
+    uint32_t col;
+    uint32_t cols;
+};
+
+// Writer side (TAIL_SPLIT_ALL): publish the region, then the batch (the seq word last: the reader polls it).
+FORCE_INLINE void post_region(uint32_t row_addr, uint32_t col_addr, uint32_t dim_addr, const Region& g) {
+    *word(row_addr) = g.trow;
+    *word(col_addr) = g.col;
+    *word(dim_addr) = (g.rows << 16) | g.cols;
+}
+
+FORCE_INLINE Region read_region(uint32_t row_addr, uint32_t col_addr, uint32_t dim_addr) {
+    invalidate_l1_cache();
+    const uint32_t dim = *word(dim_addr);
+    return {*word(row_addr), dim >> 16, *word(col_addr), dim & 0xFFFFu};
 }
 
 FORCE_INLINE void wait_at_least(uint32_t addr, uint32_t v) {
