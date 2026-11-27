@@ -345,14 +345,14 @@ def one_run(rows, HALF, OUT, REF):
                 for r in range(rows):
                     hits += int(out[r] == want)
                     low = min(low, pcc(ref, lg[r].float()))
-                    if out[r] != want:
-                        flips.append((r, j, out[r], want, round(float(top[0] - top[1]), 3)))
+                    if out[r] != want and (j, out[r], want, round(float(top[0] - top[1]), 3)) not in flips:
+                        flips.append((j, out[r], want, round(float(top[0] - top[1]), 3)))
             status = model.status()
             logger.info(
                 f"HY4_R16 {label}: GOLDEN prompt {gold} on all {rows} rows from position 0: tokens = the golden's "
                 f"{hits} of {rows * g_steps}; logits pcc min {low:.6f}; the rows agree with each other on {agree} of "
-                f"{g_steps} steps; differing (row, step, mine, golden, the golden's top-1 margin): {flips[:10]}"
-                f"{' ...' if len(flips) > 10 else ''}; status {status or 'at rest'}"
+                f"{g_steps} steps; differing (step, mine, golden, the golden's top-1 margin), a line a distinct one: "
+                f"{flips[:16]}{' ...' if len(flips) > 16 else ''}; status {status or 'at rest'}"
             )
             assert not status, status
     finally:
