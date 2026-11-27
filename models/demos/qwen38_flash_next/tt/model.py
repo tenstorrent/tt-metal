@@ -475,6 +475,7 @@ class Qwen38FlashNextModel:
         # The chained drafts' per-depth position state on device (row d - 2: depth d's, tt/decode_pack_device.py; a chain
         # trace builds its pack from row 0 and shifts the rows up), allocated with the depth slots; the pack builder.
         self.mtp_chain_state = None
+        self.mtp_drafts_stack = None  # [depths, cols] uint32 per chip: every chain depth's drafts, newest last
         # A verify step's position packs built on device from a 64-value state per input set (tt/decode_pack_device.py)
         # instead of written by the host (~2.4 ms per set of host fields + mesh host tensor at 32 users, 11-26 [M]).
         self.verify_device_positions = True
@@ -725,6 +726,8 @@ class Qwen38FlashNextModel:
             return idx, val
         ids = self._resolve_greedy_device(idx, val)
         ttnn.copy(ids, inputs.token_ids.tensor)  # the next depth's input tokens: this depth's drafts
+        if device_positions and self.mtp_drafts_stack is not None:  # this depth's drafts onto the stack (read once)
+            self._push_drafts(ids)
         return idx, val, ids
 
     def ensure_mtp_depth_slots(self, n):
@@ -749,7 +752,37 @@ class Qwen38FlashNextModel:
                 self.mesh,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )
+        if self.mtp_drafts_stack is None or self.mtp_drafts_stack.shape[0] < depths:
+            if self.mtp_drafts_stack is not None:
+                ttnn.deallocate(self.mtp_drafts_stack)
+            self.mtp_drafts_stack = self._drafts_stack_zeros(depths)
         self.pack_ops()  # the builder's constants, before any capture
+
+    def _drafts_stack_zeros(self, depths):
+        """uint32 ROW_MAJOR [depths, cols] per chip (every chip of a mesh row the row's ids), zeros, on device."""
+        host = torch.zeros(self.rows * depths, self.cols * self.cols, dtype=torch.int32)  # chip (r, c): its block
+        return ttnn.to_device(
+            ttnn.from_torch(
+                host,
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh, mesh_shape=(self.rows, self.cols), dims=(0, 1)),
+            ),
+            self.mesh,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+
+    def chain_drafts_host(self, depths):
+        """After a chain: the drafts of its last `depths` depths, one read of mtp_drafts_stack -> [int64 [rows, cols]]
+        oldest first (the chips of a row must agree)."""
+        stack = self.mtp_drafts_stack
+        d_all = stack.shape[0]
+        compose = ttnn.ConcatMesh2dToTensor(self.mesh, mesh_shape=(self.rows, self.cols), dims=(0, 1))
+        host = ttnn.to_torch(stack, mesh_composer=compose).reshape(self.rows, d_all, self.cols, self.cols).long()
+        if not torch.equal(host, host[:, :, :1].expand_as(host)):
+            raise RuntimeError(f"the chips of a mesh row disagree: {host.tolist()}")
+        rows = host[:, :, 0]  # [rows, d_all, cols]
+        return [rows[:, d] for d in range(d_all - depths, d_all)]
 
     def pack_layout(self):
         if self._pack_layout is None:
@@ -816,6 +849,20 @@ class Qwen38FlashNextModel:
             assert (
                 top + self.pack_layout().rope_offset < self._rope_table.shape[-2]
             ), f"position {top} past the RoPE table"
+
+    def _push_drafts(self, ids):
+        """Device: the drafts stack's rows up one, these ids ([1, cols] per chip) last."""
+        stack = self.mtp_drafts_stack
+        d_all = stack.shape[0]
+        row = ttnn.reshape(ids, (1, self.cols))
+        if d_all == 1:
+            ttnn.copy(row, stack)
+            return
+        rest = ttnn.slice(stack, (1, 0), (d_all, self.cols))
+        shifted = ttnn.concat([rest, row], dim=0)
+        ttnn.deallocate(rest)
+        ttnn.copy(shifted, stack)
+        ttnn.deallocate(shifted)
 
     def _advance_chain_state(self):
         """Device: the chain state's rows up one (row 0: the next depth's), a zero row last."""

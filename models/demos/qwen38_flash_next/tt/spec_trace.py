@@ -470,7 +470,7 @@ class SlotVerifyTrace:
             for t in self.model.mtp_depth_ids:
                 ttnn.deallocate(t)
             self.model.mtp_depth_ids = []
-            for name in ("mtp_chain_state", "_chain_state_zero"):
+            for name in ("mtp_chain_state", "_chain_state_zero", "mtp_drafts_stack"):
                 if getattr(self.model, name, None) is not None:
                     ttnn.deallocate(getattr(self.model, name))
                     setattr(self.model, name, None)
@@ -514,8 +514,7 @@ class DeviceChain:
             trace.capture_all()
         entry = trace.traces[width]
         ttnn.execute_trace(model.mesh, entry["chain"], cq_id=DECODE_CQ, blocking=False)
-        trace.chain_token_ids.replayed()  # the replay writes this depth's drafts into the token ids
-        ttnn.copy(entry["chain_outputs"][2], model.mtp_depth_ids[depth - 2])
+        trace.chain_token_ids.replayed()  # the replay writes this depth's drafts into the token ids (and the stack)
         self.enqueued.append(depth)
 
     def collect(self, depths):
@@ -525,7 +524,7 @@ class DeviceChain:
         t1 = time.perf_counter()
         ttnn.event_synchronize(ttnn.record_event(model.mesh, DECODE_CQ))
         self.reads += 1
-        out = [model._greedy_ids_host(model.mtp_depth_ids[d - 2]) for d in depths]
+        out = model.chain_drafts_host(len(depths))  # one read: the trace pushed every depth's drafts on the stack
         steps = getattr(self.trace, "step_times", None)
         if steps:  # this chain follows the last verify step: its host time and its wait + read
             self.trace.step_times[-1]["chain_enqueue_ms"] = 1e3 * (t1 - getattr(self, "_t0", t1))

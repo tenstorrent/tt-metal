@@ -439,7 +439,7 @@ def test_device_chain_writes_tokens_once_and_reads_once(monkeypatch):
         mtp_depth_ids=["slot2", "slot3"],
         feed_token_ids=lambda tokens, ids, active: log.append(("feed", tokens.clone())),
         decode_width=lambda takes, positions: width_of[int(positions.max())],
-        _greedy_ids_host=lambda slot: {"slot2": 1, "slot3": 2}[slot],
+        chain_drafts_host=lambda n: log.append(("read", n)) or [1, 2][-n:],
     )
     entries = {
         w: {"chain": f"trace{w}", "chain_inputs": None, "chain_outputs": (None, None, f"ids{w}")} for w in (512, 1024)
@@ -452,10 +452,10 @@ def test_device_chain_writes_tokens_once_and_reads_once(monkeypatch):
     chain.enqueue(None, 3, None, torch.full((ROWS, COLS), 3))
     assert ("wait",) not in log, "no wait before the last depth"
     assert chain.collect([2, 3]) == [1, 2]
-    # No position write per depth: the trace builds the depth's pack from the chain state (one write per chain).
-    assert [e[0] for e in log] == ["feed", "replay", "ids replayed", "copy", "replay", "ids replayed", "copy", "wait"]
-    assert log[3][1:] == ("ids512", "slot2") and log[6][1:] == ("ids1024", "slot3")
-    assert log[1][1] == "trace512" and log[4][1] == "trace1024"
+    # No host write and no copy per depth (the trace builds the depth's pack from the chain state and pushes its drafts
+    # on the device stack); one wait and one read of every depth's drafts at the end.
+    assert [e[0] for e in log] == ["feed", "replay", "ids replayed", "replay", "ids replayed", "wait", "read"]
+    assert log[1][1] == "trace512" and log[3][1] == "trace1024" and log[6] == ("read", 2)
     assert chain.reads == 1
 
 
@@ -475,3 +475,21 @@ def test_the_chain_state_is_one_4d_row_block_per_chip(monkeypatch):
     state = torch.zeros(ROWS, COLS, 3, STATE_WIDTH)
     assert Qwen38FlashNextModel._chain_state_host(model, state) == "host"
     assert seen["shape"] == (ROWS, COLS, 3, STATE_WIDTH) and seen["mesh_mapper"] == ("shard", (0, 1))
+
+
+def test_the_drafts_stack_reads_every_depth_at_once(monkeypatch, expect_error):
+    """chain_drafts_host: the stack [depths, cols] per chip (every chip of a row the row's ids), composed over the mesh
+    as (rows * depths, cols * cols) -> the last n depths' drafts [rows, cols], oldest first."""
+    from models.demos.qwen38_flash_next.tt import model as model_module
+
+    depths = 3
+    drafts = torch.arange(ROWS * depths * COLS).reshape(ROWS, depths, COLS)  # [row, depth, user]
+    composed = drafts[:, :, None, :].expand(ROWS, depths, COLS, COLS).reshape(ROWS * depths, COLS * COLS).clone()
+    monkeypatch.setattr(model_module.ttnn, "ConcatMesh2dToTensor", lambda *a, **kw: None)
+    monkeypatch.setattr(model_module.ttnn, "to_torch", lambda t, mesh_composer=None: composed)
+    model = SimpleNamespace(rows=ROWS, cols=COLS, mesh=None, mtp_drafts_stack=SimpleNamespace(shape=(depths, COLS)))
+    got = Qwen38FlashNextModel.chain_drafts_host(model, 2)
+    assert len(got) == 2 and torch.equal(got[0], drafts[:, 1]) and torch.equal(got[1], drafts[:, 2])
+    composed[0, COLS] += 1  # chip 1 of row 0 disagrees
+    with expect_error(RuntimeError, "disagree"):
+        Qwen38FlashNextModel.chain_drafts_host(model, 2)
