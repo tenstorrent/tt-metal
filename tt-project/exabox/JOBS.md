@@ -121,8 +121,8 @@ bh-glx-120-a07u08 first while it is idle or runs a job of ours: it takes our CPU
 | 241626 | bh-glx-120-a06u08 | bh_wan_machines | cpu | 11-27 08:49:15 PST | 11-27 08:56:36 PST | COMPLETED rc=0 | t790 scoring 1 clips |
 | 241672 | bh-glx-120-a06u08 | bh_wan_machines | device | 11-27 09:13:34 PST | 11-27 09:42:41 PST | FAILED rc=75 | t832 low-res first steps, LightX2V 4-step, 158 frames, Sol: default against k=2 at 896x512, seeds 0 and 1 |
 | 241678 | bh-glx-120-a07u02 | bh_wan_machines | device | 11-27 09:21:12 PST | 11-27 09:49:26 PST | FAILED rc=75 | t832 low-res first steps, HyperFlow 8-step, 158 frames, Sol: default against k=2 and k=4 at 896x512, seeds 0 and 1 |
-| 241679 | bh-glx-120-a07u08 | bh_wan_machines | cpu | 11-27 10:38:32 PST | - | RUNNING exit=0:0 (moved from bh-glx-120-a06u08 while pending, by t849) | t828 scoring 48 clips |
-| 241680 | bh-glx-120-a07u08 | bh_wan_machines | cpu | never started | - | PENDING exit=0:0 (moved from bh-glx-120-a07u02 while pending, by t849) | t828 scoring 20 clips |
+| 241679 | bh-glx-120-a07u08 | bh_wan_machines | cpu | 11-27 10:38:32 PST | 11-27 11:03:15 PST | COMPLETED rc=0 (moved from bh-glx-120-a06u08 while pending, by t849) | t828 scoring 48 clips |
+| 241680 | bh-glx-120-a07u08 | bh_wan_machines | cpu | 11-27 11:03:15 PST | - | RUNNING exit=0:0 (moved from bh-glx-120-a07u02 while pending, by t849) | t828 scoring 20 clips |
 | 241681 | bh-glx-120-a06u08 | bh_wan_machines | device | 11-27 09:42:42 PST | 11-27 10:09:04 PST | FAILED rc=75 | t840 sparse ring call profile |
 | 241682 | bh-glx-120-a07u02 | bh_wan_machines | device | 11-27 09:49:26 PST | 11-27 10:18:29 PST | FAILED rc=75 | t832 low-res first steps, standard MiniMax H3 49 forwards, 158 frames, dense: default against k=24 at 896x512, seeds 0 and 1 |
 | 241684 | bh-glx-120-a07u08 | bh_wan_machines | cpu | never started | - | PENDING exit=0:0 (moved from bh-glx-120-a06u08 while pending, by t849) | t828 scoring 6 clips |
@@ -138,10 +138,10 @@ bh-glx-120-a07u08 first while it is idle or runs a job of ours: it takes our CPU
 | 241746 | bh-glx-110-a08u14 | bh_110a_sc16 | device | 11-27 09:54:12 PST | 11-27 09:54:22 PST | FAILED rc=33 | t849 pre-check of bh-glx-110-a08u14, seconds, no device use: free hugepages, memory, chips that read all ones |
 | 241747 | bh-glx-110-c04u02 | bh_sc36_5 | device | 11-27 09:55:42 PST | 11-27 09:55:45 PST | FAILED rc=33 | t849 pre-check of bh-glx-110-c04u02, seconds, no device use: free hugepages, memory, chips that read all ones |
 | 241748 | bh-glx-120-a07u08 | bh_wan_machines | cpu | never started | - | PENDING exit=0:0 (moved from bh-glx-120-a06u08 while pending, by t849) | t849 scoring 2 clips |
-| 241760 | bh-glx-120-a06u08 | bh_wan_machines | device | 11-27 10:49:52 PST | - | RUNNING exit=0:0 | t840 sparse ring call profile |
+| 241760 | bh-glx-120-a06u08 | bh_wan_machines | device | 11-27 10:49:52 PST | 11-27 11:04:58 PST | COMPLETED rc=0 | t840 sparse ring call profile |
 | 241778 | bh-glx-120-a07u02 | bh_wan_machines | device | 11-27 10:35:39 PST | 11-27 10:54:28 PST | COMPLETED rc=0 | t832 low-res first steps, standard MiniMax H3 49 forwards, 158 frames, dense: default against k=24 at 896x512, seeds 0 and 1 |
 | 241787 | bh-glx-120-a07u08 | bh_wan_machines | cpu | 11-27 10:34:35 PST | 11-27 10:35:53 PST | COMPLETED rc=0 | t849 CPU-only check that the scoring environment loads on bh-glx-120-a07u08 (no device use) |
-| 241788 | bh-glx-120-a07u02 | bh_wan_machines | device | 11-27 10:54:28 PST | - | RUNNING exit=0:0 | t832 low-res first steps, 10Eros-Max 6 s Sol, 4 forwards: default against 2 and 3 low-res forwards at 896x512 and 3 at 672x384, seeds 0-4 |
-| 241796 | bh-glx-120-a06u08 | bh_wan_machines | device | never started | - | PENDING exit=0:0 | t832 low-res first steps, LightX2V 4-step, 243 frames, Sol: default against k=2 at 896x512, seeds 0 and 1 |
-| 241797 | bh-glx-120-a07u02 | bh_wan_machines | device | never started | - | PENDING exit=0:0 | t832 low-res first steps, HyperFlow 8-step, 243 frames, Sol: default against k=2 and k=4 at 896x512, seeds 0 and 1 |
+| 241788 | bh-glx-120-a07u02 | bh_wan_machines | device | 11-27 10:54:28 PST | 11-27 11:09:51 PST | COMPLETED rc=0 | t832 low-res first steps, 10Eros-Max 6 s Sol, 4 forwards: default against 2 and 3 low-res forwards at 896x512 and 3 at 672x384, seeds 0-4 |
+| 241796 | bh-glx-120-a06u08 | bh_wan_machines | device | 11-27 11:04:58 PST | - | RUNNING exit=0:0 | t832 low-res first steps, LightX2V 4-step, 243 frames, Sol: default against k=2 at 896x512, seeds 0 and 1 |
+| 241797 | bh-glx-120-a07u02 | bh_wan_machines | device | 11-27 11:09:51 PST | - | RUNNING exit=0:0 | t832 low-res first steps, HyperFlow 8-step, 243 frames, Sol: default against k=2 and k=4 at 896x512, seeds 0 and 1 |
 | 241853 | bh-glx-120-a07u02 | bh_wan_machines | device | never started | - | PENDING exit=0:0 | t832 low-res first steps, standard MiniMax H3 49 forwards, 243 frames, dense: default against k=24 at 896x512, seeds 0 and 1 |
