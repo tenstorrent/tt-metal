@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
 #include <functional>
 #include <initializer_list>
 #include <memory>
@@ -24,6 +25,8 @@
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/experimental/context/metal_env.hpp>
 #include <tt-metalium/experimental/dry_run.hpp>
+#include <tt-metalium/experimental/fabric/fabric.hpp>
+#include <tt-metalium/discovery/system_mesh.hpp>
 #include <tt-metalium/experimental/mock_device/mock_device.hpp>
 #include <tt-metalium/vocabulary/hal_types.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
@@ -347,6 +350,129 @@ TEST_F(ChipAccessFixture, AMockContextBesideItIsNotAffected) {
     }
 
     mesh->close();
+}
+
+// --- Fabric without chip access ---
+
+// The fabric kernels ("<name>/<hash>", the routers and muxes) in the kernel cache of the device's build environment.
+std::set<std::string> fabric_kernels_in_cache(const std::string& kernel_root) {
+    std::set<std::string> kernels;
+    if (!std::filesystem::exists(kernel_root)) {
+        return kernels;
+    }
+    for (const auto& name : std::filesystem::directory_iterator(kernel_root)) {
+        if (name.path().filename().string().find("fabric") == std::string::npos) {
+            continue;
+        }
+        for (const auto& hash : std::filesystem::directory_iterator(name.path())) {
+            kernels.insert(name.path().filename().string() + "/" + hash.path().filename().string());
+        }
+    }
+    return kernels;
+}
+
+size_t fallbacks(const MetalContext& context) {
+    size_t total = 0;
+    for (const auto& [reason, count] : context.chip_access_fallbacks()) {
+        total += count;
+    }
+    return total;
+}
+
+struct FabricOpened {
+    size_t blocked = 0;                    // chip accesses blocked by the open and the close
+    size_t fallbacks = 0;                  // opens that kept chip access although None was asked
+    std::set<std::string> fabric_kernels;  // in the cache after the close, queued builds finished
+};
+
+// Open the system mesh with fabric and the access asked for, close it, finish what was queued.
+FabricOpened open_fabric_mesh_and_close(ChipAccess access) {
+    MetalContext::request_default_chip_access(access);
+    const auto shape = distributed::SystemMesh::instance().shape();
+    // A line where the mesh is one, a 2D fabric otherwise (QuietBox 2x2, LoudBox, Galaxy).
+    const bool line = shape.dims() == 2 && (shape[0] == 1 || shape[1] == 1);
+    tt::tt_fabric::SetFabricConfig(
+        line ? tt::tt_fabric::FabricConfig::FABRIC_1D : tt::tt_fabric::FabricConfig::FABRIC_2D);
+    MetalContext& context = MetalContext::instance();
+    const size_t blocked_before = context.get_cluster().blocked_chip_io();
+    const size_t fallbacks_before = fallbacks(context);
+
+    auto mesh = distributed::MeshDevice::create(distributed::MeshDeviceConfig(shape));
+    EXPECT_EQ(mesh->impl().metal_context().chip_access(), access);
+    auto* device = mesh->impl().get_devices().at(0);
+    const std::string kernel_root =
+        context.build_env_manager().get_device_build_env(device->build_id()).build_env.get_out_kernel_root_path();
+    mesh->close();
+    tt::tt_fabric::SetFabricConfig(tt::tt_fabric::FabricConfig::DISABLED);
+    experimental::dry_run::finish_queued_builds(/*drop_queued=*/false);
+
+    return FabricOpened{
+        .blocked = context.get_cluster().blocked_chip_io() - blocked_before,
+        .fallbacks = fallbacks(context) - fallbacks_before,
+        .fabric_kernels = fabric_kernels_in_cache(kernel_root)};
+}
+
+class ChipAccessFabricFixture : public ChipAccessFixture {
+protected:
+    void SetUp() override {
+        ChipAccessFixture::SetUp();
+        if (IsSkipped()) {
+            return;
+        }
+        if (MetalContext::instance().get_cluster().number_of_devices() < 2) {
+            GTEST_SKIP() << "Fabric needs at least two chips.";
+        }
+    }
+};
+
+// A fabric mesh opened without chip access is not a fallback, reaches no chip, and queues the router kernels a normal
+// open needs: the normal open after it compiles no fabric kernel of its own, and launches and syncs its routers (its
+// open returns).
+TEST_F(ChipAccessFabricFixture, WithoutChipAccessThenLive) {
+    const FabricOpened none = open_fabric_mesh_and_close(ChipAccess::None);
+    EXPECT_EQ(none.fallbacks, 0u);
+    EXPECT_EQ(none.blocked, 0u);
+    EXPECT_FALSE(none.fabric_kernels.empty());
+
+    const FabricOpened live = open_fabric_mesh_and_close(ChipAccess::Live);
+    EXPECT_EQ(live.blocked, 0u);
+    EXPECT_EQ(live.fabric_kernels, none.fabric_kernels) << "the normal open compiled fabric kernels the queue missed";
+}
+
+// The other order: what a normal open compiled is what an open without chip access asks for (it adds nothing), and a
+// normal open after that still launches its routers.
+TEST_F(ChipAccessFabricFixture, LiveThenWithoutChipAccessThenLive) {
+    const FabricOpened live = open_fabric_mesh_and_close(ChipAccess::Live);
+    EXPECT_FALSE(live.fabric_kernels.empty());
+
+    const FabricOpened none = open_fabric_mesh_and_close(ChipAccess::None);
+    EXPECT_EQ(none.fallbacks, 0u);
+    EXPECT_EQ(none.blocked, 0u);
+    EXPECT_EQ(none.fabric_kernels, live.fabric_kernels);
+
+    const FabricOpened live_again = open_fabric_mesh_and_close(ChipAccess::Live);
+    EXPECT_EQ(live_again.blocked, 0u);
+    EXPECT_EQ(live_again.fabric_kernels, live.fabric_kernels);
+}
+
+// A two-chip open without a fabric config on a card with a remote chip: the device manager turns fabric on for
+// dispatch. Without chip access that is no fallback either, and nothing reaches a chip.
+TEST_F(ChipAccessFabricFixture, FabricForDispatchWithoutChipAccess) {
+    Cluster& cluster = MetalContext::instance().get_cluster();
+    if (cluster.number_of_pci_devices() == cluster.number_of_devices() && !cluster.is_galaxy_cluster()) {
+        GTEST_SKIP() << "Every chip is on PCIe: dispatch needs no fabric here.";
+    }
+    MetalContext::request_default_chip_access(ChipAccess::None);
+    MetalContext& context = MetalContext::instance();
+    const size_t blocked_before = cluster.blocked_chip_io();
+    const size_t fallbacks_before = fallbacks(context);
+    auto mesh =
+        distributed::MeshDevice::create(distributed::MeshDeviceConfig(distributed::SystemMesh::instance().shape()));
+    EXPECT_EQ(mesh->impl().metal_context().chip_access(), ChipAccess::None);
+    mesh->close();
+    EXPECT_EQ(fallbacks(context), fallbacks_before);
+    EXPECT_EQ(cluster.blocked_chip_io(), blocked_before);
+    tt::tt_fabric::SetFabricConfig(tt::tt_fabric::FabricConfig::DISABLED);
 }
 
 // No board needed: the predicate and the throw on a mock cluster, and a request for None that a mock does not get.
