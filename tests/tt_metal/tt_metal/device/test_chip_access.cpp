@@ -5,6 +5,7 @@
 // The contract of a Metal context opened without chip access (impl/context/chip_access.hpp): its host state is the
 // live board's, nothing reaches a chip, and the next normal open runs programs again.
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -12,8 +13,10 @@
 #include <cstdlib>
 #include <filesystem>
 #include <functional>
+#include <stdexcept>
 #include <initializer_list>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -55,9 +58,11 @@
 #include "llrt/tt_cluster.hpp"
 
 namespace tt {
-// The cluster's chip I/O switch is MetalContext's alone. This is the tests' way to it: a friend of tt::Cluster.
+// The cluster's chip I/O switch is MetalContext's alone. This is the tests' way to it, and to the one checked method
+// that is private: a friend of tt::Cluster.
 struct ChipIoSwitchForTest {
     static void set(Cluster& cluster, bool enabled) { cluster.set_chip_io_enabled(enabled); }
+    static void assert_risc_reset(Cluster& cluster) { cluster.assert_risc_reset(); }
 };
 }  // namespace tt
 
@@ -150,14 +155,21 @@ Opened open_enqueue_close(ChipAccess access, uint32_t marker) {
     return opened;
 }
 
-// Asked of the host and the environment, not of a Metal context: on a host without a board, creating the default
-// context is the first thing that fails.
+bool on_a_simulator() { return std::getenv("TT_METAL_SIMULATOR") != nullptr; }
+
+// Whether the default context of this process would be a board's. Asked of the host and the environment, not of a
+// Metal context: on a host without a board, creating the default context is the first thing that fails.
 bool host_has_a_board() {
-    if (std::getenv("TT_METAL_SIMULATOR") != nullptr || std::getenv("TT_METAL_MOCK_CLUSTER_DESC_PATH") != nullptr ||
+    if (on_a_simulator() || std::getenv("TT_METAL_MOCK_CLUSTER_DESC_PATH") != nullptr ||
         experimental::is_mock_mode_registered()) {
         return false;
     }
     return !tt::umd::PCIDevice::enumerate_devices().empty();
+}
+
+// A board or a simulator: the targets a request for no chip access is granted on.
+bool host_has_a_board_or_simulator() {
+    return host_has_a_board() || (on_a_simulator() && !experimental::is_mock_mode_registered());
 }
 
 // The option of this process's environment that keeps chip access (MetalContext::decide_chip_access), with the reason
@@ -175,12 +187,13 @@ std::pair<const char*, const char*> environment_option_that_needs_the_chip() {
     return {nullptr, nullptr};
 }
 
-// Runs in fast and in slow dispatch: what a context without chip access promises does not depend on the mode.
+// Runs in fast and in slow dispatch, on a board and under a simulator (TT_METAL_SIMULATOR): what a context without
+// chip access promises does not depend on either.
 class ChipAccessFixture : public ::testing::Test {
 protected:
     void SetUp() override {
-        if (!host_has_a_board()) {
-            GTEST_SKIP() << "Needs a board: the point is the live board's description without its chips.";
+        if (!host_has_a_board_or_simulator()) {
+            GTEST_SKIP() << "Needs a board or a simulator: the point is the target's description without its chips.";
         }
         if (const char* variable = environment_option_that_needs_the_chip().first) {
             GTEST_SKIP() << variable << " is set: every open keeps chip access (see ChipAccessOptions).";
@@ -188,7 +201,7 @@ protected:
     }
 
     void TearDown() override {
-        if (!host_has_a_board()) {
+        if (!host_has_a_board_or_simulator()) {
             return;
         }
         MetalContext::request_default_chip_access(ChipAccess::Live);
@@ -326,6 +339,69 @@ TEST_F(ChipAccessFixture, SpecConstructorsCompileOnADeviceWithoutChipAccess) {
     }
     EXPECT_EQ(cluster.blocked_chip_io(), blocked_before);
     mesh->close();
+}
+
+// A None initialize that throws inside MetalContext::initialize(), before the watcher server exists, as on the first
+// initialization of a process: the context is torn down by the scope guard there, which must neither throw nor
+// meet a server that is not there.
+TEST_F(ChipAccessFixture, AnInitializeWithoutChipAccessThatThrowsLeavesTheContextTornDown) {
+    open_enqueue_close(ChipAccess::None, 0xC0FFEE0B);
+    MetalContext& context = MetalContext::instance();
+    Cluster& cluster = context.get_cluster();
+    auto& rtoptions = context.rtoptions();
+    const size_t blocked_before = cluster.blocked_chip_io();
+    // From nothing: no watcher server, and the initialize below runs whatever its parameters are.
+    context.teardown();
+
+    // initialize() resolves the mesh coordinates of the debug features after it has taken its chip access and marked
+    // the context initialized, and before it creates the watcher server; a coordinate outside the system mesh is
+    // refused there. dprint itself stays off, so the request for no chip access is granted.
+    const auto dprint = tt::llrt::RunTimeDebugFeatureDprint;
+    const bool all_chips = rtoptions.get_feature_all_chips(dprint);
+    rtoptions.set_feature_mesh_coords(dprint, {{1000, 1000}});
+    EXPECT_THAT(
+        [&] { context.initialize(context.resolve_dispatch_core_config(), 1, {}, DEFAULT_WORKER_L1_SIZE); },
+        ::testing::ThrowsMessage<std::runtime_error>(::testing::HasSubstr("is out of bounds for system mesh shape")));
+    rtoptions.set_feature_mesh_coords(dprint, {});
+    rtoptions.set_feature_all_chips(dprint, all_chips);
+
+    // Torn down: a context that is not initialized has chip access Live and its cluster's chip I/O on.
+    EXPECT_EQ(context.chip_access(), ChipAccess::Live);
+    EXPECT_TRUE(cluster.chip_io_enabled());
+    EXPECT_EQ(cluster.blocked_chip_io(), blocked_before);
+
+    // The next opens start from nothing, without chip access and with it.
+    open_enqueue_close(ChipAccess::None, 0xC0FFEE0C);
+    const Opened live = open_enqueue_close(ChipAccess::Live, 0xC0FFEE0D);
+    EXPECT_EQ(live.marker_read_back, 0xC0FFEE0Du);
+}
+
+// With one mesh open on a context without chip access, a second open that fails leaves that mesh and the context
+// alone, as a failed second open leaves them on a context with chip access.
+TEST_F(ChipAccessFixture, AFailedOpenWithoutChipAccessLeavesAnotherOpenMeshAlone) {
+    MetalContext::request_default_chip_access(ChipAccess::None);
+    auto first = distributed::MeshDevice::create_unit_mesh(0);
+    MetalContext& context = first->impl().metal_context();
+    ASSERT_EQ(context.chip_access(), ChipAccess::None);
+    Cluster& cluster = context.get_cluster();
+    if (cluster.number_of_devices() < 2) {
+        first->close();
+        GTEST_SKIP() << "Needs a second chip to open beside the first.";
+    }
+    const size_t blocked_before = cluster.blocked_chip_io();
+
+    EXPECT_ANY_THROW((void)distributed::MeshDevice::create_unit_mesh(1, /*l1_small_size=*/size_t{1} << 30));
+
+    EXPECT_EQ(context.chip_access(), ChipAccess::None);
+    EXPECT_FALSE(cluster.chip_io_enabled());
+    EXPECT_TRUE(first->is_initialized());
+    auto* device = first->impl().get_devices().at(0);
+    auto workload = make_corpus(*first, scratch_address(device), 0xC0FFEE0E);
+    auto& cq = first->mesh_command_queue();
+    EXPECT_NO_THROW(distributed::EnqueueMeshWorkload(cq, workload, /*blocking=*/true));
+    EXPECT_NO_THROW(distributed::Finish(cq));
+    EXPECT_EQ(cluster.blocked_chip_io(), blocked_before);
+    first->close();
 }
 
 // A normal initialize that throws after the context was marked initialized and before its firmware initializer exists.
@@ -615,6 +691,7 @@ TEST(ChipAccessMock, CPU_EveryChipIoMethodOfTheClusterThrowsAndCountsWhileSwitch
         {"set_internal_routing_info_for_ethernet_cores",
          [&] { cluster.set_internal_routing_info_for_ethernet_cores(context.get_control_plane(), true); }},
         {"get_driver", [&] { (void)cluster.get_driver(); }},
+        {"assert_risc_reset", [&] { ChipIoSwitchForTest::assert_risc_reset(cluster); }},
     };
 
     ChipIoSwitchForTest::set(cluster, false);
@@ -653,6 +730,72 @@ size_t opens_refused_for(const std::string& reason) {
     return opens;
 }
 
+// Set (or clear) one environment variable for the object's life and put the old value back.
+class ScopedEnvironmentVariable {
+public:
+    ScopedEnvironmentVariable(const char* name, const std::optional<std::string>& value) : name_(name) {
+        if (const char* old = std::getenv(name)) {
+            old_ = old;
+        }
+        apply(value);
+    }
+    ~ScopedEnvironmentVariable() { apply(old_); }
+    ScopedEnvironmentVariable(const ScopedEnvironmentVariable&) = delete;
+    ScopedEnvironmentVariable& operator=(const ScopedEnvironmentVariable&) = delete;
+
+private:
+    void apply(const std::optional<std::string>& value) {
+        if (value.has_value()) {
+            setenv(name_, value->c_str(), 1);
+        } else {
+            unsetenv(name_);
+        }
+    }
+    const char* name_;
+    std::optional<std::string> old_;
+};
+
+// The whole list of reasons to keep chip access, asked of MetalContext::reason_to_keep_chip_access() with runtime
+// options built from the environment a user would set. No device and no board: every row runs in every test job, the
+// two profilers included.
+TEST(ChipAccessDecision, CPU_EveryOptionThatNeedsTheChipIsAReasonToKeepChipAccess) {
+    const std::vector<std::pair<const char*, const char*>> variables = {
+        {"TT_METAL_WATCHER", "1"},
+        {"TT_METAL_DEVICE_PROFILER", "1"},
+        {"TT_METAL_STREAMING_PROFILER", "1"},
+        {"TT_METAL_DPRINT_CORES", "0,0"},
+    };
+    const auto reason_with = [&](const char* set) -> std::string {
+        // Only `set` of the four is in the environment the options are built from.
+        std::vector<std::unique_ptr<ScopedEnvironmentVariable>> environment;
+        for (const auto& [name, value] : variables) {
+            environment.push_back(std::make_unique<ScopedEnvironmentVariable>(
+                name, set != nullptr && std::string(set) == name ? std::optional<std::string>(value) : std::nullopt));
+        }
+        const tt::llrt::RunTimeOptions rtoptions;
+        const char* reason = MetalContext::reason_to_keep_chip_access(
+            /*mock_or_emulated=*/false, /*more_than_one_rank=*/false, rtoptions);
+        return reason == nullptr ? "" : reason;
+    };
+    EXPECT_EQ(reason_with(nullptr), "");
+    EXPECT_EQ(reason_with("TT_METAL_WATCHER"), "watcher");
+    EXPECT_EQ(reason_with("TT_METAL_DEVICE_PROFILER"), "profiler");
+    EXPECT_EQ(reason_with("TT_METAL_STREAMING_PROFILER"), "streaming profiler");
+    EXPECT_EQ(reason_with("TT_METAL_DPRINT_CORES"), "dprint");
+
+    // A mock or emulated cluster, and a job of more than one rank, keep chip access whatever the options are.
+    std::vector<std::unique_ptr<ScopedEnvironmentVariable>> environment;
+    for (const auto& [name, value] : variables) {
+        environment.push_back(std::make_unique<ScopedEnvironmentVariable>(name, std::nullopt));
+    }
+    const tt::llrt::RunTimeOptions rtoptions;
+    EXPECT_STREQ(MetalContext::reason_to_keep_chip_access(true, false, rtoptions), "mock or emulated cluster");
+    EXPECT_STREQ(MetalContext::reason_to_keep_chip_access(false, true, rtoptions), "multi-host");
+    EXPECT_EQ(MetalContext::reason_to_keep_chip_access(false, false, rtoptions), nullptr);
+}
+
+// The wiring of that list on a board: with an option set, an open that asked for no chip access is a Live one and is
+// counted under the option's name.
 TEST(ChipAccessOptions, AnOptionThatNeedsTheChipKeepsChipAccessAndIsCounted) {
     if (!host_has_a_board()) {
         GTEST_SKIP() << "Needs a board.";
