@@ -1469,7 +1469,8 @@ def test_model_real_weights_prefill_cache(mesh_device):
         (500, 512),
         (1001, 1024),
         (1024, 1024),
-        (384, None),
+        (384, 512),
+        (1076, None),
         (128, 128),
     )
 
@@ -1595,7 +1596,12 @@ def test_model_real_weights_prefill_cache(mesh_device):
         model.release_slot_prefill_trace_cache()
 
         if wrapper._decode_trace is not None:
-            wrapper._decode_trace.release()
+            trace = wrapper._decode_trace
+            trace.release()
+            # release() permits recapture and retains the model registration.
+            # This test permanently discards the controller, so detach it.
+            if model.decode_trace is trace:
+                model.decode_trace = None
             wrapper._decode_trace = None
 
         if bool(model.slots.live[r, c]):

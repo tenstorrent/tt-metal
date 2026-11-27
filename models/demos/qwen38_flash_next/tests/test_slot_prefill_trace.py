@@ -123,7 +123,7 @@ def test_slot_prefill_cache_retains_multiple_entries():
     from models.demos.qwen38_flash_next.tt.slot_prefill_trace import SlotPrefillTraceCache
 
     mesh = object()
-    lengths = (128, 256, 512, 1024, 2048)
+    lengths = (128, 256, 512, 1024, 1152, 2048)
     cache = SlotPrefillTraceCache(mesh, max_entries=len(lengths))
     entries = {}
     released = []
@@ -427,16 +427,15 @@ def test_slot_prefill_shared_rope_reference_count(monkeypatch):
 
 def test_supported_slot_prefill_trace_shapes():
     from models.demos.qwen38_flash_next.tt.model import (
-        SLOT_PREFILL_CHUNK_TOKENS,
         SLOT_PREFILL_TRACE_LENGTHS,
-        prefill_passes,
+        slot_cached_prefill_passes,
         slot_prefill_trace_shape,
     )
 
-    assert SLOT_PREFILL_TRACE_LENGTHS == (128, 256, 512, 1024, 2048)
+    assert SLOT_PREFILL_TRACE_LENGTHS == (128, 256, 512, 1024, 1152, 2048)
 
     for length in SLOT_PREFILL_TRACE_LENGTHS:
-        passes = prefill_passes(length, SLOT_PREFILL_CHUNK_TOKENS)
+        passes = slot_cached_prefill_passes(length, 2176)
         assert passes == [(0, length)]
         assert slot_prefill_trace_shape(passes) == length
 
@@ -699,7 +698,7 @@ def test_padded_signature_preserves_continuation_lengths():
 
 
 def test_padded_prefill_trace_shapes():
-    from models.demos.qwen38_flash_next.tt.model import prefill_passes, slot_prefill_trace_shape
+    from models.demos.qwen38_flash_next.tt.model import slot_cached_prefill_passes, slot_prefill_trace_shape
 
     for actual, expected in (
         (1, 128),
@@ -708,16 +707,23 @@ def test_padded_prefill_trace_shapes():
         (129, 256),
         (180, 256),
         (255, 256),
+        (257, 512),
+        (384, 512),
         (500, 512),
+        (768, 1024),
+        (896, 1024),
         (1000, 1024),
         (1024, 1024),
-        (257, None),
-        (384, None),
-        (768, None),
-        (896, None),
-        (1025, None),
+        (1025, 1152),
+        (1076, 1152),
+        (1152, 1152),
+        (1536, 2048),
+        (2001, 2048),
+        (2048, 2048),
+        (2049, None),
     ):
-        assert slot_prefill_trace_shape(prefill_passes(actual, 1024)) == expected
+        passes = slot_cached_prefill_passes(actual, 2176)
+        assert slot_prefill_trace_shape(passes) == expected
 
 
 def test_trace_replays_padded_completed_prompt():
@@ -748,108 +754,63 @@ def test_trace_replays_padded_completed_prompt():
         controller.release()
 
 
-def test_signature_accepts_padded_completed_prompts():
-    ends = torch.tensor([[True, False], [False, False]])
-
-    for length in (128, 256, 512, 1024):
-        captured = signature(
-            0,
-            length,
-            torch.tensor([[length, 0], [0, 0]]),
-            ends,
-        )
-
-        for actual in range(length - 127, length + 1):
-            requested = signature(
-                0,
-                length,
-                torch.tensor([[actual, 0], [0, 0]]),
-                ends,
-            )
-
-            assert requested == captured
-            assert hash(requested) == hash(captured)
-
-
-def test_padded_signature_preserves_slot_topology():
-    a = signature(
-        0,
-        128,
-        torch.tensor([[128, 0], [0, 0]]),
-        torch.tensor([[True, False], [False, False]]),
+def test_cached_prefill_independent_pass_planning():
+    from models.demos.qwen38_flash_next.tt.model import (
+        SLOT_PREFILL_CHUNK_TOKENS,
+        SLOT_PREFILL_TRACE_LENGTHS,
+        prefill_passes,
+        slot_cached_prefill_passes,
+        slot_prefill_trace_shape,
     )
 
-    for valid in (
-        [[0, 100], [0, 0]],
-        [[0, 0], [100, 0]],
-        [[100, 0], [100, 0]],
-        [[100, 100], [0, 0]],
-    ):
-        valid = torch.tensor(valid)
-        assert a != signature(0, 128, valid, valid > 0)
+    assert SLOT_PREFILL_CHUNK_TOKENS == 1024
+    assert SLOT_PREFILL_TRACE_LENGTHS == (128, 256, 512, 1024, 1152, 2048)
 
-
-def test_padded_signature_preserves_continuation_lengths():
-    a = signature(
-        128,
-        128,
-        torch.tensor([[128]]),
-        torch.tensor([[True]]),
-    )
-    b = signature(
-        128,
-        128,
-        torch.tensor([[100]]),
-        torch.tensor([[True]]),
-    )
-    assert a != b
-
-
-def test_padded_prefill_trace_shapes():
-    from models.demos.qwen38_flash_next.tt.model import prefill_passes, slot_prefill_trace_shape
-
-    for actual, expected in (
+    cases = (
         (1, 128),
-        (100, 128),
         (127, 128),
+        (128, 128),
         (129, 256),
-        (180, 256),
         (255, 256),
+        (256, 256),
+        (257, 512),
+        (384, 512),
         (500, 512),
-        (1000, 1024),
+        (512, 512),
+        (513, 1024),
+        (768, 1024),
         (1024, 1024),
-        (257, None),
-        (384, None),
-        (768, None),
-        (896, None),
-        (1025, None),
-    ):
-        assert slot_prefill_trace_shape(prefill_passes(actual, 1024)) == expected
-
-
-def test_trace_replays_padded_completed_prompt():
-    mesh = object()
-    controller = SlotPrefillTrace(mesh)
-
-    captured = signature(
-        0,
-        128,
-        torch.tensor([[128]]),
-        torch.tensor([[True]]),
-    )
-    requested = signature(
-        0,
-        128,
-        torch.tensor([[127]]),
-        torch.tensor([[True]]),
+        (1025, 1152),
+        (1076, 1152),
+        (1152, 1152),
+        (1153, 2048),
+        (1536, 2048),
+        (2001, 2048),
+        (2048, 2048),
     )
 
-    with patch("models.demos.qwen38_flash_next.tt.slot_prefill_trace.ttnn") as mock:
-        mock.begin_trace_capture.return_value = 42
+    for actual, expected in cases:
+        passes = slot_cached_prefill_passes(actual, 4096)
+        assert passes == [(0, expected)]
+        assert slot_prefill_trace_shape(passes) == expected
 
-        controller.capture(captured, lambda: "output")
-        assert controller.replay(requested) == "output"
+    # Unsupported requests retain the existing eager path.
+    for actual in (0, 2049, 4095, 4096):
+        assert slot_cached_prefill_passes(actual, 4096) == []
 
-        mock.begin_trace_capture.assert_called_once()
-        mock.execute_trace.assert_called_once_with(mesh, 42, cq_id=0, blocking=True)
-        controller.release()
+    # The physical trace must fit within the configured sequence limit.
+    assert slot_cached_prefill_passes(1076, 1152) == []
+    assert slot_cached_prefill_passes(1076, 1280) == [(0, 1152)]
+    assert slot_cached_prefill_passes(2001, 2048) == []
+
+    # Eager execution remains independent of cached trace selection.
+    assert prefill_passes(1076, SLOT_PREFILL_CHUNK_TOKENS) == [(0, 1024), (1024, 128)]
+    assert prefill_passes(2048, SLOT_PREFILL_CHUNK_TOKENS) == [(0, 1024), (1024, 1024)]
+
+
+def test_cached_prefill_pass_planner_complete_coverage():
+    from models.demos.qwen38_flash_next.tt.model import SLOT_PREFILL_TRACE_LENGTHS, slot_cached_prefill_passes
+
+    for actual in range(1, 2049):
+        expected = min(n for n in SLOT_PREFILL_TRACE_LENGTHS if n >= actual)
+        assert slot_cached_prefill_passes(actual, 2176) == [(0, expected)]

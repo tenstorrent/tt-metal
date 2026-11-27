@@ -1402,11 +1402,11 @@ def test_prefill_cache_hit_with_live_decode_traces(mesh_device, monkeypatch):
 
     from models.demos.qwen38_flash_next.tt.qwen38_vllm import Qwen38FlashNextForCausalLM
 
-    model, hf_model, cfg = _model(mesh_device, prefill_chunk=2048, max_seq_len=2176)
+    model, hf_model, cfg = _model(mesh_device, prefill_chunk=1024, max_seq_len=2176)
     model.slot_prefill_cache_enabled = True
 
     rng = torch.Generator().manual_seed(6403)
-    lengths = (128, 256, 512, 1024, 2048)
+    lengths = (128, 256, 512, 1024, 1152, 2048)
     decode_ids = torch.randint(0, cfg.vocab_size, (8,), generator=rng).tolist()
 
     slot = 0
@@ -1475,7 +1475,12 @@ def test_prefill_cache_hit_with_live_decode_traces(mesh_device, monkeypatch):
             (1024, 1024),
             (2048, 2048),
             (2001, 2048),
-            (384, None),
+            (384, 512),
+            (768, 1024),
+            (1076, 1152),
+            (1152, 1152),
+            (1536, 2048),
+            (2049, None),
             (127, 128),
         )
 
@@ -1583,7 +1588,12 @@ def test_prefill_cache_hit_with_live_decode_traces(mesh_device, monkeypatch):
         model.release_slot_prefill_trace_cache()
 
         if wrapper._decode_trace is not None:
-            wrapper._decode_trace.release()
+            trace = wrapper._decode_trace
+            trace.release()
+            # release() permits recapture and retains the model registration.
+            # This test permanently discards the controller, so detach it.
+            if model.decode_trace is trace:
+                model.decode_trace = None
             wrapper._decode_trace = None
 
         if bool(model.slots.live[r, c]):

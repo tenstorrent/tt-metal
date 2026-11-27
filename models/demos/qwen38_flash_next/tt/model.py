@@ -91,10 +91,10 @@ PREFILL_CHUNK = 128
 # out of L1 in the GDN conv1d above ~3K tokens, and the MoE's per-call DRAM grows with the tokens.
 PREFILL_CHUNK_TOKENS = 2048
 # One user per chip: prompt tokens per user and prefill pass (a mesh row carries its 4 users' chunks side by side).
-SLOT_PREFILL_CHUNK_TOKENS = 2048
+SLOT_PREFILL_CHUNK_TOKENS = 1024
 # Supported physical lengths for startup slot-prefill trace capture.
 # Extend this tuple only when startup captures and validates additional shapes.
-SLOT_PREFILL_TRACE_LENGTHS = (128, 256, 512, 1024, 2048)
+SLOT_PREFILL_TRACE_LENGTHS = (128, 256, 512, 1024, 1152, 2048)
 
 
 def slot_prefill_trace_shape(passes):
@@ -108,6 +108,23 @@ def slot_prefill_trace_shape(passes):
     if start != 0 or n not in SLOT_PREFILL_TRACE_LENGTHS:
         return None
     return n
+
+
+def slot_cached_prefill_passes(total, max_seq_len):
+    """Select the smallest supported physical trace for a position-zero prefill.
+
+    Cached prefill is independent of the eager chunk size. Actual prompt
+    lengths remain in the runtime valid-token inputs. An empty plan means
+    that the request must use the existing eager prefill path.
+    """
+    if not 0 < total < max_seq_len:
+        return []
+
+    for n in SLOT_PREFILL_TRACE_LENGTHS:
+        if total <= n < max_seq_len:
+            return [(0, n)]
+
+    return []
 
 
 def prefill_passes(total, prefill_chunk):
@@ -1534,7 +1551,7 @@ class Qwen38FlashNextModel:
                 0,
             )
             total = int(lengths.max())
-            passes = prefill_passes(total, self.prefill_chunk)
+            passes = slot_cached_prefill_passes(total, self.args.max_seq_len)
 
             trace_length = slot_prefill_trace_shape(passes)
             if trace_length is None:
@@ -1579,8 +1596,10 @@ class Qwen38FlashNextModel:
         total = int(lengths.max())
         logits = {}
         every = {s: [] for s in prompts}
-        passes = prefill_passes(total, self.prefill_chunk)
+        passes = slot_cached_prefill_passes(total, self.args.max_seq_len)
         trace_length = slot_prefill_trace_shape(passes)
+        if trace_length is None:
+            return self._prefill_slots_eager(prompts, all_logits=all_logits)
         # Before anything of the prefill runs (restart_users included).
         keys = self.ensure_warm(self._prefill_programs(passes, lengths, new, all_logits))
         programs = self._program_count()
@@ -1898,6 +1917,20 @@ class Qwen38FlashNextModel:
                             # Eager warm-up has compiled the required kernels.
                             # Capture and replay must not introduce new programs.
                             if prepare_only:
+                                # Warm last-token extraction for cached shapes
+                                # beyond the ordinary eager prefill chunk size.
+                                if ends.any():
+                                    sel = torch.zeros(self.rows, 1, self.cols, self.cols * n)
+                                    for r, c in ends.nonzero().tolist():
+                                        sel[r, 0, c, c * n + int(valid[r, c]) - 1] = 1.0
+
+                                    last = self._pick_rows(entry.buffers.output, sel)
+                                    try:
+                                        self._logits(last)
+                                        ttnn.synchronize_device(self.mesh)
+                                    finally:
+                                        ttnn.deallocate(last)
+
                                 self._mark_warm(keys)
                                 return {}
 
@@ -2268,9 +2301,7 @@ class Qwen38FlashNextModel:
             # Capture the isolated-request topology at slot 0.
             # Other slot topologies fall back to eager prefill.
             capture_slot = 0
-            lengths_to_capture = [
-                n for n in SLOT_PREFILL_TRACE_LENGTHS if n <= self.prefill_chunk and n < self.args.max_seq_len
-            ]
+            lengths_to_capture = [n for n in SLOT_PREFILL_TRACE_LENGTHS if n < self.args.max_seq_len]
 
             self._slot_prefill_capture_allowed = True
             try:
@@ -2306,10 +2337,11 @@ class Qwen38FlashNextModel:
                     table.free(capture_slot)
 
             cache = getattr(self, "_slot_prefill_trace_cache", None)
-            if cache is None or len(cache.entries) != len(lengths_to_capture):
-                raise AssertionError("Startup prefill trace capture incomplete")
-            if not all(entry.ready for entry in cache.entries.values()):
-                raise AssertionError("Startup prefill trace entry is not ready")
+            if lengths_to_capture:
+                if cache is None or len(cache.entries) != len(lengths_to_capture):
+                    raise AssertionError("Startup prefill trace capture incomplete")
+                if not all(entry.ready for entry in cache.entries.values()):
+                    raise AssertionError("Startup prefill trace entry is not ready")
 
         out = {
             "prefill_calls": len(calls),
