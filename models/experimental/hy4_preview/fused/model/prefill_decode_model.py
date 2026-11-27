@@ -174,6 +174,10 @@ class PrefillDecodeModel:
         a multiple of 32: a pass may start at any multiple of it (the stack writes a chunk from any 32-row tile: its
         input is rotated over the chips, tt/hy4/kv_cache.py KvStripe.check_resume), so a conversation that goes on
         re-does at most that many tokens less one instead of up to 4,095. A pass is still at most 4,096 tokens.
+        512 (the SP chip's slab of the chunk) leaves every cache row equal in every bit to passes on the period
+        (tests/test_prefill_fine_grid.py, serve/tests/test_board_engine.py stage grid). A grid below 512 does not: a
+        row is then reduced on another chip of its SP row than on the period, the FP8 / BFP8 packs round other
+        steps, and the rows differ by a quantisation step from layer 0 on (the tokens were equal where it was run).
         prefill_overlap: None: the stack as it builds by default (its MoE layers with whole experts load a two-sub-device
         manager around dispatch: the captured pass is two more segments a layer, with host switches between them).
         False: built without (tt/prefill_bridge.py PrefillBridge(overlap_dispatch=False)): fewer segments, ONE when no

@@ -7,7 +7,7 @@ tile grid the stack's writer takes), against the same prompts brought in by pass
     HY4_MOCK=1 pytest <this file>
     HY4_TEST_TIMEOUT=2400 TT_METAL_OPERATION_TIMEOUT_SECONDS=30 pytest <this file> -x
 
-Env: as test_prefill_decode_model.py, and HY4_PDM_GRID (32).
+Env: as test_prefill_decode_model.py, and HY4_PDM_GRID (32; 512, the SP slab, is the grid that is equal in every bit).
 
 What runs (the pattern of test_prefill_decode_model.py steps 3 and 4):
   1. a 9,000-token prompt on rows 0 and 1 by passes on the period ([0, 4096) [4096, 8192) [8192, 9000)): the two
@@ -20,6 +20,8 @@ What runs (the pattern of test_prefill_decode_model.py steps 3 and 4):
      32: ONE pass of 2,806 tokens), on row 0 at 4,096 (two passes: 4,694 tokens), fresh on row 3 (three passes): one
      step of the three rows, first tokens and logits against the fresh row
   4. the pass times: full passes, the short passes, the second turn's one pass against its two
+Before step 1's decode pass the stack's cache rows of row 2 are read back and compared with row 0's, layer by layer
+(lines HY4_FG .. ROWS): which rows differ, by how much, in which pass and where in the 512-token slab.
 Lines start with HY4_FG.
 """
 
@@ -83,6 +85,37 @@ def against(logits, row, ref):
     return bool(torch.equal(logits[row], logits[ref])), float((a - b).abs().max()), float(pcc(b, a))
 
 
+def rows_report(model, ref, row, n, starts):
+    """The stack's cache rows of positions [0, n - 32) of user ``row`` against user ``ref``'s (the same prompt, other
+    passes), read back through the host: per layer the positions whose latent row differs (count, the largest
+    difference, where they lie: the first ones, by the pass they were written in, by their place in a 512-token SP
+    slab) and the same for the index keys of a full-indexer layer. Layer 0's rows depend on the token alone."""
+    host = model.bridge.read_host()
+    n = n // 32 * 32 - 32  # (whole tiles below the last one: the tail tile holds padding rows of the last pass)
+    bounds = list(starts) + [n]
+    out = []
+    for layer in range(model.layers):
+        for kind, get in (("latent", host.latent), ("index key", host.index_key if host.is_full(layer) else None)):
+            if get is None:
+                continue
+            a, b = get(ref, layer, n), get(row, layer, n)
+            d = (a - b).abs().amax(dim=-1)
+            bad = torch.nonzero(d > 0).flatten()
+            if bad.numel() == 0:
+                out.append(f"layer {layer} {kind}: all {n} rows equal in every value")
+                continue
+            by_pass = [int(((bad >= lo) & (bad < hi)).sum()) for lo, hi in zip(bounds, bounds[1:])]
+            slab = torch.bincount((bad % 512) // 32, minlength=16).tolist()
+            rel = float((d[bad] / a[bad].abs().amax(dim=-1).clamp_min(1e-9)).max())
+            out.append(
+                f"layer {layer} {kind}: {bad.numel()} of {n} rows differ (largest difference {float(d.max()):.4g}, "
+                f"relative to the row's largest value {rel:.3g}; row pcc min {float(pb.row_pcc(a[bad], b[bad]).min()):.6f}); "
+                f"first {bad[:8].tolist()}, last {bad[-4:].tolist()}; by pass {dict(zip(bounds, by_pass))}; by tile of the "
+                f"512-token slab {slab}"
+            )
+    return out
+
+
 @galaxy
 @pytest.mark.timeout(0)
 def test_prefill_fine_grid(mesh_device):
@@ -118,6 +151,9 @@ def test_prefill_fine_grid(mesh_device):
         off = [(0, g(1600)), (g(1600), g(3200)), (g(3200), g(3200) + 4096), (g(3200) + 4096, N)]
         assert all(s % GRID == 0 and 0 < e - s <= pb.CHUNK for s, e in off), (off, GRID)
         t["9000 off the period (row 2)"] = passes(model, 2, first, off)
+        if not is_mock():  # (before any step: the rows the passes left, row 2's against row 0's, layer by layer)
+            for line in rows_report(model, 0, 2, N, [s for s, _ in off]):
+                logger.info(f"HY4_FG {label} ROWS {line}")
         feed = {r: (first[-1], N - 1) for r in (0, 1, 2)}
         tok1, logits = step(model, feed)
         ref1 = None if logits is None else against(logits, 1, 0)
