@@ -30,6 +30,23 @@ def test_row_tiles_cover_the_flattened_rows(k, n, tiles):
     assert moe_ksum.row_tiles(k, n) == tiles
 
 
+@pytest.mark.parametrize(
+    "columns, wanted, cores, block",
+    [
+        (80, 1, 130, 1),
+        (80, 4, 130, 4),
+        (80, 8, 130, 8),
+        (80, 3, 130, 2),
+        (80, 7, 130, 5),
+        (80, 1, 64, 2),
+        (80, 0, 130, 1),
+    ],
+)
+def test_columns_per_core_splits_the_columns_evenly(columns, wanted, cores, block):
+    got = moe_ksum.columns_per_core(columns, wanted, cores)
+    assert got == block and columns % got == 0 and columns // got <= cores
+
+
 def _t(shape, layout, dtype=ttnn.bfloat16):
     return SimpleNamespace(shape=shape, layout=layout, dtype=dtype)
 

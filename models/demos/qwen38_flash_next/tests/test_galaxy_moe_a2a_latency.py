@@ -240,7 +240,7 @@ def _device_ops(call):
 
 @torch.no_grad()
 @parametrize_galaxy(trace_region_size=TRACE_REGION_BYTES)
-@pytest.mark.parametrize("path", ["eltwise", "glue", "fused"])
+@pytest.mark.parametrize("path", ["eltwise", "glue", "fused", "fused-c2", "fused-c4", "fused-c8"])
 @pytest.mark.parametrize("tokens_per_row", [1, SLOT_DECODE_TOKENS_PER_ROW, 32], ids=lambda n: f"{n}-per-row")
 def test_weighted_sum_latency(mesh_device, tokens_per_row, path):
     """The routed path's weighted sum over k alone: eltwise (tilize, weights to [k, 1, N, 1], mul, sum over k) vs
@@ -267,8 +267,10 @@ def test_weighted_sum_latency(mesh_device, tokens_per_row, path):
     expand, mask = (put(c, ttnn.TILE_LAYOUT) for c in weight_selector_constants(k, n))
     if path == "glue":
         call = lambda: weighted_sum_over_k(combined, weights, expand, mask, mem)
-    elif path == "fused":
-        call = lambda: moe_ksum.weighted_k_sum(combined, weights, mem)
+    elif path.startswith("fused"):
+        # fused: moe_ksum.COLS_PER_CORE; fused-c<n>: n output columns per core
+        cols = int(path.split("-c")[1]) if "-c" in path else None
+        call = lambda: moe_ksum.weighted_k_sum(combined, weights, mem, cols_per_core=cols)
     else:
         call = lambda: weighted_sum_eltwise(combined, weights, mem)
     ms = replay_ms(mesh_device, call)
@@ -462,15 +464,21 @@ def test_bfp4_decode_configs_latency(mesh_device, monkeypatch, target, configs):
 
 # The fused weighted sum over k (MoEConfig.fused_ksum) on the serving decode MoE (bfp4 experts, multicore router with
 # the fused router tail, fused shared expert, decode L1 / glue, tuned decode matmul configs), slot decode, traced, per
-# layer, with the fused k-sum off and on:
+# layer, with the fused k-sum off and on (fused-ksum-c<n>: n output columns per core, moe_ksum.COLS_PER_CORE):
 #
 #   pytest models/demos/qwen38_flash_next/tests/test_galaxy_moe_a2a_latency.py -k fused_ksum_moe_latency -s \
 #       | grep MOE_FUSED_KSUM_LATENCY
 @torch.no_grad()
 @parametrize_galaxy(trace_region_size=TRACE_REGION_BYTES)
-@pytest.mark.parametrize("fused_ksum", [False, True], ids=["glue", "fused-ksum"])
+@pytest.mark.parametrize(
+    "fused_ksum, cols_per_core",
+    [(False, None), (True, None), (True, 2), (True, 4), (True, 8)],
+    ids=["glue", "fused-ksum", "fused-ksum-c2", "fused-ksum-c4", "fused-ksum-c8"],
+)
 @pytest.mark.parametrize("target", ["routed", "moe"])
-def test_fused_ksum_moe_latency(mesh_device, target, fused_ksum):
+def test_fused_ksum_moe_latency(mesh_device, monkeypatch, target, fused_ksum, cols_per_core):
+    if cols_per_core is not None:
+        monkeypatch.setattr(moe_ksum, "COLS_PER_CORE", cols_per_core)
     rows = mesh_device.shape[0]
     cfg = ref.text_config()
     gate_up_dtype, down_dtype = EXPERT_WEIGHTS["bfp4"]
@@ -499,8 +507,9 @@ def test_fused_ksum_moe_latency(mesh_device, target, fused_ksum):
     else:
         call = lambda: moe.forward(x)
     ms = replay_ms(mesh_device, call)
+    variant = "glue" if not fused_ksum else f"fused-ksum cols_per_core={moe_ksum.COLS_PER_CORE}"
     print(
-        f"MOE_FUSED_KSUM_LATENCY target={target} variant={'fused-ksum' if fused_ksum else 'glue'} "
+        f"MOE_FUSED_KSUM_LATENCY target={target} variant={variant} "
         f"us_per_call={ms * 1e3:.1f} ms_per_48_layers={ms * 48:.2f}",
         flush=True,
     )

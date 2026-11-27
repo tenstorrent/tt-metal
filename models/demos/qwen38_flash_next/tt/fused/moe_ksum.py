@@ -7,9 +7,9 @@ the routing weights [1, 1, N, k] (TILE) -> [1, 1, N, H] TILE.
 
 tt/moe.py weighted_sum_over_k computes the same sum as four programs: a tilize of the flattened combine output
 [k * N, H] (padded to whole tiles), weights x expand, x mask (the selector S [N, k * N], S[t, j * N + t] = w[t, j]),
-and the matmul S @ F. Here one core per 32-column slice of H reads its slice of the k * N rows, the reader writes the
-selector tiles straight from the weights tile, and the compute kernel tilizes the slice and accumulates S_b @ F_b in
-DST (fp32, HiFi4), as the matmul does.
+and the matmul S @ F. Here each core owns COLS_PER_CORE consecutive 32-column slices of H and reads them with one
+contiguous read per row of the k * N rows; the reader writes the selector tiles straight from the weights tile, and
+the compute kernel tilizes the slices and accumulates S_b @ F_b per column in DST (fp32, HiFi4), as the matmul does.
 """
 
 import ttnn
@@ -18,11 +18,22 @@ from models.demos.qwen38_flash_next.tt.fused import program as fp
 NAME = "moe_ksum"
 KERNELS = {name: fp.kernel_source(NAME, f"{name}.cpp") for name in ("reader", "compute", "writer")}
 CB = {"cb_rm": 0, "cb_flat": 1, "cb_sel": 2, "cb_w": 3, "cb_out": 4}
+# Output columns (32-column slices of H) per core: wider contiguous row reads on fewer cores.
+COLS_PER_CORE = 1
 
 
 def row_tiles(top_k, tokens):
     """Tiles of 32 rows that hold the k * N rows of the flattened combine output."""
     return -(-(top_k * tokens) // fp.TILE)
+
+
+def columns_per_core(columns, wanted, cores):
+    """The columns each core takes: the largest divisor of columns not above wanted (every core the same whole
+    columns), raised to the smallest divisor that fits the cores if that is not enough."""
+    divisors = [c for c in range(1, columns + 1) if columns % c == 0]
+    fits = [c for c in divisors if columns // c <= cores]
+    below = [c for c in fits if c <= max(wanted, 1)]
+    return max(below) if below else min(fits)
 
 
 def supports(combined, weights):
@@ -43,8 +54,9 @@ def supports(combined, weights):
     )
 
 
-def weighted_k_sum(combined, weights, memory_config):
-    """[1, 1, N, H] TILE: the routing-weighted sum over k of the combine output (see the module docstring)."""
+def weighted_k_sum(combined, weights, memory_config, cols_per_core=None):
+    """[1, 1, N, H] TILE: the routing-weighted sum over k of the combine output (see the module docstring).
+    cols_per_core: output columns per core (COLS_PER_CORE when None; see columns_per_core)."""
     if not supports(combined, weights):
         raise ValueError(
             f"moe_ksum: unsupported operands {list(combined.shape)} {combined.dtype} {combined.layout}, "
@@ -57,9 +69,11 @@ def weighted_k_sum(combined, weights, memory_config):
     out = ttnn.allocate_tensor_on_device(
         ttnn.Shape([1, 1, n, hidden]), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, memory_config
     )
-    work = fp.split_work(hidden // fp.TILE, grid)
+    columns = hidden // fp.TILE
+    block = columns_per_core(columns, COLS_PER_CORE if cols_per_core is None else cols_per_core, grid.x * grid.y)
+    work = fp.split_work(columns, grid, cores=columns // block)
     cores = fp.core_ranges(work, grid)
-    named = {**CB, "tokens": n, "top_k": k, "row_tiles": tiles}
+    named = {**CB, "tokens": n, "top_k": k, "row_tiles": tiles, "block": block}
     reader = fp.reader_kernel(
         KERNELS["reader"],
         cores,
@@ -78,8 +92,8 @@ def weighted_k_sum(combined, weights, memory_config):
         KERNELS["compute"], cores, [(w.core, [w.count]) for w in work], named=named, fp32_dest=True
     )
     cbs = [
-        fp.cb_descriptor(CB["cb_rm"], ttnn.bfloat16, 2 * tiles, cores),
-        fp.cb_descriptor(CB["cb_flat"], ttnn.bfloat16, 2 * tiles, cores),
+        fp.cb_descriptor(CB["cb_rm"], ttnn.bfloat16, tiles * block, cores),  # one column block
+        fp.cb_descriptor(CB["cb_flat"], ttnn.bfloat16, tiles * block, cores),
         fp.cb_descriptor(CB["cb_sel"], ttnn.bfloat16, tiles, cores),
         fp.cb_descriptor(CB["cb_w"], ttnn.bfloat16, 1, cores),
         fp.cb_descriptor(CB["cb_out"], ttnn.bfloat16, 2, cores),

@@ -19,8 +19,8 @@ from models.demos.qwen38_flash_next.tests import hf_reference as ref
 from models.demos.qwen38_flash_next.tests.galaxy import assert_rows_match, parametrize_galaxy, pcc, per_device, to_rows
 from models.demos.qwen38_flash_next.tt.moe import (
     COMPUTE_HIFI2,
-    ROUTER_FUSED_TAIL,
     EXPERT_WEIGHTS,
+    ROUTER_FUSED_TAIL,
     MoEConfig,
     Qwen38MoE,
     down_program_config,
@@ -1155,8 +1155,9 @@ def test_prebuilt_expert_cache_matches_checkpoint(mesh_device, tmp_path):
 # The decode MoE's weighted sum over k as one program (tt/fused/moe_ksum.py, MoEConfig.fused_ksum).
 @torch.no_grad()
 @parametrize_galaxy()
+@pytest.mark.parametrize("cols_per_core", [1, 2, 4, 8], ids=lambda c: f"c{c}")
 @pytest.mark.parametrize("tokens", [1, 4, 32])
-def test_fused_ksum_matches_glue(mesh_device, tokens):
+def test_fused_ksum_matches_glue(mesh_device, tokens, cols_per_core):
     """moe_ksum.weighted_k_sum vs weighted_sum_over_k (the decode_glue path) on the same combine output [k, 1, N, H]
     (ROW_MAJOR, L1) and routing weights [1, 1, N, k] (TILE): the same selector matmul, so the same values within the
     fp32 accumulation order."""
@@ -1182,7 +1183,7 @@ def test_fused_ksum_matches_glue(mesh_device, tokens):
     weights_t = torch.rand(1, 1, tokens, k, generator=g).to(torch.bfloat16)
     combined, weights = put(combined_t, ttnn.ROW_MAJOR_LAYOUT), put(weights_t, ttnn.TILE_LAYOUT)
     expand, mask = (put(c, ttnn.TILE_LAYOUT) for c in weight_selector_constants(k, tokens))
-    fused = per_device(mesh_device, moe_ksum.weighted_k_sum(combined, weights, mem))
+    fused = per_device(mesh_device, moe_ksum.weighted_k_sum(combined, weights, mem, cols_per_core=cols_per_core))
     glue = per_device(mesh_device, weighted_sum_over_k(combined, weights, expand, mask, mem))
     reference = torch.einsum("tj,jth->th", weights_t[0, 0].float(), combined_t[:, 0].float())
     rows, cols = mesh_device.shape
@@ -1190,7 +1191,7 @@ def test_fused_ksum_matches_glue(mesh_device, tokens):
     worst_ref = min(pcc(fused[r, c], reference) for r in range(rows) for c in range(cols))
     max_diff = (fused - glue).abs().max().item()
     print(
-        f"TEN102_KSUM N={tokens}: vs glue worst PCC {worst_glue:.6f} max abs diff {max_diff:.3g} identical "
+        f"TEN102_KSUM N={tokens} cols_per_core={cols_per_core}: vs glue worst PCC {worst_glue:.6f} max abs diff {max_diff:.3g} identical "
         f"{torch.equal(fused, glue)}; vs torch worst PCC {worst_ref:.6f}"
     )
     assert worst_glue >= 0.9999, f"fused k-sum vs the glue path: PCC {worst_glue:.6f}"

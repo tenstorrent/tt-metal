@@ -8,14 +8,16 @@
 // matmul S @ F with the selector S [N, k * N], S[t, j * N + t] = w[t, j] (as tt/moe.py weighted_sum_over_k builds it
 // from the routing weights, the expand and the mask constants).
 //
-// Once per core: the routing weights tile [N, k] (TILE) into cb_w (scratch), then the row_tiles selector tiles
-// S_b = S[:, 32 b : 32 b + 32] into cb_sel. Per output column c (32 elements of H): row_tiles row-major blocks of 32
-// rows x 64 bytes into cb_rm, block b holding rows 32 b .. 32 b + 31 of F[:, 32 c : 32 c + 32] (rows past k * N are
-// zero), which the compute tilizes and multiplies by S_b.
+// Per block of `block` output columns c0 .. c0 + block - 1 (32 elements of H each): row_tiles row-major blocks of
+// 32 rows x block * 64 bytes into cb_rm, block b holding rows 32 b .. 32 b + 31 of F[:, 32 c0 : 32 (c0 + block)] (rows
+// past k * N are zero), one contiguous read per row and one barrier per column block, which the compute tilizes and
+// multiplies by S_b column by column. The routing weights tile [N, k] (TILE) comes into cb_w (scratch) with the first
+// block's reads; the row_tiles selector tiles S_b = S[:, 32 b : 32 b + 32] go into cb_sel once per core, built while
+// the compute tilizes the first block.
 //
-// Named compile-time args: cb_rm, cb_sel, cb_w, tokens (N), top_k (k), row_tiles.
+// Named compile-time args: cb_rm, cb_sel, cb_w, tokens (N), top_k (k), row_tiles, block (columns per block).
 // Compile-time args: TensorAccessorArgs of combined, weights, chained from 0.
-// Runtime args: 0 combined addr, 1 weights addr, 2 first column, 3 columns.
+// Runtime args: 0 combined addr, 1 weights addr, 2 first column, 3 columns (a multiple of block).
 
 #include <cstdint>
 
@@ -54,7 +56,9 @@ void kernel_main() {
     constexpr uint32_t tokens = get_named_compile_time_arg_val("tokens");
     constexpr uint32_t top_k = get_named_compile_time_arg_val("top_k");
     constexpr uint32_t row_tiles = get_named_compile_time_arg_val("row_tiles");
+    constexpr uint32_t block = get_named_compile_time_arg_val("block");
     constexpr uint32_t rows = tokens * top_k;
+    constexpr uint32_t block_row_bytes = block * ROW_BYTES;
     static_assert(rows <= row_tiles * 32, "row_tiles must cover k * N rows");
     constexpr auto combined_args = TensorAccessorArgs<0>();
     constexpr auto weights_args = TensorAccessorArgs<combined_args.next_compile_time_args_offset()>();
@@ -67,48 +71,52 @@ void kernel_main() {
     DataflowBuffer sel(cb_sel);
     DataflowBuffer rm(cb_rm);
 
-    // The routing weights tile, kept as scratch (never pushed).
+    // One column block's slice of F, all row_tiles tile rows at once: one contiguous block * 64-byte read per row
+    // (rows past k * N are zeroed), every read of the block in flight before a single barrier.
+    constexpr uint32_t chunk_pages = row_tiles * block;
+    auto issue_chunk = [&](uint32_t c0) {
+        rm.reserve_back(chunk_pages);
+        const uint32_t base = rm.get_write_ptr();
+        for (uint32_t r = 0; r < row_tiles * 32; ++r) {
+            if (r < rows) {
+                noc.async_read(
+                    combined,
+                    rm,
+                    block_row_bytes,
+                    {.page_id = r, .offset_bytes = c0 * ROW_BYTES},
+                    {.offset_bytes = r * block_row_bytes});
+            } else {
+                zero_words(base + r * block_row_bytes, block_row_bytes);
+            }
+        }
+    };
+
+    // The routing weights tile (scratch, never pushed) and the first column block share one barrier.
     w_tile.reserve_back(1);
     noc.async_read(weights, w_tile, tile_bytes, {.page_id = 0}, {.offset_bytes = 0});
+    issue_chunk(first_column);
     noc.async_read_barrier();
+    rm.push_back(chunk_pages);
     const CoreLocalMem<volatile uint16_t> w(w_tile.get_write_ptr());
 
-    // Selector tiles S_b: S[t, r] = w[t, j] for r = j * N + t.
+    // Selector tiles S_b: S[t, r] = w[t, j] for the flattened rows r = j * N + t of tile b only. Built while the
+    // compute tilizes the first block.
     for (uint32_t b = 0; b < row_tiles; ++b) {
         sel.reserve_back(1);
         zero_words(sel.get_write_ptr(), tile_bytes);
         const CoreLocalMem<volatile uint16_t> s(sel.get_write_ptr());
-        for (uint32_t j = 0; j < top_k; ++j) {
-            for (uint32_t t = 0; t < tokens; ++t) {
-                const uint32_t r = j * tokens + t;
-                if (r / 32 == b) {
-                    s[tile_word(t, r % 32)] = w[tile_word(t, j)];
-                }
-            }
+        const uint32_t last = (b + 1) * 32 < rows ? (b + 1) * 32 : rows;
+        for (uint32_t r = b * 32; r < last; ++r) {
+            const uint32_t j = r / tokens, t = r % tokens;
+            s[tile_word(t, r % 32)] = w[tile_word(t, j)];
         }
         sel.push_back(1);
     }
 
-    // Per column: the 32 x 32 row-major blocks of F's slice.
-    for (uint32_t c = first_column; c < first_column + columns; ++c) {
-        for (uint32_t b = 0; b < row_tiles; ++b) {
-            rm.reserve_back(1);
-            const uint32_t block = rm.get_write_ptr();
-            for (uint32_t rr = 0; rr < 32; ++rr) {
-                const uint32_t r = b * 32 + rr;
-                if (r < rows) {
-                    noc.async_read(
-                        combined,
-                        rm,
-                        ROW_BYTES,
-                        {.page_id = r, .offset_bytes = c * ROW_BYTES},
-                        {.offset_bytes = rr * ROW_BYTES});
-                } else {
-                    zero_words(block + rr * ROW_BYTES, ROW_BYTES);
-                }
-            }
-            noc.async_read_barrier();
-            rm.push_back(1);
-        }
+    // Any further column blocks of this core.
+    for (uint32_t c0 = first_column + block; c0 < first_column + columns; c0 += block) {
+        issue_chunk(c0);
+        noc.async_read_barrier();
+        rm.push_back(chunk_pages);
     }
 }
