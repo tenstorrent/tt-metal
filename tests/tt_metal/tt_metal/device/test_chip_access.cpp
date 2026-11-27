@@ -793,9 +793,13 @@ private:
 };
 
 // The whole list of reasons to keep chip access, asked of MetalContext::reason_to_keep_chip_access() with runtime
-// options built from the environment a user would set. No device and no board: every row runs in every test job, the
-// two profilers included.
+// options built from the environment a user would set, the way a MetalEnv builds them. No board: every row runs in
+// every test job, the two profilers included.
 TEST(ChipAccessDecision, CPU_EveryOptionThatNeedsTheChipIsAReasonToKeepChipAccess) {
+    // The debug features (dprint among them) are read from the environment with a Hal: a mock environment's.
+    MetalEnv mock_env(MetalEnvDescriptor{
+        .mock_cluster_desc_path = experimental::get_mock_cluster_desc_name(tt::ARCH::WORMHOLE_B0, 1)});
+    const Hal& hal = MetalEnvAccessor(mock_env).impl().get_hal();
     const std::vector<std::pair<const char*, const char*>> variables = {
         {"TT_METAL_WATCHER", "1"},
         {"TT_METAL_DEVICE_PROFILER", "1"},
@@ -809,7 +813,8 @@ TEST(ChipAccessDecision, CPU_EveryOptionThatNeedsTheChipIsAReasonToKeepChipAcces
             environment.push_back(std::make_unique<ScopedEnvironmentVariable>(
                 name, set != nullptr && std::string(set) == name ? std::optional<std::string>(value) : std::nullopt));
         }
-        const tt::llrt::RunTimeOptions rtoptions;
+        tt::llrt::RunTimeOptions rtoptions;
+        rtoptions.ParseAllFeatureEnv(hal);
         const char* reason = MetalContext::reason_to_keep_chip_access(
             /*mock_or_emulated=*/false, /*more_than_one_rank=*/false, rtoptions);
         return reason == nullptr ? "" : reason;
@@ -825,7 +830,8 @@ TEST(ChipAccessDecision, CPU_EveryOptionThatNeedsTheChipIsAReasonToKeepChipAcces
     for (const auto& [name, value] : variables) {
         environment.push_back(std::make_unique<ScopedEnvironmentVariable>(name, std::nullopt));
     }
-    const tt::llrt::RunTimeOptions rtoptions;
+    tt::llrt::RunTimeOptions rtoptions;
+    rtoptions.ParseAllFeatureEnv(hal);
     EXPECT_STREQ(MetalContext::reason_to_keep_chip_access(true, false, rtoptions), "mock or emulated cluster");
     EXPECT_STREQ(MetalContext::reason_to_keep_chip_access(false, true, rtoptions), "multi-host");
     EXPECT_EQ(MetalContext::reason_to_keep_chip_access(false, false, rtoptions), nullptr);
