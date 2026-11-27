@@ -23,7 +23,7 @@ profiles = {}  # (op, rows, box) -> folder
 for d in sorted(glob.glob(f"{R}/prof_{SNAP}/*_table")):
     op, rows = os.path.basename(d)[: -len("_table")].rsplit("_", 1)
     profiles[(op, rows, "blx04")] = d
-for d in sorted(glob.glob(f"{X}/exa-ops-t791-*/profile_*")):
+for d in sorted(glob.glob(f"{X}/exa-ops*-t791-*/profile_*")):
     op, rows = os.path.basename(d)[len("profile_") :].rsplit("_", 1)
     profiles[(op, rows, "exabox")] = d
 cols = []
@@ -44,7 +44,7 @@ print("| host wall per call | " + " | ".join(str(c[2].get("wall_ms", "-")) for c
 print("| base config | " + " | ".join(str(c[2].get("base", "-")) for c in cols) + " |")
 
 print("\n## Single-op arm timings (ms per call, best of the rounds; saved = table HiFi2 minus the arm, per step)\n")
-for path in sorted(glob.glob(f"{X}/exa-ops-t791-*/ops_*/ops_*.jsonl") + glob.glob(f"{R}/ops_{SNAP}/*/ops_*.jsonl")):
+for path in sorted(glob.glob(f"{X}/exa-ops*-t791-*/ops_*/ops_*.jsonl") + glob.glob(f"{R}/ops_{SNAP}/*/ops_*.jsonl")):
     recs = [json.loads(line) for line in open(path) if line.strip()]
     done = [r for r in recs if "ms" in r]
     errors = [r for r in recs if "error" in r]
