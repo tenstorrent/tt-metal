@@ -422,8 +422,9 @@ void Cluster::chip_io(const char* what) const {
     if (this->chip_io_enabled()) {
         return;
     }
-    // The first few get a backtrace in the log, so a missing gate in a caller can be found; the rest only count.
-    if (this->blocked_chip_io_.fetch_add(1, std::memory_order_acq_rel) < 40) {
+    // Blocked calls are expected where a test body reaches for the chip. The first one gets a backtrace in the log, so
+    // that a missing gate in a caller can be found; the rest only count.
+    if (this->blocked_chip_io_.fetch_add(1, std::memory_order_acq_rel) == 0) {
         TT_THROW("Chip access blocked at Cluster::{}: this cluster's chip I/O is switched off", what);
     }
     throw std::runtime_error(
@@ -1201,7 +1202,10 @@ void Cluster::read_sysmem(
     this->driver_->read_from_sysmem(vec, addr, channel & HOST_MEM_CHANNELS_MASK, size_in_bytes, src_device_id);
 }
 
-void Cluster::advance_device_execution(ChipId device_id) const { this->driver_->advance_device_execution(device_id); }
+void Cluster::advance_device_execution(ChipId device_id) const {
+    this->chip_io("advance_device_execution");
+    this->driver_->advance_device_execution(device_id);
+}
 
 std::unique_ptr<tt::umd::SysmemBuffer> Cluster::allocate_sysmem_buffer(
     ChipId device_id, size_t sysmem_buffer_size, bool map_to_noc) const {
@@ -1383,6 +1387,7 @@ void Cluster::disable_ethernet_cores_with_retrain() {
 }
 
 void Cluster::rediscover_ethernet_links() {
+    this->chip_io("rediscover_ethernet_links");
     this->driver_->refresh_cluster_description();
 
     // initialize_ethernet_cores_router_mode is insert-only; clear first so stale entries
@@ -1452,6 +1457,7 @@ void Cluster::configure_ethernet_cores_for_fabric_routers(
 
 void Cluster::configure_ethernet_cores_for_remote_transfers(
     ChipId mmio_chip_id, const std::set<tt_fabric::chan_id_t>& eth_chans) {
+    this->chip_io("configure_ethernet_cores_for_remote_transfers");
     if (this->arch_ != tt::ARCH::WORMHOLE_B0 || this->target_type_ != tt::TargetDevice::Silicon || eth_chans.empty()) {
         return;
     }
@@ -1791,6 +1797,11 @@ umd::ClusterDescriptor* Cluster::get_cluster_desc() const {
 }
 
 const std::unique_ptr<tt::umd::Cluster>& Cluster::get_driver() const {
+    this->chip_io("get_driver");
+    return this->get_driver_unchecked();
+}
+
+const std::unique_ptr<tt::umd::Cluster>& Cluster::get_driver_unchecked() const {
     TT_FATAL(driver_ != nullptr, "UMD driver is not initialized.");
     return driver_;
 }
@@ -1820,7 +1831,7 @@ void Cluster::register_sim_fabric_endpoint_direction(
         return;
     }
 #if defined(TT_UMD_BUILD_SIMULATION)
-    this->get_driver()->register_sim_fabric_endpoint_direction(
+    this->get_driver_unchecked()->register_sim_fabric_endpoint_direction(
         chip_id, static_cast<uint32_t>(eth_chan_id), static_cast<uint32_t>(direction));
 #endif
 }

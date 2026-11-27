@@ -252,11 +252,16 @@ void SystemMemoryManager::init_dispatch_core_interfaces(uint8_t num_hw_cqs, uint
             env_.get_cluster()
                 .get_soc_desc(prefetcher_core.chip)
                 .get_coord_at(this->prefetcher_cores[cq_id], tt::CoordSystem::TRANSLATED);
-        this->prefetch_q_windows.emplace_back(env_.get_cluster().get_driver()->create_io_window(
-            prefetcher_core.chip,
-            prefetcher_translated,
-            /*addr=*/0,
-            {.size = prefetch_q_base + mem_map.prefetch_q_entries() * mem_map.prefetch_q_entry_size_bytes()}));
+        // A device without chip access gets no window into its dispatch cores: nothing is ever written to them.
+        const bool chip_io = env_.get_cluster().chip_io_enabled();
+        this->prefetch_q_windows.emplace_back(
+            chip_io
+                ? env_.get_cluster().get_driver()->create_io_window(
+                      prefetcher_core.chip,
+                      prefetcher_translated,
+                      /*addr=*/0,
+                      {.size = prefetch_q_base + mem_map.prefetch_q_entries() * mem_map.prefetch_q_entry_size_bytes()})
+                : nullptr);
 
         tt_cxy_pair completion_queue_writer_core =
             ctx_.get_dispatch_core_manager().completion_queue_writer_core(this->device_id, channel, cq_id);
@@ -271,11 +276,13 @@ void SystemMemoryManager::init_dispatch_core_interfaces(uint8_t num_hw_cqs, uint
                 .get_coord_at(
                     tt_xy_pair(completion_queue_writer_virtual.x, completion_queue_writer_virtual.y),
                     tt::CoordSystem::TRANSLATED);
-        this->completion_q_windows.emplace_back(env_.get_cluster().get_driver()->create_io_window(
-            completion_queue_writer_core.chip,
-            completion_queue_writer_translated,
-            /*addr=*/0,
-            {.size = completion_q_rd_ptr + sizeof(uint32_t)}));
+        this->completion_q_windows.emplace_back(
+            chip_io ? env_.get_cluster().get_driver()->create_io_window(
+                          completion_queue_writer_core.chip,
+                          completion_queue_writer_translated,
+                          /*addr=*/0,
+                          {.size = completion_q_rd_ptr + sizeof(uint32_t)})
+                    : nullptr);
         this->completion_byte_addrs[cq_id] = completion_q_rd_ptr;
 
         const uint32_t base = is_dram_backed() ? this->get_dram_region_base_addr() : 0;

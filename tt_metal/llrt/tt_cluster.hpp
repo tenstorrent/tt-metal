@@ -46,7 +46,8 @@ class FabricNodeId;
 }  // namespace tt_fabric
 namespace tt_metal {
 class Hal;
-}
+class MetalContext;
+}  // namespace tt_metal
 }  // namespace tt
 
 using tt_target_dram = std::tuple<int, int, int>;
@@ -92,7 +93,12 @@ public:
 
     umd::ClusterDescriptor* get_cluster_desc() const;
 
+    // The driver, for chip I/O made around this class (I/O windows, direct device handles). Throws and counts while
+    // chip I/O is switched off, as this class's own I/O methods do.
     const std::unique_ptr<tt::umd::Cluster>& get_driver() const;
+    // The driver, whatever the switch says: for what is not a context's chip I/O - descriptor and topology reads, and
+    // the physical discovery a control plane runs when it is built.
+    const std::unique_ptr<tt::umd::Cluster>& get_driver_unchecked() const;
 
     // WH B0 unconditionally, BH with ETH FW >= 1.9.0.
     bool supports_ethernet_link_retraining() const;
@@ -379,11 +385,14 @@ public:
     /// talked to and has to be stopped: not on a Mock or Emulated target, and not while chip I/O is switched off.
     bool launches_firmware() const { return !this->is_mock_or_emulated() && this->chip_io_enabled(); }
 
-    // Chip I/O switch. While it is off, every method of this class that reads or writes a chip (cores, DRAM,
-    // registers, resets, barriers, the clock, the ARC heartbeat, host system memory shared with the chip) throws
-    // before it reaches the driver, and the attempt is counted. Discovery and the descriptors read when the cluster
-    // was created stay available. Set by MetalContext::initialize; on from construction.
-    void set_chip_io_enabled(bool enabled) { this->chip_io_enabled_.store(enabled, std::memory_order_release); }
+    // Chip I/O switch. On from construction; MetalContext switches it off for a context opened without chip access
+    // (impl/context/chip_access.hpp) and on again when that context is torn down, and nothing else can. While it is
+    // off, the methods of this class that read or write a chip (cores, DRAM, registers, resets, barriers, the clock,
+    // the ARC heartbeat, host system memory shared with the chip, device execution, ethernet link discovery and
+    // remote-transfer setup) and get_driver() throw before they reach the driver, and the attempt is counted.
+    // Not checked: descriptor and coordinate lookups, get_driver_unchecked(), get_ethernet_firmware_version (read
+    // when the cluster was created), allocate_sysmem_buffer / map_sysmem_buffer / host_dma_address (host memory, set
+    // up through the kernel driver), and apply_tdp_limit_override (runs only in the constructor).
     bool chip_io_enabled() const { return this->chip_io_enabled_.load(std::memory_order_acquire); }
     size_t blocked_chip_io() const { return this->blocked_chip_io_.load(std::memory_order_acquire); }
 
@@ -434,6 +443,11 @@ public:
     }
 
 private:
+    // The switch is MetalContext's alone (and a test's, through ChipIoSwitchForTest).
+    friend class tt::tt_metal::MetalContext;
+    friend struct ChipIoSwitchForTest;
+    void set_chip_io_enabled(bool enabled) { this->chip_io_enabled_.store(enabled, std::memory_order_release); }
+
     // The one check in front of chip I/O: throws and counts while the switch is off.
     void chip_io(const char* what) const;
 

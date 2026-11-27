@@ -84,7 +84,7 @@ void FabricFlatAddressRoutingTableGenerator::generate_routing_table() {
                 MAX_HORIZON_DEVS_PER_MESH);
 
             auto& entry = this->routing_table_[0][src_phys][dst_chip];
-            auto* dst_device = this->cluster_.get_driver()->get_tt_device(dst_phys);
+            auto* dst_device = this->cluster_.get_driver_unchecked()->get_tt_device(dst_phys);
             if (!dst_device || dst_device->get_access_points().empty()) {
                 continue;
             }
