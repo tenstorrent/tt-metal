@@ -1,6 +1,29 @@
 # t769 notes (10Eros-Max non-attention matmuls; batch member #774 below)
 
-## State 2026-11-27 15:45 PST (#858, run 3220): the final hand-off is written without a model run
+## State 2026-11-27 15:50 PST (#858, run 3224): ltx-rt merged in for the checks, off arm of the repeat done, read this first
+
+- `ttp checks` failed on tip 346bc0068283 (run 3220's detached run) before any check ran: the new push check
+  `tt-project/harness/checks/h3-host-tests.sh` (#843) needs
+  `models/tt_dit/tests/models/minimax_h3/test_lowres_steps_minimax_h3.py`, which is only on ltx-rt after this
+  branch's fork point (10ec0ea5585). Fix: merge of origin/ltx-rt 98bac7b10f3e, commit f08aae48c712. One conflict, in
+  `pipeline_minimax_h3.py`: #774's `_step_cache` and ltx-rt's `_set_sol_attention` / `_denoise_lowres` were added at
+  the same place; both kept as they are. Checked: the merged file against ltx-rt shows only our changes, against the
+  old tip only ltx-rt's. The merge commit skips the `black` hook, which wanted to reflow two files the merge only
+  carries. #769's four files are the same before and after the merge, so the code head stays 9946d9659952.
+- On f08aae48c712: 40 CPU tests pass (the two #769 files, 23, and #774's step cache file, 17) and `ttp checks` passed
+  (4 checks, run 3224).
+- Repeat pair, off arm: blx04 job 877, exit 0, six clips (`/home/smarton/fasth3/data/t769/out_rep6off_f158/`).
+  fl2v seeds 0-2: 1167, 1168, 1170 ms/step; e2e 11.77, 12.08, 11.19 s; without the VAE decode stage 10.13, 10.15,
+  10.12 s; VAE 1.63, 1.94, 1.06 s. The host `blend` rows of its log run from 0.11 to 1.93 s: the VAE stage moves by
+  about 0.9 s inside one arm, so "not slower" is judged per step and on e2e without that stage.
+- Defaults arm (`d6r`): at 15:46 PST still to be submitted; the chain (pid 3332151, log
+  `tt-project/state/runs/3214/chain858g.log`) retries every 30 s while another FastH3 job (#863's) holds our one
+  place on blx04. Nothing is lost and nothing is resubmitted by hand.
+- The wait ends the task without a model run: once `tt-project/state/runs/3214/chain858g.rc` is there,
+  `tt-project/t858/final858.py` reads the pair (rule in the next section) and writes the `done` hand-off from run
+  3224's waiting hand-off, or exits 3 and wakes a worker.
+
+## State 2026-11-27 15:35 PST (#858, run 3220): the final hand-off is written without a model run
 
 - Round 1 (below) stands: both lengths ran with the defaults, the look passes, the steps are faster at both lengths;
   the 6 s e2e was 0.43 s higher only in the VAE decode's host clip assembly (not this change's; #864 lands its fix).
@@ -12,7 +35,7 @@
 - Not a pass (exit 3: a job failed, clips missing, or the defaults slower): a worker wakes, quotes the job log's last
   20 lines and first error line, and hands back with the numbers and the pick between sweeping the pins at 9728 and
   6592 rows and keeping fl2v on today's settings. Do not widen the work.
-- `ttp checks` ran on this tip (notes only above the code head 9946d9659952).
+- `ttp checks` on that tip (346bc0068283) failed on a scope error of a new push check: see the section above.
 
 ## State 2026-11-27 15:27 PST (#858, run 3214): fl2v round 1 read, 6 s repeat pair running, read this first
 
