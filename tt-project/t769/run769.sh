@@ -2,11 +2,12 @@
 # t769 blx04 broker job: one config per job, ends itself before 600 s (T769_BUDGET 570), resumes from its out folder.
 #   run769.sh <snap> sweep <rows>                                              op sweep (test_t769_sweep.py)
 #                                                                              -> $R/sweep_<snap>/sweep_<rows>.jsonl
-#   run769.sh <snap> arm <name> <frames> <quality|speed> <agmm> <ffup> <qkv>   e2e clips (test_t769_drive.py)
+#   run769.sh <snap> arm <name> <frames> <quality|speed> <agmm> <ffup> <qkv> [edges]   e2e clips (test_t769_drive.py)
 #                                                                              -> $R/out_<name>_f<frames>/, complete_<set>
-#   run769.sh <snap> diag <name> <frames> <agmm> <ffup> <qkv>                  cross-chip matmul time per op, one clip
+#   run769.sh <snap> diag <name> <frames> <agmm> <ffup> <qkv> [edges]          cross-chip matmul time per op, one clip
 #                                                                              -> $R/out_<name>_f<frames>_diag/diag.json
 # <snap>: a models/tt_dit snapshot from snap769.sh. <agmm>: accurate|balanced. <ffup>, <qkv>: hifi2|lofi.
+# [edges]: "first,last" blocks kept at HiFi2 (MINIMAX_H3_MM_HIFI2_EDGE_BLOCKS), e.g. 2,3; absent: none.
 # quality: ex1,ex2 x seeds 0-4 x t2v,fl2v with the mp4 saved; speed: ex1 x seeds 0-2 x t2v,fl2v, no mp4.
 # 10Eros-Max as sulphur serves it on 4x8: bucketed (MINIMAX_H3_DYNAMIC_LENGTH=0), untraced, dense bucket ladder.
 set -o pipefail
@@ -29,12 +30,14 @@ export TT_METAL_CACHE=$R/jit
 unset CI LTX_TRACED H3_SOL_ATTN H3_SOL_TAU MINIMAX_H3_SDPA_MM_FIDELITY MINIMAX_H3_RECAPTURE_KEEPS_AUDIO MINIMAX_H3_DIT_FSDP \
   MINIMAX_H3_TOPOLOGY MINIMAX_H3_ADALN_PRECOMPUTE MINIMAX_H3_ADALN_PRECOMPUTE_ROWS MINIMAX_H3_AGMM_MODE \
   MINIMAX_H3_FF_UP_MM_FIDELITY MINIMAX_H3_QKV_MM_FIDELITY MINIMAX_H3_AGMM_PIN_5376_5376 MINIMAX_H3_AGMM_PIN_5376_7168 \
-  MINIMAX_H3_AGMM_PIN_7168_1344 H3_STEPS
+  MINIMAX_H3_AGMM_PIN_7168_1344 MINIMAX_H3_MM_HIFI2_EDGE_BLOCKS H3_STEPS
 T=$S/models/tt_dit/tests/models/minimax_h3
-settings() {  # <agmm> <ffup> <qkv>: always all three, so a later default change does not move an arm
+settings() {  # <agmm> <ffup> <qkv> [edges]: always all three, so a later default change does not move an arm
   case "$1/$2/$3" in accurate/hifi2/hifi2|accurate/lofi/hifi2|accurate/hifi2/lofi|accurate/lofi/lofi|balanced/hifi2/hifi2|balanced/lofi/hifi2|balanced/hifi2/lofi|balanced/lofi/lofi) ;;
     *) echo "[t769] bad settings $*"; exit 3;; esac
   export MINIMAX_H3_AGMM_MODE=$1 MINIMAX_H3_FF_UP_MM_FIDELITY=$2 MINIMAX_H3_QKV_MM_FIDELITY=$3
+  if [ -n "${4:-}" ]; then [[ $4 =~ ^[0-9]+,[0-9]+$ ]] || { echo "[t769] bad edges $4"; exit 3; }
+    export MINIMAX_H3_MM_HIFI2_EDGE_BLOCKS=$4; fi
   export MINIMAX_H3_MODEL_PATH=/home/smarton/models/minimax-h3
   export H3_TRANSFORMER_FILE=/home/smarton/models/10eros-max/10Eros_Max_h3_8stepTURBO_beta7_fix1.safetensors
   export H3_TRANSFORMER_LAYOUT=comfy_pruned MINIMAX_H3_DYNAMIC_LENGTH=0
@@ -45,12 +48,12 @@ settings() {  # <agmm> <ffup> <qkv>: always all three, so a later default change
 case $MODE in
   sweep) ROWS=${1:?rows}; OUT=$R/sweep_$SNAP; SRC=test_t769_sweep.py; KEXPR=test_t769_sweep; DONE=sweep_$ROWS.complete
     export T769_ROWS=$ROWS;;
-  arm) NAME=${1:?name}; FRAMES=${2:?frames}; SET=${3:?quality|speed}; settings "${@:4:3}"
+  arm) NAME=${1:?name}; FRAMES=${2:?frames}; SET=${3:?quality|speed}; settings "${@:4:4}"
     OUT=$R/out_${NAME}_f$FRAMES; SRC=test_t769_drive.py; KEXPR=test_t769_arm; DONE=complete_$SET
     case $SET in quality) export T769_CASE_NAMES=ex1,ex2 T769_SEEDS=0,1,2,3,4 T769_SAVE=1;;
       speed) export T769_CASE_NAMES=ex1 T769_SEEDS=0,1,2 T769_SAVE=0;; *) echo "[t769] bad set $SET"; exit 3;; esac
     export T769_FRAMES=$FRAMES T769_MODES=t2v,fl2v T769_DIAG=0 T769_CASES=$R/cases;;
-  diag) NAME=${1:?name}; FRAMES=${2:?frames}; settings "${@:3:3}"
+  diag) NAME=${1:?name}; FRAMES=${2:?frames}; settings "${@:3:4}"
     OUT=$R/out_${NAME}_f${FRAMES}_diag; SRC=test_t769_drive.py; KEXPR=test_t769_arm; DONE=complete
     export T769_FRAMES=$FRAMES T769_MODES=t2v T769_CASE_NAMES=ex1 T769_SEEDS=0 T769_SAVE=0 T769_DIAG=1 T769_CASES=$R/cases;;
   *) echo "[t769] bad mode $MODE"; exit 3;;
@@ -59,6 +62,7 @@ mkdir -p $OUT/home $R/tmp $TT_METAL_CACHE; cd $OUT || exit 3
 # an out folder belongs to one snapshot and one group of settings
 ID="$SNAP $MODE $* agmm=${MINIMAX_H3_AGMM_MODE:-} ffup=${MINIMAX_H3_FF_UP_MM_FIDELITY:-} qkv=${MINIMAX_H3_QKV_MM_FIDELITY:-}"
 [ "$MODE" != arm ] || ID="$SNAP arm $NAME $FRAMES agmm=$MINIMAX_H3_AGMM_MODE ffup=$MINIMAX_H3_FF_UP_MM_FIDELITY qkv=$MINIMAX_H3_QKV_MM_FIDELITY"
+ID="$ID${MINIMAX_H3_MM_HIFI2_EDGE_BLOCKS:+ edges=$MINIMAX_H3_MM_HIFI2_EDGE_BLOCKS}"
 if [ -e ARM ]; then [ "$(cat ARM)" = "$ID" ] || { echo "[t769] $OUT holds '$(cat ARM)', this job is '$ID'"; exit 3; }; else echo "$ID" > ARM; fi
 [ ! -e $DONE ] || { echo "[t769] $OUT/$DONE exists: nothing to do"; echo "T769_EXIT=0"; exit 0; }
 export HOME=$OUT/home T769_OUT=$OUT T769_END=$((END - 45))
