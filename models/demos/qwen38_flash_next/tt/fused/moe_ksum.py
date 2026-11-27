@@ -5,11 +5,13 @@
 out[t, :] = sum_j weights[t, j] * combined[j, 0, t, :] for the combine output combined [k, 1, N, H] (ROW_MAJOR) and
 the routing weights [1, 1, N, k] (TILE) -> [1, 1, N, H] TILE.
 
-tt/moe.py weighted_sum_over_k computes the same sum as four programs: a tilize of the flattened combine output
-[k * N, H] (padded to whole tiles), weights x expand, x mask (the selector S [N, k * N], S[t, j * N + t] = w[t, j]),
-and the matmul S @ F. Here each core owns COLS_PER_CORE consecutive 32-column slices of H and reads them with one
-contiguous read per row of the k * N rows; the reader writes the selector tiles straight from the weights tile, and
-the compute kernel tilizes the slices and accumulates S_b @ F_b per column in DST (fp32, HiFi4), as the matmul does.
+tt/moe.py weighted_sum_over_k computes the same sum as four programs (a tilize of the flattened combine output,
+weights x expand, x mask, and the selector matmul). Here the slots are laid out one tile row each: F [k * 32, H] with
+row j * 32 + t = combined[j, 0, t] for t < N and zero below, and S [N, k * 32] with S[t, j * 32 + t] = w[t, j]
+(diagonal tiles). A token's k terms are one per K tile at its own row for any N, so a row rounds the same at every N
+(plain decode and the verify step). Each core owns COLS_PER_CORE consecutive 32-column slices of H and reads them
+with one contiguous read per (slot, token) row; the reader writes the selector tiles straight from the weights tile,
+and the compute kernel tilizes the slices and accumulates S_j @ F_j per column in DST (fp32, HiFi4).
 """
 
 import ttnn
@@ -23,8 +25,8 @@ COLS_PER_CORE = 1
 
 
 def row_tiles(top_k, tokens):
-    """Tiles of 32 rows that hold the k * N rows of the flattened combine output."""
-    return -(-(top_k * tokens) // fp.TILE)
+    """Tile rows of F: one per slot, whatever the token count (N <= 32)."""
+    return top_k
 
 
 def columns_per_core(columns, wanted, cores):
@@ -102,14 +104,14 @@ def weighted_k_sum(combined, weights, memory_config, cols_per_core=None):
 
 
 def selector_reference(weights):
-    """The selector tiles the reader writes, on the host: weights [N, k] -> S [N, row_tiles * 32] with
-    S[t, j * N + t] = weights[t, j] (zero elsewhere). S @ F, F the combine output flattened to [k * N, H] and padded
-    with zero rows, is the weighted sum over k."""
+    """The selector tiles the reader writes, on the host: weights [N, k] -> S [N, k * 32] with S[t, j * 32 + t] =
+    weights[t, j] (zero elsewhere). S @ F, F the combine output with slot j at rows j * 32 .. j * 32 + N - 1 and zero
+    rows below, is the weighted sum over k."""
     import torch
 
     n, k = weights.shape
-    s = torch.zeros(n, row_tiles(k, n) * fp.TILE, dtype=weights.dtype)
+    s = torch.zeros(n, k * fp.TILE, dtype=weights.dtype)
     for j in range(k):
         for t in range(n):
-            s[t, j * n + t] = weights[t, j]
+            s[t, j * fp.TILE + t] = weights[t, j]
     return s

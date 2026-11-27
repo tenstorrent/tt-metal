@@ -1199,6 +1199,43 @@ def test_fused_ksum_matches_glue(mesh_device, tokens, cols_per_core):
 
 
 @torch.no_grad()
+@parametrize_galaxy()
+@pytest.mark.parametrize("cols_per_core", [1, 8], ids=lambda c: f"c{c}")
+def test_fused_ksum_rows_bitwise_across_token_counts(mesh_device, cols_per_core):
+    """A token's row of the fused k-sum is bitwise the same whatever the row's token count N (plain decode's 4, the
+    verify step's 8 .. 16, 32): its k terms sit one per K tile at its own row for every N. The first 4 tokens get the
+    same combine rows and routing weights at every N; their output rows must be identical."""
+    from models.demos.qwen38_flash_next.tt.fused import moe_ksum
+
+    cfg = ref.text_config()
+    k, hidden = cfg.num_experts_per_tok, cfg.hidden_size
+    mem = ttnn.L1_MEMORY_CONFIG
+    g = torch.Generator().manual_seed(11)
+    common = 4
+    slots = torch.randn(k, 1, 32, hidden, generator=g).to(torch.bfloat16)
+    w = torch.rand(1, 1, 32, k, generator=g).to(torch.bfloat16)
+
+    def put(t, layout):
+        return ttnn.from_torch(
+            t,
+            device=mesh_device,
+            dtype=ttnn.bfloat16,
+            layout=layout,
+            memory_config=mem,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+        )
+
+    rows = {}
+    for n in (4, 8, 12, 16, 32):
+        combined, weights = put(slots[:, :, :n].contiguous(), ttnn.ROW_MAJOR_LAYOUT), put(w[:, :, :n], ttnn.TILE_LAYOUT)
+        out = per_device(mesh_device, moe_ksum.weighted_k_sum(combined, weights, mem, cols_per_core=cols_per_core))
+        rows[n] = out[..., :common, :]
+    for n, r in rows.items():
+        assert torch.equal(r, rows[4]), f"rows of the first {common} tokens differ between N=4 and N={n}"
+    print(f"TEN102_KSUM bitwise rows across N = {sorted(rows)} (cols_per_core={cols_per_core}): identical")
+
+
+@torch.no_grad()
 @parametrize_galaxy(trace_region_size=MOE_TRACE_REGION_BYTES)
 def test_fused_ksum_moe_in_trace(mesh_device):
     """The serving decode MoE with the fused k-sum vs without (4 tokens per row), and captured in a trace: replay ==

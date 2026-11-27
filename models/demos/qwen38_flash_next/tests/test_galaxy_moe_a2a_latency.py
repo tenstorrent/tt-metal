@@ -241,7 +241,7 @@ def _device_ops(call):
 @torch.no_grad()
 @parametrize_galaxy(trace_region_size=TRACE_REGION_BYTES)
 @pytest.mark.parametrize("path", ["eltwise", "glue", "fused", "fused-c2", "fused-c4", "fused-c8"])
-@pytest.mark.parametrize("tokens_per_row", [1, SLOT_DECODE_TOKENS_PER_ROW, 32], ids=lambda n: f"{n}-per-row")
+@pytest.mark.parametrize("tokens_per_row", [1, SLOT_DECODE_TOKENS_PER_ROW, 8, 12, 16, 32], ids=lambda n: f"{n}-per-row")
 def test_weighted_sum_latency(mesh_device, tokens_per_row, path):
     """The routed path's weighted sum over k alone: eltwise (tilize, weights to [k, 1, N, 1], mul, sum over k) vs
     decode_glue's (flat tilize, weights x expand, x mask, selector matmul) vs fused (tt/fused/moe_ksum.py, one

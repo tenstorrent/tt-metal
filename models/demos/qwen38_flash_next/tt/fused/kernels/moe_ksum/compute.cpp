@@ -6,7 +6,7 @@
 // tile row), then per column c of the block out = sum_b S_b @ F_(b, c) with the selector tiles of the reader (cb_sel,
 // kept for every column), accumulated in DST (fp32 with fp32_dest_acc_en), packed to cb_out.
 //
-// Named compile-time args: cb_rm, cb_flat, cb_sel, cb_out, row_tiles, block.
+// Named compile-time args: cb_rm, cb_flat, cb_sel, cb_out, row_tiles (= k, one tile row per slot), block.
 // Runtime args: 0 columns (a multiple of block).
 
 #include <cstdint>

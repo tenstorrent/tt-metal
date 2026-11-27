@@ -20,14 +20,19 @@ def test_the_selector_matmul_is_the_weighted_sum_over_k(n):
     combined = torch.randn(k, 1, n, hidden, generator=g)
     weights = torch.rand(n, k, generator=g)
     flat = torch.zeros(moe_ksum.row_tiles(k, n) * 32, hidden)
-    flat[: k * n] = combined.reshape(k * n, hidden)  # row j * N + t is page j * N + t of the combine output
+    for j in range(k):  # slot j in tile row j: row j * 32 + t is page j * N + t of the combine output
+        flat[j * 32 : j * 32 + n] = combined[j, 0]
     expected = torch.einsum("tj,jth->th", weights, combined[:, 0])
     torch.testing.assert_close(moe_ksum.selector_reference(weights) @ flat, expected)
 
 
-@pytest.mark.parametrize("k, n, tiles", [(10, 1, 1), (10, 3, 1), (10, 4, 2), (10, 32, 10), (8, 4, 1)])
-def test_row_tiles_cover_the_flattened_rows(k, n, tiles):
-    assert moe_ksum.row_tiles(k, n) == tiles
+@pytest.mark.parametrize("k, n", [(10, 1), (10, 4), (10, 16), (10, 32), (8, 4)])
+def test_one_tile_row_per_slot_for_any_token_count(k, n):
+    assert moe_ksum.row_tiles(k, n) == k
+    # a token's k terms sit one per K tile, at its own row: the same positions whatever N is
+    s = moe_ksum.selector_reference(torch.ones(n, k))
+    for t in range(n):
+        assert s[t].nonzero().flatten().tolist() == [j * 32 + t for j in range(k)]
 
 
 @pytest.mark.parametrize(
