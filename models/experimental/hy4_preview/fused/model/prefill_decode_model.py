@@ -142,6 +142,7 @@ class PrefillDecodeModel:
         work_mb=None,
         draft_steps=None,
         shard_tables=False,
+        zero_pool=True,
     ):
         """pool_frames: None: every row's conversation in place in the stack's caches (8 rows of max_positions).
         A number or "auto": the workbench + pool form (the module docstring): the stack's caches are one slot of
@@ -163,6 +164,10 @@ class PrefillDecodeModel:
         shard_tables: the decode model's embedding table (and, with drafts, the draft form's token table) sharded by
         token id (DecodeModel(shard_tables=True)); the default decode range is then TABLE_SHARD_MB smaller a table,
         which pool_frames="auto" turns into pool frames (or the caller into fewer shared layers).
+        zero_pool: the pool's two tensors are zeroed by the chips when they are allocated, so that every frame holds
+        finite rows before a row can be bound to it (a decode pass reads rows above a conversation's top and masks
+        them: a frame of raw DRAM gives wrong tokens from its first position on). False only in the test of that
+        fault (serve/tests/test_board_engine.py stage "fresh").
         max_positions: positions a row holds (frames of 8,192); the stack's caches are allocated for 8 rows of it
         (1,805 B a position a chip over the 78 + 21 layer slots). reserve_gb: the DRAM range of the decode side, per
         chip (default by depth; "use": what the decode side uses plus RESERVE_HEADROOM_MB). stores: only on the mock, where no stack is built: two tensors of the stack's
@@ -193,6 +198,7 @@ class PrefillDecodeModel:
             if reserve_gb is None:  # (the shared layers' two streams are not allocated inside the range)
                 reserve -= len(self.shared_layers) * SHARED_MB << 20
         self.shard_tables = bool(shard_tables)
+        self.zero_pool, self.zero_pool_s = bool(zero_pool), None
         if self.shard_tables and reserve_gb is None:
             reserve -= (1 + (self.draft_steps is not None)) * TABLE_SHARD_MB << 20
         if self.draft_steps is not None and (reserve_gb is None or reserve_gb == "use"):
@@ -437,9 +443,17 @@ class PrefillDecodeModel:
         ]
         self.pool_frames = pool_frames
         ttnn.synchronize_device(mesh)
+        if self.zero_pool:  # (every frame finite before a row can be bound to it; before the stack's capture: the
+            t0 = time.perf_counter()  # fill is a program of its own and allocates nothing)
+            for t, _ in self.pool:
+                kv_device.zero_fill(t)
+            ttnn.synchronize_device(mesh)
+            self.zero_pool_s = time.perf_counter() - t0
         logger.info(
             f"HY4_PDM pool allocated: {pool_frames} frames (latent {latent.bytes_per_chip() >> 20} MB, keys "
-            f"{keys.bytes_per_chip() >> 20} MB a chip); DRAM a chip {pb.dram(mesh)}"
+            f"{keys.bytes_per_chip() >> 20} MB a chip"
+            + (f"; zeroed by the chips in {self.zero_pool_s:.1f} s" if self.zero_pool else "; NOT zeroed: raw DRAM")
+            + f"); DRAM a chip {pb.dram(mesh)}"
         )
         return self.pool[0][0], self.pool[1][0]
 
