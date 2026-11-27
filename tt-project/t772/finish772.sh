@@ -23,7 +23,7 @@ fi
 $P/python_env/bin/python3 $T/finish772.py final "$OUT" || { echo "[finish772] finish772.py failed"; exit 1; }
 [ "${FINISH772_DRY:-0}" = 1 ] && { echo "[finish772] dry run: no commit"; exit 0; }
 ch=()
-for f in RESULTS.md c6.log c6.state c6.results c6.plan spec-c6-lx10d2.txt; do
+for f in RESULTS.md c6.results; do  # not c6.log or c6.state: a relaunched chain rewrites them
   [ -e $T/$f ] || continue
   if ! git -C $P ls-files --error-unmatch tt-project/t772/$f > /dev/null 2>&1 || ! git -C $P diff --quiet -- tt-project/t772/$f; then ch+=(tt-project/t772/$f); fi
 done
