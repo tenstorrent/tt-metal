@@ -145,7 +145,8 @@ class ServeConfig:
     policy_k: int = 12  # ratio / fill_rows: decode passes between two prefill passes while rows are active
     max_wait_s: float = 2.0  # decode_first: a request waits at most this long for its prefill to start
     prefill_cap: int = 8  # at most this many prefill passes in a row while anything can decode (0: no cap)
-    queue: str = "fifo"  # order of the prefill queue: fifo | srpt (fewest remaining passes first)
+    queue: str = "fifo"  # order of the prefill queue: fifo | srpt (fewest remaining passes first) | sjf (the least
+    #                      work left to the last token: passes and answer; policy.pick_prefill)
     row_quantum: int = 0  # passes between two rounds of row hand-overs (0: a row is kept to the end)
     first_burst: int = 0  # > 0: a request gets this many tokens as soon as it is prefilled, then rows go to the
     #                       OLDEST requests until they end (no round robin); hand-overs every row_quantum passes

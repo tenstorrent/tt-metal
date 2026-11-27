@@ -235,6 +235,19 @@ class Server:
         self.scheduler.set_block_max(value)
         return web.json_response({"block_max_asked": value, "engine_max_block": getattr(self.scheduler.engine, "max_block", 1)})
 
+    async def model_switch(self, request):
+        """POST /admin/model?sync_before_read=0|1: a switch of the decode model on the device, from its next pass on
+        (an engine on the device only)."""
+        dm = getattr(getattr(self.engine, "model", None), "dm", None)
+        if dm is None:
+            return web.json_response({"error": "no model on a device behind this server"}, status=400)
+        out = {}
+        for name in ("sync_before_read",):
+            if name in request.query:
+                setattr(dm, name, request.query[name] not in ("0", "false", ""))
+            out[name] = getattr(dm, name, None)
+        return web.json_response(out)
+
     async def metrics(self, request):
         s = self.stats()
         lines = []
@@ -268,6 +281,7 @@ class Server:
         app.router.add_post("/admin/block_max", self.block_max)
         app.router.add_post("/admin/clear_store", self.clear_store)
         app.router.add_post("/admin/policy", self.policy)
+        app.router.add_post("/admin/model", self.model_switch)
         app.router.add_get("/metrics", self.metrics)
 
         async def on_start(app):

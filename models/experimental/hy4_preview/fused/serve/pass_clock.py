@@ -20,8 +20,10 @@ The names (a pass's calls in order):
   draft step pages   the draft steps' pages (step["sin"].write)
   live rows          the MLP halves' row mask (dm._set_live_rows: a write when the set changed)
   replay call        ttnn.execute_trace (non-blocking: the call itself)
-  ids read           the blocking read of the pass's ids on the root: it returns BEHIND the pass, so it holds the
-                     device's whole pass less what the host did since the replay call
+  synchronize        ttnn.synchronize_device inside a decode call: with DecodeModel.sync_before_read the wait for
+                     the pass (the interpreter lock released); also the one inside a table write
+  ids read           the blocking read of the pass's ids on the root: without sync_before_read it returns BEHIND
+                     the pass, so it holds the device's whole pass less what the host did since the replay call
   drafts read        the fill's drafts (dm.read_drafts), device at rest
   draft steps read   the steps' drafts (dm.read_draft_steps), device at rest
   pass               the engine's whole decode call (BoardEngine.decode_blocks / decode_pass)
@@ -81,6 +83,7 @@ class PassClock:
             (EF, "write_ids", "id words written", "id words written (outside a pass)"),
             (dm, "_set_live_rows", "live rows", None),
             (ttnn, "execute_trace", "replay call", "replay call (outside a pass)"),
+            (ttnn, "synchronize_device", "synchronize", "synchronize (outside a pass)"),
             (getattr(dm, "feed", None), "read", "ids read", None),
             (dm, "read_drafts", "drafts read", None),
             (dm, "read_draft_steps", "draft steps read", None),

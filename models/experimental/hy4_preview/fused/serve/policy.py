@@ -191,13 +191,20 @@ def make(name: str, k: int = 12, max_wait_s: float = 2.0, cap: int = 0) -> Polic
     return Capped(inner, cap)
 
 
+JOB_PASS_TOKENS = 37  # a prefill pass in output tokens of a request's time (0.96 s over 26 ms a token)
+
+
 def pick_prefill(queue, order: str):
     """The request of the prefill queue that gets the next pass. ``queue``: objects with ``passes_left`` and
-    ``admit_seq``; ``fifo``: the oldest; ``srpt``: the fewest passes left (the oldest among equals)."""
+    ``admit_seq`` (``sjf``: and ``max_new``); ``fifo``: the oldest; ``srpt``: the fewest passes left (the oldest
+    among equals); ``sjf``: the least work left to its last token, prefill passes and answer together (the client's
+    E2E figure is tokens over the whole latency: a short answer gains most from an early first token)."""
     if order == "fifo":
         return min(queue, key=lambda q: q.admit_seq)
     if order == "srpt":
         return min(queue, key=lambda q: (q.passes_left, q.admit_seq))
+    if order == "sjf":  # the shortest JOB first: its passes left and its answer (a pass is worth JOB_PASS_TOKENS)
+        return min(queue, key=lambda q: (q.passes_left * JOB_PASS_TOKENS + q.max_new, q.admit_seq))
     raise ValueError(f"unknown queue order {order!r}")
 
 

@@ -309,13 +309,15 @@ class CheckedBlocks(CheckedEngine):
             frames = self.tables["frames"][slot]
             assert frames and all(self.tables["frames_by_row"][r] == frames for r in dealt)
             assert (b.position + len(b.rows)) <= len(frames) * FRAME, "a row above the conversation's frames"
-            if b.position in self.next_at:  # the conversation goes on where the pass before left it
-                assert self.next_at.pop(b.position) == b.token
+            # (by the conversation's slot AND position: two conversations of a test may pass the same position, and
+            # an entry left when blocks were switched off must not meet the other conversation later)
+            if (slot, b.position) in self.next_at:  # the conversation goes on where the pass before left it
+                assert self.next_at.pop((slot, b.position)) == b.token
             else:
                 assert len(b.rows) == 1, "a conversation's first block has no draft"
         out = super().decode_blocks(blocks)
         for b, res in zip(blocks, out):
-            self.next_at[b.position + len(res.tokens)] = res.tokens[-1]
+            self.next_at[(by_first[b.rows[0]][0], b.position + len(res.tokens))] = res.tokens[-1]
         self.blocks_seen.append([(b, res) for b, res in zip(blocks, out)])
         self.ops.append(("blocks", len(rows)))
         return out
@@ -749,5 +751,27 @@ def test_guard_policy():
     late = client.send(new(9000), 5, ignore_eos=True)
     assert client.wait(short_, late) == ["length"] * 2
     assert any(d and d[0][0] == 40 for d, _ in seen)
+    sched.stop()
+    assert sched.fatal is None
+
+
+def test_sjf_queue_takes_the_shortest_job():
+    """queue "sjf": the request with the least work left to its last token gets the next prefill pass (its passes
+    and its answer together); "srpt" looks at the passes alone, "fifo" at the arrival."""
+    from types import SimpleNamespace as NS
+
+    from models.experimental.hy4_preview.fused.serve import policy as pol
+
+    q = [NS(passes_left=1, max_new=4000, admit_seq=1), NS(passes_left=2, max_new=20, admit_seq=2), NS(passes_left=1, max_new=40, admit_seq=3)]
+    assert pol.pick_prefill(q, "fifo") is q[0] and pol.pick_prefill(q, "srpt") is q[0] and pol.pick_prefill(q, "sjf") is q[2]
+    assert pol.pick_prefill(q[:2], "sjf") is q[1]  # two passes and 20 tokens are less work than one pass and 4,000
+    cfg, eng, sched, client = make(start=False, kv_tokens=64 * FRAME, policy="prefill_first", queue="sjf")
+    rng = np.random.default_rng(31)
+    new = lambda n: rng.integers(0, 120000, n).astype(np.int32)
+    long_ = client.send(new(4000), 900, ignore_eos=True)
+    short_ = client.send(new(4000), 8, ignore_eos=True)
+    sched.start()
+    assert client.wait(long_, short_) == ["length"] * 2
+    assert short_.t_pf_start < long_.t_pf_start
     sched.stop()
     assert sched.fatal is None

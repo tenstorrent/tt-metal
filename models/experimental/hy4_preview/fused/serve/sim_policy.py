@@ -141,6 +141,7 @@ class PolicySim(base.Sim):
         active = min(self.cfg.rows, want)
         for q in self.pfq:
             q.passes_left = -(-q.pf_left // self.cfg.chunk)
+            q.max_new = q.req.osl
         return pol.View(
             next_prefill_passes=pol.pick_prefill(self.pfq, self.cfg.queue).passes_left if self.pfq else 0,
             prefill_waiting=len(self.pfq),
@@ -164,6 +165,7 @@ class PolicySim(base.Sim):
         cfg = self.cfg
         for q in self.pfq:
             q.passes_left = -(-q.pf_left // cfg.chunk)
+            q.max_new = q.req.osl
         run = pol.pick_prefill(self.pfq, cfg.queue)
         extra = 0.0
         if self.bench is not run:

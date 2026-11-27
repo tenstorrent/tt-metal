@@ -58,7 +58,11 @@ class BoardEngine:
 
         kwargs.setdefault("pool_frames", "auto")
         clock = kwargs.pop("pass_clock", None)
-        return cls(PrefillDecodeModel.open(**kwargs), clock=clock)
+        sync = kwargs.pop("sync_before_read", None)  # (DecodeModel.sync_before_read: the wait releases the lock)
+        engine = cls(PrefillDecodeModel.open(**kwargs), clock=clock)
+        if sync is not None:
+            engine.model.dm.sync_before_read = bool(sync)
+        return engine
 
     def close(self) -> None:
         self.model.close()
