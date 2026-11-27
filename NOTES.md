@@ -1,5 +1,43 @@
 # t769 notes (10Eros-Max non-attention matmuls; batch member #774 below)
 
+## State 2026-11-27 10:45 PST (#858, run 3190): fix of review #852, fl2v chain running, read this first
+
+Task #858 fixes review #852's two findings on this branch. It does not push: #859 re-reviews first.
+
+Finding 1 (cuts, CPU only): done.
+- `45abe222602b`: the sixth field of `MINIMAX_H3_AGMM_PIN_<K>_<N>` is gone (`_pin_override` equals b6a4576a6e21's),
+  the `ep = ...` rewrap is reverted, `test_pin_override_reaches_bucketed_pins`, `test_default_mode` and
+  `test_caller_mode_beats_flag` are deleted, `test_ff_up_and_qkv_flags` lost its mode parametrize.
+  `test_balanced_lists_only_the_layers_it_changes` is deleted whole: without its two Wormhole asserts only an assert
+  that `test_bucketed_attention_pins` already makes was left.
+- `9946d9659952`: that test's docstring rewrapped to 120 columns (ponytail note). Code head: `9946d9659952`.
+- The two test files: 23 passed on `9946d9659952` (run 3190 `out/clip-1.log`). `ttp checks` on `45abe222602b`: rc 0
+  (the 7 `test_ltx_dit_trace_reload.py` failures are on the base too); rerun on `9946d9659952` started 10:35 PST.
+- Ponytail lane (opus, fresh context): no block findings.
+
+Finding 2 (fl2v on blx04 with the defaults): chain running.
+- Driver: `tt-project/t769/run769.sh` set `fl2v` (root commit dd8202ab26b): fl2v, ex1, seed 0, one warm clip
+  then one saved clip, bucketed path. Snapshot `b858` = `45abe222602b` (model code equals the code head's).
+- Plan `tt-project/t858/f858.plan`: d10/o10 = defaults/off switches at 243 frames, d6/o6 at 158 frames.
+- Chain: `tt-project/t858/chain858.sh` with `tt-project/t858/blx04-submit.sh` (t769's without the no-device refusal,
+  as t813 and t856; root commit 83d7bc4ee5f), launched 10:26 PST as `ttp detach chain858` from run 3190.
+  State, log, results: `tt-project/t858/f858.{state,log,results,done}`. First job: blx04 broker job 856 (d10).
+- Outputs: `/home/smarton/fasth3/data/t769/out_fl2v{def,off}_f{243,158}/` (`fl2v_ex1_s0.mp4`,
+  `gen_fl2v_ex1_s0.json`, `arm.json`, `run.log`, `complete_fl2v`).
+
+Next (the wake after the chain ends):
+1. `cat tt-project/t858/f858.results tt-project/t858/f858.done` (job ids, exits; 0 in .done = all four lines ok).
+   A failed job: quote its log's last 20 lines and first error line (`/var/log/tt-device-broker/*_<id>.log`).
+2. Numbers: `python tt-project/t769/sum769.py fl2voff fl2vdef` (ms/step and e2e per clip, gap of defaults).
+3. Look: `tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python -I
+   tt-project/t858/look858.py` writes `/home/smarton/fasth3/data/t769/fl2v858/strip_f<n>.png` and `ends_f<n>.png`
+   (given first and last images beside the clips' frames). Read the PNGs: first and last frames follow the given
+   images, no seams or artifacts, defaults not worse than off.
+4. Pass: write the numbers and clip paths here and in the hand-off, add 'fl2v checked on blx04 job <id>' to the
+   landing spec (run 3171's result.json `followups[0].spec`, with the two #858 commits under stage 1, picked last,
+   and 23 tests instead of 36). Fail: quote the log, do not widen the work; hand back with the pick between sweeping
+   the pins at 9728 and 6592 rows and keeping fl2v on today's settings.
+
 ## State 2026-11-27 09:50 PST (run 3171): finished, read this first
 
 Both stages are kept; the hand-off is `tt-project/state/runs/3171/result.json` (status done). Nothing is landed.
