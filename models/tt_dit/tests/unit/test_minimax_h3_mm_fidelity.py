@@ -19,7 +19,6 @@ from models.tt_dit.models.transformers.minimax_h3.agmm_config import AgmmMode
 SDPA_FLAG = "MINIMAX_H3_SDPA_MM_FIDELITY"
 FF_UP_FLAG = "MINIMAX_H3_FF_UP_MM_FIDELITY"
 QKV_FLAG = "MINIMAX_H3_QKV_MM_FIDELITY"
-EDGE_FLAG = "MINIMAX_H3_MM_HIFI2_EDGE_BLOCKS"
 AGMM_MODE_FLAG = "MINIMAX_H3_AGMM_MODE"
 
 LOFI, HIFI2 = ttnn.MathFidelity.LoFi, ttnn.MathFidelity.HiFi2
@@ -115,14 +114,18 @@ def test_bucketed_attention_pins(monkeypatch):
 
 
 @pytest.mark.parametrize("mode", [AgmmMode.ACCURATE, AgmmMode.BALANCED])
-@pytest.mark.parametrize(("value", "expected"), [(None, HIFI2), ("lofi", LOFI)])
-def test_ff_up_and_qkv_flags(monkeypatch, value, expected, mode):
-    """Each flag moves only its own matmul's fidelity, on the table (ACCURATE) and on a pin (BALANCED); unset
-    keeps HiFi2. The block reads both: an attention without a caller's fidelity (the token refiner's) keeps HiFi2."""
+@pytest.mark.parametrize(
+    ("adaln_curve", "value", "expected"),
+    [(False, None, HIFI2), (False, "lofi", LOFI), (True, None, LOFI), (True, "hifi2", HIFI2)],
+)
+def test_ff_up_and_qkv_flags(monkeypatch, adaln_curve, value, expected, mode):
+    """On Blackhole a pruned (10Eros) checkpoint defaults the FF up and to_qkv matmuls to LoFi and a full one to
+    HiFi2. The flags beat the default and move only these two matmuls, on the table (ACCURATE) and on a pin
+    (BALANCED). The block reads both: an attention without a caller's fidelity (the token refiner's) keeps HiFi2."""
     for flag in (FF_UP_FLAG, QKV_FLAG):
         monkeypatch.delenv(flag, raising=False) if value is None else monkeypatch.setenv(flag, value)
     monkeypatch.setenv(AGMM_MODE_FLAG, mode.value)
-    block, attn, ff = _block(monkeypatch, grid=BLACKHOLE, sizes=DIT, ffn_dim=DIT_FFN_DIM)
+    block, attn, ff = _block(monkeypatch, adaln_curve=adaln_curve, grid=BLACKHOLE, sizes=DIT, ffn_dim=DIT_FFN_DIM)
     assert ff["ff1_compute_kernel_config"].math_fidelity == attn["qkv_matmul_fidelity"] == expected
     assert ff["ff2_compute_kernel_config"].math_fidelity == block.mm_compute_kernel_config.math_fidelity == HIFI2
     assert _attention(monkeypatch, grid=BLACKHOLE, sizes=DIT).qkv_compute_kernel_config.math_fidelity == HIFI2
@@ -138,18 +141,9 @@ def test_ff_up_and_qkv_flags(monkeypatch, value, expected, mode):
     assert attention.mm_compute_kernel_config.math_fidelity == HIFI2
 
 
-def test_hifi2_edge_blocks(monkeypatch, expect_error):
-    """MINIMAX_H3_MM_HIFI2_EDGE_BLOCKS names the blocks at each end of the stack that keep HiFi2, and such a block
-    ignores both LoFi flags."""
-    monkeypatch.delenv(EDGE_FLAG, raising=False)
-    assert tb.hifi2_edge_blocks(50) == set()
-    monkeypatch.setenv(EDGE_FLAG, "2,3")
-    assert tb.hifi2_edge_blocks(50) == {0, 1, 47, 48, 49}
-    monkeypatch.setenv(EDGE_FLAG, "2")
-    with expect_error(ValueError, EDGE_FLAG):
-        tb.hifi2_edge_blocks(50)
+def test_ff_up_and_qkv_default_off_blackhole(monkeypatch):
+    """Off Blackhole a pruned checkpoint keeps both at HiFi2: LoFi was checked on Blackhole only."""
     for flag in (FF_UP_FLAG, QKV_FLAG):
-        monkeypatch.setenv(flag, "lofi")
-    for keep_hifi2, expected in ((True, HIFI2), (False, LOFI)):
-        _, attn, ff = _block(monkeypatch, keep_hifi2=keep_hifi2)
-        assert ff["ff1_compute_kernel_config"].math_fidelity == attn["qkv_matmul_fidelity"] == expected
+        monkeypatch.delenv(flag, raising=False)
+    _, attn, ff = _block(monkeypatch, adaln_curve=True)
+    assert ff["ff1_compute_kernel_config"].math_fidelity == attn["qkv_matmul_fidelity"] == HIFI2

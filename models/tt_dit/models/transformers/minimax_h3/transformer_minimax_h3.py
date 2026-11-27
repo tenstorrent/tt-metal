@@ -26,7 +26,6 @@ from .transformer_block_minimax_h3 import (
     MODALITY_NUM,
     NUM_MODULATION_PARAMS,
     MiniMaxH3TransformerBlock,
-    hifi2_edge_blocks,
     onehot_identity,
 )
 
@@ -347,7 +346,6 @@ class MiniMaxH3Transformer3DModel(Module):
         )
 
         # 4. The block stack.
-        hifi2_blocks = hifi2_edge_blocks(num_layers)
         self.transformer_blocks = ModuleList(
             [
                 MiniMaxH3TransformerBlock(
@@ -369,9 +367,8 @@ class MiniMaxH3Transformer3DModel(Module):
                     dynamic_length=dynamic_length,
                     norm_row_capacity=norm_row_capacity,
                     agmm_mode=agmm_mode,
-                    keep_hifi2=index in hifi2_blocks,
                 )
-                for index in range(num_layers)
+                for _ in range(num_layers)
             ]
         )
 

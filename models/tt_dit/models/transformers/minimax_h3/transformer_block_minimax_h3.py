@@ -17,6 +17,7 @@ from ....layers.module import Module
 from ....layers.normalization import DistributedRMSNorm
 from ....parallel.config import DiTParallelConfig
 from ....parallel.manager import CCLManager
+from ....utils.device_constants import BLACKHOLE_COMPUTE_GRID, compute_grid_key
 from ....utils.matmul import get_matmul_core_grid
 from ....utils.substate import rename_substate
 from ....utils.tensor import bf16_tensor, math_fidelity_from_env
@@ -38,20 +39,6 @@ NUM_MODULATION_PARAMS = 6
     _SCALE_MLP,
     _GATE_MLP,
 ) = range(NUM_MODULATION_PARAMS)
-
-
-def hifi2_edge_blocks(num_layers: int) -> set[int]:
-    """The blocks that keep their FF up and to_qkv matmuls at HiFi2 whatever the fidelity flags say:
-    MINIMAX_H3_MM_HIFI2_EDGE_BLOCKS="first,last" counts them at each end of the stack (unset: none). The ends of
-    the stack are where low matmul precision shows most, so "2,3" runs LoFi in blocks 2..num_layers-4 only."""
-    value = os.environ.get("MINIMAX_H3_MM_HIFI2_EDGE_BLOCKS", "")
-    if not value:
-        return set()
-    counts = value.split(",")
-    if len(counts) != 2 or not all(count.strip().isdigit() for count in counts):
-        raise ValueError(f'MINIMAX_H3_MM_HIFI2_EDGE_BLOCKS must be "first,last" block counts (got {value!r})')
-    first, last = (int(count) for count in counts)
-    return {index for index in range(num_layers) if index < first or index >= num_layers - last}
 
 
 def onehot_identity(rows: int, mesh_device: ttnn.MeshDevice) -> ttnn.Tensor:
@@ -100,18 +87,20 @@ class MiniMaxH3TransformerBlock(Module):
         dynamic_length: bool = False,
         norm_row_capacity: int | None = None,
         agmm_mode: AgmmMode | str | None = None,
-        keep_hifi2: bool = False,
     ) -> None:
         """`dynamic_length` freezes the ff1 / ff2 blockings and the one-hot gathers' blocking at construction, so
         no per-block program depends on the length; `norm_row_capacity` (per-device rows) sizes the fused norms, and
         `agmm_mode` picks the all-gather matmul pins (`resolve_agmm_mode`, with a pruned checkpoint's default
-        under `adaln_curve`). `keep_hifi2` holds the FF up and to_qkv matmuls at HiFi2 whatever their fidelity
-        flags say (`hifi2_edge_blocks`)."""
+        under `adaln_curve`)."""
         super().__init__()
 
         grid = mesh_device.compute_with_storage_grid_size()
         agmm_mode = resolve_agmm_mode(agmm_mode, full_grid=grid, pruned=adaln_curve)
-        hifi2 = ttnn.MathFidelity.HiFi2
+        # A pruned (10Eros) checkpoint on Blackhole runs the FF up and to_qkv matmuls at LoFi unless their flags say
+        # otherwise: theirs is the only output checked at LoFi on these two (task #769: about 99 ms less per step at
+        # 243 frames on 4x8). Every other checkpoint keeps HiFi2.
+        lofi_default = adaln_curve and compute_grid_key(grid) == BLACKHOLE_COMPUTE_GRID
+        ff_up_qkv_fidelity = ttnn.MathFidelity.LoFi if lofi_default else ttnn.MathFidelity.HiFi2
 
         self.use_persistent_ccl_buffers = use_persistent_ccl_buffers
         self.dynamic_length = dynamic_length
@@ -165,8 +154,8 @@ class MiniMaxH3TransformerBlock(Module):
             dynamic_length=dynamic_length,
             norm_row_capacity=norm_row_capacity,
             agmm_mode=agmm_mode,
-            # MINIMAX_H3_QKV_MM_FIDELITY lowers the to_qkv matmul's fidelity alone, in the DiT blocks only.
-            qkv_matmul_fidelity=hifi2 if keep_hifi2 else math_fidelity_from_env("MINIMAX_H3_QKV_MM_FIDELITY", hifi2),
+            # MINIMAX_H3_QKV_MM_FIDELITY sets the to_qkv matmul's fidelity alone, in the DiT blocks only.
+            qkv_matmul_fidelity=math_fidelity_from_env("MINIMAX_H3_QKV_MM_FIDELITY", ff_up_qkv_fidelity),
             # Pruned (10Eros) checkpoints run the ring QK^T / softmax @ V matmuls at LoFi unless
             # MINIMAX_H3_SDPA_MM_FIDELITY says otherwise: theirs is the only output checked at LoFi (slightly
             # softer fine detail for ~16% less denoise time per step). The other checkpoints keep HiFi2.
@@ -188,10 +177,10 @@ class MiniMaxH3TransformerBlock(Module):
             fp32_dest_acc_en=True,
             packer_l1_acc=True,
         )
-        # The FF up matmul's own config, so MINIMAX_H3_FF_UP_MM_FIDELITY can lower its fidelity alone.
+        # The FF up matmul's own config, so MINIMAX_H3_FF_UP_MM_FIDELITY can set its fidelity alone.
         self.ff1_compute_kernel_config = ttnn.init_device_compute_kernel_config(
             mesh_device.arch(),
-            math_fidelity=hifi2 if keep_hifi2 else math_fidelity_from_env("MINIMAX_H3_FF_UP_MM_FIDELITY", hifi2),
+            math_fidelity=math_fidelity_from_env("MINIMAX_H3_FF_UP_MM_FIDELITY", ff_up_qkv_fidelity),
             math_approx_mode=True,
             fp32_dest_acc_en=True,
             packer_l1_acc=True,
