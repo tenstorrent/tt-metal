@@ -763,3 +763,40 @@ LoFi custom_mm stays. Pseudo combine (8 ports, block cfg), us, off / on: 16 expe
 1029.8, M 480 1449.3 / 1386.7 (-4.3%); 64 experts M 320 3862.0 / 3854.5, M 480 5414.4 / 5244.3 (-3.1%); row-major y
 to DRAM M 320 1126.6 / 1120.1. Tests: checks non-perf 62/62, test_flat_routed_expert + _xh 25/25, every model's
 accuracy with FLAT_BLOCK_CFG=1 FLAT_YRM=1 31/31.
+
+## x reads in isolation, and under DRAM hogs (zz_noc_bench/x_read_bench.py, MEASUREMENT ONLY)
+
+One program on one p150b: the x relays' DRAM read pattern copied from x_injector_reader.cpp - x [5120, 6144] bf16 row
+major, DRAM interleaved (a row a page; M 320's x, 63 MB), per sub-block of 4 row tiles and per super-block j (2 KB of a
+row) the reader taking it (alternating over the readers), per row tile a chunk of 32 rows, one 2 KB read a row through a
+shuffled row index (the gather: rows from anywhere in DRAM), a barrier every 2 chunks. Readers: the 2 helpers (1,5)
+(7,4) (today's x readers), or the helpers and the primaries (1,4) (7,3); BRISC on NOC1 (today's) or NOC0. Issue:
+TensorAccessor::get_noc_addr + noc_async_read (today's) or per-bank NoC bases + noc_async_read_one_packet ("fast",
+address-checked). Hogs: 1 or 2 cores a DRAM bank (the bank's optimal NOC0 worker, then a free neighbour), each reading
+only its bank's pages, 16 KB reads, 8 in flight, 2000 reads, NOC0 (the weight reads' NoC).
+
+| readers | x NoC | hogs a bank | x span (us) | x GB/s (a reader) | hogs |
+|---|---|---|---|---|---|
+| 2 helpers | NOC1 | - | 581.7 (fast 594.0) | 108.2 (54.1) | - |
+| 2 helpers | NOC0 | - | 579.5 (fast 591.4) | 108.6 (54.3) | - |
+| 2 helpers, contiguous rows | NOC1 | - | 580.7 | 108.3 (54.2) | - |
+| 4 (+ primaries) | NOC1 | - | 419.8 (fast 417.6) | 149.9 (37.5) | - |
+| 4 | NOC0 | - | 394.6 (fast 392.6) | 159.4 (39.9) | - |
+| 2 helpers | NOC1 | 1 | 639.5 (fast 649.9) | 98.4 (49.2) | 8 x 47-48 GB/s, 377 all |
+| 4 | NOC1 | 1 | 447.1 | 140.7 (35.2) | 375 all |
+| 4 | NOC0 | 1 | 695.5 | 90.5 (22.7) | 404 all |
+| 2 helpers | NOC1 | 2 | 644.2 (fast 654.3) | 97.7 (48.8) | 16 x 28 GB/s, 451 all |
+| 4 | NOC1 | 2 | 449.7 (fast 451.4) | 139.9 (35.0) | 451 all |
+| 2 helpers | NOC0 | 2 | 1352.2 | 46.5 (23.3) | 471 all |
+| 4 | NOC0 (fast) | 2 | 1196.0 | 52.6 (13.2) | 457 all |
+
+(hogs' GB/s are over their whole span, which outlasts the x reads at 2 a bank: their rate while x runs is not
+separated.)
+
+- A helper reads x at ~54 GB/s alone: M 320's x takes ~580 us with today's 2 readers - over half of a ~1050 us call
+  (M 480: 7680 rows, ~870 us of ~1360). The faster issue changes nothing: a reader is not issue-bound; gathered and
+  contiguous rows read the same.
+- More readers: the primaries reading too gives 1.4-1.5x the x rate (150-160 GB/s alone, 140 under DRAM load on NOC1).
+- The NoC matters only under load: with the DRAM saturated by hogs on NOC0, x on NOC1 keeps ~90% of its rate (98 GB/s
+  with 2 helpers, 140 with 4); x on NOC0 drops to 46-53 GB/s (2-3x slower). Today's x reads are on NOC1, away from the
+  weight reads (NOC0) - the right side.
