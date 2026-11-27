@@ -426,7 +426,8 @@ class VerifyInputs:
         """Device: every set as a SlotDecodeInputs whose packed / token_packed are slices of the row (new tensors, put
         in owned for the caller to free after the step) and whose host view is sets[t]'s -> [SlotDecodeInputs].
         build_positions: the row holds each set's position state instead of its position pack (the model's
-        verify_device_positions, tt/decode_pack_device.py); build_positions(state slice) -> the set's pack on device."""
+        verify_device_positions, tt/decode_pack_device.py); build_positions([every set's state slice]) -> the sets'
+        packs on device (one build for all of them)."""
         assert self.tensor is not None, "device_sets before the first write"
         position_width, token_width = self.widths
         out = []
@@ -437,10 +438,12 @@ class VerifyInputs:
             for name, at, width in (("packed", position_at, position_width), ("token_packed", token_at, token_width)):
                 one.tensors[name] = ttnn.slice(self.tensor, (0, 0, 0, at), (1, 1, 1, at + width))
                 owned.append(one.tensors[name])
-            if build_positions is not None:
-                one.tensors["packed"] = build_positions(one.tensors["packed"])
-                owned.append(one.tensors["packed"])
             out.append(one)
+        if build_positions is not None:
+            packs = build_positions([one.tensors["packed"] for one in out])
+            for one, pack in zip(out, packs):
+                one.tensors["packed"] = pack
+                owned.append(pack)
         return out
 
     def free(self):

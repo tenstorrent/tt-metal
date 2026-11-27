@@ -15,6 +15,7 @@ build_pack(ops, state, layout) runs on a backend: ttnn ops (TtnnOps, on device) 
 tests compare with DecodePack.host(decode_fields)). State row per chip, fp32 [STATE_WIDTH]: [pos, takes, 0 .., the
 row's takes at FLAGS_AT ..] (state_rows builds it on the host)."""
 
+import functools
 from dataclasses import dataclass
 
 import torch
@@ -58,6 +59,15 @@ class PackLayout:
     def aligned(self, width):
         return -(-width // 32) * 32
 
+    @functools.lru_cache(maxsize=None)  # noqa: B019 - a frozen layout: one pair per layout
+    def column_masks(self):
+        """fp32 [1, 1, 1, width] each: 1 on the integer fields' columns / on the float fields' columns, 0 elsewhere
+        (the other kind and the pad columns up to each field's aligned end)."""
+        ints, floats = torch.zeros(self.width), torch.zeros(self.width)
+        for name, off, w in self.fields:
+            (floats if name in FLOAT_FIELDS else ints)[off : off + w] = 1.0
+        return ints[None, None, None], floats[None, None, None]
+
 
 def state_rows(positions, active):
     """Host: positions int [rows, cols] (any value where not active), active bool [rows, cols] -> fp32 [rows, cols,
@@ -75,72 +85,85 @@ def state_rows(positions, active):
 
 
 def build_pack(ops, state, layout):
-    """state: one chip's state row [1, 1, 1, STATE_WIDTH] fp32 (ops' tensor) -> the pack row [1, 1, 1, layout.width]
-    as 32-bit values (ops.bits_int / ops.bits_float). Every op here is exact on fp32 integers below 2^24."""
+    """state: R state rows [1, 1, R, STATE_WIDTH] fp32 (ops' tensor; R input sets of one chip) -> their pack rows
+    [1, 1, R, layout.width] as 32-bit values. Every field's fp32 values side by side in one row (concat), then one
+    conversion: integer columns through an exact int32 typecast, float columns bitcast, OR-ed (each is +0 on the other's
+    columns and on the pad columns: column masks). Every op here is exact on fp32 integers below 2^24."""
+    r = float(layout.ratio)
     pos = ops.cols(state, POS, POS + 1)
     a = ops.cols(state, TAKES, TAKES + 1)
     p = ops.mul(pos, a)  # 0 where the chip takes no input
-    r = float(layout.ratio)
+    memo = {}
+
+    def once(key, make):
+        if key not in memo:
+            memo[key] = make()
+        return memo[key]
+
+    p1 = lambda: once("p1", lambda: ops.add_s(p, 1.0))  # noqa: E731
+    q = lambda: once("q", lambda: ops.floor(ops.mul_s(p, 1.0 / r)))  # noqa: E731  p // r (r a power of two)
+    n = lambda: once("n", lambda: ops.floor(ops.mul_s(p1(), 1.0 / r)))  # noqa: E731  complete blocks seen
+    sparse = lambda: once("sparse", lambda: ops.mul(a, ops.gt_s(n(), float(layout.block_topk))))  # noqa: E731
+
+    def value(name, wa):
+        if name == "rows":  # the KV row: p where the chip takes the input, else SKIP (-1)
+            return ops.sub_s(ops.mul(p1(), a), 1.0)
+        if name in ("rope_pos", "qsa.query"):
+            return p
+        if name == "flags":  # the row's users that take the step, fp32 0 / 1
+            return ops.cols(state, FLAGS_AT, FLAGS_AT + wa)
+        if name == "qsa.keep":  # 0 at a block start of a taken input, else 1
+            at_start = ops.eq_s(ops.sub(p, ops.mul_s(q(), r)), 0.0)
+            return ops.rsub_s(ops.mul(a, at_start), 1.0)
+        if name == "qsa.hold":
+            return a
+        if name == "qsa.store_index":  # the block a taken input completes, else -1
+            completes = ops.mul(a, ops.eq_s(ops.sub(p1(), ops.mul_s(n(), r)), 0.0))
+            return ops.sub_s(ops.mul(ops.add_s(q(), 1.0), completes), 1.0)
+        if name == "qsa.dense":  # j where j <= own (own = p below dense_rows, else 0), else SENTINEL (-1)
+            own = ops.mul(p, ops.lt_s(p, float(layout.dense_rows)))
+            j = ops.arange(wa)
+            return ops.sub_s(ops.mul(ops.arange(wa, 1.0), ops.le(j, own)), 1.0)
+        if name == "qsa.tail":  # the partial block's tokens (p + 1) // r * r + j up to p, else SENTINEL
+            tok = ops.add(ops.arange(wa), ops.mul_s(n(), r))
+            return ops.sub_s(ops.mul(ops.add_s(tok, 1.0), ops.le(tok, p)), 1.0)
+        if name == "qsa.mask":  # sparse rows where a taken input sees more than block_topk blocks: -1 = SENTINEL
+            return ops.rsub_s(sparse(), 0.0)  # 0 - sparse: +0, not neg's -0.0 (its sign bit would reach the OR)
+        if name == "qsa.inv":
+            return ops.sub_s(sparse(), 1.0)
+        if name == "qsa.q_pos":
+            return ops.add_s(p, float(layout.rope_offset))
+        if name == "qsa.store_pos":
+            return ops.add_s(ops.relu(ops.add_s(p, 1.0 - r)), float(layout.rope_offset))
+        raise KeyError(f"no device formula for pack field {name}")
+
     parts = []
     for name, _, width in layout.fields:
         wa = layout.aligned(width)
-        j = ops.arange(wa)  # [1, 1, 1, wa]: the column inside the field
-        valid = ops.lt_s(j, float(width))  # 0 on the pad columns up to the next field
-        if name == "rows":  # the KV row: p where the chip takes the input, else SKIP (-1)
-            v = ops.sub_s(ops.mul(ops.add_s(pos, 1.0), a), 1.0)
-        elif name == "rope_pos":
-            v = p
-        elif name == "flags":  # the row's users that take the step, fp32 0 / 1
-            v = ops.cols(state, FLAGS_AT, FLAGS_AT + wa)
-        elif name == "qsa.keep":  # 0 at a block start of a taken input, else 1
-            v = ops.rsub_s(ops.mul(a, ops.eq_s(_mod(ops, p, r), 0.0)), 1.0)
-        elif name == "qsa.hold":
-            v = a
-        elif name == "qsa.store_index":  # the block a taken input completes, else -1
-            completes = ops.mul(a, ops.eq_s(_mod(ops, ops.add_s(p, 1.0), r), 0.0))
-            v = ops.sub_s(ops.mul(ops.add_s(_floor_div(ops, p, r), 1.0), completes), 1.0)
-        elif name == "qsa.query":
-            v = p
-        elif name == "qsa.dense":  # j where j <= own (own = p below dense_rows, else 0), else SENTINEL (-1)
-            own = ops.mul(p, ops.lt_s(p, float(layout.dense_rows)))
-            v = ops.sub_s(ops.mul(ops.add_s(j, 1.0), ops.le(j, own)), 1.0)
-        elif name == "qsa.tail":  # the partial block's tokens (p + 1) // r * r + j up to p, else SENTINEL
-            tok = ops.add(j, ops.mul_s(_floor_div(ops, ops.add_s(p, 1.0), r), r))
-            v = ops.sub_s(ops.mul(ops.add_s(tok, 1.0), ops.le(tok, p)), 1.0)
-        elif name in ("qsa.mask", "qsa.inv"):  # sparse rows where a taken input sees more than block_topk blocks
-            sparse = ops.mul(a, ops.gt_s(_floor_div(ops, ops.add_s(p, 1.0), r), float(layout.block_topk)))
-            v = ops.neg(sparse) if name == "qsa.mask" else ops.sub_s(sparse, 1.0)  # -1 = SENTINEL bits
-        elif name == "qsa.q_pos":
-            v = ops.add_s(p, float(layout.rope_offset))
-        elif name == "qsa.store_pos":
-            v = ops.add_s(ops.relu(ops.add_s(p, 1.0 - r)), float(layout.rope_offset))
-        else:
-            raise KeyError(f"no device formula for pack field {name}")
-        if v is not j and ops.width(v) == 1:  # a scalar field: over its columns
-            v = ops.add(v, ops.mul_s(j, 0.0))
-        v = ops.mul(v, valid)  # 0 on the pad columns
-        parts.append(ops.bits_float(v) if name in FLOAT_FIELDS else ops.bits_int(v))
-    return ops.concat(parts)
-
-
-def _floor_div(ops, x, r):
-    return ops.floor(ops.mul_s(x, 1.0 / r))  # r a power of two: x / r exact
-
-
-def _mod(ops, x, r):
-    return ops.sub(x, ops.mul_s(_floor_div(ops, x, r), r))
+        v = value(name, wa)
+        parts.append(v if ops.width(v) == wa else ops.mul(v, ops.ones(wa)))  # a scalar over its columns
+    int_cols, float_cols = layout.column_masks()
+    return ops.bits(ops.concat(parts), ops.const(int_cols), ops.const(float_cols))
 
 
 class TorchOps:
-    """build_pack's ops on torch fp32 [1, 1, 1, w] tensors (the host emulation: the device's results, op for op)."""
+    """build_pack's ops on torch fp32 [1, 1, R, w] tensors (the host emulation: the device's results, op for op)."""
 
     @staticmethod
     def cols(t, a, b):
         return t[..., a:b].clone()
 
     @staticmethod
-    def arange(w):
-        return torch.arange(w, dtype=torch.float32)[None, None, None]
+    def arange(w, start=0.0):
+        return (torch.arange(w, dtype=torch.float32) + start)[None, None, None]
+
+    @staticmethod
+    def ones(w):
+        return torch.ones(1, 1, 1, w)
+
+    @staticmethod
+    def const(t):
+        return t
 
     @staticmethod
     def width(t):
@@ -162,41 +185,38 @@ class TorchOps:
     eq_s = staticmethod(lambda a, s: (a == s).float())
 
     @staticmethod
-    def bits_int(v):
-        assert torch.equal(v, v.round()), "a non-integer in an integer field"
-        return v.to(torch.int64).to(torch.int32)
-
-    @staticmethod
-    def bits_float(v):
-        return v.contiguous().view(torch.int32)
-
-    @staticmethod
     def concat(parts):
         return torch.cat(parts, dim=-1)
+
+    @staticmethod
+    def bits(v, int_cols, float_cols):
+        """The integer columns' int32 values OR the float columns' bit patterns. The float fields are >= 0, so relu
+        first: a masked -1 would be -0.0, whose sign bit would land in the integer columns."""
+        i = v * int_cols
+        assert torch.equal(i, i.round()), "a non-integer in an integer field"
+        f = torch.relu(v) * float_cols + 0.0  # + 0.0: -0.0 -> +0.0 (IEEE), no sign bit on the other columns
+        return i.to(torch.int64).to(torch.int32) | f.contiguous().view(torch.int32)
 
 
 def emulate(state, layout):
     """Host: state fp32 [rows, cols, STATE_WIDTH] -> int32 [rows, cols, 1, layout.width], the rows the device builds
-    (compare with DecodePack.host(decode_fields(...)))."""
+    (compare with DecodePack.host(decode_fields(...))). Each mesh row's chips as R rows of one call."""
     rows, cols = state.shape[:2]
-    out = torch.zeros(rows, cols, 1, layout.width, dtype=torch.int32)
-    for r_ in range(rows):
-        for c_ in range(cols):
-            out[r_, c_, 0] = build_pack(TorchOps, state[r_, c_][None, None, None], layout)[0, 0, 0]
-    return out
+    out = build_pack(TorchOps, state.reshape(1, 1, rows * cols, STATE_WIDTH), layout)
+    return out.reshape(rows, cols, 1, layout.width)
 
 
 class TtnnOps:
-    """build_pack's ops on device (fp32 TILE [1, 1, 1, w] per chip; the result uint32 ROW_MAJOR). Every tensor made
-    goes into owned (free_owned after the result is copied out); the column constants are made once (arange) and
-    kept. Device ops only after the constants exist: a trace captures build_pack."""
+    """build_pack's ops on device (fp32 TILE [1, 1, R, w] per chip; the result uint32 ROW_MAJOR). Every tensor made
+    goes into owned (free_owned after the result is copied out); the constants (column indices, ones, column masks)
+    are made once by prepare and kept. Device ops only after prepare: a trace captures build_pack."""
 
     def __init__(self, mesh):
         import ttnn
 
         self.ttnn, self.mesh = ttnn, mesh
         self.owned = []
-        self._arange = {}
+        self._consts = {}
 
     def _own(self, t):
         self.owned.append(t)
@@ -209,30 +229,46 @@ class TtnnOps:
 
     def free(self):
         self.free_owned()
-        for t in self._arange.values():
+        for t in self._consts.values():
             self.ttnn.deallocate(t)
-        self._arange = {}
+        self._consts = {}
 
     def prepare(self, layout):
-        """The column constants of every field width, before any capture."""
-        for _, _, width in layout.fields:
-            self.arange(layout.aligned(width))
+        """Every constant build_pack uses, before any capture (it then makes none)."""
+        for name, _, width in layout.fields:
+            wa = layout.aligned(width)
+            self.ones(wa)
+            if name in ("qsa.dense", "qsa.tail"):
+                self.arange(wa)
+                self.arange(wa, 1.0)
+        for mask in layout.column_masks():
+            self.const(mask)
 
-    def arange(self, w):
+    def _put(self, key, host):
         ttnn = self.ttnn
-        if w not in self._arange:
-            self._arange[w] = ttnn.from_torch(
-                torch.arange(w, dtype=torch.float32)[None, None, None],
+        if key not in self._consts:
+            self._consts[key] = ttnn.from_torch(
+                host,
                 dtype=ttnn.float32,
                 layout=ttnn.TILE_LAYOUT,
                 device=self.mesh,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
             )
-        return self._arange[w]
+        return self._consts[key]
+
+    def arange(self, w, start=0.0):
+        return self._put(("arange", w, start), TorchOps.arange(w, start))
+
+    def ones(self, w):
+        return self._put(("ones", w), TorchOps.ones(w))
+
+    def const(self, host):
+        return self._put(("const", tuple(host.shape), hash(host.numpy().tobytes())), host)
 
     def cols(self, t, a, b):
-        return self._own(self.ttnn.slice(t, (0, 0, 0, a), (1, 1, 1, b)))
+        shape = tuple(t.shape)
+        return self._own(self.ttnn.slice(t, (0, 0, 0, a), (shape[0], shape[1], shape[2], b)))
 
     @staticmethod
     def width(t):
@@ -254,7 +290,7 @@ class TtnnOps:
         return self._own(self.ttnn.subtract(a, s))
 
     def rsub_s(self, a, s):
-        return self.add_s(self.neg(a), s)
+        return self.add_s(self._own(self.ttnn.neg(a)), s)
 
     def mul_s(self, a, s):
         return self._own(self.ttnn.multiply(a, s))
@@ -280,25 +316,24 @@ class TtnnOps:
     def eq_s(self, a, s):
         return self._own(self.ttnn.eq(a, s))
 
-    def bits_int(self, v):
-        ttnn = self.ttnn
-        i32 = self._own(ttnn.typecast(v, ttnn.int32))  # exact: integers below 2^24, -1 for SKIP / SENTINEL
-        return self._row_major(self._own(ttnn.bitcast(i32, ttnn.uint32)))
-
-    def bits_float(self, v):
-        return self._row_major(self._own(self.ttnn.bitcast(v, self.ttnn.uint32)))
-
-    def _row_major(self, t):
-        return self._own(self.ttnn.to_layout(t, self.ttnn.ROW_MAJOR_LAYOUT))
-
     def concat(self, parts):
         return self._own(self.ttnn.concat(parts, dim=-1))
 
+    def bits(self, v, int_cols, float_cols):
+        """As TorchOps.bits, on device: int32 typecast (exact) / fp32 bit patterns, bitwise OR, ROW_MAJOR."""
+        ttnn = self.ttnn
+        i = self._own(ttnn.typecast(self.mul(v, int_cols), ttnn.int32))
+        f = self.add_s(self.mul(self.relu(v), float_cols), 0.0)
+        joined = self._own(
+            ttnn.bitwise_or(self._own(ttnn.bitcast(i, ttnn.uint32)), self._own(ttnn.bitcast(f, ttnn.uint32)))
+        )
+        return self._own(ttnn.to_layout(joined, ttnn.ROW_MAJOR_LAYOUT))
+
 
 def build_pack_device(ops, state_rm, layout, packed):
-    """Device: one chip-row state (fp32 ROW_MAJOR [1, 1, 1, STATE_WIDTH] per chip) -> its pack, copied into packed
-    (the step's persistent uint32 ROW_MAJOR [1, 1, 1, layout.width] tensor, which its unpack reads). Intermediates
-    freed. A trace captures it."""
+    """Device: state rows (fp32 ROW_MAJOR [1, 1, R, STATE_WIDTH] per chip) -> their packs, copied into packed (the
+    step's persistent uint32 ROW_MAJOR [1, 1, R, layout.width] tensor its unpack reads). Intermediates freed. A trace
+    captures it."""
     ttnn = ops.ttnn
     try:
         state = ops._own(ttnn.to_layout(state_rm, ttnn.TILE_LAYOUT))
@@ -308,9 +343,9 @@ def build_pack_device(ops, state_rm, layout, packed):
 
 
 def build_pack_from_bits(ops, state_bits, layout):
-    """Device: a state row stored as 32-bit patterns in a uint32 ROW_MAJOR row ([1, 1, 1, STATE_WIDTH] per chip, a
-    verify step's packed row: state_rows' fp32 values bitcast) -> a new pack row (uint32 ROW_MAJOR [1, 1, 1,
-    layout.width], the caller owns it). Intermediates freed. A trace captures it."""
+    """Device: state rows stored as 32-bit patterns in a uint32 ROW_MAJOR tensor ([1, 1, R, STATE_WIDTH] per chip: a
+    verify step's input sets' states, state_rows' fp32 values bitcast) -> a new tensor of their pack rows (uint32
+    ROW_MAJOR [1, 1, R, layout.width]; the caller owns it). Intermediates freed. A trace captures it."""
     ttnn = ops.ttnn
     try:
         tiled = ops._own(ttnn.to_layout(state_bits, ttnn.TILE_LAYOUT))

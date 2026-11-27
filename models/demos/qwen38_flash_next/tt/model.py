@@ -794,7 +794,18 @@ class Qwen38FlashNextModel:
         build = None
         if self.verify_device_positions:
             ops, layout = self.pack_ops(), self.pack_layout()
-            build = lambda state_bits: build_pack_from_bits(ops, state_bits, layout)  # noqa: E731
+
+            def build(states):  # every set's state row in one build ([1, 1, n, STATE_WIDTH]), then one pack row each
+                stacked = states[0] if len(states) == 1 else ttnn.concat(states, dim=2)
+                packs = build_pack_from_bits(ops, stacked, layout)
+                if stacked is not states[0]:
+                    ttnn.deallocate(stacked)
+                if len(states) == 1:
+                    return [packs]
+                rows = [ttnn.slice(packs, (0, 0, t, 0), (1, 1, t + 1, layout.width)) for t in range(len(states))]
+                ttnn.deallocate(packs)
+                return rows
+
         return inputs.device_sets(owned, build_positions=build)
 
     def _check_rope_rows(self, positions, takes):
