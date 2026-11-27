@@ -1105,3 +1105,33 @@ M 320 probes: the primary issues 658 us (~52 GB/s), waits 236 us for data and 21
 cores have to free a slot); the gate/up cores wait ~530 us for x. Even at the bench's best linked rate (~79 GB/s,
 ~430 us of issue) the primary's serial wait-data / wait-slots / issue leaves it behind the snake, whose cores
 forward in parallel. Not kept.
+
+## Unicast snakes on NOC1 with the relays placed for NOC1 (a gain)
+
+FLAT_GU_SWAP=1 (the gate/up NCRISC forwards x on NOC1 along the mirrored snake - head on the rectangle's east column,
+on the relay's row; the BRISC on NOC0 reads the gate/up weights and sends h) had run with the relays in their NOC0
+places: the primary's NOC0 write into the head crossed the rectangle's row. Now:
+- FLAT_PRIMARY_AT="6,4;10,8": each primary one NOC1 hop from its snake head (west head (5,4), east head (10,7) -
+  checked with FLAT_DUMP_PLAN);
+- FLAT_X_MCAST_NOC1=1: the primary injects from its BRISC on NOC1 (unicast into the head here, despite the name);
+- FLAT_HELPER_AT="6,3;9,8": each helper one NOC0 hop from its primary (with the primaries moved alone the primaries
+  waited 382 us for data: the helpers' landing writes crossed the grid);
+- the down cores take the remaining cores (plan).
+
+| GLM 4x4, us | M 80 | M 160 | M 240 | M 320 | M 320 zipf | M 480 |
+|---|---|---|---|---|---|---|
+| today | 796.5 | 893.4 | 962 | 1054 | 1208.8 | 1371 |
+| swap, relays in their places | 791.3 | | 967.5 | 1042.6 | | 1463.1 |
+| swap + primaries moved + NOC1 injection | | | | 1154.3 | | |
+| swap + primaries and helpers moved + NOC1 injection | 790.6 | 871.4 | 929.7 | 1028.4 | 1199.6 | 1345.3 |
+| (control) placement only, NOC0 snakes | | | 1291.8 | | | 2242.9 |
+| (control) swap + placement, NOC0 injection | | | 989.2 | | | 1603.3 |
+
+-0.7 / -2.5 / -3.4 / -2.4 / -0.8 / -1.9%. All three are needed (the controls). M 320 probes: gate/up x wait 81 us
+median (today ~100-120), primaries: one waits 310 us for slots (the 40-core west snake), the other 343 us for data
+(helpers coupled through their landing credits). GLM 4x4 accuracy + determinism with it: 16 passed.
+
+Measurement switches only: the positions are GLM 4x4's (logical, p150b). To make it the default: the plan places the
+primaries next to the NOC1 snake heads and the helpers next to the primaries (any shape), the gate/up weights move to
+the receiver's path (FLAT_GU_W_NOC1's, today a measurement path), the injector on the primary's BRISC; then the full
+matrix (all models, watcher + NoC sanitizer).

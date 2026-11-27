@@ -561,6 +561,28 @@ FlatRoutedExpertPlan make_plan(
             p.relay_cores[k] = Core(x, y);
             taken.insert({x, y});
         }
+        // (FLAT_HELPER_AT="x,y;x,y": the helpers too, relay NR + k rectangle k's)
+        if (const char* h = std::getenv("FLAT_HELPER_AT"); h != nullptr && h[0] != 0) {
+            std::string hs(h);
+            const uint32_t nr = p.gate_up_rectangles.size();
+            uint32_t q = 0;
+            for (size_t i = 0; i < hs.size() && q < nr; ++q) {
+                size_t j = hs.find(';', i);
+                j = j == std::string::npos ? hs.size() : j;
+                const std::string xy = hs.substr(i, j - i);
+                i = j + 1;
+                const size_t c = xy.find(',');
+                const uint32_t x = std::stoul(xy.substr(0, c)), y = std::stoul(xy.substr(c + 1));
+                taken.erase({p.relay_cores[nr + q].x, p.relay_cores[nr + q].y});
+                TT_FATAL(
+                    !taken.contains({x, y}) && x < grid.x && y >= row0 && y <= row1,
+                    "FLAT_HELPER_AT: ({}, {}) taken",
+                    x,
+                    y);
+                p.relay_cores[nr + q] = Core(x, y);
+                taken.insert({x, y});
+            }
+        }
         log_info(
             tt::LogOp,
             "flat_routed_expert: MEASUREMENT primaries at ({}, {}) ({}, {})",
