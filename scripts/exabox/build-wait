@@ -1,0 +1,37 @@
+#!/bin/bash
+# usage: build-wait <jobid>   blocks until the build job ends; exit 0 only if it COMPLETED and its log says the build
+# finished (BUILD_DONE from build_tt_metal.sbatch, "==> build done" from tt-sbatch).
+# Run it in the background / with a monitor: a build can take up to an hour, longer than one tool call.
+. "$(dirname "$(readlink -f "$0")")/env.sh"
+J="$1"; [ -n "$J" ] || { echo "usage: build-wait <jobid>"; exit 2; }
+# squeue intermittently fails ("Unexpected message received"): only an empty, successful answer means the job ended.
+while :; do
+  out=$(squeue -j "$J" -h 2>/dev/null); rc=$?
+  [ $rc -eq 0 ] && [ -z "$out" ] && break
+  sleep 20
+done
+# sacct can lag the end of the job: retry for up to a minute before treating the state as unknown.
+for _ in 1 2 3 4 5 6; do
+  STATE=$(sacct -j "$J" -X -n -o State%20 2>/dev/null | head -1 | tr -d " ")
+  [ -n "$STATE" ] && break
+  sleep 10
+done
+LOG=$XRUN_LOGS/ttmetal-build-$J.out
+[ -f "$LOG" ] || LOG="${TT_SBATCH_JOBDIR:-/data/$USER/jobs}/logs/$J.log"
+echo "job $J: ${STATE:-state unknown (sacct)}  log: $LOG"
+# Without a state from sacct, the log alone decides.
+if { [ "$STATE" = "COMPLETED" ] || [ -z "$STATE" ]; } && grep -qE "BUILD_DONE|==> build done" "$LOG" 2>/dev/null; then
+  # tt-sbatch syncs build_Release back but not the _ttnn.so the build places in ttnn/ttnn/, which `import ttnn` loads.
+  if [ -f "$XRUN_REPO/build_Release/lib/_ttnn.so" ]; then
+    cp -p "$XRUN_REPO/build_Release/lib/_ttnn.so" "$XRUN_REPO/ttnn/ttnn/_ttnn.so" || { echo BUILD_FAILED: could not copy _ttnn.so; exit 1; }
+  fi
+  # tt-sbatch builds in a node-local dir (build-metal's LOCAL) and syncs build_Release back with that dir's absolute
+  # paths in build.ninja, compile_commands.json and the unity sources. Point the same path at this tree here, so tools
+  # that read the compile database (clang-tidy, native-migrate's checks) find the files.
+  LOCAL="/tmp/$USER/$(basename "$XRUN_REPO")-$(printf %s "$XRUN_REPO" | sha1sum | cut -c1-8)"
+  if grep -q "$LOCAL" "$XRUN_REPO/build_Release/build.ninja" 2>/dev/null && [ ! -e "$LOCAL" ]; then
+    mkdir -p "$(dirname "$LOCAL")" && ln -s "$XRUN_REPO" "$LOCAL" && echo "build-wait: $LOCAL -> $XRUN_REPO"
+  fi
+  echo BUILD_OK; exit 0
+fi
+echo BUILD_FAILED; grep -nE "FAILED:|error:|ABORT|No space|what\(\)" "$LOG" 2>/dev/null | tail -5 | cut -c1-200; exit 1
