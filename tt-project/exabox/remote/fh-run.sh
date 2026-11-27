@@ -10,8 +10,8 @@
 # 143 stopped, else chainlib's.
 # While a job of this run is pending, a watcher cancels it when its node stops taking jobs (drained by the
 # cluster's health check when our job started, or drained, down or reserved while it waited): Slurm would
-# keep it pending for ever. Such a node, and one our own check finds unfit (under 32 chips, too little
-# memory), is left; at most 2 more nodes are tried per run.
+# keep it pending for ever. Such a node, and one our own check finds unfit (under 32 chips, a chip reading
+# 0xffffffff, too little memory), is left; at most 2 more nodes are tried per run.
 #   WAIT_NODE=M  when nothing can be queued at all (no candidate takes jobs, or --node names a third node while
 #                our jobs use two others), try again every 2 min for up to M minutes. 0: end refused.
 #   REPEAT=N     run the device job up to N times while the job script exits 75 ("out of time, progress kept").
@@ -33,7 +33,7 @@ lost_race() {  # nothing could be queued now: try again while WAIT_NODE lasts
 bad_node() {  # <job script exit>: the node stopped taking jobs while ours was pending, or failed our own check: next candidate
   [ $BADN -lt 2 ] || return 1
   [ -f "$R/cancel-${CHAIN_JOB_ID:-none}.why" ] || [ "$1" = 30 ] || [ "$1" = 32 ] || return 1
-  BADN=$((BADN + 1)); say "that node is unfit (health check, state, chips or memory): next candidate ($BADN of at most 2 more)"
+  BADN=$((BADN + 1)); say "node $(node_of "${CHAIN_JOB_ID:-0}") is skipped as unfit (health check, state, chips, chips reading 0xffffffff or memory): next candidate ($BADN of at most 2 more)"
 }
 watch_pending() {  # background: cancel our own pending job when its node no longer takes jobs
   local id s node info nr ns why

@@ -236,8 +236,9 @@ behind it. On 11-27 between 01:35 and 03:16 PST six trees were built with the bu
   health log, that has under 64 G of free host memory while idle and before our first job on it
   (`FH_MIN_FREE_G`; Slurm counts page cache as used), or that one of our own jobs found unfit
   in the last 12 h (`/data/smarton/fasth3/nodes/<node>.bad`). Each job also checks chips and memory itself
-  (exit 30: under 32 chips, exit 32: too little memory) and the run then moves to the next candidate (at most
-  2 more nodes per run).
+  (exit 30: under 32 chips, or a chip whose clock, id or firmware version reads 0xffffffff, `fh_allones` in
+  `remote/fh-lib.sh`, checked by `test_allones.sh`; exit 32: too little memory) and the run then moves to the
+  next candidate (at most 2 more nodes per run).
 - Never a node that is drained, down, reserved, in maintenance or held for others; never `scontrol update`,
   a reservation flag or another user's job. Partition `bh_wan_machines` first, then the fallback nodes in
   other partitions (`FH_FALLBACK`); never `bh_sc36_2`. A node whose last CI health job
@@ -306,7 +307,7 @@ What it does:
    same environment as blx04's `run764.sh` (10Eros-Max, comfy_pruned, traced, LoFi, converted-weight cache).
    `--with` files and `--env` settings land in the run folder (`job.env` is sourced before the script).
    Exit codes of a job script: 0 passed, 75 out of time with progress kept (see `--repeat`), anything else
-   failed (30 and 32 are the toolkit's own: under 32 chips, too little host memory). It must end by `FH_DEADLINE`.
+   failed (30 and 32 are the toolkit's own: under 32 chips or a chip reading 0xffffffff, too little host memory). It must end by `FH_DEADLINE`.
 4. The run's driver lives on the login node (`fh-run.sh`): the alias may drop, the run still ends by itself.
    `status` and `fetch` work whenever the alias is back. If the login node lost the driver: `submit.sh resume`.
    The run ends with `run.rc`: `RUN_RC=0` passed, 1 a job failed, 11 submit refused (nothing could be queued),

@@ -16,7 +16,7 @@
 #   - a device job gets 10 min unless asked and at most 30, a build job (no device use) at most 45 min; never 20 min
 #   - the cluster's last fabric health check of the node (ci-provisioner's fabric-health-<node> job) passed
 #     and its log shows 32 chips on the bus and 32 bound; the node is not on the keep-off list (FH_KEEP_OFF)
-#     and not held for others (FH_HELD); no job of ours found it unfit (under 32 chips, too little memory:
+#     and not held for others (FH_HELD); no job of ours found it unfit (under 32 chips, a chip reading 0xffffffff, too little memory:
 #     $F/nodes/<node>.bad) in the last 12 h; an idle node no job of ours has run on has FH_MIN_FREE_G free
 # A node that fails the cluster's own prolog health check is drained by the cluster when our job starts on it
 # (job 239740 on bh-glx-120-a08u02, 2026-11-27) and the job goes back to pending: the run's driver (fh-run.sh)
