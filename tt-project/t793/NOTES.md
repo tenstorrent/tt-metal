@@ -121,6 +121,45 @@ Distance to the two acceptance lines:
   and 50.66 s at 10 s, about 27.5 s at 6 s by interpolation; against that, dense is 2.19x and Sol 1.59x. Against
   the 4-forward 6 s figure (2.25 s, interpolated) the row is 26.7x and 19.4x, which is a different recipe.
 
+## Measured, batched form: 10Eros-Max 6 s, 5 s and fl2v 6 s with stage lines (blx04 job 811)
+
+Both arms in one process, interleaved, one model load for both cells, 3 timed traced reps per arm, 0 program-cache
+misses in every timed rep. Median (range); seconds unless marked. Host load average about 115 during the job.
+The fl2v rows have one more stage, the first-frame VAE encode (0.11 s dense, 0.12 s Sol), not in the table's columns.
+
+| model | clip | arm | forwards | clip wall | text encode | preamble | forward 1 | later forwards each | VAE decode | audio | other | text encode + denoise + VAE decode | job | node |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 10Eros-Max | 6 s (158 f) | dense | 4 | 5.47 (5.43-5.47) | 0.19 | 0.11 | 1.05 (1.04-1.05) | 1053 ms (1045-1054) | 0.85 (0.84-0.85) | 0.04 | 0.04 | 5.37 (5.35-5.39) | 811 | blx04 g15blx04 |
+| 10Eros-Max | 6 s (158 f) | Sol | 4 | 4.62 (4.61-4.63) | 0.19 | 0.11 | 1.05 | 774 ms (772-774) | 0.85 (0.84-0.85) | 0.05 | 0.04 | 4.53 (4.52-4.55) | 811 | blx04 g15blx04 |
+| 10Eros-Max | 5 s (124 f) | dense | 4 | 4.63 (4.54-5.07) | 0.19 | 0.11 | 0.73 | 730 ms (723-732) | 1.27 (1.20-1.75) | 0.05 | 0.04 | 4.53 (4.45-4.99) | 811 | blx04 g15blx04 |
+| 10Eros-Max | 5 s (124 f) | Sol | 4 | 3.70 (3.66-4.34) | 0.20 | 0.12 | 0.73 | 581 ms (581-583) | 0.80 (0.77-1.43) | 0.05 | 0.04 | 3.60 (3.57-4.24) | 811 | blx04 g15blx04 |
+| 10Eros-Max fl2v | 6 s (158 f) | dense | 4 | 6.17 (6.12-6.49) | 0.42 (0.41-0.44) | 0.10 | 1.13 | 1135 ms (1131-1136) | 0.86 (0.85-1.17) | 0.05 | 0.05 | 5.97 (5.92-6.27) | 811 | blx04 g15blx04 |
+| 10Eros-Max fl2v | 6 s (158 f) | Sol | 4 | 6.52 (6.41-6.63) | 0.46 (0.44-0.47) | 0.12 | 1.13 | 940 ms (940-941) | 1.74 (1.65-1.80) | 0.05 | 0.06 | 6.29 (6.18-6.40) | 811 | blx04 g15blx04 |
+
+Reconciliation (mean of 3 reps each):
+- 6 s: clip 5.454 -> 4.620 s (-0.833 s). Later steps 1053 -> 774 ms x 3 = -0.838 s expected, -0.832 s measured;
+  residue 0.000 s.
+- 5 s: clip 4.749 -> 3.900 s (-0.849 s). Later steps 730 -> 581 ms x 3 = -0.447 s expected, -0.440 s measured; VAE
+  decode -0.410 s; text encode +0.006; residue 0.000 s. The VAE decode difference is not Sol's: at 124 frames the
+  decode took 0.75-1.75 s per generation in both arms of this process (dense 0.78 in an untimed gen, then 1.75, 1.27,
+  1.20; Sol 1.43, 0.80, 0.77), on a host with load average 115. Sol's own saving at 5 s is the 0.44 s in the steps.
+- fl2v 6 s: clip 6.261 -> 6.519 s (+0.257 s: Sol's clip is slower in this cell). Later steps 1135 -> 940 ms x 3 =
+  -0.585 s expected, -0.580 s measured; VAE decode +0.767 s; text encode +0.028, first-frame VAE encode +0.006,
+  preamble +0.006, denoise tail +0.017, other +0.016; residue 0.000 s. The VAE decode took 1.65-1.80 s in all three
+  timed Sol reps and 0.85, 0.86 and 1.17 s in the dense ones; one untimed Sol gen of the same process decoded in
+  0.87 s. Across this task's cells the slow decode fell on the Sol arm twice (here; job 736) and on the dense arm
+  twice (LightX2V 10 s; the 5 s cell above), and the t2v 6 s cell of the same job had 0.85 s in both arms, so this
+  is the busy-host decode swing #792 reported (msg 1096), not an effect of Sol. With equal decodes Sol saves 0.58 s.
+
+Distance to the two acceptance lines (NVIDIA's time against text encode + denoise + VAE decode):
+- 6 s (NVIDIA publishes none; 2.25 s by interpolation): dense 5.37 s, 2.39x (+3.12 s); Sol 4.53 s, 2.01x (+2.28 s).
+  Sparse step 1.36x over dense (line 1.55x = 679 ms; 94 ms per step still to cut).
+- 5 s (NVIDIA 1.65 s on 8 B300): dense 4.53 s, 2.74x (+2.88 s); Sol 3.60 s, 2.18x (+1.95 s). Sparse step 1.26x
+  (line 1.55x = 471 ms; 110 ms per step still to cut): the shorter the clip, the smaller Sol's gain per step.
+- fl2v 6 s (2.25 s by interpolation): dense 5.97 s, 2.65x (+3.72 s); Sol 6.29 s, 2.79x (+4.04 s; about 5.4 s and
+  2.4x with the dense arm's decode, derived). Sparse step 1.21x (line 1.55x = 732 ms; 208 ms per step still to
+  cut): the lowest ratio in the table (#772's fl2v rows: 1136 -> 890 ms, 1.28x, for its hf1 arm).
+
 ## Exabox outcome and the change of plan (05:00 PST 11-27)
 
 Exabox run `t793-e1-1127T095047` on bh-glx-120-a07u08: 1 CPU build job (240160) and 4 device jobs of 10 minutes
