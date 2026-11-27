@@ -1,6 +1,12 @@
 # Task 819: fasth3-score's exabox route (user msg 1108, order o135)
 
-State at 08:12 PST 11-27:
+DONE 08:40 PST 11-27: proof passed (`proof/RESULT.md`): Slurm job 241554 on bh-glx-120-a07u02, CPU-only,
+08:32:05-08:34:59 PST, 6 clips in 172 s, every score equal to its blx04 row (3 fast dimensions). The off file is
+removed, so `fasth3-score --list` sends more than 4 clips to exabox by itself. `ttp note` "exabox scoring
+ready" written; squeue and the login node's process list show nothing of this task left. Not compared against
+blx04 yet: `motion_smoothness` and `dynamic_degree` (same route, own processes). Nothing below is left to do.
+
+State at 08:12 PST 11-27 (history):
 - Committed: harness a5f54b4b and cc4f0fd5 (`bin/fasth3-score` routes, `bin/fasth3-score-exabox` driver, 11 tests,
   worker note); tt-metal 0672d79602cc (cpu mode in `exabox/remote/fh-submit.sh` and `fh-job.sbatch`,
   `remote/fh-score-run.py`, staging: `exabox/score-stage.sh`, `remote/fh-score-env.sh`,
