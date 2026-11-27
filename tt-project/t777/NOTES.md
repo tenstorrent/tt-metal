@@ -1,19 +1,24 @@
 # t777 notes (continues #764: Sol on 10Eros, o93 milestone `gap`)
 
-State at the 21:27 PST 11-26 hand-off (run 2956):
-- Done: 6 s before-tree rows (job 688) and the pre-pass over-3-ms finding are in tt-project/t764/NOTES.md (commit ac53084189d8).
-  The "after" 6 s rows there still hold the placeholders AFTER158_JOB / AFTER158_DENSE / AFTER158_SOL.
-- Running (not mine to restart unless dead): chain764 (run 2933, after-158 left) and chain764b (run 2940, sweep 243-A,
-  243-B, 158-A). Probe: `ttp detach --check tt-project/state/runs/2933/chain764.rc tt-project/state/runs/2940/chain764b.rc`.
-- Script: `python3 tt-project/t777/analyze.py rows|sweep|prepass` (python_env) reads /home/smarton/fasth3/data/t764/.
+State at the 21:50 PST 11-26 hand-off (run 2962):
+- Done: all 6 s and 10 s rows are in tt-project/t764/NOTES.md (after-158 = job 690, commit f9304e10e4de); the o93
+  `gap` receipt is recorded; sulphur has the 6 s rows (note 4af1562a0337e4eb).
+- Not done: the tau sweep. No sweep job has run. chain764b died at start in run 2940 (rc 2: an unused `ls` under
+  `set -eo pipefail`; fixed in f9304e10e4de). My relaunch was refused by tt-project/t764/blx04-submit.sh:
+  "TTP_NO_DEVICE=1: this task holds no device". Task #777 has no `resource:blx04` label (#764 and #767 have it).
+  Filed `missing-entry: task #777 resources | blx04 | order #971` at 21:39 PST. I did not override the flag.
+- Nothing of mine is running: the refused driver was stopped by its process group; chain764b.done was removed.
+- Script: `/home/smarton/fasth3/tt-metal/python_env/bin/python tt-project/t777/analyze.py rows|sweep|prepass`
+  (system python3 has no numpy) reads /home/smarton/fasth3/data/t764/.
 
-Next, once tt-project/t764/chain764b.done exists:
-1. `analyze.py rows` -> fill the after-158 rows in t764/NOTES.md (job id from t764/chain764.results).
-2. `analyze.py sweep` -> "Tau sweep split" section in t764/NOTES.md: fixed cost, cost per kept block, tau -100 against
-   dense, at 243 and 158 frames; name it for #767 (kernel work stays there).
-3. `ttp obligation receipt o93 "<evidence>" --milestone gap` (rows 6 s + 10 s, jobs 677 failed cold start, 684, 685, 688,
-   the after-158 job and the sweep jobs, the cause).
-4. `ttp note --reply 9c650ac6ee841eb1` to sulphur: 6 s and per-tau numbers, under 4,000 chars, ends [Authored by AI].
-5. tp-commit NOTES.md; result.json `message` carries the full table and the split. Push nothing, open no PR.
-If a driver died without its .done: `ttp occupancy blx04`, then relaunch unchanged
-(`ttp detach <name> --idle-ok "waits on the blx04 broker" -- bash tt-project/t764/<name>.sh`, CHAIN_MODES for missing cells).
+Next, in a run where `echo $TTP_NO_DEVICE` prints 0 (the task holds blx04):
+1. `ttp occupancy blx04 --step test` and `tt-project/harness/bin/fasth3-box-health blx04`; then
+   `rm -f tt-project/t764/chain764b.done && ttp detach chain764b --idle-ok "waits on the blx04 broker" -- bash /home/smarton/fasth3/tt-metal/tt-project/t764/chain764b.sh`
+   (3 jobs: sweep 243-A, 243-B, 158-A; limit 600 s each; about 35-45 min with the 240 s waits). Hand off `waiting`
+   on `ttp detach --check <run dir>/chain764b.rc`, wake at standard tier.
+2. When tt-project/t764/chain764b.results has its 3 rows: `analyze.py sweep` -> "Tau sweep split" section in
+   t764/NOTES.md: fixed cost, cost per kept block, tau -100 against dense, pre-pass share, at 243 and 158 frames;
+   name it for #767 (kernel work stays there). An arm skipped for the deadline: rerun only that unit (CHAIN_MODES).
+3. `ttp obligation progress o93 "<sweep job ids + split>"`.
+4. `ttp note --reply 9c650ac6ee841eb1` to sulphur: per-tau numbers, under 4,000 chars, ends [Authored by AI].
+5. tp-commit both NOTES.md; result.json `message` carries the full table and the split. Push nothing, open no PR.

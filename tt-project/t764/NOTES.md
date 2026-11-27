@@ -118,7 +118,13 @@ Read with `python3 tt-project/t777/analyze.py rows` (task #777 continues #764).
   1f4de08ebe8a (#66767 kernel part) + f5a3c0431f34 (#65585). It is a cherry-pick copy of the measured tree
   (t764-sol-10eros at dd353bb06b04 on 1f6fc2948dfa); the only difference is ltx-rt's cache.py commit. Not rebuilt or run.
   Sent to sulphur: note aa74ba0bb740b76c (branch + per-step numbers, reply to 9c650ac6ee841eb1) and
-  note b9bc32ca8c6c773a (table paths + one-line result, reply to 4b05dc1a2155f69d).
-- o93: progress recorded; the `gap` receipt waits for the 6 s rows (continue task).
-- Left for the continue task: add the 6 s rows above, record the o93 `gap` receipt, read chain764b's tau sweep (per-call ms against
-  density -> fixed cost and cost per kept block), and pass the split to #767 (the kernel work).
+  note b9bc32ca8c6c773a (table paths + one-line result, reply to 4b05dc1a2155f69d), and note 4af1562a0337e4eb
+  (6 s rows, jobs 688 and 690, reply to 9c650ac6ee841eb1; 21:41 PST 11-26).
+- o93: the `gap` receipt is recorded (21:39 PST 11-26: 10 s and 6 s rows, jobs 684, 685, 688, 690, failed job 677, the cause).
+- Tau sweep (chain764b: 243-A, 243-B, 158-A): no job has run. The first driver (run 2940) died at start with rc 2 on
+  an unused `ls` under `set -eo pipefail` (fixed, f9304e10e4de). The relaunch in #777's run 2962 was refused by
+  blx04-submit.sh: "TTP_NO_DEVICE=1: this task holds no device" (#777 was created without `resource:blx04`;
+  missing-entry note filed 21:39 PST). chain764b.state holds only `sweep-243-A.1 refused`, which a relaunch retries.
+- Left: once #777 holds blx04, relaunch chain764b unchanged, then `analyze.py sweep` -> a "Tau sweep split" section
+  here (fixed cost, cost per kept block, tau -100 against dense, pre-pass share, at 243 and 158 frames), named for
+  #767 (the kernel work stays there); send sulphur the per-tau numbers.
