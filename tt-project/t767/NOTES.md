@@ -276,11 +276,52 @@ Jobs 727/728 (chain767i, `ab2.log`), 10 s point, LoFi, median of 6 replays, agai
 Fewer improve rounds give 0.08 ms on one Sol mask (0.7%) and nothing on the others: inside job-to-job spread.
 Rejected; `kImproveRounds` stays as on main. No code change comes from it.
 
+## Run 3009 (00:15-00:30 PST 11-27): Sol mask step-width statistics, #768 bound, first kernel cut (chain767j)
+
+Kept pairs per member-step on the real Sol masks (f243, 9600 rows; `mask` is [8, 14, 150, 1200]), by step width:
+
+| mask | step width (K blocks) | member-steps per Q block | kept pairs per member-step | random at equal density |
+|---|---|---|---|---|
+| s5l24 (d 0.208) | 4 (today) | 110.8 of 300 | 2.25 | 1.37 |
+| | 8 | 80.8 of 150 | 3.09 | 1.97 |
+| | 16 | 56.3 of 75 | 4.44 | 3.41 |
+| | 32 | 31.2 of 38 | 7.99 | 6.66 |
+| s5l0 (d 0.218) | 4 (today) | 98.9 of 300 | 2.65 | 1.39 |
+| | 8 | 66.2 of 150 | 3.95 | 2.03 |
+| | 16 | 43.0 of 75 | 6.08 | 3.56 |
+
+- Sol masks are already more clustered than random inside a 4-block piece, so they have about 60% of a random
+  mask's member-steps at equal density. They still run slower than rand0.2 (11.7 against 10.3 ms): the op time is the
+  slowest core's, and clustered masks load the cores unevenly.
+- Wider steps on Sol: 8 K blocks cut member-steps 27%, 16 cut 49%. But the measured k_chunk 512 run (8 K blocks per
+  step) gave only -4% on Sol (11.70 -> 11.27; 10.94 with kImproveRounds 0), so the model's -16% for 16-block steps is
+  an upper bound, not a forecast: a wider step also widens the DEST batches and the scratch.
+- #768 (token regrouping) bound on today's kernel: perfect K-side grouping would lift 2.25 kept pairs per
+  member-step to at most 4, removing at most 44% of Sol's member-steps = about 0.9 ms of 11.7 (8%), before the cost
+  of permuting K/V per layer and with masks that differ per head. Verdict: no-go on the current kernel (my bound from
+  the cost model and these mask statistics, not a device measurement).
+
+First kernel cut, committed on the task branch (not pushed; measured by chain767j) and frozen as snapshot `s2nc`:
+- S2 (row max per member) copied each initialized member's stored max into DEST before the reduce, which also forced
+  a reduce uninit + copy init + reduce init in every DEST batch (4 members). The stored max is only needed when the
+  step rescales. The cut runs S2 without it first; S2b's test on step max - stored max passes the threshold whenever
+  the real growth does (it can only over-report), so "no rescale" from this round is exact. If the round says
+  rescale, S2 and S2b run again as before (stored max copied in) and that second test decides. Output is the old
+  flow's bit for bit in both branches, as long as the LLK calls are deterministic.
+- Expected: part of S2's 0.5 us per member-step (my guess 0.2-0.3 us = 5-8% at d 0.2). Random benchmark inputs
+  rarely rescale, so the timing shows the common path.
+- Snapshot `s2f` = the same with the second round forced on every step that has an initialized member: the nightly
+  subset on it covers the new second round and its PACK_DONE sync.
+- chain767j (`ab3.plan`, launched 00:24 PST): `s` timing on s2nc at the 10 s point (Sol s5l24, rand0.2, rand0.1,
+  rand0.3 -> `out_s2nc_ab3/results.jsonl`; base rows in `out_base_r9600`), `ta` and `tf` nightly subset
+  (test_forced_passes, test_determinism, test_random_density, test_keep_all_matches_dense) on s2nc and s2f
+  (`out_s2nc_ab3t/run.log`, `out_s2f_ab3t/run.log`).
+
 ## Next step
-1. Read the A/B (above). A rounds value that pays on Sol with no loss on random masks is a one-line change
-   (`sparse_ring_balance_plan.hpp` 259). It cannot reach the 25% minimum alone (bound 0.7 ms of 11.7), so no draft PR
-   to main from it: hand it to the ltx-rt landing follow-up with the numbers.
-2. The step left for the 25% minimum and the 1.55x line: cut the per-member fixed cost of the step (S1 0.6, S2 0.5,
-   S5/S6 0.7, S6b 0.2 us per member-step) or carry more kept pairs per member-step (wider steps cost L1: 8 K/V pages
-   = about 4 slots = a third pass at 10 s), then its A/B at the 10 s and 6 s points, HiFi, the nightly sparse tests.
-3. Not done: the HiFi 10 s stage profile (job 705 was killed for update 8); no-sink masks (#772); #768.
+1. Read chain767j: `ab3.log`, then op_ms in `out_s2nc_ab3/results.jsonl` against the base rows (Sol s5l24 11.699,
+   rand0.2 10.344, rand0.1 8.212, rand0.3 12.617) and the pass/fail lines of the two nightly runs. Keep the cut if it
+   gains 2% or more and both test runs pass; commit it on the task branch then.
+2. It cannot reach the 25% minimum alone. The same pattern is left in the other stages (per-member fixed cost: S1
+   0.6, S5/S6 0.7, S6b 0.2 us per member-step; S2b's two pack round trips, 2.4 us per step), then wider steps with
+   their L1 cost. After each: A/B at the 10 s and 6 s points, HiFi, the full nightly sparse file.
+3. Not done: the HiFi 10 s stage profile (job 705 was killed for update 8); no-sink masks (#772).
