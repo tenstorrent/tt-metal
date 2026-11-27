@@ -778,3 +778,32 @@ def test_sjf_queue_takes_the_shortest_job():
     assert sched.queue == "fifo"
     sched.stop()
     assert sched.fatal is None
+
+
+def test_spin_wait_learns_the_pass_and_probes_again():
+    """spin_wait.SpinWait: the first pass with a number of live rows is a probe (no spin); the passes behind it spin
+    for a share of the shortest probed wait less a margin; one pass in probe_every sleeps again; a spin that outlasts
+    its pass makes the next pass a probe; other row counts have estimates of their own."""
+    from models.experimental.hy4_preview.fused.serve.spin_wait import SpinWait
+
+    s = SpinWait(share=0.9, margin_s=0.001, probe_every=4, keep=3)
+    assert s.target(8) == 0.0
+    s.note(8, 0.040)
+    t = s.target(8)
+    assert abs(t - (0.9 * 0.040 - 0.001)) < 1e-9
+    s.note(8, 0.0405)
+    assert s.target(4) == 0.0  # (another row count: its own probe)
+    s.note(4, 0.030)
+    for _ in range(3):
+        assert s.target(8) > 0
+        s.note(8, 0.0401)
+    assert s.target(8) == 0.0  # the fifth pass since the probe: a probe
+    s.note(8, 0.036)
+    assert abs(s.target(8) - (0.9 * 0.036 - 0.001)) < 1e-9  # the shortest of the probes kept
+    s.note(8, 0.9 * 0.036 - 0.001 + 0.0002)  # the read came back at once: the pass was over inside the spin
+    assert s.over == 1 and s.target(8) == 0.0
+    s.note(8, 0.020)
+    assert abs(s.target(8) - (0.9 * 0.020 - 0.001)) < 1e-9
+    snap = s.snapshot()
+    assert snap["spin probes (passes that slept)"][1] == s.probes == 4 and snap["spins longer than their pass"][1] == 1
+    assert SpinWait(share=0.5, margin_s=1.0).target(8) == 0.0

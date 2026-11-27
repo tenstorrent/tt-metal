@@ -71,7 +71,7 @@ class PassClock:
         import ttnn
         from models.experimental.hy4_preview.fused.model import ends_fused as EF
 
-        dm = model.dm
+        dm = self.dm = model.dm
         for owner, name, key, outside in (
             (dm, "rewrite_tables", "tables rewrite", None),
             (dm, "set_tables", "tables", None),
@@ -107,7 +107,11 @@ class PassClock:
         self._undo = []
 
     def snapshot(self) -> dict:
-        return {k: [round(self.s[k], 6), self.n[k]] for k in sorted(self.s)}
+        out = {k: [round(self.s[k], 6), self.n[k]] for k in sorted(self.s)}
+        spin = getattr(getattr(self, "dm", None), "spin", None)
+        if spin is not None:  # (serve/spin_wait.py: how much of the waits the host spent busy)
+            out.update(spin.snapshot())
+        return out
 
 
 def split(before: dict, after: dict, passes: int) -> dict:

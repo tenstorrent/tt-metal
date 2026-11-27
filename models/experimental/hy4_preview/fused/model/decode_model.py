@@ -336,6 +336,9 @@ class DecodeModel:
         # synchronize first (it releases the lock while it waits), then the reads find the device at rest: for a
         # process whose other threads have work of their own (a server's HTTP side). Set at any time.
         self.sync_before_read = False
+        # The host kept busy for most of the wait (serve/spin_wait.py SpinWait: target(live rows) -> seconds to spin
+        # before the blocking read, note(live rows, the whole wait)); None: the thread sleeps in the read.
+        self.spin = None
         self._root_tensors = {}  # id tensor -> the root chip's device tensor (kept: 32 objects are not made a read)
         self.kept = EF.logits_tensor(mesh_device) if keep_logits else None
         # the draft pass (mtp=True): the MTP layer's LayerState, its selection table and its head
@@ -841,9 +844,16 @@ class DecodeModel:
         elif self.feed is not None:
             # (no synchronize by default: the read is a blocking read on the pass's command queue and returns
             # behind it; sync_before_read: the wait with the interpreter lock released)
+            spin, live = self.spin, sum(active)
+            if spin is not None:
+                until = t0 + spin.target(live)
+                while time.perf_counter() < until:
+                    pass
             if self.sync_before_read:
                 ttnn.synchronize_device(self.mesh)
             out = self.feed.read()
+            if spin is not None:
+                spin.note(live, time.perf_counter() - t0)
         else:
             ttnn.synchronize_device(self.mesh)
             out = EF.read_ids(self.ids_out, chip=self.root)

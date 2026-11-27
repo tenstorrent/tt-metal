@@ -59,9 +59,14 @@ class BoardEngine:
         kwargs.setdefault("pool_frames", "auto")
         clock = kwargs.pop("pass_clock", None)
         sync = kwargs.pop("sync_before_read", None)  # (DecodeModel.sync_before_read: the wait releases the lock)
+        spin = kwargs.pop("spin_wait", None)  # (serve/spin_wait.py: the host busy for most of a pass's wait)
         engine = cls(PrefillDecodeModel.open(**kwargs), clock=clock)
         if sync is not None:
             engine.model.dm.sync_before_read = bool(sync)
+        if spin:
+            from models.experimental.hy4_preview.fused.serve.spin_wait import SpinWait
+
+            engine.model.dm.spin = SpinWait()
         return engine
 
     def close(self) -> None:

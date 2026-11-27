@@ -238,8 +238,8 @@ class Server:
         return web.json_response({"block_max_asked": value, "engine_max_block": getattr(self.scheduler.engine, "max_block", 1)})
 
     async def model_switch(self, request):
-        """POST /admin/model?sync_before_read=0|1: a switch of the decode model on the device, from its next pass on
-        (an engine on the device only)."""
+        """POST /admin/model?sync_before_read=0|1&spin_wait=0|1: switches of the decode model on the device, from
+        its next pass on (an engine on the device only)."""
         dm = getattr(getattr(self.engine, "model", None), "dm", None)
         if dm is None:
             return web.json_response({"error": "no model on a device behind this server"}, status=400)
@@ -248,6 +248,11 @@ class Server:
             if name in request.query:
                 setattr(dm, name, request.query[name] not in ("0", "false", ""))
             out[name] = getattr(dm, name, None)
+        if "spin_wait" in request.query:  # (serve/spin_wait.py; a new estimate from its first pass on)
+            from models.experimental.hy4_preview.fused.serve.spin_wait import SpinWait
+
+            dm.spin = SpinWait() if request.query["spin_wait"] not in ("0", "false", "") else None
+        out["spin_wait"] = dm.spin is not None
         return web.json_response(out)
 
     async def metrics(self, request):
