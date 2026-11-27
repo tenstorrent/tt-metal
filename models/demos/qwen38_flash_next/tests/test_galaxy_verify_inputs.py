@@ -118,7 +118,11 @@ def test_packed_sets_unpack_like_separate_writes(mesh_device):
             one.tokens, one.positions, one.active, one.width = view.tokens, view.positions, view.active, view.width
             position_row = model.decode_pack().host(model.decode_fields(view.positions, view.active))
             input_ngram = {i: values[:, :, t] for i, values in ngram.items()}
-            token_row = model.token_pack().host(model.token_fields(view.tokens, view.active, ngram=input_ngram))
+            # The verify sets carry their ids in their token row (verify_token_pack, ids_in_token_pack); with device
+            # token feedback the plain token pack has none (they come from token_ids): the same pack as the sets.
+            fields = model.token_fields(view.tokens, view.active, ngram=input_ngram, with_ids=True)
+            token_row = model.verify_token_pack().host(fields)
+            one.ids_in_token_pack = True
             one.write(model.mesh, "packed", packed_host_tensor(model.mesh, position_row))
             one.write(model.mesh, "token_packed", packed_host_tensor(model.mesh, token_row))
             separate.append(one)
