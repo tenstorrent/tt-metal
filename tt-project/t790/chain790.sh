@@ -23,7 +23,7 @@ device_fault_after() {
 while read -r model frames reps; do
   case "$model" in ''|\#*) continue;; esac
   key=$model-f${frames//,/_}; spec=$S/spec-$N-$key.txt; ok=0
-  gens() { local n; for n in ${frames//,/ }; do cat $R/out/${model}_f$n/results.jsonl 2>/dev/null; done | wc -l; }
+  gens() { local n; for n in ${frames//,/ }; do cat $R/out/${model}_f$n/results.jsonl 2>/dev/null || true; done | wc -l; }
   marks() { local n; for n in ${frames//,/ }; do [ -e $R/out/${model}_f$n/done.r$reps ] || return 1; done; }
   marks && { echo "$key already done" >> $S/$N.results; continue; }
   printf 'ID=t790-%s\nTASK=t790\nCONFIG=t790-%s\nTIMEOUT=600\nWORKDIR=%s\nENV=%s\nCMD=bash %s/run790.sh %s %s %s\n' \

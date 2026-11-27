@@ -1,6 +1,6 @@
 # t790 notes (FastH3 Preview v1 on TT, plan #775 task D, order o93)
 
-## State (00:35 PST 2026-11-27)
+## State (code and weights as of 00:35 PST 2026-11-27; device part rewritten 02:05 PST)
 - Code: worktrees/t790, branch ttp/t790-nvidia-s-sparse-trained-4-step-h3-checkp, commits 53f09ef0e83c and 349d4a3f814b (review fixes:
   a test the base already passed is dropped, one docstring) on f5a3c0431f34 (ltx-rt tip). Loader takes FastVideo `.diff`/`.diff_b` keys; the Turbo pipeline reads the bundle's
   rungs [999, 749, 500, 250] from adapter_manifest.json (4 forwards, video shift 12, audio shift 3).
@@ -21,21 +21,51 @@
 4. fine softmax over the kept tiles only (Sol adds a pooled K/V term for the dropped ones)
 5. partial edge tiles (variable block sizes)
 
-## Device run (blx04 broker, chain790)
-- `ttp detach --idle-ok "waits on the blx04 broker" chain790 -- bash tt-project/t790/chain790.sh tt-project/t790/main.plan`
-- Units: fasth3 (dense-datafree adapter, bundle rungs) and eros4 (10Eros-Max, 5 points), 158 and 243 frames,
-  1344x768 t2va, seeds 0-4, dense attention. One cold eager gen, then 5 timed gens, each saved as seed<k>.mp4.
-- Python from worktrees/t790 (pinned by COMMIT.t790), binaries from worktrees/t764 (else t772), kernels data/t772/jit.
-- Converted weights: /home/smarton/fasth3/cache-t790 (links to #772's entries plus the merged FastH3 transformer,
-  about 64G). TEMPORARY, outside ~/fasth3/data because that folder is at 690G of the 700G every chain enforces.
-  Remove it when the device work is judged: `rm -rf /home/smarton/fasth3/cache-t790`, then close the blx04 ledger entry.
-- The first fasth3 job writes the cache and is expected to end with exit 7 (out of time); the chain resubmits.
-- Outputs: data/t790/out/<model>_f<frames>/{results.jsonl,run.log,seed<k>.mp4,done.r5}; chain state and results in
-  data/t790/chain/main.*; after the last unit post790.sh writes data/t790/vb/*.log, data/t790/sheets/*.jpg,
-  sheets/audio.txt and data/t790/summary.txt.
+## Device runs (rewritten 02:05 PST 2026-11-27, run 3028)
+- First blx04 chain (main.plan, one unit per clip length) FAILED: jobs 745 and 755, exit 8. Cause from the log
+  (data/t790/out/fasth3_f158/run.log, UTC): 08:24:40 "Cache does not exist. Loading PyTorch state dict.", 08:30:10
+  "merged 447 targets", 08:32:15 "convert ... done in 125s", 08:32:24 "Writing cache to ...", then
+  "[t790] fasth3 f158 rc=124 done=0 gens=0 run_s=575". No error line: base load plus merge took 330 s, so the
+  64 G cache write got about 70 s before the job's 575 s budget ended. The cold fill does not fit one 600 s job.
+- Fix: merge on CPU ahead of the job. `merge790.sh` / `merge790.py` (the pipeline's own `_read_safetensors`, same
+  rounding seed) wrote /home/smarton/fasth3/cache-t790/merged/fasth3_dense_datafree_merged.safetensors, 61.7 G,
+  sha256 539237c5fe87e916fa5535646781d765587f666dc8cf130f7ae8f1e6137a80e2 (merge 494 s on 8 threads, save 38 s).
+  `run790.sh` passes it as T790_MERGED until the device cache entry exists, then deletes the file.
+- Batching (msgs 1042, 1050, 1064): one job loads the model once and runs every clip length and seed that fits.
+  `test_t790_drive.py` takes T790_FRAMES as a list; `run790.sh <model> <frames,frames> <reps>`; `batch.plan`
+  has one unit, `fasth3 158,243 5`. Job count: blx04 2-3 jobs of at most 10 min (was 4 units of up to 4 jobs);
+  exabox 1 run of up to 4 jobs of 10 min.
+- blx04 (FastH3 only), started 01:59 PST: `ttp detach --idle-ok "waits on the blx04 broker" chain790c -- bash
+  tt-project/t790/chain790.sh tt-project/t790/batch.plan`. Preemptable, behind users: the submit is refused while
+  sulphur's blx04.test-hold exists (p1 task #7153); the chain retries every 45 s for up to 4 h. State and results:
+  data/t790/chain/batch.{state,log,results,done}. (chain790b died at once: a missing results file ended the
+  script under `set -e`; fixed in chain790.sh.) After the unit: post790.sh.
+- exabox (10Eros-Max at 4 forwards, 158 and 243 frames, 5 seeds, one load), started 01:58 PST detached as x790sub:
+  `tt-project/exabox/submit.sh tt-project/worktrees/t764tip tt-project/t790/x790.sh --with
+  tt-project/t790/test_t790_drive.py --env T790_MODEL=eros4 --env T790_FRAMES=158,243 --env T790_REPS=5 --node auto
+  --time 10 --repeat 4 --name t790-eros4`. Tree t764tip is built there and equals this task's base, so no build.
+  It first waits on `ttp lock exabox`; the run name is the `run=` line of state/runs/3028/x790sub.log.
+- Why this split: the FastH3 weight fill needs a device and about 64 G of cache write; on exabox (NFS about
+  130 MB/s, convert about 340 s) it cannot fit a 600 s job, and the merged file cannot go through the tunnel.
+  The "prepare job" recipe note the coordinator promised had not arrived by 02:05 PST. So FastH3 runs on blx04.
+- 10Eros-Max on blx04 at 4 forwards, 10 s: already measured by #793 job 736
+  (data/t793/out/eros4_f243_t2v/dense/results.jsonl, seeds 0-2): whole clip 10.205 / 10.427 / 9.681 s, denoise
+  7.624 / 7.686 / 7.686 s, encoder 0.268 / 0.405 / 0.257 s, VAE 2.190 / 2.249 / 1.649 s, steps 1860-1893 ms.
+  Not re-run. No 6 s 4-forward row exists on blx04 (step 1043-1049 ms from the 8-forward runs).
+  Never compare an exabox number with a blx04 number as an A/B: the exabox run gives the 10Eros-Max clips for
+  the quality compare and its own rows.
+- Converted weights on blx04: /home/smarton/fasth3/cache-t790 (ledger #6379, expires 2026-11-29 00:13 PST).
+  Remove when the device work is judged: `rm -rf /home/smarton/fasth3/cache-t790`, `ttp machines change close 6379`.
 
 ## Next step
-1. `bash tt-project/t790/probe790.sh` exits 0 when the chain has ended. Read data/t790/chain/main.results and
-   data/t790/summary.txt, look at data/t790/sheets/*.jpg (fasth3 on top, 10Eros-Max below).
-2. A failed job: quote its last 20 log lines and first error line (data/t790/out/<unit>/run.last.log) before a cause.
-3. Verdict, rows and clips to sulphur (`ttp note --to sulphur`), remove the cache, o93 receipt, final hand-off.
+1. `bash tt-project/t790/wait790.sh` exits 0 when the blx04 chain ended, or the exabox run ended and is not
+   fetched, or its submit ended without a run.
+2. exabox run ended: `tt-project/exabox/submit.sh fetch <run>`; copy `out/eros4_f158` and `out/eros4_f243` from
+   /home/smarton/fasth3/data/exabox/<run>/ into /home/smarton/fasth3/data/t790/out/. If only 158 finished (a second
+   clip length in one process may fail under LTX_TRACED=1), submit again with T790_FRAMES=243.
+3. blx04 chain ended: read data/t790/chain/batch.results. A failed job: quote the last 20 lines and first error
+   line of data/t790/out/fasth3_log/run.last.log before naming a cause. Exit 8 again = the fill still did not fit.
+4. Both there: `bash tt-project/t790/post790.sh` (VBench, sheets, audio levels, data/t790/summary.txt), look at
+   data/t790/sheets/*.jpg, verdict over 5 seeds, rows with stage lines, the reconciliation (step saving times
+   steps plus stages outside the steps against the whole-clip change), distance to 3.7 s and to 1.55x.
+5. Rows and clip paths to sulphur (`ttp note --to sulphur`), remove the cache, o93 receipt, final hand-off.
