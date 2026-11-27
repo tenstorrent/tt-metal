@@ -13,6 +13,8 @@ The names (a pass's calls in order):
   bind rows          dm.bind_row for every row of every block (host only)
   draft forced       draft_block.set_forced
   starts page        the draft range's starts (dm._sync_starts: a write when a value changed)
+  pack write         HY4_DM_PACK: the pass's ONE host write (the step page, the draft steps' pages, both forced-id
+                     pages; the names below are then the host's bookkeeping only, and "ids read" is the ONE read)
   step page          the pass's positions / advance page to every chip (dm.sin.write)
   force ids          the forced tokens (ein.write_ids)
   id words written   every write of an id tensor (ends_fused.write_ids): the forced tokens above AND the clearing
@@ -78,6 +80,7 @@ class PassClock:
             (dm, "bind_row", "bind rows", None),
             (getattr(dm, "draft_block", None), "set_forced", "draft forced", None),
             (dm, "_sync_starts", "starts page", None),
+            (getattr(dm, "wpack", None), "flush", "pack write", None),
             (getattr(dm, "sin", None), "write", "step page", None),
             (getattr(dm, "ein", None), "write_ids", "force ids", None),
             (EF, "write_ids", "id words written", "id words written (outside a pass)"),

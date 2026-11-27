@@ -70,6 +70,8 @@ class Server:
         self.engine = engine
         self.log = open(out / "requests.jsonl", "a", buffering=1) if out else None
         self.scheduler = Scheduler(cfg, self.engine, eos_id=self.encoder.eos_id, on_done=self._done)
+        if out:  # (one line before every device call of a prefill pass: a hung pass is the last line)
+            self.scheduler.pass_log = open(out / "prefill_passes.log", "a", buffering=1)
         self.pool = ThreadPoolExecutor(cfg.host_workers, thread_name_prefix="host")
         self.loop = None
         self.t0 = time.time()
@@ -260,6 +262,10 @@ class Server:
             if name in request.query:
                 setattr(dm, name, request.query[name] not in ("0", "false", ""))
             out[name] = getattr(dm, name, None)
+        if "probe_every" in request.query:  # (BoardEngine's probes: the pass replayed behind every Nth pass)
+            self.engine.probe_every = int(request.query["probe_every"])
+            self.engine.probe_replays = int(request.query.get("probe_replays", self.engine.probe_replays))
+        out["probe_every"] = getattr(self.engine, "probe_every", 0)
         if "spin_wait" in request.query:  # (serve/spin_wait.py; a new estimate from its first pass on)
             from models.experimental.hy4_preview.fused.serve.spin_wait import SpinWait
 

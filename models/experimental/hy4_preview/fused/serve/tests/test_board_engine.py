@@ -917,6 +917,32 @@ def blocks(model, label):
             f"{stats['blocks_by_rows']}, by drafts:accepted {stats['blocks_drafts_accepted']}; table writes "
             f"{stats['table_writes']}; operations {result['calls']}; {result['seconds']:.0f} s"
         )
+    dm = model.dm
+    if getattr(dm, "wpack", None) is not None and not is_mock():
+        # HY4_DM_PACK: the kernels wrote and read the packs' slots where the host expects them: the id pack holds
+        # token ids in rows 0, 8, 16, 24 (the HEAD's, the draft head's, the steps') and nothing between; the page
+        # pack's step pages (rows 0, 8, 16) carry the chips' own pass counts, the rows between the slots are zero
+        import ttnn
+        from models.experimental.hy4_preview.fused.model import ends_fused as EF
+
+        ttnn.synchronize_device(model.mesh)
+        r = dm.rpack.read(dm.root)
+        slots = [EF._DRAM_BANKS * k for k in range(dm.rpack.slots)]
+        between = [i for i in range(dm.rpack.pages) if i not in slots]
+        ids_ok = all(int(v) < dm.vocab for k in slots for v in r[k][:ROWS])
+        w = dm.wpack.read(dm.root)
+        wslots = [EF._DRAM_BANKS * k for k in range(dm.wpack.slots)]
+        wbetween = [i for i in range(dm.wpack.pages) if i not in wslots]
+        counts = [int(w[EF._DRAM_BANKS * k][EF.W_PASSES]) for k in range(3)]
+        host = [dm.sin.passes] + [st["sin"].passes for st in dm.draft_steps]
+        logger.info(
+            f"HY4_BE {label} blocks, the packs on the root: id pack rows {slots} hold ids below the vocabulary: {ids_ok} "
+            f"(first words {[int(r[k][0]) for k in slots]}), words not zero between the slots: {int((r[between] != 0).sum())}; page pack: "
+            f"the chips' pass counts in rows 0 / 8 / 16: {counts} (the host's {host}), words not zero between the slots: "
+            f"{int((w[wbetween] != 0).sum())}; host writes {dm.wpack.writes}, reads {dm.rpack.reads} in {dm.steps} passes"
+        )
+        assert ids_ok and int((r[between] != 0).sum()) == 0 and int((w[wbetween] != 0).sum()) == 0
+        assert counts[0] > 0 and counts[1] > 0, counts
     a, b = runs["plain"]["out"], runs["blocks"]["out"]
     differ = [i for i, (x, y) in enumerate(zip(a, b)) if x != y]
     logger.info(

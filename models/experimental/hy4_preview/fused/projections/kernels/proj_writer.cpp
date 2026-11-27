@@ -27,6 +27,9 @@
 // (fused/README.md, the multicast lesson): in the layer's query group one of a chip's four nope units was seen
 // 5 us behind the others, and its head's absorption with it.
 //
+// HY4_RD_STAMP (measurement; the L1 address, the same on every unit core, of 4 persistent words; words 0, 1 are
+// proj_reader.cpp's): wall clock, low word: 2 the release seen, 3 the unit's last hand-over flushed.
+//
 // Every wait on another core and on the NOC is bounded (proj_dm.hpp): a unit that times out reports in the hub's
 // status words and carries on with what it has, so the program always ends.
 //
@@ -118,6 +121,9 @@ void kernel_main() {
     }
 #ifdef HY4_TIMING
     const uint32_t t0 = hy4proj::now();
+#endif
+#ifdef HY4_RD_STAMP
+    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(HY4_RD_STAMP)[2] = get_timestamp_32b();
 #endif
 
 #ifdef HY4_UNIT_SCALE_ONE
@@ -262,6 +268,9 @@ void kernel_main() {
         cb_pop_front(cb_stat, 1);
     }
     send_failed = !hy4proj::atomics_flushed() || send_failed;
+#ifdef HY4_RD_STAMP
+    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(HY4_RD_STAMP)[3] = get_timestamp_32b();
+#endif
 #ifdef HY4_TIMING
     hy4proj::report_timing(hub_x, hub_y, status_addr, 0, hy4proj::now() - t0, scratch);
 #endif

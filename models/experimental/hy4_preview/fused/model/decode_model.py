@@ -324,9 +324,24 @@ class DecodeModel:
         self.sin = self.feed = None
         if feed is None:
             feed = os.environ.get("HY4_DM_FEED", "1") != "0"
+        # HY4_DM_PACK=1 (feed=True): ONE host write and ONE host read a pass (ends_fused.py Pack): the pass's step
+        # page, the draft steps' pages and the two forced-id pages are slots 0, 1, 2, 3, 4 of one tensor of 192-byte
+        # pages (wpack; _flush_pack writes it before a pass is queued); the ids the HEAD, the draft head and the
+        # draft steps' heads write are slots 0, 1, 2, 3 of one tensor of 64-byte pages (rpack; the pass's id read
+        # brings all of them). No kernel is changed. Off by default.
+        self.wpack = self.rpack = None
+        self._pack_read = (None, -1)  # (rpack as the pass's id read found it, the step it belongs to)
+        if feed and os.environ.get("HY4_DM_PACK", "0") == "1":
+            self.wpack = EF.Pack(mesh_device, slots=5, page_words=EF.PAGE_WORDS)
+            self.rpack = EF.Pack(mesh_device, slots=4, page_words=EF.ID_WORDS)
+            self.ids_out = self.rpack.view(0)
         if feed:
-            self.sin = EF.StepInputs.of_stack(st, self.max_positions)
-            self.feed = EF.StepFeed(self.ein, self.sin, self.ids_out, root_chip=st.topo.chip(st.topo.root))
+            page = None if self.wpack is None else self.wpack.view(0)
+            self.sin = EF.StepInputs.of_stack(st, self.max_positions, page=page)
+            self.feed = EF.StepFeed(
+                self.ein, self.sin, self.ids_out, root_chip=st.topo.chip(st.topo.root),
+                force=None if self.wpack is None else self.wpack.view(3),
+            )  # fmt: skip
         self._advance = None  # set_advance: what each row's position advances by after a pass (None: 1)
         self._foreign = False  # the pass's trace was handed out: someone may have replayed it (trace_id)
         self._pass = None  # the last pass's (tokens, positions): time_pass
@@ -339,6 +354,7 @@ class DecodeModel:
         # The host kept busy for most of the wait (serve/spin_wait.py SpinWait: target(live rows) -> seconds to spin
         # before the blocking read, note(live rows, the whole wait)); None: the thread sleeps in the read.
         self.spin = None
+        self.last_wait_s = None  # the last pass: seconds from the pass queued to its ids on the host
         self._root_tensors = {}  # id tensor -> the root chip's device tensor (kept: 32 objects are not made a read)
         self.kept = EF.logits_tensor(mesh_device) if keep_logits else None
         # the draft pass (mtp=True): the MTP layer's LayerState, its selection table and its head
@@ -360,7 +376,7 @@ class DecodeModel:
             self.mtp_state = st.layers[self.layers]
             assert len(st.layers) == self.layers + 1 and not self.mtp_state.full
             self.draft_head = EF.EndsHead(st, self.mtp_sites()["head"], stream, K=1)
-            self.draft_ids = EF.id_tensor(mesh_device)
+            self.draft_ids = EF.id_tensor(mesh_device) if self.rpack is None else self.rpack.view(1)
         ttnn.synchronize_device(mesh_device)
         if zero and self.own_stores:
             zero_fill(self.kv)
@@ -737,6 +753,7 @@ class DecodeModel:
                 s = step["sin"]
                 back = [p if p >= EF.IDLE_FROM else p - a for p, a in zip(s.held, s.steps)]
                 s.write([None if p >= EF.IDLE_FROM else p for p in back], steps=[0] * ROWS)
+            self._flush_pack()
         ttnn.synchronize_device(self.mesh)
         t0 = time.perf_counter()
         for _ in range(replays):
@@ -817,8 +834,15 @@ class DecodeModel:
         else:
             self.ein.launch(self.ids_in)
 
+    def _flush_pack(self) -> None:
+        """HY4_DM_PACK: the pass's pages in one host write, if any of them changed (before anything that reads them
+        is queued)."""
+        if self.wpack is not None:
+            self.wpack.flush()
+
     def _step(self, tokens, positions, after=None):
         active = self._inputs(tokens, positions)
+        self._flush_pack()
         t0 = time.perf_counter()
         if after is not None or not self.traced or self.steps == 0 or is_mock():
             self._launch(after)  # (the first step compiles every program)
@@ -852,6 +876,9 @@ class DecodeModel:
             if self.sync_before_read:
                 ttnn.synchronize_device(self.mesh)
             out = self.feed.read()
+            self.last_wait_s = time.perf_counter() - t0  # (from the pass queued to its ids on the host)
+            if self.rpack is not None:  # (the drafts' ids of this pass came with the same read)
+                self._pack_read = (self.feed.last_read, self.steps)
             if spin is not None:
                 spin.note(live, time.perf_counter() - t0)
         else:
@@ -968,6 +995,16 @@ class DecodeModel:
         assert self.mtp and self.steps == 0 and self.programs is None and self.draft_passes == 0
         assert self.mtp_state.sel is None and 0 <= int(steps) <= len(block.step_projs), steps
         self.draft_block = block
+        # the block input's status words are a range of the MoE hub core's arena copy and must be at rest between
+        # programs; with the second fabric link (fused/layer_attn AttnLayer(link2=)) the attention's P2 stages its
+        # second sender's ops in ranges of the same core's copy
+        from models.experimental.hy4_preview.fused.layer_attn import program as attn_program
+
+        if tuple(self.st.hub) == attn_program.SENDER2:
+            lo, hi = block.status_offset, block.status_offset + block.status_bytes
+            for attn in (self.st.a, self.st.a16):
+                for off, n in [] if attn is None else attn.s2_ranges():
+                    assert hi <= off or off + n <= lo, f"the block input's status words {lo, hi} under P2's staging {off, n}"
         self.draft_ranges = bool(ranges)
         self.draft_chain = chain or ("rows" if self.draft_ranges else "last")
         assert self.draft_chain in ("rows", "last") and (self.draft_chain == "last" or self.draft_ranges), chain
@@ -975,7 +1012,10 @@ class DecodeModel:
             a = self.st._set_of(self.mtp_state)
             self.draft_starts_page = a.page16([0] * ROWS, starts=True)
             self.draft_idle = a.page16([IDLE] * ROWS + [0] * ROWS)  # (a positions page on which no row appends)
-        self.draft_steps = [self._new_draft_step() for _ in range(int(steps))]
+        assert int(steps) <= 2 or self.rpack is None, "the packs have slots for two draft steps"
+        self.draft_steps = []
+        for _ in range(int(steps)):  # (a loop: a step's pack slots are numbered by the steps made before it)
+            self.draft_steps.append(self._new_draft_step())
         if self.draft_steps:
             self._write_step_rows({})
 
@@ -1002,7 +1042,7 @@ class DecodeModel:
             "positions": dram(tuple(a.positions.shape), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT),
             # (the range form reads no table: the step's selection is its positions page and the starts page)
             "sel": None if self.draft_ranges else dram((1, 1, 1 + ROWS, self.cfg.topk), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT),
-            "ids": EF.id_tensor(mesh),
+            "ids": EF.id_tensor(mesh) if self.rpack is None else self.rpack.view(2 + len(self.draft_steps)),
             "programs": None,
             "sin": None,
         }
@@ -1012,8 +1052,9 @@ class DecodeModel:
             # kernel in the step's IN program. No L1 tensor of a step is then written by the host.
             targets = dict(rope=step["rope"], positions=step["positions"], cs=step["cs"], step=None)
             step["sin"] = EF.StepInputs(
-                mesh, A.QUERY_HUB, targets, self.max_positions, chips=list(self.st.topo.chips), table=self.sin.table
-            )
+                mesh, A.QUERY_HUB, targets, self.max_positions, chips=list(self.st.topo.chips), table=self.sin.table,
+                page=None if self.wpack is None else self.wpack.view(1 + len(self.draft_steps)),
+            )  # fmt: skip
         return step
 
     @contextlib.contextmanager
@@ -1139,6 +1180,11 @@ class DecodeModel:
 
     def _read_root(self, tensor) -> list:
         """EF.read_ids(tensor, chip=self.root) with the root's device tensor kept."""
+        if isinstance(tensor, EF.PageView):  # (HY4_DM_PACK: from the pass's one read; a read of its own otherwise)
+            words, step = self._pack_read
+            if step != self.steps or words is None:
+                words = tensor.pack.read(self.root)
+            return [int(v) for v in words[EF._DRAM_BANKS * tensor.slot][:ROWS]]
         key = id(tensor)
         root = self._root_tensors.get(key)
         if root is None:

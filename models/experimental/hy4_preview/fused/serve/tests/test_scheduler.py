@@ -920,3 +920,24 @@ def test_spin_wait_tracks_the_pass():
         spin = s.target(8)
     assert 0.0350 < spin < 0.0356
     assert s.target(4) == 0.0  # another row count starts with its own probe
+
+
+def test_pass_log_names_every_device_call_of_a_prefill_pass():
+    """``Scheduler.pass_log``: one line BEFORE every device call of a prefill pass (the pass itself and the copies
+    around it) with the positions and the pass's ordinals, so a call that never returns is the file's last line."""
+    import io
+
+    cfg, eng, sched, client = make(start=False, kv_tokens=64 * FRAME, policy="prefill_first")
+    sched.pass_log = log = io.StringIO()
+    rng = np.random.default_rng(33)
+    r = client.send(rng.integers(0, 120000, 2 * cfg.chunk + 100).astype(np.int32), 4, ignore_eos=True)
+    sched.start()
+    assert client.wait(r) == ["length"]
+    sched.stop()
+    assert sched.fatal is None
+    lines = log.getvalue().splitlines()
+    passes = [l for l in lines if " prefill rid " in l]
+    assert len(passes) == 3 == sched.stats()["prefill_passes"]
+    assert f"positions 0 .. {cfg.chunk} of {2 * cfg.chunk + 100}" in passes[0] and "prefill pass 1 since the last decode pass, 1 since ready" in passes[0]
+    assert f"positions {2 * cfg.chunk} .. {2 * cfg.chunk + 100}" in passes[2] and "prefill pass 3 since the last decode pass, 3 since ready" in passes[2]
+    assert any(" copy_out rid " in l for l in lines[lines.index(passes[2]) :])

@@ -112,6 +112,47 @@ def test_attend_random(device, counts, fidelity):
         check_partials(cfg, got, rows, lists, q_lat, sink, layer, f"random {counts} {fidelity}", floor=0.99, op=op)
 
 
+RELAY = {
+    "all_64": [64] * 8,  # 2 slabs a row: one a converter core
+    "all_90": [90] * 8,  # 3 slabs
+    "all_128": [128] * 8,  # 4 slabs: two a core
+    "mixed": [64, 37, 128, 1, 200, 64, 0, 90],  # with a second chunk on the next S-block
+    "all_512": [512] * 8,  # 4 chunks a row: the relay slots are used again
+}
+
+
+@pytest.mark.parametrize("counts", list(RELAY))
+def test_attend_relay(device, counts, monkeypatch):
+    """The K relay of a two-converter S-block (kernels/sm_mcast.cpp SM_K_RELAY; HY4_SM_K_RELAY=1) against the
+    one-converter form on the same storage, selection and queries: the partials equal in every bit, the status
+    pages clean (the receivers' K buffer holds the same bytes in both forms)."""
+    import dataclasses
+
+    cfg = lo.SparseMlaConfig(rows_per_slot=4096, num_layers=2)
+    layer = 1
+    slots = cfg.users * cfg.num_layers
+    latent, rope = hs.random_latents(slots, cfg.rows_per_slot, cfg, seed=3)
+    kv, rows = hs.make_storage(device, cfg, slots, latent, rope)
+    lists = [hs.spread_ids(cfg, n, seed=20 + u) for u, n in enumerate(RELAY[counts])]
+    q_lat = torch.randn(cfg.users, cfg.heads, cfg.width, generator=torch.Generator().manual_seed(7))
+    one = run_attend(device, cfg, kv, rows, lists, q_lat, layer, FIDELITY["lofi"], SparseMla(cfg, device))
+    monkeypatch.setenv("HY4_SM_K_RELAY", "1")
+    cfg2 = dataclasses.replace(cfg, converters=2)
+    op2 = SparseMla(cfg2, device)
+    assert op2.k_relay
+    two = run_attend(device, cfg2, kv, rows, lists, q_lat, layer, FIDELITY["lofi"], op2)
+    again = run_attend(device, cfg2, kv, rows, lists, q_lat, layer, FIDELITY["lofi"], op2)
+    if one is None:
+        return
+    for name, got in (("first launch", two), ("second launch", again)):
+        o1, m1, s1, st1 = one
+        o2, m2, s2, st2 = got
+        assert (st2[:, :, 0] == STATUS_MAGIC).all() and (st2[:, :, 1] == 0).all(), f"relay {counts} {name}: status {st2[:, :, 1].tolist()}"
+        differ = int((o1 != o2).sum()) + int((m1 != m2).sum()) + int((s1 != s2).sum())
+        logger.info(f"HY4_SM relay [{counts}] {name}: {differ} values of the partials differ from the one-converter form")
+        assert differ == 0, f"relay {counts} {name}: {differ} values differ"
+
+
 # 16 token rows on the 8 S-blocks (PLAN.md of layer_attn, section 19): rows u and u + 8 queue on the same S-blocks
 ROWS16 = {
     "all_64": [64] * 16,
