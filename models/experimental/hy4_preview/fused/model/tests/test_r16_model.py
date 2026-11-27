@@ -40,7 +40,10 @@ STRIDE = 37  # conversation c is the golden text from token 37 c on
 
 def texts():
     """16 texts: the 3000-token golden's ids from 16 different offsets."""
-    ids = [int(t) for t in TD.golden_of(3000)["input_ids"]]
+    # (the text only: the 6-layer golden's ids serve a model of any depth)
+    g = TD.hf_harness.find_decode_golden(TD.LAYERS, 3000) or TD.hf_harness.find_decode_golden(6, 3000)
+    assert g is not None, f"no decode golden of a 3000-token prompt under {TD.hf_harness.GOLDEN_ROOT}"
+    ids = [int(t) for t in g["input_ids"]]
     assert len(ids) >= 15 * STRIDE + STEPS + 1
     return [ids[STRIDE * c :] for c in range(2 * ROWS)]
 
@@ -319,6 +322,9 @@ def one_run(rows, HALF, OUT, REF):
         # a decode golden on EVERY row at once (HY4_R16_GOLDEN: its prompt length; "": none): the rows start again at
         # position 0, the golden's tokens are fed, the golden's steps are compared
         gold = os.environ.get("HY4_R16_GOLDEN", "31")
+        if gold and TD.hf_harness.find_decode_golden(TD.LAYERS, int(gold)) is None:
+            logger.info(f"HY4_R16 {label}: no {TD.LAYERS}-layer decode golden of a {gold}-token prompt: no golden phase")
+            gold = ""
         if gold:
             g = TD.golden_of(int(gold))
             n, g_steps, g_ids = g["meta"]["prompt_len"], g["meta"]["steps"], g["input_ids"]
