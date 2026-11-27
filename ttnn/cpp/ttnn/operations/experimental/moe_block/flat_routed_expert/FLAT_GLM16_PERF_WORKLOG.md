@@ -1009,3 +1009,42 @@ the gate/up weight ring 48 blocks of 9216 B (FLAT_DUMP_PLAN also logs PLANSIZE).
 
 Multicast does not beat the snake here: one source per rectangle caps at the same injection rate as the snake's head
 and couples all 40 cores; more sources per rectangle collide. Not kept.
+
+### Multicast in isolation (zz_noc_bench/mcast_bench.py + mcast_kernel.cpp, MEASUREMENT ONLY)
+
+One sender streams 2000 pieces into a rectangle (CB slots on every receiver), zone around the stream and the final
+acknowledgement. Logical coordinates (grid 11 x 10): the flat expert's west rectangle 2..5 x 0..9 (40 cores) from
+the primary (1,4); the east one 8..10 x 0..7 (24) from (7,3). NOC0, NCRISC, 8704 B pieces (an x block row: 8 bfp8
+tiles) unless noted. GB/s of unique bytes a sender (1.35 GHz).
+
+| case | GB/s |
+|---|---|
+| unicast, 1 hop | 72-81 |
+| multicast to 1 / 4 (row) / 10 (column) / 20 / 40 cores, unlinked | 72 / 55 / 34 / 26-31 / 26.7 |
+| 40 cores, posted / acked, any depth of acks in flight (0, 4) | 26.4 / 26.1-26.7 (depth 1: 15.4) |
+| 40 cores, piece 2 / 4 / 16 / 32 KB, unlinked | 9.0 / 15.0 / 37.7 / 37.4 |
+| 40 cores, linked in groups of 4 / 8 / 16 / 64 / the whole stream | 49 / 60 / 68-70 / 76 / 79 |
+| 40 cores, 2 KB pieces linked 16 / 64 (unicast 2 KB: 35.5) | 25 / 27 |
+| east 24 cores unlinked / linked 16 / whole | 29 / 71 / 80 |
+| both primaries at once, each its rectangle, linked 16 / whole | 70 + 68 / 77 + 78 |
+| two senders into the same 40, unlinked / linked 16 / linked whole | 13 + 15 / 69 + 33 / 79 + 38 (serialized) |
+| NOC1 (corners swapped), 40 cores unlinked / linked 16 | 17 / 58 |
+
+Under weight-like DRAM load (dram_mix's role 3: N readers a bank on the free cores nearest each bank, 8 KB reads,
+2 in flight, NOC0; the readers alone: 504 GB/s):
+
+| case | multicast GB/s | DRAM readers GB/s |
+|---|---|---|
+| unicast stream (1 hop / across the rectangle), 12 a bank | 81 / 66 | 504 / 504 |
+| NOC0 multicast to 40, linked whole / 16 / unlinked, 12 a bank | 52 / 49 / 25 | 338 / 340 / 375 |
+| NOC1 multicast to 40, linked 16, 12 a bank | 58 | 380 |
+| (4 a bank: NOC0 linked whole / 16 / unlinked, NOC1 linked 16) | 79 / 69 / 27 / 58 | |
+
+- Each unlinked multicast packet pays a large fixed cost (path setup and teardown over the rectangle): 26 GB/s at
+  8.7 KB to 40 cores, growing with the rectangle, not with posted / acked or acks in flight. Linking packets keeps
+  the path: 16 a group ~69 GB/s, the whole stream 79 - the unicast rate. Small pieces stay slow even linked (issue).
+- Two senders into one rectangle serialize (a linked stream holds the path); different rectangles run side by side.
+- A multicast costs the DRAM readers 25-33% (504 -> 338-380 GB/s), on NOC0 and on NOC1 alike; a unicast stream of
+  the same bytes costs them nothing. Under that load the NOC0 multicast itself drops to ~40-52 GB/s; NOC1 holds 58.
+- The op's FLAT_X_MCAST=7 (linked within a super-block: 8 packets, ~60 GB/s alone) issued at ~53 GB/s in the op -
+  consistent; its loss was the 40-core lockstep, and it would also take a quarter of the weight stream.
