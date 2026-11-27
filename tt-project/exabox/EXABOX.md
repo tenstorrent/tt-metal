@@ -223,6 +223,19 @@ behind it. On 11-27 between 01:35 and 03:16 PST six trees were built with the bu
   of ours is pending; a device job's node choice does not count pending scoring jobs. A running scoring job
   still holds its node until it ends (at most 30 min). `alloc.log` has a `yield` line for each change. Clear one
   by hand: `scontrol update JobId=<our scoring job> Dependency=`.
+- Scoring on a node that takes no device job of ours (task #849, coordinator 10:05 PST 11-27): `FH_CPU_ONLY` in
+  `remote/fh-lib.sh` lists keep-off nodes whose host is fine (bh-glx-120-a07u08: 8 of 32 chips read 0xffffffff,
+  which a job that opens no device does not see; job 241787 loaded the scoring environment there). A `--mode cpu`
+  job with `--node auto` takes such a node first while it is idle or runs a job of ours, with no dependency on
+  device jobs, even when scoring already uses its `FH_SCORE_NODES` nodes; it never queues there behind another
+  user's job, and the node counts in the 4-node limit. Device and build jobs stay off it (`FH_KEEP_OFF`).
+  `submit.sh move` takes pending scoring jobs there too. Off again: empty `FH_CPU_ONLY`, sync (any submit, or
+  `submit.sh move`), then `submit.sh move <ids>` for what still pends there.
+- Re-pointing a pending job by hand: the cluster's submit filter gives every job an exclude list (`ExcNodeList`:
+  the bh_wan_machines nodes it did not ask for). `scontrol update JobId=<id> ReqNodeList=<node>` alone leaves the
+  job pending with reason `BadConstraints` when the new node is on that list (job 241787, 10:34 PST 11-27); take
+  the node off first (`scontrol update JobId=<id> ExcNodeList=<the list without it>`). `fh-move.sh` does both
+  (`fh_unexclude` in `remote/fh-lib.sh`).
 - At most 4 nodes for all of FastH3 at any time (2 until 04:15 PST 11-27), counted for the whole account and
   across all callers (submits are serialised by a lock on the cluster): bh-glx-120-a07u08 and a07u02, then the
   staged ones (`FH_STAGED` in `remote/fh-lib.sh`: bh-glx-120-a09u08, bh-glx-120-a06u08, bh-glx-120-a09u02, and
@@ -398,7 +411,7 @@ blx04 serves users and scores at most 4 clips at once; the rest runs here. `harn
 sends a list with more than 4 clips left to exabox by itself (`--exabox` forces it, `--local` keeps it on blx04);
 `harness/bin/fasth3-score-exabox` is the driver. It copies the clips to `score/<run>/b<k>/clips/`, submits one
 job per batch with `fh-submit.sh --mode cpu` (at most 2 at a time, so device jobs keep room under the 4-node
-limit), polls once a minute over the shared connection, fetches the logs into the list's log files and
+limit; the job goes to bh-glx-120-a07u08 first, a node that takes no device job of ours: `FH_CPU_ONLY` under Rules), polls once a minute over the shared connection, fetches the logs into the list's log files and
 refreshes `JOBS.md`. On the node `remote/fh-score-run.py` runs the same `fasth3-score-clip.py` blx04 runs, 2
 threads per process, up to 24 processes at once (2 CPUs and 9 G each), the fast dimensions of a clip in one
 process and `motion_smoothness` and `dynamic_degree` each in their own. A batch that runs out of time exits 75
@@ -447,7 +460,7 @@ is the exception: 4236 with 2824 free); only root can change it.
 |---|---|---|---|
 | bh-glx-120-b05u08 | bh_wan_machines | 241723 | out: 0 MiB of hugepages free (1412 pages, 0 free); 510 G memory free |
 | bh-glx-120-b04u08 | bh_wan_machines | 241727 | out: 0 MiB of hugepages free |
-| bh-glx-120-a07u08 | bh_wan_machines | 241724 | stays on the keep-off list: 8 of 32 chips still read 0xffffffff |
+| bh-glx-120-a07u08 | bh_wan_machines | 241724 | stays on the keep-off list: 8 of 32 chips still read 0xffffffff; takes our scoring (CPU-only) jobs since 10:35 PST 11-27 (`FH_CPU_ONLY`, check job 241787: environment loads, 56 CPUs, 322 G memory available) |
 | bh-glx-120-a09u08 | bh_wan_machines | 241735 | out: 5 G of memory available, 64 G needed |
 | bh-glx-110-a08u14 | bh_110a_sc16 | 241746 | out: 0 MiB of hugepages free |
 | bh-glx-110-c04u02 | bh_sc36_5 | 241747 | out: 0 MiB of hugepages free |

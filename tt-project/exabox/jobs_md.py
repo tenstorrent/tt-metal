@@ -52,7 +52,8 @@ print("Written by `tt-project/exabox/submit.sh` from the cluster's records (`/da
 print("do not edit by hand. Times are America/Los_Angeles. Every job is one whole node, taken by sbatch and ended by itself.\n")
 print("The node: `--node auto` is the default and is right for every job whose files are under /data/smarton/fasth3/ (all of")
 print("ours: every node mounts it). Name a node only to compare a number with an earlier job on that node. Our scoring")
-print("jobs wait for our pending device jobs that ask for the same node (EXABOX.md, order among our own jobs).\n")
+print("jobs wait for our pending device jobs that ask for the same node (EXABOX.md, order among our own jobs), and take")
+print("bh-glx-120-a07u08 first while it is idle or runs a job of ours: it takes our CPU-only jobs and no device job.\n")
 print("| job | node | partition | kind | start | end | state | purpose |")
 print("|---|---|---|---|---|---|---|---|")
 for jid in sorted(jobs, key=lambda x: (len(x), x)):
