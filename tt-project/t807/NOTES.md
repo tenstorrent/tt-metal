@@ -48,9 +48,26 @@ steps after the arm's dense steps. Whole clip = to_step1 + later steps + after_d
 Caveat for the 10 s row (#794): at 243 frames with Sol on, this tree's output is not repeatable gen to gen (the fix
 is #794's, not in 60a701ca). The 10 s row is a timing row; its quality numbers are not a verdict.
 
+## Partial VBench (`vb807.sh`, detached as `vb807`; CPU only, nice 19)
+
+Runs beside the chain in #707's VBench venv (`/home/smarton/fasth3/data/t707/vbench_env`, read-only use). It takes
+the v1.0 dense clips as soon as the dense arm is done, and after `eval-v1.done` every Sol arm of `out/v1/eval.json`
+that misses the gate (5 seeds, both forward counts). "Partial" = subject_consistency, background_consistency and
+imaging_quality for both forward counts, plus motion_smoothness at 8 forwards; dynamic_degree (19 min a clip) is
+left out. Results `/home/smarton/fasth3/data/t807/vb/<cell>_<arm>_s<seed>.<set>.log`; summary `vbench-v1.md` and
+`vb/vbench.json` (`vbsum807.py`); end marker `vb807.done`. Rule (#707's, fixed before any figure was seen): within
+spread if |gap| <= dense's seed sd; lower or higher if beyond it and over 2 x the gap's standard error.
+beta7 has seeds 0-1 only, so no VBench there: PSNR, PCC, audio cosine and stills only.
+
+## Jobs
+
+- blx04 broker job 803: `v1` line, try 1 (submitted 04:16 PST 11-27). Later ids: `chain807.results`.
+
 ## Next step at a wake
 
-1. `cat tt-project/t807/chain807.results`; `cat tt-project/t807/eval-v1.md` once `eval-v1.done` exists.
-2. For each arm that misses PSNR: partial VBench on the 5 seeds against dense (t707 tooling) and the contact sheet
-   (`eval807.py --ckpt v1 --stills`, sheets under `out/v1/stills/`).
-3. After `chain807.done`: `eval-final.md`, then the report (result.json `message`) and `ttp obligation receipt o130`.
+1. `cat tt-project/t807/chain807.results`; `cat tt-project/t807/eval-v1.md` once `eval-v1.done` exists; `fit.json`.
+   In the first v1 job's log (`out/v1/batch/run.log`) check that the weight cache hit and the density read-back worked.
+2. `cat tt-project/t807/vbench-v1.md`; contact sheets: `eval807.py --ckpt v1 --stills` (sheets under
+   `out/v1/stills/`), view them. 'Quality-safe' = VBench within dense's seed spread and no visible loss in stills.
+3. After `chain807.done` and `vb807.done`: `eval-final.md`, then the report (result.json `message`) and
+   `ttp obligation receipt o130`. If `vb807` or the chain died: relaunch the same command (both skip finished work).
