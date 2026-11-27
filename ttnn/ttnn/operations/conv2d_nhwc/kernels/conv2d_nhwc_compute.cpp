@@ -31,6 +31,7 @@
 
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/matmul.h"
+#include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/tilize_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/matmul_block_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/reblock_untilize_helpers.hpp"
@@ -71,6 +72,94 @@ constexpr uint32_t in0_num_subblocks = block_m_tiles / out_subblock_h;
 constexpr uint32_t in1_num_subblocks = block_n_tiles / out_subblock_w;
 constexpr uint32_t num_main_k_blocks = num_tap_groups * chunks_per_tap;
 
+// ---- tilize_from_window (Perf 1; measured conv2d-009 134.2 -> 128.1 us, conv2d-013 43.7 -> 28.0 us) ----
+// Each A panel (one M-tile = 32 consecutive output pixels of one output row, x one tap) is a run of 32
+// window slots at slot stride: exactly the RM block the tilize unpacker reads (row stride = the
+// panel width). So compute tilizes it in place from the window instead of from a reader-gathered copy
+// in cb_im2col_rows. Raw LLK bypass of compute_kernel_lib::tilize: the helper only tilizes from the
+// FRONT of its input CB (wait / pop per block, the unpack address is the CB read pointer); here the
+// source is an arbitrary offset inside a resident CB page (the window) that must not be popped per
+// panel. The block itself is the helper's own tilize_block / fast_tilize_block body; only the unpack
+// source address is moved (the window CB's read pointer, UNPACK thread only, restored afterwards).
+constexpr bool tfw = get_named_compile_time_arg_val("tilize_from_window") != 0;
+constexpr uint32_t cb_window_cache = get_named_compile_time_arg_val("cb_window_cache");
+constexpr uint32_t cb_fill_constants = get_named_compile_time_arg_val("cb_fill_constants");
+constexpr uint32_t tfw_e_act = get_named_compile_time_arg_val("e_act");
+constexpr uint32_t tfw_slot16 = get_named_compile_time_arg_val("tap_stride") * tfw_e_act / 16;
+// Unpack row stride of a window panel, in tiles: consecutive matmul rows are s_w slots apart.
+constexpr uint32_t tfw_stride_tiles = conv2d_nhwc::c_s_w * get_named_compile_time_arg_val("tap_stride") / 32;
+constexpr uint32_t tfw_cache_cols = get_named_compile_time_arg_val("cache_cols");
+constexpr uint32_t tfw_row_pitch = get_named_compile_time_arg_val("row_pitch");
+constexpr bool tfw_has_bias = get_named_compile_time_arg_val("has_bias") != 0;
+constexpr uint32_t tfw_k_block_pages = block_m_tiles * block_k_tiles;
+static_assert(!tfw || get_named_compile_time_arg_val("tap_stride") % 32 == 0, "tfw: tile-multiple window slots");
+
+struct TfwUnit {
+    bool wait_window = false;     // this unit starts a new window (reader pushed it)
+    bool release_window = false;  // the next unit refills (or there is none): pop after the last K-block
+    uint32_t valid_h = 0, valid_w = 0, pitch = 0;
+};
+
+ALWI void tilize_from_window_block(uint32_t block, const TfwUnit& wu) {
+    // Same tilize flavour the helper would pick for this CB pair. BH fast tilize needs >= 2-tile
+    // blocks (a 1-wide block falls back to the plain tilize, as in the helper).
+    constexpr bool use_fast =
+        compute_kernel_lib::can_use_fast_tilize<k_block_chunk_tiles, cb_window_cache, cb_im2col_tiles>() &&
+        k_block_chunk_tiles >= 2;
+    const bool is_bias = tfw_has_bias && block >= num_main_k_blocks;
+    // Bias block: the ones panel in cb_fill_constants is a dense panel (row stride = chunk width).
+    const uint32_t stride_tiles = is_bias ? k_block_chunk_tiles : tfw_stride_tiles;
+    reconfig_data_format_srca(cb_window_cache);
+    pack_reconfig_data_format(cb_im2col_tiles);
+    if constexpr (use_fast) {
+        fast_tilize_init(cb_window_cache, stride_tiles, cb_im2col_tiles);
+    } else {
+        tilize_init(cb_window_cache, stride_tiles, cb_im2col_tiles);
+    }
+    cb_reserve_back(cb_im2col_tiles, tfw_k_block_pages);
+    [[maybe_unused]] uint32_t win16 = 0, ones16 = 0;
+    UNPACK((win16 = get_local_cb_interface(cb_window_cache).fifo_rd_ptr));
+    UNPACK((ones16 = get_local_cb_interface(cb_fill_constants).fifo_rd_ptr + tfw_slot16));
+    const uint32_t tap_group = is_bias ? 0 : block / chunks_per_tap;
+    const uint32_t chunk = is_bias ? 0 : block - tap_group * chunks_per_tap;
+    const uint32_t chunk16 = chunk * k_block_chunk_tiles * 32 * tfw_e_act / 16;
+    const uint32_t taps_left = num_taps - tap_group * k_block_taps;
+    const uint32_t real_taps = is_bias ? 1 : (taps_left < k_block_taps ? taps_left : k_block_taps);
+    for (uint32_t mt = 0; mt < block_m_tiles; ++mt) {
+        const uint32_t q0 = mt * 32;
+        const uint32_t r = q0 / wu.pitch;
+        const uint32_t c0 = q0 - r * wu.pitch;
+        if (r >= wu.valid_h || c0 >= wu.valid_w) {
+            continue;  // padding tile-row: its output tile-row is never stored
+        }
+        for (uint32_t lt = 0; lt < real_taps; ++lt) {
+            [[maybe_unused]] uint32_t src16 = ones16;
+            if (!is_bias) {
+                const uint32_t t = tap_group * k_block_taps + lt;
+                const uint32_t i = t / conv2d_nhwc::c_k_w;
+                const uint32_t j = t - i * conv2d_nhwc::c_k_w;
+                const uint32_t slot = (r * conv2d_nhwc::c_s_h + i * conv2d_nhwc::c_d_h) * tfw_cache_cols +
+                                      c0 * conv2d_nhwc::c_s_w + j * conv2d_nhwc::c_d_w;
+                src16 = win16 + slot * tfw_slot16 + chunk16;
+            }
+            UNPACK((get_local_cb_interface(cb_window_cache).fifo_rd_ptr = src16));
+            const uint32_t out_idx = (mt * k_block_taps + lt) * k_block_chunk_tiles;
+            if constexpr (use_fast) {
+                fast_tilize_block(cb_window_cache, k_block_chunk_tiles, cb_im2col_tiles, 0, out_idx);
+            } else {
+                tilize_block(cb_window_cache, k_block_chunk_tiles, cb_im2col_tiles, 0, out_idx);
+            }
+        }
+    }
+    UNPACK((get_local_cb_interface(cb_window_cache).fifo_rd_ptr = win16));
+    cb_push_back(cb_im2col_tiles, tfw_k_block_pages);
+    if constexpr (use_fast) {
+        fast_tilize_uninit(cb_window_cache, cb_im2col_tiles, stride_tiles);
+    } else {
+        tilize_uninit(cb_window_cache, cb_im2col_tiles);
+    }
+}
+
 // tilize_im2col_block: block_m_tiles * k_block_taps panels of k_block_chunk_tiles tiles each, in
 // (tile-row, tap) order, so the tilized K-block is tile-row-major with row stride block_k_tiles.
 // With TILE input, K-block 0 of a window-refilling unit first runs untilize_window_tiles.
@@ -80,6 +169,7 @@ constexpr uint32_t num_main_k_blocks = num_tap_groups * chunks_per_tap;
 struct TilizeIm2colBlock {
     uint32_t window_tile_blocks = 0;  // this unit's own fill (first unit of the core only)
     uint32_t next_tile_blocks = 0;    // the next unit's fill, untilized before the last K-block
+    TfwUnit tfw_unit{};
     ALWI void operator()(uint32_t block, uint32_t /*num_blocks*/, bool /*is_last*/) const {
         if constexpr (packer_l1_acc) {
             // The helper leaves the packer's L1 accumulation armed after a K-block's spill (it
@@ -89,13 +179,36 @@ struct TilizeIm2colBlock {
         }
         if constexpr (in_tiled && !tile_direct) {
             if (block == 0 && window_tile_blocks > 0) {
+                MaybeDeviceZoneScope("compute_untilize_fill");  // incl. waits on the reader's tile reads
                 compute_kernel_lib::untilize<in_ct_block, cb_input_tiles, cb_input_rows>(window_tile_blocks);
             }
-            if (block == num_k_blocks - 1 && next_tile_blocks > 0) {
+            if (!tfw && block == num_k_blocks - 1 && next_tile_blocks > 0) {
+                MaybeDeviceZoneScope("compute_untilize_fill");  // lookahead: next unit's fill
                 compute_kernel_lib::untilize<in_ct_block, cb_input_tiles, cb_input_rows>(next_tile_blocks);
             }
         }
-        if constexpr (!tile_direct) {
+        if constexpr (tfw) {
+            if (block == 0 && tfw_unit.wait_window) {
+                MaybeDeviceZoneScope("compute_window_wait");  // starved: the reader has not pushed the window
+                cb_wait_front(cb_window_cache, 1);
+            }
+            {
+                ConvKBlockZone("compute_tilize");  // tilize payload (from the resident window)
+                tilize_from_window_block(block, tfw_unit);
+            }
+            if (block == num_k_blocks - 1 && tfw_unit.release_window) {
+                cb_pop_front(cb_window_cache, 1);
+            }
+            if constexpr (in_tiled) {
+                // Lookahead untilize of the next unit's fill AFTER this window is released: with a
+                // single window the reader can only place that fill once the window is free.
+                if (block == num_k_blocks - 1 && next_tile_blocks > 0) {
+                    MaybeDeviceZoneScope("compute_untilize_fill");
+                    compute_kernel_lib::untilize<in_ct_block, cb_input_tiles, cb_input_rows>(next_tile_blocks);
+                }
+            }
+        } else if constexpr (!tile_direct) {
+            ConvKBlockZone("compute_tilize");  // incl. the wait on the reader's gathered K-block
             compute_kernel_lib::tilize<k_block_chunk_tiles, cb_im2col_rows, cb_im2col_tiles>(
                 block_m_tiles * k_block_taps);
         }
@@ -151,6 +264,7 @@ void kernel_main() {
         in0_num_subblocks, in1_num_subblocks, out_subblock_h, out_subblock_w, block_k_tiles, num_k_blocks);
 
     for (uint32_t u = 0; u < num_units; ++u) {
+        MaybeDeviceZoneScope("compute_unit");  // tilize + matmul + output pack of one unit
         TilizeIm2colBlock pre_k_block{};
         if constexpr (in_tiled && !tile_direct) {
             auto fill_blocks = [&](uint32_t local) -> uint32_t {
@@ -165,6 +279,15 @@ void kernel_main() {
                 pre_k_block.window_tile_blocks = fill_blocks(0);
             }
             pre_k_block.next_tile_blocks = fill_blocks(u + 1);
+        }
+        if constexpr (tfw) {
+            const auto mb = conv2d_nhwc::decode_m_block(conv2d_nhwc::unit_m_block(first_unit + u));
+            pre_k_block.tfw_unit.wait_window = conv2d_nhwc::unit_fills_window(first_unit + u, u);
+            pre_k_block.tfw_unit.release_window =
+                u + 1 >= num_units || conv2d_nhwc::unit_fills_window(first_unit + u + 1, u + 1);
+            pre_k_block.tfw_unit.valid_h = mb.valid_h;
+            pre_k_block.tfw_unit.valid_w = mb.valid_w;
+            pre_k_block.tfw_unit.pitch = tfw_row_pitch != 0 ? tfw_row_pitch : mb.valid_w;
         }
         if constexpr (out_tiled) {
             matmul_block<

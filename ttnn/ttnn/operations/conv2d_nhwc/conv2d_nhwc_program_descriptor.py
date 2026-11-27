@@ -121,6 +121,7 @@ TILE_DIRECT = 1
 L1_BUDGET_FRACTION = 0.85
 
 FORCE_REGIME_ENV = "TT_CONV2D_NHWC_FORCE_REGIME"
+KB_ZONES_ENV = "TT_CONV2D_NHWC_KB_ZONES"  # perf: enable the per-K-block device-profiler zones
 LOG_PLAN_ENV = "TT_CONV2D_NHWC_LOG_PLAN"  # debug: print the solved plan per call
 
 
@@ -330,6 +331,21 @@ def _staging_px(g, num_banks):
     """window_staging_px: sticks per staging half = num_banks bank runs of equal length."""
     run = max(1, min(WINDOW_STAGING_MAX_RUN, WINDOW_STAGING_TARGET_BYTES // (_in_page_bytes(g) * num_banks)))
     return num_banks * run
+
+
+# Perf 1 tilize_from_window: compute tilizes every A panel straight out of the R1 window (no reader
+# gather, no cb_im2col_rows). Two whole-window pages when they fit the solved footprint, else one.
+TFW_WINDOW_DEPTH = 2
+
+
+def _tfw_applies(g, plan, out_tiled, chunks_per_tap):
+    """Every A panel (32 matmul rows x one chunk of a tap slot) is 32 window slots at a uniform stride
+    (s_w slots) that is a whole number of tiles wide: window regime, tile-multiple slots, and every
+    M-tile inside one output row (TILE-output row pitch, or 32-aligned flat rows). The one carve-out
+    (inexpressible, not measured): RM output whose 32-row M-tile spans two output rows — its panel rows
+    are not at one uniform stride, so a single strided tilize cannot read them; those keep the gather."""
+    rows_aligned = out_tiled or (plan.block_w_out % 32 == 0 and g.W_out % 32 == 0)
+    return bool(plan.regime == "window" and g.tap_stride % 32 == 0 and rows_aligned)
 
 
 def _cb_layout(g, regime, bh, bw, block_n, block_k, has_bias, fm, num_banks, weight_depth=WEIGHT_DEPTH):
@@ -821,6 +837,24 @@ def create_program_descriptor(
         g, plan.regime, plan.block_h_out, plan.block_w_out, bn, bk, has_bias, fm, num_banks, plan.weight_depth
     )
     assert sum(p * n for p, n in layout.values()) == plan.l1_bytes
+    # tilize_from_window: compute tilizes the A panels straight out of the R1 window (no reader gather,
+    # no cb_im2col_rows). The window becomes whole-window pages (fill N+1 lands while compute still
+    # tilizes from fill N when two fit). Same plan as the gather path: the footprint only shrinks
+    # (cb_im2col_rows out, at most one extra window in, checked against the budget), and the freed L1
+    # is not re-spent by the solve.
+    tfw = _tfw_applies(g, plan, out_tiled, chunks_per_tap)
+    tfw_window_depth = 1
+    if tfw:
+        rows, cols = plan.cache_rows, plan.cache_cols
+        window_bytes = rows * cols * g.tap_stride * g.e_act
+        p_rows, n_rows = layout.pop(CB_IM2COL_ROWS)
+        # A second window (fill N+1 overlapping compute on fill N) only when it fits the solve's budget;
+        # else one window: the reader refills it once compute has tilized its last K-block from it.
+        rest = plan.l1_bytes - p_rows * n_rows - window_bytes
+        tfw_window_depth = TFW_WINDOW_DEPTH if rest + TFW_WINDOW_DEPTH * window_bytes <= budget else 1
+        layout[CB_WINDOW_CACHE] = (window_bytes, tfw_window_depth)
+    if os.environ.get(LOG_PLAN_ENV):
+        print(f"conv2d_nhwc tilize_from_window={int(tfw)} window_depth={tfw_window_depth}")
     cbs = [
         ttnn.CBDescriptor(
             total_size=page_size * num_pages,
@@ -930,6 +964,8 @@ def create_program_descriptor(
         weight_resident=int(_weight_resident(g, num_n_blocks, num_k_blocks, plan.weight_depth, weight_mcast)),
         bank_run_piece=max(1, BANK_RUN_PIECE_BYTES // in_page_bytes),
         out_write_batch=_out_write_batch(g, plan.regime, bm, fm) if bank_run else 1,
+        tilize_from_window=int(tfw),
+        tfw_window_depth=tfw_window_depth,
         zero_im2col_ring=int(plan.regime == "direct" or (out_tiled and g.W_out % 32 != 0)),
     )
     named = list(common.items())
@@ -942,6 +978,8 @@ def create_program_descriptor(
         else ttnn.TensorAccessorArgs().get_compile_time_args()
     )
     writer_ct = list(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args())
+    # TILE-input window fill: the writer reads the fill tiles (input accessor after the output's).
+    writer_ct += ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args()
 
     reader_rt = ttnn.RuntimeArgs()
     writer_rt = ttnn.RuntimeArgs()
@@ -953,7 +991,7 @@ def create_program_descriptor(
     for core, first, count in assignment:
         own_row, own_slice = shard.own.get((core.x, core.y), (NO_SHARD, NO_SHARD))
         reader_rt[core.x][core.y] = [in_addr, w_addr, b_addr, first, count, own_row, own_slice]
-        writer_rt[core.x][core.y] = [out_addr, first, count]
+        writer_rt[core.x][core.y] = [out_addr, first, count, in_addr, own_row, own_slice]
         compute_rt[core.x][core.y] = [count, first]
 
     cfg = ttnn.ComputeConfigDescriptor()
@@ -972,6 +1010,8 @@ def create_program_descriptor(
         modes[CB_MATMUL_PARTIALS] = ttnn.UnpackToDestMode.UnpackToDestFp32
         cfg.unpack_to_dest_mode = modes
 
+    # Opt-in per-K-block stage zones (kernels/conv2d_nhwc_common.hpp ConvKBlockZone).
+    zone_defines = [("CONV2D_NHWC_KB_ZONES", "1")] if os.environ.get(KB_ZONES_ENV) else []
     reader = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "conv2d_nhwc_reader.cpp"),
         core_ranges=all_cores,
@@ -979,6 +1019,7 @@ def create_program_descriptor(
         named_compile_time_args=named,
         runtime_args=reader_rt,
         config=ttnn.ReaderConfigDescriptor(),
+        defines=zone_defines,
     )
     writer = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "conv2d_nhwc_writer.cpp"),
@@ -987,6 +1028,7 @@ def create_program_descriptor(
         named_compile_time_args=named,
         runtime_args=writer_rt,
         config=ttnn.WriterConfigDescriptor(),
+        defines=zone_defines,
     )
     compute = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "conv2d_nhwc_compute.cpp"),
@@ -995,6 +1037,7 @@ def create_program_descriptor(
         named_compile_time_args=named,
         runtime_args=compute_rt,
         config=cfg,
+        defines=zone_defines,
     )
     if g.sharded:
         # Zero-copy: the own shard is consumed in place (globally allocated over the input buffer).

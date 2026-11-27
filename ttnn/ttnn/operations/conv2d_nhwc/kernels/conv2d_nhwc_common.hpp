@@ -11,6 +11,19 @@
 
 #include <cstdint>
 
+#include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
+
+// Stage zones (permanent, Perf 1). Per-unit / per-fill zones are always on (MaybeDeviceZoneScope).
+// Per-K-block zones sit in a loop that runs up to hundreds of times per core and, under the device
+// profiler, each execution costs markers + cycles (measured: conv2d-031 6.93 -> 7.64 us, conv2d-012
+// 20.3 -> 24.7 us with them always on), so they are opt-in: the host defines CONV2D_NHWC_KB_ZONES when
+// TT_CONV2D_NHWC_KB_ZONES=1 is set. Free either way when the profiler is off.
+#ifdef CONV2D_NHWC_KB_ZONES
+#define ConvKBlockZone(name) MaybeDeviceZoneScope(name)
+#else
+#define ConvKBlockZone(name)
+#endif
+
 namespace conv2d_nhwc {
 
 constexpr uint32_t c_img_h = get_named_compile_time_arg_val("img_h");

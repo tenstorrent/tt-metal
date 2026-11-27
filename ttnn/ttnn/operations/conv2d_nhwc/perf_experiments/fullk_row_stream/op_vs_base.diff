@@ -1,0 +1,336 @@
+Binary files base/__pycache__/__init__.cpython-310.pyc and op/__pycache__/__init__.cpython-310.pyc differ
+Binary files base/__pycache__/conv2d_nhwc.cpython-310.pyc and op/__pycache__/conv2d_nhwc.cpython-310.pyc differ
+Binary files base/__pycache__/conv2d_nhwc_program_descriptor.cpython-310.pyc and op/__pycache__/conv2d_nhwc_program_descriptor.cpython-310.pyc differ
+diff -ru base/conv2d_nhwc_program_descriptor.py op/conv2d_nhwc_program_descriptor.py
+--- base/conv2d_nhwc_program_descriptor.py	2026-11-27 16:04:21.079386456 +0000
++++ op/conv2d_nhwc_program_descriptor.py	2026-11-27 16:31:11.033284118 +0000
+@@ -288,7 +288,7 @@
+
+
+ def _fill_rows_ring(fm):
+-    return FILL_RING_BATCHES * _fill_batch(fm)
++    return (int(os.environ.get("FULLK_FILL_RING_BATCHES", "0") or 0) or FILL_RING_BATCHES) * _fill_batch(fm)
+
+
+ def _fill_tiles_ring(fm, cache_rows, cache_cols):
+@@ -332,6 +332,53 @@
+     return num_banks * run
+
+
++def _gather_rows(g, regime, bm, fm, bk):
++    """fullk_row_stream: A tile-rows per reader push (FULLK_GATHER_ROWS env; 0 / unset = bm, one push
++    per K-block as before): the largest divisor of bm <= the knob."""
++    cap = int(_env("FULLK_GATHER_ROWS") or 0)
++    # Only a full-K block streams its rows (with several K-blocks the per-K-block double buffer stays).
++    if cap <= 0 or regime == "tiles" or _pointwise_direct(g, regime, fm) or bk < g.K_band_tiles:
++        return bm
++    return max(d for d in range(1, min(cap, bm) + 1) if bm % d == 0)
++
++
++def _rows_ring(g, regime, bm, fm, bk):
++    """cb_im2col_rows depth in row groups (FULLK_RING env, tile-rows; default IM2COL_ROWS_DEPTH blocks)."""
++    gr = _gather_rows(g, regime, bm, fm, bk)
++    if gr == bm:
++        return IM2COL_ROWS_DEPTH
++    want = int(_env("FULLK_RING") or 0)
++    if want < 0:
++        return bm // gr  # one whole block
++    if want == 0:
++        return IM2COL_ROWS_DEPTH * (bm // gr)
++    return max(1, want // gr)
++
++
++_FULLK_OFF = [False]  # policy 2: the extent solve runs with the baseline CB layout
++
++
++def _env(name):
++    return "0" if _FULLK_OFF[0] else os.environ.get(name, "0")
++
++
++def _slim_partials():
++    return _env("FULLK_SLIM_PARTIALS") == "1"
++
++
++BF8_TILE_BYTES = 1088
++
++
++def _a_bf8(fm):
++    """FULLK_A_BF8: tilize the im2col A operand to bfloat8_b. Lossless only when the activation is
++    already bfloat8_b TILE input (an A row's 16-channel exponent groups are the input tile's groups)."""
++    return _env("FULLK_A_BF8") == "1" and fm.in_tiled and fm.t_in == BF8_TILE_BYTES
++
++
++def _a_tile_bytes(fm):
++    return BF8_TILE_BYTES if _a_bf8(fm) else fm.t_act
++
++
+ def _cb_layout(g, regime, bh, bw, block_n, block_k, has_bias, fm, num_banks, weight_depth=WEIGHT_DEPTH):
+     """Single source of truth for every CB's (page_size, num_pages), keyed by CB index.
+
+@@ -356,12 +403,16 @@
+             CB_MATMUL_PARTIALS: (t_p, bm * block_n),
+             CB_OUTPUT_ROWS: (t_out, OUTPUT_ROWS_DEPTH * out_group * block_n),
+         }
++    nkb = _cdiv(g.num_taps, taps) * _cdiv(g.tap_tiles, chunk) + has_bias
++    # fullk_row_stream: a single full-K block with TILE output packs straight to cb_output_rows; the
++    # partials CB is never written (one page kept for the helper's CB binding).
++    partial_pages = 1 if (_slim_partials() and nkb == 1 and fm.out_tiled) else bm * block_n
+     layout = {
+         CB_FILL_CONSTANTS: (slot + has_bias * chunk * t_act, 1),  # zero row + bias ones-panel
+-        CB_IM2COL_ROWS: (t_act, IM2COL_ROWS_DEPTH * bm * bk),
+-        CB_IM2COL_TILES: (t_act, bm * bk),
++        CB_IM2COL_ROWS: (t_act, _rows_ring(g, regime, bm, fm, bk) * _gather_rows(g, regime, bm, fm, bk) * bk),
++        CB_IM2COL_TILES: (_a_tile_bytes(fm), bm * bk),
+         CB_WEIGHT_TILES: (t_w, weight_depth * bk * block_n),
+-        CB_MATMUL_PARTIALS: (t_p, bm * block_n),
++        CB_MATMUL_PARTIALS: (t_p, partial_pages),
+         CB_OUTPUT_ROWS: (t_out, OUTPUT_ROWS_DEPTH * out_group * block_n),
+     }
+     if regime == "window":
+@@ -546,7 +597,13 @@
+             units = m_blocks * g.num_bands * nnb
+             upc = _cdiv(units, num_cores)
+             sb_h, sb_w = _subblock(bm, bn, fp32_dest)
++            if os.environ.get("FULLK_FORCE_BN") and bn != int(os.environ["FULLK_FORCE_BN"]):
++                continue
++            if os.environ.get("FULLK_FORCE_BM") and bm != int(os.environ["FULLK_FORCE_BM"]):
++                continue
+             for bk in k_cands or _candidates_k(g):
++                if os.environ.get("FULLK_FORCE_BK") and bk != int(os.environ["FULLK_FORCE_BK"]):
++                    continue
+                 for depth in WEIGHT_MCAST_DEPTHS if mcast else (WEIGHT_DEPTH,):
+                     l1 = _l1_total(g, regime, bh, bw, bn, bk, has_bias, fm, num_banks, depth)
+                     if l1 > budget:
+@@ -606,12 +663,44 @@
+
+
+ def _solve_with_mcast(g, regime, num_cores, budget, has_bias, fm, fidelity_phases, num_banks):
++    if os.environ.get("FULLK_PREFER_FULLK") == "2":
++        _FULLK_OFF[0] = True
++        try:
++            plan = _solve_with_mcast_inner(g, regime, num_cores, budget, has_bias, fm, fidelity_phases, num_banks)
++        finally:
++            _FULLK_OFF[0] = False
++        if plan is not None and plan.regime != "tiles" and not _pointwise_direct(g, plan.regime, fm):
++            # fullk_row_stream policy 2: keep the solved extents, take block_k = K when it fits L1.
++            kf = g.K_band_tiles
++            nkb_f = 1 + has_bias
++            depth = plan.weight_depth if plan.weight_mcast else max(WEIGHT_DEPTH, nkb_f)
++            l1 = _l1_total(
++                g, plan.regime, plan.block_h_out, plan.block_w_out, plan.block_n_tiles, kf, has_bias, fm, num_banks, depth
++            )
++            if plan.block_k_tiles < kf and l1 <= budget:
++                taps, chunk = _k_split(g, kf)
++                plan = replace(
++                    plan, k_block_taps=taps, k_block_chunk_tiles=chunk, block_k_tiles=taps * chunk, l1_bytes=l1,
++                    weight_depth=depth,
++                )
++        if plan is not None:
++            plan = replace(plan, l1_bytes=_l1_total(
++                g, plan.regime, plan.block_h_out, plan.block_w_out, plan.block_n_tiles, plan.block_k_tiles, has_bias,
++                fm, num_banks, plan.weight_depth))
++        return plan
++    return _solve_with_mcast_inner(g, regime, num_cores, budget, has_bias, fm, fidelity_phases, num_banks)
++
++
++def _solve_with_mcast_inner(g, regime, num_cores, budget, has_bias, fm, fidelity_phases, num_banks):
+     """Per-core-read plan, replaced by the mcast-aware plan when its weight re-read dominates.
+
+     Pointwise direct geometries first try whole-pixel K-blocks (block_k = tap_tiles), the shape the
+     bank-run gather needs (one panel row per input page); other K-blocks only if none fits L1."""
+     plan = None
+-    if _pointwise_direct(g, regime, fm):
++    if os.environ.get("FULLK_PREFER_FULLK") == "1" and not _pointwise_direct(g, regime, fm) and regime != "tiles":
++        # fullk_row_stream policy: one K-block (block_k = K) whenever any extent fits L1.
++        plan = _solve(g, regime, num_cores, budget, has_bias, fm, fidelity_phases, num_banks, k_cands=[g.K_band_tiles])
++    if plan is None and _pointwise_direct(g, regime, fm):
+         plan = _solve(g, regime, num_cores, budget, has_bias, fm, fidelity_phases, num_banks, k_cands=[g.tap_tiles])
+     if plan is None:
+         plan = _solve(g, regime, num_cores, budget, has_bias, fm, fidelity_phases, num_banks)
+@@ -799,7 +888,7 @@
+     )
+     if os.environ.get(LOG_PLAN_ENV):
+         print(
+-            f"conv2d_nhwc plan: {plan} units={num_units} cores={len(assignment)} upc={mcast_units} nkb={num_k_blocks}"
++            f"conv2d_nhwc plan: {plan} gather_rows={_gather_rows(g, plan.regime, plan.block_m_tiles, fm, plan.block_k_tiles)} ring={_rows_ring(g, plan.regime, plan.block_m_tiles, fm, plan.block_k_tiles)} units={num_units} cores={len(assignment)} upc={mcast_units} nkb={num_k_blocks}"
+         )
+
+     # --- CBs (sizes from _cb_layout: the same function the extent solve budgets) ---
+@@ -809,7 +898,7 @@
+         CB_WINDOW_CACHE: act_dtype,
+         CB_FILL_CONSTANTS: act_dtype,
+         CB_IM2COL_ROWS: act_dtype,
+-        CB_IM2COL_TILES: in_dtype if plan.regime == "tiles" else act_dtype,
++        CB_IM2COL_TILES: in_dtype if plan.regime == "tiles" else (ttnn.bfloat8_b if _a_bf8(fm) else act_dtype),
+         CB_WEIGHT_TILES: w_dtype,
+         CB_MATMUL_PARTIALS: p_dtype,
+         CB_OUTPUT_ROWS: out_dtype,
+@@ -853,7 +942,9 @@
+         window_staging_px=staging_px,
+         window_staging_depth=WINDOW_STAGING_DEPTH,
+         num_dram_banks=num_banks,
+-        im2col_rows_depth=IM2COL_ROWS_DEPTH,
++        im2col_rows_depth=_rows_ring(g, plan.regime, bm, fm, bk),
++        gather_rows=_gather_rows(g, plan.regime, bm, fm, bk),
++        la_before=int(os.environ.get("FULLK_LA_BEFORE", "0") or 0),
+         is_window=1 if plan.regime == "window" else 0,
+         tile_direct=1 if plan.regime == "tiles" else 0,
+         img_n=g.N,
+diff -ru base/kernels/conv2d_nhwc_compute.cpp op/kernels/conv2d_nhwc_compute.cpp
+--- base/kernels/conv2d_nhwc_compute.cpp	2026-11-27 16:08:55.538607821 +0000
++++ op/kernels/conv2d_nhwc_compute.cpp	2026-11-27 16:26:56.905301028 +0000
+@@ -36,7 +36,7 @@
+ #include "ttnn/cpp/ttnn/kernel_lib/matmul_block_helpers.hpp"
+ #include "ttnn/cpp/ttnn/kernel_lib/reblock_untilize_helpers.hpp"
+ #include "ttnn/cpp/ttnn/kernel_lib/untilize_helpers.hpp"
+-#include "ttnn/ttnn/operations/conv2d_nhwc/perf_experiments/fullk_row_stream/X/kernels/conv2d_nhwc_common.hpp"
++#include "ttnn/ttnn/operations/conv2d_nhwc/perf_experiments/fullk_row_stream/X/kernels/conv2d_nhwc_common.hpp"
+
+ namespace {
+
+@@ -68,6 +68,12 @@
+ // Tile-direct (host regime "tiles"): the reader delivers the A tiles themselves; no untilize / tilize.
+ constexpr bool tile_direct = get_named_compile_time_arg_val("tile_direct") != 0;
+
++// Next-fill lookahead before the last K-block's tilize: legal only when cb_im2col_rows holds a whole
++// K-block (the reader must push all of this unit's A before it may overwrite the window).
++constexpr uint32_t im2col_rows_depth = get_named_compile_time_arg_val("im2col_rows_depth");
++constexpr uint32_t gather_rows = get_named_compile_time_arg_val("gather_rows");
++constexpr bool lookahead_before_tilize =
++    get_named_compile_time_arg_val("la_before") != 0 && im2col_rows_depth * gather_rows >= block_m_tiles;
+ constexpr uint32_t in0_num_subblocks = block_m_tiles / out_subblock_h;
+ constexpr uint32_t in1_num_subblocks = block_n_tiles / out_subblock_w;
+ constexpr uint32_t num_main_k_blocks = num_tap_groups * chunks_per_tap;
+@@ -93,6 +99,8 @@
+                 MaybeDeviceZoneScope("c_untilize_fill");
+                 compute_kernel_lib::untilize<in_ct_block, cb_input_tiles, cb_input_rows>(window_tile_blocks);
+             }
++        }
++        if constexpr (in_tiled && !tile_direct && lookahead_before_tilize) {
+             if (block == num_k_blocks - 1 && next_tile_blocks > 0) {
+                 MaybeDeviceZoneScope("c_untilize_fill");
+                 compute_kernel_lib::untilize<in_ct_block, cb_input_tiles, cb_input_rows>(next_tile_blocks);
+@@ -103,6 +111,15 @@
+             compute_kernel_lib::tilize<k_block_chunk_tiles, cb_im2col_rows, cb_im2col_tiles>(
+                 block_m_tiles * k_block_taps);
+         }
++        if constexpr (in_tiled && !tile_direct) {
++            // Lookahead: the next unit's fill, after this unit's last tilize (fullk_row_stream: the
++            // reader pushes the A panels in row groups through a ring smaller than the K-block, so it
++            // can start the next fill only once compute has tilized this unit's last K-block).
++            if (!lookahead_before_tilize && block == num_k_blocks - 1 && next_tile_blocks > 0) {
++                MaybeDeviceZoneScope("c_untilize_fill");
++                compute_kernel_lib::untilize<in_ct_block, cb_input_tiles, cb_input_rows>(next_tile_blocks);
++            }
++        }
+     }
+ };
+
+diff -ru base/kernels/conv2d_nhwc_reader.cpp op/kernels/conv2d_nhwc_reader.cpp
+--- base/kernels/conv2d_nhwc_reader.cpp	2026-11-27 16:09:05.708727189 +0000
++++ op/kernels/conv2d_nhwc_reader.cpp	2026-11-27 16:21:34.791519883 +0000
+@@ -45,7 +45,7 @@
+ #include "hostdevcommon/common_values.hpp"
+ #include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.hpp"
+ #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
+-#include "ttnn/ttnn/operations/conv2d_nhwc/perf_experiments/fullk_row_stream/X/kernels/conv2d_nhwc_common.hpp"
++#include "ttnn/ttnn/operations/conv2d_nhwc/perf_experiments/fullk_row_stream/X/kernels/conv2d_nhwc_common.hpp"
+
+ namespace {
+
+@@ -182,8 +182,16 @@
+ constexpr uint32_t panel_row_bytes = k_block_chunk_tiles * 32 * e_act;  // one pixel row of a panel
+ constexpr uint32_t panel_pages = k_block_chunk_tiles;
+ constexpr uint32_t panel_bytes = panel_pages * act_tile_bytes;
+-constexpr uint32_t k_block_pages = block_m_tiles * block_k_tiles;  // = block_m_tiles * k_block_taps * panel_pages
+-static_assert(k_block_pages == block_m_tiles * k_block_taps * panel_pages, "K-block = panels x panel width");
++// fullk_row_stream: a K-block's A panels are handed to compute gather_rows tile-rows at a time (one
++// reservation / barrier / push each), so cb_im2col_rows is a ring of whole row groups decoupled from
++// block_m_tiles. Compute tilizes panel by panel into cb_im2col_tiles, which holds the whole K-block —
++// a full-K block (num_k_blocks == 1) then accumulates its whole K sum in DEST with no partial spill.
++constexpr uint32_t gather_rows = get_named_compile_time_arg_val("gather_rows");
++constexpr uint32_t gather_groups = block_m_tiles / gather_rows;
++static_assert(gather_groups * gather_rows == block_m_tiles, "gather_rows must divide block_m_tiles");
++static_assert(gather_groups == 1 || !bank_run, "bank-run gather spans the whole block");
++constexpr uint32_t k_block_pages = gather_rows * block_k_tiles;  // one push: gather_rows * k_block_taps panels
++static_assert(k_block_pages == gather_rows * k_block_taps * panel_pages, "row group = panels x panel width");
+ constexpr uint32_t weight_block_pages = block_k_tiles * block_n_tiles;
+ constexpr uint32_t weight_block_bytes = weight_block_pages * w_tile_bytes;
+ constexpr uint32_t ones_panel_bytes = k_block_chunk_tiles * act_tile_bytes;
+@@ -712,9 +720,11 @@
+                 }
+             }
+
+-            // ---- gather_im2col_block: block_m_tiles x k_block_taps panels -------------------------
+-            // One reservation, one barrier and one push per K-block (the block factor sets the
+-            // synchronization grouping); panels sit at (mt * k_block_taps + lt) * panel_pages.
++            // ---- gather_im2col_block: block_m_tiles x k_block_taps panels, gather_rows at a time ----
++            // One reservation, one barrier and one push per row group; panels sit at
++            // ((mt - mt_lo) * k_block_taps + lt) * panel_pages.
++            for (uint32_t grp = 0; grp < gather_groups; ++grp) {
++            const uint32_t mt_lo = grp * gather_rows;
+             {
+                 MaybeDeviceZoneScope("r_a_reserve");
+                 cb_reserve_back(cb_a_block, k_block_pages);
+@@ -725,14 +735,14 @@
+                 // tiles are channel tiles [ct0, ct0 + real_chunk) at (mt * block_k_tiles + c). Runs of
+                 // channel tiles inside one shard are contiguous: one read per run.
+                 const uint32_t ct0 = chunk * k_block_chunk_tiles;
+-                for (uint32_t mt = 0; mt < block_m_tiles; ++mt) {
++                for (uint32_t mt = mt_lo; mt < mt_lo + gather_rows; ++mt) {
+                     const uint32_t r = mt / a_tiles_per_row;
+                     const uint32_t wl = mt - r * a_tiles_per_row;
+                     if (r >= mb.valid_h || wl * 32 >= mb.valid_w) {
+                         continue;  // padding tile-row: its output tile-row is never stored
+                     }
+                     const uint32_t tr = (mb.n * img_h + mb.h0 + r) * in_wt + mb.w0 / 32 + wl;
+-                    const uint32_t dst = k_block_base + mt * block_k_tiles * in_tile_bytes;
++                    const uint32_t dst = k_block_base + (mt - mt_lo) * block_k_tiles * in_tile_bytes;
+                     for (uint32_t c = 0; c < real_chunk;) {
+                         const uint32_t ct = ct0 + c;
+                         uint32_t n = 1;
+@@ -758,11 +768,11 @@
+                     }
+                 }
+             }
+-            for (uint32_t mt = 0; mt < (tile_direct ? 0 : block_m_tiles); ++mt) {
++            for (uint32_t mt = mt_lo; mt < (tile_direct ? 0 : mt_lo + gather_rows); ++mt) {
+                 const uint32_t q0 = mt * 32;
+                 const uint32_t q1 = (q0 + 32) < valid_px ? (q0 + 32) : valid_px;
+                 for (uint32_t lt = 0; lt < k_block_taps; ++lt) {
+-                    const uint32_t panel = k_block_base + (mt * k_block_taps + lt) * panel_bytes;
++                    const uint32_t panel = k_block_base + ((mt - mt_lo) * k_block_taps + lt) * panel_bytes;
+                     const uint32_t t = tap_group * k_block_taps + lt;
+                     if (is_bias_block) {
+                         if (lt == 0) {
+@@ -877,7 +887,8 @@
+                     }
+                 }
+             }
+-            noc_async_read_barrier();  // weight block + every panel of the K-block have landed
++            noc_async_read_barrier();  // weight block + every panel of the row group have landed
++            if (grp == 0) {
+             if constexpr (weight_prefetch) {
+                 // Opportunistic: only when the s+1 slot is already free (compute has released it), so
+                 // the multicast of step s never waits on this core's own compute.
+@@ -890,7 +901,9 @@
+             }
+             finish_weight_step(w_step, w_base);
+             cb_push_back(cb_weight_tiles, weight_block_pages);
++            }
+             cb_push_back(cb_a_block, k_block_pages);
++            }  // row groups
+         }
+     }
+
+diff -ru base/kernels/conv2d_nhwc_writer.cpp op/kernels/conv2d_nhwc_writer.cpp
+--- base/kernels/conv2d_nhwc_writer.cpp	2026-11-27 16:04:30.646498746 +0000
++++ op/kernels/conv2d_nhwc_writer.cpp	2026-11-27 16:04:21.075386409 +0000
+@@ -24,7 +24,7 @@
+
+ #include "api/dataflow/dataflow_api.h"
+ #include "ttnn/cpp/ttnn/kernel_lib/tilize_helpers_dataflow.hpp"
+-#include "ttnn/ttnn/operations/conv2d_nhwc/perf_experiments/fullk_row_stream/X/kernels/conv2d_nhwc_common.hpp"
++#include "ttnn/ttnn/operations/conv2d_nhwc/perf_experiments/fullk_row_stream/X/kernels/conv2d_nhwc_common.hpp"
+
+ namespace {
