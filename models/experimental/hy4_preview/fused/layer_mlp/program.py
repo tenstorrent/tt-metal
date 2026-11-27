@@ -75,7 +75,6 @@ SENDER = (6, 9)
 # reduce core, and the root has no second sender); it is the attention's sender core, whose arena copy holds X1's /
 # X5's staging in that range: scratch between programs (P1 / P2 write it before they read it).
 SENDER2 = (6, 8)
-LINK2_DEFAULT = os.environ.get("HY4_MLP_LINK2", "0") == "1"
 # The reduce cores of a head: HY4_MLP_REDUCE=4 the half as it was (4 cores, a part of the payload is 12 tiles);
 # 8 (default since 2026-11-26: the transport alone 62.1 -> 53.0 us, log g50m_xfer_lat): the two rows of the first side that no DRAM bank owns (the MoE piece's idle gate|up and down cores
 # there run nothing on a head: _kernel_cores), a 4 x 2 rectangle, and on the root the four cores the site leaves
@@ -490,7 +489,9 @@ class MlpLayer:
         self.reduce = [tuple(c) for c in self.t.reduce_cores((-1, -1))]
         self.root_reduce = [tuple(c) for c in self.t.reduce_cores(self.topo.root)]
         # link2: X6 over the two fabric links (SENDER2 above); 8 token rows, a transport whose staging is an arena
-        self.link2 = bool(LINK2_DEFAULT and rows == L.ROWS and getattr(self.t, "_arena", False))
+        # (read when the layer is built: a test builds several forms in one process)
+        link2 = os.environ.get("HY4_MLP_LINK2", "0") == "1"
+        self.link2 = bool(link2 and rows == L.ROWS and getattr(self.t, "_arena", False))
         if self.link2:
             assert SENDER2 not in self.reduce and SENDER2 != tuple(hub), "link2: (6, 8) has another role on a chip"
             if self.t.sender2 is None:
