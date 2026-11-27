@@ -111,7 +111,9 @@ def _differ(a, b):
 @torch.no_grad()
 @parametrize_galaxy()
 @pytest.mark.parametrize("k", [0, 1, 2, 3])
-def test_gdn_verify_bitwise_vs_gdn_decode(mesh_device, k):
+@pytest.mark.parametrize("grouped", [False, True])
+def test_gdn_verify_bitwise_vs_gdn_decode(mesh_device, k, grouped):
+    """grouped: the grouped kernels (QWEN38_GDN_VERIFY_GROUPED), the same checks: bitwise gdn_decode's."""
     gen = torch.Generator().manual_seed(100 + k)
     tokens = k + 1
     h0 = torch.randn(B, H, K, V, generator=gen) * 0.1
@@ -123,14 +125,14 @@ def test_gdn_verify_bitwise_vs_gdn_decode(mesh_device, k):
     first = _inputs(gen, tokens)
     dev = [_up(mesh_device, x) for x in first]
     sel = _sel(mesh_device, [0] * B)
-    o = gdn_verify(*dev, live, ahead, sel, tokens, SCALE, EPS)
+    o = gdn_verify(*dev, live, ahead, sel, tokens, SCALE, EPS, grouped=grouped)
     o_ref, states_ref = _decode_chain(mesh_device, h0, first, tokens)
     assert live.buffer_address() == live_addr, "slot 0 is the live state, updated in place"
     got_o, slots = _chip0(o), _slots(live, ahead)
     for t in range(tokens):
         assert torch.equal(_rows(got_o, t), o_ref[t]), f"pass 1 o of input {t}: {_differ(_rows(got_o, t), o_ref[t])}"
         assert torch.equal(slots[t], states_ref[t]), f"pass 1 slot {t}: {_differ(slots[t], states_ref[t])}"
-    print(f"GDN_VERIFY k={k} pass 1: o and {tokens} slots bitwise equal to gdn_decode")
+    print(f"GDN_VERIFY grouped={grouped} k={k} pass 1: o and {tokens} slots bitwise equal to gdn_decode")
     for x in (*dev, o, sel):
         ttnn.deallocate(x)
 
@@ -143,7 +145,7 @@ def test_gdn_verify_bitwise_vs_gdn_decode(mesh_device, k):
         ttnn.copy(_up(mesh_device, torch.cat(saved[1:]), memory_config=ttnn.DRAM_MEMORY_CONFIG), ahead)
         dev = [_up(mesh_device, x) for x in second]
         sel = _sel(mesh_device, accepted)
-        o = gdn_verify(*dev, live, ahead, sel, tokens, SCALE, EPS)
+        o = gdn_verify(*dev, live, ahead, sel, tokens, SCALE, EPS, grouped=grouped)
         start = torch.stack([saved[accepted[u]][u] for u in range(B)])
         o_ref, states_ref = _decode_chain(mesh_device, start, second, tokens)
         got_o, slots = _chip0(o), _slots(live, ahead)
@@ -152,7 +154,7 @@ def test_gdn_verify_bitwise_vs_gdn_decode(mesh_device, k):
             assert torch.equal(slots[t], states_ref[t]), f"a={a} pass 2 slot {t}: {_differ(slots[t], states_ref[t])}"
         for x in (*dev, o, sel):
             ttnn.deallocate(x)
-    print(f"GDN_VERIFY k={k} pass 2 from every accepted a = 0..{k}: bitwise equal to gdn_decode")
+    print(f"GDN_VERIFY grouped={grouped} k={k} pass 2 from every accepted a = 0..{k}: bitwise equal to gdn_decode")
 
     # Settle: zeros, beta = g = 0, from slots (u % tokens): the live slot takes them bit for bit
     choice = [u % tokens for u in range(B)]
@@ -163,10 +165,10 @@ def test_gdn_verify_bitwise_vs_gdn_decode(mesh_device, k):
         for shape in ((B, 1, H, K), (B, 1, H, K), (B, 1, H, V), (B, 1, H), (B, 1, H))
     ]
     sel = _sel(mesh_device, choice)
-    o = gdn_verify(*zeros, live, ahead, sel, 1, SCALE, EPS)
+    o = gdn_verify(*zeros, live, ahead, sel, 1, SCALE, EPS, grouped=grouped)
     assert torch.isfinite(_chip0(o)).all()
     assert torch.equal(_chip0(live), expected), f"settle: {_differ(_chip0(live), expected)}"
-    print(f"GDN_VERIFY k={k} settle: bitwise")
+    print(f"GDN_VERIFY grouped={grouped} k={k} settle: bitwise")
     for x in (*zeros, o, sel, live, ahead):
         ttnn.deallocate(x)
 
@@ -213,7 +215,7 @@ def test_gdn_verify_microbench(mesh_device):
     live = _up(mesh_device, torch.randn(B, H, K, V, generator=gen) * 0.1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
     ahead = _up(mesh_device, torch.zeros(MAX_K * B, H, K, V), memory_config=ttnn.DRAM_MEMORY_CONFIG)
     sel = _sel(mesh_device, [0] * B)
-    results, traced = {}, {}
+    results, traced, traced_grouped = {}, {}, {}
     for k in range(MAX_K + 1):
         tokens = k + 1
         dev = [_up(mesh_device, x) for x in _inputs(gen, tokens)]
@@ -239,6 +241,17 @@ def test_gdn_verify_microbench(mesh_device):
         print(
             f"GDN_VERIFY_BENCH_TRACED k={k} scan_ms={traced_scan:.4f} gdn_decode_x{tokens}_ms={traced_chain:.4f} "
             f"per_extra_row_ms={(traced_scan - traced[0]) / k if k else 0.0:.4f}"
+        )
+        # The grouped kernels (QWEN38_GDN_VERIFY_GROUPED): the same call, one group per core's units of one head
+        grouped_ms = _time_traced(
+            mesh_device,
+            lambda: [gdn_verify(*dev, live, ahead, sel, tokens, SCALE, EPS, grouped=True)],
+            BENCH_CALLS,
+        )
+        traced_grouped[k] = grouped_ms
+        print(
+            f"GDN_VERIFY_BENCH_TRACED_GROUPED k={k} scan_ms={grouped_ms:.4f} ungrouped_ms={traced_scan:.4f} "
+            f"per_extra_row_ms={(grouped_ms - traced_grouped[0]) / k if k else 0.0:.4f}"
         )
         for x in (*dev, *one):
             ttnn.deallocate(x)
