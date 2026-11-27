@@ -9,7 +9,7 @@ if [ -z "$r2" ]; then
 fi
 runs=t800-batch-1127T112650; case $r2 in FAILED*) echo "[t800] run 2: $r2";; *) runs="$runs $r2";; esac
 for r in $runs; do
-  o=$(timeout 50 tt-project/exabox/submit.sh status $r 2>&1); rc=$?; echo "$o" | tail -1
+  o=$(timeout 25 tt-project/exabox/submit.sh status $r 2>&1); rc=$?; echo "$o" | tail -1
   [ $rc = 0 ] || exit 1
 done
 echo "[t800] the test runs are over"; exit 0

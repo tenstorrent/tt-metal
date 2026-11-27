@@ -15,10 +15,12 @@ jobs that keep their rows; it never gets a longer job. Never 20 min, and no valu
 refuses 20).
 
 <!-- t800-batch-start -->
-**First batched runs (task #800), queued 03:27-03:50 PST 11-27, not ended yet:** run `t800-batch-1127T112650`
-(job 240600, bh-glx-120-a07u02, tree t764tip with weights and kernels cached; dense 6 s, seeds 0-2 x 2 reps)
-and a second run on a new tree (t800a, `--share-build` and `FH_SHARE_KERNELS=1`; its name is in
-`tt-project/t800/run2.run`). Their rows and the pass or fail of the two new options go here when they end.
+**First batched runs (task #800), queued on bh-glx-120-a07u02, not ended yet (03:45 PST 11-27):** run
+`t800-batch-1127T112650` (job 240600; tree t764tip with weights and kernels cached; dense 6 s, seeds 0-2 x 2
+reps) and run `t800-share-1127T114049` (job 240620; new tree t800a with `--share-build` and
+`FH_SHARE_KERNELS=1`). Build by copy worked at the submit: t800a took the build of t764tip in 48 s on the login
+node and no build job was queued; whether the copied build and the per-key kernel cache run is what job 240620
+and its repeat show. Their rows and the pass or fail of the two options go here when they end.
 <!-- t800-batch-end -->
 
 ### What is warm

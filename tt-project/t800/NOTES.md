@@ -43,6 +43,21 @@ State at 03:50 PST 2026-11-27 (exabox clocks and this host's `date` are UTC = PS
   The first submit (03:27 PST) was cut by a local timeout; the login node finished that tree sync by itself and
   left the empty folder `/data/smarton/fasth3/runs/t800-share-1127T112716` (run2.sh removes it).
 
+- 03:42 PST: run 2 is `t800-share-1127T114049`, job 240620 on bh-glx-120-a07u02. Build by copy worked: "t800a now
+  runs the build of t764tip (build key bb82109aee38, copied in 48 s): no build job". Both runs wait in a07u02's
+  queue (4 pending, 1 running at 03:42 PST). Likely end: run 1 about 04:10 PST, run 2 about 05:25 PST (its
+  first job compiles the kernels and exits 75, the repeat queues again); at the latest about 06:30 PST.
+
+## Follow-ups for the final hand-off
+
+- Make `--share-build` and `FH_SHARE_KERNELS=auto` the default once run 2 has passed; then one check that a
+  second tree with the same build key reuses the `jit/key-<key>.<node>` cache on that node.
+- One immutable build per build key that every tree of that key runs from (no copy at all).
+- Whether an open task needs a checkpoint other than 10Eros-Max in the weight cache (t790's job 240189 ended
+  rc=3 after 9 s on a07u08: not read here).
+- Exabox is 9% slower per step than blx04 with the clocks at 1350 MHz: cause not in the logs.
+- Remove `tt-project/worktrees/t800a` and the exabox tree t800a (ledger #6401) when the test is over.
+
 ## Next step (the wake)
 
 1. `tt-project/t800/probe.sh` passed: run `tt-project/t800/finish.sh` (fetches both runs, prints the rows
