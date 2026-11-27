@@ -1,0 +1,1 @@
+{"event":"test_run","status":"pass","test":"tests/ttnn/unit_tests/operations/g1_minimal_matmul_split/test_g1_minimal_matmul_split.py","details":"70/70 after pruning R2/R3/R4, batched B, A segments, relu/addcmul; bank-local stream enabled for chunks>1; swiglu xchg token CB","ts":"2026-11-27T17:48:44+00:00"}

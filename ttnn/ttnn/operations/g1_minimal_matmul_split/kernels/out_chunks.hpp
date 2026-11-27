@@ -1,16 +1,17 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// Split output (Refinement 13, `chunks`): the logical output (..., M, N_out) is written as GM_OUT_CHUNKS
-// separate interleaved tensors of equal width `row_tiles` = N_out / GM_OUT_CHUNKS tiles; output tile column
-// gc lands in chunk gc / row_tiles at local column gc % row_tiles. Every chunk shares one memory config,
-// dtype and shape, so one TensorAccessorArgs serves all of them -- only the base address differs (the chunk
-// table: chunk 0's address is the kernel's existing output-address arg, chunks 1.. follow in the RT args).
+// Split output (`chunks`): the logical output (..., M, N_out) is written as GM_OUT_CHUNKS separate interleaved
+// tensors of equal width `row_tiles` = N_out / GM_OUT_CHUNKS tiles; output tile column gc lands in chunk
+// gc / row_tiles at local column gc % row_tiles. Every chunk shares one memory config, dtype and shape, so one
+// TensorAccessorArgs serves all of them -- only the base address differs (the chunk table: chunk 0's address is the
+// kernel's existing output-address arg, chunks 1.. follow in the RT args).
 //
-// The tiles a core computes are unchanged; only the store address changes. A row segment of a block that
-// straddles a chunk boundary is written as one run per chunk (the chunk is located once per block, not per
-// tile). GM_OUT_CHUNKS absent / 1: one chunk of width N_out -- byte-identical page arithmetic to the
-// unsplit output.
+// The tiles a core computes are unchanged; only the store address changes. A row segment of a block that straddles a
+// chunk boundary is written as one run per chunk (the chunk is located once per row, then advanced, never divided per
+// tile). With a column stride (the R1b bank-local stream: block column n is output column gc0 + n * stride) the chunk
+// is advanced tile by tile as the strided column crosses chunk boundaries -- any chunk width, odd or one tile.
+// GM_OUT_CHUNKS absent / 1: one chunk of width N_out -- byte-identical page arithmetic to an unsplit output.
 #pragma once
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
@@ -39,26 +40,9 @@ FORCE_INLINE Table read_table(uint32_t addr0, uint32_t row_tiles, uint32_t& arg)
     return t;
 }
 
-// Where a block's first output column lands: chunk index and column inside it.
-struct Col {
-    uint32_t chunk;
-    uint32_t local;
-};
-
-FORCE_INLINE Col locate(const Table& t, uint32_t gcol) {
-    if constexpr (num == 1) {
-        return {0, gcol};
-    } else {
-        const uint32_t c = gcol / t.row_tiles;
-        return {c, gcol - c * t.row_tiles};
-    }
-}
-
-// Write `cols` consecutive output tiles of tile row `trow` (batch * tensor_m_tiles + row), starting at block
-// column `start` (from `locate`), from L1 tiles packed `tile_bytes` apart at `l1`. `owns(n)` selects the tiles
-// this RISC writes (n = 0 .. cols-1, the block-relative column); the others are skipped.
-// `stride` (Refinement 15, the R1b bank-local stream): block column n lands at output column start + n * stride;
-// the host only sets it > 1 with one chunk.
+// Write `cols` output tiles of tile row `trow` (row * row_tiles is the row's first page in every chunk), block column
+// n landing at global output column gc0 + n * stride, from L1 tiles packed `tile_bytes` apart at `l1`. `owns(n)`
+// selects the tiles this RISC writes (n = 0 .. cols-1, the block-relative column); the others are skipped.
 template <typename Args, typename Owns>
 FORCE_INLINE void write_row(
     const Args& args,
@@ -67,31 +51,58 @@ FORCE_INLINE void write_row(
     uint32_t tile_bytes,
     uint32_t l1,
     uint32_t trow,
-    Col start,
+    uint32_t gc0,
     uint32_t cols,
     Owns owns,
     uint32_t stride = 1) {
-    uint32_t c = start.chunk;
-    uint32_t lc = start.local;
-    uint32_t n = 0;
-    while (n < cols) {
-        const auto acc = TensorAccessor(args, t.addr[c], page_bytes);
-        uint32_t seg = cols - n;
-        if constexpr (num > 1) {
-            if (seg > t.row_tiles - lc) {
-                seg = t.row_tiles - lc;
+    if (cols == 0) {
+        return;
+    }
+    uint32_t c = 0;
+    uint32_t lc = gc0;
+    if constexpr (num > 1) {
+        c = gc0 / t.row_tiles;
+        lc = gc0 - c * t.row_tiles;
+    }
+    const uint32_t row_page = trow * t.row_tiles;
+    if (stride == 1) {
+        // Contiguous columns: one run per chunk.
+        uint32_t n = 0;
+        while (n < cols) {
+            const auto acc = TensorAccessor(args, t.addr[c], page_bytes);
+            uint32_t seg = cols - n;
+            if constexpr (num > 1) {
+                if (seg > t.row_tiles - lc) {
+                    seg = t.row_tiles - lc;
+                }
             }
+            const uint32_t page = row_page + lc;
+            for (uint32_t j = 0; j < seg; ++j) {
+                if (owns(n + j)) {
+                    noc_async_write(l1, acc.get_noc_addr(page + j), tile_bytes);
+                }
+                l1 += tile_bytes;
+            }
+            n += seg;
+            ++c;
+            lc = 0;
         }
-        const uint32_t page = trow * t.row_tiles + lc;
-        for (uint32_t j = 0; j < seg; ++j) {
-            if (owns(n + j)) {
-                noc_async_write(l1, acc.get_noc_addr(page + j * stride), tile_bytes);
+    } else {
+        // Strided columns: the chunk advances whenever the column passes a chunk's width.
+        for (uint32_t n = 0; n < cols; ++n) {
+            if (owns(n)) {
+                const auto acc = TensorAccessor(args, t.addr[c], page_bytes);
+                noc_async_write(l1, acc.get_noc_addr(row_page + lc), tile_bytes);
             }
             l1 += tile_bytes;
+            lc += stride;
+            if constexpr (num > 1) {
+                while (lc >= t.row_tiles) {
+                    lc -= t.row_tiles;
+                    ++c;
+                }
+            }
         }
-        n += seg;
-        ++c;
-        lc = 0;
     }
 }
 }  // namespace out_chunks
