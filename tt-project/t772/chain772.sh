@@ -19,7 +19,7 @@ device_fault_after() {
     grep -aE 'fell off the PCIe bus|did NOT come back|did NOT verify healthy|power.cycl' "$L" | head -3; return 0; fi
   return 1
 }
-gens() { cat "$1/results.jsonl" 2>/dev/null | wc -l; }
+gens() { if [ -f "$1/results.jsonl" ]; then wc -l < "$1/results.jsonl"; else echo 0; fi; }
 while read -r model arm frames tasks seeds; do
   case "$model" in ''|\#*) continue;; esac
   key=$model-$arm-f$frames; out=$R/out/${model}_f$frames/$arm; spec=$D/spec-$N-$key.txt; ok=0
