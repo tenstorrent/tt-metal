@@ -4,7 +4,7 @@
 #   upscale808.sh (the 10 host upscales) -> chain b on the blx04 broker (arms 2u,5u) -> quality rows of all four
 #   arms and the rows file -> the 10 s latent size timed (no t808 device job or VBench beside it) -> VBench, one
 #   clip at a time (the scoring cap), and the rows file again.
-# Launch: ttp detach pipe808 --cores 16 --idle-ok "host upscales and VBench, with waits on the blx04 broker between"
+# Launch: ttp detach pipe808 --cores 4 --idle-ok "host upscales and VBench, with waits on the blx04 broker between"
 #         -- bash /home/smarton/fasth3/tt-metal/tt-project/t808/pipe808.sh
 # Writes pipe808.done (exit code), pipe808.steps (one line per step) and pipe808.quality (the arms that have quality
 # rows: only the trilinear ones when chain b failed) in the task folder. A rerun skips the upscales, device cells and post results that exist.
@@ -19,7 +19,7 @@ while [ ! -s $D/a.done ]; do sleep 30; done
 [ "$(cat $D/a.done)" = 0 ] || end 1 "chain a ended $(cat $D/a.done)"
 step "chain a done: $(wc -l < $R/out/f${FRAMES}_fw$FW/results.jsonl) gens, $(ls $R/lat/lowres_*.npy | wc -l) low-res latents"
 mkdir -p $R/tmp/pytest
-(cd $R/tmp/pytest && PYTHONPATH=$D T808_LATENT=$R/lat/lowres_f${FW}_k5_s0_n$FRAMES.npy OMP_NUM_THREADS=8 nice -n 19 timeout -k 10 900 $PY -m pytest -p no:cacheprovider -q \
+(cd $R/tmp/pytest && PYTHONPATH=$D T808_LATENT=$R/lat/lowres_f${FW}_k5_s0_n$FRAMES.npy $D/../harness/bin/fasth3-cpu timeout -k 10 900 $PY -m pytest -p no:cacheprovider -q \
   "$D/test_h3_latent_upscaler.py::test_real_weights_double_height_and_width" > $D/cputest.log 2>&1); rc=$?
 step "CPU test on a saved latent rc=$rc: $(tail -1 $D/cputest.log)"
 [ $rc = 0 ] || end 2 "CPU test failed"
