@@ -160,4 +160,74 @@ struct Sched {
     }
 };
 
+// The per-block K schedule (Perf 2 tournament, perf_experiments/warm_block_schedule). The head ramp exists only to cut
+// the first delivery's latency on the COLD pipeline: a core's first block walks Sched (the ramp). A warm block's first
+// delivery is prefetched during the previous block's last one, so every later block walks K in wide near-uniform
+// deliveries: wn = ceil(tk / bk), the LAST a whole bk (tail placement), the other wn - 1 sharing tk - bk balanced
+// (widths q, q + 1; q = (tk - bk) / (wn - 1)), the narrow ones first. With the ramp's small deliveries at a warm block
+// head, the delivery after a ~7 us one had ~7 us to land while the previous block's output drain competed for DRAM.
+// The warm schedule is taken where it is wide (q >= the cold ramp's first delivery), else every block walks the cold
+// schedule (short K, where the ramp is the whole walk). Without the ramp Walk is exactly Sched.
+// Measured (focus 2304 x 6144 x 9216 chunks 3, HiFi2 fp32 DEST): cold 3 5 6 8 8 | 9 x 18, warm 8 x 6 | 9 x 16;
+// warm-head compute waits 21.7 -> ~8 us, whole op 970.1 -> 958.3 us (median of 4); img 2048 -1.3 %, VAE QKV bias -13 %,
+// 8192 x 4096 x 2048 bias -2.3 %, bias / swiglu / GELU 2304 -1.3 / -0.4 / -0.5 %, no-ramp shapes byte-identical.
+// Not bit-identical to the single schedule (delivery boundaries move the DEST / packer-L1 accumulation split; same
+// PCC / relRMS to 7 digits).
+// Rounds (the line streams' global delivery sequence) walk blocks in order: block 0 has Cold::n, every later block wn.
+template <uint32_t bk, uint32_t nkb, uint32_t last>
+struct Walk {
+    using Cold = Sched<bk, nkb, last>;
+    static constexpr uint32_t tk = Cold::tk;
+    static constexpr uint32_t wn_raw = (tk + bk - 1) / bk;
+    static constexpr uint32_t span = tk - bk;  // K tiles before the last (whole bk) delivery
+    static constexpr uint32_t q = wn_raw >= 2 ? span / (wn_raw - 1) : 0;
+    static constexpr uint32_t r = wn_raw >= 2 ? span % (wn_raw - 1) : 0;  // the q + 1 wide deliveries
+    static constexpr uint32_t nq = wn_raw >= 2 ? wn_raw - 1 - r : 0;      // the q narrow deliveries
+    static constexpr bool warm = ramp && wn_raw >= 2 && q >= head_at<bk>(0);
+    static constexpr uint32_t wn = warm ? wn_raw : Cold::n;
+    static_assert(!warm || (nq * q + r * (q + 1) + bk == tk && (r == 0 || q + 1 <= bk)));
+
+    // Warm delivery d's first K tile (narrow first: nq of width q, then r of width q + 1, then the whole-bk last).
+    static inline __attribute__((always_inline)) uint32_t wk0(uint32_t d) {
+        if (d >= wn_raw) {
+            return tk;
+        }
+        if (d == wn_raw - 1) {
+            return span;
+        }
+        return d * q + (d > nq ? d - nq : 0);
+    }
+
+    static inline __attribute__((always_inline)) uint32_t n_of(bool w) { return w ? wn : Cold::n; }
+    static inline __attribute__((always_inline)) uint32_t kv(bool w, uint32_t d) {
+        if constexpr (warm) {
+            if (w) {
+                return wk0(d + 1) - wk0(d);
+            }
+        }
+        return Cold::kv(d);
+    }
+    static inline __attribute__((always_inline)) uint32_t k0(bool w, uint32_t d) {
+        if constexpr (warm) {
+            if (w) {
+                return wk0(d);
+            }
+        }
+        return Cold::k0(d);
+    }
+    // Total rounds of a walk of `blocks` blocks.
+    static constexpr uint32_t rounds(uint32_t blocks) { return blocks == 0 ? 0 : Cold::n + (blocks - 1) * wn; }
+    // Round -> (block, delivery).
+    static inline __attribute__((always_inline)) void locate(uint32_t rd, uint32_t& blk, uint32_t& d) {
+        if (rd < Cold::n) {
+            blk = 0;
+            d = rd;
+        } else {
+            rd -= Cold::n;
+            blk = 1 + rd / wn;
+            d = rd % wn;
+        }
+    }
+};
+
 }  // namespace gm_ks

@@ -20,6 +20,16 @@
 //     order is kept: sb_w >= sb_h walks rows (SrcB = A row tile reused across the row, SrcA cleared per tile,
 //     SrcB at each row end), sb_w == 1 walks the one column (SrcA = B tile reused down it, SrcB cleared per
 //     tile). No helper or LLK API exposes a multi-tile matmul without the per-tile SETC16.
+//     Perf 2 tournament (perf_experiments/kwalk_issue_rate): the reuse row's end is folded into its last MVMUL --
+//     the MVMUL also releases the reused operand (CLR_AB), with AM_RESET (every counter cleared, = SET_ABD_F) on the
+//     pass's last row and AM_ADVANCE otherwise -- instead of a separate SETRWC per row (~0.9 FPU cycle each). It is the
+//     MVMUL the stock row MOP issues as its last-outer-loop op (_llk_math_matmul_init_<ROW_MOP>); the stock row MOP
+//     (matmul_block_k<row_mop=true>) matches this walk only with ONE reuse row: with more it writes the DEST offset per
+//     row per k-step (2 x 2: 32.94 vs 32.46 cyc per tile-K), and it cannot run the 1 x w column-clip tail without a MOP
+//     re-init. Measured (isolated, 1 x 4, HiFi2, fp32 DEST, bf16, inner 9): 32.69 -> 32.47 cyc per tile-K,
+//     bit-identical on 10 regimes (1x4 / 4x1 / 2x2 / tails, HiFi4 / LoFi, bfp8 / bfp4 B, 16-bit DEST); focus whole op
+//     971.6 -> 966.5 us (compute only 900.3 -> 894.1). Whole-tile replays and a per-k-step MOP measured no faster
+//     (32.465 / 32.466): the MVMUL issue rate is not a limit.
 //     Measured (t2_raw_kwalk_hxw, isolated K-walk, 110 cores, no NoC): 16x5 block, 4 x 1, HiFi2, bf16 x bfp8,
 //     fp32 DEST 35.63 -> 33.06 cycles per tile-K (-7.2%); 3 x 1 HiFi2 bf16 -8.5%; 2 x 2 LoFi bfp4 -7.7%;
 //     2 x 4 / 8 x 1 16-bit DEST -9.3% / -8.4%; HiFi4 4 x 1 bf16 -4.9%; 1 x 4 LoFi bfp4 (Perf 1) unchanged.
@@ -29,11 +39,11 @@
 //  The packer data format / L1-acc state is also set once (K-block 0 / 1) instead of per subblock.
 //  3. stream_out (epilogue none): the last K-block pushes the partials row group by row group and the identity
 //     copy (copy_tile -> pack_tile, the same numerics as the CopyTile -> PackTile chain) moves each fronted row
-//     group to the output CB one row group behind the walk, so the output leaves during the last K-block instead
-//     of after the walk. The helper has no "accumulate in an L1 partials block, emit per row group on the last
-//     K-block" mode (its Out target re-loads the partials into DEST per subblock, with a reconfig + copy init +
-//     matmul re-init per subblock). Bit-identical to the walk + the whole-block identity copy.
-//     Measured whole op (text-encoder MLP gate 512x5120x16384, bf16 x bfp8, HiFi2): 404.1 -> 379.3 us.
+//     group to the output CB right behind its own last pass (Perf 2: was one row group behind the walk), so the
+//     output leaves during the last K-block instead of after the walk. The helper has no "accumulate in an L1 partials
+//     block, emit per row group on the last K-block" mode (its Out target re-loads the partials into DEST per subblock,
+//     with a reconfig + copy init + matmul re-init per subblock). Bit-identical to the walk + the whole-block identity
+//     copy. Measured whole op (text-encoder MLP gate 512x5120x16384, bf16 x bfp8, HiFi2): 404.1 -> 379.3 us.
 //
 // Dynamic throttle: the firmware flag is read once per subblock pass (stock reads it per call); a
 // throttled pass runs the stock throttled call and the custom state is re-armed on the way back.
@@ -127,17 +137,15 @@ ALWI void math_call(uint32_t in0_cb, uint32_t in1_cb) {
                 TTI_MVMUL(p_setrwc::CLR_NONE, 0, AM_PHASE, 0);
             }
             lltt::replay(ckernel::math::replay_buf_offset, 15);
-            if (u + 1 == W::rut_dim && t + 1 == W::t_dim) {
-                TTI_MVMUL(clr_tile, 0, AM_RESET, 0);
+            // kwalk_issue_rate (fold): the reuse row's last MVMUL also releases the reused operand (CLR_AB), as the
+            // stock row MOP's last-outer-loop op does, instead of a separate SETRWC per row (~0.9 FPU cycle each).
+            // AM_RESET already clears every counter (= SET_ABD_F); AM_ADVANCE keeps the DEST counter at the next
+            // tile base (= the old SETRWC(clr_row, 0)).
+            if (u + 1 == W::rut_dim) {
+                TTI_MVMUL(clr_tile | clr_row, 0, t + 1 == W::t_dim ? AM_RESET : AM_ADVANCE, 0);
             } else {
                 TTI_MVMUL(clr_tile, 0, AM_ADVANCE, 0);
             }
-        }
-        if (t + 1 == W::t_dim) {
-            TTI_SETRWC(clr_row, 0, 0, 0, 0, p_setrwc::SET_ABD_F);
-        } else {
-            // end of a reuse row: release the reused operand, keep the DEST counter (= the next tile base)
-            TTI_SETRWC(clr_row, 0, 0, 0, 0, 0);
         }
     }
 }
@@ -218,7 +226,8 @@ ALWI void matmul_accumulate_interm(
     uint32_t out_cb = 0,
     In0SourceFn in0_source = {},
     PostKBlockFn post_k_block = {},
-    uint32_t n_cols = in1_num_subblocks * sb_w) {
+    uint32_t n_cols = in1_num_subblocks * sb_w,
+    bool warm = false) {  // warm_block_schedule: not the core's first block -> the warm K schedule
     constexpr uint32_t block_m = in0_num_subblocks * sb_h;
     constexpr uint32_t block_n = in1_num_subblocks * sb_w;
     constexpr uint32_t block_tiles = block_m * block_n;
@@ -238,14 +247,21 @@ ALWI void matmul_accumulate_interm(
     PACK((llk_pack_reconfig_l1_acc(0)));
     cb_reserve_back(partials_cb, block_tiles);
 
-    using KS = gm_ks::Sched<block_k, num_k_blocks, last_block_k>;
-    for (uint32_t kb = 0; kb < KS::n; ++kb) {
-        const uint32_t inner = KS::kv(kb);
+    using KW = gm_ks::Walk<block_k, num_k_blocks, last_block_k>;
+    const uint32_t kn = KW::n_of(warm);
+    for (uint32_t kb = 0; kb < kn; ++kb) {
+        const uint32_t inner = KW::kv(warm, kb);
         const uint32_t a_stride = gm_ks::compact_a ? inner : block_k;  // A slot row stride (tiles)
         const uint32_t a_cb = in0_source(kb, in0_cb);
-        const bool last_kb = kb == KS::n - 1;
-        cb_wait_front(a_cb, in0_block_tiles);
-        cb_wait_front(in1_cb, in1_block_tiles);
+        const bool last_kb = kb == kn - 1;
+        {
+            // PERMANENT (Perf 2 tournament): the wait half of a delivery, split from its math so a starved K-walk
+            // reads as starvation, not as math. Meaningful on TRISC0 (the unpacker is the operands' consumer);
+            // one execution per K-delivery (focus: 46 per core, well inside the TRISC marker budget).
+            MaybeDeviceZoneScope("cmp_wait_in");
+            cb_wait_front(a_cb, in0_block_tiles);
+            cb_wait_front(in1_cb, in1_block_tiles);
+        }
         if (kb == 1) {
             PACK((llk_pack_reconfig_l1_acc(1)));
         }
@@ -301,8 +317,12 @@ ALWI void matmul_accumulate_interm(
             }
             if constexpr (stream_out) {
                 if (last_kb) {
+                    // Eager copy (Perf 2 tournament, perf_experiments/final_drain): each row group moves to the
+                    // output right behind its own last pass (was: one row group behind the walk, the last one
+                    // serialized after it), so the block's first output leaves one row group earlier.
                     cb_push_back(partials_cb, rg_tiles);
-                    if (m > 0) {  // copy the previous row group, one behind the walk
+                    const bool last_rg = m + 1 == in0_num_subblocks;
+                    auto copy_rg = [&]() {
                         cb_wait_front(partials_cb, rg_tiles);
                         reconfig_data_format_srca(in1_cb, partials_cb);
                         copy_init(partials_cb);
@@ -312,7 +332,16 @@ ALWI void matmul_accumulate_interm(
                         copy_tiles<copy_batch, Act>(partials_cb, out_cb, 0, 0, rg_tiles);
                         cb_push_back(out_cb, rg_tiles);
                         cb_pop_front(partials_cb, rg_tiles);
-                        // back to the walk
+                    };
+                    if (last_rg) {
+                        // PERMANENT zone (free with the profiler off): the last row group's copy, one per block.
+                        // OCCUPANCY: includes the wait on the packer's row group and the reserve on out_cb.
+                        MaybeDeviceZoneScope("cmp_out_tail");
+                        copy_rg();
+                    } else {
+                        copy_rg();
+                    }
+                    if (!last_rg) {  // back to the walk
                         reconfig_data_format_srca(partials_cb, in1_cb);
                         PACK((pack_reconfig_data_format(partials_cb)));
                         PACK((llk_pack_reconfig_l1_acc(1)));
@@ -324,23 +353,9 @@ ALWI void matmul_accumulate_interm(
         }
         cb_pop_front(a_cb, in0_block_tiles);
         cb_pop_front(in1_cb, in1_block_tiles);
-        post_k_block(kb, KS::n, last_kb);
+        post_k_block(kb, kn, last_kb);
     }
-    if constexpr (stream_out) {
-        // the last row group: the only serialized part of the streamed copy (the others ride the last K-block).
-        // PERMANENT zone (free with the profiler off); one execution per block, as the old per-block cmp_epilogue.
-        // OCCUPANCY: includes the wait on the packer's last row group and the reserve on out_cb (writer drain).
-        MaybeDeviceZoneScope("cmp_out_tail");
-        cb_wait_front(partials_cb, rg_tiles);
-        reconfig_data_format_srca(in1_cb, partials_cb);
-        copy_init(partials_cb);
-        PACK((pack_reconfig_data_format(out_cb)));
-        PACK((llk_pack_reconfig_l1_acc(0)));
-        cb_reserve_back(out_cb, rg_tiles);
-        copy_tiles<copy_batch, Act>(partials_cb, out_cb, 0, 0, rg_tiles);
-        cb_push_back(out_cb, rg_tiles);
-        cb_pop_front(partials_cb, rg_tiles);
-    } else {
+    if constexpr (!stream_out) {
         cb_push_back(partials_cb, block_tiles);
     }
 }

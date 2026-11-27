@@ -2050,3 +2050,178 @@ No raw-LLK path was added or changed this round:
 - Graduation 3 is dataflow address order only.
 
 The existing raw K-walk and SwiGLU bypasses are unchanged; their justifications stay at their sites.
+
+## Perf 2 — perf tournament round 2 (PERF FOCUS: single-block QKV (1, 2304, 6144) × 9216, 3 chunks)
+- **Date**: 2026-11-27
+- **Focus config** (LOOSE_CASES[0], exact): bf16 × bf16, TILE, DRAM interleaved, HiFi2, fp32_dest_acc_en=True,
+  math_approx_mode=True, no bias / activation. All in SUPPORTED. Plan (unchanged by this round): R1a fold_t 12 × 9
+  (108 cores), region 6 × 32, two 6 × 16 N-blocks, block_k 9, sb 1 × 4, rings depth 2, whole-block output CB.
+
+### Measured breakdown (before; one fresh-cache profiled run, µs)
+Cumulative peel (`perf/test_perf_qkv_blocks.py`):
+
+| variant | µs |
+|---|---|
+| full | 970.2 |
+| compute + output writes | 934.2 |
+| compute + input DM | 922.9 |
+| compute only | 899.9 (≈ 33 cycles per tile-K; the HiFi2 floor of 32 is 874) |
+| DM only | 850.6 |
+| input DM only | 788.8 |
+| sync only | 160.6 |
+
+New PERMANENT zone `cmp_wait_in` (raw K-walk, around each delivery's two `cb_wait_front`s; read on TRISC0). It splits
+starvation from math. Per-delivery median compute waits:
+- block 1 (cold head ramp 3 5 6 8 8): 7.5 / 3.6 / 2.2 / 2.8 µs;
+- block 2 (warm, the same ramp): 0.04 / **8.0 / 4.8 / 6.8 / 2.1** µs;
+- every steady 9-tile delivery: 0.04 µs. Total 40.0 µs per core, in lockstep.
+
+Tail:
+- Compute ends on every core at 935.3–935.7 µs.
+- Kernel ends form a smooth gradient over the grid, from 938 µs (top-left) to 971 µs (bottom-right). Median tail 15 µs, worst 35.
+- On the worst core, the writer's first last-block row group takes 43 µs.
+- The NCRISC is at the 125-zone marker cap (its per-delivery zones), so `rd_tail_write` is dropped on this shape. The tail was
+  read from the kernel-span ends.
+
+**Ranked headroom** (gated against the ceilings):
+1. **Final output drain, 35 µs worst core.** 21.2 MB at about 390 GB/s against a 460 GB/s DRAM-write ceiling. Part rate/fairness
+   (starved corner cores), part structural: the whole last block finalizes in its last delivery.
+2. **Warm block-2 head, 21.7 µs.** The ramp's 3-tile first delivery leaves the next one a ~7 µs window, during block 1's drain.
+3. **Cold block-1 head, 16 µs.** 7.5 µs of it is first-delivery latency.
+4. **Compute, ~26 µs above the HiFi2 floor.** 3 %, at the roofline band.
+
+### Portfolio (3 experiments, cap 3; `perf_experiments/<slug>/`)
+| idea | verdict | focus µs (base → best, the experiment's own session) | domain |
+|---|---|---|---|
+| `warm_block_schedule` — no ramp on warm blocks: wide 8/9-tile deliveries prefetched across the block boundary | **WIN** | 970.1 → 958.3 (median of 4) | everywhere the ramp runs; no exception |
+| `final_drain` — dynamic NoC split of the last block's drain + eager streamed copy | **WIN** | 971.0 → 960.9 (median of 3) | contiguous-row outputs; R1b bank-local stride inexpressible as written |
+| `kwalk_issue_rate` — cut the raw K-walk's per-tile-K overhead | **WIN (small)** | 971.6 → 966.5 (median of 3); compute only 900.3 → 894.1 | every raw-walk shape, bit-identical |
+
+**`warm_block_schedule`** (precision: PCC 0.9999942 / relRMS 0.0043799 for every option). Not bit-identical: 9 of 21.2 M
+outputs differ by at most 3.9e-3, because moving delivery boundaries changes the DEST vs packer-L1 accumulation split.
+- **front** (narrow deliveries first: warm 8 × 6 | 9 × 16): 958.3. **Graduated.**
+- spread: 963.4.
+- back: 963.7.
+- front plus one extra delivery: 957.7 (= front).
+- allwarm (no ramp anywhere): 959.6, focus flat. VAE −9 µs more, but the 1024 swiglu split-line case +1.1 %. Recorded as an option.
+- Warm-head waits 21.7 → ~8 µs.
+- Domain sweep:
+
+  | case | change |
+  |---|---|
+  | img 2048 | −1.3 % |
+  | VAE QKV bias | −13 % |
+  | 8192 × 4096 × 2048 bias | −2.3 % |
+  | 4096³ | −1.7 % |
+  | bias / swiglu / GELU 2304 | −1.3 / −0.4 / −0.5 % |
+  | split-line 1024 swiglu | flat |
+  | no-ramp shapes | byte-identical |
+
+**`final_drain`** (every option bit-identical):
+- static baseline: 971.0;
+- eager copy alone: 967.3;
+- dyn, reader-first: ~966;
+- dyn + eager, reader-first: 964.1;
+- **dyn + eager, writer-first + pipelined reader: 960.9. Graduated.**
+- queue 4: 969.5 (worse);
+- per-subblock copy: flat;
+- no bank rotation under dyn: no difference.
+- The first dyn version measured VAE +3.1 %. Writer-first plus the pipelined reader fixed it (VAE −1.5 %).
+
+Per-core ends: 937..971 → 945..962 µs. The final burst now runs at ~440 GB/s.
+- Earlier finalization (row-group-major or K-staggered over the last two deliveries, or a narrower last N-block) gains ≤ 2.4–3 µs.
+  The last delivery lands only 2.4 µs before compute needs it, and a deeper ring does not fit L1. Null.
+
+**`kwalk_issue_rate`** (isolated 1 × 4, HiFi2, fp32 DEST, bf16, inner 9; cycles per tile-K):
+
+| option | cycles per tile-K | result |
+|---|---|---|
+| base | 32.69 | — |
+| unpacker idle | 32.69 | the overhead is math-side |
+| **fold** (row-end SETRWC folded into the row's last MVMUL, `CLR_AB`) | **32.47** | bit-identical on 10 regimes. **Graduated.** |
+| one 32-entry replay per tile | 32.465 | null |
+| stock row MOP `matmul_block_k<row_mop>` | 32.466 | regresses 2 × 2 (32.94) and cannot run the 1 × w clip tail |
+| drop the pass_begin offset write | no gain | null |
+| drain-free commit (unsafe ablation) | 32.22 upper bound | not built (hazard-prone) |
+
+The hypothesis "MVMUL issue rate" was refuted: replay vs MOP issue costs nothing.
+
+### Graduated (each the op's single path; the code it replaced is gone)
+1. **K-walk fold** (`kw::math_call`, g1_minimal_matmul_split_kwalk.hpp). The per-row SETRWC is deleted. Every raw walk, no
+   carve-out.
+2. **Per-block K schedule** (`gm_ks::Walk` in the kschedule header).
+   - A core's first block walks the cold ramp (`Sched`). Every later block walks `wn = ceil(tk / bk)` deliveries, the last a whole
+     bk, the rest balanced, narrow first.
+   - Reader, B line, A line (writer), raw K-walk and helper walk all index it, and the line streams locate rounds through
+     `Walk::locate`. The single-schedule indexing it replaces is gone.
+   - The variant knobs (`GM_K_WARM`, `GM_K_ALLWARM`, `GM_K_WARM_EXTRA`) were not graduated.
+   - No carve-out: where the warm deliveries would be narrower than the ramp's first one, or with no ramp, `Walk` is `Sched` by
+     construction.
+3. **Dynamic tail split + eager streamed copy.**
+   - `kernels/tail_dyn.hpp`, `out_chunks::write_tile`, and the host `_attach_tail_split(dyn=...)` (+2 × `TAIL_DYN_QUEUE`
+     semaphores, knobs `TAIL_DYN_UNIT` = 4 / `TAIL_DYN_QUEUE` = 2). The writer is a non-blocking dispatcher, writer-first; the
+     reader takes overflow units, pipelined.
+   - The streamed copy (`stream_out`) now moves each row group right behind its own last pass on EVERY block. The
+     one-behind copy and the serialized post-walk last-row-group copy are deleted.
+   - The experiment measured eager on the last block only. The non-last blocks were not measured separately. Compute-only moved
+     893.8 → 897.2 µs with all three stacked, which is inside noise, so it is one path.
+   - **Carve-out (inexpressible, earned):** bank placement (R1b, `GM_OUT_STRIDE != 1`, non-contiguous output columns with
+     their own per-bank NoC policy) keeps the static `tail_split` cut. Expressed as `#if defined(TAIL_SEM_Q0)` (the host
+     attaches the queue only when `placement != "bank"`). prompt 256 / mid 512 / time_mod run it and are flat.
+   - The experiment had swapped the reader's per-delivery `MaybeDeviceZoneScope`s for a compile-out macro, to stay under the
+     NCRISC marker cap. **Not graduated**: the zones are permanent.
+
+Instrumentation added (PERMANENT):
+- `cmp_wait_in`: the K-walk's per-delivery operand wait.
+- `wr_tail_dyn`: the writer's whole dynamic last-block drain.
+- `cmp_out_tail` now times the last row group's eager copy.
+
+### Whole op (same session, clean JIT cache, one fresh-cache profiled run each; µs; `perf/test_perf_t1_guard.py`)
+| case (path) | before | after | change |
+|---|---|---|---|
+| **focus single-block QKV (R1a fold, raw walk)** | **971.0** | **944.9** (repeats 946.4 / 946.3) | **−2.6 %** |
+| prompt QKV 256 (R1b-bank) | 255.8 | 253.3 (253.7 / 253.8) | flat |
+| img QKV 2048 (R1a rect) | 887.2 | 861.8 | −2.9 % |
+| time_mod (R1b-bank, fp32 A, bias, 17 chunks) | 1304.0 | 1327.2 / 1310.4 / 1304.3 | flat (noise) |
+| VAE QKV bias (R1a, bias epilogue) | 191.4 | 164.5 | −14.1 % |
+| QKV 2304 bias | 986.4 | 965.8 | −2.1 % |
+| QKV 2304 GELU | 1331.4 | 1323.1 | −0.6 % |
+| QKV 2304 swiglu | 974.4 | 963.3 | −1.1 % |
+| 4096 × 1536 × 5120 (R1a helper walk) | 295.7 | 288.4 | −2.5 % |
+| mid 512 × 5120 × 3072 (R1b-bank) | 144.3 | 144.2 | flat |
+
+- No regression on any guard case. The 2.6 % focus gain sits at the edge of the stated 2–3 % noise band, but the zones
+  account for it: the compute waits fell 40.0 → 28.5 µs per core, compute-only fell 899.9 → ~894–897, and the tail is
+  balanced.
+- Stacked on the focus (one run each):
+
+  | stack | µs |
+  |---|---|
+  | fold + warm | 952.2 |
+  | + dyn tail + eager | 947.2 |
+
+  After all three:
+  - compute ends at 921.6 µs on every core;
+  - kernel ends span 924–947 µs with no corner gradient;
+  - the remaining exposure is the cold head (~16 µs), warm head (~12 µs) and the DRAM-bound final burst (~25 µs).
+- Next (round 3, if any): the final burst is now at the DRAM-write rate. Only earlier finalization would move it, which needs
+  ring depth (L1). Also the cold first-delivery latency. allwarm is a candidate for short-K walks (VAE −9 µs).
+- Methodology note: after `git checkout HEAD` of the kernels the JIT cache served a MIX of stale binaries (a reader with
+  one schedule, compute with the other), and the before-run hung on qkv_2304_gelu. Clearing
+  `built/tt-metal-cache*/kernels/g1_minimal_matmul_split_*` fixed it. Every number above is from cleared-cache builds.
+
+### Accuracy, tests
+- Accuracy: focus PCC 0.999994, relRMS 0.00438 (unchanged); bias 0.00335; GELU 0.00560; swiglu 0.00823; VAE 0.00333;
+  time_mod 0.00491. The fold and the dynamic tail are bit-identical; the warm schedule moves delivery boundaries
+  (same PCC / relRMS to 7 digits).
+- Golden suite: 730 passed, 72 skipped (INVALID), 250 xfailed (outside SUPPORTED), 0 failed. No SUPPORTED change.
+- Unit dir (acceptance, regimes, precision baseline): 168 passed, 1 skipped. The guard set also passed under `--dev` (watcher,
+  NoC sanitizer): 10 / 10, no hang.
+
+### Helper bypasses
+| helper | kind | what was missing / hard | helper ns | raw ns | site |
+|---|---|---|---|---|---|
+| compute_kernel_lib::matmul_block (and LLK `matmul_block_k<row_mop=true>`) | capability | No multi-tile matmul without a per-tile DEST-offset write (SETC16). The stock row MOP, which does fold the row end into its last MVMUL, writes the DEST offset per row per k-step with more than one reuse row. It also fixes ct at init, so the runtime-width 1 × w column-clip tail needs a MOP re-init. This round's addition is the row-end SETRWC folded into the last MVMUL (`CLR_AB`). | not measured whole-op this round; isolated 35.63 cyc/tile-K (helper, t2_raw_kwalk_hxw), 32.94 at 2 × 2 (row MOP) | 966.5 µs focus whole op (from 971.6 before the fold); isolated 32.47 cyc/tile-K | g1_minimal_matmul_split_kwalk.hpp:145 |
+| no helper covers this (dataflow write-completion queries; `noc_async_writes_flushed` family) | capability | No non-blocking "have this RISC's writes left L1" query, and no non-blocking "can a write be issued now" check. `noc_async_writes_flushed()` blocks, which stalls a dispatcher on a starved NoC. Needed: a non-blocking flushed-count query and a cmd-buffer-ready query in the dataflow API. The bypass reads `NIU_MST_NONPOSTED_WR_REQ_SENT`, `noc_nonposted_writes_num_issued` and `noc_cmd_buf_ready`. | 971.0 µs focus (static `tail_split`, the API path) | 960.9 µs focus (dyn + eager, experiment session) | tail_dyn.hpp:59, :125 |
+
+Both bypass sites carry their measured justification in the kernel-head comment.

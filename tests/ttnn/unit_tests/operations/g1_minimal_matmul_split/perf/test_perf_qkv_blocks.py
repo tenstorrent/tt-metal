@@ -19,7 +19,11 @@ test_fold_guard: every plan the fold changes, FOLD_SPLIT on vs off (numbers in t
 Perf 1 (tournament) cumulative peel, before -> after (whole-block output CB + tail placement + bank-staggered rows):
 default 1037.6 -> 969.8, abl_dm (compute + output) 963.9 -> 932.0, abl_out (compute + input) 930.5 -> 923.0, abl_dm_out
 (compute only) 900.1 -> 900.0, abl_compute (DM only) 886.7 -> 852.9, abl_compute_out (input only) 784.7 -> 788.3,
-abl_all 140.6 -> 160.5."""
+abl_all 140.6 -> 160.5.
+
+Perf 2 (tournament round 2; fold + warm-block schedule + dynamic tail split): default 970.2 -> 947.2 (guard-set run
+971.0 -> 944.9 / 946.4 / 946.3), abl_dm_out (compute only) 899.9 -> 897.2, abl_dm 934.2 -> 920.4, abl_out 922.9 ->
+916.1. The per-delivery compute waits are the permanent `cmp_wait_in` zone (TRISC0)."""
 
 from __future__ import annotations
 

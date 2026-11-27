@@ -63,6 +63,7 @@
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
 #include "ttnn/ttnn/operations/g1_minimal_matmul_split/kernels/tail_split.hpp"
 #include "ttnn/ttnn/operations/g1_minimal_matmul_split/kernels/out_chunks.hpp"
+#include "ttnn/ttnn/operations/g1_minimal_matmul_split/kernels/tail_dyn.hpp"
 #include "ttnn/ttnn/operations/g1_minimal_matmul_split/kernels/g1_minimal_matmul_split_kschedule.hpp"
 #include "ttnn/ttnn/operations/g1_minimal_matmul_split/kernels/line_stream.hpp"
 
@@ -311,7 +312,9 @@ void kernel_main() {
     constexpr uint32_t act_block_tiles = block_m_tiles * block_k_tiles;
     constexpr uint32_t weight_block_tiles = block_k_tiles * block_n_tiles;
     // K-delivery schedule (head ramp, g1_minimal_matmul_split_kschedule.hpp; the identity without GM_K_RAMP).
-    using KS = gm_ks::Sched<block_k_tiles, num_k_blocks, last_block_k_tiles>;
+    using KS [[maybe_unused]] = gm_ks::Sched<block_k_tiles, num_k_blocks, last_block_k_tiles>;
+    // warm_block_schedule: the per-block schedule (block 0 cold = KS, later blocks warm).
+    using KW = gm_ks::Walk<block_k_tiles, num_k_blocks, last_block_k_tiles>;
     static_assert(
         !gm_ks::ramp || (!act_on_writer && !weight_resident && !act_resident),
         "the head ramp runs on the R1 / R1a K-walk only");
@@ -399,7 +402,7 @@ void kernel_main() {
     // Serve the reader's share of tail batch s (0-based, writer order: row-group batches of the last block). The
     // tail's output follows the reader's final K-block push, so serving it after the walk never holds the writer
     // while this reader still has reads.
-    auto serve_one = [&]() {
+    [[maybe_unused]] auto serve_one = [&]() {
         const uint32_t s = tail_served;
         const uint32_t g = s * t_write_batch;
         tail_split::wait_at_least(tail_post, s + 1);
@@ -533,14 +536,16 @@ void kernel_main() {
     constexpr uint32_t b_line_span = r1a_split ? mc_weight.num_senders : 1;
     // Round r = delivery r % KS::n of block r / KS::n (the head ramp's deliveries under GM_K_RAMP).
     [[maybe_unused]] auto b_line_read = [&](uint32_t r, uint32_t l1, uint32_t k_lo, uint32_t k_hi) {
-        const uint32_t d = r % KS::n;
-        const uint32_t kv = KS::kv(d);
-        const uint32_t c0 = ((r / KS::n) % nb_n) * block_n_tiles;
+        uint32_t rb, d;
+        KW::locate(r, rb, d);
+        const bool rw = rb != 0;
+        const uint32_t kv = KW::kv(rw, d);
+        const uint32_t c0 = (rb % nb_n) * block_n_tiles;
         if (k_lo < kv) {
             read_weight(
                 l1 + k_lo * block_n_tiles * b_tile_bytes,
                 col0 + (c0 / unit_cols) * unit_stride,
-                KS::k0(d) + k_lo,
+                KW::k0(rw, d) + k_lo,
                 (k_hi < kv ? k_hi : kv) - k_lo,
                 block_extent(cols_valid, c0, block_n_tiles));
         }
@@ -556,7 +561,7 @@ void kernel_main() {
         GM_LINE_WINDOW,
         GM_LINE_STARTUP>;
     [[maybe_unused]] BLine b_line(
-        r1a_split ? nb_m * nb_n * KS::n : 0,
+        r1a_split ? KW::rounds(nb_m * nb_n) : 0,
         r1a_split ? gm_line::first_turn<b_line_span>(mc_weight) : b_line_span,
         r1a_split ? get_write_ptr(GM_LINE_STAGE_CB) : 0);
 
@@ -589,9 +594,11 @@ void kernel_main() {
                 }
             };
             [[maybe_unused]] uint32_t b_issued = 0;  // B ahead: K-blocks of this block whose reads are out
-            for (uint32_t kb = 0; kb < KS::n; ++kb) {
-                const uint32_t k_valid = KS::kv(kb);
-                const uint32_t k0 = KS::k0(kb);
+            const bool wb = (mb | nbk) != 0;         // a warm block (not the core's first)
+            const uint32_t kn = KW::n_of(wb);
+            for (uint32_t kb = 0; kb < kn; ++kb) {
+                const uint32_t k_valid = KW::kv(wb, kb);
+                const uint32_t k0 = KW::k0(wb, kb);
 
                 if constexpr (r1a_split) {
                     // R1a split lines: B round of this K-block (A arrives on the writer's row line). B's valid rows
@@ -621,22 +628,22 @@ void kernel_main() {
                                 read_act(
                                     act_base + (seq % r1a_depth) * act_block_bytes,
                                     a_row_base,
-                                    KS::k0(j),
+                                    KW::k0(wb, j),
                                     blk_rows,
-                                    KS::kv(j),
+                                    KW::kv(wb, j),
                                     block_k_tiles);
                             }
                             if (b_sends) {
                                 read_weight(
                                     weight_base + (seq % r1a_depth) * weight_block_bytes,
                                     b_base,
-                                    KS::k0(j),
-                                    KS::kv(j),
+                                    KW::k0(wb, j),
+                                    KW::kv(wb, j),
                                     blk_cols);
                             }
                             dataflow_kernel_lib::set_read_trid(noc, 0);
                         };
-                        const bool ahead = kb + 1 < KS::n;
+                        const bool ahead = kb + 1 < kn;
                         MaybeDeviceZoneScope("rd_reserve");
                         cb_reserve_back(cb_act_tiles, (a_sends && ahead ? 2 : 1) * act_block_tiles);
                         cb_reserve_back(cb_weight_tiles, (b_sends && ahead ? 2 : 1) * weight_block_tiles);
@@ -652,7 +659,7 @@ void kernel_main() {
                         // R1b B ahead: K-blocks [b_issued, hi) go out now (kb's own went out one K-block ago,
                         // except at the block's head), each into its ring slot under its own trid; then only kb's
                         // trid is retired, so its successors stay on the wire across the wait.
-                        const uint32_t hi = kb + GM_B_AHEAD < KS::n ? kb + GM_B_AHEAD : KS::n;
+                        const uint32_t hi = kb + GM_B_AHEAD < kn ? kb + GM_B_AHEAD : kn;
                         {
                             MaybeDeviceZoneScope("rd_reserve");
                             cb_reserve_back(cb_weight_tiles, (hi - kb) * weight_block_tiles);
@@ -666,8 +673,8 @@ void kernel_main() {
                                     read_weight(
                                         weight_base + (seq % GM_B_DEPTH) * weight_block_bytes,
                                         b_base,
-                                        KS::k0(b_issued),
-                                        KS::kv(b_issued),
+                                        KW::k0(wb, b_issued),
+                                        KW::kv(wb, b_issued),
                                         blk_cols);
                                 }
                                 dataflow_kernel_lib::set_read_trid(noc, 0);
@@ -836,11 +843,41 @@ void kernel_main() {
 #if TAIL_SPLIT_MODE != 0
     {
         MaybeDeviceZoneScope("rd_tail_write");
-        if (!swx_up) {
-            while (tail_served < t_batches) {
-                serve_one();  // the reader's share of every batch of the core's last block
+#if defined(TAIL_SEM_Q0)
+        static_assert(GM_OUT_STRIDE == 1, "the dynamic tail split is contiguous rows only (host: not bank placement)");
+        {
+            // Perf 2: the units the writer's dynamic split (tail_dyn.hpp) hands this RISC's NoC.
+            if (!swx_up) {
+                tail_dyn::reader_tail(
+                    [&](uint32_t l1, uint32_t b, uint32_t p0, uint32_t p1) {
+                        for (uint32_t r = 0; r < t_batch_rows; ++r) {
+                            const uint32_t blk_row = b * t_batch_rows + r;
+                            if (blk_row >= t_blk_rows) {
+                                break;
+                            }
+                            out_chunks::write_row(
+                                out_args,
+                                t_out_tab,
+                                TAIL_O_PAGE_BYTES,
+                                t_o_tile_bytes,
+                                l1 + r * t_out_block_n * t_o_tile_bytes,
+                                t_row0 + t_blk_r0 + blk_row,
+                                t_blk_gcol,
+                                t_blk_cols,
+                                [&](uint32_t n) { return n >= p0 && n < p1; });
+                        }
+                    },
+                    tail_post,
+                    tail_done);
             }
         }
+#else
+        if (!swx_up) {
+            while (tail_served < t_batches) {
+                serve_one();  // the reader's share of every batch of the core's last block (static split)
+            }
+        }
+#endif
         noc_async_write_barrier();
     }
 #endif

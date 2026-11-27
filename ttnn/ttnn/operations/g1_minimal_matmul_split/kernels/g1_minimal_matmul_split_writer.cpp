@@ -40,6 +40,7 @@
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
 #include "ttnn/ttnn/operations/g1_minimal_matmul_split/kernels/tail_split.hpp"
 #include "ttnn/ttnn/operations/g1_minimal_matmul_split/kernels/out_chunks.hpp"
+#include "ttnn/ttnn/operations/g1_minimal_matmul_split/kernels/tail_dyn.hpp"
 #include "ttnn/ttnn/operations/g1_minimal_matmul_split/kernels/line_stream.hpp"
 #include "ttnn/ttnn/operations/g1_minimal_matmul_split/kernels/g1_minimal_matmul_split_kschedule.hpp"
 #include "g1_minimal_matmul_split_rx_split.hpp"
@@ -189,6 +190,9 @@ void kernel_main() {
     using KS = gm_ks::Sched<block_k_tiles, num_k_blocks, (act_line || act_stream) ? last_block_k_tiles : block_k_tiles>;
     static_assert(!gm_ks::ramp || act_line);
     constexpr uint32_t k_deliveries = KS::n;
+    // warm_block_schedule: the per-block schedule (block 0 cold = KS, later blocks warm; == KS without the ramp).
+    using KW = gm_ks::Walk<block_k_tiles, num_k_blocks, (act_line || act_stream) ? last_block_k_tiles : block_k_tiles>;
+    static_assert(gm_ks::ramp || KW::wn == k_deliveries);
     static_assert(act_ahead >= 1 && (!act_stream || act_ahead <= act_cb_blocks));
     constexpr uint32_t act_injectors = GM_ACT_INJECTORS;
     // An injector reserves through its next turn r + injectors while compute may still hold round r (packing its
@@ -216,10 +220,12 @@ void kernel_main() {
     };
     // Rotating injectors: the ring base (the CB is exactly act_cb_blocks K-blocks) and this core's pending turn.
     [[maybe_unused]] const uint32_t act_ring_base = get_write_ptr(cb_act_tiles);
-    [[maybe_unused]] const uint32_t act_rounds = nb_m * nb_n * k_deliveries;
+    [[maybe_unused]] const uint32_t act_rounds = KW::rounds(nb_m * nb_n);
     // Round r's block rows: rounds walk (mb, nbk, kb) with kb fastest.
     [[maybe_unused]] auto round_rows = [&](uint32_t r, uint32_t& blk_r0, uint32_t& blk_rows) {
-        blk_r0 = ((r / k_deliveries) / nb_n % nb_m) * block_m_tiles;
+        uint32_t rb, rd;
+        KW::locate(r, rb, rd);
+        blk_r0 = (rb / nb_n % nb_m) * block_m_tiles;
         blk_rows = block_extent(rows_valid, blk_r0, block_m_tiles);
     };
     // Issue this core's read for its turn `r` (r >= act_seq): reserve through r's slot, read under the turn's trid
@@ -294,13 +300,15 @@ void kernel_main() {
     [[maybe_unused]] auto a_line_read = [&](uint32_t r, uint32_t l1, uint32_t k_lo, uint32_t k_hi) {
         uint32_t blk_r0, blk_rows;
         round_rows(r, blk_r0, blk_rows);
-        const uint32_t d = r % k_deliveries;
-        const uint32_t kv = KS::kv(d);
+        uint32_t rb, d;
+        KW::locate(r, rb, d);
+        const bool rw = rb != 0;
+        const uint32_t kv = KW::kv(rw, d);
         if (k_lo >= kv) {
             return;
         }
         const uint32_t n = (k_hi < kv ? k_hi : kv) - k_lo;
-        const uint32_t k0 = KS::k0(d) + k_lo;
+        const uint32_t k0 = KW::k0(rw, d) + k_lo;
         const uint32_t a_stride = gm_ks::compact_a ? kv : block_k_tiles;
         for (uint32_t rr = 0; rr < blk_rows; ++rr) {
             const uint32_t page = (row0 + blk_r0 + rr) * tensor_k_tiles + k0;
@@ -355,10 +363,11 @@ void kernel_main() {
             }
 #endif
             if constexpr (act_line) {
-                for (uint32_t d = 0; d < k_deliveries; ++d) {
+                const bool wb = (mb | nbk) != 0;  // a warm block (not the core's first)
+                for (uint32_t d = 0; d < KW::n_of(wb); ++d) {
                     // Only the delivery's valid A tiles go on the wire under GM_COMPACT_A (else the full slot).
                     const uint32_t bytes =
-                        (gm_ks::compact_a ? block_m_tiles * KS::kv(d) : act_block_tiles) * a_tile_bytes;
+                        (gm_ks::compact_a ? block_m_tiles * KW::kv(wb, d) : act_block_tiles) * a_tile_bytes;
                     gm_line::round_if<act_line>(a_line, noc, a_sender, a_receiver, a_line_read, bytes);
                 }
             }
@@ -545,6 +554,38 @@ void kernel_main() {
             // Tail write split: the core's LAST block is split with the reader. Its output exists only once the
             // reader has pushed its final K-block, so the reader is free to serve it.
             const bool tail = tail_split::active && mb + 1 == nb_m && nbk + 1 == nb_n;
+            // Perf 2: the last block drains through the dynamic NoC split (tail_dyn.hpp) wherever the output rows
+            // are contiguous; the R1b bank-local stride (GM_OUT_STRIDE != 1) keeps the static split below.
+#if defined(TAIL_SEM_Q0)
+            static_assert(
+                GM_OUT_STRIDE == 1, "the dynamic tail split is contiguous rows only (host: not bank placement)");
+            {
+                if (tail) {
+                    static_assert(out_block_n_tiles < 256, "tail_dyn packs unit positions in 8 bits");
+                    MaybeDeviceZoneScope("wr_tail_dyn");
+                    tail_dyn::writer_tail<num_row_groups / write_batch, batch_tiles, batch_rows, out_block_n_tiles>(
+                        cb_output_tiles,
+                        [&](uint32_t row_l1, uint32_t blk_row, uint32_t p) {
+                            out_chunks::write_tile(
+                                out_args,
+                                out_tab,
+                                o_page_bytes,
+                                o_tile_bytes,
+                                row_l1,
+                                row0 + blk_r0 + blk_row,
+                                blk_gcol,
+                                blk_cols,
+                                p);
+                        },
+                        blk_rows,
+                        blk_cols,
+                        o_tile_bytes,
+                        tail_post,
+                        tail_done);
+                    continue;
+                }
+            }
+#endif
             for (uint32_t g = 0; g < num_row_groups; g += write_batch) {
                 {
                     MaybeDeviceZoneScope("wr_wait_out");

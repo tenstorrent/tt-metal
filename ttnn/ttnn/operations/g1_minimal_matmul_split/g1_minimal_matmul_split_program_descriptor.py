@@ -198,6 +198,10 @@ OUT_WRITE_BATCH_ROW_GROUPS = 1
 # (PERF FOCUS 1, epilogue stubbed: write tail 60 -> 43 us, ~414 GB/s; 25 / 30 / 43 / 50 % all worse).
 # It is the descriptor's only write path (R1 / R1a / R1b).
 TAIL_NC_PCT = 36
+# Perf 2 (perf_experiments/final_drain): the dynamic tail split's unit width (tiles per row) and the reader's queue
+# depth. Measured on the focus: unit 4 / queue 2 960.9 us; queue 4 969.5 (worse).
+TAIL_DYN_UNIT = 4
+TAIL_DYN_QUEUE = 2
 # Tail write policy knob (Perf 1 of tournament 2, t2_tail_write_stream; R1b bank-local split, DRAM output, Blackhole).
 # Every core of the bank split writes ONE bank. Under the TAIL_NC_PCT split ~2/3 of a core's tail went out on NoC1 to
 # the bank's NoC1 endpoint, which sits in another grid row than the bank's NoC0 endpoint (the cores' home row): those
@@ -1939,7 +1943,11 @@ def create_program_descriptor(a, b, out, compute_config, epilogue="none", row=No
                 k.defines = list(k.defines) + [("GM_B_AHEAD", str(b_ahead)), ("GM_B_DEPTH", str(blk.depth_weight))]
     elif not split:  # (split: the writer's `act` channel is the A row line, attached above)
         ttnn.attach_absent_mcast(writer, "act")  # the writer's A role (R1b stream / R1a A line) is absent
-    _attach_tail_split(descriptor, readers, writer, core_ranges, blk, out_block_n_tiles, geom, out)
+    # Perf 2: the dynamic NoC split of the last block (tail_dyn.hpp) wherever output rows are contiguous; the R1b
+    # bank-local stride (bank placement, GM_OUT_STRIDE != 1) keeps the static split (inexpressible there).
+    _attach_tail_split(
+        descriptor, readers, writer, core_ranges, blk, out_block_n_tiles, geom, out, dyn=grid.placement != "bank"
+    )
     if tail_pol is not None:
         for k in (*readers, writer):
             k.defines = list(k.defines) + [("GM_TAIL_POLICY", "1")]
@@ -2060,13 +2068,16 @@ def bank_tail_policy(geom: Geometry, grid: GridChoice, bank_cols, out):
     return pol
 
 
-def _attach_tail_split(descriptor, readers, writer, core_ranges, blk, out_block_n_tiles, geom, out):
-    """Tail write split: the reader (NCRISC / NoC0) writes TAIL_NC_PCT % of every output row of the core's
-    LAST block, the writer (BRISC / NoC1) the rest; a post / done handshake on three local semaphores keeps
-    the writer the output CB's only consumer."""
+def _attach_tail_split(descriptor, readers, writer, core_ranges, blk, out_block_n_tiles, geom, out, dyn=False):
+    """Tail write split: the core's LAST block is written by both data-movement RISCs (the reader on NoC0, the writer
+    on NoC1); the writer stays the output CB's only consumer. dyn (Perf 2, tail_dyn.hpp): the writer hands
+    TAIL_DYN_UNIT-tile units to whichever NoC is free, the reader through a TAIL_DYN_Q-entry queue of local words
+    (2 per entry). Else the static cut: the reader writes TAIL_NC_PCT % of every row (a post / done handshake on
+    three local semaphores)."""
     sems = list(descriptor.semaphores)
     base = max([sm.id for sm in sems], default=-1) + 1
-    for i in range(3):  # mailbox (L1 address), post seq, done seq
+    n_sems = 3 + (2 * TAIL_DYN_QUEUE if dyn else 0)  # mailbox (L1 address), post seq, done seq (+ the dyn queue)
+    for i in range(n_sems):
         sems.append(ttnn.SemaphoreDescriptor(id=base + i, core_ranges=core_ranges, initial_value=0))
     descriptor.semaphores = sems
     common = [
@@ -2076,6 +2087,12 @@ def _attach_tail_split(descriptor, readers, writer, core_ranges, blk, out_block_
         ("TAIL_SEM_POST", str(base + 1)),
         ("TAIL_SEM_DONE", str(base + 2)),
     ]
+    if dyn:
+        common += [
+            ("TAIL_SEM_Q0", str(base + 3)),
+            ("TAIL_DYN_UNIT", str(TAIL_DYN_UNIT)),
+            ("TAIL_DYN_Q", str(TAIL_DYN_QUEUE)),
+        ]
     rd = common + [
         ("TAIL_OUT_BLOCK_N", str(out_block_n_tiles)),
         ("TAIL_WRITE_BATCH", str(blk.write_batch)),

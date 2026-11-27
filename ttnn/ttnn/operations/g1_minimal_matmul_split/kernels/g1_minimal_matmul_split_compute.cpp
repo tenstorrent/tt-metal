@@ -125,8 +125,11 @@ constexpr uint32_t block_tiles = block_m_tiles * block_n_tiles;
 // GM_K_RAMP; with it, the ramp head then whole block_k deliveries then the remainder.
 using KS = gm_ks::Sched<block_k_tiles, num_k_blocks, last_block_k_tiles>;
 static_assert(!gm_ks::ramp || num_k_blocks > 1, "a one-K-block walk keeps its single DEST accumulation");
+// warm_block_schedule: the per-block schedule (block 0 cold = KS, later blocks warm).
+using KW = gm_ks::Walk<block_k_tiles, num_k_blocks, last_block_k_tiles>;
 struct LastKBlockInnerDim {
-    ALWI uint32_t operator()(uint32_t block, uint32_t /*block_k*/) const { return KS::kv(block); }
+    bool warm = false;
+    ALWI uint32_t operator()(uint32_t block, uint32_t /*block_k*/) const { return KW::kv(warm, block); }
 };
 
 // Epilogue none: no accumulator CB when there is a single K-block; the helper only needs a
@@ -172,7 +175,8 @@ ALWI void run_matmul(
     CircularBuffer& weight_buf,
     CircularBuffer& out_buf,
     CircularBuffer& interm_buf,
-    const ckl::MatmulBlockShape& shape) {
+    const ckl::MatmulBlockShape& shape,
+    bool warm = false) {
     ckl::matmul_block<
         /*transpose=*/false,
         /*packer_l1_acc=*/true,
@@ -201,7 +205,7 @@ ALWI void run_matmul(
         /*in1_per_core_w=*/block_n_tiles,
         /*out_row_width=*/block_n_tiles,
         ckl::NoPostKBlock{},
-        LastKBlockInnerDim{});
+        LastKBlockInnerDim{warm});
 }
 
 // The swiglu chain's operand load (Refinement 1): the accumulated tile at `range` of cb_src into `slot` (CopyTile),
@@ -400,16 +404,19 @@ void kernel_main() {
                 /*stream_out=*/true,
                 kw::DefaultIn0,
                 kw::NoPostKBlock,
-                FinalAct>(cb_act_tiles, cb_weight_tiles, cb_partials, cb_output_tiles, {}, {}, n_cols);
+                FinalAct>(cb_act_tiles, cb_weight_tiles, cb_partials, cb_output_tiles, {}, {}, n_cols, block_idx != 0);
         }
     } else if constexpr (!has_epilogue) {
-        const auto shape =
-            ckl::MatmulBlockShape::of(in0_num_subblocks, in1_num_subblocks, sb_h, sb_w, block_k_tiles, KS::n);
+        const auto shape0 =
+            ckl::MatmulBlockShape::of(in0_num_subblocks, in1_num_subblocks, sb_h, sb_w, block_k_tiles, KW::n_of(false));
+        const auto shape1 =
+            ckl::MatmulBlockShape::of(in0_num_subblocks, in1_num_subblocks, sb_h, sb_w, block_k_tiles, KW::n_of(true));
         for (uint32_t block_idx = 0; block_idx < num_blocks; ++block_idx) {
             const bool act_last_use = !act_resident || (block_idx + 1) % nb_n == 0;
             {
                 MaybeDeviceZoneScope("cmp_matmul");
-                run_matmul<ckl::LastBlockTarget::Out>(act_buf, weight_buf, out_buf, interm_buf, shape);
+                run_matmul<ckl::LastBlockTarget::Out>(
+                    act_buf, weight_buf, out_buf, interm_buf, block_idx != 0 ? shape1 : shape0, block_idx != 0);
             }
             if constexpr (act_resident) {
                 if (act_last_use) {
@@ -419,15 +426,18 @@ void kernel_main() {
         }
     } else {
         // cb_partials holds exactly one block: the epilogue drains it before the next block is accumulated.
-        const auto shape =
-            ckl::MatmulBlockShape::of(in0_num_subblocks, in1_num_subblocks, sb_h, sb_w, block_k_tiles, KS::n);
+        const auto shape0 =
+            ckl::MatmulBlockShape::of(in0_num_subblocks, in1_num_subblocks, sb_h, sb_w, block_k_tiles, KW::n_of(false));
+        const auto shape1 =
+            ckl::MatmulBlockShape::of(in0_num_subblocks, in1_num_subblocks, sb_h, sb_w, block_k_tiles, KW::n_of(true));
         CircularBuffer row_buf(has_row ? cb_row : cb_partials);
         DataflowBuffer partials_dfb(cb_partials), row_dfb(has_row ? cb_row : cb_partials), out_dfb(cb_output_tiles);
         for (uint32_t block_idx = 0; block_idx < num_blocks; ++block_idx) {
             {
                 MaybeDeviceZoneScope("cmp_matmul");
                 if constexpr (!kwalk_expressible) {
-                    run_matmul<ckl::LastBlockTarget::Interm>(act_buf, weight_buf, out_buf, interm_buf, shape);
+                    run_matmul<ckl::LastBlockTarget::Interm>(
+                        act_buf, weight_buf, out_buf, interm_buf, block_idx != 0 ? shape1 : shape0, block_idx != 0);
                 } else {
                     kw::matmul_accumulate_interm<
                         sb_h,
@@ -436,7 +446,15 @@ void kernel_main() {
                         in1_num_subblocks,
                         block_k_tiles,
                         num_k_blocks,
-                        last_block_k_tiles>(cb_act_tiles, cb_weight_tiles, cb_partials, cb_output_tiles);
+                        last_block_k_tiles>(
+                        cb_act_tiles,
+                        cb_weight_tiles,
+                        cb_partials,
+                        cb_output_tiles,
+                        {},
+                        {},
+                        in1_num_subblocks * sb_w,
+                        block_idx != 0);
                 }
             }
             // The K-walk leaves packer L1 accumulation on after a multi-K-block walk; the epilogue packs fresh

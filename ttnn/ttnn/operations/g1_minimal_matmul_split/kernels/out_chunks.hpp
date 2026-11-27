@@ -148,4 +148,35 @@ FORCE_INLINE void write_row(
         }
     }
 }
+// One tile of write_row's contiguous walk (stride 1): position p of a row of `cols` tiles, with write_row's
+// position -> column map (column (p + rot) % cols), from the row's L1 base `l1`. The dynamic tail split
+// (tail_dyn.hpp) issues the last block tile by tile through this.
+template <typename Args>
+FORCE_INLINE void write_tile(
+    const Args& args,
+    const Table& t,
+    uint32_t page_bytes,
+    uint32_t tile_bytes,
+    uint32_t l1,
+    uint32_t trow,
+    uint32_t gc0,
+    uint32_t cols,
+    uint32_t p) {
+    uint32_t n = p + row_rotation(cols);
+    if (n >= cols) {
+        n -= cols;
+    }
+    uint32_t gc = gc0 + n;
+    uint32_t c = 0;
+    if constexpr (num > 1) {
+        while (gc >= t.row_tiles) {
+            gc -= t.row_tiles;
+            ++c;
+        }
+    }
+    const auto acc = TensorAccessor(args, t.addr[c], page_bytes);
+    if (!ablate_out) {
+        noc_async_write(l1 + n * tile_bytes, acc.get_noc_addr(trow * t.row_tiles + gc), tile_bytes);
+    }
+}
 }  // namespace out_chunks
