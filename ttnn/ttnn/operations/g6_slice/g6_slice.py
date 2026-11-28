@@ -140,7 +140,7 @@ INPUT_TAGGERS = {
 # ---------------------------------------------------------------------------
 
 SUPPORTED = {
-    "dtype": [ttnn.bfloat16],
+    "dtype": [ttnn.bfloat16, ttnn.float32, ttnn.int32, ttnn.uint32, ttnn.bfloat8_b, ttnn.bfloat4_b],
     "layout": [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT],
     "memory_config": ["dram_interleaved", "l1_interleaved", "l1_width_sharded"],
     "alignment": ["tile_aligned", "w_non_aligned", "h_non_aligned"],
@@ -158,6 +158,11 @@ EXCLUSIONS = [
     # A width-sharded ROW_MAJOR tensor's page is one shard-width row segment, not a stick: shard_gather is
     # built on the tile walk only. No production case is ROW_MAJOR width-sharded.
     {"memory_config": "l1_width_sharded", "layout": ttnn.ROW_MAJOR_LAYOUT},
+    # Block formats share one exponent per 16-element face row: a column begin or width that is not a
+    # multiple of 32 would split or re-pair those groups (requantizing). Rows move natively (block_rows).
+    # No production case has a block-format w_non_aligned slice.
+    {"dtype": ttnn.bfloat8_b, "alignment": "w_non_aligned"},
+    {"dtype": ttnn.bfloat4_b, "alignment": "w_non_aligned"},
 ]
 
 
@@ -294,9 +299,18 @@ def _pad4(values, fill):
     return [fill] * (RANK - len(values)) + list(values)
 
 
-def _select_regime(layout, b4, m4):
+BLOCK_FORMATS = (ttnn.bfloat8_b, ttnn.bfloat4_b)
+
+
+def _select_regime(layout, b4, m4, dtype=ttnn.bfloat16):
     if layout == ttnn.ROW_MAJOR_LAYOUT:
         return "stick_copy"
+    if dtype in BLOCK_FORMATS:
+        # Shared-exponent tiles: whole tiles only (page_copy), or whole face rows with their exponent
+        # bytes re-composed on the RISC (block_rows). Column shifts are EXCLUSIONS (validate()).
+        if b4[3] % TILE != 0 or m4[3] % TILE != 0:
+            raise ValueError("g6_slice: block-format column selections must be tile-aligned")
+        return "page_copy" if b4[2] % TILE == 0 and m4[2] % TILE == 0 else "block_rows"
     if b4[3] % TILE != 0:
         return "col_realign"
     if b4[2] % TILE == 0 and m4[2] % TILE == 0:
@@ -385,7 +399,7 @@ def _plan(input_tensor, begins, out_shape, slice_dim=None):
     b4 = _pad4(begins, 0)
     m4 = _pad4(out_shape, 1)
 
-    regime = _select_regime(input_tensor.layout, b4, m4)
+    regime = _select_regime(input_tensor.layout, b4, m4, input_tensor.dtype)
     sticks = regime == "stick_copy"
     if sticks:
         # Pages are sticks; the tile walk runs with one-stick "tiles" (wt = 1, ht = sticks per image).
@@ -413,8 +427,10 @@ def _plan(input_tensor, begins, out_shape, slice_dim=None):
         block_cap = BLOCK_PAGES_CAP
     total_out_pages = m4[0] * m4[1] * tensor_out_ht_tiles * tensor_out_wt_tiles
 
-    num_cbs = 2 if regime == "col_realign" else 1
-    right_col_slots = 1 if regime == "col_realign" else 0
+    # col_realign: the right input tile column; block_rows: the input tile below (cb_right_col_tile).
+    two_tile = regime in ("col_realign", "block_rows")
+    num_cbs = 2 if two_tile else 1
+    right_col_slots = 1 if two_tile else 0
     shard_wt = tensor_out_wt_tiles  # the walk's tile-column extent: the whole output width unless sharded
     if sharded:
         all_cores, assignment, shard_wt, core_pages_max, out_l1_bytes_per_core = _shard_split(
@@ -433,7 +449,7 @@ def _plan(input_tensor, begins, out_shape, slice_dim=None):
     l1_budget = min(L1_BUDGET_BYTES, ttnn.device.get_max_worker_l1_unreserved_size())
     fixed_bytes = out_l1_bytes_per_core + CB_ALLOC_ALIGN_BYTES * num_cbs
     # trid ring: READ_TRIDS blocks in flight plus one the writer drains (col_realign keeps the full barrier).
-    trids = READ_TRIDS if READ_TRIDS >= 2 and regime != "col_realign" else 0
+    trids = READ_TRIDS if READ_TRIDS >= 2 and not two_tile else 0
     min_depth = max(CB_DEPTH, trids + 1) if trids else CB_DEPTH
     block_pages_cap = (l1_budget - fixed_bytes) // ((min_depth + right_col_slots) * page_bytes)
     if block_cap is not None:

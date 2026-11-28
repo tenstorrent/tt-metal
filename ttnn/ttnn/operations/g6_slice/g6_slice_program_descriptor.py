@@ -84,13 +84,18 @@ def create_program_descriptor(input_tensor, output_tensor, plan, starts=None):
     sticks = int(plan["sticks"])  # stick_copy: ROW_MAJOR pages; compiled out of every TILE program
     row_runs = int(regime in ("row_runs", "col_realign"))
     w_shift = int(regime == "col_realign")
+    # block_rows: block-format row shift. The reader fetches the (<= 2) whole input tiles and re-composes
+    # the output's rows (face rows + their shared-exponent bytes) in place; the writer stores whole pages.
+    block_rows = int(regime == "block_rows")
 
     # The last tile column's right face half (cols 16..31) holds no logical column: leave it unmoved.
     # col_realign chooses its face halves from the column offset instead.
-    left_half_last_col = int(not w_shift and cols_last_tile_col <= FACE_DIM)
+    left_half_last_col = int(not w_shift and not block_rows and cols_last_tile_col <= FACE_DIM)
+    if input_tensor.dtype in (ttnn.bfloat8_b, ttnn.bfloat4_b):
+        left_half_last_col = 0  # shared exponents: block formats move whole tiles / whole face rows
 
     cbs = [_cb(CB_SLICE_PAGES, cb_depth * block_pages, page_bytes, input_tensor.dtype, all_cores)]
-    if w_shift:
+    if w_shift or block_rows:
         cbs.append(_cb(CB_RIGHT_COL_TILE, block_pages, page_bytes, input_tensor.dtype, all_cores))
     sharded = int(plan["sharded"])
     if sharded:
@@ -140,6 +145,7 @@ def create_program_descriptor(input_tensor, output_tensor, plan, starts=None):
         plan["read_trids"],
         cb_depth,
         int(stagger),
+        block_rows,
     ]
     reader_ct_args.extend(ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args())
     reader_ct_args.extend(starts_args.get_compile_time_args())

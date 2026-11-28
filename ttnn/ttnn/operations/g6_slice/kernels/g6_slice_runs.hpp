@@ -114,6 +114,51 @@ struct TileGeometry {
     }
 };
 
+// block_rows (bfloat8_b / bfloat4_b): a block-float tile is BLOCK_EXP_BYTES exponent bytes (one per
+// 16-element face row, face by face) followed by the mantissa bytes (face_row_bytes per face row, face
+// by face). A row moves as two face rows (one per column half), each with its own exponent byte, so a
+// row shift never requantizes.
+constexpr uint32_t BLOCK_EXP_BYTES = 4 * FACE_DIM;
+
+template <uint32_t page_bytes>
+struct BlockTileRows {
+    static_assert((page_bytes - BLOCK_EXP_BYTES) % (4 * FACE_DIM * 4) == 0, "block-float face rows of 4-B words");
+    static constexpr uint32_t face_row_bytes = (page_bytes - BLOCK_EXP_BYTES) / (4 * FACE_DIM);
+    static constexpr uint32_t face_row_words = face_row_bytes / 4;
+
+    static constexpr uint32_t face_row(uint32_t row, uint32_t col_half) {
+        return ((row / FACE_DIM) * 2 + col_half) * FACE_DIM + row % FACE_DIM;
+    }
+
+    // Row `src_row` of the tile at `src` into row `dst_row` of the tile at `dst` (both column halves).
+    static void copy_row(uint32_t src, uint32_t src_row, uint32_t dst, uint32_t dst_row) {
+        for (uint32_t col_half = 0; col_half < 2; ++col_half) {
+            const uint32_t fs = face_row(src_row, col_half);
+            const uint32_t fd = face_row(dst_row, col_half);
+            reinterpret_cast<volatile tt_l1_ptr uint8_t*>(dst)[fd] =
+                reinterpret_cast<volatile tt_l1_ptr uint8_t*>(src)[fs];
+            auto* from = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src + BLOCK_EXP_BYTES + fs * face_row_bytes);
+            auto* to = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst + BLOCK_EXP_BYTES + fd * face_row_bytes);
+            for (uint32_t w = 0; w < face_row_words; ++w) {
+                to[w] = from[w];
+            }
+        }
+    }
+
+    // In place: output row i <- upper row i + off (i + off < 32) or lower row i + off - 32, i in [0, rows).
+    // Ascending, so upper row i + off >= i is read before it is overwritten.
+    static void realign(uint32_t upper, uint32_t lower, uint32_t off, uint32_t rows) {
+        for (uint32_t i = 0; i < rows; ++i) {
+            const uint32_t s = i + off;
+            if (s < TILE_DIM) {
+                copy_row(upper, s, upper, i);
+            } else {
+                copy_row(lower, s - TILE_DIM, upper, i);
+            }
+        }
+    }
+};
+
 // Output-page walk (o1, th, tw) with carries tw -> th -> o1; o0 needs no counter. `in_page` is the
 // upper input tile of the current output page, kept incrementally.
 template <

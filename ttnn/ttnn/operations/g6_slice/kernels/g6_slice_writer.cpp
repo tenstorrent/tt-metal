@@ -38,8 +38,10 @@ void kernel_main() {
     constexpr auto out_args = TensorAccessorArgs<15>();
     static_assert(!(SHARDED && STICKS), "shard_gather is a tile walk");
 
-    // Stick programs never build tile runs; a valid instantiation keeps the compiled-out tile code well formed.
-    using Geometry = g6_slice::TileGeometry<STICKS ? g6_slice::TILE_DIM * g6_slice::TILE_DIM * 2 : page_bytes>;
+    // Only row-run programs build tile runs (16/32-bit tiles); a valid instantiation keeps the compiled-out
+    // tile code well formed for stick, whole-page and block-format programs.
+    constexpr bool TILE_RUNS = ROW_RUNS || LEFT_HALF_LAST_COL;
+    using Geometry = g6_slice::TileGeometry<TILE_RUNS ? page_bytes : g6_slice::TILE_DIM * g6_slice::TILE_DIM * 2>;
 
     const uint32_t out_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t row_offset_in_tile = get_common_arg_val<uint32_t>(1);

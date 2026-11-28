@@ -66,22 +66,32 @@ void kernel_main() {
     constexpr uint32_t read_trids = get_compile_time_arg_val(28);  // 0 = one full barrier per block
     constexpr uint32_t cb_depth = get_compile_time_arg_val(29);    // blocks in cb_slice_pages
     constexpr bool STAGGER = get_compile_time_arg_val(30) != 0;
-    constexpr auto x_args = TensorAccessorArgs<31>();
+    // block_rows (bfloat8_b / bfloat4_b, rows not tile-aligned): fetch the whole upper input tile into the
+    // page slot and, when the output tile draws from it, the whole tile below into cb_right_col_tile; then
+    // re-compose the rows (face rows + shared-exponent bytes) in place. The writer stores whole pages.
+    constexpr bool BLOCK_ROWS = get_compile_time_arg_val(31) != 0;
+    constexpr auto x_args = TensorAccessorArgs<32>();
     [[maybe_unused]] constexpr auto starts_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     static_assert(!(SHARDED && STICKS), "shard_gather is a tile walk");
     static_assert(!(LEFT_HALF_LAST_COL && W_SHIFT), "col_realign picks its own face halves");
     static_assert(!STICKS || !(ROW_RUNS || W_SHIFT || LEFT_HALF_LAST_COL), "stick_copy has no tile geometry");
     static_assert(
         read_trids == 0 || (read_trids >= 2 && read_trids <= cb_depth && read_trids <= NOC_MAX_TRANSACTION_ID));
-    static_assert(read_trids == 0 || !W_SHIFT, "cb_right_col_tile holds one block: col_realign keeps the full barrier");
+    static_assert(
+        read_trids == 0 || !(W_SHIFT || BLOCK_ROWS), "cb_right_col_tile holds one block: keep the full barrier");
+    static_assert(
+        !BLOCK_ROWS || !(ROW_RUNS || W_SHIFT || LEFT_HALF_LAST_COL || STICKS), "block_rows moves whole tiles");
     static_assert(
         read_trids == 0 ||
             block_pages * (ROW_RUNS || LEFT_HALF_LAST_COL ? g6_slice::MAX_RUNS : 1) <= NOC_MAX_TRANSACTION_ID_COUNT,
         "a block's reads exceed the per-id pending-read counter");
     static_assert(!W_SHIFT || page_bytes == 2048 || page_bytes == 4096, "column realign needs 16- or 32-bit elements");
 
-    // Stick programs never build tile runs; a valid instantiation keeps the compiled-out tile code well formed.
-    using Geometry = g6_slice::TileGeometry<STICKS ? g6_slice::TILE_DIM * g6_slice::TILE_DIM * 2 : page_bytes>;
+    // Only row-run programs build tile runs (16/32-bit tiles); a valid instantiation keeps the compiled-out
+    // tile code well formed for stick, whole-page and block-format programs.
+    constexpr bool TILE_RUNS = ROW_RUNS || LEFT_HALF_LAST_COL;
+    using Geometry = g6_slice::TileGeometry<TILE_RUNS ? page_bytes : g6_slice::TILE_DIM * g6_slice::TILE_DIM * 2>;
+    using BlockRows = g6_slice::BlockTileRows<BLOCK_ROWS ? page_bytes : g6_slice::BLOCK_EXP_BYTES + 1024>;
     using Walk = g6_slice::OutPageWalk<
         tensor_in_ht_tiles,
         tensor_in_wt_tiles,
@@ -203,6 +213,12 @@ void kernel_main() {
         } else if constexpr (STICKS) {
             // Exactly the selected bytes of the input stick, never the whole stick.
             noc_async_read<page_bytes>(x.get_noc_addr(w.in_page, stick_byte_offset), page_l1 + stick_land, stick_bytes);
+        } else if constexpr (BLOCK_ROWS) {
+            noc_async_read<page_bytes>(src_addr(w.in_page, 0), page_l1, page_bytes);
+            if ((w.last_tile_row() ? rows_last_tile_row : g6_slice::TILE_DIM) + row_offset_in_tile >
+                g6_slice::TILE_DIM) {
+                noc_async_read<page_bytes>(src_addr(w.in_page + tensor_in_wt_tiles, 0), right_page_l1, page_bytes);
+            }
         } else if (LEFT_HALF_LAST_COL && last_col) {
             issue_runs(w.last_tile_row() ? fetch_last_narrow : fetch_full_narrow, w.in_page, page_l1);
         } else if constexpr (ROW_RUNS) {
@@ -238,6 +254,7 @@ void kernel_main() {
             fetch_pages(walk, 0, n, block_l1, right_l1);
         }
     };
+    [[maybe_unused]] Walk block_head = walk;  // block_rows: walk position of the block being fetched
     // finish_block: RISC-V post-processing of a landed block, in place (after its reads completed).
     // realign_sticks_block: a selection whose source offset is not write-aligned slides down by
     // stick_shift bytes (ascending, so each element is read before it is overwritten).
@@ -253,6 +270,23 @@ void kernel_main() {
                     g6_slice::shift_bytes_down(page_l1, stick_shift, stick_bytes);
                     page_l1 += page_bytes;
                 }
+            }
+        }
+        if constexpr (BLOCK_ROWS) {
+            // Rows sourced from a tile that was not fetched (past rv in an image's last tile row) are
+            // padding: only full tile rows and last rows that reach the tile below read it.
+            DeviceZoneScopedN("G6_BLOCK_ROW_REALIGN");
+            // Slot p holds page p of the block in walk order (bank_stagger only rotates issue order).
+            uint32_t page_l1 = block_l1;
+            uint32_t right_page_l1 = right_l1;
+            const uint32_t upper_rows = g6_slice::TILE_DIM - row_offset_in_tile;
+            Walk w = block_head;
+            for (uint32_t p = 0; p < n && row_offset_in_tile != 0; ++p) {
+                const uint32_t rv = w.last_tile_row() ? rows_last_tile_row : g6_slice::TILE_DIM;
+                BlockRows::realign(page_l1, right_page_l1, row_offset_in_tile, rv > upper_rows ? rv : upper_rows);
+                page_l1 += page_bytes;
+                right_page_l1 += page_bytes;
+                w.advance();
             }
         }
         if constexpr (W_SHIFT) {
@@ -290,7 +324,10 @@ void kernel_main() {
                 cb_reserve_back(cb_slice_pages, block_pages);
             }
             const uint32_t block_l1 = get_write_ptr(cb_slice_pages);
-            [[maybe_unused]] const uint32_t right_l1 = W_SHIFT ? get_write_ptr(cb_right_col_tile) : 0;
+            [[maybe_unused]] const uint32_t right_l1 = W_SHIFT || BLOCK_ROWS ? get_write_ptr(cb_right_col_tile) : 0;
+            if constexpr (BLOCK_ROWS) {
+                block_head = walk;
+            }
             fetch_block(block_l1, right_l1, pages_this_block);
             {
                 DeviceZoneScopedN("G6_READ_BARRIER");
