@@ -1,0 +1,195 @@
+diff -ru /home/smarton/fasth3/data/t840/pack/mprofg/gather/ring_attention_balance.hpp /home/smarton/fasth3/data/t873/pack/sprofg/gather/ring_attention_balance.hpp
+--- /home/smarton/fasth3/data/t840/pack/mprofg/gather/ring_attention_balance.hpp	2026-11-27 16:59:17.283542991 +0000
++++ /home/smarton/fasth3/data/t873/pack/sprofg/gather/ring_attention_balance.hpp	2026-11-28 00:14:28.951022461 +0000
+@@ -15,6 +15,7 @@
+ #include <cstdint>
+ 
+ #include "api/dataflow/dataflow_api.h"
++#include "cpp/ttnn/operations/transformer/sdpa/device/kernels/t767_prof.hpp"
+ #include "api/dataflow/noc.h"
+ #include "api/dataflow/noc_semaphore.h"
+ #include "tt_metal/fabric/hw/inc/noc_addr.h"
+@@ -88,7 +89,9 @@
+     FORCE_INLINE void poll(Sender* conn) {
+         if constexpr (enabled) {
+             if (state_ < 2 && Semaphore<>(arg(kFlagSemaphore)).value() > state_) {
++T767_T0(pl);
+                 advance(conn);
++T767_ADD(23, pl);
+             }
+         }
+     }
+@@ -98,16 +101,22 @@
+     void finish(Sender* conn) {
+         if constexpr (enabled) {
+             Semaphore<> flag(arg(kFlagSemaphore));
++T767_T0(st);
+             while (state_ < 2) {
+                 flag.wait_min(state_ + 1);
+                 advance(conn);
+             }
++T767_ADD(20, st);
++T767_T0(f3);
+             flag.wait_min(3);
++T767_ADD(21, f3);
++T767_T0(ret);
+             for_each_block([&](uint32_t b, uint32_t pb, uint32_t hops) {
+                 route(hops);
+                 send_blocks(conn, Acc::out(), arg(kExportOut), arg(kOut), b, pb, arg(kVdht), arg(kOutPageBytes));
+                 increment(conn, arg(kReturnsArrived));
+             });
++T767_ADD(22, ret);
+         }
+     }
+ 
+diff -ru /home/smarton/fasth3/data/t840/pack/mprofg/sdpa/dataflow/sparse_ring_balance.cpp /home/smarton/fasth3/data/t873/pack/sprofg/sdpa/dataflow/sparse_ring_balance.cpp
+--- /home/smarton/fasth3/data/t840/pack/mprofg/sdpa/dataflow/sparse_ring_balance.cpp	2026-11-27 16:59:17.278542949 +0000
++++ /home/smarton/fasth3/data/t873/pack/sprofg/sdpa/dataflow/sparse_ring_balance.cpp	2026-11-28 00:14:28.944022404 +0000
+@@ -100,7 +100,9 @@
+         noc_async_atomic_barrier();
+     };
+ 
++T767_T0(b16);
+     Semaphore<>(sem_costs).wait_min(active);
++T767_ADD(16, b16); T767_MARK(0);
+ 
+     const uint32_t mine = remote ? me : 0u;
+     const auto read_page = [&](uint32_t r) {
+@@ -111,6 +113,7 @@
+             {.page_id = remote ? r : me},
+             {});
+     };
++T767_T0(b17);
+     read_page(mine);
+     noc.async_read_barrier();
+     invalidate_l1_cache();
+@@ -137,9 +140,11 @@
+         }
+     }
+ 
++T767_ADD(17, b17);
+     uint32_t* const partners = base + layout.partners;
+     uint32_t swaps_here = 0;
+     if constexpr (remote) {
++T767_T0(b18);
+         volatile uint32_t* const tail = tables + me * page_words + row_offset;
+         for (uint32_t b = 0; b < q_blocks_pad; ++b) {
+             tail[b] = b < q_blocks ? local.swap.row[b] : 0u;
+@@ -153,7 +158,11 @@
+             {.page_id = me, .offset_bytes = row_offset * sizeof(uint32_t)});
+         noc.async_write_barrier();
+         signal_writers();
++T767_ADD(18, b18);
++T767_T0(b19);
+         take_global(tables_arrived, devices - 1);
++T767_ADD(19, b19); T767_MARK(0);
++T767_T0(b20);
+         for (uint32_t r = 0; r < devices; ++r) {
+             if (r != me) {
+                 read_page(r);
+@@ -162,6 +171,8 @@
+         noc.async_read_barrier();
+         invalidate_l1_cache();
+ 
++T767_ADD(20, b20);
++T767_T0(b21);
+         uint32_t* const row_costs = base + layout.row_costs;
+         uint32_t* const loads = base + layout.loads;
+         uint16_t* const order = reinterpret_cast<uint16_t*>(base + layout.order);
+@@ -182,6 +193,8 @@
+                 order[r * swappable + k] = local.swap.order[k];
+             }
+         }
++T767_ADD(21, b21);
++T767_T0(b22);
+         sparse_balance::place_swaps(
+             devices,
+             q_blocks,
+@@ -193,6 +206,8 @@
+             base + layout.heads,
+             base + layout.tails,
+             reinterpret_cast<uint8_t*>(base + layout.moved));
++T767_ADD(22, b22);
++T767_T0(b23);
+         volatile uint32_t* const partner_page = base + layout.partner_page;
+         for (uint32_t b = 0; b < q_blocks_pad; ++b) {
+             const uint32_t p = b < q_blocks ? partners[me * q_blocks + b] : sparse_balance::kHome;
+@@ -211,6 +226,7 @@
+             {.page_id = 0});
+         noc.async_write_barrier();
+         signal_writers();
++T767_MARK(0);
+ 
+         // A swapped slot takes its partner unit's cost.
+         for (uint32_t b = 0; b < q_blocks; ++b) {
+@@ -224,8 +240,10 @@
+                 }
+             }
+         }
++T767_ADD(23, b23);
+     }
+ 
++T767_T0(b24);
+     uint32_t* const unit_tables = base + layout.unit_tables;
+     sparse_balance::plan_unit_tables(
+         split,
+@@ -237,6 +255,8 @@
+         base + layout.core_loads,
+         base + layout.ranked,
+         local.head());
++T767_ADD(24, b24);
++T767_T0(b25);
+     // cb_balance has the same address on every core.
+     const uint32_t unit_table_addr = CircularBuffer(cb_table).get_write_ptr();
+     for (uint32_t i = 0; i < cores; ++i) {
+@@ -256,21 +276,37 @@
+             UnicastEndpoint{}, 1, {.noc_x = core_x(i), .noc_y = core_y(i), .addr = get_semaphore(sem_table)});
+     }
+     noc.async_write_barrier();
++T767_ADD(25, b25); T767_MARK(0);
+ 
+     if constexpr (remote) {
++T767_T0(b26);
+         if (swaps_here > 0) {
+             take_global(imports_arrived, swaps_here);
+             for (uint32_t i = 0; i < cores; ++i) {
+                 Semaphore<>(sem_import).up(noc, core_x(i), core_y(i), 1);
+             }
+             noc.async_atomic_barrier();
++        }
++T767_ADD(26, b26); T767_MARK(0);
++T767_T0(b27);
++        if (swaps_here > 0) {
+             Semaphore<>(sem_outputs).wait_min(swaps_here * heads);
+         }
++T767_ADD(27, b27); T767_MARK(0);
++T767_T0(b28);
+         signal_writers();
+         if (swaps_here > 0) {
+             take_global(returns_arrived, swaps_here);
+         }
++T767_ADD(28, b28); T767_MARK(0);
++T767_T0(b29);
+         // Every other device has read this device's page, so the next call may overwrite it.
+         take_global(tables_read, devices - 1);
++T767_ADD(29, b29); T767_MARK(0);
++#ifdef T767_ON
++        if (t767::acc != nullptr) {
++            t767::acc[30 * t767::WORDS_PER_ENTRY] = t767::acc[30 * t767::WORDS_PER_ENTRY] + swaps_here;
++        }
++#endif
+     }
+ }
+diff -ru /home/smarton/fasth3/data/t840/pack/mprofg/sdpa/dataflow/sparse_ring_reader.cpp /home/smarton/fasth3/data/t873/pack/sprofg/sdpa/dataflow/sparse_ring_reader.cpp
+--- /home/smarton/fasth3/data/t840/pack/mprofg/sdpa/dataflow/sparse_ring_reader.cpp	2026-11-27 16:59:17.278542949 +0000
++++ /home/smarton/fasth3/data/t873/pack/sprofg/sdpa/dataflow/sparse_ring_reader.cpp	2026-11-28 00:14:28.947022428 +0000
+@@ -584,7 +584,9 @@
+                         res_nb[i], res_nq[i], res_qc[i] * Sq_chunk_t, res_qc[i] * Sq_chunk_t + Sq_chunk_t, 0, DHt);
+                     if constexpr (balance_remote) {
+                         if (imported(i) && !imports_ready) {
++T767_T0(imp);
+                             Semaphore<>(get_named_compile_time_arg_val("balance_sem_import")).wait_min(1);
++T767_ADD(32, imp);
+                             imports_ready = true;
+                         }
+                     }

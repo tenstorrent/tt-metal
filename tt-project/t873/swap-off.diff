@@ -1,0 +1,12 @@
+diff -ru /home/smarton/fasth3/data/t873/pack/cut/sdpa/dataflow/sparse_ring_balance.cpp /home/smarton/fasth3/data/t873/pack/nsw/sdpa/dataflow/sparse_ring_balance.cpp
+--- /home/smarton/fasth3/data/t873/pack/cut/sdpa/dataflow/sparse_ring_balance.cpp	2026-11-27 16:59:17.255542753 +0000
++++ /home/smarton/fasth3/data/t873/pack/nsw/sdpa/dataflow/sparse_ring_balance.cpp	2026-11-28 00:14:28.931022297 +0000
+@@ -28,7 +28,7 @@
+     constexpr uint32_t cost_words = get_named_compile_time_arg_val("balance_cost_words");
+     constexpr bool remote = get_named_compile_time_arg_val("balance_remote") == 1;
+     constexpr uint32_t devices = remote ? get_named_compile_time_arg_val("balance_devices") : 1;
+-    constexpr uint32_t swappable = get_named_compile_time_arg_val("balance_swappable");
++    constexpr uint32_t swappable = 0;  // t873: the cross-chip row-block swap off (test only)
+     constexpr uint32_t grid_x = get_named_compile_time_arg_val("balance_grid_x");
+     constexpr uint32_t sem_costs = get_named_compile_time_arg_val("balance_sem_costs");
+     constexpr uint32_t sem_outputs = get_named_compile_time_arg_val("balance_sem_outputs");

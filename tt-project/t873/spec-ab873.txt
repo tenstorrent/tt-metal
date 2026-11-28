@@ -1,0 +1,7 @@
+ID=t873-ab
+TASK=t873
+CONFIG=t873-ab
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t873
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t873/env873.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t873/ab873.sh
