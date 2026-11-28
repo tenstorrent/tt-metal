@@ -11,13 +11,13 @@
 // each run in one NoC write. The reader builds rows [0, reader_rows) and pushes the image page on
 // cb_slot_image; this RISC builds the rest. Block k's image is popped once its writes have left L1:
 // after the flush before block k + 1's writes, so a block's runs drain while the next is built.
-// Zones (profiler builds only): face_direct has per-block zones (its blocks are few) and sums its
+// Zones (G6_STAGE_ZONES only): face_direct has per-block zones (its blocks are few) and sums its
 // flushes; same_bank_slot_writes runs ~100 blocks per core, so it keeps two run totals instead
 // (TT_METAL_PROFILER_SUM): writer_waits (faces, image and flush waits) and writer_build (its share
 // of the build). The rest of the kernel zone is write issue.
 
 #include "api/dataflow/dataflow_api.h"
-#include "api/debug/kernel_profiler.hpp"
+#include "g6_to_layout_zones.hpp"
 #include "g6_to_layout_block_walk.hpp"
 #include "g6_to_layout_slot_image.hpp"
 
@@ -42,18 +42,18 @@ void kernel_main() {
 
     const auto output = TensorAccessor(output_args, output_addr);
 
-    DeviceZoneScopedN("g6_face_writer");
+    MaybeDeviceZoneScope("g6_face_writer");
     BlockWalk walk{tile_begin, tile_begin + num_tiles};
     Block block;
 
     if constexpr (!slot_writes) {
         while (walk.next(block)) {
             {
-                DeviceZoneScopedN("wait_left_faces");
+                MaybeDeviceZoneScope("wait_left_faces");
                 cb_wait_front(cb_left_faces, 1);
             }
             {
-                DeviceZoneScopedN("store_face_rows_block");
+                MaybeDeviceZoneScope("store_face_rows_block");
                 uint32_t slot = get_read_ptr(cb_left_faces);
                 for (uint32_t i = 0; i < block.rows; ++i) {
                     const uint32_t g = block.tile_row + i;
@@ -66,7 +66,7 @@ void kernel_main() {
                     slot += LEFT_SLOT_BYTES;
                 }
                 {
-                    DeviceZoneScopedSumN1("left_faces_writes_flushed");
+                    MaybeDeviceZoneScopeSum1("left_faces_writes_flushed");
                     noc_async_writes_flushed();
                 }
             }
@@ -86,12 +86,12 @@ void kernel_main() {
             const uint32_t image = image_base + image_idx * image_bytes;
             image_idx = image_idx + 1 == slot_image_depth ? 0 : image_idx + 1;
             {
-                DeviceZoneScopedSumN1("writer_waits");
+                MaybeDeviceZoneScopeSum1("writer_waits");
                 cb_wait_front(cb_left_faces, 1);
                 cb_wait_front(cb_slot_image, images_held + 1);
             }
             {
-                DeviceZoneScopedSumN2("writer_build");
+                MaybeDeviceZoneScopeSum2("writer_build");
                 build_slot_rows<slot_bytes, writer_noc_copies>(
                     block, runs, get_read_ptr(cb_left_faces), image, runs.reader_rows(reader_slot_eighths), runs.rows);
             }
@@ -99,7 +99,7 @@ void kernel_main() {
             // write_bank_runs
             if (images_held > 0) {
                 {
-                    DeviceZoneScopedSumN1("writer_waits");
+                    MaybeDeviceZoneScopeSum1("writer_waits");
                     noc_async_writes_flushed();
                 }
                 cb_pop_front(cb_slot_image, images_held);
@@ -115,7 +115,7 @@ void kernel_main() {
             if constexpr (slot_image_depth == 1) {
                 // The reader's next image is this page: free it now.
                 {
-                    DeviceZoneScopedSumN1("writer_waits");
+                    MaybeDeviceZoneScopeSum1("writer_waits");
                     noc_async_writes_flushed();
                 }
                 cb_pop_front(cb_slot_image, 1);
@@ -126,7 +126,7 @@ void kernel_main() {
         cb_pop_front(cb_slot_image, images_held);
     }
     {
-        DeviceZoneScopedN("final_write_barrier");
+        MaybeDeviceZoneScope("final_write_barrier");
         noc_async_write_barrier();
     }
 }
