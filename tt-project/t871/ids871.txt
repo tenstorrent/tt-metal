@@ -1,0 +1,15 @@
+test_keep_all_matches_dense[r1024k256]
+test_keep_all_matches_dense[r1024k256-one_head]
+test_random_density[r1024k128short-0.2]
+test_ragged_shards[r1184k256-0.2]
+test_kept_partial_blocks[r1184ln_off-kept_only]
+test_lofi[r1024k256-bf8-pooled]
+test_block_counts[r1024k256-vsa-kept_only]
+test_empty_q_blocks[pooled-2]
+test_without_block0[r1024k256-band-kept_only]
+test_frame_mask[256-window]
+test_heads_differ
+test_row_max_growth[kept_only]
+test_balance[r1024k256-prefix-kept_only]
+test_balance_masks_per_call
+test_row_max_growth[pooled]
