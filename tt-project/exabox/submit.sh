@@ -45,7 +45,7 @@ SSH="$CONN ssh"
 # FH_LOCKED=1: the caller holds the lock itself. A lock that stays busy for ttp's wait limit ends the call with
 # exit 75 and nothing started; once the run's driver is started, a busy lock only skips the JOBS.md refresh.
 TTP=$ROOT/tt-project/harness/bin/ttp
-lk() { if [ -n "${TTP_RUN_DIR:-}${TTP_PROJECT:-}" ] && [ -z "${FH_LOCKED:-}" ]; then $TTP lock exabox ${FH_LOCK_WAIT:+--timeout $FH_LOCK_WAIT} -- "$@"; else "$@"; fi; }
+lk() { if [ -n "${TTP_RUN_DIR:-}${TTP_PROJECT:-}" ] && [ -z "${FH_LOCKED:-}" ]; then $TTP lock ${FH_LOCK_WAIT:+--timeout $FH_LOCK_WAIT} exabox -- "$@"; else "$@"; fi; }
 busy() { say "the exabox lock stayed busy: $1: retry_when: $TTP lock --probe exabox"; exit 75; }
 lk1() { local what=$1 rc; shift; lk "$@"; rc=$?; [ $rc != 75 ] || busy "$what"; return $rc; }  # a busy lock ends the call
 say() { echo "[exabox] $*" >&2; }
