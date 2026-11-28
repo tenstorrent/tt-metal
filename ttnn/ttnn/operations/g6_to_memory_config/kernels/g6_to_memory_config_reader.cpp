@@ -29,14 +29,20 @@ FORCE_INLINE void pull_shard(const Src& src, const Dst& dst, uint32_t owned_shar
         return;
     }
     {
-        DeviceZoneScopedN("G6_PULL_ISSUE");
+        G6_ZONE("G6_PULL_ISSUE");
         // shard_pages skips the slots of a ragged last shard that lie past the tensor.
+#ifndef G6_ABLATE_WALK
         for (const auto& page : dst.shard_pages(owned_shard_id, slice.begin, slice.end)) {
+#ifndef G6_ABLATE_READ
             noc_async_read(src.get_noc_addr(page.page_id()), g6::local_slot(page.noc_addr()), g6::page_size);
+#else
+            g6::sink(src.get_noc_addr(page.page_id()), g6::local_slot(page.noc_addr()));
+#endif
         }
+#endif
     }
     {
-        DeviceZoneScopedN("G6_PULL_DRAIN");
+        G6_ZONE("G6_PULL_DRAIN");
         noc_async_read_barrier();
     }
 }
@@ -45,7 +51,7 @@ template <typename Src, typename Dst>
 FORCE_INLINE void pull_bank(const Src& src, const Dst& dst) {
     uint32_t bank;
     {
-        DeviceZoneScopedN("G6_OWN_SCAN");
+        G6_ZONE("G6_OWN_SCAN");
         bank = g6::find_own_bank(dst);
     }
     if (bank == g6::NO_BANK) {
@@ -53,13 +59,19 @@ FORCE_INLINE void pull_bank(const Src& src, const Dst& dst) {
     }
     constexpr uint32_t stride = g6::movers_per_owner * NUM_L1_BANKS;
     {
-        DeviceZoneScopedN("G6_PULL_ISSUE");
+        G6_ZONE("G6_PULL_ISSUE");
+#ifndef G6_ABLATE_WALK
         for (uint32_t page = bank + g6::mover_index * NUM_L1_BANKS; page < g6::num_pages; page += stride) {
+#ifndef G6_ABLATE_READ
             noc_async_read(src.get_noc_addr(page), g6::local_slot(dst.get_noc_addr(page)), g6::page_size);
+#else
+            g6::sink(src.get_noc_addr(page), g6::local_slot(dst.get_noc_addr(page)));
+#endif
         }
+#endif
     }
     {
-        DeviceZoneScopedN("G6_PULL_DRAIN");
+        G6_ZONE("G6_PULL_DRAIN");
         noc_async_read_barrier();
     }
 }
@@ -156,7 +168,7 @@ public:
             if (in_block_ == 0) {
                 block_pages_ = left_ < g6::bounce_block_pages ? left_ : g6::bounce_block_pages;
                 {
-                    DeviceZoneScopedN("G6_BOUNCE_RD_WAIT_FREE");
+                    G6_ZONE("G6_BOUNCE_RD_WAIT_FREE");
                     cb_reserve_back(g6::cb_bounce_pages, g6::bounce_block_pages);
                 }
                 slot_ = get_write_ptr(g6::cb_bounce_pages);
@@ -169,7 +181,7 @@ public:
             begin += n;
             if (in_block_ == block_pages_) {
                 {
-                    DeviceZoneScopedN("G6_BOUNCE_RD_DRAIN");
+                    G6_ZONE("G6_BOUNCE_RD_DRAIN");
                     noc_async_read_barrier();
                 }
                 cb_push_back(g6::cb_bounce_pages, g6::bounce_block_pages);

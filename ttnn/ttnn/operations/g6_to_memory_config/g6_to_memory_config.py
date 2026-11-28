@@ -208,6 +208,7 @@ def _cache_key(input_tensor, memory_config):
         descriptor_module.BOUNCE_STAGE_BELOW_PAGE_BYTES,
         descriptor_module.BOUNCE_NOC_SWAP,
         tuple(descriptor_module.ABLATE_DEFINES),
+        descriptor_module.STAGE_ZONES,
         descriptor_module.L1_OP_BUDGET_BYTES,
     )
 

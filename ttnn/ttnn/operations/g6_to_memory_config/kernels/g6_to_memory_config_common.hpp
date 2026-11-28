@@ -30,6 +30,16 @@
 
 #include "api/dataflow/dataflow_api.h"
 
+// Stage zones, compiled in only when the host sets G6_ZONES (descriptor knob STAGE_ZONES). Under the device
+// profiler a recorded zone costs about 51 cycles of the RISC that runs it, and the kernel span reports that
+// cost (about 80 ns on an owner kernel, a large share of a sub-microsecond call). Without the profiler the
+// macro is empty either way.
+#if defined(G6_ZONES)
+#define G6_ZONE(name) DeviceZoneScopedN(name)
+#else
+#define G6_ZONE(name) ((void)0)
+#endif
+
 namespace g6 {
 
 constexpr uint32_t WALK_SHARD = 0;
@@ -85,6 +95,11 @@ FORCE_INLINE uint32_t find_own_bank(const Banked& banked) {
         }
     }
     return NO_BANK;
+}
+
+// Ablation stand-in for a stubbed transfer: keeps its address computation alive without touching the NoC.
+FORCE_INLINE void sink(uint64_t noc_addr, uint32_t l1_addr) {
+    asm volatile("" : : "r"(static_cast<uint32_t>(noc_addr)), "r"(static_cast<uint32_t>(noc_addr >> 32)), "r"(l1_addr));
 }
 
 // Local L1 address of a page that this core holds; the NoC address must name this core.

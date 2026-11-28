@@ -51,9 +51,12 @@ BOUNCE_STAGE_PAGES = 0
 # Bounce cores whose reader runs on NoC1 and writer on NoC0 (the default is reads on NoC0, writes on NoC1), by
 # logical grid position: "none", "all", "odd_rows", "odd_cols", "checker", "bottom_half", "right_half".
 BOUNCE_NOC_SWAP = "none"
-# Kernel defines of both movers; perf ablation only (G6_ABLATE_READ / G6_ABLATE_WRITE stub the transfers,
-# G6_ABLATE_REORDER the L1 reorder of a staged read).
+# Kernel defines of both movers; perf ablation only (G6_ABLATE_READ / G6_ABLATE_WRITE stub the transfers and keep
+# their address walk, G6_ABLATE_WALK skips an owner's walk, G6_ABLATE_REORDER the L1 reorder of a staged read).
 ABLATE_DEFINES = ()
+# Compile the G6_* stage zones into the kernels (define G6_ZONES). Off by default: under the device profiler each
+# recorded zone costs about 51 cycles, about 80 ns per owner kernel, which the measured kernel span would include.
+STAGE_ZONES = False
 L1_OP_BUDGET_BYTES = 1347776  # per-core L1 the model leaves the op (BB-05)
 
 CB_BOUNCE_PAGES = 0
@@ -425,7 +428,7 @@ def create_program_descriptor(plan, input_tensor, output_tensor, program_hash):
                     runtime_args=runtime_args,
                     common_runtime_args=common_args,
                     config=config,
-                    defines=[(define, "1") for define in ABLATE_DEFINES],
+                    defines=[(define, "1") for define in ABLATE_DEFINES] + ([("G6_ZONES", "1")] if STAGE_ZONES else []),
                 )
             )
 
