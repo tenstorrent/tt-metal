@@ -1,7 +1,7 @@
 #!/bin/bash
 # t913 blx04 job, one python process per step:
 #   run913.sh sweep            op-level matmul blocking sweep (resumes from sweep.jsonl)
-#   run913.sh arms <arm>...    full decodes at 10 s and 6 s, one process per arm: off (matmul switch off),
+#   run913.sh arms[-tag] <arm>... (results in out/arms[-tag])  full decodes at 10 s and 6 s, one process per arm: off (matmul switch off),
 #                              on (defaults), neighbor, gather (stitch modes); the first arm named is the reference
 # Ends itself before the broker's 600 s limit. Exit 0: all steps done; 7: out of time or preempted, progress kept
 # (rerun resumes); else a failure to read in run.log.
@@ -9,7 +9,7 @@ set -o pipefail
 R=/home/smarton/fasth3/data/t913; D=/home/smarton/fasth3/tt-metal/tt-project/t913
 W=$R/tree; B=/home/smarton/fasth3/tt-metal/tt-project/worktrees/t764
 T0=$(date +%s); END=$((T0 + 570))
-MODE=${1:?sweep|arms}; shift
+RUN=${1:?sweep|arms[-tag]}; MODE=${RUN%%-*}; shift
 DRV=$W/models/tt_dit/tests/models/minimax_h3/test_t913_drive.py
 cmp -s $D/test_t913_drive.py $DRV || { echo "[t913] driver in the snapshot is stale: run prep913.sh"; exit 3; }
 git -C $B diff --quiet dd353bb06b04 -- ttnn tt_metal || { echo "[t913] built tree $B differs from dd353bb06b04"; exit 3; }
@@ -19,9 +19,9 @@ export TT_METAL_HOME=$B PYTHONPATH=$W:$B/ttnn:$B/tools PYTHONDONTWRITEBYTECODE=1
 export TT_METAL_CACHE=$R/jit
 for v in $(env | sed -n 's/^\(\(H3\|MINIMAX_H3\|LTX\|T913\)_[A-Z0-9_]*\)=.*/\1/p'); do unset $v; done
 export MINIMAX_H3_MODEL_PATH=/home/smarton/models/minimax-h3
-OUT=$R/out/$MODE; mkdir -p $OUT/home $R/tmp $TT_METAL_CACHE; cd $OUT || exit 3
+OUT=$R/out/$RUN; mkdir -p $OUT/home $R/tmp $TT_METAL_CACHE; cd $OUT || exit 3
 export T913_OUT=$OUT T913_COMMIT=$(cat $W/COMMIT) T913_DEADLINE=$((END - 15))
-echo "[t913] $MODE $* commit $T913_COMMIT start $(TZ=America/Los_Angeles date '+%F %H:%M:%S PST') load $(cut -d' ' -f1-3 /proc/loadavg)" | tee -a run.log
+echo "[t913] $RUN $* commit $T913_COMMIT start $(TZ=America/Los_Angeles date '+%F %H:%M:%S PST') load $(cut -d' ' -f1-3 /proc/loadavg)" | tee -a run.log
 RC=0
 step() { # step <done marker> <test name> [VAR=value...]
   local mark=$1 test=$2; shift 2
