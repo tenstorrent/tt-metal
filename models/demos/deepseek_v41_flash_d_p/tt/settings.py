@@ -294,6 +294,18 @@ TABLE = {
         "1.5 / 1.7 ms; in the model (95 GB table) 24 threads 3.4-4.0 ms. Layer 14's job at 8 vs 24 threads: chunk "
         "wall 96.0 vs 93.5 ms (median of 14, 142k). The Galaxy host has 64 logical CPUs",
     ),
+    "ENGRAM_SINGLE_PIECES": Setting(
+        "on",
+        ("on", "off"),
+        "MB.EH (OWNER 2026-11-28, from the batching branch's EH.1), read per chunk. on = a single-request chunk's "
+        "TP-sharded engram rows (HOST_HIDE=on, resident table) go up in TtEngramRows.upload_pieces uploads, each "
+        "below tt-metal's 32 MiB pinned-write threshold (the non-blocking write), concatenated on the device in "
+        "take_engram_rows (one ttnn.concat a layer); off = one upload (above 32 MiB the pinned, BLOCKING write that "
+        "waits for the device's backlog under the command queue's lock, DS41-408). A chunk's rows are S x 6144 x "
+        "17/16 B (every box): 5120 rows = 33.42 MB, under the threshold, so at the shipped 5120 chunk both values "
+        "take ONE upload (upload_pieces = 1); chunks above 5140 rows go up in pieces (EH.1, 8x4, single 8192 at "
+        "139264: L14's upload 13.7 -> 1.8 ms, wall 98.27 -> 96.09 ms). Same bytes (tests/perf/test_engram_onecall.py)",
+    ),
     "HOST_HIDE_SWITCH_MS": Setting(
         0.5,
         None,

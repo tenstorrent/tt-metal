@@ -15,7 +15,16 @@ timed chunk, last=False, random ids (testing/profile.PositionGolden). Two kinds 
           every idle gap (a program starting after every earlier program ended) charged to the segment of the program
           that ended it. The segment after an engram wait is where the device idled for the engram rows.
 
-Prints both; records nothing. HOST_HIDE is read as the model loaded it (tt/settings.py); run both values to compare.
+HOST_HIDE is read as the model loaded it (tt/settings.py); run both values to compare.
+
+MB.EH (OWNER 2026-11-28, the batching branch's HP.1 / EH.1 records on this single-request tool): the chunk is the
+spec's (BRINGUP_CHUNK for a measurement run). Records (core/metrics, each also without the text tag; <tag> =
+single<chunk>_p<IDLE_POS>; repeated-position walls, rule 20c: a best case): host_wall_ms_<tag> (clean median),
+host_device_ms_<tag> (rt run, longest-span chip busy), host_exposed_ms_<tag>, host_engram_pre_wall_ms_<tag> (engram
+jobs done before the clock), host_engram_exposed_ms_<tag> (alternating shipped - pre medians). IDLE_LEVERS=<setting>,..
+(a setting read per call, e.g. ENGRAM_SINGLE_PIECES): off vs on in this load, one warm run of each value, then
+IDLE_RUNS rounds alternating the values, each a shipped and an engram-before run: host_lever_<s>_<v>_{wall_ms,
+pre_wall_ms, exposed_ms, walls, jobs}_<tag> (jobs: every engram job's host span and phases, median).
 
     DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh --run-all --no-precompile \\
         models/demos/deepseek_v41_flash_d_p/tests/perf/test_host_idle_map.py -s
@@ -26,9 +35,11 @@ from __future__ import annotations
 import os
 import statistics
 import time
+from contextlib import contextmanager
 
 import pytest
 
+from models.demos.common.bringup.core import metrics
 from models.demos.common.bringup.testing import batch, profiler
 from models.demos.common.bringup.testing.harness import mesh_parametrize, spec
 from models.demos.common.bringup.testing.positions import _free
@@ -37,9 +48,77 @@ from models.demos.deepseek_v41_flash_d_p.tt.settings import settings
 
 S = spec()
 BATCH_SHARED = True
-BATCH_ITEM_VARS = ("IDLE_POS", "IDLE_RUNS", "IDLE_SWEEP")
+BATCH_ITEM_VARS = ("IDLE_POS", "IDLE_RUNS", "IDLE_SWEEP", "IDLE_LEVERS")
 BATCH_POS_VARS = ("IDLE_POS",)  # F288: the plan's model is loaded for the furthest point (core/batch.hints)
 BATCH_LAYERS = "executed"  # F285: a performance measurement: the layers it executes, in the resident runner  # F279: per-run, not the model's configuration
+
+
+def _record(name: str, value) -> None:
+    """A metric under its own name and without the text tag (the gate's threshold names carry none; HP.1's
+    ladder_common.record)."""
+    metrics.record(name, value)
+    tok = os.environ.pop("BRINGUP_POS_TOKENS", None)
+    try:
+        metrics.record(name, value)
+    finally:
+        if tok is not None:
+            os.environ["BRINGUP_POS_TOKENS"] = tok
+
+
+@contextmanager
+def _switch(key: str, value: str):
+    """A setting = value inside (the environment and a frozen snapshot's entry; read per call by the model)."""
+    name = settings.env_name(key)
+    old_env, snap = os.environ.get(name), settings.snap
+    old_snap = None if snap is None else snap.get(key)
+    os.environ[name] = value
+    if snap is not None:
+        snap[key] = value
+    try:
+        yield
+    finally:
+        if old_env is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = old_env
+        if snap is not None and settings.snap is snap:
+            snap[key] = old_snap
+
+
+def _lever_ab(lever: str, one_run, jobs: list, tag: str, n_runs: int) -> None:
+    """MB.EH (the batching branch's EH.1): ``lever`` (a setting read per call) off vs on in this load: one warm run of
+    each value first (pieces add a concat program), then n_runs rounds alternating the values, each a shipped run and
+    an engram-before run (X.10). Records per value the median wall, the engram-before wall, the engram exposed (their
+    difference) and every engram job's host span and phases (median)."""
+    vals = ("off", "on")
+    for v in vals:
+        with _switch(lever, v):
+            one_run()
+            one_run(pre=True)
+    walls, pre, per_job = {v: [] for v in vals}, {v: [] for v in vals}, {v: {} for v in vals}
+    for _ in range(n_runs):
+        for v in vals:
+            with _switch(lever, v):
+                jobs.clear()
+                walls[v].append(one_run().rows[-1][1])
+                for j in jobs:
+                    per_job[v].setdefault((f"L{j['layer']}", "span"), []).append(j["t1"] - j["t0"])
+                    for k, x in j["times"].items():
+                        per_job[v].setdefault((f"L{j['layer']}", k), []).append(x)
+                pre[v].append(one_run(pre=True).rows[-1][1])
+    for v in vals:
+        w_, pw_ = statistics.median(walls[v]), statistics.median(pre[v])
+        _record(f"host_lever_{lever}_{v}_wall_ms_{tag}", round(w_, 2))
+        _record(f"host_lever_{lever}_{v}_pre_wall_ms_{tag}", round(pw_, 2))
+        _record(f"host_lever_{lever}_{v}_exposed_ms_{tag}", round(w_ - pw_, 2))
+        _record(f"host_lever_{lever}_{v}_walls_{tag}", [round(x, 2) for x in walls[v]])
+        js = {f"{lay}_{k}": round(statistics.median(xs), 3) for (lay, k), xs in sorted(per_job[v].items())}
+        _record(f"host_lever_{lever}_{v}_jobs_{tag}", js)
+        print(
+            f"[MB.EH] {tag} {lever}={v}: wall {w_:.2f} ms (walls {[round(x, 1) for x in walls[v]]}), engram before "
+            f"{pw_:.2f}, engram exposed {w_ - pw_:.2f}; jobs (median) {js}",
+            flush=True,
+        )
 
 
 class Marks:
@@ -262,14 +341,22 @@ def _check_tp_rows(model, mesh, tokens):
         ids = tokens.reshape(-1).clone()
         a = rows.allocate(ids.numel())
         rows.fill(a, ids, tail)
-        b = rows.allocate_tp(ids.numel())
+        p_up = rows.upload_pieces(ids.numel())  # (MB.EH ENGRAM_SINGLE_PIECES: > 1 above 5140 rows; concat as the model)
+        b = rows.allocate_tp(ids.numel(), p_up)
         rows.fill_tp(b, ids, tail, threads=model._hide_threads)
+        if isinstance(b, list):
+            parts, b = b, ttnn.concat(b, dim=2, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            for x in parts:
+                ttnn.deallocate(x)
         full = ttnn.allocate_tensor_on_device(a.shape, a.dtype, a.layout, mesh, ttnn.DRAM_MEMORY_CONFIG)
         ccl.all_gather(b, 2, TP_AXIS, out=full)
         model.sync()
         da, df = ttnn.get_device_tensors(a), ttnn.get_device_tensors(full)
         same = [torch.equal(ttnn.to_torch(x), ttnn.to_torch(y)) for x, y in zip(da, df)]
-        print(f"[P.78] layer {i}: TP-sharded rows gathered == replicated rows on {sum(same)} / {len(same)} chips")
+        print(
+            f"[P.78] layer {i}: TP-sharded rows ({p_up} upload pieces) gathered == replicated rows on "
+            f"{sum(same)} / {len(same)} chips"
+        )
         assert all(same), f"layer {i}: chips {[k for k, v in enumerate(same) if not v]} differ"
         for t in (a, b, full):
             ttnn.deallocate(t)
@@ -393,6 +480,10 @@ def test_host_idle_map(mesh_device, monkeypatch):
             f"{statistics.median(sw):.1f} ms: engram's exposed host {statistics.median(sw) - statistics.median(pw):.2f} ms",
             flush=True,
         )
+        tag = f"single{chunk}_p{p}"
+        _record(f"host_wall_ms_{tag}", round(walls[med], 2))
+        _record(f"host_engram_pre_wall_ms_{tag}", round(statistics.median(pw), 2))
+        _record(f"host_engram_exposed_ms_{tag}", round(statistics.median(sw) - statistics.median(pw), 2))
         lay_p = [(n, t) for n, t, _ in pre_runs[pm].rows if n.startswith("L") or n in ("sync", "embed")]
         print(
             "[X.10] no-engram host per layer (ms): "
@@ -432,6 +523,10 @@ def test_host_idle_map(mesh_device, monkeypatch):
                     f"{sorted(round(w, 1) for w in ws)}"
                 )
             model._hide_defer, model._hide_threads = keep
+
+        levers = [x.strip() for x in os.environ.get("IDLE_LEVERS", "").split(",") if x.strip()]
+        for lever in levers:  # MB.EH: a call-time switch off vs on, alternating, in this load (_lever_ab)
+            _lever_ab(lever, one_run, jobs, tag, n_runs)
 
         # one clean run with the host time of every outermost ttnn op call (FastOperation), by layer
         census = _census(model, lambda: one_run(), marks_ref)
@@ -489,6 +584,8 @@ def test_host_idle_map(mesh_device, monkeypatch):
                 )
         spans = [g[c]["span_ms"] for c in g]
         busys = [g[c]["busy_ms"] for c in g]
+        _record(f"host_device_ms_{tag}", round(g[crit]["busy_ms"], 2))
+        _record(f"host_exposed_ms_{tag}", round(walls[med] - g[crit]["busy_ms"], 2))
         print(
             f"[P.78] chips: span {min(spans):.2f}..{max(spans):.2f}, busy {min(busys):.2f}..{max(busys):.2f} ms; "
             f"wall - span (start + end latency) {wall_rt - max(spans):.2f} ms"
