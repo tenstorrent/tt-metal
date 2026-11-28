@@ -6473,3 +6473,53 @@ tasks:
       steady_tok_s_p*: '> 0'
       program_builds_after_warmup_serving*: == 0
       ids_uploads_per_chunk*: == 0
+- id: MB.EH
+  title: 'OWNER 2026-11-28: bring the batching branch''s engram host levers that apply to single requests (EH.1: ENGRAM_SINGLE_PIECES,
+    the per-(q, pieces) staging cache) to model_bringup; op-level / host checks only'
+  step: perf
+  role: perf
+  device: true
+  ab_mode: none
+  deps:
+  - MB.QBL
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/tt
+  - models/demos/deepseek_v41_flash_d_p/tests/perf
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/MB.EH_engram.md
+  brief:
+    prior_work: 'dnijemcevic/model_bringup_batching EH.1 48a19fa27ff (results/EH.1_engram.md there): ENGRAM_SINGLE_PIECES
+      on (single 8192 wall -2.2 ms at 139k, -0.75 at 1M), HOST_HIDE_THREADS kept 24, ENGRAM_GLUED_ONECALL (packed only: not
+      on this branch). HP.1 / HP.2 (tests/perf/test_host_idle_map.py, bench_engram_scaling.py).'
+    details: 'Cherry-pick (-x) what applies from 48a19fa27ff (and the HP.1 idle-map tool 8be30dfaa88 if needed): ENGRAM_SINGLE_PIECES
+      (single-path upload in pieces below the pinned threshold), the staging cache; not the glued one-call path. Adapt to
+      the 5120 chunk. Staged bytes must stay identical (tests/perf/test_engram_onecall.py''s single cases or a single-only
+      test). Gate: that byte-identity test + the idle map at 5120 (BRINGUP_CHUNK=5120, IDLE_POS=139264) recording host_* metrics.
+      Report results/MB.EH_engram.md: wall / exposed before vs after (in-load A/B as EH.1). Op / host level only; MB.EHL is
+      the ladder.'
+  gate:
+    cmd: scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/perf/test_engram_onecall.py
+      && BRINGUP_CHUNK=5120 DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode IDLE_POS=139264
+      scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/perf/test_host_idle_map.py
+    metrics:
+      engram_onecall_mismatch*: == 0
+      host_wall_ms_*: '> 0'
+- id: MB.EHL
+  title: 'OWNER 2026-11-28: performance assessment on model_bringup after MB.EH: the 5120 ladder (51200 .. 1024000) + cold
+    no-rebuild'
+  step: perf
+  device: true
+  deps:
+  - MB.EH
+  brief:
+    details: Measurement only (no agent). Compare with MB.QBL.
+  gate:
+    cmd: BRINGUP_CHUNK=5120 DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode SKIP_POS=51200,131072,139264,262144,524288,786432,1024000
+      scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_skip_positions.py
+      && BRINGUP_CHUNK=5120 DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh
+      --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_no_rebuild.py
+    metrics:
+      steady_tok_s_p*: '> 0'
+      program_builds_after_warmup_serving*: == 0
+      ids_uploads_per_chunk*: == 0
