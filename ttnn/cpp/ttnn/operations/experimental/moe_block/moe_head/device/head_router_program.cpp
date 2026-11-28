@@ -45,6 +45,11 @@ void ChipProgram::planner_args_named(
     named_arg(kernel_descriptor, names::kRoutingPlannerIdleTokens, dual ? kPlannerIdleTokens : 0);
     named_arg(kernel_descriptor, names::kRoutingPlannerIdleRowsCapacity, dual ? model.idle_rows_capacity : 0);
     named_arg(kernel_descriptor, names::kRoutingPlannerIdleEntriesCapacity, dual ? model.idle_entries_capacity : 0);
+    // (a (my expert, token)'s entries <= a pick of each chip's token per candidate of the expert: fold, top_k at most)
+    named_arg(
+        kernel_descriptor,
+        names::kRoutingPlannerByteCounts,
+        model.num_chips * std::min(model.top_k, model.config.shape.fold) < 256);
     routing_args(kernel_descriptor);
     for (const auto& [name, value] : std::vector<std::pair<const char*, int64_t>>{
              {names::kRoutingPlannerTokens, idle ? kPlannerIdleTokens : model.tokens_per_chip_all_blocks},

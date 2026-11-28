@@ -163,6 +163,8 @@ inline constexpr uint32_t kMaxTokens = kEntryToken.limit();           // 2048 to
 inline constexpr uint32_t kMaxExpertsPerChip = kEntryExpert.limit();  // 64
 // (the planner's local-memory counters: per global expert first)
 inline constexpr uint32_t kLocalCounterWords = 1024;
+// the routing planner's staging area at least this (its step 6 hand-off block reuses it - routing_planner.hpp)
+inline constexpr uint32_t kStep6BlockBytes = 1024;
 
 // (a table row: word 0 destination | the gate weight's bf16 bits << 16; word 1 the row's header word, source chip |
 // token << 8 | expert << 24 - flat_routed_expert's y_row_major.hpp and the combine's combine_formats.hpp read them)
