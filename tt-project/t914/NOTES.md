@@ -38,3 +38,30 @@ FastH3 jobs first, then the broker's recovery). Done before it: dump.1 = broker 
 in lat/ (lat/done). Both scripts run again, same commands, detached in run 3368 (chain914.rc, after914.rc there).
 chain914.sh now has MAXRAN=2, so with job 977 it stays at 3 jobs in all. Next wake: step 1 (chain914.results,
 state/runs/3368/after914.log), then step 4 on. Budget left at this hand-off: about $6.9 of $50.
+
+## 06:55 PST 11-28: device part done, first pass read, scoring sent to exabox, head rebased
+- Device: broker job 006 (23:38-23:48 PST 11-27, exit 0), all four arms, 5 10Eros + 2 HyperFlow latents; stitch.rc 0.
+- Decode wall, 3 repetitions each, host load about 70 (results.jsonl): 10 s default 1.286/1.288/1.292, o32
+  1.122/1.126/1.110, lofi 1.192/1.193/1.192, both 1.033/1.036/1.050; 6 s default 0.813/0.808/0.808, o32
+  0.716/0.720/0.724, lofi 0.757/0.753/0.749, both 0.669/0.671/0.670. Saved at 10 s: o32 0.17, lofi 0.10, both 0.25 s;
+  at 6 s: 0.09, 0.05, 0.14 s. Device part at 10 s: 0.73 default, 0.58 o32, 0.70 lofi, 0.58 both (13 -> 11 passes).
+- First pass against the default decode (first.json): o32 45.1-52.8 dB (worst frame 40.6), PCC >= 0.99952; lofi
+  38.5-43.5 dB (worst frame 36.2), PCC >= 0.99890; both 37.9-43.1 dB (worst frame 35.7), PCC >= 0.99865.
+  Worst column step default vs o32 at 10 s: 1.42/1.42, 1.67/1.74, 1.74/1.72, 2.73/2.74, 1.93/2.05, HyperFlow
+  1.10/1.13, 1.56/1.57: the arm's strongest step is within 6% of the default's own.
+- Look at 2x stills (default left, arm right; 4 of 140 crops read): o32 s4 column 415 shows a faint vertical step on
+  flat sky, the same kind and strength as the default's own step in the same crop; o32 s1 (water) no seam; lofi s0 no
+  difference; lofi s2 (flat grey, its strongest difference) a soft shading change, no seam or pattern. Motion crops
+  (.mp4) not judged yet.
+- VBench: 11 of 56 clips scored by after914 on blx04's places (still running, run 3368). A second driver sends the
+  rest to exabox: `vb914x` in run 3460 (fasth3-score --exabox --list; the two lists skip each other's clips).
+- Code: head rebased onto origin/ltx-rt b8c2bb48649 as 7916a5730bb (one import conflict in pipeline_minimax_h3.py,
+  both sides kept; py_compile only: the worktree has no ttnn build of the new base, so the CPU tests run in
+  `ttp checks --target origin/ltx-rt`).
+- Default-on design, open: both switches are read once when the pipeline builds the VAE (pipeline_minimax_h3.py
+  about line 1143), so a per-length default needs the decode to pick the overlap per request; a per-model default
+  does not. Decide with the verdict.
+## Next (standard wake, once vb914x ended)
+1. `grep -c '^VB ' /home/smarton/fasth3/data/t914/vb/*.log`; table per arm x cell against default (5 seeds).
+2. Verdict per cell, out/verdict.json, sheet index.html with the VBench table and verdicts.
+3. Passing cells on by default, note to sulphur, `ttp checks --target origin/ltx-rt`, opus ponytail lane, hand-off.
