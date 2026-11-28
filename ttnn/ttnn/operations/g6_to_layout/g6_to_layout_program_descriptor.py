@@ -81,12 +81,28 @@ TILE_BLOCK_DEPTH = 2  # R1/R3 blocks in cb_tile_window, R5/R6 blocks in cb_row_s
 # cb_nan_marks holds one page per tile-row; the reader can run TILE_BLOCK_DEPTH + ROW_DEPTH blocks ahead
 # of the writer.
 NAN_MARKS_DEPTH = TILE_BLOCK_DEPTH + ROW_DEPTH
-# Target blocks per core; sets block_rows_tiles below its L1 cap so pipeline fill/drain stays near
-# 1/17 of a core's run. Measured against {1 (the L1-cap block), 4, 64}: 5-6% faster than the L1-cap
-# block on cases 304 and 1978, 6% faster than 64 on 1978, and within run-to-run spread on 308 (whose
-# time is set by DRAM write transactions, not by the block). The zone build spends 4 profiler markers
-# per block, so 16 + 2 ragged blocks also stay well inside the 250-marker buffer of a RISC.
+# Target blocks per core of the tile-range regimes other than R1 (R2, R3, R5, R6); sets block_rows_tiles
+# below its L1 cap so pipeline fill/drain stays near 1/17 of a core's run. Every production R3/R5/R6
+# cell has at most 16 whole tile-rows per core, so its block is one tile-row at any value >= 16.
 PIPELINE_BLOCKS_PER_CORE = 16
+# R1 (staged_reorder) block: one tile-row tall, and a tile-row wider than the column cap is cut into the
+# fewest equal column blocks (so no short leftover block). Cap R1_BLOCK_COLS (1024-B row segments), or
+# R1_BLOCK_COLS_LARGE_CORE (512 B) on a core with at least R1_LARGE_CORE_TILES tiles. R1 is bound by the
+# board's mixed read + write DRAM rate: a small block keeps each core's reads and row writes finely
+# interleaved and leaves no write-only tail (with 16 blocks per core the reads ended ~74 us before the
+# writes on c304). Perf 2 (r1_block_sweep), same process, device kernel ns, op before -> after (stock):
+#   c304 [1,1024,2048,128]  38x4 -> 1x4: 2,687,186 -> 2,505,710 (2,649,495)
+#   c1978 [16,4096,2560]    2x80 -> 1x8: 1,605,507 -> 1,471,230 (1,595,271)
+#   c1987 [16,1024,2560]    1x80 -> 1x16:  410,772 ->   368,402 (409,733)
+#   c2031 [1,4096,2560]     1x80 -> 1x16:  104,669 ->    96,638 (105,881)
+# Measured against: 2, 4, 8, ... tile-rows per block (monotone: fewer is faster), 1x40 / 1x20 columns
+# (slower than 1x16 / 1x8), 256-B row segments (1x4 on c1978: back to 1,602,341; half-width blocks on
+# c276/c295: +2.5% / +10%), the cap 8 on cores under 512 tiles (c2031 +3.7%, c1984 / c1995 +1.8%),
+# the cap 16 on c1978 / c1981 (+1%), tile-window / row-block depths 1..4 (flat or slower), and a trid
+# read-ahead of 1-2 blocks in the reader (flat to +2%).
+R1_BLOCK_COLS = 16
+R1_BLOCK_COLS_LARGE_CORE = 8
+R1_LARGE_CORE_TILES = 512
 # R7's blocks per core. Its per-block fixed cost is two handshakes and one flush, while a smaller block
 # smooths each core's DRAM write bursts against the reads and shortens fill/drain. Measured on cases
 # 308 / 286 (us): 16 -> 1242 / 289, 64 -> 1144 / 275, 128 -> 1126 / 269, 256 -> 1132 / 273,
@@ -265,6 +281,18 @@ def _max_block_tiles(regime, stage_rows, out_l1_share, in_tile_bytes, out_tile_b
     assert regime == SHARDED_IN_PLACE, regime
     # The input tile window is the caller's resident shard, outside the op's budget.
     return marks_budget // (ROW_DEPTH * TILE_BYTES + marks_per_tile)
+
+
+def _r1_blocking(geometry, core_tiles_max, max_block_tiles, short_images):
+    """R1 (block_rows_tiles, block_cols_tiles): one tile-row, at most the column cap wide (see R1_BLOCK_COLS);
+    a row wider than the cap is cut into the fewest equal column blocks."""
+    cols = geometry.tensor_cols_tiles
+    cap = R1_BLOCK_COLS_LARGE_CORE if core_tiles_max >= R1_LARGE_CORE_TILES else R1_BLOCK_COLS
+    if cols > cap:
+        cap = _div_up(cols, _div_up(cols, cap))
+    if short_images:
+        cap = min(cap, SHORT_IMAGE_BLOCK_COLS)
+    return 1, min(cols, core_tiles_max, max_block_tiles, cap)
 
 
 def _choose_blocking(geometry, core_tiles_max, max_block_tiles, blocks_per_core, max_block_cols=None):
@@ -477,13 +505,16 @@ def compute_plan(
         num_cores, all_cores, core_args, core_tiles_max = _tile_split(grid_x, grid_y, geometry)
         blocks_per_core = SLOT_PIPELINE_BLOCKS_PER_CORE if regime == SAME_BANK_SLOT_WRITES else PIPELINE_BLOCKS_PER_CORE
         short_images = regime in _UNTILIZE_REGIMES and geometry.height < TILE_HW
-        block_rows_tiles, block_cols_tiles = _choose_blocking(
-            geometry,
-            core_tiles_max,
-            max_block_tiles,
-            blocks_per_core,
-            SHORT_IMAGE_BLOCK_COLS if short_images else None,
-        )
+        if regime == STAGED_REORDER:
+            block_rows_tiles, block_cols_tiles = _r1_blocking(geometry, core_tiles_max, max_block_tiles, short_images)
+        else:
+            block_rows_tiles, block_cols_tiles = _choose_blocking(
+                geometry,
+                core_tiles_max,
+                max_block_tiles,
+                blocks_per_core,
+                SHORT_IMAGE_BLOCK_COLS if short_images else None,
+            )
         blocks_per_core_max = None
     else:
         # The shard is the block: one pass over its live tile-rows unless L1 caps the block.
