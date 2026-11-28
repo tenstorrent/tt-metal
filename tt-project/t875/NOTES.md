@@ -232,3 +232,22 @@ Budget: about $43 of $50 spent after this run. The urgent cell's verdict wake fi
   copies), sheet, commit, `ttp note` once (R/first3-note.txt), the done hand-off. Exit 1 = a row is missing: read
   the logs R/vb/eros243f4_f4_k3s23_s*.log and run 3483's score951ra/rb logs. Tried in a fake tree with stub
   commands: a row missing (exit 1), pass twice (one note), lower on a mean (stays off).
+
+## Wake 14:16 PST 11-28 (run 3546, task 951): first 3 holds on VBench, stays off; task ends
+
+- All 5 first-3 VBench logs in (score951ra/rb of run 3483 ended rc 0). `f4_k3s23` against the default on the same
+  5 seeds: subject +0.0026 (worst seed -0.0145), background +0.0004 (worst -0.0154), imaging +0.0205 (worst
+  +0.0131), motion -0.0010 (worst -0.0018; the default's seed sd is 0.0008, so a little outside it, far inside the
+  0.01 rule), dynamic equal. Not lower on any mean. Look passed before, loudness -1.4 LU.
+- Background: task 990 scored these same clips on its measure (cells990.py `lowres-v1t-10s-4` and
+  `lowres-v1t-10s-4-first3`; sheet /home/smarton/fasth3/private/background-stability/index.html of 13:21 PST,
+  provisional until its final table): background motion against full resolution 0.97x with first 2 (pairs 0.85,
+  1.33, 0.81, 0.87) and 0.81x with first 3 (0.87, 0.80, 0.81, 0.75), "stable like dense" for both; seed 3 is not
+  counted (camera still in the full-resolution clip). bg951.py agrees on the means (0.875 and 0.967 against 1.269
+  px a frame, p90), not on seed 1 of first 2 (under the default there, 1.33x on 990's own-mask measure).
+- State: first 2 is on by default on ltx-rt since f75018c4f31 (`(EROS_MAX_V1_TURBO, 72, 48, 84, 4): (2, "2/3")`,
+  task 985; text jobs only: a request with condition rows runs at full resolution); blx04 served 372c0cd84cd at
+  13:57 PST, which does not have it. First 3 is not turned on and nothing is prepared: no new low-res cell until
+  the user says low-res continues (msg 1532). Its change would be that row's `(2, "2/3")` -> `(3, "2/3")`.
+- final951.py run by hand (its line now cites 990's rows): verdicts.json (ecca8de69c3), sheet rebuilt 14:18 PST,
+  `ttp note` sent once (R/first3-note.txt). Nothing left running; no device job.

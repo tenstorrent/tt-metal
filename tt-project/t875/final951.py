@@ -51,8 +51,10 @@ else:
     line = (
         f"First 3 low-res (5.70 s): VBench holds on 5 seeds against the default on the same seeds: {gaps}; no mean is "
         f"more than 0.01 under the default.{spread} The look passes; loudness -1.4 LU (level on 2 of 5 seeds; under the "
-        "2 LU line). Not turned on and no default-on change prepared: it first needs its background-stability row "
-        "(message 1532, task 990)."
+        "2 LU line). Background-stability sheet (task 990, 28 Nov 13:21 PST, provisional): background motion 0.81x the "
+        "full-resolution default's over 4 camera-motion pairs, worst pair 0.87x (first 2: 0.97x, worst pair 1.33x). "
+        "Not turned on and no default-on change prepared: no new low-res cell until the user says low-res continues "
+        "(message 1532)."
     )
 message = (
     "10Eros-Max 10 s at 4 steps, first 3 forwards low-res (5.70 s a clip against 6.94 s for first 2; gap to NVIDIA's "
