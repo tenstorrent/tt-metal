@@ -222,6 +222,7 @@ def _plan(input_tensor, layout, out_dtype, out_memory_config):
             tuple(input_tensor.shape),
             grid,
             output_in_l1=output_in_l1,
+            input_in_l1=in_memory.buffer_type == ttnn.BufferType.L1,
             num_l1_banks=ttnn.get_memory_view(device, ttnn.BufferType.L1).num_banks if output_in_l1 else 1,
             out_alignment=ttnn.get_l1_alignment() if output_in_l1 else ttnn.get_dram_alignment(),
             dtype=input_tensor.dtype,

@@ -166,6 +166,16 @@ STAGED_CHECKERBOARD_MAX_CORE_TILES = 4
 L1_SINGLE_NOC_ROW_BYTES = 32768
 SPLIT_L1_ROW_READ_GRID_BYTES_PER_CYCLE = 600
 SPLIT_L1_ROW_READ_BURST_ROWS = 64
+# row_major_to_tile from a DRAM source with H >= 32 gives each core whole tile-rows: a tile-row split
+# between two cores costs each of its rows a second, shorter DRAM read (~1.55x the row reads on c277).
+# A row cut into column bands only where whole rows would put more than ROW_SPLIT_IMBALANCE x the tile
+# split's largest per-core tile count on one core. Perf 2, device kernel ns, same process (stock):
+# c277 26,326 -> 23,543 (26,079), c301 89,503 -> 87,461 (97,622); [1,24,128,256] 12,526 -> 9,049.
+# Kept on the tile split, each measured slower with whole rows: an L1 source (c45 5,137 -> 5,774,
+# c38 +4%), H < 32 (one live row per tile-row: c1989 +15%, c2022 +20% with bands) and packer_tilize
+# (its reader conditions every row on its RISC, so fewer cores cost more: [1,1,32,256] 5,375 -> 8,281).
+# Whole rows on 86 cores and reads two blocks deep on top measured flat.
+ROW_SPLIT_IMBALANCE = 2
 # Blocks in cb_row_stage (reader -> tilize): the stage the compute holds plus two in flight.
 ROW_STAGE_DEPTH = 3
 # Most tile-rows per block when reads are two blocks deep: one transaction id counts at most 255
@@ -528,11 +538,46 @@ def _tile_split(grid_x, grid_y, geometry):
     return num_cores, all_cores, core_args, max(tiles_1, tiles_2)
 
 
+def _whole_row_split(grid_x, grid_y, geometry):
+    """(num_cores, all_cores, core_args, core_tiles_max) of a split in whole tile-rows, each row cut
+    into the fewest equal column bands that keep every core within ROW_SPLIT_IMBALANCE x the tile
+    split's largest per-core count; each core takes a contiguous run of units (rows or bands)."""
+    rows, cols, cores = geometry.tensor_rows_tiles, geometry.tensor_cols_tiles, grid_x * grid_y
+    bound = ROW_SPLIT_IMBALANCE * _div_up(geometry.tensor_tiles, cores)
+    band = 1
+    for k in range(1, cols + 1):
+        candidate = _div_up(cols, k)
+        units = rows * _div_up(cols, candidate)
+        if _div_up(units, min(units, cores)) * candidate <= bound:
+            band = candidate
+            break
+    bands = _div_up(cols, band)
+    units = rows * bands
+
+    def unit_tile(u):
+        g, b = divmod(u, bands)
+        return g * cols + b * band
+
+    num_cores = min(units, cores)
+    per_core, extra = divmod(units, num_cores)
+    core_args = []
+    u = 0
+    for k, core in enumerate(ttnn.grid_to_cores(num_cores, grid_x, grid_y, True)):
+        take = per_core + (1 if k < extra else 0)
+        begin = unit_tile(u)
+        core_args.append(((core.x, core.y), (begin, unit_tile(u + take) - begin)))
+        u += take
+    assert u == units and unit_tile(u) == geometry.tensor_tiles
+    all_cores = ttnn.num_cores_to_corerangeset(num_cores, ttnn.CoreCoord(grid_x, grid_y), True)
+    return num_cores, all_cores, core_args, max(count for _, (_, count) in core_args)
+
+
 def compute_plan(
     shape,
     grid,
     *,
     output_in_l1,
+    input_in_l1=False,
     num_l1_banks,
     out_alignment,
     dtype=ttnn.bfloat16,
@@ -570,7 +615,10 @@ def compute_plan(
 
     run_slots = 1
     if shard is None:
-        num_cores, all_cores, core_args, core_tiles_max = _tile_split(grid_x, grid_y, geometry)
+        if regime == ROW_MAJOR_TO_TILE and not input_in_l1 and geometry.height >= TILE_HW:
+            num_cores, all_cores, core_args, core_tiles_max = _whole_row_split(grid_x, grid_y, geometry)
+        else:
+            num_cores, all_cores, core_args, core_tiles_max = _tile_split(grid_x, grid_y, geometry)
         blocks_per_core = SLOT_PIPELINE_BLOCKS_PER_CORE if regime == SAME_BANK_SLOT_WRITES else PIPELINE_BLOCKS_PER_CORE
         short_images = regime in _UNTILIZE_REGIMES and geometry.height < TILE_HW
         if regime == STAGED_REORDER:
