@@ -348,3 +348,92 @@ def test_ckpt_restart_after_a_divergence_near_the_end():
     e0 = st3.begin(a, 40000, 512)
     st3.commit(e0, a, ckpt="RING")
     assert st3.begin(c, 42000, 512).mode == "cold"
+
+
+# ---- new levers: checkpoint per turn (multi), grid checkpoints, cross-conversation prefix (xconv) ---------------------------------------------------
+def serve_ck(st, ids, n, extra=None):
+    d = st.begin(ids, n, 512)
+    assert d is not None
+    st.commit(d, ids, ckpt="R" if (st.small == "ckpt" and d.chunks) else None, ckpt_pos=d.chunks[-1][0] if d.chunks else None, extra=extra)
+    return d
+
+
+def test_multi_keeps_every_turns_checkpoint_and_resumes_after_an_earlier_divergence():
+    st = PP.ResidentStore(2, 10**9, small="ckpt", multi=True)
+    a = ids_of(51, 200000)
+    for n in (30000, 33000, 36500, 40000, 44000):
+        serve_ck(st, a, n)
+    e = next(x for x in st.slots if x is not None)
+    assert len(e.ckpts) == 5 and e.ckpt_pos == max(e.ckpts)
+    b = a.copy()
+    cut = 30500  # compaction: the prompt diverges at 30,500 (within 3 x 2,688 of ... no: far below the cap 43,520? -> only the near-cap rule applies)
+    b[cut:] = ids_of(52, b.size - cut)
+    d = st.begin(b, 46000, 512)
+    assert d.kind == "cold"  # far below the cap: no in-place rewrite of a slot that may belong to another conversation (xconv off)
+    st.abort(d)
+    b2 = a.copy()
+    cut2 = 41000  # diverged within 3 x 2,688 of the cap: same conversation, restart at the newest checkpoint <= 41,000
+    b2[cut2:] = ids_of(53, b2.size - cut2)
+    d2 = st.begin(b2, 46000, 512)
+    assert d2.kind == "ckpt" and d2.base == max(q for q in e.ckpts if q <= cut2) and all(q <= d2.base for q in d2.keep_ckpts)
+
+
+def test_single_mode_keeps_only_the_newest_checkpoint():
+    st = PP.ResidentStore(2, 10**9, small="ckpt", multi=False)
+    a = ids_of(54, 100000)
+    for n in (30000, 33000, 36500):
+        serve_ck(st, a, n)
+    assert len(next(x for x in st.slots if x is not None).ckpts) == 1
+
+
+def test_xconv_copies_a_shared_prefix_and_keeps_the_donor():
+    st = PP.ResidentStore(3, 10**9, small="ckpt", multi=True, xconv=True, grid_max=65536)
+    sysp = ids_of(60, 30000)  # shared system/tool prefix
+    a = np.concatenate([sysp, ids_of(61, 70000)])
+    b = np.concatenate([sysp, ids_of(62, 70000)])
+    da = st.begin(a, 60000, 512)
+    grid = {lo: "G" for lo, hi, last in da.chunks if lo % PP.CHUNK == 0 and 0 < lo <= 65536}
+    st.commit(da, a, ckpt="R", ckpt_pos=da.chunks[-1][0], extra=grid)
+    db = st.begin(b, 50000, 512)
+    assert db.kind == "xconv" and db.donor_slot == da.slot and db.slot != da.slot and db.base == 25600 and db.base % PP.CHUNK == 0  # shared prefix 30,000 -> the grid checkpoint below it
+    assert db.load_ckpt == "G" and set(db.keep_ckpts) == {q for q in grid if q <= db.base}
+    assert da.slot in st.busy  # the donor is pinned while the copy runs
+    st.commit(db, b, ckpt="R", ckpt_pos=db.chunks[-1][0], extra={lo: "G" for lo, hi, last in db.chunks if lo % PP.CHUNK == 0 and lo <= 65536 and lo > 0})
+    assert da.slot not in st.busy and st.slots[da.slot] is not None and st.slots[da.slot].cap == da.cap  # donor untouched
+    # without the lever the same request is cold and never rewrites the donor
+    st2 = PP.ResidentStore(3, 10**9, small="ckpt", multi=True, xconv=False, grid_max=65536)
+    d0 = st2.begin(a, 60000, 512)
+    st2.commit(d0, a, ckpt="R", ckpt_pos=d0.chunks[-1][0], extra=grid)
+    assert st2.begin(b, 50000, 512).kind == "cold" and st2.slots[d0.slot] is not None
+
+
+def test_ckpt_max_trims_but_keeps_the_grid_region():
+    st = PP.ResidentStore(1, 10**9, small="ckpt", multi=True, grid_max=20480, ckpt_max=6)
+    a = ids_of(70, 400000)
+    grid = {q: "G" for q in (5120, 10240, 15360, 20480)}
+    d = st.begin(a, 30000, 512)
+    st.commit(d, a, ckpt="R", ckpt_pos=d.chunks[-1][0], extra=grid)
+    for n in (33000, 36000, 39000, 42000, 45000):
+        serve_ck(st, a, n)
+    e = st.slots[0]
+    assert len(e.ckpts) == 6 and all(q in e.ckpts for q in grid)
+
+
+import os as _os
+
+
+@pytest.mark.skipif(not _os.path.exists(PROFILE), reason="recorded AgentX data not mounted")
+def test_real_store_replay_reaches_the_expected_real_hit_bands():
+    import sys as _sys
+
+    _sys.path.insert(0, _os.path.dirname(__file__))
+    import replay_store as RS
+
+    R = RS.load(PROFILE, 0)
+    hits = {}
+    for name, kw in RS.SCEN.items():
+        t, k, ca, st = RS.replay(R, 36, **kw)
+        hits[name] = 1 - (t["P"] + t["D"]) / t["N"]
+    v = list(hits.values())
+    assert v[1] > v[0] and v[2] >= v[1] and v[4] >= v[2], hits  # more levers never lose
+    assert hits["S2 ckpt(small deltas)+same"] > 0.93 and hits["S5 +cross-conv (xconv)"] > 0.945, hits

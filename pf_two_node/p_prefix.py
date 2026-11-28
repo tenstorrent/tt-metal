@@ -94,8 +94,18 @@ class Entry:
     t: float
     pins: int = 0
     hits: int = 0
-    ckpt_pos: int = -1  # position of the stored ring checkpoint (layers 0-19 window rows [pos-128, pos), host), -1: none
+    ckpt_pos: int = -1  # position of the NEWEST stored ring checkpoint (layers 0-19 window rows [pos-128, pos), host), -1: none
     ckpt: object = None
+    ckpts: dict = field(default_factory=dict)  # position -> host ring checkpoint (P_CKPT_MULTI: one per turn's last-chunk start + grid positions); ckpt_pos / ckpt mirror the newest
+
+    def __post_init__(self):
+        if self.ckpt_pos >= 0 and self.ckpt_pos not in self.ckpts:
+            self.ckpts[self.ckpt_pos] = self.ckpt
+
+    def set_ckpts(self, d):
+        self.ckpts = dict(d)
+        self.ckpt_pos = max(self.ckpts) if self.ckpts else -1
+        self.ckpt = self.ckpts.get(self.ckpt_pos)
 
 
 @dataclass
@@ -109,16 +119,19 @@ class Decision:
     chunks: list = field(default_factory=list)
     evicted: list = field(default_factory=list)  # keys of resident prefixes this request destroys (cold slot victim)
     reason: str = ""
-    kind: str = "cold"  # cold | resume (base <= last_start: the established plan) | cont (continue from the cap, decoder on) | ckpt (reload the ring checkpoint at base, recompute)
+    kind: str = "cold"  # cold | xconv (copy the shared prefix [0, base) from a donor slot, then ckpt-style restart) | resume (base <= last_start: the established plan) | cont (continue from the cap, decoder on) | ckpt (reload the ring checkpoint at base, recompute)
     resumed_cap: int = 0  # cap of the resident entry this request rewrote in place (0: cold)
     keep: tuple = (-1, None)  # kind == same: the entry's checkpoint, carried over to the rewritten entry
-    load_ckpt: object = None  # kind == ckpt: the host ring checkpoint to load at ``base``
+    load_ckpt: object = None  # kind == ckpt | xconv: the host ring checkpoint to load at ``base``
+    keep_ckpts: dict = field(default_factory=dict)  # checkpoints of the resumed / donor entry that stay valid for the rewritten entry
+    donor_slot: int = -1  # kind == xconv: the slot whose rows [0, base) + ring checkpoint are copied into ``slot`` (the donor stays resident)
 
 
 class ResidentStore:
     """K resident slots, one prefix each. Not thread safe by itself: the serve loop (one request at a time on the mesh) is the only writer."""
 
-    def __init__(self, nslot, max_seq, block=BLOCK, chunk=CHUNK, salt=b"", clock=time.monotonic, enabled=True, small="off", allow_same=True):
+    def __init__(self, nslot, max_seq, block=BLOCK, chunk=CHUNK, salt=b"", clock=time.monotonic, enabled=True, small="off", allow_same=True, multi=False, xconv=False, grid_max=0, ckpt_max=64, xconv_min=CHUNK):
+        self.multi, self.xconv, self.grid_max, self.ckpt_max, self.xconv_min = bool(multi), bool(xconv), int(grid_max), int(ckpt_max), int(xconv_min)  # new levers (off): checkpoint per turn / cross-conversation prefix / grid checkpoints below grid_max
         self.allow_same = bool(allow_same)  # 'same' (prompt ends at the resident cap, zero compute) needs the snapshot read path of the nosync ack mode
         assert small in SMALL_MODES, small
         self.small = small  # delta < floor: off (cold), cont, ckpt
@@ -126,7 +139,7 @@ class ResidentStore:
         self.n, self.max_seq, self.block, self.chunk, self.salt, self.clock = int(nslot), int(max_seq), int(block), int(chunk), salt, clock
         self.slots = [None] * self.n  # Entry | None (a slot being rewritten is None while pinned, see ``busy``)
         self.busy = set()  # slots with a request in flight (pinned, not registered)
-        self.stats = OrderedDict(requests=0, resumed=0, cont=0, ckpt=0, same=0, cold=0, evictions=0, unservable=0, no_free_slot=0, floor=0, mismatch=0)
+        self.stats = OrderedDict(requests=0, resumed=0, cont=0, ckpt=0, same=0, xconv=0, cold=0, evictions=0, unservable=0, no_free_slot=0, floor=0, mismatch=0)
 
     # ---- queries -----------------------------------------------------------------------------------------------------------------------
     def servable(self, n, align=0):
@@ -139,29 +152,54 @@ class ResidentStore:
             return False, "over_max_seq"
         return True, ""
 
+    @staticmethod
+    def _lcp(ids, other):
+        """length of the common prefix of two id arrays"""
+        n = min(len(ids), len(other))
+        if n == 0:
+            return 0
+        ne = np.flatnonzero(np.asarray(ids[:n]) != np.asarray(other[:n]))
+        return int(ne[0]) if ne.size else n
+
     def lookup(self, ids, end, chain=None):
-        """-> (slot, base, why_not, kind): the resident slot the request can resume from (longest usable prefix; ``base`` is the position the new request starts at). ``why_not`` names the reason when none qualifies"""
+        """-> (slot, base, why_not, kind): the resident slot the request can resume from (longest usable prefix; ``base`` is the position the new request starts at). ``why_not`` names the reason when none qualifies.
+        kind xconv (levers xconv): the prompt shares a prefix with an entry that is NOT its own conversation (the common divergence point is far below the entry's cap): restart at a checkpoint of the donor, which stays resident."""
         ids = np.asarray(ids)
         cap = snapshot_cap(end)
         ls = last_start_exact(end)
         chain = chain_hashes(ids[:end], self.block, self.salt) if chain is None else chain
         best, why = None, ""
         for e in self.slots if self.enabled else ():
-            if e is None or e.cap <= 0 or e.cap % self.block or e.cap > cap:
+            if e is None or e.cap <= 0 or e.cap % self.block:
                 continue
-            k = key_at(chain, e.cap, self.block)
+            k = key_at(chain, e.cap, self.block) if e.cap <= cap else None
             if k is not None and k == e.key and np.array_equal(ids[: e.cap], e.ids):  # (the array_equal is the hash collision guard)
-                opt = resume_option(e.cap, e.ckpt_pos, end, ls, self.small, self.chunk, self.max_seq, cap if self.allow_same else None)
+                opt = resume_option(e.cap, -1, end, ls, self.small, self.chunk, self.max_seq, cap if self.allow_same else None)
+                if opt is None and self.small == "ckpt":
+                    cand = [q for q in e.ckpts if q <= ls]
+                    opt = (max(cand), "ckpt") if cand else None
                 if opt is None:
                     why = "floor"  # the exact last chunk would start below the resident prefix (delta < ~3,072)
                     continue
-            elif self.small == "ckpt" and 0 <= e.ckpt_pos <= ls and np.array_equal(ids[: e.ckpt_pos], e.ids[: e.ckpt_pos]):
-                opt = (e.ckpt_pos, "ckpt")  # the prompts diverge (or the new one is shorter) after the checkpoint position: restart there
+            elif self.small == "ckpt" and e.ckpts:
+                lcp = self._lcp(ids[:end], e.ids)
+                cand = [q for q in e.ckpts if q <= min(lcp, ls)]
+                if not cand:
+                    why = why or "mismatch"
+                    continue
+                opt = (max(cand), "ckpt")
+                if lcp < e.cap - 3 * LAST_ROWS:  # diverged far below the cap: a DIFFERENT conversation's prefix (or a deep compaction): never rewrite that slot in place
+                    if self.xconv and opt[0] >= self.xconv_min:
+                        opt = (opt[0], "xconv")  # copy the shared prefix into another slot, the donor stays resident
+                    else:
+                        why = why or "mismatch"
+                        continue
             else:
                 why = why or "mismatch"
                 continue
-            if best is None or (e.cap, opt[0]) > (best[0].cap, best[1]):
-                best = (e, opt[0], opt[1])
+            key_ = (opt[0], e.cap)
+            if best is None or key_ > best[3]:
+                best = (e, opt[0], opt[1], key_)
         return (best[0].slot, best[1], "", best[2]) if best is not None else (None, 0, why, "cold")
 
     def peek(self, ids, n, align=0):
@@ -185,16 +223,29 @@ class ResidentStore:
         ls = last_start_exact(end)
         slot, base, why, kind = self.lookup(ids, end)
         evicted = []
-        load, rcap, keep = None, 0, (-1, None)
+        load, rcap, keep, keep_ck, donor = None, 0, (-1, None), {}, -1
         if slot is not None:
             e = self.slots[slot]
             e.hits += 1
             self.stats["resumed"] += 1
-            if kind in ("cont", "ckpt", "same"):
+            if kind in ("cont", "ckpt", "same", "xconv"):
                 self.stats[kind] += 1
-            load, rcap = (e.ckpt if kind == "ckpt" else None), e.cap
+            load, rcap = (e.ckpts.get(base) if kind in ("ckpt", "xconv") else None), e.cap
             keep = (e.ckpt_pos, e.ckpt) if kind == "same" else keep
+            keep_ck = {q: o for q, o in e.ckpts.items() if (q <= base if kind in ("ckpt", "xconv") else True)}
             mode = "resume"
+            if kind == "xconv":  # the donor stays resident: the request takes another slot and copies rows [0, base) + the ring checkpoint from it
+                donor = slot
+                self.busy.add(donor)
+                slot = self._victim()
+                if slot is None:
+                    self.busy.discard(donor)
+                    self.stats["no_free_slot"] += 1
+                    return None
+                if self.slots[slot] is not None:
+                    evicted.append(self.slots[slot].key)
+                    self.stats["evictions"] += 1
+                rcap = 0
         else:
             slot = self._victim()
             if slot is None:
@@ -209,9 +260,9 @@ class ResidentStore:
             mode = "cold"
         self.slots[slot] = None  # being overwritten: not matchable while in flight
         self.busy.add(slot)
-        return Decision(slot, base, mode, end, cap, ls, chunk_plan(base, end, ls, self.chunk, kind if base else "resume"), evicted, why, kind if base else "cold", rcap, keep, load)
+        return Decision(slot, base, mode, end, cap, ls, chunk_plan(base, end, ls, self.chunk, kind if base and kind != "xconv" else "resume"), evicted, why, kind if base else "cold", rcap, keep, load, keep_ck, donor)
 
-    def commit(self, d, ids, ckpt=None, ckpt_pos=None):
+    def commit(self, d, ids, ckpt=None, ckpt_pos=None, extra=None):
         """the request's chunks are all dispatched: the slot now holds ids[:cap] (the device state is final in dispatch order). A resumed request rewrote its own slot (extension in place). A cold request that fell
         into another slot because of the floor leaves the older, shorter prefix of the conversation in its slot: it may still serve a later turn whose delta is large enough, and LRU evicts it first."""
         ids = np.asarray(ids)
@@ -221,16 +272,26 @@ class ResidentStore:
         if key is None:  # cap not a block multiple (align 0): not cacheable
             return None
         e = Entry(d.slot, d.cap, key, np.array(ids[: d.cap], dtype=np.uint32), self.clock())
+        cks = dict(d.keep_ckpts) if self.multi or d.kind == "same" else {}
+        if extra:  # grid checkpoints captured while the chunks ran
+            cks.update(extra)
         if ckpt is not None:  # ring checkpoint taken before the request's last chunk (position d.last_start): the next small-delta turn restarts there
-            e.ckpt_pos, e.ckpt = (d.last_start if ckpt_pos is None else int(ckpt_pos)), ckpt  # the position the last chunk really started at (P_PLAN=tailfit moves it below last_start)
-        elif d.kind == "same":
-            e.ckpt_pos, e.ckpt = d.keep
+            cks[d.last_start if ckpt_pos is None else int(ckpt_pos)] = ckpt  # the position the last chunk really started at (P_PLAN=tailfit moves it below last_start)
+        if len(cks) > self.ckpt_max:  # keep the grid region and the newest ones
+            keep_pos = set(q for q in cks if q <= self.grid_max)
+            rest = sorted((q for q in cks if q not in keep_pos), reverse=True)[: max(0, self.ckpt_max - len(keep_pos))]
+            cks = {q: cks[q] for q in sorted(keep_pos | set(rest))}
+        e.set_ckpts(cks)
+        if d.donor_slot >= 0:
+            self.busy.discard(d.donor_slot)
         self.slots[d.slot] = e
         return self.slots[d.slot]
 
     def abort(self, d):
         """the request failed before its state was final: the slot's contents are undefined"""
         self.busy.discard(d.slot)
+        if d.donor_slot >= 0:
+            self.busy.discard(d.donor_slot)
         self.slots[d.slot] = None
 
     # ---- eviction ----------------------------------------------------------------------------------------------------------------------

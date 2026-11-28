@@ -32,8 +32,12 @@ try:
 except Exception:  # noqa
     P_COMMIT = "unknown"
 PREFIX = os.environ.get("P_PREFIX", "1") == "1"  # 0: never resume (v1 behaviour)
-SAME = os.environ.get("P_SAME", "0") == "1"  # zero-compute hit when the prompt ends at the resident cap (needs P_ACK=nosync; default off until T1 verifies it on device)
-SMALL = os.environ.get("P_SMALL", "off")  # deltas below the exact-tail floor: off | cont (continue with the decoder on, needs T2) | ckpt (ring checkpoint at the last chunk start)
+SAME = os.environ.get("P_SAME", "1") == "1"  # zero-compute hit when the prompt ends at the resident cap (needs P_ACK=nosync; T1 [M .46]: bit-identical vs the same-grid control)
+SMALL = os.environ.get("P_SMALL", "ckpt")  # T1 [M .46]: ckpt resumes bit-identical vs the same-grid control; cont: T2 ok, T1-cont pending
+CKPT_MULTI = os.environ.get("P_CKPT_MULTI", "0") == "1"  # NEW lever (device-untested): keep a ring checkpoint of EVERY turn of the slot (host ~2.5 MiB each)
+CKPT_GRID_MAX = int(os.environ.get("P_CKPT_GRID_MAX", "0"))  # NEW lever: also checkpoints at the chunk starts below this position (shared system prefix), 0 = off
+CKPT_MAX = int(os.environ.get("P_CKPT_MAX", "64"))
+XCONV = os.environ.get("P_XCONV", "0") == "1"  # NEW lever (device-untested): first turns restart from another conversation's shared prefix (host copy of rows [0, p) into the new slot)  # deltas below the exact-tail floor: off | cont (continue with the decoder on, needs T2) | ckpt (ring checkpoint at the last chunk start)
 NSLOT = int(os.environ.get("P_SLOTS", "4"))  # resident P slots (prefix cache): DRAM per slot at 100k is ~0.15 GiB [E]
 ACK = os.environ.get("P_ACK", "sink")  # sink: the branch's host-sink ack (device sync per layer); nosync: no sink, reads enqueued behind each chunk
 IDS = os.environ["P_IDS"]
@@ -343,11 +347,11 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
         dh, dp = os.environ["P_DPEER"].split(":")
         hello = {"proto": 1, "node": "P", "model": "deepseek_v41_flash", "layers": 40, "first_layer": 0, "chunk": chunk, "max_seq": MAXSEQ, "record": 32,
                  "cfgs": [{"id": c, "name": F.CFG[c][0], "rec_bytes": F.CFG[c][3], "layers": LBC[c]} for c in range(5)], "modes": ["exact"], "fmt": "raw",
-                 "crc": True, "streams_wanted": NS, "checkpoint": "deepseek-v41-flash-1017", "branch": "e9d1913", "slots": NSLOT, "prefix_cache": PREFIX, "small_delta": SMALL, "epoch": os.urandom(4).hex()}
+                 "crc": True, "streams_wanted": NS, "checkpoint": "deepseek-v41-flash-1017", "branch": "e9d1913", "slots": NSLOT, "prefix_cache": PREFIX, "small_delta": SMALL, "ckpt_multi": CKPT_MULTI, "xconv": XCONV, "ckpt_grid_max": CKPT_GRID_MAX, "epoch": os.urandom(4).hex()}
         idle_limit = float(os.environ.get("P_SERVE_IDLE", "3600"))
         max_serve = int(os.environ.get("P_SERVE_MAX", "1000"))
         served = 0
-        store = PP.ResidentStore(NSLOT, MAXSEQ, chunk=chunk, enabled=PREFIX, small=SMALL, allow_same=(ACK == "nosync" and SAME))  # resident prefixes (pfpc: pf_two_node/p_prefix.py); a P restart = a new epoch = empty store
+        store = PP.ResidentStore(NSLOT, MAXSEQ, chunk=chunk, enabled=PREFIX, small=SMALL, allow_same=(ACK == "nosync" and SAME), multi=CKPT_MULTI, xconv=XCONV, grid_max=CKPT_GRID_MAX, ckpt_max=CKPT_MAX)  # resident prefixes (pfpc: pf_two_node/p_prefix.py); a P restart = a new epoch = empty store
         last_served = None
         if WARMUP:
             # first execution of the exact tail (decoder layers 20-39) and of the export slices compiles programs (3.2 s measured): pay it here, not in a request
@@ -523,12 +527,19 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                 tl[rid]["t_start"] = time.perf_counter()
                 tl[rid]["chunk_disp"] = []
                 tl[rid]["chunk_done"] = []
+                st_ = runtime.state(kv, slot)
+                if dec.kind == "xconv":  # another conversation's shared prefix: copy its served rows [0, base) into this slot through the host (the donor stays resident)
+                    src_ = runtime.state(kv, dec.donor_slot)
+                    for l_ in (2, 8, 14, 20):
+                        for n_, t_ in src_.compress[l_].by_config().items():
+                            st_.compress[l_].by_config()[n_].load_host(t_.to_host(base)[: base // t_.ratio], 0)
+                    ttnn.synchronize_device(mesh_device)
                 if base > ship_from:
                     catch_up(ex, ship_from, base, rid)  # rows kept in the slot, shipped now (D does not hold them)
-                st_ = runtime.state(kv, slot)
                 ckpt_new = None
                 ckpt_at = None
-                if dec.kind == "ckpt":  # restart at the stored ring checkpoint: layers 0-19 window rows [base-128, base) + the slot's ids (Engram tails)
+                extra_ck = {}
+                if dec.kind in ("ckpt", "xconv"):  # restart at the stored ring checkpoint: layers 0-19 window rows [base-128, base) + the slot's ids (Engram tails)
                     for l_ in range(20):
                         st_.window[l_].load_ring(dec.load_ckpt[l_], base)
                     st_.load_tokens(torch.tensor(ids[:base], dtype=torch.int64))
@@ -539,6 +550,9 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                     model._check_last_start = lambda *a_, **k_: None
                 for k_, (lo, hi, last) in enumerate(chunks):
                     t_c = time.perf_counter()
+                    if CKPT_GRID_MAX and not last and 0 < lo <= CKPT_GRID_MAX and lo % chunk == 0:  # grid checkpoint (shared system prefix)
+                        ttnn.synchronize_device(mesh_device)
+                        extra_ck[lo] = {l_: st_.window[l_].ring_host(lo).float().clone() for l_ in range(20)}
                     if last and SMALL == "ckpt":  # ring checkpoint of layers 0-19 at the last chunk's start (host, 2.5 MiB): the next small-delta turn restarts here
                         ttnn.synchronize_device(mesh_device)
                         ckpt_new, ckpt_at = {l_: st_.window[l_].ring_host(lo).float().clone() for l_ in range(20)}, lo
@@ -555,7 +569,7 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                     flush_pending(jobs)
                     tl[rid]["t_pf_end"] = time.perf_counter()
                 jobs.put(("end", ex, rid))
-                store.commit(dec, ids, ckpt=ckpt_new, ckpt_pos=ckpt_at)
+                store.commit(dec, ids, ckpt=ckpt_new, ckpt_pos=ckpt_at, extra=extra_ck or None)
                 served += 1
                 t_idle = time.time()
                 v = tl[rid]
