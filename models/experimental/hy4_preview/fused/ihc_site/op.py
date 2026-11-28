@@ -301,6 +301,9 @@ class IhcSite:
         # order of summation; fp32 throughout). The caller sets it (fused/layer_attn AttnLayer(site_split=True)):
         # both programs of a pair must agree.
         self.split = False
+        # split_os (HY4_SITE_SPLIT_OS=1): a split site's and a tail's unpack and pack threads built at -Os
+        # (kernels/ihc_site.cpp HY4_IHC_UP_OS): the launch ring's entry of their programs
+        self.split_os = os.environ.get("HY4_SITE_SPLIT_OS") == "1"
 
     # ------------------------------------------------------------------ tensors
     def _memory_config(self, width):
@@ -812,6 +815,7 @@ class IhcSite:
             + ([("HY4_IHC_READY2", "1")] if ready2 else [])
             + ([("HY4_IHC_OWN_HUB", "1")] if own_hub else [])
             + ([("HY4_IHC_SPLIT", "1")] if split else [])
+            + ([("HY4_IHC_UP_OS", "1")] if (split or terms) and self.split_os else [])
             + (
                 [
                     ("HY4_IHC_TERMS", "2" if terms == "relay" else "1"),
