@@ -1,0 +1,4 @@
+With no switch (t2va pipeline, job 077): 4, 6 and 10 s run Sol, 15 s runs dense; clip s at 4/8 steps: 10 s t2v 8.4/13.4, i2v 8.8/13.9; 6 s t2v 4.7/7.3, i2v 5.5/8.7; 4 s t2v 3.2/5.3, i2v 3.6/5.5; 15 s (dense) t2v 15.8/29.2, i2v 16.3/30.6. 0 programs and 0 traces added on served requests there too.
+Served-export loudness, 10 s default minus dense, 4 Mystic pairs: +0.02 LU on average (-0.8 to +0.6).
+Warm-up: warmup() captures the dense and the sparse trace at every length. Served clips up to 10 s replay both; over 10 s only the dense one, unless H3_SOL_ATTN=1.
+Not proven: your server's own warmup() settings (these numbers are from our driver), and the look and sound of 15 s Sol clips (opt-in only).

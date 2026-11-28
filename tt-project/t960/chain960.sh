@@ -58,6 +58,9 @@ line one one 600
 if [ $OK = 1 ] && [ ! -e $R/out/one/done ]; then
   if [ "$(served one)" -ge 12 ]; then
     line one2 one2 600
+  elif [ -n "$NO900" ]; then  # the one 900 s run is spent (job 068): never a second
+    echo "one: 600 s ended it before every shape was served once ($(cat $R/out/one/stopped)); no 900 s rerun" >> $D/$N.results
+    FAIL=$((FAIL + 1))
   else
     cp $R/out/one/results.jsonl $R/out/one/results.600.jsonl; cp $R/out/one/stopped $R/out/one/stopped.600
     echo "one: 600 s ended it before every shape was served once ($(cat $R/out/one/stopped)): 900 s, once" >> $D/$N.results
@@ -65,5 +68,5 @@ if [ $OK = 1 ] && [ ! -e $R/out/one/done ]; then
   fi
 fi
 [ $FAIL = 0 ] && echo ok > $D/$N.one.end || echo failed > $D/$N.one.end
-line default default 600
+[ -n "$NO_DEFAULT" ] || line default default 600
 echo "chain done fail=$FAIL $(TZ=America/Los_Angeles date '+%H:%M PST')" >> $D/$N.results

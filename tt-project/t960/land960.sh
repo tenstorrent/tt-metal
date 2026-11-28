@@ -13,6 +13,8 @@ case $WHICH in
   *) echo "which?"; exit 2 ;;
 esac
 cd $W || exit 3
+marker=
+if [ -z "${NOPUSH:-}" ]; then   # NOPUSH=1: finish960.sh pushed both commits at once; only find the commit and post
 git log -1 --format=%s | grep -qF "$SUBJ" || { echo "the head is not the $WHICH commit: $(git log -1 --format='%h %s')"; exit 3; }
 out=$($T push --detach 2>&1); rc=$?; echo "$out"
 marker=$(echo "$out" | sed -n 's/^marker: *//p' | head -1)
@@ -20,6 +22,7 @@ marker=$(echo "$out" | sed -n 's/^marker: *//p' | head -1)
 echo "$marker" > $D/land960-$WHICH.marker
 while :; do $T push --result "$marker" --pushed; r=$?; [ $r = 1 ] || break; sleep 20; done
 [ $r = 0 ] || { echo "the push ended without landing (rc=$r)"; exit 4; }
+fi
 git fetch -q origin ltx-rt
 sha=$(python3 -I -c "import json, sys; print(json.load(open(sys.argv[1])).get('sha') or '')" "$marker" 2>/dev/null)
 { [ -n "$sha" ] && git merge-base --is-ancestor "$sha" origin/ltx-rt 2>/dev/null; } ||

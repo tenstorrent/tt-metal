@@ -1,0 +1,8 @@
+{
+  "verdict": "pass",
+  "head": "61f60ce8cfd155516b836e66fa1437e68c828778",
+  "findings": [],
+  "thread": true,
+  "summary": "SOL_DEFAULT_ON['10eros-max'] goes from get_num_frames(6)=158 to get_num_frames(10)=243 frames, so a t2va 10Eros-Max pipeline runs Sol by default up to 10 s; 15 s clips run dense. Adds the two ordered host tests (H3_SOL_TAU override; a new prompt length under the same schedule does not call _release_denoise_traces).",
+  "checked": "Warm-up still captures the sparse and dense traces per rung (_is_sol_dense_step warming branch is length-independent), so 10 s sparse and 15 s dense both replay without request-time capture; frame counts 243/260/362 are valid 17n+5 values; new trace test fails if _set_sol_attention released on a length change; no stale 6 s mention for 10Eros-Max left. Tests not run (host-only review)."
+}

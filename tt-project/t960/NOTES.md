@@ -1,3 +1,70 @@
+# t960 NOTES: state at 05:50 PST 2026-11-28 (run 3441). Read this section first; older sections below are history.
+
+## Where it stands
+- ltx-rt tip f978620f6b3. The commits were rebased on it: Mystic **54c5167f8d5d** (C1), 10 s default **61f60ce8cfd1** (C2,
+  the worktree's head, branch `t960-default10-keep` too). Old heads (the passed device jobs 068 and 077 ran on them):
+  78f0336f95a and 3480d64c258, on 372c0cd84cd.
+- Rebase: HyperFlow's landing (c33580b7301) edited `_requested_sol_schedule` and `_sol_preset`, which C1 edits. Resolved to
+  my side, plus a 2-line guard in the Turbo `_sol_preset` so adapters on ref2va keep the tip's behaviour. By the 05:00 PST
+  rule this means the 12-shape job reruns on the rebased head: chain960b (`NO900=1 NO_DEFAULT=1`, 600 s jobs only),
+  first job 081. Job 077 (plan default, t2va) is not rerun: the landings under it changed only preset-table lines and
+  test lists for C2, and the rerun covers the stacked head.
+- On both rebased heads: host test file passes, lean check passes with no findings (`ponytail-54c5167f8d5d.json`,
+  `ponytail-61f60ce8cfd1.json` here), `ttp checks --target origin/ltx-rt` passed on C1 and was started on C2
+  (`state/runs/3441/checks.out`).
+- No gap row: `harness/bin/fasth3-rows-owners.json` has no row for the 10 s default (only `10pct-kept`), so
+  `fasth3-gap-row` was not run.
+
+## What runs (detached from run 3441)
+- `chain960b`: the rerun. Markers `chain960b.one.end` (ok/failed), `chain960b.done`, `chain960b.results`, `.state`, `.log`.
+  Results `/home/smarton/fasth3/data/t960/out/one/results.jsonl` (+ `out/one2/` when the first job served 12 of 24).
+- `finish960` (`finish960.sh`, log `state/runs/3441/finish960.log`, rc `finish960.rc`): waits for the chain, judges with
+  `judge960.py` (24 cells, 0 programs, 0 traces, full frames, free L1 not under its warm-up level, forwards ddds /
+  dddsssss), then pushes the stacked head once (both commits land in order), and posts with `NOPUSH=1 land960.sh`:
+  `landed:` notes, the replies to sulphur (1a566cbbf48a9464 Mystic, 6033d41d5d68cef7 default + numbers), o180/o177/o188
+  progress. If ltx-rt moved it goes on only when every commit under is `minimax_h3:` Python, `bodies960.py` says the
+  edited functions are unchanged, the commits cherry-pick clean and the host test passes there; else exit 5.
+
+## Next wake: read `finish960.rc`
+- **0**: both landed and posted. Shas in `land960-mystic.sha`, `land960-default10.sha`; numbers in `finish960.judge`,
+  full table `finish960.table`; note ids in `finish960.log`. Write the final hand-off (`done`, outcome landed) from the
+  template below, commit NOTES.md with tp-commit.
+- **3**: the rerun did not pass. Nothing pushed. Quote the failed job's last 20 log lines and first error line
+  (job ids in `chain960b.state`), then fix or hand off `failed`/a follow-up. If it only ran out of the 600 s
+  (`out/one/stopped`), split the plan further; never 900 s again, never 1200.
+- **4**: checks or the push did not land: read the log tail; push by hand from the worktree (`ttp push --detach`, add
+  `--land` if asked), then `NOPUSH=1 bash tt-project/t960/land960.sh mystic "<jobs>"` and `... default10 "<jobs>"
+  tt-project/t960/finish960.numbers`.
+- **5**: ltx-rt moved and a model must judge: rebase C1, C2 on the tip, host test, lean check on the new heads (skill
+  tt-ponytail-review, opus subagent), checks; rerun the 12-shape job only if a function body these commits edit changed.
+- The task's budget is nearly spent (about $4 left of $50 after run 3441): keep the wake short.
+
+## Final hand-off template (fill the shas and the rerun's numbers)
+- cells: mystic_commit_landed, default10_landed, shapes12_one_process, sulphur_notes.
+- conclusion: all 12 shapes (t2v/i2v/r2v at 4, 6, 10, 15 s) run Sol in place in one worker process at 4 and 8 steps
+  with no compile, no trace capture and no L1 growth on served requests, on the Mystic commit and the 10 s default
+  commit (ref2va pipeline, `H3_SOL_ATTN=1`); with no switch a t2va pipeline runs Sol up to 10 s and dense at 15 s.
+- heads per device job: 068 (12 shapes, 900 s once) and 077 (default) on 3480d64c258 on 372c0cd84cd; 060 ran out of
+  its 600 s in warm-up on the same head; the chain960b jobs on 61f60ce8cfd on f978620f6b3.
+- beyond the titles: `sol_schedule(..., default_on=)`; the default applies only on a t2va pipeline; ref2va gets the
+  10Eros-Max preset only with `H3_SOL_ATTN=1` (every length); adapters (HyperFlow, LightX2V) on ref2va unchanged;
+  two host cases (an `H3_SOL_TAU` row; a second request with the same schedule and a new prompt length keeps traces).
+- reconcile (job 068, 10 s t2v at 8 steps): render 14.67 s = encode 0.26 + 8 forwards 12.71 (3 dense, 5 sparse) +
+  other sections 1.91, residue -0.21 s (sections inside the encode are in both).
+- gap: 10 s clip against 3.7 s: in the one worker 9.6 s at 4 steps (gap 5.9 s) and 14.7 s at 8 steps (gap 11.0 s) on job
+  068; with the default on a t2va pipeline 8.4 s and 13.4 s (job 077). These commits add no new cut: they turn the
+  measured Sol preset on (933: about 2.3 s against dense on the 10 s text clip). Open cuts per 10 s clip at 8 forwards
+  (`t879/GAP.md`): 4 forwards instead of 8 5.7 s; low-res first steps 1.4-3.0 s; non-attention matmuls 1.2-1.4 s; 10%
+  kept 1.0 s (all from the table, not re-measured here). Gap left there: 0.7-1.0 s at 4 forwards at best, 3.4-4.6 s at 8.
+- step 5a: `warmup()` captures the dense and the sparse trace at every length; served clips up to 10 s replay both, over
+  10 s only the dense one unless `H3_SOL_ATTN=1`.
+- loudness: served export, 10 s default minus dense, 4 Mystic pairs: +0.10, +0.20, -0.80, +0.60 LU (mean +0.02).
+- self_check: the lean check found nothing on either rebased head.
+- not proven: sulphur's own server path (its `warmup()` call and settings); look and sound of 15 s Sol clips (opt-in
+  only); HyperFlow/LightX2V on ref2va on a device (behaviour unchanged from the tip).
+- context_gaps: sulphur's two notes and its release tree could not be read; the spec did not say the default is off on
+  ref2va; the 05:00 rule did not foresee HyperFlow's landing editing the same function bodies.
+
 # t960 notes (read first on every wake)
 
 All times PST. Tools by absolute path: `/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp` (`$T`).

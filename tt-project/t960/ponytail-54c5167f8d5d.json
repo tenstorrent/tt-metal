@@ -1,0 +1,8 @@
+{
+  "verdict": "pass",
+  "head": "54c5167f8d5d2ccf7183106b3ca1a242dd881eca",
+  "findings": [],
+  "thread": true,
+  "summary": "The Mystic file (stem v1tm) gets the 10Eros-Max Sol preset like v1t. A ref2va pipeline takes that preset only with H3_SOL_ATTN=1 (new default_on flag on policy.sol_schedule); the Turbo _sol_preset guard keeps adapter pipelines on ref2va at plain SolSchedule(), as the tip's test pins.",
+  "checked": "Every caller of sol_schedule, _sol_preset, _requested_sol_schedule (incl. warm-up _run_forced step count) and the renamed EROS_MAX_TURBO_STEMS; only tasks t2va/ref2va exist; t2va and adapter behavior unchanged; one schedule per pipeline, so no request-time trace release; v1t<->v1tm file swap now keeps the same schedule. Load assumed: one worker process, one request at a time. Tests not run (host-only review)."
+}
