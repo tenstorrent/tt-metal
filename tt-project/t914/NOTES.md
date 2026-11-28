@@ -145,3 +145,29 @@ state/runs/3368/after914.log), then step 4 on. Budget left at this hand-off: abo
 - Next: once `vbwait914.sh` passes: `python3 tt-project/t914/vbtab914.py`, verdict for overlap32-eros-6s and -10s
   (if seed 0 repeats -0.025 in one env, look at that pair in motion first), sheet with the VBench table, `ttp note --to sulphur`,
   hand off for the landing; after it lands `fasth3-gap-row vae-decode 0.17 <commit> 914`. LoFi and both cells follow when fb ends.
+
+## 2026-11-28 12:30 PST (run 3533): verdict out, nothing on by default, the switches land off
+
+- VBench: all 56 clips scored (`vbtab914.py`, `out/vbtab.json`). Background stability: 42 pairs through task 990's tool
+  (`bg/pairs.txt`, `bg/rows.jsonl`, `bg/viz/`, table `bgtab914.py`; seed 2 has no textured background: 6 rows invalid).
+- Rules (set before the results): VBench worse when mean (cut - default) < -0.005; swim outside when a seed of the cut is above
+  the default's highest seed of the cell by more than the tool's noise (1% at stride 12, 8% at stride 4); look: seam or swim.
+- Verdict (`out/verdict.json`, on the sheet `/home/smarton/fasth3/private/vae-cuts-sheet/index.html`):
+  - overlap32-eros-10s FAIL: background_consistency -0.0061 (seed 0 -0.0250, same on rescoring); seed 4 swim 0.461 -> 0.544 (1.18x).
+  - overlap32-eros-6s FAIL: background_consistency -0.0053 (seed 0 -0.0235); seed 4 swim 0.295 -> 0.303.
+  - lofi-eros-10s FAIL: VBench inside (bc -0.0025, iq -0.0030 and lower on all 5 seeds); seed 4 swim 0.461 -> 0.740 (1.61x; 1.60x
+    in `both` too). Weak measurement (fast drone shot, mask 1% of the frame on the horizon, stride 4), but repeated in both arms.
+  - lofi-eros-6s: numbers pass (bc -0.0024, iq -0.0025; swim ratios 1.00, 1.07, 1.07, 0.96, none above the default's highest seed).
+    HELD off: the 6 s clips are the first 9 chunks of the 10 s latents, and the part that fails at 10 s comes after 6 s, so the
+    6 s pass is no evidence that LoFi is safe on a fast camera; the fidelity is also fixed at the VAE build for every clip length,
+    so a 6 s-only default needs a per-request switch that has not run on a device. Gain 0.05 s.
+  - both-eros-10s FAIL (bc -0.0051, seed 0 -0.0274; swim 1.60x on seed 4). both-eros-6s (extra) fails swim (0.310 over 0.295).
+  - HyperFlow (2 seeds): overlap 32 clean (VBench within 0.0005, swim ratios 1.00-1.02); LoFi bc +0.017, iq -0.002, swim +5% at 6 s.
+- Look this run: `look/fd_*` (fdiff.py): LoFi seed 4 at 10 s and seed 1 at 6 s, overlap 32 seed 0 at 10 s: nothing visible at 1x;
+  the 16x time-mean difference shows the tile grid for overlap 32 and a sky shading change for LoFi.
+- Seed 0's VBench drop with overlap 32 is not explained (the per-frame breakdown job bc914 was stopped unrun: study).
+- Code: the overlap-32 default commit cc8a3b03376 is NOT landed; kept as tag `t914-overlap32-default-not-landed`. Branch head is the
+  switch commit alone, rebased on origin/ltx-rt 1422dcc51df: a55b182e028 (both switches off; 190 added lines). Host tests 93 passed;
+  the 8 new cases fail on the base's sources. `ttp checks --target origin/ltx-rt`: 4 of 4 passed on a55b182e028f.
+  `ttp push --detach` queued 12:20 PST: marker `tt-project/state/pushes/t914-20261128-201955-1332126.json`.
+- Not done, by the verdict: `fasth3-gap-row vae-decode` (nothing saved in serving).
