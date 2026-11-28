@@ -1,0 +1,354 @@
+Program 12: Ran 0 time(s).
+	HalProgrammableCoreType::TENSIX Kernel Groups: 1
+		{TENSIX_DM:58 TENSIX_DM:57 TENSIX_COMPUTE:59 } on cores {[0-0 - 1-9]}
+	data_collector_t::DISPATCH_DATA_RTARGS stats:
+		max_transaction_size = 20
+		min_transaction_size = 4
+		num_writes           = 42
+		total_write_size     = 568
+		transaction_counts   = [4:2 8:20 20:20 ]
+	data_collector_t::DISPATCH_DATA_BINARY stats:
+	  TENSIX_DM_0 binary data:
+		max_transaction_size = 920
+		min_transaction_size = 920
+		num_writes           = 1
+		total_write_size     = 920
+		transaction_counts   = [920:1 ]
+	  TENSIX_DM_1 binary data:
+		max_transaction_size = 856
+		min_transaction_size = 856
+		num_writes           = 1
+		total_write_size     = 856
+		transaction_counts   = [856:1 ]
+	  TENSIX_COMPUTE_0 binary data:
+		max_transaction_size = 1140
+		min_transaction_size = 1140
+		num_writes           = 1
+		total_write_size     = 1140
+		transaction_counts   = [1140:1 ]
+	  TENSIX_COMPUTE_1 binary data:
+		max_transaction_size = 788
+		min_transaction_size = 788
+		num_writes           = 1
+		total_write_size     = 788
+		transaction_counts   = [788:1 ]
+	  TENSIX_COMPUTE_2 binary data:
+		max_transaction_size = 2028
+		min_transaction_size = 2028
+		num_writes           = 1
+		total_write_size     = 2028
+		transaction_counts   = [2028:1 ]
+	  Overall binaries data:
+		max_transaction_size = 2028
+		min_transaction_size = 788
+		num_writes           = 5
+		total_write_size     = 5732
+		transaction_counts   = [788:1 856:1 920:1 1140:1 2028:1 ]
+Program 14: Ran 0 time(s).
+	HalProgrammableCoreType::TENSIX Kernel Groups: 6
+		{TENSIX_DM:60 } on cores {[0-0 - 2-0], [0-1 - 10-9], [4-0 - 4-0], [8-0 - 10-0]}
+		{TENSIX_DM:61 TENSIX_DM:60 TENSIX_COMPUTE:62 } on cores {[0-0 - 2-0], [0-1 - 10-9], [4-0 - 4-0], [8-0 - 10-0]}
+		{TENSIX_DM:61 TENSIX_DM:60 TENSIX_COMPUTE:62 } on cores {[0-0 - 2-0], [0-1 - 10-9], [4-0 - 4-0], [8-0 - 10-0]}
+		{TENSIX_DM:63 } on cores {[3-0 - 3-0], [5-0 - 7-0]}
+		{TENSIX_DM:61 TENSIX_DM:60 TENSIX_COMPUTE:62 } on cores {[0-0 - 2-0], [0-1 - 10-9], [4-0 - 4-0], [8-0 - 10-0]}
+		{TENSIX_DM:64 TENSIX_DM:63 } on cores {[3-0 - 3-0], [5-0 - 7-0]}
+	data_collector_t::DISPATCH_DATA_CB_CONFIG stats:
+		max_transaction_size = 560
+		min_transaction_size = 560
+		num_writes           = 1
+		total_write_size     = 560
+		transaction_counts   = [560:1 ]
+	data_collector_t::DISPATCH_DATA_SEMAPHORE stats:
+		max_transaction_size = 4
+		min_transaction_size = 4
+		num_writes           = 22
+		total_write_size     = 88
+		transaction_counts   = [4:22 ]
+	data_collector_t::DISPATCH_DATA_RTARGS stats:
+		max_transaction_size = 480
+		min_transaction_size = 132
+		num_writes           = 20
+		total_write_size     = 7860
+		transaction_counts   = [132:1 148:2 156:1 448:12 472:2 476:1 480:1 ]
+	data_collector_t::DISPATCH_DATA_BINARY stats:
+	  TENSIX_DM_0 binary data:
+		max_transaction_size = 9048
+		min_transaction_size = 4312
+		num_writes           = 6
+		total_write_size     = 35344
+		transaction_counts   = [4312:4 9048:2 ]
+	  TENSIX_DM_1 binary data:
+		max_transaction_size = 5844
+		min_transaction_size = 1784
+		num_writes           = 6
+		total_write_size     = 18824
+		transaction_counts   = [1784:4 5844:2 ]
+	  TENSIX_COMPUTE_0 binary data:
+		max_transaction_size = 5072
+		min_transaction_size = 5072
+		num_writes           = 4
+		total_write_size     = 20288
+		transaction_counts   = [5072:4 ]
+	  TENSIX_COMPUTE_1 binary data:
+		max_transaction_size = 6096
+		min_transaction_size = 6096
+		num_writes           = 4
+		total_write_size     = 24384
+		transaction_counts   = [6096:4 ]
+	  TENSIX_COMPUTE_2 binary data:
+		max_transaction_size = 4372
+		min_transaction_size = 4372
+		num_writes           = 4
+		total_write_size     = 17488
+		transaction_counts   = [4372:4 ]
+	  Overall binaries data:
+		max_transaction_size = 9048
+		min_transaction_size = 1784
+		num_writes           = 24
+		total_write_size     = 116328
+		transaction_counts   = [1784:4 4312:4 4372:4 5072:4 5844:2 6096:4 9048:2 ]
+Program 16: Ran 0 time(s).
+	HalProgrammableCoreType::TENSIX Kernel Groups: 6
+		{TENSIX_DM:65 } on cores {[0-0 - 2-0], [0-1 - 10-9], [4-0 - 4-0], [8-0 - 10-0]}
+		{TENSIX_DM:66 TENSIX_DM:65 TENSIX_COMPUTE:67 } on cores {[0-0 - 2-0], [0-1 - 10-9], [4-0 - 4-0], [8-0 - 10-0]}
+		{TENSIX_DM:66 TENSIX_DM:65 TENSIX_COMPUTE:67 } on cores {[0-0 - 2-0], [0-1 - 10-9], [4-0 - 4-0], [8-0 - 10-0]}
+		{TENSIX_DM:68 } on cores {[3-0 - 3-0], [5-0 - 7-0]}
+		{TENSIX_DM:66 TENSIX_DM:65 TENSIX_COMPUTE:67 } on cores {[0-0 - 2-0], [0-1 - 10-9], [4-0 - 4-0], [8-0 - 10-0]}
+		{TENSIX_DM:69 TENSIX_DM:68 } on cores {[3-0 - 3-0], [5-0 - 7-0]}
+	data_collector_t::DISPATCH_DATA_CB_CONFIG stats:
+		max_transaction_size = 560
+		min_transaction_size = 560
+		num_writes           = 1
+		total_write_size     = 560
+		transaction_counts   = [560:1 ]
+	data_collector_t::DISPATCH_DATA_SEMAPHORE stats:
+		max_transaction_size = 4
+		min_transaction_size = 4
+		num_writes           = 22
+		total_write_size     = 88
+		transaction_counts   = [4:22 ]
+	data_collector_t::DISPATCH_DATA_RTARGS stats:
+		max_transaction_size = 480
+		min_transaction_size = 132
+		num_writes           = 20
+		total_write_size     = 7860
+		transaction_counts   = [132:1 148:2 156:1 448:12 472:2 476:1 480:1 ]
+	data_collector_t::DISPATCH_DATA_BINARY stats:
+	  TENSIX_DM_0 binary data:
+		max_transaction_size = 9048
+		min_transaction_size = 4312
+		num_writes           = 6
+		total_write_size     = 35344
+		transaction_counts   = [4312:4 9048:2 ]
+	  TENSIX_DM_1 binary data:
+		max_transaction_size = 5844
+		min_transaction_size = 1784
+		num_writes           = 6
+		total_write_size     = 18824
+		transaction_counts   = [1784:4 5844:2 ]
+	  TENSIX_COMPUTE_0 binary data:
+		max_transaction_size = 5072
+		min_transaction_size = 5072
+		num_writes           = 4
+		total_write_size     = 20288
+		transaction_counts   = [5072:4 ]
+	  TENSIX_COMPUTE_1 binary data:
+		max_transaction_size = 6096
+		min_transaction_size = 6096
+		num_writes           = 4
+		total_write_size     = 24384
+		transaction_counts   = [6096:4 ]
+	  TENSIX_COMPUTE_2 binary data:
+		max_transaction_size = 4372
+		min_transaction_size = 4372
+		num_writes           = 4
+		total_write_size     = 17488
+		transaction_counts   = [4372:4 ]
+	  Overall binaries data:
+		max_transaction_size = 9048
+		min_transaction_size = 1784
+		num_writes           = 24
+		total_write_size     = 116328
+		transaction_counts   = [1784:4 4312:4 4372:4 5072:4 5844:2 6096:4 9048:2 ]
+Program 18: Ran 0 time(s).
+	HalProgrammableCoreType::TENSIX Kernel Groups: 6
+		{TENSIX_DM:70 } on cores {[0-0 - 1-0], [0-1 - 10-9], [4-0 - 6-0], [9-0 - 10-0]}
+		{TENSIX_DM:71 TENSIX_DM:70 TENSIX_COMPUTE:72 } on cores {[0-0 - 1-0], [0-1 - 10-9], [4-0 - 6-0], [9-0 - 10-0]}
+		{TENSIX_DM:71 TENSIX_DM:70 TENSIX_COMPUTE:72 } on cores {[0-0 - 1-0], [0-1 - 10-9], [4-0 - 6-0], [9-0 - 10-0]}
+		{TENSIX_DM:73 } on cores {[2-0 - 3-0], [7-0 - 8-0]}
+		{TENSIX_DM:71 TENSIX_DM:70 TENSIX_COMPUTE:72 } on cores {[0-0 - 1-0], [0-1 - 10-9], [4-0 - 6-0], [9-0 - 10-0]}
+		{TENSIX_DM:74 TENSIX_DM:73 } on cores {[2-0 - 3-0], [7-0 - 8-0]}
+	data_collector_t::DISPATCH_DATA_CB_CONFIG stats:
+		max_transaction_size = 560
+		min_transaction_size = 560
+		num_writes           = 1
+		total_write_size     = 560
+		transaction_counts   = [560:1 ]
+	data_collector_t::DISPATCH_DATA_SEMAPHORE stats:
+		max_transaction_size = 4
+		min_transaction_size = 4
+		num_writes           = 22
+		total_write_size     = 88
+		transaction_counts   = [4:22 ]
+	data_collector_t::DISPATCH_DATA_RTARGS stats:
+		max_transaction_size = 480
+		min_transaction_size = 132
+		num_writes           = 20
+		total_write_size     = 7860
+		transaction_counts   = [132:1 148:2 156:1 448:12 472:2 476:1 480:1 ]
+	data_collector_t::DISPATCH_DATA_BINARY stats:
+	  TENSIX_DM_0 binary data:
+		max_transaction_size = 9048
+		min_transaction_size = 4312
+		num_writes           = 6
+		total_write_size     = 35344
+		transaction_counts   = [4312:4 9048:2 ]
+	  TENSIX_DM_1 binary data:
+		max_transaction_size = 5844
+		min_transaction_size = 1784
+		num_writes           = 6
+		total_write_size     = 18824
+		transaction_counts   = [1784:4 5844:2 ]
+	  TENSIX_COMPUTE_0 binary data:
+		max_transaction_size = 5072
+		min_transaction_size = 5072
+		num_writes           = 4
+		total_write_size     = 20288
+		transaction_counts   = [5072:4 ]
+	  TENSIX_COMPUTE_1 binary data:
+		max_transaction_size = 6096
+		min_transaction_size = 6096
+		num_writes           = 4
+		total_write_size     = 24384
+		transaction_counts   = [6096:4 ]
+	  TENSIX_COMPUTE_2 binary data:
+		max_transaction_size = 4372
+		min_transaction_size = 4372
+		num_writes           = 4
+		total_write_size     = 17488
+		transaction_counts   = [4372:4 ]
+	  Overall binaries data:
+		max_transaction_size = 9048
+		min_transaction_size = 1784
+		num_writes           = 24
+		total_write_size     = 116328
+		transaction_counts   = [1784:4 4312:4 4372:4 5072:4 5844:2 6096:4 9048:2 ]
+Program 20: Ran 0 time(s).
+	HalProgrammableCoreType::TENSIX Kernel Groups: 6
+		{TENSIX_DM:75 } on cores {[0-0 - 1-0], [0-1 - 10-9], [3-0 - 4-0], [7-0 - 7-0], [9-0 - 10-0]}
+		{TENSIX_DM:76 TENSIX_DM:75 TENSIX_COMPUTE:77 } on cores {[0-0 - 1-0], [0-1 - 10-9], [3-0 - 4-0], [7-0 - 7-0], [9-0 - 10-0]}
+		{TENSIX_DM:76 TENSIX_DM:75 TENSIX_COMPUTE:77 } on cores {[0-0 - 1-0], [0-1 - 10-9], [3-0 - 4-0], [7-0 - 7-0], [9-0 - 10-0]}
+		{TENSIX_DM:78 } on cores {[2-0 - 2-0], [5-0 - 6-0], [8-0 - 8-0]}
+		{TENSIX_DM:76 TENSIX_DM:75 TENSIX_COMPUTE:77 } on cores {[0-0 - 1-0], [0-1 - 10-9], [3-0 - 4-0], [7-0 - 7-0], [9-0 - 10-0]}
+		{TENSIX_DM:79 TENSIX_DM:78 } on cores {[2-0 - 2-0], [5-0 - 6-0], [8-0 - 8-0]}
+	data_collector_t::DISPATCH_DATA_CB_CONFIG stats:
+		max_transaction_size = 560
+		min_transaction_size = 560
+		num_writes           = 1
+		total_write_size     = 560
+		transaction_counts   = [560:1 ]
+	data_collector_t::DISPATCH_DATA_SEMAPHORE stats:
+		max_transaction_size = 4
+		min_transaction_size = 4
+		num_writes           = 22
+		total_write_size     = 88
+		transaction_counts   = [4:22 ]
+	data_collector_t::DISPATCH_DATA_RTARGS stats:
+		max_transaction_size = 480
+		min_transaction_size = 132
+		num_writes           = 23
+		total_write_size     = 9204
+		transaction_counts   = [132:1 148:2 156:1 448:15 472:2 476:1 480:1 ]
+	data_collector_t::DISPATCH_DATA_BINARY stats:
+	  TENSIX_DM_0 binary data:
+		max_transaction_size = 9048
+		min_transaction_size = 4312
+		num_writes           = 8
+		total_write_size     = 48704
+		transaction_counts   = [4312:5 9048:3 ]
+	  TENSIX_DM_1 binary data:
+		max_transaction_size = 5844
+		min_transaction_size = 1784
+		num_writes           = 8
+		total_write_size     = 26452
+		transaction_counts   = [1784:5 5844:3 ]
+	  TENSIX_COMPUTE_0 binary data:
+		max_transaction_size = 5072
+		min_transaction_size = 5072
+		num_writes           = 5
+		total_write_size     = 25360
+		transaction_counts   = [5072:5 ]
+	  TENSIX_COMPUTE_1 binary data:
+		max_transaction_size = 6096
+		min_transaction_size = 6096
+		num_writes           = 5
+		total_write_size     = 30480
+		transaction_counts   = [6096:5 ]
+	  TENSIX_COMPUTE_2 binary data:
+		max_transaction_size = 4372
+		min_transaction_size = 4372
+		num_writes           = 5
+		total_write_size     = 21860
+		transaction_counts   = [4372:5 ]
+	  Overall binaries data:
+		max_transaction_size = 9048
+		min_transaction_size = 1784
+		num_writes           = 31
+		total_write_size     = 152856
+		transaction_counts   = [1784:5 4312:5 4372:5 5072:5 5844:3 6096:5 9048:3 ]
+Cross-Program Data:
+	data_collector_t::DISPATCH_DATA_CB_CONFIG stats:
+		max_transaction_size = 560
+		min_transaction_size = 560
+		num_writes           = 4
+		total_write_size     = 2240
+		transaction_counts   = [560:4 ]
+	data_collector_t::DISPATCH_DATA_SEMAPHORE stats:
+		max_transaction_size = 4
+		min_transaction_size = 4
+		num_writes           = 88
+		total_write_size     = 352
+		transaction_counts   = [4:88 ]
+	data_collector_t::DISPATCH_DATA_RTARGS stats:
+		max_transaction_size = 480
+		min_transaction_size = 4
+		num_writes           = 125
+		total_write_size     = 33352
+		transaction_counts   = [4:2 8:20 20:20 132:4 148:8 156:4 448:51 472:8 476:4 480:4 ]
+	data_collector_t::DISPATCH_DATA_BINARY stats:
+	  TENSIX_DM_0 binary data:
+		max_transaction_size = 9048
+		min_transaction_size = 920
+		num_writes           = 27
+		total_write_size     = 155656
+		transaction_counts   = [920:1 4312:17 9048:9 ]
+	  TENSIX_DM_1 binary data:
+		max_transaction_size = 5844
+		min_transaction_size = 856
+		num_writes           = 27
+		total_write_size     = 83780
+		transaction_counts   = [856:1 1784:17 5844:9 ]
+	  TENSIX_COMPUTE_0 binary data:
+		max_transaction_size = 5072
+		min_transaction_size = 1140
+		num_writes           = 18
+		total_write_size     = 87364
+		transaction_counts   = [1140:1 5072:17 ]
+	  TENSIX_COMPUTE_1 binary data:
+		max_transaction_size = 6096
+		min_transaction_size = 788
+		num_writes           = 18
+		total_write_size     = 104420
+		transaction_counts   = [788:1 6096:17 ]
+	  TENSIX_COMPUTE_2 binary data:
+		max_transaction_size = 4372
+		min_transaction_size = 2028
+		num_writes           = 18
+		total_write_size     = 76352
+		transaction_counts   = [2028:1 4372:17 ]
+	  Overall binaries data:
+		max_transaction_size = 9048
+		min_transaction_size = 788
+		num_writes           = 108
+		total_write_size     = 507572
+		transaction_counts   = [788:1 856:1 920:1 1140:1 1784:17 2028:1 4312:17 4372:17 5072:17 5844:9 6096:17 9048:9 ]
