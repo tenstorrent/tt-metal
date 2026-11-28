@@ -57,11 +57,40 @@ namespace tt::tt_metal {
 
 namespace fs = std::filesystem;
 
+namespace {
+// Sets an environment variable while it lives and puts back what was there, also when an assertion returns early.
+class ScopedEnv {
+public:
+    ScopedEnv(const char* name, const std::string& value) : name_(name) {
+        if (const char* was = std::getenv(name)) {
+            saved_ = was;
+        }
+        ::setenv(name, value.c_str(), 1);
+    }
+    ~ScopedEnv() { saved_ ? ::setenv(name_, saved_->c_str(), 1) : ::unsetenv(name_); }
+    ScopedEnv(const ScopedEnv&) = delete;
+    ScopedEnv& operator=(const ScopedEnv&) = delete;
+
+private:
+    const char* name_;
+    std::optional<std::string> saved_;
+};
+
+constexpr const char* kJitServerEnable = "TT_METAL_JIT_SERVER_ENABLE";
+constexpr const char* kJitServerEndpoints = "TT_METAL_JIT_SERVER_ENDPOINTS";
+constexpr const char* kJitPreprocess = "TT_METAL_JIT_PREPROCESS";
+
+}  // namespace
+
 // One mock Blackhole device of the test's own, on a Metal environment of its own, so that a test can close the device
 // and destroy the environment while builds are listed.
 class QueuedKernelBuilds : public ::testing::Test {
 protected:
     void SetUp() override {
+        // Every test builds locally, whatever the environment says: with a compile server on, compile() would build
+        // on the server while the test runs the local stage. The tests of the remote stage (below) turn it on again.
+        server_configured_ = jit_server::JitCompileRpcClient::enabled();
+        local_builds_.emplace(kJitServerEnable, "0");
         // What an earlier test of the process listed or built is not this test's.
         detail::finish_queued_kernel_builds(/*drop_listed=*/true);
         jit_build_cache_clear();
@@ -78,6 +107,7 @@ protected:
             std::error_code ec;
             fs::remove_all(dir, ec);
         }
+        local_builds_.reset();
     }
 
     void open_device() {
@@ -166,6 +196,8 @@ protected:
     std::shared_ptr<distributed::MeshDevice> mesh_device_;
     std::vector<fs::path> scratch_;
     int marker_count_ = 0;
+    bool server_configured_ = false;
+    std::optional<ScopedEnv> local_builds_;
 };
 
 namespace {
@@ -201,26 +233,6 @@ bool is_child(const std::string& mode) {
     const char* value = std::getenv(kChildMode);
     return value != nullptr && mode == value;
 }
-
-// Sets an environment variable while it lives and puts back what was there, also when an assertion returns early.
-class ScopedEnv {
-public:
-    ScopedEnv(const char* name, const std::string& value) : name_(name) {
-        if (const char* was = std::getenv(name)) {
-            saved_ = was;
-        }
-        ::setenv(name, value.c_str(), 1);
-    }
-    ~ScopedEnv() { saved_ ? ::setenv(name_, saved_->c_str(), 1) : ::unsetenv(name_); }
-    ScopedEnv(const ScopedEnv&) = delete;
-    ScopedEnv& operator=(const ScopedEnv&) = delete;
-
-private:
-    const char* name_;
-    std::optional<std::string> saved_;
-};
-
-constexpr const char* kJitServerEndpoints = "TT_METAL_JIT_SERVER_ENDPOINTS";
 
 }  // namespace
 
@@ -805,12 +817,13 @@ TEST_F(QueuedKernelBuilds, CPU_MoreJobsThanWorkersAreAllBuiltAndTheExecutorStays
 
 // ---- the remote compile server ----
 
-// Runs only with a compile server: TT_METAL_JIT_SERVER_ENABLE=1 and TT_METAL_JIT_SERVER_ENDPOINT(S) set. One endpoint:
-// the first one listed.
+// Runs only with a compile server: TT_METAL_JIT_SERVER_ENABLE=1 and TT_METAL_JIT_SERVER_ENDPOINT(S) set, which the
+// fixture turns off and these tests turn on again. One endpoint: the first one listed.
 TEST_F(QueuedKernelBuilds, CPU_RemoteStageBuildsOnTheServerAfterTheDeviceIsGone) {
-    if (!jit_server::JitCompileRpcClient::enabled()) {
+    if (!server_configured_) {
         GTEST_SKIP() << "no remote compile server (TT_METAL_JIT_SERVER_ENABLE)";
     }
+    const ScopedEnv remote_builds(kJitServerEnable, "1");
     const std::vector<std::string> endpoints = jit_server::JitCompileRpcClient::endpoints_from_env();
     ASSERT_FALSE(endpoints.empty());
     const ScopedEnv one_endpoint(kJitServerEndpoints, endpoints.front());
@@ -875,9 +888,10 @@ TEST_F(QueuedKernelBuilds, CPU_RemoteStageBuildsOnTheServerAfterTheDeviceIsGone)
 // gives two sessions). A kernel goes to endpoint kernel_hash % 2: the failing kernel is on the first, a good kernel
 // on each. The kernel on the second endpoint is built, and compile() of each good kernel does not throw.
 TEST_F(QueuedKernelBuilds, CPU_RemoteStageWithTwoEndpointsFailsTheFailingKernelAlone) {
-    if (!jit_server::JitCompileRpcClient::enabled()) {
+    if (!server_configured_) {
         GTEST_SKIP() << "no remote compile server (TT_METAL_JIT_SERVER_ENABLE)";
     }
+    const ScopedEnv remote_builds(kJitServerEnable, "1");
     const std::vector<std::string> endpoints = jit_server::JitCompileRpcClient::endpoints_from_env();
     ASSERT_FALSE(endpoints.empty());
     const ScopedEnv two_endpoints(
@@ -918,6 +932,39 @@ TEST_F(QueuedKernelBuilds, CPU_RemoteStageWithTwoEndpointsFailsTheFailingKernelA
         EXPECT_NO_THROW(good.impl().compile(device()));
         remove_kernels(kernel_names(good));
     }
+}
+
+// What the remote stage built, a second process compiles without asking the server, when the reuse cache is on
+// (TT_METAL_JIT_PREPROCESS): the server writes the ELFs only, so without it every process asks the server again, as
+// main's compile() through a server does. The stage runs in a child too, since the switch is read once per process.
+TEST_F(QueuedKernelBuilds, CPU_RemoteStageASecondProcessFindsWhatItBuiltWithTheReuseCache) {
+    if (!server_configured_) {
+        GTEST_SKIP() << "no remote compile server (TT_METAL_JIT_SERVER_ENABLE)";
+    }
+    const ScopedEnv remote_builds(kJitServerEnable, "1");
+    const char* child_marker = std::getenv(kChildMarker);
+    const std::string unique = child_marker != nullptr ? child_marker : marker("remote_second_process");
+    if (is_child("remote_stage")) {
+        inline_dm_program(trivial_source(unique)).impl().queue_builds(device());
+        const auto stage = detail::finish_queued_kernel_builds(/*drop_listed=*/false);
+        EXPECT_EQ(stage.built, 1u) << (stage.failures.empty() ? "" : stage.failures.front());
+        return;
+    }
+    if (is_child("remote_second_process")) {
+        // No server listens on the endpoint: the compile reads the stage's files, or throws.
+        Program program = inline_dm_program(trivial_source(unique));
+        EXPECT_NO_THROW(program.impl().compile(device()));
+        return;
+    }
+    const std::vector<std::string> endpoints = jit_server::JitCompileRpcClient::endpoints_from_env();
+    ASSERT_FALSE(endpoints.empty());
+    const ScopedEnv one_endpoint(kJitServerEndpoints, endpoints.front());
+    const ScopedEnv reuse_cache(kJitPreprocess, "1");
+    const std::string test = "CPU_RemoteStageASecondProcessFindsWhatItBuiltWithTheReuseCache";
+    ASSERT_EQ(run_child(test, "remote_stage", unique, ""), 0);
+    const ScopedEnv no_server(kJitServerEndpoints, "localhost:1");
+    EXPECT_EQ(run_child(test, "remote_second_process", unique, ""), 0)
+        << "a second process asked the server for the kernel the remote stage built";
 }
 
 // ---- a list that is never built ----
