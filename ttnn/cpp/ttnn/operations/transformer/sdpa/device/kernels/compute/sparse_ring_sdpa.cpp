@@ -24,6 +24,7 @@
 // once per ring iteration). The core's chunks are split evenly into num_q_passes passes; each pass runs the ring
 // order from the start.
 void kernel_main() {
+T767_INIT(); T767_ID(2);
     // Positional compile-time args (shared layout with the reader and writer; unused slots are not read).
     constexpr uint32_t NH = get_compile_time_arg_val(0);
     constexpr uint32_t DHt = get_compile_time_arg_val(1);

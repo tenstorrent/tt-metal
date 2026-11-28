@@ -29,6 +29,7 @@ constexpr uint32_t MIN_BLOCKED_PACK_TILES = 8;
 ALWI bool should_use_blocked_pack_width(uint32_t pack_width) { return pack_width >= MIN_BLOCKED_PACK_TILES; }
 
 #include "cpp/ttnn/operations/transformer/sdpa/device/kernels/compute/sdpa_streaming_common.hpp"
+#include "cpp/ttnn/operations/transformer/sdpa/device/kernels/t767_prof.hpp"
 
 // ============ Resident Q: in-place slot state, lazy running max, fused per-piece steps ============
 
@@ -269,7 +270,9 @@ static __attribute__((noinline, noclone)) void res_s5_flush(
             pv_pack_fmt = true;
         }
         if (!st.v_waited) {
+T767_T0(vw);
             CircularBuffer(cb_v_in).wait_front(st.v_wait_tiles);
+T767_ADD(27, vw);
             st.v_waited = true;
         }
         if (g == 0 || st.cbatch[g] != st.cbatch[g - 1]) {
@@ -492,9 +495,11 @@ static __attribute__((noinline, noclone)) void sdpa_resident_piece_step_compact(
 
     // ---- S1: Q@K^T into the compact scratch. Units: (member, run, column batch of cw <= qk_cw_cap). ----
     ASSERT(n_entries >= 1 && n_entries <= kStepPieces && (!apply_col_bias || n_entries == 1));
+T767_T0(kq);
     CircularBuffer(cb_qkt_im).reserve_back(qk_cap);
     CircularBuffer(cb_kt_in).wait_front(kt_entry_tiles * n_entries);
     CircularBuffer(cb_q_in).wait_front(q_wait_tiles);
+T767_ADD(20, kq); T767_T0(s1);
     sdpa_maybe_pack_reconfig_data_format<cb_out, cb_qkt_im>();
     sdpa_maybe_reconfig_data_format<cb_qkt_im, cb_kt_in, cb_qkt_im, cb_q_in>();
     ResidentStepState<kDst, kMaxMembers> st{};
@@ -608,6 +613,7 @@ static __attribute__((noinline, noclone)) void sdpa_resident_piece_step_compact(
     }
     bool rescale = false;
     CircularBuffer(cb_qkt_im).wait_front(qk_cap);
+T767_ADD(21, s1); T767_T0(s2);
     {
         // ---- S2: row max over each member's W_g columns, eltwise-max with the slot's stored max, into the scratch.
         CircularBuffer(cb_max_scratch).reserve_back(stats_cap);
@@ -666,6 +672,7 @@ static __attribute__((noinline, noclone)) void sdpa_resident_piece_step_compact(
         CircularBuffer(cb_exp_max_diff).reserve_back(stats_cap);
         cb_push_back_hold_wr_ptr(cb_exp_max_diff, stats_cap);
         CircularBuffer(cb_exp_max_diff).wait_front(stats_cap);
+T767_ADD(22, s2); T767_T0(s2b);
 
         // ---- S2b: the rescale test. d = new max - stored max of every initialized member (>= 0, column 0),
         //      column-max-reduced into one tile whose [0][0] is the largest growth. The unpack thread's RISC reads
@@ -726,6 +733,7 @@ static __attribute__((noinline, noclone)) void sdpa_resident_piece_step_compact(
             // threshold rescales. (One signed compare: the riscv-tt GCC 15 crashes on the equivalent range check.)
             rescale = static_cast<int16_t>(growth & 0xFFFFu) > static_cast<int16_t>(kLazyThrBits);
         }
+T767_ADD(23, s2b); T767_T0(s3);
 
         // ---- S3: rescale: alpha = exp((old max - new max) * scale) into cb_exp_max_diff and the new max into every
         //      member's slot; otherwise only the first-step (uninitialized) members get their max copied. ----
@@ -825,7 +833,9 @@ static __attribute__((noinline, noclone)) void sdpa_resident_piece_step_compact(
             sdpa_maybe_reconfig_data_format<cb_prev_out, cb_qkt_im, cb_exp_max_diff, cb_qkt_im>();
             sdpa_maybe_pack_reconfig_data_format<cb_prev_out, cb_qkt_im>();
         }
+T767_SYNC(); T767_ADD(24, s3);
     }  // S2-S4
+T767_T0(s5);
 
     // ---- S5 + S6, interleaved per member. S5: in-place exp of each member's scores (broadcast subtract on MATH, exp
     //      and packs on PACK). S6: P@V per member (res_pv_member), issued one S5 batch after the batch holding the
@@ -892,6 +902,7 @@ static __attribute__((noinline, noclone)) void sdpa_resident_piece_step_compact(
     // ---- S6b: the row sums P@I in batches of stat_slots_per_acq members (matmul row stride W_g, re-issued when it
     //      changes), L1-accumulated onto the Float32 sum slots: one partial sum per column, collapsed at
     //      normalization. Every S5 token has been taken by now, so all exp'd scores are in L1. ----
+T767_SYNC(); T767_ADD(25, s5); T767_T0(s6b);
     sdpa_maybe_reconfig_data_format<cb_v_in, cb_sum_identity, cb_qkt_im, cb_qkt_im>();
     sdpa_maybe_pack_reconfig_data_format<cb_qkt_im, cb_sum_in>();
     configure_single_tile_pack(cb_sum_in);
@@ -941,6 +952,7 @@ static __attribute__((noinline, noclone)) void sdpa_resident_piece_step_compact(
     PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
     UNPACK((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
     UNPACK((t6_semaphore_get<>(semaphore::PACK_DONE)));
+T767_SYNC(); T767_ADD(26, s6b);
 }
 
 /**
@@ -1120,6 +1132,7 @@ void sdpa_ring_resident(
     // and its page popped at once.
     constexpr uint32_t kRec = kBW + 3;
     constexpr bool kPlanInL1 = plan_rec_base != 0;
+T767_T0(pw);
     [[maybe_unused]] uint32_t plan_copy[kPlanInL1 ? 1 : resident_slots * kRec];
     [[maybe_unused]] const volatile uint32_t* plan_l1 = nullptr;
     if constexpr (kPlanInL1) {
@@ -1139,6 +1152,7 @@ void sdpa_ring_resident(
             CircularBuffer(cb_sparse_plan).pop_front(1);
         }
     }
+T767_ADD(16, pw); T767_MARK(0);
     const auto plan_word = [&](uint32_t i, uint32_t w) -> uint32_t {
         if constexpr (kPlanInL1) {
             return plan_l1[i * kRec + w];
@@ -1224,6 +1238,7 @@ void sdpa_ring_resident(
                               const uint8_t* run_ws,
                               const uint8_t* n_runs,
                               const bool apply_col_bias) {
+T767_T0(step);
         sdpa_resident_piece_step_compact<
             Sq_chunk_t,
             Sk_chunk_t,
@@ -1259,6 +1274,7 @@ void sdpa_ring_resident(
             step_entries,
             step_bias_cols,
             step_n_bias);
+T767_ADD(19, step);
         for (uint32_t g = 0; g < n_slots; ++g) {
             initialized |= 1u << slots[g];
         }
@@ -1281,10 +1297,12 @@ void sdpa_ring_resident(
     // CBs' read position in entries, carried across ring iterations and passes: a pair must not wrap the CB end,
     // since the step addresses its second entry right after the first.
     const auto pop_kv = [&]() {
+T767_T0(pk);
         CircularBuffer(cb_kt_in).wait_front(kt_entry_tiles);
         sdpa_cb_pop_front_out_of_line(cb_kt_in, kt_entry_tiles);
         CircularBuffer(cb_v_in).wait_front(v_entry_tiles);
         sdpa_cb_pop_front_out_of_line(cb_v_in, v_entry_tiles);
+T767_ADD(17, pk);
         kv_pos = kv_pos + 1 == kv_cb_pages ? 0 : kv_pos + 1;
     };
 
@@ -1308,6 +1326,7 @@ void sdpa_ring_resident(
     // the step's columns (piece p's tile t is column p * Sk_chunk_t + t; adjacent kept blocks of one piece merged
     // into one run, never across pieces), stepped up to the scratch capacity; then the entries popped.
     const auto step_pieces = [&](uint32_t head_mask, const uint8_t* ks, uint32_t np) {
+T767_T0(sp);
         // The tiles holding each block's real tokens (block p * kBlocksPerPiece + j of the step), and the step column
         // of every block's last tile when its real tokens end inside it (one key-bias tile each, in the reader's push
         // order).
@@ -1373,6 +1392,7 @@ void sdpa_ring_resident(
                 CircularBuffer(cb_key_bias).wait_front(n_bias);
             }
         }
+T767_ADD(32, sp);
         if (n_group > 0) {
             step_entries = np;
             step_bias_cols = bias_cols;
@@ -1390,6 +1410,7 @@ void sdpa_ring_resident(
         for (uint32_t p = 0; p < np; ++p) {
             pop_kv();
         }
+T767_ADD(18, sp);
     };
     const auto piece_live = [&](uint32_t k) -> bool {
         return kv_chunk_starts_before_logical_end<false, false, local_padded_Nt, chunk_size_t, kv_region_Nt>(
@@ -1397,6 +1418,7 @@ void sdpa_ring_resident(
     };
 
     // Local pieces of shard ring_id. Heads are interleaved per k in head order, exactly as the reader streams them.
+T767_T0(loop);
     bool one_head = true;
     for (uint32_t i = 1; i < n_res; ++i) {
         one_head = one_head && res_head(i) == res_head(0);
@@ -1450,10 +1472,12 @@ void sdpa_ring_resident(
             }
         }
     }
+T767_ADD(31, loop);
 
     // Pooled chunks (pooled route only, on the pass's first active ring iteration): full-width steps over the head's
     // resident chunks in groups of the scratch capacity, each member with its own bias row (the reader pushes them in
     // Q-chunk order after the pooled K/V entry; the step consumes them one at a time).
+T767_T0(pool);
     if constexpr (pooled_route) {
         if (do_pooled) {
             uint32_t heads_done = 0;
@@ -1491,8 +1515,10 @@ void sdpa_ring_resident(
             }
         }
     }
+T767_ADD(29, pool);
     initialized_slots = initialized;
 
+T767_T0(nm);
     if (is_last_ring_iter) {
         // Normalize every resident chunk, in slot order, into cb_out for the writer: the sum and out slots are
         // consumed from the front. Then release the unused slots, the max slots and Q, so every slot CB is empty with
@@ -1525,8 +1551,10 @@ void sdpa_ring_resident(
             sdpa_cb_pop_front_out_of_line(cb_q_in, n_res * q_chunk_tiles);
         }
     }
+T767_SYNC(); T767_ADD(28, nm);
     if constexpr (kPlanInL1) {
         // The plan records were read in place for the whole iteration.
         CircularBuffer(cb_sparse_plan).pop_front(1);
     }
+T767_MARK(1);
 }

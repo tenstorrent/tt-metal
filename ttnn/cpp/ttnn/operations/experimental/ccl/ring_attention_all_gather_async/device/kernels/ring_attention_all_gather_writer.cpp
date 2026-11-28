@@ -6,6 +6,7 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/circular_buffer.h"
 #include "api/core_local_mem.h"
+#include "cpp/ttnn/operations/transformer/sdpa/device/kernels/t767_prof.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_manager.hpp"
 #include "tt_metal/fabric/hw/inc/linear/api.h"
 #include "tt_metal/fabric/hw/inc/noc_addr.h"
@@ -148,6 +149,7 @@ FORCE_INLINE void discard_bank_owned_slices(
 }
 
 void kernel_main() {
+T767_INIT(); T767_ID(4 + 16 * direction); T767_T0(loc);
     my_transport_rank = get_common_arg_val<uint32_t>(0);
     num_targets_forward_direction = get_common_arg_val<uint32_t>(1);
     num_targets_backward_direction = get_common_arg_val<uint32_t>(2);
@@ -463,6 +465,7 @@ void kernel_main() {
     }
 
     noc_obj.async_write_barrier();
+T767_ADD(17, loc); T767_MARK(0);
     // increment locally
     if constexpr (fuse_op && direction == 1) {
         /**
@@ -500,6 +503,7 @@ void kernel_main() {
     }
 
     while (slice_writes < writes_expected) {
+T767_T0(fw);
         // Direction == backward
         // Did I get something from my left to send to my right?
         // In the linear case, I expect num_targets_backward_direction slices from the left, and check if I have a
@@ -655,14 +659,17 @@ void kernel_main() {
 
         signal_output_ready();
 
+T767_ADD(18, fw); T767_MARK(1);
         slice_writes++;
     }
 
+T767_T0(fin);
     balance.finish(fabric_direction_connection);
 
     // Drain in-flight writes BEFORE closing the EDM connections.
     noc_obj.async_atomic_barrier();
     noc_obj.async_write_barrier();
 
+T767_ADD(19, fin);
     fabric_connection.close();
 }

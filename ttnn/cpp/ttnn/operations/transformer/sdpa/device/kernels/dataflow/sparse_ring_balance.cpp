@@ -10,6 +10,7 @@
 #include "api/dataflow/endpoints.h"
 #include "api/core_local_mem.h"
 #include "ttnn/operations/transformer/sdpa/device/kernels/sparse_ring_balance_plan.hpp"
+#include "ttnn/operations/transformer/sdpa/device/kernels/t767_prof.hpp"
 
 // sparse_ring_sdpa load balancing, one core per device, every call:
 //   1. wait for every SDPA core's unit costs in this device's table page (DRAM);
@@ -19,6 +20,7 @@
 //   4. signal the SDPA cores once the imports arrive, have the writers send outputs home, and wait for this device's.
 // Fabric counters are consumed by an atomic decrement, never reset, so an early increment of the next call is kept.
 void kernel_main() {
+T767_INIT(); T767_ID(9);
     constexpr uint32_t units = get_named_compile_time_arg_val("balance_units");
     constexpr uint32_t cores = get_named_compile_time_arg_val("balance_cores");
     constexpr uint32_t q_blocks = get_named_compile_time_arg_val("balance_q_blocks");

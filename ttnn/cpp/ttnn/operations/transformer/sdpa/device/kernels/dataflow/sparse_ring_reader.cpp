@@ -22,6 +22,7 @@
 
 #include "ttnn/operations/transformer/sdpa/device/kernels/ring_joint_chain_layout.hpp"
 #include "ttnn/operations/transformer/sdpa/device/kernels/sparse_ring_balance_plan.hpp"
+#include "ttnn/operations/transformer/sdpa/device/kernels/t767_prof.hpp"
 
 namespace ring_joint = ttnn::operations::transformer::sdpa::ring_joint;
 
@@ -127,6 +128,7 @@ SPARSE_RING_HOT uint32_t row_cost(
 // union), streams the pieces (own DRAM read, chain, or the head group's multicast), and on the first active iteration
 // the pooled K/V entries with their generated column bias.
 void kernel_main() {
+T767_INIT(); T767_ID(1);
     constexpr uint32_t B = get_compile_time_arg_val(0);
     constexpr uint32_t NH = get_compile_time_arg_val(1);
     constexpr uint32_t NHK = get_compile_time_arg_val(2);
@@ -457,6 +459,7 @@ void kernel_main() {
     // Load balancing: publish this core's static unit costs, then wait for its unit table (units become positions).
     [[maybe_unused]] volatile tt_l1_ptr uint32_t* unit_table = nullptr;
     [[maybe_unused]] bool imports_ready = false;
+T767_T0(bal);
     if constexpr (balance) {
         constexpr uint32_t cost_words = get_named_compile_time_arg_val("balance_cost_words");
         // The plan pages are free before the first iteration: a mask row, then the costs (64-byte aligned).
@@ -501,6 +504,7 @@ void kernel_main() {
         global_q_end = unit_table[0];
         cb_table.push_back(1);
     }
+T767_ADD(29, bal);
     const uint32_t q_per_core = global_q_end - global_q_start;
     const auto unit_at = [&](uint32_t k) -> uint32_t {
         if constexpr (balance) {
@@ -523,6 +527,7 @@ void kernel_main() {
         pooled_pending = true;
         for (uint32_t ring_iter = 0; ring_iter < ring_size; ++ring_iter) {
             const bool ring_iter_is_active = ((active_ring_iter_mask >> ring_iter) & 1u) != 0;
+T767_T0(sync);
             const uint32_t ring_id = [&]() -> uint32_t {
                 if (q_pass > 0) {
                     // Every shard arrived (and was read) in the first pass: replay the ring order without waits.
@@ -535,9 +540,11 @@ void kernel_main() {
                 return ttnn::ring_attention_all_gather::tensor_rank_from_transport_rank<full_mesh_rank_mapping>(
                     fused_op_receiver.get_next_ring_id_and_sync(), mesh_rows, mesh_cols, snake_orientation);
             }();
+T767_ADD(16, sync); T767_MARK(0);
             // Host precomputes which ring iterations have useful SDPA work; sync/ring-id sequencing
             // still advances above so reader stays aligned with compute, writer, and all-gather.
             if (!ring_iter_is_active) {
+T767_MARK(1);
                 continue;
             }
 
@@ -570,6 +577,7 @@ void kernel_main() {
             }
             const auto imported = [&](uint32_t i) { return ((res_imported >> i) & 1u) != 0; };
             // 1. Q, once per pass. The reserve waits until compute has popped the previous pass's Q.
+T767_T0(q);
             if (!q_pushed) {
                 for (uint32_t i = 0; i < n_res; ++i) {
                     const Slice q_slice(
@@ -603,10 +611,13 @@ void kernel_main() {
                 }
                 q_pushed = true;
             }
+T767_ADD(17, q);
             // 2. Kept bits and plans. The plan page's scratch (past its header) holds one mask read at a time: a
             //    chunk's shard slice here, its whole row (n_blocks_pad words) for the pooled bias.
             CircularBuffer cb_plan(cb_sparse_plan);
+T767_T0(pr);
             cb_plan.reserve_back(1);
+T767_ADD(18, pr);
             uint32_t scratch = cb_plan.get_write_ptr() + plan_header_bytes;
             const auto read_chunk_row = [&](uint32_t i) {
                 noc.async_read(
@@ -653,8 +664,11 @@ void kernel_main() {
                 return CoreLocalMem<volatile uint32_t>(
                     cb_plan.get_write_ptr() + (plan_rec_base + i * kPlanRec) * sizeof(uint32_t));
             };
+T767_T0(plan);
             for (uint32_t i = 0; i < n_res; ++i) {
+T767_T0(mask);
                 read_shard_slice(i);
+T767_ADD(19, mask);
                 uint32_t words[kBlockWords];
                 row_block_bits(words);
                 if constexpr (plan_rec_base != 0) {
@@ -716,6 +730,7 @@ void kernel_main() {
                     cb_plan.push_back(1);
                 }
             }
+T767_ADD(20, plan);
             // 3. The shard's pieces, once each; heads interleaved per k in head order.
             const bool source_is_local = ring_id == ring_index;
             const uint32_t source_start_tile = ring_id * kv_local_padded_Nt;
@@ -874,17 +889,21 @@ void kernel_main() {
                 CircularBuffer cb_k(cb_k_in);
                 CircularBuffer cb_v(cb_v_in);
                 if (g_role == 2) {
+T767_T0(cw);
                     if (g_ahead == 0) {
                         g_try_grant(true);
                     }
                     {
                         Semaphore<>(head_receiver_semaphore_id).wait_min(res_group_pieces + 1);
                     }
+T767_ADD(26, cw);
                     cb_k.push_back(k_chunk_tiles);
                     cb_v.push_back(v_chunk_tiles);
                     --g_ahead;
                     ++res_group_pieces;
+T767_T0(gr);
                     g_grant_ahead();
+T767_ADD(31, gr);
                     return;
                 }
                 // Producer.
@@ -893,10 +912,13 @@ void kernel_main() {
                 const uint32_t row0 = (source_is_local ? 0 : source_start_tile) + k * Sk_chunk_t;
                 const Slice k_slice(nb, nk, row0, row0 + Sk_chunk_t, 0, DHt);
                 const Slice v_slice(nb, nv, row0, row0 + Sk_chunk_t, v_col_offset_t, v_col_offset_t + vDHt);
+T767_T0(rs);
                 cb_k.reserve_back(k_chunk_tiles);
                 cb_v.reserve_back(v_chunk_tiles);
+T767_ADD(22, rs);
                 const uint32_t k_addr = cb_k.get_write_ptr();
                 const uint32_t v_addr = cb_v.get_write_ptr();
+T767_T0(df);
                 {
                     if (source_is_local) {
                         fetch_block(local_k_generator, k_slice, end_seq_tile, cb_k_in, k_addr, k_tile_bytes, true);
@@ -906,6 +928,7 @@ void kernel_main() {
                         fetch_block(gathered_v_generator, v_slice, end_seq_tile, cb_v_in, v_addr, v_tile_bytes, false);
                     }
                 }
+T767_ADD(23, df);
                 // Push first: the multicast only reads the pages, and they are not reserved again before this
                 // core's compute has popped them and the writes below are flushed.
                 cb_k.push_back(k_chunk_tiles);
@@ -914,7 +937,9 @@ void kernel_main() {
                 const uint32_t n_recv = get_arg_val<uint32_t>(g_base + 3);
                 const uint32_t n_rects = get_arg_val<uint32_t>(g_base + 4);
                 {
+T767_T0(cr);
                     Semaphore<>(head_sender_semaphore_id).wait_min(n_recv * res_group_pieces);
+T767_ADD(24, cr); T767_T0(mc);
                     Semaphore<> count_src(head_valid_semaphore_id);
                     count_src.set(res_group_pieces);
                     for (uint32_t r = 0; r < n_rects; ++r) {
@@ -947,8 +972,10 @@ void kernel_main() {
                             noc, Semaphore<>(head_receiver_semaphore_id), x0, y0, x1, y1, n_dests, /*linked=*/false);
                     }
                     noc.async_writes_flushed();
+T767_ADD(25, mc);
                 }
             };
+T767_T0(stream);
             {
                 // Two passes over the same (piece, head group) order: a count first, so each streamed piece knows
                 // whether another follows in this iteration (the lookahead arms the next page), then the stream.
@@ -987,12 +1014,18 @@ void kernel_main() {
                                         if (g_role != 0) {
                                             stream_piece_group(res_nb[i0], res_nq[i0], k);
                                         } else {
+T767_T0(ch);
                                             stream_piece(res_nb[i0], res_nq[i0], k, j < n_pieces);
+T767_ADD(27, ch);
                                         }
                                     } else {
+T767_T0(ch);
                                         stream_piece(res_nb[i0], res_nq[i0], k, j < n_pieces);
+T767_ADD(27, ch);
                                     }
+T767_T0(kb);
                                     push_key_bias(k);
+T767_ADD(30, kb);
                                 }
                             }
                             i0 = i1;
@@ -1000,7 +1033,9 @@ void kernel_main() {
                     }
                 }
             }
+T767_ADD(21, stream);
             // 4. Pooled chunks, once per head, then one bias row per resident chunk of the head (pooled route only).
+T767_T0(pool);
             if constexpr (pooled_route) {
                 if (do_pooled) {
                     const auto pooled_k_generator = PaddedAddrGenerator(
@@ -1075,7 +1110,9 @@ void kernel_main() {
                     }
                 }
             }
+T767_ADD(28, pool);
 
+T767_MARK(1);
             pooled_pending = false;
         }
     }

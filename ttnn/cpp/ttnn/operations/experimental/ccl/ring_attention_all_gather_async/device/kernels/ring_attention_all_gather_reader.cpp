@@ -11,6 +11,7 @@
 #include "cpp/ttnn/operations/ccl/kernel_common/worker_sync_utils.hpp"
 #include "cpp/ttnn/operations/ccl/ccl_host_types.hpp"
 #include "cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/metadata_scalar_read.hpp"
+#include "cpp/ttnn/operations/transformer/sdpa/device/kernels/t767_prof.hpp"
 #include "ring_attention_all_gather_metadata.hpp"
 #include "ring_attention_rank_mapping.hpp"
 #include "ring_attention_prefetch_utils.hpp"
@@ -129,6 +130,7 @@ FORCE_INLINE void prefetch_bank_owned_slices(
 }
 
 void kernel_main() {
+T767_INIT(); T767_ID(3 + 16 * direction); T767_T0(loc);
     my_transport_rank = get_common_arg_val<uint32_t>(0);
     num_targets_forward_direction = get_common_arg_val<uint32_t>(1);
     num_targets_backward_direction = get_common_arg_val<uint32_t>(2);
@@ -358,6 +360,7 @@ void kernel_main() {
         writes_expected++;
     }
 
+T767_ADD(17, loc);
     while (slices_received < slices_expected) {
         // Do i expect more from the backward direction?
         // In the linear case, I expect num_targets_backward_direction slices from the left
@@ -371,12 +374,14 @@ void kernel_main() {
         // Device 2.0: legacy primitive retained, out_ready_sem is the address of a GlobalSemaphore
         // Semaphore<> binds to per-program ids via get_semaphore<>(id), so it cannot wrap a
         // GlobalSemaphore.
+T767_T0(rx);
         const uint32_t next_slice = slices_received + 1;
         if constexpr (partial_readiness_enabled) {
             noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out_ready_sem), next_slice * 2 - 1);
         } else {
             noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out_ready_sem), next_slice);
         }
+T767_ADD(16, rx); T767_MARK(0); T767_T0(sg);
 
         int sender_transport_rank_signed;
         uint32_t sender_transport_rank;
@@ -398,12 +403,14 @@ void kernel_main() {
             // In partial mode this first signal exposes the completed prefix of the shard.
             op_signaler.synchronize_workers_and_signal_op(sender_transport_rank);
         }
+T767_ADD(18, sg); T767_T0(rx2);
         if constexpr (partial_readiness_enabled) {
             noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out_ready_sem), next_slice * 2);
             if constexpr (fuse_op) {
                 op_signaler.synchronize_workers_and_signal_op(sender_transport_rank);
             }
         }
+T767_ADD(19, rx2); T767_MARK(1); T767_T0(fw);
         slices_received = next_slice;
         // Direction == backward: Should I forward what I got from the left to my right?
         // In the linear case, if I have any targets to my right, always forward
@@ -525,6 +532,7 @@ void kernel_main() {
                 }
             }
         }
+T767_ADD(20, fw);
     }
 
     // Flush non-posted atomics from op_signaler before kernel exit (mirrors the writer's barrier).

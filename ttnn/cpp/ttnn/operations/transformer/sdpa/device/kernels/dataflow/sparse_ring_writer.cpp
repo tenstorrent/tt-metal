@@ -20,6 +20,7 @@
 #include "fused_op_receiver.hpp"
 #include "ring_utils.hpp"
 #include "ttnn/operations/transformer/sdpa/device/kernels/sparse_ring_balance_plan.hpp"
+#include "ttnn/operations/transformer/sdpa/device/kernels/t767_prof.hpp"
 #if defined(SPARSE_LOGICAL_N_TENSOR)
 #include "sparse_ring_length.hpp"
 #endif
@@ -35,6 +36,7 @@ inline Slice q_chunk_out_slice(uint32_t q_chunk, uint32_t nb, uint32_t nq, uint3
 // reduce scaler), follows the ring sequence to stay aligned with the reader and the all-gather, and on the
 // last active ring iteration of each pass writes that pass's normalized outputs, in Q-chunk order.
 void kernel_main() {
+T767_INIT(); T767_ID(5);
     constexpr uint32_t B = get_compile_time_arg_val(0);
     constexpr uint32_t NH = get_compile_time_arg_val(1);
     constexpr uint32_t vDHt = get_compile_time_arg_val(3);
