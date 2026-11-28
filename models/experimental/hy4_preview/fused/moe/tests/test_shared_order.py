@@ -145,6 +145,44 @@ def test_shared_order(device, slots):
         assert torch.equal(outs[ORDERS[0]], outs[order]), "the orders hold the same tiles: the partials must be equal"
 
 
+@pytest.mark.parametrize("slots", SLOTS, ids=lambda s: f"slots{s}")
+def test_early_equal(device, slots):
+    """What the early slots do to a chip's partial: the same union, x and weights through the program without them,
+    with the plain slot early and with 6 early slots (hits and dead guesses), the present order: how many elements
+    of the three partials differ and by how much (the same products summed in another slot order in the down cores'
+    Float32 DEST, rounded to BFloat16 once)."""
+    global EARLY
+    gate, up, down = random_share_weights(SHARE, COUNT + 1)
+    w = streams(device, gate, up, down)["paired"]
+    x = crafted(slots - 1)
+    outs, keep = {}, EARLY
+    try:
+        for form in ("", "early", "pre6"):
+            EARLY = form
+            op = build(device, "paired")
+            op.set_x(x)
+            op(*w)
+            if MOCK:
+                continue
+            out, status = op.read_output()
+            assert status[1:6] == [0, 0, 0, 0, 0], f"{form}: a core timed out: {[hex(v) for v in status[:6]]}"
+            outs[form or "off"] = out
+    finally:
+        EARLY = keep
+    if MOCK:
+        return
+    ref = outs["off"]
+    for form in ("early", "pre6"):
+        diff = (ref - outs[form]).abs()
+        n = int((diff != 0).sum())
+        step = torch.where(ref != 0, diff / ref.abs(), torch.zeros_like(diff))
+        logger.info(
+            f"HY4_G50S early slots, slots {slots} [{FID}]: {form} against off: {n} of {diff.numel()} elements differ "
+            f"({100 * n / diff.numel():.2f} %), max abs {diff.max().item():.3e} (rms of the partial {ref.pow(2).mean().sqrt().item():.3e}), "
+            f"largest relative step {step.max().item():.2e}, rms of the difference {diff.pow(2).mean().sqrt().item():.3e}"
+        )
+
+
 @pytest.mark.parametrize("device_params", [{"trace_region_size": TRACE_REGION}], indirect=True)
 def test_shared_order_latency(device):
     if MOCK:
