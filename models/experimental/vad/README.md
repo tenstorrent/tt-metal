@@ -69,13 +69,14 @@ TT_VAD_TIMING=1 TT_VAD_WARM_ITERS=2 pytest models/experimental/vad/tests/pcc/tes
 ```sh
 pytest --disable-warnings models/experimental/vad/tests/pcc/
 ```
-- Every test compares against the PyTorch reference in `reference/` with a PCC floor of 0.99, the
-  coders' outputs with 0.999. Both run on the same seeded dummy weights (`common.py`), not trained ones.
+- Every test compares against the PyTorch reference in `reference/` with a PCC floor of 0.99; the
+  coders' outputs and the transformer's refined reference points with 0.999. Both run on the same seeded
+  dummy weights (`common.py`), not trained ones.
 - `test_tt_backbone.py`: camera images through the ResNet50 backbone and the FPN.
 - `test_tt_temporal_self_attention.py`: the temporal self-attention.
 - `test_tt_spatial_cross_attention.py`: the spatial cross-attention with its per-camera rebatch.
 - `test_tt_transformer.py`: the perception transformer: the BEV encoder and the detection and map
-  decoders.
+  decoders, with the reference points each decoder layer refines.
 - `test_tt_mha.py`: the multi-head attention with a key padding mask.
 - `test_tt_head.py`: the head end to end, at two map score thresholds for the motion decoder's map
   queries.
