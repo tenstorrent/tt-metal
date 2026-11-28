@@ -48,6 +48,23 @@ mprofg marks + t873's, swap on), `nprofg` (sprofg, swap off). `marks.diff` = the
 - **Wake probe:** `tt-project/t873/wait873.sh`: 0 once the exabox run ended, or once chain873 ended and it is past
   17:45 PST (then the blx04 answer goes out and the exabox table follows); 1 otherwise.
 
+## Result 1: unprofiled A/B on blx04 (job 897, 16:45-16:55 PST 11-27), judged in run 3246
+
+- Real Sol mask (sol:s5l24), 10 s shape, traced replays, 3 blocks x 20 replays an arm (block 6 ran only this case
+  before the job's own time limit; the other cases have 3 blocks on, 2 off):
+  swap on **11.612 ms** (control: +0.01% against #840's 11.61), swap off **12.262 ms**, off - on **+0.651 ms a call
+  = +31.2 ms a sparse step = +0.250 s a 10 s clip**. Ranges 11.569-11.681 against 12.226-12.327, no overlap.
+  Block medians on 11.606 11.612 11.617, off 12.297 12.246 12.272. Host load 107 -> 42 over the job, no trend.
+  Eager calls: 12.96 against 13.57 (+0.60).
+- Masks with little to balance (5 blocks, `ab/ab873.txt`): swap off is 0.02-0.15 ms a call faster
+  (sol:t100s5l24 8.229 -> 8.084; rand0.1 8.070 -> 8.049; rand0.4 14.397 -> 14.351; rand1.0 24.572 -> 24.466).
+- So the swap is a net win on the real mask and stays on. `fasth3-reconcile bucket` of #840's cost bucket (1.40 ms a
+  call = 67 ms a step) against this A/B (-31 ms a step) shows a 98 ms a step gap = 2.05 ms a call: the A/B also
+  removes what the swap buys (shorter slowest chip / last core). The exabox arms `nprofg` against `sprofg` measure
+  both sides; until then 2.05 ms is an estimate (it holds only if all of #840's 1.40 ms is the swap's cost).
+- No earlier swap on/off A/B is on record (`ttp task FastH3 list --all`).
+- Noted to the coordinator at 16:54 PST (judged) and by note873b (the raw row). Wake probe is now the exabox run only.
+
 ## What the answer needs (spec step 3)
 - per bucket what the swap costs (pre-pass, K/Q wait) and buys (last core - mean core, slowest chip - mean chip);
   net a call / x48 / x384; beside #840's table (compute 6.12, ring 0.011, mask pass 2.28, sync waits 2.90,
