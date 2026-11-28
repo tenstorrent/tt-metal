@@ -171,7 +171,37 @@ def moe_defaults(arena: bool) -> dict:
     out["router_scan"] = out["router_cut2"] and flag("HY4_MLP_ROUTER_SCAN", ROUTER_SCAN_DEFAULT)
     if flag("HY4_MLP_ROLE_BUFFERS", False):
         out["role_buffers"] = True
+    # HY4_MLP2_PLAIN_EARLY=1 (goal50/mlp2; off by default): fused/moe RoutedExperts(plain_early=True): on the shared
+    # expert's group the plain slot is the union's first slot, streamed from the launch and computed (gate|up) as
+    # soon as x is on the chip, before the router has released the expert cores.
+    if flag("HY4_MLP2_PLAIN_EARLY", False):
+        out["plain_early"] = True
+    # HY4_MLP2_PRE=<N> (goal50/mlp2; 0 = off, at most 6): RoutedExperts(pre_slots=N): on every chip the union's first
+    # N slots are fixed before the router runs (the plain slot where there is one, then guessed experts of the
+    # chip's group); their gate|up partial sums are computed between x's arrival and the release. The guesses of a
+    # layer: the most picked experts of each group in HY4_MLP2_PRE_TABLE (a torch file: [layers + 1, 256] pick counts
+    # by checkpoint layer number), else the group's first experts.
+    if int(os.environ.get("HY4_MLP2_PRE", "0")):
+        out["pre_slots"] = int(os.environ["HY4_MLP2_PRE"])
     return out
+
+
+_PRE_TABLES = {}
+
+
+def pre_guesses(layer, groups=4, table=None):
+    """[groups][E / groups]: the local expert ids of each group, most picked first, for checkpoint layer ``layer``
+    (HY4_MLP2_PRE_TABLE or ``table``: pick counts [layers + 1, 256]); None without a table or for a layer it lacks."""
+    path = table or os.environ.get("HY4_MLP2_PRE_TABLE")
+    if not path or not isinstance(layer, int):  # (a layer of another kind: the MTP layer's key)
+        return None
+    if path not in _PRE_TABLES:
+        _PRE_TABLES[path] = torch.load(path).float()
+    counts = _PRE_TABLES[path]
+    if not 0 <= int(layer) < counts.shape[0] or float(counts[int(layer)].sum()) == 0:
+        return None
+    per = E // groups
+    return [torch.argsort(-counts[int(layer), g * per : (g + 1) * per], stable=True).tolist() for g in range(groups)]
 
 
 SCALE_EARLY_DEFAULT = False
@@ -460,6 +490,18 @@ class MlpLayer:
                 default = 0
             delay = default if root_prefetch_delay_us is None else int(root_prefetch_delay_us * 1350)
             root_kwargs["router_prefetch_delay"] = delay
+            if kwargs.get("pre_slots") or kwargs.get("plain_early"):
+                # (the root's early expert reads keep off the launch as its router prefetch does, for the same reason)
+                root_kwargs["early_delay"] = delay
+        if kwargs.get("pre_slots") or kwargs.get("plain_early"):
+            # The root's early reads cross its X1' send (the 6-layer model, log g50m3_map6_pre6: "site done -> x at
+            # the root's hub" 10.3 -> 13.8 us on average with 6 early slots read from the launch). Two knobs:
+            # HY4_MLP2_ROOT_EARLY_US=<us>: the root's early expert reads wait that long after the launch;
+            # HY4_MLP2_ROOT_PRE=<n>: the root's number of early slots (0: none; the other chips keep theirs).
+            if "HY4_MLP2_ROOT_EARLY_US" in os.environ:
+                root_kwargs["early_delay"] = int(float(os.environ["HY4_MLP2_ROOT_EARLY_US"]) * 1350)
+            if "HY4_MLP2_ROOT_PRE" in os.environ and kwargs.get("pre_slots"):
+                root_kwargs["pre_slots"] = int(os.environ["HY4_MLP2_ROOT_PRE"])
         # 16 rows: the second site's cores leave the root's MoE placement (their working cores to idle ones)
         self.site2_cores = []
         if wide:
@@ -648,6 +690,8 @@ class MlpLayer:
             group, _ = self.group(coord)
             op.expert_base = group * op.expert_count
             op.n_plain = 1 if group == self.shared_group else 0
+            guesses = getattr(self, "pre", None)
+            op.pre_ids = None if guesses is None else guesses[group]  # (RoutedExperts(pre_slots=): the layer's guesses)
 
     def n_down(self, coord):
         return len((self.op_root if tuple(coord) == self.topo.root else self.op).all_d)
@@ -663,6 +707,7 @@ class MlpLayer:
         norms' weights too. With layer_args the object can be given one layer after another: ``layer_state()``
         returns what a later ``use(state)`` puts back before that layer's descriptors are built."""
         self.site_index = site_index
+        self.pre = pre_guesses(layer, self.groups[1]) if (self.groups and not self.dense) else None
         if self.rows != L.ROWS and table is None and gamma is not None:
             # 16 rows: both sites take the norm's weight from the DRAM table (no L1 tensor per norm on either's cores)
             table, gamma = self.site.site_table(sites, gammas=[gamma] * len(sites)), None
@@ -913,12 +958,14 @@ class MlpLayer:
             w_down=self.w_down,
             w_router=None if self.dense else op.w_router,
             bias_values=None if self.dense else list(op.bias_values),
+            pre=getattr(self, "pre", None),
         )
 
     def use(self, state):
         assert self.layer_args, "one MlpLayer for many layers needs layer_args"
         self.site_index, self.table, self.gamma = state["site_index"], state["table"], state["gamma"]
         self.w_gate_up, self.w_down = state["w_gate_up"], state["w_down"]
+        self.pre = state.get("pre")
         for one in (self.op, self.op_root):
             one.w_router, one.bias_values = state["w_router"], state["bias_values"]
         self._programs = {}

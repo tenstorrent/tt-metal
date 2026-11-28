@@ -84,6 +84,17 @@ def feed_audit(op, U, n_plain=None, released=True):
     n_plain = op.n_plain if n_plain is None else n_plain
     U = U if released else 0  # (a core that saw no release works on an empty union)
     first_plain = U - n_plain if U > n_plain else 0
+    # plain_early (a chip with plain slots): they are the FIRST slots, and a core's plain item is streamed and (gate |
+    # up) computed before the release; "released False" is then "x came, the release did not": the gate | up cores
+    # still take their plain item, and a down core's plain blocks stay in its ring (its reader never waits for room
+    # for them: a static assert of stream_reader.cpp)
+    early = bool(getattr(op, "plain_early", False)) and op.n_plain > 0
+    if early:
+        if n_plain != op.n_plain or (released and U < n_plain):
+            return []  # (not a union this chip's hub builds)
+        is_plain = lambda slot: slot < n_plain
+    else:
+        is_plain = lambda slot: slot >= first_plain
     item_blocks = op.share.piece_k // GATE_UP_KB
     g_block_tiles = GATE_UP_KB * 2
     rows = []
@@ -93,14 +104,18 @@ def feed_audit(op, U, n_plain=None, released=True):
     for j in list(range(G)) + [0xFFFF]:
         idle = j == 0xFFFF
         work = [] if (j >= total or idle) else list(range(j, total, G))
-        blocks = lambda v: terms * item_blocks if v // pb >= first_plain else item_blocks
+        blocks = lambda v: terms * item_blocks if is_plain(v // pb) else item_blocks
         reader = sum(blocks(v) * g_block_tiles for v in work)  # stream_reader.cpp
         n_items = (total - j + G - 1) // G if total > j else 0  # gate_up_writer.cpp -> the mailboxes
+        if early and not idle and j < n_plain * pb:  # the plain item, taken before the release whatever follows
+            n_items = max(n_items, 1)
+            reader = max(reader, blocks(j) * g_block_tiles)
         compute_w = sum(blocks(j + it * G) * GATE_UP_KB * 2 for it in range(n_items))  # gate_up_compute*.cpp
         kind = "idle" if idle else f"index {j}"
-        rows.append(("gate_up_compute", kind, "cb_x", K_TILES if n_items else 0, K_TILES if released else 0))
+        rows.append(("gate_up_compute", kind, "cb_x", K_TILES if n_items else 0, K_TILES if released or early else 0))
         rows.append(("gate_up_compute", kind, "cb_w", compute_w, reader))
-        rows.append(("gate_up_writer", kind, "cb_out", 2 * len(work), 2 * n_items))
+        # (plain_early without a release: the plain item's partial sums stay in the output buffer, nobody waits)
+        rows.append(("gate_up_writer", kind, "cb_out", 2 * len(work), 2 * (n_items if released or not early else len(work))))
 
     # finisher f: slots f, f + NF, ..
     for f in range(NF):
@@ -115,9 +130,11 @@ def feed_audit(op, U, n_plain=None, released=True):
     # down core (every working core the same), and an idle one
     for idle in (False, True):
         u = 0 if idle else U
-        n_terms = lambda i: terms if i >= first_plain else 1
+        n_terms = lambda i: terms if is_plain(i) else 1
         compute_w = sum(n_terms(i) * op.cols * P for i in range(u))  # down_compute*.cpp
         reader = 0 if idle else sum(n_terms(i) * op.cols * P for i in range(U))  # stream_reader.cpp (returns when idle)
+        if early and not released:
+            reader = compute_w  # (the plain blocks read before the release are left in the ring: see above)
         kind = "idle" if idle else "working"
         rows.append(
             ("down_compute", kind, "cb_act", u * P, u * P)

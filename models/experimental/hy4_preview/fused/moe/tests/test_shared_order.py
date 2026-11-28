@@ -44,6 +44,11 @@ DEFINES = {
     "shared_all": [("HY4_GATE_UP_SHARED", "1"), ("HY4_DOWN_SHARED", "1")],
 }
 SLOTS = [16, 33, 64]  # with the plain slot
+# HY4_SHARE_EARLY ("": as it was; "early": RoutedExperts(plain_early=True); "pre6": pre_slots=6 with guesses of which
+# local expert 63 is never picked, 62 only at 64 slots and 20 not at 16: hits and dead guesses on both orders)
+EARLY = os.environ.get("HY4_SHARE_EARLY", "")
+PRE_IDS = [0, 63, 5, 62, 20, 1]
+TAG = FID + (" " + EARLY if EARLY else "")
 
 
 def crafted(U, base=BASE, seed=3):
@@ -75,8 +80,12 @@ def build(device, order):
         mode="rect",
         down_per_bank=4,
         defines=defines,
+        **({"plain_early": True} if EARLY == "early" else {}),
+        **({"pre_slots": int(EARLY[3:])} if EARLY.startswith("pre") else {}),
         **({} if FID == "custom_mm" else {"fidelity": FID}),
     )
+    if EARLY.startswith("pre"):
+        op.pre_ids = list(PRE_IDS)
     op.set_router(torch.eye(E, L.HIDDEN), torch.zeros(E))
     return op
 
@@ -116,14 +125,14 @@ def test_shared_order(device, slots):
         op.set_x(x)
         op(*w[order])
         if MOCK:
-            logger.info(f"HY4_G50S order {order} slots {slots} [{FID}]: compiled (mock)")
+            logger.info(f"HY4_G50S order {order} slots {slots} [{TAG}]: compiled (mock)")
             continue
         out, status = op.read_output()
         assert status[1:6] == [0, 0, 0, 0, 0], f"{order}: a core timed out: {[hex(v) for v in status[:6]]}"
         _, ids, weights = op.read_router()
         union, want = golden(x, ids, weights, gate, up, down)
         assert len(union) == slots, (order, len(union))
-        check(f"order {order} slots {slots} [{FID}] vs golden with BFP4-rounded weights", want, out, ROUNDED_PCC)
+        check(f"order {order} slots {slots} [{TAG}] vs golden with BFP4-rounded weights", want, out, ROUNDED_PCC)
         outs[order] = out
     if MOCK:
         return

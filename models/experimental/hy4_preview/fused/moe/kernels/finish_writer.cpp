@@ -131,7 +131,11 @@ void kernel_main() {
     const uint32_t n_units = n_slots * P;
     // compute works out its units from U; the last n_plain slots get no clamp
     const uint32_t n_plain = released ? meta16[hy4moe::META_N_PLAIN / 2] : 0;
+#ifdef HY4_PLAIN_EARLY
+    const uint32_t first_plain = n_plain;  // (the plain slots are the first ones: HY4_IS_PLAIN)
+#else
     const uint32_t first_plain = U > n_plain ? U - n_plain : 0;
+#endif
     for (const auto thread :
          {ckernel::ThreadId::UnpackThreadId, ckernel::ThreadId::MathThreadId, ckernel::ThreadId::PackThreadId}) {
         ckernel::mailbox_write(thread, n_units);
