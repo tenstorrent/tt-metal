@@ -56,3 +56,13 @@ State at 01:25 PST 11-28 (run 3389):
   followed job 984 (Quad task 14293, 23:03:43-23:06:00 PST, exit 0); job 983 before it was Quad task 14289
   (exit 8, galaxy reset 23:01). FastH3's job 985 (task 906) was next in line, was held by the clean gate and
   never ran. No FastH3 job was on the device.
+
+## Landed 02:32:54 PST 11-28 (run 3408) - task finished
+- origin/ltx-rt = 5cb1f0c2f2effbf04fdbf269c1f13298869c4fa0: b27a1906765 (#66705) + 5cb1f0c2f2e (row max) on
+  7b1a6023041. `git range-diff` against 99a82de4787 + 58578fbdb7b: both `=` (a pure rebase); the op's files
+  are identical to the e2e head. Push checks: 182 + 126 + 229 passed.
+- `after889.sh` ran from the watcher: landing note, note to sulphur (b935048b1e3a46f9), gap row pooled-cut
+  0.58 s (gap left 7.81 s), task 840 superseded by 5cb1f0c2f2e, `report889.out`.
+- The tip (Sol preset #929 + low-res cells + this op change) has had no e2e of its own: the e2e ran on
+  58578fbdb7b, before those landed (coordinator's rule: it stands, the move touched none of the op's files).
+- Nothing left for this task.
