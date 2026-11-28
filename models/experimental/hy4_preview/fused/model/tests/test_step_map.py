@@ -46,6 +46,14 @@ CYCLE_US = 1.0 / 1350
 _default = ",".join(str(k) for k in range(1, TD.LAYERS + 1)) if TD.LAYERS <= 8 else ""
 PREFIXES = [int(v) for v in os.environ.get("HY4_MAP_PREFIXES", _default).split(",") if v]
 BOUNDS = os.environ.get("HY4_MAP_BOUNDS", "1") != "0"
+# HY4_MAP_CONTEXTS ("agentx": test_shape_cost.py's eight contexts; or eight numbers): nothing is fed: the model is
+# built at 786,432 positions a row with frame tables, the key store is filled with random keys and the rows are bound
+# at these contexts (test_shape_cost.py's form): the scan then reads what a conversation of that length holds
+_ctx = os.environ.get("HY4_MAP_CONTEXTS", "")
+CONTEXTS = (
+    [92682, 115666, 71284, 144011, 45609, 175480, 215110, 535958] if _ctx == "agentx" else [int(v) for v in _ctx.split(",") if v]
+)
+assert len(CONTEXTS) in (0, 8), CONTEXTS
 CHIPS_LINE = os.environ.get("HY4_MAP_CHIPS", "0") == "1"  # a line per mapped MoE layer: every chip's expert phase
 
 
@@ -97,12 +105,30 @@ def test_step_map(monkeypatch):
     feed = FEED if not is_mock() else 2
     assert len(text) >= feed + 7 * 37 + 1
     feeds = [text[37 * r :] for r in range(ROWS)]
-    label = f"step map [{TD.LAYERS} layers, experts {TD.SPLIT}, {feed} positions fed{f', ring + {extra} B' if extra else ''}]"
-    model = DM.DecodeModel.open(layers=TD.LAYERS, max_positions=16_384, check_every=0, mlp_split=TD.SPLIT)
+    label = (
+        f"step map [{TD.LAYERS} layers, experts {TD.SPLIT}, "
+        f"{'contexts ' + str(CONTEXTS) if CONTEXTS else str(feed) + ' positions fed'}{f', ring + {extra} B' if extra else ''}]"
+    )
+    model = DM.DecodeModel.open(
+        layers=TD.LAYERS,
+        max_positions=786_432 if CONTEXTS else 16_384,
+        check_every=0,
+        mlp_split=TD.SPLIT,
+        **({"tables": True} if CONTEXTS else {}),
+    )
     st, mesh = model.st, model.mesh
     try:
         t0 = time.perf_counter()
-        for s in range(feed):
+        if CONTEXTS:
+            from models.experimental.hy4_preview.fused.model.tests.test_shape_cost import random_keys
+
+            if not is_mock():
+                random_keys(model)
+            for k in range(2):
+                for r in range(ROWS):
+                    model.bind_row(r, CONTEXTS[r] + k)
+                model.step([feeds[r][k] for r in range(ROWS)], [CONTEXTS[r] + k for r in range(ROWS)])
+        for s in range(0 if CONTEXTS else feed):
             model.step([feeds[r][s] for r in range(ROWS)], [s] * ROWS)
         if is_mock():
             logger.info(f"HY4_MAP {label}: the timing build compiled and stepped on the mock")
@@ -111,6 +137,10 @@ def test_step_map(monkeypatch):
         root = st.topo.root
         tokens = [feeds[r][feed] for r in range(ROWS)]
         positions = [feed] * ROWS
+        if CONTEXTS:
+            tokens, positions = [feeds[r][2] for r in range(ROWS)], [c + 2 for c in CONTEXTS]
+            for r in range(ROWS):
+                model.bind_row(r, positions[r])
 
         # ---- totals with 8, 6, 4 live rows (the step's own trace)
         totals = {}
