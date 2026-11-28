@@ -37,6 +37,7 @@ SMALL = os.environ.get("P_SMALL", "ckpt")  # T1 [M .46]: ckpt resumes bit-identi
 CKPT_MULTI = os.environ.get("P_CKPT_MULTI", "0") == "1"  # NEW lever (device-untested): keep a ring checkpoint of EVERY turn of the slot (host ~2.5 MiB each)
 CKPT_GRID_MAX = int(os.environ.get("P_CKPT_GRID_MAX", "0"))  # NEW lever: also checkpoints at the chunk starts below this position (shared system prefix), 0 = off
 CKPT_MAX = int(os.environ.get("P_CKPT_MAX", "64"))
+EVICT_W = float(os.environ.get("P_EVICT_W", "0"))  # cost-aware eviction (0 = LRU): victim = oldest after adding EVICT_W seconds per million cached tokens (keeps expensive-to-rebuild giants; the replay used 100 requests per M tokens = about 300 s per M at 0.3 req/s: P_EVICT_W=300; B=32 proxy 93.9 -> 94.2 %)
 XCONV = os.environ.get("P_XCONV", "0") == "1"  # NEW lever (device-untested): first turns restart from another conversation's shared prefix (host copy of rows [0, p) into the new slot)  # deltas below the exact-tail floor: off | cont (continue with the decoder on, needs T2) | ckpt (ring checkpoint at the last chunk start)
 NSLOT = int(os.environ.get("P_SLOTS", "4"))  # resident P slots (prefix cache): DRAM per slot at 100k is ~0.15 GiB [E]
 ACK = os.environ.get("P_ACK", "sink")  # sink: the branch's host-sink ack (device sync per layer); nosync: no sink, reads enqueued behind each chunk
@@ -347,11 +348,11 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
         dh, dp = os.environ["P_DPEER"].split(":")
         hello = {"proto": 1, "node": "P", "model": "deepseek_v41_flash", "layers": 40, "first_layer": 0, "chunk": chunk, "max_seq": MAXSEQ, "record": 32,
                  "cfgs": [{"id": c, "name": F.CFG[c][0], "rec_bytes": F.CFG[c][3], "layers": LBC[c]} for c in range(5)], "modes": ["exact"], "fmt": "raw",
-                 "crc": True, "streams_wanted": NS, "checkpoint": "deepseek-v41-flash-1017", "branch": "e9d1913", "slots": NSLOT, "prefix_cache": PREFIX, "small_delta": SMALL, "ckpt_multi": CKPT_MULTI, "xconv": XCONV, "ckpt_grid_max": CKPT_GRID_MAX, "epoch": os.urandom(4).hex()}
+                 "crc": True, "streams_wanted": NS, "checkpoint": "deepseek-v41-flash-1017", "branch": "e9d1913", "slots": NSLOT, "prefix_cache": PREFIX, "small_delta": SMALL, "ckpt_multi": CKPT_MULTI, "xconv": XCONV, "ckpt_grid_max": CKPT_GRID_MAX, "evict_w": EVICT_W, "epoch": os.urandom(4).hex()}
         idle_limit = float(os.environ.get("P_SERVE_IDLE", "3600"))
         max_serve = int(os.environ.get("P_SERVE_MAX", "1000"))
         served = 0
-        store = PP.ResidentStore(NSLOT, MAXSEQ, chunk=chunk, enabled=PREFIX, small=SMALL, allow_same=(ACK == "nosync" and SAME), multi=CKPT_MULTI, xconv=XCONV, grid_max=CKPT_GRID_MAX, ckpt_max=CKPT_MAX)  # resident prefixes (pfpc: pf_two_node/p_prefix.py); a P restart = a new epoch = empty store
+        store = PP.ResidentStore(NSLOT, MAXSEQ, chunk=chunk, enabled=PREFIX, small=SMALL, allow_same=(ACK == "nosync" and SAME), multi=CKPT_MULTI, xconv=XCONV, grid_max=CKPT_GRID_MAX, ckpt_max=CKPT_MAX, evict_w=EVICT_W)  # resident prefixes (pfpc: pf_two_node/p_prefix.py); a P restart = a new epoch = empty store
         last_served = None
         if WARMUP:
             # first execution of the exact tail (decoder layers 20-39) and of the export slices compiles programs (3.2 s measured): pay it here, not in a request
