@@ -35,7 +35,7 @@ _HF_DEFAULT = replace(_HF, max_frames=158, max_frames_text=243)  # no switch set
         ("/models/v1/v1t.safetensors", "t2va", {"H3_SOL_ATTN": "0"}, None),  # the off switch
         ("/models/v1/v1tm.safetensors", "t2va", {}, _EROS_DEFAULT),  # Mystic
         ("/models/v1/v1tm.safetensors", "t2va", {"H3_SOL_ATTN": "1"}, _EROS),
-        ("/models/v1/v1t.safetensors", "ref2va", {}, None),
+        ("/models/v1/v1t.safetensors", "ref2va", {}, _EROS_DEFAULT),  # for its listed jobs only, see below
         ("/models/v1/v1tm.safetensors", "ref2va", {}, _EROS_DEFAULT),  # for its listed jobs only, see below
         ("/models/v1/v1tm.safetensors", "ref2va", {"H3_SOL_ATTN": "0"}, None),  # the off switch
         ("/models/v1/v1t.safetensors", "ref2va", {"H3_SOL_ATTN": "1"}, _EROS),
@@ -124,7 +124,10 @@ def test_hyperflow_default_reaches_10_s_only_for_text_jobs(monkeypatch, env, num
         ("v1tm", {}, "image", 4, 243, True),  # cell mystic-i2v-10s-4
         ("v1tm", {}, "image", 8, 243, True),  # cell mystic-i2v-10s-8
         ("v1tm", {"H3_SOL_ATTN": "1"}, "image", 8, 362, True),  # the on switch: every job and length
-        ("v1t", {}, "reference", 4, 243, False),  # Turbo
+        ("v1t", {}, "reference", 4, 243, True),  # Turbo: cell turbo-r2v-10s-4
+        ("v1t", {}, "reference", 4, 158, True),  # cell turbo-r2v-6s-4
+        ("v1t", {}, "reference", 8, 243, False),
+        ("v1t", {}, "image", 4, 243, False),
         ("v1t", {"H3_SOL_ATTN": "1"}, "reference", 4, 243, True),
     ],
 )

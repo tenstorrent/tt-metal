@@ -121,6 +121,9 @@ SOL_DEFAULT_ON_REF = {
         ("text", 8): get_num_frames(10),
         ("image", 8): get_num_frames(10),
     },
+    "v1t": {
+        ("reference", 4): get_num_frames(10),
+    },
 }
 
 
