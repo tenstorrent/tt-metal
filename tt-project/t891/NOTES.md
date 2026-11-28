@@ -31,7 +31,20 @@ test_t840_profile.py --with mkroot840.py --name t891-balmarks`
 
 ## Job
 
-(not submitted yet)
+Run `t891-balmarks-1128T015503` (submitted 17:57 PST 11-27, 27 min limit), files on exabox under
+`/data/smarton/fasth3/runs/t891-balmarks-1128T015503`.
+
+| Slurm job | node | start to end (PST 11-27) | what |
+|---|---|---|---|
+| 242319 | bh-glx-120-a07u02 | 17:57:38 to 17:57:48 | wrapper's chip check failed: 8 of 32 chips read 0xffffffff; exit 30, device not opened, nothing measured. The wrapper marked the node unfit (nodes/bh-glx-120-a07u02.bad, skipped 12 h) and resubmitted by itself |
+| 242320 | asked bh-glx-120-a06u08 | pending at 18:00 | the same job (the wrapper's "run2"); this is the one profile job |
+
+Status: `tt-project/exabox/submit.sh status t891-balmarks-1128T015503` (0 ended, 1 queued or running).
+What the result means: `exa891.log` ends with `job ... ends: done [...] failed [...]`. `done.rtprof` = the ltx-rt
+profile has both cases, `done.mprof` = main's. `done.rt`, `done.base` = the unprofiled rows of the same node (if
+missing, use #840's unprofiled 13.212 and 11.782 ms from node a06u08 and say so). If no `done.*prof`: quote the
+last 20 lines of `out_rtprofb/run.log` and its first error line; a kernel compile error in the marks means a fix
+in `prof891.py` and a second job.
 
 ## Next step
 
