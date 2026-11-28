@@ -44,6 +44,9 @@ h3_passed=$(printf '%s\n' "$t1" | awk -F'\t' 'tolower($1) ~ /minimax/ && $3 == "
 gate_passed=$(printf '%s\n' "$gate" | awk -F'\t' '$3 == "success"' | wc -l)
 echo "t842-ci: $runs_passed of 2 runs concluded success; $not_green jobs not passed or skipped; $h3_passed minimax-h3 test jobs passed; $gate_passed PR Gate jobs passed"
 if [ "$runs_passed" -ne 2 ] || [ "$not_green" -ne 0 ] || [ "$h3_passed" -lt 2 ] || [ "$gate_passed" -lt 5 ]; then
+  echo "t842-ci: to triage. Runs: $(printf '%s\n' "$runs" | awk -F'\t' -v a="$GATE" -v b="$T1" '$1 == a || $1 == b { printf "%s %s/%s; ", $1, $2, $3 }')"
+  echo "Jobs not passed or skipped:"
+  printf '%s\n%s\n' "$gate" "$t1" | awk -F'\t' 'NF && !($2 == "completed" && ($3 == "success" || $3 == "skipped"))' | tail -25
   exit 1
 fi
 [ -n "${TTP_RESULT:-}" ] || { echo "t842-ci: all green, but TTP_RESULT is not set"; exit 1; }
@@ -66,7 +69,8 @@ json.dump({
         f"'(Tier 1) Models Unit Tests' with model=minimax-h3: success, {n} minimax-h3 test jobs passed ({h3}) ({t1}). "
         f"Static checks had already passed ({static}). "
         "Nothing was fixed: no commit was added, main added nothing under models/tt_dit so no merge was needed, and "
-        "the description is unchanged. Left: nothing; the PR stays a draft, and only the user or its maintainers "
+        "the description is unchanged. Two faults of `ttp ci` on the workstation gh route (it said done while "
+        "these runs were in progress; `--run` cannot read a run) are reported upstream, note ad4821cdf5e2e6c2. Left: nothing; the PR stays a draft, and only the user or its maintainers "
         "approve and merge it."),
     "self_check": (
         "Spec steps: 1 no conflict with main, publish skipped (the head was already published). 2 both runs "
