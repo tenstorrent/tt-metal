@@ -152,5 +152,8 @@ bh-glx-120-a07u08 first while it is idle or runs a job of ours: it takes our CPU
 | 241933 | bh-glx-120-a07u02 | bh_wan_machines | cpu | 11-27 14:12:34 PST | 11-27 14:37:59 PST | COMPLETED rc=0 | t774 scoring 12 clips |
 | 241934 | bh-glx-120-a06u08 | bh_wan_machines | cpu | 11-27 14:22:31 PST | 11-27 14:48:02 PST | COMPLETED rc=0 | t774 scoring 12 clips |
 | 242056 | bh-glx-120-a07u02 | bh_wan_machines | cpu | never started | - | PENDING exit=0:0 | t774 scoring 12 clips |
-| 242075 | bh-glx-120-a06u08 | bh_wan_machines | cpu | never started | - | PENDING exit=0:0 | t774 scoring 4 clips |
+| 242075 | bh-glx-120-a06u08 | bh_wan_machines | cpu | 11-27 15:34:14 PST | 11-27 15:50:12 PST | COMPLETED rc=0 | t774 scoring 4 clips |
 | 242118 | bh-glx-120-a07u02 | bh_wan_machines | device | never started | - | PENDING exit=0:0 | t847: device profile of the small H3 step kernels at 9216 rows (item 2 of #806), rerun with the driver fixed |
+| 242129 | bh-glx-120-a06u08 | bh_wan_machines | cpu | never started | - | PENDING exit=0:0 | t821 scoring 12 clips |
+| 242130 | bh-glx-120-a06u08 | bh_wan_machines | cpu | never started | - | PENDING exit=0:0 | t821 scoring 8 clips |
+| 242165 | bh-glx-120-a06u08 | bh_wan_machines | device | never started | - | PENDING exit=0:0 | t869 VSA cube-order mask timing beside the Sol control |
