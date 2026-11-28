@@ -1,8 +1,8 @@
 #!/bin/bash
-# t889 landing e2e job of main's #66705 on ltx-rt (FastH3 #889; from t857/run857.sh). One blx04 broker job, at most
+# t889 landing e2e job of main's #66705 and the row-max cut on ltx-rt (FastH3 #889; from t857/run857.sh). One blx04 broker job, at most
 # 570 s, ends itself, resumes from its out folder. Runs the built landing worktree itself (TT_METAL_HOME), own kernel cache.
 #   stage 1 (no clips.done): test_t889_batch.py, one model load: 3 default (dense) clips, 2 Sol (sparse ring op) clips
-#   stage 2 (clips.done, no unit.done, 200 s left): the op's 13 CI device tests (ids889.txt), one pytest session
+#   stage 2 (clips.done, no unit.done, 200 s left): the op's CI device tests and both row-max growth tests (ids889.txt), one pytest session
 # Both markers -> `complete`. pytest exit 1 (a check failed, not a preempt) -> clips.failed / unit.failed.
 # Usage: run889.sh <first 11 chars of the landing head>
 set -o pipefail
@@ -12,7 +12,8 @@ say() { echo "[t889] $*"; }
 die() { say "$*"; echo "T889_EXIT=2"; exit 2; }
 [ ! -e $OUT/complete ] || { say "complete already"; echo "T889_EXIT=0"; exit 0; }
 case "$(git -C $W rev-parse HEAD)" in $SNAP*) ;; *) die "worktree head is not $SNAP" ;; esac
-git -C $W diff --quiet "$(cat $D/COMMIT.build)" HEAD -- . ':!models/tt_dit' || die "the build ($(cat $D/COMMIT.build)) differs from the head outside models/tt_dit"
+# Python, tests and the op's device kernels (compiled from $W when the job runs) need no host rebuild.
+git -C $W diff --quiet "$(cat $D/COMMIT.build)" HEAD -- . ':!models/tt_dit' ':!tests' ':!ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels' || die "the build ($(cat $D/COMMIT.build)) differs from the head in host code"
 git -C $W diff --quiet HEAD || die "the worktree has uncommitted changes"
 [ -e $W/ttnn/ttnn/_ttnn.so ] && [ -e $W/build_Release/lib/_ttnncpp.so ] || die "no build in $W"
 source /home/smarton/fasth3/tt-metal/python_env/bin/activate
@@ -48,7 +49,7 @@ if [ $rc = 0 ] && [ -e clips.done ] && [ ! -e unit.done ]; then
     ids=(); while read -r id; do [ -z "$id" ] || ids+=("$W/tests/nightly/blackhole/sdpa/test_sparse_ring_sdpa.py::$id"); done < $D/ids889.txt
     timeout --foreground -k 10 $((left - 5)) python -u -m pytest -c $W/pytest.ini --rootdir=$W -sv -p no:cacheprovider \
       --timeout=$((left - 15)) "${ids[@]}" 2>&1 | tee unit.log | grep -aE 'PASSED|FAILED|ERROR|SKIPPED|^=+ ' ; rc=${PIPESTATUS[0]}
-    if [ $rc = 0 ] && grep -aqE '^=+ 13 passed' unit.log && ! grep -aqE '^=+ .*(failed|error|skipped)' unit.log; then
+    if [ $rc = 0 ] && grep -aqE "^=+ ${#ids[@]} passed" unit.log && ! grep -aqE '^=+ .*(failed|error|skipped)' unit.log; then
       echo ok > unit.done
     else
       [ $rc != 0 ] || rc=7

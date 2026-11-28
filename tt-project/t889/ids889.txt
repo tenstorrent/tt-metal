@@ -11,3 +11,5 @@ test_frame_mask[256-window]
 test_heads_differ
 test_balance[r1024k256-prefix-kept_only]
 test_balance_masks_per_call
+test_row_max_growth[kept_only]
+test_row_max_growth[pooled]

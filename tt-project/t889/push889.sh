@@ -1,15 +1,15 @@
 #!/bin/bash
-# t889: publish the e2e-checked landing head (one commit: main's #66705) on ltx-rt, fast-forward only (from
+# t889: publish the e2e-checked landing head (two commits: main's #66705, then the row-max cut) on ltx-rt, fast-forward only (from
 # t856/push856.sh). Run by a worker run after chain889 ended 0, not as an on_pass_cmd (the push gate reads the
 # ponytail lane verdict from $TTP_RUN_DIR; this copies the lane's file, unedited, there). Safe to run twice.
-# Exit 0: push started (marker in push.marker) or ltx-rt already has the head. 2: worktree not clean or not one commit.
-# 3: ltx-rt moved (rebase, new e2e). 4: no e2e pass for the head. 5: ttp push refused or no marker. 6: no $TTP_RUN_DIR.
+# Exit 0: push started (marker in push.marker) or ltx-rt already has the head. 2: worktree not clean.
+# 3: ltx-rt moved in the change's files (rebase, new e2e). 4: no e2e pass for the head. 5: ttp push refused or no marker. 6: no $TTP_RUN_DIR.
 # 7: the dense steady step is over 1.05 x job 927's 1725.5 ms (judge before pushing). 75: GitHub ssh fails.
 set -o pipefail
 P=/home/smarton/fasth3/tt-metal; D=$P/tt-project/t889; WT=$P/tt-project/worktrees/t889; TTP=$P/tt-project/harness/bin/ttp
 cd $WT || exit 2
 [ -n "$TTP_RUN_DIR" ] || { echo "no \$TTP_RUN_DIR: run this from a worker run"; exit 6; }
-H=$(git rev-parse HEAD); BASE=$(git rev-parse HEAD~1); O=/home/smarton/fasth3/data/t889/out_$(echo $H | cut -c1-11)
+H=$(git rev-parse HEAD); BASE=$(git rev-parse HEAD~2); O=/home/smarton/fasth3/data/t889/out_$(echo $H | cut -c1-11)
 [ "$(cat $D/chain889.done 2>/dev/null)" = 0 ] && [ -e $O/complete ] || { echo "no e2e pass for $H: chain889.done='$(cat $D/chain889.done 2>/dev/null)', $O/complete $([ -e $O/complete ] && echo there || echo missing)"; exit 4; }
 python3 -c "
 import json, sys
@@ -26,7 +26,10 @@ fi
 timeout 120 git fetch origin ltx-rt 2>&1 | tail -2 || { echo "fetch failed: GitHub ssh"; exit 75; }
 tip=$(git rev-parse FETCH_HEAD)
 git merge-base --is-ancestor $H $tip && { echo "already on ltx-rt: $tip contains $H"; echo "$tip" > $D/push.already; exit 0; }
-[ "$tip" = $BASE ] || { echo "ltx-rt moved to $tip (the e2e ran on $BASE): rebase, and rerun the e2e on the new head"; exit 3; }
+# A move that touches none of the change's files keeps the e2e pass: ttp push rebases onto it.
+[ "$tip" = $BASE ] || git diff --quiet $BASE $tip -- ttnn/cpp/ttnn/operations/transformer/sdpa tests/nightly/blackhole/sdpa \
+  || { echo "ltx-rt moved to $tip in the change's files (the e2e ran on $BASE): rebase, and rerun the e2e on the new head"; exit 3; }
+[ "$tip" = $BASE ] || echo "ltx-rt moved to $tip outside the change's files: the e2e pass stands, ttp push rebases"
 out=$($TTP push --detach 2>&1); rc=$?
 echo "$out" | tail -8
 m=$(echo "$out" | sed -n 's/^marker: //p' | tail -1)
