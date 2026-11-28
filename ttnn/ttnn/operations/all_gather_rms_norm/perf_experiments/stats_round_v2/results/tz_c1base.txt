@@ -1,0 +1,186 @@
+=== chip 0 call 0 span 38.76
+  wr_rec_bar      n=  2 start med   2.32 min   2.29  end med   2.59 min   2.57 max   2.60
+  rd_wait_stats   n=  2 start med   1.56 min   1.53  end med  35.69 min  35.68 max  35.69
+  rd_gather       n=  2 start med  35.71 min  35.71  end med  35.76 min  35.76 max  35.76
+  c_comb16_in     n=  6 start med   2.03 min   1.36  end med   2.04 min   1.37 max  35.78
+=== chip 0 call 1 span 6438022.48
+  wr_rec_bar      n=  2 start med   2.18 min   2.15  end med   2.45 min   2.45 max   2.45
+  rd_wait_stats   n=  2 start med   1.57 min   1.52  end med   6.49 min   6.49 max   6.50
+  rd_gather       n=  2 start med   6.52 min   6.51  end med   6.57 min   6.57 max   6.58
+  c_comb16_in     n=  6 start med   3.10 min   1.35  end med   3.11 min   1.37 max   6.61
+=== chip 0 call 2 span 43782.47
+=== chip 0 call 3 span 204570.08
+  wr_rec_bar      n= 18 start med   2.40 min   2.23  end med   2.69 min   2.46 max   2.79
+  ps_rec_wait     n=  3 start med  19.03 min   2.47  end med  19.07 min   2.85 max  19.13
+  ps_fence_wait   n=  4 start med   2.83 min   2.34  end med  10.99 min   2.44 max  19.07
+  ps_far_ready    n=  2 start med  19.67 min  19.15  end med  32.48 min  32.28 max  32.69
+  ps_stats_send   n=  3 start med  19.09 min   2.87  end med  19.43 min   3.16 max  32.93
+  ps_stats_wait   n=  2 start med  11.32 min   3.19  end med  27.29 min  19.50 max  35.09
+  pr_last_wait    n=  2 start med  10.75 min   0.47  end med  19.42 min   3.76 max  35.09
+  pr_done_wait    n=  2 start med  19.83 min   4.17  end med  27.62 min  19.55 max  35.69
+  rd_wait_stats   n= 18 start med   1.71 min   1.61  end med  35.72 min  35.64 max  35.78
+  rd_gather       n= 18 start med  35.75 min  35.67  end med  35.80 min  35.72 max  35.86
+  c_comb16_in     n= 54 start med   2.21 min   1.43  end med   2.22 min   1.44 max  35.88
+  pr_own_first    n=  4 start med  37.26 min  19.71  end med  37.28 min  19.73 max  38.71
+  pr_wait_all     n=  4 start med  39.38 min  38.48  end med  41.52 min  40.63 max  42.18
+=== chip 0 call 4 span 13.89
+  wr_rec_bar      n= 18 start med   2.39 min   2.21  end med   2.66 min   2.45 max   3.47
+  ps_rec_wait     n=  3 start med   2.84 min   2.83  end med   3.52 min   3.52 max   3.55
+  ps_fence_wait   n=  4 start med   2.48 min   2.20  end med   2.81 min   2.79 max   2.85
+  ps_far_ready    n=  2 start med   5.08 min   3.60  end med   5.11 min   3.63 max   6.60
+  ps_stats_send   n=  3 start med   3.54 min   3.54  end med   3.86 min   3.83 max   3.86
+  ps_stats_wait   n=  2 start med   3.87 min   3.86  end med   5.74 min   5.62 max   5.87
+  pr_last_wait    n=  2 start med   2.67 min   0.45  end med   5.74 min   5.62 max   5.86
+  pr_done_wait    n=  2 start med   6.16 min   6.01  end med   6.36 min   6.21 max   6.50
+  rd_wait_stats   n= 18 start med   1.65 min   1.56  end med   6.52 min   6.43 max   6.55
+  rd_gather       n= 18 start med   6.55 min   6.46  end med   6.60 min   6.51 max   6.63
+  c_comb16_in     n= 54 start med   2.30 min   1.42  end med   2.31 min   1.43 max   6.66
+  pr_own_first    n=  4 start med   8.13 min   6.40  end med   8.14 min   6.41 max   9.61
+  pr_wait_all     n=  4 start med  10.28 min   9.38  end med  13.26 min  12.22 max  13.77
+=== chip 1 call 0 span 57.62
+  wr_rec_bar      n=  1 start med   2.28 min   2.28  end med   2.57 min   2.57 max   2.57
+  ps_rec_wait     n=  1 start med  48.07 min  48.07  end med  48.10 min  48.10 max  48.10
+  ps_fence_wait   n=  1 start med   2.81 min   2.81  end med  48.04 min  48.04 max  48.04
+  ps_far_ready    n=  1 start med  48.18 min  48.18  end med  48.21 min  48.21 max  48.21
+  ps_stats_send   n=  1 start med  48.12 min  48.12  end med  48.44 min  48.44 max  48.44
+  rd_wait_stats   n=  1 start med   1.52 min   1.52  end med  49.78 min  49.78 max  49.78
+  rd_gather       n=  1 start med  49.80 min  49.80  end med  49.85 min  49.85 max  49.85
+  c_comb16_in     n=  3 start med   2.00 min   1.38  end med   2.01 min   1.39 max  49.87
+  pr_own_first    n=  1 start med   0.48 min   0.48  end med   0.49 min   0.49 max   0.49
+  pr_wait_all     n=  1 start med  52.64 min  52.64  end med  57.51 min  57.51 max  57.51
+=== chip 1 call 1 span 6439777.24
+  wr_rec_bar      n=  1 start med   2.16 min   2.16  end med   2.45 min   2.45 max   2.45
+  ps_rec_wait     n=  1 start med   2.80 min   2.80  end med   3.53 min   3.53 max   3.53
+  ps_fence_wait   n=  1 start med   2.67 min   2.67  end med   2.78 min   2.78 max   2.78
+  ps_far_ready    n=  1 start med   3.61 min   3.61  end med   3.64 min   3.64 max   3.64
+  ps_stats_send   n=  1 start med   3.55 min   3.55  end med   3.87 min   3.87 max   3.87
+  rd_wait_stats   n=  1 start med   1.54 min   1.54  end med   5.98 min   5.98 max   5.98
+  rd_gather       n=  1 start med   6.01 min   6.01  end med   6.06 min   6.06 max   6.06
+  c_comb16_in     n=  3 start med   3.10 min   1.36  end med   3.11 min   1.37 max   6.09
+  pr_own_first    n=  1 start med   0.36 min   0.36  end med   0.37 min   0.37 max   0.37
+  pr_wait_all     n=  1 start med   8.99 min   8.99  end med  12.55 min  12.55 max  12.55
+=== chip 1 call 2 span 43778.13
+=== chip 1 call 3 span 204585.53
+  wr_rec_bar      n= 19 start med   2.39 min   2.25  end med   2.66 min   2.48 max   2.80
+  ps_rec_wait     n=  2 start med  32.60 min  17.72  end med  32.63 min  17.75 max  47.51
+  ps_fence_wait   n=  3 start med   2.82 min   2.22  end med  18.13 min  17.69 max  47.46
+  ps_far_ready    n=  1 start med  48.57 min  48.57  end med  48.60 min  48.60 max  48.60
+  ps_stats_send   n=  2 start med  32.65 min  17.77  end med  32.94 min  18.05 max  47.82
+  ps_stats_wait   n=  2 start med  32.96 min  18.08  end med  48.54 min  47.89 max  49.20
+  pr_last_wait    n=  2 start med  10.31 min   0.45  end med  43.09 min  36.98 max  49.19
+  pr_done_wait    n=  2 start med  43.49 min  37.37  end med  48.87 min  47.94 max  49.81
+  rd_wait_stats   n= 19 start med   1.68 min   1.59  end med  49.84 min  49.75 max  49.90
+  rd_gather       n= 19 start med  49.86 min  49.78  end med  49.91 min  49.83 max  49.97
+  c_comb16_in     n= 57 start med   2.15 min   1.44  end med   2.17 min   1.45 max  49.99
+  pr_own_first    n=  3 start med  52.80 min   1.02  end med  52.81 min   1.03 max  52.89
+  pr_wait_all     n=  3 start med  54.23 min  52.52  end med  57.04 min  55.62 max  58.05
+=== chip 1 call 4 span 13.54
+  wr_rec_bar      n= 19 start med   2.38 min   2.23  end med   2.68 min   2.47 max   3.49
+  ps_rec_wait     n=  2 start med   2.64 min   2.40  end med   3.55 min   3.51 max   3.58
+  ps_fence_wait   n=  3 start med   2.27 min   2.20  end med   2.37 min   2.30 max   2.85
+  ps_far_ready    n=  1 start med   5.27 min   5.27  end med   5.30 min   5.30 max   5.30
+  ps_stats_send   n=  2 start med   3.57 min   3.53  end med   3.86 min   3.83 max   3.89
+  ps_stats_wait   n=  2 start med   3.88 min   3.85  end med   4.34 min   4.10 max   4.59
+  pr_last_wait    n=  2 start med   2.92 min   0.46  end med   4.76 min   4.09 max   5.43
+  pr_done_wait    n=  2 start med   5.17 min   4.52  end med   5.37 min   4.72 max   6.02
+  rd_wait_stats   n= 19 start med   1.66 min   1.61  end med   6.07 min   5.97 max   6.12
+  rd_gather       n= 19 start med   6.10 min   5.99  end med   6.15 min   6.04 max   6.20
+  c_comb16_in     n= 57 start med   2.20 min   1.44  end med   2.21 min   1.45 max   6.24
+  pr_own_first    n=  3 start med   9.09 min   0.38  end med   9.11 min   0.39 max   9.14
+  pr_wait_all     n=  3 start med  10.58 min   8.81  end med  12.35 min  10.76 max  13.42
+=== chip 2 call 0 span 10.87
+  wr_rec_bar      n=  1 start med   2.29 min   2.29  end med   2.59 min   2.59 max   2.59
+  ps_fence_wait   n=  1 start med   2.83 min   2.83  end med   2.94 min   2.94 max   2.94
+  rd_wait_stats   n=  1 start med   1.62 min   1.62  end med   5.99 min   5.99 max   5.99
+  rd_gather       n=  1 start med   6.01 min   6.01  end med   6.06 min   6.06 max   6.06
+  c_comb16_in     n=  3 start med   2.09 min   1.42  end med   2.10 min   1.44 max   6.08
+  pr_own_first    n=  1 start med   8.96 min   8.96  end med   8.97 min   8.97 max   8.97
+  pr_wait_all     n=  1 start med  10.39 min  10.39  end med  10.42 min  10.42 max  10.42
+=== chip 2 call 1 span 6441500.99
+  wr_rec_bar      n=  1 start med   2.15 min   2.15  end med   2.45 min   2.45 max   2.45
+  ps_fence_wait   n=  1 start med   2.18 min   2.18  end med   2.58 min   2.58 max   2.58
+  rd_wait_stats   n=  1 start med   1.51 min   1.51  end med   7.62 min   7.62 max   7.62
+  rd_gather       n=  1 start med   7.65 min   7.65  end med   7.70 min   7.70 max   7.70
+  c_comb16_in     n=  3 start med   3.11 min   1.38  end med   3.12 min   1.39 max   7.73
+  pr_own_first    n=  1 start med  10.75 min  10.75  end med  10.76 min  10.76 max  10.76
+  pr_wait_all     n=  1 start med  12.22 min  12.22  end med  12.70 min  12.70 max  12.70
+=== chip 2 call 2 span 43791.40
+=== chip 2 call 3 span 204539.70
+  wr_rec_bar      n= 19 start med   2.37 min   2.24  end med   2.64 min   2.47 max   2.83
+  ps_rec_wait     n=  3 start med   2.99 min   2.98  end med   3.03 min   3.01 max   3.52
+  ps_fence_wait   n=  3 start med   2.87 min   2.85  end med   2.97 min   2.96 max   3.47
+  ps_far_ready    n=  2 start med   4.22 min   3.60  end med   4.25 min   3.63 max   4.87
+  ps_stats_send   n=  3 start med   3.05 min   3.03  end med   3.34 min   3.32 max   3.87
+  ps_stats_wait   n=  2 start med   3.36 min   3.35  end med   4.77 min   4.14 max   5.41
+  pr_last_wait    n=  2 start med   2.52 min   0.51  end med   4.77 min   4.13 max   5.41
+  pr_done_wait    n=  2 start med   5.38 min   4.94  end med   5.57 min   5.14 max   6.01
+  rd_wait_stats   n= 19 start med   1.70 min   1.61  end med   6.05 min   5.96 max   6.09
+  rd_gather       n= 19 start med   6.07 min   5.98  end med   6.13 min   6.03 max   6.17
+  c_comb16_in     n= 57 start med   2.17 min   1.45  end med   2.18 min   1.46 max   6.19
+  pr_own_first    n=  3 start med   6.20 min   5.30  end med   6.21 min   5.32 max   9.05
+  pr_wait_all     n=  3 start med   9.23 min   9.07  end med  12.43 min  11.48 max  13.53
+=== chip 2 call 4 span 14.83
+  wr_rec_bar      n= 19 start med   2.35 min   2.21  end med   2.64 min   2.45 max   3.46
+  ps_rec_wait     n=  3 start med   4.23 min   2.64  end med   4.26 min   3.48 max   4.33
+  ps_fence_wait   n=  3 start med   2.71 min   2.25  end med   4.20 min   2.62 max   4.28
+  ps_far_ready    n=  2 start med   5.24 min   4.34  end med   5.27 min   4.37 max   6.18
+  ps_stats_send   n=  3 start med   4.28 min   3.50  end med   4.60 min   3.80 max   4.64
+  ps_stats_wait   n=  2 start med   4.24 min   3.83  end med   6.03 min   5.44 max   6.62
+  pr_last_wait    n=  2 start med   3.72 min   0.44  end med   6.24 min   5.44 max   7.05
+  pr_done_wait    n=  2 start med   6.66 min   5.87  end med   6.85 min   6.06 max   7.65
+  rd_wait_stats   n= 19 start med   1.67 min   1.59  end med   7.69 min   7.63 max   7.73
+  rd_gather       n= 19 start med   7.72 min   7.65  end med   7.77 min   7.70 max   7.81
+  c_comb16_in     n= 57 start med   2.19 min   1.43  end med   2.20 min   1.44 max   7.85
+  pr_own_first    n=  3 start med   7.83 min   6.23  end med   7.85 min   6.25 max  10.83
+  pr_wait_all     n=  3 start med  11.00 min  10.79  end med  14.42 min  13.85 max  14.72
+=== chip 3 call 0 span 25.26
+  wr_rec_bar      n=  1 start med   2.23 min   2.23  end med   2.51 min   2.51 max   2.51
+  ps_rec_wait     n=  1 start med   3.42 min   3.42  end med   3.45 min   3.45 max   3.45
+  ps_fence_wait   n=  1 start med   3.30 min   3.30  end med   3.40 min   3.40 max   3.40
+  ps_far_ready    n=  1 start med   3.53 min   3.53  end med   3.57 min   3.57 max   3.57
+  ps_stats_send   n=  1 start med   3.48 min   3.48  end med   3.80 min   3.80 max   3.80
+  rd_wait_stats   n=  1 start med   1.57 min   1.57  end med  19.69 min  19.69 max  19.69
+  rd_gather       n=  1 start med  19.71 min  19.71  end med  19.76 min  19.76 max  19.76
+  c_comb16_in     n=  3 start med   2.02 min   1.35  end med   2.03 min   1.36 max  19.78
+  pr_own_first    n=  1 start med   0.96 min   0.96  end med   0.98 min   0.98 max   0.98
+  pr_wait_all     n=  1 start med  22.78 min  22.78  end med  25.15 min  25.15 max  25.15
+=== chip 3 call 1 span 6443059.75
+  wr_rec_bar      n=  1 start med   2.15 min   2.15  end med   2.44 min   2.44 max   2.44
+  ps_rec_wait     n=  1 start med   3.02 min   3.02  end med   3.51 min   3.51 max   3.51
+  ps_fence_wait   n=  1 start med   2.69 min   2.69  end med   2.99 min   2.99 max   2.99
+  ps_far_ready    n=  1 start med   3.59 min   3.59  end med   3.62 min   3.62 max   3.62
+  ps_stats_send   n=  1 start med   3.53 min   3.53  end med   3.86 min   3.86 max   3.86
+  rd_wait_stats   n=  1 start med   1.53 min   1.53  end med   7.47 min   7.47 max   7.47
+  rd_gather       n=  1 start med   7.49 min   7.49  end med   7.55 min   7.55 max   7.55
+  c_comb16_in     n=  3 start med   3.09 min   1.37  end med   3.10 min   1.38 max   7.58
+  pr_own_first    n=  1 start med   0.37 min   0.37  end med   0.38 min   0.38 max   0.38
+  pr_wait_all     n=  1 start med  10.71 min  10.71  end med  13.72 min  13.72 max  13.72
+=== chip 3 call 2 span 43786.46
+=== chip 3 call 3 span 204552.38
+  wr_rec_bar      n= 19 start med   2.39 min   2.26  end med   2.67 min   2.49 max   2.82
+  ps_rec_wait     n=  2 start med   9.81 min   3.42  end med   9.85 min   3.45 max  16.24
+  ps_fence_wait   n=  3 start med   2.86 min   2.34  end med  16.18 min   3.39 max  16.19
+  ps_far_ready    n=  1 start med  19.78 min  19.78  end med  19.81 min  19.81 max  19.81
+  ps_stats_send   n=  2 start med   9.87 min   3.47  end med  10.15 min   3.75 max  16.55
+  ps_stats_wait   n=  2 start med  10.18 min   3.77  end med  17.85 min  16.62 max  19.09
+  pr_last_wait    n=  2 start med   9.40 min   0.46  end med  11.81 min   4.54 max  19.09
+  pr_done_wait    n=  2 start med  12.22 min   4.95  end med  18.18 min  16.67 max  19.68
+  rd_wait_stats   n= 19 start med   1.69 min   1.63  end med  19.74 min  19.65 max  19.78
+  rd_gather       n= 19 start med  19.77 min  19.68  end med  19.82 min  19.73 max  19.85
+  c_comb16_in     n= 57 start med   2.17 min   1.44  end med   2.19 min   1.45 max  19.87
+  pr_own_first    n=  3 start med  22.66 min   0.99  end med  22.67 min   1.00 max  22.67
+  pr_wait_all     n=  3 start med  24.09 min  22.66  end med  25.67 min  24.52 max  26.26
+=== chip 3 call 4 span 14.76
+  wr_rec_bar      n= 19 start med   2.39 min   2.24  end med   2.68 min   2.46 max   3.48
+  ps_rec_wait     n=  2 start med   2.70 min   2.39  end med   3.53 min   3.50 max   3.56
+  ps_fence_wait   n=  3 start med   2.26 min   2.21  end med   2.37 min   2.31 max   2.98
+  ps_far_ready    n=  1 start med   7.59 min   7.59  end med   7.62 min   7.62 max   7.62
+  ps_stats_send   n=  2 start med   3.55 min   3.53  end med   3.84 min   3.82 max   3.87
+  ps_stats_wait   n=  2 start med   3.87 min   3.84  end med   6.12 min   5.34 max   6.90
+  pr_last_wait    n=  2 start med   2.66 min   0.45  end med   6.11 min   5.33 max   6.90
+  pr_done_wait    n=  2 start med   6.52 min   5.76  end med   6.72 min   5.95 max   7.49
+  rd_wait_stats   n= 19 start med   1.67 min   1.58  end med   7.55 min   7.45 max   7.57
+  rd_gather       n= 19 start med   7.57 min   7.48  end med   7.63 min   7.53 max   7.65
+  c_comb16_in     n= 57 start med   2.23 min   1.43  end med   2.25 min   1.44 max   7.68
+  pr_own_first    n=  3 start med  10.59 min   0.38  end med  10.60 min   0.40 max  10.63
+  pr_wait_all     n=  3 start med  12.08 min  10.57  end med  13.50 min  12.13 max  14.64

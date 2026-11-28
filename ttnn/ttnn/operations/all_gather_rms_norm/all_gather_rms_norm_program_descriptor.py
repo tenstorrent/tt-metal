@@ -93,6 +93,8 @@ SEM_PRE = 6  # row owner: one inc per member (its records of my rows landed in m
 SEM_FINAL = 7  # member: one inc per row owner (its final records landed in my final table)
 SEM_DIRECT = 8  # port: one inc per worker with direct own pages in my lane (direct own-entry staging)
 SEM_OUT_LOCAL = 9  # worker: its writer tells its reader the normalized block is packed (direct split over NoCs)
+SEM_RAW = 10  # gather_first: remote-slice worker, one inc by the notifier once its slice landed
+SEM_CNT0 = 11  # gather_first notifier counters of remote slices 1..3 (ids 11..13)
 
 RECORD_BYTES = 128
 TILE = 32
@@ -187,6 +189,11 @@ L1I_BANK_WALK_MAX_NB = 16
 # and an unbalanced far slot (measured slower on balanced slots); everything else keeps the relay.
 # AGRN_BULK_FAR=0 forces the relay (A/B).
 BULK_FAR = 1
+# EXPERIMENT gather_first (OVERLAP): the ports send the RAW x slice (input pages) right after the fence, straight into
+# the cb_x of the peers' remote-slice workers (one fused write + inc packet per tile); every chip normalizes all G
+# slices itself (G x n_active workers, slice (p + s) % G on workers [s n_act, (s+1) n_act)) and writes every output
+# page locally. Prototype regime: LN 16-bit DEST, k == 1, interleaved in / out, aligned, 4-chip 2D ring (bulk_far).
+GF = 1
 # LANE_BLOCK = 1: interleaved bank walk lanes are contiguous bank blocks (link l: banks [l*nb/L, (l+1)*nb/L)) when that
 # strictly lowers the largest per-lane page count of any slot (balances the own entry over both links when a slot's
 # pages sit in banks of one parity) and every own entry is direct-staged; else the strided lanes (l, l + L, ...).
@@ -936,6 +943,25 @@ def create_mesh_program_descriptor(
         mesh_device, plan
     )
     stats_far = stats_direct_far_plan(mesh_device, chips, G, ring)
+    gf = bool(
+        _knob("GF", GF)
+        and is_ln
+        and drop_k
+        and k == 1
+        and gather_tiles == 1
+        and not x_sharded
+        and not out_sharded
+        and not is_ru
+        and stats_far is not None
+        and not balance
+        and bool(_knob("BULK_FAR", BULK_FAR))
+        and G * split.n_active <= Nw
+        and G <= 4
+        and L >= 2  # the notifier is the (fwd, 1) port (not a hub)
+        and geo.R >= L  # every link sends a notifier increment
+        and T_in == out_page
+        and -(-geo.R // L) * geo.Wlt <= 2 * batch_chunks * run_pages
+    )
     # own-ready bands (OVERLAP): band of row-group g = g * own_bands // n_groups (same formula on the workers); the
     # staged (R_U) slot is flat and the WIDTH pre-combine has one group: one counter (the program semaphore) there
     own_pull = (
@@ -947,7 +973,7 @@ def create_mesh_program_descriptor(
     if own_pull:
         own_from_dst = 0  # the port's own entry pulls the pages from the workers' cb_out_block
     stage_on = (
-        not own_pull and L <= STAGE_MAX_LANES and (walk.shard_w > 0 or nb <= STAGE_MAX_NB)
+        not gf and not own_pull and L <= STAGE_MAX_LANES and (walk.shard_w > 0 or nb <= STAGE_MAX_NB)
     )  # CT tables cap (feasibility)
     own_bands = (
         1
@@ -1077,6 +1103,8 @@ def create_mesh_program_descriptor(
         0,  # stage_on (set per chip below)
         merge_runs,
     ] + list(ttnn.TensorAccessorArgs(dst_tensor).get_compile_time_args())
+    if gf:
+        port_ct += list(ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args())  # raw x reads (port reader)
     port_ct_base = list(port_ct)
 
     # ---- own-entry staging plan (per chip: the own slot's walk depends on p) ----
@@ -1341,7 +1369,7 @@ def create_mesh_program_descriptor(
             F, d, _ = stats_far[X]
             for l in range(L):
                 n = walk.chunks(chx["p"], 0, *lane(l))
-                if n == 0:
+                if n == 0 and not gf:  # gather_first: every link carries raw rows (lanes = tile-rows)
                     continue
                 Fp = chips[F]["ports"][(d, l)]
                 far_tgt[(X, d, l)] = (1, (Fp.x, Fp.y), 0)
@@ -1350,6 +1378,49 @@ def create_mesh_program_descriptor(
         defines = defines + [("AGRN_FAR_MODE", "1")]
     if st_all_direct:
         stage_max_pages = 0
+    if gf:
+        defines = defines + [("AGRN_GF", "1"), ("AGRN_GF_PACK", str(_knob("GF_PACK", 4)))]
+    # direct own-entry packets: descriptors before the data wait, one hand-over (port reader AGRN_DIRECT_PREWALK).
+    # Compiled in only where direct staging is on: elsewhere the port reader stays byte-identical (its hot loop is
+    # codegen-sensitive: RMS 640x384, no direct packet, measured +0.5 us with it always compiled in)
+    if st_direct:
+        defines = defines + [("AGRN_DIRECT_PREWALK", "1")]
+
+    def gf_rects(cc):
+        """gather_first: per remote slice s = 1..G-1 a full-width rectangle (x0, y0, w, h) of logical cores below the
+        own workers (row-major, ports removed), so the notifier wakes a slice with ONE multicast."""
+        pset = {(c.x, c.y) for c in chips[cc]["ports"].values()}
+        own = [(x, y) for y in range(gy) for x in range(gx) if (x, y) not in pset][: split.n_active]
+        w_ = min(gx, split.n_active)
+        h_ = -(-split.n_active // w_)
+        y0 = max(y for _, y in own) + 1
+        rects = [(0, y0 + (s_ - 1) * h_, w_, h_) for s_ in range(1, G)]
+        for x0, yy, ww, hh in rects:
+            assert yy + hh <= gy, "gather_first: grid too small for the slice rectangles"
+            assert not any(x0 <= x < x0 + ww and yy <= y < yy + hh for x, y in pset), "port core in a slice rectangle"
+        return rects
+
+    def gf_workers(cc):
+        """worker list in worker-index order: own workers, then slice s's rectangle cores (row-major) per s"""
+        pset = {(c.x, c.y) for c in chips[cc]["ports"].values()}
+        own = [(x, y) for y in range(gy) for x in range(gx) if (x, y) not in pset][: split.n_active]
+        out = list(own)
+        for x0, y0, w_, h_ in gf_rects(cc):
+            cores = [(x, y) for y in range(y0, y0 + h_) for x in range(x0, x0 + w_)][: split.n_active]
+            out += cores
+        return out
+
+    def gf_dest(cc, q, tr, j):
+        """gather_first: (NoC xy, cb_x byte offset) on chip cc of the worker normalizing tile (tr, j) of slice q."""
+        s_ = (q - chips[cc]["p"]) % G
+        g_ = row_group(tr)
+        rs = sum(split.rows_hi if gg < split.big else split.rows_hi - 1 for gg in range(g_))
+        m_ = j // split.cw_nom
+        c_ = gf_workers(cc)[s_ * split.n_active + g_ * k + m_]
+        v_ = mesh_device.worker_core_from_logical_core(ttnn.CoreCoord(*c_))
+        return (v_.x & 0xFFFF) | (v_.y << 16), (
+            (tr - rs) * split.member_width(m_, geo.Wlt) + j - m_ * split.cw_nom
+        ) * T_in
 
     mesh_desc = ttnn.MeshProgramDescriptor()
     for coord, ch in chips.items():
@@ -1399,10 +1470,10 @@ def create_mesh_program_descriptor(
             assert not (set(active) & port_set), "port cores must lie outside the input shard grid"
         else:
             workers = [(x, y) for y in range(gy) for x in range(gx) if (x, y) not in port_set]
-            active = workers[: split.n_active]
+            active = gf_workers(coord) if gf else workers[: split.n_active]  # gather_first: + the remote-slice workers
         virt = lambda c: mesh_device.worker_core_from_logical_core(ttnn.CoreCoord(*c))
         pack = lambda v: (v.x & 0xFFFF) | (v.y << 16)
-        active_noc = [pack(virt(c)) for c in active]
+        active_noc = [pack(virt(c)) for c in active[: split.n_active]]  # gather_first: own-slice workers only
         hub = {d: virt((ports[(d, 0)].x, ports[(d, 0)].y)) for d in ("fwd", "bwd")}
         # stats-table multicast rectangle (NoC0 order): the program grid, or the active workers' bounding box
         if _knob("STATS_MC_ACTIVE", STATS_MC_ACTIVE):
@@ -1423,6 +1494,8 @@ def create_mesh_program_descriptor(
             f, b = _schedule(pp, G, ring, balance)
             if bulk_far:
                 f, b = f[:1], b[:1]  # own entry only: the far slot goes as a 2-hop duplicate (no relay entry)
+            if gf:
+                f, b = [], []  # gather_first: no normalized bulk (raw tiles instead)
             bulk_sched[cc] = {"fwd": f, "bwd": b}
         # which hub holds each slot
         up_of = {"fwd": ch["prev"], "bwd": ch["next"]}
@@ -1458,6 +1531,10 @@ def create_mesh_program_descriptor(
                 SEM_FINAL,
                 SEM_DIRECT,
                 SEM_OUT_LOCAL,
+                SEM_RAW,
+                SEM_CNT0,
+                SEM_CNT0 + 1,
+                SEM_CNT0 + 2,
             )
         ]
 
@@ -1505,7 +1582,13 @@ def create_mesh_program_descriptor(
         # the worker reader places a slot once that hub's stats-ready count passed it
         slots_idx = len(common)
         common += [1 + len(recv["fwd"]), len(recv["bwd"]), p, *recv["fwd"], *recv["bwd"]]
-        reader_defines = defines + [("AGRN_STATS_SLOTS_IDX", str(slots_idx))]
+        worker_defines = list(defines)
+        if gf:
+            gf_idx = len(common)
+            for rc in gf_rects(coord):
+                common += list(rc)
+            worker_defines += [("AGRN_GF_RECT_IDX", str(gf_idx))]
+        reader_defines = worker_defines + [("AGRN_STATS_SLOTS_IDX", str(slots_idx))]
         kernels = [
             ttnn.KernelDescriptor(
                 kernel_source=str(KERNEL_DIR / "all_gather_rms_norm_reader.cpp"),
@@ -1519,7 +1602,7 @@ def create_mesh_program_descriptor(
                 kernel_source=str(KERNEL_DIR / "all_gather_rms_norm_writer.cpp"),
                 core_ranges=worker_set,
                 compile_time_args=worker_ct + acc_ct,
-                defines=defines,
+                defines=worker_defines,
                 common_runtime_args=common,
                 config=_dm(ttnn.DataMovementProcessor.RISCV_0, NOC_WRITER),
             ),
@@ -1527,7 +1610,7 @@ def create_mesh_program_descriptor(
                 kernel_source=str(KERNEL_DIR / "all_gather_rms_norm_compute.cpp"),
                 core_ranges=worker_set,
                 compile_time_args=worker_ct,
-                defines=defines,
+                defines=worker_defines,
                 common_runtime_args=common,
                 config=cfg,
             ),
@@ -1549,6 +1632,28 @@ def create_mesh_program_descriptor(
                 # (d, l) when d is its far route's direction; those packets land on my port (d, l) counter
                 expect_in += far_recv.get((coord, d, l), 0)
                 far_dup = int((coord, d, l) in far_tgt and peer is not None)
+                raw_ids, raw_dst = [], []
+                if gf:
+                    expect_in = 0
+                    if peer is not None:
+                        Fc = stats_far[coord][0]
+                        for tr in range(l, geo.R, L):
+                            for j in range(geo.Wlt):
+                                nxy, off = gf_dest(peer, p, tr, j)
+                                fxy, foff = gf_dest(Fc, p, tr, j) if far_dup else (0, off)
+                                assert foff == off
+                                raw_ids.append(tr * geo.Wlt + j)
+                                raw_dst += [nxy, fxy, off]
+                        # notifier counters: the slice index of my slice on the receiving chip
+                        nport = chips[peer]["ports"][("fwd", 1)]
+                        raw_dst += [pack(virt((nport.x, nport.y))), SEM_CNT0 + (p - chips[peer]["p"]) % G - 1]
+                        if far_dup:
+                            fport = chips[Fc]["ports"][("fwd", 1)]
+                            raw_dst += [pack(virt((fport.x, fport.y))), SEM_CNT0 + (p - chips[Fc]["p"]) % G - 1]
+                        else:
+                            raw_dst += [0, 0]
+                    else:
+                        raw_dst += [0, 0, 0, 0]
                 entries = []
                 for kk, (q, part) in enumerate(sends):
                     if kk == 0:
@@ -1560,6 +1665,14 @@ def create_mesh_program_descriptor(
                     e = kk - 1
                     entries += [q | (part << 16), I0[e] - S0[e] // inc_every + 1, S0[e] + off]
                 r_args = [dst_addr, *lane(l), bulk_addr, expect_in, split.n_active, int(is_ru), len(sends)]
+                r_gf = [in_addr, len(raw_ids), *raw_ids] if gf else []
+                if gf:
+                    if (d, l) == ("fwd", 1):
+                        r_gf += [1, L, G - 1]
+                        for x0, y0, w_, h_ in gf_rects(coord):
+                            r_gf += [pack(virt((x0, y0))), pack(virt((x0 + w_ - 1, y0 + h_ - 1))), w_ * h_]
+                    else:
+                        r_gf += [0]
                 r_args += entries + active_noc
                 hub_sem = (SEM_STATS_READY if d == "fwd" else SEM_STATS_READY_BWD) + 1 if l == 0 else 0
                 r_args += [hub_sem, pack(mc0), pack(mc1), mc_area - int(in_mc(core))]  # destinations but me
@@ -1585,7 +1698,7 @@ def create_mesh_program_descriptor(
                     )
                 else:
                     r_args += [0]
-                reader_rt[core.x][core.y] = r_args
+                reader_rt[core.x][core.y] = r_gf + r_args
 
                 is_hub = l == 0
                 st_sends = stats_sched[coord][d] if (peer is not None and is_hub) else []
@@ -1658,6 +1771,9 @@ def create_mesh_program_descriptor(
                 else:
                     s_args += [0, 0, 0]
                 sig.append((d, l, core.x, core.y, tuple(r_args[1:3] + r_args[4:]), tuple(s_args[1:3] + s_args[5:])))
+                if gf:
+                    s_args = [len(raw_ids), *raw_dst] + s_args
+                    sig.append(tuple(raw_ids + raw_dst))
                 if peer is not None:
                     s_args += list(
                         ttnn.setup_fabric_connection(_node(mesh_device, coord), pn, ch[f"{d}_links"][l], program, core)

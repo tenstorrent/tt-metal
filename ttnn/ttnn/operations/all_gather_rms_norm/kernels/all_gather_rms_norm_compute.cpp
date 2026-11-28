@@ -217,7 +217,21 @@ sfpi_inline void ln_comb_finalize16_body(const uint32_t inv_w_bits, const uint32
 // Raw SFPU (helper bypass, capability): no kernel_lib element / LLK expresses an in-register row all-reduce fused with
 // the column broadcast; sfpu_reduce (SfpuRowSum) writes column 0 only and the LLK SFPU bcast reads a stored DEST col 0.
 constexpr uint32_t cnc_slots_p = (P <= 16) ? 2 : 4;  // 8-column groups that can hold partition columns (gt == 1)
-template <bool kGamma, bool kBeta>
+// gather_first split (remote slice): the fp32 r / ndr of a band survive the x wait in DEST as raw 16-bit halves (16-bit
+// DEST: UINT16 load / store move bits unconverted, as ckernel_sfpu_where does) — slots M (r) and T (ndr), offsets +0
+// low / +1 high, read once per band (every lane of a row holds the row's value). Restored bit for bit, so the split
+// normalize is the fused one's arithmetic on the same operands (bit-identical outputs).
+sfpi_inline void cnc_keep(int lo_off, sfpi::vFloat v) {
+    const sfpi::vUInt b = sfpi::as<sfpi::vUInt>(v);
+    sfpi::dst_reg[lo_off].mode<sfpi::DataLayout::U16>() = b;
+    sfpi::dst_reg[lo_off + 1].mode<sfpi::DataLayout::U16>() = b >> 16;
+}
+sfpi_inline sfpi::vFloat cnc_restore(int lo_off) {
+    const sfpi::vUInt lo = sfpi::vUInt(sfpi::dst_reg[lo_off].mode<sfpi::DataLayout::U16>()) & 0xFFFF;
+    const sfpi::vUInt hi = sfpi::vUInt(sfpi::dst_reg[lo_off + 1].mode<sfpi::DataLayout::U16>()) << 16;
+    return sfpi::as<sfpi::vFloat>(hi | lo);
+}
+template <bool kGamma, bool kBeta, bool kExtract = false, bool kKeep = false>
 sfpi_inline void cnc_body(const uint32_t inv_w_bits, const uint32_t eps_bits) {
     constexpr int M_ = 0 * SFPI_TILE, C_ = 1 * SFPI_TILE, T_ = 2 * SFPI_TILE, N_ = 3 * SFPI_TILE;
     constexpr int X_ = 4 * SFPI_TILE, G_ = 5 * SFPI_TILE, B_ = 6 * SFPI_TILE;
@@ -225,6 +239,30 @@ sfpi_inline void cnc_body(const uint32_t inv_w_bits, const uint32_t eps_bits) {
     {
 #pragma GCC unroll 0
         for (int band = 0; band < 4; band++) {
+            if constexpr (kExtract) {
+                // gather_first remote slice: C holds the one-hot column selector E of partition j; c = m_j of each
+                // row, in every lane (8-lane all-reduce of m * E: one exact nonzero term), stored back over E (m_j
+                // is a DEST bf16: exact) so the rest of the body reads it like K_own
+                sfpi::vFloat e =
+                    sfpi::dst_reg[M_ + 0] * sfpi::dst_reg[C_ + 0] + sfpi::dst_reg[M_ + 1] * sfpi::dst_reg[C_ + 1];
+                if constexpr (cnc_slots_p == 4) {
+                    e += sfpi::dst_reg[M_ + 8] * sfpi::dst_reg[C_ + 8] + sfpi::dst_reg[M_ + 9] * sfpi::dst_reg[C_ + 9];
+                }
+                e += sfpi::vFloat(sfpi::subvec_shflror1(e));
+                {
+                    sfpi::vFloat t = sfpi::vFloat(sfpi::subvec_shflror1(e));
+                    t = sfpi::vFloat(sfpi::subvec_shflror1(t));
+                    e += t;
+                }
+                {
+                    sfpi::vFloat t = sfpi::vFloat(sfpi::subvec_shflror1(e));
+                    t = sfpi::vFloat(sfpi::subvec_shflror1(t));
+                    t = sfpi::vFloat(sfpi::subvec_shflror1(t));
+                    t = sfpi::vFloat(sfpi::subvec_shflror1(t));
+                    e += t;
+                }
+                sfpi::dst_reg[C_ + 0] = e;
+            }
             // slot offsets (dst_reg units): +0 / +1 the two 8-column groups of the left face, +8 / +9 the right face.
             // c = K_own is column-broadcast: the same per-row value in every slot of the band (loaded once).
             sfpi::vFloat a, b;
@@ -286,6 +324,12 @@ sfpi_inline void cnc_body(const uint32_t inv_w_bits, const uint32_t eps_bits) {
             const sfpi::vFloat r = ckernel::sfpu::_calculate_sqrt_body_<APPROX, true /*RECIPROCAL*/, false>(v + eps);
             // normalize the band's 4 x slots: ((x - K) - d) * rstd [* gamma] [+ beta] as (x - K) * rstd + (-d rstd)
             const sfpi::vFloat ndr = -(d * r);
+            if constexpr (kKeep) {
+                cnc_keep(M_ + 0, r);
+                cnc_keep(T_ + 0, ndr);
+                sfpi::dst_reg += 2;
+                continue;
+            }
             const sfpi::vFloat c = sfpi::dst_reg[C_ + 0];  // reloaded: not live across the rsqrt (8 lregs)
 #define CNC_NORM(OFF)                                                                          \
     {                                                                                          \
@@ -311,6 +355,42 @@ sfpi_inline void cnc_body(const uint32_t inv_w_bits, const uint32_t eps_bits) {
 #undef CNC_NORM
             sfpi::dst_reg += 2;
         }
+    }
+}
+// gather_first split, pass B (after x landed): ((x - c) * r + ndr) [* gamma] [+ beta] with c from C (the extracted
+// shift) and r / ndr restored from pass A — the same expression as cnc_body's CNC_NORM
+template <bool kGamma, bool kBeta>
+sfpi_inline void cnc_norm_body(const uint32_t, const uint32_t) {
+    constexpr int M_ = 0 * SFPI_TILE, C_ = 1 * SFPI_TILE, T_ = 2 * SFPI_TILE;
+    constexpr int X_ = 4 * SFPI_TILE, G_ = 5 * SFPI_TILE, B_ = 6 * SFPI_TILE;
+#pragma GCC unroll 0
+    for (int band = 0; band < 4; band++) {
+        const sfpi::vFloat r = cnc_restore(M_ + 0);
+        const sfpi::vFloat ndr = cnc_restore(T_ + 0);
+        const sfpi::vFloat c = sfpi::dst_reg[C_ + 0];
+#define CNC_NORM(OFF)                                                                          \
+    {                                                                                          \
+        const sfpi::vFloat xv = sfpi::dst_reg[X_ + OFF];                                       \
+        sfpi::vFloat y = (xv - c) * r + ndr;                                                   \
+        if constexpr (kGamma && kBeta) {                                                       \
+            const sfpi::vFloat gv = sfpi::dst_reg[G_ + OFF];                                   \
+            const sfpi::vFloat bv = sfpi::dst_reg[B_ + OFF];                                   \
+            y = y * gv + bv;                                                                   \
+        } else if constexpr (kGamma) {                                                         \
+            const sfpi::vFloat gv = sfpi::dst_reg[G_ + OFF];                                   \
+            y = y * gv;                                                                        \
+        } else if constexpr (kBeta) {                                                          \
+            const sfpi::vFloat bv = sfpi::dst_reg[B_ + OFF];                                   \
+            y = y + bv;                                                                        \
+        }                                                                                      \
+        sfpi::dst_reg[X_ + OFF] = sfpi::convert<sfpi::vFloat16b>(y, sfpi::RoundMode::Nearest); \
+    }
+        CNC_NORM(0)
+        CNC_NORM(1)
+        CNC_NORM(8)
+        CNC_NORM(9)
+#undef CNC_NORM
+        sfpi::dst_reg += 2;
     }
 }
 #endif
@@ -1233,13 +1313,16 @@ ALWI void ln_combine_fused(uint32_t n, uint32_t inv_w_bits, uint32_t eps_bits) {
 // goes through srcA as well, so the unpacker transpose loses nothing vs copy + transpose_dest), one SFPU pass
 // (cnc_body), one pack. Requires cw == 1 (one x tile per row), gt == 1, 16-bit DEST (ln_k_is_m).
 constexpr bool cnc_path = ln_fused_comb && ln_k_is_m && ln_fused_local;
+template <bool kRemote = false>
 ALWI void ln_cnc(uint32_t crt, uint32_t inv_w_bits, uint32_t eps_bits) {
     constexpr uint32_t dX = 4, dC = 1, dN = 3, dG = 5, dB = 6, dM = 0, dT = 2;
     for (uint32_t r = 0; r < crt; ++r) {
         tile_regs_acquire();
-        reconfig_data_format_srca(cb_xs);
-        copy_tile_to_dst_init_short(cb_xs);
-        copy_tile(cb_xs, r, dX);
+        if constexpr (!kRemote) {
+            reconfig_data_format_srca(cb_xs);
+            copy_tile_to_dst_init_short(cb_xs);
+            copy_tile(cb_xs, r, dX);
+        }
         reconfig_data_format_srca(cb_ln_shift);
         copy_tile_to_dst_init_short(cb_ln_shift);
         copy_tile(cb_ln_shift, r, dC);
@@ -1267,11 +1350,32 @@ ALWI void ln_cnc(uint32_t crt, uint32_t inv_w_bits, uint32_t eps_bits) {
         transpose_tile(cb_gather_rows, 0, dM);
         cb_wait_front(cb_gather_rows, nstats_t);
         transpose_tile(cb_gather_rows, 1, dT);
+        if constexpr (kRemote) {
+            // gather_first remote slice: x lands last (raw tiles from the peers): the combine runs first (pass A,
+            // r / ndr kept in DEST), only the normalize (pass B) waits for x
+            MATH((_llk_math_eltwise_unary_sfpu_params_(
+                cnc_body<has_gamma, has_beta, true, true>, 0, VectorMode::C, inv_w_bits, eps_bits)));
+            if (r == 0) {
+                AGRN_ZONE("c_comb_rem");
+            }
+            cb_wait_front(cb_xs, r + 1);
+            if (r == 0) {
+                AGRN_ZONE("c_x_in");
+            }
+            reconfig_data_format_srca(cb_xs);
+            copy_tile_to_dst_init_short(cb_xs);
+            copy_tile(cb_xs, r, dX);
+        }
         if (r == 0) {
             AGRN_ZONE("c_cnc_tr");
         }
-        MATH((_llk_math_eltwise_unary_sfpu_params_(
-            cnc_body<has_gamma, has_beta>, 0, VectorMode::C, inv_w_bits, eps_bits)));
+        if constexpr (kRemote) {
+            MATH((_llk_math_eltwise_unary_sfpu_params_(
+                cnc_norm_body<has_gamma, has_beta>, 0, VectorMode::C, inv_w_bits, eps_bits)));
+        } else {
+            MATH((_llk_math_eltwise_unary_sfpu_params_(
+                cnc_body<has_gamma, has_beta>, 0, VectorMode::C, inv_w_bits, eps_bits)));
+        }
         if (r == 0) {
             AGRN_ZONE("c_cnc_sfpu");
         }
@@ -1288,6 +1392,25 @@ ALWI void ln_cnc(uint32_t crt, uint32_t inv_w_bits, uint32_t eps_bits) {
 
 ALWI void ln_block(const WorkerId& w, FinalizeInvRms finalize, uint32_t inv_n_bits, uint32_t inv_w_bits, bool tail) {
     const uint32_t crt = w.crt, cw = w.cw;
+#if defined(AGRN_GF)
+    if constexpr (cnc_path) {
+        if (w.s > 0) {
+            // gather_first remote slice: no local stats (the shift is extracted from the gathered m records), x
+            // waited inside the window after every other operand
+            cb_wait_front(cb_stat_consts, 1);
+            cb_wait_front(cb_ln_shift, crt);
+            wait_affine(cw);
+            ln_cnc<true>(crt, inv_w_bits, finalize.eps_bits);
+            pop_affine(cw);
+            {
+                AGRN_ZONE("c_norm_done");
+            }
+            cb_pop_front(cb_ln_shift, crt);
+            cb_pop_front(cb_xs, crt * cw);
+            return;
+        }
+    }
+#endif
     cb_wait_front(cb_x, crt * cw);
     if constexpr (ln_x_copy) {
         eltwise_chain(

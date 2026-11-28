@@ -1,0 +1,448 @@
+Binary files base_snapshot/__pycache__/__init__.cpython-310.pyc and agrn_v2/__pycache__/__init__.cpython-310.pyc differ
+Binary files base_snapshot/__pycache__/all_gather_rms_norm.cpython-310.pyc and agrn_v2/__pycache__/all_gather_rms_norm.cpython-310.pyc differ
+Binary files base_snapshot/__pycache__/all_gather_rms_norm_program_descriptor.cpython-310.pyc and agrn_v2/__pycache__/all_gather_rms_norm_program_descriptor.cpython-310.pyc differ
+diff -ruN base_snapshot/all_gather_rms_norm_program_descriptor.py agrn_v2/all_gather_rms_norm_program_descriptor.py
+--- base_snapshot/all_gather_rms_norm_program_descriptor.py	2026-11-28 11:55:40.278318000 +0000
++++ agrn_v2/all_gather_rms_norm_program_descriptor.py	2026-11-28 12:30:49.964722000 +0000
+@@ -92,6 +92,7 @@
+ SEM_PRE = 6  # row owner: one inc per member (its records of my rows landed in my pre table)
+ SEM_FINAL = 7  # member: one inc per row owner (its final records landed in my final table)
+ SEM_DIRECT = 8  # port: one inc per worker with direct own pages in my lane (direct own-entry staging)
++SEM_RECORDS_A = 10  # stats_round_v2 HALVES: hubs / far port, one inc per worker once its first stat's records landed
+ SEM_OUT_LOCAL = 9  # worker: its writer tells its reader the normalized block is packed (direct split over NoCs)
+
+ RECORD_BYTES = 128
+@@ -817,6 +818,10 @@
+     drop_k = is_ln and not bool(compute_kernel_config.fp32_dest_acc_en) and not pre_combine
+     nstats_t = nstats - 1 if drop_k else nstats
+     slot_bytes = geo.R * kt * nstats_t * RECORD_BYTES
++    # stats_round_v2 HALVES: the slot leaves as [first stat][later stats], two increments per slot
++    v2_halves = "HALVES" in os.environ.get("AGRN_V2", "").split(",")
++    v2_split_a = geo.R * kt * RECORD_BYTES if (v2_halves and not pre_combine and nstats_t > 1) else 0
++    v2_ips = 2 if (v2_split_a and "ONEINC" not in os.environ.get("AGRN_V2", "").split(",")) else 1
+     table_bytes = G * slot_bytes
+     if table_bytes > STATS_TABLE_CAP:
+         raise RuntimeError(
+@@ -1161,6 +1166,8 @@
+     defines = [("AGRN_PROFILE_ZONES", "1")] if os.environ.get("AGRN_PROFILE_ZONES") == "1" else []
+     # perf ablations (stubbed payloads, output garbage): env AGRN_ABLATE="NO_BULK,NO_OWN_WAIT" -> AGRN_ABL_<name>
+     defines += [(f"AGRN_ABL_{n.strip()}", "1") for n in os.environ.get("AGRN_ABLATE", "").split(",") if n.strip()]
++    # EXPERIMENT stats_round_v2 variants: env AGRN_V2="A,B" -> AGRN_V2_A, AGRN_V2_B
++    defines += [(f"AGRN_V2_{n.strip()}", "1") for n in os.environ.get("AGRN_V2", "").split(",") if n.strip()]
+     # 16-bit DEST: the worker kernels' DEST width, for the dataflow kernels too (compute asserts it matches
+     # DST_ACCUM_MODE). LN records: K == m bit-exactly there, so the writer publishes K from m's record.
+     if not fp32_dest:
+@@ -1458,6 +1465,7 @@
+                 SEM_FINAL,
+                 SEM_DIRECT,
+                 SEM_OUT_LOCAL,
++                SEM_RECORDS_A,
+             )
+         ]
+
+@@ -1570,9 +1578,10 @@
+                 r_args += [
+                     stats_addr,
+                     stats_far_addr,
+-                    slot_bytes,
++                    slot_bytes // _knob("V2_SLOT_DIV", 1),  # EXPERIMENT ablation (timing only): smaller stats sends/mcasts
+                     p if (l == 0 and d == "fwd") else 0xFFFF,
+                     n_owners if pre_combine else split.n_active,
++                    v2_ips,
+                     len(recv_slots),
+                 ] + recv_words
+                 r_args += band_need + band_row_end + band_addrs  # own_bands > 1: band gating of the own entry
+@@ -1635,14 +1644,15 @@
+                     int(pn.chip_id) if pn is not None else 0,
+                     int(peer is not None),
+                     int(is_hub),
+-                    slot_bytes,
++                    slot_bytes // _knob("V2_SLOT_DIV", 1),  # EXPERIMENT ablation (timing only): smaller stats sends/mcasts
+                     stats_addr,
+-                    st_expect,
++                    st_expect * v2_ips,
+                     n_owners if pre_combine else split.n_active,  # record writers per hub table
+                     stats_far_addr,
+-                    st_expect_far,
++                    st_expect_far * v2_ips,
+                     far_ready_addr,
+                     min(_knob("STATS_PKT_BYTES", STATS_PKT_BYTES) or stats_payload, stats_payload) // 16 * 16,
++                    v2_split_a,
+                     len(far_readies),
+                 ]
+                 for fr in far_readies:
+diff -ruN base_snapshot/kernels/agrn_common.hpp agrn_v2/kernels/agrn_common.hpp
+--- base_snapshot/kernels/agrn_common.hpp	2026-11-28 11:55:40.282884000 +0000
++++ agrn_v2/kernels/agrn_common.hpp	2026-11-28 12:27:31.894530000 +0000
+@@ -73,7 +73,10 @@
+ constexpr uint32_t sem_pre = 6;        // row owner: one inc per member (its records of my rows are in my pre table)
+ constexpr uint32_t sem_final = 7;      // member: one inc per row owner (its final records are in my final table)
+ constexpr uint32_t sem_direct = 8;     // port: one inc per worker with direct own pages in my lane
+-constexpr uint32_t sem_out_local = 9;  // worker: writer -> own reader, the normalized block is packed (direct split)
++constexpr uint32_t sem_out_local = 9;
++// stats_round_v2 HALVES: hubs / far port, one inc per active worker once its FIRST stat's records are written (the
++// first stat's part of the slot leaves before the later stats are computed)
++constexpr uint32_t sem_records_a = 10;  // worker: writer -> own reader, the normalized block is packed (direct split)
+
+ constexpr uint32_t RECORD_BYTES = 128;  // 32 fp32 values: column 0 of one stat tile (one value per row)
+
+diff -ruN base_snapshot/kernels/all_gather_rms_norm_port_reader.cpp agrn_v2/kernels/all_gather_rms_norm_port_reader.cpp
+--- base_snapshot/kernels/all_gather_rms_norm_port_reader.cpp	2026-11-28 11:55:40.289346000 +0000
++++ agrn_v2/kernels/all_gather_rms_norm_port_reader.cpp	2026-11-28 12:33:20.472647000 +0000
+@@ -60,6 +60,7 @@
+     const uint32_t slot_bytes = get_arg_val<uint32_t>(a++);
+     const uint32_t mc_own_slot = get_arg_val<uint32_t>(a++);  // 0xFFFF: not this hub's; else the own slot index
+     const uint32_t n_rec_writers = get_arg_val<uint32_t>(a++);
++    const uint32_t ips = get_arg_val<uint32_t>(a++);  // stats_round_v2 HALVES: arrivals per slot (1 or 2)
+     // slots landing in my table, in arrival order: q | 1 << 16 for the far slot (its own counter, STATS_DIRECT_FAR)
+     const uint32_t n_recv = get_arg_val<uint32_t>(a++);
+     const uint32_t recv_idx = a;
+@@ -141,9 +142,15 @@
+                     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(agrn::sem_records_local)),
+                     n_rec_writers);
+             } else if (recv_word(i) >> 16) {
+-                noc_semaphore_wait_min(st_far, ++n_far);  // the far chip's slot landed
++#if defined(AGRN_ABL_NO_FAR_WAIT)  // ablation (timing only): the far slot is multicast without waiting for it
++                n_far += ips;
++#else
++                n_far += ips;
++                noc_semaphore_wait_min(st_far, n_far);  // the far chip's slot landed
++#endif
+             } else {
+-                noc_semaphore_wait_min(st_arrived, ++n_near);  // upstream's slot landed
++                n_near += ips;
++                noc_semaphore_wait_min(st_arrived, n_near);  // upstream's slot landed
+             }
+         };
+         // Every slot goes out linked to a stats-ready COUNT (i + 1 after slot i of this hub's multicast order:
+@@ -158,12 +165,15 @@
+                 wait_complete(i);
+             }
+             AGRN_ZONE("pr_slot_mc");
++#if !defined(AGRN_ABL_NO_MC_DATA)  // ablation (timing only): the count alone, no slot data
+             mcast_slot(slot_of(i), true);
++#endif
+             *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem) = i + 1;
+             noc_semaphore_set_multicast(
+                 sem,
+                 get_noc_multicast_addr(mc_start & 0xFFFF, mc_start >> 16, mc_end & 0xFFFF, mc_end >> 16, sem),
+                 mc_dests);
++            { AGRN_ZONE("pr_m_issued"); }
+             noc_async_writes_flushed();  // the count word was read out before it is rewritten
+         }
+         volatile tt_l1_ptr uint32_t* done =
+diff -ruN base_snapshot/kernels/all_gather_rms_norm_port_sender.cpp agrn_v2/kernels/all_gather_rms_norm_port_sender.cpp
+--- base_snapshot/kernels/all_gather_rms_norm_port_sender.cpp	2026-11-28 11:55:40.290475000 +0000
++++ agrn_v2/kernels/all_gather_rms_norm_port_sender.cpp	2026-11-28 12:30:49.952595000 +0000
+@@ -111,6 +111,9 @@
+     const uint32_t stats_expect_far = get_arg_val<uint32_t>(a++);
+     const uint32_t far_ready_addr = get_arg_val<uint32_t>(a++);
+     const uint32_t stats_pkt = get_arg_val<uint32_t>(a++);      // stats packet payload bytes (<= payload_bytes)
++    // stats_round_v2 HALVES: bytes of the slot's first-stat prefix (0: the slot goes whole). Each slot then goes as two
++    // parts, each closed by an increment of the destination counter (2 arrivals per slot)
++    const uint32_t split_a = get_arg_val<uint32_t>(a++);
+     const uint32_t n_far_readies = get_arg_val<uint32_t>(a++);  // 2-hop readies I send: chip id, hub NoC xy
+     const uint32_t far_readies_idx = a;
+     a += 2 * n_far_readies;
+@@ -156,6 +159,7 @@
+         // compute (fabric_set_unicast_route walks the routing table), so the connection handshake's reads are issued
+         // first and the routes are computed under them; the far route (the longer fence) is computed and its ready
+         // sent first; the peer route is computed once and copied into every other bulk header.
++        { AGRN_ZONE("ps_m_start"); }
+         conn.open_start();
+         constexpr bool own_far_hdr = num_headers < 12;  // a dedicated pool header (<= 12 per RISC) for the far route
+         volatile tt_l1_ptr PACKET_HEADER_TYPE* hdrs[num_headers];
+@@ -182,6 +186,7 @@
+             }
+         };
+         conn.open_finish();
++        { AGRN_ZONE("ps_m_open"); }
+         // ---- fabric_fence ----
+         // 2-hop readies (STATS_DIRECT_FAR) first (the longer path), to the far chip's port that writes my table
+         for (uint32_t i = 0; i < n_far_readies; ++i) {
+@@ -203,6 +208,7 @@
+             conn.send_payload_flush_blocking_from_address(
+                 reinterpret_cast<uint32_t>(hdrs[0]), sizeof(PACKET_HEADER_TYPE));
+         }
++        { AGRN_ZONE("ps_m_readies"); }
+         static_assert(sizeof(PACKET_HEADER_TYPE) % 4 == 0, "header copy by words");
+         for (uint32_t h = 1; h < num_headers; ++h) {
+             hdrs[h] = PacketHeaderPool::allocate_header();
+@@ -226,22 +232,35 @@
+             }
+             bank_pitch = static_cast<uint32_t>(dst.get_noc_addr(nb, 0, 0) - dst.get_noc_addr(0, 0, 0));
+         }
+-        if (n_entries_args > 0 || n_stats > 0) {
+-            volatile tt_l1_ptr uint32_t* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ready_addr);
+-            AGRN_ZONE("ps_fence_wait");
+-            noc_semaphore_wait_min(ready, 1);
+-            noc_semaphore_inc(get_noc_addr(ready_addr), 0u - 1u);
+-            noc_async_atomic_barrier();
+-        }
+-        bool far_waited_stats = false;  // AGRN_FAR_MODE: the stats far send already consumed this call's far ready
++        auto fence_wait = [&]() {
++            if (n_entries_args > 0 || n_stats > 0) {
++                volatile tt_l1_ptr uint32_t* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ready_addr);
++                AGRN_ZONE("ps_fence_wait");
++                noc_semaphore_wait_min(ready, 1);
++                noc_semaphore_inc(get_noc_addr(ready_addr), 0u - 1u);
++                noc_async_atomic_barrier();
++            }
++        };
++#if !defined(AGRN_V2_NOFENCE_STATS)
++        fence_wait();
++#endif
++        bool far_waited_stats = false;
++        bool far_stats_unwaited = false;  // AGRN_V2_NOFENCE_STATS: a stats far send whose far ready is still pending  // AGRN_FAR_MODE: the stats far send already consumed this call's far ready
+         // ---- exchange_stats ----
+         // the hubs' near sends, and the far send (STATS_DIRECT_FAR) on a hub or on the far route's link-1 port
+         if (n_stats > 0) {
+             volatile tt_l1_ptr uint32_t* records =
+                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(agrn::sem_records_local));
++#if defined(AGRN_V2_ONEINC)
++            const uint32_t ips = 1u;
++#else
++            const uint32_t ips = split_a ? 2u : 1u;
++#endif
++            volatile tt_l1_ptr uint32_t* records_a =
++                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(agrn::sem_records_a));
+             {
+                 AGRN_ZONE("ps_rec_wait");
+-                noc_semaphore_wait_min(records, n_active);
++                noc_semaphore_wait_min(split_a ? records_a : records, n_active);
+             }
+             AGRN_ZONE("ps_stats_send");
+             volatile tt_l1_ptr uint32_t* far_ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(far_ready_addr);
+@@ -253,44 +272,73 @@
+                 const uint32_t far_chip = get_arg_val<uint32_t>(stats_idx + 4 * k + 3);
+                 const bool far = far_chip != 0xFFFF;
+                 if (wait_arrived > 0) {
+-                    noc_semaphore_wait_min(stats_arrived, wait_arrived);  // upstream's slot landed in my table
++                    // upstream's slot (its first part, HALVES) landed in my table
++                    noc_semaphore_wait_min(stats_arrived, ips * wait_arrived - (ips - 1));
+                 }
+                 const uint32_t dxy = dxy_arg ? dxy_arg : peer_xy;
+                 const uint64_t dst_arrived =
+                     get_noc_addr(dxy & 0xFFFF, dxy >> 16, far ? stats_far_addr : stats_arrived_addr);
+                 volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr = hdrs[0];
+                 if (far) {
++#if !defined(AGRN_V2_NOFENCE_STATS)
+                     {
+                         AGRN_ZONE("ps_far_ready");
+                         noc_semaphore_wait_min(far_ready, 1);  // the far chip started this call
+                     }
++#endif
+                     hdr = far_begin();
+                     far_sent = true;
+                 }
+                 const uint32_t src = table + q * slot_bytes;
+-                for (uint32_t off = 0; off < slot_bytes; off += stats_pkt) {
+-                    const uint32_t n = (slot_bytes - off) < stats_pkt ? slot_bytes - off : stats_pkt;
++                for (uint32_t off = 0; off < slot_bytes;) {
++                    // a part ends at split_a (HALVES) or the slot end; its last packet carries the increment
++                    const uint32_t part_end = (split_a && off < split_a) ? split_a : slot_bytes;
++                    if (split_a && off == split_a) {
++                        // the second part: my own slot's remaining records / upstream's second part
++                        if (wait_arrived > 0) {
++                            noc_semaphore_wait_min(stats_arrived, ips * wait_arrived);
++                        } else {
++                            AGRN_ZONE("ps_rec_wait_b");
++                            noc_semaphore_wait_min(records, n_active);
++                        }
++                    }
++                    const uint32_t n = (part_end - off) < stats_pkt ? part_end - off : stats_pkt;
+                     const uint64_t d = get_noc_addr(dxy & 0xFFFF, dxy >> 16, src + off);
+-                    if (off + n == slot_bytes) {
++#if defined(AGRN_V2_ONEINC)
++                    // one increment per slot, on its last packet: the parts ride one channel and one route, and
++                    // the receiving router flushes its earlier writes before the increment
++                    const bool last_of_part = off + n == slot_bytes;
++#else
++                    const bool last_of_part = off + n == part_end;
++#endif
++                    off += n;
++                    if (last_of_part) {
+                         hdr->to_noc_fused_unicast_write_atomic_inc(
+                             NocUnicastAtomicIncFusedCommandHeader{d, dst_arrived, 1, true}, n);
+                     } else {
+                         hdr->to_noc_unicast_write(NocUnicastCommandHeader{d}, n);
+                     }
+                     conn.wait_for_empty_write_slot();
+-                    conn.send_current_slot_non_blocking(src + off, n, reinterpret_cast<uint32_t>(hdr));
++                    conn.send_current_slot_non_blocking(src + off - n, n, reinterpret_cast<uint32_t>(hdr));
+                     noc_async_writes_flushed();  // header 0 is rewritten by the next packet
+                 }
+                 if (far) {
+                     far_end();
+                 }
+             }
++#if !defined(AGRN_V2_NOFENCE_STATS)
+             if (far_sent && !bulk_far) {
+                 noc_semaphore_inc(get_noc_addr(far_ready_addr), 0u - 1u);  // re-arm (trace-safe)
+                 noc_async_atomic_barrier();
+             }
+             far_waited_stats = far_sent;
++#else
++            far_stats_unwaited = far_sent;  // consumed after the bulk (or by the bulk's own far-ready wait)
++#endif
+         }
++#if defined(AGRN_V2_NOFENCE_STATS)
++        fence_wait();  // the stats landing needs no fence (persistent landing); the bulk does
++#endif
+         // ---- announce_stats_ready ----
+         if (is_hub) {
+             {
+@@ -567,6 +615,12 @@
+             }
+         }
+         noc_async_writes_flushed();
++        if (far_stats_unwaited && !(far_mode != 0 && bulk_far && n_entries > 0)) {
++            // the far ready of this call, not waited by a far bulk: consume it (trace-safe)
++            noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(far_ready_addr), 1);
++            noc_semaphore_inc(get_noc_addr(far_ready_addr), 0u - 1u);
++            noc_async_atomic_barrier();
++        }
+         if constexpr (far_mode != 0) {
+             if (bulk_far && (n_entries > 0 || far_waited_stats)) {
+                 noc_semaphore_inc(get_noc_addr(far_ready_addr), 0u - 1u);  // re-arm (trace-safe)
+diff -ruN base_snapshot/kernels/all_gather_rms_norm_reader.cpp agrn_v2/kernels/all_gather_rms_norm_reader.cpp
+--- base_snapshot/kernels/all_gather_rms_norm_reader.cpp	2026-11-28 11:55:40.291397000 +0000
++++ agrn_v2/kernels/all_gather_rms_norm_reader.cpp	2026-11-28 12:38:09.514082000 +0000
+@@ -121,6 +121,26 @@
+     }
+ }
+
++// stats_round_v2 CPU_PLACE: place_records as RISC-V word copies (local L1 -> L1, no NoC round trip / read barrier).
++// The caller invalidates the data cache first (the table was written by the hub's multicast).
++inline void place_records_cpu(uint32_t src, uint32_t gtiles, uint32_t j0, uint32_t M, uint32_t h) {
++    constexpr uint32_t f32_tile_bytes = TILE * TILE * 4;
++    uint32_t m0 = 0;
++    while (m0 < M) {
++        const uint32_t j = j0 + m0;
++        const uint32_t jr = j & 31;
++        const uint32_t room = FACE - (jr & 15);
++        const uint32_t n = (M - m0) < room ? (M - m0) : room;
++        const uint32_t dst = gtiles + (j >> 5) * f32_tile_bytes + ((jr >> 4) * 512 + (jr & 15) * FACE + h * 256) * 4;
++        volatile tt_l1_ptr uint32_t* d = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst);
++        volatile tt_l1_ptr uint32_t* s = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src + m0 * (RECORD_BYTES / 2));
++        for (uint32_t i = 0; i < n * (RECORD_BYTES / 8); ++i) {
++            d[i] = s[i];
++        }
++        m0 += n;
++    }
++}
++
+ // Reserve and zero n Float32 gather tiles of cb_gather_rows (rows >= P must read 0); returns their base.
+ inline uint32_t reserve_zeroed_gather_tiles(const Noc& noc, uint32_t n) {
+     constexpr uint32_t f32_tile_bytes = TILE * TILE * 4;
+@@ -251,6 +271,16 @@
+     const uint32_t table = get_write_ptr(cb_stats_table);             // same address on every core of every chip
+     constexpr uint32_t row_rec_bytes = KT * nstats_t * RECORD_BYTES;  // one tile-row of one slot
+     constexpr uint32_t slot_bytes = R * row_rec_bytes;
++#if defined(AGRN_V2_CPU_PLACE)
++#define PLACE_FN place_records_cpu
++#else
++#define PLACE_FN place_records
++#endif
++#if defined(AGRN_V2_HALVES)
++#define SLOT_ROW_OFF(tr, s) (((s) * R + (tr)) * KT * RECORD_BYTES)  // stat-major slot
++#else
++#define SLOT_ROW_OFF(tr, s) ((tr) * row_rec_bytes + (s) * KT * RECORD_BYTES)
++#endif
+     // Each 128 B record (32 per-row values of one partition j = q * KT + m and one stat s) becomes ROW j of gather
+     // tile (s, j / 32): values 0..15 -> face (j%32)/16*2, row j%16; values 16..31 -> the next face. The writers store
+     // a slot's members half-split ([values 0..15 of m = 0..KT-1][values 16..31 ...]), so the KT rows of one slot land
+@@ -267,7 +297,7 @@
+                 for (uint32_t s = 0; s < nstats_t; ++s) {
+                     for (uint32_t h = 0; h < 2; ++h) {
+                         place_records(
+-                            table + q * slot_bytes + tr * row_rec_bytes + ((s * 2 + h) * KT) * (RECORD_BYTES / 2),
++                            table + q * slot_bytes + SLOT_ROW_OFF(tr, s) + (h * KT) * (RECORD_BYTES / 2),
+                             gbase + s * gather_tiles * f32_tile_bytes,
+                             q * KT,
+                             KT,
+@@ -317,14 +347,20 @@
+                     if (done_h[d] < n_h[d] && *rdy[d] > done_h[d]) {
+                         const uint32_t q = get_common_arg_val<uint32_t>(q_idx[d] + done_h[d]);
+                         ++done_h[d];
++                        if (done_h[0] == n_h[0] && done_h[1] == n_h[1]) {
++                            AGRN_ZONE("rd_m_last_seen");
++                        }
++#if defined(AGRN_V2_CPU_PLACE)
++                        invalidate_l1_cache();
++#endif
+                         for (uint32_t r = 0; r < w.crt; ++r) {
+                             const uint32_t tr = w.row_start + r;
+                             const uint32_t gbase = gather_base + r * nstats_t * gather_tiles * f32_tile_bytes;
+                             for (uint32_t s = 0; s < nstats_t; ++s) {
+                                 for (uint32_t h = 0; h < 2; ++h) {
+-                                    place_records(
+-                                        table + q * slot_bytes + tr * row_rec_bytes +
+-                                            ((s * 2 + h) * KT) * (RECORD_BYTES / 2),
++                                    PLACE_FN(
++                                        table + q * slot_bytes + SLOT_ROW_OFF(tr, s) +
++                                            (h * KT) * (RECORD_BYTES / 2),
+                                         gbase + s * gather_tiles * f32_tile_bytes,
+                                         q * KT,
+                                         KT,
+diff -ruN base_snapshot/kernels/all_gather_rms_norm_writer.cpp agrn_v2/kernels/all_gather_rms_norm_writer.cpp
+--- base_snapshot/kernels/all_gather_rms_norm_writer.cpp	2026-11-28 11:55:40.292864000 +0000
++++ agrn_v2/kernels/all_gather_rms_norm_writer.cpp	2026-11-28 12:45:01.819938000 +0000
+@@ -153,8 +153,13 @@
+         uint32_t* rec = reinterpret_cast<uint32_t*>(rec_addr);
+ #pragma GCC unroll 16
+         for (uint32_t i = 0; i < FACE; ++i) {
++#if defined(AGRN_V2_TRUNC16)  // experiment: is a record bf16-exact? (keep the high 16 bits only)
++            rec[i] = tile[i * FACE] & 0xFFFF0000u;
++            rec[FACE + i] = tile[512 + i * FACE] & 0xFFFF0000u;
++#else
+             rec[i] = tile[i * FACE];
+             rec[FACE + i] = tile[512 + i * FACE];
++#endif
+         }
+         asm volatile("" ::: "memory");
+         return rec_addr;
+@@ -163,7 +168,12 @@
+     // members 0..KT-1], 64 B each — a gathering worker lands a slot's members as consecutive tile rows with one
+     // contiguous read per half (see the reader).
+     auto publish_to_hubs = [&](uint32_t rec_addr, uint32_t tr, uint32_t s, uint32_t m) {
++#if defined(AGRN_V2_HALVES)
++        // stat-major slot ([stat][row][member]): the first stat's records are one contiguous prefix of the slot
++        const uint32_t blk = table + p * slot_bytes + (s * R + tr) * KT * RECORD_BYTES;
++#else
+         const uint32_t blk = table + p * slot_bytes + (tr * nstats_t + s) * KT * RECORD_BYTES;
++#endif
+         if constexpr (KT == 1) {
+             // one member per (slot, row): its two half-records are adjacent (the half-split layout of one member is
+             // the record itself) -> one 128 B write per destination instead of two 64 B ones
+@@ -213,10 +223,30 @@
+                 const uint32_t rec = extract_record(s * w.crt + r);
+                 publish_to_hubs(rec, w.row_start + r, s, w.m);
+             }
++#if defined(AGRN_V2_HALVES)
++            if (s == 0 && nstats_pushed > 1) {
++                // the first stat's part of the slot is complete on my side: same NoC / VC / destination cores as
++                // the records, so the increment lands after them (flushed, no ack round trip)
++                AGRN_ZONE("wr_rec_a");
++                noc_async_writes_flushed();
++                const uint32_t sem_a = get_semaphore(sem_records_a);
++                noc_semaphore_inc(get_noc_addr(fwd_hub & 0xFFFF, fwd_hub >> 16, sem_a), 1);
++                noc_semaphore_inc(get_noc_addr(bwd_hub & 0xFFFF, bwd_hub >> 16, sem_a), 1);
++                if (far_port) {
++                    noc_semaphore_inc(get_noc_addr(far_port & 0xFFFF, far_port >> 16, sem_a), 1);
++                }
++            }
++#endif
+         }
+         {
+             AGRN_ZONE("wr_rec_bar");
++#if defined(AGRN_V2_REC_FLUSH)
++            // stats_round_v2: the records and the increment go to the same hub cores on the same NoC and VC, so they
++            // land in order: the increment only waits for the records to leave this core (no ack round trip)
++            noc_async_writes_flushed();
++#else
+             noc_async_write_barrier();
++#endif
+             inc_hubs_records();
+         }
+         cb_pop_front(cb_partial, n);

@@ -65,7 +65,10 @@ void kernel_main() {
     constexpr auto dst_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     [[maybe_unused]] constexpr auto out_args = TensorAccessorArgs<dst_args.next_compile_time_args_offset()>();
 
-    const uint32_t p = get_common_arg_val<uint32_t>(CRT_P);
+    const uint32_t p_own = get_common_arg_val<uint32_t>(CRT_P);
+    // gather_first: a remote-slice worker (w.s > 0) normalizes slice (p + s) % G: its gamma / beta columns and its
+    // output pages are that slice's; it publishes no records (its slice's owner did) and announces nothing
+    const uint32_t p = (p_own + w.s) % G;
     const uint32_t table = get_write_ptr(cb_stats_table);  // same address on every core of every chip
     const uint32_t fwd_hub = get_common_arg_val<uint32_t>(CRT_FWD_HUB);
     const uint32_t bwd_hub = get_common_arg_val<uint32_t>(CRT_BWD_HUB);
@@ -199,6 +202,13 @@ void kernel_main() {
         // it lands (m leaves while T is still being computed), one barrier at the end. ln_k_is_m: K = m bit-exactly,
         // so the table carries no K record (nstats_t = 2; compute pushes no K tiles).
         const uint32_t n = w.crt * nstats_pushed;
+        if (w.s > 0) {
+            // remote slice: no local stats (compute extracts the shift from the gathered records), no records
+            if (!affine_done) {
+                affine_finish_all();
+            }
+            goto store_own;
+        }
         {
             AGRN_ZONE("wr_wait_partial");
             cb_wait_front(cb_partial, w.crt);
@@ -300,54 +310,58 @@ void kernel_main() {
     }
 
     // ---- store_own_block ----
+store_own: {
     {
-        {
-            AGRN_ZONE("wr_wait_out");
+        AGRN_ZONE("wr_wait_out");
+        cb_wait_front(cb_out_block, 1);
+    }
+    if constexpr (stage_on) {
+        // own-entry staging (Perf 1): the pages go to their chunk homes before the DRAM own write
+        AGRN_ZONE("wr_stage");
+        stage_dist_block(w, get_common_arg_val<uint32_t>(CRT_P));
+    }
+    // own_bands > 1: my band's counter (a global semaphore, same address on every port core)
+    const uint32_t sem = own_bands > 1 ? get_common_arg_val<uint32_t>(CRT_BANDS + w.g * own_bands / n_groups)
+                                       : get_semaphore(sem_own_ready);
+    auto announce_own = [&]() {
+        for (uint32_t i = 0; i < n_ports; ++i) {
+            const uint32_t c = get_common_arg_val<uint32_t>(CRT_PORT_NOC + i);
+            noc_semaphore_inc(get_noc_addr(c & 0xFFFF, c >> 16, sem), 1);
+        }
+        noc_async_atomic_barrier();
+    };
+    if constexpr (own_pull) {
+        // the ports pull the block from cb_out_block (L1): announce it as soon as it is packed, the DRAM own
+        // write follows off the critical path (the atomic barrier keeps the increments ahead of its burst)
+        AGRN_ZONE("wr_pull_inc");
+        cb_wait_front(cb_out_block, w.crt * w.cw);
+        announce_own();
+    }
+    AGRN_ZONE("wr_own");
+    const auto dst = TensorAccessor(dst_args, get_common_arg_val<uint32_t>(CRT_DST_ADDR), out_page_bytes);
+    if constexpr (out_in_place) {
+        // cb_out_block is the own slice of this core's output shard: the pages are already in place
+        cb_wait_front(cb_out_block, w.crt * w.cw);
+    }
+    for (uint32_t r = 0; r < (out_in_place ? 0u : w.crt); ++r) {
+        const uint32_t tr = w.row_start + r;
+        const uint32_t first = is_ru ? (p * R + tr) * Wlt + w.w_start : tr * Wt + p * Wlt + w.w_start;
+        for (uint32_t j = 0; j < w.cw; ++j) {
             cb_wait_front(cb_out_block, 1);
-        }
-        if constexpr (stage_on) {
-            // own-entry staging (Perf 1): the pages go to their chunk homes before the DRAM own write
-            AGRN_ZONE("wr_stage");
-            stage_dist_block(w, get_common_arg_val<uint32_t>(CRT_P));
-        }
-        // own_bands > 1: my band's counter (a global semaphore, same address on every port core)
-        const uint32_t sem = own_bands > 1 ? get_common_arg_val<uint32_t>(CRT_BANDS + w.g * own_bands / n_groups)
-                                           : get_semaphore(sem_own_ready);
-        auto announce_own = [&]() {
-            for (uint32_t i = 0; i < n_ports; ++i) {
-                const uint32_t c = get_common_arg_val<uint32_t>(CRT_PORT_NOC + i);
-                noc_semaphore_inc(get_noc_addr(c & 0xFFFF, c >> 16, sem), 1);
-            }
-            noc_async_atomic_barrier();
-        };
-        if constexpr (own_pull) {
-            // the ports pull the block from cb_out_block (L1): announce it as soon as it is packed, the DRAM own
-            // write follows off the critical path (the atomic barrier keeps the increments ahead of its burst)
-            AGRN_ZONE("wr_pull_inc");
-            cb_wait_front(cb_out_block, w.crt * w.cw);
-            announce_own();
-        }
-        AGRN_ZONE("wr_own");
-        const auto dst = TensorAccessor(dst_args, get_common_arg_val<uint32_t>(CRT_DST_ADDR), out_page_bytes);
-        if constexpr (out_in_place) {
-            // cb_out_block is the own slice of this core's output shard: the pages are already in place
-            cb_wait_front(cb_out_block, w.crt * w.cw);
-        }
-        for (uint32_t r = 0; r < (out_in_place ? 0u : w.crt); ++r) {
-            const uint32_t tr = w.row_start + r;
-            const uint32_t first = is_ru ? (p * R + tr) * Wlt + w.w_start : tr * Wt + p * Wlt + w.w_start;
-            for (uint32_t j = 0; j < w.cw; ++j) {
-                cb_wait_front(cb_out_block, 1);
-                noc_async_write(get_read_ptr(cb_out_block), dst.get_noc_addr(first + j), out_page_bytes);
-                // popped pages stay in place: cb_out_block holds the whole block and nothing pushes again
-                cb_pop_front(cb_out_block, 1);
-            }
-        }
-        noc_async_write_barrier();
-        if constexpr (!own_pull) {
-            announce_own();  // the ports read the own pages back from the destination (or the staging)
+            noc_async_write(get_read_ptr(cb_out_block), dst.get_noc_addr(first + j), out_page_bytes);
+            // popped pages stay in place: cb_out_block holds the whole block and nothing pushes again
+            cb_pop_front(cb_out_block, 1);
         }
     }
+    noc_async_write_barrier();
+#if !defined(AGRN_GF)  // gather_first: the ports send raw x, nothing waits for the own pages
+    if constexpr (!own_pull) {
+        announce_own();  // the ports read the own pages back from the destination (or the staging)
+    }
+#else
+    (void)announce_own;
+#endif
+}
 
     // ---- assemble_block (R_U) ----
     if constexpr (is_ru) {

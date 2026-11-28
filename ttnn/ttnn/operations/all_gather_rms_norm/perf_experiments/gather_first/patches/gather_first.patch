@@ -1,0 +1,869 @@
+--- a/ttnn/ttnn/operations/all_gather_rms_norm/all_gather_rms_norm_program_descriptor.py
++++ b/ttnn/ttnn/operations/all_gather_rms_norm/all_gather_rms_norm_program_descriptor.py
+@@ -93,6 +93,8 @@
+ SEM_FINAL = 7  # member: one inc per row owner (its final records landed in my final table)
+ SEM_DIRECT = 8  # port: one inc per worker with direct own pages in my lane (direct own-entry staging)
+ SEM_OUT_LOCAL = 9  # worker: its writer tells its reader the normalized block is packed (direct split over NoCs)
++SEM_RAW = 10  # gather_first: remote-slice worker, one inc by the notifier once its slice landed
++SEM_CNT0 = 11  # gather_first notifier counters of remote slices 1..3 (ids 11..13)
+ 
+ RECORD_BYTES = 128
+ TILE = 32
+@@ -187,6 +189,11 @@
+ # and an unbalanced far slot (measured slower on balanced slots); everything else keeps the relay.
+ # AGRN_BULK_FAR=0 forces the relay (A/B).
+ BULK_FAR = 1
++# EXPERIMENT gather_first (OVERLAP): the ports send the RAW x slice (input pages) right after the fence, straight into
++# the cb_x of the peers' remote-slice workers (one fused write + inc packet per tile); every chip normalizes all G
++# slices itself (G x n_active workers, slice (p + s) % G on workers [s n_act, (s+1) n_act)) and writes every output
++# page locally. Prototype regime: LN 16-bit DEST, k == 1, interleaved in / out, aligned, 4-chip 2D ring (bulk_far).
++GF = 1
+ # LANE_BLOCK = 1: interleaved bank walk lanes are contiguous bank blocks (link l: banks [l*nb/L, (l+1)*nb/L)) when that
+ # strictly lowers the largest per-lane page count of any slot (balances the own entry over both links when a slot's
+ # pages sit in banks of one parity) and every own entry is direct-staged; else the strided lanes (l, l + L, ...).
+@@ -936,6 +943,25 @@
+         mesh_device, plan
+     )
+     stats_far = stats_direct_far_plan(mesh_device, chips, G, ring)
++    gf = bool(
++        _knob("GF", GF)
++        and is_ln
++        and drop_k
++        and k == 1
++        and gather_tiles == 1
++        and not x_sharded
++        and not out_sharded
++        and not is_ru
++        and stats_far is not None
++        and not balance
++        and bool(_knob("BULK_FAR", BULK_FAR))
++        and G * split.n_active <= Nw
++        and G <= 4
++        and L >= 2  # the notifier is the (fwd, 1) port (not a hub)
++        and geo.R >= L  # every link sends a notifier increment
++        and T_in == out_page
++        and -(-geo.R // L) * geo.Wlt <= 2 * batch_chunks * run_pages
++    )
+     # own-ready bands (OVERLAP): band of row-group g = g * own_bands // n_groups (same formula on the workers); the
+     # staged (R_U) slot is flat and the WIDTH pre-combine has one group: one counter (the program semaphore) there
+     own_pull = (
+@@ -947,7 +973,7 @@
+     if own_pull:
+         own_from_dst = 0  # the port's own entry pulls the pages from the workers' cb_out_block
+     stage_on = (
+-        not own_pull and L <= STAGE_MAX_LANES and (walk.shard_w > 0 or nb <= STAGE_MAX_NB)
++        not gf and not own_pull and L <= STAGE_MAX_LANES and (walk.shard_w > 0 or nb <= STAGE_MAX_NB)
+     )  # CT tables cap (feasibility)
+     own_bands = (
+         1
+@@ -1077,6 +1103,8 @@
+         0,  # stage_on (set per chip below)
+         merge_runs,
+     ] + list(ttnn.TensorAccessorArgs(dst_tensor).get_compile_time_args())
++    if gf:
++        port_ct += list(ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args())  # raw x reads (port reader)
+     port_ct_base = list(port_ct)
+ 
+     # ---- own-entry staging plan (per chip: the own slot's walk depends on p) ----
+@@ -1341,7 +1369,7 @@
+             F, d, _ = stats_far[X]
+             for l in range(L):
+                 n = walk.chunks(chx["p"], 0, *lane(l))
+-                if n == 0:
++                if n == 0 and not gf:  # gather_first: every link carries raw rows (lanes = tile-rows)
+                     continue
+                 Fp = chips[F]["ports"][(d, l)]
+                 far_tgt[(X, d, l)] = (1, (Fp.x, Fp.y), 0)
+@@ -1350,6 +1378,42 @@
+         defines = defines + [("AGRN_FAR_MODE", "1")]
+     if st_all_direct:
+         stage_max_pages = 0
++    if gf:
++        defines = defines + [("AGRN_GF", "1"), ("AGRN_GF_PACK", str(_knob("GF_PACK", 4)))]
++
++    def gf_rects(cc):
++        """gather_first: per remote slice s = 1..G-1 a full-width rectangle (x0, y0, w, h) of logical cores below the
++        own workers (row-major, ports removed), so the notifier wakes a slice with ONE multicast."""
++        pset = {(c.x, c.y) for c in chips[cc]["ports"].values()}
++        own = [(x, y) for y in range(gy) for x in range(gx) if (x, y) not in pset][: split.n_active]
++        w_ = min(gx, split.n_active)
++        h_ = -(-split.n_active // w_)
++        y0 = max(y for _, y in own) + 1
++        rects = [(0, y0 + (s_ - 1) * h_, w_, h_) for s_ in range(1, G)]
++        for x0, yy, ww, hh in rects:
++            assert yy + hh <= gy, "gather_first: grid too small for the slice rectangles"
++            assert not any(x0 <= x < x0 + ww and yy <= y < yy + hh for x, y in pset), "port core in a slice rectangle"
++        return rects
++
++    def gf_workers(cc):
++        """worker list in worker-index order: own workers, then slice s's rectangle cores (row-major) per s"""
++        pset = {(c.x, c.y) for c in chips[cc]["ports"].values()}
++        own = [(x, y) for y in range(gy) for x in range(gx) if (x, y) not in pset][: split.n_active]
++        out = list(own)
++        for x0, y0, w_, h_ in gf_rects(cc):
++            cores = [(x, y) for y in range(y0, y0 + h_) for x in range(x0, x0 + w_)][: split.n_active]
++            out += cores
++        return out
++
++    def gf_dest(cc, q, tr, j):
++        """gather_first: (NoC xy, cb_x byte offset) on chip cc of the worker normalizing tile (tr, j) of slice q."""
++        s_ = (q - chips[cc]["p"]) % G
++        g_ = row_group(tr)
++        rs = sum(split.rows_hi if gg < split.big else split.rows_hi - 1 for gg in range(g_))
++        m_ = j // split.cw_nom
++        c_ = gf_workers(cc)[s_ * split.n_active + g_ * k + m_]
++        v_ = mesh_device.worker_core_from_logical_core(ttnn.CoreCoord(*c_))
++        return (v_.x & 0xFFFF) | (v_.y << 16), ((tr - rs) * split.member_width(m_, geo.Wlt) + j - m_ * split.cw_nom) * T_in
+ 
+     mesh_desc = ttnn.MeshProgramDescriptor()
+     for coord, ch in chips.items():
+@@ -1399,10 +1463,10 @@
+             assert not (set(active) & port_set), "port cores must lie outside the input shard grid"
+         else:
+             workers = [(x, y) for y in range(gy) for x in range(gx) if (x, y) not in port_set]
+-            active = workers[: split.n_active]
++            active = gf_workers(coord) if gf else workers[: split.n_active]  # gather_first: + the remote-slice workers
+         virt = lambda c: mesh_device.worker_core_from_logical_core(ttnn.CoreCoord(*c))
+         pack = lambda v: (v.x & 0xFFFF) | (v.y << 16)
+-        active_noc = [pack(virt(c)) for c in active]
++        active_noc = [pack(virt(c)) for c in active[: split.n_active]]  # gather_first: own-slice workers only
+         hub = {d: virt((ports[(d, 0)].x, ports[(d, 0)].y)) for d in ("fwd", "bwd")}
+         # stats-table multicast rectangle (NoC0 order): the program grid, or the active workers' bounding box
+         if _knob("STATS_MC_ACTIVE", STATS_MC_ACTIVE):
+@@ -1423,6 +1487,8 @@
+             f, b = _schedule(pp, G, ring, balance)
+             if bulk_far:
+                 f, b = f[:1], b[:1]  # own entry only: the far slot goes as a 2-hop duplicate (no relay entry)
++            if gf:
++                f, b = [], []  # gather_first: no normalized bulk (raw tiles instead)
+             bulk_sched[cc] = {"fwd": f, "bwd": b}
+         # which hub holds each slot
+         up_of = {"fwd": ch["prev"], "bwd": ch["next"]}
+@@ -1458,6 +1524,10 @@
+                 SEM_FINAL,
+                 SEM_DIRECT,
+                 SEM_OUT_LOCAL,
++                SEM_RAW,
++                SEM_CNT0,
++                SEM_CNT0 + 1,
++                SEM_CNT0 + 2,
+             )
+         ]
+ 
+@@ -1505,7 +1575,13 @@
+         # the worker reader places a slot once that hub's stats-ready count passed it
+         slots_idx = len(common)
+         common += [1 + len(recv["fwd"]), len(recv["bwd"]), p, *recv["fwd"], *recv["bwd"]]
+-        reader_defines = defines + [("AGRN_STATS_SLOTS_IDX", str(slots_idx))]
++        worker_defines = list(defines)
++        if gf:
++            gf_idx = len(common)
++            for rc in gf_rects(coord):
++                common += list(rc)
++            worker_defines += [("AGRN_GF_RECT_IDX", str(gf_idx))]
++        reader_defines = worker_defines + [("AGRN_STATS_SLOTS_IDX", str(slots_idx))]
+         kernels = [
+             ttnn.KernelDescriptor(
+                 kernel_source=str(KERNEL_DIR / "all_gather_rms_norm_reader.cpp"),
+@@ -1519,7 +1595,7 @@
+                 kernel_source=str(KERNEL_DIR / "all_gather_rms_norm_writer.cpp"),
+                 core_ranges=worker_set,
+                 compile_time_args=worker_ct + acc_ct,
+-                defines=defines,
++                defines=worker_defines,
+                 common_runtime_args=common,
+                 config=_dm(ttnn.DataMovementProcessor.RISCV_0, NOC_WRITER),
+             ),
+@@ -1527,7 +1603,7 @@
+                 kernel_source=str(KERNEL_DIR / "all_gather_rms_norm_compute.cpp"),
+                 core_ranges=worker_set,
+                 compile_time_args=worker_ct,
+-                defines=defines,
++                defines=worker_defines,
+                 common_runtime_args=common,
+                 config=cfg,
+             ),
+@@ -1549,6 +1625,28 @@
+                 # (d, l) when d is its far route's direction; those packets land on my port (d, l) counter
+                 expect_in += far_recv.get((coord, d, l), 0)
+                 far_dup = int((coord, d, l) in far_tgt and peer is not None)
++                raw_ids, raw_dst = [], []
++                if gf:
++                    expect_in = 0
++                    if peer is not None:
++                        Fc = stats_far[coord][0]
++                        for tr in range(l, geo.R, L):
++                            for j in range(geo.Wlt):
++                                nxy, off = gf_dest(peer, p, tr, j)
++                                fxy, foff = gf_dest(Fc, p, tr, j) if far_dup else (0, off)
++                                assert foff == off
++                                raw_ids.append(tr * geo.Wlt + j)
++                                raw_dst += [nxy, fxy, off]
++                        # notifier counters: the slice index of my slice on the receiving chip
++                        nport = chips[peer]["ports"][("fwd", 1)]
++                        raw_dst += [pack(virt((nport.x, nport.y))), SEM_CNT0 + (p - chips[peer]["p"]) % G - 1]
++                        if far_dup:
++                            fport = chips[Fc]["ports"][("fwd", 1)]
++                            raw_dst += [pack(virt((fport.x, fport.y))), SEM_CNT0 + (p - chips[Fc]["p"]) % G - 1]
++                        else:
++                            raw_dst += [0, 0]
++                    else:
++                        raw_dst += [0, 0, 0, 0]
+                 entries = []
+                 for kk, (q, part) in enumerate(sends):
+                     if kk == 0:
+@@ -1560,6 +1658,14 @@
+                     e = kk - 1
+                     entries += [q | (part << 16), I0[e] - S0[e] // inc_every + 1, S0[e] + off]
+                 r_args = [dst_addr, *lane(l), bulk_addr, expect_in, split.n_active, int(is_ru), len(sends)]
++                r_gf = [in_addr, len(raw_ids), *raw_ids] if gf else []
++                if gf:
++                    if (d, l) == ("fwd", 1):
++                        r_gf += [1, L, G - 1]
++                        for x0, y0, w_, h_ in gf_rects(coord):
++                            r_gf += [pack(virt((x0, y0))), pack(virt((x0 + w_ - 1, y0 + h_ - 1))), w_ * h_]
++                    else:
++                        r_gf += [0]
+                 r_args += entries + active_noc
+                 hub_sem = (SEM_STATS_READY if d == "fwd" else SEM_STATS_READY_BWD) + 1 if l == 0 else 0
+                 r_args += [hub_sem, pack(mc0), pack(mc1), mc_area - int(in_mc(core))]  # destinations but me
+@@ -1585,7 +1691,7 @@
+                     )
+                 else:
+                     r_args += [0]
+-                reader_rt[core.x][core.y] = r_args
++                reader_rt[core.x][core.y] = r_gf + r_args
+ 
+                 is_hub = l == 0
+                 st_sends = stats_sched[coord][d] if (peer is not None and is_hub) else []
+@@ -1658,6 +1764,9 @@
+                 else:
+                     s_args += [0, 0, 0]
+                 sig.append((d, l, core.x, core.y, tuple(r_args[1:3] + r_args[4:]), tuple(s_args[1:3] + s_args[5:])))
++                if gf:
++                    s_args = [len(raw_ids), *raw_dst] + s_args
++                    sig.append(tuple(raw_ids + raw_dst))
+                 if peer is not None:
+                     s_args += list(
+                         ttnn.setup_fabric_connection(_node(mesh_device, coord), pn, ch[f"{d}_links"][l], program, core)
+--- a/ttnn/ttnn/operations/all_gather_rms_norm/kernels/agrn_common.hpp
++++ b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/agrn_common.hpp
+@@ -74,6 +74,9 @@
+ constexpr uint32_t sem_final = 7;      // member: one inc per row owner (its final records are in my final table)
+ constexpr uint32_t sem_direct = 8;     // port: one inc per worker with direct own pages in my lane
+ constexpr uint32_t sem_out_local = 9;  // worker: writer -> own reader, the normalized block is packed (direct split)
++// gather_first (AGRN_GF): remote-slice worker — one inc per landed raw x tile (fabric fused write + inc from a peer port)
++constexpr uint32_t sem_raw = 10;
++constexpr uint32_t sem_cnt0 = 11;  // gather_first notifier (one port core): counters of slices 1..3 (ids 11..13)
+ 
+ constexpr uint32_t RECORD_BYTES = 128;  // 32 fp32 values: column 0 of one stat tile (one value per row)
+ 
+@@ -86,6 +89,7 @@
+     uint32_t crt;        // tile-rows of the group
+     uint32_t w_start;    // first local tile-column of the member
+     uint32_t cw;         // tile-columns of the member
++    uint32_t s;          // gather_first: slice offset (0 = own slice; s > 0: normalizes slice (p + s) % G, landed raw)
+ };
+ 
+ // Worker from its index in the ordered worker list. last_crt: tile-rows of the last group (a ragged last shard).
+--- a/ttnn/ttnn/operations/all_gather_rms_norm/kernels/agrn_worker_args.hpp
++++ b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/agrn_worker_args.hpp
+@@ -173,6 +173,28 @@
+         }
+         idx = lin - before;
+     }
++#if defined(AGRN_GF)
++    // gather_first: the cores of slice s's rectangle (common args: x0, y0, w, h per s = 1..G-1, row-major index i <
++    // n_act) normalize slice (p + s) % G of worker i's row-group, from the raw x tiles the peers' ports land in their
++    // cb_x (the chip's notifier multicasts sem_raw over the rectangle once the slice landed)
++    constexpr uint32_t n_act = n_groups * K;
++    if (idx >= n_act) {
++        const uint32_t lx = get_absolute_logical_x(), ly = get_absolute_logical_y();
++        for (uint32_t s = 1; s < G; ++s) {
++            const uint32_t b = AGRN_GF_RECT_IDX + 4 * (s - 1);
++            const uint32_t x0 = get_common_arg_val<uint32_t>(b), y0 = get_common_arg_val<uint32_t>(b + 1);
++            const uint32_t rw = get_common_arg_val<uint32_t>(b + 2), rh = get_common_arg_val<uint32_t>(b + 3);
++            if (lx >= x0 && lx < x0 + rw && ly >= y0 && ly < y0 + rh) {
++                const uint32_t i = (ly - y0) * rw + (lx - x0);
++                if (i < n_act) {
++                    WorkerId w = worker_from_idx(i, K, n_groups, rows_hi, big, cw_nom, Wlt, last_crt);
++                    w.s = s;
++                    return w;
++                }
++            }
++        }
++    }
++#endif
+     return worker_from_idx(idx, K, n_groups, rows_hi, big, cw_nom, Wlt, last_crt);
+ }
+ 
+--- a/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_compute.cpp
++++ b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_compute.cpp
+@@ -217,7 +217,21 @@
+ // Raw SFPU (helper bypass, capability): no kernel_lib element / LLK expresses an in-register row all-reduce fused with
+ // the column broadcast; sfpu_reduce (SfpuRowSum) writes column 0 only and the LLK SFPU bcast reads a stored DEST col 0.
+ constexpr uint32_t cnc_slots_p = (P <= 16) ? 2 : 4;  // 8-column groups that can hold partition columns (gt == 1)
+-template <bool kGamma, bool kBeta>
++// gather_first split (remote slice): the fp32 r / ndr of a band survive the x wait in DEST as raw 16-bit halves (16-bit
++// DEST: UINT16 load / store move bits unconverted, as ckernel_sfpu_where does) — slots M (r) and T (ndr), offsets +0
++// low / +1 high, read once per band (every lane of a row holds the row's value). Restored bit for bit, so the split
++// normalize is the fused one's arithmetic on the same operands (bit-identical outputs).
++sfpi_inline void cnc_keep(int lo_off, sfpi::vFloat v) {
++    const sfpi::vUInt b = sfpi::as<sfpi::vUInt>(v);
++    sfpi::dst_reg[lo_off].mode<sfpi::DataLayout::U16>() = b;
++    sfpi::dst_reg[lo_off + 1].mode<sfpi::DataLayout::U16>() = b >> 16;
++}
++sfpi_inline sfpi::vFloat cnc_restore(int lo_off) {
++    const sfpi::vUInt lo = sfpi::vUInt(sfpi::dst_reg[lo_off].mode<sfpi::DataLayout::U16>()) & 0xFFFF;
++    const sfpi::vUInt hi = sfpi::vUInt(sfpi::dst_reg[lo_off + 1].mode<sfpi::DataLayout::U16>()) << 16;
++    return sfpi::as<sfpi::vFloat>(hi | lo);
++}
++template <bool kGamma, bool kBeta, bool kExtract = false, bool kKeep = false>
+ sfpi_inline void cnc_body(const uint32_t inv_w_bits, const uint32_t eps_bits) {
+     constexpr int M_ = 0 * SFPI_TILE, C_ = 1 * SFPI_TILE, T_ = 2 * SFPI_TILE, N_ = 3 * SFPI_TILE;
+     constexpr int X_ = 4 * SFPI_TILE, G_ = 5 * SFPI_TILE, B_ = 6 * SFPI_TILE;
+@@ -225,6 +239,29 @@
+     {
+ #pragma GCC unroll 0
+         for (int band = 0; band < 4; band++) {
++            if constexpr (kExtract) {
++                // gather_first remote slice: C holds the one-hot column selector E of partition j; c = m_j of each
++                // row, in every lane (8-lane all-reduce of m * E: one exact nonzero term), stored back over E (m_j
++                // is a DEST bf16: exact) so the rest of the body reads it like K_own
++                sfpi::vFloat e = sfpi::dst_reg[M_ + 0] * sfpi::dst_reg[C_ + 0] + sfpi::dst_reg[M_ + 1] * sfpi::dst_reg[C_ + 1];
++                if constexpr (cnc_slots_p == 4) {
++                    e += sfpi::dst_reg[M_ + 8] * sfpi::dst_reg[C_ + 8] + sfpi::dst_reg[M_ + 9] * sfpi::dst_reg[C_ + 9];
++                }
++                e += sfpi::vFloat(sfpi::subvec_shflror1(e));
++                {
++                    sfpi::vFloat t = sfpi::vFloat(sfpi::subvec_shflror1(e));
++                    t = sfpi::vFloat(sfpi::subvec_shflror1(t));
++                    e += t;
++                }
++                {
++                    sfpi::vFloat t = sfpi::vFloat(sfpi::subvec_shflror1(e));
++                    t = sfpi::vFloat(sfpi::subvec_shflror1(t));
++                    t = sfpi::vFloat(sfpi::subvec_shflror1(t));
++                    t = sfpi::vFloat(sfpi::subvec_shflror1(t));
++                    e += t;
++                }
++                sfpi::dst_reg[C_ + 0] = e;
++            }
+             // slot offsets (dst_reg units): +0 / +1 the two 8-column groups of the left face, +8 / +9 the right face.
+             // c = K_own is column-broadcast: the same per-row value in every slot of the band (loaded once).
+             sfpi::vFloat a, b;
+@@ -286,6 +323,12 @@
+             const sfpi::vFloat r = ckernel::sfpu::_calculate_sqrt_body_<APPROX, true /*RECIPROCAL*/, false>(v + eps);
+             // normalize the band's 4 x slots: ((x - K) - d) * rstd [* gamma] [+ beta] as (x - K) * rstd + (-d rstd)
+             const sfpi::vFloat ndr = -(d * r);
++            if constexpr (kKeep) {
++                cnc_keep(M_ + 0, r);
++                cnc_keep(T_ + 0, ndr);
++                sfpi::dst_reg += 2;
++                continue;
++            }
+             const sfpi::vFloat c = sfpi::dst_reg[C_ + 0];  // reloaded: not live across the rsqrt (8 lregs)
+ #define CNC_NORM(OFF)                                                                          \
+     {                                                                                          \
+@@ -313,6 +356,42 @@
+         }
+     }
+ }
++// gather_first split, pass B (after x landed): ((x - c) * r + ndr) [* gamma] [+ beta] with c from C (the extracted
++// shift) and r / ndr restored from pass A — the same expression as cnc_body's CNC_NORM
++template <bool kGamma, bool kBeta>
++sfpi_inline void cnc_norm_body(const uint32_t, const uint32_t) {
++    constexpr int M_ = 0 * SFPI_TILE, C_ = 1 * SFPI_TILE, T_ = 2 * SFPI_TILE;
++    constexpr int X_ = 4 * SFPI_TILE, G_ = 5 * SFPI_TILE, B_ = 6 * SFPI_TILE;
++#pragma GCC unroll 0
++    for (int band = 0; band < 4; band++) {
++        const sfpi::vFloat r = cnc_restore(M_ + 0);
++        const sfpi::vFloat ndr = cnc_restore(T_ + 0);
++        const sfpi::vFloat c = sfpi::dst_reg[C_ + 0];
++#define CNC_NORM(OFF)                                                                          \
++    {                                                                                          \
++        const sfpi::vFloat xv = sfpi::dst_reg[X_ + OFF];                                       \
++        sfpi::vFloat y = (xv - c) * r + ndr;                                                   \
++        if constexpr (kGamma && kBeta) {                                                       \
++            const sfpi::vFloat gv = sfpi::dst_reg[G_ + OFF];                                   \
++            const sfpi::vFloat bv = sfpi::dst_reg[B_ + OFF];                                   \
++            y = y * gv + bv;                                                                   \
++        } else if constexpr (kGamma) {                                                         \
++            const sfpi::vFloat gv = sfpi::dst_reg[G_ + OFF];                                   \
++            y = y * gv;                                                                        \
++        } else if constexpr (kBeta) {                                                          \
++            const sfpi::vFloat bv = sfpi::dst_reg[B_ + OFF];                                   \
++            y = y + bv;                                                                        \
++        }                                                                                      \
++        sfpi::dst_reg[X_ + OFF] = sfpi::convert<sfpi::vFloat16b>(y, sfpi::RoundMode::Nearest); \
++    }
++        CNC_NORM(0)
++        CNC_NORM(1)
++        CNC_NORM(8)
++        CNC_NORM(9)
++#undef CNC_NORM
++        sfpi::dst_reg += 2;
++    }
++}
+ #endif
+ 
+ struct LnCombTerms16 : TernaryOp<LnCombTerms16, Dst::D0, Dst::D1, Dst::D3, Dst::D0> {
+@@ -1233,13 +1312,16 @@
+ // goes through srcA as well, so the unpacker transpose loses nothing vs copy + transpose_dest), one SFPU pass
+ // (cnc_body), one pack. Requires cw == 1 (one x tile per row), gt == 1, 16-bit DEST (ln_k_is_m).
+ constexpr bool cnc_path = ln_fused_comb && ln_k_is_m && ln_fused_local;
++template <bool kRemote = false>
+ ALWI void ln_cnc(uint32_t crt, uint32_t inv_w_bits, uint32_t eps_bits) {
+     constexpr uint32_t dX = 4, dC = 1, dN = 3, dG = 5, dB = 6, dM = 0, dT = 2;
+     for (uint32_t r = 0; r < crt; ++r) {
+         tile_regs_acquire();
+-        reconfig_data_format_srca(cb_xs);
+-        copy_tile_to_dst_init_short(cb_xs);
+-        copy_tile(cb_xs, r, dX);
++        if constexpr (!kRemote) {
++            reconfig_data_format_srca(cb_xs);
++            copy_tile_to_dst_init_short(cb_xs);
++            copy_tile(cb_xs, r, dX);
++        }
+         reconfig_data_format_srca(cb_ln_shift);
+         copy_tile_to_dst_init_short(cb_ln_shift);
+         copy_tile(cb_ln_shift, r, dC);
+@@ -1267,11 +1349,32 @@
+         transpose_tile(cb_gather_rows, 0, dM);
+         cb_wait_front(cb_gather_rows, nstats_t);
+         transpose_tile(cb_gather_rows, 1, dT);
++        if constexpr (kRemote) {
++            // gather_first remote slice: x lands last (raw tiles from the peers): the combine runs first (pass A,
++            // r / ndr kept in DEST), only the normalize (pass B) waits for x
++            MATH((_llk_math_eltwise_unary_sfpu_params_(
++                cnc_body<has_gamma, has_beta, true, true>, 0, VectorMode::C, inv_w_bits, eps_bits)));
++            if (r == 0) {
++                AGRN_ZONE("c_comb_rem");
++            }
++            cb_wait_front(cb_xs, r + 1);
++            if (r == 0) {
++                AGRN_ZONE("c_x_in");
++            }
++            reconfig_data_format_srca(cb_xs);
++            copy_tile_to_dst_init_short(cb_xs);
++            copy_tile(cb_xs, r, dX);
++        }
+         if (r == 0) {
+             AGRN_ZONE("c_cnc_tr");
+         }
+-        MATH((_llk_math_eltwise_unary_sfpu_params_(
+-            cnc_body<has_gamma, has_beta>, 0, VectorMode::C, inv_w_bits, eps_bits)));
++        if constexpr (kRemote) {
++            MATH((_llk_math_eltwise_unary_sfpu_params_(
++                cnc_norm_body<has_gamma, has_beta>, 0, VectorMode::C, inv_w_bits, eps_bits)));
++        } else {
++            MATH((_llk_math_eltwise_unary_sfpu_params_(
++                cnc_body<has_gamma, has_beta>, 0, VectorMode::C, inv_w_bits, eps_bits)));
++        }
+         if (r == 0) {
+             AGRN_ZONE("c_cnc_sfpu");
+         }
+@@ -1288,6 +1391,25 @@
+ 
+ ALWI void ln_block(const WorkerId& w, FinalizeInvRms finalize, uint32_t inv_n_bits, uint32_t inv_w_bits, bool tail) {
+     const uint32_t crt = w.crt, cw = w.cw;
++#if defined(AGRN_GF)
++    if constexpr (cnc_path) {
++        if (w.s > 0) {
++            // gather_first remote slice: no local stats (the shift is extracted from the gathered m records), x
++            // waited inside the window after every other operand
++            cb_wait_front(cb_stat_consts, 1);
++            cb_wait_front(cb_ln_shift, crt);
++            wait_affine(cw);
++            ln_cnc<true>(crt, inv_w_bits, finalize.eps_bits);
++            pop_affine(cw);
++            {
++                AGRN_ZONE("c_norm_done");
++            }
++            cb_pop_front(cb_ln_shift, crt);
++            cb_pop_front(cb_xs, crt * cw);
++            return;
++        }
++    }
++#endif
+     cb_wait_front(cb_x, crt * cw);
+     if constexpr (ln_x_copy) {
+         eltwise_chain(
+--- a/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_reader.cpp
++++ b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_reader.cpp
+@@ -165,6 +165,8 @@
+             cb_reserve_back(cb_x_stats, x_tiles);  // the same shard, the local-stats pass's own view
+             cb_push_back(cb_x_stats, x_tiles);
+         }
++    } else if (w.s > 0) {
++        // gather_first: the raw x lands later (below, after the constants)
+     } else {
+         AGRN_ZONE("rd_x");
+         const auto x_acc = TensorAccessor(x_args, get_common_arg_val<uint32_t>(CRT_X_ADDR), x_page_bytes);
+@@ -221,7 +223,31 @@
+                     noc_async_read(g0_noc, get_write_ptr(cb_stat_consts) + t * f32_tile_bytes, f32_tile_bytes);
+                 }
+             }
++#if defined(AGRN_GF)
++            if (w.s > 0) {
++                // gather_first remote slice: cb_ln_shift = the one-hot column selector E (1.0 in column (p + s) % G
++                // of every row): compute extracts c = m_(p+s)%G from the gathered m tile (exact: K == m bit for bit)
++                // instead of running the local stats of the landed slice
++                cb_reserve_back(cb_ln_shift, w.crt);
++                for (uint32_t t = 0; t < w.crt; ++t) {
++                    noc_async_read(g0_noc, get_write_ptr(cb_ln_shift) + t * f32_tile_bytes, f32_tile_bytes);
++                }
++            }
++#endif
+             noc_async_read_barrier();
++#if defined(AGRN_GF)
++            if (w.s > 0) {
++                const uint32_t jsel = (p + w.s) % G;
++                for (uint32_t t = 0; t < w.crt; ++t) {
++                    volatile tt_l1_ptr uint32_t* e =
++                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_ln_shift) + t * f32_tile_bytes);
++                    for (uint32_t r = 0; r < TILE; ++r) {
++                        e[f32_tile_word(r, jsel)] = 0x3F800000u;
++                    }
++                }
++                cb_push_back(cb_ln_shift, w.crt);
++            }
++#endif
+         }
+         if constexpr (is_ln) {
+             if constexpr (pre_combine) {
+@@ -405,6 +431,17 @@
+             }
+         }
+     }
++    if (!x_sharded && w.s > 0) {
++        // gather_first: the raw x tiles of slice (p + s) % G land in cb_x (from its base: nothing pushed before) by
++        // the peers' ports (scatter packets); the chip's notifier port increments sem_raw once all of them landed.
++        // Re-armed here: the next call's tiles come only after this chip's next fence ready.
++        AGRN_ZONE("rd_land");
++        volatile tt_l1_ptr uint32_t* landed = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_raw));
++        cb_reserve_back(cb_x, w.crt * w.cw);
++        noc_semaphore_wait_min(landed, 1);
++        *landed = 0;
++        cb_push_back(cb_x, w.crt * w.cw);
++    }
+     if constexpr (st_dsplit) {
+         AGRN_ZONE("rd_direct_bwd");
+         stage_direct_bwd(w);  // direct own-entry staging: the bwd ports' copies over NoC0
+--- a/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_writer.cpp
++++ b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_writer.cpp
+@@ -65,7 +65,10 @@
+     constexpr auto dst_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
+     [[maybe_unused]] constexpr auto out_args = TensorAccessorArgs<dst_args.next_compile_time_args_offset()>();
+ 
+-    const uint32_t p = get_common_arg_val<uint32_t>(CRT_P);
++    const uint32_t p_own = get_common_arg_val<uint32_t>(CRT_P);
++    // gather_first: a remote-slice worker (w.s > 0) normalizes slice (p + s) % G: its gamma / beta columns and its
++    // output pages are that slice's; it publishes no records (its slice's owner did) and announces nothing
++    const uint32_t p = (p_own + w.s) % G;
+     const uint32_t table = get_write_ptr(cb_stats_table);  // same address on every core of every chip
+     const uint32_t fwd_hub = get_common_arg_val<uint32_t>(CRT_FWD_HUB);
+     const uint32_t bwd_hub = get_common_arg_val<uint32_t>(CRT_BWD_HUB);
+@@ -199,6 +202,13 @@
+         // it lands (m leaves while T is still being computed), one barrier at the end. ln_k_is_m: K = m bit-exactly,
+         // so the table carries no K record (nstats_t = 2; compute pushes no K tiles).
+         const uint32_t n = w.crt * nstats_pushed;
++        if (w.s > 0) {
++            // remote slice: no local stats (compute extracts the shift from the gathered records), no records
++            if (!affine_done) {
++                affine_finish_all();
++            }
++            goto store_own;
++        }
+         {
+             AGRN_ZONE("wr_wait_partial");
+             cb_wait_front(cb_partial, w.crt);
+@@ -300,6 +310,7 @@
+     }
+ 
+     // ---- store_own_block ----
++store_own:
+     {
+         {
+             AGRN_ZONE("wr_wait_out");
+@@ -344,9 +355,13 @@
+             }
+         }
+         noc_async_write_barrier();
++#if !defined(AGRN_GF)  // gather_first: the ports send raw x, nothing waits for the own pages
+         if constexpr (!own_pull) {
+             announce_own();  // the ports read the own pages back from the destination (or the staging)
+         }
++#else
++        (void)announce_own;
++#endif
+     }
+ 
+     // ---- assemble_block (R_U) ----
+--- a/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_port_reader.cpp
++++ b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_port_reader.cpp
+@@ -28,6 +28,58 @@
+     constexpr auto dst_args = TensorAccessorArgs<PORT_CT_ARGS>();
+ 
+     size_t a = 0;
++#if defined(AGRN_GF)
++    // gather_first: read my lane's raw x tiles (own slice, input pages) into cb_chunks right at kernel start, before
++    // the hub's stats multicast loop (which blocks until the stats round ends); the sender sends them after the fence
++    {
++        AGRN_ZONE("pr_raw_rd");
++        const uint32_t x_addr = get_arg_val<uint32_t>(a++);
++        const uint32_t n_raw = get_arg_val<uint32_t>(a++);
++        constexpr auto x_args = TensorAccessorArgs<TensorAccessorArgs<PORT_CT_ARGS>().next_compile_time_args_offset()>();
++        const auto xa = TensorAccessor(x_args, x_addr, page_bytes);
++        if (n_raw > 0) {
++            cb_reserve_back(cb_chunks, n_raw);
++            const uint32_t l1 = get_write_ptr(cb_chunks);
++            for (uint32_t i = 0; i < n_raw; ++i) {
++                noc_async_read(xa.get_noc_addr(get_arg_val<uint32_t>(a + i)), l1 + i * page_bytes, page_bytes);
++            }
++            noc_async_read_barrier();
++            cb_push_back(cb_chunks, n_raw);
++        }
++        a += n_raw;
++        // the chip's notifier (one non-hub port): per remote slice s (1..G-1), once its counter saw every sending
++        // link's flush increment, wake the slice's n_act workers (sem_raw), re-arm the counter (trace-safe: the next
++        // call's increments come after this chip's next fence)
++        const uint32_t notify = get_arg_val<uint32_t>(a++);
++        if (notify) {
++            AGRN_ZONE("pr_notify");
++            const uint32_t exp = get_arg_val<uint32_t>(a++);
++            const uint32_t n_sl = get_arg_val<uint32_t>(a++);
++            const uint32_t ml = a;  // per slice: multicast start, end (NoC xy), destinations
++            a += 3 * n_sl;
++            const uint32_t sem = get_semaphore(agrn::sem_raw);
++            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem) = 1;  // the multicast source word (unused here)
++            uint32_t done = 0;
++            const uint32_t all = (1u << n_sl) - 1u;
++            while (done != all) {
++                for (uint32_t s = 0; s < n_sl; ++s) {
++                    volatile tt_l1_ptr uint32_t* c =
++                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(agrn::sem_cnt0 + s));
++                    if (!((done >> s) & 1u) && *c >= exp) {
++                        *c = 0;
++                        const uint32_t m0 = get_arg_val<uint32_t>(ml + 3 * s), m1 = get_arg_val<uint32_t>(ml + 3 * s + 1);
++                        noc_semaphore_set_multicast(
++                            sem,
++                            get_noc_multicast_addr(m0 & 0xFFFF, m0 >> 16, m1 & 0xFFFF, m1 >> 16, sem),
++                            get_arg_val<uint32_t>(ml + 3 * s + 2));
++                        done |= 1u << s;
++                    }
++                }
++            }
++            noc_async_write_barrier();
++        }
++    }
++#endif
+     const uint32_t dst_addr = get_arg_val<uint32_t>(a++);
+     const uint32_t first_bank = get_arg_val<uint32_t>(a++);
+     const uint32_t bank_stride = get_arg_val<uint32_t>(a++);
+--- a/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_port_sender.cpp
++++ b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_port_sender.cpp
+@@ -42,6 +42,11 @@
+ // 2 hops; increments on the far chip's receiving port counter). Measured on 640x32 LN: near-first and fabric multicast
+ // were slower / equal. Every far-sending port waits the far chip's 2-hop ready once (the stats far fence, extended)
+ // and re-arms it at the end.
++#if defined(AGRN_GF_PACK)
++constexpr uint32_t raw_pack = AGRN_GF_PACK;  // raw tiles per packet (scatter chunks, <= 4)
++#else
++constexpr uint32_t raw_pack = 4;
++#endif
+ #if defined(AGRN_FAR_MODE)
+ constexpr uint32_t far_mode = AGRN_FAR_MODE;
+ #else
+@@ -90,6 +95,20 @@
+     static_assert(num_headers >= 1 && num_headers <= 12, "packet header pool: <= 12 headers per RISC");
+ 
+     size_t a = 0;
++#if defined(AGRN_GF)
++    // gather_first: my raw x tiles (in cb_chunks, pushed by the reader in this order), per tile: the peer's worker
++    // NoC xy, the far chip's worker NoC xy (far-dup ports), the landing offset in that worker's cb_x
++    const uint32_t n_raw = get_arg_val<uint32_t>(a++);
++    const uint32_t raw_idx = a;
++    a += 3 * n_raw;
++    // the receiving chips' notifier counters of my slice: near (peer) and far (NoC xy, L1 address)
++    const uint32_t raw_nn_xy = get_arg_val<uint32_t>(a++);
++    const uint32_t raw_nn_addr = get_arg_val<uint32_t>(a++);  // semaphore id
++    const uint32_t raw_fn_xy = get_arg_val<uint32_t>(a++);
++    const uint32_t raw_fn_addr = get_arg_val<uint32_t>(a++);  // semaphore id
++#else
++    constexpr uint32_t n_raw = 0;
++#endif
+     const uint32_t dst_addr = get_arg_val<uint32_t>(a++);
+     const uint32_t first_bank = get_arg_val<uint32_t>(a++);
+     const uint32_t bank_stride = get_arg_val<uint32_t>(a++);
+@@ -226,7 +245,7 @@
+             }
+             bank_pitch = static_cast<uint32_t>(dst.get_noc_addr(nb, 0, 0) - dst.get_noc_addr(0, 0, 0));
+         }
+-        if (n_entries_args > 0 || n_stats > 0) {
++        if (n_entries_args > 0 || n_stats > 0 || n_raw > 0) {
+             volatile tt_l1_ptr uint32_t* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ready_addr);
+             AGRN_ZONE("ps_fence_wait");
+             noc_semaphore_wait_min(ready, 1);
+@@ -236,7 +255,7 @@
+         bool far_waited_stats = false;  // AGRN_FAR_MODE: the stats far send already consumed this call's far ready
+         // ---- exchange_stats ----
+         // the hubs' near sends, and the far send (STATS_DIRECT_FAR) on a hub or on the far route's link-1 port
+-        if (n_stats > 0) {
++        auto do_stats = [&]() {
+             volatile tt_l1_ptr uint32_t* records =
+                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(agrn::sem_records_local));
+             {
+@@ -285,12 +304,140 @@
+                     far_end();
+                 }
+             }
++#if !defined(AGRN_GF)
+             if (far_sent && !bulk_far) {
+                 noc_semaphore_inc(get_noc_addr(far_ready_addr), 0u - 1u);  // re-arm (trace-safe)
+                 noc_async_atomic_barrier();
+             }
++#endif
+             far_waited_stats = far_sent;
++        };
++#if !defined(AGRN_GF)
++        if (n_stats > 0) {
++            do_stats();
++        }
++#else
++        // ---- gather_first: raw x to the peers' (and the far chip's) workers, in the stats round's shadow ----
++        // My lane's raw x tiles go as scatter packets of up to raw_pack tiles, one chunk per destination worker's cb_x
++        // (no receive-side kernel), then ONE header-only flush increment of the receiving chip's notifier counter of
++        // my slice, which wakes the slice's workers with one multicast. One packet per tile with a fused increment
++        // was measured slower (2 KB packets are fabric-latency bound: target 15.29 us flushed, 12.47 us unflushed).
++        // The stats sends (once the records are local) preempt the raw packets between two packets.
++        // Raw fabric API on purpose (capability): no kernel_lib / fabric helper scatters one-tile chunks to per-tile
++        // destination cores on two routes (peer, 2-hop far) from one port CB.
++        bool stats_pending = n_stats > 0;
++        volatile tt_l1_ptr uint32_t* records_l =
++            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(agrn::sem_records_local));
++        bool far_taken = false;
++        if (n_raw > 0) {
++            AGRN_ZONE("ps_raw");
++            const bool raw_far = bulk_far;  // this port duplicates its tiles to the far chip
++            const uint32_t land = get_write_ptr(agrn::cb_x);       // same address on every core of every chip
++            constexpr uint32_t NFR = (12 - num_headers - 1) < group ? (12 - num_headers - 1) : group;
++            volatile tt_l1_ptr PACKET_HEADER_TYPE* rf[NFR];
++            rf[0] = far_hdr;
++            if (raw_far) {
++                for (uint32_t h = 1; h < NFR; ++h) {
++                    rf[h] = PacketHeaderPool::allocate_header();
++                    volatile tt_l1_ptr uint32_t* t = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rf[h]);
++                    volatile tt_l1_ptr uint32_t* fw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rf[0]);
++                    for (uint32_t i = 0; i < sizeof(PACKET_HEADER_TYPE) / 4; ++i) {
++                        t[i] = fw[i];
++                    }
++                }
++            }
++            uint32_t hn = 0, fn = 0, hdirty = 0;
++            const uint32_t src0 = get_read_ptr(cb_chunks);
++            // v2: scatter packets of up to raw_pack tiles (one chunk per destination worker), no per-tile increment;
++            // after the lane's last packet ONE header-only increment (flush: lands after the writes) of the
++            // receiving chip's notifier counter of my slice (the notifier then wakes the slice's workers)
++            auto fill = [&](volatile tt_l1_ptr PACKET_HEADER_TYPE* h, uint32_t i0, uint32_t nt, uint32_t which) {
++                uint64_t d[4];
++                uint16_t sz[4];
++                for (uint32_t t = 0; t < nt; ++t) {
++                    const uint32_t xy = get_arg_val<uint32_t>(raw_idx + 3 * (i0 + t) + which);
++                    const uint32_t off = get_arg_val<uint32_t>(raw_idx + 3 * (i0 + t) + 2);
++                    d[t] = get_noc_addr(xy & 0xFFFF, xy >> 16, land + off);
++                    sz[t] = static_cast<uint16_t>(page_bytes);
++                }
++                if (nt == 1) {
++                    h->to_noc_unicast_write(NocUnicastCommandHeader{d[0]}, page_bytes);
++                } else {
++                    h->to_noc_unicast_scatter_write(
++                        NocUnicastScatterCommandHeader(d, sz, static_cast<uint8_t>(nt)), nt * page_bytes);
++                }
++            };
++            for (uint32_t i = 0; i < n_raw; i += raw_pack) {
++                const uint32_t nt = (n_raw - i) < raw_pack ? n_raw - i : raw_pack;
++                if (stats_pending && *records_l >= n_active) {
++                    noc_async_writes_flushed();  // hdrs[0] / far_hdr are rewritten by the stats sends
++                    hdirty = 0;
++                    do_stats();
++                    stats_pending = false;
++                }
++                cb_wait_front(cb_chunks, i + nt);
++                const uint32_t src = src0 + i * page_bytes;
++                if (raw_far) {
++                    if (!far_taken) {
++                        if (!far_waited_stats) {
++                            AGRN_ZONE("ps_far_ready");
++                            noc_semaphore_wait_min(
++                                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(far_ready_addr), 1);
++                        }
++                        far_taken = true;
++                    }
++                    const uint32_t hk = fn;
++                    fn = (fn + 1 == NFR) ? 0 : fn + 1;
++                    if (hdirty & (1u << (16 + hk))) {
++                        noc_async_writes_flushed();
++                        hdirty = 0;
++                    }
++                    hdirty |= 1u << (16 + hk);
++                    volatile tt_l1_ptr PACKET_HEADER_TYPE* fh = rf[hk];
++                    fill(fh, i, nt, 1);
++                    conn.wait_for_empty_write_slot();
++                    conn.send_current_slot_non_blocking(src, nt * page_bytes, reinterpret_cast<uint32_t>(fh));
++                }
++                {
++                    const uint32_t hk = hn;
++                    hn = (hn + 1 == num_headers) ? 0 : hn + 1;
++                    if (hdirty & (1u << hk)) {
++                        noc_async_writes_flushed();
++                        hdirty = 0;
++                    }
++                    hdirty |= 1u << hk;
++                    volatile tt_l1_ptr PACKET_HEADER_TYPE* nh = hdrs[hk];
++                    fill(nh, i, nt, 0);
++                    conn.wait_for_empty_write_slot();
++                    conn.send_current_slot_non_blocking(src, nt * page_bytes, reinterpret_cast<uint32_t>(nh));
++                }
++            }
++            // the notifier increments (header-only, flush), far first
++            noc_async_writes_flushed();
++            if (raw_far) {
++                rf[0]->to_noc_unicast_atomic_inc(NocUnicastAtomicIncCommandHeader{
++                    get_noc_addr(raw_fn_xy & 0xFFFF, raw_fn_xy >> 16, get_semaphore(raw_fn_addr)), 1, true});
++                conn.wait_for_empty_write_slot();
++                conn.send_payload_flush_blocking_from_address(
++                    reinterpret_cast<uint32_t>(rf[0]), sizeof(PACKET_HEADER_TYPE));
++            }
++            hdrs[0]->to_noc_unicast_atomic_inc(NocUnicastAtomicIncCommandHeader{
++                get_noc_addr(raw_nn_xy & 0xFFFF, raw_nn_xy >> 16, get_semaphore(raw_nn_addr)), 1, true});
++            conn.wait_for_empty_write_slot();
++            conn.send_payload_flush_blocking_from_address(
++                reinterpret_cast<uint32_t>(hdrs[0]), sizeof(PACKET_HEADER_TYPE));
++            noc_async_writes_flushed();
++            cb_pop_front(cb_chunks, n_raw);
+         }
++        if (stats_pending) {
++            noc_async_writes_flushed();
++            do_stats();
++        }
++        if (far_taken || far_waited_stats) {
++            noc_semaphore_inc(get_noc_addr(far_ready_addr), 0u - 1u);  // re-arm (trace-safe): one ready per call
++            noc_async_atomic_barrier();
++        }
++#endif
+         // ---- announce_stats_ready ----
+         if (is_hub) {
+             {
+@@ -568,7 +715,11 @@
+         }
+         noc_async_writes_flushed();
+         if constexpr (far_mode != 0) {
++#if defined(AGRN_GF)
++            if (false) {  // gather_first: re-armed after the raw sends
++#else
+             if (bulk_far && (n_entries > 0 || far_waited_stats)) {
++#endif
+                 noc_semaphore_inc(get_noc_addr(far_ready_addr), 0u - 1u);  // re-arm (trace-safe)
+                 noc_async_atomic_barrier();
+             }

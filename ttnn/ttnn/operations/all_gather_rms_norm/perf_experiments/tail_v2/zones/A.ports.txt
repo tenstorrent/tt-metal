@@ -1,0 +1,4 @@
+Traceback (most recent call last):
+  File "/data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/ttnn/ttnn/operations/all_gather_rms_norm/perf_experiments/tail_v2/zports.py", line 9, in <module>
+    with open(path) as f:
+FileNotFoundError: [Errno 2] No such file or directory: '/data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/ttnn/ttnn/operations/all_gather_rms_norm/perf_experiments/tail_v2/prof/A/.logs/profile_log_device.csv'

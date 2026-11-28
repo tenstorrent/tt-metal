@@ -74,6 +74,10 @@ constexpr uint32_t sem_pre = 6;        // row owner: one inc per member (its rec
 constexpr uint32_t sem_final = 7;      // member: one inc per row owner (its final records are in my final table)
 constexpr uint32_t sem_direct = 8;     // port: one inc per worker with direct own pages in my lane
 constexpr uint32_t sem_out_local = 9;  // worker: writer -> own reader, the normalized block is packed (direct split)
+// gather_first (AGRN_GF): remote-slice worker — one inc per landed raw x tile (fabric fused write + inc from a peer
+// port)
+constexpr uint32_t sem_raw = 10;
+constexpr uint32_t sem_cnt0 = 11;  // gather_first notifier (one port core): counters of slices 1..3 (ids 11..13)
 
 constexpr uint32_t RECORD_BYTES = 128;  // 32 fp32 values: column 0 of one stat tile (one value per row)
 
@@ -86,6 +90,7 @@ struct WorkerId {
     uint32_t crt;        // tile-rows of the group
     uint32_t w_start;    // first local tile-column of the member
     uint32_t cw;         // tile-columns of the member
+    uint32_t s;          // gather_first: slice offset (0 = own slice; s > 0: normalizes slice (p + s) % G, landed raw)
 };
 
 // Worker from its index in the ordered worker list. last_crt: tile-rows of the last group (a ragged last shard).

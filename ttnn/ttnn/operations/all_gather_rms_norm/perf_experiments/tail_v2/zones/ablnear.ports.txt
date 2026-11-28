@@ -1,0 +1,37 @@
+=== chip 0
+  wr_wait_out    start med   2.82 end med  13.04 max  13.09
+  wr_stage       start med  13.08 end med  13.78 max  13.91
+  wr_stage_bar   start med  13.29 end med  13.35 max  13.54
+  wr_stage_inc   start med  13.37 end med  13.77 max  13.89
+  wr_own         start med  13.82 end med  14.60 max  14.85
+  core ('12', '2'): pr_own_first[0.83-0.85] ps_far_ready[5.88-8.57] pr_direct_wait[2.04-13.69] pr_push0[13.73-13.78] ps_cbw[9.63-13.85] ps_own_pkt0[13.88-13.90] ps_slot[14.10-14.13] ps_send[14.16-14.30] pr_arr[13.97-14.31] ps_far[13.99-14.33] ps_slot[14.43-14.46] ps_send[14.50-14.64] ps_near[14.36-14.66] ps_cbw[14.70-14.73] ps_slot[14.93-14.96] ps_send[14.98-15.11] ps_far[14.81-15.13] ps_slot[15.24-15.27] ps_send[15.29-15.42] ps_near[15.16-15.43] ps_flush[15.47-15.51] pr_arr[14.34-16.73]
+  core ('13', '2'): pr_own_first[0.84-0.85] pr_direct_wait[2.03-13.78] pr_push0[13.82-13.87] ps_cbw[2.99-13.94] ps_own_pkt0[13.97-13.98] ps_slot[14.14-14.17] ps_send[14.21-14.35] ps_near[14.06-14.37] ps_cbw[14.40-14.43] ps_slot[14.61-14.64] ps_send[14.66-14.78] ps_near[14.52-14.80] ps_flush[14.84-14.88] pr_arr[14.05-16.52]
+  core ('3', '2'): pr_own_first[11.93-11.95] pr_direct_wait[13.12-13.76] pr_push0[13.80-13.85] ps_cbw[11.34-13.92] ps_own_pkt0[13.95-13.96] ps_slot[14.12-14.15] ps_send[14.18-14.33] ps_near[14.05-14.34] ps_cbw[14.38-14.41] ps_slot[14.57-14.61] ps_send[14.63-14.75] ps_near[14.49-14.77] ps_flush[14.81-14.85] pr_arr[14.04-16.24]
+  core ('4', '2'): pr_own_first[6.50-6.52] ps_far_ready[6.98-8.03] pr_direct_wait[7.69-13.65] pr_push0[13.69-13.74] ps_cbw[8.15-13.81] ps_own_pkt0[13.84-13.85] ps_slot[14.05-14.08] ps_send[14.11-14.25] ps_far[13.94-14.28] pr_arr[13.92-14.35] ps_slot[14.39-14.42] ps_send[14.45-14.60] ps_near[14.31-14.62] ps_cbw[14.66-14.69] ps_slot[14.89-14.93] ps_send[14.95-15.07] ps_far[14.77-15.10] ps_slot[15.21-15.24] ps_send[15.27-15.39] ps_near[15.12-15.41] ps_flush[15.44-15.49] pr_arr[14.37-16.82]
+=== chip 1
+  wr_wait_out    start med   2.81 end med  12.51 max  12.56
+  wr_stage       start med  12.55 end med  13.30 max  13.38
+  wr_stage_bar   start med  12.76 end med  12.83 max  13.09
+  wr_stage_inc   start med  12.85 end med  13.29 max  13.37
+  wr_own         start med  13.33 end med  14.12 max  14.32
+  core ('13', '2'): pr_own_first[0.86-0.88] pr_direct_wait[2.05-13.14] pr_push0[13.18-13.24] ps_cbw[3.54-13.30] ps_own_pkt0[13.33-13.35] ps_slot[13.51-13.55] ps_send[13.58-13.72] ps_near[13.43-13.74] ps_cbw[13.78-13.81] ps_slot[13.98-14.01] ps_send[14.04-14.15] ps_near[13.89-14.17] ps_flush[14.21-14.26] pr_arr[13.42-16.91]
+  core ('3', '2'): pr_own_first[11.39-11.41] pr_direct_wait[12.57-13.12] pr_push0[13.16-13.21] ps_cbw[10.79-13.28] ps_own_pkt0[13.31-13.32] ps_slot[13.48-13.52] ps_send[13.55-13.69] ps_near[13.40-13.71] ps_cbw[13.75-13.78] ps_slot[13.95-13.98] ps_send[14.01-14.12] ps_near[13.86-14.14] ps_flush[14.18-14.23] pr_arr[13.39-16.77]
+  core ('6', '2'): pr_own_first[10.01-10.02] ps_far_ready[10.05-10.09] pr_direct_wait[11.20-13.25] pr_push0[13.29-13.34] ps_cbw[10.21-13.41] ps_own_pkt0[13.44-13.45] ps_slot[13.66-13.69] ps_send[13.72-13.85] ps_far[13.54-13.89] ps_slot[13.99-14.03] ps_send[14.06-14.20] ps_near[13.92-14.22] ps_cbw[14.26-14.29] ps_slot[14.49-14.53] ps_send[14.55-14.67] ps_far[14.37-14.70] ps_slot[14.81-14.84] ps_send[14.86-14.99] ps_near[14.72-15.01] ps_flush[15.04-15.08] pr_arr[13.53-16.65] pr_arr[16.67-17.86]
+=== chip 2
+  wr_wait_out    start med   2.75 end med   7.11 max   7.15
+  wr_stage       start med   7.16 end med   7.82 max   8.04
+  wr_stage_bar   start med   7.37 end med   7.43 max   7.68
+  wr_stage_inc   start med   7.45 end med   7.81 max   8.02
+  wr_own         start med   7.86 end med   8.63 max   8.84
+  core ('12', '2'): pr_own_first[0.81-0.83] ps_far_ready[3.45-3.48] pr_direct_wait[2.00-7.76] pr_push0[7.79-7.85] ps_cbw[4.53-7.92] ps_own_pkt0[7.95-7.96] ps_slot[8.16-8.20] ps_send[8.22-8.36] ps_far[8.05-8.40] ps_slot[8.50-8.54] ps_send[8.57-8.71] ps_near[8.42-8.73] ps_cbw[8.77-8.80] ps_slot[9.00-9.03] ps_send[9.06-9.19] ps_far[8.88-9.21] ps_slot[9.33-9.36] ps_send[9.38-9.51] ps_near[9.24-9.53] ps_flush[9.56-9.60] pr_arr[8.03-10.08] pr_arr[10.11-11.73]
+  core ('4', '2'): ps_far_ready[4.65-4.68] pr_own_first[4.75-4.77] pr_direct_wait[5.92-7.73] pr_push0[7.76-7.82] ps_cbw[4.81-7.88] ps_own_pkt0[7.91-7.93] ps_slot[8.13-8.17] ps_send[8.19-8.33] ps_far[8.02-8.36] ps_slot[8.47-8.50] ps_send[8.53-8.68] ps_near[8.39-8.70] ps_cbw[8.75-8.78] ps_slot[8.97-9.01] ps_send[9.03-9.15] ps_far[8.86-9.18] ps_slot[9.28-9.32] ps_send[9.34-9.46] ps_near[9.20-9.48] ps_flush[9.52-9.56] pr_arr[8.00-9.90] pr_arr[9.93-11.64]
+  core ('6', '2'): pr_own_first[6.00-6.01] pr_direct_wait[7.17-7.80] pr_push0[7.83-7.89] ps_cbw[5.39-7.95] ps_own_pkt0[7.98-8.00] ps_slot[8.16-8.20] ps_send[8.23-8.37] ps_near[8.08-8.39] ps_cbw[8.42-8.46] ps_slot[8.62-8.66] ps_send[8.68-8.80] ps_near[8.54-8.81] ps_flush[8.85-8.90] pr_arr[8.07-9.78]
+=== chip 3
+  wr_wait_out    start med   2.78 end med  10.00 max  10.04
+  wr_stage       start med  10.04 end med  10.73 max  10.87
+  wr_stage_bar   start med  10.25 end med  10.31 max  10.59
+  wr_stage_inc   start med  10.33 end med  10.71 max  10.86
+  wr_own         start med  10.76 end med  11.54 max  11.74
+  core ('12', '2'): pr_own_first[0.83-0.85] pr_direct_wait[2.03-10.66] pr_push0[10.70-10.75] ps_cbw[5.46-10.82] ps_own_pkt0[10.85-10.86] ps_slot[11.03-11.06] ps_send[11.10-11.24] ps_near[10.95-11.26] ps_cbw[11.30-11.33] ps_slot[11.49-11.53] ps_send[11.55-11.67] ps_near[11.41-11.69] ps_flush[11.73-11.77] pr_arr[10.94-13.80]
+  core ('4', '2'): pr_own_first[5.90-5.92] pr_direct_wait[7.09-10.57] pr_push0[10.60-10.66] ps_cbw[5.86-10.72] ps_own_pkt0[10.75-10.77] ps_slot[10.93-10.97] ps_send[11.00-11.14] ps_near[10.85-11.16] ps_cbw[11.19-11.23] ps_slot[11.39-11.43] ps_send[11.45-11.57] ps_near[11.31-11.59] ps_flush[11.63-11.67] pr_arr[10.84-13.64]
+  core ('6', '2'): ps_far_ready[8.80-8.84] pr_own_first[8.89-8.91] pr_direct_wait[10.08-10.75] pr_push0[10.79-10.84] ps_cbw[8.97-10.91] ps_own_pkt0[10.94-10.96] ps_slot[11.16-11.20] ps_send[11.22-11.36] ps_far[11.05-11.39] ps_slot[11.49-11.53] ps_send[11.56-11.70] ps_near[11.42-11.72] ps_cbw[11.76-11.79] ps_slot[11.99-12.03] ps_send[12.05-12.17] ps_far[11.87-12.20] ps_slot[12.30-12.33] ps_send[12.36-12.48] ps_near[12.22-12.50] pr_arr[11.03-12.52] ps_flush[12.54-12.58] pr_arr[12.55-13.24]

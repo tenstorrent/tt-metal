@@ -173,6 +173,28 @@ inline WorkerId my_worker_id() {
         }
         idx = lin - before;
     }
+#if defined(AGRN_GF)
+    // gather_first: the cores of slice s's rectangle (common args: x0, y0, w, h per s = 1..G-1, row-major index i <
+    // n_act) normalize slice (p + s) % G of worker i's row-group, from the raw x tiles the peers' ports land in their
+    // cb_x (the chip's notifier multicasts sem_raw over the rectangle once the slice landed)
+    constexpr uint32_t n_act = n_groups * K;
+    if (idx >= n_act) {
+        const uint32_t lx = get_absolute_logical_x(), ly = get_absolute_logical_y();
+        for (uint32_t s = 1; s < G; ++s) {
+            const uint32_t b = AGRN_GF_RECT_IDX + 4 * (s - 1);
+            const uint32_t x0 = get_common_arg_val<uint32_t>(b), y0 = get_common_arg_val<uint32_t>(b + 1);
+            const uint32_t rw = get_common_arg_val<uint32_t>(b + 2), rh = get_common_arg_val<uint32_t>(b + 3);
+            if (lx >= x0 && lx < x0 + rw && ly >= y0 && ly < y0 + rh) {
+                const uint32_t i = (ly - y0) * rw + (lx - x0);
+                if (i < n_act) {
+                    WorkerId w = worker_from_idx(i, K, n_groups, rows_hi, big, cw_nom, Wlt, last_crt);
+                    w.s = s;
+                    return w;
+                }
+            }
+        }
+    }
+#endif
     return worker_from_idx(idx, K, n_groups, rows_hi, big, cw_nom, Wlt, last_crt);
 }
 
@@ -295,8 +317,11 @@ inline void stage_direct_bwd(const WorkerId& w) {
             }
         }
     }
-    noc_async_write_barrier();
+    // the copies only need to have left this core before the increments: same NoC / VC / route to the same port
+    // cores, so they land in order; the write acks are collected after the increments (Perf 2 tail_v2)
+    noc_async_writes_flushed();
     inc_direct(lanes, 1, 2);
+    noc_async_write_barrier();
     noc_async_atomic_barrier();
 }
 
@@ -345,7 +370,13 @@ inline void stage_dist_block(const WorkerId& w, uint32_t p) {
     }
     {
         AGRN_ZONE("wr_stage_bar");
-        noc_async_write_barrier();
+        if constexpr (st_all_direct) {
+            // every write went to the port cores the increments below go to (same NoC / VC / route: in order); the
+            // acks are collected by the own write's barrier (Perf 2 tail_v2)
+            noc_async_writes_flushed();
+        } else {
+            noc_async_write_barrier();
+        }
     }
     AGRN_ZONE("wr_stage_inc");
     if constexpr (st_direct) {

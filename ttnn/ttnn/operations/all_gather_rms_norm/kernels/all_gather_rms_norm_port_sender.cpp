@@ -42,6 +42,11 @@ using namespace agrn_port;
 // 2 hops; increments on the far chip's receiving port counter). Measured on 640x32 LN: near-first and fabric multicast
 // were slower / equal. Every far-sending port waits the far chip's 2-hop ready once (the stats far fence, extended)
 // and re-arms it at the end.
+#if defined(AGRN_GF_PACK)
+constexpr uint32_t raw_pack = AGRN_GF_PACK;  // raw tiles per packet (scatter chunks, <= 4)
+#else
+constexpr uint32_t raw_pack = 4;
+#endif
 #if defined(AGRN_FAR_MODE)
 constexpr uint32_t far_mode = AGRN_FAR_MODE;
 #else
@@ -90,6 +95,20 @@ void kernel_main() {
     static_assert(num_headers >= 1 && num_headers <= 12, "packet header pool: <= 12 headers per RISC");
 
     size_t a = 0;
+#if defined(AGRN_GF)
+    // gather_first: my raw x tiles (in cb_chunks, pushed by the reader in this order), per tile: the peer's worker
+    // NoC xy, the far chip's worker NoC xy (far-dup ports), the landing offset in that worker's cb_x
+    const uint32_t n_raw = get_arg_val<uint32_t>(a++);
+    const uint32_t raw_idx = a;
+    a += 3 * n_raw;
+    // the receiving chips' notifier counters of my slice: near (peer) and far (NoC xy, L1 address)
+    const uint32_t raw_nn_xy = get_arg_val<uint32_t>(a++);
+    const uint32_t raw_nn_addr = get_arg_val<uint32_t>(a++);  // semaphore id
+    const uint32_t raw_fn_xy = get_arg_val<uint32_t>(a++);
+    const uint32_t raw_fn_addr = get_arg_val<uint32_t>(a++);  // semaphore id
+#else
+    constexpr uint32_t n_raw = 0;
+#endif
     const uint32_t dst_addr = get_arg_val<uint32_t>(a++);
     const uint32_t first_bank = get_arg_val<uint32_t>(a++);
     const uint32_t bank_stride = get_arg_val<uint32_t>(a++);
@@ -226,7 +245,7 @@ void kernel_main() {
             }
             bank_pitch = static_cast<uint32_t>(dst.get_noc_addr(nb, 0, 0) - dst.get_noc_addr(0, 0, 0));
         }
-        if (n_entries_args > 0 || n_stats > 0) {
+        if (n_entries_args > 0 || n_stats > 0 || n_raw > 0) {
             volatile tt_l1_ptr uint32_t* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ready_addr);
             AGRN_ZONE("ps_fence_wait");
             noc_semaphore_wait_min(ready, 1);
@@ -236,7 +255,7 @@ void kernel_main() {
         bool far_waited_stats = false;  // AGRN_FAR_MODE: the stats far send already consumed this call's far ready
         // ---- exchange_stats ----
         // the hubs' near sends, and the far send (STATS_DIRECT_FAR) on a hub or on the far route's link-1 port
-        if (n_stats > 0) {
+        auto do_stats = [&]() {
             volatile tt_l1_ptr uint32_t* records =
                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(agrn::sem_records_local));
             {
@@ -285,12 +304,139 @@ void kernel_main() {
                     far_end();
                 }
             }
+#if !defined(AGRN_GF)
             if (far_sent && !bulk_far) {
                 noc_semaphore_inc(get_noc_addr(far_ready_addr), 0u - 1u);  // re-arm (trace-safe)
                 noc_async_atomic_barrier();
             }
+#endif
             far_waited_stats = far_sent;
+        };
+#if !defined(AGRN_GF)
+        if (n_stats > 0) {
+            do_stats();
         }
+#else
+        // ---- gather_first: raw x to the peers' (and the far chip's) workers, in the stats round's shadow ----
+        // My lane's raw x tiles go as scatter packets of up to raw_pack tiles, one chunk per destination worker's cb_x
+        // (no receive-side kernel), then ONE header-only flush increment of the receiving chip's notifier counter of
+        // my slice, which wakes the slice's workers with one multicast. One packet per tile with a fused increment
+        // was measured slower (2 KB packets are fabric-latency bound: target 15.29 us flushed, 12.47 us unflushed).
+        // The stats sends (once the records are local) preempt the raw packets between two packets.
+        // Raw fabric API on purpose (capability): no kernel_lib / fabric helper scatters one-tile chunks to per-tile
+        // destination cores on two routes (peer, 2-hop far) from one port CB.
+        bool stats_pending = n_stats > 0;
+        volatile tt_l1_ptr uint32_t* records_l =
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(agrn::sem_records_local));
+        bool far_taken = false;
+        if (n_raw > 0) {
+            AGRN_ZONE("ps_raw");
+            const bool raw_far = bulk_far;                    // this port duplicates its tiles to the far chip
+            const uint32_t land = get_write_ptr(agrn::cb_x);  // same address on every core of every chip
+            constexpr uint32_t NFR = (12 - num_headers - 1) < group ? (12 - num_headers - 1) : group;
+            volatile tt_l1_ptr PACKET_HEADER_TYPE* rf[NFR];
+            rf[0] = far_hdr;
+            if (raw_far) {
+                for (uint32_t h = 1; h < NFR; ++h) {
+                    rf[h] = PacketHeaderPool::allocate_header();
+                    volatile tt_l1_ptr uint32_t* t = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rf[h]);
+                    volatile tt_l1_ptr uint32_t* fw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rf[0]);
+                    for (uint32_t i = 0; i < sizeof(PACKET_HEADER_TYPE) / 4; ++i) {
+                        t[i] = fw[i];
+                    }
+                }
+            }
+            uint32_t hn = 0, fn = 0, hdirty = 0;
+            const uint32_t src0 = get_read_ptr(cb_chunks);
+            // v2: scatter packets of up to raw_pack tiles (one chunk per destination worker), no per-tile increment;
+            // after the lane's last packet ONE header-only increment (flush: lands after the writes) of the
+            // receiving chip's notifier counter of my slice (the notifier then wakes the slice's workers)
+            auto fill = [&](volatile tt_l1_ptr PACKET_HEADER_TYPE* h, uint32_t i0, uint32_t nt, uint32_t which) {
+                uint64_t d[4];
+                uint16_t sz[4];
+                for (uint32_t t = 0; t < nt; ++t) {
+                    const uint32_t xy = get_arg_val<uint32_t>(raw_idx + 3 * (i0 + t) + which);
+                    const uint32_t off = get_arg_val<uint32_t>(raw_idx + 3 * (i0 + t) + 2);
+                    d[t] = get_noc_addr(xy & 0xFFFF, xy >> 16, land + off);
+                    sz[t] = static_cast<uint16_t>(page_bytes);
+                }
+                if (nt == 1) {
+                    h->to_noc_unicast_write(NocUnicastCommandHeader{d[0]}, page_bytes);
+                } else {
+                    h->to_noc_unicast_scatter_write(
+                        NocUnicastScatterCommandHeader(d, sz, static_cast<uint8_t>(nt)), nt * page_bytes);
+                }
+            };
+            for (uint32_t i = 0; i < n_raw; i += raw_pack) {
+                const uint32_t nt = (n_raw - i) < raw_pack ? n_raw - i : raw_pack;
+                if (stats_pending && *records_l >= n_active) {
+                    noc_async_writes_flushed();  // hdrs[0] / far_hdr are rewritten by the stats sends
+                    hdirty = 0;
+                    do_stats();
+                    stats_pending = false;
+                }
+                cb_wait_front(cb_chunks, i + nt);
+                const uint32_t src = src0 + i * page_bytes;
+                if (raw_far) {
+                    if (!far_taken) {
+                        if (!far_waited_stats) {
+                            AGRN_ZONE("ps_far_ready");
+                            noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(far_ready_addr), 1);
+                        }
+                        far_taken = true;
+                    }
+                    const uint32_t hk = fn;
+                    fn = (fn + 1 == NFR) ? 0 : fn + 1;
+                    if (hdirty & (1u << (16 + hk))) {
+                        noc_async_writes_flushed();
+                        hdirty = 0;
+                    }
+                    hdirty |= 1u << (16 + hk);
+                    volatile tt_l1_ptr PACKET_HEADER_TYPE* fh = rf[hk];
+                    fill(fh, i, nt, 1);
+                    conn.wait_for_empty_write_slot();
+                    conn.send_current_slot_non_blocking(src, nt * page_bytes, reinterpret_cast<uint32_t>(fh));
+                }
+                {
+                    const uint32_t hk = hn;
+                    hn = (hn + 1 == num_headers) ? 0 : hn + 1;
+                    if (hdirty & (1u << hk)) {
+                        noc_async_writes_flushed();
+                        hdirty = 0;
+                    }
+                    hdirty |= 1u << hk;
+                    volatile tt_l1_ptr PACKET_HEADER_TYPE* nh = hdrs[hk];
+                    fill(nh, i, nt, 0);
+                    conn.wait_for_empty_write_slot();
+                    conn.send_current_slot_non_blocking(src, nt * page_bytes, reinterpret_cast<uint32_t>(nh));
+                }
+            }
+            // the notifier increments (header-only, flush), far first
+            noc_async_writes_flushed();
+            if (raw_far) {
+                rf[0]->to_noc_unicast_atomic_inc(NocUnicastAtomicIncCommandHeader{
+                    get_noc_addr(raw_fn_xy & 0xFFFF, raw_fn_xy >> 16, get_semaphore(raw_fn_addr)), 1, true});
+                conn.wait_for_empty_write_slot();
+                conn.send_payload_flush_blocking_from_address(
+                    reinterpret_cast<uint32_t>(rf[0]), sizeof(PACKET_HEADER_TYPE));
+            }
+            hdrs[0]->to_noc_unicast_atomic_inc(NocUnicastAtomicIncCommandHeader{
+                get_noc_addr(raw_nn_xy & 0xFFFF, raw_nn_xy >> 16, get_semaphore(raw_nn_addr)), 1, true});
+            conn.wait_for_empty_write_slot();
+            conn.send_payload_flush_blocking_from_address(
+                reinterpret_cast<uint32_t>(hdrs[0]), sizeof(PACKET_HEADER_TYPE));
+            noc_async_writes_flushed();
+            cb_pop_front(cb_chunks, n_raw);
+        }
+        if (stats_pending) {
+            noc_async_writes_flushed();
+            do_stats();
+        }
+        if (far_taken || far_waited_stats) {
+            noc_semaphore_inc(get_noc_addr(far_ready_addr), 0u - 1u);  // re-arm (trace-safe): one ready per call
+            noc_async_atomic_barrier();
+        }
+#endif
         // ---- announce_stats_ready ----
         if (is_hub) {
             {
@@ -568,7 +714,11 @@ void kernel_main() {
         }
         noc_async_writes_flushed();
         if constexpr (far_mode != 0) {
+#if defined(AGRN_GF)
+            if (false) {  // gather_first: re-armed after the raw sends
+#else
             if (bulk_far && (n_entries > 0 || far_waited_stats)) {
+#endif
                 noc_semaphore_inc(get_noc_addr(far_ready_addr), 0u - 1u);  // re-arm (trace-safe)
                 noc_async_atomic_barrier();
             }

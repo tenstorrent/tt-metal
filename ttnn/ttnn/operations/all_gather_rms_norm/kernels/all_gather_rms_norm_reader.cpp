@@ -165,6 +165,8 @@ void kernel_main() {
             cb_reserve_back(cb_x_stats, x_tiles);  // the same shard, the local-stats pass's own view
             cb_push_back(cb_x_stats, x_tiles);
         }
+    } else if (w.s > 0) {
+        // gather_first: the raw x lands later (below, after the constants)
     } else {
         AGRN_ZONE("rd_x");
         const auto x_acc = TensorAccessor(x_args, get_common_arg_val<uint32_t>(CRT_X_ADDR), x_page_bytes);
@@ -221,7 +223,31 @@ void kernel_main() {
                     noc_async_read(g0_noc, get_write_ptr(cb_stat_consts) + t * f32_tile_bytes, f32_tile_bytes);
                 }
             }
+#if defined(AGRN_GF)
+            if (w.s > 0) {
+                // gather_first remote slice: cb_ln_shift = the one-hot column selector E (1.0 in column (p + s) % G
+                // of every row): compute extracts c = m_(p+s)%G from the gathered m tile (exact: K == m bit for bit)
+                // instead of running the local stats of the landed slice
+                cb_reserve_back(cb_ln_shift, w.crt);
+                for (uint32_t t = 0; t < w.crt; ++t) {
+                    noc_async_read(g0_noc, get_write_ptr(cb_ln_shift) + t * f32_tile_bytes, f32_tile_bytes);
+                }
+            }
+#endif
             noc_async_read_barrier();
+#if defined(AGRN_GF)
+            if (w.s > 0) {
+                const uint32_t jsel = (p + w.s) % G;
+                for (uint32_t t = 0; t < w.crt; ++t) {
+                    volatile tt_l1_ptr uint32_t* e =
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_ln_shift) + t * f32_tile_bytes);
+                    for (uint32_t r = 0; r < TILE; ++r) {
+                        e[f32_tile_word(r, jsel)] = 0x3F800000u;
+                    }
+                }
+                cb_push_back(cb_ln_shift, w.crt);
+            }
+#endif
         }
         if constexpr (is_ln) {
             if constexpr (pre_combine) {
@@ -404,6 +430,17 @@ void kernel_main() {
                 to_col0(cb_final_inv, r0, n, 0);
             }
         }
+    }
+    if (!x_sharded && w.s > 0) {
+        // gather_first: the raw x tiles of slice (p + s) % G land in cb_x (from its base: nothing pushed before) by
+        // the peers' ports (scatter packets); the chip's notifier port increments sem_raw once all of them landed.
+        // Re-armed here: the next call's tiles come only after this chip's next fence ready.
+        AGRN_ZONE("rd_land");
+        volatile tt_l1_ptr uint32_t* landed = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_raw));
+        cb_reserve_back(cb_x, w.crt * w.cw);
+        noc_semaphore_wait_min(landed, 1);
+        *landed = 0;
+        cb_push_back(cb_x, w.crt * w.cw);
     }
     if constexpr (st_dsplit) {
         AGRN_ZONE("rd_direct_bwd");

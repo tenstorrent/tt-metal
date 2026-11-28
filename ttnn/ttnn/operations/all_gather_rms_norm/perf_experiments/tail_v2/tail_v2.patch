@@ -1,0 +1,113 @@
+--- a/ttnn/ttnn/operations/all_gather_rms_norm/all_gather_rms_norm_program_descriptor.py
++++ b/ttnn/ttnn/operations/all_gather_rms_norm/all_gather_rms_norm_program_descriptor.py
+@@ -1350,6 +1350,11 @@
+         defines = defines + [("AGRN_FAR_MODE", "1")]
+     if st_all_direct:
+         stage_max_pages = 0
++    # direct own-entry packets: descriptors before the data wait, one hand-over (port reader AGRN_DIRECT_PREWALK).
++    # Compiled in only where direct staging is on: elsewhere the port reader stays byte-identical (its hot loop is
++    # codegen-sensitive: RMS 640x384, no direct packet, measured +0.5 us with it always compiled in)
++    if st_direct:
++        defines = defines + [("AGRN_DIRECT_PREWALK", "1")]
+ 
+     mesh_desc = ttnn.MeshProgramDescriptor()
+     for coord, ch in chips.items():
+--- a/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_port_reader.cpp
++++ b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_port_reader.cpp
+@@ -210,7 +210,23 @@
+             }
+         }
+     };
++#if defined(AGRN_DIRECT_PREWALK)
++    // direct own-entry packets (host define where direct staging is on): their descriptors (and the walk) are written
++    // before their data is waited for; sem_direct is waited once, when the first direct packet is handed to the
++    // sender, and the direct packets are handed over together (Perf 2 tail_v2)
++    bool direct_waited = false;
++#endif
+     auto retire_oldest = [&]() {
++#if defined(AGRN_DIRECT_PREWALK)
++        if (!direct_waited && pushed < st_dpk) {
++            AGRN_ZONE("pr_direct_wait");
++#if !defined(AGRN_ABL_NO_OWN_WAIT)  // ablation: the bulk starts without the direct-staged slice (output garbage)
++            noc_semaphore_wait_min(
++                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(agrn::sem_direct)), st_dwriters);
++#endif
++            direct_waited = true;
++        }
++#endif
+ #if defined(AGRN_PROFILE_ZONES)
+         if (pushed == 0) {
+             AGRN_ZONE("pr_push0");
+@@ -227,7 +243,10 @@
+         const uint32_t A = get_arg_val<uint32_t>(entries_idx + 3 * k + 1);
+         const uint32_t B = get_arg_val<uint32_t>(entries_idx + 3 * k + 2);
+         const uint32_t q = e & 0xFFFF, part = e >> 16;
+-        if (k == 0 && own_bands == 1 && !(stage_on && st_pages > 0)) {
++        // with own-entry staging the per-packet path below waits own_ready lazily, only for a packet that is neither
++        // direct nor staged: an up-front wait would hold an all-direct lane behind the own DRAM write (Perf 2 tail_v2,
++        // LANE_BLOCK lanes whose stride-lane staging prefix is empty)
++        if (k == 0 && own_bands == 1 && !stage_on) {
+             AGRN_ZONE("pr_wait_own");
+ #if !defined(AGRN_ABL_NO_OWN_WAIT)  // ablation: the bulk starts without the normalized slice (output garbage)
+             noc_semaphore_wait_min(own_ready, n_active);
+@@ -245,6 +264,7 @@
+                 if (k == 0 && c < st_dpk) {
+                     // a direct packet (always the first ones: slot c = issue index c of this entry)
+                     direct = true;
++#if !defined(AGRN_DIRECT_PREWALK)
+                     if (c == 0) {
+                         AGRN_ZONE("pr_direct_wait");
+ #if !defined(AGRN_ABL_NO_OWN_WAIT)  // ablation: the bulk starts without the direct-staged slice (output garbage)
+@@ -253,6 +273,7 @@
+                             st_dwriters);
+ #endif
+                     }
++#endif
+                     s_pages += pk.pages;
+                 } else if (k == 0) {
+                     if (s_pages + pk.pages <= st_pages) {
+@@ -361,7 +382,13 @@
+             if constexpr (eager_push) {
+                 // hand over every packet whose reads already landed (non-blocking check), so the sender starts on
+                 // the first packet of an entry without waiting for read_depth packets to be issued
+-                while (inflight > 0 &&
++#if defined(AGRN_DIRECT_PREWALK)
++                // hold the direct packets until the last one's descriptor is written (or the pipeline is full)
++                const bool hold = k == 0 && c < st_dpk && inflight < read_depth;
++#else
++                constexpr bool hold = false;
++#endif
++                while (!hold && inflight > 0 &&
+                        ncrisc_noc_read_with_transaction_id_flushed(noc_index, 1 + (issued - inflight) % read_depth)) {
+                     retire_oldest();
+                 }
+--- a/ttnn/ttnn/operations/all_gather_rms_norm/kernels/agrn_worker_args.hpp
++++ b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/agrn_worker_args.hpp
+@@ -295,8 +295,11 @@
+             }
+         }
+     }
+-    noc_async_write_barrier();
++    // the copies only need to have left this core before the increments: same NoC / VC / route to the same port
++    // cores, so they land in order; the write acks are collected after the increments (Perf 2 tail_v2)
++    noc_async_writes_flushed();
+     inc_direct(lanes, 1, 2);
++    noc_async_write_barrier();
+     noc_async_atomic_barrier();
+ }
+ 
+@@ -345,7 +348,13 @@
+     }
+     {
+         AGRN_ZONE("wr_stage_bar");
+-        noc_async_write_barrier();
++        if constexpr (st_all_direct) {
++            // every write went to the port cores the increments below go to (same NoC / VC / route: in order); the
++            // acks are collected by the own write's barrier (Perf 2 tail_v2)
++            noc_async_writes_flushed();
++        } else {
++            noc_async_write_barrier();
++        }
+     }
+     AGRN_ZONE("wr_stage_inc");
+     if constexpr (st_direct) {

@@ -1,0 +1,14 @@
+  fastest chip  27.917 us (stdev 0.007, +-0.003)   <- optimization target
+  slowest chip  28.238 us (stdev 0.015, +-0.007)
+PASSED2026-11-28 12:56:44.239 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+  fastest chip  15.527 us (stdev 0.009, +-0.004)   <- optimization target
+  slowest chip  15.751 us (stdev 0.005, +-0.002)
+PASSED2026-11-28 12:56:53.618 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+  fastest chip  12.208 us (stdev 0.005, +-0.002)   <- optimization target
+  slowest chip  12.504 us (stdev 0.006, +-0.003)
+PASSED2026-11-28 12:56:57.510 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+  fastest chip  35.259 us (stdev 0.009, +-0.004)   <- optimization target
+  slowest chip  35.801 us (stdev 0.022, +-0.010)
+PASSED2026-11-28 12:57:00.699 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+============================== 4 passed in 41.70s ==============================
+SAFE_PYTEST_RESULT: PASS

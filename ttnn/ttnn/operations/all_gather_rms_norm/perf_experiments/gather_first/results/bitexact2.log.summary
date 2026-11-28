@@ -1,0 +1,4 @@
+FAILED2026-11-28 12:12:57.221 | warning  |           Metal | FDMeshCommandQueue destructor: completion reader queue is not empty. This may indicate a device hang or timeout occurred. (fd_mesh_command_queue.cpp:258)
+=================================== FAILURES ===================================
+FAILED tests/ttnn/unit_tests/operations/all_gather_rms_norm/perf_experiments/gather_first/probe/test_gf_probe.py::test_gf_bitexact[silicon_arch_name=blackhole-1x4-torus_xy] - RuntimeError: TT_THROW @ /tmp/malimpic/tt-metal-cecf024e/tt_metal/impl/dispatch/system_memory_manager.cpp:794: tt::exception
+============================== 1 failed in 35.86s ==============================

@@ -28,6 +28,60 @@ void kernel_main() {
     constexpr auto dst_args = TensorAccessorArgs<PORT_CT_ARGS>();
 
     size_t a = 0;
+#if defined(AGRN_GF)
+    // gather_first: read my lane's raw x tiles (own slice, input pages) into cb_chunks right at kernel start, before
+    // the hub's stats multicast loop (which blocks until the stats round ends); the sender sends them after the fence
+    {
+        AGRN_ZONE("pr_raw_rd");
+        const uint32_t x_addr = get_arg_val<uint32_t>(a++);
+        const uint32_t n_raw = get_arg_val<uint32_t>(a++);
+        constexpr auto x_args =
+            TensorAccessorArgs<TensorAccessorArgs<PORT_CT_ARGS>().next_compile_time_args_offset()>();
+        const auto xa = TensorAccessor(x_args, x_addr, page_bytes);
+        if (n_raw > 0) {
+            cb_reserve_back(cb_chunks, n_raw);
+            const uint32_t l1 = get_write_ptr(cb_chunks);
+            for (uint32_t i = 0; i < n_raw; ++i) {
+                noc_async_read(xa.get_noc_addr(get_arg_val<uint32_t>(a + i)), l1 + i * page_bytes, page_bytes);
+            }
+            noc_async_read_barrier();
+            cb_push_back(cb_chunks, n_raw);
+        }
+        a += n_raw;
+        // the chip's notifier (one non-hub port): per remote slice s (1..G-1), once its counter saw every sending
+        // link's flush increment, wake the slice's n_act workers (sem_raw), re-arm the counter (trace-safe: the next
+        // call's increments come after this chip's next fence)
+        const uint32_t notify = get_arg_val<uint32_t>(a++);
+        if (notify) {
+            AGRN_ZONE("pr_notify");
+            const uint32_t exp = get_arg_val<uint32_t>(a++);
+            const uint32_t n_sl = get_arg_val<uint32_t>(a++);
+            const uint32_t ml = a;  // per slice: multicast start, end (NoC xy), destinations
+            a += 3 * n_sl;
+            const uint32_t sem = get_semaphore(agrn::sem_raw);
+            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem) = 1;  // the multicast source word (unused here)
+            uint32_t done = 0;
+            const uint32_t all = (1u << n_sl) - 1u;
+            while (done != all) {
+                for (uint32_t s = 0; s < n_sl; ++s) {
+                    volatile tt_l1_ptr uint32_t* c =
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(agrn::sem_cnt0 + s));
+                    if (!((done >> s) & 1u) && *c >= exp) {
+                        *c = 0;
+                        const uint32_t m0 = get_arg_val<uint32_t>(ml + 3 * s),
+                                       m1 = get_arg_val<uint32_t>(ml + 3 * s + 1);
+                        noc_semaphore_set_multicast(
+                            sem,
+                            get_noc_multicast_addr(m0 & 0xFFFF, m0 >> 16, m1 & 0xFFFF, m1 >> 16, sem),
+                            get_arg_val<uint32_t>(ml + 3 * s + 2));
+                        done |= 1u << s;
+                    }
+                }
+            }
+            noc_async_write_barrier();
+        }
+    }
+#endif
     const uint32_t dst_addr = get_arg_val<uint32_t>(a++);
     const uint32_t first_bank = get_arg_val<uint32_t>(a++);
     const uint32_t bank_stride = get_arg_val<uint32_t>(a++);
@@ -210,7 +264,23 @@ void kernel_main() {
             }
         }
     };
+#if defined(AGRN_DIRECT_PREWALK)
+    // direct own-entry packets (host define where direct staging is on): their descriptors (and the walk) are written
+    // before their data is waited for; sem_direct is waited once, when the first direct packet is handed to the
+    // sender, and the direct packets are handed over together (Perf 2 tail_v2)
+    bool direct_waited = false;
+#endif
     auto retire_oldest = [&]() {
+#if defined(AGRN_DIRECT_PREWALK)
+        if (!direct_waited && pushed < st_dpk) {
+            AGRN_ZONE("pr_direct_wait");
+#if !defined(AGRN_ABL_NO_OWN_WAIT)  // ablation: the bulk starts without the direct-staged slice (output garbage)
+            noc_semaphore_wait_min(
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(agrn::sem_direct)), st_dwriters);
+#endif
+            direct_waited = true;
+        }
+#endif
 #if defined(AGRN_PROFILE_ZONES)
         if (pushed == 0) {
             AGRN_ZONE("pr_push0");
@@ -227,7 +297,10 @@ void kernel_main() {
         const uint32_t A = get_arg_val<uint32_t>(entries_idx + 3 * k + 1);
         const uint32_t B = get_arg_val<uint32_t>(entries_idx + 3 * k + 2);
         const uint32_t q = e & 0xFFFF, part = e >> 16;
-        if (k == 0 && own_bands == 1 && !(stage_on && st_pages > 0)) {
+        // with own-entry staging the per-packet path below waits own_ready lazily, only for a packet that is neither
+        // direct nor staged: an up-front wait would hold an all-direct lane behind the own DRAM write (Perf 2 tail_v2,
+        // LANE_BLOCK lanes whose stride-lane staging prefix is empty)
+        if (k == 0 && own_bands == 1 && !stage_on) {
             AGRN_ZONE("pr_wait_own");
 #if !defined(AGRN_ABL_NO_OWN_WAIT)  // ablation: the bulk starts without the normalized slice (output garbage)
             noc_semaphore_wait_min(own_ready, n_active);
@@ -245,6 +318,7 @@ void kernel_main() {
                 if (k == 0 && c < st_dpk) {
                     // a direct packet (always the first ones: slot c = issue index c of this entry)
                     direct = true;
+#if !defined(AGRN_DIRECT_PREWALK)
                     if (c == 0) {
                         AGRN_ZONE("pr_direct_wait");
 #if !defined(AGRN_ABL_NO_OWN_WAIT)  // ablation: the bulk starts without the direct-staged slice (output garbage)
@@ -253,6 +327,7 @@ void kernel_main() {
                             st_dwriters);
 #endif
                     }
+#endif
                     s_pages += pk.pages;
                 } else if (k == 0) {
                     if (s_pages + pk.pages <= st_pages) {
@@ -361,7 +436,13 @@ void kernel_main() {
             if constexpr (eager_push) {
                 // hand over every packet whose reads already landed (non-blocking check), so the sender starts on
                 // the first packet of an entry without waiting for read_depth packets to be issued
-                while (inflight > 0 &&
+#if defined(AGRN_DIRECT_PREWALK)
+                // hold the direct packets until the last one's descriptor is written (or the pipeline is full)
+                const bool hold = k == 0 && c < st_dpk && inflight < read_depth;
+#else
+                constexpr bool hold = false;
+#endif
+                while (!hold && inflight > 0 &&
                        ncrisc_noc_read_with_transaction_id_flushed(noc_index, 1 + (issued - inflight) % read_depth)) {
                     retire_oldest();
                 }
