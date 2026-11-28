@@ -40,6 +40,7 @@ from ...experimental.lora.h3_adapter_loader import h3_host_deltas, iter_h3_host_
 from ...models.transformers.minimax_h3.transformer_minimax_h3 import MiniMaxH3TimestepEmbedding, MiniMaxH3TwoTime
 from .hyperflow_minimax_h3 import MiniMaxH3HyperFlow
 from .pipeline_minimax_h3 import AUDIO_SHIFT, VIDEO_SHIFT, MiniMaxH3Pipeline
+from .policy import SOL_PRESET_TASK
 from .scheduler import MiniMaxH3Scheduler, shift_sigmas
 from .weights_minimax_h3 import LORA_PATH_ENV, resolve_adapter_settings
 
@@ -50,8 +51,11 @@ TURBO_NUM_FORWARDS = (4, 8)
 HYPERFLOW_HOST_PREFIXES = ("time_embedder.", "endpoint_time_embedder.")
 _TIME_EMBEDDER_KEYS = ("linear_1.weight", "linear_1.bias", "linear_2.weight", "linear_2.bias")
 
-#: The LightX2V 4-step adapter, by file stem: the `policy.SOL_PRESETS` entry "lightx2v".
-LIGHTX2V_LORA_STEM = "minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16"
+#: The LightX2V 4-step adapters, by file stem: the `policy.SOL_PRESETS` entry of each.
+LIGHTX2V_SOL_PRESETS = {
+    "minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16": "lightx2v",
+    "minimax_h3_ref2v_turbo_4step_v1.0_768p_bf16": "lightx2v-ref",
+}
 
 
 def bundle_base_timesteps(lora_path: Path) -> tuple[int, ...] | None:
@@ -301,11 +305,9 @@ class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
         return self.hyperflow.endpoints(scheduler.sigmas), self.hyperflow.endpoints(audio_scheduler.sigmas)
 
     def _sol_preset(self) -> str | None:
-        if self.task != "t2va":  # an adapter's preset is unmeasured with reference rows, by `H3_SOL_ATTN=1` too
-            return None
-        if self.hyperflow is not None:
-            return "hyperflow"
-        return "lightx2v" if self.lora_path.stem == LIGHTX2V_LORA_STEM else None
+        preset = "hyperflow" if self.hyperflow is not None else LIGHTX2V_SOL_PRESETS.get(self.lora_path.stem)
+        # An adapter's preset is unmeasured on any task but its own, by `H3_SOL_ATTN=1` too.
+        return preset if SOL_PRESET_TASK.get(preset, "t2va") == self.task else None
 
 
 __all__ = ["HYPERFLOW_HOST_PREFIXES", "TURBO_NUM_FORWARDS", "MiniMaxH3TurboPipeline"]
