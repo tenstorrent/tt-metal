@@ -80,3 +80,31 @@ Budget: about $43 of $50 spent after this run. The urgent cell's verdict wake fi
 - Sol on the low-res steps (estimate, no job): the low-res forwards lie inside the Sol preset's 3 dense first steps: 0 s.
   Stacked, Sol saves about 0.46 s on forward 4 only (6.94 -> about 6.5 s; 5.70 -> about 5.2 s).
 - Task budget is used up after this run; the VBench wake needs about $3, the other cells about $15.
+
+## Wake 20:16 PST 11-27 (run 3330)
+
+- Chain: after 45 refused submits (rank admission on blx04) job 960 (eros.2, the 8-forward arms) went in at 20:21 PST.
+- Urgent cell VBench was 5 of 30 passes at 20:22 PST (default clips' fast pass: 475-1952 s a clip; all 4 blx04
+  places busy, six or seven lists share them, a clip waits about 10 min for a place). At that pace the cell
+  would end 02:30-06:00 PST.
+- Fix: the cell's motion and dynamic passes (default and first-2 arm, 20 lines, same tags and log files as the
+  local loop: `R/vb/eros243f4_<arm>_s<seed>.motion.log`, `.dynamic.log`) go to exabox CPUs:
+  `R/vb-eros243f4.slowx.list`, detached as `score875x` (run 3330, `FASTH3_SCORE_EXABOX_WAIT=10800`).
+  The exabox driver holds each log's lock, so the local loop skips those clips. Because of that the local
+  loop can touch `R/ready-eros243f4` BEFORE the exabox scores are in: never trust the marker, count the
+  `VB ` logs (30 for default + first 2; the first-3 arm's 5 logs come from exabox job 242377).
+  The fast pass of the first-2 arm stays on blx04 (it is next in the local loop).
+- Exabox at 20:23 PST: bh-glx-120-a06u08 held by our device job 242420 (t871, 30 min); our scoring jobs
+  242372 (t880), 242377 (t875 first-3 arm), 242400, 242401 wait on it (reason Dependency). Likely the
+  urgent cell's slow passes start about 22:30 PST and end about 23:00 PST.
+- Sol answer, basis checked: #793 (blx04, 10 s 10Eros-Max): a full-res forward is 1886 ms dense, 1428 ms
+  Sol = 458 ms saved a forward (this task's dense forward: 1889 ms). With 4 forwards and the preset's 3
+  dense first steps only forward 4 runs Sol: 0.46 s a clip, with or without low-res. The low-res forwards
+  (1-2 or 1-3) are inside the dense steps: Sol on them saves 0 s within the preset. Breaking the preset
+  (Sol on the low-res forwards too) would save at most about 0.15 s a low-res forward (629 ms / 1.32),
+  0.3 s for 2 and 0.46 s for 3, unmeasured, and it gives up the audio level the dense steps protect.
+- Next: when 30 logs have a `VB ` line: `harness/bin/fasth3-cpu python3 tt-project/t875/vbsum875.py eros243f4`,
+  read `R/vbsum-eros243f4.txt`, set the verdict in `tt-project/t875/verdicts.json` (the sheet reads this
+  one; copy to `R/verdicts.json`), `python3 tt-project/t875/sheet875.py html`, `ttp note` the verdict at
+  once, hand off with the default-on follow-up if it passes. Task budget: about one standard wake is left;
+  the other cells (HyperFlow, standard H3, LightX2V, 8 forwards) go to a `continue:` follow-up that reads R.
