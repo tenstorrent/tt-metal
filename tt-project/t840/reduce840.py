@@ -135,7 +135,7 @@ def assign(order, launches, typed):
     that raised, and backward from the end after the last one; a case between two that raised is not matched."""
     seq = [l for l in launches if not typed or launch_type(l) in ("sparse", "dense", "gather")]
     err = [i for i, o in enumerate(order) if o.get("error")]
-    if not err and len(seq) != sum(o["runs"] for o in order) and len(seq) % len(order) == 0:
+    if not typed and not err and len(seq) != sum(o["runs"] for o in order) and len(seq) % len(order) == 0:
         # t767's blx04 CSV holds 4 launches a case where the order file says 5: trust the CSV when it divides evenly
         order = [dict(o, runs=len(seq) // len(order)) for o in order]
     if typed and not err and len(seq) != sum(o["runs"] for o in order):
