@@ -107,3 +107,9 @@ state/runs/3368/after914.log), then step 4 on. Budget left at this hand-off: abo
 2. Verdict per cell; default-on per the design above; `ttp checks --target origin/ltx-rt`; opus ponytail lane.
 3. Note to sulphur with the setting and numbers; hand off for review; after landing
    `fasth3-gap-row vae-decode <saved s> <commit> 914`. HyperFlow rows (second-model-check) come with list b.
+
+## 07:25 PST 11-28: hand-off of run 3466 (waiting on scoring)
+- Clock: the section above labelled 07:35 PST was written about 07:20 PST (my estimate ran ahead); the rebuild ended 07:16 PST and vb914l started 07:17 PST as logged.
+- Look, 5 more stills (default left, arm right): lofi_eros10 s1 (sail, sky), s3 (kitchen, out of focus), s4 (sunset sky); o32_hf10 s0 column (snow); both_eros10 s1 column (blue sky). No seam and no visible difference in any; the flat skies show the same faint banding on both sides. Total read: 15 stills and 2 motion strips of 140 crops. Not read: 6 s crops other than o32 s3, the hf6 crops, the lofi clips in motion.
+- At 07:24 PST: 12 of 56 clips scored (default only), vb914l running, no rc file yet.
+- Wake when the 25 10Eros arm clips (o32, lofi, both at 10 s; o32, lofi at 6 s) have a VB line: `python3 tt-project/t914/vbtab914.py`, then "Next" above. The task budget is used up: the wake needs budget.
