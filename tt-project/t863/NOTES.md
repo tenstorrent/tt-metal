@@ -46,6 +46,16 @@ Task: 10Eros-Max Sol audio: why sound events weaken, and speech/music prompts th
 - Rejected: a linear loudness readout of the latents (R2 0.27 on its own clips, -0.27 leaving a prompt out).
 
 ## Next step
-After job 890 ends (`chain863.results` has an `all.2` line; `ttp detach --check state/runs/3210/chain863.rc`):
-rerun export863.py, latent863.py, speech863.py, write `reading.html`, run page863.py, commit with tp-commit,
-`ttp obligation receipt o100`, write result.json.
+State at 16:05 PST: job 890 queued on the blx04 broker behind sulphur's serving worker (job 889, a user job: it goes
+first). The page exists with job 883's 22 clips and `reading.html` (written reading; it has a `<!--NS-->` mark where
+the no-sinks paragraph goes, and its speech/music paragraph does not yet cover the 3-dense-step arm).
+After job 890 ends (`chain863.results` has an `all.2` line; `ttp detach --check state/runs/3210/chain863.rc` exits 0):
+1. Rerun export863.py, latent863.py, speech863.py (run forms above).
+2. Read the ns arm (fox: loudness after export, latents against dense, kept share for audio rows without sinks, step
+   times) and d3 on ex1, ex3, ex5, music (level? same words?). Fill the `<!--NS-->` paragraph and the d3 sentence in
+   `reading.html`; adjust the proposal if d3 is not level on speech or music.
+3. Run page863.py, check the page (every mp4 exists), commit with tp-commit.
+4. `ttp obligation receipt o100 "<page path, commit>"`, write result.json (PST times; cells; no_push).
+If job 890 fails: quote its last 20 log lines and first error line; report what exists (cell cause_nosinks unrunnable).
+Side fact for the hand-off: the per-prompt-length compile under Sol is known and fixed by #822's 08faf0b67c09, which
+is not in the tree these clips ran on (57a5048bffc1) and not on origin/ltx-rt.

@@ -164,7 +164,9 @@ def main():
             if slow:
                 h.append("<p class='n'>Seen beside the audio question: with Sol on, the first clip at each new prompt length compiled a program inside the clip. "
                          + "; ".join(f"{a}, {c['prompt']} seed {c['seed']}: {c['wall_s']:.1f} s whole clip, {c['over_s']:+.1f} s over the median in steps {', '.join(map(str, c['steps']))}" for a, c in slow)
-                         + ". The dense arm showed none on the same prompts. These clips are left out of the table above (it is the fox prompt only).</p>")
+                         + ". The dense arm showed none on the same prompts. These clips are left out of the table above (it is the fox prompt only). "
+                         "This is known: task 822's commit 08faf0b67c09 (Sol-Attn follows the prompt length at run time) removes the compile per prompt length; "
+                         "it is not in the tree these clips ran on (57a5048bffc1) and not on ltx-rt yet, and was not tested here.</p>")
 
     h.append("<h2>Clips (audio after the export)</h2>")
     for prompt, p in prompts.items():
