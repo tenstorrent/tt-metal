@@ -8,6 +8,9 @@
 #                    moved during the task (006e48b30d3: #769's LoFi FF up and to_qkv by default; Python only)
 #   run900.sh e243   sol22, text job, on the c1 kernels (#904's cut): the "after" clips of #904's e2e pair, whose
 #                    "before" clips are c243's f243_t2v sol22 (same seeds)
+#   run900.sh x243   the four arms, text job, seeds 2, 3 and 4, on the base kernels (the spec's 5 seeds where a cell is
+#                    in doubt: the text cell's audio); once the cell f243_t2v_x is done its clips are linked into
+#                    f243_t2v, where the look, the scoring and the audio check list them
 # Output: /home/smarton/fasth3/data/t900/out/<cell>/ (<arm>_s<seed>.mp4, .audio.npy, results.jsonl, done);
 # job logs in out/batch-<set>/. Ends itself before 600 s. Disk is checked by device-lint before the submit (#804).
 # A rerun resumes after the clips kept.
@@ -20,11 +23,12 @@ CODE=b662fa9ea97e268444142c6a0e96a65e4d05694c
 HEADC=34080d83c2ff93e0583346a1608af9244f62073e
 KS=ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels
 T0=$(date +%s); END=$((T0 + 570))
-FRAMES=243
+FRAMES=243; SEEDS=0,1
 case $SET in
   c243) K=base; PLAN='f243_t2v=dense,sol22,sol10,sol10np;f243_fl2v=dense,sol22,sol10,sol10np';;
   e243) K=c1; PLAN='f243_t2v_c1=sol22';;
   h243) K=base; W=$R/tree_head; CODE=$HEADC; PLAN='f243_t2v_head=dense,sol22,sol10,sol10np';;
+  x243) K=base; SEEDS=2,3,4; PLAN='f243_t2v_x=dense,sol22,sol10,sol10np';;
   *) echo "[t900] unknown set $SET"; exit 2;;
 esac
 S=$R/snap/$K
@@ -60,7 +64,7 @@ for f in $NEED; do [ -r $f ] || { echo "[t900] missing $f"; exit 3; }; done
 [ "$(left_cells)" != 0 ] || { echo "[t900] every cell of $SET is done already"; echo "T900_EXIT=0"; exit 0; }
 OUT=$R/out/batch-$SET; mkdir -p $OUT/home $R/tmp; cd $OUT || exit 3
 export HOME=$OUT/home T900_PLAN=$PLAN T900_ROOT=$R/out T900_FRAMES=$FRAMES T900_KEYS=$KEYS T900_KERNELS=$K:$(cut -c1-11 $S/KERNELS)
-export T900_DEADLINE=$((END - 40)) T900_JOB=${TT_DEVICE_MCP_JOB_TAG%%-*}
+export T900_DEADLINE=$((END - 40)) T900_JOB=${TT_DEVICE_MCP_JOB_TAG%%-*} T900_SEEDS=$SEEDS
 g0=$(gens); left=$((END - $(date +%s)))
 echo "[t900] set=$SET plan=$PLAN job=$T900_JOB host=$(hostname) code=$CODE kernels=$T900_KERNELS build=$B $(date -u '+%F %T') UTC" | tee -a run.log
 env | grep -E '^(MINIMAX|TT_|HF_|H3_|LTX_|T900|PYTHONPATH)' | sort >> run.log
@@ -70,6 +74,11 @@ cat run.last.log >> run.log
 ok=0; [ "$prc" = 0 ] && grep -qE "^=+ 1 passed" run.last.log && ! grep -qE "^=+ .*(failed|error|skipped)" run.last.log && ok=1
 todo=$(left_cells); g1=$(gens)
 echo "[t900] $SET rc=$prc passed=$ok gens $g0 -> $g1 cells left: $todo job_s=$(($(date +%s) - T0))" | tee -a run.log
+if [ $SET = x243 ] && [ -e $R/out/f243_t2v_x/done ]; then
+  for f in $R/out/f243_t2v_x/*_s[234].mp4 $R/out/f243_t2v_x/*_s[234].audio.npy; do
+    [ ! -e "$f" ] || [ -e $R/out/f243_t2v/${f##*/} ] || ln -s $f $R/out/f243_t2v/; done
+  echo "[t900] seeds 2-4 linked into f243_t2v: $(ls $R/out/f243_t2v/*_s[234].mp4 2>/dev/null | wc -l) clips" | tee -a run.log
+fi
 RC=${prc/#0/6}
 if [ $ok = 1 ] && [ "$todo" = 0 ]; then RC=0
 elif [ $ok = 1 ]; then RC=7; echo "[t900] out of time, progress kept" | tee -a run.log

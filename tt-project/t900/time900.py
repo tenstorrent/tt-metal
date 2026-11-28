@@ -11,9 +11,11 @@ parts and whole-clip seconds, with the decode's host-side joining apart (it move
 import json
 import statistics
 import sys
+from pathlib import Path
 
-import cells900 as C
-import fasth3_ab as A
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # post900.sh runs it with python -I
+import cells900 as C  # noqa: E402
+import fasth3_ab as A  # noqa: E402
 
 BAR = 1.55
 QUIET_JOIN_S = 0.05  # decode joining on a quiet host (the fl2v and t2v clips that were not slowed)
