@@ -2,7 +2,8 @@
 # t913 blx04 job, one python process per step:
 #   run913.sh sweep            op-level matmul blocking sweep (resumes from sweep.jsonl)
 #   run913.sh arms[-tag] <arm>... (results in out/arms[-tag])  full decodes at 10 s and 6 s, one process per arm: off (matmul switch off),
-#                              on (defaults), neighbor, gather (stitch modes); the first arm named is the reference
+#                              on (defaults), neighbor, gather (stitch modes, matmul switch off); the first arm named
+#                              is the reference, so every arm differs from it in one thing
 # Ends itself before the broker's 600 s limit. Exit 0: all steps done; 7: out of time or preempted, progress kept
 # (rerun resumes); else a failure to read in run.log.
 set -o pipefail
@@ -46,7 +47,7 @@ case $MODE in
       case $arm in
         off) sw=MINIMAX_H3_VAE_MM_BLOCKING=0; st=strips ;;
         on) sw=T913_NOP=1; st=strips ;;
-        neighbor|gather) sw=T913_NOP=1; st=$arm ;;
+        neighbor|gather) sw=MINIMAX_H3_VAE_MM_BLOCKING=0; st=$arm ;;
         *) echo "[t913] unknown arm $arm"; exit 2 ;;
       esac
       step $OUT/done.$arm.c9 test_t913_arm T913_ARM=$arm T913_STITCH=$st T913_REF=$REF $sw || break

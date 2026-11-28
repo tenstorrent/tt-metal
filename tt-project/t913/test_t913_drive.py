@@ -331,10 +331,11 @@ def test_t913_arm(mesh_device):
             same = {"identical": True, "maxdiff": 0, "ref": "self"}
         elif ref.exists():
             want = np.load(ref)
-            same = {"identical": bool(np.array_equal(planes, want)), "ref": ref_arm}
-            same["maxdiff"] = (
-                int(np.abs(planes.astype(np.int16) - want.astype(np.int16)).max()) if planes.shape == want.shape else -1
-            )
+            same = {"identical": bool(np.array_equal(planes, want)), "ref": ref_arm, "maxdiff": -1}
+            if planes.shape == want.shape:
+                # samples at each abs difference (index = difference): max, share and PSNR follow from it
+                hist = np.bincount(np.abs(planes.astype(np.int16) - want).ravel())
+                same.update(maxdiff=len(hist) - 1, diffhist=hist.tolist())
         else:
             same = {"identical": None, "ref": "missing"}
         for row in rows:

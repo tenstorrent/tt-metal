@@ -1,0 +1,7 @@
+ID=t913-chain913-stitch
+TASK=t913
+CONFIG=t913-chain913-stitch
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t913
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t913/run913.sh arms-stitch off neighbor gather
