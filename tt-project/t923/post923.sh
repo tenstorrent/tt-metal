@@ -26,15 +26,24 @@ score() {  # <exabox|local>
   scored=1
   ttp progress report result --key t923-vbench "VBench of dense and Sol clips $(now): $(tail -1 $R/vb/vbench.txt 2>/dev/null)" || true
 }
+seen() {  # one progress report per arm, when its done marker first shows (the chain itself reports only at its end)
+  local arm; for arm in fill hifi lofi; do
+    eval "[ -z \"\$seen_$arm\" ]" && [ -e $R/out/$arm/done ] || continue
+    eval "seen_$arm=1"; echo "[post923] $arm done $(now)"
+    ttp progress report result --key t923-$arm-seen "$arm job done $(now): $({ wc -l < $R/out/$arm/results.jsonl; } 2>/dev/null || echo 0) clips recorded" || true
+  done
+}
 n=0; until [ -e $R/out/hifi/done ] || [ -e $D/chain923.done ]; do
-  n=$((n + 1)); [ $n -le 720 ] || { echo "[post923] neither the hifi arm nor chain923 done after 12 h"; exit 4; }; sleep 60; done
+  n=$((n + 1)); [ $n -le 720 ] || { echo "[post923] neither the hifi arm nor chain923 done after 12 h"; exit 4; }; seen; sleep 60; done
+seen
 if [ -e $R/out/hifi/done ] && [ ! -e $D/chain923.done ]; then
   free=$(inodes)
   echo "[post923] hifi arm done $(now); exabox /data free inodes: ${free:-route down}"
   if [ -n "$free" ] && [ "$free" -ge 200000 ] && [ ! -e $P/state/fasth3-score/exabox-off ]; then score exabox; fi
 fi
 n=0; until [ -e $D/chain923.done ]; do
-  n=$((n + 1)); [ $n -le 720 ] || { echo "[post923] chain923 not done after 12 h"; exit 4; }; sleep 60; done
+  n=$((n + 1)); [ $n -le 720 ] || { echo "[post923] chain923 not done after 12 h"; exit 4; }; seen; sleep 60; done
+seen
 echo "[post923] chain923 ended ($(cat $D/chain923.done)) $(now)"; cat $D/chain923.results 2>/dev/null
 ls $R/out/hifi/dense/*.mp4 $R/out/hifi/sol/*.mp4 > /dev/null 2>&1 || { echo "[post923] no clips of both arms"; exit 5; }
 mkdir -p $R/sheet
