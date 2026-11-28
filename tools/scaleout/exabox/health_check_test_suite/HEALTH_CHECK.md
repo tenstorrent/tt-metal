@@ -628,14 +628,14 @@ Every tier reads each tray's two HSCs (VIN, IOUT, STATUS_WORD, STATUS_INPUT), th
 power bricks through `ipmitool raw 0x06 0x52` (root or `sudo -n`) before the first `tt-smi -glx_reset` and after the
 post-test one, under `$HSC_I2C_LOCK`, the lock tray-test uses. `tray_power` FAILs `POWER` for an HSC OFF, over-current or VIN
 under 11 V, FAILs `POWER-DOWNSTREAM` for 12 V good with a VR's power-good low, and WARNs for an under-voltage latch or
-an HSC that did not answer; a lost chip on such a tray takes that cause. After a loaded run each HSC gets CLEAR_FAULTS
-once (`hsc_latch_clear`), never when one reads OFF or with `--no-hsc-clear`. With no route the phase is one `skipped:
-<why>` line.
+an HSC that did not answer; a lost chip on such a tray takes that cause. With `--hsc-clear`, after a loaded run each HSC
+gets CLEAR_FAULTS once (`hsc_latch_clear`), never when one reads OFF. With no route the phase is one `skipped: <why>`
+line.
 
 ## Verdict
 
 The run ends with one fault per WARN/FAIL check of a gating phase, its cause and repair from `verdict.ROWS` (a check
-no row names gets one by its IP block), the WARN captures as `Evidence`, `Final verdict: PASS | WARN | FAIL |
+no row names gets one by its IP block), the WARN captures (`stage_captures`, files in `<output_dir>/captures`) as `Evidence`, `Final verdict: PASS | WARN | FAIL |
 INCOMPLETE` and one `Repair recommendation:` line, FAIL repairs first.
 
 Not detected yet, so no row: F12 (in-box Ethernet link hang under load), F15 (Ethernet core open timeout while the
@@ -726,7 +726,7 @@ whose baked-in suite predates the phase has the `--skip-sys-triage` and
 | `--input-snapshot PATH` | — | Use a stored snapshot instead of calling tt-smi |
 | `--tt-smi-path PATH` | `/opt/tt_metal_infra/.../tt-smi` else `tt-smi` on PATH | Override tt-smi binary or repo path |
 | `--tt-metal-path PATH` | `$TT_METAL_HOME` | tt-metal repo root. The deployment-test binary is looked up under `build_Release/`, `build/`, `build_Debug/` and `build_RelWithDebInfo/`, in that order (`DEPLOYMENT_BIN_CANDIDATES`). |
-| `--no-hsc-clear` | off | Leave the trays' HSC fault latches as found: no PMBus CLEAR_FAULTS after the run |
+| `--hsc-clear` | off | After a loaded run, PMBus CLEAR_FAULTS once per HSC, none when any reads OFF |
 | `--output PATH` | `./diag_report.json` | Where to write the JSON report. Gtest logs go to `<output_dir>/logs/`. |
 | `--snapshot-out PATH` | `/tmp/diag_snapshot.json` | Where `tt-smi -f` writes the raw snapshot |
 

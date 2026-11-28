@@ -20,6 +20,7 @@ Run via run_diag.sh which sets TT_METAL_HOME / PYTHONPATH / LD_LIBRARY_PATH.
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import socket
 import sys
@@ -38,17 +39,25 @@ if _SUITE_DIR not in sys.path:
 
 from diag.aer import check_aer, read_aer  # noqa: E402
 from diag.busbar import run_busbar, sel_power_lines  # noqa: E402
-from diag.captures import PSU_AC_LOST, capture_events, check_psu_ac  # noqa: E402
+from diag.captures import (  # noqa: E402
+    CAPTURE_FINDING,
+    EVENTS,
+    PSU_AC_LOST,
+    add_args,
+    capture_events,
+    check_psu_ac,
+    run_event,
+)
 from diag.common import call_hook, default_tt_metal_path, log, print_phase_line, print_phase_summary  # noqa: E402
 from diag.device_tests import run_tests  # noqa: E402
 from diag.eth_status import run_eth_status  # noqa: E402
 from diag.eth_summary import SUMMARY_FILE, render_eth_summary  # noqa: E402
 from diag.model import FAIL, PASS, SKIP, WARN, Check, Phase  # noqa: E402
 from diag.qsfp import QSFP_TOOL_BIN, run_qsfp_tests  # noqa: E402
-from diag import resets  # noqa: E402
+from diag import common, resets  # noqa: E402
 from diag.resets import fold_post_reset_snapshots, reset_loop, run_post_test_reset  # noqa: E402
 from diag.retest import run_retest  # noqa: E402
-from diag.sensors import Bmc, check_tray_power, read_power  # noqa: E402
+from diag.sensors import Bmc, check_tray_power, latch_keep, read_power  # noqa: E402
 from diag.snapshot import (  # noqa: E402
     DEFAULT_TT_SMI_PROVISIONED,
     collect_fru_info,
@@ -156,10 +165,10 @@ def build_diag_arg_parser() -> argparse.ArgumentParser:
         help="tt-metal repo root (contains build/test/tt_metal/unit_tests_deployment).",
     )
     ap.add_argument(
-        "--no-hsc-clear",
+        "--hsc-clear",
         action="store_true",
-        help="Keep the tray HSCs' under-voltage latches after a run that loaded the chips "
-        "(default: read and report them, then clear them once with PMBus CLEAR_FAULTS).",
+        help="After a run that loaded the chips, clear the tray HSCs' fault latches once per HSC with PMBus "
+        "CLEAR_FAULTS, none when any HSC reads OFF (default: report them and keep them as found).",
     )
     ap.add_argument(
         "--stage-order",
@@ -275,6 +284,37 @@ def end_delay(cfg: dict, dry_run: bool) -> None:
         time.sleep(0 if dry_run else cfg["end_delay_s"])
 
 
+def stage_captures(output_dir: Path, i2c_lock: str | None, lines: list[str]) -> Callable[[str, str, str], None]:
+    """common.CAPTURE for a run: captures.run_event per event into <output_dir>/captures, its findings onto lines."""
+    ap = argparse.ArgumentParser()
+    add_args(ap)
+    args = ap.parse_args(["--i2c-lock", i2c_lock] if i2c_lock else [])
+    (output_dir / "captures" / "state.json").unlink(missing_ok=True)  # a new run, not the last one's baselines
+
+    def capture(event: str, step: str, status: str) -> None:
+        if event in EVENTS:
+            try:
+                lines.extend(run_event(event, step, status, output_dir, args))
+            except Exception as e:  # a capture never ends the run it watches
+                lines.append(f"capture {event} {step} failed: {e!r}")
+
+    return capture
+
+
+def _clears_capture(fn):
+    """The run's captures end with it, even when it raises: a later run_diag in the process starts with none."""
+
+    @functools.wraps(fn)
+    def run(*a, **kw):
+        try:
+            return fn(*a, **kw)
+        finally:
+            common.CAPTURE = None
+
+    return run
+
+
+@_clears_capture
 def run_diag(
     tier: str,
     *,
@@ -297,7 +337,7 @@ def run_diag(
     bmc_ip: str | None = None,
     bmc_user: str | None = None,
     bmc_password: str | None = None,
-    hsc_clear: bool = True,
+    hsc_clear: bool = False,
     stage_order: str | None = None,
     reset_gate: str | None = None,
     hook: str | None = None,
@@ -381,6 +421,10 @@ def run_diag(
     resets.KNOWN_DROPPED.update([cfg["known_dropped_tray"]] if cfg.get("known_dropped_tray") else [])
     bmc = Bmc(dry_run, cfg.get("i2c_lock"))
     power_before = read_power(bmc, bricks=False)  # the bricks matter after the load
+    # Each stage event and reset also runs the captures into <output dir>/captures (power.tsv, vin.tsv, ...): reads
+    # only, no latch clear; their findings are evidence in the captures phase.
+    capture_lines: list[str] = []
+    common.CAPTURE = None if dry_run else stage_captures(output_dir, cfg.get("i2c_lock"), capture_lines)
 
     # Phase 2: reset loop + per-reset snapshot revalidations
     reset_phase = Phase(name="reset_loop")
@@ -535,12 +579,11 @@ def run_diag(
 
     # Phase 4b: the trays' power after the load and the resets, judged against the
     # reads before them; its causes name why a chip went missing. The latches are
-    # cleared only after a run that loaded the chips, so the next run starts clean;
-    # a run without load leaves them as found.
+    # cleared only with --hsc-clear after a run that loaded the chips.
     power_phase = Phase(name="tray_power")
     t0 = time.time()
     loaded = bool(plan.tests or plan.load_mode) and not skip_tests
-    keep = "--no-hsc-clear" if not hsc_clear else "" if loaded else "no load in this run; latches kept as found"
+    keep = latch_keep(hsc_clear, loaded)
     power_causes: dict = {}
 
     def _power() -> None:
@@ -627,10 +670,12 @@ def run_diag(
         )
     _finish(report, qsfp_phase, t0, summary=True, all_skip_stays_skip=True)
 
-    # The SEL and the kernel log since the run began: reads only, and evidence
-    # for the verdict rather than findings, so the phase never votes.
+    # The stage captures' findings, the SEL and the kernel log since the run began:
+    # evidence for the verdict rather than findings, so the phase never votes.
     captures_phase = Phase(name="captures", gates=False)
     t0 = time.time()
+    for line in capture_lines:
+        captures_phase.add(Check(name=CAPTURE_FINDING, status=WARN, details=line, ip="other"))
     _guarded(captures_phase, "captures", SKIP, lambda: capture_events(captures_phase, dry_run, logs_dir, started))
     _finish(report, captures_phase, t0, summary=True, all_skip_stays_skip=True)
     # A PSU that lost AC during the run gates: the run's loads ran on a short feed.
@@ -736,7 +781,7 @@ def main() -> int:
         bmc_ip=args.bmc_ip,
         bmc_user=args.bmc_user,
         bmc_password=args.bmc_password,
-        hsc_clear=not args.no_hsc_clear,
+        hsc_clear=args.hsc_clear,
         stage_order=args.stage_order,
         reset_gate=args.reset_gate,
         hook=args.hook,

@@ -11,7 +11,6 @@ import fcntl
 import os
 import shutil
 import subprocess
-import threading
 import time
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
@@ -238,33 +237,6 @@ class Poll:
     gaps: list[str] = field(default_factory=list)
 
 
-def poll_hsc(bmc: Bmc, poll: Poll, stop: threading.Event, period: float = POLL_S) -> None:
-    """Every ``period`` s until ``stop``, each HSC into ``poll.steps[poll.step]``; a gap over two periods is logged."""
-    last, blocker = time.monotonic(), ""
-    while not stop.is_set() and not bmc.why:
-        rec = poll.steps.setdefault(poll.step, PollStep())
-        for key in ((t, a) for t in HSC_BUS for a in HSC_ADDRS):
-            with bmc.locked(wait=period, who="health check poll", fatal=False) as held:
-                h = read_hsc(bmc, *key, lock=False) if held else None
-            if not held:
-                blocker = bmc.holder()
-            if h is None:
-                continue
-            now = time.monotonic()
-            if now - last > 2 * period:
-                poll.gaps.append(
-                    f"HSC poll gap {now - last:.1f} s in {poll.step} (lock held by {blocker or 'unknown'})"
-                )
-                log(poll.gaps[-1])
-            last, blocker = now, ""
-            rec.flags.setdefault(key, set()).update(h.flags)
-            if h.iout is not None:
-                rec.peak_a[key] = max(rec.peak_a.get(key, 0.0), h.iout)
-            if h.vin is not None:
-                rec.vin_min[key] = min(rec.vin_min.get(key, h.vin), h.vin)
-        stop.wait(period)
-
-
 def tray_parts(tray: int) -> list[str]:
     return [format_bdf(expected_bdf(tray, asic)) for asic in range(1, 9)]
 
@@ -375,6 +347,11 @@ def _as_data(tp: TrayPower, tray: int) -> dict:
         "hsc": {f"{a:#04x}": (vars(h) if (h := tp.hsc.get((tray, a))) else None) for a in HSC_ADDRS},
         "vr_pg": tp.vr_pg.get(tray),
     }
+
+
+def latch_keep(hsc_clear: bool, loaded: bool) -> str:
+    """Why the post-run latch clear is skipped; empty only with --hsc-clear after a run that loaded the chips."""
+    return "no --hsc-clear" if not hsc_clear else "" if loaded else "no load in this run; latches kept as found"
 
 
 def _clear_latches(bmc: Bmc, after: TrayPower, keep: str) -> Check:

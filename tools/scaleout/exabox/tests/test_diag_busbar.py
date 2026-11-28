@@ -27,7 +27,7 @@ SUITE_DIR = TESTS_DIR.parent / "health_check_test_suite"
 sys.path.insert(0, str(SUITE_DIR))
 sys.path.insert(0, str(TESTS_DIR))
 
-from diag import busbar, sensors, xchip  # noqa: E402
+from diag import busbar, captures, sensors, xchip  # noqa: E402
 from diag.galaxy import expected_bdf, format_bdf  # noqa: E402
 from diag.model import FAIL, PASS, SKIP, WARN, Phase  # noqa: E402
 from diag.verdict import ROWS, verdict_lines  # noqa: E402
@@ -198,8 +198,8 @@ class TestStage(BusbarCase):
         self.fake.set(2, sensors.HSC_ADDRS[0], 0x79, 0x0040)
         self.assertNotIn("busbar_hsc_trip", self.run_stage(STEPS)[1])  # latched before the stage: not a new trip
         self.fake.set(2, sensors.HSC_ADDRS[0], 0x79, 0)
-        poll = sensors.poll_hsc
-        with mock.patch.object(sensors, "poll_hsc", lambda *a: (self.fake.set(2, 0x40, 0x79, 0x0040), poll(*a))):
+        poll = captures.poll_hsc
+        with mock.patch.object(busbar, "poll_hsc", lambda *a: (self.fake.set(2, 0x40, 0x79, 0x0040), poll(*a))):
             phase, by = self.run_stage(STEPS)
         self.assertEqual(by["busbar_hsc_trip"].status, FAIL)
         self.assertIn("tray 2", by["busbar_hsc_trip"].details)
@@ -405,6 +405,10 @@ class TestStage(BusbarCase):
 
 
 class TestPoll(SensorCase):
+    def test_busbar_judges_the_captures_poller(self):
+        self.assertIs(busbar.poll_hsc, captures.poll_hsc)
+        self.assertFalse(hasattr(sensors, "poll_hsc"))
+
     def test_poll_gets_the_lock_between_other_holders(self):
         """Others' short holds (the brick reads, another tool) delay the poll by less than a period."""
         bmc, poll, stop = sensors.Bmc(), sensors.Poll(), threading.Event()
@@ -418,7 +422,7 @@ class TestPoll(SensorCase):
 
         threads = [
             threading.Thread(target=other),
-            threading.Thread(target=sensors.poll_hsc, args=(bmc, poll, stop, 0.1)),
+            threading.Thread(target=captures.poll_hsc, args=(bmc, poll, stop, 0.1)),
         ]
         for t in threads:
             t.start()
@@ -433,7 +437,7 @@ class TestPoll(SensorCase):
     def test_a_long_hold_is_logged_naming_its_holder(self):
         bmc, poll, stop = sensors.Bmc(), sensors.Poll(), threading.Event()
         lock = os.environ["HSC_I2C_LOCK"]
-        poller = threading.Thread(target=sensors.poll_hsc, args=(bmc, poll, stop, 0.05))
+        poller = threading.Thread(target=captures.poll_hsc, args=(bmc, poll, stop, 0.05))
         with open(lock, "a+") as f:
             fcntl.flock(f, fcntl.LOCK_EX)
             f.truncate(0)

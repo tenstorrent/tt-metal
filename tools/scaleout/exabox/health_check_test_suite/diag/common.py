@@ -12,6 +12,7 @@ import subprocess
 import sys
 from collections import defaultdict
 from pathlib import Path
+from typing import Callable
 
 from .model import IP_ORDER
 
@@ -68,6 +69,15 @@ HOOK_EVENTS = {
     "after": "after each bus-bar step (status: pass/fail/skip/stopped) and a reset leaving chips missing; rc ignored",
 }
 
+# The run's captures, set by the runner outside a dry run: CAPTURE(event, step, status) at each hook event, --hook or
+# not, and before each reset.
+CAPTURE: Callable[[str, str, str], None] | None = None
+
+
+def capture(event: str, step: str, status: str) -> None:
+    if CAPTURE:
+        CAPTURE(event, step, status)
+
 
 def call_hook(
     hook: str | None,
@@ -82,6 +92,7 @@ def call_hook(
     """Run --hook as SCRIPT <event> <step> <status> <outdir> from cwd, env added: its rc (0 with no hook or dry)."""
     if event not in HOOK_EVENTS:
         raise ValueError(f"hook event {event!r} is not in HOOK_EVENTS")
+    capture(event, step, status)
     if not hook:
         return 0
     if dry_run:

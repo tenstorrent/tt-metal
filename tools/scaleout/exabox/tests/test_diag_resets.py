@@ -89,6 +89,15 @@ class TestResetLoop(unittest.TestCase):
             resets.reset_loop("tt-smi", plan, phase, dry_run=False, sys_root=self.root, **kw)
         return phase
 
+    def test_each_reset_and_hook_event_runs_the_captures(self):
+        seen = []
+        with mock.patch.object(common, "CAPTURE", lambda *a: seen.append((*a, len(self.calls)))):
+            self._loop(("-glx_reset",))
+            self.assertEqual(common.call_hook(None, "stage-end", "reset", PASS, self.root, True), 0)
+        self.assertEqual((seen[0][0], *seen[0][2:]), ("reset", "-", 0), "captured before the reset ran")
+        self.assertTrue(self.calls)
+        self.assertEqual(seen[-1][:3], ("stage-end", "reset", PASS), "with no hook too")
+
     def test_after_reset_runs_after_each_reset_until_a_tray_is_lost(self):
         seen = []
         self._loop(("-glx_reset", "-glx_reset"), after_reset=seen.append)

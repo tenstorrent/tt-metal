@@ -13,6 +13,7 @@ from typing import Callable, Sequence
 
 from .common import (
     call_hook,
+    capture,
     emit_result,
     emit_running,
     log,
@@ -145,6 +146,7 @@ def reset_loop(
             log(f"{check_name}: reset cannot run: {why}")
             phase.add(Check(name=check_name, status=SKIP, details=f"reset cannot run: {why}", ip="other"))
             return None
+        capture("reset", check_name, "-")  # the HSC latches and AER before it; masks the reset's own VR falls
         emit_running(check_name)
         t0 = time.time()
         cp = run([tt_smi, flag], dry_run=dry_run, capture_output=True, text=True)

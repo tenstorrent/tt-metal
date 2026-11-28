@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import sensors
-from .captures import SEL_POWER_RE, _read, capture_events
+from .captures import SEL_POWER_RE, _read, capture_events, poll_hsc
 from .common import SUITE_DIR, call_hook, kill_process_group, log
 from .device_tests import PYTESTS, resolve_pytest
 from .eth_status import sysfs_chip_bdfs
@@ -268,7 +268,7 @@ def run_busbar(
         # Set from a thread: Event.set inside the handler could deadlock on stop.wait's lock.
         old = signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=stop.set).start())
     poll, poll_stop = sensors.Poll(), threading.Event()
-    poller = threading.Thread(target=sensors.poll_hsc, args=(bmc, poll, poll_stop, period), daemon=True)
+    poller = threading.Thread(target=poll_hsc, args=(bmc, poll, poll_stop, period), daemon=True)
     try:
         bricks = sensors.read_bricks(bmc) if not bmc.why else {}
         low = [f"{n} {v:.2f} V" for n, (v, _i) in sorted(bricks.items()) if v is not None and v < VOUT_LOW_V]

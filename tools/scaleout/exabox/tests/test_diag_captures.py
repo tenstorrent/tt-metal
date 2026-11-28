@@ -914,6 +914,33 @@ class TestJudgeBounds(unittest.TestCase):
                 f.set(t, a, 0x46, trip)
         return f
 
+    def test_poll_keeps_the_lowest_vin_and_the_highest_iout(self):
+        stop, seq = threading.Event(), [(12.0, 100.0), (11.5, 200.0), (11.8, 150.0)]
+
+        class Bmc:
+            why = ""
+
+            def locked(self, **kw):
+                return captures.nullcontext(True)
+
+            def holder(self):
+                return ""
+
+        def read(bmc, t, a, lock=True):
+            if (t, a) != (1, 0x40):
+                return None
+            if not seq:
+                stop.set()
+                return None
+            v, i = seq.pop(0)
+            return captures.sensors.Hsc(0, 0, v, i)
+
+        poll = captures.sensors.Poll(step="busbar")
+        with mock.patch.object(captures, "read_hsc", read), mock.patch.object(captures, "log"):
+            captures.poll_hsc(Bmc(), poll, stop, period=0)
+        rec = poll.steps["busbar"]
+        self.assertEqual((rec.vin_min[(1, 0x40)], rec.peak_a[(1, 0x40)]), (11.5, 200.0))
+
     def test_a_vr_pg_fall_near_a_reset_is_the_resets(self):
         rows = lambda now: "".join(f"{now + s:.0f} 400 400 400 400 50 ff 7f ff ff\n" for s in (1, 3))  # noqa: E731
         for reset in (False, True):

@@ -21,7 +21,7 @@ import re
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -234,6 +234,54 @@ class TestStageConfig(unittest.TestCase):
         self.assertEqual(resets.KNOWN_DROPPED, {2})
         self.assertIn("end: waiting 7 s after the reset (end_delay_s) (dry)", logged)
 
+    def test_runner_captures_each_event_into_its_output_dir(self):
+        import diag_runner
+
+        lines, seen = [], []
+
+        def run_event(event, step, status, outdir, args):
+            seen.append((event, outdir, args.hsc_clear, args.i2c_lock))
+            return [f"WARN {event}"]
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(diag_runner, "run_event", run_event):
+            out = Path(tmp)
+            (out / "captures").mkdir()
+            (out / "captures" / "state.json").write_text('{"run": "the last run"}')
+            capture = diag_runner.stage_captures(out, "/run/lock/i2c", lines)
+            self.assertFalse((out / "captures" / "state.json").exists(), "a new run starts from no state")
+            for event in ("stage-start", "load", "reset"):
+                capture(event, "busbar", "-")
+            with mock.patch.object(diag_runner, "run_event", side_effect=OSError("bus")):
+                capture("stage-end", "busbar", "PASS")
+        self.assertEqual(seen, [(e, out, False, "/run/lock/i2c") for e in ("stage-start", "reset")])
+        self.assertEqual(lines, ["WARN stage-start", "WARN reset", "capture stage-end busbar failed: OSError('bus')"])
+        with mock.patch.object(diag_runner, "stage_captures") as stage_captures:
+            run_weekly()
+        stage_captures.assert_not_called()
+
+    def test_the_run_clears_its_capture_even_when_it_raises(self):
+        import diag_runner
+        from diag import common
+
+        def keep(hsc_clear, loaded, raises=False):
+            common.CAPTURE = print  # as a live run sets it
+            return 1 / 0 if raises else ""
+
+        for raises in (False, True):
+            with mock.patch.object(diag_runner, "latch_keep", lambda *a: keep(*a, raises=raises)):
+                with self.assertRaises(ZeroDivisionError) if raises else nullcontext():
+                    run_weekly()
+            self.assertIsNone(common.CAPTURE, f"raises={raises}")
+
+    def test_runner_passes_the_latch_clear_flag_through(self):
+        import diag_runner
+
+        seen = []
+        with mock.patch.object(diag_runner, "latch_keep", lambda hsc_clear, loaded: seen.append(hsc_clear) or ""):
+            run_weekly(hsc_clear=True)
+            run_weekly()
+        self.assertEqual(seen, [True, False])
+
     def test_runner_fires_stage_hooks_around_the_eth_stage(self):
         import diag_runner
 
@@ -314,6 +362,8 @@ class TestStageOrder(unittest.TestCase):
             ["--tier", "weekly", "--stage-order", "reset", "--reset-gate", "gate --x", "--hook", "/h.sh"]
         )
         self.assertEqual((a.stage_order, a.reset_gate, a.hook), ("reset", "gate --x", "/h.sh"))
+        self.assertFalse(a.hsc_clear, "the latch clear is opt-in")
+        self.assertTrue(build_diag_arg_parser().parse_args(["--tier", "weekly", "--hsc-clear"]).hsc_clear)
 
     def test_empty_input_snapshot_is_not_judged(self):
         _rc, report = run_weekly("", stage_order="end")

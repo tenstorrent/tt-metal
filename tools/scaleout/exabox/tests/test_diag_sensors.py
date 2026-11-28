@@ -149,6 +149,15 @@ class TestTrayPower(SensorCase):
         self.assertEqual(rest["hsc_latch_clear"].status, WARN)
         self.assertIn("still set: UBB4 0x40 VIN_UV_FAULT", rest["hsc_latch_clear"].details)
 
+    def test_an_hsc_that_did_not_answer_gets_no_clear(self):
+        before = self.power()
+        self.fake.set(1, 0x42, 0x7C, 0x20)
+        for r in (0x79, 0x7C, 0x88, 0x8C):
+            del self.fake.regs[(sensors.HSC_BUS[2], 0x40, r)]
+        self.judge(before)
+        self.assertEqual(len(self.fake.cleared), 7)
+        self.assertNotIn((sensors.HSC_BUS[2], 0x40), self.fake.cleared)
+
     def test_hsc_off_withholds_every_clear(self):
         before = self.power()
         self.fake.set(2, 0x40, 0x79, 0x0040)
@@ -161,12 +170,18 @@ class TestTrayPower(SensorCase):
         self.assertIn("skipped: HSC OFF (UBB2 0x40)", rest["hsc_latch_clear"].details)
         self.assertEqual(self.fake.cleared, [])
 
-    def test_no_hsc_clear_keeps_the_latches(self):
+    def test_latches_are_kept_by_default_and_cleared_after_load_only_with_the_flag(self):
         before = self.power()
         self.fake.set(1, 0x42, 0x7C, 0x20)
-        _, rest, _ = self.judge(before, keep="--no-hsc-clear")
-        self.assertEqual(rest["hsc_latch_clear"].details, "skipped: --no-hsc-clear")
+        _, rest, _ = self.judge(before, keep=sensors.latch_keep(False, True))
+        self.assertEqual(rest["hsc_latch_clear"].details, "skipped: no --hsc-clear")
         self.assertEqual(self.fake.cleared, [])
+        _, rest, _ = self.judge(before, keep=sensors.latch_keep(True, False))
+        self.assertEqual(rest["hsc_latch_clear"].details, "skipped: no load in this run; latches kept as found")
+        self.assertEqual(self.fake.cleared, [])
+        _, rest, _ = self.judge(before, keep=sensors.latch_keep(True, True))
+        self.assertEqual(rest["hsc_latch_clear"].status, PASS)
+        self.assertEqual(len(self.fake.cleared), 8, "CLEAR_FAULTS once per HSC")
 
     def test_vr_power_good_low_with_12v_good_is_downstream(self):
         before = self.power()

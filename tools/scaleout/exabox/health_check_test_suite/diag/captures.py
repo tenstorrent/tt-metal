@@ -24,6 +24,7 @@ import socket
 import statistics
 import subprocess
 import sys
+import threading
 import time
 from contextlib import nullcontext, suppress
 from datetime import datetime, timedelta
@@ -42,11 +43,14 @@ from .sensors import (
     INPUT_BITS,
     IOUT_LSB,
     LOCK_WAIT_S,
+    POLL_S,
     READ_TIMEOUT_S,
     TRAY_CPLD,
     VIN_LSB,
     WORD_BITS,
+    PollStep,
     lin11,
+    read_hsc,
 )
 from .model import PASS, SKIP, WARN, Check, Phase
 from .resets import chip_root_ports
@@ -57,6 +61,7 @@ SEL_POWER_RE = re.compile(SEL_POWER, re.IGNORECASE)
 SEL_EVENT_RE = re.compile(rf"FRB|{SEL_POWER}|Voltage|Critical|Watchdog", re.IGNORECASE)
 
 PSU_AC_LOST = "psu_ac_lost"
+CAPTURE_FINDING = "stage_captures"  # a stage capture's FAIL or WARN line, as evidence
 AC_LOST_RE = re.compile(r"AC lost", re.IGNORECASE)
 
 # Kernel lines for a misbehaving PCIe link or driver.
@@ -976,6 +981,34 @@ def _aer_rate(d: Path, t0: float, step: str) -> list[str]:
         for port, (cs, n, over, peak, tot) in seen.items()
         if over
     ]
+
+
+def poll_hsc(bmc: sensors.Bmc, poll: sensors.Poll, stop: threading.Event, period: float = POLL_S) -> None:
+    """Every ``period`` s until ``stop``, each HSC's status, VIN and IOUT into ``poll.steps[poll.step]`` (the bus-bar
+    judge reads it); a gap over two periods is logged."""
+    last, blocker = time.monotonic(), ""
+    while not stop.is_set() and not bmc.why:
+        rec = poll.steps.setdefault(poll.step, PollStep())
+        for key in ((t, a) for t in HSC_BUS for a in HSC_ADDRS):
+            with bmc.locked(wait=period, who="health check poll", fatal=False) as held:
+                h = read_hsc(bmc, *key, lock=False) if held else None
+            if not held:
+                blocker = bmc.holder()
+            if h is None:
+                continue
+            now = time.monotonic()
+            if now - last > 2 * period:
+                poll.gaps.append(
+                    f"HSC poll gap {now - last:.1f} s in {poll.step} (lock held by {blocker or 'unknown'})"
+                )
+                log(poll.gaps[-1])
+            last, blocker = now, ""
+            rec.flags.setdefault(key, set()).update(h.flags)
+            if h.iout is not None:
+                rec.peak_a[key] = max(rec.peak_a.get(key, 0.0), h.iout)
+            if h.vin is not None:
+                rec.vin_min[key] = min(rec.vin_min.get(key, h.vin), h.vin)
+        stop.wait(period)
 
 
 def poll(d: Path, watch: int, args, step: str) -> None:
