@@ -306,7 +306,7 @@ class FuserConfigSchema(BaseModel):
                 if hasattr(entry, "indexes") and entry.indexes is not None:
                     entry.indexes = self._resolve_index_ref(entry.indexes)
 
-    def to_fuser_config(self, test_name: str):
+    def to_fuser_config(self, test_name: str, *, unrouted: bool = False):
         operands = OperandRegistry()
 
         for op_def in self.operands:
@@ -336,8 +336,9 @@ class FuserConfigSchema(BaseModel):
             raise ValueError("\n\n".join(errors))
 
         route = getattr(_get_parser(), "route_unpack_to_dest", None)
-        if route is not None:
-            route(pipeline, self.dest_acc, self.quasar_use_dvalid)
+        routed = False
+        if route is not None and not unrouted:
+            routed = route(pipeline, self.dest_acc, self.quasar_use_dvalid)
 
         num_stages = len(pipeline)
         for i, operation in enumerate(pipeline):
@@ -361,7 +362,8 @@ class FuserConfigSchema(BaseModel):
                 test_name=test_name,
                 loop_factor=self.loop_factor,
                 quasar_use_dvalid=self.quasar_use_dvalid,
-                skip_for_perf=self.skip_for_perf,
+                skip_for_perf=self.skip_for_perf or unrouted,
+                unpack_routed=routed,
             ),
             operand_registry=operands,
         )
@@ -400,7 +402,13 @@ class FuserConfigSchema(BaseModel):
         return config_dict
 
     @classmethod
-    def load(cls, test_name: str, config_dict: Optional[dict] = None):
+    def load(
+        cls,
+        test_name: str,
+        config_dict: Optional[dict] = None,
+        *,
+        unrouted: bool = False,
+    ):
         if config_dict is None:
             config_dict = cls.load_definition(test_name)
         config_dict = config_dict.copy()
@@ -417,6 +425,6 @@ class FuserConfigSchema(BaseModel):
             ) from None
 
         try:
-            return schema.to_fuser_config(test_name)
+            return schema.to_fuser_config(test_name, unrouted=unrouted)
         except ValueError as e:
             raise ValueError(f"Validation failed for {test_name}:\n{e}") from None
