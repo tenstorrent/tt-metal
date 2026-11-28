@@ -158,8 +158,8 @@ assert A_Q_LANES + (CHIPS // 4) * 4096 <= A_XA1_SLOTS and A_XA1_SLOTS + CHIPS * 
 assert A_XA1_CNT + CHIPS * 64 <= ARENA_BYTES
 ST_XA1 = 0xE2 << 24  # the fan-out's status code (attn_xa_fan.cpp)
 # x forwarded to the pre units while X1 lands (AttnLayer(xstream=True) / HY4_P1_XSTREAM=1; attn_pre_hub.cpp
-# HY4A_X_STREAM): a 64-byte cell of the pre hub core behind its status words: word 0 the arm word, words 1..15 the
-# words of x the sentinels of the next launch replaced
+# HY4A_X_STREAM): a 128-byte cell of the pre hub core behind its status words: word 0 the arm word, word 1 the ranges
+# the last launch forwarded before the count, words 2..31 the words of x the sentinels of the next launch replaced
 A_PRE_XARM = A_PRE_STATUS + 4 * P.STATUS_WORDS
 XARM_MAGIC, X_SENTINEL = 0x58415231, 0xFFFFFFFF
 assert A_PRE_XARM % 64 == 0 and A_PRE_XARM >= A_PRE_X + P.PRE_X_TILES * ROW_TILE
@@ -641,6 +641,7 @@ class AttnLayer:
         link2=None,
         xa1=None,
         xstream=None,
+        x1_chunk=None,
     ):
         """parse_only: every chip's sender is built parse-only (layer_common Sender(parse_page=...)): it writes its
         argument table as it read it to arena offset A_PARSE on the sender core and sends nothing; ``parsed`` then
@@ -1013,6 +1014,18 @@ class AttnLayer:
         if xstream is None:
             xstream = _os.environ.get("HY4_P1_XSTREAM") == "1"
         self.xstream = bool(xstream) and rows == L.ROWS and self.lay.cap == L.ROWS and self.x_planes == 1
+        # x1_chunk (HY4_P1_X1_CHUNK=<bytes>, a multiple of 64 below the fabric's packet; the broadcast as one op): the
+        # bytes of a packet of X1. A router forwards a packet when it has it whole, so the chips at the end of the
+        # walks (6 hops) have x (hops - 1) packet times behind the root's neighbours: 5 us with the fabric's largest
+        # packet (12,352 B at 12.5 KB/us), and every chip's Xa ends when the LAST chip's q_a has come back
+        # (goal50/p1/NOTES.md). Smaller packets shorten that skew; the root's send stays the link's 8 us as long as
+        # the sender and the routers keep up with the packet rate. None / 0: the fabric's largest packet.
+        if x1_chunk is None:
+            x1_chunk = int(_os.environ.get("HY4_P1_X1_CHUNK", "0"))
+        self.x1_chunk = int(x1_chunk) if x1_chunk and self.x_planes == 1 and rows == L.ROWS else 0
+        assert self.x1_chunk % 64 == 0 and self.x1_chunk <= self.t.chunk, (self.x1_chunk, self.t.chunk)
+        self.x_packet = self.x1_chunk or min(self.t.chunk, self.lay.payload)  # the bytes of a packet of X1
+        assert not self.xstream or (self.lay.payload - 1) // self.x_packet <= 30, "the arm cell keeps 30 words"
         # cb_over (HY4_ATTN_CB_OVER; default: on a 16-row layout): P2's attention cores hold their query pages and
         # partial buffers in the arena, in the range no core of the S-blocks has a role in: above the pre hub's, the
         # query hub's, the second site's and the idx cores' ranges (the pre hub's gate and the second site's streams
@@ -1414,7 +1427,9 @@ class AttnLayer:
             parse_page=tp.address(self.parse) if self.parse_only else None,
         )
         if root:
-            t.broadcast_op(sender, self.x_planes)
+            op_x = t.broadcast_op(sender, self.x_planes)
+            if self.x1_chunk:  # (the op as the transport builds it, in smaller packets)
+                sender.ops[op_x] = sender.ops[op_x][:2] + (self.x1_chunk,) + sender.ops[op_x][3:]
         routes = self._all_routes(coord)
         # (row_tile: a [rows, 32] BF16 tile. The pre hub puts the statistic tile 4 row tiles into Xa's staging; it
         # travels as a Float32 page whose first quarter (16 rows: half) it is; the rest of the page is added lane
@@ -1581,7 +1596,7 @@ class AttnLayer:
             + t.x_defines(self.x_planes)
             + (
                 [
-                    ("HY4A_X_STREAM", f"{t.chunk}u"),
+                    ("HY4A_X_STREAM", f"{self.x_packet}u"),
                     ("HY4A_X_BYTES", f"{lay.payload}u"),
                     ("HY4A_X_ARM", f"{self.at(A_PRE_XARM)}u"),
                 ]
@@ -1815,8 +1830,8 @@ class AttnLayer:
         """The streaming pre hub's arm cell on a chip: (armed for the next launch, ranges of x that were forwarded
         before the count in the last launch, the number of ranges before the last)."""
         image = self.read_arena(coord) if image is None else image
-        cell = np.frombuffer(self.arena_bytes(image, PRE_HUB, A_PRE_XARM, 64), dtype=np.uint32)
-        return int(cell[0]) == XARM_MAGIC, int(cell[15]), (self.lay.payload - 1) // self.t.chunk
+        cell = np.frombuffer(self.arena_bytes(image, PRE_HUB, A_PRE_XARM, 128), dtype=np.uint32)
+        return int(cell[0]) == XARM_MAGIC, int(cell[1]), (self.lay.payload - 1) // self.x_packet
 
     def read_xa1(self, coord, image=None):
         """Xa as one op on a chip, from its arena: the 32 counter words (zero at rest), the fan-out's stamps (a
@@ -3314,15 +3329,15 @@ class AttnLayer:
         landing = tiles(MERGE[group], lay.m_query, 4 * L.HEADS_PER_CHIP * P.LAT_TILES)
         if self.xstream:
             # (the sentinels of the next launch are in x's place: the words they replaced are kept in the arm cell)
-            cell = np.frombuffer(self.arena_bytes(image, PRE_HUB, A_PRE_XARM, 64), dtype=np.uint32)
+            cell = np.frombuffer(self.arena_bytes(image, PRE_HUB, A_PRE_XARM, 128), dtype=np.uint32)
             if int(cell[0]) == XARM_MAGIC:
                 image = np.array(image, copy=True)
                 core = self._core_index(PRE_HUB)
                 words = image[core].view(np.uint32) if image[core].dtype != np.uint32 else image[core]
-                for k in range((lay.payload - 1) // self.t.chunk):
-                    at = (lay.pre_x + (k + 1) * self.t.chunk - 4) // 4
+                for k in range((lay.payload - 1) // self.x_packet):
+                    at = (lay.pre_x + (k + 1) * self.x_packet - 4) // 4
                     assert int(words[at]) == X_SENTINEL, (k, hex(int(words[at])))
-                    words[at] = cell[1 + k]
+                    words[at] = cell[2 + k]
         return {
             "x": tiles(PRE_HUB, lay.pre_x, P.PRE_HIDDEN_TILES),
             "q_a": pre_out[:, : 2 * L.TILE],
