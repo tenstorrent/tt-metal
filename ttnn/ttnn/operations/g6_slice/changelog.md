@@ -23,3 +23,11 @@
 - Golden test progress: all 190 bf16 ROW_MAJOR dram_interleaved cells pass (+ 703/587/795 TILE representatives: 193 passed, 1 xfailed = the RM `l1_interleaved` cell, Refinement 2); loose cases 13 passed / 7 xfailed; unit suite 54 + 12 pass.
 - Issues encountered: a `--precompile` golden run over `-k "... or Qwen587"` hung in the precompile *collect* pass on loose case `Qwen587_nan_inf` (every worker core in reset, no kernel running); the same loose cases run green without precompile — a harness collect-pass interaction, not the op.
 - Tests added: `test_g6_slice_layout_matrix.py` (TILE and RM × 8 matrix shapes, 10 stick-path cases incl. realigned byte begins, short/long sticks, rank 2/4, multi-block cores, full-grid spread); `test_g6_slice_stick_perf.py` (profile probe: block-cap arms + stock).
+
+## Refinement 1b — ROW_MAJOR layout (`stick_copy`) (debug: fix gate violations)
+- Date: 2026-11-28
+- What was done: Diagnosed the gate failure ("golden responsible cells 0/1071"). It was not caused by the op. The Refinement 1 golden run aborted in the runner's precompile collect pass: `test_op_loose[Qwen703_trace]` began a trace capture under NO_DISPATCH, the pytest process segfaulted, and the board was left unreadable (`Read 0xffffffff over PCIe ID 1: the board should be reset`). Every one of the 1349 tests ERRORed (PASSED=0). The harness fix is commit 07a02a69698 (`tests/plugins/up_front_collect.py` refuses trace/graph capture inside the collect window). No op, kernel or SUPPORTED change was needed.
+- Accuracy achieved: bit-exact (unchanged from Refinement 1).
+- Golden test progress (re-run with `--precompile`, `EVAL_CAPTURE_L1=0`): `Qwen703_trace` / `Qwen703_repeat` / `Qwen587_nan_inf` + ROW_MAJOR dram_interleaved Qwen71x cells: 10/10 passed. All loose cases + `test_regression.py`: 32 passed, 7 xfailed (device_tensor / L1 placements = Refinement 2), 0 failed, no hang.
+- Issues encountered: None beyond the harness collect-pass trace hang above.
+- Tests added: None.

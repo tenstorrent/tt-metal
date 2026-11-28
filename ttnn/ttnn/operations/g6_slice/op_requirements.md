@@ -46,7 +46,7 @@
 
 
 
-### [ ] Refinement 1b — ROW_MAJOR layout (`stick_copy`) (debug: fix gate violations)
+### [x] Refinement 1b — ROW_MAJOR layout (`stick_copy`) (debug: fix gate violations)
 
 **Goal**: fix the hard violation from Refinement 1 so the completion gate's three bullets hold.
 
@@ -57,6 +57,8 @@ Bullet 3 FAIL: golden responsible cells 0/1071 below majority threshold.
 ```
 
 **Done when**: the gate passes — zero hangs in SUPPORTED, acceptance + refinement tests pass, golden majority with no regression.
+**Outcome**: not an op defect. The Refinement 1 golden run aborted in the runner's precompile collect pass (NO_DISPATCH): loose case `Qwen703_trace` began a trace capture there, the board wedged (segfault, then `Read 0xffffffff over PCIe`), and all 1349 tests ERRORed. Fixed in the harness by commit 07a02a69698 (`up_front_collect` refuses trace/graph capture inside the collect window). Re-verified with `--precompile`, `EVAL_CAPTURE_L1=0`: trace/repeat/nan_inf + ROW_MAJOR cells 10/10 pass; all loose cases + regression tests 32 passed / 7 xfailed (Refinement 2 axes), no hang. No op code change.
+
 ### [ ] Refinement 2 — L1 placements and device-resident begins
 
 **Goal**: add `"l1_interleaved"` and `"l1_width_sharded"` to `SUPPORTED["memory_config"]` and `"device_tensor"` to `SUPPORTED["begins_source"]`:
