@@ -904,6 +904,21 @@ ProgramDescriptor build_program_descriptor(
                                       ? kSharedSplit
                                       : 1u;
 
+    // The rolling shared-expert prefetch (fetch_gate_up.h SharedPrefetch): a one-requester, one-row persistent op is
+    // idle between rows, so the shared cores read the next table row's slices then. Each group's one shared I-tile
+    // (shared_slots 1), and cb_shared_gate_up grown to a core's whole K-share of it so the slices sit where the next
+    // iteration's rewound CB takes them. DEEPSEEK_V41_MOE_SHARED_PREFETCH=0 turns it off.
+    const uint32_t shared_core_k = shared_split > 1u ? k_tiles / shared_split : k_tiles;
+    const uint32_t shared_prefetch_cb_bytes = shared_core_k * 2u * shared_gate_up_tile_bytes;
+    constexpr uint32_t kSharedPrefetchMaxCbBytes = 192u * 1024u;
+    const bool shared_prefetch = [&] {
+        const char* env = std::getenv("DEEPSEEK_V41_MOE_SHARED_PREFETCH");
+        return (env == nullptr || std::string(env) != "0") && persistent != nullptr && has_shared && parallel_experts &&
+               group_experts == 1u && shared_slots == 1u &&
+               operation_attributes.persistent->input_socket_config_addresses.size() == 1u &&
+               shared_prefetch_cb_bytes <= kSharedPrefetchMaxCbBytes;
+    }();
+
     // Only the current block's down slices can be prefetched: compute consumes them in block order,
     // so going past the block would stall the reader before its next gather.
     const uint32_t down_slots = weights_cb_bytes / (down_reserve_tiles * down_tile_bytes);
@@ -1278,7 +1293,8 @@ ProgramDescriptor build_program_descriptor(
     constexpr uint32_t cb_shared_down = CBIndex::c_13;
     if (has_shared) {
         desc.cbs.push_back(CBDescriptor{
-            .total_size = 2u * shared_chunk_k * 2u * shared_gate_up_tile_bytes,
+            .total_size =
+                shared_prefetch ? shared_prefetch_cb_bytes : 2u * shared_chunk_k * 2u * shared_gate_up_tile_bytes,
             .core_ranges = all_cores,
             .format_descriptors = {{CBFormatDescriptor{
                 .buffer_index = cb_shared_gate_up,
@@ -2831,6 +2847,9 @@ ProgramDescriptor build_program_descriptor(
         kernel.defines.emplace_back("FE_GROUP_EXPERTS", std::to_string(group_experts) + "u");
         kernel.defines.emplace_back("FE_SEM_WEIGHTS", std::to_string(sem_weights_id));
         kernel.defines.emplace_back("FE_PARTNER_BASE", std::to_string(partner_base) + "u");
+        if (shared_prefetch) {
+            kernel.defines.emplace_back("FE_SHARED_PREFETCH", "1");
+        }
         // Perf experiment only, wrong outputs (fetch_gate_up.h): FE_RESIDENT_SHARED_SIM=1 stands in for an L1-resident
         // shared expert by skipping its DRAM reads.
         if (std::getenv("FE_RESIDENT_SHARED_SIM") != nullptr) {

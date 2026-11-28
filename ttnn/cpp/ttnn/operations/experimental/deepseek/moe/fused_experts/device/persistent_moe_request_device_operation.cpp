@@ -11,6 +11,7 @@
 #include <tt-metalium/tensor_accessor_args.hpp>
 
 #include "d2d_routes.hpp"
+#include "route_decode_device_operation.hpp"
 #include "ttnn/operation.hpp"
 
 namespace ttnn::operations::experimental::deepseek::moe::fused_experts {
@@ -338,6 +339,18 @@ void PersistentMoeRequestDeviceOperation::validate_on_program_cache_miss(
             request_page(attributes, input).block_rows == 1u,
             "persistent_moe_request: routing travels only to an op built for one-row requests");
     }
+    TT_FATAL(
+        tensors.route_gate_next.has_value() == tensors.route_gate_cache.has_value(),
+        "persistent_moe_request: route_gate_next and route_gate_cache come together");
+    if (tensors.route_gate_cache.has_value()) {
+        const auto& next = *tensors.route_gate_next;
+        const auto& cache = *tensors.route_gate_cache;
+        TT_FATAL(
+            next.layout() == Layout::TILE && next.dtype() == cache.dtype() &&
+                next.logical_shape() == cache.logical_shape() && cache.memory_config().buffer_type() == BufferType::L1,
+            "persistent_moe_request: route_gate_next must be a TILE gate of route_gate_cache's shape and dtype, the "
+            "cache in L1");
+    }
     if (hc_post(tensors)) {
         validate_hc_post(attributes, tensors);
     } else {
@@ -368,7 +381,9 @@ ttsl::hash::hash_t PersistentMoeRequestDeviceOperation::compute_program_hash(
         tensors.streams,
         tensors.post,
         tensors.comb,
-        tensors.routing);
+        tensors.routing,
+        tensors.route_gate_next,
+        tensors.route_gate_cache);
 }
 
 tt::tt_metal::ProgramDescriptor PersistentMoeRequestDeviceOperation::MultiCore::create_descriptor(
@@ -416,6 +431,14 @@ tt::tt_metal::ProgramDescriptor PersistentMoeRequestDeviceOperation::MultiCore::
             }}},
         });
 
+        // The routing page's landing spot (moe_request.cpp): 64 bytes, aligned for any source.
+        constexpr uint32_t cb_routing = tt::CBIndex::c_1;
+        desc.cbs.push_back(CBDescriptor{
+            .total_size = 64,
+            .core_ranges = senders,
+            .format_descriptors = {{CBFormatDescriptor{
+                .buffer_index = cb_routing, .data_format = tt::DataFormat::UInt32, .page_size = 64}}},
+        });
         std::vector<uint32_t> ct_args = {
             static_cast<uint32_t>(attributes.request_socket.get_config_buffer_address()),
             row_bytes,
@@ -425,6 +448,7 @@ tt::tt_metal::ProgramDescriptor PersistentMoeRequestDeviceOperation::MultiCore::
             page.block_rows,
             page.native ? 1u : 0u,
             tensors.routing.has_value() ? 1u : 0u,
+            cb_routing,
         };
         TensorAccessorArgs(*input.buffer()).append_to(ct_args);
         TensorAccessorArgs(tensors.routing.has_value() ? *tensors.routing->buffer() : *input.buffer())
@@ -678,6 +702,44 @@ tt::tt_metal::ProgramDescriptor PersistentMoeRequestDeviceOperation::MultiCore::
     }
     desc.kernels.push_back(std::move(sum_reader));
     desc.kernels.push_back(std::move(sum_compute));
+    // The gate-cache fill: the next layer's gate into route_decode's L1 cache, on the cache's cores, while the sums
+    // wait.
+    if (tensors.route_gate_cache.has_value()) {
+        const auto& cache = *tensors.route_gate_cache;
+        const uint32_t d = cache.logical_shape()[-2];
+        const uint32_t num_cols = cache.logical_shape()[-1] / tt::constants::TILE_WIDTH;
+        const auto fill_cores = route_decode_gate_cores(num_cols);
+        for (const auto& kernel : desc.kernels) {
+            TT_FATAL(
+                !kernel.core_ranges.intersects(fill_cores),
+                "persistent_moe_request: the gate-cache cores {} overlap the request's cores {}",
+                fill_cores.str(),
+                kernel.core_ranges.str());
+        }
+        const uint32_t parts =
+            static_cast<uint32_t>(cache.memory_config().nd_shard_spec()->grid.bounding_box().grid_size().y);
+        const uint32_t k_slice = d / tt::constants::TILE_HEIGHT / parts;
+        std::vector<uint32_t> fill_ct = {
+            k_slice, num_cols, static_cast<uint32_t>(tt::tile_size(datatype_to_dataformat_converter(cache.dtype())))};
+        TensorAccessorArgs(*tensors.route_gate_next->buffer()).append_to(fill_ct);
+        KernelDescriptor fill;
+        fill.kernel_source =
+            "ttnn/cpp/ttnn/operations/experimental/deepseek/moe/fused_experts/device/kernels/route/gate_fill.cpp";
+        fill.source_type = KernelDescriptor::SourceType::FILE_PATH;
+        fill.core_ranges = fill_cores;
+        fill.compile_time_args = std::move(fill_ct);
+        fill.config = DataMovementConfigDescriptor{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0};
+        const auto origin = fill_cores.bounding_box().start_coord;
+        for (const auto& c : corerange_to_cores(fill_cores, std::nullopt, /*row_wise=*/true)) {
+            fill.emplace_runtime_args(
+                c,
+                {tensors.route_gate_next->buffer(),
+                 cache.buffer(),
+                 static_cast<uint32_t>(c.x - origin.x),
+                 static_cast<uint32_t>(c.y - origin.y)});
+        }
+        desc.kernels.push_back(std::move(fill));
+    }
     return desc;
 }
 
@@ -728,6 +790,15 @@ void PersistentMoeRequestDeviceOperation::MultiCore::override_runtime_arguments(
         }
         tt::tt_metal::GetRuntimeArgs(program, sum_kernel + 1, c)[0] = skip;
     }
+    if (tensors.route_gate_cache.has_value()) {
+        const auto& cache = *tensors.route_gate_cache;
+        const uint32_t num_cols = cache.logical_shape()[-1] / tt::constants::TILE_WIDTH;
+        for (const auto& c : corerange_to_cores(route_decode_gate_cores(num_cols), std::nullopt, /*row_wise=*/true)) {
+            auto& args = tt::tt_metal::GetRuntimeArgs(program, sum_kernel + 2, c);
+            args[0] = tensors.route_gate_next->buffer()->address();
+            args[1] = cache.buffer()->address();
+        }
+    }
 }
 
 }  // namespace ttnn::operations::experimental::deepseek::moe::fused_experts
@@ -742,12 +813,14 @@ Tensor persistent_moe_request(
     const std::optional<Tensor>& streams,
     const std::optional<Tensor>& post,
     const std::optional<Tensor>& comb,
-    const std::optional<Tensor>& routing) {
+    const std::optional<Tensor>& routing,
+    const std::optional<Tensor>& route_gate_next,
+    const std::optional<Tensor>& route_gate_cache) {
     using OperationType =
         ttnn::operations::experimental::deepseek::moe::fused_experts::PersistentMoeRequestDeviceOperation;
     return ttnn::device_operation::launch<OperationType>(
         OperationType::operation_attributes_t(layer, request_socket, partials),
-        OperationType::tensor_args_t{input_tensor, streams, post, comb, routing});
+        OperationType::tensor_args_t{input_tensor, streams, post, comb, routing, route_gate_next, route_gate_cache});
 }
 
 }  // namespace ttnn::prim

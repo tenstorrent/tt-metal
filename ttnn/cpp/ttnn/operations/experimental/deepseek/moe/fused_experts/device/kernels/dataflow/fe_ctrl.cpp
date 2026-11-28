@@ -227,6 +227,16 @@ void kernel_main() {
                 // The grid's header takes this request's rows: the layer's row may have routed a later request since
                 // (and the grid's kernels pick the CBs' one-row aliases by it, FE_NATIVE_ONE_ROW).
                 headers[layer * kFeHdrWords + kFeHdrRows] = rows_word;
+#if defined(FE_SHARED_PREFETCH)
+                // The next table row's shared expert, for the grid's prefetch (persistent.h kFeHdrNextSharedGateUp).
+                {
+                    const uint32_t next = layer + 1u < num_layers ? layer + 1u : 0u;
+                    headers[layer * kFeHdrWords + kFeHdrNextSharedGateUp] =
+                        headers[next * kFeHdrWords + kFeHdrSharedGateUp];
+                    headers[layer * kFeHdrWords + kFeHdrNextSharedDown] =
+                        headers[next * kFeHdrWords + kFeHdrSharedDown];
+                }
+#endif
                 fe_store_fence();
                 for (uint32_t s = 0; s < num_senders; ++s) {
                     noc_async_write(

@@ -605,8 +605,14 @@ class DeepSeekV41PersistentMoeDecoderLayer(DeepSeekV41DecoderLayer):
             row = ttnn.reshape(prev, [1, 1, 1, d])
             if prev is not normed and prev.buffer_address() != row.buffer_address():
                 ttnn.deallocate(prev)
+        route = {}
+        if self.requester in getattr(self.moe_server, "_requester_routers", {}):
+            # The router on this mesh (persistent_moe.RequesterRouter): the row's experts go with the request, which
+            # meanwhile fills the gate cache with the next layer's gate.
+            router = self.moe_server.requester_router(self.requester)
+            route = {"routing": router.route(self.layer_idx, row, image=image), **router.fill(self.layer_idx)}
         out = self.moe_server.request(
-            self.requester, self.layer_idx, row, streams=streams, post=post, comb=comb, image=image
+            self.requester, self.layer_idx, row, streams=streams, post=post, comb=comb, image=image, **route
         )
         if row is not normed and row.buffer_address() != normed.buffer_address():
             ttnn.deallocate(row)

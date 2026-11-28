@@ -54,6 +54,9 @@ HEADER_BYTES = 64
 # A request's routing (persistent.h kFeHdrRouting): up to ROUTING_K expert ids, each with ROUTING_VALID set.
 ROUTING_K = 6
 ROUTING_VALID = 0x8000
+# The shared expert's weight dtype on the server: DEEPSEEK_V41_MOE_SHARED_DTYPE=bf4 halves its per-row DRAM read (and
+# what the rolling shared-expert prefetch holds in L1), bf8 (the default) keeps the block's own precision.
+SHARED_DTYPE = {"bf4": ttnn.bfloat4_b, "bf8": ttnn.bfloat8_b}[os.environ.get("DEEPSEEK_V41_MOE_SHARED_DTYPE", "bf8")]
 # The worker grid and router row the op multicasts each row over: 12 x (8 + 1).
 REPLICA_GRID = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(11, 8))])
 # The op's router is sharded by expert over the MoE chips: chip m scores the gate's tile column m (experts
@@ -158,7 +161,13 @@ def _build_layers(config, loader, moe_mesh, cache, layer_ids, log) -> dict:
             balance_dram_banks=True,
         )
         moe = DeepSeekV41SparseMoeBlock(
-            config, moe_weights(loader, layer), moe_mesh, experts, cache=layer_cache, tp_size=TP_SIZE
+            config,
+            moe_weights(loader, layer),
+            moe_mesh,
+            experts,
+            cache=layer_cache,
+            weight_dtype=SHARED_DTYPE,
+            tp_size=TP_SIZE,
         )
         moes[layer] = moe
         if log is not None:
@@ -381,6 +390,78 @@ def image_bias_row(moe, moe_mesh):
     )
 
 
+# DEEPSEEK_V41_MOE_ROUTE_ON_REQUESTER=1: a one-row decode routes each row on its requester (RequesterRouter) and sends
+# the routing with the request, instead of the server's router deciding the experts.
+ROUTE_ON_REQUESTER = os.environ.get("DEEPSEEK_V41_MOE_ROUTE_ON_REQUESTER", "0") == "1"
+
+
+def _replicated_copy(tensor, mesh, **kwargs):
+    """``tensor`` (one chip's copy of a tensor replicated over another mesh) on every chip of ``mesh``."""
+    host = ttnn.to_torch(ttnn.get_device_tensors(tensor)[0])
+    return ttnn.from_torch(host, device=mesh, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh), **kwargs)
+
+
+class RequesterRouter:
+    """The persistent MoE's router on one requester mesh, for its one-row decode.
+
+    Holds every served layer's router gate ``[D, E]`` (the server's own bfloat8_b blocks) in DRAM and its ranking
+    bias(es) ``[1, 1, 1, E]``, replicated over the requester's chips, and one L1 gate cache in
+    :func:`route_gate_cache_config`'s layout. :meth:`route` runs ``route_decode`` on a row with the cached gate, which
+    must hold that layer's: each request copies the next layer's gate into the cache while it waits for the MoE
+    (:meth:`fill`), so a decode that visits the layers in :attr:`layers`' order, round and round, always finds it there.
+    The cache starts with the first layer's.
+    """
+
+    def __init__(self, server: "PersistentMoE", requester: int):
+        mesh = server.request_meshes[requester]
+        self.mesh = mesh
+        self.layers = list(server.layer_ids)
+        self.next_layer = {layer: self.layers[(i + 1) % len(self.layers)] for i, layer in enumerate(self.layers)}
+        first = server._moes[self.layers[0]]
+        self.top_k = first.experts.top_k
+        self.gates = {}
+        self.biases = {}
+        self.image_biases = {}
+        for layer in self.layers:
+            gate = server._moes[layer].gate
+            self.gates[layer] = _replicated_copy(
+                gate.fused_gate_weight,
+                mesh,
+                dtype=gate.fused_gate_weight.dtype,
+                layout=ttnn.TILE_LAYOUT,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            self.biases[layer] = _replicated_copy(
+                gate.ranking_bias(), mesh, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT
+            )
+            if layer in server._image_biases:
+                self.image_biases[layer] = _replicated_copy(
+                    server._image_biases[layer], mesh, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT
+                )
+        d, e = self.gates[self.layers[0]].shape[-2], self.gates[self.layers[0]].shape[-1]
+        self.cache = ttnn.to_memory_config(self.gates[self.layers[0]], route_gate_cache_config(d, e))
+        self.routing = ttnn.from_torch(
+            torch.zeros(1, 1, 1, 16, dtype=torch.int32),
+            dtype=ttnn.uint16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=mesh,
+            memory_config=ttnn.L1_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+        )
+
+    def route(self, layer: int, row: ttnn.Tensor, image: bool = False) -> ttnn.Tensor:
+        """``row``'s routing (``[1, 1, 1, D]`` bf16 ROW_MAJOR, interleaved) for ``layer``, as ``request(routing=)``
+        takes it: this router's routing page, rewritten."""
+        bias = self.image_biases[layer] if image else self.biases[layer]
+        return ttnn.experimental.deepseek.moe.route_decode(
+            row, gate=self.cache, bias=bias, top_k=self.top_k, output=self.routing
+        )
+
+    def fill(self, layer: int) -> dict:
+        """``request``'s kwargs that fill the cache with the layer after ``layer``."""
+        return {"route_gate_next": self.gates[self.next_layer[layer]], "route_gate_cache": self.cache}
+
+
 class _ServerGate:
     """The router a server layer exposes: its ``[D, 32 * chips]`` gate and its bias row ``[1, 1, 1, 32 * chips]``."""
 
@@ -595,6 +676,34 @@ def _as_int32(values):
     return torch.tensor([v - (1 << 32) if v >= 1 << 31 else v for v in values], dtype=torch.int32)
 
 
+# The router on the requester (ttnn.experimental.deepseek.moe.route_decode): each 32-expert gate column's K is split
+# over ROUTE_PARTS cores, column c's part p on core (c, ROUTE_FIRST_ROW + p).
+ROUTE_PARTS = 8
+ROUTE_FIRST_ROW = 1
+
+
+def route_gate_cache_config(hidden: int, experts: int) -> ttnn.MemoryConfig:
+    """The L1 config route_decode multiplies a gate in where it sits: ``[hidden / ROUTE_PARTS, 32]`` ND shards, one per
+    (column, part) core, ROW_MAJOR (shard ``p * columns + c`` on core ``(c, ROUTE_FIRST_ROW + p)``)."""
+    columns = experts // 32
+    grid = ttnn.CoreRangeSet(
+        [
+            ttnn.CoreRange(
+                ttnn.CoreCoord(0, ROUTE_FIRST_ROW), ttnn.CoreCoord(columns - 1, ROUTE_FIRST_ROW + ROUTE_PARTS - 1)
+            )
+        ]
+    )
+    return ttnn.MemoryConfig(
+        ttnn.BufferType.L1,
+        ttnn.NdShardSpec(
+            shard_shape=[hidden // ROUTE_PARTS, 32],
+            grid=grid,
+            orientation=ttnn.ShardOrientation.ROW_MAJOR,
+            shard_distribution_strategy=ttnn.ShardDistributionStrategy.ROUND_ROBIN_1D,
+        ),
+    )
+
+
 def routing_page(ids: torch.Tensor, scores: torch.Tensor) -> torch.Tensor:
     """A request's routing as :meth:`PersistentMoE.request` takes it, packed on the host: ``ids`` ``[k]`` (k <= 6) the
     selected experts best first and ``scores`` ``[k]`` their unbiased router scores. Returns ``[1, 1, 1, 16]`` int32
@@ -665,6 +774,7 @@ class PersistentMoE:
         block_rows: int = 0,
         on_demand: Sequence[int] = (),
         image_bias: bool = False,
+        route_on_requester: bool | None = None,
     ):
         if not isinstance(moes, Mapping):
             moes = dict(enumerate(moes))
@@ -726,6 +836,13 @@ class PersistentMoE:
         # circular buffers.
         if not ROUTER_L1_WITH_BLOCKS and max(self.modes) > 1:
             self.router_in_l1 = False
+        # With the requesters routing their rows the server's router only keeps its stage's protocol going, so its
+        # columns go to DRAM: their L1 is what the shared-expert prefetch's CB needs.
+        self.route_on_requester = (ROUTE_ON_REQUESTER if route_on_requester is None else route_on_requester) and (
+            max(self.modes) == 1
+        )
+        if self.route_on_requester:
+            self.router_in_l1 = False
         # A block mode's launch needs the L1 the resident router columns take, so it reads them from DRAM: the
         # server keeps a DRAM copy and frees (and on the way back rebuilds) the L1 one when it switches.
         self._router_dram = None
@@ -748,6 +865,11 @@ class PersistentMoE:
         # Several models on one server switch the default request rows from their own threads (use_rows).
         self._lock = threading.RLock()
         self._set_mode(active_rows)
+        # The requesters' routers (route_on_requester, default ROUTE_ON_REQUESTER): their gates and biases are read off
+        # this mesh, which the launch below gives to the op, so they are built first.
+        self._requester_routers = {}
+        if self.route_on_requester:
+            self._requester_routers = {k: RequesterRouter(self, k) for k in range(len(self.request_meshes))}
         self.scratch = self._launch()
         self.stopped = False
 
@@ -1060,6 +1182,14 @@ class PersistentMoE:
         )
         ttnn.copy_host_to_device_tensor(host, self.inputs[requester] if tensor is None else tensor)
 
+    def requester_router(self, requester: int) -> RequesterRouter:
+        """``requester``'s :class:`RequesterRouter` (built at launch with ``route_on_requester``)."""
+        if requester not in self._requester_routers:
+            raise ValueError(
+                "no router on this requester: build the server with route_on_requester=True (a one-row server only)"
+            )
+        return self._requester_routers[requester]
+
     def row_of_layer(self, layer: int, image: bool = False) -> int:
         """``layer``'s row of the table; ``image``: its image twin's (see ``image_bias``)."""
         if image:
@@ -1085,6 +1215,8 @@ class PersistentMoE:
         comb=None,
         image: bool = False,
         routing=None,
+        route_gate_next=None,
+        route_gate_cache=None,
     ):
         """Dispatches ``requester``'s request for ``layer`` (a model layer id) without waiting for it; returns its
         output, the reduced row in ``tensor``'s spec, replicated over the requester's chips. ``tensor`` is a
@@ -1116,10 +1248,29 @@ class PersistentMoE:
         if routing is not None and max(self.modes) > 1:
             raise ValueError("a request's routing travels only to a one-row server (no block mode)")
         return self._send(
-            requester, self.row_of_layer(layer, image), tensor, streams=streams, post=post, comb=comb, routing=routing
+            requester,
+            self.row_of_layer(layer, image),
+            tensor,
+            streams=streams,
+            post=post,
+            comb=comb,
+            routing=routing,
+            route_gate_next=route_gate_next,
+            route_gate_cache=route_gate_cache,
         )
 
-    def _send(self, requester: int, row: int, tensor=None, streams=None, post=None, comb=None, routing=None):
+    def _send(
+        self,
+        requester: int,
+        row: int,
+        tensor=None,
+        streams=None,
+        post=None,
+        comb=None,
+        routing=None,
+        route_gate_next=None,
+        route_gate_cache=None,
+    ):
         return ttnn.experimental.deepseek.moe.persistent_moe_request(
             self.inputs[requester] if tensor is None else tensor,
             layer=row,
@@ -1129,6 +1280,8 @@ class PersistentMoE:
             post=post,
             comb=comb,
             routing=routing,
+            route_gate_next=route_gate_next,
+            route_gate_cache=route_gate_cache,
         )
 
     @staticmethod

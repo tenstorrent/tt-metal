@@ -16,9 +16,11 @@ Tensor persistent_moe_request(
     const std::optional<Tensor>& streams,
     const std::optional<Tensor>& post,
     const std::optional<Tensor>& comb,
-    const std::optional<Tensor>& routing) {
+    const std::optional<Tensor>& routing,
+    const std::optional<Tensor>& route_gate_next,
+    const std::optional<Tensor>& route_gate_cache) {
     return ttnn::prim::persistent_moe_request(
-        input_tensor, layer, request_socket, partials, streams, post, comb, routing);
+        input_tensor, layer, request_socket, partials, streams, post, comb, routing, route_gate_next, route_gate_cache);
 }
 
 }  // namespace ttnn::experimental::deepseek::moe

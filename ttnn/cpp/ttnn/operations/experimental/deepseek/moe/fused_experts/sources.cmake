@@ -4,6 +4,7 @@
 set(TTNN_OP_EXPERIMENTAL_DEEPSEEK_MOE_FUSED_EXPERTS_API_HEADERS
     fused_experts.hpp
     persistent_moe_request.hpp
+    route_decode.hpp
 )
 
 set(TTNN_OP_EXPERIMENTAL_DEEPSEEK_MOE_FUSED_EXPERTS_SRCS
@@ -13,6 +14,8 @@ set(TTNN_OP_EXPERIMENTAL_DEEPSEEK_MOE_FUSED_EXPERTS_SRCS
     device/fused_experts_device_operation.cpp
     device/fused_experts_program_factory.cpp
     device/persistent_moe_request_device_operation.cpp
+    device/route_decode_device_operation.cpp
+    route_decode.cpp
 )
 
 # Registered on the shared `ttnn` Python module target from

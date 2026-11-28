@@ -76,6 +76,11 @@ struct PersistentMoeRequestInputs {
     // whose first 24 bytes are header words 10-15 -- the top-k expert ids as u16 (bit 15 set on each), then their bf16
     // scores. Without it the persistent op's own router routes the row.
     std::optional<Tensor> routing;
+    // While the request waits, copy the next layer's router gate (`route_gate_next`, [D, E] TILE, DRAM) into the L1
+    // gate cache route_decode multiplies in place (`route_gate_cache`, route_decode's L1 gate layout), on the cache's
+    // cores. Both or neither.
+    std::optional<Tensor> route_gate_next;
+    std::optional<Tensor> route_gate_cache;
 };
 
 struct PersistentMoeRequestDeviceOperation {
@@ -122,6 +127,8 @@ Tensor persistent_moe_request(
     const std::optional<Tensor>& streams = std::nullopt,
     const std::optional<Tensor>& post = std::nullopt,
     const std::optional<Tensor>& comb = std::nullopt,
-    const std::optional<Tensor>& routing = std::nullopt);
+    const std::optional<Tensor>& routing = std::nullopt,
+    const std::optional<Tensor>& route_gate_next = std::nullopt,
+    const std::optional<Tensor>& route_gate_cache = std::nullopt);
 
 }  // namespace ttnn::prim

@@ -1024,7 +1024,17 @@ void kernel_main() {
     clear_cand_tags();
 #endif
 #elif defined(FE_PERSISTENT)
-    for (uint32_t iter = 0; fe_begin_iteration(iter, cb_input_id, k_tiles, /*has_writer=*/true); ++iter) {
+    for (uint32_t iter = 0; fe_begin_iteration(
+             iter,
+             cb_input_id,
+             k_tiles,
+             /*has_writer=*/true,
+             [&] {
+#if defined(FE_SHARED_PREFETCH)
+                 shared_prefetch_next(noc, shared, shared_gate_up_args, shared_down_args);
+#endif
+             });
+         ++iter) {
         iteration(iter);
     }
 #else

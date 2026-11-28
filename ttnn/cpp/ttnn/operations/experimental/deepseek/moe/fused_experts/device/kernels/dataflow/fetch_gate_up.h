@@ -616,6 +616,52 @@ constexpr bool kFeResidentSharedSim = true;
 constexpr bool kFeResidentSharedSim = false;
 #endif
 
+#if defined(FE_SHARED_PREFETCH)
+// The rolling shared-expert prefetch (persistent.h kFeHdrNextSharedGateUp). The shared expert's slices do not depend
+// on the row, and a one-requester decode leaves the op idle between rows, so once a core is done with a row it reads
+// the next table row's slices -- this core's own share, as it fetched this row's -- into its shared CBs, from the
+// front (where the next iteration's rewound CBs put them; cb_shared_gate_up holds a core's whole share). The next
+// iteration takes them without a read if its layer is the predicted one, and otherwise waits for them to land before
+// reading its own over them.
+struct SharedPrefetch {
+    bool gate_up = false;  // this iteration's gate_up fetch, as the prefetch repeats it
+    uint32_t gate_up_tile = 0;
+    uint32_t gate_up_k = 0;
+    uint32_t gate_up_k_begin = 0;
+    bool down = false;  // this iteration's down fetch
+    uint32_t down_group = 0;
+    uint32_t down_tiles = 0;
+    uint32_t down_groups = 0;
+    uint32_t down_first = 0;
+    uint32_t down_n = 0;
+    uint32_t next_gate_up = 0;  // the predicted next row's addresses, latched from this row's header
+    uint32_t next_down = 0;
+    uint32_t have_gate_up = 0;  // whose slices the CBs hold (0: none)
+    uint32_t have_down = 0;
+    bool in_flight = false;  // prefetch reads not yet waited for
+};
+inline SharedPrefetch g_shared_prefetch;
+// The prefetch's reads carry their own transaction id, so a fetch waits for them alone, not for the routed reads in
+// flight beside them (ids 1 and 2 are the routed pieces').
+constexpr uint32_t kSharedPrefetchTrid = 3;
+
+FORCE_INLINE uint32_t cb_front(uint32_t cb_id) {
+    const LocalCBInterface& cb = get_local_cb_interface(cb_id);
+    return cb.fifo_limit - cb.fifo_size;
+}
+
+// A fetch's start: the prefetch's reads, if any, land first; returns whether the CB already holds `addr`'s slice.
+FORCE_INLINE bool shared_prefetched(const Noc& noc, uint32_t& have, uint32_t addr) {
+    if (g_shared_prefetch.in_flight) {
+        noc.async_read_barrier<NocOptions::TXN_ID>({.trid = kSharedPrefetchTrid});
+        g_shared_prefetch.in_flight = false;
+    }
+    const bool hit = have == addr;
+    have = 0;
+    return hit;
+}
+#endif
+
 // Stream rows [k_begin, k_begin + k_tiles) of shared I-tile `tile`'s [K, 2] gate_up shard (row-major, so a K-range
 // is contiguous) into cb_gate_up, one chunk at a time.
 template <typename Args>
@@ -632,10 +678,19 @@ inline void fetch_shared_gate_up(
     const auto w = TensorAccessor(args, shared.gate_up_addr);
     ShardView w_shard(w);
     CircularBuffer cb(shared.cb_gate_up);
+#if defined(FE_SHARED_PREFETCH)
+    g_shared_prefetch.gate_up = true;
+    g_shared_prefetch.gate_up_tile = tile;
+    g_shared_prefetch.gate_up_k = k_tiles;
+    g_shared_prefetch.gate_up_k_begin = k_begin;
+    const bool resident = shared_prefetched(noc, g_shared_prefetch.have_gate_up, shared.gate_up_addr);
+#else
+    constexpr bool resident = false;
+#endif
     for (uint32_t c = 0; c < k_tiles / shared.chunk_k; ++c) {
         cb.reserve_back(chunk_tiles);
-        if constexpr (!kFeResidentSharedSim) {  // FE_RESIDENT_SHARED_SIM (perf experiment only): the weights are taken
-                                                // as already in L1
+        if (!kFeResidentSharedSim && !resident) {  // FE_RESIDENT_SHARED_SIM (perf experiment only): the weights are
+                                                   // taken as already in L1
             noc.async_read(
                 w_shard,
                 cb,
@@ -698,8 +753,19 @@ inline void fetch_shared_down_batch(
     const auto w = TensorAccessor(args, shared.down_addr);
     ShardView w_shard(w);
     CircularBuffer cb(shared.cb_down);
+#if defined(FE_SHARED_PREFETCH)
+    g_shared_prefetch.down = true;
+    g_shared_prefetch.down_group = group;
+    g_shared_prefetch.down_tiles = group_tiles;
+    g_shared_prefetch.down_groups = num_groups;
+    g_shared_prefetch.down_first = first_h_shard;
+    g_shared_prefetch.down_n = n;
+    const bool resident = shared_prefetched(noc, g_shared_prefetch.have_down, shared.down_addr);
+#else
+    constexpr bool resident = false;
+#endif
     cb.reserve_back(n * shared.slots * kOutTilesPerCore);
-    if constexpr (!kFeResidentSharedSim) {  // FE_RESIDENT_SHARED_SIM (perf experiment only)
+    if (!kFeResidentSharedSim && !resident) {  // FE_RESIDENT_SHARED_SIM (perf experiment only)
         for (uint32_t s = 0; s < n; ++s) {
             for (uint32_t j = 0; j < group_tiles; ++j) {
                 const uint32_t tile = group + j * num_groups;
@@ -715,6 +781,77 @@ inline void fetch_shared_down_batch(
     }
     cb.push_back(n * shared.slots * kOutTilesPerCore);
 }
+
+#if defined(FE_SHARED_PREFETCH)
+// The next row's slices (see SharedPrefetch), for fe_begin_iteration's idle time: the same reads this iteration's
+// fetches made, from the predicted row's addresses, into the CBs' fronts. Returns without waiting for them.
+template <typename GateUpArgs, typename DownArgs>
+inline void shared_prefetch_next(
+    const Noc& noc, const SharedExpert& shared, const GateUpArgs& gate_up_args, const DownArgs& down_args) {
+    SharedPrefetch& p = g_shared_prefetch;
+    if (p.next_gate_up == 0u) {
+        return;
+    }
+    // The row's partials are still leaving (the reduce stage runs a row behind the grid), and the prefetch's reads
+    // would slow them on the NoC: start once they are out, unless the next row's go comes first (then the prefetch
+    // would only delay it).
+    {
+        constexpr uint64_t kSettleCycles = 15u * 1350u;  // ~15 us at the 1.35 GHz wall clock
+        volatile tt_l1_ptr uint32_t* go =
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(FE_HDR_ADDR) + kFeHdrWords + kFeMyGoWord;
+        invalidate_l1_cache();
+        const uint32_t go_before = *go;
+        const uint64_t deadline = get_timestamp() + kSettleCycles;
+        while (get_timestamp() < deadline) {
+            invalidate_l1_cache();
+            if (*go != go_before) {
+                return;
+            }
+        }
+    }
+    if (p.gate_up) {
+        const uint32_t chunk_bytes = 2u * shared.chunk_k * shared.gate_up_tile_bytes;
+        const uint32_t begin_bytes = p.gate_up_k_begin * 2u * shared.gate_up_tile_bytes;
+        const auto w = TensorAccessor(gate_up_args, p.next_gate_up);
+        ShardView w_shard(w);
+        const uint32_t front = cb_front(shared.cb_gate_up);
+        for (uint32_t c = 0; c < p.gate_up_k / shared.chunk_k; ++c) {
+            noc.async_read<NocOptions::TXN_ID>(
+                w_shard,
+                CoreLocalMem<uint32_t>(front + c * chunk_bytes),
+                chunk_bytes,
+                {.shard_id = p.gate_up_tile, .offset_bytes = begin_bytes + c * chunk_bytes},
+                {.offset_bytes = 0},
+                {.trid = kSharedPrefetchTrid});
+        }
+        p.have_gate_up = p.next_gate_up;
+        p.in_flight = true;
+    }
+    if (p.down) {
+        constexpr uint32_t kOutTilesPerCore = 2;
+        const uint32_t row_bytes = kOutTilesPerCore * shared.down_tile_bytes;
+        const uint32_t slot_bytes = shared.slots * row_bytes;
+        const auto w = TensorAccessor(down_args, p.next_down);
+        ShardView w_shard(w);
+        const uint32_t front = cb_front(shared.cb_down);
+        for (uint32_t s = 0; s < p.down_n; ++s) {
+            for (uint32_t j = 0; j < p.down_tiles; ++j) {
+                const uint32_t tile = p.down_group + j * p.down_groups;
+                noc.async_read<NocOptions::TXN_ID>(
+                    w_shard,
+                    CoreLocalMem<uint32_t>(front),
+                    row_bytes,
+                    {.shard_id = tile * shared.num_h_shards + p.down_first + s},
+                    {.offset_bytes = s * slot_bytes + j * row_bytes},
+                    {.trid = kSharedPrefetchTrid});
+            }
+        }
+        p.have_down = p.next_down;
+        p.in_flight = true;
+    }
+    noc_async_read_set_trid(0, noc.get_noc_id());
+}
+#endif
 
 template <typename GateUpArgs, typename DownArgs, typename SharedGateUpArgs, typename SharedDownArgs>
 inline void run_reader_loop(
@@ -785,6 +922,14 @@ inline void run_reader_loop(
 
     // ---- 6-expert path: 16 or 18 gate_up cores per expert, 16 down cores. ----
     if (num_expert_groups > 1) {
+#if defined(FE_SHARED_PREFETCH)
+        // This row's fetches say what to prefetch; the header (until this core is done) the next row's addresses.
+        invalidate_l1_cache();
+        g_shared_prefetch.gate_up = false;
+        g_shared_prefetch.down = false;
+        g_shared_prefetch.next_gate_up = fe_header(kFeHdrNextSharedGateUp);
+        g_shared_prefetch.next_down = fe_header(kFeHdrNextSharedDown);
+#endif
         const uint32_t local_idx = core_index % cores_per_expert;
         const uint32_t expert_group = core_index / cores_per_expert;
         const bool swiglu_core = local_idx < num_producers;

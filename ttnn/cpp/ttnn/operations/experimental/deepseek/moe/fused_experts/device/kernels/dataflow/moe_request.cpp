@@ -35,7 +35,9 @@
 //   0: request socket config address   1: row_bytes (the input's)   2: max_payload (fabric packet bytes)   3: cb_page
 //   4: page_row_bytes (the socket page's row: row_bytes, or a block's)   5: block_rows (page_row_bytes / row_bytes)
 //   6: native (a one-row request to a block op sends its plain row)   7: has_routing (the page carries the requester's
-//   routing, persistent.h kFeHdrRouting)   8+: TensorAccessorArgs(input), then TensorAccessorArgs(routing)
+//   routing, persistent.h kFeHdrRouting)   8: cb_routing (an aligned landing spot for the routing page: a NoC read
+//   keeps its source's alignment, which header word 10 does not have)   9+: TensorAccessorArgs(input), then
+//   TensorAccessorArgs(routing)
 //
 // Runtime args:
 //   0: layer   1: input address   2: routing address   3: send_start (0 on the main core)   4: send_bytes   5: the
@@ -54,7 +56,8 @@ void kernel_main() {
     constexpr uint32_t block_rows = get_compile_time_arg_val(5);
     constexpr bool native = get_compile_time_arg_val(6) != 0;
     constexpr bool has_routing = get_compile_time_arg_val(7) != 0;
-    constexpr auto input_args = TensorAccessorArgs<8>();
+    constexpr uint32_t cb_routing = get_compile_time_arg_val(8);
+    constexpr auto input_args = TensorAccessorArgs<9>();
     constexpr auto routing_args = TensorAccessorArgs<input_args.next_compile_time_args_offset()>();
     // persistent.h kFeHdrRouting: header words 10-15.
     constexpr uint32_t kHdrRoutingOffset = 40;
@@ -129,11 +132,11 @@ void kernel_main() {
         header[kHdrRowsWord] = 1u;
     }
     if constexpr (has_routing) {
-        asm volatile("fence" ::: "memory");
         noc_async_read(
-            TensorAccessor(routing_args, routing_addr).get_noc_addr(0), page_l1 + kHdrRoutingOffset, kHdrRoutingBytes);
+            TensorAccessor(routing_args, routing_addr).get_noc_addr(0), get_write_ptr(cb_routing), kHdrRoutingBytes);
     } else {
         (void)routing_addr;
+        (void)cb_routing;
     }
     if constexpr (block_rows > 1u && !native) {
         const uint64_t src = input.get_noc_addr(0);
@@ -145,6 +148,12 @@ void kernel_main() {
         noc_async_read(input.get_noc_addr(0), page_l1 + kHdrBytes, send_bytes - kHdrBytes);
     }
     noc_async_read_barrier();
+    if constexpr (has_routing) {
+        auto* routing = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_routing));
+        for (uint32_t w = 0; w < kHdrRoutingBytes / 4u; ++w) {
+            header[kHdrRoutingOffset / 4u + w] = routing[w];
+        }
+    }
 
     SocketSenderInterface request = create_sender_socket_interface(request_config_addr);
     set_sender_socket_page_size(request, page_bytes);
