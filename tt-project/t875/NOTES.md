@@ -152,3 +152,24 @@ Budget: about $43 of $50 spent after this run. The urgent cell's verdict wake fi
   `fasth3-cpu python3 tt-project/t875/sheet875.py html`, `ttp note` the verdict at once with the default-on
   change (LOWRES_DEFAULTS line `(EROS_MAX_BETA7_FIX1, 72, 48, 84, 4): (2, "2/3")`). Then the same for the
   first-3 arm once its 5 logs `R/vb/eros243f4_f4_k3s23_s*.log` are in.
+
+## Wake 08:18 PST 11-28 (run 3483, task 951, after the 07:59 PST host reboot)
+
+- State found: 27 of the cell's 35 VBench logs had a `VB ` line. score951a (run 3392) ended rc 1 at 07:10 PST:
+  task 975's clean-up had deleted the VBench environment at 07:08 PST (rebuilt 07:16 PST by task 914), so its
+  last 6 rows failed at once ("taskset: failed to execute .../vbench_env/bin/python.fasth3-score"). score951b
+  died with the 07:59 PST reboot during first 2's seed-3 dynamic pass.
+- The 8 passes left restarted 08:33 PST on blx04's scoring places (run 3483, both --resumable, `--local`):
+  - `score951ra`: R/vb-eros243f4.rest-a.list = first 2 seed 4 motion, first 2 seed 4 dynamic, first 3 seeds 0-1;
+  - `score951rb`: R/vb-eros243f4.rest-b.list = first 2 seed 3 dynamic, first 3 seeds 2-4.
+  The first-2 rows come first in both, so that verdict is in first (about 09:20 PST), first 3 about 10:30 PST.
+- `note951` (detached, tt-project/t875/note951.sh): once the 30 logs of default and first 2 are in, it writes
+  R/vbsum-eros243f4.txt and posts the first-2 line with `ttp note` (text also in R/first2-note.txt).
+- Partial table at 08:35 PST (first 2 against default): subject +0.0076, background +0.0064, imaging +0.0202
+  (5 seeds each), motion -0.0006 on 4 seeds (default's seed sd 0.0008), dynamic 1.0 = default on 3 seeds.
+  Not lower on any mean so far.
+- Exabox not used: no usable node for scoring (a06u08 left bh_wan_machines; a07u02/a07u08 are others', msg 1388).
+- Next, at the wake (30 logs in): read R/vbsum-eros243f4.txt, confirm the first-2 verdict, set it in
+  tt-project/t875/verdicts.json (copy to R/verdicts.json), `fasth3-cpu python3 tt-project/t875/sheet875.py html`,
+  `ttp note` it, name the default-on change for task 884. First 3 the same once
+  R/vb/eros243f4_f4_k3s23_s[0-4].log have their `VB ` line (wait on score951ra/rb in run 3483).
