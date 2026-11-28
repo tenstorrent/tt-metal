@@ -254,3 +254,81 @@ def test_a_sampled_step_between_device_accepted_greedy_steps(monkeypatch):
     assert not trace._accepted and commit_log == [("select",)]  # the host writes the selection
     verify_log, commit_log = step(greedy)
     assert [e[1] for e in verify_log if e[0] == "replay"] == ["verify", "mtp", "accept"] and commit_log == []
+
+
+# --- the trace region the verify traces take (SlotVerifyTrace.trace_bytes, warm_up_all's log line) ------------------
+
+
+class _TraceRegion:
+    """A stand-in TRACE memory view: each end_trace_capture allocates the next size of `sizes` (bytes per chip)."""
+
+    def __init__(self, sizes, banks=2):
+        self.sizes, self.banks, self.used, self.total = list(sizes), banks, 0, 1 << 32
+
+    def end(self, *args, **kwargs):
+        self.used += self.sizes.pop(0)
+
+    def view(self, mesh, kind):
+        per_bank = self.used // self.banks
+        free = (self.total - self.used) // self.banks
+        return SimpleNamespace(
+            num_banks=self.banks, total_bytes_allocated_per_bank=per_bank, largest_contiguous_bytes_free_per_bank=free
+        )
+
+
+def test_capture_records_each_traces_bytes_and_the_warm_up_logs_them(monkeypatch):
+    """_capture_one (MTP, device feedback, accept on device, a chain, the sampled variant) records the trace region
+    growth of each capture under its kind; warm_up_all's line has the per-k total, the per-kind split and the trace
+    region used / free after the captures."""
+    from loguru import logger
+
+    sizes = [100, 20, 3, 1, 7, 110, 21, 2]  # in TRACE_KINDS order: the order _capture_one captures them
+    region = _TraceRegion([s << 20 for s in sizes])
+    ids = iter(range(100))
+    monkeypatch.setattr(spec_trace.ttnn, "get_memory_view", region.view)
+    monkeypatch.setattr(spec_trace.ttnn, "begin_trace_capture", lambda mesh, cq_id: next(ids))
+    monkeypatch.setattr(spec_trace.ttnn, "end_trace_capture", region.end)
+    monkeypatch.setattr(spec_trace.ttnn, "copy", lambda src, dst: None)
+    monkeypatch.setattr(spec_trace.ttnn, "concat", lambda ts, dim: "both")
+    monkeypatch.setattr(spec_trace, "commit_device", lambda model, snapshots, masks: None)
+    vpass = SimpleNamespace(snapshots=[{}], ids_device="ids")
+    model = SimpleNamespace(
+        rows=ROWS,
+        cols=COLS,
+        mesh=None,
+        _token_ids=lambda tokens: "token ids",
+        verify_slots_device=lambda inputs, keep=False, head=None: (
+            ("idx", "val", "cidx", "cval", "rm") if head else ("idx", "val")
+        )
+        + (vpass, "h", []),
+        _verify_sampled=object(),
+        _resolve_greedy_device=lambda idx, val, users: "resolved",
+        mtp_verify_device=lambda h, vp, ids: ("midx", "mval"),
+        accept_ops=lambda k: None,
+        accept_verify_device=lambda *args: [],
+        mtp_chain_device=lambda inputs, chain, feedback, device_positions: ("cidx", "cval", "cids"),
+    )
+    trace = SlotVerifyTrace.__new__(SlotVerifyTrace)
+    trace.model, trace.k, trace.mtp, trace.sampled = model, K, True, True
+    trace.picks_on_device = trace.accept_on_device = True
+    trace.chain, trace.chain_on_device, trace.chain_token_ids, trace.masks = "chain", True, "chain ids", None
+    trace.trace_bytes, trace._region_mark = {}, 0
+    inputs = type("Inputs", (), {"__len__": lambda self: N, "chain_inputs": "chain inputs"})()
+    entry = trace._capture_one(512, inputs)
+    assert set(entry) >= {"verify", "mtp", "accept", "commit", "chain", SAMPLED}
+    assert trace.trace_bytes == {512: {kind: s << 20 for kind, s in zip(spec_trace.TRACE_KINDS, sizes)}}
+
+    lines = []
+    sink = logger.add(lambda message: lines.append(message.record["message"]), level="DEBUG")
+    try:
+        fake = SimpleNamespace(k=K, model=model, trace_bytes=trace.trace_bytes, compile=lambda: [512])
+        fake.capture = lambda: [512]
+        spec_trace.warm_up_all([fake])
+    finally:
+        logger.remove(sink)
+    (line,) = [m for m in lines if m.startswith("verify traces take")]
+    assert line.startswith(f"verify traces take {sum(sizes):.1f} MiB of the trace region per chip; k={K}: ")
+    assert "verify 100.0 MiB, mtp 20.0 MiB, accept 3.0 MiB, commit 1.0 MiB, chain 7.0 MiB" in line
+    assert "sampled verify 110.0 MiB, sampled mtp 21.0 MiB, sampled commit 2.0 MiB" in line
+    assert f"trace region {sum(sizes):.1f} MiB used" in line
+    assert any(m.startswith(f"verify traces (k={K}) of QSA width 512: verify 100.0 MiB") for m in lines)
