@@ -378,6 +378,28 @@ inline uint32_t agk_count(uint32_t p, uint32_t q, uint32_t C) {
     return n < CAND_MAX ? n : CAND_MAX;
 }
 #endif
+// rev 84, AG1 OWNERPACK (MLA_DSA_SHARD_AG1_OWNERPACK, tt/shard_plan.py GLM53_DSA_SHARD_AG1_OWNERPACK; the 8x4 with AGK
+// + AGB on the t-row builds of tt/shard_plan.py ag1_ownerpack_engaged: t 8 / 16 at 8 token lanes; unset: every build
+// unchanged; default 0, opt-in). Without it, under AGK, the AG1 lane's NCRISC stages each token's 6-page AG32 chunk
+// and packs its <= 512 record keys in place (fs_read.cpp FS_KEYPACK), token after token behind one gate. The keys
+// are already in the owners' L1 (the kept pairs of phase A), so with the define each group-0 owner core (lane-local c
+// of C) writes the key page itself, in phase A beside its records (att_dsa_shard_dm1.cpp): its n kept keys -> words
+// [off, off + n) of agk_key_page(T, ag_blk(rank), t) in THIS chip's y_ag, the lane's last chunk core (c = C - 1)
+// through CAND_MAX with zeros past its keys -- ix_dm0.cpp's record offsets are the prefix sums of the cores' kept
+// counts in core order (LOCAL_ALL: local_all_offset), so the runs tile [0, n_rec) and the last core's run ends at the
+// header count n_rec: exactly the page FS_KEYPACK's pack makes (keys in record order, zeros after). One NoC write per
+// core and token (source congruent mod 64, staged in the record staging area, flushed before the records reuse it),
+// landed (write barrier) before the core's existing increment of the AG1 lane's wait semaphore: the gate count is
+// unchanged (tt/shard_plan.py ag_producers) and every key word is written before the gate can open. The lane then
+// stages the q page + that key page and packs nothing (fs_read.cpp FS_KP_OWNER); fs_send.cpp ships / writes the same
+// pages to the same addresses (its local copy rewrites the key page with the bytes just read). tt/shard_plan.py
+// ag1_ownerpack_page / ag1_ownerpack_emulate mirror the writes and the gate (tests/test_shard_plan_8x4.py)
+#if defined(MLA_DSA_SHARD_AG1_OWNERPACK)
+#if !defined(MLA_DSA_SHARD_AGK)
+#error "MLA_DSA_SHARD_AG1_OWNERPACK: on MLA_DSA_SHARD_AGK (the owners write y_ag's key pages)"
+#endif
+static_assert(PAIR == 8 && LINE == 4, "AG1 OWNERPACK: the 8x4 shard");
+#endif
 // rev 72, LOCAL_ALL (MLA_DSA_SHARD_LOCAL_ALL, tt/mk_mla.py GLM53_DSA_SHARD_LOCAL_ALL; the 8x4 only, unset: every build
 // of rev 71 unchanged). A sparse token whose chip holds n_closed_local <= TOPK closed pools keeps every one of them in
 // its local top-512 -- the radix rounds and the tie round only re-derive that (T = 0 on the order keys, the quotas the

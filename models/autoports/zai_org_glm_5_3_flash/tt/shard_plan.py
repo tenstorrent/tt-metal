@@ -2099,6 +2099,231 @@ def ag2_split_header_check() -> None:
         assert line_ in py, ("fabric_stream.py AG2 split", line_)
 
 
+# ------------------------------------------------------------------ rev 84: the owners write AG1's key pages (GLM53_DSA_SHARD_AG1_OWNERPACK)
+AG1P_REV = 84  # tt/mk_mla.py MLA_REV_AG1_OWNERPACK (the engaged builds' MLA_REV)
+# the (t, lanes) builds the owners' key pages engage on (ag1_ownerpack_engaged): the AG2 split's, t 8 and t 16 at 8
+# lanes -- the shapes with device identity runs
+AG1P_SHAPES = ((8, 8), (16, 8))
+
+
+def shard_ag1_ownerpack(pair: int, agk: bool = True, agb: bool = True) -> bool:
+    """rev 84 GLM53_DSA_SHARD_AG1_OWNERPACK (default 0, opt-in; the 8x4): the owners write AG1's key pages. Under AGK the
+    AG1 lane's NCRISC stages every token's 6-page AG32 chunk of x_ag (q page, header, <= 512 16-B records) and packs its
+    record keys in place (fs_read.cpp FS_KEYPACK), token after token behind one gate. With the knob each group-0 owner
+    core writes its kept keys into words [off, off + n) of the token's key page in THIS chip's
+    own y_ag block (agk_key_page(T, ag_blk(rank), t)) in phase A beside its records, the lane's last chunk core through
+    CAND_MAX with zeros past its keys (ag1_ownerpack_writes: the runs tile [0, n_rec) because ix_dm0.cpp's record
+    offsets are the prefix sums of the kept counts in core order), each landed before the core's existing increment of
+    AG1's gate; the lane stages the q page + that key page and packs nothing (fs_read.cpp FS_KP_OWNER). The same key
+    page bytes (ag1_ownerpack_page == keypack_chunk's), the same sends to the same y_ag pages, the same gate count
+    (ag1_ownerpack_gates): bit-exact. Which builds take it: ag1_ownerpack_engaged. Needs AGK + AGB (the key pages of
+    AGK's y_ag; the lane's AGB block chunk); composes with GLM53_DSA_SHARD_AG2_SPLIT (AG2 reads y_ag after AG1's waiter
+    either way); the pair / the 2x4 never take it"""
+    on = pair > 2 and _flag("GLM53_DSA_SHARD_AG1_OWNERPACK")
+    if not on:
+        return False
+    if not (agk and agb):
+        raise ValueError(
+            "GLM53_DSA_SHARD_AG1_OWNERPACK=1 needs GLM53_DSA_SHARD_AGK=1 and GLM53_DSA_SHARD_AGB=1 (the owners write the "
+            "key pages of AGK's y_ag; AG1's lane stages AGB's block chunk)"
+        )
+    return True
+
+
+def ag1_ownerpack_engaged(t: int, lanes: int, on: bool) -> bool:
+    """whether a t-row build (`lanes` token lanes: mk_mla att_lanes) takes the owners' key pages: the knob on and
+    (t, lanes) in AG1P_SHAPES -- the t 16 launches (the 8 x 1 / 4 x 3 verify, plain > 8 live) and the 8-row builds
+    (GLM53_SPEC_W8_VERIFY's halves, the MTP drafter), host-verified here (ag1_ownerpack_page / _emulate); every other
+    build keeps the knob-off kernels, streams, arguments and MLA_REV: t 1 / 4, t 32, t 8 / 16 on other lane counts"""
+    return bool(on) and (int(t), int(lanes)) in AG1P_SHAPES
+
+
+def ag1_ownerpack_writes(counts: list, offsets: list, *, mutate: str | None = None) -> list:
+    """att_dsa_shard_dm1.cpp MLA_DSA_SHARD_AG1_OWNERPACK for one token on one chip's lane of C = len(counts) chunk cores
+    (core c: counts[c] kept keys at record offset offsets[c]): [(c, lo, hi, keys)] -- core c writes words [lo, hi) of
+    the key page, its keys first: hi = off + n, the lane's last core (C - 1) CAND_MAX (zeros past its keys, the
+    kernel's kend); an empty range writes nothing. mutate (negative controls): "no_tail" (the last core stops at
+    off + n), "tail_short" (it stops one word short of CAND_MAX), "tail_core0" (core 0 writes the tail instead of the
+    last core)"""
+    C = len(counts)
+    out = []
+    for c, (n, off) in enumerate(zip(counts, offsets)):
+        last = c + 1 == C if mutate != "tail_core0" else c == 0
+        hi = (CAND_MAX - (1 if mutate == "tail_short" else 0)) if last and mutate != "no_tail" else off + n
+        if hi > off:
+            out.append((c, off, hi, n))
+    return out
+
+
+def ag1_ownerpack_page(kept: list, offsets: list, stale: list | None = None, order=None, *,
+                       mutate: str | None = None) -> list:  # fmt: skip
+    """the key page (WORDS uint32) one token leaves in this chip's y_ag after the owners' writes in `order` (a
+    permutation of the cores; default core order) on top of `stale` (an earlier launch's page; default zeros): kept[c]
+    = core c's kept keys in its local order (= its record order), offsets[c] its record offset; core c's write (one NoC
+    write from its staging: ag1_ownerpack_writes) puts its keys at [off, off + n) and zeros after them up to its hi.
+    mutate: ag1_ownerpack_writes' controls, or "off_plus1" (every run one word late)"""
+    page = [0] * WORDS if stale is None else list(stale)
+    assert len(page) == WORDS and len(kept) == len(offsets)
+    counts = [len(v) for v in kept]
+    wr = {c: (lo, hi, n) for c, lo, hi, n in ag1_ownerpack_writes(counts, offsets,
+                                                                   mutate=None if mutate == "off_plus1" else mutate)}  # fmt: skip
+    for c in list(range(len(kept))) if order is None else list(order):
+        if c not in wr:
+            continue
+        lo, hi, n = wr[c]
+        sh = 1 if mutate == "off_plus1" else 0
+        words = [int(k) for k in kept[c]] + [0] * (hi - lo - n)
+        for i, w in enumerate(words):
+            if lo + sh + i < WORDS:
+                page[lo + sh + i] = w
+    return page
+
+
+def ag1_ownerpack_gates(t: int, chunks: int = 64, lanes: int = 8) -> dict:
+    """AG1's gate under the knob (rev 84 changes no count): the lane NCRISC opens at SEM_FSW >= wait = ag_producers(t,
+    chunks, lanes) = t (cl + 1) + 1 -- per token its lane's cl chunk cores (each: its key run [+ the tail], its records,
+    a write barrier, then +1) and its coordinator (the header, +1), + the latent core's one q copy (+1). Every word of a
+    key page and every q page is written by a producer counted in the gate, and lands before that producer's +1
+    (ag1_ownerpack_emulate)"""
+    cl = chunks // lanes
+    return dict(wait=ag_producers(t, chunks, lanes), per_token=cl + 1, key_writers=cl, tail_core=cl - 1, q_copy=1)
+
+
+def ag1_ownerpack_emulate(seed: int, t: int = 16, chunks: int = 64, lanes: int = 8, *, mutate: str | None = None,
+                          max_steps: int = 200000) -> dict:  # fmt: skip
+    """One launch of one chip's AG1 producers and lane under the knob, under a random interleaving (seed) of every RISC
+    and in-flight write: token tt's cl chunk cores (lane tt % lanes; random kept counts summing to <= CAND_MAX, offsets
+    their prefix sums) each write their key run (ag1_ownerpack_writes) -- the write lands, then (the kernel's write
+    barrier) +1 on SEM_FSW; the coordinator writes the header (+1), the latent core every token's q page (+1). The lane
+    opens at SEM_FSW >= the gate (ag1_ownerpack_gates' wait) and stages token 0 .. t - 1 in order, each = its q page +
+    its key page (fs_read.cpp FS_KP_OWNER). Checks: every staged page complete (no word of an earlier launch); no hang.
+    mutate: "minus1" (the gate one short: the lane can stage before the last producer's write), "plus1" (one more: it
+    never opens = a hang), "no_barrier" (an owner's +1 may precede its write landing), "no_tail" (the last core writes
+    its keys only: stale tail words). -> dict(violations, hang, gate, wait)"""
+    import random
+
+    rnd = random.Random(seed)
+    gt = ag1_ownerpack_gates(t, chunks, lanes)
+    cl = gt["key_writers"]
+    gate = gt["wait"] + {"minus1": -1, "plus1": 1}.get(mutate, 0)
+    written = {tt: [False] * WORDS for tt in range(t)}  # the key page words written in this launch
+    q_landed = [False] * t
+    actors = {}  # name -> list of steps (callables), run in order; a step may be "pending" until its write lands
+    for tt in range(t):
+        n = [0] * cl
+        tot = rnd.choice((0, rnd.randrange(1, CAND_MAX + 1), CAND_MAX))
+        for _ in range(tot):
+            n[rnd.randrange(cl)] += 1
+        offs = [sum(n[:c]) for c in range(cl)]
+        for c, lo, hi, _ in ag1_ownerpack_writes(n, offs, mutate="no_tail" if mutate == "no_tail" else None):
+            actors[("own", tt, c)] = [("write", tt, lo, hi), ("inc",)]
+        for c in range(cl):
+            actors.setdefault(("own", tt, c), [("inc",)])
+        actors[("coord", tt)] = [("inc",)]  # (its header lands in x_ag: the lane never stages it under the knob)
+    actors[("lat",)] = [("q",), ("inc",)]
+    actors[("lane",)] = [("gate",)] + [("stage", tt) for tt in range(t)]
+    inflight, sem, viol, steps = [], 0, [], 0
+    while steps < max_steps:
+        steps += 1
+        ready = [a for a, st in actors.items() if st and not (st[0][0] == "gate" and sem < gate)]
+        ready = [a for a in ready if not (actors[a][0][0] == "inc" and mutate != "no_barrier"
+                                          and any(f[0] == a for f in inflight))]  # fmt: skip
+        choices = [("act", a) for a in ready] + [("land", i) for i in range(len(inflight))]
+        if not choices:
+            break
+        kind, x = rnd.choice(choices)
+        if kind == "land":
+            _, tt, lo, hi = inflight.pop(x)
+            for w in range(lo, hi):
+                written[tt][w] = True
+            continue
+        step = actors[x].pop(0)
+        if step[0] == "write":
+            inflight.append((x,) + step[1:])
+        elif step[0] == "inc":
+            sem += 1
+        elif step[0] == "q":
+            q_landed[:] = [True] * t
+        elif step[0] == "stage":
+            tt = step[1]
+            if not q_landed[tt]:
+                viol.append(f"token {tt}: q page staged before the latent core's copy landed")
+            miss = [w for w in range(WORDS) if not written[tt][w]]
+            if miss:
+                viol.append(
+                    f"token {tt}: key page staged with {len(miss)} words of an earlier launch (first {miss[0]})"
+                )
+    hang = any(st for st in actors.values()) or bool(inflight)
+    return dict(violations=viol, hang=hang, gate=gate, wait=gt["wait"])
+
+
+AG1P_DM1_SEQ = (  # att_dsa_shard_dm1.cpp phase A, in this order (ag1_ownerpack_header_check)
+    "#if defined(MLA_DSA_SHARD_AG1_OWNERPACK)",
+    "const uint32_t kend = c + 1 == C ? mlashard::CAND_MAX : off + n;",
+    "if (kend > off) {",
+    "const uint32_t ksrc = stg + (kb & 63);",
+    "kw[i] = kp[2 * i];",
+    "xyag.get_noc_addr(mlashard::agk_key_page(t_rows, mlashard::ag_blk(rank), t), kb),",
+    "(kend - off) * 4);",
+    "noc_async_writes_flushed();",
+    "uint32_t byte = mlashard::REC_HDR + off * mlashard::REC_BYTES;",
+    "noc_async_write_barrier();  // the key write landed",
+    "noc_semaphore_inc(get_noc_addr(ag_x, ag_y, get_semaphore(ag_sem)), 1);",
+)
+AG1P_FSR_SEQ = (  # fs_read.cpp FS_KP_OWNER, in this order
+    "const auto y = TensorAccessor(y_args, get_arg_val<uint32_t>(5));",
+    "const uint32_t ky0 = get_arg_val<uint32_t>(6);",
+    "noc_semaphore_wait_min(wsem, wait_count);",
+    "#elif defined(FS_KP_OWNER)",
+    "for (uint32_t i = 0; i < FS_KP_QPAGES; i++) {",
+    "noc_async_read_page(ky0 + b * FS_KEYPACK, y, wp + FS_KP_QPAGES * TB);",
+    "noc_async_read_barrier();",
+    "#if defined(FS_KEYPACK) && !defined(FS_KP_OWNER)",
+    "cb_push_back(CB_STAGE, NB);",
+)
+
+
+def ag1_ownerpack_header_check() -> None:
+    """rev 84's protocol vs the kernels' / builder's text: att_dsa_shard_dm1.cpp's key write (the range of
+    ag1_ownerpack_writes, the page agk_key_page(T, ag_blk(rank), t) of this chip's y_ag, the flush before the record
+    staging reuses stg, the write barrier before the AG lane's +1 -- in that order); ix_dm0.cpp's record offsets = the
+    prefix sums of the cores' kept counts and the header = their total (LOCAL_ALL: dsa_shard.hpp local_all_offset);
+    fs_read.cpp FS_KP_OWNER's gate, reads and no pack; fs_send.cpp's pair = (q page, key page) of the y chunk, written
+    locally too; fabric_stream.py's key page base / reader args; dsa_shard.hpp's AGK prerequisite"""
+
+    def in_order(src: str, seq, what: str) -> None:
+        at = 0
+        for line_ in seq:
+            i = src.find(line_, at)
+            assert i >= 0, (what, line_)
+            at = i + len(line_)
+
+    with open(os.path.join(KDIR, "mla", "att_dsa_shard_dm1.cpp")) as f:
+        in_order(f.read(), AG1P_DM1_SEQ, "att_dsa_shard_dm1.cpp AG1 OWNERPACK")
+    with open(os.path.join(KDIR, "mla", "ix_dm0.cpp")) as f:
+        in_order(f.read(), ("qpair[2 * c + 1] = off;", "off += hist[c * (mladsa::HIST_SLOT_BYTES / 4) + 1] + q;",
+                            "off += above[c] + q;", "n_rec = off;", "hdr[0] = n_rec;"), "ix_dm0.cpp offsets")  # fmt: skip
+    with open(os.path.join(KDIR, "mla", "dsa_shard.hpp")) as f:
+        hp = f.read()
+    for line_ in ("off += local_all_pools(n_closed, k, C);",
+                  '#error "MLA_DSA_SHARD_AG1_OWNERPACK: on MLA_DSA_SHARD_AGK (the owners write y_ag\'s key pages)"',
+                  "{ return (blk * T + t) * AGK_PPC + AG_QPAGES; }"):  # fmt: skip
+        assert line_ in hp, ("dsa_shard.hpp AG1 OWNERPACK", line_)
+    with open(os.path.join(KDIR, "fabric_stream", "fs_read.cpp")) as f:
+        in_order(f.read(), AG1P_FSR_SEQ, "fs_read.cpp FS_KP_OWNER")
+    with open(os.path.join(KDIR, "fabric_stream", "fs_send.cpp")) as f:
+        in_order(f.read(), ("const uint32_t g0 = (row_base * FS_KP_XPER + chunk) * FS_KEYPACK + col;",
+                            "noc_async_write_page(g0 + 1, y, src + TB);", "send(dirs[d], src, d0, d1, last, shops);"),
+                 "fs_send.cpp FS_KEYPACK")  # fmt: skip
+    with open(os.path.join(os.path.dirname(KDIR), "fabric_stream.py")) as f:
+        py = f.read()
+    for line_ in ("return (row_base * xper + c_lo) * (qp + 1) + qp",
+                  "+ ([self.y.buffer_address(), self.kp_owner_page(row_base, h * per * xper)] if self.kp_owner else [])",
+                  'rdefs.append(("FS_KP_OWNER", "1"))',
+                  "ct_read = [xp, xnb, cb_stage] + acc(x) + (acc(self.y) if self.kp_owner else [])"):  # fmt: skip
+        assert line_ in py, ("fabric_stream.py kp_owner", line_)
+
+
 def shard_tl(t: int, lanes: int = 1, kph: int = 1) -> int:
     """dsa_shard.hpp TL (the MLA_DSA_TMAX define of a shard build; tt/mk_mla.py shard_tl): the lane-local token slots
     of the owners' mailbox / kept blocks / the T_g probe words -- TL_SMALL up to t = 4, TL_MAX above (rev 60); rev 64:

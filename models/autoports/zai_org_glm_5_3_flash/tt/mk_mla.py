@@ -110,15 +110,26 @@ MLA_REV_RS1_PIPE = 82
 # signal (tt/tp_dsa_shard.py; fabric streams only: no kernel source or define of MkMla changes, the rev marks the
 # engaged builds in the JIT signature). Only the engaged builds carry 83: every other build keeps its rev and streams
 MLA_REV_AG2_SPLIT = 83
+# 84 (GLM53_DSA_SHARD_AG1_OWNERPACK=1, opt-in, on AGK + AGB; the t-row builds of tt/shard_plan.py ag1_ownerpack_engaged:
+# t 8 / 16 at 8 lanes): the owners write AG1's key pages -- each group-0 owner core its kept keys at its record offset
+# of the token's key page in this chip's y_ag block, the lane's last chunk core the zero tail, before its increment of
+# AG1's gate (att_dsa_shard_dm1.cpp MLA_DSA_SHARD_AG1_OWNERPACK); AG1's lane stages the q page + that key page instead
+# of the 6-page chunk and its key pack (fs_read.cpp FS_KP_OWNER). The same key page bytes, sends and gate count. Only
+# the engaged builds carry 84 (with or without the AG2 split): every other build keeps its rev, defines and streams
+MLA_REV_AG1_OWNERPACK = 84
 
 
 def mla_rev(shard=None) -> int:
-    """the MLA_REV define of a build: MLA_REV_AG2_SPLIT for a GLM53_DSA_SHARD_AG2_SPLIT shard build (the engaged t),
+    """the MLA_REV define of a build: MLA_REV_AG1_OWNERPACK for a GLM53_DSA_SHARD_AG1_OWNERPACK shard build (the engaged
+    t, AG2 split or not), MLA_REV_AG2_SPLIT for a GLM53_DSA_SHARD_AG2_SPLIT one (the engaged t),
     MLA_REV_RS1_PIPE for a GLM53_DSA_SHARD_RS1_PIPE one (the engaged t), MLA_REV_MSPLIT for a GLM53_DSA_SHARD_MSPLIT
     one, MLA_REV_MFAST for a GLM53_DSA_SHARD_MFAST one, MLA_REV_RS1_SPLIT for a GLM53_DSA_SHARD_RS1_SPLIT one, else
     MLA_REV"""
     from models.autoports.zai_org_glm_5_3_flash.tt import shard_plan as SP
 
+    if shard and shard.get("ag1_ownerpack"):  # rev 84 (tt/tp_dsa_shard.py sets it on the engaged builds only)
+        assert SP.AG1P_REV == MLA_REV_AG1_OWNERPACK
+        return MLA_REV_AG1_OWNERPACK
     if shard and shard.get("ag2_split"):  # rev 83 (tt/tp_dsa_shard.py sets it on the engaged builds only)
         assert SP.AG2S_REV == MLA_REV_AG2_SPLIT
         return MLA_REV_AG2_SPLIT
@@ -244,6 +255,8 @@ def _shard_line_defs(shard) -> list:
     msplit = SP.msplit_build(shard)
     rs1p = bool((shard or {}).get("rs1_pipe"))  # rev 82: dsa_shard.hpp RS1 PIPE (att_dsa_shard_dm1.cpp)
     assert not rs1p or (pair > 2 and early and rs1s), ("rev 82 RS1 pipe: the 8x4 with RS1 early + split", early, rs1s)
+    ag1p = bool((shard or {}).get("ag1_ownerpack"))  # rev 84: dsa_shard.hpp AG1 OWNERPACK (att_dsa_shard_dm1.cpp)
+    assert not ag1p or (pair > 2 and agk), ("rev 84 AG1 owner pack: the 8x4 with AGK", pair, agk)
     assert pair > 2 or not (comb or early or agk or r8 or local_all or rmarks or sel2 or prefilter), (
         "rev 65 COMB / RS1 early, rev 68 AGK, rev 70 R8, rev 72 LOCAL_ALL / ROUND_MARKS, rev 73 SEL2, rev 75 PREFILTER: the 8x4",
         pair,
@@ -270,6 +283,7 @@ def _shard_line_defs(shard) -> list:
             # rev 81: dsa_shard.hpp MSPLIT, the value = CB_AKEY's index (the BRISC's go / L pages)
             + SP.msplit_defines(shard, DCB["AKEY"])
             + ([("MLA_DSA_SHARD_RS1_PIPE", "1")] if rs1p else [])  # rev 82: dsa_shard.hpp RS1 PIPE
+            + ([("MLA_DSA_SHARD_AG1_OWNERPACK", "1")] if ag1p else [])  # rev 84: dsa_shard.hpp AG1 OWNERPACK
         )
     assert line in (1, 4), line
     return [("MLA_DSA_SHARD_LINE", str(line))] if line > 1 else []

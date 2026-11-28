@@ -167,6 +167,25 @@ def test_streams_and_audits(R, C, t):
             assert nc["hang"] and not nc["violations"], nc
             assert any("opens while ['ag2a'] hold it" in v for s_ in range(40)
                        for v in SP.ag2_split_emulate(s_, dense=True)["violations"])  # fmt: skip
+            # rev 84 GLM53_DSA_SHARD_AG1_OWNERPACK: AG1's gate (ag1_ownerpack_gates = ag_producers: no count changes)
+            # under random interleavings of every producer's key / q writes, +1s and the lane's staging
+            # (ag1_ownerpack_emulate), t 8 and 16 on 8 lanes (the engaged builds): every staged q / key page complete,
+            # no hang; the gate one short, an owner's +1 before its key write landed and the last core without its
+            # zero tail each stage words of an earlier launch, one more never opens
+            for tt_, ln_ in SP.AG1P_SHAPES:
+                g1 = SP.ag1_ownerpack_gates(tt_, 64, ln_)
+                assert (g1["wait"], g1["per_token"], g1["key_writers"], g1["tail_core"]) == (9 * tt_ + 1, 9, 8, 7), g1
+                assert g1["wait"] == SP.ag_producers(tt_, 64, ln_)
+                for s_ in range(60):
+                    res = SP.ag1_ownerpack_emulate(s_, tt_, lanes=ln_)
+                    assert not res["violations"] and not res["hang"], (tt_, s_, res)
+            hit = {m: next((s_ for s_ in range(600) if SP.ag1_ownerpack_emulate(s_, mutate=m)["violations"]), None)
+                   for m in ("minus1", "no_barrier", "no_tail")}  # fmt: skip
+            assert all(v is not None for v in hit.values()), hit
+            assert all("words of an earlier launch" in SP.ag1_ownerpack_emulate(v, mutate=m)["violations"][0]
+                       for m, v in hit.items())  # fmt: skip
+            pl = SP.ag1_ownerpack_emulate(0, mutate="plus1")
+            assert pl["hang"] and pl["gate"] == pl["wait"] + 1, pl
         # the chain rules: a chained holder follows the gated one of its key, one releaser each, no stray / loop
         late = [("ar_lane0", 0, "a0+", "late", None), ("ag1", 0, "a0+", "gated", "ar_lane0")]
         SP.audit_links(late + [("rs1a", 0, "a0+", "chained", "ag1"), ("x", 0, "a0+", "chained", "rs1a")])
@@ -233,6 +252,16 @@ def test_local_all_matches_the_rounds(lanes):
             got = SP.local_select_all(core_keys, 512)
             assert got["offsets"] == [SP.local_all_offset(n, c, cl) for c in range(cl)]
             assert got["messages"] == 0 and got["n_rec"] == n
+            # rev 84 GLM53_DSA_SHARD_AG1_OWNERPACK: the owners' key-page writes (kept keys at the record offsets, the
+            # lane's last chunk core through 512 with zeros) in a random core order over a stale page = the page
+            # FS_KEYPACK packs from the x_ag chunk (stale words past the records), for the skip and both rounds
+            kpg = slice(SP.AG32_QPAGES * SP.WORDS, SP.AGK_PPC * SP.WORDS)
+            ref = SP.keypack_chunk(SP.x_ag_chunk(got["records"], n_rec=got["n_rec"], stale=_stale(rnd)))[kpg]
+            stale_k = [rnd.randrange(1, 1 << 32) for _ in range(SP.WORDS)]
+            kept = [[kk for kk, _ in got["kept"][c]] for c in range(cl)]
+            assert SP.ag1_ownerpack_page(kept, got["offsets"], stale_k, rnd.sample(range(cl), cl)) == ref, (n, lanes)
+            for m in (("no_tail", "tail_short") if n < 512 else ()) + (("off_plus1",) if n else ()):
+                assert SP.ag1_ownerpack_page(kept, got["offsets"], stale_k, mutate=m) != ref, (n, lanes, m)
             for bits in (4, 8):
                 want = SP.local_select(core_keys, 512, bits)
                 assert got["kept"] == want["kept"] and got["records"] == want["records"], (n, lanes, bits, heavy)
@@ -240,6 +269,9 @@ def test_local_all_matches_the_rounds(lanes):
                 assert SP.x_ag_chunk(got["records"], n_rec=got["n_rec"]) == SP.x_ag_chunk(
                     want["records"], n_rec=want["n_rec"]
                 )
+                kw = [[kk for kk, _ in want["kept"][c]] for c in range(cl)]
+                assert SP.ag1_ownerpack_page(kw, [o for _, o in want["qpair"]], stale_k,
+                                             rnd.sample(range(cl), cl)) == ref, (n, lanes, bits)  # fmt: skip
     with expect_error(ValueError, "513 keys > k = 512"):
         SP.local_select_all([[1] * 513], 512)
     # the boundary: p = 65535 -> every chip at 512 (the skip everywhere); 66000 -> chips 0..3 over 512 (the rounds)
@@ -1215,6 +1247,23 @@ def test_keypack_merge_matches_records(case):
         assert page[: len(lst)] == [kk for kk, _ in lst] and not any(page[len(lst) :])
         assert pk[: SP.WORDS] == ch[: SP.WORDS]  # the q page travels verbatim
         assert SP.agk_records(ch) == [tuple(r) for r in lst]
+        # rev 84 GLM53_DSA_SHARD_AG1_OWNERPACK: the owners' writes give the same key page -- core c's kept keys at its
+        # record offset (the prefix sums), the last of the 32 cores through 512 with zeros -- in any core order over a
+        # stale page; no tail / a tail one word short / every run one word late / the tail on core 0 (in some order)
+        # differ wherever they can
+        kept = [[kk for kk, cc in lst if cc == c] for c in range(32)]
+        offs = [sum(len(v) for v in kept[:c]) for c in range(32)]
+        stale_k = [rnd.randrange(1, 1 << 32) for _ in range(SP.WORDS)]
+        for _ in range(3):
+            assert SP.ag1_ownerpack_page(kept, offs, stale_k, rnd.sample(range(32), 32)) == pk[kp], case
+        if len(lst) < SP.CAND_MAX:
+            for m in ("no_tail", "tail_short"):
+                assert SP.ag1_ownerpack_page(kept, offs, stale_k, mutate=m) != pk[kp], (case, m)
+            if any(kept[1:]):
+                assert any(SP.ag1_ownerpack_page(kept, offs, stale_k, rnd.sample(range(32), 32), mutate="tail_core0")
+                           != pk[kp] for _ in range(20)), case  # fmt: skip
+        if lst:
+            assert SP.ag1_ownerpack_page(kept, offs, stale_k, mutate="off_plus1") != pk[kp], case
     pages, counts = [pk[kp] for pk in packed], [len(lst) for lst in lists]
     for rank in (0, 5, 7, 18, 31):
         ref = SP.serial_merge(lists, rank)
@@ -2520,6 +2569,59 @@ def test_rs1_split_build_refusals(monkeypatch):
                   "torch.zeros(probe_rows(), 16, dtype=torch.int32)"):  # fmt: skip
         assert line_ in mk, line_
     assert re.search(r"^PROBE_ROWS_AG2S = 242\b", mk, re.M) and SP.AG2S_REV == 83
+    # rev 84 GLM53_DSA_SHARD_AG1_OWNERPACK (default 0, opt-in; not a galaxy default): 0 / 1 only, the 8x4 only, needs AGK
+    # + AGB; engaged on t 8 / 16 at 8 lanes only (the AG2 split's builds; one off in t or lanes: not); stacks with the
+    # AG2 split (each reads its own variable; an engaged build of both carries rev 84); the write ranges; the kernels' /
+    # builders' text
+    for k in (
+        "GLM53_DSA_SHARD_AG1_OWNERPACK",
+        "GLM53_DSA_SHARD_AG2_SPLIT",
+        "GLM53_FS_ROW_BARRIER",
+        "GLM53_DSA_DENSE_WINDOW",
+    ):
+        monkeypatch.delenv(k, raising=False)
+    assert not SP.shard_ag1_ownerpack(8, False, False)
+    monkeypatch.setenv("GLM53_DSA_SHARD_AG1_OWNERPACK", "1")
+    assert SP.shard_ag1_ownerpack(8) and not SP.shard_ag1_ownerpack(2, False, False) and not SP.shard_ag2_split(8)
+    for need in (dict(agk=False), dict(agb=False), dict(agk=False, agb=False)):
+        with expect_error(
+            ValueError, "GLM53_DSA_SHARD_AG1_OWNERPACK=1 needs GLM53_DSA_SHARD_AGK=1 and GLM53_DSA_SHARD_AGB=1"
+        ):
+            SP.shard_ag1_ownerpack(8, **need)
+    monkeypatch.setenv("GLM53_DSA_SHARD_AG2_SPLIT", "1")
+    assert SP.shard_ag2_split(8) and SP.shard_ag1_ownerpack(8)  # both on: they compose
+    monkeypatch.delenv("GLM53_DSA_SHARD_AG1_OWNERPACK")
+    assert SP.shard_ag2_split(8) and not SP.shard_ag1_ownerpack(8)
+    monkeypatch.delenv("GLM53_DSA_SHARD_AG2_SPLIT")
+    monkeypatch.setenv("GLM53_DSA_SHARD_AG1_OWNERPACK", "2")
+    with expect_error(ValueError, "GLM53_DSA_SHARD_AG1_OWNERPACK=2: 0 or 1"):
+        SP.shard_ag1_ownerpack(8)
+    monkeypatch.delenv("GLM53_DSA_SHARD_AG1_OWNERPACK")
+    eng1 = [(t, ln) for t in range(1, 65) for ln in (1, 2, 4, 8, 16) if SP.ag1_ownerpack_engaged(t, ln, True)]
+    assert eng1 == [(8, 8), (16, 8)] == eng == list(SP.AG1P_SHAPES) and not SP.ag1_ownerpack_engaged(16, 8, False), eng1
+    assert not any(
+        SP.ag1_ownerpack_engaged(t, ln, True) for t, ln in ((7, 8), (9, 8), (15, 8), (17, 8), (16, 4), (16, 16))
+    )
+    assert SP.ag1_ownerpack_writes([3, 0, 2], [0, 3, 3]) == [(0, 0, 3, 3), (2, 3, 512, 2)]
+    assert SP.ag1_ownerpack_writes([0] * 8, [0] * 8) == [(7, 0, 512, 0)]  # a dense token: the last core zero-fills
+    assert SP.ag1_ownerpack_writes([3, 0, 2], [0, 3, 3], mutate="no_tail")[-1] == (2, 3, 5, 2)
+    assert SP.ag1_ownerpack_writes([3, 0, 2], [0, 3, 3], mutate="tail_short")[-1] == (2, 3, 511, 2)
+    SP.ag1_ownerpack_header_check()
+    with open(os.path.join(os.path.dirname(SP.KDIR), "galaxy_defaults.py")) as fh:
+        assert "GLM53_DSA_SHARD_AG1_OWNERPACK" not in fh.read()  # opt-in: no default, no pop rule
+    for line_ in ("self.ag1p = SP.shard_ag1_ownerpack(self.P, SP.shard_agk(self.P), SP.shard_agb(self.P))",
+                  "SP.ag1_ownerpack_header_check()", "ag1p = SP.ag1_ownerpack_engaged(t, nl, self.ag1p)",
+                  "kp1 = dict(kp, kp_owner=True) if ag1p else kp", "g1 = SP.ag1_ownerpack_gates(t, self.mk.chunks, nl)",
+                  "objs=objs, x=xs, **rs1s_keys, **ag2s_keys, **ag1p_keys)",
+                  'k0, want = o1.kp_owner_page(row1, 0), SP.agk_key_page(st["t"], geo.ag_blk(rank), 0)',
+                  "TPMlaShard: GLM53_DSA_SHARD_AG1_OWNERPACK active"):  # fmt: skip
+        assert line_ in tds, line_
+    for line_ in ("MLA_REV_AG1_OWNERPACK = 84", '+ ([("MLA_DSA_SHARD_AG1_OWNERPACK", "1")] if ag1p else [])',
+                  'ag1p = bool((shard or {}).get("ag1_ownerpack"))'):  # fmt: skip
+        assert line_ in mk, line_
+    assert SP.AG1P_REV == 84 and mk.index('if shard and shard.get("ag1_ownerpack"):') < mk.index(
+        'if shard and shard.get("ag2_split"):'
+    )  # (mla_rev: an engaged build of both knobs carries 84)
 
 
 def test_sel2_capacity_bound():

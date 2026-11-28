@@ -46,6 +46,9 @@
 // Rev 82, RS1 PIPE (MLA_DSA_SHARD_RS1_PIPE, dsa_shard.hpp): the root raises only the RS1 lane that carries the token's
 //   TSPLIT half, lands / combines / scatters its half-0 tokens once rs1's waiter signalled (RS_SEM >= 2: rs1 names
 //   every root twice) and the rest once rs1a's did too (>= 3); round 2 has landed at >= 4.
+// Rev 84, AG1 OWNERPACK (MLA_DSA_SHARD_AG1_OWNERPACK, dsa_shard.hpp): in A each group-0 core also writes its kept keys
+//   into words [off, off + n) of token t's key page in this chip's y_ag block (the lane's last chunk core through
+//   CAND_MAX, zeros past its keys) before its increment of the AG lane's semaphore -- the AG1 lane packs nothing.
 
 #include <cstdint>
 
@@ -393,6 +396,37 @@ void kernel_main() {
         if (g == 0) {  // the records (key, core, 0, 0) at this core's offset of token t's candidate chunk of x_ag
             const uint32_t n = n_kept[j];
             volatile tt_l1_ptr uint32_t* kp = kept + j * 2 * KW;
+#if defined(MLA_DSA_SHARD_AG1_OWNERPACK)
+            {  // (dsa_shard.hpp AG1 OWNERPACK) the keys -> words [off, kend) of token t's key page in this chip's y_ag
+               // block, kend = off + n (the lane's last chunk core: CAND_MAX, zeros past its keys) -- one write from
+               // the record staging (congruent mod 64), flushed before the records reuse it, landed before the +1
+               // below. Shared 16-B units: off is a word offset, so neighbouring cores' runs meet inside one 16-byte
+               // unit of the key page and two cores write different 4-byte words of it concurrently (byte-masked NoC
+               // writes). tt-metal specifies 16-B alignment for DRAM writes (reads: 64 B on BH), not how the DRAM
+               // controller handles concurrent byte-masked writes to one unit; its read-modify-write granularity is
+               // unconfirmed (at least 16 B), so a 16-B-aligned off alone may not make it safe: the knob stays opt-in.
+                const uint32_t kend = c + 1 == C ? mlashard::CAND_MAX : off + n;
+                ASSERT(off + n <= mlashard::CAND_MAX);
+                ASSERT(c + 1 != C || off + n == (mladsa::sparse(p) ? mlashard::agk_count(p, rank, nchips) : 0));
+                if (kend > off) {
+                    const uint32_t kb = off * 4;
+                    const uint32_t ksrc = stg + (kb & 63);
+                    volatile tt_l1_ptr uint32_t* kw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ksrc);
+                    for (uint32_t i = 0; i < n; ++i) {
+                        kw[i] = kp[2 * i];
+                    }
+                    for (uint32_t i = n; i < kend - off; ++i) {
+                        kw[i] = 0;
+                    }
+                    invalidate_l1_cache();
+                    noc_async_write(
+                        ksrc,
+                        xyag.get_noc_addr(mlashard::agk_key_page(t_rows, mlashard::ag_blk(rank), t), kb),
+                        (kend - off) * 4);
+                    noc_async_writes_flushed();
+                }
+            }
+#endif
             uint32_t byte = mlashard::REC_HDR + off * mlashard::REC_BYTES;
             uint32_t i = 0;
             while (i < n) {
@@ -419,6 +453,9 @@ void kernel_main() {
                 i += run;
                 byte += run * mlashard::REC_BYTES;
             }
+#if defined(MLA_DSA_SHARD_AG1_OWNERPACK)
+            noc_async_write_barrier();  // the key write landed (a core without records ran no record barrier)
+#endif
             noc_semaphore_inc(get_noc_addr(ag_x, ag_y, get_semaphore(ag_sem)), 1);
             noc_async_atomic_barrier();
         }

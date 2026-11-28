@@ -25,6 +25,8 @@ TP8 on the 2x4 mesh (rank = 4 row + col; 4 stream instances, the design's link t
   closed link 0 by then) signalled it; the roots signal both lanes and land round 1 after both waiters.
   Rev 83 (GLM53_DSA_SHARD_AG2_SPLIT, the 8x4's t 8 / 16 builds at 8 lanes): AG2 over both row links -- the ag2 stream
   on two lanes (lane 1 = ag2a, its own core, row link 1, released by AR lane 1), rs2 opened by AG2's consumers' signal.
+  Rev 84 (GLM53_DSA_SHARD_AG1_OWNERPACK, the same builds): the owners write AG1's key pages into this chip's y_ag block
+  before their AG1 increments; AG1's lane stages the q page + that key page and packs nothing (same pages, same gate).
 Token lanes (rev 60, W: t > 4 = native B=32 and widths 8 / 16; shard_tp8_design.md section 7): MkMla's att_lanes(t) = L
 lanes, one index core per lane (reserved here AFTER the stream lanes: the t <= 4 placement is unchanged): the AG waits
 for t (C / L + 1) + 1 producer increments and signals every lane index core (count-prefixed), the RS signals every lane
@@ -68,6 +70,7 @@ _RS1T_LOGGED: list = []  # GLM53_DSA_SHARD_RS1_TSPLIT: the halves-of-every-block
 _RS1P_LOGGED: list = []  # rev 82 GLM53_DSA_SHARD_RS1_PIPE: the log line of the first engaged build, once per process
 _AG2S_SKIP_LOGGED: list = []  # rev 83: why a layer reserved no ag2a lane core with the knob on, once per reason
 _AG2S_LOGGED: list = []  # rev 83 GLM53_DSA_SHARD_AG2_SPLIT: the log line of the first engaged build, once per process
+_AG1P_LOGGED: list = []  # rev 84 GLM53_DSA_SHARD_AG1_OWNERPACK: the first engaged build's log line, once per process
 
 
 class TPMlaShard(TPM.TPMla):
@@ -160,6 +163,11 @@ class TPMlaShard(TPM.TPMla):
             self.names.append(SP.AG2S_NAME)
             ex.append(core)
             self.lane_core[SP.AG2S_NAME] = core
+        # rev 84 (GLM53_DSA_SHARD_AG1_OWNERPACK, opt-in, the 8x4; shard_plan.shard_ag1_ownerpack): the owners write AG1's
+        # key pages (att_dsa_shard_dm1.cpp), AG1's lane stages them (fs_read.cpp FS_KP_OWNER) -- no core, no L1
+        self.ag1p = SP.shard_ag1_ownerpack(self.P, SP.shard_agk(self.P), SP.shard_agb(self.P))
+        if self.ag1p:
+            SP.ag1_ownerpack_header_check()  # the owners' / fs_read's / fabric_stream.py's halves agree with the plan
         self.ag_lane, self.rs_lane = self.lane_core["ag1"], self.lane_core["rs1"]
         # rev 60: the token lanes' index cores (t > 4), after the stream lanes (t <= 4 builds: no lane cores, the same
         # placement as rev 59); every lane holds the 2 LINE merge helpers
@@ -336,8 +344,15 @@ class TPMlaShard(TPM.TPMla):
             ag2s = SP.ag2_split_engaged(t, nl, self.ag2s)
             ag2a_noc = self._noc(self.lane_core[SP.AG2S_NAME]) if ag2s else None
             ag1_cons = [ag2_noc] + ([ag2a_noc] if ag2s else []) + ([rs1a_noc] if rs1s else [])
+            # rev 84 GLM53_DSA_SHARD_AG1_OWNERPACK (opt-in; the builds of SP.ag1_ownerpack_engaged: t 8 / 16 at 8 lanes):
+            # every group-0 owner writes its kept keys into the token's key page of this chip's y_ag block (the lane's
+            # last chunk core the zero tail) before its increment of AG1's gate (MkMla's MLA_DSA_SHARD_AG1_OWNERPACK), so
+            # AG1's lane stages the q page + that key page and packs nothing (fabric_stream.py kp_owner=); the gate
+            # count, the batches, the sends and the y_ag pages are unchanged
+            ag1p = SP.ag1_ownerpack_engaged(t, nl, self.ag1p)
+            kp1 = dict(kp, kp_owner=True) if ag1p else kp
             ag1 = FS.FabricStreamAG(mesh, rows1, WY, axis=geo.pair_axis, lanes=lane("ag1"), **sy("ag1"), local_copy=True,
-                                    wait=ag_wait, cons=(MK.SEM_FSW, ag1_cons), link_base=0, after=MK.SEM_FSA, **kp)  # fmt: skip
+                                    wait=ag_wait, cons=(MK.SEM_FSW, ag1_cons), link_base=0, after=MK.SEM_FSA, **kp1)  # fmt: skip
             ag2_lanes = lane("ag2") + ([self.lane_core[SP.AG2S_NAME]] if ag2s else [])
             rs2_noc = self._noc(self.lane_core["rs2"]) if ag2s else None
             ag2_cons = (MK.SEM_AGC, ix + ([rs2_noc] if ag2s else []))
@@ -464,6 +479,30 @@ class TPMlaShard(TPM.TPMla):
                                 f"waiter ARR >= {gt['arr']} per source and lane, DONE >= {gt['done']}; rs2 opens on "
                                 f"AG2's SEM_AGC)")  # fmt: skip
                     _AG2S_LOGGED.append(True)
+            ag1p_keys = {}
+            if ag1p:  # the gate (SP.ag1_ownerpack_gates: no count changes -- every key word's writer is a producer of
+                # it, landed before its +1), the key pack's chunk, one lane; the per-chip key page base: _audits
+                g1 = SP.ag1_ownerpack_gates(t, self.mk.chunks, nl)
+                assert agk and agb and ag1.kp_owner and ag1.keypack == (SP.AG32_PPC, SP.AG32_QPAGES, t), (
+                    ag1.keypack,
+                    agk,
+                    agb,
+                )
+                assert ag1.wait == ag_wait == (MK.SEM_FSW, g1["wait"]) and (g1["per_token"], g1["key_writers"]) == (
+                    cl + 1,
+                    cl,
+                ), (
+                    ag1.wait,
+                    g1,
+                )
+                assert len(ag1.lanes) == 1 and ag1.chunks == 1 and ag1.local_copy, (ag1.lanes, ag1.chunks)
+                ag1p_keys = dict(ag1_ownerpack=True)
+                if not _AG1P_LOGGED:  # one line per process: the chains assert the knob reached the build
+                    logger.info(f"TPMlaShard: GLM53_DSA_SHARD_AG1_OWNERPACK active (the owners write AG1's key pages, rev "
+                                f"{MK.MLA_REV_AG1_OWNERPACK}: t {t}, {nl} lanes; {cl} key writers per token, the tail on "
+                                f"chunk core {g1['tail_core']}; AG1's gate SEM_FSW >= {g1['wait']} unchanged; the lane "
+                                f"stages q page + key page)")  # fmt: skip
+                    _AG1P_LOGGED.append(True)
             objs = dict(ag1=ag1, ag2=ag2, rs1=rs1, rs2=rs2)
             xs = dict(ag1=x_ag, ag2=ag1.y, rs1=x_rs1, rs2=x_rs2b)
             rs1s_keys = {}
@@ -525,7 +564,7 @@ class TPMlaShard(TPM.TPMla):
                         x_rs2=x_rs1, y_rs2=rs1.y, x_rs2b=x_rs2b, y_rs2b=rs2.y, q_asm=q_asm,
                         ag=ag1, rs=rs1, ag2=ag2, rs2=rs2, ag_lane=ag1.lane_noc()[0], rs_lane=rs1.lane_noc()[0],
                         ag2_lane=ag2_noc, rs2_lane=rs2.lane_noc()[0], t=t, lanes=nl, ag_wait=ag_wait[1],
-                        objs=objs, x=xs, **rs1s_keys, **ag2s_keys)  # fmt: skip
+                        objs=objs, x=xs, **rs1s_keys, **ag2s_keys, **ag1p_keys)  # fmt: skip
         # TP8: AG1 (axis 0) -> AG2 (axis 1, the bundles) -> merge; RS1 (axis 0) -> combine -> RS2 (axis 1 scatter)
         x_ag = z(t * 32, W8)
         x_rs = z(2 * rs_rows, W_RS)
@@ -601,6 +640,14 @@ class TPMlaShard(TPM.TPMla):
                     raise ValueError(f"chip {(r, c)}: {SP.lane_name(name, k)} on link {o.link_base + k} is not released "
                                      f"by ar_lane{o.link_base + k}")  # fmt: skip
         self.link_audit[f"{r},{c}"] = SP.audit_links(holders)
+        if st.get("ag1_ownerpack"):  # rev 84: AG1's lane stages x chunk b's key page from y page key0 + 2 b = the page
+            # the owners of chip `rank` write token b's keys to (dsa_shard.hpp agk_key_page(T, ag_blk(rank), b))
+            o1 = objs["ag1"]
+            p1, line1 = o1._pos(r, c)
+            _, row1, _, _, _ = o1._block(p1, line1)
+            k0, want = o1.kp_owner_page(row1, 0), SP.agk_key_page(st["t"], geo.ag_blk(rank), 0)
+            if not (k0 == want and o1.kp_owner_page(row1, 1) - k0 == SP.AGK_PPC):
+                raise ValueError(f"chip {(r, c)}: AG1's key pages from y page {k0} differ from the owners' {want}")
         # NoC targets: the patched shard blocks + every stream's consumer / lane list + the AR release lists
         extra = [(f"{n}.cons", tuple(xy)) for n, o in objs.items() for xy in (o.cons[1] if o.cons else [])]
         extra += [(f"{n}.lane", tuple(xy)) for n, o in objs.items() for xy in o.lane_noc()]
