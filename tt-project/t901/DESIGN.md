@@ -50,3 +50,21 @@ and overwrites the plan. A plan is valid only for the mask, shape and program it
 - The pre-pass wait may partly move into the K/Q wait: the timing A/B decides, not the bucket.
 - The global fabric counters are never reset: the reuse path sends no table and no `tables_read` increment,
   and consumes every `imports_arrived` / `returns_arrived` increment it causes.
+
+## As coded (2026-11-27, commits 38e769ecd08 and 7b803fb972e): where this differs from the text above, this holds
+
+- Stage 1 only: the plan page holds each core's unit table (64 words a core) and then the partner page (the Q
+  block count rounded up to 16 words). About 32 KB a layer a chip at the 10 s shape, 1.6 MB for 50 layers. The step
+  plan pages (stage 2, about 33 MB a chip) and the member tables are not saved.
+- The plan is an optional input tensor of the op (`plan`), one DRAM page per layer, allocated by the caller. Whether
+  it is given is part of the program hash; `plan_reuse` is not: it is reader runtime argument 8, set again on every
+  cache hit. A plan given without load balancing is ignored.
+- Reuse signals: host to the readers (the runtime argument); reader core 0 to the balance core (the cost semaphore
+  raised by `kReuseCosts`); balance core to the gather writers (the flag counts its steps from `kReuseFlag`). A
+  reader sets its own table semaphore after reading its table from the plan.
+- A reuse call still waits for every device to start it: the writers send the `tables_arrived` count without the
+  cost page and the balance core takes it before any row moves. Without it a device one call ahead could write
+  rows into import buffers a slower device still reads for the previous call (review finding, fixed in 7b803fb972e).
+- Model: `H3_SOL_HOLD=1` (default off) holds each layer's mask (the pre-pass's own `mask_reuse`) and its plan from
+  a generation's first forward. Pool and both gathers still run every call. Every generation starts afresh
+  (`_set_sol_attention` resets the hold). The switch is ignored under denoise traces (the 4x8 denoise runs eager).
