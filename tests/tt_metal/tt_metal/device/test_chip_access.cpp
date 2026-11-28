@@ -54,6 +54,7 @@
 #include "impl/context/metal_context.hpp"
 #include "impl/context/metal_env_impl.hpp"
 #include "impl/device/device_manager.hpp"
+#include "impl/device/firmware/fabric_firmware_initializer.hpp"
 #include "impl/kernels/kernel.hpp"
 #include "impl/program/program_impl.hpp"
 #include "jit_build/build_cache_telemetry.hpp"
@@ -79,6 +80,11 @@ struct DeviceManagerFaultForTest {
     }
     // As in a process whose first open is the one that fails: no open has succeeded yet.
     static void forget_that_an_open_succeeded(DeviceManager& manager) { manager.is_initialized_ = false; }
+    // Whether the fabric firmware initializer of the manager's last open counts as initialized.
+    static bool fabric_initialized(DeviceManager& manager) {
+        const auto it = manager.initializers_.find(FabricFirmwareInitializer::key);
+        return it != manager.initializers_.end() && it->second->is_initialized();
+    }
 };
 }  // namespace tt::tt_metal
 
@@ -1024,6 +1030,29 @@ TEST(ChipAccessOptions, AnOptionThatNeedsTheChipKeepsChipAccessAndIsCounted) {
     open_enqueue_close(ChipAccess::None, 0xC0FFEE0A);
     MetalContext::request_default_chip_access(ChipAccess::Live);
     experimental::dry_run::finish_queued_builds();
+}
+
+// On a mock cluster a fabric mesh launches no router, and its close does not terminate any. The close still resets the
+// fabric initializer, as the close of a board's mesh does: main left it initialized there, holding the devices of the
+// closed mesh. No board is needed.
+TEST(ChipAccessMock, CPU_ClosingAMockFabricMeshResetsTheFabricInitializer) {
+    MetalEnv env(MetalEnvDescriptor{
+        .mock_cluster_desc_path = experimental::get_mock_cluster_desc_name(tt::ARCH::WORMHOLE_B0, 2)});
+    env.configure_fabric({
+        .fabric_config = tt::tt_fabric::FabricConfig::FABRIC_1D,
+        .reliability_mode = tt::tt_fabric::FabricReliabilityMode::RELAXED_SYSTEM_HEALTH_SETUP_MODE,
+    });
+    // Twice: the second mesh opens on the initializer state the first close left.
+    for (int open = 0; open < 2; open++) {
+        SCOPED_TRACE(open);
+        auto mesh = distributed::MeshDevice::open_mesh_device(
+            env, distributed::MeshDeviceConfig{distributed::MeshShape{1u, 2u}});
+        DeviceManager& manager = *mesh->impl().metal_context().device_manager();
+        EXPECT_TRUE(DeviceManagerFaultForTest::fabric_initialized(manager));
+        mesh->close();
+        EXPECT_FALSE(DeviceManagerFaultForTest::fabric_initialized(manager));
+        EXPECT_TRUE(manager.get_all_active_devices().empty());
+    }
 }
 
 }  // namespace tt::tt_metal::chip_access_test
