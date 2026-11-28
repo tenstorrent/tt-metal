@@ -1,8 +1,8 @@
 #!/bin/bash
 # t906 chain on blx04: one broker job (run906.sh: both clip lengths, one model load), resubmitted only after a
 # preempt (users' jobs go first) or when it ran out of time with a length left (exit 7), at most 3 tries; any other
-# end stops for a worker to read. It starts after t903's chain ends (this batch's order on the box: 908, 903, 906),
-# or after 150 minutes. blx04-submit.sh refuses while a FastH3 job runs or waits there, and chain_job tries again.
+# end stops for a worker to read. A job that expired in the queue (a host reboot) is resubmitted too.
+# blx04-submit.sh refuses while a FastH3 job runs or waits there, and chain_job tries again.
 # Relaunch unchanged after a reboot: chainlib adopts jobs already submitted.
 # Launch: ttp detach chain906 --idle-ok "waits on the blx04 broker" -- bash <this file>
 set -eo pipefail
@@ -13,7 +13,6 @@ M=$D/$N.done; rm -f "$M"
 CHAIN_STATE=$D/$N.state; CHAIN_LOG=$D/$N.log; CHAIN_SSH=; CHAIN_SUBMIT_TRIES=400; CHAIN_SUBMIT_WAIT=45; CHAIN_PLAN=1
 ok=0
 trap 'rc=$?; [ $rc = 0 ] && rc=$((1 - ok)); echo $rc > "$M"' EXIT
-n=0; until [ -e $P/t903/chain903.done ] || [ $n -ge 150 ]; do n=$((n + 1)); sleep 60; done
 spec=$D/spec.txt
 printf 'ID=t906-setup\nTASK=t906\nCONFIG=t906-setup\nTIMEOUT=600\nWORKDIR=%s\nENV=%s\nCMD=bash %s/run906.sh\n' \
   $R $P/t636/env636.yaml $D > $spec
@@ -24,7 +23,7 @@ for t in 1 2 3; do
   [ -e $R/out/complete ] && { ok=1; break; }
   [ -n "$CHAIN_JOB_ID" ] || break
   if [ "${CHAIN_JOB_EXIT:--}" = 7 ]; then sleep 45
-  elif [ "${CHAIN_JOB_EXIT:--}" = - ] && echo "$CHAIN_JOB_STATUS" | grep -qiE 'preempt|killed|cancel'; then sleep 120
+  elif [ "${CHAIN_JOB_EXIT:--}" = - ] && echo "$CHAIN_JOB_STATUS" | grep -qiE 'preempt|killed|cancel|expired'; then sleep 120
   else break; fi
 done
 k=failure; [ $ok = 1 ] && k=result
