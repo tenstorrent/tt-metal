@@ -16,7 +16,7 @@ FAIL=0
 trap 'rc=$?; [ $rc = 0 ] && rc=$FAIL; echo $rc > "$M"' EXIT
 now() { TZ=America/Los_Angeles date '+%H:%M PST'; }
 for F in ${T972_LENGTHS:-158 243}; do
-  rows() { cat $R/out/f${F}_*/results.jsonl 2>/dev/null | wc -l; }
+  rows() { { cat $R/out/f${F}_*/results.jsonl 2>/dev/null || true; } | wc -l; }
   ended() { [ -e $R/out/f${F}_ref/done ] && [ -e $R/out/f${F}_t2v/done ]; }
   idle=0
   for try in 1 2 3 4 5; do
