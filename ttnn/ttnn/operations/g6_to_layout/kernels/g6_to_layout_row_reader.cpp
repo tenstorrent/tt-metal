@@ -17,8 +17,10 @@
 #include "g6_to_layout_zones.hpp"
 #include "g6_to_layout_block_walk.hpp"
 #include "g6_to_layout_row_issue.hpp"
+#include "ttnn/cpp/ttnn/kernel_lib/local_copy_helpers_dataflow.hpp"
 
 using namespace g6_to_layout;
+namespace dkl = dataflow_kernel_lib;
 
 namespace {
 
@@ -162,13 +164,13 @@ FORCE_INLINE void load_for_tilize(uint32_t tile_begin, uint32_t num_tiles, const
 
 // Two blocks on the wire (L1 sources whose row reads need both NoCs, see to_tile_reads on the host).
 // Block k's reads are tagged with transaction id 1 or 2 (alternating); block k + 1 is reserved and
-// issued before block k is waited with noc_async_read_barrier_with_trid, so block k's read latency (the
+// issued before block k is waited (dkl::async_read_barrier_with_trid), so block k's read latency (the
 // tail of its 32 row reads) overlaps block k + 1's issue instead of stalling the reader once per block.
 // The two in-flight blocks sit at the write pointer and the slot after it (cb_row_stage holds >= 3
-// blocks, so the compute can hold a third); a block is pushed when its own id has drained.
-// Helper bypass: no reader helper issues paced row reads under a transaction id (row_issue::read_rows
-// is the op's own row path; only the id register is set around it). Measured with the host's fair-share
-// pacing (Perf 2, device kernel ns, same process): c38 29,083 -> 23,644, c30 8,659 -> 8,281.
+// blocks, so the compute can hold a third); a block is pushed when its own id has drained. The rows go
+// through row_issue::read_rows, whose stateful command leaves the id register alone. Measured with the
+// host's fair-share pacing (Perf 2, device kernel ns, same process): c38 29,083 -> 23,644, c30 8,659 ->
+// 8,281.
 template <typename Accessor>
 FORCE_INLINE void load_for_tilize_pipelined(uint32_t tile_begin, uint32_t num_tiles, const Accessor& input) {
     constexpr uint32_t block_bytes = block_tiles * TILE_BYTES;
@@ -180,6 +182,7 @@ FORCE_INLINE void load_for_tilize_pipelined(uint32_t tile_begin, uint32_t num_ti
     uint32_t trid = 1;
     bool have_prev = false;
     Pacer pacer;
+    Noc noc;
     while (blocks.next(block)) {
         uint32_t stage;
         {
@@ -200,7 +203,7 @@ FORCE_INLINE void load_for_tilize_pipelined(uint32_t tile_begin, uint32_t num_ti
             if constexpr (pace_by_bytes) {
                 pacer.set_segment(row_segment_bytes(block), full_row_bytes);
             }
-            noc_async_read_set_trid(trid);
+            dkl::set_read_trid(noc, trid);
             for (uint32_t i = 0; i < block.rows; ++i) {
                 load_tile_row(block, i, stage + i * Geometry::stage_tile_row_bytes, input, pacer);
             }
@@ -208,7 +211,7 @@ FORCE_INLINE void load_for_tilize_pipelined(uint32_t tile_begin, uint32_t num_ti
         if (have_prev) {
             {
                 G6_ZONE("wait_prev_block");
-                noc_async_read_barrier_with_trid(prev_trid);
+                dkl::async_read_barrier_with_trid(noc, prev_trid);
             }
             if constexpr (condition_for_bfp8) {
                 invalidate_l1_cache();
@@ -224,7 +227,7 @@ FORCE_INLINE void load_for_tilize_pipelined(uint32_t tile_begin, uint32_t num_ti
         have_prev = true;
     }
     if (have_prev) {
-        noc_async_read_barrier_with_trid(prev_trid);
+        dkl::async_read_barrier_with_trid(noc, prev_trid);
         if constexpr (condition_for_bfp8) {
             invalidate_l1_cache();
             condition_block_for_bfp8(prev, prev_stage);
@@ -233,7 +236,7 @@ FORCE_INLINE void load_for_tilize_pipelined(uint32_t tile_begin, uint32_t num_ti
         cb_push_back(cb_row_stage, block_tiles);
     }
     // Leave the read command buffer untagged for whatever runs next on this core.
-    noc_async_read_set_trid(0);
+    dkl::set_read_trid(noc, 0);
     noc_async_read_barrier();
 }
 
