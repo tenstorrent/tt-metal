@@ -342,12 +342,14 @@ def test_stream_equal(mesh_device, rung):
                 for name, words in v["status"].items():
                     assert not any(words[1:6]), f"{rung} stream={stream} step {k} chip {c} {name}: {words[:6]}"
             if stream:
-                cells = {c: a.read_xstream(c, images[c]) for c in a.topo.chips}
+                # (with x_own the root's pre hub gets x from its site cores in any order and does not stream)
+                streaming = [c for c in a.topo.chips if not (a.x_own and c == a.topo.root)]
+                cells = {c: a.read_xstream(c, images[c]) for c in streaming}
                 assert all(v[0] for v in cells.values()), f"step {k}: not armed for the next launch: {cells}"
                 early = sorted({v[1] for v in cells.values()})
                 logger.info(f"HY4_P1 xstream {rung} step {k}: ranges forwarded before the count, over the chips: {early}")
                 if k > 0:
-                    assert early == [cells[a.topo.chips[0]][2]], f"step {k}: {cells}"
+                    assert early == [cells[streaming[0]][2]], f"step {k}: {cells}"
             out.append({c: {n: t for n, t in v.items() if n != "status"} for c, v in got.items()})
         runs[stream] = out
         a.reset()
