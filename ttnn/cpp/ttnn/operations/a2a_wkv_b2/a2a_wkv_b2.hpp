@@ -28,8 +28,8 @@ namespace ttnn {
 Tensor a2a_wkv_b2(
     const Tensor& input_tensor,
     const Tensor& weight,
-    uint32_t cluster_axis = 1,
-    uint32_t num_links = 2,
+    int32_t cluster_axis = 1,
+    int32_t num_links = 2,
     const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config = std::nullopt);
 
 }  // namespace ttnn

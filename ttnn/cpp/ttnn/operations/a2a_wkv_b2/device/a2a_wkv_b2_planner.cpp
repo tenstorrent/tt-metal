@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <numeric>
 #include <set>
 
 #include <tt-metalium/constants.hpp>
@@ -47,17 +48,6 @@ FabricNodeId node_at(const MeshDevice& mesh_device, const ttnn::MeshCoordinate& 
     return mesh_device.get_fabric_node_id(coord_with(coord, axis, i));
 }
 
-// Row-major flat index -> mesh coordinate (the Python's idx walk).
-ttnn::MeshCoordinate flat_coord(const tt::tt_metal::distributed::MeshShape& shape, uint32_t flat) {
-    std::vector<uint32_t> idx(shape.dims());
-    uint32_t rem = flat;
-    for (size_t d = shape.dims(); d-- > 0;) {
-        idx[d] = rem % shape[d];
-        rem /= shape[d];
-    }
-    return ttnn::MeshCoordinate(ttsl::Span<const uint32_t>(idx));
-}
-
 void assign_slots(std::vector<Stream>& streams) {
     for (auto& s : streams) {
         std::vector<const Stream*> group;
@@ -79,10 +69,8 @@ void sort_streams(std::vector<Stream>& streams) {
 }
 
 std::vector<uint32_t> iota_heads(uint32_t begin, uint32_t end) {
-    std::vector<uint32_t> v;
-    for (uint32_t h = begin; h < end; ++h) {
-        v.push_back(h);
-    }
+    std::vector<uint32_t> v(end > begin ? end - begin : 0u);
+    std::iota(v.begin(), v.end(), begin);
     return v;
 }
 
@@ -97,10 +85,8 @@ CoreRangeSet merged_set(const std::vector<CoreCoord>& cores) {
 
 std::vector<uint32_t> head_order(
     uint32_t r, uint32_t n, uint32_t hpc, const RingPlan& plan, const std::vector<uint32_t>& ring) {
-    std::vector<uint32_t> order;
-    for (uint32_t h = 0; h < hpc; ++h) {
-        order.push_back((r * hpc) + h);
-    }
+    std::vector<uint32_t> order(hpc);
+    std::iota(order.begin(), order.end(), r * hpc);
     std::vector<std::tuple<double, uint32_t, uint32_t>> items;
     for (uint32_t si = 0; si < plan.streams.size(); ++si) {
         const auto& st = plan.streams[si];
@@ -111,6 +97,7 @@ std::vector<uint32_t> head_order(
         }
     }
     std::sort(items.begin(), items.end());
+    order.reserve(order.size() + items.size());
     for (const auto& item : items) {
         order.push_back(std::get<2>(item));
     }
@@ -241,10 +228,12 @@ RingPlan solve_ring_plan(
     const uint32_t n = geom.n;
     RingPlan plan;
     plan.streams = ring_streams(n, geom.hpc);
-    const auto mesh_shape = mesh_device.shape();
+    const auto& mesh_shape = mesh_device.shape();
     bool straight = true;
-    for (uint32_t flat = 0; flat < mesh_device.num_devices() && straight; ++flat) {
-        const auto coord = flat_coord(mesh_shape, flat);
+    for (const auto& coord : ttnn::MeshCoordinateRange(mesh_shape)) {  // row-major, as the Python's idx walk
+        if (!straight) {
+            break;
+        }
         const uint32_t r = coord[cluster_axis];
         const auto ring = physical_ring(mesh_device, coord, cluster_axis, n);
         const auto me = node_at(mesh_device, coord, cluster_axis, r);
@@ -364,6 +353,7 @@ ChipPlan plan_chip(
         nbrs.insert_or_assign(tt::tt_fabric::get_eth_forwarding_direction(me, nbr), nbr);
     }
     std::vector<Direction> fwd;
+    fwd.reserve(streams.size());
     for (const auto& s : streams) {
         fwd.push_back(tt::tt_fabric::get_eth_forwarding_direction(
             me, node_at(mesh_device, coord, cluster_axis, ring_dst(chip.r, s.offset, n, chip.ring))));
@@ -389,6 +379,7 @@ std::vector<uint32_t> physical_ring(
     const MeshDevice& mesh_device, const ttnn::MeshCoordinate& coord, uint32_t cluster_axis, uint32_t n) {
     const auto shapes = tt::tt_fabric::get_physical_mesh_shapes();
     std::vector<FabricNodeId> nodes;
+    nodes.reserve(n);
     for (uint32_t i = 0; i < n; ++i) {
         nodes.push_back(node_at(mesh_device, coord, cluster_axis, i));
     }
@@ -421,6 +412,7 @@ std::vector<uint32_t> physical_ring(
         return iota_heads(0, n);
     }
     std::vector<uint32_t> order{0};
+    order.reserve(n);
     std::set<uint32_t> left;
     for (uint32_t i = 1; i < n; ++i) {
         left.insert(i);

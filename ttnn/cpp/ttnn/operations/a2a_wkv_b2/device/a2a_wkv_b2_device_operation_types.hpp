@@ -16,8 +16,10 @@ namespace ttnn::operations::a2a_wkv_b2 {
 // Everything the public entry resolved. All structural: the default program key hashes them with the
 // tensor specs (no compute_program_hash).
 struct A2aWkvB2Params {
-    uint32_t cluster_axis = 1;
-    uint32_t num_links = 2;
+    // Signed like the Python ints: a negative value is refused by the contract check (ValueError /
+    // NotImplementedError), not by the binding's conversion (TypeError).
+    int32_t cluster_axis = 1;
+    int32_t num_links = 2;
     // The caller's config, or default_compute_kernel_config() (HiFi2, no fp32 DEST acc, exact math).
     tt::tt_metal::ComputeConfigDescriptor compute_config;
 };

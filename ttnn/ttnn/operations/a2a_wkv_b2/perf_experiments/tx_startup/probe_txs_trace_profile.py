@@ -4,7 +4,7 @@ import pytest, ttnn
 import os, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from txs_op import a2a_wkv_b2_experiment as a2a_wkv_b2 # noqa: E402
+from txs_op import a2a_wkv_b2_experiment as a2a_wkv_b2  # noqa: E402
 from test_txs_accept import MESH_SHAPE, _make_inputs
 
 

@@ -8,7 +8,6 @@
 #include <string>
 #include <tuple>
 #include <utility>
-#include <variant>
 #include <vector>
 
 #include <internal/fabric.hpp>
@@ -90,9 +89,21 @@ void merge_semaphores(ProgramDescriptor& desc) {
 
 }  // namespace
 
-const MeshSemaphores& get_mesh_semaphores(distributed::MeshDevice* mesh_device, uint32_t num_counters) {
+namespace {
+
+std::map<MeshStateKey, MeshSemaphores>& mesh_semaphore_map() {
     static ttsl::Indestructible<std::map<MeshStateKey, MeshSemaphores>> cache;
-    auto& map = cache.get();
+    return cache.get();
+}
+
+}  // namespace
+
+bool has_mesh_semaphores(const distributed::MeshDevice* mesh_device) {
+    return mesh_semaphore_map().contains(mesh_state_key(*mesh_device));
+}
+
+const MeshSemaphores& get_mesh_semaphores(distributed::MeshDevice* mesh_device, uint32_t num_counters) {
+    auto& map = mesh_semaphore_map();
     const auto key = mesh_state_key(*mesh_device);
     auto it = map.find(key);
     if (it == map.end()) {
@@ -122,11 +133,11 @@ ProgramDescriptor A2aWkvB2ProgramFactory::create_descriptor(
     const Tensor& input = tensor_args.input_tensor;
     const Tensor& weight = tensor_args.weight;
     auto* mesh_device = input.device();
-    const uint32_t axis = attrs.cluster_axis;
-    const uint32_t n = mesh_device->shape()[axis];
+    const auto axis = static_cast<uint32_t>(attrs.cluster_axis);
+    const uint32_t n = mesh_device->shape()[attrs.cluster_axis];
 
     const detail::Geometry geom = detail::make_geometry(input, weight, n);
-    const detail::RingPlan ring_plan = detail::solve_ring_plan(*mesh_device, axis, geom, attrs.num_links);
+    const detail::RingPlan ring_plan = detail::solve_ring_plan(*mesh_device, axis, geom, static_cast<uint32_t>(attrs.num_links));
     const auto& streams = ring_plan.streams;
     const CoreCoord grid = mesh_device->compute_with_storage_grid_size();
     const detail::CorePlan core_plan = detail::plan_cores(grid, geom.H, static_cast<uint32_t>(streams.size()));
@@ -180,7 +191,9 @@ ProgramDescriptor A2aWkvB2ProgramFactory::create_descriptor(
     std::vector<uint32_t> core_table(core_plan.table_size, 0u);
     auto table_index = [&](const CoreCoord& c) { return (c.y * grid.x) + c.x; };
     for (const auto& wa : chip.worker_assign) {
-        TT_FATAL(wa.head_start < 256 && wa.num_heads < 256, "a2a_wkv_b2: head index does not fit the table word");
+        TT_FATAL(
+            wa.head_start <= table_word::FIELD_MASK && wa.num_heads <= table_word::FIELD_MASK,
+            "a2a_wkv_b2: head index does not fit the table word");
         core_table[table_index(wa.core)] =
             (wa.head_start << table_word::HEAD_START_SHIFT) | (wa.num_heads << table_word::NUM_HEADS_SHIFT);
     }
@@ -339,11 +352,20 @@ ProgramDescriptor A2aWkvB2ProgramFactory::create_descriptor(
     tx_writer.compile_time_args[tx_writer_ct::TILES_PER_PACKET] = geom.tiles_per_packet;
     tx_writer.compile_time_args[tx_writer_ct::TILE_BYTES] = geom.out_tile_bytes;
     tx_writer.compile_time_args[tx_writer_ct::RING_SIZE] = n;
-    tx_writer.compile_time_args[tx_writer_ct::L1_ALIGNMENT] = geom.l1_alignment;
+    tx_writer.compile_time_args[tx_writer_ct::L1_ALIGN_BYTES] = geom.l1_alignment;
     tx_writer.compile_time_args[tx_writer_ct::TX_BATCH] = detail::kTxBatch;
     tx_writer.compile_time_args[tx_writer_ct::CB_TX_ADDRS] = cb::TX_ADDRS;
     tx_writer.compile_time_args[tx_writer_ct::CB_TX_META] = cb::TX_META;
     TensorAccessorArgs(output.buffer()).append_to(tx_writer.compile_time_args);
+    {
+        // The same on every tx core of this chip.
+        static_assert(
+            tx_writer_common::OUT_ADDR == 0 && tx_writer_common::MY_POS == 1 &&
+                tx_writer_common::SEM_READY_ADDR == 2 && tx_writer_common::SEM_DONE_ADDR == 3 &&
+                tx_writer_common::COUNT == 4,
+            "a2a_wkv_b2: tx writer common args out of sync with the args header");
+        tx_writer.emplace_common_runtime_args({output.buffer(), r, sem_ready_addr, sem_done_addr});
+    }
     for (const auto& [name, value] :
          tt::tt_metal::internal::get_fabric_kernel_defines(tt::tt_fabric::FabricApiType::Linear)) {
         tx_writer.defines.emplace_back(name, value);
@@ -390,25 +412,19 @@ ProgramDescriptor A2aWkvB2ProgramFactory::create_descriptor(
         const std::vector<uint32_t> conn_args = ttnn::ccl::dataflow::build_ccl_fabric_rt_args(
             *mesh_device, my_node, nbr_node, phys_link, desc, tx_core, /*is_forward=*/true);
 
-        std::vector<std::variant<uint32_t, Buffer*>> fixed(tx_writer_rt::COUNT, 0u);
+        std::vector<uint32_t> fixed(tx_writer_rt::COUNT, 0u);
         fixed[tx_writer_rt::DST_MESH_ID] = static_cast<uint32_t>(*dst_node.mesh_id);
         fixed[tx_writer_rt::DST_CHIP_ID] = static_cast<uint32_t>(dst_node.chip_id);
         fixed[tx_writer_rt::PEER_NOC_X] = static_cast<uint32_t>(peer_virt.x);
         fixed[tx_writer_rt::PEER_NOC_Y] = static_cast<uint32_t>(peer_virt.y);
-        fixed[tx_writer_rt::SEM_READY_ADDR] = sem_ready_addr;
-        fixed[tx_writer_rt::SEM_DONE_ADDR] = sem_done_addr;
-        fixed[tx_writer_rt::OUT_ADDR] = output.buffer();
-        fixed[tx_writer_rt::MY_POS] = r;
         fixed[tx_writer_rt::NUM_HEADS] = num_heads;
 
-        KernelDescriptor::RTArgList writer_args;
+        std::vector<uint32_t> writer_args;
         writer_args.reserve(conn_args.size() + tx_writer_rt::COUNT + num_heads);
-        writer_args.append(conn_args);
-        for (const auto& v : fixed) {
-            std::visit([&](auto x) { writer_args.push_back(x); }, v);
-        }
-        writer_args.append(s.heads);
-        desc.kernels[kernel_index::TX_WRITER].emplace_runtime_args(tx_core, writer_args);
+        writer_args.insert(writer_args.end(), conn_args.begin(), conn_args.end());
+        writer_args.insert(writer_args.end(), fixed.begin(), fixed.end());
+        writer_args.insert(writer_args.end(), s.heads.begin(), s.heads.end());
+        desc.kernels[kernel_index::TX_WRITER].runtime_args.emplace_back(tx_core, std::move(writer_args));
     }
 
     merge_semaphores(desc);
@@ -422,7 +438,8 @@ void A2aWkvB2ProgramFactory::override_runtime_arguments(
     Tensor& output,
     const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
     // The key (attributes + tensor specs) pins every compile-time arg, CB, table, gate block, head list and
-    // fabric connection; the semaphore addresses are per-mesh state. Only the tensor addresses move.
+    // fabric connection; the semaphore addresses are per-mesh state. Only the tensor addresses move, and every
+    // one of them is a common arg.
     const uint32_t attn_addr = tensor_args.input_tensor.buffer()->address();
     const uint32_t w_addr = tensor_args.weight.buffer()->address();
     const uint32_t out_addr = output.buffer()->address();
@@ -432,27 +449,7 @@ void A2aWkvB2ProgramFactory::override_runtime_arguments(
     reader[reader_common::W_ADDR] = w_addr;
     GetCommonRuntimeArgs(program, kernel_index::WRITER)[writer_common::OUT_ADDR] = out_addr;
 
-    // tx writer: the OUT_ADDR slot sits after the fabric connection block. Locate the op's slot block by its
-    // persistent semaphore addresses and its head count (NUM_HEADS + COUNT + heads == the list's end).
-    const MeshSemaphores& sems = get_mesh_semaphores(tensor_args.input_tensor.device(), 0);
-    const auto ready = static_cast<uint32_t>(ttnn::global_semaphore::get_global_semaphore_address(sems.ready));
-    const auto done = static_cast<uint32_t>(ttnn::global_semaphore::get_global_semaphore_address(sems.done));
-    auto& grid_args = GetRuntimeArgs(program, kernel_index::TX_WRITER);
-    for (auto& column : grid_args) {
-        for (auto& args : column) {
-            const size_t size = args.size();
-            if (size < tx_writer_rt::COUNT) {
-                continue;
-            }
-            for (size_t o = 0; o + tx_writer_rt::COUNT <= size; ++o) {
-                if (args[o + tx_writer_rt::SEM_READY_ADDR] == ready && args[o + tx_writer_rt::SEM_DONE_ADDR] == done &&
-                    o + tx_writer_rt::COUNT + args[o + tx_writer_rt::NUM_HEADS] == size) {
-                    args[o + tx_writer_rt::OUT_ADDR] = out_addr;
-                    break;
-                }
-            }
-        }
-    }
+    GetCommonRuntimeArgs(program, kernel_index::TX_WRITER)[tx_writer_common::OUT_ADDR] = out_addr;
 }
 
 }  // namespace ttnn::operations::a2a_wkv_b2

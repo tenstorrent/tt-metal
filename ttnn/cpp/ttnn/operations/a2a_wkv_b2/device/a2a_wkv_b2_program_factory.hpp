@@ -28,6 +28,8 @@ struct MeshSemaphores {
 // Creates (ttnn::ccl::dataflow::make_ccl_semaphore) on first use; num_counters is
 // detail::heads_per_core_upper_bound. An existing entry with at least num_counters counters is reused.
 const MeshSemaphores& get_mesh_semaphores(tt::tt_metal::distributed::MeshDevice* mesh_device, uint32_t num_counters);
+// True once the mesh (at its current shape) has its semaphores: the public entry sizes and creates them only then.
+bool has_mesh_semaphores(const tt::tt_metal::distributed::MeshDevice* mesh_device);
 
 // One program per mesh coordinate. create_descriptor solves the ring plan (fabric walk, miss only) and
 // builds that chip's program; override_runtime_arguments writes, per program, only the tensor addresses:

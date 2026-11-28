@@ -137,7 +137,7 @@ enum : uint32_t {
     TILES_PER_PACKET,
     TILE_BYTES,
     RING_SIZE,
-    L1_ALIGNMENT,
+    L1_ALIGN_BYTES,  // not L1_ALIGNMENT: a device-header macro of that name
     TX_BATCH,
     CB_TX_ADDRS,
     CB_TX_META,
@@ -148,19 +148,12 @@ enum : uint32_t {
 // Per-core: the fabric connection block first (build_ccl_fabric_rt_args, consumed by the kernel's cursor),
 // then these slots, relative to the end of that block, then one h_local per head from HEADS.
 namespace tx_writer_rt {
-enum : uint32_t {
-    DST_MESH_ID,
-    DST_CHIP_ID,
-    PEER_NOC_X,
-    PEER_NOC_Y,
-    SEM_READY_ADDR,
-    SEM_DONE_ADDR,
-    OUT_ADDR,
-    MY_POS,
-    NUM_HEADS,
-    HEADS,
-    COUNT = HEADS
-};
+enum : uint32_t { DST_MESH_ID, DST_CHIP_ID, PEER_NOC_X, PEER_NOC_Y, NUM_HEADS, HEADS, COUNT = HEADS };
 }  // namespace tx_writer_rt
+
+// Common: what is the same on every tx core of the chip (the output address is the only per-call value).
+namespace tx_writer_common {
+enum : uint32_t { OUT_ADDR, MY_POS, SEM_READY_ADDR, SEM_DONE_ADDR, COUNT };
+}  // namespace tx_writer_common
 
 }  // namespace a2a_wkv_b2

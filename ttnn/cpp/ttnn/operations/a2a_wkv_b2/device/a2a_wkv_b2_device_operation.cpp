@@ -4,7 +4,6 @@
 #include "a2a_wkv_b2_device_operation.hpp"
 
 #include <array>
-#include <string>
 #include <string_view>
 
 #include <fmt/format.h>
@@ -40,13 +39,14 @@ bool is_dram_interleaved(const Tensor& t) {
     return mc.buffer_type() == BufferType::DRAM && mc.memory_layout() == TensorMemoryLayout::INTERLEAVED;
 }
 
-void refuse_axis(bool supported, std::string_view axis, const std::string& value, std::string_view allowed) {
+// The value is formatted only on a refusal: the public entry runs this on every call.
+void refuse_axis(bool supported, std::string_view axis, const auto& value, std::string_view allowed) {
     if (!supported) {
         throw UnsupportedAxisValue(fmt::format("a2a_wkv_b2: {}={} not in SUPPORTED [{}]", axis, value, allowed));
     }
 }
 
-void check_shape_contract(const Tensor& input, const Tensor& weight, uint32_t cluster_axis) {
+void check_shape_contract(const Tensor& input, const Tensor& weight, int32_t cluster_axis) {
     const auto& attn_shape = input.logical_shape();
     const auto& w_shape = weight.logical_shape();
     if (!shape_is(attn_shape, kAttnShape)) {
@@ -67,7 +67,7 @@ void check_shape_contract(const Tensor& input, const Tensor& weight, uint32_t cl
             fmt::format("a2a_wkv_b2: tokens per chip ({}) must be a multiple of {}", T, tt::constants::TILE_HEIGHT));
     }
     const auto& mesh_shape = input.device()->shape();
-    if (cluster_axis >= mesh_shape.dims()) {
+    if (cluster_axis < 0 || static_cast<size_t>(cluster_axis) >= mesh_shape.dims()) {
         throw std::invalid_argument(
             fmt::format("a2a_wkv_b2: cluster_axis={} out of range for mesh {}", cluster_axis, mesh_shape));
     }
@@ -101,15 +101,9 @@ ComputeConfigDescriptor default_compute_kernel_config() {
 }
 
 void check_support(const A2aWkvB2Params& attrs, const A2aWkvB2Inputs& t) {
-    refuse_axis(
-        t.input_tensor.dtype() == DataType::BFLOAT16, "dtype", fmt::format("{}", t.input_tensor.dtype()), "BFLOAT16");
-    refuse_axis(
-        t.input_tensor.layout() == Layout::ROW_MAJOR,
-        "layout",
-        fmt::format("{}", t.input_tensor.layout()),
-        "ROW_MAJOR");
-    refuse_axis(
-        t.weight.dtype() == DataType::BFLOAT8_B, "weight_dtype", fmt::format("{}", t.weight.dtype()), "BFLOAT8_B");
+    refuse_axis(t.input_tensor.dtype() == DataType::BFLOAT16, "dtype", t.input_tensor.dtype(), "BFLOAT16");
+    refuse_axis(t.input_tensor.layout() == Layout::ROW_MAJOR, "layout", t.input_tensor.layout(), "ROW_MAJOR");
+    refuse_axis(t.weight.dtype() == DataType::BFLOAT8_B, "weight_dtype", t.weight.dtype(), "BFLOAT8_B");
     refuse_axis(
         !attrs.compute_config.fp32_dest_acc_en,
         "fp32_dest_acc_en",
@@ -121,7 +115,7 @@ void check_support(const A2aWkvB2Params& attrs, const A2aWkvB2Inputs& t) {
     const uint32_t n = t.input_tensor.device()->shape()[attrs.cluster_axis];
     // Streams per direction = distinct hop counts in one direction (the antipode split adds one per side).
     const uint32_t streams_per_direction = ((n - 1) / 2) + (n % 2 == 0 ? 1 : 0);
-    if (attrs.num_links != streams_per_direction) {
+    if (attrs.num_links != static_cast<int32_t>(streams_per_direction)) {
         throw NumLinksNotImplemented(fmt::format(
             "a2a_wkv_b2: num_links={} unsupported; Phase 0 needs num_links == {}",
             attrs.num_links,

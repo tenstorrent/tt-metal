@@ -60,7 +60,7 @@ void kernel_main() {
     constexpr uint32_t tiles_per_packet = get_compile_time_arg_val(args::tx_writer_ct::TILES_PER_PACKET);
     constexpr uint32_t tile_bytes = get_compile_time_arg_val(args::tx_writer_ct::TILE_BYTES);
     constexpr uint32_t ring_size = get_compile_time_arg_val(args::tx_writer_ct::RING_SIZE);
-    constexpr uint32_t l1_alignment = get_compile_time_arg_val(args::tx_writer_ct::L1_ALIGNMENT);
+    constexpr uint32_t l1_alignment = get_compile_time_arg_val(args::tx_writer_ct::L1_ALIGN_BYTES);
     constexpr uint32_t tx_batch = get_compile_time_arg_val(args::tx_writer_ct::TX_BATCH);
     constexpr uint32_t cb_tx_addrs = get_compile_time_arg_val(args::tx_writer_ct::CB_TX_ADDRS);
     constexpr uint32_t cb_tx_meta = get_compile_time_arg_val(args::tx_writer_ct::CB_TX_META);
@@ -98,16 +98,20 @@ void kernel_main() {
     dataflow_kernel_lib::ccl::DirectConn conn(arg_idx, /*is_forward=*/true);  // starts the open handshake
 #endif
 
-    const uint32_t dst_mesh_id = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t dst_chip_id = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t peer_noc_x = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t peer_noc_y = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t sem_ready_addr = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t sem_done_addr = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t out_addr = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t my_pos = get_arg_val<uint32_t>(arg_idx++);  // source index j on the destination
-    const uint32_t num_heads = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t heads_base = arg_idx;  // h_local (on the destination) per head
+    // Per-core slots after the connection block (relative to its end), then one h_local per head.
+    const size_t op_args = arg_idx;
+    const uint32_t dst_mesh_id = get_arg_val<uint32_t>(op_args + args::tx_writer_rt::DST_MESH_ID);
+    const uint32_t dst_chip_id = get_arg_val<uint32_t>(op_args + args::tx_writer_rt::DST_CHIP_ID);
+    const uint32_t peer_noc_x = get_arg_val<uint32_t>(op_args + args::tx_writer_rt::PEER_NOC_X);
+    const uint32_t peer_noc_y = get_arg_val<uint32_t>(op_args + args::tx_writer_rt::PEER_NOC_Y);
+    const uint32_t num_heads = get_arg_val<uint32_t>(op_args + args::tx_writer_rt::NUM_HEADS);
+    const uint32_t heads_base = op_args + args::tx_writer_rt::HEADS;  // h_local (on the destination) per head
+    // The same on every tx core of the chip: common args.
+    const uint32_t out_addr = get_common_arg_val<uint32_t>(args::tx_writer_common::OUT_ADDR);
+    // source index j on the destination
+    const uint32_t my_pos = get_common_arg_val<uint32_t>(args::tx_writer_common::MY_POS);
+    const uint32_t sem_ready_addr = get_common_arg_val<uint32_t>(args::tx_writer_common::SEM_READY_ADDR);
+    const uint32_t sem_done_addr = get_common_arg_val<uint32_t>(args::tx_writer_common::SEM_DONE_ADDR);
 
     const auto out = TensorAccessor(out_args, out_addr, tile_bytes);
 
