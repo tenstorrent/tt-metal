@@ -63,13 +63,14 @@ extern "C" __attribute__((noinline, used)) void eltwise_options()
 {
     fpu::MatrixUnit.eltwise<fpu::Eltwise {
         .operation = fpu::EltwiseOperation::Subtract, .dest_write = fpu::DestWriteMode::Accumulate, .release = fpu::SourceRelease::SrcA}>();
-    fpu::MatrixUnit.eltwise<fpu::Eltwise {.operation = fpu::EltwiseOperation::Add, .address_modifier = 7, .release = fpu::SourceRelease::SrcB}>();
+    fpu::MatrixUnit.eltwise<fpu::Eltwise {
+        .operation = fpu::EltwiseOperation::Add, .address_modifier = hal::AddressModifier::AddrMod7, .release = fpu::SourceRelease::SrcB}>();
     fpu::MatrixUnit.eltwise<fpu::Eltwise {.operation = fpu::EltwiseOperation::Multiply, .dest_row_offset = 1023, .release = fpu::SourceRelease::Both}>();
     fpu::MatrixUnit.eltwise<fpu::Eltwise {
         .operation        = fpu::EltwiseOperation::Multiply,
         .broadcast        = fpu::SrcBBroadcast::Row,
         .dest_write       = fpu::DestWriteMode::Accumulate,
-        .address_modifier = 3,
+        .address_modifier = hal::AddressModifier::AddrMod3,
         .dest_row_offset  = 8,
         .release          = fpu::SourceRelease::Both}>();
 }
@@ -104,11 +105,11 @@ inline __attribute__((always_inline)) std::uint32_t reference_eltwise_operation(
     switch (operation.operation)
     {
         case fpu::EltwiseOperation::Add:
-            return TT_OP_ELWADD(clear_dvalid, dest_accum_en, broadcast, operation.address_modifier, operation.dest_row_offset);
+            return TT_OP_ELWADD(clear_dvalid, dest_accum_en, broadcast, static_cast<std::uint8_t>(operation.address_modifier), operation.dest_row_offset);
         case fpu::EltwiseOperation::Subtract:
-            return TT_OP_ELWSUB(clear_dvalid, dest_accum_en, broadcast, operation.address_modifier, operation.dest_row_offset);
+            return TT_OP_ELWSUB(clear_dvalid, dest_accum_en, broadcast, static_cast<std::uint8_t>(operation.address_modifier), operation.dest_row_offset);
         default:
-            return TT_OP_ELWMUL(clear_dvalid, 0 /*dest_accum_en*/, broadcast, operation.address_modifier, operation.dest_row_offset);
+            return TT_OP_ELWMUL(clear_dvalid, 0 /*dest_accum_en*/, broadcast, static_cast<std::uint8_t>(operation.address_modifier), operation.dest_row_offset);
     }
 }
 
@@ -174,7 +175,8 @@ extern "C" void reject_invalid_runtime_dest_write()
 
 extern "C" void reject_invalid_runtime_address_modifier()
 {
-    fpu::MatrixUnit.eltwise(fpu::Eltwise {.operation = fpu::EltwiseOperation::Add, .address_modifier = 8, .release = fpu::SourceRelease::None});
+    fpu::MatrixUnit.eltwise(
+        fpu::Eltwise {.operation = fpu::EltwiseOperation::Add, .address_modifier = static_cast<hal::AddressModifier>(8), .release = fpu::SourceRelease::None});
 }
 
 // ASSERT-LABEL: <reject_invalid_runtime_address_modifier>:
@@ -208,7 +210,7 @@ extern "C" void accept_runtime_eltwise_boundaries()
         .operation        = fpu::EltwiseOperation::Multiply,
         .broadcast        = fpu::SrcBBroadcast::Scalar,
         .dest_write       = fpu::DestWriteMode::Accumulate,
-        .address_modifier = 7,
+        .address_modifier = hal::AddressModifier::AddrMod7,
         .dest_row_offset  = 1023,
         .release          = fpu::SourceRelease::Both});
 }

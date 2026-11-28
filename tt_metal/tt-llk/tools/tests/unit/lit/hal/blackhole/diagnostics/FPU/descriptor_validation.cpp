@@ -14,10 +14,11 @@ static_assert(fpu::is_valid(fpu::Eltwise {
     .operation        = fpu::EltwiseOperation::Multiply,
     .broadcast        = fpu::SrcBBroadcast::Scalar,
     .dest_write       = fpu::DestWriteMode::Accumulate,
-    .address_modifier = 7,
+    .address_modifier = hal::AddressModifier::AddrMod7,
     .dest_row_offset  = 1023,
     .release          = fpu::SourceRelease::Both}));
-static_assert(!fpu::is_valid(fpu::Eltwise {.operation = fpu::EltwiseOperation::Add, .address_modifier = 8, .release = fpu::SourceRelease::None}));
+static_assert(!fpu::is_valid(fpu::Eltwise {
+    .operation = fpu::EltwiseOperation::Add, .address_modifier = static_cast<hal::AddressModifier>(8), .release = fpu::SourceRelease::None}));
 static_assert(!fpu::is_valid(fpu::Eltwise {.operation = fpu::EltwiseOperation::Add, .dest_row_offset = 1024, .release = fpu::SourceRelease::None}));
 static_assert(!fpu::is_valid(fpu::Eltwise {
     .operation = fpu::EltwiseOperation::Add, .dest_write = static_cast<fpu::DestWriteMode>(2), .release = fpu::SourceRelease::None}));

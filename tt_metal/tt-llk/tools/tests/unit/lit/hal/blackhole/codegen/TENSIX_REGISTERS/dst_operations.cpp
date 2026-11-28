@@ -46,8 +46,9 @@ extern "C" __attribute__((noinline, used)) void mark_invalid_scopes()
 
 extern "C" __attribute__((noinline, used)) void mark_invalid_options()
 {
-    tr::Dst.mark_invalid<tr::DstMarkInvalid {.scope = tr::ZeroScope::SingleRow, .index = 1023, .address_mode = 7}>();
-    tr::Dst.mark_invalid<tr::DstMarkInvalid {.scope = tr::ZeroScope::All, .width = tr::DestWidth::Bits32, .address_mode = 1}>();
+    tr::Dst.mark_invalid<tr::DstMarkInvalid {.scope = tr::ZeroScope::SingleRow, .index = 1023, .address_modifier = hal::AddressModifier::AddrMod7}>();
+    tr::Dst
+        .mark_invalid<tr::DstMarkInvalid {.scope = tr::ZeroScope::All, .width = tr::DestWidth::Bits32, .address_modifier = hal::AddressModifier::AddrMod1}>();
     // A face index is relative to the addressed half: the last face is 31 with Bits16 and 15 with Bits32.
     tr::Dst.mark_invalid<tr::DstMarkInvalid {.scope = tr::ZeroScope::Face, .index = 31}>();
     tr::Dst.mark_invalid<tr::DstMarkInvalid {.scope = tr::ZeroScope::Face, .index = 15, .width = tr::DestWidth::Bits32}>();
@@ -63,8 +64,8 @@ extern "C" __attribute__((noinline, used)) void mark_invalid_options()
 // Marking a face valid again is the 16-row mode with Revert set.
 extern "C" __attribute__((noinline, used)) void mark_valid_faces()
 {
-    tr::Dst.mark_valid<tr::DstMarkValid {.face = 15, .address_mode = 3}>();
-    tr::Dst.mark_valid<tr::DstMarkValid {.face = 31, .width = tr::DestWidth::Bits16, .address_mode = 3}>();
+    tr::Dst.mark_valid<tr::DstMarkValid {.face = 15, .address_modifier = hal::AddressModifier::AddrMod3}>();
+    tr::Dst.mark_valid<tr::DstMarkValid {.face = 31, .width = tr::DestWidth::Bits16, .address_modifier = hal::AddressModifier::AddrMod3}>();
 }
 
 // CHECK-LABEL: <mark_valid_faces>:
@@ -78,7 +79,7 @@ extern "C" __attribute__((noinline, used)) void mark_valid_faces()
 extern "C" __attribute__((noinline, used)) void store_encoded_operations(std::uint32_t* words)
 {
     words[0] = tr::Dst.operation().mark_invalid<tr::DstMarkInvalid {.scope = tr::ZeroScope::Face, .index = 2, .width = tr::DestWidth::Bits32}>();
-    words[1] = tr::Dst.operation().mark_valid<tr::DstMarkValid {.face = 4, .address_mode = 3}>();
+    words[1] = tr::Dst.operation().mark_valid<tr::DstMarkValid {.face = 4, .address_modifier = hal::AddressModifier::AddrMod3}>();
 }
 
 extern "C" __attribute__((noinline, used)) void reference_store_encoded_operations(std::uint32_t* words)
@@ -90,7 +91,11 @@ extern "C" __attribute__((noinline, used)) void reference_store_encoded_operatio
 // Runtime options are encoded in a register and pushed through the instruction buffer.
 extern "C" __attribute__((noinline, used)) void mark_invalid_runtime_half(const std::uint32_t half, const bool fp32)
 {
-    tr::Dst.mark_invalid({.scope = tr::ZeroScope::Half, .index = half, .width = fp32 ? tr::DestWidth::Bits32 : tr::DestWidth::Bits16, .address_mode = 1});
+    tr::Dst.mark_invalid(
+        {.scope            = tr::ZeroScope::Half,
+         .index            = half,
+         .width            = fp32 ? tr::DestWidth::Bits32 : tr::DestWidth::Bits16,
+         .address_modifier = hal::AddressModifier::AddrMod1});
 }
 
 extern "C" __attribute__((noinline, used)) void reference_mark_invalid_runtime_half(const std::uint32_t half, const bool fp32)
@@ -100,7 +105,7 @@ extern "C" __attribute__((noinline, used)) void reference_mark_invalid_runtime_h
 
 extern "C" __attribute__((noinline, used)) void mark_valid_runtime_face(const std::uint32_t face, const bool fp32)
 {
-    tr::Dst.mark_valid({.face = face, .width = fp32 ? tr::DestWidth::Bits32 : tr::DestWidth::Bits16, .address_mode = 3});
+    tr::Dst.mark_valid({.face = face, .width = fp32 ? tr::DestWidth::Bits32 : tr::DestWidth::Bits16, .address_modifier = hal::AddressModifier::AddrMod3});
 }
 
 extern "C" __attribute__((noinline, used)) void reference_mark_valid_runtime_face(const std::uint32_t face, const bool fp32)
@@ -189,7 +194,7 @@ extern "C" void reject_all_index()
 
 extern "C" void reject_address_mode()
 {
-    tr::Dst.mark_invalid({.scope = tr::ZeroScope::All, .address_mode = 8});
+    tr::Dst.mark_invalid({.scope = tr::ZeroScope::All, .address_modifier = static_cast<hal::AddressModifier>(8)});
 }
 
 // ASSERT-LABEL: <reject_address_mode>:
@@ -219,7 +224,7 @@ extern "C" void reject_bits16_mark_valid_face()
 
 extern "C" void check_runtime_face(const std::uint32_t face)
 {
-    tr::Dst.mark_valid({.face = face, .address_mode = 3});
+    tr::Dst.mark_valid({.face = face, .address_modifier = hal::AddressModifier::AddrMod3});
 }
 
 // ASSERT-LABEL: <check_runtime_face>:
@@ -227,13 +232,13 @@ extern "C" void check_runtime_face(const std::uint32_t face)
 
 extern "C" void accept_runtime_boundaries()
 {
-    tr::Dst.mark_invalid({.scope = tr::ZeroScope::SingleRow, .index = 1023, .address_mode = 7});
+    tr::Dst.mark_invalid({.scope = tr::ZeroScope::SingleRow, .index = 1023, .address_modifier = hal::AddressModifier::AddrMod7});
     tr::Dst.mark_invalid({.scope = tr::ZeroScope::Half, .index = 1});
     tr::Dst.mark_invalid({.scope = tr::ZeroScope::All});
     tr::Dst.mark_invalid({.scope = tr::ZeroScope::Face, .index = 31});
     tr::Dst.mark_invalid({.scope = tr::ZeroScope::Face, .index = 15, .width = tr::DestWidth::Bits32});
-    tr::Dst.mark_valid({.face = 15, .address_mode = 7});
-    tr::Dst.mark_valid({.face = 31, .width = tr::DestWidth::Bits16, .address_mode = 7});
+    tr::Dst.mark_valid({.face = 15, .address_modifier = hal::AddressModifier::AddrMod7});
+    tr::Dst.mark_valid({.face = 31, .width = tr::DestWidth::Bits16, .address_modifier = hal::AddressModifier::AddrMod7});
 }
 
 // ASSERT-LABEL: <accept_runtime_boundaries>:

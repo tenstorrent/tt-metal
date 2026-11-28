@@ -27,7 +27,7 @@
 namespace tr = hal::tensix_registers;
 
 // The row selector is the 10-bit Imm10; a face index stays within one half: 32 faces with Bits16, 16 with Bits32.
-static_assert(tr::is_valid(tr::DstMarkInvalid {.scope = tr::ZeroScope::SingleRow, .index = 1023, .address_mode = 7}));
+static_assert(tr::is_valid(tr::DstMarkInvalid {.scope = tr::ZeroScope::SingleRow, .index = 1023, .address_modifier = hal::AddressModifier::AddrMod7}));
 static_assert(!tr::is_valid(tr::DstMarkInvalid {.scope = tr::ZeroScope::SingleRow, .index = 1024}));
 static_assert(tr::is_valid(tr::DstMarkInvalid {.scope = tr::ZeroScope::Face, .index = 31}));
 static_assert(!tr::is_valid(tr::DstMarkInvalid {.scope = tr::ZeroScope::Face, .index = 32}));
@@ -36,15 +36,15 @@ static_assert(!tr::is_valid(tr::DstMarkInvalid {.scope = tr::ZeroScope::Face, .i
 static_assert(tr::is_valid(tr::DstMarkInvalid {.scope = tr::ZeroScope::Half, .index = 1}));
 static_assert(!tr::is_valid(tr::DstMarkInvalid {.scope = tr::ZeroScope::Half, .index = 2}));
 static_assert(!tr::is_valid(tr::DstMarkInvalid {.scope = tr::ZeroScope::All, .index = 1}));
-static_assert(!tr::is_valid(tr::DstMarkInvalid {.scope = tr::ZeroScope::All, .address_mode = 8}));
+static_assert(!tr::is_valid(tr::DstMarkInvalid {.scope = tr::ZeroScope::All, .address_modifier = static_cast<hal::AddressModifier>(8)}));
 static_assert(!tr::is_valid(tr::DstMarkInvalid {.scope = static_cast<tr::ZeroScope>(4)}));
 // An omitted scope is ZeroScope::Unset.
 static_assert(!tr::is_valid(tr::DstMarkInvalid {.index = 0}));
-static_assert(tr::is_valid(tr::DstMarkValid {.face = 15, .address_mode = 7}));
+static_assert(tr::is_valid(tr::DstMarkValid {.face = 15, .address_modifier = hal::AddressModifier::AddrMod7}));
 static_assert(!tr::is_valid(tr::DstMarkValid {.face = 16}));
-static_assert(tr::is_valid(tr::DstMarkValid {.face = 31, .width = tr::DestWidth::Bits16, .address_mode = 7}));
+static_assert(tr::is_valid(tr::DstMarkValid {.face = 31, .width = tr::DestWidth::Bits16, .address_modifier = hal::AddressModifier::AddrMod7}));
 static_assert(!tr::is_valid(tr::DstMarkValid {.face = 32, .width = tr::DestWidth::Bits16}));
-static_assert(!tr::is_valid(tr::DstMarkValid {.address_mode = 8}));
+static_assert(!tr::is_valid(tr::DstMarkValid {.address_modifier = static_cast<hal::AddressModifier>(8)}));
 
 // The runtime encoders are also usable in constant expressions.
 static_assert(

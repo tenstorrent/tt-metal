@@ -44,9 +44,11 @@ extern "C" __attribute__((noinline, used)) void pool_functions()
 
 extern "C" __attribute__((noinline, used)) void pool_options()
 {
-    fpu::MatrixUnit.pool<fpu::Pool {.function = fpu::PoolFunction::Sum, .address_modifier = 7, .release = fpu::SourceRelease::None}>();
+    fpu::MatrixUnit
+        .pool<fpu::Pool {.function = fpu::PoolFunction::Sum, .address_modifier = hal::AddressModifier::AddrMod7, .release = fpu::SourceRelease::None}>();
     fpu::MatrixUnit.pool<fpu::Pool {.function = fpu::PoolFunction::Maximum, .dest_row_offset = 16, .release = fpu::SourceRelease::Both}>();
-    fpu::MatrixUnit.pool<fpu::Pool {.function = fpu::PoolFunction::Maximum, .address_modifier = 7, .release = fpu::SourceRelease::SrcA}>();
+    fpu::MatrixUnit
+        .pool<fpu::Pool {.function = fpu::PoolFunction::Maximum, .address_modifier = hal::AddressModifier::AddrMod7, .release = fpu::SourceRelease::SrcA}>();
     fpu::MatrixUnit.pool<fpu::Pool {.function = fpu::PoolFunction::Sum, .dest_row_offset = 1023, .release = fpu::SourceRelease::SrcB}>();
 }
 
@@ -62,7 +64,8 @@ extern "C" __attribute__((noinline, used)) void pool_options()
 
 extern "C" __attribute__((noinline, used)) std::uint32_t encode_pool()
 {
-    return fpu::MatrixUnit.operation().pool<fpu::Pool {.function = fpu::PoolFunction::Maximum, .address_modifier = 1, .release = fpu::SourceRelease::None}>();
+    return fpu::MatrixUnit.operation()
+        .pool<fpu::Pool {.function = fpu::PoolFunction::Maximum, .address_modifier = hal::AddressModifier::AddrMod1, .release = fpu::SourceRelease::None}>();
 }
 
 extern "C" __attribute__((noinline, used)) std::uint32_t reference_encode_pool()
@@ -74,8 +77,14 @@ inline __attribute__((always_inline)) std::uint32_t reference_pool_operation(con
 {
     const std::uint32_t clear_dvalid = static_cast<std::uint32_t>(operation.release);
     return operation.function == fpu::PoolFunction::Sum
-               ? TT_OP_GAPOOL(clear_dvalid, 1 /*instr_mod19*/, operation.address_modifier, 0 /*max_pool_index_en*/, operation.dest_row_offset)
-               : TT_OP_GMPOOL(clear_dvalid, 1 /*instr_mod19*/, operation.address_modifier, 0 /*max_pool_index_en*/, operation.dest_row_offset);
+               ? TT_OP_GAPOOL(
+                     clear_dvalid, 1 /*instr_mod19*/, static_cast<std::uint8_t>(operation.address_modifier), 0 /*max_pool_index_en*/, operation.dest_row_offset)
+               : TT_OP_GMPOOL(
+                     clear_dvalid,
+                     1 /*instr_mod19*/,
+                     static_cast<std::uint8_t>(operation.address_modifier),
+                     0 /*max_pool_index_en*/,
+                     operation.dest_row_offset);
 }
 
 extern "C" __attribute__((noinline, used)) std::uint32_t encode_pool_runtime(const fpu::Pool operation)
@@ -118,7 +127,8 @@ extern "C" void reject_invalid_runtime_function()
 
 extern "C" void reject_invalid_runtime_address_modifier()
 {
-    fpu::MatrixUnit.pool(fpu::Pool {.function = fpu::PoolFunction::Sum, .address_modifier = 8, .release = fpu::SourceRelease::None});
+    fpu::MatrixUnit.pool(
+        fpu::Pool {.function = fpu::PoolFunction::Sum, .address_modifier = static_cast<hal::AddressModifier>(8), .release = fpu::SourceRelease::None});
 }
 
 // ASSERT-LABEL: <reject_invalid_runtime_address_modifier>:
@@ -148,9 +158,13 @@ extern "C" void reject_unset_runtime_release()
 
 extern "C" void accept_runtime_pool_boundaries()
 {
-    fpu::MatrixUnit.pool(fpu::Pool {.function = fpu::PoolFunction::Sum, .address_modifier = 7, .dest_row_offset = 1023, .release = fpu::SourceRelease::Both});
-    fpu::MatrixUnit.pool(
-        fpu::Pool {.function = fpu::PoolFunction::Maximum, .address_modifier = 7, .dest_row_offset = 1023, .release = fpu::SourceRelease::Both});
+    fpu::MatrixUnit.pool(fpu::Pool {
+        .function = fpu::PoolFunction::Sum, .address_modifier = hal::AddressModifier::AddrMod7, .dest_row_offset = 1023, .release = fpu::SourceRelease::Both});
+    fpu::MatrixUnit.pool(fpu::Pool {
+        .function         = fpu::PoolFunction::Maximum,
+        .address_modifier = hal::AddressModifier::AddrMod7,
+        .dest_row_offset  = 1023,
+        .release          = fpu::SourceRelease::Both});
 }
 
 // ASSERT-LABEL: <accept_runtime_pool_boundaries>:

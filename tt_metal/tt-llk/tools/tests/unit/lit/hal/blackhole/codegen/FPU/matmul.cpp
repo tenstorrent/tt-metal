@@ -34,8 +34,8 @@ extern "C" __attribute__((noinline, used)) void matmuls()
 {
     fpu::MatrixUnit.matmul<fpu::Matmul {.release = fpu::SourceRelease::None}>();
     fpu::MatrixUnit.matmul<fpu::Matmul {.broadcast = fpu::SrcBRowBroadcast::Row, .release = fpu::SourceRelease::None}>();
-    fpu::MatrixUnit.matmul<fpu::Matmul {.address_modifier = 4, .release = fpu::SourceRelease::None}>();
-    fpu::MatrixUnit.matmul<fpu::Matmul {.address_modifier = 2, .dest_row_offset = 8, .release = fpu::SourceRelease::Both}>();
+    fpu::MatrixUnit.matmul<fpu::Matmul {.address_modifier = hal::AddressModifier::AddrMod4, .release = fpu::SourceRelease::None}>();
+    fpu::MatrixUnit.matmul<fpu::Matmul {.address_modifier = hal::AddressModifier::AddrMod2, .dest_row_offset = 8, .release = fpu::SourceRelease::Both}>();
     fpu::MatrixUnit.matmul<fpu::Matmul {.dest_row_offset = 1023, .release = fpu::SourceRelease::SrcB}>();
 }
 
@@ -68,7 +68,10 @@ extern "C" __attribute__((noinline, used)) std::uint32_t encode_matmul_runtime(c
 extern "C" __attribute__((noinline, used)) std::uint32_t reference_encode_matmul_runtime(const fpu::Matmul operation)
 {
     return TT_OP_MVMUL(
-        static_cast<std::uint32_t>(operation.release), static_cast<std::uint32_t>(operation.broadcast), operation.address_modifier, operation.dest_row_offset);
+        static_cast<std::uint32_t>(operation.release),
+        static_cast<std::uint32_t>(operation.broadcast),
+        static_cast<std::uint8_t>(operation.address_modifier),
+        operation.dest_row_offset);
 }
 
 extern "C" __attribute__((noinline, used)) void matmul_runtime(const fpu::Matmul operation)
@@ -79,7 +82,10 @@ extern "C" __attribute__((noinline, used)) void matmul_runtime(const fpu::Matmul
 extern "C" __attribute__((noinline, used)) void reference_matmul_runtime(const fpu::Matmul operation)
 {
     TT_MVMUL(
-        static_cast<std::uint32_t>(operation.release), static_cast<std::uint32_t>(operation.broadcast), operation.address_modifier, operation.dest_row_offset);
+        static_cast<std::uint32_t>(operation.release),
+        static_cast<std::uint32_t>(operation.broadcast),
+        static_cast<std::uint8_t>(operation.address_modifier),
+        operation.dest_row_offset);
 }
 
 //--- asserts.cpp
@@ -100,7 +106,7 @@ extern "C" void reject_invalid_runtime_broadcast()
 
 extern "C" void reject_invalid_runtime_address_modifier()
 {
-    fpu::MatrixUnit.matmul(fpu::Matmul {.address_modifier = 8, .release = fpu::SourceRelease::None});
+    fpu::MatrixUnit.matmul(fpu::Matmul {.address_modifier = static_cast<hal::AddressModifier>(8), .release = fpu::SourceRelease::None});
 }
 
 // ASSERT-LABEL: <reject_invalid_runtime_address_modifier>:
@@ -141,8 +147,11 @@ extern "C" void reject_unset_runtime_release()
 
 extern "C" void accept_runtime_matmul_boundaries()
 {
-    fpu::MatrixUnit.matmul(
-        fpu::Matmul {.broadcast = fpu::SrcBRowBroadcast::Row, .address_modifier = 7, .dest_row_offset = 1016, .release = fpu::SourceRelease::Both});
+    fpu::MatrixUnit.matmul(fpu::Matmul {
+        .broadcast        = fpu::SrcBRowBroadcast::Row,
+        .address_modifier = hal::AddressModifier::AddrMod7,
+        .dest_row_offset  = 1016,
+        .release          = fpu::SourceRelease::Both});
 }
 
 // ASSERT-LABEL: <accept_runtime_matmul_boundaries>:

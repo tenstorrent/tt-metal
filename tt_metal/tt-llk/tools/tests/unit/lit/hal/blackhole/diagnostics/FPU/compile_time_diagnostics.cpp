@@ -61,7 +61,8 @@ namespace fpu = hal::fpu;
 
 void f()
 {
-    fpu::MatrixUnit.eltwise<fpu::Eltwise {.operation = fpu::EltwiseOperation::Add, .address_modifier = 8, .release = fpu::SourceRelease::None}>();
+    fpu::MatrixUnit.eltwise<fpu::Eltwise {
+        .operation = fpu::EltwiseOperation::Add, .address_modifier = static_cast<hal::AddressModifier>(8), .release = fpu::SourceRelease::None}>();
 }
 
 //--- eltwise-dest-row-offset.cpp
@@ -101,7 +102,7 @@ namespace fpu = hal::fpu;
 
 void f()
 {
-    fpu::MatrixUnit.matmul<fpu::Matmul {.address_modifier = 8, .release = fpu::SourceRelease::None}>();
+    fpu::MatrixUnit.matmul<fpu::Matmul {.address_modifier = static_cast<hal::AddressModifier>(8), .release = fpu::SourceRelease::None}>();
 }
 
 //--- matmul-row-broadcast-offset.cpp
