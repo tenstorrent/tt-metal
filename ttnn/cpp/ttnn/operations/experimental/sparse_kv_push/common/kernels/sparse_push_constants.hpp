@@ -37,7 +37,9 @@ constexpr uint32_t kWordActiveBlocks = 3;  // blocks the plan wrote; later bitma
 constexpr uint32_t kWordSplitBlock = 4;    // the block holding the chunk start; the prefix is the blocks before it
 constexpr uint32_t kWordPagesPerPacket = 5;
 constexpr uint32_t kWordBanks = 6;
-constexpr uint32_t kWordHasSplit = 7;  // built with a chunk start; without one, every row is in the prefix
+constexpr uint32_t kWordHasSplit = 7;     // built with a chunk start; without one, every row is in the prefix
+constexpr uint32_t kWordHasSummary = 10;  // owner-major slot: kSummaryMagic when words kSummaryOff.. hold its summary
+constexpr uint32_t kSummaryMagic = 0x53554D31u;  // "SUM1": not a stray value from an older table
 
 // Word offsets of the sections.
 constexpr uint32_t kOwnerOff = 32;
@@ -45,6 +47,11 @@ constexpr uint32_t kOwnerPrefixOff = kOwnerOff + kMaxDevices;
 constexpr uint32_t kBitmapOff = 128;
 constexpr uint32_t kHeaderWords = kOwnerPrefixOff + kMaxDevices;  // what the push reads before the bitmap
 static_assert(kHeaderWords <= kBitmapOff);
+// Owner-major slot summary (sparse_kv_dispatch): bit u of the slot's bitmap word u is set when that word is nonzero,
+// for slots of at most kSummaryWords * 32 words (else kWordHasSummary is 0). Past the header the push reads.
+constexpr uint32_t kSummaryOff = 96;
+constexpr uint32_t kSummaryWords = 32;
+static_assert(kHeaderWords <= kSummaryOff && kSummaryOff + kSummaryWords <= kBitmapOff);
 }  // namespace plan_table
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -119,10 +126,15 @@ constexpr uint32_t kTableCbBytes = plan_table::kBitmapOff * sizeof(uint32_t) + k
 // ---------------------------------------------------------------------------------------------------------------------
 namespace sparse_push_plan {
 
-// The RISC-Vs of a core that share the plan's L1 loops: BRISC (0) and NCRISC (1), which also do the NoC work, and the
-// three TRISCs (2, 3, 4), which only run L1 loops.
-constexpr uint32_t kWorkers = 5;
-constexpr uint32_t kFirstTrisc = 2;
+// The plan's workers on a core: BRISC and NCRISC, plus the three TRISCs with PLAN_WORKERS=5 (the L1 loops of the
+// dispatch-only plan; NoC work stays on BRISC and NCRISC).
+#ifdef PLAN_WORKERS
+constexpr uint32_t kWorkers = PLAN_WORKERS;
+#else
+constexpr uint32_t kWorkers = 2;
+#endif
+constexpr uint32_t kMaxWorkers = 5;
+static_assert(kWorkers == 2 || kWorkers == kMaxWorkers);
 
 // Where the plan gets the chunk start (the prefix ends at the block holding it) from.
 enum SplitSource : uint32_t {
@@ -175,8 +187,16 @@ constexpr uint32_t kMiscBucketed = 128;    // [from * kWorkers + to]: rows worke
 constexpr uint32_t kMiscCopies = 160;      // [my_chunk]: how many cores pushed a copy of this core's chunk
 static_assert(kMiscBase - kMiscTotals >= sparse_push::plan_table::kMaxDevices);
 static_assert(kMiscBucketed - kMiscBase >= sparse_push::plan_table::kMaxDevices);
-static_assert(kMiscCopies - kMiscBucketed >= kWorkers * kWorkers);
-constexpr uint32_t misc_words(uint32_t max_chunks) { return kMiscCopies + pad_words(max_chunks); }
+static_assert(kMiscCopies - kMiscBucketed >= kMaxWorkers * kMaxWorkers);
+// With PLAN_WORKERS=5 the workers sync through these words instead of semaphores (the TRISCs have no semaphore
+// API): [0] the step BRISC started, [1] the bitmap is zero, [2 + worker] the worker's progress.
+constexpr uint32_t kMiscSync = kMiscCopies + kMaxChunksPerCore;
+constexpr uint32_t kMiscSyncWords = 2 + kMaxWorkers;
+constexpr uint32_t misc_words(uint32_t max_chunks, uint32_t workers) {
+    return workers <= 2 || kMiscCopies + pad_words(max_chunks) > kMiscSync + pad_words(kMiscSyncWords)
+               ? kMiscCopies + pad_words(max_chunks)
+               : kMiscSync + pad_words(kMiscSyncWords);
+}
 
 // Semaphores.
 constexpr uint32_t kSemArrive = 0;                    // core 0: arrivals at the cross-core exchange
