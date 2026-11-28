@@ -402,13 +402,13 @@ BLOCK_US = {
     "kimi_k3-8x4-5120": (408.3, 184.4, 1495.9, 140.0),  # (moe_tail: 137.9 us uncapped, 151.2 us on an 8 kW CI Galaxy)
     "kimi_k3-8x4-5120-weka-L1": (427.1, 203.2, 1542.2, 163.3),
     # (K3 / K3.1 carve rows: the CI-gated ones (K3.1 2.5k, K3 packed 5k / 10k) from a CI run; the rest local b07u08 runs
-    # of main, mean of 2; with the logits ahead of the x gather: K3 packed 5k / 10k moe_head local b07u08, mean of 3,
-    # K3 unpacked 5k / 10k local b07u08, mean of 2)
-    "kimi_k3-xy4-sp1-10240": (1565.1, 357.6, 3163.6, 394.3),
-    "kimi_k3-xy4-sp1-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (1561.7, 377.0, 3120.3, 403.7),
+    # of main, mean of 2; with the logits ahead of the x gather: K3 unpacked 5k / 10k local b07u08, mean of 2; K3
+    # 5k / 10k moe_head with the port's polls once a packet group: local b07u08, mean of 2)
+    "kimi_k3-xy4-sp1-10240": (1492.2, 357.6, 3163.6, 394.3),
+    "kimi_k3-xy4-sp1-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (1511.2, 377.0, 3120.3, 403.7),
     "kimi_k3-xy4-sp1-2560": (396.5, 118.0, 2755.0, 127.0),
-    "kimi_k3-xy4-sp1-5120": (779.2, 199.4, 2810.7, 216.4),
-    "kimi_k3-xy4-sp1-5120-packed-2560@0-2560@2560": (778.1, 203.0, 2736.8, 220.1),
+    "kimi_k3-xy4-sp1-5120": (743.2, 199.4, 2810.7, 216.4),
+    "kimi_k3-xy4-sp1-5120-packed-2560@0-2560@2560": (743.7, 203.0, 2736.8, 220.1),
     "kimi_k3_1-xy4-sp1-2560": (394.5, 113.4, 2670.1, 126.4),
     "minimax_m3-2x4-2048-c2048": (564.8, 195.7, 1345.9, 85.6),
     "minimax_m3-2x4-4096-4xc1024": (1107.0, 345.0, 1440.9, 153.0),
