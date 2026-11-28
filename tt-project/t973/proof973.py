@@ -46,6 +46,7 @@ for model, (cells, off) in CELLS.items():
         "jobs": sorted({r["job"] for r in mine}),
         "load": [{k: r.get(k) for k in ("job", "load_s", "weights", "trace_denoise", "trace_audio")} for r in mine if r["kind"] == "load"],
         "base": [brief(r) for r in mine if r["kind"] == "base"],
+        "audio": [{k: r.get(k) for k in ("job", "warm_s", "warm_programs_added", "capture_s", "capture_calls", "programs_added")} for r in mine if r["kind"] == "audio"],
         "loop": [brief(r) for r in loops],
         "served": [brief(r) for tag in cells + off for r in served[tag]],
         "loop_by_job": per_job,

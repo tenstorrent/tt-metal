@@ -7,7 +7,10 @@ into the job's tree snapshot for one broker job, removed after; never committed 
 One process, one model load with warmup=False, yuv420, 1344x768, the bucketed path on the five-rung ladder of jobs
 040 and 078, no MINIMAX_H3_LOWRES_* set but in step 1. Every pipeline call is one line of results.jsonl:
   1. `base`: the full-resolution request of each default cell (MINIMAX_H3_LOWRES_STEPS=0), as a server's own warm
-     requests run it: what start-up pays without this change.
+     requests run it: what start-up pays without this change. Its audio is decoded untraced, then `audio`: the audio
+     decode of every served length warmed and captured, in the order `warmup()` has before its low-res requests
+     (jobs 086 and 089 captured inside the first request instead, and their first 10 s request raised 'audio CCL is
+     not prepared': a length nothing warmed cannot be warmed once another length's trace is live).
   2. `loop`: `for r in pipeline.lowres_default_requests(): pipeline(prompt, seed=0, **r)`, twice on a traced denoise,
      as `warmup()` ends with: the warm-up seconds this change adds, and the programs and captures a first served
      request paid before it.
@@ -153,13 +156,15 @@ def test_t973(mesh_device):
             os.fsync(f.fileno())
         logger.info(f"t973 {json.dumps({k: v for k, v in rec.items() if k != 'log'})}")
 
-    def run(kind, tag, request, need, seed, **more):
-        """One pipeline call as one line; False once the job's time no longer holds it."""
-        if stopped:
-            return None
-        if time.time() + need > DEADLINE:
+    def fits(tag, need):
+        if not stopped and time.time() + need > DEADLINE:
             stopped.append(f"out of time before {tag}: {DEADLINE - time.time():.0f} s left, needs about {need} s")
             logger.warning(f"t973 {stopped[0]}")
+        return not stopped
+
+    def run(kind, tag, request, need, seed, **more):
+        """One pipeline call as one line; None once the job's time no longer holds it."""
+        if not fits(tag, need):
             return None
         state = fasth3_ab.host_state()
         rec, error = _gen(pipeline, mesh_device, request, seed)
@@ -196,13 +201,37 @@ def test_t973(mesh_device):
         for frames, (tag, points) in sorted(frames_of.items())
     ], requests
 
-    # 1. a server's own full-resolution warm requests of the same shapes
+    # 1. a server's own full-resolution warm requests of the same shapes, their audio decoded untraced; then the
+    # audio decode of every served length, eager and only then captured: warmup()'s order and its flags
     os.environ[LOWRES_STEPS_ENV] = "0"
     assert pipeline.lowres_default_requests() == []
-    for i, request in enumerate(requests):
-        for n in range(runs):
-            run("base", f"base:{frames_of[request['num_frames']][0]}:{n}", request, NEED[request["num_frames"]] + (2 if i + n == 0 else 1) * COLD, 0)
-    del os.environ[LOWRES_STEPS_ENV]
+    trace_audio, lines = pipeline.trace_audio, []
+    audio = {"kind": "audio", "tag": "audio", "trace_audio": trace_audio, **fasth3_ab.host_state()}
+    pipeline._warming_audio_trace, pipeline.trace_audio = trace_audio, False
+    sink = None
+    try:
+        for i, request in enumerate(requests):
+            for n in range(runs):
+                run("base", f"base:{frames_of[request['num_frames']][0]}:{n}", request, NEED[request["num_frames"]] + (2 if i + n == 0 else 1) * COLD, 0)
+        del os.environ[LOWRES_STEPS_ENV]
+        sink = _kept(lines)
+        before, t = (mesh_device.num_program_cache_entries(), CAPTURES[0]), time.perf_counter()
+        if trace_audio and fits("audio warm", COLD):
+            pipeline._warm_audio_decode()
+            audio.update(warm_s=round(time.perf_counter() - t, 3), warm_programs_added=mesh_device.num_program_cache_entries() - before[0])
+    finally:
+        pipeline.trace_audio, pipeline._warming_audio_trace = trace_audio, False
+        if sink is not None and "warm_s" not in audio:
+            logger.remove(sink)
+    if "warm_s" in audio:
+        try:
+            t = time.perf_counter()
+            pipeline._capture_audio(trace_audio)
+        finally:
+            logger.remove(sink)
+        audio.update(capture_s=round(time.perf_counter() - t, 3), capture_calls=CAPTURES[0] - before[1],
+                     programs_added=mesh_device.num_program_cache_entries() - before[0], log=lines[:20])
+    write(audio)
 
     # 2. the loop warmup() ends with
     for request in requests:
