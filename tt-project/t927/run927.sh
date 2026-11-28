@@ -41,6 +41,7 @@ X=$C/dit_cache/all/minimax-h3; Y=$TT_DIT_CACHE_DIR/minimax-h3
 for c in text_encoder transformer_resident_adaln vae_decoder_t7_h16_w16_pxdenorm \
   vae_encoder_t1_h256_w256_taps1_pxnorm_bfloat16_cin40278e44 audio_decoder_split-full_pack5x2-6x4_pp_act-fused_wp3 vision_tower; do
   mkdir -p $Y/$c
+  for v in $Y/$c/*; do [ ! -L "$v" ] || [ -e "$v" ] || rm -f "$v"; done  # a link whose target was cleaned up
   for v in $X/$c/*; do [ -d "$v" ] || continue; n=$(basename "$v"); [ -e $Y/$c/$n ] || ln -s "$(readlink -f "$v")" $Y/$c/$n; done
 done
 [ -r $Y/transformer_resident_adaln/TP4_0_SP8_1_mesh4x8_bf16/audio_proj_in.bias.tensorbin ] || { echo "[t927] the base transformer's converted weights are not readable under $Y"; exit 3; }
