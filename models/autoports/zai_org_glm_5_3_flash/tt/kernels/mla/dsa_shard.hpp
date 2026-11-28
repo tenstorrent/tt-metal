@@ -380,7 +380,7 @@ inline uint32_t agk_count(uint32_t p, uint32_t q, uint32_t C) {
 #endif
 // rev 84, AG1 OWNERPACK (MLA_DSA_SHARD_AG1_OWNERPACK, tt/shard_plan.py GLM53_DSA_SHARD_AG1_OWNERPACK; the 8x4 with AGK
 // + AGB on the t-row builds of tt/shard_plan.py ag1_ownerpack_engaged: t 8 / 16 at 8 token lanes; unset: every build
-// unchanged; default 0, opt-in). Without it, under AGK, the AG1 lane's NCRISC stages each token's 6-page AG32 chunk
+// unchanged; default 0). Without it, under AGK, the AG1 lane's NCRISC stages each token's 6-page AG32 chunk
 // and packs its <= 512 record keys in place (fs_read.cpp FS_KEYPACK), token after token behind one gate. The keys
 // are already in the owners' L1 (the kept pairs of phase A), so with the define each group-0 owner core (lane-local c
 // of C) writes the key page itself, in phase A beside its records (att_dsa_shard_dm1.cpp): its n kept keys -> words
@@ -393,7 +393,8 @@ inline uint32_t agk_count(uint32_t p, uint32_t q, uint32_t C) {
 // unchanged (tt/shard_plan.py ag_producers) and every key word is written before the gate can open. The lane then
 // stages the q page + that key page and packs nothing (fs_read.cpp FS_KP_OWNER); fs_send.cpp ships / writes the same
 // pages to the same addresses (its local copy rewrites the key page with the bytes just read). tt/shard_plan.py
-// ag1_ownerpack_page / ag1_ownerpack_emulate mirror the writes and the gate (tests/test_shard_plan_8x4.py)
+// ag1_ownerpack_page / ag1_ownerpack_emulate mirror the writes and the gate (tests/test_shard_plan_8x4.py). Its
+// default: tt/galaxy_defaults.py
 #if defined(MLA_DSA_SHARD_AG1_OWNERPACK)
 #if !defined(MLA_DSA_SHARD_AGK)
 #error "MLA_DSA_SHARD_AG1_OWNERPACK: on MLA_DSA_SHARD_AGK (the owners write y_ag's key pages)"

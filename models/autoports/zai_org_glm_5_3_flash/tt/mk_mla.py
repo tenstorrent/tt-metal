@@ -111,18 +111,19 @@ MLA_REV_RS1_PIPE = 82
 # marks the engaged builds in the JIT signature). Only the engaged builds carry 83: every other build keeps its rev and
 # streams
 MLA_REV_AG2_SPLIT = 83
-# 84 (GLM53_DSA_SHARD_AG1_OWNERPACK=1, opt-in, on AGK + AGB; the t-row builds of tt/shard_plan.py ag1_ownerpack_engaged:
-# t 8 / 16 at 8 lanes): the owners write AG1's key pages -- each group-0 owner core its kept keys at its record offset
-# of the token's key page in this chip's y_ag block, the lane's last chunk core the zero tail, before its increment of
-# AG1's gate (att_dsa_shard_dm1.cpp MLA_DSA_SHARD_AG1_OWNERPACK); AG1's lane stages the q page + that key page instead
-# of the 6-page chunk and its key pack (fs_read.cpp FS_KP_OWNER). The same key page bytes, sends and gate count. Only
-# the engaged builds carry 84 (with or without the AG2 split): every other build keeps its rev, defines and streams
+# 84 (GLM53_DSA_SHARD_AG1_OWNERPACK=1, default 0, on in tt/galaxy_defaults.py; on AGK + AGB; the t-row builds of
+# tt/shard_plan.py ag1_ownerpack_engaged: t 8 / 16 at 8 lanes): the owners write AG1's key pages -- each group-0 owner
+# core its kept keys at its record offset of the token's key page in this chip's y_ag block, the lane's last chunk core
+# the zero tail, before its increment of AG1's gate (att_dsa_shard_dm1.cpp MLA_DSA_SHARD_AG1_OWNERPACK); AG1's lane
+# stages the q page + that key page instead of the 6-page chunk and its key pack (fs_read.cpp FS_KP_OWNER). The same
+# key page bytes, sends and gate count. Only the engaged builds carry 84 (they engage the AG2 split too: the owner pack
+# rides on it per layer): every other build keeps its rev, defines and streams
 MLA_REV_AG1_OWNERPACK = 84
 
 
 def mla_rev(shard=None) -> int:
     """the MLA_REV define of a build: MLA_REV_AG1_OWNERPACK for a GLM53_DSA_SHARD_AG1_OWNERPACK shard build (the engaged
-    t, AG2 split or not), MLA_REV_AG2_SPLIT for a GLM53_DSA_SHARD_AG2_SPLIT one (the engaged t),
+    t, the AG2 split engaged too), MLA_REV_AG2_SPLIT for a GLM53_DSA_SHARD_AG2_SPLIT one (the engaged t),
     MLA_REV_RS1_PIPE for a GLM53_DSA_SHARD_RS1_PIPE one (the engaged t), MLA_REV_MSPLIT for a GLM53_DSA_SHARD_MSPLIT
     one, MLA_REV_MFAST for a GLM53_DSA_SHARD_MFAST one, MLA_REV_RS1_SPLIT for a GLM53_DSA_SHARD_RS1_SPLIT one, else
     MLA_REV"""

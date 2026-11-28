@@ -401,10 +401,10 @@ void kernel_main() {
                // block, kend = off + n (the lane's last chunk core: CAND_MAX, zeros past its keys) -- one write from
                // the record staging (congruent mod 64), flushed before the records reuse it, landed before the +1
                // below. Shared 16-B units: off is a word offset, so neighbouring cores' runs meet inside one 16-byte
-               // unit of the key page and two cores write different 4-byte words of it concurrently (byte-masked NoC
-               // writes). tt-metal specifies 16-B alignment for DRAM writes (reads: 64 B on BH), not how the DRAM
-               // controller handles concurrent byte-masked writes to one unit; its read-modify-write granularity is
-               // unconfirmed (at least 16 B), so a 16-B-aligned off alone may not make it safe: the knob stays opt-in.
+               // unit of the key page, and two owner cores write different words of that unit concurrently
+               // (byte-masked NoC writes). The DRAM controller keeps both cores' words: a stress test on one BH chip
+               // (56 core pairs, all 8 banks, NoC1 / NoC1 and NoC0 / NoC1, ~25 M shared 16-B units, no fabric
+               // writers) lost no word.
                 const uint32_t kend = c + 1 == C ? mlashard::CAND_MAX : off + n;
                 ASSERT(off + n <= mlashard::CAND_MAX);
                 ASSERT(c + 1 != C || off + n == (mladsa::sparse(p) ? mlashard::agk_count(p, rank, nchips) : 0));

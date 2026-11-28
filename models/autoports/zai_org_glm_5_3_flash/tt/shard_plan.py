@@ -2107,7 +2107,7 @@ AG1P_SHAPES = ((8, 8), (16, 8))
 
 
 def shard_ag1_ownerpack(pair: int, agk: bool = True, agb: bool = True) -> bool:
-    """rev 84 GLM53_DSA_SHARD_AG1_OWNERPACK (default 0, opt-in; the 8x4): the owners write AG1's key pages. Under AGK the
+    """rev 84 GLM53_DSA_SHARD_AG1_OWNERPACK (default 0; the 8x4): the owners write AG1's key pages. Under AGK the
     AG1 lane's NCRISC stages every token's 6-page AG32 chunk of x_ag (q page, header, <= 512 16-B records) and packs its
     record keys in place (fs_read.cpp FS_KEYPACK), token after token behind one gate. With the knob each group-0 owner
     core writes its kept keys into words [off, off + n) of the token's key page in THIS chip's
@@ -2117,8 +2117,9 @@ def shard_ag1_ownerpack(pair: int, agk: bool = True, agb: bool = True) -> bool:
     AG1's gate; the lane stages the q page + that key page and packs nothing (fs_read.cpp FS_KP_OWNER). The same key
     page bytes (ag1_ownerpack_page == keypack_chunk's), the same sends to the same y_ag pages, the same gate count
     (ag1_ownerpack_gates): bit-exact. Which builds take it: ag1_ownerpack_engaged. Needs AGK + AGB (the key pages of
-    AGK's y_ag; the lane's AGB block chunk); composes with GLM53_DSA_SHARD_AG2_SPLIT (AG2 reads y_ag after AG1's waiter
-    either way); the pair / the 2x4 never take it"""
+    AGK's y_ag; the lane's AGB block chunk); rides on GLM53_DSA_SHARD_AG2_SPLIT per layer (ag1_ownerpack_engaged: only
+    the builds where the layer engages the split; AG2 reads y_ag after AG1's waiter either way); the pair / the 2x4
+    never take it. On in tt/galaxy_defaults.py (with the AG2 split)"""
     on = pair > 2 and _flag("GLM53_DSA_SHARD_AG1_OWNERPACK")
     if not on:
         return False
@@ -2130,12 +2131,27 @@ def shard_ag1_ownerpack(pair: int, agk: bool = True, agb: bool = True) -> bool:
     return True
 
 
-def ag1_ownerpack_engaged(t: int, lanes: int, on: bool) -> bool:
-    """whether a t-row build (`lanes` token lanes: mk_mla att_lanes) takes the owners' key pages: the knob on and
-    (t, lanes) in AG1P_SHAPES -- the t 16 launches (the 8 x 1 / 4 x 3 verify, plain > 8 live) and the 8-row builds
-    (GLM53_SPEC_W8_VERIFY's halves, the MTP drafter), host-verified here (ag1_ownerpack_page / _emulate); every other
-    build keeps the knob-off kernels, streams, arguments and MLA_REV: t 1 / 4, t 32, t 8 / 16 on other lane counts"""
-    return bool(on) and (int(t), int(lanes)) in AG1P_SHAPES
+def ag1_ownerpack_engaged(t: int, lanes: int, on: bool, ag2s: bool) -> bool:
+    """whether a t-row build (`lanes` token lanes: mk_mla att_lanes) of a layer takes the owners' key pages: the knob
+    on, (t, lanes) in AG1P_SHAPES -- the t 16 launches (the 8 x 1 / 4 x 3 verify, plain > 8 live) and the 8-row builds
+    (GLM53_SPEC_W8_VERIFY's halves, the MTP drafter), host-verified here (ag1_ownerpack_page / _emulate) -- and the
+    layer's AG2 split engaged on that build (ag2s: ag2_split_engaged with the layer's ag2a reservation; the owner pack
+    rides on the split, the combination device-validated). Every other build keeps the knob-off kernels, streams,
+    arguments and MLA_REV: t 1 / 4, t 32, t 8 / 16 on other lane counts, and a layer without the split on that build
+    (the AG2 knob off; no ag2a lane core: capped free cores, a sharer whose layer reserved none; ag1_ownerpack_skip)"""
+    return bool(on) and bool(ag2s) and (int(t), int(lanes)) in AG1P_SHAPES
+
+
+def ag1_ownerpack_skip(t: int, lanes: int, on: bool, ag2s: bool, ag2_why: str = "") -> str:
+    """why a build of an owner-pack layer (the knob on) at a (t, lanes) of AG1P_SHAPES is the knob-off one ("" when it
+    takes the owner pack, or the knob is off, or (t, lanes) is not in AG1P_SHAPES: the knob-off build by shape, as the
+    AG2 split's): the layer's AG2 split not engaged there -- ag2_why = ag2_split_reachable's reason for reserving no
+    ag2a lane core, "" for the AG2 knob off. tt/tp_dsa_shard.py logs it once per reason"""
+    if not on or ag2s or (int(t), int(lanes)) not in AG1P_SHAPES:
+        return ""
+    return "the layer does not engage the AG2 split (" + (
+        f"no ag2a lane core: {ag2_why})" if ag2_why else "GLM53_DSA_SHARD_AG2_SPLIT off)"
+    )
 
 
 def ag1_ownerpack_writes(counts: list, offsets: list, *, mutate: str | None = None) -> list:

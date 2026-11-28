@@ -1892,8 +1892,9 @@ def test_galaxy_defaults_shard_tail(monkeypatch):
     RS1_TSPLIT = 0 (or RSB / RSNP = 0, through TSPLIT) the RS1_PIPE default, an explicit KDA_VERIFY_PIPE / FLAT = 0,
     GLM53_KDA_RSPLIT > 1 or GLM53_KDA_PREFETCH=1 (or any of them in a KDA kind's GLM53_STACK_KNOB_SET entry) the
     KDA_VERIFY_RSPLIT default, PIPE = 0 the FLAT one, an explicit AGK / AGB = 0, GLM53_FS_ROW_BARRIER != 1 or
-    GLM53_DSA_DENSE_WINDOW=1 (also as a GLM53_STACK_KNOB_SET entry of any kind) the AG2_SPLIT default, which the AG1
-    owner pack is not); the speculative verify's step cuts and its kda_rec value split
+    GLM53_DSA_DENSE_WINDOW=1 (also as a GLM53_STACK_KNOB_SET entry of any kind) the AG2_SPLIT default, an explicit
+    AGK / AGB = 0 or an AG2_SPLIT that is not 1 (the same ways) the AG1_OWNERPACK default); the speculative verify's
+    step cuts and its kda_rec value split
     (GLM53_REC_SPLIT_VERIFY: no default is a GLM53_SPEC_* name, so apply_spec's speculative defaults still follow
     apply); the 1 M prefill window ladder; other meshes get nothing"""
     import os
@@ -1937,7 +1938,6 @@ def test_galaxy_defaults_shard_tail(monkeypatch):
     keys += [v for v in KNOB_ENV.values() if v not in keys] + ["GLM53_DSA_SHARD_AGB", "GLM53_MLA_ATT_OBF16"]
     keys += ["GLM53_KDA_RSPLIT", "GLM53_KDA_PREFETCH", "GLM53_STACK_KNOB_SET"]  # (drop the KDA_VERIFY_RSPLIT default)
     keys += ["GLM53_FS_ROW_BARRIER", "GLM53_DSA_DENSE_WINDOW"]  # (drop the AG2_SPLIT default)
-    keys += ["GLM53_DSA_SHARD_AG1_OWNERPACK"]  # (opt-in, not a default)
     _protect_env(monkeypatch, keys)
     assert GD.apply((2, 4), 4096) == {} and not SP.shard_agk(8)
     got = GD.apply((8, 4), 4096, 4096)
@@ -2125,16 +2125,19 @@ def test_galaxy_defaults_shard_tail(monkeypatch):
     # GLM53_DSA_DENSE_WINDOW=1. A value that refuses the build drops the default -- the environment's, or a
     # GLM53_STACK_KNOB_SET entry of any kind (no shard knob is per-kind: the value stays for the builds after it; "K=-"
     # reads the readers' default) -- so the shard build, reading the environment as stack_model.set_knobs leaves it,
-    # takes the knob exactly where it stays and never refuses; 1s keep it. rev 84 GLM53_DSA_SHARD_AG1_OWNERPACK stays
-    # opt-in: apply never sets it, and an explicit 1 reaches the build on the defaults
+    # takes the knob exactly where it stays and never refuses; 1s keep it. rev 84 GLM53_DSA_SHARD_AG1_OWNERPACK: a
+    # default on the 8x4 too (the same engaged builds). It needs AGK + AGB and is validated with the AG2 split on, so
+    # the AG2 split's prerequisites drop both defaults, and an AG2_SPLIT that is not 1 -- the environment's, or a
+    # GLM53_STACK_KNOB_SET entry of any kind ("K=-": the reader's 0) -- drops the owner pack's; an explicit value wins
     ag2k, ag1k = "GLM53_DSA_SHARD_AG2_SPLIT", "GLM53_DSA_SHARD_AG1_OWNERPACK"
-    assert GD.KNOBS[ag2k] == got[ag2k] == "1" and ag1k not in GD.KNOBS and ag1k not in got
-    assert SP.shard_ag2_split(8, SP.shard_agk(8), SP.shard_agb(8)) and not SP.shard_ag1_ownerpack(8)
+    assert GD.KNOBS[ag2k] == got[ag2k] == GD.KNOBS[ag1k] == got[ag1k] == "1"
+    assert SP.shard_ag2_split(8, SP.shard_agk(8), SP.shard_agb(8))
+    assert SP.shard_ag1_ownerpack(8, SP.shard_agk(8), SP.shard_agb(8))
     assert not SP.shard_ag2_split(2, False, False)
     eng = [(t, ln) for t in (1, 4, 8, 16, 32) for ln in (1, 2, 4, 8, 16) if SP.ag2_split_engaged(t, ln, True)]
     assert eng == [(8, 8), (16, 8)], eng
     shard = ("GLM53_DSA_SHARD_AGK", "GLM53_DSA_SHARD_AGB", "GLM53_FS_ROW_BARRIER", "GLM53_DSA_DENSE_WINDOW")
-    for k, v, ag2 in (
+    pre = (  # the AG2 split's prerequisites: each keeps or drops both defaults
         ("GLM53_DSA_SHARD_AGK", "0", False),
         ("GLM53_DSA_SHARD_AGB", "0", False),
         ("GLM53_FS_ROW_BARRIER", "0", False),
@@ -2148,29 +2151,45 @@ def test_galaxy_defaults_shard_tail(monkeypatch):
         ("GLM53_STACK_KNOB_SET", "a:GLM53_DSA_DENSE_WINDOW=1", False),
         ("GLM53_STACK_KNOB_SET", "a:GLM53_FS_ROW_BARRIER=-,a:GLM53_DSA_DENSE_WINDOW=-", True),
         ("GLM53_STACK_KNOB_SET", "d:GLM53_DSA_SHARD_AGB=1;s:GLM53_FS_ROW_BARRIER=1", True),
-    ):
+    )
+    # (k, v, the AG2_SPLIT default set, the build's AG2 split, the owner pack's default set = the build's owner pack)
+    for k, v, ag2, ag2b, ag1 in [(k, v, ag2, ag2, ag2) for k, v, ag2 in pre] + [
+        ("GLM53_DSA_SHARD_AG2_SPLIT", "0", False, False, False),
+        ("GLM53_DSA_SHARD_AG2_SPLIT", "1", False, True, True),
+        ("GLM53_STACK_KNOB_SET", "a:GLM53_DSA_SHARD_AG2_SPLIT=0", True, False, False),
+        ("GLM53_STACK_KNOB_SET", "d:GLM53_DSA_SHARD_AG2_SPLIT=0", True, False, False),
+        ("GLM53_STACK_KNOB_SET", "d:GLM53_MK_OPT=O3;s:GLM53_DSA_SHARD_AG2_SPLIT=-", True, False, False),
+        ("GLM53_STACK_KNOB_SET", "s:GLM53_DSA_SHARD_AG2_SPLIT=1", True, True, True),
+    ]:
         for d in shard + (ag2k, ag1k, "GLM53_MK_OPT"):  # (a fresh process: AGK / AGB set by this apply unless explicit)
             monkeypatch.delenv(d, raising=False)
         monkeypatch.setenv(k, v)
         got_s = GD.apply((8, 4), 4096, 4096)
-        assert (ag2k in got_s, ag1k in got_s) == (ag2, False), (k, v, got_s)
+        assert (ag2k in got_s, ag1k in got_s) == (ag2, ag1), (k, v, got_s)
         for _, kk, vv in GD.knob_set_items():  # the shard build's environment (set_knobs: every kind's entries)
             if vv == "-":
                 monkeypatch.delenv(kk, raising=False)
             else:
                 monkeypatch.setenv(kk, vv)
         agk, agb = SP.shard_agk(8), os.environ.get("GLM53_DSA_SHARD_AGB", "0").strip() == "1"
-        assert SP.shard_ag2_split(8, agk, agb) == ag2 and not SP.shard_ag1_ownerpack(8, agk, agb), (k, v)
+        assert (SP.shard_ag2_split(8, agk, agb), SP.shard_ag1_ownerpack(8, agk, agb)) == (ag2b, ag1), (k, v)
         monkeypatch.delenv(k)
-    for d in shard + (ag2k, "GLM53_MK_OPT"):  # the explicit opt-in: it stays and the build takes it on the defaults
+    for x in ("0", "1"):  # an explicit owner-pack value wins: apply leaves it, the build reads it (the AG2 split on)
+        for d in shard + (ag2k, ag1k, "GLM53_MK_OPT"):
+            monkeypatch.delenv(d, raising=False)
+        monkeypatch.setenv(ag1k, x)
+        got_s = GD.apply((8, 4), 4096, 4096)
+        assert ag1k not in got_s and os.environ[ag1k] == x and got_s[ag2k] == "1", (x, got_s)
+        assert SP.shard_ag1_ownerpack(8, SP.shard_agk(8), SP.shard_agb(8)) == (x == "1") and SP.shard_ag2_split(8), x
+    for d in shard + (ag2k, ag1k, "GLM53_MK_OPT"):  # an explicit AG2 split does not keep it without AGB
         monkeypatch.delenv(d, raising=False)
-    monkeypatch.setenv(ag1k, "1")
+    monkeypatch.setenv(ag2k, "1")
+    monkeypatch.setenv("GLM53_DSA_SHARD_AGB", "0")
     got_s = GD.apply((8, 4), 4096, 4096)
-    assert ag1k not in got_s and os.environ[ag1k] == "1" and got_s[ag2k] == "1", got_s
-    assert SP.shard_ag1_ownerpack(8, SP.shard_agk(8), SP.shard_agb(8)) and SP.shard_ag2_split(8)
+    assert ag1k not in got_s and not SP.shard_ag1_ownerpack(8, SP.shard_agk(8), SP.shard_agb(8)), got_s
     for d in shard[2:] + (ag1k,):
         monkeypatch.delenv(d, raising=False)
-    for d in shard[:2] + (ag2k,):
+    for d in shard[:2] + (ag2k, ag1k):
         monkeypatch.setenv(d, "1")
     _protect_env(monkeypatch, [k for k in os.environ if k.startswith("GLM53_SPEC_")] + list(GD.SPEC_KNOBS_B16))
     spec_set, spec_mode, spec_why = GD.apply_spec((8, 4), 16, 4)  # (after apply, as test_mk_e2e runs them)
@@ -2570,6 +2589,7 @@ def test_rs1_split_build_refusals(monkeypatch):
     # tp_dsa_shard.py's reservation over n_spare free cores after the stream lanes (and rs1a): wherever the knob-off
     # build builds, the knob-on one builds too (no ValueError) with its lanes, and takes no ag2a core (= the knob-off
     # build) unless the split engages at 8 lanes (9+ spare cores)
+    capped = []  # (the 8-lane t 8 / 16 builds without ag2a: rev 84's owner pack takes the knob-off build there)
     for n_spare in range(14):
         for rs1s in (False, True):
             try:
@@ -2580,6 +2600,12 @@ def test_rs1_split_build_refusals(monkeypatch):
                 ag2s = SP.ag2_split_reachable(ts, n_spare - 1, 4, 32, at({}), env=env)[0]
                 on = lc(n_spare - ag2s, 4, 32, rs1s, ag2s, env)
                 assert on == off and ag2s == (n_spare >= 9 and bool({8, 16} & set(ts))), (n_spare, rs1s, ts, on, off)
+                for t in {8, 16} & set(ts):  # rev 84 rides on it per layer: the owner pack engages where AG2 does
+                    e2 = SP.ag2_split_engaged(t, on, ag2s)
+                    assert SP.ag1_ownerpack_engaged(t, on, True, e2) == e2 == (ag2s and on == 8), (n_spare, ts, t)
+                    if (t, on) in SP.AG1P_SHAPES and not e2:  # capped: 8 lanes, no ag2a core -> the knob-off build
+                        capped.append((n_spare, rs1s, t))
+    assert {n for n, _, _ in capped} == {8}, capped  # (7 free cores once ag2a is taken: 4 lanes vs 8 without it)
     # a sharee (GLM53_DSA_SHARD_SHARE_SYNC: the same lane cores): ag2a exactly where the layer it shares with reserved
     # its own -- engaged at its own row counts or not (t 1 / 4: the B 8 spec build's MTP layer) -- unless ag2a caps its
     # token lanes (7 left: 4 lanes vs 8)
@@ -2625,7 +2651,7 @@ def test_rs1_split_build_refusals(monkeypatch):
                   "torch.zeros(probe_rows(), 16, dtype=torch.int32)"):  # fmt: skip
         assert line_ in mk, line_
     assert re.search(r"^PROBE_ROWS_AG2S = 242\b", mk, re.M) and SP.AG2S_REV == 83
-    # rev 84 GLM53_DSA_SHARD_AG1_OWNERPACK (default 0, opt-in; not a galaxy default): 0 / 1 only, the 8x4 only, needs AGK
+    # rev 84 GLM53_DSA_SHARD_AG1_OWNERPACK (default 0; on in tt/galaxy_defaults.py): 0 / 1 only, the 8x4 only, needs AGK
     # + AGB; engaged on t 8 / 16 at 8 lanes only (the AG2 split's builds; one off in t or lanes: not); stacks with the
     # AG2 split (each reads its own variable; an engaged build of both carries rev 84); the write ranges; the kernels' /
     # builders' text
@@ -2653,20 +2679,39 @@ def test_rs1_split_build_refusals(monkeypatch):
     with expect_error(ValueError, "GLM53_DSA_SHARD_AG1_OWNERPACK=2: 0 or 1"):
         SP.shard_ag1_ownerpack(8)
     monkeypatch.delenv("GLM53_DSA_SHARD_AG1_OWNERPACK")
-    eng1 = [(t, ln) for t in range(1, 65) for ln in (1, 2, 4, 8, 16) if SP.ag1_ownerpack_engaged(t, ln, True)]
-    assert eng1 == [(8, 8), (16, 8)] == eng == list(SP.AG1P_SHAPES) and not SP.ag1_ownerpack_engaged(16, 8, False), eng1
+    eng1 = [(t, ln) for t in range(1, 65) for ln in (1, 2, 4, 8, 16) if SP.ag1_ownerpack_engaged(t, ln, True, True)]
+    assert eng1 == [(8, 8), (16, 8)] == eng == list(SP.AG1P_SHAPES), eng1
+    assert not SP.ag1_ownerpack_engaged(16, 8, False, True)
     assert not any(
-        SP.ag1_ownerpack_engaged(t, ln, True) for t, ln in ((7, 8), (9, 8), (15, 8), (17, 8), (16, 4), (16, 16))
+        SP.ag1_ownerpack_engaged(t, ln, True, True) for t, ln in ((7, 8), (9, 8), (15, 8), (17, 8), (16, 4), (16, 16))
     )
+    # it rides on the AG2 split per layer: an AG1P_SHAPES build of a layer that does not engage the split there (the
+    # AG2 knob off; no ag2a lane core -- capped free cores, a sharer whose layer reserved none) is the knob-off build,
+    # the reason logged once (ag1_ownerpack_skip; the capped reservations: the ag2a loop above)
+    assert not any(SP.ag1_ownerpack_engaged(t, ln, True, False) for t, ln in SP.AG1P_SHAPES)
+    assert SP.ag1_ownerpack_skip(16, 8, True, True) == SP.ag1_ownerpack_skip(16, 8, False, False) == ""
+    assert SP.ag1_ownerpack_skip(16, 4, True, False) == SP.ag1_ownerpack_skip(32, 8, True, False) == ""
+    for ok, why in (
+        SP.ag2_split_reachable((1, 4, 8, 16), 7, 4, 32, at({}), env=env),
+        SP.ag2_split_reachable((1, 4, 8, 16), 16, 4, 32, at({}), shared=False, env=env),
+    ):
+        e2 = SP.ag2_split_engaged(16, 8, ok)
+        assert not ok and not SP.ag1_ownerpack_engaged(16, 8, True, e2), why
+        want = f"the layer does not engage the AG2 split (no ag2a lane core: {why})"
+        assert SP.ag1_ownerpack_skip(16, 8, True, e2, why) == want, why
+    want = "the layer does not engage the AG2 split (GLM53_DSA_SHARD_AG2_SPLIT off)"
+    assert SP.ag1_ownerpack_skip(8, 8, True, False) == want
     assert SP.ag1_ownerpack_writes([3, 0, 2], [0, 3, 3]) == [(0, 0, 3, 3), (2, 3, 512, 2)]
     assert SP.ag1_ownerpack_writes([0] * 8, [0] * 8) == [(7, 0, 512, 0)]  # a dense token: the last core zero-fills
     assert SP.ag1_ownerpack_writes([3, 0, 2], [0, 3, 3], mutate="no_tail")[-1] == (2, 3, 5, 2)
     assert SP.ag1_ownerpack_writes([3, 0, 2], [0, 3, 3], mutate="tail_short")[-1] == (2, 3, 511, 2)
     SP.ag1_ownerpack_header_check()
     with open(os.path.join(os.path.dirname(SP.KDIR), "galaxy_defaults.py")) as fh:
-        assert "GLM53_DSA_SHARD_AG1_OWNERPACK" not in fh.read()  # opt-in: no default, no pop rule
+        assert '"GLM53_DSA_SHARD_AG1_OWNERPACK": "1",' in fh.read()  # (its drop rules: test_galaxy_defaults_shard_tail)
     for line_ in ("self.ag1p = SP.shard_ag1_ownerpack(self.P, SP.shard_agk(self.P), SP.shard_agb(self.P))",
-                  "SP.ag1_ownerpack_header_check()", "ag1p = SP.ag1_ownerpack_engaged(t, nl, self.ag1p)",
+                  "SP.ag1_ownerpack_header_check()", "ag1p = SP.ag1_ownerpack_engaged(t, nl, self.ag1p, ag2s)",
+                  "why1 = SP.ag1_ownerpack_skip(t, nl, self.ag1p, ag2s, self.ag2s_why)", "self.ag2s_why = why",
+                  "TPMlaShard: GLM53_DSA_SHARD_AG1_OWNERPACK=1, not engaged at t {t}, {nl} lanes: {why1}; ",
                   "kp1 = dict(kp, kp_owner=True) if ag1p else kp", "g1 = SP.ag1_ownerpack_gates(t, self.mk.chunks, nl)",
                   "objs=objs, x=xs, **rs1s_keys, **ag2s_keys, **ag1p_keys)",
                   'k0, want = o1.kp_owner_page(row1, 0), SP.agk_key_page(st["t"], geo.ag_blk(rank), 0)',

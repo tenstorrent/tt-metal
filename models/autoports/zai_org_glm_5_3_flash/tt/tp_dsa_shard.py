@@ -71,6 +71,7 @@ _RS1P_LOGGED: list = []  # rev 82 GLM53_DSA_SHARD_RS1_PIPE: the log line of the 
 _AG2S_SKIP_LOGGED: list = []  # rev 83: why a layer reserved no ag2a lane core with the knob on, once per reason
 _AG2S_LOGGED: list = []  # rev 83 GLM53_DSA_SHARD_AG2_SPLIT: the log line of the first engaged build, once per process
 _AG1P_LOGGED: list = []  # rev 84 GLM53_DSA_SHARD_AG1_OWNERPACK: the first engaged build's log line, once per process
+_AG1P_SKIP_LOGGED: list = []  # rev 84: why a knob-on AG1P_SHAPES build was the knob-off one, once per reason
 
 
 class TPMlaShard(TPM.TPMla):
@@ -139,6 +140,7 @@ class TPMlaShard(TPM.TPMla):
                 _RS1S_LOGGED.append(True)
         # rev 83 (GLM53_DSA_SHARD_AG2_SPLIT, the 8x4; shard_plan.shard_ag2_split): AG2's link-1 lane on its own
         # core -- the last free core after rs1a's (the token lanes' index cores keep their placement), or a sharer's
+        self.ag2s_why = ""  # (ag2_split_reachable's reason when the knob is on and no ag2a core is reserved)
         self.ag2s = SP.shard_ag2_split(self.P, SP.shard_agk(self.P), SP.shard_agb(self.P))
         if self.ag2s:  # reserved only where a build of this layer engages the split at the token lanes left once ag2a
             # is taken (a sharee, e.g. the MTP layer: where the layer it shares with reserved its own, unless ag2a caps its
@@ -150,6 +152,7 @@ class TPMlaShard(TPM.TPMla):
             self.ag2s, why = SP.ag2_split_reachable(
                 self.stream_ts, n_rest, helpers, self.mk.chunks, MK._dsa_lanes_at, shared=shared
             )
+            self.ag2s_why = why
             if why and why not in _AG2S_SKIP_LOGGED:
                 logger.info(f"TPMlaShard: GLM53_DSA_SHARD_AG2_SPLIT=1, no ag2a lane core on this layer: {why}")
                 _AG2S_SKIP_LOGGED.append(why)
@@ -163,7 +166,7 @@ class TPMlaShard(TPM.TPMla):
             self.names.append(SP.AG2S_NAME)
             ex.append(core)
             self.lane_core[SP.AG2S_NAME] = core
-        # rev 84 (GLM53_DSA_SHARD_AG1_OWNERPACK, opt-in, the 8x4; shard_plan.shard_ag1_ownerpack): the owners write AG1's
+        # rev 84 (GLM53_DSA_SHARD_AG1_OWNERPACK, the 8x4; shard_plan.shard_ag1_ownerpack): the owners write AG1's
         # key pages (att_dsa_shard_dm1.cpp), AG1's lane stages them (fs_read.cpp FS_KP_OWNER) -- no core, no L1
         self.ag1p = SP.shard_ag1_ownerpack(self.P, SP.shard_agk(self.P), SP.shard_agb(self.P))
         if self.ag1p:
@@ -344,12 +347,19 @@ class TPMlaShard(TPM.TPMla):
             ag2s = SP.ag2_split_engaged(t, nl, self.ag2s)
             ag2a_noc = self._noc(self.lane_core[SP.AG2S_NAME]) if ag2s else None
             ag1_cons = [ag2_noc] + ([ag2a_noc] if ag2s else []) + ([rs1a_noc] if rs1s else [])
-            # rev 84 GLM53_DSA_SHARD_AG1_OWNERPACK (opt-in; the builds of SP.ag1_ownerpack_engaged: t 8 / 16 at 8 lanes):
+            # rev 84 GLM53_DSA_SHARD_AG1_OWNERPACK (the builds of SP.ag1_ownerpack_engaged: t 8 / 16 at 8 lanes):
             # every group-0 owner writes its kept keys into the token's key page of this chip's y_ag block (the lane's
             # last chunk core the zero tail) before its increment of AG1's gate (MkMla's MLA_DSA_SHARD_AG1_OWNERPACK), so
             # AG1's lane stages the q page + that key page and packs nothing (fabric_stream.py kp_owner=); the gate
-            # count, the batches, the sends and the y_ag pages are unchanged
-            ag1p = SP.ag1_ownerpack_engaged(t, nl, self.ag1p)
+            # count, the batches, the sends and the y_ag pages are unchanged. It rides on the AG2 split per layer: a
+            # build where this layer does not engage the split (the AG2 knob off, no ag2a lane core) is the knob-off
+            # one, the reason logged once (SP.ag1_ownerpack_skip)
+            ag1p = SP.ag1_ownerpack_engaged(t, nl, self.ag1p, ag2s)
+            why1 = SP.ag1_ownerpack_skip(t, nl, self.ag1p, ag2s, self.ag2s_why)
+            if why1 and why1 not in _AG1P_SKIP_LOGGED:
+                logger.info(f"TPMlaShard: GLM53_DSA_SHARD_AG1_OWNERPACK=1, not engaged at t {t}, {nl} lanes: {why1}; "
+                            f"the knob-off build")  # fmt: skip
+                _AG1P_SKIP_LOGGED.append(why1)
             kp1 = dict(kp, kp_owner=True) if ag1p else kp
             ag1 = FS.FabricStreamAG(mesh, rows1, WY, axis=geo.pair_axis, lanes=lane("ag1"), **sy("ag1"), local_copy=True,
                                     wait=ag_wait, cons=(MK.SEM_FSW, ag1_cons), link_base=0, after=MK.SEM_FSA, **kp1)  # fmt: skip

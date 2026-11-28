@@ -96,10 +96,18 @@ KNOBS = {
     # builds at 8 lanes, shard_plan.AG2S_SHAPES): the candidate all-gather's row round AG2 on two lane cores, one per
     # row link, each sending half of the bundle's block chunks to the same y_ag pages; rs2 opens row link 1 on AG2's
     # consumers' signal. An explicit AGK / AGB = 0, GLM53_FS_ROW_BARRIER != 1 or GLM53_DSA_DENSE_WINDOW=1 drops it, also
-    # as a GLM53_STACK_KNOB_SET entry of any kind (_shard_values). The AG1 owner pack (rev 84,
-    # shard_plan.shard_ag1_ownerpack) is not a default: its owner cores write different words of one 16-B DRAM unit
-    # concurrently (kernels/mla/att_dsa_shard_dm1.cpp)
+    # as a GLM53_STACK_KNOB_SET entry of any kind (_shard_values)
     "GLM53_DSA_SHARD_AG2_SPLIT": "1",
+    # GLM53_DSA_SHARD_AG1_OWNERPACK (rev 84, on AGK + AGB): every group-0 owner core writes its kept keys into the
+    # token's key page of this chip's y_ag block before its increment of AG1's gate, and AG1's lane stages the q page +
+    # that key page instead of packing the keys (the same page bytes, sends and gate count). Neighbouring owner cores
+    # write different words of one 16-B DRAM unit concurrently; a one-chip stress test found the DRAM controller
+    # keeps both (its scope: kernels/mla/att_dsa_shard_dm1.cpp). It rides on the AG2 split: a layer takes it only
+    # on the builds where it
+    # engages the split (shard_plan.ag1_ownerpack_engaged; elsewhere the knob-off build), and an explicit AGK / AGB = 0
+    # or a GLM53_DSA_SHARD_AG2_SPLIT that is not 1 (the environment's, the dropped AG2_SPLIT default, or a
+    # GLM53_STACK_KNOB_SET entry of any kind: _shard_values) drops the default
+    "GLM53_DSA_SHARD_AG1_OWNERPACK": "1",
     # GLM53_DSA_SHARD_COMB (rev 65): the fold combine on the lane roots -- each RS round's slices combined in one pass
     # (FOLD1 / FOLD2 matmuls, kernels/mla/att_c.cpp fold1 / fold2). Correct but not bitwise: the FPU rounds the matmul
     # operands to tf32 -- the O partials once instead of once per pairwise chain step, but also the softmax
@@ -341,6 +349,12 @@ def apply(mesh_shape, seq: int, isl: int | None = None) -> dict:
         # (shard_plan.shard_ag2_split): a value that refuses the build (the environment's, or a GLM53_STACK_KNOB_SET
         # entry of any kind: _shard_values) drops the AG2_SPLIT default
         want.pop("GLM53_DSA_SHARD_AG2_SPLIT")
+    if not agkb or any(v.strip() != "1" for v in _shard_values("GLM53_DSA_SHARD_AG2_SPLIT", want, "0")):
+        # AG1_OWNERPACK rides on AGK + AGB (shard_plan.shard_ag1_ownerpack refuses the build otherwise) and is validated
+        # with the AG2 split on: a refusing AGK / AGB value, or an AG2_SPLIT that is not 1 (the environment's, the
+        # dropped default above, or a GLM53_STACK_KNOB_SET entry of any kind: _shard_values; "K=-" reads the reader's
+        # 0), drops the AG1_OWNERPACK default
+        want.pop("GLM53_DSA_SHARD_AG1_OWNERPACK")
     if os.environ.get("GLM53_MLA_ATT_OBF16") == "1":
         want.pop("GLM53_DSA_SHARD_COMB")  # COMB needs fp32 O partials: an explicit OBF16=1 drops the COMB default
     if not _kda_kind_on("GLM53_KDA_VERIFY_PIPE", want):
