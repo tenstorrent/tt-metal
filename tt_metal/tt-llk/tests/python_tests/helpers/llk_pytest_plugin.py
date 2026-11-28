@@ -79,12 +79,10 @@ import helpers.utils as utils_module
 import pytest
 import torch
 from helpers.chip_architecture import (
-    CHIP_ARCH_SOURCE_CARD,
-    CHIP_ARCH_SOURCE_ENV,
-    CHIP_ARCH_SOURCE_SIMULATOR,
     ChipArchitecture,
-    chip_architecture_source,
+    chip_architecture_detected,
     get_chip_architecture,
+    no_simulator_architecture_error,
     pcie_architecture,
     simulator_architecture,
 )
@@ -455,26 +453,20 @@ def _verify_chip_architecture() -> None:
     ``CHIP_ARCH`` or a missed flag from compiling for one architecture and running on another.
     """
     if TestConfig.TEST_TARGET.run_simulator:
-        present, where = simulator_architecture(), CHIP_ARCH_SOURCE_SIMULATOR
+        present, where = simulator_architecture(), "the simulator's soc_descriptor.yaml"
+        # The descriptor is the only thing that can disagree here, so a session that detected its
+        # architecture without one took it from the card and would run those kernels on the
+        # simulator. No simulator at all is a plainer mistake, reported further down.
+        if present is None and simulator_path() and chip_architecture_detected():
+            raise pytest.UsageError(no_simulator_architecture_error())
     else:
-        present, where = pcie_architecture(), CHIP_ARCH_SOURCE_CARD
+        present, where = pcie_architecture(), "the card this harness runs on"
     if present is None or present == TestConfig.CHIP_ARCH:
         return
 
-    source = chip_architecture_source()
-    if source == CHIP_ARCH_SOURCE_ENV:
-        remedy = f"Unset CHIP_ARCH, or set it to {present.value}."
-    elif TestConfig.TEST_TARGET.run_simulator:
-        # --run-simulator reached pytest but not the import, so the card won there.
-        remedy = (
-            f"Set CHIP_ARCH={present.value}, or pass --run-simulator on the command line "
-            "or in PYTEST_ADDOPTS, where the architecture is resolved."
-        )
-    else:
-        remedy = f"Set CHIP_ARCH={present.value}."
     raise pytest.UsageError(
-        f"{where} is {present.value}, but this session targets "
-        f"{TestConfig.CHIP_ARCH.value}, from {source}. {remedy}"
+        f"This session targets {TestConfig.CHIP_ARCH.value}, but {where} is {present.value}. "
+        f"Set CHIP_ARCH={present.value}, or unset CHIP_ARCH to take the detected one."
     )
 
 
@@ -562,9 +554,10 @@ def pytest_configure(config):
 
     TestConfig.TEST_TARGET.update_from_pytest_config(config)
 
-    # Nothing to check where nothing will run: a hardware-free session picks its architecture with
-    # CHIP_ARCH, a producer only compiles, and collection touches no device. Workers inherit the
-    # architecture the controller already checked.
+    # Nothing to check where no kernel will run: a hardware-free session picks its architecture
+    # with CHIP_ARCH, and a producer or a collection only compiles (collection still reads the
+    # card's architecture, it just runs nothing on it). Workers inherit the architecture the
+    # controller already checked.
     if (
         worker_id == "master"
         and not _HARDWARE_FREE

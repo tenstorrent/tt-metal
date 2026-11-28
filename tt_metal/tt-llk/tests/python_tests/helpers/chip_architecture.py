@@ -8,6 +8,8 @@ import sys
 from enum import Enum
 from pathlib import Path
 
+from .target_config import simulator_path
+
 
 class ChipArchitecture(Enum):
     BLACKHOLE = "blackhole"
@@ -78,14 +80,10 @@ def is_4row_arch():
     return quasar_variant() == "trinity"
 
 
-# Cache for chip architecture, and what chose it. The source names the thing to change in the
-# mismatch error the plugin raises, so it reads as whatever the user actually set.
 _cached_chip_architecture = None
-_chip_architecture_source = None
-
-CHIP_ARCH_SOURCE_ENV = "the CHIP_ARCH environment variable"
-CHIP_ARCH_SOURCE_SIMULATOR = "the simulator's soc_descriptor.yaml"
-CHIP_ARCH_SOURCE_CARD = "the card this harness runs on"
+# Whether detection chose the architecture rather than CHIP_ARCH naming it. The plugin needs the
+# difference where there is nothing to detect: a simulator with no descriptor can only be named.
+_chip_architecture_detected = False
 
 
 def cli_flag_given(flag):
@@ -97,13 +95,12 @@ def cli_flag_given(flag):
     return flag in sys.argv or flag in shlex.split(os.environ.get("PYTEST_ADDOPTS", ""))
 
 
+@functools.cache
 def simulator_architecture():
     """Read arch_name from the soc_descriptor.yaml UMD loads for the simulator, if one is configured.
 
     The RTL simulator path is a directory holding the descriptor; for ttsim it sits next to the .so.
     """
-    from .target_config import simulator_path
-
     sim_path = simulator_path()
     if not sim_path:
         return None
@@ -131,6 +128,27 @@ def simulator_architecture():
         ) from exc
 
 
+def no_simulator_architecture_error():
+    """Why ``--run-simulator`` has no architecture to read.
+
+    An RTL simulator declares its architecture only in its descriptor. A ttsim .so of Wormhole or
+    Blackhole may ship none, and UMD then reads the architecture out of the image itself; this
+    cannot, so such an image needs ``CHIP_ARCH``. Either way the card is the wrong answer: it would
+    compile for the card in this host and run those kernels on the simulator.
+    """
+    sim_path = simulator_path()
+    missing = (
+        f"no soc_descriptor.yaml for {sim_path}"
+        if sim_path
+        else "neither TT_METAL_SIMULATOR nor TT_UMD_SIMULATOR_PATH is set"
+    )
+    return (
+        f"--run-simulator, but {missing}. The descriptor sits in the RTL simulator's directory or "
+        "next to the ttsim .so; a ttsim image that ships none needs CHIP_ARCH "
+        "(wormhole / blackhole / quasar)."
+    )
+
+
 @functools.cache
 def pcie_architecture():
     """Arch of UMD logical device 0, the card the harness runs on, or None on a cardless host.
@@ -142,24 +160,35 @@ def pcie_architecture():
     """
     import tt_umd
 
-    device_ids = tt_umd.PCIDevice.enumerate_devices()
-    if not device_ids:
-        return None
-    info = tt_umd.PCIDevice.read_device_info(f"/dev/tenstorrent/{device_ids[0]}")
-    return ChipArchitecture.from_umd_arch(info.get_arch())
+    device = None
+    try:
+        device_ids = tt_umd.PCIDevice.enumerate_devices()
+        if not device_ids:
+            return None
+        device = f"/dev/tenstorrent/{device_ids[0]}"
+        umd_arch = tt_umd.PCIDevice.read_device_info(device).get_arch()
+    except Exception as exc:
+        # A card in reset, or one this user cannot open, fails here rather than enumerating away.
+        raise RuntimeError(
+            f"Could not read the architecture of {device or 'the cards in this host'}: {exc}. "
+            "Set CHIP_ARCH (wormhole / blackhole / quasar) to name it without the probe."
+        ) from exc
+    return ChipArchitecture.from_umd_arch(umd_arch)
 
 
 def _detect_chip_architecture():
-    """The architecture of what is in front of us, and the phrase naming where that came from."""
+    """The architecture of what is in front of us."""
     # Unlike the plugin's simulator gate this keeps ``--compile-producer``, so a producer on a card
     # host compiles for the simulator. Workers inherit the CHIP_ARCH the controller writes back.
-    if cli_flag_given("--run-simulator") and (arch := simulator_architecture()):
-        return arch, CHIP_ARCH_SOURCE_SIMULATOR
+    if cli_flag_given("--run-simulator"):
+        if arch := simulator_architecture():
+            return arch
+        raise RuntimeError(no_simulator_architecture_error())
     # Silicon first, so a stray simulator env var does not override the card in the machine.
     if arch := pcie_architecture():
-        return arch, CHIP_ARCH_SOURCE_CARD
+        return arch
     if arch := simulator_architecture():
-        return arch, CHIP_ARCH_SOURCE_SIMULATOR
+        return arch
     raise RuntimeError(
         "Could not detect the chip architecture: no Tenstorrent PCIe device and no simulator "
         "soc_descriptor.yaml. Set CHIP_ARCH (wormhole / blackhole / quasar)."
@@ -174,19 +203,18 @@ def get_chip_architecture():
     is not a way to retarget a run: where a card or a simulator is present to disagree with it,
     ``pytest_configure`` checks the two against each other and refuses the session.
     """
-    global _cached_chip_architecture, _chip_architecture_source
+    global _cached_chip_architecture, _chip_architecture_detected
 
     if _cached_chip_architecture is not None:
         return _cached_chip_architecture
 
     chip_architecture = os.getenv("CHIP_ARCH")
-    if chip_architecture:
-        _cached_chip_architecture = ChipArchitecture.from_string(chip_architecture)
-        _chip_architecture_source = CHIP_ARCH_SOURCE_ENV
-    else:
-        _cached_chip_architecture, _chip_architecture_source = (
-            _detect_chip_architecture()
-        )
+    _chip_architecture_detected = not chip_architecture
+    _cached_chip_architecture = (
+        _detect_chip_architecture()
+        if _chip_architecture_detected
+        else ChipArchitecture.from_string(chip_architecture)
+    )
     # Always write the LLK name back. Several CLIs take --arch $CHIP_ARCH and
     # only accept wormhole|blackhole|quasar; leaving wormhole_b0 in the
     # environment is what produces "invalid choice: 'wormhole_b0'".
@@ -194,7 +222,7 @@ def get_chip_architecture():
     return _cached_chip_architecture
 
 
-def chip_architecture_source():
-    """What chose the architecture :func:`get_chip_architecture` returns, as a phrase."""
+def chip_architecture_detected():
+    """Whether detection chose this session's architecture, rather than ``CHIP_ARCH`` naming it."""
     get_chip_architecture()
-    return _chip_architecture_source
+    return _chip_architecture_detected
