@@ -102,6 +102,8 @@ inline constexpr const char* kRoutingPlannerPerBlock = "routing_planner_per_bloc
 inline constexpr const char* kRoutingPlannerIdleTokens = "routing_planner_idle_tokens";
 inline constexpr const char* kRoutingPlannerIdleRowsCapacity = "routing_planner_idle_rows_capacity";
 inline constexpr const char* kRoutingPlannerIdleEntriesCapacity = "routing_planner_idle_entries_capacity";
+// (step 6's counts fit a byte: num_chips x min(top_k, fold) < 256 - a token's folded picks can repeat an expert)
+inline constexpr const char* kRoutingPlannerByteCounts = "routing_planner_byte_counts";
 inline constexpr const char* kRoutingPlannerNone = "routing_planner_none";  // 1: no instance on this kernel's cores
 
 // ---- the router cores (router_common.hpp, router_input_feeder, router_compute, router_output_writer) ----

@@ -105,6 +105,7 @@ constexpr bool idle_program = get_named_compile_time_arg_val(names::kRoutingPlan
 constexpr uint32_t idle_tokens = get_named_compile_time_arg_val(names::kRoutingPlannerIdleTokens);
 constexpr uint32_t idle_rows_capacity = get_named_compile_time_arg_val(names::kRoutingPlannerIdleRowsCapacity);
 constexpr uint32_t idle_entries_capacity = get_named_compile_time_arg_val(names::kRoutingPlannerIdleEntriesCapacity);
+constexpr bool byte_counts_fit = get_named_compile_time_arg_val(names::kRoutingPlannerByteCounts) != 0;
 // (no instance on this kernel's cores: no planner code)
 constexpr bool none = get_named_compile_time_arg_val(names::kRoutingPlannerNone) != 0;
 // (the padded chunk's args and metadata: the router / planner kernels' padded_chunk)
@@ -160,7 +161,11 @@ struct PlannerLayout {
         my_totals_offset(instance_totals_offset + align_64(4 * instances * num_chips)),
         prefix_offset(my_totals_offset + align_64(4 * num_chips)),
         staging_offset(prefix_offset + num_chips * instance_block_bytes),
-        headers_offset(staging_offset + align_64(4 * home_tokens_max * top_k + 16 * num_chips)),
+        headers_offset(
+            staging_offset + align_64(
+                                 4 * home_tokens_max * top_k + 16 * num_chips > moe_head_routing_words::kStep6BlockBytes
+                                     ? 4 * home_tokens_max * top_k + 16 * num_chips
+                                     : moe_head_routing_words::kStep6BlockBytes)),
         entries_offset(headers_offset + num_chips * header_bytes),
         runs_offset(entries_offset + align_64(4 * entries_capacity + 128 * num_chips * instances)),
         expert_token_offset(runs_offset + align_64(4 * num_chips * instances)),
@@ -307,6 +312,8 @@ struct Step6Block {  // (the BRISC -> NCRISC hand-off, in the instance's staging
     PlannerLayout layout;
     InstanceArgs args;
 };
+static_assert(
+    sizeof(Step6Block) <= moe_head_routing_words::kStep6BlockBytes, "the hand-off block: in the staging area");
 // the experts [range_first, range_end) of the instance's [first_expert, ..): counts per (expert, token), the prefix
 // into row cursors, then every entry its row; n_inj into injections_by_port. local_counters: local_counter_words
 // uint16 of the calling RISC's local memory
@@ -331,8 +338,7 @@ inline void step6_range(
     uint16_t* rows_cursor = local_rows ? local_counters
                                        : reinterpret_cast<uint16_t*>(region_base + layout.expert_token_offset) +
                                              (range_first - first_expert) * layout.tokens;
-    static_assert(num_chips < 256, "byte counts: a count <= num_chips (an entry a (source, expert, token))");
-    const bool byte_counts = !local_rows && cells <= 2 * local_counter_words;
+    const bool byte_counts = byte_counts_fit && !local_rows && cells <= 2 * local_counter_words;
     uint8_t* byte_counters = reinterpret_cast<uint8_t*>(local_counters);
     {  // (32-bit stores: 4-byte aligned, tokens even)
         uint32_t* words = reinterpret_cast<uint32_t*>(byte_counts ? local_counters : rows_cursor);
@@ -424,6 +430,17 @@ inline void step6_range(
         table_rows[2 * row + 1] =
             words::kRowSource.pack(source) | words::kRowToken.pack(token) | words::kRowExpert.pack(expert);
     });
+}
+
+// (the router output writer: my NCRISC's polled word, if the host made it my step 6 helper - a template: with
+// routing_planner_none the planner args are empty)
+template <typename Args>
+FORCE_INLINE void set_step6_helper_word(Args& args, [[maybe_unused]] uint32_t word_address) {
+    if constexpr (!none) {
+        if (args.step6_helper) {
+            args.step6_helper_word = word_address;
+        }
+    }
 }
 
 // The router core's NCRISC, a step 6 helper (the host's flag): once per call, wait for the BRISC's block, place its
@@ -965,6 +982,7 @@ FORCE_INLINE void plan_instance(const InstanceArgs& args, uint32_t region_base) 
         while (*done == 0) {
             invalidate_l1_cache();
         }
+        invalidate_l1_cache();
         for (uint32_t i = 0; i < 8; ++i) {
             injections_by_port[i] += reinterpret_cast<volatile tt_l1_ptr uint32_t*>(block->injections)[i];
         }

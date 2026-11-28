@@ -1524,7 +1524,10 @@ RoutingSizes routing_exchange_sizes(
     const int64_t planner_l1_bytes =
         align_to_64((tokens_per_chip / tokens_per_page) * align_to_64(int64_t(tokens_per_page) * 4 * top_k)) +
         align_to_64(4 * int64_t(instances) * num_chips) + align_to_64(4 * num_chips) +
-        num_chips * instance_block_bytes + align_to_64(4 * home_tokens_max * top_k + 16 * int64_t(num_chips)) +
+        num_chips * instance_block_bytes +
+        align_to_64(std::max(
+            4 * home_tokens_max * top_k + 16 * int64_t(num_chips),
+            int64_t(moe_head_routing_words::kStep6BlockBytes))) +  // (the staging: also step 6's hand-off block)
         num_chips * routing_header_padded_bytes +
         align_to_64(4 * entries_capacity + 128 * int64_t(num_chips) * instances) +
         align_to_64(4 * int64_t(num_chips) * instances) + align_to_64(2 * int64_t(experts_per_chip) * tokens_per_chip) +
