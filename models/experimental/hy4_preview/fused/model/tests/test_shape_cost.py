@@ -61,7 +61,9 @@ SPREAD = os.environ.get("HY4_SHAPE_SPREAD", "0") == "1"
 RING = int(os.environ.get("HY4_RING_EXTRA", "0"))  # (the serving form runs on the default ring)
 WEIGHTS = os.environ.get("HY4_MTP_TABLE_DIR", "/mnt/data/zni/hy4/kernel/weights/mtp")
 OUT = os.environ.get("HY4_SHAPE_OUT", "")
-DEFAULT = "1,1+1,1+1+1,1+1+1+1,1+1+1+1+1+1,1+1+1+1+1+1+1+1,2,3,4,2+2,3+3,4+4,2+2+2,2+2+2+2,4+2,4+2+2,4+1+1,2+1,2+1+1,3+1"
+DEFAULT = (
+    "1,1+1,1+1+1,1+1+1+1,1+1+1+1+1+1,1+1+1+1+1+1+1+1,2,3,4,2+2,3+3,4+4,2+2+2,2+2+2+2,4+2,4+2+2,4+1+1,2+1,2+1+1,3+1"
+)
 LAYOUTS = [tuple(int(w) for w in s.split("+")) for s in os.environ.get("HY4_SHAPE_LAYOUTS", DEFAULT).split(",") if s]
 REPLAYS = int(os.environ.get("HY4_SHAPE_REPLAYS", "20"))
 # the draft tail alone, measured behind the pass of these layouts (HY4_SHAPE_TAIL=0: not at all)
@@ -281,7 +283,8 @@ def sweep(model, feeds, label, spread=False):
 # pass with a block of more than two rows: a block then wants its width - 1 drafts, at least one). "0,2": before and
 # after in one sitting.
 # "L": HY4_LINK2=2 alone (X4's column and row stage over the fabric's two links, fused/layer_attn AttnLayer(link2=2));
-# "T": that and HY4_DM_TAIL_SPLIT=1; "3": all three switches.
+# "T": that and HY4_DM_TAIL_SPLIT=1; "3": all three switches. "4": the three with HY4_LINK2=4 (X5 and X1 on two links
+# as well; run it with HY4_MLP_LINK2=2 in the environment for X6 and X1': the MLP half's switch is not set here).
 LIVES = [v for v in os.environ.get("HY4_SHAPE_LIVES", "0").split(",") if v]
 FORMS = {
     "0": "as it is",
@@ -290,9 +293,20 @@ FORMS = {
     "L": "X4 on two links",
     "T": "X4 on two links, draft steps on demand",
     "3": "X4 by the rows in use on two links, draft steps on demand",
+    "4": "X4 by the rows in use, X4 / X5 / X1 on two links, draft steps on demand",
+    "5": "X4 by the rows in use, X4 / X5 on two links (X1 as one op: HY4_P1_XSTREAM / _X_OWN apply), draft steps on demand",
 }
 # form -> (HY4_ATTN_LIVE, HY4_DM_TAIL_SPLIT, HY4_LINK2)
-SWITCHES = {"0": (0, 0, 0), "1": (1, 0, 0), "2": (1, 1, 0), "L": (0, 0, 2), "T": (0, 1, 2), "3": (1, 1, 2)}
+SWITCHES = {
+    "0": (0, 0, 0),
+    "1": (1, 0, 0),
+    "2": (1, 1, 0),
+    "L": (0, 0, 2),
+    "T": (0, 1, 2),
+    "3": (1, 1, 2),
+    "4": (1, 1, 4),
+    "5": (1, 1, 3),
+}
 # (median first, the longest last)
 AGENTX = [92682, 115666, 71284, 144011, 45609, 175480, 215110, 535958]
 _ctx = os.environ.get("HY4_SHAPE_CONTEXTS", "")
