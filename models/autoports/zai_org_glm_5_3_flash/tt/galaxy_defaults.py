@@ -92,6 +92,14 @@ KNOBS = {
     # define. An explicit RS1_EARLY / RS1_SPLIT / RS1_TSPLIT = 0 drops it, and an explicit RSB / RSNP = 0 too (through
     # TSPLIT)
     "GLM53_DSA_SHARD_RS1_PIPE": "1",
+    # GLM53_DSA_SHARD_AG2_SPLIT (rev 83, on AGK + AGB and the row barrier GLM53_FS_ROW_BARRIER; engaged on the t 8 / 16
+    # builds at 8 lanes, shard_plan.AG2S_SHAPES): the candidate all-gather's row round AG2 on two lane cores, one per
+    # row link, each sending half of the bundle's block chunks to the same y_ag pages; rs2 opens row link 1 on AG2's
+    # consumers' signal. An explicit AGK / AGB = 0, GLM53_FS_ROW_BARRIER != 1 or GLM53_DSA_DENSE_WINDOW=1 drops it, also
+    # as a GLM53_STACK_KNOB_SET entry of any kind (_shard_values). The AG1 owner pack (rev 84,
+    # shard_plan.shard_ag1_ownerpack) is not a default: its owner cores write different words of one 16-B DRAM unit
+    # concurrently (kernels/mla/att_dsa_shard_dm1.cpp)
+    "GLM53_DSA_SHARD_AG2_SPLIT": "1",
     # GLM53_DSA_SHARD_COMB (rev 65): the fold combine on the lane roots -- each RS round's slices combined in one pass
     # (FOLD1 / FOLD2 matmuls, kernels/mla/att_c.cpp fold1 / fold2). Correct but not bitwise: the FPU rounds the matmul
     # operands to tf32 -- the O partials once instead of once per pairwise chain step, but also the softmax
@@ -282,6 +290,18 @@ def _kda_kind_on(k: str, want: dict) -> bool:
     return all(v == "1" for v in vals)
 
 
+def _shard_values(k: str, want: dict, default: str) -> list:
+    """the values the DSA shard builds (tt/tp_dsa_shard.py, the sparse_dsa layers) can read for the knob k: the
+    environment's value -- else this call's default, else the readers' `default` -- and every GLM53_STACK_KNOB_SET
+    entry for k of any kind ("K=-": the readers' default). No shard knob is a per-kind one (stack_model.KNOB_KEYS), so
+    the value any kind's entry sets stays for the builds after it (_kda_kind_values)"""
+    assert k not in _PER_KIND_KEYS, k
+    vals = _kda_kind_values(k, dropped=default)
+    if k not in os.environ:
+        vals.insert(0, want.get(k, default))
+    return vals
+
+
 def apply(mesh_shape, seq: int, isl: int | None = None) -> dict:
     """-> {knob: value} of what this call set (nothing on other meshes, nothing already in the environment)"""
     if tuple(int(v) for v in mesh_shape) != GALAXY:
@@ -309,6 +329,18 @@ def apply(mesh_shape, seq: int, isl: int | None = None) -> dict:
     ):
         # RS1_PIPE rides on RS1_EARLY + RS1_SPLIT + RS1_TSPLIT: an explicit 0 on any drops the RS1_PIPE default
         want.pop("GLM53_DSA_SHARD_RS1_PIPE")
+    agkb = all(
+        v.strip() == "1" for k in ("GLM53_DSA_SHARD_AGK", "GLM53_DSA_SHARD_AGB") for v in _shard_values(k, want, "0")
+    )
+    if (
+        not agkb
+        or any(v != "1" for v in _shard_values("GLM53_FS_ROW_BARRIER", want, "1"))
+        or "1" in _shard_values("GLM53_DSA_DENSE_WINDOW", want, "0")
+    ):
+        # AG2_SPLIT rides on AGK + AGB and the row barrier and is refused with the dense window
+        # (shard_plan.shard_ag2_split): a value that refuses the build (the environment's, or a GLM53_STACK_KNOB_SET
+        # entry of any kind: _shard_values) drops the AG2_SPLIT default
+        want.pop("GLM53_DSA_SHARD_AG2_SPLIT")
     if os.environ.get("GLM53_MLA_ATT_OBF16") == "1":
         want.pop("GLM53_DSA_SHARD_COMB")  # COMB needs fp32 O partials: an explicit OBF16=1 drops the COMB default
     if not _kda_kind_on("GLM53_KDA_VERIFY_PIPE", want):

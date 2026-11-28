@@ -137,7 +137,7 @@ class TPMlaShard(TPM.TPMla):
                 logger.info(f"TPMlaShard: GLM53_DSA_SHARD_RS1_SPLIT active (RS1 over links 0 + 1, rs1a lane core {core}, "
                             f"MLA_REV {MK.mla_rev(dict(rs1_split=True, mfast=SP.shard_mfast(self.P, SP.shard_r8(self.P), SP.shard_agk(self.P), SP.shard_prefilter(self.P))))})")  # fmt: skip
                 _RS1S_LOGGED.append(True)
-        # rev 83 (GLM53_DSA_SHARD_AG2_SPLIT, opt-in, the 8x4; shard_plan.shard_ag2_split): AG2's link-1 lane on its own
+        # rev 83 (GLM53_DSA_SHARD_AG2_SPLIT, the 8x4; shard_plan.shard_ag2_split): AG2's link-1 lane on its own
         # core -- the last free core after rs1a's (the token lanes' index cores keep their placement), or a sharer's
         self.ag2s = SP.shard_ag2_split(self.P, SP.shard_agk(self.P), SP.shard_agb(self.P))
         if self.ag2s:  # reserved only where a build of this layer engages the split at the token lanes left once ag2a
@@ -335,7 +335,7 @@ class TPMlaShard(TPM.TPMla):
             # releases the link-0 RS1 lane: SEM_FSW += 1 there is that lane's after= (its producers' gate is SEM_FSA)
             rs1s = self.rs1s
             rs1a_noc = self._noc(self.lane_core[SP.RS1S_NAME]) if rs1s else None
-            # rev 83 GLM53_DSA_SHARD_AG2_SPLIT (opt-in; the builds of SP.ag2_split_engaged: t 8 / 16 at 8 lanes): the
+            # rev 83 GLM53_DSA_SHARD_AG2_SPLIT (the builds of SP.ag2_split_engaged: t 8 / 16 at 8 lanes): the
             # ag2 stream on two lanes -- lane k on row link k (fabric_stream.py link_base + h), the bundle chunks halved
             # (SP.ag2_split_lanes), both lanes' counters on lane 0's sync words (the sync sharded over both cores: no
             # L1 per bank); AG1's waiter releases both lanes' reads, AR lane 1 lane 1's link (SP.ar_release), and

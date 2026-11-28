@@ -104,11 +104,12 @@ MLA_REV_MSPLIT = 81
 # order and compute messages). Only the engaged builds carry 82: every other build keeps its define, arguments and
 # instructions
 MLA_REV_RS1_PIPE = 82
-# 83 (GLM53_DSA_SHARD_AG2_SPLIT=1, opt-in, on AGK + AGB + the row barrier; the t-row builds of tt/shard_plan.py
-# ag2_split_engaged: t 8 / 16 at 8 lanes): the candidate all-gather's row round AG2 over both row links -- the ag2
-# stream on two lane cores (lane k on link k, half the bundle's block chunks each), rs2 opened by AG2's consumers'
-# signal (tt/tp_dsa_shard.py; fabric streams only: no kernel source or define of MkMla changes, the rev marks the
-# engaged builds in the JIT signature). Only the engaged builds carry 83: every other build keeps its rev and streams
+# 83 (GLM53_DSA_SHARD_AG2_SPLIT=1, default 0, on in tt/galaxy_defaults.py; on AGK + AGB + the row barrier; the t-row
+# builds of tt/shard_plan.py ag2_split_engaged: t 8 / 16 at 8 lanes): the candidate all-gather's row round AG2 over both
+# row links -- the ag2 stream on two lane cores (lane k on link k, half the bundle's block chunks each), rs2 opened by
+# AG2's consumers' signal (tt/tp_dsa_shard.py; fabric streams only: no kernel source or define of MkMla changes, the rev
+# marks the engaged builds in the JIT signature). Only the engaged builds carry 83: every other build keeps its rev and
+# streams
 MLA_REV_AG2_SPLIT = 83
 # 84 (GLM53_DSA_SHARD_AG1_OWNERPACK=1, opt-in, on AGK + AGB; the t-row builds of tt/shard_plan.py ag1_ownerpack_engaged:
 # t 8 / 16 at 8 lanes): the owners write AG1's key pages -- each group-0 owner core its kept keys at its record offset

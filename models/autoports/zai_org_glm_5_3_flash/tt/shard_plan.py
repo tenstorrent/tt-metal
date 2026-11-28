@@ -1761,7 +1761,7 @@ def ar_release(streams: list) -> dict:
 
 def shard_ag2_split(pair: int, agk: bool = True, agb: bool = True, row_barrier: bool | None = None,
                     dense_window: bool | None = None) -> bool:  # fmt: skip
-    """rev 83 GLM53_DSA_SHARD_AG2_SPLIT (default 0, opt-in; the 8x4): the second candidate all-gather round AG2 (the
+    """rev 83 GLM53_DSA_SHARD_AG2_SPLIT (default 0; the 8x4): the second candidate all-gather round AG2 (the
     column's P-block bundle multicast along the row of 4) over BOTH row links. AG2 rides link 0 alone (one lane core:
     32 batches / 128 packets per direction at t 16) while row link 1 is idle until RS2. With
     the knob the ag2 stream runs two lanes (fabric_stream.py's multi-lane form): lane 0 (link 0) the bundle chunks
@@ -1774,7 +1774,7 @@ def shard_ag2_split(pair: int, agk: bool = True, agb: bool = True, row_barrier: 
     bit-exact. Which builds take it: ag2_split_engaged. Needs AGK + AGB (the bundle's block chunks, P / 2 per link)
     and the row barrier (GLM53_FS_ROW_BARRIER: it certifies lane 1's multi-hop packets
     landed on every chip before the close / the consumers' signal); refused with GLM53_DSA_DENSE_WINDOW
-    (ag2_split_window_check); the pair / the 2x4 never take it"""
+    (ag2_split_window_check); the pair / the 2x4 never take it. On in tt/galaxy_defaults.py"""
     on = pair > 2 and _flag("GLM53_DSA_SHARD_AG2_SPLIT")
     if not on:
         return False
@@ -1803,7 +1803,7 @@ def ag2_split_window_check(ag2_split: bool, dense_window: bool | None = None) ->
         dense_window = os.environ.get("GLM53_DSA_DENSE_WINDOW", "0") == "1"
     if ag2_split and dense_window:
         raise ValueError(
-            "GLM53_DSA_SHARD_AG2_SPLIT=1 (opt-in) with GLM53_DSA_DENSE_WINDOW=1 (opt-in): in an all-dense launch nothing "
+            "GLM53_DSA_SHARD_AG2_SPLIT=1 with GLM53_DSA_DENSE_WINDOW=1 (opt-in): in an all-dense launch nothing "
             "orders AG2's link-1 lane closing row link 1 before the o_proj all-reduce lane 1 reopens it (two workers on "
             "one EDM sender channel: a hang class) -- set GLM53_DSA_SHARD_AG2_SPLIT=0 to use the dense window"
         )
