@@ -175,4 +175,4 @@ bh-glx-120-a07u08 first while it is idle or runs a job of ours: it takes our CPU
 | 242234 | bh-glx-110-c05u08 | bh_sc36_5 | device | 11-27 16:52:47 PST | 11-27 16:53:00 PST | FAILED rc=33 | t878 pre-check of bh-glx-110-c05u08, seconds, no device use: free hugepages, memory, chips that read all ones |
 | 242238 | bh-glx-110-c07u02 | bh_sc36_5 | device | 11-27 16:54:06 PST | 11-27 16:54:19 PST | FAILED rc=33 | t878 pre-check of bh-glx-110-c07u02, seconds, no device use: free hugepages, memory, chips that read all ones |
 | 242240 | bh-glx-110-c09u08 | bh_sc36_5 | device | 11-27 16:55:36 PST | 11-27 16:55:38 PST | FAILED rc=33 | t878 pre-check of bh-glx-110-c09u08, seconds, no device use: free hugepages, memory, chips that read all ones |
-| 242244 | bh-glx-110-c01u20 | bh_sc36_5 | device | never started | - | PENDING exit=0:0 | t878 pre-check of bh-glx-110-c01u20, seconds, no device use: free hugepages, memory, chips that read all ones |
+| 242244 | bh-glx-110-c01u20 | bh_sc36_5 | device | 11-27 16:57:08 PST | 11-27 16:57:16 PST | FAILED rc=33 | t878 pre-check of bh-glx-110-c01u20, seconds, no device use: free hugepages, memory, chips that read all ones |
