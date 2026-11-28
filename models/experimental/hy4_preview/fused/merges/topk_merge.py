@@ -717,6 +717,10 @@ class TopkMergeHub(TopkMerge):
             cb(hub_range, 0, 128, 1),
         ]
         uses = [] if nop else [frag.add(self.site) for _ in self.bits]
+        # hub2 (HY4_TOPK_HUB2=1 or 2; off by default): the hub's decisions on the hub core's two data-movement
+        # processors; 1: the helper takes the upper half of the users, 2: the odd ones (a block of 4 rows gains too)
+        hub2 = os.environ.get("HY4_TOPK_HUB2", "0")
+        hub2 = hub2 if hub2 in ("1", "2") and not nop and users >= 2 and users % 2 == 0 else ""
         defines = frag.defines + ([("HY4_MERGE_NOP", "1")] if nop else [])
         if self.windows is not None:
             defines = defines + [
@@ -753,8 +757,30 @@ class TopkMergeHub(TopkMerge):
                 user_rt,
                 defines,
             ),
-            self._kernel("topk_hub.cpp", hub_range, [len(self.bits), *bits4, self.topk, users, 0], hub_rt, defines),
+            self._kernel(
+                "topk_hub.cpp",
+                hub_range,
+                [len(self.bits), *bits4, self.topk, users, 0],
+                hub_rt,
+                defines + ([("HY4_TOPK_HUB2", hub2)] if hub2 else []),
+            ),
         ]
+        if hub2:
+            # (the hub's decisions on both processors of its core: kernels/topk_hub.cpp HY4_TOPK_HUB2; the helper is
+            # the same source with the same arguments on the core's first processor and the other NoC)
+            desc.kernels = list(desc.kernels) + [
+                ttnn.KernelDescriptor(
+                    kernel_source=str(KERNEL_DIR / "topk_hub.cpp"),
+                    core_ranges=hub_range,
+                    compile_time_args=[len(self.bits), *bits4, self.topk, users, 0],
+                    defines=defines + [("HY4_TOPK_HUB2", hub2), ("HY4_TOPK_HELPER", "1")],
+                    runtime_args=hub_rt,
+                    config=ttnn.DataMovementConfigDescriptor(
+                        processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0
+                    ),
+                    compiler_include_paths=[str(KERNEL_DIR), str(cl.KERNEL_DIR)],
+                )
+            ]
         return uses
 
     def descriptor(self, nop: bool = False):

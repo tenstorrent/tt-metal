@@ -321,14 +321,46 @@ def test_step_map(monkeypatch):
                     aw, mw = a.t.read_words(), mt.read_words()
                     if upto == "p1":
                         a.reset_words()
+                    sel = None
+                    if upto == "p2" and state.full and getattr(st, "sel_stamps", None) is not None:
+                        # (the selection chain of a full layer: the scan's and the cut's stamps on the root's cores,
+                        # the merge's own state: the trace through P2 has run all three)
+                        sw = ttnn.to_torch(ttnn.get_device_tensors(st.sel_stamps)[st.topo.chip(root)])
+                        sel = (sw.to(torch.int64).reshape(-1, 16) & 0xFFFFFFFF, st.merge.read())
                     got[upto] = dict(
                         f_prev=[five(mt, mw, root, c)[3] for c in mt.reduce_cores(root)],
                         site=five(a.t, aw, root, (st.site.cores[0].x, st.site.cores[0].y)),
                         pre=five(a.t, aw, root, A.PRE_HUB),
                         qry=five(a.t, aw, root, A.QUERY_HUB),
+                        sel=sel,
                     )
                 g1, g2 = got["p1"], got["p2"]
                 f0 = g1["f_prev"][0]
+                if g2["sel"] is not None:
+                    # ---- SELECT: where the full-indexer front's time goes, us BEFORE P2's first instruction on the
+                    # root's clock (the scan's 64 cores and the users' 8 root cores of the root chip; the merge's
+                    # hub and user cores of the root chip; the cut's 8 cores)
+                    sw, mr = g2["sel"]
+                    T = g2["site"][0]
+                    b = lambda v: -us(int(v), T)  # (a stamp's place: negative = before P2's start)
+                    sc = sw[sw[:, 2] != 0]  # (cores the scan's writer ran on)
+                    rootc = sc[sc[:, 6] != 0]  # (the users' root cores: they wrote a survivor to DRAM)
+                    cutc = sw[sw[:, 8] != 0]
+                    m = st.merge.coords.index(tuple(root)) if tuple(root) in [tuple(c) for c in st.merge.coords] else 0
+                    hub, usr = mr["hub_stamps"][m], mr["stamps"][m]
+                    rng = lambda col, rows=sc: f"{min(b(v) for v in rows[:, col]):.1f} .. {max(b(v) for v in rows[:, col]):.1f}"
+                    logger.info(
+                        f"HY4_MAP {label} SELECT layer {state.key}, the root chip, us from P2's first instruction (negative: "
+                        f"before it): SCAN ({len(sc)} cores) reader starts {rng(0)}, its last key block pushed {rng(1)}, "
+                        f"writer starts {rng(2)}, a leaf's survivor sent {rng(4, sc[sc[:, 4] != 0]) if (sc[:, 4] != 0).any() else '-'}, "
+                        f"the {len(rootc)} users' survivors at their root cores {rng(5, rootc)}, written to DRAM {rng(6, rootc)}; "
+                        f"MERGE hub start {b(hub[0]):.1f}, round 0 ready raised / landed / decided "
+                        f"{b(hub[1]):.1f} / {b(hub[2]):.1f} / {b(hub[3]):.1f}, round 1 {b(hub[4]):.1f} / {b(hub[5]):.1f} / "
+                        f"{b(hub[6]):.1f}, hub end {b(hub[7]):.1f}; its user cores: start {rng(0, usr)}, survivor loaded "
+                        f"{rng(1, usr)}, round 0 vector ready {rng(2, usr)}, round 1 {rng(3, usr)}, result {rng(5, usr)}; "
+                        f"CUT ({len(cutc)} cores) start {rng(8, cutc)}, survivor and cut word read {rng(9, cutc)}, "
+                        f"end {rng(10, cutc)}"
+                    )
                 spread = max(us(f0, v) for v in g1["f_prev"]) if k > 1 else 0.0
                 r = by_key[state.key]
                 logger.info(
