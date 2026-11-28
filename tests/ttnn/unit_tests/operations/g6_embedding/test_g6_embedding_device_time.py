@@ -7,13 +7,12 @@ DEVICE KERNEL DURATION [ns] from the printed CSV. Each case calls the op twice (
 """
 
 import functools
-import importlib
 
 import pytest
 import torch
 import ttnn
 
-from ttnn.operations.g6_embedding import g6_embedding, select_plan
+from ttnn.operations.g6_embedding import g6_embedding, plan_for
 
 QWEN_SMALL = (262144, 64)
 QWEN_LARGE = (248320, 1280)
@@ -68,7 +67,7 @@ def test_device_time(device, index_shape, weight_shape):
         weight, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
     )
     try:
-        print(f"PLAN {index_shape} x {weight_shape}: {select_plan(tt_index, tt_weight)}")
+        print(f"PLAN {index_shape} x {weight_shape}: {plan_for(tt_index, tt_weight)}")
         for _ in range(2):
             output = g6_embedding(tt_index, tt_weight, layout=ttnn.TILE_LAYOUT)
         ttnn.synchronize_device(device)
@@ -77,17 +76,3 @@ def test_device_time(device, index_shape, weight_shape):
         assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
     finally:
         ttnn.deallocate(tt_weight)
-
-
-@pytest.mark.parametrize(
-    "index_shape, weight_shape",
-    [
-        pytest.param((16, 4096), QWEN_SMALL, id="zones_16x4096_qwen64"),
-        pytest.param((16, 4096), QWEN_LARGE, id="zones_p1_16x4096_qwen1280"),
-    ],
-)
-def test_zone_build(device, monkeypatch, index_shape, weight_shape):
-    """The zone build (BB-21) compiles, runs and stays bit-exact; zones show in the device profile."""
-    op_module = importlib.import_module("ttnn.operations.g6_embedding.g6_embedding")
-    monkeypatch.setattr(op_module, "DEVICE_ZONES", True)
-    test_device_time(device, index_shape, weight_shape)

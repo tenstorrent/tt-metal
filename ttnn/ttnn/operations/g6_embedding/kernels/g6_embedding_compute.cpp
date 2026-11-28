@@ -8,6 +8,7 @@
 #include <cstdint>
 
 #include "api/compute/compute_kernel_hw_startup.h"
+#include "api/debug/kernel_profiler.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/tilize_helpers.hpp"
 
 void kernel_main() {
@@ -17,6 +18,7 @@ void kernel_main() {
 
     const uint32_t num_units = get_arg_val<uint32_t>(0);
 
+    DeviceZoneScopedN("tilize_block");
     compute_kernel_hw_startup(cb_gathered_rows, cb_output_tiles);
     compute_kernel_lib::tilize<block_width_tiles, cb_gathered_rows, cb_output_tiles>(num_units);
 }

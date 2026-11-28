@@ -19,9 +19,10 @@ CB_INDEX_SLOTS = 0  # reader-private ring of 32-index slots (UInt32, 128 B pages
 CB_GATHERED_ROWS = 1  # gathered RM rows, tile-sized pages, UInt16 (bf16 bits)
 CB_OUTPUT_TILES = 2  # tilized output tiles, UInt16 (bf16 bits)
 
-TILE = 32
-TILE_BYTES = 2048
-INDEX_SLOT_BYTES = TILE * 4
+# Runtime-arg slots holding buffer addresses (patched on a descriptor-cache hit).
+KERNEL_READER, KERNEL_WRITER = 0, 1
+READER_RT_INDEX_ADDR, READER_RT_WEIGHT_ADDR = 0, 1
+WRITER_RT_OUT_ADDR = 0
 
 
 def _cb(index, data_format, page_size, num_pages, core_ranges):
@@ -39,13 +40,15 @@ def create_program_descriptor(input_tensor, weight, output_tensor, plan):
     all_cores = plan["all_cores"]
     core_group_1, core_group_2 = plan["core_roles"]
     units_g1, units_g2 = plan["units_per_core"]
+    tile_bytes = plan["tile_bytes"]
+    index_slot_bytes = plan["index_slot_bytes"]
 
     # --- CBs (sized only from knobs) ---
     cbs = [
         _cb(
             CB_INDEX_SLOTS,
             ttnn.uint32,
-            INDEX_SLOT_BYTES,
+            index_slot_bytes,
             plan["index_slot_depth"] * block_tile_rows,
             all_cores,
         ),
@@ -53,14 +56,14 @@ def create_program_descriptor(input_tensor, weight, output_tensor, plan):
         _cb(
             CB_GATHERED_ROWS,
             ttnn.uint16,
-            TILE_BYTES,
+            tile_bytes,
             plan["row_cb_depth"] * block_tile_rows * block_width_tiles,
             all_cores,
         ),
         _cb(
             CB_OUTPUT_TILES,
             ttnn.uint16,
-            TILE_BYTES,
+            tile_bytes,
             plan["out_cb_depth"] * block_width_tiles,
             all_cores,
         ),
@@ -102,6 +105,7 @@ def create_program_descriptor(input_tensor, weight, output_tensor, plan):
     out_addr = output_tensor.buffer_address()
 
     reader_rt, writer_rt, compute_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    cores = []
     unit_begin = 0
     for group, units in ((core_group_1, units_g1), (core_group_2, units_g2)):
         if units == 0:
@@ -112,6 +116,7 @@ def create_program_descriptor(input_tensor, weight, output_tensor, plan):
                     reader_rt[x][y] = [idx_addr, w_addr, unit_begin, units]
                     writer_rt[x][y] = [out_addr, unit_begin, units]
                     compute_rt[x][y] = [units]
+                    cores.append((x, y))
                     unit_begin += units
     assert unit_begin == plan["num_units"], (unit_begin, plan["num_units"])
 
@@ -138,4 +143,19 @@ def create_program_descriptor(input_tensor, weight, output_tensor, plan):
             config=ttnn.ComputeConfigDescriptor(),
         ),
     ]
-    return ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+    return ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs), tuple(cores)
+
+
+def patch_buffer_addresses(entry, input_tensor, weight, output_tensor):
+    """Descriptor-cache hit: rewrite only the buffer addresses in the per-core runtime args."""
+    descriptor, cores = entry
+    idx_addr = input_tensor.buffer_address()
+    w_addr = weight.buffer_address()
+    out_addr = output_tensor.buffer_address()
+    reader_rt = descriptor.kernels[KERNEL_READER].runtime_args
+    writer_rt = descriptor.kernels[KERNEL_WRITER].runtime_args
+    for x, y in cores:
+        reader_args = reader_rt[x][y]
+        reader_args[READER_RT_INDEX_ADDR] = idx_addr
+        reader_args[READER_RT_WEIGHT_ADDR] = w_addr
+        writer_rt[x][y][WRITER_RT_OUT_ADDR] = out_addr

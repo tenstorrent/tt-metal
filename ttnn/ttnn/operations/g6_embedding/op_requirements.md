@@ -1,0 +1,67 @@
+# Operation Requirements: g6_embedding
+
+## Definition
+- **Formula**: `out[i, d] = W[idx[i], d]` for every position `i` of idx and `d < D` (bit-identical copy; no arithmetic).
+- **PyTorch Reference**: `torch.nn.functional.embedding(idx.to(torch.int64), W if W.dim() == 2 else W[0])`
+- **Import Path**: `from ttnn.operations.g6_embedding import g6_embedding`
+- **Function Signature**: `g6_embedding(input_tensor: ttnn.Tensor /* uint32 [N] or [B,S] */, weight: ttnn.Tensor /* bf16 RM [V,D] or [1,V,D] */, *, layout: ttnn.Layout = ttnn.TILE_LAYOUT, memory_config: ttnn.MemoryConfig = None, runtime_rows: bool = False) -> ttnn.Tensor /* bf16 TILE idx.shape+[D], DRAM interleaved */`
+
+## Phases
+
+> **Non-regression rule**: Every refinement must pass all tests from prior phases.
+> **Drift signal**: XPASS-strict failures mean the implementer added support but forgot to update SUPPORTED. The implementer fixes by updating SUPPORTED.
+> **Checkbox protocol**: Implementer marks `[x]` when the refinement is complete and all tests pass, `[~]` when real work landed but at least one named axis value is deferred (treated as completed by the queue, surfaced as partial), `[ ]` only when nothing usable was produced.
+> **Refinement ID + follow-up naming (mandatory — the runner parses this)**: Primary refinements are `Refinement N` (e.g. `Refinement 1`, `Refinement 2`). When you ship `[~]` partial and file the sharper follow-up the partial-tick protocol requires, name it by appending a lowercase letter to the parent's number: `Refinement 1b`, `Refinement 1c`, … (never `Refinement 1.5`, `Refinement 1 (follow-up)`, or a fresh number). Order follow-ups immediately after their parent so the queue runs them before later refinements — a partial's remaining-blocker follow-up must be picked next, not leapfrogged. The runner's parser matches exactly `Refinement \d+[a-z]?`; any other shape is invisible to the queue and silently skipped.
+
+> **Queue shape**: `TARGET − SUPPORTED` has exactly one value, `layout = TILE_LAYOUT` (index tensor). Every other TARGET axis value is already supported, and `INVALID = []`. That gives one generality refinement. Once it is done the queue is all perf, per the cadence rule. The perf-flagged case (p1) needs only axis values that Phase 0 already supports (RM index, bf16, DRAM interleaved, TILE output, no compute config), so the anchor rule adds no unlock work.
+>
+> **Golden harness note**: in the default graded run (`EVAL_CAPTURE_L1=1`) three cells fail because of `eval/l1_profiling` (program cache disabled per test; zero-allocation refusals), not because of the op. See `verification_report.md`. "Golden green" below means the `EVAL_CAPTURE_L1=0` run has 0 supported_fail, and the graded run has no failure besides those three.
+
+### [x] Phase 0 — Core Implementation
+
+- **SUPPORTED dtype**: [bfloat16]
+- **SUPPORTED layout** (index tensor): [ROW_MAJOR_LAYOUT]
+- **SUPPORTED shape-derived axes**: alignment ∈ {tile_aligned, h_non_aligned}
+- **SUPPORTED op-specific axes**: output_layout = [TILE_LAYOUT], runtime_rows = [False]
+- **Cores**: full grid. Units are (tile-row, width-chunk) pairs split by `split_work_to_cores(row_wise=True)`, and the load-balance rule picks the width chunk (regimes R1a / R1b).
+- **Compute config**: none (pure gather + UInt16 tilize; bit-exact)
+- **Golden baseline**: 54 / 62 supported_pass with L1 capture off (4 xfail_expected TILE-index, 4 untagged regression tests); 53 / 62 in the graded run (harness-only trace failure)
+- **Device time (BH, 110 cores)**: p1 755–762 µs (stock 765.07, roofline 728.18), p3 195 µs, p4 57 µs
+
+### [ ] Refinement 1 — TILE-layout index tensor (regime R2)
+
+**Goal**: add `ttnn.TILE_LAYOUT` to `SUPPORTED["layout"]`, the layout of `input_tensor` (FLUX 42 `[1,256]` and FLUX 45 `[1]` on the `[131072,2560]` table). Implement it natively in the reader's `fetch_index_block`. For unit (b, r) of a `[B,S]` index (rank-1 `[N]` = `[1,N]`), the 32 indices sit in tile `(b/32)·ceil(S/32) + r`, tile row `b % 32`. That row is face-row `(b%32)%16` of faces 0/1 (rows < 16) or faces 2/3 (rows ≥ 16), which is two 64 B reads per unit into the same `cb_index_slots` slot. Gather, tilize, store and the plan are unchanged. This moves the 4 `xfail_expected` cells (2 cartesian + 2 poisoned loose cases) to passing.
+
+**Implementation skill**: /memory-layouts
+
+**Verifier notes**: knob-turn in Blocking Model terms: only index addressing changes, and the regime predicate gains `index_layout`. Three requirements:
+- **The prompt's MUST rule arms here.** Index positions past the logical shape must never address the table. Only slots `t < valid` become page ids, as in the RM path. The `poison_index_padding` loose cases (pad = 0x7FFFFF80) are the gate. A read through the padding goes out of range and fails the gate.
+- **No host-side wrapping.** Do not call `ttnn.to_layout` or untilize on the index; the spec forbids host transforms (BB-02). Re-examine `ttnn/cpp/ttnn/kernel_lib/index_tile_dataflow.hpp` before writing raw face-row reads; the design flagged it for this regime.
+- **Keep the stall-shadow lift.** The block-k+1 index reads must still be issued before block k's row barrier.
+
+Add `index_layout` to the descriptor cache key if `input_tensor.layout` is not already distinguishing it. It is already in `_cache_key`, so just keep it there.
+
+**Done when**: all 4 TILE-index golden cells pass bit-exact, including both poisoned-padding loose cases. The RM path does not regress (golden green, acceptance suite green). `xpass_drift` and `xfail_wrong_mode` stay at 0.
+
+### [ ] Refinement 2 — Speed up the perf-flagged profile (p1), cheap levers
+
+**Type**: perf
+
+**Goal**: `feature_spec.LOOSE_CASES[0]` flags Qwen 192 / p1 as the mandatory perf target: index `[16,4096]` uint32 ROW_MAJOR, table `[248320,1280]` bf16 ROW_MAJOR, result TILE, all DRAM interleaved, no compute config, exact gate. The perf goal is to stay under the stock 765.07 µs (met: 755–762 µs) and close the remaining ~4 % to the 728.18 µs DRAM roofline. The op is DRAM-bound (regime R1a, w = 40, 19 units per core, block_tile_rows = 7). The `block_tile_rows` cap is already measured flat (756–763 µs at caps None/8/4/2), so do not re-sweep it alone. Try the cheap levers from `ttnn/ttnn/operations/examples/master.md`:
+- `bank_stagger`. Each core's writer walks consecutive output tile ids, and on Blackhole every core starts on the same bank. Start each core's per-unit tile walk at `core % num_banks` and wrap.
+- `noc_placement` (`row_wise` / NoC choice): confirm the `row_wise=True` default against a diagonal placement.
+- `double_buffer`: co-tune `row_cb_depth` 2→3 with a smaller `block_tile_rows` at the same L1. These are the design's overlap and core-placement lamps.
+
+Each lever is a knob or compile-time switch on the existing schedule, so this phase can try several. No SUPPORTED change.
+
+**Done when**: measured device-ns on p1 improves over the 755–762 µs baseline, with the result still bit-exact. The golden suite stays green. There is no regression across the config-spanning guard set: one representative per distinct kernel path × layout. At minimum that is p3 `[16,1024]` (R1a), p4 `[1,3844]` (R1b, B = 1), `[16,4096]` × D64 (w = 2), `[1,1]` × D1280 (decode, 5 cores), `[1,512]` × D2560, and one TILE-index case from Refinement 1. Measure with `scripts/run_safe_pytest.sh --profile --no-py-zones tests/ttnn/unit_tests/operations/g6_embedding/test_g6_embedding_kernel_ns.py`. If no lever moves p1 beyond noise, record the measurements in the changelog and tick `[x]` with "no headroom from cheap levers".
+
+### [ ] Refinement 3 — Speed up the perf-flagged profile (p1), barrier pipelining
+
+**Type**: perf
+
+**Goal**: same target as Refinement 2: p1, exact gate, toward the 728.18 µs roofline. Each reader block ends in one drain-everything `noc_async_read_barrier()`: 7 units × 32 rows ≈ 573 KB in flight, then the NoC goes idle while the barrier drains. Replace it with the catalog's `trid_double_issue` pattern (`ttnn/ttnn/operations/examples/master.md`, T2; read its README first). Tag each block's row reads with a transaction id and retire only the oldest block. Newer blocks then stay on the wire, and the stall-shadow index lift is preserved. If the writer shows idle gaps in `store_wait_front` in the zone build, consider coarser write flush grouping on the writer side too. No SUPPORTED change.
+
+**Verifier notes**: this is a kernel restructure of the reader's block loop. The CB write pointer lags the in-flight blocks, so landing slots must be computed per in-flight block. Run it after Refinement 2, so it is measured against R2's best knob settings. If R2 already brings p1 within ~1.02× of the roofline (≤ ~743 µs), this phase may close as "no headroom" with the measurement recorded.
+
+**Done when**: measured device-ns on p1 improves over Refinement 2's result, bit-exact. Golden green. No regression across the same guard set as Refinement 2.

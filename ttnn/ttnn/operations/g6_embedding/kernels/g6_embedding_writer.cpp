@@ -34,13 +34,19 @@ void kernel_main() {
         const uint32_t chunk = u % width_chunks;
         const uint32_t base_tile = tile_row * tensor_width_tiles + chunk * block_width_tiles;
 
-        cb_wait_front(cb_output_tiles, block_width_tiles);
-        uint32_t l1_addr = get_read_ptr(cb_output_tiles);
-        for (uint32_t k = 0; k < block_width_tiles; ++k) {
-            noc_async_write(l1_addr, out_acc.get_noc_addr(base_tile + k), tile_bytes);
-            l1_addr += tile_bytes;
+        {
+            DeviceZoneScopedN("store_wait_front");
+            cb_wait_front(cb_output_tiles, block_width_tiles);
         }
-        noc_async_writes_flushed();
+        {
+            DeviceZoneScopedN("store_tiles_block");
+            uint32_t l1_addr = get_read_ptr(cb_output_tiles);
+            for (uint32_t k = 0; k < block_width_tiles; ++k) {
+                noc_async_write(l1_addr, out_acc.get_noc_addr(base_tile + k), tile_bytes);
+                l1_addr += tile_bytes;
+            }
+            noc_async_writes_flushed();
+        }
         cb_pop_front(cb_output_tiles, block_width_tiles);
     }
     {

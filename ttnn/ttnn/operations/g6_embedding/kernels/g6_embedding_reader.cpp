@@ -97,8 +97,11 @@ void kernel_main() {
         }
     };
 
-    fetch_index_block(0);
-    noc_async_read_barrier();
+    {
+        DeviceZoneScopedN("fetch_index_block0_wait");
+        fetch_index_block(0);
+        noc_async_read_barrier();
+    }
 
     for (uint32_t block_idx = 0; block_idx < num_blocks; ++block_idx) {
         const uint32_t u0 = unit_begin + block_idx * block_tile_rows;
@@ -106,7 +109,10 @@ void kernel_main() {
         const uint32_t pages = n * block_width_tiles;
         const uint32_t slots = slot_set_base(block_idx);
 
-        cb_reserve_back(cb_gathered_rows, pages);
+        {
+            DeviceZoneScopedN("gather_reserve_back");
+            cb_reserve_back(cb_gathered_rows, pages);
+        }
         const uint32_t rows_base = get_write_ptr(cb_gathered_rows);
         {
             DeviceZoneScopedN("gather_rows_block");

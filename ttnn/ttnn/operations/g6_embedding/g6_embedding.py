@@ -13,12 +13,13 @@ See op_design.md (Blocking Model) for the knobs computed in plan_for().
 from __future__ import annotations
 
 import functools
+from collections import OrderedDict
 
 import ttnn
 
 from ttnn.operations._op_contract import ExcludedCell, UnsupportedAxisValue
 
-from .g6_embedding_program_descriptor import create_program_descriptor
+from .g6_embedding_program_descriptor import create_program_descriptor, patch_buffer_addresses
 
 TILE = 32
 
@@ -231,6 +232,8 @@ def _plan(index_shape, D, grid_x, grid_y, block_tile_rows_cap):
         "row_cb_depth": ROW_CB_DEPTH,
         "out_cb_depth": OUT_CB_DEPTH,
         "index_slot_depth": INDEX_SLOT_DEPTH,
+        "tile_bytes": TILE_BYTES,
+        "index_slot_bytes": INDEX_SLOT_BYTES,
         "l1_footprint": footprint,
     }
 
@@ -238,6 +241,49 @@ def _plan(index_shape, D, grid_x, grid_y, block_tile_rows_cap):
 def plan_for(input_tensor, weight, *, memory_config=None):
     grid = input_tensor.device().compute_with_storage_grid_size()
     return dict(_plan(tuple(input_tensor.shape), int(weight.shape[-1]), grid.x, grid.y, BLOCK_TILE_ROWS_CAP))
+
+
+# ---------------------------------------------------------------------------
+# Host-side program-descriptor cache (BB-07)
+# ---------------------------------------------------------------------------
+# Key = everything that changes the program: index shape/layout, weight shape/dtype, the grid
+# and every blocking knob (the plan is a pure function of these). A hit reuses the descriptor
+# and rewrites only the three buffer addresses in the per-core runtime args.
+_DESCRIPTOR_CACHE_SIZE = 64
+_descriptor_cache = OrderedDict()
+
+
+def _cache_key(input_tensor, weight):
+    grid = input_tensor.device().compute_with_storage_grid_size()
+    return (
+        tuple(input_tensor.shape),
+        input_tensor.layout,
+        tuple(weight.shape),
+        weight.dtype,
+        grid.x,
+        grid.y,
+        ROW_CB_DEPTH,
+        OUT_CB_DEPTH,
+        INDEX_SLOT_DEPTH,
+        MIN_ROW_READ_BYTES,
+        LOAD_BALANCE_SLACK,
+        L1_OP_BUDGET,
+        BLOCK_TILE_ROWS_CAP,
+    )
+
+
+def _program_descriptor(input_tensor, weight, output_tensor, plan):
+    key = _cache_key(input_tensor, weight)
+    entry = _descriptor_cache.get(key)
+    if entry is None:
+        entry = create_program_descriptor(input_tensor, weight, output_tensor, plan)
+        _descriptor_cache[key] = entry
+        if len(_descriptor_cache) > _DESCRIPTOR_CACHE_SIZE:
+            _descriptor_cache.popitem(last=False)
+    else:
+        _descriptor_cache.move_to_end(key)
+        patch_buffer_addresses(entry, input_tensor, weight, output_tensor)
+    return entry[0]
 
 
 # ---------------------------------------------------------------------------
@@ -264,5 +310,5 @@ def g6_embedding(
         input_tensor.device(),
         ttnn.DRAM_MEMORY_CONFIG,
     )
-    descriptor = create_program_descriptor(input_tensor, weight, output_tensor, plan)
+    descriptor = _program_descriptor(input_tensor, weight, output_tensor, plan)
     return ttnn.generic_op([input_tensor, weight, output_tensor], descriptor)

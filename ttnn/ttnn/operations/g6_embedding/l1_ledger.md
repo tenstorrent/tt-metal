@@ -63,3 +63,18 @@ cores), caps {None,1,2,4} were flat within noise on p1 (754–766 µs), p3 (192�
 (56–59 µs): the op is DRAM-bound (p1 = 1.035× the 728 µs roofline), so the default stays.
 Index slots are reused across the chunk units of one tile-row inside a block (R1b reads the
 index once per tile-row per block, not once per unit). Data-movement budget unchanged.
+
+## Verifier audit (Phase 0)
+
+- **Currency**: the three rows match the CBs `g6_embedding_program_descriptor.py` declares (indices 0/1/2,
+  formats UInt32/UInt16/UInt16, capacities exactly the expressions above). Page sizes (`tile_bytes`,
+  `index_slot_bytes`) now come from the plan (single source in `g6_embedding.py`); the descriptor no
+  longer restates them.
+- **Capacity vs live set**: no over- or under-capacity finding. `cb_output_tiles` correctly streams over
+  `tile_row`; `cb_gathered_rows` spans both block axes and scales with both.
+- **Page format vs DEST**: 16-bit pages, `fp32_dest_acc_en` off, no arithmetic — consistent.
+- **Disjoint lifetimes**: none; every pair is concurrent and justified.
+- **Bounds**: closed form in knobs only; every symbol bounded. Footprint ≤ `L1_OP_BUDGET` asserted on the host.
+- **Block-size defaults**: coarsest block that fits (interleaved default) held. Measured departures
+  (`BLOCK_TILE_ROWS_CAP` ∈ {None, 8, 4, 2}) are flat within noise on p1 (756–763 µs) and on D = 64
+  `[16,4096]` (147–150 µs), so the default stands.

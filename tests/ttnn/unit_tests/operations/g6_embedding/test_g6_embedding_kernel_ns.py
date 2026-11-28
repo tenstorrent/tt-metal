@@ -14,7 +14,7 @@ import torch
 import torch.nn.functional as F
 import ttnn
 
-from ttnn.operations.g6_embedding import g6_embedding, select_plan
+from ttnn.operations.g6_embedding import g6_embedding, plan_for
 
 QWEN_SMALL = (262144, 64)
 QWEN_LARGE = (248320, 1280)
@@ -70,7 +70,7 @@ def test_kernel_ns(device, index_shape, weight_shape):
     tt_index = ttnn.from_torch(
         index, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
     )
-    print(f"{index_shape} x {weight_shape}: {select_plan(tt_index, tt_weight)}")
+    print(f"{index_shape} x {weight_shape}: {plan_for(tt_index, tt_weight)}")
     output = g6_embedding(tt_index, tt_weight, layout=ttnn.TILE_LAYOUT)
     expected = F.embedding(index.to(torch.int64), _host_table(weight_shape))
     actual = ttnn.to_torch(output)
