@@ -8,7 +8,7 @@ N=chain901c
 D=$(cd "$(dirname "$0")" && pwd); SPEC=$D/spec-clip901.txt
 source /home/smarton/fasth3/tt-metal/tt-project/harness/templates/chain/chainlib.sh
 M=$D/$N.done; rm -f "$M"
-CHAIN_STATE=$D/$N.state; CHAIN_LOG=$D/$N.log; CHAIN_SSH=; CHAIN_SUBMIT_TRIES=90; CHAIN_SUBMIT_WAIT=60; CHAIN_PLAN=4
+CHAIN_STATE=$D/$N.state; CHAIN_LOG=$D/$N.log; CHAIN_SSH=; CHAIN_SUBMIT_TRIES=600; CHAIN_SUBMIT_WAIT=60; CHAIN_PLAN=4
 FAIL=1
 trap 'echo $FAIL > "$M"' EXIT
 until [ -e $D/chain901.done ]; do sleep 60; done

@@ -14,12 +14,10 @@ WD=$(get WORKDIR); ENV=$(get ENV); TO=$(get TIMEOUT); CMD=$(get CMD); NEEDS=$(ge
 [ "${TTP_NO_DEVICE:-0}" != 1 ] || { echo "TTP_NO_DEVICE=1: this task holds no device"; exit 75; }
 $R/bin/fasth3-box-health blx04
 ttp occupancy blx04 --step test >/dev/null || { echo "blx04 held by a live stream"; exit 75; }
-if tt-device-mcp status 2>&1 | sed -n '/^RUNNING/,/^RECENT/p' | grep -q 'fasth3/'; then
-  echo "a FastH3 job is already running or queued on blx04"; exit 75
-fi
 $R/templates/device-lint.sh g15blx04 --workdir "$WD" --env "$ENV" --timeout "$TO" ${NEEDS:+--needs "$NEEDS"} "$TASK" $CMD
-out=$(cd "$WD" && ttp lock blx04-device -- tt-device-mcp run-bg "$CMD" -w "$WD" -e "$ENV" -t "$TO" --preemptable 2>&1)
-echo "$out"
+# admission in rank order with the other FastH3 chains (75: not our turn yet)
+out=$(cd "$WD" && ttp lock blx04-device -- $R/bin/fasth3-blx04-locked-run "$CMD" -w "$WD" -e "$ENV" -t "$TO" --preemptable 2>&1) && rc=0 || rc=$?
+echo "$out"; [ $rc = 0 ] || exit $rc
 id=$(echo "$out" | grep -oE 'Job [0-9]+' | head -1 | tr -dc 0-9)
 [ -n "$id" ] || exit 1
 echo "job=$id"

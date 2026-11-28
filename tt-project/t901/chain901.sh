@@ -10,7 +10,7 @@ N=chain901
 D=$(cd "$(dirname "$0")" && pwd); SPEC=$D/spec-ab901.txt
 source /home/smarton/fasth3/tt-metal/tt-project/harness/templates/chain/chainlib.sh
 M=$D/$N.done; rm -f "$M"
-CHAIN_STATE=$D/$N.state; CHAIN_LOG=$D/$N.log; CHAIN_SSH=; CHAIN_SUBMIT_TRIES=90; CHAIN_SUBMIT_WAIT=60; CHAIN_PLAN=3
+CHAIN_STATE=$D/$N.state; CHAIN_LOG=$D/$N.log; CHAIN_SSH=; CHAIN_SUBMIT_TRIES=600; CHAIN_SUBMIT_WAIT=60; CHAIN_PLAN=3
 FAIL=1
 trap 'echo $FAIL > "$M"' EXIT
 device_fault_after() {
