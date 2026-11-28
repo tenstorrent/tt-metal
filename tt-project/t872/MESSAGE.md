@@ -33,6 +33,6 @@ A and A2 are measured and landing: 13.15 s to about 12.5 s. The plan cache, C an
 - T2: own rows first (D). 3 agent-days, after #873.
 - T3: plan cache. 2 agent-days for unit tables and swap lists, 2 more for plan pages, after T4 and T5.
 
-**Two corrections to #840's table** (review #868): its column "main with the cut" is main without the cut (11.78 ms a call, rest 0.47, profiler 0.27; the cut head runs 11.61 ms and was not profiled). And a step has 50 sparse calls, not 48, so its step and clip columns were 4% low. No conclusion changes.
+**Two corrections to #840's table** (review #868): its column "main with the cut" is main without the cut (11.78 ms a call, rest 0.47, profiler 0.27; the cut head runs 11.61 ms and was not profiled). And a step has 50 sparse calls, not 48, so its step and clip columns were 4% low. No conclusion changes. The corrected write-up is `tt-project/t840/MESSAGE.md`.
 
 Details and cites: `tt-project/t872/ANSWER.md`.

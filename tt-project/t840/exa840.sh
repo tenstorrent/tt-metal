@@ -26,7 +26,7 @@ for f in $W1/ttnn/ttnn/_ttnn.so $W1/build_Release/lib/_ttnncpp.so $W2/ttnn/ttnn/
   [ -r $f ] || { echo "[t840] missing $f"; exit 3; }; done
 export PATH=$F/python_env/bin:$PATH VIRTUAL_ENV=$F/python_env PYTHONDONTWRITEBYTECODE=1 T767_MASKS=$FH_OUT/masks
 TMPDIR=/tmp/fh-$USER-$J; mkdir -p $FH_OUT/home $FH_OUT/tmp $TMPDIR; export TMPDIR HOME=$FH_OUT/home
-# /data ran out of inodes on 11-27 (the first submit's tree sync died on it): the kernel arms, their runtime roots
+# /data can run out of inodes (a submit's tree sync died on it): the kernel arms, their runtime roots
 # and the JIT caches live on the node's own disk; it is kept for the repeat job (exit 75) and removed otherwise.
 L=/tmp/fh-$USER-$(basename $FH_OUT); mkdir -p $L || exit 3
 unset CI
