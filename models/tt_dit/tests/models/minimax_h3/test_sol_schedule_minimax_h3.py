@@ -74,8 +74,8 @@ _LIGHTX2V_REF = "/adapters/minimax_h3_ref2v_turbo_4step_v1.0_768p_bf16.safetenso
 @pytest.mark.parametrize(
     ("lora", "task", "env", "expected"),
     [
-        # no switch set: up to 10 s, and one dense step for a 6 s image job
-        (_LIGHTX2V, "t2va", {}, SolSchedule(max_frames=243, max_frames_text=243, one_dense_step_frames=(158,))),
+        # no switch set: up to 10 s, and one dense step for a 6 s or 10 s image job
+        (_LIGHTX2V, "t2va", {}, SolSchedule(max_frames=243, max_frames_text=243, one_dense_step_frames=(158, 243))),
         (_LIGHTX2V, "t2va", {"H3_SOL_DENSE_STEPS": "2"}, SolSchedule(max_frames=243, max_frames_text=243)),
         (_LIGHTX2V, "t2va", {"H3_SOL_ATTN": "0"}, None),
         (_LIGHTX2V, "ref2va", {}, None),
@@ -121,7 +121,8 @@ def test_hyperflow_default_reaches_10_s_only_for_text_jobs(monkeypatch, env, num
     [
         ({}, 158, True, 1),  # a 6 s image job
         ({}, 158, False, 2),  # a 6 s text job
-        ({}, 243, True, 2),  # a 10 s image job
+        ({}, 243, True, 1),  # a 10 s image job
+        ({}, 243, False, 2),  # a 10 s text job
         ({}, 124, True, 2),  # a length that was not checked
         ({"H3_SOL_DENSE_STEPS": "2"}, 158, True, 2),  # the switch wins
         ({"H3_SOL_DENSE_STEPS": "0"}, 158, True, 0),
