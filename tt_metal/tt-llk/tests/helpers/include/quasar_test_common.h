@@ -7,6 +7,7 @@
 #include <cstdint>
 
 #include "ckernel_trisc_common.h"
+#include "llk_defs.h"
 #include "llk_math_common.h"
 #include "perf.h"
 #include "tensor_shape.h"
@@ -70,6 +71,19 @@ inline void perf_math_clear_srca_per_face_then_srcb_once(std::uint32_t srca_per_
     _perf_math_loop_clear_valid<true /*clear_a*/, false /*clear_b*/>(srca_per_face_count);
     _perf_math_loop_clear_valid<false /*clear_a*/, true /*clear_b*/>(srcb_once_count);
 }
+
+namespace test_utils
+{
+/**
+ * @brief Whether a unary op runs no SFPU code: typecast_tile and typecast_tile_init skip Float16_b <-> Float32, since
+ * the 32-bit DEST and the packer do that conversion.
+ */
+inline constexpr bool is_unary_sfpu_no_op(SfpuType op, DataFormat in_format, DataFormat out_format)
+{
+    return op == SfpuType::typecast && ((in_format == DataFormat::Float16_b && out_format == DataFormat::Float32) ||
+                                        (in_format == DataFormat::Float32 && out_format == DataFormat::Float16_b));
+}
+} // namespace test_utils
 
 template <ckernel::dest_dvalid_client thread>
 inline void set_up_fpu_to_pack_dest_dvalid_chain()
