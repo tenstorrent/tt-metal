@@ -7,6 +7,8 @@
   embedding term on every stream).
 - test_checkpoint_has_mtp_view: the MTP view of a checkpoint holds the 31 head tensors with their head-relative names.
 - test_mtp_generation_runs_and_matches_greedy, test_traced_mtp_matches_eager: the whole MTP path, eager and traced.
+- test_row_split_fills_the_mtp_heads_prompt_context: a row-split prefill leaves the head's KV / QSA state over the
+  prompt on the user's chip as a slot prefill's MTP pass does (eager and traced split steps), its logits unchanged.
 """
 
 import pytest
@@ -244,3 +246,90 @@ def test_chained_mtp_generation_traced_matches_eager_and_greedy(mesh_device):
     assert torch.equal(traced.tokens, eager.tokens), "traced chained MTP tokens differ from eager"
     assert traced.decode_steps == eager.decode_steps
     gen.release_trace()
+
+
+SPLIT_HEAD_PCC = 0.99  # the head's caches after a row split vs after a slot prefill (bf16, different chunking)
+
+
+@torch.no_grad()
+@parametrize_galaxy(trace_region_size=TRACE_REGION_SIZE)
+@pytest.mark.timeout(4 * 3600)
+@pytest.mark.skipif(ON_SIMULATOR, reason="sparse_sdpa: hardware only")
+def test_row_split_fills_the_mtp_heads_prompt_context(mesh_device):
+    """Task 146: prefill_slot_split runs the MTP head over the prompt in every split step (Qwen38FlashNextModel.
+    _split_runs_mtp), so the user's chip holds the head's KV rows and indexer blocks of the prompt as after a slot
+    prefill with the head's prompt pass (_mtp_prefill_pass). On the split stack of test_slot_split_prefill (budget 1024,
+    a 2109-token prompt: dense and sparse steps, ending inside a QSA block), one user in slot 6:
+    - reference: the head's state after prefill_slots(P) at positions 0 .. n - 2 (the slot prefill leaves the last
+      prompt position to the first draft);
+    - another prompt Q prefilled into the slot overwrites it; then the split of P (eager, then a trace replay of its
+      steps, after another Q) must give the reference back (PCC >= SPLIT_HEAD_PCC on every KV group and the indexer's
+      complete blocks), with no program compiled after the warm-up;
+    - control, mtp_split_prompt off (split traces released): the split of P after Q leaves the head's state at Q's;
+    - the split's logits are the same with and without the head (it writes only its own caches)."""
+    from models.demos.qwen38_flash_next.tests.test_slot_split_prefill import _model as split_model
+
+    model, _, cfg = split_model(mesh_device)
+    _, sd = _mtp_state(cfg)
+    model.load_mtp(StateDictCheckpoint(sd))
+    rows, cols = mesh_device.shape
+    slot, n = 6, 2109
+    r, c = divmod(slot, cols)
+    g = torch.Generator().manual_seed(61)
+    prompt = torch.randint(0, cfg.vocab_size, (n,), generator=g)
+    other = torch.randint(0, cfg.vocab_size, (n + 64,), generator=g)  # Q: covers every position P's state uses
+    print(f"warm-up: prefill {model.warm_up_prefill()}")  # the head's split programs too (it is loaded)
+    attention = model.mtp.layer.attention
+    ratio = attention.indexer.cfg.compress_ratio
+
+    def head_state():
+        """The head's KV rows 0 .. n - 2 of every KV group and its complete indexer blocks before n - 1, on chip (r,
+        c) -> [tensors]."""
+        chip = r * cols + c
+        out = [
+            ttnn.to_torch(ttnn.get_device_tensors(cache.rows)[chip]).float()[0, 0, : n - 1]
+            for cache in attention.kv_caches
+        ]
+        blocks = ttnn.to_torch(ttnn.get_device_tensors(attention.indexer._block_cache)[chip]).float()
+        return out + [blocks[0, 0, : (n - 1) // ratio]]
+
+    def compare(got, want, what):
+        scores = [pcc(a, b) for a, b in zip(got, want)]
+        print(f"{what}: PCC per KV group / indexer blocks {[f'{p:.5f}' for p in scores]}")
+        return scores
+
+    def free():
+        model.slots.free(slot)
+
+    model.prefill_slots({slot: prompt})
+    reference = head_state()
+    free()
+    model.prefill_slots({slot: other})
+    q_state = head_state()
+    free()
+    assert min(compare(q_state, reference, "Q vs reference (must differ)")) < SPLIT_HEAD_PCC
+
+    programs = mesh_device.num_program_cache_entries()
+    logits_on = model.prefill_slot_split(slot, prompt)  # eager steps, then their capture (every key is warm)
+    assert min(compare(head_state(), reference, "row split (eager) vs slot prefill")) >= SPLIT_HEAD_PCC
+    free()
+    model.prefill_slots({slot: other})
+    free()
+    replays = model.split_trace.replays if model.split_trace is not None else 0
+    model.prefill_slot_split(slot, prompt)  # the captured steps replay
+    if model.split_trace is not None:
+        assert model.split_trace.replays > replays, "the second split should replay its captured steps"
+    assert min(compare(head_state(), reference, "row split (traced) vs slot prefill")) >= SPLIT_HEAD_PCC
+    assert mesh_device.num_program_cache_entries() == programs, "a program compiled after the warm-up"
+    free()
+
+    if model.split_trace is not None:  # captured with the head: a split without it needs its own traces
+        model.split_trace.release()
+    model.mtp_split_prompt = False
+    model.prefill_slots({slot: other})
+    free()
+    logits_off = model.prefill_slot_split(slot, prompt)
+    for got, want in zip(head_state(), q_state):
+        assert torch.equal(got, want), "without the head in the split, its caches must keep Q's state"
+    assert torch.equal(logits_on, logits_off), "the head in the split changed the split's logits"
+    free()

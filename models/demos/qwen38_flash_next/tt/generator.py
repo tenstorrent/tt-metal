@@ -390,7 +390,9 @@ class Qwen38FlashNextGenerator:
                 if not p.greedy:
                     first[i] = self.sampler.from_logits(s, p, prefill_logits[i])[0]
         prefill_s = time.perf_counter() - t0
-        assert not mtp or self.last_prefill_path == "slots", "MTP drafts: the row-split prefill has no MTP pass yet"
+        assert (
+            not mtp or self.last_prefill_path == "slots"
+        ), "MTP drafts: the row-split prefill keeps no last prompt residual (no first draft)"
         n = len(prompts)
         out = [[int(t)] for t in first]
         done = [int(t) in eos and stop_at_eos or max_new_tokens == 1 for t in first]

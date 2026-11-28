@@ -606,6 +606,13 @@ class Qwen38FlashNextModel:
         self.row_reads_one_chip = True
         self.row_read_mesh = run_config.row_read_mesh
         self.plain_read_cq = run_config.plain_read_cq  # tt/slot_trace.py: a traced plain step's id read on READ_CQ
+        # With the MTP head loaded (one user per chip), each row-split prefill step also runs the head over its tokens
+        # (_prefill_split_step, Qwen38MtpHead.prefill_split), so a row-split user's chip holds the head's KV and QSA
+        # state over its prompt, as a slot prefill's MTP pass leaves it; without it the head drafts that request with
+        # another request's (or no) prompt context, which lowers its acceptance on every step. On by default (one more
+        # attention layer of the 48 per split step); off: the split runs the main layers only (the head's prompt
+        # context missing), for comparing acceptance on the Galaxy. Fixed once a split step is captured (split_trace.py).
+        self.mtp_split_prompt = True
         # A traced speculative step accepts on device (tt/accept_device.py): the GDN slot selection, the chain's select,
         # position state and first tokens come from the picks and drafts in an accept trace replayed after the MTP
         # trace, and the chain is enqueued before the host reads anything (tt/spec_trace.py). Galaxy 2026-11-27: 48L e2e
@@ -1879,6 +1886,11 @@ class Qwen38FlashNextModel:
         caches of its chip, its GDN state, PLE conv history and n-gram context), so decode_slots continues it.
         tokens: host ids [n] -> host logits [vocab] of the prompt's last token.
 
+        With the MTP head loaded, the head runs over the prompt in every step too (_split_runs_mtp): the user's chip
+        then holds the head's KV and QSA state over the prompt, its last position paired with a pad token (that pair's
+        next token is the first output token, not known during the split). No last prompt residual is kept, so there is
+        no first draft (mtp_first_draft); the first verify step of the user brings no drafts, its later steps draft.
+
         The split runs on every chip: it overwrites every chip's attention caches and the GDN / PLE state of the user's
         column on every mesh row. So no other slot may be in use: a live user in another slot is refused (ValueError,
         before any state changes); free the slots of finished users first (Qwen38FlashNextForCausalLM frees the slots
@@ -2014,6 +2026,21 @@ class Qwen38FlashNextModel:
                 keys.setdefault(key, (n, i))
         return keys
 
+    def _split_runs_mtp(self):
+        """Whether a row-split step also runs the MTP head over its tokens: the head loaded, one user per chip and
+        mtp_split_prompt."""
+        on = getattr(self, "mtp_split_prompt", False)  # (stand-ins built without __init__ have none: off)
+        return on and getattr(self, "mtp", None) is not None and getattr(self, "slots", None) is not None
+
+    def _split_layers(self):
+        """The decoder layers a row-split step runs: the main layers, then the MTP head's when it runs too
+        (_split_runs_mtp). Their host effects are a trace replay's (split_trace.py)."""
+        return [*self.layers, self.mtp.layer] if self._split_runs_mtp() else list(self.layers)
+
+    def _split_attention(self):
+        """The attention of the attention layers a row-split step runs (their prefill caches are freed after it)."""
+        return [layer.attention for layer in self._split_layers() if not layer.is_linear]
+
     def _row_split_mesh(self):
         """The row split's mesh helpers, built once with their constants (row weights, the GDN layers' identity
         states) up front, so that no step allocates them -> RowSplitMesh."""
@@ -2043,7 +2070,7 @@ class Qwen38FlashNextModel:
         finally:
             # As prefill_slots: a decode trace replayed after the split may overwrite what the indexers keep (a split
             # step's own tails and RoPE are its persistent step inputs, not these caches).
-            _free_prefill_caches([layer.attention for layer in self.layers if not layer.is_linear])
+            _free_prefill_caches(self._split_attention())
         return logits
 
     def _split_last_token(self, h, step):
@@ -2064,7 +2091,9 @@ class Qwen38FlashNextModel:
 
     def _prefill_split_step(self, step, n_layers=None):
         """One row-split step through every layer (the first n_layers: warm-up) -> residual [1, 1, C, 4H] (row r: its
-        chunk)."""
+        chunk). With _split_runs_mtp the MTP head then runs on that residual and the next tokens (its pairs at the
+        step's positions; the prompt's last position pairs with a pad token, its next token is not known yet), writing
+        only its own caches; the warm-up runs it too, so its programs exist before any capture."""
         # The step's inputs go into persistent buffers (RowSplitStep.input; not freed here).
         row_ids = step.row_ids()
         ids = step.input("token_ids", lambda s: s.row_ids().to(torch.int32), ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
@@ -2093,6 +2122,14 @@ class Qwen38FlashNextModel:
                 )
                 ttnn.deallocate(h)
                 h = out
+            if self._split_runs_mtp():  # the head over the step's tokens: its KV and QSA state over the prompt
+                mtp_ids = step.input(
+                    "mtp_token_ids",
+                    lambda s: s.mtp_row_ids().to(torch.int32),
+                    ttnn.uint32,
+                    layout=ttnn.ROW_MAJOR_LAYOUT,
+                )
+                self.mtp.prefill_split(h, step.mtp_row_ids(), mtp_ids, step, PREFILL_CHUNK, rope)
             return h
         finally:
             for t in full.values():  # the step inputs (cos, sin) stay: persistent buffers
@@ -3525,9 +3562,10 @@ class Qwen38FlashNextModel:
             for layer in layers:
                 begun.append(layer)
                 layer.begin_slot_split(0)
+            head = [self.mtp.layer] if self._split_runs_mtp() else []  # _prefill_split_step runs it too
             for j in sorted({0, i}):
                 plan = steps[j]
-                for layer in layers:  # the indexers continue from the step's start (the steps between are skipped)
+                for layer in (*layers, *head):  # the indexers continue from the step's start (the steps between skip)
                     if not layer.is_linear:
                         layer.attention.indexer._pos = plan.start
                 step = RowSplitStep(
@@ -3552,7 +3590,7 @@ class Qwen38FlashNextModel:
         finally:
             for err in self._end_slot_split(begun, 0, completed=False):
                 logger.error(f"row-split warm-up: cleanup failed: {err!r}")
-            _free_prefill_caches([layer.attention for layer in self.layers if not layer.is_linear])
+            _free_prefill_caches(self._split_attention())
 
     def _warm_qsa_pass(self, start, n):
         """The layers up to the first attention layer on a pass of n tokens from start, with one user (slot 0) taking

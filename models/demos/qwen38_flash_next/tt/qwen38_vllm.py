@@ -300,8 +300,10 @@ class Qwen38FlashNextForCausalLM:
         self._verify_traces = {}  # width -> SlotVerifyTrace
         self._spec_steps = {}
         self._spec_joined = set()  # chip slots whose MTP head has its pair at the last prompt position (SpecSteps.join)
-        # Chip slots prefilled by a whole row split, which runs no MTP prompt pass and keeps no last prompt residual
-        # (mtp_first_draft would fail or read another request's): no join, their drafts come from the verify steps.
+        # Chip slots prefilled by a whole row split: the split runs the MTP head over the prompt (the head's KV and QSA
+        # state, Qwen38FlashNextModel._split_runs_mtp) but keeps no last prompt residual (mtp_first_draft would fail or
+        # read another request's), so no join: the head's last prompt position keeps the split's pad pair, and the
+        # slot's drafts come from its verify steps (its first step has none, as every new request's).
         self._spec_no_prompt_pass = set()
         self._spec_drafts = {}  # vLLM slot -> next drafts, from the last step (take_spec_drafts)
         self._spec_plain_reason = None  # why the last speculative step ran plainly (logged when it changes)
@@ -797,8 +799,8 @@ class Qwen38FlashNextForCausalLM:
                 raise RuntimeError(f"vLLM slot {slot} at position {int(start_pos[slot])}, the model at {position}")
             drafts = [] if spec_tokens is None or spec_tokens[slot] is None else [int(t) for t in spec_tokens[slot]]
             if cs not in self._spec_joined and cs in self._spec_no_prompt_pass:
-                # A whole row split: no head prompt state to pair with; its first step is a 0-draft row, its later
-                # drafts come from the verify steps (with the head's prompt context missing: fewer accepted).
+                # A whole row split: no last prompt residual to pair with; its first step is a 0-draft row, its later
+                # drafts come from the verify steps (the split filled the head's prompt context).
                 self._spec_joined.add(cs)
                 drafts = []
             elif cs not in self._spec_joined:
