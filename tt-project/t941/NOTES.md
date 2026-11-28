@@ -33,8 +33,29 @@ Jobs:
   died in the audio decode (`audio CCL is not prepared for this decoder/shape; warm before capture`,
   vocoder_ltx.py:497): a second clip length's first decode while the 6 s audio trace was live. Its rows:
   `out/a/results.<T0>.jsonl`. Chain `chain941h` stopped by pid before plan b.
-- chain `chain941i` (fixed driver), launched 01:51 PST 11-28: plan a then plan b. Read
-  `tt-project/t941/chain941i.results` and `state/runs/3391/chain941i.rc`.
+- chain `chain941i` (fixed driver), launched 01:51 PST 11-28: plan a then plan b.
+- broker job 035 (plan a, head A, 01:50:53-01:53:41 PST): FAILED, and not on the driver. Rows `out/a/results.jsonl`:
+  the 10 s over-limit clip ran all dense (24.7 s, first clip), text and image 6 s ran [dense, dense, sparse, sparse]
+  with audio decoded untraced. Then the audio decode traces of 6 s and 10 s were captured and replayed (the state the
+  pipeline's own `_capture_audio` warm-up makes), and the next 6 s clip threw on its first sparse step:
+  `TT_THROW: Statically allocated circular buffers in program 7824 clash with L1 buffers on core range
+  [0-0 - 10-3]. L1 buffer allocated at 1467648 and static circular buffer region ends at 1474944`
+  (program.cpp:2725, from `ttnn.transformer.sparse_ring_sdpa`, attention_minimax_h3.py:356). The Sol op was 7,296
+  bytes of L1 short. Log `/var/log/tt-device-broker/2026-11-28_095043_035.log` line 407.
+  With one audio trace live (job 033) four timed 6 s Sol clips ran. Which allocation holds that L1 is not known.
+  A server that alternates 6 s and 10 s clips reaches the two-trace state (sulphur's `_h3_guard_audio_trace` keeps
+  both), so a Sol default can throw there; `H3_SOL_ATTN=0` is the way out. The same Sol op serves 10Eros-Max.
+- broker job 037 (plan b): cancelled by me while queued (it would have captured three audio traces); chain941i
+  stopped by pid. `chain941i.done` was written by the kill and removed.
+- chain `chain941j`, plan c on head B 26121cf25773 (one job, launched about 02:35 PST 11-28): first clips with
+  audio untraced (11 s over the limit, 10 s text and image, 6 s text and image); then each length timed twice per
+  cell with only its own audio trace live (10 s, then 6 s); `H3_SOL_ATTN=0` at 6 s; then, as rows only, the
+  two-trace state again: a dense clip, a Sol clip, and after an error a Sol clip once the traces are released.
+  `l1` rows give the allocator's free L1 at each stage. Read `out/c/results.jsonl` (rows `error`, `speed`,
+  `checks_end`, `probe`, `verdict`), `tt-project/t941/chain941j.results` and `state/runs/3391/chain941j.rc`.
+  A pass means: both cells work with one audio trace per process. The `probe` row says whether the two-trace state
+  still breaks Sol and whether releasing the audio traces cures it (the cheap fix: hold one audio trace while a
+  Sol request is in force, or free L1 for the op).
 
 ## Landing
 

@@ -10,6 +10,10 @@ T941_PLAN=b (the commit whose default covers 10 s): text and image jobs at 10 s 
 by default, an 11 s clip (over the limit) runs every step dense, H3_SOL_ATTN=0 is dense.
 Every shape's first clip (untimed) runs before any audio trace exists, the longest first, as a server's warm-up does;
 then the audio traces are captured and the timed clips run. Every unit is a line of T941_ROOT/results.jsonl.
+T941_PLAN=c (the 10 s commit again, after job 035: with the audio decode traces of 6 s and 10 s both live, the Sol op
+had no room for its circular buffers in L1 and threw on a 6 s clip's first sparse step): each length is timed with
+only its own audio trace live (10 s, then 6 s), an 11 s clip runs dense, H3_SOL_ATTN=0 is dense; then, last and as
+rows only, the two-trace state again: a dense clip, a Sol-Attn clip, and a Sol-Attn clip after the traces' release.
 """
 
 from __future__ import annotations
@@ -24,6 +28,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
+import ttnn
 from loguru import logger
 from PIL import Image
 
@@ -35,8 +40,8 @@ from models.tt_dit.tests.models.minimax_h3.common import GALAXY_MESHES
 from models.tt_dit.tests.models.minimax_h3.common_av import weights_dir
 
 PLAN = os.environ["T941_PLAN"]
-LIMIT_S = {"a": 6, "b": 10}[PLAN]
-OVER_S = LIMIT_S + (4 if PLAN == "a" else 1)  # a clip over the limit: 10 s for plan a, 11 s for plan b
+LIMIT_S = {"a": 6, "b": 10, "c": 10}[PLAN]
+OVER_S = LIMIT_S + (4 if PLAN == "a" else 1)  # a clip over the limit: 10 s for plan a, 11 s for plans b and c
 DEADLINE = float(os.environ["T941_DEADLINE"])  # epoch: no gen starts that would run past it
 OUT = Path(os.environ["T941_ROOT"])
 KEYS = Path(os.environ["T941_KEYS"])
@@ -214,6 +219,133 @@ def _plan(pipeline):
     )
 
 
+def _first(error) -> str:
+    """An error's text before its backtrace, on one line."""
+    text = str(error).split("backtrace")[0]
+    return " | ".join(line.strip() for line in text.splitlines() if line.strip())[:500]
+
+
+def _l1(pipeline, label):
+    """Free L1 as the allocator reports it: a row only, it never fails the job."""
+    try:
+        device = pipeline.mesh_device
+        view = ttnn.get_memory_view(device, ttnn.BufferType.L1)
+        fields = ("total_bytes_per_bank", "total_bytes_allocated_per_bank", "total_bytes_free_per_bank")
+        row = {name: getattr(view, name, None) for name in fields + ("largest_contiguous_bytes_free_per_bank",)}
+        _rec(kind="l1", label=label, programs=device.num_program_cache_entries(), **row)
+    except Exception as error:  # noqa: BLE001
+        _rec(kind="l1", label=label, error=_first(error))
+
+
+def _audio_traces(pipeline, lengths):
+    """Leaves the audio decode traces of exactly these lengths live: release all, decode each length untraced (a
+    capture beside a live trace needs its length warmed before any capture), capture each, replay each once."""
+    decoder = pipeline._prepare_audio_decoder()
+    decoder.release_trace()
+    channels = pipeline.audio_config["latent_channels"]
+    for traced in (False, True, True):
+        for seconds in sorted(lengths):
+            decoder(torch.zeros(2, channels, audio_latent_num_frames(get_num_frames(seconds))), traced=traced)
+    _rec(kind="audio_traces", traced=True, lengths_s=sorted(lengths))
+    _l1(pipeline, f"audio traces of {sorted(lengths)} s")
+
+
+def _timed(pipeline, rows, cell, seconds, keys, flags):
+    """Two timed clips of a default cell. A device error (job 035's L1 clash) is a row and a problem, not the end."""
+    try:
+        for _ in range(2):
+            row = _gen(pipeline, cell, seconds, keys, estimate=seconds + 10, timed=True, flags=flags, sol=True)
+            rows.setdefault(cell, []).append(row)
+    except RuntimeError as error:
+        _rec(kind="error", cell=cell, error=_first(error))
+        PROBLEMS.append(f"{cell}: {_first(error)}")
+
+
+def _plan_c(pipeline):
+    text = {}
+    image = {
+        n: Image.open(KEYS / f"key_{f}.png").convert("RGB") for n, f in (("image", "first"), ("last_image", "last"))
+    }
+    limit = get_num_frames(LIMIT_S)
+    schedule = pipeline._requested_sol_schedule()
+    _rec(kind="default", schedule=repr(schedule), limit_frames=limit)
+    assert schedule == SolSchedule(max_frames=limit), schedule
+    assert pipeline.trace_audio, "the audio decode is not traced: this plan would test nothing"
+
+    cells = [
+        (f"t2v_{OVER_S}s_over_limit", OVER_S, text, DENSE),
+        ("t2v_10s_default", 10, text, SPARSE),
+        ("fl2v_10s_default", 10, image, SPARSE),
+        ("t2v_6s_default", 6, text, SPARSE),
+        ("fl2v_6s_default", 6, image, SPARSE),
+    ]
+    _l1(pipeline, "loaded")
+    pipeline.trace_audio, pipeline._warming_audio_trace = False, True
+    for cell, seconds, keys, flags in cells:
+        _gen(pipeline, cell, seconds, keys, estimate=90, timed=False, flags=flags, sol=True)
+    pipeline.trace_audio, pipeline._warming_audio_trace = True, False
+    _l1(pipeline, "first clips, no audio trace")
+
+    rows = {}
+    for length in (10, 6):  # each length with only its own audio trace live
+        _audio_traces(pipeline, [length])
+        for cell, seconds, keys, flags in cells[1:]:
+            if seconds == length:
+                _timed(pipeline, rows, cell, seconds, keys, flags)
+
+    os.environ["H3_SOL_ATTN"] = "0"
+    off = _gen(pipeline, "t2v_6s_off", 6, text, estimate=60, timed=False, flags=OFF, sol=False)
+    off = _gen(pipeline, "t2v_6s_off", 6, text, estimate=16, timed=True, flags=OFF, sol=False)
+    if len(rows.get("t2v_6s_default", [])) == 2:
+        on = rows["t2v_6s_default"][-1]
+        if off["digest"] == on["digest"]:
+            PROBLEMS.append("H3_SOL_ATTN=0 gave the default's clip")
+        if not _sparse_ms(on) < 0.9 * _sparse_ms(off):
+            PROBLEMS.append(
+                f"the default's sparse forwards take {_sparse_ms(on)} ms against {_sparse_ms(off)} ms dense"
+            )
+        _rec(
+            kind="speed",
+            cell=on["cell"],
+            sol_wall_s=on["wall_s"],
+            off_wall_s=off["wall_s"],
+            sol_sparse_ms=_sparse_ms(on),
+            off_sparse_ms=_sparse_ms(off),
+        )
+    _rec(kind="checks_end", problems=list(PROBLEMS))
+
+    # Job 035's state, last, as rows only (no problem of this job's verdict): the audio traces of 6 s and 10 s both
+    # live, which the pipeline's own warm-up and a server that alternates the two lengths reach.
+    probe = {"kind": "probe", "audio_traces_s": [6, 10]}
+    problems = list(PROBLEMS)
+    try:
+        if time.time() + 60 > DEADLINE:
+            raise _OutOfTime("probe")
+        _audio_traces(pipeline, [6, 10])
+        dense = _gen(pipeline, "probe_t2v_6s_off_two_traces", 6, text, estimate=16, timed=True, flags=OFF, sol=False)
+        probe.update(dense_ok=True, dense_wall_s=dense["wall_s"])
+        del os.environ["H3_SOL_ATTN"]
+        try:
+            sol = _gen(
+                pipeline, "probe_t2v_6s_default_two_traces", 6, text, estimate=30, timed=False, flags=SPARSE, sol=True
+            )
+            probe.update(sol_ok=True, sol_wall_s=sol["wall_s"])
+        except RuntimeError as error:
+            probe.update(sol_ok=False, sol_error=_first(error))
+            _l1(pipeline, "after the Sol-Attn error")
+            pipeline._prepare_audio_decoder().release_trace()
+            _l1(pipeline, "audio traces released")
+            again = _gen(
+                pipeline, "probe_t2v_6s_default_released", 6, text, estimate=30, timed=False, flags=SPARSE, sol=True
+            )
+            probe.update(sol_after_release_ok=True, sol_after_release_wall_s=again["wall_s"])
+    except (RuntimeError, _OutOfTime) as error:
+        probe.update(stopped=_first(error) or type(error).__name__)
+    probe["problems"] = PROBLEMS[len(problems) :]
+    del PROBLEMS[len(problems) :]
+    _rec(**probe)
+
+
 @pytest.mark.timeout(10800)
 @pytest.mark.parametrize(
     ("mesh_device", "device_params"), [GALAXY_MESHES[0]], indirect=["mesh_device", "device_params"]
@@ -237,7 +369,7 @@ def test_t941(mesh_device):
     )
     _rec(kind="load", load_s=round(time.perf_counter() - t, 1), plan=PLAN, job=os.environ.get("T941_JOB"))
     try:
-        _plan(pipeline)
+        (_plan_c if PLAN == "c" else _plan)(pipeline)
     except _OutOfTime as stop:
         _rec(kind="out_of_time", at=str(stop))
         pytest.fail(f"out of time before {stop}")
