@@ -147,6 +147,16 @@ A_S2_X3 = 49_152
 A_S2_FREE = (A_S2_ROW + GROUP_BYTES // 2, A_S2_COL[1])  # what the second sender core's P2 never writes above its slot 0
 assert A_S2_COL[1] + GROUP_BYTES == ARENA_BYTES and A_S2_FREE[0] <= A_S2_FREE[1]
 NONE = 0xFFFF
+# Xa as ONE sender op a chip (AttnLayer(xa1=True) / HY4_P1_XA1=1; kernels/attn_xa_fan.cpp): on the query hub core,
+# above the folded lane landing (8 pages), a slot a chip for its whole Xa payload and a 64-byte counter cell a chip
+# (word 0 the arrival count, words 4..7 of chip 0's cell the fan-out's stamps, word 12 the sender's status). The core
+# is an attention core in P2, which keeps only its final partial at the arena's head.
+A_XA1_SLOTS, A_XA1_CNT = 90_112, 253_952
+XA1_SHARED, XA1_FULL = 3072, 5120  # [q_a 1024 | pool 512 | - 512 | statistic 1024] (| the 4 index-query tiles 2048)
+XA1_IDX_TILE = 6  # where the index-query tiles sit in Xa's staging then (XA_IDX_TILE = 12 in the default form)
+assert A_Q_LANES + (CHIPS // 4) * 4096 <= A_XA1_SLOTS and A_XA1_SLOTS + CHIPS * XA1_FULL <= A_XA1_CNT
+assert A_XA1_CNT + CHIPS * 64 <= ARENA_BYTES
+ST_XA1 = 0xE2 << 24  # the fan-out's status code (attn_xa_fan.cpp)
 # circular buffers of a merge core (kernels/attn_merge_*.cpp)
 M_ACC_O, M_ACC_MS, M_SEND_MS, M_SEND_O, M_SINK, M_FINAL, M_IN, M_T0_MS, M_T0_O, M_T1_MS, M_T1_O = range(11)
 VIRT = (6, 9)  # the landing core of the sends to "virtual" partners (one chip with host-written partners)
@@ -623,6 +633,7 @@ class AttnLayer:
         post_unicast=None,
         x4=None,
         link2=None,
+        xa1=None,
     ):
         """parse_only: every chip's sender is built parse-only (layer_common Sender(parse_page=...)): it writes its
         argument table as it read it to arena offset A_PARSE on the sender core and sends nothing; ``parsed`` then
@@ -975,6 +986,17 @@ class AttnLayer:
         if lane_fold is None:
             lane_fold = _os.environ.get("HY4_ATTN_LANE_FOLD") == "1"
         self.lane_fold = bool(lane_fold) and rows == L.ROWS and self.lay.cap == L.ROWS  # (never run on a 16-row layout)
+        # xa1 (8 rows on an 8-row layout, with the folded lane sum; HY4_P1_XA1=1 where the argument is not given): Xa
+        # as ONE sender op a chip instead of 2 to 4 (q_a, the statistic tile, the pool tile, the index tiles). Xa's
+        # time follows the number of ops, not the bytes (goal50/p1/NOTES.md 1.1: about 5 us an op: every op is a
+        # packet of every chip through every row link's router). The payload lands in a slot of the chip on the query
+        # hub core, and a data-movement kernel on that core's second processor (kernels/attn_xa_fan.cpp) copies each
+        # chip's pieces to where the separate ops land them, as the chips arrive, and then adds the counts the
+        # consumers wait for: the hubs', the units', the append's, the key's and the idx kernels' text and waits are
+        # unchanged, and every landing holds the same bytes.
+        if xa1 is None:
+            xa1 = _os.environ.get("HY4_P1_XA1") == "1"
+        self.xa1 = bool(xa1) and self.lane_fold
         # cb_over (HY4_ATTN_CB_OVER; default: on a 16-row layout): P2's attention cores hold their query pages and
         # partial buffers in the arena, in the range no core of the S-blocks has a role in: above the pre hub's, the
         # query hub's, the second site's and the idx cores' ranges (the pre hub's gate and the second site's streams
@@ -1383,27 +1405,44 @@ class AttnLayer:
         # by lane beside it on the query hub and read by nobody)
         row_tile, query_out = lay.row_tile, lay.query_out
         assert self.rows != L.ROWS or (4 * row_tile, query_out) == (2048, QUERY_OUT)
-        op_qa = sender.op(
-            self.at(lay.xa),
-            2 * row_tile,
-            2 * row_tile,
-            QUERY_HUB,
-            self.at(lay.q_x) + 2 * chip * row_tile,
-            self.aword(W_QA),
-            routes,
-            own=True,
-        )
-        stat_bytes = STAT_PAGE // 4 if self.lane_fold else STAT_PAGE
-        op_stat = sender.op(
-            self.at(lay.xa) + 4 * row_tile,
-            stat_bytes,
-            stat_bytes,
-            QUERY_HUB,
-            self.at(lay.q_lanes) + self.lane_slot(chip),
-            self.aword(W_LANES),
-            routes,
-            own=True,
-        )
+        xa1 = self.xa1
+        if xa1:
+            # ONE op: the head of the staging as the pre hub fills it, into the chip's slot on the query hub core,
+            # counted in the chip's own word there (attn_xa_fan.cpp)
+            xa1_bytes = XA1_FULL if self.index_query else XA1_SHARED
+            assert (2 * row_tile, STAT_PAGE // 4, P.IDX_TILES * row_tile) == (1024, 1024, XA1_FULL - XA1_SHARED)
+            op_xa = sender.op(
+                self.at(lay.xa),
+                xa1_bytes,
+                min(t.chunk, xa1_bytes),
+                QUERY_HUB,
+                self.at(A_XA1_SLOTS) + chip * xa1_bytes,
+                self.at(A_XA1_CNT + 64 * chip),
+                routes,
+                own=True,
+            )
+        else:
+            op_qa = sender.op(
+                self.at(lay.xa),
+                2 * row_tile,
+                2 * row_tile,
+                QUERY_HUB,
+                self.at(lay.q_x) + 2 * chip * row_tile,
+                self.aword(W_QA),
+                routes,
+                own=True,
+            )
+            stat_bytes = STAT_PAGE // 4 if self.lane_fold else STAT_PAGE
+            op_stat = sender.op(
+                self.at(lay.xa) + 4 * row_tile,
+                stat_bytes,
+                stat_bytes,
+                QUERY_HUB,
+                self.at(lay.q_lanes) + self.lane_slot(chip),
+                self.aword(W_LANES),
+                routes,
+                own=True,
+            )
         # (x3_parts = 2: the first half from this sender, the second from the chip's second sender core on link 1)
         x3_split = self.x3_parts == 2 and self.early_q and bool(routes)
         x3_first = query_out // 2 if x3_split else query_out
@@ -1436,13 +1475,13 @@ class AttnLayer:
                 own=True,
             )
             x3_args = [self.noc_word(SENDER2), self.at(A_S2_X3), Sender.bit(op_x3b), x3_first]
-        xa_bits = Sender.bit(op_qa) | Sender.bit(op_stat)
+        xa_bits = Sender.bit(op_xa) if xa1 else Sender.bit(op_qa) | Sender.bit(op_stat)
         # the chip's pool tile: a tile column of the raw latent row to the append core of every chip, or (full
         # layers, chips 18..21) of the raw index key to the key core of every chip. (Chip 22's tile, the head
         # weights, has no op yet: PLAN.md section 21.)
         pool = L.pool_of(chip, self.full) if self.append is not None else None
         has_pool = pool is not None and pool[0] in ("kv", "key")
-        if has_pool:
+        if has_pool and not xa1:
             core, landing = (APPEND, lay.ap_raw) if pool[0] == "kv" else (KEY, lay.key_raw)
             op_pool = sender.op(
                 self.at(lay.xa) + 2 * row_tile,
@@ -1461,6 +1500,7 @@ class AttnLayer:
             if (L.pool_of(chip, True) or ("", 0))[0] == "head_w":
                 assert not has_pool
                 has_pool = True
+            if (L.pool_of(chip, True) or ("", 0))[0] == "head_w" and not xa1:
                 op_w = sender.op(
                     self.at(lay.xa) + 2 * row_tile,
                     row_tile,
@@ -1473,17 +1513,18 @@ class AttnLayer:
                 )
                 xa_bits |= Sender.bit(op_w)
             idx_bytes = P.IDX_TILES * row_tile
-            op_idx = sender.op(
-                self.at(lay.xa) + XA_IDX_TILE * row_tile,
-                idx_bytes,
-                idx_bytes,
-                IDX,
-                self.at(lay.idx_land) + chip * idx_bytes,
-                self.aword(W_IDX),
-                routes,
-                own=True,
-            )
-            xa_bits |= Sender.bit(op_idx)
+            if not xa1:
+                op_idx = sender.op(
+                    self.at(lay.xa) + XA_IDX_TILE * row_tile,
+                    idx_bytes,
+                    idx_bytes,
+                    IDX,
+                    self.at(lay.idx_land) + chip * idx_bytes,
+                    self.aword(W_IDX),
+                    routes,
+                    own=True,
+                )
+                xa_bits |= Sender.bit(op_idx)
 
         desc = ttnn.ProgramDescriptor(kernels=[], semaphores=[], cbs=[])
         io = []
@@ -1517,7 +1558,9 @@ class AttnLayer:
             ]
             + ([self.noc_word(QUERY_HUB), self.rope.buffer_address(), P.PRE_HIDDEN_TILES] if self.index_query else []),
             defines=(
-                [("HY4A_PRE_IDX", str(P.PRE_IDX)), ("HY4A_XA_IDX_TILE", str(XA_IDX_TILE))] if self.index_query else []
+                [("HY4A_PRE_IDX", str(P.PRE_IDX)), ("HY4A_XA_IDX_TILE", str(XA1_IDX_TILE if xa1 else XA_IDX_TILE))]
+                if self.index_query
+                else []
             )
             + t.x_defines(self.x_planes),
         )
@@ -1577,6 +1620,8 @@ class AttnLayer:
         self.feeds[("p1", coord)] = [("attn_lane_sum.cpp", "lane landing", land_pages, land_pages)]
         desc.kernels = list(desc.kernels) + list(d.kernels) + [lane_sum]
         desc.cbs = list(desc.cbs) + list(d.cbs) + [land, total]
+        if xa1:
+            desc.kernels = list(desc.kernels) + [self._xa1_fan(xa1_bytes)]
         io += [self.query.weights, self.query.go]
         if self.append is not None:
             k, c, a_io = self._append_chip(coord)
@@ -1682,6 +1727,73 @@ class AttnLayer:
                 if str(kernel.kernel_source).endswith(("attn_append_compute.cpp", "attn_key_compute.cpp")):
                     kernel.defines = list(kernel.defines) + [("HY4_OPT_SIZE", level)]
         return desc, io
+
+    def _xa1_fan(self, slot_bytes):
+        """The fan-out kernel of Xa as one op (kernels/attn_xa_fan.cpp) on the query hub core's second processor: the
+        same on every chip (its sources are the chips that take part)."""
+        topo, lay = self.topo, self.lay
+        row_tile = lay.row_tile
+        none = 0xFFFFFFFF
+        hub = self.noc_word(QUERY_HUB)
+        n = len(topo.chips)
+        totals, sources = {}, []
+        for c in topo.chips:
+            chip = topo.chip(c)
+            pool = L.pool_of(chip, self.full)
+            core, where = none, 0
+            if pool is not None and pool[0] in ("kv", "key") and self.append is not None:
+                at, landing = (APPEND, lay.ap_raw) if pool[0] == "kv" else (KEY, lay.key_raw)
+                core, where = self.noc_word(at), self.at(landing) + pool[1] * row_tile
+                totals[(core, self.aword(W_POOL))] = totals.get((core, self.aword(W_POOL)), 0) + 1
+            elif pool is not None and pool[0] == "head_w" and self.index_query:
+                core, where = self.noc_word(IDX), self.at(lay.idx_w)
+                totals[(core, self.aword(W_IDXW))] = totals.get((core, self.aword(W_IDXW)), 0) + 1
+            sources += [chip, self.lane_slot(chip), core, where]
+        counts = [hub, self.aword(W_QA), n, hub, self.aword(W_LANES), n]
+        for (core, word), amount in totals.items():
+            counts += [core, word, amount]
+        if self.index_query:
+            counts += [self.noc_word(IDX), self.aword(W_IDX), n]
+        rt = ttnn.RuntimeArgs()
+        x, y = QUERY_HUB
+        rt[x][y] = (
+            [
+                n,
+                self.at(A_XA1_SLOTS),
+                slot_bytes,
+                self.at(A_XA1_CNT),
+                self.at(lay.q_x),
+                self.at(lay.q_lanes),
+                2 * row_tile,
+                2 * row_tile,
+                row_tile,
+                4 * row_tile,
+                STAT_PAGE // 4,
+                self.noc_word(IDX) if self.index_query else none,
+                self.at(lay.idx_land),
+                XA1_IDX_TILE * row_tile,
+                P.IDX_TILES * row_tile,
+                len(counts) // 3,
+            ]
+            + counts
+            + sources
+        )
+        return self._dm(
+            "attn_xa_fan.cpp",
+            tp.core_set([QUERY_HUB]),
+            rt,
+            ttnn.DataMovementProcessor.RISCV_1,
+            ttnn.NOC.NOC_0,
+        )
+
+    def read_xa1(self, coord, image=None):
+        """Xa as one op on a chip, from its arena: the 32 counter words (zero at rest), the fan-out's stamps (a
+        timing build: start, first arrival seen, last arrival's copies issued, counts added; wall-clock ticks)."""
+        image = self.read_arena(coord) if image is None else image
+        raw = np.frombuffer(self.arena_bytes(image, QUERY_HUB, A_XA1_CNT, CHIPS * 64), dtype=np.uint32).reshape(
+            CHIPS, 16
+        )
+        return {"counters": [int(v) for v in raw[:, 0]], "stamps": [int(v) for v in raw[0, 4:8]]}
 
     def _append_chip(self, coord):
         """(kernels, circular buffers, io tensors) of the latent append on the chip's append core (PLAN.md 17)."""
