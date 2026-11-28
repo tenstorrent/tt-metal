@@ -1,5 +1,32 @@
 # t940: step cache on Mystic Full (user msg #1346)
 
+## State at 14:45 PST 11-28 (run 3549, carry): 6 s text default LANDED (e97c7c730c4); 10 s text cell waits on its camera-motion run
+
+Landed: `e97c7c730c4` on origin/ltx-rt at 14:34 PST (d0d559511a56 rebased onto a55b182e028; 4 checks passed, lean
+lane pass, slop clean). `landed:` note posted; sulphur told (note 05d3f8c9970ee237).
+
+10 s text cell (candidate commit `4cba8ac104d7a99695a39018ce0e65e55bc69721`, branch head, NOT landed; 5 added lines:
+policy lists 10 s for Mystic Full, test asserts it; 210 host tests pass):
+- Speed (f243, jobs 186/189): 86.70 s -> 45.43 s a clip (1.91x), 24.4 of 49 steps reused.
+- Still-camera background rows (cam 0.01-0.10 px, so not camera-motion evidence): swim 0.112 -> 0.104 px a frame.
+- First pass PSNR against dense 29.1-33.7 dB; look at 4 of 5 det sheets: level with dense, content variants only.
+- Image pairs at 10 s (bg243, `out/f243/bg_fl2v.jsonl`): swim 0.790 -> 1.144 (x1.45), three of five x1.58-x2.70:
+  image jobs keep full steps (the candidate leaves keyframe requests dense).
+- VBench of the 20 f243 clips: exabox job 243323 (post940 of run 3513), not back at 14:41 PST. `python3 -I
+  tt-project/t940/sum940.py 243` prints it; `bash tt-project/t940/wait940.sh` says when all are scored.
+- Running: `chain940cam243` (detached under run 3549: `T940_CAMF=243 T940_CAMC=4cba8ac104d7... chain940cam.sh`),
+  rc file `tt-project/state/runs/3549/chain940cam243.rc`. Its first submits were refused by the FastH3 queue limit
+  ("two FastH3 jobs already wait on blx04"); it retries every 45 s, up to 160 times a job. It runs the cam1/cam2
+  prompts, seeds 0-4, arms `off` and `default` (variable unset) on the tree of 4cba8ac104d7, then bgstab, sheets,
+  VBench and `out/f243cam/summary.txt`.
+
+Next step when the chain ends: read `out/f243cam/summary.txt`, `bg.jsonl` (own-mask ratios beside the static share
+for pairs at 0.5 px a frame or more), `batch/run.log` (default arm: "step cache: reused N of 49 steps"), the VBench
+rows and the sheets; judge by the 6 s rule (swimming only when a look at flagged pairs confirms background motion
+dense lacks, or the mean ratio is outside dense's seed spread on 5 or more camera-motion pairs). Pass: slop, `ttp
+checks --target origin/ltx-rt --detach`, lean lane on the exact head, `ttp push --detach`, `landed:` note, note to
+sulphur, `f243/VERDICT.txt`. Fail: do not land, reset the branch to e97c7c730c4, say why.
+
 ## State at 13:58 PST 11-28 (run 3542, fix round 1 judged): camera-motion check PASS, d0d559511a56 handed back to review
 
 Both evidence gaps of review run 3535 are closed on the head itself (blx04 job 197, tree of d0d559511a56, 10 clips):
