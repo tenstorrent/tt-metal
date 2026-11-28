@@ -2,7 +2,8 @@
 # prep900.sh: what t900's blx04 jobs run on (CPU only, seconds; rerun after a driver edit).
 #  tree       /home/smarton/fasth3/data/t900/tree: models, tests and pytest files of the task branch at CODE
 #             (git archive), with the clip driver and fasth3_ab.py beside the H3 tests and the replay driver beside
-#             the op's tests; tree_ltx: the same of origin/ltx-rt (LTX), for the replay's ltx arm
+#             the op's tests; tree_head: CODE merged with ltx-rt as it moved during the task (HEADC, Python only:
+#             the binaries are the same), for run900.sh h243; tree_ltx: the same of origin/ltx-rt (LTX), for the replay's ltx arm
 #  binaries   worktrees/t900 (built at COMMIT.t900; its ttnn and tt_metal differ from BASE only in C1's kernel
 #             header) and worktrees/t764 (origin/ltx-rt's ttnn and tt_metal, built): no build here
 #  kernels    one runtime root per kernel arm under snap/ (mkroot900.py: links to the built tree, the op's kernel
@@ -21,9 +22,11 @@ CODE=b662fa9ea97e268444142c6a0e96a65e4d05694c
 BASE=f1316c9626c47cd0df58bfa6e3e6e67a017f73bc
 C1=7c3a74883b1d4df270eaa42babae57e698da6376
 LTX=d7b4928b5cae2cc9817e0cb2b1a2a41847d027fc
+HEADC=34080d83c2ff93e0583346a1608af9244f62073e
 [ "$(cat $D/COMMIT.t900)" = $CODE ] || { echo "[prep900] $B was built at $(cat $D/COMMIT.t900), not $CODE"; exit 3; }
 git -C $B diff --quiet $CODE -- ttnn tt_metal || { echo "[prep900] $B differs from $CODE in ttnn or tt_metal"; exit 3; }
 [ -z "$(git -C $B diff --name-only $BASE $CODE -- ttnn tt_metal | grep -v "^$KS/")" ] || { echo "[prep900] $CODE differs from $BASE outside $KS"; exit 3; }
+[ -z "$(git -C $G diff --name-only $CODE $HEADC -- ttnn tt_metal)" ] || { echo "[prep900] $HEADC differs from $CODE in ttnn or tt_metal"; exit 3; }
 git -C $BL diff --quiet $LTX -- ttnn tt_metal || { echo "[prep900] $BL differs from $LTX in ttnn or tt_metal"; exit 3; }
 mkdir -p $R/tmp $R/out $R/snap $R/k
 CF=ttnn/tt_lib/_internal/comparison_funcs.py
@@ -38,8 +41,11 @@ snap_tree() {  # <folder> <sha>
 }
 snap_tree $R/tree $CODE
 snap_tree $R/tree_ltx $LTX
+snap_tree $R/tree_head $HEADC
 put() { cp $D/$1 $2/.$1.new; mv $2/.$1.new $2/$1; }
 T=$R/tree/models/tt_dit/tests/models/minimax_h3
+put test_t900_drive.py $T; put fasth3_ab.py $T
+T=$R/tree_head/models/tt_dit/tests/models/minimax_h3
 put test_t900_drive.py $T; put fasth3_ab.py $T
 put test_t900_replay.py $R/tree/tests/nightly/blackhole/sdpa
 put test_t900_replay.py $R/tree_ltx/tests/nightly/blackhole/sdpa

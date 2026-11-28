@@ -4,6 +4,8 @@
 # (test_t900_drive.py): dense, sol22 (Sol preset 10eros-max: tau 1.13, 3 dense steps), sol10 (tau 1.97), sol10np
 # (tau 1.97, H3_SOL_POOLED=0), on the snapshot prep900.sh made of the task branch.
 #   run900.sh c243   the four arms, both jobs, on the base kernels (ltx-rt with #871's two commits)
+#   run900.sh h243   the four arms, text job, on the base kernels and the tree of HEADC: CODE merged with ltx-rt as it
+#                    moved during the task (006e48b30d3: #769's LoFi FF up and to_qkv by default; Python only)
 #   run900.sh e243   sol22, text job, on the c1 kernels (#904's cut): the "after" clips of #904's e2e pair, whose
 #                    "before" clips are c243's f243_t2v sol22 (same seeds)
 # Output: /home/smarton/fasth3/data/t900/out/<cell>/ (<arm>_s<seed>.mp4, .audio.npy, results.jsonl, done);
@@ -15,12 +17,14 @@ SET=${1:?set}
 G=/home/smarton/fasth3/tt-metal; D=$G/tt-project/t900; R=/home/smarton/fasth3/data/t900
 W=$R/tree; B=$G/tt-project/worktrees/t900
 CODE=b662fa9ea97e268444142c6a0e96a65e4d05694c
+HEADC=34080d83c2ff93e0583346a1608af9244f62073e
 KS=ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels
 T0=$(date +%s); END=$((T0 + 570))
 FRAMES=243
 case $SET in
   c243) K=base; PLAN='f243_t2v=dense,sol22,sol10,sol10np;f243_fl2v=dense,sol22,sol10,sol10np';;
   e243) K=c1; PLAN='f243_t2v_c1=sol22';;
+  h243) K=base; W=$R/tree_head; CODE=$HEADC; PLAN='f243_t2v_head=dense,sol22,sol10,sol10np';;
   *) echo "[t900] unknown set $SET"; exit 2;;
 esac
 S=$R/snap/$K
@@ -39,7 +43,8 @@ unset CI TT_METAL_DEVICE_PROFILER TT_METAL_PROFILER_DIR TT_METAL_WATCHER H3_TRAN
   MINIMAX_H3_SDPA_MM_FIDELITY MINIMAX_H3_RECAPTURE_KEEPS_AUDIO MINIMAX_H3_DIT_FSDP MINIMAX_H3_TOPOLOGY \
   MINIMAX_H3_ADALN_PRECOMPUTE MINIMAX_H3_ADALN_PRECOMPUTE_ROWS SLURM_JOB_ID H3_VAE_ASSEMBLE_BESIDE_DECODE \
   MINIMAX_H3_LOWRES_STEPS MINIMAX_H3_LOWRES_SCALE TT_DIT_HOST_BUFFER_POOL_MB TT_DIT_HOST_BUFFER_SPARES \
-  MINIMAX_H3_LORA_PATH MINIMAX_H3_LORA_STRENGTH MINIMAX_H3_VIDEO_SHIFT MINIMAX_H3_AUDIO_SHIFT
+  MINIMAX_H3_LORA_PATH MINIMAX_H3_LORA_STRENGTH MINIMAX_H3_VIDEO_SHIFT MINIMAX_H3_AUDIO_SHIFT \
+  MINIMAX_H3_AGMM_MODE MINIMAX_H3_FF_UP_MM_FIDELITY MINIMAX_H3_QKV_MM_FIDELITY
 for v in $(env | sed -n 's/^\(H3_SOL_[A-Z0-9_]*\)=.*/\1/p'); do unset $v; done
 export MINIMAX_H3_MODEL_PATH=/home/smarton/models/minimax-h3 MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1
 export TT_DIT_CACHE_DIR=$R/dit_cache MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1
