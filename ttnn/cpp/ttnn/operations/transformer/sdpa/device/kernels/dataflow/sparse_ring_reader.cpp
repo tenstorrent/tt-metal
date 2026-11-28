@@ -182,15 +182,16 @@ void kernel_main() {
     constexpr auto pooled_v_args = TensorAccessorArgs<pooled_k_args.next_compile_time_args_offset()>();
     constexpr auto block_counts_args = TensorAccessorArgs<pooled_v_args.next_compile_time_args_offset()>();
     constexpr auto balance_table_args = TensorAccessorArgs<block_counts_args.next_compile_time_args_offset()>();
+    constexpr auto plan_args = TensorAccessorArgs<balance_table_args.next_compile_time_args_offset()>();
 #if defined(SPARSE_LOGICAL_N_TENSOR)
     constexpr bool kLogicalNTensor = true;
     constexpr uint32_t kLengthWordsOffset = SPARSE_LOGICAL_N_TENSOR;
-    constexpr auto logical_n_args = TensorAccessorArgs<balance_table_args.next_compile_time_args_offset()>();
+    constexpr auto logical_n_args = TensorAccessorArgs<plan_args.next_compile_time_args_offset()>();
     constexpr uint32_t chains_base_offset = logical_n_args.next_compile_time_args_offset();
 #else
     constexpr bool kLogicalNTensor = false;
     constexpr uint32_t kLengthWordsOffset = 0;
-    constexpr uint32_t chains_base_offset = balance_table_args.next_compile_time_args_offset();
+    constexpr uint32_t chains_base_offset = plan_args.next_compile_time_args_offset();
 #endif
 
     uint32_t argidx = 0;
@@ -203,7 +204,9 @@ void kernel_main() {
     // With load balancing, replaced by positions in the core's unit table.
     uint32_t global_q_start = get_arg_val<uint32_t>(argidx++);
     uint32_t global_q_end = get_arg_val<uint32_t>(argidx++);
-    argidx++;  // KV cache batch index (no KV cache)
+    // The dense op's KV cache slot: nonzero when this call reuses the saved plan (the host sets it per call).
+    const bool plan_reuse = get_named_compile_time_arg_val("balance_plan") == 1 && get_arg_val<uint32_t>(argidx) != 0;
+    argidx++;
 
     ChainConfig head_cfg;
     if constexpr (use_head_chain) {
@@ -246,11 +249,12 @@ void kernel_main() {
     // +3: block counts address (none: geometric counts). Then (load balancing) the balance words, the packed bf16
     // bias-per-token-count table (pooled_bias_gen::kTableWords words) and the head group's delivery arguments.
     [[maybe_unused]] const uint32_t block_counts_addr = get_arg_val<uint32_t>(sparse_args_base + 3);
-    // Balance args: +0 core index, +1 cost table, +2 / +3 balance core NoC x / y, +4 / +5 import Q / mask (remote).
+    // Balance args: +0 core index, +1 cost table, +2 / +3 balance core NoC x / y, +4 / +5 import Q / mask (remote),
+    // +6 saved plan.
     constexpr bool balance = get_named_compile_time_arg_val("balance") == 1;
     constexpr bool balance_remote = get_named_compile_time_arg_val("balance_remote") == 1;
     const uint32_t balance_base = sparse_args_base + 4;
-    constexpr uint32_t kBalanceArgs = balance ? 6 : 0;
+    constexpr uint32_t kBalanceArgs = balance ? 7 : 0;
     const uint32_t pooled_bias_table_base = balance_base + kBalanceArgs;
     constexpr uint32_t mask_nb = get_named_compile_time_arg_val("mask_nb");
     constexpr uint32_t mask_nb_pad = get_named_compile_time_arg_val("mask_nb_pad");
@@ -455,6 +459,7 @@ void kernel_main() {
             fused_op_receiver.seq.ring_index, mesh_rows, mesh_cols, snake_orientation);
 
     // Load balancing: publish this core's static unit costs, then wait for its unit table (units become positions).
+    // A call that reuses the saved plan takes the table from it instead, and costs nothing.
     [[maybe_unused]] volatile tt_l1_ptr uint32_t* unit_table = nullptr;
     [[maybe_unused]] bool imports_ready = false;
     if constexpr (balance) {
@@ -465,7 +470,8 @@ void kernel_main() {
         const uint32_t row_addr = cb_plan.get_write_ptr() + plan_header_bytes;
         const uint32_t costs_addr = (row_addr + mask_row_bytes + 63) & ~63u;
         volatile tt_l1_ptr uint32_t* costs = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(costs_addr);
-        for (uint32_t f = global_q_start; f < global_q_end; ++f) {
+        const uint32_t cost_end = plan_reuse ? global_q_start : global_q_end;
+        for (uint32_t f = global_q_start; f < cost_end; ++f) {
             noc.async_read(
                 mask_reader,
                 CoreLocalMem<uint32_t>(row_addr),
@@ -478,7 +484,7 @@ void kernel_main() {
                                get_named_compile_time_arg_val("balance_unit_cost");
             costs[f - global_q_start] = c < sparse_balance::kMaxUnitCost ? c : sparse_balance::kMaxUnitCost;
         }
-        if (global_q_end > global_q_start) {
+        if (cost_end > global_q_start) {
             sparse_balance::flush_stores(costs, global_q_end - global_q_start - 1);
             noc.async_write(
                 CoreLocalMem<uint32_t>(costs_addr),
@@ -492,8 +498,28 @@ void kernel_main() {
                 .up(noc, get_arg_val<uint32_t>(balance_base + 2), get_arg_val<uint32_t>(balance_base + 3), 1);
             noc.async_atomic_barrier();
         }
-        Semaphore<>(get_named_compile_time_arg_val("balance_sem_table")).wait_min(1);
+        Semaphore<> table_ready(get_named_compile_time_arg_val("balance_sem_table"));
         CircularBuffer cb_table(get_named_compile_time_arg_val("cb_balance"));
+        if (plan_reuse) {
+            const uint32_t core_index = get_arg_val<uint32_t>(balance_base);
+            if (core_index == 0) {
+                Semaphore<>(get_named_compile_time_arg_val("balance_sem_costs"))
+                    .up(noc,
+                        get_arg_val<uint32_t>(balance_base + 2),
+                        get_arg_val<uint32_t>(balance_base + 3),
+                        sparse_balance::kReuseCosts);
+                noc.async_atomic_barrier();
+            }
+            noc.async_read(
+                TensorAccessor(plan_args, get_arg_val<uint32_t>(balance_base + 6)),
+                CoreLocalMem<uint32_t>(cb_table.get_write_ptr()),
+                sparse_balance::kTableWords * sizeof(uint32_t),
+                {.page_id = 0, .offset_bytes = core_index * sparse_balance::kTableWords * sizeof(uint32_t)},
+                {});
+            noc.async_read_barrier();
+            table_ready.set(1);  // the writer kernel waits on it too
+        }
+        table_ready.wait_min(1);
         cb_table.reserve_back(1);
         unit_table = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_table.get_write_ptr());
         invalidate_l1_cache();

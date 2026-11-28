@@ -3503,6 +3503,9 @@ class MiniMaxH3Pipeline:
         its kernels, so each new packed length pays a compile, and the pre-pass buffers change with it: a change of
         request releases the denoise traces and marks every bucket cold, so the gen runs eager and recaptures.
 
+        `H3_SOL_HOLD=1` (default off) holds every layer's mask and load balancing plan from a generation's first
+        forward for its later ones. Eager denoise only: a trace would replay one forward's side of that choice.
+
         A low-res first stage always runs dense. It leaves the full-resolution request in place (the attention
         goes sparse only on the rung that request names), so both stages keep their traces; only a request left
         on this very rung, planned for another layout, is dropped.
@@ -3513,18 +3516,23 @@ class MiniMaxH3Pipeline:
                 return
         elif os.environ.get("H3_SOL_ATTN", "0") == "1" and not self.dynamic_length:
             tau = float(os.environ.get("H3_SOL_TAU", "1.0"))
-            sol = (rung // self.sp_factor, logical_n, sink_tokens, tau)
+            hold = os.environ.get("H3_SOL_HOLD", "0") == "1" and not self.trace_denoise
+            sol = (rung // self.sp_factor, logical_n, sink_tokens, tau, hold)
         if sol == self._sol_key:
+            if sol is not None and sol[4]:
+                transformer.reset_sol_hold()  # this generation's first forward routes and plans afresh
             return
         self._release_denoise_traces()
         for state in (*self._buckets.values(), self._request_state):
             state.warm = False
-        transformer.set_sol_request(None if sol is None else sol[:3], tau=1.0 if sol is None else sol[3])
+        request, tau, hold = (None, 1.0, False) if sol is None else (sol[:3], sol[3], sol[4])
+        transformer.set_sol_request(request, tau=tau, hold=hold)
         self._sol_key = sol
         self._log(
             "attention: dense ring"
             if sol is None
-            else f"attention: Sol-Attn (tau {sol[3]}, {sol[0]} rows/device, logical {sol[1]}, sink {sol[2]})"
+            else f"attention: Sol-Attn (tau {sol[3]}, {sol[0]} rows/device, logical {sol[1]}, sink {sol[2]}"
+            f"{', held masks' if sol[4] else ''})"
         )
 
     def _denoise_lowres(

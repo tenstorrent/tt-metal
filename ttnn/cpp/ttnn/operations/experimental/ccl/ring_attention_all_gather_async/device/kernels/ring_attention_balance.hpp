@@ -9,6 +9,8 @@
 //   2  partner page ready (all cost pages read): increment tables_read on those devices, then send this writer's
 //      swapped-out row blocks (Q pages, mask rows) to the partner's import buffers, then increment its imports_arrived;
 //   3  swapped-in outputs in the export buffer: send them to the home device, incrementing returns_arrived per block.
+// A call that reuses a saved plan shares no cost page: the flag starts at kReuseFlag (as 2, without the tables_read
+// increment) and kReuseFlag + 1 stands for 3.
 // A writer sends the blocks whose partner is in its direction (shorter way round, ties to minus) on link block % links.
 // Remote writes use local accessors: the factory requires mesh buffers and identical DRAM bank maps on every device.
 
@@ -102,7 +104,7 @@ public:
                 flag.wait_min(state_ + 1);
                 advance(conn);
             }
-            flag.wait_min(3);
+            flag.wait_min(reuse_ ? sparse_balance::kReuseFlag + 1 : 3);
             for_each_block([&](uint32_t b, uint32_t pb, uint32_t hops) {
                 route(hops);
                 send_blocks(conn, Acc::out(), arg(kExportOut), arg(kOut), b, pb, arg(kVdht), arg(kOutPageBytes));
@@ -117,13 +119,14 @@ private:
     template <typename Sender>
     void advance(Sender* conn) {
         if (state_ == 0) {
+            reuse_ = Semaphore<>(arg(kFlagSemaphore)).value() >= sparse_balance::kReuseFlag;
             const uint32_t range = arg(kTableRange);
-            if (range > 0) {
+            if (range > 0 && !reuse_) {
                 send_table(conn, range);
             }
         } else {
             const uint32_t range = arg(kTableRange);
-            if (range > 0) {
+            if (range > 0 && !reuse_) {
                 inc_hdr_->to_chip_multicast(
                     tt::tt_fabric::MulticastRoutingCommandHeader{1, static_cast<uint8_t>(range)});
                 increment(conn, arg(kTablesRead));
@@ -260,6 +263,7 @@ private:
     volatile PACKET_HEADER_TYPE* data_hdr_;
     volatile PACKET_HEADER_TYPE* inc_hdr_;
     uint32_t state_ = 0;
+    bool reuse_ = false;
 };
 
 }  // namespace ring_attention_balance

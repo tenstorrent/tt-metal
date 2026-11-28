@@ -18,6 +18,9 @@
 //   3. plan every core's unit table and release it to the SDPA cores;
 //   4. signal the SDPA cores once the imports arrive, have the writers send outputs home, and wait for this device's.
 // Fabric counters are consumed by an atomic decrement, never reset, so an early increment of the next call is kept.
+// With a `plan` tensor the result of 2 and 3 (partner page, unit tables) is saved to it. A call that reuses it skips
+// 1 to 3: the SDPA cores read their tables from the plan, core 0 raises the cost semaphore by kReuseCosts and this
+// core only runs the swaps.
 void kernel_main() {
     constexpr uint32_t units = get_named_compile_time_arg_val("balance_units");
     constexpr uint32_t cores = get_named_compile_time_arg_val("balance_cores");
@@ -54,10 +57,14 @@ void kernel_main() {
     static Local local;
     constexpr auto table_args = TensorAccessorArgs<0>();
     constexpr auto partner_args = TensorAccessorArgs<table_args.next_compile_time_args_offset()>();
+    constexpr auto plan_args = TensorAccessorArgs<partner_args.next_compile_time_args_offset()>();
+    constexpr bool has_plan = get_named_compile_time_arg_val("balance_plan") == 1;
+    constexpr uint32_t plan_partner_bytes = cores * sparse_balance::kTableWords * sizeof(uint32_t);
 
     uint32_t argidx = 0;
     const uint32_t table_addr = get_arg_val<uint32_t>(argidx++);
     const uint32_t partner_addr = get_arg_val<uint32_t>(argidx++);
+    const uint32_t plan_addr = get_arg_val<uint32_t>(argidx++);
     const uint32_t me = get_arg_val<uint32_t>(argidx++);  // this device's ring (tensor) rank
     const uint32_t tables_arrived = get_arg_val<uint32_t>(argidx++);
     const uint32_t imports_arrived = get_arg_val<uint32_t>(argidx++);
@@ -80,11 +87,12 @@ void kernel_main() {
     ASSERT((layout.words + 16) * sizeof(uint32_t) <= get_local_cb_interface(cb_scratch).fifo_size);
     uint32_t* const tables = base + layout.tables;
 
-    // Writer flag: 1 = cost page ready, 2 = partner page ready, 3 = the imports' outputs ready.
-    const auto signal_writers = [&]() {
+    // Writer flag: 1 = cost page ready, 2 = partner page ready, 3 = the imports' outputs ready. A reuse call raises
+    // it to kReuseFlag, then by 1.
+    const auto signal_writers = [&](uint32_t by = 1) {
         for (uint32_t w = 0; w < n_writers; ++w) {
             Semaphore<>(writer_flag_sem)
-                .up(noc, get_arg_val<uint32_t>(writers + 2 * w), get_arg_val<uint32_t>(writers + 2 * w + 1), 1);
+                .up(noc, get_arg_val<uint32_t>(writers + 2 * w), get_arg_val<uint32_t>(writers + 2 * w + 1), by);
         }
         noc.async_atomic_barrier();
     };
@@ -97,8 +105,53 @@ void kernel_main() {
         noc_semaphore_inc(get_noc_addr(my_x[noc_index], my_y[noc_index], addr), 0u - n);
         noc_async_atomic_barrier();
     };
+    // Step 4 for this device's swapped-in row blocks.
+    const auto run_swaps = [&](uint32_t swaps_here) {
+        if (swaps_here > 0) {
+            take_global(imports_arrived, swaps_here);
+            for (uint32_t i = 0; i < cores; ++i) {
+                Semaphore<>(sem_import).up(noc, core_x(i), core_y(i), 1);
+            }
+            noc.async_atomic_barrier();
+            Semaphore<>(sem_outputs).wait_min(swaps_here * heads);
+        }
+        signal_writers();
+        if (swaps_here > 0) {
+            take_global(returns_arrived, swaps_here);
+        }
+    };
+    const auto write_partner_page = [&](volatile uint32_t* partner_page) {
+        noc.async_write(
+            CoreLocalMem<uint32_t>(reinterpret_cast<uint32_t>(partner_page)),
+            TensorAccessor(partner_args, partner_addr),
+            q_blocks_pad * sizeof(uint32_t),
+            {},
+            {.page_id = 0});
+    };
 
     Semaphore<>(sem_costs).wait_min(active);
+    if (has_plan && Semaphore<>(sem_costs).value() >= sparse_balance::kReuseCosts) {
+        if constexpr (remote) {
+            volatile uint32_t* const partner_page = base + layout.partner_page;
+            noc.async_read(
+                TensorAccessor(plan_args, plan_addr),
+                CoreLocalMem<uint32_t>(reinterpret_cast<uint32_t>(partner_page)),
+                q_blocks_pad * sizeof(uint32_t),
+                {.page_id = 0, .offset_bytes = plan_partner_bytes},
+                {});
+            noc.async_read_barrier();
+            invalidate_l1_cache();
+            uint32_t swaps_here = 0;
+            for (uint32_t b = 0; b < q_blocks; ++b) {
+                swaps_here += partner_page[b] != sparse_balance::kHome ? 1 : 0;
+            }
+            write_partner_page(partner_page);
+            noc.async_write_barrier();
+            signal_writers(sparse_balance::kReuseFlag);
+            run_swaps(swaps_here);
+        }
+        return;
+    }
 
     const uint32_t mine = remote ? me : 0u;
     const auto read_page = [&](uint32_t r) {
@@ -201,12 +254,15 @@ void kernel_main() {
             }
         }
         sparse_balance::flush_stores(partner_page, q_blocks_pad - 1);
-        noc.async_write(
-            CoreLocalMem<uint32_t>(reinterpret_cast<uint32_t>(partner_page)),
-            TensorAccessor(partner_args, partner_addr),
-            q_blocks_pad * sizeof(uint32_t),
-            {},
-            {.page_id = 0});
+        write_partner_page(partner_page);
+        if constexpr (has_plan) {
+            noc.async_write(
+                CoreLocalMem<uint32_t>(reinterpret_cast<uint32_t>(partner_page)),
+                TensorAccessor(plan_args, plan_addr),
+                q_blocks_pad * sizeof(uint32_t),
+                {},
+                {.page_id = 0, .offset_bytes = plan_partner_bytes});
+        }
         noc.async_write_barrier();
         signal_writers();
 
@@ -248,6 +304,15 @@ void kernel_main() {
             {},
             {.noc_x = core_x(i), .noc_y = core_y(i), .addr = unit_table_addr});
     }
+    if constexpr (has_plan) {
+        // Whole tables: a reader takes kTableWords of its own, whatever its count.
+        noc.async_write(
+            CoreLocalMem<uint32_t>(reinterpret_cast<uint32_t>(unit_tables)),
+            TensorAccessor(plan_args, plan_addr),
+            plan_partner_bytes,
+            {},
+            {.page_id = 0});
+    }
     noc.async_write_barrier();
     for (uint32_t i = 0; i < cores; ++i) {
         noc.inline_dw_write(
@@ -256,18 +321,7 @@ void kernel_main() {
     noc.async_write_barrier();
 
     if constexpr (remote) {
-        if (swaps_here > 0) {
-            take_global(imports_arrived, swaps_here);
-            for (uint32_t i = 0; i < cores; ++i) {
-                Semaphore<>(sem_import).up(noc, core_x(i), core_y(i), 1);
-            }
-            noc.async_atomic_barrier();
-            Semaphore<>(sem_outputs).wait_min(swaps_here * heads);
-        }
-        signal_writers();
-        if (swaps_here > 0) {
-            take_global(returns_arrived, swaps_here);
-        }
+        run_swaps(swaps_here);
         // Every other device has read this device's page, so the next call may overwrite it.
         take_global(tables_read, devices - 1);
     }

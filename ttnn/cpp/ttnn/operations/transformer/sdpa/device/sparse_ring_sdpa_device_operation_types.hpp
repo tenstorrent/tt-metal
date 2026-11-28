@@ -34,6 +34,9 @@ struct SparseRingSDPAParams {
     uint32_t block_size = 64;
     // Q blocks per core per pass. nullopt: the largest count whose CBs fit L1.
     std::optional<uint32_t> q_blocks_per_pass = std::nullopt;
+    // Take the load balancing plan from tensor_args.plan instead of planning. A runtime arg: not hashed, not an
+    // attribute.
+    bool plan_reuse = false;
 
     // We need a constructor, because all_gather_struct is not default initializable.
     SparseRingSDPAParams(
@@ -101,6 +104,9 @@ struct SparseRingSDPAParams {
 //                 geometric lengths.
 //   logical_n_tensor  optional, uint32 [1, 1, 1, 1] in DRAM: the logical length, read on device. Present: logical_n
 //                 is ignored and leaves the program hash.
+//   plan          optional, uint32 row-major [1, 1, 1, >= sparse_balance::saved_plan_words] in DRAM: the call saves
+//                 its load balancing plan there, or with plan_reuse takes the plan from it. Ignored without load
+//                 balancing.
 struct SparseRingSDPAInputs {
     Tensor input_q;
     Tensor input_k;
@@ -112,6 +118,7 @@ struct SparseRingSDPAInputs {
     std::optional<Tensor> pooled_v;
     std::optional<Tensor> block_counts;
     std::optional<Tensor> logical_n_tensor;
+    std::optional<Tensor> plan;
 
     // The pooled route (Sol-Attn's correction for the dropped blocks) runs iff pooled K / V are given.
     bool pooled_route() const { return pooled_k.has_value(); }

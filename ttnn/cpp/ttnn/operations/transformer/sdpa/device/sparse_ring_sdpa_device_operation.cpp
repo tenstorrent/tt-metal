@@ -357,6 +357,19 @@ void SparseRingSDPADeviceOperation::validate_on_program_cache_miss(
             "logical_n_tensor must be in DRAM");
         TT_FATAL(t.logical_volume() == 1, "logical_n_tensor must hold one value, got volume {}", t.logical_volume());
     }
+    if (tensor_args.plan.has_value()) {
+        const auto& t = *tensor_args.plan;
+        TT_FATAL(
+            t.dtype() == DataType::UINT32 && t.layout() == Layout::ROW_MAJOR &&
+                t.logical_shape()[-1] == t.logical_volume(),
+            "plan must be one uint32 row-major row, got {} {} {}",
+            t.dtype(),
+            t.layout(),
+            t.logical_shape());
+        TT_FATAL(
+            t.buffer() != nullptr && t.buffer()->buffer_type() == tt::tt_metal::BufferType::DRAM,
+            "plan must be in DRAM");
+    }
 }
 
 void SparseRingSDPADeviceOperation::validate_on_program_cache_hit(
@@ -379,7 +392,8 @@ void SparseRingSDPADeviceOperation::validate_on_program_cache_hit(
          {std::pair{&tensor_args.pooled_k, "pooled_k"},
           std::pair{&tensor_args.pooled_v, "pooled_v"},
           std::pair{&tensor_args.block_counts, "block_counts"},
-          std::pair{&tensor_args.logical_n_tensor, "logical_n_tensor"}}) {
+          std::pair{&tensor_args.logical_n_tensor, "logical_n_tensor"},
+          std::pair{&tensor_args.plan, "plan"}}) {
         if (t->has_value()) {
             check_allocated(**t, name);
         }
@@ -444,6 +458,9 @@ ttsl::hash::hash_t SparseRingSDPADeviceOperation::compute_program_hash(
     if (tensor_args.logical_n_tensor.has_value()) {
         input_tensors.push_back(*tensor_args.logical_n_tensor);
     }
+    if (tensor_args.plan.has_value()) {
+        input_tensors.push_back(*tensor_args.plan);
+    }
     const std::size_t keyed_logical_n = tensor_args.logical_n_tensor.has_value() ? 0 : args.logical_n;
     // The slots per pass and the K/V CB depth are derived from these inputs plus the live L1 top
     // (lowest_occupied_compute_l1_address), which is not keyed: a cached program keeps the choice of the call that
@@ -463,7 +480,8 @@ ttsl::hash::hash_t SparseRingSDPADeviceOperation::compute_program_hash(
         tensor_args.pooled_k.has_value(),
         tensor_args.pooled_v.has_value(),
         tensor_args.block_counts.has_value(),
-        tensor_args.logical_n_tensor.has_value());
+        tensor_args.logical_n_tensor.has_value(),
+        tensor_args.plan.has_value());
 }
 
 tt::tt_metal::operation::OpPerformanceModelGeneral<Tensors> SparseRingSDPADeviceOperation::create_op_performance_model(
@@ -528,9 +546,12 @@ SparseRingSDPAResult sparse_ring_sdpa(
     const uint32_t block_size,
     const std::optional<uint32_t> q_blocks_per_pass,
     const std::optional<ttnn::Tensor>& block_counts,
-    const std::optional<ttnn::Tensor>& logical_n_tensor) {
+    const std::optional<ttnn::Tensor>& logical_n_tensor,
+    const std::optional<ttnn::Tensor>& plan,
+    const bool plan_reuse) {
     using OperationType = ttnn::prim::SparseRingSDPADeviceOperation;
     // Checked before the launch: a cache hit skips the miss-path validation.
+    TT_FATAL(!plan_reuse || plan.has_value(), "plan_reuse needs the plan tensor");
     TT_FATAL(
         pooled_k.has_value() == pooled_v.has_value(),
         "pooled_k and pooled_v must be passed together (Sol-Attn) or both omitted (kept blocks only)");
@@ -593,6 +614,7 @@ SparseRingSDPAResult sparse_ring_sdpa(
         ccl_core_grid_offset,
         block_size,
         q_blocks_per_pass);
+    operation_attributes.plan_reuse = plan_reuse;
 
     auto tensor_args = OperationType::tensor_args_t{
         .input_q = input_tensor_q,
@@ -604,7 +626,8 @@ SparseRingSDPAResult sparse_ring_sdpa(
         .pooled_k = pooled_k,
         .pooled_v = pooled_v,
         .block_counts = block_counts,
-        .logical_n_tensor = logical_n_tensor};
+        .logical_n_tensor = logical_n_tensor,
+        .plan = plan};
 
     return ttnn::device_operation::launch<OperationType>(operation_attributes, tensor_args);
 }

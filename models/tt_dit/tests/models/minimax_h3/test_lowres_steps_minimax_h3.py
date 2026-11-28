@@ -186,7 +186,7 @@ def test_lowres_stage_never_runs_sol(monkeypatch):
     pipeline.dynamic_length, pipeline.sp_factor, pipeline._transformer = False, 8, None
     pipeline._buckets, pipeline._request_state = {}, SimpleNamespace(warm=True)
     pipeline._log = lambda message: None
-    transformer = SimpleNamespace(set_sol_request=lambda request, tau: requests.append(request))
+    transformer = SimpleNamespace(set_sol_request=lambda request, tau, hold: requests.append(request))
 
     pipeline._sol_key = (9600, 76000, 500, 1.0)
     pipeline._set_sol_attention(transformer, 20224, 19000, 500, first_stage=True)
@@ -195,3 +195,21 @@ def test_lowres_stage_never_runs_sol(monkeypatch):
     pipeline._sol_key = (2528, 20000, 500, 1.0)
     pipeline._set_sol_attention(transformer, 20224, 19000, 500, first_stage=True)
     assert requests == [None] and pipeline._sol_key is None and not pipeline._request_state.warm
+
+
+def test_sol_hold_starts_afresh_every_generation(monkeypatch):
+    # H3_SOL_HOLD=1: the request is set once; a later generation of the same shape only drops the held masks
+    monkeypatch.setenv("H3_SOL_ATTN", "1")
+    monkeypatch.setenv("H3_SOL_HOLD", "1")
+    calls = []
+    pipeline = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)
+    pipeline.dynamic_length, pipeline.sp_factor, pipeline.trace_denoise, pipeline._transformer = False, 8, False, None
+    pipeline._buckets, pipeline._request_state, pipeline._sol_key = {}, SimpleNamespace(warm=True), None
+    pipeline._log = lambda message: None
+    transformer = SimpleNamespace(
+        set_sol_request=lambda request, tau, hold: calls.append(("set", hold)),
+        reset_sol_hold=lambda: calls.append("reset"),
+    )
+    for _generation in range(2):
+        pipeline._set_sol_attention(transformer, 20224, 19000, 500)
+    assert calls == [("set", True), "reset"]

@@ -193,7 +193,9 @@ ttnn::Tensor sparse_ring_sdpa_wrapper(
     uint32_t block_size,
     std::optional<uint32_t> q_blocks_per_pass,
     const std::optional<ttnn::Tensor>& block_counts,
-    const std::optional<ttnn::Tensor>& logical_n_tensor) {
+    const std::optional<ttnn::Tensor>& logical_n_tensor,
+    const std::optional<ttnn::Tensor>& plan,
+    bool plan_reuse) {
     return ttnn::transformer::sparse_ring_sdpa(
         input_tensor_q,
         input_tensor_k,
@@ -220,7 +222,9 @@ ttnn::Tensor sparse_ring_sdpa_wrapper(
         block_size,
         q_blocks_per_pass,
         block_counts,
-        logical_n_tensor);
+        logical_n_tensor,
+        plan,
+        plan_reuse);
 }
 
 std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor> exp_ring_joint_scaled_dot_product_attention_wrapper(
@@ -933,6 +937,12 @@ void bind_sdpa(nb::module_& mod) {
                 read on device at every call (and trace replay), so the host may rewrite it in place
                 (ttnn.copy_host_to_device_tensor) between calls. logical_n is then only a placeholder and leaves the
                 program cache key: one program serves every length of the padded shape. Defaults to None.
+            plan (ttnn.Tensor, optional): [1, 1, 1, W] uint32 ROW_MAJOR in DRAM, replicated, W at least 64 words
+                per worker core plus the Q blocks rounded up to 16 (checked): the call saves its load balancing
+                plan (unit tables, swap partners) there. Ignored without load balancing. Defaults to None.
+            plan_reuse (bool, optional): take the plan from `plan` instead of planning, for a mask held since
+                the call that saved it (a plan saved for another mask of this shape is valid, it only balances
+                worse). Not part of the program cache key; a trace replays what it captured. Defaults to False.
 
         Returns:
             ttnn.Tensor: [1, H, N/ring_size, D], same layout as input_tensor_q.
@@ -963,7 +973,9 @@ void bind_sdpa(nb::module_& mod) {
         nb::arg("block_size") = 64,
         nb::arg("q_blocks_per_pass") = nb::none(),
         nb::arg("block_counts").noconvert() = nb::none(),
-        nb::arg("logical_n_tensor").noconvert() = nb::none());
+        nb::arg("logical_n_tensor").noconvert() = nb::none(),
+        nb::arg("plan").noconvert() = nb::none(),
+        nb::arg("plan_reuse") = false);
 
     const auto* const ring_mla_doc = R"doc(
         Causal Ring MLA attention over a single KV tensor.

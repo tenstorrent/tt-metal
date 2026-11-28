@@ -350,6 +350,8 @@ class SolPrepass(Module):
 
     def reset_mask_reuse(self) -> None:
         """Drop the held mask: the next call routes afresh (call at the start of every generation)."""
+        if self._held_mask is not None and self._held_mask.is_allocated():
+            ttnn.deallocate(self._held_mask)
         self._held_mask = None
         self._reuse_left = 0
 

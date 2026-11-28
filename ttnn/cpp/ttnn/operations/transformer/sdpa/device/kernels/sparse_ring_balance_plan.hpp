@@ -37,6 +37,16 @@ constexpr uint32_t table_page_words(uint32_t cores, uint32_t cost_words, uint32_
     return cores * cost_words + (q_blocks + 15) / 16 * 16;
 }
 
+// A saved plan (the op's `plan` input, one DRAM page per device): every core's unit table, then the partner page.
+constexpr uint32_t saved_plan_words(uint32_t cores, uint32_t q_blocks) {
+    return cores * kTableWords + (q_blocks + 15) / 16 * 16;
+}
+// A call that reuses a saved plan publishes no costs: SDPA core 0 raises the balance core's cost semaphore by
+// kReuseCosts (above any core count) instead, and the gather writers' flag starts at kReuseFlag (partner page ready;
+// + 1 = the imports' outputs ready).
+constexpr uint32_t kReuseCosts = 1u << 16;
+constexpr uint32_t kReuseFlag = 4;
+
 struct Scratch {
     uint32_t tables, row_costs, loads, partners, order, heads, tails, moved, partner_page, unit_costs, unit_tables,
         core_loads, ranked, words;

@@ -103,6 +103,8 @@ constexpr uint32_t kAllGatherWriterBackwardKernelIndex =
 // edits fail on program creation.
 // Q, K, V, gathered K, gathered V, and attention sink (always null).
 constexpr uint32_t kReaderBaseBufferArgCount = 6;
+// The dense op's KV cache slot carries plan_reuse here (not hashed: the override re-applies it on a cache hit).
+constexpr uint32_t kReaderPlanReuseArg = kReaderBaseBufferArgCount + 2;
 constexpr uint32_t kReaderQWorkArgCount = 3;
 constexpr uint32_t kRingJointChainConfigArgCount = ring_joint::kChainConfigRuntimeArgCount;
 constexpr uint32_t kRingJointChainCompileArgCount = ring_joint::kChainCompileArgCount;
@@ -225,7 +227,7 @@ RingJointRuntimeArgLayout get_runtime_arg_layout(bool use_head_chain, bool k_use
         k_uses_batch_chain ? (kRingJointChainConfigArgCount + kReaderBatchChainExtraArgCount) : 0;
 
     RingJointRuntimeArgLayout layout;
-    layout.reader_kv_cache_batch_idx = kReaderBaseBufferArgCount + 2;
+    layout.reader_kv_cache_batch_idx = kReaderPlanReuseArg;
     layout.reader_logical_nt = kReaderBaseBufferArgCount + kReaderQWorkArgCount + head_chain_args + batch_chain_args;
     layout.reader_active_ring_iter_mask = layout.reader_logical_nt + 1;
     layout.writer_logical_nt = kWriterBaseArgCount;
@@ -792,6 +794,10 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
     TensorAccessorArgs(block_counts_buf).append_to(reader_compile_time_args);
     tt::tt_metal::Buffer* const balance_table_buf = balance ? balance_res->table->buffer() : nullptr;
     TensorAccessorArgs(balance_table_buf).append_to(reader_compile_time_args);
+    // The saved plan: without load balancing there is no plan to save.
+    tt::tt_metal::Buffer* const plan_buf =
+        balance && tensor_args.plan.has_value() ? tensor_args.plan->buffer() : nullptr;
+    TensorAccessorArgs(plan_buf).append_to(reader_compile_time_args);
     tt::tt_metal::Buffer* const logical_n_buf = has_logical_n_tensor ? tensor_args.logical_n_tensor->buffer() : nullptr;
     if (has_logical_n_tensor) {
         TensorAccessorArgs(logical_n_buf).append_to(reader_compile_time_args);
@@ -1525,6 +1531,7 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
         {"cb_sum_identity", cbs.sum_identity},
         {"balance", balance ? 1u : 0u},
         {"balance_remote", balancing.remote ? 1u : 0u},
+        {"balance_plan", plan_buf != nullptr ? 1u : 0u},
         {"balance_cost_words", balancing.cost_words},
         {"balance_unit_cost", balancing.unit_cost},
         {"balance_sem_table", balance_sems.table},
@@ -1672,7 +1679,8 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
         reader_args.push_back(attention_sink_buf);
         reader_args.push_back(global_q_start);
         reader_args.push_back(global_q_end);
-        reader_args.push_checked(runtime_arg_layout.reader_kv_cache_batch_idx, 0u, "reader.kv_cache_batch_idx");
+        reader_args.push_checked(
+            runtime_arg_layout.reader_kv_cache_batch_idx, args.plan_reuse ? 1u : 0u, "reader.kv_cache_batch_idx");
         if (use_head_chain) {
             // Head chain: MHA uses it for K/V; separate-V shared-K uses it for V only.
             std::vector<uint32_t> head_chain_args;
@@ -1700,7 +1708,7 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
         reader_args.append(reader_signaler_args);
 
         // Block-sparse args, read by the kernel at rotated_args_base. Word offsets from there:
-        //   +0 mask, +1 pooled K, +2 pooled V, +3 block counts (null: geometric), then (load balancing) 6 balance
+        //   +0 mask, +1 pooled K, +2 pooled V, +3 block counts (null: geometric), then (load balancing) 7 balance
         //   words, the kPooledBiasTableWords packed bf16 table, then the group delivery words.
         // Buffer entries are registered as bindings and re-patched on cache hits by the descriptor adapter.
         reader_args.push_back(tensor_args.block_mask.buffer());
@@ -1714,6 +1722,7 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
             reader_args.push_back(static_cast<uint32_t>(balance_core_noc.y));
             reader_args.push_back(balancing.remote ? balance_res->import_q->buffer() : nullptr);
             reader_args.push_back(balancing.remote ? balance_res->import_mask->buffer() : nullptr);
+            reader_args.push_back(plan_buf);
         }
         for (uint32_t w = 0; w < kPooledBiasTableWords; ++w) {
             reader_args.push_back(pooled_bias_table[w]);
@@ -1866,6 +1875,7 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
         std::vector<uint32_t> balance_compile_args;
         TensorAccessorArgs(balance_res->table->buffer()).append_to(balance_compile_args);
         TensorAccessorArgs(balancing.remote ? balance_res->partner->buffer() : nullptr).append_to(balance_compile_args);
+        TensorAccessorArgs(plan_buf).append_to(balance_compile_args);
         balance_kernel.compile_time_args = balance_compile_args;
         balance_kernel.named_compile_time_args = {
             {"balance_units", balancing.units},
@@ -1875,6 +1885,7 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
             {"balance_cap", balance_cap},
             {"balance_cost_words", balancing.cost_words},
             {"balance_remote", balancing.remote ? 1u : 0u},
+            {"balance_plan", plan_buf != nullptr ? 1u : 0u},
             {"balance_devices", balancing.devices},
             {"balance_swappable", balancing.swappable},
             {"balance_grid_x", static_cast<uint32_t>(grid_size.x)},
@@ -1895,6 +1906,7 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
         KernelDescriptor::RTArgList balance_args;
         balance_args.push_back(balance_res->table->buffer());
         balance_args.push_back(balancing.remote ? balance_res->partner->buffer() : nullptr);
+        balance_args.push_back(plan_buf);
         balance_args.push_back(tensor_rank);
         balance_args.push_back(ring_balance.tables_arrived_addr);
         balance_args.push_back(ring_balance.imports_arrived_addr);
@@ -1941,6 +1953,11 @@ tt::tt_metal::WorkloadDescriptor SparseRingSDPAProgramFactory::create_workload_d
     // Made before the per-coord builds so their L1 counts in the CB fit.
     std::optional<BalanceResources> balance_res;
     const BalanceConfig balancing = make_balance_config(args, tensor_args);
+    TT_FATAL(
+        !balancing.on || !tensor_args.plan.has_value() ||
+            tensor_args.plan->logical_volume() >= sparse_balance::saved_plan_words(balancing.cores, balancing.q_blocks),
+        "SparseRingSDPA: plan needs {} words",
+        sparse_balance::saved_plan_words(balancing.cores, balancing.q_blocks));
     if (balancing.on) {
         auto* mesh = tensor_args.input_q.device();
         const auto dram = tt::tt_metal::MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM};
@@ -2040,20 +2057,23 @@ void SparseRingSDPAMeshWorkloadFactory::override_runtime_arguments(
             coordinate_range.start_coord(),
             coordinate_range.end_coord());
         // The all-gather always appends its four kernels at kFirstAllGatherKernelIndex.
-        const auto patch_semaphore_arg = [&program](uint32_t kernel_idx, uint32_t arg_idx, uint32_t address) {
+        const auto patch_arg = [&program](uint32_t kernel_idx, uint32_t arg_idx, uint32_t value) {
             auto& args_by_core = tt::tt_metal::GetRuntimeArgs(program, kernel_idx);
             for (auto& args_by_y : args_by_core) {
                 for (auto& core_args : args_by_y) {
                     if (arg_idx < core_args.size()) {
-                        core_args[arg_idx] = address;
+                        core_args[arg_idx] = value;
                     }
                 }
             }
         };
-        patch_semaphore_arg(kAllGatherReaderForwardKernelIndex, ag_dyn::kReaderSemaphoreArg, forward_sem_addr);
-        patch_semaphore_arg(kAllGatherWriterForwardKernelIndex, ag_dyn::kWriterSemaphoreArg, forward_sem_addr);
-        patch_semaphore_arg(kAllGatherReaderBackwardKernelIndex, ag_dyn::kReaderSemaphoreArg, backward_sem_addr);
-        patch_semaphore_arg(kAllGatherWriterBackwardKernelIndex, ag_dyn::kWriterSemaphoreArg, backward_sem_addr);
+        patch_arg(kAllGatherReaderForwardKernelIndex, ag_dyn::kReaderSemaphoreArg, forward_sem_addr);
+        patch_arg(kAllGatherWriterForwardKernelIndex, ag_dyn::kWriterSemaphoreArg, forward_sem_addr);
+        patch_arg(kAllGatherReaderBackwardKernelIndex, ag_dyn::kReaderSemaphoreArg, backward_sem_addr);
+        patch_arg(kAllGatherWriterBackwardKernelIndex, ag_dyn::kWriterSemaphoreArg, backward_sem_addr);
+        if (tensor_args.plan.has_value()) {
+            patch_arg(kReaderKernelIndex, kReaderPlanReuseArg, args.plan_reuse ? 1u : 0u);
+        }
     }
 }
 

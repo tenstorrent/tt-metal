@@ -799,14 +799,19 @@ class MiniMaxH3Transformer3DModel(Module):
                     ttnn.deallocate(total)
             ttnn.deallocate(temb)
 
-    def set_sol_request(self, request: tuple[int, int, int] | None, *, tau: float = 1.0) -> None:
+    def set_sol_request(self, request: tuple[int, int, int] | None, *, tau: float = 1.0, hold: bool = False) -> None:
         """Run every block's ring attention through Sol-Attn for this request shape, or (None) dense again.
 
         See `MiniMaxH3Attention.set_sol_request`. Captured `run_blocks` traces reference the pre-pass buffers this
         replaces, so the caller releases them first whenever the request changes.
         """
         for block in self.transformer_blocks:
-            block.attn.set_sol_request(request, tau=tau)
+            block.attn.set_sol_request(request, tau=tau, hold=hold)
+
+    def reset_sol_hold(self) -> None:
+        """Start of a generation whose Sol-Attn masks are held (see `MiniMaxH3Attention.set_sol_request`)."""
+        for block in self.transformer_blocks:
+            block.attn.reset_sol_hold()
 
     def release_traces(self) -> None:
         """Release every captured `run_blocks` trace, across all `tracer_trace_key` buckets."""

@@ -54,6 +54,7 @@ CI_SUBSET = {
     "test_row_max_growth[kept_only]",
     "test_balance[r1024k256-prefix-kept_only]",
     "test_balance_masks_per_call",
+    "test_plan_reuse",
 }
 
 
@@ -397,6 +398,11 @@ class Case:
             x, self.dims(None, None), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, on_device=on_device
         )
 
+    def plan_tensor(self):
+        """The plan input: one zeroed uint32 row per device, with room for any grid's saved plan."""
+        x = torch.zeros(1, 1, 1, 1 << 14, dtype=torch.int64)
+        return self._upload(x, self.dims(None, None), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
+
     def quantize(self, x, dtype=None, bits=None):
         """x as the device reads it: rounded to `bits` significant bits (LoFi inputs), then stored in `dtype` (default
         the K / V dtype), so the reference sees exactly the device's values."""
@@ -476,6 +482,8 @@ class Case:
         counts=None,
         logical_n_tensor=None,
         host_logical_n=None,
+        plan=None,
+        plan_reuse=False,
     ):
         """pooled=False omits pooled K / V (kept blocks only). dense_floor=True (with want_ref="slice") also computes
         the exact dense reference on the slice. counts: the block_counts input ([S * nb_pad]), also used by the
@@ -509,6 +517,8 @@ class Case:
             block_counts=t_counts,
             logical_n=geo.logical_n if host_logical_n is None else host_logical_n,
             logical_n_tensor=logical_n_tensor,
+            plan=plan,
+            plan_reuse=plan_reuse,
         )
         sparse = ttnn.to_torch(out, mesh_composer=self.composer).float()
         dense = None
@@ -1043,6 +1053,28 @@ def test_balance_masks_per_call(runtime):
             mask = balance_mask(case.geo, case.S, case.H, kind=kind, seed=seed, heads=checked)
         r = case.run(*case.inputs(seed), mask, want_dense=False, pooled=False)
         _check(f"call {call} {kind}", r, _density(mask, case.geo, case.S), dense_min=None, ref_min=0.999)
+
+
+def test_plan_reuse(runtime):
+    """A held mask: a call that takes the saved plan gives the planning call's output bit for bit. It plans nothing:
+    under another mask it leaves the saved plan as it was and still matches the reference."""
+    case = Case(runtime, ALIGNED["r1024k256"])
+    held, other = (balance_mask(case.geo, case.S, case.H, kind=kind, seed=70) for kind in ("prefix", "causal"))
+    plans = [case.plan_tensor() for _layer in range(2)]  # two layers of a model: one program, a plan each
+    inputs = case.inputs(70)
+
+    def saved(plan):
+        return torch.stack([ttnn.to_torch(t) for t in ttnn.get_device_tensors(plan)])
+
+    built = case.run(*inputs, held, want_dense=False, want_ref=False, plan=plans[0])
+    case.run(*inputs, other, want_dense=False, want_ref=False, plan=plans[1])
+    plan_held = saved(plans[0])
+    assert not torch.equal(plan_held, saved(plans[1])), "the two masks must plan differently"
+    reused = case.run(*inputs, held, want_dense=False, want_ref=False, plan=plans[0], plan_reuse=True)
+    assert torch.equal(reused["sparse"], built["sparse"])
+    r = case.run(*case.inputs(71), other, want_dense=False, plan=plans[0], plan_reuse=True)
+    _check("the held plan under another mask", r, _density(other, case.geo, case.S), dense_min=None, ref_min=0.999)
+    assert torch.equal(saved(plans[0]), plan_held)
 
 
 def test_balance_trace_masks(runtime):

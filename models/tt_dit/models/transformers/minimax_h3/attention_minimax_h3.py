@@ -302,7 +302,7 @@ class MiniMaxH3Attention(Module):
         # Sol-Attn (block-sparse ring attention, opt-in per request through `set_sol_request`). The pre-pass is kept
         # in a plain dict, not as a child Module, so the weight cache and state dict never see it.
         self.sdpa_scale = 1.0 / math.sqrt(head_dim)
-        self._sol: dict = {"prepass": None, "request": None}
+        self._sol: dict = {"prepass": None, "request": None, "plan": None}
         self._sol_program_config = ttnn.SDPAProgramConfig(
             compute_with_storage_grid_size=ttnn.CoreCoord(*self.sdpa_worker_grid),
             q_chunk_size=SOL_BLOCK,
@@ -311,14 +311,22 @@ class MiniMaxH3Attention(Module):
             matmul_math_fidelity=self.sdpa_matmul_fidelity,
         )
 
-    def set_sol_request(self, request: tuple[int, int, int] | None, *, tau: float = 1.0) -> None:
+    def set_sol_request(self, request: tuple[int, int, int] | None, *, tau: float = 1.0, hold: bool = False) -> None:
         """Route this request's ring attention through Sol-Attn, or (None) through the dense ring op.
 
         `request` is (rows per device, logical_n, sink_tokens): the padded per-device length the forward will see,
         the logical packed length and the length of the always-dense prefix (text and audio rows in front of the
         video). The pre-pass constants are uploaded here, outside any trace; a captured trace stays valid only while
         the request and tau stay the same, so the caller releases its traces when either changes.
+
+        `hold` keeps the mask of a generation's first call, and the sparse op's load balancing plan for it, for the
+        generation's later calls. The caller calls `reset_sol_hold` at the start of every generation and runs held
+        forwards eager: a trace would replay one call's side of the choice.
         """
+        self.reset_sol_hold()
+        if self._sol["plan"] is not None:
+            ttnn.deallocate(self._sol["plan"])
+            self._sol["plan"] = None
         if request is None or not self.use_ring or self.dynamic_length:
             self._sol["request"] = None
             return
@@ -336,14 +344,30 @@ class MiniMaxH3Attention(Module):
             self._sol["prepass"] = prepass
         geo = SolGeometry(shards=self.parallel_config.sequence_parallel.factor, rows=rows, logical_n=logical_n)
         prepass.prepare(geo, sink_tokens, self.sdpa_scale)
-        prepass.reset_mask_reuse()
+        prepass.mask_reuse = 1 << 30 if hold else 1
+        if hold:
+            # One page a device: a 64-word table per SDPA core, then a word per Q block (the op checks the size).
+            words = 64 * self.sdpa_worker_grid[0] * self.sdpa_worker_grid[1] + -(-rows // SOL_BLOCK) + 15
+            self._sol["plan"] = ttnn.zeros(
+                [1, 1, 1, words],
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=self.mesh_device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
         self._sol["request"] = (rows, logical_n)
+
+    def reset_sol_hold(self) -> None:
+        """A new generation: the next Sol-Attn call routes and plans afresh."""
+        if self._sol["prepass"] is not None:
+            self._sol["prepass"].reset_mask_reuse()
 
     def _sol_attention(self, q_BHNE: ttnn.Tensor, k_BHNE: ttnn.Tensor, v_BHNE: ttnn.Tensor) -> ttnn.Tensor:
         """Sol-Attn: the routing pre-pass picks the exact (Q block, K block) pairs, the sparse ring op computes them
         and folds the rest in through the pooled K/V correction."""
         _rows, logical_n = self._sol["request"]
-        routed = self._sol["prepass"](q_BHNE, k_BHNE, v_BHNE, scale=self.sdpa_scale)
+        prepass = self._sol["prepass"]
+        routed = prepass(q_BHNE, k_BHNE, v_BHNE, scale=self.sdpa_scale)
         out = ttnn.transformer.sparse_ring_sdpa(
             q_BHNE,
             k_BHNE,
@@ -371,8 +395,11 @@ class MiniMaxH3Attention(Module):
             ccl_core_grid_offset=(self.sdpa_worker_grid[0], 0),
             use_column_major_ccl=True,
             block_size=SOL_BLOCK,
+            plan=self._sol["plan"],
+            plan_reuse=prepass.last_mask_reused,
         )
-        for name in ("block_mask", "pooled_k", "pooled_v"):
+        # A held mask stays for the generation's later calls.
+        for name in ("pooled_k", "pooled_v") if prepass.mask_reuse > 1 else ("block_mask", "pooled_k", "pooled_v"):
             ttnn.deallocate(routed[name])
         return out
 
