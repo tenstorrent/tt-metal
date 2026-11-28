@@ -91,7 +91,15 @@ void kernel_main() {
             cb_wait_front(cb_act, (i + 1) * P);  // the writer counts the slots in; the buffer is never popped
             const uint32_t act0 = ((i % NF) * SL + i / NF) * P;  // the slot's tiles: by finisher, then in its order
 #if PLAIN_TERMS > 1
+#ifdef HY4_PLAIN_EARLY
+            // (program.py plain_early: the plain slots are the first ones, the low half of the word their number;
+            // pre_slots: bit 16 + i = early slot i is a guess that no row picked: its activation tiles are zeros and
+            // its weights were not read: no term)
+            const uint32_t terms =
+                (i < 16 && ((first_plain >> (16 + i)) & 1)) ? 0 : (i < (first_plain & 0xFFFF) ? PLAIN_TERMS : 1);
+#else
             const uint32_t terms = i >= first_plain ? PLAIN_TERMS : 1;
+#endif
 #else
             constexpr uint32_t terms = 1;
 #endif

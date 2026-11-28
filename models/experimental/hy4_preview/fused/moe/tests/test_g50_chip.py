@@ -55,6 +55,13 @@ OPTIONS = {
         router_prefetch=128,
     ),
 }
+# goal50/mlp2: the set "three" (the layer program's defaults but for the scale tile and the start word) with the
+# plain slot, and with guessed experts (the group's first ones: all picked in the case "full", none in "empty"),
+# as the union's first slots, worked on before the release
+_THREE = dict(_ROWS, router_cut2=True, fin_count="relay", row_mask=True, router_scan=True, router_prefetch=128)
+OPTIONS["early"] = dict(_THREE, plain_early=True)
+OPTIONS["pre4"] = dict(_THREE, pre_slots=4)
+OPTIONS["pre6"] = dict(_THREE, pre_slots=6)
 MASK = 0x5A
 LAUNCHES = int(os.environ.get("HY4_G50_LAUNCHES", "4"))
 
