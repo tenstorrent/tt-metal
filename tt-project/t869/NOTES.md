@@ -1,6 +1,6 @@
 # t869 notes (VSA sizing, o93 milestone k1212-vsa-sizing, due 20:00 PST 11-27)
 
-## State (16:55 PST 11-27): finished
+## State (16:45 PST 11-27): finished
 - The sizing is `TABLE.md`. Answer: no, a VSA cube mask is not faster than a Sol mask on TT at the same kept share
   (0.4 ms a call slower at 12% kept, 3 ms slower at 22%); against Sol as served a 10% VSA path saves about 1.1 s per
   10 s clip at 8 forwards, and Sol's own threshold at 10% on main's kernels saves 1.17 s with no build.

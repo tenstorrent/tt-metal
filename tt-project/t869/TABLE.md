@@ -1,4 +1,4 @@
-# Task #869: can a VSA attention path beat Sol on TT? (user message 1212; written 11-27 16:50 PST)
+# Task #869: can a VSA attention path beat Sol on TT? (user message 1212; written 11-27 16:45 PST)
 
 ## Answer
 
